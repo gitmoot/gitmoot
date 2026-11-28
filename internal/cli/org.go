@@ -1678,8 +1678,16 @@ func resolveOrgRecycleTarget(ctx context.Context, store *db.Store, cfg config.Or
 			return orgRecycleTarget{}, fmt.Errorf("registered seat does not resolve; refusing handoff (remote binding %q cannot be resolved to a local pane; pass --pane <id>)", pane)
 		}
 	}
-	members := loadOrgRoster(ctx, store, cfg).Members()
-	if otherRole, conflict := otherRoleClaimsAgentName(members, role.Name, target.AgentName); conflict {
+	// Alias ownership is configuration, not standing: an archived role that
+	// keeps agent:<name> would re-bind to the successor once unarchived, so
+	// count archived seats too. Pane occupancy below still uses Members().
+	roster := loadOrgRoster(ctx, store, cfg)
+	members := roster.Members()
+	configured := append([]config.OrgRole(nil), members...)
+	for _, seat := range roster.Archived() {
+		configured = append(configured, seat.Role)
+	}
+	if otherRole, conflict := otherRoleClaimsAgentName(configured, role.Name, target.AgentName); conflict {
 		return orgRecycleTarget{}, fmt.Errorf("agent name %q is also bound to org role %q; refusing handoff (give each role a distinct agent binding)", target.AgentName, otherRole)
 	}
 	if !strings.HasPrefix(pane, "agent:") {

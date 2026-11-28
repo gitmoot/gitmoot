@@ -1726,8 +1726,12 @@ func TestRunOrgRecycleResolvesExitedRegisteredSeat(t *testing.T) {
 	})
 
 	t.Run("refuses when another local role binds the same agent name", func(t *testing.T) {
-		for _, otherBinding := range []string{"agent:shared", "agent:SHARED"} {
-			t.Run(otherBinding, func(t *testing.T) {
+		for _, tc := range []struct {
+			binding  string
+			archived bool
+		}{{"agent:shared", false}, {"agent:SHARED", false}, {"agent:shared", true}} {
+			otherBinding := tc.binding
+			t.Run(fmt.Sprintf("%s/archived=%v", otherBinding, tc.archived), func(t *testing.T) {
 				home, paths := setupOrgRecycleHome(t, "agent:shared")
 				file, err := os.OpenFile(paths.ConfigFile, os.O_APPEND|os.O_WRONLY, 0o600)
 				if err != nil {
@@ -1746,6 +1750,13 @@ func TestRunOrgRecycleResolvesExitedRegisteredSeat(t *testing.T) {
 				if err := store.RecordOrgSeatAgentIdentity(context.Background(), "owner", "shared", "w1:pDK", "", now); err != nil {
 					store.Close()
 					t.Fatal(err)
+				}
+				if tc.archived {
+					stamp := now.UTC().Format(time.RFC3339)
+					if err := store.UpsertOrgRoleArchived(context.Background(), db.OrgRoleArchived{Role: "other", ArchivedAt: stamp, ArchivedBy: "owner", Reason: "test", ParkedWork: "[]", ObservedAt: stamp}); err != nil {
+						store.Close()
+						t.Fatal(err)
+					}
 				}
 				store.Close()
 
