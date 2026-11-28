@@ -505,7 +505,7 @@ func TestHerdrOrgProviderRecycleFailureCommandUsesPOSIXQuoting(t *testing.T) {
 	if err == nil {
 		t.Fatal("Recycle() error = nil, want failure")
 	}
-	wantQuoted := `'check $HOME and '\''quotes'\'' $(id)'`
+	wantQuoted := `'check $HOME and '"'"'quotes'"'"' $(id)'`
 	if !strings.Contains(err.Error(), wantQuoted) {
 		t.Fatalf("Recycle() error = %q, want POSIX single-quoted %q", err.Error(), wantQuoted)
 	}

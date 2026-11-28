@@ -12,6 +12,7 @@ import (
 
 	"github.com/gitmoot/gitmoot/internal/config"
 	"github.com/gitmoot/gitmoot/internal/org"
+	"github.com/gitmoot/gitmoot/internal/shellquote"
 )
 
 type herdrOrgProvider struct {
@@ -268,10 +269,9 @@ func liveLocalAgents(agents []registeredAgent, unrestored map[string]bool) []org
 			continue
 		}
 		live = append(live, org.LiveAgent{
-			Name:        agent.Name,
-			PaneID:      agent.PaneID,
-			Session:     strings.TrimSpace(agent.AgentSession.Value),
-			SessionKind: strings.TrimSpace(agent.AgentSession.Kind),
+			Name:    agent.Name,
+			PaneID:  agent.PaneID,
+			Session: strings.TrimSpace(agent.AgentSession.Value),
 		})
 	}
 	return live
@@ -376,28 +376,9 @@ func formatHerdrCommand(args []string) string {
 	parts := make([]string, 0, len(args)+1)
 	parts = append(parts, "herdr")
 	for _, arg := range args {
-		parts = append(parts, posixShellQuote(arg))
+		parts = append(parts, shellquote.Posix(arg))
 	}
 	return strings.Join(parts, " ")
-}
-
-func posixShellQuote(arg string) string {
-	if arg == "" {
-		return "''"
-	}
-	safe := true
-	for i := 0; i < len(arg); i++ {
-		c := arg[i]
-		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
-			c == '_' || c == '-' || c == '.' || c == '/' || c == ':' || c == '@' || c == '+' || c == '=') {
-			safe = false
-			break
-		}
-	}
-	if safe {
-		return arg
-	}
-	return "'" + strings.ReplaceAll(arg, "'", `'\''`) + "'"
 }
 
 // herdrKindSupportsModelFlag reports whether the named herdr agent kind's CLI

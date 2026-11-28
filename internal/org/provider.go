@@ -51,10 +51,9 @@ type Snapshot struct {
 // agent's own session reference (omp's session file); with the pane it is the
 // identity that survives a rename, since Herdr has no stable agent id.
 type LiveAgent struct {
-	Name        string
-	PaneID      string
-	Session     string
-	SessionKind string
+	Name    string
+	PaneID  string
+	Session string
 }
 
 // SessionActivity is the live, non-durable session metadata Herdr reports for a

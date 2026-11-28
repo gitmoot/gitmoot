@@ -1724,6 +1724,94 @@ func TestRunOrgRecycleResolvesExitedRegisteredSeat(t *testing.T) {
 			t.Fatalf("output AgentName = %q, want seat-alias", out.AgentName)
 		}
 	})
+
+	t.Run("refuses when another local role binds the same agent name", func(t *testing.T) {
+		for _, otherBinding := range []string{"agent:shared", "agent:SHARED"} {
+			t.Run(otherBinding, func(t *testing.T) {
+				home, paths := setupOrgRecycleHome(t, "agent:shared")
+				file, err := os.OpenFile(paths.ConfigFile, os.O_APPEND|os.O_WRONLY, 0o600)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := fmt.Fprintf(file, "\n[org.roles.\"other\"]\nparent = \"owner\"\nscope = [\"*\"]\nmerge_rule = \"owner\"\npane = %q\n", otherBinding); err != nil {
+					file.Close()
+					t.Fatal(err)
+				}
+				file.Close()
+
+				store, err := dbtest.Open(t, paths.Database)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := store.RecordOrgSeatAgentIdentity(context.Background(), "owner", "shared", "w1:pDK", "", now); err != nil {
+					store.Close()
+					t.Fatal(err)
+				}
+				store.Close()
+
+				calls := 0
+				withOrgProvider(t, orgFixtureProvider{
+					snapshot: org.Snapshot{
+						States:       map[string]org.RoleLiveState{"owner": {State: org.StateUnknown}},
+						PaneBindings: map[string]org.PaneBinding{"owner": {Detail: `no Herdr pane bound as "agent:shared"`}},
+						Panes:        []org.LivePane{{PaneID: "w1:pDK", Label: "work"}},
+					},
+					recycle: func(context.Context, org.RecycleRequest) error {
+						calls++
+						return nil
+					},
+				})
+				var stdout, stderr bytes.Buffer
+				code := runOrgRecycle([]string{"owner", "--kind", "omp", "--handoff", "Continue docs.", "--home", home}, &stdout, &stderr)
+				if code != 1 || calls != 0 || !strings.Contains(stderr.String(), `"other"`) || !strings.Contains(stderr.String(), "distinct agent binding") {
+					t.Fatalf("code=%d calls=%d stderr=%q", code, calls, stderr.String())
+				}
+			})
+		}
+	})
+
+	t.Run("allows recycle when only a remote role uses the same agent name", func(t *testing.T) {
+		home, paths := setupOrgRecycleHome(t, "agent:shared")
+		file, err := os.OpenFile(paths.ConfigFile, os.O_APPEND|os.O_WRONLY, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := file.WriteString("\n[org.roles.\"other\"]\nparent = \"owner\"\nscope = [\"*\"]\nmerge_rule = \"owner\"\npane = \"agent:peer/shared\"\n"); err != nil {
+			file.Close()
+			t.Fatal(err)
+		}
+		file.Close()
+
+		store, err := dbtest.Open(t, paths.Database)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.RecordOrgSeatAgentIdentity(context.Background(), "owner", "shared", "w1:pDK", "", now); err != nil {
+			store.Close()
+			t.Fatal(err)
+		}
+		store.Close()
+
+		var requests []org.RecycleRequest
+		withOrgProvider(t, orgFixtureProvider{
+			snapshot: org.Snapshot{
+				States:       map[string]org.RoleLiveState{"owner": {State: org.StateUnknown}},
+				PaneBindings: map[string]org.PaneBinding{"owner": {Detail: `no Herdr pane bound as "agent:shared"`}},
+				Panes:        []org.LivePane{{PaneID: "w1:pDK", Label: "work"}},
+			},
+			recycle: func(_ context.Context, req org.RecycleRequest) error {
+				requests = append(requests, req)
+				return nil
+			},
+		})
+		var stdout, stderr bytes.Buffer
+		if code := runOrgRecycle([]string{"owner", "--kind", "omp", "--handoff", "Continue docs.", "--home", home}, &stdout, &stderr); code != 0 {
+			t.Fatalf("code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+		}
+		if len(requests) != 1 || requests[0].Pane != "w1:pDK" || requests[0].AgentName != "shared" {
+			t.Fatalf("requests = %+v, want Pane=w1:pDK AgentName=shared", requests)
+		}
+	})
 }
 
 func TestRunOrgRecycleSurfacesHerdrStderrAndSanitizesBootPrompt(t *testing.T) {

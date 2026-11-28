@@ -1619,19 +1619,44 @@ type orgRecycleTarget struct {
 	SessionKind string
 }
 
+func localAgentBindingName(binding string) (string, bool) {
+	binding = strings.TrimSpace(binding)
+	if !strings.HasPrefix(binding, "agent:") {
+		return "", false
+	}
+	if _, _, remote := cockpit.RemoteBinding(binding); remote {
+		return "", false
+	}
+	name := strings.TrimSpace(strings.TrimPrefix(binding, "agent:"))
+	if name == "" {
+		return "", false
+	}
+	return name, true
+}
+
 func orgRecycleAgentName(role config.OrgRole, pane string) string {
-	for _, candidate := range []string{strings.TrimSpace(role.Pane), strings.TrimSpace(pane)} {
-		if !strings.HasPrefix(candidate, "agent:") {
-			continue
-		}
-		if _, _, remote := cockpit.RemoteBinding(candidate); remote {
-			continue
-		}
-		if name := strings.TrimSpace(strings.TrimPrefix(candidate, "agent:")); name != "" {
+	for _, candidate := range []string{role.Pane, pane} {
+		if name, ok := localAgentBindingName(candidate); ok {
 			return name
 		}
 	}
 	return role.Name
+}
+
+func otherRoleClaimsAgentName(members []config.OrgRole, selfRole, agentName string) (string, bool) {
+	agentName = strings.TrimSpace(agentName)
+	if agentName == "" {
+		return "", false
+	}
+	for _, other := range members {
+		if other.Name == selfRole {
+			continue
+		}
+		if otherAgent, ok := localAgentBindingName(other.Pane); ok && strings.EqualFold(otherAgent, agentName) {
+			return other.Name, true
+		}
+	}
+	return "", false
 }
 
 // resolveOrgRecycleTarget resolves the target pane, successor agent name, and
@@ -1648,6 +1673,15 @@ func resolveOrgRecycleTarget(ctx context.Context, store *db.Store, cfg config.Or
 		PaneID:    pane,
 		AgentName: orgRecycleAgentName(role, pane),
 	}
+	if strings.HasPrefix(pane, "agent:") {
+		if _, _, remote := cockpit.RemoteBinding(pane); remote {
+			return orgRecycleTarget{}, fmt.Errorf("registered seat does not resolve; refusing handoff (remote binding %q cannot be resolved to a local pane; pass --pane <id>)", pane)
+		}
+	}
+	members := loadOrgRoster(ctx, store, cfg).Members()
+	if otherRole, conflict := otherRoleClaimsAgentName(members, role.Name, target.AgentName); conflict {
+		return orgRecycleTarget{}, fmt.Errorf("agent name %q is also bound to org role %q; refusing handoff (give each role a distinct agent binding)", target.AgentName, otherRole)
+	}
 	if !strings.HasPrefix(pane, "agent:") {
 		if snapshotErr == nil {
 			if binding, found := snapshot.PaneBindings[role.Name]; found && binding.PaneID == pane && strings.TrimSpace(binding.Session) != "" {
@@ -1658,21 +1692,13 @@ func resolveOrgRecycleTarget(ctx context.Context, store *db.Store, cfg config.Or
 		}
 		if store != nil {
 			if known, found, err := store.GetOrgSeatAgentIdentity(ctx, role.Name); err == nil && found && strings.TrimSpace(known.PaneID) == pane {
-				configured := strings.TrimSpace(role.Pane)
-				if strings.HasPrefix(configured, "agent:") {
-					if _, _, remote := cockpit.RemoteBinding(configured); !remote {
-						if strings.TrimSpace(strings.TrimPrefix(configured, "agent:")) != strings.TrimSpace(known.AgentName) {
-							return target, nil
-						}
-					}
+				if configuredAgent, ok := localAgentBindingName(role.Pane); ok && configuredAgent != strings.TrimSpace(known.AgentName) {
+					return target, nil
 				}
 				target.Session = strings.TrimSpace(known.Session)
 			}
 		}
 		return target, nil
-	}
-	if _, _, remote := cockpit.RemoteBinding(pane); remote {
-		return orgRecycleTarget{}, fmt.Errorf("registered seat does not resolve; refusing handoff (remote binding %q cannot be resolved to a local pane; pass --pane <id>)", pane)
 	}
 	if snapshotErr != nil {
 		return orgRecycleTarget{}, fmt.Errorf("registered seat does not resolve; refusing handoff (Herdr snapshot failed: %v; pass --pane <id> if the pane is at an interactive shell prompt)", snapshotErr)
@@ -1701,7 +1727,6 @@ func resolveOrgRecycleTarget(ctx context.Context, store *db.Store, cfg config.Or
 			occupiedPaneIDs[agent.PaneID] = agent.Name
 		}
 	}
-	members := loadOrgRoster(ctx, store, cfg).Members()
 	otherRoleClaimsPane := func(candidatePaneID, candidateLabel string) (string, bool) {
 		for _, other := range members {
 			if other.Name == role.Name {
