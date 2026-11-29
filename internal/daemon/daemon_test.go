@@ -2655,13 +2655,16 @@ func TestPollOnceReadsPullRequestCommentsFromOneRepoFeed(t *testing.T) {
 	if acksOn3 != 2 {
 		t.Fatalf("acks on #3 = %d, want 2 (the failed one, then the retry)", acksOn3)
 	}
-	if after, _, _ := store.GetPullRequestCommentPollCursor(ctx, repo.FullName()); !after.Equal(time.Date(2026, 11, 29, 20, 1, 0, 0, time.UTC)) {
-		t.Fatalf("PR cursor after the retry = %v, want 20:01:00", after)
+	// Comment 503 (20:01) is newer than the listing (20:00): the saved cursor is
+	// capped at the listing time so a PR opened after the listing is still read.
+	if after, _, _ := store.GetPullRequestCommentPollCursor(ctx, repo.FullName()); !after.Equal(now) {
+		t.Fatalf("PR cursor after the retry = %v, want the listing time %v", after, now)
 	}
 
 	// No open PR: no comment call at all, and the cursor moves to the listing
 	// time so a later PR does not start from a stale window.
 	client.pulls = nil
+	now = now.Add(time.Hour)
 	calls := client.listRepoCommentsCalls
 	if err := d.PollOnce(ctx); err != nil {
 		t.Fatalf("idle PollOnce: %v", err)
@@ -2672,6 +2675,100 @@ func TestPollOnceReadsPullRequestCommentsFromOneRepoFeed(t *testing.T) {
 	if after, _, _ := store.GetPullRequestCommentPollCursor(ctx, repo.FullName()); !after.Equal(now) {
 		t.Fatalf("PR cursor after an idle poll = %v, want the listing time %v", after, now)
 	}
+}
+
+// TestPullRequestCommentFeedReviewEdges covers the #2792 review findings: a
+// feed failure does not stop open-PR lifecycle work; a failed first poll retries
+// from the persisted seed, not one recomputed later; a thread runs in comment-ID
+// order whatever the update order; and a PR that opens after the listing keeps
+// its comments inside the next poll's window.
+func TestPullRequestCommentFeedReviewEdges(t *testing.T) {
+	ctx := context.Background()
+	repo := github.Repository{Owner: "gitmoot", Name: "gitmoot"}
+	pull := github.PullRequest{Number: 4, State: "open", HeadRef: "b-4", HeadRepoFullName: "fork/gitmoot", BaseRef: "main", HeadSHA: "h-4"}
+
+	t.Run("feed error keeps lifecycle", func(t *testing.T) {
+		store := testStore(t)
+		now := time.Date(2026, 11, 29, 20, 0, 0, 0, time.UTC)
+		client := &fakeGitHub{pulls: []github.PullRequest{pull}, repoCommentsErr: errors.New("secondary rate limit")}
+		var reconciled []github.PullRequest
+		d := Daemon{Repo: repo, Store: store, GitHub: client, Now: func() time.Time { return now },
+			ReconcileOpenPullRequests: func(_ context.Context, pulls []github.PullRequest) error {
+				reconciled = pulls
+				return nil
+			}}
+		if err := d.PollOnce(ctx); err == nil {
+			t.Fatal("PollOnce hid the feed error")
+		}
+		if len(reconciled) != 1 || reconciled[0].Number != 4 {
+			t.Fatalf("open-PR reconcile got %+v; a feed error must not skip it", reconciled)
+		}
+	})
+
+	t.Run("failed first poll retries from the saved seed", func(t *testing.T) {
+		store := testStore(t)
+		now := time.Date(2026, 11, 29, 20, 0, 0, 0, time.UTC)
+		client := &fakeGitHub{
+			pulls:       []github.PullRequest{pull},
+			permissions: map[string]string{"outsider": "read"},
+			// Just inside the first poll's 24h seed window.
+			repoComments: []github.IssueComment{{ID: 41, IssueNumber: 4, Body: "/gitmoot status", Author: "outsider", UpdatedAt: "2026-11-28T20:00:30Z"}},
+			postErrs:     []error{errors.New("rate limited")},
+		}
+		d := Daemon{Repo: repo, Store: store, GitHub: client, Now: func() time.Time { return now }}
+		if err := d.PollOnce(ctx); err == nil {
+			t.Fatal("PollOnce with a failing ack returned nil")
+		}
+		now = now.Add(time.Hour)
+		if err := d.PollOnce(ctx); err != nil {
+			t.Fatalf("retry PollOnce: %v", err)
+		}
+		seed := time.Date(2026, 11, 28, 20, 0, 0, 0, time.UTC)
+		if !client.repoCommentsSince[1].Equal(seed.Add(-issueCommentPollOverlap)) {
+			t.Fatalf("retry since = %v, want the saved seed %v", client.repoCommentsSince[1], seed.Add(-issueCommentPollOverlap))
+		}
+		if len(client.posted) != 2 {
+			t.Fatalf("acks = %d, want 2 (failed, then retried)", len(client.posted))
+		}
+	})
+
+	t.Run("thread order and listing cap", func(t *testing.T) {
+		store := testStore(t)
+		listedAt := time.Date(2026, 11, 29, 10, 2, 30, 0, time.UTC)
+		if err := store.UpsertPullRequestCommentPollCursor(ctx, repo.FullName(), listedAt.Add(-time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+		client := &fakeGitHub{repoComments: []github.IssueComment{
+			// Retry posted first (ID 10) but edited later; cancel (ID 20) in between.
+			{ID: 20, IssueNumber: 4, Body: "cancel", UpdatedAt: "2026-11-29T10:02:00Z"},
+			{ID: 10, IssueNumber: 4, Body: "retry", UpdatedAt: "2026-11-29T10:02:10Z"},
+			// After the listing, e.g. on a PR that opened mid-poll.
+			{ID: 30, IssueNumber: 5, Body: "late", UpdatedAt: "2026-11-29T10:02:50Z"},
+		}}
+		d := Daemon{Repo: repo, Store: store, GitHub: client}
+		byNumber, next, save, err := d.pullRequestCommentFeed(ctx, true, listedAt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if thread := byNumber[4]; len(thread) != 2 || thread[0].ID != 10 || thread[1].ID != 20 {
+			t.Fatalf("thread #4 = %+v, want IDs 10 then 20", thread)
+		}
+		if !save || !next.Equal(listedAt) {
+			t.Fatalf("next = %v save=%v, want capped at the listing time %v", next, save, listedAt)
+		}
+	})
+
+	t.Run("unchanged cursor is not rewritten", func(t *testing.T) {
+		store := testStore(t)
+		cursor := time.Date(2026, 11, 29, 10, 0, 0, 0, time.UTC)
+		if err := store.UpsertPullRequestCommentPollCursor(ctx, repo.FullName(), cursor); err != nil {
+			t.Fatal(err)
+		}
+		d := Daemon{Repo: repo, Store: store, GitHub: &fakeGitHub{repoComments: []github.IssueComment{}}}
+		if _, next, save, err := d.pullRequestCommentFeed(ctx, true, cursor.Add(time.Hour)); err != nil || save || !next.Equal(cursor) {
+			t.Fatalf("next=%v save=%v err=%v, want the stored cursor and no write", next, save, err)
+		}
+	})
 }
 
 func TestPollIssuesOnceIgnoresNonAskAndUnknownAgent(t *testing.T) {
@@ -2790,6 +2887,7 @@ type fakeGitHub struct {
 	comments               map[int64][]github.IssueComment
 	repoComments           []github.IssueComment
 	repoCommentsSince      []time.Time
+	repoCommentsErr        error
 	listRepoCommentsCalls  int
 	listIssueCommentsCalls int
 	posted                 []postedComment
@@ -2903,6 +3001,9 @@ func (f *fakeGitHub) ListIssueComments(_ context.Context, _ github.Repository, i
 func (f *fakeGitHub) ListRepoIssueComments(_ context.Context, _ github.Repository, since time.Time) ([]github.IssueComment, error) {
 	f.listRepoCommentsCalls++
 	f.repoCommentsSince = append(f.repoCommentsSince, since)
+	if f.repoCommentsErr != nil {
+		return nil, f.repoCommentsErr
+	}
 	var out []github.IssueComment
 	appendIfAfter := func(c github.IssueComment) {
 		if !since.IsZero() && strings.TrimSpace(c.UpdatedAt) != "" {

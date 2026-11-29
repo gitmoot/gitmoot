@@ -9,6 +9,7 @@ import (
 	"hash/fnv"
 	"log"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -64,31 +65,44 @@ const issueCommentPollOverlap = 5 * time.Second
 const pullRequestCommentSeedWindow = 24 * time.Hour
 
 // pullRequestCommentFeed reads one poll's PR conversation comments through the
-// repo-wide since-bounded endpoint (#2791), grouped by PR number, and returns
-// the cursor to save once they are handled. It replaces one paginated
-// ListIssueComments call per open PR per poll. The feed is one page sorted by
-// update time, so a larger backlog drains over the following polls. It keeps
-// its own cursor: the #566 issue watcher reads the same feed, and a shared
-// cursor would let whichever pass ran first skip the other's comments.
+// repo-wide since-bounded endpoint (#2791), grouped by PR number, replacing one
+// paginated ListIssueComments call per open PR per poll. It returns the cursor to
+// save once every open PR's comments are handled, and whether that differs from
+// the stored one. It keeps its own cursor: the #566 issue watcher reads the same
+// feed, and a shared cursor would let whichever pass ran first skip the other's
+// comments.
 //
-// With no open PR there is nothing to route, so it makes no call and moves the
-// cursor to listedAt, taken before the open-PR listing: a PR that opens after the
-// listing has its comments re-read from there on the next poll, and a long idle
-// spell cannot leave a stale cursor that would take many one-page polls to drain.
-func (d Daemon) pullRequestCommentFeed(ctx context.Context, anyOpen bool, listedAt time.Time) (map[int64][]github.IssueComment, time.Time, error) {
+// listedAt is taken before the open-PR listing and caps the returned cursor. A PR
+// that opens after the listing is not in this poll's loop, so its comments must
+// still be in the next poll's window; capping keeps everything after listedAt
+// (less the overlap) for the next read, where seen_comments skips what already
+// ran. With no open PR there is nothing to route: no call is made and the cursor
+// moves to listedAt, so an idle spell does not leave a stale window behind.
+//
+// A repo without a cursor gets a seed window, persisted before any comment is
+// handled so a retry after a failed first poll reads the same window rather than
+// one recomputed from a later clock.
+//
+// Each PR's comments are returned in ID order, the creation order the per-PR
+// endpoint used: the feed is ordered by update time, and an edit must not let a
+// later command (cancel) run before an earlier one (retry) on the same thread.
+func (d Daemon) pullRequestCommentFeed(ctx context.Context, anyOpen bool, listedAt time.Time) (map[int64][]github.IssueComment, time.Time, bool, error) {
 	if !anyOpen {
-		return nil, listedAt, nil
+		return nil, listedAt, true, nil
 	}
 	base, hasCursor, err := d.Store.GetPullRequestCommentPollCursor(ctx, d.Repo.FullName())
 	if err != nil {
-		return nil, time.Time{}, err
+		return nil, time.Time{}, false, err
 	}
 	if !hasCursor {
-		base = d.now().Add(-pullRequestCommentSeedWindow)
+		base = listedAt.Add(-pullRequestCommentSeedWindow)
+		if err := d.Store.UpsertPullRequestCommentPollCursor(ctx, d.Repo.FullName(), base); err != nil {
+			return nil, time.Time{}, false, err
+		}
 	}
 	comments, err := d.GitHub.ListRepoIssueComments(ctx, d.Repo, base.Add(-issueCommentPollOverlap))
 	if err != nil {
-		return nil, time.Time{}, err
+		return nil, time.Time{}, false, err
 	}
 	byNumber := make(map[int64][]github.IssueComment)
 	next := base
@@ -100,7 +114,16 @@ func (d Daemon) pullRequestCommentFeed(ctx context.Context, anyOpen bool, listed
 			byNumber[comment.IssueNumber] = append(byNumber[comment.IssueNumber], comment)
 		}
 	}
-	return byNumber, next, nil
+	if next.After(listedAt) {
+		next = listedAt
+	}
+	if next.Before(base) {
+		next = base
+	}
+	for _, thread := range byNumber {
+		sort.SliceStable(thread, func(i, j int) bool { return thread[i].ID < thread[j].ID })
+	}
+	return byNumber, next, !next.Equal(base), nil
 }
 
 type Daemon struct {
@@ -179,9 +202,15 @@ func (d Daemon) PollOnce(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	prComments, prCommentCursor, err := d.pullRequestCommentFeed(ctx, len(pulls) > 0, listedAt)
+	// A feed failure must not hold up the lifecycle work below for PRs the listing
+	// did return: it is recorded, the cursor stays put, and the next poll re-reads
+	// the same window.
+	prComments, prCommentCursor, saveCommentCursor, err := d.pullRequestCommentFeed(ctx, len(pulls) > 0, listedAt)
 	if err != nil {
-		return err
+		d.logf("PR comment feed for %s: %v", d.Repo.FullName(), err)
+		if firstErr == nil {
+			firstErr = err
+		}
 	}
 	openBranches := map[string]struct{}{}
 	openPullNumbers := map[int64]struct{}{}
@@ -266,8 +295,10 @@ func (d Daemon) PollOnce(ctx context.Context) error {
 	// Saved only after every open PR's comments were handled: an early return above
 	// leaves the cursor where it was, so the next poll replays the same window and
 	// seen_comments skips what already ran.
-	if err := d.Store.UpsertPullRequestCommentPollCursor(ctx, d.Repo.FullName(), prCommentCursor); err != nil && firstErr == nil {
-		firstErr = err
+	if saveCommentCursor {
+		if err := d.Store.UpsertPullRequestCommentPollCursor(ctx, d.Repo.FullName(), prCommentCursor); err != nil && firstErr == nil {
+			firstErr = err
+		}
 	}
 	if err := d.reconcilePROpenTasks(ctx, pulls); err != nil && firstErr == nil {
 		firstErr = err
