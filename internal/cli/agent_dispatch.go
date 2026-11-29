@@ -1726,9 +1726,13 @@ func prepareLocalReviewTask(ctx context.Context, store *db.Store, repo github.Re
 	// prevent - and it made the branchless path disagree with the --branch path
 	// above, which returns before any state write. An approval only leaves
 	// changes_requested through the head-bound admission in the merge gate.
+	// merged is kept the same way (#2787): a review of an already-merged pull
+	// request is still admitted, but the record names one PR that never reopens,
+	// so writing reviewing over it would put it back in the external-merge
+	// reconcile's candidate set for good.
 	updated, err := store.UpsertTaskUnlessStates(ctx, task, []string{
 		string(workflow.TaskDismissed), string(workflow.TaskSuperseded), string(workflow.TaskStranded),
-		string(workflow.TaskChangesRequested),
+		string(workflow.TaskChangesRequested), string(workflow.TaskMerged),
 	})
 	if err != nil {
 		return localAgentDispatchRequest{}, err
@@ -1738,7 +1742,7 @@ func prepareLocalReviewTask(ctx context.Context, store *db.Store, repo github.Re
 		if loadErr != nil {
 			return localAgentDispatchRequest{}, loadErr
 		}
-		if existing.State != string(workflow.TaskChangesRequested) {
+		if existing.State != string(workflow.TaskChangesRequested) && existing.State != string(workflow.TaskMerged) {
 			return localAgentDispatchRequest{}, disposedReviewTaskError(existing)
 		}
 		task.GoalID = firstNonEmpty(existing.GoalID, task.GoalID)

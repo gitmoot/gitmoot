@@ -96,6 +96,10 @@ const TaskEventMergedRegressionRefused = "task_merged_regression_refused"
 //	dismissed            IsDisposedTaskState guards moves OUT of them. They are
 //	                     explicit operator/audit dispositions, not a dead leg's
 //	                     opinion of whether the work landed.
+//
+// The PERMITTED open states above describe implementation tasks, whose branch a
+// new pull request can reuse. A review record names one pull request, so for it
+// every ReviewRecordOpenStates target is refused too (#2787).
 func IsMergedWorkRegressionTarget(to string) bool {
 	switch TaskState(to) {
 	case TaskPlanned, TaskBlocked, TaskAwaitingHuman:
@@ -104,6 +108,18 @@ func IsMergedWorkRegressionTarget(to string) bool {
 		return false
 	}
 }
+
+// ReviewRecordOpenStates are the lifecycle states a review record holds while
+// its pull request is open. Once the pull request merged, none of them describes
+// the record again: persistTaskStateOwned refuses them over a merged record, and
+// the daemon restores merged to a record a pre-#2787 write reopened.
+func ReviewRecordOpenStates() []TaskState {
+	return []TaskState{TaskPullRequestOpen, TaskReviewing, TaskChangesRequested, TaskReadyToMerge, TaskAwaitingHumanMerge}
+}
+
+// TaskEventReviewRecordMergedRestored records the daemon restoring merged to a
+// review record that an earlier write reopened after its pull request merged.
+const TaskEventReviewRecordMergedRestored = "review_record_merged_restored"
 
 type JobState string
 

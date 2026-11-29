@@ -237,6 +237,54 @@ func TestSetTaskStateAllowsMergedToNonRegressionStates(t *testing.T) {
 	}
 }
 
+// TestSetTaskStateRefusesReopeningAMergedReviewRecord pins #2787. A review record
+// names one pull request, and a merged pull request never reopens, so a review
+// verdict that lands after the merge must not move the record back into an open
+// lifecycle state. Before the guard, OpenWA#5's record went merged ->
+// changes_requested and the external-merge reconcile re-read the PR on every poll.
+func TestSetTaskStateRefusesReopeningAMergedReviewRecord(t *testing.T) {
+	for _, refused := range []TaskState{
+		TaskPullRequestOpen, TaskReviewing, TaskChangesRequested, TaskReadyToMerge, TaskAwaitingHumanMerge,
+	} {
+		t.Run(string(refused), func(t *testing.T) {
+			store, err := dbtest.Open(t, filepath.Join(t.TempDir(), "gitmoot.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.Close()
+			ctx := context.Background()
+			const repo, branch, id = "owner/repo", "feature/reviewed", "review-pr-5-704c8de6"
+			if err := store.UpsertTask(ctx, db.Task{ID: id, RepoFullName: repo, State: string(TaskMerged), Branch: branch}); err != nil {
+				t.Fatal(err)
+			}
+			engine := Engine{Store: store}
+			if err := engine.setTaskState(ctx, taskRef{ID: id, Repo: repo, Branch: branch}, refused); err != nil {
+				t.Fatalf("setTaskState(%s) returned error: %v; the refusal must stay silent", refused, err)
+			}
+			task, err := store.GetTask(ctx, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if task.State != string(TaskMerged) {
+				t.Fatalf("review record state = %q after a %s write, want merged kept", task.State, refused)
+			}
+			events, err := store.ListTaskEvents(ctx, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			refusals := 0
+			for _, event := range events {
+				if event.Kind == TaskEventMergedRegressionRefused {
+					refusals++
+				}
+			}
+			if refusals != 1 {
+				t.Fatalf("%s events = %d, want 1", TaskEventMergedRegressionRefused, refusals)
+			}
+		})
+	}
+}
+
 // TestWriteTaskStateRefusesMergedWrittenAfterTheRead drives the interleaving the
 // first version of this guard lost. setTaskState reads the task, then writes it;
 // between those two points a SECOND writer — another daemon, or the same daemon's
