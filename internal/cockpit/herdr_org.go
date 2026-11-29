@@ -1,9 +1,12 @@
 package cockpit
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"os/exec"
 	"sort"
 	"strconv"
 	"strings"
@@ -22,8 +25,19 @@ type herdrOrgProvider struct {
 }
 
 const (
-	herdrOrgRecycleTimeoutMS = 30000
-	herdrOrgRecycleDeadline  = 35 * time.Second
+	// herdr marks a managed start ready only once the agent is idle, and on
+	// timeout it drops the agent's name. Recycle therefore starts the agent
+	// with no prompt (idle as soon as its TUI is up) and sends the boot prompt
+	// afterwards, so this bound covers launch alone, never the boot turn (#2774).
+	herdrOrgRecycleTimeoutMS = 60000
+	// The subprocess deadline is derived from herdr's own budget, so herdr can
+	// always report its outcome before gitmoot gives up on the client.
+	herdrOrgRecycleDeadline = herdrOrgRecycleTimeoutMS*time.Millisecond + herdrOrgClientGrace
+	// herdrOrgRecyclePromptTimeoutMS bounds observing that the boot prompt was
+	// submitted and the agent's first state change after it.
+	herdrOrgRecyclePromptTimeoutMS = 30000
+	herdrOrgRecyclePromptDeadline  = herdrOrgRecyclePromptTimeoutMS*time.Millisecond + herdrOrgClientGrace
+	herdrOrgClientGrace            = 5 * time.Second
 )
 
 // NewHerdrOrgProvider returns the v1 organization live-state provider.
@@ -328,9 +342,7 @@ func (p *herdrOrgProvider) Recycle(ctx context.Context, req org.RecycleRequest) 
 	if role == "" || pane == "" || kind == "" || agentName == "" || bootPrompt == "" {
 		return fmt.Errorf("herdr recycle requires role, pane, kind, agent name, and boot prompt")
 	}
-	bounded, cancel := context.WithTimeout(ctx, herdrOrgRecycleDeadline)
-	defer cancel()
-	args := []string{"agent", "start", agentName, "--kind", kind, "--pane", pane, "--timeout", strconv.Itoa(herdrOrgRecycleTimeoutMS), "--"}
+	start := []string{"agent", "start", agentName, "--kind", kind, "--pane", pane, "--timeout", strconv.Itoa(herdrOrgRecycleTimeoutMS)}
 	// Herdr snapshots do not expose the running model, so this can enforce the
 	// configured or last-recorded model at recycle. Only inject --model for
 	// kinds gitmoot has verified support it (its own codex/claude/kimi/omp
@@ -338,20 +350,83 @@ func (p *herdrOrgProvider) Recycle(ctx context.Context, req org.RecycleRequest) 
 	// flag would break recycle outright, so an unsupported kind silently ignores
 	// the pin.
 	if model := strings.TrimSpace(sanitizeHerdrAgentArg(req.Model)); model != "" && herdrKindSupportsModelFlag(kind) {
-		args = append(args, "--model", model)
+		start = append(start, "--", "--model", model)
 	}
-	args = append(args, bootPrompt)
-	_, err := p.run(bounded, args...)
+	// The boot prompt is NOT a launch argument: an agent launched with a prompt
+	// starts working at once and stays non-idle for the whole boot turn, which
+	// outlasts herdr's readiness wait; herdr then fails the start and clears the
+	// agent's name while the agent keeps running (#2774).
+	startCtx, cancelStart := context.WithTimeout(ctx, herdrOrgRecycleDeadline)
+	_, err := p.run(startCtx, start...)
+	cancelStart()
 	if err != nil {
-		return fmt.Errorf("herdr agent start for org role %q (pane %q must already be at an interactive shell prompt; command: %s): %w", role, pane, formatHerdrCommand(args), err)
+		return fmt.Errorf("herdr agent start for org role %q (pane %q must already be at an interactive shell prompt; command: %s): %w", role, pane, formatHerdrCommand(start), err)
+	}
+	// --wait makes herdr observe the submission: only delivery=submitted
+	// proves the agent took the handoff. written_to_pty, an unreadable reply,
+	// or a failed client all leave delivery unknown, so resending blindly
+	// could hand the seat its boot prompt twice. Any state change after the
+	// submission ends the wait, so it never spans the boot turn.
+	prompt := []string{"agent", "prompt", pane, bootPrompt, "--wait", "--until", "working", "--until", "blocked", "--until", "idle", "--until", "done", "--timeout", strconv.Itoa(herdrOrgRecyclePromptTimeoutMS)}
+	retry := formatHerdrCommand([]string{"agent", "prompt", pane, bootPrompt})
+	promptCtx, cancelPrompt := context.WithTimeout(ctx, herdrOrgRecyclePromptDeadline)
+	out, err := p.run(promptCtx, prompt...)
+	cancelPrompt()
+	if err != nil {
+		// herdr proved the submission and only missed the agent's next state
+		// change; the handoff was delivered. Only herdr's structured error code
+		// counts: free text such as a socket path can contain the same words.
+		if herdrErrorCode(err) == "agent_status_unobserved_after_submit" {
+			return nil
+		}
+		return fmt.Errorf("herdr started agent %q for org role %q in pane %q, but delivery of the boot prompt is unconfirmed; check the pane before resending with: %s: %w", agentName, role, pane, retry, err)
+	}
+	if delivery := herdrPromptDelivery(out); delivery != "submitted" {
+		if delivery == "" {
+			delivery = "unreported"
+		}
+		return fmt.Errorf("herdr started agent %q for org role %q in pane %q, but delivery of the boot prompt is unconfirmed (delivery=%s); check the pane before resending with: %s", agentName, role, pane, delivery, retry)
 	}
 	return nil
 }
 
+// herdrPromptDelivery reads `delivery` from a `herdr agent prompt` reply, or
+// returns "" when the reply is unreadable or carries none.
+func herdrPromptDelivery(out string) string {
+	var reply struct {
+		Result struct {
+			Delivery string `json:"delivery"`
+		} `json:"result"`
+	}
+	if json.Unmarshal([]byte(strings.TrimSpace(out)), &reply) != nil {
+		return ""
+	}
+	return reply.Result.Delivery
+}
+
+// herdrErrorCode returns `error.code` from the JSON reply a failed herdr
+// command writes to stderr, or "" when the failure carries no such reply.
+func herdrErrorCode(err error) string {
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) {
+		return ""
+	}
+	var reply struct {
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(bytes.TrimSpace(exitErr.Stderr), &reply) != nil {
+		return ""
+	}
+	return reply.Error.Code
+}
+
 // sanitizeHerdrAgentArg removes Unicode control characters (including newlines,
-// carriage returns, and tabs) from an `AGENT_ARG` passed to `herdr agent start`.
-// Herdr rejects any agent argument containing `char::is_control` because it
-// types the launch argv into the target pane's interactive shell PTY (#2767).
+// carriage returns, and tabs) from text gitmoot types into a pane through
+// herdr: a `herdr agent start` AGENT_ARG, which herdr rejects when it holds a
+// control character (#2767), and the boot prompt sent with `herdr agent
+// prompt`, where an embedded newline would submit the prompt early (#2774).
 // Valid horizontal spacing (indentation and repeated spaces) is preserved.
 func sanitizeHerdrAgentArg(value string) string {
 	rawLines := strings.FieldsFunc(value, func(r rune) bool {

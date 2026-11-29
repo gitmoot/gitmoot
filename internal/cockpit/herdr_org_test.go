@@ -370,6 +370,7 @@ func TestHerdrOrgProviderFailures(t *testing.T) {
 }
 
 func TestHerdrOrgProviderRecycleCommand(t *testing.T) {
+	prompt := []string{"agent", "prompt", "w1:p2", "role: owner; handoff: ship it", "--wait", "--until", "working", "--until", "blocked", "--until", "idle", "--until", "done", "--timeout", "30000"}
 	for _, test := range []struct {
 		name  string
 		kind  string
@@ -377,49 +378,49 @@ func TestHerdrOrgProviderRecycleCommand(t *testing.T) {
 		want  []string
 	}{
 		{
-			name: "unpinned preserves command",
+			name: "unpinned starts without arguments",
 			kind: "codex",
-			want: []string{"agent", "start", "owner", "--kind", "codex", "--pane", "w1:p2", "--timeout", "30000", "--", "role: owner; handoff: ship it"},
+			want: []string{"agent", "start", "owner", "--kind", "codex", "--pane", "w1:p2", "--timeout", "60000"},
 		},
 		{
-			name:  "pinned model precedes boot prompt",
+			name:  "pinned model is the only launch argument",
 			kind:  "codex",
 			model: "sonnet",
-			want:  []string{"agent", "start", "owner", "--kind", "codex", "--pane", "w1:p2", "--timeout", "30000", "--", "--model", "sonnet", "role: owner; handoff: ship it"},
+			want:  []string{"agent", "start", "owner", "--kind", "codex", "--pane", "w1:p2", "--timeout", "60000", "--", "--model", "sonnet"},
 		},
 		{
 			name:  "pinned model trims stray whitespace",
 			kind:  "claude",
 			model: "  sonnet  ",
-			want:  []string{"agent", "start", "owner", "--kind", "claude", "--pane", "w1:p2", "--timeout", "30000", "--", "--model", "sonnet", "role: owner; handoff: ship it"},
+			want:  []string{"agent", "start", "owner", "--kind", "claude", "--pane", "w1:p2", "--timeout", "60000", "--", "--model", "sonnet"},
 		},
 		{
 			name:  "pinned model applies for kimi",
 			kind:  "kimi",
 			model: "k2",
-			want:  []string{"agent", "start", "owner", "--kind", "kimi", "--pane", "w1:p2", "--timeout", "30000", "--", "--model", "k2", "role: owner; handoff: ship it"},
+			want:  []string{"agent", "start", "owner", "--kind", "kimi", "--pane", "w1:p2", "--timeout", "60000", "--", "--model", "k2"},
 		},
 		{
 			name:  "pinned model applies for omp",
 			kind:  "omp",
 			model: "claude-opus-5",
-			want:  []string{"agent", "start", "owner", "--kind", "omp", "--pane", "w1:p2", "--timeout", "30000", "--", "--model", "claude-opus-5", "role: owner; handoff: ship it"},
+			want:  []string{"agent", "start", "owner", "--kind", "omp", "--pane", "w1:p2", "--timeout", "60000", "--", "--model", "claude-opus-5"},
 		},
 		{
 			name:  "pinned model ignored for an unverified kind",
 			kind:  "gemini",
 			model: "sonnet",
-			want:  []string{"agent", "start", "owner", "--kind", "gemini", "--pane", "w1:p2", "--timeout", "30000", "--", "role: owner; handoff: ship it"},
+			want:  []string{"agent", "start", "owner", "--kind", "gemini", "--pane", "w1:p2", "--timeout", "60000"},
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			var got []string
+			var calls [][]string
 			run := func(ctx context.Context, args ...string) (string, error) {
 				if _, ok := ctx.Deadline(); !ok {
 					t.Fatal("Recycle runner context has no deadline")
 				}
-				got = append([]string(nil), args...)
-				return "", nil
+				calls = append(calls, append([]string(nil), args...))
+				return herdrPromptSubmittedReply, nil
 			}
 			provider := newHerdrOrgProvider(run, []config.OrgRole{{Name: "owner"}}, time.Now)
 			req := org.RecycleRequest{
@@ -429,8 +430,68 @@ func TestHerdrOrgProviderRecycleCommand(t *testing.T) {
 			if err := provider.Recycle(context.Background(), req); err != nil {
 				t.Fatalf("Recycle() error = %v", err)
 			}
-			if strings.Join(got, "\x00") != strings.Join(test.want, "\x00") {
-				t.Fatalf("Recycle() args = %q, want %q", got, test.want)
+			// The boot prompt must not ride on the launch: herdr waits for the
+			// agent to go idle, a prompted agent stays busy for its whole boot
+			// turn, and a timed-out start drops the agent's name (#2774).
+			if len(calls) != 2 || strings.Join(calls[0], "\x00") != strings.Join(test.want, "\x00") || strings.Join(calls[1], "\x00") != strings.Join(prompt, "\x00") {
+				t.Fatalf("Recycle() calls = %q, want %q then %q", calls, test.want, prompt)
+			}
+		})
+	}
+}
+
+// herdrPromptSubmittedReply is herdr's reply when it observed the prompt being
+// submitted, the only reply that proves the boot prompt was delivered.
+const herdrPromptSubmittedReply = `{"id":"cli:agent:prompt","result":{"type":"agent_prompted","agent":{"name":"tino"},"delivery":"submitted"}}`
+
+func TestHerdrOrgProviderRecyclePromptDeliveryVerdict(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		out     string
+		err     error
+		stderr  string // a herdr exit-1 reply, delivered through the real exec runner
+		wantErr []string
+	}{
+		{name: "submitted", out: herdrPromptSubmittedReply},
+		{name: "status unobserved after a proven submission", stderr: `{"error":{"code":"agent_status_unobserved_after_submit","message":"no state change observed"},"id":"cli:agent:prompt"}`},
+		// The code's words inside free text (here a socket path) are not
+		// herdr's verdict: the prompt never reached a server.
+		{name: "code words only in the message", stderr: `{"error":{"code":"server_not_running","message":"no server at /tmp/agent_status_unobserved_after_submit.sock"},"id":"cli:agent:prompt"}`, wantErr: []string{"server_not_running"}},
+		{name: "written to pty only", out: `{"result":{"type":"agent_prompted","delivery":"written_to_pty"}}`, wantErr: []string{"delivery=written_to_pty"}},
+		{name: "no delivery reported", out: `{"result":{"type":"agent_prompted"}}`, wantErr: []string{"delivery=unreported"}},
+		{name: "unreadable reply", out: "not json", wantErr: []string{"delivery=unreported"}},
+		{name: "client failed", err: errors.New("connection reset agent_status_unobserved_after_submit"), wantErr: []string{"connection reset"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			promptErr := test.err
+			if test.stderr != "" {
+				_, promptErr = newExecRunner("sh")(context.Background(), "-c", `printf '%s\n' "$1" >&2; exit 1`, "sh", test.stderr)
+				if promptErr == nil {
+					t.Fatal("fake herdr exited 0")
+				}
+			}
+			provider := newHerdrOrgProvider(func(_ context.Context, args ...string) (string, error) {
+				if args[1] == "prompt" {
+					return test.out, promptErr
+				}
+				return "", nil
+			}, []config.OrgRole{{Name: "owner"}}, time.Now)
+			err := provider.Recycle(context.Background(), org.RecycleRequest{Role: "owner", Pane: "w1:p2", Kind: "omp", AgentName: "tino", BootPrompt: "brief"})
+			if len(test.wantErr) == 0 {
+				if err != nil {
+					t.Fatalf("Recycle() error = %v, want nil", err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatal("Recycle() error = nil, want unconfirmed delivery")
+			}
+			// Unknown delivery must never read as a definite "not delivered":
+			// a blind resend would hand the seat its boot prompt twice.
+			for _, want := range append([]string{`started agent "tino"`, "delivery of the boot prompt is unconfirmed", "check the pane before resending", "herdr agent prompt w1:p2 brief"}, test.wantErr...) {
+				if !strings.Contains(err.Error(), want) {
+					t.Fatalf("Recycle() error = %q, want containing %q", err.Error(), want)
+				}
 			}
 		})
 	}
@@ -469,10 +530,10 @@ func TestHerdrOrgProviderRecycleLeavesStderrEnrichmentToRunner(t *testing.T) {
 }
 
 func TestHerdrOrgProviderRecyclePreservesHorizontalSpacing(t *testing.T) {
-	var got []string
+	var calls [][]string
 	provider := newHerdrOrgProvider(func(_ context.Context, args ...string) (string, error) {
-		got = append([]string(nil), args...)
-		return "", nil
+		calls = append(calls, append([]string(nil), args...))
+		return herdrPromptSubmittedReply, nil
 	}, []config.OrgRole{{Name: "owner"}}, time.Now)
 	req := org.RecycleRequest{
 		Role:       "owner",
@@ -485,14 +546,17 @@ func TestHerdrOrgProviderRecyclePreservesHorizontalSpacing(t *testing.T) {
 		t.Fatalf("Recycle() error = %v", err)
 	}
 	wantPrompt := "  indented  line;     two spaces  here end"
-	if len(got) == 0 || got[len(got)-1] != wantPrompt {
-		t.Fatalf("boot prompt arg = %q, want %q", got[len(got)-1], wantPrompt)
+	if len(calls) != 2 || len(calls[1]) < 4 || calls[1][3] != wantPrompt {
+		t.Fatalf("herdr calls = %q, want boot prompt %q", calls, wantPrompt)
 	}
 }
 
 func TestHerdrOrgProviderRecycleFailureCommandUsesPOSIXQuoting(t *testing.T) {
-	provider := newHerdrOrgProvider(func(context.Context, ...string) (string, error) {
-		return "", errors.New("pane busy")
+	provider := newHerdrOrgProvider(func(_ context.Context, args ...string) (string, error) {
+		if args[1] == "prompt" {
+			return "", errors.New("pane busy")
+		}
+		return "", nil
 	}, []config.OrgRole{{Name: "owner"}}, time.Now)
 	req := org.RecycleRequest{
 		Role:       "owner",
