@@ -115,7 +115,7 @@ func (d Daemon) pullRequestCommentFeed(ctx context.Context, anyOpen bool, listed
 	if err != nil {
 		return pullRequestCommentActivity{}, time.Time{}, false, err
 	}
-	if len(comments) >= github.RepoIssueCommentPageSize {
+	if len(comments) >= github.CommentPageSize {
 		return pullRequestCommentActivity{all: true}, listedAt, !listedAt.Equal(base), nil
 	}
 	activity := pullRequestCommentActivity{active: make(map[int64]bool)}
@@ -220,6 +220,19 @@ func (d Daemon) PollOnce(ctx context.Context) error {
 			firstErr = err
 		}
 	}
+	// Long threads are re-read every poll whatever the feed shows; see
+	// pr_comment_long_threads.
+	var longThreads map[int64]bool
+	if len(pulls) > 0 {
+		if longThreads, err = d.Store.ListLongCommentThreads(ctx, d.Repo.FullName()); err != nil && firstErr == nil {
+			firstErr = err
+		}
+		// Open PRs used to cost an unconditional comment read each poll, which kept
+		// the repo's poll cadence from decaying; keep that cadence.
+		if marker, ok := d.GitHub.(interface{ MarkPollActive() }); ok {
+			marker.MarkPollActive()
+		}
+	}
 	openBranches := map[string]struct{}{}
 	openPullNumbers := map[int64]struct{}{}
 	// Fetch the repo's review-job list AT MOST ONCE for this whole poll and share the
@@ -289,10 +302,17 @@ func (d Daemon) PollOnce(ctx context.Context) error {
 				}
 			}
 		}
-		if commentActivity.touched(pull.Number) {
+		if commentActivity.touched(pull.Number) || longThreads[pull.Number] {
 			comments, err := d.GitHub.ListIssueComments(ctx, d.Repo, pull.Number)
 			if err != nil {
 				return err
+			}
+			// Recorded before handling, so a handler error cannot leave a long
+			// thread out of the next poll's re-read.
+			if long := len(comments) >= github.CommentPageSize; long != longThreads[pull.Number] {
+				if err := d.Store.SetLongCommentThread(ctx, d.Repo.FullName(), pull.Number, long); err != nil {
+					return err
+				}
 			}
 			for _, comment := range comments {
 				if err := d.handleComment(ctx, pull, comment); err != nil {
@@ -302,6 +322,13 @@ func (d Daemon) PollOnce(ctx context.Context) error {
 		}
 		if local {
 			if err := d.reconcileReviewingPullRequest(ctx, pull, reviewMemo); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+	for number := range longThreads {
+		if _, open := openPullNumbers[number]; !open {
+			if err := d.Store.SetLongCommentThread(ctx, d.Repo.FullName(), number, false); err != nil && firstErr == nil {
 				firstErr = err
 			}
 		}

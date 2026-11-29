@@ -1393,3 +1393,39 @@ func (s *Store) upsertCommentPollCursor(ctx context.Context, table, repoFullName
 			updated_at = CURRENT_TIMESTAMP`, repoFullName, raw)
 	return err
 }
+
+// ListLongCommentThreads returns the PRs of a repo whose last comment-thread read
+// came back at least one full page (#2791). The PR comment poller re-reads them
+// every poll, because a deletion between offset pages can shift an unread
+// comment onto a page already read.
+func (s *Store) ListLongCommentThreads(ctx context.Context, repoFullName string) (map[int64]bool, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT pr_number FROM pr_comment_long_threads WHERE repo_full_name = ?`, strings.TrimSpace(repoFullName))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	long := map[int64]bool{}
+	for rows.Next() {
+		var number int64
+		if err := rows.Scan(&number); err != nil {
+			return nil, err
+		}
+		long[number] = true
+	}
+	return long, rows.Err()
+}
+
+// SetLongCommentThread records (long) or clears (!long) a PR in the long-thread
+// set read by ListLongCommentThreads.
+func (s *Store) SetLongCommentThread(ctx context.Context, repoFullName string, prNumber int64, long bool) error {
+	repoFullName = strings.TrimSpace(repoFullName)
+	if repoFullName == "" {
+		return errors.New("repo full name is required")
+	}
+	statement := `DELETE FROM pr_comment_long_threads WHERE repo_full_name = ? AND pr_number = ?`
+	if long {
+		statement = `INSERT OR IGNORE INTO pr_comment_long_threads(repo_full_name, pr_number) VALUES (?, ?)`
+	}
+	_, err := s.db.ExecContext(ctx, statement, repoFullName, prNumber)
+	return err
+}

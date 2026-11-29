@@ -230,7 +230,7 @@ func TestListIssueCommentsDedupesByID(t *testing.T) {
 	if comments[0].Body != "first" || comments[1].Author != "bob" {
 		t.Fatalf("comments were not decoded in first-seen order: %+v", comments)
 	}
-	runner.wantArgs(t, 0, "api", "--paginate", "repos/gitmoot/gitmoot/issues/2/comments")
+	runner.wantArgs(t, 0, "api", "--paginate", "repos/gitmoot/gitmoot/issues/2/comments?per_page=100")
 }
 
 func TestListRepoIssueCommentsPassesSinceAndGroupsByIssue(t *testing.T) {

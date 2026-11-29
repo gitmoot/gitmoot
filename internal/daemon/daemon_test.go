@@ -2749,8 +2749,8 @@ func TestPullRequestCommentFeedReviewEdges(t *testing.T) {
 		// A full page of chatter on another issue, all in one second: page one need
 		// not show PR #6's command, and its timestamps cannot be relied on to move a
 		// cursor past the overlap.
-		busy := make([]github.IssueComment, 0, github.RepoIssueCommentPageSize)
-		for id := int64(1); id <= github.RepoIssueCommentPageSize; id++ {
+		busy := make([]github.IssueComment, 0, github.CommentPageSize)
+		for id := int64(1); id <= github.CommentPageSize; id++ {
 			busy = append(busy, github.IssueComment{ID: id, Body: "chatter", Author: "bot", UpdatedAt: "2026-11-29T19:30:00Z"})
 		}
 		client := &fakeGitHub{
@@ -2787,6 +2787,68 @@ func TestPullRequestCommentFeedReviewEdges(t *testing.T) {
 			t.Fatalf("next=%v save=%v err=%v, want the stored cursor and no write", next, save, err)
 		}
 	})
+}
+
+// TestPollOnceRereadsLongCommentThreadsEveryPoll covers the #2792 round-3
+// finding: a thread of at least one full page is read across offset pages, and a
+// deletion between them can shift an unread command onto a page already read.
+// Such a thread is re-read on every poll, as every thread was before the feed, so
+// the next read sees the shifted command even though the feed shows nothing.
+func TestPollOnceRereadsLongCommentThreadsEveryPoll(t *testing.T) {
+	ctx := context.Background()
+	store := testStore(t)
+	repo := github.Repository{Owner: "gitmoot", Name: "gitmoot"}
+	now := time.Date(2026, 11, 29, 20, 0, 0, 0, time.UTC)
+	pull := github.PullRequest{Number: 8, State: "open", HeadRef: "b-8", HeadRepoFullName: "fork/gitmoot", BaseRef: "main", HeadSHA: "h-8"}
+	long := make([]github.IssueComment, 0, github.CommentPageSize)
+	for id := int64(1); id <= github.CommentPageSize; id++ {
+		long = append(long, github.IssueComment{ID: id, Body: "chatter", Author: "bot", UpdatedAt: "2026-11-29T19:50:00Z"})
+	}
+	client := &fakeGitHub{
+		pulls:       []github.PullRequest{pull},
+		permissions: map[string]string{"outsider": "read"},
+		comments:    map[int64][]github.IssueComment{8: long},
+	}
+	d := Daemon{Repo: repo, Store: store, GitHub: client, Now: func() time.Time { return now }}
+	if err := d.PollOnce(ctx); err != nil {
+		t.Fatalf("PollOnce: %v", err)
+	}
+	if marked, err := store.ListLongCommentThreads(ctx, repo.FullName()); err != nil || !marked[8] {
+		t.Fatalf("long threads = %v err=%v, want #8 recorded after a full-page read", marked, err)
+	}
+
+	// The command the first read missed (a deletion shifted it): older than the
+	// cursor, so the feed no longer shows it.
+	client.comments[8] = append(append([]github.IssueComment(nil), long[1:]...),
+		github.IssueComment{ID: 900, Body: "/gitmoot status", Author: "outsider", UpdatedAt: "2026-11-29T19:50:00Z"})
+	now = now.Add(time.Minute)
+	if err := d.PollOnce(ctx); err != nil {
+		t.Fatalf("second PollOnce: %v", err)
+	}
+	if client.listIssueCommentsCalls != 2 {
+		t.Fatalf("per-PR reads = %d, want 2 (the long thread re-read without feed activity)", client.listIssueCommentsCalls)
+	}
+	if len(client.posted) != 1 || client.posted[0].issueNumber != 8 {
+		t.Fatalf("posted = %+v, want the shifted command on #8 acknowledged", client.posted)
+	}
+
+	// A short read clears it; a closed PR's entry is pruned.
+	client.comments[8] = client.comments[8][len(client.comments[8])-1:]
+	if err := d.PollOnce(ctx); err != nil {
+		t.Fatalf("third PollOnce: %v", err)
+	}
+	if marked, _ := store.ListLongCommentThreads(ctx, repo.FullName()); marked[8] {
+		t.Fatal("#8 still recorded long after a short read")
+	}
+	if err := store.SetLongCommentThread(ctx, repo.FullName(), 77, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.PollOnce(ctx); err != nil {
+		t.Fatalf("fourth PollOnce: %v", err)
+	}
+	if marked, _ := store.ListLongCommentThreads(ctx, repo.FullName()); marked[77] {
+		t.Fatal("closed PR #77 still recorded long")
+	}
 }
 
 func TestPollIssuesOnceIgnoresNonAskAndUnknownAgent(t *testing.T) {
