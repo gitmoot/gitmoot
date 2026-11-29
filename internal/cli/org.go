@@ -1617,10 +1617,12 @@ func runOrgRecycle(args []string, stdout, stderr io.Writer) int {
 }
 
 type orgRecycleTarget struct {
-	PaneID      string
-	AgentName   string
-	Session     string
-	SessionKind string
+	PaneID    string
+	AgentName string
+	Session   string
+	// SessionLocalFile is true only when Session is proven to be a local omp
+	// session file; only then is it read for the seat's model (#2772).
+	SessionLocalFile bool
 }
 
 func localAgentBindingName(binding string) (string, bool) {
@@ -1698,7 +1700,7 @@ func resolveOrgRecycleTarget(ctx context.Context, store *db.Store, cfg config.Or
 		if snapshotErr == nil {
 			if binding, found := snapshot.PaneBindings[role.Name]; found && binding.PaneID == pane && strings.TrimSpace(binding.Session) != "" {
 				target.Session = strings.TrimSpace(binding.Session)
-				target.SessionKind = strings.TrimSpace(binding.SessionKind)
+				target.SessionLocalFile = seatSessionIsLocalFile(role.Pane, binding.SessionKind)
 				return target, nil
 			}
 		}
@@ -1708,6 +1710,7 @@ func resolveOrgRecycleTarget(ctx context.Context, store *db.Store, cfg config.Or
 					return target, nil
 				}
 				target.Session = strings.TrimSpace(known.Session)
+				target.SessionLocalFile = known.SessionLocalFile
 			}
 		}
 		return target, nil
@@ -1723,7 +1726,7 @@ func resolveOrgRecycleTarget(ctx context.Context, store *db.Store, cfg config.Or
 		if binding, found := snapshot.PaneBindings[role.Name]; found && binding.PaneID != "" {
 			target.PaneID = binding.PaneID
 			target.Session = strings.TrimSpace(binding.Session)
-			target.SessionKind = strings.TrimSpace(binding.SessionKind)
+			target.SessionLocalFile = seatSessionIsLocalFile(role.Pane, binding.SessionKind)
 			return target, nil
 		}
 	}
@@ -1754,16 +1757,29 @@ func resolveOrgRecycleTarget(ctx context.Context, store *db.Store, cfg config.Or
 			if strings.HasPrefix(otherPane, "agent:") {
 				otherAgent := strings.TrimSpace(strings.TrimPrefix(otherPane, "agent:"))
 				if otherAgent != "" {
-					if candidateLabel != "" && candidateLabel == otherAgent {
-						return other.Name, true
-					}
-					if binding, found := snapshot.PaneBindings[other.Name]; found && binding.PaneID == candidatePaneID {
-						return other.Name, true
-					}
-					for _, liveAgent := range snapshot.Agents {
-						if liveAgent.Name == otherAgent && liveAgent.PaneID == candidatePaneID {
+					// Live-name precedence (#2772): when the other role's agent
+					// resolves to a live pane, only that pane is its claim; a
+					// label or a stale recorded identity elsewhere is not.
+					resolved := false
+					if binding, found := snapshot.PaneBindings[other.Name]; found && binding.PaneID != "" {
+						if binding.PaneID == candidatePaneID {
 							return other.Name, true
 						}
+						resolved = true
+					}
+					for _, liveAgent := range snapshot.Agents {
+						if liveAgent.Name == otherAgent && liveAgent.PaneID != "" {
+							if liveAgent.PaneID == candidatePaneID {
+								return other.Name, true
+							}
+							resolved = true
+						}
+					}
+					if resolved {
+						continue
+					}
+					if candidateLabel != "" && candidateLabel == otherAgent {
+						return other.Name, true
 					}
 				}
 			}
@@ -1794,6 +1810,7 @@ func resolveOrgRecycleTarget(ctx context.Context, store *db.Store, cfg config.Or
 					} else {
 						target.PaneID = knownPane
 						target.Session = strings.TrimSpace(known.Session)
+						target.SessionLocalFile = known.SessionLocalFile
 						return target, nil
 					}
 				} else {
@@ -1838,8 +1855,12 @@ func resolveOrgRecycleModel(ctx context.Context, store *db.Store, role config.Or
 	if configured := strings.TrimSpace(role.Model); configured != "" {
 		return configured
 	}
-	if model := readOMPSessionLastModel(target.SessionKind, target.Session); model != "" {
-		return model
+	// Only a session proven to be a local file is read; without that proof
+	// the agent row below decides (#2772).
+	if target.SessionLocalFile {
+		if model := readOMPSessionLastModel(target.Session); model != "" {
+			return model
+		}
 	}
 	if store != nil {
 		if agent, err := store.GetAgent(ctx, role.Name); err == nil {
@@ -1849,6 +1870,16 @@ func resolveOrgRecycleModel(ctx context.Context, store *db.Store, role config.Or
 		}
 	}
 	return ""
+}
+
+// seatSessionIsLocalFile reports whether a session Herdr reported for a seat
+// bound as binding is proven to be a local omp session file: a remote binding's
+// session names a file on another machine, and only file kinds are files.
+func seatSessionIsLocalFile(binding, kind string) bool {
+	if _, _, remote := cockpit.RemoteBinding(strings.TrimSpace(binding)); remote {
+		return false
+	}
+	return isLocalOMPSessionKind(kind)
 }
 
 func isLocalOMPSessionKind(kind string) bool {
@@ -1863,12 +1894,10 @@ func isLocalOMPSessionKind(kind string) bool {
 // readOMPSessionLastModel reads a local omp session .jsonl file and returns the
 // last active model recorded by a `model_change` event (e.g.
 // "anthropic/claude-opus-5-5"), falling back to the last assistant message's
-// provider/model when no `model_change` entry is present. Non-file session
-// kinds, relative/opaque references, and non-regular files are ignored.
-func readOMPSessionLastModel(kind, path string) string {
-	if !isLocalOMPSessionKind(kind) {
-		return ""
-	}
+// provider/model when no `model_change` entry is present. Callers establish the
+// session's local-file provenance first; relative/opaque references and
+// non-regular files are ignored here.
+func readOMPSessionLastModel(path string) string {
 	path = strings.TrimSpace(path)
 	if path == "" || !filepath.IsAbs(path) || !strings.EqualFold(filepath.Ext(path), ".jsonl") {
 		return ""

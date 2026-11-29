@@ -3521,4 +3521,10 @@ ALTER TABLE resource_locks ADD COLUMN owner_pid_namespace TEXT NOT NULL DEFAULT 
 	`
 ALTER TABLE cleanup_obligations ADD COLUMN preservation_backoff_until TEXT NOT NULL DEFAULT '';
 	`,
+	// #2772: whether a recorded seat session was proven to be a local omp
+	// session file. Existing rows default to no proof, so `org recycle` reads
+	// their model from the agent row rather than opening an unproven path.
+	`
+ALTER TABLE org_seat_agent_identity ADD COLUMN session_local_file INTEGER NOT NULL DEFAULT 0;
+	`,
 }
