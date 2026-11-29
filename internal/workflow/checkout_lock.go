@@ -3,9 +3,11 @@ package workflow
 import (
 	"context"
 	"crypto/rand"
+	"database/sql"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -18,6 +20,11 @@ const (
 	checkoutMutationWaitTimeout = 2 * time.Minute
 	checkoutMutationWaitBackoff = 100 * time.Millisecond
 	checkoutMutationBusyMessage = "This checkout is already being mutated by another Gitmoot task. Run tasks sequentially or enable per-task worktrees for parallel implementation."
+	// checkoutMutationDeadHolderGrace is how long after acquisition a lock
+	// whose holder process is gone still blocks (#2700). A SIGKILLed holder's
+	// `git` child is not killed with it and finishes its one command well
+	// inside this; git's own .lock files serialize any remaining overlap.
+	checkoutMutationDeadHolderGrace = 5 * time.Minute
 )
 
 // AcquireCheckoutMutationLock is the EXPORTED seam for out-of-package callers (the
@@ -60,14 +67,21 @@ func acquireCheckoutMutationLock(ctx context.Context, store *db.Store, checkoutP
 	if err != nil {
 		return nil, key, err
 	}
-	acquired, err := store.AcquireResourceLock(ctx, db.ResourceLock{
-		ResourceKey: key,
-		OwnerJobID:  ownerID,
-		OwnerToken:  token,
-		ExpiresAt:   now.UTC().Add(checkoutMutationLockTTL).Format(time.RFC3339Nano),
-	}, now.UTC())
+	acquired, err := tryAcquireCheckoutMutationLock(ctx, store, key, ownerID, token, now)
 	if err != nil {
 		return nil, key, err
+	}
+	if !acquired {
+		reclaimed, err := reclaimDeadCheckoutMutationLock(ctx, store, key, now)
+		if err != nil {
+			return nil, key, err
+		}
+		if reclaimed {
+			acquired, err = tryAcquireCheckoutMutationLock(ctx, store, key, ownerID, token, now)
+			if err != nil {
+				return nil, key, err
+			}
+		}
 	}
 	if !acquired {
 		return nil, key, BlockedError{Reason: checkoutMutationBusyMessage}
@@ -78,6 +92,86 @@ func acquireCheckoutMutationLock(ctx context.Context, store *db.Store, checkoutP
 		_, err := store.ReleaseResourceLock(releaseCtx, key, ownerID, token)
 		return err
 	}, key, nil
+}
+
+// tryAcquireCheckoutMutationLock inserts the lock row stamped with this process's
+// pid, pid namespace, hostname and boot id, so a waiter can tell a holder that
+// died mid-hold (a killed `review request` during worktree allocation, #2700)
+// from a live one.
+func tryAcquireCheckoutMutationLock(ctx context.Context, store *db.Store, key string, ownerID string, token string, now time.Time) (bool, error) {
+	hostname, _ := os.Hostname()
+	return store.AcquireResourceLock(ctx, db.ResourceLock{
+		ResourceKey:       key,
+		OwnerJobID:        ownerID,
+		OwnerToken:        token,
+		OwnerPID:          int64(os.Getpid()),
+		OwnerHostname:     strings.TrimSpace(hostname),
+		OwnerBootID:       db.BootID(),
+		OwnerPIDNamespace: currentPIDNamespace(),
+		ExpiresAt:         now.UTC().Add(checkoutMutationLockTTL).Format(time.RFC3339Nano),
+	}, now.UTC())
+}
+
+// reclaimDeadCheckoutMutationLock deletes the checkout-mutation lock on key when
+// its holder is provably dead, and reports whether it did (#2700). A holder that
+// dies between acquire and release leaves a row nothing can release, which
+// otherwise blocks every worktree allocation on that checkout for the full TTL.
+//
+// The row must record a pid, a boot id and our hostname (a container shares the
+// kernel's boot id but not its hostname), and we must know our own boot id. Then
+// the holder is dead when either:
+//   - its boot id differs: the host rebooted, so it and any child are gone; or
+//   - it is our boot and our pid namespace, its pid is gone, and it took the
+//     lock at least checkoutMutationDeadHolderGrace ago. The grace covers a
+//     `git` child the holder started, which outlives a SIGKILLed parent. It is a
+//     bound, not a proof: the holder's children cannot be enumerated reliably
+//     (they share a process group with whatever shell started it, and another
+//     process's cwd is unreadable inside a sandbox), and git's own lock files
+//     keep an overlapping command from corrupting the repository.
+//
+// Anything else waits on the lease as before: an unstamped legacy row, another
+// hostname or pid namespace, and a reused pid (reads as live). The facts come
+// from one row read, and the delete is conditional on that row's owner token,
+// so a row replaced in between is never removed.
+func reclaimDeadCheckoutMutationLock(ctx context.Context, store *db.Store, key string, now time.Time) (bool, error) {
+	bootID := db.BootID()
+	hostname, _ := os.Hostname()
+	hostname = strings.TrimSpace(hostname)
+	if bootID == "" || hostname == "" {
+		return false, nil
+	}
+	owner, err := store.GetResourceLockOwner(ctx, key)
+	if errors.Is(err, sql.ErrNoRows) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	ownerBootID := strings.TrimSpace(owner.OwnerBootID)
+	if owner.OwnerPID <= 0 || ownerBootID == "" || strings.TrimSpace(owner.OwnerHostname) != hostname {
+		return false, nil
+	}
+	if ownerBootID == bootID {
+		namespace := currentPIDNamespace()
+		if namespace == "" || strings.TrimSpace(owner.OwnerPIDNamespace) != namespace || defaultOwnerPIDLive(owner.OwnerPID) {
+			return false, nil
+		}
+		acquired, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(owner.AcquiredAt))
+		if err != nil || now.Sub(acquired) < checkoutMutationDeadHolderGrace {
+			return false, nil
+		}
+	}
+	return store.ReleaseResourceLock(ctx, key, owner.OwnerJobID, owner.OwnerToken)
+}
+
+// currentPIDNamespace is this process's pid namespace identity, or "" when it
+// cannot be read (non-Linux).
+func currentPIDNamespace() string {
+	namespace, err := os.Readlink("/proc/self/ns/pid")
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(namespace)
 }
 
 func acquireCheckoutMutationLockWithWait(ctx context.Context, store *db.Store, checkoutPath string, ownerID string, now time.Time) (func(context.Context) error, string, error) {
@@ -158,7 +252,7 @@ func checkoutMutationLockKey(checkoutPath string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("normalize checkout path: %w", err)
 	}
-	return "checkout-mutation:" + filepath.Clean(absolute), nil
+	return db.CheckoutMutationLockKeyPrefix + filepath.Clean(absolute), nil
 }
 
 func newCheckoutMutationOwnerToken() (string, error) {

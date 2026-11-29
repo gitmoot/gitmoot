@@ -245,10 +245,15 @@ type ResourceLock struct {
 	// deliberately kept OUT of the shared 9-column lock SELECTs (targeted reads
 	// only) so their scan arity is unchanged.
 	OwnerBootID string
-	CommandHash string
-	AcquiredAt  string
-	UpdatedAt   string
-	ExpiresAt   string
+	// OwnerPIDNamespace is the acquiring process's /proc/self/ns/pid link
+	// (#2700). A pid names a process only inside its own namespace, so a holder
+	// is judged dead by pid only from the same namespace. "" means unrecorded.
+	// Like OwnerBootID it is kept out of the shared lock SELECTs.
+	OwnerPIDNamespace string
+	CommandHash       string
+	AcquiredAt        string
+	UpdatedAt         string
+	ExpiresAt         string
 }
 
 type MergeGate struct {

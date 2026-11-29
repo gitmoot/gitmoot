@@ -82,6 +82,84 @@ func TestAcquireCheckoutMutationLockWithWaitBudgetTimesOutWhenLocked(t *testing.
 	}
 }
 
+// A holder that died between acquire and release (#2700: a killed `review
+// request` mid-allocation) must not block the checkout for the whole TTL, while
+// a holder that may be alive must still block.
+func TestCheckoutMutationLockReclaimsOnlyProvablyDeadHolder(t *testing.T) {
+	bootID := db.BootID()
+	hostname, _ := os.Hostname()
+	namespace := currentPIDNamespace()
+	if bootID == "" || strings.TrimSpace(hostname) == "" || namespace == "" {
+		t.Skip("needs a boot id, hostname and pid namespace (Linux)")
+	}
+	dead := exec.Command("true")
+	if err := dead.Run(); err != nil {
+		t.Fatalf("run true: %v", err)
+	}
+	deadPID := int64(dead.Process.Pid)
+	for _, tc := range []struct {
+		name        string
+		pid         int64
+		hostname    string
+		bootID      string
+		namespace   string
+		heldFor     time.Duration
+		wantAcquire bool
+	}{
+		{name: "dead pid this boot", pid: deadPID, hostname: hostname, bootID: bootID, namespace: namespace, heldFor: 10 * time.Minute, wantAcquire: true},
+		// A SIGKILLed holder's `git` child outlives it; the grace covers that.
+		{name: "dead pid within the grace", pid: deadPID, hostname: hostname, bootID: bootID, namespace: namespace, heldFor: time.Minute},
+		{name: "previous boot", pid: int64(os.Getpid()), hostname: hostname, bootID: "previous-" + bootID, heldFor: time.Minute, wantAcquire: true},
+		{name: "live pid", pid: int64(os.Getpid()), hostname: hostname, bootID: bootID, namespace: namespace, heldFor: 10 * time.Minute},
+		{name: "other host", pid: deadPID, hostname: "elsewhere-" + hostname, bootID: bootID, namespace: namespace, heldFor: 10 * time.Minute},
+		{name: "other pid namespace", pid: deadPID, hostname: hostname, bootID: bootID, namespace: "pid:[1]", heldFor: 10 * time.Minute},
+		{name: "unrecorded pid namespace", pid: deadPID, hostname: hostname, bootID: bootID, heldFor: 10 * time.Minute},
+		{name: "unstamped legacy row", pid: 0, hostname: "", bootID: "", heldFor: 10 * time.Minute},
+		{name: "no boot id", pid: deadPID, hostname: hostname, bootID: "", namespace: namespace, heldFor: 10 * time.Minute},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			store := openEngineStore(t)
+			checkout := t.TempDir()
+			key, err := checkoutMutationLockKey(checkout)
+			if err != nil {
+				t.Fatalf("checkoutMutationLockKey: %v", err)
+			}
+			if acquired, err := store.AcquireResourceLock(ctx, db.ResourceLock{
+				ResourceKey:       key,
+				OwnerJobID:        "worktree:gone/readonly-seat",
+				OwnerToken:        "holder-token",
+				OwnerPID:          tc.pid,
+				OwnerHostname:     tc.hostname,
+				OwnerBootID:       tc.bootID,
+				OwnerPIDNamespace: tc.namespace,
+				ExpiresAt:         time.Now().UTC().Add(time.Hour).Format(time.RFC3339Nano),
+			}, time.Now().UTC().Add(-tc.heldFor)); err != nil || !acquired {
+				t.Fatalf("seed holder: acquired=%v err=%v", acquired, err)
+			}
+
+			release, _, err := acquireCheckoutMutationLockWithWaitBudget(ctx, store, checkout, "worktree:task-1", time.Now().UTC(), 20*time.Millisecond, 5*time.Millisecond)
+			if !tc.wantAcquire {
+				var blocked BlockedError
+				if !errors.As(err, &blocked) {
+					t.Fatalf("err = %v, want BlockedError while the holder may be live", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("acquire over a dead holder: %v", err)
+			}
+			lock, err := store.GetResourceLock(ctx, key)
+			if err != nil || lock.OwnerJobID != "worktree:task-1" || lock.OwnerPID != int64(os.Getpid()) {
+				t.Fatalf("lock after reclaim = %+v err=%v, want owner worktree:task-1 stamped with our pid", lock, err)
+			}
+			if err := release(ctx); err != nil {
+				t.Fatalf("release: %v", err)
+			}
+		})
+	}
+}
+
 func TestDelegationWorktreePath(t *testing.T) {
 	path, err := DelegationWorktreePath("/home/gitmoot", "owner/repo", "job-1", "d1", 0)
 	if err != nil {

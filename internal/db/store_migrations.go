@@ -3510,4 +3510,9 @@ CREATE TABLE hub_writes (
 	`
 CREATE INDEX IF NOT EXISTS idx_jobs_review_lower_repo_state ON jobs(lower(repo), state) WHERE type = 'review';
 	`,
+	// #2700: the pid namespace of a resource lock's owner, so a waiter judges a
+	// holder dead by pid only when both share a namespace.
+	`
+ALTER TABLE resource_locks ADD COLUMN owner_pid_namespace TEXT NOT NULL DEFAULT '';
+	`,
 }
