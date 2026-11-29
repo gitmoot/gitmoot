@@ -2798,6 +2798,32 @@ func TestPullRequestCommentFeedReviewEdges(t *testing.T) {
 			t.Fatalf("next=%v save=%v err=%v, want the stored cursor and no write", next, save, err)
 		}
 	})
+
+	t.Run("failed prune holds the cursor", func(t *testing.T) {
+		store := testStore(t)
+		now := time.Date(2026, 11, 29, 20, 0, 0, 0, time.UTC)
+		cursor := now.Add(-time.Hour)
+		if err := store.UpsertPullRequestCommentPollCursor(ctx, repo.FullName(), cursor); err != nil {
+			t.Fatal(err)
+		}
+		// #5 closed after its thread was read; dropping its record fails (a busy
+		// database, here a trigger).
+		if err := store.SetCommentThread(ctx, repo.FullName(), 5, false); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.ExecForTest(ctx, `CREATE TRIGGER fail_forget BEFORE DELETE ON pr_comment_threads BEGIN SELECT RAISE(ABORT, 'database is locked'); END`); err != nil {
+			t.Fatal(err)
+		}
+		d := Daemon{Repo: repo, Store: store, GitHub: &fakeGitHub{}, Now: func() time.Time { return now }}
+		if err := d.PollOnce(ctx); err == nil {
+			t.Fatal("PollOnce hid the failed prune")
+		}
+		// Kept, the stale record would skip #5's full read on reopen, so the feed
+		// must still cover comments made while it was closed.
+		if after, _, _ := store.GetPullRequestCommentPollCursor(ctx, repo.FullName()); !after.Equal(cursor) {
+			t.Fatalf("PR cursor after a failed prune = %v, want %v kept", after, cursor)
+		}
+	})
 }
 
 // TestPollOnceRereadsLongCommentThreadsEveryPoll covers the #2792 round-3 and

@@ -230,10 +230,14 @@ func (d Daemon) PollOnce(ctx context.Context) error {
 	// Threads read and handled while open; see pr_comment_threads. An open PR
 	// without a record (new or reopened) and a long thread are read whatever the
 	// feed shows. Loaded even with no open PR, so closed PRs' records are dropped
-	// below. A load failure leaves the map empty, which reads every open PR.
+	// below. A load failure leaves the map empty, which reads every open PR, and
+	// holds the cursor: closed PRs' records could not be dropped.
 	threads, err := d.Store.ListCommentThreads(ctx, d.Repo.FullName())
-	if err != nil && firstErr == nil {
-		firstErr = err
+	if err != nil {
+		saveCommentCursor = false
+		if firstErr == nil {
+			firstErr = err
+		}
 	}
 	openBranches := map[string]struct{}{}
 	openPullNumbers := map[int64]struct{}{}
@@ -339,11 +343,15 @@ func (d Daemon) PollOnce(ctx context.Context) error {
 	}
 	// A closed PR's record is dropped, so reopening it reads the whole thread:
 	// comments made while it was closed, or a command a long read missed, may sit
-	// behind the feed cursor.
+	// behind the feed cursor. A record that could not be dropped holds the cursor,
+	// so the feed still shows comments made while the PR was closed.
 	for number := range threads {
 		if _, open := openPullNumbers[number]; !open {
-			if err := d.Store.ForgetCommentThread(ctx, d.Repo.FullName(), number); err != nil && firstErr == nil {
-				firstErr = err
+			if err := d.Store.ForgetCommentThread(ctx, d.Repo.FullName(), number); err != nil {
+				saveCommentCursor = false
+				if firstErr == nil {
+					firstErr = err
+				}
 			}
 		}
 	}
