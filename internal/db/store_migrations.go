@@ -3527,4 +3527,28 @@ ALTER TABLE cleanup_obligations ADD COLUMN preservation_backoff_until TEXT NOT N
 	`
 ALTER TABLE org_seat_agent_identity ADD COLUMN session_local_file INTEGER NOT NULL DEFAULT 0;
 	`,
+	// #2791: the PR command-comment poller's own cursor. It reads the same
+	// repo-wide comment feed as the #566 issue watcher, but a shared cursor would
+	// let whichever pass ran first move it past comments the other had not read.
+	`
+CREATE TABLE pr_comment_poll_state (
+	repo_full_name TEXT PRIMARY KEY,
+	last_seen_comment_at TEXT NOT NULL DEFAULT '',
+	updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+	`,
+	// #2791: open PRs whose whole comment thread the PR comment poller has read
+	// and handled. A PR without a row (new, or reopened: closing deletes the row)
+	// gets one complete read, because comments made before it was open may sit
+	// behind the feed cursor. long marks a thread whose read came back at least
+	// one full page, so it spans offset pages a deletion can shift; those are
+	// re-read every poll, as every thread was before the feed.
+	`
+CREATE TABLE pr_comment_threads (
+	repo_full_name TEXT NOT NULL,
+	pr_number INTEGER NOT NULL,
+	long INTEGER NOT NULL DEFAULT 0,
+	PRIMARY KEY (repo_full_name, pr_number)
+);
+	`,
 }

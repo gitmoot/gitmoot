@@ -784,8 +784,11 @@ func pollRegisteredReposWithPoller(ctx context.Context, poller registeredRepoPol
 			if err != nil {
 				return wait, err
 			}
+			// A repo with open PRs keeps the base cadence: before the PR comment
+			// feed (#2791) every open PR cost an unconditional comment read, which
+			// kept such a repo from ever counting as idle.
 			idle := result.Conditional.Calls > 0 && result.Conditional.Misses == 0 &&
-				!poller.Inflight.busy(fullName) && queued == 0
+				result.OpenPullRequests == 0 && !poller.Inflight.busy(fullName) && queued == 0
 			if idle {
 				schedule.IdleStreak[fullName]++
 			} else {
@@ -810,6 +813,8 @@ func pollRegisteredReposWithPoller(ctx context.Context, poller registeredRepoPol
 type registeredRepoPollResult struct {
 	LastError   string
 	Conditional github.ConditionalRequestStats
+	// OpenPullRequests is the open-PR count the poll's listing returned.
+	OpenPullRequests int
 }
 
 type conditionalRequestStatsProvider interface {
@@ -902,6 +907,10 @@ func (p registeredRepoPoller) pollRepo(ctx context.Context, repoRecord db.Repo, 
 	if p.WorkspaceReconciler != nil {
 		d.ReconcileOpenPullRequests = p.WorkspaceReconciler(gh, repo)
 	}
+	// runDaemonPollWithTimeout runs the poll inline, so the callback has returned
+	// before the count is read below.
+	openPullRequests := 0
+	d.OnOpenPullRequests = func(n int) { openPullRequests = n }
 	// Bound the poll the same way the single-repo supervisor does (#555 / #536):
 	// this call runs while HOLDING the per-repo checkout lock (deferred Unlock
 	// above), so a wedged PollOnce would hold that lock forever and freeze this
@@ -918,7 +927,7 @@ func (p registeredRepoPoller) pollRepo(ctx context.Context, repoRecord db.Repo, 
 		lastError = err.Error()
 		writeLine(p.Stdout, "%s: %s", repoRecord.FullName(), lastError)
 	}
-	result := registeredRepoPollResult{LastError: lastError}
+	result := registeredRepoPollResult{LastError: lastError, OpenPullRequests: openPullRequests}
 	if provider, ok := gh.(conditionalRequestStatsProvider); ok {
 		result.Conditional = provider.ConditionalRequestStats()
 	}

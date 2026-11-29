@@ -1322,13 +1322,43 @@ func (s *Store) MarkCommentSeenIfNew(ctx context.Context, comment Comment) (bool
 // error: it returns ok=false with a zero time, which the daemon treats as a
 // first-ever poll and seeds a bounded window from `now` (no history backfill).
 func (s *Store) GetIssueCommentPollCursor(ctx context.Context, repoFullName string) (time.Time, bool, error) {
+	return s.getCommentPollCursor(ctx, issueCommentPollTable, repoFullName)
+}
+
+// UpsertIssueCommentPollCursor persists the newest observed comment updated_at for
+// a repo (#566). The time is stored as RFC3339Nano UTC text.
+func (s *Store) UpsertIssueCommentPollCursor(ctx context.Context, repoFullName string, lastSeen time.Time) error {
+	return s.upsertCommentPollCursor(ctx, issueCommentPollTable, repoFullName, lastSeen)
+}
+
+// GetPullRequestCommentPollCursor returns the PR command-comment poller's cursor
+// for a repo (#2791), with the same missing/malformed-row semantics as the issue
+// cursor. The two are separate rows so neither pass can skip the other's comments.
+func (s *Store) GetPullRequestCommentPollCursor(ctx context.Context, repoFullName string) (time.Time, bool, error) {
+	return s.getCommentPollCursor(ctx, pullRequestCommentPollTable, repoFullName)
+}
+
+// UpsertPullRequestCommentPollCursor persists the PR command-comment poller's
+// cursor for a repo (#2791).
+func (s *Store) UpsertPullRequestCommentPollCursor(ctx context.Context, repoFullName string, lastSeen time.Time) error {
+	return s.upsertCommentPollCursor(ctx, pullRequestCommentPollTable, repoFullName, lastSeen)
+}
+
+// The comment-poll cursor tables share one shape and one persistence rule; the
+// helpers below take one of these fixed names, never caller input.
+const (
+	issueCommentPollTable       = "issue_comment_poll_state"
+	pullRequestCommentPollTable = "pr_comment_poll_state"
+)
+
+func (s *Store) getCommentPollCursor(ctx context.Context, table, repoFullName string) (time.Time, bool, error) {
 	repoFullName = strings.TrimSpace(repoFullName)
 	if repoFullName == "" {
 		return time.Time{}, false, errors.New("repo full name is required")
 	}
-	row := s.db.QueryRowContext(ctx, `SELECT last_seen_comment_at FROM issue_comment_poll_state WHERE repo_full_name = ?`, repoFullName)
 	var raw string
-	if err := row.Scan(&raw); err != nil {
+	query := `SELECT last_seen_comment_at FROM ` + table + ` WHERE repo_full_name = ?`
+	if err := s.db.QueryRowContext(ctx, query, repoFullName).Scan(&raw); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return time.Time{}, false, nil
 		}
@@ -1347,9 +1377,7 @@ func (s *Store) GetIssueCommentPollCursor(ctx context.Context, repoFullName stri
 	return parsed, true, nil
 }
 
-// UpsertIssueCommentPollCursor persists the newest observed comment updated_at for
-// a repo (#566). The time is stored as RFC3339Nano UTC text.
-func (s *Store) UpsertIssueCommentPollCursor(ctx context.Context, repoFullName string, lastSeen time.Time) error {
+func (s *Store) upsertCommentPollCursor(ctx context.Context, table, repoFullName string, lastSeen time.Time) error {
 	repoFullName = strings.TrimSpace(repoFullName)
 	if repoFullName == "" {
 		return errors.New("repo full name is required")
@@ -1358,11 +1386,50 @@ func (s *Store) UpsertIssueCommentPollCursor(ctx context.Context, repoFullName s
 	if !lastSeen.IsZero() {
 		raw = lastSeen.UTC().Format(time.RFC3339Nano)
 	}
-	_, err := s.db.ExecContext(ctx, `INSERT INTO issue_comment_poll_state(repo_full_name, last_seen_comment_at, updated_at)
+	_, err := s.db.ExecContext(ctx, `INSERT INTO `+table+`(repo_full_name, last_seen_comment_at, updated_at)
 		VALUES (?, ?, CURRENT_TIMESTAMP)
 		ON CONFLICT(repo_full_name) DO UPDATE SET
 			last_seen_comment_at = excluded.last_seen_comment_at,
-			updated_at = CURRENT_TIMESTAMP`,
-		repoFullName, raw)
+			updated_at = CURRENT_TIMESTAMP`, repoFullName, raw)
+	return err
+}
+
+// ListCommentThreads returns the PRs of a repo whose comment thread the PR
+// comment poller has read and handled while open (#2791), mapped to whether that
+// read came back at least one full page (long). The poller reads a PR without a
+// record in full, and re-reads long threads every poll, because a deletion
+// between offset pages can shift an unread comment onto a page already read.
+func (s *Store) ListCommentThreads(ctx context.Context, repoFullName string) (map[int64]bool, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT pr_number, long FROM pr_comment_threads WHERE repo_full_name = ?`, strings.TrimSpace(repoFullName))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	threads := map[int64]bool{}
+	for rows.Next() {
+		var number int64
+		var long bool
+		if err := rows.Scan(&number, &long); err != nil {
+			return nil, err
+		}
+		threads[number] = long
+	}
+	return threads, rows.Err()
+}
+
+// SetCommentThread records a PR's comment thread as read, long or not.
+func (s *Store) SetCommentThread(ctx context.Context, repoFullName string, prNumber int64, long bool) error {
+	repoFullName = strings.TrimSpace(repoFullName)
+	if repoFullName == "" {
+		return errors.New("repo full name is required")
+	}
+	_, err := s.db.ExecContext(ctx, `INSERT INTO pr_comment_threads(repo_full_name, pr_number, long) VALUES (?, ?, ?)
+ON CONFLICT(repo_full_name, pr_number) DO UPDATE SET long = excluded.long`, repoFullName, prNumber, long)
+	return err
+}
+
+// ForgetCommentThread drops a PR's record, so a reopened PR is read in full.
+func (s *Store) ForgetCommentThread(ctx context.Context, repoFullName string, prNumber int64) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM pr_comment_threads WHERE repo_full_name = ? AND pr_number = ?`, strings.TrimSpace(repoFullName), prNumber)
 	return err
 }

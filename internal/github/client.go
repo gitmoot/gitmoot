@@ -870,8 +870,11 @@ func isPullRequestAlreadyExists(err error) bool {
 		(strings.Contains(text, "422") && strings.Contains(text, "pull request"))
 }
 
+// ListIssueComments reads one issue or PR conversation whole, in comment order,
+// CommentPageSize per page: a thread shorter than that is one request, so no
+// concurrent edit can shift a comment between pages of the read (#2791).
 func (c *GhClient) ListIssueComments(ctx context.Context, repo Repository, issueNumber int64) ([]IssueComment, error) {
-	comments, err := apiPaginatedJSON[IssueComment](ctx, c, endpoint(repo, "issues", issueNumber, "comments"))
+	comments, err := apiPaginatedJSON[IssueComment](ctx, c, endpoint(repo, "issues", issueNumber, "comments")+"?per_page="+strconv.Itoa(CommentPageSize))
 	return dedupeComments(comments), err
 }
 
@@ -894,13 +897,14 @@ func (c *GhClient) ListIssueComments(ctx context.Context, repo Repository, issue
 // `since`, so steady-state polling is a single fixed request rather than
 // re-paginating the repo's entire comment history. A zero `since` omits the
 // filter (the caller seeds a bounded window on first poll, so this is only a
-// safety fallback).
+// safety fallback). A result of CommentPageSize comments may be truncated;
+// callers that need completeness must treat it that way.
 func (c *GhClient) ListRepoIssueComments(ctx context.Context, repo Repository, since time.Time) ([]IssueComment, error) {
 	args := []string{
 		"-X", "GET", endpoint(repo, "issues", "comments"),
 		"-f", "sort=updated",
 		"-f", "direction=asc",
-		"-f", "per_page=100",
+		"-f", "per_page=" + strconv.Itoa(CommentPageSize),
 	}
 	if !since.IsZero() {
 		args = append(args, "-f", "since="+since.UTC().Format(time.RFC3339))
@@ -914,6 +918,10 @@ func (c *GhClient) ListRepoIssueComments(ctx context.Context, repo Repository, s
 	}
 	return dedupeComments(comments), err
 }
+
+// CommentPageSize is the page size of both comment reads: the one page
+// ListRepoIssueComments returns, and each page of ListIssueComments.
+const CommentPageSize = 100
 
 func (c *GhClient) PostIssueComment(ctx context.Context, repo Repository, issueNumber int64, body string) (IssueComment, error) {
 	var comment IssueComment
