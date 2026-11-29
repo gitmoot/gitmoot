@@ -1840,7 +1840,7 @@ func TestRunOrgRecycleSurfacesHerdrStderrAndSanitizesBootPrompt(t *testing.T) {
 		return binDir
 	}
 
-	t.Run("sanitizes multiline boot prompt for herdr agent start", func(t *testing.T) {
+	t.Run("sanitizes multiline boot prompt and sends it after the launch", func(t *testing.T) {
 		argsFile := filepath.Join(t.TempDir(), "args.txt")
 		writeFakeHerdr(t, fmt.Sprintf(`#!/bin/sh
 if [ "$1" = "api" ] && [ "$2" = "snapshot" ]; then
@@ -1851,7 +1851,7 @@ if [ "$1" = "agent" ] && [ "$2" = "list" ]; then
   printf '{"result":{"agents":[]}}\n'
   exit 0
 fi
-if [ "$1" = "agent" ] && [ "$2" = "start" ]; then
+if [ "$1" = "agent" ] && { [ "$2" = "start" ] || [ "$2" = "prompt" ]; }; then
   for arg in "$@"; do
     cleaned=$(printf '%%s' "$arg" | tr -d '\000-\037\177')
     if [ "$cleaned" != "$arg" ]; then
@@ -1876,7 +1876,7 @@ exit 1
 			t.Fatal(err)
 		}
 		got := string(rawArgs)
-		if !strings.Contains(got, "role: owner") || !strings.Contains(got, "handoff: Line one.; Line two.") {
+		if !strings.Contains(got, "role: owner") || !strings.Contains(got, "handoff: Line one.; Line two.") || !strings.Contains(got, "prompt\nw1:p2\n") {
 			t.Fatalf("captured herdr args = %q", got)
 		}
 	})
@@ -1908,7 +1908,7 @@ exit 1
 		for _, want := range []string{
 			"agent_pane_busy",
 			"agent target pane w1:p2 is not an available shell",
-			"herdr agent start owner --kind omp --pane w1:p2 --timeout 30000 --",
+			"herdr agent start owner --kind omp --pane w1:p2 --timeout 60000",
 		} {
 			if !strings.Contains(errText, want) {
 				t.Fatalf("stderr = %q, want containing %q", errText, want)
@@ -2106,7 +2106,7 @@ if [ "$1" = "agent" ] && [ "$2" = "list" ]; then
   printf '{"result":{"agents":[{"name":"owner","pane_id":"w1:p2","agent_session":{"kind":"id","value":%q}}]}}\n'
   exit 0
 fi
-if [ "$1" = "agent" ] && [ "$2" = "start" ]; then
+if [ "$1" = "agent" ] && { [ "$2" = "start" ] || [ "$2" = "prompt" ]; }; then
   for arg in "$@"; do
     printf '%%s\n' "$arg" >> %q
   done
