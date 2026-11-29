@@ -1497,7 +1497,7 @@ func TestRunOrgRecycleResolvesExitedRegisteredSeat(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := store.RecordOrgSeatAgentIdentity(context.Background(), "owner", "owner", "w1:pDK", "", now); err != nil {
+		if err := store.RecordOrgSeatAgentIdentity(context.Background(), "owner", "owner", "w1:pDK", "", false, now); err != nil {
 			store.Close()
 			t.Fatal(err)
 		}
@@ -1553,7 +1553,7 @@ func TestRunOrgRecycleResolvesExitedRegisteredSeat(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := store.RecordOrgSeatAgentIdentity(context.Background(), "owner", "owner", "w1:pDK", "", now); err != nil {
+		if err := store.RecordOrgSeatAgentIdentity(context.Background(), "owner", "owner", "w1:pDK", "", false, now); err != nil {
 			store.Close()
 			t.Fatal(err)
 		}
@@ -1647,7 +1647,7 @@ func TestRunOrgRecycleResolvesExitedRegisteredSeat(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := store.RecordOrgSeatAgentIdentity(context.Background(), "owner", "owner", "w1:pDK", "", now); err != nil {
+		if err := store.RecordOrgSeatAgentIdentity(context.Background(), "owner", "owner", "w1:pDK", "", false, now); err != nil {
 			store.Close()
 			t.Fatal(err)
 		}
@@ -1747,7 +1747,7 @@ func TestRunOrgRecycleResolvesExitedRegisteredSeat(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if err := store.RecordOrgSeatAgentIdentity(context.Background(), "owner", "shared", "w1:pDK", "", now); err != nil {
+				if err := store.RecordOrgSeatAgentIdentity(context.Background(), "owner", "shared", "w1:pDK", "", false, now); err != nil {
 					store.Close()
 					t.Fatal(err)
 				}
@@ -1797,7 +1797,7 @@ func TestRunOrgRecycleResolvesExitedRegisteredSeat(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := store.RecordOrgSeatAgentIdentity(context.Background(), "owner", "shared", "w1:pDK", "", now); err != nil {
+		if err := store.RecordOrgSeatAgentIdentity(context.Background(), "owner", "shared", "w1:pDK", "", false, now); err != nil {
 			store.Close()
 			t.Fatal(err)
 		}
@@ -1936,7 +1936,7 @@ func TestRunOrgRecyclePreservesModelOrWarns(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := store.RecordOrgSeatAgentIdentity(context.Background(), "owner", "owner", "w1:pDK", sessionFile, now); err != nil {
+		if err := store.RecordOrgSeatAgentIdentity(context.Background(), "owner", "owner", "w1:pDK", sessionFile, true, now); err != nil {
 			store.Close()
 			t.Fatal(err)
 		}
@@ -1986,7 +1986,7 @@ func TestRunOrgRecyclePreservesModelOrWarns(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := store.RecordOrgSeatAgentIdentity(context.Background(), "owner", "owner", "w1:p2", sessionFile, now); err != nil {
+		if err := store.RecordOrgSeatAgentIdentity(context.Background(), "owner", "owner", "w1:p2", sessionFile, true, now); err != nil {
 			store.Close()
 			t.Fatal(err)
 		}
@@ -2041,7 +2041,7 @@ func TestRunOrgRecyclePreservesModelOrWarns(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := store.RecordOrgSeatAgentIdentity(context.Background(), "owner", "old-agent", "w1:pOld", oldSessionFile, now); err != nil {
+		if err := store.RecordOrgSeatAgentIdentity(context.Background(), "owner", "old-agent", "w1:pOld", oldSessionFile, true, now); err != nil {
 			store.Close()
 			t.Fatal(err)
 		}
@@ -2149,7 +2149,7 @@ exit 1
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := store.RecordOrgSeatAgentIdentity(context.Background(), "owner", "owner", "w1:pDK", "opaque-session.jsonl", now); err != nil {
+		if err := store.RecordOrgSeatAgentIdentity(context.Background(), "owner", "owner", "w1:pDK", "opaque-session.jsonl", true, now); err != nil {
 			store.Close()
 			t.Fatal(err)
 		}
@@ -2179,6 +2179,109 @@ exit 1
 		}
 		if len(requests) != 1 || requests[0].Model != "anthropic/claude-agent-row" {
 			t.Fatalf("requests = %+v, want fallback Model=anthropic/claude-agent-row", requests)
+		}
+	})
+}
+
+// #2772: a session path is read for the model only with local-file proof, and
+// a role whose agent is live elsewhere does not claim a pane by its label.
+func TestRunOrgRecycleSessionProvenanceAndLivePrecedence(t *testing.T) {
+	now := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+	writeSession := func(t *testing.T) string {
+		t.Helper()
+		sessionFile := filepath.Join(t.TempDir(), "session.jsonl")
+		if err := os.WriteFile(sessionFile, []byte(`{"type":"model_change","model":"openai-codex/gpt-from-file"}`+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return sessionFile
+	}
+	seed := func(t *testing.T, paths config.Paths, record func(*db.Store) error) {
+		t.Helper()
+		store, err := dbtest.Open(t, paths.Database)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close()
+		if err := store.UpsertAgent(context.Background(), db.Agent{Name: "owner", Role: "owner", Runtime: "omp", Model: "anthropic/claude-agent-row"}); err != nil {
+			t.Fatal(err)
+		}
+		if record != nil {
+			if err := record(store); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	run := func(t *testing.T, home string, snapshot org.Snapshot, extra ...string) ([]org.RecycleRequest, string) {
+		t.Helper()
+		var requests []org.RecycleRequest
+		withOrgProvider(t, orgFixtureProvider{
+			snapshot: snapshot,
+			recycle: func(_ context.Context, req org.RecycleRequest) error {
+				requests = append(requests, req)
+				return nil
+			},
+		})
+		var stdout, stderr bytes.Buffer
+		args := append([]string{"owner", "--kind", "omp", "--handoff", "Continue.", "--home", home}, extra...)
+		if code := runOrgRecycle(args, &stdout, &stderr); code != 0 {
+			t.Fatalf("code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+		}
+		return requests, stderr.String()
+	}
+
+	t.Run("identity session without local-file proof is not opened", func(t *testing.T) {
+		home, paths := setupOrgRecycleHome(t, "agent:owner")
+		sessionFile := writeSession(t)
+		seed(t, paths, func(store *db.Store) error {
+			return store.RecordOrgSeatAgentIdentity(context.Background(), "owner", "owner", "w1:pDK", sessionFile, false, now)
+		})
+		requests, _ := run(t, home, org.Snapshot{
+			States:       map[string]org.RoleLiveState{"owner": {State: org.StateUnknown}},
+			PaneBindings: map[string]org.PaneBinding{"owner": {Detail: `no Herdr pane bound as "agent:owner"`}},
+			Panes:        []org.LivePane{{PaneID: "w1:pDK", Label: "owner"}},
+		})
+		if len(requests) != 1 || requests[0].Pane != "w1:pDK" || requests[0].Model != "anthropic/claude-agent-row" {
+			t.Fatalf("requests = %+v, want Pane=w1:pDK Model=anthropic/claude-agent-row", requests)
+		}
+	})
+
+	t.Run("explicit local pane does not read a remote binding's session", func(t *testing.T) {
+		home, paths := setupOrgRecycleHome(t, "agent:peer/owner")
+		sessionFile := writeSession(t)
+		seed(t, paths, nil)
+		requests, _ := run(t, home, org.Snapshot{
+			States: map[string]org.RoleLiveState{"owner": {State: org.StateIdle}},
+			PaneBindings: map[string]org.PaneBinding{"owner": {
+				PaneID: "w1:p2", AgentName: "owner", Session: sessionFile, SessionKind: "",
+			}},
+		}, "--pane", "w1:p2")
+		if len(requests) != 1 || requests[0].Pane != "w1:p2" || requests[0].Model != "anthropic/claude-agent-row" {
+			t.Fatalf("requests = %+v, want Pane=w1:p2 Model=anthropic/claude-agent-row", requests)
+		}
+	})
+
+	t.Run("label does not override another role's live binding", func(t *testing.T) {
+		home, paths := setupOrgRecycleHome(t, "agent:owner")
+		file, err := os.OpenFile(paths.ConfigFile, os.O_APPEND|os.O_WRONLY, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := file.WriteString("\n[org.roles.\"other\"]\nparent = \"owner\"\nscope = [\"*\"]\nmerge_rule = \"owner\"\npane = \"agent:other\"\n"); err != nil {
+			file.Close()
+			t.Fatal(err)
+		}
+		file.Close()
+		seed(t, paths, func(store *db.Store) error {
+			return store.RecordOrgSeatAgentIdentity(context.Background(), "owner", "owner", "w1:p1", "", false, now)
+		})
+		requests, _ := run(t, home, org.Snapshot{
+			States:       map[string]org.RoleLiveState{"owner": {State: org.StateUnknown}, "other": {State: org.StateIdle}},
+			PaneBindings: map[string]org.PaneBinding{"owner": {Detail: `no Herdr pane bound as "agent:owner"`}},
+			Panes:        []org.LivePane{{PaneID: "w1:p1", Label: "other"}, {PaneID: "w1:p2", Label: "work"}},
+			Agents:       []org.LiveAgent{{Name: "other", PaneID: "w1:p2"}},
+		})
+		if len(requests) != 1 || requests[0].Pane != "w1:p1" {
+			t.Fatalf("requests = %+v, want Pane=w1:p1", requests)
 		}
 	})
 }

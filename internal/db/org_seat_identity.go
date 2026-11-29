@@ -11,15 +11,18 @@ import (
 
 // OrgSeatAgentIdentity is the last registered agent an "agent:NAME" seat
 // binding resolved to (#2502). Session may be empty when Herdr reported none;
-// an empty session is never proof of identity. AlertedBinding is the binding
-// whose unresolved state was already reported to the seat's parent.
+// an empty session is never proof of identity. SessionLocalFile records that
+// Session was proven to be a local omp session file when it was observed
+// (#2772); rows recorded before that carry no such proof. AlertedBinding is
+// the binding whose unresolved state was already reported to the seat's parent.
 type OrgSeatAgentIdentity struct {
-	Role           string
-	AgentName      string
-	PaneID         string
-	Session        string
-	ObservedAt     string
-	AlertedBinding string
+	Role             string
+	AgentName        string
+	PaneID           string
+	Session          string
+	SessionLocalFile bool
+	ObservedAt       string
+	AlertedBinding   string
 }
 
 // GetOrgSeatAgentIdentity returns the recorded identity; ok is false when none
@@ -27,9 +30,9 @@ type OrgSeatAgentIdentity struct {
 func (s *Store) GetOrgSeatAgentIdentity(ctx context.Context, role string) (OrgSeatAgentIdentity, bool, error) {
 	var id OrgSeatAgentIdentity
 	err := s.db.QueryRowContext(ctx, `
-SELECT role, agent_name, pane_id, session, observed_at, alerted_binding
+SELECT role, agent_name, pane_id, session, session_local_file, observed_at, alerted_binding
 FROM org_seat_agent_identity WHERE role = ?`, role).Scan(
-		&id.Role, &id.AgentName, &id.PaneID, &id.Session, &id.ObservedAt, &id.AlertedBinding)
+		&id.Role, &id.AgentName, &id.PaneID, &id.Session, &id.SessionLocalFile, &id.ObservedAt, &id.AlertedBinding)
 	if errors.Is(err, sql.ErrNoRows) {
 		return OrgSeatAgentIdentity{}, false, nil
 	}
@@ -38,14 +41,16 @@ FROM org_seat_agent_identity WHERE role = ?`, role).Scan(
 
 // RecordOrgSeatAgentIdentity stores what a seat's binding resolved to now,
 // replacing any older proof (an empty session replaces it with no proof), and
-// ends any unresolved-binding alert episode.
-func (s *Store) RecordOrgSeatAgentIdentity(ctx context.Context, role, agentName, paneID, session string, now time.Time) error {
+// ends any unresolved-binding alert episode. sessionLocalFile states whether
+// session is proven to be a local omp session file.
+func (s *Store) RecordOrgSeatAgentIdentity(ctx context.Context, role, agentName, paneID, session string, sessionLocalFile bool, now time.Time) error {
 	_, err := s.db.ExecContext(ctx, `
-INSERT INTO org_seat_agent_identity (role, agent_name, pane_id, session, observed_at, alerted_binding)
-VALUES (?, ?, ?, ?, ?, '')
+INSERT INTO org_seat_agent_identity (role, agent_name, pane_id, session, session_local_file, observed_at, alerted_binding)
+VALUES (?, ?, ?, ?, ?, ?, '')
 ON CONFLICT(role) DO UPDATE SET agent_name = excluded.agent_name, pane_id = excluded.pane_id,
-	session = excluded.session, observed_at = excluded.observed_at, alerted_binding = ''`,
-		role, agentName, paneID, session, now.UTC().Format(time.RFC3339Nano))
+	session = excluded.session, session_local_file = excluded.session_local_file,
+	observed_at = excluded.observed_at, alerted_binding = ''`,
+		role, agentName, paneID, session, sessionLocalFile && strings.TrimSpace(session) != "", now.UTC().Format(time.RFC3339Nano))
 	return err
 }
 
