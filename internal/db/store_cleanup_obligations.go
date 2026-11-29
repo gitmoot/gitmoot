@@ -199,28 +199,29 @@ func (s *Store) DeferCleanupObligation(ctx context.Context, ownerJobID, expected
 
 }
 
-// DeferCleanupObligationForPreservation is DeferCleanupObligation for a
-// non-blocking evidence-capture failure: it also records nextAttempt as the
-// capture back-off, so replays before then skip the collector (#2761). No other
-// writer sets the back-off, so another deferral reason never suppresses a first
+// DeferCleanupObligationForPreservation reschedules an obligation after a
+// non-blocking evidence-capture failure and records nextAttempt as the capture
+// back-off, so replays before then skip the collector (#2761). No other writer
+// sets the back-off, so another deferral reason never suppresses a first
 // capture, and a hard preservation failure is never mistaken for one.
-func (s *Store) DeferCleanupObligationForPreservation(ctx context.Context, ownerJobID, expectedPath string, reason CleanupObligationReason, now, nextAttempt time.Time) (CleanupObligation, error) {
-	ctx, releaseLifecycle, fenceErr := s.AcquireJobLifecycle(ctx)
-	if fenceErr != nil {
-		return CleanupObligation{}, fenceErr
-	}
-	defer releaseLifecycle()
-	obligation, err := s.DeferCleanupObligation(ctx, ownerJobID, expectedPath, reason, now, nextAttempt)
+//
+// generation is the lifecycle generation whose evidence failed. It is one
+// statement conditional on that generation: when a retry moved the job on in
+// the meantime, nothing is written and the new generation runs its own capture.
+// It reports whether the row was updated.
+func (s *Store) DeferCleanupObligationForPreservation(ctx context.Context, ownerJobID, expectedPath string, generation int64, reason CleanupObligationReason, now, nextAttempt time.Time) (bool, error) {
+	next := cleanupObligationTime(nextAttempt)
+	result, err := s.db.ExecContext(ctx, `
+		UPDATE cleanup_obligations
+		SET state='retryable', reason=?, next_attempt_at=?, preservation_backoff_until=?, updated_at=?
+		WHERE resource_id=? AND lifecycle_generation=? AND state IN ('pending', 'retryable')`,
+		strings.TrimSpace(string(reason)), next, next, cleanupObligationTime(now),
+		CleanupObligationResourceID(ownerJobID, expectedPath), generation)
 	if err != nil {
-		return CleanupObligation{}, err
+		return false, err
 	}
-	if _, err := s.db.ExecContext(ctx, `
-		UPDATE cleanup_obligations SET preservation_backoff_until=?
-		WHERE resource_id=? AND state IN ('pending', 'retryable')`,
-		cleanupObligationTime(nextAttempt), obligation.ResourceID); err != nil {
-		return CleanupObligation{}, err
-	}
-	return s.GetCleanupObligation(ctx, obligation.ResourceID)
+	affected, err := result.RowsAffected()
+	return affected == 1, err
 }
 
 func (s *Store) MarkCleanupObligationRemoved(ctx context.Context, ownerJobID, expectedPath string, now time.Time) (CleanupObligation, error) {

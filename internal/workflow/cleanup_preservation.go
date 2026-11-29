@@ -113,9 +113,11 @@ func (e Engine) publishCleanupArtifacts(ctx context.Context, jobID string) (cont
 			// The collector already recorded its failure on the job. A capture
 			// that failed once tends to fail again, so back off with how long
 			// the cleanup has been pending (#2517); transient gates elsewhere
-			// keep the one-minute retry.
+			// keep the one-minute retry. The back-off binds to the generation
+			// whose capture failed (#2761): a retry that moved the job on keeps
+			// its own first capture.
 			now := e.now().UTC()
-			_, deferErr := e.Store.DeferCleanupObligationForPreservation(context.WithoutCancel(ctx), jobID, payload.WorktreePath,
+			_, deferErr := e.Store.DeferCleanupObligationForPreservation(context.WithoutCancel(ctx), jobID, payload.WorktreePath, job.LifecycleGeneration,
 				db.ClassifyCleanupObligationFailure("preserve", err), now, now.Add(PreservationDeferredRetryDelay(obligation.CreatedAt, now)))
 			return ctx, errors.Join(err, deferErr)
 		}

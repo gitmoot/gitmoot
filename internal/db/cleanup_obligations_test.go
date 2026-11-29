@@ -249,7 +249,11 @@ func TestPreservationBackoffIsWrittenOnlyByCaptureDeferral(t *testing.T) {
 	if err != nil || obligation.PreservationBackoffUntil != "" {
 		t.Fatalf("plain deferral set a capture back-off: %+v %v", obligation, err)
 	}
-	obligation, err = store.DeferCleanupObligationForPreservation(ctx, "job-1", path, CleanupReasonUnknown, now, now.Add(time.Hour))
+	generation := obligation.LifecycleGeneration
+	if wrote, err := store.DeferCleanupObligationForPreservation(ctx, "job-1", path, generation, CleanupReasonUnknown, now, now.Add(time.Hour)); err != nil || !wrote {
+		t.Fatalf("capture deferral wrote=%v err=%v", wrote, err)
+	}
+	obligation, err = store.GetCleanupObligation(ctx, obligation.ResourceID)
 	if err != nil || obligation.PreservationBackoffUntil == "" || obligation.PreservationBackoffUntil != obligation.NextAttemptAt {
 		t.Fatalf("capture deferral recorded no back-off: %+v %v", obligation, err)
 	}
@@ -264,6 +268,15 @@ func TestPreservationBackoffIsWrittenOnlyByCaptureDeferral(t *testing.T) {
 	obligation, err = store.EnsureCleanupObligation(ctx, "job-1", path, now)
 	if err != nil || obligation.PreservationBackoffUntil != "" {
 		t.Fatalf("a new lifecycle generation kept the old capture back-off: %+v %v", obligation, err)
+	}
+	// A capture of the old generation that fails after the retry must not
+	// back off the new generation's first capture.
+	if wrote, err := store.DeferCleanupObligationForPreservation(ctx, "job-1", path, generation, CleanupReasonUnknown, now, now.Add(time.Hour)); err != nil || wrote {
+		t.Fatalf("stale-generation capture deferral wrote=%v err=%v, want no write", wrote, err)
+	}
+	obligation, err = store.GetCleanupObligation(ctx, obligation.ResourceID)
+	if err != nil || obligation.PreservationBackoffUntil != "" {
+		t.Fatalf("stale capture backed off the new generation: %+v %v", obligation, err)
 	}
 }
 
