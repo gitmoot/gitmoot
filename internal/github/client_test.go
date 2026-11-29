@@ -280,34 +280,6 @@ func TestListRepoIssueCommentsZeroSinceOmitsFilter(t *testing.T) {
 		"-f", "sort=updated", "-f", "direction=asc", "-f", "per_page=100")
 }
 
-func TestListRepoIssueCommentsReadsPastAFullPage(t *testing.T) {
-	// A full first page, all inside one second: without page 2 a caller re-asking
-	// from its cursor would see these same 100 rows forever (#2791).
-	rows := make([]string, 0, 100)
-	for id := 1; id <= 100; id++ {
-		rows = append(rows, fmt.Sprintf(`{"id": %d, "body": "x", "issue_url": "https://api.github.com/repos/gitmoot/gitmoot/issues/5", "updated_at": "2026-11-29T20:00:00Z"}`, id))
-	}
-	runner := &fakeRunner{results: []subprocess.Result{
-		{Stdout: "[" + strings.Join(rows, ",") + "]"},
-		{Stdout: `[{"id": 101, "body": "/gitmoot status", "issue_url": "https://api.github.com/repos/gitmoot/gitmoot/issues/7", "updated_at": "2026-11-29T20:00:00Z"}]`},
-	}}
-	client := GhClient{Runner: runner}
-	since := time.Date(2026, 11, 29, 19, 59, 55, 0, time.UTC)
-	comments, err := client.ListRepoIssueComments(context.Background(), Repository{Owner: "gitmoot", Name: "gitmoot"}, since)
-	if err != nil {
-		t.Fatalf("ListRepoIssueComments: %v", err)
-	}
-	if len(comments) != 101 || comments[100].ID != 101 || comments[100].IssueNumber != 7 {
-		t.Fatalf("got %d comments (last %+v), want 101 ending with #7's comment 101", len(comments), comments[len(comments)-1])
-	}
-	if len(runner.calls) != 2 {
-		t.Fatalf("gh calls = %d, want 2 (stop after the short page)", len(runner.calls))
-	}
-	runner.wantArgs(t, 1, "api", "-i", "-X", "GET", "repos/gitmoot/gitmoot/issues/comments",
-		"-f", "sort=updated", "-f", "direction=asc", "-f", "per_page=100",
-		"-f", "since=2026-11-29T19:59:55Z", "-f", "page=2")
-}
-
 func TestPostIssueCommentUsesIssueCommentsEndpoint(t *testing.T) {
 	runner := &fakeRunner{
 		results: []subprocess.Result{{

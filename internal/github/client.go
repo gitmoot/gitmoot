@@ -888,53 +888,36 @@ func (c *GhClient) ListIssueComments(ctx context.Context, repo Repository, issue
 // IssueNumber (parsed from `issue_url`) so callers can group the flat result back
 // by issue/PR.
 //
-// BOUNDED COST: it fetches page 1 with per_page=100 and asks for the next page
-// only while the previous one came back full, up to repoIssueCommentMaxPages, so
-// steady-state polling is one request (304 when nothing changed) rather than a
-// --paginate over the repo's history. Reading past a full page matters: a caller
-// that re-asks from its own cursor would otherwise see the same 100 rows forever
-// when they all fall inside its overlap window (#2791). A backlog beyond the cap
-// drains over successive ticks as the caller advances `since`. A zero `since`
-// omits the filter (the caller seeds a bounded window on first poll, so this is
-// only a safety fallback).
+// BOUNDED COST: like ListRecentClosedPullRequests (#467) it fetches ONE page
+// (apiPageJSON, no --paginate) with per_page=100. With direction=asc a backlog
+// larger than one page is drained across successive ticks as the caller advances
+// `since`, so steady-state polling is a single fixed request rather than
+// re-paginating the repo's entire comment history. A zero `since` omits the
+// filter (the caller seeds a bounded window on first poll, so this is only a
+// safety fallback). A result of RepoIssueCommentPageSize comments may be
+// truncated; callers that need completeness must treat it that way.
 func (c *GhClient) ListRepoIssueComments(ctx context.Context, repo Repository, since time.Time) ([]IssueComment, error) {
 	args := []string{
 		"-X", "GET", endpoint(repo, "issues", "comments"),
 		"-f", "sort=updated",
 		"-f", "direction=asc",
-		"-f", "per_page=" + strconv.Itoa(repoIssueCommentPageSize),
+		"-f", "per_page=" + strconv.Itoa(RepoIssueCommentPageSize),
 	}
 	if !since.IsZero() {
 		args = append(args, "-f", "since="+since.UTC().Format(time.RFC3339))
 	}
 	var comments []IssueComment
-	for page := 1; page <= repoIssueCommentMaxPages; page++ {
-		pageArgs := args
-		if page > 1 {
-			pageArgs = append(append([]string(nil), args...), "-f", "page="+strconv.Itoa(page))
-		}
-		var values []IssueComment
-		var err error
-		if conditionalEnabled() {
-			values, _, err = conditionalPageJSON[IssueComment](ctx, c, repo, pageArgs...)
-		} else {
-			values, err = apiPageJSON[IssueComment](ctx, c, pageArgs...)
-		}
-		if err != nil {
-			return nil, err
-		}
-		comments = append(comments, values...)
-		if len(values) < repoIssueCommentPageSize {
-			break
-		}
+	var err error
+	if conditionalEnabled() {
+		comments, _, err = conditionalPageJSON[IssueComment](ctx, c, repo, args...)
+	} else {
+		comments, err = apiPageJSON[IssueComment](ctx, c, args...)
 	}
-	return dedupeComments(comments), nil
+	return dedupeComments(comments), err
 }
 
-const (
-	repoIssueCommentPageSize = 100
-	repoIssueCommentMaxPages = 10
-)
+// RepoIssueCommentPageSize is the one page ListRepoIssueComments reads.
+const RepoIssueCommentPageSize = 100
 
 func (c *GhClient) PostIssueComment(ctx context.Context, repo Repository, issueNumber int64, body string) (IssueComment, error) {
 	var comment IssueComment

@@ -2581,11 +2581,13 @@ func TestPollIssuesOnceCollapsesToSingleRepoWideCommentCall(t *testing.T) {
 	}
 }
 
-// TestPollOnceReadsPullRequestCommentsFromOneRepoFeed covers #2791: PR command
-// comments come from ONE repo-wide since-bounded call per poll, not a paginated
-// call per open PR, under a cursor of their own; a comment whose handling failed
-// keeps the cursor in place so the next poll retries it.
-func TestPollOnceReadsPullRequestCommentsFromOneRepoFeed(t *testing.T) {
+// TestPollOnceReadsOnlyPullRequestThreadsWithNewComments covers #2791: one
+// repo-wide since-bounded feed call per poll selects the PR threads with new
+// comments, and only those are read (whole, through the per-PR endpoint); an
+// open PR with no new comment costs no per-PR call. The feed keeps its own
+// cursor, a comment whose handling failed keeps the cursor in place, and the
+// cursor never passes the open-PR listing time.
+func TestPollOnceReadsOnlyPullRequestThreadsWithNewComments(t *testing.T) {
 	ctx := context.Background()
 	store := testStore(t)
 	repo := github.Repository{Owner: "gitmoot", Name: "gitmoot"}
@@ -2599,10 +2601,10 @@ func TestPollOnceReadsPullRequestCommentsFromOneRepoFeed(t *testing.T) {
 	client := &fakeGitHub{
 		pulls:       pulls,
 		permissions: map[string]string{"outsider": "read"},
-		repoComments: []github.IssueComment{
-			{ID: 501, IssueNumber: 2, Body: "/gitmoot status", Author: "outsider", UpdatedAt: "2026-11-29T19:58:00Z"},
-			// A comment on a PR that is not open is not routed.
-			{ID: 502, IssueNumber: 9, Body: "/gitmoot status", Author: "outsider", UpdatedAt: "2026-11-29T19:59:00Z"},
+		comments: map[int64][]github.IssueComment{
+			2: {{ID: 501, Body: "/gitmoot status", Author: "outsider", UpdatedAt: "2026-11-29T19:58:00Z"}},
+			// A comment on an issue that is not an open PR selects nothing.
+			9: {{ID: 502, Body: "/gitmoot status", Author: "outsider", UpdatedAt: "2026-11-29T19:59:00Z"}},
 		},
 	}
 	d := Daemon{Repo: repo, Store: store, GitHub: client, Now: func() time.Time { return now }}
@@ -2610,8 +2612,8 @@ func TestPollOnceReadsPullRequestCommentsFromOneRepoFeed(t *testing.T) {
 	if err := d.PollOnce(ctx); err != nil {
 		t.Fatalf("PollOnce: %v", err)
 	}
-	if client.listRepoCommentsCalls != 1 || client.listIssueCommentsCalls != 0 {
-		t.Fatalf("repo-wide calls = %d, per-PR calls = %d; want 1 and 0 for 3 open PRs",
+	if client.listRepoCommentsCalls != 1 || client.listIssueCommentsCalls != 1 {
+		t.Fatalf("feed calls = %d, per-PR calls = %d; want 1 and 1 (only #2 has a new comment)",
 			client.listRepoCommentsCalls, client.listIssueCommentsCalls)
 	}
 	if want := now.Add(-pullRequestCommentSeedWindow - issueCommentPollOverlap); !client.repoCommentsSince[0].Equal(want) {
@@ -2628,20 +2630,23 @@ func TestPollOnceReadsPullRequestCommentsFromOneRepoFeed(t *testing.T) {
 		t.Fatalf("issue cursor ok=%v err=%v; the PR feed must not move the issue watcher's cursor", ok, err)
 	}
 
+	// Nothing new on any open PR: the feed call is the only one.
+	if err := d.PollOnce(ctx); err != nil {
+		t.Fatalf("quiet PollOnce: %v", err)
+	}
+	if client.listIssueCommentsCalls != 1 {
+		t.Fatalf("per-PR calls after a quiet poll = %d, want still 1", client.listIssueCommentsCalls)
+	}
+
 	// A new comment whose ack fails: the poll errors and the cursor stays put.
-	client.repoComments = append(client.repoComments,
-		github.IssueComment{ID: 503, IssueNumber: 3, Body: "/gitmoot status", Author: "outsider", UpdatedAt: "2026-11-29T20:01:00Z"})
+	client.comments[3] = []github.IssueComment{{ID: 503, Body: "/gitmoot status", Author: "outsider", UpdatedAt: "2026-11-29T20:01:00Z"}}
 	client.postErrs = []error{errors.New("rate limited")}
 	if err := d.PollOnce(ctx); err == nil {
 		t.Fatal("PollOnce with a failing ack returned nil, want the error")
 	}
-	if !client.repoCommentsSince[1].Equal(cursor.Add(-issueCommentPollOverlap)) {
-		t.Fatalf("second since = %v, want saved cursor minus overlap %v", client.repoCommentsSince[1], cursor.Add(-issueCommentPollOverlap))
-	}
 	if after, _, _ := store.GetPullRequestCommentPollCursor(ctx, repo.FullName()); !after.Equal(cursor) {
 		t.Fatalf("PR cursor after a failed comment = %v, want %v kept", after, cursor)
 	}
-
 	// The next poll retries it.
 	if err := d.PollOnce(ctx); err != nil {
 		t.Fatalf("retry PollOnce: %v", err)
@@ -2679,18 +2684,21 @@ func TestPollOnceReadsPullRequestCommentsFromOneRepoFeed(t *testing.T) {
 
 // TestPullRequestCommentFeedReviewEdges covers the #2792 review findings: a
 // feed failure does not stop open-PR lifecycle work; a failed first poll retries
-// from the persisted seed, not one recomputed later; a thread runs in comment-ID
-// order whatever the update order; and a PR that opens after the listing keeps
-// its comments inside the next poll's window.
+// from the persisted seed, not one recomputed later; a full (possibly truncated)
+// feed page reads every open PR and moves the cursor to the listing time; and an
+// unchanged cursor is not rewritten.
 func TestPullRequestCommentFeedReviewEdges(t *testing.T) {
 	ctx := context.Background()
 	repo := github.Repository{Owner: "gitmoot", Name: "gitmoot"}
-	pull := github.PullRequest{Number: 4, State: "open", HeadRef: "b-4", HeadRepoFullName: "fork/gitmoot", BaseRef: "main", HeadSHA: "h-4"}
+	pull := func(number int64) github.PullRequest {
+		return github.PullRequest{Number: number, State: "open", HeadRef: fmt.Sprintf("b-%d", number),
+			HeadRepoFullName: "fork/gitmoot", BaseRef: "main", HeadSHA: fmt.Sprintf("h-%d", number)}
+	}
 
 	t.Run("feed error keeps lifecycle", func(t *testing.T) {
 		store := testStore(t)
 		now := time.Date(2026, 11, 29, 20, 0, 0, 0, time.UTC)
-		client := &fakeGitHub{pulls: []github.PullRequest{pull}, repoCommentsErr: errors.New("secondary rate limit")}
+		client := &fakeGitHub{pulls: []github.PullRequest{pull(4)}, repoCommentsErr: errors.New("secondary rate limit")}
 		var reconciled []github.PullRequest
 		d := Daemon{Repo: repo, Store: store, GitHub: client, Now: func() time.Time { return now },
 			ReconcileOpenPullRequests: func(_ context.Context, pulls []github.PullRequest) error {
@@ -2709,11 +2717,11 @@ func TestPullRequestCommentFeedReviewEdges(t *testing.T) {
 		store := testStore(t)
 		now := time.Date(2026, 11, 29, 20, 0, 0, 0, time.UTC)
 		client := &fakeGitHub{
-			pulls:       []github.PullRequest{pull},
+			pulls:       []github.PullRequest{pull(4)},
 			permissions: map[string]string{"outsider": "read"},
 			// Just inside the first poll's 24h seed window.
-			repoComments: []github.IssueComment{{ID: 41, IssueNumber: 4, Body: "/gitmoot status", Author: "outsider", UpdatedAt: "2026-11-28T20:00:30Z"}},
-			postErrs:     []error{errors.New("rate limited")},
+			comments: map[int64][]github.IssueComment{4: {{ID: 41, Body: "/gitmoot status", Author: "outsider", UpdatedAt: "2026-11-28T20:00:30Z"}}},
+			postErrs: []error{errors.New("rate limited")},
 		}
 		d := Daemon{Repo: repo, Store: store, GitHub: client, Now: func() time.Time { return now }}
 		if err := d.PollOnce(ctx); err == nil {
@@ -2732,29 +2740,39 @@ func TestPullRequestCommentFeedReviewEdges(t *testing.T) {
 		}
 	})
 
-	t.Run("thread order and listing cap", func(t *testing.T) {
+	t.Run("full page reads every open PR", func(t *testing.T) {
 		store := testStore(t)
-		listedAt := time.Date(2026, 11, 29, 10, 2, 30, 0, time.UTC)
-		if err := store.UpsertPullRequestCommentPollCursor(ctx, repo.FullName(), listedAt.Add(-time.Minute)); err != nil {
+		now := time.Date(2026, 11, 29, 20, 0, 0, 0, time.UTC)
+		if err := store.UpsertPullRequestCommentPollCursor(ctx, repo.FullName(), now.Add(-time.Hour)); err != nil {
 			t.Fatal(err)
 		}
-		client := &fakeGitHub{repoComments: []github.IssueComment{
-			// Retry posted first (ID 10) but edited later; cancel (ID 20) in between.
-			{ID: 20, IssueNumber: 4, Body: "cancel", UpdatedAt: "2026-11-29T10:02:00Z"},
-			{ID: 10, IssueNumber: 4, Body: "retry", UpdatedAt: "2026-11-29T10:02:10Z"},
-			// After the listing, e.g. on a PR that opened mid-poll.
-			{ID: 30, IssueNumber: 5, Body: "late", UpdatedAt: "2026-11-29T10:02:50Z"},
-		}}
-		d := Daemon{Repo: repo, Store: store, GitHub: client}
-		byNumber, next, save, err := d.pullRequestCommentFeed(ctx, true, listedAt)
-		if err != nil {
-			t.Fatal(err)
+		// A full page of chatter on another issue, all in one second: page one need
+		// not show PR #6's command, and its timestamps cannot be relied on to move a
+		// cursor past the overlap.
+		busy := make([]github.IssueComment, 0, github.RepoIssueCommentPageSize)
+		for id := int64(1); id <= github.RepoIssueCommentPageSize; id++ {
+			busy = append(busy, github.IssueComment{ID: id, Body: "chatter", Author: "bot", UpdatedAt: "2026-11-29T19:30:00Z"})
 		}
-		if thread := byNumber[4]; len(thread) != 2 || thread[0].ID != 10 || thread[1].ID != 20 {
-			t.Fatalf("thread #4 = %+v, want IDs 10 then 20", thread)
+		client := &fakeGitHub{
+			pulls:        []github.PullRequest{pull(4), pull(6)},
+			permissions:  map[string]string{"outsider": "read"},
+			repoComments: busy,
+			comments: map[int64][]github.IssueComment{
+				6: {{ID: 700, Body: "/gitmoot status", Author: "outsider", UpdatedAt: "2026-11-29T19:30:00Z"}},
+			},
 		}
-		if !save || !next.Equal(listedAt) {
-			t.Fatalf("next = %v save=%v, want capped at the listing time %v", next, save, listedAt)
+		d := Daemon{Repo: repo, Store: store, GitHub: client, Now: func() time.Time { return now }}
+		if err := d.PollOnce(ctx); err != nil {
+			t.Fatalf("PollOnce: %v", err)
+		}
+		if client.listIssueCommentsCalls != 2 {
+			t.Fatalf("per-PR calls = %d, want 2 (every open PR on a full page)", client.listIssueCommentsCalls)
+		}
+		if len(client.posted) != 1 || client.posted[0].issueNumber != 6 {
+			t.Fatalf("posted = %+v, want the ack on #6", client.posted)
+		}
+		if after, _, _ := store.GetPullRequestCommentPollCursor(ctx, repo.FullName()); !after.Equal(now) {
+			t.Fatalf("PR cursor after a full page = %v, want the listing time %v", after, now)
 		}
 	})
 
