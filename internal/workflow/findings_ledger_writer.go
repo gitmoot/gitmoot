@@ -464,27 +464,7 @@ func (e Engine) ledgerObservationWithDeclaredState(job db.Job, payload JobPayloa
 			// detail, with the finding text lost.
 			unstructuredLocatorText(wire.locator()),
 		),
-		File: firstNonEmptyLedgerText(
-			strings.TrimSpace(wire.File),
-			pathFromLensEvidence(wire.Evidence),
-			pathFromLensEvidence(wire.Location),
-			// #1936: evidence_locator LAST. A reviewer that cites
-			// "internal/workflow/merge_gate.go: collectImplementerAttribution
-			// (~lines 1436-1449)" and no `file` used to fall through to QUOTED,
-			// which forced its declared `answered` to `open` - so three real
-			// dispositions became three open rows and the gate refused a head
-			// whose reviewer had done the work. Zero STATIC rows had ever reached
-			// answered in this store, against 13 EXECUTED, which is what that
-			// looks like from the outside.
-			//
-			// NO FILESYSTEM CHECK HERE, deliberately: the writer has no tree, which
-			// is the same reason the store boundary does not check either. A
-			// path-SHAPED leading token is enough, because answeredIsMandatory
-			// re-resolves the locator against the head via PathExistsAtHead and
-			// fails the discharge when it has vanished. A locator that is prose
-			// only yields "" here and still lands in QUOTED, now with an event.
-			pathFromLensEvidence(wire.locator()),
-		),
+		File:          ledgerFindingFile(wire),
 		Line:          int64(wire.Line),
 		RelevanceKeys: wire.RelevanceKeys,
 		// ContinuesUID is assigned below, once `declared` exists: whether a uid
@@ -525,68 +505,24 @@ func (e Engine) ledgerObservationWithDeclaredState(job db.Job, payload JobPayloa
 	// they are the two that decide whether an answer counts as one.
 	declared := declaredFindingState(wire)
 	obs.ContinuesUID = continuationUID(wire, declared)
-	obs.State = declared
 	// The reviewer's word, kept beside the state the evidence rules below may
 	// downgrade (#2566): the gate reads State, the design-notes sweep reads
 	// this, so a declared answer the gate still counts open is not filed as an
 	// open design note.
-	obs.DeclaredState = obs.State
+	obs.DeclaredState = declared
 	commands := []string(payload.Result.TestsRun)
-	// THE VERDICT'S OWN evidence FIELD IS THE AUTHORITY, NOT THE LENGTH OF ITS
-	// LIST (#1850 merge-head P1, found by me and ruled on in directive 117886).
-	//
-	// I previously derived EXECUTED from len(tests_run) > 0. That is the classic
-	// instrument error: a field that CAN be filled by something that did not
-	// execute, used as proof that something executed. Main's merge brought the
-	// real discriminator - AgentResult.Evidence, defaulted to static_only with
-	// the stated reason that nothing may read "we could not run the gate" as
-	// "the gate passed" - and my writer did not consult it.
-	//
-	// MEASURED before the fix: a verdict with Evidence=static_only whose
-	// tests_run listed three items, ONE OF THEM "go build -> COULD NOT RUN:
-	// permission denied", was recorded as EXECUTED with count 3, and as a
-	// continuation it DISCHARGED a prior open P1. That is evidence-free
-	// discharge, the exact class this ledger exists to prevent, and the more
-	// scrupulous the static reviewer the stronger its false discharge, because
-	// the acceptance rule asks static reviewers to state what they examined.
-	executed := EvidenceWasExecuted(*payload.Result) && len(commands) > 0
-	switch {
-	case strings.EqualFold(strings.TrimSpace(wire.EvidenceKind), string(db.EvidenceQuoted)):
-		obs.EvidenceKind = db.EvidenceQuoted
-		obs.State = db.FindingOpen
-	case executed:
+	obs.EvidenceKind = findingEvidenceKind(wire, obs.File, *payload.Result)
+	obs.State = effectiveFindingState(wire, obs.EvidenceKind)
+	switch obs.EvidenceKind {
+	case db.EvidenceExecuted:
 		// EXECUTED, and the count is the number of checks the verdict itself
 		// listed. Both halves are required: the verdict must DECLARE execution
 		// and must name what it ran.
-		obs.EvidenceKind = db.EvidenceExecuted
 		obs.ExecutedCommands = commands
 		obs.ExecutedCount = int64(len(commands))
-	case obs.File != "" && strings.TrimSpace(wire.Rationale) != "":
-		// DECLARED static_only, OR DECLARED NOTHING. It falls through to STATIC
-		// rather than to QUOTED, and that choice is measured rather than
-		// preferred. THREE THINGS POINT THE SAME WAY:
-		//
-		//  1. Mapping it to QUOTED wedges the fleet. Measured on the 59 succeeded
-		//     review jobs of one day: 7 declared executed, 2 declared static_only,
-		//     and 50 OMITTED the field, of which 33 listed a non-empty tests_run.
-		//     result.go defaults absence to static_only, so 34 of 59 reviews would
-		//     have recorded a non-discharging kind despite having run checks, and
-		//     no PR carrying a prior open finding could be discharged by the great
-		//     majority of real reviewers. That is the merge wedge #1850 rounds 2
-		//     and 3 closed, rebuilt from the other side.
-		//  2. QUOTED would SKIP THE LOCATOR-EXISTENCE RE-ARM. Only EvidenceStatic
-		//     is re-checked in answeredIsMandatory, so a quoted row would evade the
-		//     round-2 F5 guard that fails a discharge whose cited path has
-		//     vanished. STATIC keeps that protection; QUOTED loses it.
-		//  3. STATIC is evidence of READING and is what the kind was designed for.
-		//     The P1 was never "a static reviewer answered something"; it was a
-		//     MANUFACTURED EXECUTION COUNT - three, for a verdict whose own list
-		//     said "go build -> COULD NOT RUN: permission denied".
-		//
-		// So discharge is keyed on whether checkable evidence was supplied, not on
-		// how the reviewer worked. The examined-list is preserved for humans while
-		// ExecutedCount stays ZERO, so nothing can read it as an execution count.
-		obs.EvidenceKind = db.EvidenceStatic
+	case db.EvidenceStatic:
+		// The examined-list is preserved for humans while ExecutedCount stays
+		// ZERO, so nothing can read it as an execution count.
 		obs.ExecutedCommands = commands
 		obs.EvidenceLocator = obs.File
 		if wire.Line > 0 {
@@ -622,23 +558,123 @@ func (e Engine) ledgerObservationWithDeclaredState(job db.Job, payload JobPayloa
 		// "reported by a review that declared no executed checks".
 		obs.Rationale = strings.TrimSpace(wire.Rationale)
 	default:
-		// No locator to cite and no declared execution: recordable for context
-		// and incapable of discharging anything, which is the honest floor.
-		obs.EvidenceKind = db.EvidenceQuoted
-		obs.State = db.FindingOpen
-		obs.ExecutedCommands = commands
+		// QUOTED. A row the reviewer itself tagged quoted records no examined
+		// list; the fallback (no locator to cite and no declared execution) is
+		// recordable for context and incapable of discharging anything, which is
+		// the honest floor.
+		if !findingDeclaresQuoted(wire) {
+			obs.ExecutedCommands = commands
+		}
 	}
 	// The second synthesis site, deleted for the same reason. A STATIC row is
 	// now only reachable WITH an explicit rationale, so there is nothing left to
 	// fill in; filling it in was what let the store's bar be satisfied by text
 	// the reviewer never wrote.
-	if obs.State == db.FindingWithdrawn && obs.WithdrawReason == "" {
+	return obs, declared, true
+}
+
+// ledgerFindingFile is the path a finding cites: its `file`, else a path
+// parsed from its lens evidence, location, or locator.
+func ledgerFindingFile(wire reviewFindingWire) string {
+	return firstNonEmptyLedgerText(
+		strings.TrimSpace(wire.File),
+		pathFromLensEvidence(wire.Evidence),
+		pathFromLensEvidence(wire.Location),
+		// #1936: evidence_locator LAST. A reviewer that cites
+		// "internal/workflow/merge_gate.go: collectImplementerAttribution
+		// (~lines 1436-1449)" and no `file` used to fall through to QUOTED,
+		// which forced its declared `answered` to `open` - so three real
+		// dispositions became three open rows and the gate refused a head
+		// whose reviewer had done the work. Zero STATIC rows had ever reached
+		// answered in this store, against 13 EXECUTED, which is what that
+		// looks like from the outside.
+		//
+		// NO FILESYSTEM CHECK HERE, deliberately: the writer has no tree, which
+		// is the same reason the store boundary does not check either. A
+		// path-SHAPED leading token is enough, because answeredIsMandatory
+		// re-resolves the locator against the head via PathExistsAtHead and
+		// fails the discharge when it has vanished. A locator that is prose
+		// only yields "" here and still lands in QUOTED, now with an event.
+		pathFromLensEvidence(wire.locator()),
+	)
+}
+
+func findingDeclaresQuoted(wire reviewFindingWire) bool {
+	return strings.EqualFold(strings.TrimSpace(wire.EvidenceKind), string(db.EvidenceQuoted))
+}
+
+// findingEvidenceKind classifies a finding's evidence from the finding, the
+// path it cites (ledgerFindingFile), and its verdict alone. It is pure so
+// read-side rollups classify exactly as the ledger writer does without
+// building a ledger row (#2768).
+func findingEvidenceKind(wire reviewFindingWire, file string, result AgentResult) db.EvidenceKind {
+	switch {
+	case findingDeclaresQuoted(wire):
+		return db.EvidenceQuoted
+	// THE VERDICT'S OWN evidence FIELD IS THE AUTHORITY, NOT THE LENGTH OF ITS
+	// LIST (#1850 merge-head P1, found by me and ruled on in directive 117886).
+	//
+	// I previously derived EXECUTED from len(tests_run) > 0. That is the classic
+	// instrument error: a field that CAN be filled by something that did not
+	// execute, used as proof that something executed. Main's merge brought the
+	// real discriminator - AgentResult.Evidence, defaulted to static_only with
+	// the stated reason that nothing may read "we could not run the gate" as
+	// "the gate passed" - and my writer did not consult it.
+	//
+	// MEASURED before the fix: a verdict with Evidence=static_only whose
+	// tests_run listed three items, ONE OF THEM "go build -> COULD NOT RUN:
+	// permission denied", was recorded as EXECUTED with count 3, and as a
+	// continuation it DISCHARGED a prior open P1. That is evidence-free
+	// discharge, the exact class this ledger exists to prevent, and the more
+	// scrupulous the static reviewer the stronger its false discharge, because
+	// the acceptance rule asks static reviewers to state what they examined.
+	case EvidenceWasExecuted(result) && len(result.TestsRun) > 0:
+		return db.EvidenceExecuted
+	// DECLARED static_only, OR DECLARED NOTHING. It falls through to STATIC
+	// rather than to QUOTED, and that choice is measured rather than
+	// preferred. THREE THINGS POINT THE SAME WAY:
+	//
+	//  1. Mapping it to QUOTED wedges the fleet. Measured on the 59 succeeded
+	//     review jobs of one day: 7 declared executed, 2 declared static_only,
+	//     and 50 OMITTED the field, of which 33 listed a non-empty tests_run.
+	//     result.go defaults absence to static_only, so 34 of 59 reviews would
+	//     have recorded a non-discharging kind despite having run checks, and
+	//     no PR carrying a prior open finding could be discharged by the great
+	//     majority of real reviewers. That is the merge wedge #1850 rounds 2
+	//     and 3 closed, rebuilt from the other side.
+	//  2. QUOTED would SKIP THE LOCATOR-EXISTENCE RE-ARM. Only EvidenceStatic
+	//     is re-checked in answeredIsMandatory, so a quoted row would evade the
+	//     round-2 F5 guard that fails a discharge whose cited path has
+	//     vanished. STATIC keeps that protection; QUOTED loses it.
+	//  3. STATIC is evidence of READING and is what the kind was designed for.
+	//     The P1 was never "a static reviewer answered something"; it was a
+	//     MANUFACTURED EXECUTION COUNT - three, for a verdict whose own list
+	//     said "go build -> COULD NOT RUN: permission denied".
+	//
+	// So discharge is keyed on whether checkable evidence was supplied, not on
+	// how the reviewer worked.
+	case file != "" && strings.TrimSpace(wire.Rationale) != "":
+		return db.EvidenceStatic
+	default:
+		return db.EvidenceQuoted
+	}
+}
+
+// effectiveFindingState is the state the ledger records for a finding of the
+// given evidence kind: the reviewer's declared state, except that QUOTED
+// evidence cannot carry an answer and a reasonless withdrawal stands open.
+func effectiveFindingState(wire reviewFindingWire, kind db.EvidenceKind) db.FindingState {
+	if kind == db.EvidenceQuoted {
+		return db.FindingOpen
+	}
+	state := declaredFindingState(wire)
+	if state == db.FindingWithdrawn && strings.TrimSpace(wire.WithdrawReason) == "" {
 		// The store refuses a reasonless withdrawal; a review asking for one
 		// without saying why is downgraded to OPEN rather than rejected, because
 		// dropping the row entirely would lose the observation.
-		obs.State = db.FindingOpen
+		return db.FindingOpen
 	}
-	return obs, declared, true
+	return state
 }
 
 func firstNonEmptyLedgerText(values ...string) string {
@@ -1463,10 +1499,9 @@ func HighestOpenFindingSeverity(result *AgentResult) string {
 	if result == nil || len(result.Findings) == 0 {
 		return ""
 	}
-	// Run the ledger writer's own observation builder, as
-	// undischargeableDeclaredAnswers does, so a declared answer the ledger
-	// would reverse to OPEN (QUOTED evidence) still counts here.
-	payload := JobPayload{Result: result}
+	// The same pure classification the ledger writer uses, so a declared
+	// answer the ledger would reverse to OPEN (QUOTED evidence) still counts
+	// here, without building a ledger row from blank job metadata (#2768).
 	best := ""
 	bestRank := 0
 	for _, raw := range result.Findings {
@@ -1474,10 +1509,7 @@ func HighestOpenFindingSeverity(result *AgentResult) string {
 		if err != nil {
 			continue
 		}
-		state := declaredFindingState(wire)
-		if obs, _, ok := (Engine{}).ledgerObservationWithDeclaredState(db.Job{}, payload, wire, "", ""); ok {
-			state = obs.State
-		}
+		state := effectiveFindingState(wire, findingEvidenceKind(wire, ledgerFindingFile(wire), *result))
 		if state != db.FindingOpen {
 			continue
 		}

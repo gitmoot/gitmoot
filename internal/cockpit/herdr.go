@@ -13,6 +13,12 @@ import (
 // runner executes a single herdr CLI invocation and returns its output. It is
 // injectable so tests can drive the client with a fake (no real herdr server).
 // The default runner (newExecRunner) execs the configured herdr binary.
+//
+// Contract: when herdr exits non-zero, the returned error MUST wrap the
+// *exec.ExitError with its Stderr intact (errors.As must find it). Callers
+// classify failures from that stderr JSON (herdrErrorCode), and prompt
+// delivery relies on it: a runner that keeps only a formatted message silently
+// downgrades a confirmed submission to unconfirmed (#2776).
 type runner func(ctx context.Context, args ...string) (output string, err error)
 
 // newExecRunner returns a runner that execs the herdr binary at bin and returns
