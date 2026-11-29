@@ -39,6 +39,10 @@ func TestOrgSeatFollowsRenamedAgentBySameSession(t *testing.T) {
 	}
 	// #2554: Herdr lists the agent but failed to start it after a restore.
 	unrestored := seatTick{binding: org.PaneBinding{Detail: "Herdr could not restart the agent in pane w1:pCK: ghostty error -2", Unavailable: true}}
+	// #2777: Herdr's federation missed one or two polls of the seat's
+	// machine, or three and more.
+	degraded := seatTick{binding: org.PaneBinding{Detail: `Herdr reports the machine of studio/worker as "degraded"`, Unavailable: true, Degraded: true}}
+	unreachable := seatTick{binding: org.PaneBinding{Detail: `Herdr reports the machine of studio/worker as "unreachable"`, Unavailable: true}}
 	cases := []struct {
 		name        string
 		ticks       []seatTick
@@ -69,6 +73,18 @@ func TestOrgSeatFollowsRenamedAgentBySameSession(t *testing.T) {
 		{"resumed after a failed restore ends the episode",
 			[]seatTick{resolvedAs("worker", session), unrestored, resolvedAs("worker", session), unrestored},
 			"agent:worker", []string{`ghostty error -2`, `ghostty error -2`}},
+		{"a degraded machine that recovers is not reported",
+			[]seatTick{resolvedAs("worker", session), degraded, degraded, resolvedAs("worker", session), degraded},
+			"agent:worker", nil},
+		{"a machine degraded past the grace is reported once",
+			[]seatTick{resolvedAs("worker", session), degraded, degraded, degraded, degraded},
+			"agent:worker", []string{`as "degraded"`}},
+		{"an unreachable machine is reported at once",
+			[]seatTick{resolvedAs("worker", session), unreachable},
+			"agent:worker", []string{`as "unreachable"`}},
+		{"a degraded machine never seen reachable is reported",
+			[]seatTick{degraded},
+			"agent:worker", []string{`as "degraded"`}},
 		// #2503 review: a seat already unreachable when gitmoot first sees it
 		// has no recorded identity; it is still reported, once.
 		{"already unreachable with no record is reported once",

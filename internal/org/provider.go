@@ -80,6 +80,10 @@ type PaneBinding struct {
 	// Unavailable means Herdr still lists the bound agent but could not start
 	// its process (#2554); Detail carries Herdr's reason.
 	Unavailable bool
+	// Degraded means Unavailable only because Herdr's federation missed one or
+	// two polls of the agent's machine (#2777): Herdr itself clears that on
+	// the next successful poll, so it is not yet an outage.
+	Degraded bool
 }
 
 // LivePane carries the live identity used by validation plus the two directories
