@@ -98,7 +98,9 @@ func TestRenderPinsEveryGateAndTheCombinedPath(t *testing.T) {
 // [org:escalate …] notes and wake bodies keep the old sentence, so both the
 // seat routing (prefix) and the owner Gram (substring) must still recognise it.
 func TestAttributionGapMatchersAcceptLegacyWording(t *testing.T) {
-	pre2672 := strings.Replace(noImplementJobAttributionReason, "; the merge gate then re-evaluates on its next poll, and no command is needed for that.", ", then re-evaluate.", 1)
+	// Frozen as stored before #2672 reworded the remedy; not derived from the
+	// current text, so later copy edits cannot leak into it.
+	const pre2672 = "latest review round's approval is NOT disqualified, but independence cannot be verified: no implement run is recorded for this pr, so the gate cannot establish who implemented it. This is an attribution gap, not a failed independence check, and it is the expected state for in-session implementation. Remedy, runnable by the implementing lane: record the durable attribution row with gitmoot run record --implementer <implementing-agent> --repo <owner/repo> --type implement --decision implemented --pr <number> --head-sha <sha>, then re-evaluate. Do not record an agent that did not implement, and do not record the reviewer. If the work was done in session by an org role that is not a registered reviewer, record --acting-role <role> in place of --implementer: attribution is then the role, and independence is still enforced against it"
 	if pre2672 == noImplementJobAttributionReason {
 		t.Fatal("pre-#2672 wording must differ from the current wording, or it is not a compatibility case")
 	}

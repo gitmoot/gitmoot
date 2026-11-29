@@ -142,39 +142,17 @@ const ImplementerAttributionGapReason = noImplementJobAttributionReason
 // by the implementing seat. The pre-#2600 wording still matches.
 func IsSeatActionableGateCause(cause string) bool {
 	cause = strings.TrimSpace(cause)
-	for _, identity := range attributionGapIdentities {
-		if strings.HasPrefix(cause, identity) {
-			return true
-		}
-	}
-	return false
+	return strings.HasPrefix(cause, noImplementJobAttributionCause) ||
+		strings.HasPrefix(cause, legacyNoImplementJobAttributionCause)
 }
 
 // IsImplementerAttributionGap reports whether operator text carries the
 // implementer-attribution gap, wherever it appears in the text. Owner-facing
 // renderers use it to replace the procedure with a plain explanation. Stored
 // notes and wakes written before #2600 carry the old wording, so it matches
-// both.
+// both. Both matchers key on the cause, not the remedy after it, so stored text
+// still matches after a remedy rewording (#2672).
 func IsImplementerAttributionGap(text string) bool {
-	for _, identity := range attributionGapIdentities {
-		if strings.Contains(text, identity) {
-			return true
-		}
-	}
-	return false
-}
-
-// attributionGapIdentities are the attribution-gap causes up to their remedy.
-// Matching on this part rather than the whole sentence keeps stored notes and
-// wakes recognisable when only the remedy wording changes (#2672 reworded it).
-var attributionGapIdentities = []string{
-	attributionGapIdentity(noImplementJobAttributionReason),
-	attributionGapIdentity(legacyNoImplementJobAttributionReason),
-}
-
-func attributionGapIdentity(reason string) string {
-	if i := strings.Index(reason, " Remedy,"); i > 0 {
-		return reason[:i]
-	}
-	return reason
+	return strings.Contains(text, noImplementJobAttributionCause) ||
+		strings.Contains(text, legacyNoImplementJobAttributionCause)
 }
