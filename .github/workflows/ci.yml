@@ -250,6 +250,12 @@ jobs:
   # needs.race-build.result alone is not enough: GitHub can report the matrix
   # as success when a leg was cancelled before a runner picked it up. So when
   # the matrix ran, every expected leg's own conclusion must be success.
+  #
+  # The legs are read with filter=latest, not from this attempt's job list: a
+  # re-run of failed jobs carries passing legs over from an earlier attempt, and
+  # the attempt-scoped list omits them. A leg can also report a null conclusion
+  # for a few seconds after `needs` already saw it finish, so an unsettled read
+  # is retried; only a settled non-success conclusion fails at once (#2789).
   race-build-result:
     name: race build
     needs: [changes, race-build]
@@ -261,7 +267,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           RUN_ID: ${{ github.run_id }}
-          RUN_ATTEMPT: ${{ github.run_attempt }}
           RESULT: ${{ needs.race-build.result }}
           CLASSIFY: ${{ needs.changes.result }}
           CODE: ${{ needs.changes.outputs.code }}
@@ -275,12 +280,25 @@ jobs:
             exit 0
           fi
           [ "$RESULT" = success ] || exit 1
-          jobs=$(gh api --paginate "repos/$REPO/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT/jobs?per_page=100" \
-            --jq '.jobs[] | select(.name | startswith("race build (internal/")) | "\(.name)=\(.conclusion)"')
-          echo "$jobs"
-          for pkg in cli db workflow daemon; do
-            grep -qx "race build (internal/$pkg)=success" <<<"$jobs" || { echo "leg $pkg did not succeed"; exit 1; }
+          for try in 1 2 3 4 5 6 7 8 9 10 11 12; do
+            jobs=$(gh api --paginate "repos/$REPO/actions/runs/$RUN_ID/jobs?filter=latest&per_page=100" \
+              --jq '.jobs[] | select(.name | startswith("race build (internal/")) | "\(.name)=\(.conclusion)"')
+            echo "read $try:"
+            echo "$jobs"
+            settled=true
+            for pkg in cli db workflow daemon; do
+              line=$(grep -x "race build (internal/$pkg)=.*" <<<"$jobs" || true)
+              case "$line" in
+                "race build (internal/$pkg)=success") ;;
+                "" | "race build (internal/$pkg)=null") settled=false ;;
+                *) echo "leg $pkg did not succeed: $line"; exit 1 ;;
+              esac
+            done
+            [ "$settled" = true ] && exit 0
+            sleep 10
           done
+          echo "race build legs did not all report a conclusion within 120s"
+          exit 1
 
   race:
     name: race (internal/${{ matrix.package }}, shard ${{ matrix.shard }}/${{ matrix.shards }})
