@@ -801,10 +801,14 @@ func TestPollOnceRetiresClosedUnmergedReviewRecords(t *testing.T) {
 		state   workflow.TaskState
 		branch  string
 		liveJob bool
+		// noStoredRow leaves no local PR mirror row, so the closed-list pass
+		// cannot reach the task and only this pass can settle it (#2787).
+		noStoredRow bool
 	}{
 		{name: "blocked with a branch", state: workflow.TaskBlocked, branch: "feature/seven"},
 		{name: "branchless reviewing", state: workflow.TaskReviewing},
 		{name: "reviewing while its job is live", state: workflow.TaskReviewing, branch: "feature/seven", liveJob: true},
+		{name: "changes_requested with a branch and no stored PR row", state: workflow.TaskChangesRequested, branch: "feature/seven", noStoredRow: true},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -816,7 +820,7 @@ func TestPollOnceRetiresClosedUnmergedReviewRecords(t *testing.T) {
 				Title: "Review PR #7", State: string(test.state), Branch: test.branch}); err != nil {
 				t.Fatal(err)
 			}
-			if test.branch != "" {
+			if test.branch != "" && !test.noStoredRow {
 				if err := store.UpsertPullRequest(ctx, db.PullRequest{RepoFullName: repo.FullName(), Number: 7,
 					HeadBranch: test.branch, BaseBranch: "main", HeadSHA: "head-7", State: "open"}); err != nil {
 					t.Fatal(err)
@@ -852,4 +856,44 @@ func TestPollOnceRetiresClosedUnmergedReviewRecords(t *testing.T) {
 			assertExternalMergeState(t, store, repo.FullName(), taskID, 7, workflow.TaskDismissed, "closed")
 		})
 	}
+}
+
+// TestPollOnceSettlesMergedReviewRecordReopenedAfterTerminalEffects covers #2787:
+// a review that finished after the merge wrote changes_requested over the merged
+// record, and its terminal reconciliation was already complete, so every later
+// poll fetched the PR and skipped it. The poll must re-apply the merged state.
+func TestPollOnceSettlesMergedReviewRecordReopenedAfterTerminalEffects(t *testing.T) {
+	ctx := context.Background()
+	repo := github.Repository{Owner: "owner", Name: "repo"}
+	store := testStore(t)
+	const taskID = "review-pr-9-704c8de6"
+	if err := store.UpsertTask(ctx, db.Task{ID: taskID, RepoFullName: repo.FullName(), GoalID: "local-review",
+		Title: "Review PR #9", State: string(workflow.TaskChangesRequested), Branch: "feature/nine"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertPullRequest(ctx, db.PullRequest{RepoFullName: repo.FullName(), Number: 9,
+		HeadBranch: "feature/nine", BaseBranch: "main", HeadSHA: "head-9", State: "merged"}); err != nil {
+		t.Fatal(err)
+	}
+	reconciliation, err := store.BeginPullRequestTerminalReconciliation(ctx, db.PullRequestTerminalReconciliation{
+		RepoFullName: repo.FullName(), PullRequest: 9, HeadSHA: "head-9", OwnerTaskID: taskID,
+	}, []string{taskID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CompletePullRequestTerminalEffects(ctx, reconciliation); err != nil {
+		t.Fatal(err)
+	}
+	client := &fakeGitHub{
+		pullsByState:  map[string][]github.PullRequest{"open": nil, "closed": nil},
+		pullsByNumber: map[int64]github.PullRequest{9: mergedPull(9, "feature/nine")},
+		comments:      map[int64][]github.IssueComment{},
+	}
+	engine := workflow.Engine{Store: store}
+	daemon := Daemon{Repo: repo, Store: store, GitHub: client, Workflow: &engine}
+
+	if err := daemon.PollOnce(ctx); err != nil {
+		t.Fatalf("PollOnce: %v", err)
+	}
+	assertExternalMergeState(t, store, repo.FullName(), taskID, 9, workflow.TaskMerged, "merged")
 }

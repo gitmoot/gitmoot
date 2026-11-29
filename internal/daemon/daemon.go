@@ -738,8 +738,9 @@ func taskEventIsBlocking(event db.TaskEvent) bool {
 // pagination. Empty-branch local review tasks are keyed by their durable
 // review-pr-<number>-<hash> id. A closed-unmerged response resolves only what
 // no other pass reaches: a branchless ready task's retained merge claim, and a
-// blocked or branchless review record, which is retired (#2668). Branch-bearing
-// implementation tasks keep the reviewing/ready-to-merge paths' semantics.
+// review record that is not ready_to_merge, which is retired (#2668, #2787).
+// Branch-bearing implementation tasks keep the reviewing/ready-to-merge paths'
+// semantics.
 func (d Daemon) reconcileExternallyMergedTasks(ctx context.Context, openPullNumbers map[int64]struct{}) error {
 	if d.Workflow == nil {
 		return nil
@@ -862,9 +863,13 @@ func (d Daemon) reconcileExternallyMergedTasks(ctx context.Context, openPullNumb
 			// reconciliation passes. A branchless ready task has no path through
 			// those branch indexes, so resolve its retained merge claim here
 			// before applying the terminal non-merge transition. A review record
-			// that is blocked or branchless has no other pass either, so it is
-			// handed to the close handler here, which retires it once no job is
-			// live (#2668); a later poll retires one whose job was still live.
+			// is handed to the close handler here, which retires it once no job
+			// is live (#2668); a later poll retires one whose job was still live.
+			// That includes a branch-bearing review record: its number comes from
+			// its id, and the closed-list pass only reaches tasks with a stored
+			// PR row, so without this arm it was re-read every poll (#2787). A
+			// branch-bearing ready_to_merge review record stays with the closed
+			// ready-to-merge retry (#2687).
 			if strings.EqualFold(strings.TrimSpace(pull.State), "closed") {
 				if _, err := workflow.RecordPullRequestWorkflowTransition(ctx, d.Store, workflow.PullRequestEvent{
 					Repo:        d.Repo.FullName(),
@@ -876,8 +881,7 @@ func (d Daemon) reconcileExternallyMergedTasks(ctx context.Context, openPullNumb
 				for _, task := range group.tasks {
 					branchless := strings.TrimSpace(task.Branch) == ""
 					retainedClaim := task.State == string(workflow.TaskReadyToMerge) && branchless
-					closedReview := workflow.IsReviewRecordTask(task) &&
-						(task.State == string(workflow.TaskBlocked) || (branchless && task.State != string(workflow.TaskReadyToMerge)))
+					closedReview := workflow.IsReviewRecordTask(task) && task.State != string(workflow.TaskReadyToMerge)
 					if !retainedClaim && !closedReview {
 						continue
 					}
@@ -1026,6 +1030,12 @@ func (d Daemon) reconcileExternallyMergedTasks(ctx context.Context, openPullNumb
 				}
 			}
 		}
+		if repairErr := d.settleReopenedMergedReviewRecord(ctx, pull, reconciliation, group.number); repairErr != nil {
+			if firstErr == nil {
+				firstErr = repairErr
+			}
+			continue
+		}
 		settlements, settlementErr := d.Store.ListPullRequestTerminalSettlements(ctx, reconciliation)
 		if settlementErr != nil {
 			if firstErr == nil {
@@ -1134,6 +1144,39 @@ func (d Daemon) reconcileAdditionalMergedTask(ctx context.Context, task db.Task,
 			db.ErrTaskStateConflict, task.ID, current, number)
 	}
 	return nil
+}
+
+// settleReopenedMergedReviewRecord re-applies the merged transition to a review
+// record that owns a completed terminal reconciliation but is open again. Before
+// #2787 a review that finished after the merge could write its verdict over the
+// merged row; a completed reconciliation never re-ran the transition, so the PR
+// was re-read from GitHub on every poll and the record stayed open for good.
+// The write guard now refuses that regression; this settles rows it left behind.
+// A ready_to_merge owner is left to the ready-to-merge paths and their claims.
+func (d Daemon) settleReopenedMergedReviewRecord(ctx context.Context, pull github.PullRequest, reconciliation db.PullRequestTerminalReconciliation, number int64) error {
+	if !reconciliation.EffectsCompleted {
+		return nil
+	}
+	owner, err := d.Store.GetTask(ctx, reconciliation.OwnerTaskID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !workflow.IsReviewRecordTask(owner) {
+		return nil
+	}
+	switch workflow.TaskState(owner.State) {
+	case workflow.TaskPullRequestOpen, workflow.TaskReviewing, workflow.TaskChangesRequested, workflow.TaskAwaitingHumanMerge:
+	default:
+		return nil
+	}
+	event, err := d.reconciledPullRequestEvent(ctx, pull, owner, number)
+	if err != nil {
+		return err
+	}
+	return d.Workflow.HandleReviewPullRequestClosed(ctx, event, true)
 }
 
 func (d Daemon) reconciledPullRequestEvent(ctx context.Context, pull github.PullRequest, task db.Task, number int64) (workflow.PullRequestEvent, error) {

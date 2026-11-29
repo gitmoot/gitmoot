@@ -380,7 +380,7 @@ func (e Engine) resolveTaskState(ctx context.Context, ref taskRef, state TaskSta
 // (`planned`, `awaiting_human`) and every ordinary advancement.
 func persistTaskStateOwned(ctx context.Context, store *db.Store, task db.Task, state TaskState) (bool, error) {
 	task.State = string(state)
-	forbidden, mergedGuarded := taskStateWriteExclusions(state)
+	forbidden, mergedGuarded := taskStateWriteExclusions(task, state)
 	written, err := store.UpsertTaskUnlessStates(ctx, task, forbidden)
 	if err != nil {
 		return false, err
@@ -393,18 +393,38 @@ func persistTaskStateOwned(ctx context.Context, store *db.Store, task db.Task, s
 
 // taskStateWriteExclusions is the shared exclusion set every automated task-state
 // write carries: never overwrite a disposed row, and never regress landed work.
-func taskStateWriteExclusions(state TaskState) (forbidden []string, mergedGuarded bool) {
+func taskStateWriteExclusions(task db.Task, state TaskState) (forbidden []string, mergedGuarded bool) {
 	forbidden = make([]string, 0, 4)
 	for _, disposed := range []TaskState{TaskDismissed, TaskSuperseded, TaskStranded} {
 		if disposed != state {
 			forbidden = append(forbidden, string(disposed))
 		}
 	}
-	mergedGuarded = IsMergedWorkRegressionTarget(string(state))
+	mergedGuarded = IsMergedWorkRegressionTarget(string(state)) || reviewRecordReopenTarget(task, state)
 	if mergedGuarded {
 		forbidden = append(forbidden, string(TaskMerged))
 	}
 	return forbidden, mergedGuarded
+}
+
+// reviewRecordReopenTarget reports whether writing state over a merged review
+// record would reopen it. A review record names exactly one pull request, and a
+// merged pull request never reopens, so no open lifecycle state describes it
+// again. A review that finishes after the merge used to write its verdict
+// (changes_requested, reviewing) over the merged row; the external-merge
+// reconcile then skipped the PR as already settled and re-read it from GitHub on
+// every poll (#2787). Implementation tasks are not covered: a new pull request
+// can legitimately reuse their branch.
+func reviewRecordReopenTarget(task db.Task, state TaskState) bool {
+	if !IsReviewRecordTask(task) {
+		return false
+	}
+	switch state {
+	case TaskPullRequestOpen, TaskReviewing, TaskChangesRequested, TaskReadyToMerge, TaskAwaitingHumanMerge:
+		return true
+	default:
+		return false
+	}
 }
 
 // classifyRefusedTaskStateWrite reads the state that actually WON and answers the
