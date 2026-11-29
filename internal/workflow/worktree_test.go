@@ -88,8 +88,9 @@ func TestAcquireCheckoutMutationLockWithWaitBudgetTimesOutWhenLocked(t *testing.
 func TestCheckoutMutationLockReclaimsOnlyProvablyDeadHolder(t *testing.T) {
 	bootID := db.BootID()
 	hostname, _ := os.Hostname()
-	if bootID == "" || strings.TrimSpace(hostname) == "" {
-		t.Skip("needs a boot id and hostname (Linux)")
+	namespace := currentPIDNamespace()
+	if bootID == "" || strings.TrimSpace(hostname) == "" || namespace == "" {
+		t.Skip("needs a boot id, hostname and pid namespace (Linux)")
 	}
 	dead := exec.Command("true")
 	if err := dead.Run(); err != nil {
@@ -101,14 +102,21 @@ func TestCheckoutMutationLockReclaimsOnlyProvablyDeadHolder(t *testing.T) {
 		pid         int64
 		hostname    string
 		bootID      string
+		namespace   string
+		busyCWD     bool
 		wantAcquire bool
 	}{
-		{name: "dead pid this boot", pid: deadPID, hostname: hostname, bootID: bootID, wantAcquire: true},
+		{name: "dead pid this boot", pid: deadPID, hostname: hostname, bootID: bootID, namespace: namespace, wantAcquire: true},
 		{name: "previous boot", pid: int64(os.Getpid()), hostname: hostname, bootID: "previous-" + bootID, wantAcquire: true},
-		{name: "live pid", pid: int64(os.Getpid()), hostname: hostname, bootID: bootID},
-		{name: "other host", pid: deadPID, hostname: "elsewhere-" + hostname, bootID: bootID},
+		{name: "live pid", pid: int64(os.Getpid()), hostname: hostname, bootID: bootID, namespace: namespace},
+		{name: "other host", pid: deadPID, hostname: "elsewhere-" + hostname, bootID: bootID, namespace: namespace},
+		{name: "other pid namespace", pid: deadPID, hostname: hostname, bootID: bootID, namespace: "pid:[1]"},
+		{name: "unrecorded pid namespace", pid: deadPID, hostname: hostname, bootID: bootID},
+		// The holder's `git` child outlives a SIGKILLed holder and may still be
+		// writing; a process working in the checkout keeps the lock.
+		{name: "process still in checkout", pid: deadPID, hostname: hostname, bootID: bootID, namespace: namespace, busyCWD: true},
 		{name: "unstamped legacy row", pid: 0, hostname: "", bootID: ""},
-		{name: "no boot id", pid: deadPID, hostname: hostname, bootID: ""},
+		{name: "no boot id", pid: deadPID, hostname: hostname, bootID: "", namespace: namespace},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -118,14 +126,26 @@ func TestCheckoutMutationLockReclaimsOnlyProvablyDeadHolder(t *testing.T) {
 			if err != nil {
 				t.Fatalf("checkoutMutationLockKey: %v", err)
 			}
+			if tc.busyCWD {
+				child := exec.Command("sleep", "30")
+				child.Dir = checkout
+				if err := child.Start(); err != nil {
+					t.Fatalf("start child in checkout: %v", err)
+				}
+				t.Cleanup(func() {
+					_ = child.Process.Kill()
+					_ = child.Wait()
+				})
+			}
 			if acquired, err := store.AcquireResourceLock(ctx, db.ResourceLock{
-				ResourceKey:   key,
-				OwnerJobID:    "worktree:gone/readonly-seat",
-				OwnerToken:    "holder-token",
-				OwnerPID:      tc.pid,
-				OwnerHostname: tc.hostname,
-				OwnerBootID:   tc.bootID,
-				ExpiresAt:     time.Now().UTC().Add(time.Hour).Format(time.RFC3339Nano),
+				ResourceKey:       key,
+				OwnerJobID:        "worktree:gone/readonly-seat",
+				OwnerToken:        "holder-token",
+				OwnerPID:          tc.pid,
+				OwnerHostname:     tc.hostname,
+				OwnerBootID:       tc.bootID,
+				OwnerPIDNamespace: tc.namespace,
+				ExpiresAt:         time.Now().UTC().Add(time.Hour).Format(time.RFC3339Nano),
 			}, time.Now().UTC()); err != nil || !acquired {
 				t.Fatalf("seed holder: acquired=%v err=%v", acquired, err)
 			}

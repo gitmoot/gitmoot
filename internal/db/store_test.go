@@ -793,6 +793,41 @@ func TestDeleteExpiredResourceLocksReapsPIDBackedRuntimeLock(t *testing.T) {
 	}
 }
 
+// A checkout-mutation lock records its owner pid only so a waiter can reclaim a
+// dead holder early (#2700); it must still be swept at expiry like the unstamped
+// rows it replaced, or an abandoned one lingers until the next acquisition.
+func TestDeleteExpiredResourceLocksReapsPIDStampedCheckoutLock(t *testing.T) {
+	ctx := context.Background()
+	store, err := openCachedTestStore(t, filepath.Join(t.TempDir(), "gitmoot.db"))
+	if err != nil {
+		t.Fatalf("Open returned error: %v", err)
+	}
+	defer store.Close()
+
+	now := time.Date(2026, 6, 30, 12, 0, 0, 0, time.UTC)
+	if acquired, err := store.AcquireResourceLock(ctx, ResourceLock{
+		ResourceKey:       "checkout-mutation:/srv/checkout",
+		OwnerJobID:        "worktree:gone/readonly-seat",
+		OwnerToken:        "token-a",
+		OwnerPID:          694433,
+		OwnerHostname:     "host",
+		OwnerBootID:       "boot",
+		OwnerPIDNamespace: "pid:[4026531836]",
+		ExpiresAt:         now.Add(time.Minute).Format(time.RFC3339Nano),
+	}, now); err != nil || !acquired {
+		t.Fatalf("AcquireResourceLock returned acquired=%v err=%v", acquired, err)
+	}
+	if owner, err := store.GetResourceLockOwner(ctx, "checkout-mutation:/srv/checkout"); err != nil || owner.OwnerPIDNamespace != "pid:[4026531836]" || owner.OwnerBootID != "boot" {
+		t.Fatalf("GetResourceLockOwner = %+v err=%v, want the recorded boot id and pid namespace", owner, err)
+	}
+	if deleted, err := store.DeleteExpiredResourceLocks(ctx, now); err != nil || deleted != 0 {
+		t.Fatalf("pre-expiry DeleteExpiredResourceLocks deleted=%d err=%v, want 0", deleted, err)
+	}
+	if deleted, err := store.DeleteExpiredResourceLocks(ctx, now.Add(2*time.Minute)); err != nil || deleted != 1 {
+		t.Fatalf("expired pid-stamped checkout lock deleted=%d err=%v, want 1", deleted, err)
+	}
+}
+
 func TestListExpiredRuntimeSessionLocks(t *testing.T) {
 	ctx := context.Background()
 	store, err := openCachedTestStore(t, filepath.Join(t.TempDir(), "gitmoot.db"))

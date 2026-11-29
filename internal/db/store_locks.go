@@ -108,8 +108,8 @@ func (s *Store) AcquireResourceLock(ctx context.Context, lock ResourceLock, now 
 			)`, resourceKey, nowText); err != nil {
 		return false, err
 	}
-	result, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO resource_locks(resource_key, owner_job_id, owner_token, owner_pid, owner_hostname, owner_boot_id, command_hash, acquired_at, updated_at, expires_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, resourceKey, ownerJobID, ownerToken, lock.OwnerPID, strings.TrimSpace(lock.OwnerHostname), strings.TrimSpace(lock.OwnerBootID), strings.TrimSpace(lock.CommandHash), nowText, nowText, expiresAt)
+	result, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO resource_locks(resource_key, owner_job_id, owner_token, owner_pid, owner_hostname, owner_boot_id, owner_pid_namespace, command_hash, acquired_at, updated_at, expires_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, resourceKey, ownerJobID, ownerToken, lock.OwnerPID, strings.TrimSpace(lock.OwnerHostname), strings.TrimSpace(lock.OwnerBootID), strings.TrimSpace(lock.OwnerPIDNamespace), strings.TrimSpace(lock.CommandHash), nowText, nowText, expiresAt)
 	if err != nil {
 		return false, err
 	}
@@ -122,6 +122,17 @@ func (s *Store) AcquireResourceLock(ctx context.Context, lock ResourceLock, now 
 	}
 	return false, tx.Commit()
 
+}
+
+// GetResourceLockOwner reads a held lock's owner identity in one snapshot:
+// owner job, token, pid, hostname, boot id and pid namespace (#2700). Callers
+// that judge whether the holder is alive need every fact from the same row.
+func (s *Store) GetResourceLockOwner(ctx context.Context, resourceKey string) (ResourceLock, error) {
+	lock := ResourceLock{ResourceKey: strings.TrimSpace(resourceKey)}
+	err := s.db.QueryRowContext(ctx, `SELECT owner_job_id, owner_token, owner_pid, owner_hostname, owner_boot_id, owner_pid_namespace
+		FROM resource_locks WHERE resource_key = ?`, lock.ResourceKey).Scan(
+		&lock.OwnerJobID, &lock.OwnerToken, &lock.OwnerPID, &lock.OwnerHostname, &lock.OwnerBootID, &lock.OwnerPIDNamespace)
+	return lock, err
 }
 
 func (s *Store) GetResourceLock(ctx context.Context, resourceKey string) (ResourceLock, error) {
@@ -376,7 +387,10 @@ func (s *Store) ReleaseSupersededJobResourceLocksAtGeneration(ctx context.Contex
 //
 // The owner_pid<=0 clause keeps the historical conservatism for NON-runtime locks
 // a lock that records a live-process owner PID is
-// reclaimed by a PID-liveness check elsewhere, not by blind expiry. Runtime-session
+// reclaimed by a PID-liveness check elsewhere, not by blind expiry. Checkout
+// mutation locks are swept at expiry whatever they record: their pid is stamped
+// only so a waiter can reclaim a dead holder early (#2700), not to extend the
+// lease. Runtime-session
 // locks (resource_key LIKE 'runtime:%') are the explicit exception: their recorded
 // PID is the gitmoot DAEMON's, not the spawned worker's, so it is meaningless after
 // a daemon restart and must NOT keep an expired lease alive forever. Without this
@@ -387,7 +401,7 @@ func (s *Store) ReleaseSupersededJobResourceLocksAtGeneration(ctx context.Contex
 func (s *Store) DeleteExpiredResourceLocks(ctx context.Context, now time.Time) (int64, error) {
 	result, err := s.db.ExecContext(ctx, `DELETE FROM resource_locks
 		WHERE expires_at <= ?
-			AND (owner_pid <= 0 OR resource_key LIKE 'runtime:%')
+			AND (owner_pid <= 0 OR resource_key LIKE 'runtime:%' OR resource_key LIKE 'checkout-mutation:%')
 			AND (resource_key LIKE 'runtime:%' OR NOT EXISTS (
 				SELECT 1 FROM jobs
 				WHERE jobs.id = resource_locks.owner_job_id
@@ -418,7 +432,7 @@ func (s *Store) DeleteExpiredResourceLocksExcludingOwners(ctx context.Context, n
 	}
 	result, err := s.db.ExecContext(ctx, `DELETE FROM resource_locks
 		WHERE expires_at <= ?
-			AND (owner_pid <= 0 OR resource_key LIKE 'runtime:%')
+			AND (owner_pid <= 0 OR resource_key LIKE 'runtime:%' OR resource_key LIKE 'checkout-mutation:%')
 			AND (resource_key LIKE 'runtime:%' OR NOT EXISTS (
 				SELECT 1 FROM jobs
 				WHERE jobs.id = resource_locks.owner_job_id

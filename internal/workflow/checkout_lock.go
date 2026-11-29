@@ -10,16 +10,18 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/gitmoot/gitmoot/internal/db"
 )
 
 const (
-	checkoutMutationLockTTL     = 30 * time.Minute
-	checkoutMutationWaitTimeout = 2 * time.Minute
-	checkoutMutationWaitBackoff = 100 * time.Millisecond
-	checkoutMutationBusyMessage = "This checkout is already being mutated by another Gitmoot task. Run tasks sequentially or enable per-task worktrees for parallel implementation."
+	checkoutMutationLockTTL       = 30 * time.Minute
+	checkoutMutationWaitTimeout   = 2 * time.Minute
+	checkoutMutationWaitBackoff   = 100 * time.Millisecond
+	checkoutMutationBusyMessage   = "This checkout is already being mutated by another Gitmoot task. Run tasks sequentially or enable per-task worktrees for parallel implementation."
+	checkoutMutationLockKeyPrefix = "checkout-mutation:"
 )
 
 // AcquireCheckoutMutationLock is the EXPORTED seam for out-of-package callers (the
@@ -67,7 +69,7 @@ func acquireCheckoutMutationLock(ctx context.Context, store *db.Store, checkoutP
 		return nil, key, err
 	}
 	if !acquired {
-		reclaimed, err := reclaimDeadCheckoutMutationLock(ctx, store, key, defaultOwnerPIDLive)
+		reclaimed, err := reclaimDeadCheckoutMutationLock(ctx, store, key)
 		if err != nil {
 			return nil, key, err
 		}
@@ -90,18 +92,20 @@ func acquireCheckoutMutationLock(ctx context.Context, store *db.Store, checkoutP
 }
 
 // tryAcquireCheckoutMutationLock inserts the lock row stamped with this process's
-// pid, hostname and boot id, so a waiter can tell a holder that died mid-hold
-// (a killed `review request` during worktree allocation, #2700) from a live one.
+// pid, pid namespace, hostname and boot id, so a waiter can tell a holder that
+// died mid-hold (a killed `review request` during worktree allocation, #2700)
+// from a live one.
 func tryAcquireCheckoutMutationLock(ctx context.Context, store *db.Store, key string, ownerID string, token string, now time.Time) (bool, error) {
 	hostname, _ := os.Hostname()
 	return store.AcquireResourceLock(ctx, db.ResourceLock{
-		ResourceKey:   key,
-		OwnerJobID:    ownerID,
-		OwnerToken:    token,
-		OwnerPID:      int64(os.Getpid()),
-		OwnerHostname: strings.TrimSpace(hostname),
-		OwnerBootID:   db.BootID(),
-		ExpiresAt:     now.UTC().Add(checkoutMutationLockTTL).Format(time.RFC3339Nano),
+		ResourceKey:       key,
+		OwnerJobID:        ownerID,
+		OwnerToken:        token,
+		OwnerPID:          int64(os.Getpid()),
+		OwnerHostname:     strings.TrimSpace(hostname),
+		OwnerBootID:       db.BootID(),
+		OwnerPIDNamespace: currentPIDNamespace(),
+		ExpiresAt:         now.UTC().Add(checkoutMutationLockTTL).Format(time.RFC3339Nano),
 	}, now.UTC())
 }
 
@@ -110,41 +114,105 @@ func tryAcquireCheckoutMutationLock(ctx context.Context, store *db.Store, key st
 // dies between acquire and release leaves a row nothing can release, which
 // otherwise blocks every worktree allocation on that checkout for the full TTL.
 //
-// Provably dead means all of: the row records a pid, our hostname and a boot id,
-// we know our own boot id, and either the boot id differs (the host rebooted) or
-// it matches and the pid is gone. Anything else is treated as live and keeps
-// waiting on the lease: an unstamped legacy row, another hostname (a container
-// shares the kernel's boot id but not its pid namespace), and a reused pid, which
-// reads as live. The delete is conditional on the owner token that was judged, so
-// a row replaced in between is never removed.
-func reclaimDeadCheckoutMutationLock(ctx context.Context, store *db.Store, key string, pidLive func(int64) bool) (bool, error) {
+// The row must record a pid, a boot id and our hostname (a container shares the
+// kernel's boot id but not its hostname), and we must know our own boot id. Then
+// the holder is dead when either:
+//   - its boot id differs: the host rebooted, so it and any child are gone; or
+//   - it is our boot and our pid namespace, its pid is gone, and no process of
+//     our user has its cwd in the checkout. The last check covers a `git` child
+//     the holder started, which outlives a SIGKILLed parent and may still be
+//     writing.
+//
+// Anything else waits on the lease as before: an unstamped legacy row, another
+// hostname or pid namespace, a process table we cannot fully read for our user,
+// a reused pid (reads as live), and any of our processes working in the
+// checkout. The facts come from one row
+// read, and the delete is conditional on that row's owner token, so a row
+// replaced in between is never removed.
+func reclaimDeadCheckoutMutationLock(ctx context.Context, store *db.Store, key string) (bool, error) {
 	bootID := db.BootID()
 	hostname, _ := os.Hostname()
 	hostname = strings.TrimSpace(hostname)
 	if bootID == "" || hostname == "" {
 		return false, nil
 	}
-	lock, err := store.GetResourceLock(ctx, key)
+	lock, err := store.GetResourceLockOwner(ctx, key)
 	if errors.Is(err, sql.ErrNoRows) {
 		return true, nil
 	}
 	if err != nil {
 		return false, err
 	}
-	if lock.OwnerPID <= 0 || strings.TrimSpace(lock.OwnerHostname) != hostname {
+	ownerBootID := strings.TrimSpace(lock.OwnerBootID)
+	if lock.OwnerPID <= 0 || ownerBootID == "" || strings.TrimSpace(lock.OwnerHostname) != hostname {
 		return false, nil
 	}
-	ownerBootID, err := store.ResourceLockOwnerBootID(ctx, key)
-	if err != nil {
-		return false, err
-	}
-	if ownerBootID == "" {
-		return false, nil
-	}
-	if ownerBootID == bootID && pidLive(lock.OwnerPID) {
-		return false, nil
+	if ownerBootID == bootID {
+		namespace := currentPIDNamespace()
+		if namespace == "" || strings.TrimSpace(lock.OwnerPIDNamespace) != namespace || defaultOwnerPIDLive(lock.OwnerPID) {
+			return false, nil
+		}
+		if live, known := checkoutHasSameUserProcess(strings.TrimPrefix(key, checkoutMutationLockKeyPrefix), "/proc"); live || !known {
+			return false, nil
+		}
 	}
 	return store.ReleaseResourceLock(ctx, key, lock.OwnerJobID, lock.OwnerToken)
+}
+
+// currentPIDNamespace is this process's pid namespace identity, or "" when it
+// cannot be read (non-Linux).
+func currentPIDNamespace() string {
+	namespace, err := os.Readlink("/proc/self/ns/pid")
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(namespace)
+}
+
+// checkoutHasSameUserProcess reports whether a process of our uid has its cwd in
+// checkout, and whether that is known. A dead holder's `git` child runs as the
+// same user as every gitmoot process, so only those matter: another user's
+// unreadable cwd is skipped, while an unreadable one of our own uid (a sandbox
+// hiding it, for example) makes the answer unknown.
+func checkoutHasSameUserProcess(checkout string, procRoot string) (live bool, known bool) {
+	abs, ok := worktreeLivenessTarget(checkout)
+	if !ok {
+		return false, false
+	}
+	entries, err := os.ReadDir(procRoot)
+	if err != nil {
+		return false, false
+	}
+	self, uid := os.Getpid(), uint32(os.Getuid())
+	known = true
+	for _, entry := range entries {
+		name := entry.Name()
+		if !procPIDEntry(name, self) {
+			continue
+		}
+		cwd, err := os.Readlink(filepath.Join(procRoot, name, "cwd"))
+		if err == nil {
+			if cwdWithin(normalizeProcCWD(cwd), abs) {
+				return true, true
+			}
+			continue
+		}
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		info, statErr := os.Stat(filepath.Join(procRoot, name))
+		if errors.Is(statErr, os.ErrNotExist) {
+			continue
+		}
+		if statErr != nil {
+			known = false
+			continue
+		}
+		if stat, isStat := info.Sys().(*syscall.Stat_t); !isStat || stat.Uid == uid {
+			known = false
+		}
+	}
+	return false, known
 }
 
 func acquireCheckoutMutationLockWithWait(ctx context.Context, store *db.Store, checkoutPath string, ownerID string, now time.Time) (func(context.Context) error, string, error) {
@@ -225,7 +293,7 @@ func checkoutMutationLockKey(checkoutPath string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("normalize checkout path: %w", err)
 	}
-	return "checkout-mutation:" + filepath.Clean(absolute), nil
+	return checkoutMutationLockKeyPrefix + filepath.Clean(absolute), nil
 }
 
 func newCheckoutMutationOwnerToken() (string, error) {
