@@ -3,9 +3,11 @@ package workflow
 import (
 	"context"
 	"crypto/rand"
+	"database/sql"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -60,14 +62,21 @@ func acquireCheckoutMutationLock(ctx context.Context, store *db.Store, checkoutP
 	if err != nil {
 		return nil, key, err
 	}
-	acquired, err := store.AcquireResourceLock(ctx, db.ResourceLock{
-		ResourceKey: key,
-		OwnerJobID:  ownerID,
-		OwnerToken:  token,
-		ExpiresAt:   now.UTC().Add(checkoutMutationLockTTL).Format(time.RFC3339Nano),
-	}, now.UTC())
+	acquired, err := tryAcquireCheckoutMutationLock(ctx, store, key, ownerID, token, now)
 	if err != nil {
 		return nil, key, err
+	}
+	if !acquired {
+		reclaimed, err := reclaimDeadCheckoutMutationLock(ctx, store, key, defaultOwnerPIDLive)
+		if err != nil {
+			return nil, key, err
+		}
+		if reclaimed {
+			acquired, err = tryAcquireCheckoutMutationLock(ctx, store, key, ownerID, token, now)
+			if err != nil {
+				return nil, key, err
+			}
+		}
 	}
 	if !acquired {
 		return nil, key, BlockedError{Reason: checkoutMutationBusyMessage}
@@ -78,6 +87,64 @@ func acquireCheckoutMutationLock(ctx context.Context, store *db.Store, checkoutP
 		_, err := store.ReleaseResourceLock(releaseCtx, key, ownerID, token)
 		return err
 	}, key, nil
+}
+
+// tryAcquireCheckoutMutationLock inserts the lock row stamped with this process's
+// pid, hostname and boot id, so a waiter can tell a holder that died mid-hold
+// (a killed `review request` during worktree allocation, #2700) from a live one.
+func tryAcquireCheckoutMutationLock(ctx context.Context, store *db.Store, key string, ownerID string, token string, now time.Time) (bool, error) {
+	hostname, _ := os.Hostname()
+	return store.AcquireResourceLock(ctx, db.ResourceLock{
+		ResourceKey:   key,
+		OwnerJobID:    ownerID,
+		OwnerToken:    token,
+		OwnerPID:      int64(os.Getpid()),
+		OwnerHostname: strings.TrimSpace(hostname),
+		OwnerBootID:   db.BootID(),
+		ExpiresAt:     now.UTC().Add(checkoutMutationLockTTL).Format(time.RFC3339Nano),
+	}, now.UTC())
+}
+
+// reclaimDeadCheckoutMutationLock deletes the checkout-mutation lock on key when
+// its holder is provably dead, and reports whether it did (#2700). A holder that
+// dies between acquire and release leaves a row nothing can release, which
+// otherwise blocks every worktree allocation on that checkout for the full TTL.
+//
+// Provably dead means all of: the row records a pid, our hostname and a boot id,
+// we know our own boot id, and either the boot id differs (the host rebooted) or
+// it matches and the pid is gone. Anything else is treated as live and keeps
+// waiting on the lease: an unstamped legacy row, another hostname (a container
+// shares the kernel's boot id but not its pid namespace), and a reused pid, which
+// reads as live. The delete is conditional on the owner token that was judged, so
+// a row replaced in between is never removed.
+func reclaimDeadCheckoutMutationLock(ctx context.Context, store *db.Store, key string, pidLive func(int64) bool) (bool, error) {
+	bootID := db.BootID()
+	hostname, _ := os.Hostname()
+	hostname = strings.TrimSpace(hostname)
+	if bootID == "" || hostname == "" {
+		return false, nil
+	}
+	lock, err := store.GetResourceLock(ctx, key)
+	if errors.Is(err, sql.ErrNoRows) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if lock.OwnerPID <= 0 || strings.TrimSpace(lock.OwnerHostname) != hostname {
+		return false, nil
+	}
+	ownerBootID, err := store.ResourceLockOwnerBootID(ctx, key)
+	if err != nil {
+		return false, err
+	}
+	if ownerBootID == "" {
+		return false, nil
+	}
+	if ownerBootID == bootID && pidLive(lock.OwnerPID) {
+		return false, nil
+	}
+	return store.ReleaseResourceLock(ctx, key, lock.OwnerJobID, lock.OwnerToken)
 }
 
 func acquireCheckoutMutationLockWithWait(ctx context.Context, store *db.Store, checkoutPath string, ownerID string, now time.Time) (func(context.Context) error, string, error) {

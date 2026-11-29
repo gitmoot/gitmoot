@@ -82,6 +82,76 @@ func TestAcquireCheckoutMutationLockWithWaitBudgetTimesOutWhenLocked(t *testing.
 	}
 }
 
+// A holder that died between acquire and release (#2700: a killed `review
+// request` mid-allocation) must not block the checkout for the whole TTL, while
+// a holder that may be alive must still block.
+func TestCheckoutMutationLockReclaimsOnlyProvablyDeadHolder(t *testing.T) {
+	bootID := db.BootID()
+	hostname, _ := os.Hostname()
+	if bootID == "" || strings.TrimSpace(hostname) == "" {
+		t.Skip("needs a boot id and hostname (Linux)")
+	}
+	dead := exec.Command("true")
+	if err := dead.Run(); err != nil {
+		t.Fatalf("run true: %v", err)
+	}
+	deadPID := int64(dead.Process.Pid)
+	for _, tc := range []struct {
+		name        string
+		pid         int64
+		hostname    string
+		bootID      string
+		wantAcquire bool
+	}{
+		{name: "dead pid this boot", pid: deadPID, hostname: hostname, bootID: bootID, wantAcquire: true},
+		{name: "previous boot", pid: int64(os.Getpid()), hostname: hostname, bootID: "previous-" + bootID, wantAcquire: true},
+		{name: "live pid", pid: int64(os.Getpid()), hostname: hostname, bootID: bootID},
+		{name: "other host", pid: deadPID, hostname: "elsewhere-" + hostname, bootID: bootID},
+		{name: "unstamped legacy row", pid: 0, hostname: "", bootID: ""},
+		{name: "no boot id", pid: deadPID, hostname: hostname, bootID: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			store := openEngineStore(t)
+			checkout := t.TempDir()
+			key, err := checkoutMutationLockKey(checkout)
+			if err != nil {
+				t.Fatalf("checkoutMutationLockKey: %v", err)
+			}
+			if acquired, err := store.AcquireResourceLock(ctx, db.ResourceLock{
+				ResourceKey:   key,
+				OwnerJobID:    "worktree:gone/readonly-seat",
+				OwnerToken:    "holder-token",
+				OwnerPID:      tc.pid,
+				OwnerHostname: tc.hostname,
+				OwnerBootID:   tc.bootID,
+				ExpiresAt:     time.Now().UTC().Add(time.Hour).Format(time.RFC3339Nano),
+			}, time.Now().UTC()); err != nil || !acquired {
+				t.Fatalf("seed holder: acquired=%v err=%v", acquired, err)
+			}
+
+			release, _, err := acquireCheckoutMutationLockWithWaitBudget(ctx, store, checkout, "worktree:task-1", time.Now().UTC(), 20*time.Millisecond, 5*time.Millisecond)
+			if !tc.wantAcquire {
+				var blocked BlockedError
+				if !errors.As(err, &blocked) {
+					t.Fatalf("err = %v, want BlockedError while the holder may be live", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("acquire over a dead holder: %v", err)
+			}
+			lock, err := store.GetResourceLock(ctx, key)
+			if err != nil || lock.OwnerJobID != "worktree:task-1" || lock.OwnerPID != int64(os.Getpid()) {
+				t.Fatalf("lock after reclaim = %+v err=%v, want owner worktree:task-1 stamped with our pid", lock, err)
+			}
+			if err := release(ctx); err != nil {
+				t.Fatalf("release: %v", err)
+			}
+		})
+	}
+}
+
 func TestDelegationWorktreePath(t *testing.T) {
 	path, err := DelegationWorktreePath("/home/gitmoot", "owner/repo", "job-1", "d1", 0)
 	if err != nil {
