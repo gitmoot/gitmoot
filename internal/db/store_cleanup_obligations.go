@@ -206,17 +206,21 @@ func (s *Store) DeferCleanupObligation(ctx context.Context, ownerJobID, expected
 // capture, and a hard preservation failure is never mistaken for one.
 //
 // generation is the lifecycle generation whose evidence failed. It is one
-// statement conditional on that generation: when a retry moved the job on in
-// the meantime, nothing is written and the new generation runs its own capture.
+// statement conditional on that generation being BOTH the obligation's and the
+// owning job's current one: when a retry moved the job on, nothing is written
+// and the new generation runs its own capture, even before
+// EnsureCleanupObligation has refreshed the row (otherwise the stale deadline
+// would be carried into the new generation by the next plain deferral).
 // It reports whether the row was updated.
 func (s *Store) DeferCleanupObligationForPreservation(ctx context.Context, ownerJobID, expectedPath string, generation int64, reason CleanupObligationReason, now, nextAttempt time.Time) (bool, error) {
 	next := cleanupObligationTime(nextAttempt)
 	result, err := s.db.ExecContext(ctx, `
 		UPDATE cleanup_obligations
 		SET state='retryable', reason=?, next_attempt_at=?, preservation_backoff_until=?, updated_at=?
-		WHERE resource_id=? AND lifecycle_generation=? AND state IN ('pending', 'retryable')`,
+		WHERE resource_id=? AND lifecycle_generation=? AND state IN ('pending', 'retryable')
+			AND lifecycle_generation = (SELECT lifecycle_generation FROM jobs WHERE id=?)`,
 		strings.TrimSpace(string(reason)), next, next, cleanupObligationTime(now),
-		CleanupObligationResourceID(ownerJobID, expectedPath), generation)
+		CleanupObligationResourceID(ownerJobID, expectedPath), generation, ownerJobID)
 	if err != nil {
 		return false, err
 	}

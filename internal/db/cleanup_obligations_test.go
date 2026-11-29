@@ -265,6 +265,19 @@ func TestPreservationBackoffIsWrittenOnlyByCaptureDeferral(t *testing.T) {
 	if _, err := store.db.ExecContext(ctx, `UPDATE jobs SET lifecycle_generation = lifecycle_generation + 1 WHERE id = 'job-1'`); err != nil {
 		t.Fatal(err)
 	}
+	before, err := store.GetCleanupObligation(ctx, obligation.ResourceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The job moved on but the row is not refreshed yet: the old generation's
+	// capture failure must still write nothing, or the next plain deferral
+	// carries its deadline into the new generation.
+	if wrote, err := store.DeferCleanupObligationForPreservation(ctx, "job-1", path, generation, CleanupReasonUnknown, now, now.Add(6*time.Hour)); err != nil || wrote {
+		t.Fatalf("pre-refresh stale capture deferral wrote=%v err=%v, want no write", wrote, err)
+	}
+	if after, err := store.GetCleanupObligation(ctx, obligation.ResourceID); err != nil || after.NextAttemptAt != before.NextAttemptAt {
+		t.Fatalf("pre-refresh stale capture moved next_attempt_at %q -> %q (%v)", before.NextAttemptAt, after.NextAttemptAt, err)
+	}
 	obligation, err = store.EnsureCleanupObligation(ctx, "job-1", path, now)
 	if err != nil || obligation.PreservationBackoffUntil != "" {
 		t.Fatalf("a new lifecycle generation kept the old capture back-off: %+v %v", obligation, err)
