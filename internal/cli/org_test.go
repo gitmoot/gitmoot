@@ -1860,6 +1860,7 @@ if [ "$1" = "agent" ] && { [ "$2" = "start" ] || [ "$2" = "prompt" ]; }; then
     fi
     printf '%%s\n' "$arg" >> %q
   done
+  [ "$2" = "prompt" ] && printf '{"result":{"type":"agent_prompted","delivery":"submitted"}}\n'
   exit 0
 fi
 exit 1
@@ -2106,7 +2107,11 @@ if [ "$1" = "agent" ] && [ "$2" = "list" ]; then
   printf '{"result":{"agents":[{"name":"owner","pane_id":"w1:p2","agent_session":{"kind":"id","value":%q}}]}}\n'
   exit 0
 fi
-if [ "$1" = "agent" ] && { [ "$2" = "start" ] || [ "$2" = "prompt" ]; }; then
+if [ "$1" = "agent" ] && [ "$2" = "prompt" ]; then
+  printf '{"result":{"type":"agent_prompted","delivery":"submitted"}}\n'
+  exit 0
+fi
+if [ "$1" = "agent" ] && [ "$2" = "start" ]; then
   for arg in "$@"; do
     printf '%%s\n' "$arg" >> %q
   done

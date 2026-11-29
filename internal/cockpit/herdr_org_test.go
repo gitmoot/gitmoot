@@ -370,7 +370,7 @@ func TestHerdrOrgProviderFailures(t *testing.T) {
 }
 
 func TestHerdrOrgProviderRecycleCommand(t *testing.T) {
-	prompt := []string{"agent", "prompt", "w1:p2", "role: owner; handoff: ship it"}
+	prompt := []string{"agent", "prompt", "w1:p2", "role: owner; handoff: ship it", "--wait", "--until", "working", "--until", "blocked", "--until", "idle", "--until", "done", "--timeout", "30000"}
 	for _, test := range []struct {
 		name  string
 		kind  string
@@ -420,7 +420,7 @@ func TestHerdrOrgProviderRecycleCommand(t *testing.T) {
 					t.Fatal("Recycle runner context has no deadline")
 				}
 				calls = append(calls, append([]string(nil), args...))
-				return "", nil
+				return herdrPromptSubmittedReply, nil
 			}
 			provider := newHerdrOrgProvider(run, []config.OrgRole{{Name: "owner"}}, time.Now)
 			req := org.RecycleRequest{
@@ -440,21 +440,49 @@ func TestHerdrOrgProviderRecycleCommand(t *testing.T) {
 	}
 }
 
-func TestHerdrOrgProviderRecyclePromptFailureNamesStartedAgent(t *testing.T) {
-	provider := newHerdrOrgProvider(func(_ context.Context, args ...string) (string, error) {
-		if args[1] == "prompt" {
-			return "", errors.New("agent_prompt_unsubmitted")
-		}
-		return "", nil
-	}, []config.OrgRole{{Name: "owner"}}, time.Now)
-	err := provider.Recycle(context.Background(), org.RecycleRequest{Role: "owner", Pane: "w1:p2", Kind: "omp", AgentName: "tino", BootPrompt: "brief"})
-	if err == nil {
-		t.Fatal("Recycle() error = nil, want prompt failure")
-	}
-	for _, want := range []string{`started agent "tino"`, "boot prompt was not delivered", "herdr agent prompt w1:p2 brief", "agent_prompt_unsubmitted"} {
-		if !strings.Contains(err.Error(), want) {
-			t.Fatalf("Recycle() error = %q, want containing %q", err.Error(), want)
-		}
+// herdrPromptSubmittedReply is herdr's reply when it observed the prompt being
+// submitted, the only reply that proves the boot prompt was delivered.
+const herdrPromptSubmittedReply = `{"id":"cli:agent:prompt","result":{"type":"agent_prompted","agent":{"name":"tino"},"delivery":"submitted"}}`
+
+func TestHerdrOrgProviderRecyclePromptDeliveryVerdict(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		out     string
+		err     error
+		wantErr []string
+	}{
+		{name: "submitted", out: herdrPromptSubmittedReply},
+		{name: "status unobserved after a proven submission", err: errors.New(`exit status 1: {"error":{"code":"agent_status_unobserved_after_submit"}}`)},
+		{name: "written to pty only", out: `{"result":{"type":"agent_prompted","delivery":"written_to_pty"}}`, wantErr: []string{"delivery=written_to_pty"}},
+		{name: "no delivery reported", out: `{"result":{"type":"agent_prompted"}}`, wantErr: []string{"delivery=unreported"}},
+		{name: "unreadable reply", out: "not json", wantErr: []string{"delivery=unreported"}},
+		{name: "client failed", err: errors.New("connection reset"), wantErr: []string{"connection reset"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			provider := newHerdrOrgProvider(func(_ context.Context, args ...string) (string, error) {
+				if args[1] == "prompt" {
+					return test.out, test.err
+				}
+				return "", nil
+			}, []config.OrgRole{{Name: "owner"}}, time.Now)
+			err := provider.Recycle(context.Background(), org.RecycleRequest{Role: "owner", Pane: "w1:p2", Kind: "omp", AgentName: "tino", BootPrompt: "brief"})
+			if len(test.wantErr) == 0 {
+				if err != nil {
+					t.Fatalf("Recycle() error = %v, want nil", err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatal("Recycle() error = nil, want unconfirmed delivery")
+			}
+			// Unknown delivery must never read as a definite "not delivered":
+			// a blind resend would hand the seat its boot prompt twice.
+			for _, want := range append([]string{`started agent "tino"`, "delivery of the boot prompt is unconfirmed", "check the pane before resending", "herdr agent prompt w1:p2 brief"}, test.wantErr...) {
+				if !strings.Contains(err.Error(), want) {
+					t.Fatalf("Recycle() error = %q, want containing %q", err.Error(), want)
+				}
+			}
+		})
 	}
 }
 
@@ -491,10 +519,10 @@ func TestHerdrOrgProviderRecycleLeavesStderrEnrichmentToRunner(t *testing.T) {
 }
 
 func TestHerdrOrgProviderRecyclePreservesHorizontalSpacing(t *testing.T) {
-	var got []string
+	var calls [][]string
 	provider := newHerdrOrgProvider(func(_ context.Context, args ...string) (string, error) {
-		got = append([]string(nil), args...)
-		return "", nil
+		calls = append(calls, append([]string(nil), args...))
+		return herdrPromptSubmittedReply, nil
 	}, []config.OrgRole{{Name: "owner"}}, time.Now)
 	req := org.RecycleRequest{
 		Role:       "owner",
@@ -507,8 +535,8 @@ func TestHerdrOrgProviderRecyclePreservesHorizontalSpacing(t *testing.T) {
 		t.Fatalf("Recycle() error = %v", err)
 	}
 	wantPrompt := "  indented  line;     two spaces  here end"
-	if len(got) == 0 || got[len(got)-1] != wantPrompt {
-		t.Fatalf("boot prompt arg = %q, want %q", got[len(got)-1], wantPrompt)
+	if len(calls) != 2 || len(calls[1]) < 4 || calls[1][3] != wantPrompt {
+		t.Fatalf("herdr calls = %q, want boot prompt %q", calls, wantPrompt)
 	}
 }
 
