@@ -809,6 +809,7 @@ func TestPollOnceRetiresClosedUnmergedReviewRecords(t *testing.T) {
 		{name: "branchless reviewing", state: workflow.TaskReviewing},
 		{name: "reviewing while its job is live", state: workflow.TaskReviewing, branch: "feature/seven", liveJob: true},
 		{name: "changes_requested with a branch and no stored PR row", state: workflow.TaskChangesRequested, branch: "feature/seven", noStoredRow: true},
+		{name: "ready_to_merge with a branch and no stored PR row", state: workflow.TaskReadyToMerge, branch: "feature/seven", noStoredRow: true},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -861,32 +862,91 @@ func TestPollOnceRetiresClosedUnmergedReviewRecords(t *testing.T) {
 // TestPollOnceSettlesMergedReviewRecordReopenedAfterTerminalEffects covers #2787:
 // a review that finished after the merge wrote changes_requested over the merged
 // record, and its terminal reconciliation was already complete, so every later
-// poll fetched the PR and skipped it. The poll must re-apply the merged state.
+// poll fetched the PR and skipped it. The poll restores merged with a state CAS
+// alone: terminal effects (worktree cleanup) already ran and are not replayed,
+// and a ready_to_merge owner stays with the ready-to-merge paths.
 func TestPollOnceSettlesMergedReviewRecordReopenedAfterTerminalEffects(t *testing.T) {
+	tests := []struct {
+		name  string
+		state workflow.TaskState
+		want  workflow.TaskState
+	}{
+		{name: "changes_requested is restored", state: workflow.TaskChangesRequested, want: workflow.TaskMerged},
+		{name: "reviewing is restored", state: workflow.TaskReviewing, want: workflow.TaskMerged},
+		{name: "ready_to_merge is left alone", state: workflow.TaskReadyToMerge, want: workflow.TaskReadyToMerge},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			ctx := context.Background()
+			repo := github.Repository{Owner: "owner", Name: "repo"}
+			store := testStore(t)
+			const taskID, worktree = "review-pr-9-704c8de6", "/worktrees/review-nine"
+			if err := store.UpsertTask(ctx, db.Task{ID: taskID, RepoFullName: repo.FullName(), GoalID: "local-review",
+				Title: "Review PR #9", State: string(test.state), Branch: "feature/nine", WorktreePath: worktree}); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.UpsertPullRequest(ctx, db.PullRequest{RepoFullName: repo.FullName(), Number: 9,
+				HeadBranch: "feature/nine", BaseBranch: "main", HeadSHA: "head-9", State: "merged"}); err != nil {
+				t.Fatal(err)
+			}
+			reconciliation, err := store.BeginPullRequestTerminalReconciliation(ctx, db.PullRequestTerminalReconciliation{
+				RepoFullName: repo.FullName(), PullRequest: 9, HeadSHA: "head-9", OwnerTaskID: taskID,
+			}, []string{taskID})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := store.CompletePullRequestTerminalEffects(ctx, reconciliation); err != nil {
+				t.Fatal(err)
+			}
+			client := &fakeGitHub{
+				pullsByState:  map[string][]github.PullRequest{"open": nil, "closed": nil},
+				pullsByNumber: map[int64]github.PullRequest{9: mergedPull(9, "feature/nine")},
+				comments:      map[int64][]github.IssueComment{},
+			}
+			engine := workflow.Engine{Store: store}
+			daemon := Daemon{Repo: repo, Store: store, GitHub: client, Workflow: &engine}
+
+			if err := daemon.PollOnce(ctx); err != nil {
+				t.Fatalf("PollOnce: %v", err)
+			}
+			task, err := store.GetTask(ctx, taskID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if task.State != string(test.want) {
+				t.Fatalf("task state = %q, want %s", task.State, test.want)
+			}
+			if task.WorktreePath != worktree {
+				t.Fatalf("worktree path = %q, want %q kept: completed terminal effects must not be replayed", task.WorktreePath, worktree)
+			}
+		})
+	}
+}
+
+// TestPollOnceDoesNotRetireOpenReviewRecordThroughClosedSibling covers #2787: the
+// branch's stored mirror is its highest-numbered PR, so a review record for open
+// #7 that shares a branch with closed-unmerged #8 must be read by its own pinned
+// number, not retired because #8 closed.
+func TestPollOnceDoesNotRetireOpenReviewRecordThroughClosedSibling(t *testing.T) {
 	ctx := context.Background()
 	repo := github.Repository{Owner: "owner", Name: "repo"}
 	store := testStore(t)
-	const taskID = "review-pr-9-704c8de6"
+	const taskID, branch = "review-pr-7-0a1b2c3d", "feature/shared"
 	if err := store.UpsertTask(ctx, db.Task{ID: taskID, RepoFullName: repo.FullName(), GoalID: "local-review",
-		Title: "Review PR #9", State: string(workflow.TaskChangesRequested), Branch: "feature/nine"}); err != nil {
+		Title: "Review PR #7", State: string(workflow.TaskChangesRequested), Branch: branch}); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.UpsertPullRequest(ctx, db.PullRequest{RepoFullName: repo.FullName(), Number: 9,
-		HeadBranch: "feature/nine", BaseBranch: "main", HeadSHA: "head-9", State: "merged"}); err != nil {
-		t.Fatal(err)
+	for _, number := range []int64{7, 8} {
+		if err := store.UpsertPullRequest(ctx, db.PullRequest{RepoFullName: repo.FullName(), Number: number,
+			HeadBranch: branch, BaseBranch: "main", HeadSHA: "head-shared", State: "open"}); err != nil {
+			t.Fatal(err)
+		}
 	}
-	reconciliation, err := store.BeginPullRequestTerminalReconciliation(ctx, db.PullRequestTerminalReconciliation{
-		RepoFullName: repo.FullName(), PullRequest: 9, HeadSHA: "head-9", OwnerTaskID: taskID,
-	}, []string{taskID})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := store.CompletePullRequestTerminalEffects(ctx, reconciliation); err != nil {
-		t.Fatal(err)
-	}
+	closed := github.PullRequest{Number: 8, State: "closed", HeadRef: branch, BaseRef: "main", HeadSHA: "head-shared"}
+	open := github.PullRequest{Number: 7, State: "open", HeadRef: branch, BaseRef: "main", HeadSHA: "head-shared"}
 	client := &fakeGitHub{
-		pullsByState:  map[string][]github.PullRequest{"open": nil, "closed": nil},
-		pullsByNumber: map[int64]github.PullRequest{9: mergedPull(9, "feature/nine")},
+		pullsByState:  map[string][]github.PullRequest{"open": {open}, "closed": {closed}},
+		pullsByNumber: map[int64]github.PullRequest{7: open, 8: closed},
 		comments:      map[int64][]github.IssueComment{},
 	}
 	engine := workflow.Engine{Store: store}
@@ -895,5 +955,11 @@ func TestPollOnceSettlesMergedReviewRecordReopenedAfterTerminalEffects(t *testin
 	if err := daemon.PollOnce(ctx); err != nil {
 		t.Fatalf("PollOnce: %v", err)
 	}
-	assertExternalMergeState(t, store, repo.FullName(), taskID, 9, workflow.TaskMerged, "merged")
+	task, err := store.GetTask(ctx, taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if workflow.IsDisposedTaskState(task.State) || task.State == string(workflow.TaskBlocked) {
+		t.Fatalf("review record for open PR #7 = %q; a closed sibling #8 must not retire it", task.State)
+	}
 }

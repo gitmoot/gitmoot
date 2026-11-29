@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -416,15 +417,7 @@ func taskStateWriteExclusions(task db.Task, state TaskState) (forbidden []string
 // every poll (#2787). Implementation tasks are not covered: a new pull request
 // can legitimately reuse their branch.
 func reviewRecordReopenTarget(task db.Task, state TaskState) bool {
-	if !IsReviewRecordTask(task) {
-		return false
-	}
-	switch state {
-	case TaskPullRequestOpen, TaskReviewing, TaskChangesRequested, TaskReadyToMerge, TaskAwaitingHumanMerge:
-		return true
-	default:
-		return false
-	}
+	return IsReviewRecordTask(task) && slices.Contains(ReviewRecordOpenStates(), state)
 }
 
 // classifyRefusedTaskStateWrite reads the state that actually WON and answers the

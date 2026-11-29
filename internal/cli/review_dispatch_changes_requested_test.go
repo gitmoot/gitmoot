@@ -57,6 +57,42 @@ func TestReviewDispatchKeepsChangesRequested(t *testing.T) {
 	}
 }
 
+// #2787: a review dispatched after the pull request merged is admitted, but the
+// merged record keeps its state. Writing reviewing over it put the record back in
+// the external-merge reconcile's candidates and re-read the PR every poll.
+func TestReviewDispatchKeepsMergedReviewRecord(t *testing.T) {
+	ctx := context.Background()
+	home := t.TempDir()
+	store := openCLIJobStore(t, home)
+	defer store.Close()
+
+	if err := store.UpsertTask(ctx, db.Task{
+		ID: "review-pr-9-abcd1234", RepoFullName: "owner/repo", GoalID: workflow.LocalReviewGoalID,
+		Title: "Review PR #9", State: string(workflow.TaskMerged),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	request, err := prepareLocalReviewTask(ctx, store,
+		github.Repository{Owner: "owner", Name: "repo"},
+		localAgentDispatchRequest{
+			Home: home, PullRequest: 9, HeadSHA: "head-merged", TaskID: "review-pr-9-abcd1234",
+		})
+	if err != nil {
+		t.Fatalf("dispatching a review of a merged pull request must still be admitted: %v", err)
+	}
+	if request.TaskID != "review-pr-9-abcd1234" || request.GoalID == "" || request.TaskTitle == "" {
+		t.Fatalf("request = task %q goal %q title %q, want the existing record's identity", request.TaskID, request.GoalID, request.TaskTitle)
+	}
+	task, err := store.GetTask(ctx, "review-pr-9-abcd1234")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if task.State != string(workflow.TaskMerged) {
+		t.Fatalf("task state = %q, want merged kept", task.State)
+	}
+}
+
 // The disposed states keep refusing. They share the exclusion list with
 // changes_requested but mean the opposite thing, and collapsing the two would
 // turn a refusal into a silent accept.
