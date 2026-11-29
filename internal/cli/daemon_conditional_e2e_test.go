@@ -104,8 +104,8 @@ func TestRegisteredRepoSupervisorConditionalIdleCadenceE2E(t *testing.T) {
 
 	// Phase 1 — decay. Wait until the dormant repo has proven both cadences:
 	// at least 6 polls AND a max/min gap ratio ≥ 2.5 (decay engaged). A poll
-	// that sees open PRs counts as active (MarkPollActive, #2791), so the
-	// active repo must never decay.
+	// that lists open PRs is never idle (registeredRepoPollResult.OpenPullRequests,
+	// #2791), so the active repo must never decay.
 	decayDeadline := time.NewTimer(40 * time.Second)
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer decayDeadline.Stop()

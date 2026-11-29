@@ -8,6 +8,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gitmoot/gitmoot/internal/config"
@@ -784,8 +785,11 @@ func pollRegisteredReposWithPoller(ctx context.Context, poller registeredRepoPol
 			if err != nil {
 				return wait, err
 			}
+			// A repo with open PRs keeps the base cadence: before the PR comment
+			// feed (#2791) every open PR cost an unconditional comment read, which
+			// kept such a repo from ever counting as idle.
 			idle := result.Conditional.Calls > 0 && result.Conditional.Misses == 0 &&
-				!poller.Inflight.busy(fullName) && queued == 0
+				result.OpenPullRequests == 0 && !poller.Inflight.busy(fullName) && queued == 0
 			if idle {
 				schedule.IdleStreak[fullName]++
 			} else {
@@ -810,6 +814,8 @@ func pollRegisteredReposWithPoller(ctx context.Context, poller registeredRepoPol
 type registeredRepoPollResult struct {
 	LastError   string
 	Conditional github.ConditionalRequestStats
+	// OpenPullRequests is the open-PR count the poll's listing returned.
+	OpenPullRequests int
 }
 
 type conditionalRequestStatsProvider interface {
@@ -902,6 +908,10 @@ func (p registeredRepoPoller) pollRepo(ctx context.Context, repoRecord db.Repo, 
 	if p.WorkspaceReconciler != nil {
 		d.ReconcileOpenPullRequests = p.WorkspaceReconciler(gh, repo)
 	}
+	// Atomic: a poll that outlives its timeout below keeps running while this
+	// function reads the count.
+	var openPullRequests atomic.Int64
+	d.OnOpenPullRequests = func(n int) { openPullRequests.Store(int64(n)) }
 	// Bound the poll the same way the single-repo supervisor does (#555 / #536):
 	// this call runs while HOLDING the per-repo checkout lock (deferred Unlock
 	// above), so a wedged PollOnce would hold that lock forever and freeze this
@@ -918,7 +928,7 @@ func (p registeredRepoPoller) pollRepo(ctx context.Context, repoRecord db.Repo, 
 		lastError = err.Error()
 		writeLine(p.Stdout, "%s: %s", repoRecord.FullName(), lastError)
 	}
-	result := registeredRepoPollResult{LastError: lastError}
+	result := registeredRepoPollResult{LastError: lastError, OpenPullRequests: int(openPullRequests.Load())}
 	if provider, ok := gh.(conditionalRequestStatsProvider); ok {
 		result.Conditional = provider.ConditionalRequestStats()
 	}

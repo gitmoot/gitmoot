@@ -170,6 +170,10 @@ type Daemon struct {
 	// #2678) follows it closing or merging without another listing. Nil skips
 	// it; its error is reported like any other reconciler's.
 	ReconcileOpenPullRequests func(context.Context, []github.PullRequest) error
+	// OnOpenPullRequests receives the number of open pull requests each full poll
+	// listed, right after the listing. The registered-repo supervisor uses it to
+	// keep repos with open PRs at the base poll cadence (#2791). Nil skips it.
+	OnOpenPullRequests func(int)
 	// parseCommentCommand is an injectable test seam for proving that the
 	// system-verified author gate runs before untrusted comment text reaches the
 	// command parser. Nil uses ParseCommand.
@@ -210,6 +214,9 @@ func (d Daemon) PollOnce(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	if d.OnOpenPullRequests != nil {
+		d.OnOpenPullRequests(len(pulls))
+	}
 	// A feed failure must not hold up the lifecycle work below for PRs the listing
 	// did return: it is recorded, the cursor stays put, and the next poll re-reads
 	// the same window.
@@ -221,17 +228,11 @@ func (d Daemon) PollOnce(ctx context.Context) error {
 		}
 	}
 	// Long threads are re-read every poll whatever the feed shows; see
-	// pr_comment_long_threads.
-	var longThreads map[int64]bool
-	if len(pulls) > 0 {
-		if longThreads, err = d.Store.ListLongCommentThreads(ctx, d.Repo.FullName()); err != nil && firstErr == nil {
-			firstErr = err
-		}
-		// Open PRs used to cost an unconditional comment read each poll, which kept
-		// the repo's poll cadence from decaying; keep that cadence.
-		if marker, ok := d.GitHub.(interface{ MarkPollActive() }); ok {
-			marker.MarkPollActive()
-		}
+	// pr_comment_long_threads. Loaded even with no open PR, so closed PRs' rows
+	// are pruned below.
+	longThreads, err := d.Store.ListLongCommentThreads(ctx, d.Repo.FullName())
+	if err != nil && firstErr == nil {
+		firstErr = err
 	}
 	openBranches := map[string]struct{}{}
 	openPullNumbers := map[int64]struct{}{}
@@ -307,15 +308,23 @@ func (d Daemon) PollOnce(ctx context.Context) error {
 			if err != nil {
 				return err
 			}
-			// Recorded before handling, so a handler error cannot leave a long
-			// thread out of the next poll's re-read.
-			if long := len(comments) >= github.CommentPageSize; long != longThreads[pull.Number] {
-				if err := d.Store.SetLongCommentThread(ctx, d.Repo.FullName(), pull.Number, long); err != nil {
+			// A newly long thread is recorded before handling, so a handler error
+			// cannot leave it out of the next poll's re-read. A short read clears an
+			// existing record only after every comment in it was handled: the read
+			// may be recovering a command the feed window has already passed.
+			long := len(comments) >= github.CommentPageSize
+			if long && !longThreads[pull.Number] {
+				if err := d.Store.SetLongCommentThread(ctx, d.Repo.FullName(), pull.Number, true); err != nil {
 					return err
 				}
 			}
 			for _, comment := range comments {
 				if err := d.handleComment(ctx, pull, comment); err != nil {
+					return err
+				}
+			}
+			if !long && longThreads[pull.Number] {
+				if err := d.Store.SetLongCommentThread(ctx, d.Repo.FullName(), pull.Number, false); err != nil {
 					return err
 				}
 			}

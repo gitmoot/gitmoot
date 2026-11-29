@@ -2832,22 +2832,40 @@ func TestPollOnceRereadsLongCommentThreadsEveryPoll(t *testing.T) {
 		t.Fatalf("posted = %+v, want the shifted command on #8 acknowledged", client.posted)
 	}
 
-	// A short read clears it; a closed PR's entry is pruned.
-	client.comments[8] = client.comments[8][len(client.comments[8])-1:]
-	if err := d.PollOnce(ctx); err != nil {
-		t.Fatalf("third PollOnce: %v", err)
+	// A short recovery read holding a command the feed window has passed, whose
+	// ack fails: the record must survive so the next poll reads the thread again.
+	client.comments[8] = []github.IssueComment{
+		client.comments[8][len(client.comments[8])-1],
+		{ID: 901, Body: "/gitmoot status", Author: "outsider", UpdatedAt: "2026-11-29T19:50:00Z"},
 	}
-	if marked, _ := store.ListLongCommentThreads(ctx, repo.FullName()); marked[8] {
-		t.Fatal("#8 still recorded long after a short read")
+	client.postErrs = []error{errors.New("rate limited")}
+	if err := d.PollOnce(ctx); err == nil {
+		t.Fatal("third PollOnce with a failing ack returned nil")
 	}
-	if err := store.SetLongCommentThread(ctx, repo.FullName(), 77, true); err != nil {
-		t.Fatal(err)
+	if marked, _ := store.ListLongCommentThreads(ctx, repo.FullName()); !marked[8] {
+		t.Fatal("#8 cleared by a short read whose command was not handled")
 	}
 	if err := d.PollOnce(ctx); err != nil {
 		t.Fatalf("fourth PollOnce: %v", err)
 	}
+	if len(client.posted) != 3 || client.posted[2].issueNumber != 8 {
+		t.Fatalf("posted = %+v, want comment 901's ack retried on #8", client.posted)
+	}
+	// Handled in full, the short read clears the record.
+	if marked, _ := store.ListLongCommentThreads(ctx, repo.FullName()); marked[8] {
+		t.Fatal("#8 still recorded long after a fully handled short read")
+	}
+
+	// A closed PR's record is pruned, also when no PR is open at all.
+	if err := store.SetLongCommentThread(ctx, repo.FullName(), 77, true); err != nil {
+		t.Fatal(err)
+	}
+	client.pulls = nil
+	if err := d.PollOnce(ctx); err != nil {
+		t.Fatalf("idle PollOnce: %v", err)
+	}
 	if marked, _ := store.ListLongCommentThreads(ctx, repo.FullName()); marked[77] {
-		t.Fatal("closed PR #77 still recorded long")
+		t.Fatal("closed PR #77 still recorded long after a poll with no open PR")
 	}
 }
 

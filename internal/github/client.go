@@ -923,15 +923,6 @@ func (c *GhClient) ListRepoIssueComments(ctx context.Context, repo Repository, s
 // ListRepoIssueComments returns, and each page of ListIssueComments.
 const CommentPageSize = 100
 
-// MarkPollActive counts this poll as having work that a 304 cannot vouch for,
-// as an unconditional read would, so the supervisor does not slow the repo's
-// cadence. The PR comment poller calls it when the repo has open PRs: before the
-// repo-wide comment feed (#2791) their per-PR reads were unconditional, and
-// open-PR repos never decayed.
-func (c *GhClient) MarkPollActive() {
-	c.noteNonConditionalGET()
-}
-
 func (c *GhClient) PostIssueComment(ctx context.Context, repo Repository, issueNumber int64, body string) (IssueComment, error) {
 	var comment IssueComment
 	bodyArgs, cleanup, err := apiBodyFieldArgs(body)
