@@ -124,15 +124,30 @@ func (s *Store) AcquireResourceLock(ctx context.Context, lock ResourceLock, now 
 
 }
 
-// GetResourceLockOwner reads a held lock's owner identity in one snapshot:
-// owner job, token, pid, hostname, boot id and pid namespace (#2700). Callers
-// that judge whether the holder is alive need every fact from the same row.
-func (s *Store) GetResourceLockOwner(ctx context.Context, resourceKey string) (ResourceLock, error) {
-	lock := ResourceLock{ResourceKey: strings.TrimSpace(resourceKey)}
-	err := s.db.QueryRowContext(ctx, `SELECT owner_job_id, owner_token, owner_pid, owner_hostname, owner_boot_id, owner_pid_namespace
-		FROM resource_locks WHERE resource_key = ?`, lock.ResourceKey).Scan(
-		&lock.OwnerJobID, &lock.OwnerToken, &lock.OwnerPID, &lock.OwnerHostname, &lock.OwnerBootID, &lock.OwnerPIDNamespace)
-	return lock, err
+// CheckoutMutationLockKeyPrefix starts every checkout-mutation lock key; the
+// workflow key builder and the expiry sweeps share it.
+const CheckoutMutationLockKeyPrefix = "checkout-mutation:"
+
+// ResourceLockOwner is who holds a lock and when they took it: only the facts a
+// waiter needs to judge whether the holder is alive (#2700).
+type ResourceLockOwner struct {
+	OwnerJobID        string
+	OwnerToken        string
+	OwnerPID          int64
+	OwnerHostname     string
+	OwnerBootID       string
+	OwnerPIDNamespace string
+	AcquiredAt        string
+}
+
+// GetResourceLockOwner reads a held lock's owner identity in one snapshot, so a
+// liveness judgement never combines facts from two rows.
+func (s *Store) GetResourceLockOwner(ctx context.Context, resourceKey string) (ResourceLockOwner, error) {
+	var owner ResourceLockOwner
+	err := s.db.QueryRowContext(ctx, `SELECT owner_job_id, owner_token, owner_pid, owner_hostname, owner_boot_id, owner_pid_namespace, acquired_at
+		FROM resource_locks WHERE resource_key = ?`, strings.TrimSpace(resourceKey)).Scan(
+		&owner.OwnerJobID, &owner.OwnerToken, &owner.OwnerPID, &owner.OwnerHostname, &owner.OwnerBootID, &owner.OwnerPIDNamespace, &owner.AcquiredAt)
+	return owner, err
 }
 
 func (s *Store) GetResourceLock(ctx context.Context, resourceKey string) (ResourceLock, error) {
@@ -401,7 +416,7 @@ func (s *Store) ReleaseSupersededJobResourceLocksAtGeneration(ctx context.Contex
 func (s *Store) DeleteExpiredResourceLocks(ctx context.Context, now time.Time) (int64, error) {
 	result, err := s.db.ExecContext(ctx, `DELETE FROM resource_locks
 		WHERE expires_at <= ?
-			AND (owner_pid <= 0 OR resource_key LIKE 'runtime:%' OR resource_key LIKE 'checkout-mutation:%')
+			AND (owner_pid <= 0 OR resource_key LIKE 'runtime:%' OR resource_key LIKE '`+CheckoutMutationLockKeyPrefix+`%')
 			AND (resource_key LIKE 'runtime:%' OR NOT EXISTS (
 				SELECT 1 FROM jobs
 				WHERE jobs.id = resource_locks.owner_job_id
@@ -432,7 +447,7 @@ func (s *Store) DeleteExpiredResourceLocksExcludingOwners(ctx context.Context, n
 	}
 	result, err := s.db.ExecContext(ctx, `DELETE FROM resource_locks
 		WHERE expires_at <= ?
-			AND (owner_pid <= 0 OR resource_key LIKE 'runtime:%' OR resource_key LIKE 'checkout-mutation:%')
+			AND (owner_pid <= 0 OR resource_key LIKE 'runtime:%' OR resource_key LIKE '`+CheckoutMutationLockKeyPrefix+`%')
 			AND (resource_key LIKE 'runtime:%' OR NOT EXISTS (
 				SELECT 1 FROM jobs
 				WHERE jobs.id = resource_locks.owner_job_id
