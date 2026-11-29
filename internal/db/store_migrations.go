@@ -3515,4 +3515,10 @@ CREATE INDEX IF NOT EXISTS idx_jobs_review_lower_repo_state ON jobs(lower(repo),
 	`
 ALTER TABLE resource_locks ADD COLUMN owner_pid_namespace TEXT NOT NULL DEFAULT '';
 	`,
+	// #2761: the pre-cleanup evidence capture's own back-off. Written only by a
+	// non-blocking capture failure, so advancement replays skip the collector
+	// until then instead of re-running a failing capture every tick.
+	`
+ALTER TABLE cleanup_obligations ADD COLUMN preservation_backoff_until TEXT NOT NULL DEFAULT '';
+	`,
 }

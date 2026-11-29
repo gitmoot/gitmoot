@@ -97,6 +97,14 @@ func (e Engine) publishCleanupArtifacts(ctx context.Context, jobID string) (cont
 	if reason := e.cleanupRuntimeRefusal(ctx, jobID, payload.WorktreePath); reason != "" {
 		return ctx, fmt.Errorf("producer artifact preservation refused: %s", reason)
 	}
+	if until, ok := preservationBackoffActive(obligation, e.now()); ok {
+		// The last capture failed non-blockingly and its back-off has not
+		// expired (#2761). Advancement replays cleanup every tick; re-running
+		// a capture that can take 45 s, and pushing its deadline forward each
+		// time, is what this avoids. Same outcome as that failure: keep the
+		// workspace, let advancement continue.
+		return ctx, fmt.Errorf("%w: evidence capture backing off until %s after a failed attempt", ErrPreservationDeferred, until)
+	}
 	if err := e.BeforeReadOnlyWorktreeCleanup(ctx, jobID, job.Type, payload); err != nil {
 		if errors.Is(err, db.ErrCleanupEvidenceChanged) {
 			return ctx, err
@@ -105,9 +113,11 @@ func (e Engine) publishCleanupArtifacts(ctx context.Context, jobID string) (cont
 			// The collector already recorded its failure on the job. A capture
 			// that failed once tends to fail again, so back off with how long
 			// the cleanup has been pending (#2517); transient gates elsewhere
-			// keep the one-minute retry.
+			// keep the one-minute retry. The back-off binds to the generation
+			// whose capture failed (#2761): a retry that moved the job on keeps
+			// its own first capture.
 			now := e.now().UTC()
-			_, deferErr := e.Store.DeferCleanupObligation(context.WithoutCancel(ctx), jobID, payload.WorktreePath,
+			_, deferErr := e.Store.DeferCleanupObligationForPreservation(context.WithoutCancel(ctx), jobID, payload.WorktreePath, job.LifecycleGeneration,
 				db.ClassifyCleanupObligationFailure("preserve", err), now, now.Add(PreservationDeferredRetryDelay(obligation.CreatedAt, now)))
 			return ctx, errors.Join(err, deferErr)
 		}
@@ -163,4 +173,17 @@ func PreservationDeferredRetryDelay(obligationCreatedAt string, now time.Time) t
 		return floor
 	}
 	return min(max(now.Sub(created)/4, floor), ceiling)
+}
+
+// preservationBackoffActive reports whether obligation's evidence-capture
+// back-off is still in force at now, and until when. Only a non-blocking
+// capture failure writes it, and a new lifecycle generation clears it, so an
+// unreadable or empty value means no back-off.
+func preservationBackoffActive(obligation db.CleanupObligation, now time.Time) (string, bool) {
+	raw := strings.TrimSpace(obligation.PreservationBackoffUntil)
+	until, err := time.Parse(time.RFC3339Nano, raw)
+	if raw == "" || err != nil || !now.Before(until) {
+		return "", false
+	}
+	return raw, true
 }

@@ -33,6 +33,11 @@ type CleanupObligation struct {
 	LastError           string                  `json:"last_error"`
 	CreatedAt           string                  `json:"created_at"`
 	UpdatedAt           string                  `json:"updated_at"`
+	// PreservationBackoffUntil is set only when the pre-cleanup evidence
+	// capture failed non-blockingly (#2761): until then the collector is not
+	// re-run, however often advancement replays cleanup. A new lifecycle
+	// generation clears it.
+	PreservationBackoffUntil string `json:"preservation_backoff_until"`
 }
 
 type CleanupObligationReason string
@@ -111,6 +116,7 @@ func (s *Store) EnsureCleanupObligation(ctx context.Context, ownerJobID, expecte
 			attempt_count=CASE WHEN cleanup_obligations.lifecycle_generation <> excluded.lifecycle_generation THEN 0 ELSE cleanup_obligations.attempt_count END,
 			next_attempt_at=CASE WHEN cleanup_obligations.lifecycle_generation <> excluded.lifecycle_generation THEN excluded.next_attempt_at ELSE cleanup_obligations.next_attempt_at END,
 			last_error=CASE WHEN cleanup_obligations.lifecycle_generation <> excluded.lifecycle_generation THEN '' ELSE cleanup_obligations.last_error END,
+			preservation_backoff_until=CASE WHEN cleanup_obligations.lifecycle_generation <> excluded.lifecycle_generation THEN '' ELSE cleanup_obligations.preservation_backoff_until END,
 			terminal_at=CASE WHEN cleanup_obligations.lifecycle_generation <> excluded.lifecycle_generation OR cleanup_obligations.terminal_at='' THEN excluded.terminal_at ELSE cleanup_obligations.terminal_at END,
 			lifecycle_generation=excluded.lifecycle_generation,
 			updated_at=excluded.updated_at
@@ -193,6 +199,35 @@ func (s *Store) DeferCleanupObligation(ctx context.Context, ownerJobID, expected
 
 }
 
+// DeferCleanupObligationForPreservation reschedules an obligation after a
+// non-blocking evidence-capture failure and records nextAttempt as the capture
+// back-off, so replays before then skip the collector (#2761). No other writer
+// sets the back-off, so another deferral reason never suppresses a first
+// capture, and a hard preservation failure is never mistaken for one.
+//
+// generation is the lifecycle generation whose evidence failed. It is one
+// statement conditional on that generation being BOTH the obligation's and the
+// owning job's current one: when a retry moved the job on, nothing is written
+// and the new generation runs its own capture, even before
+// EnsureCleanupObligation has refreshed the row (otherwise the stale deadline
+// would be carried into the new generation by the next plain deferral).
+// It reports whether the row was updated.
+func (s *Store) DeferCleanupObligationForPreservation(ctx context.Context, ownerJobID, expectedPath string, generation int64, reason CleanupObligationReason, now, nextAttempt time.Time) (bool, error) {
+	next := cleanupObligationTime(nextAttempt)
+	result, err := s.db.ExecContext(ctx, `
+		UPDATE cleanup_obligations
+		SET state='retryable', reason=?, next_attempt_at=?, preservation_backoff_until=?, updated_at=?
+		WHERE resource_id=? AND lifecycle_generation=? AND state IN ('pending', 'retryable')
+			AND lifecycle_generation = (SELECT lifecycle_generation FROM jobs WHERE id=?)`,
+		strings.TrimSpace(string(reason)), next, next, cleanupObligationTime(now),
+		CleanupObligationResourceID(ownerJobID, expectedPath), generation, ownerJobID)
+	if err != nil {
+		return false, err
+	}
+	affected, err := result.RowsAffected()
+	return affected == 1, err
+}
+
 func (s *Store) MarkCleanupObligationRemoved(ctx context.Context, ownerJobID, expectedPath string, now time.Time) (CleanupObligation, error) {
 	ctx, releaseLifecycle, fenceErr := s.AcquireJobLifecycle(ctx)
 	if fenceErr != nil {
@@ -219,18 +254,21 @@ func (s *Store) GetCleanupObligation(ctx context.Context, resourceID string) (Cl
 	var obligation CleanupObligation
 	err := s.db.QueryRowContext(ctx, `
 		SELECT resource_id, resource_kind, owner_job_id, expected_path, state,
-		       reason, attempt_count, next_attempt_at, last_error, created_at, updated_at, lifecycle_generation, terminal_at
+		       reason, attempt_count, next_attempt_at, last_error, created_at, updated_at, lifecycle_generation, terminal_at,
+		       preservation_backoff_until
 		FROM cleanup_obligations WHERE resource_id=?`, strings.TrimSpace(resourceID)).Scan(
 		&obligation.ResourceID, &obligation.ResourceKind, &obligation.OwnerJobID,
 		&obligation.ExpectedPath, &obligation.State, &obligation.Reason,
 		&obligation.AttemptCount, &obligation.NextAttemptAt, &obligation.LastError,
-		&obligation.CreatedAt, &obligation.UpdatedAt, &obligation.LifecycleGeneration, &obligation.TerminalAt)
+		&obligation.CreatedAt, &obligation.UpdatedAt, &obligation.LifecycleGeneration, &obligation.TerminalAt,
+		&obligation.PreservationBackoffUntil)
 	return obligation, err
 }
 
 func (s *Store) ListCleanupObligations(ctx context.Context, state string) ([]CleanupObligation, error) {
 	query := `SELECT resource_id, resource_kind, owner_job_id, expected_path, state,
-	                 reason, attempt_count, next_attempt_at, last_error, created_at, updated_at, lifecycle_generation, terminal_at
+	                 reason, attempt_count, next_attempt_at, last_error, created_at, updated_at, lifecycle_generation, terminal_at,
+	                 preservation_backoff_until
 	          FROM cleanup_obligations`
 	args := []any{}
 	if state = strings.TrimSpace(state); state != "" {
@@ -249,7 +287,8 @@ func (s *Store) ListCleanupObligations(ctx context.Context, state string) ([]Cle
 		if err := rows.Scan(&obligation.ResourceID, &obligation.ResourceKind, &obligation.OwnerJobID,
 			&obligation.ExpectedPath, &obligation.State, &obligation.Reason,
 			&obligation.AttemptCount, &obligation.NextAttemptAt, &obligation.LastError,
-			&obligation.CreatedAt, &obligation.UpdatedAt, &obligation.LifecycleGeneration, &obligation.TerminalAt); err != nil {
+			&obligation.CreatedAt, &obligation.UpdatedAt, &obligation.LifecycleGeneration, &obligation.TerminalAt,
+			&obligation.PreservationBackoffUntil); err != nil {
 			return nil, err
 		}
 		obligations = append(obligations, obligation)

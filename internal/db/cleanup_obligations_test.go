@@ -230,6 +230,69 @@ func TestDeferCleanupObligationKeepsSpecificReasonOverTerminalDeferral(t *testin
 	}
 }
 
+// #2761: only the non-blocking evidence-capture deferral records a capture
+// back-off, other deferrals keep it, and a new lifecycle generation clears it so
+// the re-run job's capture is not skipped.
+func TestPreservationBackoffIsWrittenOnlyByCaptureDeferral(t *testing.T) {
+	ctx := context.Background()
+	store, err := openCachedTestStore(t, filepath.Join(t.TempDir(), "gitmoot.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := store.CreateJob(ctx, Job{ID: "job-1", Agent: "w", Type: "review", State: "succeeded", Payload: "{}"}); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	path := "/tmp/managed/review-seat"
+	obligation, err := store.DeferCleanupObligation(ctx, "job-1", path, CleanupReasonTerminalDeferred, now, now.Add(time.Minute))
+	if err != nil || obligation.PreservationBackoffUntil != "" {
+		t.Fatalf("plain deferral set a capture back-off: %+v %v", obligation, err)
+	}
+	generation := obligation.LifecycleGeneration
+	if wrote, err := store.DeferCleanupObligationForPreservation(ctx, "job-1", path, generation, CleanupReasonUnknown, now, now.Add(time.Hour)); err != nil || !wrote {
+		t.Fatalf("capture deferral wrote=%v err=%v", wrote, err)
+	}
+	obligation, err = store.GetCleanupObligation(ctx, obligation.ResourceID)
+	if err != nil || obligation.PreservationBackoffUntil == "" || obligation.PreservationBackoffUntil != obligation.NextAttemptAt {
+		t.Fatalf("capture deferral recorded no back-off: %+v %v", obligation, err)
+	}
+	backoff := obligation.PreservationBackoffUntil
+	obligation, err = store.DeferCleanupObligation(ctx, "job-1", path, CleanupReasonTerminalDeferred, now, now.Add(time.Minute))
+	if err != nil || obligation.PreservationBackoffUntil != backoff {
+		t.Fatalf("a later plain deferral changed the capture back-off: %+v %v", obligation, err)
+	}
+	if _, err := store.db.ExecContext(ctx, `UPDATE jobs SET lifecycle_generation = lifecycle_generation + 1 WHERE id = 'job-1'`); err != nil {
+		t.Fatal(err)
+	}
+	before, err := store.GetCleanupObligation(ctx, obligation.ResourceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The job moved on but the row is not refreshed yet: the old generation's
+	// capture failure must still write nothing, or the next plain deferral
+	// carries its deadline into the new generation.
+	if wrote, err := store.DeferCleanupObligationForPreservation(ctx, "job-1", path, generation, CleanupReasonUnknown, now, now.Add(6*time.Hour)); err != nil || wrote {
+		t.Fatalf("pre-refresh stale capture deferral wrote=%v err=%v, want no write", wrote, err)
+	}
+	if after, err := store.GetCleanupObligation(ctx, obligation.ResourceID); err != nil || after.NextAttemptAt != before.NextAttemptAt {
+		t.Fatalf("pre-refresh stale capture moved next_attempt_at %q -> %q (%v)", before.NextAttemptAt, after.NextAttemptAt, err)
+	}
+	obligation, err = store.EnsureCleanupObligation(ctx, "job-1", path, now)
+	if err != nil || obligation.PreservationBackoffUntil != "" {
+		t.Fatalf("a new lifecycle generation kept the old capture back-off: %+v %v", obligation, err)
+	}
+	// A capture of the old generation that fails after the retry must not
+	// back off the new generation's first capture.
+	if wrote, err := store.DeferCleanupObligationForPreservation(ctx, "job-1", path, generation, CleanupReasonUnknown, now, now.Add(time.Hour)); err != nil || wrote {
+		t.Fatalf("stale-generation capture deferral wrote=%v err=%v, want no write", wrote, err)
+	}
+	obligation, err = store.GetCleanupObligation(ctx, obligation.ResourceID)
+	if err != nil || obligation.PreservationBackoffUntil != "" {
+		t.Fatalf("stale capture backed off the new generation: %+v %v", obligation, err)
+	}
+}
+
 func TestCleanupObligationTerminalStatesRequireExplicitReopen(t *testing.T) {
 	ctx := context.Background()
 	store, err := openCachedTestStore(t, filepath.Join(t.TempDir(), "gitmoot.db"))

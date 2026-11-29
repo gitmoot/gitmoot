@@ -119,6 +119,8 @@ func TestDeferredPreservationKeepsWorktreeWithoutFailingAdvance(t *testing.T) {
 		t.Fatalf("kept worktree recorded no reason: %+v", events)
 	}
 
+	// Past the capture back-off (#2761), so the collector runs again.
+	world.engine.Now = func() time.Time { return time.Now().Add(7 * time.Hour) }
 	world.engine.BeforeReadOnlyWorktreeCleanup = func(context.Context, string, string, JobPayload) error {
 		return errors.Join(fmt.Errorf("%w: diff", ErrPreservationDeferred), errors.New("pipeline artifact publish failed"))
 	}
@@ -126,6 +128,63 @@ func TestDeferredPreservationKeepsWorktreeWithoutFailingAdvance(t *testing.T) {
 		t.Fatal("a real publication failure beside a deferred one did not fail")
 	}
 	world.assertPreserved(t)
+}
+
+// #2761: advancement replays cleanup every tick, and each replay re-ran a
+// failing capture (up to 45 s) and pushed its own deadline forward. A soft
+// capture failure now records a back-off that replays honour; a hard failure
+// records none, so its replay still runs the collector.
+func TestDeferredPreservationReplayHonoursCaptureBackoff(t *testing.T) {
+	t.Run("soft failure backs off", func(t *testing.T) {
+		world := newProducerCleanupFixture(t, true)
+		ctx := context.Background()
+		calls := 0
+		world.engine.BeforeReadOnlyWorktreeCleanup = func(context.Context, string, string, JobPayload) error {
+			calls++
+			return fmt.Errorf("%w: read-only worktree diff not captured: signal: killed", ErrPreservationDeferred)
+		}
+		resource := db.CleanupObligationResourceID(world.jobID, world.payload.WorktreePath)
+		if err := world.engine.cleanupReadOnlyDelegationWorktree(ctx, world.jobID, "review", world.payload); err != nil {
+			t.Fatalf("deferred preservation failed the advance: %v", err)
+		}
+		first, err := world.store.GetCleanupObligation(ctx, resource)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := world.engine.cleanupReadOnlyDelegationWorktree(ctx, world.jobID, "review", world.payload); err != nil {
+			t.Fatalf("replay inside the back-off failed the advance: %v", err)
+		}
+		world.assertPreserved(t)
+		replayed, err := world.store.GetCleanupObligation(ctx, resource)
+		if err != nil || calls != 1 || replayed.NextAttemptAt != first.NextAttemptAt {
+			t.Fatalf("replay inside the back-off ran the collector (calls=%d) or moved its deadline (%s -> %s): %v", calls, first.NextAttemptAt, replayed.NextAttemptAt, err)
+		}
+		world.engine.Now = func() time.Time { return time.Now().Add(7 * time.Hour) }
+		if err := world.engine.cleanupReadOnlyDelegationWorktree(ctx, world.jobID, "review", world.payload); err != nil {
+			t.Fatalf("replay after the back-off failed the advance: %v", err)
+		}
+		if calls != 2 {
+			t.Fatalf("replay after the back-off did not run the collector: calls=%d", calls)
+		}
+	})
+	t.Run("hard failure does not back off", func(t *testing.T) {
+		world := newProducerCleanupFixture(t, true)
+		ctx := context.Background()
+		calls := 0
+		world.engine.BeforeReadOnlyWorktreeCleanup = func(context.Context, string, string, JobPayload) error {
+			calls++
+			return errors.New("pipeline artifact publish failed")
+		}
+		for range 2 {
+			if err := world.engine.cleanupReadOnlyDelegationWorktree(ctx, world.jobID, "review", world.payload); err == nil {
+				t.Fatal("a hard preservation failure did not fail the advance")
+			}
+		}
+		world.assertPreserved(t)
+		if calls != 2 {
+			t.Fatalf("hard failure: collector ran %d times, want each replay to run it", calls)
+		}
+	})
 }
 
 func TestReclaimReadOnlyWorktreeRejectsUnownedPath(t *testing.T) {
