@@ -47,9 +47,14 @@ func followRenamedOrgSeats(ctx context.Context, store *db.Store, configFile stri
 			continue
 		}
 		if resolved.Unavailable {
-			// Herdr already failed to restart this seat's agent, whatever the
-			// binding form: no restart is in progress, so the parent is told
-			// now, with Herdr's reason (#2554).
+			if resolved.Degraded && degradedWithinGrace(ctx, store, role.Name, stdout, now) {
+				// Herdr missed a poll or two of the seat's machine and will
+				// clear that itself; not an outage yet (#2777).
+				continue
+			}
+			// Herdr already failed to restart this seat's agent or lost its
+			// machine, whatever the binding form: no restart is in progress,
+			// so the parent is told now, with Herdr's reason (#2554).
 			alertUnavailableSeat(ctx, store, role, resolved.Detail, stdout, now)
 			continue
 		}
@@ -144,6 +149,30 @@ func alertUnavailableSeat(ctx context.Context, store *db.Store, role config.OrgR
 // `herdr agent restart` keeps the pane and session but drops the name until
 // the agent is detected again and renamed; messages only queue meanwhile.
 const seatRestartGrace = 5 * time.Minute
+
+// seatDegradedGrace is how long after its last resolution a seat whose machine
+// Herdr reports "degraded" stays unreported (#2777). Herdr calls a machine
+// degraded after one or two missed 5-second federation polls and unreachable
+// after three; a home-network blip or a load spike clears on the next poll.
+// Measured from the last resolution at one-minute ticks, three minutes means
+// the machine stayed degraded across at least two consecutive ticks.
+const seatDegradedGrace = 3 * time.Minute
+
+// degradedWithinGrace reports whether the seat resolved within
+// seatDegradedGrace. No record, or one that cannot be read, is no evidence the
+// seat was reachable recently, so the parent is told.
+func degradedWithinGrace(ctx context.Context, store *db.Store, role string, stdout io.Writer, now time.Time) bool {
+	known, found, err := store.GetOrgSeatAgentIdentity(ctx, role)
+	if err != nil {
+		writeLine(stdout, "org seat %s identity read failed: %v", role, err)
+		return false
+	}
+	if !found {
+		return false
+	}
+	resolvedAt, err := time.Parse(time.RFC3339Nano, known.ObservedAt)
+	return err == nil && now.Sub(resolvedAt) < seatDegradedGrace
+}
 
 // restartingInPlace reports whether the recorded pane looks like an in-place
 // restart still inside the grace period: either no agent is in it yet, or

@@ -121,11 +121,13 @@ func TestHerdrOrgProviderRemoteRole(t *testing.T) {
 	agents := strings.Join([]string{
 		remoteAgent(studioID, "mac-studio", "idle", "reachable"),
 		remoteAgent(h2ID, "away", "idle", "unreachable"),
+		remoteAgent(studioID, "blip", "idle", "degraded"),
 	}, ",")
 	provider := newHerdrOrgProvider(remoteHerdr(t, agents, nil), []config.OrgRole{
 		{Name: "mac-studio", Pane: "agent:jerrys-mac-studio/mac-studio"},
 		{Name: "away", Pane: "agent:hetzner2/away"},
 		{Name: "missing", Pane: "agent:hetzner2/nobody"},
+		{Name: "blip", Pane: "agent:jerrys-mac-studio/blip"},
 		{Name: "local", Pane: "agent:local-seat"},
 	}, time.Now)
 	snapshot, err := provider.Snapshot(context.Background())
@@ -146,8 +148,13 @@ func TestHerdrOrgProviderRemoteRole(t *testing.T) {
 	if got := snapshot.States["away"]; got.State != org.StateUnknown || !strings.Contains(got.Detail, `"unreachable"`) {
 		t.Errorf("away state = %+v, want unknown naming the unreachable machine", got)
 	}
-	if got := snapshot.PaneBindings["away"]; got.PaneID != "" || !got.Unavailable {
-		t.Errorf("away binding = %+v, want unresolved and unavailable", got)
+	if got := snapshot.PaneBindings["away"]; got.PaneID != "" || !got.Unavailable || got.Degraded {
+		t.Errorf("away binding = %+v, want unresolved, unavailable and not merely degraded", got)
+	}
+	// #2777: a machine Herdr calls degraded (one or two missed polls) is
+	// unavailable now, but flagged as possibly transient.
+	if got := snapshot.PaneBindings["blip"]; got.PaneID != "" || !got.Unavailable || !got.Degraded || !strings.Contains(got.Detail, `"degraded"`) {
+		t.Errorf("blip binding = %+v, want unresolved, unavailable and degraded", got)
 	}
 	if got := snapshot.States["missing"]; got.State != org.StateUnknown || snapshot.PaneBindings["missing"].PaneID != "" {
 		t.Errorf("missing = %+v / %+v, want unknown and unresolved", got, snapshot.PaneBindings["missing"])

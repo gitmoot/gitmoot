@@ -251,7 +251,7 @@ func (p *herdrOrgProvider) remoteRole(
 	if agent.Reachability != "reachable" {
 		detail := fmt.Sprintf("Herdr reports the machine of %s as %q", agent.Name, agent.Reachability)
 		states[role] = org.RoleLiveState{State: org.StateUnknown, Detail: detail}
-		bindings[role] = org.PaneBinding{Detail: detail, Unavailable: true}
+		bindings[role] = org.PaneBinding{Detail: detail, Unavailable: true, Degraded: agent.Reachability == "degraded"}
 		return
 	}
 	state := mapHerdrAgentStatus(agent.AgentStatus)
