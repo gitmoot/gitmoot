@@ -828,10 +828,10 @@ func TestOrgSeatStatusIncludesOwnReviewsOnMergedPRs(t *testing.T) {
 		t.Fatalf("open raw sqlite: %v", err)
 	}
 	defer rawDB.Close()
-	createReview := func(id, role string, pr int, age time.Duration) {
+	createReview := func(id, role, repo string, pr int, ts string) {
 		t.Helper()
 		raw, err := json.Marshal(workflow.JobPayload{
-			Repo:          "acme/other",
+			Repo:          repo,
 			PullRequest:   pr,
 			HeadSHA:       "2222222333333344444445555555666666677777",
 			ActingOrgRole: role,
@@ -845,14 +845,19 @@ func TestOrgSeatStatusIncludesOwnReviewsOnMergedPRs(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("create job %s: %v", id, err)
 		}
-		ts := now.Add(-age).Format("2006-01-02 15:04:05")
 		if _, err := rawDB.ExecContext(ctx, `UPDATE jobs SET created_at = ?, updated_at = ? WHERE id = ?`, ts, ts, id); err != nil {
 			t.Fatalf("update timestamps %s: %v", id, err)
 		}
 	}
-	createReview("job-own-post-merge", "builder", 35, 2*time.Hour)
-	createReview("job-other-role", "someone-else", 36, 2*time.Hour)
-	createReview("job-own-stale", "builder", 37, 30*time.Hour)
+	ago := func(age time.Duration) string { return now.Add(-age).Format("2006-01-02 15:04:05") }
+	createReview("job-own-post-merge", "builder", "acme/other", 35, ago(2*time.Hour))
+	createReview("job-other-role", "someone-else", "acme/other", 36, ago(2*time.Hour))
+	createReview("job-own-stale", "builder", "acme/other", 37, ago(30*time.Hour))
+	// Own review on a tracked open PR: found by both queries, listed once.
+	createReview("job-own-open-pr", "builder", "acme/widget", 10, ago(time.Hour))
+	// One second inside the window, written with a negative offset whose local
+	// date precedes the cutoff's UTC date, and with a leading space (#2773).
+	createReview("job-own-offset", "builder", "acme/other", 38, " 2026-11-26T23:00:01-13:00")
 	_ = store.Close()
 
 	stubOrgSeatStatus(t, &fakeOrgSeatStatusGitHub{pulls: map[string]github.PullRequest{
@@ -867,8 +872,16 @@ func TestOrgSeatStatusIncludesOwnReviewsOnMergedPRs(t *testing.T) {
 		t.Fatalf("unmarshal json: %v\n%s", err, stdout.String())
 	}
 	byID := make(map[string]orgSeatStatusReview, len(got.Reviews.Items))
+	count := make(map[string]int, len(got.Reviews.Items))
 	for _, r := range got.Reviews.Items {
 		byID[r.RunID] = r
+		count[r.RunID]++
+	}
+	if count["job-own-open-pr"] != 1 {
+		t.Fatalf("job-own-open-pr listed %d times, want 1; reviews = %+v", count["job-own-open-pr"], got.Reviews.Items)
+	}
+	if _, ok := byID["job-own-offset"]; !ok {
+		t.Fatalf("job-own-offset is inside the window and must appear; reviews = %+v", got.Reviews.Items)
 	}
 	if r, ok := byID["job-own-post-merge"]; !ok || r.Repo != "acme/other" || r.PR != 35 {
 		t.Fatalf("own post-merge review = %+v (found=%v); reviews = %+v", r, ok, got.Reviews.Items)
@@ -941,5 +954,18 @@ func TestOrgSeatStatusFailedCILookupRendersUnavailable(t *testing.T) {
 	}
 	if !sawPR10 || !sawPR12 {
 		t.Fatalf("expected both PR #10 and PR #12 rows in table:\n%s", table)
+	}
+}
+
+// An exact scope entry must not mask a wildcard that matched nothing (#2768).
+func TestSeatStatusScopeReposJudgesWildcardMatchesAlone(t *testing.T) {
+	scope := []string{"acme/widget", "other/*"}
+	repos, wildcards, matched := seatStatusScopeRepos(scope, []string{"acme/widget"})
+	if matched || len(repos) != 1 || repos[0].FullName() != "acme/widget" || len(wildcards) != 1 {
+		t.Fatalf("no wildcard match: repos=%v wildcards=%v matched=%v", repos, wildcards, matched)
+	}
+	repos, _, matched = seatStatusScopeRepos(scope, []string{"acme/widget", "other/tool"})
+	if !matched || len(repos) != 2 {
+		t.Fatalf("wildcard match: repos=%v matched=%v", repos, matched)
 	}
 }

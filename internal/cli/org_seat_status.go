@@ -278,13 +278,16 @@ func buildOrgSeatStatus(
 
 		cutoff := now.Add(-24 * time.Hour)
 		seenReviews := make(map[string]struct{})
-		addReview := func(job db.Job, repo string, pr int) {
-			if _, dup := seenReviews[job.ID]; dup || !includeReviewRunInSeatStatus(job, cutoff) {
-				return
-			}
+		// eligible checks the run ID and window before any payload is decoded;
+		// addReview then uses the one decoded payload (#2773).
+		eligible := func(job db.Job) bool {
+			_, dup := seenReviews[job.ID]
+			return !dup && includeReviewRunInSeatStatus(job, cutoff)
+		}
+		addReview := func(job db.Job, payload workflow.JobPayload, decoded bool, repo string, pr int) {
 			seenReviews[job.ID] = struct{}{}
 			var headSHA, decision, highestSeverity string
-			if payload, decErr := workflow.DecodeJobPayload(job); decErr == nil {
+			if decoded {
 				headSHA = strings.TrimSpace(payload.HeadSHA)
 				if payload.Result != nil {
 					decision = strings.TrimSpace(payload.Result.Decision)
@@ -307,7 +310,11 @@ func buildOrgSeatStatus(
 				return orgSeatStatusOutput{}, fmt.Errorf("list review runs for %s#%d: %w", ref.Repo, ref.Number, err)
 			}
 			for _, job := range jobs {
-				addReview(job, ref.Repo, int(ref.Number))
+				if !eligible(job) {
+					continue
+				}
+				payload, decErr := workflow.DecodeJobPayload(job)
+				addReview(job, payload, decErr == nil, ref.Repo, int(ref.Number))
 			}
 		}
 		// The role's own reviews count whatever the PR state: a post-merge
@@ -317,11 +324,14 @@ func buildOrgSeatStatus(
 			return orgSeatStatusOutput{}, fmt.Errorf("list review runs for role %q: %w", role, err)
 		}
 		for _, job := range ownReviews {
+			if !eligible(job) {
+				continue
+			}
 			payload, decErr := workflow.DecodeJobPayload(job)
 			if decErr != nil {
 				continue
 			}
-			addReview(job, strings.TrimSpace(payload.Repo), payload.PullRequest)
+			addReview(job, payload, true, strings.TrimSpace(payload.Repo), payload.PullRequest)
 		}
 
 		facts, err := store.ListAwaitedFacts(ctx, role, db.AwaitedFactStateWaiting)
@@ -343,9 +353,11 @@ func buildOrgSeatStatus(
 		}
 	}
 
-	scopeRepos, wildcards := seatStatusScopeRepos(roleCfg.Scope, knownRepos)
+	scopeRepos, wildcards, wildcardMatched := seatStatusScopeRepos(roleCfg.Scope, knownRepos)
 	if len(wildcards) > 0 {
-		if len(scopeRepos) == 0 {
+		// Judged on wildcard matches alone: an exact scope entry must not mask
+		// a wildcard that matched nothing (#2768).
+		if !wildcardMatched {
 			out.ReviewP2Issues.Note = fmt.Sprintf(
 				"wildcard scope (%s) matched no locally known repository (registered repos and role PR history); repositories absent from both are not discovered through wildcards",
 				strings.Join(wildcards, ", "),
@@ -473,7 +485,10 @@ func scopeHasWildcard(scope []string) bool {
 	return false
 }
 
-func seatStatusScopeRepos(scope []string, knownRepos []string) ([]github.Repository, []string) {
+// seatStatusScopeRepos returns the scope's exact repositories plus the known
+// repositories its wildcards match, the wildcards, and whether any known
+// repository matched a wildcard.
+func seatStatusScopeRepos(scope []string, knownRepos []string) ([]github.Repository, []string, bool) {
 	seen := make(map[string]struct{}, len(scope)+len(knownRepos))
 	repos := make([]github.Repository, 0, len(scope))
 	seenWildcards := make(map[string]struct{})
@@ -507,6 +522,7 @@ func seatStatusScopeRepos(scope []string, knownRepos []string) ([]github.Reposit
 		}
 		addRepo(raw)
 	}
+	wildcardMatched := false
 	if len(wildcards) > 0 {
 		for _, candidate := range knownRepos {
 			repo, err := github.ParseRepository(candidate)
@@ -514,6 +530,7 @@ func seatStatusScopeRepos(scope []string, knownRepos []string) ([]github.Reposit
 				continue
 			}
 			if config.ScopeMatches(wildcards, repo.FullName()) {
+				wildcardMatched = true
 				addRepo(repo.FullName())
 			}
 		}
@@ -521,7 +538,7 @@ func seatStatusScopeRepos(scope []string, knownRepos []string) ([]github.Reposit
 	sort.Slice(repos, func(i, j int) bool {
 		return strings.ToLower(repos[i].FullName()) < strings.ToLower(repos[j].FullName())
 	})
-	return repos, wildcards
+	return repos, wildcards, wildcardMatched
 }
 
 func formatSeatStatusAge(createdAt string, now time.Time) string {
