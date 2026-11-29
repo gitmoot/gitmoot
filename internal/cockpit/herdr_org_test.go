@@ -449,19 +449,30 @@ func TestHerdrOrgProviderRecyclePromptDeliveryVerdict(t *testing.T) {
 		name    string
 		out     string
 		err     error
+		stderr  string // a herdr exit-1 reply, delivered through the real exec runner
 		wantErr []string
 	}{
 		{name: "submitted", out: herdrPromptSubmittedReply},
-		{name: "status unobserved after a proven submission", err: errors.New(`exit status 1: {"error":{"code":"agent_status_unobserved_after_submit"}}`)},
+		{name: "status unobserved after a proven submission", stderr: `{"error":{"code":"agent_status_unobserved_after_submit","message":"no state change observed"},"id":"cli:agent:prompt"}`},
+		// The code's words inside free text (here a socket path) are not
+		// herdr's verdict: the prompt never reached a server.
+		{name: "code words only in the message", stderr: `{"error":{"code":"server_not_running","message":"no server at /tmp/agent_status_unobserved_after_submit.sock"},"id":"cli:agent:prompt"}`, wantErr: []string{"server_not_running"}},
 		{name: "written to pty only", out: `{"result":{"type":"agent_prompted","delivery":"written_to_pty"}}`, wantErr: []string{"delivery=written_to_pty"}},
 		{name: "no delivery reported", out: `{"result":{"type":"agent_prompted"}}`, wantErr: []string{"delivery=unreported"}},
 		{name: "unreadable reply", out: "not json", wantErr: []string{"delivery=unreported"}},
-		{name: "client failed", err: errors.New("connection reset"), wantErr: []string{"connection reset"}},
+		{name: "client failed", err: errors.New("connection reset agent_status_unobserved_after_submit"), wantErr: []string{"connection reset"}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			promptErr := test.err
+			if test.stderr != "" {
+				_, promptErr = newExecRunner("sh")(context.Background(), "-c", `printf '%s\n' "$1" >&2; exit 1`, "sh", test.stderr)
+				if promptErr == nil {
+					t.Fatal("fake herdr exited 0")
+				}
+			}
 			provider := newHerdrOrgProvider(func(_ context.Context, args ...string) (string, error) {
 				if args[1] == "prompt" {
-					return test.out, test.err
+					return test.out, promptErr
 				}
 				return "", nil
 			}, []config.OrgRole{{Name: "owner"}}, time.Now)

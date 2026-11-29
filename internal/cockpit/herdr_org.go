@@ -1,9 +1,12 @@
 package cockpit
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"os/exec"
 	"sort"
 	"strconv"
 	"strings"
@@ -371,8 +374,9 @@ func (p *herdrOrgProvider) Recycle(ctx context.Context, req org.RecycleRequest) 
 	cancelPrompt()
 	if err != nil {
 		// herdr proved the submission and only missed the agent's next state
-		// change; the handoff was delivered.
-		if strings.Contains(err.Error(), "agent_status_unobserved_after_submit") {
+		// change; the handoff was delivered. Only herdr's structured error code
+		// counts: free text such as a socket path can contain the same words.
+		if herdrErrorCode(err) == "agent_status_unobserved_after_submit" {
 			return nil
 		}
 		return fmt.Errorf("herdr started agent %q for org role %q in pane %q, but delivery of the boot prompt is unconfirmed; check the pane before resending with: %s: %w", agentName, role, pane, retry, err)
@@ -398,6 +402,24 @@ func herdrPromptDelivery(out string) string {
 		return ""
 	}
 	return reply.Result.Delivery
+}
+
+// herdrErrorCode returns `error.code` from the JSON reply a failed herdr
+// command writes to stderr, or "" when the failure carries no such reply.
+func herdrErrorCode(err error) string {
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) {
+		return ""
+	}
+	var reply struct {
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(bytes.TrimSpace(exitErr.Stderr), &reply) != nil {
+		return ""
+	}
+	return reply.Error.Code
 }
 
 // sanitizeHerdrAgentArg removes Unicode control characters (including newlines,
