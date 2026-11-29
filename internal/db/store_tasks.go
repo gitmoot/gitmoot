@@ -1322,13 +1322,43 @@ func (s *Store) MarkCommentSeenIfNew(ctx context.Context, comment Comment) (bool
 // error: it returns ok=false with a zero time, which the daemon treats as a
 // first-ever poll and seeds a bounded window from `now` (no history backfill).
 func (s *Store) GetIssueCommentPollCursor(ctx context.Context, repoFullName string) (time.Time, bool, error) {
+	return s.getCommentPollCursor(ctx, `SELECT last_seen_comment_at FROM issue_comment_poll_state WHERE repo_full_name = ?`, repoFullName)
+}
+
+// UpsertIssueCommentPollCursor persists the newest observed comment updated_at for
+// a repo (#566). The time is stored as RFC3339Nano UTC text.
+func (s *Store) UpsertIssueCommentPollCursor(ctx context.Context, repoFullName string, lastSeen time.Time) error {
+	return s.upsertCommentPollCursor(ctx, `INSERT INTO issue_comment_poll_state(repo_full_name, last_seen_comment_at, updated_at)
+		VALUES (?, ?, CURRENT_TIMESTAMP)
+		ON CONFLICT(repo_full_name) DO UPDATE SET
+			last_seen_comment_at = excluded.last_seen_comment_at,
+			updated_at = CURRENT_TIMESTAMP`, repoFullName, lastSeen)
+}
+
+// GetPullRequestCommentPollCursor returns the PR command-comment poller's cursor
+// for a repo (#2791), with the same missing/malformed-row semantics as the issue
+// cursor. The two are separate rows so neither pass can skip the other's comments.
+func (s *Store) GetPullRequestCommentPollCursor(ctx context.Context, repoFullName string) (time.Time, bool, error) {
+	return s.getCommentPollCursor(ctx, `SELECT last_seen_comment_at FROM pr_comment_poll_state WHERE repo_full_name = ?`, repoFullName)
+}
+
+// UpsertPullRequestCommentPollCursor persists the PR command-comment poller's
+// cursor for a repo (#2791).
+func (s *Store) UpsertPullRequestCommentPollCursor(ctx context.Context, repoFullName string, lastSeen time.Time) error {
+	return s.upsertCommentPollCursor(ctx, `INSERT INTO pr_comment_poll_state(repo_full_name, last_seen_comment_at, updated_at)
+		VALUES (?, ?, CURRENT_TIMESTAMP)
+		ON CONFLICT(repo_full_name) DO UPDATE SET
+			last_seen_comment_at = excluded.last_seen_comment_at,
+			updated_at = CURRENT_TIMESTAMP`, repoFullName, lastSeen)
+}
+
+func (s *Store) getCommentPollCursor(ctx context.Context, query, repoFullName string) (time.Time, bool, error) {
 	repoFullName = strings.TrimSpace(repoFullName)
 	if repoFullName == "" {
 		return time.Time{}, false, errors.New("repo full name is required")
 	}
-	row := s.db.QueryRowContext(ctx, `SELECT last_seen_comment_at FROM issue_comment_poll_state WHERE repo_full_name = ?`, repoFullName)
 	var raw string
-	if err := row.Scan(&raw); err != nil {
+	if err := s.db.QueryRowContext(ctx, query, repoFullName).Scan(&raw); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return time.Time{}, false, nil
 		}
@@ -1347,9 +1377,7 @@ func (s *Store) GetIssueCommentPollCursor(ctx context.Context, repoFullName stri
 	return parsed, true, nil
 }
 
-// UpsertIssueCommentPollCursor persists the newest observed comment updated_at for
-// a repo (#566). The time is stored as RFC3339Nano UTC text.
-func (s *Store) UpsertIssueCommentPollCursor(ctx context.Context, repoFullName string, lastSeen time.Time) error {
+func (s *Store) upsertCommentPollCursor(ctx context.Context, statement, repoFullName string, lastSeen time.Time) error {
 	repoFullName = strings.TrimSpace(repoFullName)
 	if repoFullName == "" {
 		return errors.New("repo full name is required")
@@ -1358,11 +1386,6 @@ func (s *Store) UpsertIssueCommentPollCursor(ctx context.Context, repoFullName s
 	if !lastSeen.IsZero() {
 		raw = lastSeen.UTC().Format(time.RFC3339Nano)
 	}
-	_, err := s.db.ExecContext(ctx, `INSERT INTO issue_comment_poll_state(repo_full_name, last_seen_comment_at, updated_at)
-		VALUES (?, ?, CURRENT_TIMESTAMP)
-		ON CONFLICT(repo_full_name) DO UPDATE SET
-			last_seen_comment_at = excluded.last_seen_comment_at,
-			updated_at = CURRENT_TIMESTAMP`,
-		repoFullName, raw)
+	_, err := s.db.ExecContext(ctx, statement, repoFullName, raw)
 	return err
 }

@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gitmoot/gitmoot/internal/config"
 	"github.com/gitmoot/gitmoot/internal/daemon"
@@ -1201,7 +1202,7 @@ func (g *terminalPollMergeGateGitHub) ListPullRequests(_ context.Context, _ gith
 	return nil, nil
 }
 
-func (g *terminalPollMergeGateGitHub) ListIssueComments(context.Context, github.Repository, int64) ([]github.IssueComment, error) {
+func (g *terminalPollMergeGateGitHub) ListRepoIssueComments(context.Context, github.Repository, time.Time) ([]github.IssueComment, error) {
 	return nil, nil
 }
 

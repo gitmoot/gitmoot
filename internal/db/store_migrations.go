@@ -3527,4 +3527,14 @@ ALTER TABLE cleanup_obligations ADD COLUMN preservation_backoff_until TEXT NOT N
 	`
 ALTER TABLE org_seat_agent_identity ADD COLUMN session_local_file INTEGER NOT NULL DEFAULT 0;
 	`,
+	// #2791: the PR command-comment poller's own cursor. It reads the same
+	// repo-wide comment feed as the #566 issue watcher, but a shared cursor would
+	// let whichever pass ran first move it past comments the other had not read.
+	`
+CREATE TABLE pr_comment_poll_state (
+	repo_full_name TEXT PRIMARY KEY,
+	last_seen_comment_at TEXT NOT NULL DEFAULT '',
+	updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+	`,
 }

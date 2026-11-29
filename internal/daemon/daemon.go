@@ -57,6 +57,52 @@ const (
 // dedup makes the replay a no-op.
 const issueCommentPollOverlap = 5 * time.Second
 
+// pullRequestCommentSeedWindow bounds the PR command-comment feed's first poll
+// for a repo with no saved cursor (#2791). The per-PR listing it replaced read
+// every open PR's whole thread each poll, so anything older is already in
+// seen_comments; a day covers a daemon that was down when a command was posted.
+const pullRequestCommentSeedWindow = 24 * time.Hour
+
+// pullRequestCommentFeed reads one poll's PR conversation comments through the
+// repo-wide since-bounded endpoint (#2791), grouped by PR number, and returns
+// the cursor to save once they are handled. It replaces one paginated
+// ListIssueComments call per open PR per poll. The feed is one page sorted by
+// update time, so a larger backlog drains over the following polls. It keeps
+// its own cursor: the #566 issue watcher reads the same feed, and a shared
+// cursor would let whichever pass ran first skip the other's comments.
+//
+// With no open PR there is nothing to route, so it makes no call and moves the
+// cursor to listedAt, taken before the open-PR listing: a PR that opens after the
+// listing has its comments re-read from there on the next poll, and a long idle
+// spell cannot leave a stale cursor that would take many one-page polls to drain.
+func (d Daemon) pullRequestCommentFeed(ctx context.Context, anyOpen bool, listedAt time.Time) (map[int64][]github.IssueComment, time.Time, error) {
+	if !anyOpen {
+		return nil, listedAt, nil
+	}
+	base, hasCursor, err := d.Store.GetPullRequestCommentPollCursor(ctx, d.Repo.FullName())
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+	if !hasCursor {
+		base = d.now().Add(-pullRequestCommentSeedWindow)
+	}
+	comments, err := d.GitHub.ListRepoIssueComments(ctx, d.Repo, base.Add(-issueCommentPollOverlap))
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+	byNumber := make(map[int64][]github.IssueComment)
+	next := base
+	for _, comment := range comments {
+		if t, ok := parseCommentUpdatedAt(comment.UpdatedAt); ok && t.After(next) {
+			next = t
+		}
+		if comment.IssueNumber > 0 {
+			byNumber[comment.IssueNumber] = append(byNumber[comment.IssueNumber], comment)
+		}
+	}
+	return byNumber, next, nil
+}
+
 type Daemon struct {
 	Repo         github.Repository
 	PollInterval time.Duration
@@ -128,7 +174,12 @@ func (d Daemon) PollOnce(ctx context.Context) error {
 	} else if err := d.reconcileTaskDisposals(ctx, disposalTTL); err != nil && firstErr == nil {
 		firstErr = err
 	}
+	listedAt := d.now()
 	pulls, err := d.GitHub.ListPullRequests(ctx, d.Repo, "open")
+	if err != nil {
+		return err
+	}
+	prComments, prCommentCursor, err := d.pullRequestCommentFeed(ctx, len(pulls) > 0, listedAt)
 	if err != nil {
 		return err
 	}
@@ -201,11 +252,7 @@ func (d Daemon) PollOnce(ctx context.Context) error {
 				}
 			}
 		}
-		comments, err := d.GitHub.ListIssueComments(ctx, d.Repo, pull.Number)
-		if err != nil {
-			return err
-		}
-		for _, comment := range comments {
+		for _, comment := range prComments[pull.Number] {
 			if err := d.handleComment(ctx, pull, comment); err != nil {
 				return err
 			}
@@ -215,6 +262,12 @@ func (d Daemon) PollOnce(ctx context.Context) error {
 				firstErr = err
 			}
 		}
+	}
+	// Saved only after every open PR's comments were handled: an early return above
+	// leaves the cursor where it was, so the next poll replays the same window and
+	// seen_comments skips what already ran.
+	if err := d.Store.UpsertPullRequestCommentPollCursor(ctx, d.Repo.FullName(), prCommentCursor); err != nil && firstErr == nil {
+		firstErr = err
 	}
 	if err := d.reconcilePROpenTasks(ctx, pulls); err != nil && firstErr == nil {
 		firstErr = err
@@ -1229,9 +1282,10 @@ func externalMergeCandidateState(state string) bool {
 // updated since the persisted cursor, groups them back by issue number, and feeds
 // each open non-PR issue's comments through the UNCHANGED handleIssueComment path.
 // The repo-wide endpoint also returns PR conversation comments; those are owned by
-// PollOnce's per-PR loop and are skipped here (their number is not in the open
-// non-PR issue set). NEW-issue enumeration still uses ListIssues, so nothing that
-// depends on issue listing changes — only the comment pagination is collapsed.
+// PollOnce, which reads the same feed under its own cursor (#2791), and are
+// skipped here (their number is not in the open non-PR issue set). NEW-issue
+// enumeration still uses ListIssues, so nothing that depends on issue listing
+// changes — only the comment pagination is collapsed.
 //
 // FIRST-POLL SEMANTICS (intentional #566 difference): with no persisted cursor the
 // `since` window is seeded from `now` (minus the skew overlap), so a fresh watcher
