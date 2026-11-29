@@ -2608,6 +2608,12 @@ func TestPollOnceReadsOnlyPullRequestThreadsWithNewComments(t *testing.T) {
 		},
 	}
 	d := Daemon{Repo: repo, Store: store, GitHub: client, Now: func() time.Time { return now }}
+	// Steady state: each open PR's thread was read in full on an earlier poll.
+	for _, number := range []int64{1, 2, 3} {
+		if err := store.SetCommentThread(ctx, repo.FullName(), number, false); err != nil {
+			t.Fatal(err)
+		}
+	}
 
 	if err := d.PollOnce(ctx); err != nil {
 		t.Fatalf("PollOnce: %v", err)
@@ -2762,6 +2768,11 @@ func TestPullRequestCommentFeedReviewEdges(t *testing.T) {
 			},
 		}
 		d := Daemon{Repo: repo, Store: store, GitHub: client, Now: func() time.Time { return now }}
+		for _, number := range []int64{4, 6} {
+			if err := store.SetCommentThread(ctx, repo.FullName(), number, false); err != nil {
+				t.Fatal(err)
+			}
+		}
 		if err := d.PollOnce(ctx); err != nil {
 			t.Fatalf("PollOnce: %v", err)
 		}
@@ -2789,11 +2800,13 @@ func TestPullRequestCommentFeedReviewEdges(t *testing.T) {
 	})
 }
 
-// TestPollOnceRereadsLongCommentThreadsEveryPoll covers the #2792 round-3
-// finding: a thread of at least one full page is read across offset pages, and a
-// deletion between them can shift an unread command onto a page already read.
-// Such a thread is re-read on every poll, as every thread was before the feed, so
-// the next read sees the shifted command even though the feed shows nothing.
+// TestPollOnceRereadsLongCommentThreadsEveryPoll covers the #2792 round-3 and
+// round-5 findings. A thread of at least one full page is read across offset
+// pages, and a deletion between them can shift an unread command onto a page
+// already read. Such a thread is re-read on every poll, as every thread was
+// before the feed, so the next read sees the shifted command even though the
+// feed shows nothing. Closing a PR drops its record, and reopening it reads the
+// whole thread.
 func TestPollOnceRereadsLongCommentThreadsEveryPoll(t *testing.T) {
 	ctx := context.Background()
 	store := testStore(t)
@@ -2813,7 +2826,7 @@ func TestPollOnceRereadsLongCommentThreadsEveryPoll(t *testing.T) {
 	if err := d.PollOnce(ctx); err != nil {
 		t.Fatalf("PollOnce: %v", err)
 	}
-	if marked, err := store.ListLongCommentThreads(ctx, repo.FullName()); err != nil || !marked[8] {
+	if marked, err := store.ListCommentThreads(ctx, repo.FullName()); err != nil || !marked[8] {
 		t.Fatalf("long threads = %v err=%v, want #8 recorded after a full-page read", marked, err)
 	}
 
@@ -2842,7 +2855,7 @@ func TestPollOnceRereadsLongCommentThreadsEveryPoll(t *testing.T) {
 	if err := d.PollOnce(ctx); err == nil {
 		t.Fatal("third PollOnce with a failing ack returned nil")
 	}
-	if marked, _ := store.ListLongCommentThreads(ctx, repo.FullName()); !marked[8] {
+	if marked, _ := store.ListCommentThreads(ctx, repo.FullName()); !marked[8] {
 		t.Fatal("#8 cleared by a short read whose command was not handled")
 	}
 	if err := d.PollOnce(ctx); err != nil {
@@ -2851,21 +2864,32 @@ func TestPollOnceRereadsLongCommentThreadsEveryPoll(t *testing.T) {
 	if len(client.posted) != 3 || client.posted[2].issueNumber != 8 {
 		t.Fatalf("posted = %+v, want comment 901's ack retried on #8", client.posted)
 	}
-	// Handled in full, the short read clears the record.
-	if marked, _ := store.ListLongCommentThreads(ctx, repo.FullName()); marked[8] {
+	// Handled in full, the short read clears the long mark.
+	if marked, _ := store.ListCommentThreads(ctx, repo.FullName()); marked[8] {
 		t.Fatal("#8 still recorded long after a fully handled short read")
 	}
 
 	// A closed PR's record is pruned, also when no PR is open at all.
-	if err := store.SetLongCommentThread(ctx, repo.FullName(), 77, true); err != nil {
+	if err := store.SetCommentThread(ctx, repo.FullName(), 77, true); err != nil {
 		t.Fatal(err)
 	}
 	client.pulls = nil
 	if err := d.PollOnce(ctx); err != nil {
 		t.Fatalf("idle PollOnce: %v", err)
 	}
-	if marked, _ := store.ListLongCommentThreads(ctx, repo.FullName()); marked[77] {
-		t.Fatal("closed PR #77 still recorded long after a poll with no open PR")
+	if marked, _ := store.ListCommentThreads(ctx, repo.FullName()); len(marked) != 0 {
+		t.Fatalf("records after a poll with no open PR = %v, want none (closed #8 and #77 dropped)", marked)
+	}
+
+	// #8 reopens holding a command older than the feed cursor (posted while it was
+	// closed, or missed by a long read): with no record, its thread is read in full.
+	client.comments[8] = []github.IssueComment{{ID: 902, Body: "/gitmoot status", Author: "outsider", UpdatedAt: "2026-11-29T19:50:00Z"}}
+	client.pulls = []github.PullRequest{pull}
+	if err := d.PollOnce(ctx); err != nil {
+		t.Fatalf("reopen PollOnce: %v", err)
+	}
+	if len(client.posted) != 4 || client.posted[3].issueNumber != 8 {
+		t.Fatalf("posted = %+v, want comment 902 acknowledged on reopened #8", client.posted)
 	}
 }
 

@@ -1206,6 +1206,10 @@ func (g *terminalPollMergeGateGitHub) ListRepoIssueComments(context.Context, git
 	return nil, nil
 }
 
+func (g *terminalPollMergeGateGitHub) ListIssueComments(context.Context, github.Repository, int64) ([]github.IssueComment, error) {
+	return nil, nil
+}
+
 func (g *terminalPollMergeGateGitHub) GetPullRequest(context.Context, github.Repository, int64) (github.PullRequest, error) {
 	return g.pr, nil
 }

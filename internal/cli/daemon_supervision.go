@@ -8,7 +8,6 @@ import (
 	"os"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/gitmoot/gitmoot/internal/config"
@@ -908,10 +907,10 @@ func (p registeredRepoPoller) pollRepo(ctx context.Context, repoRecord db.Repo, 
 	if p.WorkspaceReconciler != nil {
 		d.ReconcileOpenPullRequests = p.WorkspaceReconciler(gh, repo)
 	}
-	// Atomic: a poll that outlives its timeout below keeps running while this
-	// function reads the count.
-	var openPullRequests atomic.Int64
-	d.OnOpenPullRequests = func(n int) { openPullRequests.Store(int64(n)) }
+	// runDaemonPollWithTimeout runs the poll inline, so the callback has returned
+	// before the count is read below.
+	openPullRequests := 0
+	d.OnOpenPullRequests = func(n int) { openPullRequests = n }
 	// Bound the poll the same way the single-repo supervisor does (#555 / #536):
 	// this call runs while HOLDING the per-repo checkout lock (deferred Unlock
 	// above), so a wedged PollOnce would hold that lock forever and freeze this
@@ -928,7 +927,7 @@ func (p registeredRepoPoller) pollRepo(ctx context.Context, repoRecord db.Repo, 
 		lastError = err.Error()
 		writeLine(p.Stdout, "%s: %s", repoRecord.FullName(), lastError)
 	}
-	result := registeredRepoPollResult{LastError: lastError, OpenPullRequests: int(openPullRequests.Load())}
+	result := registeredRepoPollResult{LastError: lastError, OpenPullRequests: openPullRequests}
 	if provider, ok := gh.(conditionalRequestStatsProvider); ok {
 		result.Conditional = provider.ConditionalRequestStats()
 	}

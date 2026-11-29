@@ -227,10 +227,11 @@ func (d Daemon) PollOnce(ctx context.Context) error {
 			firstErr = err
 		}
 	}
-	// Long threads are re-read every poll whatever the feed shows; see
-	// pr_comment_long_threads. Loaded even with no open PR, so closed PRs' rows
-	// are pruned below.
-	longThreads, err := d.Store.ListLongCommentThreads(ctx, d.Repo.FullName())
+	// Threads read and handled while open; see pr_comment_threads. An open PR
+	// without a record (new or reopened) and a long thread are read whatever the
+	// feed shows. Loaded even with no open PR, so closed PRs' records are dropped
+	// below. A load failure leaves the map empty, which reads every open PR.
+	threads, err := d.Store.ListCommentThreads(ctx, d.Repo.FullName())
 	if err != nil && firstErr == nil {
 		firstErr = err
 	}
@@ -303,18 +304,19 @@ func (d Daemon) PollOnce(ctx context.Context) error {
 				}
 			}
 		}
-		if commentActivity.touched(pull.Number) || longThreads[pull.Number] {
+		long, recorded := threads[pull.Number]
+		if commentActivity.touched(pull.Number) || !recorded || long {
 			comments, err := d.GitHub.ListIssueComments(ctx, d.Repo, pull.Number)
 			if err != nil {
 				return err
 			}
-			// A newly long thread is recorded before handling, so a handler error
-			// cannot leave it out of the next poll's re-read. A short read clears an
-			// existing record only after every comment in it was handled: the read
-			// may be recovering a command the feed window has already passed.
-			long := len(comments) >= github.CommentPageSize
-			if long && !longThreads[pull.Number] {
-				if err := d.Store.SetLongCommentThread(ctx, d.Repo.FullName(), pull.Number, true); err != nil {
+			// A long thread is recorded before handling, so a handler error cannot
+			// leave it out of the next poll's re-read. A short thread is recorded
+			// only after every comment in it was handled: the read may be
+			// recovering a command the feed window has already passed.
+			readLong := len(comments) >= github.CommentPageSize
+			if readLong && !long {
+				if err := d.Store.SetCommentThread(ctx, d.Repo.FullName(), pull.Number, true); err != nil {
 					return err
 				}
 			}
@@ -323,8 +325,8 @@ func (d Daemon) PollOnce(ctx context.Context) error {
 					return err
 				}
 			}
-			if !long && longThreads[pull.Number] {
-				if err := d.Store.SetLongCommentThread(ctx, d.Repo.FullName(), pull.Number, false); err != nil {
+			if !readLong && (long || !recorded) {
+				if err := d.Store.SetCommentThread(ctx, d.Repo.FullName(), pull.Number, false); err != nil {
 					return err
 				}
 			}
@@ -335,9 +337,12 @@ func (d Daemon) PollOnce(ctx context.Context) error {
 			}
 		}
 	}
-	for number := range longThreads {
+	// A closed PR's record is dropped, so reopening it reads the whole thread:
+	// comments made while it was closed, or a command a long read missed, may sit
+	// behind the feed cursor.
+	for number := range threads {
 		if _, open := openPullNumbers[number]; !open {
-			if err := d.Store.SetLongCommentThread(ctx, d.Repo.FullName(), number, false); err != nil && firstErr == nil {
+			if err := d.Store.ForgetCommentThread(ctx, d.Repo.FullName(), number); err != nil && firstErr == nil {
 				firstErr = err
 			}
 		}

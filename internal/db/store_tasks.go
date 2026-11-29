@@ -1394,38 +1394,42 @@ func (s *Store) upsertCommentPollCursor(ctx context.Context, table, repoFullName
 	return err
 }
 
-// ListLongCommentThreads returns the PRs of a repo whose last comment-thread read
-// came back at least one full page (#2791). The PR comment poller re-reads them
-// every poll, because a deletion between offset pages can shift an unread
-// comment onto a page already read.
-func (s *Store) ListLongCommentThreads(ctx context.Context, repoFullName string) (map[int64]bool, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT pr_number FROM pr_comment_long_threads WHERE repo_full_name = ?`, strings.TrimSpace(repoFullName))
+// ListCommentThreads returns the PRs of a repo whose comment thread the PR
+// comment poller has read and handled while open (#2791), mapped to whether that
+// read came back at least one full page (long). The poller reads a PR without a
+// record in full, and re-reads long threads every poll, because a deletion
+// between offset pages can shift an unread comment onto a page already read.
+func (s *Store) ListCommentThreads(ctx context.Context, repoFullName string) (map[int64]bool, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT pr_number, long FROM pr_comment_threads WHERE repo_full_name = ?`, strings.TrimSpace(repoFullName))
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	long := map[int64]bool{}
+	threads := map[int64]bool{}
 	for rows.Next() {
 		var number int64
-		if err := rows.Scan(&number); err != nil {
+		var long bool
+		if err := rows.Scan(&number, &long); err != nil {
 			return nil, err
 		}
-		long[number] = true
+		threads[number] = long
 	}
-	return long, rows.Err()
+	return threads, rows.Err()
 }
 
-// SetLongCommentThread records (long) or clears (!long) a PR in the long-thread
-// set read by ListLongCommentThreads.
-func (s *Store) SetLongCommentThread(ctx context.Context, repoFullName string, prNumber int64, long bool) error {
+// SetCommentThread records a PR's comment thread as read, long or not.
+func (s *Store) SetCommentThread(ctx context.Context, repoFullName string, prNumber int64, long bool) error {
 	repoFullName = strings.TrimSpace(repoFullName)
 	if repoFullName == "" {
 		return errors.New("repo full name is required")
 	}
-	statement := `DELETE FROM pr_comment_long_threads WHERE repo_full_name = ? AND pr_number = ?`
-	if long {
-		statement = `INSERT OR IGNORE INTO pr_comment_long_threads(repo_full_name, pr_number) VALUES (?, ?)`
-	}
-	_, err := s.db.ExecContext(ctx, statement, repoFullName, prNumber)
+	_, err := s.db.ExecContext(ctx, `INSERT INTO pr_comment_threads(repo_full_name, pr_number, long) VALUES (?, ?, ?)
+ON CONFLICT(repo_full_name, pr_number) DO UPDATE SET long = excluded.long`, repoFullName, prNumber, long)
+	return err
+}
+
+// ForgetCommentThread drops a PR's record, so a reopened PR is read in full.
+func (s *Store) ForgetCommentThread(ctx context.Context, repoFullName string, prNumber int64) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM pr_comment_threads WHERE repo_full_name = ? AND pr_number = ?`, strings.TrimSpace(repoFullName), prNumber)
 	return err
 }

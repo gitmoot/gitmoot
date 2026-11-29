@@ -3537,14 +3537,17 @@ CREATE TABLE pr_comment_poll_state (
 	updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 	`,
-	// #2791: open PRs whose comment thread came back at least one full page, so
-	// its read spanned offset pages a deletion can shift. These are re-read every
-	// poll, as every thread was before the feed, so a command shifted onto an
-	// already-read page is picked up by the next read.
+	// #2791: open PRs whose whole comment thread the PR comment poller has read
+	// and handled. A PR without a row (new, or reopened: closing deletes the row)
+	// gets one complete read, because comments made before it was open may sit
+	// behind the feed cursor. long marks a thread whose read came back at least
+	// one full page, so it spans offset pages a deletion can shift; those are
+	// re-read every poll, as every thread was before the feed.
 	`
-CREATE TABLE pr_comment_long_threads (
+CREATE TABLE pr_comment_threads (
 	repo_full_name TEXT NOT NULL,
 	pr_number INTEGER NOT NULL,
+	long INTEGER NOT NULL DEFAULT 0,
 	PRIMARY KEY (repo_full_name, pr_number)
 );
 	`,
