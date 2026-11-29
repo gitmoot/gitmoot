@@ -142,8 +142,12 @@ const ImplementerAttributionGapReason = noImplementJobAttributionReason
 // by the implementing seat. The pre-#2600 wording still matches.
 func IsSeatActionableGateCause(cause string) bool {
 	cause = strings.TrimSpace(cause)
-	return strings.HasPrefix(cause, noImplementJobAttributionReason) ||
-		strings.HasPrefix(cause, legacyNoImplementJobAttributionReason)
+	for _, identity := range attributionGapIdentities {
+		if strings.HasPrefix(cause, identity) {
+			return true
+		}
+	}
+	return false
 }
 
 // IsImplementerAttributionGap reports whether operator text carries the
@@ -152,6 +156,25 @@ func IsSeatActionableGateCause(cause string) bool {
 // notes and wakes written before #2600 carry the old wording, so it matches
 // both.
 func IsImplementerAttributionGap(text string) bool {
-	return strings.Contains(text, noImplementJobAttributionReason) ||
-		strings.Contains(text, legacyNoImplementJobAttributionReason)
+	for _, identity := range attributionGapIdentities {
+		if strings.Contains(text, identity) {
+			return true
+		}
+	}
+	return false
+}
+
+// attributionGapIdentities are the attribution-gap causes up to their remedy.
+// Matching on this part rather than the whole sentence keeps stored notes and
+// wakes recognisable when only the remedy wording changes (#2672 reworded it).
+var attributionGapIdentities = []string{
+	attributionGapIdentity(noImplementJobAttributionReason),
+	attributionGapIdentity(legacyNoImplementJobAttributionReason),
+}
+
+func attributionGapIdentity(reason string) string {
+	if i := strings.Index(reason, " Remedy,"); i > 0 {
+		return reason[:i]
+	}
+	return reason
 }

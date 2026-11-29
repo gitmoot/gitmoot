@@ -98,9 +98,14 @@ func TestRenderPinsEveryGateAndTheCombinedPath(t *testing.T) {
 // [org:escalate …] notes and wake bodies keep the old sentence, so both the
 // seat routing (prefix) and the owner Gram (substring) must still recognise it.
 func TestAttributionGapMatchersAcceptLegacyWording(t *testing.T) {
+	pre2672 := strings.Replace(noImplementJobAttributionReason, "; the merge gate then re-evaluates on its next poll, and no command is needed for that.", ", then re-evaluate.", 1)
+	if pre2672 == noImplementJobAttributionReason {
+		t.Fatal("pre-#2672 wording must differ from the current wording, or it is not a compatibility case")
+	}
 	for name, cause := range map[string]string{
-		"current": noImplementJobAttributionReason,
-		"legacy":  legacyNoImplementJobAttributionReason,
+		"current":   noImplementJobAttributionReason,
+		"legacy":    legacyNoImplementJobAttributionReason,
+		"pre-#2672": pre2672,
 	} {
 		t.Run(name, func(t *testing.T) {
 			if !IsSeatActionableGateCause("  " + cause) {
