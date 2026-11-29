@@ -230,6 +230,43 @@ func TestDeferCleanupObligationKeepsSpecificReasonOverTerminalDeferral(t *testin
 	}
 }
 
+// #2761: only the non-blocking evidence-capture deferral records a capture
+// back-off, other deferrals keep it, and a new lifecycle generation clears it so
+// the re-run job's capture is not skipped.
+func TestPreservationBackoffIsWrittenOnlyByCaptureDeferral(t *testing.T) {
+	ctx := context.Background()
+	store, err := openCachedTestStore(t, filepath.Join(t.TempDir(), "gitmoot.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := store.CreateJob(ctx, Job{ID: "job-1", Agent: "w", Type: "review", State: "succeeded", Payload: "{}"}); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	path := "/tmp/managed/review-seat"
+	obligation, err := store.DeferCleanupObligation(ctx, "job-1", path, CleanupReasonTerminalDeferred, now, now.Add(time.Minute))
+	if err != nil || obligation.PreservationBackoffUntil != "" {
+		t.Fatalf("plain deferral set a capture back-off: %+v %v", obligation, err)
+	}
+	obligation, err = store.DeferCleanupObligationForPreservation(ctx, "job-1", path, CleanupReasonUnknown, now, now.Add(time.Hour))
+	if err != nil || obligation.PreservationBackoffUntil == "" || obligation.PreservationBackoffUntil != obligation.NextAttemptAt {
+		t.Fatalf("capture deferral recorded no back-off: %+v %v", obligation, err)
+	}
+	backoff := obligation.PreservationBackoffUntil
+	obligation, err = store.DeferCleanupObligation(ctx, "job-1", path, CleanupReasonTerminalDeferred, now, now.Add(time.Minute))
+	if err != nil || obligation.PreservationBackoffUntil != backoff {
+		t.Fatalf("a later plain deferral changed the capture back-off: %+v %v", obligation, err)
+	}
+	if _, err := store.db.ExecContext(ctx, `UPDATE jobs SET lifecycle_generation = lifecycle_generation + 1 WHERE id = 'job-1'`); err != nil {
+		t.Fatal(err)
+	}
+	obligation, err = store.EnsureCleanupObligation(ctx, "job-1", path, now)
+	if err != nil || obligation.PreservationBackoffUntil != "" {
+		t.Fatalf("a new lifecycle generation kept the old capture back-off: %+v %v", obligation, err)
+	}
+}
+
 func TestCleanupObligationTerminalStatesRequireExplicitReopen(t *testing.T) {
 	ctx := context.Background()
 	store, err := openCachedTestStore(t, filepath.Join(t.TempDir(), "gitmoot.db"))

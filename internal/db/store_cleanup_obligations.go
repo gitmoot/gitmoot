@@ -33,6 +33,11 @@ type CleanupObligation struct {
 	LastError           string                  `json:"last_error"`
 	CreatedAt           string                  `json:"created_at"`
 	UpdatedAt           string                  `json:"updated_at"`
+	// PreservationBackoffUntil is set only when the pre-cleanup evidence
+	// capture failed non-blockingly (#2761): until then the collector is not
+	// re-run, however often advancement replays cleanup. A new lifecycle
+	// generation clears it.
+	PreservationBackoffUntil string `json:"preservation_backoff_until"`
 }
 
 type CleanupObligationReason string
@@ -111,6 +116,7 @@ func (s *Store) EnsureCleanupObligation(ctx context.Context, ownerJobID, expecte
 			attempt_count=CASE WHEN cleanup_obligations.lifecycle_generation <> excluded.lifecycle_generation THEN 0 ELSE cleanup_obligations.attempt_count END,
 			next_attempt_at=CASE WHEN cleanup_obligations.lifecycle_generation <> excluded.lifecycle_generation THEN excluded.next_attempt_at ELSE cleanup_obligations.next_attempt_at END,
 			last_error=CASE WHEN cleanup_obligations.lifecycle_generation <> excluded.lifecycle_generation THEN '' ELSE cleanup_obligations.last_error END,
+			preservation_backoff_until=CASE WHEN cleanup_obligations.lifecycle_generation <> excluded.lifecycle_generation THEN '' ELSE cleanup_obligations.preservation_backoff_until END,
 			terminal_at=CASE WHEN cleanup_obligations.lifecycle_generation <> excluded.lifecycle_generation OR cleanup_obligations.terminal_at='' THEN excluded.terminal_at ELSE cleanup_obligations.terminal_at END,
 			lifecycle_generation=excluded.lifecycle_generation,
 			updated_at=excluded.updated_at
@@ -193,6 +199,30 @@ func (s *Store) DeferCleanupObligation(ctx context.Context, ownerJobID, expected
 
 }
 
+// DeferCleanupObligationForPreservation is DeferCleanupObligation for a
+// non-blocking evidence-capture failure: it also records nextAttempt as the
+// capture back-off, so replays before then skip the collector (#2761). No other
+// writer sets the back-off, so another deferral reason never suppresses a first
+// capture, and a hard preservation failure is never mistaken for one.
+func (s *Store) DeferCleanupObligationForPreservation(ctx context.Context, ownerJobID, expectedPath string, reason CleanupObligationReason, now, nextAttempt time.Time) (CleanupObligation, error) {
+	ctx, releaseLifecycle, fenceErr := s.AcquireJobLifecycle(ctx)
+	if fenceErr != nil {
+		return CleanupObligation{}, fenceErr
+	}
+	defer releaseLifecycle()
+	obligation, err := s.DeferCleanupObligation(ctx, ownerJobID, expectedPath, reason, now, nextAttempt)
+	if err != nil {
+		return CleanupObligation{}, err
+	}
+	if _, err := s.db.ExecContext(ctx, `
+		UPDATE cleanup_obligations SET preservation_backoff_until=?
+		WHERE resource_id=? AND state IN ('pending', 'retryable')`,
+		cleanupObligationTime(nextAttempt), obligation.ResourceID); err != nil {
+		return CleanupObligation{}, err
+	}
+	return s.GetCleanupObligation(ctx, obligation.ResourceID)
+}
+
 func (s *Store) MarkCleanupObligationRemoved(ctx context.Context, ownerJobID, expectedPath string, now time.Time) (CleanupObligation, error) {
 	ctx, releaseLifecycle, fenceErr := s.AcquireJobLifecycle(ctx)
 	if fenceErr != nil {
@@ -219,18 +249,21 @@ func (s *Store) GetCleanupObligation(ctx context.Context, resourceID string) (Cl
 	var obligation CleanupObligation
 	err := s.db.QueryRowContext(ctx, `
 		SELECT resource_id, resource_kind, owner_job_id, expected_path, state,
-		       reason, attempt_count, next_attempt_at, last_error, created_at, updated_at, lifecycle_generation, terminal_at
+		       reason, attempt_count, next_attempt_at, last_error, created_at, updated_at, lifecycle_generation, terminal_at,
+		       preservation_backoff_until
 		FROM cleanup_obligations WHERE resource_id=?`, strings.TrimSpace(resourceID)).Scan(
 		&obligation.ResourceID, &obligation.ResourceKind, &obligation.OwnerJobID,
 		&obligation.ExpectedPath, &obligation.State, &obligation.Reason,
 		&obligation.AttemptCount, &obligation.NextAttemptAt, &obligation.LastError,
-		&obligation.CreatedAt, &obligation.UpdatedAt, &obligation.LifecycleGeneration, &obligation.TerminalAt)
+		&obligation.CreatedAt, &obligation.UpdatedAt, &obligation.LifecycleGeneration, &obligation.TerminalAt,
+		&obligation.PreservationBackoffUntil)
 	return obligation, err
 }
 
 func (s *Store) ListCleanupObligations(ctx context.Context, state string) ([]CleanupObligation, error) {
 	query := `SELECT resource_id, resource_kind, owner_job_id, expected_path, state,
-	                 reason, attempt_count, next_attempt_at, last_error, created_at, updated_at, lifecycle_generation, terminal_at
+	                 reason, attempt_count, next_attempt_at, last_error, created_at, updated_at, lifecycle_generation, terminal_at,
+	                 preservation_backoff_until
 	          FROM cleanup_obligations`
 	args := []any{}
 	if state = strings.TrimSpace(state); state != "" {
@@ -249,7 +282,8 @@ func (s *Store) ListCleanupObligations(ctx context.Context, state string) ([]Cle
 		if err := rows.Scan(&obligation.ResourceID, &obligation.ResourceKind, &obligation.OwnerJobID,
 			&obligation.ExpectedPath, &obligation.State, &obligation.Reason,
 			&obligation.AttemptCount, &obligation.NextAttemptAt, &obligation.LastError,
-			&obligation.CreatedAt, &obligation.UpdatedAt, &obligation.LifecycleGeneration, &obligation.TerminalAt); err != nil {
+			&obligation.CreatedAt, &obligation.UpdatedAt, &obligation.LifecycleGeneration, &obligation.TerminalAt,
+			&obligation.PreservationBackoffUntil); err != nil {
 			return nil, err
 		}
 		obligations = append(obligations, obligation)
