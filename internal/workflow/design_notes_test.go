@@ -56,6 +56,8 @@ type designNotesFake struct {
 	issueRepos []string
 	// foundByTitle answers a search for one exact title.
 	foundByTitle map[string]DesignNotesIssue
+	// createErr fails every create.
+	createErr error
 }
 
 func newDesignNotesFake() *designNotesFake {
@@ -93,6 +95,9 @@ func (f *designNotesFake) wire(e *Engine) {
 		f.created = append(f.created, title)
 		f.createLabels = append(f.createLabels, labels)
 		f.createBody = body
+		if f.createErr != nil {
+			return DesignNotesIssue{}, f.createErr
+		}
 		return DesignNotesIssue{Number: 500 + int64(len(f.created)), URL: fmt.Sprintf("https://github.com/owner/repo/issues/%d", 500+len(f.created))}, nil
 	}
 	e.DesignNotesListComments = func(_ context.Context, repo string, issue int64) ([]string, error) {
@@ -242,6 +247,129 @@ func designNoteFiled(t *testing.T, store *db.Store) map[string]bool {
 		pending[c.FindingUID] = true
 	}
 	return pending
+}
+
+// A repository with GitHub Issues disabled answers every create with HTTP 410.
+// Its findings are recorded as skipped once, without a design_notes_error
+// event, and neither its other pull requests nor a later sweep create again.
+func TestDesignNotesSweepSkipsRepositoryWithIssuesDisabled(t *testing.T) {
+	ctx := context.Background()
+	engine, store, fake := designNotesEngine(t)
+	seedDesignNotesReviewJob(t, store, "review-7", `{"repo":"owner/repo","review_requester":"lead"}`)
+	seedDesignNotesReviewJob(t, store, "review-8", `{"repo":"owner/repo","review_requester":"lead"}`)
+	recordDesignNote(t, store, designNoteObs{pr: 7, job: "review-7", state: db.FindingOpen, severity: "P3", title: "name the seam", ago: 3 * time.Hour})
+	recordDesignNote(t, store, designNoteObs{pr: 8, job: "review-8", state: db.FindingOpen, severity: "P3", title: "drop the alias", ago: 2 * time.Hour})
+	fake.states[7] = DesignNotesPullRequestState{Merged: true}
+	fake.states[8] = DesignNotesPullRequestState{Merged: true}
+	fake.createErr = errors.New(`gh: Issues has been disabled in this repository. (HTTP 410): exit status 1`)
+
+	first, err := engine.SweepDesignNotes(ctx, DesignNotesSweepOptions{})
+	if err != nil {
+		t.Fatalf("SweepDesignNotes: %v", err)
+	}
+	if first.Skipped != 2 || first.Filed != 0 || len(first.Errors) != 0 || len(fake.created) != 1 {
+		t.Fatalf("first sweep = %+v, creates %d; want 2 skipped, no errors, one create", first, len(fake.created))
+	}
+	assertNoDesignNotesErrorEvents(t, store, "review-7", "review-8")
+	if pending := designNoteFiled(t, store); len(pending) != 0 {
+		t.Fatalf("candidates after skip = %v, want none", pending)
+	}
+
+	second, err := engine.SweepDesignNotes(ctx, DesignNotesSweepOptions{})
+	if err != nil {
+		t.Fatalf("second SweepDesignNotes: %v", err)
+	}
+	if second.Checked != 0 || len(fake.created) != 1 {
+		t.Fatalf("second sweep = %+v, creates %d; want nothing checked and no new create", second, len(fake.created))
+	}
+}
+
+const designNotesIssuesDisabled = `gh: Issues has been disabled in this repository. (HTTP 410): exit status 1`
+
+func assertNoDesignNotesErrorEvents(t *testing.T, store *db.Store, jobs ...string) {
+	t.Helper()
+	for _, job := range jobs {
+		events, err := store.ListJobEvents(context.Background(), job)
+		if err != nil {
+			t.Fatalf("ListJobEvents(%s): %v", job, err)
+		}
+		for _, event := range events {
+			if event.Kind == designNotesErrorEvent {
+				t.Fatalf("%s got a %s event: %q", job, designNotesErrorEvent, event.Message)
+			}
+		}
+	}
+}
+
+// #2798 review: Issues disabled after this week's issue already exists. The
+// 410 then comes from reading the issue or commenting on it, not from
+// creating it, and the findings are skipped there too.
+func TestDesignNotesSweepSkipsWhenAnExistingIssueAnswers410(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		inject func(*designNotesFake)
+	}{
+		{"reading the issue", func(f *designNotesFake) { f.listErr[450] = errors.New(designNotesIssuesDisabled) }},
+		{"commenting on it", func(f *designNotesFake) { f.commentErr[7] = errors.New(designNotesIssuesDisabled) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			engine, store, fake := designNotesEngine(t)
+			seedDesignNotesReviewJob(t, store, "review-7", `{"repo":"owner/repo","review_requester":"lead"}`)
+			uid := recordDesignNote(t, store, designNoteObs{pr: 7, job: "review-7", state: db.FindingOpen, severity: "P3", title: "name the seam", ago: time.Hour})
+			fake.states[7] = DesignNotesPullRequestState{Merged: true}
+			if _, err := store.RecordDesignNoteIssue(ctx, db.DesignNoteIssue{Repo: designNotesRepo, ISOWeek: designNotesWeek(designNotesNow), Number: 450, URL: "https://github.com/owner/repo/issues/450"}, designNotesNow); err != nil {
+				t.Fatalf("RecordDesignNoteIssue: %v", err)
+			}
+			tc.inject(fake)
+
+			r, err := engine.SweepDesignNotes(ctx, DesignNotesSweepOptions{})
+			if err != nil || r.Skipped != 1 || r.Filed != 0 || len(r.Errors) != 0 || len(fake.created) != 0 {
+				t.Fatalf("sweep = %+v, %v, creates %d; want 1 skipped, no errors, no create", r, err, len(fake.created))
+			}
+			assertNoDesignNotesErrorEvents(t, store, "review-7")
+			if pending := designNoteFiled(t, store); pending[uid] {
+				t.Fatal("the finding is still a candidate; the next sweep would retry it")
+			}
+			if attempts, err := store.ListDesignNotePendingPosts(ctx, designNotesRepo, 7); err != nil || len(attempts) != 0 {
+				t.Fatalf("attempts = %+v, %v; a refused comment landed nothing, so none should remain", attempts, err)
+			}
+		})
+	}
+}
+
+// An earlier post whose outcome is unknown stays held, attempt and all, when
+// its issue answers 410: it may have landed. It is held without an error, and
+// the pull request's other findings are skipped.
+func TestDesignNotesIssuesDisabledKeepsAnUnknownAttempt(t *testing.T) {
+	ctx := context.Background()
+	engine, store, fake := designNotesEngine(t)
+	clock := designNotesNow
+	engine.Now = func() time.Time { return clock }
+	seedDesignNotesReviewJob(t, store, "review-1", `{"review_requester":"lead"}`)
+	unknown := recordDesignNote(t, store, designNoteObs{pr: 190, job: "review-1", state: db.FindingOpen, severity: "P3", title: "unknown", ago: time.Hour})
+	fake.states[190] = DesignNotesPullRequestState{Merged: true, HeadSHA: designNotesMerged}
+	fake.commentErr[190] = errors.New("github 502 after the write")
+	fake.landed[190] = true
+	if _, err := engine.SweepDesignNotes(ctx, DesignNotesSweepOptions{}); err != nil {
+		t.Fatalf("first sweep: %v", err)
+	}
+	delete(fake.commentErr, 190)
+
+	clock = clock.Add(7 * 24 * time.Hour)
+	fresh := recordDesignNote(t, store, designNoteObs{pr: 190, job: "review-1", state: db.FindingOpen, severity: "P3", title: "fresh", ago: -7*24*time.Hour + time.Hour})
+	fake.listErr[501] = errors.New(designNotesIssuesDisabled)
+	creates := len(fake.created)
+	second, err := engine.SweepDesignNotes(ctx, DesignNotesSweepOptions{})
+	if err != nil || second.Skipped != 1 || len(second.Errors) != 0 || len(fake.created) != creates {
+		t.Fatalf("second sweep = %+v, %v; want the fresh finding skipped, no errors, no create", second, err)
+	}
+	if pending := designNoteFiled(t, store); !pending[unknown] || pending[fresh] {
+		t.Fatalf("candidates = %v: the unknown attempt waits, the fresh one is skipped", pending)
+	}
+	if attempts, err := store.ListDesignNotePendingPosts(ctx, designNotesRepo, 190); err != nil || len(attempts) != 1 {
+		t.Fatalf("attempts = %+v, %v; want the unknown attempt kept", attempts, err)
+	}
 }
 
 func TestDesignNotesSweepFilesMergedOpenP3sOnceIntoTheWeekIssue(t *testing.T) {

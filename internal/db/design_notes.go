@@ -23,6 +23,10 @@ const DesignNoteSkipClosedUnmerged = "closed-unmerged"
 // recorded it open for want of evidence (#2566).
 const DesignNoteSkipDeclaredResolved = "declared resolved by its reviewer"
 
+// DesignNoteSkipIssuesDisabled is the skip reason for a finding of a repository
+// with GitHub Issues disabled: there is no issue to file it on (HTTP 410).
+const DesignNoteSkipIssuesDisabled = "issues disabled on repository"
+
 // The skip reasons of a finding the default branch outdated after its pull
 // request merged: the file it cites was removed or renamed away, or a later
 // change rewrote the lines it cites.

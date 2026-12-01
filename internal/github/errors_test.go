@@ -7,6 +7,24 @@ import (
 	"github.com/gitmoot/gitmoot/internal/subprocess"
 )
 
+func TestIsIssuesDisabled(t *testing.T) {
+	if !IsIssuesDisabled(errors.New("gh: Issues has been disabled in this repository. (HTTP 410): exit status 1")) {
+		t.Error("gh's disabled-Issues refusal is not recognised")
+	}
+	for _, s := range []string{
+		"HTTP 410: Gone",
+		"gh: Issues has been disabled in this repository. (HTTP 403)\nretry: HTTP 410",
+		"gh: Not Found (HTTP 404)",
+	} {
+		if IsIssuesDisabled(errors.New(s)) {
+			t.Errorf("IsIssuesDisabled(%q) = true, want false", s)
+		}
+	}
+	if IsIssuesDisabled(nil) {
+		t.Error("IsIssuesDisabled(nil) = true")
+	}
+}
+
 func TestIsTransientMessage(t *testing.T) {
 	transient := []string{
 		"dial tcp: connection refused",

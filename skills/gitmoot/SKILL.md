@@ -444,6 +444,9 @@ comment per merged pull request. When the daemon opens the issue, it sends the
 role that requested the review one message with the link ("Advisory; nothing
 blocks").
 
+A repository with GitHub Issues disabled gets no design-notes issue: its P3
+findings are recorded as skipped and not retried.
+
 The notes are advisory. Each may already be fixed on the default branch, so
 check the current code first. Pick up what is worth doing, and close the issue
 once every note is triaged.

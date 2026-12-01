@@ -132,6 +132,9 @@ type designNotesSweep struct {
 	roles   map[string]string
 	issues  map[string]DesignNotesIssue
 	markers map[string]map[string]bool
+	// noIssues holds the repositories that answered HTTP 410 (Issues
+	// disabled) this sweep, so their other pull requests skip the create.
+	noIssues map[string]bool
 }
 
 // SweepDesignNotes files the open P3 findings of merged pull requests (#2558).
@@ -181,7 +184,9 @@ type designNotesSweep struct {
 // Failures are per pull request: each is recorded as a design_notes_error job
 // event on the review job that last observed a finding (while the deadline
 // allows), returned in Errors, and the sweep continues. Only a failure to read
-// the ledger aborts it.
+// the ledger aborts it. A repository with GitHub Issues disabled is not a
+// failure: its findings are recorded as skipped (db.DesignNoteSkipIssuesDisabled)
+// and never retried, so it costs one create per sweep that has new findings.
 func (e Engine) SweepDesignNotes(ctx context.Context, opts DesignNotesSweepOptions) (DesignNotesSweepResult, error) {
 	result := DesignNotesSweepResult{Next: opts.After}
 	if e.Store == nil {
@@ -192,7 +197,8 @@ func (e Engine) SweepDesignNotes(ctx context.Context, opts DesignNotesSweepOptio
 	}
 	now := e.now().UTC()
 	s := designNotesSweep{e: e, now: now, week: designNotesWeek(now), result: &result,
-		roles: map[string]string{}, issues: map[string]DesignNotesIssue{}, markers: map[string]map[string]bool{}}
+		roles: map[string]string{}, issues: map[string]DesignNotesIssue{}, markers: map[string]map[string]bool{},
+		noIssues: map[string]bool{}}
 	s.sendPendingNotices(ctx)
 
 	candidates, err := e.Store.ListDesignNoteCandidates(ctx, now.Add(-DesignNotesWindow))
@@ -306,7 +312,16 @@ func (s *designNotesSweep) file(ctx context.Context, pr designNotesPullRequest, 
 		return
 	}
 	remaining = screened.post
+	if s.noIssues[pr.github] {
+		s.skipIssuesDisabled(ctx, pr, remaining)
+		return
+	}
 	issue, err := s.weekIssue(ctx, pr.github, pr.key.Repo, issueRole)
+	if github.IsIssuesDisabled(err) {
+		s.noIssues[pr.github] = true
+		s.skipIssuesDisabled(ctx, pr, remaining)
+		return
+	}
 	if err != nil {
 		s.fail(ctx, pr, "week issue: "+err.Error())
 		return
@@ -333,6 +348,19 @@ func (s *designNotesSweep) file(ctx context.Context, pr designNotesPullRequest, 
 			return
 		}
 		if err := s.e.DesignNotesComment(ctx, pr.github, issue.Number, comment.body); err != nil {
+			if github.IsIssuesDisabled(err) {
+				// A 410 is a refusal, so nothing landed: the findings not yet
+				// posted are skipped, which also retires their attempts.
+				s.noIssues[pr.github] = true
+				var unposted []db.DesignNoteCandidate
+				for _, f := range remaining {
+					if !posted[f.FindingUID] {
+						unposted = append(unposted, f)
+					}
+				}
+				s.skipIssuesDisabled(ctx, pr, unposted)
+				return
+			}
 			// The post may have landed regardless; the attempts are recorded,
 			// so the next sweep reads the issue back before posting again.
 			s.fail(ctx, pr, "comment on "+issue.URL+": "+err.Error())
@@ -580,7 +608,10 @@ func groupDesignNoteAttempts(attempts []db.DesignNotePendingPost, candidates []d
 // Those whose marker it carries are filed against it and the attempts of those
 // it lacks are retired, in one transaction. An unreadable issue (deleted, 404,
 // a GitHub error) is reported, its attempts are kept, and its findings are
-// added to held, so they wait until it is readable while the others go on. ok
+// added to held, so they wait until it is readable while the others go on.
+// An issue unreadable because the repository disabled Issues holds them the
+// same way, without a report: an earlier post may have landed, so the attempts
+// stay as evidence until housekeeping retires them with the window. ok
 // is false only when the outcome could not be recorded; the pull request then
 // waits for a later sweep.
 func (s *designNotesSweep) readBack(ctx context.Context, pr designNotesPullRequest, group designNotesAttemptGroup, findings []db.DesignNoteCandidate, held map[string]bool) (remaining []db.DesignNoteCandidate, ok bool) {
@@ -596,7 +627,11 @@ func (s *designNotesSweep) readBack(ctx context.Context, pr designNotesPullReque
 	}
 	markers, err := s.issueMarkers(ctx, pr.github, group.issue)
 	if err != nil {
-		s.fail(ctx, pr, fmt.Sprintf("%v; holding back the %d finding(s) attempted there until it can be read", err, relevant))
+		if github.IsIssuesDisabled(err) {
+			s.noIssues[pr.github] = true
+		} else {
+			s.fail(ctx, pr, fmt.Sprintf("%v; holding back the %d finding(s) attempted there until it can be read", err, relevant))
+		}
 		for uid := range group.uids {
 			held[uid] = true
 		}
@@ -631,6 +666,12 @@ func (s *designNotesSweep) readBack(ctx context.Context, pr designNotesPullReque
 func (s *designNotesSweep) reconcile(ctx context.Context, pr designNotesPullRequest, issue DesignNotesIssue, findings []db.DesignNoteCandidate) (remaining []db.DesignNoteCandidate, ok bool) {
 	markers, err := s.issueMarkers(ctx, pr.github, issue)
 	if err != nil {
+		if github.IsIssuesDisabled(err) {
+			// Nothing was attempted on it for these findings: skip them.
+			s.noIssues[pr.github] = true
+			s.skipIssuesDisabled(ctx, pr, findings)
+			return nil, false
+		}
 		s.fail(ctx, pr, err.Error())
 		return nil, false
 	}
@@ -831,6 +872,17 @@ func (s *designNotesSweep) filings(findings []db.DesignNoteCandidate, issueURL, 
 			HeadSHA: f.HeadSHA, IssueURL: issueURL, SkipReason: skipReason})
 	}
 	return filings
+}
+
+// skipIssuesDisabled records findings of a repository with GitHub Issues
+// disabled as skipped: there is nowhere to file them, and retrying every sweep
+// only repeats the same HTTP 410.
+func (s *designNotesSweep) skipIssuesDisabled(ctx context.Context, pr designNotesPullRequest, findings []db.DesignNoteCandidate) {
+	if err := s.record(ctx, findings, "", db.DesignNoteSkipIssuesDisabled); err != nil {
+		s.fail(ctx, pr, "record skip: "+err.Error())
+		return
+	}
+	s.result.Skipped += len(findings)
 }
 
 // fail reports a per-pull-request failure. The job event is a diagnostic, so
