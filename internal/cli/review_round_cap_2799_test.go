@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/gitmoot/gitmoot/internal/config"
 	"github.com/gitmoot/gitmoot/internal/github"
@@ -28,19 +29,19 @@ func TestUnreadableReviewPolicyTurnsTheRoundCapOff(t *testing.T) {
 // github.Client method panics through the nil embedded interface.
 type followUpGitHub struct {
 	github.Client
-	open     []github.Issue
-	searched []github.Issue
-	queries  []string
-	created  []github.CreateIssueInput
+	open    []github.Issue
+	closed  []github.Issue
+	since   []time.Time
+	created []github.CreateIssueInput
 }
 
 func (f *followUpGitHub) ListIssues(context.Context, github.Repository, string) ([]github.Issue, error) {
 	return f.open, nil
 }
 
-func (f *followUpGitHub) SearchIssuesByBody(_ context.Context, _ github.Repository, text string) ([]github.Issue, error) {
-	f.queries = append(f.queries, text)
-	return f.searched, nil
+func (f *followUpGitHub) ListClosedIssuesUpdatedSince(_ context.Context, _ github.Repository, since time.Time) ([]github.Issue, error) {
+	f.since = append(f.since, since)
+	return f.closed, nil
 }
 
 func (f *followUpGitHub) CreateIssue(_ context.Context, input github.CreateIssueInput) (github.Issue, error) {
@@ -62,13 +63,13 @@ func TestReviewFollowUpIssueDeduplicatesOnTheTrailingUIDLine(t *testing.T) {
 		return url
 	}
 
-	t.Run("a closed issue the body search finds is reused, whatever its labels", func(t *testing.T) {
-		gh := &followUpGitHub{searched: []github.Issue{{URL: "https://github.com/gitmoot/gitmoot/issues/5", State: "closed", Body: "old\n\nfinding-uid: job@1/0\n\n"}}}
+	t.Run("a recently closed issue is reused, whatever its labels", func(t *testing.T) {
+		gh := &followUpGitHub{closed: []github.Issue{{URL: "https://github.com/gitmoot/gitmoot/issues/5", State: "closed", Body: "old\n\nfinding-uid: job@1/0\n\n"}}}
 		if got := file(gh); got != "https://github.com/gitmoot/gitmoot/issues/5" || len(gh.created) != 0 {
 			t.Fatalf("url = %q created = %d, want the closed issue reused", got, len(gh.created))
 		}
-		if len(gh.queries) != 1 || gh.queries[0] != "finding-uid: job@1/0" {
-			t.Fatalf("search queries = %q, want the uid marker", gh.queries)
+		if len(gh.since) != 1 || time.Since(gh.since[0]) < followUpIssueReplayWindow-time.Minute {
+			t.Fatalf("closed listing since = %v, want the replay window back", gh.since)
 		}
 	})
 

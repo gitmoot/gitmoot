@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/gitmoot/gitmoot/internal/config"
 	gitutil "github.com/gitmoot/gitmoot/internal/git"
@@ -63,11 +64,12 @@ func applyReviewPolicy(engine *workflow.Engine, home string) {
 // review round cap deferred (#2799). The caller passes the finding's uid, and
 // the body ends with a "finding-uid: <uid>" line. A repeated call for the same
 // uid returns the issue already filed: one whose LAST non-empty body line is
-// that marker, among the repo's open issues and the issues, open or closed,
-// that a body search for the marker returns. Only the last line counts, so
-// finding prose quoting a marker cannot match. The open listing catches a
-// just-filed issue search has not indexed yet; the search reaches a closed one
-// without depending on a label CreateIssue applies only best effort.
+// that marker, among the repo's open issues and its issues closed within
+// followUpIssueReplayWindow. Only the last line counts, so finding prose
+// quoting a marker cannot match. Both reads use the issues endpoint, the one
+// CreateIssue itself depends on, so a lookup works whenever filing could; the
+// search API was rejected for lagging behind a just-filed issue and for its
+// separate rate limit.
 func wireReviewPostMergeIssues(engine *workflow.Engine, gh github.Client) {
 	if engine == nil || gh == nil {
 		return
@@ -112,21 +114,26 @@ func findFollowUpIssue(ctx context.Context, gh github.Client, repo github.Reposi
 	if url, ok := matches(open); ok {
 		return url, true, nil
 	}
-	// Closed issues come from search, which reaches an issue whatever its
-	// labels; by the time one is closed it is indexed.
-	searcher, ok := gh.(interface {
-		SearchIssuesByBody(context.Context, github.Repository, string) ([]github.Issue, error)
+	closed, ok := gh.(interface {
+		ListClosedIssuesUpdatedSince(context.Context, github.Repository, time.Time) ([]github.Issue, error)
 	})
 	if !ok {
 		return "", false, nil
 	}
-	found, err := searcher.SearchIssuesByBody(ctx, repo, marker)
+	recent, err := closed.ListClosedIssuesUpdatedSince(ctx, repo, time.Now().Add(-followUpIssueReplayWindow))
 	if err != nil {
 		return "", false, err
 	}
-	url, ok := matches(found)
-	return url, ok, nil
+	url, found := matches(recent)
+	return url, found, nil
 }
+
+// followUpIssueReplayWindow bounds how far back closed issues are read for a
+// repeated filing. A uid is repeated only when its job replays: an advance
+// retried after a crash or a daemon restart, which happens within hours of the
+// first filing, so an issue filed for it and closed since was updated inside
+// this window.
+const followUpIssueReplayWindow = 14 * 24 * time.Hour
 
 func lastNonEmptyLine(text string) string {
 	lines := strings.Split(text, "\n")

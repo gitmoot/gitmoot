@@ -687,6 +687,28 @@ func (c *GhClient) ListOpenIssuesWithLabels(ctx context.Context, repo Repository
 	return c.listIssues(ctx, repo, "open", labels)
 }
 
+// ListClosedIssuesUpdatedSince returns closed non-PR issues in repo updated at
+// or after since, every page. Closing an issue updates it, so this reaches any
+// issue closed since then whatever its labels, and unlike search it reads the
+// issues endpoint directly, with no indexing lag and no separate rate limit.
+func (c *GhClient) ListClosedIssuesUpdatedSince(ctx context.Context, repo Repository, since time.Time) ([]Issue, error) {
+	if strings.TrimSpace(repo.FullName()) == "" {
+		return nil, fmt.Errorf("repository owner/name is required")
+	}
+	issues, err := apiPaginatedJSON[Issue](ctx, c, "-X", "GET", endpoint(repo, "issues"),
+		"-f", "state=closed", "-f", "since="+since.UTC().Format(time.RFC3339), "-f", "per_page=100")
+	if err != nil {
+		return nil, err
+	}
+	filtered := make([]Issue, 0, len(issues))
+	for _, issue := range issues {
+		if !issue.IsPullRequest {
+			filtered = append(filtered, issue)
+		}
+	}
+	return filtered, nil
+}
+
 func (c *GhClient) listIssues(ctx context.Context, repo Repository, state string, labels []string) ([]Issue, error) {
 	if state == "" {
 		state = "open"
@@ -973,34 +995,6 @@ func (c *GhClient) SearchIssuesByTitle(ctx context.Context, repo Repository, tit
 	var matches []Issue
 	for _, issue := range response.Items {
 		if !issue.IsPullRequest && strings.TrimSpace(issue.Title) == title {
-			matches = append(matches, issue)
-		}
-	}
-	return matches, nil
-}
-
-// SearchIssuesByBody returns the repository's issues, open or closed, whose
-// body contains text as a phrase. Like SearchIssuesByTitle it names no label,
-// because CreateIssue applies labels best effort. Search indexing lags a
-// just-filed issue, so a caller that must see one lists open issues as well.
-func (c *GhClient) SearchIssuesByBody(ctx context.Context, repo Repository, text string) ([]Issue, error) {
-	if strings.TrimSpace(repo.FullName()) == "" {
-		return nil, fmt.Errorf("repository owner/name is required")
-	}
-	text = strings.TrimSpace(text)
-	if text == "" {
-		return nil, fmt.Errorf("issue search text is required")
-	}
-	var response struct {
-		Items []Issue `json:"items"`
-	}
-	query := fmt.Sprintf("repo:%s is:issue in:body %q", repo.FullName(), text)
-	if err := c.apiJSON(ctx, false, &response, "-X", "GET", "search/issues", "-f", "q="+query); err != nil {
-		return nil, err
-	}
-	var matches []Issue
-	for _, issue := range response.Items {
-		if !issue.IsPullRequest {
 			matches = append(matches, issue)
 		}
 	}
