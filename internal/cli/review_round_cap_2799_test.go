@@ -29,8 +29,8 @@ func TestUnreadableReviewPolicyTurnsTheRoundCapOff(t *testing.T) {
 type followUpGitHub struct {
 	github.Client
 	open     []github.Issue
-	labelled []github.Issue
-	labels   [][]string
+	searched []github.Issue
+	queries  []string
 	created  []github.CreateIssueInput
 }
 
@@ -38,12 +38,9 @@ func (f *followUpGitHub) ListIssues(context.Context, github.Repository, string) 
 	return f.open, nil
 }
 
-func (f *followUpGitHub) ListIssuesWithLabels(_ context.Context, _ github.Repository, state string, labels []string) ([]github.Issue, error) {
-	if state != "all" {
-		return nil, nil
-	}
-	f.labels = append(f.labels, labels)
-	return f.labelled, nil
+func (f *followUpGitHub) SearchIssuesByBody(_ context.Context, _ github.Repository, text string) ([]github.Issue, error) {
+	f.queries = append(f.queries, text)
+	return f.searched, nil
 }
 
 func (f *followUpGitHub) CreateIssue(_ context.Context, input github.CreateIssueInput) (github.Issue, error) {
@@ -65,13 +62,13 @@ func TestReviewFollowUpIssueDeduplicatesOnTheTrailingUIDLine(t *testing.T) {
 		return url
 	}
 
-	t.Run("a closed issue carrying the label and the marker is reused", func(t *testing.T) {
-		gh := &followUpGitHub{labelled: []github.Issue{{URL: "https://github.com/gitmoot/gitmoot/issues/5", Body: "old\n\nfinding-uid: job@1/0\n\n"}}}
+	t.Run("a closed issue the body search finds is reused, whatever its labels", func(t *testing.T) {
+		gh := &followUpGitHub{searched: []github.Issue{{URL: "https://github.com/gitmoot/gitmoot/issues/5", State: "closed", Body: "old\n\nfinding-uid: job@1/0\n\n"}}}
 		if got := file(gh); got != "https://github.com/gitmoot/gitmoot/issues/5" || len(gh.created) != 0 {
 			t.Fatalf("url = %q created = %d, want the closed issue reused", got, len(gh.created))
 		}
-		if len(gh.labels) != 1 || len(gh.labels[0]) != 1 || gh.labels[0][0] != "review-deferred" {
-			t.Fatalf("closed-issue search labels = %v, want only the issue-kind label", gh.labels)
+		if len(gh.queries) != 1 || gh.queries[0] != "finding-uid: job@1/0" {
+			t.Fatalf("search queries = %q, want the uid marker", gh.queries)
 		}
 	})
 

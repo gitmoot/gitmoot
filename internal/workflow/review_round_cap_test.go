@@ -245,6 +245,21 @@ func TestRoundCapFindingWhoseIssueCannotBeFiledKeepsBlocking(t *testing.T) {
 	}
 }
 
+func TestRoundCapUnfiledFindingTurnsACapAwareApprovalBlocking(t *testing.T) {
+	scope := &ReviewScope{PreviousHeadSHA: "h3", MergeBase: "base", ChangedFiles: []string{"b.go"}}
+	store := openTestStore(t)
+	seedReviewedHeads(t, store, "h1", "h2", "h3")
+	approvedOutput := strings.Replace(strings.Replace(lateRoundOutput, `"decision":"changes_requested","severity":"P1"`, `"decision":"approved","severity":"P3"`, 1),
+		`"in_delta":true`, `"in_delta":false`, 1)
+	payload := runCappedReviewFiling(t, store, "capped-approval-unfiled", approvedOutput, scope, &roundCapFiler{err: fmt.Errorf("github is down")})
+	if payload.Result.Decision != "changes_requested" || payload.Result.Severity != "P1" {
+		t.Fatalf("verdict = %s %s, want changes_requested P1: the reviewer approved expecting the P1 to be filed", payload.Result.Decision, payload.Result.Severity)
+	}
+	if got := effectiveReviewDecision(payload.Result, "P1"); got != "changes_requested" {
+		t.Fatalf("effective decision = %q, want changes_requested", got)
+	}
+}
+
 func TestRejectedVerdictIsNotAReviewRound(t *testing.T) {
 	store := openTestStore(t)
 	seedReviewedHeads(t, store, "h1", "h2")

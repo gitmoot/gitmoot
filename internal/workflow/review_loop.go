@@ -682,10 +682,13 @@ func ReviewScopeInstructions(currentHead string, scope *ReviewScope) string {
 			fmt.Fprintf(&instructions, "- %s\n", path)
 		}
 	}
-	instructions.WriteString("Do not re-review the full PR-to-base diff. Validate the named findings and the listed changed files, inspecting dependencies only as needed to detect defects introduced by those changes. Report only unresolved named findings or new defects this pull request introduced since the prior head.")
+	instructions.WriteString("Do not re-review the full PR-to-base diff. Validate the named findings and the listed changed files, inspecting dependencies only as needed to detect defects introduced by those changes. Report each unresolved named finding and each new defect you find.")
 	// #2799: the round cap defers a late-round finding only on the reviewer's
 	// explicit word that the change since the prior head did not introduce it.
-	instructions.WriteString(" Mark each new finding in_delta: true when the change since the prior head introduced it; if you report a defect that already existed at the prior head, mark it in_delta: false. Leave in_delta out for an unresolved named finding. From the pull request's review round cap on, only P0 findings, unresolved named findings and in_delta: true findings block; any other new finding is filed as a follow-up issue.")
+	// The reviewer grades and decides as if there were no cap; the engine
+	// applies it, so a finding whose follow-up issue cannot be filed still
+	// blocks.
+	instructions.WriteString(" Mark each new finding in_delta: true when the change since the prior head introduced it, or in_delta: false when the defect already existed at the prior head; leave in_delta out for an unresolved named finding. Choose decision and severity from every open finding as if no review round cap existed: the engine applies the cap itself.")
 	if len(scope.Findings) == 0 && len(scope.ChangedFiles) == 0 {
 		instructions.WriteString(" The scope is empty: approve without rereading the full diff.")
 	}

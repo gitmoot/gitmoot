@@ -63,10 +63,11 @@ func applyReviewPolicy(engine *workflow.Engine, home string) {
 // review round cap deferred (#2799). The caller passes the finding's uid, and
 // the body ends with a "finding-uid: <uid>" line. A repeated call for the same
 // uid returns the issue already filed: one whose LAST non-empty body line is
-// that marker, among the repo's open issues and every issue, open or closed,
-// carrying the call's first (issue-kind) label. Only the last line counts, so
-// finding prose quoting a marker cannot match. The listing is used rather than
-// search because search indexing lags a just-filed issue.
+// that marker, among the repo's open issues and the issues, open or closed,
+// that a body search for the marker returns. Only the last line counts, so
+// finding prose quoting a marker cannot match. The open listing catches a
+// just-filed issue search has not indexed yet; the search reaches a closed one
+// without depending on a label CreateIssue applies only best effort.
 func wireReviewPostMergeIssues(engine *workflow.Engine, gh github.Client) {
 	if engine == nil || gh == nil {
 		return
@@ -77,7 +78,7 @@ func wireReviewPostMergeIssues(engine *workflow.Engine, gh github.Client) {
 			return "", err
 		}
 		if uid = strings.TrimSpace(uid); uid != "" {
-			url, found, err := findFollowUpIssue(ctx, gh, r, uid, labels)
+			url, found, err := findFollowUpIssue(ctx, gh, r, uid)
 			if err != nil {
 				return "", err
 			}
@@ -94,7 +95,7 @@ func wireReviewPostMergeIssues(engine *workflow.Engine, gh github.Client) {
 }
 
 // findFollowUpIssue looks for the issue already filed for uid.
-func findFollowUpIssue(ctx context.Context, gh github.Client, repo github.Repository, uid string, labels []string) (string, bool, error) {
+func findFollowUpIssue(ctx context.Context, gh github.Client, repo github.Repository, uid string) (string, bool, error) {
 	marker := "finding-uid: " + uid
 	matches := func(issues []github.Issue) (string, bool) {
 		for _, issue := range issues {
@@ -111,21 +112,20 @@ func findFollowUpIssue(ctx context.Context, gh github.Client, repo github.Reposi
 	if url, ok := matches(open); ok {
 		return url, true, nil
 	}
-	// Closed issues are searched by the issue-kind label, which the client
-	// applies right after creating the issue, rather than across every issue
-	// the repository ever had.
-	labelled, ok := gh.(interface {
-		ListIssuesWithLabels(context.Context, github.Repository, string, []string) ([]github.Issue, error)
+	// Closed issues come from search, which reaches an issue whatever its
+	// labels; by the time one is closed it is indexed.
+	searcher, ok := gh.(interface {
+		SearchIssuesByBody(context.Context, github.Repository, string) ([]github.Issue, error)
 	})
-	if !ok || len(labels) == 0 || strings.TrimSpace(labels[0]) == "" {
+	if !ok {
 		return "", false, nil
 	}
-	all, err := labelled.ListIssuesWithLabels(ctx, repo, "all", labels[:1])
+	found, err := searcher.SearchIssuesByBody(ctx, repo, marker)
 	if err != nil {
 		return "", false, err
 	}
-	url, found := matches(all)
-	return url, found, nil
+	url, ok := matches(found)
+	return url, ok, nil
 }
 
 func lastNonEmptyLine(text string) string {

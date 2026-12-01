@@ -127,6 +127,7 @@ func (m Mailbox) stampReviewRoundCap(ctx context.Context, job db.Job, payload *J
 	// same index, from deduplicating onto the previous run's issues.
 	uidPrefix := fmt.Sprintf("%s@%d", job.ID, job.LifecycleGeneration)
 	stamp := &ReviewRoundCap{Round: round, Cap: limit}
+	unfiled := roundCapSplit{rank: len(reviewseverity.Values)}
 	for _, candidate := range split.candidates {
 		finding := followUpFindingFrom(uidPrefix, candidate.index, candidate.wire)
 		title := "[review-deferred] " + finding.severity + ": " + finding.title
@@ -139,6 +140,7 @@ func (m Mailbox) stampReviewRoundCap(ctx context.Context, job db.Job, payload *J
 		url, err := m.reviewFollowUpIssue(ctx, payload.Repo, finding.uid, title, body, labels)
 		if err != nil {
 			split.keepBlocking(candidate.severity, candidate.rank)
+			unfiled.keepBlocking(candidate.severity, candidate.rank)
 			_ = m.addEvent(ctx, job.ID, ReviewRoundCapFilingFailedEventKind, fmt.Sprintf(
 				"finding[%d] keeps blocking: its follow-up issue could not be filed: %v", candidate.index, err))
 			continue
@@ -146,6 +148,7 @@ func (m Mailbox) stampReviewRoundCap(ctx context.Context, job db.Job, payload *J
 		stamp.Deferred = append(stamp.Deferred, candidate.index)
 		stamp.Issues = append(stamp.Issues, url)
 	}
+	requireBlockingVerdict(ctx, m, job.ID, payload.Result, unfiled)
 	if len(stamp.Deferred) == 0 {
 		return
 	}
@@ -167,6 +170,31 @@ func (m Mailbox) stampReviewRoundCap(ctx context.Context, job db.Job, payload *J
 			Repo:            payload.Repo,
 			AddressedTarget: role,
 		})
+	}
+}
+
+// requireBlockingVerdict makes sure a candidate whose follow-up issue could not
+// be filed still blocks. A reviewer told about the cap may already have
+// returned approved, or a severity below the finding's, on the expectation
+// that the finding would be filed; without its issue the verdict must say
+// changes_requested at least at the finding's severity, which every consumer
+// of the stored verdict honors.
+func requireBlockingVerdict(ctx context.Context, m Mailbox, jobID string, result *AgentResult, unfiled roundCapSplit) {
+	if unfiled.severity == "" {
+		return
+	}
+	changed := false
+	if strings.TrimSpace(result.Decision) != "changes_requested" {
+		result.Decision = "changes_requested"
+		changed = true
+	}
+	if rank, ok := reviewseverity.Rank(strings.ToUpper(strings.TrimSpace(result.Severity))); !ok || unfiled.rank < rank {
+		result.Severity = unfiled.severity
+		changed = true
+	}
+	if changed {
+		_ = m.addEvent(ctx, jobID, ReviewRoundCapFilingFailedEventKind, fmt.Sprintf(
+			"verdict raised to changes_requested %s: a finding the cap would have deferred has no follow-up issue", result.Severity))
 	}
 }
 

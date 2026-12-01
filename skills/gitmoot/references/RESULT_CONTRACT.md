@@ -178,9 +178,12 @@ On a scoped follow-up review, mark each new open finding with
 explicit `false` can defer a finding; an omitted or unreadable value, or a
 review without a prior-head scope, keeps it blocking.
 
-A deferred finding is filed as a GitHub issue labelled `review-deferred` and
-`agent:<requesting role>` before the verdict is saved; a finding whose issue
-cannot be filed is not deferred and keeps blocking. A deferred finding stays in
+Choose `decision` and `severity` from every open finding as if there were no
+cap; the engine applies it. A deferred finding is filed as a GitHub issue
+labelled `review-deferred` and `agent:<requesting role>` before the verdict is
+saved. A finding whose issue cannot be filed is not deferred and keeps
+blocking: the engine raises the verdict to `changes_requested` at that
+finding's severity if the reviewer returned less. A deferred finding stays in
 the stored verdict but is left out of the findings ledger and of the next
 round's named findings. Only a succeeded verdict counts as a round, and a
 `[review]` policy that cannot be read turns the cap off. The engine records the
