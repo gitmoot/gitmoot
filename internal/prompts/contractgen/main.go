@@ -53,7 +53,7 @@ type fieldAnnotation struct {
 // field with neither example nor help is not offered to agents at all.
 var resultFieldAnnotations = map[string]fieldAnnotation{
 	"decision":     {example: enumExample(workflow.ResultDecisions)},
-	"severity":     {help: `severity (string, one of ` + enumList(workflow.ReviewSeverities) + `): required when a review returns changes_requested; report the highest-severity finding. Omit it for non-review results and approved reviews with no findings. Grade the result and every finding by impact, not by how sure you are or how small the fix is: P0 = critical: an exploitable security hole, irreversible data loss, or an outage of the main path; P1 = must fix before merge: wrong output or wrong persisted/published data for realistic inputs, data loss or corruption, a regression from base behavior, or security or money exposure; P2 = real but edge-case, hardening, cosmetic, or a missing test; P3 = nit. A defect that gives wrong results on realistic input is P1 even when the fix is one line.`},
+	"severity":     {help: `severity (string, one of ` + enumList(workflow.ReviewSeverities) + `): required when a review returns changes_requested; report the highest-severity finding. Omit it for non-review results and approved reviews with no findings. Grade the result and every finding by impact, not by how sure you are or how small the fix is: P0 = critical: an exploitable security hole, irreversible data loss, or an outage of the main path; P1 = must fix before merge: wrong output or wrong persisted/published data for realistic inputs, data loss or corruption, a regression from base behavior, or security or money exposure; P2 = real but edge-case, hardening, cosmetic, or a missing test; P3 = nit. A defect that gives wrong results on realistic input is P1 even when the fix is one line. In the first review of a pull request, report every P0 and P1 you can find in one pass; do not stop after the first few, because from a later review round on, only P0 findings and findings the latest change introduced still block the merge.`},
 	"summary":      {example: `"..."`},
 	"findings":     {example: "[]"},
 	"changes_made": {example: "[]"},
@@ -85,7 +85,11 @@ var resultFieldAnnotations = map[string]fieldAnnotation{
 	// The empty entry still satisfies the every-field-accounted-for check, so a
 	// future rename cannot silently drop it.
 	"evidence_declared": {},
-	"checks_blocked":    {help: `checks_blocked (string, optional, one of ` + enumList(workflow.ChecksBlockedKinds) + `): when you could not run some or all of the project's checks, name the main reason: toolchain (the language toolchain or test runner is missing or not runnable), dependencies (it ran but the project's dependencies were missing), sandbox (the sandbox refused a path or device), network, service (a database, browser or credentialed API was needed), or other. Say what you could not run in summary or tests_run as well. Omit it when every check you wanted to run ran.`},
+	// round_cap is ENGINE-OWNED (#2799): the mailbox stamps the review round
+	// cap's split of a verdict's findings before the terminal write. It relaxes
+	// blocking, so it is in authorityGrantingResultFields and never offered.
+	"round_cap":      {},
+	"checks_blocked": {help: `checks_blocked (string, optional, one of ` + enumList(workflow.ChecksBlockedKinds) + `): when you could not run some or all of the project's checks, name the main reason: toolchain (the language toolchain or test runner is missing or not runnable), dependencies (it ran but the project's dependencies were missing), sandbox (the sandbox refused a path or device), network, service (a database, browser or credentialed API was needed), or other. Say what you could not run in summary or tests_run as well. Omit it when every check you wanted to run ran.`},
 }
 
 const resultDecisionHelp = "\nDecision semantics:\n- Use decision skipped only when the task itself had no work to do. Do not use skipped in a PR review to mean nothing to flag; use approved. - skipped is an abstention for quorum and verify. Vote still counts the skipped child's succeeded job state.\n"

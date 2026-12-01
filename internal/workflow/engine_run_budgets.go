@@ -166,11 +166,16 @@ func (e Engine) recordFoldedReviewOutcome(ctx context.Context, job db.Job, paylo
 	if !recordsApprovedWithNotes(payload, blockingSeverity) {
 		return nil
 	}
+	message := fmt.Sprintf("review severity %s is below repository blocking severity %s; findings remain recorded and no fix is dispatched",
+		payload.Result.Severity, blockingSeverity)
+	if stamp := payload.Result.RoundCap; stamp != nil {
+		message = fmt.Sprintf("review round %d reached the round cap %d: no finding that still blocks meets repository blocking severity %s; %d deferred finding(s) go to follow-up issues and no fix is dispatched",
+			stamp.Round, stamp.Cap, blockingSeverity, len(stamp.Deferred))
+	}
 	return e.Store.AddJobEventIfAbsent(ctx, db.JobEvent{
-		JobID: job.ID,
-		Kind:  ReviewApprovedWithNotesEventKind,
-		Message: fmt.Sprintf("review severity %s is below repository blocking severity %s; findings remain recorded and no fix is dispatched",
-			payload.Result.Severity, blockingSeverity),
+		JobID:   job.ID,
+		Kind:    ReviewApprovedWithNotesEventKind,
+		Message: message,
 	})
 }
 
@@ -259,6 +264,7 @@ func (e Engine) AdvanceJob(ctx context.Context, jobID string) (retErr error) {
 			if err := e.RecordReviewFindingsToLedger(ctx, job, payload); err != nil {
 				return err
 			}
+			e.fileRoundCapFollowUps(ctx, job, payload)
 			return nil
 		}
 		// Folding through the payload authority keeps fan-out exclusion and the
@@ -276,6 +282,9 @@ func (e Engine) AdvanceJob(ctx context.Context, jobID string) (retErr error) {
 		if err := e.RecordReviewFindingsToLedger(ctx, job, payload); err != nil {
 			return err
 		}
+		// Findings the review round cap deferred (#2799) were left out of the
+		// ledger above; they become follow-up issues here, best effort.
+		e.fileRoundCapFollowUps(ctx, job, payload)
 		// A POST-MERGE REVIEW (#2265 level 2) reviews a head that already shipped.
 		// Its findings are recorded above like any review's, but nothing here may
 		// set changes_requested, dispatch a fix, or run the merge gate: the

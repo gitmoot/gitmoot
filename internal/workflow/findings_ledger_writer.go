@@ -48,6 +48,11 @@ type reviewFindingWire struct {
 	Line     int    `json:"line"`
 	Title    string `json:"title"`
 	Detail   string `json:"detail"`
+	// InDelta is the reviewer's answer, on a scoped follow-up review, to whether
+	// the change since the previously reviewed head introduced this finding
+	// (#2799). Only an explicit false lets the review round cap defer it; absent
+	// or unreadable counts as in the delta.
+	InDelta *bool `json:"in_delta"`
 	// Ledger fields. A reviewer that has read the brief can CONTINUE a prior
 	// finding by citing its uid; absent that, mint-by-default creates a new
 	// finding and the prior one stays unobserved, which is the fail-safe.
@@ -220,6 +225,13 @@ func (e Engine) RecordReviewFindingsToLedger(ctx context.Context, job db.Job, pa
 		e.recordLedgerSkip(ctx, job.ID, index, reason)
 	}
 	for index, raw := range payload.Result.Findings {
+		// A finding the review round cap deferred (#2799) is filed as a
+		// follow-up issue instead; recording it would let it hold the merge
+		// through the obligation gate, which is exactly what the cap rules out.
+		if roundCap := payload.Result.RoundCap; roundCap.Defers(index) {
+			skip(index, fmt.Sprintf("deferred by the review round cap (round %d, cap %d) to a follow-up issue", roundCap.Round, roundCap.Cap))
+			continue
+		}
 		// Field by field (findings_wire_decode.go): an odd shape in one field is
 		// rendered or left zero rather than costing the whole finding. A bare
 		// string is still recorded with its text as the title. Only a finding

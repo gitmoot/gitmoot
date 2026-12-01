@@ -134,6 +134,11 @@ type ReviewPolicy struct {
 	// BlockingSeverity is the least severe changes-requested review that restarts
 	// the fix loop. Default P3 preserves the historical block-all behavior.
 	BlockingSeverity string
+	// RoundCap is the review round of a pull request from which a finding
+	// blocks only if it is P0 or introduced by the delta since the previously
+	// reviewed head; other findings become follow-up issues (#2799). A round is
+	// a review at a new head. Default 4; 0 disables the cap.
+	RoundCap int
 	// HighRiskPaths is the changed-path glob list that resolves the `high` tier.
 	// Empty falls back to the engine's built-in defaults.
 	HighRiskPaths []string
@@ -184,6 +189,7 @@ func DefaultReviewPolicy() ReviewPolicy {
 	return ReviewPolicy{
 		NativeFanoutEnabled: false,
 		BlockingSeverity:    reviewseverity.DefaultBlocking,
+		RoundCap:            DefaultReviewRoundCap,
 		RemotePurposes:      []string{"security"},
 		// Undeclared, which behaves as consuming. Defaulting to "consuming" here
 		// would make an operator's explicit declaration indistinguishable from
@@ -191,6 +197,10 @@ func DefaultReviewPolicy() ReviewPolicy {
 		FindingsConsumption: "",
 	}
 }
+
+// DefaultReviewRoundCap is the fleet-wide review round cap (#2799, owner
+// decision relayed in gitmoot message 592010).
+const DefaultReviewRoundCap = 4
 
 // Findings-consumption declarations. A repository is CONSUMING unless it says
 // otherwise, so the zero value cannot relax a gate.
@@ -268,6 +278,7 @@ func ReviewConfigErrorsOnlyBlockingSeverity(err error) bool {
 type reviewPolicyOverride struct {
 	nativeFanoutEnabled  *bool
 	blockingSeverity     *string
+	roundCap             *int
 	findingsConsumption  *string
 	remoteRequireCIGreen *bool
 	remoteRoutingEnabled *bool
@@ -402,6 +413,9 @@ func (c ReviewConfig) For(repo string) ReviewPolicy {
 	}
 	if ok && override.blockingSeverity != nil {
 		policy.BlockingSeverity = *override.blockingSeverity
+	}
+	if ok && override.roundCap != nil {
+		policy.RoundCap = *override.roundCap
 	}
 	if ok && override.findingsConsumption != nil {
 		policy.FindingsConsumption = *override.findingsConsumption
@@ -614,6 +628,13 @@ func applyReviewPolicyField(policy *ReviewPolicy, key string, value string) erro
 		}
 		policy.BlockingSeverity = parsed
 		return nil
+	case "round_cap":
+		parsed, err := parseReviewRoundCap(value)
+		if err != nil {
+			return err
+		}
+		policy.RoundCap = parsed
+		return nil
 	case "high_risk_paths":
 		parsed, err := parseConfigStringArray(value)
 		if err != nil {
@@ -704,6 +725,13 @@ func applyReviewPolicyOverrideField(override *reviewPolicyOverride, key string, 
 			return err
 		}
 		override.blockingSeverity = &parsed
+		return nil
+	case "round_cap":
+		parsed, err := parseReviewRoundCap(value)
+		if err != nil {
+			return err
+		}
+		override.roundCap = &parsed
 		return nil
 	case "findings_consumption":
 		parsed, err := parseFindingsConsumption(value)
@@ -796,4 +824,14 @@ func parseReviewBlockingSeverity(value string) (string, error) {
 		return "", fmt.Errorf("blocking severity %q must be one of %s", parsed, strings.Join(reviewseverity.Values, ", "))
 	}
 	return severity, nil
+}
+
+// parseReviewRoundCap reads round_cap: a whole number of review rounds, where
+// 0 disables the cap.
+func parseReviewRoundCap(value string) (int, error) {
+	parsed, err := strconv.Atoi(strings.TrimSpace(value))
+	if err != nil || parsed < 0 {
+		return 0, fmt.Errorf("round cap %q must be a whole number of review rounds (0 disables the cap)", value)
+	}
+	return parsed, nil
 }

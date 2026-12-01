@@ -146,6 +146,12 @@ type Engine struct {
 	// policy, installed by the same wiring, so the two cannot be configured
 	// through different paths and disagree.
 	FindingsAdvisory func(repo string) bool
+	// ReviewRoundCap resolves the repository's review round cap (#2799): from
+	// this review round of a pull request on, a finding blocks only if it is P0
+	// or the delta since the previously reviewed head introduced it. Zero or nil
+	// disables the cap, so a direct Engine construction keeps every finding
+	// blocking.
+	ReviewRoundCap func(repo string) int
 	// PostMergeFollowUpIssue files one GitHub issue for a P2 finding from a
 	// post-merge review (#2265) and returns its URL. It is wired only in cli,
 	// keeping the engine free of the github client; when nil, the follow-up is

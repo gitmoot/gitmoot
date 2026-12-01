@@ -35,15 +35,25 @@ func (e Engine) reviewBlockingSeverity(repo string) string {
 // effectiveReviewDecision converts only a sub-threshold changes-requested
 // result into an engine-level approval. The stored AgentResult remains unchanged
 // so its summary and findings remain available to comment/rendering surfaces.
+// A verdict the review round cap stamped (#2799) is judged by the findings that
+// still block, not by its own severity.
 func effectiveReviewDecision(result *AgentResult, blockingSeverity string) string {
 	if result == nil {
 		return ""
 	}
 	decision := strings.TrimSpace(result.Decision)
-	if decision == "changes_requested" && !reviewseverity.Blocks(result.Severity, normalizedReviewBlockingSeverity(blockingSeverity)) {
+	if decision == "changes_requested" && !reviewseverity.VerdictBlocks(result.Severity, result.RoundCap != nil,
+		roundCapSeverity(result.RoundCap), normalizedReviewBlockingSeverity(blockingSeverity)) {
 		return "approved"
 	}
 	return decision
+}
+
+func roundCapSeverity(stamp *ReviewRoundCap) string {
+	if stamp == nil {
+		return ""
+	}
+	return stamp.Severity
 }
 
 // HistoricalFanOutDecision replaces the decision of a stored #1685 coordinator

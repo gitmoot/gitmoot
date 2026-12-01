@@ -57,7 +57,9 @@ small the fix is:
 
 A defect that gives wrong results on realistic input is `P1` even when the
 fix is one line. Reviewers receive this rubric in the result contract of
-every prompt.
+every prompt. In the first review of a pull request, report every `P0` and
+`P1` you can find in one pass: from the round cap on (see "The review round
+cap" below), a finding an earlier round missed no longer blocks.
 
 A repository's `[review] blocking_severity` (default `P3`) is the least severe
 `changes_requested` verdict that counts as blocking. With
@@ -160,6 +162,27 @@ the checks listed in `tests_run`, or, for a static-only review, a `file` plus
 
 After it, `gitmoot findings --repo acme/widget --pr 1` shows the finding
 `answered`, and `--at-head <fix-sha>` prints `no obligations`.
+
+### The review round cap
+
+From a pull request's `[review] round_cap` review round on (default `4`; `0`
+turns it off; a repository override under `[repos."owner/repo".review]` wins),
+an open finding blocks only if it is `P0`, continues an earlier finding
+(`continues_uid`), or was introduced by the change since the previously
+reviewed head. A round is a review at a new head, so several reviewers, split
+parts and re-runs at one head are one round.
+
+On a scoped follow-up review, mark each new open finding with
+`"in_delta": true` when the change since the prior head introduced it, or
+`"in_delta": false` when the defect already existed at the prior head. Only an
+explicit `false` can defer a finding; an omitted or unreadable value, or a
+review without a prior-head scope, keeps it blocking.
+
+A deferred finding stays in the stored verdict, is left out of the findings
+ledger, and is filed as a GitHub issue labelled `review-deferred` and
+`agent:<requesting role>`. The engine records the split on the stored result
+as `round_cap`; a result an agent submits with `round_cap` is refused. Session
+reviews (`gitmoot job close`) are never capped.
 
 ## changes_made, tests_run, needs
 

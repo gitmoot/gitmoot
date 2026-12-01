@@ -236,6 +236,10 @@ func (m Mailbox) CloseExternalJobWithUsage(ctx context.Context, jobID string, re
 		return db.Job{}, err
 	}
 	resultCopy := result
+	// The round cap (#2799) is engine-owned and applies to engine-run reviews
+	// only: a session review never reaches AdvanceJob, where deferred findings
+	// are filed as follow-up issues, so it keeps every finding blocking.
+	resultCopy.RoundCap = nil
 	payload.Result = &resultCopy
 	if job.Type == "review" {
 		payload.ReviewStatusGrade = evidence.SessionReviewGrade

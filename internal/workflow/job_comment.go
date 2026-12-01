@@ -3,6 +3,7 @@ package workflow
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"regexp"
 	"sort"
 	"strings"
@@ -70,7 +71,10 @@ func RenderJobResultComment(comment JobResultComment) string {
 			outcome := "`approved-with-notes`"
 			severity := strings.TrimSpace(comment.Result.Severity)
 			threshold := normalizedReviewBlockingSeverity(comment.ReviewBlockingSeverity)
-			if severity != "" {
+			if stamp := comment.Result.RoundCap; stamp != nil {
+				outcome += fmt.Sprintf(" (review round %d reached the round cap %d; %d finding(s) that are not P0 and not from the change since the previous review go to follow-up issues)",
+					stamp.Round, stamp.Cap, len(stamp.Deferred))
+			} else if severity != "" {
 				outcome += " (`" + markdownInline(severity) + "` is below repository blocking severity `" +
 					markdownInline(threshold) + "`; findings remain posted)"
 			}

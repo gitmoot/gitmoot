@@ -47,6 +47,10 @@ func applyReviewPolicy(engine *workflow.Engine, home string) {
 	engine.FindingsAdvisory = func(repo string) bool {
 		return cfg.For(repo).FindingsAreAdvisory()
 	}
+	// #2799: the review round cap, from the same cfg value.
+	engine.ReviewRoundCap = func(repo string) int {
+		return cfg.For(repo).RoundCap
+	}
 }
 
 // wireReviewPostMergeIssues installs the engine seam that files one issue per

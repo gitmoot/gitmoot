@@ -170,7 +170,7 @@ func TestFindingWithContentIsNotRefused(t *testing.T) {
 // identity, classification, and locators. Named explicitly so the classification
 // test below is a decision rather than a filter.
 var ledgerNonContentKeys = []string{
-	"id", "uid", "severity", "file", "continues_uid", "state", "disposition", "evidence_kind", "evidence_locator", "locator", "location", "withdraw_reason", "line", "relevance_keys", "lens",
+	"id", "uid", "severity", "file", "continues_uid", "state", "disposition", "evidence_kind", "evidence_locator", "locator", "location", "withdraw_reason", "line", "relevance_keys", "lens", "in_delta",
 }
 
 // THE REVERSE DRIFT, which the advertised-keys test alone does not catch.
@@ -280,7 +280,7 @@ var nonContentProbeValues = map[string]string{
 	"evidence_kind": `"EXECUTED"`, "evidence_locator": `"internal/x.go:1"`,
 	"locator": `"internal/x.go:1"`, "location": `"internal/x.go:1"`,
 	"withdraw_reason": `"no longer applies"`, "line": `42`,
-	"relevance_keys": `["k"]`, "lens": `"security"`, "severity": `"P3"`,
+	"relevance_keys": `["k"]`, "lens": `"security"`, "severity": `"P3"`, "in_delta": `false`,
 }
 
 // THE FIFTH DIRECTION (#2078 f5). Every previous guard ran advertised -> works.

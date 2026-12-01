@@ -460,6 +460,12 @@ type reviewVerdictPayload struct {
 		Findings []reviewVerdictFinding `json:"findings"`
 		TestsRun []string               `json:"tests_run"`
 		Evidence string                 `json:"evidence"`
+		// RoundCap is the engine's review round cap stamp (#2799). When present,
+		// its Severity - the highest still-blocking finding, empty for none -
+		// decides the fold instead of the verdict's own severity.
+		RoundCap *struct {
+			Severity string `json:"severity"`
+		} `json:"round_cap,omitempty"`
 	} `json:"result"`
 	// ReviewPurpose scopes a #2171 router verdict to the question it answers, so
 	// a code review cannot satisfy a security waiter at the same head.
@@ -736,9 +742,14 @@ func reviewVerdictFact(jobID, agent, state, payload string, blockingSeverity fun
 	if decoded.Repo == "" || decoded.PullRequest <= 0 || decoded.HeadSHA == "" || decision == "" {
 		return reviewVerdictObservation{}, false
 	}
-	if decision == "changes_requested" &&
-		!reviewseverity.Blocks(strings.ToUpper(strings.TrimSpace(decoded.Result.Severity)), blockingSeverity(decoded.Repo)) {
-		decision = "approved"
+	if decision == "changes_requested" {
+		capped, cappedSeverity := decoded.Result.RoundCap != nil, ""
+		if capped {
+			cappedSeverity = strings.ToUpper(strings.TrimSpace(decoded.Result.RoundCap.Severity))
+		}
+		if !reviewseverity.VerdictBlocks(strings.ToUpper(strings.TrimSpace(decoded.Result.Severity)), capped, cappedSeverity, blockingSeverity(decoded.Repo)) {
+			decision = "approved"
+		}
 	}
 	detail := fmt.Sprintf("review verdict %s from %s job %s at head %s; findings=%d executed_checks=%d evidence=%s; inspect with gitmoot run show %s",
 		decision, strings.TrimSpace(agent), strings.TrimSpace(jobID), decoded.HeadSHA,

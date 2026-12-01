@@ -100,6 +100,9 @@ type Mailbox struct {
 	// AdvanceJob. nil fails closed to block-all, under which the effective
 	// decision equals the raw one and no outcome event is owed.
 	reviewBlockingSeverity func(repo string) string
+	// reviewRoundCap resolves the repository review round cap (#2799) for the
+	// stamp applied before a review's terminal write. nil disables it.
+	reviewRoundCap func(repo string) int
 }
 
 // NewMailbox constructs a Mailbox over store. Optional seams are set on the
@@ -1254,6 +1257,7 @@ func (m Mailbox) run(ctx context.Context, jobID string, agent runtime.Agent, ada
 		}
 	}
 	payload.Result = &result
+	m.stampReviewRoundCap(ctx, job, &payload)
 	// Mandatory review checks run whatever the result_checks mode, because the
 	// mode is an audit dial and these are the review's own contract; a failure
 	// takes the block path. #2364: a no-execution review must run nothing. The

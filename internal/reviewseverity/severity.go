@@ -48,3 +48,19 @@ func Blocks(severity, threshold string) bool {
 	}
 	return severityRank <= thresholdRank
 }
+
+// VerdictBlocks reports whether a changes-requested verdict blocks under
+// threshold. capped is true when the review round cap (#2799) stamped the
+// verdict: its findings were split into those that still block and those
+// deferred to follow-up issues, and cappedSeverity is the highest severity among
+// the ones that still block, empty when none does. Without a cap the verdict's
+// own severity decides, exactly as Blocks does.
+func VerdictBlocks(severity string, capped bool, cappedSeverity, threshold string) bool {
+	if !capped {
+		return Blocks(severity, threshold)
+	}
+	if cappedSeverity == "" {
+		return false
+	}
+	return Blocks(cappedSeverity, threshold)
+}

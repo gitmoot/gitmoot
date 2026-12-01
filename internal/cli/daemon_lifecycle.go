@@ -376,6 +376,9 @@ func runDaemonRun(args []string, stdout, stderr io.Writer) int {
 			ResultCheckMode: resultChecksMode(*home),
 		}
 		applyReviewPolicy(&engine, *home)
+		// The review round cap (#2799) defers findings into follow-up issues
+		// through this hook, so a cap without it would defer without filing.
+		wireReviewPostMergeIssues(&engine, gh)
 		fmt.Fprintf(stdout, "watching %s every %s\n", repo.FullName(), poll.String())
 		supervisor := newSingleRepoSupervisorDaemon(repo, store, gh, engine, *home, resolvedHome, checkout, stdout, *poll, *watchIssues)
 		return runSingleRepoSupervisor(ctx, *home, supervisor, store, live, session, stdout)

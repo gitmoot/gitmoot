@@ -328,10 +328,15 @@ max_consecutive_missed_wakes = 0
 # Repository overrides under [repos."owner/repo".review] win. Enabled fanout
 # selects the runtime family of the first configured reviewer whose family resolves,
 # then dispatches only reviewers in that family. high_risk_paths and the risk
-# labels classify a review for remote routing and stay global.
+# labels classify a review for remote routing and stay global. round_cap is the
+# review round of a pull request (a review at a new head) from which a finding
+# blocks only if it is P0, continues an earlier finding, or was introduced by the
+# change since the previously reviewed head; other findings are filed as
+# review-deferred follow-up issues. Default 4; 0 disables it.
 # [review]
 # native_fanout_enabled = false
 # blocking_severity = "P3"
+# round_cap = 4
 # remote_require_ci_green = false
 # high_risk_paths = ["**/auth/**", "cmd/**"]
 # risk_label_high = "risk:high"

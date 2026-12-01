@@ -150,24 +150,7 @@ func classifyPostMergeFindings(jobID string, findings []json.RawMessage) (urgent
 		if !ok || rank > 2 {
 			continue
 		}
-		detail := firstNonEmptyLedgerText(strings.TrimSpace(wire.Detail), strings.TrimSpace(wire.Body),
-			strings.TrimSpace(wire.Evidence), strings.TrimSpace(wire.Details), strings.TrimSpace(wire.Finding),
-			strings.TrimSpace(wire.Message), strings.TrimSpace(wire.Description))
-		title := firstNonEmptyLedgerText(strings.TrimSpace(wire.Title), strings.TrimSpace(wire.Summary))
-		if title == "" {
-			title = detail
-			if len(title) > 120 {
-				title = title[:120]
-			}
-		}
-		location := strings.TrimSpace(wire.File)
-		if location != "" && wire.Line > 0 {
-			location = location + ":" + strconv.Itoa(wire.Line)
-		}
-		if location == "" {
-			location = firstNonEmptyLedgerText(strings.TrimSpace(wire.Location), wire.locator(), "not stated")
-		}
-		finding := postMergeFinding{uid: fmt.Sprintf("%s/%d", jobID, index), severity: severity, title: title, detail: detail, location: location}
+		finding := followUpFindingFrom(jobID, index, wire)
 		if rank <= 1 {
 			urgent = append(urgent, finding)
 		} else {
@@ -175,4 +158,33 @@ func classifyPostMergeFindings(jobID string, findings []json.RawMessage) (urgent
 		}
 	}
 	return urgent, followups
+}
+
+// followUpFindingFrom renders one decoded finding for a follow-up issue or
+// note: the post-merge P2 issues and the round cap's deferred findings (#2799).
+func followUpFindingFrom(jobID string, index int, wire reviewFindingWire) postMergeFinding {
+	detail := firstNonEmptyLedgerText(strings.TrimSpace(wire.Detail), strings.TrimSpace(wire.Body),
+		strings.TrimSpace(wire.Evidence), strings.TrimSpace(wire.Details), strings.TrimSpace(wire.Finding),
+		strings.TrimSpace(wire.Message), strings.TrimSpace(wire.Description))
+	title := firstNonEmptyLedgerText(strings.TrimSpace(wire.Title), strings.TrimSpace(wire.Summary))
+	if title == "" {
+		title = detail
+		if len(title) > 120 {
+			title = title[:120]
+		}
+	}
+	location := strings.TrimSpace(wire.File)
+	if location != "" && wire.Line > 0 {
+		location = location + ":" + strconv.Itoa(wire.Line)
+	}
+	if location == "" {
+		location = firstNonEmptyLedgerText(strings.TrimSpace(wire.Location), wire.locator(), "not stated")
+	}
+	return postMergeFinding{
+		uid:      fmt.Sprintf("%s/%d", jobID, index),
+		severity: strings.ToUpper(strings.TrimSpace(wire.Severity)),
+		title:    title,
+		detail:   detail,
+		location: location,
+	}
 }
