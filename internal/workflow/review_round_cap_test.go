@@ -200,10 +200,10 @@ func TestRoundCapFilesEachDeferredFindingBeforeTheVerdictSettles(t *testing.T) {
 		t.Fatalf("issue calls = %+v, want one for the one deferred finding", filer.calls)
 	}
 	call := filer.calls[0]
-	if call.Repo != roundCapRepo || call.UID != "capped-review@0/0" || call.NotBefore.IsZero() ||
+	if call.Repo != roundCapRepo || call.UID != "capped-review@0/0" ||
 		!strings.HasPrefix(call.Title, "[review-deferred] P1: old defect found late") ||
 		strings.Join(call.Labels, ",") != "review-deferred,agent:gitmoot" ||
-		!strings.HasSuffix(call.Body, "\nfinding-uid: capped-review@0/0\n") || !strings.Contains(call.Body, "a.go:3") {
+		strings.Contains(call.Body, "finding-uid:") || !strings.Contains(call.Body, "a.go:3") {
 		t.Fatalf("issue call = %+v", call)
 	}
 	stamp := payload.Result.RoundCap

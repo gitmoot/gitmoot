@@ -687,32 +687,6 @@ func (c *GhClient) ListOpenIssuesWithLabels(ctx context.Context, repo Repository
 	return c.listIssues(ctx, repo, "open", labels)
 }
 
-// ListClosedIssuesUpdatedSince returns closed non-PR issues in repo updated at
-// or after since (every closed issue when since is zero), every page. Closing
-// an issue updates it, so this reaches any issue closed since then whatever its
-// labels, and unlike search it reads the issues endpoint directly, with no
-// indexing lag and no separate rate limit.
-func (c *GhClient) ListClosedIssuesUpdatedSince(ctx context.Context, repo Repository, since time.Time) ([]Issue, error) {
-	if strings.TrimSpace(repo.FullName()) == "" {
-		return nil, fmt.Errorf("repository owner/name is required")
-	}
-	args := []string{"-X", "GET", endpoint(repo, "issues"), "-f", "state=closed", "-f", "per_page=100"}
-	if !since.IsZero() {
-		args = append(args, "-f", "since="+since.UTC().Format(time.RFC3339))
-	}
-	issues, err := apiPaginatedJSON[Issue](ctx, c, args...)
-	if err != nil {
-		return nil, err
-	}
-	filtered := make([]Issue, 0, len(issues))
-	for _, issue := range issues {
-		if !issue.IsPullRequest {
-			filtered = append(filtered, issue)
-		}
-	}
-	return filtered, nil
-}
-
 func (c *GhClient) listIssues(ctx context.Context, repo Repository, state string, labels []string) ([]Issue, error) {
 	if state == "" {
 		state = "open"

@@ -134,11 +134,11 @@ func (m Mailbox) stampReviewRoundCap(ctx context.Context, job db.Job, payload *J
 		if len(title) > postMergeIssueTitleMax {
 			title = strings.ToValidUTF8(title[:postMergeIssueTitleMax], "")
 		}
-		body := fmt.Sprintf("Review round %d of pull request #%d in %s reached the round cap (%d), so this %s finding did not block the merge: it is not P0, does not continue an earlier finding, and the reviewer marked it as already present before the change since the previously reviewed head.\n\n- Pull request: #%d\n- Reviewed head: `%s`\n- Review job: `%s`\n- Severity: %s\n- Location: %s\n\n%s\n\nfinding-uid: %s\n",
+		body := fmt.Sprintf("Review round %d of pull request #%d in %s reached the round cap (%d), so this %s finding did not block the merge: it is not P0, does not continue an earlier finding, and the reviewer marked it as already present before the change since the previously reviewed head.\n\n- Pull request: #%d\n- Reviewed head: `%s`\n- Review job: `%s`\n- Severity: %s\n- Location: %s\n\n%s\n",
 			round, payload.PullRequest, payload.Repo, limit, finding.severity,
-			payload.PullRequest, payload.HeadSHA, job.ID, finding.severity, finding.location, finding.detail, finding.uid)
+			payload.PullRequest, payload.HeadSHA, job.ID, finding.severity, finding.location, finding.detail)
 		url, err := m.reviewFollowUpIssue(ctx, FollowUpIssue{Repo: payload.Repo, UID: finding.uid,
-			NotBefore: followUpNotBefore(job), Title: title, Body: body, Labels: labels})
+			Title: title, Body: body, Labels: labels})
 		if err != nil {
 			split.keepBlocking(candidate.severity, candidate.rank)
 			unfiled.keepBlocking(candidate.severity, candidate.rank)

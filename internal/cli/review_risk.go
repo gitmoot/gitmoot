@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"sort"
 	"strings"
-	"time"
 
 	"github.com/gitmoot/gitmoot/internal/config"
 	gitutil "github.com/gitmoot/gitmoot/internal/git"
@@ -61,14 +60,18 @@ func applyReviewPolicy(engine *workflow.Engine, home string) {
 
 // wireReviewPostMergeIssues installs the engine seam that files one issue per
 // review follow-up: a P2 from a post-merge review (#2265) or a finding the
-// review round cap deferred (#2799). The body ends with a "finding-uid: <uid>"
-// line. A repeated call for the same uid returns the issue already filed: one
-// whose LAST non-empty body line is that marker, among the repo's open issues
-// and its issues closed since the finding's job was created. Only the last
-// line counts, so finding prose quoting a marker cannot match. Both reads use
-// the issues endpoint, the one CreateIssue itself depends on, so a lookup works
-// whenever filing could; the search API was rejected for lagging behind a
-// just-filed issue and for its separate rate limit.
+// review round cap deferred (#2799). The filer ends each body with the
+// canonical "finding-uid: <uid>" line, and a repeated call for the same uid
+// returns the issue already filed: one, open or closed, whose LAST non-empty
+// body line is that marker. Only the last line counts, so finding prose
+// quoting a marker cannot match.
+//
+// The lookup reads every issue in the repository from the issues endpoint.
+// Search was rejected for lagging behind a just-filed issue and for its
+// separate rate limit, a label filter because CreateIssue applies labels only
+// best effort, and a time bound because the only clock available to anchor it
+// is this host's, not GitHub's. Filings are rare enough that a full paginated
+// listing per filing is cheap.
 func wireReviewPostMergeIssues(engine *workflow.Engine, gh github.Client) {
 	if engine == nil || gh == nil {
 		return
@@ -78,16 +81,22 @@ func wireReviewPostMergeIssues(engine *workflow.Engine, gh github.Client) {
 		if err != nil {
 			return "", err
 		}
-		if uid := strings.TrimSpace(request.UID); uid != "" {
-			url, found, err := findFollowUpIssue(ctx, gh, r, uid, request.NotBefore)
-			if err != nil {
-				return "", err
-			}
-			if found {
-				return url, nil
+		uid := strings.TrimSpace(request.UID)
+		if uid == "" {
+			return "", fmt.Errorf("follow-up issue %q has no finding uid", request.Title)
+		}
+		marker := followUpIssueMarker(uid)
+		existing, err := gh.ListIssues(ctx, r, "all")
+		if err != nil {
+			return "", err
+		}
+		for _, issue := range existing {
+			if lastNonEmptyLine(issue.Body) == marker {
+				return issue.URL, nil
 			}
 		}
-		issue, err := gh.CreateIssue(ctx, github.CreateIssueInput{Repo: r, Title: request.Title, Body: request.Body, Labels: request.Labels})
+		body := strings.TrimRight(request.Body, "\n") + "\n\n" + marker + "\n"
+		issue, err := gh.CreateIssue(ctx, github.CreateIssueInput{Repo: r, Title: request.Title, Body: body, Labels: request.Labels})
 		if err != nil {
 			return "", err
 		}
@@ -95,53 +104,8 @@ func wireReviewPostMergeIssues(engine *workflow.Engine, gh github.Client) {
 	}
 }
 
-// followUpClosedIssueLister is the capability the closed-issue half of the
-// lookup needs; *github.GhClient has it.
-type followUpClosedIssueLister interface {
-	ListClosedIssuesUpdatedSince(context.Context, github.Repository, time.Time) ([]github.Issue, error)
-}
-
-// followUpClockSkew widens the closed-issue lower bound for the difference
-// between this host's clock, which stamped the job, and GitHub's, which stamps
-// updated_at.
-const followUpClockSkew = time.Hour
-
-// findFollowUpIssue looks for the issue already filed for uid. An issue filed
-// for it was created after notBefore, and closing it updated it, so the closed
-// listing starts there; a zero notBefore reads every closed issue. A client
-// that cannot list closed issues is an error rather than a silent miss, so the
-// caller files nothing it cannot deduplicate.
-func findFollowUpIssue(ctx context.Context, gh github.Client, repo github.Repository, uid string, notBefore time.Time) (string, bool, error) {
-	marker := "finding-uid: " + uid
-	matches := func(issues []github.Issue) (string, bool) {
-		for _, issue := range issues {
-			if lastNonEmptyLine(issue.Body) == marker {
-				return issue.URL, true
-			}
-		}
-		return "", false
-	}
-	open, err := gh.ListIssues(ctx, repo, "open")
-	if err != nil {
-		return "", false, err
-	}
-	if url, ok := matches(open); ok {
-		return url, true, nil
-	}
-	closed, ok := gh.(followUpClosedIssueLister)
-	if !ok {
-		return "", false, fmt.Errorf("github client %T cannot list closed issues to deduplicate follow-up %s", gh, uid)
-	}
-	since := time.Time{}
-	if !notBefore.IsZero() {
-		since = notBefore.Add(-followUpClockSkew)
-	}
-	recent, err := closed.ListClosedIssuesUpdatedSince(ctx, repo, since)
-	if err != nil {
-		return "", false, err
-	}
-	url, found := matches(recent)
-	return url, found, nil
+func followUpIssueMarker(uid string) string {
+	return "finding-uid: " + uid
 }
 
 func lastNonEmptyLine(text string) string {

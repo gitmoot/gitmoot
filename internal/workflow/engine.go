@@ -154,10 +154,11 @@ type Engine struct {
 	ReviewRoundCap func(repo string) int
 	// PostMergeFollowUpIssue files one GitHub issue for a review follow-up - a
 	// P2 from a post-merge review (#2265), or a finding the review round cap
-	// deferred (#2799) - and returns its URL. A repeated call for the same UID
-	// returns the issue already filed. It is wired only in cli, keeping the
-	// engine free of the github client; when nil, post-merge follow-ups are
-	// recorded as job events and the round cap defers nothing.
+	// deferred (#2799) - and returns its URL. The filer appends the UID marker
+	// to the body, and a repeated call for the same UID returns the issue
+	// already filed. It is wired only in cli, keeping the engine free of the
+	// github client; when nil, post-merge follow-ups are recorded as job events
+	// and the round cap defers nothing.
 	PostMergeFollowUpIssue func(ctx context.Context, issue FollowUpIssue) (url string, err error)
 	// The DesignNotes* hooks are the GitHub seams of the weekly design-notes
 	// sweep (#2558, SweepDesignNotes). Like PostMergeFollowUpIssue they are
@@ -522,24 +523,10 @@ func contains(values []string, target string) bool {
 // Engine.PostMergeFollowUpIssue.
 type FollowUpIssue struct {
 	Repo string
-	// UID is the finding's stable identity. Body ends with a
-	// "finding-uid: <UID>" line, which is how a repeated call finds the issue
-	// already filed.
-	UID string
-	// NotBefore is no later than any earlier filing for UID could have been
-	// made: the creation time of the job whose finding it is. Zero means
-	// unknown, and the lookup then reads every closed issue.
-	NotBefore time.Time
-	Title     string
-	Body      string
-	Labels    []string
-}
-
-// followUpNotBefore is the NotBefore of a job's follow-ups.
-func followUpNotBefore(job db.Job) time.Time {
-	created, ok := parseStoredJobTime(job.CreatedAt)
-	if !ok {
-		return time.Time{}
-	}
-	return created
+	// UID is the finding's stable identity, which deduplicates a repeated
+	// filing.
+	UID    string
+	Title  string
+	Body   string
+	Labels []string
 }

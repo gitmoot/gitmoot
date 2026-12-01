@@ -38,8 +38,10 @@ func TestPostMergeReviewFilesFollowUpsWithoutReviewLifecycle(t *testing.T) {
 				t.Fatal("merge gate evaluated for a post-merge review")
 			}}
 			var calls []postMergeIssueCall
+			var uids []string
 			engine.PostMergeFollowUpIssue = func(_ context.Context, issue FollowUpIssue) (string, error) {
 				calls = append(calls, postMergeIssueCall{issue.Repo, issue.Title, issue.Body, issue.Labels})
+				uids = append(uids, issue.UID)
 				return "https://github.com/jerryfane/joltra/issues/900", nil
 			}
 			insertCompletedJob(t, store, db.Job{ID: "post-merge-review", Agent: "audit", Type: "review"}, JobPayload{
@@ -65,7 +67,7 @@ func TestPostMergeReviewFilesFollowUpsWithoutReviewLifecycle(t *testing.T) {
 			call := calls[0]
 			if call.repo != "jerryfane/joltra" || !strings.HasPrefix(call.title, "[review-p2] Playhead desyncs") ||
 				strings.Join(call.labels, ",") != "review-p2,agent:deimos" ||
-				!strings.Contains(call.body, "finding-uid: post-merge-review/1") || !strings.Contains(call.body, "src/player.ts:40") {
+				uids[0] != "post-merge-review/1" || !strings.Contains(call.body, "src/player.ts:40") {
 				t.Fatalf("issue call = %+v", call)
 			}
 

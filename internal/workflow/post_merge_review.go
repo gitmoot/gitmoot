@@ -98,10 +98,10 @@ func (e Engine) handlePostMergeReview(ctx context.Context, job db.Job, payload J
 		if len(title) > postMergeIssueTitleMax {
 			title = strings.ToValidUTF8(title[:postMergeIssueTitleMax], "")
 		}
-		body := fmt.Sprintf("Post-merge review found a P2 finding in %s.\n\n- Pull request: #%d\n- Merged head: `%s`\n- Review job: `%s`\n- Severity: %s\n- Location: %s\n\n%s\n\nFix within a few days.\n\nfinding-uid: %s\n",
-			payload.Repo, payload.PullRequest, payload.HeadSHA, job.ID, finding.severity, finding.location, finding.detail, finding.uid)
+		body := fmt.Sprintf("Post-merge review found a P2 finding in %s.\n\n- Pull request: #%d\n- Merged head: `%s`\n- Review job: `%s`\n- Severity: %s\n- Location: %s\n\n%s\n\nFix within a few days.\n",
+			payload.Repo, payload.PullRequest, payload.HeadSHA, job.ID, finding.severity, finding.location, finding.detail)
 		url, err := e.PostMergeFollowUpIssue(ctx, FollowUpIssue{Repo: payload.Repo, UID: finding.uid,
-			NotBefore: followUpNotBefore(job), Title: title, Body: body, Labels: issueLabels})
+			Title: title, Body: body, Labels: issueLabels})
 		if err != nil {
 			e.addPostMergeEvent(ctx, job.ID, postMergeFollowupErrorEvent, "P2 issue "+finding.uid+": "+err.Error())
 			continue
