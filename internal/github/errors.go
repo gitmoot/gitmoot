@@ -37,6 +37,18 @@ func AsTransient(err error) bool {
 	return errors.As(err, &t)
 }
 
+// IsIssuesDisabled reports whether err is GitHub refusing an issue request
+// because the repository has Issues turned off: gh prints "Issues has been
+// disabled in this repository. (HTTP 410)". It is deterministic, so retrying
+// cannot succeed until a repository admin turns Issues back on.
+func IsIssuesDisabled(err error) bool {
+	if err == nil {
+		return false
+	}
+	l := strings.ToLower(err.Error())
+	return strings.Contains(l, "issues has been disabled") && strings.Contains(l, "http 410")
+}
+
 // IsTransientMessage reports whether a gh-CLI failure message carries a
 // network/GitHub-outage signature. It is the single grounded source of the
 // network signatures #532 uses: the classifier reuses it to recognize an outage
