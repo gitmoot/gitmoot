@@ -45,6 +45,20 @@ non-blocking findings, and omitted on an approval with no findings. A
 `severity` key inside a finding is for display; it does not replace the
 result's own `severity` field.
 
+Grade the result and every finding by impact, not by how sure you are or how
+small the fix is:
+
+| Severity | Meaning |
+|---|---|
+| `P0` | Critical: an exploitable security hole, irreversible data loss, or an outage of the main path. |
+| `P1` | Must fix before merge: wrong output or wrong persisted/published data for realistic inputs, data loss or corruption, a regression from base behavior, or security or money exposure. |
+| `P2` | Real but edge-case, hardening, cosmetic, or a missing test. |
+| `P3` | Nit. |
+
+A defect that gives wrong results on realistic input is `P1` even when the
+fix is one line. Reviewers receive this rubric in the result contract of
+every prompt.
+
 A repository's `[review] blocking_severity` (default `P3`) is the least severe
 `changes_requested` verdict that counts as blocking. With
 `blocking_severity = "P1"`, a `P2` or `P3` `changes_requested` resolves as
