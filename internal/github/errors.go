@@ -2,6 +2,7 @@ package github
 
 import (
 	"errors"
+	"regexp"
 	"strings"
 
 	"github.com/gitmoot/gitmoot/internal/subprocess"
@@ -39,15 +40,15 @@ func AsTransient(err error) bool {
 
 // IsIssuesDisabled reports whether err is GitHub refusing an issue request
 // because the repository has Issues turned off: gh prints "Issues has been
-// disabled in this repository. (HTTP 410)". It is deterministic, so retrying
-// cannot succeed until a repository admin turns Issues back on.
+// disabled in this repository. (HTTP 410)". The message and its status must
+// come from one line, so an unrelated 410 elsewhere in the error cannot turn
+// another refusal into this one. It is deterministic, so retrying cannot
+// succeed until a repository admin turns Issues back on.
 func IsIssuesDisabled(err error) bool {
-	if err == nil {
-		return false
-	}
-	l := strings.ToLower(err.Error())
-	return strings.Contains(l, "issues has been disabled") && strings.Contains(l, "http 410")
+	return err != nil && issuesDisabledSignature.MatchString(err.Error())
 }
+
+var issuesDisabledSignature = regexp.MustCompile(`(?i)issues has been disabled in this repository\.? \(http 410\)`)
 
 // IsTransientMessage reports whether a gh-CLI failure message carries a
 // network/GitHub-outage signature. It is the single grounded source of the
