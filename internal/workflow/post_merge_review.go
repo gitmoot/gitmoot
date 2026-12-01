@@ -23,12 +23,16 @@ const (
 // PostMergeReviewP2IssueLabels returns the canonical GitHub issue labels used
 // when filing and querying post-merge P2 follow-up issues for an org role.
 func PostMergeReviewP2IssueLabels(role string) []string {
-	role = strings.TrimSpace(role)
-	agentLabel := postMergeUnassignedAgentLabel
-	if role != "" {
-		agentLabel = "agent:" + role
+	return []string{postMergeIssueLabel, AgentIssueLabel(role)}
+}
+
+// AgentIssueLabel is the agent:<role> label a review follow-up issue is
+// addressed with, or agent:unassigned when no role is known.
+func AgentIssueLabel(role string) string {
+	if role = strings.TrimSpace(role); role != "" {
+		return "agent:" + role
 	}
-	return []string{postMergeIssueLabel, agentLabel}
+	return postMergeUnassignedAgentLabel
 }
 
 type postMergeFinding struct {
@@ -94,9 +98,10 @@ func (e Engine) handlePostMergeReview(ctx context.Context, job db.Job, payload J
 		if len(title) > postMergeIssueTitleMax {
 			title = strings.ToValidUTF8(title[:postMergeIssueTitleMax], "")
 		}
-		body := fmt.Sprintf("Post-merge review found a P2 finding in %s.\n\n- Pull request: #%d\n- Merged head: `%s`\n- Review job: `%s`\n- Severity: %s\n- Location: %s\n\n%s\n\nFix within a few days.\n\nfinding-uid: %s\n",
-			payload.Repo, payload.PullRequest, payload.HeadSHA, job.ID, finding.severity, finding.location, finding.detail, finding.uid)
-		url, err := e.PostMergeFollowUpIssue(ctx, payload.Repo, title, body, issueLabels)
+		body := fmt.Sprintf("Post-merge review found a P2 finding in %s.\n\n- Pull request: #%d\n- Merged head: `%s`\n- Review job: `%s`\n- Severity: %s\n- Location: %s\n\n%s\n\nFix within a few days.\n",
+			payload.Repo, payload.PullRequest, payload.HeadSHA, job.ID, finding.severity, finding.location, finding.detail)
+		url, err := e.PostMergeFollowUpIssue(ctx, FollowUpIssue{Repo: payload.Repo, UID: finding.uid,
+			Title: title, Body: body, Labels: issueLabels})
 		if err != nil {
 			e.addPostMergeEvent(ctx, job.ID, postMergeFollowupErrorEvent, "P2 issue "+finding.uid+": "+err.Error())
 			continue
@@ -150,24 +155,7 @@ func classifyPostMergeFindings(jobID string, findings []json.RawMessage) (urgent
 		if !ok || rank > 2 {
 			continue
 		}
-		detail := firstNonEmptyLedgerText(strings.TrimSpace(wire.Detail), strings.TrimSpace(wire.Body),
-			strings.TrimSpace(wire.Evidence), strings.TrimSpace(wire.Details), strings.TrimSpace(wire.Finding),
-			strings.TrimSpace(wire.Message), strings.TrimSpace(wire.Description))
-		title := firstNonEmptyLedgerText(strings.TrimSpace(wire.Title), strings.TrimSpace(wire.Summary))
-		if title == "" {
-			title = detail
-			if len(title) > 120 {
-				title = title[:120]
-			}
-		}
-		location := strings.TrimSpace(wire.File)
-		if location != "" && wire.Line > 0 {
-			location = location + ":" + strconv.Itoa(wire.Line)
-		}
-		if location == "" {
-			location = firstNonEmptyLedgerText(strings.TrimSpace(wire.Location), wire.locator(), "not stated")
-		}
-		finding := postMergeFinding{uid: fmt.Sprintf("%s/%d", jobID, index), severity: severity, title: title, detail: detail, location: location}
+		finding := followUpFindingFrom(jobID, index, wire)
 		if rank <= 1 {
 			urgent = append(urgent, finding)
 		} else {
@@ -175,4 +163,33 @@ func classifyPostMergeFindings(jobID string, findings []json.RawMessage) (urgent
 		}
 	}
 	return urgent, followups
+}
+
+// followUpFindingFrom renders one decoded finding for a follow-up issue or
+// note: the post-merge P2 issues and the round cap's deferred findings (#2799).
+func followUpFindingFrom(jobID string, index int, wire reviewFindingWire) postMergeFinding {
+	detail := firstNonEmptyLedgerText(strings.TrimSpace(wire.Detail), strings.TrimSpace(wire.Body),
+		strings.TrimSpace(wire.Evidence), strings.TrimSpace(wire.Details), strings.TrimSpace(wire.Finding),
+		strings.TrimSpace(wire.Message), strings.TrimSpace(wire.Description))
+	title := firstNonEmptyLedgerText(strings.TrimSpace(wire.Title), strings.TrimSpace(wire.Summary))
+	if title == "" {
+		title = detail
+		if len(title) > 120 {
+			title = title[:120]
+		}
+	}
+	location := strings.TrimSpace(wire.File)
+	if location != "" && wire.Line > 0 {
+		location = location + ":" + strconv.Itoa(wire.Line)
+	}
+	if location == "" {
+		location = firstNonEmptyLedgerText(strings.TrimSpace(wire.Location), wire.locator(), "not stated")
+	}
+	return postMergeFinding{
+		uid:      fmt.Sprintf("%s/%d", jobID, index),
+		severity: strings.ToUpper(strings.TrimSpace(wire.Severity)),
+		title:    title,
+		detail:   detail,
+		location: location,
+	}
 }

@@ -100,6 +100,11 @@ type Mailbox struct {
 	// AdvanceJob. nil fails closed to block-all, under which the effective
 	// decision equals the raw one and no outcome event is owed.
 	reviewBlockingSeverity func(repo string) string
+	// reviewRoundCap resolves the repository review round cap (#2799) for the
+	// stamp applied before a review's terminal write, and reviewFollowUpIssue
+	// files a deferred finding's issue. Either nil disables the cap.
+	reviewRoundCap      func(repo string) int
+	reviewFollowUpIssue func(ctx context.Context, issue FollowUpIssue) (string, error)
 }
 
 // NewMailbox constructs a Mailbox over store. Optional seams are set on the
@@ -1315,6 +1320,10 @@ func (m Mailbox) run(ctx context.Context, jobID string, agent runtime.Agent, ada
 			}
 		}
 	}
+	// #2799: last, after every check that can fail the job, because the round
+	// cap files its follow-up issues as part of stamping and a failed job must
+	// not have filed any.
+	m.stampReviewRoundCap(ctx, job, &payload)
 	state := stateForDecision(result.Decision)
 	message := fmt.Sprintf("job %s", state)
 	if err := m.finishWithPayload(ctx, job.ID, state, message, payload); err != nil {

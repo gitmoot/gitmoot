@@ -146,11 +146,20 @@ type Engine struct {
 	// policy, installed by the same wiring, so the two cannot be configured
 	// through different paths and disagree.
 	FindingsAdvisory func(repo string) bool
-	// PostMergeFollowUpIssue files one GitHub issue for a P2 finding from a
-	// post-merge review (#2265) and returns its URL. It is wired only in cli,
-	// keeping the engine free of the github client; when nil, the follow-up is
-	// recorded as a job event instead.
-	PostMergeFollowUpIssue func(ctx context.Context, repo, title, body string, labels []string) (url string, err error)
+	// ReviewRoundCap resolves the repository's review round cap (#2799): from
+	// this review round of a pull request on, a finding blocks only if it is P0
+	// or the delta since the previously reviewed head introduced it. Zero or nil
+	// disables the cap, so a direct Engine construction keeps every finding
+	// blocking.
+	ReviewRoundCap func(repo string) int
+	// PostMergeFollowUpIssue files one GitHub issue for a review follow-up - a
+	// P2 from a post-merge review (#2265), or a finding the review round cap
+	// deferred (#2799) - and returns its URL. The filer appends the UID marker
+	// to the body, and a repeated call for the same UID returns the issue
+	// already filed. It is wired only in cli, keeping the engine free of the
+	// github client; when nil, post-merge follow-ups are recorded as job events
+	// and the round cap defers nothing.
+	PostMergeFollowUpIssue func(ctx context.Context, issue FollowUpIssue) (url string, err error)
 	// The DesignNotes* hooks are the GitHub seams of the weekly design-notes
 	// sweep (#2558, SweepDesignNotes). Like PostMergeFollowUpIssue they are
 	// wired only in cli. DesignNotesPullRequest reports whether a pull request
@@ -508,4 +517,16 @@ func contains(values []string, target string) bool {
 		}
 	}
 	return false
+}
+
+// FollowUpIssue is one review follow-up to file through
+// Engine.PostMergeFollowUpIssue.
+type FollowUpIssue struct {
+	Repo string
+	// UID is the finding's stable identity, which deduplicates a repeated
+	// filing.
+	UID    string
+	Title  string
+	Body   string
+	Labels []string
 }

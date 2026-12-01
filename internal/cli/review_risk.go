@@ -18,7 +18,10 @@ import (
 // a `home` that may be either an already-resolved <home>/.gitmoot root or a raw
 // --home. Invalid blocking_severity fields retain unrelated valid settings
 // because the parser replaces them with fail-closed P3. Any other parse or read
-// error rejects the policy and restores P3 with native fanout and risk tiers off.
+// error rejects the policy and restores P3 with native fanout and risk tiers
+// off, and with the review round cap off: the cap relaxes blocking, so a policy
+// that cannot be read must not enable it (#2799). An absent config file keeps
+// the default cap.
 func loadReviewConfig(home string) config.ReviewConfig {
 	cfg := resolveConfigFile(home)
 	if cfg == "" {
@@ -26,7 +29,9 @@ func loadReviewConfig(home string) config.ReviewConfig {
 	}
 	policy, err := config.LoadReviewConfig(config.Paths{ConfigFile: cfg})
 	if err != nil && !config.ReviewConfigErrorsOnlyBlockingSeverity(err) {
-		return config.ReviewConfig{Global: config.DefaultReviewPolicy()}
+		failClosed := config.DefaultReviewPolicy()
+		failClosed.RoundCap = 0
+		return config.ReviewConfig{Global: failClosed}
 	}
 	return policy
 }
@@ -47,42 +52,70 @@ func applyReviewPolicy(engine *workflow.Engine, home string) {
 	engine.FindingsAdvisory = func(repo string) bool {
 		return cfg.For(repo).FindingsAreAdvisory()
 	}
+	// #2799: the review round cap, from the same cfg value.
+	engine.ReviewRoundCap = func(repo string) int {
+		return cfg.For(repo).RoundCap
+	}
 }
 
 // wireReviewPostMergeIssues installs the engine seam that files one issue per
-// P2 finding from a post-merge review (#2265). A body carries its
-// "finding-uid: <job>/<index>" line; a retried advance finds that line among
-// the repo's open issues and returns the issue it already filed. The listing is
-// used rather than search because search indexing lags a just-filed issue.
+// review follow-up: a P2 from a post-merge review (#2265) or a finding the
+// review round cap deferred (#2799). The filer ends each body with the
+// canonical "finding-uid: <uid>" line, and a repeated call for the same uid
+// returns the issue already filed: one, open or closed, whose LAST non-empty
+// body line is that marker. Only the last line counts, so finding prose
+// quoting a marker cannot match.
+//
+// The lookup reads every issue in the repository from the issues endpoint.
+// Search was rejected for lagging behind a just-filed issue and for its
+// separate rate limit, a label filter because CreateIssue applies labels only
+// best effort, and a time bound because the only clock available to anchor it
+// is this host's, not GitHub's. Filings are rare enough that a full paginated
+// listing per filing is cheap.
 func wireReviewPostMergeIssues(engine *workflow.Engine, gh github.Client) {
 	if engine == nil || gh == nil {
 		return
 	}
-	engine.PostMergeFollowUpIssue = func(ctx context.Context, repo, title, body string, labels []string) (string, error) {
-		r, err := github.ParseRepository(repo)
+	engine.PostMergeFollowUpIssue = func(ctx context.Context, request workflow.FollowUpIssue) (string, error) {
+		r, err := github.ParseRepository(request.Repo)
 		if err != nil {
 			return "", err
 		}
-		if _, uid, ok := strings.Cut(body, "finding-uid: "); ok {
-			line := "finding-uid: " + strings.TrimSpace(uid)
-			existing, err := gh.ListIssues(ctx, r, "open")
-			if err != nil {
-				return "", err
-			}
-			for _, issue := range existing {
-				for _, candidate := range strings.Split(issue.Body, "\n") {
-					if strings.TrimSpace(candidate) == line {
-						return issue.URL, nil
-					}
-				}
+		uid := strings.TrimSpace(request.UID)
+		if uid == "" {
+			return "", fmt.Errorf("follow-up issue %q has no finding uid", request.Title)
+		}
+		marker := followUpIssueMarker(uid)
+		existing, err := gh.ListIssues(ctx, r, "all")
+		if err != nil {
+			return "", err
+		}
+		for _, issue := range existing {
+			if lastNonEmptyLine(issue.Body) == marker {
+				return issue.URL, nil
 			}
 		}
-		issue, err := gh.CreateIssue(ctx, github.CreateIssueInput{Repo: r, Title: title, Body: body, Labels: labels})
+		body := strings.TrimRight(request.Body, "\n") + "\n\n" + marker + "\n"
+		issue, err := gh.CreateIssue(ctx, github.CreateIssueInput{Repo: r, Title: request.Title, Body: body, Labels: request.Labels})
 		if err != nil {
 			return "", err
 		}
 		return issue.URL, nil
 	}
+}
+
+func followUpIssueMarker(uid string) string {
+	return "finding-uid: " + uid
+}
+
+func lastNonEmptyLine(text string) string {
+	lines := strings.Split(text, "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		if line := strings.TrimSpace(lines[i]); line != "" {
+			return line
+		}
+	}
+	return ""
 }
 
 // wireReviewChangedFiles installs the engine seam that scopes an incremental

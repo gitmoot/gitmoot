@@ -72,6 +72,9 @@ var normalizationOwnedResultFields = map[string]string{
 	"evidence_declared": "assigned by result normalization from the producer's own silence, never requested from an agent",
 	// Only ever required by delegations that requested artifacts (#2588).
 	"artifact_body": "only required by delegations, which are no longer offered to agents",
+	// Stamped by the mailbox with the review round cap's split of a verdict's
+	// findings (#2799). It relaxes blocking, so a result carrying it is refused.
+	"round_cap": "stamped by the engine's review round cap, never requested from an agent",
 }
 
 func contractFieldNames() []string {

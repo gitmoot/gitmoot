@@ -35,15 +35,32 @@ func (e Engine) reviewBlockingSeverity(repo string) string {
 // effectiveReviewDecision converts only a sub-threshold changes-requested
 // result into an engine-level approval. The stored AgentResult remains unchanged
 // so its summary and findings remain available to comment/rendering surfaces.
+// A verdict the review round cap stamped (#2799) is judged by the findings that
+// still block, not by its own severity.
 func effectiveReviewDecision(result *AgentResult, blockingSeverity string) string {
 	if result == nil {
 		return ""
 	}
 	decision := strings.TrimSpace(result.Decision)
-	if decision == "changes_requested" && !reviewseverity.Blocks(result.Severity, normalizedReviewBlockingSeverity(blockingSeverity)) {
+	if decision == "changes_requested" && !reviewseverity.VerdictBlocks(result.Severity, result.RoundCap != nil,
+		roundCapSeverity(result.RoundCap), normalizedReviewBlockingSeverity(blockingSeverity)) {
 		return "approved"
 	}
 	return decision
+}
+
+func roundCapSeverity(stamp *ReviewRoundCap) string {
+	if stamp == nil {
+		return ""
+	}
+	return stamp.Severity
+}
+
+// EffectiveReviewDecision is effectiveReviewDecision for readers outside the
+// engine that classify a stored verdict, such as the stalled-PR sweep: the raw
+// decision stays for history, and this is what the merge gate acts on.
+func EffectiveReviewDecision(result *AgentResult, blockingSeverity string) string {
+	return effectiveReviewDecision(result, blockingSeverity)
 }
 
 // HistoricalFanOutDecision replaces the decision of a stored #1685 coordinator

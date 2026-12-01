@@ -99,9 +99,15 @@ func (w *reviewFindingWire) UnmarshalJSON(data []byte) error {
 		case *[]string:
 			*target = lenientFindingTexts(member.raw, locatorLike)
 		default:
-			if err := json.Unmarshal(member.raw, target); err != nil {
+			// Decode into a fresh value and assign only on success: on a type
+			// mismatch encoding/json has already allocated a pointer target, so
+			// "in_delta":"false" would otherwise leave a false *bool behind (#2799).
+			fresh := reflect.New(value.Field(index).Type())
+			if err := json.Unmarshal(member.raw, fresh.Interface()); err != nil {
 				w.decodeNotes = append(w.decodeNotes, fmt.Sprintf("field %q not read: %v", member.key, err))
+				continue
 			}
+			value.Field(index).Set(fresh.Elem())
 		}
 	}
 	return nil

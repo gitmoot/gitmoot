@@ -312,6 +312,11 @@ type AgentResult struct {
 	// the enum is rejected, like Evidence, so a misspelling is a visible error
 	// rather than an uncountable row.
 	ChecksBlocked string `json:"checks_blocked,omitempty"`
+	// RoundCap is ENGINE-OWNED (#2799): the review round cap's split of this
+	// verdict's findings, stamped by the mailbox before the terminal write. It
+	// relaxes blocking, so an agent must never set it: it is listed in
+	// authorityGrantingResultFields and a result that carries it is refused.
+	RoundCap *ReviewRoundCap `json:"round_cap,omitempty"`
 }
 
 // The two values Evidence accepts. A closed pair of strings rather than a
@@ -402,6 +407,7 @@ func EvidenceWasDeclared(r AgentResult) bool {
 // cooperative agent; the parser is what stops an incorrect or adversarial one.
 var authorityGrantingResultFields = map[string]struct{}{
 	"superseded_pull_request_closed": {},
+	"round_cap":                      {},
 }
 
 // agentResultAllowedFields is the accepted-input roster: every AgentResult JSON tag

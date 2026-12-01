@@ -578,7 +578,12 @@ func laterReviewScopeCandidate(candidate, prior reviewScopeCandidate) bool {
 // (#2177), which build the same brief from a prior router verdict.
 func NamedReviewFindings(result AgentResult) []string {
 	findings := make([]string, 0, len(result.Findings))
-	for _, raw := range result.Findings {
+	for index, raw := range result.Findings {
+		// A finding the review round cap deferred (#2799) was filed as a
+		// follow-up issue; naming it again would let it block the next round.
+		if result.RoundCap.Defers(index) {
+			continue
+		}
 		var text string
 		if err := json.Unmarshal(raw, &text); err == nil {
 			findings = append(findings, text)
@@ -590,7 +595,9 @@ func NamedReviewFindings(result AgentResult) []string {
 		}
 	}
 	findings = stableUniqueStrings(findings)
-	if len(findings) == 0 && strings.TrimSpace(result.Decision) == "changes_requested" && strings.TrimSpace(result.Summary) != "" {
+	// The summary stands in only for a verdict that named nothing at all; a
+	// verdict whose findings were all deferred named them, and they are filed.
+	if len(findings) == 0 && result.RoundCap == nil && strings.TrimSpace(result.Decision) == "changes_requested" && strings.TrimSpace(result.Summary) != "" {
 		findings = []string{strings.TrimSpace(result.Summary)}
 	}
 	return findings
@@ -675,7 +682,13 @@ func ReviewScopeInstructions(currentHead string, scope *ReviewScope) string {
 			fmt.Fprintf(&instructions, "- %s\n", path)
 		}
 	}
-	instructions.WriteString("Do not re-review the full PR-to-base diff. Validate the named findings and the listed changed files, inspecting dependencies only as needed to detect defects introduced by those changes. Report only unresolved named findings or new defects this pull request introduced since the prior head.")
+	instructions.WriteString("Do not re-review the full PR-to-base diff. Validate the named findings and the listed changed files, inspecting dependencies only as needed to detect defects introduced by those changes. Report each unresolved named finding and each new defect you find.")
+	// #2799: the round cap defers a late-round finding only on the reviewer's
+	// explicit word that the change since the prior head did not introduce it.
+	// The reviewer grades and decides as if there were no cap; the engine
+	// applies it, so a finding whose follow-up issue cannot be filed still
+	// blocks.
+	instructions.WriteString(" Mark each new finding in_delta: true when the change since the prior head introduced it, or in_delta: false when the defect already existed at the prior head; leave in_delta out for an unresolved named finding. Choose decision and severity from every open finding as if no review round cap existed: the engine applies the cap itself.")
 	if len(scope.Findings) == 0 && len(scope.ChangedFiles) == 0 {
 		instructions.WriteString(" The scope is empty: approve without rereading the full diff.")
 	}

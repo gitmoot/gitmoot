@@ -61,6 +61,8 @@ func (e Engine) mailbox() Mailbox {
 	// their sub-threshold verdict into an approval while the durable event history
 	// shows no approval.
 	mb.reviewBlockingSeverity = e.reviewBlockingSeverity
+	mb.reviewRoundCap = e.ReviewRoundCap
+	mb.reviewFollowUpIssue = e.PostMergeFollowUpIssue
 	if e.EventSink == nil {
 		return mb
 	}

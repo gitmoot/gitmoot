@@ -248,3 +248,26 @@ func TestDefaultConfigDocumentsReviewBlockingSeverity(t *testing.T) {
 		}
 	}
 }
+
+func TestReviewRoundCapDefaultsToFourWithRepositoryOverride(t *testing.T) {
+	cfg, err := LoadReviewConfig(Paths{ConfigFile: filepath.Join(t.TempDir(), "missing.toml")})
+	if err != nil {
+		t.Fatalf("LoadReviewConfig(missing) error: %v", err)
+	}
+	if got := cfg.For("owner/repo").RoundCap; got != 4 {
+		t.Fatalf("default round_cap = %d, want 4", got)
+	}
+	cfg, err = LoadReviewConfig(writeReviewConfig(t, "[review]\nround_cap = 6\n\n[repos.\"owner/strict\".review]\nround_cap = 0\n"))
+	if err != nil {
+		t.Fatalf("LoadReviewConfig error: %v", err)
+	}
+	if got := cfg.For("owner/repo").RoundCap; got != 6 {
+		t.Fatalf("global round_cap = %d, want 6", got)
+	}
+	if got := cfg.For("owner/strict").RoundCap; got != 0 {
+		t.Fatalf("override round_cap = %d, want 0 (cap disabled)", got)
+	}
+	if _, err := LoadReviewConfig(writeReviewConfig(t, "[review]\nround_cap = -1\n")); err == nil {
+		t.Fatal("a negative round_cap must be refused")
+	}
+}
