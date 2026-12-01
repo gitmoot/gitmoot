@@ -61,26 +61,25 @@ func applyReviewPolicy(engine *workflow.Engine, home string) {
 
 // wireReviewPostMergeIssues installs the engine seam that files one issue per
 // review follow-up: a P2 from a post-merge review (#2265) or a finding the
-// review round cap deferred (#2799). The caller passes the finding's uid, and
-// the body ends with a "finding-uid: <uid>" line. A repeated call for the same
-// uid returns the issue already filed: one whose LAST non-empty body line is
-// that marker, among the repo's open issues and its issues closed within
-// followUpIssueReplayWindow. Only the last line counts, so finding prose
-// quoting a marker cannot match. Both reads use the issues endpoint, the one
-// CreateIssue itself depends on, so a lookup works whenever filing could; the
-// search API was rejected for lagging behind a just-filed issue and for its
-// separate rate limit.
+// review round cap deferred (#2799). The body ends with a "finding-uid: <uid>"
+// line. A repeated call for the same uid returns the issue already filed: one
+// whose LAST non-empty body line is that marker, among the repo's open issues
+// and its issues closed since the finding's job was created. Only the last
+// line counts, so finding prose quoting a marker cannot match. Both reads use
+// the issues endpoint, the one CreateIssue itself depends on, so a lookup works
+// whenever filing could; the search API was rejected for lagging behind a
+// just-filed issue and for its separate rate limit.
 func wireReviewPostMergeIssues(engine *workflow.Engine, gh github.Client) {
 	if engine == nil || gh == nil {
 		return
 	}
-	engine.PostMergeFollowUpIssue = func(ctx context.Context, repo, uid, title, body string, labels []string) (string, error) {
-		r, err := github.ParseRepository(repo)
+	engine.PostMergeFollowUpIssue = func(ctx context.Context, request workflow.FollowUpIssue) (string, error) {
+		r, err := github.ParseRepository(request.Repo)
 		if err != nil {
 			return "", err
 		}
-		if uid = strings.TrimSpace(uid); uid != "" {
-			url, found, err := findFollowUpIssue(ctx, gh, r, uid)
+		if uid := strings.TrimSpace(request.UID); uid != "" {
+			url, found, err := findFollowUpIssue(ctx, gh, r, uid, request.NotBefore)
 			if err != nil {
 				return "", err
 			}
@@ -88,7 +87,7 @@ func wireReviewPostMergeIssues(engine *workflow.Engine, gh github.Client) {
 				return url, nil
 			}
 		}
-		issue, err := gh.CreateIssue(ctx, github.CreateIssueInput{Repo: r, Title: title, Body: body, Labels: labels})
+		issue, err := gh.CreateIssue(ctx, github.CreateIssueInput{Repo: r, Title: request.Title, Body: request.Body, Labels: request.Labels})
 		if err != nil {
 			return "", err
 		}
@@ -96,8 +95,23 @@ func wireReviewPostMergeIssues(engine *workflow.Engine, gh github.Client) {
 	}
 }
 
-// findFollowUpIssue looks for the issue already filed for uid.
-func findFollowUpIssue(ctx context.Context, gh github.Client, repo github.Repository, uid string) (string, bool, error) {
+// followUpClosedIssueLister is the capability the closed-issue half of the
+// lookup needs; *github.GhClient has it.
+type followUpClosedIssueLister interface {
+	ListClosedIssuesUpdatedSince(context.Context, github.Repository, time.Time) ([]github.Issue, error)
+}
+
+// followUpClockSkew widens the closed-issue lower bound for the difference
+// between this host's clock, which stamped the job, and GitHub's, which stamps
+// updated_at.
+const followUpClockSkew = time.Hour
+
+// findFollowUpIssue looks for the issue already filed for uid. An issue filed
+// for it was created after notBefore, and closing it updated it, so the closed
+// listing starts there; a zero notBefore reads every closed issue. A client
+// that cannot list closed issues is an error rather than a silent miss, so the
+// caller files nothing it cannot deduplicate.
+func findFollowUpIssue(ctx context.Context, gh github.Client, repo github.Repository, uid string, notBefore time.Time) (string, bool, error) {
 	marker := "finding-uid: " + uid
 	matches := func(issues []github.Issue) (string, bool) {
 		for _, issue := range issues {
@@ -114,26 +128,21 @@ func findFollowUpIssue(ctx context.Context, gh github.Client, repo github.Reposi
 	if url, ok := matches(open); ok {
 		return url, true, nil
 	}
-	closed, ok := gh.(interface {
-		ListClosedIssuesUpdatedSince(context.Context, github.Repository, time.Time) ([]github.Issue, error)
-	})
+	closed, ok := gh.(followUpClosedIssueLister)
 	if !ok {
-		return "", false, nil
+		return "", false, fmt.Errorf("github client %T cannot list closed issues to deduplicate follow-up %s", gh, uid)
 	}
-	recent, err := closed.ListClosedIssuesUpdatedSince(ctx, repo, time.Now().Add(-followUpIssueReplayWindow))
+	since := time.Time{}
+	if !notBefore.IsZero() {
+		since = notBefore.Add(-followUpClockSkew)
+	}
+	recent, err := closed.ListClosedIssuesUpdatedSince(ctx, repo, since)
 	if err != nil {
 		return "", false, err
 	}
 	url, found := matches(recent)
 	return url, found, nil
 }
-
-// followUpIssueReplayWindow bounds how far back closed issues are read for a
-// repeated filing. A uid is repeated only when its job replays: an advance
-// retried after a crash or a daemon restart, which happens within hours of the
-// first filing, so an issue filed for it and closed since was updated inside
-// this window.
-const followUpIssueReplayWindow = 14 * 24 * time.Hour
 
 func lastNonEmptyLine(text string) string {
 	lines := strings.Split(text, "\n")

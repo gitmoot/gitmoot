@@ -104,7 +104,7 @@ type Mailbox struct {
 	// stamp applied before a review's terminal write, and reviewFollowUpIssue
 	// files a deferred finding's issue. Either nil disables the cap.
 	reviewRoundCap      func(repo string) int
-	reviewFollowUpIssue func(ctx context.Context, repo, uid, title, body string, labels []string) (string, error)
+	reviewFollowUpIssue func(ctx context.Context, issue FollowUpIssue) (string, error)
 }
 
 // NewMailbox constructs a Mailbox over store. Optional seams are set on the

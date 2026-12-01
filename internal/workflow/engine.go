@@ -154,12 +154,11 @@ type Engine struct {
 	ReviewRoundCap func(repo string) int
 	// PostMergeFollowUpIssue files one GitHub issue for a review follow-up - a
 	// P2 from a post-merge review (#2265), or a finding the review round cap
-	// deferred (#2799) - and returns its URL. uid is the finding's stable
-	// identity; the body ends with a "finding-uid: <uid>" line, and a repeated
-	// call for the same uid returns the issue already filed. It is wired only in
-	// cli, keeping the engine free of the github client; when nil, post-merge
-	// follow-ups are recorded as job events and the round cap defers nothing.
-	PostMergeFollowUpIssue func(ctx context.Context, repo, uid, title, body string, labels []string) (url string, err error)
+	// deferred (#2799) - and returns its URL. A repeated call for the same UID
+	// returns the issue already filed. It is wired only in cli, keeping the
+	// engine free of the github client; when nil, post-merge follow-ups are
+	// recorded as job events and the round cap defers nothing.
+	PostMergeFollowUpIssue func(ctx context.Context, issue FollowUpIssue) (url string, err error)
 	// The DesignNotes* hooks are the GitHub seams of the weekly design-notes
 	// sweep (#2558, SweepDesignNotes). Like PostMergeFollowUpIssue they are
 	// wired only in cli. DesignNotesPullRequest reports whether a pull request
@@ -517,4 +516,30 @@ func contains(values []string, target string) bool {
 		}
 	}
 	return false
+}
+
+// FollowUpIssue is one review follow-up to file through
+// Engine.PostMergeFollowUpIssue.
+type FollowUpIssue struct {
+	Repo string
+	// UID is the finding's stable identity. Body ends with a
+	// "finding-uid: <UID>" line, which is how a repeated call finds the issue
+	// already filed.
+	UID string
+	// NotBefore is no later than any earlier filing for UID could have been
+	// made: the creation time of the job whose finding it is. Zero means
+	// unknown, and the lookup then reads every closed issue.
+	NotBefore time.Time
+	Title     string
+	Body      string
+	Labels    []string
+}
+
+// followUpNotBefore is the NotBefore of a job's follow-ups.
+func followUpNotBefore(job db.Job) time.Time {
+	created, ok := parseStoredJobTime(job.CreatedAt)
+	if !ok {
+		return time.Time{}
+	}
+	return created
 }

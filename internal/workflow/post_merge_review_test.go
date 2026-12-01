@@ -38,8 +38,8 @@ func TestPostMergeReviewFilesFollowUpsWithoutReviewLifecycle(t *testing.T) {
 				t.Fatal("merge gate evaluated for a post-merge review")
 			}}
 			var calls []postMergeIssueCall
-			engine.PostMergeFollowUpIssue = func(_ context.Context, repo, _, title, body string, labels []string) (string, error) {
-				calls = append(calls, postMergeIssueCall{repo, title, body, labels})
+			engine.PostMergeFollowUpIssue = func(_ context.Context, issue FollowUpIssue) (string, error) {
+				calls = append(calls, postMergeIssueCall{issue.Repo, issue.Title, issue.Body, issue.Labels})
 				return "https://github.com/jerryfane/joltra/issues/900", nil
 			}
 			insertCompletedJob(t, store, db.Job{ID: "post-merge-review", Agent: "audit", Type: "review"}, JobPayload{

@@ -52,24 +52,26 @@ func (f *followUpGitHub) CreateIssue(_ context.Context, input github.CreateIssue
 func TestReviewFollowUpIssueDeduplicatesOnTheTrailingUIDLine(t *testing.T) {
 	ctx := context.Background()
 	labels := []string{"review-deferred", "agent:gitmoot"}
+	jobCreated := time.Now().Add(-40 * 24 * time.Hour)
 	file := func(gh *followUpGitHub) string {
 		t.Helper()
 		var engine workflow.Engine
 		wireReviewPostMergeIssues(&engine, gh)
-		url, err := engine.PostMergeFollowUpIssue(ctx, "gitmoot/gitmoot", "job@1/0", "title", "body\n\nfinding-uid: job@1/0\n", labels)
+		url, err := engine.PostMergeFollowUpIssue(ctx, workflow.FollowUpIssue{Repo: "gitmoot/gitmoot", UID: "job@1/0",
+			NotBefore: jobCreated, Title: "title", Body: "body\n\nfinding-uid: job@1/0\n", Labels: labels})
 		if err != nil {
 			t.Fatal(err)
 		}
 		return url
 	}
 
-	t.Run("a recently closed issue is reused, whatever its labels", func(t *testing.T) {
+	t.Run("an issue closed since the job was created is reused, whatever its labels", func(t *testing.T) {
 		gh := &followUpGitHub{closed: []github.Issue{{URL: "https://github.com/gitmoot/gitmoot/issues/5", State: "closed", Body: "old\n\nfinding-uid: job@1/0\n\n"}}}
 		if got := file(gh); got != "https://github.com/gitmoot/gitmoot/issues/5" || len(gh.created) != 0 {
 			t.Fatalf("url = %q created = %d, want the closed issue reused", got, len(gh.created))
 		}
-		if len(gh.since) != 1 || time.Since(gh.since[0]) < followUpIssueReplayWindow-time.Minute {
-			t.Fatalf("closed listing since = %v, want the replay window back", gh.since)
+		if len(gh.since) != 1 || !gh.since[0].Equal(jobCreated.Add(-followUpClockSkew)) {
+			t.Fatalf("closed listing since = %v, want the job's creation less the clock skew, however long ago", gh.since)
 		}
 	})
 
@@ -87,4 +89,27 @@ func TestReviewFollowUpIssueDeduplicatesOnTheTrailingUIDLine(t *testing.T) {
 			t.Fatalf("url = %q, want a new issue", got)
 		}
 	})
+
+	t.Run("a client that cannot list closed issues files nothing", func(t *testing.T) {
+		gh := &openOnlyGitHub{}
+		var engine workflow.Engine
+		wireReviewPostMergeIssues(&engine, gh)
+		if _, err := engine.PostMergeFollowUpIssue(ctx, workflow.FollowUpIssue{Repo: "gitmoot/gitmoot", UID: "job@1/0", Title: "t", Body: "b"}); err == nil || gh.creates != 0 {
+			t.Fatalf("err = %v creates = %d, want an error and no issue", err, gh.creates)
+		}
+	})
+}
+
+type openOnlyGitHub struct {
+	github.Client
+	creates int
+}
+
+func (f *openOnlyGitHub) ListIssues(context.Context, github.Repository, string) ([]github.Issue, error) {
+	return nil, nil
+}
+
+func (f *openOnlyGitHub) CreateIssue(context.Context, github.CreateIssueInput) (github.Issue, error) {
+	f.creates++
+	return github.Issue{}, nil
 }

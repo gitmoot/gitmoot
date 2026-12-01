@@ -23,20 +23,15 @@ func seedReviewedHeads(t *testing.T, store *db.Store, heads ...string) {
 	}
 }
 
-type roundCapIssueCall struct {
-	repo, uid, title, body string
-	labels                 []string
-}
-
 // roundCapFiler is a fake follow-up issue hook that records each call and
 // returns err when set, or a URL numbered by call.
 type roundCapFiler struct {
-	calls []roundCapIssueCall
+	calls []FollowUpIssue
 	err   error
 }
 
-func (f *roundCapFiler) file(_ context.Context, repo, uid, title, body string, labels []string) (string, error) {
-	f.calls = append(f.calls, roundCapIssueCall{repo, uid, title, body, labels})
+func (f *roundCapFiler) file(_ context.Context, issue FollowUpIssue) (string, error) {
+	f.calls = append(f.calls, issue)
 	if f.err != nil {
 		return "", f.err
 	}
@@ -205,10 +200,10 @@ func TestRoundCapFilesEachDeferredFindingBeforeTheVerdictSettles(t *testing.T) {
 		t.Fatalf("issue calls = %+v, want one for the one deferred finding", filer.calls)
 	}
 	call := filer.calls[0]
-	if call.repo != roundCapRepo || call.uid != "capped-review@0/0" ||
-		!strings.HasPrefix(call.title, "[review-deferred] P1: old defect found late") ||
-		strings.Join(call.labels, ",") != "review-deferred,agent:gitmoot" ||
-		!strings.HasSuffix(call.body, "\nfinding-uid: capped-review@0/0\n") || !strings.Contains(call.body, "a.go:3") {
+	if call.Repo != roundCapRepo || call.UID != "capped-review@0/0" || call.NotBefore.IsZero() ||
+		!strings.HasPrefix(call.Title, "[review-deferred] P1: old defect found late") ||
+		strings.Join(call.Labels, ",") != "review-deferred,agent:gitmoot" ||
+		!strings.HasSuffix(call.Body, "\nfinding-uid: capped-review@0/0\n") || !strings.Contains(call.Body, "a.go:3") {
 		t.Fatalf("issue call = %+v", call)
 	}
 	stamp := payload.Result.RoundCap
