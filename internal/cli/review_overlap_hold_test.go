@@ -376,7 +376,7 @@ func TestReviewHeldEventNamesHolderAndIsNotStalled(t *testing.T) {
 		t.Fatalf("hold events = %+v, want exactly one naming review-running", events)
 	}
 
-	reviews, err := prStalledReviewsAtHead(h.ctx, h.store, "owner/repo", []int{12})
+	reviews, err := prStalledReviewsAtHead(h.ctx, h.store, "owner/repo", []int{12}, "")
 	if err != nil {
 		t.Fatal(err)
 	}

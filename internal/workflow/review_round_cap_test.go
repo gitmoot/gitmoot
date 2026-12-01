@@ -23,14 +23,40 @@ func seedReviewedHeads(t *testing.T, store *db.Store, heads ...string) {
 	}
 }
 
+type roundCapIssueCall struct {
+	repo, uid, title, body string
+	labels                 []string
+}
+
+// roundCapFiler is a fake follow-up issue hook that records each call and
+// returns err when set, or a URL numbered by call.
+type roundCapFiler struct {
+	calls []roundCapIssueCall
+	err   error
+}
+
+func (f *roundCapFiler) file(_ context.Context, repo, uid, title, body string, labels []string) (string, error) {
+	f.calls = append(f.calls, roundCapIssueCall{repo, uid, title, body, labels})
+	if f.err != nil {
+		return "", f.err
+	}
+	return fmt.Sprintf("https://github.com/gitmoot/gitmoot/issues/%d", 900+len(f.calls)), nil
+}
+
 // runCappedReview runs a review of head h-new through Mailbox.Run with the
 // given result output and a round cap of 4, and returns the stored payload.
 func runCappedReview(t *testing.T, store *db.Store, id, output string, scope *ReviewScope) JobPayload {
 	t.Helper()
+	return runCappedReviewFiling(t, store, id, output, scope, &roundCapFiler{})
+}
+
+func runCappedReviewFiling(t *testing.T, store *db.Store, id, output string, scope *ReviewScope, filer *roundCapFiler) JobPayload {
+	t.Helper()
 	ctx := context.Background()
-	mailbox := Mailbox{store: store, resultCheckMode: ResultChecksOff, reviewRoundCap: func(string) int { return 4 }}
+	mailbox := Mailbox{store: store, resultCheckMode: ResultChecksOff, reviewRoundCap: func(string) int { return 4 },
+		reviewFollowUpIssue: filer.file}
 	if _, err := mailbox.Enqueue(ctx, JobRequest{ID: id, Agent: "audit", Action: "review", Repo: roundCapRepo,
-		PullRequest: 7, HeadSHA: "h-new", ReviewScope: scope}); err != nil {
+		PullRequest: 7, HeadSHA: "h-new", ReviewScope: scope, ReviewRequester: "gitmoot"}); err != nil {
 		t.Fatalf("Enqueue: %v", err)
 	}
 	agent := shellAgent()
@@ -144,15 +170,19 @@ func TestClassifyRoundCapFindings(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			stamp, ok := classifyRoundCapFindings(&AgentResult{Decision: "changes_requested", Severity: "P1", Evidence: EvidenceExecuted, TestsRun: ResultStringList{"go test"}, Findings: tc.findings}, scope)
+			split, ok := classifyRoundCapFindings(&AgentResult{Decision: "changes_requested", Severity: "P1", Evidence: EvidenceExecuted, TestsRun: ResultStringList{"go test"}, Findings: tc.findings}, scope)
 			if ok != tc.wantStamped {
-				t.Fatalf("stamped = %v (%+v), want %v", ok, stamp, tc.wantStamped)
+				t.Fatalf("stamped = %v (%+v), want %v", ok, split, tc.wantStamped)
 			}
 			if !ok {
 				return
 			}
-			if stamp.Severity != tc.wantSeverity || fmt.Sprint(stamp.Deferred) != fmt.Sprint(tc.wantDeferred) {
-				t.Fatalf("stamp = %+v, want severity %q deferred %v", stamp, tc.wantSeverity, tc.wantDeferred)
+			var deferred []int
+			for _, candidate := range split.candidates {
+				deferred = append(deferred, candidate.index)
+			}
+			if split.severity != tc.wantSeverity || fmt.Sprint(deferred) != fmt.Sprint(tc.wantDeferred) {
+				t.Fatalf("split = %+v, want severity %q deferred %v", split, tc.wantSeverity, tc.wantDeferred)
 			}
 		})
 	}
@@ -165,15 +195,81 @@ func TestAgentResultCarryingRoundCapIsRefused(t *testing.T) {
 	}
 }
 
-func TestRoundCapDeferredFindingsAreFiledAndKeptOutOfTheLedger(t *testing.T) {
+func TestRoundCapFilesEachDeferredFindingBeforeTheVerdictSettles(t *testing.T) {
+	scope := &ReviewScope{PreviousHeadSHA: "h3", MergeBase: "base", ChangedFiles: []string{"b.go"}}
+	store := openTestStore(t)
+	seedReviewedHeads(t, store, "h1", "h2", "h3")
+	filer := &roundCapFiler{}
+	payload := runCappedReviewFiling(t, store, "capped-review", lateRoundOutput, scope, filer)
+	if len(filer.calls) != 1 {
+		t.Fatalf("issue calls = %+v, want one for the one deferred finding", filer.calls)
+	}
+	call := filer.calls[0]
+	if call.repo != roundCapRepo || call.uid != "capped-review@0/0" ||
+		!strings.HasPrefix(call.title, "[review-deferred] P1: old defect found late") ||
+		strings.Join(call.labels, ",") != "review-deferred,agent:gitmoot" ||
+		!strings.HasSuffix(call.body, "\nfinding-uid: capped-review@0/0\n") || !strings.Contains(call.body, "a.go:3") {
+		t.Fatalf("issue call = %+v", call)
+	}
+	stamp := payload.Result.RoundCap
+	if stamp == nil || fmt.Sprint(stamp.Issues) != "[https://github.com/gitmoot/gitmoot/issues/901]" {
+		t.Fatalf("stamp = %+v, want the filed issue recorded", stamp)
+	}
+}
+
+func TestRoundCapFindingWhoseIssueCannotBeFiledKeepsBlocking(t *testing.T) {
+	scope := &ReviewScope{PreviousHeadSHA: "h3", MergeBase: "base", ChangedFiles: []string{"b.go"}}
+	store := openTestStore(t)
+	seedReviewedHeads(t, store, "h1", "h2", "h3")
+	filer := &roundCapFiler{err: fmt.Errorf("github is down")}
+	payload := runCappedReviewFiling(t, store, "capped-review-unfiled", lateRoundOutput, scope, filer)
+	if len(filer.calls) != 1 {
+		t.Fatalf("issue calls = %d, want the one attempt", len(filer.calls))
+	}
+	if payload.Result.RoundCap != nil {
+		t.Fatalf("stamped %+v although no issue was filed", payload.Result.RoundCap)
+	}
+	if got := effectiveReviewDecision(payload.Result, "P1"); got != "changes_requested" {
+		t.Fatalf("effective decision = %q, want changes_requested: an unfiled finding must keep blocking", got)
+	}
+	events, err := store.ListJobEvents(context.Background(), "capped-review-unfiled")
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, event := range events {
+		found = found || event.Kind == ReviewRoundCapFilingFailedEventKind
+	}
+	if !found {
+		t.Fatalf("events = %+v, want a %s event", events, ReviewRoundCapFilingFailedEventKind)
+	}
+}
+
+func TestRejectedVerdictIsNotAReviewRound(t *testing.T) {
+	store := openTestStore(t)
+	seedReviewedHeads(t, store, "h1", "h2")
+	encoded, err := marshalPayload(JobPayload{Repo: roundCapRepo, PullRequest: 7, HeadSHA: "h3",
+		Result: &AgentResult{Decision: "changes_requested", Severity: "P1", Summary: "refused by result checks"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CreateJobWithEvent(context.Background(), db.Job{ID: "rejected-review", Agent: "audit", Type: "review",
+		State: string(JobFailed), Payload: encoded}, db.JobEvent{Kind: string(JobFailed), Message: "result checks failed"}); err != nil {
+		t.Fatal(err)
+	}
+	round, err := reviewRoundAtHead(context.Background(), store, "this-review", roundCapRepo, 7, "h-new")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if round != 3 {
+		t.Fatalf("round = %d, want 3: the failed job's verdict at h3 is not a round", round)
+	}
+}
+
+func TestDeferredFindingsAreKeptOutOfTheLedgerAndTheNextRound(t *testing.T) {
 	ctx := context.Background()
 	store := openEngineStore(t)
 	engine := testEngine(store)
-	var calls []postMergeIssueCall
-	engine.PostMergeFollowUpIssue = func(_ context.Context, repo, title, body string, labels []string) (string, error) {
-		calls = append(calls, postMergeIssueCall{repo, title, body, labels})
-		return "https://github.com/gitmoot/gitmoot/issues/901", nil
-	}
 	job := db.Job{ID: "capped-review", Agent: "audit", Type: "review"}
 	result := &AgentResult{Decision: "changes_requested", Severity: "P1", Summary: "late round", Evidence: EvidenceExecuted,
 		TestsRun: ResultStringList{"go test ./..."},
@@ -181,7 +277,7 @@ func TestRoundCapDeferredFindingsAreFiledAndKeptOutOfTheLedger(t *testing.T) {
 			rawPostMergeFinding(t, map[string]any{"severity": "P1", "title": "old defect found late", "detail": "the parser drops the last row", "file": "a.go", "line": 3, "in_delta": false}),
 			rawPostMergeFinding(t, map[string]any{"severity": "P2", "title": "new edge case", "detail": "empty input logs twice", "file": "b.go", "line": 9, "in_delta": true}),
 		},
-		RoundCap: &ReviewRoundCap{Round: 5, Cap: 4, Severity: "P2", Deferred: []int{0}},
+		RoundCap: &ReviewRoundCap{Round: 5, Cap: 4, Severity: "P2", Deferred: []int{0}, Issues: []string{"https://github.com/gitmoot/gitmoot/issues/901"}},
 	}
 	payload := JobPayload{Repo: roundCapRepo, PullRequest: 7, HeadSHA: "0bd967c5ba8e506607bd3a9999a94a4db5b881b4", ReviewRequester: "gitmoot", Result: result}
 	insertCompletedJob(t, store, job, payload)
@@ -189,14 +285,9 @@ func TestRoundCapDeferredFindingsAreFiledAndKeptOutOfTheLedger(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-
 	if err := engine.RecordReviewFindingsToLedger(ctx, stored, payload); err != nil {
 		t.Fatalf("RecordReviewFindingsToLedger: %v", err)
 	}
-	for range 2 {
-		engine.fileRoundCapFollowUps(ctx, stored, payload)
-	}
-
 	rows, err := store.ListReviewFindingObservations(ctx, roundCapRepo, 7)
 	if err != nil {
 		t.Fatal(err)
@@ -204,13 +295,15 @@ func TestRoundCapDeferredFindingsAreFiledAndKeptOutOfTheLedger(t *testing.T) {
 	if len(rows) != 1 || rows[0].Severity != "P2" {
 		t.Fatalf("ledger rows = %+v, want only the in-delta P2: the deferred P1 must not hold the merge", rows)
 	}
-	if len(calls) != 1 {
-		t.Fatalf("issue calls = %d, want one issue for the one deferred finding across both passes: %+v", len(calls), calls)
+
+	named := NamedReviewFindings(*result)
+	if len(named) != 1 || !strings.Contains(named[0], "new edge case") {
+		t.Fatalf("named findings = %q, want only the in-delta P2 carried into the next round", named)
 	}
-	call := calls[0]
-	if call.repo != roundCapRepo || !strings.HasPrefix(call.title, "[review-deferred] P1: old defect found late") ||
-		strings.Join(call.labels, ",") != "review-deferred,agent:gitmoot" ||
-		!strings.Contains(call.body, "finding-uid: capped-review/0") || !strings.Contains(call.body, "a.go:3") {
-		t.Fatalf("issue call = %+v", call)
+	allDeferred := *result
+	allDeferred.Findings = result.Findings[:1]
+	allDeferred.RoundCap = &ReviewRoundCap{Round: 5, Cap: 4, Deferred: []int{0}}
+	if named := NamedReviewFindings(allDeferred); len(named) != 0 {
+		t.Fatalf("named findings = %q, want none: the summary must not stand in for filed findings", named)
 	}
 }

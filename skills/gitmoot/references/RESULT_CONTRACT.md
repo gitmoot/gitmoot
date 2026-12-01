@@ -178,11 +178,14 @@ On a scoped follow-up review, mark each new open finding with
 explicit `false` can defer a finding; an omitted or unreadable value, or a
 review without a prior-head scope, keeps it blocking.
 
-A deferred finding stays in the stored verdict, is left out of the findings
-ledger, and is filed as a GitHub issue labelled `review-deferred` and
-`agent:<requesting role>`. The engine records the split on the stored result
-as `round_cap`; a result an agent submits with `round_cap` is refused. Session
-reviews (`gitmoot job close`) are never capped.
+A deferred finding is filed as a GitHub issue labelled `review-deferred` and
+`agent:<requesting role>` before the verdict is saved; a finding whose issue
+cannot be filed is not deferred and keeps blocking. A deferred finding stays in
+the stored verdict but is left out of the findings ledger and of the next
+round's named findings. Only a succeeded verdict counts as a round, and a
+`[review]` policy that cannot be read turns the cap off. The engine records the
+split on the stored result as `round_cap`; a result an agent submits with
+`round_cap` is refused. Session reviews (`gitmoot run close`) are never capped.
 
 ## changes_made, tests_run, needs
 

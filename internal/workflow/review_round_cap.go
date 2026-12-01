@@ -3,7 +3,6 @@ package workflow
 import (
 	"context"
 	"fmt"
-	"strconv"
 	"strings"
 
 	"github.com/gitmoot/gitmoot/internal/db"
@@ -16,7 +15,13 @@ import (
 // finding blocks only if it is P0, continues a finding an earlier round raised,
 // or was introduced by the delta since the previously reviewed head. Every other
 // open finding is deferred: it stays in the stored verdict, is left out of the
-// findings ledger so it cannot hold the merge, and is filed as a follow-up issue.
+// findings ledger and of later rounds' named findings so it cannot hold the
+// merge, and is filed as a follow-up issue.
+//
+// DEFERRED MEANS FILED. The issue is filed BEFORE the verdict's terminal write,
+// and a finding whose issue could not be filed is not deferred: it keeps
+// blocking. So no finding can be dropped from the merge gate without landing in
+// GitHub, and nothing has to be retried after the review settles.
 //
 // A round is a review at a new head of the same pull request, so split parts,
 // several reviewers and re-runs at one head all count as one round.
@@ -24,9 +29,11 @@ import (
 const (
 	// ReviewRoundCapAppliedEventKind records that the cap deferred findings.
 	ReviewRoundCapAppliedEventKind = "review_round_cap_applied"
-	roundCapFollowupsDoneEvent     = "review_round_cap_followups_done"
-	roundCapFollowupErrorEvent     = "review_round_cap_followup_error"
-	roundCapIssueLabel             = "review-deferred"
+	// ReviewRoundCapFilingFailedEventKind records a deferral candidate whose
+	// issue could not be filed, which therefore kept blocking.
+	ReviewRoundCapFilingFailedEventKind = "review_round_cap_filing_failed"
+	// ReviewDeferredIssueLabel labels a deferred finding's follow-up issue.
+	ReviewDeferredIssueLabel = "review-deferred"
 )
 
 // ReviewRoundCap is the engine-owned stamp on a capped review verdict.
@@ -39,8 +46,10 @@ type ReviewRoundCap struct {
 	// block. Empty means none does, and it is deliberately not omitempty: an
 	// empty value is the decision, not a missing one.
 	Severity string `json:"severity"`
-	// Deferred lists the indices into Findings that no longer block.
-	Deferred []int `json:"deferred"`
+	// Deferred lists the indices into Findings that no longer block, and
+	// Issues the follow-up issue filed for each, in the same order.
+	Deferred []int    `json:"deferred"`
+	Issues   []string `json:"issues"`
 }
 
 // Defers reports whether the stamp deferred the finding at index.
@@ -56,17 +65,48 @@ func (c *ReviewRoundCap) Defers(index int) bool {
 	return false
 }
 
-// stampReviewRoundCap sets payload.Result.RoundCap when the review is at or past
-// its repository's round cap and at least one open finding is deferred. Any
-// failure to establish the round leaves the verdict unstamped, which keeps
-// every finding blocking.
+// roundCapSplit is a capped review's classification before filing.
+type roundCapSplit struct {
+	// severity and rank describe the highest open finding that still blocks;
+	// rank is len(reviewseverity.Values) when none does.
+	severity   string
+	rank       int
+	candidates []roundCapCandidate
+}
+
+type roundCapCandidate struct {
+	index    int
+	severity string
+	rank     int
+	wire     reviewFindingWire
+}
+
+// keepBlocking folds a candidate back into the blocking set.
+func (s *roundCapSplit) keepBlocking(severity string, rank int) {
+	if rank < s.rank {
+		s.rank = rank
+		s.severity = severity
+	}
+}
+
+// stampReviewRoundCap files the follow-up issues and sets
+// payload.Result.RoundCap when the review is at or past its repository's round
+// cap and at least one open finding was deferred. Any failure to establish the
+// round, classify the findings or file an issue leaves the affected findings
+// blocking.
 func (m Mailbox) stampReviewRoundCap(ctx context.Context, job db.Job, payload *JobPayload) {
 	if payload == nil || payload.Result == nil {
 		return
 	}
 	payload.Result.RoundCap = nil
-	if m.reviewRoundCap == nil || m.store == nil || !strings.EqualFold(strings.TrimSpace(job.Type), "review") ||
+	if m.reviewRoundCap == nil || m.reviewFollowUpIssue == nil || m.store == nil ||
+		!strings.EqualFold(strings.TrimSpace(job.Type), "review") ||
 		payload.PostMergeReview || payload.PullRequest <= 0 || strings.TrimSpace(payload.HeadSHA) == "" {
+		return
+	}
+	switch strings.TrimSpace(payload.Result.Decision) {
+	case "approved", "changes_requested":
+	default:
 		return
 	}
 	limit := m.reviewRoundCap(payload.Repo)
@@ -77,24 +117,71 @@ func (m Mailbox) stampReviewRoundCap(ctx context.Context, job db.Job, payload *J
 	if err != nil || round < limit {
 		return
 	}
-	stamp, ok := classifyRoundCapFindings(payload.Result, payload.ReviewScope)
+	split, ok := classifyRoundCapFindings(payload.Result, payload.ReviewScope)
 	if !ok {
 		return
 	}
-	stamp.Round = round
-	stamp.Cap = limit
+	role := reviewFollowUpRole(*payload)
+	labels := []string{ReviewDeferredIssueLabel, AgentIssueLabel(role)}
+	// The generation keeps a retried job's findings, which may differ at the
+	// same index, from deduplicating onto the previous run's issues.
+	uidPrefix := fmt.Sprintf("%s@%d", job.ID, job.LifecycleGeneration)
+	stamp := &ReviewRoundCap{Round: round, Cap: limit}
+	for _, candidate := range split.candidates {
+		finding := followUpFindingFrom(uidPrefix, candidate.index, candidate.wire)
+		title := "[review-deferred] " + finding.severity + ": " + finding.title
+		if len(title) > postMergeIssueTitleMax {
+			title = strings.ToValidUTF8(title[:postMergeIssueTitleMax], "")
+		}
+		body := fmt.Sprintf("Review round %d of pull request #%d in %s reached the round cap (%d), so this %s finding did not block the merge: it is not P0, does not continue an earlier finding, and the reviewer marked it as already present before the change since the previously reviewed head.\n\n- Pull request: #%d\n- Reviewed head: `%s`\n- Review job: `%s`\n- Severity: %s\n- Location: %s\n\n%s\n\nfinding-uid: %s\n",
+			round, payload.PullRequest, payload.Repo, limit, finding.severity,
+			payload.PullRequest, payload.HeadSHA, job.ID, finding.severity, finding.location, finding.detail, finding.uid)
+		url, err := m.reviewFollowUpIssue(ctx, payload.Repo, finding.uid, title, body, labels)
+		if err != nil {
+			split.keepBlocking(candidate.severity, candidate.rank)
+			_ = m.addEvent(ctx, job.ID, ReviewRoundCapFilingFailedEventKind, fmt.Sprintf(
+				"finding[%d] keeps blocking: its follow-up issue could not be filed: %v", candidate.index, err))
+			continue
+		}
+		stamp.Deferred = append(stamp.Deferred, candidate.index)
+		stamp.Issues = append(stamp.Issues, url)
+	}
+	if len(stamp.Deferred) == 0 {
+		return
+	}
+	stamp.Severity = split.severity
 	payload.Result.RoundCap = stamp
 	blocking := stamp.Severity
 	if blocking == "" {
 		blocking = "none"
 	}
 	_ = m.addEvent(ctx, job.ID, ReviewRoundCapAppliedEventKind, fmt.Sprintf(
-		"review round %d reached the round cap %d: %d finding(s) deferred to follow-up issues; highest still-blocking severity %s",
-		round, limit, len(stamp.Deferred), blocking))
+		"review round %d reached the round cap %d: %d finding(s) deferred to follow-up issues %s; highest still-blocking severity %s",
+		round, limit, len(stamp.Deferred), strings.Join(stamp.Issues, " "), blocking))
+	if role != "" && strings.TrimSpace(payload.WorkflowID) != "" {
+		_, _ = m.store.InsertWorkflowNote(ctx, db.WorkflowNote{
+			WorkflowID: payload.WorkflowID,
+			Author:     "gitmoot",
+			Body: fmt.Sprintf("Review round %d of %s#%d at %s reached the round cap: %d finding(s) did not block and were filed as follow-up issues: %s. Review job %s.",
+				round, payload.Repo, payload.PullRequest, payload.HeadSHA, len(stamp.Issues), strings.Join(stamp.Issues, " "), job.ID),
+			Repo:            payload.Repo,
+			AddressedTarget: role,
+		})
+	}
+}
+
+// reviewFollowUpRole is the org role a review's follow-ups are addressed to.
+func reviewFollowUpRole(payload JobPayload) string {
+	if role := strings.TrimSpace(payload.ReviewRequester); role != "" {
+		return role
+	}
+	return strings.TrimSpace(payload.ActingOrgRole)
 }
 
 // reviewRoundAtHead returns the review round of head on the pull request: one
-// more than the number of OTHER heads that already received a verdict.
+// more than the number of OTHER heads that already received a succeeded
+// pre-merge verdict. A verdict saved on a job that then failed its result
+// checks is not a review round.
 func reviewRoundAtHead(ctx context.Context, store *db.Store, jobID, repo string, pullRequest int, head string) (int, error) {
 	jobs, err := store.ListReviewJobsForPullRequest(ctx, repo, pullRequest)
 	if err != nil {
@@ -103,7 +190,7 @@ func reviewRoundAtHead(ctx context.Context, store *db.Store, jobID, repo string,
 	head = strings.ToLower(strings.TrimSpace(head))
 	heads := map[string]bool{}
 	for _, job := range jobs {
-		if job.ID == jobID {
+		if job.ID == jobID || job.State != string(JobSucceeded) {
 			continue
 		}
 		prior, err := DecodeJobPayload(job)
@@ -125,17 +212,16 @@ func reviewRoundAtHead(ctx context.Context, store *db.Store, jobID, repo string,
 }
 
 // classifyRoundCapFindings splits a capped review's open findings into those
-// that still block and those deferred. It returns ok=false, leaving the verdict
-// unstamped, when nothing is deferred or when any finding cannot be classified
-// (undecodable, or open without a canonical severity): the cap only relaxes a
-// verdict it can read in full.
-func classifyRoundCapFindings(result *AgentResult, scope *ReviewScope) (*ReviewRoundCap, bool) {
-	stamp := &ReviewRoundCap{}
-	bestRank := len(reviewseverity.Values)
+// that still block and deferral candidates. It returns ok=false, leaving the
+// verdict unstamped, when nothing is a candidate or when any finding cannot be
+// classified (undecodable, or open without a canonical severity): the cap only
+// relaxes a verdict it can read in full.
+func classifyRoundCapFindings(result *AgentResult, scope *ReviewScope) (roundCapSplit, bool) {
+	split := roundCapSplit{rank: len(reviewseverity.Values)}
 	for index, raw := range result.Findings {
 		wire, err := decodeReviewFinding(raw)
 		if err != nil {
-			return nil, false
+			return roundCapSplit{}, false
 		}
 		if effectiveFindingState(wire, findingEvidenceKind(wire, ledgerFindingFile(wire), *result)) != db.FindingOpen {
 			continue
@@ -143,21 +229,18 @@ func classifyRoundCapFindings(result *AgentResult, scope *ReviewScope) (*ReviewR
 		severity := strings.ToUpper(strings.TrimSpace(wire.Severity))
 		rank, ok := reviewseverity.Rank(severity)
 		if !ok {
-			return nil, false
+			return roundCapSplit{}, false
 		}
 		if severity != reviewseverity.P0 && strings.TrimSpace(wire.ContinuesUID) == "" && !findingInDelta(wire, scope) {
-			stamp.Deferred = append(stamp.Deferred, index)
+			split.candidates = append(split.candidates, roundCapCandidate{index: index, severity: severity, rank: rank, wire: wire})
 			continue
 		}
-		if rank < bestRank {
-			bestRank = rank
-			stamp.Severity = severity
-		}
+		split.keepBlocking(severity, rank)
 	}
-	if len(stamp.Deferred) == 0 {
-		return nil, false
+	if len(split.candidates) == 0 {
+		return roundCapSplit{}, false
 	}
-	return stamp, true
+	return split, true
 }
 
 // findingInDelta reports whether a finding counts as introduced by the delta
@@ -170,70 +253,4 @@ func findingInDelta(wire reviewFindingWire, scope *ReviewScope) bool {
 		return true
 	}
 	return wire.InDelta == nil || *wire.InDelta
-}
-
-// fileRoundCapFollowUps files one follow-up issue per finding the round cap
-// deferred, labelled review-deferred and agent:<role>. It never fails the
-// review: a follow-up that cannot be filed is recorded as a job event. The
-// issue hook dedupes on the finding-uid line, so a retried advance returns the
-// issue it already filed.
-func (e Engine) fileRoundCapFollowUps(ctx context.Context, job db.Job, payload JobPayload) {
-	if e.Store == nil || payload.Result == nil || payload.Result.RoundCap == nil || len(payload.Result.RoundCap.Deferred) == 0 {
-		return
-	}
-	done, err := e.Store.JobHasEventWithPrefix(ctx, job.ID, roundCapFollowupsDoneEvent, "")
-	if err != nil || done {
-		return
-	}
-	stamp := payload.Result.RoundCap
-	role := strings.TrimSpace(payload.ReviewRequester)
-	if role == "" {
-		role = strings.TrimSpace(payload.ActingOrgRole)
-	}
-	labels := []string{roundCapIssueLabel, PostMergeReviewP2IssueLabels(role)[1]}
-	var urls []string
-	failed := false
-	for _, index := range stamp.Deferred {
-		if index < 0 || index >= len(payload.Result.Findings) {
-			continue
-		}
-		if e.PostMergeFollowUpIssue == nil {
-			e.addPostMergeEvent(ctx, job.ID, roundCapFollowupErrorEvent, "issue hook not wired")
-			failed = true
-			break
-		}
-		wire, err := decodeReviewFinding(payload.Result.Findings[index])
-		if err != nil {
-			continue
-		}
-		finding := followUpFindingFrom(job.ID, index, wire)
-		title := "[review-deferred] " + finding.severity + ": " + finding.title
-		if len(title) > postMergeIssueTitleMax {
-			title = strings.ToValidUTF8(title[:postMergeIssueTitleMax], "")
-		}
-		body := fmt.Sprintf("Review round %d of pull request #%d in %s reached the round cap (%d), so this %s finding did not block the merge: it is not P0 and the reviewer did not attribute it to the change since the previously reviewed head.\n\n- Pull request: #%d\n- Reviewed head: `%s`\n- Review job: `%s`\n- Severity: %s\n- Location: %s\n\n%s\n\nfinding-uid: %s\n",
-			stamp.Round, payload.PullRequest, payload.Repo, stamp.Cap, finding.severity,
-			payload.PullRequest, payload.HeadSHA, job.ID, finding.severity, finding.location, finding.detail, finding.uid)
-		url, err := e.PostMergeFollowUpIssue(ctx, payload.Repo, title, body, labels)
-		if err != nil {
-			e.addPostMergeEvent(ctx, job.ID, roundCapFollowupErrorEvent, "issue "+finding.uid+": "+err.Error())
-			failed = true
-			continue
-		}
-		urls = append(urls, url)
-	}
-	if len(urls) > 0 && role != "" && strings.TrimSpace(payload.WorkflowID) != "" {
-		body := fmt.Sprintf("Review round %d of %s#%d at %s reached the round cap: %d finding(s) did not block and were filed as follow-up issues: %s. Review job %s.",
-			stamp.Round, payload.Repo, payload.PullRequest, payload.HeadSHA, len(urls), strings.Join(urls, " "), job.ID)
-		if err := e.addressPostMergeRole(ctx, payload, role, body); err != nil {
-			e.addPostMergeEvent(ctx, job.ID, roundCapFollowupErrorEvent, "note: "+err.Error())
-		}
-	}
-	if failed {
-		// No done marker: the next advance retries, and the hook's finding-uid
-		// dedupe keeps the issues already filed from being filed twice.
-		return
-	}
-	e.addPostMergeEvent(ctx, job.ID, roundCapFollowupsDoneEvent,
-		"deferred="+strconv.Itoa(len(stamp.Deferred))+" issues="+strings.Join(urls, ","))
 }

@@ -687,6 +687,16 @@ func (c *GhClient) ListOpenIssuesWithLabels(ctx context.Context, repo Repository
 	return c.listIssues(ctx, repo, "open", labels)
 }
 
+// ListIssuesWithLabels returns non-PR issues in repo in state ("open",
+// "closed" or "all") carrying all specified labels. Like GetIssue it is a
+// concrete capability rather than part of Client.
+func (c *GhClient) ListIssuesWithLabels(ctx context.Context, repo Repository, state string, labels []string) ([]Issue, error) {
+	if strings.TrimSpace(repo.FullName()) == "" {
+		return nil, fmt.Errorf("repository owner/name is required")
+	}
+	return c.listIssues(ctx, repo, state, labels)
+}
+
 func (c *GhClient) listIssues(ctx context.Context, repo Repository, state string, labels []string) ([]Issue, error) {
 	if state == "" {
 		state = "open"

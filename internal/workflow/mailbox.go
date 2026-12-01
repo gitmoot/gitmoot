@@ -101,8 +101,10 @@ type Mailbox struct {
 	// decision equals the raw one and no outcome event is owed.
 	reviewBlockingSeverity func(repo string) string
 	// reviewRoundCap resolves the repository review round cap (#2799) for the
-	// stamp applied before a review's terminal write. nil disables it.
-	reviewRoundCap func(repo string) int
+	// stamp applied before a review's terminal write, and reviewFollowUpIssue
+	// files a deferred finding's issue. Either nil disables the cap.
+	reviewRoundCap      func(repo string) int
+	reviewFollowUpIssue func(ctx context.Context, repo, uid, title, body string, labels []string) (string, error)
 }
 
 // NewMailbox constructs a Mailbox over store. Optional seams are set on the
@@ -1257,7 +1259,6 @@ func (m Mailbox) run(ctx context.Context, jobID string, agent runtime.Agent, ada
 		}
 	}
 	payload.Result = &result
-	m.stampReviewRoundCap(ctx, job, &payload)
 	// Mandatory review checks run whatever the result_checks mode, because the
 	// mode is an audit dial and these are the review's own contract; a failure
 	// takes the block path. #2364: a no-execution review must run nothing. The
@@ -1319,6 +1320,10 @@ func (m Mailbox) run(ctx context.Context, jobID string, agent runtime.Agent, ada
 			}
 		}
 	}
+	// #2799: last, after every check that can fail the job, because the round
+	// cap files its follow-up issues as part of stamping and a failed job must
+	// not have filed any.
+	m.stampReviewRoundCap(ctx, job, &payload)
 	state := stateForDecision(result.Decision)
 	message := fmt.Sprintf("job %s", state)
 	if err := m.finishWithPayload(ctx, job.ID, state, message, payload); err != nil {

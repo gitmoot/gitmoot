@@ -152,11 +152,14 @@ type Engine struct {
 	// disables the cap, so a direct Engine construction keeps every finding
 	// blocking.
 	ReviewRoundCap func(repo string) int
-	// PostMergeFollowUpIssue files one GitHub issue for a P2 finding from a
-	// post-merge review (#2265) and returns its URL. It is wired only in cli,
-	// keeping the engine free of the github client; when nil, the follow-up is
-	// recorded as a job event instead.
-	PostMergeFollowUpIssue func(ctx context.Context, repo, title, body string, labels []string) (url string, err error)
+	// PostMergeFollowUpIssue files one GitHub issue for a review follow-up - a
+	// P2 from a post-merge review (#2265), or a finding the review round cap
+	// deferred (#2799) - and returns its URL. uid is the finding's stable
+	// identity; the body ends with a "finding-uid: <uid>" line, and a repeated
+	// call for the same uid returns the issue already filed. It is wired only in
+	// cli, keeping the engine free of the github client; when nil, post-merge
+	// follow-ups are recorded as job events and the round cap defers nothing.
+	PostMergeFollowUpIssue func(ctx context.Context, repo, uid, title, body string, labels []string) (url string, err error)
 	// The DesignNotes* hooks are the GitHub seams of the weekly design-notes
 	// sweep (#2558, SweepDesignNotes). Like PostMergeFollowUpIssue they are
 	// wired only in cli. DesignNotesPullRequest reports whether a pull request

@@ -56,6 +56,13 @@ func roundCapSeverity(stamp *ReviewRoundCap) string {
 	return stamp.Severity
 }
 
+// EffectiveReviewDecision is effectiveReviewDecision for readers outside the
+// engine that classify a stored verdict, such as the stalled-PR sweep: the raw
+// decision stays for history, and this is what the merge gate acts on.
+func EffectiveReviewDecision(result *AgentResult, blockingSeverity string) string {
+	return effectiveReviewDecision(result, blockingSeverity)
+}
+
 // HistoricalFanOutDecision replaces the decision of a stored #1685 coordinator
 // announcement when unmarshalPayload decodes it. It is not a verdict, so every
 // decision reader treats the row as an abstention.

@@ -264,7 +264,6 @@ func (e Engine) AdvanceJob(ctx context.Context, jobID string) (retErr error) {
 			if err := e.RecordReviewFindingsToLedger(ctx, job, payload); err != nil {
 				return err
 			}
-			e.fileRoundCapFollowUps(ctx, job, payload)
 			return nil
 		}
 		// Folding through the payload authority keeps fan-out exclusion and the
@@ -282,9 +281,6 @@ func (e Engine) AdvanceJob(ctx context.Context, jobID string) (retErr error) {
 		if err := e.RecordReviewFindingsToLedger(ctx, job, payload); err != nil {
 			return err
 		}
-		// Findings the review round cap deferred (#2799) were left out of the
-		// ledger above; they become follow-up issues here, best effort.
-		e.fileRoundCapFollowUps(ctx, job, payload)
 		// A POST-MERGE REVIEW (#2265 level 2) reviews a head that already shipped.
 		// Its findings are recorded above like any review's, but nothing here may
 		// set changes_requested, dispatch a fix, or run the merge gate: the

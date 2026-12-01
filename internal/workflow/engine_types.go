@@ -62,6 +62,7 @@ func (e Engine) mailbox() Mailbox {
 	// shows no approval.
 	mb.reviewBlockingSeverity = e.reviewBlockingSeverity
 	mb.reviewRoundCap = e.ReviewRoundCap
+	mb.reviewFollowUpIssue = e.PostMergeFollowUpIssue
 	if e.EventSink == nil {
 		return mb
 	}

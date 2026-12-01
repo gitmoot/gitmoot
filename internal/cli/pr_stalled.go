@@ -363,10 +363,15 @@ type prStalledEnv struct {
 	org    config.OrgConfig
 	orgOK  bool
 	roster orgRoster
+	// blockingSeverity resolves each repository's [review] blocking severity,
+	// so a verdict is classified by its effective decision (#2799).
+	blockingSeverity func(repo string) string
 }
 
 func newPRStalledEnv(ctx context.Context, store *db.Store, home string, gh prStalledGitHub) *prStalledEnv {
 	env := &prStalledEnv{gh: gh}
+	reviewConfig := loadReviewConfig(home)
+	env.blockingSeverity = func(repo string) string { return reviewConfig.For(repo).BlockingSeverity }
 	var once sync.Once
 	var histories map[string]map[int][]reviewLevelLogEntry
 	var historyErr error
@@ -403,7 +408,11 @@ func evaluateStalledPullRequests(ctx context.Context, store *db.Store, env *prSt
 		numbers = append(numbers, pr.Number)
 		report.open[pr.Number] = pr.HeadSHA
 	}
-	reviews, err := prStalledReviewsAtHead(ctx, store, repo, numbers)
+	threshold := ""
+	if env.blockingSeverity != nil {
+		threshold = env.blockingSeverity(repo)
+	}
+	reviews, err := prStalledReviewsAtHead(ctx, store, repo, numbers, threshold)
 	if err != nil {
 		return report, err
 	}
@@ -521,8 +530,11 @@ func prHeadKey(pr int, head string) string {
 }
 
 // prStalledReviewsAtHead reads, per pull request and head, whether a pre-merge
-// review is still running and the newest saved verdict.
-func prStalledReviewsAtHead(ctx context.Context, store *db.Store, repo string, numbers []int) (map[string]prHeadReview, error) {
+// review is still running and the newest saved verdict. A non-empty threshold
+// folds a changes_requested verdict to the decision the merge gate acts on, so
+// a verdict whose blocking findings sit below the bar or were deferred by the
+// review round cap (#2799) reads as approved.
+func prStalledReviewsAtHead(ctx context.Context, store *db.Store, repo string, numbers []int, threshold string) (map[string]prHeadReview, error) {
 	jobs, err := store.ListReviewJobsForPullRequests(ctx, repo, numbers)
 	if err != nil {
 		return nil, err
@@ -541,6 +553,9 @@ func prStalledReviewsAtHead(ctx context.Context, store *db.Store, repo string, n
 		}
 		if review.verdict == "" {
 			if verdict := reviewVerdictDecision(job, payload); verdict != "" {
+				if verdict == "changes_requested" && strings.TrimSpace(threshold) != "" {
+					verdict = workflow.EffectiveReviewDecision(payload.Result, threshold)
+				}
 				review.verdict, review.verdictAt = verdict, parseTranscriptStoreTime(job.UpdatedAt)
 			}
 		}
