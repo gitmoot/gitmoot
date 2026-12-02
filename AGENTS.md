@@ -324,6 +324,13 @@ portable code behavior.
   runtime config on `SIGHUP` (#577), so many config edits (e.g. worker count,
   poll interval, `[admission]`) take effect without a full restart. Warm reload
   never re-execs (it preserves inherited runtime auth — the #559 lesson).
+  **Send the SIGHUP to the main process only**: `systemctl --user reload
+  gitmoot-daemon` (the unit carries `ExecReload=/bin/kill -HUP $MAINPID`), or
+  `systemctl --user kill -s HUP --kill-whom=main gitmoot-daemon`. Never plain
+  `systemctl --user kill -s HUP gitmoot-daemon`: its default `--kill-whom=all`
+  signals every process in the cgroup, and on 2026-12-02 that killed 25
+  running review runtimes with exit 129. `KillMode=mixed` does not protect them;
+  it governs stop, not `kill`.
 - Public read-only dashboard: <https://gitmoot.themartian.app> (a separate
   `gitmoot-dashboard-web` systemd service behind traefik). Docs site: gitmoot.io.
   That service runs its **own copy of the binary** at
@@ -465,7 +472,8 @@ coordinator continuation, and no `orchestrate` / `agent run`: a result carrying
    `gitmoot run list --killed --json` lists no id that was not already in
    `killed-before-restart.json`; a new id there is a delivery the restart killed.
 5. Config-only changes (e.g. `[admission]`) usually need no restart
-   (re-read per tick / warm-reloaded on SIGHUP).
+   (re-read per tick / warm-reloaded on SIGHUP via `systemctl --user reload
+   gitmoot-daemon`; see the main-process-only rule above).
 6. **Public releases need explicit OWNER sign-off** —
    `gh release create vX.Y.Z --latest` triggers `release.yml`. "Deploy locally"
    is not "cut a release".
