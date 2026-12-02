@@ -115,6 +115,9 @@ artifact_blobs = %q
 # "daemon start" / "daemon run" remain the initial value; a key here is applied only
 # where the matching flag was NOT passed (flag = override). Its real purpose is WARM
 # RELOAD: send the running daemon SIGHUP (kill -HUP <pid>) and it RE-READS this section
+# (under systemd: "systemctl reload" with ExecReload=/bin/kill -HUP $MAINPID, or
+# "systemctl kill -s HUP --kill-whom=main"; plain "systemctl kill -s HUP" signals every
+# process in the cgroup and kills running agent runtimes)
 # and applies poll/workers/scheduler/idle cadence to the live supervisor WITHOUT a restart — a
 # restart tears down in-flight supervision and re-inherits the launching shell's env,
 # dropping runtime auth (#559). With no [daemon] section behavior is byte-identical.
