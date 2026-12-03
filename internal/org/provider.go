@@ -72,11 +72,15 @@ type PaneBinding struct {
 	PaneID    string
 	Detail    string
 	Ambiguous bool
-	// AgentName, Session, and SessionKind identify the registered agent an
-	// "agent:NAME" binding resolved to (#2502); empty for other bindings.
-	AgentName   string
-	Session     string
-	SessionKind string
+	// AgentName, Session, SessionKind, and SessionLocalFile identify the
+	// registered agent an "agent:NAME" binding resolved to (#2502); empty for
+	// other bindings. SessionLocalFile is true only when the provider observed
+	// Session as a local file rather than a federated or opaque reference
+	// (#2785).
+	AgentName        string
+	Session          string
+	SessionKind      string
+	SessionLocalFile bool
 	// Unavailable means Herdr still lists the bound agent but could not start
 	// its process (#2554); Detail carries Herdr's reason.
 	Unavailable bool

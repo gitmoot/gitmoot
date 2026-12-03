@@ -74,6 +74,18 @@ func TestClassifyStalledPR(t *testing.T) {
 			facts: greenStallFacts(2 * time.Hour)},
 		{name: "level 2 green is green_not_merged, never awaiting_review", wantState: prStallGreenNotMerged,
 			facts: with(greenStallFacts(3*time.Hour), func(f *prStallFacts) { f.Level = reviewlevel.LevelBackground })},
+		{name: "level 2 green with changes_requested verdict is not stalled",
+			facts: with(greenStallFacts(3*time.Hour), func(f *prStallFacts) {
+				f.Level, f.Verdict, f.VerdictAt = reviewlevel.LevelBackground, "changes_requested", stallNow.Add(-2*time.Hour)
+			})},
+		{name: "level 1 green with changes_requested verdict is not stalled",
+			facts: with(greenStallFacts(3*time.Hour), func(f *prStallFacts) {
+				f.Level, f.Verdict, f.VerdictAt = reviewlevel.LevelNoReview, "changes_requested", stallNow.Add(-2*time.Hour)
+			})},
+		{name: "level 2 green with approved verdict is green_not_merged", wantState: prStallGreenNotMerged, wantCause: "level 2, approved and green, not merged",
+			facts: with(greenStallFacts(3*time.Hour), func(f *prStallFacts) {
+				f.Level, f.Verdict, f.VerdictAt = reviewlevel.LevelBackground, "approved", stallNow.Add(-2*time.Hour)
+			})},
 		{name: "level 3 green with a review running at the head",
 			facts: with(greenStallFacts(5*time.Hour), func(f *prStallFacts) { f.Level = reviewlevel.LevelRequired; f.ReviewRunning = true })},
 		{name: "level 3 approved and green for 3h", wantState: prStallGreenNotMerged,

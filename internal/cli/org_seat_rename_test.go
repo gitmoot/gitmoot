@@ -228,3 +228,27 @@ func runOrgSeatTick(ctx context.Context, t *testing.T, store *db.Store, home str
 		},
 	})
 }
+
+func TestFollowRenamedOrgSeatsPersistsObservedSessionLocalFile(t *testing.T) {
+	now := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+	for _, want := range []bool{false, true} {
+		home, store, _ := orgSeatStoreWithBinding(t, "agent:worker")
+		runOrgSeatTick(context.Background(), t, store, home, seatTick{
+			binding: org.PaneBinding{
+				PaneID:           "w1:pCK",
+				AgentName:        "worker",
+				Session:          "/tmp/session.jsonl",
+				SessionKind:      "",
+				SessionLocalFile: want,
+			},
+			agents: []org.LiveAgent{{Name: "worker", PaneID: "w1:pCK", Session: "/tmp/session.jsonl"}},
+		}, now)
+		got, found, err := store.GetOrgSeatAgentIdentity(context.Background(), "worker")
+		if err != nil || !found {
+			t.Fatalf("GetOrgSeatAgentIdentity() = %+v, %v, %v", got, found, err)
+		}
+		if got.SessionLocalFile != want {
+			t.Fatalf("persisted SessionLocalFile = %v, want %v", got.SessionLocalFile, want)
+		}
+	}
+}

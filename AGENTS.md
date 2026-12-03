@@ -282,8 +282,8 @@ boundary — component tests miss the home double-resolution bug class (#446/#45
 - Pipelines were retired in #2542; they live in
   [stagehand](https://github.com/gitmoot/stagehand). There is no
   `internal/pipeline/` package and no `gitmoot pipeline` command.
-- `internal/workflow/` — the run engine, mailbox, memory controller,
-  and the `gitmoot_result` contract.
+- `internal/workflow/` — the run engine, mailbox, and the `gitmoot_result`
+  contract.
 - `internal/runtime/` — the omp/shell adapters.
 - `internal/config/` — config loaders (`init.go` holds the `DefaultConfig`
   template + per-section loaders).
@@ -292,8 +292,8 @@ boundary — component tests miss the home double-resolution bug class (#446/#45
   file (`keychain.env`) for `gitmoot key`, the review-level classifier key and
   the model-gateway credential.
 - Other notable `internal/` packages: `report` (bug reports),
-  `presence`, `memory`, `doctor`, `cockpit` (the herdr wake client + org
-  provider), `plugin*`.
+  `presence`, `doctor`, `cockpit` (the herdr wake client + org provider),
+  `plugin*`.
 - `skills/gitmoot/` — the packaged Agent Skill: `SKILL.md` + `references/`
   (`CLI.md`, `WORKFLOWS.md`, `RESULT_CONTRACT.md`, `SAFETY.md`, …).
 - `scripts/` — repo scripts.

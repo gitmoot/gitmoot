@@ -184,6 +184,7 @@ func buildOrgSeatStatus(
 		},
 	}
 
+	parsedScope := splitSeatStatusScope(roleCfg.Scope)
 	var knownRepos []string
 	if store == nil {
 		out.Note = "local database does not exist; local sections (open pull requests, reviews, awaited facts) are empty"
@@ -278,16 +279,29 @@ func buildOrgSeatStatus(
 
 		cutoff := now.Add(-24 * time.Hour)
 		seenReviews := make(map[string]struct{})
-		// eligible checks the run ID and window before any payload is decoded;
-		// addReview then uses the one decoded payload (#2773).
-		eligible := func(job db.Job) bool {
-			_, dup := seenReviews[job.ID]
-			return !dup && includeReviewRunInSeatStatus(job, cutoff)
-		}
-		addReview := func(job db.Job, payload workflow.JobPayload, decoded bool, repo string, pr int) {
+		// collectReview checks run ID and window eligibility, decodes the
+		// payload once, and appends the review using target when available
+		// (#2773, #2784).
+		collectReview := func(job db.Job, target *db.PullRequestRef) {
+			if _, dup := seenReviews[job.ID]; dup || !includeReviewRunInSeatStatus(job, cutoff) {
+				return
+			}
+			payload, decErr := workflow.DecodeJobPayload(job)
+			if decErr != nil && target == nil {
+				return
+			}
 			seenReviews[job.ID] = struct{}{}
+			var repo string
+			var pr int
+			if target != nil {
+				repo = target.Repo
+				pr = int(target.Number)
+			} else {
+				repo = strings.TrimSpace(payload.Repo)
+				pr = payload.PullRequest
+			}
 			var headSHA, decision, highestSeverity string
-			if decoded {
+			if decErr == nil {
 				headSHA = strings.TrimSpace(payload.HeadSHA)
 				if payload.Result != nil {
 					decision = strings.TrimSpace(payload.Result.Decision)
@@ -310,11 +324,7 @@ func buildOrgSeatStatus(
 				return orgSeatStatusOutput{}, fmt.Errorf("list review runs for %s#%d: %w", ref.Repo, ref.Number, err)
 			}
 			for _, job := range jobs {
-				if !eligible(job) {
-					continue
-				}
-				payload, decErr := workflow.DecodeJobPayload(job)
-				addReview(job, payload, decErr == nil, ref.Repo, int(ref.Number))
+				collectReview(job, &ref)
 			}
 		}
 		// The role's own reviews count whatever the PR state: a post-merge
@@ -324,14 +334,7 @@ func buildOrgSeatStatus(
 			return orgSeatStatusOutput{}, fmt.Errorf("list review runs for role %q: %w", role, err)
 		}
 		for _, job := range ownReviews {
-			if !eligible(job) {
-				continue
-			}
-			payload, decErr := workflow.DecodeJobPayload(job)
-			if decErr != nil {
-				continue
-			}
-			addReview(job, payload, true, strings.TrimSpace(payload.Repo), payload.PullRequest)
+			collectReview(job, nil)
 		}
 
 		facts, err := store.ListAwaitedFacts(ctx, role, db.AwaitedFactStateWaiting)
@@ -342,7 +345,7 @@ func buildOrgSeatStatus(
 			out.AwaitedFacts.Items = facts
 		}
 
-		if scopeHasWildcard(roleCfg.Scope) {
+		if len(parsedScope.wildcards) > 0 {
 			registeredRepos, err := store.ListRepos(ctx)
 			if err != nil {
 				return orgSeatStatusOutput{}, fmt.Errorf("list registered repos: %w", err)
@@ -353,7 +356,8 @@ func buildOrgSeatStatus(
 		}
 	}
 
-	scopeRepos, wildcards, wildcardMatched := seatStatusScopeRepos(roleCfg.Scope, knownRepos)
+	scopeRepos, wildcardMatched := parsedScope.expand(knownRepos)
+	wildcards := parsedScope.wildcards
 	if len(wildcards) > 0 {
 		// Judged on wildcard matches alone: an exact scope entry must not mask
 		// a wildcard that matched nothing (#2768).
@@ -476,36 +480,19 @@ func parseSeatStatusTime(raw string) time.Time {
 	return time.Time{}
 }
 
-func scopeHasWildcard(scope []string) bool {
-	for _, raw := range scope {
-		if strings.Contains(strings.TrimSpace(raw), "*") {
-			return true
-		}
-	}
-	return false
+type seatStatusScope struct {
+	exact     []github.Repository
+	wildcards []string
 }
 
-// seatStatusScopeRepos returns the scope's exact repositories plus the known
-// repositories its wildcards match, the wildcards, and whether any known
-// repository matched a wildcard.
-func seatStatusScopeRepos(scope []string, knownRepos []string) ([]github.Repository, []string, bool) {
-	seen := make(map[string]struct{}, len(scope)+len(knownRepos))
-	repos := make([]github.Repository, 0, len(scope))
+// splitSeatStatusScope splits a role's scope once into its deduplicated exact
+// repositories and wildcard patterns so discovery and expansion classify
+// wildcards identically (#2784).
+func splitSeatStatusScope(scope []string) seatStatusScope {
+	seen := make(map[string]struct{}, len(scope))
+	exact := make([]github.Repository, 0, len(scope))
 	seenWildcards := make(map[string]struct{})
 	var wildcards []string
-
-	addRepo := func(raw string) {
-		repo, err := github.ParseRepository(raw)
-		if err != nil {
-			return
-		}
-		key := strings.ToLower(repo.FullName())
-		if _, dup := seen[key]; dup {
-			return
-		}
-		seen[key] = struct{}{}
-		repos = append(repos, repo)
-	}
 
 	for _, raw := range scope {
 		raw = strings.TrimSpace(raw)
@@ -520,25 +507,59 @@ func seatStatusScopeRepos(scope []string, knownRepos []string) ([]github.Reposit
 			}
 			continue
 		}
-		addRepo(raw)
+		repo, err := github.ParseRepository(raw)
+		if err != nil {
+			continue
+		}
+		key := strings.ToLower(repo.FullName())
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		exact = append(exact, repo)
+	}
+	return seatStatusScope{exact: exact, wildcards: wildcards}
+}
+
+// expand returns the scope's exact repositories plus any known repositories
+// matched by its wildcards, and whether any known repository matched a wildcard.
+func (s seatStatusScope) expand(knownRepos []string) ([]github.Repository, bool) {
+	seen := make(map[string]struct{}, len(s.exact)+len(knownRepos))
+	repos := make([]github.Repository, 0, len(s.exact))
+	for _, repo := range s.exact {
+		seen[strings.ToLower(repo.FullName())] = struct{}{}
+		repos = append(repos, repo)
 	}
 	wildcardMatched := false
-	if len(wildcards) > 0 {
+	if len(s.wildcards) > 0 {
 		for _, candidate := range knownRepos {
 			repo, err := github.ParseRepository(candidate)
 			if err != nil {
 				continue
 			}
-			if config.ScopeMatches(wildcards, repo.FullName()) {
+			if config.ScopeMatches(s.wildcards, repo.FullName()) {
 				wildcardMatched = true
-				addRepo(repo.FullName())
+				key := strings.ToLower(repo.FullName())
+				if _, dup := seen[key]; !dup {
+					seen[key] = struct{}{}
+					repos = append(repos, repo)
+				}
 			}
 		}
 	}
 	sort.Slice(repos, func(i, j int) bool {
 		return strings.ToLower(repos[i].FullName()) < strings.ToLower(repos[j].FullName())
 	})
-	return repos, wildcards, wildcardMatched
+	return repos, wildcardMatched
+}
+
+// seatStatusScopeRepos returns the scope's exact repositories plus the known
+// repositories its wildcards match, the wildcards, and whether any known
+// repository matched a wildcard.
+func seatStatusScopeRepos(scope []string, knownRepos []string) ([]github.Repository, []string, bool) {
+	parsed := splitSeatStatusScope(scope)
+	repos, wildcardMatched := parsed.expand(knownRepos)
+	return repos, parsed.wildcards, wildcardMatched
 }
 
 func formatSeatStatusAge(createdAt string, now time.Time) string {

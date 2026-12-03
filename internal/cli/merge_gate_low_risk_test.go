@@ -270,6 +270,26 @@ func TestLowRiskReviewLevelSharedHeadLooksUpTheStrictestFirst(t *testing.T) {
 	}
 }
 
+func TestLowRiskReviewLevelSharedHeadLookupErrorIncludesSiblingAndCause(t *testing.T) {
+	home := t.TempDir()
+	now := time.Date(2026, 12, 3, 16, 0, 0, 0, time.UTC)
+	for pr, level := range map[int]string{8: reviewlevel.LevelRequired, 9: reviewlevel.LevelBackground} {
+		if err := appendReviewLevelLog(home, "jerryfane/auto-agent", pr, reviewlevel.Decision{HeadSHA: lowRiskCLIHead, Level: level, Source: "jev"}, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cause := errors.New("HTTP 502")
+	gh := &reviewLevelFakeGitHub{pullErr: cause}
+	repo, err := github.ParseRepository("jerryfane/auto-agent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = sharedHeadReviewLevel(context.Background(), gh, home, repo, 9, reviewlevel.Decision{HeadSHA: lowRiskCLIHead, Level: reviewlevel.LevelBackground, Source: "jev"})
+	if !errors.Is(err, cause) || !strings.Contains(err.Error(), "#8") {
+		t.Fatalf("err = %v, want sibling #8 wrapping %v", err, cause)
+	}
+}
+
 // The low-risk merge gate sees the ratcheted level (#2674): a fresh level 2
 // after an earlier level 3, and a level 2 recorded for the exact head before
 // the ratchet existed, are both level 3, recorded once in status and log.

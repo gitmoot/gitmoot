@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -153,8 +154,9 @@ func lowRiskReviewLevel(home string, gh lowRiskReviewLevelGitHub, judge func() r
 // pull request at the head cannot be read and could change the status, the
 // status is left as it is.
 func publishLowRiskReviewLevel(ctx context.Context, gh lowRiskReviewLevelGitHub, home string, repo github.Repository, pr int, decision reviewlevel.Decision) {
-	shown, known := sharedHeadReviewLevel(ctx, gh, home, repo, pr, decision)
-	if !known {
+	shown, err := sharedHeadReviewLevel(ctx, gh, home, repo, pr, decision)
+	if err != nil {
+		log.Printf("low-risk merge gate: skipping %s status for %s#%d: %v", reviewLevelStatusContext, repo.FullName(), pr, err)
 		return
 	}
 	description := reviewLevelStatusDescription(shown)
@@ -192,14 +194,14 @@ func publishLowRiskReviewLevel(ctx context.Context, gh lowRiskReviewLevelGitHub,
 // came back counts again with that record. Candidates that could outrank this
 // decision are visited strictest first, then by number, and the first one
 // confirmed open at the head wins. When a lookup fails before a winner is
-// confirmed, known is false and the caller leaves the status alone: an
-// unknown neither replaces a stricter status nor restores a stale one. A
-// configured decision is shown as is, since the policy covers every pull
-// request of the repository. An unreadable record leaves this pull request's
-// decision.
-func sharedHeadReviewLevel(ctx context.Context, gh lowRiskReviewLevelGitHub, home string, repo github.Repository, pr int, decision reviewlevel.Decision) (shown reviewlevel.Decision, known bool) {
+// confirmed, it returns the contextual error and the caller logs it and leaves
+// the status alone: an unknown neither replaces a stricter status nor restores
+// a stale one. A configured decision is shown as is, since the policy covers
+// every pull request of the repository. An unreadable record leaves this pull
+// request's decision.
+func sharedHeadReviewLevel(ctx context.Context, gh lowRiskReviewLevelGitHub, home string, repo github.Repository, pr int, decision reviewlevel.Decision) (reviewlevel.Decision, error) {
 	if decision.Source == reviewlevel.SourceConfig {
-		return decision, true
+		return decision, nil
 	}
 	atHead := map[int]reviewLevelLogEntry{}
 	err := scanReviewLevelLog(home, func(entry reviewLevelLogEntry) {
@@ -208,34 +210,33 @@ func sharedHeadReviewLevel(ctx context.Context, gh lowRiskReviewLevelGitHub, hom
 		}
 	})
 	if err != nil {
-		return decision, true
+		return decision, nil
 	}
-	outranks := func(aPR int, a string, bPR int, b string) bool {
-		ra, rb := reviewlevel.Rank(a), reviewlevel.Rank(b)
-		return ra > rb || ra == rb && aPR < bPR
+	compare := func(aPR int, aLevel string, bPR int, bLevel string) int {
+		if c := cmp.Compare(reviewlevel.Rank(bLevel), reviewlevel.Rank(aLevel)); c != 0 {
+			return c
+		}
+		return cmp.Compare(aPR, bPR)
 	}
 	var candidates []int
 	for other, entry := range atHead {
-		if outranks(other, entry.Level, pr, decision.Level) {
+		if compare(other, entry.Level, pr, decision.Level) < 0 {
 			candidates = append(candidates, other)
 		}
 	}
 	slices.SortFunc(candidates, func(a, b int) int {
-		if outranks(a, atHead[a].Level, b, atHead[b].Level) {
-			return -1
-		}
-		return 1
+		return compare(a, atHead[a].Level, b, atHead[b].Level)
 	})
 	for _, other := range candidates {
 		pull, err := gh.GetPullRequest(ctx, repo, int64(other))
 		if err != nil {
-			return decision, false
+			return decision, fmt.Errorf("read sibling pull request #%d: %w", other, err)
 		}
 		if strings.EqualFold(pull.State, "open") && strings.EqualFold(strings.TrimSpace(pull.HeadSHA), decision.HeadSHA) {
-			return atHead[other].Decision, true
+			return atHead[other].Decision, nil
 		}
 	}
-	return decision, true
+	return decision, nil
 }
 
 // failedClosed reports a recorded level 3 that judged nothing; the gate asks

@@ -858,6 +858,9 @@ func TestOrgSeatStatusIncludesOwnReviewsOnMergedPRs(t *testing.T) {
 	// One second inside the window, written with a negative offset whose local
 	// date precedes the cutoff's UTC date, and with a leading space (#2773).
 	createReview("job-own-offset", "builder", "acme/other", 38, " 2026-11-26T23:00:01-13:00")
+	// Same offset with a leading tab: SQLite trim() does not strip tabs, so the
+	// SQL fast path must leave non-canonical timestamps to Go's exact filter (#2784).
+	createReview("job-own-tab-offset", "builder", "acme/other", 39, "\t2026-11-26T23:00:01-13:00")
 	_ = store.Close()
 
 	stubOrgSeatStatus(t, &fakeOrgSeatStatusGitHub{pulls: map[string]github.PullRequest{
@@ -882,6 +885,9 @@ func TestOrgSeatStatusIncludesOwnReviewsOnMergedPRs(t *testing.T) {
 	}
 	if _, ok := byID["job-own-offset"]; !ok {
 		t.Fatalf("job-own-offset is inside the window and must appear; reviews = %+v", got.Reviews.Items)
+	}
+	if _, ok := byID["job-own-tab-offset"]; !ok {
+		t.Fatalf("job-own-tab-offset is inside the window and must appear; reviews = %+v", got.Reviews.Items)
 	}
 	if r, ok := byID["job-own-post-merge"]; !ok || r.Repo != "acme/other" || r.PR != 35 {
 		t.Fatalf("own post-merge review = %+v (found=%v); reviews = %+v", r, ok, got.Reviews.Items)

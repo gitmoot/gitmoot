@@ -202,6 +202,7 @@ func (p *herdrOrgProvider) Snapshot(ctx context.Context) (org.Snapshot, error) {
 				resolved.AgentName = agent.Name
 				resolved.Session = strings.TrimSpace(agent.AgentSession.Value)
 				resolved.SessionKind = strings.TrimSpace(agent.AgentSession.Kind)
+				resolved.SessionLocalFile = resolved.Session != "" && isLocalOMPSessionKind(resolved.SessionKind)
 			}
 		}
 		bindings[role.Name] = resolved
@@ -262,6 +263,7 @@ func (p *herdrOrgProvider) remoteRole(
 		AgentName:   agent.Name,
 		Session:     strings.TrimSpace(agent.AgentSession.Value),
 		SessionKind: strings.TrimSpace(agent.AgentSession.Kind),
+		// SessionLocalFile stays false: federated sessions live on the remote machine.
 	}
 	if strings.TrimSpace(agent.Agent) != "" {
 		title := strings.TrimSpace(agent.TerminalTitleText)
@@ -289,6 +291,15 @@ func liveLocalAgents(agents []registeredAgent, unrestored map[string]bool) []org
 		})
 	}
 	return live
+}
+
+func isLocalOMPSessionKind(kind string) bool {
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "", "file", "path", "file_path", "session_file":
+		return true
+	default:
+		return false
+	}
 }
 
 func herdrTurnNumber(value *json.Number) *int64 {

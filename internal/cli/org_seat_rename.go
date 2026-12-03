@@ -41,7 +41,7 @@ func followRenamedOrgSeats(ctx context.Context, store *db.Store, configFile stri
 		if resolved.PaneID != "" && !resolved.Ambiguous {
 			// Any resolution replaces the proof and ends an alert episode; one
 			// without a session leaves no proof, so it is never followed.
-			if err := store.RecordOrgSeatAgentIdentity(ctx, role.Name, resolved.AgentName, resolved.PaneID, resolved.Session, seatSessionIsLocalFile(binding, resolved.SessionKind), now); err != nil {
+			if err := store.RecordOrgSeatAgentIdentity(ctx, role.Name, resolved.AgentName, resolved.PaneID, resolved.Session, resolved.SessionLocalFile, now); err != nil {
 				writeLine(stdout, "org seat %s identity record failed: %v", role.Name, err)
 			}
 			continue
