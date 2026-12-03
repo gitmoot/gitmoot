@@ -29,6 +29,8 @@ type reviewLevelFakeGitHub struct {
 	closed map[int64]bool
 	// heads overrides a pull request's head; the default is lowRiskCLIHead.
 	heads map[int64]string
+	// failPulls lists pull requests whose lookup fails.
+	failPulls map[int64]bool
 }
 
 func (f *reviewLevelFakeGitHub) show(input github.CommitStatusInput) {
@@ -51,6 +53,9 @@ func (f *reviewLevelFakeGitHub) GetCombinedStatus(_ context.Context, _ github.Re
 func (f *reviewLevelFakeGitHub) GetPullRequest(_ context.Context, _ github.Repository, number int64) (github.PullRequest, error) {
 	if f.pullErr != nil {
 		return github.PullRequest{}, f.pullErr
+	}
+	if f.failPulls[number] {
+		return github.PullRequest{}, errors.New("HTTP 502")
 	}
 	state := "open"
 	if f.closed[number] {

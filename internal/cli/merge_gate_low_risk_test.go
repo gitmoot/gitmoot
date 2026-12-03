@@ -249,6 +249,27 @@ func TestLowRiskReviewLevelSharedHeadShowsTheStrictestLevel(t *testing.T) {
 	}
 }
 
+// A sibling that cannot be read does not hide a stricter open sibling: the
+// strictest candidates are looked up first.
+func TestLowRiskReviewLevelSharedHeadLooksUpTheStrictestFirst(t *testing.T) {
+	home := t.TempDir()
+	now := time.Date(2026, 12, 3, 16, 0, 0, 0, time.UTC)
+	for pr, level := range map[int]string{8: reviewlevel.LevelBackground, 9: reviewlevel.LevelBackground, 10: reviewlevel.LevelRequired} {
+		if err := appendReviewLevelLog(home, "jerryfane/auto-agent", pr, reviewlevel.Decision{HeadSHA: lowRiskCLIHead, Level: level, Source: "jev"}, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	gh := &reviewLevelFakeGitHub{failPulls: map[int64]bool{8: true}}
+	gh.show(github.CommitStatusInput{SHA: lowRiskCLIHead, State: "success", Context: reviewLevelStatusContext, Description: "L2 background review"})
+	classify := lowRiskReviewLevel(home, gh, func() reviewlevel.Judge { return &lowRiskFailingJudge{} }, func() time.Time { return now })
+	if _, err := classify(context.Background(), "jerryfane/auto-agent", 9, lowRiskCLIHead); err != nil {
+		t.Fatal(err)
+	}
+	if len(gh.statuses) != 1 || !strings.HasPrefix(gh.statuses[0].Description, "L3 review before merge") {
+		t.Fatalf("statuses = %+v, want #10's level 3", gh.statuses)
+	}
+}
+
 // The low-risk merge gate sees the ratcheted level (#2674): a fresh level 2
 // after an earlier level 3, and a level 2 recorded for the exact head before
 // the ratchet existed, are both level 3, recorded once in status and log.

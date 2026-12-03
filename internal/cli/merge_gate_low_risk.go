@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"maps"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -100,8 +99,9 @@ func lowRiskReviewLevel(home string, gh lowRiskReviewLevelGitHub, judge func() r
 			log.Printf("low-risk merge gate: ignoring the configured review level for %s#%d: %v", repo.FullName(), pr, err)
 		}
 		if configured != "" {
-			// Recorded and posted once per head: settleReviewLevel skips a
-			// matching configured record under the record lock.
+			// Recorded once per head: settleReviewLevel skips a matching
+			// configured record under the record lock. The status is
+			// reconciled with GitHub on every poll, apart from the record.
 			input := reviewlevel.Input{Repo: repo.FullName(), PR: pr, HeadSHA: headSHA, ConfiguredLevel: configured}
 			return settle(reviewlevel.Decide(ctx, nil, jev.DefaultModel, input), true), nil
 		}
@@ -189,12 +189,14 @@ func publishLowRiskReviewLevel(ctx context.Context, gh lowRiskReviewLevelGitHub,
 // Another pull request's decision at the head is its newest judged record
 // there (judgedEntryAtHead, the record its own gate reuses). It counts while
 // GitHub shows the pull request open at the head; one that left the head and
-// came back counts again with that record. When a pull request that could
-// change the status cannot be read, known is false and the caller leaves the
-// status alone: an unknown neither replaces a stricter status nor restores a
-// stale one. A configured decision is shown as is, since the policy covers
-// every pull request of the repository. An unreadable record leaves this pull
-// request's decision.
+// came back counts again with that record. Candidates that could outrank this
+// decision are visited strictest first, then by number, and the first one
+// confirmed open at the head wins. When a lookup fails before a winner is
+// confirmed, known is false and the caller leaves the status alone: an
+// unknown neither replaces a stricter status nor restores a stale one. A
+// configured decision is shown as is, since the policy covers every pull
+// request of the repository. An unreadable record leaves this pull request's
+// decision.
 func sharedHeadReviewLevel(ctx context.Context, gh lowRiskReviewLevelGitHub, home string, repo github.Repository, pr int, decision reviewlevel.Decision) (shown reviewlevel.Decision, known bool) {
 	if decision.Source == reviewlevel.SourceConfig {
 		return decision, true
@@ -208,23 +210,32 @@ func sharedHeadReviewLevel(ctx context.Context, gh lowRiskReviewLevelGitHub, hom
 	if err != nil {
 		return decision, true
 	}
-	shown, shownPR := decision, pr
-	for _, other := range slices.Sorted(maps.Keys(atHead)) {
-		entry := atHead[other]
-		rank, shownRank := reviewlevel.Rank(entry.Level), reviewlevel.Rank(shown.Level)
-		if rank < shownRank || rank == shownRank && other > shownPR {
-			continue
+	outranks := func(aPR int, a string, bPR int, b string) bool {
+		ra, rb := reviewlevel.Rank(a), reviewlevel.Rank(b)
+		return ra > rb || ra == rb && aPR < bPR
+	}
+	var candidates []int
+	for other, entry := range atHead {
+		if outranks(other, entry.Level, pr, decision.Level) {
+			candidates = append(candidates, other)
 		}
+	}
+	slices.SortFunc(candidates, func(a, b int) int {
+		if outranks(a, atHead[a].Level, b, atHead[b].Level) {
+			return -1
+		}
+		return 1
+	})
+	for _, other := range candidates {
 		pull, err := gh.GetPullRequest(ctx, repo, int64(other))
 		if err != nil {
 			return decision, false
 		}
-		if !strings.EqualFold(pull.State, "open") || !strings.EqualFold(strings.TrimSpace(pull.HeadSHA), decision.HeadSHA) {
-			continue
+		if strings.EqualFold(pull.State, "open") && strings.EqualFold(strings.TrimSpace(pull.HeadSHA), decision.HeadSHA) {
+			return atHead[other].Decision, true
 		}
-		shown, shownPR = entry.Decision, other
 	}
-	return shown, true
+	return decision, true
 }
 
 // failedClosed reports a recorded level 3 that judged nothing; the gate asks
