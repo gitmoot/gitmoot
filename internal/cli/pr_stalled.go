@@ -366,12 +366,28 @@ type prStalledEnv struct {
 	// blockingSeverity resolves each repository's [review] blocking severity,
 	// so a verdict is classified by its effective decision (#2799).
 	blockingSeverity func(repo string) string
+	// configuredLevel is the repository's configured review level
+	// ([repos."owner/repo".review] level), "" when none or unreadable.
+	configuredLevel func(repo string) string
 }
 
 func newPRStalledEnv(ctx context.Context, store *db.Store, home string, gh prStalledGitHub) *prStalledEnv {
 	env := &prStalledEnv{gh: gh}
-	reviewConfig := loadReviewConfig(home)
+	// One parse serves both rules: blocking severity follows loadReviewConfig's
+	// fallback, while the level keeps its own error boundary, so an unrelated
+	// field error that resets the review policy cannot drop it.
+	parsed := config.ReviewConfig{}
+	reviewConfig := config.ReviewConfig{Global: config.DefaultReviewPolicy()}
+	if configFile := resolveConfigFile(home); configFile != "" {
+		var err error
+		parsed, err = config.LoadReviewConfig(config.Paths{ConfigFile: configFile})
+		reviewConfig = reviewPolicyConfig(parsed, err)
+	}
 	env.blockingSeverity = func(repo string) string { return reviewConfig.For(repo).BlockingSeverity }
+	env.configuredLevel = func(repo string) string {
+		level, _ := parsed.ReviewLevel(repo)
+		return level
+	}
 	var once sync.Once
 	var histories map[string]map[int][]reviewLevelLogEntry
 	var historyErr error
@@ -424,11 +440,21 @@ func evaluateStalledPullRequests(ctx context.Context, store *db.Store, env *prSt
 	if err != nil {
 		return report, err
 	}
-	histories, historyErr := env.levels()
-	levelsByPR := histories[strings.ToLower(repo)]
+	configured := ""
+	if env.configuredLevel != nil {
+		configured = env.configuredLevel(repo)
+	}
+	// A configured level needs no history: it is not ratcheted.
+	var levelsByPR map[int][]reviewLevelLogEntry
+	var historyErr error
+	if configured == "" {
+		var histories map[string]map[int][]reviewLevelLogEntry
+		histories, historyErr = env.levels()
+		levelsByPR = histories[strings.ToLower(repo)]
+	}
 	for _, pr := range facts.PullRequests {
-		f := prStallFacts{Repo: repo, PR: pr}
-		if historyErr == nil {
+		f := prStallFacts{Repo: repo, PR: pr, Level: configured}
+		if configured == "" && historyErr == nil {
 			f.Level = prLevelAtHead(levelsByPR[pr.Number], pr.HeadSHA)
 		}
 		review := reviews[prHeadKey(pr.Number, pr.HeadSHA)]
@@ -506,9 +532,10 @@ func pullRequestAttributedRole(ctx context.Context, store *db.Store, repo string
 }
 
 // prLevelAtHead is the ratcheted review level recorded at head, or "" when no
-// level was recorded at it.
+// level was judged at it. A configured level recorded earlier is skipped: the
+// caller uses the current setting, and without one the head's judgement holds.
 func prLevelAtHead(history []reviewLevelLogEntry, head string) string {
-	entry, ok := latestReviewLevelEntryAtHead(history, head)
+	entry, ok := latestJudgedEntryAtHead(history, head)
 	if !ok {
 		return ""
 	}

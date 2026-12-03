@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gitmoot/gitmoot/internal/reviewlevel"
 	"github.com/gitmoot/gitmoot/internal/reviewseverity"
 )
 
@@ -220,6 +221,10 @@ func (p ReviewPolicy) FindingsAreAdvisory() bool {
 type ReviewConfig struct {
 	Global ReviewPolicy
 	repos  map[string]reviewPolicyOverride
+	// levelMisplaced reports a `level` key in the global [review] section.
+	// It is kept out of the joined load error so it never resets unrelated
+	// review controls; only ReviewLevel returns it.
+	levelMisplaced error
 }
 
 type reviewConfigFieldError struct {
@@ -294,6 +299,11 @@ type reviewPolicyOverride struct {
 	// read; ReviewExecution then refuses rather than allow execution.
 	execution    string
 	executionErr error
+	// level is the repository's configured review level, empty when unset.
+	// levelErr is why the declaration could not be read; ReviewLevel then
+	// returns it and callers keep the normal rules (fixed paths, then JEV).
+	level    string
+	levelErr error
 }
 
 // Review execution policy (#2364). "allowed" is the default: a reviewer may
@@ -338,6 +348,48 @@ func LoadReviewExecution(paths Paths, repo string) (string, error) {
 		return "", misplaced
 	}
 	return cfg.ReviewExecution(repo)
+}
+
+// ReviewLevel returns the review level configured for repo in
+// [repos."owner/repo".review] level, or "" when none is set. It wins over the
+// fixed-path rule and JEV. The repository name matches case-insensitively, as
+// GitHub's does. A value that could not be read, sections in different casing
+// that disagree, a `level` in the global [review] section, or a level set for
+// a repository that always requires review before merge, is an error; the
+// caller then decides as if no level were set.
+func (c ReviewConfig) ReviewLevel(repo string) (string, error) {
+	if c.levelMisplaced != nil {
+		return "", c.levelMisplaced
+	}
+	repo = strings.TrimSpace(repo)
+	level, declared := "", ""
+	for name, override := range c.repos {
+		if !strings.EqualFold(name, repo) || (override.level == "" && override.levelErr == nil) {
+			continue
+		}
+		if override.levelErr != nil {
+			return "", fmt.Errorf("[repos.%q.review] %w", name, override.levelErr)
+		}
+		if declared != "" && override.level != level {
+			return "", fmt.Errorf("[repos.%q.review] and [repos.%q.review] set different levels for the same repository", declared, name)
+		}
+		level, declared = override.level, name
+	}
+	if level != "" && reviewlevel.AlwaysReviewRepo(repo) {
+		return "", fmt.Errorf("[repos.%q.review] level %q is refused: %s always requires review before merge", declared, level, repo)
+	}
+	return level, nil
+}
+
+// LoadReviewLevel reads repo's configured review level from the config file.
+// A config file that cannot be read is an error. A field error in an
+// unrelated key does not affect this answer and is ignored here.
+func LoadReviewLevel(paths Paths, repo string) (string, error) {
+	cfg, err := LoadReviewConfig(paths)
+	if err != nil && cfg.repos == nil {
+		return "", fmt.Errorf("load review level: %w", err)
+	}
+	return cfg.ReviewLevel(repo)
 }
 
 // findReviewConfigFieldError returns the first field error for field in a
@@ -479,6 +531,10 @@ func LoadReviewConfig(paths Paths) (ReviewConfig, error) {
 		key = strings.TrimSpace(key)
 		value = strings.TrimSpace(value)
 		if repo == "" {
+			if key == "level" {
+				cfg.levelMisplaced = fmt.Errorf("[review] level is repository-scoped: set it in [repos.\"owner/repo\".review]")
+				continue
+			}
 			if err := applyReviewPolicyField(&cfg.Global, key, value); err != nil {
 				parseErrors = append(parseErrors, &reviewConfigFieldError{
 					section: "[review]", field: key, err: err,
@@ -763,6 +819,20 @@ func applyReviewPolicyOverrideField(override *reviewPolicyOverride, key string, 
 			return nil
 		}
 		override.execution = parsed
+		return nil
+	case "level":
+		// On the repository only, like execution: an unreadable level is
+		// reported by ReviewLevel and the normal rules apply.
+		parsed, err := parseConfigString(value)
+		parsed = strings.TrimSpace(parsed)
+		if err == nil && !reviewlevel.ValidLevel(parsed) {
+			err = fmt.Errorf("unsupported level %q: use %q, %q or %q", parsed, reviewlevel.LevelNoReview, reviewlevel.LevelBackground, reviewlevel.LevelRequired)
+		}
+		if err != nil {
+			override.level, override.levelErr = "", fmt.Errorf("level: %w", err)
+			return nil
+		}
+		override.level, override.levelErr = parsed, nil
 		return nil
 	default:
 		return nil

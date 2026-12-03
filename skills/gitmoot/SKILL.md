@@ -176,6 +176,13 @@ deploy config, `package.json`, `go.mod`, `AGENTS.md` and skills, is judged by
 JEV, which asks for review before merge on deploy, CI, merge or review-rule
 changes.
 
+A repository can have its level set in config, for every pull request:
+`level = "level2_background"` (or `level1_no_review`, `level3_required`) under
+`[repos."owner/repo".review]`. It wins over the fixed paths and JEV, is not
+held up by an earlier level of the pull request, and `reason:` says `config:`.
+It is refused for `gitmoot/gitmoot`, which always needs review; an invalid
+value prints a warning and the normal rules apply.
+
 A pull request's level never drops: if an earlier head of it, or an earlier
 run on the same head, was judged higher, that level holds. `reason:` then says
 `ratchet:` and names the earlier decision (head, time, reason) and this head's

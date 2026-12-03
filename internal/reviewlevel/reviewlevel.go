@@ -2,10 +2,11 @@
 // review before merge, a review after merge, or none (gitmoot/gitmoot#2265).
 //
 // Fixed rules come first and never call the model: gitmoot/gitmoot is always
-// reviewed, and a small set of paths (CI workflows, migrations, dependency
-// lockfiles, Gitmoot's merge gate and credential gateway; never an example or
-// sample file) always is. Everything else is judged by JEV on the diff itself. Every failure
-// to judge decides "review before merge".
+// reviewed, a repository can have its level set in config, and a small set of
+// paths (CI workflows, migrations, dependency lockfiles, Gitmoot's merge gate and
+// credential gateway; never an example or sample file) always is reviewed.
+// Everything else is judged by JEV on the diff itself. Every failure to judge
+// decides "review before merge".
 package reviewlevel
 
 import (
@@ -92,6 +93,10 @@ type Input struct {
 	Title   string
 	HeadSHA string
 	Files   []File
+	// ConfiguredLevel is the level set for Repo in config
+	// ([repos."owner/repo".review] level), "" when none. It wins over the
+	// fixed paths and JEV, never over AlwaysReviewRepos.
+	ConfiguredLevel string
 }
 
 // Decision is the chosen level and why.
@@ -136,7 +141,16 @@ const (
 	// SourceHistoryLocked: the record of earlier decisions stayed locked by
 	// another writer, so this decision could not be ratcheted against it.
 	SourceHistoryLocked = "history_locked"
+	// SourceConfig: the repository's level is set in config. It is a policy,
+	// not a judgement of the pull request, so the ratchet neither holds it
+	// down to an earlier level nor lets it hold a later one.
+	SourceConfig = "config"
 )
+
+// ValidLevel reports whether level is one of the three review levels.
+func ValidLevel(level string) bool {
+	return Rank(level) > 0
+}
 
 // Record is one earlier decision for a pull request, as recorded.
 type Record struct {
@@ -157,7 +171,9 @@ func RealJudgement(source string) bool {
 	return false
 }
 
-func levelRank(level string) int {
+// Rank orders levels by how much review they ask for before merge; a value
+// that is not a level ranks below level 1.
+func Rank(level string) int {
 	switch level {
 	case LevelNoReview:
 		return 1
@@ -173,14 +189,19 @@ func levelRank(level string) int {
 // an earlier real judgement of the same pull request (history, oldest first,
 // any head) had a higher level. Then it returns that level, source
 // SourceRatchet, naming the newest such decision, with fresh kept in Judged.
+// A configured level (SourceConfig) is returned as is: the repository's
+// policy replaces earlier judgements of its pull requests.
 func Ratchet(fresh Decision, history []Record) Decision {
+	if fresh.Source == SourceConfig {
+		return fresh
+	}
 	var hold *Record
 	for i := range history {
 		record := &history[i]
-		if !RealJudgement(record.Source) || levelRank(record.Level) <= levelRank(fresh.Level) {
+		if !RealJudgement(record.Source) || Rank(record.Level) <= Rank(fresh.Level) {
 			continue
 		}
-		if hold == nil || levelRank(record.Level) >= levelRank(hold.Level) {
+		if hold == nil || Rank(record.Level) >= Rank(hold.Level) {
 			hold = record
 		}
 	}
@@ -199,9 +220,10 @@ func Ratchet(fresh Decision, history []Record) Decision {
 // HistoryUnavailable fails closed when the earlier decisions could not be
 // consulted (source SourceHistoryUnreadable or SourceHistoryLocked, why says
 // what failed): a fresh level below level 3 becomes level 3. fresh may be
-// empty when nothing was judged.
+// empty when nothing was judged. A configured level does not depend on the
+// history, so it is returned as is.
 func HistoryUnavailable(fresh Decision, source, why string) Decision {
-	if fresh.Level == LevelRequired {
+	if fresh.Level == LevelRequired || fresh.Source == SourceConfig {
 		return fresh
 	}
 	held := fresh
@@ -267,6 +289,9 @@ func Questions() map[string]jev.Question {
 // Decide chooses the review level for one head. It never returns an error:
 // anything that prevents a judgement decides review before merge.
 func Decide(ctx context.Context, judge Judge, model string, in Input) Decision {
+	if configured := strings.TrimSpace(in.ConfiguredLevel); configured != "" && !AlwaysReviewRepo(in.Repo) {
+		return configuredDecision(in, configured)
+	}
 	state, complete := BuildState(in)
 	decision := Decision{HeadSHA: in.HeadSHA, DiffComplete: complete}
 	required := func(source, reason string) Decision {
@@ -319,6 +344,22 @@ func Decide(ctx context.Context, judge Judge, model string, in Input) Decision {
 	}
 	decision.Level, decision.Source = level.Choice, "jev"
 	decision.Reason = fmt.Sprintf("impact judged by JEV (risk p=%.2f)", risk)
+	return decision
+}
+
+// configuredDecision is the decision for a level set in config. The diff is
+// not inspected, so its completeness is not asserted; a level that is not one
+// of the three decides review before merge.
+func configuredDecision(in Input, configured string) Decision {
+	decision := Decision{HeadSHA: in.HeadSHA}
+	if !ValidLevel(configured) {
+		decision.Level, decision.Source = LevelRequired, "config_invalid"
+		decision.Reason = fmt.Sprintf("configured level %q is not a review level", configured)
+		return decision
+	}
+	repo := strings.TrimSpace(in.Repo)
+	decision.Level, decision.Source = configured, SourceConfig
+	decision.Reason = fmt.Sprintf("level set for %s in [repos.%q.review]", repo, repo)
 	return decision
 }
 

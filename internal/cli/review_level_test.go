@@ -21,13 +21,51 @@ type reviewLevelFakeGitHub struct {
 	pullErr  error
 	files    []github.PullRequestFile
 	statuses []github.CommitStatusInput
+	// failStatuses fails that many status writes before accepting one.
+	failStatuses int
+	// shown is the newest status per head and context, as GitHub shows it.
+	shown map[string]github.CommitStatusInput
+	// closed lists pull requests GitHub shows closed; the rest are open.
+	closed map[int64]bool
+	// heads overrides a pull request's head; the default is lowRiskCLIHead.
+	heads map[int64]string
+	// failPulls lists pull requests whose lookup fails.
+	failPulls map[int64]bool
 }
 
-func (f *reviewLevelFakeGitHub) GetPullRequest(context.Context, github.Repository, int64) (github.PullRequest, error) {
+func (f *reviewLevelFakeGitHub) show(input github.CommitStatusInput) {
+	if f.shown == nil {
+		f.shown = map[string]github.CommitStatusInput{}
+	}
+	f.shown[input.SHA+"\x00"+input.Context] = input
+}
+
+func (f *reviewLevelFakeGitHub) GetCombinedStatus(_ context.Context, _ github.Repository, ref string) (github.CombinedStatus, error) {
+	var combined github.CombinedStatus
+	for _, input := range f.shown {
+		if input.SHA == ref {
+			combined.Statuses = append(combined.Statuses, github.CommitStatus{State: input.State, Context: input.Context, Description: input.Description})
+		}
+	}
+	return combined, nil
+}
+
+func (f *reviewLevelFakeGitHub) GetPullRequest(_ context.Context, _ github.Repository, number int64) (github.PullRequest, error) {
 	if f.pullErr != nil {
 		return github.PullRequest{}, f.pullErr
 	}
-	return github.PullRequest{Title: "Change", HeadSHA: "0123456789abcdef0123456789abcdef01234567"}, nil
+	if f.failPulls[number] {
+		return github.PullRequest{}, errors.New("HTTP 502")
+	}
+	state := "open"
+	if f.closed[number] {
+		state = "closed"
+	}
+	head := "0123456789abcdef0123456789abcdef01234567"
+	if f.heads[number] != "" {
+		head = f.heads[number]
+	}
+	return github.PullRequest{Title: "Change", State: state, HeadSHA: head}, nil
 }
 
 func (f *reviewLevelFakeGitHub) ListPullRequestFiles(context.Context, github.Repository, int64) ([]github.PullRequestFile, error) {
@@ -35,7 +73,12 @@ func (f *reviewLevelFakeGitHub) ListPullRequestFiles(context.Context, github.Rep
 }
 
 func (f *reviewLevelFakeGitHub) CreateCommitStatus(_ context.Context, input github.CommitStatusInput) (github.CommitStatus, error) {
+	if f.failStatuses > 0 {
+		f.failStatuses--
+		return github.CommitStatus{}, errors.New("HTTP 502")
+	}
 	f.statuses = append(f.statuses, input)
+	f.show(input)
 	return github.CommitStatus{}, nil
 }
 
@@ -370,6 +413,68 @@ func TestReviewLevelLockedRecordFailsClosed(t *testing.T) {
 			}
 			if _, err := os.Stat(filepath.Join(config.PathsForHome(home).Home, reviewLevelLogName)); !errors.Is(err, os.ErrNotExist) {
 				t.Fatalf("log stat err = %v, want nothing appended", err)
+			}
+		})
+	}
+}
+
+func writeReviewLevelConfig(t *testing.T, home, body string) {
+	t.Helper()
+	paths := config.PathsForHome(home)
+	if err := os.MkdirAll(filepath.Dir(paths.ConfigFile), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(paths.ConfigFile, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A level configured for the repository wins over a fixed path and over an
+// earlier fixed-path level 3 of the same pull request, without calling JEV;
+// for gitmoot/gitmoot it is refused with a warning and the repo rule holds.
+func TestReviewLevelConfiguredLevel(t *testing.T) {
+	cases := []struct {
+		name       string
+		repo       string
+		wantLevel  string
+		wantSource string
+		wantStatus string
+		wantWarn   string
+	}{
+		{"configured level 2 wins over a migration", "jerryfane/auto-agent", reviewlevel.LevelBackground, reviewlevel.SourceConfig, "L2 background review", ""},
+		{"gitmoot/gitmoot stays level 3", "gitmoot/gitmoot", reviewlevel.LevelRequired, "repo", "L3 review before merge (repo)", "always requires review before merge"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gh := &reviewLevelFakeGitHub{files: []github.PullRequestFile{
+				{Filename: "apps/api/prisma/migrations/1_init/migration.sql", Patch: "+create table x();"},
+				{Filename: ".github/workflows/ci.yml", Patch: "+x"},
+			}}
+			judge := &reviewLevelCountingJudge{}
+			stubReviewLevel(t, gh, judge)
+			home := t.TempDir()
+			writeReviewLevelConfig(t, home, "[repos.\""+tc.repo+"\".review]\nlevel = \"level2_background\"\n")
+			seedReviewLevelLog(t, home, reviewLevelSeed{tc.repo, 8, reviewLevelEarlierHead, reviewlevel.LevelRequired, "path"})
+
+			var stdout, stderr bytes.Buffer
+			if code := Run([]string{"review", "level", "--repo", tc.repo, "--pr", "8", "--json", "--home", home}, &stdout, &stderr); code != 0 {
+				t.Fatalf("exit = %d, stderr = %s", code, stderr.String())
+			}
+			var got reviewlevel.Decision
+			if err := json.Unmarshal(stdout.Bytes(), &got); err != nil {
+				t.Fatalf("%v: %s", err, stdout.String())
+			}
+			if got.Level != tc.wantLevel || got.Source != tc.wantSource || got.HeldBy != nil {
+				t.Fatalf("decision = %+v, want %s/%s", got, tc.wantLevel, tc.wantSource)
+			}
+			if judge.calls != 0 {
+				t.Fatalf("JEV called %d times", judge.calls)
+			}
+			if len(gh.statuses) != 1 || !strings.HasPrefix(gh.statuses[0].Description, tc.wantStatus) {
+				t.Fatalf("statuses = %+v, want one starting %q", gh.statuses, tc.wantStatus)
+			}
+			if tc.wantWarn == "" && stderr.Len() != 0 || !strings.Contains(stderr.String(), tc.wantWarn) {
+				t.Fatalf("stderr = %q, want %q", stderr.String(), tc.wantWarn)
 			}
 		})
 	}

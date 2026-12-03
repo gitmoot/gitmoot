@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"os"
 	"reflect"
 	"strings"
 	"testing"
@@ -483,5 +484,53 @@ func TestPRStalledReportsTruncatedChecks(t *testing.T) {
 	printPRStalled(&out, []prStalledReport{report})
 	if !strings.Contains(out.String(), "checks truncated") || !strings.Contains(out.String(), "#7") {
 		t.Fatalf("output %q does not show #7's truncated checks", out.String())
+	}
+}
+
+// The stalled-PR evaluator uses the repository's current configured level, not
+// an earlier fixed-path level 3; once the setting is gone, a configured level
+// recorded at the head no longer counts and the head's own judgement holds.
+func TestPRStalledUsesConfiguredLevel(t *testing.T) {
+	const repo = "jerryfane/auto-agent"
+	for _, tc := range []struct {
+		name      string
+		configure bool
+		wantState string
+		wantLevel string
+	}{
+		{"configured level 2", true, prStallGreenNotMerged, prStallLevelLabel(reviewlevel.LevelBackground)},
+		{"setting removed", false, prStallAwaitingReview, prStallLevelLabel(reviewlevel.LevelRequired)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home, store, gh := stalledSweepFixture(t)
+			ctx := context.Background()
+			if tc.configure {
+				f, err := os.OpenFile(config.PathsForHome(home).ConfigFile, os.O_WRONLY|os.O_APPEND, 0o600)
+				if err != nil {
+					t.Fatal(err)
+				}
+				// An unrelated bad field elsewhere must not drop the level.
+				_, err = f.WriteString("\n[repos.\"other/repo\".review]\nnative_fanout_enabled = maybe\n[repos.\"Jerryfane/Auto-Agent\".review]\nlevel = \"level2_background\"\n")
+				if closeErr := f.Close(); err == nil {
+					err = closeErr
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			seedReviewLevelLog(t, home,
+				reviewLevelSeed{repo, 7, stallHeadA, reviewlevel.LevelRequired, "path"},
+				reviewLevelSeed{repo, 7, stallHeadA, reviewlevel.LevelBackground, reviewlevel.SourceConfig},
+			)
+			pull := greenStallFacts(72 * time.Hour).PR
+			gh.pulls = []github.PullRequestFacts{pull}
+			report, err := evaluateStalledPullRequests(ctx, store, newPRStalledEnv(ctx, store, home, gh), repo, config.DefaultPRStalledPolicy(), stallNow)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(report.Stalled) != 1 || report.Stalled[0].State != tc.wantState || report.Stalled[0].Level != tc.wantLevel {
+				t.Fatalf("stalled = %+v, want %s at %s", report.Stalled, tc.wantState, tc.wantLevel)
+			}
+		})
 	}
 }

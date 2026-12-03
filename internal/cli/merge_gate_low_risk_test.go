@@ -88,6 +88,188 @@ func TestLowRiskReviewLevelUsesRecordedExactHeadDecision(t *testing.T) {
 	}
 }
 
+// The low-risk gate takes a configured level over a fixed-path level 3 already
+// recorded at the exact head, without reading the pull request or calling JEV,
+// records it once, and reuses it on the next poll. Once the setting is gone the
+// recorded configured level is not reused: the head is judged again.
+func TestLowRiskReviewLevelUsesConfiguredLevel(t *testing.T) {
+	home := t.TempDir()
+	now := time.Date(2026, 12, 3, 16, 0, 0, 0, time.UTC)
+	writeReviewLevelConfig(t, home, "[repos.\"jerryfane/auto-agent\".review]\nlevel = \"level2_background\"\n")
+	if err := appendReviewLevelLog(home, "jerryfane/auto-agent", 8, reviewlevel.Decision{HeadSHA: lowRiskCLIHead, Level: reviewlevel.LevelRequired, Source: "path"}, now); err != nil {
+		t.Fatal(err)
+	}
+	gh := &reviewLevelFakeGitHub{pullErr: errors.New("pull request must not be read")}
+	judge := &lowRiskFailingJudge{}
+	classify := lowRiskReviewLevel(home, gh, func() reviewlevel.Judge { return judge }, func() time.Time { return now })
+	for poll := 1; poll <= 2; poll++ {
+		decision, err := classify(context.Background(), "jerryfane/auto-agent", 8, lowRiskCLIHead)
+		if err != nil || decision.Level != reviewlevel.LevelBackground || decision.Source != reviewlevel.SourceConfig || judge.calls != 0 {
+			t.Fatalf("poll %d: decision = %+v err = %v calls = %d; want the configured level 2", poll, decision, err, judge.calls)
+		}
+	}
+	if len(gh.statuses) != 1 || !strings.HasPrefix(gh.statuses[0].Description, "L2 background review") {
+		t.Fatalf("statuses = %+v, want one level 2 status", gh.statuses)
+	}
+	history, err := reviewLevelHistory(home, "jerryfane/auto-agent", 8)
+	if err != nil || len(history) != 2 || history[1].Source != reviewlevel.SourceConfig {
+		t.Fatalf("history = %+v err = %v, want the configured level recorded once", history, err)
+	}
+
+	// Removing the setting records and posts the head's own level 3 once;
+	// an invalid setting afterwards changes nothing further. GitHub keeps
+	// showing the status posted above.
+	shown := &reviewLevelFakeGitHub{files: []github.PullRequestFile{{Filename: ".github/workflows/ci.yml", Patch: "+x"}}, shown: gh.shown}
+	for i, body := range []string{"", "[repos.\"jerryfane/auto-agent\".review]\nlevel = \"level2\"\n"} {
+		writeReviewLevelConfig(t, home, body)
+		gh := shown
+		gh.statuses = nil
+		classify := lowRiskReviewLevel(home, gh, func() reviewlevel.Judge { return judge }, func() time.Time { return now })
+		decision, err := classify(context.Background(), "jerryfane/auto-agent", 8, lowRiskCLIHead)
+		if err != nil || decision.Level != reviewlevel.LevelRequired || decision.Source != "path" {
+			t.Fatalf("config %q: decision = %+v err = %v; want the head judged level 3 by its fixed path", body, decision, err)
+		}
+		wantStatuses := 0
+		if i == 0 {
+			wantStatuses = 1
+		}
+		if len(gh.statuses) != wantStatuses || (wantStatuses == 1 && !strings.HasPrefix(gh.statuses[0].Description, "L3 review before merge")) {
+			t.Fatalf("config %q: statuses = %+v, want %d level 3 status", body, gh.statuses, wantStatuses)
+		}
+	}
+}
+
+// A status write that fails after the decision was recorded is retried on the
+// next poll, and a status another writer replaced is corrected: publication is
+// reconciled against the status GitHub shows, not the audit record.
+func TestLowRiskReviewLevelRetriesAFailedStatusWrite(t *testing.T) {
+	home := t.TempDir()
+	now := time.Date(2026, 12, 3, 16, 0, 0, 0, time.UTC)
+	if err := appendReviewLevelLog(home, "jerryfane/auto-agent", 8, reviewlevel.Decision{HeadSHA: lowRiskCLIHead, Level: reviewlevel.LevelRequired, Source: "path"}, now); err != nil {
+		t.Fatal(err)
+	}
+	writeReviewLevelConfig(t, home, "[repos.\"jerryfane/auto-agent\".review]\nlevel = \"level2_background\"\n")
+	gh := &reviewLevelFakeGitHub{files: []github.PullRequestFile{{Filename: ".github/workflows/ci.yml", Patch: "+x"}}, failStatuses: 1}
+	judge := &lowRiskFailingJudge{}
+	classify := lowRiskReviewLevel(home, gh, func() reviewlevel.Judge { return judge }, func() time.Time { return now })
+	poll := func(want string) {
+		t.Helper()
+		if _, err := classify(context.Background(), "jerryfane/auto-agent", 8, lowRiskCLIHead); err != nil {
+			t.Fatal(err)
+		}
+		if n := len(gh.statuses); want == "" && n != 0 || want != "" && (n == 0 || !strings.HasPrefix(gh.statuses[n-1].Description, want)) {
+			t.Fatalf("statuses = %+v, want the last starting %q", gh.statuses, want)
+		}
+	}
+	poll("")                     // recorded; the status write fails
+	poll("L2 background review") // nothing new to record; the status is published
+	gh.statuses = nil
+	poll("") // already published: no repeat
+
+	// Removing the setting: the first L3 write fails, the next poll publishes it.
+	writeReviewLevelConfig(t, home, "")
+	gh.failStatuses = 1
+	poll("")
+	poll("L3 review before merge")
+
+	// `gitmoot review level` run while the setting was briefly back posts L2
+	// over the gate's L3; the next poll restores L3.
+	gh.statuses = nil
+	gh.show(github.CommitStatusInput{SHA: lowRiskCLIHead, State: "success", Context: reviewLevelStatusContext, Description: "L2 background review"})
+	poll("L3 review before merge")
+	gh.statuses = nil
+	poll("")
+}
+
+// Pull requests sharing a head share its status: polling one at level 2 does
+// not replace the level 3 advice of another open at the same head, even when
+// that one left the head and came back or cannot be read, and stops deferring
+// to it once it is closed, has moved on, or the repository sets a level.
+func TestLowRiskReviewLevelSharedHeadShowsTheStrictestLevel(t *testing.T) {
+	const otherHead = "fedcba9876543210fedcba9876543210fedcba98"
+	movedOn := &reviewlevel.Decision{HeadSHA: otherHead, Level: reviewlevel.LevelBackground, Source: "jev"}
+	for _, tc := range []struct {
+		name    string
+		closed  bool
+		later   *reviewlevel.Decision
+		head    string
+		pullErr error
+		config  string
+		// shown is the status GitHub shows before the poll; default level 3.
+		shown string
+		want  string
+	}{
+		{name: "open at the head", want: ""},
+		{name: "back at the head", later: movedOn, want: ""},
+		{name: "lookup fails", pullErr: errors.New("HTTP 502"), want: ""},
+		{name: "lookup fails after level 2 was shown", pullErr: errors.New("HTTP 502"), shown: "L2 background review: merge after checks pass, then run gitmoot review request --post-merge", want: ""},
+		{name: "closed", closed: true, want: "L2 background review"},
+		{name: "moved to another head", later: movedOn, head: otherHead, want: "L2 background review"},
+		{name: "repository level set", config: "[repos.\"jerryfane/auto-agent\".review]\nlevel = \"level2_background\"\n", want: "L2 background review"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			now := time.Date(2026, 12, 3, 16, 0, 0, 0, time.UTC)
+			entries := []struct {
+				pr       int
+				decision reviewlevel.Decision
+			}{
+				{8, reviewlevel.Decision{HeadSHA: lowRiskCLIHead, Level: reviewlevel.LevelRequired, Source: "path"}},
+				{9, reviewlevel.Decision{HeadSHA: lowRiskCLIHead, Level: reviewlevel.LevelBackground, Source: "jev"}},
+			}
+			if tc.later != nil {
+				entries = append(entries, struct {
+					pr       int
+					decision reviewlevel.Decision
+				}{8, *tc.later})
+			}
+			for _, entry := range entries {
+				if err := appendReviewLevelLog(home, "jerryfane/auto-agent", entry.pr, entry.decision, now); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.config != "" {
+				writeReviewLevelConfig(t, home, tc.config)
+			}
+			gh := &reviewLevelFakeGitHub{closed: map[int64]bool{8: tc.closed}, heads: map[int64]string{8: tc.head}, pullErr: tc.pullErr}
+			shown := "L3 review before merge (path)"
+			if tc.shown != "" {
+				shown = tc.shown
+			}
+			gh.show(github.CommitStatusInput{SHA: lowRiskCLIHead, State: "success", Context: reviewLevelStatusContext, Description: shown})
+			classify := lowRiskReviewLevel(home, gh, func() reviewlevel.Judge { return &lowRiskFailingJudge{} }, func() time.Time { return now })
+			decision, err := classify(context.Background(), "jerryfane/auto-agent", 9, lowRiskCLIHead)
+			if err != nil || decision.Level != reviewlevel.LevelBackground {
+				t.Fatalf("decision = %+v err = %v, want #9's own level 2", decision, err)
+			}
+			if n := len(gh.statuses); tc.want == "" && n != 0 || tc.want != "" && (n != 1 || !strings.HasPrefix(gh.statuses[0].Description, tc.want)) {
+				t.Fatalf("statuses = %+v, want %q", gh.statuses, tc.want)
+			}
+		})
+	}
+}
+
+// A sibling that cannot be read does not hide a stricter open sibling: the
+// strictest candidates are looked up first.
+func TestLowRiskReviewLevelSharedHeadLooksUpTheStrictestFirst(t *testing.T) {
+	home := t.TempDir()
+	now := time.Date(2026, 12, 3, 16, 0, 0, 0, time.UTC)
+	for pr, level := range map[int]string{8: reviewlevel.LevelBackground, 9: reviewlevel.LevelBackground, 10: reviewlevel.LevelRequired} {
+		if err := appendReviewLevelLog(home, "jerryfane/auto-agent", pr, reviewlevel.Decision{HeadSHA: lowRiskCLIHead, Level: level, Source: "jev"}, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	gh := &reviewLevelFakeGitHub{failPulls: map[int64]bool{8: true}}
+	gh.show(github.CommitStatusInput{SHA: lowRiskCLIHead, State: "success", Context: reviewLevelStatusContext, Description: "L2 background review"})
+	classify := lowRiskReviewLevel(home, gh, func() reviewlevel.Judge { return &lowRiskFailingJudge{} }, func() time.Time { return now })
+	if _, err := classify(context.Background(), "jerryfane/auto-agent", 9, lowRiskCLIHead); err != nil {
+		t.Fatal(err)
+	}
+	if len(gh.statuses) != 1 || !strings.HasPrefix(gh.statuses[0].Description, "L3 review before merge") {
+		t.Fatalf("statuses = %+v, want #10's level 3", gh.statuses)
+	}
+}
+
 // The low-risk merge gate sees the ratcheted level (#2674): a fresh level 2
 // after an earlier level 3, and a level 2 recorded for the exact head before
 // the ratchet existed, are both level 3, recorded once in status and log.

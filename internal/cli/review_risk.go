@@ -27,7 +27,12 @@ func loadReviewConfig(home string) config.ReviewConfig {
 	if cfg == "" {
 		return config.ReviewConfig{Global: config.DefaultReviewPolicy()}
 	}
-	policy, err := config.LoadReviewConfig(config.Paths{ConfigFile: cfg})
+	return reviewPolicyConfig(config.LoadReviewConfig(config.Paths{ConfigFile: cfg}))
+}
+
+// reviewPolicyConfig applies loadReviewConfig's error rule to one parse of the
+// config file, so a caller that also needs the parse itself reads the file once.
+func reviewPolicyConfig(policy config.ReviewConfig, err error) config.ReviewConfig {
 	if err != nil && !config.ReviewConfigErrorsOnlyBlockingSeverity(err) {
 		failClosed := config.DefaultReviewPolicy()
 		failClosed.RoundCap = 0
