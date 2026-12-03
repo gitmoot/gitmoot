@@ -16,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/gitmoot/gitmoot/internal/config"
 	"github.com/gitmoot/gitmoot/internal/db"
 	"github.com/gitmoot/gitmoot/internal/github"
 	"github.com/gitmoot/gitmoot/internal/hubclient"
@@ -132,6 +133,11 @@ func decideReviewLevel(ctx context.Context, home string, repo github.Repository,
 		return reviewlevel.Decision{}, err
 	}
 	input := reviewlevel.Input{Repo: repo.FullName(), PR: pr, Title: pull.Title, HeadSHA: pull.HeadSHA}
+	configured, err := configuredReviewLevel(home, repo.FullName())
+	if err != nil {
+		fmt.Fprintf(warn, "warning: ignoring the configured review level: %v\n", err)
+	}
+	input.ConfiguredLevel = configured
 	for _, file := range files {
 		input.Files = append(input.Files, reviewlevel.File{Path: file.Filename, Patch: file.Patch})
 	}
@@ -154,6 +160,17 @@ func decideReviewLevel(ctx context.Context, home string, repo github.Repository,
 		fmt.Fprintf(warn, "warning: could not post %s status: %v\n", reviewLevelStatusContext, err)
 	}
 	return decision, nil
+}
+
+// configuredReviewLevel is the level set for repo in the Gitmoot config
+// ([repos."owner/repo".review] level), "" when none. On an error it returns ""
+// with the error, and the caller decides by the normal rules.
+func configuredReviewLevel(home, repo string) (string, error) {
+	paths, err := pathsFromFlag(home)
+	if err != nil {
+		return "", err
+	}
+	return config.LoadReviewLevel(paths, repo)
 }
 
 // reviewLevelLogName is the file, in the Gitmoot home, that keeps every level

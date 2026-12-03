@@ -108,6 +108,54 @@ func TestDecidePrecedence(t *testing.T) {
 	}
 }
 
+// A level configured for the repository wins over the fixed paths and JEV,
+// never over gitmoot/gitmoot, and the ratchet and an unreadable history leave
+// it alone (owner decision 2026-12-03 for jerryfane/auto-agent).
+func TestConfiguredLevel(t *testing.T) {
+	configured := func(level string, files ...File) Input {
+		in := appInput(files...)
+		in.ConfiguredLevel = level
+		return in
+	}
+	migration := File{Path: "apps/api/prisma/migrations/1_init/migration.sql", Patch: "+x"}
+	cases := []struct {
+		name       string
+		in         Input
+		wantLevel  string
+		wantSource string
+	}{
+		{"wins over a fixed path", configured(LevelBackground, migration, File{Path: "pnpm-lock.yaml", Patch: "+x"}), LevelBackground, SourceConfig},
+		{"wins over JEV", configured(LevelNoReview), LevelNoReview, SourceConfig},
+		{"never over an always-reviewed repo", Input{Repo: "gitmoot/gitmoot", ConfiguredLevel: LevelNoReview, Files: []File{migration}}, LevelRequired, "repo"},
+		{"an unknown level fails closed", configured("level2"), LevelRequired, "config_invalid"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			judge := &fakeJudge{risk: 0.9, choice: LevelRequired}
+			got := Decide(context.Background(), judge, jev.DefaultModel, tc.in)
+			if got.Level != tc.wantLevel || got.Source != tc.wantSource || judge.calls != 0 {
+				t.Fatalf("Decide = %s/%s (%s), judge calls %d; want %s/%s without JEV", got.Level, got.Source, got.Reason, judge.calls, tc.wantLevel, tc.wantSource)
+			}
+		})
+	}
+
+	fresh := Decide(context.Background(), nil, jev.DefaultModel, configured(LevelBackground, migration))
+	earlierPath := Record{Time: "2026-12-03T14:48:21Z", Decision: Decision{Level: LevelRequired, Source: "path", HeadSHA: "abc123"}}
+	if got := Ratchet(fresh, []Record{earlierPath}); got.Level != LevelBackground || got.Source != SourceConfig || got.HeldBy != nil {
+		t.Fatalf("Ratchet held the configured level: %+v", got)
+	}
+	if got := HistoryUnavailable(fresh, SourceHistoryUnreadable, "unreadable"); got.Level != LevelBackground || got.Source != SourceConfig {
+		t.Fatalf("HistoryUnavailable raised the configured level: %+v", got)
+	}
+	// A configured level is not a judgement: once the config is removed, an
+	// earlier configured level 3 does not hold a fresh JEV level 2.
+	earlierConfig := Record{Time: "2026-12-03T15:00:00Z", Decision: Decision{Level: LevelRequired, Source: SourceConfig, HeadSHA: "abc123"}}
+	jevLevel2 := Decision{Level: LevelBackground, Source: "jev", HeadSHA: "abc123"}
+	if got := Ratchet(jevLevel2, []Record{earlierConfig}); got.Level != LevelBackground || got.Source != "jev" {
+		t.Fatalf("an earlier configured level held a later judgement: %+v", got)
+	}
+}
+
 func TestBuildStateTruncatesFairlyAndKeepsEveryPath(t *testing.T) {
 	huge := "@@ -0,0 +1 @@\n+" + strings.Repeat("x", 3*StateBudgetBytes)
 	in := appInput(

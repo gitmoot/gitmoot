@@ -88,6 +88,34 @@ func TestLowRiskReviewLevelUsesRecordedExactHeadDecision(t *testing.T) {
 	}
 }
 
+// The low-risk gate takes a configured level over a fixed-path level 3 already
+// recorded at the exact head, without reading the pull request or calling JEV,
+// records it once, and reuses it on the next poll.
+func TestLowRiskReviewLevelUsesConfiguredLevel(t *testing.T) {
+	home := t.TempDir()
+	now := time.Date(2026, 12, 3, 16, 0, 0, 0, time.UTC)
+	writeReviewLevelConfig(t, home, "[repos.\"jerryfane/auto-agent\".review]\nlevel = \"level2_background\"\n")
+	if err := appendReviewLevelLog(home, "jerryfane/auto-agent", 8, reviewlevel.Decision{HeadSHA: lowRiskCLIHead, Level: reviewlevel.LevelRequired, Source: "path"}, now); err != nil {
+		t.Fatal(err)
+	}
+	gh := &reviewLevelFakeGitHub{pullErr: errors.New("pull request must not be read")}
+	judge := &lowRiskFailingJudge{}
+	classify := lowRiskReviewLevel(home, gh, func() reviewlevel.Judge { return judge }, func() time.Time { return now })
+	for poll := 1; poll <= 2; poll++ {
+		decision, err := classify(context.Background(), "jerryfane/auto-agent", 8, lowRiskCLIHead)
+		if err != nil || decision.Level != reviewlevel.LevelBackground || decision.Source != reviewlevel.SourceConfig || judge.calls != 0 {
+			t.Fatalf("poll %d: decision = %+v err = %v calls = %d; want the configured level 2", poll, decision, err, judge.calls)
+		}
+	}
+	if len(gh.statuses) != 1 || !strings.HasPrefix(gh.statuses[0].Description, "L2 background review") {
+		t.Fatalf("statuses = %+v, want one level 2 status", gh.statuses)
+	}
+	history, err := reviewLevelHistory(home, "jerryfane/auto-agent", 8)
+	if err != nil || len(history) != 2 || history[1].Source != reviewlevel.SourceConfig {
+		t.Fatalf("history = %+v err = %v, want the configured level recorded once", history, err)
+	}
+}
+
 // The low-risk merge gate sees the ratcheted level (#2674): a fresh level 2
 // after an earlier level 3, and a level 2 recorded for the exact head before
 // the ratchet existed, are both level 3, recorded once in status and log.

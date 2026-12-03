@@ -374,3 +374,65 @@ func TestReviewLevelLockedRecordFailsClosed(t *testing.T) {
 		})
 	}
 }
+
+func writeReviewLevelConfig(t *testing.T, home, body string) {
+	t.Helper()
+	paths := config.PathsForHome(home)
+	if err := os.MkdirAll(filepath.Dir(paths.ConfigFile), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(paths.ConfigFile, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A level configured for the repository wins over a fixed path and over an
+// earlier fixed-path level 3 of the same pull request, without calling JEV;
+// for gitmoot/gitmoot it is refused with a warning and the repo rule holds.
+func TestReviewLevelConfiguredLevel(t *testing.T) {
+	cases := []struct {
+		name       string
+		repo       string
+		wantLevel  string
+		wantSource string
+		wantStatus string
+		wantWarn   string
+	}{
+		{"configured level 2 wins over a migration", "jerryfane/auto-agent", reviewlevel.LevelBackground, reviewlevel.SourceConfig, "L2 background review", ""},
+		{"gitmoot/gitmoot stays level 3", "gitmoot/gitmoot", reviewlevel.LevelRequired, "repo", "L3 review before merge (repo)", "always requires review before merge"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gh := &reviewLevelFakeGitHub{files: []github.PullRequestFile{
+				{Filename: "apps/api/prisma/migrations/1_init/migration.sql", Patch: "+create table x();"},
+				{Filename: ".github/workflows/ci.yml", Patch: "+x"},
+			}}
+			judge := &reviewLevelCountingJudge{}
+			stubReviewLevel(t, gh, judge)
+			home := t.TempDir()
+			writeReviewLevelConfig(t, home, "[repos.\""+tc.repo+"\".review]\nlevel = \"level2_background\"\n")
+			seedReviewLevelLog(t, home, reviewLevelSeed{tc.repo, 8, reviewLevelEarlierHead, reviewlevel.LevelRequired, "path"})
+
+			var stdout, stderr bytes.Buffer
+			if code := Run([]string{"review", "level", "--repo", tc.repo, "--pr", "8", "--json", "--home", home}, &stdout, &stderr); code != 0 {
+				t.Fatalf("exit = %d, stderr = %s", code, stderr.String())
+			}
+			var got reviewlevel.Decision
+			if err := json.Unmarshal(stdout.Bytes(), &got); err != nil {
+				t.Fatalf("%v: %s", err, stdout.String())
+			}
+			if got.Level != tc.wantLevel || got.Source != tc.wantSource || got.HeldBy != nil {
+				t.Fatalf("decision = %+v, want %s/%s", got, tc.wantLevel, tc.wantSource)
+			}
+			if judge.calls != 0 {
+				t.Fatalf("JEV called %d times", judge.calls)
+			}
+			if len(gh.statuses) != 1 || !strings.HasPrefix(gh.statuses[0].Description, tc.wantStatus) {
+				t.Fatalf("statuses = %+v, want one starting %q", gh.statuses, tc.wantStatus)
+			}
+			if tc.wantWarn == "" && stderr.Len() != 0 || !strings.Contains(stderr.String(), tc.wantWarn) {
+				t.Fatalf("stderr = %q, want %q", stderr.String(), tc.wantWarn)
+			}
+		})
+	}
+}

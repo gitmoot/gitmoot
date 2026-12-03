@@ -368,6 +368,13 @@ max_consecutive_missed_wakes = 0
 # linux/amd64 only;
 # anything else refuses). An invalid value refuses the repository's reviews.
 # execution = "none"
+# level sets the review level of every pull request of the repository
+# (level1_no_review, level2_background or level3_required). It wins over the
+# fixed paths (CI workflows, migrations, lockfiles) and JEV, and over earlier
+# levels of the same pull request; it is refused for gitmoot/gitmoot, which
+# always requires review before merge. An invalid value is ignored with a
+# warning and the normal rules apply.
+# level = "level2_background"
 
 # [merge_gate] controls native task merges. Native auto-merge is enabled by
 # default, but only when an approved review verdict matches the exact current

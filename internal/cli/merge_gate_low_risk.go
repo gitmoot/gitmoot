@@ -54,8 +54,10 @@ func rawHomeFromResolved(home string) string {
 }
 
 // lowRiskReviewLevel is the PolicyMergeGate.ReviewLevel hook for repos with
-// auto_merge = "low_risk". It reuses the newest decision recorded for the exact
-// head in review-levels.jsonl and otherwise classifies that head exactly as
+// auto_merge = "low_risk". A level configured for the repository
+// ([repos."owner/repo".review] level) is the decision, recorded once per head.
+// Otherwise it reuses the newest decision recorded for the exact head in
+// review-levels.jsonl and otherwise classifies that head exactly as
 // `gitmoot review level` does, recording the result in the same log and status.
 // Either way the decision goes through settleReviewLevel, so the gate never
 // sees a level below an earlier real judgement of the pull request, including
@@ -64,10 +66,6 @@ func rawHomeFromResolved(home string) string {
 func lowRiskReviewLevel(home string, gh reviewLevelGitHubClient, judge func() reviewlevel.Judge, now func() time.Time) func(ctx context.Context, repo string, pr int, headSHA string) (reviewlevel.Decision, error) {
 	return func(ctx context.Context, repoName string, pr int, headSHA string) (reviewlevel.Decision, error) {
 		headSHA = strings.ToLower(strings.TrimSpace(headSHA))
-		history, err := reviewLevelHistory(home, repoName, pr)
-		if err != nil {
-			return reviewLevelHistoryUnreadable(reviewlevel.Decision{HeadSHA: headSHA}, err), nil
-		}
 		repo, err := github.ParseRepository(repoName)
 		if err != nil {
 			return reviewlevel.Decision{}, err
@@ -90,6 +88,24 @@ func lowRiskReviewLevel(home string, gh reviewLevelGitHubClient, judge func() re
 				log.Printf("low-risk merge gate: could not post %s status for %s#%d: %v", reviewLevelStatusContext, repo.FullName(), pr, err)
 			}
 			return decision
+		}
+		configured, err := configuredReviewLevel(home, repo.FullName())
+		if err != nil {
+			log.Printf("low-risk merge gate: ignoring the configured review level for %s#%d: %v", repo.FullName(), pr, err)
+		}
+		history, historyErr := reviewLevelHistory(home, repoName, pr)
+		if configured != "" {
+			if historyErr == nil {
+				if entry, found := latestReviewLevelEntryAtHead(history, headSHA); found &&
+					entry.Source == reviewlevel.SourceConfig && entry.Level == configured {
+					return entry.Decision, nil
+				}
+			}
+			input := reviewlevel.Input{Repo: repo.FullName(), PR: pr, HeadSHA: headSHA, ConfiguredLevel: configured}
+			return settle(reviewlevel.Decide(ctx, nil, jev.DefaultModel, input), false), nil
+		}
+		if historyErr != nil {
+			return reviewLevelHistoryUnreadable(reviewlevel.Decision{HeadSHA: headSHA}, historyErr), nil
 		}
 		if entry, found := latestReviewLevelEntryAtHead(history, headSHA); found &&
 			!(failedClosed(entry.Source) && reviewLevelEntryAge(entry, now()) >= lowRiskClassifierRetryAfter) {

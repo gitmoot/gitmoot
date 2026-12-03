@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gitmoot/gitmoot/internal/reviewlevel"
 	"github.com/gitmoot/gitmoot/internal/reviewseverity"
 )
 
@@ -294,6 +295,11 @@ type reviewPolicyOverride struct {
 	// read; ReviewExecution then refuses rather than allow execution.
 	execution    string
 	executionErr error
+	// level is the repository's configured review level, empty when unset.
+	// levelErr is why the declaration could not be read; ReviewLevel then
+	// returns it and callers keep the normal rules (fixed paths, then JEV).
+	level    string
+	levelErr error
 }
 
 // Review execution policy (#2364). "allowed" is the default: a reviewer may
@@ -338,6 +344,41 @@ func LoadReviewExecution(paths Paths, repo string) (string, error) {
 		return "", misplaced
 	}
 	return cfg.ReviewExecution(repo)
+}
+
+// ReviewLevel returns the review level configured for repo in
+// [repos."owner/repo".review] level, or "" when none is set. It wins over the
+// fixed-path rule and JEV. A value that could not be read, or a level set for
+// a repository that always requires review before merge, is an error; the
+// caller then decides as if no level were set.
+func (c ReviewConfig) ReviewLevel(repo string) (string, error) {
+	repo = strings.TrimSpace(repo)
+	override, ok := c.repos[repo]
+	if !ok {
+		return "", nil
+	}
+	if override.levelErr != nil {
+		return "", fmt.Errorf("[repos.%q.review] %w", repo, override.levelErr)
+	}
+	if override.level != "" && reviewlevel.AlwaysReviewRepo(repo) {
+		return "", fmt.Errorf("[repos.%q.review] level %q is refused: %s always requires review before merge", repo, override.level, repo)
+	}
+	return override.level, nil
+}
+
+// LoadReviewLevel reads repo's configured review level from the config file.
+// A config file that cannot be read is an error, and so is a `level` key
+// misplaced in the global [review] section. A field error in an unrelated key
+// does not affect this answer and is ignored here.
+func LoadReviewLevel(paths Paths, repo string) (string, error) {
+	cfg, err := LoadReviewConfig(paths)
+	if err != nil && cfg.repos == nil {
+		return "", fmt.Errorf("load review level: %w", err)
+	}
+	if misplaced := findReviewConfigFieldError(err, "level"); misplaced != nil {
+		return "", misplaced
+	}
+	return cfg.ReviewLevel(repo)
 }
 
 // findReviewConfigFieldError returns the first field error for field in a
@@ -667,7 +708,7 @@ func applyReviewPolicyField(policy *ReviewPolicy, key string, value string) erro
 		}
 		policy.FindingsConsumption = parsed
 		return nil
-	case "checks_backend", "checks_provider", "checks_template", "execution":
+	case "checks_backend", "checks_provider", "checks_template", "execution", "level":
 		return fmt.Errorf("%s is repository-scoped: set it in [repos.\"owner/repo\".review]", key)
 	default:
 		return nil
@@ -763,6 +804,20 @@ func applyReviewPolicyOverrideField(override *reviewPolicyOverride, key string, 
 			return nil
 		}
 		override.execution = parsed
+		return nil
+	case "level":
+		// On the repository only, like execution: an unreadable level is
+		// reported by ReviewLevel and the normal rules apply.
+		parsed, err := parseConfigString(value)
+		parsed = strings.TrimSpace(parsed)
+		if err == nil && !reviewlevel.ValidLevel(parsed) {
+			err = fmt.Errorf("unsupported level %q: use %q, %q or %q", parsed, reviewlevel.LevelNoReview, reviewlevel.LevelBackground, reviewlevel.LevelRequired)
+		}
+		if err != nil {
+			override.level, override.levelErr = "", fmt.Errorf("level: %w", err)
+			return nil
+		}
+		override.level, override.levelErr = parsed, nil
 		return nil
 	default:
 		return nil
