@@ -315,7 +315,11 @@ func lockReviewLevelLog(home string) (unlock func(), err error) {
 // A configured level (source config) is never raised. It is appended unless,
 // with onlyIfRaised, the newest record at its head is already the same
 // configured level, so a polling caller records and posts it once per head. A
-// lock or history failure keeps the configured level and is returned as err.
+// lock, history or append failure keeps the configured level, is returned as
+// err and reports recorded=false, so no status goes out for an unsaved level.
+// With onlyIfRaised, a judged level that follows a configured record at the
+// same head (the setting was removed) is recorded even when not raised, so
+// the status stops showing the configured level.
 func settleReviewLevel(home, repo string, pr int, fresh reviewlevel.Decision, now time.Time, onlyIfRaised bool) (decision reviewlevel.Decision, recorded bool, err error) {
 	configured := fresh.Source == reviewlevel.SourceConfig
 	unlock, err := lockReviewLevelLog(home)
@@ -334,19 +338,23 @@ func settleReviewLevel(home, repo string, pr int, fresh reviewlevel.Decision, no
 		}
 		return reviewLevelHistoryUnreadable(fresh, err), false, nil
 	}
+	newest, newestFound := latestReviewLevelEntryAtHead(history, fresh.HeadSHA)
+	newestConfigured := newestFound && newest.Source == reviewlevel.SourceConfig
 	if configured {
-		if entry, found := latestReviewLevelEntryAtHead(history, fresh.HeadSHA); onlyIfRaised && found &&
-			entry.Source == reviewlevel.SourceConfig && entry.Level == fresh.Level {
-			return entry.Decision, false, nil
+		if onlyIfRaised && newestConfigured && newest.Level == fresh.Level {
+			return newest.Decision, false, nil
 		}
-		return fresh, true, appendReviewLevelLog(home, repo, pr, fresh, now)
+		if err := appendReviewLevelLog(home, repo, pr, fresh, now); err != nil {
+			return fresh, false, err
+		}
+		return fresh, true, nil
 	}
 	records := make([]reviewlevel.Record, len(history))
 	for i, entry := range history {
 		records[i] = reviewlevel.Record{Time: entry.Time, Decision: entry.Decision}
 	}
 	decision = reviewlevel.Ratchet(fresh, records)
-	if onlyIfRaised && decision.Level == fresh.Level {
+	if onlyIfRaised && decision.Level == fresh.Level && !newestConfigured {
 		return decision, false, nil
 	}
 	return decision, true, appendReviewLevelLog(home, repo, pr, decision, now)

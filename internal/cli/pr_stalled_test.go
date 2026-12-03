@@ -509,7 +509,8 @@ func TestPRStalledUsesConfiguredLevel(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				_, err = f.WriteString("\n[repos.\"Jerryfane/Auto-Agent\".review]\nlevel = \"level2_background\"\n")
+				// An unrelated bad field elsewhere must not drop the level.
+				_, err = f.WriteString("\n[repos.\"other/repo\".review]\nnative_fanout_enabled = maybe\n[repos.\"Jerryfane/Auto-Agent\".review]\nlevel = \"level2_background\"\n")
 				if closeErr := f.Close(); err == nil {
 					err = closeErr
 				}

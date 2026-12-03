@@ -301,7 +301,9 @@ func Decide(ctx context.Context, judge Judge, model string, in Input) Decision {
 		if !ValidLevel(configured) {
 			return required("config_invalid", fmt.Sprintf("configured level %q is not a review level", configured))
 		}
-		decision.Level, decision.Source = configured, SourceConfig
+		// The diff is not inspected for a configured level, so its
+		// completeness is not asserted.
+		decision.Level, decision.Source, decision.DiffComplete = configured, SourceConfig, false
 		decision.Reason = fmt.Sprintf("level set for %s in [repos.%q.review]", strings.TrimSpace(in.Repo), strings.TrimSpace(in.Repo))
 		return decision
 	}

@@ -140,6 +140,9 @@ func TestConfiguredLevel(t *testing.T) {
 	}
 
 	fresh := Decide(context.Background(), nil, jev.DefaultModel, configured(LevelBackground, migration))
+	if fresh.DiffComplete {
+		t.Fatalf("configured decision asserts a complete diff it never inspected: %+v", fresh)
+	}
 	earlierPath := Record{Time: "2026-12-03T14:48:21Z", Decision: Decision{Level: LevelRequired, Source: "path", HeadSHA: "abc123"}}
 	if got := Ratchet(fresh, []Record{earlierPath}); got.Level != LevelBackground || got.Source != SourceConfig || got.HeldBy != nil {
 		t.Fatalf("Ratchet held the configured level: %+v", got)

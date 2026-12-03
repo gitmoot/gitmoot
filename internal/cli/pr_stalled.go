@@ -375,8 +375,14 @@ func newPRStalledEnv(ctx context.Context, store *db.Store, home string, gh prSta
 	env := &prStalledEnv{gh: gh}
 	reviewConfig := loadReviewConfig(home)
 	env.blockingSeverity = func(repo string) string { return reviewConfig.For(repo).BlockingSeverity }
+	// The level has its own error boundary: an unrelated field error that
+	// makes loadReviewConfig fall back to defaults must not drop it.
+	configFile := resolveConfigFile(home)
 	env.configuredLevel = func(repo string) string {
-		level, _ := reviewConfig.ReviewLevel(repo)
+		if configFile == "" {
+			return ""
+		}
+		level, _ := config.LoadReviewLevel(config.Paths{ConfigFile: configFile}, repo)
 		return level
 	}
 	var once sync.Once
@@ -431,11 +437,17 @@ func evaluateStalledPullRequests(ctx context.Context, store *db.Store, env *prSt
 	if err != nil {
 		return report, err
 	}
-	histories, historyErr := env.levels()
-	levelsByPR := histories[strings.ToLower(repo)]
 	configured := ""
 	if env.configuredLevel != nil {
 		configured = env.configuredLevel(repo)
+	}
+	// A configured level needs no history: it is not ratcheted.
+	var levelsByPR map[int][]reviewLevelLogEntry
+	var historyErr error
+	if configured == "" {
+		var histories map[string]map[int][]reviewLevelLogEntry
+		histories, historyErr = env.levels()
+		levelsByPR = histories[strings.ToLower(repo)]
 	}
 	for _, pr := range facts.PullRequests {
 		f := prStallFacts{Repo: repo, PR: pr, Level: configured}

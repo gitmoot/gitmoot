@@ -116,13 +116,22 @@ func TestLowRiskReviewLevelUsesConfiguredLevel(t *testing.T) {
 		t.Fatalf("history = %+v err = %v, want the configured level recorded once", history, err)
 	}
 
-	for _, body := range []string{"", "[repos.\"jerryfane/auto-agent\".review]\nlevel = \"level2\"\n"} {
+	// Removing the setting records and posts the head's own level 3 once;
+	// an invalid setting afterwards changes nothing further.
+	for i, body := range []string{"", "[repos.\"jerryfane/auto-agent\".review]\nlevel = \"level2\"\n"} {
 		writeReviewLevelConfig(t, home, body)
 		gh := &reviewLevelFakeGitHub{files: []github.PullRequestFile{{Filename: ".github/workflows/ci.yml", Patch: "+x"}}}
 		classify := lowRiskReviewLevel(home, gh, func() reviewlevel.Judge { return judge }, func() time.Time { return now })
 		decision, err := classify(context.Background(), "jerryfane/auto-agent", 8, lowRiskCLIHead)
 		if err != nil || decision.Level != reviewlevel.LevelRequired || decision.Source != "path" {
 			t.Fatalf("config %q: decision = %+v err = %v; want the head judged level 3 by its fixed path", body, decision, err)
+		}
+		wantStatuses := 0
+		if i == 0 {
+			wantStatuses = 1
+		}
+		if len(gh.statuses) != wantStatuses || (wantStatuses == 1 && !strings.HasPrefix(gh.statuses[0].Description, "L3 review before merge")) {
+			t.Fatalf("config %q: statuses = %+v, want %d level 3 status", body, gh.statuses, wantStatuses)
 		}
 	}
 }
