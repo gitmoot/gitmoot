@@ -195,11 +195,14 @@ func TestLowRiskReviewLevelSharedHeadShowsTheStrictestLevel(t *testing.T) {
 		head    string
 		pullErr error
 		config  string
-		want    string
+		// shown is the status GitHub shows before the poll; default level 3.
+		shown string
+		want  string
 	}{
 		{name: "open at the head", want: ""},
 		{name: "back at the head", later: movedOn, want: ""},
 		{name: "lookup fails", pullErr: errors.New("HTTP 502"), want: ""},
+		{name: "lookup fails after level 2 was shown", pullErr: errors.New("HTTP 502"), shown: "L2 background review: merge after checks pass, then run gitmoot review request --post-merge", want: ""},
 		{name: "closed", closed: true, want: "L2 background review"},
 		{name: "moved to another head", later: movedOn, head: otherHead, want: "L2 background review"},
 		{name: "repository level set", config: "[repos.\"jerryfane/auto-agent\".review]\nlevel = \"level2_background\"\n", want: "L2 background review"},
@@ -229,7 +232,11 @@ func TestLowRiskReviewLevelSharedHeadShowsTheStrictestLevel(t *testing.T) {
 				writeReviewLevelConfig(t, home, tc.config)
 			}
 			gh := &reviewLevelFakeGitHub{closed: map[int64]bool{8: tc.closed}, heads: map[int64]string{8: tc.head}, pullErr: tc.pullErr}
-			gh.show(github.CommitStatusInput{SHA: lowRiskCLIHead, State: "success", Context: reviewLevelStatusContext, Description: "L3 review before merge (path)"})
+			shown := "L3 review before merge (path)"
+			if tc.shown != "" {
+				shown = tc.shown
+			}
+			gh.show(github.CommitStatusInput{SHA: lowRiskCLIHead, State: "success", Context: reviewLevelStatusContext, Description: shown})
 			classify := lowRiskReviewLevel(home, gh, func() reviewlevel.Judge { return &lowRiskFailingJudge{} }, func() time.Time { return now })
 			decision, err := classify(context.Background(), "jerryfane/auto-agent", 9, lowRiskCLIHead)
 			if err != nil || decision.Level != reviewlevel.LevelBackground {

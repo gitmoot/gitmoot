@@ -149,9 +149,15 @@ func lowRiskReviewLevel(home string, gh lowRiskReviewLevelGitHub, judge func() r
 // the gate decided. It reconciles against the status GitHub shows now rather
 // than against the audit log or a record of this process's own writes: another
 // writer (`gitmoot review level`) can have replaced it, and a write that failed
-// is retried on the next poll. An unreadable status is written.
+// is retried on the next poll. An unreadable status is written. When another
+// pull request at the head cannot be read and could change the status, the
+// status is left as it is.
 func publishLowRiskReviewLevel(ctx context.Context, gh lowRiskReviewLevelGitHub, home string, repo github.Repository, pr int, decision reviewlevel.Decision) {
-	description := reviewLevelStatusDescription(sharedHeadReviewLevel(ctx, gh, home, repo, pr, decision))
+	shown, known := sharedHeadReviewLevel(ctx, gh, home, repo, pr, decision)
+	if !known {
+		return
+	}
+	description := reviewLevelStatusDescription(shown)
 	if current, err := gh.GetCombinedStatus(ctx, repo, decision.HeadSHA); err == nil {
 		for _, status := range current.Statuses {
 			if status.Context != reviewLevelStatusContext {
@@ -181,28 +187,26 @@ func publishLowRiskReviewLevel(ctx context.Context, gh lowRiskReviewLevelGitHub,
 // request at the head converges on one status.
 //
 // Another pull request's decision at the head is its newest judged record
-// there (configured records are skipped: a configured level is repository
-// policy, and when this decision is not configured the setting is gone). It
-// counts while GitHub shows the pull request open at the head; a pull request
-// that left the head and came back counts again with that record, as its own
-// gate reuses it. A lookup that fails counts the record, so a stricter
-// decision is never replaced on an unknown. A configured decision is shown as
-// is, since the policy covers every pull request of the repository. An
-// unreadable record leaves this pull request's decision.
-func sharedHeadReviewLevel(ctx context.Context, gh lowRiskReviewLevelGitHub, home string, repo github.Repository, pr int, decision reviewlevel.Decision) reviewlevel.Decision {
+// there (judgedEntryAtHead, the record its own gate reuses). It counts while
+// GitHub shows the pull request open at the head; one that left the head and
+// came back counts again with that record. When a pull request that could
+// change the status cannot be read, known is false and the caller leaves the
+// status alone: an unknown neither replaces a stricter status nor restores a
+// stale one. A configured decision is shown as is, since the policy covers
+// every pull request of the repository. An unreadable record leaves this pull
+// request's decision.
+func sharedHeadReviewLevel(ctx context.Context, gh lowRiskReviewLevelGitHub, home string, repo github.Repository, pr int, decision reviewlevel.Decision) (shown reviewlevel.Decision, known bool) {
 	if decision.Source == reviewlevel.SourceConfig {
-		return decision
+		return decision, true
 	}
 	atHead := map[int]reviewLevelLogEntry{}
 	err := scanReviewLevelLog(home, func(entry reviewLevelLogEntry) {
-		if entry.PR != pr && entry.Source != reviewlevel.SourceConfig &&
-			strings.EqualFold(strings.TrimSpace(entry.Repo), repo.FullName()) &&
-			strings.EqualFold(strings.TrimSpace(entry.HeadSHA), decision.HeadSHA) {
+		if entry.PR != pr && strings.EqualFold(strings.TrimSpace(entry.Repo), repo.FullName()) && judgedEntryAtHead(entry, decision.HeadSHA) {
 			atHead[entry.PR] = entry
 		}
 	})
 	if err != nil {
-		return decision
+		return decision, true
 	}
 	shown, shownPR := decision, pr
 	for _, other := range slices.Sorted(maps.Keys(atHead)) {
@@ -212,12 +216,15 @@ func sharedHeadReviewLevel(ctx context.Context, gh lowRiskReviewLevelGitHub, hom
 			continue
 		}
 		pull, err := gh.GetPullRequest(ctx, repo, int64(other))
-		if err == nil && (!strings.EqualFold(pull.State, "open") || !strings.EqualFold(strings.TrimSpace(pull.HeadSHA), decision.HeadSHA)) {
+		if err != nil {
+			return decision, false
+		}
+		if !strings.EqualFold(pull.State, "open") || !strings.EqualFold(strings.TrimSpace(pull.HeadSHA), decision.HeadSHA) {
 			continue
 		}
 		shown, shownPR = entry.Decision, other
 	}
-	return shown
+	return shown, true
 }
 
 // failedClosed reports a recorded level 3 that judged nothing; the gate asks
@@ -255,11 +262,17 @@ func latestReviewLevelEntryAtHead(history []reviewLevelLogEntry, headSHA string)
 // is judged once the setting is gone.
 func latestJudgedEntryAtHead(history []reviewLevelLogEntry, headSHA string) (reviewLevelLogEntry, bool) {
 	for i := len(history) - 1; i >= 0; i-- {
-		if history[i].Source != reviewlevel.SourceConfig && strings.EqualFold(strings.TrimSpace(history[i].HeadSHA), headSHA) {
+		if judgedEntryAtHead(history[i], headSHA) {
 			return history[i], true
 		}
 	}
 	return reviewLevelLogEntry{}, false
+}
+
+// judgedEntryAtHead reports whether entry judged exactly headSHA: it is at
+// that head and is not a configured level.
+func judgedEntryAtHead(entry reviewLevelLogEntry, headSHA string) bool {
+	return entry.Source != reviewlevel.SourceConfig && strings.EqualFold(strings.TrimSpace(entry.HeadSHA), headSHA)
 }
 
 // requestLowRiskPostMergeReview requests the AGENTS.md level-2 background
