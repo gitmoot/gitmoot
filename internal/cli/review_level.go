@@ -154,7 +154,10 @@ func decideReviewLevel(ctx context.Context, home string, repo github.Repository,
 	} else if !recorded {
 		fmt.Fprintf(warn, "warning: the decision was not saved to %s: %s\n", reviewLevelLogName, decision.Reason)
 	}
-
+	if decision.Source == reviewlevel.SourceConfig && !recorded {
+		// An unsaved configured level is not published (settleReviewLevel).
+		return decision, nil
+	}
 	if _, err := gh.CreateCommitStatus(ctx, github.CommitStatusInput{
 		Repo:        repo,
 		SHA:         decision.HeadSHA,

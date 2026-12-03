@@ -287,6 +287,9 @@ func Questions() map[string]jev.Question {
 // Decide chooses the review level for one head. It never returns an error:
 // anything that prevents a judgement decides review before merge.
 func Decide(ctx context.Context, judge Judge, model string, in Input) Decision {
+	if configured := strings.TrimSpace(in.ConfiguredLevel); configured != "" && !AlwaysReviewRepo(in.Repo) {
+		return configuredDecision(in, configured)
+	}
 	state, complete := BuildState(in)
 	decision := Decision{HeadSHA: in.HeadSHA, DiffComplete: complete}
 	required := func(source, reason string) Decision {
@@ -296,16 +299,6 @@ func Decide(ctx context.Context, judge Judge, model string, in Input) Decision {
 
 	if AlwaysReviewRepo(in.Repo) {
 		return required("repo", strings.TrimSpace(in.Repo)+" always requires review before merge")
-	}
-	if configured := strings.TrimSpace(in.ConfiguredLevel); configured != "" {
-		if !ValidLevel(configured) {
-			return required("config_invalid", fmt.Sprintf("configured level %q is not a review level", configured))
-		}
-		// The diff is not inspected for a configured level, so its
-		// completeness is not asserted.
-		decision.Level, decision.Source, decision.DiffComplete = configured, SourceConfig, false
-		decision.Reason = fmt.Sprintf("level set for %s in [repos.%q.review]", strings.TrimSpace(in.Repo), strings.TrimSpace(in.Repo))
-		return decision
 	}
 	var fixed []string
 	for _, file := range in.Files {
@@ -349,6 +342,22 @@ func Decide(ctx context.Context, judge Judge, model string, in Input) Decision {
 	}
 	decision.Level, decision.Source = level.Choice, "jev"
 	decision.Reason = fmt.Sprintf("impact judged by JEV (risk p=%.2f)", risk)
+	return decision
+}
+
+// configuredDecision is the decision for a level set in config. The diff is
+// not inspected, so its completeness is not asserted; a level that is not one
+// of the three decides review before merge.
+func configuredDecision(in Input, configured string) Decision {
+	decision := Decision{HeadSHA: in.HeadSHA}
+	if !ValidLevel(configured) {
+		decision.Level, decision.Source = LevelRequired, "config_invalid"
+		decision.Reason = fmt.Sprintf("configured level %q is not a review level", configured)
+		return decision
+	}
+	repo := strings.TrimSpace(in.Repo)
+	decision.Level, decision.Source = configured, SourceConfig
+	decision.Reason = fmt.Sprintf("level set for %s in [repos.%q.review]", repo, repo)
 	return decision
 }
 

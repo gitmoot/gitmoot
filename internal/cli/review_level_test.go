@@ -21,6 +21,8 @@ type reviewLevelFakeGitHub struct {
 	pullErr  error
 	files    []github.PullRequestFile
 	statuses []github.CommitStatusInput
+	// failStatuses fails that many status writes before accepting one.
+	failStatuses int
 }
 
 func (f *reviewLevelFakeGitHub) GetPullRequest(context.Context, github.Repository, int64) (github.PullRequest, error) {
@@ -35,6 +37,10 @@ func (f *reviewLevelFakeGitHub) ListPullRequestFiles(context.Context, github.Rep
 }
 
 func (f *reviewLevelFakeGitHub) CreateCommitStatus(_ context.Context, input github.CommitStatusInput) (github.CommitStatus, error) {
+	if f.failStatuses > 0 {
+		f.failStatuses--
+		return github.CommitStatus{}, errors.New("HTTP 502")
+	}
 	f.statuses = append(f.statuses, input)
 	return github.CommitStatus{}, nil
 }

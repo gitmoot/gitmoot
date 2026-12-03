@@ -373,16 +373,19 @@ type prStalledEnv struct {
 
 func newPRStalledEnv(ctx context.Context, store *db.Store, home string, gh prStalledGitHub) *prStalledEnv {
 	env := &prStalledEnv{gh: gh}
-	reviewConfig := loadReviewConfig(home)
+	// One parse serves both rules: blocking severity follows loadReviewConfig's
+	// fallback, while the level keeps its own error boundary, so an unrelated
+	// field error that resets the review policy cannot drop it.
+	parsed := config.ReviewConfig{}
+	reviewConfig := config.ReviewConfig{Global: config.DefaultReviewPolicy()}
+	if configFile := resolveConfigFile(home); configFile != "" {
+		var err error
+		parsed, err = config.LoadReviewConfig(config.Paths{ConfigFile: configFile})
+		reviewConfig = reviewPolicyConfig(parsed, err)
+	}
 	env.blockingSeverity = func(repo string) string { return reviewConfig.For(repo).BlockingSeverity }
-	// The level has its own error boundary: an unrelated field error that
-	// makes loadReviewConfig fall back to defaults must not drop it.
-	configFile := resolveConfigFile(home)
 	env.configuredLevel = func(repo string) string {
-		if configFile == "" {
-			return ""
-		}
-		level, _ := config.LoadReviewLevel(config.Paths{ConfigFile: configFile}, repo)
+		level, _ := parsed.ReviewLevel(repo)
 		return level
 	}
 	var once sync.Once

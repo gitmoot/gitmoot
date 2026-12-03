@@ -136,6 +136,39 @@ func TestLowRiskReviewLevelUsesConfiguredLevel(t *testing.T) {
 	}
 }
 
+// A status write that fails after the decision was recorded is retried on the
+// next poll: publication is tracked apart from the audit record.
+func TestLowRiskReviewLevelRetriesAFailedStatusWrite(t *testing.T) {
+	home := t.TempDir()
+	now := time.Date(2026, 12, 3, 16, 0, 0, 0, time.UTC)
+	if err := appendReviewLevelLog(home, "jerryfane/auto-agent", 8, reviewlevel.Decision{HeadSHA: lowRiskCLIHead, Level: reviewlevel.LevelRequired, Source: "path"}, now); err != nil {
+		t.Fatal(err)
+	}
+	writeReviewLevelConfig(t, home, "[repos.\"jerryfane/auto-agent\".review]\nlevel = \"level2_background\"\n")
+	gh := &reviewLevelFakeGitHub{files: []github.PullRequestFile{{Filename: ".github/workflows/ci.yml", Patch: "+x"}}, failStatuses: 1}
+	judge := &lowRiskFailingJudge{}
+	classify := lowRiskReviewLevel(home, gh, func() reviewlevel.Judge { return judge }, func() time.Time { return now })
+	poll := func(want string) {
+		t.Helper()
+		if _, err := classify(context.Background(), "jerryfane/auto-agent", 8, lowRiskCLIHead); err != nil {
+			t.Fatal(err)
+		}
+		if n := len(gh.statuses); want == "" && n != 0 || want != "" && (n == 0 || !strings.HasPrefix(gh.statuses[n-1].Description, want)) {
+			t.Fatalf("statuses = %+v, want the last starting %q", gh.statuses, want)
+		}
+	}
+	poll("")                     // recorded; the status write fails
+	poll("L2 background review") // nothing new to record; the status is published
+	gh.statuses = nil
+	poll("") // already published: no repeat
+
+	// Removing the setting: the first L3 write fails, the next poll publishes it.
+	writeReviewLevelConfig(t, home, "")
+	gh.failStatuses = 1
+	poll("")
+	poll("L3 review before merge")
+}
+
 // The low-risk merge gate sees the ratcheted level (#2674): a fresh level 2
 // after an earlier level 3, and a level 2 recorded for the exact head before
 // the ratchet existed, are both level 3, recorded once in status and log.
