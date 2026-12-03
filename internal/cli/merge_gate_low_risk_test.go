@@ -182,21 +182,26 @@ func TestLowRiskReviewLevelRetriesAFailedStatusWrite(t *testing.T) {
 }
 
 // Pull requests sharing a head share its status: polling one at level 2 does
-// not replace the level 3 advice of another open at the same head, and stops
-// deferring to it once it is closed, has moved on, or the repository sets a
-// level.
+// not replace the level 3 advice of another open at the same head, even when
+// that one left the head and came back or cannot be read, and stops deferring
+// to it once it is closed, has moved on, or the repository sets a level.
 func TestLowRiskReviewLevelSharedHeadShowsTheStrictestLevel(t *testing.T) {
 	const otherHead = "fedcba9876543210fedcba9876543210fedcba98"
+	movedOn := &reviewlevel.Decision{HeadSHA: otherHead, Level: reviewlevel.LevelBackground, Source: "jev"}
 	for _, tc := range []struct {
-		name   string
-		closed bool
-		later  *reviewlevel.Decision
-		config string
-		want   string
+		name    string
+		closed  bool
+		later   *reviewlevel.Decision
+		head    string
+		pullErr error
+		config  string
+		want    string
 	}{
 		{name: "open at the head", want: ""},
+		{name: "back at the head", later: movedOn, want: ""},
+		{name: "lookup fails", pullErr: errors.New("HTTP 502"), want: ""},
 		{name: "closed", closed: true, want: "L2 background review"},
-		{name: "moved to another head", later: &reviewlevel.Decision{HeadSHA: otherHead, Level: reviewlevel.LevelRequired, Source: "path"}, want: "L2 background review"},
+		{name: "moved to another head", later: movedOn, head: otherHead, want: "L2 background review"},
 		{name: "repository level set", config: "[repos.\"jerryfane/auto-agent\".review]\nlevel = \"level2_background\"\n", want: "L2 background review"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -223,7 +228,7 @@ func TestLowRiskReviewLevelSharedHeadShowsTheStrictestLevel(t *testing.T) {
 			if tc.config != "" {
 				writeReviewLevelConfig(t, home, tc.config)
 			}
-			gh := &reviewLevelFakeGitHub{closed: map[int64]bool{8: tc.closed}}
+			gh := &reviewLevelFakeGitHub{closed: map[int64]bool{8: tc.closed}, heads: map[int64]string{8: tc.head}, pullErr: tc.pullErr}
 			gh.show(github.CommitStatusInput{SHA: lowRiskCLIHead, State: "success", Context: reviewLevelStatusContext, Description: "L3 review before merge (path)"})
 			classify := lowRiskReviewLevel(home, gh, func() reviewlevel.Judge { return &lowRiskFailingJudge{} }, func() time.Time { return now })
 			decision, err := classify(context.Background(), "jerryfane/auto-agent", 9, lowRiskCLIHead)

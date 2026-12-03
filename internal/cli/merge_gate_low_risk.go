@@ -84,8 +84,8 @@ func lowRiskReviewLevel(home string, gh lowRiskReviewLevelGitHub, judge func() r
 		// another writer replaced, is corrected on the next poll whatever the
 		// audit record says. A configured level that could not be recorded
 		// is not published.
-		settle := func(fresh reviewlevel.Decision, onlyIfRaised bool) reviewlevel.Decision {
-			decision, _, publish, err := settleReviewLevel(home, repo.FullName(), pr, fresh, now(), onlyIfRaised)
+		settle := func(fresh reviewlevel.Decision, dedupe bool) reviewlevel.Decision {
+			decision, _, publish, err := settleReviewLevel(home, repo.FullName(), pr, fresh, now(), dedupe)
 			if err != nil {
 				log.Printf("low-risk merge gate: could not save review level for %s#%d: %v", repo.FullName(), pr, err)
 			}
@@ -180,38 +180,39 @@ func publishLowRiskReviewLevel(ctx context.Context, gh lowRiskReviewLevelGitHub,
 // ties go to the lowest pull request number, so every poll of every pull
 // request at the head converges on one status.
 //
-// Another pull request's decision is its newest record, and counts only when
-// that record is at this head, is not a configured level (a configured level
-// is repository policy: when this decision is not configured, the setting is
-// gone), and GitHub still shows the pull request open at this head. A
-// configured decision is shown as is, since the policy covers every pull
-// request of the repository. An unreadable record leaves this pull request's
-// decision.
+// Another pull request's decision at the head is its newest judged record
+// there (configured records are skipped: a configured level is repository
+// policy, and when this decision is not configured the setting is gone). It
+// counts while GitHub shows the pull request open at the head; a pull request
+// that left the head and came back counts again with that record, as its own
+// gate reuses it. A lookup that fails counts the record, so a stricter
+// decision is never replaced on an unknown. A configured decision is shown as
+// is, since the policy covers every pull request of the repository. An
+// unreadable record leaves this pull request's decision.
 func sharedHeadReviewLevel(ctx context.Context, gh lowRiskReviewLevelGitHub, home string, repo github.Repository, pr int, decision reviewlevel.Decision) reviewlevel.Decision {
 	if decision.Source == reviewlevel.SourceConfig {
 		return decision
 	}
-	newest := map[int]reviewLevelLogEntry{}
+	atHead := map[int]reviewLevelLogEntry{}
 	err := scanReviewLevelLog(home, func(entry reviewLevelLogEntry) {
-		if entry.PR != pr && strings.EqualFold(strings.TrimSpace(entry.Repo), repo.FullName()) {
-			newest[entry.PR] = entry
+		if entry.PR != pr && entry.Source != reviewlevel.SourceConfig &&
+			strings.EqualFold(strings.TrimSpace(entry.Repo), repo.FullName()) &&
+			strings.EqualFold(strings.TrimSpace(entry.HeadSHA), decision.HeadSHA) {
+			atHead[entry.PR] = entry
 		}
 	})
 	if err != nil {
 		return decision
 	}
 	shown, shownPR := decision, pr
-	for _, other := range slices.Sorted(maps.Keys(newest)) {
-		entry := newest[other]
-		if entry.Source == reviewlevel.SourceConfig || !strings.EqualFold(strings.TrimSpace(entry.HeadSHA), decision.HeadSHA) {
-			continue
-		}
+	for _, other := range slices.Sorted(maps.Keys(atHead)) {
+		entry := atHead[other]
 		rank, shownRank := reviewlevel.Rank(entry.Level), reviewlevel.Rank(shown.Level)
 		if rank < shownRank || rank == shownRank && other > shownPR {
 			continue
 		}
 		pull, err := gh.GetPullRequest(ctx, repo, int64(other))
-		if err != nil || !strings.EqualFold(pull.State, "open") || !strings.EqualFold(strings.TrimSpace(pull.HeadSHA), decision.HeadSHA) {
+		if err == nil && (!strings.EqualFold(pull.State, "open") || !strings.EqualFold(strings.TrimSpace(pull.HeadSHA), decision.HeadSHA)) {
 			continue
 		}
 		shown, shownPR = entry.Decision, other

@@ -27,6 +27,8 @@ type reviewLevelFakeGitHub struct {
 	shown map[string]github.CommitStatusInput
 	// closed lists pull requests GitHub shows closed; the rest are open.
 	closed map[int64]bool
+	// heads overrides a pull request's head; the default is lowRiskCLIHead.
+	heads map[int64]string
 }
 
 func (f *reviewLevelFakeGitHub) show(input github.CommitStatusInput) {
@@ -54,7 +56,11 @@ func (f *reviewLevelFakeGitHub) GetPullRequest(_ context.Context, _ github.Repos
 	if f.closed[number] {
 		state = "closed"
 	}
-	return github.PullRequest{Title: "Change", State: state, HeadSHA: "0123456789abcdef0123456789abcdef01234567"}, nil
+	head := "0123456789abcdef0123456789abcdef01234567"
+	if f.heads[number] != "" {
+		head = f.heads[number]
+	}
+	return github.PullRequest{Title: "Change", State: state, HeadSHA: head}, nil
 }
 
 func (f *reviewLevelFakeGitHub) ListPullRequestFiles(context.Context, github.Repository, int64) ([]github.PullRequestFile, error) {

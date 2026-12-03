@@ -308,22 +308,22 @@ func lockReviewLevelLog(home string) (unlock func(), err error) {
 // pull request's history, raises fresh to the highest earlier real judgement,
 // and appends the result, so no writer records a lower level after another
 // recorded a higher one. Callers judge BEFORE calling it: the lock is never
-// held across GitHub or JEV. With onlyIfRaised, nothing is appended unless the
-// level was raised. A lock or history that cannot be read fails closed to
-// level 3 and is not appended. recorded reports that the decision was
-// appended (or the append attempted; err is its failure). publish reports
-// that the caller posts the matching commit status.
+// held across GitHub or JEV. With dedupe (a polling caller re-settling a
+// decision it already holds), a decision that would only repeat the record is
+// not appended: a judged level is appended when the ratchet raised it or when
+// it follows a configured record at the same head (the setting was removed,
+// so the status stops showing the configured level), and a configured level
+// when it differs from the newest record at its head, whichever way its rank
+// moves. A lock or history that cannot be read fails closed to level 3 and is
+// not appended. recorded reports that the decision was appended (or the
+// append attempted; err is its failure). publish reports that the caller
+// posts the matching commit status.
 //
-// A configured level (source config) is never raised. It is appended unless,
-// with onlyIfRaised, the newest record at its head is already the same
-// configured level, so a polling caller records it once per head. A lock,
-// history or append failure keeps the configured level, is returned as err and
-// reports publish=false, so no status goes out for an unsaved level; every
-// other outcome is published.
-// With onlyIfRaised, a judged level that follows a configured record at the
-// same head (the setting was removed) is recorded even when not raised, so
-// the status stops showing the configured level.
-func settleReviewLevel(home, repo string, pr int, fresh reviewlevel.Decision, now time.Time, onlyIfRaised bool) (decision reviewlevel.Decision, recorded, publish bool, err error) {
+// A configured level (source config) is never raised. A lock, history or
+// append failure keeps the configured level, is returned as err and reports
+// publish=false, so no status goes out for an unsaved level; every other
+// outcome is published.
+func settleReviewLevel(home, repo string, pr int, fresh reviewlevel.Decision, now time.Time, dedupe bool) (decision reviewlevel.Decision, recorded, publish bool, err error) {
 	configured := fresh.Source == reviewlevel.SourceConfig
 	unlock, err := lockReviewLevelLog(home)
 	if err != nil {
@@ -344,7 +344,7 @@ func settleReviewLevel(home, repo string, pr int, fresh reviewlevel.Decision, no
 	newest, newestFound := latestReviewLevelEntryAtHead(history, fresh.HeadSHA)
 	newestConfigured := newestFound && newest.Source == reviewlevel.SourceConfig
 	if configured {
-		if onlyIfRaised && newestConfigured && newest.Level == fresh.Level {
+		if dedupe && newestConfigured && newest.Level == fresh.Level {
 			return newest.Decision, false, true, nil
 		}
 		if err := appendReviewLevelLog(home, repo, pr, fresh, now); err != nil {
@@ -357,7 +357,7 @@ func settleReviewLevel(home, repo string, pr int, fresh reviewlevel.Decision, no
 		records[i] = reviewlevel.Record{Time: entry.Time, Decision: entry.Decision}
 	}
 	decision = reviewlevel.Ratchet(fresh, records)
-	if onlyIfRaised && decision.Level == fresh.Level && !newestConfigured {
+	if dedupe && decision.Level == fresh.Level && !newestConfigured {
 		return decision, false, true, nil
 	}
 	return decision, true, true, appendReviewLevelLog(home, repo, pr, decision, now)
