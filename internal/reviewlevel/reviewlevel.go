@@ -171,6 +171,10 @@ func RealJudgement(source string) bool {
 	return false
 }
 
+// Rank orders levels by how much review they ask for before merge; a value
+// that is not a level ranks below level 1.
+func Rank(level string) int { return levelRank(level) }
+
 func levelRank(level string) int {
 	switch level {
 	case LevelNoReview:

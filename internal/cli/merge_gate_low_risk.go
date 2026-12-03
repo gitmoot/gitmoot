@@ -31,9 +31,16 @@ const lowRiskPostMergeReviewEventKind = "low_risk_post_merge_review_requested"
 // could not be requested automatically and is owed by a seat.
 const lowRiskPostMergeReviewOwedEventKind = "low_risk_post_merge_review_owed"
 
+// lowRiskReviewLevelGitHub is the gate's client: on top of the decider's
+// calls it reads the head's statuses to reconcile the review-level status.
+type lowRiskReviewLevelGitHub interface {
+	reviewLevelGitHubClient
+	GetCombinedStatus(ctx context.Context, repo github.Repository, ref string) (github.CombinedStatus, error)
+}
+
 // daemonLowRiskReviewLevel binds lowRiskReviewLevel to the daemon's GitHub
 // client, the configured JEV key and the wall clock.
-func daemonLowRiskReviewLevel(resolvedHome string, gh reviewLevelGitHubClient) func(ctx context.Context, repo string, pr int, headSHA string) (reviewlevel.Decision, error) {
+func daemonLowRiskReviewLevel(resolvedHome string, gh lowRiskReviewLevelGitHub) func(ctx context.Context, repo string, pr int, headSHA string) (reviewlevel.Decision, error) {
 	home := rawHomeFromResolved(resolvedHome)
 	return func(ctx context.Context, repo string, pr int, headSHA string) (reviewlevel.Decision, error) {
 		judge := func() reviewlevel.Judge { return newReviewLevelJudge(reviewLevelAPIKey(ctx, home)) }
@@ -63,7 +70,7 @@ func rawHomeFromResolved(home string) string {
 // sees a level below an earlier real judgement of the pull request, including
 // one recorded while this head was being classified; an unreadable log is
 // level 3 without classifying.
-func lowRiskReviewLevel(home string, gh reviewLevelGitHubClient, judge func() reviewlevel.Judge, now func() time.Time) func(ctx context.Context, repo string, pr int, headSHA string) (reviewlevel.Decision, error) {
+func lowRiskReviewLevel(home string, gh lowRiskReviewLevelGitHub, judge func() reviewlevel.Judge, now func() time.Time) func(ctx context.Context, repo string, pr int, headSHA string) (reviewlevel.Decision, error) {
 	return func(ctx context.Context, repoName string, pr int, headSHA string) (reviewlevel.Decision, error) {
 		headSHA = strings.ToLower(strings.TrimSpace(headSHA))
 		repo, err := github.ParseRepository(repoName)
@@ -83,7 +90,7 @@ func lowRiskReviewLevel(home string, gh reviewLevelGitHubClient, judge func() re
 					return decision
 				}
 			}
-			publishLowRiskReviewLevel(ctx, gh, repo, pr, decision)
+			publishLowRiskReviewLevel(ctx, gh, home, repo, pr, decision)
 			return decision
 		}
 		configured, err := configuredReviewLevel(home, repo.FullName())
@@ -141,8 +148,8 @@ func lowRiskReviewLevel(home string, gh reviewLevelGitHubClient, judge func() re
 // than against the audit log or a record of this process's own writes: another
 // writer (`gitmoot review level`) can have replaced it, and a write that failed
 // is retried on the next poll. An unreadable status is written.
-func publishLowRiskReviewLevel(ctx context.Context, gh reviewLevelGitHubClient, repo github.Repository, pr int, decision reviewlevel.Decision) {
-	description := reviewLevelStatusDescription(decision)
+func publishLowRiskReviewLevel(ctx context.Context, gh lowRiskReviewLevelGitHub, home string, repo github.Repository, pr int, decision reviewlevel.Decision) {
+	description := reviewLevelStatusDescription(sharedHeadReviewLevel(home, repo, pr, decision))
 	if current, err := gh.GetCombinedStatus(ctx, repo, decision.HeadSHA); err == nil {
 		for _, status := range current.Statuses {
 			if status.Context != reviewLevelStatusContext {
@@ -161,6 +168,38 @@ func publishLowRiskReviewLevel(ctx context.Context, gh reviewLevelGitHubClient, 
 	}); err != nil {
 		log.Printf("low-risk merge gate: could not post %s status for %s#%d: %v", reviewLevelStatusContext, repo.FullName(), pr, err)
 	}
+}
+
+// sharedHeadReviewLevel is the decision whose status the head shows. GitHub
+// keeps one status per repository, head and context, while decisions are per
+// pull request, so pull requests sharing a head would each overwrite the
+// other's advice. The head shows the strictest newest decision recorded at it
+// by any pull request of the repository, this one's current decision included;
+// ties go to the lowest pull request number, so every poll of every pull
+// request at the head converges on one status. An unreadable record leaves
+// this pull request's decision.
+func sharedHeadReviewLevel(home string, repo github.Repository, pr int, decision reviewlevel.Decision) reviewlevel.Decision {
+	others := map[int][]reviewLevelLogEntry{}
+	err := scanReviewLevelLog(home, func(entry reviewLevelLogEntry) {
+		if entry.PR != pr && strings.EqualFold(strings.TrimSpace(entry.Repo), repo.FullName()) {
+			others[entry.PR] = append(others[entry.PR], entry)
+		}
+	})
+	if err != nil {
+		return decision
+	}
+	shown, shownPR := decision, pr
+	for other, history := range others {
+		entry, found := latestReviewLevelEntryAtHead(history, decision.HeadSHA)
+		if !found {
+			continue
+		}
+		rank, shownRank := reviewlevel.Rank(entry.Level), reviewlevel.Rank(shown.Level)
+		if rank > shownRank || rank == shownRank && other < shownPR {
+			shown, shownPR = entry.Decision, other
+		}
+	}
+	return shown
 }
 
 // failedClosed reports a recorded level 3 that judged nothing; the gate asks

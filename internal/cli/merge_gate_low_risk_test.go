@@ -181,6 +181,34 @@ func TestLowRiskReviewLevelRetriesAFailedStatusWrite(t *testing.T) {
 	poll("")
 }
 
+// Pull requests sharing a head share its status: polling one at level 2 does
+// not replace the level 3 advice of another at the same head.
+func TestLowRiskReviewLevelSharedHeadShowsTheStrictestLevel(t *testing.T) {
+	home := t.TempDir()
+	now := time.Date(2026, 12, 3, 16, 0, 0, 0, time.UTC)
+	for _, entry := range []struct {
+		pr       int
+		decision reviewlevel.Decision
+	}{
+		{8, reviewlevel.Decision{HeadSHA: lowRiskCLIHead, Level: reviewlevel.LevelRequired, Source: "path"}},
+		{9, reviewlevel.Decision{HeadSHA: lowRiskCLIHead, Level: reviewlevel.LevelBackground, Source: "jev"}},
+	} {
+		if err := appendReviewLevelLog(home, "jerryfane/auto-agent", entry.pr, entry.decision, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	gh := &reviewLevelFakeGitHub{pullErr: errors.New("pull request must not be read")}
+	gh.show(github.CommitStatusInput{SHA: lowRiskCLIHead, State: "success", Context: reviewLevelStatusContext, Description: "L3 review before merge (path)"})
+	classify := lowRiskReviewLevel(home, gh, func() reviewlevel.Judge { return &lowRiskFailingJudge{} }, func() time.Time { return now })
+	decision, err := classify(context.Background(), "jerryfane/auto-agent", 9, lowRiskCLIHead)
+	if err != nil || decision.Level != reviewlevel.LevelBackground {
+		t.Fatalf("decision = %+v err = %v, want #9's own level 2", decision, err)
+	}
+	if len(gh.statuses) != 0 {
+		t.Fatalf("statuses = %+v, want #8's level 3 left in place", gh.statuses)
+	}
+}
+
 // The low-risk merge gate sees the ratcheted level (#2674): a fresh level 2
 // after an earlier level 3, and a level 2 recorded for the exact head before
 // the ratchet existed, are both level 3, recorded once in status and log.
