@@ -148,14 +148,13 @@ func decideReviewLevel(ctx context.Context, home string, repo github.Repository,
 	}
 
 	decision := reviewlevel.Decide(ctx, judge, jev.DefaultModel, input)
-	decision, recorded, err := settleReviewLevel(home, repo.FullName(), pr, decision, time.Now(), false)
+	decision, recorded, publish, err := settleReviewLevel(home, repo.FullName(), pr, decision, time.Now(), false)
 	if err != nil {
 		fmt.Fprintf(warn, "warning: could not save the decision to %s: %v\n", reviewLevelLogName, err)
 	} else if !recorded {
 		fmt.Fprintf(warn, "warning: the decision was not saved to %s: %s\n", reviewLevelLogName, decision.Reason)
 	}
-	if decision.Source == reviewlevel.SourceConfig && !recorded {
-		// An unsaved configured level is not published (settleReviewLevel).
+	if !publish {
 		return decision, nil
 	}
 	if _, err := gh.CreateCommitStatus(ctx, github.CommitStatusInput{
@@ -312,45 +311,46 @@ func lockReviewLevelLog(home string) (unlock func(), err error) {
 // held across GitHub or JEV. With onlyIfRaised, nothing is appended unless the
 // level was raised. A lock or history that cannot be read fails closed to
 // level 3 and is not appended. recorded reports that the decision was
-// appended (or the append attempted; err is its failure), so the caller
-// posts the matching commit status.
+// appended (or the append attempted; err is its failure). publish reports
+// that the caller posts the matching commit status.
 //
 // A configured level (source config) is never raised. It is appended unless,
 // with onlyIfRaised, the newest record at its head is already the same
-// configured level, so a polling caller records and posts it once per head. A
-// lock, history or append failure keeps the configured level, is returned as
-// err and reports recorded=false, so no status goes out for an unsaved level.
+// configured level, so a polling caller records it once per head. A lock,
+// history or append failure keeps the configured level, is returned as err and
+// reports publish=false, so no status goes out for an unsaved level; every
+// other outcome is published.
 // With onlyIfRaised, a judged level that follows a configured record at the
 // same head (the setting was removed) is recorded even when not raised, so
 // the status stops showing the configured level.
-func settleReviewLevel(home, repo string, pr int, fresh reviewlevel.Decision, now time.Time, onlyIfRaised bool) (decision reviewlevel.Decision, recorded bool, err error) {
+func settleReviewLevel(home, repo string, pr int, fresh reviewlevel.Decision, now time.Time, onlyIfRaised bool) (decision reviewlevel.Decision, recorded, publish bool, err error) {
 	configured := fresh.Source == reviewlevel.SourceConfig
 	unlock, err := lockReviewLevelLog(home)
 	if err != nil {
 		if configured {
-			return fresh, false, fmt.Errorf("the review-level record could not be locked: %w", err)
+			return fresh, false, false, fmt.Errorf("the review-level record could not be locked: %w", err)
 		}
 		return reviewlevel.HistoryUnavailable(fresh, reviewlevel.SourceHistoryLocked,
-			fmt.Sprintf("the review-level record could not be locked (%v)", err)), false, nil
+			fmt.Sprintf("the review-level record could not be locked (%v)", err)), false, true, nil
 	}
 	defer unlock()
 	history, err := reviewLevelHistory(home, repo, pr)
 	if err != nil {
 		if configured {
-			return fresh, false, fmt.Errorf("earlier review levels could not be read: %w", err)
+			return fresh, false, false, fmt.Errorf("earlier review levels could not be read: %w", err)
 		}
-		return reviewLevelHistoryUnreadable(fresh, err), false, nil
+		return reviewLevelHistoryUnreadable(fresh, err), false, true, nil
 	}
 	newest, newestFound := latestReviewLevelEntryAtHead(history, fresh.HeadSHA)
 	newestConfigured := newestFound && newest.Source == reviewlevel.SourceConfig
 	if configured {
 		if onlyIfRaised && newestConfigured && newest.Level == fresh.Level {
-			return newest.Decision, false, nil
+			return newest.Decision, false, true, nil
 		}
 		if err := appendReviewLevelLog(home, repo, pr, fresh, now); err != nil {
-			return fresh, false, err
+			return fresh, false, false, err
 		}
-		return fresh, true, nil
+		return fresh, true, true, nil
 	}
 	records := make([]reviewlevel.Record, len(history))
 	for i, entry := range history {
@@ -358,9 +358,9 @@ func settleReviewLevel(home, repo string, pr int, fresh reviewlevel.Decision, no
 	}
 	decision = reviewlevel.Ratchet(fresh, records)
 	if onlyIfRaised && decision.Level == fresh.Level && !newestConfigured {
-		return decision, false, nil
+		return decision, false, true, nil
 	}
-	return decision, true, appendReviewLevelLog(home, repo, pr, decision, now)
+	return decision, true, true, appendReviewLevelLog(home, repo, pr, decision, now)
 }
 
 // appendReviewLevelLog adds one JSON line per decision. It never blocks the

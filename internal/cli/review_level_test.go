@@ -25,6 +25,8 @@ type reviewLevelFakeGitHub struct {
 	failStatuses int
 	// shown is the newest status per head and context, as GitHub shows it.
 	shown map[string]github.CommitStatusInput
+	// closed lists pull requests GitHub shows closed; the rest are open.
+	closed map[int64]bool
 }
 
 func (f *reviewLevelFakeGitHub) show(input github.CommitStatusInput) {
@@ -44,11 +46,15 @@ func (f *reviewLevelFakeGitHub) GetCombinedStatus(_ context.Context, _ github.Re
 	return combined, nil
 }
 
-func (f *reviewLevelFakeGitHub) GetPullRequest(context.Context, github.Repository, int64) (github.PullRequest, error) {
+func (f *reviewLevelFakeGitHub) GetPullRequest(_ context.Context, _ github.Repository, number int64) (github.PullRequest, error) {
 	if f.pullErr != nil {
 		return github.PullRequest{}, f.pullErr
 	}
-	return github.PullRequest{Title: "Change", HeadSHA: "0123456789abcdef0123456789abcdef01234567"}, nil
+	state := "open"
+	if f.closed[number] {
+		state = "closed"
+	}
+	return github.PullRequest{Title: "Change", State: state, HeadSHA: "0123456789abcdef0123456789abcdef01234567"}, nil
 }
 
 func (f *reviewLevelFakeGitHub) ListPullRequestFiles(context.Context, github.Repository, int64) ([]github.PullRequestFile, error) {

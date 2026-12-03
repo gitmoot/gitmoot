@@ -149,7 +149,7 @@ const (
 
 // ValidLevel reports whether level is one of the three review levels.
 func ValidLevel(level string) bool {
-	return levelRank(level) > 0
+	return Rank(level) > 0
 }
 
 // Record is one earlier decision for a pull request, as recorded.
@@ -173,9 +173,7 @@ func RealJudgement(source string) bool {
 
 // Rank orders levels by how much review they ask for before merge; a value
 // that is not a level ranks below level 1.
-func Rank(level string) int { return levelRank(level) }
-
-func levelRank(level string) int {
+func Rank(level string) int {
 	switch level {
 	case LevelNoReview:
 		return 1
@@ -200,10 +198,10 @@ func Ratchet(fresh Decision, history []Record) Decision {
 	var hold *Record
 	for i := range history {
 		record := &history[i]
-		if !RealJudgement(record.Source) || levelRank(record.Level) <= levelRank(fresh.Level) {
+		if !RealJudgement(record.Source) || Rank(record.Level) <= Rank(fresh.Level) {
 			continue
 		}
-		if hold == nil || levelRank(record.Level) >= levelRank(hold.Level) {
+		if hold == nil || Rank(record.Level) >= Rank(hold.Level) {
 			hold = record
 		}
 	}

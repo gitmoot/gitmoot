@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -83,12 +85,12 @@ func lowRiskReviewLevel(home string, gh lowRiskReviewLevelGitHub, judge func() r
 		// audit record says. A configured level that could not be recorded
 		// is not published.
 		settle := func(fresh reviewlevel.Decision, onlyIfRaised bool) reviewlevel.Decision {
-			decision, recorded, err := settleReviewLevel(home, repo.FullName(), pr, fresh, now(), onlyIfRaised)
+			decision, _, publish, err := settleReviewLevel(home, repo.FullName(), pr, fresh, now(), onlyIfRaised)
 			if err != nil {
 				log.Printf("low-risk merge gate: could not save review level for %s#%d: %v", repo.FullName(), pr, err)
-				if decision.Source == reviewlevel.SourceConfig && !recorded {
-					return decision
-				}
+			}
+			if !publish {
+				return decision
 			}
 			publishLowRiskReviewLevel(ctx, gh, home, repo, pr, decision)
 			return decision
@@ -149,7 +151,7 @@ func lowRiskReviewLevel(home string, gh lowRiskReviewLevelGitHub, judge func() r
 // writer (`gitmoot review level`) can have replaced it, and a write that failed
 // is retried on the next poll. An unreadable status is written.
 func publishLowRiskReviewLevel(ctx context.Context, gh lowRiskReviewLevelGitHub, home string, repo github.Repository, pr int, decision reviewlevel.Decision) {
-	description := reviewLevelStatusDescription(sharedHeadReviewLevel(home, repo, pr, decision))
+	description := reviewLevelStatusDescription(sharedHeadReviewLevel(ctx, gh, home, repo, pr, decision))
 	if current, err := gh.GetCombinedStatus(ctx, repo, decision.HeadSHA); err == nil {
 		for _, status := range current.Statuses {
 			if status.Context != reviewLevelStatusContext {
@@ -173,31 +175,46 @@ func publishLowRiskReviewLevel(ctx context.Context, gh lowRiskReviewLevelGitHub,
 // sharedHeadReviewLevel is the decision whose status the head shows. GitHub
 // keeps one status per repository, head and context, while decisions are per
 // pull request, so pull requests sharing a head would each overwrite the
-// other's advice. The head shows the strictest newest decision recorded at it
-// by any pull request of the repository, this one's current decision included;
+// other's advice. The head shows the strictest current decision among the
+// open pull requests of the repository at that head, this one's included;
 // ties go to the lowest pull request number, so every poll of every pull
-// request at the head converges on one status. An unreadable record leaves
-// this pull request's decision.
-func sharedHeadReviewLevel(home string, repo github.Repository, pr int, decision reviewlevel.Decision) reviewlevel.Decision {
-	others := map[int][]reviewLevelLogEntry{}
+// request at the head converges on one status.
+//
+// Another pull request's decision is its newest record, and counts only when
+// that record is at this head, is not a configured level (a configured level
+// is repository policy: when this decision is not configured, the setting is
+// gone), and GitHub still shows the pull request open at this head. A
+// configured decision is shown as is, since the policy covers every pull
+// request of the repository. An unreadable record leaves this pull request's
+// decision.
+func sharedHeadReviewLevel(ctx context.Context, gh lowRiskReviewLevelGitHub, home string, repo github.Repository, pr int, decision reviewlevel.Decision) reviewlevel.Decision {
+	if decision.Source == reviewlevel.SourceConfig {
+		return decision
+	}
+	newest := map[int]reviewLevelLogEntry{}
 	err := scanReviewLevelLog(home, func(entry reviewLevelLogEntry) {
 		if entry.PR != pr && strings.EqualFold(strings.TrimSpace(entry.Repo), repo.FullName()) {
-			others[entry.PR] = append(others[entry.PR], entry)
+			newest[entry.PR] = entry
 		}
 	})
 	if err != nil {
 		return decision
 	}
 	shown, shownPR := decision, pr
-	for other, history := range others {
-		entry, found := latestReviewLevelEntryAtHead(history, decision.HeadSHA)
-		if !found {
+	for _, other := range slices.Sorted(maps.Keys(newest)) {
+		entry := newest[other]
+		if entry.Source == reviewlevel.SourceConfig || !strings.EqualFold(strings.TrimSpace(entry.HeadSHA), decision.HeadSHA) {
 			continue
 		}
 		rank, shownRank := reviewlevel.Rank(entry.Level), reviewlevel.Rank(shown.Level)
-		if rank > shownRank || rank == shownRank && other < shownPR {
-			shown, shownPR = entry.Decision, other
+		if rank < shownRank || rank == shownRank && other > shownPR {
+			continue
 		}
+		pull, err := gh.GetPullRequest(ctx, repo, int64(other))
+		if err != nil || !strings.EqualFold(pull.State, "open") || !strings.EqualFold(strings.TrimSpace(pull.HeadSHA), decision.HeadSHA) {
+			continue
+		}
+		shown, shownPR = entry.Decision, other
 	}
 	return shown
 }
