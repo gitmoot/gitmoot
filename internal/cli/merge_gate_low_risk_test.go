@@ -117,10 +117,13 @@ func TestLowRiskReviewLevelUsesConfiguredLevel(t *testing.T) {
 	}
 
 	// Removing the setting records and posts the head's own level 3 once;
-	// an invalid setting afterwards changes nothing further.
+	// an invalid setting afterwards changes nothing further. GitHub keeps
+	// showing the status posted above.
+	shown := &reviewLevelFakeGitHub{files: []github.PullRequestFile{{Filename: ".github/workflows/ci.yml", Patch: "+x"}}, shown: gh.shown}
 	for i, body := range []string{"", "[repos.\"jerryfane/auto-agent\".review]\nlevel = \"level2\"\n"} {
 		writeReviewLevelConfig(t, home, body)
-		gh := &reviewLevelFakeGitHub{files: []github.PullRequestFile{{Filename: ".github/workflows/ci.yml", Patch: "+x"}}}
+		gh := shown
+		gh.statuses = nil
 		classify := lowRiskReviewLevel(home, gh, func() reviewlevel.Judge { return judge }, func() time.Time { return now })
 		decision, err := classify(context.Background(), "jerryfane/auto-agent", 8, lowRiskCLIHead)
 		if err != nil || decision.Level != reviewlevel.LevelRequired || decision.Source != "path" {
@@ -137,7 +140,8 @@ func TestLowRiskReviewLevelUsesConfiguredLevel(t *testing.T) {
 }
 
 // A status write that fails after the decision was recorded is retried on the
-// next poll: publication is tracked apart from the audit record.
+// next poll, and a status another writer replaced is corrected: publication is
+// reconciled against the status GitHub shows, not the audit record.
 func TestLowRiskReviewLevelRetriesAFailedStatusWrite(t *testing.T) {
 	home := t.TempDir()
 	now := time.Date(2026, 12, 3, 16, 0, 0, 0, time.UTC)
@@ -167,6 +171,14 @@ func TestLowRiskReviewLevelRetriesAFailedStatusWrite(t *testing.T) {
 	gh.failStatuses = 1
 	poll("")
 	poll("L3 review before merge")
+
+	// `gitmoot review level` run while the setting was briefly back posts L2
+	// over the gate's L3; the next poll restores L3.
+	gh.statuses = nil
+	gh.show(github.CommitStatusInput{SHA: lowRiskCLIHead, State: "success", Context: reviewLevelStatusContext, Description: "L2 background review"})
+	poll("L3 review before merge")
+	gh.statuses = nil
+	poll("")
 }
 
 // The low-risk merge gate sees the ratcheted level (#2674): a fresh level 2

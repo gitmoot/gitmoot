@@ -7,9 +7,7 @@ import (
 	"io"
 	"log"
 	"path/filepath"
-	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/gitmoot/gitmoot/internal/config"
@@ -72,11 +70,11 @@ func lowRiskReviewLevel(home string, gh reviewLevelGitHubClient, judge func() re
 		if err != nil {
 			return reviewlevel.Decision{}, err
 		}
-		// settle records the decision under the record lock and publishes
-		// its status when this process has not yet published that status
-		// for the head, so a failed status write is retried on the next poll
-		// whatever the audit record says. A configured level that could not
-		// be recorded is not published.
+		// settle records the decision under the record lock and makes the
+		// head's status match it, so a failed status write, or a status
+		// another writer replaced, is corrected on the next poll whatever the
+		// audit record says. A configured level that could not be recorded
+		// is not published.
 		settle := func(fresh reviewlevel.Decision, onlyIfRaised bool) reviewlevel.Decision {
 			decision, recorded, err := settleReviewLevel(home, repo.FullName(), pr, fresh, now(), onlyIfRaised)
 			if err != nil {
@@ -85,7 +83,7 @@ func lowRiskReviewLevel(home string, gh reviewLevelGitHubClient, judge func() re
 					return decision
 				}
 			}
-			publishLowRiskReviewLevel(ctx, gh, home, repo, pr, decision)
+			publishLowRiskReviewLevel(ctx, gh, repo, pr, decision)
 			return decision
 		}
 		configured, err := configuredReviewLevel(home, repo.FullName())
@@ -138,27 +136,31 @@ func lowRiskReviewLevel(home string, gh reviewLevelGitHubClient, judge func() re
 	}
 }
 
-// lowRiskPublished maps home, repository, pull request and head to the
-// review-level status this process last published for it. Publication is
-// tracked apart from the audit log: an appended decision whose status write
-// failed is published again on the next poll. After a restart each polled head
-// is published once more. One short entry per polled head.
-var lowRiskPublished sync.Map
-
-func publishLowRiskReviewLevel(ctx context.Context, gh reviewLevelGitHubClient, home string, repo github.Repository, pr int, decision reviewlevel.Decision) {
-	key := strings.Join([]string{home, strings.ToLower(repo.FullName()), strconv.Itoa(pr), strings.ToLower(decision.HeadSHA)}, "\x00")
+// publishLowRiskReviewLevel makes the review-level status on the head say what
+// the gate decided. It reconciles against the status GitHub shows now rather
+// than against the audit log or a record of this process's own writes: another
+// writer (`gitmoot review level`) can have replaced it, and a write that failed
+// is retried on the next poll. An unreadable status is written.
+func publishLowRiskReviewLevel(ctx context.Context, gh reviewLevelGitHubClient, repo github.Repository, pr int, decision reviewlevel.Decision) {
 	description := reviewLevelStatusDescription(decision)
-	if last, ok := lowRiskPublished.Load(key); ok && last == description {
-		return
+	if current, err := gh.GetCombinedStatus(ctx, repo, decision.HeadSHA); err == nil {
+		for _, status := range current.Statuses {
+			if status.Context != reviewLevelStatusContext {
+				continue
+			}
+			// The combined status carries the newest status per context.
+			if status.State == "success" && status.Description == description {
+				return
+			}
+			break
+		}
 	}
 	if _, err := gh.CreateCommitStatus(ctx, github.CommitStatusInput{
 		Repo: repo, SHA: decision.HeadSHA, State: "success",
 		Context: reviewLevelStatusContext, Description: description,
 	}); err != nil {
 		log.Printf("low-risk merge gate: could not post %s status for %s#%d: %v", reviewLevelStatusContext, repo.FullName(), pr, err)
-		return
 	}
-	lowRiskPublished.Store(key, description)
 }
 
 // failedClosed reports a recorded level 3 that judged nothing; the gate asks

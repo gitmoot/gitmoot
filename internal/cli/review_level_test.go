@@ -23,6 +23,25 @@ type reviewLevelFakeGitHub struct {
 	statuses []github.CommitStatusInput
 	// failStatuses fails that many status writes before accepting one.
 	failStatuses int
+	// shown is the newest status per head and context, as GitHub shows it.
+	shown map[string]github.CommitStatusInput
+}
+
+func (f *reviewLevelFakeGitHub) show(input github.CommitStatusInput) {
+	if f.shown == nil {
+		f.shown = map[string]github.CommitStatusInput{}
+	}
+	f.shown[input.SHA+"\x00"+input.Context] = input
+}
+
+func (f *reviewLevelFakeGitHub) GetCombinedStatus(_ context.Context, _ github.Repository, ref string) (github.CombinedStatus, error) {
+	var combined github.CombinedStatus
+	for _, input := range f.shown {
+		if input.SHA == ref {
+			combined.Statuses = append(combined.Statuses, github.CommitStatus{State: input.State, Context: input.Context, Description: input.Description})
+		}
+	}
+	return combined, nil
 }
 
 func (f *reviewLevelFakeGitHub) GetPullRequest(context.Context, github.Repository, int64) (github.PullRequest, error) {
@@ -42,6 +61,7 @@ func (f *reviewLevelFakeGitHub) CreateCommitStatus(_ context.Context, input gith
 		return github.CommitStatus{}, errors.New("HTTP 502")
 	}
 	f.statuses = append(f.statuses, input)
+	f.show(input)
 	return github.CommitStatus{}, nil
 }
 
