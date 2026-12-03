@@ -435,6 +435,7 @@ func (e Engine) ledgerObservationFor(job db.Job, payload JobPayload, wire review
 // event still read "recorded 4 of 4 ... (0 skipped)" - a false success beside a
 // silent reversal, which is the pair this lane exists to remove.
 func (e Engine) ledgerObservationWithDeclaredState(job db.Job, payload JobPayload, wire reviewFindingWire, head string, repo string) (db.ReviewFindingObservation, db.FindingState, bool) {
+	classified := classifyLedgerFinding(wire, *payload.Result)
 	obs := db.ReviewFindingObservation{
 		Repo:        repo,
 		PullRequest: int64(payload.PullRequest),
@@ -476,7 +477,7 @@ func (e Engine) ledgerObservationWithDeclaredState(job db.Job, payload JobPayloa
 			// detail, with the finding text lost.
 			unstructuredLocatorText(wire.locator()),
 		),
-		File:          ledgerFindingFile(wire),
+		File:          classified.file,
 		Line:          int64(wire.Line),
 		RelevanceKeys: wire.RelevanceKeys,
 		// ContinuesUID is assigned below, once `declared` exists: whether a uid
@@ -515,7 +516,7 @@ func (e Engine) ledgerObservationWithDeclaredState(job db.Job, payload JobPayloa
 	// already accepts alternates for prose (#1928) and locators (#1936); state and
 	// identity were the last two fields with exactly one accepted spelling, and
 	// they are the two that decide whether an answer counts as one.
-	declared := declaredFindingState(wire)
+	declared := classified.declaredState
 	obs.ContinuesUID = continuationUID(wire, declared)
 	// The reviewer's word, kept beside the state the evidence rules below may
 	// downgrade (#2566): the gate reads State, the design-notes sweep reads
@@ -523,8 +524,8 @@ func (e Engine) ledgerObservationWithDeclaredState(job db.Job, payload JobPayloa
 	// open design note.
 	obs.DeclaredState = declared
 	commands := []string(payload.Result.TestsRun)
-	obs.EvidenceKind = findingEvidenceKind(wire, obs.File, *payload.Result)
-	obs.State = effectiveFindingState(wire, obs.EvidenceKind)
+	obs.EvidenceKind = classified.evidenceKind
+	obs.State = classified.state
 	switch obs.EvidenceKind {
 	case db.EvidenceExecuted:
 		// EXECUTED, and the count is the number of checks the verdict itself
@@ -672,21 +673,47 @@ func findingEvidenceKind(wire reviewFindingWire, file string, result AgentResult
 	}
 }
 
-// effectiveFindingState is the state the ledger records for a finding of the
-// given evidence kind: the reviewer's declared state, except that QUOTED
-// evidence cannot carry an answer and a reasonless withdrawal stands open.
-func effectiveFindingState(wire reviewFindingWire, kind db.EvidenceKind) db.FindingState {
+type ledgerFindingClassification struct {
+	file          string
+	evidenceKind  db.EvidenceKind
+	declaredState db.FindingState
+	state         db.FindingState
+}
+
+// classifyLedgerFinding resolves a decoded finding's cited file, evidence kind,
+// declared state, and effective ledger state in one pure pass so the ledger
+// writer and read-side rollups stay in lockstep without computing declared
+// state twice (#2784).
+func classifyLedgerFinding(wire reviewFindingWire, result AgentResult) ledgerFindingClassification {
+	file := ledgerFindingFile(wire)
+	kind := findingEvidenceKind(wire, file, result)
+	declared := declaredFindingState(wire)
+	return ledgerFindingClassification{
+		file:          file,
+		evidenceKind:  kind,
+		declaredState: declared,
+		state:         effectiveFindingStateFromDeclared(wire, kind, declared),
+	}
+}
+
+func effectiveFindingStateFromDeclared(wire reviewFindingWire, kind db.EvidenceKind, declared db.FindingState) db.FindingState {
 	if kind == db.EvidenceQuoted {
 		return db.FindingOpen
 	}
-	state := declaredFindingState(wire)
-	if state == db.FindingWithdrawn && strings.TrimSpace(wire.WithdrawReason) == "" {
+	if declared == db.FindingWithdrawn && strings.TrimSpace(wire.WithdrawReason) == "" {
 		// The store refuses a reasonless withdrawal; a review asking for one
 		// without saying why is downgraded to OPEN rather than rejected, because
 		// dropping the row entirely would lose the observation.
 		return db.FindingOpen
 	}
-	return state
+	return declared
+}
+
+// effectiveFindingState is the state the ledger records for a finding of the
+// given evidence kind: the reviewer's declared state, except that QUOTED
+// evidence cannot carry an answer and a reasonless withdrawal stands open.
+func effectiveFindingState(wire reviewFindingWire, kind db.EvidenceKind) db.FindingState {
+	return effectiveFindingStateFromDeclared(wire, kind, declaredFindingState(wire))
 }
 
 func firstNonEmptyLedgerText(values ...string) string {
@@ -1521,8 +1548,7 @@ func HighestOpenFindingSeverity(result *AgentResult) string {
 		if err != nil {
 			continue
 		}
-		state := effectiveFindingState(wire, findingEvidenceKind(wire, ledgerFindingFile(wire), *result))
-		if state != db.FindingOpen {
+		if classifyLedgerFinding(wire, *result).state != db.FindingOpen {
 			continue
 		}
 		sev := strings.ToUpper(strings.TrimSpace(wire.Severity))

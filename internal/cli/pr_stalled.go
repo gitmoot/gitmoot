@@ -137,9 +137,12 @@ func classifyStalledPR(f prStallFacts, policy config.PRStalledPolicy, now time.T
 	}
 	greenSince := firstNonZeroTime(ci.greenSince, pr.HeadCommittedAt)
 	level := prStallLevelLabel(f.Level)
+	if f.Verdict == "changes_requested" {
+		return prStall{}, false
+	}
 	if f.Level != reviewlevel.LevelNoReview && f.Level != reviewlevel.LevelBackground {
 		// Level 3, or no level recorded at the head (which counts as level 3).
-		if f.ReviewRunning || f.Verdict == "changes_requested" {
+		if f.ReviewRunning {
 			return prStall{}, false
 		}
 		if f.Verdict == "" {

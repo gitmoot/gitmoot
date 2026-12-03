@@ -869,20 +869,9 @@ CREATE INDEX idx_jobs_queued_created ON jobs(created_at) WHERE state='queued';
 	`
 DROP INDEX IF EXISTS idx_job_events_kind;
 	`,
-	// #626 agent persistent memory (Phase 0 storage): the two-table evidence/
-	// upsert split plus a standalone FTS5 index over confirmed content. A single
-	// keyed-upsert table cannot both deduplicate and count witnesses, so pending
-	// evidence (memory_observations) and injectable facts (confirmed_memories)
-	// live apart. Owner identity is STRUCTURED (owner_kind/owner_ref/owner_version)
-	// so template upgrades never inherit stale pools and role variants never
-	// collide. repo is NULLABLE (NULL == a general-scope fact); partial unique
-	// indexes enforce one keyed confirmed row per (owner, repo, key) with correct
-	// NULL semantics. The FTS table is a PLAIN (non-external-content) fts5 table
-	// managed transactionally from Go (UpsertConfirmedMemory keeps it in sync),
-	// avoiding trigger-body parsing in the multi-statement migration string. This
-	// is a pure additive append — CREATE TABLE/INDEX only, no ALTER/renumber of any
-	// prior migration — and every table stays empty until an agent is enrolled in
-	// [memory] (default off), so behavior is byte-identical when the feature is off.
+	// #626 (historical; retired in #2202): initial storage tables and FTS5 index
+	// for the retired agent persistent memory feature. Kept in the migration chain
+	// for schema-history continuity; dropped by the #2202 retirement migration.
 	`
 CREATE TABLE memory_observations (
 	id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1325,30 +1314,16 @@ CREATE TABLE chat_thread_meta (
 	PRIMARY KEY(thread_id, key)
 );
 	`,
-	// #737 P2 `memory vault import` — retirement columns for a confirmed memory
-	// whose note the owner deleted from an exported vault (deletions ⇒ retirements).
-	// Pure additive append: both columns carry a constant '' default, so SQLite
-	// backfills every existing row to non-retired and the read paths that now filter
-	// `retired_at = ''` (vault export lister + the injection query) are byte-identical
-	// on any pre-migration DB. ALTER ADD COLUMN only — no renumber/ALTER of a prior
-	// migration — mirroring the head_sha precedent above. superseded_by stays
-	// RESERVED (still zero writers); retirement is a distinct, additive concept.
+	// #737 (historical; retired in #2202): retirement columns on confirmed_memories
+	// for the retired memory feature. Kept in the migration chain for schema-history
+	// continuity; dropped with confirmed_memories in #2202.
 	`
 ALTER TABLE confirmed_memories ADD COLUMN retired_at TEXT NOT NULL DEFAULT '';
 ALTER TABLE confirmed_memories ADD COLUMN retired_reason TEXT NOT NULL DEFAULT '';
 	`,
-	// #763 Track A — emergent memory clusters. Two side-tables persist the
-	// deterministic community detection over the fact-similarity graph so the CLI
-	// and the dashboard bridge read a stable clustering without recomputing it on
-	// every request. memory_clusters holds one row per detected community (plus the
-	// reserved cluster_id 0 'unclustered' bucket): label is the computed
-	// distinctive-term label, label_override is the owner's `memory cluster rename`
-	// (override wins when non-empty), medoid_id anchors the label for stability.
-	// memory_cluster_members maps each active confirmed fact to exactly one cluster
-	// (memory_id PK ⇒ a fact is in at most one cluster). Pure additive append
-	// (CREATE TABLE/INDEX only, no ALTER/renumber of any prior migration): both
-	// tables stay empty until `gitmoot memory clusters recompute` runs, so every
-	// existing DB reads byte-identically and the feature is inert when unused.
+	// #763 (historical; retired in #2202): side-tables for emergent clusters in the
+	// retired memory feature. Kept in the migration chain for schema-history
+	// continuity; dropped in #2202.
 	`
 CREATE TABLE memory_clusters (
 	cluster_id INTEGER PRIMARY KEY,
@@ -1362,13 +1337,9 @@ CREATE TABLE memory_cluster_members (
 );
 CREATE INDEX idx_memory_cluster_members_cluster ON memory_cluster_members(cluster_id);
 	`,
-	// #784 auto cross-link confirmed memories. Links are stored in a dedicated side
-	// table rather than mutating owner-authored fact content: the confirmed memory
-	// row remains the source of truth for the fact, while this table records a
-	// deterministic, capped similarity edge from one active fact to another. Pure
-	// additive append (CREATE TABLE/INDEX only): the table stays empty until a
-	// memory is confirmed or `gitmoot memory links backfill` runs, so every
-	// existing read path is byte-identical unless it explicitly opts into links.
+	// #784 (historical; retired in #2202): cross-link side-table for the retired
+	// memory feature. Kept in the migration chain for schema-history continuity;
+	// dropped in #2202.
 	`
 CREATE TABLE memory_links (
 	src_id INTEGER NOT NULL,
@@ -1380,36 +1351,22 @@ CREATE TABLE memory_links (
 );
 CREATE INDEX idx_memory_links_dst ON memory_links(dst_id);
 	`,
-	// #777 shared memory pool author preservation. Moving a confirmed fact into
-	// the reserved shared pool changes owner_kind/owner_ref, but the dashboard and
-	// vault still need to know who wrote the fact. author_ref is empty for legacy
-	// and private rows, where author == owner_ref, and is populated only when the
-	// author differs from the current pool owner. Observations get the same column
-	// so `memory ingest --shared` can stage shared observations while preserving the
-	// authoring agent. ALTER ADD COLUMN only; existing rows read byte-identically.
+	// #777 (historical; retired in #2202): author_ref columns for shared-pool rows
+	// in the retired memory feature. Kept in the migration chain for schema-history
+	// continuity; dropped in #2202.
 	`
 ALTER TABLE confirmed_memories ADD COLUMN author_ref TEXT NOT NULL DEFAULT '';
 ALTER TABLE memory_observations ADD COLUMN author_ref TEXT NOT NULL DEFAULT '';
 	`,
-	// #779 automatic memory-cluster hierarchy. parent_id=0 marks a top-level
-	// cluster; child rows point to their top-level parent. Existing flat clusters
-	// are therefore top-level after migration without a data rewrite. This is a
-	// byte-appended migration only: no earlier migration is changed or renumbered.
+	// #779 (historical; retired in #2202): cluster hierarchy parent_id column for
+	// the retired memory feature. Kept in the migration chain for schema-history
+	// continuity; dropped in #2202.
 	`
 ALTER TABLE memory_clusters ADD COLUMN parent_id INTEGER NOT NULL DEFAULT 0;
 	`,
-	// #804 stable ingest keys. Supersede-preserving auto-confirm updates and the
-	// groom rekey / cross-pool actions must be able to keep MULTIPLE rows per
-	// (owner, repo, key): the one live row plus archived superseded editions, and
-	// a freshly rekeyed or promoted active row alongside retired same-key
-	// siblings. The original unique indexes covered EVERY row, so an archival
-	// insert or a promote-after-retire would abort on the constraint. Recreate
-	// them as partial ACTIVE-ROW indexes: uniqueness still holds where it matters
-	// (at most one injectable row per owner/repo/key), while superseded and
-	// retired rows fall outside the constraint. UpsertConfirmedMemory's key
-	// lookup orders active rows first (then newest) so key-matched upserts and
-	// explicit resurrection stay deterministic when several inactive rows share a
-	// key. Byte-appended migration only; no earlier migration changes.
+	// #804 (historical; retired in #2202): partial active-row unique indexes on
+	// confirmed_memories for the retired memory feature. Kept in the migration chain
+	// for schema-history continuity; dropped in #2202.
 	`
 DROP INDEX idx_confirmed_repo_key;
 DROP INDEX idx_confirmed_general_key;
@@ -1428,8 +1385,9 @@ ALTER TABLE agent_instances ADD COLUMN effort TEXT NOT NULL DEFAULT '';
 	`
 ALTER TABLE repos ADD COLUMN primary_checkout_path TEXT NOT NULL DEFAULT '';
 	`,
-	// #842 split-child subject inheritance. Empty context preserves every legacy
-	// confirmed memory byte-for-byte; groom splits populate it with the parent key.
+	// #842 (historical; retired in #2202): context column on confirmed_memories for
+	// the retired memory feature. Kept in the migration chain for schema-history
+	// continuity; dropped in #2202.
 	`
 ALTER TABLE confirmed_memories ADD COLUMN context TEXT NOT NULL DEFAULT '';
 	`,

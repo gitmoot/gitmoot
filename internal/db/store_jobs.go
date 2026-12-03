@@ -642,14 +642,35 @@ func (s *Store) ListReviewJobsForPullRequest(ctx context.Context, repo string, p
 	return scanJobs(rows)
 }
 
+// canonicalUTCTimestampSQL is true when col is an untrimmed canonical UTC
+// timestamp whose first 10 bytes are its exact UTC calendar date:
+//   - YYYY-MM-DD HH:MM:SS
+//   - YYYY-MM-DD HH:MM:SS.<digits>
+//   - YYYY-MM-DDTHH:MM:SSZ
+//   - YYYY-MM-DDTHH:MM:SS.<digits>Z
+func canonicalUTCTimestampSQL(col string) string {
+	return `(` +
+		col + ` GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9] [0-9][0-9]:[0-9][0-9]:[0-9][0-9]'` +
+		` OR (` + col + ` GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9] [0-9][0-9]:[0-9][0-9]:[0-9][0-9].[0-9]*' AND substr(` + col + `, 21) NOT GLOB '*[^0-9]*')` +
+		` OR ` + col + ` GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z'` +
+		` OR (` + col + ` GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9].[0-9]*Z' AND substr(` + col + `, 21, length(` + col + `) - 21) NOT GLOB '*[^0-9]*')` +
+		`)`
+}
+
+// timestampMayBeSinceSQL returns true when col is non-empty and either is not a
+// canonical UTC timestamp (leaving non-canonical forms such as leading tabs or
+// non-UTC offsets to Go's exact filter) or has a UTC calendar date >= ?.
+func timestampMayBeSinceSQL(col string) string {
+	return `(COALESCE(` + col + `, '') != '' AND (NOT ` + canonicalUTCTimestampSQL(col) + ` OR substr(` + col + `, 1, 10) >= ?))`
+}
+
 // ListRecentReviewJobsByActingRole returns review jobs whose payload acting
 // org role is role (case-insensitive) and that are queued, running, or were
-// created or updated on or after sinceDate (a YYYY-MM-DD day; callers apply
+// created or updated on or after sinceDate (a YYYY-MM-DD UTC day; callers apply
 // the exact time window), newest first. It serves `org seat status`, whose
-// seat's own post-merge reviews run on merged PRs (#2770). The day filter is a
-// superset of the caller's: timestamps are trimmed and it allows the previous
-// calendar day, since a negative UTC offset writes a local date one day
-// earlier than the UTC date it means (#2773).
+// seat's own post-merge reviews run on merged PRs (#2770). The SQL date fast
+// path only excludes canonical UTC timestamps strictly before sinceDate; any
+// non-canonical timestamp passes through to Go's exact filter (#2784).
 func (s *Store) ListRecentReviewJobsByActingRole(ctx context.Context, role, sinceDate string) ([]Job, error) {
 	role = strings.ToLower(strings.TrimSpace(role))
 	if role == "" {
@@ -658,8 +679,8 @@ func (s *Store) ListRecentReviewJobsByActingRole(ctx context.Context, role, sinc
 	rows, err := s.db.QueryContext(ctx, `SELECT `+jobColumns+` FROM jobs
 		WHERE type = 'review'
 			AND (state IN ('queued', 'running')
-				OR substr(trim(created_at), 1, 10) >= date(?, '-1 day')
-				OR substr(trim(updated_at), 1, 10) >= date(?, '-1 day'))
+				OR `+timestampMayBeSinceSQL("created_at")+`
+				OR `+timestampMayBeSinceSQL("updated_at")+`)
 			AND json_valid(payload)
 			AND json_type(payload, '$.acting_org_role') = 'text'
 			AND lower(trim(json_extract(payload, '$.acting_org_role'))) = ?

@@ -163,6 +163,54 @@ func TestHerdrOrgProviderRemoteRole(t *testing.T) {
 	if got := snapshot.States["local"]; got.State != org.StateWorking || snapshot.PaneBindings["local"].PaneID != "w1:p1" {
 		t.Errorf("local = %+v / %+v", got, snapshot.PaneBindings["local"])
 	}
+	if snapshot.PaneBindings["mac-studio"].SessionLocalFile {
+		t.Errorf("remote mac-studio binding marked SessionLocalFile=true: %+v", snapshot.PaneBindings["mac-studio"])
+	}
+}
+
+func TestHerdrOrgProviderSessionLocalFileProvenance(t *testing.T) {
+	run := func(_ context.Context, args ...string) (string, error) {
+		switch strings.Join(args, " ") {
+		case "api snapshot":
+			return `{"result":{"snapshot":{"version":"0.9.5","panes":[
+				{"pane_id":"w1:p1","label":"file-seat","agent":"omp","agent_status":"idle"},
+				{"pane_id":"w1:p2","label":"id-seat","agent":"claude","agent_status":"idle"},
+				{"pane_id":"w1:p3","label":"empty-seat","agent":"omp","agent_status":"idle"}
+			]}}}`, nil
+		case "agent list":
+			return `{"result":{"agents":[
+				{"name":"file-seat","pane_id":"w1:p1","agent":"omp","agent_session":{"kind":"file","value":"/tmp/s1.jsonl"}},
+				{"name":"id-seat","pane_id":"w1:p2","agent":"claude","agent_session":{"kind":"id","value":"/tmp/s2.jsonl"}},
+				{"name":"empty-seat","pane_id":"w1:p3","agent":"omp","agent_session":{"kind":"file","value":""}},
+				` + remoteAgent(studioID, "mac-studio", "idle", "reachable") + `
+			]}}`, nil
+		case "machine list --json":
+			return `[{"id":"` + studioID + `","label":"jerrys-mac-studio"}]`, nil
+		}
+		t.Fatalf("unexpected herdr call %q", strings.Join(args, " "))
+		return "", nil
+	}
+	provider := newHerdrOrgProvider(run, []config.OrgRole{
+		{Name: "file-seat", Pane: "agent:file-seat"},
+		{Name: "id-seat", Pane: "agent:id-seat"},
+		{Name: "empty-seat", Pane: "agent:empty-seat"},
+		{Name: "remote-seat", Pane: "agent:jerrys-mac-studio/mac-studio"},
+	}, time.Now)
+	snapshot, err := provider.Snapshot(context.Background())
+	if err != nil {
+		t.Fatalf("Snapshot() error = %v", err)
+	}
+	wants := map[string]bool{
+		"file-seat":   true,
+		"id-seat":     false,
+		"empty-seat":  false,
+		"remote-seat": false,
+	}
+	for role, want := range wants {
+		if got := snapshot.PaneBindings[role].SessionLocalFile; got != want {
+			t.Errorf("PaneBindings[%s].SessionLocalFile = %v, want %v (%+v)", role, got, want, snapshot.PaneBindings[role])
+		}
+	}
 }
 
 func TestHerdrOrgProviderAsksForMachinesOnlyWithARemoteRole(t *testing.T) {

@@ -1700,7 +1700,7 @@ func resolveOrgRecycleTarget(ctx context.Context, store *db.Store, cfg config.Or
 		if snapshotErr == nil {
 			if binding, found := snapshot.PaneBindings[role.Name]; found && binding.PaneID == pane && strings.TrimSpace(binding.Session) != "" {
 				target.Session = strings.TrimSpace(binding.Session)
-				target.SessionLocalFile = seatSessionIsLocalFile(role.Pane, binding.SessionKind)
+				target.SessionLocalFile = binding.SessionLocalFile
 				return target, nil
 			}
 		}
@@ -1726,7 +1726,7 @@ func resolveOrgRecycleTarget(ctx context.Context, store *db.Store, cfg config.Or
 		if binding, found := snapshot.PaneBindings[role.Name]; found && binding.PaneID != "" {
 			target.PaneID = binding.PaneID
 			target.Session = strings.TrimSpace(binding.Session)
-			target.SessionLocalFile = seatSessionIsLocalFile(role.Pane, binding.SessionKind)
+			target.SessionLocalFile = binding.SessionLocalFile
 			return target, nil
 		}
 	}
@@ -1751,37 +1751,39 @@ func resolveOrgRecycleTarget(ctx context.Context, store *db.Store, cfg config.Or
 			if _, _, remote := cockpit.RemoteBinding(otherPane); remote {
 				continue
 			}
-			if otherPane != "" && (otherPane == candidatePaneID || (candidateLabel != "" && otherPane == candidateLabel)) {
-				return other.Name, true
-			}
 			if strings.HasPrefix(otherPane, "agent:") {
 				otherAgent := strings.TrimSpace(strings.TrimPrefix(otherPane, "agent:"))
 				if otherAgent != "" {
-					// Live-name precedence (#2772): when the other role's agent
-					// resolves to a live pane, only that pane is its claim; a
-					// label or a stale recorded identity elsewhere is not.
-					resolved := false
-					if binding, found := snapshot.PaneBindings[other.Name]; found && binding.PaneID != "" {
-						if binding.PaneID == candidatePaneID {
-							return other.Name, true
-						}
-						resolved = true
-					}
+					// Live-name precedence (#2772, #2785): match the Herdr
+					// adapter's uniqueness rule — only a unique live match for
+					// otherAgent resolves the role's claim to that pane and
+					// supersedes a label or stale recorded identity elsewhere.
+					liveMatches := 0
 					for _, liveAgent := range snapshot.Agents {
 						if liveAgent.Name == otherAgent && liveAgent.PaneID != "" {
 							if liveAgent.PaneID == candidatePaneID {
 								return other.Name, true
 							}
-							resolved = true
+							liveMatches++
 						}
 					}
-					if resolved {
+					if liveMatches == 1 {
 						continue
 					}
-					if candidateLabel != "" && candidateLabel == otherAgent {
+					if liveMatches == 0 {
+						if binding, found := snapshot.PaneBindings[other.Name]; found && binding.PaneID != "" && !binding.Ambiguous {
+							if binding.PaneID == candidatePaneID {
+								return other.Name, true
+							}
+							continue
+						}
+					}
+					if candidateLabel != "" && (candidateLabel == otherAgent || candidateLabel == otherPane) {
 						return other.Name, true
 					}
 				}
+			} else if otherPane != "" && (otherPane == candidatePaneID || (candidateLabel != "" && otherPane == candidateLabel)) {
+				return other.Name, true
 			}
 			if store != nil {
 				otherID, ok, err := store.GetOrgSeatAgentIdentity(ctx, other.Name)
@@ -1870,25 +1872,6 @@ func resolveOrgRecycleModel(ctx context.Context, store *db.Store, role config.Or
 		}
 	}
 	return ""
-}
-
-// seatSessionIsLocalFile reports whether a session Herdr reported for a seat
-// bound as binding is proven to be a local omp session file: a remote binding's
-// session names a file on another machine, and only file kinds are files.
-func seatSessionIsLocalFile(binding, kind string) bool {
-	if _, _, remote := cockpit.RemoteBinding(strings.TrimSpace(binding)); remote {
-		return false
-	}
-	return isLocalOMPSessionKind(kind)
-}
-
-func isLocalOMPSessionKind(kind string) bool {
-	switch strings.ToLower(strings.TrimSpace(kind)) {
-	case "", "file", "path", "file_path", "session_file":
-		return true
-	default:
-		return false
-	}
 }
 
 // readOMPSessionLastModel reads a local omp session .jsonl file and returns the
