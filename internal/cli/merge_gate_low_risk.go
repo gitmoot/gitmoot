@@ -93,21 +93,19 @@ func lowRiskReviewLevel(home string, gh reviewLevelGitHubClient, judge func() re
 		if err != nil {
 			log.Printf("low-risk merge gate: ignoring the configured review level for %s#%d: %v", repo.FullName(), pr, err)
 		}
-		history, historyErr := reviewLevelHistory(home, repoName, pr)
 		if configured != "" {
-			if historyErr == nil {
-				if entry, found := latestReviewLevelEntryAtHead(history, headSHA); found &&
-					entry.Source == reviewlevel.SourceConfig && entry.Level == configured {
-					return entry.Decision, nil
-				}
-			}
+			// Recorded and posted once per head: settleReviewLevel skips a
+			// matching configured record under the record lock.
 			input := reviewlevel.Input{Repo: repo.FullName(), PR: pr, HeadSHA: headSHA, ConfiguredLevel: configured}
-			return settle(reviewlevel.Decide(ctx, nil, jev.DefaultModel, input), false), nil
+			return settle(reviewlevel.Decide(ctx, nil, jev.DefaultModel, input), true), nil
 		}
-		if historyErr != nil {
-			return reviewLevelHistoryUnreadable(reviewlevel.Decision{HeadSHA: headSHA}, historyErr), nil
+		history, err := reviewLevelHistory(home, repoName, pr)
+		if err != nil {
+			return reviewLevelHistoryUnreadable(reviewlevel.Decision{HeadSHA: headSHA}, err), nil
 		}
-		if entry, found := latestReviewLevelEntryAtHead(history, headSHA); found &&
+		// A configured level recorded earlier is not reused once the setting
+		// is gone: the head is judged by the normal rules.
+		if entry, found := latestJudgedEntryAtHead(history, headSHA); found &&
 			!(failedClosed(entry.Source) && reviewLevelEntryAge(entry, now()) >= lowRiskClassifierRetryAfter) {
 			// A level recorded before the ratchet existed, or before a higher
 			// one was recorded, is raised and recorded once.
@@ -165,6 +163,18 @@ func reviewLevelEntryAge(entry reviewLevelLogEntry, now time.Time) time.Duration
 func latestReviewLevelEntryAtHead(history []reviewLevelLogEntry, headSHA string) (reviewLevelLogEntry, bool) {
 	for i := len(history) - 1; i >= 0; i-- {
 		if strings.EqualFold(strings.TrimSpace(history[i].HeadSHA), headSHA) {
+			return history[i], true
+		}
+	}
+	return reviewLevelLogEntry{}, false
+}
+
+// latestJudgedEntryAtHead is latestReviewLevelEntryAtHead without configured
+// levels: a configured record says what the setting was, not how the head
+// is judged once the setting is gone.
+func latestJudgedEntryAtHead(history []reviewLevelLogEntry, headSHA string) (reviewLevelLogEntry, bool) {
+	for i := len(history) - 1; i >= 0; i-- {
+		if history[i].Source != reviewlevel.SourceConfig && strings.EqualFold(strings.TrimSpace(history[i].HeadSHA), headSHA) {
 			return history[i], true
 		}
 	}

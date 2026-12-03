@@ -221,6 +221,10 @@ func (p ReviewPolicy) FindingsAreAdvisory() bool {
 type ReviewConfig struct {
 	Global ReviewPolicy
 	repos  map[string]reviewPolicyOverride
+	// levelMisplaced reports a `level` key in the global [review] section.
+	// It is kept out of the joined load error so it never resets unrelated
+	// review controls; only ReviewLevel returns it.
+	levelMisplaced error
 }
 
 type reviewConfigFieldError struct {
@@ -348,35 +352,42 @@ func LoadReviewExecution(paths Paths, repo string) (string, error) {
 
 // ReviewLevel returns the review level configured for repo in
 // [repos."owner/repo".review] level, or "" when none is set. It wins over the
-// fixed-path rule and JEV. A value that could not be read, or a level set for
+// fixed-path rule and JEV. The repository name matches case-insensitively, as
+// GitHub's does. A value that could not be read, sections in different casing
+// that disagree, a `level` in the global [review] section, or a level set for
 // a repository that always requires review before merge, is an error; the
 // caller then decides as if no level were set.
 func (c ReviewConfig) ReviewLevel(repo string) (string, error) {
+	if c.levelMisplaced != nil {
+		return "", c.levelMisplaced
+	}
 	repo = strings.TrimSpace(repo)
-	override, ok := c.repos[repo]
-	if !ok {
-		return "", nil
+	level, declared := "", ""
+	for name, override := range c.repos {
+		if !strings.EqualFold(name, repo) || (override.level == "" && override.levelErr == nil) {
+			continue
+		}
+		if override.levelErr != nil {
+			return "", fmt.Errorf("[repos.%q.review] %w", name, override.levelErr)
+		}
+		if declared != "" && override.level != level {
+			return "", fmt.Errorf("[repos.%q.review] and [repos.%q.review] set different levels for the same repository", declared, name)
+		}
+		level, declared = override.level, name
 	}
-	if override.levelErr != nil {
-		return "", fmt.Errorf("[repos.%q.review] %w", repo, override.levelErr)
+	if level != "" && reviewlevel.AlwaysReviewRepo(repo) {
+		return "", fmt.Errorf("[repos.%q.review] level %q is refused: %s always requires review before merge", declared, level, repo)
 	}
-	if override.level != "" && reviewlevel.AlwaysReviewRepo(repo) {
-		return "", fmt.Errorf("[repos.%q.review] level %q is refused: %s always requires review before merge", repo, override.level, repo)
-	}
-	return override.level, nil
+	return level, nil
 }
 
 // LoadReviewLevel reads repo's configured review level from the config file.
-// A config file that cannot be read is an error, and so is a `level` key
-// misplaced in the global [review] section. A field error in an unrelated key
-// does not affect this answer and is ignored here.
+// A config file that cannot be read is an error. A field error in an
+// unrelated key does not affect this answer and is ignored here.
 func LoadReviewLevel(paths Paths, repo string) (string, error) {
 	cfg, err := LoadReviewConfig(paths)
 	if err != nil && cfg.repos == nil {
 		return "", fmt.Errorf("load review level: %w", err)
-	}
-	if misplaced := findReviewConfigFieldError(err, "level"); misplaced != nil {
-		return "", misplaced
 	}
 	return cfg.ReviewLevel(repo)
 }
@@ -520,6 +531,10 @@ func LoadReviewConfig(paths Paths) (ReviewConfig, error) {
 		key = strings.TrimSpace(key)
 		value = strings.TrimSpace(value)
 		if repo == "" {
+			if key == "level" {
+				cfg.levelMisplaced = fmt.Errorf("[review] level is repository-scoped: set it in [repos.\"owner/repo\".review]")
+				continue
+			}
 			if err := applyReviewPolicyField(&cfg.Global, key, value); err != nil {
 				parseErrors = append(parseErrors, &reviewConfigFieldError{
 					section: "[review]", field: key, err: err,
@@ -708,7 +723,7 @@ func applyReviewPolicyField(policy *ReviewPolicy, key string, value string) erro
 		}
 		policy.FindingsConsumption = parsed
 		return nil
-	case "checks_backend", "checks_provider", "checks_template", "execution", "level":
+	case "checks_backend", "checks_provider", "checks_template", "execution":
 		return fmt.Errorf("%s is repository-scoped: set it in [repos.\"owner/repo\".review]", key)
 	default:
 		return nil

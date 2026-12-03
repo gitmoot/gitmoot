@@ -128,21 +128,26 @@ func decideReviewLevel(ctx context.Context, home string, repo github.Repository,
 	if err != nil {
 		return reviewlevel.Decision{}, err
 	}
-	files, err := gh.ListPullRequestFiles(ctx, repo, int64(pr))
-	if err != nil {
-		return reviewlevel.Decision{}, err
-	}
 	input := reviewlevel.Input{Repo: repo.FullName(), PR: pr, Title: pull.Title, HeadSHA: pull.HeadSHA}
 	configured, err := configuredReviewLevel(home, repo.FullName())
 	if err != nil {
 		fmt.Fprintf(warn, "warning: ignoring the configured review level: %v\n", err)
 	}
 	input.ConfiguredLevel = configured
-	for _, file := range files {
-		input.Files = append(input.Files, reviewlevel.File{Path: file.Filename, Patch: file.Patch})
+	var judge reviewlevel.Judge
+	if configured == "" {
+		// A configured level needs neither the diff nor JEV.
+		files, err := gh.ListPullRequestFiles(ctx, repo, int64(pr))
+		if err != nil {
+			return reviewlevel.Decision{}, err
+		}
+		for _, file := range files {
+			input.Files = append(input.Files, reviewlevel.File{Path: file.Filename, Patch: file.Patch})
+		}
+		judge = newReviewLevelJudge(reviewLevelAPIKey(ctx, home))
 	}
 
-	decision := reviewlevel.Decide(ctx, newReviewLevelJudge(reviewLevelAPIKey(ctx, home)), jev.DefaultModel, input)
+	decision := reviewlevel.Decide(ctx, judge, jev.DefaultModel, input)
 	decision, recorded, err := settleReviewLevel(home, repo.FullName(), pr, decision, time.Now(), false)
 	if err != nil {
 		fmt.Fprintf(warn, "warning: could not save the decision to %s: %v\n", reviewLevelLogName, err)
@@ -306,16 +311,35 @@ func lockReviewLevelLog(home string) (unlock func(), err error) {
 // level 3 and is not appended. recorded reports that the decision was
 // appended (or the append attempted; err is its failure), so the caller
 // posts the matching commit status.
+//
+// A configured level (source config) is never raised. It is appended unless,
+// with onlyIfRaised, the newest record at its head is already the same
+// configured level, so a polling caller records and posts it once per head. A
+// lock or history failure keeps the configured level and is returned as err.
 func settleReviewLevel(home, repo string, pr int, fresh reviewlevel.Decision, now time.Time, onlyIfRaised bool) (decision reviewlevel.Decision, recorded bool, err error) {
+	configured := fresh.Source == reviewlevel.SourceConfig
 	unlock, err := lockReviewLevelLog(home)
 	if err != nil {
+		if configured {
+			return fresh, false, fmt.Errorf("the review-level record could not be locked: %w", err)
+		}
 		return reviewlevel.HistoryUnavailable(fresh, reviewlevel.SourceHistoryLocked,
 			fmt.Sprintf("the review-level record could not be locked (%v)", err)), false, nil
 	}
 	defer unlock()
 	history, err := reviewLevelHistory(home, repo, pr)
 	if err != nil {
+		if configured {
+			return fresh, false, fmt.Errorf("earlier review levels could not be read: %w", err)
+		}
 		return reviewLevelHistoryUnreadable(fresh, err), false, nil
+	}
+	if configured {
+		if entry, found := latestReviewLevelEntryAtHead(history, fresh.HeadSHA); onlyIfRaised && found &&
+			entry.Source == reviewlevel.SourceConfig && entry.Level == fresh.Level {
+			return entry.Decision, false, nil
+		}
+		return fresh, true, appendReviewLevelLog(home, repo, pr, fresh, now)
 	}
 	records := make([]reviewlevel.Record, len(history))
 	for i, entry := range history {

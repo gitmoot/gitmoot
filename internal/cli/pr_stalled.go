@@ -366,12 +366,19 @@ type prStalledEnv struct {
 	// blockingSeverity resolves each repository's [review] blocking severity,
 	// so a verdict is classified by its effective decision (#2799).
 	blockingSeverity func(repo string) string
+	// configuredLevel is the repository's configured review level
+	// ([repos."owner/repo".review] level), "" when none or unreadable.
+	configuredLevel func(repo string) string
 }
 
 func newPRStalledEnv(ctx context.Context, store *db.Store, home string, gh prStalledGitHub) *prStalledEnv {
 	env := &prStalledEnv{gh: gh}
 	reviewConfig := loadReviewConfig(home)
 	env.blockingSeverity = func(repo string) string { return reviewConfig.For(repo).BlockingSeverity }
+	env.configuredLevel = func(repo string) string {
+		level, _ := reviewConfig.ReviewLevel(repo)
+		return level
+	}
 	var once sync.Once
 	var histories map[string]map[int][]reviewLevelLogEntry
 	var historyErr error
@@ -426,9 +433,13 @@ func evaluateStalledPullRequests(ctx context.Context, store *db.Store, env *prSt
 	}
 	histories, historyErr := env.levels()
 	levelsByPR := histories[strings.ToLower(repo)]
+	configured := ""
+	if env.configuredLevel != nil {
+		configured = env.configuredLevel(repo)
+	}
 	for _, pr := range facts.PullRequests {
-		f := prStallFacts{Repo: repo, PR: pr}
-		if historyErr == nil {
+		f := prStallFacts{Repo: repo, PR: pr, Level: configured}
+		if configured == "" && historyErr == nil {
 			f.Level = prLevelAtHead(levelsByPR[pr.Number], pr.HeadSHA)
 		}
 		review := reviews[prHeadKey(pr.Number, pr.HeadSHA)]
@@ -506,9 +517,10 @@ func pullRequestAttributedRole(ctx context.Context, store *db.Store, repo string
 }
 
 // prLevelAtHead is the ratcheted review level recorded at head, or "" when no
-// level was recorded at it.
+// level was judged at it. A configured level recorded earlier is skipped: the
+// caller uses the current setting, and without one the head's judgement holds.
 func prLevelAtHead(history []reviewLevelLogEntry, head string) string {
-	entry, ok := latestReviewLevelEntryAtHead(history, head)
+	entry, ok := latestJudgedEntryAtHead(history, head)
 	if !ok {
 		return ""
 	}

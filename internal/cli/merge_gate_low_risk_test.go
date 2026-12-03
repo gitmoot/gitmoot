@@ -90,7 +90,8 @@ func TestLowRiskReviewLevelUsesRecordedExactHeadDecision(t *testing.T) {
 
 // The low-risk gate takes a configured level over a fixed-path level 3 already
 // recorded at the exact head, without reading the pull request or calling JEV,
-// records it once, and reuses it on the next poll.
+// records it once, and reuses it on the next poll. Once the setting is gone the
+// recorded configured level is not reused: the head is judged again.
 func TestLowRiskReviewLevelUsesConfiguredLevel(t *testing.T) {
 	home := t.TempDir()
 	now := time.Date(2026, 12, 3, 16, 0, 0, 0, time.UTC)
@@ -113,6 +114,16 @@ func TestLowRiskReviewLevelUsesConfiguredLevel(t *testing.T) {
 	history, err := reviewLevelHistory(home, "jerryfane/auto-agent", 8)
 	if err != nil || len(history) != 2 || history[1].Source != reviewlevel.SourceConfig {
 		t.Fatalf("history = %+v err = %v, want the configured level recorded once", history, err)
+	}
+
+	for _, body := range []string{"", "[repos.\"jerryfane/auto-agent\".review]\nlevel = \"level2\"\n"} {
+		writeReviewLevelConfig(t, home, body)
+		gh := &reviewLevelFakeGitHub{files: []github.PullRequestFile{{Filename: ".github/workflows/ci.yml", Patch: "+x"}}}
+		classify := lowRiskReviewLevel(home, gh, func() reviewlevel.Judge { return judge }, func() time.Time { return now })
+		decision, err := classify(context.Background(), "jerryfane/auto-agent", 8, lowRiskCLIHead)
+		if err != nil || decision.Level != reviewlevel.LevelRequired || decision.Source != "path" {
+			t.Fatalf("config %q: decision = %+v err = %v; want the head judged level 3 by its fixed path", body, decision, err)
+		}
 	}
 }
 
