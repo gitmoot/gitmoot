@@ -1851,7 +1851,7 @@ func renderPriorVerdictsFile(ctx context.Context, paths config.Paths, reviewRepo
 		return nil, fmt.Sprintf("workflow evidence: open store read-only: %v", err)
 	}
 	defer func() { _ = store.Close() }()
-	jobs, err := store.ListJobsByRepo(ctx, repo)
+	jobs, err := store.ListReviewJobsByRepo(ctx, repo)
 	if err != nil {
 		return nil, fmt.Sprintf("workflow evidence: list prior verdicts: %v", err)
 	}
@@ -1891,6 +1891,16 @@ type priorVerdict struct {
 	Summary        string            `json:"summary,omitempty"`
 }
 
+// priorVerdictPayload is the slice of a review job's payload the artifact
+// reads. Decoding into it rather than workflow.JobPayload skips the second
+// decode JobPayload.UnmarshalJSON makes to retain unknown members, which the
+// artifact never reads; the tags are JobPayload's own (#2856).
+type priorVerdictPayload struct {
+	PullRequest int                   `json:"pull_request"`
+	HeadSHA     string                `json:"head_sha"`
+	Result      *workflow.AgentResult `json:"result"`
+}
+
 // renderPriorVerdicts projects review jobs onto the artifact. Anything not
 // named here is structurally absent from what the seat can read.
 func renderPriorVerdicts(repo string, jobs []db.Job) priorVerdictList {
@@ -1905,7 +1915,7 @@ func renderPriorVerdicts(repo string, jobs []db.Job) priorVerdictList {
 		if strings.TrimSpace(job.Type) != "review" {
 			continue
 		}
-		var payload workflow.JobPayload
+		var payload priorVerdictPayload
 		if err := json.Unmarshal([]byte(job.Payload), &payload); err != nil {
 			continue
 		}

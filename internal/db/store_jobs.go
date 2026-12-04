@@ -614,6 +614,25 @@ func (s *Store) ListJobsByRepo(ctx context.Context, repo string) ([]Job, error) 
 	return scanJobs(rows)
 }
 
+// listReviewJobsByRepoSQL reads only the review rows of one repository through
+// the partial review index, in id order. Its WHERE restates the index's
+// partial predicate, and INDEXED BY pins the plan so the general
+// jobs(repo, ...) indexes cannot displace it (#2850).
+const listReviewJobsByRepoSQL = `SELECT ` + jobColumns + ` FROM jobs INDEXED BY idx_jobs_review_repo_pr
+		WHERE type = 'review' AND repo = ?
+		ORDER BY id`
+
+// ListReviewJobsByRepo returns the review jobs of repo in id order, reading no
+// other job type's payload. Prior-verdict staging runs at every review start,
+// and ListJobsByRepo there read every implement payload of the repo (#2856).
+func (s *Store) ListReviewJobsByRepo(ctx context.Context, repo string) ([]Job, error) {
+	rows, err := s.db.QueryContext(ctx, listReviewJobsByRepoSQL, repo)
+	if err != nil {
+		return nil, err
+	}
+	return scanJobs(rows)
+}
+
 // ListReviewJobsForPullRequests returns the review jobs of the given pull
 // requests of repo, newest first, in one indexed read (the stalled-PR sweep,
 // #2677, evaluates every open pull request of a repository at once).

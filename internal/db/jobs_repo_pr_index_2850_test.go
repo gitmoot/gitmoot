@@ -55,6 +55,11 @@ func TestPullRequestJobAttributionSeeksThePullRequestAfterUpgrade(t *testing.T) 
 	if err != nil || got != (TaskJobAttribution{Requester: "lead", ActingRole: "builder", PullRequest: 7}) {
 		t.Fatalf("PullRequestJobAttribution after upgrade = %+v, %v; want lead / builder / 7", got, err)
 	}
+	// #2856: prior-verdict staging reads only the repo's review rows.
+	reviews, err := store.ListReviewJobsByRepo(ctx, "acme/widget")
+	if err != nil || len(reviews) != 1 || reviews[0].ID != "review-7" {
+		t.Fatalf("ListReviewJobsByRepo = %+v, %v; want only review-7", reviews, err)
+	}
 
 	plan := explainQueryPlan(t, store, jobAttributionSQL(pullRequestAttributionScope, pullRequestAttributionActingScope),
 		"acme/widget", 7, "acme/widget", 7, "acme/widget", 7)
@@ -82,6 +87,7 @@ FROM (SELECT ? AS repo, ? AS pull_request) acting_scope`, "idx_jobs_implement_re
 		{"review jobs for pull requests", reviewJobsForPullRequestsSQL(2), "idx_jobs_review_repo_pr", []any{"acme/widget", 7, 8}},
 		{"review jobs in task scope", reviewJobsInTaskScopeSQL(true), "idx_jobs_review_repo_pr", []any{"acme/widget", 7}},
 		{"review jobs in repo task scope", reviewJobsInTaskScopeSQL(false), "idx_jobs_review_repo_pr", []any{"acme/widget"}},
+		{"review jobs by repo", listReviewJobsByRepoSQL, "idx_jobs_review_repo_pr", []any{"acme/widget"}},
 	}
 	for _, tc := range typed {
 		plan := explainQueryPlan(t, store, tc.query, tc.args...)
