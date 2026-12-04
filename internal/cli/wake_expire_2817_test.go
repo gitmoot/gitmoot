@@ -253,3 +253,51 @@ func TestUndeliverableWakeExpiryYieldsToANewerProbeInThePass(t *testing.T) {
 		t.Fatalf("expiry notices = %+v, want none", notices)
 	}
 }
+
+// The flush decides from the registry it reads, not from the probe that
+// nominated a row: a role seated after its only probe, before the flush, keeps
+// its wake pending, and its sender is not told it has no seat.
+func TestUndeliverableWakeExpiryReadsTheRegistryAtFlush(t *testing.T) {
+	ctx := context.Background()
+	store, sink, _, home := replyWakeTestHarness(t, []replyWakeTestRole{{"owner", "w1:p1"}, {"worker", ""}})
+	withOrgProvider(t, orgFixtureProvider{snapshot: org.Snapshot{
+		States:       map[string]org.RoleLiveState{"worker": {State: org.StateIdle}},
+		PaneBindings: map[string]org.PaneBinding{},
+		Sessions:     map[string]org.SessionActivity{},
+	}})
+	worker := defaultJobWorker(store, io.Discard, home)
+	installReplyWakeProductionSink(t, worker, sink.sink)
+	f := deferralNoticeFixture{t: t, store: store}
+	message, createdAt := f.send("owner", "worker")
+
+	probes := 0
+	resolve := func(ctx context.Context) (replyWakeDelivery, error) {
+		delivery, err := worker.replyWakeDelivery(ctx)
+		if err != nil || delivery.ready == nil {
+			return delivery, err
+		}
+		ready := delivery.ready
+		delivery.ready = func(ctx context.Context, role string) (messageRecipientStatus, error) {
+			status, err := ready(ctx, role)
+			if role == "worker" {
+				probes++
+				seated := "[org.roles.\"owner\"]\nscope=[\"*\"]\npane=\"w1:p1\"\n[org.roles.\"worker\"]\nscope=[\"*\"]\npane=\"agent:worker\"\nparent=\"owner\"\n"
+				if err := os.WriteFile(config.PathsForHome(home).ConfigFile, []byte(seated), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			return status, err
+		}
+		return delivery, nil
+	}
+	_, _ = drainReplyWakeOutboxWithHealth(ctx, store, createdAt.Add(undeliverableWakeBound+time.Hour), replyWakeCoalescingWindow, resolve)
+	if probes != 1 {
+		t.Fatalf("worker probed %d time(s), want exactly one", probes)
+	}
+	if row := f.wakeRow(message); row.state != db.WakeOutboxStatePending {
+		t.Fatalf("wake row = %+v, want pending: the registry at flush seats the worker", row)
+	}
+	if notices := f.expiryNotices(); len(notices) != 0 {
+		t.Fatalf("expiry notices = %+v, want none", notices)
+	}
+}
