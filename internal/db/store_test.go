@@ -2472,9 +2472,11 @@ func TestListJobsByStateAndRepoUseIndexedFilters(t *testing.T) {
 	if !strings.Contains(statePlan, "USING INDEX idx_jobs_blocked_updated_at") {
 		t.Fatalf("production blocked-state plan does not use idx_jobs_blocked_updated_at:\n%s", statePlan)
 	}
+	// Any index led by repo serves the filter; since #2850 the planner may
+	// pick idx_jobs_repo_pr_created, which covers this query.
 	repoPlan := explainQueryPlan(t, store, `SELECT id FROM jobs WHERE repo = ?`, "some/repo")
-	if !strings.Contains(repoPlan, "USING INDEX idx_jobs_repo") {
-		t.Fatalf("repo plan does not use idx_jobs_repo:\n%s", repoPlan)
+	if !strings.Contains(repoPlan, "SEARCH jobs USING") || !strings.Contains(repoPlan, "(repo=?") {
+		t.Fatalf("repo plan does not seek an index on repo:\n%s", repoPlan)
 	}
 }
 
