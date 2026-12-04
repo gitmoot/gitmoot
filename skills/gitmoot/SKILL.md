@@ -365,9 +365,10 @@ notification state:
 - `uncertain`: delivery may or may not have happened.
 - `stalled` or `failed`: delivery stopped trying; the message is still saved
   in the recipient's inbox.
-- `stopped`: the recipient stayed unregistered, or had no seat, for 7 days, so
-  gitmoot stopped waking it. The message is still in its inbox and is read if
-  the role is seated again; the sender gets one notice listing such messages.
+- `stopped`: the wake was at least 7 days old and its recipient, checked at
+  that time, was not registered or had no seat, so gitmoot stopped waking it.
+  The message remains available in the recipient's `message inbox`; the
+  sender gets one notice per pass listing such messages and the reason.
 
 So "delivered" is `submitted`, and "deferred" is a `queued` message whose
 reason ends in "notification deferred": delivery is waiting until the recipient

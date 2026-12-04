@@ -133,3 +133,59 @@ func TestTransientlyUndeliverableWakeNeverExpires(t *testing.T) {
 		t.Fatalf("expiry notices = %+v, want none", notices)
 	}
 }
+
+// One pass tells a sender once, however many delivery batches its expired
+// messages fill: expiry is collected across the pass and written in one
+// transaction, not once per batch of replyWakeMaxCoalescedItems.
+func TestUndeliverableWakeExpiryTellsASenderOncePerPassAcrossBatches(t *testing.T) {
+	f := newDeferralNoticeFixture(t, "agent:worker")
+	if err := f.store.AddEventRule(context.Background(), db.EventRule{ID: "reply-retired", OnKind: "reply", WakeRole: "retired", Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	count := 2*replyWakeMaxCoalescedItems + 3
+	messages := make([]db.Message, 0, count)
+	var newest time.Time
+	for range count {
+		message, createdAt := f.send("owner", "retired")
+		messages = append(messages, message)
+		newest = createdAt
+	}
+	f.tick(newest.Add(undeliverableWakeBound + time.Hour))
+	notices := f.expiryNotices()
+	if len(notices) != 1 || notices[0].Recipient != "owner" {
+		t.Fatalf("expiry notices = %d %+v, want one to owner", len(notices), notices)
+	}
+	for _, message := range messages {
+		if row := f.wakeRow(message); row.state != db.WakeOutboxStateSuperseded {
+			t.Fatalf("wake row of message %d = %+v, want superseded", message.ID, row)
+		}
+		if !strings.Contains(notices[0].Body, fmt.Sprintf("- message %d to retired", message.ID)) {
+			t.Fatalf("notice does not name message %d:\n%s", message.ID, notices[0].Body)
+		}
+	}
+}
+
+// A removed role usually loses its wake route too: org seat rm deletes its
+// observer rule. Its wakes must still expire. With no route they could never
+// be delivered, and they would otherwise stay pending for good, counted as
+// route_removed.
+func TestUndeliverableWakeExpiresAfterItsRouteIsRemoved(t *testing.T) {
+	f := newDeferralNoticeFixture(t, "agent:worker")
+	ctx := context.Background()
+	if err := f.store.AddEventRule(ctx, db.EventRule{ID: "blocked-retired", OnKind: "blocked", WakeRole: "retired", Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	insertOptionalBlockedWake(t, f.store, "retired")
+	if err := f.store.DeleteEventRule(ctx, "blocked-retired"); err != nil {
+		t.Fatal(err)
+	}
+	f.tick(time.Now().UTC().Add(undeliverableWakeBound + time.Hour))
+	rows, err := f.store.ListWakeOutbox(ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 || rows[0].TargetRole != "retired" || rows[0].State != db.WakeOutboxStateSuperseded ||
+		!strings.Contains(rows[0].LastError, "wake expired: not delivered for 7 days; "+deferralNoticeUnregisteredReason) {
+		t.Fatalf("wake rows with the route removed = %+v, want the retired row superseded with the expiry reason", rows)
+	}
+}

@@ -82,40 +82,55 @@ WHERE id = ? AND state = 'pending' AND deferral_notice_at = ''
 const WakeExpiredReasonPrefix = "wake expired: "
 
 // ExpiredWake is one wake row ExpireUndeliverableWakeOutbox took out of
-// pending. MessageID and Sender are zero when no inbox message carries it.
+// pending, with the reason it was given (without WakeExpiredReasonPrefix).
+// MessageID and Sender are zero when no inbox message carries it.
 type ExpiredWake struct {
 	ID         int64
 	TargetRole string
 	MessageID  int64
 	Sender     string
+	Reason     string
+}
+
+// WakeExpiry names one wake row to expire and the reason recorded on it.
+type WakeExpiry struct {
+	ID     int64
+	Reason string
 }
 
 // ExpireUndeliverableWakeOutbox ends the wake of still-pending rows whose
 // recipient cannot take one (#2817): each becomes superseded with
-// WakeExpiredReasonPrefix and reason, and every sender registered accepts
+// WakeExpiredReasonPrefix and its reason, and every sender registered accepts
 // gets ONE system message, built by body, that lists its messages among those
 // rows. Both happen in one transaction, and only a row this call moves out of
 // pending is listed, so no sender is told twice about a row and a failed
 // notice leaves the row pending for the next drain. The inbox message itself
-// is untouched: only the wake stops.
-func (s *Store) ExpireUndeliverableWakeOutbox(ctx context.Context, ids []int64, reason string, registered func(string) bool, body func(sender string, wakes []ExpiredWake) string) ([]ExpiredWake, error) {
-	reason = strings.TrimSpace(reason)
-	if len(ids) == 0 || reason == "" || registered == nil || body == nil {
-		return nil, errors.New("wake expiry needs rows, a reason, a sender filter and a notice body")
+// is untouched: only the wake stops. A directive's TTL nudge does not revive
+// such a row (insertWakeOutboxTx).
+func (s *Store) ExpireUndeliverableWakeOutbox(ctx context.Context, wakes []WakeExpiry, registered func(string) bool, body func(sender string, wakes []ExpiredWake) string) ([]ExpiredWake, error) {
+	if len(wakes) == 0 || registered == nil || body == nil {
+		return nil, errors.New("wake expiry needs rows, a sender filter and a notice body")
 	}
-	reason = WakeExpiredReasonPrefix + reason
+	rows := make([]WakeExpiry, 0, len(wakes))
+	for _, wake := range wakes {
+		reason := strings.TrimSpace(wake.Reason)
+		if reason == "" {
+			return nil, fmt.Errorf("wake expiry of row %d needs a reason", wake.ID)
+		}
+		rows = append(rows, WakeExpiry{ID: wake.ID, Reason: WakeExpiredReasonPrefix + reason})
+	}
 	writeCtx, cancel := s.durableWriteContext(ctx, 2)
 	defer cancel()
 	var expired []ExpiredWake
 	err := retryNotificationWrite(writeCtx, func() error {
 		var err error
-		expired, err = s.expireUndeliverableWakeOutboxOnce(writeCtx, ids, reason, registered, body)
+		expired, err = s.expireUndeliverableWakeOutboxOnce(writeCtx, rows, registered, body)
 		return err
 	})
 	return expired, err
 }
 
-func (s *Store) expireUndeliverableWakeOutboxOnce(ctx context.Context, ids []int64, reason string, registered func(string) bool, body func(string, []ExpiredWake) string) ([]ExpiredWake, error) {
+func (s *Store) expireUndeliverableWakeOutboxOnce(ctx context.Context, wakes []WakeExpiry, registered func(string) bool, body func(string, []ExpiredWake) string) ([]ExpiredWake, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
@@ -123,10 +138,11 @@ func (s *Store) expireUndeliverableWakeOutboxOnce(ctx context.Context, ids []int
 	defer tx.Rollback()
 	var expired []ExpiredWake
 	bySender := map[string][]ExpiredWake{}
-	for _, id := range ids {
+	for _, row := range wakes {
+		id := row.ID
 		result, err := tx.ExecContext(ctx, `UPDATE wake_outbox SET state='superseded',coalesced_into=NULL,last_error=?,
 	finished_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
-WHERE id=? AND state='pending'`, reason, id)
+WHERE id=? AND state='pending'`, row.Reason, id)
 		if err != nil {
 			return nil, err
 		}
@@ -135,7 +151,7 @@ WHERE id=? AND state='pending'`, reason, id)
 		} else if changed == 0 {
 			continue
 		}
-		wake := ExpiredWake{ID: id}
+		wake := ExpiredWake{ID: id, Reason: strings.TrimPrefix(row.Reason, WakeExpiredReasonPrefix)}
 		if err := tx.QueryRowContext(ctx, `SELECT w.target_role, COALESCE(m.id,0), COALESCE(m.sender,'')
 FROM wake_outbox w LEFT JOIN messages m ON m.source_kind=w.source_kind AND m.source_id=w.source_id AND m.recipient=w.target_role
 WHERE w.id=? ORDER BY m.id LIMIT 1`, id).Scan(&wake.TargetRole, &wake.MessageID, &wake.Sender); err != nil {
