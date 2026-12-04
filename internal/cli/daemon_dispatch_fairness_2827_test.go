@@ -497,6 +497,64 @@ func TestPoolIsolationCandidateReservesAHostSlot2840(t *testing.T) {
 	}
 }
 
+// TestBackedOffIsolationCandidateKeepsNoHostSlot2840 (#2883 review): a job
+// whose isolation allocation failed is skipped by its pool pass until the
+// backoff ends, so it must not be named the host-slot waiter meanwhile. Here
+// the allocation fails (the harness checkout is no git repository) and the
+// backoff is a minute: once the host fills again, the next slot repo-b frees
+// is repo-b's, not kept idle for fair-a-2.
+func TestBackedOffIsolationCandidateKeepsNoHostSlot2840(t *testing.T) {
+	restoreBackoff := poolIsolationRetryBackoff
+	poolIsolationRetryBackoff = time.Minute
+	t.Cleanup(func() { poolIsolationRetryBackoff = restoreBackoff })
+	var attempts atomic.Int64
+	restore := poolIsolationAttemptObserver
+	poolIsolationAttemptObserver = func(jobID string) {
+		if jobID == "fair-a-2" {
+			attempts.Add(1)
+		}
+	}
+	t.Cleanup(func() { poolIsolationAttemptObserver = restore })
+	var wakes atomic.Int64
+	restoreWakes := poolRequeryObserver
+	poolRequeryObserver = func() { wakes.Add(1) }
+	t.Cleanup(func() { poolRequeryObserver = restoreWakes })
+	h := newFairnessHarness(t, true, 3, "owner/repo-a", "owner/repo-b")
+	h.worker.ConfigHome = t.TempDir() // enables isolation
+
+	h.enqueue("fair-a-1", "owner/repo-a", 0, false)
+	h.enqueue("fair-b-1", "owner/repo-b", 0, true)
+	h.enqueue("fair-b-2", "owner/repo-b", 0, true)
+	h.sweep()
+	h.waitDelivered("fair-a-1", "fair-b-1", "fair-b-2")
+	h.enqueue("fair-a-2", "owner/repo-a", time.Second, false)
+	h.sweep()
+	h.waitWaiter("owner/repo-a", "fair-a-2")
+
+	h.enqueue("fair-b-3", "owner/repo-b", 10*time.Second, true)
+	h.release("fair-b-1")
+	if !waitForCondition(t, 3*time.Second, func() bool { return attempts.Load() > 0 }) {
+		t.Fatal("setup: no isolation attempt for fair-a-2, so it never entered the backoff")
+	}
+	// The slot the failed isolation could not use goes to repo-b's ready job.
+	h.waitDelivered("fair-b-3")
+	// With the host full again, let both live pool passes look at the queue
+	// on their bound: repo-a's pass must not name the backed-off fair-a-2.
+	from := wakes.Load()
+	if !waitForCondition(t, 3*time.Second, func() bool { return wakes.Load() >= from+6 }) {
+		t.Fatal("setup: the pool passes stopped re-querying")
+	}
+	if waiter := h.waiter("owner/repo-a"); waiter == "fair-a-2" {
+		t.Fatalf("repo-a named fair-a-2 its host-slot waiter while its isolation was backed off")
+	}
+
+	h.enqueue("fair-b-4", "owner/repo-b", 11*time.Second, true)
+	h.release("fair-b-2")
+	if !waitForCondition(t, 3*time.Second, func() bool { return h.delivered("fair-b-4") }) {
+		t.Fatalf("repo-b's fair-b-4 did not get the freed slot while fair-a-2 was backed off; repo-a waiter=%q, delivered=%v", h.waiter("owner/repo-a"), deliveredSnapshot(h.adapter))
+	}
+}
+
 // TestWaiterFollowsWarmWorkerDecreaseFairness2827: a waiter's ceilings are
 // read live, not stored with it. With workers=2 and repo-a at max_parallel=2,
 // repo-b names a waiter while repo-a fills both slots. A warm reload lowers
@@ -651,7 +709,7 @@ func TestWaiterHoldIsBoundedFairness2827(t *testing.T) {
 			case <-stopTouch:
 				return
 			case <-ticker.C:
-				h.tracker.touchHostWaiter("owner/repo-b")
+				h.tracker.touchHostWaiter("owner/repo-b", nil)
 			}
 		}
 	}()
@@ -936,7 +994,7 @@ func TestWaiterHoldSurvivesRenominationFairness2827(t *testing.T) {
 			case <-stop:
 				return
 			case <-ticker.C:
-				tracker.touchHostWaiter("owner/repo-b")
+				tracker.touchHostWaiter("owner/repo-b", nil)
 			}
 		}
 	}()

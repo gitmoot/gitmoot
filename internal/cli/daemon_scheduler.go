@@ -3202,6 +3202,14 @@ func runQueuedJobsForRepoPoolTracked(ctx context.Context, worker jobWorker, limi
 	// and dispatcher-goroutine-owned like the sets above, so no lock.
 	isolationRetryNext := map[string]time.Time{}
 	isolationRetryDelay := map[string]time.Duration{}
+	// isolationReady reports whether this pass would attempt jobID's isolation
+	// now, i.e. it is not backing off the job's failing allocation. Waiter
+	// discovery and refresh ask it (#2840): a slot kept for a job the pass
+	// would skip only idles. Dispatcher-goroutine-owned like the maps it reads.
+	isolationReady := func(jobID string) bool {
+		next, ok := isolationRetryNext[jobID]
+		return !ok || !time.Now().Before(next)
+	}
 	// runtimeKeyMemo caches queuedJobRuntimeResourceKey per job id for the lifetime of
 	// this dispatcher invocation (#615 review). excludeBouncedBusy re-derives the key
 	// for every still-pending job on every dispatch pass, and each miss is a GetAgent
@@ -3320,10 +3328,10 @@ func runQueuedJobsForRepoPoolTracked(ctx context.Context, worker jobWorker, limi
 			// failed read names no waiter and leaves the pass running: the next
 			// look reads again, and a store that stays broken fails the pass on
 			// its dispatch scan once a slot frees.
-			if slots == 0 && limit-running > 0 && !tracker.touchHostWaiter(repoFilter) {
+			if slots == 0 && limit-running > 0 && !tracker.touchHostWaiter(repoFilter, isolationReady) {
 				if waiting, err := listPendingQueuedJobs(ctx, worker, repoFilter, rootFilter, false); err == nil {
 					waiting = excludeBouncedBusy(ctx, worker, waiting, bouncedBusy, bouncedBusyRuntimes, runtimeKeyMemo)
-					noteHostSlotWaiter(ctx, worker.Store, tracker, hostCap, repoFilter, limit, laneOn, true, waiting)
+					noteHostSlotWaiter(ctx, worker.Store, tracker, hostCap, repoFilter, limit, laneOn, isolationReady, waiting)
 				}
 			}
 			pending := []db.Job(nil)
@@ -3574,7 +3582,7 @@ func runQueuedJobsForRepoPoolTracked(ctx context.Context, worker jobWorker, limi
 						done <- finished{jobID: iso.job.ID, checkoutKey: iso.checkoutKey, runtimeKey: iso.runtimeKey, worktreePath: iso.worktreePath, repoCheckout: iso.repoCheckout, runner: iso.runner, payloadBeforeIsolation: payloadBeforeIsolation, err: poolJobRunner(deliveryCtx, worker, iso.job)}
 					}()
 				}
-				noteHostSlotWaiter(ctx, worker.Store, tracker, hostCap, repoFilter, limit, laneOn, true, pending)
+				noteHostSlotWaiter(ctx, worker.Store, tracker, hostCap, repoFilter, limit, laneOn, isolationReady, pending)
 			}
 		}
 		if firstErr != nil && !selectionStopped {
