@@ -144,6 +144,9 @@ type WakeOutboxObligation struct {
 	TargetRole  string
 	CoalesceKey string
 	CreatedAt   string
+	// AttemptCount is the row's spent delivery attempts; with LastError it
+	// tells a wake no pass has tried yet (#2830).
+	AttemptCount int
 	// LastError and UpdatedAt are the row's most recently recorded reason for
 	// not delivering ("" when none was recorded) and when it was recorded; the
 	// stale-notification flag reports them (#2303).
@@ -378,12 +381,35 @@ FROM wake_outbox`
 
 // LatestWakeOutboxID returns the highest outbox row id, or 0 for an empty
 // outbox. Row ids only grow, so a changed value means a new row was inserted;
-// the daemon's drain loop polls it to deliver new rows without re-running the
-// full drain every few seconds.
+// the daemon's drain loop polls it to deliver new rows without waiting for
+// the full drain (#2830).
 func (s *Store) LatestWakeOutboxID(ctx context.Context) (int64, error) {
 	var id int64
 	err := s.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(id), 0) FROM wake_outbox`).Scan(&id)
 	return id, err
+}
+
+// ListPendingWakeOutboxRoles returns the target role of every pending row with
+// afterID < id <= throughID. The bounds are a rowid range, so the drain
+// loop's fresh check reads only the rows queued since it last looked.
+func (s *Store) ListPendingWakeOutboxRoles(ctx context.Context, afterID, throughID int64) (map[int64]string, error) {
+	rows, err := s.db.QueryContext(ctx, `
+SELECT id, target_role FROM wake_outbox
+WHERE id > ? AND id <= ? AND state = ?`, afterID, throughID, WakeOutboxStatePending)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[int64]string)
+	for rows.Next() {
+		var id int64
+		var role string
+		if err := rows.Scan(&id, &role); err != nil {
+			return nil, err
+		}
+		out[id] = role
+	}
+	return out, rows.Err()
 }
 
 // ListWakeOutboxObligations projects undelivered work. Failed and uncertain
@@ -445,7 +471,7 @@ func listWakeOutboxObligations(
 		obligation := WakeOutboxObligation{
 			ID: entry.ID, SourceKind: entry.SourceKind, SourceID: entry.SourceID,
 			TargetRole: entry.TargetRole, CoalesceKey: entry.CoalesceKey,
-			CreatedAt: entry.CreatedAt, LastError: entry.LastError, UpdatedAt: entry.UpdatedAt,
+			CreatedAt: entry.CreatedAt, AttemptCount: entry.AttemptCount, LastError: entry.LastError, UpdatedAt: entry.UpdatedAt,
 			DirectivePhase: directivePhase,
 			DirectiveBody:  directiveBody,
 			MessageID:      message.ID, MessageThreadID: message.ThreadID,

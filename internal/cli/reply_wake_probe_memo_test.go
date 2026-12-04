@@ -76,7 +76,7 @@ func TestReplyWakeDrainProbesASkippedRecipientTwicePerPass(t *testing.T) {
 		}
 		return messageRecipientStatus{state: org.StateIdle}
 	})
-	_, err := drainReplyWakeOutboxWithHealth(context.Background(), store, time.Now().Add(time.Hour), time.Second, resolve)
+	_, err := drainReplyWakeOutboxWithHealth(context.Background(), store, time.Now().Add(time.Hour), time.Second, resolve, nil)
 	if err == nil || !strings.Contains(err.Error(), "outstanding obligations: pending=6 ") {
 		t.Fatalf("health = %v, want the six deferred lane rows outstanding", err)
 	}
@@ -111,7 +111,7 @@ func TestReplyWakeDrainDoesNotRecordAReasonThatWentStaleMidPass(t *testing.T) {
 		return messageRecipientStatus{state: org.StateIdle}
 	})
 	now := time.Now().Add(time.Hour)
-	if _, err := drainReplyWakeOutboxWithHealth(context.Background(), store, now, time.Second, resolve); err != nil &&
+	if _, err := drainReplyWakeOutboxWithHealth(context.Background(), store, now, time.Second, resolve, nil); err != nil &&
 		!strings.Contains(err.Error(), "outstanding obligations:") {
 		t.Fatalf("health = %v", err)
 	}
@@ -124,7 +124,7 @@ func TestReplyWakeDrainDoesNotRecordAReasonThatWentStaleMidPass(t *testing.T) {
 	if withReason != 1 {
 		t.Fatalf("lane rows with a recorded reason = %d, want only the first group's", withReason)
 	}
-	if _, err := drainReplyWakeOutboxWithHealth(context.Background(), store, now.Add(time.Second), time.Second, resolve); err != nil &&
+	if _, err := drainReplyWakeOutboxWithHealth(context.Background(), store, now.Add(time.Second), time.Second, resolve, nil); err != nil &&
 		!strings.Contains(err.Error(), "outstanding obligations:") {
 		t.Fatalf("second pass health = %v", err)
 	}
@@ -195,7 +195,7 @@ func TestReplyWakeDrainReprobesATransientlyOfflineRecipient(t *testing.T) {
 		}
 		return messageRecipientStatus{state: org.StateIdle}
 	})
-	if _, err := drainReplyWakeOutboxWithHealth(context.Background(), store, time.Now().Add(time.Hour), time.Second, resolve); err != nil &&
+	if _, err := drainReplyWakeOutboxWithHealth(context.Background(), store, time.Now().Add(time.Hour), time.Second, resolve, nil); err != nil &&
 		!strings.Contains(err.Error(), "outstanding obligations: pending=1 ") {
 		t.Fatalf("health = %v", err)
 	}

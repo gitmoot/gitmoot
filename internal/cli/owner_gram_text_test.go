@@ -31,7 +31,7 @@ func renderOwnerGramFromNote(t *testing.T, store *db.Store, sink synchronousEven
 		return replyWakeDelivery{sink: sink, rules: rules, ownerGram: gram}, err
 	}
 	due := time.Now().UTC().Add(5*time.Minute + time.Second)
-	if _, err := drainReplyWakeOutboxWithHealth(ctx, store, due, replyWakeCoalescingWindow, resolve); err != nil {
+	if _, err := drainReplyWakeOutboxWithHealth(ctx, store, due, replyWakeCoalescingWindow, resolve, nil); err != nil {
 		t.Fatalf("drain: %v", err)
 	}
 	if len(sent) != 1 {

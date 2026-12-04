@@ -22,6 +22,9 @@ type replyWakeDrainLoop struct {
 	worker  jobWorker
 	tracker *inflightJobTracker
 	stdout  io.Writer
+	// fresh is the loop's one fresh-wake watch, shared by its full passes
+	// and the checks between them (#2830).
+	fresh replyWakeFreshWatch
 }
 
 func newReplyWakeDrainLoop(store *db.Store, worker jobWorker, tracker *inflightJobTracker, stdout io.Writer) *replyWakeDrainLoop {
@@ -30,12 +33,30 @@ func newReplyWakeDrainLoop(store *db.Store, worker jobWorker, tracker *inflightJ
 		worker:  worker,
 		tracker: tracker,
 		stdout:  stdout,
+		fresh:   newReplyWakeFreshWatch(replyWakeFreshInterval, time.Now),
 	}
 }
 
 // tick observes recipient activity on every tick, not just after a new row.
+// It starts the fresh watch before it reads the clock: a row queued after the
+// watch's read is the next fresh check's, and every row before it was
+// created no later than the pass's now, so the pass's hold cannot strand a
+// row the watch already counts as read. A zero now is the current time.
 func (l *replyWakeDrainLoop) tick(ctx context.Context, now time.Time) {
-	runReplyWakeOutboxDrainOnce(ctx, l.store, l.worker, l.stdout, now, l.tracker)
+	l.fresh.start(ctx, l.store)
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	runReplyWakeOutboxDrainOnce(ctx, l.store, l.worker, l.stdout, now, l.tracker, &l.fresh)
+}
+
+// freshTick drains only wakes queued since the last pass or check looked. It
+// records no health: a fresh check reads a slice of the outbox, so only full
+// passes may say whether the outbox is healthy.
+func (l *replyWakeDrainLoop) freshTick(ctx context.Context) {
+	if err := drainFreshReplyWakeOutbox(ctx, l.store, replyWakeCoalescingWindow, l.worker.replyWakeDelivery, &l.fresh); err != nil {
+		writeLine(l.stdout, "reply wake outbox fresh drain failed: %v", err)
+	}
 }
 
 // startReplyWakeDrainLoop starts the single drain goroutine. It drains once
@@ -47,20 +68,29 @@ func (l *replyWakeDrainLoop) tick(ctx context.Context, now time.Time) {
 // without cancellation). The wait is bounded by daemonShutdownDrainTimeout,
 // the same bound the in-flight job tracker uses.
 func startReplyWakeDrainLoop(ctx context.Context, store *db.Store, worker jobWorker, tracker *inflightJobTracker, stdout io.Writer) (stop func()) {
+	return newReplyWakeDrainLoop(store, worker, tracker, stdout).start(ctx, replyWakeDrainInterval)
+}
+
+// start runs full passes every interval and fresh checks every
+// l.fresh.interval on one goroutine, so they never overlap.
+func (l *replyWakeDrainLoop) start(ctx context.Context, interval time.Duration) (stop func()) {
 	loopCtx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
-	loop := newReplyWakeDrainLoop(store, worker, tracker, stdout)
 	go func() {
 		defer close(done)
-		loop.tick(loopCtx, time.Now().UTC())
-		ticker := time.NewTicker(replyWakeDrainInterval)
+		l.tick(loopCtx, time.Time{})
+		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
+		freshTicker := time.NewTicker(l.fresh.interval)
+		defer freshTicker.Stop()
 		for {
 			select {
 			case <-loopCtx.Done():
 				return
 			case <-ticker.C:
-				loop.tick(loopCtx, time.Now().UTC())
+				l.tick(loopCtx, time.Time{})
+			case <-freshTicker.C:
+				l.freshTick(loopCtx)
 			}
 		}
 	}()
@@ -78,9 +108,10 @@ func startReplyWakeDrainLoop(ctx context.Context, store *db.Store, worker jobWor
 
 // runReplyWakeOutboxDrainOnce drains the store-global wake outbox and logs its
 // health. A drain failure is logged, never returned: it must not stop delivery
-// on the next tick or any repository work.
-func runReplyWakeOutboxDrainOnce(ctx context.Context, store *db.Store, worker jobWorker, stdout io.Writer, now time.Time, tracker *inflightJobTracker) {
-	health, err := drainFleetReplyWakeOutbox(ctx, store, worker, now)
+// on the next tick or any repository work. fresh, when set, is the drain
+// loop's watch (drainReplyWakeOutboxWithHealth).
+func runReplyWakeOutboxDrainOnce(ctx context.Context, store *db.Store, worker jobWorker, stdout io.Writer, now time.Time, tracker *inflightJobTracker, fresh *replyWakeFreshWatch) {
+	health, err := drainFleetReplyWakeOutbox(ctx, store, worker, now, fresh)
 	switch {
 	case err != nil:
 		if health.blocked > 0 {

@@ -466,7 +466,7 @@ func TestReplyWakeOutboxCollapsesDuePendingRowsBeyondTheWindow(t *testing.T) {
 	setWakeOutboxCreatedAt(t, store.DatabasePath(), fmt.Sprint(second.ID), base.Add(6*replyWakeCoalescingWindow))
 
 	if _, err := drainReplyWakeOutboxWithHealth(
-		ctx, store, base.Add(7*replyWakeCoalescingWindow), replyWakeCoalescingWindow, replyWakeTestDeliveryResolver(sink),
+		ctx, store, base.Add(7*replyWakeCoalescingWindow), replyWakeCoalescingWindow, replyWakeTestDeliveryResolver(sink), nil,
 	); err != nil {
 		t.Fatal(err)
 	}
@@ -585,7 +585,7 @@ func TestReplyWakeOutboxReadFailureLogsUnhealthyWithoutAbortingFleetTick(t *test
 
 	worker := defaultJobWorker(store, io.Discard, home)
 	var stdout bytes.Buffer
-	runReplyWakeOutboxDrainOnce(context.Background(), store, worker, &stdout, time.Now().UTC(), nil)
+	runReplyWakeOutboxDrainOnce(context.Background(), store, worker, &stdout, time.Now().UTC(), nil, nil)
 	if !strings.Contains(stdout.String(), "reply wake outbox drain unhealthy:") ||
 		!strings.Contains(stdout.String(), "no such table: wake_outbox") {
 		t.Fatalf("daemon tick log = %q, want explicit unreadable wake outbox cause", stdout.String())
@@ -753,7 +753,7 @@ func TestReplyWakeOutboxHealthFailsClosedWhenEventRulesAreUnreadable(t *testing.
 	_, drainErr := drainReplyWakeOutboxWithHealth(
 		context.Background(), store,
 		createdAt.Add(replyWakeCoalescingWindow-time.Millisecond),
-		replyWakeCoalescingWindow, worker.replyWakeDelivery,
+		replyWakeCoalescingWindow, worker.replyWakeDelivery, nil,
 	)
 	if drainErr == nil {
 		t.Fatal("unreadable event rules must fail the drain")
@@ -782,7 +782,7 @@ func TestReplyWakeOutboxZeroRulesReportsInertWithoutUnhealthy(t *testing.T) {
 
 	worker := defaultJobWorker(store, io.Discard, home)
 	var stdout bytes.Buffer
-	runReplyWakeOutboxDrainOnce(context.Background(), store, worker, &stdout, time.Now().UTC(), nil)
+	runReplyWakeOutboxDrainOnce(context.Background(), store, worker, &stdout, time.Now().UTC(), nil, nil)
 	if !strings.Contains(stdout.String(), "reply wake outbox drain health: pending=0 held=0 inert=1 route_removed=0 aged_attempted=0") ||
 		strings.Contains(stdout.String(), "reply wake outbox drain unhealthy:") {
 		t.Fatalf("fleet tick log = %q, want visible inert-only health", stdout.String())
@@ -826,7 +826,7 @@ func TestReplyWakeOutboxUnrelatedEnabledRuleReportsPendingObligationInert(t *tes
 	var stdout bytes.Buffer
 	runReplyWakeOutboxDrainOnce(
 		context.Background(), store, worker, &stdout,
-		createdAt.Add(replyWakeCoalescingWindow+time.Second), nil,
+		createdAt.Add(replyWakeCoalescingWindow+time.Second), nil, nil,
 	)
 	if !strings.Contains(stdout.String(), "reply wake outbox drain health: pending=0 held=0 inert=1 route_removed=0 aged_attempted=0") ||
 		strings.Contains(stdout.String(), "reply wake outbox drain unhealthy:") {
@@ -860,7 +860,7 @@ func TestReplyWakeOutboxAgedAttemptedExpiresDeliveryUnknownWithoutDuplicateWake(
 	installReplyWakeProductionSink(t, worker, sink.sink)
 	recoveryAt := attemptedAt.Add(replyWakeAttemptedUnknownAfter)
 	var stdout bytes.Buffer
-	runReplyWakeOutboxDrainOnce(context.Background(), store, worker, &stdout, recoveryAt, nil)
+	runReplyWakeOutboxDrainOnce(context.Background(), store, worker, &stdout, recoveryAt, nil, nil)
 	if !strings.Contains(stdout.String(), "delivery unknown") {
 		t.Fatalf("crash-recovery tick log = %q, want delivery-unknown health failure", stdout.String())
 	}
@@ -876,7 +876,7 @@ func TestReplyWakeOutboxAgedAttemptedExpiresDeliveryUnknownWithoutDuplicateWake(
 		t.Fatalf("delivery unknown events = %+v, err=%v", events, err)
 	}
 
-	runReplyWakeOutboxDrainOnce(context.Background(), store, worker, io.Discard, recoveryAt.Add(time.Second), nil)
+	runReplyWakeOutboxDrainOnce(context.Background(), store, worker, io.Discard, recoveryAt.Add(time.Second), nil, nil)
 	if wake.promptCalls != 0 {
 		t.Fatalf("resolved delivery-unknown row emitted on later tick: calls=%d", wake.promptCalls)
 	}
@@ -939,7 +939,7 @@ func TestReplyWakeOutboxProvenAgedDeliveryDoesNotReportUnknown(t *testing.T) {
 	var stdout bytes.Buffer
 	runReplyWakeOutboxDrainOnce(
 		context.Background(), store, worker, &stdout,
-		attemptedAt.Add(replyWakeAttemptedUnknownAfter), nil,
+		attemptedAt.Add(replyWakeAttemptedUnknownAfter), nil, nil,
 	)
 	if strings.Contains(stdout.String(), "delivery unknown") {
 		t.Fatalf("a PROVEN delivery was reported as unknown: %q", stdout.String())
@@ -1025,7 +1025,7 @@ END`); err != nil {
 	var stdout bytes.Buffer
 	runReplyWakeOutboxDrainOnce(
 		context.Background(), store, worker, &stdout,
-		createdAt.Add(replyWakeCoalescingWindow+time.Second), nil,
+		createdAt.Add(replyWakeCoalescingWindow+time.Second), nil, nil,
 	)
 	if !strings.Contains(stdout.String(), "finish wake outbox as delivered") ||
 		!strings.Contains(stdout.String(), "forced wake outbox finish failure") {
@@ -1099,7 +1099,7 @@ func TestReplyWakeOutboxSurvivesProducerProcessExitAndDrainsOnLaterDaemonTick(t 
 		defer close(tickDone)
 		runReplyWakeOutboxDrainOnce(
 			context.Background(), store, worker, io.Discard,
-			createdAt.Add(replyWakeCoalescingWindow+time.Second), nil,
+			createdAt.Add(replyWakeCoalescingWindow+time.Second), nil, nil,
 		)
 	}()
 
@@ -1240,7 +1240,7 @@ func drainReplyWakeAfterAllRowsAreDueResult(t *testing.T, store *db.Store, sink 
 			latest = createdAt
 		}
 	}
-	_, drainErr := drainReplyWakeOutboxWithHealth(context.Background(), store, latest.Add(replyWakeCoalescingWindow+time.Second), replyWakeCoalescingWindow, replyWakeTestDeliveryResolver(sink))
+	_, drainErr := drainReplyWakeOutboxWithHealth(context.Background(), store, latest.Add(replyWakeCoalescingWindow+time.Second), replyWakeCoalescingWindow, replyWakeTestDeliveryResolver(sink), nil)
 	return drainErr
 }
 
@@ -1349,7 +1349,7 @@ func TestReplyWakeOutboxDrainProjectsOnceWhenNothingIsClaimed(t *testing.T) {
 
 	// This row is deliverable, so the drain claims it and must re-read.
 	claiming := &countingWakeOutboxStore{inner: store}
-	if _, err := drainReplyWakeOutboxWithHealth(ctx, claiming, due, replyWakeCoalescingWindow, replyWakeTestDeliveryResolver(sink)); err != nil {
+	if _, err := drainReplyWakeOutboxWithHealth(ctx, claiming, due, replyWakeCoalescingWindow, replyWakeTestDeliveryResolver(sink), nil); err != nil {
 		t.Fatalf("claiming drain: %v", err)
 	}
 	if claiming.claims == 0 {
@@ -1361,7 +1361,7 @@ func TestReplyWakeOutboxDrainProjectsOnceWhenNothingIsClaimed(t *testing.T) {
 
 	// Nothing left to claim: one projection for the whole drain.
 	idle := &countingWakeOutboxStore{inner: store}
-	if _, err := drainReplyWakeOutboxWithHealth(ctx, idle, due, replyWakeCoalescingWindow, replyWakeTestDeliveryResolver(sink)); err != nil {
+	if _, err := drainReplyWakeOutboxWithHealth(ctx, idle, due, replyWakeCoalescingWindow, replyWakeTestDeliveryResolver(sink), nil); err != nil {
 		t.Fatalf("idle drain: %v", err)
 	}
 	if idle.claims != 0 {
@@ -1390,7 +1390,7 @@ func TestReplyWakeOutboxReusedProjectionGradesIdentically(t *testing.T) {
 	attemptedBefore := due.UTC().Add(-replyWakeAttemptedUnknownAfter)
 
 	counted := &countingWakeOutboxStore{inner: store}
-	reused, reusedErr := drainReplyWakeOutboxWithHealth(ctx, counted, due, replyWakeCoalescingWindow, replyWakeTestDeliveryResolver(sink))
+	reused, reusedErr := drainReplyWakeOutboxWithHealth(ctx, counted, due, replyWakeCoalescingWindow, replyWakeTestDeliveryResolver(sink), nil)
 	if counted.claims != 0 || counted.projections != 1 {
 		t.Fatalf("claims=%d projections=%d, want the reuse path (0 and 1)", counted.claims, counted.projections)
 	}

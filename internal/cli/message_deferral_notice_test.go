@@ -47,7 +47,7 @@ func newDeferralNoticeFixture(t *testing.T, workerPane string) deferralNoticeFix
 	installReplyWakeProductionSink(t, worker, sink.sink)
 	return deferralNoticeFixture{t: t, store: store, wake: wake, snapshot: snapshot, tick: func(now time.Time) {
 		t.Helper()
-		runReplyWakeOutboxDrainOnce(context.Background(), store, worker, io.Discard, now, nil)
+		runReplyWakeOutboxDrainOnce(context.Background(), store, worker, io.Discard, now, nil, nil)
 	}}
 }
 

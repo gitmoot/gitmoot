@@ -903,7 +903,7 @@ func TestDirectiveNagInsertToDrainDelivers(t *testing.T) {
 	// And the drain must still accept it.
 	if _, err := drainReplyWakeOutboxWithHealth(ctx, store, time.Now().UTC(), replyWakeCoalescingWindow, func(context.Context) (replyWakeDelivery, error) {
 		return replyWakeDelivery{sink: &recordingSink{}, rules: rules}, nil
-	}); err != nil && strings.Contains(err.Error(), "unsupported source kind") {
+	}, nil); err != nil && strings.Contains(err.Error(), "unsupported source kind") {
 		t.Fatalf("drain REFUSED the nag it was just handed: %v", err)
 	}
 

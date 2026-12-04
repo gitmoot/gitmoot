@@ -111,7 +111,7 @@ func TestOwnerReviewResultHealthMatchesImmediateDelivery(t *testing.T) {
 	if err == nil || health.pending != 1 || health.held != 1 {
 		t.Fatalf("urgent review must be pending while ordinary alert is held: health=%+v err=%v", health, err)
 	}
-	health, err = drainReplyWakeOutboxWithHealth(ctx, store, now, replyWakeCoalescingWindow, resolve)
+	health, err = drainReplyWakeOutboxWithHealth(ctx, store, now, replyWakeCoalescingWindow, resolve, nil)
 	if err != nil || health.pending != 0 || health.held != 1 {
 		t.Fatalf("review must deliver immediately without releasing ordinary alert: health=%+v err=%v", health, err)
 	}
@@ -134,7 +134,7 @@ func TestOwnerEscalationIsSentAsOneGramWithReceiptAndNeverResent(t *testing.T) {
 	resolve := ownerGramResolver(store, sink, gram)
 	due := time.Now().UTC().Add(5*time.Minute + time.Second)
 
-	if _, err := drainReplyWakeOutboxWithHealth(ctx, store, due, replyWakeCoalescingWindow, resolve); err != nil {
+	if _, err := drainReplyWakeOutboxWithHealth(ctx, store, due, replyWakeCoalescingWindow, resolve, nil); err != nil {
 		t.Fatalf("drain: %v", err)
 	}
 	sent := gram.calls()
@@ -162,7 +162,7 @@ func TestOwnerEscalationIsSentAsOneGramWithReceiptAndNeverResent(t *testing.T) {
 
 	// Later drains, even after the spacing interval, never send it again.
 	for _, at := range []time.Time{due.Add(time.Second), due.Add(ownerGramMinInterval + time.Minute)} {
-		if _, err := drainReplyWakeOutboxWithHealth(ctx, store, at, replyWakeCoalescingWindow, resolve); err != nil {
+		if _, err := drainReplyWakeOutboxWithHealth(ctx, store, at, replyWakeCoalescingWindow, resolve, nil); err != nil {
 			t.Fatalf("later drain: %v", err)
 		}
 	}
@@ -179,12 +179,12 @@ func TestOwnerGramUnknownOutcomeIsNotResentAndShowsInOrgHealth(t *testing.T) {
 	resolve := ownerGramResolver(store, sink, gram)
 	due := time.Now().UTC().Add(5*time.Minute + time.Second)
 
-	health, err := drainReplyWakeOutboxWithHealth(ctx, store, due, replyWakeCoalescingWindow, resolve)
+	health, err := drainReplyWakeOutboxWithHealth(ctx, store, due, replyWakeCoalescingWindow, resolve, nil)
 	if err == nil || health.blocked != 1 || health.unknown != 1 {
 		t.Fatalf("health = %s err = %v, want the unknown owner send reported as blocked/unknown", health, err)
 	}
 	for _, at := range []time.Time{due.Add(time.Minute), due.Add(time.Hour)} {
-		_, _ = drainReplyWakeOutboxWithHealth(ctx, store, at, replyWakeCoalescingWindow, resolve)
+		_, _ = drainReplyWakeOutboxWithHealth(ctx, store, at, replyWakeCoalescingWindow, resolve, nil)
 	}
 	if got := len(gram.calls()); got != 1 {
 		t.Fatalf("gram sends = %d, want 1: an unknown outcome must never be resent", got)
@@ -225,7 +225,7 @@ func TestOwnerGramRefusalFailsRowAsProvenUnsent(t *testing.T) {
 	insertOwnerEscalation(t, store, "review-pr-8-aaa", "acme/widget")
 	gram := &fakeOwnerGram{result: ownerGramResult{Outcome: db.OwnerGramRefused, Detail: "herdr server_not_running: no herdr server"}}
 	due := time.Now().UTC().Add(5*time.Minute + time.Second)
-	_, _ = drainReplyWakeOutboxWithHealth(ctx, store, due, replyWakeCoalescingWindow, ownerGramResolver(store, sink, gram))
+	_, _ = drainReplyWakeOutboxWithHealth(ctx, store, due, replyWakeCoalescingWindow, ownerGramResolver(store, sink, gram), nil)
 	row := wakeRowsByRole(t, store)["owner"]
 	if row.State != db.WakeOutboxStateFailed || !db.WakeProvenUnsent(row) {
 		t.Fatalf("owner row = %+v, want failed and provably unsent (retryable by an operator)", row)
@@ -244,7 +244,7 @@ func TestOwnerGramsAreSpacedAndBatched(t *testing.T) {
 	gram := &fakeOwnerGram{result: ownerGramResult{Outcome: db.OwnerGramAccepted, GramID: "gram-batch"}}
 	resolve := ownerGramResolver(store, sink, gram)
 	due := time.Now().UTC().Add(5*time.Minute + time.Second)
-	if _, err := drainReplyWakeOutboxWithHealth(ctx, store, due, replyWakeCoalescingWindow, resolve); err != nil {
+	if _, err := drainReplyWakeOutboxWithHealth(ctx, store, due, replyWakeCoalescingWindow, resolve, nil); err != nil {
 		t.Fatal(err)
 	}
 	sent := gram.calls()
@@ -257,13 +257,13 @@ func TestOwnerGramsAreSpacedAndBatched(t *testing.T) {
 	// The receipt was stamped at real time; a third alert due shortly after is
 	// held back by the spacing interval, then sent once it elapses.
 	soon := time.Now().UTC().Add(5*time.Minute + time.Second)
-	if _, err := drainReplyWakeOutboxWithHealth(ctx, store, soon, replyWakeCoalescingWindow, resolve); err != nil {
+	if _, err := drainReplyWakeOutboxWithHealth(ctx, store, soon, replyWakeCoalescingWindow, resolve, nil); err != nil {
 		t.Fatal(err)
 	}
 	if got := len(gram.calls()); got != 1 {
 		t.Fatalf("gram sends inside the spacing interval = %d, want 1", got)
 	}
-	if _, err := drainReplyWakeOutboxWithHealth(ctx, store, soon.Add(ownerGramMinInterval), replyWakeCoalescingWindow, resolve); err != nil {
+	if _, err := drainReplyWakeOutboxWithHealth(ctx, store, soon.Add(ownerGramMinInterval), replyWakeCoalescingWindow, resolve, nil); err != nil {
 		t.Fatal(err)
 	}
 	sent = gram.calls()
@@ -282,7 +282,7 @@ func TestConcurrentDrainsSendOwnerGramOnce(t *testing.T) {
 	var group sync.WaitGroup
 	for range 4 {
 		group.Go(func() {
-			_, _ = drainReplyWakeOutboxWithHealth(ctx, store, due, replyWakeCoalescingWindow, resolve)
+			_, _ = drainReplyWakeOutboxWithHealth(ctx, store, due, replyWakeCoalescingWindow, resolve, nil)
 		})
 	}
 	group.Wait()
@@ -338,7 +338,7 @@ func TestOwnerWakeWithoutGramSenderKeepsOrdinaryPath(t *testing.T) {
 	ctx := context.Background()
 	insertOwnerEscalation(t, store, "review-pr-6-fff", "acme/widget")
 	due := time.Now().UTC().Add(5*time.Minute + time.Second)
-	health, _ := drainReplyWakeOutboxWithHealth(ctx, store, due, replyWakeCoalescingWindow, replyWakeTestDeliveryResolver(sink))
+	health, _ := drainReplyWakeOutboxWithHealth(ctx, store, due, replyWakeCoalescingWindow, replyWakeTestDeliveryResolver(sink), nil)
 	if health.inert != 1 {
 		t.Fatalf("health = %s, want the rule-less owner escalation inert without a gram sender", health)
 	}
@@ -366,7 +366,7 @@ func TestOverlappingDrainsWithDisjointOwnerBatchesSendOneGram(t *testing.T) {
 	firstDone := make(chan struct{})
 	go func() {
 		defer close(firstDone)
-		_, _ = drainReplyWakeOutboxWithHealth(ctx, store, due, replyWakeCoalescingWindow, resolve)
+		_, _ = drainReplyWakeOutboxWithHealth(ctx, store, due, replyWakeCoalescingWindow, resolve, nil)
 	}()
 	select {
 	case <-gram.started:
@@ -374,7 +374,7 @@ func TestOverlappingDrainsWithDisjointOwnerBatchesSendOneGram(t *testing.T) {
 		t.Fatal("first drain never started its send")
 	}
 	// The first send is still in flight and has written no receipt yet.
-	_, _ = drainReplyWakeOutboxWithHealth(ctx, store, due.Add(time.Second), replyWakeCoalescingWindow, resolve)
+	_, _ = drainReplyWakeOutboxWithHealth(ctx, store, due.Add(time.Second), replyWakeCoalescingWindow, resolve, nil)
 	if got := len(gram.calls()); got != 1 {
 		close(gram.release)
 		t.Fatalf("gram sends while the first send was in flight = %d, want 1", got)
@@ -399,7 +399,7 @@ func TestOwnerGramSpacingRunsFromSendCompletion(t *testing.T) {
 	gram := &fakeOwnerGram{result: ownerGramResult{Outcome: db.OwnerGramAccepted, GramID: "gram-slow"}, delay: sendTook}
 	resolve := ownerGramResolver(store, sink, gram)
 	due := time.Now().UTC().Add(5*time.Minute + time.Second)
-	if _, err := drainReplyWakeOutboxWithHealth(ctx, store, due, replyWakeCoalescingWindow, resolve); err != nil {
+	if _, err := drainReplyWakeOutboxWithHealth(ctx, store, due, replyWakeCoalescingWindow, resolve, nil); err != nil {
 		t.Fatal(err)
 	}
 	receipts, err := store.ListOwnerGramReceipts(ctx)
@@ -414,13 +414,13 @@ func TestOwnerGramSpacingRunsFromSendCompletion(t *testing.T) {
 	gram.delay = 0
 	gram.mu.Unlock()
 	// Two minutes after the drain STARTED, but not after the send finished.
-	if _, err := drainReplyWakeOutboxWithHealth(ctx, store, due.Add(ownerGramMinInterval+sendTook/2), replyWakeCoalescingWindow, resolve); err != nil {
+	if _, err := drainReplyWakeOutboxWithHealth(ctx, store, due.Add(ownerGramMinInterval+sendTook/2), replyWakeCoalescingWindow, resolve, nil); err != nil {
 		t.Fatal(err)
 	}
 	if got := len(gram.calls()); got != 1 {
 		t.Fatalf("gram sends before two minutes after completion = %d, want 1", got)
 	}
-	if _, err := drainReplyWakeOutboxWithHealth(ctx, store, sentAt.Add(ownerGramMinInterval), replyWakeCoalescingWindow, resolve); err != nil {
+	if _, err := drainReplyWakeOutboxWithHealth(ctx, store, sentAt.Add(ownerGramMinInterval), replyWakeCoalescingWindow, resolve, nil); err != nil {
 		t.Fatal(err)
 	}
 	if got := len(gram.calls()); got != 2 {
@@ -441,7 +441,7 @@ func TestOwnerGramSpacingCountsPreSendDrainWork(t *testing.T) {
 		drainNow.Add(-5*time.Minute-time.Second).Format(db.BlockedEpisodeTimeLayout))
 	gram := &fakeOwnerGram{result: ownerGramResult{Outcome: db.OwnerGramAccepted, GramID: "gram-pre"}}
 	sendFloor := time.Now().UTC()
-	if _, err := drainReplyWakeOutboxWithHealth(ctx, store, drainNow, replyWakeCoalescingWindow, ownerGramResolver(store, sink, gram)); err != nil {
+	if _, err := drainReplyWakeOutboxWithHealth(ctx, store, drainNow, replyWakeCoalescingWindow, ownerGramResolver(store, sink, gram), nil); err != nil {
 		t.Fatal(err)
 	}
 	if len(gram.calls()) != 1 {
