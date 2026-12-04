@@ -37,7 +37,7 @@ const openPullRequestFactsQuery = `query($owner: String!, $name: String!) {
       totalCount
       nodes {
         number title isDraft mergeable headRefOid baseRefName createdAt
-        labels(first: 20) { nodes { name } }
+        labels(first: 100) { nodes { name } }
         baseRef {
           target { ... on Commit { oid file(path: ".github/workflows") { object { ... on Tree { entries { name } } } } } }
           branchProtectionRule { requiredStatusCheckContexts requiredStatusChecks { context } }
@@ -78,7 +78,7 @@ type PullRequestFacts struct {
 	HeadSHA   string
 	BaseRef   string
 	CreatedAt time.Time
-	// Labels is the pull request's label names (the first 20).
+	// Labels is the pull request's label names (up to 100, GitHub's page max).
 	Labels []string
 	// HeadCommittedAt is the head commit's committer date.
 	HeadCommittedAt time.Time

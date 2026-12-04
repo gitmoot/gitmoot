@@ -250,7 +250,7 @@ func parseConfigStringArray(value string) ([]string, error) {
 	if inner == "" {
 		return nil, nil
 	}
-	parts := strings.Split(inner, ",")
+	parts := splitConfigArrayElements(inner)
 	values := make([]string, 0, len(parts))
 	for _, part := range parts {
 		parsed, err := parseConfigString(part)
@@ -260,6 +260,35 @@ func parseConfigStringArray(value string) ([]string, error) {
 		values = append(values, parsed)
 	}
 	return compactConfigStrings(values), nil
+}
+
+// splitConfigArrayElements splits an array body on the commas between its
+// elements, never on a comma inside a quoted element ("a,b", `a,b` or ','),
+// so a label such as "area: db,cache" stays one element (#2855). Inside a
+// double- or single-quoted element a backslash escapes the next character,
+// as strconv.Unquote reads it. Input with no comma inside quotes splits
+// exactly as strings.Split(inner, ",") did.
+func splitConfigArrayElements(inner string) []string {
+	var parts []string
+	start := 0
+	var quote byte
+	for i := 0; i < len(inner); i++ {
+		c := inner[i]
+		switch {
+		case quote != 0:
+			if c == '\\' && quote != '`' {
+				i++ // the escaped byte cannot close the element
+			} else if c == quote {
+				quote = 0
+			}
+		case c == '"' || c == '`' || c == '\'':
+			quote = c
+		case c == ',':
+			parts = append(parts, inner[start:i])
+			start = i + 1
+		}
+	}
+	return append(parts, inner[start:])
 }
 
 func removeAgentTypeBlocks(content string) string {
