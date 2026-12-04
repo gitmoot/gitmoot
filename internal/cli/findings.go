@@ -12,6 +12,7 @@ import (
 
 	"github.com/gitmoot/gitmoot/internal/config"
 	"github.com/gitmoot/gitmoot/internal/db"
+	gitutil "github.com/gitmoot/gitmoot/internal/git"
 	"github.com/gitmoot/gitmoot/internal/github"
 	"github.com/gitmoot/gitmoot/internal/subprocess"
 	"github.com/gitmoot/gitmoot/internal/workflow"
@@ -313,6 +314,12 @@ type findingsObligation struct {
 	RoundLabel string `json:"round_label,omitempty"`
 	Severity   string `json:"severity"`
 	Reason     string `json:"reason"`
+	// Discharged marks an obligation the merge gate drops at this head because
+	// an active review's stop round deferred a finding continuing it into a
+	// filed issue (#2814, #2843), whichever task and branch the gate evaluates.
+	// It is listed, never hidden. A discharge that depends on that task and
+	// branch leaves Discharged false and says so in Reason.
+	Discharged bool `json:"discharged,omitempty"`
 }
 
 // findingsObligationsReport carries the obligations plus what could not be
@@ -362,13 +369,55 @@ func findingsLedgerScope(ctx context.Context, store *db.Store, home, repo string
 }
 
 // ledgerObligationsAtHead is runFindingsObligations' question asked by `review
-// request --supersede` of an approval (#2653).
+// request --supersede` of an approval (#2653). It deliberately ignores
+// stop-round discharges (#2843): the gate's correlation context is not known
+// here, and an extra re-review is the safe side of that uncertainty, while
+// refusing a needed one is not.
 func ledgerObligationsAtHead(ctx context.Context, store *db.Store, home, repo string, pullRequest int, head string) ([]workflow.LedgerObligation, error) {
 	rows, _, scope, _, err := findingsLedgerScope(ctx, store, home, repo, pullRequest)
 	if err != nil || len(rows) == 0 {
 		return nil, err
 	}
 	return workflow.LedgerObligationsAtHead(ctx, rows, head, scope), nil
+}
+
+// resolveAtHeadCommit pins --at-head to one full commit id, so the ledger and
+// the gate's verdict selection, which compares full lowercase SHAs, answer
+// about the same commit. The spelling is resolved as given - a branch name is
+// case-sensitive - and peeled to a commit, so an abbreviation, a branch, a tag
+// name and a tag object id all reach the commit they name. A cold checkout
+// first fetches the pull request's head, the ledger's own fallback
+// (ensureReviewScopeCommits). Without a registered checkout only a full SHA can
+// be pinned; it is lowercased, not peeled.
+func resolveAtHeadCommit(ctx context.Context, store *db.Store, repo string, pullRequest int, head string) (string, error) {
+	checkout, err := mergeGateCheckout(ctx, store, repo, "")
+	if err != nil || strings.TrimSpace(checkout) == "" {
+		if full := strings.ToLower(head); hubFullSHA.MatchString(full) {
+			return full, nil
+		}
+		return "", fmt.Errorf("no registered checkout to resolve %q to a commit: %v", head, err)
+	}
+	git := gitutil.NewHostClient(checkout)
+	resolved := resolvedCommitID(ctx, git, head)
+	var fetchErr error
+	if resolved == "" {
+		if fetchErr = ensureReviewScopeCommits(ctx, git, pullRequest, head); fetchErr == nil {
+			resolved = resolvedCommitID(ctx, git, head)
+		}
+	}
+	if resolved = strings.ToLower(resolved); hubFullSHA.MatchString(resolved) {
+		return resolved, nil
+	}
+	// A full SHA the checkout cannot recover, such as a commit a force-push
+	// dropped, still names exactly one commit: reviews and observations
+	// recorded against it match it as written, with no Git object needed.
+	if full := strings.ToLower(head); hubFullSHA.MatchString(full) {
+		return full, nil
+	}
+	if fetchErr != nil {
+		return "", fmt.Errorf("%q does not name a commit in the registered checkout: %w", head, fetchErr)
+	}
+	return "", fmt.Errorf("%q does not name a commit in the registered checkout", head)
 }
 
 // runFindingsObligations answers "what would the merge gate still demand at this
@@ -388,11 +437,29 @@ func runFindingsObligations(repo string, pullRequest int, head string, home stri
 	var rows []db.ReviewFindingObservation
 	var resolvers workflow.LedgerResolvers
 	var scope workflow.LedgerScope
+	var discharge workflow.StopRoundDischarge
 	if err := withStoreAndPaths(home, func(_ config.Paths, store *db.Store) error {
 		var checkoutErr, err error
 		rows, resolvers, scope, checkoutErr, err = findingsLedgerScope(ctx, store, home, repo, pullRequest)
 		if err != nil {
 			return err
+		}
+		// #2843: the gate drops the uids an active review's stop round at this
+		// head deferred into a filed issue; the ledger never records those
+		// deferrals, so only the gate's own verdict selection can say which.
+		// That selection compares full commit ids, so the head is pinned
+		// first and both halves of the report answer about that one commit.
+		// Either step failing degrades the answer rather than failing it: a
+		// discharged finding is then listed as blocking.
+		commit, err := resolveAtHeadCommit(ctx, store, repo, pullRequest, head)
+		if err == nil {
+			head, report.Head = commit, commit
+			discharge, err = workflow.StopRoundDischargeForPullRequest(ctx, store, repo, pullRequest, commit)
+		}
+		if err != nil {
+			discharge = workflow.StopRoundDischarge{}
+			report.Degradations = append(report.Degradations,
+				fmt.Sprintf("could not read the review verdicts at this head (%v), so stop-round discharges are not shown and a discharged finding is listed as blocking", err))
 		}
 		// A missing checkout is a DEGRADATION, not a failure: the compare API may
 		// still resolve ancestry and changed files.
@@ -450,12 +517,20 @@ func runFindingsObligations(repo string, pullRequest int, head string, home stri
 		report.Degradations = append(report.Degradations, note)
 	}
 	for _, obligation := range workflow.LedgerObligationsAtHead(ctx, rows, head, scope) {
-		report.Obligations = append(report.Obligations, findingsObligation{
+		entry := findingsObligation{
 			FindingUID: obligation.FindingUID,
 			RoundLabel: obligation.RoundLabel,
 			Severity:   obligation.Severity,
 			Reason:     obligation.Reason,
-		})
+		}
+		switch {
+		case discharge.Certain[obligation.FindingUID]:
+			entry.Discharged = true
+			entry.Reason = "discharged: a stop round at this head deferred it to a filed issue, so the merge gate does not hold it"
+		case discharge.Possible[obligation.FindingUID]:
+			entry.Reason += "; a stop round at this head deferred it to a filed issue, but the review that filed it correlates to only some of the task and branch contexts the merge gate may evaluate, so the gate may still hold it"
+		}
+		report.Obligations = append(report.Obligations, entry)
 	}
 
 	if jsonOutput {

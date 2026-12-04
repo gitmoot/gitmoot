@@ -1042,76 +1042,62 @@ func sameCorrelatedTask(current JobPayload, payload JobPayload) bool {
 	return true
 }
 
-func (g PolicyMergeGate) ensureFinalReviewCaptured(ctx context.Context, request MergeRequest, headSHA string) error {
-	jobs, err := g.Store.ListJobs(ctx)
-	if err != nil {
-		return err
-	}
-	// Branch is carried so sameCorrelatedTask can refuse a cross-branch row when
-	// both sides record one (#1519); it is empty for callers that do not track a
-	// branch, which the correlation treats as "no evidence" rather than a mismatch.
-	current := JobPayload{
-		Repo:        request.Repo,
-		Branch:      request.Branch,
-		PullRequest: request.PullRequest,
-		TaskID:      request.TaskID,
-	}
-	// #1713: durable run evidence for the attribution below. A read failure
-	// yields a nil predicate, which attributes every leg exactly as before -
-	// fail-closed, because the error this must never make is letting an agent
-	// that DID implement the change review it.
-	var implementRan func(string) bool
-	if ranIDs, ranErr := g.Store.JobIDsWithEventKind(ctx, jobRunningEventKind); ranErr == nil {
-		implementRan = func(jobID string) bool {
-			_, ok := ranIDs[jobID]
-			return ok
-		}
-	}
-	implementerAttribution := collectGateImplementerAttribution(jobs, current, implementRan)
-	implementingAgents := implementerAttribution.agents
-	missingImplementerReason := implementerAttribution.failureReason()
-	// A round can order remediation, but it must not hide a blocking verdict or
-	// an unfinished reviewer slot captured at the head currently being evaluated.
-	type taskReview struct {
-		job     db.Job
-		payload JobPayload
-	}
-	var taskReviews []taskReview
-	taskReviewIDs := make(map[string]struct{})
+// taskReview is one review job correlated to the task the merge gate evaluates.
+type taskReview struct {
+	job     db.Job
+	payload JobPayload
+}
+
+// headlessReview is a correlated review left out of the selection because it
+// is not captured at the evaluated head, with HeadBoundExclusion's reason when
+// that exclusion is one the gate records.
+type headlessReview struct {
+	jobID  string
+	reason string
+}
+
+// reviewsAtHeadSelection is the merge gate's verdict selection at one head.
+type reviewsAtHeadSelection struct {
+	// task is every review job correlated to the task, at any head; taskIDs
+	// are their ids.
+	task    []taskReview
+	taskIDs map[string]struct{}
+	// headless are the correlated reviews not captured at the head whose
+	// exclusion the gate records as a job event.
+	headless []headlessReview
+	// superseded are the reviews at the head a later same-reviewer verdict
+	// replaces; active are the rest.
+	superseded map[string]struct{}
+	active     []taskReview
+}
+
+// selectReviewsAtHead is the merge gate's verdict selection at headSHA: every
+// review job correlated to current, those captured at headSHA, which of those a
+// later same-reviewer verdict supersedes, and the active rest. It reads only
+// the jobs it is given and writes nothing, so a reader outside the gate (`gitmoot
+// findings --at-head`, #2843) selects exactly the verdicts the gate selects.
+func selectReviewsAtHead(jobs []db.Job, current JobPayload, headSHA string) (reviewsAtHeadSelection, error) {
+	selection := reviewsAtHeadSelection{taskIDs: map[string]struct{}{}}
 	for _, job := range jobs {
 		if job.Type != "review" {
 			continue
 		}
 		payload, err := DecodeJobPayload(job)
 		if err != nil {
-			return err
+			return reviewsAtHeadSelection{}, err
 		}
 		if !sameCorrelatedTask(current, payload) {
 			continue
 		}
-		taskReviews = append(taskReviews, taskReview{job: job, payload: payload})
-		taskReviewIDs[job.ID] = struct{}{}
+		selection.task = append(selection.task, taskReview{job: job, payload: payload})
+		selection.taskIDs[job.ID] = struct{}{}
 	}
 	var reviewsAtHead []taskReview
-	for _, review := range taskReviews {
+	for _, review := range selection.task {
 		reviewHead := strings.TrimSpace(review.payload.HeadSHA)
 		if reviewHead == "" || reviewHead != headSHA {
-			// BEHAVIOUR UNCHANGED and no head is written. A headless review still
-			// cannot enter reviewsAtHead and still cannot satisfy a reviewer slot;
-			// a verdict's head must be engine-observed (#1990). Only the silence
-			// goes (#2008).
-			//
-			// RecordJobEventOnce is called DIRECTLY on g.Store, not through the
-			// package recorder, because this function is inside the store
-			// allowlist and the surface test only sees direct calls. Handing
-			// g.Store to a helper would work and go unnoticed (#2038); doing that
-			// would be evading the firewall rather than widening it.
 			if reason, excluded := HeadBoundExclusion(review.job.ExternallyDriven, reviewHead); excluded {
-				if event, ok := HeadBoundExclusionEvent(review.job.ID, "merge_gate.ensureFinalReviewCaptured", reason); ok {
-					if err := g.Store.RecordJobEventOnce(ctx, event); err != nil {
-						return err
-					}
-				}
+				selection.headless = append(selection.headless, headlessReview{jobID: review.job.ID, reason: reason})
 			}
 			continue
 		}
@@ -1174,6 +1160,171 @@ func (g PolicyMergeGate) ensureFinalReviewCaptured(ctx context.Context, request 
 		}
 		activeAtHead = append(activeAtHead, review)
 	}
+	selection.superseded, selection.active = supersededReviewIDs, activeAtHead
+	return selection, nil
+}
+
+// stopRoundDischarged is the set of prior ledger uids the active reviews in the
+// selection discharge through their stop-round filings: succeeded reviews file,
+// and every active review, in any state, can object
+// (stopRoundDischargedAtHead).
+func (s reviewsAtHeadSelection) stopRoundDischarged(repo string) map[string]bool {
+	var filers, verdicts []JobPayload
+	for _, review := range s.active {
+		verdicts = append(verdicts, review.payload)
+		if JobState(review.job.State) == JobSucceeded {
+			filers = append(filers, review.payload)
+		}
+	}
+	return stopRoundDischargedAtHead(repo, filers, verdicts)
+}
+
+// StopRoundDischarge is the merge gate's stop-round discharge (#2814) for one
+// pull request at one head, read outside the gate (#2843).
+//
+// The gate selects reviews by the task and branch of the request it evaluates,
+// and that request can come from a registered task no review row records, so a
+// reader holding only the pull request cannot know which context the gate
+// uses. Certain holds the uids the gate discharges in EVERY context it could
+// evaluate; Possible holds those it discharges in some but not all. Only
+// Certain may be reported as the gate's answer.
+type StopRoundDischarge struct {
+	Certain  map[string]bool
+	Possible map[string]bool
+}
+
+// unrecordedValue returns a value absent from recorded, standing for a task id
+// or branch no review row records. sameCorrelatedTask compares task ids and
+// branches only for equality and emptiness, so the reviews a context admits
+// are fixed by which recorded value each field equals, or that it is empty or
+// unrecorded. The cross product of recorded values, empty and this value
+// therefore covers every admitted set the gate can select. It is chosen after
+// the values are read, so no stored value can collide with it.
+func unrecordedValue(recorded map[string]struct{}) string {
+	value := "\x00unrecorded"
+	for {
+		if _, taken := recorded[value]; !taken {
+			return value
+		}
+		value += "\x00"
+	}
+}
+
+// StopRoundDischargeForPullRequest computes StopRoundDischarge by running the
+// gate's own selection (selectReviewsAtHead) in every distinguishable
+// correlation context. It reads only the review rows that can correlate to this
+// pull request (ListReviewJobsInTaskScope), so an undecodable review elsewhere
+// cannot fail it; an undecodable row in that scope can change the answer, and
+// fails it.
+func StopRoundDischargeForPullRequest(ctx context.Context, store *db.Store, repo string, pullRequest int, headSHA string) (StopRoundDischarge, error) {
+	discharge := StopRoundDischarge{Certain: map[string]bool{}, Possible: map[string]bool{}}
+	jobs, err := store.ListReviewJobsInTaskScope(ctx, repo, pullRequest)
+	if err != nil {
+		return StopRoundDischarge{}, err
+	}
+	tasks := map[string]struct{}{"": {}}
+	branches := map[string]struct{}{"": {}}
+	for _, job := range jobs {
+		payload, err := DecodeJobPayload(job)
+		if err != nil {
+			return StopRoundDischarge{}, err
+		}
+		tasks[payload.TaskID] = struct{}{}
+		branches[strings.TrimSpace(payload.Branch)] = struct{}{}
+	}
+	tasks[unrecordedValue(tasks)] = struct{}{}
+	branches[unrecordedValue(branches)] = struct{}{}
+	type correlation struct{ task, branch string }
+	var contexts []correlation
+	for task := range tasks {
+		for branch := range branches {
+			contexts = append(contexts, correlation{task: task, branch: branch})
+		}
+	}
+	first := true
+	for _, correlated := range contexts {
+		selection, err := selectReviewsAtHead(jobs, JobPayload{Repo: repo, PullRequest: pullRequest, TaskID: correlated.task, Branch: correlated.branch}, headSHA)
+		if err != nil {
+			return StopRoundDischarge{}, err
+		}
+		discharged := selection.stopRoundDischarged(repo)
+		for uid := range discharged {
+			discharge.Possible[uid] = true
+		}
+		if first {
+			for uid := range discharged {
+				discharge.Certain[uid] = true
+			}
+			first = false
+			continue
+		}
+		for uid := range discharge.Certain {
+			if !discharged[uid] {
+				delete(discharge.Certain, uid)
+			}
+		}
+	}
+	for uid := range discharge.Certain {
+		delete(discharge.Possible, uid)
+	}
+	return discharge, nil
+}
+
+func (g PolicyMergeGate) ensureFinalReviewCaptured(ctx context.Context, request MergeRequest, headSHA string) error {
+	jobs, err := g.Store.ListJobs(ctx)
+	if err != nil {
+		return err
+	}
+	// Branch is carried so sameCorrelatedTask can refuse a cross-branch row when
+	// both sides record one (#1519); it is empty for callers that do not track a
+	// branch, which the correlation treats as "no evidence" rather than a mismatch.
+	current := JobPayload{
+		Repo:        request.Repo,
+		Branch:      request.Branch,
+		PullRequest: request.PullRequest,
+		TaskID:      request.TaskID,
+	}
+	// #1713: durable run evidence for the attribution below. A read failure
+	// yields a nil predicate, which attributes every leg exactly as before -
+	// fail-closed, because the error this must never make is letting an agent
+	// that DID implement the change review it.
+	var implementRan func(string) bool
+	if ranIDs, ranErr := g.Store.JobIDsWithEventKind(ctx, jobRunningEventKind); ranErr == nil {
+		implementRan = func(jobID string) bool {
+			_, ok := ranIDs[jobID]
+			return ok
+		}
+	}
+	implementerAttribution := collectGateImplementerAttribution(jobs, current, implementRan)
+	implementingAgents := implementerAttribution.agents
+	missingImplementerReason := implementerAttribution.failureReason()
+	// A round can order remediation, but it must not hide a blocking verdict or
+	// an unfinished reviewer slot captured at the head currently being evaluated.
+	// selectReviewsAtHead is that selection; `gitmoot findings` asks it too.
+	selection, err := selectReviewsAtHead(jobs, current, headSHA)
+	if err != nil {
+		return err
+	}
+	// BEHAVIOUR UNCHANGED and no head is written. A headless review still
+	// cannot enter reviewsAtHead and still cannot satisfy a reviewer slot;
+	// a verdict's head must be engine-observed (#1990). Only the silence
+	// goes (#2008).
+	//
+	// RecordJobEventOnce is called DIRECTLY on g.Store, not through the
+	// package recorder, because this function is inside the store
+	// allowlist and the surface test only sees direct calls. Handing
+	// g.Store to a helper would work and go unnoticed (#2038); doing that
+	// would be evading the firewall rather than widening it. The selection
+	// itself writes nothing; it returns the excluded rows for this loop.
+	for _, excluded := range selection.headless {
+		if event, ok := HeadBoundExclusionEvent(excluded.jobID, "merge_gate.ensureFinalReviewCaptured", excluded.reason); ok {
+			if err := g.Store.RecordJobEventOnce(ctx, event); err != nil {
+				return err
+			}
+		}
+	}
+	taskReviews, taskReviewIDs := selection.task, selection.taskIDs
+	supersededReviewIDs, activeAtHead := selection.superseded, selection.active
 	// THE SAME VERDICT SELECTION DISCHARGES A STOP-ROUND DEFERRAL (#2814). A
 	// succeeded, pre-merge active review at this head whose stop round deferred a
 	// finding continuing a prior uid into a filed issue discharges that uid here,
@@ -1194,14 +1345,7 @@ func (g PolicyMergeGate) ensureFinalReviewCaptured(ctx context.Context, request 
 	// The ledger check still runs before the state and verdict scans, exactly
 	// where it did relative to them; supersession, now computed first, returns
 	// no error, so which refusal is reported is unchanged.
-	var filersAtHead, verdictsAtHead []JobPayload
-	for _, review := range activeAtHead {
-		verdictsAtHead = append(verdictsAtHead, review.payload)
-		if JobState(review.job.State) == JobSucceeded {
-			filersAtHead = append(filersAtHead, review.payload)
-		}
-	}
-	stopRoundDischarged := stopRoundDischargedAtHead(request.Repo, filersAtHead, verdictsAtHead)
+	stopRoundDischarged := selection.stopRoundDischarged(request.Repo)
 	// #1822 findings ledger. A prior P1 or P2 that carries no observation at THIS
 	// head blocks acceptance, so a ledger hit ADDS an obligation rather than
 	// removing one. That is what keeps the ledger from becoming a reviewer's only
