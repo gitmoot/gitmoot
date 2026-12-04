@@ -392,3 +392,32 @@ func TestVerifyPIDOwnsLoopbackPortConcreteAddressBinding(t *testing.T) {
 		t.Fatal("expected non-loopback address to be rejected")
 	}
 }
+
+// An installed plugin whose hooks.json still carries the old 5s timeout is
+// reported outdated, so `gitmoot plugin doctor agy` tells the operator to
+// reinstall the longer budget (#2816).
+func TestInspectFlagsHooksWithTheOldTimeoutOutdated(t *testing.T) {
+	dir := t.TempDir()
+	registryDir := filepath.Join(dir, "run", "agy")
+	rendered, err := Render(registryDir, "/usr/local/bin/gitmoot")
+	if err != nil {
+		t.Fatalf("Render: %v", err)
+	}
+
+	// An installed plugin with the old 5s timeout / v1 version is flagged outdated.
+	pluginDir := filepath.Join(dir, "plugins", PluginName)
+	if _, _, err := Install(pluginDir, registryDir, "/usr/local/bin/gitmoot"); err != nil {
+		t.Fatalf("Install: %v", err)
+	}
+	oldHooks := strings.ReplaceAll(string(rendered.Hooks), `"timeout": 30`, `"timeout": 5`)
+	if err := os.WriteFile(filepath.Join(pluginDir, hooksFile), []byte(oldHooks), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	insp, err := Inspect(pluginDir, registryDir, "/usr/local/bin/gitmoot")
+	if err != nil {
+		t.Fatalf("Inspect: %v", err)
+	}
+	if insp.Status != StatusOutdated {
+		t.Fatalf("Inspect status for old 5s hooks.json = %q, want %q", insp.Status, StatusOutdated)
+	}
+}

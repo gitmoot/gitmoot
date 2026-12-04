@@ -52,7 +52,7 @@ const (
 	// InteractiveMode is the interactionMode reported for interactive TUI sessions.
 	InteractiveMode = "INTERACTION_MODE_INTERACTIVE"
 
-	metadataProbeTimeout = 3 * time.Second
+	metadataProbeTimeout = 15 * time.Second
 )
 
 // Registration records one live interactive top-level `agy` process in AgyRuntimeDir.
@@ -425,6 +425,51 @@ func RegisterFromEnv(ctx context.Context, opts RegisterOptions) (bool, error) {
 	return wrote, nil
 }
 
+// RegistrationStatus classifies the current registration state for a live
+// (pid, startTimeTicks) pair in AgyRuntimeDir.
+type RegistrationStatus int
+
+const (
+	// RegistrationMissing means no valid registration exists for (pid, startTimeTicks),
+	// either because <pid>.json does not exist or because it is stale/incomplete.
+	RegistrationMissing RegistrationStatus = iota
+	// RegistrationValid means a trusted, structurally valid <pid>.json matches (pid, startTimeTicks).
+	RegistrationValid
+)
+
+// LookupRegistration reads and classifies <dir>/<pid>.json for a live
+// (pid, startTimeTicks) pair. It returns (reg, RegistrationValid, nil) when a
+// trusted registration matches, (Registration{}, RegistrationMissing, nil) when
+// no file exists or the file is stale/incomplete for this process, and a
+// non-nil error on I/O, parse, symlink, or private-permission failures.
+func LookupRegistration(dir string, pid int, startTimeTicks uint64) (Registration, RegistrationStatus, error) {
+	if strings.TrimSpace(dir) == "" || pid <= 0 || startTimeTicks == 0 {
+		return Registration{}, RegistrationMissing, errors.New("invalid registration lookup parameters")
+	}
+	reg, info, err := ReadRegistration(RegistrationPath(dir, pid))
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return Registration{}, RegistrationMissing, nil
+		}
+		return Registration{}, RegistrationMissing, err
+	}
+	if err := CheckPrivateEntry(info, 0); err != nil {
+		return Registration{}, RegistrationMissing, err
+	}
+	if reg.Version != RegistrationVersion ||
+		reg.PID != pid ||
+		reg.StartTimeTicks != startTimeTicks ||
+		strings.TrimSpace(reg.LSAddress) == "" ||
+		strings.TrimSpace(reg.CSRFToken) == "" ||
+		strings.TrimSpace(reg.ConversationID) == "" {
+		return Registration{}, RegistrationMissing, nil
+	}
+	if _, _, err := ValidateLoopbackAddress(reg.LSAddress); err != nil {
+		return Registration{}, RegistrationMissing, nil
+	}
+	return reg, RegistrationValid, nil
+}
+
 // HookConversationOptions configures RecordHookConversation.
 type HookConversationOptions struct {
 	RegistryDir    string
@@ -433,6 +478,11 @@ type HookConversationOptions struct {
 	ConversationID string
 	Event          string
 	AgyBin         string
+	// Registration optionally supplies an already-classified Registration from
+	// LookupRegistration to avoid reading <pid>.json twice before verification.
+	// RecordHookConversation still re-reads and re-verifies <pid>.json under lock
+	// before committing the pin.
+	Registration   *Registration
 	VerifyPort     PortOwnerVerifier
 	VerifyMetadata MetadataVerifier
 	Now            func() time.Time
@@ -456,18 +506,19 @@ func RecordHookConversation(ctx context.Context, opts HookConversationOptions) (
 	observedAt := nowFn().UTC()
 
 	regPath := RegistrationPath(opts.RegistryDir, opts.PID)
-	reg, info, err := ReadRegistration(regPath)
-	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
+	var reg Registration
+	if opts.Registration != nil {
+		reg = *opts.Registration
+	} else {
+		var status RegistrationStatus
+		var err error
+		reg, status, err = LookupRegistration(opts.RegistryDir, opts.PID, opts.StartTimeTicks)
+		if err != nil {
+			return false, err
+		}
+		if status != RegistrationValid {
 			return false, nil
 		}
-		return false, err
-	}
-	if err := CheckPrivateEntry(info, 0); err != nil {
-		return false, err
-	}
-	if reg.Version != RegistrationVersion || reg.PID != opts.PID || reg.StartTimeTicks != opts.StartTimeTicks {
-		return false, nil
 	}
 
 	verifyPort := opts.VerifyPort

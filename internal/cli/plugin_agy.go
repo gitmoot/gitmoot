@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -16,9 +17,17 @@ import (
 
 	"github.com/gitmoot/gitmoot/internal/agyaddon"
 	"github.com/gitmoot/gitmoot/internal/config"
+	"github.com/gitmoot/gitmoot/internal/shellquote"
 )
 
-const pluginAgy = "agy"
+const (
+	pluginAgy = "agy"
+	// agyRegistrationTimeout bounds opportunistic registration, explicit
+	// agy-register, and hook conversation pinning. It must exceed
+	// agyaddon's 15s metadata probe timeout because bare `agy` CLI startup
+	// can take 1.5–3s+ before the metadata RPC runs.
+	agyRegistrationTimeout = 20 * time.Second
+)
 
 // Injectable seams for unit tests.
 var (
@@ -59,7 +68,7 @@ func maybeRegisterAgyForHome(home string) {
 	if err != nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), agyRegistrationTimeout)
 	defer cancel()
 	_, _ = agyaddon.RegisterFromEnv(ctx, agyaddon.RegisterOptions{
 		RegistryDir: registryDir,
@@ -244,6 +253,7 @@ func runPluginAgyRegister(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("plugin agy-register", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	home := fs.String("home", "", "home directory to use instead of the current user's home")
+	registryDirFlag := fs.String("registry-dir", "", "explicit agy runtime registry directory")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
@@ -254,17 +264,26 @@ func runPluginAgyRegister(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "plugin agy-register does not accept positional arguments")
 		return 2
 	}
-	paths, err := pathsFromFlag(*home)
+	var (
+		registryDir string
+		err         error
+	)
+	if explicit := strings.TrimSpace(*registryDirFlag); explicit != "" {
+		registryDir, err = filepath.Abs(explicit)
+	} else {
+		var paths config.Paths
+		paths, err = pathsFromFlag(*home)
+		if err == nil {
+			registryDir, err = absAgyRegistryDir(paths)
+		}
+	}
 	if err != nil {
 		fmt.Fprintf(stderr, "plugin agy-register: %v\n", err)
 		return 1
 	}
-	registryDir, err := absAgyRegistryDir(paths)
-	if err != nil {
-		fmt.Fprintf(stderr, "plugin agy-register: %v\n", err)
-		return 1
-	}
-	wrote, err := agyaddon.RegisterFromEnv(context.Background(), agyaddon.RegisterOptions{
+	ctx, cancel := context.WithTimeout(context.Background(), agyRegistrationTimeout)
+	defer cancel()
+	wrote, err := agyaddon.RegisterFromEnv(ctx, agyaddon.RegisterOptions{
 		RegistryDir:    registryDir,
 		FindAncestor:   agyFindAncestor,
 		VerifyPort:     agyVerifyPort,
@@ -285,8 +304,6 @@ func runPluginAgyRegister(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-const agyBootstrapNudgeMessage = "This Antigravity session is not yet registered with Gitmoot for inbox notifications. Run `gitmoot plugin agy-register` once in a shell command so Gitmoot can deliver inbox notifications to this session."
-
 type agyHookSystemMessage struct {
 	SystemMessage string `json:"systemMessage"`
 }
@@ -299,45 +316,48 @@ type agyHookOutput struct {
 	InjectSteps []agyHookInjectStep `json:"injectSteps,omitempty"`
 }
 
-func isAgyNudgeEvent(event string) bool {
-	return event == "SessionStart" || event == "PreInvocation"
+func formatAgyRegisterCommand(gitmootBin, registryDir string) string {
+	bin := strings.TrimSpace(gitmootBin)
+	if bin == "" {
+		bin = "gitmoot"
+	}
+	return fmt.Sprintf("%s plugin agy-register --registry-dir %s",
+		shellquote.Posix(bin), shellquote.Posix(filepath.Clean(registryDir)))
 }
 
-func hasValidAgyRegistration(dir string, pid int, startTime uint64) (bool, error) {
-	if dir == "" || pid <= 0 || startTime == 0 {
-		return false, errors.New("invalid registration lookup parameters")
+func formatAgyBootstrapNudge(gitmootBin, registryDir string) string {
+	cmd := formatAgyRegisterCommand(gitmootBin, registryDir)
+	return fmt.Sprintf(
+		"This Antigravity session is not yet registered with Gitmoot for inbox notifications. Run `%s` once in a shell command so Gitmoot can deliver inbox notifications to this session.",
+		cmd,
+	)
+}
+
+// isTopLevelAgyHookPayload reports whether a hook stdin payload represents a
+// top-level conversation rather than a subagent. Antigravity's HookArgsCommon
+// proto (google3/third_party/jetski/hooks_pb/hooks_go_proto) carries
+// parentConversationId and rootConversationId alongside conversationId: a
+// non-empty parentConversationId or a rootConversationId that differs from
+// conversationId identifies a child/subagent conversation.
+func isTopLevelAgyHookPayload(convID, parentConvID, rootConvID string) bool {
+	if strings.TrimSpace(parentConvID) != "" {
+		return false
 	}
-	reg, info, err := agyaddon.ReadRegistration(agyaddon.RegistrationPath(dir, pid))
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return false, nil
-		}
-		return false, err
+	rootConvID = strings.TrimSpace(rootConvID)
+	if rootConvID != "" && rootConvID != strings.TrimSpace(convID) {
+		return false
 	}
-	if err := agyaddon.CheckPrivateEntry(info, 0); err != nil {
-		return false, err
-	}
-	if reg.Version != agyaddon.RegistrationVersion ||
-		reg.PID != pid ||
-		reg.StartTimeTicks != startTime ||
-		strings.TrimSpace(reg.LSAddress) == "" ||
-		strings.TrimSpace(reg.CSRFToken) == "" ||
-		strings.TrimSpace(reg.ConversationID) == "" {
-		return false, nil
-	}
-	if _, _, err := agyaddon.ValidateLoopbackAddress(reg.LSAddress); err != nil {
-		return false, nil
-	}
-	return true, nil
+	return true
 }
 
 // runPluginAgyHook handles Antigravity SessionStart and PreInvocation hook
 // calls. When the owning agy process is already registered, it updates
 // <registry>/<pid>.conv.json for verified interactive top-level conversations
 // (nestingDepth == 0) and prints `{}`. When the owning agy process has no
-// valid registration in <registry>, it injects a systemMessage nudging the
-// agent to run `gitmoot plugin agy-register`. On any error it fails safe by
-// printing `{}` and exiting 0.
+// valid registration in <registry>, it injects a single systemMessage on the
+// first PreInvocation of a turn (invocationNum == 0) nudging the agent to run
+// the hook's own gitmoot binary with `plugin agy-register --registry-dir`.
+// On any error it fails safe by printing `{}` and exiting 0.
 func runPluginAgyHook(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("plugin agy-hook", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -364,11 +384,21 @@ func runPluginAgyHook(args []string, stdout, stderr io.Writer) int {
 	var payload struct {
 		ConversationID       string `json:"conversationId"`
 		ParentConversationID string `json:"parentConversationId"`
+		RootConversationID   string `json:"rootConversationId"`
 		HookEventName        string `json:"hookEventName"`
+		InvocationNum        int    `json:"invocationNum"`
 	}
 	if agyHookInput != nil {
-		if raw, err := io.ReadAll(io.LimitReader(agyHookInput, agyaddon.MaxFileBytes)); err == nil && len(raw) > 0 {
-			_ = json.Unmarshal(raw, &payload)
+		raw, err := io.ReadAll(io.LimitReader(agyHookInput, agyaddon.MaxFileBytes+1))
+		if err != nil || len(raw) > agyaddon.MaxFileBytes {
+			_, _ = io.WriteString(stdout, "{}\n")
+			return 0
+		}
+		if len(bytes.TrimSpace(raw)) > 0 {
+			if err := json.Unmarshal(raw, &payload); err != nil {
+				_, _ = io.WriteString(stdout, "{}\n")
+				return 0
+			}
 		}
 	}
 	convID := strings.TrimSpace(payload.ConversationID)
@@ -379,24 +409,30 @@ func runPluginAgyHook(args []string, stdout, stderr io.Writer) int {
 	nudge := false
 	if dir != "" {
 		if pid, startTime, err := agyFindAncestor(); err == nil && pid > 0 && startTime != 0 {
-			registered, regErr := hasValidAgyRegistration(dir, pid, startTime)
+			reg, status, regErr := agyaddon.LookupRegistration(dir, pid, startTime)
 			if regErr == nil {
-				if registered {
+				switch status {
+				case agyaddon.RegistrationValid:
 					if convID != "" {
-						ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+						ctx, cancel := context.WithTimeout(context.Background(), agyRegistrationTimeout)
 						_, _ = agyaddon.RecordHookConversation(ctx, agyaddon.HookConversationOptions{
 							RegistryDir:    dir,
 							PID:            pid,
 							StartTimeTicks: startTime,
 							ConversationID: convID,
 							Event:          payload.HookEventName,
+							Registration:   &reg,
 							VerifyPort:     agyVerifyPort,
 							VerifyMetadata: agyVerifyMeta,
 						})
 						cancel()
 					}
-				} else if isAgyNudgeEvent(strings.TrimSpace(payload.HookEventName)) && strings.TrimSpace(payload.ParentConversationID) == "" {
-					nudge = true
+				case agyaddon.RegistrationMissing:
+					if strings.TrimSpace(payload.HookEventName) == agyaddon.HookEventPreInvocation &&
+						payload.InvocationNum == 0 &&
+						isTopLevelAgyHookPayload(convID, payload.ParentConversationID, payload.RootConversationID) {
+						nudge = true
+					}
 				}
 			}
 		}
@@ -407,7 +443,7 @@ func runPluginAgyHook(args []string, stdout, stderr io.Writer) int {
 			InjectSteps: []agyHookInjectStep{
 				{
 					SystemMessage: &agyHookSystemMessage{
-						SystemMessage: agyBootstrapNudgeMessage,
+						SystemMessage: formatAgyBootstrapNudge(resolveGitmootBinary(), dir),
 					},
 				},
 			},

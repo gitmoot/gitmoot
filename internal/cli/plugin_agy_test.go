@@ -9,8 +9,10 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gitmoot/gitmoot/internal/agyaddon"
+	"github.com/gitmoot/gitmoot/internal/shellquote"
 )
 
 func agyDoctorChecks(t *testing.T, home string) (int, map[string]pluginCheck, string) {
@@ -205,19 +207,23 @@ func TestPluginAgyRegisterAndHookCommands(t *testing.T) {
 
 func TestPluginAgyHookNudgesUnregisteredAncestor(t *testing.T) {
 	home := t.TempDir()
-	registryDir := filepath.Join(home, ".gitmoot", "run", "agy")
+	registryDir := filepath.Join(home, "profile dir", ".gitmoot", "run", "agy")
+	customBin := "/opt/my gitmoot/bin/gitmoot"
 
+	origExec := pluginExecutable
 	origFind := agyFindAncestor
 	origPort := agyVerifyPort
 	origMeta := agyVerifyMeta
 	origInput := agyHookInput
 	t.Cleanup(func() {
+		pluginExecutable = origExec
 		agyFindAncestor = origFind
 		agyVerifyPort = origPort
 		agyVerifyMeta = origMeta
 		agyHookInput = origInput
 	})
 
+	pluginExecutable = func() (string, error) { return customBin, nil }
 	agyFindAncestor = func() (int, uint64, error) { return 6262, 888999, nil }
 	agyVerifyPort = func(int, string) (string, error) {
 		t.Fatal("VerifyPort must not be called when process is unregistered")
@@ -228,44 +234,68 @@ func TestPluginAgyHookNudgesUnregisteredAncestor(t *testing.T) {
 		return "", 0, nil
 	}
 
-	for _, event := range []string{"SessionStart", "PreInvocation"} {
-		t.Run(event, func(t *testing.T) {
-			agyHookInput = strings.NewReader(`{"conversationId":"conv-fresh","hookEventName":"` + event + `"}`)
-			var stdout, stderr bytes.Buffer
-			if code := Run([]string{"plugin", "agy-hook", "--registry-dir", registryDir}, &stdout, &stderr); code != 0 {
-				t.Fatalf("agy-hook %s exit %d: %s", event, code, stderr.String())
-			}
-			var got struct {
-				InjectSteps []struct {
-					SystemMessage *struct {
-						SystemMessage string `json:"systemMessage"`
-					} `json:"systemMessage"`
-				} `json:"injectSteps"`
-			}
-			if err := json.Unmarshal(stdout.Bytes(), &got); err != nil {
-				t.Fatalf("agy-hook %s stdout invalid JSON %q: %v", event, stdout.String(), err)
-			}
-			if len(got.InjectSteps) != 1 || got.InjectSteps[0].SystemMessage == nil {
-				t.Fatalf("agy-hook %s output = %s, want 1 injectSteps.systemMessage", event, stdout.String())
-			}
-			msg := got.InjectSteps[0].SystemMessage.SystemMessage
-			if !strings.Contains(msg, "gitmoot plugin agy-register") {
-				t.Fatalf("nudge message %q does not mention gitmoot plugin agy-register", msg)
-			}
-			if _, err := os.Stat(registryDir); !os.IsNotExist(err) {
-				t.Fatalf("unregistered hook must not create registry dir: %v", err)
-			}
-		})
-	}
+	wantCmd := shellquote.Posix(customBin) + " plugin agy-register --registry-dir " + shellquote.Posix(registryDir)
 
-	// Subagent hook events (parentConversationId set) must not be nudged.
-	agyHookInput = strings.NewReader(`{"conversationId":"conv-sub","parentConversationId":"conv-parent","hookEventName":"SessionStart"}`)
+	// First PreInvocation of a turn (invocationNum == 0) nudges with the hook's own executable and --registry-dir.
+	agyHookInput = strings.NewReader(`{"conversationId":"conv-fresh","rootConversationId":"conv-fresh","hookEventName":"PreInvocation","invocationNum":0}`)
 	var stdout, stderr bytes.Buffer
 	if code := Run([]string{"plugin", "agy-hook", "--registry-dir", registryDir}, &stdout, &stderr); code != 0 {
-		t.Fatalf("agy-hook subagent exit %d: %s", code, stderr.String())
+		t.Fatalf("agy-hook PreInvocation(0) exit %d: %s", code, stderr.String())
 	}
-	if strings.TrimSpace(stdout.String()) != "{}" {
-		t.Fatalf("subagent hook stdout = %q, want {}", stdout.String())
+	var got struct {
+		InjectSteps []struct {
+			SystemMessage *struct {
+				SystemMessage string `json:"systemMessage"`
+			} `json:"systemMessage"`
+		} `json:"injectSteps"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &got); err != nil {
+		t.Fatalf("agy-hook PreInvocation(0) stdout invalid JSON %q: %v", stdout.String(), err)
+	}
+	if len(got.InjectSteps) != 1 || got.InjectSteps[0].SystemMessage == nil {
+		t.Fatalf("agy-hook PreInvocation(0) output = %s, want 1 injectSteps.systemMessage", stdout.String())
+	}
+	msg := got.InjectSteps[0].SystemMessage.SystemMessage
+	if !strings.Contains(msg, wantCmd) {
+		t.Fatalf("nudge message %q does not contain exact command %q", msg, wantCmd)
+	}
+	if _, err := os.Stat(registryDir); !os.IsNotExist(err) {
+		t.Fatalf("unregistered hook must not create registry dir: %v", err)
+	}
+
+	// Non-nudge cases that must output `{}` (single trigger per turn + subagent/child filters).
+	for _, tc := range []struct {
+		name  string
+		input string
+	}{
+		{
+			name:  "SessionStart",
+			input: `{"conversationId":"conv-fresh","hookEventName":"SessionStart"}`,
+		},
+		{
+			name:  "PreInvocation_subsequent_in_turn",
+			input: `{"conversationId":"conv-fresh","hookEventName":"PreInvocation","invocationNum":1}`,
+		},
+		{
+			name:  "subagent_parentConversationId",
+			input: `{"conversationId":"conv-sub","parentConversationId":"conv-parent","hookEventName":"PreInvocation","invocationNum":0}`,
+		},
+		{
+			name:  "child_rootConversationId_mismatch",
+			input: `{"conversationId":"conv-sub","rootConversationId":"conv-root","hookEventName":"PreInvocation","invocationNum":0}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			agyHookInput = strings.NewReader(tc.input)
+			stdout.Reset()
+			stderr.Reset()
+			if code := Run([]string{"plugin", "agy-hook", "--registry-dir", registryDir}, &stdout, &stderr); code != 0 {
+				t.Fatalf("agy-hook %s exit %d: %s", tc.name, code, stderr.String())
+			}
+			if strings.TrimSpace(stdout.String()) != "{}" {
+				t.Fatalf("agy-hook %s stdout = %q, want {}", tc.name, stdout.String())
+			}
+		})
 	}
 
 	// A stale registration for the same PID with a different startTimeTicks is not valid and must still nudge.
@@ -286,7 +316,7 @@ func TestPluginAgyHookNudgesUnregisteredAncestor(t *testing.T) {
 	if err := os.WriteFile(agyaddon.RegistrationPath(registryDir, 6262), staleData, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	agyHookInput = strings.NewReader(`{"conversationId":"conv-fresh","hookEventName":"PreInvocation"}`)
+	agyHookInput = strings.NewReader(`{"conversationId":"conv-fresh","hookEventName":"PreInvocation","invocationNum":0}`)
 	stdout.Reset()
 	stderr.Reset()
 	if code := Run([]string{"plugin", "agy-hook", "--registry-dir", registryDir}, &stdout, &stderr); code != 0 {
@@ -302,6 +332,34 @@ func TestPluginAgyHookNudgesUnregisteredAncestor(t *testing.T) {
 	if err := json.Unmarshal(stdout.Bytes(), &staleOut); err != nil || len(staleOut.InjectSteps) != 1 || staleOut.InjectSteps[0].SystemMessage == nil {
 		t.Fatalf("expected nudge on stale startTimeTicks registration, got %q (err=%v)", stdout.String(), err)
 	}
+
+	// Running `plugin agy-register --registry-dir <dir>` writes to that explicit registry dir
+	// and silences subsequent hook nudges.
+	agyVerifyPort = func(int, string) (string, error) { return "127.0.0.1:43210", nil }
+	agyVerifyMeta = func(context.Context, string, string, string) (string, int, error) {
+		return agyaddon.InteractiveMode, 0, nil
+	}
+	t.Setenv(agyaddon.EnvLSAddress, "127.0.0.1:43210")
+	t.Setenv(agyaddon.EnvCSRFToken, "reg-token")
+	t.Setenv(agyaddon.EnvConversationID, "conv-fresh")
+	stdout.Reset()
+	stderr.Reset()
+	if code := Run([]string{"plugin", "agy-register", "--registry-dir", registryDir}, &stdout, &stderr); code != 0 {
+		t.Fatalf("agy-register --registry-dir exit %d: %s", code, stderr.String())
+	}
+	reg, _, err := agyaddon.ReadRegistration(agyaddon.RegistrationPath(registryDir, 6262))
+	if err != nil || reg.StartTimeTicks != 888999 {
+		t.Fatalf("expected registration in explicit registryDir, got reg=%+v err=%v", reg, err)
+	}
+	agyHookInput = strings.NewReader(`{"conversationId":"conv-fresh","hookEventName":"PreInvocation","invocationNum":0}`)
+	stdout.Reset()
+	stderr.Reset()
+	if code := Run([]string{"plugin", "agy-hook", "--registry-dir", registryDir}, &stdout, &stderr); code != 0 {
+		t.Fatalf("agy-hook after register exit %d: %s", code, stderr.String())
+	}
+	if strings.TrimSpace(stdout.String()) != "{}" {
+		t.Fatalf("agy-hook after register stdout = %q, want {}", stdout.String())
+	}
 }
 
 func TestPluginAgyHookFailSafeOnErrors(t *testing.T) {
@@ -315,10 +373,22 @@ func TestPluginAgyHookFailSafeOnErrors(t *testing.T) {
 		agyHookInput = origInput
 	})
 
+	// Decode error (type mismatch after hookEventName is already populated) -> `{}` and exit 0.
+	agyFindAncestor = func() (int, uint64, error) { return 7373, 123456, nil }
+	agyHookInput = strings.NewReader(`{"hookEventName":"PreInvocation","conversationId":123}`)
+	var stdout, stderr bytes.Buffer
+	if code := Run([]string{"plugin", "agy-hook", "--registry-dir", registryDir}, &stdout, &stderr); code != 0 {
+		t.Fatalf("agy-hook malformed JSON exit %d: %s", code, stderr.String())
+	}
+	if strings.TrimSpace(stdout.String()) != "{}" {
+		t.Fatalf("agy-hook malformed JSON stdout = %q, want {}", stdout.String())
+	}
+
 	// Ancestor lookup error -> `{}` and exit 0.
 	agyFindAncestor = func() (int, uint64, error) { return 0, 0, errors.New("no agy ancestor") }
-	agyHookInput = strings.NewReader(`{"conversationId":"conv-err","hookEventName":"SessionStart"}`)
-	var stdout, stderr bytes.Buffer
+	agyHookInput = strings.NewReader(`{"conversationId":"conv-err","hookEventName":"PreInvocation","invocationNum":0}`)
+	stdout.Reset()
+	stderr.Reset()
 	if code := Run([]string{"plugin", "agy-hook", "--registry-dir", registryDir}, &stdout, &stderr); code != 0 {
 		t.Fatalf("agy-hook ancestor error exit %d: %s", code, stderr.String())
 	}
@@ -334,7 +404,7 @@ func TestPluginAgyHookFailSafeOnErrors(t *testing.T) {
 		t.Fatal(err)
 	}
 	agyFindAncestor = func() (int, uint64, error) { return 7373, 123456, nil }
-	agyHookInput = strings.NewReader(`{"conversationId":"conv-err","hookEventName":"PreInvocation"}`)
+	agyHookInput = strings.NewReader(`{"conversationId":"conv-err","hookEventName":"PreInvocation","invocationNum":0}`)
 	stdout.Reset()
 	stderr.Reset()
 	if code := Run([]string{"plugin", "agy-hook", "--registry-dir", registryDir}, &stdout, &stderr); code != 0 {
@@ -342,5 +412,73 @@ func TestPluginAgyHookFailSafeOnErrors(t *testing.T) {
 	}
 	if strings.TrimSpace(stdout.String()) != "{}" {
 		t.Fatalf("agy-hook corrupt file stdout = %q, want {}", stdout.String())
+	}
+}
+
+func TestPluginAgyRegisterAndHookUseExpandedTimeoutBudget(t *testing.T) {
+	home := t.TempDir()
+	registryDir := filepath.Join(home, ".gitmoot", "run", "agy")
+
+	origFind := agyFindAncestor
+	origPort := agyVerifyPort
+	origMeta := agyVerifyMeta
+	origInput := agyHookInput
+	t.Cleanup(func() {
+		agyFindAncestor = origFind
+		agyVerifyPort = origPort
+		agyVerifyMeta = origMeta
+		agyHookInput = origInput
+	})
+
+	agyFindAncestor = func() (int, uint64, error) { return 8484, 555666, nil }
+	agyVerifyPort = func(int, string) (string, error) { return "127.0.0.1:44444", nil }
+
+	var regRemaining, hookRemaining time.Duration
+	agyVerifyMeta = func(ctx context.Context, _, _, _ string) (string, int, error) {
+		deadline, ok := ctx.Deadline()
+		if !ok {
+			return "", 0, errors.New("expected context with deadline")
+		}
+		rem := time.Until(deadline)
+		if regRemaining == 0 {
+			regRemaining = rem
+		} else {
+			hookRemaining = rem
+		}
+		select {
+		case <-time.After(15 * time.Millisecond):
+		case <-ctx.Done():
+			return "", 0, ctx.Err()
+		}
+		return agyaddon.InteractiveMode, 0, nil
+	}
+
+	t.Setenv(agyaddon.EnvLSAddress, "127.0.0.1:44444")
+	t.Setenv(agyaddon.EnvCSRFToken, "slow-verifier-tok")
+	t.Setenv(agyaddon.EnvConversationID, "conv-slow-1")
+
+	var stdout, stderr bytes.Buffer
+	if code := Run([]string{"plugin", "agy-register", "--registry-dir", registryDir}, &stdout, &stderr); code != 0 {
+		t.Fatalf("agy-register exit %d: %s", code, stderr.String())
+	}
+	if regRemaining < 15*time.Second {
+		t.Fatalf("agy-register metadata ctx budget = %v, want >= 15s", regRemaining)
+	}
+	if _, _, err := agyaddon.ReadRegistration(agyaddon.RegistrationPath(registryDir, 8484)); err != nil {
+		t.Fatalf("expected registration written: %v", err)
+	}
+
+	agyHookInput = strings.NewReader(`{"conversationId":"conv-slow-2","hookEventName":"PreInvocation","invocationNum":0}`)
+	stdout.Reset()
+	stderr.Reset()
+	if code := Run([]string{"plugin", "agy-hook", "--registry-dir", registryDir}, &stdout, &stderr); code != 0 {
+		t.Fatalf("agy-hook exit %d: %s", code, stderr.String())
+	}
+	if hookRemaining < 15*time.Second {
+		t.Fatalf("agy-hook metadata ctx budget = %v, want >= 15s", hookRemaining)
+	}
+	pin, _, err := agyaddon.ReadConvPin(agyaddon.ConvPinPath(registryDir, 8484))
+	if err != nil || pin.ConversationID != "conv-slow-2" {
+		t.Fatalf("expected conv pin conv-slow-2, got pin=%+v err=%v", pin, err)
 	}
 }

@@ -22,16 +22,21 @@ const (
 	// ConfigDirEnv overrides ~/.gemini/config when set.
 	ConfigDirEnv = "ANTIGRAVITY_CONFIG_DIR"
 
+	// HookEventSessionStart and HookEventPreInvocation are the Antigravity
+	// lifecycle hook event names configured by the Gitmoot plugin.
+	HookEventSessionStart  = "SessionStart"
+	HookEventPreInvocation = "PreInvocation"
+
 	pluginManifestFile = "plugin.json"
 	hooksFile          = "hooks.json"
 	metaFile           = "gitmoot-plugin.meta.json"
-	hookTimeoutSeconds = 5
+	hookTimeoutSeconds = 30
 )
 
 // Version identifies the plugin layout this binary installs. It changes when
 // the hook layout changes, not on unrelated rebuilds.
 var Version = func() string {
-	sum := sha256.Sum256([]byte("gitmoot-agy-plugin-v1:SessionStart+PreInvocation:agy-hook"))
+	sum := sha256.Sum256([]byte("gitmoot-agy-plugin-v2:SessionStart+PreInvocation:agy-hook:timeout=30"))
 	return hex.EncodeToString(sum[:6])
 }()
 
@@ -122,8 +127,8 @@ func Render(registryDir, gitmootBin string) (RenderedPlugin, error) {
 	}
 	hooks, err := json.MarshalIndent(map[string]any{
 		"gitmoot-inbox": map[string]any{
-			"SessionStart":  handler,
-			"PreInvocation": handler,
+			HookEventSessionStart:  handler,
+			HookEventPreInvocation: handler,
 		},
 	}, "", "  ")
 	if err != nil {
