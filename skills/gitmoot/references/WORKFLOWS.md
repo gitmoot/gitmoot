@@ -43,16 +43,17 @@ status` shows that it is running.
 
    `gitmoot review level --repo owner/repo --pr 42` says whether the head needs
    a review before merge; a `level2_background` head merges first and is
-   reviewed after, with `--post-merge`. If that exact head already has an
-   executed pre-merge verdict, the post-merge request attaches to it
-   (`verdict_exists`, `pre_merge_review` naming that job): no second review
-   runs, and the findings that verdict delivered are not filed again. A
-   request with instructions, `--full`, `--reviewer`, `--runtime`, `--model`,
-   `--effort`, `--session`, `--exec-backend`, `--exec-provider`,
-   `--supersede`, `--no-execution`, evidence or related pull requests runs a
-   new review, and so does a head whose newest pre-merge review is still
-   running or ran no checks. The level never drops below an earlier judgement
-   of the same pull request (`ratchet`, naming that decision).
+   reviewed after, with `--post-merge`. If that exact head's pre-merge
+   reviews settled as executed approvals with no P0 or P1, the post-merge
+   request attaches to the newest (`verdict_exists`, `pre_merge_review`
+   naming that job): no second review runs, and its findings are not filed
+   again. A blocking verdict, a review still running or one that ran no
+   checks, an existing post-merge review of the head, or a request with
+   instructions, `--full`, `--campaign`, `--reviewer`, `--runtime`,
+   `--model`, `--effort`, `--session`, `--exec-backend`, `--exec-provider`,
+   `--supersede`, `--no-execution`, evidence or related pull requests takes
+   the normal post-merge path. The level never drops below an earlier
+   judgement of the same pull request (`ratchet`, naming that decision).
 
 3. Keep working. Gitmoot wakes your role when the verdict is saved: a
    `review_verdict` message arrives in your role's inbox, typed into your

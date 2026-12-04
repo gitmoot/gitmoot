@@ -2,6 +2,8 @@ package cli
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"strings"
 
 	"github.com/gitmoot/gitmoot/internal/db"
@@ -14,39 +16,62 @@ import (
 // The request attaches to that verdict the way a repeated pre-merge request
 // at the head attaches to the existing review: no claim, no job, no runtime.
 // Only a request that adds nothing to the question attaches. Instructions,
-// --full, --supersede, evidence or related trees, a no-execution contract, or
-// any choice of reviewer, runtime, model, effort, session, execution backend
-// or provider asks for a review that verdict did not give, so it dispatches
-// a new one.
+// --full, --supersede, --campaign, evidence or related trees, a no-execution
+// contract, or any choice of reviewer, runtime, model, effort, session,
+// execution backend or provider asks for a review that verdict did not give,
+// so it takes the normal path.
 func postMergeAttachSource(ctx context.Context, store *db.Store, opts reviewRequestOptions, repo, head string, noExecution, extraInputs bool) (db.Job, error) {
 	if !opts.postMerge || noExecution || extraInputs || opts.full || opts.execBackendSet {
 		return db.Job{}, nil
 	}
-	for _, chosen := range []string{opts.supersede, opts.reviewer, opts.runtime, opts.model, opts.effort, opts.session, opts.execBackend, opts.execProvider, opts.message} {
+	for _, chosen := range []string{opts.supersede, opts.reviewer, opts.runtime, opts.model, opts.effort, opts.session, opts.execBackend, opts.execProvider, opts.message, opts.workflowID} {
 		if strings.TrimSpace(chosen) != "" {
 			return db.Job{}, nil
 		}
+	}
+	// A post-merge review already claimed for this question answers it, live
+	// or settled; the normal path attaches to that one.
+	subjectKey, err := db.ReviewRequestSubjectKey(repo, opts.pr, head, db.ReviewRequestPurpose(opts.purpose, true, opts.part))
+	if err != nil {
+		return db.Job{}, err
+	}
+	if _, err := store.GetReviewRequest(ctx, subjectKey); err == nil {
+		return db.Job{}, nil
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return db.Job{}, err
 	}
 	return preMergeVerdictAtHead(ctx, store, repo, opts.pr, head, opts.purpose, opts.part)
 }
 
 // preMergeVerdictAtHead returns the pre-merge review of this purpose and part
 // at exactly head whose saved verdict answers a post-merge request, or a zero
-// job. The newest such job decides: one still queued, running or blocked may
-// replace the verdict, so nothing attaches; one that ended without a verdict
-// (a failed run) is skipped for the verdict before it. The verdict must say
-// its checks ran, since a post-merge review is an executed review.
+// job. It answers only when the head's reviews agree on a clean approval:
+//   - no post-merge review of the question exists, in any state;
+//   - no pre-merge review is queued, running or blocked, since it may replace
+//     the verdict;
+//   - every settled verdict is an executed approval from an executing seat
+//     with no P0 or P1 severity. A blocking verdict owes the post-merge
+//     fix-or-revert action, which only a post-merge review raises, and
+//     agreement means the requester's wake, which resolves the newest
+//     verdict by its own order, reports the same decision as this answer.
+//
+// Runs that ended without a verdict (failed) are skipped. The newest settled
+// verdict is the one named.
 func preMergeVerdictAtHead(ctx context.Context, store *db.Store, repo string, pr int, head, purpose, part string) (db.Job, error) {
 	jobs, err := store.ListReviewJobsForPullRequest(ctx, repo, pr)
 	if err != nil {
 		return db.Job{}, err
 	}
 	want := db.ReviewRequestPurpose(purpose, false, part)
+	var source db.Job
 	for _, job := range jobs {
 		payload, err := workflow.DecodeJobPayload(job)
-		if err != nil || payload.PostMergeReview || !strings.EqualFold(strings.TrimSpace(payload.HeadSHA), head) ||
+		if err != nil || !strings.EqualFold(strings.TrimSpace(payload.HeadSHA), head) ||
 			db.ReviewRequestPurpose(payload.ReviewPurpose, false, payload.ReviewPart) != want {
 			continue
+		}
+		if payload.PostMergeReview {
+			return db.Job{}, nil
 		}
 		switch job.State {
 		case string(workflow.JobQueued), string(workflow.JobRunning), string(workflow.JobBlocked):
@@ -55,12 +80,28 @@ func preMergeVerdictAtHead(ctx context.Context, store *db.Store, repo string, pr
 		if reviewVerdictDecision(job, payload) == "" {
 			continue
 		}
-		if payload.ReviewNoExecution || !workflow.EvidenceWasExecuted(*payload.Result) {
+		if !cleanExecutedApproval(job, payload) {
 			return db.Job{}, nil
 		}
-		return job, nil
+		if source.ID == "" {
+			source = job
+		}
 	}
-	return db.Job{}, nil
+	return source, nil
+}
+
+func cleanExecutedApproval(job db.Job, payload workflow.JobPayload) bool {
+	if payload.ReviewNoExecution || payload.Result == nil || !workflow.EvidenceWasExecuted(*payload.Result) {
+		return false
+	}
+	if reviewVerdictDecision(job, payload) != "approved" {
+		return false
+	}
+	switch strings.ToUpper(strings.TrimSpace(payload.Result.Severity)) {
+	case "P0", "P1":
+		return false
+	}
+	return true
 }
 
 // finishPostMergeAttach answers a post-merge request with source's saved

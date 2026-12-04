@@ -38,10 +38,11 @@ func countReviewJobs(t *testing.T, store *db.Store) int {
 	return len(jobs)
 }
 
-// #2854: a plain post-merge request at a head that holds an executed
-// pre-merge verdict attaches to that verdict. No job, no claim and no runtime
+// #2854: a plain post-merge request at a head whose pre-merge verdict is a
+// clean executed approval attaches to it. No job, no claim and no runtime
 // exist for it, so it cannot reach org, campaign, quota or ledger paths, and
-// the requester's wait is answered at once by the saved verdict.
+// the requester's wait is answered at once by the saved verdict. Once a
+// post-merge review of the question exists, that review answers instead.
 func TestReviewRequestPostMergeAttachesToTheExecutedPreMergeVerdict(t *testing.T) {
 	home, store, head := reviewRouterHome(t)
 	ctx := context.Background()
@@ -50,14 +51,14 @@ func TestReviewRequestPostMergeAttachesToTheExecutedPreMergeVerdict(t *testing.T
 	if failure != "" {
 		t.Fatal(failure)
 	}
-	saveReviewRouterVerdictWith(t, store, preMerge.JobID, "changes_requested", []string{"nil map write"})
+	saveReviewRouterVerdictWith(t, store, preMerge.JobID, "approved", []string{"rename helper"})
 	jobsBefore := countReviewJobs(t, store)
 
 	postMerge, failure := runReviewRequestJSON(t, append(append([]string{}, base...), "--post-merge")...)
 	if failure != "" {
 		t.Fatal(failure)
 	}
-	if postMerge.State != reviewRequestVerdictExists || postMerge.JobID != preMerge.JobID || postMerge.PreMergeReview != preMerge.JobID || postMerge.Verdict != "changes_requested" {
+	if postMerge.State != reviewRequestVerdictExists || postMerge.JobID != preMerge.JobID || postMerge.PreMergeReview != preMerge.JobID || postMerge.Verdict != "approved" {
 		t.Fatalf("post-merge request = %+v, want the saved verdict of %s", postMerge, preMerge.JobID)
 	}
 	if got := countReviewJobs(t, store); got != jobsBefore {
@@ -76,6 +77,15 @@ func TestReviewRequestPostMergeAttachesToTheExecutedPreMergeVerdict(t *testing.T
 	if failure != "" || again.PreMergeReview != preMerge.JobID {
 		t.Fatalf("repeated post-merge request = %+v (%s), want the same attach", again, failure)
 	}
+	explicit, failure := runReviewRequestJSON(t, append(append([]string{}, base...), "--post-merge", "--message", "exercise the migration")...)
+	if failure != "" || explicit.PreMergeReview != "" {
+		t.Fatalf("explicit post-merge request = %+v (%s), want its own review", explicit, failure)
+	}
+	saveReviewRouterVerdictWith(t, store, explicit.JobID, "changes_requested", []string{"migration drops rows"})
+	after, failure := runReviewRequestJSON(t, append(append([]string{}, base...), "--post-merge")...)
+	if failure != "" || after.PreMergeReview != "" || after.JobID != explicit.JobID || after.Verdict != "changes_requested" {
+		t.Fatalf("plain post-merge request after a post-merge verdict = %+v (%s), want that verdict of %s", after, failure, explicit.JobID)
+	}
 }
 
 // #2854 review: any request that asks something the pre-merge verdict did not
@@ -87,6 +97,7 @@ func TestReviewRequestPostMergeWithExplicitChoicesDoesNotAttach(t *testing.T) {
 		{"--effort", "high"},
 		{"--exec-backend", "local"},
 		{"--session", "fresh:post-merge"},
+		{"--campaign", "test/review-followups"},
 	} {
 		t.Run(strings.TrimPrefix(extra[0], "--"), func(t *testing.T) {
 			home, store, head := reviewRouterHome(t)
@@ -108,51 +119,59 @@ func TestReviewRequestPostMergeWithExplicitChoicesDoesNotAttach(t *testing.T) {
 	}
 }
 
-// The newest pre-merge review of the purpose and part at the head decides;
-// only an executed verdict from an executing seat answers a post-merge review.
-func TestPreMergeVerdictAtHeadPicksOnlyAnExecutedVerdict(t *testing.T) {
-	_, store, head := reviewRouterHome(t)
-	ctx := context.Background()
-	seed := func(id, state string, postMerge, noExecution bool, result *workflow.AgentResult) {
-		t.Helper()
-		payload := workflow.JobPayload{Repo: "owner/repo", PullRequest: 12, HeadSHA: head, ReviewPurpose: "code", PostMergeReview: postMerge, ReviewNoExecution: noExecution, Result: result}
-		encoded, err := json.Marshal(payload)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := store.CreateJob(ctx, db.Job{ID: id, Agent: "reviewer", Type: "review", Repo: "owner/repo", PullRequest: 12, State: state, Payload: string(encoded)}); err != nil {
-			t.Fatal(err)
-		}
+// The head's pre-merge reviews must agree on a clean executed approval before
+// a post-merge request attaches; the newest settled one is named.
+func TestPreMergeVerdictAtHeadAttachesOnlyToAgreedCleanApprovals(t *testing.T) {
+	approved := func() *workflow.AgentResult {
+		return &workflow.AgentResult{Decision: "approved", Summary: "ok", TestsRun: []string{"go test ./..."}, Evidence: "executed"}
 	}
-	executed := &workflow.AgentResult{Decision: "approved", Summary: "ok", TestsRun: []string{"go test ./..."}, Evidence: "executed"}
-	pick := func() string {
-		t.Helper()
-		job, err := preMergeVerdictAtHead(ctx, store, "owner/repo", 12, head, "code", "")
-		if err != nil {
-			t.Fatal(err)
-		}
-		return job.ID
+	type seedJob struct {
+		id          string
+		state       workflow.JobState
+		postMerge   bool
+		noExecution bool
+		result      *workflow.AgentResult
 	}
-	seed("a-executed", string(workflow.JobSucceeded), false, false, executed)
-	if got := pick(); got != "a-executed" {
-		t.Fatalf("source = %q, want a-executed", got)
-	}
-	seed("b-post-merge", string(workflow.JobSucceeded), true, false, executed)
-	seed("c-failed", string(workflow.JobFailed), false, false, nil)
-	if got := pick(); got != "a-executed" {
-		t.Fatalf("source = %q, want a-executed past a post-merge job and a failed run", got)
-	}
-	seed("d-no-execution", string(workflow.JobSucceeded), false, true, executed)
-	if got := pick(); got != "" {
-		t.Fatalf("source = %q, want none: the newest verdict comes from a no-execution seat", got)
-	}
-	seed("e-static", string(workflow.JobSucceeded), false, false, &workflow.AgentResult{Decision: "approved", Summary: "ok", Evidence: "static_only"})
-	if got := pick(); got != "" {
-		t.Fatalf("source = %q, want none: the newest verdict ran no checks", got)
-	}
-	seed("f-executed", string(workflow.JobSucceeded), false, false, executed)
-	seed("g-running", string(workflow.JobRunning), false, false, nil)
-	if got := pick(); got != "" {
-		t.Fatalf("source = %q, want none: a running review may replace the verdict", got)
+	blocking := approved()
+	blocking.Decision, blocking.Severity = "changes_requested", "P2"
+	urgent := approved()
+	urgent.Severity = "P1"
+	static := approved()
+	static.Evidence, static.TestsRun = "static_only", nil
+	for _, tc := range []struct {
+		name  string
+		newer seedJob
+		want  string
+	}{
+		{"newer approval is named", seedJob{id: "b", state: workflow.JobSucceeded, result: approved()}, "b"},
+		{"failed run is skipped", seedJob{id: "b", state: workflow.JobFailed}, "a"},
+		{"changes requested", seedJob{id: "b", state: workflow.JobSucceeded, result: blocking}, ""},
+		{"approval with P1 severity", seedJob{id: "b", state: workflow.JobSucceeded, result: urgent}, ""},
+		{"static-only approval", seedJob{id: "b", state: workflow.JobSucceeded, result: static}, ""},
+		{"no-execution seat", seedJob{id: "b", state: workflow.JobSucceeded, noExecution: true, result: approved()}, ""},
+		{"review still running", seedJob{id: "b", state: workflow.JobRunning}, ""},
+		{"post-merge review exists", seedJob{id: "b", state: workflow.JobSucceeded, postMerge: true, result: blocking}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, store, head := reviewRouterHome(t)
+			ctx := context.Background()
+			for _, job := range []seedJob{{id: "a", state: workflow.JobSucceeded, result: approved()}, tc.newer} {
+				payload := workflow.JobPayload{Repo: "owner/repo", PullRequest: 12, HeadSHA: head, ReviewPurpose: "code", PostMergeReview: job.postMerge, ReviewNoExecution: job.noExecution, Result: job.result}
+				encoded, err := json.Marshal(payload)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := store.CreateJob(ctx, db.Job{ID: job.id, Agent: "reviewer", Type: "review", Repo: "owner/repo", PullRequest: 12, State: string(job.state), Payload: string(encoded)}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			source, err := preMergeVerdictAtHead(ctx, store, "owner/repo", 12, head, "code", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if source.ID != tc.want {
+				t.Fatalf("source = %q, want %q", source.ID, tc.want)
+			}
+		})
 	}
 }
