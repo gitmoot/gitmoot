@@ -619,6 +619,15 @@ func (p *replyWakeDrainPass) flushExpiry(ctx context.Context) error {
 		slog.Warn("wake expiry: load org registry; rows stay pending", "rows", len(p.expire), "error", err)
 		return nil
 	}
+	// An empty registry is not evidence that a recipient is unregistered:
+	// LoadOrg reads a missing config.toml as one with no roles, so a file
+	// briefly absent at flush would terminalize every nominated wake, and
+	// restoring the file would not bring them back (#2849). Expiry needs a
+	// registry that names at least one role.
+	if !cfg.Enabled() {
+		slog.Warn("wake expiry: org registry has no roles; rows stay pending", "rows", len(p.expire))
+		return nil
+	}
 	current := make([]db.WakeExpiry, 0, len(p.expire))
 	for _, row := range p.expire {
 		reason := undeliverableInRegistry(cfg, p.expireRecipient[row.ID])
