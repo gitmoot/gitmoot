@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
@@ -16,23 +17,45 @@ import (
 	"github.com/gitmoot/gitmoot/internal/workflow"
 )
 
-// loadReviewConfig reads the global and repository-scoped [review] settings for
-// a `home` that may be either an already-resolved <home>/.gitmoot root or a raw
-// --home. Invalid blocking_severity fields retain unrelated valid settings
-// because the parser replaces them with fail-closed P3. Any other parse or read
-// error rejects the policy and restores P3 with native fanout and risk tiers
-// off, and with the review round cap off: the cap relaxes blocking, so a policy
-// that cannot be read must not enable it (#2799). An absent config file keeps
-// the default cap.
-func loadReviewConfig(home string) config.ReviewConfig {
-	cfg := resolveConfigFile(home)
-	if cfg == "" {
+// loadReviewConfigFile reads the global and repository-scoped [review]
+// settings from configFile, the exact config file of the store being served:
+// storeConfigFile for a raw --home, rootConfigFile for a resolved
+// <home>/.gitmoot root. It never guesses which of the two a home is (#2880):
+// that guess preferred a config.toml directly under a raw --home, a file the
+// store never reads, so one reader of the same repository's policy could
+// disagree with another. Invalid blocking_severity fields retain unrelated
+// valid settings because the parser replaces them with fail-closed P3. Any
+// other parse or read error rejects the policy and restores P3 with native
+// fanout and risk tiers off, and with the review round cap off: the cap relaxes
+// blocking, so a policy that cannot be read must not enable it (#2799). An
+// absent config file keeps the default cap.
+func loadReviewConfigFile(configFile string) config.ReviewConfig {
+	if configFile == "" {
 		return config.ReviewConfig{Global: config.DefaultReviewPolicy()}
 	}
-	return reviewPolicyConfig(config.LoadReviewConfig(config.Paths{ConfigFile: cfg}))
+	return reviewPolicyConfig(config.LoadReviewConfig(config.Paths{ConfigFile: configFile}))
 }
 
-// reviewPolicyConfig applies loadReviewConfig's error rule to one parse of the
+// storeConfigFile is the config file of the store a raw --home opens: the
+// one withStoreAndPaths initializes and opens the database beside.
+func storeConfigFile(home string) string {
+	paths, err := pathsFromFlag(home)
+	if err != nil {
+		return ""
+	}
+	return paths.ConfigFile
+}
+
+// rootConfigFile is the config file of an already-resolved <home>/.gitmoot
+// root (config.Paths.Home). An empty root is the default home's.
+func rootConfigFile(root string) string {
+	if root == "" {
+		return storeConfigFile("")
+	}
+	return filepath.Join(root, config.ConfigName)
+}
+
+// reviewPolicyConfig applies loadReviewConfigFile's error rule to one parse of the
 // config file, so a caller that also needs the parse itself reads the file once.
 func reviewPolicyConfig(policy config.ReviewConfig, err error) config.ReviewConfig {
 	if err != nil && !config.ReviewConfigErrorsOnlyBlockingSeverity(err) {
@@ -45,9 +68,10 @@ func reviewPolicyConfig(policy config.ReviewConfig, err error) config.ReviewConf
 }
 
 // applyReviewPolicy installs the repository-aware native-fanout,
-// blocking-severity and findings-consumption resolvers onto the engine.
-func applyReviewPolicy(engine *workflow.Engine, home string) {
-	cfg := loadReviewConfig(home)
+// blocking-severity and findings-consumption resolvers onto the engine, from
+// the exact configFile (see loadReviewConfigFile).
+func applyReviewPolicy(engine *workflow.Engine, configFile string) {
+	cfg := loadReviewConfigFile(configFile)
 	engine.NativeReviewFanoutEnabled = func(repo string) bool {
 		return cfg.For(repo).NativeFanoutEnabled
 	}

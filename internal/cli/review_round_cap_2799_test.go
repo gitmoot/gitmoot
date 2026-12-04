@@ -16,7 +16,7 @@ import (
 
 func TestUnreadableReviewPolicyTurnsTheRoundCapOff(t *testing.T) {
 	home := t.TempDir()
-	policy := loadReviewConfig(home).For("gitmoot/gitmoot")
+	policy := loadReviewConfigFile(rootConfigFile(home)).For("gitmoot/gitmoot")
 	if policy.RoundCap != config.DefaultReviewRoundCap {
 		t.Fatalf("round cap with no config file = %d, want the default %d", policy.RoundCap, config.DefaultReviewRoundCap)
 	}
@@ -26,7 +26,7 @@ func TestUnreadableReviewPolicyTurnsTheRoundCapOff(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(home, config.ConfigName), []byte("[review\nround_cap = 4\nstop_round = 6\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	policy = loadReviewConfig(home).For("gitmoot/gitmoot")
+	policy = loadReviewConfigFile(rootConfigFile(home)).For("gitmoot/gitmoot")
 	if policy.RoundCap != 0 {
 		t.Fatalf("round cap with an unreadable [review] section = %d, want 0: the cap relaxes blocking", policy.RoundCap)
 	}
