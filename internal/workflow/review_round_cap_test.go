@@ -640,15 +640,6 @@ func requireLedgerRefusal(t *testing.T, err error, uid, why string) {
 	}
 }
 
-// requireVerdictRefusal fails unless err is the gate's blocking-verdict check,
-// reached because the ledger no longer holds the merge.
-func requireVerdictRefusal(t *testing.T, err error, why string) {
-	t.Helper()
-	if err == nil || !strings.Contains(err.Error(), "blocking result") || strings.Contains(err.Error(), "findings ledger") {
-		t.Fatalf("%s: want the blocking-verdict refusal, got %v", why, err)
-	}
-}
-
 // A locatorless prior P1 that the stop round at head H deferred into its filed
 // issue no longer holds the merge at H, and still holds it at any other head.
 // The short "#N-fM" citation discharges the same uid as the full one.
@@ -748,9 +739,8 @@ func TestReviewStopRoundIssueRendersARationaleOnlyFinding(t *testing.T) {
 
 // A stop-round deferral of uid at H discharges it only while that verdict is
 // active at H. A later review at H that still reports uid as a regression
-// blocks: when it supersedes the deferral the ledger holds uid again, and when
-// the two cannot be ordered the deferral discharges uid but the regression's
-// own verdict refuses the merge.
+// blocks: whether it supersedes the deferral or the two cannot be ordered, its
+// open row at H keeps the deferral from discharging uid, so the ledger holds it.
 func TestReviewStopRoundLaterRegressionAtHeadBlocks(t *testing.T) {
 	const head = "8888888888888888888888888888888888888888"
 	setup := func(t *testing.T) (*db.Store, string) {
@@ -780,9 +770,9 @@ func TestReviewStopRoundLaterRegressionAtHeadBlocks(t *testing.T) {
 		requireLedgerRefusal(t, stopRoundGate(t, store, head), uid, "the regression superseded the deferral")
 	})
 	t.Run("not ordered against the deferral", func(t *testing.T) {
-		store, _ := setup(t)
+		store, uid := setup(t)
 		setMergeGateJobTimestamps(t, store, "stop-regression", sameSecond)
-		requireVerdictRefusal(t, stopRoundGate(t, store, head), "both verdicts are active at the head")
+		requireLedgerRefusal(t, stopRoundGate(t, store, head), uid, "both verdicts are active at the head")
 	})
 }
 
@@ -812,7 +802,8 @@ func TestRoundCapFiledIssuesFirstIndexWinsAndBlankIsUnfiled(t *testing.T) {
 // created_at. Review A fails at H; review B then records the uid open at H (its
 // own filing failed, so it blocks); A is retried and its stop round files the
 // issue. Whether that discharges the uid is the gate's own supersession: the
-// merge goes through only when A supersedes B, and otherwise B refuses it.
+// merge goes through only when A supersedes B, and otherwise B's open row keeps
+// the ledger holding the uid.
 func TestReviewStopRoundRetriedJobFilingDischargesOnlyThroughSupersession(t *testing.T) {
 	const head = "abababababababababababababababababababab"
 	setup := func(t *testing.T) (*db.Store, string) {
@@ -877,16 +868,78 @@ func TestReviewStopRoundRetriedJobFilingDischargesOnlyThroughSupersession(t *tes
 		}
 		requireLedgerRefusal(t, stopRoundGate(t, store, "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"), uid, "a deferral at another head")
 	})
-	t.Run("open review not ordered against the retry blocks by its verdict", func(t *testing.T) {
-		store, _ := setup(t)
+	t.Run("open review not ordered against the retry keeps the uid", func(t *testing.T) {
+		store, uid := setup(t)
 		setMergeGateJobTimestamps(t, store, "stop-open", sameSecond)
 		setMergeGateJobTimestamps(t, store, "stop-retried", sameSecond)
-		requireVerdictRefusal(t, stopRoundGate(t, store, head), "the open review is still active")
+		requireLedgerRefusal(t, stopRoundGate(t, store, head), uid, "the open review is still active")
 	})
 	t.Run("open review recorded after the retry keeps the uid", func(t *testing.T) {
 		store, uid := setup(t)
 		setMergeGateJobRecordedTimes(t, store, "stop-retried", "2026-01-02 03:04:00", sameSecond)
 		setMergeGateJobTimestamps(t, store, "stop-open", laterSecond)
 		requireLedgerRefusal(t, stopRoundGate(t, store, head), uid, "the open review superseded the retry")
+	})
+}
+
+// stopRoundGateAt runs the production merge gate for the round-cap PR at head
+// with the given blocking severity.
+func stopRoundGateAt(t *testing.T, store *db.Store, head, blocking string) error {
+	t.Helper()
+	return (PolicyMergeGate{Store: store}).ensureFinalReviewCaptured(context.Background(), MergeRequest{
+		Repo: roundCapRepo, PullRequest: 7, ReviewBlockingSeverity: blocking,
+	}, head)
+}
+
+// stopRoundP2Continuation is stopRoundContinuation at P2, so under
+// blocking_severity=P1 its verdict folds to approval.
+func stopRoundP2Continuation(uid string, regression bool) string {
+	return strings.ReplaceAll(stopRoundContinuation(uid, "", regression), `"severity":"P1"`, `"severity":"P2"`)
+}
+
+// With blocking_severity=P1, review X files a continuation of uid at H while
+// another review Y at H records uid OPEN there. Y's verdict folds to approval
+// under the threshold, so only the ledger can hold the merge: X's filing must
+// not discharge uid while Y is active, and does once Y is superseded.
+func TestReviewStopRoundFilingDoesNotDischargeAnotherActiveReviewsOpenRow(t *testing.T) {
+	const head = "efefefefefefefefefefefefefefefefefefefef"
+	setup := func(t *testing.T, yOutput func(uid string) string, yFiler *roundCapFiler) (*db.Store, string) {
+		t.Helper()
+		store := openEngineStore(t)
+		uid := seedLocatorlessPriorP1(t, store, "1111111111111111111111111111111111111111")
+		seedStopRoundImplementer(t, store)
+		seedReviewedHeads(t, store, "h1", "h2", "h3", "h4", "h5")
+		x := runStopRoundReviewIntoLedger(t, store, "stop-x", head, stopRoundContinuation(uid, "", false), &roundCapFiler{})
+		if _, filed := x.Result.RoundCap.FiledIssues()[0]; !filed {
+			t.Fatalf("X stamp = %+v, want a filed stop-round deferral", x.Result.RoundCap)
+		}
+		y := runStopRoundReviewIntoLedger(t, store, "stop-y", head, yOutput(uid), yFiler)
+		if y.Result.RoundCap != nil {
+			t.Fatalf("Y stamp = %+v, want none: Y holds uid open", y.Result.RoundCap)
+		}
+		return store, uid
+	}
+	for _, tc := range []struct {
+		name    string
+		yOutput func(uid string) string
+		yFiler  *roundCapFiler
+	}{
+		{name: "Y regression at P2", yOutput: func(uid string) string { return stopRoundP2Continuation(uid, true) }, yFiler: &roundCapFiler{}},
+		{name: "Y filing failed", yOutput: func(uid string) string { return stopRoundP2Continuation(uid, false) }, yFiler: &roundCapFiler{err: fmt.Errorf("github 502")}},
+	} {
+		t.Run(tc.name+" while active refuses", func(t *testing.T) {
+			store, uid := setup(t, tc.yOutput, tc.yFiler)
+			setMergeGateJobTimestamps(t, store, "stop-x", sameSecond)
+			setMergeGateJobTimestamps(t, store, "stop-y", sameSecond)
+			requireLedgerRefusal(t, stopRoundGateAt(t, store, head, "P1"), uid, "active Y holds uid open at the head")
+		})
+	}
+	t.Run("superseded Y merges", func(t *testing.T) {
+		store, uid := setup(t, func(uid string) string { return stopRoundP2Continuation(uid, true) }, &roundCapFiler{})
+		setMergeGateJobTimestamps(t, store, "stop-y", sameSecond)
+		setMergeGateJobTimestamps(t, store, "stop-x", laterSecond)
+		if err := stopRoundGateAt(t, store, head, "P1"); err != nil {
+			t.Fatalf("Y is superseded by X, so X's filing must discharge %s at %s: %v", uid, head, err)
+		}
 	})
 }

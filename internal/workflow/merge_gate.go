@@ -1186,11 +1186,17 @@ func (g PolicyMergeGate) ensureFinalReviewCaptured(ctx context.Context, request 
 	// The ledger check still runs before the state and verdict scans, exactly
 	// where it did relative to them; supersession, now computed first, returns
 	// no error, so which refusal is reported is unchanged.
-	stopRoundDischarged := map[string]bool{}
+	activeIDs := map[string]bool{}
+	succeededAtHead := map[string]JobPayload{}
 	for _, review := range activeAtHead {
+		activeIDs[review.job.ID] = true
 		if JobState(review.job.State) == JobSucceeded {
-			stopRoundDischarges(stopRoundDischarged, request.Repo, review.payload)
+			succeededAtHead[review.job.ID] = review.payload
 		}
+	}
+	stopRoundDischarged, err := stopRoundDischargedAtHead(ctx, g.Store, request.Repo, int64(request.PullRequest), headSHA, activeIDs, succeededAtHead)
+	if err != nil {
+		return err
 	}
 	// #1822 findings ledger. A prior P1 or P2 that carries no observation at THIS
 	// head blocks acceptance, so a ledger hit ADDS an obligation rather than

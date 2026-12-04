@@ -439,3 +439,66 @@ func stopRoundDischarges(discharged map[string]bool, repo string, payload JobPay
 		discharged[db.QualifyFindingUID(repo, wire.ContinuesUID)] = true
 	}
 }
+
+// stopRoundDischargedAtHead is the set of ledger uids the active succeeded
+// pre-merge reviews at head discharge through their stop-round filings
+// (stopRoundDischarges), minus every uid another active review at head still
+// records OPEN at head. A filing is one verdict; it cannot answer for a
+// concurrent verdict that reports the same uid open, whether as a regression,
+// at a severity below the blocking threshold, or because that verdict's own
+// filing failed. Without this, the filer's receipt would drop the uid from the
+// ledger check while the other verdict folds to approval, and the merge would
+// pass on a finding an active reviewer holds open.
+//
+// The filer's own open row for the uid does not cancel its own discharge: one
+// verdict's own stamp defers that index, so its filed issue is the disposition
+// that verdict chose for the finding, not a contradiction of it.
+//
+// active holds the job ids of every active review at head; succeeded maps the
+// succeeded ones among them to their payloads.
+func stopRoundDischargedAtHead(ctx context.Context, store *db.Store, repo string, pullRequest int64, head string, active map[string]bool, succeeded map[string]JobPayload) (map[string]bool, error) {
+	discharged := map[string]bool{}
+	byFiler := map[string]map[string]bool{}
+	for id, payload := range succeeded {
+		own := map[string]bool{}
+		stopRoundDischarges(own, repo, payload)
+		if len(own) > 0 {
+			byFiler[id] = own
+		}
+	}
+	if len(byFiler) == 0 || store == nil {
+		return discharged, nil
+	}
+	observations, err := store.ListReviewFindingObservations(ctx, repo, pullRequest)
+	if err != nil {
+		return nil, fmt.Errorf("list findings ledger for %s#%d: %w", repo, pullRequest, err)
+	}
+	// openBy[uid] is the set of active reviews at head that record uid open there.
+	openBy := map[string]map[string]bool{}
+	for _, obs := range observations {
+		if obs.State != db.FindingOpen || !active[obs.ObserverJob] ||
+			!strings.EqualFold(strings.TrimSpace(obs.HeadSHA), strings.TrimSpace(head)) {
+			continue
+		}
+		uid := db.QualifyFindingUID(repo, obs.FindingUID)
+		if openBy[uid] == nil {
+			openBy[uid] = map[string]bool{}
+		}
+		openBy[uid][obs.ObserverJob] = true
+	}
+	for filer, uids := range byFiler {
+		for uid := range uids {
+			heldByOther := false
+			for observer := range openBy[uid] {
+				if observer != filer {
+					heldByOther = true
+					break
+				}
+			}
+			if !heldByOther {
+				discharged[uid] = true
+			}
+		}
+	}
+	return discharged, nil
+}
