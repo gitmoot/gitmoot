@@ -1693,13 +1693,38 @@ func TestReviewStatusShowsTheEffectiveVerdict(t *testing.T) {
 		t.Fatal(failure)
 	}
 	saveReviewRouterVerdictWith(t, store, request.JobID, "changes_requested", []string{"rename helper"})
+	// #2877 review: a config.toml directly under --home is not the config of
+	// the store status reads, so its threshold must not decide the fold.
+	if err := os.WriteFile(filepath.Join(home, config.ConfigName), []byte("[review]\nblocking_severity = \"P3\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// A round-capped verdict is explained by the cap's remaining severity,
+	// not by its raw one.
+	for _, capped := range []struct{ id, remaining string }{{"capped-p2", "P2"}, {"capped-none", ""}} {
+		payload, err := json.Marshal(workflow.JobPayload{Repo: "owner/repo", PullRequest: 12, HeadSHA: head, ReviewPurpose: "code", Result: &workflow.AgentResult{
+			Decision: "changes_requested", Severity: "P1", Summary: "capped", Evidence: "executed", TestsRun: []string{"go test ./..."},
+			RoundCap: &workflow.ReviewRoundCap{Round: 5, Cap: 4, Severity: capped.remaining},
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.CreateJob(context.Background(), db.Job{ID: capped.id, Agent: "reviewer", Type: "review", Repo: "owner/repo", PullRequest: 12, State: string(workflow.JobSucceeded), Payload: string(payload)}); err != nil {
+			t.Fatal(err)
+		}
+	}
 
 	var stdout, stderr bytes.Buffer
 	if code := runReview([]string{"status", "--repo", "owner/repo", "--pr", "12", "--home", home}, &stdout, &stderr); code != 0 {
 		t.Fatalf("review status exit=%d stderr=%q", code, stderr.String())
 	}
-	if want := "verdict=changes_requested (effective: approved with notes, P2 below blocking P1)"; !strings.Contains(stdout.String(), want) {
-		t.Fatalf("review status:\n%s\nwant %q", stdout.String(), want)
+	for _, want := range []string{
+		"verdict=changes_requested (effective: approved with notes, P2 below blocking P1)",
+		"verdict=changes_requested (effective: approved with notes, the review round cap left P2 below blocking P1)",
+		"verdict=changes_requested (effective: approved with notes, the review round cap deferred every blocking finding)",
+	} {
+		if !strings.Contains(stdout.String(), want) {
+			t.Fatalf("review status:\n%s\nwant %q", stdout.String(), want)
+		}
 	}
 }
 

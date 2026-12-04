@@ -2290,9 +2290,18 @@ func TestRunOrgRecycleSessionProvenanceAndLivePrecedence(t *testing.T) {
 	})
 
 	// #2811: a duplicate whose pane Herdr failed to restore still makes the
-	// name ambiguous to the binding resolver, so recycle must agree.
-	for _, unrestored := range []bool{false, true} {
-		t.Run(fmt.Sprintf("duplicate agent names do not discard competing role's recorded pane claim (unrestored=%v)", unrestored), func(t *testing.T) {
+	// name ambiguous to the binding resolver, so recycle must agree; and a
+	// unique registration in such a pane is not a usable binding, so it does
+	// not supersede the competing role's recorded claim either (#2877 review).
+	for _, tc := range []struct {
+		name   string
+		agents []org.LiveAgent
+	}{
+		{"duplicate restored", []org.LiveAgent{{Name: "other", PaneID: "w1:p2"}, {Name: "other", PaneID: "w1:p3"}}},
+		{"duplicate one unrestored", []org.LiveAgent{{Name: "other", PaneID: "w1:p2"}, {Name: "other", PaneID: "w1:p3", Unrestored: true}}},
+		{"unique unrestored", []org.LiveAgent{{Name: "other", PaneID: "w1:p3", Unrestored: true}}},
+	} {
+		t.Run("agent names do not discard competing role's recorded pane claim: "+tc.name, func(t *testing.T) {
 			home, paths := setupOrgRecycleHome(t, "agent:owner")
 			file, err := os.OpenFile(paths.ConfigFile, os.O_APPEND|os.O_WRONLY, 0o600)
 			if err != nil {
@@ -2315,7 +2324,7 @@ func TestRunOrgRecycleSessionProvenanceAndLivePrecedence(t *testing.T) {
 					States:       map[string]org.RoleLiveState{"owner": {State: org.StateUnknown}, "other": {State: org.StateUnknown}},
 					PaneBindings: map[string]org.PaneBinding{"owner": {Detail: `no Herdr pane bound as "agent:owner"`}},
 					Panes:        []org.LivePane{{PaneID: "w1:p1", Label: "work"}, {PaneID: "w1:p2", Label: "a"}, {PaneID: "w1:p3", Label: "b"}},
-					Agents:       []org.LiveAgent{{Name: "other", PaneID: "w1:p2"}, {Name: "other", PaneID: "w1:p3", Unrestored: unrestored}},
+					Agents:       tc.agents,
 				},
 				recycle: func(context.Context, org.RecycleRequest) error {
 					calls++
