@@ -17,6 +17,7 @@ import (
 	"github.com/gitmoot/gitmoot/internal/db"
 	"github.com/gitmoot/gitmoot/internal/doctor"
 	"github.com/gitmoot/gitmoot/internal/runtime"
+	"github.com/gitmoot/gitmoot/internal/sandbox"
 )
 
 type command struct {
@@ -64,8 +65,11 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	}
 
 	name := args[0]
-	if name == "sandbox-exec" {
+	switch name {
+	case "sandbox-exec":
 		return runSandboxExec(args[1:], stdout, stderr)
+	case sandbox.NoNetworkExecCommand:
+		return sandbox.RunNoNetworkExec(args[1:], stderr)
 	}
 	for _, cmd := range rootCommands {
 		if cmd.name == name {

@@ -12,6 +12,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/gitmoot/gitmoot/internal/sandbox"
 )
 
 // MergedTreeSource is a review upload of exactly two parentless commits built
@@ -277,10 +279,18 @@ func filterUploadTree(ctx context.Context, repo, indexFile, tree string, exclude
 // its stderr pipe open through a surviving descendant.
 const mergedTreeGateWaitDelay = 5 * time.Second
 
+// runningExecutable re-executes the running image itself on Linux.
+const runningExecutable = "/proc/self/exe"
+
 // runUploadGate runs the repository's gate on one exported commit. A missing
 // command, a non-zero exit or a timeout refuses the upload. The gate runs in
 // its own process group with a minimal environment: nothing of the daemon's
-// environment reaches it, and a timeout kills the whole group.
+// environment reaches it, and a timeout kills the whole group. It runs
+// without network access (#2866): this binary re-executes itself as
+// sandbox.NoNetworkExecCommand, which installs the no-network seccomp filter
+// and execs the gate, so the gate and everything it starts cannot open a
+// socket. Where the filter cannot be installed the wrapper exits non-zero
+// without running the gate, which refuses the upload.
 func runUploadGate(ctx context.Context, command string, timeout time.Duration, gitDir, commit string) error {
 	if command == "" {
 		return nil
@@ -293,7 +303,12 @@ func runUploadGate(ctx context.Context, command string, timeout time.Duration, g
 	}
 	gateCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	cmd := exec.CommandContext(gateCtx, command, commit)
+	// The running image, not its install path: an update renames the
+	// installed binary away and deletes it while the daemon keeps running
+	// (#2879 review), and the forked child's /proc/self/exe still names the
+	// image it was forked from. Where /proc does not exist the exec fails and
+	// the upload is refused.
+	cmd := exec.CommandContext(gateCtx, runningExecutable, sandbox.NoNetworkExecCommand, "--", command, commit)
 	cmd.Env = []string{"PATH=/usr/local/bin:/usr/bin:/bin", "LANG=C.UTF-8", "GIT_DIR=" + gitDir,
 		"GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null"}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}

@@ -31,3 +31,7 @@ func NoExecutionSupported() error {
 func SuperviseNoExecution(_ string, _ []string) (int, error) {
 	return 1, errors.New("no-execution sandbox is supported only on Linux")
 }
+
+func ExecNoNetwork(_ []string) error {
+	return errors.New("no-network sandbox is supported only on linux/amd64")
+}

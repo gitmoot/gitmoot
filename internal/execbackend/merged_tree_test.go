@@ -138,6 +138,7 @@ func TestBuildMergedTreeRefusesAConflict(t *testing.T) {
 }
 
 func TestBuildMergedTreeRunsTheGateBeforeExporting(t *testing.T) {
+	requireNoNetworkSandbox(t)
 	f := newMergedTreeFixture(t)
 	dir := t.TempDir()
 	record := filepath.Join(dir, "gate.log")
@@ -175,6 +176,7 @@ func TestBuildMergedTreeRunsTheGateBeforeExporting(t *testing.T) {
 // request that scrubs a line on its own branch passes on the merged tree, while
 // the base it is compared with still holds the line.
 func TestBuildMergedTreeGatesTheExportedBaseToo(t *testing.T) {
+	requireNoNetworkSandbox(t)
 	f := newMergedTreeFixture(t)
 	work := filepath.Join(t.TempDir(), "fix")
 	mergedTreeTestGit(t, filepath.Dir(work), "clone", "-q", "--no-local", f.cache, work)
@@ -238,6 +240,7 @@ func TestBuildMergedTreeShowsAMergedPullRequestAgainstItsMergeBase(t *testing.T)
 // upload fails closed shortly after the gate exits, not when the descendant
 // does, and the descendant does not outlive the gate.
 func TestBuildMergedTreeGateCannotHoldTheUploadOpen(t *testing.T) {
+	requireNoNetworkSandbox(t)
 	f := newMergedTreeFixture(t)
 	dir := t.TempDir()
 	pidFile := filepath.Join(dir, "child.pid")
@@ -376,6 +379,7 @@ func TestFilterUploadTreeKeepsExactlyTheUnexcludedEntries(t *testing.T) {
 // that writes far more still drains to exit, and the refusal names its first
 // line.
 func TestUploadGateStderrIsBounded(t *testing.T) {
+	requireNoNetworkSandbox(t)
 	gate := filepath.Join(t.TempDir(), "gate.sh")
 	script := "#!/bin/sh\necho 'first line of the refusal' >&2\nhead -c 8388608 /dev/zero | tr '\\0' x >&2\nexit 4\n"
 	if err := os.WriteFile(gate, []byte(script), 0o755); err != nil {

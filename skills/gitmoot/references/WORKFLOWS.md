@@ -53,8 +53,12 @@ into `~/.gitmoot/review-sources/<owner>/<repo>.git`, merges them, and refuses
 the review when they conflict. An already merged pull request is shown as its
 own head against its merge base instead. The excluded paths are removed from
 both trees, then the gate command runs once per uploaded commit, with
-`GIT_DIR` set to that cache and the commit as `$1`. If either run exits
-non-zero or times out, the review is refused and nothing is uploaded. The
+`GIT_DIR` set to that cache and the commit as `$1`. The gate runs without
+network access: a seccomp filter makes `socket`, `io_uring_setup` and
+`pidfd_getfd` fail for it and everything it starts (Linux amd64 only; on any
+other platform the gate cannot start, so the review is refused). If either
+run exits non-zero, times out or cannot start, the review is refused and
+nothing is uploaded. The
 sandbox receives two commits with no parents: `HEAD` is the merge, and
 `@{upstream}` is the target-branch tip, so `git diff @{upstream} HEAD` is the
 pull request's change. The reviewer's brief explains that `HEAD` is not the

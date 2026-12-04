@@ -62,14 +62,22 @@ type seccompArch struct {
 	setsid   uint32
 	setpgid  uint32
 	x32Bit   uint32 // amd64 only: numbers with this bit set are the x32 ABI
+	// The no-network filter (#2866): socket creates every network endpoint,
+	// io_uring_setup opens a ring whose operations can create and connect
+	// sockets without the socket syscall, and pidfd_getfd copies an open
+	// socket out of another process.
+	socket       uint32
+	ioUringSetup uint32
+	pidfdGetfd   uint32
 }
 
-// seccompArches lists the architectures the no-execution sandbox has been
+// seccompArches lists the architectures the seccomp sandboxes have been
 // proven on (#2364: amd64, kernel 6.8). Any other architecture fails closed
 // until it is proven on real hardware; portability is not inferred.
 var seccompArches = map[string]seccompArch{
 	// Literal amd64 numbers: unix.SYS_* resolve to the BUILD architecture.
-	"amd64": {audit: 0xc000003e, execve: 59, execveat: 322, setsid: 112, setpgid: 109, x32Bit: 0x40000000},
+	"amd64": {audit: 0xc000003e, execve: 59, execveat: 322, setsid: 112, setpgid: 109, x32Bit: 0x40000000,
+		socket: 41, ioUringSetup: 425, pidfdGetfd: 438},
 }
 
 // seccompNotif and seccompNotifResp mirror struct seccomp_notif and
