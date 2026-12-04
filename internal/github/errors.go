@@ -38,6 +38,38 @@ func AsTransient(err error) bool {
 	return errors.As(err, &t)
 }
 
+// SecondaryRateLimitError marks a failed request during which GitHub refused a
+// secondary (abuse-detection) limit, so the limiter's process-wide backoff is
+// active. Err is the final attempt's failure, which may be a different error
+// (a 502 after the refusal); its text and TransientError marker survive.
+type SecondaryRateLimitError struct{ Err error }
+
+func (e *SecondaryRateLimitError) Error() string { return e.Err.Error() }
+
+func (e *SecondaryRateLimitError) Unwrap() error { return e.Err }
+
+// IsRateLimit reports whether err is GitHub refusing a request for a rate limit:
+// a *RateLimitError or *SecondaryRateLimitError anywhere in its chain, or a gh
+// failure carrying a signature the client itself classifies as one: the primary
+// limit its retry keys on, or the secondary (abuse-detection) limit that
+// engages the limiter's process-wide backoff. A secondary refusal is never a
+// *RateLimitError (it has no window to probe).
+func IsRateLimit(err error) bool {
+	if err == nil {
+		return false
+	}
+	var limited *RateLimitError
+	if errors.As(err, &limited) {
+		return true
+	}
+	var secondary *SecondaryRateLimitError
+	if errors.As(err, &secondary) {
+		return true
+	}
+	text := err.Error()
+	return isRateLimitText(text) || isSecondaryRateLimitText(text)
+}
+
 // IsIssuesDisabled reports whether err is GitHub refusing an issue request
 // because the repository has Issues turned off: gh prints "Issues has been
 // disabled in this repository. (HTTP 410)". The message and its status must

@@ -420,7 +420,11 @@ func DefaultLimiter() *RateLimiter {
 // narrower than isRateLimit: only the secondary/abuse phrasing (which arrives as a
 // 403, occasionally a 429) engages the process-wide pause.
 func isSecondaryRateLimit(result subprocess.Result) bool {
-	text := strings.ToLower(result.Stdout + "\n" + result.Stderr)
+	return isSecondaryRateLimitText(result.Stdout + "\n" + result.Stderr)
+}
+
+func isSecondaryRateLimitText(text string) bool {
+	text = strings.ToLower(text)
 	return strings.Contains(text, "secondary rate limit") ||
 		strings.Contains(text, "abuse detection") ||
 		strings.Contains(text, "abuse-detection") ||

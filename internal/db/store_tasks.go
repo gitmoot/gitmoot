@@ -1344,11 +1344,26 @@ func (s *Store) UpsertPullRequestCommentPollCursor(ctx context.Context, repoFull
 	return s.upsertCommentPollCursor(ctx, pullRequestCommentPollTable, repoFullName, lastSeen)
 }
 
+// GetRecoveryCommentPollCursor returns the recovery-only PR command poller's
+// cursor for a repo (#2819), with the same missing/malformed-row semantics as
+// the issue and PR cursors. Kept separate so recovery polls never advance
+// PollOnce's cursor past non-recovery commands.
+func (s *Store) GetRecoveryCommentPollCursor(ctx context.Context, repoFullName string) (time.Time, bool, error) {
+	return s.getCommentPollCursor(ctx, recoveryCommentPollTable, repoFullName)
+}
+
+// UpsertRecoveryCommentPollCursor persists the recovery-only PR command
+// poller's cursor for a repo (#2819).
+func (s *Store) UpsertRecoveryCommentPollCursor(ctx context.Context, repoFullName string, lastSeen time.Time) error {
+	return s.upsertCommentPollCursor(ctx, recoveryCommentPollTable, repoFullName, lastSeen)
+}
+
 // The comment-poll cursor tables share one shape and one persistence rule; the
 // helpers below take one of these fixed names, never caller input.
 const (
 	issueCommentPollTable       = "issue_comment_poll_state"
 	pullRequestCommentPollTable = "pr_comment_poll_state"
+	recoveryCommentPollTable    = "pr_recovery_comment_poll_state"
 )
 
 func (s *Store) getCommentPollCursor(ctx context.Context, table, repoFullName string) (time.Time, bool, error) {
@@ -1431,5 +1446,45 @@ ON CONFLICT(repo_full_name, pr_number) DO UPDATE SET long = excluded.long`, repo
 // ForgetCommentThread drops a PR's record, so a reopened PR is read in full.
 func (s *Store) ForgetCommentThread(ctx context.Context, repoFullName string, prNumber int64) error {
 	_, err := s.db.ExecContext(ctx, `DELETE FROM pr_comment_threads WHERE repo_full_name = ? AND pr_number = ?`, strings.TrimSpace(repoFullName), prNumber)
+	return err
+}
+
+// ListRecoveryCommentThreads returns the PRs of a repo whose whole comment thread
+// the recovery-only PR poller has read and handled while open (#2819). It is
+// apart from pr_comment_threads because that poller handles only recovery
+// commands: its read must not tell PollOnce a thread was handled.
+func (s *Store) ListRecoveryCommentThreads(ctx context.Context, repoFullName string) (map[int64]bool, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT pr_number FROM pr_recovery_comment_threads WHERE repo_full_name = ?`, strings.TrimSpace(repoFullName))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	threads := map[int64]bool{}
+	for rows.Next() {
+		var number int64
+		if err := rows.Scan(&number); err != nil {
+			return nil, err
+		}
+		threads[number] = true
+	}
+	return threads, rows.Err()
+}
+
+// SetRecoveryCommentThread records a PR's comment thread as read by the
+// recovery-only poller.
+func (s *Store) SetRecoveryCommentThread(ctx context.Context, repoFullName string, prNumber int64) error {
+	repoFullName = strings.TrimSpace(repoFullName)
+	if repoFullName == "" {
+		return errors.New("repo full name is required")
+	}
+	_, err := s.db.ExecContext(ctx, `INSERT INTO pr_recovery_comment_threads(repo_full_name, pr_number) VALUES (?, ?)
+ON CONFLICT(repo_full_name, pr_number) DO NOTHING`, repoFullName, prNumber)
+	return err
+}
+
+// ForgetRecoveryCommentThread drops a PR's recovery record, so the recovery-only
+// poller reads a reopened PR in full.
+func (s *Store) ForgetRecoveryCommentThread(ctx context.Context, repoFullName string, prNumber int64) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM pr_recovery_comment_threads WHERE repo_full_name = ? AND pr_number = ?`, strings.TrimSpace(repoFullName), prNumber)
 	return err
 }
