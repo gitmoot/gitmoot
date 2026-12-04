@@ -333,7 +333,7 @@ func TestAgyNotifyConvPinMustPassTopLevelVerification(t *testing.T) {
 			ConversationID: "conv-old",
 			UpdatedAt:      baseTime.Format(time.RFC3339Nano),
 		})
-		wrote, err := agyaddon.RecordHookConversation(context.Background(), agyaddon.HookConversationOptions{
+		res, err := agyaddon.HandleHookConversation(context.Background(), agyaddon.HookConversationOptions{
 			RegistryDir:    dir,
 			PID:            testPID,
 			StartTimeTicks: 888,
@@ -345,8 +345,8 @@ func TestAgyNotifyConvPinMustPassTopLevelVerification(t *testing.T) {
 			},
 			Now: func() time.Time { return baseTime.Add(time.Minute) },
 		})
-		if err != nil || !wrote {
-			t.Fatalf("RecordHookConversation = (%v, %v)", wrote, err)
+		if err != nil || res.Status != agyaddon.RegistrationValid || !res.Pinned {
+			t.Fatalf("HandleHookConversation = (%+v, %v)", res, err)
 		}
 
 		var gotSendConv string
@@ -579,10 +579,12 @@ func TestAgyRegistrationDoesNotSupersedeNewerHook(t *testing.T) {
 				agyaddon.EnvConversationID: "initial-conv",
 			}[k]
 		},
-		FindAncestor:   func() (int, uint64, error) { return testPID, 888, nil },
-		VerifyPort:     func(int, string) (string, error) { return lsAddr, nil },
-		VerifyMetadata: func(context.Context, string, string, string) (string, int, error) { return agyaddon.InteractiveMode, 0, nil },
-		Now:            func() time.Time { return baseTime },
+		FindAncestor: func() (int, uint64, error) { return testPID, 888, nil },
+		VerifyPort:   func(int, string) (string, error) { return lsAddr, nil },
+		VerifyMetadata: func(context.Context, string, string, string) (string, int, error) {
+			return agyaddon.InteractiveMode, 0, nil
+		},
+		Now: func() time.Time { return baseTime },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -603,18 +605,20 @@ func TestAgyRegistrationDoesNotSupersedeNewerHook(t *testing.T) {
 		VerifyPort:   func(int, string) (string, error) { return lsAddr, nil },
 		VerifyMetadata: func(ctx context.Context, _, _, _ string) (string, int, error) {
 			// While older-command is in verification, newer-pane hook commits at t+2m.
-			wrote, hookErr := agyaddon.RecordHookConversation(ctx, agyaddon.HookConversationOptions{
+			res, hookErr := agyaddon.HandleHookConversation(ctx, agyaddon.HookConversationOptions{
 				RegistryDir:    dir,
 				PID:            testPID,
 				StartTimeTicks: 888,
 				ConversationID: "newer-pane",
 				Event:          "SessionStart",
 				VerifyPort:     func(int, string) (string, error) { return lsAddr, nil },
-				VerifyMetadata: func(context.Context, string, string, string) (string, int, error) { return agyaddon.InteractiveMode, 0, nil },
-				Now:            func() time.Time { return baseTime.Add(2 * time.Minute) },
+				VerifyMetadata: func(context.Context, string, string, string) (string, int, error) {
+					return agyaddon.InteractiveMode, 0, nil
+				},
+				Now: func() time.Time { return baseTime.Add(2 * time.Minute) },
 			})
-			if hookErr != nil || !wrote {
-				t.Errorf("concurrent newer hook failed: wrote=%v err=%v", wrote, hookErr)
+			if hookErr != nil || res.Status != agyaddon.RegistrationValid || !res.Pinned {
+				t.Errorf("concurrent newer hook failed: res=%+v err=%v", res, hookErr)
 			}
 			return agyaddon.InteractiveMode, 0, nil
 		},
@@ -629,8 +633,10 @@ func TestAgyRegistrationDoesNotSupersedeNewerHook(t *testing.T) {
 	deps := agyNotifyDeps{
 		processStartTime: func(int) (uint64, error) { return 888, nil },
 		verifyPortOwner:  func(int, string) (string, error) { return lsAddr, nil },
-		verifyMetadata:   func(context.Context, string, string, string) (string, int, error) { return agyaddon.InteractiveMode, 0, nil },
-		httpClient:       srv.Client(),
+		verifyMetadata: func(context.Context, string, string, string) (string, int, error) {
+			return agyaddon.InteractiveMode, 0, nil
+		},
+		httpClient: srv.Client(),
 		sendMessage: func(_ context.Context, _, _, conv, _, _ string) agySendResult {
 			deliveredConv = conv
 			return agySendResult{stdout: []byte(`{"response":{"sendMessage":{"recipientId":"` + conv + `"}}}`)}

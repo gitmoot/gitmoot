@@ -2,17 +2,24 @@ package agyaddon
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io/fs"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/gitmoot/gitmoot/internal/shellquote"
 )
 
 func TestInstallAndInspectPlugin(t *testing.T) {
@@ -199,12 +206,12 @@ func TestRegisterFromEnvValidationAndFastPath(t *testing.T) {
 	}
 }
 
-func TestRecordHookConversationRejectsUnregisteredAndSubagents(t *testing.T) {
+func TestHandleHookConversationRejectsUnregisteredAndSubagents(t *testing.T) {
 	registryDir := filepath.Join(t.TempDir(), "run", "agy")
 	now := func() time.Time { return time.Date(2026, 11, 27, 8, 5, 0, 0, time.UTC) }
 
 	// Unregistered PID is ignored cleanly.
-	wrote, err := RecordHookConversation(context.Background(), HookConversationOptions{
+	res, err := HandleHookConversation(context.Background(), HookConversationOptions{
 		RegistryDir:    registryDir,
 		PID:            4242,
 		StartTimeTicks: 999001,
@@ -214,8 +221,8 @@ func TestRecordHookConversationRejectsUnregisteredAndSubagents(t *testing.T) {
 		VerifyMetadata: func(context.Context, string, string, string) (string, int, error) { return InteractiveMode, 0, nil },
 		Now:            now,
 	})
-	if err != nil || wrote {
-		t.Fatalf("unregistered hook = (%v, %v), want (false, nil)", wrote, err)
+	if err != nil || res.Status != RegistrationMissing || res.Pinned {
+		t.Fatalf("unregistered hook = (%+v, %v), want (missing, false, nil)", res, err)
 	}
 
 	// Register PID 4242 at baseTime.
@@ -239,7 +246,7 @@ func TestRecordHookConversationRejectsUnregisteredAndSubagents(t *testing.T) {
 	}
 
 	// Subagent hook under the same PID (nestingDepth == 1) must NOT write a pin.
-	wrote, err = RecordHookConversation(context.Background(), HookConversationOptions{
+	res, err = HandleHookConversation(context.Background(), HookConversationOptions{
 		RegistryDir:    registryDir,
 		PID:            4242,
 		StartTimeTicks: 999001,
@@ -249,15 +256,15 @@ func TestRecordHookConversationRejectsUnregisteredAndSubagents(t *testing.T) {
 		VerifyMetadata: func(context.Context, string, string, string) (string, int, error) { return InteractiveMode, 1, nil },
 		Now:            now,
 	})
-	if err != nil || wrote {
-		t.Fatalf("subagent hook = (%v, %v), want (false, nil)", wrote, err)
+	if err != nil || res.Status != RegistrationValid || res.Pinned {
+		t.Fatalf("subagent hook = (%+v, %v), want (valid, false, nil)", res, err)
 	}
 	if _, err := os.Stat(ConvPinPath(registryDir, 4242)); !os.IsNotExist(err) {
 		t.Fatalf("subagent hook created conv pin: %v", err)
 	}
 
 	// Mismatched startTime is ignored.
-	wrote, err = RecordHookConversation(context.Background(), HookConversationOptions{
+	res, err = HandleHookConversation(context.Background(), HookConversationOptions{
 		RegistryDir:    registryDir,
 		PID:            4242,
 		StartTimeTicks: 111111,
@@ -267,12 +274,12 @@ func TestRecordHookConversationRejectsUnregisteredAndSubagents(t *testing.T) {
 		VerifyMetadata: func(context.Context, string, string, string) (string, int, error) { return InteractiveMode, 0, nil },
 		Now:            now,
 	})
-	if err != nil || wrote {
-		t.Fatalf("mismatched startTime = (%v, %v), want (false, nil)", wrote, err)
+	if err != nil || res.Status != RegistrationMissing || res.Pinned {
+		t.Fatalf("mismatched startTime = (%+v, %v), want (missing, false, nil)", res, err)
 	}
 
 	// Interactive top-level conversation (nestingDepth == 0) writes 0600 <pid>.conv.json.
-	wrote, err = RecordHookConversation(context.Background(), HookConversationOptions{
+	res, err = HandleHookConversation(context.Background(), HookConversationOptions{
 		RegistryDir:    registryDir,
 		PID:            4242,
 		StartTimeTicks: 999001,
@@ -282,8 +289,8 @@ func TestRecordHookConversationRejectsUnregisteredAndSubagents(t *testing.T) {
 		VerifyMetadata: func(context.Context, string, string, string) (string, int, error) { return InteractiveMode, 0, nil },
 		Now:            now,
 	})
-	if err != nil || !wrote {
-		t.Fatalf("matching top-level hook = (%v, %v), want (true, nil)", wrote, err)
+	if err != nil || res.Status != RegistrationValid || !res.Pinned {
+		t.Fatalf("matching top-level hook = (%+v, %v), want (valid, true, nil)", res, err)
 	}
 	pin, info, err := ReadConvPin(ConvPinPath(registryDir, 4242))
 	if err != nil {
@@ -294,7 +301,7 @@ func TestRecordHookConversationRejectsUnregisteredAndSubagents(t *testing.T) {
 	}
 
 	// An older hook event finishing after a newer one must NOT overwrite the newer pin.
-	wrote, err = RecordHookConversation(context.Background(), HookConversationOptions{
+	res, err = HandleHookConversation(context.Background(), HookConversationOptions{
 		RegistryDir:    registryDir,
 		PID:            4242,
 		StartTimeTicks: 999001,
@@ -304,8 +311,8 @@ func TestRecordHookConversationRejectsUnregisteredAndSubagents(t *testing.T) {
 		VerifyMetadata: func(context.Context, string, string, string) (string, int, error) { return InteractiveMode, 0, nil },
 		Now:            func() time.Time { return baseTime.Add(2 * time.Minute) }, // older than 8:05 conv-2
 	})
-	if err != nil || wrote {
-		t.Fatalf("stale out-of-order hook = (%v, %v), want (false, nil)", wrote, err)
+	if err != nil || res.Status != RegistrationValid || res.Pinned {
+		t.Fatalf("stale out-of-order hook = (%+v, %v), want (valid, false, nil)", res, err)
 	}
 	pin, _, err = ReadConvPin(ConvPinPath(registryDir, 4242))
 	if err != nil || pin.ConversationID != "conv-2" {
@@ -390,5 +397,325 @@ func TestVerifyPIDOwnsLoopbackPortConcreteAddressBinding(t *testing.T) {
 	// Non-loopback address is rejected before touching procfs.
 	if _, err := VerifyPIDOwnsLoopbackPort(os.Getpid(), "10.0.0.1:443"); err == nil {
 		t.Fatal("expected non-loopback address to be rejected")
+	}
+}
+
+// An installed plugin written by v1 (5s hook timeout and v1 layout version) is
+// reported outdated, so `gitmoot plugin doctor agy` tells the operator to
+// reinstall the longer budget (#2816).
+func TestInspectFlagsHooksWithTheOldTimeoutOutdated(t *testing.T) {
+	dir := t.TempDir()
+	registryDir := filepath.Join(dir, "run", "agy")
+	gitmootBin := "/usr/local/bin/gitmoot"
+	pluginDir := filepath.Join(dir, "plugins", PluginName)
+	if err := os.MkdirAll(pluginDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reconstruct the exact v1 plugin fixture (timeout=5, v1 version hash),
+	// independent of the current Version and hookTimeoutSeconds values.
+	v1Sum := sha256.Sum256([]byte("gitmoot-agy-plugin-v1:SessionStart+PreInvocation:agy-hook"))
+	v1Version := hex.EncodeToString(v1Sum[:6])
+
+	v1Manifest := "{\n  \"name\": \"gitmoot\"\n}\n"
+	hookCmd := fmt.Sprintf("%s plugin agy-hook --registry-dir %s",
+		shellquote.Posix(gitmootBin), shellquote.Posix(registryDir))
+	v1Handler := []map[string]any{
+		{
+			"type":    "command",
+			"command": hookCmd,
+			"timeout": 5,
+		},
+	}
+	v1Hooks, err := json.MarshalIndent(map[string]any{
+		"gitmoot-inbox": map[string]any{
+			"SessionStart":  v1Handler,
+			"PreInvocation": v1Handler,
+		},
+	}, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	v1Hooks = append(v1Hooks, '\n')
+	v1Meta, err := json.MarshalIndent(pluginMeta{
+		Version:     v1Version,
+		RegistryDir: registryDir,
+		GitmootBin:  gitmootBin,
+	}, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	v1Meta = append(v1Meta, '\n')
+
+	if err := os.WriteFile(filepath.Join(pluginDir, pluginManifestFile), []byte(v1Manifest), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pluginDir, hooksFile), v1Hooks, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pluginDir, metaFile), v1Meta, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	insp, err := Inspect(pluginDir, registryDir, gitmootBin)
+	if err != nil {
+		t.Fatalf("Inspect: %v", err)
+	}
+	if insp.Status != StatusOutdated {
+		t.Fatalf("Inspect status for v1 fixture = %q, want %q", insp.Status, StatusOutdated)
+	}
+	if insp.Version != v1Version || insp.ExpectedVersion != Version || insp.Version == insp.ExpectedVersion {
+		t.Fatalf("Inspect versions = (have=%q, want=%q), expected distinct v1=%q vs current=%q",
+			insp.Version, insp.ExpectedVersion, v1Version, Version)
+	}
+}
+
+func TestDefaultVerifyMetadataInnerTimeoutSubprocess(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell fake agy script")
+	}
+	if metadataProbeTimeout < 15*time.Second {
+		t.Fatalf("default metadataProbeTimeout = %v, want >= 15s", metadataProbeTimeout)
+	}
+	if !(MetadataProbeTimeout < RegistrationTimeout && RegistrationTimeout < time.Duration(hookTimeoutSeconds)*time.Second) {
+		t.Fatalf("timeout ordering violated: probe=%v registration=%v hook=%ds",
+			MetadataProbeTimeout, RegistrationTimeout, hookTimeoutSeconds)
+	}
+
+	fakeAgy := filepath.Join(t.TempDir(), "fake-agy")
+	script := "#!/bin/sh\nsleep 0.15\nprintf '%s\\n' '{\"response\":{\"conversationMetadata\":{\"metadata\":{\"interactionMode\":\"INTERACTION_MODE_INTERACTIVE\",\"nestingDepth\":0}}}}'\n"
+	if err := os.WriteFile(fakeAgy, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	origTimeout := metadataProbeTimeout
+	t.Cleanup(func() { metadataProbeTimeout = origTimeout })
+
+	// Sleeping past a shortened inner timeout fails at the subprocess boundary.
+	metadataProbeTimeout = 50 * time.Millisecond
+	if _, _, err := DefaultVerifyMetadata(context.Background(), fakeAgy, "127.0.0.1:41234", "tok", "conv-1"); err == nil {
+		t.Fatal("expected DefaultVerifyMetadata to time out under 50ms budget")
+	}
+
+	// Sleeping within an expanded inner timeout succeeds and parses the metadata response.
+	metadataProbeTimeout = 2 * time.Second
+	mode, depth, err := DefaultVerifyMetadata(context.Background(), fakeAgy, "127.0.0.1:41234", "tok", "conv-1")
+	if err != nil || mode != InteractiveMode || depth != 0 {
+		t.Fatalf("DefaultVerifyMetadata under 2s budget = (%q, %d, %v), want (%q, 0, nil)", mode, depth, err, InteractiveMode)
+	}
+}
+
+func TestInteractiveAgyProcessClassification(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		argv []string
+		want bool
+	}{
+		{name: "live_interactive_seat", argv: []string{"agy", "--dangerously-skip-permissions", "--conversation", "07be3266-751c-4443-97e7-83af9cb3bbb1"}, want: false},
+		{name: "short_interactive_flag", argv: []string{"agy", "-i", "hello"}, want: false},
+		{name: "long_interactive_flag", argv: []string{"agy", "--prompt-interactive", "hello"}, want: false},
+		{name: "long_interactive_equals", argv: []string{"agy", "--prompt-interactive=hello"}, want: false},
+		{name: "positional_after_double_dash", argv: []string{"agy", "--", "-p"}, want: false},
+		{name: "short_print_flag", argv: []string{"agy", "-p", "hello"}, want: true},
+		{name: "short_print_equals", argv: []string{"agy", "-p=hello"}, want: true},
+		{name: "long_print_flag", argv: []string{"agy", "--print", "hello"}, want: true},
+		{name: "long_print_equals", argv: []string{"agy", "--print=hello"}, want: true},
+		{name: "long_prompt_flag", argv: []string{"agy", "--prompt", "hello"}, want: true},
+		{name: "long_prompt_equals", argv: []string{"agy", "--prompt=hello"}, want: true},
+		{name: "input_format_stream_json", argv: []string{"agy", "--input-format", "stream-json"}, want: true},
+		{name: "input_format_stream_json_equals", argv: []string{"agy", "--input-format=stream-json"}, want: true},
+		{name: "output_format_stream_json", argv: []string{"agy", "--output-format", "stream-json"}, want: true},
+		{name: "output_format_stream_json_equals", argv: []string{"agy", "--output-format=stream-json"}, want: true},
+		{name: "input_format_non_stream", argv: []string{"agy", "--input-format", "text"}, want: false},
+		{name: "output_format_non_stream", argv: []string{"agy", "--output-format=text"}, want: false},
+		{name: "stream_json_after_double_dash", argv: []string{"agy", "--", "--output-format=stream-json"}, want: false},
+		{name: "dangling_output_format", argv: []string{"agy", "--output-format"}, want: false},
+	} {
+		t.Run("argv/"+tc.name, func(t *testing.T) {
+			if got := agyArgvHasHeadlessFlag(tc.argv); got != tc.want {
+				t.Fatalf("agyArgvHasHeadlessFlag(%v) = %v, want %v", tc.argv, got, tc.want)
+			}
+		})
+	}
+
+	if got := parseProcCmdline([]byte("agy\x00--conversation\x00abc\x00")); len(got) != 3 || got[0] != "agy" || got[2] != "abc" {
+		t.Fatalf("parseProcCmdline = %v", got)
+	}
+	if got := parseProcCmdline([]byte{0}); len(got) != 0 {
+		t.Fatalf("parseProcCmdline empty = %v, want empty", got)
+	}
+
+	for _, tc := range []struct {
+		name string
+		argv []string
+		want string
+	}{
+		{
+			name: "space_separated_uuid",
+			argv: []string{"agy", "--dangerously-skip-permissions", "--conversation", "2f2a046e-ca40-42c1-9b47-712a25312fbe"},
+			want: "2f2a046e-ca40-42c1-9b47-712a25312fbe",
+		},
+		{
+			name: "equals_form_uuid",
+			argv: []string{"agy", "--dangerously-skip-permissions", "--conversation=2f2a046e-ca40-42c1-9b47-712a25312fbe"},
+			want: "2f2a046e-ca40-42c1-9b47-712a25312fbe",
+		},
+		{
+			name: "absent",
+			argv: []string{"agy", "--dangerously-skip-permissions"},
+			want: "",
+		},
+		{
+			name: "empty_argv",
+			argv: nil,
+			want: "",
+		},
+		{
+			name: "dangling_flag",
+			argv: []string{"agy", "--conversation"},
+			want: "",
+		},
+		{
+			name: "dangling_before_other_flag",
+			argv: []string{"agy", "--conversation", "--dangerously-skip-permissions"},
+			want: "",
+		},
+		{
+			name: "empty_equals_value",
+			argv: []string{"agy", "--conversation="},
+			want: "",
+		},
+		{
+			name: "after_double_dash_space",
+			argv: []string{"agy", "--", "--conversation", "2f2a046e-ca40-42c1-9b47-712a25312fbe"},
+			want: "",
+		},
+		{
+			name: "after_double_dash_equals",
+			argv: []string{"agy", "--", "--conversation=2f2a046e-ca40-42c1-9b47-712a25312fbe"},
+			want: "",
+		},
+		{
+			name: "last_flag_wins",
+			argv: []string{"agy", "--conversation", "conv-first", "--conversation=conv-second"},
+			want: "conv-second",
+		},
+	} {
+		t.Run("conversation/"+tc.name, func(t *testing.T) {
+			if got := agyArgvConversationID(tc.argv); got != tc.want {
+				t.Fatalf("agyArgvConversationID(%v) = %q, want %q", tc.argv, got, tc.want)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name   string
+		target string
+		mode   fs.FileMode
+		want   bool
+	}{
+		{name: "pts_char_device", target: "/dev/pts/134", mode: fs.ModeCharDevice | 0o620, want: true},
+		{name: "tty_char_device", target: "/dev/tty", mode: fs.ModeCharDevice | 0o666, want: true},
+		{name: "tty1_char_device", target: "/dev/tty1", mode: fs.ModeCharDevice | 0o620, want: true},
+		{name: "dev_null_not_terminal", target: "/dev/null", mode: fs.ModeCharDevice | 0o666, want: false},
+		{name: "pipe_not_terminal", target: "pipe:[12345]", mode: fs.ModeNamedPipe | 0o600, want: false},
+		{name: "socket_not_terminal", target: "socket:[12345]", mode: fs.ModeSocket | 0o777, want: false},
+		{name: "regular_file_not_terminal", target: "/dev/pts/134", mode: 0o644, want: false},
+		{name: "deleted_pts_not_terminal", target: "/dev/pts/134 (deleted)", mode: fs.ModeCharDevice | 0o620, want: false},
+	} {
+		t.Run("fd0/"+tc.name, func(t *testing.T) {
+			if got := isTerminalFD(tc.target, tc.mode); got != tc.want {
+				t.Fatalf("isTerminalFD(%q, %v) = %v, want %v", tc.target, tc.mode, got, tc.want)
+			}
+		})
+	}
+
+	if runtime.GOOS == "linux" {
+		cmd := exec.Command("sleep", "30")
+		cmd.Stdin = nil // /dev/null
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+		})
+		proc, err := IsInteractiveAgyProcess(cmd.Process.Pid)
+		if err != nil || proc.Interactive || proc.ConversationID != "" {
+			t.Fatalf("IsInteractiveAgyProcess(headless child) = (%+v, %v), want ({Interactive:false ConversationID:}, nil)", proc, err)
+		}
+	}
+}
+
+func TestHandleHookConversationReturnsClassification(t *testing.T) {
+	registryDir := filepath.Join(t.TempDir(), "run", "agy")
+	baseTime := time.Date(2026, 11, 27, 8, 0, 0, 0, time.UTC)
+
+	res, err := HandleHookConversation(context.Background(), HookConversationOptions{
+		RegistryDir:    registryDir,
+		PID:            5252,
+		StartTimeTicks: 333444,
+		ConversationID: "conv-1",
+		Event:          HookEventPreInvocation,
+		VerifyPort: func(int, string) (string, error) {
+			t.Fatal("VerifyPort must not be called when registration is missing")
+			return "", nil
+		},
+		VerifyMetadata: func(context.Context, string, string, string) (string, int, error) {
+			t.Fatal("VerifyMetadata must not be called when registration is missing")
+			return "", 0, nil
+		},
+	})
+	if err != nil || res.Status != RegistrationMissing || res.Pinned {
+		t.Fatalf("unregistered HandleHookConversation = (%+v, %v), want (missing, false, nil)", res, err)
+	}
+
+	_, err = RegisterFromEnv(context.Background(), RegisterOptions{
+		RegistryDir: registryDir,
+		Getenv: func(k string) string {
+			return map[string]string{
+				EnvLSAddress:      "127.0.0.1:43883",
+				EnvCSRFToken:      "tok",
+				EnvConversationID: "conv-1",
+			}[k]
+		},
+		FindAncestor:   func() (int, uint64, error) { return 5252, 333444, nil },
+		VerifyPort:     func(int, string) (string, error) { return "127.0.0.1:43883", nil },
+		VerifyMetadata: func(context.Context, string, string, string) (string, int, error) { return InteractiveMode, 0, nil },
+		Now:            func() time.Time { return baseTime },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Valid registration with empty conversationID classifies as valid without probing or pinning.
+	res, err = HandleHookConversation(context.Background(), HookConversationOptions{
+		RegistryDir:    registryDir,
+		PID:            5252,
+		StartTimeTicks: 333444,
+		ConversationID: "",
+		Event:          HookEventPreInvocation,
+		VerifyPort: func(int, string) (string, error) {
+			t.Fatal("VerifyPort must not be called when conversationID is empty")
+			return "", nil
+		},
+	})
+	if err != nil || res.Status != RegistrationValid || res.Pinned {
+		t.Fatalf("empty convID HandleHookConversation = (%+v, %v), want (valid, false, nil)", res, err)
+	}
+
+	// Valid registration with non-empty conversationID pins and classifies as valid.
+	res, err = HandleHookConversation(context.Background(), HookConversationOptions{
+		RegistryDir:    registryDir,
+		PID:            5252,
+		StartTimeTicks: 333444,
+		ConversationID: "conv-2",
+		Event:          HookEventPreInvocation,
+		VerifyPort:     func(int, string) (string, error) { return "127.0.0.1:43883", nil },
+		VerifyMetadata: func(context.Context, string, string, string) (string, int, error) { return InteractiveMode, 0, nil },
+		Now:            func() time.Time { return baseTime.Add(time.Minute) },
+	})
+	if err != nil || res.Status != RegistrationValid || !res.Pinned {
+		t.Fatalf("valid HandleHookConversation = (%+v, %v), want (valid, true, nil)", res, err)
 	}
 }
