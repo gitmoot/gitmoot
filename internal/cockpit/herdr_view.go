@@ -2,7 +2,6 @@ package cockpit
 
 import (
 	"context"
-	"strings"
 	"sync"
 )
 
@@ -14,9 +13,10 @@ import (
 // group, ~135 groups made a pass take one to two minutes.
 //
 // The view is fail-safe in three ways:
-//   - Only a successful read is kept. A failed one is not remembered, so the
-//     next probe asks Herdr again; one transient failure never decides later
-//     groups.
+//   - Only a read that decoded and validated is kept, as the decoded value.
+//     A failed run, or an exit-0 reply the caller rejects, is not
+//     remembered, so the next probe asks Herdr again; one transient failure
+//     never decides later groups.
 //   - Only readiness reads through it. Delivery (target resolution, the
 //     pane's foreground processes) reads Herdr live, so a wake always goes to
 //     the runtime in the pane now.
@@ -26,38 +26,55 @@ import (
 //     never lifts the hold on a now-working recipient.
 type herdrView struct {
 	mu    sync.Mutex
-	reads map[string]string
+	reads map[string]any
+	// served counts the reads answered from reads rather than Herdr.
+	served int
 }
 
 type herdrViewKey struct{}
 
 // WithHerdrView returns ctx carrying a fresh, empty view. Readiness probes
-// made under it share each successful Herdr read until a delivery drops it.
+// made under it share each validated Herdr read until a delivery drops it.
 func WithHerdrView(ctx context.Context) context.Context {
-	return context.WithValue(ctx, herdrViewKey{}, &herdrView{reads: make(map[string]string)})
+	return context.WithValue(ctx, herdrViewKey{}, &herdrView{reads: make(map[string]any)})
 }
 
-// viewRunner returns run reading through the view the call's ctx carries, if
-// any. The lock is held across the call so concurrent probes of one view
-// share a single subprocess rather than racing to start their own.
-func viewRunner(run runner) runner {
-	return func(ctx context.Context, args ...string) (string, error) {
-		view, _ := ctx.Value(herdrViewKey{}).(*herdrView)
-		if view == nil {
-			return run(ctx, args...)
-		}
-		key := strings.Join(args, "\x00")
-		view.mu.Lock()
-		defer view.mu.Unlock()
-		if out, ok := view.reads[key]; ok {
-			return out, nil
-		}
-		out, err := run(ctx, args...)
-		if err == nil {
-			view.reads[key] = out
-		}
-		return out, err
+// viewRead returns the value read decodes and validates, through the view
+// ctx carries, if any: a kept value is reused, and read's result is kept
+// only when it returns no error. The lock is held across read so concurrent
+// probes of one view share a single subprocess rather than racing to start
+// their own. read must not itself read through the view.
+func viewRead[T any](ctx context.Context, key string, read func() (T, error)) (T, error) {
+	view, _ := ctx.Value(herdrViewKey{}).(*herdrView)
+	if view == nil {
+		return read()
 	}
+	view.mu.Lock()
+	defer view.mu.Unlock()
+	if kept, ok := view.reads[key].(T); ok {
+		view.served++
+		return kept, nil
+	}
+	value, err := read()
+	if err == nil {
+		view.reads[key] = value
+	}
+	return value, err
+}
+
+// HerdrViewServed reports how many reads the view ctx carries has answered
+// from what it kept rather than from Herdr. A caller compares it around a
+// probe: if it grew, part of the answer may predate the probe, so the
+// answer may allow an attempt but must not, alone, decide a durable
+// negative outcome.
+func HerdrViewServed(ctx context.Context) int {
+	view, _ := ctx.Value(herdrViewKey{}).(*herdrView)
+	if view == nil {
+		return 0
+	}
+	view.mu.Lock()
+	defer view.mu.Unlock()
+	return view.served
 }
 
 // dropHerdrView forgets every read of the view ctx carries. Delivery calls it

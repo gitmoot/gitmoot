@@ -169,11 +169,12 @@ func drainReplyWakeOutboxWithHealth(ctx context.Context, store wakeOutboxStore, 
 	// or more per pass, and every live seat's wake waited behind them (#2812).
 	// The recipient's later groups reuse that result but record nothing:
 	// their rows wait in recheck, and after the group loop ONE fresh probe per
-	// recipient decides whether their deferral reason is recorded. A result
-	// that went stale mid-pass therefore costs at most one pass of delay and
-	// never writes a stale reason or sender notice. Transient results and
-	// deliverable recipients are probed per group, against the group loop's
-	// Herdr view (#2830), and the closing probe takes a fresh one.
+	// recipient, under a fresh Herdr view, decides whether their deferral
+	// reason is recorded and a notice is due. Every other probe runs against
+	// the group loop's Herdr view (#2830), and a not-ready answer it served
+	// even in part joins recheck the same way. A result that went stale
+	// mid-pass therefore costs at most one pass of delay and never writes a
+	// stale reason or sender notice.
 	skipped := make(map[string]messageRecipientStatus)
 	recheck := make(map[string][]int64)
 	// recheckReady keeps, per skipped recipient, the readiness callback of the
@@ -303,18 +304,28 @@ func drainReplyWakeOutboxWithHealth(ctx context.Context, store wakeOutboxStore, 
 			}
 			orgLoader = delivery.loadOrg
 			status := messageRecipientStatus{state: org.StateWorking}
-			cached := false
+			// live: the answer was read from Herdr by this probe alone. Only a
+			// live not-ready answer is recorded here; one reused from skipped
+			// or served (even in part) by the pass's view may predate a
+			// recovery, so its rows wait for the closing recheck (#2830).
+			live := false
 			recipient := wakeRecipient(event)
 			if delivery.ready != nil {
 				if previous, ok := skipped[recipient]; ok {
-					status, cached = previous, true
+					status = previous
 				} else {
+					served := cockpit.HerdrViewServed(passCtx)
 					status, err = delivery.ready(passCtx, recipient)
 					if err != nil {
 						return replyWakeOutboxHealth{}, err
 					}
+					live = cockpit.HerdrViewServed(passCtx) == served
 					if status.reason != "" && status.skipRestOfPass {
 						skipped[recipient] = status
+					}
+				}
+				if status.reason != "" && !live {
+					if _, ok := recheckReady[recipient]; !ok {
 						recheckReady[recipient] = delivery.ready
 					}
 				}
@@ -348,7 +359,7 @@ func drainReplyWakeOutboxWithHealth(ctx context.Context, store wakeOutboxStore, 
 					ids = append(ids, entry.ID)
 				}
 			}
-			if status.reason != "" && cached {
+			if status.reason != "" && !live {
 				recheck[recipient] = append(recheck[recipient], ids...)
 				start = end
 				continue

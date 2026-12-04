@@ -3,6 +3,7 @@ package cli
 import (
 	"bufio"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -26,8 +27,11 @@ import (
 type herdrViewFixture struct {
 	facts map[string]int64
 	// lane answers the lane pane for the nth api snapshot (the last one
-	// repeats): "<agent> <status>", or "fail" for a snapshot that fails.
+	// repeats): "<agent> <status>", "fail" for a snapshot that fails, or
+	// "envelope" for an exit-0 error envelope.
 	lane []string
+	// messages is how many messages owner sends lane.
+	messages int
 	// lanePIDs is the lane pane's foreground process for the nth process info
 	// read (the last one repeats); 4242 when empty.
 	lanePIDs []int
@@ -113,8 +117,8 @@ func herdrViewDrain(t *testing.T, fixture herdrViewFixture) (*db.Store, map[stri
 	log := filepath.Join(dir, "calls.log")
 	var lane, pids strings.Builder
 	for n, answer := range fixture.lane {
-		kind, status := "fail", ""
-		if answer != "fail" {
+		kind, status := answer, ""
+		if answer != "fail" && answer != "envelope" {
 			kind, status, _ = strings.Cut(answer, " ")
 		}
 		fmt.Fprintf(&lane, "  [ \"$n\" -ge %d ] && kind=%s status=%s\n", n+1, kind, status)
@@ -131,6 +135,7 @@ case "$*" in
   count snapshots
   kind=omp status=idle
 %[3]s  [ "$kind" = fail ] && { echo "herdr api snapshot timed out" >&2; exit 1; }
+  [ "$kind" = envelope ] && { echo '{"error":{"code":"busy","message":"server busy"}}'; exit 0; }
   echo '{"result":{"snapshot":{"version":"1","panes":[{"pane_id":"w1:p1","label":"owner","agent":"agy","agent_status":"idle"},{"pane_id":"w1:p2","label":"lane","agent":"'"$kind"'","agent_status":"'"$status"'"}]}}}' ;;
 "agent list") echo '{"result":{"agents":[{"name":"owner","pane_id":"w1:p1","agent":"agy"},{"name":"lane","pane_id":"w1:p2","agent":"omp"},{"name":"m1/far","pane_id":"w9:p1","agent":"omp","machine_id":"m1","agent_status":"idle","reachability":"reachable"}]}}' ;;
 "machine list --json") echo '[{"id":"m1","label":"far-box"}]' ;;
@@ -172,6 +177,11 @@ esac
 				ID: id, WaiterRole: role, SubjectKind: db.AwaitedFactSubjectReviewVerdict,
 				SubjectKey: fmt.Sprintf("acme/widget#%d@head", id), State: db.AwaitedFactStateSatisfied,
 			})
+		}
+	}
+	for range fixture.messages {
+		if _, err := store.CreateMessage(context.Background(), db.Message{Sender: "owner", Recipient: "lane", Body: "please rebase"}); err != nil {
+			t.Fatal(err)
 		}
 	}
 	base := replyWakeTestDeliveryResolver(sink)
@@ -317,5 +327,57 @@ func TestReplyWakeDrainRetriesAFailedSnapshotForLaterGroups(t *testing.T) {
 	pending := pendingRowsFor(t, store, "lane")
 	if len(pending) != 1 || pending[0].LastError != "recipient state unavailable; notification deferred" {
 		t.Fatalf("lane rows pending = %+v, want only the group probed during the failure", pending)
+	}
+}
+
+// TestReplyWakeDrainDefersViewAnswersToTheClosingRecheck: far's probe opens
+// the pass's view while lane is blocked, and lane is idle by the time the
+// closing view reads Herdr. Every lane answer in the group loop came from
+// the view, so none may record its stale reason or earn the sender a notice
+// citing it; the fresh closing read finds lane ready and leaves the rows for
+// the next pass.
+func TestReplyWakeDrainDefersViewAnswersToTheClosingRecheck(t *testing.T) {
+	store, calls, _ := herdrViewDrain(t, herdrViewFixture{
+		facts: map[string]int64{"far": 1, "lane": 2}, messages: 1, lane: []string{"omp blocked", "omp idle"},
+	})
+	if calls["api snapshot"] > 2 {
+		t.Fatalf("api snapshot ran %d times, want at most 2 (group loop + closing view); calls=%v", calls["api snapshot"], calls)
+	}
+	pending := pendingRowsFor(t, store, "lane")
+	if len(pending) != 3 {
+		t.Fatalf("lane rows pending = %d, want 3 (2 facts, 1 message)", len(pending))
+	}
+	for _, row := range pending {
+		if row.LastError != "" {
+			t.Fatalf("lane row %d reason = %q, want none: the loop's blocked answer was stale", row.ID, row.LastError)
+		}
+	}
+	raw, err := sql.Open("sqlite", store.DatabasePath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	var notices int
+	if err := raw.QueryRow(`SELECT COUNT(*) FROM messages WHERE sender = ? AND body LIKE 'Your message %'`, db.MessageSystemSender).Scan(&notices); err != nil {
+		t.Fatal(err)
+	}
+	if notices != 0 {
+		t.Fatalf("deferral notices = %d, want 0", notices)
+	}
+}
+
+// TestReplyWakeDrainRereadsAfterAnExitZeroErrorEnvelope: the first snapshot
+// exits 0 with an error envelope. The provider rejects it, so the view must
+// not keep it: the next probe reads Herdr again and the later groups are
+// delivered.
+func TestReplyWakeDrainRereadsAfterAnExitZeroErrorEnvelope(t *testing.T) {
+	store, calls, runtimes := herdrViewDrain(t, herdrViewFixture{
+		facts: map[string]int64{"lane": 3}, lane: []string{"envelope", "omp idle"}, runtimes: []int{4242},
+	})
+	if got := runtimes[4242].count(); got != 2 {
+		t.Fatalf("wakes delivered = %d, want 2 (every group after the envelope); calls=%v", got, calls)
+	}
+	if pending := pendingRowsFor(t, store, "lane"); len(pending) != 1 {
+		t.Fatalf("lane rows pending = %+v, want only the group probed against the envelope", pending)
 	}
 }
