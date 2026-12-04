@@ -456,6 +456,47 @@ func TestPoolIsolationWaitsForHostSlotFairness2827(t *testing.T) {
 	}
 }
 
+// TestPoolIsolationCandidateReservesAHostSlot2840: a job the pool would run
+// out of its repo's held shared checkout in its own worktree waits for the
+// host, not for that checkout, so its repo names it as the host-slot waiter.
+// With three workers, repo-a holds its checkout with fair-a-1 and repo-b runs
+// two jobs. Before the fix, waiter discovery declined fair-a-2 on repo-a's
+// held checkout, so repo-a kept no slot and repo-b's live pool took every slot
+// its jobs freed with newer work, for as long as repo-b had work queued.
+func TestPoolIsolationCandidateReservesAHostSlot2840(t *testing.T) {
+	var attempts atomic.Int64
+	restore := poolIsolationAttemptObserver
+	poolIsolationAttemptObserver = func(jobID string) {
+		if jobID == "fair-a-2" {
+			attempts.Add(1)
+		}
+	}
+	t.Cleanup(func() { poolIsolationAttemptObserver = restore })
+	h := newFairnessHarness(t, true, 3, "owner/repo-a", "owner/repo-b")
+	h.worker.ConfigHome = t.TempDir() // enables isolation
+
+	h.enqueue("fair-a-1", "owner/repo-a", 0, false)
+	h.enqueue("fair-b-1", "owner/repo-b", 0, true)
+	h.enqueue("fair-b-2", "owner/repo-b", 0, true)
+	h.sweep()
+	h.waitDelivered("fair-a-1", "fair-b-1", "fair-b-2")
+
+	// fair-a-2 shares repo-a's checkout with fair-a-1, so only isolation runs
+	// it, and it is older than any work repo-b queues from here on.
+	h.enqueue("fair-a-2", "owner/repo-a", time.Second, false)
+	h.sweep()
+	h.waitWaiter("owner/repo-a", "fair-a-2")
+
+	h.enqueue("fair-b-3", "owner/repo-b", 10*time.Second, true)
+	h.release("fair-b-1")
+	if !waitForCondition(t, 3*time.Second, func() bool { return attempts.Load() > 0 }) {
+		t.Fatalf("no isolation attempt for fair-a-2 once repo-b freed a slot; repo-a waiter=%q, delivered=%v", h.waiter("owner/repo-a"), deliveredSnapshot(h.adapter))
+	}
+	if h.delivered("fair-b-3") {
+		t.Fatalf("repo-b's newer fair-b-3 took the slot kept for older fair-a-2; delivered=%v", deliveredSnapshot(h.adapter))
+	}
+}
+
 // TestWaiterFollowsWarmWorkerDecreaseFairness2827: a waiter's ceilings are
 // read live, not stored with it. With workers=2 and repo-a at max_parallel=2,
 // repo-b names a waiter while repo-a fills both slots. A warm reload lowers

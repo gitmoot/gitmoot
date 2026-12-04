@@ -632,8 +632,15 @@ func (t *inflightJobTracker) dropHostWaiterUnlessPool(repo string) {
 // flight, would take a host slot, and whose checkout and runtime session are
 // free, so it could start now but for the host. repoLimit is the repo's own
 // local limit; a repo at it waits for itself, not for the host, and keeps no
-// slot.
-func noteHostSlotWaiter(ctx context.Context, store *db.Store, tracker *inflightJobTracker, hostCap int, repo string, repoLimit int, laneOn bool, pending []db.Job) {
+// slot. poolIsolates is true for a pool pass, which runs a read-only job out
+// of its repo's held shared checkout in its own worktree (#394): for such a
+// job that checkout is not what it waits for, so it may wait for the host
+// keyed on its own worktree, exactly as parallelizableSerialJobs counts it
+// (#2840). Without that, a repo whose checkout another of its jobs holds
+// could never name the follow-up as its waiter, and the repos with work in
+// flight took every freed slot first, indefinitely. Discovery still allocates
+// nothing: the pool pass that gets the slot allocates the worktree.
+func noteHostSlotWaiter(ctx context.Context, store *db.Store, tracker *inflightJobTracker, hostCap int, repo string, repoLimit int, laneOn bool, poolIsolates bool, pending []db.Job) {
 	if tracker == nil || hostCap <= 0 {
 		return
 	}
@@ -650,6 +657,9 @@ func noteHostSlotWaiter(ctx context.Context, store *db.Store, tracker *inflightJ
 			continue
 		}
 		claim := queuedJobResourceClaimFor(ctx, store, *job)
+		if poolIsolates && selector.checkouts[claim.checkoutKey] && poolIsolatesFromCheckout(*job, claim.checkoutKey) {
+			claim.checkoutKey = "isolated:" + job.ID
+		}
 		if clause, _ := selector.resourceDecline(claim); clause == "" {
 			tracker.noteHostWaiter(repo, hostCap, &hostSlotWaiter{
 				jobID: job.ID, order: jobQueueOrder(*job), remote: remote,
@@ -1477,7 +1487,7 @@ func dispatchQueuedJobsTracked(ctx context.Context, worker jobWorker, limit int,
 	// and beginWithinLane re-checks the host/remote caps under the tracker lock.
 	localBudget, remoteBudget, laneOn := laneBudgets(limit-tracker.inflightLocal(repoFilter), hostCap, tracker)
 	if localBudget+remoteBudget <= 0 || len(eligible) == 0 {
-		noteHostSlotWaiter(ctx, worker.Store, tracker, hostCap, repoFilter, limit, laneOn, eligible)
+		noteHostSlotWaiter(ctx, worker.Store, tracker, hostCap, repoFilter, limit, laneOn, false, eligible)
 		return tracker.takeErr(repoFilter)
 	}
 	seedCheckouts, seedRuntimes := tracker.seeds()
@@ -1517,7 +1527,7 @@ func dispatchQueuedJobsTracked(ctx context.Context, worker jobWorker, limit int,
 	// freed slot is kept for it when it is the oldest waiting. Without it the
 	// sweep's fixed repo order gave every freed slot to the first repo with
 	// queued work.
-	noteHostSlotWaiter(ctx, worker.Store, tracker, hostCap, repoFilter, limit, laneOn, eligible)
+	noteHostSlotWaiter(ctx, worker.Store, tracker, hostCap, repoFilter, limit, laneOn, false, eligible)
 	return tracker.takeErr(repoFilter)
 }
 
