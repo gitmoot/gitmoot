@@ -12,6 +12,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/gitmoot/gitmoot/internal/sandbox"
 )
 
 // MergedTreeSource is a review upload of exactly two parentless commits built
@@ -280,7 +282,12 @@ const mergedTreeGateWaitDelay = 5 * time.Second
 // runUploadGate runs the repository's gate on one exported commit. A missing
 // command, a non-zero exit or a timeout refuses the upload. The gate runs in
 // its own process group with a minimal environment: nothing of the daemon's
-// environment reaches it, and a timeout kills the whole group.
+// environment reaches it, and a timeout kills the whole group. It runs
+// without network access (#2866): this binary re-executes itself as
+// sandbox.NoNetworkExecCommand, which installs the no-network seccomp filter
+// and execs the gate, so the gate and everything it starts cannot open a
+// socket. Where the filter cannot be installed the wrapper exits non-zero
+// without running the gate, which refuses the upload.
 func runUploadGate(ctx context.Context, command string, timeout time.Duration, gitDir, commit string) error {
 	if command == "" {
 		return nil
@@ -288,12 +295,16 @@ func runUploadGate(ctx context.Context, command string, timeout time.Duration, g
 	if !filepath.IsAbs(command) {
 		return fmt.Errorf("merged-tree upload gate %q must be an absolute path", command)
 	}
+	self, err := os.Executable()
+	if err != nil {
+		return fmt.Errorf("merged-tree upload gate %s cannot run without network access (resolve gitmoot: %v); nothing was uploaded", command, err)
+	}
 	if timeout <= 0 {
 		timeout = time.Minute
 	}
 	gateCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	cmd := exec.CommandContext(gateCtx, command, commit)
+	cmd := exec.CommandContext(gateCtx, self, sandbox.NoNetworkExecCommand, "--", command, commit)
 	cmd.Env = []string{"PATH=/usr/local/bin:/usr/bin:/bin", "LANG=C.UTF-8", "GIT_DIR=" + gitDir,
 		"GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null"}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -303,7 +314,7 @@ func runUploadGate(ctx context.Context, command string, timeout time.Duration, g
 	cmd.WaitDelay = mergedTreeGateWaitDelay
 	stderr := &boundedBuffer{limit: mergedTreeGateStderrLimit}
 	cmd.Stderr = stderr
-	err := cmd.Run()
+	err = cmd.Run()
 	if cmd.Process != nil {
 		// Nothing the gate started may outlive it.
 		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
