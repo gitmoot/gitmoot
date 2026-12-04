@@ -18,6 +18,26 @@ func verifyWorktreeMount(cfg config.WorktreeRoot) (uint64, error) {
 	return 0, errors.New("[worktrees] mount checks require Linux")
 }
 
+// StorageDevice is one measured path: its device, and whether it is on the
+// sshfs mount a declared root names (never, off Linux).
+type StorageDevice struct {
+	Device  uint64
+	Network bool
+}
+
+// WorktreeStorageDevices measures each path in order; see WorktreeStorageDevice.
+func WorktreeStorageDevices(paths []string, roots ...config.WorktreeRoot) ([]StorageDevice, error) {
+	out := make([]StorageDevice, len(paths))
+	for i, path := range paths {
+		dev, _, err := WorktreeStorageDevice(path, roots...)
+		if err != nil {
+			return nil, err
+		}
+		out[i].Device = dev
+	}
+	return out, nil
+}
+
 // WorktreeStorageDevice cannot prove a network mount off Linux; retain coverage.
 func WorktreeStorageDevice(path string, _ ...config.WorktreeRoot) (uint64, bool, error) {
 	for p := filepath.Clean(path); ; p = filepath.Dir(p) {

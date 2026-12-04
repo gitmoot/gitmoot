@@ -380,23 +380,30 @@ func janitorHostDevices(hostPaths []string, roots config.WorktreeRoots) (map[uin
 		}
 	}
 	devices := make(map[uint64]string, len(hostPaths))
-	for _, path := range hostPaths {
-		var dev uint64
-		var onNetwork bool
-		var err error
-		if len(network) > 0 {
-			dev, onNetwork, err = workflow.WorktreeStorageDevice(path, network...)
-		} else {
-			dev, err = janitorDeviceOf(path)
+	if len(network) == 0 {
+		for _, path := range hostPaths {
+			dev, err := janitorDeviceOf(path)
+			if err != nil {
+				return nil, err
+			}
+			if _, seen := devices[dev]; !seen {
+				devices[dev] = path
+			}
 		}
-		if err != nil {
-			return nil, err
-		}
-		if onNetwork {
+		return devices, nil
+	}
+	// One batched measurement reads the mount table once per batch of paths,
+	// not once per path and root (#2862).
+	measured, err := workflow.WorktreeStorageDevices(hostPaths, network...)
+	if err != nil {
+		return nil, err
+	}
+	for i, path := range hostPaths {
+		if measured[i].Network {
 			continue
 		}
-		if _, seen := devices[dev]; !seen {
-			devices[dev] = path
+		if _, seen := devices[measured[i].Device]; !seen {
+			devices[measured[i].Device] = path
 		}
 	}
 	return devices, nil
