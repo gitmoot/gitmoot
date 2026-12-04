@@ -1950,6 +1950,12 @@ func (c *GhClient) runRequest(ctx context.Context, mutate bool, conditional bool
 				return result, &RateLimitError{Window: window, Err: failure}
 			}
 		}
+		if sawSecondary {
+			// The limiter's process-wide pause is now active even when the final
+			// attempt failed differently (a 502 after an abuse refusal), so the
+			// caller must see a rate limit, not that last error alone (#2819).
+			return result, &SecondaryRateLimitError{Err: failure}
+		}
 		return result, failure
 	}
 	return result, nil

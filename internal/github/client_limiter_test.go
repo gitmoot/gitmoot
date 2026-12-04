@@ -3,6 +3,7 @@ package github
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -85,6 +86,47 @@ func TestRunAbuseDetectionFailureIsRateLimit(t *testing.T) {
 	}
 	if !IsRateLimit(err) {
 		t.Fatalf("IsRateLimit(%q) = false, want true: the limiter backed off on it", err)
+	}
+}
+
+// An abuse refusal whose retry then fails differently (a 502) still leaves the
+// process-wide backoff active, so the returned error must still read as a rate
+// limit; otherwise a caller falls back to more requests that only queue behind
+// the pause (#2819).
+func TestRunSecondaryThenOtherFailureIsRateLimit(t *testing.T) {
+	clock := newFakeClock()
+	limiter := NewRateLimiter(RateLimiterConfig{
+		BackoffEnabled: true,
+		BaseBackoff:    60 * time.Second,
+		MaxBackoff:     5 * time.Minute,
+		Now:            clock.Now,
+		Sleep:          clock.Sleep,
+	})
+	runner := &fakeRunner{
+		results: []subprocess.Result{
+			{Stderr: "gh: You have exceeded a secondary rate limit. Please wait a few minutes before you try again. (HTTP 403)"},
+			{Stderr: "gh: HTTP 502: Bad Gateway"},
+		},
+		errs: []error{errors.New("exit status 1"), errors.New("exit status 1")},
+	}
+	client := GhClient{
+		Runner:     runner,
+		Limiter:    limiter,
+		MaxRetries: 1,
+		Sleep:      func(context.Context, time.Duration) error { return nil },
+	}
+	_, err := client.GetCombinedStatus(context.Background(), Repository{Owner: "o", Name: "r"}, "sha")
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if !limiter.Snapshot().InBackoff {
+		t.Fatal("limiter not in backoff after a secondary refusal")
+	}
+	if !IsRateLimit(err) {
+		t.Fatalf("IsRateLimit(%q) = false, want true: the limiter is backing off", err)
+	}
+	if !strings.Contains(err.Error(), "502") {
+		t.Fatalf("error %q lost the final failure's text", err)
 	}
 }
 
