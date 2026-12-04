@@ -459,8 +459,20 @@ func (s *eventRuleSink) completeWakeOutbox(ctx context.Context, event events.Eve
 	if len(event.WakeOutboxIDs) == 0 {
 		return finishErr
 	}
+	if finishErr == nil && cause != nil {
+		return wakeOutcomeRecordedError{cause: cause}
+	}
 	return errors.Join(cause, finishErr)
 }
+
+// wakeOutcomeRecordedError is a claimed wake's delivery failure whose outcome
+// WAS durably recorded. Only this error lets a reply wake pass go on to other
+// recipients' groups; any other sink error (a lost outcome write included)
+// still ends the pass.
+type wakeOutcomeRecordedError struct{ cause error }
+
+func (e wakeOutcomeRecordedError) Error() string { return e.cause.Error() }
+func (e wakeOutcomeRecordedError) Unwrap() error { return e.cause }
 
 // finishWakeOutbox records the wake's TERMINAL OUTCOME. It is a durability
 // write, not a probe, and the distinction is the whole of #1836.

@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"io"
 	"slices"
@@ -9,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gitmoot/gitmoot/internal/config"
 	"github.com/gitmoot/gitmoot/internal/db"
 	"github.com/gitmoot/gitmoot/internal/org"
 )
@@ -220,6 +222,56 @@ func TestReplyWakeFullPassDeliversPastAnotherRecipientsTransportError(t *testing
 	}
 	if len(pendingRowsFor(t, store, "dev")) != 0 || !slices.Contains(wake.panes, "w1:p2") {
 		t.Fatalf("dev wake not delivered past zed's transport error: order=%v panes=%v", order, wake.panes)
+	}
+}
+
+// Round-3 finding: only a failure whose outcome was recorded lets the pass go
+// on. When the sink cannot record a claimed wake's outcome, the pass stops
+// taking new claims, as on base.
+func TestReplyWakeFullPassStopsWhenAnOutcomeWriteFails(t *testing.T) {
+	store, sink, wake, home := replyWakeTestHarness(t, []replyWakeTestRole{{"owner", "w1:p0"}, {"dev", "w1:p2"}, {"zed", "w1:p3"}})
+	ctx := context.Background()
+	devStatus := awaitingNextTurn
+	var order []string
+	resolve := orderedProbeResolver(sink, &order, func(role string) messageRecipientStatus {
+		if role == "dev" {
+			return devStatus
+		}
+		return messageRecipientStatus{state: org.StateIdle}
+	})
+	insertFactFor(t, store, "dev", 200)
+	_, _ = drainReplyWakeOutboxWithHealth(ctx, store, time.Now().Add(time.Hour), time.Second, resolve)
+	if len(pendingRowsFor(t, store, "dev")) != 1 {
+		t.Fatal("dev wake was not held back by the first pass")
+	}
+
+	raw, err := sql.Open("sqlite", config.PathsForHome(home).Database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec(`CREATE TRIGGER reject_failed_wake_outcome BEFORE UPDATE OF state ON wake_outbox
+		WHEN NEW.state = 'failed' BEGIN SELECT RAISE(ABORT, 'forced outcome write failure'); END;`); err != nil {
+		raw.Close()
+		t.Fatal(err)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	devStatus = messageRecipientStatus{state: org.StateIdle}
+	insertFactFor(t, store, "zed", 300)
+	wake.onPrompt = func() error {
+		if wake.pane == "w1:p3" {
+			return errors.New("herdr transport closed")
+		}
+		return nil
+	}
+	_, err = drainReplyWakeOutboxWithHealth(ctx, store, time.Now().Add(time.Hour), time.Second, resolve)
+	if err == nil || !strings.Contains(err.Error(), "forced outcome write failure") {
+		t.Fatalf("full pass err = %v, want the lost outcome write reported", err)
+	}
+	if slices.Contains(wake.panes, "w1:p2") || len(pendingRowsFor(t, store, "dev")) != 1 {
+		t.Fatalf("pass kept claiming after a lost outcome write: panes=%v order=%v", wake.panes, order)
 	}
 }
 
