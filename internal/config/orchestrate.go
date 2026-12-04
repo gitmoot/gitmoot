@@ -4,10 +4,12 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/gitmoot/gitmoot/internal/execbackend"
 	"github.com/gitmoot/gitmoot/internal/reviewlevel"
 	"github.com/gitmoot/gitmoot/internal/reviewseverity"
 )
@@ -443,11 +445,28 @@ type ReviewChecksRoute struct {
 	Backend  string
 	Provider string
 	Template string
+	// Upload is how the reviewed source reaches the instance: "" fetches it
+	// from GitHub inside the instance; ReviewChecksUploadMergedTree builds it
+	// on the host (#2861). UploadExclude and UploadGateCommand apply only to
+	// the merged-tree upload.
+	Upload            string
+	UploadExclude     []string
+	UploadGateCommand string
 }
+
+// ReviewChecksUploadMergedTree uploads two parentless commits built on the
+// host: the pull request merged into the current tip of its target branch,
+// and that tip, both without UploadExclude, after UploadGateCommand passed.
+const ReviewChecksUploadMergedTree = "merged-tree"
 
 // Enabled reports whether the repository routes its reviews remotely.
 func (r ReviewChecksRoute) Enabled() bool {
 	return r.Backend == ReviewChecksBackendRemote
+}
+
+func (r ReviewChecksRoute) isZero() bool {
+	return r.Backend == "" && r.Provider == "" && r.Template == "" && r.Upload == "" &&
+		len(r.UploadExclude) == 0 && r.UploadGateCommand == ""
 }
 
 // ChecksRoute returns repo's checks routing. An error means the repository
@@ -582,17 +601,23 @@ func validateReviewChecksRoutes(paths Paths, cfg *ReviewConfig) {
 	var remoteErr error
 	for repo, override := range cfg.repos {
 		route := override.checks
-		if override.checksErr == nil && route == (ReviewChecksRoute{}) {
+		if override.checksErr == nil && route.isZero() {
 			continue
 		}
 		switch {
 		case override.checksErr != nil:
 			// A checks_* value failed to parse; keep that error.
 		case !route.Enabled():
-			override.checksErr = fmt.Errorf("checks_provider and checks_template require checks_backend = %q", ReviewChecksBackendRemote)
+			override.checksErr = fmt.Errorf("checks_provider, checks_template and checks_upload* require checks_backend = %q", ReviewChecksBackendRemote)
+		case route.Upload != ReviewChecksUploadMergedTree && (len(route.UploadExclude) > 0 || route.UploadGateCommand != ""):
+			override.checksErr = fmt.Errorf("checks_upload_exclude and checks_upload_gate_command require checks_upload = %q", ReviewChecksUploadMergedTree)
 		default:
 			if route.Provider == "" {
 				route.Provider = RemoteExecProviderE2B
+			}
+			if route.Upload == ReviewChecksUploadMergedTree && IsSandboxdProvider(route.Provider) {
+				override.checksErr = fmt.Errorf("checks_upload = %q is supported on the E2B provider only, not %q", ReviewChecksUploadMergedTree, route.Provider)
+				break
 			}
 			if remote == nil && remoteErr == nil {
 				loaded, err := LoadRemoteExecConfig(paths)
@@ -745,7 +770,7 @@ func applyReviewPolicyField(policy *ReviewPolicy, key string, value string) erro
 		}
 		policy.FindingsConsumption = parsed
 		return nil
-	case "checks_backend", "checks_provider", "checks_template", "execution":
+	case "checks_backend", "checks_provider", "checks_template", "checks_upload", "checks_upload_exclude", "checks_upload_gate_command", "execution":
 		return fmt.Errorf("%s is repository-scoped: set it in [repos.\"owner/repo\".review]", key)
 	default:
 		return nil
@@ -827,7 +852,7 @@ func applyReviewPolicyOverrideField(override *reviewPolicyOverride, key string, 
 		}
 		override.findingsConsumption = &parsed
 		return nil
-	case "checks_backend", "checks_provider", "checks_template":
+	case "checks_backend", "checks_provider", "checks_template", "checks_upload", "checks_upload_exclude", "checks_upload_gate_command":
 		// Errors stay on the repository (see validateReviewChecksRoutes) and
 		// are deliberately not returned into the joined load error.
 		if err := applyReviewChecksField(&override.checks, key, value); err != nil && override.checksErr == nil {
@@ -870,11 +895,40 @@ func applyReviewPolicyOverrideField(override *reviewPolicyOverride, key string, 
 
 // applyReviewChecksField sets one checks_* key.
 func applyReviewChecksField(route *ReviewChecksRoute, key string, value string) error {
+	if key == "checks_upload_exclude" {
+		entries, err := parseConfigStringArray(value)
+		if err != nil {
+			return err
+		}
+		route.UploadExclude = route.UploadExclude[:0]
+		for _, entry := range entries {
+			normalized, err := execbackend.NormalizeUploadExclude(entry)
+			if err != nil {
+				return err
+			}
+			route.UploadExclude = append(route.UploadExclude, normalized)
+		}
+		return nil
+	}
 	parsed, err := parseConfigString(value)
 	if err != nil {
 		return err
 	}
 	parsed = strings.TrimSpace(parsed)
+	switch key {
+	case "checks_upload":
+		if parsed != ReviewChecksUploadMergedTree {
+			return fmt.Errorf("unsupported checks_upload %q: the only value is %q", parsed, ReviewChecksUploadMergedTree)
+		}
+		route.Upload = parsed
+		return nil
+	case "checks_upload_gate_command":
+		if !filepath.IsAbs(parsed) {
+			return fmt.Errorf("checks_upload_gate_command %q must be an absolute path", parsed)
+		}
+		route.UploadGateCommand = parsed
+		return nil
+	}
 	switch key {
 	case "checks_backend":
 		if parsed != ReviewChecksBackendRemote {

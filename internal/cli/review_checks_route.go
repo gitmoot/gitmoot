@@ -111,12 +111,21 @@ func (r reviewChecksRoute) runtimeError(paths config.Paths, agentName, runtimeNa
 	return nil
 }
 
-// routed reports whether payload already carries exactly this route.
+// routed reports whether payload already carries exactly this route,
+// including the merged-tree workspace notice when the route uploads one.
 func (r reviewChecksRoute) routed(payload workflow.JobPayload) bool {
 	backend, set := payload.ExecBackendOverride()
 	return set && strings.TrimSpace(backend) == string(execbackend.Remote) && payload.ReviewChecksRouted &&
-		strings.TrimSpace(payload.ExecProvider) == r.provider && strings.TrimSpace(payload.ExecTemplate) == r.Template
+		strings.TrimSpace(payload.ExecProvider) == r.provider && strings.TrimSpace(payload.ExecTemplate) == r.Template &&
+		(r.Upload != config.ReviewChecksUploadMergedTree || strings.Contains(payload.Instructions, mergedTreeReviewNotice))
 }
+
+// mergedTreeReviewNotice tells a reviewer of a merged-tree upload (#2861) what
+// its workspace is, so a HEAD that is not the dispatched head and a history of
+// two commits read as the design rather than as a broken checkout.
+const mergedTreeReviewNotice = "MERGED-TREE WORKSPACE (#2861): the workspace is not a clone. HEAD is one commit holding this pull request's exact head merged into the current tip of its target branch, " +
+	"and its upstream (@{upstream}) is that tip; both are parentless, with the repository's excluded paths removed, and their commit messages name the original SHAs. " +
+	"Read this pull request's change with `git diff @{upstream} HEAD`. HEAD's own SHA differs from the dispatched head by design: never report that, the missing history, or the excluded paths as findings, and report the dispatched head in your verdict."
 
 // routeReviewChecks applies the repository's checks routing to a review job
 // before its backend is resolved. Every review reaches the worker here,
@@ -164,6 +173,9 @@ func (w jobWorker) routeReviewChecks(ctx context.Context, job db.Job, payload wo
 	// disk guard's undo-to-local applies to it.
 	payload.PolicyRoutedReview = false
 	payload.DiskGuardRouted = false
+	if route.Upload == config.ReviewChecksUploadMergedTree && !strings.Contains(payload.Instructions, mergedTreeReviewNotice) {
+		payload.Instructions = strings.TrimSpace(payload.Instructions + "\n\n" + mergedTreeReviewNotice)
+	}
 	encoded, err := json.Marshal(payload)
 	if err != nil {
 		return job, payload, true, err

@@ -139,6 +139,42 @@ func TestReviewChecksRoutingAppliesToReviewEnqueuedWithoutBackend(t *testing.T) 
 	}
 }
 
+// #2861: a merged-tree route persists the workspace notice onto the queued
+// review exactly once, and a review routed before checks_upload was set is
+// re-routed to gain it, so no merged-tree reviewer reads its synthetic HEAD
+// as a defect.
+func TestReviewChecksRoutingMergedTreeAddsWorkspaceNoticeOnce(t *testing.T) {
+	f := newProducerReviewFixture(t, runtime.ShellRuntime, producerChecksE2B, workflow.JobRequest{
+		ID: "producer-review", PullRequest: 2238,
+	})
+	payload, err := daemonJobPayload(f.job)
+	if err != nil {
+		t.Fatal(err)
+	}
+	job, payload, owned, err := f.worker.routeReviewChecks(f.ctx, f.job, payload)
+	if err != nil || !owned || strings.Contains(payload.Instructions, mergedTreeReviewNotice) {
+		t.Fatalf("plain route: owned=%v err=%v notice present=%v", owned, err, strings.Contains(payload.Instructions, mergedTreeReviewNotice))
+	}
+	appendReviewChecksConfig(t, f.paths, "checks_upload = \"merged-tree\"\n")
+	for range 2 {
+		job, payload, owned, err = f.worker.routeReviewChecks(f.ctx, job, payload)
+		if err != nil || !owned {
+			t.Fatalf("merged-tree route: owned=%v err=%v", owned, err)
+		}
+	}
+	stored, err := f.store.GetJob(f.ctx, f.job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	storedPayload, err := daemonJobPayload(stored)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Count(storedPayload.Instructions, mergedTreeReviewNotice); got != 1 || !strings.HasPrefix(storedPayload.Instructions, "review the exact head") {
+		t.Fatalf("stored instructions carry the notice %d times, want once after the original brief:\n%s", got, storedPayload.Instructions)
+	}
+}
+
 // checks_provider = "sandboxd" is adopted by a review that names no provider.
 func TestReviewChecksRoutingProducerReviewAdoptsSandboxdProvider(t *testing.T) {
 	sandboxdKey := t.TempDir() + "/sandboxd.key"

@@ -294,14 +294,24 @@ func (w jobWorker) provisionExecutionBackend(ctx context.Context, backend execba
 	materials := execbackend.Materials{SourceWorktree: checkout}
 	var sourcePlan *remoteReviewSourcePlan
 	if backend == execbackend.Remote && strings.EqualFold(job.Type, "review") {
-		if !config.IsSandboxdProvider(cfg.Provider) {
+		mergedTree, cleanup, err := w.mergedTreeReviewSourceFor(ctx, job)
+		if err != nil {
+			return nil, nil, nil, nil, fmt.Errorf("prepare E2B review source: %w", err)
+		}
+		switch {
+		case mergedTree != nil:
+			// Synced inside the attempt loop below; nothing outlives it.
+			defer cleanup()
+			materials.SourceWorktree = ""
+			materials.MergedTree = mergedTree
+		case !config.IsSandboxdProvider(cfg.Provider):
 			var err error
 			sourcePlan, err = w.prepareRemoteReviewSource(ctx, job, cfg, ttl)
 			if err != nil {
 				return nil, nil, nil, nil, fmt.Errorf("prepare E2B review source: %w", err)
 			}
 			materials.SourceWorktree = ""
-		} else {
+		default:
 			diffBase, err := w.remoteReviewDiffBaseHEAD(ctx, job, checkout)
 			if err != nil {
 				return nil, nil, nil, nil, fmt.Errorf("resolve review diff base for job %s: %w", job.ID, err)

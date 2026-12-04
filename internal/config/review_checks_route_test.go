@@ -113,6 +113,60 @@ func TestReviewChecksKeysAreRepositoryScoped(t *testing.T) {
 	}
 }
 
+// #2861: the merged-tree upload and its exclude and gate keys, and every way
+// a repository can declare them wrongly (each refused on that repository).
+func TestReviewChecksMergedTreeUpload(t *testing.T) {
+	paths := writeReviewChecksConfig(t, `[repos."o/efm".review]
+checks_backend = "remote"
+checks_upload = "merged-tree"
+checks_upload_exclude = ["output/", "data//raw/"]
+checks_upload_gate_command = "/opt/gate.sh"
+
+[repos."o/badvalue".review]
+checks_backend = "remote"
+checks_upload = "tarball"
+
+[repos."o/noupload".review]
+checks_backend = "remote"
+checks_upload_exclude = ["output/"]
+
+[repos."o/escape".review]
+checks_backend = "remote"
+checks_upload = "merged-tree"
+checks_upload_exclude = ["../x"]
+
+[repos."o/relgate".review]
+checks_backend = "remote"
+checks_upload = "merged-tree"
+checks_upload_gate_command = "gate.sh"
+
+[repos."o/nobackend".review]
+checks_upload = "merged-tree"
+`)
+	cfg, err := LoadReviewConfig(paths)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	route, err := cfg.ChecksRoute("o/efm")
+	if err != nil || route.Upload != ReviewChecksUploadMergedTree || strings.Join(route.UploadExclude, ",") != "output,data/raw" || route.UploadGateCommand != "/opt/gate.sh" {
+		t.Fatalf("o/efm route = %+v, %v", route, err)
+	}
+	for repo, want := range map[string]string{
+		"o/badvalue":  `unsupported checks_upload "tarball"`,
+		"o/noupload":  "require checks_upload",
+		"o/escape":    "inside the repository",
+		"o/relgate":   "absolute path",
+		"o/nobackend": "require checks_backend",
+	} {
+		if _, err := cfg.ChecksRoute(repo); err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("%s route error = %v; want %q", repo, err, want)
+		}
+	}
+	if _, err := LoadReviewConfig(writeReviewChecksConfig(t, "[review]\nchecks_upload = \"merged-tree\"\n")); err == nil || !strings.Contains(err.Error(), "repository-scoped") {
+		t.Fatalf("global checks_upload error = %v", err)
+	}
+}
+
 func TestRemoteExecCostPerHourParses(t *testing.T) {
 	paths := writeReviewChecksConfig(t, "")
 	content, err := os.ReadFile(paths.ConfigFile)
