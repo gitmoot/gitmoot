@@ -84,6 +84,56 @@ func TestListPendingQueuedJobsDecodesOnlyItsScope(t *testing.T) {
 	}
 }
 
+// Repo membership reads the projected jobs.repo column (#2864): a stored job
+// answers queuedJobMatchesRepo and candidateBelongsToRepo without decoding its
+// payload. A job whose column is empty falls back to the decode, so a value
+// built without the column still matches, and an unreadable payload matches
+// nothing, as before.
+func TestRepoMembershipReadsTheRepoColumn(t *testing.T) {
+	ctx, worker := queuedListingFixture(t, 2, 2)
+	store := worker.Store
+	// A bad type outside the projection: the full decode fails, the column
+	// still carries the repo. It now matches its repo and fails at its real
+	// decode, like any job of that repo.
+	if err := store.CreateJobWithEvent(ctx, db.Job{ID: "typed-wrong", Agent: "worker", Type: "ask", State: string(workflow.JobQueued),
+		Payload: `{"repo":"owner/repo-1","instructions":7}`}, db.JobEvent{Kind: string(workflow.JobQueued), Message: "seed"}); err != nil {
+		t.Fatal(err)
+	}
+	stored := map[string]string{"job-0-0": "owner/repo-0", "job-1-1": "owner/repo-1", "typed-wrong": "owner/repo-1"}
+	var cand tickCandidates
+	decodes := countDecodes(func() {
+		for id, repo := range stored {
+			job, err := store.GetJob(ctx, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, filter := range []string{"owner/repo-0", "owner/repo-1"} {
+				if got := queuedJobMatchesRepo(job, filter); got != (filter == repo) {
+					t.Fatalf("queuedJobMatchesRepo(%s, %s) = %v", id, filter, got)
+				}
+				got, err := cand.candidateBelongsToRepo(ctx, store, id, filter)
+				if err != nil || got != (filter == repo) {
+					t.Fatalf("candidateBelongsToRepo(%s, %s) = %v, %v", id, filter, got, err)
+				}
+			}
+		}
+	})
+	if decodes != 0 {
+		t.Fatalf("repo membership of stored jobs decoded %d payloads, want 0", decodes)
+	}
+	unprojected := db.Job{ID: "built", Payload: `{"repo":"owner/repo-0"}`}
+	if fallback := countDecodes(func() {
+		if !queuedJobMatchesRepo(unprojected, "owner/repo-0") {
+			t.Fatal("a job without the column did not match its payload's repo")
+		}
+	}); fallback != 1 {
+		t.Fatalf("a job without the column decoded %d payloads, want the 1 fallback", fallback)
+	}
+	if queuedJobMatchesRepo(db.Job{ID: "broken", Payload: `{`}, "owner/repo-0") {
+		t.Fatal("an unreadable payload without the column matched a repo")
+	}
+}
+
 // BenchmarkListPendingQueuedJobs measures one dispatch pass for one repository
 // of a home with 10 repositories; decodes/op is the payload decodes per pass.
 func BenchmarkListPendingQueuedJobs(b *testing.B) {

@@ -1493,9 +1493,7 @@ func (c *tickCandidates) candidateBelongsToRepo(ctx context.Context, store *db.S
 		case err != nil:
 			return false, err
 		default:
-			if payload, err := daemonJobPayload(job); err == nil {
-				owner.repo = payload.Repo
-			}
+			owner.repo, _ = jobRepo(job)
 		}
 		if c.candidateRepos == nil {
 			c.candidateRepos = map[string]candidateJobRepo{}
@@ -3946,8 +3944,29 @@ func queuedJobMatchesRepo(job db.Job, repoFilter string) bool {
 	if repoFilter == "" {
 		return true
 	}
+	repo, ok := jobRepo(job)
+	return ok && repo == repoFilter
+}
+
+// jobRepo returns job's repo from the projected jobs.repo column (#2864), so
+// repo-membership checks do not decode the whole payload. An empty column, a
+// payload the projection could not read or a job with no repo, falls back to
+// the payload decode; ok is false only when that decode fails, which matches
+// no repo, as before.
+//
+// The column is the payload's repo exactly (#2735 projects it on every insert
+// and payload write). The one difference from decoding: a payload with a bad
+// type in a field outside the projection now matches its repo here and fails
+// later, at its real decode, like any other job of that repo.
+func jobRepo(job db.Job) (string, bool) {
+	if job.Repo != "" {
+		return job.Repo, true
+	}
 	payload, err := daemonJobPayload(job)
-	return err == nil && queuedPayloadMatchesRepo(payload, repoFilter)
+	if err != nil {
+		return "", false
+	}
+	return payload.Repo, true
 }
 
 // queuedPayloadMatchesRepo is queuedJobMatchesRepo for a caller that already
