@@ -25,48 +25,116 @@ type mountEntry struct {
 	source     string
 }
 
-// WorktreeStorageDevice measures a path (or its nearest existing ancestor)
-// through a pinned descriptor. network is true only when the path is on the
-// sshfs mount one of roots declares (the active root or a retired one, #2763),
-// each proven independently; never for a local mount. No pathname lookup of a
-// root is performed. The caller must omit this path, not delete its device from
-// other paths.
-func WorktreeStorageDevice(path string, roots ...config.WorktreeRoot) (device uint64, network bool, err error) {
-	var fd int
-	for p := filepath.Clean(path); ; p = filepath.Dir(p) {
-		fd, err = unix.Open(p, unix.O_PATH|unix.O_CLOEXEC, 0)
-		if err == nil {
-			break
-		}
-		if !errors.Is(err, unix.ENOENT) || p == filepath.Dir(p) {
-			return 0, false, fmt.Errorf("resolve device for %s: %w", path, err)
-		}
-	}
-	defer unix.Close(fd)
-	var st unix.Stat_t
-	if err := unix.Fstat(fd, &st); err != nil {
-		return 0, false, err
-	}
-	for _, root := range roots {
-		if worktreeNetworkFD(fd, root) {
-			return uint64(st.Dev), true, nil
-		}
-	}
-	return uint64(st.Dev), false, nil
+// StorageDevice is one measured path: its device, and whether it is on the
+// sshfs mount a declared root names.
+type StorageDevice struct {
+	Device  uint64
+	Network bool
 }
 
-// The descriptor pins both the inode and mount while the local mount table is
-// read. Unmount/replacement cannot retarget it to the directory underneath or
-// recycle its mount ID. Config is a caller-owned snapshot, not reloaded here.
-func worktreeNetworkFD(fd int, cfg config.WorktreeRoot) bool {
+// storageDeviceBatch bounds how many descriptors WorktreeStorageDevices holds
+// open at once; the mount table is read once per batch.
+const storageDeviceBatch = 64
+
+// WorktreeStorageDevice measures one path; see WorktreeStorageDevices.
+func WorktreeStorageDevice(path string, roots ...config.WorktreeRoot) (device uint64, network bool, err error) {
+	measured, err := WorktreeStorageDevices([]string{path}, roots...)
+	if err != nil {
+		return 0, false, err
+	}
+	return measured[0].Device, measured[0].Network, nil
+}
+
+// WorktreeStorageDevices measures each path (or its nearest existing
+// ancestor) through a pinned descriptor, in order. Network is true only when
+// the path is on the sshfs mount one of roots declares (the active root or a
+// retired one, #2763), each proven independently; never for a local mount. No
+// pathname lookup of a root is performed. The caller must omit a network
+// path, not delete its device from other paths.
+//
+// The local mount table is read once per batch of descriptors, while every
+// descriptor of the batch is held open, instead of once per path and root:
+// the table is about 94 KB on this host and the kernel renders it on every
+// read, which made the janitor's per-review measurement the daemon's largest
+// single CPU cost (#2862).
+func WorktreeStorageDevices(paths []string, roots ...config.WorktreeRoot) ([]StorageDevice, error) {
+	var network []config.WorktreeRoot
+	for _, root := range roots {
+		if root.Configured() && root.HasMount() && root.MountFSType == "fuse.sshfs" {
+			network = append(network, root)
+		}
+	}
+	out := make([]StorageDevice, len(paths))
+	for start := 0; start < len(paths); start += storageDeviceBatch {
+		end := min(start+storageDeviceBatch, len(paths))
+		if err := measureStorageDevices(paths[start:end], network, out[start:end]); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+func measureStorageDevices(paths []string, network []config.WorktreeRoot, out []StorageDevice) error {
+	fds := make([]int, 0, len(paths))
+	defer func() {
+		for _, fd := range fds {
+			_ = unix.Close(fd)
+		}
+	}()
+	for i, path := range paths {
+		fd, err := openNearestExisting(path)
+		if err != nil {
+			return err
+		}
+		fds = append(fds, fd)
+		var st unix.Stat_t
+		if err := unix.Fstat(fd, &st); err != nil {
+			return err
+		}
+		out[i].Device = uint64(st.Dev)
+	}
+	if len(network) == 0 {
+		return nil
+	}
+	// Read only now, with every descriptor of the batch open: each pins its
+	// inode and mount for the whole comparison below.
+	entries, err := readMountInfo(mountInfoPath)
+	if err != nil {
+		return nil
+	}
+	for i, fd := range fds {
+		for _, root := range network {
+			if worktreeNetworkFD(fd, entries, root) {
+				out[i].Network = true
+				break
+			}
+		}
+	}
+	return nil
+}
+
+func openNearestExisting(path string) (int, error) {
+	for p := filepath.Clean(path); ; p = filepath.Dir(p) {
+		fd, err := unix.Open(p, unix.O_PATH|unix.O_CLOEXEC, 0)
+		if err == nil {
+			return fd, nil
+		}
+		if !errors.Is(err, unix.ENOENT) || p == filepath.Dir(p) {
+			return -1, fmt.Errorf("resolve device for %s: %w", path, err)
+		}
+	}
+}
+
+// worktreeNetworkFD reports whether fd is on cfg's sshfs mount in entries.
+// The descriptor must be open when entries is read: it pins both the inode
+// and mount, so an unmount or replacement cannot retarget it to the directory
+// underneath or recycle its mount ID. Config is a caller-owned snapshot, not
+// reloaded here.
+func worktreeNetworkFD(fd int, entries []mountEntry, cfg config.WorktreeRoot) bool {
 	if !cfg.Configured() || !cfg.HasMount() || cfg.MountFSType != "fuse.sshfs" {
 		return false
 	}
 	id, err := mountIDAt(fd, "", unix.AT_EMPTY_PATH|unix.AT_STATX_DONT_SYNC)
-	if err != nil {
-		return false
-	}
-	entries, err := readMountInfo(mountInfoPath)
 	if err != nil {
 		return false
 	}

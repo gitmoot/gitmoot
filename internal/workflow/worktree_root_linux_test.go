@@ -226,6 +226,47 @@ func TestWorktreeStorageDeviceKeepsUnverifiedAndLocalMounts(t *testing.T) {
 	}
 }
 
+// #2862: a batched measurement answers each path exactly as a single one
+// does, across a batch boundary, with network and local paths interleaved.
+func TestWorktreeStorageDevicesMatchesSingleMeasurementAcrossBatches(t *testing.T) {
+	w := newWorktreeRootWorld(t)
+	placement, err := ResolveWorktreePlacement(w.home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := placement.active
+	w.setMountTable(t, w.mount, "fuse.sshfs", cfg.MountSource, 0)
+	local, err := os.MkdirTemp("/dev/shm", "gm-device-")
+	if err != nil {
+		t.Skipf("separate local mount unavailable: %v", err)
+	}
+	defer os.RemoveAll(local)
+	paths := make([]string, 0, storageDeviceBatch+6)
+	for i := range storageDeviceBatch + 6 {
+		if i%2 == 0 {
+			paths = append(paths, filepath.Join(w.root, fmt.Sprintf("n%d", i)))
+		} else {
+			paths = append(paths, filepath.Join(local, fmt.Sprintf("l%d", i)))
+		}
+	}
+	measured, err := WorktreeStorageDevices(paths, cfg)
+	if err != nil || len(measured) != len(paths) {
+		t.Fatalf("WorktreeStorageDevices = %d results, err=%v; want %d", len(measured), err, len(paths))
+	}
+	for i, path := range paths {
+		dev, network, err := WorktreeStorageDevice(path, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if measured[i] != (StorageDevice{Device: dev, Network: network}) {
+			t.Fatalf("path %d (%s) batched %+v, single {%d %v}", i, path, measured[i], dev, network)
+		}
+		if network != (i%2 == 0) {
+			t.Fatalf("path %d (%s) network=%v, want %v", i, path, network, i%2 == 0)
+		}
+	}
+}
+
 func TestWorktreeStoragePinsIdentityAcrossPathAndConfigReplacement(t *testing.T) {
 	w := newWorktreeRootWorld(t)
 	placement, err := ResolveWorktreePlacement(w.home)
@@ -264,13 +305,17 @@ func TestWorktreeStoragePinsIdentityAcrossPathAndConfigReplacement(t *testing.T)
 	if networkDev == uint64(original.Dev) {
 		t.Skip("fixture requires distinct devices")
 	}
-	if worktreeNetworkFD(fd, cfg) {
+	entries, err := readMountInfo(mountInfoPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if worktreeNetworkFD(fd, entries, cfg) {
 		t.Fatal("path replacement retargeted a pinned LOCAL descriptor")
 	}
 	// Reloading the on-disk config cannot alter the snapshot used by this
 	// admission, nor make the local descriptor match the network mount.
 	w.writeConfig(t, w.root, "different:share", "fuse.sshfs")
-	if worktreeNetworkFD(fd, cfg) {
+	if worktreeNetworkFD(fd, entries, cfg) {
 		t.Fatal("config replacement exempted a pinned local path")
 	}
 	updated, err := ResolveWorktreePlacement(w.home)
