@@ -60,7 +60,7 @@ func livenessTestJob(t *testing.T, id string, pid int) (context.Context, config.
 func runLivenessSamples(t *testing.T, sweep *daemonLivenessSweep, ctx context.Context, store *db.Store, paths config.Paths, now time.Time, quiet time.Duration) {
 	t.Helper()
 	for _, at := range []time.Time{now, now.Add(daemonDeadRuntimeReapAfter)} {
-		if err := sweep.sweepRunningJobLiveness(ctx, store, io.Discard, paths, at, 30*time.Minute, quiet, "owner/repo", ""); err != nil {
+		if err := sweep.sweepRunningJobLiveness(ctx, store, io.Discard, paths, at, 30*time.Minute, quiet, "owner/repo", "", true); err != nil {
 			t.Fatalf("sweep at %s: %v", at, err)
 		}
 	}
@@ -201,7 +201,7 @@ func TestDaemonLivenessSweepPromptlyCancelsOnlyDeadTrackedJob(t *testing.T) {
 	sweep := tracker.liveness
 	sweep.probe = func(int, string) runtimePIDState { return runtimePIDDead }
 	for elapsed := time.Duration(0); elapsed < daemonDeadRuntimeReapAfter; elapsed += daemonWorkerLoopInterval {
-		if err := sweep.sweepRunningJobLiveness(ctx, store, io.Discard, paths, now.Add(elapsed), 30*time.Minute, quiet, "owner/repo", ""); err != nil {
+		if err := sweep.sweepRunningJobLiveness(ctx, store, io.Discard, paths, now.Add(elapsed), 30*time.Minute, quiet, "owner/repo", "", true); err != nil {
 			t.Fatal(err)
 		}
 		select {
@@ -210,7 +210,7 @@ func TestDaemonLivenessSweepPromptlyCancelsOnlyDeadTrackedJob(t *testing.T) {
 		default:
 		}
 	}
-	if err := sweep.sweepRunningJobLiveness(ctx, store, io.Discard, paths, now.Add(daemonDeadRuntimeReapAfter), 30*time.Minute, quiet, "owner/repo", ""); err != nil {
+	if err := sweep.sweepRunningJobLiveness(ctx, store, io.Discard, paths, now.Add(daemonDeadRuntimeReapAfter), 30*time.Minute, quiet, "owner/repo", "", true); err != nil {
 		t.Fatal(err)
 	}
 	select {

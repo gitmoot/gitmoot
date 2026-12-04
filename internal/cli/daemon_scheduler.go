@@ -2304,7 +2304,7 @@ func runDaemonWorkerTickTracked(ctx context.Context, store *db.Store, worker job
 	if tracker != nil && tracker.liveness != nil {
 		liveness = tracker.liveness
 	}
-	if err := liveness.sweepRunningJobLiveness(ctx, store, stdout, paths, now, staleAfter, quietAfter, repoFilter, rootFilter); err != nil {
+	if err := liveness.sweepRunningJobLiveness(ctx, store, stdout, paths, now, staleAfter, quietAfter, repoFilter, rootFilter, worker.jobScope.trusted()); err != nil {
 		return err
 	}
 	tracker.orphanedClaimSweep().sweep(ctx, store, stdout, now)

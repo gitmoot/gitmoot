@@ -131,7 +131,8 @@ type Job struct {
 	// from payload.workflow_id for indexed grouping and filtering.
 	WorkflowID string `json:"workflow_id,omitempty"`
 	// Repo/PullRequest are lightweight workflow-list projections. General job
-	// readers leave them empty because their payload already carries these values.
+	// readers leave them empty because their payload already carries these
+	// values; ListRunningJobsUpdatedBefore fills Repo for the liveness sweep.
 	Repo                   string `json:"repo,omitempty"`
 	PullRequest            int    `json:"pull_request,omitempty"`
 	BlockerRetryAt         string `json:"blocker_retry_at,omitempty"`

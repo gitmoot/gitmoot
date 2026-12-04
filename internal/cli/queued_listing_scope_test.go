@@ -84,6 +84,49 @@ func TestListPendingQueuedJobsDecodesOnlyItsScope(t *testing.T) {
 	}
 }
 
+// The liveness sweep reads a running job's repo from the projected jobs.repo
+// column once the startup repair has verified it (#2864): rows from
+// ListRunningJobsUpdatedBefore answer membership without a payload decode.
+// Before that, a stale legacy projection must not decide: the payload wins,
+// so the repair-pending case of #2735 still lists the job under its real repo.
+func TestRunningJobRepoMembershipReadsTheColumnOnceTrusted(t *testing.T) {
+	ctx, worker := queuedListingFixture(t, 0, 0)
+	store := worker.Store
+	want := map[string]string{"run-0": "owner/repo-0", "run-1": "owner/repo-1"}
+	for id, repo := range want {
+		if err := store.CreateJobWithEvent(ctx, db.Job{ID: id, Agent: "worker", Type: "ask", State: string(workflow.JobRunning),
+			Payload: fmt.Sprintf(`{"repo":%q}`, repo)}, db.JobEvent{Kind: string(workflow.JobRunning), Message: "seed"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	running, err := store.ListRunningJobsUpdatedBefore(ctx, time.Now().Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(running) != len(want) {
+		t.Fatalf("listed %d running jobs, want %d", len(running), len(want))
+	}
+	decodes := countDecodes(func() {
+		for _, job := range running {
+			for _, filter := range []string{"owner/repo-0", "owner/repo-1"} {
+				if got := runningJobMatchesRepo(job, filter, true); got != (filter == want[job.ID]) {
+					t.Fatalf("runningJobMatchesRepo(%s, %s, trusted) = %v", job.ID, filter, got)
+				}
+			}
+		}
+	})
+	if decodes != 0 {
+		t.Fatalf("trusted membership of listed running jobs decoded %d payloads, want 0", decodes)
+	}
+	stale := db.Job{ID: "stale", Repo: "owner/a", Payload: `{"repo":"owner/b"}`}
+	if !runningJobMatchesRepo(stale, "owner/b", false) || runningJobMatchesRepo(stale, "owner/a", false) {
+		t.Fatal("before the repair verified the column, a stale projection decided membership instead of the payload")
+	}
+	if unprojected := (db.Job{ID: "built", Payload: `{"repo":"owner/b"}`}); !runningJobMatchesRepo(unprojected, "owner/b", true) {
+		t.Fatal("a job without the column did not match its payload's repo")
+	}
+}
+
 // BenchmarkListPendingQueuedJobs measures one dispatch pass for one repository
 // of a home with 10 repositories; decodes/op is the payload decodes per pass.
 func BenchmarkListPendingQueuedJobs(b *testing.B) {
