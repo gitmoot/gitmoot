@@ -607,6 +607,13 @@ func drainFreshReplyWakeOutbox(ctx context.Context, store wakeOutboxStore, hold 
 			}
 			if err := pass.drainGroup(ctx, items, now); err != nil {
 				errs = append(errs, err)
+				// Same boundary as the full pass: only a recorded
+				// recipient-local failure lets the step continue; anything
+				// else leaves the remaining groups pending for the full pass.
+				var recorded wakeOutcomeRecordedError
+				if !errors.As(err, &recorded) {
+					return errors.Join(errs...)
+				}
 			}
 		}
 	}

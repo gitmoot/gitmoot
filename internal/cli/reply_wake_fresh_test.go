@@ -275,6 +275,69 @@ func TestReplyWakeFullPassStopsWhenAnOutcomeWriteFails(t *testing.T) {
 	}
 }
 
+// failOutcomeWrite makes every terminal 'failed' outcome write rejected.
+func failOutcomeWrite(t *testing.T, home string) {
+	t.Helper()
+	raw, err := sql.Open("sqlite", config.PathsForHome(home).Database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	if _, err := raw.Exec(`CREATE TRIGGER reject_failed_wake_outcome_fresh BEFORE UPDATE OF state ON wake_outbox
+		WHEN NEW.state = 'failed' BEGIN SELECT RAISE(ABORT, 'forced outcome write failure'); END;`); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Round-4 finding 1: the fresh step stops claiming after a lost outcome write,
+// leaving later groups pending for the full pass.
+func TestReplyWakeFreshStepStopsWhenAnOutcomeWriteFails(t *testing.T) {
+	store, sink, wake, home := replyWakeTestHarness(t, []replyWakeTestRole{{"owner", "w1:p0"}, {"dev", "w1:p2"}, {"zed", "w1:p3"}})
+	ctx := context.Background()
+	var order []string
+	resolve := orderedProbeResolver(sink, &order, func(string) messageRecipientStatus {
+		return messageRecipientStatus{state: org.StateIdle}
+	})
+	watch := markedWatch(t, store)
+	insertFactFor(t, store, "dev", 200)
+	insertFactFor(t, store, "zed", 300)
+	failOutcomeWrite(t, home)
+	wake.onPrompt = func() error {
+		if wake.pane == "w1:p2" {
+			return errors.New("herdr transport closed")
+		}
+		return nil
+	}
+	err := drainFreshReplyWakeOutbox(ctx, store, time.Nanosecond, resolve, watch)
+	if err == nil || !strings.Contains(err.Error(), "forced outcome write failure") {
+		t.Fatalf("fresh step err = %v, want the lost outcome write reported", err)
+	}
+	if slices.Contains(wake.panes, "w1:p3") || len(pendingRowsFor(t, store, "zed")) != 1 {
+		t.Fatalf("fresh step kept claiming after a lost outcome write: panes=%v order=%v", wake.panes, order)
+	}
+}
+
+// Round-4 finding 2: herdr being unavailable is sink-wide, not the recipient's,
+// so the full pass stops at the first group instead of failing every group.
+func TestReplyWakeFullPassStopsWhenHerdrIsUnavailable(t *testing.T) {
+	store, sink, wake, _ := replyWakeTestHarness(t, []replyWakeTestRole{{"owner", "w1:p0"}, {"dev", "w1:p2"}, {"zed", "w1:p3"}})
+	ctx := context.Background()
+	var order []string
+	resolve := orderedProbeResolver(sink, &order, func(string) messageRecipientStatus {
+		return messageRecipientStatus{state: org.StateIdle}
+	})
+	insertFactFor(t, store, "dev", 200)
+	insertFactFor(t, store, "zed", 300)
+	wake.unavailable = true
+	_, err := drainReplyWakeOutboxWithHealth(ctx, store, time.Now().Add(time.Hour), time.Second, resolve)
+	if err == nil || !strings.Contains(err.Error(), "herdr unavailable") {
+		t.Fatalf("full pass err = %v, want herdr unavailable", err)
+	}
+	if pending := len(pendingRowsFor(t, store, "dev")) + len(pendingRowsFor(t, store, "zed")); pending != 1 {
+		t.Fatalf("pending rows = %d after a herdr outage, want the second group left pending (order=%v)", pending, order)
+	}
+}
+
 // Round-1 finding 3: the fresh step never delivers an owner row, even when it
 // cannot read the Owner Gram sender: owner wakes stay on the full Gram path.
 func TestReplyWakeFreshStepNeverDeliversAnOwnerWakeToAPane(t *testing.T) {
