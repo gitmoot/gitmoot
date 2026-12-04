@@ -147,19 +147,27 @@ type inflightJobTracker struct {
 	// for an older waiter of another repo, so freed slots go to the oldest
 	// waiting job across repos rather than to whichever pass looks first.
 	hostWaiters map[string]hostSlotWaiter
+	// workers and repoConcurrency are the dispatch limits as of the latest
+	// sweep's config read (setDispatchLimits): --workers and the
+	// [repos."owner/repo"] overrides each repo tick resolves its limit from.
+	// A waiter's ceilings are evaluated from them at admission time, never
+	// stored with it, so a warm reload re-bounds every standing waiter at
+	// once. workers <= 0 (no sweep yet) means unknown: a waiter keeps nothing.
+	workers         int
+	repoConcurrency []config.RepoConcurrency
 }
 
-// hostSlotWaiter is one repo's entry in inflightJobTracker.hostWaiters: the
-// job, its place in the queue, and what it needs to start, so a slot is kept
-// for it only while it could take one (see hostSlotFreeLocked).
+// hostSlotWaiter is one repo's entry in inflightJobTracker.hostWaiters: facts
+// about the job only (its place in the queue, its lane and the keys it would
+// take). It carries no limit: whether it may keep a slot is decided live, from
+// the tracker's current limits and in-flight state (see hostSlotFreeLocked).
 type hostSlotWaiter struct {
 	repo  string
 	jobID string
 	order queueOrder
-	// hostCap and repoLimit are the waiter's own ceilings: the host cap its
-	// repo's passes admit against and its repo's local limit (max_parallel or
-	// --workers).
-	hostCap, repoLimit int
+	// remote is whether the job's payload pins the remote lane: it needs no
+	// host slot whenever that lane is on.
+	remote bool
 	// checkoutKey and runtimeKey are the keys the job would take.
 	checkoutKey, runtimeKey string
 	seen                    time.Time
@@ -184,11 +192,16 @@ func (o queueOrder) before(other queueOrder) bool {
 	return o.seq < other.seq
 }
 
-// hostSlotWaiterTTL drops a waiter its repo stopped refreshing (the repo was
-// disabled, or its tick fails before dispatch), so it cannot hold a slot for a
-// job that will never take it. Every look at the repo refreshes it: once per
-// sweep, and every poolRequeryInterval while its pool pass is live.
-const hostSlotWaiterTTL = 5 * time.Minute
+// hostSlotWaiterTTL bounds what a waiter its repo stopped refreshing can cost:
+// the slot it keeps idles for at most this long. Every look at a repo with a
+// standing waiter refreshes it: each sweep (daemonWorkerLoopInterval, 1s) and,
+// while its pool pass is live, each requery (poolRequeryDefaultInterval, 2s).
+// Two missed requeries plus a sweep of slack (5s), so a live waiter never
+// expires between refreshes while a stale one (repo disabled, tick failing
+// before dispatch, a pass that stopped selecting without dropping it) frees
+// its slot within a few seconds. A sweep slower than this only lets waiters
+// lapse, which degrades to first-look dispatch, never to an idle slot.
+const hostSlotWaiterTTL = 2*poolRequeryDefaultInterval + daemonWorkerLoopInterval
 
 // newInflightJobTracker takes the SUPERVISOR context, which is cancelled by
 // SIGINT/SIGTERM, and deliberately does NOT derive the job run context from
@@ -282,10 +295,9 @@ func (t *inflightJobTracker) beginWithinLane(hostCap int, remote bool, jobID str
 		return false, false
 	}
 	remote = remote && t.remoteCap > 0
-	_, remoteInFlight := t.laneTotalsLocked()
 	switch {
 	case remote:
-		if remoteInFlight >= t.remoteCap {
+		if _, remoteInFlight := t.laneTotalsLocked(); remoteInFlight >= t.remoteCap {
 			return false, false
 		}
 	case hostCap > 0:
@@ -315,10 +327,11 @@ func (t *inflightJobTracker) beginWithinLane(hostCap int, remote bool, jobID str
 // slots. Each local job in flight holds a slot. So does each live waiter of
 // another repo queued before it, but only a waiter that could take a slot
 // itself: walked oldest first, a waiter keeps a slot while the slots held so
-// far are below its own host cap and waiterCanStartLocked holds. A waiter that
-// could not start keeps nothing, so a kept slot never idles the host while a
-// job that could use it waits. A nil queued counts every live waiter of
-// another repo, the most a job of repo can face. Caller holds t.mu.
+// far are below its repo's host cap and waiterCanStartLocked holds, both
+// evaluated now from the tracker's current limits. A waiter that could not
+// start keeps nothing, so a kept slot never idles the host while a job that
+// could use it waits. A nil queued counts every live waiter of another repo,
+// the most a job of repo can face. Caller holds t.mu.
 func (t *inflightJobTracker) hostSlotFreeLocked(hostCap int, repo string, queued *queueOrder, now time.Time) bool {
 	if hostCap <= 0 {
 		return true
@@ -338,30 +351,52 @@ func (t *inflightJobTracker) hostSlotFreeLocked(hostCap int, repo string, queued
 	}
 	sort.Slice(older, func(i, j int) bool { return older[i].order.before(older[j].order) })
 	for _, waiter := range older {
-		if held < waiter.hostCap && t.waiterCanStartLocked(waiter) {
+		repoLimit, waiterHostCap, known := t.repoCeilingsLocked(waiter.repo)
+		if known && held < waiterHostCap && t.waiterCanStartLocked(waiter, repoLimit) {
 			held++
 		}
 	}
 	return held < hostCap
 }
 
-// waiterCanStartLocked reports whether waiter's repo could start it but for
-// the host: the repo runs fewer local jobs than its own limit, and the job's
+// repoCeilingsLocked is repo's current local limit and host cap, resolved
+// exactly as its tick resolves them for dispatch (resolveRepoScheduler, then
+// dispatchQueuedJobsTracked's max(--workers, limit)), from the latest sweep's
+// limits. known is false before any sweep set them. Caller holds t.mu.
+func (t *inflightJobTracker) repoCeilingsLocked(repo string) (limit, hostCap int, known bool) {
+	if t.workers <= 0 {
+		return 0, 0, false
+	}
+	limit, _ = repoSchedulerFrom(t.repoConcurrency, repo, t.workers, false)
+	return limit, max(t.workers, limit), true
+}
+
+// setDispatchLimits records the sweep's --workers and per-repo overrides, the
+// limits every repo tick of the sweep dispatches under (see repoCeilingsLocked).
+func (t *inflightJobTracker) setDispatchLimits(workers int, repoConcurrency []config.RepoConcurrency) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.workers, t.repoConcurrency = workers, repoConcurrency
+}
+
+// waiterCanStartLocked reports whether waiter's repo could start it now but
+// for the host: it needs a host slot (the remote lane is off or the job is
+// local), the repo runs fewer local jobs than repoLimit, and the job's
 // checkout and runtime session are free. Caller holds t.mu.
-func (t *inflightJobTracker) waiterCanStartLocked(waiter hostSlotWaiter) bool {
+func (t *inflightJobTracker) waiterCanStartLocked(waiter hostSlotWaiter, repoLimit int) bool {
+	if waiter.remote && t.remoteCap > 0 {
+		return false
+	}
 	if waiter.checkoutKey != "" && (t.checkouts[waiter.checkoutKey] > 0 || t.reserved[waiter.checkoutKey] > 0) {
 		return false
 	}
 	if waiter.runtimeKey != "" && t.runtimes[waiter.runtimeKey] > 0 {
 		return false
 	}
-	local := 0
-	for _, dispatch := range t.jobs {
-		if dispatch.repo == waiter.repo && !dispatch.remote {
-			local++
-		}
-	}
-	return local < waiter.repoLimit
+	return t.inflightLocalLocked(waiter.repo) < repoLimit
 }
 
 // hostSlotFor reports whether a host slot is free for job of repo under
@@ -390,8 +425,10 @@ func (t *inflightJobTracker) hostSlotsHeld(hostCap int, repo string) bool {
 }
 
 // touchHostWaiter refreshes repo's host-slot waiter, reporting whether repo
-// has one. A pass that finds no host slot refreshes its standing waiter this
-// way instead of rescanning the queue to name it again.
+// has a live one. A pass that finds no host slot refreshes its standing
+// waiter this way instead of rescanning the queue to name it again. An
+// expired waiter is dropped here, not renewed: only a fresh look at the queue
+// may name it again.
 func (t *inflightJobTracker) touchHostWaiter(repo string) bool {
 	if t == nil {
 		return false
@@ -402,15 +439,21 @@ func (t *inflightJobTracker) touchHostWaiter(repo string) bool {
 	if !ok {
 		return false
 	}
-	waiter.seen = time.Now()
+	now := time.Now()
+	if now.Sub(waiter.seen) > hostSlotWaiterTTL {
+		delete(t.hostWaiters, repo)
+		return false
+	}
+	waiter.seen = now
 	t.hostWaiters[repo] = waiter
 	return true
 }
 
 // noteHostWaiter makes waiter repo's host-slot waiter when no host slot is
-// free for it, and clears repo's waiter otherwise. A nil waiter clears it.
-// Expired waiters of every repo are dropped here.
-func (t *inflightJobTracker) noteHostWaiter(repo string, waiter *hostSlotWaiter) {
+// free for it under hostCap (the cap repo's pass admits against), and clears
+// repo's waiter otherwise. A nil waiter clears it. Expired waiters of every
+// repo are dropped here.
+func (t *inflightJobTracker) noteHostWaiter(repo string, hostCap int, waiter *hostSlotWaiter) {
 	if t == nil {
 		return
 	}
@@ -422,11 +465,11 @@ func (t *inflightJobTracker) noteHostWaiter(repo string, waiter *hostSlotWaiter)
 			delete(t.hostWaiters, waiterRepo)
 		}
 	}
-	if waiter == nil || waiter.hostCap <= 0 {
+	if waiter == nil || hostCap <= 0 {
 		delete(t.hostWaiters, repo)
 		return
 	}
-	if t.hostSlotFreeLocked(waiter.hostCap, repo, &waiter.order, now) {
+	if t.hostSlotFreeLocked(hostCap, repo, &waiter.order, now) {
 		// A slot is free for it: if it did not start, something other than
 		// the host held it (memory admission, a lost race), and keeping a slot
 		// for it would only idle that slot.
@@ -435,6 +478,18 @@ func (t *inflightJobTracker) noteHostWaiter(repo string, waiter *hostSlotWaiter)
 	}
 	waiter.repo, waiter.seen = repo, now
 	t.hostWaiters[repo] = *waiter
+}
+
+// dropHostWaiter clears repo's host-slot waiter (#2827). A pass that stops
+// selecting work for repo calls it at that point: a waiter nobody will start
+// must not keep a slot from other repos while the pass drains its workers.
+func (t *inflightJobTracker) dropHostWaiter(repo string) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	delete(t.hostWaiters, repo)
 }
 
 // dropHostWaiterUnlessPool clears repo's host-slot waiter unless a live pool
@@ -464,27 +519,27 @@ func noteHostSlotWaiter(ctx context.Context, store *db.Store, tracker *inflightJ
 		return
 	}
 	if repoLimit-tracker.inflightLocal(repo) <= 0 || !tracker.hostSlotsHeld(hostCap, repo) {
-		tracker.noteHostWaiter(repo, nil)
+		tracker.noteHostWaiter(repo, hostCap, nil)
 		return
 	}
 	checkouts, runtimes := tracker.seeds()
 	selector := queuedJobResourceSelector{checkouts: checkouts, runtimes: runtimes, reviews: map[string]string{}}
 	for i := range pending {
 		job := &pending[i]
-		if tracker.inflightJob(job.ID) || (laneOn && queuedJobUsesRemoteLane(*job)) {
+		remote := queuedJobUsesRemoteLane(*job)
+		if tracker.inflightJob(job.ID) || (laneOn && remote) {
 			continue
 		}
 		claim := queuedJobResourceClaimFor(ctx, store, *job)
 		if clause, _ := selector.resourceDecline(claim); clause == "" {
-			tracker.noteHostWaiter(repo, &hostSlotWaiter{
-				jobID: job.ID, order: jobQueueOrder(*job),
-				hostCap: hostCap, repoLimit: repoLimit,
+			tracker.noteHostWaiter(repo, hostCap, &hostSlotWaiter{
+				jobID: job.ID, order: jobQueueOrder(*job), remote: remote,
 				checkoutKey: claim.checkoutKey, runtimeKey: claim.runtimeKey,
 			})
 			return
 		}
 	}
-	tracker.noteHostWaiter(repo, nil)
+	tracker.noteHostWaiter(repo, hostCap, nil)
 }
 
 // laneTotalsLocked counts in-flight jobs per lane. Caller holds t.mu.
@@ -658,6 +713,11 @@ func (t *inflightJobTracker) inflightLocal(repo string) int {
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	return t.inflightLocalLocked(repo)
+}
+
+// inflightLocalLocked is inflightLocal for a caller holding t.mu.
+func (t *inflightJobTracker) inflightLocalLocked(repo string) int {
 	n := 0
 	for _, dispatch := range t.jobs {
 		if dispatch.repo == repo && !dispatch.remote {
@@ -1278,6 +1338,8 @@ func dispatchQueuedJobsTracked(ctx context.Context, worker jobWorker, limit int,
 
 	pending, err := listPendingQueuedJobs(ctx, worker, repoFilter, rootFilter, true)
 	if err != nil {
+		// #2827: this pass selects nothing, so its waiter must not keep a slot.
+		tracker.dropHostWaiter(repoFilter)
 		return err
 	}
 	// Drop jobs this process is already running: a freshly dispatched job stays

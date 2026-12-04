@@ -2485,6 +2485,7 @@ func runEnabledRepoWorkerTicksTracked(ctx context.Context, store *db.Store, work
 	// never sits in front of a repo that could have dispatched immediately.
 	var forced []db.Repo
 	refreshRemoteLaneCap(worker, tracker)
+	refreshDispatchLimits(worker, tracker, workers)
 	for _, repo := range repos {
 		if !repo.Enabled {
 			continue
@@ -3077,7 +3078,10 @@ func runQueuedJobsForRepoPool(ctx context.Context, worker jobWorker, limit int, 
 // the repo has no dispatch slots; the bound caps its FREQUENCY, not its size.
 //
 // A var, not a const, so tests can shorten it; production never reassigns it.
-var poolRequeryInterval = 2 * time.Second
+var poolRequeryInterval = poolRequeryDefaultInterval
+
+// poolRequeryDefaultInterval is poolRequeryInterval's production value.
+const poolRequeryDefaultInterval = 2 * time.Second
 
 // poolIsolationRetryBackoff / poolIsolationRetryBackoffMax pace a FAILING
 // allocatePoolIsolationWorktree retry inside one live pass. The retry cost is
@@ -3208,6 +3212,8 @@ func runQueuedJobsForRepoPoolTracked(ctx context.Context, worker jobWorker, limi
 	runtimeKeyMemo := map[string]string{}
 	done := make(chan finished, limit)
 	var firstErr error
+	// selectionStopped is set once firstErr ends selection for this pass.
+	selectionStopped := false
 
 	reap := func(f finished) {
 		delete(inflightCheckouts, f.checkoutKey)
@@ -3565,6 +3571,14 @@ func runQueuedJobsForRepoPoolTracked(ctx context.Context, worker jobWorker, limi
 				}
 				noteHostSlotWaiter(ctx, worker.Store, tracker, hostCap, repoFilter, limit, laneOn, pending)
 			}
+		}
+		if firstErr != nil && !selectionStopped {
+			// #2827: from here on this pass only drains its workers and selects
+			// nothing, so its waiter would keep a slot no job of this repo takes
+			// (the repo gets no new pass while this one holds poolRuns). Drop it
+			// now, not when the last worker finishes.
+			selectionStopped = true
+			tracker.dropHostWaiter(repoFilter)
 		}
 
 		if inflight == 0 {

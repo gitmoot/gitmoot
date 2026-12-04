@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"path/filepath"
@@ -445,5 +446,120 @@ func TestPoolIsolationWaitsForHostSlotFairness2827(t *testing.T) {
 	h.release("fair-b-1")
 	if !waitForCondition(t, 3*time.Second, func() bool { return attempts.Load() > 0 }) {
 		t.Fatal("no isolation attempt for fair-a-2 once a host slot was free for it; the scenario never reached the isolation path")
+	}
+}
+
+// TestWaiterFollowsWarmWorkerDecreaseFairness2827: a waiter's ceilings are
+// read live, not stored with it. With workers=2 and repo-a at max_parallel=2,
+// repo-b names a waiter while repo-a fills both slots. A warm reload lowers
+// workers to 1: repo-b's cap is now 1 and the one job still running fills it,
+// so the slot repo-a's finished job frees is repo-a's. A waiter keeping the cap
+// it was named under (2) kept that slot idle for as long as it stood.
+func TestWaiterFollowsWarmWorkerDecreaseFairness2827(t *testing.T) {
+	for _, usePool := range []bool{false, true} {
+		t.Run(fairnessMode(usePool), func(t *testing.T) {
+			h := newFairnessHarness(t, usePool, 2, "owner/repo-a", "owner/repo-b")
+			h.worker.ConfigHome = writeRepoConcurrencyConfigHome(t, "\n[repos.\"owner/repo-a\"]\nmax_parallel = 2\n")
+			h.worker.ConfigHomeExplicit = true
+
+			h.enqueue("fair-a-1", "owner/repo-a", 0, true)
+			h.enqueue("fair-a-2", "owner/repo-a", time.Second, true)
+			h.sweep()
+			h.waitDelivered("fair-a-1", "fair-a-2")
+			h.enqueue("fair-b-1", "owner/repo-b", 2*time.Second, true)
+			h.sweep()
+			h.waitWaiter("owner/repo-b", "fair-b-1")
+
+			h.enqueue("fair-a-3", "owner/repo-a", 3*time.Second, true)
+			h.workers = 1
+			h.release("fair-a-1")
+			h.sweep()
+			if !waitForCondition(t, 2*time.Second, func() bool { return h.delivered("fair-a-3") }) {
+				t.Fatalf("fair-a-3 not dispatched into repo-a's freed slot after workers dropped to 1: repo-b's waiter kept a slot repo-b can no longer use; delivered=%v, repo-b waiter=%q", deliveredSnapshot(h.adapter), h.waiter("owner/repo-b"))
+			}
+			if h.delivered("fair-b-1") {
+				t.Fatalf("fair-b-1 started past repo-b's host cap of 1; delivered=%v", deliveredSnapshot(h.adapter))
+			}
+		})
+	}
+}
+
+// TestErroredPoolDropsItsWaiterFairness2827: a pool pass whose worker failed
+// stops selecting and only drains its other workers. Its waiter must go at
+// that point: repo-a's pass errors on fair-a-1 while fair-a-2 still runs, and
+// the slot fair-a-1 freed belongs to repo-b's job, not to repo-a's waiter
+// nobody will start until fair-a-2 finishes (or the waiter expires).
+func TestErroredPoolDropsItsWaiterFairness2827(t *testing.T) {
+	h := newFairnessHarness(t, true, 3, "owner/repo-a", "owner/repo-b", "owner/repo-c")
+	previous := poolJobRunner
+	poolJobRunner = func(ctx context.Context, worker jobWorker, job db.Job) error {
+		err := previous(ctx, worker, job)
+		if job.ID == "fair-a-1" {
+			return errors.New("fairness probe: worker failed")
+		}
+		return err
+	}
+	t.Cleanup(func() { poolJobRunner = previous })
+
+	h.enqueue("fair-a-1", "owner/repo-a", 0, true)
+	h.enqueue("fair-a-2", "owner/repo-a", time.Second, true)
+	h.enqueue("fair-c-1", "owner/repo-c", 2*time.Second, true)
+	h.sweep()
+	h.waitDelivered("fair-a-1", "fair-a-2", "fair-c-1")
+	h.enqueue("fair-a-3", "owner/repo-a", 3*time.Second, true)
+	h.waitWaiter("owner/repo-a", "fair-a-3")
+	h.enqueue("fair-b-1", "owner/repo-b", 4*time.Second, true)
+
+	h.release("fair-a-1")
+	if !waitForCondition(t, 2*time.Second, func() bool {
+		h.sweep()
+		return h.delivered("fair-b-1")
+	}) {
+		t.Fatalf("fair-b-1 not dispatched into the slot fair-a-1 freed: the errored repo-a pass kept its waiter; delivered=%v, repo-a waiter=%q", deliveredSnapshot(h.adapter), h.waiter("owner/repo-a"))
+	}
+	if h.delivered("fair-a-3") {
+		t.Fatalf("the errored repo-a pass selected fair-a-3; delivered=%v", deliveredSnapshot(h.adapter))
+	}
+}
+
+// TestUnrefreshedWaiterExpiresFairness2827: a waiter its repo stops
+// refreshing (here repo-b is disabled, so no sweep looks at it) keeps its slot
+// for at most hostSlotWaiterTTL after its last refresh, then the slot goes to
+// the next job.
+func TestUnrefreshedWaiterExpiresFairness2827(t *testing.T) {
+	h := newFairnessHarness(t, false, 1, "owner/repo-a", "owner/repo-b")
+	h.enqueue("fair-a-1", "owner/repo-a", 0, true)
+	h.sweep()
+	h.waitDelivered("fair-a-1")
+	h.enqueue("fair-b-1", "owner/repo-b", time.Second, true)
+	h.sweep()
+	h.waitWaiter("owner/repo-b", "fair-b-1")
+	h.tracker.mu.Lock()
+	lastRefresh := h.tracker.hostWaiters["owner/repo-b"].seen
+	h.tracker.mu.Unlock()
+	if err := h.store.SetRepoEnabled(h.ctx, "owner/repo-b", false); err != nil {
+		t.Fatalf("SetRepoEnabled: %v", err)
+	}
+
+	h.enqueue("fair-a-2", "owner/repo-a", 2*time.Second, true)
+	h.release("fair-a-1")
+	h.sweep()
+	if h.delivered("fair-a-2") {
+		t.Fatalf("fair-a-2 took the slot repo-b's live waiter keeps; the scenario does not exercise expiry")
+	}
+	// A stale waiter may idle a slot for a few seconds, never minutes: the
+	// bound is fixed here, not read from hostSlotWaiterTTL, plus one sweep
+	// interval of slack because expiry is observed by a sweep.
+	const staleBound = 5 * time.Second
+	deadline := lastRefresh.Add(staleBound + daemonWorkerLoopInterval)
+	for time.Now().Before(deadline) && !h.delivered("fair-a-2") {
+		h.sweep()
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !waitForCondition(t, 500*time.Millisecond, func() bool { return h.delivered("fair-a-2") }) {
+		t.Fatalf("fair-a-2 not dispatched within %s of repo-b's waiter's last refresh; repo-b waiter=%q", staleBound, h.waiter("owner/repo-b"))
+	}
+	if h.delivered("fair-b-1") {
+		t.Fatalf("fair-b-1 of the disabled repo-b started; delivered=%v", deliveredSnapshot(h.adapter))
 	}
 }
