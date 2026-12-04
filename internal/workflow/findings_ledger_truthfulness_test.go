@@ -612,7 +612,7 @@ func TestSameHeadDischargeResolvesTheLocatorBeforeAccepting(t *testing.T) {
 		calls++
 		return false, nil
 	}}
-	err = EnsureLedgerObligationsObserved(ctx, store, "gitmoot/gitmoot", 1947, head, missing)
+	err = EnsureLedgerObligationsObserved(ctx, store, "gitmoot/gitmoot", 1947, head, missing, nil)
 	if calls == 0 {
 		t.Fatal("PathExistsAtHead was invoked ZERO times at the judged head: the same-head short-circuit is still bypassing locator resolution")
 	}
@@ -623,7 +623,7 @@ func TestSameHeadDischargeResolvesTheLocatorBeforeAccepting(t *testing.T) {
 	// POSITIVE CONTROL, so the guard is not satisfied by refusing everything: the
 	// same row with the path present legitimately answers at its own head.
 	present := LedgerScope{PathExistsAtHead: func(context.Context, string, string) (bool, error) { return true, nil }}
-	if err := EnsureLedgerObligationsObserved(ctx, store, "gitmoot/gitmoot", 1947, head, present); err != nil {
+	if err := EnsureLedgerObligationsObserved(ctx, store, "gitmoot/gitmoot", 1947, head, present, nil); err != nil {
 		t.Fatalf("a same-head answer whose cited path EXISTS was refused: %v", err)
 	}
 }

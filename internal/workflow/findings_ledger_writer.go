@@ -53,6 +53,11 @@ type reviewFindingWire struct {
 	// (#2799). Only an explicit false lets the review round cap defer it; absent
 	// or unreadable counts as in the delta.
 	InDelta *bool `json:"in_delta"`
+	// RegressionVsBase is the reviewer's answer to whether this finding is a
+	// regression against the base branch (behavior that works on base breaks).
+	// From the stop round on, only P0 findings and explicit regression_vs_base:
+	// true findings still block; absent means not a regression.
+	RegressionVsBase regressionVsBaseFlag `json:"regression_vs_base"`
 	// Ledger fields. A reviewer that has read the brief can CONTINUE a prior
 	// finding by citing its uid; absent that, mint-by-default creates a new
 	// finding and the prior one stays unobserved, which is the fail-safe.
@@ -224,12 +229,16 @@ func (e Engine) RecordReviewFindingsToLedger(ctx context.Context, job db.Job, pa
 		skipped++
 		e.recordLedgerSkip(ctx, job.ID, index, reason)
 	}
+	roundCap := payload.Result.RoundCap
+	filed := roundCap.FiledIssues()
 	for index, raw := range payload.Result.Findings {
-		// A finding the review round cap deferred (#2799) is filed as a
-		// follow-up issue instead; recording it would let it hold the merge
-		// through the obligation gate, which is exactly what the cap rules out.
-		if roundCap := payload.Result.RoundCap; roundCap.Defers(index) {
-			skip(index, fmt.Sprintf("deferred by the review round cap (round %d, cap %d) to a follow-up issue", roundCap.Round, roundCap.Cap))
+		// A finding the review round cap or stop round deferred (#2799) is filed
+		// as a follow-up issue instead; recording it would let it hold the merge
+		// through the obligation gate, which is exactly what the deferral rules
+		// out. A deferred finding that continues a prior uid is discharged at
+		// this head by the merge gate reading this verdict (stopRoundDischarges).
+		if _, deferred := filed[index]; deferred {
+			skip(index, fmt.Sprintf("deferred by the review %s (round %d) to a follow-up issue", roundCap.stage(), roundCap.Round))
 			continue
 		}
 		// Field by field (findings_wire_decode.go): an odd shape in one field is

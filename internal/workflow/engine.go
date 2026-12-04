@@ -146,12 +146,15 @@ type Engine struct {
 	// policy, installed by the same wiring, so the two cannot be configured
 	// through different paths and disagree.
 	FindingsAdvisory func(repo string) bool
-	// ReviewRoundCap resolves the repository's review round cap (#2799): from
-	// this review round of a pull request on, a finding blocks only if it is P0
-	// or the delta since the previously reviewed head introduced it. Zero or nil
-	// disables the cap, so a direct Engine construction keeps every finding
-	// blocking.
-	ReviewRoundCap func(repo string) int
+	// ReviewRoundLimits resolves, in one policy lookup, the repository's review
+	// round cap (#2799) and stop round (owner decision 2026-12-04). From the cap
+	// round of a pull request on, a finding blocks only if it is P0, continues
+	// an earlier finding, or the delta since the previously reviewed head
+	// introduced it; from the stop round on, only P0 findings and findings
+	// marked regression_vs_base: true block, and every other open finding goes
+	// into one follow-up issue. A zero limit, or a nil resolver, disables that
+	// stage, so a direct Engine construction keeps every finding blocking.
+	ReviewRoundLimits func(repo string) (roundCap, stopRound int)
 	// PostMergeFollowUpIssue files one GitHub issue for a review follow-up - a
 	// P2 from a post-merge review (#2265), or a finding the review round cap
 	// deferred (#2799) - and returns its URL. The filer appends the UID marker
@@ -529,4 +532,10 @@ type FollowUpIssue struct {
 	Title  string
 	Body   string
 	Labels []string
+	// RequireLabels makes the filer confirm the issue it returns, new or
+	// reused, carries every label in Labels, adding the missing ones once, and
+	// fail when it still does not. The round-cap and stop-round deferrals set
+	// it: their URL is a receipt that relaxes blocking (#2821), so the issue
+	// must carry the labels that route the deferred work.
+	RequireLabels bool
 }

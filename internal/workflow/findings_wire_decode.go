@@ -133,6 +133,26 @@ func decodeReviewFinding(raw json.RawMessage) (reviewFindingWire, error) {
 	return reviewFindingWire{}, fmt.Errorf("finding is a JSON %s, neither an object nor a string", jsonValueKind(trimmed))
 }
 
+// regressionVsBaseFlag is a finding's regression_vs_base. A JSON boolean is
+// read as is, and a quoted "true" also marks a regression, so a formatting slip
+// cannot let a regression stop blocking at the stop round. Any other value is
+// refused, which leaves the flag false and notes the field.
+type regressionVsBaseFlag bool
+
+func (f *regressionVsBaseFlag) UnmarshalJSON(data []byte) error {
+	var flag bool
+	if err := json.Unmarshal(data, &flag); err == nil {
+		*f = regressionVsBaseFlag(flag)
+		return nil
+	}
+	var text string
+	if json.Unmarshal(data, &text) == nil && strings.EqualFold(strings.TrimSpace(text), "true") {
+		*f = true
+		return nil
+	}
+	return fmt.Errorf("value %s is not a boolean", boundedJSONText(data))
+}
+
 // decodeNoteSuffix renders the fields this finding's decode could not take, for
 // a skip reason, so a finding that is still not recorded names the field too.
 func (w reviewFindingWire) decodeNoteSuffix() string {

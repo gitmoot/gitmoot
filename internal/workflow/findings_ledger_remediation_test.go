@@ -46,7 +46,7 @@ func TestLedgerQuotedObservationCannotSilenceAnOpenFinding(t *testing.T) {
 		t.Fatalf("a quoted row must stay recordable for context: %v", err)
 	}
 	for _, head := range []string{headB, headC} {
-		err := EnsureLedgerObligationsObserved(ctx, store, "owner/repo", 7, head, LedgerScope{})
+		err := EnsureLedgerObligationsObserved(ctx, store, "owner/repo", 7, head, LedgerScope{}, nil)
 		if err == nil {
 			t.Fatalf("a QUOTED observation discharged an open finding at %s", head[:6])
 		}
@@ -70,7 +70,7 @@ func TestLedgerExecutedObservationDischargesAtThatHead(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("record answer: %v", err)
 	}
-	if err := EnsureLedgerObligationsObserved(ctx, store, "owner/repo", 7, headB, LedgerScope{}); err != nil {
+	if err := EnsureLedgerObligationsObserved(ctx, store, "owner/repo", 7, headB, LedgerScope{}, nil); err != nil {
 		t.Fatalf("an EXECUTED observation at the head must discharge: %v", err)
 	}
 }
@@ -141,7 +141,7 @@ func TestLedgerStaticDischargeIsReArmedWhenItsLocatorIsGone(t *testing.T) {
 		t.Fatalf("record static answer: %v", err)
 	}
 	gone := LedgerScope{PathExistsAtHead: func(context.Context, string, string) (bool, error) { return false, nil }}
-	err := EnsureLedgerObligationsObserved(ctx, store, "owner/repo", 7, headB, gone)
+	err := EnsureLedgerObligationsObserved(ctx, store, "owner/repo", 7, headB, gone, nil)
 	if err == nil {
 		t.Fatal("a STATIC answer citing a deleted path still counted as an answer")
 	}
@@ -149,7 +149,7 @@ func TestLedgerStaticDischargeIsReArmedWhenItsLocatorIsGone(t *testing.T) {
 		t.Fatalf("refusal does not name the missing locator: %v", err)
 	}
 	present := LedgerScope{PathExistsAtHead: func(context.Context, string, string) (bool, error) { return true, nil }}
-	if err := EnsureLedgerObligationsObserved(ctx, store, "owner/repo", 7, headB, present); err != nil {
+	if err := EnsureLedgerObligationsObserved(ctx, store, "owner/repo", 7, headB, present, nil); err != nil {
 		t.Fatalf("an answer whose locator still exists must stand: %v", err)
 	}
 }
@@ -227,7 +227,7 @@ func TestLedgerFoldIgnoresACallerSuppliedFutureTimestamp(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("record reopen: %v", err)
 	}
-	if err := EnsureLedgerObligationsObserved(ctx, store, "owner/repo", 7, headB, LedgerScope{}); err == nil {
+	if err := EnsureLedgerObligationsObserved(ctx, store, "owner/repo", 7, headB, LedgerScope{}, nil); err == nil {
 		t.Fatal("the future-stamped answer won the fold, so a reopened finding read as answered")
 	}
 	_, bad := store.RecordReviewFindingObservation(ctx, db.ReviewFindingObservation{
@@ -295,7 +295,7 @@ func TestLedgerQuotedMentionDoesNotReopenAnAnsweredFinding(t *testing.T) {
 	}
 	// No diff is supplied, so relevance cannot re-arm it either: the answered
 	// state must survive the quote and the verdict at a fresh head must pass.
-	if err := EnsureLedgerObligationsObserved(ctx, store, "owner/repo", 7, headC, LedgerScope{}); err != nil {
+	if err := EnsureLedgerObligationsObserved(ctx, store, "owner/repo", 7, headC, LedgerScope{}, nil); err != nil {
 		t.Fatalf("a quoted mention reopened an answered finding: %v", err)
 	}
 }
@@ -402,7 +402,7 @@ func TestLedgerScopeDegradesWhenLocatorResolverIsAbsent(t *testing.T) {
 
 	var notes []string
 	scope := LedgerScope{Degraded: func(note string) { notes = append(notes, note) }}
-	if err := EnsureLedgerObligationsObserved(ctx, store, "owner/repo", 7, h2, scope); err != nil {
+	if err := EnsureLedgerObligationsObserved(ctx, store, "owner/repo", 7, h2, scope, nil); err != nil {
 		t.Fatalf("a missing resolver must DEGRADE, never block: %v", err)
 	}
 

@@ -100,10 +100,10 @@ type Mailbox struct {
 	// AdvanceJob. nil fails closed to block-all, under which the effective
 	// decision equals the raw one and no outcome event is owed.
 	reviewBlockingSeverity func(repo string) string
-	// reviewRoundCap resolves the repository review round cap (#2799) for the
-	// stamp applied before a review's terminal write, and reviewFollowUpIssue
-	// files a deferred finding's issue. Either nil disables the cap.
-	reviewRoundCap      func(repo string) int
+	// reviewRoundLimits resolves the repository review round cap (#2799) and
+	// stop round for the stamp applied before a review's terminal write, and
+	// reviewFollowUpIssue files deferred findings' follow-up issues.
+	reviewRoundLimits   func(repo string) (roundCap, stopRound int)
 	reviewFollowUpIssue func(ctx context.Context, issue FollowUpIssue) (string, error)
 }
 

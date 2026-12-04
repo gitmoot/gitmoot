@@ -41,7 +41,7 @@ func TestP1AtTheHeadStillBlocksAfterTheSeverityChange(t *testing.T) {
 	oldHead, head := strings.Repeat("a", 40), strings.Repeat("b", 40)
 	seedFinding(t, store, 7001, oldHead, "F-1", "P1")
 
-	err := EnsureLedgerObligationsObserved(ctx, store, "gitmoot/gitmoot", 7001, head, LedgerScope{TaskID: "task-7001"})
+	err := EnsureLedgerObligationsObserved(ctx, store, "gitmoot/gitmoot", 7001, head, LedgerScope{TaskID: "task-7001"}, nil)
 	if err == nil {
 		t.Fatal("a P1 outstanding at the evaluated head did not block; the gate has no subject left")
 	}
@@ -57,7 +57,7 @@ func TestP3AloneDoesNotBlock(t *testing.T) {
 	oldHead, head := strings.Repeat("c", 40), strings.Repeat("d", 40)
 	seedFinding(t, store, 7002, oldHead, "F-1", "P3")
 
-	if err := EnsureLedgerObligationsObserved(ctx, store, "gitmoot/gitmoot", 7002, head, LedgerScope{TaskID: "task-7002"}); err != nil {
+	if err := EnsureLedgerObligationsObserved(ctx, store, "gitmoot/gitmoot", 7002, head, LedgerScope{TaskID: "task-7002"}, nil); err != nil {
 		t.Fatalf("a P3 alone held the merge, which note 129657 removed: %v", err)
 	}
 }
@@ -71,7 +71,7 @@ func TestP3BesideAP1StillBlocksOnTheP1(t *testing.T) {
 	seedFinding(t, store, 7003, oldHead, "F-1", "P3")
 	seedFinding(t, store, 7003, oldHead, "F-2", "P1")
 
-	err := EnsureLedgerObligationsObserved(ctx, store, "gitmoot/gitmoot", 7003, head, LedgerScope{TaskID: "task-7003"})
+	err := EnsureLedgerObligationsObserved(ctx, store, "gitmoot/gitmoot", 7003, head, LedgerScope{TaskID: "task-7003"}, nil)
 	if err == nil {
 		t.Fatal("a P3 in the same set suppressed a P1 refusal")
 	}
@@ -114,7 +114,7 @@ func TestP0BlocksEndToEnd(t *testing.T) {
 	oldHead, head := strings.Repeat("9", 40), strings.Repeat("0", 40)
 	seedFinding(t, store, 7008, oldHead, "F-1", "P0")
 
-	err := EnsureLedgerObligationsObserved(ctx, store, "gitmoot/gitmoot", 7008, head, LedgerScope{TaskID: "task-7008"})
+	err := EnsureLedgerObligationsObserved(ctx, store, "gitmoot/gitmoot", 7008, head, LedgerScope{TaskID: "task-7008"}, nil)
 	if err == nil {
 		t.Fatal("a P0 did not block the merge")
 	}
@@ -149,7 +149,7 @@ func TestANonBlockingP3IsStillReported(t *testing.T) {
 	oldHead, head := strings.Repeat("5", 40), strings.Repeat("6", 40)
 	seedFinding(t, store, 7006, oldHead, "F-1", "P3")
 
-	if err := EnsureLedgerObligationsObserved(ctx, store, "gitmoot/gitmoot", 7006, head, LedgerScope{TaskID: "task-7006"}); err != nil {
+	if err := EnsureLedgerObligationsObserved(ctx, store, "gitmoot/gitmoot", 7006, head, LedgerScope{TaskID: "task-7006"}, nil); err != nil {
 		t.Fatalf("P3 blocked: %v", err)
 	}
 
@@ -216,7 +216,7 @@ func TestANonBlockingP3DoesNotReachACallerDegradedSink(t *testing.T) {
 
 	var notes []string
 	scope := LedgerScope{TaskID: "task-7010", Degraded: func(note string) { notes = append(notes, note) }}
-	if err := EnsureLedgerObligationsObserved(ctx, store, "gitmoot/gitmoot", 7010, head, scope); err != nil {
+	if err := EnsureLedgerObligationsObserved(ctx, store, "gitmoot/gitmoot", 7010, head, scope, nil); err != nil {
 		t.Fatalf("P3 blocked: %v", err)
 	}
 	for _, note := range notes {
@@ -285,7 +285,7 @@ func TestALegacyBlankSeverityRowBlocksThroughTheStore(t *testing.T) {
 		t.Fatal("premise broken: the writer now accepts a blank severity, so this fixture no longer represents legacy data")
 	}
 
-	err := EnsureLedgerObligationsObserved(ctx, store, "gitmoot/gitmoot", 7009, head, LedgerScope{TaskID: "task-7009"})
+	err := EnsureLedgerObligationsObserved(ctx, store, "gitmoot/gitmoot", 7009, head, LedgerScope{TaskID: "task-7009"}, nil)
 	if err == nil {
 		t.Fatal("a stored blank-severity obligation did not block; 43 live rows would have been silently retired")
 	}
@@ -310,7 +310,7 @@ func TestABlockingOnlyRefusalEmitsNoReportedEvent(t *testing.T) {
 	seedFinding(t, store, 7011, oldHead, "F-1", "P1")
 	seedFinding(t, store, 7011, oldHead, "F-2", "P2")
 
-	if err := EnsureLedgerObligationsObserved(ctx, store, "gitmoot/gitmoot", 7011, head, LedgerScope{TaskID: "task-7011"}); err == nil {
+	if err := EnsureLedgerObligationsObserved(ctx, store, "gitmoot/gitmoot", 7011, head, LedgerScope{TaskID: "task-7011"}, nil); err == nil {
 		t.Fatal("premise broken: a P1 and a P2 did not block")
 	}
 

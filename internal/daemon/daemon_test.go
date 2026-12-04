@@ -3687,6 +3687,10 @@ func (f *fakeGitHub) CreateIssue(context.Context, github.CreateIssueInput) (gith
 	return github.Issue{}, errors.New("not implemented")
 }
 
+func (f *fakeGitHub) AddIssueLabels(context.Context, github.Repository, int64, []string) ([]string, error) {
+	return nil, errors.New("not implemented")
+}
+
 func (f *fakeGitHub) CloseIssue(context.Context, github.Repository, int64) (github.Issue, error) {
 	return github.Issue{}, errors.New("not implemented")
 }

@@ -578,10 +578,11 @@ func laterReviewScopeCandidate(candidate, prior reviewScopeCandidate) bool {
 // (#2177), which build the same brief from a prior router verdict.
 func NamedReviewFindings(result AgentResult) []string {
 	findings := make([]string, 0, len(result.Findings))
+	filed := result.RoundCap.FiledIssues()
 	for index, raw := range result.Findings {
 		// A finding the review round cap deferred (#2799) was filed as a
 		// follow-up issue; naming it again would let it block the next round.
-		if result.RoundCap.Defers(index) {
+		if _, deferred := filed[index]; deferred {
 			continue
 		}
 		var text string

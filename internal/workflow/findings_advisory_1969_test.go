@@ -72,7 +72,7 @@ func TestAdvisoryDeclarationRelaxesTheLedgerGateAndRecordsWhatItPassed(t *testin
 			// very relaxation under test.
 			consuming := request
 			consuming.FindingsAdvisory = false
-			refusal := EnsureLedgerObligationsObserved(ctx, store, "owner/repo", 7, head, gate.ledgerScope(consuming))
+			refusal := EnsureLedgerObligationsObserved(ctx, store, "owner/repo", 7, head, gate.ledgerScope(consuming), nil)
 			if refusal == nil {
 				t.Fatal("premise broken: the obligation gate did not refuse, so neither arm tests anything")
 			}

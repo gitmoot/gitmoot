@@ -335,11 +335,16 @@ max_consecutive_missed_wakes = 0
 # review round of a pull request (a review at a new head) from which a finding
 # blocks only if it is P0, continues an earlier finding, or was introduced by the
 # change since the previously reviewed head; other findings are filed as
-# review-deferred follow-up issues. Default 4; 0 disables it.
+# review-deferred follow-up issues. Default 4; 0 disables it. stop_round is the
+# review round from which a finding blocks only if it is P0 or marked a
+# regression against the base branch (regression_vs_base: true); every other
+# open finding goes into one review-deferred follow-up issue. Default 6; 0
+# disables it.
 # [review]
 # native_fanout_enabled = false
 # blocking_severity = "P3"
 # round_cap = 4
+# stop_round = 6
 # remote_require_ci_green = false
 # high_risk_paths = ["**/auth/**", "cmd/**"]
 # risk_label_high = "risk:high"

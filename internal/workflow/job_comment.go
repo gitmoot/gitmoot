@@ -72,8 +72,13 @@ func RenderJobResultComment(comment JobResultComment) string {
 			severity := strings.TrimSpace(comment.Result.Severity)
 			threshold := normalizedReviewBlockingSeverity(comment.ReviewBlockingSeverity)
 			if stamp := comment.Result.RoundCap; stamp != nil {
-				outcome += fmt.Sprintf(" (review round %d reached the round cap %d; %d finding(s) that are not P0 and not from the change since the previous review go to follow-up issues)",
-					stamp.Round, stamp.Cap, len(stamp.Deferred))
+				if stamp.Stop > 0 {
+					outcome += fmt.Sprintf(" (review round %d reached the stop round %d; %d non-P0, non-regression finding(s) go to a follow-up issue)",
+						stamp.Round, stamp.Stop, len(stamp.Deferred))
+				} else {
+					outcome += fmt.Sprintf(" (review round %d reached the round cap %d; %d finding(s) that are not P0 and not from the change since the previous review go to follow-up issues)",
+						stamp.Round, stamp.Cap, len(stamp.Deferred))
+				}
 			} else if severity != "" {
 				outcome += " (`" + markdownInline(severity) + "` is below repository blocking severity `" +
 					markdownInline(threshold) + "`; findings remain posted)"

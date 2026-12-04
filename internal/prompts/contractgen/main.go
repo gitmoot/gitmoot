@@ -53,9 +53,9 @@ type fieldAnnotation struct {
 // field with neither example nor help is not offered to agents at all.
 var resultFieldAnnotations = map[string]fieldAnnotation{
 	"decision":     {example: enumExample(workflow.ResultDecisions)},
-	"severity":     {help: `severity (string, one of ` + enumList(workflow.ReviewSeverities) + `): required when a review returns changes_requested; report the highest-severity finding. Omit it for non-review results and approved reviews with no findings. Grade the result and every finding by impact, not by how sure you are or how small the fix is: P0 = critical: an exploitable security hole, irreversible data loss, or an outage of the main path; P1 = must fix before merge: wrong output or wrong persisted/published data for realistic inputs, data loss or corruption, a regression from base behavior, or security or money exposure; P2 = real but edge-case, hardening, cosmetic, or a missing test; P3 = nit. A defect that gives wrong results on realistic input is P1 even when the fix is one line. In the first review of a pull request, report every P0 and P1 you can find in one pass; do not stop after the first few.`},
+	"severity":     {help: `severity (string, one of ` + enumList(workflow.ReviewSeverities) + `): required when a review returns changes_requested; report the highest-severity finding. Omit it for non-review results and approved reviews with no findings. Grade the result and every finding by impact, not by how sure you are or how small the fix is: P0 = critical: an exploitable security hole, irreversible data loss, or an outage of the main path; P1 = must fix before merge: happens on real data or to real users (realistic production inputs) — wrong output or wrong persisted/published data, data loss or corruption, a regression from base behavior, or security or money exposure; P2 = real but contrived or hypothetical input (even if the output would be wrong), edge-case, hardening, cosmetic, or a missing test; P3 = nit. A defect that gives wrong results on real data or to real users is P1 even when the fix is one line; a contrived input that gives wrong output is P2. In the first review of a pull request, report every P0 and P1 you can find in one pass; do not stop after the first few.`},
 	"summary":      {example: `"..."`},
-	"findings":     {example: "[]"},
+	"findings":     {example: "[]", help: `findings (array): on every review, mark each open finding with regression_vs_base: true only when the PR makes something worse than the base branch (behavior that works on base breaks), else regression_vs_base: false.`},
 	"changes_made": {example: "[]"},
 	"tests_run":    {example: "[]"},
 	"needs":        {example: "[]"},
@@ -184,7 +184,9 @@ func renderResultShape() string {
 }
 
 // renderResultFieldHelp builds the prose help for the gitmoot_result fields
-// that the example shape cannot express.
+// that the example shape cannot express: every AgentResult field with a help
+// annotation, in declaration order, so a field's help needs no second
+// registration here.
 //
 // The header says WHERE they go because the help once called them "top-level"
 // fields and reviewers read that as top level of the envelope, writing
@@ -193,16 +195,12 @@ func renderResultShape() string {
 func renderResultFieldHelp() string {
 	var b strings.Builder
 	b.WriteString("\nResult fields (each goes INSIDE the gitmoot_result object, beside decision and summary, never beside gitmoot_result itself):\n")
-	// severity is a review field. It stays out of the generic example
-	// shape because non-review results must not invent a review severity.
-	if h := resultFieldAnnotations["severity"].help; h != "" {
-		b.WriteString("- " + h + "\n")
-	}
-	if h := resultFieldAnnotations["evidence"].help; h != "" {
-		b.WriteString("- " + h + "\n")
-	}
-	if h := resultFieldAnnotations["checks_blocked"].help; h != "" {
-		b.WriteString("- " + h + "\n")
+	t := reflect.TypeOf(workflow.AgentResult{})
+	for i := range t.NumField() {
+		name, _ := jsonField(t.Field(i))
+		if h := resultFieldAnnotations[name].help; name != "" && h != "" {
+			b.WriteString("- " + h + "\n")
+		}
 	}
 	// #1839: the seat is HANDED prior verdicts and had no way to learn it.
 	// Runtime agents receive only this prompt - not the skill docs - so an

@@ -437,7 +437,12 @@ func splitLocator(locator string) (string, int, bool) {
 //
 // A nil store or an empty ledger accepts: a guard that refuses when it has
 // nothing to say is a guard that rejects valid input.
-func EnsureLedgerObligationsObserved(ctx context.Context, store *db.Store, repo string, pullRequest int64, headSHA string, scope LedgerScope) error {
+//
+// discharged names the uids that no longer hold the merge at headSHA: the
+// merge gate passes the prior uids its active stop-round verdicts at headSHA
+// deferred into filed follow-up issues (#2814). Callers without the gate's
+// verdict context pass nil.
+func EnsureLedgerObligationsObserved(ctx context.Context, store *db.Store, repo string, pullRequest int64, headSHA string, scope LedgerScope, discharged map[string]bool) error {
 	if store == nil {
 		return nil
 	}
@@ -462,6 +467,18 @@ func EnsureLedgerObligationsObserved(ctx context.Context, store *db.Store, repo 
 		}
 	}
 	pending := LedgerObligationsAtHead(ctx, observations, headSHA, scope)
+	if len(pending) == 0 {
+		return nil
+	}
+	if len(discharged) > 0 {
+		kept := make([]LedgerObligation, 0, len(pending))
+		for _, obligation := range pending {
+			if !discharged[obligation.FindingUID] {
+				kept = append(kept, obligation)
+			}
+		}
+		pending = kept
+	}
 	if len(pending) == 0 {
 		return nil
 	}

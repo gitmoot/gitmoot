@@ -1117,37 +1117,6 @@ func (g PolicyMergeGate) ensureFinalReviewCaptured(ctx context.Context, request 
 		}
 		reviewsAtHead = append(reviewsAtHead, review)
 	}
-	// #1822 findings ledger. A prior P1 or P2 that carries no observation at THIS
-	// head blocks acceptance, so a ledger hit ADDS an obligation rather than
-	// removing one. That is what keeps the ledger from becoming a reviewer's only
-	// input: a round cannot trade a ledger read for a diff read. A P3 obligation
-	// is REPORTED and does not hold the merge (note 129657); the callee
-	// EnsureLedgerObligationsObserved owns that split.
-	//
-	// THE SCOPE IS SUPPLIED, NOT DEFERRED (#1850 review F4/A, both verdicts). The
-	// previous comment here promised that the relevance half was "enforced by the
-	// ledger's own acceptance call, which is made where the diff is already
-	// known" - THERE WAS NO SUCH CALL. A comment naming a call site that was
-	// never written is worse than silence, because it stops the next reader
-	// looking, and it is the same defect class as a finding label that names four
-	// different defects. The gate now passes a real scope: ChangedSince resolves
-	// per-finding ranges, PathExistsAtHead resolves cited locators, and a missing
-	// or failing resolver DEGRADES with a recorded note rather than either
-	// pretending or blocking.
-	if err := EnsureLedgerObligationsObserved(ctx, g.Store, request.Repo, int64(request.PullRequest), headSHA, g.ledgerScope(request)); err != nil {
-		// #1969: an ADVISORY repository records its findings and does not merge
-		// on them. The refusal is not discarded, it is DEMOTED to a recorded
-		// note, because "advisory" has to mean stated rather than silent - the
-		// whole issue was 211 findings nobody consumed and nothing surfacing it.
-		//
-		// This is the ONLY relaxation, and it is opt-in per repository: an
-		// undeclared repository keeps refusing. The gate is live, not
-		// theoretical - it refused 16 times across 5 repositories on this box,
-		// including one pull request wedged on 37 prior findings all still open,
-		// which is the guard-rejects-valid-input shape the ledger's own header
-		// predicts when the write half runs without the read half.
-		return err
-	}
 	// Supersession is resolved BEFORE any state or verdict scan, and it covers a
 	// row in any state: a strictly later terminal verdict from the same reviewer
 	// is what clears a crashed or requeued slot. Rows whose order cannot be
@@ -1204,6 +1173,65 @@ func (g PolicyMergeGate) ensureFinalReviewCaptured(ctx context.Context, request 
 			continue
 		}
 		activeAtHead = append(activeAtHead, review)
+	}
+	// THE SAME VERDICT SELECTION DISCHARGES A STOP-ROUND DEFERRAL (#2814). A
+	// succeeded, pre-merge active review at this head whose stop round deferred a
+	// finding continuing a prior uid into a filed issue discharges that uid here,
+	// unless any active review at this head still holds that uid open in its
+	// current verdict (stopRoundDischargedAtHead). A superseded or retried review
+	// is already out of activeAtHead by the supersession above, and rows at other
+	// heads never enter reviewsAtHead, so a deferral discharges only the head it
+	// was made at. A queued or running review at this head needs nothing here:
+	// the state scan below returns pending for it, and a discharge only removes a
+	// ledger refusal, so it cannot turn that pending into a pass.
+	//
+	// The discharge reads only the current verdicts the gate itself trusts, never
+	// the ledger's observation rows: an objection's ledger row can be written
+	// after its verdict is terminal, and a job retried in place keeps its stale
+	// rows under the same id, so neither ledger write timing nor a retried job's
+	// stale rows can change which uids are discharged.
+	//
+	// The ledger check still runs before the state and verdict scans, exactly
+	// where it did relative to them; supersession, now computed first, returns
+	// no error, so which refusal is reported is unchanged.
+	var filersAtHead, verdictsAtHead []JobPayload
+	for _, review := range activeAtHead {
+		verdictsAtHead = append(verdictsAtHead, review.payload)
+		if JobState(review.job.State) == JobSucceeded {
+			filersAtHead = append(filersAtHead, review.payload)
+		}
+	}
+	stopRoundDischarged := stopRoundDischargedAtHead(request.Repo, filersAtHead, verdictsAtHead)
+	// #1822 findings ledger. A prior P1 or P2 that carries no observation at THIS
+	// head blocks acceptance, so a ledger hit ADDS an obligation rather than
+	// removing one. That is what keeps the ledger from becoming a reviewer's only
+	// input: a round cannot trade a ledger read for a diff read. A P3 obligation
+	// is REPORTED and does not hold the merge (note 129657); the callee
+	// EnsureLedgerObligationsObserved owns that split.
+	//
+	// THE SCOPE IS SUPPLIED, NOT DEFERRED (#1850 review F4/A, both verdicts). The
+	// previous comment here promised that the relevance half was "enforced by the
+	// ledger's own acceptance call, which is made where the diff is already
+	// known" - THERE WAS NO SUCH CALL. A comment naming a call site that was
+	// never written is worse than silence, because it stops the next reader
+	// looking, and it is the same defect class as a finding label that names four
+	// different defects. The gate now passes a real scope: ChangedSince resolves
+	// per-finding ranges, PathExistsAtHead resolves cited locators, and a missing
+	// or failing resolver DEGRADES with a recorded note rather than either
+	// pretending or blocking.
+	if err := EnsureLedgerObligationsObserved(ctx, g.Store, request.Repo, int64(request.PullRequest), headSHA, g.ledgerScope(request), stopRoundDischarged); err != nil {
+		// #1969: an ADVISORY repository records its findings and does not merge
+		// on them. The refusal is not discarded, it is DEMOTED to a recorded
+		// note, because "advisory" has to mean stated rather than silent - the
+		// whole issue was 211 findings nobody consumed and nothing surfacing it.
+		//
+		// This is the ONLY relaxation, and it is opt-in per repository: an
+		// undeclared repository keeps refusing. The gate is live, not
+		// theoretical - it refused 16 times across 5 repositories on this box,
+		// including one pull request wedged on 37 prior findings all still open,
+		// which is the guard-rejects-valid-input shape the ledger's own header
+		// predicts when the write half runs without the read half.
+		return err
 	}
 	// EVERY unsuperseded slot at the evaluated head is inspected, not one row per
 	// reviewer: an unfinished or crashed reviewer must not be hidden by a sibling

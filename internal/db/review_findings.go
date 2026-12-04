@@ -419,8 +419,8 @@ func (s *Store) RecordReviewFindingObservation(ctx context.Context, obs ReviewFi
 		// - and the refusal now names every form it looked for, so the corrective
 		// spelling is in the error text instead of in someone's memory.
 		candidates := []string{uid}
-		if strings.HasPrefix(uid, "#") {
-			candidates = append(candidates, repo+uid)
+		if qualified := QualifyFindingUID(repo, uid); qualified != uid {
+			candidates = append(candidates, qualified)
 		}
 		resolved := ""
 		for _, candidate := range candidates {
@@ -496,6 +496,20 @@ VALUES (?, ?, ?, ?, COALESCE(NULLIF(?, ''), strftime('%Y-%m-%dT%H:%M:%fZ','now')
 		return "", err
 	}
 	return uid, nil
+}
+
+// QualifyFindingUID is the store's spelling rule for a continues_uid citation
+// (#1965): a repo-unqualified "#N-fM" names repo+"#N-fM"; any other citation
+// names itself. A minted uid always starts with its non-empty repo, so the
+// qualified form is the only one of a "#" citation that can name a finding.
+// Exported for the merge gate, which matches a stop-round deferral's citation
+// against ledger uids (#2814).
+func QualifyFindingUID(repo, citation string) string {
+	citation = strings.TrimSpace(citation)
+	if strings.HasPrefix(citation, "#") {
+		return strings.TrimSpace(repo) + citation
+	}
+	return citation
 }
 
 // quoteAll renders candidate uids for a refusal message so the caller can read
