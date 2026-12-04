@@ -37,6 +37,7 @@ var (
 	agyFindAncestor             = func() (int, uint64, error) { return agyaddon.FindAncestorAgyPID(os.Getppid()) }
 	agyIsInteractive            = agyaddon.IsInteractiveAgyProcess
 	agyVerifyPort               = agyaddon.VerifyPIDOwnsLoopbackPort
+	agyExeReplaced              = agyaddon.ProcessExeReplaced
 	agyVerifyMeta     agyaddon.MetadataVerifier
 	agyPlatformCheck  = agyaddon.PlatformSupported
 	agyAutoRegisterMu sync.Mutex
@@ -336,6 +337,11 @@ func formatAgyBootstrapNudge(gitmootBin, registryDir string) string {
 	)
 }
 
+// agyReplacedBinaryAdvice is added to the nudge when the session's agy binary
+// was replaced on disk (agy updated itself). Registration may still work, so
+// the register command stays; the restart is the recovery if it fails.
+const agyReplacedBinaryAdvice = " This session runs an agy binary that was replaced on disk (agy updated itself after the session started). If that command fails, ask the operator to restart this session (resume it with the same `--conversation` id), then run the command again."
+
 // isTopLevelAgyHookPayload is an extra guard for subagent hook payloads based
 // on optional parentConversationId and rootConversationId fields. Because hook
 // payloads are not guaranteed to populate those fields, the positive root check
@@ -411,6 +417,7 @@ func runPluginAgyHook(args []string, stdout, stderr io.Writer) int {
 	}
 
 	nudge := false
+	nudgeText := ""
 	if dir != "" {
 		if pid, startTime, err := agyFindAncestor(); err == nil && pid > 0 && startTime != 0 {
 			ctx, cancel := context.WithTimeout(context.Background(), agyRegistrationTimeout)
@@ -439,6 +446,10 @@ func runPluginAgyHook(args []string, stdout, stderr io.Writer) int {
 					// when they run `gitmoot message`.
 					if argvConvID := strings.TrimSpace(proc.ConversationID); argvConvID != "" && argvConvID == convID {
 						nudge = true
+						nudgeText = formatAgyBootstrapNudge(resolveGitmootBinary(), dir)
+						if agyExeReplaced(pid) {
+							nudgeText += agyReplacedBinaryAdvice
+						}
 					}
 				}
 			}
@@ -450,7 +461,7 @@ func runPluginAgyHook(args []string, stdout, stderr io.Writer) int {
 			InjectSteps: []agyHookInjectStep{
 				{
 					SystemMessage: &agyHookSystemMessage{
-						SystemMessage: formatAgyBootstrapNudge(resolveGitmootBinary(), dir),
+						SystemMessage: nudgeText,
 					},
 				},
 			},

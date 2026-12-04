@@ -39,6 +39,14 @@ func ProcessStartTime(pid int) (uint64, error) {
 	return startTime, err
 }
 
+// ProcessExeReplaced reports whether pid's executable was replaced or removed
+// on disk after the process started (/proc/<pid>/exe ends in " (deleted)"), as
+// happens when agy updates itself under a running session.
+func ProcessExeReplaced(pid int) bool {
+	target, err := os.Readlink(filepath.Join("/proc", strconv.Itoa(pid), "exe"))
+	return err == nil && strings.HasSuffix(target, " (deleted)")
+}
+
 // FindAncestorAgyPID walks the parent chain starting at startPID and returns
 // the nearest ancestor whose /proc/<pid>/stat comm is "agy", along with its
 // kernel start time.

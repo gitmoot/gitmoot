@@ -620,6 +620,35 @@ func TestPluginAgyHookRequiresExplicitZeroInvocationAndConvID(t *testing.T) {
 	}
 }
 
+// A session running a replaced agy binary keeps the register command and is
+// told to restart and retry if it fails (#2833).
+func TestPluginAgyHookNudgesARestartForAReplacedBinary(t *testing.T) {
+	registryDir := filepath.Join(t.TempDir(), ".gitmoot", "run", "agy")
+	origFind, origInteractive, origInput, origReplaced := agyFindAncestor, agyIsInteractive, agyHookInput, agyExeReplaced
+	t.Cleanup(func() {
+		agyFindAncestor, agyIsInteractive, agyHookInput, agyExeReplaced = origFind, origInteractive, origInput, origReplaced
+	})
+	agyFindAncestor = func() (int, uint64, error) { return 6565, 777999, nil }
+	agyIsInteractive = func(int) (agyaddon.InteractiveAgyProcess, error) {
+		return agyaddon.InteractiveAgyProcess{Interactive: true, ConversationID: "conv-old"}, nil
+	}
+	for _, replaced := range []bool{false, true} {
+		agyExeReplaced = func(pid int) bool { return replaced && pid == 6565 }
+		agyHookInput = strings.NewReader(`{"conversationId":"conv-old","hookEventName":"PreInvocation","invocationNum":0}`)
+		var stdout, stderr bytes.Buffer
+		if code := Run([]string{"plugin", "agy-hook", "--registry-dir", registryDir}, &stdout, &stderr); code != 0 {
+			t.Fatalf("replaced=%v: agy-hook exit %d: %s", replaced, code, stderr.String())
+		}
+		out := stdout.String()
+		if got := strings.Contains(out, "restart this session"); got != replaced {
+			t.Fatalf("replaced=%v: nudge = %q, restart advice present = %v", replaced, out, got)
+		}
+		if !strings.Contains(out, "agy-register") {
+			t.Fatalf("replaced=%v: nudge = %q, want the register command kept", replaced, out)
+		}
+	}
+}
+
 func TestPluginAgyHookAllowsLargePromptPayload(t *testing.T) {
 	home := t.TempDir()
 	registryDir := filepath.Join(home, ".gitmoot", "run", "agy")
