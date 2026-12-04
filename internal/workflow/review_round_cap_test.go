@@ -937,6 +937,11 @@ func TestReviewStopRoundFilingDoesNotDischargeAnotherActiveReviewsOpenRow(t *tes
 		{name: "Y regression at P2", yOutput: func(uid string) string { return stopRoundP2Continuation(uid, true) }, yFiler: &roundCapFiler{}, yLedger: true},
 		{name: "Y regression at P2 before its ledger rows are written", yOutput: func(uid string) string { return stopRoundP2Continuation(uid, true) }, yFiler: &roundCapFiler{}},
 		{name: "Y filing failed", yOutput: func(uid string) string { return stopRoundP2Continuation(uid, false) }, yFiler: &roundCapFiler{err: fmt.Errorf("github 502")}, yLedger: true},
+		// The `uid` alias with a declared answer the ledger downgrades to OPEN
+		// (quoted evidence only) is an objection like continues_uid.
+		{name: "Y answer through the uid alias", yOutput: func(uid string) string {
+			return strings.Replace(stopRoundP2Continuation(uid, true), `"continues_uid":`, `"state":"answered","uid":`, 1)
+		}, yFiler: &roundCapFiler{}, yLedger: true},
 	} {
 		t.Run(tc.name+" while active refuses", func(t *testing.T) {
 			store, uid := setup(t, tc.yOutput, tc.yFiler, tc.yLedger)

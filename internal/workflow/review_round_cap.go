@@ -470,10 +470,14 @@ func stopRoundDischargedAtHead(repo string, filers, verdicts []JobPayload) map[s
 	return discharged
 }
 
-// stopRoundObjections is the set of qualified prior uids that one verdict holds
-// open: every open finding continuing a uid that the verdict's own stamp did
-// not file (FiledIssues). A finding its own stamp filed is the disposition that
-// verdict chose for the uid, not an objection to discharging it.
+// stopRoundObjections is the set of qualified prior uids that one verdict
+// mentions without filing them in its own stamp (FiledIssues). Any mention
+// counts, through `continues_uid` or the `uid` alias and in any declared
+// state: whether the ledger later treats it as OPEN depends on evidence
+// rules this scan should not re-derive, and leaving a mentioned uid out of the
+// discharge is always safe, because the ledger obligation check then decides
+// it exactly as it would without a stop round. A finding its own stamp filed
+// is the disposition that verdict chose for the uid, not an objection.
 func stopRoundObjections(repo string, payload JobPayload) map[string]bool {
 	objections := map[string]bool{}
 	if payload.Result == nil {
@@ -485,13 +489,14 @@ func stopRoundObjections(repo string, payload JobPayload) map[string]bool {
 			continue
 		}
 		wire, err := decodeReviewFinding(raw)
-		if err != nil || strings.TrimSpace(wire.ContinuesUID) == "" {
+		if err != nil {
 			continue
 		}
-		if effectiveFindingState(wire, findingEvidenceKind(wire, ledgerFindingFile(wire), *payload.Result)) != db.FindingOpen {
-			continue
+		for _, uid := range []string{wire.ContinuesUID, wire.UID} {
+			if uid = strings.TrimSpace(uid); uid != "" {
+				objections[db.QualifyFindingUID(repo, uid)] = true
+			}
 		}
-		objections[db.QualifyFindingUID(repo, wire.ContinuesUID)] = true
 	}
 	return objections
 }
