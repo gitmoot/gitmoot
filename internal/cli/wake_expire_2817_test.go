@@ -301,3 +301,69 @@ func TestUndeliverableWakeExpiryReadsTheRegistryAtFlush(t *testing.T) {
 		t.Fatalf("expiry notices = %+v, want none", notices)
 	}
 }
+
+// #2849: a config.toml missing at flush reads as a registry with no roles. That
+// is not evidence the recipient is unregistered, so the wake stays pending and
+// no sender is told; once the file is back, the same wake expires.
+func TestUndeliverableWakeExpiryWaitsForARegistryWithRoles(t *testing.T) {
+	ctx := context.Background()
+	store, sink, _, home := replyWakeTestHarness(t, []replyWakeTestRole{{"owner", "w1:p1"}, {"worker", ""}})
+	withOrgProvider(t, orgFixtureProvider{snapshot: org.Snapshot{
+		States:       map[string]org.RoleLiveState{"worker": {State: org.StateIdle}},
+		PaneBindings: map[string]org.PaneBinding{},
+		Sessions:     map[string]org.SessionActivity{},
+	}})
+	worker := defaultJobWorker(store, io.Discard, home)
+	installReplyWakeProductionSink(t, worker, sink.sink)
+	f := deferralNoticeFixture{t: t, store: store}
+	message, createdAt := f.send("owner", "worker")
+	configFile := config.PathsForHome(home).ConfigFile
+	original, err := os.ReadFile(configFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	probes := 0
+	resolve := func(ctx context.Context) (replyWakeDelivery, error) {
+		delivery, err := worker.replyWakeDelivery(ctx)
+		if err != nil || delivery.ready == nil {
+			return delivery, err
+		}
+		ready := delivery.ready
+		delivery.ready = func(ctx context.Context, role string) (messageRecipientStatus, error) {
+			status, err := ready(ctx, role)
+			if role == "worker" {
+				probes++
+				if probes == 1 {
+					if err := os.Remove(configFile); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			return status, err
+		}
+		return delivery, nil
+	}
+	late := createdAt.Add(undeliverableWakeBound + time.Hour)
+	_, _ = drainReplyWakeOutboxWithHealth(ctx, store, late, replyWakeCoalescingWindow, resolve)
+	if probes != 1 {
+		t.Fatalf("worker probed %d time(s), want exactly one", probes)
+	}
+	if row := f.wakeRow(message); row.state != db.WakeOutboxStatePending {
+		t.Fatalf("wake row = %+v, want pending: config.toml was missing at flush", row)
+	}
+	if notices := f.expiryNotices(); len(notices) != 0 {
+		t.Fatalf("expiry notices = %+v, want none", notices)
+	}
+
+	if err := os.WriteFile(configFile, original, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = drainReplyWakeOutboxWithHealth(ctx, store, late, replyWakeCoalescingWindow, resolve)
+	if row := f.wakeRow(message); row.state != db.WakeOutboxStateSuperseded {
+		t.Fatalf("wake row = %+v, want superseded once the registry is back and still has no seat for worker", row)
+	}
+	if notices := f.expiryNotices(); len(notices) != 1 {
+		t.Fatalf("expiry notices = %+v, want exactly one", notices)
+	}
+}
