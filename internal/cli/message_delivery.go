@@ -32,6 +32,13 @@ const (
 type messageRecipientStatus struct {
 	state  org.LifecycleState
 	reason string
+	// skipRestOfPass marks an undeliverable result that comes from the
+	// recipient's configuration or its seat's runtime kind rather than a
+	// momentary state, so one drain pass skips the recipient's remaining
+	// groups instead of probing each again (#2812). Skipped groups record
+	// nothing, so a value that went stale mid-pass costs one pass of delay and
+	// never a stale deferral reason or sender notice.
+	skipRestOfPass bool
 }
 
 // Check before claiming. A recipient's activity controls batching, while
@@ -44,10 +51,10 @@ func messageRecipientReadiness(home string) func(context.Context, string) (messa
 		}
 		role, exists := cfg.Role(roleName)
 		if !exists {
-			return messageRecipientStatus{reason: messageRecipientUnregisteredReason}, nil
+			return messageRecipientStatus{reason: messageRecipientUnregisteredReason, skipRestOfPass: true}, nil
 		}
 		if role.Pane == "" {
-			return messageRecipientStatus{reason: messageRecipientNoSeatReason}, nil
+			return messageRecipientStatus{reason: messageRecipientNoSeatReason, skipRestOfPass: true}, nil
 		}
 		probe, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
@@ -63,33 +70,19 @@ func messageRecipientReadiness(home string) func(context.Context, string) (messa
 		if _, _, remote := cockpit.RemoteBinding(role.Pane); remote {
 			// Never typed into a remote pane: the message waits, visibly, for that machine's client.
 			status.reason = cockpit.NotificationRemotePending
+			status.skipRestOfPass = true
 			return status, nil
 		}
 		switch status.state {
 		case org.StateIdle, org.StateWorking:
 			// Claude/Codex collect mail from turn hooks, not this transport.
 			status.reason = cockpit.NotificationCapability(snapshot.Sessions[role.Name].Agent)
+			status.skipRestOfPass = status.reason != ""
 		default:
 			status.reason = "recipient activity is not safely deliverable; notification deferred"
 		}
 		return status, nil
 	}
-}
-
-// stableUndeliverableReason reports whether a readiness reason describes the
-// recipient's configuration or runtime kind rather than its momentary state:
-// not registered, no seat, on another machine, or a runtime that collects mail
-// itself. Such a reason holds for the rest of one drain pass (#2812). Offline,
-// unresolved-binding and unreadable-state reasons can clear between groups, so
-// they are probed again.
-func stableUndeliverableReason(reason string) bool {
-	switch reason {
-	case messageRecipientUnregisteredReason, messageRecipientNoSeatReason,
-		cockpit.NotificationRemotePending, cockpit.NotificationAwaitingNextTurn,
-		cockpit.NotificationCapabilityUnavailable:
-		return true
-	}
-	return false
 }
 
 func messageOrgLoader(home string) func() (config.OrgConfig, error) {
