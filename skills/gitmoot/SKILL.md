@@ -71,9 +71,11 @@ refused; register them again with `--runtime omp`.
 `gitmoot plugin install omp` installs the omp add-on that delivers messages
 to omp sessions, and `gitmoot plugin install agy` installs the Antigravity CLI
 (`agy`) plugin (Linux only) that tracks active conversations alongside
-automatic `agy` session registration. When an interactive `agy` seat is not yet
-registered, its hook injects a first-turn nudge telling the agent to run
-`gitmoot plugin agy-register` once. After upgrading the `gitmoot` binary,
+automatic `agy` session registration. When an interactive `agy` seat launched
+with `--conversation` is not yet registered, its hook injects a first-turn nudge
+for that root conversation telling the agent to run `gitmoot plugin agy-register`
+once (sessions without `--conversation` still register automatically when they
+run `gitmoot message`). After upgrading the `gitmoot` binary,
 re-run `gitmoot plugin install agy` with the same `--home` (and registry dir)
 to pick up the updated hook timeout; `gitmoot plugin doctor agy` reports older
 hook installs as `outdated`. The `codex` and `claude` plugins

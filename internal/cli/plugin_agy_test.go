@@ -229,7 +229,9 @@ func TestPluginAgyHookNudgesUnregisteredAncestor(t *testing.T) {
 
 	pluginExecutable = func() (string, error) { return customBin, nil }
 	agyFindAncestor = func() (int, uint64, error) { return 6262, 888999, nil }
-	agyIsInteractive = func(pid int) (bool, error) { return pid == 6262, nil }
+	agyIsInteractive = func(pid int) (agyaddon.InteractiveAgyProcess, error) {
+		return agyaddon.InteractiveAgyProcess{Interactive: pid == 6262, ConversationID: "conv-fresh"}, nil
+	}
 	agyVerifyPort = func(int, string) (string, error) {
 		t.Fatal("VerifyPort must not be called when process is unregistered")
 		return "", nil
@@ -289,6 +291,10 @@ func TestPluginAgyHookNudgesUnregisteredAncestor(t *testing.T) {
 			name:  "child_rootConversationId_mismatch",
 			input: `{"conversationId":"conv-sub","rootConversationId":"conv-root","hookEventName":"PreInvocation","invocationNum":0}`,
 		},
+		{
+			name:  "child_convID_mismatch_argv_without_parent_fields",
+			input: `{"conversationId":"conv-child","hookEventName":"PreInvocation","invocationNum":0}`,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			agyHookInput = strings.NewReader(tc.input)
@@ -303,13 +309,18 @@ func TestPluginAgyHookNudgesUnregisteredAncestor(t *testing.T) {
 		})
 	}
 
-	// Non-interactive ancestor or interactive-check error must suppress the nudge.
+	// Non-interactive ancestor, missing --conversation in argv, or interactive-check error must suppress the nudge.
 	for _, tc := range []struct {
 		name string
-		fn   func(int) (bool, error)
+		fn   func(int) (agyaddon.InteractiveAgyProcess, error)
 	}{
-		{name: "non_interactive", fn: func(int) (bool, error) { return false, nil }},
-		{name: "interactive_check_error", fn: func(int) (bool, error) { return false, errors.New("procfs denied") }},
+		{name: "non_interactive", fn: func(int) (agyaddon.InteractiveAgyProcess, error) { return agyaddon.InteractiveAgyProcess{}, nil }},
+		{name: "no_conversation_in_argv", fn: func(int) (agyaddon.InteractiveAgyProcess, error) {
+			return agyaddon.InteractiveAgyProcess{Interactive: true, ConversationID: ""}, nil
+		}},
+		{name: "interactive_check_error", fn: func(int) (agyaddon.InteractiveAgyProcess, error) {
+			return agyaddon.InteractiveAgyProcess{}, errors.New("procfs denied")
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			agyIsInteractive = tc.fn
@@ -324,7 +335,9 @@ func TestPluginAgyHookNudgesUnregisteredAncestor(t *testing.T) {
 			}
 		})
 	}
-	agyIsInteractive = func(pid int) (bool, error) { return pid == 6262, nil }
+	agyIsInteractive = func(pid int) (agyaddon.InteractiveAgyProcess, error) {
+		return agyaddon.InteractiveAgyProcess{Interactive: pid == 6262, ConversationID: "conv-fresh"}, nil
+	}
 
 	// A stale registration for the same PID with a different startTimeTicks is not valid and must still nudge.
 	if err := agyaddon.EnsureRegistryDir(registryDir); err != nil {
@@ -561,7 +574,9 @@ func TestPluginAgyHookRequiresExplicitZeroInvocationAndConvID(t *testing.T) {
 	})
 
 	agyFindAncestor = func() (int, uint64, error) { return 6363, 777888, nil }
-	agyIsInteractive = func(int) (bool, error) { return true, nil }
+	agyIsInteractive = func(int) (agyaddon.InteractiveAgyProcess, error) {
+		return agyaddon.InteractiveAgyProcess{Interactive: true, ConversationID: "conv-from-env"}, nil
+	}
 	t.Setenv(agyaddon.EnvConversationID, "")
 
 	for _, tc := range []struct {
@@ -619,7 +634,9 @@ func TestPluginAgyHookAllowsLargePromptPayload(t *testing.T) {
 	})
 
 	agyFindAncestor = func() (int, uint64, error) { return 6464, 999111, nil }
-	agyIsInteractive = func(int) (bool, error) { return true, nil }
+	agyIsInteractive = func(int) (agyaddon.InteractiveAgyProcess, error) {
+		return agyaddon.InteractiveAgyProcess{Interactive: true, ConversationID: "conv-large"}, nil
+	}
 
 	// 128 KiB prompt exceeds agyaddon.MaxFileBytes (64 KiB) but is well under the 8 MiB hook stdin bound.
 	largePrompt := strings.Repeat("a", 128<<10)

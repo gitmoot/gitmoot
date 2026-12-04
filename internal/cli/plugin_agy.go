@@ -336,11 +336,11 @@ func formatAgyBootstrapNudge(gitmootBin, registryDir string) string {
 	)
 }
 
-// isTopLevelAgyHookPayload is a best-effort filter for subagent hook payloads
-// based on optional parentConversationId and rootConversationId fields.
-// Because hook payloads are not guaranteed to populate those fields, the
-// primary guard against nudging subagents or headless runs is agyIsInteractive
-// (subagent children never own an interactive tty agy process of their own).
+// isTopLevelAgyHookPayload is an extra guard for subagent hook payloads based
+// on optional parentConversationId and rootConversationId fields. Because hook
+// payloads are not guaranteed to populate those fields, the positive root check
+// compares the hook's effective conversation ID against the ancestor agy
+// process's `--conversation` argv value returned by agyIsInteractive.
 func isTopLevelAgyHookPayload(convID, parentConvID, rootConvID string) bool {
 	if strings.TrimSpace(parentConvID) != "" {
 		return false
@@ -357,8 +357,10 @@ func isTopLevelAgyHookPayload(convID, parentConvID, rootConvID string) bool {
 // <registry>/<pid>.conv.json for verified interactive top-level conversations
 // (nestingDepth == 0) and prints `{}`. When the owning agy process has no
 // valid registration in <registry>, it injects a single systemMessage on the
-// first PreInvocation of a turn (invocationNum == 0) nudging the agent to run
-// the hook's own gitmoot binary with `plugin agy-register --registry-dir`.
+// first PreInvocation of a turn (invocationNum == 0) for an interactive
+// ancestor whose `--conversation` argv matches the hook's conversation ID,
+// nudging the agent to run the hook's own gitmoot binary with
+// `plugin agy-register --registry-dir`.
 // On any error it fails safe by printing `{}` and exiting 0.
 func runPluginAgyHook(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("plugin agy-hook", flag.ContinueOnError)
@@ -427,13 +429,17 @@ func runPluginAgyHook(args []string, stdout, stderr io.Writer) int {
 				payload.InvocationNum != nil && *payload.InvocationNum == 0 &&
 				convID != "" &&
 				isTopLevelAgyHookPayload(convID, payload.ParentConversationID, payload.RootConversationID) {
-				if interactive, err := agyIsInteractive(pid); err == nil && interactive {
-					// Residual case: agy 1.5.23 hook payloads carry no supported
-					// root/nesting signal, so a child conversation of an unregistered
-					// interactive parent may still see this nudge. Running it is
-					// harmless because `plugin agy-register`'s metadata check rejects
-					// nestingDepth > 0 and writes nothing.
-					nudge = true
+				if proc, err := agyIsInteractive(pid); err == nil && proc.Interactive {
+					// Positive root signal: only inject when the ancestor
+					// interactive agy was launched with `--conversation <id>`
+					// matching the hook's effective conversation ID. Child
+					// conversations of an unregistered parent and ad-hoc
+					// interactive agy sessions started without `--conversation`
+					// get no nudge; ad-hoc sessions still register automatically
+					// when they run `gitmoot message`.
+					if argvConvID := strings.TrimSpace(proc.ConversationID); argvConvID != "" && argvConvID == convID {
+						nudge = true
+					}
 				}
 			}
 		}

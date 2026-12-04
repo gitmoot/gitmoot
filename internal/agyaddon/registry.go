@@ -111,6 +111,56 @@ func agyArgvHasHeadlessFlag(argv []string) bool {
 	return false
 }
 
+// InteractiveAgyProcess summarizes the local procfs classification of an
+// ancestor `agy` process.
+type InteractiveAgyProcess struct {
+	Interactive    bool
+	ConversationID string
+}
+
+// agyArgvConversationID extracts the `--conversation <id>` or
+// `--conversation=<id>` value from an agy process argv. Parsing stops at `--`.
+// Returns "" if `--conversation` is absent or has no valid value.
+func agyArgvConversationID(argv []string) string {
+	if len(argv) <= 1 {
+		return ""
+	}
+	args := argv[1:]
+	var convID string
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			break
+		}
+		if arg == "--conversation" {
+			if i+1 < len(args) {
+				next := strings.TrimSpace(args[i+1])
+				if next == "" {
+					convID = ""
+					i++
+				} else if !strings.HasPrefix(next, "-") {
+					convID = next
+					i++
+				} else {
+					convID = ""
+				}
+			} else {
+				convID = ""
+			}
+			continue
+		}
+		if val, ok := strings.CutPrefix(arg, "--conversation="); ok {
+			val = strings.TrimSpace(val)
+			if val != "" && !strings.HasPrefix(val, "-") {
+				convID = val
+			} else {
+				convID = ""
+			}
+		}
+	}
+	return convID
+}
+
 // isTerminalFD reports whether a /proc/<pid>/fd/0 symlink target and stat mode
 // represent a terminal character device (excluding non-tty char devices like /dev/null).
 func isTerminalFD(target string, mode fs.FileMode) bool {

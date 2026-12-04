@@ -546,6 +546,69 @@ func TestInteractiveAgyProcessClassification(t *testing.T) {
 	}
 
 	for _, tc := range []struct {
+		name string
+		argv []string
+		want string
+	}{
+		{
+			name: "space_separated_uuid",
+			argv: []string{"agy", "--dangerously-skip-permissions", "--conversation", "2f2a046e-ca40-42c1-9b47-712a25312fbe"},
+			want: "2f2a046e-ca40-42c1-9b47-712a25312fbe",
+		},
+		{
+			name: "equals_form_uuid",
+			argv: []string{"agy", "--dangerously-skip-permissions", "--conversation=2f2a046e-ca40-42c1-9b47-712a25312fbe"},
+			want: "2f2a046e-ca40-42c1-9b47-712a25312fbe",
+		},
+		{
+			name: "absent",
+			argv: []string{"agy", "--dangerously-skip-permissions"},
+			want: "",
+		},
+		{
+			name: "empty_argv",
+			argv: nil,
+			want: "",
+		},
+		{
+			name: "dangling_flag",
+			argv: []string{"agy", "--conversation"},
+			want: "",
+		},
+		{
+			name: "dangling_before_other_flag",
+			argv: []string{"agy", "--conversation", "--dangerously-skip-permissions"},
+			want: "",
+		},
+		{
+			name: "empty_equals_value",
+			argv: []string{"agy", "--conversation="},
+			want: "",
+		},
+		{
+			name: "after_double_dash_space",
+			argv: []string{"agy", "--", "--conversation", "2f2a046e-ca40-42c1-9b47-712a25312fbe"},
+			want: "",
+		},
+		{
+			name: "after_double_dash_equals",
+			argv: []string{"agy", "--", "--conversation=2f2a046e-ca40-42c1-9b47-712a25312fbe"},
+			want: "",
+		},
+		{
+			name: "last_flag_wins",
+			argv: []string{"agy", "--conversation", "conv-first", "--conversation=conv-second"},
+			want: "conv-second",
+		},
+	} {
+		t.Run("conversation/"+tc.name, func(t *testing.T) {
+			if got := agyArgvConversationID(tc.argv); got != tc.want {
+				t.Fatalf("agyArgvConversationID(%v) = %q, want %q", tc.argv, got, tc.want)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
 		name   string
 		target string
 		mode   fs.FileMode
@@ -577,9 +640,9 @@ func TestInteractiveAgyProcessClassification(t *testing.T) {
 			_ = cmd.Process.Kill()
 			_ = cmd.Wait()
 		})
-		interactive, err := IsInteractiveAgyProcess(cmd.Process.Pid)
-		if err != nil || interactive {
-			t.Fatalf("IsInteractiveAgyProcess(headless child) = (%v, %v), want (false, nil)", interactive, err)
+		proc, err := IsInteractiveAgyProcess(cmd.Process.Pid)
+		if err != nil || proc.Interactive || proc.ConversationID != "" {
+			t.Fatalf("IsInteractiveAgyProcess(headless child) = (%+v, %v), want ({Interactive:false ConversationID:}, nil)", proc, err)
 		}
 	}
 }
