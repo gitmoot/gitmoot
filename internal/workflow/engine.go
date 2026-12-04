@@ -152,6 +152,11 @@ type Engine struct {
 	// disables the cap, so a direct Engine construction keeps every finding
 	// blocking.
 	ReviewRoundCap func(repo string) int
+	// ReviewStopRound resolves the repository's review stop round (owner
+	// decision 2026-12-04): from this review round of a pull request on, a
+	// finding blocks only if it is P0 or marked regression_vs_base: true; every
+	// other open finding goes into one follow-up issue. Zero or nil disables it.
+	ReviewStopRound func(repo string) int
 	// PostMergeFollowUpIssue files one GitHub issue for a review follow-up - a
 	// P2 from a post-merge review (#2265), or a finding the review round cap
 	// deferred (#2799) - and returns its URL. The filer appends the UID marker

@@ -98,6 +98,25 @@ func (w *reviewFindingWire) UnmarshalJSON(data []byte) error {
 			}
 		case *[]string:
 			*target = lenientFindingTexts(member.raw, locatorLike)
+		case **bool:
+			var b bool
+			if err := json.Unmarshal(member.raw, &b); err == nil {
+				*target = &b
+				continue
+			}
+			// Fail-safe string-bool tolerance: for regression_vs_base, a quoted
+			// "true" still marks a regression so a formatting slip cannot drop a
+			// blocking finding at the stop round. For in_delta, a quoted "false"
+			// stays nil (in-delta / blocking, #2799).
+			if name == "regression_vs_base" {
+				var s string
+				if json.Unmarshal(member.raw, &s) == nil && strings.EqualFold(strings.TrimSpace(s), "true") {
+					b = true
+					*target = &b
+					continue
+				}
+			}
+			w.decodeNotes = append(w.decodeNotes, fmt.Sprintf("field %q value %s is not a boolean, left unset", member.key, boundedJSONText(member.raw)))
 		default:
 			// Decode into a fresh value and assign only on success: on a type
 			// mismatch encoding/json has already allocated a pointer target, so

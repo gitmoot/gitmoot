@@ -53,6 +53,11 @@ type reviewFindingWire struct {
 	// (#2799). Only an explicit false lets the review round cap defer it; absent
 	// or unreadable counts as in the delta.
 	InDelta *bool `json:"in_delta"`
+	// RegressionVsBase is the reviewer's answer to whether this finding is a
+	// regression against the base branch (behavior that works on base breaks).
+	// From the stop round on, only P0 findings and explicit regression_vs_base:
+	// true findings still block; absent means not a regression.
+	RegressionVsBase *bool `json:"regression_vs_base"`
 	// Ledger fields. A reviewer that has read the brief can CONTINUE a prior
 	// finding by citing its uid; absent that, mint-by-default creates a new
 	// finding and the prior one stays unobserved, which is the fail-safe.

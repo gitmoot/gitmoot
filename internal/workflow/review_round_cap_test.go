@@ -47,9 +47,19 @@ func runCappedReview(t *testing.T, store *db.Store, id, output string, scope *Re
 
 func runCappedReviewFiling(t *testing.T, store *db.Store, id, output string, scope *ReviewScope, filer *roundCapFiler) JobPayload {
 	t.Helper()
+	return runReviewWithCaps(t, store, id, output, scope, 4, 0, filer)
+}
+
+func runReviewWithCaps(t *testing.T, store *db.Store, id, output string, scope *ReviewScope, capLimit, stopLimit int, filer *roundCapFiler) JobPayload {
+	t.Helper()
 	ctx := context.Background()
-	mailbox := Mailbox{store: store, resultCheckMode: ResultChecksOff, reviewRoundCap: func(string) int { return 4 },
-		reviewFollowUpIssue: filer.file}
+	mailbox := Mailbox{
+		store:               store,
+		resultCheckMode:     ResultChecksOff,
+		reviewRoundCap:      func(string) int { return capLimit },
+		reviewStopRound:     func(string) int { return stopLimit },
+		reviewFollowUpIssue: filer.file,
+	}
 	if _, err := mailbox.Enqueue(ctx, JobRequest{ID: id, Agent: "audit", Action: "review", Repo: roundCapRepo,
 		PullRequest: 7, HeadSHA: "h-new", ReviewScope: scope, ReviewRequester: "gitmoot"}); err != nil {
 		t.Fatalf("Enqueue: %v", err)
@@ -315,5 +325,240 @@ func TestDeferredFindingsAreKeptOutOfTheLedgerAndTheNextRound(t *testing.T) {
 	allDeferred.RoundCap = &ReviewRoundCap{Round: 5, Cap: 4, Deferred: []int{0}}
 	if named := NamedReviewFindings(allDeferred); len(named) != 0 {
 		t.Fatalf("named findings = %q, want none: the summary must not stand in for filed findings", named)
+	}
+}
+
+const stopRoundOutput = `{"gitmoot_result":{"decision":"changes_requested","severity":"P1","summary":"in-delta and continued findings","evidence":"executed","findings":[` +
+	`{"severity":"P1","title":"in-delta edge case","detail":"fails on empty header","file":"a.go","line":12,"in_delta":true,"regression_vs_base":false},` +
+	`{"severity":"P1","title":"continued finding","detail":"still logs twice","file":"b.go","line":24,"continues_uid":"gitmoot/gitmoot#7-f1"}` +
+	`],"changes_made":[],"tests_run":["go test ./..."],"needs":[]}}`
+
+func TestReviewStopRoundDefersNonP0NonRegressionIntoOneIssue(t *testing.T) {
+	scope := &ReviewScope{PreviousHeadSHA: "h5", MergeBase: "base", ChangedFiles: []string{"a.go", "b.go"}}
+	store := openTestStore(t)
+	seedReviewedHeads(t, store, "h1", "h2", "h3", "h4", "h5")
+	filer := &roundCapFiler{}
+	payload := runReviewWithCaps(t, store, "stop-review", stopRoundOutput, scope, 4, 6, filer)
+
+	if len(filer.calls) != 1 {
+		t.Fatalf("issue calls = %d, want 1 combined stop-round issue", len(filer.calls))
+	}
+	call := filer.calls[0]
+	if call.Repo != roundCapRepo || call.UID != "stop-review@0:stop" ||
+		call.Title != "[review-deferred] PR #7: 2 finding(s) deferred at review round 6" ||
+		strings.Join(call.Labels, ",") != "review-deferred,agent:gitmoot" {
+		t.Fatalf("issue call = %+v", call)
+	}
+	for _, want := range []string{"stop round (6)", "in-delta edge case", "a.go:12", "fails on empty header", "continued finding", "b.go:24", "still logs twice", "h-new", "stop-review"} {
+		if !strings.Contains(call.Body, want) {
+			t.Fatalf("issue body missing %q:\n%s", want, call.Body)
+		}
+	}
+	stamp := payload.Result.RoundCap
+	const wantURL = "https://github.com/gitmoot/gitmoot/issues/901"
+	if stamp == nil || stamp.Round != 6 || stamp.Cap != 4 || stamp.Stop != 6 || stamp.Severity != "" ||
+		fmt.Sprint(stamp.Deferred) != "[0 1]" ||
+		fmt.Sprint(stamp.Issues) != fmt.Sprintf("[%s %s]", wantURL, wantURL) {
+		t.Fatalf("stamp = %+v, want round=6 cap=4 stop=6 severity=\"\" deferred=[0 1] issues=[%s %s]", stamp, wantURL, wantURL)
+	}
+	if got := effectiveReviewDecision(payload.Result, "P3"); got != "approved" {
+		t.Fatalf("effective decision = %q, want approved", got)
+	}
+	events, err := store.ListJobEvents(context.Background(), "stop-review")
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundStopEvent := false
+	for _, event := range events {
+		if event.Kind == ReviewRoundCapAppliedEventKind && strings.Contains(event.Message, "stop round 6") {
+			foundStopEvent = true
+		}
+	}
+	if !foundStopEvent {
+		t.Fatalf("events = %+v, want %s mentioning stop round 6", events, ReviewRoundCapAppliedEventKind)
+	}
+}
+
+func TestReviewStopRoundWorksWhenRoundCapDisabled(t *testing.T) {
+	store := openTestStore(t)
+	seedReviewedHeads(t, store, "h1", "h2", "h3", "h4", "h5")
+	filer := &roundCapFiler{}
+	payload := runReviewWithCaps(t, store, "stop-no-cap", stopRoundOutput, nil, 0, 6, filer)
+	if len(filer.calls) != 1 {
+		t.Fatalf("issue calls = %d, want 1", len(filer.calls))
+	}
+	stamp := payload.Result.RoundCap
+	if stamp == nil || stamp.Round != 6 || stamp.Cap != 0 || stamp.Stop != 6 || stamp.Severity != "" || len(stamp.Deferred) != 2 {
+		t.Fatalf("stamp = %+v, want round=6 cap=0 stop=6 severity=\"\" with 2 deferred", stamp)
+	}
+}
+
+func TestReviewStopRoundKeepsP0AndRegressionsBlocking(t *testing.T) {
+	finding := func(fields map[string]any) json.RawMessage {
+		raw, err := json.Marshal(fields)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	cases := []struct {
+		name         string
+		findings     []json.RawMessage
+		wantStamped  bool
+		wantSeverity string
+		wantDeferred []int
+	}{
+		{
+			name: "P0 still blocks while non-regression P1 defers",
+			findings: []json.RawMessage{
+				finding(map[string]any{"severity": "P0", "title": "auth bypass", "regression_vs_base": false}),
+				finding(map[string]any{"severity": "P1", "title": "in-delta bug", "in_delta": true}),
+			},
+			wantStamped: true, wantSeverity: "P0", wantDeferred: []int{1},
+		},
+		{
+			name: "regression_vs_base true still blocks while non-regression defers",
+			findings: []json.RawMessage{
+				finding(map[string]any{"severity": "P1", "title": "broke base behavior", "regression_vs_base": true}),
+				finding(map[string]any{"severity": "P1", "title": "new feature edge case", "regression_vs_base": false}),
+			},
+			wantStamped: true, wantSeverity: "P1", wantDeferred: []int{1},
+		},
+		{
+			name: "string true on regression_vs_base still blocks",
+			findings: []json.RawMessage{
+				finding(map[string]any{"severity": "P1", "title": "quoted regression", "regression_vs_base": "true"}),
+				finding(map[string]any{"severity": "P2", "title": "minor nit"}),
+			},
+			wantStamped: true, wantSeverity: "P1", wantDeferred: []int{1},
+		},
+		{
+			name: "only P0 and regressions leaves nothing to defer",
+			findings: []json.RawMessage{
+				finding(map[string]any{"severity": "P0", "title": "crash"}),
+				finding(map[string]any{"severity": "P1", "title": "regression", "regression_vs_base": true}),
+			},
+			wantStamped: false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			split, ok := classifyStopRoundFindings(&AgentResult{
+				Decision: "changes_requested", Severity: "P1", Evidence: EvidenceExecuted,
+				TestsRun: ResultStringList{"go test"}, Findings: tc.findings,
+			})
+			if ok != tc.wantStamped {
+				t.Fatalf("stamped = %v (%+v), want %v", ok, split, tc.wantStamped)
+			}
+			if !ok {
+				return
+			}
+			var deferred []int
+			for _, candidate := range split.candidates {
+				deferred = append(deferred, candidate.index)
+			}
+			if split.severity != tc.wantSeverity || fmt.Sprint(deferred) != fmt.Sprint(tc.wantDeferred) {
+				t.Fatalf("split = %+v, want severity %q deferred %v", split, tc.wantSeverity, tc.wantDeferred)
+			}
+		})
+	}
+}
+
+func TestReviewStopRoundBetweenCapAndStopKeepsRoundCapRule(t *testing.T) {
+	scope := &ReviewScope{PreviousHeadSHA: "h4", MergeBase: "base", ChangedFiles: []string{"b.go"}}
+	store := openTestStore(t)
+	seedReviewedHeads(t, store, "h1", "h2", "h3", "h4")
+	filer := &roundCapFiler{}
+	payload := runReviewWithCaps(t, store, "between-cap-and-stop", lateRoundOutput, scope, 4, 6, filer)
+	stamp := payload.Result.RoundCap
+	if stamp == nil || stamp.Round != 5 || stamp.Cap != 4 || stamp.Stop != 0 || stamp.Severity != "P2" ||
+		fmt.Sprint(stamp.Deferred) != "[0]" {
+		t.Fatalf("stamp = %+v, want round=5 cap=4 stop=0 severity=P2 deferred=[0]", stamp)
+	}
+}
+
+func TestReviewStopRoundZeroDisablesStopStage(t *testing.T) {
+	scope := &ReviewScope{PreviousHeadSHA: "h5", MergeBase: "base", ChangedFiles: []string{"a.go", "b.go"}}
+	store := openTestStore(t)
+	seedReviewedHeads(t, store, "h1", "h2", "h3", "h4", "h5")
+	filer := &roundCapFiler{}
+	payload := runReviewWithCaps(t, store, "stop-disabled", stopRoundOutput, scope, 4, 0, filer)
+	if len(filer.calls) != 0 {
+		t.Fatalf("issue calls = %d, want 0 when stop_round=0 and all findings are in-delta or continued", len(filer.calls))
+	}
+	if payload.Result.RoundCap != nil {
+		t.Fatalf("stamp = %+v, want nil when stop_round=0", payload.Result.RoundCap)
+	}
+}
+
+func TestReviewStopRoundFilingFailureKeepsAllBlocking(t *testing.T) {
+	scope := &ReviewScope{PreviousHeadSHA: "h5", MergeBase: "base", ChangedFiles: []string{"a.go"}}
+	store := openTestStore(t)
+	seedReviewedHeads(t, store, "h1", "h2", "h3", "h4", "h5")
+	approvedOutput := strings.Replace(stopRoundOutput, `"decision":"changes_requested","severity":"P1"`, `"decision":"approved","severity":"P3"`, 1)
+	filer := &roundCapFiler{err: fmt.Errorf("github unavailable")}
+	payload := runReviewWithCaps(t, store, "stop-filing-failed", approvedOutput, scope, 4, 6, filer)
+	if len(filer.calls) != 1 {
+		t.Fatalf("issue calls = %d, want 1 attempt", len(filer.calls))
+	}
+	if payload.Result.RoundCap != nil {
+		t.Fatalf("stamp = %+v, want nil on filing failure", payload.Result.RoundCap)
+	}
+	if payload.Result.Decision != "changes_requested" || payload.Result.Severity != "P1" {
+		t.Fatalf("verdict = %s %s, want changes_requested P1", payload.Result.Decision, payload.Result.Severity)
+	}
+	if got := effectiveReviewDecision(payload.Result, "P1"); got != "changes_requested" {
+		t.Fatalf("effective decision = %q, want changes_requested", got)
+	}
+	events, err := store.ListJobEvents(context.Background(), "stop-filing-failed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, event := range events {
+		found = found || event.Kind == ReviewRoundCapFilingFailedEventKind
+	}
+	if !found {
+		t.Fatalf("events = %+v, want %s", events, ReviewRoundCapFilingFailedEventKind)
+	}
+}
+
+func TestReviewStopRoundCommentAndBudgetWording(t *testing.T) {
+	result := &AgentResult{
+		Decision: "changes_requested",
+		Severity: "P1",
+		Summary:  "deferred at stop round",
+		RoundCap: &ReviewRoundCap{Round: 6, Cap: 4, Stop: 6, Severity: "", Deferred: []int{0, 1}, Issues: []string{"https://github.com/gitmoot/gitmoot/issues/901", "https://github.com/gitmoot/gitmoot/issues/901"}},
+	}
+	comment := RenderJobResultComment(JobResultComment{
+		JobType:                "review",
+		Result:                 result,
+		ReviewBlockingSeverity: "P1",
+	})
+	if !strings.Contains(comment, "stop round 6") {
+		t.Fatalf("comment missing stop round wording:\n%s", comment)
+	}
+
+	ctx := context.Background()
+	store := openEngineStore(t)
+	engine := testEngine(store)
+	job := db.Job{ID: "stop-budget-job", Agent: "audit", Type: "review"}
+	payload := JobPayload{Repo: roundCapRepo, PullRequest: 7, HeadSHA: "abc", Result: result}
+	insertCompletedJob(t, store, job, payload)
+	if err := engine.recordFoldedReviewOutcome(ctx, job, payload); err != nil {
+		t.Fatalf("recordFoldedReviewOutcome: %v", err)
+	}
+	events, err := store.ListJobEvents(ctx, job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, event := range events {
+		if event.Kind == ReviewApprovedWithNotesEventKind && strings.Contains(event.Message, "stop round 6") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("events = %+v, want %s mentioning stop round 6", events, ReviewApprovedWithNotesEventKind)
 	}
 }

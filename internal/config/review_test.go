@@ -271,3 +271,32 @@ func TestReviewRoundCapDefaultsToFourWithRepositoryOverride(t *testing.T) {
 		t.Fatal("a negative round_cap must be refused")
 	}
 }
+
+func TestReviewStopRoundDefaultsToSixWithRepositoryOverride(t *testing.T) {
+	cfg, err := LoadReviewConfig(Paths{ConfigFile: filepath.Join(t.TempDir(), "missing.toml")})
+	if err != nil {
+		t.Fatalf("LoadReviewConfig(missing) error: %v", err)
+	}
+	if got := cfg.For("owner/repo").StopRound; got != 6 {
+		t.Fatalf("default stop_round = %d, want 6", got)
+	}
+	cfg, err = LoadReviewConfig(writeReviewConfig(t, "[review]\nstop_round = 8\n\n[repos.\"owner/strict\".review]\nstop_round = 0\n"))
+	if err != nil {
+		t.Fatalf("LoadReviewConfig error: %v", err)
+	}
+	if got := cfg.For("owner/repo").StopRound; got != 8 {
+		t.Fatalf("global stop_round = %d, want 8", got)
+	}
+	if got := cfg.For("owner/strict").StopRound; got != 0 {
+		t.Fatalf("override stop_round = %d, want 0 (stop round disabled)", got)
+	}
+	if _, err := LoadReviewConfig(writeReviewConfig(t, "[review]\nstop_round = -1\n")); err == nil {
+		t.Fatal("a negative stop_round must be refused")
+	}
+	if _, err := LoadReviewConfig(writeReviewConfig(t, "[review]\nstop_round = \"six\"\n")); err == nil {
+		t.Fatal("a non-integer stop_round must be refused")
+	}
+	if !strings.Contains(DefaultConfig(Paths{}), "# stop_round = 6") {
+		t.Fatal("DefaultConfig missing # stop_round = 6")
+	}
+}

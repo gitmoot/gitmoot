@@ -51,15 +51,16 @@ small the fix is:
 | Severity | Meaning |
 |---|---|
 | `P0` | Critical: an exploitable security hole, irreversible data loss, or an outage of the main path. |
-| `P1` | Must fix before merge: wrong output or wrong persisted/published data for realistic inputs, data loss or corruption, a regression from base behavior, or security or money exposure. |
-| `P2` | Real but edge-case, hardening, cosmetic, or a missing test. |
+| `P1` | Must fix before merge: happens on real data or to real users (realistic production inputs) — wrong output or wrong persisted/published data, data loss or corruption, a regression from base behavior, or security or money exposure. |
+| `P2` | Real but contrived or hypothetical input (even if the output would be wrong), edge-case, hardening, cosmetic, or a missing test. |
 | `P3` | Nit. |
 
-A defect that gives wrong results on realistic input is `P1` even when the
-fix is one line. Reviewers receive this rubric in the result contract of
-every prompt. In the first review of a pull request, report every `P0` and
-`P1` you can find in one pass: from the round cap on (see "The review round
-cap" below), a finding an earlier round missed no longer blocks.
+A defect that gives wrong results on real data or to real users is `P1` even
+when the fix is one line; a contrived or hypothetical input that gives wrong
+output is `P2`. Reviewers receive this rubric in the result contract of every
+prompt. In the first review of a pull request, report every `P0` and `P1` you
+can find in one pass: from the round cap on (see "The review round cap" below),
+a finding an earlier round missed no longer blocks.
 
 A repository's `[review] blocking_severity` (default `P3`) is the least severe
 `changes_requested` verdict that counts as blocking. With
@@ -189,6 +190,24 @@ round's named findings. Only a succeeded verdict counts as a round, and a
 `[review]` policy that cannot be read turns the cap off. The engine records the
 split on the stored result as `round_cap`; a result an agent submits with
 `round_cap` is refused. Session reviews (`gitmoot run close`) are never capped.
+
+### The review stop round
+
+From a pull request's `[review] stop_round` review round on (default `6`; `0`
+turns it off; a repository override under `[repos."owner/repo".review]` wins),
+an open finding blocks only if it is `P0` or marked `"regression_vs_base": true`
+(the PR makes something worse than the base branch: behavior that works on base
+breaks). `continues_uid` and `in_delta` no longer keep a finding blocking at or
+after `stop_round`, and the stop round applies even when `round_cap` is `0`.
+
+On every review, mark each open finding `"regression_vs_base": true` only when
+the PR breaks behavior that works on the base branch, else
+`"regression_vs_base": false`; an omitted value is treated as not a regression.
+Every other open finding is deferred into ONE GitHub issue labelled
+`review-deferred` and `agent:<requesting role>` linked from the PR. If that
+issue cannot be filed, every candidate keeps blocking. The engine records the
+stop round on `round_cap.stop` and repeats the single issue URL per deferred
+index in `round_cap.issues`.
 
 ## changes_made, tests_run, needs
 

@@ -36,12 +36,14 @@ const (
 	ReviewDeferredIssueLabel = "review-deferred"
 )
 
-// ReviewRoundCap is the engine-owned stamp on a capped review verdict.
+// ReviewRoundCap is the engine-owned stamp on a capped or stopped review verdict.
 type ReviewRoundCap struct {
 	// Round is this review's round on the pull request; Cap the configured
-	// round from which the cap applies.
+	// round from which the cap applies; Stop the configured stop round when
+	// the stop stage applied.
 	Round int `json:"round"`
 	Cap   int `json:"cap"`
+	Stop  int `json:"stop,omitempty"`
 	// Severity is the highest severity among the open findings that still
 	// block. Empty means none does, and it is deliberately not omitempty: an
 	// empty value is the decision, not a missing one.
@@ -91,15 +93,15 @@ func (s *roundCapSplit) keepBlocking(severity string, rank int) {
 
 // stampReviewRoundCap files the follow-up issues and sets
 // payload.Result.RoundCap when the review is at or past its repository's round
-// cap and at least one open finding was deferred. Any failure to establish the
-// round, classify the findings or file an issue leaves the affected findings
-// blocking.
+// cap or stop round and at least one open finding was deferred. Any failure to
+// establish the round, classify the findings or file an issue leaves the
+// affected findings blocking.
 func (m Mailbox) stampReviewRoundCap(ctx context.Context, job db.Job, payload *JobPayload) {
 	if payload == nil || payload.Result == nil {
 		return
 	}
 	payload.Result.RoundCap = nil
-	if m.reviewRoundCap == nil || m.reviewFollowUpIssue == nil || m.store == nil ||
+	if (m.reviewRoundCap == nil && m.reviewStopRound == nil) || m.reviewFollowUpIssue == nil || m.store == nil ||
 		!strings.EqualFold(strings.TrimSpace(job.Type), "review") ||
 		payload.PostMergeReview || payload.PullRequest <= 0 || strings.TrimSpace(payload.HeadSHA) == "" {
 		return
@@ -109,16 +111,24 @@ func (m Mailbox) stampReviewRoundCap(ctx context.Context, job db.Job, payload *J
 	default:
 		return
 	}
-	limit := m.reviewRoundCap(payload.Repo)
-	if limit <= 0 {
+	capLimit := 0
+	if m.reviewRoundCap != nil {
+		capLimit = m.reviewRoundCap(payload.Repo)
+	}
+	stopLimit := 0
+	if m.reviewStopRound != nil {
+		stopLimit = m.reviewStopRound(payload.Repo)
+	}
+	if capLimit <= 0 && stopLimit <= 0 {
 		return
 	}
 	round, err := reviewRoundAtHead(ctx, m.store, job.ID, payload.Repo, payload.PullRequest, payload.HeadSHA)
-	if err != nil || round < limit {
+	if err != nil {
 		return
 	}
-	split, ok := classifyRoundCapFindings(payload.Result, payload.ReviewScope)
-	if !ok {
+	stopActive := stopLimit > 0 && round >= stopLimit
+	capActive := capLimit > 0 && round >= capLimit
+	if !stopActive && !capActive {
 		return
 	}
 	role := reviewFollowUpRole(*payload)
@@ -126,7 +136,15 @@ func (m Mailbox) stampReviewRoundCap(ctx context.Context, job db.Job, payload *J
 	// The generation keeps a retried job's findings, which may differ at the
 	// same index, from deduplicating onto the previous run's issues.
 	uidPrefix := fmt.Sprintf("%s@%d", job.ID, job.LifecycleGeneration)
-	stamp := &ReviewRoundCap{Round: round, Cap: limit}
+	if stopActive {
+		m.stampReviewStopRound(ctx, job, payload, round, capLimit, stopLimit, role, labels, uidPrefix)
+		return
+	}
+	split, ok := classifyRoundCapFindings(payload.Result, payload.ReviewScope)
+	if !ok {
+		return
+	}
+	stamp := &ReviewRoundCap{Round: round, Cap: capLimit}
 	unfiled := roundCapSplit{rank: len(reviewseverity.Values)}
 	for _, candidate := range split.candidates {
 		finding := followUpFindingFrom(uidPrefix, candidate.index, candidate.wire)
@@ -135,7 +153,7 @@ func (m Mailbox) stampReviewRoundCap(ctx context.Context, job db.Job, payload *J
 			title = strings.ToValidUTF8(title[:postMergeIssueTitleMax], "")
 		}
 		body := fmt.Sprintf("Review round %d of pull request #%d in %s reached the round cap (%d), so this %s finding did not block the merge: it is not P0, does not continue an earlier finding, and the reviewer marked it as already present before the change since the previously reviewed head.\n\n- Pull request: #%d\n- Reviewed head: `%s`\n- Review job: `%s`\n- Severity: %s\n- Location: %s\n\n%s\n",
-			round, payload.PullRequest, payload.Repo, limit, finding.severity,
+			round, payload.PullRequest, payload.Repo, capLimit, finding.severity,
 			payload.PullRequest, payload.HeadSHA, job.ID, finding.severity, finding.location, finding.detail)
 		url, err := m.reviewFollowUpIssue(ctx, FollowUpIssue{Repo: payload.Repo, UID: finding.uid,
 			Title: title, Body: body, Labels: labels})
@@ -161,13 +179,81 @@ func (m Mailbox) stampReviewRoundCap(ctx context.Context, job db.Job, payload *J
 	}
 	_ = m.addEvent(ctx, job.ID, ReviewRoundCapAppliedEventKind, fmt.Sprintf(
 		"review round %d reached the round cap %d: %d finding(s) deferred to follow-up issues %s; highest still-blocking severity %s",
-		round, limit, len(stamp.Deferred), strings.Join(stamp.Issues, " "), blocking))
+		round, capLimit, len(stamp.Deferred), strings.Join(stamp.Issues, " "), blocking))
 	if role != "" && strings.TrimSpace(payload.WorkflowID) != "" {
 		_, _ = m.store.InsertWorkflowNote(ctx, db.WorkflowNote{
 			WorkflowID: payload.WorkflowID,
 			Author:     "gitmoot",
 			Body: fmt.Sprintf("Review round %d of %s#%d at %s reached the round cap: %d finding(s) did not block and were filed as follow-up issues: %s. Review job %s.",
 				round, payload.Repo, payload.PullRequest, payload.HeadSHA, len(stamp.Issues), strings.Join(stamp.Issues, " "), job.ID),
+			Repo:            payload.Repo,
+			AddressedTarget: role,
+		})
+	}
+}
+
+// stampReviewStopRound applies the stop-round stage: every open finding that is
+// neither P0 nor marked regression_vs_base: true is deferred into ONE follow-up
+// issue linked from the PR. If that issue cannot be filed, every candidate
+// keeps blocking.
+func (m Mailbox) stampReviewStopRound(ctx context.Context, job db.Job, payload *JobPayload, round, capLimit, stopLimit int, role string, labels []string, uidPrefix string) {
+	split, ok := classifyStopRoundFindings(payload.Result)
+	if !ok {
+		return
+	}
+	title := fmt.Sprintf("[review-deferred] PR #%d: %d finding(s) deferred at review round %d",
+		payload.PullRequest, len(split.candidates), round)
+	if len(title) > postMergeIssueTitleMax {
+		title = strings.ToValidUTF8(title[:postMergeIssueTitleMax], "")
+	}
+	var body strings.Builder
+	fmt.Fprintf(&body, "Review round %d of pull request #%d in %s reached the stop round (%d), so these %d finding(s) did not block the merge: none is P0 and none was marked a regression against the base branch.\n\n- Pull request: #%d\n- Reviewed head: `%s`\n- Review job: `%s`\n",
+		round, payload.PullRequest, payload.Repo, stopLimit, len(split.candidates),
+		payload.PullRequest, payload.HeadSHA, job.ID)
+	for _, candidate := range split.candidates {
+		finding := followUpFindingFrom(uidPrefix, candidate.index, candidate.wire)
+		fmt.Fprintf(&body, "\n### [%s] %s\n- Location: %s\n", finding.severity, finding.title, finding.location)
+		if strings.TrimSpace(finding.detail) != "" {
+			fmt.Fprintf(&body, "\n%s\n", finding.detail)
+		}
+	}
+	url, err := m.reviewFollowUpIssue(ctx, FollowUpIssue{
+		Repo:   payload.Repo,
+		UID:    uidPrefix + ":stop",
+		Title:  title,
+		Body:   body.String(),
+		Labels: labels,
+	})
+	if err != nil {
+		unfiled := roundCapSplit{rank: len(reviewseverity.Values)}
+		for _, candidate := range split.candidates {
+			split.keepBlocking(candidate.severity, candidate.rank)
+			unfiled.keepBlocking(candidate.severity, candidate.rank)
+		}
+		_ = m.addEvent(ctx, job.ID, ReviewRoundCapFilingFailedEventKind, fmt.Sprintf(
+			"%d finding(s) keep blocking: stop-round follow-up issue could not be filed: %v", len(split.candidates), err))
+		requireBlockingVerdict(ctx, m, job.ID, payload.Result, unfiled)
+		return
+	}
+	stamp := &ReviewRoundCap{Round: round, Cap: capLimit, Stop: stopLimit, Severity: split.severity}
+	for _, candidate := range split.candidates {
+		stamp.Deferred = append(stamp.Deferred, candidate.index)
+		stamp.Issues = append(stamp.Issues, url)
+	}
+	payload.Result.RoundCap = stamp
+	blocking := stamp.Severity
+	if blocking == "" {
+		blocking = "none"
+	}
+	_ = m.addEvent(ctx, job.ID, ReviewRoundCapAppliedEventKind, fmt.Sprintf(
+		"review round %d reached the stop round %d: %d finding(s) deferred to follow-up issue %s; highest still-blocking severity %s",
+		round, stopLimit, len(stamp.Deferred), url, blocking))
+	if role != "" && strings.TrimSpace(payload.WorkflowID) != "" {
+		_, _ = m.store.InsertWorkflowNote(ctx, db.WorkflowNote{
+			WorkflowID: payload.WorkflowID,
+			Author:     "gitmoot",
+			Body: fmt.Sprintf("Review round %d of %s#%d at %s reached the stop round: %d finding(s) did not block and were filed as follow-up issue %s. Review job %s.",
+				round, payload.Repo, payload.PullRequest, payload.HeadSHA, len(stamp.Deferred), url, job.ID),
 			Repo:            payload.Repo,
 			AddressedTarget: role,
 		})
@@ -246,6 +332,21 @@ func reviewRoundAtHead(ctx context.Context, store *db.Store, jobID, repo string,
 // classified (undecodable, or open without a canonical severity): the cap only
 // relaxes a verdict it can read in full.
 func classifyRoundCapFindings(result *AgentResult, scope *ReviewScope) (roundCapSplit, bool) {
+	return classifyReviewDeferral(result, func(severity string, wire reviewFindingWire) bool {
+		return severity != reviewseverity.P0 && strings.TrimSpace(wire.ContinuesUID) == "" && !findingInDelta(wire, scope)
+	})
+}
+
+// classifyStopRoundFindings splits a stop-round review's open findings: only
+// P0 findings and findings explicitly marked regression_vs_base: true keep
+// blocking; every other open finding is a deferral candidate.
+func classifyStopRoundFindings(result *AgentResult) (roundCapSplit, bool) {
+	return classifyReviewDeferral(result, func(severity string, wire reviewFindingWire) bool {
+		return severity != reviewseverity.P0 && !findingRegressionVsBase(wire)
+	})
+}
+
+func classifyReviewDeferral(result *AgentResult, deferFinding func(severity string, wire reviewFindingWire) bool) (roundCapSplit, bool) {
 	split := roundCapSplit{rank: len(reviewseverity.Values)}
 	for index, raw := range result.Findings {
 		wire, err := decodeReviewFinding(raw)
@@ -260,7 +361,7 @@ func classifyRoundCapFindings(result *AgentResult, scope *ReviewScope) (roundCap
 		if !ok {
 			return roundCapSplit{}, false
 		}
-		if severity != reviewseverity.P0 && strings.TrimSpace(wire.ContinuesUID) == "" && !findingInDelta(wire, scope) {
+		if deferFinding(severity, wire) {
 			split.candidates = append(split.candidates, roundCapCandidate{index: index, severity: severity, rank: rank, wire: wire})
 			continue
 		}
@@ -270,6 +371,13 @@ func classifyRoundCapFindings(result *AgentResult, scope *ReviewScope) (roundCap
 		return roundCapSplit{}, false
 	}
 	return split, true
+}
+
+// findingRegressionVsBase reports whether the reviewer explicitly marked the
+// finding as a regression against the base branch. Absent means not a
+// regression.
+func findingRegressionVsBase(wire reviewFindingWire) bool {
+	return wire.RegressionVsBase != nil && *wire.RegressionVsBase
 }
 
 // findingInDelta reports whether a finding counts as introduced by the delta
