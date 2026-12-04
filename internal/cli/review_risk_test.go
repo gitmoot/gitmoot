@@ -43,6 +43,33 @@ func TestApplyReviewPolicyOffByDefault(t *testing.T) {
 	}
 }
 
+// #2877 review: the single-repository daemon and `review status` read the
+// [review] policy from the store's own config, so a config.toml directly
+// under --home decides neither and they agree on the blocking severity.
+func TestReviewPolicyComesFromTheStoreConfigForARawHome(t *testing.T) {
+	home := t.TempDir()
+	root := config.PathsForHome(home).Home
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, config.ConfigName), []byte("[review]\nblocking_severity = \"P1\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, config.ConfigName), []byte("[review]\nblocking_severity = \"P3\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	paths, err := pathsFromFlag(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var engine workflow.Engine
+	applyReviewPolicy(&engine, paths.Home)
+	status, ok := reviewStatusBlockingSeverity(home, "owner/repo")
+	if got := engine.ReviewBlockingSeverity("owner/repo"); got != reviewseverity.P1 || !ok || status != got {
+		t.Fatalf("daemon severity = %q, status severity = %q (%v); want both P1 from the store's config", got, status, ok)
+	}
+}
+
 func TestApplyReviewPolicyEnabledFromConfig(t *testing.T) {
 	home := t.TempDir()
 	root := config.PathsForHome(home).Home
