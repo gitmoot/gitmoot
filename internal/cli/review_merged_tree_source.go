@@ -118,20 +118,17 @@ func (w jobWorker) prepareMergedTreeReviewSource(ctx context.Context, job db.Job
 	// before the merge, so its own change shows whatever the merge style.
 	merged := payload.PostMergeReview || pull.Merged || strings.TrimSpace(pull.MergedAt) != ""
 	recordedBase := strings.ToLower(strings.TrimSpace(pull.BaseSHA))
-	refspecs := []string{"+refs/heads/" + baseRef + ":" + jobRefs + "/base", "+" + head + ":" + jobRefs + "/head"}
-	if merged {
-		if err := dispatchHeadSHAError(recordedBase); err != nil {
-			return nil, nil, fmt.Errorf("merged-tree upload: merged pull request has no recorded base: %w", err)
-		}
-		refspecs = append(refspecs, "+"+recordedBase+":"+jobRefs+"/recorded-base")
+	refspecs, baseJobRef, err := mergedTreeFetchRefspecs(jobRefs, baseRef, head, recordedBase, merged)
+	if err != nil {
+		return nil, nil, err
 	}
 	if _, err := mergedTreeCacheGit(ctx, cache, append([]string{"-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential",
 		"fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "https://github.com/" + repo.FullName() + ".git"}, refspecs...)...); err != nil {
-		return nil, nil, fmt.Errorf("merged-tree upload: fetch %s and %s: %w", baseRef, head, err)
+		return nil, nil, fmt.Errorf("merged-tree upload: fetch %s: %w", strings.Join(refspecs, " "), err)
 	}
-	base, err := mergedTreeCacheGit(ctx, cache, "rev-parse", "--verify", jobRefs+"/base^{commit}")
+	base, err := mergedTreeCacheGit(ctx, cache, "rev-parse", "--verify", baseJobRef+"^{commit}")
 	if err != nil {
-		return nil, nil, fmt.Errorf("merged-tree upload: resolve %s: %w", baseRef, err)
+		return nil, nil, fmt.Errorf("merged-tree upload: resolve the base of %s: %w", baseRef, err)
 	}
 	for ref, commit := range map[string]string{anchor: base, pullAnchor: head} {
 		if err := keepMergedTreeAnchor(ctx, cache, ref, commit); err != nil {
@@ -143,12 +140,8 @@ func (w jobWorker) prepareMergedTreeReviewSource(ctx context.Context, job db.Job
 		return nil, nil, fmt.Errorf("merged-tree upload: export directory: %w", err)
 	}
 	cleanup := func() { _ = os.RemoveAll(exportRoot) }
-	compareWith := base
-	if merged {
-		compareWith = recordedBase
-	}
 	source, err := execbackend.BuildMergedTree(ctx, execbackend.MergedTreeRequest{
-		Cache: cache, BaseSHA: compareWith, HeadSHA: head, Exclude: route.UploadExclude,
+		Cache: cache, BaseSHA: base, HeadSHA: head, Exclude: route.UploadExclude,
 		GateCommand: route.UploadGateCommand, GateTimeout: mergedTreeGateTimeout, ExportRoot: exportRoot,
 		PostMerge: merged,
 	})
@@ -157,6 +150,28 @@ func (w jobWorker) prepareMergedTreeReviewSource(ctx context.Context, job db.Job
 		return nil, nil, err
 	}
 	return &source, cleanup, nil
+}
+
+// mergedTreeFetchRefspecs names exactly the commits the selected mode compares
+// (#2868) and the job ref the base lands in. A merged pull request compares
+// with its recorded base, so the live target branch is not fetched: a stacked
+// pull request whose target branch was deleted after the merge still has a
+// reconstructible review while its head and recorded base exist. An open one
+// compares with the target branch's current tip. A merged pull request with
+// no recorded base is refused: an empty source in a refspec fetches the
+// remote's default branch, which would compare against the wrong tree.
+func mergedTreeFetchRefspecs(jobRefs, baseRef, head, recordedBase string, merged bool) ([]string, string, error) {
+	refspecs := []string{"+" + head + ":" + jobRefs + "/head"}
+	if merged {
+		if recordedBase == "" {
+			return nil, "", errors.New("merged-tree upload: merged pull request has no recorded base")
+		}
+		if err := dispatchHeadSHAError(recordedBase); err != nil {
+			return nil, "", fmt.Errorf("merged-tree upload: merged pull request has no recorded base: %w", err)
+		}
+		return append(refspecs, "+"+recordedBase+":"+jobRefs+"/recorded-base"), jobRefs + "/recorded-base", nil
+	}
+	return append(refspecs, "+refs/heads/"+baseRef+":"+jobRefs+"/base"), jobRefs + "/base", nil
 }
 
 func ensureMergedTreeCache(ctx context.Context, cache string) error {
