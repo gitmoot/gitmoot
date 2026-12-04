@@ -118,12 +118,10 @@ func (w jobWorker) prepareMergedTreeReviewSource(ctx context.Context, job db.Job
 	// before the merge, so its own change shows whatever the merge style.
 	merged := payload.PostMergeReview || pull.Merged || strings.TrimSpace(pull.MergedAt) != ""
 	recordedBase := strings.ToLower(strings.TrimSpace(pull.BaseSHA))
-	if merged {
-		if err := dispatchHeadSHAError(recordedBase); err != nil {
-			return nil, nil, fmt.Errorf("merged-tree upload: merged pull request has no recorded base: %w", err)
-		}
+	refspecs, baseJobRef, err := mergedTreeFetchRefspecs(jobRefs, baseRef, head, recordedBase, merged)
+	if err != nil {
+		return nil, nil, err
 	}
-	refspecs, baseJobRef := mergedTreeFetchRefspecs(jobRefs, baseRef, head, recordedBase, merged)
 	if _, err := mergedTreeCacheGit(ctx, cache, append([]string{"-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential",
 		"fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "https://github.com/" + repo.FullName() + ".git"}, refspecs...)...); err != nil {
 		return nil, nil, fmt.Errorf("merged-tree upload: fetch %s: %w", strings.Join(refspecs, " "), err)
@@ -159,13 +157,21 @@ func (w jobWorker) prepareMergedTreeReviewSource(ctx context.Context, job db.Job
 // with its recorded base, so the live target branch is not fetched: a stacked
 // pull request whose target branch was deleted after the merge still has a
 // reconstructible review while its head and recorded base exist. An open one
-// compares with the target branch's current tip.
-func mergedTreeFetchRefspecs(jobRefs, baseRef, head, recordedBase string, merged bool) ([]string, string) {
+// compares with the target branch's current tip. A merged pull request with
+// no recorded base is refused: an empty source in a refspec fetches the
+// remote's default branch, which would compare against the wrong tree.
+func mergedTreeFetchRefspecs(jobRefs, baseRef, head, recordedBase string, merged bool) ([]string, string, error) {
 	refspecs := []string{"+" + head + ":" + jobRefs + "/head"}
 	if merged {
-		return append(refspecs, "+"+recordedBase+":"+jobRefs+"/recorded-base"), jobRefs + "/recorded-base"
+		if recordedBase == "" {
+			return nil, "", errors.New("merged-tree upload: merged pull request has no recorded base")
+		}
+		if err := dispatchHeadSHAError(recordedBase); err != nil {
+			return nil, "", fmt.Errorf("merged-tree upload: merged pull request has no recorded base: %w", err)
+		}
+		return append(refspecs, "+"+recordedBase+":"+jobRefs+"/recorded-base"), jobRefs + "/recorded-base", nil
 	}
-	return append(refspecs, "+refs/heads/"+baseRef+":"+jobRefs+"/base"), jobRefs + "/base"
+	return append(refspecs, "+refs/heads/"+baseRef+":"+jobRefs+"/base"), jobRefs + "/base", nil
 }
 
 func ensureMergedTreeCache(ctx context.Context, cache string) error {

@@ -70,7 +70,10 @@ func TestMergedTreeFetchSurvivesADeletedTargetBranch(t *testing.T) {
 			t.Fatal(err)
 		}
 		jobRefs := "refs/gitmoot/jobs/j"
-		refspecs, baseRef := mergedTreeFetchRefspecs(jobRefs, "stack", head, recordedBase, merged)
+		refspecs, baseRef, err := mergedTreeFetchRefspecs(jobRefs, "stack", head, recordedBase, merged)
+		if err != nil {
+			t.Fatal(err)
+		}
 		if _, err := mergedTreeCacheGit(ctx, cache, append([]string{"fetch", "--quiet", "--no-tags", "--no-write-fetch-head", origin}, refspecs...)...); err != nil {
 			return "", err
 		}
@@ -85,6 +88,9 @@ func TestMergedTreeFetchSurvivesADeletedTargetBranch(t *testing.T) {
 	}
 	if _, err := fetch(false); err == nil {
 		t.Fatal("open fetch of a deleted target branch succeeded; want the live tip to be required")
+	}
+	if _, _, err := mergedTreeFetchRefspecs("refs/gitmoot/jobs/j", "stack", head, "", true); err == nil {
+		t.Fatal("merged pull request with no recorded base built refspecs; want a refusal, not the remote's default branch")
 	}
 }
 
