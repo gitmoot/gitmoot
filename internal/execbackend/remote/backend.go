@@ -518,13 +518,16 @@ func (b *Backend) SyncIn(ctx context.Context, instance *execbackend.Instance, ma
 	return nil
 }
 
-// syncMergedTree ships the two host-built commits of a merged-tree review
-// (#2861) through the same objects-only archive as a worktree sync, and checks
-// out the merged commit tracking the base commit, so `git diff @{upstream}`
-// is exactly the pull request's change.
+// syncMergedTree ships the host-built commits of a merged-tree review (#2861)
+// through the same objects-only archive as a worktree sync, checks out the
+// merged commit tracking the base commit, so `git diff @{upstream}` is what
+// merging the pull request now changes, and names the pull request's own
+// comparison gitmoot-pr-base and gitmoot-pr-head, the one a review's file
+// scope and named findings were selected from.
 func (b *Backend) syncMergedTree(ctx context.Context, instance *execbackend.Instance, state *sandboxState, source *execbackend.MergedTreeSource) error {
-	if strings.TrimSpace(source.History) == "" || source.Head == "" || source.Base == "" || source.Head == source.Base {
-		return errors.New("merged-tree review source requires its export and two distinct commits")
+	if strings.TrimSpace(source.History) == "" || source.Head == "" || source.Base == "" || source.Head == source.Base ||
+		source.ChangeHead == "" || source.ChangeBase == "" || source.ChangeHead == source.ChangeBase {
+		return errors.New("merged-tree review source requires its export, two distinct merge commits and two distinct pull request commits")
 	}
 	state.mu.Lock()
 	defer state.mu.Unlock()
@@ -533,7 +536,7 @@ func (b *Backend) syncMergedTree(ctx context.Context, instance *execbackend.Inst
 	}
 	result, err := runEnvd(ctx, state.envd, e2b.StartRequest{
 		Name: "sh",
-		Args: []string{"-c", syncWorkspaceScript, "gitmoot-sync", source.Head, source.Base},
+		Args: []string{"-c", syncWorkspaceScript + "\n" + mergedTreeChangeRefsScript, "gitmoot-sync", source.Head, source.Base, source.ChangeBase, source.ChangeHead},
 		Dir:  "/home/user",
 	})
 	if err != nil {
@@ -546,6 +549,12 @@ func (b *Backend) syncMergedTree(ctx context.Context, instance *execbackend.Inst
 	instance.BaseHEAD = source.Head
 	return nil
 }
+
+// mergedTreeChangeRefsScript runs after syncWorkspaceScript, whose last line
+// printed HEAD, with $3 and $4 the pull request's own base and head commits.
+// It prints nothing, so the output stays the HEAD check's.
+const mergedTreeChangeRefsScript = `git -C workspace branch -f gitmoot-pr-base "$3"
+git -C workspace branch -f gitmoot-pr-head "$4"`
 
 // exportExactHistory fetches head and every commit back to base out of source
 // into a fresh bare repository under root, and returns that repository. Only

@@ -205,6 +205,65 @@ func TestMergedTreeReviewRefusedWhenConfigurationNoLongerSetsIt(t *testing.T) {
 	}
 }
 
+// #2861 round 2: a queued review keeps the upload policy it was routed with.
+// Rerouting after the configured exclusions change, or after checks_upload
+// is removed while checks_backend stays, refuses it instead of overwriting
+// the policy; provisioning refuses a payload whose policy the configuration
+// does not set exactly.
+func TestMergedTreeReviewKeepsItsRoutedUploadPolicy(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(t *testing.T, f *producerReviewFixture)
+	}{
+		{"exclusions added", func(t *testing.T, f *producerReviewFixture) {
+			appendReviewChecksConfig(t, f.paths, "checks_upload_exclude = [\"output/\"]\n")
+		}},
+		{"checks_upload removed", func(t *testing.T, f *producerReviewFixture) {
+			raw, err := os.ReadFile(f.paths.ConfigFile)
+			if err != nil {
+				t.Fatal(err)
+			}
+			without := strings.Replace(string(raw), "checks_upload = \"merged-tree\"\n", "", 1)
+			if without == string(raw) {
+				t.Fatal("fixture configuration does not set checks_upload")
+			}
+			if err := os.WriteFile(f.paths.ConfigFile, []byte(without), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newProducerReviewFixture(t, runtime.ShellRuntime, producerChecksE2B, workflow.JobRequest{
+				ID: "producer-review", PullRequest: 2238,
+			})
+			appendReviewChecksConfig(t, f.paths, "checks_upload = \"merged-tree\"\n")
+			payload, err := daemonJobPayload(f.job)
+			if err != nil {
+				t.Fatal(err)
+			}
+			job, payload, owned, err := f.worker.routeReviewChecks(f.ctx, f.job, payload)
+			if err != nil || !owned || payload.ReviewChecksUpload != config.ReviewChecksUploadMergedTree {
+				t.Fatalf("first route: owned=%v err=%v upload=%q", owned, err, payload.ReviewChecksUpload)
+			}
+			tc.change(t, f)
+			_, rerouted, _, err := f.worker.routeReviewChecks(f.ctx, job, payload)
+			if err == nil || !strings.Contains(err.Error(), "no longer sets") {
+				t.Fatalf("reroute err = %v, want the routed policy kept and the review refused", err)
+			}
+			if !uploadPolicyMatches(rerouted, config.ReviewChecksRoute{Upload: config.ReviewChecksUploadMergedTree}) {
+				t.Fatalf("reroute rewrote the policy to %q %v %q", rerouted.ReviewChecksUpload, rerouted.ReviewChecksUploadExclude, rerouted.ReviewChecksUploadGate)
+			}
+			stored, err := f.store.GetJob(f.ctx, f.job.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if source, _, err := f.worker.mergedTreeReviewSourceFor(f.ctx, stored); source != nil || err == nil || !strings.Contains(err.Error(), "no longer sets") {
+				t.Fatalf("provisioning source=%v err=%v; want a refusal", source, err)
+			}
+		})
+	}
+}
+
 // checks_provider = "sandboxd" is adopted by a review that names no provider.
 func TestReviewChecksRoutingProducerReviewAdoptsSandboxdProvider(t *testing.T) {
 	sandboxdKey := t.TempDir() + "/sandboxd.key"

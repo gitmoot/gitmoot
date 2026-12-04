@@ -69,6 +69,16 @@ func TestRemoteSyncInMergedTreeChecksOutMergeTrackingBase(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(harness.workspace, "output")); !os.IsNotExist(err) {
 		t.Fatalf("merged workspace carries the excluded path: %v", err)
 	}
+	// The pull request's own comparison, the one a scoped review selected
+	// its files from, is pinned beside the merge comparison.
+	for branch, want := range map[string]string{"gitmoot-pr-base": merged.ChangeBase, "gitmoot-pr-head": merged.ChangeHead} {
+		if got := strings.TrimSpace(testGit(t, harness.workspace, "rev-parse", branch)); got != want {
+			t.Fatalf("%s = %s, want %s", branch, got, want)
+		}
+	}
+	if got := strings.Fields(testGit(t, harness.workspace, "diff", "--name-only", "gitmoot-pr-base", "gitmoot-pr-head", "--")); !reflect.DeepEqual(got, []string{"pr.txt"}) {
+		t.Fatalf("pull request comparison files = %v, want [pr.txt]", got)
+	}
 	if err := exec.Command("git", "-C", harness.workspace, "cat-file", "-e", prHead+"^{commit}").Run(); err == nil {
 		t.Fatalf("merged workspace holds the pull request's own commit %s", prHead)
 	}

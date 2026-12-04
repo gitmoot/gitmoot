@@ -145,6 +145,11 @@ checks_backend = "remote"
 checks_upload = "merged-tree"
 checks_upload_exclude = ["output/", ""]
 
+[repos."o/spacedgate".review]
+checks_backend = "remote"
+checks_upload = "merged-tree"
+checks_upload_gate_command = "/opt/gate.sh "
+
 [repos."o/nobackend".review]
 checks_upload = "merged-tree"
 `)
@@ -155,6 +160,11 @@ checks_upload = "merged-tree"
 	route, err := cfg.ChecksRoute("o/efm")
 	if err != nil || route.Upload != ReviewChecksUploadMergedTree || strings.Join(route.UploadExclude, ",") != "output,data/raw, padded " || route.UploadGateCommand != "/opt/gate.sh" {
 		t.Fatalf("o/efm route = %+v, %v", route, err)
+	}
+	// An executable path is taken as written: "/opt/gate.sh " is a valid
+	// Linux file name, and trimming it would run its unspaced sibling.
+	if route, err := cfg.ChecksRoute("o/spacedgate"); err != nil || route.UploadGateCommand != "/opt/gate.sh " {
+		t.Fatalf("o/spacedgate gate = %q, %v; want the configured path untrimmed", route.UploadGateCommand, err)
 	}
 	for repo, want := range map[string]string{
 		"o/badvalue":  `unsupported checks_upload "tarball"`,

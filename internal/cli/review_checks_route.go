@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/gitmoot/gitmoot/internal/config"
@@ -112,25 +113,43 @@ func (r reviewChecksRoute) runtimeError(paths config.Paths, agentName, runtimeNa
 }
 
 // routed reports whether payload already carries exactly this route,
-// including its upload mode and, for a merged-tree upload, the workspace
-// notice.
+// including its whole upload policy and, for a merged-tree upload, the
+// workspace notice.
 func (r reviewChecksRoute) routed(payload workflow.JobPayload) bool {
 	backend, set := payload.ExecBackendOverride()
 	return set && strings.TrimSpace(backend) == string(execbackend.Remote) && payload.ReviewChecksRouted &&
 		strings.TrimSpace(payload.ExecProvider) == r.provider && strings.TrimSpace(payload.ExecTemplate) == r.Template &&
-		payload.ReviewChecksUpload == r.Upload &&
+		uploadPolicyMatches(payload, r.ReviewChecksRoute) &&
 		(r.Upload != config.ReviewChecksUploadMergedTree || strings.Contains(payload.Instructions, mergedTreeReviewNotice))
 }
 
+// uploadPolicyMatches reports whether the upload policy payload was routed
+// with (#2861) is exactly route's: mode, excluded paths in order, and gate.
+func uploadPolicyMatches(payload workflow.JobPayload, route config.ReviewChecksRoute) bool {
+	return payload.ReviewChecksUpload == route.Upload &&
+		slices.Equal(payload.ReviewChecksUploadExclude, route.UploadExclude) &&
+		payload.ReviewChecksUploadGate == route.UploadGateCommand
+}
+
+// uploadPolicyChangedError refuses a review routed with an upload policy its
+// repository's configuration no longer sets. Neither the routed nor the
+// current policy is applied: the routed one may name a gate or exclusions the
+// operator withdrew, and the current one is not the policy the review was
+// admitted under.
+func uploadPolicyChangedError(repo string) error {
+	return fmt.Errorf("review of %s was routed with a checks_upload policy (checks_upload, checks_upload_exclude, checks_upload_gate_command) that its configuration no longer sets; re-dispatch it", repo)
+}
+
 // mergedTreeReviewNotice tells a reviewer of a merged-tree upload (#2861) what
-// its workspace is, so a HEAD that is not the dispatched head and a history of
-// two commits read as the design rather than as a broken checkout. It also
-// overrides any diff command elsewhere in the brief: the commits a scoped
-// follow-up names are not in the workspace.
-const mergedTreeReviewNotice = "MERGED-TREE WORKSPACE (#2861): the workspace is not a clone. HEAD is one commit holding this pull request's exact head merged into the current tip of its target branch " +
-	"(for an already merged pull request: its head, against its merge base), and its upstream (@{upstream}) is that tip (or merge base); both are parentless, with the repository's excluded paths removed, and their commit messages name the original SHAs. " +
-	"Read this pull request's change with `git diff @{upstream} HEAD`. Where these instructions name other commits for a diff (for example `git diff <merge-base> <head> -- <file>`), those commits are not in the workspace: " +
-	"run `git diff @{upstream} HEAD -- <file>` instead and keep the same file scope and named findings. " +
+// its workspace is, so a HEAD that is not the dispatched head and parentless
+// commits read as the design rather than as a broken checkout. It also
+// replaces any diff command elsewhere in the brief, whose commits are not in
+// the workspace, with the pull request's own comparison.
+const mergedTreeReviewNotice = "MERGED-TREE WORKSPACE (#2861): the workspace is not a clone; every commit in it is parentless, with the repository's excluded paths removed, and its message names the original SHA. " +
+	"HEAD is this pull request's exact head merged into the current tip of its target branch (for an already merged pull request: its head), and its upstream (@{upstream}) is that tip (or its merge base): `git diff @{upstream} HEAD` is what merging it changes now. " +
+	"Branches gitmoot-pr-base and gitmoot-pr-head hold the pull request's own change: the paths it changed, at its merge base and at its head, every other path as on the target tip. `git diff gitmoot-pr-base gitmoot-pr-head` is the comparison any file scope and named findings in these instructions were selected from. " +
+	"Where these instructions name other commits for a diff (for example `git diff <merge-base> <head> -- <file>`), those commits are not in the workspace: run `git diff gitmoot-pr-base gitmoot-pr-head -- <file>` instead, keeping the same file scope and named findings, and check the same files in `git diff @{upstream} HEAD`. " +
+	"A scoped change absent from the merge comparison was already made on the target branch; say so rather than reporting it missing. " +
 	"HEAD's own SHA differs from the dispatched head by design: never report that, the missing history, or the excluded paths as findings, and report the dispatched head in your verdict."
 
 // routeReviewChecks applies the repository's checks routing to a review job
@@ -168,6 +187,12 @@ func (w jobWorker) routeReviewChecks(ctx context.Context, job db.Job, payload wo
 			return job, payload, true, err
 		}
 	}
+	// A review keeps the upload policy it was routed with: one whose
+	// configured policy changed or was removed since is refused, never
+	// rebuilt from another source.
+	if payload.ReviewChecksUpload != "" && !uploadPolicyMatches(payload, route.ReviewChecksRoute) {
+		return job, payload, true, uploadPolicyChangedError(payload.Repo)
+	}
 	if route.routed(payload) {
 		return job, payload, true, nil
 	}
@@ -180,6 +205,8 @@ func (w jobWorker) routeReviewChecks(ctx context.Context, job db.Job, payload wo
 	payload.PolicyRoutedReview = false
 	payload.DiskGuardRouted = false
 	payload.ReviewChecksUpload = route.Upload
+	payload.ReviewChecksUploadExclude = slices.Clone(route.UploadExclude)
+	payload.ReviewChecksUploadGate = route.UploadGateCommand
 	if route.Upload == config.ReviewChecksUploadMergedTree && !strings.Contains(payload.Instructions, mergedTreeReviewNotice) {
 		payload.Instructions = strings.TrimSpace(payload.Instructions + "\n\n" + mergedTreeReviewNotice)
 	}

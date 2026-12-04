@@ -2,11 +2,13 @@ package cli
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -22,8 +24,10 @@ const mergedTreeGateTimeout = 2 * time.Minute
 // mergedTreeReviewSourceFor returns the merged-tree upload of a review whose
 // routing chose checks_upload = "merged-tree", or nil for every other review.
 // The routed payload decides, not a fresh configuration read: a merged-tree
-// review whose repository no longer routes that way is refused, never moved
-// to a GitHub-fetching source.
+// review is built only under the exact upload policy it was routed with, and
+// is refused, never moved to a GitHub-fetching source, when its repository's
+// configured policy no longer is that policy. The gate and exclusions run
+// from the configuration, so a payload alone can never name a host command.
 func (w jobWorker) mergedTreeReviewSourceFor(ctx context.Context, job db.Job) (*execbackend.MergedTreeSource, func(), error) {
 	payload, err := daemonJobPayload(job)
 	if err != nil {
@@ -40,8 +44,8 @@ func (w jobWorker) mergedTreeReviewSourceFor(ctx context.Context, job db.Job) (*
 	if err != nil {
 		return nil, nil, err
 	}
-	if !routed || route.Upload != config.ReviewChecksUploadMergedTree {
-		return nil, nil, fmt.Errorf("review of %s was routed with checks_upload = %q, which its configuration no longer sets; re-dispatch it", payload.Repo, config.ReviewChecksUploadMergedTree)
+	if !routed || !uploadPolicyMatches(payload, route.ReviewChecksRoute) {
+		return nil, nil, uploadPolicyChangedError(payload.Repo)
 	}
 	return w.prepareMergedTreeReviewSource(ctx, job, route.ReviewChecksRoute)
 }
@@ -91,16 +95,19 @@ func (w jobWorker) prepareMergedTreeReviewSource(ctx context.Context, job db.Job
 		return nil, nil, err
 	}
 	// Job-scoped refs let reviews of one repository fetch into the cache at
-	// the same time; the objects outlive the refs, the refs do not. One kept
-	// ref per target branch anchors the next fetch's negotiation, so only new
-	// history is transferred.
+	// the same time; the objects outlive the refs, the refs do not. Kept
+	// negotiation refs, one per target branch and one per pull request,
+	// anchor the next fetch so only new history is transferred; they expire
+	// (pruneMergedTreeNegotiationRefs) so the cache cannot grow without bound.
 	jobRefs := "refs/gitmoot/jobs/" + job.ID
-	anchor := "refs/gitmoot/base/" + baseRef
+	anchor := mergedTreeBaseAnchor(baseRef)
+	pullAnchor := fmt.Sprintf("%s%d", mergedTreePullAnchorPrefix, payload.PullRequest)
 	defer func() {
 		cleanupCtx := context.WithoutCancel(ctx)
 		_, _ = mergedTreeCacheGit(cleanupCtx, cache, "update-ref", "-d", jobRefs+"/base")
 		_, _ = mergedTreeCacheGit(cleanupCtx, cache, "update-ref", "-d", jobRefs+"/head")
 		_, _ = mergedTreeCacheGit(cleanupCtx, cache, "update-ref", "-d", jobRefs+"/recorded-base")
+		_ = pruneMergedTreeNegotiationRefs(cleanupCtx, cache, time.Now())
 		// Reclaims packs once enough accumulate. Objects only a finished
 		// job's refs held stay until gc's prune expiry, so a concurrent job's
 		// objects are never pruned under it.
@@ -125,8 +132,10 @@ func (w jobWorker) prepareMergedTreeReviewSource(ctx context.Context, job db.Job
 	if err != nil {
 		return nil, nil, fmt.Errorf("merged-tree upload: resolve %s: %w", baseRef, err)
 	}
-	if _, err := mergedTreeCacheGit(ctx, cache, "update-ref", anchor, base); err != nil {
-		return nil, nil, fmt.Errorf("merged-tree upload: keep %s: %w", anchor, err)
+	for ref, commit := range map[string]string{anchor: base, pullAnchor: head} {
+		if _, err := mergedTreeCacheGit(ctx, cache, "update-ref", ref, commit); err != nil {
+			return nil, nil, fmt.Errorf("merged-tree upload: keep %s: %w", ref, err)
+		}
 	}
 	exportRoot, err := os.MkdirTemp(sources, "export-")
 	if err != nil {
@@ -158,6 +167,53 @@ func ensureMergedTreeCache(ctx context.Context, cache string) error {
 	}
 	if _, err := mergedTreeCacheGit(ctx, filepath.Dir(cache), "init", "--quiet", "--bare", "--template=", cache); err != nil {
 		return fmt.Errorf("merged-tree upload: create cache: %w", err)
+	}
+	return nil
+}
+
+// Negotiation refs a merged-tree cache keeps between jobs (#2861).
+const (
+	mergedTreeBaseAnchorPrefix = "refs/gitmoot/base/"
+	mergedTreePullAnchorPrefix = "refs/gitmoot/pulls/"
+	// mergedTreeAnchorKeep and mergedTreeAnchorMaxAge bound each prefix: the
+	// newest refs by commit date are kept, and none older than the age.
+	mergedTreeAnchorKeep   = 64
+	mergedTreeAnchorMaxAge = 30 * 24 * time.Hour
+)
+
+// mergedTreeBaseAnchor names a target branch's negotiation ref. The branch
+// name is hex-encoded into one ref component, so no two branch names collide
+// and a branch renamed to a name below its old one (release to release/v2)
+// never finds the old ref in the way of the new.
+func mergedTreeBaseAnchor(branch string) string {
+	return mergedTreeBaseAnchorPrefix + hex.EncodeToString([]byte(branch))
+}
+
+// pruneMergedTreeNegotiationRefs deletes, under each negotiation prefix, the
+// refs beyond the newest mergedTreeAnchorKeep by commit date and every ref
+// whose commit is older than mergedTreeAnchorMaxAge. A pruned ref costs only
+// negotiation: the next fetch that wants its history transfers it again.
+func pruneMergedTreeNegotiationRefs(ctx context.Context, cache string, now time.Time) error {
+	for _, prefix := range []string{mergedTreeBaseAnchorPrefix, mergedTreePullAnchorPrefix} {
+		listed, err := mergedTreeCacheGit(ctx, cache, "for-each-ref", "--sort=-committerdate", "--format=%(committerdate:unix) %(refname)", prefix)
+		if err != nil {
+			return err
+		}
+		kept := 0
+		for line := range strings.Lines(listed) {
+			stamp, ref, ok := strings.Cut(strings.TrimSpace(line), " ")
+			if !ok {
+				continue
+			}
+			seconds, err := strconv.ParseInt(stamp, 10, 64)
+			if err == nil && kept < mergedTreeAnchorKeep && now.Sub(time.Unix(seconds, 0)) <= mergedTreeAnchorMaxAge {
+				kept++
+				continue
+			}
+			if _, err := mergedTreeCacheGit(ctx, cache, "update-ref", "-d", ref); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }

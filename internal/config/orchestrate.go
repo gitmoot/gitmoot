@@ -942,6 +942,16 @@ func applyReviewChecksField(route *ReviewChecksRoute, key string, value string) 
 	if err != nil {
 		return err
 	}
+	// The gate is an executable path taken as written: a trailing space is
+	// part of a valid Linux file name, so trimming could select a sibling.
+	// Only the enum selectors below are trimmed.
+	if key == "checks_upload_gate_command" {
+		if !filepath.IsAbs(parsed) {
+			return fmt.Errorf("checks_upload_gate_command %q must be an absolute path", parsed)
+		}
+		route.UploadGateCommand = parsed
+		return nil
+	}
 	parsed = strings.TrimSpace(parsed)
 	switch key {
 	case "checks_upload":
@@ -949,12 +959,6 @@ func applyReviewChecksField(route *ReviewChecksRoute, key string, value string) 
 			return fmt.Errorf("unsupported checks_upload %q: the only value is %q", parsed, ReviewChecksUploadMergedTree)
 		}
 		route.Upload = parsed
-		return nil
-	case "checks_upload_gate_command":
-		if !filepath.IsAbs(parsed) {
-			return fmt.Errorf("checks_upload_gate_command %q must be an absolute path", parsed)
-		}
-		route.UploadGateCommand = parsed
 		return nil
 	}
 	switch key {
