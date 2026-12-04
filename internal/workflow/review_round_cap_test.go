@@ -716,9 +716,9 @@ func TestReviewStopRoundDeferredLocatorlessContinuationIsDischargedAtItsHead(t *
 				head string
 				want bool
 			}{{head, true}, {otherHead, false}} {
-				got, err := StopRoundDischargedForPullRequest(context.Background(), store, roundCapRepo, 7, at.head)
-				if err != nil || got[uid] != at.want {
-					t.Fatalf("StopRoundDischargedForPullRequest at %s = %v, %v; want %s discharged = %t, as the gate decides", at.head, got, err, uid, at.want)
+				got, err := StopRoundDischargeForPullRequest(context.Background(), store, roundCapRepo, 7, at.head)
+				if err != nil || got.Certain[uid] != at.want || got.Possible[uid] {
+					t.Fatalf("StopRoundDischargeForPullRequest at %s = %+v, %v; want %s certainly discharged = %t, as the gate decides", at.head, got, err, uid, at.want)
 				}
 			}
 		})

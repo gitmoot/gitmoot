@@ -1179,21 +1179,69 @@ func (s reviewsAtHeadSelection) stopRoundDischarged(repo string) map[string]bool
 	return stopRoundDischargedAtHead(repo, filers, verdicts)
 }
 
-// StopRoundDischargedForPullRequest is the set of ledger uids the merge gate
-// discharges at headSHA for a pull request (#2814), computed outside the gate
-// by the gate's own verdict selection (#2843). The gate also correlates on the
-// task and branch it evaluates; a reader that has only the pull request
-// selects every review of it, which for one pull request is the same set.
-func StopRoundDischargedForPullRequest(ctx context.Context, store *db.Store, repo string, pullRequest int, headSHA string) (map[string]bool, error) {
-	jobs, err := store.ListJobs(ctx)
+// StopRoundDischarge is the merge gate's stop-round discharge (#2814) for one
+// pull request at one head, read outside the gate (#2843).
+//
+// The gate selects reviews by the task and branch of the request it evaluates,
+// and a reader holding only the pull request cannot know which those are. A
+// same-head filing under another task and branch is one the gate may exclude.
+// So the reader evaluates the gate's selection once per (task, branch) context
+// a review of this pull request records: Certain holds the uids discharged in
+// every one of them, Possible the uids discharged in only some. Only Certain
+// may stand in for the gate.
+type StopRoundDischarge struct {
+	Certain  map[string]bool
+	Possible map[string]bool
+}
+
+// StopRoundDischargeForPullRequest computes StopRoundDischarge. It reads only
+// the review rows that can correlate to this pull request
+// (ListReviewJobsInTaskScope), so an undecodable review elsewhere cannot fail
+// it; an undecodable row in that scope can change the answer, and fails it.
+func StopRoundDischargeForPullRequest(ctx context.Context, store *db.Store, repo string, pullRequest int, headSHA string) (StopRoundDischarge, error) {
+	discharge := StopRoundDischarge{Certain: map[string]bool{}, Possible: map[string]bool{}}
+	jobs, err := store.ListReviewJobsInTaskScope(ctx, repo, pullRequest)
 	if err != nil {
-		return nil, err
+		return StopRoundDischarge{}, err
 	}
-	selection, err := selectReviewsAtHead(jobs, JobPayload{Repo: repo, PullRequest: pullRequest}, headSHA)
-	if err != nil {
-		return nil, err
+	type correlation struct{ task, branch string }
+	contexts := map[correlation]struct{}{}
+	for _, job := range jobs {
+		payload, err := DecodeJobPayload(job)
+		if err != nil {
+			return StopRoundDischarge{}, err
+		}
+		if payload.Repo == repo && payload.PullRequest == pullRequest {
+			contexts[correlation{task: payload.TaskID, branch: strings.TrimSpace(payload.Branch)}] = struct{}{}
+		}
 	}
-	return selection.stopRoundDischarged(repo), nil
+	first := true
+	for correlated := range contexts {
+		selection, err := selectReviewsAtHead(jobs, JobPayload{Repo: repo, PullRequest: pullRequest, TaskID: correlated.task, Branch: correlated.branch}, headSHA)
+		if err != nil {
+			return StopRoundDischarge{}, err
+		}
+		discharged := selection.stopRoundDischarged(repo)
+		for uid := range discharged {
+			discharge.Possible[uid] = true
+		}
+		if first {
+			for uid := range discharged {
+				discharge.Certain[uid] = true
+			}
+			first = false
+			continue
+		}
+		for uid := range discharge.Certain {
+			if !discharged[uid] {
+				delete(discharge.Certain, uid)
+			}
+		}
+	}
+	for uid := range discharge.Certain {
+		delete(discharge.Possible, uid)
+	}
+	return discharge, nil
 }
 
 func (g PolicyMergeGate) ensureFinalReviewCaptured(ctx context.Context, request MergeRequest, headSHA string) error {

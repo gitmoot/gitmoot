@@ -124,7 +124,7 @@ func runFindings(args []string, stdout, stderr io.Writer) int {
 		return runFindingsMergedUnresolved(strings.TrimSpace(*repo), *home, *jsonOutput, stdout, stderr)
 	}
 	if strings.TrimSpace(*atHead) != "" {
-		return runFindingsObligations(strings.TrimSpace(*repo), *pullRequest, strings.TrimSpace(*atHead), *home, *jsonOutput, stdout, stderr)
+		return runFindingsObligations(strings.TrimSpace(*repo), *pullRequest, strings.ToLower(strings.TrimSpace(*atHead)), *home, *jsonOutput, stdout, stderr)
 	}
 	if strings.TrimSpace(*repo) != "" {
 		return runFindingsRows(strings.TrimSpace(*repo), *pullRequest, *home, *jsonOutput, stdout, stderr)
@@ -315,7 +315,9 @@ type findingsObligation struct {
 	Reason     string `json:"reason"`
 	// Discharged marks an obligation the merge gate drops at this head because
 	// an active review's stop round deferred a finding continuing it into a
-	// filed issue (#2814, #2843). It is listed, never hidden.
+	// filed issue (#2814, #2843), whichever task and branch the gate evaluates.
+	// It is listed, never hidden. A discharge that depends on that task and
+	// branch leaves Discharged false and says so in Reason.
 	Discharged bool `json:"discharged,omitempty"`
 }
 
@@ -366,9 +368,10 @@ func findingsLedgerScope(ctx context.Context, store *db.Store, home, repo string
 }
 
 // ledgerObligationsAtHead is runFindingsObligations' question asked by `review
-// request --supersede` of an approval (#2653). It drops what the gate drops: an
-// obligation a stop round at head discharged holds nothing, so it cannot make
-// an approval supersedable.
+// request --supersede` of an approval (#2653). It drops what the gate drops
+// whatever task and branch it evaluates: an obligation a stop round at head
+// certainly discharged holds nothing, so it cannot make an approval
+// supersedable. A discharge only some correlation contexts make stays owed.
 func ledgerObligationsAtHead(ctx context.Context, store *db.Store, home, repo string, pullRequest int, head string) ([]workflow.LedgerObligation, error) {
 	rows, _, scope, _, err := findingsLedgerScope(ctx, store, home, repo, pullRequest)
 	if err != nil || len(rows) == 0 {
@@ -378,13 +381,13 @@ func ledgerObligationsAtHead(ctx context.Context, store *db.Store, home, repo st
 	if len(obligations) == 0 {
 		return nil, nil
 	}
-	discharged, err := workflow.StopRoundDischargedForPullRequest(ctx, store, repo, pullRequest, head)
+	discharge, err := workflow.StopRoundDischargeForPullRequest(ctx, store, repo, pullRequest, head)
 	if err != nil {
 		return nil, fmt.Errorf("reading review verdicts for stop-round discharges: %w", err)
 	}
 	kept := obligations[:0]
 	for _, obligation := range obligations {
-		if !discharged[obligation.FindingUID] {
+		if !discharge.Certain[obligation.FindingUID] {
 			kept = append(kept, obligation)
 		}
 	}
@@ -408,7 +411,7 @@ func runFindingsObligations(repo string, pullRequest int, head string, home stri
 	var rows []db.ReviewFindingObservation
 	var resolvers workflow.LedgerResolvers
 	var scope workflow.LedgerScope
-	var discharged map[string]bool
+	var discharge workflow.StopRoundDischarge
 	if err := withStoreAndPaths(home, func(_ config.Paths, store *db.Store) error {
 		var checkoutErr, err error
 		rows, resolvers, scope, checkoutErr, err = findingsLedgerScope(ctx, store, home, repo, pullRequest)
@@ -419,7 +422,7 @@ func runFindingsObligations(repo string, pullRequest int, head string, home stri
 		// head deferred into a filed issue; the ledger never records those
 		// deferrals, so only the gate's own verdict selection can say which.
 		// An unreadable verdict list degrades the answer rather than failing it.
-		if discharged, err = workflow.StopRoundDischargedForPullRequest(ctx, store, repo, pullRequest, head); err != nil {
+		if discharge, err = workflow.StopRoundDischargeForPullRequest(ctx, store, repo, pullRequest, head); err != nil {
 			report.Degradations = append(report.Degradations,
 				fmt.Sprintf("could not read the review verdicts at this head (%v), so stop-round discharges are not shown and a discharged finding is listed as blocking", err))
 		}
@@ -485,9 +488,12 @@ func runFindingsObligations(repo string, pullRequest int, head string, home stri
 			Severity:   obligation.Severity,
 			Reason:     obligation.Reason,
 		}
-		if discharged[obligation.FindingUID] {
+		switch {
+		case discharge.Certain[obligation.FindingUID]:
 			entry.Discharged = true
 			entry.Reason = "discharged: a stop round at this head deferred it to a filed issue, so the merge gate does not hold it"
+		case discharge.Possible[obligation.FindingUID]:
+			entry.Reason += "; a stop round at this head deferred it to a filed issue, but reviews of this pull request record different tasks or branches and the gate holds it unless it evaluates the filing review's"
 		}
 		report.Obligations = append(report.Obligations, entry)
 	}
