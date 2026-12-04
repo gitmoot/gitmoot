@@ -143,8 +143,9 @@ func wireReviewPostMergeIssues(engine *workflow.Engine, gh github.Client) {
 }
 
 // rereadFollowUpIssue resolves the memo entry for key with a fresh read of the
-// issue. It reports not found, dropping the entry, when the issue is gone or no
-// longer ends with marker; any other read failure is returned.
+// issue. It reports not found, dropping the entry, when the issue is gone, is
+// no longer this repository's issue of that number, or no longer ends with
+// marker; any other read failure is returned.
 func rereadFollowUpIssue(ctx context.Context, reader followUpIssueReader, repo github.Repository, key, marker string) (github.Issue, bool, error) {
 	if reader == nil {
 		return github.Issue{}, false, nil
@@ -161,11 +162,22 @@ func rereadFollowUpIssue(ctx context.Context, reader followUpIssueReader, repo g
 		followUpIssueMemo.forget(key)
 		return github.Issue{}, false, nil
 	}
-	if lastNonEmptyLine(issue.Body) != marker {
+	// GitHub answers a read of a transferred issue with the issue in its new
+	// repository, under a new number. Only this repository's issue of the
+	// remembered number is the one filed here; anything else is looked up
+	// again, as the full listing (this repository's issues only) would.
+	if issue.Number != number || !issueURLIn(issue.URL, repo, number) || lastNonEmptyLine(issue.Body) != marker {
 		followUpIssueMemo.forget(key)
 		return github.Issue{}, false, nil
 	}
 	return issue, true, nil
+}
+
+// issueURLIn reports whether url is repo's issue number, compared
+// case-insensitively on the path (the host varies with the GitHub instance).
+func issueURLIn(url string, repo github.Repository, number int64) bool {
+	suffix := fmt.Sprintf("/%s/issues/%d", repo.FullName(), number)
+	return strings.HasSuffix(strings.ToLower(strings.TrimRight(strings.TrimSpace(url), "/")), strings.ToLower(suffix))
 }
 
 // followUpIssueGone reports a read failure that proves the issue is no longer

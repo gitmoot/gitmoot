@@ -1141,25 +1141,64 @@ func (c *GhClient) AddIssueLabels(ctx context.Context, repo Repository, issueNum
 	// Creating the label first gives it gitmoot's color and description; a
 	// label that already exists refuses the create, which is fine. A label
 	// GitHub already confirmed in this process skips the create (knownLabels).
+	var skipped []string
 	for _, label := range labels {
 		if labelKnown(repo, label) {
+			skipped = append(skipped, label)
 			continue
 		}
-		color, description := issueLabelMetadata(label)
-		args := []string{
-			"api",
-			endpoint(repo, "labels"),
-			"-f", "name=" + label,
-			"-f", "color=" + color,
-		}
-		if description != "" {
-			args = append(args, "-f", "description="+description)
-		}
-		result, err := c.run(ctx, true, args...)
-		if err == nil || strings.Contains(result.Stdout+"\n"+result.Stderr, "already_exists") {
-			setLabelKnown(repo, label, true)
+		c.createIssueLabel(ctx, repo, label)
+	}
+	names, err := c.attachIssueLabels(ctx, repo, issueNumber, labels)
+	if err != nil {
+		return nil, err
+	}
+	// A skipped create rests on a confirmation that may be stale: a label
+	// deleted since. When the attach did not carry such a label, create it now
+	// and attach it again, so the issue that exposed the deletion is repaired
+	// rather than only the next one.
+	var retry []string
+	for _, label := range skipped {
+		if !labelNamed(names, label) {
+			setLabelKnown(repo, label, false)
+			c.createIssueLabel(ctx, repo, label)
+			retry = append(retry, label)
 		}
 	}
+	if len(retry) > 0 {
+		if names, err = c.attachIssueLabels(ctx, repo, issueNumber, retry); err != nil {
+			return nil, err
+		}
+	}
+	for _, label := range labels {
+		if !labelNamed(names, label) {
+			setLabelKnown(repo, label, false)
+		}
+	}
+	return names, nil
+}
+
+// createIssueLabel creates label with gitmoot's metadata and records it as
+// known when GitHub confirms it exists: created, or refused as already_exists.
+func (c *GhClient) createIssueLabel(ctx context.Context, repo Repository, label string) {
+	color, description := issueLabelMetadata(label)
+	args := []string{
+		"api",
+		endpoint(repo, "labels"),
+		"-f", "name=" + label,
+		"-f", "color=" + color,
+	}
+	if description != "" {
+		args = append(args, "-f", "description="+description)
+	}
+	result, err := c.run(ctx, true, args...)
+	if err == nil || strings.Contains(result.Stdout+"\n"+result.Stderr, "already_exists") {
+		setLabelKnown(repo, label, true)
+	}
+}
+
+// attachIssueLabels adds labels to the issue and returns every label it carries.
+func (c *GhClient) attachIssueLabels(ctx context.Context, repo Repository, issueNumber int64, labels []string) ([]string, error) {
 	args := []string{endpoint(repo, "issues", issueNumber, "labels")}
 	for _, label := range labels {
 		args = append(args, "-f", "labels[]="+label)
@@ -1168,13 +1207,11 @@ func (c *GhClient) AddIssueLabels(ctx context.Context, repo Repository, issueNum
 	if err := c.apiJSON(ctx, true, &current, args...); err != nil {
 		return nil, err
 	}
-	names := issueLabelNames(current)
-	for _, label := range labels {
-		if !slices.ContainsFunc(names, func(name string) bool { return strings.EqualFold(strings.TrimSpace(name), label) }) {
-			setLabelKnown(repo, label, false)
-		}
-	}
-	return names, nil
+	return issueLabelNames(current), nil
+}
+
+func labelNamed(names []string, label string) bool {
+	return slices.ContainsFunc(names, func(name string) bool { return strings.EqualFold(strings.TrimSpace(name), strings.TrimSpace(label)) })
 }
 
 func issueLabelMetadata(label string) (string, string) {

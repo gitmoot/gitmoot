@@ -447,12 +447,41 @@ func TestAddIssueLabelsRetriesAnUnconfirmedLabelCreate(t *testing.T) {
 	}
 }
 
+// A label GitHub confirmed earlier but that was deleted since: the create is
+// skipped, the attach comes back without it, so the label is created and
+// attached again on the same call and the issue that exposed the deletion
+// carries it (#2842 round 2).
+func TestAddIssueLabelsRepairsTheIssueWhenAKnownLabelWasDeleted(t *testing.T) {
+	resetKnownLabels()
+	t.Cleanup(resetKnownLabels)
+	repo := Repository{Owner: "o", Name: "r"}
+	setLabelKnown(repo, "review-deferred", true)
+	runner := &labelRunner{attaches: []subprocess.Result{
+		{Stdout: `[{"name":"other"}]`},
+		{Stdout: `[{"name":"other"},{"name":"review-deferred"}]`},
+	}}
+	names, err := (&GhClient{Runner: runner}).AddIssueLabels(context.Background(), repo, 5, []string{"review-deferred"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if runner.creates != 1 || runner.attachCalls != 2 || !slices.Contains(names, "review-deferred") {
+		t.Fatalf("creates = %d attaches = %d labels = %v, want one create, a second attach, and the label carried", runner.creates, runner.attachCalls, names)
+	}
+	if !labelKnown(repo, "review-deferred") {
+		t.Fatal("the recreated label is not known again")
+	}
+}
+
 // labelRunner answers AddIssueLabels' two kinds of request by endpoint.
+// attaches, when set, answers the issue-labels POSTs in order (the last one
+// repeats); otherwise every attach gets attach.
 type labelRunner struct {
-	create    subprocess.Result
-	createErr error
-	attach    subprocess.Result
-	creates   int
+	create      subprocess.Result
+	createErr   error
+	attach      subprocess.Result
+	attaches    []subprocess.Result
+	creates     int
+	attachCalls int
 }
 
 func (r *labelRunner) LookPath(file string) (string, error) { return (&fakeRunner{}).LookPath(file) }
@@ -461,6 +490,10 @@ func (r *labelRunner) Run(_ context.Context, _ string, _ string, args ...string)
 	if slices.Contains(args, "repos/o/r/labels") {
 		r.creates++
 		return r.create, r.createErr
+	}
+	r.attachCalls++
+	if len(r.attaches) > 0 {
+		return r.attaches[min(r.attachCalls, len(r.attaches))-1], nil
 	}
 	return r.attach, nil
 }

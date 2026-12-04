@@ -298,7 +298,7 @@ func TestReviewFollowUpIssueMemoryIsReReadBeforeUse(t *testing.T) {
 	ctx := context.Background()
 	required := []string{"review-deferred", "agent:gitmoot"}
 	request := workflow.FollowUpIssue{Repo: "gitmoot/gitmoot", UID: "job@1/0", Title: "title", Body: "body\n", Labels: required, RequireLabels: true}
-	filed := github.Issue{Number: 99, URL: "https://github.com/gitmoot/gitmoot/issues/new", Body: "body\n\nfinding-uid: job@1/0\n", Labels: required}
+	filed := github.Issue{Number: 99, URL: "https://github.com/gitmoot/gitmoot/issues/99", Body: "body\n\nfinding-uid: job@1/0\n", Labels: required}
 	setup := func(t *testing.T) (*searchingFollowUpGitHub, func() string) {
 		t.Helper()
 		followUpIssueMemo.reset()
@@ -318,8 +318,9 @@ func TestReviewFollowUpIssueMemoryIsReReadBeforeUse(t *testing.T) {
 
 	t.Run("a remembered issue is re-read instead of looked up", func(t *testing.T) {
 		gh, file := setup(t)
-		if first, second := file(), file(); first != second || len(gh.created) != 1 {
-			t.Fatalf("urls = %q, %q created = %d, want one issue", first, second, len(gh.created))
+		file()
+		if got := file(); got != filed.URL || len(gh.created) != 1 {
+			t.Fatalf("second url = %q created = %d, want %q from the re-read and one issue", got, len(gh.created), filed.URL)
 		}
 		if len(gh.searches) != 1 || len(gh.states) != 0 || fmt.Sprint(gh.reads) != "[99]" {
 			t.Fatalf("searches = %d listings = %v reads = %v, want the first filing's search and one re-read", len(gh.searches), gh.states, gh.reads)
@@ -333,6 +334,18 @@ func TestReviewFollowUpIssueMemoryIsReReadBeforeUse(t *testing.T) {
 		file()
 		if len(gh.searches) != 2 || len(gh.created) != 2 {
 			t.Fatalf("searches = %d created = %d, want a fresh lookup and a new issue", len(gh.searches), len(gh.created))
+		}
+	})
+
+	t.Run("a remembered issue since transferred is looked up again, and nothing is labelled", func(t *testing.T) {
+		gh, file := setup(t)
+		file()
+		// GitHub follows the transfer: the read returns the destination issue,
+		// marker and all, under another repository and number.
+		gh.byNumber[99] = github.Issue{Number: 7, URL: "https://github.com/other/place/issues/7", Body: filed.Body}
+		file()
+		if len(gh.searches) != 2 || len(gh.added) != 0 {
+			t.Fatalf("searches = %d added = %v, want a fresh lookup and no label write", len(gh.searches), gh.added)
 		}
 	})
 
