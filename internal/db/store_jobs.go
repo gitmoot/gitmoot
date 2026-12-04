@@ -369,16 +369,7 @@ func (s *Store) ResolvePullRequestOwner(
 		return owner, err
 	}
 
-	err = s.db.QueryRowContext(ctx, `
-SELECT agent
-FROM jobs
-WHERE repo = ? AND pull_request = ? AND type = 'implement'
-	AND (? = '' OR (
-		json_valid(payload)
-		AND COALESCE(json_extract(payload, '$.task_id'), '') = ?
-	))
-ORDER BY created_at, id
-LIMIT 1`, repo, pullRequest, taskID, taskID).Scan(&owner)
+	err = s.db.QueryRowContext(ctx, resolvePullRequestOwnerFallbackSQL, repo, pullRequest, taskID, taskID).Scan(&owner)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil
 	}
@@ -636,10 +627,7 @@ func (s *Store) ListReviewJobsForPullRequests(ctx context.Context, repo string, 
 	for _, number := range pullRequests {
 		args = append(args, number)
 	}
-	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(pullRequests)), ",")
-	rows, err := s.db.QueryContext(ctx, `SELECT `+jobColumns+` FROM jobs
-		WHERE repo = ? AND type = 'review' AND pull_request IN (`+placeholders+`)
-		ORDER BY created_at DESC, id DESC`, args...)
+	rows, err := s.db.QueryContext(ctx, reviewJobsForPullRequestsSQL(len(pullRequests)), args...)
 	if err != nil {
 		return nil, err
 	}
@@ -813,17 +801,47 @@ func (s *Store) ListReviewJobsInTaskScope(ctx context.Context, repo string, pull
 	if strings.TrimSpace(repo) == "" {
 		return s.ListJobsByType(ctx, "review")
 	}
-	query := `SELECT ` + jobColumns + ` FROM jobs WHERE type = 'review' AND repo IN (?, '')`
 	args := []any{repo}
 	if pullRequest > 0 {
-		query += ` AND pull_request IN (?, 0)`
 		args = append(args, pullRequest)
 	}
-	rows, err := s.db.QueryContext(ctx, query+` ORDER BY id`, args...)
+	rows, err := s.db.QueryContext(ctx, reviewJobsInTaskScopeSQL(pullRequest > 0), args...)
 	if err != nil {
 		return nil, err
 	}
 	return scanJobs(rows)
+}
+
+// Every read that keeps to one job type on repo + pull request names that
+// type's partial index. idx_jobs_repo_pr_created (#2850) also seeks repo + PR,
+// and the planner may prefer it, but it holds every type, so a type-specific
+// read through it visits the PR's other jobs to reject them.
+const resolvePullRequestOwnerFallbackSQL = `
+SELECT agent
+FROM jobs INDEXED BY idx_jobs_implement_repo_pr_created
+WHERE repo = ? AND pull_request = ? AND type = 'implement'
+	AND (? = '' OR (
+		json_valid(payload)
+		AND COALESCE(json_extract(payload, '$.task_id'), '') = ?
+	))
+ORDER BY created_at, id
+LIMIT 1`
+
+// reviewJobsForPullRequestsSQL takes repo, then one placeholder per pull request.
+func reviewJobsForPullRequestsSQL(pullRequests int) string {
+	placeholders := strings.TrimSuffix(strings.Repeat("?,", pullRequests), ",")
+	return `SELECT ` + jobColumns + ` FROM jobs INDEXED BY idx_jobs_review_repo_pr
+		WHERE repo = ? AND type = 'review' AND pull_request IN (` + placeholders + `)
+		ORDER BY created_at DESC, id DESC`
+}
+
+// reviewJobsInTaskScopeSQL takes repo, then the pull request when withPullRequest.
+func reviewJobsInTaskScopeSQL(withPullRequest bool) string {
+	query := `SELECT ` + jobColumns + ` FROM jobs INDEXED BY idx_jobs_review_repo_pr WHERE type = 'review' AND repo IN (?, '')`
+	if withPullRequest {
+		query += ` AND pull_request IN (?, 0)`
+	}
+	return query + ` ORDER BY id`
 }
 
 // ListJobsByParent returns the direct children of parentJobID (delegation

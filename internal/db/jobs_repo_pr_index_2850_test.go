@@ -68,4 +68,25 @@ func TestPullRequestJobAttributionSeeksThePullRequestAfterUpgrade(t *testing.T) 
 		strings.Count(plan, "INDEX idx_jobs_implement_repo_pr_created (repo=? AND pull_request=?)") != 1 {
 		t.Fatalf("attribution plan does not seek the expected index in each subquery:\n%s", plan)
 	}
+
+	// Every read that keeps to one job type on repo + pull request stays on
+	// that type's partial index; the general index would visit the PR's other
+	// jobs to reject them.
+	typed := []struct {
+		name, query, index string
+		args               []any
+	}{
+		{"acting-role selector", `SELECT COALESCE(` + pullRequestActingRoleSelector + `, '')
+FROM (SELECT ? AS repo, ? AS pull_request) acting_scope`, "idx_jobs_implement_repo_pr_created", []any{"acme/widget", 7}},
+		{"owner fallback", resolvePullRequestOwnerFallbackSQL, "idx_jobs_implement_repo_pr_created", []any{"acme/widget", 7, "", ""}},
+		{"review jobs for pull requests", reviewJobsForPullRequestsSQL(2), "idx_jobs_review_repo_pr", []any{"acme/widget", 7, 8}},
+		{"review jobs in task scope", reviewJobsInTaskScopeSQL(true), "idx_jobs_review_repo_pr", []any{"acme/widget", 7}},
+		{"review jobs in repo task scope", reviewJobsInTaskScopeSQL(false), "idx_jobs_review_repo_pr", []any{"acme/widget"}},
+	}
+	for _, tc := range typed {
+		plan := explainQueryPlan(t, store, tc.query, tc.args...)
+		if !strings.Contains(plan, "INDEX "+tc.index+" (") || strings.Contains(plan, "idx_jobs_repo_pr_created") {
+			t.Fatalf("%s plan does not seek %s:\n%s", tc.name, tc.index, plan)
+		}
+	}
 }
