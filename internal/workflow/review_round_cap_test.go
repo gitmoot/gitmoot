@@ -3,6 +3,7 @@ package workflow
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -528,6 +529,42 @@ func TestReviewStopRoundFilingFailureKeepsAllBlocking(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("events = %+v, want %s", events, ReviewRoundCapFilingFailedEventKind)
+	}
+}
+
+// #2821: a deferral's URL is a receipt, so both deferral stages ask the filer
+// to confirm the issue carries their labels, and a filer that cannot (the label
+// add failed) fails the filing: no receipt, and the findings keep blocking.
+func TestReviewStopRoundAndRoundCapFilingsRequireTheirLabels(t *testing.T) {
+	scope := &ReviewScope{PreviousHeadSHA: "h5", MergeBase: "base", ChangedFiles: []string{"a.go"}}
+	for _, tc := range []struct {
+		name      string
+		stopLimit int
+		output    string
+	}{
+		{name: "stop round", stopLimit: 6, output: strings.Replace(stopRoundOutput, `"decision":"changes_requested","severity":"P1"`, `"decision":"approved","severity":"P3"`, 1)},
+		{name: "round cap", stopLimit: 0, output: lateRoundOutput},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := openTestStore(t)
+			seedReviewedHeads(t, store, "h1", "h2", "h3", "h4", "h5")
+			filer := &roundCapFiler{err: errors.New("follow-up issue lacks label(s) review-deferred and adding them failed: HTTP 403")}
+			payload := runReviewWithCaps(t, store, "deferral-labels", tc.output, scope, 4, tc.stopLimit, filer)
+			if len(filer.calls) == 0 {
+				t.Fatal("no filing was attempted")
+			}
+			for _, call := range filer.calls {
+				if !call.RequireLabels || strings.Join(call.Labels, ",") != "review-deferred,agent:gitmoot" {
+					t.Fatalf("filing = %+v, want RequireLabels with review-deferred,agent:gitmoot", call)
+				}
+			}
+			if payload.Result.RoundCap != nil {
+				t.Fatalf("stamp = %+v, want no receipt when the labels cannot be confirmed", payload.Result.RoundCap)
+			}
+			if got := effectiveReviewDecision(payload.Result, "P1"); got != "changes_requested" {
+				t.Fatalf("effective decision = %q, want changes_requested: the unlabeled filing must not relax blocking", got)
+			}
+		})
 	}
 }
 

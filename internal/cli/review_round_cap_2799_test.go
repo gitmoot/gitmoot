@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -40,6 +41,15 @@ type followUpGitHub struct {
 	issues  []github.Issue
 	states  []string
 	created []github.CreateIssueInput
+	// createdLabels are the labels a created issue carries: CreateIssue labels
+	// only best effort, so nil is a creation whose labelling failed.
+	createdLabels []string
+	added         [][]string
+	addErr        error
+	// addResult, when not nil, is the issue's labels after an add; otherwise
+	// the add leaves createdLabels plus the labels it was asked for, as
+	// GitHub's add returns every label the issue carries.
+	addResult []string
 }
 
 func (f *followUpGitHub) ListIssues(_ context.Context, _ github.Repository, state string) ([]github.Issue, error) {
@@ -49,7 +59,93 @@ func (f *followUpGitHub) ListIssues(_ context.Context, _ github.Repository, stat
 
 func (f *followUpGitHub) CreateIssue(_ context.Context, input github.CreateIssueInput) (github.Issue, error) {
 	f.created = append(f.created, input)
-	return github.Issue{URL: "https://github.com/gitmoot/gitmoot/issues/new"}, nil
+	return github.Issue{Number: 99, URL: "https://github.com/gitmoot/gitmoot/issues/new", Labels: f.createdLabels}, nil
+}
+
+func (f *followUpGitHub) AddIssueLabels(_ context.Context, _ github.Repository, _ int64, labels []string) ([]string, error) {
+	f.added = append(f.added, labels)
+	if f.addErr != nil {
+		return nil, f.addErr
+	}
+	if f.addResult != nil {
+		return f.addResult, nil
+	}
+	return append(append([]string{}, f.createdLabels...), labels...), nil
+}
+
+// #2821: a deferral filing requires its labels. Whether the uid marker matched
+// an existing issue or a new one was created, a missing label is added once,
+// and an add that fails or leaves one missing fails the filing, so the stop
+// round takes no receipt and the findings keep blocking.
+func TestReviewFollowUpIssueConfirmsRequiredLabels(t *testing.T) {
+	ctx := context.Background()
+	required := []string{"review-deferred", "agent:gitmoot"}
+	file := func(gh *followUpGitHub, requireLabels bool) (string, error) {
+		t.Helper()
+		var engine workflow.Engine
+		wireReviewPostMergeIssues(&engine, gh)
+		return engine.PostMergeFollowUpIssue(ctx, workflow.FollowUpIssue{Repo: "gitmoot/gitmoot", UID: "job@1/0:stop",
+			Title: "title", Body: "body\n", Labels: required, RequireLabels: requireLabels})
+	}
+	unlabeled := func() []github.Issue {
+		return []github.Issue{{Number: 5, URL: "https://github.com/gitmoot/gitmoot/issues/5", Body: "old\n\nfinding-uid: job@1/0:stop\n"}}
+	}
+
+	t.Run("a reused unlabeled issue gets its labels, then the receipt", func(t *testing.T) {
+		gh := &followUpGitHub{issues: unlabeled()}
+		url, err := file(gh, true)
+		if err != nil || url != "https://github.com/gitmoot/gitmoot/issues/5" {
+			t.Fatalf("url = %q err = %v, want the reused issue once labelled", url, err)
+		}
+		if len(gh.created) != 0 || len(gh.added) != 1 || strings.Join(gh.added[0], ",") != "review-deferred,agent:gitmoot" {
+			t.Fatalf("created = %d added = %v, want one add of both labels to the reused issue", len(gh.created), gh.added)
+		}
+	})
+
+	t.Run("a reused issue already labelled needs no add", func(t *testing.T) {
+		issues := unlabeled()
+		issues[0].Labels = []string{"Review-Deferred", "agent:gitmoot", "bug"}
+		gh := &followUpGitHub{issues: issues}
+		if url, err := file(gh, true); err != nil || url != "https://github.com/gitmoot/gitmoot/issues/5" || len(gh.added) != 0 {
+			t.Fatalf("url = %q err = %v added = %v, want the labelled issue reused as is", url, err, gh.added)
+		}
+	})
+
+	t.Run("a created issue whose best-effort labelling failed gets only the missing label", func(t *testing.T) {
+		gh := &followUpGitHub{createdLabels: []string{"review-deferred"}}
+		url, err := file(gh, true)
+		if err != nil || url != "https://github.com/gitmoot/gitmoot/issues/new" {
+			t.Fatalf("url = %q err = %v, want the new issue once labelled", url, err)
+		}
+		if len(gh.added) != 1 || strings.Join(gh.added[0], ",") != "agent:gitmoot" {
+			t.Fatalf("added = %v, want one add of the missing agent label", gh.added)
+		}
+	})
+
+	t.Run("a failed label add fails the filing", func(t *testing.T) {
+		gh := &followUpGitHub{issues: unlabeled(), addErr: errors.New("HTTP 403")}
+		url, err := file(gh, true)
+		if err == nil || url != "" || !strings.Contains(err.Error(), "HTTP 403") {
+			t.Fatalf("url = %q err = %v, want no receipt when the labels cannot be added", url, err)
+		}
+		if len(gh.added) != 1 {
+			t.Fatalf("added = %v, want exactly one attempt", gh.added)
+		}
+	})
+
+	t.Run("an add that still leaves a label missing fails the filing", func(t *testing.T) {
+		gh := &followUpGitHub{issues: unlabeled(), addResult: []string{"review-deferred"}}
+		if url, err := file(gh, true); err == nil || url != "" || !strings.Contains(err.Error(), "agent:gitmoot") {
+			t.Fatalf("url = %q err = %v, want a failed filing naming the missing label", url, err)
+		}
+	})
+
+	t.Run("a filing that does not require labels is unchanged", func(t *testing.T) {
+		gh := &followUpGitHub{issues: unlabeled(), addErr: errors.New("HTTP 403")}
+		if url, err := file(gh, false); err != nil || url != "https://github.com/gitmoot/gitmoot/issues/5" || len(gh.added) != 0 {
+			t.Fatalf("url = %q err = %v added = %v, want the unlabeled issue reused without a label check", url, err, gh.added)
+		}
+	})
 }
 
 func TestReviewFollowUpIssueDeduplicatesOnTheTrailingUIDLine(t *testing.T) {

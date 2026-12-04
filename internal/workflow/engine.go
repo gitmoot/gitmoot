@@ -532,4 +532,10 @@ type FollowUpIssue struct {
 	Title  string
 	Body   string
 	Labels []string
+	// RequireLabels makes the filer confirm the issue it returns, new or
+	// reused, carries every label in Labels, adding the missing ones once, and
+	// fail when it still does not. The round-cap and stop-round deferrals set
+	// it: their URL is a receipt that relaxes blocking (#2821), so the issue
+	// must carry the labels that route the deferred work.
+	RequireLabels bool
 }

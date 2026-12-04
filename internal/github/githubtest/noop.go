@@ -75,6 +75,10 @@ func (NoopClient) CreateIssue(context.Context, github.CreateIssueInput) (github.
 	return github.Issue{}, errors.ErrUnsupported
 }
 
+func (NoopClient) AddIssueLabels(context.Context, github.Repository, int64, []string) ([]string, error) {
+	return nil, errors.ErrUnsupported
+}
+
 func (NoopClient) CloseIssue(context.Context, github.Repository, int64) (github.Issue, error) {
 	return github.Issue{}, errors.ErrUnsupported
 }

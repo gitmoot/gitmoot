@@ -9,6 +9,7 @@ import (
 	"io"
 	"strings"
 	"text/tabwriter"
+	"time"
 
 	"github.com/gitmoot/gitmoot/internal/config"
 	"github.com/gitmoot/gitmoot/internal/db"
@@ -512,7 +513,9 @@ func shortFindingsHead(head string) string {
 // unresolved findings at its branch head. Its Obligations are the UNION of the
 // gate's own LedgerObligationsAtHead set and findings whose latest observation
 // at that exact head is still open, which the gate's dischargedAtHead step
-// removes.
+// removes, less the uids a stop-round filing recorded by the merge discharged
+// at that head (workflow.StopRoundDischargedAtMerge), as the gate discharged
+// them.
 //
 // IT CONTAINS EVERY GATE OBLIGATION AND MAY ADD EXACT-HEAD-OPEN FINDINGS. That
 // is the whole relationship, stated without set-theory vocabulary on purpose:
@@ -578,10 +581,15 @@ func runFindingsMergedUnresolved(repoFilter string, home string, jsonOutput bool
 	var pairs []db.ReviewFindingPullRequest
 	observations := map[string][]db.ReviewFindingObservation{}
 	checkouts := map[string]string{}
+	var jobs []db.Job
 	if err := withStoreAndPaths(home, func(_ config.Paths, store *db.Store) error {
 		var err error
 		pairs, err = store.ListReviewFindingPullRequests(ctx)
 		if err != nil {
+			return err
+		}
+		// The stop-round receipts live on the review jobs' stored verdicts.
+		if jobs, err = store.ListJobs(ctx); err != nil {
 			return err
 		}
 		repos := map[string]bool{}
@@ -653,11 +661,28 @@ func runFindingsMergedUnresolved(repoFilter string, home string, jsonOutput bool
 			report.Degradations = append(report.Degradations, fmt.Sprintf("%s#%d: %s", pair.Repo, pair.PullRequest, note))
 		}
 
+		// #2814: a stop-round filing the gate's own verdict selection counted at
+		// this head discharges its uid, but only a receipt recorded by the merge:
+		// one recorded after it was not what the merge shipped with. Without a
+		// known merge time no receipt applies, so the report errs toward listing.
+		discharged := map[string]bool{}
+		if mergedAt, parseErr := time.Parse(time.RFC3339, strings.TrimSpace(pull.MergedAt)); parseErr != nil {
+			report.Degradations = append(report.Degradations,
+				fmt.Sprintf("%s#%d has no readable merge time, so no stop-round filing is applied: %v", pair.Repo, pair.PullRequest, parseErr))
+		} else if discharged, err = workflow.StopRoundDischargedAtMerge(jobs, pair.Repo, pair.PullRequest, head, mergedAt); err != nil {
+			discharged = map[string]bool{}
+			report.Degradations = append(report.Degradations,
+				fmt.Sprintf("%s#%d: stop-round filings could not be read, so none is applied: %v", pair.Repo, pair.PullRequest, err))
+		}
+
 		rows := observations[findingsPairKey(pair)]
 		var obligations []findingsObligation
 		seen := map[string]bool{}
 		for _, obligation := range workflow.LedgerObligationsAtHead(ctx, rows, head, scope) {
 			seen[obligation.FindingUID] = true
+			if discharged[obligation.FindingUID] {
+				continue
+			}
 			obligations = append(obligations, findingsObligation{
 				FindingUID: obligation.FindingUID,
 				RoundLabel: obligation.RoundLabel,
@@ -680,7 +705,7 @@ func runFindingsMergedUnresolved(repoFilter string, home string, jsonOutput bool
 		// excludes - findings whose LATEST observation at this head is still OPEN -
 		// and labels them distinctly so a reader can tell the two apart.
 		for _, row := range workflow.LatestObservationsInOrder(rows) {
-			if seen[row.FindingUID] || row.State != db.FindingOpen {
+			if seen[row.FindingUID] || discharged[row.FindingUID] || row.State != db.FindingOpen {
 				continue
 			}
 			if !strings.EqualFold(strings.TrimSpace(row.HeadSHA), head) {

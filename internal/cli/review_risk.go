@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -79,7 +80,8 @@ func applyReviewPolicy(engine *workflow.Engine, home string) {
 // separate rate limit, a label filter because CreateIssue applies labels only
 // best effort, and a time bound because the only clock available to anchor it
 // is this host's, not GitHub's. Filings are rare enough that a full paginated
-// listing per filing is cheap.
+// listing per filing is cheap. A request with RequireLabels then has its
+// labels confirmed on the issue, reused or created (ensureFollowUpIssueLabels).
 func wireReviewPostMergeIssues(engine *workflow.Engine, gh github.Client) {
 	if engine == nil || gh == nil {
 		return
@@ -98,18 +100,65 @@ func wireReviewPostMergeIssues(engine *workflow.Engine, gh github.Client) {
 		if err != nil {
 			return "", err
 		}
-		for _, issue := range existing {
-			if lastNonEmptyLine(issue.Body) == marker {
-				return issue.URL, nil
+		var issue github.Issue
+		found := false
+		for _, candidate := range existing {
+			if lastNonEmptyLine(candidate.Body) == marker {
+				issue, found = candidate, true
+				break
 			}
 		}
-		body := strings.TrimRight(request.Body, "\n") + "\n\n" + marker + "\n"
-		issue, err := gh.CreateIssue(ctx, github.CreateIssueInput{Repo: r, Title: request.Title, Body: body, Labels: request.Labels})
-		if err != nil {
-			return "", err
+		if !found {
+			body := strings.TrimRight(request.Body, "\n") + "\n\n" + marker + "\n"
+			issue, err = gh.CreateIssue(ctx, github.CreateIssueInput{Repo: r, Title: request.Title, Body: body, Labels: request.Labels})
+			if err != nil {
+				return "", err
+			}
+		}
+		if request.RequireLabels {
+			if err := ensureFollowUpIssueLabels(ctx, gh, r, issue, request.Labels); err != nil {
+				return "", err
+			}
 		}
 		return issue.URL, nil
 	}
+}
+
+// ensureFollowUpIssueLabels confirms a follow-up issue, reused or just created,
+// carries every required label (#2821). Both paths can miss one: a reused issue
+// is matched on its uid marker whatever its labels, and CreateIssue labels only
+// best effort. A missing label is added once; an add that fails or still leaves
+// one missing fails the filing, so a deferral that needs the label keeps
+// blocking rather than taking a receipt for an unlabeled issue.
+func ensureFollowUpIssueLabels(ctx context.Context, gh github.Client, repo github.Repository, issue github.Issue, required []string) error {
+	missing := missingIssueLabels(issue.Labels, required)
+	if len(missing) == 0 {
+		return nil
+	}
+	labels, err := gh.AddIssueLabels(ctx, repo, issue.Number, missing)
+	if err != nil {
+		return fmt.Errorf("follow-up issue %s lacks label(s) %s and adding them failed: %w", issue.URL, strings.Join(missing, ", "), err)
+	}
+	if missing = missingIssueLabels(labels, required); len(missing) > 0 {
+		return fmt.Errorf("follow-up issue %s still lacks label(s) %s after adding them", issue.URL, strings.Join(missing, ", "))
+	}
+	return nil
+}
+
+// missingIssueLabels is the required labels absent from have, compared as
+// GitHub compares label names: trimmed and case-insensitively.
+func missingIssueLabels(have, required []string) []string {
+	var missing []string
+	for _, label := range required {
+		label = strings.TrimSpace(label)
+		if label == "" || slices.ContainsFunc(missing, func(m string) bool { return strings.EqualFold(m, label) }) {
+			continue
+		}
+		if !slices.ContainsFunc(have, func(h string) bool { return strings.EqualFold(strings.TrimSpace(h), label) }) {
+			missing = append(missing, label)
+		}
+	}
+	return missing
 }
 
 func followUpIssueMarker(uid string) string {

@@ -356,6 +356,46 @@ func TestCreateIssueAppliesLabelsBestEffort(t *testing.T) {
 	runner.wantArgs(t, 1, "api", "repos/gitmoot/gitmoot/labels", "-f", "name=gitmoot-dashboard-report", "-f", "color=5319e7", "-f", "description=Gitmoot-generated bug report")
 	runner.wantArgs(t, 2, "api", "repos/gitmoot/gitmoot/labels", "-f", "name=bug", "-f", "color=d73a4a", "-f", "description=Something is not working")
 	runner.wantArgs(t, 3, "api", "repos/gitmoot/gitmoot/issues/8/labels", "-f", "labels[]=gitmoot-dashboard-report", "-f", "labels[]=bug")
+	if issue.Labels != nil {
+		t.Fatalf("labels = %v, want none reported when the add failed", issue.Labels)
+	}
+}
+
+// #2821: AddIssueLabels reports the labels the issue carries after the add, so
+// a caller that requires them can confirm them, and a failed add is an error.
+func TestAddIssueLabelsReportsTheIssueLabels(t *testing.T) {
+	repo := Repository{Owner: "gitmoot", Name: "gitmoot"}
+	runner := &fakeRunner{
+		results: []subprocess.Result{
+			{Stderr: "HTTP 422: Validation Failed"},
+			{Stdout: `[{"name":"bug"},{"name":"review-deferred"}]`},
+			{Stderr: "HTTP 422: Validation Failed"},
+			{Stderr: "HTTP 403: Forbidden"},
+		},
+		errs: []error{errors.New("exit status 1"), nil, errors.New("exit status 1"), errors.New("exit status 1")},
+	}
+	client := GhClient{Runner: runner}
+
+	labels, err := client.AddIssueLabels(context.Background(), repo, 5, []string{"review-deferred", " review-deferred "})
+	if err != nil || strings.Join(labels, ",") != "bug,review-deferred" {
+		t.Fatalf("labels = %v err = %v, want the issue's labels after the add", labels, err)
+	}
+	runner.wantArgs(t, 0, "api", "repos/gitmoot/gitmoot/labels", "-f", "name=review-deferred", "-f", "color=ededed")
+	runner.wantArgs(t, 1, "api", "repos/gitmoot/gitmoot/issues/5/labels", "-f", "labels[]=review-deferred")
+
+	if _, err := client.AddIssueLabels(context.Background(), repo, 5, []string{"review-deferred"}); err == nil {
+		t.Fatal("a failed add returned no error")
+	}
+}
+
+func TestIssueDecodesLabelNames(t *testing.T) {
+	var issue Issue
+	if err := json.Unmarshal([]byte(`{"number":5,"labels":[{"name":"review-deferred"},{"name":" "},{"name":"agent:gitmoot"}]}`), &issue); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(issue.Labels, ",") != "review-deferred,agent:gitmoot" {
+		t.Fatalf("labels = %v", issue.Labels)
+	}
 }
 
 func TestSearchOpenIssuesUsesIssueSearchEndpoint(t *testing.T) {

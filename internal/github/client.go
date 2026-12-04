@@ -39,6 +39,10 @@ type Client interface {
 	CreatePullRequest(ctx context.Context, input CreatePullRequestInput) (PullRequest, error)
 	EnsurePullRequest(ctx context.Context, input CreatePullRequestInput) (PullRequest, error)
 	CreateIssue(ctx context.Context, input CreateIssueInput) (Issue, error)
+	// AddIssueLabels adds labels to an issue and returns the names of every
+	// label the issue carries afterwards. Unlike CreateIssue's best-effort
+	// labelling, a failed add is an error.
+	AddIssueLabels(ctx context.Context, repo Repository, issueNumber int64, labels []string) ([]string, error)
 	CloseIssue(ctx context.Context, repo Repository, issueNumber int64) (Issue, error)
 	ListIssueComments(ctx context.Context, repo Repository, issueNumber int64) ([]IssueComment, error)
 	// ListRepoIssueComments returns one bounded page of the repo's issue/PR
@@ -301,6 +305,9 @@ type Issue struct {
 	URL       string `json:"html_url"`
 	Body      string `json:"body"`
 	CreatedAt string `json:"created_at,omitempty"`
+	// Labels are the names of the labels the issue carries, decoded from the
+	// response's label objects (UnmarshalJSON).
+	Labels []string `json:"-"`
 	// IsPullRequest is true when this row came back from the /issues listing as a
 	// pull request. The GitHub issues endpoint returns issues AND PRs; PRs carry
 	// a `pull_request` object. Callers that want plain issues filter these out so
@@ -316,6 +323,7 @@ func (i *Issue) UnmarshalJSON(data []byte) error {
 		URL         string          `json:"html_url"`
 		Body        string          `json:"body"`
 		CreatedAt   string          `json:"created_at"`
+		Labels      []issueLabel    `json:"labels"`
 		PullRequest json.RawMessage `json:"pull_request"`
 	}
 	var decoded wire
@@ -328,8 +336,24 @@ func (i *Issue) UnmarshalJSON(data []byte) error {
 	i.URL = decoded.URL
 	i.Body = decoded.Body
 	i.CreatedAt = decoded.CreatedAt
+	i.Labels = issueLabelNames(decoded.Labels)
 	i.IsPullRequest = len(decoded.PullRequest) > 0 && string(decoded.PullRequest) != "null"
 	return nil
+}
+
+// issueLabel is one label object in an issue response.
+type issueLabel struct {
+	Name string `json:"name"`
+}
+
+func issueLabelNames(labels []issueLabel) []string {
+	var names []string
+	for _, label := range labels {
+		if name := strings.TrimSpace(label.Name); name != "" {
+			names = append(names, name)
+		}
+	}
+	return names
 }
 
 type CreateIssueInput struct {
@@ -992,15 +1016,27 @@ func (c *GhClient) CreateIssue(ctx context.Context, input CreateIssueInput) (Iss
 	if err != nil {
 		return Issue{}, err
 	}
-	c.applyIssueLabelsBestEffort(ctx, input.Repo, issue.Number, input.Labels)
+	// Best effort: the issue exists either way. Labels is set only from a
+	// successful add, so a caller that needs the labels can check them.
+	if labels, err := c.AddIssueLabels(ctx, input.Repo, issue.Number, input.Labels); err == nil {
+		issue.Labels = labels
+	}
 	return issue, nil
 }
 
-func (c *GhClient) applyIssueLabelsBestEffort(ctx context.Context, repo Repository, issueNumber int64, labels []string) {
+func (c *GhClient) AddIssueLabels(ctx context.Context, repo Repository, issueNumber int64, labels []string) ([]string, error) {
 	labels = compactUniqueStrings(labels)
-	if strings.TrimSpace(repo.FullName()) == "" || issueNumber <= 0 || len(labels) == 0 {
-		return
+	if strings.TrimSpace(repo.FullName()) == "" {
+		return nil, fmt.Errorf("repository owner/name is required")
 	}
+	if issueNumber <= 0 {
+		return nil, fmt.Errorf("issue number is required")
+	}
+	if len(labels) == 0 {
+		return nil, fmt.Errorf("no label to add to issue #%d", issueNumber)
+	}
+	// Creating the label first gives it gitmoot's color and description; a
+	// label that already exists refuses the create, which is fine.
 	for _, label := range labels {
 		color, description := issueLabelMetadata(label)
 		args := []string{
@@ -1014,11 +1050,15 @@ func (c *GhClient) applyIssueLabelsBestEffort(ctx context.Context, repo Reposito
 		}
 		_, _ = c.run(ctx, true, args...)
 	}
-	args := []string{"api", endpoint(repo, "issues", issueNumber, "labels")}
+	args := []string{endpoint(repo, "issues", issueNumber, "labels")}
 	for _, label := range labels {
 		args = append(args, "-f", "labels[]="+label)
 	}
-	_, _ = c.run(ctx, true, args...)
+	var current []issueLabel
+	if err := c.apiJSON(ctx, true, &current, args...); err != nil {
+		return nil, err
+	}
+	return issueLabelNames(current), nil
 }
 
 func issueLabelMetadata(label string) (string, string) {
