@@ -303,13 +303,24 @@ func drainReplyWakeOutboxWithHealth(ctx context.Context, store wakeOutboxStore, 
 	if resolve == nil {
 		return replyWakeOutboxHealth{}, errors.New("wake outbox delivery resolver is required")
 	}
+	// A delivery failure belongs to its recipient: later groups still run, and
+	// the failures are returned once the pass has finished its groups. Any
+	// other error (store, resolver, parse) still ends the pass at once.
+	var emitErrs []error
 	for _, key := range keys {
 		if err := pass.drainGroup(ctx, groups[key], now); err != nil {
-			return replyWakeOutboxHealth{}, err
+			var emitErr wakeEmitError
+			if !errors.As(err, &emitErr) {
+				return replyWakeOutboxHealth{}, err
+			}
+			emitErrs = append(emitErrs, err)
 		}
 	}
 	if err := pass.confirmRecheck(ctx); err != nil {
 		return replyWakeOutboxHealth{}, err
+	}
+	if len(emitErrs) > 0 {
+		return replyWakeOutboxHealth{}, errors.Join(emitErrs...)
 	}
 	// The #1200/#1201 contract is untouched by the reuse: an unreadable outbox
 	// already returned its error above, so only a SUCCESSFUL read can reach
@@ -446,13 +457,20 @@ func (p *replyWakeDrainPass) drainGroup(ctx context.Context, items []db.WakeOutb
 			groupClaimed = true
 			event.WakeOutboxIDs = ids
 			if err := emitReplyWakeOutboxEvent(ctx, delivery.sink, event, matchingRules); err != nil {
-				return fmt.Errorf("emit claimed %s wake: %w", event.WakeKind, err)
+				return wakeEmitError{err: fmt.Errorf("emit claimed %s wake: %w", event.WakeKind, err)}
 			}
 		}
 		start = end
 	}
 	return nil
 }
+
+// wakeEmitError is a claimed group's delivery failure: specific to that
+// group's recipient, so the full pass records it and moves on to the rest.
+type wakeEmitError struct{ err error }
+
+func (e wakeEmitError) Error() string { return e.err.Error() }
+func (e wakeEmitError) Unwrap() error { return e.err }
 
 // confirmRecheck probes each recipient whose later groups reused a skipped
 // result once more, and records their deferral reason only if it still holds.

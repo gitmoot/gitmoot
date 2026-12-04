@@ -186,6 +186,43 @@ func TestReplyWakeFreshTransportErrorLeavesTheFullPassWhole(t *testing.T) {
 	}
 }
 
+// Round-2 finding: untried-first ordering runs a new wake before the tried
+// backlog, so a delivery failure on the new wake must not end the full pass
+// before an unrelated, now-deliverable wake. The failure is still returned.
+func TestReplyWakeFullPassDeliversPastAnotherRecipientsTransportError(t *testing.T) {
+	store, sink, wake, _ := replyWakeTestHarness(t, []replyWakeTestRole{{"owner", "w1:p0"}, {"dev", "w1:p2"}, {"zed", "w1:p3"}})
+	ctx := context.Background()
+	devStatus := awaitingNextTurn
+	var order []string
+	resolve := orderedProbeResolver(sink, &order, func(role string) messageRecipientStatus {
+		if role == "dev" {
+			return devStatus
+		}
+		return messageRecipientStatus{state: org.StateIdle}
+	})
+	insertFactFor(t, store, "dev", 200)
+	_, _ = drainReplyWakeOutboxWithHealth(ctx, store, time.Now().Add(time.Hour), time.Second, resolve)
+	if len(pendingRowsFor(t, store, "dev")) != 1 || wake.promptCalls != 0 {
+		t.Fatalf("dev wake was not held back by the first pass: prompts=%d", wake.promptCalls)
+	}
+
+	devStatus = messageRecipientStatus{state: org.StateIdle}
+	insertFactFor(t, store, "zed", 300)
+	wake.onPrompt = func() error {
+		if wake.pane == "w1:p3" {
+			return errors.New("herdr transport closed")
+		}
+		return nil
+	}
+	_, err := drainReplyWakeOutboxWithHealth(ctx, store, time.Now().Add(time.Hour), time.Second, resolve)
+	if err == nil || !strings.Contains(err.Error(), "herdr transport closed") {
+		t.Fatalf("full pass err = %v, want zed's transport error reported", err)
+	}
+	if len(pendingRowsFor(t, store, "dev")) != 0 || !slices.Contains(wake.panes, "w1:p2") {
+		t.Fatalf("dev wake not delivered past zed's transport error: order=%v panes=%v", order, wake.panes)
+	}
+}
+
 // Round-1 finding 3: the fresh step never delivers an owner row, even when it
 // cannot read the Owner Gram sender: owner wakes stay on the full Gram path.
 func TestReplyWakeFreshStepNeverDeliversAnOwnerWakeToAPane(t *testing.T) {
