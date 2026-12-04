@@ -313,6 +313,10 @@ type findingsObligation struct {
 	RoundLabel string `json:"round_label,omitempty"`
 	Severity   string `json:"severity"`
 	Reason     string `json:"reason"`
+	// Discharged marks an obligation the merge gate drops at this head because
+	// an active review's stop round deferred a finding continuing it into a
+	// filed issue (#2814, #2843). It is listed, never hidden.
+	Discharged bool `json:"discharged,omitempty"`
 }
 
 // findingsObligationsReport carries the obligations plus what could not be
@@ -362,13 +366,29 @@ func findingsLedgerScope(ctx context.Context, store *db.Store, home, repo string
 }
 
 // ledgerObligationsAtHead is runFindingsObligations' question asked by `review
-// request --supersede` of an approval (#2653).
+// request --supersede` of an approval (#2653). It drops what the gate drops: an
+// obligation a stop round at head discharged holds nothing, so it cannot make
+// an approval supersedable.
 func ledgerObligationsAtHead(ctx context.Context, store *db.Store, home, repo string, pullRequest int, head string) ([]workflow.LedgerObligation, error) {
 	rows, _, scope, _, err := findingsLedgerScope(ctx, store, home, repo, pullRequest)
 	if err != nil || len(rows) == 0 {
 		return nil, err
 	}
-	return workflow.LedgerObligationsAtHead(ctx, rows, head, scope), nil
+	obligations := workflow.LedgerObligationsAtHead(ctx, rows, head, scope)
+	if len(obligations) == 0 {
+		return nil, nil
+	}
+	discharged, err := workflow.StopRoundDischargedForPullRequest(ctx, store, repo, pullRequest, head)
+	if err != nil {
+		return nil, fmt.Errorf("reading review verdicts for stop-round discharges: %w", err)
+	}
+	kept := obligations[:0]
+	for _, obligation := range obligations {
+		if !discharged[obligation.FindingUID] {
+			kept = append(kept, obligation)
+		}
+	}
+	return kept, nil
 }
 
 // runFindingsObligations answers "what would the merge gate still demand at this
@@ -388,11 +408,20 @@ func runFindingsObligations(repo string, pullRequest int, head string, home stri
 	var rows []db.ReviewFindingObservation
 	var resolvers workflow.LedgerResolvers
 	var scope workflow.LedgerScope
+	var discharged map[string]bool
 	if err := withStoreAndPaths(home, func(_ config.Paths, store *db.Store) error {
 		var checkoutErr, err error
 		rows, resolvers, scope, checkoutErr, err = findingsLedgerScope(ctx, store, home, repo, pullRequest)
 		if err != nil {
 			return err
+		}
+		// #2843: the gate drops the uids an active review's stop round at this
+		// head deferred into a filed issue; the ledger never records those
+		// deferrals, so only the gate's own verdict selection can say which.
+		// An unreadable verdict list degrades the answer rather than failing it.
+		if discharged, err = workflow.StopRoundDischargedForPullRequest(ctx, store, repo, pullRequest, head); err != nil {
+			report.Degradations = append(report.Degradations,
+				fmt.Sprintf("could not read the review verdicts at this head (%v), so stop-round discharges are not shown and a discharged finding is listed as blocking", err))
 		}
 		// A missing checkout is a DEGRADATION, not a failure: the compare API may
 		// still resolve ancestry and changed files.
@@ -450,12 +479,17 @@ func runFindingsObligations(repo string, pullRequest int, head string, home stri
 		report.Degradations = append(report.Degradations, note)
 	}
 	for _, obligation := range workflow.LedgerObligationsAtHead(ctx, rows, head, scope) {
-		report.Obligations = append(report.Obligations, findingsObligation{
+		entry := findingsObligation{
 			FindingUID: obligation.FindingUID,
 			RoundLabel: obligation.RoundLabel,
 			Severity:   obligation.Severity,
 			Reason:     obligation.Reason,
-		})
+		}
+		if discharged[obligation.FindingUID] {
+			entry.Discharged = true
+			entry.Reason = "discharged: a stop round at this head deferred it to a filed issue, so the merge gate does not hold it"
+		}
+		report.Obligations = append(report.Obligations, entry)
 	}
 
 	if jsonOutput {
