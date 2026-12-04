@@ -179,6 +179,11 @@ type Job struct {
 	// "2006-01-02 15:04:05"). Populated by ListJobs/GetJob so the web dashboard
 	// can stamp a node's StartedAt; other readers may leave it zero.
 	CreatedAt string
+	// QueueSeq is the row's rowid, the queue's order after created_at: queued
+	// jobs are read in (created_at, rowid) order, so jobs enqueued in the same
+	// second keep their insertion order (#2827). Populated by
+	// ListQueuedJobsInScope; other readers leave it zero.
+	QueueSeq int64
 	// ResultHash is the SHA-256 hex of the compacted raw payload.result JSON.
 	// It is populated by ListJobsByRoot for store-integrity projection; general
 	// readers may leave it empty.
