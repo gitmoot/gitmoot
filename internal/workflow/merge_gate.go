@@ -1183,40 +1183,55 @@ func (s reviewsAtHeadSelection) stopRoundDischarged(repo string) map[string]bool
 // pull request at one head, read outside the gate (#2843).
 //
 // The gate selects reviews by the task and branch of the request it evaluates,
-// and a reader holding only the pull request cannot know which those are. A
-// same-head filing under another task and branch is one the gate may exclude.
-// So the reader evaluates the gate's selection once per (task, branch) context
-// a review of this pull request records: Certain holds the uids discharged in
-// every one of them, Possible the uids discharged in only some. Only Certain
-// may stand in for the gate.
+// and that request can come from a registered task no review row records, so a
+// reader holding only the pull request cannot know which context the gate
+// uses. Certain holds the uids the gate discharges in EVERY context it could
+// evaluate; Possible holds those it discharges in some but not all. Only
+// Certain may be reported as the gate's answer.
 type StopRoundDischarge struct {
 	Certain  map[string]bool
 	Possible map[string]bool
 }
 
-// StopRoundDischargeForPullRequest computes StopRoundDischarge. It reads only
-// the review rows that can correlate to this pull request
-// (ListReviewJobsInTaskScope), so an undecodable review elsewhere cannot fail
-// it; an undecodable row in that scope can change the answer, and fails it.
+// stopRoundUnrecorded stands for a task id or branch no review row records.
+// sameCorrelatedTask compares task ids and branches only for equality and
+// emptiness, so the reviews a context admits are fixed by which recorded value
+// each field equals, or that it is empty or unrecorded. The cross product of
+// recorded values, empty and this sentinel therefore covers every admitted set
+// the gate can select.
+const stopRoundUnrecorded = "\x00unrecorded"
+
+// StopRoundDischargeForPullRequest computes StopRoundDischarge by running the
+// gate's own selection (selectReviewsAtHead) in every distinguishable
+// correlation context. It reads only the review rows that can correlate to this
+// pull request (ListReviewJobsInTaskScope), so an undecodable review elsewhere
+// cannot fail it; an undecodable row in that scope can change the answer, and
+// fails it.
 func StopRoundDischargeForPullRequest(ctx context.Context, store *db.Store, repo string, pullRequest int, headSHA string) (StopRoundDischarge, error) {
 	discharge := StopRoundDischarge{Certain: map[string]bool{}, Possible: map[string]bool{}}
 	jobs, err := store.ListReviewJobsInTaskScope(ctx, repo, pullRequest)
 	if err != nil {
 		return StopRoundDischarge{}, err
 	}
-	type correlation struct{ task, branch string }
-	contexts := map[correlation]struct{}{}
+	tasks := map[string]struct{}{"": {}, stopRoundUnrecorded: {}}
+	branches := map[string]struct{}{"": {}, stopRoundUnrecorded: {}}
 	for _, job := range jobs {
 		payload, err := DecodeJobPayload(job)
 		if err != nil {
 			return StopRoundDischarge{}, err
 		}
-		if payload.Repo == repo && payload.PullRequest == pullRequest {
-			contexts[correlation{task: payload.TaskID, branch: strings.TrimSpace(payload.Branch)}] = struct{}{}
+		tasks[payload.TaskID] = struct{}{}
+		branches[strings.TrimSpace(payload.Branch)] = struct{}{}
+	}
+	type correlation struct{ task, branch string }
+	var contexts []correlation
+	for task := range tasks {
+		for branch := range branches {
+			contexts = append(contexts, correlation{task: task, branch: branch})
 		}
 	}
 	first := true
-	for correlated := range contexts {
+	for _, correlated := range contexts {
 		selection, err := selectReviewsAtHead(jobs, JobPayload{Repo: repo, PullRequest: pullRequest, TaskID: correlated.task, Branch: correlated.branch}, headSHA)
 		if err != nil {
 			return StopRoundDischarge{}, err

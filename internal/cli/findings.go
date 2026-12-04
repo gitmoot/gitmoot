@@ -368,30 +368,16 @@ func findingsLedgerScope(ctx context.Context, store *db.Store, home, repo string
 }
 
 // ledgerObligationsAtHead is runFindingsObligations' question asked by `review
-// request --supersede` of an approval (#2653). It drops what the gate drops
-// whatever task and branch it evaluates: an obligation a stop round at head
-// certainly discharged holds nothing, so it cannot make an approval
-// supersedable. A discharge only some correlation contexts make stays owed.
+// request --supersede` of an approval (#2653). It deliberately ignores
+// stop-round discharges (#2843): the gate's correlation context is not known
+// here, and an extra re-review is the safe side of that uncertainty, while
+// refusing a needed one is not.
 func ledgerObligationsAtHead(ctx context.Context, store *db.Store, home, repo string, pullRequest int, head string) ([]workflow.LedgerObligation, error) {
 	rows, _, scope, _, err := findingsLedgerScope(ctx, store, home, repo, pullRequest)
 	if err != nil || len(rows) == 0 {
 		return nil, err
 	}
-	obligations := workflow.LedgerObligationsAtHead(ctx, rows, head, scope)
-	if len(obligations) == 0 {
-		return nil, nil
-	}
-	discharge, err := workflow.StopRoundDischargeForPullRequest(ctx, store, repo, pullRequest, head)
-	if err != nil {
-		return nil, fmt.Errorf("reading review verdicts for stop-round discharges: %w", err)
-	}
-	kept := obligations[:0]
-	for _, obligation := range obligations {
-		if !discharge.Certain[obligation.FindingUID] {
-			kept = append(kept, obligation)
-		}
-	}
-	return kept, nil
+	return workflow.LedgerObligationsAtHead(ctx, rows, head, scope), nil
 }
 
 // runFindingsObligations answers "what would the merge gate still demand at this
@@ -493,7 +479,7 @@ func runFindingsObligations(repo string, pullRequest int, head string, home stri
 			entry.Discharged = true
 			entry.Reason = "discharged: a stop round at this head deferred it to a filed issue, so the merge gate does not hold it"
 		case discharge.Possible[obligation.FindingUID]:
-			entry.Reason += "; a stop round at this head deferred it to a filed issue, but reviews of this pull request record different tasks or branches and the gate holds it unless it evaluates the filing review's"
+			entry.Reason += "; a stop round at this head deferred it to a filed issue, but the review that filed it correlates to only some of the task and branch contexts the merge gate may evaluate, so the gate may still hold it"
 		}
 		report.Obligations = append(report.Obligations, entry)
 	}

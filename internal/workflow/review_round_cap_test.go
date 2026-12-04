@@ -711,14 +711,17 @@ func TestReviewStopRoundDeferredLocatorlessContinuationIsDischargedAtItsHead(t *
 				t.Fatalf("a locatorless continuation the stop round filed at %s still holds the merge there: %v", head, err)
 			}
 			requireLedgerRefusal(t, stopRoundGate(t, store, otherHead), uid, "a deferral at another head")
-			// #2843: the reader outside the gate selects the same verdicts.
+			// #2843: the reader outside the gate runs the gate's selection in
+			// every context the gate could evaluate, so what the gate
+			// discharges here is in Certain or Possible, and nothing is at a
+			// head the gate holds it at.
 			for _, at := range []struct {
 				head string
 				want bool
 			}{{head, true}, {otherHead, false}} {
 				got, err := StopRoundDischargeForPullRequest(context.Background(), store, roundCapRepo, 7, at.head)
-				if err != nil || got.Certain[uid] != at.want || got.Possible[uid] {
-					t.Fatalf("StopRoundDischargeForPullRequest at %s = %+v, %v; want %s certainly discharged = %t, as the gate decides", at.head, got, err, uid, at.want)
+				if err != nil || (got.Certain[uid] || got.Possible[uid]) != at.want {
+					t.Fatalf("StopRoundDischargeForPullRequest at %s = %+v, %v; want %s discharged in some context = %t, as the gate decides", at.head, got, err, uid, at.want)
 				}
 			}
 		})

@@ -52,8 +52,9 @@ func findingsAtHeadReport(t *testing.T, home, head string) findingsObligationsRe
 // #2843: a prior finding that a stop round at head H deferred into a filed
 // issue holds nothing at H. The ledger never records a deferral, so its last
 // row still reads open; the merge gate drops it through its own verdict
-// selection (#2814), and `findings --at-head` and `review request --supersede`
-// must drop it the same way, at H only.
+// selection (#2814), and `findings --at-head` must show that, at H only. A
+// filing review that records no task or branch correlates in every context
+// the gate can evaluate, so this discharge is the gate's whatever its context.
 func TestFindingsAtHeadMarksAStopRoundDischargeAsTheGateDoes(t *testing.T) {
 	home := t.TempDir()
 	ctx := context.Background()
@@ -84,40 +85,31 @@ func TestFindingsAtHeadMarksAStopRoundDischargeAsTheGateDoes(t *testing.T) {
 		t.Fatalf("obligations at another head = %+v, want %s still blocking: a deferral discharges only its own head", other.Obligations, uid)
 	}
 
-	obligations, err := ledgerObligationsAtHead(ctx, store, home, "owner/repo", 7, deferredAt)
-	if err != nil || len(obligations) != 0 {
-		t.Fatalf("supersede obligations at the deferral head = %+v, %v; want none, as the gate holds none", obligations, err)
-	}
-	if obligations, err := ledgerObligationsAtHead(ctx, store, home, "owner/repo", 7, elsewhere); err != nil || len(obligations) != 1 {
-		t.Fatalf("supersede obligations at another head = %+v, %v; want the open finding", obligations, err)
+	// `review request --supersede` never uses a discharge to refuse: the
+	// gate's context is not known there, and refusing a needed re-review is
+	// the unsafe side.
+	for _, head := range []string{deferredAt, elsewhere} {
+		if obligations, err := ledgerObligationsAtHead(ctx, store, home, "owner/repo", 7, head); err != nil || len(obligations) != 1 {
+			t.Fatalf("supersede obligations at %s = %+v, %v; want the open finding", head, obligations, err)
+		}
 	}
 }
 
-// The gate correlates reviews by the task and branch it evaluates. A filing
-// under another task and branch than a second review of the same pull request
-// is one the gate excludes when it evaluates the second review's context, so
-// neither reader may treat the discharge as the gate's.
+// The gate correlates reviews by the task and branch of the request it
+// evaluates, which can be a registered task no review row records. A filing
+// that records a task and branch is excluded in such a context, so its
+// discharge is not the gate's answer and the finding stays listed as blocking.
 func TestFindingsAtHeadKeepsADischargeThatDependsOnTheGateContextBlocking(t *testing.T) {
 	home := t.TempDir()
-	ctx := context.Background()
 	earlier := strings.Repeat("a", 40)
 	deferredAt := strings.Repeat("b", 40)
 
 	store := openCLIJobStore(t, home)
 	uid := seedStopRoundDeferral(t, store, earlier, deferredAt, "task-side", "side-branch")
-	seedDaemonMergeGateJob(t, store, db.Job{
-		ID: "review-main", Agent: "inspector", Type: "review", State: string(workflow.JobSucceeded),
-	}, workflow.JobPayload{
-		Repo: "owner/repo", PullRequest: 7, HeadSHA: deferredAt, TaskID: "task-main", Branch: "main-branch",
-		Result: &workflow.AgentResult{Decision: "approved", Summary: "clean", Evidence: "static_only"},
-	})
 
 	at := findingsAtHeadReport(t, home, deferredAt)
 	if len(at.Obligations) != 1 || at.Obligations[0].FindingUID != uid || at.Obligations[0].Discharged ||
-		!strings.Contains(at.Obligations[0].Reason, "different tasks or branches") {
+		!strings.Contains(at.Obligations[0].Reason, "the gate may still hold it") {
 		t.Fatalf("obligations = %+v, want %s blocking and its reason naming the context-dependent discharge", at.Obligations, uid)
-	}
-	if obligations, err := ledgerObligationsAtHead(ctx, store, home, "owner/repo", 7, deferredAt); err != nil || len(obligations) != 1 {
-		t.Fatalf("supersede obligations = %+v, %v; want the open finding still owed", obligations, err)
 	}
 }
