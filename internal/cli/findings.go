@@ -399,16 +399,25 @@ func resolveAtHeadCommit(ctx context.Context, store *db.Store, repo string, pull
 	}
 	git := gitutil.NewHostClient(checkout)
 	resolved := resolvedCommitID(ctx, git, head)
+	var fetchErr error
 	if resolved == "" {
-		if fetchErr := ensureReviewScopeCommits(ctx, git, pullRequest, head); fetchErr != nil {
-			return "", fmt.Errorf("%q does not name a commit in the registered checkout: %w", head, fetchErr)
+		if fetchErr = ensureReviewScopeCommits(ctx, git, pullRequest, head); fetchErr == nil {
+			resolved = resolvedCommitID(ctx, git, head)
 		}
-		resolved = resolvedCommitID(ctx, git, head)
 	}
-	if resolved = strings.ToLower(resolved); !hubFullSHA.MatchString(resolved) {
-		return "", fmt.Errorf("%q does not name a commit in the registered checkout", head)
+	if resolved = strings.ToLower(resolved); hubFullSHA.MatchString(resolved) {
+		return resolved, nil
 	}
-	return resolved, nil
+	// A full SHA the checkout cannot recover, such as a commit a force-push
+	// dropped, still names exactly one commit: reviews and observations
+	// recorded against it match it as written, with no Git object needed.
+	if full := strings.ToLower(head); hubFullSHA.MatchString(full) {
+		return full, nil
+	}
+	if fetchErr != nil {
+		return "", fmt.Errorf("%q does not name a commit in the registered checkout: %w", head, fetchErr)
+	}
+	return "", fmt.Errorf("%q does not name a commit in the registered checkout", head)
 }
 
 // runFindingsObligations answers "what would the merge gate still demand at this

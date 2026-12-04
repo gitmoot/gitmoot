@@ -206,3 +206,31 @@ func TestFindingsAtHeadFetchesThePullRequestHeadForAColdCheckout(t *testing.T) {
 		t.Fatalf("first findings --at-head on a cold checkout = %+v, want head %s and %s marked discharged", at, deferredAt, uid)
 	}
 }
+
+// A full SHA the registered checkout cannot recover, such as a commit a
+// force-push dropped, still names exactly one commit. Its recorded discharge is
+// read at that SHA as written rather than lost to the failed resolution.
+func TestFindingsAtHeadKeepsAnUnrecoverableFullSHA(t *testing.T) {
+	home := t.TempDir()
+	ctx := context.Background()
+	origin := t.TempDir()
+	runGit(t, origin, "init", "-q")
+	seedGitHead(t, origin)
+	earlier := strings.TrimSpace(runGitOutput(t, origin, "rev-parse", "HEAD"))
+	checkout := t.TempDir()
+	runGit(t, checkout, "clone", "-q", origin, ".")
+	// The reviewed head exists nowhere: neither the checkout nor any ref
+	// origin can serve for the pull request.
+	deferredAt := "0123456789abcdef0123456789abcdef01234567"
+
+	store := openCLIJobStore(t, home)
+	if err := store.UpsertRepo(ctx, db.Repo{Owner: "owner", Name: "repo", CheckoutPath: checkout}); err != nil {
+		t.Fatal(err)
+	}
+	uid := seedStopRoundDeferral(t, store, earlier, deferredAt, "", "")
+
+	at := findingsAtHeadReport(t, home, strings.ToUpper(deferredAt))
+	if at.Head != deferredAt || len(at.Obligations) != 1 || at.Obligations[0].FindingUID != uid || !at.Obligations[0].Discharged {
+		t.Fatalf("findings --at-head at an unrecoverable full SHA = %+v, want head %s and %s marked discharged", at, deferredAt, uid)
+	}
+}
