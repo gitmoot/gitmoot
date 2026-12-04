@@ -3,188 +3,156 @@ package cli
 import (
 	"context"
 	"encoding/json"
-	"errors"
-	"io"
 	"strings"
 	"testing"
 
 	"github.com/gitmoot/gitmoot/internal/db"
 	"github.com/gitmoot/gitmoot/internal/runtime"
-	"github.com/gitmoot/gitmoot/internal/subprocess"
 	"github.com/gitmoot/gitmoot/internal/workflow"
 )
 
-const carryTestHead = "1111111111111111111111111111111111111111"
-
-// seedCarrySource saves a succeeded pre-merge review at carryTestHead whose
-// executed verdict holds one P2 finding; edit adjusts the stored payload.
-func seedCarrySource(t *testing.T, store *db.Store, id string, edit func(*workflow.JobPayload)) {
+// setReviewVerdictEvidence rewrites a saved verdict's evidence mode, the
+// field that decides whether a post-merge request may attach to it.
+func setReviewVerdictEvidence(t *testing.T, store *db.Store, jobID, evidence string) {
 	t.Helper()
-	ctx := context.Background()
-	enqueueDaemonWorkerJob(t, store, workflow.JobRequest{ID: id, Agent: "audit", Action: "review", Repo: "owner/repo", PullRequest: 12, HeadSHA: carryTestHead})
-	payload, err := workflow.ParseJobPayload(mustGetJob(t, store, id).Payload)
+	payload, err := workflow.ParseJobPayload(mustGetJob(t, store, jobID).Payload)
 	if err != nil {
 		t.Fatal(err)
 	}
-	payload.Result = &workflow.AgentResult{Decision: "changes_requested", Severity: "P2", Summary: "one follow-up",
-		TestsRun: []string{"go test ./..."}, Evidence: workflow.EvidenceExecuted,
-		Findings: []json.RawMessage{json.RawMessage(`{"severity":"P2","title":"retry without backoff","detail":"the loop spins"}`)}}
-	if edit != nil {
-		edit(&payload)
-	}
+	payload.Result.Evidence = evidence
 	encoded, err := json.Marshal(payload)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.TransitionJobStatePayloadWithEvent(ctx, id, string(workflow.JobQueued), string(workflow.JobSucceeded), string(encoded),
-		db.JobEvent{JobID: id, Kind: "succeeded", Message: "job succeeded"}); err != nil {
+	if err := store.UpdateJobPayload(context.Background(), jobID, string(encoded)); err != nil {
 		t.Fatal(err)
 	}
 }
 
-type refusingAdapter struct{}
-
-func (refusingAdapter) Deliver(context.Context, runtime.Agent, runtime.Job) (runtime.Result, error) {
-	return runtime.Result{}, errors.New("a carried review must not start a runtime")
-}
-
-func carryTestWorker(t *testing.T, store *db.Store, issues *[]workflow.FollowUpIssue) jobWorker {
+func countReviewJobs(t *testing.T, store *db.Store) int {
 	t.Helper()
-	worker := defaultJobWorker(store, io.Discard)
-	worker.AdapterFactory = func(runtime.Agent, string) (workflow.DeliveryAdapter, error) {
-		t.Error("a carried review built a runtime adapter")
-		return refusingAdapter{}, nil
-	}
-	base := worker
-	worker.WorkflowFactory = func(checkout string) workflow.Engine {
-		engine := base.defaultWorkflowForRunner(checkout, subprocess.ExecRunner{})
-		engine.PostMergeFollowUpIssue = func(_ context.Context, issue workflow.FollowUpIssue) (string, error) {
-			*issues = append(*issues, issue)
-			return "https://example.invalid/issues/1", nil
-		}
-		return engine
-	}
-	return worker
-}
-
-func carryTestEvents(t *testing.T, store *db.Store, jobID string) map[string]string {
-	t.Helper()
-	events, err := store.ListJobEvents(context.Background(), jobID)
+	jobs, err := store.ListReviewJobsForPullRequest(context.Background(), "owner/repo", 12)
 	if err != nil {
 		t.Fatal(err)
 	}
-	kinds := map[string]string{}
-	for _, event := range events {
-		kinds[event.Kind] = event.Message
-	}
-	return kinds
+	return len(jobs)
 }
 
-// #2854: a post-merge review carrying the pre-merge verdict at the same head
-// completes with that verdict without starting a runtime, and its findings
-// still become post-merge follow-ups, because the merged head is the tree that
-// verdict read. The stored result is settled as the engine's record, so an
-// agent-only parser restriction cannot fail it, and the verdict's author need
-// no longer be an eligible reviewer.
-func TestCarriedPostMergeReviewCompletesWithThePreMergeVerdict(t *testing.T) {
+// #2854: a plain post-merge request at a head that holds an executed
+// pre-merge verdict attaches to that verdict. No job, no claim and no runtime
+// exist for it, so it cannot reach org, campaign, quota or ledger paths, and
+// the requester's wait is answered at once by the saved verdict.
+func TestReviewRequestPostMergeAttachesToTheExecutedPreMergeVerdict(t *testing.T) {
+	home, store, head := reviewRouterHome(t)
 	ctx := context.Background()
-	store := daemonWorkerStore(t)
-	seedDaemonWorkerAgent(t, store, "audit", runtime.ShellRuntime, "", []string{"review"}, "owner/repo")
-	seedCarrySource(t, store, "pre", nil)
-	enqueueDaemonWorkerJob(t, store, workflow.JobRequest{ID: "post", Agent: "audit", Action: "review", Repo: "owner/repo", PullRequest: 12,
-		HeadSHA: carryTestHead, PostMergeReview: true, ReviewCarriedFrom: "pre", ReviewRequester: "joltra"})
-	if removed, err := store.RemoveAgent(ctx, "audit"); err != nil || !removed {
-		t.Fatalf("RemoveAgent(audit) = %v, %v", removed, err)
+	base := []string{"--repo", "owner/repo", "--pr", "12", "--head", head, "--branch", "feature/review", "--home", home, "--json", "--role", "joltra"}
+	preMerge, failure := runReviewRequestJSON(t, base...)
+	if failure != "" {
+		t.Fatal(failure)
 	}
-	var issues []workflow.FollowUpIssue
-	if err := carryTestWorker(t, store, &issues).run(ctx, mustGetJob(t, store, "post")); err != nil {
-		t.Fatal(err)
+	saveReviewRouterVerdictWith(t, store, preMerge.JobID, "changes_requested", []string{"nil map write"})
+	jobsBefore := countReviewJobs(t, store)
+
+	postMerge, failure := runReviewRequestJSON(t, append(append([]string{}, base...), "--post-merge")...)
+	if failure != "" {
+		t.Fatal(failure)
 	}
-	post := mustGetJob(t, store, "post")
-	if post.State != string(workflow.JobSucceeded) {
-		t.Fatalf("carried job state = %s (events %v), want succeeded", post.State, carryTestEvents(t, store, "post"))
+	if postMerge.State != reviewRequestVerdictExists || postMerge.JobID != preMerge.JobID || postMerge.PreMergeReview != preMerge.JobID || postMerge.Verdict != "changes_requested" {
+		t.Fatalf("post-merge request = %+v, want the saved verdict of %s", postMerge, preMerge.JobID)
 	}
-	payload, err := workflow.ParseJobPayload(post.Payload)
+	if got := countReviewJobs(t, store); got != jobsBefore {
+		t.Fatalf("review jobs = %d after the attach, want %d: an attach enqueues nothing", got, jobsBefore)
+	}
+	fact, err := store.GetAwaitedFact(ctx, postMerge.AwaitedFactID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if payload.Result == nil || payload.Result.Decision != "changes_requested" || !strings.Contains(payload.Result.Summary, "Carried from review pre") ||
-		len(payload.Result.TestsRun) != 1 || payload.Result.Evidence != workflow.EvidenceExecuted {
-		t.Fatalf("carried result = %+v, want the pre-merge verdict naming its source", payload.Result)
+	if fact.State == db.AwaitedFactStateWaiting {
+		t.Fatalf("requester wait = %s, want it answered by the saved verdict", fact.State)
 	}
-	if len(issues) != 1 || !strings.Contains(issues[0].Title, "retry without backoff") || !strings.Contains(issues[0].Body, "post") {
-		t.Fatalf("post-merge follow-up issues = %+v, want the carried P2 filed once from the carried job", issues)
-	}
-	if _, ok := carryTestEvents(t, store, "post")[reviewVerdictCarriedEventKind]; !ok {
-		t.Fatalf("events = %v, want %s", carryTestEvents(t, store, "post"), reviewVerdictCarriedEventKind)
-	}
-}
-
-// When the source no longer answers the question (here a newer pre-merge
-// review at the head is still running), the carried job fails with the reason
-// instead of carrying a verdict that may be replaced, and starts nothing: it
-// skipped the preparation a real review needs, so the requester asks again.
-func TestCarriedPostMergeReviewFailsWhenTheSourceNoLongerQualifies(t *testing.T) {
-	ctx := context.Background()
-	store := daemonWorkerStore(t)
-	seedDaemonWorkerAgent(t, store, "audit", runtime.ShellRuntime, "", []string{"review"}, "owner/repo")
-	seedCarrySource(t, store, "pre", nil)
-	enqueueDaemonWorkerJob(t, store, workflow.JobRequest{ID: "pre-again", Agent: "audit", Action: "review", Repo: "owner/repo", PullRequest: 12, HeadSHA: carryTestHead})
-	enqueueDaemonWorkerJob(t, store, workflow.JobRequest{ID: "post", Agent: "audit", Action: "review", Repo: "owner/repo", PullRequest: 12,
-		HeadSHA: carryTestHead, PostMergeReview: true, ReviewCarriedFrom: "pre"})
-	var issues []workflow.FollowUpIssue
-	if err := carryTestWorker(t, store, &issues).run(ctx, mustGetJob(t, store, "post")); err != nil {
-		t.Fatal(err)
-	}
-	if state := mustGetJob(t, store, "post").State; state != string(workflow.JobFailed) {
-		t.Fatalf("carried job state = %s, want failed", state)
-	}
-	if message := carryTestEvents(t, store, "post")[reviewVerdictCarryRefusedEventKind]; !strings.Contains(message, "request the post-merge review again") {
-		t.Fatalf("refusal event = %q, want the reason and the remedy", message)
-	}
-	if len(issues) != 0 {
-		t.Fatalf("a refused carry filed follow-ups: %+v", issues)
+	// No claim was taken, so a repeated request attaches again rather than
+	// finding a holder.
+	again, failure := runReviewRequestJSON(t, append(append([]string{}, base...), "--post-merge")...)
+	if failure != "" || again.PreMergeReview != preMerge.JobID {
+		t.Fatalf("repeated post-merge request = %+v (%s), want the same attach", again, failure)
 	}
 }
 
-// The source choice: only a current, executed, round-cap-free, non-carried
-// pre-merge verdict of the same purpose and part at exactly this head answers
-// a post-merge request.
-func TestPreMergeVerdictAtHeadPicksOnlyACarryableSource(t *testing.T) {
-	ctx := context.Background()
-	store := daemonWorkerStore(t)
-	seedDaemonWorkerAgent(t, store, "audit", runtime.ShellRuntime, "", []string{"review"}, "owner/repo")
-	seedCarrySource(t, store, "pre", nil)
-	if got, err := preMergeVerdictAtHead(ctx, store, "owner/repo", 12, carryTestHead, "", ""); err != nil || got.ID != "pre" {
-		t.Fatalf("source = %q, %v; want pre", got.ID, err)
-	}
-	for name, call := range map[string]func() (db.Job, error){
-		"another head": func() (db.Job, error) {
-			return preMergeVerdictAtHead(ctx, store, "owner/repo", 12, strings.Repeat("2", 40), "", "")
-		},
-		"another purpose": func() (db.Job, error) {
-			return preMergeVerdictAtHead(ctx, store, "owner/repo", 12, carryTestHead, "security", "")
-		},
-		"one part": func() (db.Job, error) {
-			return preMergeVerdictAtHead(ctx, store, "owner/repo", 12, carryTestHead, "", "tests")
-		},
+// #2854 review: any request that asks something the pre-merge verdict did not
+// answer dispatches its own post-merge review instead of attaching.
+func TestReviewRequestPostMergeWithExplicitChoicesDoesNotAttach(t *testing.T) {
+	for _, extra := range [][]string{
+		{"--message", "exercise the migration on a populated database"},
+		{"--full"},
+		{"--effort", "high"},
+		{"--exec-backend", "local"},
+		{"--session", "fresh:post-merge"},
 	} {
-		if got, err := call(); err != nil || got.ID != "" {
-			t.Fatalf("%s: source = %q, %v; want none", name, got.ID, err)
-		}
-	}
-	for name, edit := range map[string]func(*workflow.JobPayload){
-		"static-only evidence": func(p *workflow.JobPayload) { p.Result.Evidence = workflow.EvidenceStaticOnly },
-		"no-execution seat":    func(p *workflow.JobPayload) { p.ReviewNoExecution = true },
-		"round-cap split":      func(p *workflow.JobPayload) { p.Result.RoundCap = &workflow.ReviewRoundCap{} },
-	} {
-		t.Run(name, func(t *testing.T) {
-			store := daemonWorkerStore(t)
-			seedDaemonWorkerAgent(t, store, "audit", runtime.ShellRuntime, "", []string{"review"}, "owner/repo")
-			seedCarrySource(t, store, "pre", edit)
-			if got, err := preMergeVerdictAtHead(ctx, store, "owner/repo", 12, carryTestHead, "", ""); err != nil || got.ID != "" {
-				t.Fatalf("source = %q, %v; want none", got.ID, err)
+		t.Run(strings.TrimPrefix(extra[0], "--"), func(t *testing.T) {
+			home, store, head := reviewRouterHome(t)
+			seedDaemonWorkerAgentWithPolicy(t, store, "opus-reviewer", runtime.ShellRuntime, "true", []string{"review", "ask"}, "owner/repo", runtime.AutonomyPolicyReadOnly)
+			base := []string{"--repo", "owner/repo", "--pr", "12", "--head", head, "--branch", "feature/review", "--home", home, "--json", "--role", "joltra"}
+			preMerge, failure := runReviewRequestJSON(t, base...)
+			if failure != "" {
+				t.Fatal(failure)
+			}
+			saveReviewRouterVerdict(t, store, preMerge.JobID)
+			postMerge, failure := runReviewRequestJSON(t, append(append(append([]string{}, base...), "--post-merge"), extra...)...)
+			if failure != "" {
+				t.Fatal(failure)
+			}
+			if postMerge.PreMergeReview != "" || postMerge.JobID == preMerge.JobID {
+				t.Fatalf("post-merge request with %v = %+v, want its own review", extra, postMerge)
 			}
 		})
+	}
+}
+
+// The newest pre-merge review of the purpose and part at the head decides;
+// only an executed verdict from an executing seat answers a post-merge review.
+func TestPreMergeVerdictAtHeadPicksOnlyAnExecutedVerdict(t *testing.T) {
+	_, store, head := reviewRouterHome(t)
+	ctx := context.Background()
+	seed := func(id, state string, postMerge, noExecution bool, result *workflow.AgentResult) {
+		t.Helper()
+		payload := workflow.JobPayload{Repo: "owner/repo", PullRequest: 12, HeadSHA: head, ReviewPurpose: "code", PostMergeReview: postMerge, ReviewNoExecution: noExecution, Result: result}
+		encoded, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.CreateJob(ctx, db.Job{ID: id, Agent: "reviewer", Type: "review", Repo: "owner/repo", PullRequest: 12, State: state, Payload: string(encoded)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	executed := &workflow.AgentResult{Decision: "approved", Summary: "ok", TestsRun: []string{"go test ./..."}, Evidence: "executed"}
+	pick := func() string {
+		t.Helper()
+		job, err := preMergeVerdictAtHead(ctx, store, "owner/repo", 12, head, "code", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return job.ID
+	}
+	seed("a-executed", string(workflow.JobSucceeded), false, false, executed)
+	if got := pick(); got != "a-executed" {
+		t.Fatalf("source = %q, want a-executed", got)
+	}
+	seed("b-post-merge", string(workflow.JobSucceeded), true, false, executed)
+	seed("c-failed", string(workflow.JobFailed), false, false, nil)
+	if got := pick(); got != "a-executed" {
+		t.Fatalf("source = %q, want a-executed past a post-merge job and a failed run", got)
+	}
+	seed("d-no-execution", string(workflow.JobSucceeded), false, true, executed)
+	if got := pick(); got != "" {
+		t.Fatalf("source = %q, want none: the newest verdict comes from a no-execution seat", got)
+	}
+	seed("e-static", string(workflow.JobSucceeded), false, false, &workflow.AgentResult{Decision: "approved", Summary: "ok", Evidence: "static_only"})
+	if got := pick(); got != "" {
+		t.Fatalf("source = %q, want none: the newest verdict ran no checks", got)
+	}
+	seed("f-executed", string(workflow.JobSucceeded), false, false, executed)
+	seed("g-running", string(workflow.JobRunning), false, false, nil)
+	if got := pick(); got != "" {
+		t.Fatalf("source = %q, want none: a running review may replace the verdict", got)
 	}
 }

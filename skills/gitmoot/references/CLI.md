@@ -1388,7 +1388,7 @@ Usage of review request:
   -part string
     	one part of a split review of the same head: a slug of letters, digits and dashes (e.g. mm-12-mm-15)
   -post-merge
-    	review an already-merged head; findings become follow-ups instead of blocking a merge. A plain request at a head with a saved pre-merge verdict carries that verdict instead of reviewing the same tree again
+    	review an already-merged head; findings become follow-ups instead of blocking a merge. A plain request at a head with an executed pre-merge verdict attaches to that verdict instead of reviewing the same tree again
   -pr int
     	pull request number
   -purpose string
