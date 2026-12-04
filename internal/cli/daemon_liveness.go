@@ -125,8 +125,10 @@ func configuredDaemonQuietKillAfter(home string, stdout io.Writer) time.Duration
 // sweepRunningJobLiveness is the recurring same-boot crash detector. Startup
 // and foreign-boot recovery stay separate. Rows with a recorded dead PID use a
 // short, two-sample confirmation window; legacy rows still require the original
-// stale-age, byte-progress, and lease evidence.
-func (s *daemonLivenessSweep) sweepRunningJobLiveness(ctx context.Context, store *db.Store, stdout io.Writer, paths config.Paths, now time.Time, staleAfter, quietAfter time.Duration, repoFilter, rootFilter string) error {
+// stale-age, byte-progress, and lease evidence. scopeTrusted is
+// worker.jobScope.trusted(): whether this process's startup repair has
+// verified the projected repo column of every live row.
+func (s *daemonLivenessSweep) sweepRunningJobLiveness(ctx context.Context, store *db.Store, stdout io.Writer, paths config.Paths, now time.Time, staleAfter, quietAfter time.Duration, repoFilter, rootFilter string, scopeTrusted bool) error {
 	if s == nil {
 		return nil
 	}
@@ -139,7 +141,7 @@ func (s *daemonLivenessSweep) sweepRunningJobLiveness(ctx context.Context, store
 		return err
 	}
 	for _, job := range jobs {
-		if !queuedJobMatchesRepo(job, repoFilter) || !queuedJobMatchesSession(job, rootFilter) {
+		if !runningJobMatchesRepo(job, repoFilter, scopeTrusted) || !queuedJobMatchesSession(job, rootFilter) {
 			continue
 		}
 		if err := s.evaluate(ctx, store, stdout, paths, now, staleAfter, quietAfter, job); err != nil {
@@ -152,6 +154,20 @@ func (s *daemonLivenessSweep) sweepRunningJobLiveness(ctx context.Context, store
 	}
 	s.prune(now, pruneAfter)
 	return nil
+}
+
+// runningJobMatchesRepo is queuedJobMatchesRepo for the liveness sweep, which
+// runs once per repo pass over every running job and was the daemon's largest
+// payload-decode cost (#2864). A running row's projected repo column is
+// exact once scopeTrusted: the startup repair (Store.ReprojectLiveJobScope)
+// re-projected every non-terminal row and every payload writer re-projects
+// it since. Before that repair succeeds, or for an empty column, the payload
+// decides, as before.
+func runningJobMatchesRepo(job db.Job, repoFilter string, scopeTrusted bool) bool {
+	if scopeTrusted && job.Repo != "" && strings.TrimSpace(repoFilter) != "" {
+		return job.Repo == strings.TrimSpace(repoFilter)
+	}
+	return queuedJobMatchesRepo(job, repoFilter)
 }
 
 func (s *daemonLivenessSweep) evaluate(ctx context.Context, store *db.Store, stdout io.Writer, paths config.Paths, now time.Time, staleAfter, quietAfter time.Duration, job db.Job) error {

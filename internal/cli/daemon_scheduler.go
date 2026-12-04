@@ -1493,7 +1493,9 @@ func (c *tickCandidates) candidateBelongsToRepo(ctx context.Context, store *db.S
 		case err != nil:
 			return false, err
 		default:
-			owner.repo, _ = jobRepo(job)
+			if payload, err := daemonJobPayload(job); err == nil {
+				owner.repo = payload.Repo
+			}
 		}
 		if c.candidateRepos == nil {
 			c.candidateRepos = map[string]candidateJobRepo{}
@@ -2302,7 +2304,7 @@ func runDaemonWorkerTickTracked(ctx context.Context, store *db.Store, worker job
 	if tracker != nil && tracker.liveness != nil {
 		liveness = tracker.liveness
 	}
-	if err := liveness.sweepRunningJobLiveness(ctx, store, stdout, paths, now, staleAfter, quietAfter, repoFilter, rootFilter); err != nil {
+	if err := liveness.sweepRunningJobLiveness(ctx, store, stdout, paths, now, staleAfter, quietAfter, repoFilter, rootFilter, worker.jobScope.trusted()); err != nil {
 		return err
 	}
 	tracker.orphanedClaimSweep().sweep(ctx, store, stdout, now)
@@ -3944,29 +3946,8 @@ func queuedJobMatchesRepo(job db.Job, repoFilter string) bool {
 	if repoFilter == "" {
 		return true
 	}
-	repo, ok := jobRepo(job)
-	return ok && repo == repoFilter
-}
-
-// jobRepo returns job's repo from the projected jobs.repo column (#2864), so
-// repo-membership checks do not decode the whole payload. An empty column, a
-// payload the projection could not read or a job with no repo, falls back to
-// the payload decode; ok is false only when that decode fails, which matches
-// no repo, as before.
-//
-// The column is the payload's repo exactly (#2735 projects it on every insert
-// and payload write). The one difference from decoding: a payload with a bad
-// type in a field outside the projection now matches its repo here and fails
-// later, at its real decode, like any other job of that repo.
-func jobRepo(job db.Job) (string, bool) {
-	if job.Repo != "" {
-		return job.Repo, true
-	}
 	payload, err := daemonJobPayload(job)
-	if err != nil {
-		return "", false
-	}
-	return payload.Repo, true
+	return err == nil && queuedPayloadMatchesRepo(payload, repoFilter)
 }
 
 // queuedPayloadMatchesRepo is queuedJobMatchesRepo for a caller that already

@@ -260,8 +260,9 @@ func (s *Store) JobCreatedAt(ctx context.Context, id string) (string, error) {
 }
 
 func (s *Store) GetJob(ctx context.Context, id string) (Job, error) {
-	job, err := scanJob(s.db.QueryRowContext(ctx, `SELECT `+jobColumns+` FROM jobs WHERE id = ?`, id))
-	if err != nil {
+	row := s.db.QueryRowContext(ctx, `SELECT id, agent, type, state, payload, model, parent_job_id, delegation_id, delegation_depth, delegated_by, dispatched_by, workflow_id, root_killed, input_tokens, output_tokens, updated_at, created_at, externally_driven, lifecycle_generation FROM jobs WHERE id = ?`, id)
+	var job Job
+	if err := row.Scan(&job.ID, &job.Agent, &job.Type, &job.State, &job.Payload, &job.Model, &job.ParentJobID, &job.DelegationID, &job.DelegationDepth, &job.DelegatedBy, &job.DispatchedBy, &job.WorkflowID, &job.RootKilled, &job.InputTokens, &job.OutputTokens, &job.UpdatedAt, &job.CreatedAt, &job.ExternallyDriven, &job.LifecycleGeneration); err != nil {
 		return Job{}, err
 	}
 	return job, nil
@@ -467,31 +468,22 @@ func (s *Store) JobWorktreePath(ctx context.Context, id string) (string, error) 
 	return path, err
 }
 
-// jobColumns is the shared core projection GetJob and the job listings read,
-// kept as one const so their SELECT lists and scanJob order cannot drift.
-// Workflow-only scalar projections are selected by ListJobsByWorkflow. repo
-// is the payload's repo as the write-time projection stores it (#2735), so a
-// reader that needs only the repo never decodes the payload (#2864).
-const jobColumns = `id, agent, type, state, payload, model, parent_job_id, delegation_id, delegation_depth, delegated_by, dispatched_by, workflow_id, root_killed, input_tokens, output_tokens, updated_at, created_at, externally_driven, lifecycle_generation, repo`
+// jobColumns is the shared core projection ListJobs and ListJobsByType both
+// read, kept as one const so their SELECT lists and scanJobs order cannot drift.
+// Workflow-only scalar projections are selected by ListJobsByWorkflow.
+const jobColumns = `id, agent, type, state, payload, model, parent_job_id, delegation_id, delegation_depth, delegated_by, dispatched_by, workflow_id, root_killed, input_tokens, output_tokens, updated_at, created_at, externally_driven, lifecycle_generation`
 
 const listJobsByStateSQL = `SELECT ` + jobColumns + ` FROM jobs WHERE state = ? ORDER BY updated_at, id`
 
-// scanJob reads one `SELECT `+jobColumns+` FROM jobs …` row in jobColumns
-// order.
-func scanJob(row interface{ Scan(...any) error }) (Job, error) {
-	var job Job
-	err := row.Scan(&job.ID, &job.Agent, &job.Type, &job.State, &job.Payload, &job.Model, &job.ParentJobID, &job.DelegationID, &job.DelegationDepth, &job.DelegatedBy, &job.DispatchedBy, &job.WorkflowID, &job.RootKilled, &job.InputTokens, &job.OutputTokens, &job.UpdatedAt, &job.CreatedAt, &job.ExternallyDriven, &job.LifecycleGeneration, &job.Repo)
-	return job, err
-}
-
 // scanJobs reads every row of a *sql.Rows produced by a `SELECT `+jobColumns+`
-// FROM jobs …` query into Jobs and closes rows.
+// FROM jobs …` query into Jobs, in jobColumns order, and closes rows. Shared by
+// ListJobs and ListJobsByType so their identical scan lives in exactly one place.
 func scanJobs(rows *sql.Rows) ([]Job, error) {
 	defer rows.Close()
 	var jobs []Job
 	for rows.Next() {
-		job, err := scanJob(rows)
-		if err != nil {
+		var job Job
+		if err := rows.Scan(&job.ID, &job.Agent, &job.Type, &job.State, &job.Payload, &job.Model, &job.ParentJobID, &job.DelegationID, &job.DelegationDepth, &job.DelegatedBy, &job.DispatchedBy, &job.WorkflowID, &job.RootKilled, &job.InputTokens, &job.OutputTokens, &job.UpdatedAt, &job.CreatedAt, &job.ExternallyDriven, &job.LifecycleGeneration); err != nil {
 			return nil, err
 		}
 		jobs = append(jobs, job)
@@ -1289,7 +1281,7 @@ func (s *Store) ListJobReposSince(ctx context.Context, since time.Time) ([]strin
 // must never time it out and requeue it (which would try to Deliver work the
 // engine never owned). Engine-driven jobs default externally_driven = 0, so their
 // reaping is byte-identical.
-const listRunningJobsUpdatedBeforeSQL = `SELECT id, agent, type, state, payload, model, parent_job_id, delegation_id, delegation_depth, delegated_by, root_killed, input_tokens, output_tokens, created_at, updated_at
+const listRunningJobsUpdatedBeforeSQL = `SELECT id, agent, type, state, payload, model, parent_job_id, delegation_id, delegation_depth, delegated_by, root_killed, input_tokens, output_tokens, created_at, updated_at, repo
 		FROM jobs WHERE state = 'running' AND externally_driven = 0 AND updated_at < ? ORDER BY updated_at`
 
 // ListRunningJobsUpdatedBefore returns the running jobs whose updated_at predates
@@ -1314,7 +1306,7 @@ func (s *Store) ListRunningJobsUpdatedBefore(ctx context.Context, before time.Ti
 	var jobs []Job
 	for rows.Next() {
 		var job Job
-		if err := rows.Scan(&job.ID, &job.Agent, &job.Type, &job.State, &job.Payload, &job.Model, &job.ParentJobID, &job.DelegationID, &job.DelegationDepth, &job.DelegatedBy, &job.RootKilled, &job.InputTokens, &job.OutputTokens, &job.CreatedAt, &job.UpdatedAt); err != nil {
+		if err := rows.Scan(&job.ID, &job.Agent, &job.Type, &job.State, &job.Payload, &job.Model, &job.ParentJobID, &job.DelegationID, &job.DelegationDepth, &job.DelegatedBy, &job.RootKilled, &job.InputTokens, &job.OutputTokens, &job.CreatedAt, &job.UpdatedAt, &job.Repo); err != nil {
 			return nil, err
 		}
 		jobs = append(jobs, job)

@@ -84,53 +84,46 @@ func TestListPendingQueuedJobsDecodesOnlyItsScope(t *testing.T) {
 	}
 }
 
-// Repo membership reads the projected jobs.repo column (#2864): a stored job
-// answers queuedJobMatchesRepo and candidateBelongsToRepo without decoding its
-// payload. A job whose column is empty falls back to the decode, so a value
-// built without the column still matches, and an unreadable payload matches
-// nothing, as before.
-func TestRepoMembershipReadsTheRepoColumn(t *testing.T) {
-	ctx, worker := queuedListingFixture(t, 2, 2)
+// The liveness sweep reads a running job's repo from the projected jobs.repo
+// column once the startup repair has verified it (#2864): rows from
+// ListRunningJobsUpdatedBefore answer membership without a payload decode.
+// Before that, a stale legacy projection must not decide: the payload wins,
+// so the repair-pending case of #2735 still lists the job under its real repo.
+func TestRunningJobRepoMembershipReadsTheColumnOnceTrusted(t *testing.T) {
+	ctx, worker := queuedListingFixture(t, 0, 0)
 	store := worker.Store
-	// A bad type outside the projection: the full decode fails, the column
-	// still carries the repo. It now matches its repo and fails at its real
-	// decode, like any job of that repo.
-	if err := store.CreateJobWithEvent(ctx, db.Job{ID: "typed-wrong", Agent: "worker", Type: "ask", State: string(workflow.JobQueued),
-		Payload: `{"repo":"owner/repo-1","instructions":7}`}, db.JobEvent{Kind: string(workflow.JobQueued), Message: "seed"}); err != nil {
+	want := map[string]string{"run-0": "owner/repo-0", "run-1": "owner/repo-1"}
+	for id, repo := range want {
+		if err := store.CreateJobWithEvent(ctx, db.Job{ID: id, Agent: "worker", Type: "ask", State: string(workflow.JobRunning),
+			Payload: fmt.Sprintf(`{"repo":%q}`, repo)}, db.JobEvent{Kind: string(workflow.JobRunning), Message: "seed"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	running, err := store.ListRunningJobsUpdatedBefore(ctx, time.Now().Add(time.Hour))
+	if err != nil {
 		t.Fatal(err)
 	}
-	stored := map[string]string{"job-0-0": "owner/repo-0", "job-1-1": "owner/repo-1", "typed-wrong": "owner/repo-1"}
-	var cand tickCandidates
+	if len(running) != len(want) {
+		t.Fatalf("listed %d running jobs, want %d", len(running), len(want))
+	}
 	decodes := countDecodes(func() {
-		for id, repo := range stored {
-			job, err := store.GetJob(ctx, id)
-			if err != nil {
-				t.Fatal(err)
-			}
+		for _, job := range running {
 			for _, filter := range []string{"owner/repo-0", "owner/repo-1"} {
-				if got := queuedJobMatchesRepo(job, filter); got != (filter == repo) {
-					t.Fatalf("queuedJobMatchesRepo(%s, %s) = %v", id, filter, got)
-				}
-				got, err := cand.candidateBelongsToRepo(ctx, store, id, filter)
-				if err != nil || got != (filter == repo) {
-					t.Fatalf("candidateBelongsToRepo(%s, %s) = %v, %v", id, filter, got, err)
+				if got := runningJobMatchesRepo(job, filter, true); got != (filter == want[job.ID]) {
+					t.Fatalf("runningJobMatchesRepo(%s, %s, trusted) = %v", job.ID, filter, got)
 				}
 			}
 		}
 	})
 	if decodes != 0 {
-		t.Fatalf("repo membership of stored jobs decoded %d payloads, want 0", decodes)
+		t.Fatalf("trusted membership of listed running jobs decoded %d payloads, want 0", decodes)
 	}
-	unprojected := db.Job{ID: "built", Payload: `{"repo":"owner/repo-0"}`}
-	if fallback := countDecodes(func() {
-		if !queuedJobMatchesRepo(unprojected, "owner/repo-0") {
-			t.Fatal("a job without the column did not match its payload's repo")
-		}
-	}); fallback != 1 {
-		t.Fatalf("a job without the column decoded %d payloads, want the 1 fallback", fallback)
+	stale := db.Job{ID: "stale", Repo: "owner/a", Payload: `{"repo":"owner/b"}`}
+	if !runningJobMatchesRepo(stale, "owner/b", false) || runningJobMatchesRepo(stale, "owner/a", false) {
+		t.Fatal("before the repair verified the column, a stale projection decided membership instead of the payload")
 	}
-	if queuedJobMatchesRepo(db.Job{ID: "broken", Payload: `{`}, "owner/repo-0") {
-		t.Fatal("an unreadable payload without the column matched a repo")
+	if unprojected := (db.Job{ID: "built", Payload: `{"repo":"owner/b"}`}); !runningJobMatchesRepo(unprojected, "owner/b", true) {
+		t.Fatal("a job without the column did not match its payload's repo")
 	}
 }
 
