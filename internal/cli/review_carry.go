@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"strings"
 
 	"github.com/gitmoot/gitmoot/internal/db"
@@ -45,25 +46,22 @@ func postMergeAttachSource(ctx context.Context, store *db.Store, opts reviewRequ
 
 // preMergeVerdictAtHead returns the pre-merge review of this purpose and part
 // at exactly head whose saved verdict answers a post-merge request, or a zero
-// job. It answers only when the head's reviews agree on a clean approval:
+// job. The job is the one a subscription to the pre-merge verdict resolves
+// (db.CanonicalReviewVerdictJob), so the response and the requester's wake
+// name the same verdict. It answers only when:
 //   - no post-merge review of the question exists, in any state;
 //   - no pre-merge review is queued, running or blocked, since it may replace
 //     the verdict;
-//   - every settled verdict is an executed approval from an executing seat
-//     with no P0 or P1 severity. A blocking verdict owes the post-merge
-//     fix-or-revert action, which only a post-merge review raises, and
-//     agreement means the requester's wake, which resolves the newest
-//     verdict by its own order, reports the same decision as this answer.
-//
-// Runs that ended without a verdict (failed) are skipped. The newest settled
-// verdict is the one named.
+//   - that verdict is an executed approval from an executing seat that a
+//     post-merge review would not turn into a fix-or-revert action: no
+//     P0/P1 severity and no open P0/P1 finding, by the post-merge
+//     classifier itself.
 func preMergeVerdictAtHead(ctx context.Context, store *db.Store, repo string, pr int, head, purpose, part string) (db.Job, error) {
 	jobs, err := store.ListReviewJobsForPullRequest(ctx, repo, pr)
 	if err != nil {
 		return db.Job{}, err
 	}
 	want := db.ReviewRequestPurpose(purpose, false, part)
-	var source db.Job
 	for _, job := range jobs {
 		payload, err := workflow.DecodeJobPayload(job)
 		if err != nil || !strings.EqualFold(strings.TrimSpace(payload.HeadSHA), head) ||
@@ -77,17 +75,28 @@ func preMergeVerdictAtHead(ctx context.Context, store *db.Store, repo string, pr
 		case string(workflow.JobQueued), string(workflow.JobRunning), string(workflow.JobBlocked):
 			return db.Job{}, nil
 		}
-		if reviewVerdictDecision(job, payload) == "" {
-			continue
-		}
-		if !cleanExecutedApproval(job, payload) {
-			return db.Job{}, nil
-		}
-		if source.ID == "" {
-			source = job
-		}
 	}
-	return source, nil
+	jobID, err := canonicalPreMergeVerdictJob(ctx, store, repo, pr, head, purpose, part)
+	if err != nil || jobID == "" {
+		return db.Job{}, err
+	}
+	job, err := store.GetJob(ctx, jobID)
+	if err != nil {
+		return db.Job{}, err
+	}
+	payload, err := workflow.DecodeJobPayload(job)
+	if err != nil || payload.PostMergeReview || !cleanExecutedApproval(job, payload) {
+		return db.Job{}, nil
+	}
+	return job, nil
+}
+
+func canonicalPreMergeVerdictJob(ctx context.Context, store *db.Store, repo string, pr int, head, purpose, part string) (string, error) {
+	key, err := db.ReviewRequestSubjectKey(repo, pr, head, db.ReviewRequestPurpose(purpose, false, part))
+	if err != nil {
+		return "", err
+	}
+	return store.CanonicalReviewVerdictJob(ctx, key)
 }
 
 func cleanExecutedApproval(job db.Job, payload workflow.JobPayload) bool {
@@ -101,7 +110,7 @@ func cleanExecutedApproval(job db.Job, payload workflow.JobPayload) bool {
 	case "P0", "P1":
 		return false
 	}
-	return true
+	return !workflow.PostMergeFindingsNeedUrgentAction(payload.Result.Findings)
 }
 
 // finishPostMergeAttach answers a post-merge request with source's saved
@@ -128,6 +137,15 @@ func finishPostMergeAttach(ctx context.Context, store *db.Store, output reviewRe
 	factID, holds, err := subscribeRoleToReviewVerdict(ctx, store, opts.role, output.Repo, output.PullRequest, output.HeadSHA, db.ReviewRequestPurpose(opts.purpose, false, opts.part), opts.ttl)
 	if err != nil {
 		return reviewRequestOutput{}, err
+	}
+	// The wake resolved whatever verdict answered the key at subscribe time;
+	// one that landed since the selection would make the two disagree.
+	current, err := canonicalPreMergeVerdictJob(ctx, store, output.Repo, output.PullRequest, output.HeadSHA, opts.purpose, opts.part)
+	if err != nil {
+		return reviewRequestOutput{}, err
+	}
+	if current != source.ID {
+		return reviewRequestOutput{}, fmt.Errorf("the pre-merge verdict at %s changed from review %s to %s while this request attached; re-run the request", output.HeadSHA, source.ID, firstNonEmpty(current, "none"))
 	}
 	output.Holds = append(output.Holds, holds...)
 	output.SubscriptionHolds = holds

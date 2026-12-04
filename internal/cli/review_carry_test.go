@@ -119,8 +119,8 @@ func TestReviewRequestPostMergeWithExplicitChoicesDoesNotAttach(t *testing.T) {
 	}
 }
 
-// The head's pre-merge reviews must agree on a clean executed approval before
-// a post-merge request attaches; the newest settled one is named.
+// A post-merge request attaches only to the verdict its wake resolves, and
+// only when that verdict is a clean executed approval.
 func TestPreMergeVerdictAtHeadAttachesOnlyToAgreedCleanApprovals(t *testing.T) {
 	approved := func() *workflow.AgentResult {
 		return &workflow.AgentResult{Decision: "approved", Summary: "ok", TestsRun: []string{"go test ./..."}, Evidence: "executed"}
@@ -138,6 +138,12 @@ func TestPreMergeVerdictAtHeadAttachesOnlyToAgreedCleanApprovals(t *testing.T) {
 	urgent.Severity = "P1"
 	static := approved()
 	static.Evidence, static.TestsRun = "static_only", nil
+	// #2873 round 4: a P3 approval still holding an open P1 finding owes the
+	// post-merge fix-or-revert action.
+	openP1 := approved()
+	openP1.Severity, openP1.Findings = "P3", []json.RawMessage{json.RawMessage(`{"severity":"P1","title":"nil map write"}`)}
+	skipped := approved()
+	skipped.Decision = "skipped"
 	for _, tc := range []struct {
 		name  string
 		newer seedJob
@@ -151,6 +157,8 @@ func TestPreMergeVerdictAtHeadAttachesOnlyToAgreedCleanApprovals(t *testing.T) {
 		{"no-execution seat", seedJob{id: "b", state: workflow.JobSucceeded, noExecution: true, result: approved()}, ""},
 		{"review still running", seedJob{id: "b", state: workflow.JobRunning}, ""},
 		{"post-merge review exists", seedJob{id: "b", state: workflow.JobSucceeded, postMerge: true, result: blocking}, ""},
+		{"approval with an open P1 finding", seedJob{id: "b", state: workflow.JobSucceeded, result: openP1}, ""},
+		{"newest verdict is a skip", seedJob{id: "b", state: workflow.JobSucceeded, result: skipped}, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, store, head := reviewRouterHome(t)

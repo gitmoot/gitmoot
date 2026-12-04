@@ -174,6 +174,14 @@ func classifyPostMergeFindings(jobID string, findings []json.RawMessage) (urgent
 	return urgent, followups
 }
 
+// PostMergeFindingsNeedUrgentAction reports whether a post-merge review with
+// these findings would message the fix-or-revert action: an open P0 or P1, by
+// the same classifier handlePostMergeReview uses (#2854).
+func PostMergeFindingsNeedUrgentAction(findings []json.RawMessage) bool {
+	urgent, _ := classifyPostMergeFindings("", findings)
+	return len(urgent) > 0
+}
+
 // followUpIssueUID is the dedupe uid of the issue filed for ONE finding: the
 // finding's index under the filing job's prefix.
 func followUpIssueUID(prefix string, index int) string {
