@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"slices"
 	"sort"
 	"strings"
@@ -158,6 +159,25 @@ func drainReplyWakeOutboxWithHealth(ctx context.Context, store wakeOutboxStore, 
 	// orgLoader is the registry reader of the last delivery this pass resolved,
 	// so the sender notice needs no resolve of its own.
 	var orgLoader func() (config.OrgConfig, error)
+	// skipped holds, for this pass only, each recipient whose probe returned
+	// an undeliverable result marked skipRestOfPass: its configuration or its
+	// seat's runtime kind, not a momentary state. Every probe loads the org
+	// config and lists Herdr panes, and a recipient owns one group per awaited
+	// fact or directive, so re-probing per group let ~135 groups for seats that
+	// collect mail by turn hook, or are not registered or seated, cost a minute
+	// or more per pass, and every live seat's wake waited behind them (#2812).
+	// The recipient's later groups reuse that result but record nothing:
+	// their rows wait in recheck, and after the group loop ONE fresh probe per
+	// recipient decides whether their deferral reason is recorded. A result
+	// that went stale mid-pass therefore costs at most one pass of delay and
+	// never writes a stale reason or sender notice. Transient results and
+	// deliverable recipients are probed per group as before.
+	skipped := make(map[string]messageRecipientStatus)
+	recheck := make(map[string][]int64)
+	// recheckReady keeps, per skipped recipient, the readiness callback of the
+	// batch that observed it, so its confirmation uses the same delivery
+	// snapshot rather than whichever batch resolved last.
+	recheckReady := make(map[string]func(context.Context, string) (messageRecipientStatus, error))
 
 	agedAttempted := len(obligations.AgedAttempted)
 	if agedAttempted > 0 {
@@ -271,10 +291,20 @@ func drainReplyWakeOutboxWithHealth(ctx context.Context, store wakeOutboxStore, 
 			}
 			orgLoader = delivery.loadOrg
 			status := messageRecipientStatus{state: org.StateWorking}
+			cached := false
+			recipient := wakeRecipient(event)
 			if delivery.ready != nil {
-				status, err = delivery.ready(ctx, wakeRecipient(event))
-				if err != nil {
-					return replyWakeOutboxHealth{}, err
+				if previous, ok := skipped[recipient]; ok {
+					status, cached = previous, true
+				} else {
+					status, err = delivery.ready(ctx, recipient)
+					if err != nil {
+						return replyWakeOutboxHealth{}, err
+					}
+					if status.reason != "" && status.skipRestOfPass {
+						skipped[recipient] = status
+						recheckReady[recipient] = delivery.ready
+					}
 				}
 			}
 			recipientHold := hold
@@ -305,6 +335,11 @@ func drainReplyWakeOutboxWithHealth(ctx context.Context, store wakeOutboxStore, 
 				if index != survivor {
 					ids = append(ids, entry.ID)
 				}
+			}
+			if status.reason != "" && cached {
+				recheck[recipient] = append(recheck[recipient], ids...)
+				start = end
+				continue
 			}
 			if status.reason != "" {
 				if recorder, ok := store.(interface {
@@ -344,6 +379,38 @@ func drainReplyWakeOutboxWithHealth(ctx context.Context, store wakeOutboxStore, 
 			start = end
 		}
 	}
+	if len(recheck) > 0 {
+		recipients := slices.Sorted(maps.Keys(recheck))
+		recorder, canRecord := store.(interface {
+			DeferMessageNotifications(context.Context, []int64, string) error
+		})
+		for _, recipient := range recipients {
+			status, err := recheckReady[recipient](ctx, recipient)
+			if err != nil {
+				return replyWakeOutboxHealth{}, err
+			}
+			// The fresh result also seeds the closing health pass.
+			skipped[recipient] = status
+			if status.reason == "" {
+				// Deliverable again: the next pass delivers these rows. An
+				// empty recorded reason suppresses a notice that would
+				// otherwise fall back to a row's historical reason.
+				for _, id := range recheck[recipient] {
+					deferredReasons[id] = ""
+				}
+				continue
+			}
+			if !canRecord {
+				continue
+			}
+			if err := recorder.DeferMessageNotifications(ctx, recheck[recipient], status.reason); err != nil {
+				return replyWakeOutboxHealth{}, err
+			}
+			for _, id := range recheck[recipient] {
+				deferredReasons[id] = status.reason
+			}
+		}
+	}
 	// The #1200/#1201 contract is untouched by the reuse: an unreadable outbox
 	// already returned its error above, so only a SUCCESSFUL read can reach
 	// here, and an empty one returned early. Reuse therefore never turns "could
@@ -357,7 +424,7 @@ func drainReplyWakeOutboxWithHealth(ctx context.Context, store wakeOutboxStore, 
 	}
 	// After delivery, so a row this pass delivered is never reported waiting.
 	noticeDeferredMessages(ctx, store, current.Pending, deferredReasons, now, orgLoader, resolve)
-	return classifyWakeOutboxObligations(ctx, store, current, attemptedBefore, now, hold, resolve)
+	return classifyWakeOutboxObligations(ctx, store, current, attemptedBefore, now, hold, resolve, skipped)
 }
 
 func wakeOutboxObligationHealth(
@@ -372,13 +439,16 @@ func wakeOutboxObligationHealth(
 	if err != nil {
 		return replyWakeOutboxHealth{}, fmt.Errorf("read wake outbox obligations: %w", err)
 	}
-	return classifyWakeOutboxObligations(ctx, store, obligations, attemptedBefore, now, hold, resolve)
+	return classifyWakeOutboxObligations(ctx, store, obligations, attemptedBefore, now, hold, resolve, nil)
 }
 
 // classifyWakeOutboxObligations grades an ALREADY-READ obligation projection.
 // Splitting it out lets the drain reuse its own opening read when it claimed
 // nothing; the read itself stays in wakeOutboxObligationHealth for callers that
-// need a fresh projection.
+// need a fresh projection. known seeds the per-recipient probe results with
+// the undeliverable statuses the calling drain pass last observed for seats
+// it skipped, so the health pass does not probe those seats again; it is the
+// drain's own map, which the classifier may extend.
 func classifyWakeOutboxObligations(
 	ctx context.Context,
 	store wakeOutboxStore,
@@ -387,6 +457,7 @@ func classifyWakeOutboxObligations(
 	now time.Time,
 	hold time.Duration,
 	resolve replyWakeDeliveryResolver,
+	known map[string]messageRecipientStatus,
 ) (replyWakeOutboxHealth, error) {
 	health := replyWakeOutboxHealth{agedAttempted: len(obligations.AgedAttempted), blocked: len(obligations.Blocked), unknown: obligations.Unknown}
 	if len(obligations.Pending) == 0 {
@@ -415,7 +486,10 @@ func classifyWakeOutboxObligations(
 	routes := make([]db.EventRuleRoute, 0, len(obligations.Pending))
 	seenRoutes := make(map[string]struct{})
 	groupCreated := make(map[string]time.Time)
-	recipientStates := make(map[string]messageRecipientStatus)
+	recipientStates := known
+	if recipientStates == nil {
+		recipientStates = make(map[string]messageRecipientStatus)
+	}
 	for _, obligation := range obligations.Pending {
 		route, event, err := classifyPendingWakeRoute(delivery.rules, obligation, attemptedBefore)
 		if err != nil {
