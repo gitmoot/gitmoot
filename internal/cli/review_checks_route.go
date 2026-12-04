@@ -142,14 +142,16 @@ func uploadPolicyChangedError(repo string) error {
 
 // mergedTreeReviewNotice tells a reviewer of a merged-tree upload (#2861) what
 // its workspace is, so a HEAD that is not the dispatched head and parentless
-// commits read as the design rather than as a broken checkout. It also
-// replaces any diff command elsewhere in the brief, whose commits are not in
-// the workspace, with the pull request's own comparison.
-const mergedTreeReviewNotice = "MERGED-TREE WORKSPACE (#2861): the workspace is not a clone; every commit in it is parentless, with the repository's excluded paths removed, and its message names the original SHA. " +
-	"HEAD is this pull request's exact head merged into the current tip of its target branch (for an already merged pull request: its head), and its upstream (@{upstream}) is that tip (or its merge base): `git diff @{upstream} HEAD` is what merging it changes now. " +
-	"Branches gitmoot-pr-base and gitmoot-pr-head hold the pull request's own change: the paths it changed, at its merge base and at its head, every other path as on the target tip. `git diff gitmoot-pr-base gitmoot-pr-head` is the comparison any file scope and named findings in these instructions were selected from. " +
-	"Where these instructions name other commits for a diff (for example `git diff <merge-base> <head> -- <file>`), those commits are not in the workspace: run `git diff gitmoot-pr-base gitmoot-pr-head -- <file>` instead, keeping the same file scope and named findings, and check the same files in `git diff @{upstream} HEAD`. " +
-	"A scoped change absent from the merge comparison was already made on the target branch; say so rather than reporting it missing. " +
+// commits read as the design rather than as a broken checkout. The workspace
+// cannot reproduce a follow-up's scoped comparison (its commits are not
+// uploaded, and rebuilding it over the scrubbed target misstates the change,
+// #2865 round 3), so the notice replaces any file scope with the whole
+// delivered comparison and asks for an explicit account of each named finding.
+const mergedTreeReviewNotice = "MERGED-TREE WORKSPACE (#2861): the workspace is not a clone; both commits in it are parentless, with the repository's excluded paths removed, and their messages name the original SHAs. " +
+	"HEAD is this pull request's exact head merged into the current tip of its target branch (for an already merged pull request: its head), and its upstream (@{upstream}) is that tip (or its merge base). " +
+	"Review the whole of `git diff @{upstream} HEAD`: it is what merging the pull request changes now. " +
+	"This overrides any file scope, baseline or diff command elsewhere in these instructions (for example `git diff <merge-base> <head> -- <file>`): those commits are not in the workspace, so read `git diff @{upstream} HEAD` in full instead. " +
+	"For every prior finding these instructions name, state whether it is still present, fixed, or no longer applicable because its code is absent from that comparison (for example the target branch already made the change); never carry one forward unchecked. " +
 	"HEAD's own SHA differs from the dispatched head by design: never report that, the missing history, or the excluded paths as findings, and report the dispatched head in your verdict."
 
 // routeReviewChecks applies the repository's checks routing to a review job

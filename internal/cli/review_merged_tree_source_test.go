@@ -23,10 +23,11 @@ func mergedTreeCacheTestGit(t *testing.T, dir string, env []string, args ...stri
 	return strings.TrimSpace(string(out))
 }
 
-// #2861 round 2: a target branch renamed to a name below its old one keeps
-// working. With raw branch paths, refs/gitmoot/base/release blocked creating
-// refs/gitmoot/base/release/v2 and every later review of the new branch failed.
-func TestMergedTreeBaseAnchorSurvivesABranchRenamedBelowItself(t *testing.T) {
+// #2861 rounds 2 and 3: a target branch renamed to a name below its old one,
+// or a long valid branch name, keeps working. Raw branch paths let
+// refs/gitmoot/base/release block refs/gitmoot/base/release/v2, and a
+// hex-encoded name doubled a 128-byte branch past the file name limit.
+func TestMergedTreeBaseAnchorSurvivesRenamesAndLongNames(t *testing.T) {
 	ctx := context.Background()
 	cache := filepath.Join(t.TempDir(), "cache.git")
 	if err := ensureMergedTreeCache(ctx, cache); err != nil {
@@ -34,13 +35,44 @@ func TestMergedTreeBaseAnchorSurvivesABranchRenamedBelowItself(t *testing.T) {
 	}
 	tree := mergedTreeCacheTestGit(t, cache, nil, "mktree")
 	commit := mergedTreeCacheTestGit(t, cache, nil, "commit-tree", tree, "-m", "c")
-	for _, branch := range []string{"release", "release/v2", "release-v2"} {
-		if _, err := mergedTreeCacheGit(ctx, cache, "update-ref", mergedTreeBaseAnchor(branch), commit); err != nil {
+	long := strings.Repeat("feature-", 16) + "x/" + strings.Repeat("y", 120)
+	for _, branch := range []string{"release", "release/v2", "release-v2", long} {
+		if err := keepMergedTreeAnchor(ctx, cache, mergedTreeBaseAnchor(branch), commit); err != nil {
 			t.Fatalf("anchor for %q: %v", branch, err)
 		}
 	}
 	if a, b := mergedTreeBaseAnchor("release/v2"), mergedTreeBaseAnchor("release-v2"); a == b {
 		t.Fatalf("distinct branches share anchor %s", a)
+	}
+}
+
+// #2861 round 3: a pull request whose head is old by commit date but was
+// reviewed now keeps its negotiation ref: the anchor records when the cache
+// last used it, and its history stays advertised through the stamp's parent.
+func TestMergedTreeAnchorAgesByLastUse(t *testing.T) {
+	ctx := context.Background()
+	cache := filepath.Join(t.TempDir(), "cache.git")
+	if err := ensureMergedTreeCache(ctx, cache); err != nil {
+		t.Fatal(err)
+	}
+	tree := mergedTreeCacheTestGit(t, cache, nil, "mktree")
+	old := fmt.Sprintf("GIT_COMMITTER_DATE=%d +0000", time.Now().Add(-2*mergedTreeAnchorMaxAge).Unix())
+	head := mergedTreeCacheTestGit(t, cache, []string{old}, "commit-tree", tree, "-m", "old head")
+	used := mergedTreePullAnchorPrefix + "1"
+	if err := keepMergedTreeAnchor(ctx, cache, used, head); err != nil {
+		t.Fatal(err)
+	}
+	unused := mergedTreePullAnchorPrefix + "2"
+	mergedTreeCacheTestGit(t, cache, nil, "update-ref", unused, head)
+	if err := pruneMergedTreeNegotiationRefs(ctx, cache, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	refs := mergedTreeCacheTestGit(t, cache, nil, "for-each-ref", "--format=%(refname)")
+	if !strings.Contains(refs+"\n", used+"\n") || strings.Contains(refs+"\n", unused+"\n") {
+		t.Fatalf("refs after prune:\n%s\nwant the just-used anchor kept and the unused old one removed", refs)
+	}
+	if parent := mergedTreeCacheTestGit(t, cache, nil, "rev-parse", used+"^1"); parent != head {
+		t.Fatalf("anchor parent = %s, want the reviewed head %s", parent, head)
 	}
 }
 

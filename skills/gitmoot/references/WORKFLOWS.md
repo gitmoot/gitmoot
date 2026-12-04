@@ -58,11 +58,16 @@ non-zero or times out, the review is refused and nothing is uploaded. The
 sandbox receives two commits with no parents: `HEAD` is the merge, and
 `@{upstream}` is the target-branch tip, so `git diff @{upstream} HEAD` is the
 pull request's change. The reviewer's brief explains that `HEAD` is not the
-reviewed head SHA. Exclude entries are literal paths from the repository root,
-whitespace included; a trailing `/` names a directory, and an empty entry is
-an error. The upload mode is fixed when the review is routed: if the
-configuration later drops `checks_upload`, the queued review is refused rather
-than fetched from GitHub.
+reviewed head SHA. A follow-up review that would normally be scoped to the
+files changed since the last round reviews the whole `git diff @{upstream}
+HEAD` instead, and accounts for each prior finding, because the commits a
+scoped diff names are not uploaded. Exclude entries are literal paths from
+the repository root, whitespace included; a trailing `/` names a directory,
+and an empty entry is an error; the gate path is used exactly as written. The
+upload policy (`checks_upload`, `checks_upload_exclude`,
+`checks_upload_gate_command`) is fixed when the review is routed: if the
+configuration later changes or drops any of them, the queued review is
+refused rather than built under another policy or fetched from GitHub.
 
 ## A seat's pull request, from push to merge
 

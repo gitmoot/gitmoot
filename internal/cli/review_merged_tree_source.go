@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -133,8 +134,8 @@ func (w jobWorker) prepareMergedTreeReviewSource(ctx context.Context, job db.Job
 		return nil, nil, fmt.Errorf("merged-tree upload: resolve %s: %w", baseRef, err)
 	}
 	for ref, commit := range map[string]string{anchor: base, pullAnchor: head} {
-		if _, err := mergedTreeCacheGit(ctx, cache, "update-ref", ref, commit); err != nil {
-			return nil, nil, fmt.Errorf("merged-tree upload: keep %s: %w", ref, err)
+		if err := keepMergedTreeAnchor(ctx, cache, ref, commit); err != nil {
+			return nil, nil, err
 		}
 	}
 	exportRoot, err := os.MkdirTemp(sources, "export-")
@@ -176,23 +177,44 @@ const (
 	mergedTreeBaseAnchorPrefix = "refs/gitmoot/base/"
 	mergedTreePullAnchorPrefix = "refs/gitmoot/pulls/"
 	// mergedTreeAnchorKeep and mergedTreeAnchorMaxAge bound each prefix: the
-	// newest refs by commit date are kept, and none older than the age.
+	// most recently used refs are kept, and none unused for longer than the
+	// age.
 	mergedTreeAnchorKeep   = 64
 	mergedTreeAnchorMaxAge = 30 * 24 * time.Hour
 )
 
-// mergedTreeBaseAnchor names a target branch's negotiation ref. The branch
-// name is hex-encoded into one ref component, so no two branch names collide
-// and a branch renamed to a name below its old one (release to release/v2)
-// never finds the old ref in the way of the new.
+// mergedTreeBaseAnchor names a target branch's negotiation ref by the SHA-256
+// of the branch name: one fixed-width ref component, so no two branch names
+// collide, a branch renamed below its old name (release to release/v2) never
+// finds the old ref in the way, and a long valid branch name cannot exceed
+// the file system's name limit.
 func mergedTreeBaseAnchor(branch string) string {
-	return mergedTreeBaseAnchorPrefix + hex.EncodeToString([]byte(branch))
+	sum := sha256.Sum256([]byte(branch))
+	return mergedTreeBaseAnchorPrefix + hex.EncodeToString(sum[:])
+}
+
+// keepMergedTreeAnchor points ref at a cache-owned commit made now, whose one
+// parent is commit. Its commit date records when the cache last used the ref,
+// which is what pruneMergedTreeNegotiationRefs ages by: an old-dated pull
+// request head reviewed today keeps its ref. Negotiation walks through the
+// stamp to commit, so the next fetch still advertises commit's history.
+func keepMergedTreeAnchor(ctx context.Context, cache, ref, commit string) error {
+	stamp, err := mergedTreeCacheGit(ctx, cache, "-c", "user.name=gitmoot", "-c", "user.email=gitmoot@localhost",
+		"commit-tree", commit+"^{tree}", "-p", commit, "-m", "gitmoot negotiation anchor")
+	if err != nil {
+		return fmt.Errorf("merged-tree upload: stamp %s: %w", ref, err)
+	}
+	if _, err := mergedTreeCacheGit(ctx, cache, "update-ref", ref, stamp); err != nil {
+		return fmt.Errorf("merged-tree upload: keep %s: %w", ref, err)
+	}
+	return nil
 }
 
 // pruneMergedTreeNegotiationRefs deletes, under each negotiation prefix, the
-// refs beyond the newest mergedTreeAnchorKeep by commit date and every ref
-// whose commit is older than mergedTreeAnchorMaxAge. A pruned ref costs only
-// negotiation: the next fetch that wants its history transfers it again.
+// refs beyond the mergedTreeAnchorKeep most recently used and every ref
+// unused for longer than mergedTreeAnchorMaxAge, last use being the commit
+// date keepMergedTreeAnchor stamps. A pruned ref costs only negotiation: the
+// next fetch that wants its history transfers it again.
 func pruneMergedTreeNegotiationRefs(ctx context.Context, cache string, now time.Time) error {
 	for _, prefix := range []string{mergedTreeBaseAnchorPrefix, mergedTreePullAnchorPrefix} {
 		listed, err := mergedTreeCacheGit(ctx, cache, "for-each-ref", "--sort=-committerdate", "--format=%(committerdate:unix) %(refname)", prefix)

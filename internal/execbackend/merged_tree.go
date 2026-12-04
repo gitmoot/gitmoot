@@ -14,28 +14,26 @@ import (
 	"time"
 )
 
-// MergedTreeSource is a review upload of parentless commits built on the host
-// (#2861), every tree without the excluded paths. History is a bare
-// repository holding only those commits' objects, so no commit history, no
-// other ref and no excluded blob reaches the instance.
+// MergedTreeSource is a review upload of exactly two parentless commits built
+// on the host (#2861), both trees without the excluded paths. History is a
+// bare repository holding only those two commits' objects, so no commit
+// history, no other ref and no excluded blob reaches the instance.
 //
 // Head holds the pull request merged into the current tip of its target
 // branch and Base holds that tip, so `git diff Base Head` is what merging it
-// now changes. ChangeBase and ChangeHead hold the pull request's merge base
-// and its own head, so `git diff ChangeBase ChangeHead` is the comparison a
-// review's file scope and named findings were selected from; a change the
-// target already made independently is absent from the first and present in
-// the second. For an already merged pull request merging again would show
-// nothing, so Head and ChangeHead hold its own head tree and Base and
-// ChangeBase its merge base.
+// now changes. For an already merged pull request merging again would show
+// nothing, so Head holds its own head tree and Base its merge base.
+//
+// The pull request's own comparison (merge base to head) is deliberately not
+// uploaded: its trees would carry content the target branch has since
+// scrubbed, and rebuilding it over the scrubbed tip misstates the change
+// (#2865 round 3). A review of this source reads the merge comparison whole.
 type MergedTreeSource struct {
-	History    string
-	Head       string
-	Base       string
-	ChangeHead string
-	ChangeBase string
-	// PullHead and MainSHA are the real commits the upload was built from,
-	// kept for the review record and prompt; neither exists in the instance.
+	History string
+	Head    string
+	Base    string
+	// PullHead and MainSHA are the real commits the two were built from, kept
+	// for the review record and prompt; neither exists inside the instance.
 	PullHead string
 	MainSHA  string
 }
@@ -51,10 +49,9 @@ type MergedTreeRequest struct {
 	// NormalizeUploadExclude.
 	Exclude []string
 	// GateCommand, when set, is an absolute path run before anything is
-	// exported, once per exported commit (merged, base, then the pull
-	// request's own head and base when they differ), with GIT_DIR=Cache and
-	// that commit as $1. Only exit 0 for every one lets the upload proceed:
-	// the export carries all of their trees.
+	// exported, once per exported commit (merged, then base), with
+	// GIT_DIR=Cache and that commit as $1. Only exit 0 for both lets the
+	// upload proceed: the export carries both trees.
 	GateCommand string
 	GateTimeout time.Duration
 	// PostMerge marks a review of a pull request that is already merged. It is
@@ -165,27 +162,6 @@ func BuildMergedTree(ctx context.Context, req MergedTreeRequest) (MergedTreeSour
 		return MergedTreeSource{}, err
 	}
 	exported := []string{source.Head, source.Base}
-	if alreadyMerged {
-		// The subject already is the pull request's own comparison.
-		source.ChangeBase, source.ChangeHead = source.Base, source.Head
-	} else {
-		mergeBase, err := mergedTreeGit(ctx, req.Cache, nil, nil, "merge-base", req.BaseSHA, req.HeadSHA)
-		if err != nil {
-			return MergedTreeSource{}, fmt.Errorf("merged-tree upload: merge base of %s and %s: %w", req.HeadSHA, req.BaseSHA, err)
-		}
-		changeBase := firstLine(mergeBase)
-		baseTree, headTree, err := pullChangeTrees(ctx, req.Cache, indexDir, compareBase, changeBase, req.HeadSHA)
-		if err != nil {
-			return MergedTreeSource{}, err
-		}
-		if source.ChangeBase, err = commit("change-base", baseTree, "gitmoot review pull request base: "+changeBase+" (changed paths only, on "+compareBase+")"); err != nil {
-			return MergedTreeSource{}, err
-		}
-		if source.ChangeHead, err = commit("change-head", headTree, "gitmoot review pull request head: "+req.HeadSHA+" (changed paths only, on "+compareBase+")"); err != nil {
-			return MergedTreeSource{}, err
-		}
-		exported = append(exported, source.ChangeHead, source.ChangeBase)
-	}
 	for _, commit := range exported {
 		if err := runUploadGate(ctx, req.GateCommand, req.GateTimeout, req.Cache, commit); err != nil {
 			return MergedTreeSource{}, err
@@ -195,60 +171,14 @@ func BuildMergedTree(ctx context.Context, req MergedTreeRequest) (MergedTreeSour
 	if _, err := mergedTreeGit(ctx, req.ExportRoot, nil, nil, "init", "--quiet", "--bare", "--template=", history); err != nil {
 		return MergedTreeSource{}, fmt.Errorf("merged-tree upload: export repository: %w", err)
 	}
-	// Every exported commit is parentless, so a plain fetch of their ids
-	// carries exactly their trees and blobs and writes no shallow boundary.
+	// Both commits are parentless, so a plain fetch of their ids carries
+	// exactly their trees and blobs and writes no shallow boundary.
 	if _, err := mergedTreeGit(ctx, history, nil, nil, append([]string{"-c", "gc.auto=0", "fetch", "--quiet", "--no-tags", "--no-write-fetch-head",
 		"--upload-pack=git -c uploadpack.allowAnySHA1InWant=true upload-pack", req.Cache}, exported...)...); err != nil {
 		return MergedTreeSource{}, fmt.Errorf("merged-tree upload: export: %w", err)
 	}
 	source.History = history
 	return source, nil
-}
-
-// pullChangeTrees returns two trees showing the pull request's own change,
-// mergeBase to head, without carrying either commit's whole tree: both are
-// tip's tree with exactly the paths the pull request changed set to their
-// merge-base version (baseTree) or head version (headTree), a path absent on
-// that side removed. Every other path is tip's, so content the target branch
-// has since scrubbed and the pull request never touched is not exported.
-func pullChangeTrees(ctx context.Context, repo, indexDir, tip, mergeBase, head string) (string, string, error) {
-	raw, err := mergedTreeGit(ctx, repo, nil, nil, "diff-tree", "-r", "-z", "--no-renames", mergeBase, head)
-	if err != nil {
-		return "", "", fmt.Errorf("merged-tree upload: pull request change: %w", err)
-	}
-	// -z raw records are ":<old mode> <new mode> <old id> <new id> <status>"
-	// then the path, each NUL-terminated; mode 0 and the zero id mark a side
-	// where the path is absent, which --index-info reads as a removal.
-	var baseInfo, headInfo bytes.Buffer
-	fields := strings.Split(raw, "\x00")
-	for i := 0; i+1 < len(fields); i += 2 {
-		meta := strings.Fields(strings.TrimPrefix(fields[i], ":"))
-		if len(meta) != 5 {
-			return "", "", fmt.Errorf("merged-tree upload: unexpected diff-tree record %q", fields[i])
-		}
-		path := fields[i+1]
-		fmt.Fprintf(&baseInfo, "%s %s\t%s\x00", meta[0], meta[2], path)
-		fmt.Fprintf(&headInfo, "%s %s\t%s\x00", meta[1], meta[3], path)
-	}
-	trees := make([]string, 0, 2)
-	for _, side := range []struct {
-		name string
-		info *bytes.Buffer
-	}{{"overlay-base", &baseInfo}, {"overlay-head", &headInfo}} {
-		env := []string{"GIT_INDEX_FILE=" + filepath.Join(indexDir, side.name)}
-		if _, err := mergedTreeGit(ctx, repo, env, nil, "read-tree", tip+"^{tree}"); err != nil {
-			return "", "", fmt.Errorf("merged-tree upload: %s: %w", side.name, err)
-		}
-		if _, err := mergedTreeGit(ctx, repo, env, side.info, "update-index", "-z", "--index-info"); err != nil {
-			return "", "", fmt.Errorf("merged-tree upload: %s: %w", side.name, err)
-		}
-		tree, err := mergedTreeGit(ctx, repo, env, nil, "write-tree")
-		if err != nil {
-			return "", "", fmt.Errorf("merged-tree upload: %s: %w", side.name, err)
-		}
-		trees = append(trees, firstLine(tree))
-	}
-	return trees[0], trees[1], nil
 }
 
 // headContained reports whether the target tip already contains HeadSHA.

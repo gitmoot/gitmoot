@@ -72,7 +72,7 @@ func newMergedTreeFixture(t *testing.T) mergedTreeFixture {
 	return mergedTreeFixture{cache: cache, main: main, head: head, scrubbedOld: scrubbedOld}
 }
 
-func TestBuildMergedTreeUploadsOnlyParentlessFilteredCommits(t *testing.T) {
+func TestBuildMergedTreeUploadsOnlyTwoParentlessFilteredCommits(t *testing.T) {
 	f := newMergedTreeFixture(t)
 	exportRoot := t.TempDir()
 	source, err := BuildMergedTree(context.Background(), MergedTreeRequest{
@@ -96,7 +96,7 @@ func TestBuildMergedTreeUploadsOnlyParentlessFilteredCommits(t *testing.T) {
 		}
 	}
 	slices.Sort(commits)
-	want := []string{source.Base, source.Head, source.ChangeBase, source.ChangeHead}
+	want := []string{source.Base, source.Head}
 	slices.Sort(want)
 	if !slices.Equal(commits, want) {
 		t.Fatalf("export commits = %v, want exactly %v", commits, want)
@@ -115,64 +115,6 @@ func TestBuildMergedTreeUploadsOnlyParentlessFilteredCommits(t *testing.T) {
 	}
 	if line := mergedTreeTestGit(t, source.History, "show", source.Head+":data/deals.csv"); !strings.Contains(line, "unknown") {
 		t.Fatalf("merged tree deals.csv = %q, want main's scrubbed line", line)
-	}
-	if diff := mergedTreeTestGit(t, source.History, "diff", "--name-only", source.ChangeBase, source.ChangeHead); diff != "src/feature.py" {
-		t.Fatalf("diff of the pull request's own comparison = %q, want exactly its change", diff)
-	}
-	// The pull request never touched deals.csv, so its own comparison shows
-	// main's scrubbed version, never the one in the branch's history.
-	for _, commit := range []string{source.ChangeBase, source.ChangeHead} {
-		if line := mergedTreeTestGit(t, source.History, "show", commit+":data/deals.csv"); !strings.Contains(line, "unknown") {
-			t.Fatalf("pull request comparison %s deals.csv = %q, want main's scrubbed line", commit, line)
-		}
-	}
-}
-
-// #2861 round 2: a scoped review selects its files from the pull request's
-// own comparison. When the target branch independently made one of the pull
-// request's changes, the merge comparison no longer shows that file, but the
-// pull request's own comparison still does, with additions and deletions.
-func TestBuildMergedTreeKeepsThePullRequestsOwnComparison(t *testing.T) {
-	work := filepath.Join(t.TempDir(), "work")
-	mergedTreeTestGit(t, filepath.Dir(work), "init", "-q", "-b", "main", work)
-	writeTestFile(t, work, "a.txt", "a old\n")
-	writeTestFile(t, work, "b.txt", "b old\n")
-	writeTestFile(t, work, "gone.txt", "removed by the pull request\n")
-	mergedTreeTestGit(t, work, "add", "-A")
-	mergedTreeTestGit(t, work, "commit", "-qm", "base")
-	mergedTreeTestGit(t, work, "checkout", "-qb", "pr")
-	writeTestFile(t, work, "a.txt", "a new\n")
-	writeTestFile(t, work, "b.txt", "b new\n")
-	writeTestFile(t, work, "dir/added.txt", "added\n")
-	mergedTreeTestGit(t, work, "rm", "-q", "gone.txt")
-	mergedTreeTestGit(t, work, "add", "-A")
-	mergedTreeTestGit(t, work, "commit", "-qm", "pr")
-	head := mergedTreeTestGit(t, work, "rev-parse", "HEAD")
-	mergedTreeTestGit(t, work, "checkout", "-q", "main")
-	writeTestFile(t, work, "a.txt", "a new\n")
-	writeTestFile(t, work, "main.txt", "main only\n")
-	mergedTreeTestGit(t, work, "add", "-A")
-	mergedTreeTestGit(t, work, "commit", "-qm", "main picks up a.txt")
-	main := mergedTreeTestGit(t, work, "rev-parse", "HEAD")
-
-	source, err := BuildMergedTree(context.Background(), MergedTreeRequest{Cache: work, BaseSHA: main, HeadSHA: head, ExportRoot: t.TempDir()})
-	if err != nil {
-		t.Fatal(err)
-	}
-	names := func(from, to string) string {
-		return strings.Join(strings.Fields(mergedTreeTestGit(t, source.History, "diff", "--name-only", from, to)), " ")
-	}
-	if got := names(source.Base, source.Head); got != "b.txt dir/added.txt gone.txt" {
-		t.Fatalf("merge comparison = %q, want a.txt absent: the target already has it", got)
-	}
-	if got := names(source.ChangeBase, source.ChangeHead); got != "a.txt b.txt dir/added.txt gone.txt" {
-		t.Fatalf("pull request comparison = %q, want every path the pull request changed", got)
-	}
-	if got := mergedTreeTestGit(t, source.History, "show", source.ChangeBase+":a.txt"); got != "a old" {
-		t.Fatalf("pull request base a.txt = %q, want its merge-base version", got)
-	}
-	if got := mergedTreeTestGit(t, source.History, "show", source.ChangeHead+":main.txt"); got != "main only" {
-		t.Fatalf("pull request head main.txt = %q, want the target tip's untouched path", got)
 	}
 }
 
@@ -212,8 +154,8 @@ func TestBuildMergedTreeRunsTheGateBeforeExporting(t *testing.T) {
 		t.Fatal(err)
 	}
 	got, err := os.ReadFile(record)
-	if want := strings.Join([]string{f.cache + " " + source.Head, f.cache + " " + source.Base, f.cache + " " + source.ChangeHead, f.cache + " " + source.ChangeBase}, "\n"); err != nil || strings.TrimSpace(string(got)) != want {
-		t.Fatalf("gate saw %q (%v), want GIT_DIR=%s with $1 each exported commit: merged, base, then the pull request's head and base:\n%s", got, err, f.cache, want)
+	if want := f.cache + " " + source.Head + "\n" + f.cache + " " + source.Base; err != nil || strings.TrimSpace(string(got)) != want {
+		t.Fatalf("gate saw %q (%v), want GIT_DIR=%s with $1 the merged commit, then the base commit:\n%s", got, err, f.cache, want)
 	}
 
 	// The branch's own tip still has the old line; merged alone it fails the gate.
