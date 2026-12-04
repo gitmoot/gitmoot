@@ -3,6 +3,7 @@ package execbackend
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"os/exec"
@@ -17,13 +18,74 @@ import (
 	"github.com/gitmoot/gitmoot/internal/sandbox"
 )
 
+// deletedSelfGateEnv makes this test binary, started as a copy, delete its
+// own file and then run the named gate through runUploadGate, as a daemon
+// does after an update replaced its binary (#2879 review).
+const deletedSelfGateEnv = "GITMOOT_TEST_DELETED_SELF_GATE"
+
 // TestMain serves the no-network re-exec: runUploadGate starts the running
 // binary as sandbox.NoNetworkExecCommand, which in tests is this test binary.
 func TestMain(m *testing.M) {
 	if len(os.Args) > 1 && os.Args[1] == sandbox.NoNetworkExecCommand {
 		os.Exit(sandbox.RunNoNetworkExec(os.Args[2:], os.Stderr))
 	}
+	if gate := os.Getenv(deletedSelfGateEnv); gate != "" {
+		self, err := os.Executable()
+		if err == nil {
+			err = os.Remove(self)
+		}
+		if err == nil {
+			err = runUploadGate(context.Background(), gate, time.Minute, os.TempDir(), "commit")
+		}
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
 	os.Exit(m.Run())
+}
+
+// requireNoNetworkSandbox skips a test that runs a real gate where the gate
+// cannot run at all: the upload gate refuses to start without its
+// no-network sandbox, which is proven only on linux/amd64.
+func requireNoNetworkSandbox(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS != "linux" || runtime.GOARCH != "amd64" {
+		t.Skip("the upload gate runs only under the no-network sandbox, proven only on linux/amd64")
+	}
+}
+
+// #2879 review: an update renames the installed binary away and deletes it
+// while the daemon keeps running; the gate still runs, through the running
+// image rather than its former path.
+func TestUploadGateRunsAfterTheBinaryIsReplaced(t *testing.T) {
+	requireNoNetworkSandbox(t)
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	data, err := os.ReadFile(self)
+	if err != nil {
+		t.Fatal(err)
+	}
+	copied := filepath.Join(dir, "execbackend.test")
+	if err := os.WriteFile(copied, data, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gate := filepath.Join(dir, "gate.sh")
+	if err := os.WriteFile(gate, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(copied)
+	cmd.Env = append(os.Environ(), deletedSelfGateEnv+"="+gate)
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("gate after the binary was deleted: %v: %s", err, output)
+	}
+	if _, err := os.Stat(copied); !os.IsNotExist(err) {
+		t.Fatalf("the copy was not deleted before the gate ran: %v", err)
+	}
 }
 
 // #2866: the upload gate runs without network access. The gate below exits 0
@@ -33,9 +95,7 @@ func TestMain(m *testing.M) {
 // pidfd_getfd (which can copy a socket out of another process). Run directly,
 // the same gate is the positive control: it reaches the listener.
 func TestUploadGateRunsWithoutNetworkAccess(t *testing.T) {
-	if runtime.GOOS != "linux" || runtime.GOARCH != "amd64" {
-		t.Skip("the no-network sandbox is proven only on linux/amd64")
-	}
+	requireNoNetworkSandbox(t)
 	for _, tool := range []string{"/bin/bash", "python3"} {
 		if _, err := exec.LookPath(tool); err != nil {
 			t.Skipf("%s not available: %v", tool, err)

@@ -279,6 +279,9 @@ func filterUploadTree(ctx context.Context, repo, indexFile, tree string, exclude
 // its stderr pipe open through a surviving descendant.
 const mergedTreeGateWaitDelay = 5 * time.Second
 
+// runningExecutable re-executes the running image itself on Linux.
+const runningExecutable = "/proc/self/exe"
+
 // runUploadGate runs the repository's gate on one exported commit. A missing
 // command, a non-zero exit or a timeout refuses the upload. The gate runs in
 // its own process group with a minimal environment: nothing of the daemon's
@@ -295,16 +298,17 @@ func runUploadGate(ctx context.Context, command string, timeout time.Duration, g
 	if !filepath.IsAbs(command) {
 		return fmt.Errorf("merged-tree upload gate %q must be an absolute path", command)
 	}
-	self, err := os.Executable()
-	if err != nil {
-		return fmt.Errorf("merged-tree upload gate %s cannot run without network access (resolve gitmoot: %v); nothing was uploaded", command, err)
-	}
 	if timeout <= 0 {
 		timeout = time.Minute
 	}
 	gateCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	cmd := exec.CommandContext(gateCtx, self, sandbox.NoNetworkExecCommand, "--", command, commit)
+	// The running image, not its install path: an update renames the
+	// installed binary away and deletes it while the daemon keeps running
+	// (#2879 review), and the forked child's /proc/self/exe still names the
+	// image it was forked from. Where /proc does not exist the exec fails and
+	// the upload is refused.
+	cmd := exec.CommandContext(gateCtx, runningExecutable, sandbox.NoNetworkExecCommand, "--", command, commit)
 	cmd.Env = []string{"PATH=/usr/local/bin:/usr/bin:/bin", "LANG=C.UTF-8", "GIT_DIR=" + gitDir,
 		"GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null"}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -314,7 +318,7 @@ func runUploadGate(ctx context.Context, command string, timeout time.Duration, g
 	cmd.WaitDelay = mergedTreeGateWaitDelay
 	stderr := &boundedBuffer{limit: mergedTreeGateStderrLimit}
 	cmd.Stderr = stderr
-	err = cmd.Run()
+	err := cmd.Run()
 	if cmd.Process != nil {
 		// Nothing the gate started may outlive it.
 		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
