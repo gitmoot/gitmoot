@@ -505,6 +505,59 @@ func TestDefaultVerifyMetadataInnerTimeoutSubprocess(t *testing.T) {
 	}
 }
 
+// A failed metadata probe names what agy printed (#2833), with the CSRF token
+// redacted, instead of only "exit status 2".
+func TestDefaultVerifyMetadataReportsProbeStderr(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell fake agy script")
+	}
+	fakeAgy := filepath.Join(t.TempDir(), "fake-agy")
+	script := "#!/bin/sh\nprintf 'exec: /root/.local/bin/agy.123.old: not found\\n  token %s\\n' \"$ANTIGRAVITY_CSRF_TOKEN\" >&2\nexit 2\n"
+	if err := os.WriteFile(fakeAgy, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err := DefaultVerifyMetadata(context.Background(), fakeAgy, "127.0.0.1:41234", "secret-csrf", "conv-1")
+	if err == nil {
+		t.Fatal("DefaultVerifyMetadata succeeded, want the probe failure")
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "exit status 2") || !strings.Contains(msg, "agy.123.old: not found token [redacted]") {
+		t.Fatalf("error = %q, want the exit status and the probe's stderr on one line", msg)
+	}
+	if strings.Contains(msg, "secret-csrf") {
+		t.Fatalf("error = %q leaks the CSRF token", msg)
+	}
+}
+
+// A session whose agy binary was replaced on disk is told to restart instead
+// of getting a bare probe failure (#2833).
+func TestRegisterFromEnvNamesAReplacedAgyBinary(t *testing.T) {
+	envMap := map[string]string{
+		EnvLSAddress:      "127.0.0.1:43883",
+		EnvCSRFToken:      "tok",
+		EnvConversationID: "conv-1",
+	}
+	probeErr := errors.New("agentapi get-conversation-metadata: exit status 2")
+	for _, replaced := range []bool{false, true} {
+		_, err := RegisterFromEnv(context.Background(), RegisterOptions{
+			RegistryDir:  filepath.Join(t.TempDir(), "run", "agy"),
+			Getenv:       func(k string) string { return envMap[k] },
+			FindAncestor: func() (int, uint64, error) { return 4242, 999001, nil },
+			VerifyPort:   func(int, string) (string, error) { return "127.0.0.1:43883", nil },
+			VerifyMetadata: func(context.Context, string, string, string) (string, int, error) {
+				return "", 0, probeErr
+			},
+			ExeReplaced: func(pid int) bool { return replaced && pid == 4242 },
+		})
+		if !errors.Is(err, probeErr) {
+			t.Fatalf("replaced=%v: err = %v, want it to wrap the probe error", replaced, err)
+		}
+		if got := strings.Contains(err.Error(), "restart the session"); got != replaced {
+			t.Fatalf("replaced=%v: err = %q, restart advice present = %v", replaced, err, got)
+		}
+	}
+}
+
 func TestInteractiveAgyProcessClassification(t *testing.T) {
 	for _, tc := range []struct {
 		name string

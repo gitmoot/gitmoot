@@ -21,6 +21,11 @@ func ProcessStartTime(int) (uint64, error) {
 	return 0, errUnsupportedPlatform
 }
 
+// ProcessExeReplaced reports false on unsupported platforms.
+func ProcessExeReplaced(int) bool {
+	return false
+}
+
 // FindAncestorAgyPID returns an unsupported-platform error outside Linux.
 func FindAncestorAgyPID(int) (int, uint64, error) {
 	return 0, 0, errUnsupportedPlatform

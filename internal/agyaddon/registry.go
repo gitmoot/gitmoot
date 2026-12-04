@@ -392,6 +392,9 @@ type RegisterOptions struct {
 	VerifyMetadata MetadataVerifier
 	Now            func() time.Time
 	PruneDead      bool
+	// ExeReplaced reports whether the agy process's binary was replaced on
+	// disk; nil uses ProcessExeReplaced.
+	ExeReplaced func(pid int) bool
 }
 
 // RegisterFromEnv registers the current interactive top-level `agy` session
@@ -472,6 +475,13 @@ func RegisterFromEnv(ctx context.Context, opts RegisterOptions) (bool, error) {
 	}
 	mode, depth, err := verifyMeta(ctx, concreteAddr, csrfToken, convID)
 	if err != nil {
+		exeReplaced := opts.ExeReplaced
+		if exeReplaced == nil {
+			exeReplaced = ProcessExeReplaced
+		}
+		if exeReplaced(pid) {
+			return false, fmt.Errorf("agy session %d runs an agy binary that was replaced on disk (agy updated itself); restart the session to register: %w", pid, err)
+		}
 		return false, err
 	}
 	if mode != InteractiveMode {
@@ -742,6 +752,9 @@ func DefaultVerifyMetadata(ctx context.Context, agyBin, lsAddress, csrfToken, co
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
+		if detail := probeStderrDetail(stderr.String(), csrfToken); detail != "" {
+			return "", 0, fmt.Errorf("agentapi get-conversation-metadata: %w: %s", err, detail)
+		}
 		return "", 0, fmt.Errorf("agentapi get-conversation-metadata: %w", err)
 	}
 	var parsed struct {
@@ -763,6 +776,23 @@ func DefaultVerifyMetadata(ctx context.Context, agyBin, lsAddress, csrfToken, co
 	}
 	meta := parsed.Response.ConversationMetadata.Metadata
 	return meta.InteractionMode, meta.NestingDepth, nil
+}
+
+// maxProbeStderrDetail caps how much of the probe's stderr an error carries.
+const maxProbeStderrDetail = 300
+
+// probeStderrDetail is the probe's stderr as one line for an error message:
+// whitespace collapsed, the CSRF token redacted, capped at
+// maxProbeStderrDetail bytes.
+func probeStderrDetail(stderr, csrfToken string) string {
+	if token := strings.TrimSpace(csrfToken); token != "" {
+		stderr = strings.ReplaceAll(stderr, token, "[redacted]")
+	}
+	detail := strings.Join(strings.Fields(stderr), " ")
+	if len(detail) > maxProbeStderrDetail {
+		detail = strings.ToValidUTF8(detail[:maxProbeStderrDetail], "") + "…"
+	}
+	return detail
 }
 
 func filteredEnvWithAgy(base []string, lsAddress, csrfToken string) []string {
