@@ -864,7 +864,10 @@ func TestWaiterHoldSurvivesRenominationFairness2827(t *testing.T) {
 		}
 		tracker.noteHostWaiter("owner/repo-b", 1, &waiter)
 		tracker.end("busy")
-		if got := tracker.hostWaiters["owner/repo-b"].jobID; got != waiter.jobID {
+		tracker.mu.Lock()
+		got := tracker.hostWaiters["owner/repo-b"].jobID
+		tracker.mu.Unlock()
+		if got != waiter.jobID {
 			t.Fatalf("setup: repo-b waiter = %q, want %q", got, waiter.jobID)
 		}
 	}
