@@ -256,16 +256,16 @@ func drainReplyWakeOutboxWithHealth(ctx context.Context, store wakeOutboxStore, 
 		keys = append(keys, key)
 	}
 	sort.Strings(keys)
-	// ONE HERDR VIEW FOR THE GROUP LOOP (#2830). Every group's readiness
-	// probe and every claimed wake's target resolution read the agent list,
-	// the saved machines and the API snapshot, and each delivery reads its
-	// pane's process info. Asked per group, ~135 pending groups made ~600
-	// Herdr subprocesses and a one-to-two-minute pass, so live seats' wakes
-	// waited behind them. Under passCtx each is asked once, on first need,
-	// and every group resolves against that answer; a failed read stays
-	// failed for the loop (cockpit.HerdrView says why). The confirmation and
-	// health phase below takes its own, fresh view.
-	passCtx := cockpit.WithHerdrView(ctx, cockpit.NewHerdrView())
+	// ONE HERDR VIEW FOR THE GROUP LOOP'S READINESS PROBES (#2830). Each
+	// probe reads the API snapshot, the agent list and the saved machines.
+	// Asked per group, ~135 pending groups made ~600 Herdr subprocesses and a
+	// one-to-two-minute pass, so live seats' wakes waited behind them. Under
+	// passCtx each successful read is shared by later probes. A failed read
+	// is not kept, delivery reads its target and foreground process live, and
+	// a wake handed to a runtime drops the view, so the groups after it see
+	// the recipient's activity again. The confirmation and health phase below
+	// takes its own, fresh view.
+	passCtx := cockpit.WithHerdrView(ctx)
 	for _, key := range keys {
 		items := groups[key]
 		groupClaimed := false
@@ -396,7 +396,7 @@ func drainReplyWakeOutboxWithHealth(ctx context.Context, store wakeOutboxStore, 
 	// recipient that came online while the group loop ran is confirmed ready
 	// rather than deferred by the loop's older answer. The health pass shares
 	// this view, so the closing phase asks Herdr at most once per read too.
-	closingCtx := cockpit.WithHerdrView(ctx, cockpit.NewHerdrView())
+	closingCtx := cockpit.WithHerdrView(ctx)
 	if len(recheck) > 0 {
 		recipients := slices.Sorted(maps.Keys(recheck))
 		recorder, canRecord := store.(interface {

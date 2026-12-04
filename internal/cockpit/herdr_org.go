@@ -87,7 +87,9 @@ func (p *herdrOrgProvider) Snapshot(ctx context.Context) (org.Snapshot, error) {
 	if p == nil || p.run == nil {
 		return org.Snapshot{}, fmt.Errorf("herdr org provider is not configured")
 	}
-	out, err := viewRead(ctx, p.run, "api", "snapshot")
+	// Readiness reads share the drain pass's view, if ctx carries one.
+	run := viewRunner(p.run)
+	out, err := run(ctx, "api", "snapshot")
 	if err != nil {
 		return org.Snapshot{}, fmt.Errorf("herdr api snapshot: %w", err)
 	}
@@ -133,7 +135,7 @@ func (p *herdrOrgProvider) Snapshot(ctx context.Context) (org.Snapshot, error) {
 	var machines []savedMachine
 	for _, role := range p.roles {
 		if strings.TrimSpace(role.Pane) != "" {
-			agents, err = (herdrClient{run: p.run}).registeredAgents(ctx)
+			agents, err = (herdrClient{run: run}).registeredAgents(ctx)
 			if err != nil {
 				return org.Snapshot{}, fmt.Errorf("resolve registered org seats: %w", err)
 			}
@@ -142,7 +144,7 @@ func (p *herdrOrgProvider) Snapshot(ctx context.Context) (org.Snapshot, error) {
 	}
 	for _, role := range p.roles {
 		if _, _, remote := RemoteBinding(role.Pane); remote {
-			machines, err = (herdrClient{run: p.run}).savedMachines(ctx)
+			machines, err = (herdrClient{run: run}).savedMachines(ctx)
 			if err != nil {
 				return org.Snapshot{}, fmt.Errorf("resolve remote org seats: %w", err)
 			}

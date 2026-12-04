@@ -11,18 +11,23 @@ import (
 )
 
 // viewHerdr answers the reads a wake drain makes and counts each invocation.
+// failOnce fails the next call of that command, once.
 type viewHerdr struct {
-	mu     sync.Mutex
-	calls  map[string]int
-	failOn string
+	mu       sync.Mutex
+	calls    map[string]int
+	failOnce string
 }
 
 func (h *viewHerdr) run(_ context.Context, args ...string) (string, error) {
 	key := strings.Join(args, " ")
 	h.mu.Lock()
 	h.calls[key]++
+	fail := key == h.failOnce
+	if fail {
+		h.failOnce = ""
+	}
 	h.mu.Unlock()
-	if key == h.failOn {
+	if fail {
 		return "", errors.New("herdr unreachable")
 	}
 	switch {
@@ -45,67 +50,101 @@ func (h *viewHerdr) count(key string) int {
 	return h.calls[key]
 }
 
-// readAll makes the reads one wake group makes: the readiness snapshot (api
-// snapshot, agent list, machine list), the delivery target (agent list,
-// machine list) and each pane's process info.
-func readAll(ctx context.Context, t *testing.T, h *viewHerdr) {
-	t.Helper()
+func (h *viewHerdr) snapshot(ctx context.Context) error {
 	provider := newHerdrOrgProvider(h.run, []config.OrgRole{{Name: "owner", Pane: "agent:owner"}, {Name: "far", Pane: "agent:m1/far"}}, nil)
-	if _, err := provider.Snapshot(ctx); err != nil {
-		t.Fatal(err)
-	}
+	_, err := provider.Snapshot(ctx)
+	return err
+}
+
+// TestHerdrViewSharesOnlyReadinessReads pins #2830 and its fail-safe scope:
+// under one view the readiness snapshot's API snapshot, agent list and
+// machine list are asked once however many groups probe, while delivery's
+// target resolution and foreground process read Herdr every time, and a new
+// view asks again.
+func TestHerdrViewSharesOnlyReadinessReads(t *testing.T) {
+	h := &viewHerdr{calls: map[string]int{}}
+	ctx := WithHerdrView(context.Background())
 	client := herdrClient{run: h.run}
-	if _, ok, err := client.resolveRegisteredRecipient(ctx, "agent:m1/far"); !ok || err != nil {
-		t.Fatalf("remote target ok=%v err=%v", ok, err)
-	}
-	for _, pane := range []string{"w1:p1", "w1:p2"} {
-		if _, err := client.paneForegroundPIDs(ctx, pane); err != nil {
+	for range 5 {
+		if err := h.snapshot(ctx); err != nil {
 			t.Fatal(err)
 		}
 	}
-}
-
-// TestHerdrViewReadsEachAnswerOncePerView pins #2830: under one view the
-// agent list, machine list and snapshot are asked once however many groups
-// resolve against them, process info once per pane, and a new view asks again.
-func TestHerdrViewReadsEachAnswerOncePerView(t *testing.T) {
-	h := &viewHerdr{calls: map[string]int{}}
-	view := WithHerdrView(context.Background(), NewHerdrView())
-	for range 5 {
-		readAll(view, t, h)
-	}
-	for _, key := range []string{"api snapshot", "agent list", "machine list --json", "pane process-info --pane w1:p1", "pane process-info --pane w1:p2"} {
+	for _, key := range []string{"api snapshot", "agent list", "machine list --json"} {
 		if got := h.count(key); got != 1 {
-			t.Fatalf("%q ran %d times under one view, want 1", key, got)
+			t.Fatalf("readiness %q ran %d times under one view, want 1", key, got)
 		}
 	}
-	readAll(WithHerdrView(context.Background(), NewHerdrView()), t, h)
-	if got := h.count("agent list"); got != 2 {
-		t.Fatalf("a new view read the agent list %d times in total, want 2", got)
+	for range 5 {
+		if _, ok, err := client.resolveRegisteredRecipient(ctx, "agent:m1/far"); !ok || err != nil {
+			t.Fatalf("remote target ok=%v err=%v", ok, err)
+		}
+		if _, err := client.paneForegroundPIDs(ctx, "w1:p1"); err != nil {
+			t.Fatal(err)
+		}
 	}
-	readAll(context.Background(), t, h)
-	if got := h.count("api snapshot"); got != 3 {
-		t.Fatalf("a read without a view ran the snapshot %d times in total, want 3", got)
+	if got := h.count("agent list"); got != 6 {
+		t.Fatalf("agent list ran %d times, want 1 readiness + 5 live target resolutions", got)
+	}
+	if got := h.count("pane process-info --pane w1:p1"); got != 5 {
+		t.Fatalf("process info ran %d times under the view, want 5 (always live)", got)
+	}
+	if err := h.snapshot(WithHerdrView(context.Background())); err != nil {
+		t.Fatal(err)
+	}
+	if got := h.count("api snapshot"); got != 2 {
+		t.Fatalf("a new view ran the snapshot %d times in total, want 2", got)
 	}
 }
 
-// TestHerdrViewRemembersAFailedRead: a failed read is not retried within the
-// view (its per-group cost is what the view removes) and never becomes a
-// success; a new view asks Herdr again.
-func TestHerdrViewRemembersAFailedRead(t *testing.T) {
-	h := &viewHerdr{calls: map[string]int{}, failOn: "agent list"}
-	ctx := WithHerdrView(context.Background(), NewHerdrView())
-	client := herdrClient{run: h.run}
+// TestHerdrViewRetriesAFailedRead: a failed read is never kept, so the next
+// probe under the same view asks Herdr again, and only its success is shared.
+func TestHerdrViewRetriesAFailedRead(t *testing.T) {
+	h := &viewHerdr{calls: map[string]int{}, failOnce: "api snapshot"}
+	ctx := WithHerdrView(context.Background())
+	if err := h.snapshot(ctx); err == nil {
+		t.Fatal("a failed api snapshot read as success")
+	}
 	for range 3 {
-		if _, err := client.registeredAgents(ctx); err == nil {
-			t.Fatal("a failed agent list read as success")
+		if err := h.snapshot(ctx); err != nil {
+			t.Fatalf("snapshot after recovery: %v", err)
 		}
 	}
-	if got := h.count("agent list"); got != 1 {
-		t.Fatalf("failed agent list ran %d times under one view, want 1", got)
+	if got := h.count("api snapshot"); got != 2 {
+		t.Fatalf("api snapshot ran %d times, want 2 (the failure, then one shared success)", got)
 	}
-	h.failOn = ""
-	if _, err := client.registeredAgents(WithHerdrView(context.Background(), NewHerdrView())); err != nil {
-		t.Fatalf("new view after recovery: %v", err)
+}
+
+// TestHerdrViewDropsWhenANotificationIsSent: a notification handed to a
+// runtime can start its turn, so the next probe reads Herdr again. A wake
+// deferred before anything is sent keeps the view.
+func TestHerdrViewDropsWhenANotificationIsSent(t *testing.T) {
+	h := &viewHerdr{calls: map[string]int{}}
+	ctx := WithHerdrView(context.Background())
+	if err := h.snapshot(ctx); err != nil {
+		t.Fatal(err)
+	}
+	client := herdrClient{run: h.run}
+	if delivered, _, err := client.agentNotify(ctx, newOMPRegistry(t), "", ompTestTarget(), "unregistered"); delivered || err == nil {
+		t.Fatalf("unregistered runtime delivered=%v err=%v, want a deferral", delivered, err)
+	}
+	if err := h.snapshot(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := h.count("api snapshot"); got != 1 {
+		t.Fatalf("api snapshot ran %d times after a pre-send deferral, want 1", got)
+	}
+	dir := newOMPRegistry(t)
+	startFakeOMPAddon(t, dir, "rt1", testPID, func(id string) string {
+		return `{"v":1,"id":"` + id + `","status":"accepted","mode":"idle"}`
+	})
+	if delivered, _, err := client.agentNotify(ctx, dir, "", ompTestTarget(), "wake"); !delivered || err != nil {
+		t.Fatalf("delivered=%v err=%v", delivered, err)
+	}
+	if err := h.snapshot(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := h.count("api snapshot"); got != 2 {
+		t.Fatalf("api snapshot ran %d times after a delivery, want 2", got)
 	}
 }

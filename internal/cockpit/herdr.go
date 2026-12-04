@@ -151,7 +151,7 @@ type savedMachine struct {
 }
 
 func (c herdrClient) savedMachines(ctx context.Context) ([]savedMachine, error) {
-	out, err := viewRead(ctx, c.run, "machine", "list", "--json")
+	out, err := c.run(ctx, "machine", "list", "--json")
 	if err != nil {
 		return nil, err
 	}
@@ -220,7 +220,7 @@ func remoteAgentForBinding(agents []registeredAgent, machines []savedMachine, bi
 }
 
 func (c herdrClient) registeredAgents(ctx context.Context) ([]registeredAgent, error) {
-	out, err := viewRead(ctx, c.run, "agent", "list")
+	out, err := c.run(ctx, "agent", "list")
 	if err != nil {
 		return nil, err
 	}

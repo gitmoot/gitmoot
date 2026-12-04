@@ -55,6 +55,7 @@ func (c herdrClient) agentNotifyAgy(ctx context.Context, registryDir string, tar
 	if err != nil {
 		return false, false, err
 	}
+	dropHerdrView(ctx)
 	return deliverAgyNotification(ctx, reg, convFromPin, content, deps)
 }
 
