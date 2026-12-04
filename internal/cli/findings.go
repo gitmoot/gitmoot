@@ -352,12 +352,12 @@ type findingsObligationsReport struct {
 // an approval (#2653) both ask through it, so they cannot answer differently.
 // checkoutErr reports a missing registered checkout: a degradation that only
 // weakens the resolvers, never a failure.
-func findingsLedgerScope(ctx context.Context, store *db.Store, home, repo string, pullRequest int) (rows []db.ReviewFindingObservation, resolvers workflow.LedgerResolvers, scope workflow.LedgerScope, checkoutErr error, err error) {
+func findingsLedgerScope(ctx context.Context, store *db.Store, home, repo string, pullRequest int) (rows []db.ReviewFindingObservation, resolvers workflow.LedgerResolvers, scope workflow.LedgerScope, checkout string, checkoutErr error, err error) {
 	rows, err = store.ListReviewFindingObservations(ctx, repo, int64(pullRequest))
 	if err != nil {
-		return nil, workflow.LedgerResolvers{}, workflow.LedgerScope{}, nil, err
+		return nil, workflow.LedgerResolvers{}, workflow.LedgerScope{}, "", nil, err
 	}
-	checkout, checkoutErr := mergeGateCheckout(ctx, store, repo, "")
+	checkout, checkoutErr = mergeGateCheckout(ctx, store, repo, "")
 	if checkoutErr != nil {
 		checkout = ""
 	}
@@ -365,7 +365,7 @@ func findingsLedgerScope(ctx context.Context, store *db.Store, home, repo string
 	scope = resolvers.ScopeFor(repo, pullRequest, "")
 	scope.Repo = repo
 	scope.FindingsAdvisory = loadReviewConfig(home).For(repo).FindingsAreAdvisory()
-	return rows, resolvers, scope, checkoutErr, nil
+	return rows, resolvers, scope, checkout, checkoutErr, nil
 }
 
 // ledgerObligationsAtHead is runFindingsObligations' question asked by `review
@@ -374,7 +374,7 @@ func findingsLedgerScope(ctx context.Context, store *db.Store, home, repo string
 // here, and an extra re-review is the safe side of that uncertainty, while
 // refusing a needed one is not.
 func ledgerObligationsAtHead(ctx context.Context, store *db.Store, home, repo string, pullRequest int, head string) ([]workflow.LedgerObligation, error) {
-	rows, _, scope, _, err := findingsLedgerScope(ctx, store, home, repo, pullRequest)
+	rows, _, scope, _, _, err := findingsLedgerScope(ctx, store, home, repo, pullRequest)
 	if err != nil || len(rows) == 0 {
 		return nil, err
 	}
@@ -387,15 +387,15 @@ func ledgerObligationsAtHead(ctx context.Context, store *db.Store, home, repo st
 // case-sensitive - and peeled to a commit, so an abbreviation, a branch, a tag
 // name and a tag object id all reach the commit they name. A cold checkout
 // first fetches the pull request's head, the ledger's own fallback
-// (ensureReviewScopeCommits). Without a registered checkout only a full SHA can
-// be pinned; it is lowercased, not peeled.
-func resolveAtHeadCommit(ctx context.Context, store *db.Store, repo string, pullRequest int, head string) (string, error) {
-	checkout, err := mergeGateCheckout(ctx, store, repo, "")
-	if err != nil || strings.TrimSpace(checkout) == "" {
+// (ensureReviewScopeCommits). checkout is the registration the ledger scope
+// already read (#2847), so ancestry and the head resolve in one checkout.
+// Without one only a full SHA can be pinned; it is lowercased, not peeled.
+func resolveAtHeadCommit(ctx context.Context, checkout string, checkoutErr error, pullRequest int, head string) (string, error) {
+	if strings.TrimSpace(checkout) == "" {
 		if full := strings.ToLower(head); hubFullSHA.MatchString(full) {
 			return full, nil
 		}
-		return "", fmt.Errorf("no registered checkout to resolve %q to a commit: %v", head, err)
+		return "", fmt.Errorf("no registered checkout to resolve %q to a commit: %v", head, checkoutErr)
 	}
 	git := gitutil.NewHostClient(checkout)
 	resolved := resolvedCommitID(ctx, git, head)
@@ -410,8 +410,13 @@ func resolveAtHeadCommit(ctx context.Context, store *db.Store, repo string, pull
 	}
 	// A full SHA the checkout cannot recover, such as a commit a force-push
 	// dropped, still names exactly one commit: reviews and observations
-	// recorded against it match it as written, with no Git object needed.
+	// recorded against it match it as written, with no Git object needed. A
+	// full id the checkout knows as a tree, blob or other non-commit is not
+	// such a commit, and is refused like any other non-commit (#2848).
 	if full := strings.ToLower(head); hubFullSHA.MatchString(full) {
+		if kind := git.ObjectType(ctx, full); kind != "" && kind != "commit" {
+			return "", fmt.Errorf("%q names a %s in the registered checkout, not a commit", head, kind)
+		}
 		return full, nil
 	}
 	if fetchErr != nil {
@@ -439,8 +444,9 @@ func runFindingsObligations(repo string, pullRequest int, head string, home stri
 	var scope workflow.LedgerScope
 	var discharge workflow.StopRoundDischarge
 	if err := withStoreAndPaths(home, func(_ config.Paths, store *db.Store) error {
+		var checkout string
 		var checkoutErr, err error
-		rows, resolvers, scope, checkoutErr, err = findingsLedgerScope(ctx, store, home, repo, pullRequest)
+		rows, resolvers, scope, checkout, checkoutErr, err = findingsLedgerScope(ctx, store, home, repo, pullRequest)
 		if err != nil {
 			return err
 		}
@@ -451,7 +457,7 @@ func runFindingsObligations(repo string, pullRequest int, head string, home stri
 		// first and both halves of the report answer about that one commit.
 		// Either step failing degrades the answer rather than failing it: a
 		// discharged finding is then listed as blocking.
-		commit, err := resolveAtHeadCommit(ctx, store, repo, pullRequest, head)
+		commit, err := resolveAtHeadCommit(ctx, checkout, checkoutErr, pullRequest, head)
 		if err == nil {
 			head, report.Head = commit, commit
 			discharge, err = workflow.StopRoundDischargeForPullRequest(ctx, store, repo, pullRequest, commit)

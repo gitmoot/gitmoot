@@ -201,8 +201,7 @@ func (p *herdrOrgProvider) Snapshot(ctx context.Context) (org.Snapshot, error) {
 			if agent, ok := registeredAgentForBinding(agents, binding); ok {
 				resolved.AgentName = agent.Name
 				resolved.Session = strings.TrimSpace(agent.AgentSession.Value)
-				resolved.SessionKind = strings.TrimSpace(agent.AgentSession.Kind)
-				resolved.SessionLocalFile = resolved.Session != "" && isLocalOMPSessionKind(resolved.SessionKind)
+				resolved.SessionLocalFile = resolved.Session != "" && isLocalOMPSessionKind(agent.AgentSession.Kind)
 			}
 		}
 		bindings[role.Name] = resolved
@@ -259,10 +258,9 @@ func (p *herdrOrgProvider) remoteRole(
 	state.Activity = mapHerdrCompletedTurn(agent.LastCompletedTurn)
 	states[role] = state
 	bindings[role] = org.PaneBinding{
-		PaneID:      agent.PaneID,
-		AgentName:   agent.Name,
-		Session:     strings.TrimSpace(agent.AgentSession.Value),
-		SessionKind: strings.TrimSpace(agent.AgentSession.Kind),
+		PaneID:    agent.PaneID,
+		AgentName: agent.Name,
+		Session:   strings.TrimSpace(agent.AgentSession.Value),
 		// SessionLocalFile stays false: federated sessions live on the remote machine.
 	}
 	if strings.TrimSpace(agent.Agent) != "" {
@@ -275,19 +273,21 @@ func (p *herdrOrgProvider) remoteRole(
 }
 
 // liveLocalAgents is the registered agents a binding may resolve to: local,
-// unarchived and in a pane (the registeredAgentForBinding filter) that Herdr
-// did not fail to restore.
+// unarchived and in a pane (the registeredAgentForBinding filter). An agent
+// whose pane Herdr failed to restore stays listed, marked Unrestored, so name
+// uniqueness is judged over the same set the binding resolver sees (#2811).
 func liveLocalAgents(agents []registeredAgent, unrestored map[string]bool) []org.LiveAgent {
 	var live []org.LiveAgent
 	for _, agent := range agents {
 		if agent.PaneID == "" || agent.MachineID != "" || agent.MachineProfileID != "" ||
-			(len(agent.Archived) != 0 && string(agent.Archived) != "null") || unrestored[agent.PaneID] {
+			(len(agent.Archived) != 0 && string(agent.Archived) != "null") {
 			continue
 		}
 		live = append(live, org.LiveAgent{
-			Name:    agent.Name,
-			PaneID:  agent.PaneID,
-			Session: strings.TrimSpace(agent.AgentSession.Value),
+			Name:       agent.Name,
+			PaneID:     agent.PaneID,
+			Session:    strings.TrimSpace(agent.AgentSession.Value),
+			Unrestored: unrestored[agent.PaneID],
 		})
 	}
 	return live

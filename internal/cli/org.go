@@ -1737,7 +1737,7 @@ func resolveOrgRecycleTarget(ctx context.Context, store *db.Store, cfg config.Or
 		}
 	}
 	occupiedPaneIDs := make(map[string]string, len(snapshot.Agents))
-	for _, agent := range snapshot.Agents {
+	for _, agent := range restoredLiveAgents(snapshot.Agents) {
 		if agent.PaneID != "" {
 			occupiedPaneIDs[agent.PaneID] = agent.Name
 		}
@@ -1755,19 +1755,23 @@ func resolveOrgRecycleTarget(ctx context.Context, store *db.Store, cfg config.Or
 				otherAgent := strings.TrimSpace(strings.TrimPrefix(otherPane, "agent:"))
 				if otherAgent != "" {
 					// Live-name precedence (#2772, #2785): match the Herdr
-					// adapter's uniqueness rule — only a unique live match for
+					// adapter's uniqueness rule — only a unique match for
 					// otherAgent resolves the role's claim to that pane and
 					// supersedes a label or stale recorded identity elsewhere.
-					liveMatches := 0
+					// Uniqueness counts agents whose pane failed to restore,
+					// as the adapter does (#2811), but such an agent is not a
+					// usable binding, so it never supersedes a recorded claim.
+					liveMatches, usable := 0, false
 					for _, liveAgent := range snapshot.Agents {
 						if liveAgent.Name == otherAgent && liveAgent.PaneID != "" {
 							if liveAgent.PaneID == candidatePaneID {
 								return other.Name, true
 							}
 							liveMatches++
+							usable = !liveAgent.Unrestored
 						}
 					}
-					if liveMatches == 1 {
+					if liveMatches == 1 && usable {
 						continue
 					}
 					if liveMatches == 0 {

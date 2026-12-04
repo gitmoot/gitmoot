@@ -238,7 +238,6 @@ func TestFollowRenamedOrgSeatsPersistsObservedSessionLocalFile(t *testing.T) {
 				PaneID:           "w1:pCK",
 				AgentName:        "worker",
 				Session:          "/tmp/session.jsonl",
-				SessionKind:      "",
 				SessionLocalFile: want,
 			},
 			agents: []org.LiveAgent{{Name: "worker", PaneID: "w1:pCK", Session: "/tmp/session.jsonl"}},

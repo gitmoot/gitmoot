@@ -718,13 +718,6 @@ func effectiveFindingStateFromDeclared(wire reviewFindingWire, kind db.EvidenceK
 	return declared
 }
 
-// effectiveFindingState is the state the ledger records for a finding of the
-// given evidence kind: the reviewer's declared state, except that QUOTED
-// evidence cannot carry an answer and a reasonless withdrawal stands open.
-func effectiveFindingState(wire reviewFindingWire, kind db.EvidenceKind) db.FindingState {
-	return effectiveFindingStateFromDeclared(wire, kind, declaredFindingState(wire))
-}
-
 func firstNonEmptyLedgerText(values ...string) string {
 	for _, value := range values {
 		if strings.TrimSpace(value) != "" {

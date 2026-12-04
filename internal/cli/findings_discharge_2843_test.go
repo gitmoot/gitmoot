@@ -234,3 +234,28 @@ func TestFindingsAtHeadKeepsAnUnrecoverableFullSHA(t *testing.T) {
 		t.Fatalf("findings --at-head at an unrecoverable full SHA = %+v, want head %s and %s marked discharged", at, deferredAt, uid)
 	}
 }
+
+// #2848: the unrecoverable-SHA fallback is for ids the checkout does not have.
+// A full id the checkout knows as a tree is diagnosed as a non-commit, the
+// same as HEAD^{tree} which names that object, instead of being pinned.
+func TestFindingsAtHeadRefusesAKnownTreeID(t *testing.T) {
+	home := t.TempDir()
+	ctx := context.Background()
+	checkout := t.TempDir()
+	runGit(t, checkout, "init", "-q")
+	seedGitHead(t, checkout)
+	head := strings.TrimSpace(runGitOutput(t, checkout, "rev-parse", "HEAD"))
+	tree := strings.TrimSpace(runGitOutput(t, checkout, "rev-parse", "HEAD^{tree}"))
+	store := openCLIJobStore(t, home)
+	if err := store.UpsertRepo(ctx, db.Repo{Owner: "owner", Name: "repo", CheckoutPath: checkout}); err != nil {
+		t.Fatal(err)
+	}
+	seedStopRoundDeferral(t, store, head, head, "", "")
+
+	for spelling, want := range map[string]string{tree: "names a tree in the registered checkout, not a commit", "HEAD^{tree}": "does not name a commit"} {
+		at := findingsAtHeadReport(t, home, spelling)
+		if !strings.Contains(strings.Join(at.Degradations, "\n"), want) {
+			t.Fatalf("findings --at-head %s degradations %q, want %q: the tree must be refused as a non-commit", spelling, at.Degradations, want)
+		}
+	}
+}
