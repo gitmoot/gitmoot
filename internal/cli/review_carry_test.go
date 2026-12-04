@@ -146,24 +146,33 @@ func TestPreMergeVerdictAtHeadAttachesOnlyToAgreedCleanApprovals(t *testing.T) {
 	skipped.Decision = "skipped"
 	for _, tc := range []struct {
 		name  string
+		older *workflow.AgentResult
 		newer seedJob
 		want  string
 	}{
-		{"newer approval is named", seedJob{id: "b", state: workflow.JobSucceeded, result: approved()}, "b"},
-		{"failed run is skipped", seedJob{id: "b", state: workflow.JobFailed}, "a"},
-		{"changes requested", seedJob{id: "b", state: workflow.JobSucceeded, result: blocking}, ""},
-		{"approval with P1 severity", seedJob{id: "b", state: workflow.JobSucceeded, result: urgent}, ""},
-		{"static-only approval", seedJob{id: "b", state: workflow.JobSucceeded, result: static}, ""},
-		{"no-execution seat", seedJob{id: "b", state: workflow.JobSucceeded, noExecution: true, result: approved()}, ""},
-		{"review still running", seedJob{id: "b", state: workflow.JobRunning}, ""},
-		{"post-merge review exists", seedJob{id: "b", state: workflow.JobSucceeded, postMerge: true, result: blocking}, ""},
-		{"approval with an open P1 finding", seedJob{id: "b", state: workflow.JobSucceeded, result: openP1}, ""},
-		{"newest verdict is a skip", seedJob{id: "b", state: workflow.JobSucceeded, result: skipped}, ""},
+		{"newer approval is named", nil, seedJob{id: "b", state: workflow.JobSucceeded, result: approved()}, "b"},
+		{"failed run is skipped", nil, seedJob{id: "b", state: workflow.JobFailed}, "a"},
+		{"changes requested", nil, seedJob{id: "b", state: workflow.JobSucceeded, result: blocking}, ""},
+		{"approval with P1 severity", nil, seedJob{id: "b", state: workflow.JobSucceeded, result: urgent}, ""},
+		{"static-only approval", nil, seedJob{id: "b", state: workflow.JobSucceeded, result: static}, ""},
+		{"no-execution seat", nil, seedJob{id: "b", state: workflow.JobSucceeded, noExecution: true, result: approved()}, ""},
+		{"review still running", nil, seedJob{id: "b", state: workflow.JobRunning}, ""},
+		{"post-merge review exists", nil, seedJob{id: "b", state: workflow.JobSucceeded, postMerge: true, result: blocking}, ""},
+		{"approval with an open P1 finding", nil, seedJob{id: "b", state: workflow.JobSucceeded, result: openP1}, ""},
+		{"newest verdict is a skip", nil, seedJob{id: "b", state: workflow.JobSucceeded, result: skipped}, ""},
+		// #2873 round 5: a newer clean approval does not outvote another
+		// reviewer's open P1 at the same head.
+		{"older open P1 under a newer approval", openP1, seedJob{id: "b", state: workflow.JobSucceeded, result: approved()}, ""},
+		{"older changes requested under a newer approval", blocking, seedJob{id: "b", state: workflow.JobSucceeded, result: approved()}, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, store, head := reviewRouterHome(t)
 			ctx := context.Background()
-			for _, job := range []seedJob{{id: "a", state: workflow.JobSucceeded, result: approved()}, tc.newer} {
+			older := approved()
+			if tc.older != nil {
+				older = tc.older
+			}
+			for _, job := range []seedJob{{id: "a", state: workflow.JobSucceeded, result: older}, tc.newer} {
 				payload := workflow.JobPayload{Repo: "owner/repo", PullRequest: 12, HeadSHA: head, ReviewPurpose: "code", PostMergeReview: job.postMerge, ReviewNoExecution: job.noExecution, Result: job.result}
 				encoded, err := json.Marshal(payload)
 				if err != nil {

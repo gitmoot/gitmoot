@@ -45,7 +45,17 @@ type AwaitedFactSubscription struct {
 	SubjectKind string
 	SubjectKey  string
 	Deadline    time.Time
+	// ExpectResolvedBy, when set on a review verdict subscription, commits it
+	// only if that job is the verdict which answers the key inside the same
+	// write transaction; otherwise nothing is written and the call returns
+	// ErrAwaitedFactResolvedElsewhere (#2854). A caller that reports a verdict
+	// and subscribes to it can then never commit a wake naming another one.
+	ExpectResolvedBy string
 }
+
+// ErrAwaitedFactResolvedElsewhere reports that the subject is not answered by
+// the job an AwaitedFactSubscription expected; nothing was committed.
+var ErrAwaitedFactResolvedElsewhere = errors.New("awaited fact is not resolved by the expected job")
 
 // AwaitedFactWakePayload is the durable outbox representation. SubjectKey is
 // always produced by the same constructor used by subscriptions and review
@@ -301,6 +311,20 @@ RETURNING id`, request.WaiterRole, request.SubjectKind, request.SubjectKey, requ
 	var id int64
 	if err := row.Scan(&id); err != nil {
 		return AwaitedFact{}, nil, err
+	}
+	if expected := strings.TrimSpace(request.ExpectResolvedBy); expected != "" {
+		if request.SubjectKind != AwaitedFactSubjectReviewVerdict {
+			return AwaitedFact{}, nil, fmt.Errorf("an expected resolver applies only to review verdict subscriptions, not %q", request.SubjectKind)
+		}
+		// The INSERT above holds the write lock, so no producer commits between
+		// this check and the resolution below.
+		jobID, _, _, _, err := canonicalReviewVerdictTx(ctx, tx, request.SubjectKey, s.blockingSeverityFor)
+		if err != nil {
+			return AwaitedFact{}, nil, err
+		}
+		if jobID != expected {
+			return AwaitedFact{}, nil, ErrAwaitedFactResolvedElsewhere
+		}
 	}
 	detail, ok, skipped, err := canonicalAwaitedFactTx(ctx, tx, request.SubjectKind, request.SubjectKey, s.blockingSeverityFor)
 	if err != nil {

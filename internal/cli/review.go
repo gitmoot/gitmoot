@@ -585,7 +585,10 @@ func requestReview(ctx context.Context, store *db.Store, opts reviewRequestOptio
 		return reviewRequestOutput{}, err
 	}
 	if source.ID != "" {
-		return finishPostMergeAttach(ctx, store, output, source, opts)
+		attached, ok, err := finishPostMergeAttach(ctx, store, output, source, opts)
+		if err != nil || ok {
+			return attached, err
+		}
 	}
 	// The claim is taken on a job id minted here. The claim row — NOT the jobs
 	// row — is the mutual exclusion: dispatch takes seconds (worktree allocation,
@@ -1141,6 +1144,14 @@ func subscribeReviewRequester(ctx context.Context, store *db.Store, output *revi
 // `gitmoot org await review` keeps the bare key and its any-purpose semantics;
 // the producer resolves both.
 func subscribeRoleToReviewVerdict(ctx context.Context, store *db.Store, role string, repo string, pullRequest int, headSHA string, purpose string, ttl time.Duration) (int64, []string, error) {
+	return subscribeRoleToReviewVerdictResolvedBy(ctx, store, role, repo, pullRequest, headSHA, purpose, ttl, "")
+}
+
+// subscribeRoleToReviewVerdictResolvedBy is subscribeRoleToReviewVerdict that,
+// with expectJob set, commits only when expectJob is the verdict answering
+// the key in the subscription's own transaction, and otherwise returns an
+// error matching db.ErrAwaitedFactResolvedElsewhere with nothing written.
+func subscribeRoleToReviewVerdictResolvedBy(ctx context.Context, store *db.Store, role string, repo string, pullRequest int, headSHA string, purpose string, ttl time.Duration, expectJob string) (int64, []string, error) {
 	verdictKey, err := db.ReviewRequestSubjectKey(repo, pullRequest, headSHA, purpose)
 	if err != nil {
 		return 0, nil, err
@@ -1170,6 +1181,9 @@ func subscribeRoleToReviewVerdict(ctx context.Context, store *db.Store, role str
 		SubjectKind: db.AwaitedFactSubjectReviewVerdict,
 		SubjectKey:  verdictKey,
 		Deadline:    time.Now().UTC().Add(ttl),
+		// #2854: a post-merge attach reports one verdict; its wake must not
+		// commit naming another.
+		ExpectResolvedBy: expectJob,
 	})
 	if err != nil {
 		return 0, nil, fmt.Errorf("subscribe %s to the verdict: %w", role, err)
