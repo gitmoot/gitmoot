@@ -18,6 +18,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gitmoot/gitmoot/internal/shellquote"
 )
@@ -526,6 +527,17 @@ func TestDefaultVerifyMetadataReportsProbeStderr(t *testing.T) {
 	}
 	if strings.Contains(msg, "secret-csrf") {
 		t.Fatalf("error = %q leaks the CSRF token", msg)
+	}
+}
+
+func TestProbeStderrDetailStripsControlsAndHonorsTheCap(t *testing.T) {
+	got := probeStderrDetail("\x1b[31mred\x1b[0m\x07 alert\n", "")
+	if strings.ContainsRune(got, 0x1b) || strings.ContainsRune(got, 0x07) || got != "[31mred[0m alert" {
+		t.Fatalf("detail = %q, want control characters dropped", got)
+	}
+	long := probeStderrDetail(strings.Repeat("x", 400)+strings.Repeat("é", 200), "")
+	if len(long) > maxProbeStderrDetail || !strings.HasSuffix(long, "…") || !utf8.ValidString(long) {
+		t.Fatalf("detail is %d bytes (cap %d), suffix/validity wrong: %q", len(long), maxProbeStderrDetail, long)
 	}
 }
 

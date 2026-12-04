@@ -30,6 +30,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 )
 
 const (
@@ -782,15 +783,26 @@ func DefaultVerifyMetadata(ctx context.Context, agyBin, lsAddress, csrfToken, co
 const maxProbeStderrDetail = 300
 
 // probeStderrDetail is the probe's stderr as one line for an error message:
-// whitespace collapsed, the CSRF token redacted, capped at
-// maxProbeStderrDetail bytes.
+// control characters (terminal escapes included) dropped, whitespace
+// collapsed, the CSRF token redacted, and at most maxProbeStderrDetail bytes
+// including the truncation marker.
 func probeStderrDetail(stderr, csrfToken string) string {
 	if token := strings.TrimSpace(csrfToken); token != "" {
 		stderr = strings.ReplaceAll(stderr, token, "[redacted]")
 	}
+	stderr = strings.Map(func(r rune) rune {
+		if unicode.IsSpace(r) {
+			return ' '
+		}
+		if unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, strings.ToValidUTF8(stderr, ""))
 	detail := strings.Join(strings.Fields(stderr), " ")
+	const marker = "…"
 	if len(detail) > maxProbeStderrDetail {
-		detail = strings.ToValidUTF8(detail[:maxProbeStderrDetail], "") + "…"
+		detail = strings.ToValidUTF8(detail[:maxProbeStderrDetail-len(marker)], "") + marker
 	}
 	return detail
 }
