@@ -634,21 +634,37 @@ func requestReview(ctx context.Context, store *db.Store, opts reviewRequestOptio
 			}
 		}
 	}
-	// A plain post-merge request at a head that already holds a pre-merge
-	// verdict reuses that verdict (#2854). Its reviewer is the job's agent, so
-	// the carried verdict keeps its true author.
-	carry, carryReviewer, err := postMergeCarrySource(ctx, store, opts, repo.FullName(), head, noExecution, evidence != nil || len(related) > 0)
+	// A post-merge request at a head that already holds a pre-merge verdict,
+	// and asks nothing that verdict did not answer, carries it (#2854): the
+	// job is queued directly, credited to the verdict's reviewer, and the
+	// worker settles it with that verdict without running anyone.
+	carry, err := postMergeCarrySource(ctx, store, opts, repo.FullName(), head, noExecution, evidence != nil || len(related) > 0)
 	if err != nil {
 		abandonClaim()
 		return reviewRequestOutput{}, err
 	}
-	reviewer, selectedRuntime := carryReviewer, carryReviewer.Runtime
-	if carry.ID == "" {
-		reviewer, selectedRuntime, err = selectReviewRouterAgent(ctx, store, repo.FullName(), opts.pr, head, claimPurpose, opts.reviewer, opts.role)
+	if carry.ID != "" {
+		queued, err := enqueueCarriedPostMergeReview(ctx, store, opts, repo.FullName(), head, branch, jobID, carry)
 		if err != nil {
 			abandonClaim()
 			return reviewRequestOutput{}, err
 		}
+		output.State = reviewRequestDispatched
+		output.JobID = queued.ID
+		output.JobState = queued.State
+		output.Reviewer = carry.Agent
+		output.CarriedFrom = carry.ID
+		output.ModelPool = nil
+		output.WatchCommand = jobWatchCommand(queued.ID, opts.home)
+		if err := subscribeReviewRequester(ctx, store, &output, opts); err != nil {
+			return reviewRequestOutput{}, err
+		}
+		return output, nil
+	}
+	reviewer, selectedRuntime, err := selectReviewRouterAgent(ctx, store, repo.FullName(), opts.pr, head, claimPurpose, opts.reviewer, opts.role)
+	if err != nil {
+		abandonClaim()
+		return reviewRequestOutput{}, err
 	}
 	if opts.supersede != "" {
 		newIdentity, _ := workflow.ReviewerIdentity(reviewer.Name, opts.role)
@@ -704,7 +720,6 @@ func requestReview(ctx context.Context, store *db.Store, opts reviewRequestOptio
 		ReviewPart:            opts.part,
 		ReviewSupersedes:      opts.supersede,
 		ReviewSupersedeReason: opts.supersedeReason,
-		ReviewCarriedFrom:     carry.ID,
 		ReviewEvidence:        evidence,
 		ReviewRelatedPRs:      related,
 		SelectedAction:        "review",
@@ -725,8 +740,6 @@ func requestReview(ctx context.Context, store *db.Store, opts reviewRequestOptio
 	var scope *workflow.ReviewScope
 	if opts.full {
 		output.BaselineSkipped = "flag --full"
-	} else if carry.ID != "" {
-		output.BaselineSkipped = "carries the pre-merge verdict at this head"
 	} else {
 		scope, output.BaselineSkipped, err = resolveDispatchReviewScope(ctx, store, record, repo, request, effectiveRuntime, claimPurpose)
 		if err != nil {
@@ -756,7 +769,6 @@ func requestReview(ctx context.Context, store *db.Store, opts reviewRequestOptio
 			fmt.Fprintf(stderr, "review request: warning: re-review %s dispatched, but recording it on %s failed: %v\n", dispatched.JobID, supersededJob.ID, err)
 		}
 	}
-	output.CarriedFrom = carry.ID
 	output.State = reviewRequestDispatched
 	output.JobID = dispatched.JobID
 	output.JobState = dispatched.State

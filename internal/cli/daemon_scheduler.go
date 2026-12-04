@@ -4108,7 +4108,13 @@ func queuedJobRuntimeResourceKey(ctx context.Context, store *db.Store, job db.Jo
 	// A per-job runtime override (#531) runs on ITS OWN session key, so schedule
 	// it under that key (fully payload-derived — no GetAgent needed) rather than
 	// the agent's default-runtime session it will never take.
-	if payload, err := daemonJobPayload(job); err == nil && strings.TrimSpace(payload.RuntimeOverride) != "" {
+	payload, payloadErr := daemonJobPayload(job)
+	// A carried post-merge review (#2854) never takes a runtime session, so it
+	// waits behind none.
+	if payloadErr == nil && strings.TrimSpace(payload.ReviewCarriedFrom) != "" {
+		return ""
+	}
+	if payloadErr == nil && strings.TrimSpace(payload.RuntimeOverride) != "" {
 		// An isolated shell stage keys by job id so identical-command isolated
 		// forks don't serialize (#1034). The worker's lock acquisition uses the
 		// SAME helper, so the gate and the lock can never disagree.

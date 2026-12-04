@@ -1031,6 +1031,31 @@ func TestReviewRequestPostMergeDoesNotShareThePreMergeClaim(t *testing.T) {
 
 }
 
+// #2854 review: a post-merge request that brings its own instructions asks
+// something the pre-merge verdict did not answer, so it runs a review that
+// receives them instead of carrying that verdict.
+func TestReviewRequestPostMergeWithInstructionsDoesNotCarry(t *testing.T) {
+	home, store, head := reviewRouterHome(t)
+	seedDaemonWorkerAgentWithPolicy(t, store, "opus-reviewer", runtime.ShellRuntime, "true", []string{"review", "ask"}, "owner/repo", runtime.AutonomyPolicyReadOnly)
+	base := []string{"--repo", "owner/repo", "--pr", "12", "--head", head, "--branch", "feature/review", "--home", home, "--json", "--role", "joltra"}
+	preMerge, failure := runReviewRequestJSON(t, base...)
+	if failure != "" {
+		t.Fatal(failure)
+	}
+	saveReviewRouterVerdict(t, store, preMerge.JobID)
+	postMerge, failure := runReviewRequestJSON(t, append(append([]string{}, base...), "--post-merge", "--message", "exercise the migration on a populated database")...)
+	if failure != "" {
+		t.Fatal(failure)
+	}
+	payload, err := workflow.ParseJobPayload(mustGetJob(t, store, postMerge.JobID).Payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if postMerge.CarriedFrom != "" || payload.ReviewCarriedFrom != "" || !strings.Contains(payload.Instructions, "populated database") {
+		t.Fatalf("post-merge with instructions = output carried %q, payload carried %q; want a review that receives the instructions", postMerge.CarriedFrom, payload.ReviewCarriedFrom)
+	}
+}
+
 // The reverse order, which is the one a post-merge verdict can poison: the
 // ONLY reviewer answers the post-merge question first, then a pre-merge
 // request for the same purpose at the same head must still dispatch to it.

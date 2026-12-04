@@ -2,8 +2,6 @@ package cli
 
 import (
 	"context"
-	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -15,47 +13,36 @@ import (
 )
 
 const (
-	reviewVerdictCarriedEventKind       = "review_verdict_carried"
-	reviewVerdictCarryRefusedEventKind  = "review_verdict_carry_refused"
-	postMergeCarrySummaryPrefixTemplate = "Carried from review %s, the pre-merge verdict at this same head; no new review ran (#2854)."
+	reviewVerdictCarriedEventKind      = "review_verdict_carried"
+	reviewVerdictCarryRefusedEventKind = "review_verdict_carry_refused"
 )
 
 // postMergeCarrySource picks the pre-merge review whose saved verdict answers
 // a post-merge request at the same exact head (#2854): the merged tree is the
 // tree that review read, so a second review of it spends tokens for nothing.
-// Only a plain request carries. A request that names a different reviewer, a
-// runtime or a model, supersedes a verdict, or adds evidence or related trees
-// asks for something that verdict did not answer, and runs a real review.
-func postMergeCarrySource(ctx context.Context, store *db.Store, opts reviewRequestOptions, repo, head string, noExecution, extraInputs bool) (db.Job, db.Agent, error) {
-	if !opts.postMerge || opts.supersede != "" || extraInputs ||
-		strings.TrimSpace(opts.runtime) != "" || strings.TrimSpace(opts.model) != "" {
-		return db.Job{}, db.Agent{}, nil
+// Only a request that adds nothing to that question carries. Any reviewer,
+// runtime or model choice, instructions, --full, --supersede, evidence or
+// related trees, or a no-execution contract asks for a review that verdict
+// did not give, so it runs a new one.
+func postMergeCarrySource(ctx context.Context, store *db.Store, opts reviewRequestOptions, repo, head string, noExecution, extraInputs bool) (db.Job, error) {
+	if !opts.postMerge || noExecution || extraInputs || opts.full || opts.supersede != "" ||
+		strings.TrimSpace(opts.reviewer) != "" || strings.TrimSpace(opts.runtime) != "" ||
+		strings.TrimSpace(opts.model) != "" || strings.TrimSpace(opts.message) != "" {
+		return db.Job{}, nil
 	}
-	source, err := preMergeVerdictAtHead(ctx, store, repo, opts.pr, head, opts.purpose, opts.part, noExecution)
-	if err != nil || source.ID == "" {
-		return db.Job{}, db.Agent{}, err
-	}
-	if named := strings.TrimSpace(opts.reviewer); named != "" && !strings.EqualFold(named, source.Agent) {
-		return db.Job{}, db.Agent{}, nil
-	}
-	agent, err := store.GetAgent(ctx, source.Agent)
-	if errors.Is(err, sql.ErrNoRows) {
-		return db.Job{}, db.Agent{}, nil
-	}
-	if err != nil {
-		return db.Job{}, db.Agent{}, err
-	}
-	return source, agent, nil
+	return preMergeVerdictAtHead(ctx, store, repo, opts.pr, head, opts.purpose, opts.part)
 }
 
 // preMergeVerdictAtHead returns the pre-merge review of this purpose and part
-// at exactly head whose verdict is current, or a zero job. The newest such job
-// decides: one still queued, running or blocked is a review in flight that may
+// at exactly head whose verdict a post-merge review may carry, or a zero job.
+// The newest such job decides: one still queued, running or blocked may
 // replace the verdict, so nothing carries; one that ended without a verdict
-// (a failed run) is skipped for the verdict before it. A carried verdict is
-// never itself a source, so every carry names the review that actually ran. A
-// static-only verdict does not answer a request that needs execution.
-func preMergeVerdictAtHead(ctx context.Context, store *db.Store, repo string, pr int, head, purpose, part string, noExecution bool) (db.Job, error) {
+// (a failed run) is skipped for the verdict before it. The verdict must say
+// its checks ran, since a post-merge review is an executed review, and must
+// hold no round-cap split: the round cap already filed its deferred findings
+// as follow-ups, which a post-merge settlement would file again. A carried
+// verdict is never a source, so every carry names the review that ran.
+func preMergeVerdictAtHead(ctx context.Context, store *db.Store, repo string, pr int, head, purpose, part string) (db.Job, error) {
 	jobs, err := store.ListReviewJobsForPullRequest(ctx, repo, pr)
 	if err != nil {
 		return db.Job{}, err
@@ -74,7 +61,8 @@ func preMergeVerdictAtHead(ctx context.Context, store *db.Store, repo string, pr
 		if reviewVerdictDecision(job, payload) == "" {
 			continue
 		}
-		if strings.TrimSpace(payload.ReviewCarriedFrom) != "" || payload.ReviewNoExecution && !noExecution {
+		if strings.TrimSpace(payload.ReviewCarriedFrom) != "" || payload.ReviewNoExecution ||
+			!workflow.EvidenceWasExecuted(*payload.Result) || payload.Result.RoundCap != nil {
 			return db.Job{}, nil
 		}
 		return job, nil
@@ -82,117 +70,92 @@ func preMergeVerdictAtHead(ctx context.Context, store *db.Store, repo string, pr
 	return db.Job{}, nil
 }
 
-// carriedVerdictAdapter answers a delivery with a saved verdict instead of
-// starting a runtime.
-type carriedVerdictAdapter struct {
-	raw string
-}
-
-func (a carriedVerdictAdapter) Deliver(context.Context, runtime.Agent, runtime.Job) (runtime.Result, error) {
-	return runtime.Result{Raw: a.raw}, nil
-}
-
-// carriedVerdictOutput renders the source verdict as runtime output, with a
-// summary that says where it came from.
-func carriedVerdictOutput(source db.Job, result workflow.AgentResult) (string, error) {
-	result.Summary = strings.TrimSpace(fmt.Sprintf(postMergeCarrySummaryPrefixTemplate, source.ID) + " " + result.Summary)
-	encoded, err := json.Marshal(map[string]workflow.AgentResult{"gitmoot_result": result})
-	if err != nil {
-		return "", err
-	}
-	return string(encoded), nil
+// enqueueCarriedPostMergeReview queues the post-merge job that carries
+// source's verdict. It goes straight to the mailbox: the job never runs a
+// reviewer, so it takes none of the dispatch path's runtime preflight,
+// worktree preparation or reviewer eligibility, and its agent is the
+// verdict's author as a record of who reviewed, not a seat that must run.
+func enqueueCarriedPostMergeReview(ctx context.Context, store *db.Store, opts reviewRequestOptions, repo, head, branch, jobID string, source db.Job) (db.Job, error) {
+	return workflow.NewMailbox(store).Enqueue(ctx, workflow.JobRequest{
+		ID:                jobID,
+		Agent:             source.Agent,
+		Action:            "review",
+		Repo:              repo,
+		PullRequest:       opts.pr,
+		HeadSHA:           head,
+		Branch:            branch,
+		WorkflowID:        strings.TrimSpace(opts.workflowID),
+		ActingOrgRole:     opts.role,
+		PostMergeReview:   true,
+		ReviewPurpose:     opts.purpose,
+		ReviewPart:        opts.part,
+		ReviewRequester:   opts.role,
+		ReviewCarriedFrom: source.ID,
+		Instructions:      fmt.Sprintf("Post-merge review of %s#%d at %s, answered by the pre-merge verdict of review %s at this same head (#2854); no reviewer runs.", repo, opts.pr, head, source.ID),
+	})
 }
 
 // runCarriedReview completes a review job that carries a saved verdict
-// (#2854) through the normal engine path, so post-merge follow-ups, verdict
-// facts and the PR comment happen exactly as for a review that ran. It runs
-// before routing and backend selection, so a carried job never provisions a
-// sandbox. The source is checked again here: when it no longer qualifies (a
-// newer review at the head, a different reviewer, a deleted job), the link is
-// cleared with an event and handled is false, and the caller runs a real
-// review of the returned job.
-func (w jobWorker) runCarriedReview(ctx context.Context, job db.Job, payload workflow.JobPayload) (db.Job, workflow.JobPayload, bool, error) {
+// (#2854). It runs before routing and backend selection, so a carried job
+// never provisions a sandbox or starts a runtime. The source is checked again
+// here; when it no longer qualifies (a newer review at the head, a deleted
+// job) the job fails with that reason, which wakes the requester to ask
+// again: a fresh request then dispatches a real review, with the preparation
+// this job skipped.
+func (w jobWorker) runCarriedReview(ctx context.Context, job db.Job, payload workflow.JobPayload) error {
 	sourceID := strings.TrimSpace(payload.ReviewCarriedFrom)
-	source, err := preMergeVerdictAtHead(ctx, w.Store, payload.Repo, payload.PullRequest, payload.HeadSHA, payload.ReviewPurpose, payload.ReviewPart, payload.ReviewNoExecution)
+	source, err := preMergeVerdictAtHead(ctx, w.Store, payload.Repo, payload.PullRequest, payload.HeadSHA, payload.ReviewPurpose, payload.ReviewPart)
 	if err != nil {
-		return job, payload, true, err
+		return err
 	}
 	reason := ""
 	switch {
 	case !payload.PostMergeReview:
 		reason = "only a post-merge review carries a verdict"
 	case source.ID == "":
-		reason = "no current pre-merge verdict at this head"
+		reason = "no pre-merge verdict at this head can be carried any more"
 	case source.ID != sourceID:
 		reason = fmt.Sprintf("the current pre-merge verdict at this head is %s, not %s", source.ID, sourceID)
-	case !strings.EqualFold(source.Agent, job.Agent):
-		reason = fmt.Sprintf("the verdict's reviewer %s is not this job's agent %s", source.Agent, job.Agent)
 	}
 	if reason != "" {
-		payload.ReviewCarriedFrom = ""
-		encoded, err := json.Marshal(payload)
-		if err != nil {
-			return job, payload, true, err
+		cause := fmt.Errorf("not carrying %s: %s; request the post-merge review again to run a new one", sourceID, reason)
+		if err := w.Store.AddJobEvent(ctx, db.JobEvent{JobID: job.ID, Kind: reviewVerdictCarryRefusedEventKind, Message: cause.Error()}); err != nil {
+			return err
 		}
-		updated, err := w.Store.UpdateJobPayloadAtGeneration(ctx, job.ID, string(encoded), job.LifecycleGeneration)
-		if err != nil || !updated {
-			return job, payload, true, err
+		if err := w.finishQueuedJob(ctx, job, workflow.JobFailed, cause); err != nil {
+			return err
 		}
-		job.Payload = string(encoded)
-		if err := w.Store.AddJobEvent(ctx, db.JobEvent{JobID: job.ID, Kind: reviewVerdictCarryRefusedEventKind,
-			Message: fmt.Sprintf("not carrying %s: %s; running a review", sourceID, reason)}); err != nil {
-			return job, payload, true, err
-		}
-		return job, payload, false, nil
+		_ = w.postJobResultComment(ctx, job.ID, runtime.Agent{Name: job.Agent}, "", cause)
+		return nil
 	}
 	sourcePayload, err := workflow.DecodeJobPayload(source)
 	if err != nil {
-		return job, payload, true, err
+		return err
 	}
-	raw, err := carriedVerdictOutput(source, *sourcePayload.Result)
-	if err != nil {
-		return job, payload, true, err
+	result := *sourcePayload.Result
+	result.Summary = strings.TrimSpace(fmt.Sprintf("Carried from review %s, the pre-merge verdict at this same head; no new review ran (#2854). %s", source.ID, result.Summary))
+	if err := w.Store.AddJobEvent(ctx, db.JobEvent{JobID: job.ID, Kind: reviewVerdictCarriedEventKind,
+		Message: fmt.Sprintf("carrying the %s verdict of pre-merge review %s at head %s; no new review runs", result.Decision, source.ID, payload.HeadSHA)}); err != nil {
+		return err
 	}
-	dbAgent, err := w.lookupAgent(ctx, job.Agent)
-	if err != nil {
-		if finishErr := w.finishQueuedJob(ctx, job, workflow.JobFailed, err); finishErr != nil {
-			return job, payload, true, finishErr
-		}
-		_ = w.postJobResultComment(ctx, job.ID, runtime.Agent{Name: job.Agent}, "", err)
-		return job, payload, true, nil
-	}
-	agent := runtimeAgent(dbAgent)
 	runner, err := jobSubprocessRunnerForBackend(execbackend.Local)
 	if err != nil {
-		return job, payload, true, err
+		return err
 	}
-	if err := w.Store.AddJobEvent(ctx, db.JobEvent{JobID: job.ID, Kind: reviewVerdictCarriedEventKind,
-		Message: fmt.Sprintf("carrying the %s verdict of pre-merge review %s at head %s; no new review runs", sourcePayload.Result.Decision, source.ID, payload.HeadSHA)}); err != nil {
-		return job, payload, true, err
-	}
-	writeLine(w.Stdout, "carrying verdict of %s into job %s", source.ID, job.ID)
 	engine := w.workflowForJob("", runner)
-	engine.BlockerDeferrer = w.deferOperationalBlockerPreTerminal
-	_, err = engine.RunJob(ctx, job.ID, agent, carriedVerdictAdapter{raw: raw})
-	err = w.recordUnrecordedResult(ctx, engine, err)
-	if err != nil {
-		if errors.Is(err, workflow.ErrJobDeferred) {
-			return job, payload, true, nil
+	err = engine.SettleCarriedReview(ctx, job.ID, result)
+	var advance workflow.AdvanceError
+	if errors.As(err, &advance) {
+		writeLine(w.Stdout, "job %s carried its verdict; advancement failed and the daemon retries it: %v", job.ID, err)
+	} else if err != nil {
+		if err = w.recordUnrecordedResult(ctx, engine, err); err != nil {
+			return err
 		}
-		if markErr := w.handleRunJobError(ctx, job.ID, observedJobLifecycle(job), err); markErr != nil {
-			return job, payload, true, markErr
-		}
-		if reconcileErr := engine.ReconcileTerminalDrivingJob(ctx, job.ID); reconcileErr != nil {
-			return job, payload, true, reconcileErr
-		}
-		_ = w.postJobResultComment(ctx, job.ID, agent, "", err)
-		writeLine(w.Stdout, "job %s failed: %v", job.ID, err)
-		return job, payload, true, nil
 	}
 	if err := engine.ReconcileTerminalDrivingJob(ctx, job.ID); err != nil {
-		return job, payload, true, err
+		return err
 	}
-	_ = w.postJobResultComment(ctx, job.ID, agent, "", nil)
-	writeLine(w.Stdout, "job %s completed", job.ID)
-	return job, payload, true, nil
+	_ = w.postJobResultComment(ctx, job.ID, runtime.Agent{Name: job.Agent}, "", nil)
+	writeLine(w.Stdout, "job %s completed with the verdict of %s", job.ID, source.ID)
+	return nil
 }

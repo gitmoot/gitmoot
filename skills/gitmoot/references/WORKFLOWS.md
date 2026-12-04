@@ -43,12 +43,16 @@ status` shows that it is running.
 
    `gitmoot review level --repo owner/repo --pr 42` says whether the head needs
    a review before merge; a `level2_background` head merges first and is
-   reviewed after, with `--post-merge`. If that exact head already has a
-   pre-merge verdict, the post-merge run carries it (no second review) and
-   still files its findings as follow-ups. A request with `--reviewer`,
-   `--runtime`, `--model`, `--supersede`, evidence or related pull requests
-   runs a new review. The level never drops below an earlier
-   judgement of the same pull request (`ratchet`, naming that decision).
+   reviewed after, with `--post-merge`. If that exact head already has an
+   executed pre-merge verdict, the post-merge run carries it (no second
+   review, no runtime) and still files its findings as follow-ups. A request
+   with instructions, `--full`, `--reviewer`, `--runtime`, `--model`,
+   `--supersede`, `--no-execution`, evidence or related pull requests runs a
+   new review, and so does a head whose verdict was static-only or split by
+   the round cap. If a newer review of the head starts before the carried run
+   settles, the run fails and says to request again. The level never drops
+   below an earlier judgement of the same pull request (`ratchet`, naming
+   that decision).
 
 3. Keep working. Gitmoot wakes your role when the verdict is saved: a
    `review_verdict` message arrives in your role's inbox, typed into your
