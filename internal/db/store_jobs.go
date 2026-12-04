@@ -275,8 +275,10 @@ func (s *Store) GetJob(ctx context.Context, id string) (Job, error) {
 // unattributed), so callers must expose an `acting_scope` row with `repo` and
 // `pull_request` columns. PullRequestActingRole binds a single scope;
 // ListDashboardTasks evaluates it once per distinct in-scope PR in one bulk read.
+// INDEXED BY keeps it on the implement-only partial index: idx_jobs_repo_pr_created
+// (#2850) also seeks repo + PR, but would visit the PR's review jobs to reject them.
 const pullRequestActingRoleSelector = `(SELECT trim(json_extract(ar.payload, '$.acting_org_role'))
-	FROM jobs ar
+	FROM jobs ar INDEXED BY idx_jobs_implement_repo_pr_created
 	WHERE ar.repo = acting_scope.repo AND ar.pull_request = acting_scope.pull_request
 		AND ar.type = 'implement'
 		AND json_valid(ar.payload)
@@ -404,9 +406,8 @@ func (s *Store) TaskJobAttribution(ctx context.Context, repo, taskID string) (Ta
 	if repo == "" || taskID == "" {
 		return TaskJobAttribution{}, nil
 	}
-	return s.jobAttribution(ctx,
-		`FROM jobs j WHERE j.repo = ? AND json_valid(j.payload) AND json_extract(j.payload, '$.task_id') = ?`,
-		"", repo, taskID)
+	const scope = `FROM jobs j WHERE j.repo = ? AND json_valid(j.payload) AND json_extract(j.payload, '$.task_id') = ?`
+	return s.jobAttribution(ctx, scope, scope, repo, taskID)
 }
 
 // PullRequestJobAttribution is TaskJobAttribution keyed by pull request rather
@@ -418,27 +419,29 @@ func (s *Store) PullRequestJobAttribution(ctx context.Context, repo string, pull
 	if repo == "" || pullRequest <= 0 {
 		return TaskJobAttribution{}, nil
 	}
-	return s.jobAttribution(ctx, pullRequestAttributionScope, pullRequestAttributionActingFilter, repo, pullRequest)
+	return s.jobAttribution(ctx, pullRequestAttributionScope, pullRequestAttributionActingScope, repo, pullRequest)
 }
 
 // The jobs PullRequestJobAttribution reads. idx_jobs_repo_pr_created (#2850)
-// makes each of its three subqueries a seek over one pull request's jobs, in
-// order; without it every call read every job in the repo, walking each row's
-// payload overflow to reach pull_request.
+// makes the requester and pull-request subqueries a seek over one pull
+// request's jobs, in order; without it every call read every job in the repo,
+// walking each row's payload overflow to reach pull_request. The acting-role
+// subquery reads implement jobs only, so it stays on the implement-only
+// partial index rather than visiting the PR's other jobs to reject them.
 const (
-	pullRequestAttributionScope        = `FROM jobs j WHERE j.repo = ? AND j.pull_request = ?`
-	pullRequestAttributionActingFilter = `AND j.type = 'implement'`
+	pullRequestAttributionScope       = `FROM jobs j WHERE j.repo = ? AND j.pull_request = ?`
+	pullRequestAttributionActingScope = `FROM jobs j INDEXED BY idx_jobs_implement_repo_pr_created WHERE j.repo = ? AND j.pull_request = ? AND j.type = 'implement'`
 )
 
 // jobAttributionSQL is the attribution query over the jobs selected by scope
-// (a FROM ... WHERE clause); actingFilter further narrows the jobs whose
-// acting role counts. It takes scope's arguments three times.
-func jobAttributionSQL(scope, actingFilter string) string {
+// (a FROM ... WHERE clause); actingScope, taking the same arguments, selects
+// the jobs whose acting role counts. It takes the arguments three times.
+func jobAttributionSQL(scope, actingScope string) string {
 	return `SELECT
 	(SELECT (SELECT trim(r.requester) FROM review_requests r WHERE r.job_id = j.id AND trim(r.requester) != '' LIMIT 1) ` + scope + `
 		AND EXISTS (SELECT 1 FROM review_requests r WHERE r.job_id = j.id AND trim(r.requester) != '')
 		ORDER BY j.created_at DESC, j.id DESC LIMIT 1),
-	(SELECT trim(json_extract(j.payload, '$.acting_org_role')) ` + scope + ` ` + actingFilter + `
+	(SELECT trim(json_extract(j.payload, '$.acting_org_role')) ` + actingScope + `
 		AND json_type(j.payload, '$.acting_org_role') = 'text'
 		AND trim(json_extract(j.payload, '$.acting_org_role')) != ''
 		ORDER BY j.created_at DESC, j.id DESC LIMIT 1),
@@ -446,11 +449,12 @@ func jobAttributionSQL(scope, actingFilter string) string {
 		ORDER BY j.created_at DESC, j.id DESC LIMIT 1)`
 }
 
-// jobAttribution runs jobAttributionSQL over the jobs selected by scope.
-func (s *Store) jobAttribution(ctx context.Context, scope, actingFilter string, args ...any) (TaskJobAttribution, error) {
+// jobAttribution runs jobAttributionSQL over the jobs selected by scope and
+// actingScope.
+func (s *Store) jobAttribution(ctx context.Context, scope, actingScope string, args ...any) (TaskJobAttribution, error) {
 	var requester, actingRole sql.NullString
 	var pullRequest sql.NullInt64
-	err := s.db.QueryRowContext(ctx, jobAttributionSQL(scope, actingFilter),
+	err := s.db.QueryRowContext(ctx, jobAttributionSQL(scope, actingScope),
 		append(append(append([]any{}, args...), args...), args...)...).Scan(&requester, &actingRole, &pullRequest)
 	if err != nil {
 		return TaskJobAttribution{}, err

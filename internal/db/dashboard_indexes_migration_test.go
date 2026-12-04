@@ -69,10 +69,8 @@ func TestDashboardIndexesMigrationUpgradesThroughOpen(t *testing.T) {
 		name, query, index string
 		args               []any
 	}{
-		// Any index seeking repo + pull request serves it; since #2850 the
-		// planner may pick idx_jobs_repo_pr_created over the partial one.
 		{"acting-role", `SELECT COALESCE(` + pullRequestActingRoleSelector + `, '')
-FROM (SELECT ? AS repo, ? AS pull_request) acting_scope`, "(repo=? AND pull_request=?)", []any{"acme/widget", 7}},
+FROM (SELECT ? AS repo, ? AS pull_request) acting_scope`, "idx_jobs_implement_repo_pr_created", []any{"acme/widget", 7}},
 		{"workflow-summaries", ListWorkflowSummariesSQL, "COVERING INDEX idx_jobs_workflow_id", nil},
 		{"workflow-repos", ListWorkflowReposSQL, "COVERING INDEX idx_jobs_workflow_id", nil},
 	}

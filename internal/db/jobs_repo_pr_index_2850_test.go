@@ -56,12 +56,16 @@ func TestPullRequestJobAttributionSeeksThePullRequestAfterUpgrade(t *testing.T) 
 		t.Fatalf("PullRequestJobAttribution after upgrade = %+v, %v; want lead / builder / 7", got, err)
 	}
 
-	plan := explainQueryPlan(t, store, jobAttributionSQL(pullRequestAttributionScope, pullRequestAttributionActingFilter),
+	plan := explainQueryPlan(t, store, jobAttributionSQL(pullRequestAttributionScope, pullRequestAttributionActingScope),
 		"acme/widget", 7, "acme/widget", 7, "acme/widget", 7)
 	if strings.Contains(plan, "idx_jobs_repo (repo=?)") || strings.Contains(plan, "SCAN j") {
 		t.Fatalf("attribution plan still reads the whole repo:\n%s", plan)
 	}
-	if strings.Count(plan, "idx_jobs_repo_pr_created")+strings.Count(plan, "idx_jobs_implement_repo_pr_created") < 3 {
-		t.Fatalf("attribution plan does not seek repo + pull request in all three subqueries:\n%s", plan)
+	// The requester and pull-request subqueries read every job type and seek
+	// the new index; the acting-role subquery reads implement jobs only and
+	// stays on the implement-only partial index.
+	if strings.Count(plan, "INDEX idx_jobs_repo_pr_created (repo=? AND pull_request=?)") != 2 ||
+		strings.Count(plan, "INDEX idx_jobs_implement_repo_pr_created (repo=? AND pull_request=?)") != 1 {
+		t.Fatalf("attribution plan does not seek the expected index in each subquery:\n%s", plan)
 	}
 }
