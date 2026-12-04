@@ -657,7 +657,13 @@ func (s *Store) ListReviewJobsForPullRequests(ctx context.Context, repo string, 
 // pull request, newest first. It serves the #2171 router's dedup decision, so
 // it reads the indexed repo/pull_request projection rather than every payload.
 func (s *Store) ListReviewJobsForPullRequest(ctx context.Context, repo string, pullRequest int) ([]Job, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT `+jobColumns+` FROM jobs
+	return reviewJobsForPullRequest(ctx, s.db, repo, pullRequest)
+}
+
+func reviewJobsForPullRequest(ctx context.Context, q interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}, repo string, pullRequest int) ([]Job, error) {
+	rows, err := q.QueryContext(ctx, `SELECT `+jobColumns+` FROM jobs
 		WHERE type = 'review' AND lower(repo) = ? AND pull_request = ?
 		ORDER BY created_at DESC, id DESC`, strings.ToLower(strings.TrimSpace(repo)), pullRequest)
 	if err != nil {

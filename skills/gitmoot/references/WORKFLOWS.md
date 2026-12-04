@@ -86,7 +86,20 @@ refused rather than built under another policy or fetched from GitHub.
 
    `gitmoot review level --repo owner/repo --pr 42` says whether the head needs
    a review before merge; a `level2_background` head merges first and is
-   reviewed after, with `--post-merge`. The level never drops below an earlier
+   reviewed after, with `--post-merge`. If every review at that exact head,
+   of any purpose or part, has settled and every verdict among them is an
+   executed approval with no P0/P1 severity and no open P0/P1 finding, the
+   post-merge request attaches to the current one (the one its wake
+   resolves; `verdict_exists`, `pre_merge_review` naming that job): no second
+   review runs, and its findings are not filed again. This is checked again
+   when the wait is committed. A blocking verdict from any reviewer or part,
+   an open P0/P1 finding from any review (a failed one included), a review
+   still running or one that ran no checks, an existing post-merge review or
+   claim for the head, or a request with
+   instructions, `--full`, `--campaign`, `--reviewer`, `--runtime`,
+   `--model`, `--effort`, `--session`, `--exec-backend`, `--exec-provider`,
+   `--supersede`, `--no-execution`, evidence or related pull requests takes
+   the normal post-merge path. The level never drops below an earlier
    judgement of the same pull request (`ratchet`, naming that decision).
 
 3. Keep working. Gitmoot wakes your role when the verdict is saved: a

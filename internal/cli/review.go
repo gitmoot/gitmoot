@@ -72,6 +72,9 @@ type reviewRequestOutput struct {
 	// Supersedes names the settled part-review job this dispatch replaces
 	// (#2405); its verdict keeps blocking until this job lands its own.
 	Supersedes string `json:"supersedes,omitempty"`
+	// PreMergeReview names the pre-merge review whose saved verdict answers
+	// this post-merge request at the same head (#2854): no new review is spent.
+	PreMergeReview string `json:"pre_merge_review,omitempty"`
 	// RelatedPRs names each related pull request and the exact head whose tree
 	// the review receives read-only (#2509).
 	RelatedPRs    []workflow.ReviewRelatedPR `json:"related_prs,omitempty"`
@@ -232,7 +235,7 @@ func runReviewRequest(args []string, stdout, stderr io.Writer) int {
 	fs.StringVar(&opts.execBackend, "exec-backend", "", "execution backend for this review: local or remote (default local)")
 	fs.StringVar(&opts.execProvider, "exec-provider", "", "remote provider for this review: e2b (default), sandboxd or sandboxd-linux; a sandboxd provider implies --exec-backend remote and requires its [remote_exec.sandboxd] or [remote_exec.sandboxd-linux] section")
 	fs.BoolVar(&opts.full, "full", false, "review the full diff against the PR base even when a prior verdict at an ancestor head could bound the review")
-	fs.BoolVar(&opts.postMerge, "post-merge", false, "review an already-merged head; findings become follow-ups instead of blocking a merge")
+	fs.BoolVar(&opts.postMerge, "post-merge", false, "review an already-merged head; findings become follow-ups instead of blocking a merge. A plain request at a head with an executed pre-merge verdict attaches to that verdict instead of reviewing the same tree again")
 	fs.StringVar(&opts.part, "part", "", "one part of a split review of the same head: a slug of letters, digits and dashes (e.g. mm-12-mm-15)")
 	fs.StringVar(&opts.supersede, "supersede", "", "re-review at the same head: the settled review (of this --part, or the whole-head review without --part) whose verdict this request replaces once it lands; it must be blocking, an approval whose reviewer declared no evidence mode (stored static_only by default), or an approval while the findings ledger still lists obligations at that head (see gitmoot findings --at-head); same reviewer only; requires --reason")
 	fs.StringVar(&opts.supersedeReason, "reason", "", "why --supersede re-reviews the part; recorded on both runs")
@@ -573,6 +576,19 @@ func requestReview(ctx context.Context, store *db.Store, opts reviewRequestOptio
 		SelectedActionReason: reviewRequestSelectedActionReason(opts.purpose),
 		ExecutionPath:        reviewRequestExecutionPath,
 		DaemonRunning:        daemonRunning,
+	}
+	// A plain post-merge request at a head that already holds an executed
+	// pre-merge verdict attaches to that verdict (#2854) before any claim:
+	// the merged tree is the tree it reviewed.
+	source, err := postMergeAttachSource(ctx, store, opts, repo.FullName(), head, noExecution, evidence != nil || len(related) > 0)
+	if err != nil {
+		return reviewRequestOutput{}, err
+	}
+	if source.ID != "" {
+		attached, ok, err := finishPostMergeAttach(ctx, store, output, source, opts)
+		if err != nil || ok {
+			return attached, err
+		}
 	}
 	// The claim is taken on a job id minted here. The claim row — NOT the jobs
 	// row — is the mutual exclusion: dispatch takes seconds (worktree allocation,
@@ -1128,6 +1144,14 @@ func subscribeReviewRequester(ctx context.Context, store *db.Store, output *revi
 // `gitmoot org await review` keeps the bare key and its any-purpose semantics;
 // the producer resolves both.
 func subscribeRoleToReviewVerdict(ctx context.Context, store *db.Store, role string, repo string, pullRequest int, headSHA string, purpose string, ttl time.Duration) (int64, []string, error) {
+	return subscribeRoleToReviewVerdictWhen(ctx, store, role, repo, pullRequest, headSHA, purpose, ttl, nil)
+}
+
+// subscribeRoleToReviewVerdictWhen is subscribeRoleToReviewVerdict that, with
+// pre set, commits only when pre holds in the subscription's own transaction,
+// and otherwise returns an error matching db.ErrAwaitedFactPreconditionFailed
+// with nothing written.
+func subscribeRoleToReviewVerdictWhen(ctx context.Context, store *db.Store, role string, repo string, pullRequest int, headSHA string, purpose string, ttl time.Duration, pre *db.AwaitedFactPrecondition) (int64, []string, error) {
 	verdictKey, err := db.ReviewRequestSubjectKey(repo, pullRequest, headSHA, purpose)
 	if err != nil {
 		return 0, nil, err
@@ -1147,16 +1171,21 @@ func subscribeRoleToReviewVerdict(ctx context.Context, store *db.Store, role str
 	if err != nil {
 		return 0, nil, err
 	}
+	// A conditional subscription always reaches the commit-time check: an
+	// existing wait must not stand in for it. A check that fails writes
+	// nothing, so the deadline is not extended either; one that holds
+	// satisfies the wait at once, which makes the extension moot.
 	for _, fact := range waiting {
-		if fact.SubjectKind == db.AwaitedFactSubjectReviewVerdict && fact.SubjectKey == verdictKey {
+		if pre == nil && fact.SubjectKind == db.AwaitedFactSubjectReviewVerdict && fact.SubjectKey == verdictKey {
 			return fact.ID, nil, nil
 		}
 	}
 	fact, skipped, err := store.SubscribeAwaitedFact(ctx, db.AwaitedFactSubscription{
-		WaiterRole:  role,
-		SubjectKind: db.AwaitedFactSubjectReviewVerdict,
-		SubjectKey:  verdictKey,
-		Deadline:    time.Now().UTC().Add(ttl),
+		WaiterRole:   role,
+		SubjectKind:  db.AwaitedFactSubjectReviewVerdict,
+		SubjectKey:   verdictKey,
+		Deadline:     time.Now().UTC().Add(ttl),
+		Precondition: pre,
 	})
 	if err != nil {
 		return 0, nil, fmt.Errorf("subscribe %s to the verdict: %w", role, err)
@@ -1670,6 +1699,9 @@ func printReviewRequestOutput(w io.Writer, output reviewRequestOutput) {
 	}
 	if output.Verdict != "" {
 		fmt.Fprintf(w, "verdict: %s (already saved; no new review spent)\n", output.Verdict)
+	}
+	if output.PreMergeReview != "" {
+		fmt.Fprintf(w, "post-merge: answered by pre-merge review %s at this exact head\n", output.PreMergeReview)
 	}
 	if output.Baseline != "" {
 		fmt.Fprintf(w, "baseline: %s (delta review; prior findings carried)\n", output.Baseline)

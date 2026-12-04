@@ -45,7 +45,31 @@ type AwaitedFactSubscription struct {
 	SubjectKind string
 	SubjectKey  string
 	Deadline    time.Time
+	// Precondition, when set on a review verdict subscription, commits it only
+	// if Check holds inside the same write transaction, after the INSERT took
+	// the write lock; otherwise nothing is written and the call returns
+	// ErrAwaitedFactPreconditionFailed (#2854). A caller that decides from the
+	// pull request's reviews and the verdict that answers the key can then
+	// never commit a wake its decision no longer supports.
+	Precondition *AwaitedFactPrecondition
 }
+
+// AwaitedFactPrecondition is checked under the subscription's write lock.
+// When AbsentReviewRequest names a review request subject key, a claim row
+// for it fails the precondition. Check then receives the id of the job whose
+// verdict answers the subscription key (empty when none does) and every
+// review job of Repo#PullRequest, newest first; it must be a pure function of
+// those arguments.
+type AwaitedFactPrecondition struct {
+	Repo                string
+	PullRequest         int
+	AbsentReviewRequest string
+	Check               func(canonicalJobID string, reviewJobs []Job) bool
+}
+
+// ErrAwaitedFactPreconditionFailed reports that an AwaitedFactSubscription's
+// precondition did not hold at commit; nothing was committed.
+var ErrAwaitedFactPreconditionFailed = errors.New("awaited fact subscription precondition no longer holds")
 
 // AwaitedFactWakePayload is the durable outbox representation. SubjectKey is
 // always produced by the same constructor used by subscriptions and review
@@ -302,6 +326,33 @@ RETURNING id`, request.WaiterRole, request.SubjectKind, request.SubjectKey, requ
 	if err := row.Scan(&id); err != nil {
 		return AwaitedFact{}, nil, err
 	}
+	if pre := request.Precondition; pre != nil {
+		if request.SubjectKind != AwaitedFactSubjectReviewVerdict {
+			return AwaitedFact{}, nil, fmt.Errorf("a subscription precondition applies only to review verdict subscriptions, not %q", request.SubjectKind)
+		}
+		// The INSERT above holds the write lock, so no producer or enqueue
+		// commits between this check and the resolution below.
+		if key := pre.AbsentReviewRequest; key != "" {
+			var claimed int
+			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM review_requests WHERE subject_key = ?`, key).Scan(&claimed); err != nil {
+				return AwaitedFact{}, nil, err
+			}
+			if claimed != 0 {
+				return AwaitedFact{}, nil, ErrAwaitedFactPreconditionFailed
+			}
+		}
+		jobID, _, _, _, err := canonicalReviewVerdictTx(ctx, tx, request.SubjectKey, s.blockingSeverityFor)
+		if err != nil {
+			return AwaitedFact{}, nil, err
+		}
+		jobs, err := reviewJobsForPullRequest(ctx, tx, pre.Repo, pre.PullRequest)
+		if err != nil {
+			return AwaitedFact{}, nil, err
+		}
+		if !pre.Check(jobID, jobs) {
+			return AwaitedFact{}, nil, ErrAwaitedFactPreconditionFailed
+		}
+	}
 	detail, ok, skipped, err := canonicalAwaitedFactTx(ctx, tx, request.SubjectKind, request.SubjectKey, s.blockingSeverityFor)
 	if err != nil {
 		return AwaitedFact{}, nil, err
@@ -335,64 +386,83 @@ type HeadlessReviewSkip struct {
 func canonicalAwaitedFactTx(ctx context.Context, tx *sql.Tx, kind, key string, blockingSeverity func(repo string) string) (string, bool, []HeadlessReviewSkip, error) {
 	switch kind {
 	case AwaitedFactSubjectReviewVerdict:
-		repo, pullRequest, headSHA, err := parseReviewVerdictSubjectKey(key)
-		if err != nil {
-			return "", false, nil, err
-		}
-		wantPurpose := reviewVerdictKeyPurpose(key)
-		rows, err := tx.QueryContext(ctx, `
+		_, detail, ok, skipped, err := canonicalReviewVerdictTx(ctx, tx, key, blockingSeverity)
+		return detail, ok, skipped, err
+	default:
+		return "", false, nil, fmt.Errorf("unsupported awaited fact subject kind %q", kind)
+	}
+}
+
+// CanonicalReviewVerdictJob names the job whose verdict answers a review
+// verdict subject key: the same job a subscription to that key is satisfied
+// from, so a caller that reports it and subscribes reports what the wake
+// says (#2854). An empty id means no verdict answers the key yet.
+func (s *Store) CanonicalReviewVerdictJob(ctx context.Context, subjectKey string) (string, error) {
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return "", err
+	}
+	defer tx.Rollback()
+	jobID, _, _, _, err := canonicalReviewVerdictTx(ctx, tx, subjectKey, s.blockingSeverityFor)
+	return jobID, err
+}
+
+func canonicalReviewVerdictTx(ctx context.Context, tx *sql.Tx, key string, blockingSeverity func(repo string) string) (string, string, bool, []HeadlessReviewSkip, error) {
+	repo, pullRequest, headSHA, err := parseReviewVerdictSubjectKey(key)
+	if err != nil {
+		return "", "", false, nil, err
+	}
+	wantPurpose := reviewVerdictKeyPurpose(key)
+	rows, err := tx.QueryContext(ctx, `
 SELECT id, agent, payload, externally_driven
 FROM jobs
 WHERE type = 'review' AND state = 'succeeded' AND lower(repo) = ? AND pull_request = ?
 ORDER BY updated_at DESC, id DESC`, repo, pullRequest)
-		if err != nil {
-			return "", false, nil, err
-		}
-		defer rows.Close()
-		// The scan is keyed to ONE repo, but reviewVerdictFact consults the resolver
-		// per row and the resolver re-reads config from disk on every call (it must,
-		// to track a live edit). Left unmemoised this is O(history) filesystem reads
-		// while holding the transaction. Resolve once here: one fresh read per
-		// transaction, which is the same freshness the single-row producer path gets.
-		scanSeverity := blockingSeverity(repo)
-		memoized := func(string) string { return scanSeverity }
-		var skipped []HeadlessReviewSkip
-		for rows.Next() {
-			var jobID, agent, payload string
-			var externallyDriven bool
-			if err := rows.Scan(&jobID, &agent, &payload, &externallyDriven); err != nil {
-				return "", false, nil, err
-			}
-			// The headless case is captured BEFORE reviewVerdictFact, because that
-			// helper folds an empty head in with three unrelated rejections and
-			// returns a bare false, so a row skipped for want of a head is
-			// indistinguishable there from malformed junk. It is deliberately not
-			// loosened: its job is to decide whether a row IS a verdict.
-			//
-			// This uses the package's own decode and isFanOut rather than
-			// re-stating their conditions, so it adds no second copy of that rule.
-			var decoded reviewVerdictPayload
-			if err := json.Unmarshal([]byte(payload), &decoded); err == nil &&
-				decoded.Result != nil && !decoded.isFanOut() &&
-				decoded.Repo != "" && decoded.PullRequest > 0 &&
-				strings.TrimSpace(decoded.HeadSHA) == "" {
-				skipped = append(skipped, HeadlessReviewSkip{JobID: jobID, ExternallyDriven: externallyDriven})
-			}
-			fact, ok := reviewVerdictFact(jobID, agent, "succeeded", payload, memoized)
-			// The recheck must answer the SAME question the subscription asks. A
-			// purpose-scoped key asks "reviewed for this purpose at this head",
-			// so matching the head alone lets a code verdict satisfy a security
-			// waiter that subscribes after it — the producer-side hole closed at
-			// resolveAwaitedReviewFactTx, reopened through the subscribe door
-			// (#2172 review round 2).
-			if ok && fact.headSHA == headSHA && reviewPayloadServesPurpose(decoded, wantPurpose) {
-				return fact.detail, true, skipped, nil
-			}
-		}
-		return "", false, skipped, rows.Err()
-	default:
-		return "", false, nil, fmt.Errorf("unsupported awaited fact subject kind %q", kind)
+	if err != nil {
+		return "", "", false, nil, err
 	}
+	defer rows.Close()
+	// The scan is keyed to ONE repo, but reviewVerdictFact consults the resolver
+	// per row and the resolver re-reads config from disk on every call (it must,
+	// to track a live edit). Left unmemoised this is O(history) filesystem reads
+	// while holding the transaction. Resolve once here: one fresh read per
+	// transaction, which is the same freshness the single-row producer path gets.
+	scanSeverity := blockingSeverity(repo)
+	memoized := func(string) string { return scanSeverity }
+	var skipped []HeadlessReviewSkip
+	for rows.Next() {
+		var jobID, agent, payload string
+		var externallyDriven bool
+		if err := rows.Scan(&jobID, &agent, &payload, &externallyDriven); err != nil {
+			return "", "", false, nil, err
+		}
+		// The headless case is captured BEFORE reviewVerdictFact, because that
+		// helper folds an empty head in with three unrelated rejections and
+		// returns a bare false, so a row skipped for want of a head is
+		// indistinguishable there from malformed junk. It is deliberately not
+		// loosened: its job is to decide whether a row IS a verdict.
+		//
+		// This uses the package's own decode and isFanOut rather than
+		// re-stating their conditions, so it adds no second copy of that rule.
+		var decoded reviewVerdictPayload
+		if err := json.Unmarshal([]byte(payload), &decoded); err == nil &&
+			decoded.Result != nil && !decoded.isFanOut() &&
+			decoded.Repo != "" && decoded.PullRequest > 0 &&
+			strings.TrimSpace(decoded.HeadSHA) == "" {
+			skipped = append(skipped, HeadlessReviewSkip{JobID: jobID, ExternallyDriven: externallyDriven})
+		}
+		fact, ok := reviewVerdictFact(jobID, agent, "succeeded", payload, memoized)
+		// The recheck must answer the SAME question the subscription asks. A
+		// purpose-scoped key asks "reviewed for this purpose at this head",
+		// so matching the head alone lets a code verdict satisfy a security
+		// waiter that subscribes after it — the producer-side hole closed at
+		// resolveAwaitedReviewFactTx, reopened through the subscribe door
+		// (#2172 review round 2).
+		if ok && fact.headSHA == headSHA && reviewPayloadServesPurpose(decoded, wantPurpose) {
+			return jobID, fact.detail, true, skipped, nil
+		}
+	}
+	return "", "", false, skipped, rows.Err()
 }
 
 // reviewVerdictFinding decodes one entry of a result's findings array.

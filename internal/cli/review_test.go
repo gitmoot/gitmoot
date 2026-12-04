@@ -983,10 +983,11 @@ func TestReviewSubscribeRecheckRespectsPurpose(t *testing.T) {
 }
 
 // #2266 review P1 (rounds 1-2): --post-merge shared the pre-merge claim key and
-// verdict history, so with ONE eligible reviewer a post-merge request either
-// attached to the pre-merge verdict or was refused as a review loop, and a
-// post-merge verdict blocked a later pre-merge review the same way. Each
-// question must get its own job from the same single reviewer, both ways.
+// verdict history, so with ONE eligible reviewer a post-merge request was
+// refused as a review loop, and a post-merge verdict blocked a later pre-merge
+// review the same way. A post-merge question the pre-merge verdict does not
+// answer (here it ran no checks, #2854) must get its own job from the same
+// single reviewer, both ways.
 func TestReviewRequestPostMergeDoesNotShareThePreMergeClaim(t *testing.T) {
 	home, store, head := reviewRouterHome(t)
 	ctx := context.Background()
@@ -1001,6 +1002,7 @@ func TestReviewRequestPostMergeDoesNotShareThePreMergeClaim(t *testing.T) {
 		t.Fatal(failure)
 	}
 	saveReviewRouterVerdict(t, store, preMerge.JobID)
+	setReviewVerdictEvidence(t, store, preMerge.JobID, "static_only")
 
 	postMerge, failure := runReviewRequestJSON(t, append(append([]string{}, base...), "--role", "joltra", "--post-merge")...)
 	if failure != "" {
