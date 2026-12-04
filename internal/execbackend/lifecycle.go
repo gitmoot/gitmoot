@@ -119,6 +119,9 @@ type Materials struct {
 	// repository's .git directory.
 	DiffBaseHEAD string
 	RemoteReview *RemoteReviewSource
+	// MergedTree, when set, is the whole source: two host-built parentless
+	// commits (#2861). It excludes SourceWorktree and RemoteReview.
+	MergedTree *MergedTreeSource
 }
 
 // RemoteReviewSource replaces host checkout/history preparation for E2B reviews.

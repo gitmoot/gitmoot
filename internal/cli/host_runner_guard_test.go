@@ -131,6 +131,10 @@ var hostRunnerAllowlist = map[string]hostRunnerAllowance{
 		rawCommands: 1,
 		reason:      "workspace push (#2678) applies the VM's bundle to the registered host clone, checks the commits descend from the recorded base and fast-forward-pushes only the workspace branch from the HOST with the host's own identity and credentials, so the VM never holds a GitHub token; it is host-side commit-out for a workspace, not a job, so there is no resolved backend runner",
 	},
+	"internal/cli/review_merged_tree_source.go:mergedTreeCacheGitEnv": {
+		rawCommands: 1,
+		reason:      "merged-tree upload (#2861) builds the review source in the daemon-owned bare cache under ~/.gitmoot/review-sources on the HOST, with the host's own GitHub credential, so the E2B sandbox receives only scrubbed parentless commits and never a token; it prepares the upload before any backend runs, so there is no resolved job runner to inherit",
+	},
 }
 
 func TestJobPathsDoNotHardcodeHostRunners(t *testing.T) {

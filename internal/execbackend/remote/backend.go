@@ -424,6 +424,12 @@ func (b *Backend) SyncIn(ctx context.Context, instance *execbackend.Instance, ma
 	if err != nil {
 		return err
 	}
+	if materials.MergedTree != nil {
+		if materials.SourceWorktree != "" || materials.RemoteReview != nil {
+			return errors.New("merged-tree review source cannot also name a host worktree or a remote source")
+		}
+		return b.syncMergedTree(ctx, instance, state, materials.MergedTree)
+	}
 	if materials.RemoteReview != nil {
 		if materials.SourceWorktree != "" {
 			return errors.New("remote review source cannot also name a host worktree")
@@ -509,6 +515,35 @@ func (b *Backend) SyncIn(ctx context.Context, instance *execbackend.Instance, ma
 	}
 	state.hostBase = hostBase
 	instance.BaseHEAD = hostBase
+	return nil
+}
+
+// syncMergedTree ships the two host-built commits of a merged-tree review
+// (#2861) through the same objects-only archive as a worktree sync, and checks
+// out the merged commit tracking the base commit, so `git diff @{upstream}`
+// is exactly what merging the pull request now changes.
+func (b *Backend) syncMergedTree(ctx context.Context, instance *execbackend.Instance, state *sandboxState, source *execbackend.MergedTreeSource) error {
+	if strings.TrimSpace(source.History) == "" || source.Head == "" || source.Base == "" || source.Head == source.Base {
+		return errors.New("merged-tree review source requires its export and two distinct commits")
+	}
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if err := uploadWorkspaceArchive(ctx, state.envd, syncArchivePath, source.History, nil); err != nil {
+		return fmt.Errorf("upload merged-tree review source: %w", err)
+	}
+	result, err := runEnvd(ctx, state.envd, e2b.StartRequest{
+		Name: "sh",
+		Args: []string{"-c", syncWorkspaceScript, "gitmoot-sync", source.Head, source.Base},
+		Dir:  "/home/user",
+	})
+	if err != nil {
+		return fmt.Errorf("initialize merged-tree review workspace: %w", err)
+	}
+	if remoteHead := strings.TrimSpace(result.Stdout); remoteHead != source.Head {
+		return fmt.Errorf("initialize merged-tree review workspace: HEAD %q is not the merged commit %s", remoteHead, source.Head)
+	}
+	state.hostBase = source.Head
+	instance.BaseHEAD = source.Head
 	return nil
 }
 

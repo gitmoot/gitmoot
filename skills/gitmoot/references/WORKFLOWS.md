@@ -31,6 +31,45 @@ An omp reviewer's `--session` is a UUID or `fresh:<suffix>`; omp starts a fresh
 session for every run. The daemon picks queued reviews up; `gitmoot daemon
 status` shows that it is running.
 
+### Reviews that need a remote toolchain
+
+A repository whose checks need tools only a sandbox image has sends every
+review to that sandbox:
+
+```toml
+[repos."owner/repo".review]
+checks_backend = "remote"
+checks_provider = "e2b"            # or "sandboxd"; default e2b
+checks_template = "repo-review-v1" # the image with the toolchain
+# Optional, e2b only: upload a merged tree instead of letting the sandbox fetch.
+checks_upload = "merged-tree"
+checks_upload_exclude = ["output/"]                  # paths from the repo root
+checks_upload_gate_command = "/abs/path/upload-gate" # must exit 0 to upload
+```
+
+With `checks_upload = "merged-tree"` the sandbox gets no GitHub access. The
+daemon fetches the pull request's exact head and the tip of its target branch
+into `~/.gitmoot/review-sources/<owner>/<repo>.git`, merges them, and refuses
+the review when they conflict. An already merged pull request is shown as its
+own head against its merge base instead. The excluded paths are removed from
+both trees, then the gate command runs once per uploaded commit, with
+`GIT_DIR` set to that cache and the commit as `$1`. If either run exits
+non-zero or times out, the review is refused and nothing is uploaded. The
+sandbox receives two commits with no parents: `HEAD` is the merge, and
+`@{upstream}` is the target-branch tip, so `git diff @{upstream} HEAD` is the
+pull request's change. The reviewer's brief explains that `HEAD` is not the
+reviewed head SHA. A follow-up review that would normally be scoped to the
+files changed since the last round reviews the whole `git diff @{upstream}
+HEAD` instead, and accounts for each prior finding, because the commits a
+scoped diff names are not uploaded. A scope the requester stated, such as a
+review part, still applies to that diff. Exclude entries are literal paths from
+the repository root, whitespace included; a trailing `/` names a directory,
+and an empty entry is an error; the gate path is used exactly as written. The
+upload policy (`checks_upload`, `checks_upload_exclude`,
+`checks_upload_gate_command`) is fixed when the review is routed: if the
+configuration later changes or drops any of them, the queued review is
+refused rather than built under another policy or fetched from GitHub.
+
 ## A seat's pull request, from push to merge
 
 1. Write the change on your branch, push it, open the pull request.

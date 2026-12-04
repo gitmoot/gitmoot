@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/gitmoot/gitmoot/internal/config"
@@ -111,12 +112,50 @@ func (r reviewChecksRoute) runtimeError(paths config.Paths, agentName, runtimeNa
 	return nil
 }
 
-// routed reports whether payload already carries exactly this route.
+// routed reports whether payload already carries exactly this route,
+// including its whole upload policy and, for a merged-tree upload, the
+// workspace notice.
 func (r reviewChecksRoute) routed(payload workflow.JobPayload) bool {
 	backend, set := payload.ExecBackendOverride()
 	return set && strings.TrimSpace(backend) == string(execbackend.Remote) && payload.ReviewChecksRouted &&
-		strings.TrimSpace(payload.ExecProvider) == r.provider && strings.TrimSpace(payload.ExecTemplate) == r.Template
+		strings.TrimSpace(payload.ExecProvider) == r.provider && strings.TrimSpace(payload.ExecTemplate) == r.Template &&
+		uploadPolicyMatches(payload, r.ReviewChecksRoute) &&
+		(r.Upload != config.ReviewChecksUploadMergedTree || strings.Contains(payload.Instructions, mergedTreeReviewNotice))
 }
+
+// uploadPolicyMatches reports whether the upload policy payload was routed
+// with (#2861) is exactly route's: mode, excluded paths in order, and gate.
+func uploadPolicyMatches(payload workflow.JobPayload, route config.ReviewChecksRoute) bool {
+	return payload.ReviewChecksUpload == route.Upload &&
+		slices.Equal(payload.ReviewChecksUploadExclude, route.UploadExclude) &&
+		payload.ReviewChecksUploadGate == route.UploadGateCommand
+}
+
+// uploadPolicyChangedError refuses a review routed with an upload policy its
+// repository's configuration no longer sets. Neither the routed nor the
+// current policy is applied: the routed one may name a gate or exclusions the
+// operator withdrew, and the current one is not the policy the review was
+// admitted under.
+func uploadPolicyChangedError(repo string) error {
+	return fmt.Errorf("review of %s was routed with a checks_upload policy (checks_upload, checks_upload_exclude, checks_upload_gate_command) that its configuration no longer sets; re-dispatch it", repo)
+}
+
+// mergedTreeReviewNotice tells a reviewer of a merged-tree upload (#2861) what
+// its workspace is, so a HEAD that is not the dispatched head and parentless
+// commits read as the design rather than as a broken checkout. The workspace
+// cannot reproduce a follow-up's generated delta comparison (its commits are
+// not uploaded, and rebuilding it over the scrubbed target misstates the
+// change, #2865 round 3), so the notice replaces generated baselines and diff
+// commands with the whole delivered comparison and asks for an explicit
+// account of each named finding. A scope the requester stated (a part, a
+// package) still applies to that comparison (#2865 round 4).
+const mergedTreeReviewNotice = "MERGED-TREE WORKSPACE (#2861): the workspace is not a clone; both commits in it are parentless, with the repository's excluded paths removed, and their messages name the original SHAs. " +
+	"HEAD is this pull request's exact head merged into the current tip of its target branch (for an already merged pull request: its head), and its upstream (@{upstream}) is that tip (or its merge base). " +
+	"`git diff @{upstream} HEAD` is what merging the pull request changes now. " +
+	"Any baseline commit, delta file list or diff command generated elsewhere in these instructions (for example `git diff <merge-base> <head> -- <file>`) names commits that are not in this workspace: review that whole comparison in their place. " +
+	"A scope the requester stated (for example a review part, or a message limiting the review to a package) still applies: apply it to that comparison. " +
+	"For every prior finding these instructions name, state whether it is still present, fixed, or no longer applicable because its code is absent from that comparison (for example the target branch already made the change); never carry one forward unchecked. " +
+	"HEAD's own SHA differs from the dispatched head by design: never report that, the missing history, or the excluded paths as findings, and report the dispatched head in your verdict."
 
 // routeReviewChecks applies the repository's checks routing to a review job
 // before its backend is resolved. Every review reaches the worker here,
@@ -153,6 +192,12 @@ func (w jobWorker) routeReviewChecks(ctx context.Context, job db.Job, payload wo
 			return job, payload, true, err
 		}
 	}
+	// A review keeps the upload policy it was routed with: one whose
+	// configured policy changed or was removed since is refused, never
+	// rebuilt from another source.
+	if payload.ReviewChecksUpload != "" && !uploadPolicyMatches(payload, route.ReviewChecksRoute) {
+		return job, payload, true, uploadPolicyChangedError(payload.Repo)
+	}
 	if route.routed(payload) {
 		return job, payload, true, nil
 	}
@@ -164,6 +209,12 @@ func (w jobWorker) routeReviewChecks(ctx context.Context, job db.Job, payload wo
 	// disk guard's undo-to-local applies to it.
 	payload.PolicyRoutedReview = false
 	payload.DiskGuardRouted = false
+	payload.ReviewChecksUpload = route.Upload
+	payload.ReviewChecksUploadExclude = slices.Clone(route.UploadExclude)
+	payload.ReviewChecksUploadGate = route.UploadGateCommand
+	if route.Upload == config.ReviewChecksUploadMergedTree && !strings.Contains(payload.Instructions, mergedTreeReviewNotice) {
+		payload.Instructions = strings.TrimSpace(payload.Instructions + "\n\n" + mergedTreeReviewNotice)
+	}
 	encoded, err := json.Marshal(payload)
 	if err != nil {
 		return job, payload, true, err
