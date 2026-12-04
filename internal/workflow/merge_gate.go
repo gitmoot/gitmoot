@@ -1176,28 +1176,32 @@ func (g PolicyMergeGate) ensureFinalReviewCaptured(ctx context.Context, request 
 	}
 	// THE SAME VERDICT SELECTION DISCHARGES A STOP-ROUND DEFERRAL (#2814). A
 	// succeeded, pre-merge active review at this head whose stop round deferred a
-	// finding continuing a prior uid into a filed issue discharges that uid here.
-	// No ordering is decided anew: an active review at this head that still
-	// objects is blocking and refuses the merge on its own below, and a
-	// superseded or retried review is already out of activeAtHead by the
-	// supersession above. Rows at other heads never enter reviewsAtHead, so a
-	// deferral discharges only the head it was made at.
+	// finding continuing a prior uid into a filed issue discharges that uid here,
+	// unless any active review at this head still holds that uid open in its
+	// current verdict (stopRoundDischargedAtHead). A superseded or retried review
+	// is already out of activeAtHead by the supersession above, and rows at other
+	// heads never enter reviewsAtHead, so a deferral discharges only the head it
+	// was made at. A queued or running review at this head needs nothing here:
+	// the state scan below returns pending for it, and a discharge only removes a
+	// ledger refusal, so it cannot turn that pending into a pass.
+	//
+	// The discharge reads only the current verdicts the gate itself trusts, never
+	// the ledger's observation rows: an objection's ledger row can be written
+	// after its verdict is terminal, and a job retried in place keeps its stale
+	// rows under the same id, so neither ledger write timing nor a retried job's
+	// stale rows can change which uids are discharged.
 	//
 	// The ledger check still runs before the state and verdict scans, exactly
 	// where it did relative to them; supersession, now computed first, returns
 	// no error, so which refusal is reported is unchanged.
-	activeIDs := map[string]bool{}
-	succeededAtHead := map[string]JobPayload{}
+	var filersAtHead, verdictsAtHead []JobPayload
 	for _, review := range activeAtHead {
-		activeIDs[review.job.ID] = true
+		verdictsAtHead = append(verdictsAtHead, review.payload)
 		if JobState(review.job.State) == JobSucceeded {
-			succeededAtHead[review.job.ID] = review.payload
+			filersAtHead = append(filersAtHead, review.payload)
 		}
 	}
-	stopRoundDischarged, err := stopRoundDischargedAtHead(ctx, g.Store, request.Repo, int64(request.PullRequest), headSHA, activeIDs, succeededAtHead)
-	if err != nil {
-		return err
-	}
+	stopRoundDischarged := stopRoundDischargedAtHead(request.Repo, filersAtHead, verdictsAtHead)
 	// #1822 findings ledger. A prior P1 or P2 that carries no observation at THIS
 	// head blocks acceptance, so a ledger hit ADDS an obligation rather than
 	// removing one. That is what keeps the ledger from becoming a reviewer's only

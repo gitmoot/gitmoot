@@ -898,12 +898,13 @@ func stopRoundP2Continuation(uid string, regression bool) string {
 }
 
 // With blocking_severity=P1, review X files a continuation of uid at H while
-// another review Y at H records uid OPEN there. Y's verdict folds to approval
-// under the threshold, so only the ledger can hold the merge: X's filing must
-// not discharge uid while Y is active, and does once Y is superseded.
+// another review Y at H holds uid open in its current verdict. Y's verdict
+// folds to approval under the threshold, so only the ledger can hold the
+// merge: X's filing must not discharge uid while Y is active, whether or not
+// Y's ledger rows are written yet, and does once Y is superseded.
 func TestReviewStopRoundFilingDoesNotDischargeAnotherActiveReviewsOpenRow(t *testing.T) {
 	const head = "efefefefefefefefefefefefefefefefefefefef"
-	setup := func(t *testing.T, yOutput func(uid string) string, yFiler *roundCapFiler) (*db.Store, string) {
+	setup := func(t *testing.T, yOutput func(uid string) string, yFiler *roundCapFiler, yLedger bool) (*db.Store, string) {
 		t.Helper()
 		store := openEngineStore(t)
 		uid := seedLocatorlessPriorP1(t, store, "1111111111111111111111111111111111111111")
@@ -913,7 +914,15 @@ func TestReviewStopRoundFilingDoesNotDischargeAnotherActiveReviewsOpenRow(t *tes
 		if _, filed := x.Result.RoundCap.FiledIssues()[0]; !filed {
 			t.Fatalf("X stamp = %+v, want a filed stop-round deferral", x.Result.RoundCap)
 		}
-		y := runStopRoundReviewIntoLedger(t, store, "stop-y", head, yOutput(uid), yFiler)
+		var y JobPayload
+		if yLedger {
+			y = runStopRoundReviewIntoLedger(t, store, "stop-y", head, yOutput(uid), yFiler)
+		} else {
+			y = runReviewAtHeadWithCaps(t, store, "stop-y", head, yOutput(uid), nil, 4, 6, yFiler)
+			if rows := ledgerRowsBy(t, store, "stop-y"); len(rows) != 0 {
+				t.Fatalf("Y ledger rows = %+v, want none: its ledger write has not happened yet", rows)
+			}
+		}
 		if y.Result.RoundCap != nil {
 			t.Fatalf("Y stamp = %+v, want none: Y holds uid open", y.Result.RoundCap)
 		}
@@ -923,23 +932,107 @@ func TestReviewStopRoundFilingDoesNotDischargeAnotherActiveReviewsOpenRow(t *tes
 		name    string
 		yOutput func(uid string) string
 		yFiler  *roundCapFiler
+		yLedger bool
 	}{
-		{name: "Y regression at P2", yOutput: func(uid string) string { return stopRoundP2Continuation(uid, true) }, yFiler: &roundCapFiler{}},
-		{name: "Y filing failed", yOutput: func(uid string) string { return stopRoundP2Continuation(uid, false) }, yFiler: &roundCapFiler{err: fmt.Errorf("github 502")}},
+		{name: "Y regression at P2", yOutput: func(uid string) string { return stopRoundP2Continuation(uid, true) }, yFiler: &roundCapFiler{}, yLedger: true},
+		{name: "Y regression at P2 before its ledger rows are written", yOutput: func(uid string) string { return stopRoundP2Continuation(uid, true) }, yFiler: &roundCapFiler{}},
+		{name: "Y filing failed", yOutput: func(uid string) string { return stopRoundP2Continuation(uid, false) }, yFiler: &roundCapFiler{err: fmt.Errorf("github 502")}, yLedger: true},
 	} {
 		t.Run(tc.name+" while active refuses", func(t *testing.T) {
-			store, uid := setup(t, tc.yOutput, tc.yFiler)
+			store, uid := setup(t, tc.yOutput, tc.yFiler, tc.yLedger)
 			setMergeGateJobTimestamps(t, store, "stop-x", sameSecond)
 			setMergeGateJobTimestamps(t, store, "stop-y", sameSecond)
 			requireLedgerRefusal(t, stopRoundGateAt(t, store, head, "P1"), uid, "active Y holds uid open at the head")
 		})
 	}
 	t.Run("superseded Y merges", func(t *testing.T) {
-		store, uid := setup(t, func(uid string) string { return stopRoundP2Continuation(uid, true) }, &roundCapFiler{})
+		store, uid := setup(t, func(uid string) string { return stopRoundP2Continuation(uid, true) }, &roundCapFiler{}, true)
 		setMergeGateJobTimestamps(t, store, "stop-y", sameSecond)
 		setMergeGateJobTimestamps(t, store, "stop-x", laterSecond)
 		if err := stopRoundGateAt(t, store, head, "P1"); err != nil {
 			t.Fatalf("Y is superseded by X, so X's filing must discharge %s at %s: %v", uid, head, err)
 		}
 	})
+}
+
+// ledgerRowsBy is every findings-ledger observation the round-cap PR's ledger
+// holds from observer job id.
+func ledgerRowsBy(t *testing.T, store *db.Store, id string) []db.ReviewFindingObservation {
+	t.Helper()
+	observations, err := store.ListReviewFindingObservations(context.Background(), roundCapRepo, 7)
+	if err != nil {
+		t.Fatalf("ListReviewFindingObservations: %v", err)
+	}
+	var rows []db.ReviewFindingObservation
+	for _, obs := range observations {
+		if obs.ObserverJob == id {
+			rows = append(rows, obs)
+		}
+	}
+	return rows
+}
+
+// Reviews X and Y at H each first recorded uid open at H (their filings
+// failed), then ended failed and were retried in place under the same job ids,
+// and both retries filed uid. The first attempts' open rows stay in the ledger
+// under X's and Y's ids, but neither current verdict holds uid open, so the
+// filings discharge uid and the merge goes through.
+func TestReviewStopRoundRetriedFilersStaleOpenRowsDoNotVetoEachOther(t *testing.T) {
+	ctx := context.Background()
+	const head = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+	store := openEngineStore(t)
+	uid := seedLocatorlessPriorP1(t, store, "1111111111111111111111111111111111111111")
+	seedStopRoundImplementer(t, store)
+	seedReviewedHeads(t, store, "h1", "h2", "h3", "h4", "h5")
+	filer := &roundCapFiler{}
+	mailbox := Mailbox{
+		store:               store,
+		resultCheckMode:     ResultChecksOff,
+		reviewRoundLimits:   func(string) (int, int) { return 4, 6 },
+		reviewFollowUpIssue: filer.file,
+	}
+	agent := shellAgent()
+	agent.Role = "reviewer"
+	for _, id := range []string{"stop-x", "stop-y"} {
+		first := runStopRoundReviewIntoLedger(t, store, id, head, stopRoundContinuation(uid, "", false), &roundCapFiler{err: fmt.Errorf("github 502")})
+		if first.Result.RoundCap != nil {
+			t.Fatalf("%s first attempt stamp = %+v, want none: its filing failed", id, first.Result.RoundCap)
+		}
+		stale := false
+		for _, obs := range ledgerRowsBy(t, store, id) {
+			if obs.State == db.FindingOpen && obs.HeadSHA == head && db.QualifyFindingUID(roundCapRepo, obs.FindingUID) == uid {
+				stale = true
+			}
+		}
+		if !stale {
+			t.Fatalf("%s ledger rows = %+v, want its first attempt's open row for %s at %s", id, ledgerRowsBy(t, store, id), uid, head)
+		}
+		if err := store.UpdateJobState(ctx, id, string(JobFailed)); err != nil {
+			t.Fatalf("fail %s: %v", id, err)
+		}
+		if _, err := RetryJob(ctx, store, id); err != nil {
+			t.Fatalf("RetryJob %s: %v", id, err)
+		}
+		if _, err := mailbox.Run(ctx, id, agent, &fakeDelivery{outputs: []string{stopRoundContinuation(uid, "", false)}}); err != nil {
+			t.Fatalf("retry Run %s: %v", id, err)
+		}
+		retried, err := store.GetJob(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		payload, err := unmarshalPayload(retried.Payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, filed := payload.Result.RoundCap.FiledIssues()[0]; !filed {
+			t.Fatalf("%s retried stamp = %+v, want a filed stop-round deferral", id, payload.Result.RoundCap)
+		}
+		if err := testEngine(store).RecordReviewFindingsToLedger(ctx, retried, payload); err != nil {
+			t.Fatalf("RecordReviewFindingsToLedger %s: %v", id, err)
+		}
+		setMergeGateJobTimestamps(t, store, id, sameSecond)
+	}
+	if err := stopRoundGateAt(t, store, head, "P1"); err != nil {
+		t.Fatalf("both active retries filed %s at %s, so their stale rows must not hold it: %v", uid, head, err)
+	}
 }
