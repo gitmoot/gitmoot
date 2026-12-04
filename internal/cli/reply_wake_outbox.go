@@ -174,7 +174,10 @@ func drainReplyWakeOutboxWithHealth(ctx context.Context, store wakeOutboxStore, 
 	// deliverable recipients are probed per group as before.
 	skipped := make(map[string]messageRecipientStatus)
 	recheck := make(map[string][]int64)
-	var recheckReady func(context.Context, string) (messageRecipientStatus, error)
+	// recheckReady keeps, per skipped recipient, the readiness callback of the
+	// batch that observed it, so its confirmation uses the same delivery
+	// snapshot rather than whichever batch resolved last.
+	recheckReady := make(map[string]func(context.Context, string) (messageRecipientStatus, error))
 
 	agedAttempted := len(obligations.AgedAttempted)
 	if agedAttempted > 0 {
@@ -300,9 +303,9 @@ func drainReplyWakeOutboxWithHealth(ctx context.Context, store wakeOutboxStore, 
 					}
 					if status.reason != "" && status.skipRestOfPass {
 						skipped[recipient] = status
+						recheckReady[recipient] = delivery.ready
 					}
 				}
-				recheckReady = delivery.ready
 			}
 			recipientHold := hold
 			if status.state == org.StateIdle || groupClaimed || status.reason != "" {
@@ -376,22 +379,27 @@ func drainReplyWakeOutboxWithHealth(ctx context.Context, store wakeOutboxStore, 
 			start = end
 		}
 	}
-	if len(recheck) > 0 && recheckReady != nil {
+	if len(recheck) > 0 {
 		recipients := slices.Sorted(maps.Keys(recheck))
 		recorder, canRecord := store.(interface {
 			DeferMessageNotifications(context.Context, []int64, string) error
 		})
 		for _, recipient := range recipients {
-			status, err := recheckReady(ctx, recipient)
+			status, err := recheckReady[recipient](ctx, recipient)
 			if err != nil {
 				return replyWakeOutboxHealth{}, err
 			}
+			// The fresh result also seeds the closing health pass.
+			skipped[recipient] = status
 			if status.reason == "" {
-				// Deliverable again: the next pass delivers these rows.
-				delete(skipped, recipient)
+				// Deliverable again: the next pass delivers these rows. An
+				// empty recorded reason suppresses a notice that would
+				// otherwise fall back to a row's historical reason.
+				for _, id := range recheck[recipient] {
+					deferredReasons[id] = ""
+				}
 				continue
 			}
-			skipped[recipient] = status
 			if !canRecord {
 				continue
 			}

@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -129,6 +130,55 @@ func TestReplyWakeDrainDoesNotRecordAReasonThatWentStaleMidPass(t *testing.T) {
 	}
 	if rows := pendingRowsFor(t, store, "lane"); len(rows) != 0 || wake.promptCalls != 4 {
 		t.Fatalf("after the next pass: lane pending=%d prompts=%d, want 0 and 4", len(rows), wake.promptCalls)
+	}
+}
+
+// orgFixtureFunc is an org provider whose snapshot is computed per call.
+type orgFixtureFunc func() org.Snapshot
+
+func (f orgFixtureFunc) Snapshot(context.Context) (org.Snapshot, error) { return f(), nil }
+
+func (orgFixtureFunc) Recycle(context.Context, org.RecycleRequest) error { return nil }
+
+// TestReplyWakeDrainConfirmedReadyRowsEarnNoNoticeFromAnOldReason: a skipped
+// batch whose recipient the closing probe finds deliverable must not send its
+// sender a deferral notice citing the reason an earlier pass recorded.
+func TestReplyWakeDrainConfirmedReadyRowsEarnNoNoticeFromAnOldReason(t *testing.T) {
+	f := newDeferralNoticeFixture(t, "agent:worker")
+	ctx := context.Background()
+	// Eleven messages: the first batch of ten is probed, the eleventh batch
+	// reuses that result and waits for the closing probe.
+	var last db.Message
+	var lastCreated time.Time
+	for range 11 {
+		last, lastCreated = f.send("owner", "worker")
+	}
+	rows, err := f.store.ListWakeOutbox(ctx, db.WakeOutboxStatePending)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range rows {
+		if row.SourceID == fmt.Sprint(last.ID) {
+			if err := f.store.DeferMessageNotifications(ctx, []int64{row.ID}, "notification deferred: an old reason"); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	f.bindWorker()
+	f.snapshot.Sessions["worker"] = org.SessionActivity{PaneID: "w1:p2", Agent: "claude"}
+	calls := 0
+	withOrgProvider(t, orgFixtureFunc(func() org.Snapshot {
+		calls++
+		if calls > 1 {
+			f.snapshot.Sessions["worker"] = org.SessionActivity{PaneID: "w1:p2", Agent: "omp"}
+		}
+		return f.snapshot
+	}))
+	f.tick(lastCreated.Add(messageDeferralNoticeAfter + time.Minute))
+	for _, notice := range f.notices() {
+		if strings.Contains(notice.Body, fmt.Sprintf("Your message %d ", last.ID)) {
+			t.Fatalf("confirmed-ready message earned a notice: %s", notice.Body)
+		}
 	}
 }
 
