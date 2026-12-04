@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/gitmoot/gitmoot/internal/db"
@@ -77,6 +78,21 @@ func (c *ReviewRoundCap) FiledIssue(index int) (string, bool) {
 		return "", false
 	}
 	return "", false
+}
+
+// forEachFiledDeferral visits each validated (finding index, issue URL) pair
+// recorded on the stamp in a single pass, skipping entries without a non-empty
+// issue URL.
+func (c *ReviewRoundCap) forEachFiledDeferral(fn func(index int, url string)) {
+	if c == nil {
+		return
+	}
+	limit := min(len(c.Deferred), len(c.Issues))
+	for i := 0; i < limit; i++ {
+		if url := strings.TrimSpace(c.Issues[i]); url != "" {
+			fn(c.Deferred[i], url)
+		}
+	}
 }
 
 // errFollowUpIssueNoURL is a filing that reported success without the issue's
@@ -411,12 +427,15 @@ func findingInDelta(wire reviewFindingWire, scope *ReviewScope) bool {
 // CONTINUES a prior uid would otherwise leave that uid holding the merge.
 //
 // THE DISCHARGE IS READ FROM THE VERDICTS AT head, NEVER WRITTEN TO THE LEDGER.
-// A uid is discharged only when a succeeded, non-post-merge review verdict at
-// exactly head carries a stop-round stamp that deferred a finding continuing
-// that uid with a filed issue URL. So a deferral at another head never
-// discharges this one, whenever it was written, and a uid that an observation
-// at head itself still records as open keeps holding the merge: two verdicts at
-// one head that disagree resolve to blocking.
+// At head, the newest succeeded non-post-merge review verdict that mentions a
+// uid decides: it discharges the uid when it stop-round-deferred a finding
+// continuing that uid with a filed issue URL, and blocks when it recorded the
+// uid open at head (or did both in the same verdict). Verdicts are ordered
+// newest-first by completion time (jobs.updated_at DESC), then creation time
+// (jobs.created_at DESC) and monotonic SQLite insertion order (jobs.rowid DESC,
+// as returned by ListReviewJobsForPullRequest). So an older failed-filing open
+// row at head is superseded by a newer deferral at head, a newer open row at
+// head beats an older deferral at head, and rows from other heads never count.
 func withoutStopRoundDeferrals(ctx context.Context, store *db.Store, repo string, pullRequest int64, head string, observations []db.ReviewFindingObservation, pending []LedgerObligation) ([]LedgerObligation, error) {
 	jobs, err := store.ListReviewJobsForPullRequest(ctx, repo, int(pullRequest))
 	if err != nil {
@@ -424,7 +443,13 @@ func withoutStopRoundDeferrals(ctx context.Context, store *db.Store, repo string
 	}
 	head = strings.TrimSpace(head)
 	repo = strings.TrimSpace(repo)
-	deferred := map[string]bool{}
+	type verdictAtHead struct {
+		job     db.Job
+		payload JobPayload
+	}
+	verdicts := make([]verdictAtHead, 0, len(jobs))
+	verdictJobIDs := make(map[string]bool, len(jobs))
+	hasStopStamp := false
 	for _, job := range jobs {
 		if job.State != string(JobSucceeded) {
 			continue
@@ -434,39 +459,72 @@ func withoutStopRoundDeferrals(ctx context.Context, store *db.Store, repo string
 			!strings.EqualFold(strings.TrimSpace(payload.HeadSHA), head) {
 			continue
 		}
-		stamp := payload.Result.RoundCap
+		verdicts = append(verdicts, verdictAtHead{job: job, payload: payload})
+		verdictJobIDs[job.ID] = true
+		if stamp := payload.Result.RoundCap; stamp != nil && stamp.Stop > 0 {
+			hasStopStamp = true
+		}
+	}
+	if !hasStopStamp {
+		return pending, nil
+	}
+	// Order newest-first by completion timestamp (UpdatedAt), then creation
+	// timestamp (CreatedAt), preserving ListReviewJobsForPullRequest's
+	// monotonic rowid DESC order on same-second ties.
+	sort.SliceStable(verdicts, func(i, j int) bool {
+		if verdicts[i].job.UpdatedAt != verdicts[j].job.UpdatedAt {
+			return verdicts[i].job.UpdatedAt > verdicts[j].job.UpdatedAt
+		}
+		return verdicts[i].job.CreatedAt > verdicts[j].job.CreatedAt
+	})
+	openByJob := map[string]map[string]bool{}
+	unmatchedOpenAtHead := map[string]bool{}
+	for _, obs := range observations {
+		if obs.State != db.FindingOpen || !strings.EqualFold(strings.TrimSpace(obs.HeadSHA), head) {
+			continue
+		}
+		observer := strings.TrimSpace(obs.ObserverJob)
+		if verdictJobIDs[observer] {
+			if openByJob[observer] == nil {
+				openByJob[observer] = map[string]bool{}
+			}
+			openByJob[observer][obs.FindingUID] = true
+		} else {
+			unmatchedOpenAtHead[obs.FindingUID] = true
+		}
+	}
+	// decision[uid] is true when the newest verdict at head mentioning uid
+	// discharged it via a filed stop-round deferral, and false when it recorded
+	// uid open. Once decided by a newer verdict, older verdicts cannot override.
+	decision := map[string]bool{}
+	for _, v := range verdicts {
+		for uid := range openByJob[v.job.ID] {
+			if _, decided := decision[uid]; !decided {
+				decision[uid] = false
+			}
+		}
+		stamp := v.payload.Result.RoundCap
 		if stamp == nil || stamp.Stop <= 0 {
 			continue
 		}
-		for _, index := range stamp.Deferred {
-			if _, filed := stamp.FiledIssue(index); !filed || index < 0 || index >= len(payload.Result.Findings) {
-				continue
+		stamp.forEachFiledDeferral(func(index int, _ string) {
+			if index < 0 || index >= len(v.payload.Result.Findings) {
+				return
 			}
-			wire, err := decodeReviewFinding(payload.Result.Findings[index])
+			wire, err := decodeReviewFinding(v.payload.Result.Findings[index])
 			if err != nil {
-				continue
+				return
 			}
-			// The store's own spelling rule (#1965): "#N-fM" names repo+"#N-fM".
-			if uid := strings.TrimSpace(wire.ContinuesUID); uid != "" {
-				deferred[uid] = true
-				if strings.HasPrefix(uid, "#") {
-					deferred[repo+uid] = true
+			for _, uid := range db.FindingUIDCandidates(repo, wire.ContinuesUID) {
+				if _, decided := decision[uid]; !decided {
+					decision[uid] = true
 				}
 			}
-		}
-	}
-	if len(deferred) == 0 {
-		return pending, nil
-	}
-	openAtHead := map[string]bool{}
-	for _, obs := range observations {
-		if obs.State == db.FindingOpen && strings.EqualFold(strings.TrimSpace(obs.HeadSHA), head) {
-			openAtHead[obs.FindingUID] = true
-		}
+		})
 	}
 	kept := make([]LedgerObligation, 0, len(pending))
 	for _, obligation := range pending {
-		if deferred[obligation.FindingUID] && !openAtHead[obligation.FindingUID] {
+		if decision[obligation.FindingUID] && !unmatchedOpenAtHead[obligation.FindingUID] {
 			continue
 		}
 		kept = append(kept, obligation)

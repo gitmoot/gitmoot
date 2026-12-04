@@ -418,10 +418,7 @@ func (s *Store) RecordReviewFindingObservation(ctx context.Context, obs ReviewFi
 		// still refused - a store that invented a uid would be worse than this bug
 		// - and the refusal now names every form it looked for, so the corrective
 		// spelling is in the error text instead of in someone's memory.
-		candidates := []string{uid}
-		if strings.HasPrefix(uid, "#") {
-			candidates = append(candidates, repo+uid)
-		}
+		candidates := FindingUIDCandidates(repo, uid)
 		resolved := ""
 		for _, candidate := range candidates {
 			var exists int
@@ -741,4 +738,19 @@ ORDER BY rowid`, []any{strings.TrimSpace(repo), pullRequest, observerJob, headSH
 			}
 			return obs, nil
 		})
+}
+
+// FindingUIDCandidates returns the candidate finding UIDs a continues_uid
+// citation may refer to in repo (#1965): the trimmed citation itself, plus
+// repo+uid when uid starts with "#". Returns nil when uid is blank.
+func FindingUIDCandidates(repo, uid string) []string {
+	uid = strings.TrimSpace(uid)
+	if uid == "" {
+		return nil
+	}
+	repo = strings.TrimSpace(repo)
+	if strings.HasPrefix(uid, "#") && repo != "" {
+		return []string{uid, repo + uid}
+	}
+	return []string{uid}
 }
