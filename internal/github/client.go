@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/url"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1006,28 +1007,63 @@ func (c *GhClient) SearchIssuesByTitle(ctx context.Context, repo Repository, tit
 // SearchIssuesByBody returns the repository's issues, open or closed, whose
 // body contains text as a phrase, from the first page of issue search (search
 // rate limit, not core). Pull requests are dropped; callers match exactly.
-func (c *GhClient) SearchIssuesByBody(ctx context.Context, repo Repository, text string) ([]Issue, error) {
+// complete is false when GitHub flags the result incomplete (a timed-out
+// search): a miss in it proves nothing.
+func (c *GhClient) SearchIssuesByBody(ctx context.Context, repo Repository, text string) (issues []Issue, complete bool, err error) {
 	if strings.TrimSpace(repo.FullName()) == "" {
-		return nil, fmt.Errorf("repository owner/name is required")
+		return nil, false, fmt.Errorf("repository owner/name is required")
 	}
 	text = strings.TrimSpace(text)
 	if text == "" {
-		return nil, fmt.Errorf("search text is required")
+		return nil, false, fmt.Errorf("search text is required")
 	}
 	var response struct {
-		Items []Issue `json:"items"`
+		Incomplete bool    `json:"incomplete_results"`
+		Items      []Issue `json:"items"`
 	}
 	query := fmt.Sprintf("repo:%s is:issue in:body %q", repo.FullName(), text)
 	if err := c.apiJSON(ctx, false, &response, "-X", "GET", "search/issues", "-f", "q="+query, "-f", "per_page=100"); err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	var matches []Issue
 	for _, issue := range response.Items {
 		if !issue.IsPullRequest {
-			matches = append(matches, issue)
+			issues = append(issues, issue)
 		}
 	}
-	return matches, nil
+	return issues, !response.Incomplete, nil
+}
+
+// ListNewestIssues returns the repository's most recently created issues, open
+// or closed, from one page of n issues and pull requests (pull requests are
+// then dropped). It is one core request, conditional when ETags are on.
+func (c *GhClient) ListNewestIssues(ctx context.Context, repo Repository, n int) ([]Issue, error) {
+	if strings.TrimSpace(repo.FullName()) == "" {
+		return nil, fmt.Errorf("repository owner/name is required")
+	}
+	args := []string{
+		"-X", "GET", endpoint(repo, "issues"),
+		"-f", "state=all",
+		"-f", "sort=created",
+		"-f", "direction=desc",
+		"-f", "per_page=" + strconv.Itoa(n),
+	}
+	var page []Issue
+	var err error
+	if conditionalEnabled() {
+		page, _, err = conditionalPageJSON[Issue](ctx, c, repo, args...)
+	} else {
+		page, err = apiPageJSON[Issue](ctx, c, args...)
+	}
+	if err != nil {
+		return nil, err
+	}
+	issues := make([]Issue, 0, len(page))
+	for _, issue := range page {
+		if !issue.IsPullRequest {
+			issues = append(issues, issue)
+		}
+	}
+	return issues, nil
 }
 
 func (c *GhClient) CreateIssue(ctx context.Context, input CreateIssueInput) (Issue, error) {
@@ -1051,32 +1087,44 @@ func (c *GhClient) CreateIssue(ctx context.Context, input CreateIssueInput) (Iss
 	return issue, nil
 }
 
-// attemptedLabelCreates is the (repo, label) pairs AddIssueLabels already tried
-// to create in this process. GhClient values are short-lived, so it is package
-// level. Skipping a repeat create is safe: the issue-labels POST auto-creates a
-// label deleted since (with GitHub's default colour).
-var attemptedLabelCreates = struct {
+// knownLabels is the (repo, label) pairs GitHub has confirmed exist in this
+// process: a create that succeeded or was refused as already_exists. Only those
+// skip the create POST, which on an existing label is a 422 that just spends
+// core quota. A create that failed any other way is not recorded, so the next
+// call tries again, and a label the issue-labels POST did not attach is
+// forgotten, so a label deleted since is created again. GhClient values are
+// short-lived, so it is package level.
+var knownLabels = struct {
 	sync.Mutex
 	seen map[string]struct{}
 }{seen: map[string]struct{}{}}
 
-// firstLabelCreateAttempt records repo/label and reports whether it is new.
-func firstLabelCreateAttempt(repo Repository, label string) bool {
-	key := repo.FullName() + "\x00" + label
-	attemptedLabelCreates.Lock()
-	defer attemptedLabelCreates.Unlock()
-	if _, ok := attemptedLabelCreates.seen[key]; ok {
-		return false
-	}
-	attemptedLabelCreates.seen[key] = struct{}{}
-	return true
+func knownLabelKey(repo Repository, label string) string {
+	return strings.ToLower(repo.FullName() + "\x00" + strings.TrimSpace(label))
 }
 
-// resetLabelCreateAttempts clears the label-create cache (tests).
-func resetLabelCreateAttempts() {
-	attemptedLabelCreates.Lock()
-	attemptedLabelCreates.seen = map[string]struct{}{}
-	attemptedLabelCreates.Unlock()
+func labelKnown(repo Repository, label string) bool {
+	knownLabels.Lock()
+	defer knownLabels.Unlock()
+	_, ok := knownLabels.seen[knownLabelKey(repo, label)]
+	return ok
+}
+
+func setLabelKnown(repo Repository, label string, known bool) {
+	knownLabels.Lock()
+	defer knownLabels.Unlock()
+	if known {
+		knownLabels.seen[knownLabelKey(repo, label)] = struct{}{}
+	} else {
+		delete(knownLabels.seen, knownLabelKey(repo, label))
+	}
+}
+
+// resetKnownLabels clears the label cache (tests).
+func resetKnownLabels() {
+	knownLabels.Lock()
+	knownLabels.seen = map[string]struct{}{}
+	knownLabels.Unlock()
 }
 
 func (c *GhClient) AddIssueLabels(ctx context.Context, repo Repository, issueNumber int64, labels []string) ([]string, error) {
@@ -1091,10 +1139,10 @@ func (c *GhClient) AddIssueLabels(ctx context.Context, repo Repository, issueNum
 		return nil, fmt.Errorf("no label to add to issue #%d", issueNumber)
 	}
 	// Creating the label first gives it gitmoot's color and description; a
-	// label that already exists refuses the create, which is fine. Each
-	// (repo, label) is attempted once per process to save core quota.
+	// label that already exists refuses the create, which is fine. A label
+	// GitHub already confirmed in this process skips the create (knownLabels).
 	for _, label := range labels {
-		if !firstLabelCreateAttempt(repo, label) {
+		if labelKnown(repo, label) {
 			continue
 		}
 		color, description := issueLabelMetadata(label)
@@ -1107,7 +1155,10 @@ func (c *GhClient) AddIssueLabels(ctx context.Context, repo Repository, issueNum
 		if description != "" {
 			args = append(args, "-f", "description="+description)
 		}
-		_, _ = c.run(ctx, true, args...)
+		result, err := c.run(ctx, true, args...)
+		if err == nil || strings.Contains(result.Stdout+"\n"+result.Stderr, "already_exists") {
+			setLabelKnown(repo, label, true)
+		}
 	}
 	args := []string{endpoint(repo, "issues", issueNumber, "labels")}
 	for _, label := range labels {
@@ -1117,7 +1168,13 @@ func (c *GhClient) AddIssueLabels(ctx context.Context, repo Repository, issueNum
 	if err := c.apiJSON(ctx, true, &current, args...); err != nil {
 		return nil, err
 	}
-	return issueLabelNames(current), nil
+	names := issueLabelNames(current)
+	for _, label := range labels {
+		if !slices.ContainsFunc(names, func(name string) bool { return strings.EqualFold(strings.TrimSpace(name), label) }) {
+			setLabelKnown(repo, label, false)
+		}
+	}
+	return names, nil
 }
 
 func issueLabelMetadata(label string) (string, string) {

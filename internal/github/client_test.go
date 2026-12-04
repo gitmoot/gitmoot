@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -338,7 +339,7 @@ func TestCreateIssueAppliesLabelsBestEffort(t *testing.T) {
 		},
 	}
 	client := GhClient{Runner: runner}
-	resetLabelCreateAttempts()
+	resetKnownLabels()
 
 	issue, err := client.CreateIssue(context.Background(), CreateIssueInput{
 		Repo:   Repository{Owner: "gitmoot", Name: "gitmoot"},
@@ -365,7 +366,7 @@ func TestCreateIssueAppliesLabelsBestEffort(t *testing.T) {
 // #2821: AddIssueLabels reports the labels the issue carries after the add, so
 // a caller that requires them can confirm them, and a failed add is an error.
 func TestAddIssueLabelsReportsTheIssueLabels(t *testing.T) {
-	resetLabelCreateAttempts()
+	resetKnownLabels()
 	repo := Repository{Owner: "gitmoot", Name: "gitmoot"}
 	runner := &fakeRunner{
 		results: []subprocess.Result{
@@ -390,10 +391,11 @@ func TestAddIssueLabelsReportsTheIssueLabels(t *testing.T) {
 	}
 }
 
-// AddIssueLabels POSTs a label create once per (repo, label) per process: a
-// repeat is a 422 that only burns core quota.
-func TestAddIssueLabelsCreatesEachLabelOncePerProcess(t *testing.T) {
-	resetLabelCreateAttempts()
+// AddIssueLabels skips the label create for a label GitHub already confirmed
+// in this process (#2841): a repeat is a 422 that only spends core quota.
+func TestAddIssueLabelsCreatesAConfirmedLabelOncePerProcess(t *testing.T) {
+	resetKnownLabels()
+	t.Cleanup(resetKnownLabels)
 	repo := Repository{Owner: "o", Name: "r"}
 	runner := &fakeRunner{results: []subprocess.Result{
 		{}, {Stdout: `[{"name":"review-deferred"}]`},
@@ -411,6 +413,56 @@ func TestAddIssueLabelsCreatesEachLabelOncePerProcess(t *testing.T) {
 	runner.wantArgs(t, 0, "api", "repos/o/r/labels", "-f", "name=review-deferred", "-f", "color=ededed")
 	runner.wantArgs(t, 1, "api", "repos/o/r/issues/5/labels", "-f", "labels[]=review-deferred")
 	runner.wantArgs(t, 2, "api", "repos/o/r/issues/6/labels", "-f", "labels[]=review-deferred")
+}
+
+// A label create refused as already_exists confirms the label as well as one
+// that succeeded; a create that failed any other way is tried again, and a
+// label the attach did not carry is created again (#2841).
+func TestAddIssueLabelsRetriesAnUnconfirmedLabelCreate(t *testing.T) {
+	repo := Repository{Owner: "o", Name: "r"}
+	attached := subprocess.Result{Stdout: `[{"name":"review-deferred"}]`}
+	cases := []struct {
+		name    string
+		create  subprocess.Result
+		err     error
+		attach  subprocess.Result
+		creates int
+	}{
+		{name: "already_exists confirms", create: subprocess.Result{Stdout: `{"message":"Validation Failed","errors":[{"resource":"Label","code":"already_exists","field":"name"}]}`, Stderr: "gh: Validation Failed (HTTP 422)"}, err: errors.New("exit status 1"), attach: attached, creates: 1},
+		{name: "a failed create is retried", create: subprocess.Result{Stderr: "gh: HTTP 403: Resource not accessible"}, err: errors.New("exit status 1"), attach: attached, creates: 2},
+		{name: "a label the attach lacks is created again", create: subprocess.Result{}, attach: subprocess.Result{Stdout: `[]`}, creates: 2},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			resetKnownLabels()
+			t.Cleanup(resetKnownLabels)
+			runner := &labelRunner{create: tc.create, createErr: tc.err, attach: tc.attach}
+			for i := range 2 {
+				_, _ = (&GhClient{Runner: runner}).AddIssueLabels(context.Background(), repo, int64(5+i), []string{"review-deferred"})
+			}
+			if runner.creates != tc.creates {
+				t.Fatalf("label creates = %d, want %d", runner.creates, tc.creates)
+			}
+		})
+	}
+}
+
+// labelRunner answers AddIssueLabels' two kinds of request by endpoint.
+type labelRunner struct {
+	create    subprocess.Result
+	createErr error
+	attach    subprocess.Result
+	creates   int
+}
+
+func (r *labelRunner) LookPath(file string) (string, error) { return (&fakeRunner{}).LookPath(file) }
+
+func (r *labelRunner) Run(_ context.Context, _ string, _ string, args ...string) (subprocess.Result, error) {
+	if slices.Contains(args, "repos/o/r/labels") {
+		r.creates++
+		return r.create, r.createErr
+	}
+	return r.attach, nil
 }
 
 func TestIssueDecodesLabelNames(t *testing.T) {
@@ -474,14 +526,38 @@ func TestSearchIssuesByBodyDropsPullRequests(t *testing.T) {
 		]}`,
 	}}}
 	client := GhClient{Runner: runner}
-	issues, err := client.SearchIssuesByBody(context.Background(), Repository{Owner: "o", Name: "r"}, "finding-uid: u1")
+	issues, complete, err := client.SearchIssuesByBody(context.Background(), Repository{Owner: "o", Name: "r"}, "finding-uid: u1")
 	if err != nil {
 		t.Fatalf("SearchIssuesByBody returned error: %v", err)
 	}
-	if len(issues) != 1 || issues[0].Number != 8 {
-		t.Fatalf("issues = %+v, want only issue #8", issues)
+	if len(issues) != 1 || issues[0].Number != 8 || !complete {
+		t.Fatalf("issues = %+v complete = %v, want only issue #8 from a complete search", issues, complete)
 	}
 	runner.wantArgs(t, 0, "api", "-X", "GET", "search/issues", "-f", `q=repo:o/r is:issue in:body "finding-uid: u1"`, "-f", "per_page=100")
+}
+
+// A search GitHub flags incomplete reports so: a miss in it proves nothing.
+func TestSearchIssuesByBodyReportsAnIncompleteSearch(t *testing.T) {
+	runner := &fakeRunner{results: []subprocess.Result{{Stdout: `{"incomplete_results":true,"items":[]}`}}}
+	_, complete, err := (&GhClient{Runner: runner}).SearchIssuesByBody(context.Background(), Repository{Owner: "o", Name: "r"}, "finding-uid: u1")
+	if err != nil || complete {
+		t.Fatalf("complete = %v err = %v, want an incomplete search", complete, err)
+	}
+}
+
+func TestListNewestIssuesReadsOnePageNewestFirst(t *testing.T) {
+	previous := conditionalEnabled()
+	ConfigureConditional(false)
+	t.Cleanup(func() { ConfigureConditional(previous) })
+	runner := &fakeRunner{results: []subprocess.Result{{Stdout: `[
+		{"number":11,"html_url":"https://github.com/o/r/pull/11","pull_request":{"url":"x"}},
+		{"number":10,"html_url":"https://github.com/o/r/issues/10"}
+	]`}}}
+	issues, err := (&GhClient{Runner: runner}).ListNewestIssues(context.Background(), Repository{Owner: "o", Name: "r"}, 100)
+	if err != nil || len(issues) != 1 || issues[0].Number != 10 {
+		t.Fatalf("issues = %+v err = %v, want only issue #10", issues, err)
+	}
+	runner.wantArgs(t, 0, "api", "-X", "GET", "repos/o/r/issues", "-f", "state=all", "-f", "sort=created", "-f", "direction=desc", "-f", "per_page=100")
 }
 
 func TestListIssuesFiltersOutPullRequests(t *testing.T) {

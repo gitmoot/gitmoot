@@ -76,26 +76,33 @@ func applyReviewPolicy(engine *workflow.Engine, home string) {
 // body line is that marker. Only the last line counts, so finding prose
 // quoting a marker cannot match.
 //
-// The lookup tries, in order: an in-process map of uids this daemon already
-// filed or found; issue search on the marker phrase, when the client has it
-// (followUpIssueSearcher); and a full listing of every issue from the issues
-// endpoint. The full listing was the only lookup until a large repository
-// (~3k issues) spent ~33 core requests per filing on it; core is the scarce
-// rate-limit bucket and search has its own. Search's index lag only matters
-// for a re-filing of the same uid within about a minute, and the in-process
-// map covers that for retries in the same daemon. A search error falls back
-// to the full listing; a search that succeeds without an exact match means
-// not found. The residual risk is a duplicate issue, never a lost filing, if
-// a restarted daemon re-files a uid inside the lag window. A label filter is
-// not used because CreateIssue applies labels only best effort, nor a time
-// bound because the only clock available to anchor it is this host's, not
-// GitHub's. A request with RequireLabels then has its labels confirmed on the
-// issue, reused or created (ensureFollowUpIssueLabels).
+// The lookup tries, in order:
+//  1. the issue number this process last filed or found for the uid
+//     (followUpIssueMemo), re-read from GitHub (one core request) and accepted
+//     only while its trailing line is still the marker. A memo hit therefore
+//     never returns a deleted issue or stale labels; a 404/410 or a changed
+//     body drops the entry and falls through;
+//  2. issue search on the marker phrase (followUpIssueFinder; search has its
+//     own rate limit, core is the scarce bucket). A hit is final. A complete
+//     miss is confirmed against the newest page of issues (one core request):
+//     an issue the search index has not caught up with was created within the
+//     index lag, so it is among the newest. An error, an incomplete search or
+//     a failed newest-page read falls back to
+//  3. the full listing of every issue, the only lookup before #2841. On a
+//     repository with ~3k issues it cost ~33 core requests per filing.
+//
+// The residual risk is a duplicate issue, never a lost filing, and only if
+// more than a page of issues and pull requests were created inside the search
+// index lag. No host clock is used. A label filter is not used because
+// CreateIssue applies labels only best effort. A request with RequireLabels
+// then has its labels confirmed on the issue, reused or created
+// (ensureFollowUpIssueLabels).
 func wireReviewPostMergeIssues(engine *workflow.Engine, gh github.Client) {
 	if engine == nil || gh == nil {
 		return
 	}
-	searcher, _ := gh.(followUpIssueSearcher)
+	finder, _ := gh.(followUpIssueFinder)
+	reader, _ := gh.(followUpIssueReader)
 	engine.PostMergeFollowUpIssue = func(ctx context.Context, request workflow.FollowUpIssue) (string, error) {
 		r, err := github.ParseRepository(request.Repo)
 		if err != nil {
@@ -107,10 +114,12 @@ func wireReviewPostMergeIssues(engine *workflow.Engine, gh github.Client) {
 		}
 		marker := followUpIssueMarker(uid)
 		key := r.FullName() + "\x00" + uid
-		issue, found := followUpIssueMemo.get(key)
+		issue, found, err := rereadFollowUpIssue(ctx, reader, r, key, marker)
+		if err != nil {
+			return "", err
+		}
 		if !found {
-			issue, found, err = findFollowUpIssue(ctx, gh, searcher, r, marker)
-			if err != nil {
+			if issue, found, err = findFollowUpIssue(ctx, gh, finder, r, marker); err != nil {
 				return "", err
 			}
 		}
@@ -121,7 +130,9 @@ func wireReviewPostMergeIssues(engine *workflow.Engine, gh github.Client) {
 				return "", err
 			}
 		}
-		followUpIssueMemo.put(key, issue)
+		if reader != nil && issue.Number > 0 {
+			followUpIssueMemo.put(key, issue.Number)
+		}
 		if request.RequireLabels {
 			if err := ensureFollowUpIssueLabels(ctx, gh, r, issue, request.Labels); err != nil {
 				return "", err
@@ -131,11 +142,44 @@ func wireReviewPostMergeIssues(engine *workflow.Engine, gh github.Client) {
 	}
 }
 
-// followUpIssueMemo remembers, for the life of the process, the issue filed or
-// found for each repo and finding uid. It is package-level because the daemon
-// rebuilds its workflow engine, and so this filer's closure, on every tick: a
-// closure-local map would forget a filing before the search index shows it.
-var followUpIssueMemo = &followUpIssueMemory{entries: map[string]github.Issue{}}
+// rereadFollowUpIssue resolves the memo entry for key with a fresh read of the
+// issue. It reports not found, dropping the entry, when the issue is gone or no
+// longer ends with marker; any other read failure is returned.
+func rereadFollowUpIssue(ctx context.Context, reader followUpIssueReader, repo github.Repository, key, marker string) (github.Issue, bool, error) {
+	if reader == nil {
+		return github.Issue{}, false, nil
+	}
+	number, ok := followUpIssueMemo.get(key)
+	if !ok {
+		return github.Issue{}, false, nil
+	}
+	issue, err := reader.GetIssue(ctx, repo, number)
+	if err != nil {
+		if !followUpIssueGone(err) {
+			return github.Issue{}, false, fmt.Errorf("re-read follow-up issue %s#%d: %w", repo.FullName(), number, err)
+		}
+		followUpIssueMemo.forget(key)
+		return github.Issue{}, false, nil
+	}
+	if lastNonEmptyLine(issue.Body) != marker {
+		followUpIssueMemo.forget(key)
+		return github.Issue{}, false, nil
+	}
+	return issue, true, nil
+}
+
+// followUpIssueGone reports a read failure that proves the issue is no longer
+// a readable issue: deleted (404), gone (410), or now a pull request.
+func followUpIssueGone(err error) bool {
+	text := strings.ToLower(err.Error())
+	return strings.Contains(text, "http 404") || strings.Contains(text, "http 410") || strings.Contains(text, "is a pull request")
+}
+
+// followUpIssueMemo remembers, for the life of the process, the issue number
+// filed or found for each repo and finding uid. It is package-level because the
+// daemon rebuilds its workflow engine, and so this filer's closure, on every
+// tick. It keeps only the number: every hit is re-read before use.
+var followUpIssueMemo = &followUpIssueMemory{entries: map[string]int64{}}
 
 // followUpIssueMemoLimit bounds the memo. Clearing it when full only costs a
 // search for a uid filed long ago; it never loses a filing.
@@ -143,23 +187,29 @@ const followUpIssueMemoLimit = 4096
 
 type followUpIssueMemory struct {
 	mu      sync.Mutex
-	entries map[string]github.Issue
+	entries map[string]int64
 }
 
-func (m *followUpIssueMemory) get(key string) (github.Issue, bool) {
+func (m *followUpIssueMemory) get(key string) (int64, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	issue, ok := m.entries[key]
-	return issue, ok
+	number, ok := m.entries[key]
+	return number, ok
 }
 
-func (m *followUpIssueMemory) put(key string, issue github.Issue) {
+func (m *followUpIssueMemory) put(key string, number int64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if _, ok := m.entries[key]; !ok && len(m.entries) >= followUpIssueMemoLimit {
 		clear(m.entries)
 	}
-	m.entries[key] = issue
+	m.entries[key] = number
+}
+
+func (m *followUpIssueMemory) forget(key string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.entries, key)
 }
 
 // reset empties the memo; tests that reuse a uid across cases call it.
@@ -169,33 +219,51 @@ func (m *followUpIssueMemory) reset() {
 	clear(m.entries)
 }
 
-// followUpIssueSearcher is the issue-search capability the follow-up filer
-// prefers over a full listing; github.GhClient has it.
-type followUpIssueSearcher interface {
-	SearchIssuesByBody(ctx context.Context, repo github.Repository, text string) ([]github.Issue, error)
+// followUpIssueFinder is the cheap lookup the follow-up filer prefers over a
+// full listing; github.GhClient has it.
+type followUpIssueFinder interface {
+	SearchIssuesByBody(ctx context.Context, repo github.Repository, text string) ([]github.Issue, bool, error)
+	ListNewestIssues(ctx context.Context, repo github.Repository, n int) ([]github.Issue, error)
 }
 
+// followUpIssueReader re-reads a remembered follow-up issue.
+type followUpIssueReader interface {
+	GetIssue(ctx context.Context, repo github.Repository, number int64) (github.Issue, error)
+}
+
+// followUpNewestIssues is the newest-page size that confirms a search miss.
+const followUpNewestIssues = 100
+
 // findFollowUpIssue returns the issue whose last non-empty body line is
-// marker: by search when available and working, else by listing every issue.
-func findFollowUpIssue(ctx context.Context, gh github.Client, searcher followUpIssueSearcher, repo github.Repository, marker string) (github.Issue, bool, error) {
-	var candidates []github.Issue
-	var err error
-	searched := false
-	if searcher != nil {
-		candidates, err = searcher.SearchIssuesByBody(ctx, repo, marker)
-		searched = err == nil
-	}
-	if !searched {
-		if candidates, err = gh.ListIssues(ctx, repo, "all"); err != nil {
-			return github.Issue{}, false, err
+// marker: by search confirmed against the newest issues when that works, else
+// by listing every issue.
+func findFollowUpIssue(ctx context.Context, gh github.Client, finder followUpIssueFinder, repo github.Repository, marker string) (github.Issue, bool, error) {
+	if finder != nil {
+		if found, complete, err := finder.SearchIssuesByBody(ctx, repo, marker); err == nil && complete {
+			if issue, ok := followUpIssueWithMarker(found, marker); ok {
+				return issue, true, nil
+			}
+			if newest, err := finder.ListNewestIssues(ctx, repo, followUpNewestIssues); err == nil {
+				issue, ok := followUpIssueWithMarker(newest, marker)
+				return issue, ok, nil
+			}
 		}
 	}
+	all, err := gh.ListIssues(ctx, repo, "all")
+	if err != nil {
+		return github.Issue{}, false, err
+	}
+	issue, ok := followUpIssueWithMarker(all, marker)
+	return issue, ok, nil
+}
+
+func followUpIssueWithMarker(candidates []github.Issue, marker string) (github.Issue, bool) {
 	for _, candidate := range candidates {
 		if lastNonEmptyLine(candidate.Body) == marker {
-			return candidate, true, nil
+			return candidate, true
 		}
 	}
-	return github.Issue{}, false, nil
+	return github.Issue{}, false
 }
 
 // ensureFollowUpIssueLabels confirms a follow-up issue, reused or just created,
