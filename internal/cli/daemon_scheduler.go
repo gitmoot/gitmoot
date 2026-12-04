@@ -3130,6 +3130,41 @@ func poolIsolatesFromCheckout(job db.Job, checkoutKey string) bool {
 	return err == nil && poolIsolationCandidate(job, payload) && checkoutKey == "repo:"+payload.Repo
 }
 
+// poolIsolationWouldAttempt reports whether the pool's isolation pass would
+// try to allocate job's own worktree now: job is an isolation candidate, the
+// pass is not backing off its failing allocation (retryNext), its only
+// contention is its repository's shared checkout (checkoutHeld), and its
+// runtime session is free, both of the pass's own jobs (runtimeHeld) and of a
+// foreground run holding the session lock in the store. The isolation loop of
+// runQueuedJobsForRepoPoolTracked and host-slot waiter discovery (#2840) both
+// decide with it, so discovery cannot keep a host slot for a job the loop
+// would skip. Memory admission is not part of it: the loop reserves that only
+// once it allocates, and waiter discovery never models it for any job.
+//
+// The checks run cheapest first. daemonJobPayload and poolIsolationCandidate
+// are pure functions of the row in hand and the backoff gate is a map read;
+// everything after them reads the store. A review measured the earlier order:
+// a backed-off job re-tested 19 times over 400ms still paid the checkout and
+// runtime key reads and an admission estimate each time, so being backed off
+// cost almost as much as attempting. It reads the store: never call it while
+// holding the tracker mutex.
+func poolIsolationWouldAttempt(ctx context.Context, store *db.Store, job db.Job, retryNext map[string]time.Time, checkoutHeld, runtimeHeld func(key string) bool) bool {
+	payload, err := daemonJobPayload(job)
+	if err != nil || !poolIsolationCandidate(job, payload) {
+		return false
+	}
+	if next, ok := retryNext[job.ID]; ok && time.Now().Before(next) {
+		return false
+	}
+	shared := "repo:" + payload.Repo
+	if queuedJobCheckoutKey(ctx, store, job) != shared || !checkoutHeld(shared) {
+		return false // not blocked by a contended same-repo checkout
+	}
+	runtimeKey := queuedJobRuntimeResourceKey(ctx, store, job)
+	// Also runtime-contended: left to the runtime-lock path.
+	return runtimeKey == "" || !(runtimeHeld(runtimeKey) || runtimeResourceLocked(ctx, store, runtimeKey))
+}
+
 // runQueuedJobsForRepoPoolTracked is the pool pass with the supervisor's
 // in-flight tracker mirrored in (#562): each dispatched job is registered so the
 // poller/maintenance gates and the shutdown drain see pool work, the tracker's
@@ -3202,13 +3237,12 @@ func runQueuedJobsForRepoPoolTracked(ctx context.Context, worker jobWorker, limi
 	// and dispatcher-goroutine-owned like the sets above, so no lock.
 	isolationRetryNext := map[string]time.Time{}
 	isolationRetryDelay := map[string]time.Duration{}
-	// isolationReady reports whether this pass would attempt jobID's isolation
-	// now, i.e. it is not backing off the job's failing allocation. Waiter
-	// discovery and refresh ask it (#2840): a slot kept for a job the pass
-	// would skip only idles. Dispatcher-goroutine-owned like the maps it reads.
-	isolationReady := func(jobID string) bool {
-		next, ok := isolationRetryNext[jobID]
-		return !ok || !time.Now().Before(next)
+	// isolationWouldAttempt is poolIsolationWouldAttempt under this pass's
+	// backoff. The isolation loop below and host-slot waiter discovery both
+	// decide with it (#2840), so a slot is never kept for a job the loop would
+	// skip. Dispatcher-goroutine-owned like the maps it reads.
+	isolationWouldAttempt := func(job db.Job, checkoutHeld, runtimeHeld func(key string) bool) bool {
+		return poolIsolationWouldAttempt(ctx, worker.Store, job, isolationRetryNext, checkoutHeld, runtimeHeld)
 	}
 	// runtimeKeyMemo caches queuedJobRuntimeResourceKey per job id for the lifetime of
 	// this dispatcher invocation (#615 review). excludeBouncedBusy re-derives the key
@@ -3328,10 +3362,10 @@ func runQueuedJobsForRepoPoolTracked(ctx context.Context, worker jobWorker, limi
 			// failed read names no waiter and leaves the pass running: the next
 			// look reads again, and a store that stays broken fails the pass on
 			// its dispatch scan once a slot frees.
-			if slots == 0 && limit-running > 0 && !tracker.touchHostWaiter(repoFilter, isolationReady) {
+			if slots == 0 && limit-running > 0 && !tracker.touchHostWaiter(repoFilter) {
 				if waiting, err := listPendingQueuedJobs(ctx, worker, repoFilter, rootFilter, false); err == nil {
 					waiting = excludeBouncedBusy(ctx, worker, waiting, bouncedBusy, bouncedBusyRuntimes, runtimeKeyMemo)
-					noteHostSlotWaiter(ctx, worker.Store, tracker, hostCap, repoFilter, limit, laneOn, isolationReady, waiting)
+					noteHostSlotWaiter(ctx, worker.Store, tracker, hostCap, repoFilter, limit, laneOn, isolationWouldAttempt, waiting)
 				}
 			}
 			pending := []db.Job(nil)
@@ -3467,29 +3501,14 @@ func runQueuedJobsForRepoPoolTracked(ctx context.Context, worker jobWorker, limi
 					if running >= limit || !tracker.hostSlotFor(hostCap, repoFilter, job) {
 						break
 					}
-					payload, perr := daemonJobPayload(job)
-					if perr != nil || !poolIsolationCandidate(job, payload) {
+					// The loop consults its LIVE maps as well as the seed unions (see
+					// above), and backs off, exactly as waiter discovery asks.
+					if !isolationWouldAttempt(job,
+						func(key string) bool { return inflightCheckouts[key] || seedCheckouts[key] },
+						func(key string) bool { return inflightRuntimes[key] || seedRuntimes[key] }) {
 						continue
 					}
-					// Backoff gate FIRST, before anything that reads the store or
-					// reserves admission. The reviewer measured the earlier placement:
-					// 19 attempts over 400ms at a 20ms interval, each one still paying
-					// queuedJobCheckoutKey, queuedJobRuntimeResourceKey and an admission
-					// estimate before being turned away — so "backed off" cost almost as
-					// much as attempting. daemonJobPayload and poolIsolationEligible are
-					// pure functions of the job row already in hand, so they stay above
-					// the gate; everything below it touches the store.
-					if next, ok := isolationRetryNext[job.ID]; ok && time.Now().Before(next) {
-						continue
-					}
-					if queuedJobCheckoutKey(ctx, worker.Store, job) != "repo:"+payload.Repo ||
-						!(inflightCheckouts["repo:"+payload.Repo] || seedCheckouts["repo:"+payload.Repo]) {
-						continue // not blocked by a contended same-repo checkout
-					}
-					runtimeKey := queuedJobRuntimeResourceKey(ctx, worker.Store, job)
-					if runtimeKey != "" && (inflightRuntimes[runtimeKey] || seedRuntimes[runtimeKey] || runtimeResourceLocked(ctx, worker.Store, runtimeKey)) {
-						continue // also runtime-contended; leave it to the runtime-lock path
-					}
+					payload, _ := daemonJobPayload(job) // parsed by isolationWouldAttempt
 					// Host-global admission gate (#365): reserve before creating the
 					// isolation worktree so a deferred job leaves no orphan worktree behind.
 					if !worker.Admission.Reserve(job.ID, func() admissionEstimate { return worker.admissionEstimate(ctx, job) }) {
@@ -3582,7 +3601,7 @@ func runQueuedJobsForRepoPoolTracked(ctx context.Context, worker jobWorker, limi
 						done <- finished{jobID: iso.job.ID, checkoutKey: iso.checkoutKey, runtimeKey: iso.runtimeKey, worktreePath: iso.worktreePath, repoCheckout: iso.repoCheckout, runner: iso.runner, payloadBeforeIsolation: payloadBeforeIsolation, err: poolJobRunner(deliveryCtx, worker, iso.job)}
 					}()
 				}
-				noteHostSlotWaiter(ctx, worker.Store, tracker, hostCap, repoFilter, limit, laneOn, isolationReady, pending)
+				noteHostSlotWaiter(ctx, worker.Store, tracker, hostCap, repoFilter, limit, laneOn, isolationWouldAttempt, pending)
 			}
 		}
 		if firstErr != nil && !selectionStopped {

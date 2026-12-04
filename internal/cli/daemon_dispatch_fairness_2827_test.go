@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -555,6 +556,66 @@ func TestBackedOffIsolationCandidateKeepsNoHostSlot2840(t *testing.T) {
 	}
 }
 
+// TestRuntimeLockedIsolationCandidateKeepsNoHostSlot2840 (#2883 review): the
+// pool skips an isolation candidate whose runtime session a foreground run
+// holds in the store, a lock the tracker never sees. Waiter discovery asks
+// the pool's own isolation decision, so it must not name that job either:
+// the slot repo-b frees is repo-b's, not kept for a job repo-a would skip.
+func TestRuntimeLockedIsolationCandidateKeepsNoHostSlot2840(t *testing.T) {
+	var wakes atomic.Int64
+	restoreWakes := poolRequeryObserver
+	poolRequeryObserver = func() { wakes.Add(1) }
+	t.Cleanup(func() { poolRequeryObserver = restoreWakes })
+	h := newFairnessHarness(t, true, 3, "owner/repo-a", "owner/repo-b")
+	h.worker.ConfigHome = t.TempDir() // enables isolation
+
+	h.enqueue("fair-a-1", "owner/repo-a", 0, false)
+	h.enqueue("fair-b-1", "owner/repo-b", 0, true)
+	h.enqueue("fair-b-2", "owner/repo-b", 0, true)
+	h.sweep()
+	h.waitDelivered("fair-a-1", "fair-b-1", "fair-b-2")
+	// fair-a-2 runs on a runtime session of its own (a per-job override), and
+	// a foreground run holds that session's lock in the store.
+	h.pr++
+	enqueueDaemonWorkerJob(t, h.store, workflow.JobRequest{
+		ID: "fair-a-2", Agent: "audit", Action: "ask", Repo: "owner/repo-a", Branch: "main", PullRequest: h.pr,
+		RuntimeOverride: "omp", RuntimeOverrideRef: "fg-session",
+	})
+	if err := h.store.ExecForTest(h.ctx, "UPDATE jobs SET created_at = ? WHERE id = ?", h.base.Add(time.Second).Format("2006-01-02 15:04:05"), "fair-a-2"); err != nil {
+		t.Fatalf("stamp created_at: %v", err)
+	}
+	job, err := h.store.GetJob(h.ctx, "fair-a-2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := queuedJobRuntimeResourceKey(h.ctx, h.store, job)
+	if key == "" {
+		t.Fatal("setup: fair-a-2 has no runtime session key")
+	}
+	hostname, _ := os.Hostname()
+	now := time.Now().UTC()
+	if acquired, err := h.store.AcquireResourceLock(h.ctx, db.ResourceLock{
+		ResourceKey: key, OwnerJobID: "foreground-ask", OwnerToken: "token-fg",
+		OwnerPID: int64(os.Getpid()), OwnerHostname: hostname, ExpiresAt: now.Add(time.Hour).Format(time.RFC3339Nano),
+	}, now); err != nil || !acquired {
+		t.Fatalf("AcquireResourceLock acquired=%v err=%v", acquired, err)
+	}
+	h.sweep()
+	from := wakes.Load()
+	if !waitForCondition(t, 3*time.Second, func() bool { return wakes.Load() >= from+6 }) {
+		t.Fatal("setup: the pool passes stopped re-querying")
+	}
+	if waiter := h.waiter("owner/repo-a"); waiter == "fair-a-2" {
+		t.Fatal("repo-a named fair-a-2 its host-slot waiter while a foreground run held its runtime session")
+	}
+
+	h.enqueue("fair-b-3", "owner/repo-b", 10*time.Second, true)
+	h.release("fair-b-1")
+	if !waitForCondition(t, 3*time.Second, func() bool { return h.delivered("fair-b-3") }) {
+		t.Fatalf("repo-b's fair-b-3 did not get the freed slot; repo-a waiter=%q, delivered=%v", h.waiter("owner/repo-a"), deliveredSnapshot(h.adapter))
+	}
+}
+
 // TestWaiterFollowsWarmWorkerDecreaseFairness2827: a waiter's ceilings are
 // read live, not stored with it. With workers=2 and repo-a at max_parallel=2,
 // repo-b names a waiter while repo-a fills both slots. A warm reload lowers
@@ -709,7 +770,7 @@ func TestWaiterHoldIsBoundedFairness2827(t *testing.T) {
 			case <-stopTouch:
 				return
 			case <-ticker.C:
-				h.tracker.touchHostWaiter("owner/repo-b", nil)
+				h.tracker.touchHostWaiter("owner/repo-b")
 			}
 		}
 	}()
@@ -994,7 +1055,7 @@ func TestWaiterHoldSurvivesRenominationFairness2827(t *testing.T) {
 			case <-stop:
 				return
 			case <-ticker.C:
-				tracker.touchHostWaiter("owner/repo-b", nil)
+				tracker.touchHostWaiter("owner/repo-b")
 			}
 		}
 	}()

@@ -541,10 +541,11 @@ func (t *inflightJobTracker) hostSlotsHeld(hostCap int, repo string) bool {
 // has a live one. A pass that finds no host slot refreshes its standing
 // waiter this way instead of rescanning the queue to name it again. A lapsed
 // or cleared waiter is not renewed here: only a fresh look at the queue may
-// name it again. Nor is a waiter named for isolation (#2840) whose job
-// canIsolate now refuses (the pool backs off a failing allocation): the pass
-// would skip that job, so it rescans rather than keep a slot for it.
-func (t *inflightJobTracker) touchHostWaiter(repo string, canIsolate func(jobID string) bool) bool {
+// name it again. Nor is a waiter named for isolation (#2840): whether the pool
+// would still attempt that job (its backoff, a foreground run taking its
+// runtime session) is a store read this mutex must not wait on, so the pass
+// rescans, and discovery asks again, on every look while one stands.
+func (t *inflightJobTracker) touchHostWaiter(repo string) bool {
 	if t == nil {
 		return false
 	}
@@ -552,10 +553,7 @@ func (t *inflightJobTracker) touchHostWaiter(repo string, canIsolate func(jobID 
 	defer t.mu.Unlock()
 	waiter, ok := t.hostWaiters[repo]
 	now := time.Now()
-	if !ok || now.Sub(waiter.seen) > hostSlotWaiterTTL {
-		return false
-	}
-	if strings.HasPrefix(waiter.checkoutKey, isolatedWaiterKeyPrefix) && (canIsolate == nil || !canIsolate(waiter.jobID)) {
+	if !ok || now.Sub(waiter.seen) > hostSlotWaiterTTL || strings.HasPrefix(waiter.checkoutKey, isolatedWaiterKeyPrefix) {
 		return false
 	}
 	waiter.seen = now
@@ -642,16 +640,16 @@ const isolatedWaiterKeyPrefix = "isolated:"
 // free, so it could start now but for the host. repoLimit is the repo's own
 // local limit; a repo at it waits for itself, not for the host, and keeps no
 // slot. canIsolate is non-nil only for a pool pass, which runs a read-only job
-// out of its repo's held shared checkout in its own worktree (#394): for a job
-// canIsolate admits, that checkout is not what it waits for, so it may wait
-// for the host keyed on its own worktree, as parallelizableSerialJobs counts
-// it (#2840). Without that, a repo whose checkout another of its jobs holds
-// could never name the follow-up as its waiter, and the repos with work in
-// flight took every freed slot first, indefinitely. canIsolate refuses a job
-// whose failing allocation the pool is backing off: the pass would skip it, so
-// a slot kept for it would only idle. Discovery allocates nothing: the pool
-// pass that gets the slot allocates the worktree.
-func noteHostSlotWaiter(ctx context.Context, store *db.Store, tracker *inflightJobTracker, hostCap int, repo string, repoLimit int, laneOn bool, canIsolate func(jobID string) bool, pending []db.Job) {
+// out of its repo's held shared checkout in its own worktree (#394): it is the
+// pass's own isolation decision (poolIsolationWouldAttempt), asked with the
+// host's held checkouts and runtime sessions. A job it would isolate does not
+// wait for that checkout, so it may wait for the host keyed on its own
+// worktree (#2840). Without that, a repo whose checkout another of its jobs
+// holds could never name the follow-up as its waiter, and the repos with work
+// in flight took every freed slot first, indefinitely. Because the pass asks
+// the same question before it allocates, a slot is never kept for a job it
+// would skip. Discovery allocates nothing, and runs outside the tracker mutex.
+func noteHostSlotWaiter(ctx context.Context, store *db.Store, tracker *inflightJobTracker, hostCap int, repo string, repoLimit int, laneOn bool, canIsolate func(job db.Job, checkoutHeld, runtimeHeld func(key string) bool) bool, pending []db.Job) {
 	if tracker == nil || hostCap <= 0 {
 		return
 	}
@@ -661,6 +659,8 @@ func noteHostSlotWaiter(ctx context.Context, store *db.Store, tracker *inflightJ
 	}
 	checkouts, runtimes := tracker.seeds()
 	selector := queuedJobResourceSelector{checkouts: checkouts, runtimes: runtimes, reviews: map[string]string{}}
+	checkoutHeld := func(key string) bool { return checkouts[key] }
+	runtimeHeld := func(key string) bool { return runtimes[key] }
 	for i := range pending {
 		job := &pending[i]
 		remote := queuedJobUsesRemoteLane(*job)
@@ -668,7 +668,7 @@ func noteHostSlotWaiter(ctx context.Context, store *db.Store, tracker *inflightJ
 			continue
 		}
 		claim := queuedJobResourceClaimFor(ctx, store, *job)
-		if canIsolate != nil && selector.checkouts[claim.checkoutKey] && poolIsolatesFromCheckout(*job, claim.checkoutKey) && canIsolate(job.ID) {
+		if canIsolate != nil && selector.checkouts[claim.checkoutKey] && canIsolate(*job, checkoutHeld, runtimeHeld) {
 			claim.checkoutKey = isolatedWaiterKeyPrefix + job.ID
 		}
 		if clause, _ := selector.resourceDecline(claim); clause == "" {
