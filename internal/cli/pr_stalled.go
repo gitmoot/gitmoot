@@ -108,6 +108,11 @@ func classifyStalledPR(f prStallFacts, policy config.PRStalledPolicy, now time.T
 	}
 	ci := summarizePRChecks(checks, pr.Required, pr.RequiredKnown)
 	if ci.failed != "" {
+		// A labelled batch PR is red by design until its train runs the
+		// check; the train, not the seat, moves it (#2855).
+		if prHasAnyLabel(pr.Labels, policy.CIRedSkipLabels) {
+			return prStall{}, false
+		}
 		since := firstNonZeroTime(ci.redSince, pr.HeadCommittedAt)
 		if now.Sub(since) < policy.CIRedAfter {
 			return prStall{}, false
@@ -177,6 +182,19 @@ func (f prStallFacts) mergeGateProgressing(policy config.PRStalledPolicy, now ti
 	}
 	updated := parseTranscriptStoreTime(f.MergeGate.UpdatedAt)
 	return !updated.IsZero() && now.Sub(updated) < policy.GreenNotMergedAfter
+}
+
+// prHasAnyLabel reports whether labels holds one of wanted, compared
+// case-insensitively as GitHub compares label names.
+func prHasAnyLabel(labels, wanted []string) bool {
+	for _, label := range labels {
+		for _, want := range wanted {
+			if strings.EqualFold(strings.TrimSpace(label), strings.TrimSpace(want)) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // isCIContext reports whether a check or required-check context is CI.

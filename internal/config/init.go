@@ -212,6 +212,7 @@ max_consecutive_missed_wakes = 0
 # draft_stale_after = "12h"
 # repos = ["owner/*"]        # optional allow list
 # skip_repos = ["owner/repo"] # optional deny list
+# ci_red_skip_labels = ["ci:batch"] # labels whose PRs are never flagged ci_red
 
 # [workspaces] (#2678) gives coding seats a remote workspace: a provider sandbox
 # bound to one seat and one issue or PR, driven with "gitmoot workspace exec".

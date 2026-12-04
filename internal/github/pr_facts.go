@@ -37,6 +37,7 @@ const openPullRequestFactsQuery = `query($owner: String!, $name: String!) {
       totalCount
       nodes {
         number title isDraft mergeable headRefOid baseRefName createdAt
+        labels(first: 100) { nodes { name } }
         baseRef {
           target { ... on Commit { oid file(path: ".github/workflows") { object { ... on Tree { entries { name } } } } } }
           branchProtectionRule { requiredStatusCheckContexts requiredStatusChecks { context } }
@@ -77,6 +78,8 @@ type PullRequestFacts struct {
 	HeadSHA   string
 	BaseRef   string
 	CreatedAt time.Time
+	// Labels is the pull request's label names (up to 100, GitHub's page max).
+	Labels []string
 	// HeadCommittedAt is the head commit's committer date.
 	HeadCommittedAt time.Time
 	Checks          []PullRequestCheckFact
@@ -269,15 +272,20 @@ func decodeOpenPullRequestFacts(body []byte) (OpenPullRequestFacts, error) {
 				PullRequests struct {
 					TotalCount int `json:"totalCount"`
 					Nodes      []struct {
-						Number      int             `json:"number"`
-						Title       string          `json:"title"`
-						IsDraft     bool            `json:"isDraft"`
-						Mergeable   string          `json:"mergeable"`
-						HeadRefOid  string          `json:"headRefOid"`
-						BaseRefName string          `json:"baseRefName"`
-						CreatedAt   string          `json:"createdAt"`
-						BaseRef     *graphQLBaseRef `json:"baseRef"`
-						Commits     struct {
+						Number      int    `json:"number"`
+						Title       string `json:"title"`
+						IsDraft     bool   `json:"isDraft"`
+						Mergeable   string `json:"mergeable"`
+						HeadRefOid  string `json:"headRefOid"`
+						BaseRefName string `json:"baseRefName"`
+						CreatedAt   string `json:"createdAt"`
+						Labels      struct {
+							Nodes []struct {
+								Name string `json:"name"`
+							} `json:"nodes"`
+						} `json:"labels"`
+						BaseRef *graphQLBaseRef `json:"baseRef"`
+						Commits struct {
 							Nodes []struct {
 								Commit struct {
 									Oid               string               `json:"oid"`
@@ -327,6 +335,11 @@ func decodeOpenPullRequestFacts(body []byte) (OpenPullRequestFacts, error) {
 			HeadSHA:   strings.ToLower(strings.TrimSpace(node.HeadRefOid)),
 			BaseRef:   node.BaseRefName,
 			CreatedAt: parseGraphQLTime(node.CreatedAt),
+		}
+		for _, label := range node.Labels.Nodes {
+			if name := strings.TrimSpace(label.Name); name != "" {
+				facts.Labels = append(facts.Labels, name)
+			}
 		}
 		facts.Required, facts.RequiredKnown = node.BaseRef.requiredChecks(admin)
 		if node.BaseRef != nil {

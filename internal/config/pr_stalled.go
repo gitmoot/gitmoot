@@ -27,6 +27,11 @@ type PRStalledPolicy struct {
 	// owner/* or *.
 	Repos     []string
 	SkipRepos []string
+	// CIRedSkipLabels names pull request labels that exempt a pull request
+	// from ci_red, compared case-insensitively. A repository whose batch
+	// train keeps a required check red on purpose until the batch runs it
+	// (efm's ci:batch) lists that label here (#2855).
+	CIRedSkipLabels []string
 }
 
 func DefaultPRStalledPolicy() PRStalledPolicy {
@@ -116,6 +121,13 @@ func applyPRStalledField(policy *PRStalledPolicy, key, value string) error {
 		parsed, err := parseConfigBool(value)
 		policy.Enabled = parsed
 		return err
+	case "ci_red_skip_labels":
+		labels, err := parseConfigStringArray(value)
+		if err != nil {
+			return err
+		}
+		policy.CIRedSkipLabels = labels
+		return nil
 	case "repos", "skip_repos":
 		patterns, err := parseConfigStringArray(value)
 		if err != nil {
