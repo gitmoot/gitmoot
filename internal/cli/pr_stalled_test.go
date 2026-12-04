@@ -60,6 +60,18 @@ func TestClassifyStalledPR(t *testing.T) {
 			facts: with(greenStallFacts(10*time.Minute), func(f *prStallFacts) { f.PR.Checks = nil })},
 		{name: "required check red for 7h", wantState: prStallCIRed,
 			facts: with(greenStallFacts(7*time.Hour), func(f *prStallFacts) { f.PR.Checks[0].Bucket = "fail" })},
+		{name: "red required check on a PR with a ci_red skip label is not ci_red",
+			policy: func(p *config.PRStalledPolicy) { p.CIRedSkipLabels = []string{"ci:batch"} },
+			facts: with(greenStallFacts(7*time.Hour), func(f *prStallFacts) {
+				f.PR.Checks[0].Bucket = "fail"
+				f.PR.Labels = []string{"area:db", "CI:Batch"}
+			})},
+		{name: "a label not in ci_red_skip_labels leaves ci_red", wantState: prStallCIRed,
+			policy: func(p *config.PRStalledPolicy) { p.CIRedSkipLabels = []string{"ci:batch"} },
+			facts: with(greenStallFacts(7*time.Hour), func(f *prStallFacts) {
+				f.PR.Checks[0].Bucket = "fail"
+				f.PR.Labels = []string{"ci:fast"}
+			})},
 		{name: "a failing check that is not required is not red",
 			facts: with(greenStallFacts(7*time.Hour), func(f *prStallFacts) {
 				f.PR.Checks[0].Bucket = "fail"
