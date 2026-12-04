@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gitmoot/gitmoot/internal/cockpit"
 	"github.com/gitmoot/gitmoot/internal/config"
 	"github.com/gitmoot/gitmoot/internal/db"
 	"github.com/gitmoot/gitmoot/internal/events"
@@ -171,7 +172,8 @@ func drainReplyWakeOutboxWithHealth(ctx context.Context, store wakeOutboxStore, 
 	// recipient decides whether their deferral reason is recorded. A result
 	// that went stale mid-pass therefore costs at most one pass of delay and
 	// never writes a stale reason or sender notice. Transient results and
-	// deliverable recipients are probed per group as before.
+	// deliverable recipients are probed per group, against the group loop's
+	// Herdr view (#2830), and the closing probe takes a fresh one.
 	skipped := make(map[string]messageRecipientStatus)
 	recheck := make(map[string][]int64)
 	// recheckReady keeps, per skipped recipient, the readiness callback of the
@@ -254,6 +256,16 @@ func drainReplyWakeOutboxWithHealth(ctx context.Context, store wakeOutboxStore, 
 		keys = append(keys, key)
 	}
 	sort.Strings(keys)
+	// ONE HERDR VIEW FOR THE GROUP LOOP (#2830). Every group's readiness
+	// probe and every claimed wake's target resolution read the agent list,
+	// the saved machines and the API snapshot, and each delivery reads its
+	// pane's process info. Asked per group, ~135 pending groups made ~600
+	// Herdr subprocesses and a one-to-two-minute pass, so live seats' wakes
+	// waited behind them. Under passCtx each is asked once, on first need,
+	// and every group resolves against that answer; a failed read stays
+	// failed for the loop (cockpit.HerdrView says why). The confirmation and
+	// health phase below takes its own, fresh view.
+	passCtx := cockpit.WithHerdrView(ctx, cockpit.NewHerdrView())
 	for _, key := range keys {
 		items := groups[key]
 		groupClaimed := false
@@ -297,7 +309,7 @@ func drainReplyWakeOutboxWithHealth(ctx context.Context, store wakeOutboxStore, 
 				if previous, ok := skipped[recipient]; ok {
 					status, cached = previous, true
 				} else {
-					status, err = delivery.ready(ctx, recipient)
+					status, err = delivery.ready(passCtx, recipient)
 					if err != nil {
 						return replyWakeOutboxHealth{}, err
 					}
@@ -372,20 +384,26 @@ func drainReplyWakeOutboxWithHealth(ctx context.Context, store wakeOutboxStore, 
 				mutated = true
 				groupClaimed = true
 				event.WakeOutboxIDs = ids
-				if err := emitReplyWakeOutboxEvent(ctx, delivery.sink, event, matchingRules); err != nil {
+				if err := emitReplyWakeOutboxEvent(passCtx, delivery.sink, event, matchingRules); err != nil {
 					return replyWakeOutboxHealth{}, fmt.Errorf("emit claimed %s wake: %w", event.WakeKind, err)
 				}
 			}
 			start = end
 		}
 	}
+	// A FRESH VIEW CLOSES THE PASS. The confirmation below decides which
+	// deferral reason is recorded, so it must see Herdr as it is now: a
+	// recipient that came online while the group loop ran is confirmed ready
+	// rather than deferred by the loop's older answer. The health pass shares
+	// this view, so the closing phase asks Herdr at most once per read too.
+	closingCtx := cockpit.WithHerdrView(ctx, cockpit.NewHerdrView())
 	if len(recheck) > 0 {
 		recipients := slices.Sorted(maps.Keys(recheck))
 		recorder, canRecord := store.(interface {
 			DeferMessageNotifications(context.Context, []int64, string) error
 		})
 		for _, recipient := range recipients {
-			status, err := recheckReady[recipient](ctx, recipient)
+			status, err := recheckReady[recipient](closingCtx, recipient)
 			if err != nil {
 				return replyWakeOutboxHealth{}, err
 			}
@@ -424,7 +442,7 @@ func drainReplyWakeOutboxWithHealth(ctx context.Context, store wakeOutboxStore, 
 	}
 	// After delivery, so a row this pass delivered is never reported waiting.
 	noticeDeferredMessages(ctx, store, current.Pending, deferredReasons, now, orgLoader, resolve)
-	return classifyWakeOutboxObligations(ctx, store, current, attemptedBefore, now, hold, resolve, skipped)
+	return classifyWakeOutboxObligations(closingCtx, store, current, attemptedBefore, now, hold, resolve, skipped)
 }
 
 func wakeOutboxObligationHealth(

@@ -344,9 +344,10 @@ type processInfoResult struct {
 	} `json:"result"`
 }
 
-// paneForegroundPIDs lists the processes in the pane's foreground process group.
+// paneForegroundPIDs lists the processes in the pane's foreground process
+// group. Under a HerdrView the answer is read once per pane for the view.
 func (c herdrClient) paneForegroundPIDs(ctx context.Context, paneID string) ([]int, error) {
-	out, err := c.run(ctx, "pane", "process-info", "--pane", paneID)
+	out, err := viewRead(ctx, c.run, "pane", "process-info", "--pane", paneID)
 	if err != nil {
 		return nil, fmt.Errorf("herdr pane process-info: %w", err)
 	}

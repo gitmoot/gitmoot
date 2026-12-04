@@ -87,7 +87,7 @@ func (p *herdrOrgProvider) Snapshot(ctx context.Context) (org.Snapshot, error) {
 	if p == nil || p.run == nil {
 		return org.Snapshot{}, fmt.Errorf("herdr org provider is not configured")
 	}
-	out, err := p.run(ctx, "api", "snapshot")
+	out, err := viewRead(ctx, p.run, "api", "snapshot")
 	if err != nil {
 		return org.Snapshot{}, fmt.Errorf("herdr api snapshot: %w", err)
 	}
