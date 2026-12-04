@@ -1,0 +1,135 @@
+package cli
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gitmoot/gitmoot/internal/db"
+)
+
+const undeliverableWakeBound = 7 * 24 * time.Hour
+
+// expiryNotices returns every #2817 expiry notice in the store.
+func (f deferralNoticeFixture) expiryNotices() []db.Message {
+	f.t.Helper()
+	raw, err := sql.Open("sqlite", f.store.DatabasePath())
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	defer raw.Close()
+	rows, err := raw.Query(`SELECT recipient, body FROM messages WHERE sender = ? AND body LIKE 'Gitmoot stopped waking%' ORDER BY id`, db.MessageSystemSender)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	defer rows.Close()
+	var out []db.Message
+	for rows.Next() {
+		var message db.Message
+		if err := rows.Scan(&message.Recipient, &message.Body); err != nil {
+			f.t.Fatal(err)
+		}
+		out = append(out, message)
+	}
+	if err := rows.Err(); err != nil {
+		f.t.Fatal(err)
+	}
+	return out
+}
+
+// pendingObligation reports whether the drain's own projection still counts
+// the message's wake row as a pending obligation, which is what feeds the
+// drain's health line.
+func (f deferralNoticeFixture) pendingObligation(message db.Message, now time.Time) bool {
+	f.t.Helper()
+	projection, err := f.store.ListWakeOutboxObligations(context.Background(), now)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	for _, row := range projection.Pending {
+		if row.MessageID == message.ID {
+			return true
+		}
+	}
+	return false
+}
+
+// #2817: a wake held because its recipient is not registered, or has no seat,
+// stops after seven days (replyWakeUndeliverableExpiry, spelled out here so
+// the test also pins the bound). The row leaves pending with the
+// reason, the sender is told exactly once, and the message stays in the
+// recipient's inbox for a role that is seated again later.
+func TestUndeliverableWakeExpiresAfterTheBoundAndTellsTheSenderOnce(t *testing.T) {
+	for _, test := range []struct {
+		name, workerPane, recipient, reason string
+	}{
+		{name: "recipient not registered", workerPane: "agent:worker", recipient: "retired", reason: deferralNoticeUnregisteredReason},
+		{name: "recipient has no current seat", workerPane: "", recipient: "worker", reason: deferralNoticeNoSeatReason},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := newDeferralNoticeFixture(t, test.workerPane)
+			if test.recipient == "retired" {
+				if err := f.store.AddEventRule(context.Background(), db.EventRule{ID: "reply-retired", OnKind: "reply", WakeRole: "retired", Enabled: true}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			message, createdAt := f.send("owner", test.recipient)
+
+			// Inside the bound the row is only deferred, as before.
+			young := createdAt.Add(undeliverableWakeBound - time.Hour)
+			f.tick(young)
+			if row := f.wakeRow(message); row.state != db.WakeOutboxStatePending || row.lastError != test.reason {
+				t.Fatalf("wake row inside the bound = %+v, want pending with %q", row, test.reason)
+			}
+			if notices := f.expiryNotices(); len(notices) != 0 {
+				t.Fatalf("expiry notices inside the bound = %+v, want none", notices)
+			}
+
+			old := createdAt.Add(undeliverableWakeBound + time.Hour)
+			f.tick(old)
+			row := f.wakeRow(message)
+			if row.state != db.WakeOutboxStateSuperseded || !strings.Contains(row.lastError, "wake expired: not delivered for 7 days; "+test.reason) {
+				t.Fatalf("wake row past the bound = %+v, want superseded naming the bound and %q", row, test.reason)
+			}
+			if f.pendingObligation(message, old) {
+				t.Fatalf("expired wake for message %d is still a pending obligation", message.ID)
+			}
+			notices := f.expiryNotices()
+			if len(notices) != 1 || notices[0].Recipient != "owner" ||
+				!strings.Contains(notices[0].Body, fmt.Sprintf("- message %d to %s", message.ID, test.recipient)) {
+				t.Fatalf("expiry notices = %+v, want one to owner naming message %d", notices, message.ID)
+			}
+
+			f.tick(old.Add(time.Hour))
+			if notices := f.expiryNotices(); len(notices) != 1 {
+				t.Fatalf("expiry notices after a later pass = %+v, want still one", notices)
+			}
+			inbox, err := f.store.ListMessages(context.Background(), test.recipient, 0, 10)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(inbox) != 1 || inbox[0].ID != message.ID || inbox[0].Status != "stopped" {
+				t.Fatalf("%s inbox = %+v, want message %d still listed with status stopped", test.recipient, inbox, message.ID)
+			}
+		})
+	}
+}
+
+// A recipient that is registered and seated but momentarily unreachable is
+// not a configuration state: its wake never expires, however old.
+func TestTransientlyUndeliverableWakeNeverExpires(t *testing.T) {
+	f := newDeferralNoticeFixture(t, "agent:worker")
+	message, createdAt := f.send("owner", "worker")
+	old := createdAt.Add(3 * undeliverableWakeBound)
+	f.tick(old)
+	f.tick(old.Add(time.Hour))
+	if row := f.wakeRow(message); row.state != db.WakeOutboxStatePending || row.lastError != deferralNoticeOfflineReason {
+		t.Fatalf("wake row = %+v, want pending with %q", row, deferralNoticeOfflineReason)
+	}
+	if notices := f.expiryNotices(); len(notices) != 0 {
+		t.Fatalf("expiry notices = %+v, want none", notices)
+	}
+}

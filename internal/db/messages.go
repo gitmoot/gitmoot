@@ -90,6 +90,9 @@ func scanMessage(row interface{ Scan(...any) error }) (Message, error) {
 		m.Status = "uncertain"
 	case WakeOutboxStateSuperseded:
 		m.Status = "resolved"
+		if strings.HasPrefix(m.NotificationReason, WakeExpiredReasonPrefix) {
+			m.Status = "stopped"
+		}
 	}
 	return m, err
 }
