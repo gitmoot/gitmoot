@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gitmoot/gitmoot/internal/db"
 	"github.com/gitmoot/gitmoot/internal/runtime"
@@ -190,5 +191,117 @@ func TestPreMergeVerdictAtHeadAttachesOnlyToAgreedCleanApprovals(t *testing.T) {
 				t.Fatalf("source = %q, want %q", source.ID, tc.want)
 			}
 		})
+	}
+}
+
+// #2873 round 6: the attach decision reads every review at the head, whatever
+// its purpose or part, so a whole-head request cannot hide a split review's
+// objection, and anything it cannot place refuses.
+func TestPostMergeAttachVerdictCountsEveryReviewAtTheHead(t *testing.T) {
+	const head = "1111111111111111111111111111111111111111"
+	job := func(t *testing.T, id, state, jobHead, purpose, part string, result *workflow.AgentResult) db.Job {
+		t.Helper()
+		encoded, err := json.Marshal(workflow.JobPayload{Repo: "owner/repo", PullRequest: 12, HeadSHA: jobHead, ReviewPurpose: purpose, ReviewPart: part, Result: result})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return db.Job{ID: id, Agent: "reviewer", Type: "review", State: state, Payload: string(encoded)}
+	}
+	approved := &workflow.AgentResult{Decision: "approved", Summary: "ok", TestsRun: []string{"go test ./..."}, Evidence: "executed"}
+	openP1 := &workflow.AgentResult{Decision: "approved", Summary: "ok", TestsRun: []string{"go test ./..."}, Evidence: "executed",
+		Severity: "P3", Findings: []json.RawMessage{json.RawMessage(`{"severity":"P1","title":"nil map write"}`)}}
+	blocking := &workflow.AgentResult{Decision: "changes_requested", Severity: "P2", Summary: "no", TestsRun: []string{"go test ./..."}, Evidence: "executed"}
+	succeeded, running := string(workflow.JobSucceeded), string(workflow.JobRunning)
+	for _, tc := range []struct {
+		name  string
+		other func(t *testing.T) db.Job
+		want  bool
+	}{
+		{"split part with an open P1", func(t *testing.T) db.Job { return job(t, "b", succeeded, head, "code", "parser", openP1) }, false},
+		{"another purpose requesting changes", func(t *testing.T) db.Job { return job(t, "b", succeeded, head, "security", "", blocking) }, false},
+		{"split part still running", func(t *testing.T) db.Job { return job(t, "b", running, head, "code", "parser", nil) }, false},
+		{"payload that does not decode", func(t *testing.T) db.Job {
+			return db.Job{ID: "b", Agent: "reviewer", Type: "review", State: succeeded, Payload: "{not json"}
+		}, false},
+		{"objection at another head", func(t *testing.T) db.Job {
+			return job(t, "b", succeeded, "2222222222222222222222222222222222222222", "code", "", blocking)
+		}, true},
+		{"clean split part", func(t *testing.T) db.Job { return job(t, "b", succeeded, head, "code", "parser", approved) }, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			jobs := []db.Job{tc.other(t), job(t, "a", succeeded, head, "code", "", approved)}
+			source, ok := postMergeAttachVerdict(jobs, "a", head)
+			if ok != tc.want || (ok && source.ID != "a") {
+				t.Fatalf("attach = %v (%q), want %v", ok, source.ID, tc.want)
+			}
+		})
+	}
+}
+
+// #2873 round 6: the attach decision is re-made under the subscription's
+// write lock, so a review that starts after the selection stops the attach
+// and nothing is committed.
+func TestFinishPostMergeAttachRechecksEligibilityAtCommit(t *testing.T) {
+	_, store, head := reviewRouterHome(t)
+	ctx := context.Background()
+	seed := func(id string, state workflow.JobState, part string, result *workflow.AgentResult) {
+		t.Helper()
+		encoded, err := json.Marshal(workflow.JobPayload{Repo: "owner/repo", PullRequest: 12, HeadSHA: head, ReviewPurpose: "code", ReviewPart: part, Result: result})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.CreateJob(ctx, db.Job{ID: id, Agent: "reviewer", Type: "review", Repo: "owner/repo", PullRequest: 12, State: string(state), Payload: string(encoded)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seed("a", workflow.JobSucceeded, "", &workflow.AgentResult{Decision: "approved", Summary: "ok", TestsRun: []string{"go test ./..."}, Evidence: "executed"})
+	source, err := preMergeVerdictAtHead(ctx, store, "owner/repo", 12, head, "code", "")
+	if err != nil || source.ID != "a" {
+		t.Fatalf("selection = %q (%v), want a", source.ID, err)
+	}
+	seed("b", workflow.JobRunning, "parser", nil)
+	opts := reviewRequestOptions{role: "joltra", purpose: "code", ttl: time.Hour}
+	_, attached, err := finishPostMergeAttach(ctx, store, reviewRequestOutput{Repo: "owner/repo", PullRequest: 12, HeadSHA: head}, source, opts)
+	if err != nil || attached {
+		t.Fatalf("attach after a review started = %v (%v), want not attached", attached, err)
+	}
+	for _, state := range []string{db.AwaitedFactStateWaiting, db.AwaitedFactStateSatisfied} {
+		facts, err := store.ListAwaitedFacts(ctx, "joltra", state)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(facts) != 0 {
+			t.Fatalf("%s facts = %+v, want none committed", state, facts)
+		}
+	}
+}
+
+// #2873 round 6 P1, through the command: a whole-head post-merge request does
+// not attach to a clean approval while a split review of the same head holds
+// an open P1.
+func TestReviewRequestPostMergeDoesNotHideASplitReviewObjection(t *testing.T) {
+	home, store, head := reviewRouterHome(t)
+	ctx := context.Background()
+	base := []string{"--repo", "owner/repo", "--pr", "12", "--head", head, "--branch", "feature/review", "--home", home, "--json", "--role", "joltra"}
+	preMerge, failure := runReviewRequestJSON(t, base...)
+	if failure != "" {
+		t.Fatal(failure)
+	}
+	saveReviewRouterVerdictWith(t, store, preMerge.JobID, "approved", []string{"rename helper"})
+	encoded, err := json.Marshal(workflow.JobPayload{Repo: "owner/repo", PullRequest: 12, HeadSHA: head, ReviewPurpose: "code", ReviewPart: "parser",
+		Result: &workflow.AgentResult{Decision: "approved", Severity: "P3", Summary: "ok", TestsRun: []string{"go test ./..."}, Evidence: "executed",
+			Findings: []json.RawMessage{json.RawMessage(`{"severity":"P1","title":"nil map write"}`)}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CreateJob(ctx, db.Job{ID: "split-parser", Agent: "reviewer", Type: "review", Repo: "owner/repo", PullRequest: 12, State: string(workflow.JobSucceeded), Payload: string(encoded)}); err != nil {
+		t.Fatal(err)
+	}
+	postMerge, failure := runReviewRequestJSON(t, append(append([]string{}, base...), "--post-merge")...)
+	if failure != "" {
+		t.Fatal(failure)
+	}
+	if postMerge.PreMergeReview != "" || postMerge.State == reviewRequestVerdictExists {
+		t.Fatalf("post-merge request = %+v, want its own review while the split review's P1 is open", postMerge)
 	}
 }

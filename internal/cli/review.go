@@ -1144,14 +1144,14 @@ func subscribeReviewRequester(ctx context.Context, store *db.Store, output *revi
 // `gitmoot org await review` keeps the bare key and its any-purpose semantics;
 // the producer resolves both.
 func subscribeRoleToReviewVerdict(ctx context.Context, store *db.Store, role string, repo string, pullRequest int, headSHA string, purpose string, ttl time.Duration) (int64, []string, error) {
-	return subscribeRoleToReviewVerdictResolvedBy(ctx, store, role, repo, pullRequest, headSHA, purpose, ttl, "")
+	return subscribeRoleToReviewVerdictWhen(ctx, store, role, repo, pullRequest, headSHA, purpose, ttl, nil)
 }
 
-// subscribeRoleToReviewVerdictResolvedBy is subscribeRoleToReviewVerdict that,
-// with expectJob set, commits only when expectJob is the verdict answering
-// the key in the subscription's own transaction, and otherwise returns an
-// error matching db.ErrAwaitedFactResolvedElsewhere with nothing written.
-func subscribeRoleToReviewVerdictResolvedBy(ctx context.Context, store *db.Store, role string, repo string, pullRequest int, headSHA string, purpose string, ttl time.Duration, expectJob string) (int64, []string, error) {
+// subscribeRoleToReviewVerdictWhen is subscribeRoleToReviewVerdict that, with
+// pre set, commits only when pre holds in the subscription's own transaction,
+// and otherwise returns an error matching db.ErrAwaitedFactPreconditionFailed
+// with nothing written.
+func subscribeRoleToReviewVerdictWhen(ctx context.Context, store *db.Store, role string, repo string, pullRequest int, headSHA string, purpose string, ttl time.Duration, pre *db.AwaitedFactPrecondition) (int64, []string, error) {
 	verdictKey, err := db.ReviewRequestSubjectKey(repo, pullRequest, headSHA, purpose)
 	if err != nil {
 		return 0, nil, err
@@ -1171,19 +1171,21 @@ func subscribeRoleToReviewVerdictResolvedBy(ctx context.Context, store *db.Store
 	if err != nil {
 		return 0, nil, err
 	}
+	// A conditional subscription always reaches the commit-time check: an
+	// existing wait must not stand in for it. A check that fails writes
+	// nothing, so the deadline is not extended either; one that holds
+	// satisfies the wait at once, which makes the extension moot.
 	for _, fact := range waiting {
-		if fact.SubjectKind == db.AwaitedFactSubjectReviewVerdict && fact.SubjectKey == verdictKey {
+		if pre == nil && fact.SubjectKind == db.AwaitedFactSubjectReviewVerdict && fact.SubjectKey == verdictKey {
 			return fact.ID, nil, nil
 		}
 	}
 	fact, skipped, err := store.SubscribeAwaitedFact(ctx, db.AwaitedFactSubscription{
-		WaiterRole:  role,
-		SubjectKind: db.AwaitedFactSubjectReviewVerdict,
-		SubjectKey:  verdictKey,
-		Deadline:    time.Now().UTC().Add(ttl),
-		// #2854: a post-merge attach reports one verdict; its wake must not
-		// commit naming another.
-		ExpectResolvedBy: expectJob,
+		WaiterRole:   role,
+		SubjectKind:  db.AwaitedFactSubjectReviewVerdict,
+		SubjectKey:   verdictKey,
+		Deadline:     time.Now().UTC().Add(ttl),
+		Precondition: pre,
 	})
 	if err != nil {
 		return 0, nil, fmt.Errorf("subscribe %s to the verdict: %w", role, err)

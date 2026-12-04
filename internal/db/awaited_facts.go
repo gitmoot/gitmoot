@@ -45,17 +45,28 @@ type AwaitedFactSubscription struct {
 	SubjectKind string
 	SubjectKey  string
 	Deadline    time.Time
-	// ExpectResolvedBy, when set on a review verdict subscription, commits it
-	// only if that job is the verdict which answers the key inside the same
-	// write transaction; otherwise nothing is written and the call returns
-	// ErrAwaitedFactResolvedElsewhere (#2854). A caller that reports a verdict
-	// and subscribes to it can then never commit a wake naming another one.
-	ExpectResolvedBy string
+	// Precondition, when set on a review verdict subscription, commits it only
+	// if Check holds inside the same write transaction, after the INSERT took
+	// the write lock; otherwise nothing is written and the call returns
+	// ErrAwaitedFactPreconditionFailed (#2854). A caller that decides from the
+	// pull request's reviews and the verdict that answers the key can then
+	// never commit a wake its decision no longer supports.
+	Precondition *AwaitedFactPrecondition
 }
 
-// ErrAwaitedFactResolvedElsewhere reports that the subject is not answered by
-// the job an AwaitedFactSubscription expected; nothing was committed.
-var ErrAwaitedFactResolvedElsewhere = errors.New("awaited fact is not resolved by the expected job")
+// AwaitedFactPrecondition is checked under the subscription's write lock.
+// Check receives the id of the job whose verdict answers the subscription key
+// (empty when none does) and every review job of Repo#PullRequest, newest
+// first. It must be a pure function of those arguments.
+type AwaitedFactPrecondition struct {
+	Repo        string
+	PullRequest int
+	Check       func(canonicalJobID string, reviewJobs []Job) bool
+}
+
+// ErrAwaitedFactPreconditionFailed reports that an AwaitedFactSubscription's
+// precondition did not hold at commit; nothing was committed.
+var ErrAwaitedFactPreconditionFailed = errors.New("awaited fact subscription precondition no longer holds")
 
 // AwaitedFactWakePayload is the durable outbox representation. SubjectKey is
 // always produced by the same constructor used by subscriptions and review
@@ -312,18 +323,22 @@ RETURNING id`, request.WaiterRole, request.SubjectKind, request.SubjectKey, requ
 	if err := row.Scan(&id); err != nil {
 		return AwaitedFact{}, nil, err
 	}
-	if expected := strings.TrimSpace(request.ExpectResolvedBy); expected != "" {
+	if pre := request.Precondition; pre != nil {
 		if request.SubjectKind != AwaitedFactSubjectReviewVerdict {
-			return AwaitedFact{}, nil, fmt.Errorf("an expected resolver applies only to review verdict subscriptions, not %q", request.SubjectKind)
+			return AwaitedFact{}, nil, fmt.Errorf("a subscription precondition applies only to review verdict subscriptions, not %q", request.SubjectKind)
 		}
-		// The INSERT above holds the write lock, so no producer commits between
-		// this check and the resolution below.
+		// The INSERT above holds the write lock, so no producer or enqueue
+		// commits between this check and the resolution below.
 		jobID, _, _, _, err := canonicalReviewVerdictTx(ctx, tx, request.SubjectKey, s.blockingSeverityFor)
 		if err != nil {
 			return AwaitedFact{}, nil, err
 		}
-		if jobID != expected {
-			return AwaitedFact{}, nil, ErrAwaitedFactResolvedElsewhere
+		jobs, err := reviewJobsForPullRequest(ctx, tx, pre.Repo, pre.PullRequest)
+		if err != nil {
+			return AwaitedFact{}, nil, err
+		}
+		if !pre.Check(jobID, jobs) {
+			return AwaitedFact{}, nil, ErrAwaitedFactPreconditionFailed
 		}
 	}
 	detail, ok, skipped, err := canonicalAwaitedFactTx(ctx, tx, request.SubjectKind, request.SubjectKey, s.blockingSeverityFor)

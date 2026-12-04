@@ -7,14 +7,15 @@ import (
 	"time"
 )
 
-// #2854 round 5: a subscription that expects a specific resolver commits
-// nothing when another verdict answers the key, so a caller that reports one
-// verdict can never leave behind a wake naming another.
-func TestSubscribeAwaitedFactWithAnExpectedResolverCommitsOnlyForIt(t *testing.T) {
+// #2854: a conditional subscription runs its check under the write lock with
+// the verdict that answers the key and the pull request's reviews, and
+// commits nothing when the check fails, so a caller can never leave behind a
+// wake its decision no longer supports.
+func TestSubscribeAwaitedFactCommitsOnlyWhenItsPreconditionHolds(t *testing.T) {
 	store := openAwaitedFactTestStore(t)
 	ctx := context.Background()
 	if err := store.CreateJobWithEvent(ctx, Job{
-		ID: "review-approved", Agent: "reviewer", Type: "review", State: "succeeded",
+		ID: "review-approved", Agent: "reviewer", Type: "review", State: "succeeded", Repo: "acme/widget", PullRequest: 45,
 		Payload: awaitedReviewPayload(t, "acme/widget", 45, "head-a", "approved", ""),
 	}, JobEvent{Kind: "succeeded"}); err != nil {
 		t.Fatal(err)
@@ -23,15 +24,27 @@ func TestSubscribeAwaitedFactWithAnExpectedResolverCommitsOnlyForIt(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	subscribe := func(expect string) (AwaitedFact, error) {
+	var seenCanonical string
+	var seenJobs []string
+	subscribe := func(holds bool) (AwaitedFact, error) {
 		fact, _, err := store.SubscribeAwaitedFact(ctx, AwaitedFactSubscription{
 			WaiterRole: "lane", SubjectKind: AwaitedFactSubjectReviewVerdict, SubjectKey: key,
-			Deadline: time.Now().UTC().Add(time.Hour), ExpectResolvedBy: expect,
+			Deadline: time.Now().UTC().Add(time.Hour),
+			Precondition: &AwaitedFactPrecondition{Repo: "acme/widget", PullRequest: 45, Check: func(canonical string, jobs []Job) bool {
+				seenCanonical, seenJobs = canonical, nil
+				for _, job := range jobs {
+					seenJobs = append(seenJobs, job.ID)
+				}
+				return holds
+			}},
 		})
 		return fact, err
 	}
-	if _, err := subscribe("review-other"); !errors.Is(err, ErrAwaitedFactResolvedElsewhere) {
-		t.Fatalf("subscribe expecting another job = %v, want ErrAwaitedFactResolvedElsewhere", err)
+	if _, err := subscribe(false); !errors.Is(err, ErrAwaitedFactPreconditionFailed) {
+		t.Fatalf("subscribe with a failing precondition = %v, want ErrAwaitedFactPreconditionFailed", err)
+	}
+	if seenCanonical != "review-approved" || len(seenJobs) != 1 || seenJobs[0] != "review-approved" {
+		t.Fatalf("check saw canonical=%q jobs=%v, want review-approved and its review", seenCanonical, seenJobs)
 	}
 	for _, state := range []string{AwaitedFactStateWaiting, AwaitedFactStateSatisfied} {
 		facts, err := store.ListAwaitedFacts(ctx, "lane", state)
@@ -42,11 +55,11 @@ func TestSubscribeAwaitedFactWithAnExpectedResolverCommitsOnlyForIt(t *testing.T
 			t.Fatalf("%s facts after a refused subscription = %+v, want none written", state, facts)
 		}
 	}
-	fact, err := subscribe("review-approved")
+	fact, err := subscribe(true)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if fact.State != AwaitedFactStateSatisfied {
-		t.Fatalf("subscription expecting the resolving job = %q, want satisfied", fact.State)
+		t.Fatalf("subscription whose precondition holds = %q, want satisfied", fact.State)
 	}
 }
