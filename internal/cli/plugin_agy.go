@@ -337,10 +337,10 @@ func formatAgyBootstrapNudge(gitmootBin, registryDir string) string {
 	)
 }
 
-// agyReplacedBinaryNudge is the nudge for a session whose agy binary was
-// replaced on disk (agy updated itself): registration cannot succeed until the
-// session restarts, so the nudge asks for that instead of the register command.
-const agyReplacedBinaryNudge = "This Antigravity session is not registered with Gitmoot for inbox notifications, and it cannot register: agy was updated on disk after this session started, so this session runs a replaced agy binary. Ask the operator to restart this session (resume it with the same `--conversation` id); it registers on its first turn after the restart."
+// agyReplacedBinaryAdvice is added to the nudge when the session's agy binary
+// was replaced on disk (agy updated itself). Registration may still work, so
+// the register command stays; the restart is the recovery if it fails.
+const agyReplacedBinaryAdvice = " This session runs an agy binary that was replaced on disk (agy updated itself after the session started). If that command fails, ask the operator to restart this session (resume it with the same `--conversation` id), then run the command again."
 
 // isTopLevelAgyHookPayload is an extra guard for subagent hook payloads based
 // on optional parentConversationId and rootConversationId fields. Because hook
@@ -448,7 +448,7 @@ func runPluginAgyHook(args []string, stdout, stderr io.Writer) int {
 						nudge = true
 						nudgeText = formatAgyBootstrapNudge(resolveGitmootBinary(), dir)
 						if agyExeReplaced(pid) {
-							nudgeText = agyReplacedBinaryNudge
+							nudgeText += agyReplacedBinaryAdvice
 						}
 					}
 				}

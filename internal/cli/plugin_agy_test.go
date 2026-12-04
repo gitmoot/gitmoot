@@ -620,8 +620,8 @@ func TestPluginAgyHookRequiresExplicitZeroInvocationAndConvID(t *testing.T) {
 	}
 }
 
-// A session running a replaced agy binary cannot register, so its nudge asks
-// for a restart rather than repeating the register command (#2833).
+// A session running a replaced agy binary keeps the register command and is
+// told to restart and retry if it fails (#2833).
 func TestPluginAgyHookNudgesARestartForAReplacedBinary(t *testing.T) {
 	registryDir := filepath.Join(t.TempDir(), ".gitmoot", "run", "agy")
 	origFind, origInteractive, origInput, origReplaced := agyFindAncestor, agyIsInteractive, agyHookInput, agyExeReplaced
@@ -643,8 +643,8 @@ func TestPluginAgyHookNudgesARestartForAReplacedBinary(t *testing.T) {
 		if got := strings.Contains(out, "restart this session"); got != replaced {
 			t.Fatalf("replaced=%v: nudge = %q, restart advice present = %v", replaced, out, got)
 		}
-		if got := strings.Contains(out, "agy-register"); got == replaced {
-			t.Fatalf("replaced=%v: nudge = %q, register command present = %v", replaced, out, got)
+		if !strings.Contains(out, "agy-register") {
+			t.Fatalf("replaced=%v: nudge = %q, want the register command kept", replaced, out)
 		}
 	}
 }
