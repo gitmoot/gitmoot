@@ -22,8 +22,8 @@ type replyWakeDrainLoop struct {
 	worker  jobWorker
 	tracker *inflightJobTracker
 	stdout  io.Writer
-	// fresh is the loop's one fresh-wake watch, shared by its full passes
-	// and the checks between them (#2830).
+	// fresh is the watch of the fresh steps the loop runs between full
+	// passes (#2830). Full passes only move it.
 	fresh replyWakeFreshWatch
 }
 
@@ -33,26 +33,26 @@ func newReplyWakeDrainLoop(store *db.Store, worker jobWorker, tracker *inflightJ
 		worker:  worker,
 		tracker: tracker,
 		stdout:  stdout,
-		fresh:   newReplyWakeFreshWatch(replyWakeFreshInterval, time.Now),
+		fresh:   replyWakeFreshWatch{interval: replyWakeFreshInterval},
 	}
 }
 
 // tick observes recipient activity on every tick, not just after a new row.
-// It starts the fresh watch before it reads the clock: a row queued after the
-// watch's read is the next fresh check's, and every row before it was
-// created no later than the pass's now, so the pass's hold cannot strand a
-// row the watch already counts as read. A zero now is the current time.
+// It marks the fresh watch before it reads the clock: a row queued after the
+// mark is the next fresh step's, and every row before it was created no later
+// than the pass's now, so the pass's hold cannot strand a row the watch
+// already counts as read. A zero now is the current time.
 func (l *replyWakeDrainLoop) tick(ctx context.Context, now time.Time) {
-	l.fresh.start(ctx, l.store)
+	l.fresh.mark(ctx, l.store)
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	runReplyWakeOutboxDrainOnce(ctx, l.store, l.worker, l.stdout, now, l.tracker, &l.fresh)
+	runReplyWakeOutboxDrainOnce(ctx, l.store, l.worker, l.stdout, now, l.tracker)
 }
 
-// freshTick drains only wakes queued since the last pass or check looked. It
-// records no health: a fresh check reads a slice of the outbox, so only full
-// passes may say whether the outbox is healthy.
+// freshTick drains only wakes queued since the last pass or step looked. It
+// records no health: a fresh step reads a slice of the outbox, so only full
+// passes may say whether the outbox is healthy. Its errors are only logged.
 func (l *replyWakeDrainLoop) freshTick(ctx context.Context) {
 	if err := drainFreshReplyWakeOutbox(ctx, l.store, replyWakeCoalescingWindow, l.worker.replyWakeDelivery, &l.fresh); err != nil {
 		writeLine(l.stdout, "reply wake outbox fresh drain failed: %v", err)
@@ -108,10 +108,9 @@ func (l *replyWakeDrainLoop) start(ctx context.Context, interval time.Duration) 
 
 // runReplyWakeOutboxDrainOnce drains the store-global wake outbox and logs its
 // health. A drain failure is logged, never returned: it must not stop delivery
-// on the next tick or any repository work. fresh, when set, is the drain
-// loop's watch (drainReplyWakeOutboxWithHealth).
-func runReplyWakeOutboxDrainOnce(ctx context.Context, store *db.Store, worker jobWorker, stdout io.Writer, now time.Time, tracker *inflightJobTracker, fresh *replyWakeFreshWatch) {
-	health, err := drainFleetReplyWakeOutbox(ctx, store, worker, now, fresh)
+// on the next tick or any repository work.
+func runReplyWakeOutboxDrainOnce(ctx context.Context, store *db.Store, worker jobWorker, stdout io.Writer, now time.Time, tracker *inflightJobTracker) {
+	health, err := drainFleetReplyWakeOutbox(ctx, store, worker, now)
 	switch {
 	case err != nil:
 		if health.blocked > 0 {

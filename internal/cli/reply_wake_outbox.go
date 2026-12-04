@@ -127,7 +127,7 @@ func wakeOutboxGroupKey(entry db.WakeOutboxObligation) (string, error) {
 }
 
 // replyWakeDrainPass is the state one drain pass shares across the groups it
-// drains: the full pass's groups and any fresh groups it drains between them.
+// drains. A full pass and a fresh step each build their own.
 type replyWakeDrainPass struct {
 	store   wakeOutboxStore
 	hold    time.Duration
@@ -164,9 +164,6 @@ type replyWakeDrainPass struct {
 	// batch that observed it, so its confirmation uses the same delivery
 	// snapshot rather than whichever batch resolved last.
 	recheckReady map[string]func(context.Context, string) (messageRecipientStatus, error)
-	// drained holds the groups a fresh check already drained from a current
-	// read, so the full pass does not drain them again from its opening one.
-	drained map[string]bool
 }
 
 // newReplyWakeDrainPass starts a pass. A non-positive hold falls back to the
@@ -184,7 +181,6 @@ func newReplyWakeDrainPass(store wakeOutboxStore, hold time.Duration, resolve re
 		skipped:         make(map[string]messageRecipientStatus),
 		recheck:         make(map[string][]int64),
 		recheckReady:    make(map[string]func(context.Context, string) (messageRecipientStatus, error)),
-		drained:         make(map[string]bool),
 	}
 }
 
@@ -231,13 +227,7 @@ func groupWakeOutboxObligations(pending []db.WakeOutboxObligation) (map[string][
 // `hold` is how long a pending group waits after its OLDEST row before the
 // whole due group is delivered as one wake. A non-positive value falls back to
 // the default (newReplyWakeDrainPass).
-//
-// fresh, when set, lets a wake queued during the pass skip the rest of its
-// backlog (#2830): between groups, at most every fresh.interval, the pass
-// drains the groups of rows queued since the watch started. The caller starts
-// it before it reads now (replyWakeDrainLoop.tick). Nil keeps the pass to its
-// opening read.
-func drainReplyWakeOutboxWithHealth(ctx context.Context, store wakeOutboxStore, now time.Time, hold time.Duration, resolve replyWakeDeliveryResolver, fresh *replyWakeFreshWatch) (replyWakeOutboxHealth, error) {
+func drainReplyWakeOutboxWithHealth(ctx context.Context, store wakeOutboxStore, now time.Time, hold time.Duration, resolve replyWakeDeliveryResolver) (replyWakeOutboxHealth, error) {
 	if store == nil {
 		return replyWakeOutboxHealth{}, errors.New("wake outbox store is required")
 	}
@@ -314,14 +304,6 @@ func drainReplyWakeOutboxWithHealth(ctx context.Context, store wakeOutboxStore, 
 		return replyWakeOutboxHealth{}, errors.New("wake outbox delivery resolver is required")
 	}
 	for _, key := range keys {
-		if fresh != nil && fresh.due() {
-			if err := pass.drainFresh(ctx, fresh); err != nil {
-				return replyWakeOutboxHealth{}, err
-			}
-		}
-		if pass.drained[key] {
-			continue
-		}
 		if err := pass.drainGroup(ctx, groups[key], now); err != nil {
 			return replyWakeOutboxHealth{}, err
 		}
@@ -512,29 +494,24 @@ func (p *replyWakeDrainPass) confirmRecheck(ctx context.Context) error {
 }
 
 // replyWakeFreshInterval is how often the drain loop looks for newly queued
-// wakes, during a full pass and between passes (#2830).
+// wakes between full passes (#2830).
 const replyWakeFreshInterval = 2 * time.Second
 
 // replyWakeFreshWatch lets a newly queued wake skip the backlog (#2830). A
 // full pass walks every pending group, most of them for recipients that cannot
-// take a wake, and took about a minute on the live fleet: a wake queued
-// meanwhile waited for that pass to end, then for its group's turn in the
-// next. The drain loop keeps one watch. Every full pass starts it at the
-// newest outbox row, and a check, at most every interval, drains only the
-// groups of pending rows queued since then, in the middle of a full pass or
-// between passes. Rows a check finds are its once: a group it holds back
-// waits for the next full pass, which orders it ahead of the tried backlog.
+// take a wake, and took about a minute on the live fleet. Between full passes
+// the drain loop runs a fresh step every interval that drains only the groups
+// holding a pending row queued after the watch. The step shares no state with
+// full passes: a group it holds back or defers, or fails to deliver, is simply
+// visited by the next full pass, which orders it ahead of the tried backlog.
 type replyWakeFreshWatch struct {
-	// after is the newest outbox row id a pass or check has already read.
+	// after is the newest outbox row id a full pass or fresh step has read.
 	after    int64
 	interval time.Duration
-	clock    func() time.Time
-	// checked is when the watch last looked.
-	checked time.Time
 }
 
-// freshWakeOutboxStore is the read surface of a fresh check. Its first two
-// reads are a MAX(id) and a rowid range, so a check that finds nothing new
+// freshWakeOutboxStore is the read surface of a fresh step. Its first two
+// reads are a MAX(id) and a rowid range, so a step that finds nothing new
 // costs one indexed query.
 type freshWakeOutboxStore interface {
 	LatestWakeOutboxID(ctx context.Context) (int64, error)
@@ -542,22 +519,11 @@ type freshWakeOutboxStore interface {
 	ListWakeOutboxObligationsForRole(ctx context.Context, role string, attemptedBefore time.Time) (db.WakeOutboxObligationProjection, error)
 }
 
-func newReplyWakeFreshWatch(interval time.Duration, clock func() time.Time) replyWakeFreshWatch {
-	return replyWakeFreshWatch{interval: interval, clock: clock}
-}
-
-func (w *replyWakeFreshWatch) due() bool {
-	return !w.clock().Before(w.checked.Add(w.interval))
-}
-
-// start marks the rows a full pass is about to read as read. It runs before
-// the pass reads its clock and the outbox, so every row it marks was created
-// no later than the pass's now, and a row queued after it is left for a
-// check: none is missed, and one queued in between is seen by both at worst,
-// whichever reaches its group first drains it. An unreadable watermark leaves
-// the watch where it was: the pass's own read reports the fault.
-func (w *replyWakeFreshWatch) start(ctx context.Context, store wakeOutboxStore) {
-	w.checked = w.clock()
+// mark moves the watch past the rows a full pass is about to read. The pass
+// reads its own outbox after this, so a row queued in between is seen by both
+// at worst. An unreadable watermark leaves the watch where it was: the pass's
+// own read reports the fault.
+func (w *replyWakeFreshWatch) mark(ctx context.Context, store wakeOutboxStore) {
 	source, ok := store.(freshWakeOutboxStore)
 	if !ok {
 		return
@@ -567,15 +533,18 @@ func (w *replyWakeFreshWatch) start(ctx context.Context, store wakeOutboxStore) 
 	}
 }
 
-// drainFresh drains, from a current read and at the current time, every group
-// holding a pending row queued after watch.after, then moves watch.after past
-// those rows.
-func (p *replyWakeDrainPass) drainFresh(ctx context.Context, watch *replyWakeFreshWatch) error {
-	source, ok := p.store.(freshWakeOutboxStore)
-	if !ok || p.resolve == nil {
+// drainFreshReplyWakeOutbox is the drain loop's step between full passes. It
+// drains, with the full pass's per-group logic, every group holding a pending
+// row queued after watch.after, then moves the watch past those rows. It
+// grades nothing: health, aged-attempt expiry and sender notices stay with
+// full passes. It never touches owner rows, whatever the Gram sender or the
+// resolver says: owner wakes stay on the full pass's Owner Gram path. A failed
+// group does not stop the others; the caller logs the joined error.
+func drainFreshReplyWakeOutbox(ctx context.Context, store wakeOutboxStore, hold time.Duration, resolve replyWakeDeliveryResolver, watch *replyWakeFreshWatch) error {
+	source, ok := store.(freshWakeOutboxStore)
+	if !ok || resolve == nil {
 		return nil
 	}
-	watch.checked = watch.clock()
 	latest, err := source.LatestWakeOutboxID(ctx)
 	if err != nil {
 		return fmt.Errorf("read wake outbox watermark: %w", err)
@@ -583,37 +552,38 @@ func (p *replyWakeDrainPass) drainFresh(ctx context.Context, watch *replyWakeFre
 	if latest <= watch.after {
 		return nil
 	}
-	// Read after the watermark, so every row the check takes was created no
-	// later than now and no hold of zero can turn it away.
-	now := watch.clock().UTC()
+	// Read after the watermark, so every row the step takes was created no
+	// later than now.
+	now := time.Now().UTC()
 	fresh, err := source.ListPendingWakeOutboxRoles(ctx, watch.after, latest)
 	if err != nil {
 		return fmt.Errorf("read fresh wake outbox rows: %w", err)
 	}
 	// Advance before draining: a group that fails here is retried by the
-	// next full pass, not by every check.
+	// next full pass, not by every step.
 	watch.after = latest
 	roles := make([]string, 0, len(fresh))
 	for _, role := range fresh {
-		roles = append(roles, strings.ToLower(strings.TrimSpace(role)))
+		role = strings.ToLower(strings.TrimSpace(role))
+		if role != orgChartRootRole {
+			roles = append(roles, role)
+		}
 	}
 	slices.Sort(roles)
 	roles = slices.Compact(roles)
+	pass := newReplyWakeDrainPass(store, hold, resolve)
 	attemptedBefore := now.Add(-replyWakeAttemptedUnknownAfter)
+	var errs []error
 	for _, role := range roles {
-		if strings.EqualFold(role, orgChartRootRole) {
-			// Owner Grams batch on their own window; the full pass sends them.
-			if delivery, err := p.resolve(ctx); err == nil && delivery.ownerGram != nil {
-				continue
-			}
-		}
 		projection, err := source.ListWakeOutboxObligationsForRole(ctx, role, attemptedBefore)
 		if err != nil {
-			return fmt.Errorf("read %s wake outbox obligations: %w", role, err)
+			errs = append(errs, fmt.Errorf("read %s wake outbox obligations: %w", role, err))
+			continue
 		}
 		groups, keys, err := groupWakeOutboxObligations(projection.Pending)
 		if err != nil {
-			return err
+			errs = append(errs, err)
+			continue
 		}
 		for _, key := range keys {
 			items := groups[key]
@@ -623,25 +593,13 @@ func (p *replyWakeDrainPass) drainFresh(ctx context.Context, watch *replyWakeFre
 			}) {
 				continue
 			}
-			p.drained[key] = true
-			if err := p.drainGroup(ctx, items, now); err != nil {
-				return err
+			if err := pass.drainGroup(ctx, items, now); err != nil {
+				errs = append(errs, err)
 			}
 		}
 	}
-	return nil
-}
-
-// drainFreshReplyWakeOutbox is the drain loop's check between full passes. It
-// drains only the groups of rows queued since the watch last looked and grades
-// nothing: health, aged-attempt expiry and sender notices stay with full
-// passes, which read the whole outbox.
-func drainFreshReplyWakeOutbox(ctx context.Context, store wakeOutboxStore, hold time.Duration, resolve replyWakeDeliveryResolver, watch *replyWakeFreshWatch) error {
-	pass := newReplyWakeDrainPass(store, hold, resolve)
-	if err := pass.drainFresh(ctx, watch); err != nil {
-		return err
-	}
-	return pass.confirmRecheck(ctx)
+	errs = append(errs, pass.confirmRecheck(ctx))
+	return errors.Join(errs...)
 }
 
 func wakeOutboxObligationHealth(

@@ -60,11 +60,11 @@ func TestReviewResultUsesSameWorkingHoldAsMessages(t *testing.T) {
 	insertHeldNoteWake(t, store)
 	insertReviewResultWake(t, store)
 	now := time.Now().UTC()
-	health, err := drainReplyWakeOutboxWithHealth(context.Background(), store, now, replyWakeCoalescingWindow, replyWakeTestDeliveryResolver(sink), nil)
+	health, err := drainReplyWakeOutboxWithHealth(context.Background(), store, now, replyWakeCoalescingWindow, replyWakeTestDeliveryResolver(sink))
 	if err != nil || health.held != 2 || wake.promptCalls != 0 {
 		t.Fatalf("working recipient: health=%s prompts=%d err=%v", health, wake.promptCalls, err)
 	}
-	_, err = drainReplyWakeOutboxWithHealth(context.Background(), store, now.Add(2*time.Minute), replyWakeCoalescingWindow, replyWakeTestDeliveryResolver(sink), nil)
+	_, err = drainReplyWakeOutboxWithHealth(context.Background(), store, now.Add(2*time.Minute), replyWakeCoalescingWindow, replyWakeTestDeliveryResolver(sink))
 	if err != nil || wake.promptCalls != 2 {
 		t.Fatalf("due recipient: prompts=%d err=%v", wake.promptCalls, err)
 	}
@@ -106,7 +106,7 @@ func TestConcurrentDrainsClaimReviewResultWakeOnce(t *testing.T) {
 		group.Add(1)
 		go func() {
 			defer group.Done()
-			_, _ = drainReplyWakeOutboxWithHealth(context.Background(), store, now, replyWakeCoalescingWindow, resolve, nil)
+			_, _ = drainReplyWakeOutboxWithHealth(context.Background(), store, now, replyWakeCoalescingWindow, resolve)
 		}()
 	}
 	group.Wait()
@@ -149,7 +149,7 @@ func TestReplyWakeOutboxDrainRunsOutsideRepoSweep(t *testing.T) {
 	if pending := wakeOutboxRowsBySource(t, store, db.WakeOutboxStatePending); pending[db.WakeOutboxSourceAwaitedFact] != 1 {
 		t.Fatalf("pending rows by source after the sweep = %v, want the review result untouched", pending)
 	}
-	if _, err := drainFleetReplyWakeOutbox(context.Background(), store, worker, time.Now().UTC().Add(2*time.Minute), nil); err == nil {
+	if _, err := drainFleetReplyWakeOutbox(context.Background(), store, worker, time.Now().UTC().Add(2*time.Minute)); err == nil {
 		t.Fatal("standalone drain reported a malformed outbox row as healthy")
 	}
 	if delivered := wakeOutboxRowsBySource(t, store, db.WakeOutboxStateDelivered); delivered[db.WakeOutboxSourceAwaitedFact] != 1 {

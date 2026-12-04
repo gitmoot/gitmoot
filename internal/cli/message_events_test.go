@@ -83,7 +83,7 @@ func TestMessageReviewNotificationUsesRequesterAndExactPurpose(t *testing.T) {
 			if wake.promptCalls != expected {
 				t.Fatalf("wake calls=%d, want %d for %s", wake.promptCalls, expected, policy)
 			}
-			_, _ = drainReplyWakeOutboxWithHealth(ctx, store, time.Now().UTC().Add(time.Hour), 0, replyWakeTestDeliveryResolver(sink), nil)
+			_, _ = drainReplyWakeOutboxWithHealth(ctx, store, time.Now().UTC().Add(time.Hour), 0, replyWakeTestDeliveryResolver(sink))
 			if wake.promptCalls != expected {
 				t.Fatal("replayed review notification on a later drain")
 			}

@@ -28,7 +28,7 @@ func TestReviewRequesterFactDoesNotRequireOptionalRoute(t *testing.T) {
 		t.Fatalf("requester notification: rows=%+v calls=%d err=%v", delivered, wake.promptCalls, err)
 	}
 	_, err = drainReplyWakeOutboxWithHealth(context.Background(), store, time.Now().Add(time.Hour), time.Second,
-		func(context.Context) (replyWakeDelivery, error) { return replyWakeDelivery{sink: sink}, nil }, nil)
+		func(context.Context) (replyWakeDelivery, error) { return replyWakeDelivery{sink: sink}, nil })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -54,7 +54,7 @@ func TestUncertainWakeRemainsVisibleWithoutResending(t *testing.T) {
 	}
 	for i := range 4 {
 		_, err := drainReplyWakeOutboxWithHealth(context.Background(), store, created.Add(time.Duration(i+1)*time.Hour), time.Second,
-			func(context.Context) (replyWakeDelivery, error) { return replyWakeDelivery{sink: sink}, nil }, nil)
+			func(context.Context) (replyWakeDelivery, error) { return replyWakeDelivery{sink: sink}, nil })
 		if err == nil {
 			t.Fatal("uncertain mandatory notice disappeared from health")
 		}
@@ -78,7 +78,7 @@ func TestExplicitFactMuteDoesNotDeliverOrReportLostMail(t *testing.T) {
 	_, err = drainReplyWakeOutboxWithHealth(context.Background(), store, time.Now().Add(time.Hour), time.Second,
 		func(context.Context) (replyWakeDelivery, error) {
 			return replyWakeDelivery{sink: sink, rules: rules}, nil
-		}, nil)
+		})
 	if err != nil || wake.promptCalls != 0 {
 		t.Fatalf("intentional mute: prompts=%d err=%v", wake.promptCalls, err)
 	}

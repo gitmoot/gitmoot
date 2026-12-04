@@ -40,7 +40,7 @@ func TestMessageDaemonDefersUnreachableRecipientsAndNeverReplaysUnknown(t *testi
 			var diagnostic bytes.Buffer
 			tick := func(now time.Time) {
 				t.Helper()
-				runReplyWakeOutboxDrainOnce(ctx, store, worker, &diagnostic, now, nil, nil)
+				runReplyWakeOutboxDrainOnce(ctx, store, worker, &diagnostic, now, nil)
 			}
 			// The ticks run an hour after the note, so its sender also gets one
 			// deferral notice (#2574); its wake row is the owner's, not this one.
@@ -125,7 +125,7 @@ func TestMessageDaemonHoldsRemoteBoundRecipientPending(t *testing.T) {
 	var diagnostic bytes.Buffer
 	now := time.Now().UTC().Add(time.Hour)
 	for range 2 {
-		runReplyWakeOutboxDrainOnce(ctx, store, worker, &diagnostic, now, nil, nil)
+		runReplyWakeOutboxDrainOnce(ctx, store, worker, &diagnostic, now, nil)
 	}
 	rows, err := store.ListWakeOutbox(ctx, "")
 	if err != nil {
@@ -165,7 +165,7 @@ func TestMessageDaemonNotifiesAgyRecipient(t *testing.T) {
 	worker := defaultJobWorker(store, io.Discard, home)
 	installReplyWakeProductionSink(t, worker, sink.sink)
 	var diagnostic bytes.Buffer
-	runReplyWakeOutboxDrainOnce(ctx, store, worker, &diagnostic, time.Now().UTC().Add(time.Hour), nil, nil)
+	runReplyWakeOutboxDrainOnce(ctx, store, worker, &diagnostic, time.Now().UTC().Add(time.Hour), nil)
 	if wake.promptCalls != 1 || wake.pane != "w1:p4" {
 		t.Fatalf("agy recipient was not dispatched: calls=%d pane=%q log=%s", wake.promptCalls, wake.pane, diagnostic.String())
 	}

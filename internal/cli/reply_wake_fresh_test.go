@@ -2,7 +2,9 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"io"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -59,7 +61,7 @@ func TestReplyWakeDrainTriesANewWakeBeforeTheTriedBacklog(t *testing.T) {
 		}
 		return messageRecipientStatus{state: org.StateIdle}
 	})
-	if _, err := drainReplyWakeOutboxWithHealth(ctx, store, time.Now().Add(time.Hour), time.Second, resolve, nil); err == nil {
+	if _, err := drainReplyWakeOutboxWithHealth(ctx, store, time.Now().Add(time.Hour), time.Second, resolve); err == nil {
 		t.Fatal("deferred lane wakes disappeared from health")
 	}
 	for _, row := range pendingRowsFor(t, store, "lane") {
@@ -70,7 +72,7 @@ func TestReplyWakeDrainTriesANewWakeBeforeTheTriedBacklog(t *testing.T) {
 
 	insertFreshOwnerFact(t, store)
 	order = nil
-	_, _ = drainReplyWakeOutboxWithHealth(ctx, store, time.Now().Add(time.Hour), time.Second, resolve, nil)
+	_, _ = drainReplyWakeOutboxWithHealth(ctx, store, time.Now().Add(time.Hour), time.Second, resolve)
 	if len(order) == 0 || order[0] != "owner" {
 		t.Fatalf("probe order = %v, want the new owner wake tried before the deferred lane backlog", order)
 	}
@@ -82,41 +84,131 @@ func TestReplyWakeDrainTriesANewWakeBeforeTheTriedBacklog(t *testing.T) {
 	}
 }
 
-// TestReplyWakeDrainDeliversAWakeQueuedMidPass pins the other half of #2830:
-// a live pass took about a minute, and a wake queued during it waited for the
-// pass to end and then for its turn in the next. The pass now looks for new
-// rows between groups, at most every fresh interval, and drains their groups
-// at once.
-func TestReplyWakeDrainDeliversAWakeQueuedMidPass(t *testing.T) {
-	store, sink, wake, _ := replyWakeTestHarness(t, []replyWakeTestRole{{"owner", "w1:p0"}, {"lane", "w1:p1"}})
+func insertFactFor(t *testing.T, store *db.Store, role string, id int64) {
+	t.Helper()
+	insertAwaitedFactWakeForTest(t, store, db.AwaitedFactWakePayload{
+		ID: id, WaiterRole: role, SubjectKind: db.AwaitedFactSubjectReviewVerdict,
+		SubjectKey: "acme/widget#48@head", State: db.AwaitedFactStateSatisfied,
+	})
+}
+
+// markedWatch is a fresh watch past every row the store holds now, as after a
+// full pass.
+func markedWatch(t *testing.T, store *db.Store) *replyWakeFreshWatch {
+	t.Helper()
+	watch := &replyWakeFreshWatch{interval: time.Second}
+	watch.mark(context.Background(), store)
+	return watch
+}
+
+// TestReplyWakeFreshStepDeliversAWakeQueuedAfterAPass pins the other half of
+// #2830: a live pass took about a minute, and a wake queued after it waited for
+// the next one. Between passes, the fresh step drains only the groups of rows
+// queued since, without probing the deferred backlog again.
+func TestReplyWakeFreshStepDeliversAWakeQueuedAfterAPass(t *testing.T) {
+	store, sink, wake, _ := replyWakeTestHarness(t, []replyWakeTestRole{{"owner", "w1:p0"}, {"lane", "w1:p1"}, {"dev", "w1:p2"}})
 	ctx := context.Background()
 	insertLaneFacts(t, store, 3)
-	clock := time.Now().Add(time.Hour)
-	watch := newReplyWakeFreshWatch(time.Second, func() time.Time { return clock })
 	var order []string
 	resolve := orderedProbeResolver(sink, &order, func(role string) messageRecipientStatus {
-		if role != "lane" {
-			return messageRecipientStatus{state: org.StateIdle}
+		if role == "lane" {
+			return awaitingNextTurn
 		}
-		if len(order) == 1 {
-			// The owner's wake is queued while the pass works through the
-			// lane backlog, and the fresh interval passes.
-			insertFreshOwnerFact(t, store)
-			clock = clock.Add(time.Second)
-		}
-		// Transient: probed again at each lane group, as on the live fleet.
-		return messageRecipientStatus{state: org.StateWorking, reason: "recipient is offline or its binding is unresolved"}
+		return messageRecipientStatus{state: org.StateIdle}
 	})
-	watch.start(ctx, store)
-	_, _ = drainReplyWakeOutboxWithHealth(ctx, store, clock, time.Second, resolve, &watch)
-	if len(order) < 2 || order[0] != "lane" || order[1] != "owner" {
-		t.Fatalf("probe order = %v, want the owner wake queued mid-pass tried right after the lane group in progress", order)
+	watch := markedWatch(t, store)
+	_, _ = drainReplyWakeOutboxWithHealth(ctx, store, time.Now().Add(time.Hour), time.Second, resolve)
+	insertFactFor(t, store, "dev", 200)
+	order = nil
+	if err := drainFreshReplyWakeOutbox(ctx, store, time.Nanosecond, resolve, watch); err != nil {
+		t.Fatal(err)
 	}
-	if wake.promptCalls != 1 || len(pendingRowsFor(t, store, "owner")) != 0 {
-		t.Fatalf("owner wake: prompts=%d pending=%d, want it delivered by the pass it was queued in", wake.promptCalls, len(pendingRowsFor(t, store, "owner")))
+	if len(order) != 1 || order[0] != "dev" {
+		t.Fatalf("probe order = %v, want only the new dev wake", order)
+	}
+	if wake.promptCalls != 1 || len(pendingRowsFor(t, store, "dev")) != 0 {
+		t.Fatalf("dev wake: prompts=%d pending=%d, want it delivered", wake.promptCalls, len(pendingRowsFor(t, store, "dev")))
 	}
 	if pending := pendingRowsFor(t, store, "lane"); len(pending) != 3 {
 		t.Fatalf("lane rows pending = %d, want the backlog still held", len(pending))
+	}
+}
+
+// Round-1 finding 1: a group the fresh step held back must not be skipped by
+// the next full pass once its recipient can take the wake.
+func TestReplyWakeFreshHoldLeavesTheGroupToTheNextFullPass(t *testing.T) {
+	store, sink, wake, _ := replyWakeTestHarness(t, []replyWakeTestRole{{"owner", "w1:p0"}, {"dev", "w1:p2"}})
+	ctx := context.Background()
+	state := org.StateWorking
+	var order []string
+	resolve := orderedProbeResolver(sink, &order, func(string) messageRecipientStatus {
+		return messageRecipientStatus{state: state}
+	})
+	watch := markedWatch(t, store)
+	insertFactFor(t, store, "dev", 200)
+	if err := drainFreshReplyWakeOutbox(ctx, store, time.Hour, resolve, watch); err != nil {
+		t.Fatal(err)
+	}
+	if wake.promptCalls != 0 || len(pendingRowsFor(t, store, "dev")) != 1 {
+		t.Fatalf("fresh step: prompts=%d, want the working dev's wake held", wake.promptCalls)
+	}
+	state = org.StateIdle
+	_, _ = drainReplyWakeOutboxWithHealth(ctx, store, time.Now(), time.Hour, resolve)
+	if wake.promptCalls != 1 || len(pendingRowsFor(t, store, "dev")) != 0 {
+		t.Fatalf("full pass: prompts=%d pending=%d, want the now idle dev's wake delivered", wake.promptCalls, len(pendingRowsFor(t, store, "dev")))
+	}
+}
+
+// Round-1 finding 2: a fresh delivery error is the fresh step's own; the next
+// full pass still delivers every other wake.
+func TestReplyWakeFreshTransportErrorLeavesTheFullPassWhole(t *testing.T) {
+	store, sink, wake, _ := replyWakeTestHarness(t, []replyWakeTestRole{{"owner", "w1:p0"}, {"dev", "w1:p2"}, {"zed", "w1:p3"}})
+	ctx := context.Background()
+	var order []string
+	resolve := orderedProbeResolver(sink, &order, func(string) messageRecipientStatus {
+		return messageRecipientStatus{state: org.StateIdle}
+	})
+	insertFactFor(t, store, "zed", 300)
+	watch := markedWatch(t, store)
+	insertFactFor(t, store, "dev", 200)
+	wake.onPrompt = func() error {
+		if wake.pane == "w1:p2" {
+			return errors.New("herdr transport closed")
+		}
+		return nil
+	}
+	if err := drainFreshReplyWakeOutbox(ctx, store, time.Nanosecond, resolve, watch); err == nil {
+		t.Fatal("fresh step hid the dev transport error")
+	}
+	_, _ = drainReplyWakeOutboxWithHealth(ctx, store, time.Now().Add(time.Hour), time.Second, resolve)
+	if len(pendingRowsFor(t, store, "zed")) != 0 || !slices.Contains(wake.panes, "w1:p3") {
+		t.Fatalf("zed wake not delivered after the fresh error: panes=%v", wake.panes)
+	}
+}
+
+// Round-1 finding 3: the fresh step never delivers an owner row, even when it
+// cannot read the Owner Gram sender: owner wakes stay on the full Gram path.
+func TestReplyWakeFreshStepNeverDeliversAnOwnerWakeToAPane(t *testing.T) {
+	store, sink, wake, _ := replyWakeTestHarness(t, []replyWakeTestRole{{"owner", "w1:p0"}})
+	ctx := context.Background()
+	gram := &fakeOwnerGram{}
+	base := ownerGramResolver(store, sink, gram)
+	calls := 0
+	resolve := func(ctx context.Context) (replyWakeDelivery, error) {
+		calls++
+		if calls == 1 {
+			return replyWakeDelivery{}, errors.New("routing store unreadable")
+		}
+		return base(ctx)
+	}
+	watch := markedWatch(t, store)
+	insertFreshOwnerFact(t, store)
+	_ = drainFreshReplyWakeOutbox(ctx, store, time.Nanosecond, resolve, watch)
+	if wake.promptCalls != 0 {
+		t.Fatalf("owner wake went to pane %v, want it left for Owner Gram", wake.panes)
+	}
+	if len(pendingRowsFor(t, store, "owner")) != 1 {
+		t.Fatal("owner wake not left pending for the full pass's Gram")
 	}
 }
 
