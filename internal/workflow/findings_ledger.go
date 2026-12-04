@@ -465,6 +465,15 @@ func EnsureLedgerObligationsObserved(ctx context.Context, store *db.Store, repo 
 	if len(pending) == 0 {
 		return nil
 	}
+	// A prior finding the stop round deferred at THIS head into a filed issue
+	// no longer holds the merge here (#2814); see withoutStopRoundDeferrals for
+	// why the discharge is head-scoped and read from verdicts, not the ledger.
+	if pending, err = withoutStopRoundDeferrals(ctx, store, repo, pullRequest, headSHA, observations, pending); err != nil {
+		return err
+	}
+	if len(pending) == 0 {
+		return nil
+	}
 	// SEVERITY DECIDES WHETHER AN OBLIGATION HOLDS THE MERGE, NOT WHETHER IT
 	// EXISTS (owner decision, workflow note 129657). P1 and P2 hold. P3 is
 	// REPORTED and does not hold.

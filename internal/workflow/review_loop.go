@@ -581,7 +581,7 @@ func NamedReviewFindings(result AgentResult) []string {
 	for index, raw := range result.Findings {
 		// A finding the review round cap deferred (#2799) was filed as a
 		// follow-up issue; naming it again would let it block the next round.
-		if result.RoundCap.Defers(index) {
+		if _, deferred := result.RoundCap.FiledIssue(index); deferred {
 			continue
 		}
 		var text string

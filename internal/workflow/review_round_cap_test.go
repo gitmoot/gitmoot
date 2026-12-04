@@ -24,16 +24,20 @@ func seedReviewedHeads(t *testing.T, store *db.Store, heads ...string) {
 }
 
 // roundCapFiler is a fake follow-up issue hook that records each call and
-// returns err when set, or a URL numbered by call.
+// returns err when set, no URL when noURL is set, or a URL numbered by call.
 type roundCapFiler struct {
 	calls []FollowUpIssue
 	err   error
+	noURL bool
 }
 
 func (f *roundCapFiler) file(_ context.Context, issue FollowUpIssue) (string, error) {
 	f.calls = append(f.calls, issue)
 	if f.err != nil {
 		return "", f.err
+	}
+	if f.noURL {
+		return "", nil
 	}
 	return fmt.Sprintf("https://github.com/gitmoot/gitmoot/issues/%d", 900+len(f.calls)), nil
 }
@@ -326,7 +330,7 @@ func TestDeferredFindingsAreKeptOutOfTheLedgerAndTheNextRound(t *testing.T) {
 	}
 	allDeferred := *result
 	allDeferred.Findings = result.Findings[:1]
-	allDeferred.RoundCap = &ReviewRoundCap{Round: 5, Cap: 4, Deferred: []int{0}}
+	allDeferred.RoundCap = &ReviewRoundCap{Round: 5, Cap: 4, Deferred: []int{0}, Issues: []string{"https://github.com/gitmoot/gitmoot/issues/901"}}
 	if named := NamedReviewFindings(allDeferred); len(named) != 0 {
 		t.Fatalf("named findings = %q, want none: the summary must not stand in for filed findings", named)
 	}
@@ -567,75 +571,130 @@ func TestReviewStopRoundCommentAndBudgetWording(t *testing.T) {
 	}
 }
 
-// A finding the stop round files that CONTINUES a prior ledger finding must
-// stop holding the merge: the prior P1 is an obligation the merge gate checks,
-// so the deferral is recorded against it, naming the follow-up issue.
-func TestReviewStopRoundDeferredContinuationNoLongerHoldsTheMerge(t *testing.T) {
-	ctx := context.Background()
-	store := openEngineStore(t)
-	const priorHead = "1111111111111111111111111111111111111111"
-	const head = "2222222222222222222222222222222222222222"
-	uid, err := store.RecordReviewFindingObservation(ctx, db.ReviewFindingObservation{
-		Repo: roundCapRepo, PullRequest: 7, HeadSHA: priorHead, ObserverJob: "prior-review", SourceJob: "prior-review",
-		State: db.FindingOpen, Severity: "P1", Title: "parser drops the last row", File: "a.go", Line: 3,
-		EvidenceKind: db.EvidenceQuoted,
+// seedLocatorlessPriorP1 records a prior open P1 that names no file, line or
+// locator: quoted evidence only, which is the shape round 2's synthetic
+// withdrawal could not record against.
+func seedLocatorlessPriorP1(t *testing.T, store *db.Store, head string) string {
+	t.Helper()
+	uid, err := store.RecordReviewFindingObservation(context.Background(), db.ReviewFindingObservation{
+		Repo: roundCapRepo, PullRequest: 7, HeadSHA: head, ObserverJob: "prior-review", SourceJob: "prior-review",
+		State: db.FindingOpen, Severity: "P1", Title: "parser drops the last row", EvidenceKind: db.EvidenceQuoted,
 	})
 	if err != nil {
 		t.Fatalf("seed prior finding: %v", err)
 	}
+	return uid
+}
+
+// stopRoundContinuation is a stop-round review output whose only finding
+// continues uid; file and regression decide its locator and whether it blocks.
+func stopRoundContinuation(uid, file string, regression bool) string {
+	location := ""
+	if file != "" {
+		location = `"file":"` + file + `","line":3,`
+	}
+	return fmt.Sprintf(`{"gitmoot_result":{"decision":"changes_requested","severity":"P1","summary":"stop round","evidence":"static_only","findings":[`+
+		`{"severity":"P1","title":"parser still drops the last row","detail":"the off-by-one is unchanged",%s"continues_uid":%q,"regression_vs_base":%t}`+
+		`],"changes_made":[],"tests_run":[],"needs":[]}}`, location, uid, regression)
+}
+
+// runStopRoundReviewIntoLedger runs a stop-round review at head through
+// Mailbox.Run and the production ledger writer, as the engine does.
+func runStopRoundReviewIntoLedger(t *testing.T, store *db.Store, id, head, output string, filer *roundCapFiler) JobPayload {
+	t.Helper()
+	payload := runReviewAtHeadWithCaps(t, store, id, head, output, nil, 4, 6, filer)
+	job, err := store.GetJob(context.Background(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := testEngine(store).RecordReviewFindingsToLedger(context.Background(), job, payload); err != nil {
+		t.Fatalf("RecordReviewFindingsToLedger: %v", err)
+	}
+	return payload
+}
+
+// A locatorless prior P1 that the stop round at head H deferred into its filed
+// issue no longer holds the merge at H, and still holds it at any other head.
+func TestReviewStopRoundDeferredLocatorlessContinuationIsDischargedAtItsHead(t *testing.T) {
+	ctx := context.Background()
+	store := openEngineStore(t)
+	const head = "2222222222222222222222222222222222222222"
+	const otherHead = "3333333333333333333333333333333333333333"
+	uid := seedLocatorlessPriorP1(t, store, "1111111111111111111111111111111111111111")
 	if err := EnsureLedgerObligationsObserved(ctx, store, roundCapRepo, 7, head, LedgerScope{}); err == nil || !strings.Contains(err.Error(), uid) {
 		t.Fatalf("before the stop round the prior P1 must hold the merge, got %v", err)
 	}
 	seedReviewedHeads(t, store, "h1", "h2", "h3", "h4", "h5")
-	output := `{"gitmoot_result":{"decision":"changes_requested","severity":"P1","summary":"round six","findings":[` +
-		`{"severity":"P1","title":"parser still drops the last row","detail":"the off-by-one is unchanged","file":"a.go","line":3,"continues_uid":"` + uid + `","regression_vs_base":false},` +
-		`{"severity":"P2","title":"log line repeats","detail":"logged twice per retry","file":"b.go","line":9,"regression_vs_base":false}` +
-		`],"changes_made":[],"tests_run":[],"needs":[]}}`
-	filer := &roundCapFiler{}
-	payload := runReviewAtHeadWithCaps(t, store, "stop-continuation", head, output, nil, 4, 6, filer)
-	if stamp := payload.Result.RoundCap; stamp == nil || fmt.Sprint(stamp.Deferred) != "[0 1]" {
-		t.Fatalf("stamp = %+v, want both findings deferred", stamp)
-	}
-	job, err := store.GetJob(ctx, "stop-continuation")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := testEngine(store).RecordReviewFindingsToLedger(ctx, job, payload); err != nil {
-		t.Fatalf("RecordReviewFindingsToLedger: %v", err)
+	payload := runStopRoundReviewIntoLedger(t, store, "stop-continuation", head, stopRoundContinuation(uid, "", false), &roundCapFiler{})
+	if url, filed := payload.Result.RoundCap.FiledIssue(0); !filed || payload.Result.RoundCap.Stop != 6 || url != "https://github.com/gitmoot/gitmoot/issues/901" {
+		t.Fatalf("stamp = %+v, want the continuation deferred at stop round 6 into issue 901", payload.Result.RoundCap)
 	}
 	if err := EnsureLedgerObligationsObserved(ctx, store, roundCapRepo, 7, head, LedgerScope{}); err != nil {
-		t.Fatalf("a continuation filed at the stop round still holds the merge: %v", err)
+		t.Fatalf("a locatorless continuation the stop round filed at %s still holds the merge there: %v", head, err)
 	}
-	rows, err := store.ListReviewFindingObservations(ctx, roundCapRepo, 7)
-	if err != nil {
-		t.Fatal(err)
+	if err := EnsureLedgerObligationsObserved(ctx, store, roundCapRepo, 7, otherHead, LedgerScope{}); err == nil || !strings.Contains(err.Error(), uid) {
+		t.Fatalf("a deferral at %s must not discharge %s at %s, got %v", head, uid, otherHead, err)
 	}
-	if len(rows) != 2 {
-		t.Fatalf("ledger rows = %+v, want the prior finding and its deferral only", rows)
+}
+
+// A stop-round deferral on an OLDER head, written after a newer head recorded
+// the uid open as a regression, does not discharge the newer head.
+func TestReviewStopRoundLateOlderHeadDeferralDoesNotDischargeNewerHead(t *testing.T) {
+	ctx := context.Background()
+	store := openEngineStore(t)
+	const olderHead = "4444444444444444444444444444444444444444"
+	const newerHead = "5555555555555555555555555555555555555555"
+	uid := seedLocatorlessPriorP1(t, store, "1111111111111111111111111111111111111111")
+	seedReviewedHeads(t, store, "h1", "h2", "h3", "h4", "h5")
+	newer := runStopRoundReviewIntoLedger(t, store, "stop-newer", newerHead, stopRoundContinuation(uid, "a.go", true), &roundCapFiler{})
+	if newer.Result.RoundCap != nil {
+		t.Fatalf("newer-head stamp = %+v, want none: the regression keeps blocking", newer.Result.RoundCap)
 	}
-	deferral := rows[0]
-	if deferral.HeadSHA != head {
-		deferral = rows[1]
+	older := runStopRoundReviewIntoLedger(t, store, "stop-older-late", olderHead, stopRoundContinuation(uid, "a.go", false), &roundCapFiler{})
+	if _, filed := older.Result.RoundCap.FiledIssue(0); !filed {
+		t.Fatalf("older-head stamp = %+v, want the continuation deferred", older.Result.RoundCap)
 	}
-	if deferral.FindingUID != uid || deferral.HeadSHA != head || deferral.State != db.FindingWithdrawn ||
-		!strings.Contains(deferral.WithdrawReason, "stop round 6") ||
-		!strings.Contains(deferral.WithdrawReason, "https://github.com/gitmoot/gitmoot/issues/901") {
-		t.Fatalf("deferral row = %+v, want %s withdrawn at %s naming stop round 6 and its issue", deferral, uid, head)
+	if err := EnsureLedgerObligationsObserved(ctx, store, roundCapRepo, 7, newerHead, LedgerScope{}); err == nil || !strings.Contains(err.Error(), uid) {
+		t.Fatalf("a late deferral at the older head erased the open regression of %s at the newer head, got %v", uid, err)
 	}
-	events, err := store.ListJobEvents(ctx, "stop-continuation")
-	if err != nil {
-		t.Fatal(err)
-	}
-	found := false
-	for _, event := range events {
-		if event.Kind == ledgerSkippedEventKind && strings.Contains(event.Message, "finding[1]") &&
-			strings.Contains(event.Message, "deferred by the review stop round 6") {
-			found = true
+}
+
+// A stop-round deferral without a filed issue URL discharges nothing, and a
+// filing that returns no URL is not a deferral.
+func TestReviewStopRoundDeferralWithoutIssueURLDoesNotDischarge(t *testing.T) {
+	ctx := context.Background()
+	const head = "6666666666666666666666666666666666666666"
+
+	t.Run("stored stamp with an empty URL", func(t *testing.T) {
+		store := openEngineStore(t)
+		uid := seedLocatorlessPriorP1(t, store, "1111111111111111111111111111111111111111")
+		job := db.Job{ID: "stop-no-url", Agent: "audit", Type: "review", Repo: roundCapRepo, PullRequest: 7}
+		payload := JobPayload{Repo: roundCapRepo, PullRequest: 7, HeadSHA: head, Result: &AgentResult{
+			Decision: "changes_requested", Severity: "P1", Summary: "stop round", Evidence: "static_only",
+			Findings: []json.RawMessage{json.RawMessage(`{"severity":"P1","title":"parser still drops the last row","detail":"unchanged","file":"a.go","line":3,"continues_uid":"` + uid + `"}`)},
+			RoundCap: &ReviewRoundCap{Round: 6, Cap: 4, Stop: 6, Deferred: []int{0}, Issues: []string{" "}},
+		}}
+		insertCompletedJob(t, store, job, payload)
+		if err := testEngine(store).RecordReviewFindingsToLedger(ctx, job, payload); err != nil {
+			t.Fatalf("RecordReviewFindingsToLedger: %v", err)
 		}
-	}
-	if !found {
-		t.Fatalf("events = %+v, want finding[1] skipped as deferred by the review stop round 6", events)
-	}
+		if err := EnsureLedgerObligationsObserved(ctx, store, roundCapRepo, 7, head, LedgerScope{}); err == nil || !strings.Contains(err.Error(), uid) {
+			t.Fatalf("a deferral with no issue URL discharged %s, got %v", uid, err)
+		}
+	})
+
+	t.Run("filing that returns no URL", func(t *testing.T) {
+		store := openEngineStore(t)
+		uid := seedLocatorlessPriorP1(t, store, "1111111111111111111111111111111111111111")
+		seedReviewedHeads(t, store, "h1", "h2", "h3", "h4", "h5")
+		payload := runStopRoundReviewIntoLedger(t, store, "stop-empty-url", head, stopRoundContinuation(uid, "", false), &roundCapFiler{noURL: true})
+		if payload.Result.RoundCap != nil || payload.Result.Decision != "changes_requested" {
+			t.Fatalf("result = %+v, want no stamp and changes_requested when the issue has no URL", payload.Result)
+		}
+		if err := EnsureLedgerObligationsObserved(ctx, store, roundCapRepo, 7, head, LedgerScope{}); err == nil || !strings.Contains(err.Error(), uid) {
+			t.Fatalf("an unfiled deferral discharged %s, got %v", uid, err)
+		}
+	})
 }
 
 // A finding that carries only severity, file and rationale still reads as a

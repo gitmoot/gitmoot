@@ -35,12 +35,21 @@ func AgentIssueLabel(role string) string {
 	return postMergeUnassignedAgentLabel
 }
 
-type postMergeFinding struct {
-	uid      string
+// followUpFinding is one decoded finding rendered for a follow-up issue or
+// note. It carries no identity: an issue's dedupe uid belongs to the filing
+// site (followUpIssueUID), because the stop round renders many findings into
+// one issue.
+type followUpFinding struct {
 	severity string
 	title    string
 	detail   string
 	location string
+}
+
+// postMergeFinding is a rendered finding that is filed as its own issue.
+type postMergeFinding struct {
+	followUpFinding
+	uid string
 }
 
 // handlePostMergeReview turns a review of an already-merged head (#2265 level
@@ -155,7 +164,7 @@ func classifyPostMergeFindings(jobID string, findings []json.RawMessage) (urgent
 		if !ok || rank > 2 {
 			continue
 		}
-		finding := followUpFindingFrom(jobID, index, wire)
+		finding := postMergeFinding{followUpFinding: renderFollowUpFinding(wire), uid: followUpIssueUID(jobID, index)}
 		if rank <= 1 {
 			urgent = append(urgent, finding)
 		} else {
@@ -165,12 +174,18 @@ func classifyPostMergeFindings(jobID string, findings []json.RawMessage) (urgent
 	return urgent, followups
 }
 
-// followUpFindingFrom renders one decoded finding for a follow-up issue or
+// followUpIssueUID is the dedupe uid of the issue filed for ONE finding: the
+// finding's index under the filing job's prefix.
+func followUpIssueUID(prefix string, index int) string {
+	return fmt.Sprintf("%s/%d", prefix, index)
+}
+
+// renderFollowUpFinding renders one decoded finding for a follow-up issue or
 // note: the post-merge P2 issues and the round cap's and stop round's deferred
 // findings (#2799). A finding whose only concern text is its rationale is a
 // supported shape, so the rationale is the last detail fallback and, through
 // it, the title fallback.
-func followUpFindingFrom(jobID string, index int, wire reviewFindingWire) postMergeFinding {
+func renderFollowUpFinding(wire reviewFindingWire) followUpFinding {
 	detail := firstNonEmptyLedgerText(strings.TrimSpace(wire.Detail), strings.TrimSpace(wire.Body),
 		strings.TrimSpace(wire.Evidence), strings.TrimSpace(wire.Details), strings.TrimSpace(wire.Finding),
 		strings.TrimSpace(wire.Message), strings.TrimSpace(wire.Description), strings.TrimSpace(wire.Rationale))
@@ -188,8 +203,7 @@ func followUpFindingFrom(jobID string, index int, wire reviewFindingWire) postMe
 	if location == "" {
 		location = firstNonEmptyLedgerText(strings.TrimSpace(wire.Location), wire.locator(), "not stated")
 	}
-	return postMergeFinding{
-		uid:      fmt.Sprintf("%s/%d", jobID, index),
+	return followUpFinding{
 		severity: strings.ToUpper(strings.TrimSpace(wire.Severity)),
 		title:    title,
 		detail:   detail,

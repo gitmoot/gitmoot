@@ -2,8 +2,8 @@ package workflow
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"strconv"
 	"strings"
 
 	"github.com/gitmoot/gitmoot/internal/db"
@@ -17,7 +17,9 @@ import (
 // or was introduced by the delta since the previously reviewed head. Every other
 // open finding is deferred: it stays in the stored verdict, is left out of the
 // findings ledger and of later rounds' named findings so it cannot hold the
-// merge, and is filed as a follow-up issue.
+// merge, and is filed as a follow-up issue. A stop-round deferral that continues
+// a prior ledger finding discharges that finding at the deferring head only,
+// read from the verdict by the merge gate (withoutStopRoundDeferrals).
 //
 // DEFERRED MEANS FILED. The issue is filed BEFORE the verdict's terminal write,
 // and a finding whose issue could not be filed is not deferred: it keeps
@@ -55,18 +57,31 @@ type ReviewRoundCap struct {
 	Issues   []string `json:"issues"`
 }
 
-// Defers reports whether the stamp deferred the finding at index.
-func (c *ReviewRoundCap) Defers(index int) bool {
+// FiledIssue returns the follow-up issue filed for the finding at index. ok is
+// true only when the stamp deferred that finding AND recorded a non-empty issue
+// URL for it: a deferral without its issue is not a deferral, so every reader
+// that relaxes a finding on the stamp's word asks this one question.
+func (c *ReviewRoundCap) FiledIssue(index int) (string, bool) {
 	if c == nil {
-		return false
+		return "", false
 	}
-	for _, deferred := range c.Deferred {
-		if deferred == index {
-			return true
+	for i, deferred := range c.Deferred {
+		if deferred != index {
+			continue
 		}
+		if i < len(c.Issues) {
+			if url := strings.TrimSpace(c.Issues[i]); url != "" {
+				return url, true
+			}
+		}
+		return "", false
 	}
-	return false
+	return "", false
 }
+
+// errFollowUpIssueNoURL is a filing that reported success without the issue's
+// URL: nothing would link the deferred finding to where it is still owed.
+var errFollowUpIssueNoURL = errors.New("the issue hook returned no issue URL")
 
 // stage names the stage that applied, with its configured round: "stop round
 // 6" or "round cap 4".
@@ -150,7 +165,7 @@ func (m Mailbox) stampReviewRoundCap(ctx context.Context, job db.Job, payload *J
 	stamp := &ReviewRoundCap{Round: round, Cap: capLimit}
 	unfiled := roundCapSplit{rank: len(reviewseverity.Values)}
 	for _, candidate := range split.candidates {
-		finding := followUpFindingFrom(uidPrefix, candidate.index, candidate.wire)
+		finding := renderFollowUpFinding(candidate.wire)
 		title := "[review-deferred] " + finding.severity + ": " + finding.title
 		if len(title) > postMergeIssueTitleMax {
 			title = strings.ToValidUTF8(title[:postMergeIssueTitleMax], "")
@@ -158,8 +173,11 @@ func (m Mailbox) stampReviewRoundCap(ctx context.Context, job db.Job, payload *J
 		body := fmt.Sprintf("Review round %d of pull request #%d in %s reached the round cap (%d), so this %s finding did not block the merge: it is not P0, does not continue an earlier finding, and the reviewer marked it as already present before the change since the previously reviewed head.\n\n- Pull request: #%d\n- Reviewed head: `%s`\n- Review job: `%s`\n- Severity: %s\n- Location: %s\n\n%s\n",
 			round, payload.PullRequest, payload.Repo, capLimit, finding.severity,
 			payload.PullRequest, payload.HeadSHA, job.ID, finding.severity, finding.location, finding.detail)
-		url, err := m.reviewFollowUpIssue(ctx, FollowUpIssue{Repo: payload.Repo, UID: finding.uid,
+		url, err := m.reviewFollowUpIssue(ctx, FollowUpIssue{Repo: payload.Repo, UID: followUpIssueUID(uidPrefix, candidate.index),
 			Title: title, Body: body, Labels: labels})
+		if err == nil && strings.TrimSpace(url) == "" {
+			err = errFollowUpIssueNoURL
+		}
 		if err != nil {
 			split.keepBlocking(candidate.severity, candidate.rank)
 			unfiled.keepBlocking(candidate.severity, candidate.rank)
@@ -211,7 +229,7 @@ func (m Mailbox) stampReviewStopRound(ctx context.Context, job db.Job, payload *
 		round, payload.PullRequest, payload.Repo, stopLimit, len(split.candidates),
 		payload.PullRequest, payload.HeadSHA, job.ID)
 	for _, candidate := range split.candidates {
-		finding := followUpFindingFrom(uidPrefix, candidate.index, candidate.wire)
+		finding := renderFollowUpFinding(candidate.wire)
 		fmt.Fprintf(&body, "\n### [%s] %s\n- Location: %s\n", finding.severity, finding.title, finding.location)
 		if strings.TrimSpace(finding.detail) != "" {
 			fmt.Fprintf(&body, "\n%s\n", finding.detail)
@@ -224,6 +242,9 @@ func (m Mailbox) stampReviewStopRound(ctx context.Context, job db.Job, payload *
 		Body:   body.String(),
 		Labels: labels,
 	})
+	if err == nil && strings.TrimSpace(url) == "" {
+		err = errFollowUpIssueNoURL
+	}
 	if err != nil {
 		unfiled := roundCapSplit{rank: len(reviewseverity.Values)}
 		for _, candidate := range split.candidates {
@@ -384,61 +405,71 @@ func findingInDelta(wire reviewFindingWire, scope *ReviewScope) bool {
 	return wire.InDelta == nil || *wire.InDelta
 }
 
-// deferLedgerContinuation turns the ledger observation of a deferred finding
-// that continues a prior ledger finding into that finding's issue-backed
-// deferral: withdrawn at this head, with a reason naming the stage and the
-// follow-up issue. Withdrawn is the one state the merge gate never re-arms, so
-// the prior finding stops holding the merge; the issue is where it stays owed,
-// and the declared state stays as the reviewer sent it. A STATIC or EXECUTED
-// observation keeps its evidence; a QUOTED one is recorded STATIC against
-// locator, because the store admits no QUOTED row in a state other than open.
-func deferLedgerContinuation(obs *db.ReviewFindingObservation, stamp *ReviewRoundCap, index int, locator string) {
-	issue := ""
-	for i, deferred := range stamp.Deferred {
-		if deferred == index && i < len(stamp.Issues) {
-			issue = stamp.Issues[i]
-			break
-		}
+// withoutStopRoundDeferrals drops from pending every prior finding that a
+// stop-round review at head deferred into its filed follow-up issue. The
+// writer leaves a deferred finding out of the ledger, so a deferred finding that
+// CONTINUES a prior uid would otherwise leave that uid holding the merge.
+//
+// THE DISCHARGE IS READ FROM THE VERDICTS AT head, NEVER WRITTEN TO THE LEDGER.
+// A uid is discharged only when a succeeded, non-post-merge review verdict at
+// exactly head carries a stop-round stamp that deferred a finding continuing
+// that uid with a filed issue URL. So a deferral at another head never
+// discharges this one, whenever it was written, and a uid that an observation
+// at head itself still records as open keeps holding the merge: two verdicts at
+// one head that disagree resolve to blocking.
+func withoutStopRoundDeferrals(ctx context.Context, store *db.Store, repo string, pullRequest int64, head string, observations []db.ReviewFindingObservation, pending []LedgerObligation) ([]LedgerObligation, error) {
+	jobs, err := store.ListReviewJobsForPullRequest(ctx, repo, int(pullRequest))
+	if err != nil {
+		return nil, fmt.Errorf("list review verdicts for %s#%d at head %s: %w", repo, pullRequest, shortHead(head), err)
 	}
-	reason := fmt.Sprintf("deferred by the review %s at review round %d to follow-up issue %s", stamp.stage(), stamp.Round, issue)
-	obs.State = db.FindingWithdrawn
-	obs.WithdrawReason = reason
-	if obs.EvidenceKind == db.EvidenceQuoted {
-		obs.EvidenceKind = db.EvidenceStatic
-		obs.EvidenceLocator = locator
-		obs.Rationale = reason
-	}
-}
-
-// findingObservationLocator is an observation's own structural locator,
-// "file:line" or "file", or "" when it names none.
-func findingObservationLocator(obs db.ReviewFindingObservation) string {
-	file := strings.TrimSpace(obs.File)
-	if locator := file + ":" + strconv.FormatInt(obs.Line, 10); obs.Line > 0 && db.IsStructuralFindingLocator(locator) {
-		return locator
-	}
-	if db.IsStructuralFindingLocator(file) {
-		return file
-	}
-	return ""
-}
-
-// priorFindingLocator is the structural locator the latest earlier
-// observation of uid cited, resolving a "#N-fM" uid against repo the way the
-// store resolves continues_uid, or "" when none cited one.
-func priorFindingLocator(rows []db.ReviewFindingObservation, repo, uid string) string {
-	uid = strings.TrimSpace(uid)
-	for i := len(rows) - 1; i >= 0; i-- {
-		row := rows[i]
-		if row.FindingUID != uid && (!strings.HasPrefix(uid, "#") || row.FindingUID != repo+uid) {
+	head = strings.TrimSpace(head)
+	repo = strings.TrimSpace(repo)
+	deferred := map[string]bool{}
+	for _, job := range jobs {
+		if job.State != string(JobSucceeded) {
 			continue
 		}
-		if locator := strings.TrimSpace(row.EvidenceLocator); db.IsStructuralFindingLocator(locator) {
-			return locator
+		payload, err := DecodeJobPayload(job)
+		if err != nil || payload.Result == nil || payload.PostMergeReview ||
+			!strings.EqualFold(strings.TrimSpace(payload.HeadSHA), head) {
+			continue
 		}
-		if locator := findingObservationLocator(row); locator != "" {
-			return locator
+		stamp := payload.Result.RoundCap
+		if stamp == nil || stamp.Stop <= 0 {
+			continue
+		}
+		for _, index := range stamp.Deferred {
+			if _, filed := stamp.FiledIssue(index); !filed || index < 0 || index >= len(payload.Result.Findings) {
+				continue
+			}
+			wire, err := decodeReviewFinding(payload.Result.Findings[index])
+			if err != nil {
+				continue
+			}
+			// The store's own spelling rule (#1965): "#N-fM" names repo+"#N-fM".
+			if uid := strings.TrimSpace(wire.ContinuesUID); uid != "" {
+				deferred[uid] = true
+				if strings.HasPrefix(uid, "#") {
+					deferred[repo+uid] = true
+				}
+			}
 		}
 	}
-	return ""
+	if len(deferred) == 0 {
+		return pending, nil
+	}
+	openAtHead := map[string]bool{}
+	for _, obs := range observations {
+		if obs.State == db.FindingOpen && strings.EqualFold(strings.TrimSpace(obs.HeadSHA), head) {
+			openAtHead[obs.FindingUID] = true
+		}
+	}
+	kept := make([]LedgerObligation, 0, len(pending))
+	for _, obligation := range pending {
+		if deferred[obligation.FindingUID] && !openAtHead[obligation.FindingUID] {
+			continue
+		}
+		kept = append(kept, obligation)
+	}
+	return kept, nil
 }

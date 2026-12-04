@@ -229,10 +229,17 @@ func (e Engine) RecordReviewFindingsToLedger(ctx context.Context, job db.Job, pa
 		skipped++
 		e.recordLedgerSkip(ctx, job.ID, index, reason)
 	}
-	stamp := payload.Result.RoundCap
-	var priorRows []db.ReviewFindingObservation
-	priorLoaded := false
+	roundCap := payload.Result.RoundCap
 	for index, raw := range payload.Result.Findings {
+		// A finding the review round cap or stop round deferred (#2799) is filed
+		// as a follow-up issue instead; recording it would let it hold the merge
+		// through the obligation gate, which is exactly what the deferral rules
+		// out. A deferred finding that continues a prior uid is discharged at
+		// this head by the gate reading this verdict (withoutStopRoundDeferrals).
+		if _, deferred := roundCap.FiledIssue(index); deferred {
+			skip(index, fmt.Sprintf("deferred by the review %s (round %d) to a follow-up issue", roundCap.stage(), roundCap.Round))
+			continue
+		}
 		// Field by field (findings_wire_decode.go): an odd shape in one field is
 		// rendered or left zero rather than costing the whole finding. A bare
 		// string is still recorded with its text as the title. Only a finding
@@ -247,43 +254,6 @@ func (e Engine) RecordReviewFindingsToLedger(ctx context.Context, job db.Job, pa
 		if !ok {
 			skip(index, "finding carries no file and the review executed nothing, so no evidence kind is truthful"+noted)
 			continue
-		}
-		// A finding the review round cap or stop round deferred (#2799) is filed
-		// as a follow-up issue instead; recording it as reported would let it
-		// hold the merge through the obligation gate, which is exactly what the
-		// deferral rules out. A deferred finding that CONTINUES a prior ledger
-		// finding cannot simply be skipped: the prior finding is already an
-		// obligation and would keep holding the merge, so it is recorded as
-		// deferred to its issue instead.
-		if stamp.Defers(index) {
-			if strings.TrimSpace(obs.ContinuesUID) == "" {
-				skip(index, fmt.Sprintf("deferred by the review %s (round %d) to a follow-up issue", stamp.stage(), stamp.Round))
-				continue
-			}
-			// The store admits no QUOTED row in a state other than open, so a
-			// QUOTED deferral is recorded STATIC against the finding's own
-			// locator, or against the one an earlier observation of it cited.
-			locator := ""
-			if obs.EvidenceKind == db.EvidenceQuoted {
-				if locator = findingObservationLocator(obs); locator == "" {
-					if !priorLoaded {
-						if priorRows, err = e.Store.ListReviewFindingObservations(ctx, repo, int64(payload.PullRequest)); err != nil {
-							transient++
-							e.noteOncePerPass(ctx, job.ID, ledgerRetryPendingEventKind, pass,
-								fmt.Sprintf("finding[%d] deferral not recorded yet, will retry: %v", index, err))
-							continue
-						}
-						priorLoaded = true
-					}
-					locator = priorFindingLocator(priorRows, repo, obs.ContinuesUID)
-				}
-				if locator == "" {
-					skip(index, fmt.Sprintf("deferred by the review %s (round %d) to a follow-up issue, but continued finding %s still holds the merge: neither this finding nor an earlier observation of it names a locator to record the deferral against%s",
-						stamp.stage(), stamp.Round, obs.ContinuesUID, noted))
-					continue
-				}
-			}
-			deferLedgerContinuation(&obs, stamp, index, locator)
 		}
 		// A failed review whose only support is quoted output has not established
 		// a code observation. Keep the protocol/runtime failure on the job instead
