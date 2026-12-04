@@ -630,14 +630,28 @@ func (s *Store) ListReviewJobsForPullRequests(ctx context.Context, repo string, 
 }
 
 // ListReviewJobsForPullRequest returns every review job recorded against one
-// pull request, newest first (by created_at, breaking same-second ties by
-// monotonic SQLite rowid). It serves the #2171 router's dedup decision and the
-// stop-round merge-gate discharge check, so it reads the indexed
-// repo/pull_request projection rather than every payload.
+// pull request, newest first. It serves the #2171 router's dedup decision, so
+// it reads the indexed repo/pull_request projection rather than every payload.
 func (s *Store) ListReviewJobsForPullRequest(ctx context.Context, repo string, pullRequest int) ([]Job, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT `+jobColumns+` FROM jobs
 		WHERE type = 'review' AND lower(repo) = ? AND pull_request = ?
-		ORDER BY created_at DESC, rowid DESC`, strings.ToLower(strings.TrimSpace(repo)), pullRequest)
+		ORDER BY created_at DESC, id DESC`, strings.ToLower(strings.TrimSpace(repo)), pullRequest)
+	if err != nil {
+		return nil, err
+	}
+	return scanJobs(rows)
+}
+
+// ListReviewJobsForPullRequestInOrder returns every review job recorded against
+// one pull request, in any state, OLDEST FIRST in a total order: created_at,
+// then SQLite rowid. created_at is set once at insert and never rewritten, and
+// rowid only grows (jobs is a rowid table and SQLite serializes writers), so
+// jobs created in the same second keep their insertion order and no two jobs
+// compare equal. The stop-round merge gate places its events on this order.
+func (s *Store) ListReviewJobsForPullRequestInOrder(ctx context.Context, repo string, pullRequest int) ([]Job, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT `+jobColumns+` FROM jobs
+		WHERE type = 'review' AND lower(repo) = ? AND pull_request = ?
+		ORDER BY created_at, rowid`, strings.ToLower(strings.TrimSpace(repo)), pullRequest)
 	if err != nil {
 		return nil, err
 	}

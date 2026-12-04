@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sort"
 	"strings"
 
 	"github.com/gitmoot/gitmoot/internal/db"
@@ -63,36 +62,52 @@ type ReviewRoundCap struct {
 // URL for it: a deferral without its issue is not a deferral, so every reader
 // that relaxes a finding on the stamp's word asks this one question.
 func (c *ReviewRoundCap) FiledIssue(index int) (string, bool) {
-	if c == nil {
-		return "", false
-	}
-	for i, deferred := range c.Deferred {
+	filedURL, filed := "", false
+	c.walkDeferrals(func(deferred int, url string) bool {
 		if deferred != index {
-			continue
+			return true
 		}
-		if i < len(c.Issues) {
-			if url := strings.TrimSpace(c.Issues[i]); url != "" {
-				return url, true
-			}
-		}
-		return "", false
-	}
-	return "", false
+		filedURL, filed = url, url != ""
+		return false
+	})
+	return filedURL, filed
 }
 
-// forEachFiledDeferral visits each validated (finding index, issue URL) pair
-// recorded on the stamp in a single pass, skipping entries without a non-empty
-// issue URL.
-func (c *ReviewRoundCap) forEachFiledDeferral(fn func(index int, url string)) {
+// walkDeferrals is the one reading of the stamp's Deferred/Issues pairs. It
+// visits the FIRST pair naming each finding index, in stamp order, with that
+// pair's trimmed issue URL ("" when the URL is blank or missing, which means
+// not filed); later pairs repeating an index are ignored. fn returns false to
+// stop the walk.
+func (c *ReviewRoundCap) walkDeferrals(fn func(index int, url string) bool) {
 	if c == nil {
 		return
 	}
-	limit := min(len(c.Deferred), len(c.Issues))
-	for i := 0; i < limit; i++ {
-		if url := strings.TrimSpace(c.Issues[i]); url != "" {
-			fn(c.Deferred[i], url)
+	seen := make(map[int]bool, len(c.Deferred))
+	for i, index := range c.Deferred {
+		if seen[index] {
+			continue
+		}
+		seen[index] = true
+		url := ""
+		if i < len(c.Issues) {
+			url = strings.TrimSpace(c.Issues[i])
+		}
+		if !fn(index, url) {
+			return
 		}
 	}
+}
+
+// forEachFiledDeferral visits each finding index the stamp deferred into a
+// filed issue (non-empty URL), read by walkDeferrals' rules so it agrees with
+// FiledIssue on every stamp.
+func (c *ReviewRoundCap) forEachFiledDeferral(fn func(index int, url string)) {
+	c.walkDeferrals(func(index int, url string) bool {
+		if url != "" {
+			fn(index, url)
+		}
+		return true
+	})
 }
 
 // errFollowUpIssueNoURL is a filing that reported success without the issue's
@@ -427,30 +442,39 @@ func findingInDelta(wire reviewFindingWire, scope *ReviewScope) bool {
 // CONTINUES a prior uid would otherwise leave that uid holding the merge.
 //
 // THE DISCHARGE IS READ FROM THE VERDICTS AT head, NEVER WRITTEN TO THE LEDGER.
-// At head, the newest succeeded non-post-merge review verdict that mentions a
-// uid decides: it discharges the uid when it stop-round-deferred a finding
-// continuing that uid with a filed issue URL, and blocks when it recorded the
-// uid open at head (or did both in the same verdict). Verdicts are ordered
-// newest-first by completion time (jobs.updated_at DESC), then creation time
-// (jobs.created_at DESC) and monotonic SQLite insertion order (jobs.rowid DESC,
-// as returned by ListReviewJobsForPullRequest). So an older failed-filing open
-// row at head is superseded by a newer deferral at head, a newer open row at
-// head beats an older deferral at head, and rows from other heads never count.
+// For each uid, every event at head is placed on ONE total order: the review
+// jobs of the pull request, any state, as ListReviewJobsForPullRequestInOrder
+// returns them (jobs.created_at, then rowid). The events are:
+//   - an open ledger observation at head, placed at its ObserverJob;
+//   - a filed stop-round deferral: a succeeded, non-post-merge verdict at head
+//     whose stamp deferred a finding continuing the uid into a filed issue URL,
+//     placed at its job.
+//
+// The NEWEST event decides: a deferral discharges, an open observation blocks.
+// An open observation whose observer job is missing from the order sorts
+// newest, so it blocks; at one position an open observation beats a deferral.
+// Rows from other heads never count.
 func withoutStopRoundDeferrals(ctx context.Context, store *db.Store, repo string, pullRequest int64, head string, observations []db.ReviewFindingObservation, pending []LedgerObligation) ([]LedgerObligation, error) {
-	jobs, err := store.ListReviewJobsForPullRequest(ctx, repo, int(pullRequest))
+	jobs, err := store.ListReviewJobsForPullRequestInOrder(ctx, repo, int(pullRequest))
 	if err != nil {
 		return nil, fmt.Errorf("list review verdicts for %s#%d at head %s: %w", repo, pullRequest, shortHead(head), err)
 	}
 	head = strings.TrimSpace(head)
 	repo = strings.TrimSpace(repo)
-	type verdictAtHead struct {
-		job     db.Job
-		payload JobPayload
+	type event struct {
+		position int
+		open     bool
 	}
-	verdicts := make([]verdictAtHead, 0, len(jobs))
-	verdictJobIDs := make(map[string]bool, len(jobs))
-	hasStopStamp := false
-	for _, job := range jobs {
+	newest := map[string]event{}
+	note := func(uid string, next event) {
+		current, seen := newest[uid]
+		if !seen || next.position > current.position || (next.position == current.position && next.open) {
+			newest[uid] = next
+		}
+	}
+	position := make(map[string]int, len(jobs))
+	for i, job := range jobs {
+		position[job.ID] = i
 		if job.State != string(JobSucceeded) {
 			continue
 		}
@@ -459,72 +483,39 @@ func withoutStopRoundDeferrals(ctx context.Context, store *db.Store, repo string
 			!strings.EqualFold(strings.TrimSpace(payload.HeadSHA), head) {
 			continue
 		}
-		verdicts = append(verdicts, verdictAtHead{job: job, payload: payload})
-		verdictJobIDs[job.ID] = true
-		if stamp := payload.Result.RoundCap; stamp != nil && stamp.Stop > 0 {
-			hasStopStamp = true
-		}
-	}
-	if !hasStopStamp {
-		return pending, nil
-	}
-	// Order newest-first by completion timestamp (UpdatedAt), then creation
-	// timestamp (CreatedAt), preserving ListReviewJobsForPullRequest's
-	// monotonic rowid DESC order on same-second ties.
-	sort.SliceStable(verdicts, func(i, j int) bool {
-		if verdicts[i].job.UpdatedAt != verdicts[j].job.UpdatedAt {
-			return verdicts[i].job.UpdatedAt > verdicts[j].job.UpdatedAt
-		}
-		return verdicts[i].job.CreatedAt > verdicts[j].job.CreatedAt
-	})
-	openByJob := map[string]map[string]bool{}
-	unmatchedOpenAtHead := map[string]bool{}
-	for _, obs := range observations {
-		if obs.State != db.FindingOpen || !strings.EqualFold(strings.TrimSpace(obs.HeadSHA), head) {
-			continue
-		}
-		observer := strings.TrimSpace(obs.ObserverJob)
-		if verdictJobIDs[observer] {
-			if openByJob[observer] == nil {
-				openByJob[observer] = map[string]bool{}
-			}
-			openByJob[observer][obs.FindingUID] = true
-		} else {
-			unmatchedOpenAtHead[obs.FindingUID] = true
-		}
-	}
-	// decision[uid] is true when the newest verdict at head mentioning uid
-	// discharged it via a filed stop-round deferral, and false when it recorded
-	// uid open. Once decided by a newer verdict, older verdicts cannot override.
-	decision := map[string]bool{}
-	for _, v := range verdicts {
-		for uid := range openByJob[v.job.ID] {
-			if _, decided := decision[uid]; !decided {
-				decision[uid] = false
-			}
-		}
-		stamp := v.payload.Result.RoundCap
+		stamp := payload.Result.RoundCap
 		if stamp == nil || stamp.Stop <= 0 {
 			continue
 		}
 		stamp.forEachFiledDeferral(func(index int, _ string) {
-			if index < 0 || index >= len(v.payload.Result.Findings) {
+			if index < 0 || index >= len(payload.Result.Findings) {
 				return
 			}
-			wire, err := decodeReviewFinding(v.payload.Result.Findings[index])
+			wire, err := decodeReviewFinding(payload.Result.Findings[index])
 			if err != nil {
 				return
 			}
 			for _, uid := range db.FindingUIDCandidates(repo, wire.ContinuesUID) {
-				if _, decided := decision[uid]; !decided {
-					decision[uid] = true
-				}
+				note(uid, event{position: i})
 			}
 		})
 	}
+	if len(newest) == 0 {
+		return pending, nil
+	}
+	for _, obs := range observations {
+		if obs.State != db.FindingOpen || !strings.EqualFold(strings.TrimSpace(obs.HeadSHA), head) {
+			continue
+		}
+		at, found := position[strings.TrimSpace(obs.ObserverJob)]
+		if !found {
+			at = len(jobs)
+		}
+		note(obs.FindingUID, event{position: at, open: true})
+	}
 	kept := make([]LedgerObligation, 0, len(pending))
 	for _, obligation := range pending {
-		if decision[obligation.FindingUID] && !unmatchedOpenAtHead[obligation.FindingUID] {
+		if decided, seen := newest[obligation.FindingUID]; seen && !decided.open {
 			continue
 		}
 		kept = append(kept, obligation)
