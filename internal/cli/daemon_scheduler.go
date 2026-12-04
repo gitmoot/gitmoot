@@ -3294,6 +3294,11 @@ func runQueuedJobsForRepoPoolTracked(ctx context.Context, worker jobWorker, limi
 
 		dispatched := 0
 		if firstErr == nil {
+			// #2827: dispatch under the latest sweep's limits, the ones this
+			// repo's waiter is judged by. A pass outlives sweeps, and with the
+			// limits it started under a warm --workers increase let its waiter
+			// keep a slot its own captured host cap never let it take.
+			limit, hostCap = tracker.dispatchLimits(repoFilter, limit, hostCap)
 			// Ask for the budget BEFORE the scan. A saturated repo (every slot taken,
 			// or the host-global remainder exhausted) cannot dispatch anything this
 			// pass, and the old order paid a full listPendingQueuedJobs store scan
@@ -3311,12 +3316,12 @@ func runQueuedJobsForRepoPoolTracked(ctx context.Context, worker jobWorker, limi
 			// which this pass sees once per sweep, waited for hours. The read
 			// changes nothing (forDispatch=false): no host slot is free, so no
 			// job is routed, rewritten or isolated here; the pass that gets the
-			// slot applies routing on its dispatch scan.
+			// slot applies routing on its dispatch scan. It is advisory, so a
+			// failed read names no waiter and leaves the pass running: the next
+			// look reads again, and a store that stays broken fails the pass on
+			// its dispatch scan once a slot frees.
 			if slots == 0 && limit-running > 0 && !tracker.touchHostWaiter(repoFilter) {
-				waiting, err := listPendingQueuedJobs(ctx, worker, repoFilter, rootFilter, false)
-				if err != nil {
-					firstErr = err
-				} else {
+				if waiting, err := listPendingQueuedJobs(ctx, worker, repoFilter, rootFilter, false); err == nil {
 					waiting = excludeBouncedBusy(ctx, worker, waiting, bouncedBusy, bouncedBusyRuntimes, runtimeKeyMemo)
 					noteHostSlotWaiter(ctx, worker.Store, tracker, hostCap, repoFilter, limit, laneOn, waiting)
 				}

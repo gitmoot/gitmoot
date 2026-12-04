@@ -209,10 +209,16 @@ func (h *fairnessHarness) waitDelivered(ids ...string) {
 	}
 }
 
+// waiter is repo's live host-slot waiter's job: "" when repo has none, or
+// its entry was cleared or lapsed (it keeps no slot then).
 func (h *fairnessHarness) waiter(repo string) string {
 	h.tracker.mu.Lock()
 	defer h.tracker.mu.Unlock()
-	return h.tracker.hostWaiters[repo].jobID
+	waiter := h.tracker.hostWaiters[repo]
+	if time.Since(waiter.seen) > hostSlotWaiterTTL {
+		return ""
+	}
+	return waiter.jobID
 }
 
 func (h *fairnessHarness) waitWaiter(repo, jobID string) {
@@ -561,5 +567,233 @@ func TestUnrefreshedWaiterExpiresFairness2827(t *testing.T) {
 	}
 	if h.delivered("fair-b-1") {
 		t.Fatalf("fair-b-1 of the disabled repo-b started; delivered=%v", deliveredSnapshot(h.adapter))
+	}
+}
+
+// TestWaiterHoldIsBoundedFairness2827: a reservation its repo can never use
+// costs bounded time whatever keeps it alive. repo-b's waiter is refreshed
+// for as long as the test runs (here a stand-in for a live pool pass that
+// never acts), so the refresh TTL never ends it. It keeps the freed slot for
+// at most the max hold, then fair-a-2 competes as it did before #2827 and
+// gets the slot. Once fair-b-1 starts, repo-b's next waiter keeps a slot
+// again: the hold is bounded per job, not per repo.
+func TestWaiterHoldIsBoundedFairness2827(t *testing.T) {
+	h := newFairnessHarness(t, false, 1, "owner/repo-a", "owner/repo-b")
+	h.enqueue("fair-a-1", "owner/repo-a", 0, true)
+	h.sweep()
+	h.waitDelivered("fair-a-1")
+	h.enqueue("fair-b-1", "owner/repo-b", time.Second, true)
+	h.sweep()
+	h.waitWaiter("owner/repo-b", "fair-b-1")
+
+	// repo-b's selection is owned by a "pool pass" that refreshes its waiter
+	// on every look and never starts it: repo-b's sweep tick yields to it.
+	if !h.tracker.tryBeginPool("owner/repo-b") {
+		t.Fatal("setup: could not stand in for repo-b's pool pass")
+	}
+	var poolEnded atomic.Bool
+	endPool := func() {
+		if poolEnded.CompareAndSwap(false, true) {
+			h.tracker.endPool("owner/repo-b")
+		}
+	}
+	t.Cleanup(endPool)
+	stopTouch := make(chan struct{})
+	touchDone := make(chan struct{})
+	go func() {
+		defer close(touchDone)
+		ticker := time.NewTicker(20 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stopTouch:
+				return
+			case <-ticker.C:
+				h.tracker.touchHostWaiter("owner/repo-b")
+			}
+		}
+	}()
+	var touchStopped atomic.Bool
+	stopTouching := func() {
+		if touchStopped.CompareAndSwap(false, true) {
+			close(stopTouch)
+			<-touchDone
+		}
+	}
+	t.Cleanup(stopTouching)
+
+	h.enqueue("fair-a-2", "owner/repo-a", 2*time.Second, true)
+	h.release("fair-a-1")
+	start := time.Now()
+	h.sweep()
+	if waitForCondition(t, 300*time.Millisecond, func() bool { return h.delivered("fair-a-2") }) {
+		t.Fatalf("fair-a-2 took the slot repo-b's live waiter keeps; the scenario does not exercise the hold bound")
+	}
+	// The bound is fixed here, not read from hostSlotWaiterMaxHold, plus two
+	// sweep intervals of slack: the hold starts on the release sweep and its
+	// end is observed by a later one.
+	const holdBound = 10 * time.Second
+	deadline := start.Add(holdBound + 2*daemonWorkerLoopInterval)
+	for time.Now().Before(deadline) && !h.delivered("fair-a-2") {
+		h.sweep()
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !waitForCondition(t, 500*time.Millisecond, func() bool { return h.delivered("fair-a-2") }) {
+		t.Fatalf("fair-a-2 not dispatched within %s of the slot freeing: repo-b's waiter %q, refreshed but never started, kept it; delivered=%v", holdBound, h.waiter("owner/repo-b"), deliveredSnapshot(h.adapter))
+	}
+
+	// repo-b's pass goes and fair-b-1 starts: its entry goes with it.
+	stopTouching()
+	endPool()
+	h.release("fair-a-2")
+	h.sweep()
+	h.waitDelivered("fair-b-1")
+	// repo-b's next waiter gets a fresh hold of its own.
+	h.enqueue("fair-a-3", "owner/repo-a", 3*time.Second, true)
+	h.release("fair-b-1")
+	h.sweep()
+	h.waitDelivered("fair-a-3")
+	h.enqueue("fair-b-2", "owner/repo-b", 4*time.Second, true)
+	h.sweep()
+	h.waitWaiter("owner/repo-b", "fair-b-2")
+	h.enqueue("fair-a-4", "owner/repo-a", 5*time.Second, true)
+	h.release("fair-a-3")
+	h.sweep()
+	if !waitForCondition(t, 2*time.Second, func() bool { return h.delivered("fair-b-2") }) {
+		t.Fatalf("fair-b-2 did not get the freed slot: repo-b's next waiter inherited fair-b-1's spent hold; delivered=%v", deliveredSnapshot(h.adapter))
+	}
+	if h.delivered("fair-a-4") {
+		t.Fatalf("fair-a-4 started on a one-slot host ahead of older fair-b-2; delivered=%v", deliveredSnapshot(h.adapter))
+	}
+}
+
+// TestPoolFollowsWarmWorkerIncreaseFairness2827: a live pool pass dispatches
+// under the limits its waiter is judged by. With workers=2, repo-b and repo-c
+// each run one job and repo-b's live pass names fair-b-2 its waiter. A warm
+// reload raises workers to 3: the third slot is fair-b-2's, so the waiter
+// keeps it from younger fair-a-1. A pass keeping the host cap it started with
+// (2) never took it, and refreshed its waiter, so the slot idled.
+func TestPoolFollowsWarmWorkerIncreaseFairness2827(t *testing.T) {
+	h := newFairnessHarness(t, true, 2, "owner/repo-a", "owner/repo-b", "owner/repo-c")
+	h.enqueue("fair-b-1", "owner/repo-b", 0, true)
+	h.enqueue("fair-c-1", "owner/repo-c", 0, true)
+	h.sweep()
+	h.waitDelivered("fair-b-1", "fair-c-1")
+	h.enqueue("fair-b-2", "owner/repo-b", time.Second, true)
+	h.waitWaiter("owner/repo-b", "fair-b-2")
+
+	h.enqueue("fair-a-1", "owner/repo-a", 2*time.Second, true)
+	h.workers = 3
+	h.sweep()
+	if !waitForCondition(t, 2*time.Second, func() bool { return h.delivered("fair-b-2") }) {
+		t.Fatalf("fair-b-2 not dispatched into the slot workers=3 added: repo-b's live pass kept host cap 2 while its waiter kept the slot; delivered=%v, repo-b waiter=%q", deliveredSnapshot(h.adapter), h.waiter("owner/repo-b"))
+	}
+	if h.delivered("fair-a-1") {
+		t.Fatalf("fair-a-1 started past workers=3; delivered=%v", deliveredSnapshot(h.adapter))
+	}
+}
+
+// TestWaiterKeepsTheLastSlotItsCapAllowsFairness2827: with workers=1,
+// repo-a at max_parallel=2 has a host cap of 2 and repo-b one of 1. When the
+// host's last job ends, repo-b's older waiter can start, but only if it starts
+// first: once younger fair-a-2 runs, repo-b is at its cap again. So fair-a-2
+// must wait for fair-b-1 and then runs beside it. Counting only whether a slot
+// stayed for the asking repo handed it to repo-a, whose pass looks first, every
+// time.
+func TestWaiterKeepsTheLastSlotItsCapAllowsFairness2827(t *testing.T) {
+	for _, usePool := range []bool{false, true} {
+		t.Run(fairnessMode(usePool), func(t *testing.T) {
+			h := newFairnessHarness(t, usePool, 1, "owner/repo-a", "owner/repo-b")
+			h.worker.ConfigHome = writeRepoConcurrencyConfigHome(t, "\n[repos.\"owner/repo-a\"]\nmax_parallel = 2\n")
+			h.worker.ConfigHomeExplicit = true
+
+			h.enqueue("fair-a-1", "owner/repo-a", 0, true)
+			h.sweep()
+			h.waitDelivered("fair-a-1")
+			h.enqueue("fair-b-1", "owner/repo-b", time.Second, true)
+			h.sweep()
+			h.waitWaiter("owner/repo-b", "fair-b-1")
+
+			h.release("fair-a-1")
+			if !waitForCondition(t, 2*time.Second, func() bool { return !h.tracker.poolRunning("owner/repo-a") }) {
+				t.Fatal("setup: repo-a's pool pass did not end with its last job")
+			}
+			h.enqueue("fair-a-2", "owner/repo-a", 2*time.Second, true)
+			// repo-a looks first. The sweep runs it first anyway, but a pool
+			// pass selects on its own goroutine, so repo-b sits this sweep out
+			// to make the order certain.
+			if err := h.store.SetRepoEnabled(h.ctx, "owner/repo-b", false); err != nil {
+				t.Fatalf("SetRepoEnabled: %v", err)
+			}
+			h.sweep()
+			if !waitForCondition(t, 2*time.Second, func() bool {
+				return h.tracker.inflightJob("fair-a-2") || !h.tracker.poolRunning("owner/repo-a")
+			}) {
+				t.Fatal("setup: repo-a's pass reached no decision on fair-a-2")
+			}
+			if err := h.store.SetRepoEnabled(h.ctx, "owner/repo-b", true); err != nil {
+				t.Fatalf("SetRepoEnabled: %v", err)
+			}
+			h.sweep()
+			if !waitForCondition(t, 2*time.Second, func() bool { return h.delivered("fair-b-1") }) {
+				t.Fatalf("fair-b-1 (oldest queued) did not get the freed host: younger fair-a-2 started first and left repo-b at its cap of 1; delivered=%v", deliveredSnapshot(h.adapter))
+			}
+			h.sweep()
+			if !waitForCondition(t, 2*time.Second, func() bool { return h.delivered("fair-a-2") }) {
+				t.Fatalf("fair-a-2 not dispatched into repo-a's second slot beside fair-b-1; delivered=%v", deliveredSnapshot(h.adapter))
+			}
+		})
+	}
+}
+
+// TestFailedWaiterReadKeepsPoolSelectingFairness2827: the zero-slot read a
+// pool pass makes only to name its waiter is advisory. When it fails the pass
+// names no waiter and keeps re-querying; it must not end selection, which left
+// fair-a-2 queued until fair-a-1, however long, finished.
+func TestFailedWaiterReadKeepsPoolSelectingFairness2827(t *testing.T) {
+	var wakes atomic.Int64
+	restoreObserver := poolRequeryObserver
+	poolRequeryObserver = func() { wakes.Add(1) }
+	t.Cleanup(func() { poolRequeryObserver = restoreObserver })
+	h := newFairnessHarness(t, true, 2, "owner/repo-a")
+	// No [remote_exec]: the remote lane is off, so a full host leaves the pass
+	// no slot and it reads the queue only for its waiter.
+	h.worker.ConfigHome = t.TempDir()
+	// Another repo's job holds the second host slot.
+	if !h.tracker.beginWithin(0, "busy", queueOrder{}, "owner/other", "", "") {
+		t.Fatal("setup: could not register the busy job")
+	}
+	t.Cleanup(func() { h.tracker.end("busy") })
+	h.enqueue("fair-a-1", "owner/repo-a", 0, true)
+	h.sweep()
+	h.waitDelivered("fair-a-1")
+
+	// A malformed incident row makes the role read fail: every queue read
+	// with a job in scope fails, the waiter read included.
+	now := time.Now().UTC()
+	if err := h.store.UpsertOrgRoleUnavailableForRuntime(h.ctx, "review", "claude", "quota", now.Add(time.Hour), now); err != nil {
+		t.Fatalf("seed incident: %v", err)
+	}
+	if err := h.store.ExecForTest(h.ctx, "UPDATE org_role_unavailable SET unavailable_until = 'not-a-time' WHERE role = 'review'"); err != nil {
+		t.Fatalf("corrupt incident: %v", err)
+	}
+	h.enqueue("fair-a-2", "owner/repo-a", time.Second, true)
+	baseline := wakes.Load()
+	if !waitForCondition(t, 2*time.Second, func() bool { return wakes.Load() >= baseline+3 }) {
+		t.Fatalf("repo-a's pool pass stopped re-querying after its waiter read failed (wakes %d -> %d); delivered=%v", baseline, wakes.Load(), deliveredSnapshot(h.adapter))
+	}
+	if got := h.waiter("owner/repo-a"); got != "" {
+		t.Fatalf("a failed waiter read named waiter %q", got)
+	}
+
+	if err := h.store.ExecForTest(h.ctx, "DELETE FROM org_role_unavailable WHERE role = 'review'"); err != nil {
+		t.Fatalf("repair incident: %v", err)
+	}
+	h.tracker.end("busy")
+	if !waitForCondition(t, 2*time.Second, func() bool { return h.delivered("fair-a-2") }) {
+		t.Fatalf("fair-a-2 not dispatched by repo-a's live pass once the store recovered and a slot freed; delivered=%v", deliveredSnapshot(h.adapter))
+	}
+	if !h.tracker.inflightJob("fair-a-1") {
+		t.Fatal("fair-a-1 ended; the scenario needs the pass to still hold it")
 	}
 }

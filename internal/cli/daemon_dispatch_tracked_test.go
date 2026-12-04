@@ -465,12 +465,12 @@ func TestTrackedDispatchHandoffKeepsALivePoolWaiterFairness2827(t *testing.T) {
 	tracker.hostWaiters["owner/repo"] = hostSlotWaiter{repo: "owner/repo", jobID: "waiting", seen: time.Now()}
 	tracker.poolRuns["owner/repo"] = true
 	tracker.dropHostWaiterUnlessPool("owner/repo")
-	if _, ok := tracker.hostWaiters["owner/repo"]; !ok {
+	if tracker.hostWaiters["owner/repo"].seen.IsZero() {
 		t.Fatal("dropped the waiter of a repo whose live pool pass owns selection")
 	}
 	delete(tracker.poolRuns, "owner/repo")
 	tracker.dropHostWaiterUnlessPool("owner/repo")
-	if _, ok := tracker.hostWaiters["owner/repo"]; ok {
+	if !tracker.hostWaiters["owner/repo"].seen.IsZero() {
 		t.Fatal("kept the waiter of a repo that cannot dispatch")
 	}
 }
