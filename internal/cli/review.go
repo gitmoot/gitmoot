@@ -72,6 +72,9 @@ type reviewRequestOutput struct {
 	// Supersedes names the settled part-review job this dispatch replaces
 	// (#2405); its verdict keeps blocking until this job lands its own.
 	Supersedes string `json:"supersedes,omitempty"`
+	// CarriedFrom names the pre-merge review job whose verdict this post-merge
+	// run carries at the same head (#2854): no new review is spent.
+	CarriedFrom string `json:"carried_from,omitempty"`
 	// RelatedPRs names each related pull request and the exact head whose tree
 	// the review receives read-only (#2509).
 	RelatedPRs    []workflow.ReviewRelatedPR `json:"related_prs,omitempty"`
@@ -232,7 +235,7 @@ func runReviewRequest(args []string, stdout, stderr io.Writer) int {
 	fs.StringVar(&opts.execBackend, "exec-backend", "", "execution backend for this review: local or remote (default local)")
 	fs.StringVar(&opts.execProvider, "exec-provider", "", "remote provider for this review: e2b (default), sandboxd or sandboxd-linux; a sandboxd provider implies --exec-backend remote and requires its [remote_exec.sandboxd] or [remote_exec.sandboxd-linux] section")
 	fs.BoolVar(&opts.full, "full", false, "review the full diff against the PR base even when a prior verdict at an ancestor head could bound the review")
-	fs.BoolVar(&opts.postMerge, "post-merge", false, "review an already-merged head; findings become follow-ups instead of blocking a merge")
+	fs.BoolVar(&opts.postMerge, "post-merge", false, "review an already-merged head; findings become follow-ups instead of blocking a merge. A plain request at a head with a saved pre-merge verdict carries that verdict instead of reviewing the same tree again")
 	fs.StringVar(&opts.part, "part", "", "one part of a split review of the same head: a slug of letters, digits and dashes (e.g. mm-12-mm-15)")
 	fs.StringVar(&opts.supersede, "supersede", "", "re-review at the same head: the settled review (of this --part, or the whole-head review without --part) whose verdict this request replaces once it lands; it must be blocking, an approval whose reviewer declared no evidence mode (stored static_only by default), or an approval while the findings ledger still lists obligations at that head (see gitmoot findings --at-head); same reviewer only; requires --reason")
 	fs.StringVar(&opts.supersedeReason, "reason", "", "why --supersede re-reviews the part; recorded on both runs")
@@ -631,10 +634,21 @@ func requestReview(ctx context.Context, store *db.Store, opts reviewRequestOptio
 			}
 		}
 	}
-	reviewer, selectedRuntime, err := selectReviewRouterAgent(ctx, store, repo.FullName(), opts.pr, head, claimPurpose, opts.reviewer, opts.role)
+	// A plain post-merge request at a head that already holds a pre-merge
+	// verdict reuses that verdict (#2854). Its reviewer is the job's agent, so
+	// the carried verdict keeps its true author.
+	carry, carryReviewer, err := postMergeCarrySource(ctx, store, opts, repo.FullName(), head, noExecution, evidence != nil || len(related) > 0)
 	if err != nil {
 		abandonClaim()
 		return reviewRequestOutput{}, err
+	}
+	reviewer, selectedRuntime := carryReviewer, carryReviewer.Runtime
+	if carry.ID == "" {
+		reviewer, selectedRuntime, err = selectReviewRouterAgent(ctx, store, repo.FullName(), opts.pr, head, claimPurpose, opts.reviewer, opts.role)
+		if err != nil {
+			abandonClaim()
+			return reviewRequestOutput{}, err
+		}
 	}
 	if opts.supersede != "" {
 		newIdentity, _ := workflow.ReviewerIdentity(reviewer.Name, opts.role)
@@ -690,6 +704,7 @@ func requestReview(ctx context.Context, store *db.Store, opts reviewRequestOptio
 		ReviewPart:            opts.part,
 		ReviewSupersedes:      opts.supersede,
 		ReviewSupersedeReason: opts.supersedeReason,
+		ReviewCarriedFrom:     carry.ID,
 		ReviewEvidence:        evidence,
 		ReviewRelatedPRs:      related,
 		SelectedAction:        "review",
@@ -710,6 +725,8 @@ func requestReview(ctx context.Context, store *db.Store, opts reviewRequestOptio
 	var scope *workflow.ReviewScope
 	if opts.full {
 		output.BaselineSkipped = "flag --full"
+	} else if carry.ID != "" {
+		output.BaselineSkipped = "carries the pre-merge verdict at this head"
 	} else {
 		scope, output.BaselineSkipped, err = resolveDispatchReviewScope(ctx, store, record, repo, request, effectiveRuntime, claimPurpose)
 		if err != nil {
@@ -739,6 +756,7 @@ func requestReview(ctx context.Context, store *db.Store, opts reviewRequestOptio
 			fmt.Fprintf(stderr, "review request: warning: re-review %s dispatched, but recording it on %s failed: %v\n", dispatched.JobID, supersededJob.ID, err)
 		}
 	}
+	output.CarriedFrom = carry.ID
 	output.State = reviewRequestDispatched
 	output.JobID = dispatched.JobID
 	output.JobState = dispatched.State
@@ -1670,6 +1688,9 @@ func printReviewRequestOutput(w io.Writer, output reviewRequestOutput) {
 	}
 	if output.Verdict != "" {
 		fmt.Fprintf(w, "verdict: %s (already saved; no new review spent)\n", output.Verdict)
+	}
+	if output.CarriedFrom != "" {
+		fmt.Fprintf(w, "carried: the verdict of pre-merge review %s at this head (no new review spent)\n", output.CarriedFrom)
 	}
 	if output.Baseline != "" {
 		fmt.Fprintf(w, "baseline: %s (delta review; prior findings carried)\n", output.Baseline)

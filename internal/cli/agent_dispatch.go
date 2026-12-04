@@ -411,6 +411,9 @@ type localAgentDispatchRequest struct {
 	// audit linkage into the job payload (#2405).
 	ReviewSupersedes      string
 	ReviewSupersedeReason string
+	// ReviewCarriedFrom names the pre-merge review job whose verdict answers a
+	// post-merge request at the same head (#2854).
+	ReviewCarriedFrom string
 	// ReviewEvidence is the pinned private evidence of a remote review (#2476).
 	ReviewEvidence *workflow.ReviewEvidence
 	// ReviewRelatedPRs are the related pull requests whose exact head trees the
@@ -1119,6 +1122,7 @@ func dispatchLocalAgentJob(ctx context.Context, store *db.Store, request localAg
 		ReviewPart:             request.ReviewPart,
 		ReviewSupersedes:       request.ReviewSupersedes,
 		ReviewSupersedeReason:  request.ReviewSupersedeReason,
+		ReviewCarriedFrom:      request.ReviewCarriedFrom,
 		ReviewEvidence:         request.ReviewEvidence,
 		ReviewRelatedPRs:       request.ReviewRelatedPRs,
 		WorktreePath:           readOnlyWorktreePath,

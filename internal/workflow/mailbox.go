@@ -255,6 +255,10 @@ type JobRequest struct {
 	// settled part verdict it is dispatched to replace (#2405).
 	ReviewSupersedes      string
 	ReviewSupersedeReason string
+	// ReviewCarriedFrom names the succeeded review job whose verdict answers
+	// this job without a new review (#2854): the worker completes the job with
+	// that verdict instead of running the reviewer.
+	ReviewCarriedFrom string
 	// ReviewEvidence is the hash-pinned private evidence a remote review
 	// receives in its sandbox (#2476); nil for every other job.
 	ReviewEvidence *ReviewEvidence
@@ -495,6 +499,11 @@ type JobPayload struct {
 	// job lands its own verdict; nothing here retires it.
 	ReviewSupersedes      string `json:"review_supersedes,omitempty"`
 	ReviewSupersedeReason string `json:"review_supersede_reason,omitempty"`
+	// ReviewCarriedFrom is the durable form of JobRequest.ReviewCarriedFrom:
+	// the review job whose saved verdict answered this one (#2854). The worker
+	// re-checks it before carrying and clears it to run a real review when the
+	// source no longer qualifies.
+	ReviewCarriedFrom string `json:"review_carried_from,omitempty"`
 	// ReviewEvidence pins private evidence files installed into this remote
 	// review's sandbox and read back there before the reviewer starts (#2476).
 	ReviewEvidence *ReviewEvidence `json:"review_evidence,omitempty"`
@@ -680,6 +689,7 @@ func (m Mailbox) prepareEnqueue(ctx context.Context, request JobRequest) (db.Job
 		ReviewPart:             strings.ToLower(strings.TrimSpace(request.ReviewPart)),
 		ReviewSupersedes:       strings.TrimSpace(request.ReviewSupersedes),
 		ReviewSupersedeReason:  strings.TrimSpace(request.ReviewSupersedeReason),
+		ReviewCarriedFrom:      strings.TrimSpace(request.ReviewCarriedFrom),
 		ReviewEvidence:         request.ReviewEvidence,
 		ReviewRelatedPRs:       request.ReviewRelatedPRs,
 		ReviewModelPool:        reviewPool,

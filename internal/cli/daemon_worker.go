@@ -356,6 +356,14 @@ func (w jobWorker) run(ctx context.Context, job db.Job) (returnErr error) {
 	if err != nil {
 		return w.finishQueuedJob(ctx, job, workflow.JobFailed, err)
 	}
+	if job.Type == "review" && strings.TrimSpace(payload.ReviewCarriedFrom) != "" {
+		// A carried verdict (#2854) needs no route, backend or sandbox.
+		var handled bool
+		job, payload, handled, err = w.runCarriedReview(ctx, job, payload)
+		if handled || err != nil {
+			return err
+		}
+	}
 	job, payload, owned, err := w.routeReviewChecks(ctx, job, payload)
 	if err != nil {
 		if finishErr := w.finishQueuedJob(ctx, job, workflow.JobFailed, err); finishErr != nil {

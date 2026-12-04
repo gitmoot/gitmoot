@@ -1016,6 +1016,11 @@ func TestReviewRequestPostMergeDoesNotShareThePreMergeClaim(t *testing.T) {
 	if !payload.PostMergeReview {
 		t.Fatalf("post-merge job %s payload lost post_merge_review", postMerge.JobID)
 	}
+	// #2854: its own job, but answered by the pre-merge verdict at this exact
+	// head rather than by a second review of the same tree.
+	if postMerge.CarriedFrom != preMerge.JobID || payload.ReviewCarriedFrom != preMerge.JobID {
+		t.Fatalf("post-merge carry = output %q payload %q, want the pre-merge job %s", postMerge.CarriedFrom, payload.ReviewCarriedFrom, preMerge.JobID)
+	}
 	fact, err := store.GetAwaitedFact(ctx, postMerge.AwaitedFactID)
 	if err != nil {
 		t.Fatal(err)
