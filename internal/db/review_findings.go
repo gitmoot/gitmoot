@@ -39,6 +39,13 @@ const (
 	FindingAnswered   FindingState = "answered"
 	FindingWithdrawn  FindingState = "withdrawn"
 	FindingSuperseded FindingState = "superseded"
+	// FindingDeferred means "deferred AT THIS HEAD by the stop round into the
+	// follow-up issue its rationale names" (#2814). The ledger writer records it
+	// when a stop-round verdict defers a finding that continues a prior uid, so
+	// the discharge and the open observations it races share one append-only
+	// order (rowid). It is neither open nor a fix: it discharges the uid at its
+	// own head only, and every fold of the ledger across heads ignores it.
+	FindingDeferred FindingState = "deferred"
 )
 
 // EvidenceKind separates what a reviewer EXECUTED from what it merely REPEATED.
@@ -123,6 +130,9 @@ var (
 	ErrFindingRelevanceKey = errors.New("relevance keys must be path-like: a symbol key can never match a changed path")
 	// ErrFindingWithdrawReason rejects a reasonless withdrawal.
 	ErrFindingWithdrawReason = errors.New("a withdrawn finding requires a withdraw reason")
+	// ErrFindingDeferral rejects a stop-round deferral that is not QUOTED, does
+	// not continue a uid, or does not name its filed issue in the rationale.
+	ErrFindingDeferral = errors.New("a deferred finding requires QUOTED evidence, a continues_uid and a rationale naming the filed issue")
 	// ErrFindingObservedAt rejects a malformed caller timestamp.
 	ErrFindingObservedAt       = errors.New("observed_at must be RFC3339 when supplied")
 	ErrFindingUnknownContinues = errors.New("continues_uid does not name an existing finding")
@@ -267,6 +277,15 @@ func (s *Store) RecordReviewFindingObservation(ctx context.Context, obs ReviewFi
 		if strings.TrimSpace(obs.WithdrawReason) == "" {
 			return "", ErrFindingWithdrawReason
 		}
+	case FindingDeferred:
+		// A DEFERRAL ESTABLISHES NOTHING ABOUT THE CODE and cites no locator: it
+		// records that the stop round filed the finding's issue at this head. So
+		// it is QUOTED (whose claim: SourceJob), it continues an existing uid
+		// (a deferral of nothing is not a deferral) and its rationale names the
+		// issue.
+		if obs.EvidenceKind != EvidenceQuoted || strings.TrimSpace(obs.ContinuesUID) == "" || strings.TrimSpace(obs.Rationale) == "" {
+			return "", ErrFindingDeferral
+		}
 	default:
 		return "", fmt.Errorf("unknown finding state %q", obs.State)
 	}
@@ -302,7 +321,7 @@ func (s *Store) RecordReviewFindingObservation(ctx context.Context, obs ReviewFi
 	default:
 		return "", fmt.Errorf("unknown evidence kind %q", obs.EvidenceKind)
 	}
-	if obs.EvidenceKind == EvidenceQuoted && obs.State != FindingOpen {
+	if obs.EvidenceKind == EvidenceQuoted && obs.State != FindingOpen && obs.State != FindingDeferred {
 		return "", ErrFindingQuotedDischarge
 	}
 
@@ -558,6 +577,9 @@ type ReviewFindingConsumption struct {
 	Answered   int    `json:"answered"`
 	Withdrawn  int    `json:"withdrawn"`
 	Superseded int    `json:"superseded"`
+	// Deferred counts stop-round deferral rows: each discharges its uid at its
+	// own head only, so it is counted apart from open and from the answers.
+	Deferred int `json:"deferred"`
 	// OpenAtCurrentHead and OpenAtEarlierHead partition Open. BOTH still block:
 	// LedgerObligationsAtHead gives an open finding the reason "still open"
 	// unconditionally, so a stale head does not make it stop counting. The split
@@ -593,6 +615,7 @@ SELECT f.repo,
 	SUM(CASE WHEN f.state = 'answered' THEN 1 ELSE 0 END),
 	SUM(CASE WHEN f.state = 'withdrawn' THEN 1 ELSE 0 END),
 	SUM(CASE WHEN f.state = 'superseded' THEN 1 ELSE 0 END),
+	SUM(CASE WHEN f.state = 'deferred' THEN 1 ELSE 0 END),
 	SUM(CASE WHEN f.state = 'open' AND p.head_sha != '' AND p.head_sha = f.head_sha THEN 1 ELSE 0 END),
 	SUM(CASE WHEN f.state = 'open' AND p.head_sha != '' AND p.head_sha != f.head_sha THEN 1 ELSE 0 END),
 	SUM(CASE WHEN f.state = 'open' AND COALESCE(p.head_sha, '') = '' THEN 1 ELSE 0 END)
@@ -609,7 +632,7 @@ ORDER BY f.repo`)
 	for rows.Next() {
 		var row ReviewFindingConsumption
 		if err := rows.Scan(&row.Repo, &row.Findings, &row.Open, &row.Answered, &row.Withdrawn,
-			&row.Superseded, &row.OpenAtCurrentHead, &row.OpenAtEarlierHead, &row.OpenHeadUnknown); err != nil {
+			&row.Superseded, &row.Deferred, &row.OpenAtCurrentHead, &row.OpenAtEarlierHead, &row.OpenHeadUnknown); err != nil {
 			return nil, err
 		}
 		out = append(out, row)

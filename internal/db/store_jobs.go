@@ -642,22 +642,6 @@ func (s *Store) ListReviewJobsForPullRequest(ctx context.Context, repo string, p
 	return scanJobs(rows)
 }
 
-// ListReviewJobsForPullRequestInOrder returns every review job recorded against
-// one pull request, in any state, OLDEST FIRST in a total order: created_at,
-// then SQLite rowid. created_at is set once at insert and never rewritten, and
-// rowid only grows (jobs is a rowid table and SQLite serializes writers), so
-// jobs created in the same second keep their insertion order and no two jobs
-// compare equal. The stop-round merge gate places its events on this order.
-func (s *Store) ListReviewJobsForPullRequestInOrder(ctx context.Context, repo string, pullRequest int) ([]Job, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT `+jobColumns+` FROM jobs
-		WHERE type = 'review' AND lower(repo) = ? AND pull_request = ?
-		ORDER BY created_at, rowid`, strings.ToLower(strings.TrimSpace(repo)), pullRequest)
-	if err != nil {
-		return nil, err
-	}
-	return scanJobs(rows)
-}
-
 // canonicalUTCTimestampSQL is true when col is an untrimmed canonical UTC
 // timestamp whose first 10 bytes are its exact UTC calendar date:
 //   - YYYY-MM-DD HH:MM:SS

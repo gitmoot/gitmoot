@@ -3509,4 +3509,59 @@ CREATE TABLE pr_comment_threads (
 	PRIMARY KEY (repo_full_name, pr_number)
 );
 	`,
+	// #2814: the ledger records a stop-round deferral as an observation, state
+	// 'deferred', so the deferral and the open observations it races at one head
+	// share the ledger's one append-only order (rowid) instead of being placed
+	// on job rows, which a retry reuses. The state CHECK can only widen by a
+	// rebuild, the #1850 pattern above.
+	//
+	// The (finding_uid, head_sha, observer_job) key becomes a UNIQUE index that
+	// excludes deferred rows: a retried job keeps its id, so a review that
+	// recorded a uid open at a head and is retried into a stop-round deferral
+	// of that uid at the same head appends the deferral after the open row
+	// rather than colliding with it. The copy keeps every rowid, so the
+	// insertion order every fold reads is unchanged.
+	`
+CREATE TABLE review_finding_observations_2814 (
+	finding_uid TEXT NOT NULL,
+	repo TEXT NOT NULL,
+	pull_request INTEGER NOT NULL DEFAULT 0,
+	head_sha TEXT NOT NULL CHECK(length(head_sha) = 40 AND NOT head_sha GLOB '*[^0-9a-f]*'),
+	observed_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+	observer_job TEXT NOT NULL DEFAULT '',
+	state TEXT NOT NULL CHECK(state IN ('open','answered','withdrawn','superseded','deferred')),
+	severity TEXT NOT NULL DEFAULT '',
+	round_label TEXT NOT NULL DEFAULT '',
+	label_absent INTEGER NOT NULL DEFAULT 0,
+	title TEXT NOT NULL DEFAULT '',
+	detail TEXT NOT NULL DEFAULT '',
+	file TEXT NOT NULL DEFAULT '',
+	line INTEGER NOT NULL DEFAULT 0,
+	relevance_keys TEXT NOT NULL DEFAULT '[]',
+	evidence_kind TEXT NOT NULL CHECK(evidence_kind IN ('EXECUTED','STATIC','QUOTED')),
+	executed_commands TEXT NOT NULL DEFAULT '[]',
+	executed_count INTEGER NOT NULL DEFAULT 0,
+	evidence_locator TEXT NOT NULL DEFAULT '',
+	rationale TEXT NOT NULL DEFAULT '',
+	source_job TEXT NOT NULL DEFAULT '',
+	withdraw_reason TEXT NOT NULL DEFAULT '',
+	declared_state TEXT NOT NULL DEFAULT ''
+);
+INSERT INTO review_finding_observations_2814(rowid,
+	finding_uid, repo, pull_request, head_sha, observed_at, observer_job, state,
+	severity, round_label, label_absent, title, detail, file, line,
+	relevance_keys, evidence_kind, executed_commands, executed_count,
+	evidence_locator, rationale, source_job, withdraw_reason, declared_state)
+SELECT rowid,
+	finding_uid, repo, pull_request, head_sha, observed_at, observer_job, state,
+	severity, round_label, label_absent, title, detail, file, line,
+	relevance_keys, evidence_kind, executed_commands, executed_count,
+	evidence_locator, rationale, source_job, withdraw_reason, declared_state
+FROM review_finding_observations
+ORDER BY rowid;
+DROP TABLE review_finding_observations;
+ALTER TABLE review_finding_observations_2814 RENAME TO review_finding_observations;
+CREATE INDEX IF NOT EXISTS idx_review_findings_pr ON review_finding_observations(repo, pull_request, observed_at);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_review_findings_observer ON review_finding_observations(finding_uid, head_sha, observer_job) WHERE state <> 'deferred';
+	`,
 }

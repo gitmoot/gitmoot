@@ -156,12 +156,12 @@ func runFindings(args []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 	writer := tabwriter.NewWriter(stdout, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(writer, "REPO\tDECLARED\tFINDINGS\tOPEN\tAT HEAD\tAT EARLIER HEAD\tHEAD UNKNOWN\tANSWERED\tWITHDRAWN\tSUPERSEDED")
+	fmt.Fprintln(writer, "REPO\tDECLARED\tFINDINGS\tOPEN\tAT HEAD\tAT EARLIER HEAD\tHEAD UNKNOWN\tANSWERED\tWITHDRAWN\tSUPERSEDED\tDEFERRED")
 	for _, row := range rows {
-		fmt.Fprintf(writer, "%s\t%s\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\n",
+		fmt.Fprintf(writer, "%s\t%s\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\n",
 			row.Repo, findingsDeclaration(reviewCfg, row.Repo), row.Findings, row.Open,
 			row.OpenAtCurrentHead, row.OpenAtEarlierHead,
-			row.OpenHeadUnknown, row.Answered, row.Withdrawn, row.Superseded)
+			row.OpenHeadUnknown, row.Answered, row.Withdrawn, row.Superseded, row.Deferred)
 	}
 	if err := writer.Flush(); err != nil {
 		fmt.Fprintf(stderr, "findings: %v\n", err)

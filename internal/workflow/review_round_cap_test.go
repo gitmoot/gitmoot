@@ -853,12 +853,11 @@ func TestReviewStopRoundFailedJobOpenRowThenLaterFilingDischarges(t *testing.T) 
 	}
 }
 
-// FiledIssue and the gate's forEachFiledDeferral read a stamp by the same
+// FiledIssue and the per-verdict FiledIssues lookup read a stamp by the same
 // rules: the first pair naming an index wins and a blank URL is not filed.
 func TestRoundCapStampPairWalkFirstIndexWinsAndBlankIsUnfiled(t *testing.T) {
 	stamp := &ReviewRoundCap{Stop: 6, Deferred: []int{0, 1, 0, 2, 1}, Issues: []string{"u0", " ", "dup0", "u2", "dup1"}}
-	visited := map[int]string{}
-	stamp.forEachFiledDeferral(func(index int, url string) { visited[index] = url })
+	visited := stamp.FiledIssues()
 	for index, want := range map[int]string{0: "u0", 1: "", 2: "u2", 3: ""} {
 		url, filed := stamp.FiledIssue(index)
 		if url != want || filed != (want != "") || visited[index] != want {
@@ -867,5 +866,72 @@ func TestRoundCapStampPairWalkFirstIndexWinsAndBlankIsUnfiled(t *testing.T) {
 	}
 	if len(visited) != 2 {
 		t.Fatalf("walk visited %v, want only indexes 0 and 2", visited)
+	}
+}
+
+// `gitmoot job retry A` re-runs A under the same job id and keeps its
+// created_at. Review A fails at H; review B then records the uid open at H; A
+// is retried and its stop round files the issue. The filing is the newest event
+// at H, so the uid is discharged there, whatever A's job row says about when A
+// was created (#2814 round 5).
+func TestReviewStopRoundRetriedJobFilingAfterOpenObservationDischarges(t *testing.T) {
+	ctx := context.Background()
+	store := openEngineStore(t)
+	const head = "abababababababababababababababababababab"
+	const otherHead = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+	uid := seedLocatorlessPriorP1(t, store, "1111111111111111111111111111111111111111")
+	seedReviewedHeads(t, store, "h1", "h2", "h3", "h4", "h5")
+
+	filer := &roundCapFiler{}
+	mailbox := Mailbox{
+		store:               store,
+		resultCheckMode:     ResultChecksOff,
+		reviewRoundLimits:   func(string) (int, int) { return 4, 6 },
+		reviewFollowUpIssue: filer.file,
+	}
+	agent := shellAgent()
+	agent.Role = "reviewer"
+	if _, err := mailbox.Enqueue(ctx, JobRequest{ID: "stop-retried", Agent: "audit", Action: "review", Repo: roundCapRepo,
+		PullRequest: 7, HeadSHA: head, ReviewRequester: "gitmoot"}); err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+	_, _ = mailbox.Run(ctx, "stop-retried", agent, &fakeDelivery{err: fmt.Errorf("runtime crashed")})
+	if job, err := store.GetJob(ctx, "stop-retried"); err != nil || job.State != string(JobFailed) {
+		t.Fatalf("first attempt = %+v, %v; want a failed job", job, err)
+	}
+
+	open := runStopRoundReviewIntoLedger(t, store, "stop-open", head, stopRoundContinuation(uid, "", false), &roundCapFiler{err: fmt.Errorf("github 502")})
+	if open.Result.RoundCap != nil {
+		t.Fatalf("open review stamp = %+v, want none: its filing failed", open.Result.RoundCap)
+	}
+	if err := EnsureLedgerObligationsObserved(ctx, store, roundCapRepo, 7, head, LedgerScope{}); err == nil || !strings.Contains(err.Error(), uid) {
+		t.Fatalf("after the open observation, %s must hold the merge at %s, got %v", uid, head, err)
+	}
+
+	if _, err := RetryJob(ctx, store, "stop-retried"); err != nil {
+		t.Fatalf("RetryJob: %v", err)
+	}
+	if _, err := mailbox.Run(ctx, "stop-retried", agent, &fakeDelivery{outputs: []string{stopRoundContinuation(uid, "", false)}}); err != nil {
+		t.Fatalf("retry Run: %v", err)
+	}
+	retried, err := store.GetJob(ctx, "stop-retried")
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload, err := unmarshalPayload(retried.Payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, filed := payload.Result.RoundCap.FiledIssue(0); !filed {
+		t.Fatalf("retried stamp = %+v, want a filed stop-round deferral", payload.Result.RoundCap)
+	}
+	if err := testEngine(store).RecordReviewFindingsToLedger(ctx, retried, payload); err != nil {
+		t.Fatalf("RecordReviewFindingsToLedger: %v", err)
+	}
+	if err := EnsureLedgerObligationsObserved(ctx, store, roundCapRepo, 7, head, LedgerScope{}); err != nil {
+		t.Fatalf("the retried job's filing at %s came after the open observation of %s and must discharge it: %v", head, uid, err)
+	}
+	if err := EnsureLedgerObligationsObserved(ctx, store, roundCapRepo, 7, otherHead, LedgerScope{}); err == nil || !strings.Contains(err.Error(), uid) {
+		t.Fatalf("a deferral at %s must not discharge %s at %s, got %v", head, uid, otherHead, err)
 	}
 }

@@ -2,6 +2,7 @@ package workflow
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -18,8 +19,8 @@ import (
 // open finding is deferred: it stays in the stored verdict, is left out of the
 // findings ledger and of later rounds' named findings so it cannot hold the
 // merge, and is filed as a follow-up issue. A stop-round deferral that continues
-// a prior ledger finding discharges that finding at the deferring head only,
-// read from the verdict by the merge gate (withoutStopRoundDeferrals).
+// a prior ledger finding is recorded as a 'deferred' ledger observation at the
+// deferring head, which discharges it there only (withoutStopRoundDeferrals).
 //
 // DEFERRED MEANS FILED. The issue is filed BEFORE the verdict's terminal write,
 // and a finding whose issue could not be filed is not deferred: it keeps
@@ -98,16 +99,19 @@ func (c *ReviewRoundCap) walkDeferrals(fn func(index int, url string) bool) {
 	}
 }
 
-// forEachFiledDeferral visits each finding index the stamp deferred into a
-// filed issue (non-empty URL), read by walkDeferrals' rules so it agrees with
-// FiledIssue on every stamp.
-func (c *ReviewRoundCap) forEachFiledDeferral(fn func(index int, url string)) {
+// FiledIssues is the stamp's receipt lookup built once: finding index to filed
+// issue URL, for every index the stamp deferred into a non-empty URL, read by
+// walkDeferrals' rules so it agrees with FiledIssue on every stamp. A nil or
+// empty stamp gives an empty map.
+func (c *ReviewRoundCap) FiledIssues() map[int]string {
+	filed := map[int]string{}
 	c.walkDeferrals(func(index int, url string) bool {
 		if url != "" {
-			fn(index, url)
+			filed[index] = url
 		}
 		return true
 	})
+	return filed
 }
 
 // errFollowUpIssueNoURL is a filing that reported success without the issue's
@@ -437,88 +441,84 @@ func findingInDelta(wire reviewFindingWire, scope *ReviewScope) bool {
 }
 
 // withoutStopRoundDeferrals drops from pending every prior finding that a
-// stop-round review at head deferred into its filed follow-up issue. The
-// writer leaves a deferred finding out of the ledger, so a deferred finding that
-// CONTINUES a prior uid would otherwise leave that uid holding the merge.
+// stop-round review deferred into its filed follow-up issue AT head.
 //
-// THE DISCHARGE IS READ FROM THE VERDICTS AT head, NEVER WRITTEN TO THE LEDGER.
-// For each uid, every event at head is placed on ONE total order: the review
-// jobs of the pull request, any state, as ListReviewJobsForPullRequestInOrder
-// returns them (jobs.created_at, then rowid). The events are:
-//   - an open ledger observation at head, placed at its ObserverJob;
-//   - a filed stop-round deferral: a succeeded, non-post-merge verdict at head
-//     whose stamp deferred a finding continuing the uid into a filed issue URL,
-//     placed at its job.
+// IT READS THE LEDGER ALONE. The writer records the deferral as a 'deferred'
+// observation when the verdict is recorded, through the same path that records
+// open observations, so both kinds of event share the ledger's one append-only
+// order: rowid, the order ListReviewFindingObservations returns. A retried job
+// keeps its id and created_at, so no order read from job rows can say whether
+// a retry's filing came before or after another review's open observation;
+// the ledger's insertion order can.
 //
-// The NEWEST event decides: a deferral discharges, an open observation blocks.
-// An open observation whose observer job is missing from the order sorts
-// newest, so it blocks; at one position an open observation beats a deferral.
-// Rows from other heads never count.
-func withoutStopRoundDeferrals(ctx context.Context, store *db.Store, repo string, pullRequest int64, head string, observations []db.ReviewFindingObservation, pending []LedgerObligation) ([]LedgerObligation, error) {
-	jobs, err := store.ListReviewJobsForPullRequestInOrder(ctx, repo, int(pullRequest))
-	if err != nil {
-		return nil, fmt.Errorf("list review verdicts for %s#%d at head %s: %w", repo, pullRequest, shortHead(head), err)
+// For each uid, the NEWEST open or deferred observation at exactly head
+// decides: deferred discharges, open blocks. Rows at other heads never count,
+// and a deferred row never enters the cross-head fold (latestObservation), so
+// a deferral changes no other head's status.
+func withoutStopRoundDeferrals(observations []db.ReviewFindingObservation, head string, pending []LedgerObligation) []LedgerObligation {
+	if len(pending) == 0 {
+		return pending
 	}
 	head = strings.TrimSpace(head)
-	repo = strings.TrimSpace(repo)
-	type event struct {
-		position int
-		open     bool
-	}
-	newest := map[string]event{}
-	note := func(uid string, next event) {
-		current, seen := newest[uid]
-		if !seen || next.position > current.position || (next.position == current.position && next.open) {
-			newest[uid] = next
-		}
-	}
-	position := make(map[string]int, len(jobs))
-	for i, job := range jobs {
-		position[job.ID] = i
-		if job.State != string(JobSucceeded) {
-			continue
-		}
-		payload, err := DecodeJobPayload(job)
-		if err != nil || payload.Result == nil || payload.PostMergeReview ||
-			!strings.EqualFold(strings.TrimSpace(payload.HeadSHA), head) {
-			continue
-		}
-		stamp := payload.Result.RoundCap
-		if stamp == nil || stamp.Stop <= 0 {
-			continue
-		}
-		stamp.forEachFiledDeferral(func(index int, _ string) {
-			if index < 0 || index >= len(payload.Result.Findings) {
-				return
-			}
-			wire, err := decodeReviewFinding(payload.Result.Findings[index])
-			if err != nil {
-				return
-			}
-			for _, uid := range db.FindingUIDCandidates(repo, wire.ContinuesUID) {
-				note(uid, event{position: i})
-			}
-		})
-	}
-	if len(newest) == 0 {
-		return pending, nil
-	}
+	deferred := map[string]bool{}
 	for _, obs := range observations {
-		if obs.State != db.FindingOpen || !strings.EqualFold(strings.TrimSpace(obs.HeadSHA), head) {
+		if !strings.EqualFold(strings.TrimSpace(obs.HeadSHA), head) {
 			continue
 		}
-		at, found := position[strings.TrimSpace(obs.ObserverJob)]
-		if !found {
-			at = len(jobs)
+		switch obs.State {
+		case db.FindingDeferred:
+			deferred[obs.FindingUID] = true
+		case db.FindingOpen:
+			deferred[obs.FindingUID] = false
 		}
-		note(obs.FindingUID, event{position: at, open: true})
 	}
 	kept := make([]LedgerObligation, 0, len(pending))
 	for _, obligation := range pending {
-		if decided, seen := newest[obligation.FindingUID]; seen && !decided.open {
+		if deferred[obligation.FindingUID] {
 			continue
 		}
 		kept = append(kept, obligation)
 	}
-	return kept, nil
+	return kept
+}
+
+// recordsStopRoundDeferrals reports whether the writer records this verdict's
+// filed stop-round deferrals as 'deferred' ledger observations: a stop-round
+// stamp with at least one filed issue, on a review that did not fail (a failed
+// job is not a verdict) and is not a post-merge review (whose head already
+// shipped, so it has no merge to discharge).
+func recordsStopRoundDeferrals(job db.Job, payload JobPayload, filed map[int]string) bool {
+	stamp := payload.Result.RoundCap
+	return stamp != nil && stamp.Stop > 0 && len(filed) > 0 &&
+		job.State != string(JobFailed) && !payload.PostMergeReview
+}
+
+// stopRoundDeferralObservation is the 'deferred' ledger row for the finding raw
+// that this verdict's stop round filed into url: it continues the finding's
+// prior uid at head, and its rationale names the issue. ok is false when the
+// verdict records no deferrals or the finding continues no uid (a new finding
+// has nothing to discharge).
+func stopRoundDeferralObservation(job db.Job, payload JobPayload, raw json.RawMessage, head, repo, url string) (db.ReviewFindingObservation, bool) {
+	if !recordsStopRoundDeferrals(job, payload, map[int]string{0: url}) {
+		return db.ReviewFindingObservation{}, false
+	}
+	wire, err := decodeReviewFinding(raw)
+	if err != nil || strings.TrimSpace(wire.ContinuesUID) == "" {
+		return db.ReviewFindingObservation{}, false
+	}
+	stamp := payload.Result.RoundCap
+	return db.ReviewFindingObservation{
+		ContinuesUID: strings.TrimSpace(wire.ContinuesUID),
+		Repo:         repo,
+		PullRequest:  int64(payload.PullRequest),
+		HeadSHA:      head,
+		ObserverJob:  job.ID,
+		SourceJob:    job.ID,
+		State:        db.FindingDeferred,
+		Severity:     strings.ToUpper(strings.TrimSpace(wire.Severity)),
+		RoundLabel:   strings.TrimSpace(wire.ID),
+		Title:        firstNonEmptyLedgerText(strings.TrimSpace(wire.Title), strings.TrimSpace(wire.Summary)),
+		EvidenceKind: db.EvidenceQuoted,
+		Rationale:    fmt.Sprintf("deferred at this head by the review %s (round %d), issue %s", stamp.stage(), stamp.Round, url),
+	}, true
 }
