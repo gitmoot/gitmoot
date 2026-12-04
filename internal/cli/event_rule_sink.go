@@ -273,16 +273,16 @@ func (s *eventRuleSink) evaluateRules(ctx context.Context, event events.Event, r
 			// A Herdr outage is infrastructure failure, not a role ignoring a wake;
 			// it must not falsely increment every role's missed-wake counter.
 			slog.Warn("org event wake failed", "rule_id", rule.ID, "role", rule.WakeRole, "job_id", event.JobID, "error", err)
-			return s.completeWakeOutbox(ctx, event, db.WakeOutboxStateFailed, err.Error(), err)
+			return s.completeRecipientWakeOutbox(ctx, event, db.WakeOutboxStateFailed, err.Error(), err)
 		default:
 			// An odd non-delivery is not proof that the role ignored a delivered
 			// prompt, so leave the counter unchanged just as for infrastructure errors.
 			slog.Info("org event wake not delivered", "rule_id", rule.ID, "role", rule.WakeRole, "job_id", event.JobID, "delivered", false)
-			return s.completeWakeOutbox(ctx, event, db.WakeOutboxStateDeliveryUnknown, "agent prompt submission unconfirmed", errors.New("agent prompt submission unconfirmed"))
+			return s.completeRecipientWakeOutbox(ctx, event, db.WakeOutboxStateDeliveryUnknown, "agent prompt submission unconfirmed", errors.New("agent prompt submission unconfirmed"))
 		}
 	}
 	if isAddressedNoteWake && !replyHandled {
-		return s.completeWakeOutbox(ctx, event, db.WakeOutboxStateFailed, "no matching addressed rule or role binding", errors.New("no matching addressed rule or role binding"))
+		return s.completeRecipientWakeOutbox(ctx, event, db.WakeOutboxStateFailed, "no matching addressed rule or role binding", errors.New("no matching addressed rule or role binding"))
 	}
 	return nil
 }
@@ -461,6 +461,32 @@ func (s *eventRuleSink) completeWakeOutbox(ctx context.Context, event events.Eve
 	}
 	return errors.Join(cause, finishErr)
 }
+
+// completeRecipientWakeOutbox is completeWakeOutbox for a failure specific to
+// the event's own recipient (its pane's transport, its unconfirmed prompt, its
+// missing rule or binding). When the outcome write succeeds, the cause comes
+// back as wakeOutcomeRecordedError. Sink-wide failures (rules unreadable,
+// herdr or the org registry unavailable) use completeWakeOutbox and never
+// carry the marker.
+func (s *eventRuleSink) completeRecipientWakeOutbox(ctx context.Context, event events.Event, state, detail string, cause error) error {
+	finishErr := s.finishWakeOutbox(ctx, event, state, detail)
+	if len(event.WakeOutboxIDs) == 0 {
+		return finishErr
+	}
+	if finishErr == nil && cause != nil {
+		return wakeOutcomeRecordedError{cause: cause}
+	}
+	return errors.Join(cause, finishErr)
+}
+
+// wakeOutcomeRecordedError is a claimed wake's recipient-local delivery
+// failure whose outcome WAS durably recorded. Only this error lets a reply
+// wake pass go on to other groups; any other sink error (a lost outcome write,
+// a sink-wide outage) still ends the pass.
+type wakeOutcomeRecordedError struct{ cause error }
+
+func (e wakeOutcomeRecordedError) Error() string { return e.cause.Error() }
+func (e wakeOutcomeRecordedError) Unwrap() error { return e.cause }
 
 // finishWakeOutbox records the wake's TERMINAL OUTCOME. It is a durability
 // write, not a probe, and the distinction is the whole of #1836.

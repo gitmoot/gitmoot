@@ -22,6 +22,9 @@ type replyWakeDrainLoop struct {
 	worker  jobWorker
 	tracker *inflightJobTracker
 	stdout  io.Writer
+	// fresh is the watch of the fresh steps the loop runs between full
+	// passes (#2830). Full passes only move it.
+	fresh replyWakeFreshWatch
 }
 
 func newReplyWakeDrainLoop(store *db.Store, worker jobWorker, tracker *inflightJobTracker, stdout io.Writer) *replyWakeDrainLoop {
@@ -30,12 +33,30 @@ func newReplyWakeDrainLoop(store *db.Store, worker jobWorker, tracker *inflightJ
 		worker:  worker,
 		tracker: tracker,
 		stdout:  stdout,
+		fresh:   replyWakeFreshWatch{interval: replyWakeFreshInterval},
 	}
 }
 
 // tick observes recipient activity on every tick, not just after a new row.
+// It marks the fresh watch before it reads the clock: a row queued after the
+// mark is the next fresh step's, and every row before it was created no later
+// than the pass's now, so the pass's hold cannot strand a row the watch
+// already counts as read. A zero now is the current time.
 func (l *replyWakeDrainLoop) tick(ctx context.Context, now time.Time) {
+	l.fresh.mark(ctx, l.store)
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
 	runReplyWakeOutboxDrainOnce(ctx, l.store, l.worker, l.stdout, now, l.tracker)
+}
+
+// freshTick drains only wakes queued since the last pass or step looked. It
+// records no health: a fresh step reads a slice of the outbox, so only full
+// passes may say whether the outbox is healthy. Its errors are only logged.
+func (l *replyWakeDrainLoop) freshTick(ctx context.Context) {
+	if err := drainFreshReplyWakeOutbox(ctx, l.store, replyWakeCoalescingWindow, l.worker.replyWakeDelivery, &l.fresh); err != nil {
+		writeLine(l.stdout, "reply wake outbox fresh drain failed: %v", err)
+	}
 }
 
 // startReplyWakeDrainLoop starts the single drain goroutine. It drains once
@@ -47,20 +68,29 @@ func (l *replyWakeDrainLoop) tick(ctx context.Context, now time.Time) {
 // without cancellation). The wait is bounded by daemonShutdownDrainTimeout,
 // the same bound the in-flight job tracker uses.
 func startReplyWakeDrainLoop(ctx context.Context, store *db.Store, worker jobWorker, tracker *inflightJobTracker, stdout io.Writer) (stop func()) {
+	return newReplyWakeDrainLoop(store, worker, tracker, stdout).start(ctx, replyWakeDrainInterval)
+}
+
+// start runs full passes every interval and fresh checks every
+// l.fresh.interval on one goroutine, so they never overlap.
+func (l *replyWakeDrainLoop) start(ctx context.Context, interval time.Duration) (stop func()) {
 	loopCtx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
-	loop := newReplyWakeDrainLoop(store, worker, tracker, stdout)
 	go func() {
 		defer close(done)
-		loop.tick(loopCtx, time.Now().UTC())
-		ticker := time.NewTicker(replyWakeDrainInterval)
+		l.tick(loopCtx, time.Time{})
+		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
+		freshTicker := time.NewTicker(l.fresh.interval)
+		defer freshTicker.Stop()
 		for {
 			select {
 			case <-loopCtx.Done():
 				return
 			case <-ticker.C:
-				loop.tick(loopCtx, time.Now().UTC())
+				l.tick(loopCtx, time.Time{})
+			case <-freshTicker.C:
+				l.freshTick(loopCtx)
 			}
 		}
 	}()

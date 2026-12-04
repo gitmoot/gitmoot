@@ -126,39 +126,25 @@ func wakeOutboxGroupKey(entry db.WakeOutboxObligation) (string, error) {
 	return key, nil
 }
 
-// drainReplyWakeOutboxWithHealth is a store-global daemon operation. It
-// deliberately reads durable work before resolving delivery: unreadable outbox
-// state and an empty outbox therefore cannot collapse into the same result.
-//
-// `hold` is how long a pending group waits after its OLDEST row before the
-// whole due group is delivered as one wake. A non-positive value falls back to
-// the default rather than delivering with no hold at all, so a misread config
-// cannot turn every burst back into one wake per note.
-func drainReplyWakeOutboxWithHealth(ctx context.Context, store wakeOutboxStore, now time.Time, hold time.Duration, resolve replyWakeDeliveryResolver) (replyWakeOutboxHealth, error) {
-	if store == nil {
-		return replyWakeOutboxHealth{}, errors.New("wake outbox store is required")
-	}
-	if hold <= 0 {
-		hold = replyWakeCoalescingWindow
-	}
-	attemptedBefore := now.UTC().Add(-replyWakeAttemptedUnknownAfter)
-	obligations, err := store.ListWakeOutboxObligations(ctx, attemptedBefore)
-	if err != nil || obligations.Len() == 0 {
-		return replyWakeOutboxHealth{}, err
-	}
-	// Tracks whether this drain changed any outbox row. Only a successful claim
-	// does: ExpireAgedWakeOutbox returns above whenever it expired anything, and
-	// every other branch is a read. When nothing was claimed the projection read
-	// above still describes the store exactly, so the closing health pass
-	// can reuse it instead of issuing the same query a second time (#1758).
-	mutated := false
+// replyWakeDrainPass is the state one drain pass shares across the groups it
+// drains. A full pass and a fresh step each build their own.
+type replyWakeDrainPass struct {
+	store   wakeOutboxStore
+	hold    time.Duration
+	resolve replyWakeDeliveryResolver
+	// Tracks whether this pass changed any outbox row: an aged-attempt expiry,
+	// an Owner Gram claim or a group claim. Every other branch is a read, so
+	// when nothing changed the pass's opening projection still describes the
+	// store exactly, and the closing health pass can reuse it instead of
+	// issuing the same query a second time (#1758).
+	mutated bool
 	// deferredReasons holds the reason this pass recorded for each row it held
 	// back. Recording a reason is not a claim, so the reused projection still
 	// carries the previous one; the sender notice reads the current one here.
-	deferredReasons := make(map[int64]string)
+	deferredReasons map[int64]string
 	// orgLoader is the registry reader of the last delivery this pass resolved,
 	// so the sender notice needs no resolve of its own.
-	var orgLoader func() (config.OrgConfig, error)
+	orgLoader func() (config.OrgConfig, error)
 	// skipped holds, for this pass only, each recipient whose probe returned
 	// an undeliverable result marked skipRestOfPass: its configuration or its
 	// seat's runtime kind, not a momentary state. Every probe loads the org
@@ -172,12 +158,85 @@ func drainReplyWakeOutboxWithHealth(ctx context.Context, store wakeOutboxStore, 
 	// that went stale mid-pass therefore costs at most one pass of delay and
 	// never writes a stale reason or sender notice. Transient results and
 	// deliverable recipients are probed per group as before.
-	skipped := make(map[string]messageRecipientStatus)
-	recheck := make(map[string][]int64)
+	skipped map[string]messageRecipientStatus
+	recheck map[string][]int64
 	// recheckReady keeps, per skipped recipient, the readiness callback of the
 	// batch that observed it, so its confirmation uses the same delivery
 	// snapshot rather than whichever batch resolved last.
-	recheckReady := make(map[string]func(context.Context, string) (messageRecipientStatus, error))
+	recheckReady map[string]func(context.Context, string) (messageRecipientStatus, error)
+}
+
+// newReplyWakeDrainPass starts a pass. A non-positive hold falls back to the
+// default rather than delivering with no hold at all, so a misread config
+// cannot turn every burst back into one wake per note.
+func newReplyWakeDrainPass(store wakeOutboxStore, hold time.Duration, resolve replyWakeDeliveryResolver) *replyWakeDrainPass {
+	if hold <= 0 {
+		hold = replyWakeCoalescingWindow
+	}
+	return &replyWakeDrainPass{
+		store:           store,
+		hold:            hold,
+		resolve:         resolve,
+		deferredReasons: make(map[int64]string),
+		skipped:         make(map[string]messageRecipientStatus),
+		recheck:         make(map[string][]int64),
+		recheckReady:    make(map[string]func(context.Context, string) (messageRecipientStatus, error)),
+	}
+}
+
+// wakeOutboxRowUntried reports a row no pass has tried to deliver: never
+// claimed, and no deferral reason recorded. A deferral that returns a claimed
+// row to pending gives its attempt back (DeferAttemptedWakeOutbox), so the
+// recorded reason is what marks it as tried.
+func wakeOutboxRowUntried(row db.WakeOutboxObligation) bool {
+	return row.AttemptCount == 0 && row.LastError == ""
+}
+
+// groupWakeOutboxObligations groups pending rows by wakeOutboxGroupKey and
+// orders the groups for one pass: groups holding an untried row first, then
+// groups every row of which some pass already tried and held back (#2830).
+// Most of a large backlog is wakes for recipients that cannot take one, and a
+// new wake for a live seat must not wait for each of them to be probed again.
+// Each tier keeps key order.
+func groupWakeOutboxObligations(pending []db.WakeOutboxObligation) (map[string][]db.WakeOutboxObligation, []string, error) {
+	groups := make(map[string][]db.WakeOutboxObligation)
+	for _, entry := range pending {
+		key, err := wakeOutboxGroupKey(entry)
+		if err != nil {
+			return nil, nil, err
+		}
+		groups[key] = append(groups[key], entry)
+	}
+	var untried, tried []string
+	for key, items := range groups {
+		if slices.ContainsFunc(items, wakeOutboxRowUntried) {
+			untried = append(untried, key)
+		} else {
+			tried = append(tried, key)
+		}
+	}
+	sort.Strings(untried)
+	sort.Strings(tried)
+	return groups, append(untried, tried...), nil
+}
+
+// drainReplyWakeOutboxWithHealth is a store-global daemon operation. It
+// deliberately reads durable work before resolving delivery: unreadable outbox
+// state and an empty outbox therefore cannot collapse into the same result.
+//
+// `hold` is how long a pending group waits after its OLDEST row before the
+// whole due group is delivered as one wake. A non-positive value falls back to
+// the default (newReplyWakeDrainPass).
+func drainReplyWakeOutboxWithHealth(ctx context.Context, store wakeOutboxStore, now time.Time, hold time.Duration, resolve replyWakeDeliveryResolver) (replyWakeOutboxHealth, error) {
+	if store == nil {
+		return replyWakeOutboxHealth{}, errors.New("wake outbox store is required")
+	}
+	pass := newReplyWakeDrainPass(store, hold, resolve)
+	attemptedBefore := now.UTC().Add(-replyWakeAttemptedUnknownAfter)
+	obligations, err := store.ListWakeOutboxObligations(ctx, attemptedBefore)
+	if err != nil || obligations.Len() == 0 {
+		return replyWakeOutboxHealth{}, err
+	}
 
 	agedAttempted := len(obligations.AgedAttempted)
 	if agedAttempted > 0 {
@@ -193,7 +252,7 @@ func drainReplyWakeOutboxWithHealth(ctx context.Context, store wakeOutboxStore, 
 		// drain unhealthy - the store-side fix stopped at the store, and this is
 		// the caller that still spoke for it.
 		if len(expired) > 0 {
-			mutated = true
+			pass.mutated = true
 		}
 		unknown := 0
 		for _, entry := range expired {
@@ -228,7 +287,7 @@ func drainReplyWakeOutboxWithHealth(ctx context.Context, store wakeOutboxStore, 
 			}
 			claimed, err := deliverOwnerGram(ctx, store, delivery, ownerRows, now, ownerGramCoalescingWindow)
 			if claimed {
-				mutated = true
+				pass.mutated = true
 			}
 			if err != nil {
 				return replyWakeOutboxHealth{}, err
@@ -237,194 +296,329 @@ func drainReplyWakeOutboxWithHealth(ctx context.Context, store wakeOutboxStore, 
 		}
 	}
 
-	groups := make(map[string][]db.WakeOutboxObligation)
-	for _, entry := range pending {
-		key, err := wakeOutboxGroupKey(entry)
-		if err != nil {
-			return replyWakeOutboxHealth{}, err
-		}
-		groups[key] = append(groups[key], entry)
+	groups, keys, err := groupWakeOutboxObligations(pending)
+	if err != nil {
+		return replyWakeOutboxHealth{}, err
 	}
 	if resolve == nil {
 		return replyWakeOutboxHealth{}, errors.New("wake outbox delivery resolver is required")
 	}
-
-	keys := make([]string, 0, len(groups))
-	for key := range groups {
-		keys = append(keys, key)
-	}
-	sort.Strings(keys)
+	// A delivery failure whose outcome the sink recorded belongs to its
+	// recipient: later groups still run, and the failures are returned once the
+	// pass has finished its groups. Any other error (a lost outcome write, store,
+	// resolver, parse) still ends the pass at once.
+	var emitErrs []error
 	for _, key := range keys {
-		items := groups[key]
-		groupClaimed := false
-		for start := 0; start < len(items); {
-			startedAt, err := time.Parse(time.RFC3339Nano, items[0].CreatedAt)
-			if err != nil {
-				return replyWakeOutboxHealth{}, fmt.Errorf("parse wake outbox created_at for row %d: %w", items[start].ID, err)
-			}
-			// EVERY DUE PENDING ROW FOR THIS KEY JOINS THE BATCH, capped only by
-			// replyWakeMaxCoalescedItems (#1978). The anchor's hold above has
-			// already elapsed, and a newer row's own hold cannot matter: it is
-			// carried by a wake this drain is emitting anyway, so including it
-			// only removes a later interrupt. The batch event still names every
-			// member's retrieval command, so collapsing loses no note.
-			end := min(start+replyWakeMaxCoalescedItems, len(items))
-			if items[start].SourceKind == db.WakeOutboxSourceAwaitedFact {
-				end = len(items)
-			}
-
-			batch := items[start:end]
-			event, err := wakeOutboxEvent(batch, now)
-			if err != nil {
+		if err := pass.drainGroup(ctx, groups[key], now); err != nil {
+			var recorded wakeOutcomeRecordedError
+			if !errors.As(err, &recorded) {
 				return replyWakeOutboxHealth{}, err
 			}
-			// Authorization is deliberately batch-scoped and pre-claim. A rule
-			// removed while an earlier synchronous batch is delivering cannot
-			// authorize this later claim, and no post-claim rule read can strand
-			// attempted rows on a routing-store failure.
-			delivery, err := resolve(ctx)
-			if err != nil {
-				return replyWakeOutboxHealth{}, fmt.Errorf("resolve wake outbox delivery: %w", err)
-			}
-			if delivery.sink == nil {
-				break
-			}
-			orgLoader = delivery.loadOrg
-			status := messageRecipientStatus{state: org.StateWorking}
-			cached := false
-			recipient := wakeRecipient(event)
-			if delivery.ready != nil {
-				if previous, ok := skipped[recipient]; ok {
-					status, cached = previous, true
-				} else {
-					status, err = delivery.ready(ctx, recipient)
-					if err != nil {
-						return replyWakeOutboxHealth{}, err
-					}
-					if status.reason != "" && status.skipRestOfPass {
-						skipped[recipient] = status
-						recheckReady[recipient] = delivery.ready
-					}
-				}
-			}
-			recipientHold := hold
-			if status.state == org.StateIdle || groupClaimed || status.reason != "" {
-				recipientHold = 0
-			}
-			matchingRules := matchingWakeRules(delivery.rules, event)
-			if batch[0].SourceKind == db.WakeOutboxSourceEvent {
-				batch, event, matchingRules, err = authorizedMessageEventBatch(delivery.rules, batch, event, now, recipientHold)
-				if err != nil {
-					return replyWakeOutboxHealth{}, err
-				}
-			}
-			if len(matchingRules) == 0 {
-				// Pending remains an explicit never-attempted state. A rule added
-				// later can deliver the same batch; nothing is silently erased.
-				start = end
-				continue
-			}
-			inboxWakeDetail(batch, &event)
-			survivor := 0
-			if batch[0].SourceKind == db.WakeOutboxSourceAwaitedFact {
-				survivor = len(batch) - 1
-			}
-			ids := make([]int64, 0, len(batch))
-			ids = append(ids, batch[survivor].ID)
-			for index, entry := range batch {
-				if index != survivor {
-					ids = append(ids, entry.ID)
-				}
-			}
-			if status.reason != "" && cached {
-				recheck[recipient] = append(recheck[recipient], ids...)
-				start = end
-				continue
-			}
-			if status.reason != "" {
-				if recorder, ok := store.(interface {
-					DeferMessageNotifications(context.Context, []int64, string) error
-				}); ok {
-					if err := recorder.DeferMessageNotifications(ctx, ids, status.reason); err != nil {
-						return replyWakeOutboxHealth{}, err
-					}
-					for _, id := range ids {
-						deferredReasons[id] = status.reason
-					}
-				}
-				start = end
-				continue
-			}
-			if now.UTC().Before(startedAt.Add(recipientHold)) {
-				break
-			}
-			// Generic batches keep their oldest row as the delivered survivor.
-			// A single-fact batch instead survives on its newest lifecycle row,
-			// matching the current state wakeOutboxEvent rendered after reducing
-			// older attempts. The whole batch still travels to the outcome:
-			// delivery supersedes the rest, while retryable failure returns all
-			// rows to pending so the next attempt can reduce them again.
-			claimed, err := store.ClaimWakeOutbox(ctx, ids[0], ids[1:], now)
-			if err != nil {
-				return replyWakeOutboxHealth{}, err
-			}
-			if claimed {
-				mutated = true
-				groupClaimed = true
-				event.WakeOutboxIDs = ids
-				if err := emitReplyWakeOutboxEvent(ctx, delivery.sink, event, matchingRules); err != nil {
-					return replyWakeOutboxHealth{}, fmt.Errorf("emit claimed %s wake: %w", event.WakeKind, err)
-				}
-			}
-			start = end
+			emitErrs = append(emitErrs, err)
 		}
 	}
-	if len(recheck) > 0 {
-		recipients := slices.Sorted(maps.Keys(recheck))
-		recorder, canRecord := store.(interface {
-			DeferMessageNotifications(context.Context, []int64, string) error
-		})
-		for _, recipient := range recipients {
-			status, err := recheckReady[recipient](ctx, recipient)
-			if err != nil {
-				return replyWakeOutboxHealth{}, err
-			}
-			// The fresh result also seeds the closing health pass.
-			skipped[recipient] = status
-			if status.reason == "" {
-				// Deliverable again: the next pass delivers these rows. An
-				// empty recorded reason suppresses a notice that would
-				// otherwise fall back to a row's historical reason.
-				for _, id := range recheck[recipient] {
-					deferredReasons[id] = ""
-				}
-				continue
-			}
-			if !canRecord {
-				continue
-			}
-			if err := recorder.DeferMessageNotifications(ctx, recheck[recipient], status.reason); err != nil {
-				return replyWakeOutboxHealth{}, err
-			}
-			for _, id := range recheck[recipient] {
-				deferredReasons[id] = status.reason
-			}
-		}
+	if err := pass.confirmRecheck(ctx); err != nil {
+		return replyWakeOutboxHealth{}, err
+	}
+	if len(emitErrs) > 0 {
+		return replyWakeOutboxHealth{}, errors.Join(emitErrs...)
 	}
 	// The #1200/#1201 contract is untouched by the reuse: an unreadable outbox
 	// already returned its error above, so only a SUCCESSFUL read can reach
 	// here, and an empty one returned early. Reuse therefore never turns "could
 	// not read" into "nothing to do".
 	current := obligations
-	if mutated {
+	if pass.mutated {
 		current, err = store.ListWakeOutboxObligations(ctx, attemptedBefore)
 		if err != nil {
 			return replyWakeOutboxHealth{}, fmt.Errorf("read wake outbox obligations: %w", err)
 		}
 	}
 	// After delivery, so a row this pass delivered is never reported waiting.
-	noticeDeferredMessages(ctx, store, current.Pending, deferredReasons, now, orgLoader, resolve)
-	return classifyWakeOutboxObligations(ctx, store, current, attemptedBefore, now, hold, resolve, skipped)
+	noticeDeferredMessages(ctx, store, current.Pending, pass.deferredReasons, now, pass.orgLoader, resolve)
+	return classifyWakeOutboxObligations(ctx, store, current, attemptedBefore, now, pass.hold, resolve, pass.skipped)
+}
+
+// drainGroup delivers, holds or defers one group's pending rows, in batches.
+func (p *replyWakeDrainPass) drainGroup(ctx context.Context, items []db.WakeOutboxObligation, now time.Time) error {
+	groupClaimed := false
+	for start := 0; start < len(items); {
+		startedAt, err := time.Parse(time.RFC3339Nano, items[0].CreatedAt)
+		if err != nil {
+			return fmt.Errorf("parse wake outbox created_at for row %d: %w", items[start].ID, err)
+		}
+		// EVERY DUE PENDING ROW FOR THIS KEY JOINS THE BATCH, capped only by
+		// replyWakeMaxCoalescedItems (#1978). The anchor's hold above has
+		// already elapsed, and a newer row's own hold cannot matter: it is
+		// carried by a wake this drain is emitting anyway, so including it
+		// only removes a later interrupt. The batch event still names every
+		// member's retrieval command, so collapsing loses no note.
+		end := min(start+replyWakeMaxCoalescedItems, len(items))
+		if items[start].SourceKind == db.WakeOutboxSourceAwaitedFact {
+			end = len(items)
+		}
+
+		batch := items[start:end]
+		event, err := wakeOutboxEvent(batch, now)
+		if err != nil {
+			return err
+		}
+		// Authorization is deliberately batch-scoped and pre-claim. A rule
+		// removed while an earlier synchronous batch is delivering cannot
+		// authorize this later claim, and no post-claim rule read can strand
+		// attempted rows on a routing-store failure.
+		delivery, err := p.resolve(ctx)
+		if err != nil {
+			return fmt.Errorf("resolve wake outbox delivery: %w", err)
+		}
+		if delivery.sink == nil {
+			break
+		}
+		p.orgLoader = delivery.loadOrg
+		status := messageRecipientStatus{state: org.StateWorking}
+		cached := false
+		recipient := wakeRecipient(event)
+		if delivery.ready != nil {
+			if previous, ok := p.skipped[recipient]; ok {
+				status, cached = previous, true
+			} else {
+				status, err = delivery.ready(ctx, recipient)
+				if err != nil {
+					return err
+				}
+				if status.reason != "" && status.skipRestOfPass {
+					p.skipped[recipient] = status
+					p.recheckReady[recipient] = delivery.ready
+				}
+			}
+		}
+		recipientHold := p.hold
+		if status.state == org.StateIdle || groupClaimed || status.reason != "" {
+			recipientHold = 0
+		}
+		matchingRules := matchingWakeRules(delivery.rules, event)
+		if batch[0].SourceKind == db.WakeOutboxSourceEvent {
+			batch, event, matchingRules, err = authorizedMessageEventBatch(delivery.rules, batch, event, now, recipientHold)
+			if err != nil {
+				return err
+			}
+		}
+		if len(matchingRules) == 0 {
+			// Pending remains an explicit never-attempted state. A rule added
+			// later can deliver the same batch; nothing is silently erased.
+			start = end
+			continue
+		}
+		inboxWakeDetail(batch, &event)
+		survivor := 0
+		if batch[0].SourceKind == db.WakeOutboxSourceAwaitedFact {
+			survivor = len(batch) - 1
+		}
+		ids := make([]int64, 0, len(batch))
+		ids = append(ids, batch[survivor].ID)
+		for index, entry := range batch {
+			if index != survivor {
+				ids = append(ids, entry.ID)
+			}
+		}
+		if status.reason != "" && cached {
+			p.recheck[recipient] = append(p.recheck[recipient], ids...)
+			start = end
+			continue
+		}
+		if status.reason != "" {
+			if recorder, ok := p.store.(interface {
+				DeferMessageNotifications(context.Context, []int64, string) error
+			}); ok {
+				if err := recorder.DeferMessageNotifications(ctx, ids, status.reason); err != nil {
+					return err
+				}
+				for _, id := range ids {
+					p.deferredReasons[id] = status.reason
+				}
+			}
+			start = end
+			continue
+		}
+		if now.UTC().Before(startedAt.Add(recipientHold)) {
+			break
+		}
+		// Generic batches keep their oldest row as the delivered survivor.
+		// A single-fact batch instead survives on its newest lifecycle row,
+		// matching the current state wakeOutboxEvent rendered after reducing
+		// older attempts. The whole batch still travels to the outcome:
+		// delivery supersedes the rest, while retryable failure returns all
+		// rows to pending so the next attempt can reduce them again.
+		claimed, err := p.store.ClaimWakeOutbox(ctx, ids[0], ids[1:], now)
+		if err != nil {
+			return err
+		}
+		if claimed {
+			p.mutated = true
+			groupClaimed = true
+			event.WakeOutboxIDs = ids
+			if err := emitReplyWakeOutboxEvent(ctx, delivery.sink, event, matchingRules); err != nil {
+				return fmt.Errorf("emit claimed %s wake: %w", event.WakeKind, err)
+			}
+		}
+		start = end
+	}
+	return nil
+}
+
+// confirmRecheck probes each recipient whose later groups reused a skipped
+// result once more, and records their deferral reason only if it still holds.
+func (p *replyWakeDrainPass) confirmRecheck(ctx context.Context) error {
+	if len(p.recheck) == 0 {
+		return nil
+	}
+	recipients := slices.Sorted(maps.Keys(p.recheck))
+	recorder, canRecord := p.store.(interface {
+		DeferMessageNotifications(context.Context, []int64, string) error
+	})
+	for _, recipient := range recipients {
+		status, err := p.recheckReady[recipient](ctx, recipient)
+		if err != nil {
+			return err
+		}
+		// The fresh result also seeds the closing health pass.
+		p.skipped[recipient] = status
+		if status.reason == "" {
+			// Deliverable again: the next pass delivers these rows. An
+			// empty recorded reason suppresses a notice that would
+			// otherwise fall back to a row's historical reason.
+			for _, id := range p.recheck[recipient] {
+				p.deferredReasons[id] = ""
+			}
+			continue
+		}
+		if !canRecord {
+			continue
+		}
+		if err := recorder.DeferMessageNotifications(ctx, p.recheck[recipient], status.reason); err != nil {
+			return err
+		}
+		for _, id := range p.recheck[recipient] {
+			p.deferredReasons[id] = status.reason
+		}
+	}
+	return nil
+}
+
+// replyWakeFreshInterval is how often the drain loop looks for newly queued
+// wakes between full passes (#2830).
+const replyWakeFreshInterval = 2 * time.Second
+
+// replyWakeFreshWatch lets a newly queued wake skip the backlog (#2830). A
+// full pass walks every pending group, most of them for recipients that cannot
+// take a wake, and took about a minute on the live fleet. Between full passes
+// the drain loop runs a fresh step every interval that drains only the groups
+// holding a pending row queued after the watch. The step shares no state with
+// full passes: a group it holds back or defers, or fails to deliver, is simply
+// visited by the next full pass, which orders it ahead of the tried backlog.
+type replyWakeFreshWatch struct {
+	// after is the newest outbox row id a full pass or fresh step has read.
+	after    int64
+	interval time.Duration
+}
+
+// freshWakeOutboxStore is the read surface of a fresh step. Its first two
+// reads are a MAX(id) and a rowid range, so a step that finds nothing new
+// costs one indexed query.
+type freshWakeOutboxStore interface {
+	LatestWakeOutboxID(ctx context.Context) (int64, error)
+	ListPendingWakeOutboxRoles(ctx context.Context, afterID, throughID int64) (map[int64]string, error)
+	ListWakeOutboxObligationsForRole(ctx context.Context, role string, attemptedBefore time.Time) (db.WakeOutboxObligationProjection, error)
+}
+
+// mark moves the watch past the rows a full pass is about to read. The pass
+// reads its own outbox after this, so a row queued in between is seen by both
+// at worst. An unreadable watermark leaves the watch where it was: the pass's
+// own read reports the fault.
+func (w *replyWakeFreshWatch) mark(ctx context.Context, store wakeOutboxStore) {
+	source, ok := store.(freshWakeOutboxStore)
+	if !ok {
+		return
+	}
+	if latest, err := source.LatestWakeOutboxID(ctx); err == nil {
+		w.after = max(w.after, latest)
+	}
+}
+
+// drainFreshReplyWakeOutbox is the drain loop's step between full passes. It
+// drains, with the full pass's per-group logic, every group holding a pending
+// row queued after watch.after, then moves the watch past those rows. It
+// grades nothing: health, aged-attempt expiry and sender notices stay with
+// full passes. It never touches owner rows, whatever the Gram sender or the
+// resolver says: owner wakes stay on the full pass's Owner Gram path. A failed
+// group does not stop the others; the caller logs the joined error.
+func drainFreshReplyWakeOutbox(ctx context.Context, store wakeOutboxStore, hold time.Duration, resolve replyWakeDeliveryResolver, watch *replyWakeFreshWatch) error {
+	source, ok := store.(freshWakeOutboxStore)
+	if !ok || resolve == nil {
+		return nil
+	}
+	latest, err := source.LatestWakeOutboxID(ctx)
+	if err != nil {
+		return fmt.Errorf("read wake outbox watermark: %w", err)
+	}
+	if latest <= watch.after {
+		return nil
+	}
+	// Read after the watermark, so every row the step takes was created no
+	// later than now.
+	now := time.Now().UTC()
+	fresh, err := source.ListPendingWakeOutboxRoles(ctx, watch.after, latest)
+	if err != nil {
+		return fmt.Errorf("read fresh wake outbox rows: %w", err)
+	}
+	// Advance before draining: a group that fails here is retried by the
+	// next full pass, not by every step.
+	watch.after = latest
+	roles := make([]string, 0, len(fresh))
+	for _, role := range fresh {
+		role = strings.ToLower(strings.TrimSpace(role))
+		if role != orgChartRootRole {
+			roles = append(roles, role)
+		}
+	}
+	slices.Sort(roles)
+	roles = slices.Compact(roles)
+	pass := newReplyWakeDrainPass(store, hold, resolve)
+	attemptedBefore := now.Add(-replyWakeAttemptedUnknownAfter)
+	var errs []error
+	for _, role := range roles {
+		projection, err := source.ListWakeOutboxObligationsForRole(ctx, role, attemptedBefore)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("read %s wake outbox obligations: %w", role, err))
+			continue
+		}
+		groups, keys, err := groupWakeOutboxObligations(projection.Pending)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		for _, key := range keys {
+			items := groups[key]
+			if !slices.ContainsFunc(items, func(row db.WakeOutboxObligation) bool {
+				_, queued := fresh[row.ID]
+				return queued
+			}) {
+				continue
+			}
+			if err := pass.drainGroup(ctx, items, now); err != nil {
+				errs = append(errs, err)
+				// Same boundary as the full pass: only a recorded
+				// recipient-local failure lets the step continue; anything
+				// else leaves the remaining groups pending for the full pass.
+				var recorded wakeOutcomeRecordedError
+				if !errors.As(err, &recorded) {
+					return errors.Join(errs...)
+				}
+			}
+		}
+	}
+	errs = append(errs, pass.confirmRecheck(ctx))
+	return errors.Join(errs...)
 }
 
 func wakeOutboxObligationHealth(

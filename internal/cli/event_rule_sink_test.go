@@ -32,11 +32,12 @@ type fakeEventWake struct {
 	promptErr      error
 	oddNonDelivery bool
 	onPrompt       func() error
+	unavailable    bool
 }
 
 func (f *fakeEventWake) Available(context.Context) bool {
 	f.availableCalls++
-	return true
+	return !f.unavailable
 }
 
 func (f *fakeEventWake) AgentNotify(_ context.Context, target cockpit.NotificationTarget, prompt string) (bool, bool, error) {
