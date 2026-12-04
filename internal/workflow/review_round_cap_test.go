@@ -52,16 +52,20 @@ func runCappedReviewFiling(t *testing.T, store *db.Store, id, output string, sco
 
 func runReviewWithCaps(t *testing.T, store *db.Store, id, output string, scope *ReviewScope, capLimit, stopLimit int, filer *roundCapFiler) JobPayload {
 	t.Helper()
+	return runReviewAtHeadWithCaps(t, store, id, "h-new", output, scope, capLimit, stopLimit, filer)
+}
+
+func runReviewAtHeadWithCaps(t *testing.T, store *db.Store, id, head, output string, scope *ReviewScope, capLimit, stopLimit int, filer *roundCapFiler) JobPayload {
+	t.Helper()
 	ctx := context.Background()
 	mailbox := Mailbox{
 		store:               store,
 		resultCheckMode:     ResultChecksOff,
-		reviewRoundCap:      func(string) int { return capLimit },
-		reviewStopRound:     func(string) int { return stopLimit },
+		reviewRoundLimits:   func(string) (int, int) { return capLimit, stopLimit },
 		reviewFollowUpIssue: filer.file,
 	}
 	if _, err := mailbox.Enqueue(ctx, JobRequest{ID: id, Agent: "audit", Action: "review", Repo: roundCapRepo,
-		PullRequest: 7, HeadSHA: "h-new", ReviewScope: scope, ReviewRequester: "gitmoot"}); err != nil {
+		PullRequest: 7, HeadSHA: head, ReviewScope: scope, ReviewRequester: "gitmoot"}); err != nil {
 		t.Fatalf("Enqueue: %v", err)
 	}
 	agent := shellAgent()
@@ -560,5 +564,96 @@ func TestReviewStopRoundCommentAndBudgetWording(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("events = %+v, want %s mentioning stop round 6", events, ReviewApprovedWithNotesEventKind)
+	}
+}
+
+// A finding the stop round files that CONTINUES a prior ledger finding must
+// stop holding the merge: the prior P1 is an obligation the merge gate checks,
+// so the deferral is recorded against it, naming the follow-up issue.
+func TestReviewStopRoundDeferredContinuationNoLongerHoldsTheMerge(t *testing.T) {
+	ctx := context.Background()
+	store := openEngineStore(t)
+	const priorHead = "1111111111111111111111111111111111111111"
+	const head = "2222222222222222222222222222222222222222"
+	uid, err := store.RecordReviewFindingObservation(ctx, db.ReviewFindingObservation{
+		Repo: roundCapRepo, PullRequest: 7, HeadSHA: priorHead, ObserverJob: "prior-review", SourceJob: "prior-review",
+		State: db.FindingOpen, Severity: "P1", Title: "parser drops the last row", File: "a.go", Line: 3,
+		EvidenceKind: db.EvidenceQuoted,
+	})
+	if err != nil {
+		t.Fatalf("seed prior finding: %v", err)
+	}
+	if err := EnsureLedgerObligationsObserved(ctx, store, roundCapRepo, 7, head, LedgerScope{}); err == nil || !strings.Contains(err.Error(), uid) {
+		t.Fatalf("before the stop round the prior P1 must hold the merge, got %v", err)
+	}
+	seedReviewedHeads(t, store, "h1", "h2", "h3", "h4", "h5")
+	output := `{"gitmoot_result":{"decision":"changes_requested","severity":"P1","summary":"round six","findings":[` +
+		`{"severity":"P1","title":"parser still drops the last row","detail":"the off-by-one is unchanged","file":"a.go","line":3,"continues_uid":"` + uid + `","regression_vs_base":false},` +
+		`{"severity":"P2","title":"log line repeats","detail":"logged twice per retry","file":"b.go","line":9,"regression_vs_base":false}` +
+		`],"changes_made":[],"tests_run":[],"needs":[]}}`
+	filer := &roundCapFiler{}
+	payload := runReviewAtHeadWithCaps(t, store, "stop-continuation", head, output, nil, 4, 6, filer)
+	if stamp := payload.Result.RoundCap; stamp == nil || fmt.Sprint(stamp.Deferred) != "[0 1]" {
+		t.Fatalf("stamp = %+v, want both findings deferred", stamp)
+	}
+	job, err := store.GetJob(ctx, "stop-continuation")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := testEngine(store).RecordReviewFindingsToLedger(ctx, job, payload); err != nil {
+		t.Fatalf("RecordReviewFindingsToLedger: %v", err)
+	}
+	if err := EnsureLedgerObligationsObserved(ctx, store, roundCapRepo, 7, head, LedgerScope{}); err != nil {
+		t.Fatalf("a continuation filed at the stop round still holds the merge: %v", err)
+	}
+	rows, err := store.ListReviewFindingObservations(ctx, roundCapRepo, 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 2 {
+		t.Fatalf("ledger rows = %+v, want the prior finding and its deferral only", rows)
+	}
+	deferral := rows[0]
+	if deferral.HeadSHA != head {
+		deferral = rows[1]
+	}
+	if deferral.FindingUID != uid || deferral.HeadSHA != head || deferral.State != db.FindingWithdrawn ||
+		!strings.Contains(deferral.WithdrawReason, "stop round 6") ||
+		!strings.Contains(deferral.WithdrawReason, "https://github.com/gitmoot/gitmoot/issues/901") {
+		t.Fatalf("deferral row = %+v, want %s withdrawn at %s naming stop round 6 and its issue", deferral, uid, head)
+	}
+	events, err := store.ListJobEvents(ctx, "stop-continuation")
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, event := range events {
+		if event.Kind == ledgerSkippedEventKind && strings.Contains(event.Message, "finding[1]") &&
+			strings.Contains(event.Message, "deferred by the review stop round 6") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("events = %+v, want finding[1] skipped as deferred by the review stop round 6", events)
+	}
+}
+
+// A finding that carries only severity, file and rationale still reads as a
+// finding in the combined issue: the rationale is its detail and its heading.
+func TestReviewStopRoundIssueRendersARationaleOnlyFinding(t *testing.T) {
+	store := openTestStore(t)
+	seedReviewedHeads(t, store, "h1", "h2", "h3", "h4", "h5")
+	output := `{"gitmoot_result":{"decision":"changes_requested","severity":"P2","summary":"one concern","findings":[` +
+		`{"severity":"P2","file":"c.go","rationale":"the retry loop never backs off"}` +
+		`],"changes_made":[],"tests_run":[],"needs":[]}}`
+	filer := &roundCapFiler{}
+	runReviewWithCaps(t, store, "stop-rationale", output, nil, 0, 6, filer)
+	if len(filer.calls) != 1 {
+		t.Fatalf("issue calls = %d, want 1", len(filer.calls))
+	}
+	body := filer.calls[0].Body
+	if !strings.Contains(body, "### [P2] the retry loop never backs off\n") ||
+		strings.Count(body, "the retry loop never backs off") < 2 {
+		t.Fatalf("issue body must use the rationale as heading and detail:\n%s", body)
 	}
 }

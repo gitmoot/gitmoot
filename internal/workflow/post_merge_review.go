@@ -166,11 +166,14 @@ func classifyPostMergeFindings(jobID string, findings []json.RawMessage) (urgent
 }
 
 // followUpFindingFrom renders one decoded finding for a follow-up issue or
-// note: the post-merge P2 issues and the round cap's deferred findings (#2799).
+// note: the post-merge P2 issues and the round cap's and stop round's deferred
+// findings (#2799). A finding whose only concern text is its rationale is a
+// supported shape, so the rationale is the last detail fallback and, through
+// it, the title fallback.
 func followUpFindingFrom(jobID string, index int, wire reviewFindingWire) postMergeFinding {
 	detail := firstNonEmptyLedgerText(strings.TrimSpace(wire.Detail), strings.TrimSpace(wire.Body),
 		strings.TrimSpace(wire.Evidence), strings.TrimSpace(wire.Details), strings.TrimSpace(wire.Finding),
-		strings.TrimSpace(wire.Message), strings.TrimSpace(wire.Description))
+		strings.TrimSpace(wire.Message), strings.TrimSpace(wire.Description), strings.TrimSpace(wire.Rationale))
 	title := firstNonEmptyLedgerText(strings.TrimSpace(wire.Title), strings.TrimSpace(wire.Summary))
 	if title == "" {
 		title = detail

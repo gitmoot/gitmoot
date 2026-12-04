@@ -267,8 +267,8 @@ func TestReviewRoundCapDefaultsToFourWithRepositoryOverride(t *testing.T) {
 	if got := cfg.For("owner/strict").RoundCap; got != 0 {
 		t.Fatalf("override round_cap = %d, want 0 (cap disabled)", got)
 	}
-	if _, err := LoadReviewConfig(writeReviewConfig(t, "[review]\nround_cap = -1\n")); err == nil {
-		t.Fatal("a negative round_cap must be refused")
+	if _, err := LoadReviewConfig(writeReviewConfig(t, "[review]\nround_cap = -1\n")); err == nil || !strings.Contains(err.Error(), "round_cap") {
+		t.Fatalf("a negative round_cap must be refused naming round_cap, got %v", err)
 	}
 }
 
@@ -290,8 +290,8 @@ func TestReviewStopRoundDefaultsToSixWithRepositoryOverride(t *testing.T) {
 	if got := cfg.For("owner/strict").StopRound; got != 0 {
 		t.Fatalf("override stop_round = %d, want 0 (stop round disabled)", got)
 	}
-	if _, err := LoadReviewConfig(writeReviewConfig(t, "[review]\nstop_round = -1\n")); err == nil {
-		t.Fatal("a negative stop_round must be refused")
+	if _, err := LoadReviewConfig(writeReviewConfig(t, "[review]\nstop_round = -1\n")); err == nil || !strings.Contains(err.Error(), "stop_round") {
+		t.Fatalf("a negative stop_round must be refused naming stop_round, got %v", err)
 	}
 	if _, err := LoadReviewConfig(writeReviewConfig(t, "[review]\nstop_round = \"six\"\n")); err == nil {
 		t.Fatal("a non-integer stop_round must be refused")

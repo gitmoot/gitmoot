@@ -3,6 +3,7 @@ package workflow
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/gitmoot/gitmoot/internal/db"
@@ -67,6 +68,15 @@ func (c *ReviewRoundCap) Defers(index int) bool {
 	return false
 }
 
+// stage names the stage that applied, with its configured round: "stop round
+// 6" or "round cap 4".
+func (c *ReviewRoundCap) stage() string {
+	if c.Stop > 0 {
+		return fmt.Sprintf("stop round %d", c.Stop)
+	}
+	return fmt.Sprintf("round cap %d", c.Cap)
+}
+
 // roundCapSplit is a capped review's classification before filing.
 type roundCapSplit struct {
 	// severity and rank describe the highest open finding that still blocks;
@@ -101,7 +111,7 @@ func (m Mailbox) stampReviewRoundCap(ctx context.Context, job db.Job, payload *J
 		return
 	}
 	payload.Result.RoundCap = nil
-	if (m.reviewRoundCap == nil && m.reviewStopRound == nil) || m.reviewFollowUpIssue == nil || m.store == nil ||
+	if m.reviewRoundLimits == nil || m.reviewFollowUpIssue == nil || m.store == nil ||
 		!strings.EqualFold(strings.TrimSpace(job.Type), "review") ||
 		payload.PostMergeReview || payload.PullRequest <= 0 || strings.TrimSpace(payload.HeadSHA) == "" {
 		return
@@ -111,14 +121,7 @@ func (m Mailbox) stampReviewRoundCap(ctx context.Context, job db.Job, payload *J
 	default:
 		return
 	}
-	capLimit := 0
-	if m.reviewRoundCap != nil {
-		capLimit = m.reviewRoundCap(payload.Repo)
-	}
-	stopLimit := 0
-	if m.reviewStopRound != nil {
-		stopLimit = m.reviewStopRound(payload.Repo)
-	}
+	capLimit, stopLimit := m.reviewRoundLimits(payload.Repo)
 	if capLimit <= 0 && stopLimit <= 0 {
 		return
 	}
@@ -203,9 +206,6 @@ func (m Mailbox) stampReviewStopRound(ctx context.Context, job db.Job, payload *
 	}
 	title := fmt.Sprintf("[review-deferred] PR #%d: %d finding(s) deferred at review round %d",
 		payload.PullRequest, len(split.candidates), round)
-	if len(title) > postMergeIssueTitleMax {
-		title = strings.ToValidUTF8(title[:postMergeIssueTitleMax], "")
-	}
 	var body strings.Builder
 	fmt.Fprintf(&body, "Review round %d of pull request #%d in %s reached the stop round (%d), so these %d finding(s) did not block the merge: none is P0 and none was marked a regression against the base branch.\n\n- Pull request: #%d\n- Reviewed head: `%s`\n- Review job: `%s`\n",
 		round, payload.PullRequest, payload.Repo, stopLimit, len(split.candidates),
@@ -227,7 +227,6 @@ func (m Mailbox) stampReviewStopRound(ctx context.Context, job db.Job, payload *
 	if err != nil {
 		unfiled := roundCapSplit{rank: len(reviewseverity.Values)}
 		for _, candidate := range split.candidates {
-			split.keepBlocking(candidate.severity, candidate.rank)
 			unfiled.keepBlocking(candidate.severity, candidate.rank)
 		}
 		_ = m.addEvent(ctx, job.ID, ReviewRoundCapFilingFailedEventKind, fmt.Sprintf(
@@ -342,7 +341,7 @@ func classifyRoundCapFindings(result *AgentResult, scope *ReviewScope) (roundCap
 // blocking; every other open finding is a deferral candidate.
 func classifyStopRoundFindings(result *AgentResult) (roundCapSplit, bool) {
 	return classifyReviewDeferral(result, func(severity string, wire reviewFindingWire) bool {
-		return severity != reviewseverity.P0 && !findingRegressionVsBase(wire)
+		return severity != reviewseverity.P0 && !bool(wire.RegressionVsBase)
 	})
 }
 
@@ -373,13 +372,6 @@ func classifyReviewDeferral(result *AgentResult, deferFinding func(severity stri
 	return split, true
 }
 
-// findingRegressionVsBase reports whether the reviewer explicitly marked the
-// finding as a regression against the base branch. Absent means not a
-// regression.
-func findingRegressionVsBase(wire reviewFindingWire) bool {
-	return wire.RegressionVsBase != nil && *wire.RegressionVsBase
-}
-
 // findingInDelta reports whether a finding counts as introduced by the delta
 // since the previously reviewed head. Only an explicit in_delta:false on a
 // scoped review moves a finding out of the delta: a review without a scope was
@@ -390,4 +382,63 @@ func findingInDelta(wire reviewFindingWire, scope *ReviewScope) bool {
 		return true
 	}
 	return wire.InDelta == nil || *wire.InDelta
+}
+
+// deferLedgerContinuation turns the ledger observation of a deferred finding
+// that continues a prior ledger finding into that finding's issue-backed
+// deferral: withdrawn at this head, with a reason naming the stage and the
+// follow-up issue. Withdrawn is the one state the merge gate never re-arms, so
+// the prior finding stops holding the merge; the issue is where it stays owed,
+// and the declared state stays as the reviewer sent it. A STATIC or EXECUTED
+// observation keeps its evidence; a QUOTED one is recorded STATIC against
+// locator, because the store admits no QUOTED row in a state other than open.
+func deferLedgerContinuation(obs *db.ReviewFindingObservation, stamp *ReviewRoundCap, index int, locator string) {
+	issue := ""
+	for i, deferred := range stamp.Deferred {
+		if deferred == index && i < len(stamp.Issues) {
+			issue = stamp.Issues[i]
+			break
+		}
+	}
+	reason := fmt.Sprintf("deferred by the review %s at review round %d to follow-up issue %s", stamp.stage(), stamp.Round, issue)
+	obs.State = db.FindingWithdrawn
+	obs.WithdrawReason = reason
+	if obs.EvidenceKind == db.EvidenceQuoted {
+		obs.EvidenceKind = db.EvidenceStatic
+		obs.EvidenceLocator = locator
+		obs.Rationale = reason
+	}
+}
+
+// findingObservationLocator is an observation's own structural locator,
+// "file:line" or "file", or "" when it names none.
+func findingObservationLocator(obs db.ReviewFindingObservation) string {
+	file := strings.TrimSpace(obs.File)
+	if locator := file + ":" + strconv.FormatInt(obs.Line, 10); obs.Line > 0 && db.IsStructuralFindingLocator(locator) {
+		return locator
+	}
+	if db.IsStructuralFindingLocator(file) {
+		return file
+	}
+	return ""
+}
+
+// priorFindingLocator is the structural locator the latest earlier
+// observation of uid cited, resolving a "#N-fM" uid against repo the way the
+// store resolves continues_uid, or "" when none cited one.
+func priorFindingLocator(rows []db.ReviewFindingObservation, repo, uid string) string {
+	uid = strings.TrimSpace(uid)
+	for i := len(rows) - 1; i >= 0; i-- {
+		row := rows[i]
+		if row.FindingUID != uid && (!strings.HasPrefix(uid, "#") || row.FindingUID != repo+uid) {
+			continue
+		}
+		if locator := strings.TrimSpace(row.EvidenceLocator); db.IsStructuralFindingLocator(locator) {
+			return locator
+		}
+		if locator := findingObservationLocator(row); locator != "" {
+			return locator
+		}
+	}
+	return ""
 }

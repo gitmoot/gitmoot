@@ -184,7 +184,9 @@ func renderResultShape() string {
 }
 
 // renderResultFieldHelp builds the prose help for the gitmoot_result fields
-// that the example shape cannot express.
+// that the example shape cannot express: every AgentResult field with a help
+// annotation, in declaration order, so a field's help needs no second
+// registration here.
 //
 // The header says WHERE they go because the help once called them "top-level"
 // fields and reviewers read that as top level of the envelope, writing
@@ -193,19 +195,12 @@ func renderResultShape() string {
 func renderResultFieldHelp() string {
 	var b strings.Builder
 	b.WriteString("\nResult fields (each goes INSIDE the gitmoot_result object, beside decision and summary, never beside gitmoot_result itself):\n")
-	// severity is a review field. It stays out of the generic example
-	// shape because non-review results must not invent a review severity.
-	if h := resultFieldAnnotations["severity"].help; h != "" {
-		b.WriteString("- " + h + "\n")
-	}
-	if h := resultFieldAnnotations["findings"].help; h != "" {
-		b.WriteString("- " + h + "\n")
-	}
-	if h := resultFieldAnnotations["evidence"].help; h != "" {
-		b.WriteString("- " + h + "\n")
-	}
-	if h := resultFieldAnnotations["checks_blocked"].help; h != "" {
-		b.WriteString("- " + h + "\n")
+	t := reflect.TypeOf(workflow.AgentResult{})
+	for i := range t.NumField() {
+		name, _ := jsonField(t.Field(i))
+		if h := resultFieldAnnotations[name].help; name != "" && h != "" {
+			b.WriteString("- " + h + "\n")
+		}
 	}
 	// #1839: the seat is HANDED prior verdicts and had no way to learn it.
 	// Runtime agents receive only this prompt - not the skill docs - so an

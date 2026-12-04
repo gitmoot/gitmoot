@@ -700,14 +700,14 @@ func applyReviewPolicyField(policy *ReviewPolicy, key string, value string) erro
 		policy.BlockingSeverity = parsed
 		return nil
 	case "round_cap":
-		parsed, err := parseReviewRoundCap(value)
+		parsed, err := parseReviewRound(key, value)
 		if err != nil {
 			return err
 		}
 		policy.RoundCap = parsed
 		return nil
 	case "stop_round":
-		parsed, err := parseReviewStopRound(value)
+		parsed, err := parseReviewRound(key, value)
 		if err != nil {
 			return err
 		}
@@ -805,14 +805,14 @@ func applyReviewPolicyOverrideField(override *reviewPolicyOverride, key string, 
 		override.blockingSeverity = &parsed
 		return nil
 	case "round_cap":
-		parsed, err := parseReviewRoundCap(value)
+		parsed, err := parseReviewRound(key, value)
 		if err != nil {
 			return err
 		}
 		override.roundCap = &parsed
 		return nil
 	case "stop_round":
-		parsed, err := parseReviewStopRound(value)
+		parsed, err := parseReviewRound(key, value)
 		if err != nil {
 			return err
 		}
@@ -925,22 +925,12 @@ func parseReviewBlockingSeverity(value string) (string, error) {
 	return severity, nil
 }
 
-// parseReviewRoundCap reads round_cap: a whole number of review rounds, where
-// 0 disables the cap.
-func parseReviewRoundCap(value string) (int, error) {
+// parseReviewRound reads round_cap or stop_round, named by key: a whole number
+// of review rounds, where 0 disables the setting.
+func parseReviewRound(key, value string) (int, error) {
 	parsed, err := strconv.Atoi(strings.TrimSpace(value))
 	if err != nil || parsed < 0 {
-		return 0, fmt.Errorf("round cap %q must be a whole number of review rounds (0 disables the cap)", value)
-	}
-	return parsed, nil
-}
-
-// parseReviewStopRound reads stop_round: a whole number of review rounds, where
-// 0 disables the stop round.
-func parseReviewStopRound(value string) (int, error) {
-	parsed, err := strconv.Atoi(strings.TrimSpace(value))
-	if err != nil || parsed < 0 {
-		return 0, fmt.Errorf("stop round %q must be a whole number of review rounds (0 disables the stop round)", value)
+		return 0, fmt.Errorf("%s %q must be a whole number of review rounds (0 disables it)", key, value)
 	}
 	return parsed, nil
 }

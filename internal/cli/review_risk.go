@@ -58,12 +58,11 @@ func applyReviewPolicy(engine *workflow.Engine, home string) {
 	engine.FindingsAdvisory = func(repo string) bool {
 		return cfg.For(repo).FindingsAreAdvisory()
 	}
-	// #2799: the review round cap and stop round, from the same cfg value.
-	engine.ReviewRoundCap = func(repo string) int {
-		return cfg.For(repo).RoundCap
-	}
-	engine.ReviewStopRound = func(repo string) int {
-		return cfg.For(repo).StopRound
+	// #2799: the review round cap and stop round, from the same cfg value and
+	// one policy lookup.
+	engine.ReviewRoundLimits = func(repo string) (int, int) {
+		policy := cfg.For(repo)
+		return policy.RoundCap, policy.StopRound
 	}
 }
 
