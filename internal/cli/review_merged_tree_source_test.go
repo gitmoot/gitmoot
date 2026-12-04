@@ -59,6 +59,8 @@ func TestMergedTreeAnchorAgesByLastUse(t *testing.T) {
 	old := fmt.Sprintf("GIT_COMMITTER_DATE=%d +0000", time.Now().Add(-2*mergedTreeAnchorMaxAge).Unix())
 	head := mergedTreeCacheTestGit(t, cache, []string{old}, "commit-tree", tree, "-m", "old head")
 	used := mergedTreePullAnchorPrefix + "1"
+	// #2865 round 4: an inherited committer date must not back-date the stamp.
+	t.Setenv("GIT_COMMITTER_DATE", fmt.Sprintf("%d +0000", time.Now().Add(-2*mergedTreeAnchorMaxAge).Unix()))
 	if err := keepMergedTreeAnchor(ctx, cache, used, head); err != nil {
 		t.Fatal(err)
 	}

@@ -197,9 +197,13 @@ func mergedTreeBaseAnchor(branch string) string {
 // parent is commit. Its commit date records when the cache last used the ref,
 // which is what pruneMergedTreeNegotiationRefs ages by: an old-dated pull
 // request head reviewed today keeps its ref. Negotiation walks through the
-// stamp to commit, so the next fetch still advertises commit's history.
+// stamp to commit, so the next fetch still advertises commit's history. The
+// date is set here, not inherited: a GIT_COMMITTER_DATE in the daemon's
+// environment would otherwise back-date every stamp past the prune cutoff.
 func keepMergedTreeAnchor(ctx context.Context, cache, ref, commit string) error {
-	stamp, err := mergedTreeCacheGit(ctx, cache, "-c", "user.name=gitmoot", "-c", "user.email=gitmoot@localhost",
+	date := fmt.Sprintf("@%d +0000", time.Now().Unix())
+	stamp, err := mergedTreeCacheGitEnv(ctx, cache, []string{"GIT_COMMITTER_DATE=" + date, "GIT_AUTHOR_DATE=" + date},
+		"-c", "user.name=gitmoot", "-c", "user.email=gitmoot@localhost",
 		"commit-tree", commit+"^{tree}", "-p", commit, "-m", "gitmoot negotiation anchor")
 	if err != nil {
 		return fmt.Errorf("merged-tree upload: stamp %s: %w", ref, err)
@@ -243,8 +247,14 @@ func pruneMergedTreeNegotiationRefs(ctx context.Context, cache string, now time.
 // mergedTreeCacheGit runs git on the host cache isolated from system and user
 // configuration; the fetch names its one credential helper itself.
 func mergedTreeCacheGit(ctx context.Context, dir string, args ...string) (string, error) {
+	return mergedTreeCacheGitEnv(ctx, dir, nil, args...)
+}
+
+// mergedTreeCacheGitEnv runs git in the cache with env appended last, so its
+// entries win over the same keys inherited from the daemon.
+func mergedTreeCacheGitEnv(ctx context.Context, dir string, env []string, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir, "-c", "gc.auto=0"}, args...)...)
-	cmd.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_TERMINAL_PROMPT=0")
+	cmd.Env = append(append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_TERMINAL_PROMPT=0"), env...)
 	output, err := cmd.Output()
 	if err != nil {
 		var exitErr *exec.ExitError

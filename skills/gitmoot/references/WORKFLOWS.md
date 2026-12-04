@@ -61,7 +61,8 @@ pull request's change. The reviewer's brief explains that `HEAD` is not the
 reviewed head SHA. A follow-up review that would normally be scoped to the
 files changed since the last round reviews the whole `git diff @{upstream}
 HEAD` instead, and accounts for each prior finding, because the commits a
-scoped diff names are not uploaded. Exclude entries are literal paths from
+scoped diff names are not uploaded. A scope the requester stated, such as a
+review part, still applies to that diff. Exclude entries are literal paths from
 the repository root, whitespace included; a trailing `/` names a directory,
 and an empty entry is an error; the gate path is used exactly as written. The
 upload policy (`checks_upload`, `checks_upload_exclude`,

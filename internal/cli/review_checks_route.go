@@ -143,14 +143,17 @@ func uploadPolicyChangedError(repo string) error {
 // mergedTreeReviewNotice tells a reviewer of a merged-tree upload (#2861) what
 // its workspace is, so a HEAD that is not the dispatched head and parentless
 // commits read as the design rather than as a broken checkout. The workspace
-// cannot reproduce a follow-up's scoped comparison (its commits are not
-// uploaded, and rebuilding it over the scrubbed target misstates the change,
-// #2865 round 3), so the notice replaces any file scope with the whole
-// delivered comparison and asks for an explicit account of each named finding.
+// cannot reproduce a follow-up's generated delta comparison (its commits are
+// not uploaded, and rebuilding it over the scrubbed target misstates the
+// change, #2865 round 3), so the notice replaces generated baselines and diff
+// commands with the whole delivered comparison and asks for an explicit
+// account of each named finding. A scope the requester stated (a part, a
+// package) still applies to that comparison (#2865 round 4).
 const mergedTreeReviewNotice = "MERGED-TREE WORKSPACE (#2861): the workspace is not a clone; both commits in it are parentless, with the repository's excluded paths removed, and their messages name the original SHAs. " +
 	"HEAD is this pull request's exact head merged into the current tip of its target branch (for an already merged pull request: its head), and its upstream (@{upstream}) is that tip (or its merge base). " +
-	"Review the whole of `git diff @{upstream} HEAD`: it is what merging the pull request changes now. " +
-	"This overrides any file scope, baseline or diff command elsewhere in these instructions (for example `git diff <merge-base> <head> -- <file>`): those commits are not in the workspace, so read `git diff @{upstream} HEAD` in full instead. " +
+	"`git diff @{upstream} HEAD` is what merging the pull request changes now. " +
+	"Any baseline commit, delta file list or diff command generated elsewhere in these instructions (for example `git diff <merge-base> <head> -- <file>`) names commits that are not in this workspace: review that whole comparison in their place. " +
+	"A scope the requester stated (for example a review part, or a message limiting the review to a package) still applies: apply it to that comparison. " +
 	"For every prior finding these instructions name, state whether it is still present, fixed, or no longer applicable because its code is absent from that comparison (for example the target branch already made the change); never carry one forward unchecked. " +
 	"HEAD's own SHA differs from the dispatched head by design: never report that, the missing history, or the excluded paths as findings, and report the dispatched head in your verdict."
 
