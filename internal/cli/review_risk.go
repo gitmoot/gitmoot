@@ -7,6 +7,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/gitmoot/gitmoot/internal/config"
 	gitutil "github.com/gitmoot/gitmoot/internal/git"
@@ -75,17 +76,26 @@ func applyReviewPolicy(engine *workflow.Engine, home string) {
 // body line is that marker. Only the last line counts, so finding prose
 // quoting a marker cannot match.
 //
-// The lookup reads every issue in the repository from the issues endpoint.
-// Search was rejected for lagging behind a just-filed issue and for its
-// separate rate limit, a label filter because CreateIssue applies labels only
-// best effort, and a time bound because the only clock available to anchor it
-// is this host's, not GitHub's. Filings are rare enough that a full paginated
-// listing per filing is cheap. A request with RequireLabels then has its
-// labels confirmed on the issue, reused or created (ensureFollowUpIssueLabels).
+// The lookup tries, in order: an in-process map of uids this daemon already
+// filed or found; issue search on the marker phrase, when the client has it
+// (followUpIssueSearcher); and a full listing of every issue from the issues
+// endpoint. The full listing was the only lookup until a large repository
+// (~3k issues) spent ~33 core requests per filing on it; core is the scarce
+// rate-limit bucket and search has its own. Search's index lag only matters
+// for a re-filing of the same uid within about a minute, and the in-process
+// map covers that for retries in the same daemon. A search error falls back
+// to the full listing; a search that succeeds without an exact match means
+// not found. The residual risk is a duplicate issue, never a lost filing, if
+// a restarted daemon re-files a uid inside the lag window. A label filter is
+// not used because CreateIssue applies labels only best effort, nor a time
+// bound because the only clock available to anchor it is this host's, not
+// GitHub's. A request with RequireLabels then has its labels confirmed on the
+// issue, reused or created (ensureFollowUpIssueLabels).
 func wireReviewPostMergeIssues(engine *workflow.Engine, gh github.Client) {
 	if engine == nil || gh == nil {
 		return
 	}
+	searcher, _ := gh.(followUpIssueSearcher)
 	engine.PostMergeFollowUpIssue = func(ctx context.Context, request workflow.FollowUpIssue) (string, error) {
 		r, err := github.ParseRepository(request.Repo)
 		if err != nil {
@@ -96,16 +106,12 @@ func wireReviewPostMergeIssues(engine *workflow.Engine, gh github.Client) {
 			return "", fmt.Errorf("follow-up issue %q has no finding uid", request.Title)
 		}
 		marker := followUpIssueMarker(uid)
-		existing, err := gh.ListIssues(ctx, r, "all")
-		if err != nil {
-			return "", err
-		}
-		var issue github.Issue
-		found := false
-		for _, candidate := range existing {
-			if lastNonEmptyLine(candidate.Body) == marker {
-				issue, found = candidate, true
-				break
+		key := r.FullName() + "\x00" + uid
+		issue, found := followUpIssueMemo.get(key)
+		if !found {
+			issue, found, err = findFollowUpIssue(ctx, gh, searcher, r, marker)
+			if err != nil {
+				return "", err
 			}
 		}
 		if !found {
@@ -115,6 +121,7 @@ func wireReviewPostMergeIssues(engine *workflow.Engine, gh github.Client) {
 				return "", err
 			}
 		}
+		followUpIssueMemo.put(key, issue)
 		if request.RequireLabels {
 			if err := ensureFollowUpIssueLabels(ctx, gh, r, issue, request.Labels); err != nil {
 				return "", err
@@ -122,6 +129,73 @@ func wireReviewPostMergeIssues(engine *workflow.Engine, gh github.Client) {
 		}
 		return issue.URL, nil
 	}
+}
+
+// followUpIssueMemo remembers, for the life of the process, the issue filed or
+// found for each repo and finding uid. It is package-level because the daemon
+// rebuilds its workflow engine, and so this filer's closure, on every tick: a
+// closure-local map would forget a filing before the search index shows it.
+var followUpIssueMemo = &followUpIssueMemory{entries: map[string]github.Issue{}}
+
+// followUpIssueMemoLimit bounds the memo. Clearing it when full only costs a
+// search for a uid filed long ago; it never loses a filing.
+const followUpIssueMemoLimit = 4096
+
+type followUpIssueMemory struct {
+	mu      sync.Mutex
+	entries map[string]github.Issue
+}
+
+func (m *followUpIssueMemory) get(key string) (github.Issue, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	issue, ok := m.entries[key]
+	return issue, ok
+}
+
+func (m *followUpIssueMemory) put(key string, issue github.Issue) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.entries[key]; !ok && len(m.entries) >= followUpIssueMemoLimit {
+		clear(m.entries)
+	}
+	m.entries[key] = issue
+}
+
+// reset empties the memo; tests that reuse a uid across cases call it.
+func (m *followUpIssueMemory) reset() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	clear(m.entries)
+}
+
+// followUpIssueSearcher is the issue-search capability the follow-up filer
+// prefers over a full listing; github.GhClient has it.
+type followUpIssueSearcher interface {
+	SearchIssuesByBody(ctx context.Context, repo github.Repository, text string) ([]github.Issue, error)
+}
+
+// findFollowUpIssue returns the issue whose last non-empty body line is
+// marker: by search when available and working, else by listing every issue.
+func findFollowUpIssue(ctx context.Context, gh github.Client, searcher followUpIssueSearcher, repo github.Repository, marker string) (github.Issue, bool, error) {
+	var candidates []github.Issue
+	var err error
+	searched := false
+	if searcher != nil {
+		candidates, err = searcher.SearchIssuesByBody(ctx, repo, marker)
+		searched = err == nil
+	}
+	if !searched {
+		if candidates, err = gh.ListIssues(ctx, repo, "all"); err != nil {
+			return github.Issue{}, false, err
+		}
+	}
+	for _, candidate := range candidates {
+		if lastNonEmptyLine(candidate.Body) == marker {
+			return candidate, true, nil
+		}
+	}
+	return github.Issue{}, false, nil
 }
 
 // ensureFollowUpIssueLabels confirms a follow-up issue, reused or just created,

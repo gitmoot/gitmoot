@@ -1003,6 +1003,33 @@ func (c *GhClient) SearchIssuesByTitle(ctx context.Context, repo Repository, tit
 	return matches, nil
 }
 
+// SearchIssuesByBody returns the repository's issues, open or closed, whose
+// body contains text as a phrase, from the first page of issue search (search
+// rate limit, not core). Pull requests are dropped; callers match exactly.
+func (c *GhClient) SearchIssuesByBody(ctx context.Context, repo Repository, text string) ([]Issue, error) {
+	if strings.TrimSpace(repo.FullName()) == "" {
+		return nil, fmt.Errorf("repository owner/name is required")
+	}
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return nil, fmt.Errorf("search text is required")
+	}
+	var response struct {
+		Items []Issue `json:"items"`
+	}
+	query := fmt.Sprintf("repo:%s is:issue in:body %q", repo.FullName(), text)
+	if err := c.apiJSON(ctx, false, &response, "-X", "GET", "search/issues", "-f", "q="+query, "-f", "per_page=100"); err != nil {
+		return nil, err
+	}
+	var matches []Issue
+	for _, issue := range response.Items {
+		if !issue.IsPullRequest {
+			matches = append(matches, issue)
+		}
+	}
+	return matches, nil
+}
+
 func (c *GhClient) CreateIssue(ctx context.Context, input CreateIssueInput) (Issue, error) {
 	var issue Issue
 	bodyArgs, cleanup, err := apiBodyFieldArgs(input.Body)
@@ -1024,6 +1051,34 @@ func (c *GhClient) CreateIssue(ctx context.Context, input CreateIssueInput) (Iss
 	return issue, nil
 }
 
+// attemptedLabelCreates is the (repo, label) pairs AddIssueLabels already tried
+// to create in this process. GhClient values are short-lived, so it is package
+// level. Skipping a repeat create is safe: the issue-labels POST auto-creates a
+// label deleted since (with GitHub's default colour).
+var attemptedLabelCreates = struct {
+	sync.Mutex
+	seen map[string]struct{}
+}{seen: map[string]struct{}{}}
+
+// firstLabelCreateAttempt records repo/label and reports whether it is new.
+func firstLabelCreateAttempt(repo Repository, label string) bool {
+	key := repo.FullName() + "\x00" + label
+	attemptedLabelCreates.Lock()
+	defer attemptedLabelCreates.Unlock()
+	if _, ok := attemptedLabelCreates.seen[key]; ok {
+		return false
+	}
+	attemptedLabelCreates.seen[key] = struct{}{}
+	return true
+}
+
+// resetLabelCreateAttempts clears the label-create cache (tests).
+func resetLabelCreateAttempts() {
+	attemptedLabelCreates.Lock()
+	attemptedLabelCreates.seen = map[string]struct{}{}
+	attemptedLabelCreates.Unlock()
+}
+
 func (c *GhClient) AddIssueLabels(ctx context.Context, repo Repository, issueNumber int64, labels []string) ([]string, error) {
 	labels = compactUniqueStrings(labels)
 	if strings.TrimSpace(repo.FullName()) == "" {
@@ -1036,8 +1091,12 @@ func (c *GhClient) AddIssueLabels(ctx context.Context, repo Repository, issueNum
 		return nil, fmt.Errorf("no label to add to issue #%d", issueNumber)
 	}
 	// Creating the label first gives it gitmoot's color and description; a
-	// label that already exists refuses the create, which is fine.
+	// label that already exists refuses the create, which is fine. Each
+	// (repo, label) is attempted once per process to save core quota.
 	for _, label := range labels {
+		if !firstLabelCreateAttempt(repo, label) {
+			continue
+		}
 		color, description := issueLabelMetadata(label)
 		args := []string{
 			"api",

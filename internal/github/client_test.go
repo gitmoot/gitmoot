@@ -338,6 +338,7 @@ func TestCreateIssueAppliesLabelsBestEffort(t *testing.T) {
 		},
 	}
 	client := GhClient{Runner: runner}
+	resetLabelCreateAttempts()
 
 	issue, err := client.CreateIssue(context.Background(), CreateIssueInput{
 		Repo:   Repository{Owner: "gitmoot", Name: "gitmoot"},
@@ -364,6 +365,7 @@ func TestCreateIssueAppliesLabelsBestEffort(t *testing.T) {
 // #2821: AddIssueLabels reports the labels the issue carries after the add, so
 // a caller that requires them can confirm them, and a failed add is an error.
 func TestAddIssueLabelsReportsTheIssueLabels(t *testing.T) {
+	resetLabelCreateAttempts()
 	repo := Repository{Owner: "gitmoot", Name: "gitmoot"}
 	runner := &fakeRunner{
 		results: []subprocess.Result{
@@ -386,6 +388,29 @@ func TestAddIssueLabelsReportsTheIssueLabels(t *testing.T) {
 	if _, err := client.AddIssueLabels(context.Background(), repo, 5, []string{"review-deferred"}); err == nil {
 		t.Fatal("a failed add returned no error")
 	}
+}
+
+// AddIssueLabels POSTs a label create once per (repo, label) per process: a
+// repeat is a 422 that only burns core quota.
+func TestAddIssueLabelsCreatesEachLabelOncePerProcess(t *testing.T) {
+	resetLabelCreateAttempts()
+	repo := Repository{Owner: "o", Name: "r"}
+	runner := &fakeRunner{results: []subprocess.Result{
+		{}, {Stdout: `[{"name":"review-deferred"}]`},
+		{Stdout: `[{"name":"review-deferred"}]`},
+	}}
+	// A fresh GhClient per call, as the daemon makes them.
+	for i := range 2 {
+		if _, err := (&GhClient{Runner: runner}).AddIssueLabels(context.Background(), repo, int64(5+i), []string{"review-deferred"}); err != nil {
+			t.Fatalf("AddIssueLabels #%d: %v", i, err)
+		}
+	}
+	if len(runner.calls) != 3 {
+		t.Fatalf("calls = %v, want one label create and two issue-label adds", runner.calls)
+	}
+	runner.wantArgs(t, 0, "api", "repos/o/r/labels", "-f", "name=review-deferred", "-f", "color=ededed")
+	runner.wantArgs(t, 1, "api", "repos/o/r/issues/5/labels", "-f", "labels[]=review-deferred")
+	runner.wantArgs(t, 2, "api", "repos/o/r/issues/6/labels", "-f", "labels[]=review-deferred")
 }
 
 func TestIssueDecodesLabelNames(t *testing.T) {
@@ -439,6 +464,24 @@ func TestSearchIssuesByTitleKeepsOnlyExactTitles(t *testing.T) {
 	// No label in the query (#2566): labels are applied best effort after the
 	// issue is created, so an issue whose labels never landed is still found.
 	runner.wantArgs(t, 0, "api", "-X", "GET", "search/issues", "-f", `q=repo:o/r is:issue in:title "[design-notes] o/r 2026-W45"`)
+}
+
+func TestSearchIssuesByBodyDropsPullRequests(t *testing.T) {
+	runner := &fakeRunner{results: []subprocess.Result{{
+		Stdout: `{"items":[
+			{"number":8,"title":"a","state":"closed","html_url":"https://github.com/o/r/issues/8","body":"x\n\nfinding-uid: u1\n"},
+			{"number":10,"title":"b","state":"open","html_url":"https://github.com/o/r/pull/10","body":"finding-uid: u1","pull_request":{"url":"x"}}
+		]}`,
+	}}}
+	client := GhClient{Runner: runner}
+	issues, err := client.SearchIssuesByBody(context.Background(), Repository{Owner: "o", Name: "r"}, "finding-uid: u1")
+	if err != nil {
+		t.Fatalf("SearchIssuesByBody returned error: %v", err)
+	}
+	if len(issues) != 1 || issues[0].Number != 8 {
+		t.Fatalf("issues = %+v, want only issue #8", issues)
+	}
+	runner.wantArgs(t, 0, "api", "-X", "GET", "search/issues", "-f", `q=repo:o/r is:issue in:body "finding-uid: u1"`, "-f", "per_page=100")
 }
 
 func TestListIssuesFiltersOutPullRequests(t *testing.T) {

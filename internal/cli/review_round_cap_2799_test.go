@@ -83,6 +83,7 @@ func TestReviewFollowUpIssueConfirmsRequiredLabels(t *testing.T) {
 	file := func(gh *followUpGitHub, requireLabels bool) (string, error) {
 		t.Helper()
 		var engine workflow.Engine
+		followUpIssueMemo.reset()
 		wireReviewPostMergeIssues(&engine, gh)
 		return engine.PostMergeFollowUpIssue(ctx, workflow.FollowUpIssue{Repo: "gitmoot/gitmoot", UID: "job@1/0:stop",
 			Title: "title", Body: "body\n", Labels: required, RequireLabels: requireLabels})
@@ -153,6 +154,7 @@ func TestReviewFollowUpIssueDeduplicatesOnTheTrailingUIDLine(t *testing.T) {
 	file := func(gh *followUpGitHub) string {
 		t.Helper()
 		var engine workflow.Engine
+		followUpIssueMemo.reset()
 		wireReviewPostMergeIssues(&engine, gh)
 		url, err := engine.PostMergeFollowUpIssue(ctx, workflow.FollowUpIssue{Repo: "gitmoot/gitmoot", UID: "job@1/0",
 			Title: "title", Body: "body\n", Labels: []string{"review-deferred", "agent:gitmoot"}})
@@ -194,6 +196,96 @@ func TestReviewFollowUpIssueDeduplicatesOnTheTrailingUIDLine(t *testing.T) {
 		gh := &followUpGitHub{issues: []github.Issue{{URL: "https://github.com/gitmoot/gitmoot/issues/7", Body: "x\nfinding-uid: job@1/01"}}}
 		if got := file(gh); got != "https://github.com/gitmoot/gitmoot/issues/new" {
 			t.Fatalf("url = %q, want a new issue", got)
+		}
+	})
+}
+
+// searchingFollowUpGitHub adds the issue-search capability to followUpGitHub.
+type searchingFollowUpGitHub struct {
+	*followUpGitHub
+	found     []github.Issue
+	searchErr error
+	searches  []string
+}
+
+func (s *searchingFollowUpGitHub) SearchIssuesByBody(_ context.Context, _ github.Repository, text string) ([]github.Issue, error) {
+	s.searches = append(s.searches, text)
+	return s.found, s.searchErr
+}
+
+// The filer looks a uid up by issue search (search quota) before the full
+// listing (core quota), and remembers what it filed for the process.
+func TestReviewFollowUpIssueLookupPrefersSearchAndMemory(t *testing.T) {
+	ctx := context.Background()
+	request := workflow.FollowUpIssue{Repo: "gitmoot/gitmoot", UID: "job@1/0", Title: "title", Body: "body\n"}
+	fileWith := func(engine *workflow.Engine) string {
+		t.Helper()
+		followUpIssueMemo.reset()
+		url, err := engine.PostMergeFollowUpIssue(ctx, request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return url
+	}
+
+	t.Run("search finds the issue without a listing", func(t *testing.T) {
+		gh := &searchingFollowUpGitHub{followUpGitHub: &followUpGitHub{}, found: []github.Issue{
+			{URL: "https://github.com/gitmoot/gitmoot/issues/6", Body: "finding-uid: job@1/0\nquoted, then prose"},
+			{URL: "https://github.com/gitmoot/gitmoot/issues/5", Body: "old\n\nfinding-uid: job@1/0\n"},
+		}}
+		var engine workflow.Engine
+		wireReviewPostMergeIssues(&engine, gh)
+		if got := fileWith(&engine); got != "https://github.com/gitmoot/gitmoot/issues/5" || len(gh.created) != 0 {
+			t.Fatalf("url = %q created = %d, want issue #5 reused", got, len(gh.created))
+		}
+		if len(gh.states) != 0 || strings.Join(gh.searches, ",") != "finding-uid: job@1/0" {
+			t.Fatalf("listings = %v searches = %v, want one search and no listing", gh.states, gh.searches)
+		}
+	})
+
+	t.Run("search with no exact match creates without a listing", func(t *testing.T) {
+		gh := &searchingFollowUpGitHub{followUpGitHub: &followUpGitHub{}, found: []github.Issue{{Body: "x\nfinding-uid: job@1/01"}}}
+		var engine workflow.Engine
+		wireReviewPostMergeIssues(&engine, gh)
+		if got := fileWith(&engine); got != "https://github.com/gitmoot/gitmoot/issues/new" || len(gh.states) != 0 {
+			t.Fatalf("url = %q listings = %v, want a new issue and no listing", got, gh.states)
+		}
+	})
+
+	t.Run("a search error falls back to the listing", func(t *testing.T) {
+		gh := &searchingFollowUpGitHub{followUpGitHub: &followUpGitHub{issues: []github.Issue{
+			{URL: "https://github.com/gitmoot/gitmoot/issues/5", Body: "old\n\nfinding-uid: job@1/0\n"},
+		}}, searchErr: errors.New("HTTP 422")}
+		var engine workflow.Engine
+		wireReviewPostMergeIssues(&engine, gh)
+		if got := fileWith(&engine); got != "https://github.com/gitmoot/gitmoot/issues/5" || len(gh.created) != 0 {
+			t.Fatalf("url = %q created = %d, want issue #5 reused", got, len(gh.created))
+		}
+		if len(gh.searches) != 1 || strings.Join(gh.states, ",") != "all" {
+			t.Fatalf("searches = %v listings = %v, want a search then one listing", gh.searches, gh.states)
+		}
+	})
+
+	t.Run("a second filing of the same uid makes no lookup, across an engine rebuild", func(t *testing.T) {
+		gh := &searchingFollowUpGitHub{followUpGitHub: &followUpGitHub{}}
+		followUpIssueMemo.reset()
+		t.Cleanup(followUpIssueMemo.reset)
+		file := func() string { // a fresh engine per filing, as the daemon builds one per tick
+			t.Helper()
+			var engine workflow.Engine
+			wireReviewPostMergeIssues(&engine, gh)
+			url, err := engine.PostMergeFollowUpIssue(ctx, request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return url
+		}
+		first, second := file(), file()
+		if first != second || len(gh.created) != 1 {
+			t.Fatalf("urls = %q, %q created = %d, want one issue", first, second, len(gh.created))
+		}
+		if len(gh.searches) != 1 || len(gh.states) != 0 {
+			t.Fatalf("searches = %v listings = %v, want only the first filing's search", gh.searches, gh.states)
 		}
 	})
 }
