@@ -30,6 +30,9 @@ func TestIsRateLimit(t *testing.T) {
 		errors.New("gh: API rate limit exceeded for user ID 38183696. (HTTP 403): exit status 1"),
 		TransientError{Err: errors.New("gh: HTTP 429: Too Many Requests")},
 		&RateLimitError{Err: errors.New("gh: HTTP 403: Forbidden")},
+		// A secondary limit without Retry-After: the limiter backs off on it,
+		// though the primary-limit text check alone does not match it.
+		errors.New("gh: You have triggered an abuse detection mechanism. Please wait a few minutes before you try again. (HTTP 403): exit status 1"),
 	} {
 		if !IsRateLimit(err) {
 			t.Errorf("IsRateLimit(%q) = false, want true", err)

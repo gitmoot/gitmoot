@@ -51,6 +51,43 @@ func TestRunSecondaryFailureEngagesBackoff(t *testing.T) {
 	}
 }
 
+// The error a call returns after the limiter backed off on an abuse-detection
+// refusal (403, no Retry-After, no "rate limit" wording) must read as a rate
+// limit to IsRateLimit too, so a caller that stops on rate limits does not fan
+// out into further requests the limiter would only hold up (#2819).
+func TestRunAbuseDetectionFailureIsRateLimit(t *testing.T) {
+	clock := newFakeClock()
+	limiter := NewRateLimiter(RateLimiterConfig{
+		BackoffEnabled: true,
+		BaseBackoff:    60 * time.Second,
+		MaxBackoff:     5 * time.Minute,
+		Now:            clock.Now,
+		Sleep:          clock.Sleep,
+	})
+	runner := &fakeRunner{
+		results: []subprocess.Result{
+			{Stderr: "gh: You have triggered an abuse detection mechanism. Please wait a few minutes before you try again. (HTTP 403)"},
+		},
+		errs: []error{errors.New("exit status 1")},
+	}
+	client := GhClient{
+		Runner:     runner,
+		Limiter:    limiter,
+		MaxRetries: 1,
+		Sleep:      func(context.Context, time.Duration) error { return nil },
+	}
+	_, err := client.GetCombinedStatus(context.Background(), Repository{Owner: "o", Name: "r"}, "sha")
+	if err == nil {
+		t.Fatal("expected error on abuse-detection refusal")
+	}
+	if !limiter.Snapshot().InBackoff {
+		t.Fatal("limiter not in backoff: the client did not classify the refusal as a secondary limit")
+	}
+	if !IsRateLimit(err) {
+		t.Fatalf("IsRateLimit(%q) = false, want true: the limiter backed off on it", err)
+	}
+}
+
 // A secondary hit that a retry RECOVERS from must NOT pause the whole process:
 // the call succeeds, so the limiter stays clear (byte-identical to today).
 func TestRunRecoveredSecondaryDoesNotBackoff(t *testing.T) {

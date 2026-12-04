@@ -71,10 +71,6 @@ type pullRequestCommentActivity struct {
 	active map[int64]bool
 }
 
-func (a pullRequestCommentActivity) touched(number int64) bool {
-	return a.all || a.active[number]
-}
-
 // shouldReadThread reports whether an open PR's comment thread should be read
 // this poll: the repo-wide feed shows activity on it (or came back full), its
 // pr_comment_threads record marks it long (at least one full page, so
@@ -85,8 +81,16 @@ func (a pullRequestCommentActivity) touched(number int64) bool {
 // each handles different commands, so one pass's read never stands in for the
 // other's.
 func (a pullRequestCommentActivity) shouldReadThread(number int64, long, recorded bool) bool {
-	return a.touched(number) || long || !recorded
+	return a.all || a.active[number] || long || !recorded
 }
+
+// commentFeedReadError is a failed remote read of the comment feed, as opposed
+// to a store error reading, seeding or consulting the feed's records. Only the
+// remote failure leaves thread reads worth attempting.
+type commentFeedReadError struct{ err error }
+
+func (e commentFeedReadError) Error() string { return e.err.Error() }
+func (e commentFeedReadError) Unwrap() error { return e.err }
 
 // commentFeedCursor binds one comment-feed cursor's reader and writer.
 type commentFeedCursor struct {
@@ -136,6 +140,12 @@ func (p commentFeedPass) commit(ctx context.Context) error {
 // A repo without a cursor gets a seed window, persisted before any thread is
 // handled so a retry after a failed first poll reads the same window rather than
 // one recomputed from a later clock.
+//
+// The window starts issueCommentPollOverlap before the stored cursor, so it
+// replays entries no newer than the cursor that an earlier pass already
+// handled. Only an entry newer than the cursor selects its thread outright; a
+// replayed one selects it only if replayNeedsThread says handling it can still
+// do something, so a quiet repo reads no thread.
 func (d Daemon) pullRequestCommentFeed(ctx context.Context, anyOpen bool, listedAt time.Time) (commentFeedPass, error) {
 	return d.commentFeed(ctx, commentFeedCursor{
 		get:    d.Store.GetPullRequestCommentPollCursor,
@@ -155,7 +165,9 @@ func (d Daemon) recoveryCommentFeed(ctx context.Context, anyOpen bool, listedAt 
 }
 
 // commentFeed returns a pass bound to cursor even on error; its save is then
-// false, so committing it writes nothing.
+// false, so committing it writes nothing, and it selects no thread by activity.
+// A failed remote feed read is returned as a commentFeedReadError; a store error
+// is returned as is.
 func (d Daemon) commentFeed(ctx context.Context, cursor commentFeedCursor, anyOpen bool, listedAt time.Time) (commentFeedPass, error) {
 	pass := commentFeedPass{cursor: cursor, repo: d.Repo.FullName()}
 	if !anyOpen {
@@ -174,28 +186,61 @@ func (d Daemon) commentFeed(ctx context.Context, cursor commentFeedCursor, anyOp
 	}
 	comments, err := d.GitHub.ListRepoIssueComments(ctx, d.Repo, base.Add(-issueCommentPollOverlap))
 	if err != nil {
-		return pass, err
+		return pass, commentFeedReadError{err: err}
 	}
 	if len(comments) >= github.CommentPageSize {
 		pass.activity = pullRequestCommentActivity{all: true}
 		pass.next, pass.save = listedAt, !listedAt.Equal(base)
 		return pass, nil
 	}
-	pass.activity = pullRequestCommentActivity{active: make(map[int64]bool)}
+	active := make(map[int64]bool)
 	next := base
 	for _, comment := range comments {
-		if t, ok := parseCommentUpdatedAt(comment.UpdatedAt); ok && t.After(next) {
+		t, ok := parseCommentUpdatedAt(comment.UpdatedAt)
+		if ok && t.After(next) {
 			next = t
 		}
-		if comment.IssueNumber > 0 {
-			pass.activity.active[comment.IssueNumber] = true
+		if comment.IssueNumber <= 0 || active[comment.IssueNumber] {
+			continue
 		}
+		if ok && !t.After(base) {
+			needed, err := d.replayNeedsThread(ctx, comment)
+			if err != nil {
+				return pass, err
+			}
+			if !needed {
+				continue
+			}
+		}
+		active[comment.IssueNumber] = true
 	}
 	if next.After(listedAt) {
 		next = listedAt
 	}
+	pass.activity = pullRequestCommentActivity{active: active}
 	pass.next, pass.save = next, !next.Equal(base)
 	return pass, nil
+}
+
+// replayNeedsThread reports whether a feed entry no newer than the stored
+// cursor, which the overlap window replays, still needs its thread read: only an
+// addressed comment without a seen_comments record does. Both thread handlers
+// return before doing anything for an unaddressed or seen comment, so skipping
+// any other replay drops nothing. That holds for an edit too, even one made in
+// the cursor's own second: the feed carries the edited body, so an edit that
+// adds a command is addressed and unseen and still selects its thread, while a
+// seen comment's edit is never re-run whichever pass reads it. The check covers
+// every replayed entry, not just one at the cursor's second, so the overlap
+// still absorbs a comment GitHub stamped just behind a cursor that listedAt set.
+func (d Daemon) replayNeedsThread(ctx context.Context, comment github.IssueComment) (bool, error) {
+	if !prepareCommentCommandInput(comment.Body).addressed {
+		return false, nil
+	}
+	seen, err := d.Store.HasCommentSeen(ctx, d.Repo.FullName(), comment.ID)
+	if err != nil {
+		return false, err
+	}
+	return !seen, nil
 }
 
 type Daemon struct {
@@ -1553,11 +1598,13 @@ func (d Daemon) PollRecoveryCommandsOnce(ctx context.Context) error {
 	}
 	feed, err := d.recoveryCommentFeed(ctx, len(pulls) > 0, listedAt)
 	if err != nil {
-		// A rate limit or an ended context would fail every thread read too, so it
-		// ends the pass. Any other feed failure reads every open thread, as this
-		// pass did before the feed, and holds the cursor so the next pass reads
-		// the same window.
-		if github.IsRateLimit(err) || ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		// Only a failed remote feed read falls back: a store error reading or
+		// seeding the cursor or consulting seen_comments is returned. So is a rate
+		// limit or an ended context, which would fail every thread read too. Any
+		// other feed read failure reads every open thread, as this pass did before
+		// the feed, and holds the cursor so the next pass reads the same window.
+		var readErr commentFeedReadError
+		if !errors.As(err, &readErr) || github.IsRateLimit(err) || ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return err
 		}
 		d.logf("recovery comment feed for %s: %v; reading every open PR's thread", d.Repo.FullName(), err)

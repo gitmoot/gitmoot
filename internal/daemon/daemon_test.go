@@ -3305,6 +3305,7 @@ func TestPollRecoveryCommandsOnceFeedFailure(t *testing.T) {
 
 	for name, feedErr := range map[string]error{
 		"rate limit ends the pass":       errors.New("gh: API rate limit exceeded for user ID 38183696. (HTTP 403)"),
+		"abuse detection ends the pass":  errors.New("gh: You have triggered an abuse detection mechanism. Please wait a few minutes before you try again. (HTTP 403)"),
 		"context deadline ends the pass": fmt.Errorf("list repo comments: %w", context.DeadlineExceeded),
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -3321,6 +3322,114 @@ func TestPollRecoveryCommandsOnceFeedFailure(t *testing.T) {
 				t.Fatalf("job state = %q, want running", state)
 			}
 		})
+	}
+
+	// A store error reading the cursor is not a feed failure: it is returned and
+	// no thread is read.
+	t.Run("cursor store error ends the pass", func(t *testing.T) {
+		store, client, d, _ := setup(t)
+		if err := store.ExecForTest(ctx, `DROP TABLE pr_recovery_comment_poll_state`); err != nil {
+			t.Fatalf("drop recovery cursor table: %v", err)
+		}
+		before := client.listIssueCommentsCalls
+		feedCalls := client.listRepoCommentsCalls
+		if err := d.PollRecoveryCommandsOnce(ctx); err == nil || !strings.Contains(err.Error(), "pr_recovery_comment_poll_state") {
+			t.Fatalf("PollRecoveryCommandsOnce = %v, want the cursor store error", err)
+		}
+		if got := client.listRepoCommentsCalls - feedCalls; got != 0 {
+			t.Fatalf("feed reads = %d, want 0", got)
+		}
+		if got := client.listIssueCommentsCalls - before; got != 0 {
+			t.Fatalf("per-PR calls = %d, want 0 (no fan-out)", got)
+		}
+		if state := recoveryCancelJobState(t, store); state != string(workflow.JobRunning) {
+			t.Fatalf("job state = %q, want running", state)
+		}
+	})
+}
+
+// TestCommentFeedReplayReadsNoThread: the feed window starts
+// issueCommentPollOverlap before the cursor, so every quiet tick replays the
+// newest comment, which sits exactly at the cursor. A replayed comment that is
+// ordinary chatter, or a command already handled, must not select its thread,
+// in PollOnce and in the recovery poll alike; a same-second edit that turns the
+// chatter into a command still does.
+func TestCommentFeedReplayReadsNoThread(t *testing.T) {
+	ctx := context.Background()
+	repo := github.Repository{Owner: "gitmoot", Name: "gitmoot"}
+	passes := map[string]func(Daemon) func(context.Context) error{
+		"PollOnce":                 func(d Daemon) func(context.Context) error { return d.PollOnce },
+		"PollRecoveryCommandsOnce": func(d Daemon) func(context.Context) error { return d.PollRecoveryCommandsOnce },
+	}
+	comments := map[string]string{
+		"ordinary comment":         "looks good to me",
+		"handled recovery command": "/gitmoot cancel job-cancel-3",
+	}
+	for passName, bind := range passes {
+		for commentName, body := range comments {
+			t.Run(passName+"/"+commentName, func(t *testing.T) {
+				store := testStore(t)
+				// One open short-thread PR, a fork head so PollOnce runs only its
+				// comment handling for it.
+				pull := recoveryCancelFixture(t, store, repo)[2]
+				pull.HeadRepoFullName = "fork/gitmoot"
+				handledAt := "2026-12-04T08:00:30Z"
+				client := &fakeGitHub{
+					pulls:       []github.PullRequest{pull},
+					permissions: map[string]string{"dana": "write"},
+					comments: map[int64][]github.IssueComment{
+						3: {{ID: 1001, Body: body, Author: "dana", UpdatedAt: handledAt}},
+					},
+				}
+				now := time.Date(2026, 12, 4, 8, 1, 0, 0, time.UTC)
+				d := Daemon{Repo: repo, Store: store, GitHub: client, Now: func() time.Time { return now }}
+				poll := bind(d)
+				if err := poll(ctx); err != nil {
+					t.Fatalf("first poll: %v", err)
+				}
+				if client.listIssueCommentsCalls != 1 {
+					t.Fatalf("first poll per-PR calls = %d, want 1", client.listIssueCommentsCalls)
+				}
+				wantState := string(workflow.JobRunning)
+				if commentName != "ordinary comment" {
+					wantState = string(workflow.JobCancelled)
+				}
+				if state := recoveryCancelJobState(t, store); state != wantState {
+					t.Fatalf("job state after first poll = %q, want %q", state, wantState)
+				}
+
+				for tick := 1; tick <= 3; tick++ {
+					now = now.Add(time.Minute)
+					before, feedBefore := client.listIssueCommentsCalls, client.listRepoCommentsCalls
+					if err := poll(ctx); err != nil {
+						t.Fatalf("quiet poll %d: %v", tick, err)
+					}
+					if client.listRepoCommentsCalls == feedBefore {
+						t.Fatalf("quiet poll %d did not read the feed", tick)
+					}
+					if got := client.listIssueCommentsCalls - before; got != 0 {
+						t.Fatalf("quiet poll %d per-PR calls = %d, want 0 (the replayed comment was already handled)", tick, got)
+					}
+				}
+				if commentName != "ordinary comment" {
+					return
+				}
+
+				// The chatter is edited into a cancel within the cursor's own second.
+				client.comments[3] = []github.IssueComment{{ID: 1001, Body: "/gitmoot cancel job-cancel-3", Author: "dana", UpdatedAt: handledAt}}
+				now = now.Add(time.Minute)
+				before := client.listIssueCommentsCalls
+				if err := poll(ctx); err != nil {
+					t.Fatalf("poll after same-second edit: %v", err)
+				}
+				if got := client.listIssueCommentsCalls - before; got != 1 {
+					t.Fatalf("per-PR calls after same-second edit = %d, want 1", got)
+				}
+				if state := recoveryCancelJobState(t, store); state != string(workflow.JobCancelled) {
+					t.Fatalf("job state after same-second edit = %q, want cancelled", state)
+				}
+			})
+		}
 	}
 }
 

@@ -39,14 +39,21 @@ func AsTransient(err error) bool {
 }
 
 // IsRateLimit reports whether err is GitHub refusing a request for a rate limit:
-// a *RateLimitError anywhere in its chain, or a gh failure carrying the
-// signature the client's own rate-limit retry keys on.
+// a *RateLimitError anywhere in its chain, or a gh failure carrying a signature
+// the client itself classifies as one: the primary limit its retry keys on, or
+// the secondary (abuse-detection) limit that engages the limiter's process-wide
+// backoff. A secondary refusal is never a *RateLimitError (it has no window to
+// probe), so it is recognised by the limiter's own classifier.
 func IsRateLimit(err error) bool {
 	if err == nil {
 		return false
 	}
 	var limited *RateLimitError
-	return errors.As(err, &limited) || isRateLimitText(err.Error())
+	if errors.As(err, &limited) {
+		return true
+	}
+	text := err.Error()
+	return isRateLimitText(text) || isSecondaryRateLimitText(text)
 }
 
 // IsIssuesDisabled reports whether err is GitHub refusing an issue request
