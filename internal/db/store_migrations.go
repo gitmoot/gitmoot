@@ -3533,4 +3533,13 @@ CREATE TABLE pr_recovery_comment_threads (
 	PRIMARY KEY (repo_full_name, pr_number)
 );
 	`,
+	// #2850: PullRequestJobAttribution (the PR-stalled digest, every tick per
+	// open PR) filtered on repo + pull_request with only idx_jobs_repo to
+	// seek, so each call read every job in the repo, walking each row's
+	// payload overflow to reach pull_request; on the live store that was 56%
+	// of a daemon held near 88% CPU. The implement-only partial index cannot
+	// serve the requester and pull-request subqueries, which read every type.
+	`
+CREATE INDEX IF NOT EXISTS idx_jobs_repo_pr_created ON jobs(repo, pull_request, created_at, id);
+	`,
 }

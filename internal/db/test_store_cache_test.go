@@ -133,6 +133,9 @@ func TestStoreOpenPolicy(t *testing.T) {
 	// #2639: a second opener must wait for another connection's write lock
 	// during migration; needs a real file shared by two connections.
 	realPathTests["TestOpenWaitsForAnotherWriterDuringMigration"] = true
+	// #2850: adds idx_jobs_repo_pr_created to a populated database built from
+	// the migrations before it, through the real Open path.
+	realPathTests["TestPullRequestJobAttributionSeeksThePullRequestAfterUpgrade"] = true
 	directOpenFunctions := map[string]bool{
 		"ensureCachedMigratedTestTemplateOnce": true,
 		"openRealTestStore":                    true,
