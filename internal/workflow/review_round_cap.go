@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"time"
 
 	"github.com/gitmoot/gitmoot/internal/db"
 	"github.com/gitmoot/gitmoot/internal/reviewseverity"
@@ -483,42 +482,6 @@ func stopRoundDischargedAtHead(repo string, filers, verdicts []JobPayload) map[s
 		}
 	}
 	return discharged
-}
-
-// StopRoundDischargedAtMerge is the set of ledger uids the merge gate's
-// stop-round discharge removed at a merged pull request's head, as of its merge
-// time: the gate's own review correlation and verdict selection
-// (activeTaskReviews, stopRoundDischargedByReviews), with a filing counted only
-// when its review's last write, which carries the receipt, is known and not
-// after mergedAt. Every active review at the head still counts as a verdict that
-// can hold a uid open, so a later review can only keep a uid, never drop one.
-// `gitmoot findings --merged-unresolved` applies it so the report and the gate
-// agree on what a pre-merge filing discharged.
-func StopRoundDischargedAtMerge(jobs []db.Job, repo string, pullRequest int64, headSHA string, mergedAt time.Time) (map[string]bool, error) {
-	headSHA = strings.TrimSpace(headSHA)
-	current := JobPayload{Repo: repo, PullRequest: int(pullRequest)}
-	var reviewsAtHead []taskReview
-	for _, job := range jobs {
-		if job.Type != "review" {
-			continue
-		}
-		payload, err := DecodeJobPayload(job)
-		if err != nil {
-			return nil, err
-		}
-		if !sameCorrelatedTask(current, payload) {
-			continue
-		}
-		if reviewHead := strings.TrimSpace(payload.HeadSHA); reviewHead == "" || reviewHead != headSHA {
-			continue
-		}
-		reviewsAtHead = append(reviewsAtHead, taskReview{job: job, payload: payload})
-	}
-	activeAtHead, _ := activeTaskReviews(reviewsAtHead, headSHA)
-	return stopRoundDischargedByReviews(repo, activeAtHead, func(job db.Job) bool {
-		recordedAt, known := parseStoredJobTime(job.UpdatedAt)
-		return known && !recordedAt.After(mergedAt)
-	}), nil
 }
 
 // stopRoundObjections is the set of qualified prior uids that one verdict
