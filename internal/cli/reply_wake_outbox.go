@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"maps"
 	"slices"
 	"sort"
 	"strings"
@@ -160,12 +159,15 @@ func drainReplyWakeOutboxWithHealth(ctx context.Context, store wakeOutboxStore, 
 	// so the sender notice needs no resolve of its own.
 	var orgLoader func() (config.OrgConfig, error)
 	// undeliverable remembers, for this pass only, each recipient whose probe
-	// said it cannot take a wake now. Every probe loads the org config and
-	// lists Herdr panes, and a recipient owns one group per awaited fact or
+	// returned a configuration-level reason it cannot take a wake (see
+	// stableUndeliverableReason). Every probe loads the org config and lists
+	// Herdr panes, and a recipient owns one group per awaited fact or
 	// directive, so re-probing per group let ~135 groups for seats that collect
-	// mail by turn hook (or are offline) cost a minute or more per pass, and
-	// every live seat's wake waited behind them. A deliverable recipient is
-	// still probed per group: its idle/working state decides the batching hold.
+	// mail by turn hook, or are not registered or seated, cost a minute or more
+	// per pass, and every live seat's wake waited behind them (#2812). A
+	// transient reason (offline, unresolved binding, unreadable state) and a
+	// deliverable recipient are still probed per group: such a seat can become
+	// ready between groups, and an idle/working state decides the batching hold.
 	undeliverable := make(map[string]messageRecipientStatus)
 
 	agedAttempted := len(obligations.AgedAttempted)
@@ -289,7 +291,7 @@ func drainReplyWakeOutboxWithHealth(ctx context.Context, store wakeOutboxStore, 
 					if err != nil {
 						return replyWakeOutboxHealth{}, err
 					}
-					if status.reason != "" {
+					if stableUndeliverableReason(status.reason) {
 						undeliverable[recipient] = status
 					}
 				}
@@ -396,8 +398,9 @@ func wakeOutboxObligationHealth(
 // Splitting it out lets the drain reuse its own opening read when it claimed
 // nothing; the read itself stays in wakeOutboxObligationHealth for callers that
 // need a fresh projection. known seeds the per-recipient probe results with
-// the undeliverable statuses the calling drain pass already observed, so the
-// health pass does not probe those seats a second time.
+// the stable undeliverable statuses the calling drain pass already observed,
+// so the health pass does not probe those seats a second time; it is the
+// drain's own map, which the classifier may extend.
 func classifyWakeOutboxObligations(
 	ctx context.Context,
 	store wakeOutboxStore,
@@ -435,7 +438,7 @@ func classifyWakeOutboxObligations(
 	routes := make([]db.EventRuleRoute, 0, len(obligations.Pending))
 	seenRoutes := make(map[string]struct{})
 	groupCreated := make(map[string]time.Time)
-	recipientStates := maps.Clone(known)
+	recipientStates := known
 	if recipientStates == nil {
 		recipientStates = make(map[string]messageRecipientStatus)
 	}

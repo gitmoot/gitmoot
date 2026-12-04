@@ -76,6 +76,22 @@ func messageRecipientReadiness(home string) func(context.Context, string) (messa
 	}
 }
 
+// stableUndeliverableReason reports whether a readiness reason describes the
+// recipient's configuration or runtime kind rather than its momentary state:
+// not registered, no seat, on another machine, or a runtime that collects mail
+// itself. Such a reason holds for the rest of one drain pass (#2812). Offline,
+// unresolved-binding and unreadable-state reasons can clear between groups, so
+// they are probed again.
+func stableUndeliverableReason(reason string) bool {
+	switch reason {
+	case messageRecipientUnregisteredReason, messageRecipientNoSeatReason,
+		cockpit.NotificationRemotePending, cockpit.NotificationAwaitingNextTurn,
+		cockpit.NotificationCapabilityUnavailable:
+		return true
+	}
+	return false
+}
+
 func messageOrgLoader(home string) func() (config.OrgConfig, error) {
 	return func() (config.OrgConfig, error) {
 		return config.LoadOrg(config.Paths{ConfigFile: resolveConfigFile(home)})
