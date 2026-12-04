@@ -24,8 +24,16 @@ func seedStopRoundDeferral(t *testing.T, store *db.Store, earlier, deferredAt, t
 	if err != nil {
 		t.Fatalf("RecordReviewFindingObservation: %v", err)
 	}
+	seedStopRoundFiler(t, store, "review-stop", "auditor", uid, deferredAt, task, branch)
+	return uid
+}
+
+// seedStopRoundFiler records a review at deferredAt, under task and branch,
+// whose stop round defers a finding continuing uid into a filed issue.
+func seedStopRoundFiler(t *testing.T, store *db.Store, id, agent, uid, deferredAt, task, branch string) {
+	t.Helper()
 	seedDaemonMergeGateJob(t, store, db.Job{
-		ID: "review-stop", Agent: "auditor", Type: "review", State: string(workflow.JobSucceeded),
+		ID: id, Agent: agent, Type: "review", State: string(workflow.JobSucceeded),
 	}, workflow.JobPayload{
 		Repo: "owner/repo", PullRequest: 7, HeadSHA: deferredAt, TaskID: task, Branch: branch, Result: &workflow.AgentResult{
 			Decision: "approved", Summary: "stop round", Evidence: "static_only",
@@ -33,7 +41,6 @@ func seedStopRoundDeferral(t *testing.T, store *db.Store, earlier, deferredAt, t
 			RoundCap: &workflow.ReviewRoundCap{Round: 6, Cap: 4, Stop: 6, Deferred: []int{0}, Issues: []string{"https://github.com/owner/repo/issues/9"}},
 		},
 	})
-	return uid
 }
 
 func findingsAtHeadReport(t *testing.T, home, head string) findingsObligationsReport {
@@ -111,5 +118,57 @@ func TestFindingsAtHeadKeepsADischargeThatDependsOnTheGateContextBlocking(t *tes
 	if len(at.Obligations) != 1 || at.Obligations[0].FindingUID != uid || at.Obligations[0].Discharged ||
 		!strings.Contains(at.Obligations[0].Reason, "the gate may still hold it") {
 		t.Fatalf("obligations = %+v, want %s blocking and its reason naming the context-dependent discharge", at.Obligations, uid)
+	}
+}
+
+// A stored task id that spells the reader's stand-in for "a task no review
+// records" must not make that stand-in a recorded one: with filings under an
+// empty task and under that spelling, a registered task with another id and
+// branch still excludes both.
+func TestFindingsAtHeadStandInContextCannotCollideWithAStoredTask(t *testing.T) {
+	home := t.TempDir()
+	earlier := strings.Repeat("a", 40)
+	deferredAt := strings.Repeat("b", 40)
+
+	store := openCLIJobStore(t, home)
+	uid := seedStopRoundDeferral(t, store, earlier, deferredAt, "", "side-branch")
+	seedStopRoundFiler(t, store, "review-stop-2", "inspector", uid, deferredAt, "\x00unrecorded", "side-branch")
+
+	at := findingsAtHeadReport(t, home, deferredAt)
+	if len(at.Obligations) != 1 || at.Obligations[0].Discharged {
+		t.Fatalf("obligations = %+v, want %s still blocking", at.Obligations, uid)
+	}
+}
+
+// The ledger resolves --at-head through git, so an abbreviation or a branch
+// name names the same commit as its full SHA, and the discharge must follow:
+// the spelling is resolved as given (a branch name is case-sensitive) in the
+// registered checkout before the verdict selection compares full SHAs.
+func TestFindingsAtHeadResolvesTheHeadBeforeReadingDischarges(t *testing.T) {
+	home := t.TempDir()
+	ctx := context.Background()
+	checkout := t.TempDir()
+	runGit(t, checkout, "init", "-q")
+	seedGitHead(t, checkout)
+	earlier := strings.TrimSpace(runGitOutput(t, checkout, "rev-parse", "HEAD"))
+	runGit(t, checkout, "-c", "user.name=Gitmoot Test", "-c", "user.email=gitmoot@example.invalid", "commit", "--allow-empty", "-q", "-m", "deferral head")
+	deferredAt := strings.TrimSpace(runGitOutput(t, checkout, "rev-parse", "HEAD"))
+	runGit(t, checkout, "branch", "Deferral", deferredAt)
+	runGit(t, checkout, "branch", "deferral", earlier)
+
+	store := openCLIJobStore(t, home)
+	if err := store.UpsertRepo(ctx, db.Repo{Owner: "owner", Name: "repo", CheckoutPath: checkout}); err != nil {
+		t.Fatal(err)
+	}
+	uid := seedStopRoundDeferral(t, store, earlier, deferredAt, "", "")
+
+	for _, head := range []string{deferredAt, strings.ToUpper(deferredAt), deferredAt[:12], "Deferral"} {
+		at := findingsAtHeadReport(t, home, head)
+		if len(at.Obligations) != 1 || at.Obligations[0].FindingUID != uid || !at.Obligations[0].Discharged {
+			t.Fatalf("findings --at-head %s = %+v, want %s marked discharged", head, at, uid)
+		}
+	}
+	if at := findingsAtHeadReport(t, home, "deferral"); len(at.Obligations) == 1 && at.Obligations[0].Discharged {
+		t.Fatalf("findings --at-head deferral = %+v, want no discharge: that branch names the earlier commit", at)
 	}
 }

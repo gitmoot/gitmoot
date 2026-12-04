@@ -12,6 +12,7 @@ import (
 
 	"github.com/gitmoot/gitmoot/internal/config"
 	"github.com/gitmoot/gitmoot/internal/db"
+	gitutil "github.com/gitmoot/gitmoot/internal/git"
 	"github.com/gitmoot/gitmoot/internal/github"
 	"github.com/gitmoot/gitmoot/internal/subprocess"
 	"github.com/gitmoot/gitmoot/internal/workflow"
@@ -124,7 +125,7 @@ func runFindings(args []string, stdout, stderr io.Writer) int {
 		return runFindingsMergedUnresolved(strings.TrimSpace(*repo), *home, *jsonOutput, stdout, stderr)
 	}
 	if strings.TrimSpace(*atHead) != "" {
-		return runFindingsObligations(strings.TrimSpace(*repo), *pullRequest, strings.ToLower(strings.TrimSpace(*atHead)), *home, *jsonOutput, stdout, stderr)
+		return runFindingsObligations(strings.TrimSpace(*repo), *pullRequest, strings.TrimSpace(*atHead), *home, *jsonOutput, stdout, stderr)
 	}
 	if strings.TrimSpace(*repo) != "" {
 		return runFindingsRows(strings.TrimSpace(*repo), *pullRequest, *home, *jsonOutput, stdout, stderr)
@@ -380,6 +381,26 @@ func ledgerObligationsAtHead(ctx context.Context, store *db.Store, home, repo st
 	return workflow.LedgerObligationsAtHead(ctx, rows, head, scope), nil
 }
 
+// stopRoundDischargeCommit is the full commit id the gate's verdict selection
+// compares with stored review heads, which are full lowercase SHAs. A full SHA
+// in any case names that commit; any other spelling - an abbreviation, a
+// branch, a tag - is resolved as given in the registered checkout, the way the
+// ledger resolves it, so both answer about the same commit.
+func stopRoundDischargeCommit(ctx context.Context, store *db.Store, repo, head string) (string, error) {
+	if full := strings.ToLower(head); hubFullSHA.MatchString(full) {
+		return full, nil
+	}
+	checkout, err := mergeGateCheckout(ctx, store, repo, "")
+	if err != nil || strings.TrimSpace(checkout) == "" {
+		return "", fmt.Errorf("no registered checkout to resolve %q to a commit: %v", head, err)
+	}
+	resolved := strings.ToLower(resolvedCommitID(ctx, gitutil.NewHostClient(checkout), head))
+	if !hubFullSHA.MatchString(resolved) {
+		return "", fmt.Errorf("%q does not name a commit in the registered checkout", head)
+	}
+	return resolved, nil
+}
+
 // runFindingsObligations answers "what would the merge gate still demand at this
 // head" for one pull request (#2097).
 //
@@ -407,8 +428,15 @@ func runFindingsObligations(repo string, pullRequest int, head string, home stri
 		// #2843: the gate drops the uids an active review's stop round at this
 		// head deferred into a filed issue; the ledger never records those
 		// deferrals, so only the gate's own verdict selection can say which.
-		// An unreadable verdict list degrades the answer rather than failing it.
-		if discharge, err = workflow.StopRoundDischargeForPullRequest(ctx, store, repo, pullRequest, head); err != nil {
+		// That selection compares full commit ids, so the head is resolved
+		// first. Either step failing degrades the answer rather than failing
+		// it: a discharged finding is then listed as blocking.
+		commit, err := stopRoundDischargeCommit(ctx, store, repo, head)
+		if err == nil {
+			discharge, err = workflow.StopRoundDischargeForPullRequest(ctx, store, repo, pullRequest, commit)
+		}
+		if err != nil {
+			discharge = workflow.StopRoundDischarge{}
 			report.Degradations = append(report.Degradations,
 				fmt.Sprintf("could not read the review verdicts at this head (%v), so stop-round discharges are not shown and a discharged finding is listed as blocking", err))
 		}

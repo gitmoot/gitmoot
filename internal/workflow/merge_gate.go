@@ -1193,13 +1193,22 @@ type StopRoundDischarge struct {
 	Possible map[string]bool
 }
 
-// stopRoundUnrecorded stands for a task id or branch no review row records.
-// sameCorrelatedTask compares task ids and branches only for equality and
-// emptiness, so the reviews a context admits are fixed by which recorded value
-// each field equals, or that it is empty or unrecorded. The cross product of
-// recorded values, empty and this sentinel therefore covers every admitted set
-// the gate can select.
-const stopRoundUnrecorded = "\x00unrecorded"
+// unrecordedValue returns a value absent from recorded, standing for a task id
+// or branch no review row records. sameCorrelatedTask compares task ids and
+// branches only for equality and emptiness, so the reviews a context admits
+// are fixed by which recorded value each field equals, or that it is empty or
+// unrecorded. The cross product of recorded values, empty and this value
+// therefore covers every admitted set the gate can select. It is chosen after
+// the values are read, so no stored value can collide with it.
+func unrecordedValue(recorded map[string]struct{}) string {
+	value := "\x00unrecorded"
+	for {
+		if _, taken := recorded[value]; !taken {
+			return value
+		}
+		value += "\x00"
+	}
+}
 
 // StopRoundDischargeForPullRequest computes StopRoundDischarge by running the
 // gate's own selection (selectReviewsAtHead) in every distinguishable
@@ -1213,8 +1222,8 @@ func StopRoundDischargeForPullRequest(ctx context.Context, store *db.Store, repo
 	if err != nil {
 		return StopRoundDischarge{}, err
 	}
-	tasks := map[string]struct{}{"": {}, stopRoundUnrecorded: {}}
-	branches := map[string]struct{}{"": {}, stopRoundUnrecorded: {}}
+	tasks := map[string]struct{}{"": {}}
+	branches := map[string]struct{}{"": {}}
 	for _, job := range jobs {
 		payload, err := DecodeJobPayload(job)
 		if err != nil {
@@ -1223,6 +1232,8 @@ func StopRoundDischargeForPullRequest(ctx context.Context, store *db.Store, repo
 		tasks[payload.TaskID] = struct{}{}
 		branches[strings.TrimSpace(payload.Branch)] = struct{}{}
 	}
+	tasks[unrecordedValue(tasks)] = struct{}{}
+	branches[unrecordedValue(branches)] = struct{}{}
 	type correlation struct{ task, branch string }
 	var contexts []correlation
 	for task := range tasks {
