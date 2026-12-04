@@ -211,7 +211,7 @@ func TestPostMergeAttachVerdictCountsEveryReviewAtTheHead(t *testing.T) {
 	openP1 := &workflow.AgentResult{Decision: "approved", Summary: "ok", TestsRun: []string{"go test ./..."}, Evidence: "executed",
 		Severity: "P3", Findings: []json.RawMessage{json.RawMessage(`{"severity":"P1","title":"nil map write"}`)}}
 	blocking := &workflow.AgentResult{Decision: "changes_requested", Severity: "P2", Summary: "no", TestsRun: []string{"go test ./..."}, Evidence: "executed"}
-	succeeded, running := string(workflow.JobSucceeded), string(workflow.JobRunning)
+	succeeded, running, failed := string(workflow.JobSucceeded), string(workflow.JobRunning), string(workflow.JobFailed)
 	for _, tc := range []struct {
 		name  string
 		other func(t *testing.T) db.Job
@@ -227,6 +227,10 @@ func TestPostMergeAttachVerdictCountsEveryReviewAtTheHead(t *testing.T) {
 			return job(t, "b", succeeded, "2222222222222222222222222222222222222222", "code", "", blocking)
 		}, true},
 		{"clean split part", func(t *testing.T) db.Job { return job(t, "b", succeeded, head, "code", "parser", approved) }, true},
+		// #2873 round 7: a review that failed after finding a defect still
+		// reports it; one that failed with nothing to say is ignored.
+		{"failed review with an open P1", func(t *testing.T) db.Job { return job(t, "b", failed, head, "code", "parser", openP1) }, false},
+		{"failed review with no findings", func(t *testing.T) db.Job { return job(t, "b", failed, head, "code", "parser", nil) }, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			jobs := []db.Job{tc.other(t), job(t, "a", succeeded, head, "code", "", approved)}
@@ -238,41 +242,65 @@ func TestPostMergeAttachVerdictCountsEveryReviewAtTheHead(t *testing.T) {
 	}
 }
 
-// #2873 round 6: the attach decision is re-made under the subscription's
-// write lock, so a review that starts after the selection stops the attach
-// and nothing is committed.
+// #2873 rounds 6 and 7: the attach decision is re-made under the
+// subscription's write lock, so a review that starts, or a post-merge claim
+// taken before its job exists, after the selection stops the attach and
+// nothing is committed.
 func TestFinishPostMergeAttachRechecksEligibilityAtCommit(t *testing.T) {
-	_, store, head := reviewRouterHome(t)
-	ctx := context.Background()
-	seed := func(id string, state workflow.JobState, part string, result *workflow.AgentResult) {
-		t.Helper()
-		encoded, err := json.Marshal(workflow.JobPayload{Repo: "owner/repo", PullRequest: 12, HeadSHA: head, ReviewPurpose: "code", ReviewPart: part, Result: result})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := store.CreateJob(ctx, db.Job{ID: id, Agent: "reviewer", Type: "review", Repo: "owner/repo", PullRequest: 12, State: string(state), Payload: string(encoded)}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	seed("a", workflow.JobSucceeded, "", &workflow.AgentResult{Decision: "approved", Summary: "ok", TestsRun: []string{"go test ./..."}, Evidence: "executed"})
-	source, err := preMergeVerdictAtHead(ctx, store, "owner/repo", 12, head, "code", "")
-	if err != nil || source.ID != "a" {
-		t.Fatalf("selection = %q (%v), want a", source.ID, err)
-	}
-	seed("b", workflow.JobRunning, "parser", nil)
-	opts := reviewRequestOptions{role: "joltra", purpose: "code", ttl: time.Hour}
-	_, attached, err := finishPostMergeAttach(ctx, store, reviewRequestOutput{Repo: "owner/repo", PullRequest: 12, HeadSHA: head}, source, opts)
-	if err != nil || attached {
-		t.Fatalf("attach after a review started = %v (%v), want not attached", attached, err)
-	}
-	for _, state := range []string{db.AwaitedFactStateWaiting, db.AwaitedFactStateSatisfied} {
-		facts, err := store.ListAwaitedFacts(ctx, "joltra", state)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(facts) != 0 {
-			t.Fatalf("%s facts = %+v, want none committed", state, facts)
-		}
+	for _, tc := range []struct {
+		name  string
+		after func(t *testing.T, store *db.Store, head string)
+	}{
+		{"a review starts", func(t *testing.T, store *db.Store, head string) {
+			encoded, err := json.Marshal(workflow.JobPayload{Repo: "owner/repo", PullRequest: 12, HeadSHA: head, ReviewPurpose: "code", ReviewPart: "parser"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := store.CreateJob(context.Background(), db.Job{ID: "b", Agent: "reviewer", Type: "review", Repo: "owner/repo", PullRequest: 12, State: string(workflow.JobRunning), Payload: string(encoded)}); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"a post-merge claim is taken", func(t *testing.T, store *db.Store, head string) {
+			key, err := db.ReviewRequestSubjectKey("owner/repo", 12, head, db.ReviewRequestPurpose("code", true, ""))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, claimed, err := store.ClaimReviewRequest(context.Background(), key, "post-merge-job", db.ReviewRequestPurpose("code", true, ""), "other", db.ReviewRequestOwner{}); err != nil || !claimed {
+				t.Fatalf("claim = %v (%v)", claimed, err)
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, store, head := reviewRouterHome(t)
+			ctx := context.Background()
+			encoded, err := json.Marshal(workflow.JobPayload{Repo: "owner/repo", PullRequest: 12, HeadSHA: head, ReviewPurpose: "code",
+				Result: &workflow.AgentResult{Decision: "approved", Summary: "ok", TestsRun: []string{"go test ./..."}, Evidence: "executed"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := store.CreateJob(ctx, db.Job{ID: "a", Agent: "reviewer", Type: "review", Repo: "owner/repo", PullRequest: 12, State: string(workflow.JobSucceeded), Payload: string(encoded)}); err != nil {
+				t.Fatal(err)
+			}
+			source, err := preMergeVerdictAtHead(ctx, store, "owner/repo", 12, head, "code", "")
+			if err != nil || source.ID != "a" {
+				t.Fatalf("selection = %q (%v), want a", source.ID, err)
+			}
+			tc.after(t, store, head)
+			opts := reviewRequestOptions{role: "joltra", purpose: "code", ttl: time.Hour}
+			_, attached, err := finishPostMergeAttach(ctx, store, reviewRequestOutput{Repo: "owner/repo", PullRequest: 12, HeadSHA: head}, source, opts)
+			if err != nil || attached {
+				t.Fatalf("attach = %v (%v), want not attached", attached, err)
+			}
+			for _, state := range []string{db.AwaitedFactStateWaiting, db.AwaitedFactStateSatisfied} {
+				facts, err := store.ListAwaitedFacts(ctx, "joltra", state)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(facts) != 0 {
+					t.Fatalf("%s facts = %+v, want none committed", state, facts)
+				}
+			}
+		})
 	}
 }
 

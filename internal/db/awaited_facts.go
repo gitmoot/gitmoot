@@ -55,13 +55,16 @@ type AwaitedFactSubscription struct {
 }
 
 // AwaitedFactPrecondition is checked under the subscription's write lock.
-// Check receives the id of the job whose verdict answers the subscription key
-// (empty when none does) and every review job of Repo#PullRequest, newest
-// first. It must be a pure function of those arguments.
+// When AbsentReviewRequest names a review request subject key, a claim row
+// for it fails the precondition. Check then receives the id of the job whose
+// verdict answers the subscription key (empty when none does) and every
+// review job of Repo#PullRequest, newest first; it must be a pure function of
+// those arguments.
 type AwaitedFactPrecondition struct {
-	Repo        string
-	PullRequest int
-	Check       func(canonicalJobID string, reviewJobs []Job) bool
+	Repo                string
+	PullRequest         int
+	AbsentReviewRequest string
+	Check               func(canonicalJobID string, reviewJobs []Job) bool
 }
 
 // ErrAwaitedFactPreconditionFailed reports that an AwaitedFactSubscription's
@@ -329,6 +332,15 @@ RETURNING id`, request.WaiterRole, request.SubjectKind, request.SubjectKey, requ
 		}
 		// The INSERT above holds the write lock, so no producer or enqueue
 		// commits between this check and the resolution below.
+		if key := pre.AbsentReviewRequest; key != "" {
+			var claimed int
+			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM review_requests WHERE subject_key = ?`, key).Scan(&claimed); err != nil {
+				return AwaitedFact{}, nil, err
+			}
+			if claimed != 0 {
+				return AwaitedFact{}, nil, ErrAwaitedFactPreconditionFailed
+			}
+		}
 		jobID, _, _, _, err := canonicalReviewVerdictTx(ctx, tx, request.SubjectKey, s.blockingSeverityFor)
 		if err != nil {
 			return AwaitedFact{}, nil, err

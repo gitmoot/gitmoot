@@ -50,8 +50,9 @@ status` shows that it is running.
    resolves; `verdict_exists`, `pre_merge_review` naming that job): no second
    review runs, and its findings are not filed again. This is checked again
    when the wait is committed. A blocking verdict from any reviewer or part,
-   a review still running or one that ran no checks, an existing post-merge
-   review of the head, or a request with
+   an open P0/P1 finding from any review (a failed one included), a review
+   still running or one that ran no checks, an existing post-merge review or
+   claim for the head, or a request with
    instructions, `--full`, `--campaign`, `--reviewer`, `--runtime`,
    `--model`, `--effort`, `--session`, `--exec-backend`, `--exec-provider`,
    `--supersede`, `--no-execution`, evidence or related pull requests takes

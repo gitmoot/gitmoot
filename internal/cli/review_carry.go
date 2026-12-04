@@ -74,10 +74,12 @@ func preMergeVerdictAtHead(ctx context.Context, store *db.Store, repo string, pr
 // request scope hides another review's objection. It attaches only when:
 //   - no review at the head is a post-merge review, in any state;
 //   - none is queued, running or blocked, since it may yet object;
-//   - every settled verdict is an executed approval from an executing seat
-//     that a post-merge review would not turn into a fix-or-revert action: no
-//     P0/P1 severity and no open P0/P1 finding, by the post-merge classifier
-//     itself. A newer approval does not outvote an older open P1;
+//   - no review at the head, in any state, carries a P0/P1 severity or an
+//     open P0/P1 finding by the post-merge classifier itself: a review that
+//     failed after finding a defect still reports it (a failure with no
+//     findings says nothing and is ignored);
+//   - every settled verdict is an executed approval from an executing seat.
+//     A newer approval does not outvote an older objection;
 //   - canonicalJobID is one of those clean verdicts.
 //
 // A review whose payload does not decode cannot be placed, so it refuses.
@@ -96,6 +98,9 @@ func postMergeAttachVerdict(jobs []db.Job, canonicalJobID, head string) (db.Job,
 		}
 		switch job.State {
 		case string(workflow.JobQueued), string(workflow.JobRunning), string(workflow.JobBlocked):
+			return db.Job{}, false
+		}
+		if resultNeedsUrgentAction(payload.Result) {
 			return db.Job{}, false
 		}
 		if reviewVerdictDecision(job, payload) == "" {
@@ -118,11 +123,21 @@ func cleanExecutedApproval(job db.Job, payload workflow.JobPayload) bool {
 	if reviewVerdictDecision(job, payload) != "approved" {
 		return false
 	}
-	switch strings.ToUpper(strings.TrimSpace(payload.Result.Severity)) {
-	case "P0", "P1":
+	return !resultNeedsUrgentAction(payload.Result)
+}
+
+// resultNeedsUrgentAction reports whether a review result, from a review in
+// any state, holds a P0/P1 severity or an open P0/P1 finding that a
+// post-merge review would turn into a fix-or-revert action.
+func resultNeedsUrgentAction(result *workflow.AgentResult) bool {
+	if result == nil {
 		return false
 	}
-	return !workflow.PostMergeFindingsNeedUrgentAction(payload.Result.Findings)
+	switch strings.ToUpper(strings.TrimSpace(result.Severity)) {
+	case "P0", "P1":
+		return true
+	}
+	return workflow.PostMergeFindingsNeedUrgentAction(result.Findings)
 }
 
 // finishPostMergeAttach answers a post-merge request with source's saved
@@ -142,8 +157,14 @@ func finishPostMergeAttach(ctx context.Context, store *db.Store, output reviewRe
 		return reviewRequestOutput{}, false, err
 	}
 	head := output.HeadSHA
+	// A post-merge claim taken after the selection, whose job is not enqueued
+	// yet, is the dispatch this request must join instead.
+	claimKey, err := db.ReviewRequestSubjectKey(output.Repo, output.PullRequest, head, db.ReviewRequestPurpose(opts.purpose, true, opts.part))
+	if err != nil {
+		return reviewRequestOutput{}, false, err
+	}
 	pre := &db.AwaitedFactPrecondition{
-		Repo: output.Repo, PullRequest: output.PullRequest,
+		Repo: output.Repo, PullRequest: output.PullRequest, AbsentReviewRequest: claimKey,
 		Check: func(canonicalJobID string, jobs []db.Job) bool {
 			still, ok := postMergeAttachVerdict(jobs, canonicalJobID, head)
 			return ok && still.ID == source.ID
