@@ -133,11 +133,26 @@ type replyWakeDrainPass struct {
 	hold    time.Duration
 	resolve replyWakeDeliveryResolver
 	// Tracks whether this pass changed any outbox row: an aged-attempt expiry,
-	// an Owner Gram claim or a group claim. Every other branch is a read, so
+	// an Owner Gram claim, a group claim or an undeliverable expiry (#2817).
+	// Every other branch is a read, so
 	// when nothing changed the pass's opening projection still describes the
 	// store exactly, and the closing health pass can reuse it instead of
 	// issuing the same query a second time (#1758).
 	mutated bool
+	// rows holds every row this pass put in a batch, by id, so a deferral can
+	// read a row's age without another query (#2817).
+	rows map[int64]db.WakeOutboxObligation
+	// expire nominates the rows fresh probes in this pass found past
+	// replyWakeUndeliverableExpiry, and expireRecipient each one's probed
+	// recipient. flushExpiry decides them all at once from one registry
+	// snapshot, so each sender gets one notice per pass (#2817).
+	expire          []db.WakeExpiry
+	expireRecipient map[int64]string
+	// recheckExpireOnly holds, per recipient, rows with no current wake route
+	// whose group reused a cached probe result. Like recheck they wait for one
+	// fresh probe; unlike recheck that probe may only expire them, because a
+	// routeless row records no deferral reason (#2817).
+	recheckExpireOnly map[string][]int64
 	// deferredReasons holds the reason this pass recorded for each row it held
 	// back. Recording a reason is not a claim, so the reused projection still
 	// carries the previous one; the sender notice reads the current one here.
@@ -174,13 +189,16 @@ func newReplyWakeDrainPass(store wakeOutboxStore, hold time.Duration, resolve re
 		hold = replyWakeCoalescingWindow
 	}
 	return &replyWakeDrainPass{
-		store:           store,
-		hold:            hold,
-		resolve:         resolve,
-		deferredReasons: make(map[int64]string),
-		skipped:         make(map[string]messageRecipientStatus),
-		recheck:         make(map[string][]int64),
-		recheckReady:    make(map[string]func(context.Context, string) (messageRecipientStatus, error)),
+		store:             store,
+		hold:              hold,
+		resolve:           resolve,
+		deferredReasons:   make(map[int64]string),
+		rows:              make(map[int64]db.WakeOutboxObligation),
+		skipped:           make(map[string]messageRecipientStatus),
+		recheck:           make(map[string][]int64),
+		recheckReady:      make(map[string]func(context.Context, string) (messageRecipientStatus, error)),
+		expireRecipient:   make(map[int64]string),
+		recheckExpireOnly: make(map[string][]int64),
 	}
 }
 
@@ -317,7 +335,10 @@ func drainReplyWakeOutboxWithHealth(ctx context.Context, store wakeOutboxStore, 
 			emitErrs = append(emitErrs, err)
 		}
 	}
-	if err := pass.confirmRecheck(ctx); err != nil {
+	if err := pass.confirmRecheck(ctx, now); err != nil {
+		return replyWakeOutboxHealth{}, err
+	}
+	if err := pass.flushExpiry(ctx); err != nil {
 		return replyWakeOutboxHealth{}, err
 	}
 	if len(emitErrs) > 0 {
@@ -359,6 +380,9 @@ func (p *replyWakeDrainPass) drainGroup(ctx context.Context, items []db.WakeOutb
 		}
 
 		batch := items[start:end]
+		for _, entry := range batch {
+			p.rows[entry.ID] = entry
+		}
 		event, err := wakeOutboxEvent(batch, now)
 		if err != nil {
 			return err
@@ -406,6 +430,19 @@ func (p *replyWakeDrainPass) drainGroup(ctx context.Context, items []db.WakeOutb
 		if len(matchingRules) == 0 {
 			// Pending remains an explicit never-attempted state. A rule added
 			// later can deliver the same batch; nothing is silently erased.
+			// A recipient that is gone still expires (#2817): with no route
+			// the wake could never be delivered anyway.
+			if expirableWakeReason(status.reason) {
+				ids := make([]int64, 0, len(batch))
+				for _, entry := range batch {
+					ids = append(ids, entry.ID)
+				}
+				if cached {
+					p.recheckExpireOnly[recipient] = append(p.recheckExpireOnly[recipient], ids...)
+				} else {
+					p.queueExpiry(recipient, ids, status.reason, now)
+				}
+			}
 			start = end
 			continue
 		}
@@ -427,15 +464,8 @@ func (p *replyWakeDrainPass) drainGroup(ctx context.Context, items []db.WakeOutb
 			continue
 		}
 		if status.reason != "" {
-			if recorder, ok := p.store.(interface {
-				DeferMessageNotifications(context.Context, []int64, string) error
-			}); ok {
-				if err := recorder.DeferMessageNotifications(ctx, ids, status.reason); err != nil {
-					return err
-				}
-				for _, id := range ids {
-					p.deferredReasons[id] = status.reason
-				}
+			if err := p.deferRows(ctx, recipient, ids, status.reason, now); err != nil {
+				return err
 			}
 			start = end
 			continue
@@ -468,14 +498,14 @@ func (p *replyWakeDrainPass) drainGroup(ctx context.Context, items []db.WakeOutb
 
 // confirmRecheck probes each recipient whose later groups reused a skipped
 // result once more, and records their deferral reason only if it still holds.
-func (p *replyWakeDrainPass) confirmRecheck(ctx context.Context) error {
-	if len(p.recheck) == 0 {
-		return nil
+func (p *replyWakeDrainPass) confirmRecheck(ctx context.Context, now time.Time) error {
+	recipients := slices.Collect(maps.Keys(p.recheck))
+	for recipient := range p.recheckExpireOnly {
+		if _, ok := p.recheck[recipient]; !ok {
+			recipients = append(recipients, recipient)
+		}
 	}
-	recipients := slices.Sorted(maps.Keys(p.recheck))
-	recorder, canRecord := p.store.(interface {
-		DeferMessageNotifications(context.Context, []int64, string) error
-	})
+	slices.Sort(recipients)
 	for _, recipient := range recipients {
 		status, err := p.recheckReady[recipient](ctx, recipient)
 		if err != nil {
@@ -492,17 +522,175 @@ func (p *replyWakeDrainPass) confirmRecheck(ctx context.Context) error {
 			}
 			continue
 		}
-		if !canRecord {
-			continue
-		}
-		if err := recorder.DeferMessageNotifications(ctx, p.recheck[recipient], status.reason); err != nil {
+		if err := p.deferRows(ctx, recipient, p.recheck[recipient], status.reason, now); err != nil {
 			return err
 		}
-		for _, id := range p.recheck[recipient] {
-			p.deferredReasons[id] = status.reason
-		}
+		p.queueExpiry(recipient, p.recheckExpireOnly[recipient], status.reason, now)
 	}
 	return nil
+}
+
+// replyWakeUndeliverableExpiry bounds how long a wake waits for a recipient
+// that is not registered, or has no seat (#2817). Those are configuration
+// states, not momentary ones: re-probing such a row every pass for weeks only
+// fed the drain's health error. The message stays in the recipient's inbox, so
+// a role registered again later still reads it; only the wake stops.
+const replyWakeUndeliverableExpiry = 7 * 24 * time.Hour
+
+// expirableWakeReason reports a probe reason that is a configuration state a
+// wake may expire on (#2817), rather than a momentary one.
+func expirableWakeReason(reason string) bool {
+	return reason == messageRecipientUnregisteredReason || reason == messageRecipientNoSeatReason
+}
+
+// queueExpiry adds the rows of ids older than replyWakeUndeliverableExpiry to
+// this pass's expiry when reason, from a fresh probe, is expirable, and
+// returns the rest. Callers pass only a fresh probe's reason, never one reused
+// from an earlier group (#2812).
+func (p *replyWakeDrainPass) queueExpiry(recipient string, ids []int64, reason string, now time.Time) []int64 {
+	if len(ids) == 0 || !expirableWakeReason(reason) {
+		return ids
+	}
+	if _, ok := p.store.(wakeOutboxExpirer); !ok {
+		return ids
+	}
+	var keep []int64
+	for _, id := range ids {
+		if !wakeRowOlderThan(p.rows[id], now, replyWakeUndeliverableExpiry) {
+			keep = append(keep, id)
+			continue
+		}
+		if _, queued := p.expireRecipient[id]; !queued {
+			p.expire = append(p.expire, db.WakeExpiry{ID: id})
+			p.expireRecipient[id] = recipient
+		}
+	}
+	return keep
+}
+
+// deferRows records why a freshly probed recipient cannot take ids now. Rows
+// past replyWakeUndeliverableExpiry for an unregistered or seatless recipient
+// are queued for flushExpiry instead.
+func (p *replyWakeDrainPass) deferRows(ctx context.Context, recipient string, ids []int64, reason string, now time.Time) error {
+	recorder, ok := p.store.(interface {
+		DeferMessageNotifications(context.Context, []int64, string) error
+	})
+	if !ok {
+		return nil
+	}
+	keep := p.queueExpiry(recipient, ids, reason, now)
+	if len(keep) == 0 {
+		return nil
+	}
+	if err := recorder.DeferMessageNotifications(ctx, keep, reason); err != nil {
+		return err
+	}
+	for _, id := range keep {
+		p.deferredReasons[id] = reason
+	}
+	return nil
+}
+
+type wakeOutboxExpirer interface {
+	ExpireUndeliverableWakeOutbox(context.Context, []db.WakeExpiry, func(string) bool, func(string, []db.ExpiredWake) string) ([]db.ExpiredWake, error)
+}
+
+// flushExpiry ends every row this pass queued for expiry in ONE store
+// transaction, so each registered sender gets at most one notice per pass
+// (#2817).
+//
+// A probe only nominates a row. The decision is made here, from ONE registry
+// snapshot read at flush time: a row expires only if that snapshot still has
+// its recipient unregistered or without a seat, and the reason recorded is the
+// snapshot's, never an earlier probe's. Anything that changed since the probe
+// (a role registered or seated again) therefore keeps the row pending, as on
+// base. When the registry cannot be read nothing is expired or rewritten; the
+// next pass tries again.
+func (p *replyWakeDrainPass) flushExpiry(ctx context.Context) error {
+	if len(p.expire) == 0 {
+		return nil
+	}
+	expirer, ok := p.store.(wakeOutboxExpirer)
+	if !ok {
+		return nil
+	}
+	cfg, err := p.loadOrgForExpiry()
+	if err != nil {
+		slog.Warn("wake expiry: load org registry; rows stay pending", "rows", len(p.expire), "error", err)
+		return nil
+	}
+	current := make([]db.WakeExpiry, 0, len(p.expire))
+	for _, row := range p.expire {
+		reason := undeliverableInRegistry(cfg, p.expireRecipient[row.ID])
+		if reason == "" {
+			p.deferredReasons[row.ID] = ""
+			continue
+		}
+		current = append(current, db.WakeExpiry{ID: row.ID, Reason: wakeExpiryReason(reason)})
+	}
+	if len(current) == 0 {
+		return nil
+	}
+	registered := func(role string) bool {
+		_, exists := cfg.Role(role)
+		return exists
+	}
+	expired, err := expirer.ExpireUndeliverableWakeOutbox(ctx, current, registered, wakeExpiryNoticeBody)
+	if err != nil {
+		return err
+	}
+	if len(expired) > 0 {
+		p.mutated = true
+	}
+	return nil
+}
+
+// undeliverableInRegistry is the expirable reason cfg gives for recipient,
+// decided the same way messageRecipientReadiness decides it, or "" when cfg
+// has the role registered with a seat.
+func undeliverableInRegistry(cfg config.OrgConfig, recipient string) string {
+	role, exists := cfg.Role(recipient)
+	switch {
+	case !exists:
+		return messageRecipientUnregisteredReason
+	case role.Pane == "":
+		return messageRecipientNoSeatReason
+	default:
+		return ""
+	}
+}
+
+func (p *replyWakeDrainPass) loadOrgForExpiry() (config.OrgConfig, error) {
+	if p.orgLoader == nil {
+		return config.OrgConfig{}, errors.New("no org registry reader resolved this pass")
+	}
+	return p.orgLoader()
+}
+
+// wakeRowOlderThan reports a row created more than bound before now. An
+// unparseable or missing created_at is never old: expiry fails closed.
+func wakeRowOlderThan(row db.WakeOutboxObligation, now time.Time, bound time.Duration) bool {
+	createdAt, err := time.Parse(time.RFC3339Nano, row.CreatedAt)
+	return err == nil && now.UTC().Sub(createdAt) > bound
+}
+
+// wakeExpiryReason is the cause recorded on an expired row; the store adds
+// db.WakeExpiredReasonPrefix.
+func wakeExpiryReason(reason string) string {
+	return fmt.Sprintf("not delivered for %d days; %s", int(replyWakeUndeliverableExpiry/(24*time.Hour)), reason)
+}
+
+// wakeExpiryNoticeBody is the one notice a sender gets when the wakes for its
+// messages stop (#2817). It claims only what expiry checked: each wake's age
+// and its recipient's state at this pass.
+func wakeExpiryNoticeBody(_ string, wakes []db.ExpiredWake) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Gitmoot stopped waking the recipient of %d message(s) you sent: each wake was at least %d days old and its recipient still cannot take one. Each message remains available in its recipient's inbox; nothing is resent.",
+		len(wakes), int(replyWakeUndeliverableExpiry/(24*time.Hour)))
+	for _, wake := range wakes {
+		fmt.Fprintf(&b, "\n- message %d to %s: %s", wake.MessageID, wake.TargetRole, wake.Reason)
+	}
+	return b.String()
 }
 
 // replyWakeFreshInterval is how often the drain loop looks for newly queued
@@ -617,7 +805,12 @@ func drainFreshReplyWakeOutbox(ctx context.Context, store wakeOutboxStore, hold 
 			}
 		}
 	}
-	errs = append(errs, pass.confirmRecheck(ctx))
+	if err := pass.confirmRecheck(ctx, now); err != nil {
+		// As in the full pass: an unconfirmed recheck leaves nominations
+		// that a failed probe never re-examined, so nothing is expired.
+		return errors.Join(append(errs, err)...)
+	}
+	errs = append(errs, pass.flushExpiry(ctx))
 	return errors.Join(errs...)
 }
 

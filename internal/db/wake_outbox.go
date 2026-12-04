@@ -300,7 +300,10 @@ func insertWakeOutboxTx(ctx context.Context, tx *sql.Tx, sourceKind, sourceID, w
 	if strings.EqualFold(strings.TrimSpace(wakeKind), WakeOutboxKindDirective) {
 		// A DELIVERED row REVIVES to pending — the obligation still stands. An
 		// ALREADY-PENDING row is LEFT UNTOUCHED (nothing new to say), which gives
-		// nag suppression for free. A second row is never created.
+		// nag suppression for free. A second row is never created. An EXPIRED
+		// row (#2817) stays ended: its recipient was unregistered or unseated
+		// for days, and reviving it would re-expire it and notify the sender
+		// again on every nudge. The directive stays in the recipient's inbox.
 		_, err = tx.ExecContext(ctx, `
 INSERT INTO wake_outbox(source_kind, source_id, target_role, coalesce_key)
 VALUES (?, ?, ?, ?)
@@ -313,11 +316,14 @@ ON CONFLICT(source_kind, source_id, target_role) DO UPDATE SET
 	attempted_at = NULL,
 	finished_at = NULL,
 	updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-WHERE wake_outbox.state <> 'pending'`,
+WHERE wake_outbox.state <> 'pending'
+	AND NOT (wake_outbox.state = 'superseded' AND substr(wake_outbox.last_error, 1, length(?)) = ?)`,
 			sourceKind,
 			sourceID,
 			role,
-			coalesceKey)
+			coalesceKey,
+			WakeExpiredReasonPrefix,
+			WakeExpiredReasonPrefix)
 	} else {
 		_, err = tx.ExecContext(ctx, `
 INSERT INTO wake_outbox(source_kind, source_id, target_role, coalesce_key)
