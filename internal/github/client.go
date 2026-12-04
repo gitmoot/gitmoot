@@ -2092,7 +2092,11 @@ func apiBodyFieldArgs(body string) (args []string, cleanup func(), err error) {
 }
 
 func isRateLimit(result subprocess.Result) bool {
-	text := strings.ToLower(result.Stdout + "\n" + result.Stderr)
+	return isRateLimitText(result.Stdout + "\n" + result.Stderr)
+}
+
+func isRateLimitText(text string) bool {
+	text = strings.ToLower(text)
 	return strings.Contains(text, "rate limit") || strings.Contains(text, "retry-after") || strings.Contains(text, "http 429")
 }
 

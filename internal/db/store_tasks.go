@@ -1448,3 +1448,43 @@ func (s *Store) ForgetCommentThread(ctx context.Context, repoFullName string, pr
 	_, err := s.db.ExecContext(ctx, `DELETE FROM pr_comment_threads WHERE repo_full_name = ? AND pr_number = ?`, strings.TrimSpace(repoFullName), prNumber)
 	return err
 }
+
+// ListRecoveryCommentThreads returns the PRs of a repo whose whole comment thread
+// the recovery-only PR poller has read and handled while open (#2819). It is
+// apart from pr_comment_threads because that poller handles only recovery
+// commands: its read must not tell PollOnce a thread was handled.
+func (s *Store) ListRecoveryCommentThreads(ctx context.Context, repoFullName string) (map[int64]bool, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT pr_number FROM pr_recovery_comment_threads WHERE repo_full_name = ?`, strings.TrimSpace(repoFullName))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	threads := map[int64]bool{}
+	for rows.Next() {
+		var number int64
+		if err := rows.Scan(&number); err != nil {
+			return nil, err
+		}
+		threads[number] = true
+	}
+	return threads, rows.Err()
+}
+
+// SetRecoveryCommentThread records a PR's comment thread as read by the
+// recovery-only poller.
+func (s *Store) SetRecoveryCommentThread(ctx context.Context, repoFullName string, prNumber int64) error {
+	repoFullName = strings.TrimSpace(repoFullName)
+	if repoFullName == "" {
+		return errors.New("repo full name is required")
+	}
+	_, err := s.db.ExecContext(ctx, `INSERT INTO pr_recovery_comment_threads(repo_full_name, pr_number) VALUES (?, ?)
+ON CONFLICT(repo_full_name, pr_number) DO NOTHING`, repoFullName, prNumber)
+	return err
+}
+
+// ForgetRecoveryCommentThread drops a PR's recovery record, so the recovery-only
+// poller reads a reopened PR in full.
+func (s *Store) ForgetRecoveryCommentThread(ctx context.Context, repoFullName string, prNumber int64) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM pr_recovery_comment_threads WHERE repo_full_name = ? AND pr_number = ?`, strings.TrimSpace(repoFullName), prNumber)
+	return err
+}

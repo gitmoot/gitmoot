@@ -3520,4 +3520,17 @@ CREATE TABLE pr_recovery_comment_poll_state (
 	updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 	`,
+	// #2819: open PRs whose whole comment thread the recovery-only PR poller has
+	// read and handled. Kept apart from pr_comment_threads, whose short rows tell
+	// PollOnce a thread's non-recovery commands were handled. A PR without a row
+	// here (new, or reopened: closing deletes the row) gets one complete recovery
+	// read, because a recovery command made before then may sit behind the
+	// recovery cursor.
+	`
+CREATE TABLE pr_recovery_comment_threads (
+	repo_full_name TEXT NOT NULL,
+	pr_number INTEGER NOT NULL,
+	PRIMARY KEY (repo_full_name, pr_number)
+);
+	`,
 }

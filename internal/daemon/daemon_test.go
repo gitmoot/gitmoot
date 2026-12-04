@@ -2794,8 +2794,8 @@ func TestPullRequestCommentFeedReviewEdges(t *testing.T) {
 			t.Fatal(err)
 		}
 		d := Daemon{Repo: repo, Store: store, GitHub: &fakeGitHub{repoComments: []github.IssueComment{}}}
-		if _, next, save, err := d.pullRequestCommentFeed(ctx, true, cursor.Add(time.Hour)); err != nil || save || !next.Equal(cursor) {
-			t.Fatalf("next=%v save=%v err=%v, want the stored cursor and no write", next, save, err)
+		if feed, err := d.pullRequestCommentFeed(ctx, true, cursor.Add(time.Hour)); err != nil || feed.save || !feed.next.Equal(cursor) {
+			t.Fatalf("next=%v save=%v err=%v, want the stored cursor and no write", feed.next, feed.save, err)
 		}
 	})
 
@@ -2920,10 +2920,10 @@ func TestPollOnceRereadsLongCommentThreadsEveryPoll(t *testing.T) {
 }
 
 // TestPollRecoveryCommandsOnceSkipsQuietOpenPRs covers #2819 (a): with N open
-// PRs and no new feed activity, a second recovery poll reads zero threads
-// (instead of fanning out ListIssueComments to every open PR every tick). Long
-// threads recorded in pr_comment_threads are still re-read, and a full feed
-// page still falls back to reading every open PR.
+// PRs and no new feed activity, the first recovery poll reads each PR once and
+// the second reads zero threads (instead of fanning out ListIssueComments to
+// every open PR every tick). Long threads recorded in pr_comment_threads are
+// still re-read, and a full feed page still falls back to reading every open PR.
 func TestPollRecoveryCommandsOnceSkipsQuietOpenPRs(t *testing.T) {
 	ctx := context.Background()
 	store := testStore(t)
@@ -2950,6 +2950,9 @@ func TestPollRecoveryCommandsOnceSkipsQuietOpenPRs(t *testing.T) {
 
 	if err := d.PollRecoveryCommandsOnce(ctx); err != nil {
 		t.Fatalf("first PollRecoveryCommandsOnce: %v", err)
+	}
+	if client.listIssueCommentsCalls != len(pulls) {
+		t.Fatalf("first recovery poll per-PR calls = %d, want %d (each unread PR once)", client.listIssueCommentsCalls, len(pulls))
 	}
 	beforeCalls := client.listIssueCommentsCalls
 	beforeFeedCalls := client.listRepoCommentsCalls
@@ -3044,13 +3047,15 @@ func TestPollRecoveryCommandsOnceHandlesNewRecoveryCommand(t *testing.T) {
 	}
 	d := Daemon{Repo: repo, Store: store, GitHub: client, Now: func() time.Time { return now }}
 
-	// Initial quiet recovery poll seeds the recovery cursor.
+	// Initial quiet recovery poll seeds the recovery cursor and reads each open
+	// PR's thread once.
 	if err := d.PollRecoveryCommandsOnce(ctx); err != nil {
 		t.Fatalf("initial PollRecoveryCommandsOnce: %v", err)
 	}
-	if client.listIssueCommentsCalls != 0 {
-		t.Fatalf("initial quiet per-PR calls = %d, want 0", client.listIssueCommentsCalls)
+	if client.listIssueCommentsCalls != len(pulls) {
+		t.Fatalf("initial quiet per-PR calls = %d, want %d (each unread PR once)", client.listIssueCommentsCalls, len(pulls))
 	}
+	beforeCalls := client.listIssueCommentsCalls
 
 	// A recovery command arrives on PR #3.
 	now = now.Add(time.Minute)
@@ -3060,8 +3065,8 @@ func TestPollRecoveryCommandsOnceHandlesNewRecoveryCommand(t *testing.T) {
 	if err := d.PollRecoveryCommandsOnce(ctx); err != nil {
 		t.Fatalf("second PollRecoveryCommandsOnce: %v", err)
 	}
-	if client.listIssueCommentsCalls != 1 {
-		t.Fatalf("per-PR calls after recovery command = %d, want 1 (PR #3 only)", client.listIssueCommentsCalls)
+	if got := client.listIssueCommentsCalls - beforeCalls; got != 1 {
+		t.Fatalf("per-PR calls after recovery command = %d, want 1 (PR #3 only)", got)
 	}
 	job, err := store.GetJob(ctx, "job-cancel-3")
 	if err != nil {
@@ -3155,6 +3160,212 @@ func TestPollRecoveryCommandsOncePreservesPollOnceCursorForNonRecoveryCommands(t
 		if err != nil || !seen {
 			t.Fatalf("HasCommentSeen(%d) = %v, %v; want true", id, seen, err)
 		}
+	}
+}
+
+// recoveryCancelFixture stores a running job on PR #3 and returns open local
+// PRs #1-#5.
+func recoveryCancelFixture(t *testing.T, store *db.Store, repo github.Repository) []github.PullRequest {
+	t.Helper()
+	payload, err := json.Marshal(workflow.JobPayload{Repo: repo.FullName(), Branch: "task-3", PullRequest: 3, TaskID: "task-003"})
+	if err != nil {
+		t.Fatalf("marshal payload: %v", err)
+	}
+	if err := store.CreateJobWithEvent(context.Background(), db.Job{
+		ID:      "job-cancel-3",
+		Agent:   "audit",
+		Type:    "review",
+		State:   string(workflow.JobRunning),
+		Payload: string(payload),
+	}, db.JobEvent{Kind: string(workflow.JobRunning), Message: "running"}); err != nil {
+		t.Fatalf("CreateJobWithEvent: %v", err)
+	}
+	pulls := make([]github.PullRequest, 0, 5)
+	for number := int64(1); number <= 5; number++ {
+		pulls = append(pulls, github.PullRequest{
+			Number:  number,
+			Title:   fmt.Sprintf("Task %d", number),
+			State:   "open",
+			HeadRef: fmt.Sprintf("task-%d", number),
+			BaseRef: "main",
+			HeadSHA: fmt.Sprintf("sha-%d", number),
+		})
+	}
+	return pulls
+}
+
+func recoveryCancelJobState(t *testing.T, store *db.Store) string {
+	t.Helper()
+	job, err := store.GetJob(context.Background(), "job-cancel-3")
+	if err != nil {
+		t.Fatalf("GetJob: %v", err)
+	}
+	return job.State
+}
+
+// TestPollRecoveryCommandsOnceReadsReopenedPullRequest: a cancel posted while
+// its PR is closed is behind the recovery cursor once the PR reopens, so the
+// recovery poll drops a closed PR's record and reads the reopened thread once.
+func TestPollRecoveryCommandsOnceReadsReopenedPullRequest(t *testing.T) {
+	ctx := context.Background()
+	store := testStore(t)
+	repo := github.Repository{Owner: "gitmoot", Name: "gitmoot"}
+	now := time.Date(2026, 12, 4, 8, 0, 0, 0, time.UTC)
+	pulls := recoveryCancelFixture(t, store, repo)
+	client := &fakeGitHub{pulls: pulls, comments: map[int64][]github.IssueComment{}}
+	d := Daemon{Repo: repo, Store: store, GitHub: client, Now: func() time.Time { return now }}
+	if err := d.PollRecoveryCommandsOnce(ctx); err != nil {
+		t.Fatalf("initial PollRecoveryCommandsOnce: %v", err)
+	}
+
+	// PR #3 closes, the cancel is posted on it, and later chatter on issue #9
+	// moves the recovery cursor past the cancel.
+	var closedThree []github.PullRequest
+	for _, pull := range pulls {
+		if pull.Number != 3 {
+			closedThree = append(closedThree, pull)
+		}
+	}
+	client.pulls = closedThree
+	client.comments[3] = []github.IssueComment{
+		{ID: 971, Body: "/gitmoot cancel job-cancel-3", Author: "dana", UpdatedAt: "2026-12-04T08:00:30Z"},
+	}
+	client.comments[9] = []github.IssueComment{
+		{ID: 972, Body: "chatter", Author: "dana", UpdatedAt: "2026-12-04T08:01:00Z"},
+	}
+	now = time.Date(2026, 12, 4, 8, 2, 0, 0, time.UTC)
+	if err := d.PollRecoveryCommandsOnce(ctx); err != nil {
+		t.Fatalf("closed-PR PollRecoveryCommandsOnce: %v", err)
+	}
+	if cursor, ok, err := store.GetRecoveryCommentPollCursor(ctx, repo.FullName()); err != nil || !ok || !cursor.Equal(time.Date(2026, 12, 4, 8, 1, 0, 0, time.UTC)) {
+		t.Fatalf("recovery cursor = %v ok=%v err=%v, want 08:01:00 (past the cancel)", cursor, ok, err)
+	}
+	if state := recoveryCancelJobState(t, store); state != string(workflow.JobRunning) {
+		t.Fatalf("job state while PR closed = %q, want running", state)
+	}
+
+	// PR #3 reopens with no newer comment: its thread is read once, alone.
+	client.pulls = pulls
+	before := client.listIssueCommentsCalls
+	now = time.Date(2026, 12, 4, 8, 3, 0, 0, time.UTC)
+	if err := d.PollRecoveryCommandsOnce(ctx); err != nil {
+		t.Fatalf("reopened-PR PollRecoveryCommandsOnce: %v", err)
+	}
+	if got := client.listIssueCommentsCalls - before; got != 1 {
+		t.Fatalf("per-PR calls after reopen = %d, want 1 (PR #3 only)", got)
+	}
+	if state := recoveryCancelJobState(t, store); state != string(workflow.JobCancelled) {
+		t.Fatalf("job state after reopen = %q, want cancelled", state)
+	}
+	if len(client.posted) != 1 || client.posted[0].issueNumber != 3 || !strings.Contains(client.posted[0].body, "cancelled job `job-cancel-3`") {
+		t.Fatalf("posted = %+v, want cancel ack on PR #3", client.posted)
+	}
+}
+
+// TestPollRecoveryCommandsOnceFeedFailure: a feed failure that thread reads can
+// survive (a 5xx) falls back to reading every open thread and holds the cursor;
+// a rate limit or an ended context ends the pass without reading any thread.
+func TestPollRecoveryCommandsOnceFeedFailure(t *testing.T) {
+	ctx := context.Background()
+	repo := github.Repository{Owner: "gitmoot", Name: "gitmoot"}
+	cancel := []github.IssueComment{{ID: 981, Body: "/gitmoot cancel job-cancel-3", Author: "dana", UpdatedAt: "2026-12-04T08:00:30Z"}}
+	setup := func(t *testing.T) (*db.Store, *fakeGitHub, Daemon, time.Time) {
+		store := testStore(t)
+		now := time.Date(2026, 12, 4, 8, 0, 0, 0, time.UTC)
+		client := &fakeGitHub{pulls: recoveryCancelFixture(t, store, repo), comments: map[int64][]github.IssueComment{}}
+		d := Daemon{Repo: repo, Store: store, GitHub: client, Now: func() time.Time { return now }}
+		if err := d.PollRecoveryCommandsOnce(ctx); err != nil {
+			t.Fatalf("initial PollRecoveryCommandsOnce: %v", err)
+		}
+		cursor, ok, err := store.GetRecoveryCommentPollCursor(ctx, repo.FullName())
+		if err != nil || !ok {
+			t.Fatalf("seeded recovery cursor = %v ok=%v err=%v", cursor, ok, err)
+		}
+		client.comments[3] = cancel
+		return store, client, d, cursor
+	}
+
+	t.Run("gateway error reads every open thread", func(t *testing.T) {
+		store, client, d, cursor := setup(t)
+		client.repoCommentsErr = github.TransientError{Err: errors.New("gh: HTTP 502: Bad Gateway (https://api.github.com/repos/gitmoot/gitmoot/issues/comments)")}
+		before := client.listIssueCommentsCalls
+		if err := d.PollRecoveryCommandsOnce(ctx); err != nil {
+			t.Fatalf("PollRecoveryCommandsOnce = %v, want the per-PR fallback to succeed", err)
+		}
+		if got := client.listIssueCommentsCalls - before; got != len(client.pulls) {
+			t.Fatalf("per-PR calls = %d, want %d (every open PR)", got, len(client.pulls))
+		}
+		if state := recoveryCancelJobState(t, store); state != string(workflow.JobCancelled) {
+			t.Fatalf("job state = %q, want cancelled", state)
+		}
+		if after, ok, err := store.GetRecoveryCommentPollCursor(ctx, repo.FullName()); err != nil || !ok || !after.Equal(cursor) {
+			t.Fatalf("recovery cursor = %v ok=%v err=%v, want unchanged %v", after, ok, err, cursor)
+		}
+	})
+
+	for name, feedErr := range map[string]error{
+		"rate limit ends the pass":       errors.New("gh: API rate limit exceeded for user ID 38183696. (HTTP 403)"),
+		"context deadline ends the pass": fmt.Errorf("list repo comments: %w", context.DeadlineExceeded),
+	} {
+		t.Run(name, func(t *testing.T) {
+			store, client, d, _ := setup(t)
+			client.repoCommentsErr = feedErr
+			before := client.listIssueCommentsCalls
+			if err := d.PollRecoveryCommandsOnce(ctx); !errors.Is(err, feedErr) {
+				t.Fatalf("PollRecoveryCommandsOnce = %v, want %v", err, feedErr)
+			}
+			if got := client.listIssueCommentsCalls - before; got != 0 {
+				t.Fatalf("per-PR calls = %d, want 0 (no fan-out)", got)
+			}
+			if state := recoveryCancelJobState(t, store); state != string(workflow.JobRunning) {
+				t.Fatalf("job state = %q, want running", state)
+			}
+		})
+	}
+}
+
+// TestPollRecoveryCommandsOnceLongThreadStaysWithPollOnce: recovery may mark a
+// thread long in pr_comment_threads but never short, so a non-recovery command
+// in an unrecorded thread recovery promoted is still handled by PollOnce.
+func TestPollRecoveryCommandsOnceLongThreadStaysWithPollOnce(t *testing.T) {
+	ctx := context.Background()
+	store := testStore(t)
+	repo := github.Repository{Owner: "gitmoot", Name: "gitmoot"}
+	now := time.Date(2026, 12, 4, 8, 0, 0, 0, time.UTC)
+	thread := []github.IssueComment{{ID: 990, Body: "/gitmoot status", Author: "dana", UpdatedAt: "2026-12-04T07:30:00Z"}}
+	for id := int64(991); len(thread) < github.CommentPageSize; id++ {
+		thread = append(thread, github.IssueComment{ID: id, Body: "chatter", Author: "bot", UpdatedAt: "2026-12-04T07:31:00Z"})
+	}
+	client := &fakeGitHub{
+		pulls:       []github.PullRequest{{Number: 3, State: "open", HeadRef: "b-3", HeadRepoFullName: "fork/gitmoot", BaseRef: "main", HeadSHA: "h-3"}},
+		permissions: map[string]string{"dana": "write"},
+		comments:    map[int64][]github.IssueComment{3: thread},
+	}
+	d := Daemon{Repo: repo, Store: store, GitHub: client, Now: func() time.Time { return now }}
+
+	if err := d.PollRecoveryCommandsOnce(ctx); err != nil {
+		t.Fatalf("PollRecoveryCommandsOnce: %v", err)
+	}
+	if len(client.posted) != 0 {
+		t.Fatalf("recovery poll posted = %+v, want 0", client.posted)
+	}
+	threads, err := store.ListCommentThreads(ctx, repo.FullName())
+	if err != nil {
+		t.Fatalf("ListCommentThreads: %v", err)
+	}
+	if long, recorded := threads[3]; !recorded || !long {
+		t.Fatalf("PR #3 thread record = long %v recorded %v, want promoted to long", long, recorded)
+	}
+
+	now = now.Add(time.Minute)
+	if err := d.PollOnce(ctx); err != nil {
+		t.Fatalf("PollOnce: %v", err)
+	}
+	if len(client.posted) != 1 || client.posted[0].issueNumber != 3 {
+		t.Fatalf("PollOnce posted = %+v, want the status ack on PR #3", client.posted)
+	}
+	if seen, err := store.HasCommentSeen(ctx, repo.FullName(), 990); err != nil || !seen {
+		t.Fatalf("HasCommentSeen(990) = %v, %v; want true", seen, err)
 	}
 }
 

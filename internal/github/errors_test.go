@@ -25,6 +25,27 @@ func TestIsIssuesDisabled(t *testing.T) {
 	}
 }
 
+func TestIsRateLimit(t *testing.T) {
+	for _, err := range []error{
+		errors.New("gh: API rate limit exceeded for user ID 38183696. (HTTP 403): exit status 1"),
+		TransientError{Err: errors.New("gh: HTTP 429: Too Many Requests")},
+		&RateLimitError{Err: errors.New("gh: HTTP 403: Forbidden")},
+	} {
+		if !IsRateLimit(err) {
+			t.Errorf("IsRateLimit(%q) = false, want true", err)
+		}
+	}
+	for _, err := range []error{
+		nil,
+		TransientError{Err: errors.New("gh: HTTP 502: Bad Gateway")},
+		errors.New("gh: Not Found (HTTP 404)"),
+	} {
+		if IsRateLimit(err) {
+			t.Errorf("IsRateLimit(%v) = true, want false", err)
+		}
+	}
+}
+
 func TestIsTransientMessage(t *testing.T) {
 	transient := []string{
 		"dial tcp: connection refused",

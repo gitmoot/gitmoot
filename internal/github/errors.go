@@ -38,6 +38,17 @@ func AsTransient(err error) bool {
 	return errors.As(err, &t)
 }
 
+// IsRateLimit reports whether err is GitHub refusing a request for a rate limit:
+// a *RateLimitError anywhere in its chain, or a gh failure carrying the
+// signature the client's own rate-limit retry keys on.
+func IsRateLimit(err error) bool {
+	if err == nil {
+		return false
+	}
+	var limited *RateLimitError
+	return errors.As(err, &limited) || isRateLimitText(err.Error())
+}
+
 // IsIssuesDisabled reports whether err is GitHub refusing an issue request
 // because the repository has Issues turned off: gh prints "Issues has been
 // disabled in this repository. (HTTP 410)". The message and its status must
