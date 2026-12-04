@@ -4,11 +4,15 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"io"
+	"os"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/gitmoot/gitmoot/internal/config"
 	"github.com/gitmoot/gitmoot/internal/db"
+	"github.com/gitmoot/gitmoot/internal/org"
 )
 
 const undeliverableWakeBound = 7 * 24 * time.Hour
@@ -187,5 +191,65 @@ func TestUndeliverableWakeExpiresAfterItsRouteIsRemoved(t *testing.T) {
 	if len(rows) != 1 || rows[0].TargetRole != "retired" || rows[0].State != db.WakeOutboxStateSuperseded ||
 		!strings.Contains(rows[0].LastError, "wake expired: not delivered for 7 days; "+deferralNoticeUnregisteredReason) {
 		t.Fatalf("wake rows with the route removed = %+v, want the retired row superseded with the expiry reason", rows)
+	}
+}
+
+// A later fresh probe in the same pass outranks an earlier one: when the
+// recipient is seated again before the pass's closing recheck, the rows its
+// first probe queued for expiry stay pending and deliverable, and no sender
+// is told the recipient cannot take them.
+func TestUndeliverableWakeExpiryYieldsToANewerProbeInThePass(t *testing.T) {
+	ctx := context.Background()
+	store, sink, _, home := replyWakeTestHarness(t, []replyWakeTestRole{{"owner", "w1:p1"}, {"worker", ""}})
+	withOrgProvider(t, orgFixtureProvider{snapshot: org.Snapshot{
+		States:       map[string]org.RoleLiveState{"worker": {State: org.StateIdle}},
+		PaneBindings: map[string]org.PaneBinding{},
+		Sessions:     map[string]org.SessionActivity{},
+	}})
+	worker := defaultJobWorker(store, io.Discard, home)
+	installReplyWakeProductionSink(t, worker, sink.sink)
+	f := deferralNoticeFixture{t: t, store: store}
+
+	count := replyWakeMaxCoalescedItems + 1
+	messages := make([]db.Message, 0, count)
+	var newest time.Time
+	for range count {
+		message, createdAt := f.send("owner", "worker")
+		messages = append(messages, message)
+		newest = createdAt
+	}
+	// The first probe finds no seat; every later one runs after the worker
+	// was seated in the registry.
+	probes := 0
+	resolve := func(ctx context.Context) (replyWakeDelivery, error) {
+		delivery, err := worker.replyWakeDelivery(ctx)
+		if err != nil || delivery.ready == nil {
+			return delivery, err
+		}
+		ready := delivery.ready
+		delivery.ready = func(ctx context.Context, role string) (messageRecipientStatus, error) {
+			if role == "worker" {
+				if probes++; probes == 2 {
+					seated := "[org.roles.\"owner\"]\nscope=[\"*\"]\npane=\"w1:p1\"\n[org.roles.\"worker\"]\nscope=[\"*\"]\npane=\"agent:worker\"\nparent=\"owner\"\n"
+					if err := os.WriteFile(config.PathsForHome(home).ConfigFile, []byte(seated), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			return ready(ctx, role)
+		}
+		return delivery, nil
+	}
+	_, _ = drainReplyWakeOutboxWithHealth(ctx, store, newest.Add(undeliverableWakeBound+time.Hour), replyWakeCoalescingWindow, resolve)
+	if probes < 2 {
+		t.Fatalf("worker probed %d time(s), want the first probe and the closing recheck", probes)
+	}
+	for _, message := range messages {
+		if row := f.wakeRow(message); row.state != db.WakeOutboxStatePending {
+			t.Fatalf("wake row of message %d = %+v, want pending once the worker is seated", message.ID, row)
+		}
+	}
+	if notices := f.expiryNotices(); len(notices) != 0 {
+		t.Fatalf("expiry notices = %+v, want none", notices)
 	}
 }
