@@ -51,9 +51,59 @@ const (
 
 	// InteractiveMode is the interactionMode reported for interactive TUI sessions.
 	InteractiveMode = "INTERACTION_MODE_INTERACTIVE"
-
-	metadataProbeTimeout = 15 * time.Second
 )
+
+// metadataProbeTimeout bounds DefaultVerifyMetadata's subprocess call.
+// Injectable as a var for fast subprocess timeout unit tests.
+var metadataProbeTimeout = 15 * time.Second
+
+func parseProcCmdline(raw []byte) []string {
+	raw = bytes.TrimRight(raw, "\x00")
+	if len(raw) == 0 {
+		return nil
+	}
+	parts := bytes.Split(raw, []byte{0})
+	argv := make([]string, len(parts))
+	for i, part := range parts {
+		argv[i] = string(part)
+	}
+	return argv
+}
+
+// agyArgvHasPrintFlag reports whether an agy process argv contains a
+// non-interactive print-mode flag (-p, --print, --prompt, or =value forms).
+// Interactive flags (-i, --prompt-interactive) return false.
+func agyArgvHasPrintFlag(argv []string) bool {
+	if len(argv) <= 1 {
+		return false
+	}
+	for _, arg := range argv[1:] {
+		if arg == "--" {
+			break
+		}
+		if arg == "-p" || strings.HasPrefix(arg, "-p=") ||
+			arg == "--print" || strings.HasPrefix(arg, "--print=") ||
+			arg == "--prompt" || strings.HasPrefix(arg, "--prompt=") {
+			return true
+		}
+	}
+	return false
+}
+
+// isTerminalFD reports whether a /proc/<pid>/fd/0 symlink target and stat mode
+// represent a terminal character device (excluding non-tty char devices like /dev/null).
+func isTerminalFD(target string, mode fs.FileMode) bool {
+	if mode&fs.ModeCharDevice == 0 {
+		return false
+	}
+	if strings.HasSuffix(target, " (deleted)") {
+		return false
+	}
+	return strings.HasPrefix(target, "/dev/pts/") ||
+		target == "/dev/tty" ||
+		strings.HasPrefix(target, "/dev/tty") ||
+		target == "/dev/console"
+}
 
 // Registration records one live interactive top-level `agy` process in AgyRuntimeDir.
 type Registration struct {
@@ -470,7 +520,7 @@ func LookupRegistration(dir string, pid int, startTimeTicks uint64) (Registratio
 	return reg, RegistrationValid, nil
 }
 
-// HookConversationOptions configures RecordHookConversation.
+// HookConversationOptions configures HandleHookConversation and RecordHookConversation.
 type HookConversationOptions struct {
 	RegistryDir    string
 	PID            int
@@ -478,26 +528,29 @@ type HookConversationOptions struct {
 	ConversationID string
 	Event          string
 	AgyBin         string
-	// Registration optionally supplies an already-classified Registration from
-	// LookupRegistration to avoid reading <pid>.json twice before verification.
-	// RecordHookConversation still re-reads and re-verifies <pid>.json under lock
-	// before committing the pin.
-	Registration   *Registration
 	VerifyPort     PortOwnerVerifier
 	VerifyMetadata MetadataVerifier
 	Now            func() time.Time
 }
 
-// RecordHookConversation updates <registry>/<pid>.conv.json when pid already
-// has a trusted registration matching startTime AND conversationID is verified
-// as an interactive top-level conversation (nestingDepth == 0) on pid's owned
-// language server. The event timestamp is captured before metadata verification
-// and serialized under a per-PID lock so an older hook finishing late never
-// overwrites a newer conversation pin or registration.
-func RecordHookConversation(ctx context.Context, opts HookConversationOptions) (bool, error) {
-	conversationID := strings.TrimSpace(opts.ConversationID)
-	if opts.RegistryDir == "" || opts.PID <= 0 || opts.StartTimeTicks == 0 || conversationID == "" {
-		return false, nil
+// HookConversationResult reports the registration classification and whether
+// HandleHookConversation wrote a conversation pin.
+type HookConversationResult struct {
+	Status RegistrationStatus
+	Pinned bool
+}
+
+// HandleHookConversation looks up the registration for (opts.PID,
+// opts.StartTimeTicks) in opts.RegistryDir and returns its classification.
+// When the registration is valid and opts.ConversationID is non-empty and
+// verified as an interactive top-level conversation (nestingDepth == 0) on
+// opts.PID's owned language server, it updates <registry>/<pid>.conv.json.
+// The event timestamp is captured before metadata verification and serialized
+// under a per-PID lock so an older hook finishing late never overwrites a newer
+// conversation pin or registration.
+func HandleHookConversation(ctx context.Context, opts HookConversationOptions) (HookConversationResult, error) {
+	if strings.TrimSpace(opts.RegistryDir) == "" || opts.PID <= 0 || opts.StartTimeTicks == 0 {
+		return HookConversationResult{Status: RegistrationMissing}, nil
 	}
 	nowFn := opts.Now
 	if nowFn == nil {
@@ -505,21 +558,20 @@ func RecordHookConversation(ctx context.Context, opts HookConversationOptions) (
 	}
 	observedAt := nowFn().UTC()
 
-	regPath := RegistrationPath(opts.RegistryDir, opts.PID)
-	var reg Registration
-	if opts.Registration != nil {
-		reg = *opts.Registration
-	} else {
-		var status RegistrationStatus
-		var err error
-		reg, status, err = LookupRegistration(opts.RegistryDir, opts.PID, opts.StartTimeTicks)
-		if err != nil {
-			return false, err
-		}
-		if status != RegistrationValid {
-			return false, nil
-		}
+	reg, status, err := LookupRegistration(opts.RegistryDir, opts.PID, opts.StartTimeTicks)
+	if err != nil {
+		return HookConversationResult{Status: RegistrationMissing}, err
 	}
+	if status != RegistrationValid {
+		return HookConversationResult{Status: status}, nil
+	}
+
+	conversationID := strings.TrimSpace(opts.ConversationID)
+	if conversationID == "" {
+		return HookConversationResult{Status: RegistrationValid}, nil
+	}
+
+	regPath := RegistrationPath(opts.RegistryDir, opts.PID)
 
 	verifyPort := opts.VerifyPort
 	if verifyPort == nil {
@@ -527,7 +579,7 @@ func RecordHookConversation(ctx context.Context, opts HookConversationOptions) (
 	}
 	concreteAddr, err := verifyPort(opts.PID, reg.LSAddress)
 	if err != nil {
-		return false, err
+		return HookConversationResult{Status: RegistrationValid}, err
 	}
 
 	verifyMeta := opts.VerifyMetadata
@@ -542,16 +594,16 @@ func RecordHookConversation(ctx context.Context, opts HookConversationOptions) (
 	}
 	mode, depth, err := verifyMeta(ctx, concreteAddr, reg.CSRFToken, conversationID)
 	if err != nil {
-		return false, err
+		return HookConversationResult{Status: RegistrationValid}, err
 	}
 	if mode != InteractiveMode || depth != 0 {
 		// Subagents (nestingDepth > 0) and non-interactive runs fire hooks under
 		// the parent agy PID; never let them retarget the pane's active conversation.
-		return false, nil
+		return HookConversationResult{Status: RegistrationValid}, nil
 	}
 
 	if err := EnsureRegistryDir(opts.RegistryDir); err != nil {
-		return false, err
+		return HookConversationResult{Status: RegistrationValid}, err
 	}
 	wrote := false
 	err = withLockFile(registryLockPath(opts.RegistryDir), func() error {
@@ -603,9 +655,18 @@ func RecordHookConversation(ctx context.Context, opts HookConversationOptions) (
 		return nil
 	})
 	if err != nil {
-		return false, err
+		return HookConversationResult{Status: RegistrationValid}, err
 	}
-	return wrote, nil
+	return HookConversationResult{Status: RegistrationValid, Pinned: wrote}, nil
+}
+
+// RecordHookConversation updates <registry>/<pid>.conv.json when pid already
+// has a trusted registration matching startTime AND conversationID is verified
+// as an interactive top-level conversation (nestingDepth == 0) on pid's owned
+// language server.
+func RecordHookConversation(ctx context.Context, opts HookConversationOptions) (bool, error) {
+	res, err := HandleHookConversation(ctx, opts)
+	return res.Pinned, err
 }
 
 // DefaultVerifyMetadata runs `<agyBin> agentapi get-conversation-metadata <id>`

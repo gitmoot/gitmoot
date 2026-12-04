@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -212,12 +214,14 @@ func TestPluginAgyHookNudgesUnregisteredAncestor(t *testing.T) {
 
 	origExec := pluginExecutable
 	origFind := agyFindAncestor
+	origInteractive := agyIsInteractive
 	origPort := agyVerifyPort
 	origMeta := agyVerifyMeta
 	origInput := agyHookInput
 	t.Cleanup(func() {
 		pluginExecutable = origExec
 		agyFindAncestor = origFind
+		agyIsInteractive = origInteractive
 		agyVerifyPort = origPort
 		agyVerifyMeta = origMeta
 		agyHookInput = origInput
@@ -225,6 +229,7 @@ func TestPluginAgyHookNudgesUnregisteredAncestor(t *testing.T) {
 
 	pluginExecutable = func() (string, error) { return customBin, nil }
 	agyFindAncestor = func() (int, uint64, error) { return 6262, 888999, nil }
+	agyIsInteractive = func(pid int) (bool, error) { return pid == 6262, nil }
 	agyVerifyPort = func(int, string) (string, error) {
 		t.Fatal("VerifyPort must not be called when process is unregistered")
 		return "", nil
@@ -297,6 +302,29 @@ func TestPluginAgyHookNudgesUnregisteredAncestor(t *testing.T) {
 			}
 		})
 	}
+
+	// Non-interactive ancestor or interactive-check error must suppress the nudge.
+	for _, tc := range []struct {
+		name string
+		fn   func(int) (bool, error)
+	}{
+		{name: "non_interactive", fn: func(int) (bool, error) { return false, nil }},
+		{name: "interactive_check_error", fn: func(int) (bool, error) { return false, errors.New("procfs denied") }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			agyIsInteractive = tc.fn
+			agyHookInput = strings.NewReader(`{"conversationId":"conv-fresh","hookEventName":"PreInvocation","invocationNum":0}`)
+			stdout.Reset()
+			stderr.Reset()
+			if code := Run([]string{"plugin", "agy-hook", "--registry-dir", registryDir}, &stdout, &stderr); code != 0 {
+				t.Fatalf("agy-hook %s exit %d: %s", tc.name, code, stderr.String())
+			}
+			if strings.TrimSpace(stdout.String()) != "{}" {
+				t.Fatalf("agy-hook %s stdout = %q, want {}", tc.name, stdout.String())
+			}
+		})
+	}
+	agyIsInteractive = func(pid int) (bool, error) { return pid == 6262, nil }
 
 	// A stale registration for the same PID with a different startTimeTicks is not valid and must still nudge.
 	if err := agyaddon.EnsureRegistryDir(registryDir); err != nil {
@@ -445,11 +473,6 @@ func TestPluginAgyRegisterAndHookUseExpandedTimeoutBudget(t *testing.T) {
 		} else {
 			hookRemaining = rem
 		}
-		select {
-		case <-time.After(15 * time.Millisecond):
-		case <-ctx.Done():
-			return "", 0, ctx.Err()
-		}
 		return agyaddon.InteractiveMode, 0, nil
 	}
 
@@ -480,5 +503,163 @@ func TestPluginAgyRegisterAndHookUseExpandedTimeoutBudget(t *testing.T) {
 	pin, _, err := agyaddon.ReadConvPin(agyaddon.ConvPinPath(registryDir, 8484))
 	if err != nil || pin.ConversationID != "conv-slow-2" {
 		t.Fatalf("expected conv pin conv-slow-2, got pin=%+v err=%v", pin, err)
+	}
+}
+
+func TestPluginAgyHookDoesNotNudgeHeadlessAncestor(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("procfs interactive-seat check is Linux-only")
+	}
+	home := t.TempDir()
+	registryDir := filepath.Join(home, ".gitmoot", "run", "agy")
+
+	// Start a real headless child process with non-tty stdin (/dev/null).
+	cmd := exec.Command("sleep", "30")
+	cmd.Stdin = nil // /dev/null
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start headless child: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	})
+	startTime, err := agyaddon.ProcessStartTime(cmd.Process.Pid)
+	if err != nil || startTime == 0 {
+		t.Fatalf("ProcessStartTime(%d) = (%d, %v)", cmd.Process.Pid, startTime, err)
+	}
+
+	origFind := agyFindAncestor
+	origInput := agyHookInput
+	t.Cleanup(func() {
+		agyFindAncestor = origFind
+		agyHookInput = origInput
+	})
+
+	agyFindAncestor = func() (int, uint64, error) { return cmd.Process.Pid, startTime, nil }
+	agyHookInput = strings.NewReader(`{"conversationId":"conv-headless","hookEventName":"PreInvocation","invocationNum":0}`)
+
+	var stdout, stderr bytes.Buffer
+	if code := Run([]string{"plugin", "agy-hook", "--registry-dir", registryDir}, &stdout, &stderr); code != 0 {
+		t.Fatalf("agy-hook headless exit %d: %s", code, stderr.String())
+	}
+	if strings.TrimSpace(stdout.String()) != "{}" {
+		t.Fatalf("agy-hook headless stdout = %q, want {}", stdout.String())
+	}
+}
+
+func TestPluginAgyHookRequiresExplicitZeroInvocationAndConvID(t *testing.T) {
+	home := t.TempDir()
+	registryDir := filepath.Join(home, ".gitmoot", "run", "agy")
+
+	origFind := agyFindAncestor
+	origInteractive := agyIsInteractive
+	origInput := agyHookInput
+	t.Cleanup(func() {
+		agyFindAncestor = origFind
+		agyIsInteractive = origInteractive
+		agyHookInput = origInput
+	})
+
+	agyFindAncestor = func() (int, uint64, error) { return 6363, 777888, nil }
+	agyIsInteractive = func(int) (bool, error) { return true, nil }
+	t.Setenv(agyaddon.EnvConversationID, "")
+
+	for _, tc := range []struct {
+		name  string
+		input string
+	}{
+		{
+			name:  "missing_invocationNum",
+			input: `{"conversationId":"conv-fresh","hookEventName":"PreInvocation"}`,
+		},
+		{
+			name:  "null_invocationNum",
+			input: `{"conversationId":"conv-fresh","hookEventName":"PreInvocation","invocationNum":null}`,
+		},
+		{
+			name:  "empty_effective_convID",
+			input: `{"hookEventName":"PreInvocation","invocationNum":0}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			agyHookInput = strings.NewReader(tc.input)
+			var stdout, stderr bytes.Buffer
+			if code := Run([]string{"plugin", "agy-hook", "--registry-dir", registryDir}, &stdout, &stderr); code != 0 {
+				t.Fatalf("agy-hook %s exit %d: %s", tc.name, code, stderr.String())
+			}
+			if strings.TrimSpace(stdout.String()) != "{}" {
+				t.Fatalf("agy-hook %s stdout = %q, want {}", tc.name, stdout.String())
+			}
+		})
+	}
+
+	// Positive control: explicit invocationNum 0 + non-empty env conversation ID nudges.
+	t.Setenv(agyaddon.EnvConversationID, "conv-from-env")
+	agyHookInput = strings.NewReader(`{"hookEventName":"PreInvocation","invocationNum":0}`)
+	var stdout, stderr bytes.Buffer
+	if code := Run([]string{"plugin", "agy-hook", "--registry-dir", registryDir}, &stdout, &stderr); code != 0 {
+		t.Fatalf("agy-hook env convID exit %d: %s", code, stderr.String())
+	}
+	if strings.TrimSpace(stdout.String()) == "{}" {
+		t.Fatalf("expected nudge when invocationNum is explicitly 0 and env convID is set, got %q", stdout.String())
+	}
+}
+
+func TestPluginAgyHookAllowsLargePromptPayload(t *testing.T) {
+	home := t.TempDir()
+	registryDir := filepath.Join(home, ".gitmoot", "run", "agy")
+
+	origFind := agyFindAncestor
+	origInteractive := agyIsInteractive
+	origInput := agyHookInput
+	t.Cleanup(func() {
+		agyFindAncestor = origFind
+		agyIsInteractive = origInteractive
+		agyHookInput = origInput
+	})
+
+	agyFindAncestor = func() (int, uint64, error) { return 6464, 999111, nil }
+	agyIsInteractive = func(int) (bool, error) { return true, nil }
+
+	// 128 KiB prompt exceeds agyaddon.MaxFileBytes (64 KiB) but is well under the 8 MiB hook stdin bound.
+	largePrompt := strings.Repeat("a", 128<<10)
+	payloadBytes, err := json.Marshal(map[string]any{
+		"conversationId": "conv-large",
+		"hookEventName":  "PreInvocation",
+		"invocationNum":  0,
+		"prompt":         largePrompt,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	agyHookInput = bytes.NewReader(payloadBytes)
+
+	var stdout, stderr bytes.Buffer
+	if code := Run([]string{"plugin", "agy-hook", "--registry-dir", registryDir}, &stdout, &stderr); code != 0 {
+		t.Fatalf("agy-hook large prompt exit %d: %s", code, stderr.String())
+	}
+	var got struct {
+		InjectSteps []struct {
+			SystemMessage *struct {
+				SystemMessage string `json:"systemMessage"`
+			} `json:"systemMessage"`
+		} `json:"injectSteps"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &got); err != nil {
+		t.Fatalf("agy-hook large prompt invalid JSON %q: %v", stdout.String(), err)
+	}
+	if len(got.InjectSteps) != 1 || got.InjectSteps[0].SystemMessage == nil {
+		t.Fatalf("agy-hook large prompt stdout = %q, want 1 injectSteps.systemMessage", stdout.String())
+	}
+
+	// Input exceeding agyHookMaxInputBytes still fails safe with `{}` and exit 0.
+	agyHookInput = strings.NewReader(strings.Repeat("x", agyHookMaxInputBytes+1))
+	stdout.Reset()
+	stderr.Reset()
+	if code := Run([]string{"plugin", "agy-hook", "--registry-dir", registryDir}, &stdout, &stderr); code != 0 {
+		t.Fatalf("agy-hook oversized input exit %d: %s", code, stderr.String())
+	}
+	if strings.TrimSpace(stdout.String()) != "{}" {
+		t.Fatalf("agy-hook oversized input stdout = %q, want {}", stdout.String())
 	}
 }

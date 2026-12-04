@@ -63,6 +63,36 @@ func FindAncestorAgyPID(startPID int) (int, uint64, error) {
 	return 0, 0, fmt.Errorf("no ancestor agy process found from pid %d", startPID)
 }
 
+// IsInteractiveAgyProcess reports whether pid appears to be an interactive
+// `agy` seat eligible to register with Gitmoot. It checks locally via procfs
+// (no agentapi probe) that:
+//  1. /proc/<pid>/cmdline contains no print-mode flag (-p, --print, --prompt,
+//     or their =value forms; -i / --prompt-interactive remain interactive).
+//  2. /proc/<pid>/fd/0 resolves to a terminal character device (e.g. /dev/pts/*).
+func IsInteractiveAgyProcess(pid int) (bool, error) {
+	if pid <= 0 {
+		return false, fmt.Errorf("invalid pid %d", pid)
+	}
+	rawCmdline, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
+	if err != nil {
+		return false, err
+	}
+	argv := parseProcCmdline(rawCmdline)
+	if len(argv) == 0 || agyArgvHasPrintFlag(argv) {
+		return false, nil
+	}
+	fd0Path := fmt.Sprintf("/proc/%d/fd/0", pid)
+	target, err := os.Readlink(fd0Path)
+	if err != nil {
+		return false, err
+	}
+	info, err := os.Stat(fd0Path)
+	if err != nil {
+		return false, err
+	}
+	return isTerminalFD(target, info.Mode()), nil
+}
+
 // readProcStat parses comm, ppid (field 4) and starttime (field 22) from
 // /proc/<pid>/stat. Splitting on the last ')' handles process names containing
 // spaces or parentheses safely.

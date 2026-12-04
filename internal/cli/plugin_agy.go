@@ -27,12 +27,17 @@ const (
 	// agyaddon's 15s metadata probe timeout because bare `agy` CLI startup
 	// can take 1.5–3s+ before the metadata RPC runs.
 	agyRegistrationTimeout = 20 * time.Second
+	// agyHookMaxInputBytes bounds hook stdin reads independently of
+	// agyaddon.MaxFileBytes (64 KiB for registry files) so long prompts in
+	// PreInvocation payloads are not rejected.
+	agyHookMaxInputBytes = 8 << 20
 )
 
 // Injectable seams for unit tests.
 var (
 	agyHookInput      io.Reader = os.Stdin
 	agyFindAncestor             = func() (int, uint64, error) { return agyaddon.FindAncestorAgyPID(os.Getppid()) }
+	agyIsInteractive            = agyaddon.IsInteractiveAgyProcess
 	agyVerifyPort               = agyaddon.VerifyPIDOwnsLoopbackPort
 	agyVerifyMeta     agyaddon.MetadataVerifier
 	agyPlatformCheck  = agyaddon.PlatformSupported
@@ -333,12 +338,11 @@ func formatAgyBootstrapNudge(gitmootBin, registryDir string) string {
 	)
 }
 
-// isTopLevelAgyHookPayload reports whether a hook stdin payload represents a
-// top-level conversation rather than a subagent. Antigravity's HookArgsCommon
-// proto (google3/third_party/jetski/hooks_pb/hooks_go_proto) carries
-// parentConversationId and rootConversationId alongside conversationId: a
-// non-empty parentConversationId or a rootConversationId that differs from
-// conversationId identifies a child/subagent conversation.
+// isTopLevelAgyHookPayload is a best-effort filter for subagent hook payloads
+// based on optional parentConversationId and rootConversationId fields.
+// Because hook payloads are not guaranteed to populate those fields, the
+// primary guard against nudging subagents or headless runs is agyIsInteractive
+// (subagent children never own an interactive tty agy process of their own).
 func isTopLevelAgyHookPayload(convID, parentConvID, rootConvID string) bool {
 	if strings.TrimSpace(parentConvID) != "" {
 		return false
@@ -386,11 +390,11 @@ func runPluginAgyHook(args []string, stdout, stderr io.Writer) int {
 		ParentConversationID string `json:"parentConversationId"`
 		RootConversationID   string `json:"rootConversationId"`
 		HookEventName        string `json:"hookEventName"`
-		InvocationNum        int    `json:"invocationNum"`
+		InvocationNum        *int   `json:"invocationNum"`
 	}
 	if agyHookInput != nil {
-		raw, err := io.ReadAll(io.LimitReader(agyHookInput, agyaddon.MaxFileBytes+1))
-		if err != nil || len(raw) > agyaddon.MaxFileBytes {
+		raw, err := io.ReadAll(io.LimitReader(agyHookInput, agyHookMaxInputBytes+1))
+		if err != nil || len(raw) > agyHookMaxInputBytes {
 			_, _ = io.WriteString(stdout, "{}\n")
 			return 0
 		}
@@ -409,30 +413,24 @@ func runPluginAgyHook(args []string, stdout, stderr io.Writer) int {
 	nudge := false
 	if dir != "" {
 		if pid, startTime, err := agyFindAncestor(); err == nil && pid > 0 && startTime != 0 {
-			reg, status, regErr := agyaddon.LookupRegistration(dir, pid, startTime)
-			if regErr == nil {
-				switch status {
-				case agyaddon.RegistrationValid:
-					if convID != "" {
-						ctx, cancel := context.WithTimeout(context.Background(), agyRegistrationTimeout)
-						_, _ = agyaddon.RecordHookConversation(ctx, agyaddon.HookConversationOptions{
-							RegistryDir:    dir,
-							PID:            pid,
-							StartTimeTicks: startTime,
-							ConversationID: convID,
-							Event:          payload.HookEventName,
-							Registration:   &reg,
-							VerifyPort:     agyVerifyPort,
-							VerifyMetadata: agyVerifyMeta,
-						})
-						cancel()
-					}
-				case agyaddon.RegistrationMissing:
-					if strings.TrimSpace(payload.HookEventName) == agyaddon.HookEventPreInvocation &&
-						payload.InvocationNum == 0 &&
-						isTopLevelAgyHookPayload(convID, payload.ParentConversationID, payload.RootConversationID) {
-						nudge = true
-					}
+			ctx, cancel := context.WithTimeout(context.Background(), agyRegistrationTimeout)
+			res, hookErr := agyaddon.HandleHookConversation(ctx, agyaddon.HookConversationOptions{
+				RegistryDir:    dir,
+				PID:            pid,
+				StartTimeTicks: startTime,
+				ConversationID: convID,
+				Event:          payload.HookEventName,
+				VerifyPort:     agyVerifyPort,
+				VerifyMetadata: agyVerifyMeta,
+			})
+			cancel()
+			if hookErr == nil && res.Status == agyaddon.RegistrationMissing &&
+				strings.TrimSpace(payload.HookEventName) == agyaddon.HookEventPreInvocation &&
+				payload.InvocationNum != nil && *payload.InvocationNum == 0 &&
+				convID != "" &&
+				isTopLevelAgyHookPayload(convID, payload.ParentConversationID, payload.RootConversationID) {
+				if interactive, err := agyIsInteractive(pid); err == nil && interactive {
+					nudge = true
 				}
 			}
 		}

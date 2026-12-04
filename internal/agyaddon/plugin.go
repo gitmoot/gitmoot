@@ -36,7 +36,7 @@ const (
 // Version identifies the plugin layout this binary installs. It changes when
 // the hook layout changes, not on unrelated rebuilds.
 var Version = func() string {
-	sum := sha256.Sum256([]byte("gitmoot-agy-plugin-v2:SessionStart+PreInvocation:agy-hook:timeout=30"))
+	sum := sha256.Sum256([]byte("gitmoot-agy-plugin-layout-2"))
 	return hex.EncodeToString(sum[:6])
 }()
 

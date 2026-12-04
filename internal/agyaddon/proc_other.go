@@ -26,6 +26,11 @@ func FindAncestorAgyPID(int) (int, uint64, error) {
 	return 0, 0, errUnsupportedPlatform
 }
 
+// IsInteractiveAgyProcess returns an unsupported-platform error outside Linux.
+func IsInteractiveAgyProcess(int) (bool, error) {
+	return false, errUnsupportedPlatform
+}
+
 // VerifyPIDOwnsLoopbackPort fails closed outside Linux after checking loopback syntax.
 func VerifyPIDOwnsLoopbackPort(_ int, lsAddress string) (string, error) {
 	if _, _, err := ValidateLoopbackAddress(lsAddress); err != nil {
