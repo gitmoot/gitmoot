@@ -182,10 +182,10 @@ func TestDaemonLivenessSweepPromptlyCancelsOnlyDeadTrackedJob(t *testing.T) {
 	}
 
 	tracker := newInflightJobTracker(context.Background())
-	if !tracker.beginWithin(0, "dead-recent", "owner/repo", "dead-checkout", "dead-runtime") {
+	if !tracker.beginWithin(0, "dead-recent", "", "owner/repo", "dead-checkout", "dead-runtime") {
 		t.Fatal("dead job admission refused")
 	}
-	if !tracker.beginWithin(0, "healthy-sibling", "owner/other", "healthy-checkout", "healthy-runtime") {
+	if !tracker.beginWithin(0, "healthy-sibling", "", "owner/other", "healthy-checkout", "healthy-runtime") {
 		t.Fatal("healthy sibling admission refused")
 	}
 	deadCtx := tracker.trackedJobContext("dead-recent", context.Background())
