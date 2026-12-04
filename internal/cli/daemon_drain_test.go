@@ -75,7 +75,7 @@ func TestDrainWaitsForInFlightWorkBeforeCancelling(t *testing.T) {
 	supervisor, cancelSupervisor := context.WithCancel(context.Background())
 	tracker := newInflightJobTracker(supervisor)
 
-	if !tracker.beginWithin(0, "job-slow", queueOrder{}, "owner/repo", "checkout", "runtime") {
+	if !tracker.beginWithin(0, 0, "job-slow", queueOrder{}, "owner/repo", "checkout", "runtime") {
 		t.Fatal("beginWithin refused a first job")
 	}
 	jobCtx := tracker.jobContext(context.Background())
@@ -129,7 +129,7 @@ func TestDrainWaitsForInFlightWorkBeforeCancelling(t *testing.T) {
 // asserts the context is done by the time drain returns.
 func TestDrainAbandonsPastItsBudgetAndSaysSo(t *testing.T) {
 	tracker := newInflightJobTracker(context.Background())
-	if !tracker.beginWithin(0, "job-deaf", queueOrder{}, "owner/repo", "checkout", "runtime") {
+	if !tracker.beginWithin(0, 0, "job-deaf", queueOrder{}, "owner/repo", "checkout", "runtime") {
 		t.Fatal("beginWithin refused a first job")
 	}
 	release := make(chan struct{})
@@ -180,7 +180,7 @@ func TestDrainAbandonsPastItsBudgetAndSaysSo(t *testing.T) {
 func TestDrainRefusesNewWorkOnceStarted(t *testing.T) {
 	tracker := newInflightJobTracker(context.Background())
 	tracker.drain(&bytes.Buffer{}, time.Millisecond)
-	if tracker.beginWithin(0, "job-late", queueOrder{}, "owner/repo", "checkout", "runtime") {
+	if tracker.beginWithin(0, 0, "job-late", queueOrder{}, "owner/repo", "checkout", "runtime") {
 		t.Fatal("a job was admitted after drain started; the drain's wait would never cover it")
 	}
 }

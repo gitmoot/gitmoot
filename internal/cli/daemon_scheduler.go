@@ -3413,7 +3413,7 @@ func runQueuedJobsForRepoPoolTracked(ctx context.Context, worker jobWorker, limi
 					// beginWithin re-checks the host-global cap atomically with
 					// registration: a concurrent pass for another repo may have consumed
 					// the headroom this pass's slot computation saw.
-					admitted, onRemote := tracker.beginWithinLane(hostCap, queuedJobUsesRemoteLane(job), job.ID, jobQueueOrder(job), repoFilter, checkoutKey, runtimeKey)
+					admitted, onRemote := tracker.beginWithinLane(hostCap, limit, queuedJobUsesRemoteLane(job), job.ID, jobQueueOrder(job), repoFilter, checkoutKey, runtimeKey)
 					if !admitted {
 						worker.Admission.Release(job.ID)
 						continue
@@ -3546,7 +3546,7 @@ func runQueuedJobsForRepoPoolTracked(ctx context.Context, worker jobWorker, limi
 					delete(isolationRetryNext, job.ID)
 					delete(isolationRetryDelay, job.ID)
 					delete(isolationSkipLogged, job.ID)
-					if !tracker.beginWithin(hostCap, iso.job.ID, jobQueueOrder(iso.job), repoFilter, iso.checkoutKey, iso.runtimeKey) {
+					if !tracker.beginWithin(hostCap, limit, iso.job.ID, jobQueueOrder(iso.job), repoFilter, iso.checkoutKey, iso.runtimeKey) {
 						worker.Admission.Release(iso.job.ID)
 						// Undo the allocation completely: the payload now points at the
 						// isolation worktree being removed, and the job stays queued — a

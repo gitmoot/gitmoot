@@ -52,7 +52,7 @@ func TestRemoteLaneAdmitsE2BJobsWhileHostIsFull(t *testing.T) {
 	defer tracker.drain(io.Discard, 5*time.Second)
 	tracker.setRemoteCap(2)
 	// The host is full: one local job already in flight on another checkout.
-	if !tracker.beginWithin(hostCap, "busy-local", queueOrder{}, "owner/other", "repo:owner/other", "") {
+	if !tracker.beginWithin(hostCap, 0, "busy-local", queueOrder{}, "owner/other", "repo:owner/other", "") {
 		t.Fatal("could not seed the in-flight local job")
 	}
 	defer tracker.end("busy-local")
@@ -72,16 +72,16 @@ func TestRemoteLaneAdmitsE2BJobsWhileHostIsFull(t *testing.T) {
 		t.Fatalf("selected %v with the host full, want the first two E2B jobs %v (sandboxd stays on the host lane)", ids, want)
 	}
 	for _, job := range queued {
-		admitted, onRemote := tracker.beginWithinLane(hostCap, queuedJobUsesRemoteLane(job), job.ID, queueOrder{}, "owner/repo", "", "")
+		admitted, onRemote := tracker.beginWithinLane(hostCap, 0, queuedJobUsesRemoteLane(job), job.ID, queueOrder{}, "owner/repo", "", "")
 		if !admitted || !onRemote {
 			t.Fatalf("remote lane refused %s below its cap (admitted=%v onRemote=%v)", job.ID, admitted, onRemote)
 		}
 		defer tracker.end(job.ID)
 	}
-	if admitted, _ := tracker.beginWithinLane(hostCap, true, "remote-3", queueOrder{}, "owner/repo", "", ""); admitted {
+	if admitted, _ := tracker.beginWithinLane(hostCap, 0, true, "remote-3", queueOrder{}, "owner/repo", "", ""); admitted {
 		t.Fatal("remote lane admitted a job past cost_max_concurrent")
 	}
-	if admitted, _ := tracker.beginWithinLane(hostCap, false, "local-1", queueOrder{}, "owner/repo", "", ""); admitted {
+	if admitted, _ := tracker.beginWithinLane(hostCap, 0, false, "local-1", queueOrder{}, "owner/repo", "", ""); admitted {
 		t.Fatal("a local job was admitted past --workers because remote jobs were in flight")
 	}
 	if got := tracker.total(); got != 1 {
@@ -110,11 +110,11 @@ func TestRemoteLaneAdmitsE2BJobsWhileHostIsFull(t *testing.T) {
 
 	// With the lane off (no cost_max_concurrent), E2B jobs share --workers as before.
 	tracker.setRemoteCap(0)
-	if !tracker.beginWithin(hostCap, "busy-local-2", queueOrder{}, "owner/other", "repo:owner/other", "") {
+	if !tracker.beginWithin(hostCap, 0, "busy-local-2", queueOrder{}, "owner/other", "repo:owner/other", "") {
 		t.Fatal("could not refill the host")
 	}
 	defer tracker.end("busy-local-2")
-	if admitted, _ := tracker.beginWithinLane(hostCap, true, "remote-3", queueOrder{}, "owner/repo", "", ""); admitted {
+	if admitted, _ := tracker.beginWithinLane(hostCap, 0, true, "remote-3", queueOrder{}, "owner/repo", "", ""); admitted {
 		t.Fatal("with the remote lane off an E2B job bypassed the full host cap")
 	}
 }

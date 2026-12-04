@@ -7,6 +7,7 @@ import (
 	"io"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -760,7 +761,7 @@ func TestFailedWaiterReadKeepsPoolSelectingFairness2827(t *testing.T) {
 	// no slot and it reads the queue only for its waiter.
 	h.worker.ConfigHome = t.TempDir()
 	// Another repo's job holds the second host slot.
-	if !h.tracker.beginWithin(0, "busy", queueOrder{}, "owner/other", "", "") {
+	if !h.tracker.beginWithin(0, 0, "busy", queueOrder{}, "owner/other", "", "") {
 		t.Fatal("setup: could not register the busy job")
 	}
 	t.Cleanup(func() { h.tracker.end("busy") })
@@ -795,5 +796,113 @@ func TestFailedWaiterReadKeepsPoolSelectingFairness2827(t *testing.T) {
 	}
 	if !h.tracker.inflightJob("fair-a-1") {
 		t.Fatal("fair-a-1 ended; the scenario needs the pass to still hold it")
+	}
+}
+
+// TestPoolAdmissionFollowsMidAllocationDecreaseFairness2827: a live pool pass
+// samples its limits before it allocates an isolation worktree, and a sweep
+// may lower them while the allocation runs. Registration must honour the
+// lower limit: with workers raised 1→2 the pass samples 2 and isolates
+// fair-a-2 beside fair-a-1; a sweep publishes workers=1 during the
+// allocation, so fair-a-2 must not start.
+func TestPoolAdmissionFollowsMidAllocationDecreaseFairness2827(t *testing.T) {
+	h := newFairnessHarness(t, true, 1, "owner/repo-a")
+	h.worker.ConfigHome = t.TempDir() // enables isolation
+	// A real checkout, so the allocation succeeds and admission decides.
+	checkout := createDaemonWorkerGitCheckout(t, "main")
+	seedDaemonWorkerRepo(t, h.store, "owner/repo-a", checkout)
+	h.worker.CheckoutValidator = func(_ context.Context, _ db.Job, payload workflow.JobPayload, _ runtime.Agent) (string, error) {
+		if isolated := strings.TrimSpace(payload.WorktreePath); payload.ReadOnlySeat && isolated != "" {
+			return isolated, nil
+		}
+		return checkout, nil
+	}
+	var published atomic.Bool
+	restore := poolIsolationAttemptObserver
+	poolIsolationAttemptObserver = func(jobID string) {
+		if jobID == "fair-a-2" && published.CompareAndSwap(false, true) {
+			h.tracker.setDispatchLimits(1, nil)
+		}
+	}
+	t.Cleanup(func() { poolIsolationAttemptObserver = restore })
+
+	h.enqueue("fair-a-1", "owner/repo-a", 0, false)
+	h.sweep()
+	h.waitDelivered("fair-a-1")
+	// fair-a-2 shares repo-a's checkout with fair-a-1: only isolation runs it.
+	h.enqueue("fair-a-2", "owner/repo-a", time.Second, false)
+	h.workers = 2
+	h.sweep()
+	if !waitForCondition(t, 3*time.Second, published.Load) {
+		t.Fatal("no isolation attempt for fair-a-2 under workers=2; the scenario never reached the allocation")
+	}
+	if waitForCondition(t, 500*time.Millisecond, func() bool { return h.delivered("fair-a-2") }) {
+		t.Fatalf("fair-a-2 started past workers=1, published while its worktree was allocated; delivered=%v", deliveredSnapshot(h.adapter))
+	}
+	if n := h.tracker.total(); n != 1 {
+		t.Fatalf("%d local jobs in flight under workers=1", n)
+	}
+}
+
+// TestWaiterHoldSurvivesRenominationFairness2827: a job's hold is bounded
+// from the first time a slot was kept for it, whichever jobs its repo names
+// in between. repo-b names fair-b-1, which keeps the freed slot; 5s later
+// repo-b names fair-b-2 and then fair-b-1 again. fair-b-1's hold must still
+// end hostSlotWaiterMaxHold after it began, not after the renomination.
+func TestWaiterHoldSurvivesRenominationFairness2827(t *testing.T) {
+	tracker := newInflightJobTracker(context.Background())
+	tracker.setDispatchLimits(1, nil)
+	t.Cleanup(func() { tracker.drain(io.Discard, time.Second) })
+	b1 := hostSlotWaiter{jobID: "fair-b-1", order: queueOrder{createdAt: "2026-01-01 00:00:01", seq: 1}}
+	b2 := hostSlotWaiter{jobID: "fair-b-2", order: queueOrder{createdAt: "2026-01-01 00:00:02", seq: 2}}
+	a1 := queueOrder{createdAt: "2026-01-01 00:00:03", seq: 3}
+	nominate := func(waiter hostSlotWaiter) {
+		t.Helper()
+		// The host must be full for a repo to name a waiter.
+		if !tracker.beginWithin(1, 0, "busy", queueOrder{}, "owner/repo-c", "", "") {
+			t.Fatal("setup: could not fill the host")
+		}
+		tracker.noteHostWaiter("owner/repo-b", 1, &waiter)
+		tracker.end("busy")
+		if got := tracker.hostWaiters["owner/repo-b"].jobID; got != waiter.jobID {
+			t.Fatalf("setup: repo-b waiter = %q, want %q", got, waiter.jobID)
+		}
+	}
+	probe := func() bool {
+		if !tracker.beginWithin(1, 0, "fair-a-1", a1, "owner/repo-a", "", "") {
+			return false
+		}
+		tracker.end("fair-a-1")
+		return true
+	}
+
+	nominate(b1)
+	start := time.Now()
+	if probe() {
+		t.Fatal("setup: younger fair-a-1 took the slot fair-b-1 keeps")
+	}
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() { // repo-b's live pass refreshes its waiter on every look
+		defer close(done)
+		ticker := time.NewTicker(200 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-ticker.C:
+				tracker.touchHostWaiter("owner/repo-b")
+			}
+		}
+	}()
+	t.Cleanup(func() { close(stop); <-done })
+
+	time.Sleep(hostSlotWaiterMaxHold / 2)
+	nominate(b2)
+	nominate(b1)
+	time.Sleep(time.Until(start.Add(hostSlotWaiterMaxHold + 500*time.Millisecond)))
+	if !probe() {
+		t.Fatalf("fair-b-1 still kept the slot %s after its hold began: renaming it after fair-b-2 reset its hold", time.Since(start).Round(time.Millisecond))
 	}
 }
