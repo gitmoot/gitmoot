@@ -7,6 +7,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/gitmoot/gitmoot/internal/config"
 	gitutil "github.com/gitmoot/gitmoot/internal/git"
@@ -75,17 +76,33 @@ func applyReviewPolicy(engine *workflow.Engine, home string) {
 // body line is that marker. Only the last line counts, so finding prose
 // quoting a marker cannot match.
 //
-// The lookup reads every issue in the repository from the issues endpoint.
-// Search was rejected for lagging behind a just-filed issue and for its
-// separate rate limit, a label filter because CreateIssue applies labels only
-// best effort, and a time bound because the only clock available to anchor it
-// is this host's, not GitHub's. Filings are rare enough that a full paginated
-// listing per filing is cheap. A request with RequireLabels then has its
-// labels confirmed on the issue, reused or created (ensureFollowUpIssueLabels).
+// The lookup tries, in order:
+//  1. the issue number this process last filed or found for the uid
+//     (followUpIssueMemo), re-read from GitHub (one core request) and accepted
+//     only while its trailing line is still the marker. A memo hit therefore
+//     never returns a deleted issue or stale labels; a 404/410 or a changed
+//     body drops the entry and falls through;
+//  2. issue search on the marker phrase (followUpIssueFinder; search has its
+//     own rate limit, core is the scarce bucket). A hit is final. A complete
+//     miss is confirmed against the newest page of issues (one core request):
+//     an issue the search index has not caught up with was created within the
+//     index lag, so it is among the newest. An error, an incomplete search or
+//     a failed newest-page read falls back to
+//  3. the full listing of every issue, the only lookup before #2841. On a
+//     repository with ~3k issues it cost ~33 core requests per filing.
+//
+// The residual risk is a duplicate issue, never a lost filing, and only if
+// more than a page of issues and pull requests were created inside the search
+// index lag. No host clock is used. A label filter is not used because
+// CreateIssue applies labels only best effort. A request with RequireLabels
+// then has its labels confirmed on the issue, reused or created
+// (ensureFollowUpIssueLabels).
 func wireReviewPostMergeIssues(engine *workflow.Engine, gh github.Client) {
 	if engine == nil || gh == nil {
 		return
 	}
+	finder, _ := gh.(followUpIssueFinder)
+	reader, _ := gh.(followUpIssueReader)
 	engine.PostMergeFollowUpIssue = func(ctx context.Context, request workflow.FollowUpIssue) (string, error) {
 		r, err := github.ParseRepository(request.Repo)
 		if err != nil {
@@ -96,16 +113,14 @@ func wireReviewPostMergeIssues(engine *workflow.Engine, gh github.Client) {
 			return "", fmt.Errorf("follow-up issue %q has no finding uid", request.Title)
 		}
 		marker := followUpIssueMarker(uid)
-		existing, err := gh.ListIssues(ctx, r, "all")
+		key := r.FullName() + "\x00" + uid
+		issue, found, err := rereadFollowUpIssue(ctx, reader, r, key, marker)
 		if err != nil {
 			return "", err
 		}
-		var issue github.Issue
-		found := false
-		for _, candidate := range existing {
-			if lastNonEmptyLine(candidate.Body) == marker {
-				issue, found = candidate, true
-				break
+		if !found {
+			if issue, found, err = findFollowUpIssue(ctx, gh, finder, r, marker); err != nil {
+				return "", err
 			}
 		}
 		if !found {
@@ -115,6 +130,9 @@ func wireReviewPostMergeIssues(engine *workflow.Engine, gh github.Client) {
 				return "", err
 			}
 		}
+		if reader != nil && issue.Number > 0 {
+			followUpIssueMemo.put(key, issue.Number)
+		}
 		if request.RequireLabels {
 			if err := ensureFollowUpIssueLabels(ctx, gh, r, issue, request.Labels); err != nil {
 				return "", err
@@ -122,6 +140,142 @@ func wireReviewPostMergeIssues(engine *workflow.Engine, gh github.Client) {
 		}
 		return issue.URL, nil
 	}
+}
+
+// rereadFollowUpIssue resolves the memo entry for key with a fresh read of the
+// issue. It reports not found, dropping the entry, when the issue is gone, is
+// no longer this repository's issue of that number, or no longer ends with
+// marker; any other read failure is returned.
+func rereadFollowUpIssue(ctx context.Context, reader followUpIssueReader, repo github.Repository, key, marker string) (github.Issue, bool, error) {
+	if reader == nil {
+		return github.Issue{}, false, nil
+	}
+	number, ok := followUpIssueMemo.get(key)
+	if !ok {
+		return github.Issue{}, false, nil
+	}
+	issue, err := reader.GetIssue(ctx, repo, number)
+	if err != nil {
+		if !followUpIssueGone(err) {
+			return github.Issue{}, false, fmt.Errorf("re-read follow-up issue %s#%d: %w", repo.FullName(), number, err)
+		}
+		followUpIssueMemo.forget(key)
+		return github.Issue{}, false, nil
+	}
+	// GitHub answers a read of a transferred issue with the issue in its new
+	// repository, under a new number. Only this repository's issue of the
+	// remembered number is the one filed here; anything else is looked up
+	// again, as the full listing (this repository's issues only) would.
+	if issue.Number != number || !issueURLIn(issue.URL, repo, number) || lastNonEmptyLine(issue.Body) != marker {
+		followUpIssueMemo.forget(key)
+		return github.Issue{}, false, nil
+	}
+	return issue, true, nil
+}
+
+// issueURLIn reports whether url is repo's issue number, compared
+// case-insensitively on the path (the host varies with the GitHub instance).
+func issueURLIn(url string, repo github.Repository, number int64) bool {
+	suffix := fmt.Sprintf("/%s/issues/%d", repo.FullName(), number)
+	return strings.HasSuffix(strings.ToLower(strings.TrimRight(strings.TrimSpace(url), "/")), strings.ToLower(suffix))
+}
+
+// followUpIssueGone reports a read failure that proves the issue is no longer
+// a readable issue: deleted (404), gone (410), or now a pull request.
+func followUpIssueGone(err error) bool {
+	text := strings.ToLower(err.Error())
+	return strings.Contains(text, "http 404") || strings.Contains(text, "http 410") || strings.Contains(text, "is a pull request")
+}
+
+// followUpIssueMemo remembers, for the life of the process, the issue number
+// filed or found for each repo and finding uid. It is package-level because the
+// daemon rebuilds its workflow engine, and so this filer's closure, on every
+// tick. It keeps only the number: every hit is re-read before use.
+var followUpIssueMemo = &followUpIssueMemory{entries: map[string]int64{}}
+
+// followUpIssueMemoLimit bounds the memo. Clearing it when full only costs a
+// search for a uid filed long ago; it never loses a filing.
+const followUpIssueMemoLimit = 4096
+
+type followUpIssueMemory struct {
+	mu      sync.Mutex
+	entries map[string]int64
+}
+
+func (m *followUpIssueMemory) get(key string) (int64, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	number, ok := m.entries[key]
+	return number, ok
+}
+
+func (m *followUpIssueMemory) put(key string, number int64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.entries[key]; !ok && len(m.entries) >= followUpIssueMemoLimit {
+		clear(m.entries)
+	}
+	m.entries[key] = number
+}
+
+func (m *followUpIssueMemory) forget(key string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.entries, key)
+}
+
+// reset empties the memo; tests that reuse a uid across cases call it.
+func (m *followUpIssueMemory) reset() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	clear(m.entries)
+}
+
+// followUpIssueFinder is the cheap lookup the follow-up filer prefers over a
+// full listing; github.GhClient has it.
+type followUpIssueFinder interface {
+	SearchIssuesByBody(ctx context.Context, repo github.Repository, text string) ([]github.Issue, bool, error)
+	ListNewestIssues(ctx context.Context, repo github.Repository, n int) ([]github.Issue, error)
+}
+
+// followUpIssueReader re-reads a remembered follow-up issue.
+type followUpIssueReader interface {
+	GetIssue(ctx context.Context, repo github.Repository, number int64) (github.Issue, error)
+}
+
+// followUpNewestIssues is the newest-page size that confirms a search miss.
+const followUpNewestIssues = 100
+
+// findFollowUpIssue returns the issue whose last non-empty body line is
+// marker: by search confirmed against the newest issues when that works, else
+// by listing every issue.
+func findFollowUpIssue(ctx context.Context, gh github.Client, finder followUpIssueFinder, repo github.Repository, marker string) (github.Issue, bool, error) {
+	if finder != nil {
+		if found, complete, err := finder.SearchIssuesByBody(ctx, repo, marker); err == nil && complete {
+			if issue, ok := followUpIssueWithMarker(found, marker); ok {
+				return issue, true, nil
+			}
+			if newest, err := finder.ListNewestIssues(ctx, repo, followUpNewestIssues); err == nil {
+				issue, ok := followUpIssueWithMarker(newest, marker)
+				return issue, ok, nil
+			}
+		}
+	}
+	all, err := gh.ListIssues(ctx, repo, "all")
+	if err != nil {
+		return github.Issue{}, false, err
+	}
+	issue, ok := followUpIssueWithMarker(all, marker)
+	return issue, ok, nil
+}
+
+func followUpIssueWithMarker(candidates []github.Issue, marker string) (github.Issue, bool) {
+	for _, candidate := range candidates {
+		if lastNonEmptyLine(candidate.Body) == marker {
+			return candidate, true
+		}
+	}
+	return github.Issue{}, false
 }
 
 // ensureFollowUpIssueLabels confirms a follow-up issue, reused or just created,

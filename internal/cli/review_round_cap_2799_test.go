@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -83,6 +84,7 @@ func TestReviewFollowUpIssueConfirmsRequiredLabels(t *testing.T) {
 	file := func(gh *followUpGitHub, requireLabels bool) (string, error) {
 		t.Helper()
 		var engine workflow.Engine
+		followUpIssueMemo.reset()
 		wireReviewPostMergeIssues(&engine, gh)
 		return engine.PostMergeFollowUpIssue(ctx, workflow.FollowUpIssue{Repo: "gitmoot/gitmoot", UID: "job@1/0:stop",
 			Title: "title", Body: "body\n", Labels: required, RequireLabels: requireLabels})
@@ -153,6 +155,7 @@ func TestReviewFollowUpIssueDeduplicatesOnTheTrailingUIDLine(t *testing.T) {
 	file := func(gh *followUpGitHub) string {
 		t.Helper()
 		var engine workflow.Engine
+		followUpIssueMemo.reset()
 		wireReviewPostMergeIssues(&engine, gh)
 		url, err := engine.PostMergeFollowUpIssue(ctx, workflow.FollowUpIssue{Repo: "gitmoot/gitmoot", UID: "job@1/0",
 			Title: "title", Body: "body\n", Labels: []string{"review-deferred", "agent:gitmoot"}})
@@ -196,4 +199,196 @@ func TestReviewFollowUpIssueDeduplicatesOnTheTrailingUIDLine(t *testing.T) {
 			t.Fatalf("url = %q, want a new issue", got)
 		}
 	})
+}
+
+// searchingFollowUpGitHub adds the cheap lookups (issue search, newest page)
+// and the issue re-read to followUpGitHub.
+type searchingFollowUpGitHub struct {
+	*followUpGitHub
+	found       []github.Issue
+	incomplete  bool
+	searchErr   error
+	searches    []string
+	newest      []github.Issue
+	newestErr   error
+	newestReads int
+	// byNumber is what GetIssue returns; a number absent from it is a 404.
+	byNumber map[int64]github.Issue
+	reads    []int64
+}
+
+func (s *searchingFollowUpGitHub) SearchIssuesByBody(_ context.Context, _ github.Repository, text string) ([]github.Issue, bool, error) {
+	s.searches = append(s.searches, text)
+	return s.found, !s.incomplete, s.searchErr
+}
+
+func (s *searchingFollowUpGitHub) ListNewestIssues(_ context.Context, _ github.Repository, n int) ([]github.Issue, error) {
+	s.newestReads++
+	if n != followUpNewestIssues {
+		return nil, fmt.Errorf("newest page of %d, want %d", n, followUpNewestIssues)
+	}
+	return s.newest, s.newestErr
+}
+
+func (s *searchingFollowUpGitHub) GetIssue(_ context.Context, repo github.Repository, number int64) (github.Issue, error) {
+	s.reads = append(s.reads, number)
+	issue, ok := s.byNumber[number]
+	if !ok {
+		return github.Issue{}, fmt.Errorf("gh: Not Found (HTTP 404): %s#%d", repo.FullName(), number)
+	}
+	return issue, nil
+}
+
+// The filer looks a uid up by issue search (search quota), confirms a miss
+// against the newest issues, and lists every issue (core quota) only when the
+// cheap lookups cannot answer (#2841).
+func TestReviewFollowUpIssueLookupPrefersSearch(t *testing.T) {
+	ctx := context.Background()
+	request := workflow.FollowUpIssue{Repo: "gitmoot/gitmoot", UID: "job@1/0", Title: "title", Body: "body\n"}
+	issue5 := github.Issue{Number: 5, URL: "https://github.com/gitmoot/gitmoot/issues/5", Body: "old\n\nfinding-uid: job@1/0\n"}
+	file := func(gh *searchingFollowUpGitHub) string {
+		t.Helper()
+		followUpIssueMemo.reset()
+		t.Cleanup(followUpIssueMemo.reset)
+		var engine workflow.Engine
+		wireReviewPostMergeIssues(&engine, gh)
+		url, err := engine.PostMergeFollowUpIssue(ctx, request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return url
+	}
+	const created = "https://github.com/gitmoot/gitmoot/issues/new"
+	cases := []struct {
+		name       string
+		gh         *searchingFollowUpGitHub
+		want       string
+		newest     int
+		listings   string
+		wantCreate int
+	}{
+		{name: "a search hit is final", want: issue5.URL, gh: &searchingFollowUpGitHub{followUpGitHub: &followUpGitHub{},
+			found: []github.Issue{{URL: "https://github.com/gitmoot/gitmoot/issues/6", Body: "finding-uid: job@1/0\nquoted, then prose"}, issue5}}},
+		{name: "a complete search miss found among the newest issues is reused", want: issue5.URL, newest: 1,
+			gh: &searchingFollowUpGitHub{followUpGitHub: &followUpGitHub{}, newest: []github.Issue{issue5}}},
+		{name: "a complete search miss absent from the newest issues creates", want: created, newest: 1, wantCreate: 1,
+			gh: &searchingFollowUpGitHub{followUpGitHub: &followUpGitHub{}, found: []github.Issue{{Body: "x\nfinding-uid: job@1/01"}}}},
+		{name: "an incomplete search falls back to the listing", want: issue5.URL, listings: "all",
+			gh: &searchingFollowUpGitHub{followUpGitHub: &followUpGitHub{issues: []github.Issue{issue5}}, incomplete: true}},
+		{name: "a search error falls back to the listing", want: issue5.URL, listings: "all",
+			gh: &searchingFollowUpGitHub{followUpGitHub: &followUpGitHub{issues: []github.Issue{issue5}}, searchErr: errors.New("HTTP 422")}},
+		{name: "a failed newest-page read falls back to the listing", want: issue5.URL, newest: 1, listings: "all",
+			gh: &searchingFollowUpGitHub{followUpGitHub: &followUpGitHub{issues: []github.Issue{issue5}}, newestErr: errors.New("HTTP 502")}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := file(tc.gh); got != tc.want || len(tc.gh.created) != tc.wantCreate {
+				t.Fatalf("url = %q created = %d, want %q and %d created", got, len(tc.gh.created), tc.want, tc.wantCreate)
+			}
+			if len(tc.gh.searches) != 1 || tc.gh.newestReads != tc.newest || strings.Join(tc.gh.states, ",") != tc.listings {
+				t.Fatalf("searches = %d newest reads = %d listings = %v, want 1, %d, %q", len(tc.gh.searches), tc.gh.newestReads, tc.gh.states, tc.newest, tc.listings)
+			}
+		})
+	}
+}
+
+// The filer remembers the issue number it filed for a uid across engine
+// rebuilds, and re-reads that issue before trusting it (#2841).
+func TestReviewFollowUpIssueMemoryIsReReadBeforeUse(t *testing.T) {
+	ctx := context.Background()
+	required := []string{"review-deferred", "agent:gitmoot"}
+	request := workflow.FollowUpIssue{Repo: "gitmoot/gitmoot", UID: "job@1/0", Title: "title", Body: "body\n", Labels: required, RequireLabels: true}
+	filed := github.Issue{Number: 99, URL: "https://github.com/gitmoot/gitmoot/issues/99", Body: "body\n\nfinding-uid: job@1/0\n", Labels: required}
+	setup := func(t *testing.T) (*searchingFollowUpGitHub, func() string) {
+		t.Helper()
+		followUpIssueMemo.reset()
+		t.Cleanup(followUpIssueMemo.reset)
+		gh := &searchingFollowUpGitHub{followUpGitHub: &followUpGitHub{createdLabels: required}, byNumber: map[int64]github.Issue{99: filed}}
+		return gh, func() string { // a fresh engine per filing, as the daemon builds one per tick
+			t.Helper()
+			var engine workflow.Engine
+			wireReviewPostMergeIssues(&engine, gh)
+			url, err := engine.PostMergeFollowUpIssue(ctx, request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return url
+		}
+	}
+
+	t.Run("a remembered issue is re-read instead of looked up", func(t *testing.T) {
+		gh, file := setup(t)
+		file()
+		if got := file(); got != filed.URL || len(gh.created) != 1 {
+			t.Fatalf("second url = %q created = %d, want %q from the re-read and one issue", got, len(gh.created), filed.URL)
+		}
+		if len(gh.searches) != 1 || len(gh.states) != 0 || fmt.Sprint(gh.reads) != "[99]" {
+			t.Fatalf("searches = %d listings = %v reads = %v, want the first filing's search and one re-read", len(gh.searches), gh.states, gh.reads)
+		}
+	})
+
+	t.Run("a remembered issue since deleted is looked up again", func(t *testing.T) {
+		gh, file := setup(t)
+		file()
+		delete(gh.byNumber, 99)
+		file()
+		if len(gh.searches) != 2 || len(gh.created) != 2 {
+			t.Fatalf("searches = %d created = %d, want a fresh lookup and a new issue", len(gh.searches), len(gh.created))
+		}
+	})
+
+	t.Run("a remembered issue since transferred is looked up again, and nothing is labelled", func(t *testing.T) {
+		gh, file := setup(t)
+		file()
+		// GitHub follows the transfer: the read returns the destination issue,
+		// marker and all, under another repository and number.
+		gh.byNumber[99] = github.Issue{Number: 7, URL: "https://github.com/other/place/issues/7", Body: filed.Body}
+		file()
+		if len(gh.searches) != 2 || len(gh.added) != 0 {
+			t.Fatalf("searches = %d added = %v, want a fresh lookup and no label write", len(gh.searches), gh.added)
+		}
+	})
+
+	t.Run("a remembered issue whose marker changed is looked up again", func(t *testing.T) {
+		gh, file := setup(t)
+		file()
+		edited := filed
+		edited.Body = "rewritten by a maintainer\n"
+		gh.byNumber[99] = edited
+		file()
+		if len(gh.searches) != 2 {
+			t.Fatalf("searches = %d, want a fresh lookup", len(gh.searches))
+		}
+	})
+
+	t.Run("a label removed since is added from the fresh read", func(t *testing.T) {
+		gh, file := setup(t)
+		file()
+		stripped := filed
+		stripped.Labels = []string{"review-deferred"}
+		gh.byNumber[99] = stripped
+		file()
+		if fmt.Sprint(gh.added) != "[[agent:gitmoot]]" {
+			t.Fatalf("added = %v, want agent:gitmoot restored", gh.added)
+		}
+	})
+
+	t.Run("a failed re-read fails the filing", func(t *testing.T) {
+		followUpIssueMemo.reset()
+		t.Cleanup(followUpIssueMemo.reset)
+		followUpIssueMemo.put("gitmoot/gitmoot\x00job@1/0", 99)
+		gh := &failingReadFollowUpGitHub{searchingFollowUpGitHub: &searchingFollowUpGitHub{followUpGitHub: &followUpGitHub{}}}
+		var engine workflow.Engine
+		wireReviewPostMergeIssues(&engine, gh)
+		if _, err := engine.PostMergeFollowUpIssue(ctx, request); err == nil || len(gh.created) != 0 {
+			t.Fatalf("err = %v created = %d, want the re-read error and no new issue", err, len(gh.created))
+		}
+	})
+}
+
+// failingReadFollowUpGitHub fails every re-read with a transient error.
+type failingReadFollowUpGitHub struct{ *searchingFollowUpGitHub }
+
+func (failingReadFollowUpGitHub) GetIssue(context.Context, github.Repository, int64) (github.Issue, error) {
+	return github.Issue{}, errors.New("gh: HTTP 502: Bad Gateway")
 }
