@@ -78,8 +78,9 @@ agy-register` command once, with the exact binary and registry dir spelled out
 (sessions without `--conversation` still register automatically when they
 run `gitmoot message`). After upgrading the `gitmoot` binary,
 re-run `gitmoot plugin install agy` with the same `--home` (and registry dir)
-to pick up the updated hook timeout; `gitmoot plugin doctor` reports older
-agy hook installs as `outdated`. The `codex` and `claude` plugins
+to pick up the updated hook timeout. The plugin doctor, given `agy` as its
+target and run with that same `--home`, reports older agy hook installs as
+`outdated` (the bare doctor checks only codex and claude). The `codex` and `claude` plugins
 (`gitmoot plugin install codex`, `gitmoot plugin install claude`) give seats
 running in those apps this skill and a hook that collects their messages; they
 are not runtimes for runs.
