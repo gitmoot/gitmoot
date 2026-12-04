@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"slices"
 	"sort"
 	"strings"
@@ -158,6 +159,14 @@ func drainReplyWakeOutboxWithHealth(ctx context.Context, store wakeOutboxStore, 
 	// orgLoader is the registry reader of the last delivery this pass resolved,
 	// so the sender notice needs no resolve of its own.
 	var orgLoader func() (config.OrgConfig, error)
+	// undeliverable remembers, for this pass only, each recipient whose probe
+	// said it cannot take a wake now. Every probe loads the org config and
+	// lists Herdr panes, and a recipient owns one group per awaited fact or
+	// directive, so re-probing per group let ~135 groups for seats that collect
+	// mail by turn hook (or are offline) cost a minute or more per pass, and
+	// every live seat's wake waited behind them. A deliverable recipient is
+	// still probed per group: its idle/working state decides the batching hold.
+	undeliverable := make(map[string]messageRecipientStatus)
 
 	agedAttempted := len(obligations.AgedAttempted)
 	if agedAttempted > 0 {
@@ -272,9 +281,17 @@ func drainReplyWakeOutboxWithHealth(ctx context.Context, store wakeOutboxStore, 
 			orgLoader = delivery.loadOrg
 			status := messageRecipientStatus{state: org.StateWorking}
 			if delivery.ready != nil {
-				status, err = delivery.ready(ctx, wakeRecipient(event))
-				if err != nil {
-					return replyWakeOutboxHealth{}, err
+				recipient := wakeRecipient(event)
+				if cached, ok := undeliverable[recipient]; ok {
+					status = cached
+				} else {
+					status, err = delivery.ready(ctx, recipient)
+					if err != nil {
+						return replyWakeOutboxHealth{}, err
+					}
+					if status.reason != "" {
+						undeliverable[recipient] = status
+					}
 				}
 			}
 			recipientHold := hold
@@ -357,7 +374,7 @@ func drainReplyWakeOutboxWithHealth(ctx context.Context, store wakeOutboxStore, 
 	}
 	// After delivery, so a row this pass delivered is never reported waiting.
 	noticeDeferredMessages(ctx, store, current.Pending, deferredReasons, now, orgLoader, resolve)
-	return classifyWakeOutboxObligations(ctx, store, current, attemptedBefore, now, hold, resolve)
+	return classifyWakeOutboxObligations(ctx, store, current, attemptedBefore, now, hold, resolve, undeliverable)
 }
 
 func wakeOutboxObligationHealth(
@@ -372,13 +389,15 @@ func wakeOutboxObligationHealth(
 	if err != nil {
 		return replyWakeOutboxHealth{}, fmt.Errorf("read wake outbox obligations: %w", err)
 	}
-	return classifyWakeOutboxObligations(ctx, store, obligations, attemptedBefore, now, hold, resolve)
+	return classifyWakeOutboxObligations(ctx, store, obligations, attemptedBefore, now, hold, resolve, nil)
 }
 
 // classifyWakeOutboxObligations grades an ALREADY-READ obligation projection.
 // Splitting it out lets the drain reuse its own opening read when it claimed
 // nothing; the read itself stays in wakeOutboxObligationHealth for callers that
-// need a fresh projection.
+// need a fresh projection. known seeds the per-recipient probe results with
+// the undeliverable statuses the calling drain pass already observed, so the
+// health pass does not probe those seats a second time.
 func classifyWakeOutboxObligations(
 	ctx context.Context,
 	store wakeOutboxStore,
@@ -387,6 +406,7 @@ func classifyWakeOutboxObligations(
 	now time.Time,
 	hold time.Duration,
 	resolve replyWakeDeliveryResolver,
+	known map[string]messageRecipientStatus,
 ) (replyWakeOutboxHealth, error) {
 	health := replyWakeOutboxHealth{agedAttempted: len(obligations.AgedAttempted), blocked: len(obligations.Blocked), unknown: obligations.Unknown}
 	if len(obligations.Pending) == 0 {
@@ -415,7 +435,10 @@ func classifyWakeOutboxObligations(
 	routes := make([]db.EventRuleRoute, 0, len(obligations.Pending))
 	seenRoutes := make(map[string]struct{})
 	groupCreated := make(map[string]time.Time)
-	recipientStates := make(map[string]messageRecipientStatus)
+	recipientStates := maps.Clone(known)
+	if recipientStates == nil {
+		recipientStates = make(map[string]messageRecipientStatus)
+	}
 	for _, obligation := range obligations.Pending {
 		route, event, err := classifyPendingWakeRoute(delivery.rules, obligation, attemptedBefore)
 		if err != nil {
