@@ -433,11 +433,22 @@ func stopRoundDischarges(discharged map[string]bool, repo string, payload JobPay
 			continue
 		}
 		wire, err := decodeReviewFinding(payload.Result.Findings[index])
-		if err != nil || strings.TrimSpace(wire.ContinuesUID) == "" {
+		if err != nil {
 			continue
 		}
-		discharged[db.QualifyFindingUID(repo, wire.ContinuesUID)] = true
+		if uid, _ := stopRoundFindingIdentity(wire, *payload.Result); uid != "" {
+			discharged[db.QualifyFindingUID(repo, uid)] = true
+		}
 	}
+}
+
+// stopRoundFindingIdentity is the prior uid a finding continues and the state
+// the ledger would record for it, by the ledger writer's own rules
+// (classifyLedgerFinding, continuationUID), so the `uid` alias and evidence
+// downgrades read here exactly as the ledger reads them.
+func stopRoundFindingIdentity(wire reviewFindingWire, result AgentResult) (string, db.FindingState) {
+	classified := classifyLedgerFinding(wire, result)
+	return strings.TrimSpace(continuationUID(wire, classified.declaredState)), classified.state
 }
 
 // stopRoundDischargedAtHead is the set of ledger uids that filers, the active
@@ -471,13 +482,11 @@ func stopRoundDischargedAtHead(repo string, filers, verdicts []JobPayload) map[s
 }
 
 // stopRoundObjections is the set of qualified prior uids that one verdict
-// mentions without filing them in its own stamp (FiledIssues). Any mention
-// counts, through `continues_uid` or the `uid` alias and in any declared
-// state: whether the ledger later treats it as OPEN depends on evidence
-// rules this scan should not re-derive, and leaving a mentioned uid out of the
-// discharge is always safe, because the ledger obligation check then decides
-// it exactly as it would without a stop round. A finding its own stamp filed
-// is the disposition that verdict chose for the uid, not an objection.
+// holds open without filing them in its own stamp (FiledIssues). Identity and
+// state come from the ledger writer's own classifier (stopRoundFindingIdentity),
+// so a `uid`-alias answer the ledger downgrades to OPEN objects, and an answer
+// the ledger records as ANSWERED does not. A finding its own stamp filed is the
+// disposition that verdict chose for the uid, not an objection.
 func stopRoundObjections(repo string, payload JobPayload) map[string]bool {
 	objections := map[string]bool{}
 	if payload.Result == nil {
@@ -492,10 +501,8 @@ func stopRoundObjections(repo string, payload JobPayload) map[string]bool {
 		if err != nil {
 			continue
 		}
-		for _, uid := range []string{wire.ContinuesUID, wire.UID} {
-			if uid = strings.TrimSpace(uid); uid != "" {
-				objections[db.QualifyFindingUID(repo, uid)] = true
-			}
+		if uid, state := stopRoundFindingIdentity(wire, *payload.Result); uid != "" && state == db.FindingOpen {
+			objections[db.QualifyFindingUID(repo, uid)] = true
 		}
 	}
 	return objections

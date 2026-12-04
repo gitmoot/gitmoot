@@ -958,6 +958,38 @@ func TestReviewStopRoundFilingDoesNotDischargeAnotherActiveReviewsOpenRow(t *tes
 			t.Fatalf("Y is superseded by X, so X's filing must discharge %s at %s: %v", uid, head, err)
 		}
 	})
+	// An answer the ledger records as ANSWERED (a cited file, not quoted
+	// evidence) is not an objection: it must not veto X's filing.
+	t.Run("active Y answering uid does not veto", func(t *testing.T) {
+		answer := func(uid string) string {
+			return strings.Replace(stopRoundP2Continuation(uid, true), `"continues_uid":`, `"file":"parser.go","line":3,"state":"answered","rationale":"the last row is now kept","continues_uid":`, 1)
+		}
+		store, uid := setup(t, answer, &roundCapFiler{}, true)
+		setMergeGateJobTimestamps(t, store, "stop-x", sameSecond)
+		setMergeGateJobTimestamps(t, store, "stop-y", sameSecond)
+		if err := stopRoundGateAt(t, store, head, "P1"); err != nil {
+			t.Fatalf("Y answered %s, which is no objection to X's filing: %v", uid, err)
+		}
+	})
+}
+
+// A stop-round filing whose finding names the prior uid through the `uid`
+// alias (a declared answer downgraded to OPEN by quoted evidence, then
+// filed) discharges that uid, as the ledger reads the alias.
+func TestReviewStopRoundFilingThroughTheUIDAliasDischarges(t *testing.T) {
+	const head = "edededededededededededededededededededed"
+	store := openEngineStore(t)
+	uid := seedLocatorlessPriorP1(t, store, "1111111111111111111111111111111111111111")
+	seedStopRoundImplementer(t, store)
+	seedReviewedHeads(t, store, "h1", "h2", "h3", "h4", "h5")
+	output := strings.Replace(stopRoundContinuation(uid, "", false), `"continues_uid":`, `"state":"answered","uid":`, 1)
+	x := runStopRoundReviewIntoLedger(t, store, "stop-x", head, output, &roundCapFiler{})
+	if _, filed := x.Result.RoundCap.FiledIssues()[0]; !filed {
+		t.Fatalf("X stamp = %+v, want a filed stop-round deferral", x.Result.RoundCap)
+	}
+	if err := stopRoundGateAt(t, store, head, "P1"); err != nil {
+		t.Fatalf("X filed %s through the uid alias, so it must discharge at %s: %v", uid, head, err)
+	}
 }
 
 // ledgerRowsBy is every findings-ledger observation the round-cap PR's ledger
