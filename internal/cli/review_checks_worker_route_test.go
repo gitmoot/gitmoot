@@ -173,6 +173,36 @@ func TestReviewChecksRoutingMergedTreeAddsWorkspaceNoticeOnce(t *testing.T) {
 	if got := strings.Count(storedPayload.Instructions, mergedTreeReviewNotice); got != 1 || !strings.HasPrefix(storedPayload.Instructions, "review the exact head") {
 		t.Fatalf("stored instructions carry the notice %d times, want once after the original brief:\n%s", got, storedPayload.Instructions)
 	}
+	if storedPayload.ReviewChecksUpload != config.ReviewChecksUploadMergedTree {
+		t.Fatalf("stored review_checks_upload = %q, want %q", storedPayload.ReviewChecksUpload, config.ReviewChecksUploadMergedTree)
+	}
+}
+
+// #2861 review: a review routed as a merged-tree upload whose repository no
+// longer sets checks_upload is refused at provisioning, never given a
+// GitHub-fetching source in its place.
+func TestMergedTreeReviewRefusedWhenConfigurationNoLongerSetsIt(t *testing.T) {
+	f := newProducerReviewFixture(t, runtime.ShellRuntime, producerChecksE2B, workflow.JobRequest{
+		ID: "producer-review", PullRequest: 2238,
+	})
+	payload, err := daemonJobPayload(f.job)
+	if err != nil {
+		t.Fatal(err)
+	}
+	job := f.job
+	if source, _, err := f.worker.mergedTreeReviewSourceFor(f.ctx, job); source != nil || err != nil {
+		t.Fatalf("unrouted review: source=%v err=%v; want neither", source, err)
+	}
+	payload.ReviewChecksUpload = config.ReviewChecksUploadMergedTree
+	encoded, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	job.Payload = string(encoded)
+	source, _, err := f.worker.mergedTreeReviewSourceFor(f.ctx, job)
+	if source != nil || err == nil || !strings.Contains(err.Error(), "no longer sets") {
+		t.Fatalf("source=%v err=%v; want a refusal naming the missing checks_upload", source, err)
+	}
 }
 
 // checks_provider = "sandboxd" is adopted by a review that names no provider.

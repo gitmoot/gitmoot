@@ -9,8 +9,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
 
 func mergedTreeTestGit(t *testing.T, dir string, args ...string) string {
@@ -139,7 +142,7 @@ func TestBuildMergedTreeRunsTheGateBeforeExporting(t *testing.T) {
 	dir := t.TempDir()
 	record := filepath.Join(dir, "gate.log")
 	gate := filepath.Join(dir, "gate.sh")
-	script := "#!/bin/sh\nprintf '%s %s\\n' \"$GIT_DIR\" \"$1\" > " + record + "\n" +
+	script := "#!/bin/sh\nprintf '%s %s\\n' \"$GIT_DIR\" \"$1\" >> " + record + "\n" +
 		"git show \"$1:data/deals.csv\" | grep -q unknown || { echo 'counterparty not scrubbed' >&2; exit 3; }\n"
 	if err := os.WriteFile(gate, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
@@ -151,8 +154,8 @@ func TestBuildMergedTreeRunsTheGateBeforeExporting(t *testing.T) {
 		t.Fatal(err)
 	}
 	got, err := os.ReadFile(record)
-	if err != nil || strings.TrimSpace(string(got)) != f.cache+" "+source.Head {
-		t.Fatalf("gate saw %q (%v), want GIT_DIR=%s and $1=%s", got, err, f.cache, source.Head)
+	if want := f.cache + " " + source.Head + "\n" + f.cache + " " + source.Base; err != nil || strings.TrimSpace(string(got)) != want {
+		t.Fatalf("gate saw %q (%v), want GIT_DIR=%s with $1 the merged commit, then the base commit:\n%s", got, err, f.cache, want)
 	}
 
 	// The branch's own tip still has the old line; merged alone it fails the gate.
@@ -168,13 +171,115 @@ func TestBuildMergedTreeRunsTheGateBeforeExporting(t *testing.T) {
 	}
 }
 
+// The export carries the base commit too, so the gate must pass it: a pull
+// request that scrubs a line on its own branch passes on the merged tree, while
+// the base it is compared with still holds the line.
+func TestBuildMergedTreeGatesTheExportedBaseToo(t *testing.T) {
+	f := newMergedTreeFixture(t)
+	work := filepath.Join(t.TempDir(), "fix")
+	mergedTreeTestGit(t, filepath.Dir(work), "clone", "-q", "--no-local", f.cache, work)
+	mergedTreeTestGit(t, work, "checkout", "-q", "-b", "fix", f.head)
+	writeTestFile(t, work, "data/deals.csv", "id,counterparty\n1,unknown\n")
+	mergedTreeTestGit(t, work, "commit", "-qam", "scrub on the branch")
+	fixing := mergedTreeTestGit(t, work, "rev-parse", "HEAD")
+	mergedTreeTestGit(t, f.cache, "fetch", "-q", work, fixing)
+	gate := filepath.Join(t.TempDir(), "gate.sh")
+	script := "#!/bin/sh\ngit show \"$1:data/deals.csv\" | grep -q unknown || { echo \"$1 not scrubbed\" >&2; exit 3; }\n"
+	if err := os.WriteFile(gate, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	exportRoot := t.TempDir()
+	_, err := BuildMergedTree(context.Background(), MergedTreeRequest{
+		Cache: f.cache, BaseSHA: f.head, HeadSHA: fixing, GateCommand: gate, ExportRoot: exportRoot,
+	})
+	if err == nil || !strings.Contains(err.Error(), "not scrubbed") {
+		t.Fatalf("err = %v, want the gate to refuse the unscrubbed base", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(exportRoot, "history.git")); !os.IsNotExist(statErr) {
+		t.Fatalf("a refused base left an export behind: %v", statErr)
+	}
+}
+
+// A merged pull request reviewed after the merge shows its own change: merged
+// again into a tip that already holds it, the diff would be empty.
+func TestBuildMergedTreeShowsAMergedPullRequestAgainstItsMergeBase(t *testing.T) {
+	f := newMergedTreeFixture(t)
+	forkPoint := mergedTreeTestGit(t, f.cache, "merge-base", f.main, f.head)
+	work := filepath.Join(t.TempDir(), "merged")
+	mergedTreeTestGit(t, filepath.Dir(work), "clone", "-q", "--no-local", f.cache, work)
+	mergedTreeTestGit(t, work, "checkout", "-q", "main")
+	mergedTreeTestGit(t, work, "-c", "user.name=t", "-c", "user.email=t@t", "merge", "-q", "--no-ff", "-m", "merge pr", f.head)
+	mergeTip := mergedTreeTestGit(t, work, "rev-parse", "HEAD")
+	mergedTreeTestGit(t, work, "checkout", "-q", "-b", "squash", f.main)
+	mergedTreeTestGit(t, work, "-c", "user.name=t", "-c", "user.email=t@t", "merge", "-q", "--squash", f.head)
+	mergedTreeTestGit(t, work, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "squash pr")
+	squashTip := mergedTreeTestGit(t, work, "rev-parse", "HEAD")
+	mergedTreeTestGit(t, f.cache, "fetch", "-q", work, mergeTip, squashTip)
+
+	for name, req := range map[string]MergedTreeRequest{
+		"merge commit, inferred": {BaseSHA: mergeTip},
+		"squash, marked":         {BaseSHA: squashTip, PostMerge: true},
+	} {
+		req.Cache, req.HeadSHA, req.Exclude, req.ExportRoot = f.cache, f.head, []string{"output/"}, t.TempDir()
+		source, err := BuildMergedTree(context.Background(), req)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if source.MainSHA != forkPoint {
+			t.Fatalf("%s: compared with %s, want the merge base %s", name, source.MainSHA, forkPoint)
+		}
+		if diff := mergedTreeTestGit(t, source.History, "diff", "--name-only", source.Base, source.Head); diff != "src/feature.py" {
+			t.Fatalf("%s: diff = %q, want the pull request's own change", name, diff)
+		}
+	}
+}
+
+// A gate that leaves a descendant holding its stderr open is bounded: the
+// upload fails closed shortly after the gate exits, not when the descendant
+// does, and the descendant does not outlive the gate.
+func TestBuildMergedTreeGateCannotHoldTheUploadOpen(t *testing.T) {
+	f := newMergedTreeFixture(t)
+	dir := t.TempDir()
+	pidFile := filepath.Join(dir, "child.pid")
+	gate := filepath.Join(dir, "gate.sh")
+	script := "#!/bin/sh\nsleep 60 >&2 &\necho $! > " + pidFile + "\nexit 0\n"
+	if err := os.WriteFile(gate, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	started := time.Now()
+	_, err := BuildMergedTree(context.Background(), MergedTreeRequest{
+		Cache: f.cache, BaseSHA: f.main, HeadSHA: f.head, GateCommand: gate, GateTimeout: time.Minute, ExportRoot: t.TempDir(),
+	})
+	if err == nil {
+		t.Fatal("a gate whose descendant held stderr open was accepted")
+	}
+	if elapsed := time.Since(started); elapsed > 30*time.Second {
+		t.Fatalf("the upload waited %s on the gate's descendant", elapsed)
+	}
+	raw, readErr := os.ReadFile(pidFile)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	pid, convErr := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if convErr != nil {
+		t.Fatal(convErr)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for syscall.Kill(pid, 0) == nil {
+		if time.Now().After(deadline) {
+			t.Fatalf("the gate's descendant %d is still running", pid)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
 func TestNormalizeUploadExclude(t *testing.T) {
-	for entry, want := range map[string]string{"output/": "output", " a/b ": "a/b", "a//b/": "a/b", "./x": "x"} {
+	for entry, want := range map[string]string{"output/": "output", " a/b ": " a/b ", " ": " ", "a//b/": "a/b", "./x": "x"} {
 		if got, err := NormalizeUploadExclude(entry); err != nil || got != want {
 			t.Fatalf("NormalizeUploadExclude(%q) = %q, %v; want %q", entry, got, err, want)
 		}
 	}
-	for _, entry := range []string{"", " ", "/output", ".", "..", "../x", "a/../.."} {
+	for _, entry := range []string{"", "/output", ".", "..", "../x", "a/../.."} {
 		if got, err := NormalizeUploadExclude(entry); err == nil {
 			t.Fatalf("NormalizeUploadExclude(%q) = %q, want an error", entry, got)
 		}

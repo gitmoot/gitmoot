@@ -10,6 +10,7 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -19,6 +20,8 @@ import (
 // paths. History is a bare repository holding only those two commits' objects,
 // so no commit history, no other ref and no excluded blob reaches the
 // instance, and `git diff Base Head` is exactly the pull request's change.
+// For an already merged pull request Head holds the pull request's own head
+// tree and Base its merge base, since merging it again would show nothing.
 type MergedTreeSource struct {
 	History string
 	Head    string
@@ -39,10 +42,14 @@ type MergedTreeRequest struct {
 	// and everything below it. Each must pass NormalizeUploadExclude.
 	Exclude []string
 	// GateCommand, when set, is an absolute path run before anything is
-	// exported, with GIT_DIR=Cache and the merged commit as $1. Only exit 0
-	// lets the upload proceed.
+	// exported, once per exported commit (merged, then base), with
+	// GIT_DIR=Cache and that commit as $1. Only exit 0 for both lets the
+	// upload proceed: the export carries both trees.
 	GateCommand string
 	GateTimeout time.Duration
+	// PostMerge marks a review of a pull request that is already merged. It is
+	// also inferred when HeadSHA is an ancestor of BaseSHA.
+	PostMerge bool
 	// ExportRoot is an existing directory the export repository is created in.
 	ExportRoot string
 }
@@ -61,15 +68,15 @@ var mergedTreeIdentity = []string{
 // NormalizeUploadExclude returns the canonical form of one exclude entry, a
 // clean repository-relative path with no trailing slash, or an error for an
 // entry that is empty, absolute, escapes the repository or names its root.
+// The entry is literal: whitespace is part of the path, never trimmed.
 func NormalizeUploadExclude(entry string) (string, error) {
-	trimmed := strings.TrimSpace(entry)
-	if trimmed == "" {
+	if entry == "" {
 		return "", errors.New("empty exclude path")
 	}
-	if strings.HasPrefix(trimmed, "/") {
+	if strings.HasPrefix(entry, "/") {
 		return "", fmt.Errorf("exclude path %q must be relative to the repository root", entry)
 	}
-	cleaned := path.Clean(strings.TrimSuffix(trimmed, "/"))
+	cleaned := path.Clean(strings.TrimSuffix(entry, "/"))
 	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") {
 		return "", fmt.Errorf("exclude path %q must name a path inside the repository", entry)
 	}
@@ -105,15 +112,11 @@ func BuildMergedTree(ctx context.Context, req MergedTreeRequest) (MergedTreeSour
 			return MergedTreeSource{}, fmt.Errorf("merged-tree upload: commit %s is not in the host cache: %w", sha, err)
 		}
 	}
-	merged, err := mergedTreeGit(ctx, req.Cache, nil, nil, "merge-tree", "--write-tree", "--no-messages", req.BaseSHA, req.HeadSHA)
+	compareBase, mergedTree, err := mergedTreeSubject(ctx, req)
 	if err != nil {
-		if isExitCode(err, 1) {
-			return MergedTreeSource{}, fmt.Errorf("%w: %s into %s", ErrMergedTreeConflict, req.HeadSHA, req.BaseSHA)
-		}
-		return MergedTreeSource{}, fmt.Errorf("merged-tree upload: merge: %w", err)
+		return MergedTreeSource{}, err
 	}
-	mergedTree := firstLine(merged)
-	baseTree, err := mergedTreeGit(ctx, req.Cache, nil, nil, "rev-parse", req.BaseSHA+"^{tree}")
+	baseTree, err := mergedTreeGit(ctx, req.Cache, nil, nil, "rev-parse", compareBase+"^{tree}")
 	if err != nil {
 		return MergedTreeSource{}, fmt.Errorf("merged-tree upload: base tree: %w", err)
 	}
@@ -131,18 +134,23 @@ func BuildMergedTree(ctx context.Context, req MergedTreeRequest) (MergedTreeSour
 		return MergedTreeSource{}, err
 	}
 	baseCommit, err := mergedTreeGit(ctx, req.Cache, mergedTreeIdentity, nil, "commit-tree", filteredBase,
-		"-m", "gitmoot review base: "+req.BaseSHA)
+		"-m", "gitmoot review base: "+compareBase)
 	if err != nil {
 		return MergedTreeSource{}, fmt.Errorf("merged-tree upload: base commit: %w", err)
 	}
-	mergedCommit, err := mergedTreeGit(ctx, req.Cache, mergedTreeIdentity, nil, "commit-tree", filteredMerged,
-		"-m", "gitmoot review merge: "+req.HeadSHA+" into "+req.BaseSHA)
+	message := "gitmoot review merge: " + req.HeadSHA + " into " + compareBase
+	if compareBase != req.BaseSHA {
+		message = "gitmoot review head: " + req.HeadSHA + " (already merged) against its merge base " + compareBase
+	}
+	mergedCommit, err := mergedTreeGit(ctx, req.Cache, mergedTreeIdentity, nil, "commit-tree", filteredMerged, "-m", message)
 	if err != nil {
 		return MergedTreeSource{}, fmt.Errorf("merged-tree upload: merged commit: %w", err)
 	}
-	source := MergedTreeSource{Head: firstLine(mergedCommit), Base: firstLine(baseCommit), PullHead: req.HeadSHA, MainSHA: req.BaseSHA}
-	if err := runUploadGate(ctx, req.GateCommand, req.GateTimeout, req.Cache, source.Head); err != nil {
-		return MergedTreeSource{}, err
+	source := MergedTreeSource{Head: firstLine(mergedCommit), Base: firstLine(baseCommit), PullHead: req.HeadSHA, MainSHA: compareBase}
+	for _, commit := range []string{source.Head, source.Base} {
+		if err := runUploadGate(ctx, req.GateCommand, req.GateTimeout, req.Cache, commit); err != nil {
+			return MergedTreeSource{}, err
+		}
 	}
 	history := filepath.Join(req.ExportRoot, "history.git")
 	if _, err := mergedTreeGit(ctx, req.ExportRoot, nil, nil, "init", "--quiet", "--bare", "--template=", history); err != nil {
@@ -156,6 +164,60 @@ func BuildMergedTree(ctx context.Context, req MergedTreeRequest) (MergedTreeSour
 	}
 	source.History = history
 	return source, nil
+}
+
+// mergedTreeSubject returns the comparison base and the tree to review. An
+// open pull request is merged into the target tip. An already merged one is
+// its own head tree against the commit it branched from, which shows the pull
+// request's change where a merge into the tip would show nothing:
+//   - a head the tip contains (merge commit) is compared with the merge base
+//     of its head and the first parent of the first-parent merge that brought
+//     it in;
+//   - otherwise (PostMerge, e.g. squash, with BaseSHA the target as it was
+//     before the merge) with the merge base of the head and BaseSHA.
+func mergedTreeSubject(ctx context.Context, req MergedTreeRequest) (string, string, error) {
+	contained := false
+	_, err := mergedTreeGit(ctx, req.Cache, nil, nil, "merge-base", "--is-ancestor", req.HeadSHA, req.BaseSHA)
+	switch {
+	case err == nil:
+		contained = true
+	case !isExitCode(err, 1):
+		return "", "", fmt.Errorf("merged-tree upload: ancestry: %w", err)
+	}
+	if contained || req.PostMerge {
+		before := req.BaseSHA
+		if contained {
+			path, err := mergedTreeGit(ctx, req.Cache, nil, nil, "rev-list", "--first-parent", "--ancestry-path", "--reverse", req.HeadSHA+".."+req.BaseSHA)
+			if err != nil {
+				return "", "", fmt.Errorf("merged-tree upload: find the merge of %s: %w", req.HeadSHA, err)
+			}
+			merge := firstLine(path)
+			if merge == "" {
+				return "", "", fmt.Errorf("merged-tree upload: %s is the target tip itself, so nothing shows where the pull request began; review it against its recorded base", req.HeadSHA)
+			}
+			before = merge + "^1"
+		}
+		mergeBase, err := mergedTreeGit(ctx, req.Cache, nil, nil, "merge-base", before, req.HeadSHA)
+		if err != nil {
+			return "", "", fmt.Errorf("merged-tree upload: merge base of merged pull request: %w", err)
+		}
+		if firstLine(mergeBase) == req.HeadSHA {
+			return "", "", fmt.Errorf("merged-tree upload: %s was merged without a merge commit and no earlier base was given, so its change cannot be shown", req.HeadSHA)
+		}
+		headTree, err := mergedTreeGit(ctx, req.Cache, nil, nil, "rev-parse", req.HeadSHA+"^{tree}")
+		if err != nil {
+			return "", "", fmt.Errorf("merged-tree upload: head tree: %w", err)
+		}
+		return firstLine(mergeBase), firstLine(headTree), nil
+	}
+	merged, err := mergedTreeGit(ctx, req.Cache, nil, nil, "merge-tree", "--write-tree", "--no-messages", req.BaseSHA, req.HeadSHA)
+	if err != nil {
+		if isExitCode(err, 1) {
+			return "", "", fmt.Errorf("%w: %s into %s", ErrMergedTreeConflict, req.HeadSHA, req.BaseSHA)
+		}
+		return "", "", fmt.Errorf("merged-tree upload: merge: %w", err)
+	}
+	return req.BaseSHA, firstLine(merged), nil
 }
 
 // filterUploadTree rebuilds tree without the excluded paths in a private
@@ -191,10 +253,15 @@ func filterUploadTree(ctx context.Context, repo, indexFile, tree string, exclude
 	return firstLine(written), nil
 }
 
-// runUploadGate runs the repository's gate on the merged commit. A missing
-// command, a non-zero exit or a timeout refuses the upload.
+// mergedTreeGateWaitDelay bounds how long a finished or killed gate may hold
+// its stderr pipe open through a surviving descendant.
+const mergedTreeGateWaitDelay = 5 * time.Second
+
+// runUploadGate runs the repository's gate on one exported commit. A missing
+// command, a non-zero exit or a timeout refuses the upload. The gate runs in
+// its own process group with a minimal environment: nothing of the daemon's
+// environment reaches it, and a timeout kills the whole group.
 func runUploadGate(ctx context.Context, command string, timeout time.Duration, gitDir, commit string) error {
-	command = strings.TrimSpace(command)
 	if command == "" {
 		return nil
 	}
@@ -209,9 +276,19 @@ func runUploadGate(ctx context.Context, command string, timeout time.Duration, g
 	cmd := exec.CommandContext(gateCtx, command, commit)
 	cmd.Env = []string{"PATH=/usr/local/bin:/usr/bin:/bin", "LANG=C.UTF-8", "GIT_DIR=" + gitDir,
 		"GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null"}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
+	cmd.WaitDelay = mergedTreeGateWaitDelay
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
+	err := cmd.Run()
+	if cmd.Process != nil {
+		// Nothing the gate started may outlive it.
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
+	if err != nil {
 		if gateCtx.Err() != nil {
 			return fmt.Errorf("merged-tree upload gate %s timed out after %s; nothing was uploaded", command, timeout)
 		}

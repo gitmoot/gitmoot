@@ -893,10 +893,38 @@ func applyReviewPolicyOverrideField(override *reviewPolicyOverride, key string, 
 	}
 }
 
+// parseConfigLiteralStringArray parses a string array keeping each element's
+// decoded bytes as written: nothing is trimmed and an empty element is kept
+// for validation to refuse, so a path list means exactly what it says
+// (#2861). A trailing comma after the last element is allowed.
+func parseConfigLiteralStringArray(value string) ([]string, error) {
+	value = strings.TrimSpace(value)
+	if !strings.HasPrefix(value, "[") || !strings.HasSuffix(value, "]") {
+		return nil, errors.New("expected string array")
+	}
+	inner := strings.TrimSpace(value[1 : len(value)-1])
+	if inner == "" {
+		return nil, nil
+	}
+	parts := splitConfigArrayElements(inner)
+	if len(parts) > 1 && strings.TrimSpace(parts[len(parts)-1]) == "" {
+		parts = parts[:len(parts)-1]
+	}
+	values := make([]string, 0, len(parts))
+	for _, part := range parts {
+		parsed, err := parseConfigString(part)
+		if err != nil {
+			return nil, err
+		}
+		values = append(values, parsed)
+	}
+	return values, nil
+}
+
 // applyReviewChecksField sets one checks_* key.
 func applyReviewChecksField(route *ReviewChecksRoute, key string, value string) error {
 	if key == "checks_upload_exclude" {
-		entries, err := parseConfigStringArray(value)
+		entries, err := parseConfigLiteralStringArray(value)
 		if err != nil {
 			return err
 		}

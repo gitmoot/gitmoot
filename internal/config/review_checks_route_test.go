@@ -119,7 +119,7 @@ func TestReviewChecksMergedTreeUpload(t *testing.T) {
 	paths := writeReviewChecksConfig(t, `[repos."o/efm".review]
 checks_backend = "remote"
 checks_upload = "merged-tree"
-checks_upload_exclude = ["output/", "data//raw/"]
+checks_upload_exclude = ["output/", "data//raw/", " padded ",]
 checks_upload_gate_command = "/opt/gate.sh"
 
 [repos."o/badvalue".review]
@@ -140,6 +140,11 @@ checks_backend = "remote"
 checks_upload = "merged-tree"
 checks_upload_gate_command = "gate.sh"
 
+[repos."o/blank".review]
+checks_backend = "remote"
+checks_upload = "merged-tree"
+checks_upload_exclude = ["output/", ""]
+
 [repos."o/nobackend".review]
 checks_upload = "merged-tree"
 `)
@@ -148,7 +153,7 @@ checks_upload = "merged-tree"
 		t.Fatalf("load: %v", err)
 	}
 	route, err := cfg.ChecksRoute("o/efm")
-	if err != nil || route.Upload != ReviewChecksUploadMergedTree || strings.Join(route.UploadExclude, ",") != "output,data/raw" || route.UploadGateCommand != "/opt/gate.sh" {
+	if err != nil || route.Upload != ReviewChecksUploadMergedTree || strings.Join(route.UploadExclude, ",") != "output,data/raw, padded " || route.UploadGateCommand != "/opt/gate.sh" {
 		t.Fatalf("o/efm route = %+v, %v", route, err)
 	}
 	for repo, want := range map[string]string{
@@ -157,6 +162,7 @@ checks_upload = "merged-tree"
 		"o/escape":    "inside the repository",
 		"o/relgate":   "absolute path",
 		"o/nobackend": "require checks_backend",
+		"o/blank":     "empty exclude path",
 	} {
 		if _, err := cfg.ChecksRoute(repo); err == nil || !strings.Contains(err.Error(), want) {
 			t.Fatalf("%s route error = %v; want %q", repo, err, want)

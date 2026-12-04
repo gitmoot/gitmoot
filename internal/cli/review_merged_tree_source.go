@@ -20,12 +20,17 @@ import (
 const mergedTreeGateTimeout = 2 * time.Minute
 
 // mergedTreeReviewSourceFor returns the merged-tree upload of a review whose
-// repository routes its checks with checks_upload = "merged-tree", or nil
-// for every other review. Invalid routing refuses the review.
+// routing chose checks_upload = "merged-tree", or nil for every other review.
+// The routed payload decides, not a fresh configuration read: a merged-tree
+// review whose repository no longer routes that way is refused, never moved
+// to a GitHub-fetching source.
 func (w jobWorker) mergedTreeReviewSourceFor(ctx context.Context, job db.Job) (*execbackend.MergedTreeSource, func(), error) {
 	payload, err := daemonJobPayload(job)
 	if err != nil {
 		return nil, nil, err
+	}
+	if payload.ReviewChecksUpload != config.ReviewChecksUploadMergedTree {
+		return nil, nil, nil
 	}
 	paths, err := w.configPaths()
 	if err != nil {
@@ -36,7 +41,7 @@ func (w jobWorker) mergedTreeReviewSourceFor(ctx context.Context, job db.Job) (*
 		return nil, nil, err
 	}
 	if !routed || route.Upload != config.ReviewChecksUploadMergedTree {
-		return nil, nil, nil
+		return nil, nil, fmt.Errorf("review of %s was routed with checks_upload = %q, which its configuration no longer sets; re-dispatch it", payload.Repo, config.ReviewChecksUploadMergedTree)
 	}
 	return w.prepareMergedTreeReviewSource(ctx, job, route.ReviewChecksRoute)
 }
@@ -86,29 +91,56 @@ func (w jobWorker) prepareMergedTreeReviewSource(ctx context.Context, job db.Job
 		return nil, nil, err
 	}
 	// Job-scoped refs let reviews of one repository fetch into the cache at
-	// the same time; the objects outlive the refs, the refs do not.
+	// the same time; the objects outlive the refs, the refs do not. One kept
+	// ref per target branch anchors the next fetch's negotiation, so only new
+	// history is transferred.
 	jobRefs := "refs/gitmoot/jobs/" + job.ID
+	anchor := "refs/gitmoot/base/" + baseRef
 	defer func() {
-		_, _ = mergedTreeCacheGit(context.Background(), cache, "update-ref", "-d", jobRefs+"/base")
-		_, _ = mergedTreeCacheGit(context.Background(), cache, "update-ref", "-d", jobRefs+"/head")
+		cleanupCtx := context.WithoutCancel(ctx)
+		_, _ = mergedTreeCacheGit(cleanupCtx, cache, "update-ref", "-d", jobRefs+"/base")
+		_, _ = mergedTreeCacheGit(cleanupCtx, cache, "update-ref", "-d", jobRefs+"/head")
+		_, _ = mergedTreeCacheGit(cleanupCtx, cache, "update-ref", "-d", jobRefs+"/recorded-base")
+		// Reclaims packs once enough accumulate. Objects only a finished
+		// job's refs held stay until gc's prune expiry, so a concurrent job's
+		// objects are never pruned under it.
+		_, _ = mergedTreeCacheGit(cleanupCtx, cache, "-c", "gc.auto=6700", "-c", "gc.autoDetach=false", "gc", "--auto", "--quiet")
 	}()
-	if _, err := mergedTreeCacheGit(ctx, cache, "-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential",
-		"fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "https://github.com/"+repo.FullName()+".git",
-		"+refs/heads/"+baseRef+":"+jobRefs+"/base", "+"+head+":"+jobRefs+"/head"); err != nil {
+	// A merged pull request is compared with the target as GitHub recorded it
+	// before the merge, so its own change shows whatever the merge style.
+	merged := payload.PostMergeReview || pull.Merged || strings.TrimSpace(pull.MergedAt) != ""
+	recordedBase := strings.ToLower(strings.TrimSpace(pull.BaseSHA))
+	refspecs := []string{"+refs/heads/" + baseRef + ":" + jobRefs + "/base", "+" + head + ":" + jobRefs + "/head"}
+	if merged {
+		if err := dispatchHeadSHAError(recordedBase); err != nil {
+			return nil, nil, fmt.Errorf("merged-tree upload: merged pull request has no recorded base: %w", err)
+		}
+		refspecs = append(refspecs, "+"+recordedBase+":"+jobRefs+"/recorded-base")
+	}
+	if _, err := mergedTreeCacheGit(ctx, cache, append([]string{"-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential",
+		"fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "https://github.com/" + repo.FullName() + ".git"}, refspecs...)...); err != nil {
 		return nil, nil, fmt.Errorf("merged-tree upload: fetch %s and %s: %w", baseRef, head, err)
 	}
 	base, err := mergedTreeCacheGit(ctx, cache, "rev-parse", "--verify", jobRefs+"/base^{commit}")
 	if err != nil {
 		return nil, nil, fmt.Errorf("merged-tree upload: resolve %s: %w", baseRef, err)
 	}
+	if _, err := mergedTreeCacheGit(ctx, cache, "update-ref", anchor, base); err != nil {
+		return nil, nil, fmt.Errorf("merged-tree upload: keep %s: %w", anchor, err)
+	}
 	exportRoot, err := os.MkdirTemp(sources, "export-")
 	if err != nil {
 		return nil, nil, fmt.Errorf("merged-tree upload: export directory: %w", err)
 	}
 	cleanup := func() { _ = os.RemoveAll(exportRoot) }
+	compareWith := base
+	if merged {
+		compareWith = recordedBase
+	}
 	source, err := execbackend.BuildMergedTree(ctx, execbackend.MergedTreeRequest{
-		Cache: cache, BaseSHA: base, HeadSHA: head, Exclude: route.UploadExclude,
+		Cache: cache, BaseSHA: compareWith, HeadSHA: head, Exclude: route.UploadExclude,
 		GateCommand: route.UploadGateCommand, GateTimeout: mergedTreeGateTimeout, ExportRoot: exportRoot,
+		PostMerge: merged,
 	})
 	if err != nil {
 		cleanup()

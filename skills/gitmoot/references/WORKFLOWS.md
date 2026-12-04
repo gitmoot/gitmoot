@@ -50,14 +50,19 @@ checks_upload_gate_command = "/abs/path/upload-gate" # must exit 0 to upload
 With `checks_upload = "merged-tree"` the sandbox gets no GitHub access. The
 daemon fetches the pull request's exact head and the tip of its target branch
 into `~/.gitmoot/review-sources/<owner>/<repo>.git`, merges them, and refuses
-the review when they conflict. It removes the excluded paths from both trees,
-then runs the gate command with `GIT_DIR` set to that cache and the merged
-commit as `$1`. A gate that exits non-zero refuses the review, and nothing is
-uploaded. The sandbox receives two commits with no parents: `HEAD` is the merge, and
+the review when they conflict. An already merged pull request is shown as its
+own head against its merge base instead. The excluded paths are removed from
+both trees, then the gate command runs once per uploaded commit, with
+`GIT_DIR` set to that cache and the commit as `$1`. If either run exits
+non-zero or times out, the review is refused and nothing is uploaded. The
+sandbox receives two commits with no parents: `HEAD` is the merge, and
 `@{upstream}` is the target-branch tip, so `git diff @{upstream} HEAD` is the
 pull request's change. The reviewer's brief explains that `HEAD` is not the
-reviewed head SHA. Exclude entries are literal paths from the repository root;
-a trailing `/` names a directory.
+reviewed head SHA. Exclude entries are literal paths from the repository root,
+whitespace included; a trailing `/` names a directory, and an empty entry is
+an error. The upload mode is fixed when the review is routed: if the
+configuration later drops `checks_upload`, the queued review is refused rather
+than fetched from GitHub.
 
 ## A seat's pull request, from push to merge
 

@@ -382,6 +382,10 @@ type JobPayload struct {
 	// remote (#2316): admission skips the CI-green and stale-head spend gates,
 	// and a full provider cap returns it to the queue instead of failing it.
 	ReviewChecksRouted bool `json:"review_checks_routed,omitempty"`
+	// ReviewChecksUpload is the checks_upload source mode the routing chose
+	// (#2861), fixed with the route: a merged-tree review never falls back to
+	// a GitHub-fetching source when the configuration changes after routing.
+	ReviewChecksUpload string `json:"review_checks_upload,omitempty"`
 	// RemoteCapWaitSince is when a checks-routed review first found its
 	// provider's cost or concurrency cap full (RFC 3339). The wait is bounded
 	// from this instant; it is cleared once the review provisions.
