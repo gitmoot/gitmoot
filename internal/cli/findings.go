@@ -381,21 +381,31 @@ func ledgerObligationsAtHead(ctx context.Context, store *db.Store, home, repo st
 	return workflow.LedgerObligationsAtHead(ctx, rows, head, scope), nil
 }
 
-// stopRoundDischargeCommit is the full commit id the gate's verdict selection
-// compares with stored review heads, which are full lowercase SHAs. A full SHA
-// in any case names that commit; any other spelling - an abbreviation, a
-// branch, a tag - is resolved as given in the registered checkout, the way the
-// ledger resolves it, so both answer about the same commit.
-func stopRoundDischargeCommit(ctx context.Context, store *db.Store, repo, head string) (string, error) {
-	if full := strings.ToLower(head); hubFullSHA.MatchString(full) {
-		return full, nil
-	}
+// resolveAtHeadCommit pins --at-head to one full commit id, so the ledger and
+// the gate's verdict selection, which compares full lowercase SHAs, answer
+// about the same commit. The spelling is resolved as given - a branch name is
+// case-sensitive - and peeled to a commit, so an abbreviation, a branch, a tag
+// name and a tag object id all reach the commit they name. A cold checkout
+// first fetches the pull request's head, the ledger's own fallback
+// (ensureReviewScopeCommits). Without a registered checkout only a full SHA can
+// be pinned; it is lowercased, not peeled.
+func resolveAtHeadCommit(ctx context.Context, store *db.Store, repo string, pullRequest int, head string) (string, error) {
 	checkout, err := mergeGateCheckout(ctx, store, repo, "")
 	if err != nil || strings.TrimSpace(checkout) == "" {
+		if full := strings.ToLower(head); hubFullSHA.MatchString(full) {
+			return full, nil
+		}
 		return "", fmt.Errorf("no registered checkout to resolve %q to a commit: %v", head, err)
 	}
-	resolved := strings.ToLower(resolvedCommitID(ctx, gitutil.NewHostClient(checkout), head))
-	if !hubFullSHA.MatchString(resolved) {
+	git := gitutil.NewHostClient(checkout)
+	resolved := resolvedCommitID(ctx, git, head)
+	if resolved == "" {
+		if fetchErr := ensureReviewScopeCommits(ctx, git, pullRequest, head); fetchErr != nil {
+			return "", fmt.Errorf("%q does not name a commit in the registered checkout: %w", head, fetchErr)
+		}
+		resolved = resolvedCommitID(ctx, git, head)
+	}
+	if resolved = strings.ToLower(resolved); !hubFullSHA.MatchString(resolved) {
 		return "", fmt.Errorf("%q does not name a commit in the registered checkout", head)
 	}
 	return resolved, nil
@@ -428,11 +438,13 @@ func runFindingsObligations(repo string, pullRequest int, head string, home stri
 		// #2843: the gate drops the uids an active review's stop round at this
 		// head deferred into a filed issue; the ledger never records those
 		// deferrals, so only the gate's own verdict selection can say which.
-		// That selection compares full commit ids, so the head is resolved
-		// first. Either step failing degrades the answer rather than failing
-		// it: a discharged finding is then listed as blocking.
-		commit, err := stopRoundDischargeCommit(ctx, store, repo, head)
+		// That selection compares full commit ids, so the head is pinned
+		// first and both halves of the report answer about that one commit.
+		// Either step failing degrades the answer rather than failing it: a
+		// discharged finding is then listed as blocking.
+		commit, err := resolveAtHeadCommit(ctx, store, repo, pullRequest, head)
 		if err == nil {
+			head, report.Head = commit, commit
 			discharge, err = workflow.StopRoundDischargeForPullRequest(ctx, store, repo, pullRequest, commit)
 		}
 		if err != nil {

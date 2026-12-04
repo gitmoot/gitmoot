@@ -140,10 +140,11 @@ func TestFindingsAtHeadStandInContextCannotCollideWithAStoredTask(t *testing.T) 
 	}
 }
 
-// The ledger resolves --at-head through git, so an abbreviation or a branch
-// name names the same commit as its full SHA, and the discharge must follow:
-// the spelling is resolved as given (a branch name is case-sensitive) in the
-// registered checkout before the verdict selection compares full SHAs.
+// The ledger resolves --at-head through git, so an abbreviation, a branch, a
+// tag name or a tag object id names the same commit as its full SHA, and the
+// discharge must follow: the spelling is resolved as given (a branch name is
+// case-sensitive) and peeled in the registered checkout, and the report names
+// the commit both halves answered about.
 func TestFindingsAtHeadResolvesTheHeadBeforeReadingDischarges(t *testing.T) {
 	home := t.TempDir()
 	ctx := context.Background()
@@ -155,6 +156,11 @@ func TestFindingsAtHeadResolvesTheHeadBeforeReadingDischarges(t *testing.T) {
 	deferredAt := strings.TrimSpace(runGitOutput(t, checkout, "rev-parse", "HEAD"))
 	runGit(t, checkout, "branch", "Deferral", deferredAt)
 	runGit(t, checkout, "branch", "deferral", earlier)
+	runGit(t, checkout, "-c", "user.name=Gitmoot Test", "-c", "user.email=gitmoot@example.invalid", "tag", "-a", "-m", "annotated", "v1", deferredAt)
+	tagObject := strings.TrimSpace(runGitOutput(t, checkout, "rev-parse", "v1"))
+	if tagObject == deferredAt {
+		t.Fatalf("tag object %s is the commit itself; the fixture needs an annotated tag", tagObject)
+	}
 
 	store := openCLIJobStore(t, home)
 	if err := store.UpsertRepo(ctx, db.Repo{Owner: "owner", Name: "repo", CheckoutPath: checkout}); err != nil {
@@ -162,13 +168,41 @@ func TestFindingsAtHeadResolvesTheHeadBeforeReadingDischarges(t *testing.T) {
 	}
 	uid := seedStopRoundDeferral(t, store, earlier, deferredAt, "", "")
 
-	for _, head := range []string{deferredAt, strings.ToUpper(deferredAt), deferredAt[:12], "Deferral"} {
+	for _, head := range []string{deferredAt, strings.ToUpper(deferredAt), deferredAt[:12], "Deferral", "v1", tagObject} {
 		at := findingsAtHeadReport(t, home, head)
-		if len(at.Obligations) != 1 || at.Obligations[0].FindingUID != uid || !at.Obligations[0].Discharged {
-			t.Fatalf("findings --at-head %s = %+v, want %s marked discharged", head, at, uid)
+		if at.Head != deferredAt || len(at.Obligations) != 1 || at.Obligations[0].FindingUID != uid || !at.Obligations[0].Discharged {
+			t.Fatalf("findings --at-head %s = %+v, want head %s and %s marked discharged", head, at, deferredAt, uid)
 		}
 	}
 	if at := findingsAtHeadReport(t, home, "deferral"); len(at.Obligations) == 1 && at.Obligations[0].Discharged {
 		t.Fatalf("findings --at-head deferral = %+v, want no discharge: that branch names the earlier commit", at)
+	}
+}
+
+// A cold checkout that lacks the requested commit fetches the pull request's
+// head first, as the ledger does, so the first query answers like the second.
+func TestFindingsAtHeadFetchesThePullRequestHeadForAColdCheckout(t *testing.T) {
+	home := t.TempDir()
+	ctx := context.Background()
+	origin := t.TempDir()
+	runGit(t, origin, "init", "-q")
+	seedGitHead(t, origin)
+	earlier := strings.TrimSpace(runGitOutput(t, origin, "rev-parse", "HEAD"))
+	checkout := t.TempDir()
+	runGit(t, checkout, "clone", "-q", origin, ".")
+	runGit(t, origin, "-c", "user.name=Gitmoot Test", "-c", "user.email=gitmoot@example.invalid", "commit", "--allow-empty", "-q", "-m", "pull request head")
+	deferredAt := strings.TrimSpace(runGitOutput(t, origin, "rev-parse", "HEAD"))
+	runGit(t, origin, "update-ref", "refs/pull/7/head", deferredAt)
+	runGit(t, origin, "reset", "-q", "--hard", earlier)
+
+	store := openCLIJobStore(t, home)
+	if err := store.UpsertRepo(ctx, db.Repo{Owner: "owner", Name: "repo", CheckoutPath: checkout}); err != nil {
+		t.Fatal(err)
+	}
+	uid := seedStopRoundDeferral(t, store, earlier, deferredAt, "", "")
+
+	at := findingsAtHeadReport(t, home, deferredAt[:12])
+	if at.Head != deferredAt || len(at.Obligations) != 1 || at.Obligations[0].FindingUID != uid || !at.Obligations[0].Discharged {
+		t.Fatalf("first findings --at-head on a cold checkout = %+v, want head %s and %s marked discharged", at, deferredAt, uid)
 	}
 }
