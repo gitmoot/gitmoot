@@ -75,6 +75,27 @@ func (a pullRequestCommentActivity) touched(number int64) bool {
 	return a.all || a.active[number]
 }
 
+// shouldReadThread reports whether an open PR's comment thread should be read
+// this poll. Both PollOnce and PollRecoveryCommandsOnce read a thread when the
+// repo-wide feed shows activity on it (or came back full) or when
+// pr_comment_threads marks it long (at least one full page, so offset-page
+// deletions can shift comments). PollOnce also passes readUnrecorded=true so
+// new or reopened PRs get one full read; PollRecoveryCommandsOnce passes false
+// because it must not mark threads recorded (doing so would hide non-recovery
+// commands from PollOnce) and must not fan out to every unrecorded PR on every
+// tick. Live recovery commands (cancel/retry) arrive on the recovery feed
+// (seeded to 24h on first poll), while any pre-existing command on an
+// unrecorded PR is still read in full by the next PollOnce.
+func (a pullRequestCommentActivity) shouldReadThread(number int64, threads map[int64]bool, readUnrecorded bool) bool {
+	long, recorded := threads[number]
+	return a.touched(number) || long || (readUnrecorded && !recorded)
+}
+
+type commentFeedCursor struct {
+	get    func(context.Context, string) (time.Time, bool, error)
+	upsert func(context.Context, string, time.Time) error
+}
+
 // pullRequestCommentFeed reads one page of the repo-wide since-bounded comment
 // feed (#2791) to find which PRs have new conversation comments, so PollOnce
 // reads only those threads instead of every open PR's thread every poll. The
@@ -84,8 +105,8 @@ func (a pullRequestCommentActivity) touched(number int64) bool {
 //
 // It returns the cursor to save once every selected thread is handled, and
 // whether that differs from the stored one. The cursor is its own: the #566
-// issue watcher reads the same feed, and a shared cursor would let whichever
-// pass ran first skip the other's comments.
+// issue watcher and #2819 recovery poll read the same feed, and a shared cursor
+// would let whichever pass ran first skip another pass's comments.
 //
 // listedAt is taken before the open-PR listing and caps the cursor: a PR that
 // opens after the listing is not in this poll's loop, so its comments must stay
@@ -98,16 +119,34 @@ func (a pullRequestCommentActivity) touched(number int64) bool {
 // handled so a retry after a failed first poll reads the same window rather than
 // one recomputed from a later clock.
 func (d Daemon) pullRequestCommentFeed(ctx context.Context, anyOpen bool, listedAt time.Time) (pullRequestCommentActivity, time.Time, bool, error) {
+	return d.commentFeed(ctx, commentFeedCursor{
+		get:    d.Store.GetPullRequestCommentPollCursor,
+		upsert: d.Store.UpsertPullRequestCommentPollCursor,
+	}, anyOpen, listedAt)
+}
+
+// recoveryCommentFeed reads the same repo-wide comment feed as
+// pullRequestCommentFeed under the recovery poll's own cursor (#2819), so
+// recovery-only ticks never advance PollOnce's cursor past non-recovery
+// commands.
+func (d Daemon) recoveryCommentFeed(ctx context.Context, anyOpen bool, listedAt time.Time) (pullRequestCommentActivity, time.Time, bool, error) {
+	return d.commentFeed(ctx, commentFeedCursor{
+		get:    d.Store.GetRecoveryCommentPollCursor,
+		upsert: d.Store.UpsertRecoveryCommentPollCursor,
+	}, anyOpen, listedAt)
+}
+
+func (d Daemon) commentFeed(ctx context.Context, cursor commentFeedCursor, anyOpen bool, listedAt time.Time) (pullRequestCommentActivity, time.Time, bool, error) {
 	if !anyOpen {
 		return pullRequestCommentActivity{}, listedAt, true, nil
 	}
-	base, hasCursor, err := d.Store.GetPullRequestCommentPollCursor(ctx, d.Repo.FullName())
+	base, hasCursor, err := cursor.get(ctx, d.Repo.FullName())
 	if err != nil {
 		return pullRequestCommentActivity{}, time.Time{}, false, err
 	}
 	if !hasCursor {
 		base = listedAt.Add(-pullRequestCommentSeedWindow)
-		if err := d.Store.UpsertPullRequestCommentPollCursor(ctx, d.Repo.FullName(), base); err != nil {
+		if err := cursor.upsert(ctx, d.Repo.FullName(), base); err != nil {
 			return pullRequestCommentActivity{}, time.Time{}, false, err
 		}
 	}
@@ -309,7 +348,7 @@ func (d Daemon) PollOnce(ctx context.Context) error {
 			}
 		}
 		long, recorded := threads[pull.Number]
-		if commentActivity.touched(pull.Number) || !recorded || long {
+		if commentActivity.shouldReadThread(pull.Number, threads, true) {
 			comments, err := d.GitHub.ListIssueComments(ctx, d.Repo, pull.Number)
 			if err != nil {
 				return err
@@ -1478,19 +1517,48 @@ func (d Daemon) PollRecoveryCommandsOnce(ctx context.Context) error {
 	if err := d.validate(); err != nil {
 		return err
 	}
+	listedAt := d.now()
 	pulls, err := d.GitHub.ListPullRequests(ctx, d.Repo, "open")
 	if err != nil {
 		return err
 	}
+	commentActivity, recoveryCursor, saveCommentCursor, err := d.recoveryCommentFeed(ctx, len(pulls) > 0, listedAt)
+	if err != nil {
+		return err
+	}
+	var threads map[int64]bool
+	if len(pulls) > 0 {
+		threads, err = d.Store.ListCommentThreads(ctx, d.Repo.FullName())
+		if err != nil {
+			return err
+		}
+	}
 	for _, pull := range pulls {
+		if !commentActivity.shouldReadThread(pull.Number, threads, false) {
+			continue
+		}
 		comments, err := d.GitHub.ListIssueComments(ctx, d.Repo, pull.Number)
 		if err != nil {
 			return err
+		}
+		// Upgrade a thread that has grown to at least one full page so later polls
+		// re-read it for offset-page deletion shifts. Never mark a thread short or
+		// recorded here: this pass only handles job-recovery commands, so PollOnce
+		// still owns clearing long marks and doing the first full read of new PRs.
+		if len(comments) >= github.CommentPageSize && !threads[pull.Number] {
+			if err := d.Store.SetCommentThread(ctx, d.Repo.FullName(), pull.Number, true); err != nil {
+				return err
+			}
 		}
 		for _, comment := range comments {
 			if err := d.handleRecoveryComment(ctx, pull, comment); err != nil {
 				return err
 			}
+		}
+	}
+	if saveCommentCursor {
+		if err := d.Store.UpsertRecoveryCommentPollCursor(ctx, d.Repo.FullName(), recoveryCursor); err != nil {
+			return err
 		}
 	}
 	return nil

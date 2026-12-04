@@ -3509,4 +3509,15 @@ CREATE TABLE pr_comment_threads (
 	PRIMARY KEY (repo_full_name, pr_number)
 );
 	`,
+	// #2819: the recovery-only PR poller's own cursor. It reads the same
+	// repo-wide comment feed as PollOnce (#2791) and the #566 issue watcher,
+	// but only handles job-recovery commands, so it must not advance PollOnce's
+	// cursor past non-recovery commands.
+	`
+CREATE TABLE pr_recovery_comment_poll_state (
+	repo_full_name TEXT PRIMARY KEY,
+	last_seen_comment_at TEXT NOT NULL DEFAULT '',
+	updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+	`,
 }

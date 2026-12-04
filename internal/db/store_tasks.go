@@ -1344,11 +1344,26 @@ func (s *Store) UpsertPullRequestCommentPollCursor(ctx context.Context, repoFull
 	return s.upsertCommentPollCursor(ctx, pullRequestCommentPollTable, repoFullName, lastSeen)
 }
 
+// GetRecoveryCommentPollCursor returns the recovery-only PR command poller's
+// cursor for a repo (#2819), with the same missing/malformed-row semantics as
+// the issue and PR cursors. Kept separate so recovery polls never advance
+// PollOnce's cursor past non-recovery commands.
+func (s *Store) GetRecoveryCommentPollCursor(ctx context.Context, repoFullName string) (time.Time, bool, error) {
+	return s.getCommentPollCursor(ctx, recoveryCommentPollTable, repoFullName)
+}
+
+// UpsertRecoveryCommentPollCursor persists the recovery-only PR command
+// poller's cursor for a repo (#2819).
+func (s *Store) UpsertRecoveryCommentPollCursor(ctx context.Context, repoFullName string, lastSeen time.Time) error {
+	return s.upsertCommentPollCursor(ctx, recoveryCommentPollTable, repoFullName, lastSeen)
+}
+
 // The comment-poll cursor tables share one shape and one persistence rule; the
 // helpers below take one of these fixed names, never caller input.
 const (
 	issueCommentPollTable       = "issue_comment_poll_state"
 	pullRequestCommentPollTable = "pr_comment_poll_state"
+	recoveryCommentPollTable    = "pr_recovery_comment_poll_state"
 )
 
 func (s *Store) getCommentPollCursor(ctx context.Context, table, repoFullName string) (time.Time, bool, error) {
