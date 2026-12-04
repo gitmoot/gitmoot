@@ -207,23 +207,14 @@ func LatestObservationsInOrder(observations []db.ReviewFindingObservation) []db.
 			continue
 		}
 		seen[obs.FindingUID] = true
-		if row, ok := latest[obs.FindingUID]; ok {
-			folded = append(folded, row)
-		}
+		folded = append(folded, latest[obs.FindingUID])
 	}
 	return folded
 }
 
-// latestObservation folds each uid to its latest row across heads. A stop-round
-// 'deferred' row is not a state of the finding: it discharges the uid at its
-// own head only (withoutStopRoundDeferrals), so it never enters this fold and
-// cannot change what any other head sees.
 func latestObservation(observations []db.ReviewFindingObservation) map[string]db.ReviewFindingObservation {
 	latest := map[string]db.ReviewFindingObservation{}
 	for _, obs := range observations {
-		if obs.State == db.FindingDeferred {
-			continue
-		}
 		previous, seen := latest[obs.FindingUID]
 		if seen && obs.EvidenceKind == db.EvidenceQuoted && previous.EvidenceKind != db.EvidenceQuoted {
 			continue
@@ -316,11 +307,7 @@ func relevanceTouched(keys []string, changed []string) (string, bool) {
 // finding was answered to this head, rather than against one whole-PR file list
 // (#1850 review F4). What matters is what changed SINCE the answer, and the
 // engine already has a seam that computes exactly that and proves it complete.
-// A prior finding the stop round deferred at THIS head into a filed issue
-// (#2814) is not mandatory here; withoutStopRoundDeferrals reads that from the
-// ledger rows at head, before the commit-line filter.
 func LedgerObligationsAtHead(ctx context.Context, observations []db.ReviewFindingObservation, head string, scope LedgerScope) []LedgerObligation {
-	all := observations
 	observations = scope.observationsOnCommitLine(ctx, observations, head)
 	latest := latestObservation(observations)
 	already := dischargedAtHead(observations, head)
@@ -358,7 +345,7 @@ func LedgerObligationsAtHead(ctx context.Context, observations []db.ReviewFindin
 		})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].FindingUID < out[j].FindingUID })
-	return withoutStopRoundDeferrals(all, head, out)
+	return out
 }
 
 // openObligationReason says why an open finding still holds, and when it was
@@ -450,7 +437,12 @@ func splitLocator(locator string) (string, int, bool) {
 //
 // A nil store or an empty ledger accepts: a guard that refuses when it has
 // nothing to say is a guard that rejects valid input.
-func EnsureLedgerObligationsObserved(ctx context.Context, store *db.Store, repo string, pullRequest int64, headSHA string, scope LedgerScope) error {
+//
+// discharged names the uids that no longer hold the merge at headSHA: the
+// merge gate passes the prior uids its active stop-round verdicts at headSHA
+// deferred into filed follow-up issues (#2814). Callers without the gate's
+// verdict context pass nil.
+func EnsureLedgerObligationsObserved(ctx context.Context, store *db.Store, repo string, pullRequest int64, headSHA string, scope LedgerScope, discharged map[string]bool) error {
 	if store == nil {
 		return nil
 	}
@@ -475,6 +467,18 @@ func EnsureLedgerObligationsObserved(ctx context.Context, store *db.Store, repo 
 		}
 	}
 	pending := LedgerObligationsAtHead(ctx, observations, headSHA, scope)
+	if len(pending) == 0 {
+		return nil
+	}
+	if len(discharged) > 0 {
+		kept := make([]LedgerObligation, 0, len(pending))
+		for _, obligation := range pending {
+			if !discharged[obligation.FindingUID] {
+				kept = append(kept, obligation)
+			}
+		}
+		pending = kept
+	}
 	if len(pending) == 0 {
 		return nil
 	}

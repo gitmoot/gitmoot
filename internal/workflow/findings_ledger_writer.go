@@ -202,16 +202,7 @@ func (e Engine) RecordReviewFindingsToLedger(ctx context.Context, job db.Job, pa
 	// The result is part of the marker because a RetryJob can report different
 	// findings at the same head, and those must be recorded. A pass that hit a
 	// store error writes no marker, so the next retry writes what it missed.
-	//
-	// A pass that records stop-round deferrals is keyed apart: a failed attempt
-	// records none (a failed job is not a verdict), so its marker must not stop
-	// the retry that succeeds with the same findings from recording them.
-	roundCap := payload.Result.RoundCap
-	filed := roundCap.FiledIssues()
 	pass := ledgerPassKey(head, payload.Result.Findings)
-	if recordsStopRoundDeferrals(job, payload, filed) {
-		pass += ":stop-round-deferrals"
-	}
 	done, err := e.Store.JobHasEventWithPrefix(ctx, job.ID, ledgerDoneEventKind, pass)
 	if err != nil {
 		return nil // unknown is not "not done": a later retry asks again
@@ -238,60 +229,15 @@ func (e Engine) RecordReviewFindingsToLedger(ctx context.Context, job db.Job, pa
 		skipped++
 		e.recordLedgerSkip(ctx, job.ID, index, reason)
 	}
-	// record writes one observation through the store, deduplicated against
-	// this job's rows at head, and reports whether it was written.
-	record := func(index int, raw json.RawMessage, obs db.ReviewFindingObservation, noted string) bool {
-		if key := ledgerDedupeKey(obs); seen[key] {
-			already++
-			return false
-		}
-		if _, err := e.Store.RecordReviewFindingObservation(ctx, obs); err != nil {
-			// A CONTENT REFUSAL IS NOT A STORE HICCUP, and reporting them the same
-			// way is what let 73 of these become obligations somebody withdrew by
-			// hand (#1968). It is the producer's contract violation, it is
-			// deterministic, and re-running the review changes nothing unless the
-			// reviewer says what it observed. So it gets its own event kind, it
-			// names the severity the reviewer claimed, and it QUOTES the finding
-			// back - the concern is refused, never discarded, which is the whole
-			// difference between this and a silent drop.
-			//
-			// It deliberately does NOT fail the review, and does not need to: the
-			// verdict still blocks the merge on its own severity, so a refused P0
-			// cannot let a head through. Failing here would throw away the other
-			// findings in the same result and the verdict with them.
-			if errors.Is(err, db.ErrFindingNoConcern) {
-				refused++
-				e.recordLedgerContentRefusal(ctx, job.ID, index, obs.Severity, raw)
-				return false
-			}
-			if !ledgerValidationError(err) {
-				// A store hiccup (a locked database, a full disk) is not a verdict
-				// on the finding: leave the pass unmarked so a later retry writes
-				// it, and say so once per pass rather than once per tick.
-				transient++
-				e.noteOncePerPass(ctx, job.ID, ledgerRetryPendingEventKind, pass,
-					fmt.Sprintf("finding[%d] not recorded yet, will retry: %v", index, err))
-				return false
-			}
-			skip(index, fmt.Sprintf("store refused the observation: %v%s", err, noted))
-			return false
-		}
-		written++
-		return true
-	}
+	roundCap := payload.Result.RoundCap
+	filed := roundCap.FiledIssues()
 	for index, raw := range payload.Result.Findings {
 		// A finding the review round cap or stop round deferred (#2799) is filed
-		// as a follow-up issue instead; recording it as an observation would let
-		// it hold the merge through the obligation gate, which is exactly what
-		// the deferral rules out. A stop-round deferral that continues a prior
-		// uid is recorded as a 'deferred' observation instead, through the same
-		// store path and so in the same insertion order as every open row: it
-		// discharges the uid at this head only (withoutStopRoundDeferrals).
-		if url, deferred := filed[index]; deferred {
-			if obs, ok := stopRoundDeferralObservation(job, payload, raw, head, repo, url); ok {
-				record(index, raw, obs, "")
-				continue
-			}
+		// as a follow-up issue instead; recording it would let it hold the merge
+		// through the obligation gate, which is exactly what the deferral rules
+		// out. A deferred finding that continues a prior uid is discharged at
+		// this head by the merge gate reading this verdict (stopRoundDischarges).
+		if _, deferred := filed[index]; deferred {
 			skip(index, fmt.Sprintf("deferred by the review %s (round %d) to a follow-up issue", roundCap.stage(), roundCap.Round))
 			continue
 		}
@@ -320,9 +266,42 @@ func (e Engine) RecordReviewFindingsToLedger(ctx context.Context, job db.Job, pa
 			skip(index, "failed review supplied only quoted output; retained as a job-level failure rather than a code finding"+noted)
 			continue
 		}
-		if !record(index, raw, obs, noted) {
+		if key := ledgerDedupeKey(obs); seen[key] {
+			already++
 			continue
 		}
+		if _, err := e.Store.RecordReviewFindingObservation(ctx, obs); err != nil {
+			// A CONTENT REFUSAL IS NOT A STORE HICCUP, and reporting them the same
+			// way is what let 73 of these become obligations somebody withdrew by
+			// hand (#1968). It is the producer's contract violation, it is
+			// deterministic, and re-running the review changes nothing unless the
+			// reviewer says what it observed. So it gets its own event kind, it
+			// names the severity the reviewer claimed, and it QUOTES the finding
+			// back - the concern is refused, never discarded, which is the whole
+			// difference between this and a silent drop.
+			//
+			// It deliberately does NOT fail the review, and does not need to: the
+			// verdict still blocks the merge on its own severity, so a refused P0
+			// cannot let a head through. Failing here would throw away the other
+			// findings in the same result and the verdict with them.
+			if errors.Is(err, db.ErrFindingNoConcern) {
+				refused++
+				e.recordLedgerContentRefusal(ctx, job.ID, index, obs.Severity, raw)
+				continue
+			}
+			if !ledgerValidationError(err) {
+				// A store hiccup (a locked database, a full disk) is not a verdict
+				// on the finding: leave the pass unmarked so a later retry writes
+				// it, and say so once per pass rather than once per tick.
+				transient++
+				e.noteOncePerPass(ctx, job.ID, ledgerRetryPendingEventKind, pass,
+					fmt.Sprintf("finding[%d] not recorded yet, will retry: %v", index, err))
+				continue
+			}
+			skip(index, fmt.Sprintf("store refused the observation: %v%s", err, noted))
+			continue
+		}
+		written++
 		// #1936: A REVERSAL THE REVIEWER DID NOT ASK FOR IS NOW AUDIBLE. The row
 		// is recorded either way - dropping it would lose the observation - but a
 		// declared disposition that did not survive is named, with the reason, so
@@ -398,7 +377,7 @@ func (e Engine) noteOncePerPass(ctx context.Context, jobID, kind, pass, message 
 func ledgerValidationError(err error) bool {
 	for _, known := range []error{db.ErrFindingHeadSHA, db.ErrFindingEvidence, db.ErrFindingDischarge, db.ErrFindingQuotedDischarge,
 		db.ErrFindingDuplicateObservation, db.ErrFindingRelevanceKey, db.ErrFindingWithdrawReason, db.ErrFindingObservedAt,
-		db.ErrFindingUnknownContinues, db.ErrFindingSeverity, db.ErrFindingNoConcern, db.ErrFindingDeferral} {
+		db.ErrFindingUnknownContinues, db.ErrFindingSeverity, db.ErrFindingNoConcern} {
 		if errors.Is(err, known) {
 			return true
 		}

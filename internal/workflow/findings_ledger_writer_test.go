@@ -313,7 +313,7 @@ func TestLedgerBriefSetEqualsGateSet(t *testing.T) {
 	gate := PolicyMergeGate{Store: store, LedgerResolvers: resolvers}
 
 	gateErr := EnsureLedgerObligationsObserved(ctx, store, "gitmoot/gitmoot", 1850, h3,
-		gate.ledgerScope(MergeRequest{Repo: "gitmoot/gitmoot", PullRequest: 1850, TaskID: "task-9"}))
+		gate.ledgerScope(MergeRequest{Repo: "gitmoot/gitmoot", PullRequest: 1850, TaskID: "task-9"}), nil)
 	if gateErr == nil {
 		t.Fatal("the gate accepted an answered finding whose relevance key the diff touches, so this test cannot discriminate")
 	}
@@ -356,7 +356,7 @@ func TestLedgerBriefSetEqualsGateSet(t *testing.T) {
 	staticGate := PolicyMergeGate{Store: staticStore, LedgerResolvers: gone}
 
 	staticGateErr := EnsureLedgerObligationsObserved(ctx, staticStore, "gitmoot/gitmoot", 1851, h3,
-		staticGate.ledgerScope(MergeRequest{Repo: "gitmoot/gitmoot", PullRequest: 1851, TaskID: "task-9"}))
+		staticGate.ledgerScope(MergeRequest{Repo: "gitmoot/gitmoot", PullRequest: 1851, TaskID: "task-9"}), nil)
 	if staticGateErr == nil {
 		t.Fatal("the gate accepted a STATIC answer whose locator is gone, so this arm cannot discriminate")
 	}
@@ -417,7 +417,7 @@ func TestAdvanceJobPreservesASupersededRoundsFindings(t *testing.T) {
 	}
 	// SAFETY: keyed by the stale head, it cannot have discharged the current one,
 	// so a verdict at h2 is still blocked by the open finding.
-	if err := EnsureLedgerObligationsObserved(ctx, store, "gitmoot/gitmoot", 1860, h2, LedgerScope{}); err == nil {
+	if err := EnsureLedgerObligationsObserved(ctx, store, "gitmoot/gitmoot", 1860, h2, LedgerScope{}, nil); err == nil {
 		t.Fatal("the stale round's observation discharged the obligation at the CURRENT head")
 	}
 }

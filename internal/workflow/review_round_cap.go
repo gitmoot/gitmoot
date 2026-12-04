@@ -2,7 +2,6 @@ package workflow
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -19,8 +18,8 @@ import (
 // open finding is deferred: it stays in the stored verdict, is left out of the
 // findings ledger and of later rounds' named findings so it cannot hold the
 // merge, and is filed as a follow-up issue. A stop-round deferral that continues
-// a prior ledger finding is recorded as a 'deferred' ledger observation at the
-// deferring head, which discharges it there only (withoutStopRoundDeferrals).
+// a prior ledger finding discharges that uid at the deferring head only, through
+// the merge gate's own verdict selection (stopRoundDischarges).
 //
 // DEFERRED MEANS FILED. The issue is filed BEFORE the verdict's terminal write,
 // and a finding whose issue could not be filed is not deferred: it keeps
@@ -58,30 +57,15 @@ type ReviewRoundCap struct {
 	Issues   []string `json:"issues"`
 }
 
-// FiledIssue returns the follow-up issue filed for the finding at index. ok is
-// true only when the stamp deferred that finding AND recorded a non-empty issue
-// URL for it: a deferral without its issue is not a deferral, so every reader
-// that relaxes a finding on the stamp's word asks this one question.
-func (c *ReviewRoundCap) FiledIssue(index int) (string, bool) {
-	filedURL, filed := "", false
-	c.walkDeferrals(func(deferred int, url string) bool {
-		if deferred != index {
-			return true
-		}
-		filedURL, filed = url, url != ""
-		return false
-	})
-	return filedURL, filed
-}
-
-// walkDeferrals is the one reading of the stamp's Deferred/Issues pairs. It
-// visits the FIRST pair naming each finding index, in stamp order, with that
-// pair's trimmed issue URL ("" when the URL is blank or missing, which means
-// not filed); later pairs repeating an index are ignored. fn returns false to
-// stop the walk.
-func (c *ReviewRoundCap) walkDeferrals(fn func(index int, url string) bool) {
+// FiledIssues is the stamp's one reading of its Deferred/Issues pairs: finding
+// index to filed issue URL. The FIRST pair naming an index decides it, and a
+// blank or missing URL means not filed: a deferral without its issue is not a
+// deferral, so every reader that relaxes a finding on the stamp's word reads
+// this map. A nil or empty stamp gives an empty map.
+func (c *ReviewRoundCap) FiledIssues() map[int]string {
+	filed := map[int]string{}
 	if c == nil {
-		return
+		return filed
 	}
 	seen := make(map[int]bool, len(c.Deferred))
 	for i, index := range c.Deferred {
@@ -93,24 +77,10 @@ func (c *ReviewRoundCap) walkDeferrals(fn func(index int, url string) bool) {
 		if i < len(c.Issues) {
 			url = strings.TrimSpace(c.Issues[i])
 		}
-		if !fn(index, url) {
-			return
-		}
-	}
-}
-
-// FiledIssues is the stamp's receipt lookup built once: finding index to filed
-// issue URL, for every index the stamp deferred into a non-empty URL, read by
-// walkDeferrals' rules so it agrees with FiledIssue on every stamp. A nil or
-// empty stamp gives an empty map.
-func (c *ReviewRoundCap) FiledIssues() map[int]string {
-	filed := map[int]string{}
-	c.walkDeferrals(func(index int, url string) bool {
 		if url != "" {
 			filed[index] = url
 		}
-		return true
-	})
+	}
 	return filed
 }
 
@@ -440,85 +410,32 @@ func findingInDelta(wire reviewFindingWire, scope *ReviewScope) bool {
 	return wire.InDelta == nil || *wire.InDelta
 }
 
-// withoutStopRoundDeferrals drops from pending every prior finding that a
-// stop-round review deferred into its filed follow-up issue AT head.
+// stopRoundDischarges adds to discharged every prior ledger uid that this
+// verdict's stop round deferred into a filed follow-up issue: a finding the
+// stamp filed (FiledIssues) whose continues_uid names that uid, qualified by
+// the store's own spelling rule (db.QualifyFindingUID). The writer leaves a
+// deferred finding out of the ledger, so without this a deferral continuing a
+// prior uid would leave that uid holding the merge.
 //
-// IT READS THE LEDGER ALONE. The writer records the deferral as a 'deferred'
-// observation when the verdict is recorded, through the same path that records
-// open observations, so both kinds of event share the ledger's one append-only
-// order: rowid, the order ListReviewFindingObservations returns. A retried job
-// keeps its id and created_at, so no order read from job rows can say whether
-// a retry's filing came before or after another review's open observation;
-// the ledger's insertion order can.
-//
-// For each uid, the NEWEST open or deferred observation at exactly head
-// decides: deferred discharges, open blocks. Rows at other heads never count,
-// and a deferred row never enters the cross-head fold (latestObservation), so
-// a deferral changes no other head's status.
-func withoutStopRoundDeferrals(observations []db.ReviewFindingObservation, head string, pending []LedgerObligation) []LedgerObligation {
-	if len(pending) == 0 {
-		return pending
-	}
-	head = strings.TrimSpace(head)
-	deferred := map[string]bool{}
-	for _, obs := range observations {
-		if !strings.EqualFold(strings.TrimSpace(obs.HeadSHA), head) {
-			continue
-		}
-		switch obs.State {
-		case db.FindingDeferred:
-			deferred[obs.FindingUID] = true
-		case db.FindingOpen:
-			deferred[obs.FindingUID] = false
-		}
-	}
-	kept := make([]LedgerObligation, 0, len(pending))
-	for _, obligation := range pending {
-		if deferred[obligation.FindingUID] {
-			continue
-		}
-		kept = append(kept, obligation)
-	}
-	return kept
-}
-
-// recordsStopRoundDeferrals reports whether the writer records this verdict's
-// filed stop-round deferrals as 'deferred' ledger observations: a stop-round
-// stamp with at least one filed issue, on a review that did not fail (a failed
-// job is not a verdict) and is not a post-merge review (whose head already
-// shipped, so it has no merge to discharge).
-func recordsStopRoundDeferrals(job db.Job, payload JobPayload, filed map[int]string) bool {
-	stamp := payload.Result.RoundCap
-	return stamp != nil && stamp.Stop > 0 && len(filed) > 0 &&
-		job.State != string(JobFailed) && !payload.PostMergeReview
-}
-
-// stopRoundDeferralObservation is the 'deferred' ledger row for the finding raw
-// that this verdict's stop round filed into url: it continues the finding's
-// prior uid at head, and its rationale names the issue. ok is false when the
-// verdict records no deferrals or the finding continues no uid (a new finding
-// has nothing to discharge).
-func stopRoundDeferralObservation(job db.Job, payload JobPayload, raw json.RawMessage, head, repo, url string) (db.ReviewFindingObservation, bool) {
-	if !recordsStopRoundDeferrals(job, payload, map[int]string{0: url}) {
-		return db.ReviewFindingObservation{}, false
-	}
-	wire, err := decodeReviewFinding(raw)
-	if err != nil || strings.TrimSpace(wire.ContinuesUID) == "" {
-		return db.ReviewFindingObservation{}, false
+// It reads ONE verdict and decides nothing about order: the merge gate calls it
+// only for the active (unsuperseded) succeeded pre-merge reviews at the head it
+// evaluates, so which verdicts count is the gate's own verdict selection.
+func stopRoundDischarges(discharged map[string]bool, repo string, payload JobPayload) {
+	if payload.Result == nil || payload.PostMergeReview {
+		return
 	}
 	stamp := payload.Result.RoundCap
-	return db.ReviewFindingObservation{
-		ContinuesUID: strings.TrimSpace(wire.ContinuesUID),
-		Repo:         repo,
-		PullRequest:  int64(payload.PullRequest),
-		HeadSHA:      head,
-		ObserverJob:  job.ID,
-		SourceJob:    job.ID,
-		State:        db.FindingDeferred,
-		Severity:     strings.ToUpper(strings.TrimSpace(wire.Severity)),
-		RoundLabel:   strings.TrimSpace(wire.ID),
-		Title:        firstNonEmptyLedgerText(strings.TrimSpace(wire.Title), strings.TrimSpace(wire.Summary)),
-		EvidenceKind: db.EvidenceQuoted,
-		Rationale:    fmt.Sprintf("deferred at this head by the review %s (round %d), issue %s", stamp.stage(), stamp.Round, url),
-	}, true
+	if stamp == nil || stamp.Stop <= 0 {
+		return
+	}
+	for index := range stamp.FiledIssues() {
+		if index < 0 || index >= len(payload.Result.Findings) {
+			continue
+		}
+		wire, err := decodeReviewFinding(payload.Result.Findings[index])
+		if err != nil || strings.TrimSpace(wire.ContinuesUID) == "" {
+			continue
+		}
+		discharged[db.QualifyFindingUID(repo, wire.ContinuesUID)] = true
+	}
 }

@@ -613,49 +613,77 @@ func runStopRoundReviewIntoLedger(t *testing.T, store *db.Store, id, head, outpu
 	return payload
 }
 
-// A locatorless prior P1 that the stop round at head H deferred into its filed
-// issue no longer holds the merge at H, and still holds it at any other head.
-func TestReviewStopRoundDeferredLocatorlessContinuationIsDischargedAtItsHead(t *testing.T) {
-	ctx := context.Background()
-	store := openEngineStore(t)
-	const head = "2222222222222222222222222222222222222222"
-	const otherHead = "3333333333333333333333333333333333333333"
-	uid := seedLocatorlessPriorP1(t, store, "1111111111111111111111111111111111111111")
-	if err := EnsureLedgerObligationsObserved(ctx, store, roundCapRepo, 7, head, LedgerScope{}); err == nil || !strings.Contains(err.Error(), uid) {
-		t.Fatalf("before the stop round the prior P1 must hold the merge, got %v", err)
-	}
-	seedReviewedHeads(t, store, "h1", "h2", "h3", "h4", "h5")
-	payload := runStopRoundReviewIntoLedger(t, store, "stop-continuation", head, stopRoundContinuation(uid, "", false), &roundCapFiler{})
-	if url, filed := payload.Result.RoundCap.FiledIssue(0); !filed || payload.Result.RoundCap.Stop != 6 || url != "https://github.com/gitmoot/gitmoot/issues/901" {
-		t.Fatalf("stamp = %+v, want the continuation deferred at stop round 6 into issue 901", payload.Result.RoundCap)
-	}
-	if err := EnsureLedgerObligationsObserved(ctx, store, roundCapRepo, 7, head, LedgerScope{}); err != nil {
-		t.Fatalf("a locatorless continuation the stop round filed at %s still holds the merge there: %v", head, err)
-	}
-	if err := EnsureLedgerObligationsObserved(ctx, store, roundCapRepo, 7, otherHead, LedgerScope{}); err == nil || !strings.Contains(err.Error(), uid) {
-		t.Fatalf("a deferral at %s must not discharge %s at %s, got %v", head, uid, otherHead, err)
+// stopRoundGate runs the production merge gate for the round-cap PR at head.
+func stopRoundGate(t *testing.T, store *db.Store, head string) error {
+	t.Helper()
+	return (PolicyMergeGate{Store: store}).ensureFinalReviewCaptured(context.Background(), MergeRequest{
+		Repo: roundCapRepo, PullRequest: 7,
+	}, head)
+}
+
+// seedStopRoundImplementer records who implemented the round-cap PR, so the
+// gate's independence check is satisfied and only the ledger and the verdicts
+// at the head can refuse.
+func seedStopRoundImplementer(t *testing.T, store *db.Store) {
+	t.Helper()
+	seedMergeGateFixtureAgent(t, store, "implementer")
+	insertCompletedJob(t, store, db.Job{ID: "stop-implement", Agent: "implementer", Type: "implement"}, JobPayload{
+		Repo: roundCapRepo, PullRequest: 7, Result: &AgentResult{Decision: "implemented", Summary: "implemented"},
+	})
+}
+
+// requireLedgerRefusal fails unless err is the findings ledger refusing uid.
+func requireLedgerRefusal(t *testing.T, err error, uid, why string) {
+	t.Helper()
+	if err == nil || !strings.Contains(err.Error(), "findings ledger") || !strings.Contains(err.Error(), uid) {
+		t.Fatalf("%s: want the findings ledger to refuse %s, got %v", why, uid, err)
 	}
 }
 
-// A stop-round deferral on an OLDER head, written after a newer head recorded
-// the uid open as a regression, does not discharge the newer head.
-func TestReviewStopRoundLateOlderHeadDeferralDoesNotDischargeNewerHead(t *testing.T) {
-	ctx := context.Background()
-	store := openEngineStore(t)
-	const olderHead = "4444444444444444444444444444444444444444"
-	const newerHead = "5555555555555555555555555555555555555555"
-	uid := seedLocatorlessPriorP1(t, store, "1111111111111111111111111111111111111111")
-	seedReviewedHeads(t, store, "h1", "h2", "h3", "h4", "h5")
-	newer := runStopRoundReviewIntoLedger(t, store, "stop-newer", newerHead, stopRoundContinuation(uid, "a.go", true), &roundCapFiler{})
-	if newer.Result.RoundCap != nil {
-		t.Fatalf("newer-head stamp = %+v, want none: the regression keeps blocking", newer.Result.RoundCap)
+// requireVerdictRefusal fails unless err is the gate's blocking-verdict check,
+// reached because the ledger no longer holds the merge.
+func requireVerdictRefusal(t *testing.T, err error, why string) {
+	t.Helper()
+	if err == nil || !strings.Contains(err.Error(), "blocking result") || strings.Contains(err.Error(), "findings ledger") {
+		t.Fatalf("%s: want the blocking-verdict refusal, got %v", why, err)
 	}
-	older := runStopRoundReviewIntoLedger(t, store, "stop-older-late", olderHead, stopRoundContinuation(uid, "a.go", false), &roundCapFiler{})
-	if _, filed := older.Result.RoundCap.FiledIssue(0); !filed {
-		t.Fatalf("older-head stamp = %+v, want the continuation deferred", older.Result.RoundCap)
-	}
-	if err := EnsureLedgerObligationsObserved(ctx, store, roundCapRepo, 7, newerHead, LedgerScope{}); err == nil || !strings.Contains(err.Error(), uid) {
-		t.Fatalf("a late deferral at the older head erased the open regression of %s at the newer head, got %v", uid, err)
+}
+
+// A locatorless prior P1 that the stop round at head H deferred into its filed
+// issue no longer holds the merge at H, and still holds it at any other head.
+// The short "#N-fM" citation discharges the same uid as the full one.
+func TestReviewStopRoundDeferredLocatorlessContinuationIsDischargedAtItsHead(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		short bool
+	}{
+		{name: "full uid"},
+		{name: "short #N-fM uid", short: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := openEngineStore(t)
+			const head = "2222222222222222222222222222222222222222"
+			const otherHead = "3333333333333333333333333333333333333333"
+			uid := seedLocatorlessPriorP1(t, store, "1111111111111111111111111111111111111111")
+			seedStopRoundImplementer(t, store)
+			cited := uid
+			if tc.short {
+				cited = strings.TrimPrefix(uid, roundCapRepo)
+				if !strings.HasPrefix(cited, "#") {
+					t.Fatalf("short uid = %q, want a # prefix", cited)
+				}
+			}
+			requireLedgerRefusal(t, stopRoundGate(t, store, head), uid, "before the stop round")
+			seedReviewedHeads(t, store, "h1", "h2", "h3", "h4", "h5")
+			payload := runStopRoundReviewIntoLedger(t, store, "stop-continuation", head, stopRoundContinuation(cited, "", false), &roundCapFiler{})
+			if filed := payload.Result.RoundCap.FiledIssues(); payload.Result.RoundCap.Stop != 6 || filed[0] != "https://github.com/gitmoot/gitmoot/issues/901" {
+				t.Fatalf("stamp = %+v, want the continuation deferred at stop round 6 into issue 901", payload.Result.RoundCap)
+			}
+			if err := stopRoundGate(t, store, head); err != nil {
+				t.Fatalf("a locatorless continuation the stop round filed at %s still holds the merge there: %v", head, err)
+			}
+			requireLedgerRefusal(t, stopRoundGate(t, store, otherHead), uid, "a deferral at another head")
+		})
 	}
 }
 
@@ -671,16 +699,19 @@ func TestReviewStopRoundDeferralWithoutIssueURLDoesNotDischarge(t *testing.T) {
 		job := db.Job{ID: "stop-no-url", Agent: "audit", Type: "review", Repo: roundCapRepo, PullRequest: 7}
 		payload := JobPayload{Repo: roundCapRepo, PullRequest: 7, HeadSHA: head, Result: &AgentResult{
 			Decision: "changes_requested", Severity: "P1", Summary: "stop round", Evidence: "static_only",
-			Findings: []json.RawMessage{json.RawMessage(`{"severity":"P1","title":"parser still drops the last row","detail":"unchanged","file":"a.go","line":3,"continues_uid":"` + uid + `"}`)},
+			Findings: []json.RawMessage{json.RawMessage(`{"severity":"P1","title":"parser still drops the last row","detail":"unchanged","continues_uid":"` + uid + `"}`)},
 			RoundCap: &ReviewRoundCap{Round: 6, Cap: 4, Stop: 6, Deferred: []int{0}, Issues: []string{" "}},
 		}}
 		insertCompletedJob(t, store, job, payload)
 		if err := testEngine(store).RecordReviewFindingsToLedger(ctx, job, payload); err != nil {
 			t.Fatalf("RecordReviewFindingsToLedger: %v", err)
 		}
-		if err := EnsureLedgerObligationsObserved(ctx, store, roundCapRepo, 7, head, LedgerScope{}); err == nil || !strings.Contains(err.Error(), uid) {
-			t.Fatalf("a deferral with no issue URL discharged %s, got %v", uid, err)
+		discharged := map[string]bool{}
+		stopRoundDischarges(discharged, roundCapRepo, payload)
+		if len(discharged) != 0 {
+			t.Fatalf("a deferral with no issue URL discharged %v", discharged)
 		}
+		requireLedgerRefusal(t, stopRoundGate(t, store, head), uid, "a deferral with no issue URL")
 	})
 
 	t.Run("filing that returns no URL", func(t *testing.T) {
@@ -691,9 +722,7 @@ func TestReviewStopRoundDeferralWithoutIssueURLDoesNotDischarge(t *testing.T) {
 		if payload.Result.RoundCap != nil || payload.Result.Decision != "changes_requested" {
 			t.Fatalf("result = %+v, want no stamp and changes_requested when the issue has no URL", payload.Result)
 		}
-		if err := EnsureLedgerObligationsObserved(ctx, store, roundCapRepo, 7, head, LedgerScope{}); err == nil || !strings.Contains(err.Error(), uid) {
-			t.Fatalf("an unfiled deferral discharged %s, got %v", uid, err)
-		}
+		requireLedgerRefusal(t, stopRoundGate(t, store, head), uid, "an unfiled deferral")
 	})
 }
 
@@ -717,221 +746,147 @@ func TestReviewStopRoundIssueRendersARationaleOnlyFinding(t *testing.T) {
 	}
 }
 
-// When an earlier stop-round review at head H failed to file its follow-up
-// issue (leaving an open ledger row at H) and a newer stop-round review at H
-// files the issue, the newer verdict supersedes the older open row and
-// discharges the obligation at H.
-func TestReviewStopRoundSameHeadRefileDischargesPriorFailedOpenRow(t *testing.T) {
-	for _, tc := range []struct {
-		name     string
-		shortUID bool
-	}{
-		{name: "full uid", shortUID: false},
-		{name: "short #N-fM uid", shortUID: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			ctx := context.Background()
-			store := openEngineStore(t)
-			const head = "7777777777777777777777777777777777777777"
-			const otherHead = "7878787878787878787878787878787878787878"
-			uid := seedLocatorlessPriorP1(t, store, "1111111111111111111111111111111111111111")
-			cited := uid
-			if tc.shortUID {
-				cited = strings.TrimPrefix(uid, roundCapRepo)
-				if !strings.HasPrefix(cited, "#") {
-					t.Fatalf("short uid = %q, want # prefix", cited)
-				}
-			}
-			seedReviewedHeads(t, store, "h1", "h2", "h3", "h4", "h5")
-
-			// First attempt at head: issue filing fails, so the ledger records uid open at head.
-			failed := runStopRoundReviewIntoLedger(t, store, "stop-z-failed", head, stopRoundContinuation(cited, "", false), &roundCapFiler{err: fmt.Errorf("github 502")})
-			if failed.Result.RoundCap != nil || failed.Result.Decision != "changes_requested" {
-				t.Fatalf("failed attempt = %+v, want no stamp and changes_requested", failed.Result)
-			}
-			if err := EnsureLedgerObligationsObserved(ctx, store, roundCapRepo, 7, head, LedgerScope{}); err == nil || !strings.Contains(err.Error(), uid) {
-				t.Fatalf("after failed filing, %s must still hold the merge at %s, got %v", uid, head, err)
-			}
-			setMergeGateJobTimestamps(t, store, "stop-z-failed", sameSecond)
-
-			// Second attempt at the same head, created in the SAME second (pinned)
-			// and with a lexicographically smaller ID, so only the monotonic job
-			// order (created_at, then rowid) can put it last: filing succeeds and
-			// folds to approved.
-			refiled := runStopRoundReviewIntoLedger(t, store, "stop-a-refiled", head, stopRoundContinuation(cited, "", false), &roundCapFiler{})
-			setMergeGateJobTimestamps(t, store, "stop-a-refiled", sameSecond)
-			if url, filed := refiled.Result.RoundCap.FiledIssue(0); !filed || refiled.Result.RoundCap.Stop != 6 || url != "https://github.com/gitmoot/gitmoot/issues/901" {
-				t.Fatalf("refiled stamp = %+v, want stop round 6 filed to issue 901", refiled.Result.RoundCap)
-			}
-			if got := effectiveReviewDecision(refiled.Result, "P1"); got != "approved" {
-				t.Fatalf("refiled effective decision = %q, want approved", got)
-			}
-			if err := EnsureLedgerObligationsObserved(ctx, store, roundCapRepo, 7, head, LedgerScope{}); err != nil {
-				t.Fatalf("newer stop-round deferral at %s did not discharge prior failed-filing open row for %s: %v", head, uid, err)
-			}
-			if err := EnsureLedgerObligationsObserved(ctx, store, roundCapRepo, 7, otherHead, LedgerScope{}); err == nil || !strings.Contains(err.Error(), uid) {
-				t.Fatalf("same-head refile at %s must not discharge %s at %s, got %v", head, uid, otherHead, err)
-			}
-		})
-	}
-}
-
-// Reverse order at one head: an earlier stop-round deferral at head H is
-// overridden when a newer review at H records the same UID open as a
-// regression, so the merge gate must still block.
-func TestReviewStopRoundSameHeadLaterOpenBeatsEarlierDeferral(t *testing.T) {
-	ctx := context.Background()
-	store := openEngineStore(t)
+// A stop-round deferral of uid at H discharges it only while that verdict is
+// active at H. A later review at H that still reports uid as a regression
+// blocks: when it supersedes the deferral the ledger holds uid again, and when
+// the two cannot be ordered the deferral discharges uid but the regression's
+// own verdict refuses the merge.
+func TestReviewStopRoundLaterRegressionAtHeadBlocks(t *testing.T) {
 	const head = "8888888888888888888888888888888888888888"
-	uid := seedLocatorlessPriorP1(t, store, "1111111111111111111111111111111111111111")
-	seedReviewedHeads(t, store, "h1", "h2", "h3", "h4", "h5")
-
-	deferred := runStopRoundReviewIntoLedger(t, store, "stop-z-deferred", head, stopRoundContinuation(uid, "a.go", false), &roundCapFiler{})
-	if _, filed := deferred.Result.RoundCap.FiledIssue(0); !filed {
-		t.Fatalf("deferred stamp = %+v, want filed stop-round deferral", deferred.Result.RoundCap)
-	}
-	setMergeGateJobTimestamps(t, store, "stop-z-deferred", sameSecond)
-	if err := EnsureLedgerObligationsObserved(ctx, store, roundCapRepo, 7, head, LedgerScope{}); err != nil {
-		t.Fatalf("before regression, stop-round deferral at %s must discharge %s: %v", head, uid, err)
-	}
-
-	regression := runStopRoundReviewIntoLedger(t, store, "stop-a-regression", head, stopRoundContinuation(uid, "a.go", true), &roundCapFiler{})
-	if regression.Result.RoundCap != nil {
-		t.Fatalf("regression stamp = %+v, want none", regression.Result.RoundCap)
-	}
-	setMergeGateJobTimestamps(t, store, "stop-a-regression", sameSecond)
-	if err := EnsureLedgerObligationsObserved(ctx, store, roundCapRepo, 7, head, LedgerScope{}); err == nil || !strings.Contains(err.Error(), uid) {
-		t.Fatalf("newer open regression at %s must override earlier deferral of %s, got %v", head, uid, err)
-	}
-}
-
-// sameSecond pins jobs to one created_at/updated_at so a same-head test proves
-// the gate's order breaks timestamp ties by insertion, not by job id.
-const sameSecond = "2026-01-02 03:04:05"
-
-// An open row at head from a review job that FAILED, followed by a succeeded
-// stop-round filing at head, is older than the filing on the one job order, so
-// the filing discharges the uid. A failed job is not a verdict, but its open
-// row is still an event placed at its job.
-func TestReviewStopRoundFailedJobOpenRowThenLaterFilingDischarges(t *testing.T) {
-	ctx := context.Background()
-	store := openEngineStore(t)
-	const head = "9999999999999999999999999999999999999999"
-	uid := seedLocatorlessPriorP1(t, store, "1111111111111111111111111111111111111111")
-	seedReviewedHeads(t, store, "h1", "h2", "h3", "h4", "h5")
-
-	seedMergeGateFixtureAgent(t, store, "audit")
-	encoded, err := marshalPayload(JobPayload{Repo: roundCapRepo, PullRequest: 7, HeadSHA: head})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := store.CreateJobWithEvent(ctx, db.Job{
-		ID: "stop-z-failed-job", Agent: "audit", Type: "review", State: string(JobFailed),
-		Repo: roundCapRepo, PullRequest: 7, Payload: encoded,
-	}, db.JobEvent{Kind: string(JobFailed), Message: "runtime crashed"}); err != nil {
-		t.Fatalf("CreateJobWithEvent: %v", err)
-	}
-	observed, err := store.RecordReviewFindingObservation(ctx, db.ReviewFindingObservation{
-		Repo: roundCapRepo, PullRequest: 7, HeadSHA: head, ObserverJob: "stop-z-failed-job", SourceJob: "stop-z-failed-job",
-		ContinuesUID: uid, State: db.FindingOpen, Severity: "P1", Title: "parser still drops the last row", EvidenceKind: db.EvidenceQuoted,
-	})
-	if err != nil || observed != uid {
-		t.Fatalf("failed job's open row = %q, %v; want it to continue %s", observed, err, uid)
-	}
-	setMergeGateJobTimestamps(t, store, "stop-z-failed-job", sameSecond)
-	if err := EnsureLedgerObligationsObserved(ctx, store, roundCapRepo, 7, head, LedgerScope{}); err == nil || !strings.Contains(err.Error(), uid) {
-		t.Fatalf("before the filing, %s must hold the merge at %s, got %v", uid, head, err)
-	}
-
-	filed := runStopRoundReviewIntoLedger(t, store, "stop-a-filed", head, stopRoundContinuation(uid, "", false), &roundCapFiler{})
-	setMergeGateJobTimestamps(t, store, "stop-a-filed", sameSecond)
-	if _, ok := filed.Result.RoundCap.FiledIssue(0); !ok {
-		t.Fatalf("filed stamp = %+v, want a filed stop-round deferral", filed.Result.RoundCap)
-	}
-	if err := EnsureLedgerObligationsObserved(ctx, store, roundCapRepo, 7, head, LedgerScope{}); err != nil {
-		t.Fatalf("a failed job's older open row at %s vetoed the later filing of %s: %v", head, uid, err)
-	}
-}
-
-// FiledIssue and the per-verdict FiledIssues lookup read a stamp by the same
-// rules: the first pair naming an index wins and a blank URL is not filed.
-func TestRoundCapStampPairWalkFirstIndexWinsAndBlankIsUnfiled(t *testing.T) {
-	stamp := &ReviewRoundCap{Stop: 6, Deferred: []int{0, 1, 0, 2, 1}, Issues: []string{"u0", " ", "dup0", "u2", "dup1"}}
-	visited := stamp.FiledIssues()
-	for index, want := range map[int]string{0: "u0", 1: "", 2: "u2", 3: ""} {
-		url, filed := stamp.FiledIssue(index)
-		if url != want || filed != (want != "") || visited[index] != want {
-			t.Fatalf("index %d: FiledIssue = %q,%t; walk = %q; want %q", index, url, filed, visited[index], want)
+	setup := func(t *testing.T) (*db.Store, string) {
+		t.Helper()
+		store := openEngineStore(t)
+		uid := seedLocatorlessPriorP1(t, store, "1111111111111111111111111111111111111111")
+		seedStopRoundImplementer(t, store)
+		seedReviewedHeads(t, store, "h1", "h2", "h3", "h4", "h5")
+		deferred := runStopRoundReviewIntoLedger(t, store, "stop-deferred", head, stopRoundContinuation(uid, "a.go", false), &roundCapFiler{})
+		if _, filed := deferred.Result.RoundCap.FiledIssues()[0]; !filed {
+			t.Fatalf("deferred stamp = %+v, want a filed stop-round deferral", deferred.Result.RoundCap)
 		}
+		setMergeGateJobTimestamps(t, store, "stop-deferred", sameSecond)
+		if err := stopRoundGate(t, store, head); err != nil {
+			t.Fatalf("before the regression, the deferral at %s must discharge %s: %v", head, uid, err)
+		}
+		regression := runStopRoundReviewIntoLedger(t, store, "stop-regression", head, stopRoundContinuation(uid, "a.go", true), &roundCapFiler{})
+		if regression.Result.RoundCap != nil {
+			t.Fatalf("regression stamp = %+v, want none: a regression keeps blocking", regression.Result.RoundCap)
+		}
+		return store, uid
 	}
-	if len(visited) != 2 {
-		t.Fatalf("walk visited %v, want only indexes 0 and 2", visited)
+
+	t.Run("recorded after the deferral", func(t *testing.T) {
+		store, uid := setup(t)
+		setMergeGateJobTimestamps(t, store, "stop-regression", laterSecond)
+		requireLedgerRefusal(t, stopRoundGate(t, store, head), uid, "the regression superseded the deferral")
+	})
+	t.Run("not ordered against the deferral", func(t *testing.T) {
+		store, _ := setup(t)
+		setMergeGateJobTimestamps(t, store, "stop-regression", sameSecond)
+		requireVerdictRefusal(t, stopRoundGate(t, store, head), "both verdicts are active at the head")
+	})
+}
+
+// sameSecond and laterSecond pin job created_at/updated_at so the gate's own
+// supersession decides which verdicts at a head are active.
+const (
+	sameSecond  = "2026-01-02 03:04:05"
+	laterSecond = "2026-01-02 03:04:09"
+)
+
+// FiledIssues reads a stamp's pairs: the first pair naming an index wins and a
+// blank or missing URL is not filed, even when a later pair repeats the index
+// with a URL.
+func TestRoundCapFiledIssuesFirstIndexWinsAndBlankIsUnfiled(t *testing.T) {
+	stamp := &ReviewRoundCap{Stop: 6, Deferred: []int{0, 1, 0, 2, 1, 3}, Issues: []string{"u0", " ", "dup0", " u2 ", "dup1"}}
+	filed := stamp.FiledIssues()
+	if len(filed) != 2 || filed[0] != "u0" || filed[2] != "u2" {
+		t.Fatalf("FiledIssues = %v, want only 0:u0 and 2:u2", filed)
+	}
+	var none *ReviewRoundCap
+	if got := none.FiledIssues(); got == nil || len(got) != 0 {
+		t.Fatalf("nil stamp FiledIssues = %v, want an empty map", got)
 	}
 }
 
 // `gitmoot job retry A` re-runs A under the same job id and keeps its
-// created_at. Review A fails at H; review B then records the uid open at H; A
-// is retried and its stop round files the issue. The filing is the newest event
-// at H, so the uid is discharged there, whatever A's job row says about when A
-// was created (#2814 round 5).
-func TestReviewStopRoundRetriedJobFilingAfterOpenObservationDischarges(t *testing.T) {
-	ctx := context.Background()
-	store := openEngineStore(t)
+// created_at. Review A fails at H; review B then records the uid open at H (its
+// own filing failed, so it blocks); A is retried and its stop round files the
+// issue. Whether that discharges the uid is the gate's own supersession: the
+// merge goes through only when A supersedes B, and otherwise B refuses it.
+func TestReviewStopRoundRetriedJobFilingDischargesOnlyThroughSupersession(t *testing.T) {
 	const head = "abababababababababababababababababababab"
-	const otherHead = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
-	uid := seedLocatorlessPriorP1(t, store, "1111111111111111111111111111111111111111")
-	seedReviewedHeads(t, store, "h1", "h2", "h3", "h4", "h5")
+	setup := func(t *testing.T) (*db.Store, string) {
+		t.Helper()
+		ctx := context.Background()
+		store := openEngineStore(t)
+		uid := seedLocatorlessPriorP1(t, store, "1111111111111111111111111111111111111111")
+		seedStopRoundImplementer(t, store)
+		seedReviewedHeads(t, store, "h1", "h2", "h3", "h4", "h5")
+		filer := &roundCapFiler{}
+		mailbox := Mailbox{
+			store:               store,
+			resultCheckMode:     ResultChecksOff,
+			reviewRoundLimits:   func(string) (int, int) { return 4, 6 },
+			reviewFollowUpIssue: filer.file,
+		}
+		agent := shellAgent()
+		agent.Role = "reviewer"
+		if _, err := mailbox.Enqueue(ctx, JobRequest{ID: "stop-retried", Agent: "audit", Action: "review", Repo: roundCapRepo,
+			PullRequest: 7, HeadSHA: head, ReviewRequester: "gitmoot"}); err != nil {
+			t.Fatalf("Enqueue: %v", err)
+		}
+		_, _ = mailbox.Run(ctx, "stop-retried", agent, &fakeDelivery{err: fmt.Errorf("runtime crashed")})
+		if job, err := store.GetJob(ctx, "stop-retried"); err != nil || job.State != string(JobFailed) {
+			t.Fatalf("first attempt = %+v, %v; want a failed job", job, err)
+		}
 
-	filer := &roundCapFiler{}
-	mailbox := Mailbox{
-		store:               store,
-		resultCheckMode:     ResultChecksOff,
-		reviewRoundLimits:   func(string) (int, int) { return 4, 6 },
-		reviewFollowUpIssue: filer.file,
-	}
-	agent := shellAgent()
-	agent.Role = "reviewer"
-	if _, err := mailbox.Enqueue(ctx, JobRequest{ID: "stop-retried", Agent: "audit", Action: "review", Repo: roundCapRepo,
-		PullRequest: 7, HeadSHA: head, ReviewRequester: "gitmoot"}); err != nil {
-		t.Fatalf("Enqueue: %v", err)
-	}
-	_, _ = mailbox.Run(ctx, "stop-retried", agent, &fakeDelivery{err: fmt.Errorf("runtime crashed")})
-	if job, err := store.GetJob(ctx, "stop-retried"); err != nil || job.State != string(JobFailed) {
-		t.Fatalf("first attempt = %+v, %v; want a failed job", job, err)
+		open := runStopRoundReviewIntoLedger(t, store, "stop-open", head, stopRoundContinuation(uid, "", false), &roundCapFiler{err: fmt.Errorf("github 502")})
+		if open.Result.RoundCap != nil || open.Result.Decision != "changes_requested" {
+			t.Fatalf("open review = %+v, want no stamp and changes_requested: its filing failed", open.Result)
+		}
+
+		if _, err := RetryJob(ctx, store, "stop-retried"); err != nil {
+			t.Fatalf("RetryJob: %v", err)
+		}
+		if _, err := mailbox.Run(ctx, "stop-retried", agent, &fakeDelivery{outputs: []string{stopRoundContinuation(uid, "", false)}}); err != nil {
+			t.Fatalf("retry Run: %v", err)
+		}
+		retried, err := store.GetJob(ctx, "stop-retried")
+		if err != nil {
+			t.Fatal(err)
+		}
+		payload, err := unmarshalPayload(retried.Payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, filed := payload.Result.RoundCap.FiledIssues()[0]; !filed {
+			t.Fatalf("retried stamp = %+v, want a filed stop-round deferral", payload.Result.RoundCap)
+		}
+		if err := testEngine(store).RecordReviewFindingsToLedger(ctx, retried, payload); err != nil {
+			t.Fatalf("RecordReviewFindingsToLedger: %v", err)
+		}
+		return store, uid
 	}
 
-	open := runStopRoundReviewIntoLedger(t, store, "stop-open", head, stopRoundContinuation(uid, "", false), &roundCapFiler{err: fmt.Errorf("github 502")})
-	if open.Result.RoundCap != nil {
-		t.Fatalf("open review stamp = %+v, want none: its filing failed", open.Result.RoundCap)
-	}
-	if err := EnsureLedgerObligationsObserved(ctx, store, roundCapRepo, 7, head, LedgerScope{}); err == nil || !strings.Contains(err.Error(), uid) {
-		t.Fatalf("after the open observation, %s must hold the merge at %s, got %v", uid, head, err)
-	}
-
-	if _, err := RetryJob(ctx, store, "stop-retried"); err != nil {
-		t.Fatalf("RetryJob: %v", err)
-	}
-	if _, err := mailbox.Run(ctx, "stop-retried", agent, &fakeDelivery{outputs: []string{stopRoundContinuation(uid, "", false)}}); err != nil {
-		t.Fatalf("retry Run: %v", err)
-	}
-	retried, err := store.GetJob(ctx, "stop-retried")
-	if err != nil {
-		t.Fatal(err)
-	}
-	payload, err := unmarshalPayload(retried.Payload)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, filed := payload.Result.RoundCap.FiledIssue(0); !filed {
-		t.Fatalf("retried stamp = %+v, want a filed stop-round deferral", payload.Result.RoundCap)
-	}
-	if err := testEngine(store).RecordReviewFindingsToLedger(ctx, retried, payload); err != nil {
-		t.Fatalf("RecordReviewFindingsToLedger: %v", err)
-	}
-	if err := EnsureLedgerObligationsObserved(ctx, store, roundCapRepo, 7, head, LedgerScope{}); err != nil {
-		t.Fatalf("the retried job's filing at %s came after the open observation of %s and must discharge it: %v", head, uid, err)
-	}
-	if err := EnsureLedgerObligationsObserved(ctx, store, roundCapRepo, 7, otherHead, LedgerScope{}); err == nil || !strings.Contains(err.Error(), uid) {
-		t.Fatalf("a deferral at %s must not discharge %s at %s, got %v", head, uid, otherHead, err)
-	}
+	t.Run("retry recorded after the open review supersedes it", func(t *testing.T) {
+		store, uid := setup(t)
+		setMergeGateJobTimestamps(t, store, "stop-open", sameSecond)
+		setMergeGateJobRecordedTimes(t, store, "stop-retried", "2026-01-02 03:04:00", laterSecond)
+		if err := stopRoundGate(t, store, head); err != nil {
+			t.Fatalf("the retry superseded the open review, so its filing must discharge %s at %s: %v", uid, head, err)
+		}
+		requireLedgerRefusal(t, stopRoundGate(t, store, "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"), uid, "a deferral at another head")
+	})
+	t.Run("open review not ordered against the retry blocks by its verdict", func(t *testing.T) {
+		store, _ := setup(t)
+		setMergeGateJobTimestamps(t, store, "stop-open", sameSecond)
+		setMergeGateJobTimestamps(t, store, "stop-retried", sameSecond)
+		requireVerdictRefusal(t, stopRoundGate(t, store, head), "the open review is still active")
+	})
+	t.Run("open review recorded after the retry keeps the uid", func(t *testing.T) {
+		store, uid := setup(t)
+		setMergeGateJobRecordedTimes(t, store, "stop-retried", "2026-01-02 03:04:00", sameSecond)
+		setMergeGateJobTimestamps(t, store, "stop-open", laterSecond)
+		requireLedgerRefusal(t, stopRoundGate(t, store, head), uid, "the open review superseded the retry")
+	})
 }

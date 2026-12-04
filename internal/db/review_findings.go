@@ -39,13 +39,6 @@ const (
 	FindingAnswered   FindingState = "answered"
 	FindingWithdrawn  FindingState = "withdrawn"
 	FindingSuperseded FindingState = "superseded"
-	// FindingDeferred means "deferred AT THIS HEAD by the stop round into the
-	// follow-up issue its rationale names" (#2814). The ledger writer records it
-	// when a stop-round verdict defers a finding that continues a prior uid, so
-	// the discharge and the open observations it races share one append-only
-	// order (rowid). It is neither open nor a fix: it discharges the uid at its
-	// own head only, and every fold of the ledger across heads ignores it.
-	FindingDeferred FindingState = "deferred"
 )
 
 // EvidenceKind separates what a reviewer EXECUTED from what it merely REPEATED.
@@ -130,9 +123,6 @@ var (
 	ErrFindingRelevanceKey = errors.New("relevance keys must be path-like: a symbol key can never match a changed path")
 	// ErrFindingWithdrawReason rejects a reasonless withdrawal.
 	ErrFindingWithdrawReason = errors.New("a withdrawn finding requires a withdraw reason")
-	// ErrFindingDeferral rejects a stop-round deferral that is not QUOTED, does
-	// not continue a uid, or does not name its filed issue in the rationale.
-	ErrFindingDeferral = errors.New("a deferred finding requires QUOTED evidence, a continues_uid and a rationale naming the filed issue")
 	// ErrFindingObservedAt rejects a malformed caller timestamp.
 	ErrFindingObservedAt       = errors.New("observed_at must be RFC3339 when supplied")
 	ErrFindingUnknownContinues = errors.New("continues_uid does not name an existing finding")
@@ -277,15 +267,6 @@ func (s *Store) RecordReviewFindingObservation(ctx context.Context, obs ReviewFi
 		if strings.TrimSpace(obs.WithdrawReason) == "" {
 			return "", ErrFindingWithdrawReason
 		}
-	case FindingDeferred:
-		// A DEFERRAL ESTABLISHES NOTHING ABOUT THE CODE and cites no locator: it
-		// records that the stop round filed the finding's issue at this head. So
-		// it is QUOTED (whose claim: SourceJob), it continues an existing uid
-		// (a deferral of nothing is not a deferral) and its rationale names the
-		// issue.
-		if obs.EvidenceKind != EvidenceQuoted || strings.TrimSpace(obs.ContinuesUID) == "" || strings.TrimSpace(obs.Rationale) == "" {
-			return "", ErrFindingDeferral
-		}
 	default:
 		return "", fmt.Errorf("unknown finding state %q", obs.State)
 	}
@@ -321,7 +302,7 @@ func (s *Store) RecordReviewFindingObservation(ctx context.Context, obs ReviewFi
 	default:
 		return "", fmt.Errorf("unknown evidence kind %q", obs.EvidenceKind)
 	}
-	if obs.EvidenceKind == EvidenceQuoted && obs.State != FindingOpen && obs.State != FindingDeferred {
+	if obs.EvidenceKind == EvidenceQuoted && obs.State != FindingOpen {
 		return "", ErrFindingQuotedDischarge
 	}
 
@@ -437,7 +418,10 @@ func (s *Store) RecordReviewFindingObservation(ctx context.Context, obs ReviewFi
 		// still refused - a store that invented a uid would be worse than this bug
 		// - and the refusal now names every form it looked for, so the corrective
 		// spelling is in the error text instead of in someone's memory.
-		candidates := FindingUIDCandidates(repo, uid)
+		candidates := []string{uid}
+		if qualified := QualifyFindingUID(repo, uid); qualified != uid {
+			candidates = append(candidates, qualified)
+		}
 		resolved := ""
 		for _, candidate := range candidates {
 			var exists int
@@ -514,6 +498,20 @@ VALUES (?, ?, ?, ?, COALESCE(NULLIF(?, ''), strftime('%Y-%m-%dT%H:%M:%fZ','now')
 	return uid, nil
 }
 
+// QualifyFindingUID is the store's spelling rule for a continues_uid citation
+// (#1965): a repo-unqualified "#N-fM" names repo+"#N-fM"; any other citation
+// names itself. A minted uid always starts with its non-empty repo, so the
+// qualified form is the only one of a "#" citation that can name a finding.
+// Exported for the merge gate, which matches a stop-round deferral's citation
+// against ledger uids (#2814).
+func QualifyFindingUID(repo, citation string) string {
+	citation = strings.TrimSpace(citation)
+	if strings.HasPrefix(citation, "#") {
+		return strings.TrimSpace(repo) + citation
+	}
+	return citation
+}
+
 // quoteAll renders candidate uids for a refusal message so the caller can read
 // the exact spelling the store looked for, including the qualified form it
 // derived (#1965).
@@ -577,9 +575,6 @@ type ReviewFindingConsumption struct {
 	Answered   int    `json:"answered"`
 	Withdrawn  int    `json:"withdrawn"`
 	Superseded int    `json:"superseded"`
-	// Deferred counts stop-round deferral rows: each discharges its uid at its
-	// own head only, so it is counted apart from open and from the answers.
-	Deferred int `json:"deferred"`
 	// OpenAtCurrentHead and OpenAtEarlierHead partition Open. BOTH still block:
 	// LedgerObligationsAtHead gives an open finding the reason "still open"
 	// unconditionally, so a stale head does not make it stop counting. The split
@@ -615,7 +610,6 @@ SELECT f.repo,
 	SUM(CASE WHEN f.state = 'answered' THEN 1 ELSE 0 END),
 	SUM(CASE WHEN f.state = 'withdrawn' THEN 1 ELSE 0 END),
 	SUM(CASE WHEN f.state = 'superseded' THEN 1 ELSE 0 END),
-	SUM(CASE WHEN f.state = 'deferred' THEN 1 ELSE 0 END),
 	SUM(CASE WHEN f.state = 'open' AND p.head_sha != '' AND p.head_sha = f.head_sha THEN 1 ELSE 0 END),
 	SUM(CASE WHEN f.state = 'open' AND p.head_sha != '' AND p.head_sha != f.head_sha THEN 1 ELSE 0 END),
 	SUM(CASE WHEN f.state = 'open' AND COALESCE(p.head_sha, '') = '' THEN 1 ELSE 0 END)
@@ -632,7 +626,7 @@ ORDER BY f.repo`)
 	for rows.Next() {
 		var row ReviewFindingConsumption
 		if err := rows.Scan(&row.Repo, &row.Findings, &row.Open, &row.Answered, &row.Withdrawn,
-			&row.Superseded, &row.Deferred, &row.OpenAtCurrentHead, &row.OpenAtEarlierHead, &row.OpenHeadUnknown); err != nil {
+			&row.Superseded, &row.OpenAtCurrentHead, &row.OpenAtEarlierHead, &row.OpenHeadUnknown); err != nil {
 			return nil, err
 		}
 		out = append(out, row)
@@ -761,19 +755,4 @@ ORDER BY rowid`, []any{strings.TrimSpace(repo), pullRequest, observerJob, headSH
 			}
 			return obs, nil
 		})
-}
-
-// FindingUIDCandidates returns the candidate finding UIDs a continues_uid
-// citation may refer to in repo (#1965): the trimmed citation itself, plus
-// repo+uid when uid starts with "#". Returns nil when uid is blank.
-func FindingUIDCandidates(repo, uid string) []string {
-	uid = strings.TrimSpace(uid)
-	if uid == "" {
-		return nil
-	}
-	repo = strings.TrimSpace(repo)
-	if strings.HasPrefix(uid, "#") && repo != "" {
-		return []string{uid, repo + uid}
-	}
-	return []string{uid}
 }

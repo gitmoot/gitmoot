@@ -114,7 +114,7 @@ func TestAdvanceJobRefusesToRecordStaticOnlyAsExecuted(t *testing.T) {
 	// argument, because the first version failed and the failure was mine.
 	later := strings.Repeat("9", 40)
 	gone := LedgerScope{PathExistsAtHead: func(context.Context, string, string) (bool, error) { return false, nil }}
-	if err := EnsureLedgerObligationsObserved(ctx, store, "gitmoot/gitmoot", 1900, later, gone); err == nil {
+	if err := EnsureLedgerObligationsObserved(ctx, store, "gitmoot/gitmoot", 1900, later, gone, nil); err == nil {
 		t.Fatal("a static_only answer whose cited locator no longer exists still discharged the obligation at a later head; the locator-existence guard is not reaching this row")
 	}
 	// PASSING CASE FOR THE SAME ROW, so the guard is not satisfied by refusing
@@ -122,13 +122,13 @@ func TestAdvanceJobRefusesToRecordStaticOnlyAsExecuted(t *testing.T) {
 	// is the 58-percent-of-reviews case, and blocking it would rebuild the merge
 	// wedge that rounds 2 and 3 closed.
 	present := LedgerScope{PathExistsAtHead: func(context.Context, string, string) (bool, error) { return true, nil }}
-	if err := EnsureLedgerObligationsObserved(ctx, store, "gitmoot/gitmoot", 1900, later, present); err != nil {
+	if err := EnsureLedgerObligationsObserved(ctx, store, "gitmoot/gitmoot", 1900, later, present, nil); err != nil {
 		t.Fatalf("a static review that cited an existing locator was refused at a later head: %v", err)
 	}
 	// AND AT ITS OWN HEAD it discharges regardless, which is what makes the
 	// 58-percent case work: the overwhelming majority of real reviewers omit the
 	// evidence field, and they must still be able to answer a finding.
-	if err := EnsureLedgerObligationsObserved(ctx, store, "gitmoot/gitmoot", 1900, head, LedgerScope{}); err != nil {
+	if err := EnsureLedgerObligationsObserved(ctx, store, "gitmoot/gitmoot", 1900, head, LedgerScope{}, nil); err != nil {
 		t.Fatalf("a static review was refused at its OWN head: %v", err)
 	}
 }
@@ -188,7 +188,7 @@ func TestAdvanceJobStillRecordsExecutedForAnExecutedVerdict(t *testing.T) {
 	}
 	// AND IT MUST STILL DISCHARGE, which is the property a stricter rule is most
 	// likely to break.
-	if err := EnsureLedgerObligationsObserved(ctx, store, "gitmoot/gitmoot", 1901, head, LedgerScope{}); err != nil {
+	if err := EnsureLedgerObligationsObserved(ctx, store, "gitmoot/gitmoot", 1901, head, LedgerScope{}, nil); err != nil {
 		t.Fatalf("a genuinely EXECUTED answer failed to discharge its obligation: %v", err)
 	}
 }
@@ -260,13 +260,13 @@ func TestAdvanceJobLetsAnAbsentEvidenceReviewerDischargeViaAnExistingLocator(t *
 	// THE PROPERTY THAT MATTERS: with the cited locator present, it discharges.
 	present := LedgerScope{PathExistsAtHead: func(context.Context, string, string) (bool, error) { return true, nil }}
 	later := strings.Repeat("4", 40)
-	if err := EnsureLedgerObligationsObserved(ctx, store, "gitmoot/gitmoot", 1902, later, present); err != nil {
+	if err := EnsureLedgerObligationsObserved(ctx, store, "gitmoot/gitmoot", 1902, later, present, nil); err != nil {
 		t.Fatalf("THE WEDGE REBUILT: the 58-percent cohort could not discharge a finding it answered with an existing locator: %v", err)
 	}
 	// And the negative control on the same row, so the pass is not vacuous: with
 	// the locator gone it must re-arm.
 	gone := LedgerScope{PathExistsAtHead: func(context.Context, string, string) (bool, error) { return false, nil }}
-	if err := EnsureLedgerObligationsObserved(ctx, store, "gitmoot/gitmoot", 1902, later, gone); err == nil {
+	if err := EnsureLedgerObligationsObserved(ctx, store, "gitmoot/gitmoot", 1902, later, gone, nil); err == nil {
 		t.Fatal("a STATIC answer whose cited path is gone still discharged; the locator is not load-bearing")
 	}
 }
