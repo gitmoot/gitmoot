@@ -51,11 +51,24 @@ const (
 
 	// InteractiveMode is the interactionMode reported for interactive TUI sessions.
 	InteractiveMode = "INTERACTION_MODE_INTERACTIVE"
+
+	// MetadataProbeTimeout is the default budget for DefaultVerifyMetadata's
+	// `agy agentapi get-conversation-metadata` subprocess call.
+	MetadataProbeTimeout = 15 * time.Second
+	// registrationOverheadMargin covers `agy` CLI startup, procfs checks, and
+	// lock/file I/O around the metadata probe.
+	registrationOverheadMargin = 5 * time.Second
+	// RegistrationTimeout is the CLI deadline for opportunistic registration,
+	// explicit agy-register, and hook conversation pinning.
+	RegistrationTimeout = MetadataProbeTimeout + registrationOverheadMargin
+	// hookShutdownMargin gives Antigravity's hook runner headroom beyond
+	// RegistrationTimeout so the hook exits cleanly instead of being killed.
+	hookShutdownMargin = 10 * time.Second
 )
 
 // metadataProbeTimeout bounds DefaultVerifyMetadata's subprocess call.
 // Injectable as a var for fast subprocess timeout unit tests.
-var metadataProbeTimeout = 15 * time.Second
+var metadataProbeTimeout = MetadataProbeTimeout
 
 func parseProcCmdline(raw []byte) []string {
 	raw = bytes.TrimRight(raw, "\x00")
@@ -70,20 +83,28 @@ func parseProcCmdline(raw []byte) []string {
 	return argv
 }
 
-// agyArgvHasPrintFlag reports whether an agy process argv contains a
-// non-interactive print-mode flag (-p, --print, --prompt, or =value forms).
-// Interactive flags (-i, --prompt-interactive) return false.
-func agyArgvHasPrintFlag(argv []string) bool {
+// agyArgvHasHeadlessFlag reports whether an agy process argv contains a
+// non-interactive flag: print-mode (-p, --print, --prompt, or =value forms) or
+// headless streaming (--input-format stream-json, --output-format stream-json,
+// or their =value forms). Interactive flags (-i, --prompt-interactive) return false.
+func agyArgvHasHeadlessFlag(argv []string) bool {
 	if len(argv) <= 1 {
 		return false
 	}
-	for _, arg := range argv[1:] {
+	args := argv[1:]
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
 		if arg == "--" {
 			break
 		}
 		if arg == "-p" || strings.HasPrefix(arg, "-p=") ||
 			arg == "--print" || strings.HasPrefix(arg, "--print=") ||
-			arg == "--prompt" || strings.HasPrefix(arg, "--prompt=") {
+			arg == "--prompt" || strings.HasPrefix(arg, "--prompt=") ||
+			arg == "--input-format=stream-json" ||
+			arg == "--output-format=stream-json" {
+			return true
+		}
+		if (arg == "--input-format" || arg == "--output-format") && i+1 < len(args) && args[i+1] == "stream-json" {
 			return true
 		}
 	}
@@ -487,12 +508,12 @@ const (
 	RegistrationValid
 )
 
-// LookupRegistration reads and classifies <dir>/<pid>.json for a live
+// lookupRegistration reads and classifies <dir>/<pid>.json for a live
 // (pid, startTimeTicks) pair. It returns (reg, RegistrationValid, nil) when a
 // trusted registration matches, (Registration{}, RegistrationMissing, nil) when
 // no file exists or the file is stale/incomplete for this process, and a
 // non-nil error on I/O, parse, symlink, or private-permission failures.
-func LookupRegistration(dir string, pid int, startTimeTicks uint64) (Registration, RegistrationStatus, error) {
+func lookupRegistration(dir string, pid int, startTimeTicks uint64) (Registration, RegistrationStatus, error) {
 	if strings.TrimSpace(dir) == "" || pid <= 0 || startTimeTicks == 0 {
 		return Registration{}, RegistrationMissing, errors.New("invalid registration lookup parameters")
 	}
@@ -520,7 +541,7 @@ func LookupRegistration(dir string, pid int, startTimeTicks uint64) (Registratio
 	return reg, RegistrationValid, nil
 }
 
-// HookConversationOptions configures HandleHookConversation and RecordHookConversation.
+// HookConversationOptions configures HandleHookConversation.
 type HookConversationOptions struct {
 	RegistryDir    string
 	PID            int
@@ -558,7 +579,7 @@ func HandleHookConversation(ctx context.Context, opts HookConversationOptions) (
 	}
 	observedAt := nowFn().UTC()
 
-	reg, status, err := LookupRegistration(opts.RegistryDir, opts.PID, opts.StartTimeTicks)
+	reg, status, err := lookupRegistration(opts.RegistryDir, opts.PID, opts.StartTimeTicks)
 	if err != nil {
 		return HookConversationResult{Status: RegistrationMissing}, err
 	}
@@ -658,15 +679,6 @@ func HandleHookConversation(ctx context.Context, opts HookConversationOptions) (
 		return HookConversationResult{Status: RegistrationValid}, err
 	}
 	return HookConversationResult{Status: RegistrationValid, Pinned: wrote}, nil
-}
-
-// RecordHookConversation updates <registry>/<pid>.conv.json when pid already
-// has a trusted registration matching startTime AND conversationID is verified
-// as an interactive top-level conversation (nestingDepth == 0) on pid's owned
-// language server.
-func RecordHookConversation(ctx context.Context, opts HookConversationOptions) (bool, error) {
-	res, err := HandleHookConversation(ctx, opts)
-	return res.Pinned, err
 }
 
 // DefaultVerifyMetadata runs `<agyBin> agentapi get-conversation-metadata <id>`

@@ -66,8 +66,9 @@ func FindAncestorAgyPID(startPID int) (int, uint64, error) {
 // IsInteractiveAgyProcess reports whether pid appears to be an interactive
 // `agy` seat eligible to register with Gitmoot. It checks locally via procfs
 // (no agentapi probe) that:
-//  1. /proc/<pid>/cmdline contains no print-mode flag (-p, --print, --prompt,
-//     or their =value forms; -i / --prompt-interactive remain interactive).
+//  1. /proc/<pid>/cmdline contains no headless flag (-p, --print, --prompt,
+//     --input-format stream-json, --output-format stream-json, or their =value
+//     forms; -i / --prompt-interactive remain interactive).
 //  2. /proc/<pid>/fd/0 resolves to a terminal character device (e.g. /dev/pts/*).
 func IsInteractiveAgyProcess(pid int) (bool, error) {
 	if pid <= 0 {
@@ -78,7 +79,7 @@ func IsInteractiveAgyProcess(pid int) (bool, error) {
 		return false, err
 	}
 	argv := parseProcCmdline(rawCmdline)
-	if len(argv) == 0 || agyArgvHasPrintFlag(argv) {
+	if len(argv) == 0 || agyArgvHasHeadlessFlag(argv) {
 		return false, nil
 	}
 	fd0Path := fmt.Sprintf("/proc/%d/fd/0", pid)

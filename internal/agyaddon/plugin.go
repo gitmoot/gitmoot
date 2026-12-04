@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 	"unicode"
 
 	"github.com/gitmoot/gitmoot/internal/shellquote"
@@ -30,7 +31,9 @@ const (
 	pluginManifestFile = "plugin.json"
 	hooksFile          = "hooks.json"
 	metaFile           = "gitmoot-plugin.meta.json"
-	hookTimeoutSeconds = 30
+	// hookTimeoutSeconds is rendered into hooks.json, derived from
+	// RegistrationTimeout + hookShutdownMargin rounded up to whole seconds.
+	hookTimeoutSeconds = int((RegistrationTimeout + hookShutdownMargin + time.Second - 1) / time.Second)
 )
 
 // Version identifies the plugin layout this binary installs. It changes when

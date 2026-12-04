@@ -13,7 +13,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/gitmoot/gitmoot/internal/agyaddon"
 	"github.com/gitmoot/gitmoot/internal/config"
@@ -23,10 +22,9 @@ import (
 const (
 	pluginAgy = "agy"
 	// agyRegistrationTimeout bounds opportunistic registration, explicit
-	// agy-register, and hook conversation pinning. It must exceed
-	// agyaddon's 15s metadata probe timeout because bare `agy` CLI startup
-	// can take 1.5–3s+ before the metadata RPC runs.
-	agyRegistrationTimeout = 20 * time.Second
+	// agy-register, and hook conversation pinning. Derived in agyaddon from
+	// MetadataProbeTimeout + margin so probe < CLI deadline < hook timeout.
+	agyRegistrationTimeout = agyaddon.RegistrationTimeout
 	// agyHookMaxInputBytes bounds hook stdin reads independently of
 	// agyaddon.MaxFileBytes (64 KiB for registry files) so long prompts in
 	// PreInvocation payloads are not rejected.
@@ -430,6 +428,11 @@ func runPluginAgyHook(args []string, stdout, stderr io.Writer) int {
 				convID != "" &&
 				isTopLevelAgyHookPayload(convID, payload.ParentConversationID, payload.RootConversationID) {
 				if interactive, err := agyIsInteractive(pid); err == nil && interactive {
+					// Residual case: agy 1.5.23 hook payloads carry no supported
+					// root/nesting signal, so a child conversation of an unregistered
+					// interactive parent may still see this nudge. Running it is
+					// harmless because `plugin agy-register`'s metadata check rejects
+					// nestingDepth > 0 and writes nothing.
 					nudge = true
 				}
 			}
