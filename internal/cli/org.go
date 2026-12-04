@@ -1737,7 +1737,7 @@ func resolveOrgRecycleTarget(ctx context.Context, store *db.Store, cfg config.Or
 		}
 	}
 	occupiedPaneIDs := make(map[string]string, len(snapshot.Agents))
-	for _, agent := range snapshot.Agents {
+	for _, agent := range restoredLiveAgents(snapshot.Agents) {
 		if agent.PaneID != "" {
 			occupiedPaneIDs[agent.PaneID] = agent.Name
 		}

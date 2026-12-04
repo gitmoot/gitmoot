@@ -943,6 +943,21 @@ func (c Client) HeadSHAAt(ctx context.Context, path string) (string, error) {
 	return NewClient(path, c.runner).HeadSHA(ctx)
 }
 
+// ObjectType is the type git records for the object rev names in this
+// repository ("commit", "tree", "blob" or "tag"), or "" when the object is
+// not present here or rev is not a usable revision.
+func (c Client) ObjectType(ctx context.Context, rev string) string {
+	rev = strings.TrimSpace(rev)
+	if rev == "" || strings.HasPrefix(rev, "-") {
+		return ""
+	}
+	result, err := c.run(ctx, "cat-file", "-t", rev)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(result.Stdout)
+}
+
 func (c Client) RevParse(ctx context.Context, rev string) (string, error) {
 	rev = strings.TrimSpace(rev)
 	if rev == "" {

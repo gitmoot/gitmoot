@@ -660,10 +660,16 @@ func TestHerdrOrgProviderTreatsUnrestoredPaneAsUnavailable(t *testing.T) {
 	if state := snapshot.States["enyo-worker"].State; state != org.StateUnknown {
 		t.Fatalf("unrestored seat state = %q, want unknown", state)
 	}
-	for _, agent := range snapshot.Agents {
-		if agent.PaneID == "w1:dead" {
-			t.Fatalf("unrestored agent listed as live: %+v", snapshot.Agents)
+	// The unrestored agent stays listed for name resolution (#2811), marked
+	// so that no consumer treats it as running.
+	var deadAgent *org.LiveAgent
+	for i := range snapshot.Agents {
+		if snapshot.Agents[i].PaneID == "w1:dead" {
+			deadAgent = &snapshot.Agents[i]
 		}
+	}
+	if deadAgent == nil || !deadAgent.Unrestored {
+		t.Fatalf("unrestored agent = %+v, want listed with Unrestored", snapshot.Agents)
 	}
 	if live := snapshot.PaneBindings["numbra"]; live.PaneID != "w1:live" || live.Unavailable {
 		t.Fatalf("running seat binding = %+v", live)

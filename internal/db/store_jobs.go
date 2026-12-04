@@ -131,6 +131,8 @@ func (s *Store) CreateJob(ctx context.Context, job Job) error {
 	// bound from jobRootID so the invariant (payload root when set, else
 	// self-root) holds regardless of caller. payload.RootJobID stays the value
 	// source of truth.
+	// The type is stored canonically (#2859): indexed reads match it exactly.
+	job.Type = strings.TrimSpace(job.Type)
 	projection := jobProjectionFromPayload(job.Payload)
 	_, err := s.db.ExecContext(ctx, `INSERT INTO jobs(id, agent, type, state, payload, model, result_hash, parent_job_id, delegation_id, delegation_depth, delegated_by, dispatched_by, root_id, workflow_id, repo, pull_request, blocker_retry_at, blocker_suggested_action, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)`,
@@ -168,6 +170,7 @@ func (s *Store) CreateJobWithEvent(ctx context.Context, job Job, event JobEvent,
 // See CreateJob: the same COALESCE(NULLIF(?,”), ?) bound to (payload.RootJobID,
 // job.ID) denormalizes the rootJobID() rule onto the indexed root_id column.
 func createJobWithEventTx(ctx context.Context, tx *sql.Tx, s *Store, job Job, event JobEvent, additionalEvents ...JobEvent) error {
+	job.Type = strings.TrimSpace(job.Type)
 	projection := jobProjectionFromPayload(job.Payload)
 	if _, err := tx.ExecContext(ctx, `INSERT INTO jobs(id, agent, type, state, payload, model, result_hash, parent_job_id, delegation_id, delegation_depth, delegated_by, dispatched_by, root_id, workflow_id, repo, pull_request, blocker_retry_at, blocker_suggested_action, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)`,
@@ -219,6 +222,7 @@ func (s *Store) CreateExternallyDrivenJobWithEvent(ctx context.Context, job Job,
 	}
 	defer tx.Rollback()
 
+	job.Type = strings.TrimSpace(job.Type)
 	projection := jobProjectionFromPayload(job.Payload)
 	if _, err := tx.ExecContext(ctx, `INSERT INTO jobs(id, agent, type, state, payload, model, result_hash, parent_job_id, delegation_id, delegation_depth, delegated_by, dispatched_by, root_id, workflow_id, repo, pull_request, blocker_retry_at, blocker_suggested_action, externally_driven, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, CURRENT_TIMESTAMP)`,

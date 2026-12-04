@@ -965,12 +965,12 @@ func TestOrgSeatStatusFailedCILookupRendersUnavailable(t *testing.T) {
 
 // An exact scope entry must not mask a wildcard that matched nothing (#2768).
 func TestSeatStatusScopeReposJudgesWildcardMatchesAlone(t *testing.T) {
-	scope := []string{"acme/widget", "other/*"}
-	repos, wildcards, matched := seatStatusScopeRepos(scope, []string{"acme/widget"})
-	if matched || len(repos) != 1 || repos[0].FullName() != "acme/widget" || len(wildcards) != 1 {
-		t.Fatalf("no wildcard match: repos=%v wildcards=%v matched=%v", repos, wildcards, matched)
+	parsed := splitSeatStatusScope([]string{"acme/widget", "other/*"})
+	repos, matched := parsed.expand([]string{"acme/widget"})
+	if matched || len(repos) != 1 || repos[0].FullName() != "acme/widget" || len(parsed.wildcards) != 1 {
+		t.Fatalf("no wildcard match: repos=%v wildcards=%v matched=%v", repos, parsed.wildcards, matched)
 	}
-	repos, _, matched = seatStatusScopeRepos(scope, []string{"acme/widget", "other/tool"})
+	repos, matched = parsed.expand([]string{"acme/widget", "other/tool"})
 	if !matched || len(repos) != 2 {
 		t.Fatalf("wildcard match: repos=%v matched=%v", repos, matched)
 	}

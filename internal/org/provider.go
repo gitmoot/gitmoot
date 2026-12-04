@@ -42,18 +42,24 @@ type Snapshot struct {
 	PaneBindings    map[string]PaneBinding     `json:"-"`
 	Panes           []LivePane                 `json:"-"`
 	Sessions        map[string]SessionActivity `json:"-"`
-	// Agents lists the live local, unarchived registered agents (#2502), so a
-	// seat whose agent was renamed can be recognised by pane and session.
+	// Agents lists the local, unarchived registered agents in a pane (#2502),
+	// so a seat whose agent was renamed can be recognised by pane and session.
+	// It is the set an "agent:NAME" binding resolves over, so a name is unique
+	// here exactly when the provider would resolve it (#2811); agents whose
+	// pane Herdr failed to restore are included with Unrestored set.
 	Agents []LiveAgent `json:"-"`
 }
 
 // LiveAgent is one registered agent as Herdr reports it. Session is the
 // agent's own session reference (omp's session file); with the pane it is the
 // identity that survives a rename, since Herdr has no stable agent id.
+// Unrestored means Herdr kept the pane but could not restart its process
+// (#2554): the agent still counts for name resolution, but is not live.
 type LiveAgent struct {
-	Name    string
-	PaneID  string
-	Session string
+	Name       string
+	PaneID     string
+	Session    string
+	Unrestored bool
 }
 
 // SessionActivity is the live, non-durable session metadata Herdr reports for a
@@ -72,14 +78,13 @@ type PaneBinding struct {
 	PaneID    string
 	Detail    string
 	Ambiguous bool
-	// AgentName, Session, SessionKind, and SessionLocalFile identify the
-	// registered agent an "agent:NAME" binding resolved to (#2502); empty for
-	// other bindings. SessionLocalFile is true only when the provider observed
-	// Session as a local file rather than a federated or opaque reference
-	// (#2785).
+	// AgentName, Session, and SessionLocalFile identify the registered agent
+	// an "agent:NAME" binding resolved to (#2502); empty for other bindings.
+	// SessionLocalFile is true only when the provider observed Session as a
+	// local file rather than a federated or opaque reference (#2785); the
+	// provider interprets its own session kinds and exposes only that answer.
 	AgentName        string
 	Session          string
-	SessionKind      string
 	SessionLocalFile bool
 	// Unavailable means Herdr still lists the bound agent but could not start
 	// its process (#2554); Detail carries Herdr's reason.

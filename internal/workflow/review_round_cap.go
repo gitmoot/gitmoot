@@ -381,7 +381,7 @@ func classifyReviewDeferral(result *AgentResult, deferFinding func(severity stri
 		if err != nil {
 			return roundCapSplit{}, false
 		}
-		if effectiveFindingState(wire, findingEvidenceKind(wire, ledgerFindingFile(wire), *result)) != db.FindingOpen {
+		if classifyLedgerFinding(wire, *result).state != db.FindingOpen {
 			continue
 		}
 		severity := strings.ToUpper(strings.TrimSpace(wire.Severity))

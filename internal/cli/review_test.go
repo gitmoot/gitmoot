@@ -1673,6 +1673,36 @@ func TestReviewStatusShowsBaseline(t *testing.T) {
 	}
 }
 
+// #2809: under blocking_severity P1 a P2 changes_requested verdict is an
+// approval with notes to the merge gate, and review status says so next to
+// the raw verdict instead of reading like a merge over a blocking review.
+func TestReviewStatusShowsTheEffectiveVerdict(t *testing.T) {
+	home, store, head := reviewRouterHome(t)
+	file, err := os.OpenFile(config.PathsForHome(home).ConfigFile, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := file.WriteString("\n[review]\nblocking_severity = \"P1\"\n"); err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	request, failure := runReviewRequestJSON(t, "--repo", "owner/repo", "--pr", "12", "--head", head, "--branch", "feature/review", "--home", home, "--json", "--role", "joltra")
+	if failure != "" {
+		t.Fatal(failure)
+	}
+	saveReviewRouterVerdictWith(t, store, request.JobID, "changes_requested", []string{"rename helper"})
+
+	var stdout, stderr bytes.Buffer
+	if code := runReview([]string{"status", "--repo", "owner/repo", "--pr", "12", "--home", home}, &stdout, &stderr); code != 0 {
+		t.Fatalf("review status exit=%d stderr=%q", code, stderr.String())
+	}
+	if want := "verdict=changes_requested (effective: approved with notes, P2 below blocking P1)"; !strings.Contains(stdout.String(), want) {
+		t.Fatalf("review status:\n%s\nwant %q", stdout.String(), want)
+	}
+}
+
 // Mutant (a) from the round-1 battery: `continue` -> `break` on the
 // not-a-follow-up arm. Needs TWO candidates where the NEWER is a non-ancestor
 // and the OLDER is an ancestor, which no earlier test exercised.

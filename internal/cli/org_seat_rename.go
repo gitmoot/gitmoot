@@ -27,6 +27,7 @@ func followRenamedOrgSeats(ctx context.Context, store *db.Store, configFile stri
 	if store == nil || configFile == "" {
 		return
 	}
+	agents := restoredLiveAgents(snapshot.Agents)
 	for _, role := range roles {
 		binding := strings.TrimSpace(role.Pane)
 		if binding == "" {
@@ -72,11 +73,11 @@ func followRenamedOrgSeats(ctx context.Context, store *db.Store, configFile stri
 				followSeatRename(ctx, store, configFile, role, name, renamed, known, stdout, now)
 				continue
 			}
-			if restartingInPlace(snapshot.Agents, known, now) {
+			if restartingInPlace(agents, known, now) {
 				continue
 			}
 		}
-		alertUnreachableSeat(ctx, store, role, name, known, found && known.AgentName == name, snapshot.Agents, stdout, now)
+		alertUnreachableSeat(ctx, store, role, name, known, found && known.AgentName == name, agents, stdout, now)
 	}
 }
 
@@ -201,14 +202,16 @@ func restartingInPlace(agents []org.LiveAgent, known db.OrgSeatAgentIdentity, no
 }
 
 // renamedSeatAgent returns the new name of the recorded agent when exactly one
-// live agent has its pane and session and that name resolves uniquely.
+// live agent has its pane and session and that name resolves uniquely. agents
+// is the provider's full list: uniqueness counts unrestored agents too, as
+// the binding resolver does (#2811), while only a live agent can match.
 func renamedSeatAgent(agents []org.LiveAgent, known db.OrgSeatAgentIdentity) (string, bool) {
 	if strings.TrimSpace(known.Session) == "" || strings.TrimSpace(known.PaneID) == "" {
 		return "", false
 	}
 	match := ""
 	for _, agent := range agents {
-		if agent.PaneID == known.PaneID && agent.Session == known.Session {
+		if !agent.Unrestored && agent.PaneID == known.PaneID && agent.Session == known.Session {
 			if match != "" {
 				return "", false
 			}
@@ -225,4 +228,16 @@ func renamedSeatAgent(agents []org.LiveAgent, known db.OrgSeatAgentIdentity) (st
 		}
 	}
 	return match, named == 1
+}
+
+// restoredLiveAgents is the provider's agents without those whose pane Herdr
+// failed to restore: the agents actually running.
+func restoredLiveAgents(agents []org.LiveAgent) []org.LiveAgent {
+	restored := make([]org.LiveAgent, 0, len(agents))
+	for _, agent := range agents {
+		if !agent.Unrestored {
+			restored = append(restored, agent)
+		}
+	}
+	return restored
 }

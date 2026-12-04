@@ -553,15 +553,6 @@ func (s seatStatusScope) expand(knownRepos []string) ([]github.Repository, bool)
 	return repos, wildcardMatched
 }
 
-// seatStatusScopeRepos returns the scope's exact repositories plus the known
-// repositories its wildcards match, the wildcards, and whether any known
-// repository matched a wildcard.
-func seatStatusScopeRepos(scope []string, knownRepos []string) ([]github.Repository, []string, bool) {
-	parsed := splitSeatStatusScope(scope)
-	repos, wildcardMatched := parsed.expand(knownRepos)
-	return repos, parsed.wildcards, wildcardMatched
-}
-
 func formatSeatStatusAge(createdAt string, now time.Time) string {
 	ts := parseSeatStatusTime(createdAt)
 	if ts.IsZero() {
