@@ -2485,6 +2485,7 @@ func runEnabledRepoWorkerTicksTracked(ctx context.Context, store *db.Store, work
 	// never sits in front of a repo that could have dispatched immediately.
 	var forced []db.Repo
 	refreshRemoteLaneCap(worker, tracker)
+	refreshDispatchLimits(worker, tracker, workers)
 	for _, repo := range repos {
 		if !repo.Enabled {
 			continue
@@ -3077,7 +3078,10 @@ func runQueuedJobsForRepoPool(ctx context.Context, worker jobWorker, limit int, 
 // the repo has no dispatch slots; the bound caps its FREQUENCY, not its size.
 //
 // A var, not a const, so tests can shorten it; production never reassigns it.
-var poolRequeryInterval = 2 * time.Second
+var poolRequeryInterval = poolRequeryDefaultInterval
+
+// poolRequeryDefaultInterval is poolRequeryInterval's production value.
+const poolRequeryDefaultInterval = 2 * time.Second
 
 // poolIsolationRetryBackoff / poolIsolationRetryBackoffMax pace a FAILING
 // allocatePoolIsolationWorktree retry inside one live pass. The retry cost is
@@ -3208,6 +3212,8 @@ func runQueuedJobsForRepoPoolTracked(ctx context.Context, worker jobWorker, limi
 	runtimeKeyMemo := map[string]string{}
 	done := make(chan finished, limit)
 	var firstErr error
+	// selectionStopped is set once firstErr ends selection for this pass.
+	selectionStopped := false
 
 	reap := func(f finished) {
 		delete(inflightCheckouts, f.checkoutKey)
@@ -3288,6 +3294,11 @@ func runQueuedJobsForRepoPoolTracked(ctx context.Context, worker jobWorker, limi
 
 		dispatched := 0
 		if firstErr == nil {
+			// #2827: dispatch under the latest sweep's limits, the ones this
+			// repo's waiter is judged by. A pass outlives sweeps, and with the
+			// limits it started under a warm --workers increase let its waiter
+			// keep a slot its own captured host cap never let it take.
+			limit, hostCap = tracker.dispatchLimits(repoFilter, limit, hostCap)
 			// Ask for the budget BEFORE the scan. A saturated repo (every slot taken,
 			// or the host-global remainder exhausted) cannot dispatch anything this
 			// pass, and the old order paid a full listPendingQueuedJobs store scan
@@ -3296,6 +3307,25 @@ func runQueuedJobsForRepoPoolTracked(ctx context.Context, worker jobWorker, limi
 			// just no longer re-scans a queue it is not allowed to draw from.
 			localBudget, remoteBudget, laneOn := laneBudgets(limit-running, hostCap, tracker)
 			slots := localBudget + remoteBudget
+			// #2827: the exception is a repo with room of its own and none on the
+			// host. It reads the queue once more to name the job it waits with
+			// (see noteHostSlotWaiter), so a freed host slot is kept for that job
+			// when it is the oldest waiting; while the waiter stands, a look only
+			// refreshes it. Without the waiter, the pass of a repo with work in
+			// flight took every freed slot first, and an idle repo's queued job,
+			// which this pass sees once per sweep, waited for hours. The read
+			// changes nothing (forDispatch=false): no host slot is free, so no
+			// job is routed, rewritten or isolated here; the pass that gets the
+			// slot applies routing on its dispatch scan. It is advisory, so a
+			// failed read names no waiter and leaves the pass running: the next
+			// look reads again, and a store that stays broken fails the pass on
+			// its dispatch scan once a slot frees.
+			if slots == 0 && limit-running > 0 && !tracker.touchHostWaiter(repoFilter) {
+				if waiting, err := listPendingQueuedJobs(ctx, worker, repoFilter, rootFilter, false); err == nil {
+					waiting = excludeBouncedBusy(ctx, worker, waiting, bouncedBusy, bouncedBusyRuntimes, runtimeKeyMemo)
+					noteHostSlotWaiter(ctx, worker.Store, tracker, hostCap, repoFilter, limit, laneOn, waiting)
+				}
+			}
 			pending := []db.Job(nil)
 			if slots > 0 {
 				scanned, err := listPendingQueuedJobs(ctx, worker, repoFilter, rootFilter, true)
@@ -3383,7 +3413,7 @@ func runQueuedJobsForRepoPoolTracked(ctx context.Context, worker jobWorker, limi
 					// beginWithin re-checks the host-global cap atomically with
 					// registration: a concurrent pass for another repo may have consumed
 					// the headroom this pass's slot computation saw.
-					admitted, onRemote := tracker.beginWithinLane(hostCap, queuedJobUsesRemoteLane(job), job.ID, repoFilter, checkoutKey, runtimeKey)
+					admitted, onRemote := tracker.beginWithinLane(hostCap, limit, queuedJobUsesRemoteLane(job), job.ID, jobQueueOrder(job), repoFilter, checkoutKey, runtimeKey)
 					if !admitted {
 						worker.Admission.Release(job.ID)
 						continue
@@ -3424,7 +3454,9 @@ func runQueuedJobsForRepoPoolTracked(ctx context.Context, worker jobWorker, limi
 				// on its next run. With a nil tracker the seed and live maps are the
 				// same object, so this is byte-identical to the historical pool.
 				for _, job := range remaining {
-					if running >= limit || tracker.total() >= hostCap {
+					// #2827: the admission predicate, before a worktree is allocated
+					// or the payload rewritten for a job beginWithin would refuse.
+					if running >= limit || !tracker.hostSlotFor(hostCap, repoFilter, job) {
 						break
 					}
 					payload, perr := daemonJobPayload(job)
@@ -3514,7 +3546,7 @@ func runQueuedJobsForRepoPoolTracked(ctx context.Context, worker jobWorker, limi
 					delete(isolationRetryNext, job.ID)
 					delete(isolationRetryDelay, job.ID)
 					delete(isolationSkipLogged, job.ID)
-					if !tracker.beginWithin(hostCap, iso.job.ID, repoFilter, iso.checkoutKey, iso.runtimeKey) {
+					if !tracker.beginWithin(hostCap, limit, iso.job.ID, jobQueueOrder(iso.job), repoFilter, iso.checkoutKey, iso.runtimeKey) {
 						worker.Admission.Release(iso.job.ID)
 						// Undo the allocation completely: the payload now points at the
 						// isolation worktree being removed, and the job stays queued — a
@@ -3542,7 +3574,16 @@ func runQueuedJobsForRepoPoolTracked(ctx context.Context, worker jobWorker, limi
 						done <- finished{jobID: iso.job.ID, checkoutKey: iso.checkoutKey, runtimeKey: iso.runtimeKey, worktreePath: iso.worktreePath, repoCheckout: iso.repoCheckout, runner: iso.runner, payloadBeforeIsolation: payloadBeforeIsolation, err: poolJobRunner(deliveryCtx, worker, iso.job)}
 					}()
 				}
+				noteHostSlotWaiter(ctx, worker.Store, tracker, hostCap, repoFilter, limit, laneOn, pending)
 			}
+		}
+		if firstErr != nil && !selectionStopped {
+			// #2827: from here on this pass only drains its workers and selects
+			// nothing, so its waiter would keep a slot no job of this repo takes
+			// (the repo gets no new pass while this one holds poolRuns). Drop it
+			// now, not when the last worker finishes.
+			selectionStopped = true
+			tracker.dropHostWaiter(repoFilter)
 		}
 
 		if inflight == 0 {

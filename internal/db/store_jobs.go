@@ -903,7 +903,7 @@ func (s *Store) SumJobTokensByRoot(ctx context.Context, rootID string) (int, err
 // listQueuedJobsForRepoSQL does: today's planner picks it unaided, but with a
 // repo bound idx_jobs_repo is a candidate, and it walks every job the repo has
 // ever had and sorts them.
-const listQueuedJobsSQL = `SELECT id, agent, type, state, payload, model, parent_job_id, delegation_id, delegation_depth, delegated_by, root_killed, input_tokens, output_tokens, repo, pull_request, root_id, lifecycle_generation
+const listQueuedJobsSQL = `SELECT id, agent, type, state, payload, model, parent_job_id, delegation_id, delegation_depth, delegated_by, root_killed, input_tokens, output_tokens, repo, pull_request, root_id, lifecycle_generation, created_at, rowid
 		FROM jobs INDEXED BY idx_jobs_queued_created
 		WHERE state = 'queued' AND externally_driven = 0
 		AND (? = '' OR repo = ? OR repo = '')
@@ -936,7 +936,9 @@ func (s *Store) ListQueuedJobs(ctx context.Context) ([]Job, error) {
 //
 // The denormalized repo, pull_request and root_id columns ride along so the
 // scheduler can scope and the review overlap hold (#2726) can match a queued
-// review to a running one without decoding payloads.
+// review to a running one without decoding payloads; created_at and rowid, the
+// queue's own order key, ride along so the scheduler can give a freed host
+// slot to the oldest job across repos (#2827).
 func (s *Store) ListQueuedJobsInScope(ctx context.Context, repo, root string) ([]Job, error) {
 	repo, root = strings.TrimSpace(repo), strings.TrimSpace(root)
 	rows, err := s.db.QueryContext(ctx, listQueuedJobsSQL, repo, repo, root, root, root)
@@ -948,7 +950,7 @@ func (s *Store) ListQueuedJobsInScope(ctx context.Context, repo, root string) ([
 	var jobs []Job
 	for rows.Next() {
 		var job Job
-		if err := rows.Scan(&job.ID, &job.Agent, &job.Type, &job.State, &job.Payload, &job.Model, &job.ParentJobID, &job.DelegationID, &job.DelegationDepth, &job.DelegatedBy, &job.RootKilled, &job.InputTokens, &job.OutputTokens, &job.Repo, &job.PullRequest, &job.RootID, &job.LifecycleGeneration); err != nil {
+		if err := rows.Scan(&job.ID, &job.Agent, &job.Type, &job.State, &job.Payload, &job.Model, &job.ParentJobID, &job.DelegationID, &job.DelegationDepth, &job.DelegatedBy, &job.RootKilled, &job.InputTokens, &job.OutputTokens, &job.Repo, &job.PullRequest, &job.RootID, &job.LifecycleGeneration, &job.CreatedAt, &job.QueueSeq); err != nil {
 			return nil, err
 		}
 		jobs = append(jobs, job)

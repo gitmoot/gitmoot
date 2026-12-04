@@ -456,3 +456,21 @@ func countCLIJobEvents(t *testing.T, store *db.Store, jobID, kind string) int {
 	}
 	return n
 }
+
+// TestTrackedDispatchHandoffKeepsALivePoolWaiterFairness2827: a tick that
+// starts no pool pass drops its repo's host-slot waiter only when no live pool
+// pass owns the repo's selection; a live pass keeps and refreshes its own.
+func TestTrackedDispatchHandoffKeepsALivePoolWaiterFairness2827(t *testing.T) {
+	tracker := newInflightJobTracker(context.Background())
+	tracker.hostWaiters["owner/repo"] = hostSlotWaiter{repo: "owner/repo", jobID: "waiting", seen: time.Now()}
+	tracker.poolRuns["owner/repo"] = true
+	tracker.dropHostWaiterUnlessPool("owner/repo")
+	if tracker.hostWaiters["owner/repo"].seen.IsZero() {
+		t.Fatal("dropped the waiter of a repo whose live pool pass owns selection")
+	}
+	delete(tracker.poolRuns, "owner/repo")
+	tracker.dropHostWaiterUnlessPool("owner/repo")
+	if !tracker.hostWaiters["owner/repo"].seen.IsZero() {
+		t.Fatal("kept the waiter of a repo that cannot dispatch")
+	}
+}

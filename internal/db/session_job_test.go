@@ -156,6 +156,43 @@ func TestListQueuedJobsSkipsExternallyDriven(t *testing.T) {
 	}
 }
 
+// TestListQueuedJobsCarriesQueueOrder pins the queue order key (#2827): jobs
+// queued in the same second come back in insertion (rowid) order, not id
+// order, and each carries its rowid as QueueSeq, so a scheduler comparing
+// queued jobs can follow the queue's own order.
+func TestListQueuedJobsCarriesQueueOrder(t *testing.T) {
+	ctx := context.Background()
+	store, err := openCachedTestStore(t, filepath.Join(t.TempDir(), "gitmoot.db"))
+	if err != nil {
+		t.Fatalf("Open returned error: %v", err)
+	}
+	defer store.Close()
+	want := []string{"queued-z", "queued-m", "queued-a"}
+	for _, id := range want {
+		if err := store.CreateJob(ctx, Job{ID: id, Agent: "a", Type: "ask", State: "queued"}); err != nil {
+			t.Fatalf("CreateJob %s returned error: %v", id, err)
+		}
+	}
+	if err := store.ExecForTest(ctx, "UPDATE jobs SET created_at = '2026-01-02 03:04:05'"); err != nil {
+		t.Fatalf("stamp created_at: %v", err)
+	}
+	got, err := store.ListQueuedJobs(ctx)
+	if err != nil {
+		t.Fatalf("ListQueuedJobs returned error: %v", err)
+	}
+	if len(got) != len(want) {
+		t.Fatalf("queued = %+v, want %v", got, want)
+	}
+	for i, job := range got {
+		if job.ID != want[i] {
+			t.Fatalf("queued[%d] = %s, want %s (insertion order within the second)", i, job.ID, want[i])
+		}
+		if job.QueueSeq <= 0 || (i > 0 && job.QueueSeq <= got[i-1].QueueSeq) {
+			t.Fatalf("queued[%d] %s QueueSeq = %d after %d, want the increasing rowid", i, job.ID, job.QueueSeq, got[max(i-1, 0)].QueueSeq)
+		}
+	}
+}
+
 // TestExternallyDrivenColumnMigratesOnPreExistingDB proves the migration is correct
 // on a pre-existing DB: a job written on a first Open reads externally_driven=0 and
 // a re-open (idempotent re-migration) neither errors nor changes it.

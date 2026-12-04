@@ -567,10 +567,10 @@ func TestReclaimReservationAndJobStartExcludeEachOther(t *testing.T) {
 	if !ok {
 		t.Fatal("reservation refused on free keys")
 	}
-	if admitted, _ := tracker.beginWithinLane(0, false, "job-on-repo", "owner/repo", "repo:owner/repo", ""); admitted {
+	if admitted, _ := tracker.beginWithinLane(0, 0, false, "job-on-repo", queueOrder{}, "owner/repo", "repo:owner/repo", ""); admitted {
 		t.Fatal("a job started on the registered checkout while reclaim held it")
 	}
-	if admitted, _ := tracker.beginWithinLane(0, false, "job-elsewhere", "owner/repo", "worktree:/other", ""); !admitted {
+	if admitted, _ := tracker.beginWithinLane(0, 0, false, "job-elsewhere", queueOrder{}, "owner/repo", "worktree:/other", ""); !admitted {
 		t.Fatal("a job on an unrelated checkout was refused")
 	}
 	if _, again := tracker.tryReserveCheckouts("repo:owner/repo"); again {
@@ -581,7 +581,7 @@ func TestReclaimReservationAndJobStartExcludeEachOther(t *testing.T) {
 	}
 	release()
 	release() // idempotent
-	if admitted, _ := tracker.beginWithinLane(0, false, "job-on-repo", "owner/repo", "repo:owner/repo", ""); !admitted {
+	if admitted, _ := tracker.beginWithinLane(0, 0, false, "job-on-repo", queueOrder{}, "owner/repo", "repo:owner/repo", ""); !admitted {
 		t.Fatal("the job is still refused after the reservation was released")
 	}
 	if _, ok := tracker.tryReserveCheckouts("worktree:/x", "repo:owner/repo"); ok {
@@ -659,7 +659,7 @@ func TestBackgroundReclaimPassHoldsTheRepoCheckoutOnlyDuringItsAttempt(t *testin
 	var startedDuringAttempt atomic.Bool
 	h.worker.WorkflowFactory = func(checkout string) workflow.Engine {
 		engines.Add(1)
-		if admitted, _ := h.tracker.beginWithinLane(0, false, "probe-during", "owner/repo", "repo:owner/repo", ""); admitted {
+		if admitted, _ := h.tracker.beginWithinLane(0, 0, false, "probe-during", queueOrder{}, "owner/repo", "repo:owner/repo", ""); admitted {
 			startedDuringAttempt.Store(true)
 			h.tracker.end("probe-during")
 		}
@@ -673,7 +673,7 @@ func TestBackgroundReclaimPassHoldsTheRepoCheckoutOnlyDuringItsAttempt(t *testin
 	if startedDuringAttempt.Load() {
 		t.Fatal("a job started on the registered checkout during the reclaim attempt")
 	}
-	if admitted, _ := h.tracker.beginWithinLane(0, false, "probe-after", "owner/repo", "repo:owner/repo", ""); !admitted {
+	if admitted, _ := h.tracker.beginWithinLane(0, 0, false, "probe-after", queueOrder{}, "owner/repo", "repo:owner/repo", ""); !admitted {
 		t.Fatal("the registered checkout stayed reserved after the attempt")
 	}
 	h.tracker.end("probe-after")
@@ -711,7 +711,7 @@ func TestBackgroundReclaimReservesTheRegisteredCheckoutPathKey(t *testing.T) {
 	var aliasStarted atomic.Bool
 	h.worker.WorkflowFactory = func(checkout string) workflow.Engine {
 		engines.Add(1)
-		if admitted, _ := h.tracker.beginWithinLane(0, false, "alias-probe", "owner/repo", alias, ""); admitted {
+		if admitted, _ := h.tracker.beginWithinLane(0, 0, false, "alias-probe", queueOrder{}, "owner/repo", alias, ""); admitted {
 			aliasStarted.Store(true)
 			h.tracker.end("alias-probe")
 		}
@@ -803,14 +803,14 @@ func TestReclaimLoopSweepsLeftoverCleanupTrash(t *testing.T) {
 	for i := 0; i < 32; i++ {
 		seed(fmt.Sprintf("busy-%02d", i), "owner/busy")
 	}
-	if admitted, _ := h.tracker.beginWithinLane(0, false, "busy-holder", "owner/busy", "repo:owner/busy", ""); !admitted {
+	if admitted, _ := h.tracker.beginWithinLane(0, 0, false, "busy-holder", queueOrder{}, "owner/busy", "repo:owner/busy", ""); !admitted {
 		t.Fatal("could not start the busy holder job")
 	}
 	defer h.tracker.end("busy-holder")
 	ours := seed("trash", "owner/repo")
 	none := fixedReclaimRepos()
 	// While a job holds the registered checkout, the sweep leaves our trash.
-	if admitted, _ := h.tracker.beginWithinLane(0, false, "holder", "owner/repo", "repo:owner/repo", ""); !admitted {
+	if admitted, _ := h.tracker.beginWithinLane(0, 0, false, "holder", queueOrder{}, "owner/repo", "repo:owner/repo", ""); !admitted {
 		t.Fatal("could not start the holder job")
 	}
 	runWorktreeReclaimLoopPass(h.ctx, h.store, h.worker, h.tracker, "", none, &h.stdout, time.Now().UTC(), time.Now().UTC())
@@ -834,7 +834,7 @@ func TestReclaimLoopSweepsLeftoverCleanupTrash(t *testing.T) {
 			t.Fatalf("git still lists the trash worktree:\n%s", out)
 		}
 	}
-	if admitted, _ := h.tracker.beginWithinLane(0, false, "after", "owner/repo", "repo:owner/repo", ""); !admitted {
+	if admitted, _ := h.tracker.beginWithinLane(0, 0, false, "after", queueOrder{}, "owner/repo", "repo:owner/repo", ""); !admitted {
 		t.Fatal("a sweep reservation was left behind")
 	}
 	h.tracker.end("after")

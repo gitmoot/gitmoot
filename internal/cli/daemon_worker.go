@@ -2507,14 +2507,22 @@ func (w jobWorker) repoConcurrency() ([]config.RepoConcurrency, error) {
 // global default (never zero ⇒ never a stalled repo). A configured scheduler
 // ("pool"/"barrier") overrides the pool toggle for that repo only.
 func (w jobWorker) resolveRepoScheduler(repoFilter string, globalLimit int) (int, bool) {
-	limit := globalLimit
-	usePool := w.UsePool
-	repo := strings.TrimSpace(repoFilter)
-	if repo == "" {
-		return limit, usePool
+	if strings.TrimSpace(repoFilter) == "" {
+		return globalLimit, w.UsePool
 	}
 	configs, err := w.repoConcurrency()
-	if err != nil || len(configs) == 0 {
+	if err != nil {
+		return globalLimit, w.UsePool
+	}
+	return repoSchedulerFrom(configs, repoFilter, globalLimit, w.UsePool)
+}
+
+// repoSchedulerFrom is resolveRepoScheduler over already-loaded overrides, so
+// the tracker resolves a waiter's limit (#2827) exactly as its repo's tick does.
+func repoSchedulerFrom(configs []config.RepoConcurrency, repoFilter string, globalLimit int, usePool bool) (int, bool) {
+	limit := globalLimit
+	repo := strings.TrimSpace(repoFilter)
+	if repo == "" || len(configs) == 0 {
 		return limit, usePool
 	}
 	entry, ok := config.RepoConcurrencyFor(configs, repo)
@@ -2531,6 +2539,21 @@ func (w jobWorker) resolveRepoScheduler(repoFilter string, globalLimit int) (int
 		usePool = false
 	}
 	return limit, usePool
+}
+
+// refreshDispatchLimits hands the tracker the sweep's --workers and per-repo
+// overrides (#2827), read once before any repo of the sweep dispatches, so a
+// waiter's ceilings follow a warm reload as soon as dispatch does. A load
+// error records no overrides, as resolveRepoScheduler then resolves none.
+func refreshDispatchLimits(worker jobWorker, tracker *inflightJobTracker, workers int) {
+	if tracker == nil {
+		return
+	}
+	configs, err := worker.repoConcurrency()
+	if err != nil {
+		configs = nil
+	}
+	tracker.setDispatchLimits(workers, configs)
 }
 
 // admissionPolicy loads the host-level [admission] budget config: an
