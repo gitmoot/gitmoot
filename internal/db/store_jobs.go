@@ -3470,20 +3470,23 @@ func annotateJobInsertConflict(jobID string, err error) error {
 // read only the rows inserted since (#2691). Production code never deletes
 // jobs and SQLite serializes writers, so rowids only grow and a later insert
 // always lands above every rowid an earlier read returned. The two reads need
-// different plans: a full read walks the hint index (the unary + keeps the
-// bound out of index selection, or the planner walks every row by rowid),
-// while an incremental read seeks past the cursor by rowid and computes the
-// column for the few new rows.
+// different plans. A full read walks the hint index (the unary + keeps the
+// bound out of index selection, or the planner walks every row by rowid).
+// An incremental read is the pre-index statement unchanged: it seeks past the
+// cursor by rowid and decodes every LIKE candidate in Go, because filtering on
+// the virtual column would recompute it from each fresh payload (#2942 review
+// r3: 2.4 s against 0.07 s for 500 large fresh rows). Its hint column is the
+// literal '?', so the loop below decodes every row it returns.
+//
+// Both reads return the explicit-empty rows (an empty-string hint, or a '?'
+// row decoding to an empty path) so the cursor advances past them, as it
+// always did; the loop drops them after counting their rowid.
 const (
-	listJobWorktreeRefsColumns = `SELECT rowid, id, state, updated_at, created_at, worktree_ref_hint,
-	CASE WHEN worktree_ref_hint = '?' THEN payload END`
-	listJobWorktreeRefsFullSQL = listJobWorktreeRefsColumns + ` FROM jobs
-	WHERE +rowid > ? AND worktree_ref_hint IS NOT NULL AND worktree_ref_hint != ''`
-	// NOT INDEXED keeps the incremental read on its rowid seek: after ANALYZE
-	// the planner otherwise prefers walking every historical hint entry
-	// (#2942 review r2). It still permits the INTEGER PRIMARY KEY range.
-	listJobWorktreeRefsAfterSQL = listJobWorktreeRefsColumns + ` FROM jobs NOT INDEXED
-	WHERE rowid > ? AND worktree_ref_hint IS NOT NULL AND worktree_ref_hint != ''`
+	listJobWorktreeRefsFullSQL = `SELECT rowid, id, state, updated_at, created_at, worktree_ref_hint,
+	CASE WHEN worktree_ref_hint = '?' THEN payload END FROM jobs
+	WHERE +rowid > ? AND worktree_ref_hint IS NOT NULL`
+	listJobWorktreeRefsAfterSQL = `SELECT rowid, id, state, updated_at, created_at, '?', payload FROM jobs
+	WHERE rowid > ? AND payload LIKE '%worktree_path%'`
 )
 
 // worktreeRefHintUndecided marks a row whose worktree path only encoding/json

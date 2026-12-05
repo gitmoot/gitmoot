@@ -3587,6 +3587,6 @@ ALTER TABLE jobs ADD COLUMN worktree_ref_hint TEXT GENERATED ALWAYS AS (
 	END
 ) VIRTUAL;
 CREATE INDEX IF NOT EXISTS idx_jobs_worktree_ref_hint ON jobs(worktree_ref_hint, id, state, updated_at, created_at)
-	WHERE worktree_ref_hint IS NOT NULL AND worktree_ref_hint != '';
+	WHERE worktree_ref_hint IS NOT NULL;
 	`,
 }

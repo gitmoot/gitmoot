@@ -2,6 +2,7 @@ package db
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -284,6 +285,70 @@ FROM n`); err != nil {
 	}
 	if plan := explainPlan(t, store, listJobWorktreeRefsAfterSQL, last); !strings.Contains(plan, "INTEGER PRIMARY KEY (rowid>?)") {
 		t.Errorf("incremental read does not seek by rowid:\n%s", plan)
+	}
+	// #2942 review r3: the incremental read must not compute the hint column
+	// for fresh rows; its json_* calls cost 2.4 s on 500 large payloads.
+	rows, err := store.db.QueryContext(context.Background(), "EXPLAIN "+listJobWorktreeRefsAfterSQL, last)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	columns, err := rows.Columns()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for rows.Next() {
+		cells := make([]sql.NullString, len(columns))
+		targets := make([]any, len(cells))
+		for i := range cells {
+			targets[i] = &cells[i]
+		}
+		if err := rows.Scan(targets...); err != nil {
+			t.Fatal(err)
+		}
+		for _, cell := range cells {
+			if strings.Contains(cell.String, "json_") {
+				t.Fatalf("incremental read computes the hint column: bytecode calls %q", cell.String)
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// #2942 review r3: a row recording an explicit empty path is not a reference,
+// but the cursor must still pass it, or every later incremental read visits
+// it again. Both the fast-path empty-string hint and a '?' row that decodes to
+// an empty path count.
+func TestListJobWorktreeRefsCursorPassesEmptyPaths2913(t *testing.T) {
+	store := openStoreOperationsTestStore(t)
+	ctx := context.Background()
+	insertWorktreeRefJob(t, store, "a", "running", `{"worktree_path":"/w/a"}`)
+	var first int64
+	if err := store.db.QueryRowContext(ctx, `SELECT max(rowid) FROM jobs`).Scan(&first); err != nil {
+		t.Fatal(err)
+	}
+	// The fast-path empty row goes last: it alone must carry the cursor.
+	insertWorktreeRefJob(t, store, "empty-undecided", "running", `{"worktree_path":"/w/x","worktree_path":""}`)
+	insertWorktreeRefJob(t, store, "empty", "running", `{"worktree_path":""}`)
+	var tail int64
+	if err := store.db.QueryRowContext(ctx, `SELECT max(rowid) FROM jobs`).Scan(&tail); err != nil {
+		t.Fatal(err)
+	}
+	refs, last, err := store.ListJobWorktreeRefs(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(refs) != 1 || refs[0].ID != "a" || last != tail {
+		t.Errorf("full read: refs %+v, cursor %d; want only a, cursor %d", refs, last, tail)
+	}
+	refs, last, err = store.ListJobWorktreeRefsAfter(ctx, first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(refs) != 0 || last != tail {
+		t.Errorf("incremental read: refs %+v, cursor %d; want none, cursor %d", refs, last, tail)
 	}
 }
 
