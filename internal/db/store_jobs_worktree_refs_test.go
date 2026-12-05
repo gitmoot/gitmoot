@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"math/rand"
 	"strings"
 	"testing"
@@ -147,47 +148,122 @@ func TestListJobWorktreeRefsPrefilterIsASuperset(t *testing.T) {
 func TestListJobWorktreeRefsMatchesEncodingJSONOnGeneratedPayloads2913(t *testing.T) {
 	store := openStoreOperationsTestStore(t)
 	rng := rand.New(rand.NewSource(2913))
-	keys := []string{`worktree_path`, `WORKTREE_PATH`, `Worktree_Path`, `prompt`, `note`}
+	// Member names as JSON text. The NUL-suffixed name is one SQLite's JSON
+	// functions read as "worktree_path" (#2942 review).
+	keys := []string{`"worktree_path"`, `"WORKTREE_PATH"`, `"Worktree_Path"`, `"worktree_path\u0000evil"`, `"prompt"`, `"note"`}
 	values := []string{`"/w/a"`, `"/w/b"`, `"/w/\u00e9"`, `"/w/é"`, `"?"`, `""`, `"   "`, `"/w\/c"`, `7`, `null`, `"mentions worktree_path"`, `{"worktree_path":"/nested"}`}
-	want := map[string]string{}
-	for i := 0; i < 400; i++ {
+	generate := func(i int) (string, string, bool) {
 		var fields []string
 		ascii := false
 		for n := rng.Intn(4); n >= 0; n-- {
 			key := keys[rng.Intn(len(keys))]
-			ascii = ascii || strings.EqualFold(key, "worktree_path")
-			fields = append(fields, fmt.Sprintf("%q:%s", key, values[rng.Intn(len(values))]))
+			ascii = ascii || strings.EqualFold(key, `"worktree_path"`)
+			fields = append(fields, key+":"+values[rng.Intn(len(values))])
 		}
-		// The Kelvin-sign spelling only ever rides beside an ASCII spelling:
-		// a payload whose only spelling is the Kelvin sign is the documented
-		// prefilter gap, which this change neither opens nor closes.
-		if ascii && rng.Intn(4) == 0 {
-			kelvin := []string{"wor\u212atree_path", `wor\u212atree_path`}[rng.Intn(2)]
-			fields = append(fields, `"`+kelvin+`":"/w/kelvin"`)
+		// Spellings only encoding/json reads as the key ride beside an ASCII
+		// spelling: a payload whose ONLY spelling is one of them is the
+		// documented prefilter gap, which this change neither opens nor closes.
+		if ascii && rng.Intn(3) == 0 {
+			hidden := []string{"wor\u212atree_path", `wor\u212atree_path`, `\u0077orktree_path`, `worktree\u005fpath`}[rng.Intn(4)]
+			fields = append(fields, `"`+hidden+`":"/w/hidden"`)
 		}
 		payload := "{" + strings.Join(fields, ",") + "}"
-		if rng.Intn(10) == 0 {
+		switch rng.Intn(10) {
+		case 0:
 			payload = payload[:len(payload)-1]
+		case 1:
+			// A raw NUL ends the text for SQLite but not for encoding/json.
+			payload += "\x00" + `,"worktree_path":"/w/after-nul"}`
 		}
 		id := fmt.Sprintf("gen-%03d", i)
 		insertWorktreeRefJob(t, store, id, "running", payload)
 		var decoded struct {
 			WorktreePath string `json:"worktree_path"`
 		}
-		if json.Unmarshal([]byte(payload), &decoded) == nil && strings.TrimSpace(decoded.WorktreePath) != "" {
-			want[id] = decoded.WorktreePath
+		ok := json.Unmarshal([]byte(payload), &decoded) == nil && strings.TrimSpace(decoded.WorktreePath) != ""
+		return id, decoded.WorktreePath, ok
+	}
+	compare := func(label string, want map[string]string, refs []JobWorktreeRef) {
+		t.Helper()
+		got := make(map[string]string, len(refs))
+		for _, ref := range refs {
+			got[ref.ID] = ref.WorktreePath
 		}
+		for id, path := range want {
+			if got[id] != path {
+				t.Errorf("%s %s: store path %q, encoding/json path %q", label, id, got[id], path)
+			}
+		}
+		for id, path := range got {
+			if _, ok := want[id]; !ok {
+				t.Errorf("%s %s: store returned %q, encoding/json records no path", label, id, path)
+			}
+		}
+	}
+	want := map[string]string{}
+	for i := 0; i < 300; i++ {
+		if id, path, ok := generate(i); ok {
+			want[id] = path
+		}
+	}
+	refs, last, err := store.ListJobWorktreeRefs(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	compare("full", want, refs)
+	// The incremental read plans differently (rowid seek), so it gets the
+	// same check over rows inserted after the full read.
+	added := map[string]string{}
+	for i := 300; i < 400; i++ {
+		if id, path, ok := generate(i); ok {
+			added[id] = path
+		}
+	}
+	refs, _, err = store.ListJobWorktreeRefsAfter(context.Background(), last)
+	if err != nil {
+		t.Fatal(err)
+	}
+	compare("incremental", added, refs)
+}
+
+// The #2942 review's shapes, pinned: each is a payload where SQLite's answer
+// differs from encoding/json's, so each must take the encoding/json path.
+func TestListJobWorktreeRefsDefersSQLiteMisreadsToEncodingJSON2913(t *testing.T) {
+	store := openStoreOperationsTestStore(t)
+	cases := map[string]string{
+		"escaped-duplicate": `{"worktree_path":"/w/first","\u0077orktree_path":"/w/last"}`,
+		"nul-in-key":        `{"worktree_path\u0000evil":"/w/other"}`,
+		"raw-nul-trailer":   `{"worktree_path":"/w/a"}` + "\x00junk",
+		"raw-nul-duplicate": `{"worktree_path":"/w/a"` + "\x00" + `,"worktree_path":"/w/b"}`,
+	}
+	for id, payload := range cases {
+		insertWorktreeRefJob(t, store, id, "running", payload)
 	}
 	got := refsByID(t, store)
-	for id, path := range want {
-		if got[id].WorktreePath != path {
-			t.Errorf("%s: store path %q, encoding/json path %q", id, got[id].WorktreePath, path)
+	for id, payload := range cases {
+		var decoded struct {
+			WorktreePath string `json:"worktree_path"`
+		}
+		want := ""
+		if json.Unmarshal([]byte(payload), &decoded) == nil {
+			want = decoded.WorktreePath
+		}
+		if got[id].WorktreePath != want {
+			t.Errorf("%s: store path %q, encoding/json path %q", id, got[id].WorktreePath, want)
 		}
 	}
-	for id, ref := range got {
-		if _, ok := want[id]; !ok {
-			t.Errorf("%s: store returned %q, encoding/json records no path", id, ref.WorktreePath)
-		}
+}
+
+// #2942 review: the full read must walk the covering hint index, and an
+// incremental read must seek past its cursor instead of walking every
+// historical index entry.
+func TestListJobWorktreeRefsPlans2913(t *testing.T) {
+	store := openStoreOperationsTestStore(t)
+	if plan := explainPlan(t, store, listJobWorktreeRefsFullSQL, int64(math.MinInt64)); !strings.Contains(plan, "idx_jobs_worktree_ref_hint") {
+		t.Errorf("full read does not use the hint index:\n%s", plan)
+	}
+	if plan := explainPlan(t, store, listJobWorktreeRefsAfterSQL, int64(7)); !strings.Contains(plan, "INTEGER PRIMARY KEY (rowid>?)") {
+		t.Errorf("incremental read does not seek by rowid:\n%s", plan)
 	}
 }
 

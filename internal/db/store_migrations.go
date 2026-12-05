@@ -3548,21 +3548,32 @@ CREATE INDEX IF NOT EXISTS idx_jobs_repo_pr_created ON jobs(repo, pull_request, 
 	// index below covers. The column is json_extract's value ONLY where it
 	// provably equals encoding/json's (#2149: Go lets the last duplicate key win
 	// and folds key case, json_extract does neither):
+	//   - no raw NUL byte anywhere: SQLite's text and JSON functions stop at
+	//     the first one, so text after it is invisible to every rule below
+	//     (checked as a BLOB, which does not stop);
 	//   - exactly one ASCII-case-insensitive "worktree_path" in the whole text,
 	//     so there is no duplicate and no case variant;
+	//   - no \u escape that spells an ASCII letter or underscore (\u0040 to
+	//     \u007f) and no \u0000: either can form a member name equal to the
+	//     key, or truncate one in SQLite, without the text containing it.
+	//     encoding/json never writes these, so real payloads keep the fast path;
 	//   - no KELVIN SIGN, raw or \u-escaped, the one non-ASCII rune Go folds
 	//     onto a letter of the key;
 	//   - valid JSON with a top-level string value of printable ASCII, which
 	//     both decoders unescape identically; '?' itself is excluded.
-	// Every other row that mentions the key in any ASCII case is '?', which the
-	// store decodes with encoding/json, so the set read is the old LIKE
-	// prefilter's. json_valid guards the extraction, because an index computes
-	// the column at write time and json_extract fails on malformed JSON.
+	// Every other row that mentions the key in any ASCII case, and every row
+	// with a raw NUL, is '?', which the store decodes with encoding/json, so
+	// the set read contains the old LIKE prefilter's. json_valid guards the
+	// extraction, because an index computes the column at write time and
+	// json_extract fails on malformed JSON.
 	`
 ALTER TABLE jobs ADD COLUMN worktree_ref_hint TEXT GENERATED ALWAYS AS (
 	CASE
+	WHEN instr(CAST(payload AS BLOB), x'00') > 0 THEN '?'
 	WHEN instr(lower(payload), 'worktree_path') = 0 THEN NULL
 	WHEN length(payload) - length(replace(lower(payload), 'worktree_path', '')) = 13
+		AND NOT (payload GLOB '*\u00[4-7][0-9a-fA-F]*')
+		AND instr(payload, '\u0000') = 0
 		AND instr(payload, char(8490)) = 0
 		AND instr(lower(payload), '\u212a') = 0
 		AND json_valid(payload)
