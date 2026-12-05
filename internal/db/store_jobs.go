@@ -3513,12 +3513,45 @@ func annotateJobInsertConflict(jobID string, err error) error {
 // - and the live store contains zero such rows. If a foreign writer ever
 // appears, this prefilter is where it breaks.
 //
+// #2913: the prefilter still read the payload of every row that mentions the
+// key (15,189 of 39,050 rows and most of the table's 623 MB on the live store)
+// on every reclaim pass. The jobs.worktree_ref_hint column (see its migration
+// and worktreeRefHintSQL) moves that read to write time without moving the
+// decision out of encoding/json: it holds json_extract's answer only where
+// that answer provably equals encoding/json's, and '?' for every other row
+// the LIKE prefilter matches. Triggers write it when a payload is inserted or
+// changed, so a state transition never evaluates it (#2942 review r4). A '?'
+// row's payload comes back in the SAME statement and is decoded below, so the
+// candidate set and every payload decoded come from one snapshot. SQLite
+// defers the table seek until a column needs it, so only '?' rows touch the
+// table; every other row is served from the covering partial index.
+//
 // The rowid bound lets a caller that already holds every row up to some rowid
 // read only the rows inserted since (#2691). Production code never deletes
 // jobs and SQLite serializes writers, so rowids only grow and a later insert
-// always lands above every rowid an earlier read returned.
-const listJobWorktreeRefsSQL = `SELECT rowid, id, state, updated_at, created_at, payload
-	FROM jobs WHERE rowid > ? AND payload LIKE '%worktree_path%'`
+// always lands above every rowid an earlier read returned. The two reads need
+// different plans. A full read names the hint index: on a dense, analyzed
+// table the planner otherwise scans every row (#2942 review r4: 6.36 s
+// against 1.12 ms). An incremental read is the pre-index statement unchanged:
+// it seeks past the cursor by rowid and decodes every LIKE candidate in Go,
+// because the hint is the row's last column and reading it from the table
+// walks each fresh payload's overflow pages. Its hint column is the literal
+// '?', so the loop below decodes every row it returns.
+//
+// Both reads return the explicit-empty rows (an empty-string hint, or a '?'
+// row decoding to an empty path) so the cursor advances past them, as it
+// always did; the loop drops them after counting their rowid.
+const (
+	listJobWorktreeRefsFullSQL = `SELECT rowid, id, state, updated_at, created_at, worktree_ref_hint,
+	CASE WHEN worktree_ref_hint = '?' THEN payload END FROM jobs INDEXED BY idx_jobs_worktree_ref_hint
+	WHERE rowid > ? AND worktree_ref_hint IS NOT NULL`
+	listJobWorktreeRefsAfterSQL = `SELECT rowid, id, state, updated_at, created_at, '?', payload FROM jobs
+	WHERE rowid > ? AND payload LIKE '%worktree_path%'`
+)
+
+// worktreeRefHintUndecided marks a row whose worktree path only encoding/json
+// may decide.
+const worktreeRefHintUndecided = "?"
 
 // JobWorktreeRef is the minimum the reclaim guard needs about another job:
 // identity, finality, and age, plus the path itself.
@@ -3557,7 +3590,11 @@ func (s *Store) WorktreeRefScansForTest() int64 {
 // when there was none.
 func (s *Store) ListJobWorktreeRefsAfter(ctx context.Context, afterRowID int64) ([]JobWorktreeRef, int64, error) {
 	last := afterRowID
-	rows, err := s.db.QueryContext(ctx, listJobWorktreeRefsSQL, afterRowID)
+	query := listJobWorktreeRefsAfterSQL
+	if afterRowID == math.MinInt64 {
+		query = listJobWorktreeRefsFullSQL
+	}
+	rows, err := s.db.QueryContext(ctx, query, afterRowID)
 	if err != nil {
 		return nil, last, err
 	}
@@ -3566,24 +3603,26 @@ func (s *Store) ListJobWorktreeRefsAfter(ctx context.Context, afterRowID int64) 
 	for rows.Next() {
 		var ref JobWorktreeRef
 		var rowID int64
-		var payload string
-		if err := rows.Scan(&rowID, &ref.ID, &ref.State, &ref.UpdatedAt, &ref.CreatedAt, &payload); err != nil {
+		var payload sql.NullString
+		if err := rows.Scan(&rowID, &ref.ID, &ref.State, &ref.UpdatedAt, &ref.CreatedAt, &ref.WorktreePath, &payload); err != nil {
 			return nil, afterRowID, err
 		}
 		last = max(last, rowID)
-		// A payload that does not parse is SKIPPED, matching what the caller
-		// did with a ParseJobPayload error. Silence is correct here: an
-		// unparseable payload records no worktree path to protect.
-		var decoded struct {
-			WorktreePath string `json:"worktree_path"`
+		if ref.WorktreePath == worktreeRefHintUndecided {
+			// A payload that does not parse is SKIPPED, matching what the
+			// caller did with a ParseJobPayload error. Silence is correct
+			// here: an unparseable payload records no worktree path to protect.
+			var decoded struct {
+				WorktreePath string `json:"worktree_path"`
+			}
+			if err := json.Unmarshal([]byte(payload.String), &decoded); err != nil {
+				continue
+			}
+			ref.WorktreePath = decoded.WorktreePath
 		}
-		if err := json.Unmarshal([]byte(payload), &decoded); err != nil {
+		if strings.TrimSpace(ref.WorktreePath) == "" {
 			continue
 		}
-		if strings.TrimSpace(decoded.WorktreePath) == "" {
-			continue
-		}
-		ref.WorktreePath = decoded.WorktreePath
 		refs = append(refs, ref)
 	}
 	if err := rows.Err(); err != nil {

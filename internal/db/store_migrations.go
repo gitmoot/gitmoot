@@ -3554,4 +3554,77 @@ CREATE INDEX IF NOT EXISTS idx_jobs_repo_pr_created ON jobs(repo, pull_request, 
 CREATE INDEX IF NOT EXISTS idx_wake_outbox_open ON wake_outbox(created_at)
 	WHERE ` + wakeOutboxOpenStateTerm + `;
 	`,
+	// #2913: the reclaim guard's ListJobWorktreeRefs read the payload of every
+	// job mentioning worktree_path on every pass (most of 623 MB on the live
+	// store), so the path moves into a column the partial index below covers.
+	// worktreeRefHintSQL says what the column holds. It is a plain column the
+	// triggers write when a payload is inserted or changed, not a generated
+	// one: the index covers state and updated_at, so a VIRTUAL column was
+	// evaluated twice on every state transition (#2942 review r4: 100
+	// transitions of 128 KiB payloads took 1.38 s against 93 ms), and SQLite
+	// cannot add a STORED column to an existing table. The backfill and the
+	// triggers write only a non-NULL value or a change, so a payload without
+	// the key costs one LIKE and no second row write.
+	`
+ALTER TABLE jobs ADD COLUMN worktree_ref_hint TEXT;
+UPDATE jobs SET worktree_ref_hint = ` + worktreeRefHintSQL("payload") + `
+	WHERE payload LIKE '%worktree_path%';
+CREATE INDEX IF NOT EXISTS idx_jobs_worktree_ref_hint ON jobs(worktree_ref_hint, id, state, updated_at, created_at)
+	WHERE worktree_ref_hint IS NOT NULL;
+CREATE TRIGGER IF NOT EXISTS jobs_worktree_ref_hint_insert AFTER INSERT ON jobs BEGIN
+	UPDATE jobs SET worktree_ref_hint = hint.value
+	FROM (SELECT ` + worktreeRefHintSQL("NEW.payload") + ` AS value) AS hint
+	WHERE jobs.rowid = NEW.rowid AND jobs.worktree_ref_hint IS NOT hint.value;
+END;
+CREATE TRIGGER IF NOT EXISTS jobs_worktree_ref_hint_payload AFTER UPDATE OF payload ON jobs BEGIN
+	UPDATE jobs SET worktree_ref_hint = hint.value
+	FROM (SELECT ` + worktreeRefHintSQL("NEW.payload") + ` AS value) AS hint
+	WHERE jobs.rowid = NEW.rowid AND jobs.worktree_ref_hint IS NOT hint.value;
+END;
+	`,
+}
+
+// worktreeRefHintSQL is the jobs.worktree_ref_hint value for payload text p:
+// NULL where the old prefilter (p LIKE '%worktree_path%', where '_' matches
+// any character) rejects the row, json_extract's worktree path where it
+// provably equals encoding/json's, and '?' for every other candidate, which
+// the store decodes with encoding/json. So the set read is exactly the old
+// prefilter's. json_extract's answer is used ONLY where (#2149: Go lets the
+// last duplicate key win and folds key case, json_extract does neither):
+//   - no raw NUL byte anywhere: SQLite's text and JSON functions stop at the
+//     first one, so text after it is invisible to every rule below (checked
+//     as a BLOB, which does not stop). LIKE stops there too, as it always
+//     did; a raw NUL is never valid JSON, so encoding/json rejects the row;
+//   - exactly one ASCII-case-insensitive "worktree_path" in the whole text,
+//     so there is no duplicate and no case variant. A row the LIKE admits
+//     only through the wildcard has no literal key and fails this;
+//   - no \u escape that spells an ASCII letter or underscore (\u0040 to
+//     \u007f) and no \u0000: either can form a member name equal to the
+//     key, or truncate one in SQLite, without the text containing it.
+//     encoding/json never writes these, so real payloads keep the fast path;
+//   - no KELVIN SIGN, raw or \u-escaped, the one non-ASCII rune Go folds onto
+//     a letter of the key;
+//   - valid JSON with a top-level string value of printable ASCII, which both
+//     decoders unescape identically; '?' itself is excluded.
+//
+// json_valid guards the extraction, which fails on malformed JSON and would
+// fail the write. The text is migration SQL: changing it changes no store
+// already migrated, so a change needs a new migration that recreates the
+// triggers and rewrites the column.
+func worktreeRefHintSQL(p string) string {
+	return strings.ReplaceAll(`CASE
+	WHEN {p} NOT LIKE '%worktree_path%' THEN NULL
+	WHEN instr(CAST({p} AS BLOB), x'00') > 0 THEN '?'
+	WHEN length({p}) - length(replace(lower({p}), 'worktree_path', '')) = 13
+		AND NOT ({p} GLOB '*\u00[4-7][0-9a-fA-F]*')
+		AND instr({p}, '\u0000') = 0
+		AND instr({p}, char(8490)) = 0
+		AND instr(lower({p}), '\u212a') = 0
+		AND json_valid({p})
+		AND json_type({p}, '$.worktree_path') = 'text'
+		AND NOT (json_extract({p}, '$.worktree_path') GLOB '*[^ -~]*')
+		AND json_extract({p}, '$.worktree_path') != '?'
+	THEN json_extract({p}, '$.worktree_path')
+	ELSE '?'
+	END`, "{p}", p)
 }
