@@ -124,8 +124,17 @@ refused rather than built under another policy or fetched from GitHub.
    The re-review is a follow-up: it reads only the files whose own change
    moved since the last verdict, against the pull request's merge base with
    its base branch. Merging the base branch in between rounds adds nothing to
-   it; a round that only merged the base in, with nothing proven to have
-   moved, is a full review against the merge base. It reports only defects in
+   it. When a round only merged the base in (the pull request's own diff is
+   unchanged since the last reviewed head) and that last effective verdict is a
+   blocking `changes_requested` with open blocking findings in the pull
+   request's untouched diff, Gitmoot skips starting a new review, keeps the
+   pull request blocked, reports that the earlier verdict and its findings
+   still stand, and wakes the requester with that verdict (across `review
+   request`, native follow-up, PR-comment, and foreground `agent review` paths;
+   pass `--full` to force a fresh review). Otherwise — for example after an
+   approval, when the base merge touched every open finding's file, or when
+   anything is uncertain — a base-only round is a full review against the merge
+   base. It reports only defects in
    lines the pull request adds or changes; anything else goes under "Outside
    this PR" as P3 at most, never blocks, and is not carried into the next
    round. `--full` re-reads the whole diff.

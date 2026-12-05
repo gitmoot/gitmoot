@@ -3303,6 +3303,17 @@ func (d Daemon) handleCommand(ctx context.Context, pull github.PullRequest, comm
 		return d.ack(ctx, pull.Number, fmt.Sprintf("Gitmoot reviewer `%s` does not advertise `%s` capability.", agent.Name, command.Action))
 	}
 
+	if command.Action == "review" {
+		fullRequested, trimmedInstructions := consumeCommentFullReviewFlag(command.Instructions)
+		if fullRequested {
+			command.Instructions = trimmedInstructions
+		} else if d.Workflow != nil {
+			if standing, ok := d.Workflow.CheckStandingBaseMergeObjection(ctx, d.Repo.FullName(), int(pull.Number), pull.BaseRef, pull.HeadSHA, db.DefaultReviewPurpose); ok {
+				return d.ack(ctx, pull.Number, formatStandingObjectionComment(agent.Name, pull.HeadSHA, standing))
+			}
+		}
+	}
+
 	ref, err := d.commentTaskRef(ctx, pull, comment)
 	if err != nil {
 		return err
@@ -3340,6 +3351,39 @@ func (d Daemon) handleCommand(ctx context.Context, pull github.PullRequest, comm
 		}
 	}
 	return d.ack(ctx, pull.Number, fmt.Sprintf("Gitmoot queued `%s` run `%s` for `%s`.", command.Action, job.ID, agent.Name))
+}
+
+func consumeCommentFullReviewFlag(instructions string) (bool, string) {
+	trimmed := strings.TrimSpace(instructions)
+	if trimmed == "--full" {
+		return true, ""
+	}
+	if strings.HasPrefix(trimmed, "--full") {
+		rest := trimmed[len("--full"):]
+		if len(rest) > 0 && (rest[0] == ' ' || rest[0] == '\t' || rest[0] == '\n' || rest[0] == '\r') {
+			return true, strings.TrimSpace(rest)
+		}
+	}
+	return false, instructions
+}
+
+func formatStandingObjectionComment(agentName, headSHA string, standing workflow.StandingBaseMergeObjection) string {
+	shortHead := strings.TrimSpace(headSHA)
+	if len(shortHead) > 12 {
+		shortHead = shortHead[:12]
+	}
+	shortPrior := strings.TrimSpace(standing.PriorHead)
+	if len(shortPrior) > 12 {
+		shortPrior = shortPrior[:12]
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "Gitmoot skipped a new review at `%s`: this head only merged the base branch with no own changes since `%s`, where blocking `changes_requested` run `%s` still stands (%d open blocking finding(s)).\n",
+		shortHead, shortPrior, standing.Job.ID, len(standing.FormattedList))
+	for _, finding := range standing.FormattedList {
+		fmt.Fprintf(&b, "- %s\n", finding)
+	}
+	fmt.Fprintf(&b, "\nFix the open findings first, or comment `/gitmoot %s review --full` to force a fresh review.", agentName)
+	return b.String()
 }
 
 func (d Daemon) handleHelpCommand(ctx context.Context, pull github.PullRequest) error {

@@ -161,6 +161,7 @@ func localReviewScopeDiff(ctx context.Context, git gitutil.Client, subject *revi
 		return workflow.ReviewScopeDiff{}, err
 	}
 	var changed []string
+	var baseChanged []string
 	if mbPrev == mbHead {
 		// No base merge between the rounds: the scope is the round's own range.
 		if changed, err = git.ChangedFiles(ctx, prev, head); err != nil {
@@ -172,17 +173,19 @@ func localReviewScopeDiff(ctx context.Context, git gitutil.Client, subject *revi
 			return workflow.ReviewScopeDiff{}, err
 		}
 		changed = movedOwnPatches(priorPatches, headPatches, basePatches)
+		baseChanged = sortedPatchPaths(basePatches)
 	}
 	priorLines := make(map[string][]workflow.ReviewLineRange, len(priorPatches))
 	for path, patch := range priorPatches {
 		priorLines[path] = patchLineRanges(patch)
 	}
 	return workflow.ReviewScopeDiff{
-		ChangedFiles:  sortedUniqueReviewPaths(changed),
-		MergeBase:     mbHead,
-		BaseMoved:     mbPrev != mbHead,
-		OwnFiles:      sortedPatchPaths(headPatches),
-		PriorOwnLines: priorLines,
+		ChangedFiles:     sortedUniqueReviewPaths(changed),
+		MergeBase:        mbHead,
+		BaseMoved:        mbPrev != mbHead,
+		BaseChangedFiles: baseChanged,
+		OwnFiles:         sortedPatchPaths(headPatches),
+		PriorOwnLines:    priorLines,
 	}, nil
 }
 
@@ -208,12 +211,16 @@ func forgeReviewScopeDiff(ctx context.Context, gh github.Client, repo github.Rep
 		return workflow.ReviewScopeDiff{}, err
 	}
 	changed := roundFiles
+	var baseChanged []string
 	if mbPrev != mbHead {
 		base, known, err := forgeBaseMovement(ctx, gh, repo, mbPrev, mbHead)
 		if err != nil {
 			return workflow.ReviewScopeDiff{}, err
 		}
 		changed = movedForgeOwnPatches(prior, current, base, known)
+		if known {
+			baseChanged = sortedPatchPaths(base)
+		}
 	}
 	priorLines := make(map[string][]workflow.ReviewLineRange, len(prior))
 	for path, file := range prior {
@@ -224,11 +231,12 @@ func forgeReviewScopeDiff(ctx context.Context, gh github.Client, repo github.Rep
 		ownFiles = append(ownFiles, path)
 	}
 	return workflow.ReviewScopeDiff{
-		ChangedFiles:  sortedUniqueReviewPaths(changed),
-		MergeBase:     mbHead,
-		BaseMoved:     mbPrev != mbHead,
-		OwnFiles:      sortedUniqueReviewPaths(ownFiles),
-		PriorOwnLines: priorLines,
+		ChangedFiles:     sortedUniqueReviewPaths(changed),
+		MergeBase:        mbHead,
+		BaseMoved:        mbPrev != mbHead,
+		BaseChangedFiles: baseChanged,
+		OwnFiles:         sortedUniqueReviewPaths(ownFiles),
+		PriorOwnLines:    priorLines,
 	}, nil
 }
 

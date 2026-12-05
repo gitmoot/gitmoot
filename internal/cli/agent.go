@@ -366,6 +366,7 @@ type agentRunOptions struct {
 	message                 string
 	skipNativeReviewFanout  bool
 	allowPromptHeadMismatch bool
+	full                    bool
 	postMerge               bool
 	noExecution             bool
 	part                    string
@@ -512,6 +513,9 @@ func runAgentReview(args []string, stdout, stderr io.Writer) int {
 func attachReviewVerdictWait(output *localAgentJobOutput, options agentRunOptions, stderr io.Writer) {
 	role := strings.TrimSpace(options.orgRole)
 	head := strings.TrimSpace(options.headSHA)
+	if strings.TrimSpace(output.StandingObjectionHead) != "" {
+		head = strings.TrimSpace(output.StandingObjectionHead)
+	}
 	switch {
 	case role == "":
 		output.SubscriptionHolds = append(output.SubscriptionHolds,
@@ -619,6 +623,9 @@ func reviewRequestArgsFromAgentReview(options agentRunOptions) []string {
 	}
 	if options.allowPromptHeadMismatch {
 		args = append(args, "--allow-prompt-head-mismatch")
+	}
+	if options.full {
+		args = append(args, "--full")
 	}
 	if options.postMerge {
 		args = append(args, "--post-merge")
@@ -736,6 +743,7 @@ func localAgentDispatchRequestFromOptions(options agentRunOptions, action, reaso
 		Branch:                  options.branch,
 		SkipNativeReviewFanout:  options.skipNativeReviewFanout,
 		AllowPromptHeadMismatch: options.allowPromptHeadMismatch,
+		FullReview:              options.full,
 		RouterBypassReason:      options.routerBypassReason,
 		SelectedAction:          action,
 		SelectedActionReason:    reason,
@@ -789,6 +797,8 @@ func parseAgentRunOptions(command string, args []string, stderr io.Writer) (agen
 			// seat's review command still passes the flag.
 		case arg == "--post-merge":
 			options.postMerge = true
+		case arg == "--full":
+			options.full = true
 		case arg == "--no-execution":
 			options.noExecution = true
 		case arg == "--allow-prompt-head-mismatch":

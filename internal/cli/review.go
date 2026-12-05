@@ -75,6 +75,12 @@ type reviewRequestOutput struct {
 	// PreMergeReview names the pre-merge review whose saved verdict answers
 	// this post-merge request at the same head (#2854): no new review is spent.
 	PreMergeReview string `json:"pre_merge_review,omitempty"`
+	// StandingObjectionHead names the prior reviewed ancestor head whose
+	// blocking changes_requested verdict still stands at this base-merge-only
+	// head (#2904): no new review is spent and StandingFindings lists its open
+	// blocking findings.
+	StandingObjectionHead string   `json:"standing_objection_head,omitempty"`
+	StandingFindings      []string `json:"standing_findings,omitempty"`
 	// RelatedPRs names each related pull request and the exact head whose tree
 	// the review receives read-only (#2509).
 	RelatedPRs    []workflow.ReviewRelatedPR `json:"related_prs,omitempty"`
@@ -592,6 +598,18 @@ func requestReview(ctx context.Context, store *db.Store, opts reviewRequestOptio
 	}
 	if source.ID != "" {
 		attached, ok, err := finishPostMergeAttach(ctx, store, output, source, opts)
+		if err != nil || ok {
+			return attached, err
+		}
+	}
+	// A pre-merge request at a base-merge-only head whose latest effective
+	// verdict is still a blocking changes_requested with open blocking findings
+	// reports that verdict and wakes the requester without spending a new
+	// review (#2904). Anything uncertain falls through to a normal review.
+	if standing, blockingSeverity, found, err := standingBaseMergeObjectionSource(ctx, store, opts, record, repo, head, execBackend, runner, claimPurpose, evidence != nil || len(related) > 0); err != nil {
+		return reviewRequestOutput{}, err
+	} else if found {
+		attached, ok, err := finishStandingObjectionAttach(ctx, store, output, standing, opts, claimPurpose, blockingSeverity)
 		if err != nil || ok {
 			return attached, err
 		}
@@ -1704,10 +1722,21 @@ func printReviewRequestOutput(w io.Writer, output reviewRequestOutput) {
 		fmt.Fprintf(w, "reviewer: %s on %s model %s\n", output.Reviewer, firstNonEmpty(output.Runtime, "an unreported runtime"), output.Model)
 	}
 	if output.Verdict != "" {
-		fmt.Fprintf(w, "verdict: %s (already saved; no new review spent)\n", output.Verdict)
+		if output.StandingObjectionHead != "" {
+			fmt.Fprintf(w, "verdict: %s (standing objection from head %s; base-merge-only head has no own changes; no new review spent)\n", output.Verdict, output.StandingObjectionHead)
+		} else {
+			fmt.Fprintf(w, "verdict: %s (already saved; no new review spent)\n", output.Verdict)
+		}
 	}
 	if output.PreMergeReview != "" {
 		fmt.Fprintf(w, "post-merge: answered by pre-merge review %s at this exact head\n", output.PreMergeReview)
+	}
+	if output.StandingObjectionHead != "" {
+		fmt.Fprintf(w, "standing_objection: %s\n", formatStandingObjectionSummary(output.HeadSHA, output.StandingObjectionHead, output.JobID, output.StandingFindings))
+		for _, finding := range output.StandingFindings {
+			fmt.Fprintf(w, "  - %s\n", finding)
+		}
+		fmt.Fprintln(w, "next: fix the open findings first, or pass --full to force a fresh review")
 	}
 	if output.Baseline != "" {
 		fmt.Fprintf(w, "baseline: %s (delta review; prior findings carried)\n", output.Baseline)
