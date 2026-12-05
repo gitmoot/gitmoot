@@ -70,6 +70,20 @@ func (p *JobPayload) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+// DecodeJobPayloadForDisplay decodes the known members only, with exactly the
+// field values and errors of UnmarshalJSON. It skips the second parse that
+// UnmarshalJSON spends on retaining unknown members and on exec_backend
+// presence, which roughly halves the cost of listing every job (#2914).
+// The result is READ-ONLY: re-marshalling it would drop the unknown members,
+// and ExecBackendOverride cannot tell an explicit empty selector from none.
+func DecodeJobPayloadForDisplay(data []byte) (JobPayload, error) {
+	var decoded jobPayloadJSON
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return JobPayload{}, err
+	}
+	return JobPayload(decoded), nil
+}
+
 // MarshalJSON appends retained unknown members to the normal struct encoding.
 // Payloads without unknown fields use the alias bytes verbatim, preserving the
 // established field order and byte-for-byte serialization.

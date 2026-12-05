@@ -503,6 +503,59 @@ func (s *Store) ListJobs(ctx context.Context) ([]Job, error) {
 	return scanJobs(rows)
 }
 
+// JobListFilter narrows ListJobsFiltered inside SQLite. Every field is
+// optional; the zero value matches every job, like ListJobs.
+type JobListFilter struct {
+	State string // exact jobs.state
+	Type  string // exact jobs.type
+	// IDs, when non-nil, keeps only those ids. An empty non-nil slice matches
+	// no job, so a caller's empty evidence set never widens into "all".
+	IDs []string
+	// Newest, when positive, keeps only the n newest matches by created_at,
+	// then id, the order run list's --limit has always used.
+	Newest int
+}
+
+// ListJobsFiltered is ListJobs with the filter applied in SQL, in id order.
+// Reading every job costs seconds on a store with tens of thousands of large
+// payloads (#2914), while a state, type or id filter reads only the matching
+// rows' payloads.
+func (s *Store) ListJobsFiltered(ctx context.Context, filter JobListFilter) ([]Job, error) {
+	var where []string
+	var args []any
+	if filter.State != "" {
+		where = append(where, "state = ?")
+		args = append(args, filter.State)
+	}
+	if filter.Type != "" {
+		where = append(where, "type = ?")
+		args = append(args, filter.Type)
+	}
+	if filter.IDs != nil {
+		// One JSON array parameter rather than one placeholder per id: the id
+		// set has no upper bound and SQLite limits bound parameters.
+		ids, err := json.Marshal(filter.IDs)
+		if err != nil {
+			return nil, err
+		}
+		where = append(where, "id IN (SELECT value FROM json_each(?))")
+		args = append(args, string(ids))
+	}
+	query := `SELECT ` + jobColumns + ` FROM jobs`
+	if len(where) > 0 {
+		query += ` WHERE ` + strings.Join(where, " AND ")
+	}
+	if filter.Newest > 0 {
+		query = `SELECT ` + jobColumns + ` FROM (` + query + ` ORDER BY created_at DESC, id DESC LIMIT ?)`
+		args = append(args, filter.Newest)
+	}
+	rows, err := s.db.QueryContext(ctx, query+` ORDER BY id`, args...)
+	if err != nil {
+		return nil, err
+	}
+	return scanJobs(rows)
+}
+
 // ListActiveJobs returns only queued/running jobs in stable id order. Keeping
 // the state predicate in SQLite avoids decoding the terminal job backlog (and
 // its potentially large payloads) on the merge gate's final branch-activity
