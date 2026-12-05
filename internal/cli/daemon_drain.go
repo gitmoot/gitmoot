@@ -35,6 +35,12 @@ import (
 // healthy database to be read cannot be trusted when it is most needed.
 const daemonDrainSentinelName = "drain"
 
+// drainSentinelRedirect is nil in production. The test binary sets it so no
+// test reads or writes the drain sentinel of the operator's real home: a
+// worker built without a home resolves the default one, and a drained live
+// daemon would otherwise stop every such test from dispatching (#2911).
+var drainSentinelRedirect func(path string) string
+
 func daemonDrainSentinelPath(configHome string) (string, error) {
 	paths, err := pathsFromFlag(configHome)
 	if err != nil {
@@ -42,7 +48,11 @@ func daemonDrainSentinelPath(configHome string) (string, error) {
 	}
 	// Paths.Home is the RESOLVED <home>/.gitmoot root, which is where the daemon
 	// already keeps its own state. Never re-resolve it (#446/#459).
-	return filepath.Join(paths.Home, daemonDrainSentinelName), nil
+	path := filepath.Join(paths.Home, daemonDrainSentinelName)
+	if drainSentinelRedirect != nil {
+		path = drainSentinelRedirect(path)
+	}
+	return path, nil
 }
 
 // daemonDrainActive reports whether the daemon should stop claiming new work.
