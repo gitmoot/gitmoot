@@ -150,6 +150,23 @@ func newFairnessHarness(t *testing.T, usePool bool, workers int, repos ...string
 			t.Fatalf("AllowAgentRepo: %v", err)
 		}
 	}
+	// A job's created_at is its place in the queue, and a live pool pass may
+	// read a job the moment it is inserted. Stamping it with an UPDATE after
+	// the insert let a pass read the real insert time, later than every
+	// stamped job, and order it last (#2890). The trigger writes the stamp in
+	// the insert itself, so no reader ever sees an unstamped job.
+	for _, statement := range []string{
+		`CREATE TABLE fairness_stamps (id TEXT PRIMARY KEY, created_at TEXT NOT NULL)`,
+		`CREATE TRIGGER fairness_stamp AFTER INSERT ON jobs
+			WHEN EXISTS (SELECT 1 FROM fairness_stamps WHERE id = NEW.id)
+			BEGIN
+				UPDATE jobs SET created_at = (SELECT created_at FROM fairness_stamps WHERE id = NEW.id) WHERE id = NEW.id;
+			END`,
+	} {
+		if err := store.ExecForTest(ctx, statement); err != nil {
+			t.Fatalf("install created_at stamp: %v", err)
+		}
+	}
 	adapter := newFairnessAdapter()
 	h := &fairnessHarness{
 		t: t, ctx: ctx, store: store, adapter: adapter,
@@ -172,6 +189,15 @@ func fairnessMode(usePool bool) string {
 	return "Barrier"
 }
 
+// stampNext makes the job id, inserted next, carry created_at = base+offset
+// from its insert on.
+func (h *fairnessHarness) stampNext(id string, offset time.Duration) {
+	h.t.Helper()
+	if err := h.store.ExecForTest(h.ctx, "INSERT INTO fairness_stamps (id, created_at) VALUES (?, ?)", id, h.base.Add(offset).Format("2006-01-02 15:04:05")); err != nil {
+		h.t.Fatalf("stamp created_at: %v", err)
+	}
+}
+
 // enqueue queues an ask job of repo stamped created_at = base+offset. With
 // worktree it runs in a worktree of its own (a checkout key no other job
 // shares); without, it runs in the repo's registered checkout.
@@ -182,10 +208,8 @@ func (h *fairnessHarness) enqueue(id, repo string, offset time.Duration, worktre
 	if worktree {
 		request.WorktreePath = filepath.Join(h.t.TempDir(), "wt-"+id)
 	}
+	h.stampNext(id, offset)
 	enqueueDaemonWorkerJob(h.t, h.store, request)
-	if err := h.store.ExecForTest(h.ctx, "UPDATE jobs SET created_at = ? WHERE id = ?", h.base.Add(offset).Format("2006-01-02 15:04:05"), id); err != nil {
-		h.t.Fatalf("stamp created_at: %v", err)
-	}
 }
 
 func (h *fairnessHarness) sweep() {
@@ -488,11 +512,7 @@ func TestPoolIsolationCandidateReservesAHostSlot2840(t *testing.T) {
 	h.sweep()
 	h.waitWaiter("owner/repo-a", "fair-a-2")
 
-	// repo-a's live pool can read fair-a-2 between its insert and the
-	// created_at stamp, so its waiter may carry the real insert time, which is
-	// after base+10s (#2890). An hour past base keeps fair-b-3 the newer job
-	// whichever read the waiter was named from.
-	h.enqueue("fair-b-3", "owner/repo-b", time.Hour, true)
+	h.enqueue("fair-b-3", "owner/repo-b", 10*time.Second, true)
 	h.release("fair-b-1")
 	if !waitForCondition(t, 3*time.Second, func() bool { return attempts.Load() > 0 }) {
 		t.Fatalf("no isolation attempt for fair-a-2 once repo-b freed a slot; repo-a waiter=%q, delivered=%v", h.waiter("owner/repo-a"), deliveredSnapshot(h.adapter))
@@ -581,13 +601,11 @@ func TestRuntimeLockedIsolationCandidateKeepsNoHostSlot2840(t *testing.T) {
 	// fair-a-2 runs on a runtime session of its own (a per-job override), and
 	// a foreground run holds that session's lock in the store.
 	h.pr++
+	h.stampNext("fair-a-2", time.Second)
 	enqueueDaemonWorkerJob(t, h.store, workflow.JobRequest{
 		ID: "fair-a-2", Agent: "audit", Action: "ask", Repo: "owner/repo-a", Branch: "main", PullRequest: h.pr,
 		RuntimeOverride: "omp", RuntimeOverrideRef: "fg-session",
 	})
-	if err := h.store.ExecForTest(h.ctx, "UPDATE jobs SET created_at = ? WHERE id = ?", h.base.Add(time.Second).Format("2006-01-02 15:04:05"), "fair-a-2"); err != nil {
-		t.Fatalf("stamp created_at: %v", err)
-	}
 	job, err := h.store.GetJob(h.ctx, "fair-a-2")
 	if err != nil {
 		t.Fatal(err)
