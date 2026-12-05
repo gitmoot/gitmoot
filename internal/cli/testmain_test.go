@@ -129,10 +129,10 @@ func TestMain(m *testing.M) {
 			return path
 		}
 	}
-	// The stub root is read once: tests may move TMPDIR, and cleanup must
-	// resolve the same directory setup used.
-	ghRoot := os.TempDir()
-	ghDir, err := isolateTestsFromGitHub(ghRoot)
+	// The stub directory is created once, under TMPDIR as it is now, and its
+	// physical path is what teardown removes: tests may move TMPDIR and an
+	// alias may disappear, so cleanup never resolves TMPDIR again.
+	ghDir, err := isolateTestsFromGitHub(os.TempDir())
 	// One teardown for both exits. The owned short root contains the stub
 	// directory, so removing it removes both; without one, only the stub
 	// directory is removed from the shared temp dir.
@@ -143,7 +143,7 @@ func TestMain(m *testing.M) {
 			}
 			return
 		}
-		if err := removeHermeticGHDir(ghRoot, ghDir); err != nil {
+		if err := removeHermeticGHDir(ghDir); err != nil {
 			fmt.Fprintf(os.Stderr, "clean gh stub dir: %v\n", err)
 		}
 	}
@@ -187,110 +187,129 @@ const hermeticGHDirPrefix = "gh-hermetic-"
 // The directory is fresh for each process (os.MkdirTemp): root may be shared
 // by concurrent test binaries when no private temp root could be made, and a
 // shared stub is rewritten under a running exec ("text file busy") and keeps
-// whatever config an earlier run left. It returns the directory to remove.
+// whatever config an earlier run left. It returns the physical path of the
+// directory it made, for removeHermeticGHDir.
 //
 // Tests that need a credential or a gh answer set them with t.Setenv.
 func isolateTestsFromGitHub(root string) (string, error) {
-	root, err := absTempRoot(root)
+	candidates, err := tempRootPATHSpellings(root)
 	if err != nil {
 		return "", err
 	}
-	dir, err := os.MkdirTemp(root, hermeticGHDirPrefix)
-	if err != nil {
-		return "", err
+	// A spelling can name the directory and still refuse a child (a path too
+	// long once the stub's name is appended), so each is tried in turn.
+	var spelled string
+	var errs []error
+	for _, candidate := range candidates {
+		if spelled, err = os.MkdirTemp(candidate, hermeticGHDirPrefix); err == nil {
+			break
+		}
+		errs = append(errs, err)
 	}
-	bin := filepath.Join(dir, "bin")
-	configDir := filepath.Join(dir, "config")
+	if spelled == "" {
+		return "", errors.Join(errs...)
+	}
+	// PATH carries the spelling; cleanup removes the physical directory.
+	owned, err := filepath.EvalSymlinks(spelled)
+	if err != nil {
+		return "", errors.Join(err, os.Remove(spelled))
+	}
+	bin := filepath.Join(spelled, "bin")
+	configDir := filepath.Join(owned, "config")
 	if err := os.Mkdir(bin, 0o755); err != nil {
-		return dir, err
+		return owned, err
 	}
 	if err := os.Mkdir(configDir, 0o700); err != nil {
-		return dir, err
+		return owned, err
 	}
 	stub := filepath.Join(bin, "gh")
 	if err := os.WriteFile(stub, []byte(hermeticGHStub), 0o755); err != nil {
-		return dir, err
+		return owned, err
 	}
-	// A directory containing the list separator splits into two PATH entries
-	// and the stub silently stops being found, so refuse it, and confirm `gh`
-	// resolves to the stub before any test runs.
-	if strings.ContainsRune(bin, os.PathListSeparator) {
-		return dir, fmt.Errorf("gh stub directory %q contains the PATH list separator %q; set TMPDIR to a path without it", bin, os.PathListSeparator)
-	}
+	// Confirm `gh` resolves to the stub before any test runs.
 	if err := os.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH")); err != nil {
-		return dir, err
+		return owned, err
 	}
 	if resolved, err := exec.LookPath("gh"); err != nil || resolved != stub {
-		return dir, fmt.Errorf("gh resolves to %q (err %v), not the stub %q", resolved, err, stub)
+		return owned, fmt.Errorf("gh resolves to %q (err %v), not the stub %q", resolved, err, stub)
 	}
 	hermeticGHPath = stub
 	if err := os.Setenv("GH_CONFIG_DIR", configDir); err != nil {
-		return dir, err
+		return owned, err
 	}
 	if err := os.Setenv("GH_PROMPT_DISABLED", "1"); err != nil {
-		return dir, err
+		return owned, err
 	}
 	for _, name := range []string{"GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"} {
 		if err := os.Unsetenv(name); err != nil {
-			return dir, err
+			return owned, err
 		}
 	}
-	return dir, nil
+	return owned, nil
 }
 
-// removeHermeticGHDir deletes the stub directory isolateTestsFromGitHub made,
-// and only a direct child of root carrying the stub prefix: dir is computed,
-// so anything else (empty, root itself, elsewhere) is refused, not removed.
-func removeHermeticGHDir(root, dir string) error {
+// removeHermeticGHDir deletes the directory isolateTestsFromGitHub returned.
+// dir is computed, so only a clean absolute path whose last element carries
+// the stub prefix is removed; anything else (empty aside) is refused.
+func removeHermeticGHDir(dir string) error {
 	if dir == "" {
 		return nil
 	}
-	root, err := absTempRoot(root)
-	if err != nil {
-		return err
-	}
-	if filepath.Dir(dir) != root || !strings.HasPrefix(filepath.Base(dir), hermeticGHDirPrefix) {
-		return fmt.Errorf("refusing to remove %q: not a %s* directory directly under %q", dir, hermeticGHDirPrefix, root)
+	parent := filepath.Dir(dir)
+	if !filepath.IsAbs(dir) || filepath.Clean(dir) != dir || parent == dir ||
+		!strings.HasPrefix(filepath.Base(dir), hermeticGHDirPrefix) {
+		return fmt.Errorf("refusing to remove %q: not an absolute %s* directory", dir, hermeticGHDirPrefix)
 	}
 	return os.RemoveAll(dir)
 }
 
-// absTempRoot returns a PATH spelling of a temp root that names the directory
-// the kernel opens (#2923 review), preferring one free of the PATH list
-// separator. Two spellings qualify, tried in order:
-//   - the physical path, as the kernel resolves it component by component: a
-//     relative root against the PHYSICAL working directory, and a `..` after a
-//     symlink against the link's target. filepath.Abs and filepath.Clean fold
-//     `..` lexically (and Abs starts from $PWD, the logical path), so either can
-//     name a different directory. EvalSymlinks expands each link before the
-//     next `..`, and a relative root is joined uncleaned to getcwd first. It is
-//     stable for a child in any working directory, unlike /proc/self/cwd.
-//   - only when the physical path carries the separator: the lexically cleaned
-//     root, when it is absolute and has no `..` component, so cleaning drops
-//     only `.`, doubled and trailing separators and never changes the
-//     directory. That keeps an operator's alias whose target carries it.
+// tempRootPATHSpellings returns the spellings of a temp root that can carry
+// the stub on PATH (#2923 review), best first. A spelling qualifies only if it
+// names the directory the kernel opens for root (os.SameFile), contains no
+// PATH list separator (it would split into two entries), and does not start
+// with /proc/ (/proc/self/cwd names a different directory for a child in
+// another working directory). Two are considered:
+//   - the physical path, which is stable for every child. The kernel resolves
+//     a relative root against the PHYSICAL working directory and a `..` after
+//     a symlink against the link's target; EvalSymlinks expands each link
+//     before the next `..`, and a relative root is joined uncleaned to getcwd.
+//   - the lexically cleaned spelling, anchored to that working directory, so
+//     an operator's alias stays usable when its target carries the separator
+//     or is too long for the stub's name.
 //
-// When both carry the separator, the physical path is returned and the caller
-// refuses it.
-func absTempRoot(root string) (string, error) {
+// None qualifying is refused, before any test runs.
+func tempRootPATHSpellings(root string) ([]string, error) {
+	want, err := os.Stat(root)
+	if err != nil {
+		return nil, err
+	}
 	path := root
 	if !filepath.IsAbs(path) {
 		cwd, err := syscall.Getwd()
 		if err != nil {
-			return "", err
+			return nil, err
 		}
 		path = cwd + string(os.PathSeparator) + path
 	}
 	physical, err := filepath.EvalSymlinks(path)
-	if err != nil || !strings.ContainsRune(physical, os.PathListSeparator) {
-		return physical, err
+	if err != nil {
+		return nil, err
 	}
-	if filepath.IsAbs(root) && !slices.Contains(strings.Split(root, string(os.PathSeparator)), "..") {
-		if lexical := filepath.Clean(root); !strings.ContainsRune(lexical, os.PathListSeparator) {
-			return lexical, nil
+	var spellings []string
+	for _, spelling := range []string{physical, filepath.Clean(path)} {
+		if slices.Contains(spellings, spelling) || strings.ContainsRune(spelling, os.PathListSeparator) ||
+			strings.HasPrefix(spelling, "/proc/") {
+			continue
 		}
+		if info, err := os.Stat(spelling); err != nil || !os.SameFile(info, want) {
+			continue
+		}
+		spellings = append(spellings, spelling)
 	}
-	return physical, nil
+	if len(spellings) == 0 {
+		return nil, fmt.Errorf("temp root %q has no spelling PATH can carry the gh stub in (it contains the PATH list separator %q or depends on the working directory); set TMPDIR to a plain absolute path", root, os.PathListSeparator)
+	}
+	return spellings, nil
 }
 
 // makeShortTestTempRoot makes <parent>/gt<8 hex> under the first parent that
