@@ -121,17 +121,21 @@ refused rather than built under another policy or fetched from GitHub.
    when all of these hold: the pull request's own change is unchanged (the
    same own diff against its merge base at both heads), every commit on the
    first-parent path from the approved head is a clean two-parent merge of
-   the base branch's own history (no conflict resolved by hand), and the
+   the base branch's own history (no conflict resolved by hand), the
    approved verdict has no `changes_requested` or open obligation of the same
-   review at or after it in the head's ancestry. The reviewer then reads
+   review at or after it in the head's ancestry, the base delta fits the
+   configured size cap, and the review may execute checks (a no-execution
+   review is always full). The reviewer then reads
    everything the base brought in, traces its effect on the lines the pull
    request adds or changes (a callee or data shape the base changed matters
    even in a file the pull request never touched), and still records a normal
    verdict at the exact head. A delta reviewer that finds anything new, or
    cannot bound the base change's effect, does not decide the round: the
-   round escalates to a full review at the same head, and only that review's
-   verdict counts. Any other round that only merged the base in, with nothing
-   proven to have moved, is a full review against the merge base. A review
+   round escalates to a full review at the same head in the same round, and
+   only that review's verdict counts. `gitmoot run watch` on the delta run
+   reports the escalation and follows the full review to its end. Any other
+   round that only merged the base in, with nothing proven to have moved, is
+   a full review against the merge base. A review
    reports only defects in lines the pull request adds or changes; anything
    else goes under "Outside this PR" as P3 at most, never blocks, and is not
    carried into the next round. `--full` re-reads the whole diff.
