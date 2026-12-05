@@ -255,14 +255,21 @@ func removeHermeticGHDir(root, dir string) error {
 	return os.RemoveAll(dir)
 }
 
-// absTempRoot returns the canonical physical path of a temp root, for use in
-// PATH (#2923 review). The kernel resolves TMPDIR component by component: a
-// relative root against the PHYSICAL working directory, and a `..` after a
-// symlink against the link's target. filepath.Abs and filepath.Clean fold `..`
-// lexically (and Abs starts from $PWD, the logical path), so either can name a
-// different directory. EvalSymlinks expands each link before the next `..`,
-// and a relative root is joined uncleaned to the kernel's getcwd first.
+// absTempRoot returns a PATH spelling of a temp root that names the directory
+// the kernel opens (#2923 review). A clean absolute root (no `.` or `..`, no
+// doubled or trailing separator) is kept as given: the kernel resolves it to the
+// same directory, and an alias the operator chose stays free of separators its
+// target may carry. Any other spelling is canonicalized, because the kernel
+// resolves TMPDIR component by component: a relative root against the PHYSICAL
+// working directory, and a `..` after a symlink against the link's target.
+// filepath.Abs and filepath.Clean fold `..` lexically (and Abs starts from $PWD,
+// the logical path), so either can name a different directory. EvalSymlinks
+// expands each link before the next `..`, and a relative root is joined
+// uncleaned to the kernel's getcwd first.
 func absTempRoot(root string) (string, error) {
+	if filepath.IsAbs(root) && filepath.Clean(root) == root {
+		return root, nil
+	}
 	path := root
 	if !filepath.IsAbs(path) {
 		cwd, err := syscall.Getwd()
