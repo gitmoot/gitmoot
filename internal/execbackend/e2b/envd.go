@@ -92,7 +92,7 @@ func NewEnvd(sandbox Sandbox, credential EnvdCredential, options EnvdOptions) (*
 	resolver := options.EndpointResolver
 	if resolver == nil {
 		domain := sandbox.Domain
-		if strings.TrimSpace(domain) == "" {
+		if domain == "" {
 			domain = DefaultSandboxDomain
 		}
 		// The domain comes from the provider's response (#2917) and is

@@ -27,7 +27,9 @@ func TestValidateResponseDomainProperties2917(t *testing.T) {
 		domain := b.String()
 		err := ValidateResponseDomain(domain)
 		if err != nil {
-			if strings.Contains(err.Error(), domain) || strings.Contains(err.Error(), "SECRET") {
+			// Errors are fixed reasons; a short fragment can occur in that text by
+			// chance, so only inputs of 6+ non-blank bytes count as echoed.
+			if content := strings.TrimSpace(domain); (len(content) >= 6 && strings.Contains(err.Error(), content)) || strings.Contains(err.Error(), "SECRET") {
 				t.Fatalf("refusal of %q echoes the input: %v", domain, err)
 			}
 			continue

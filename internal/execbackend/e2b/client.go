@@ -137,13 +137,16 @@ func NewClient(apiKey string, options Options) (*Client, error) {
 // does: the domain the provider's response names, else the configured
 // fallback. A provider that fronts several clouds (AnySandbox) answers with
 // the domain of whichever cloud runs the sandbox, so the response must win
-// (#2917). NewEnvd validates it before any request carries the token; Create
-// still returns the sandbox so a refused domain can be torn down by ID.
+// (#2917). The value is returned exactly as sent: NewEnvd's strict check must
+// see what the provider said, so nothing here trims it. Only an absent or
+// empty domain selects the fallback. NewEnvd validates it before any request
+// carries the token; Create still returns the sandbox so a refused domain can
+// be torn down by ID.
 func (c *Client) responseDomain(raw *string) string {
-	if raw == nil || strings.TrimSpace(*raw) == "" {
+	if raw == nil || *raw == "" {
 		return c.sandboxDomain
 	}
-	return strings.TrimSpace(*raw)
+	return *raw
 }
 
 // CreateOptions contains optional creation metadata. The provider TTL is a

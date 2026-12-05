@@ -35,7 +35,7 @@ func validateDNSName(name string) error {
 	}
 	for _, label := range strings.Split(name, ".") {
 		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
-			return errors.New("must be a DNS name without a trailing dot")
+			return errors.New("must be a DNS name whose labels are 1-63 bytes, none empty, none starting or ending with a hyphen")
 		}
 		for i := 0; i < len(label); i++ {
 			char := label[i]

@@ -2,6 +2,7 @@ package e2b
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -34,6 +35,9 @@ func TestEnvdHostFollowsTheResponseDomain2917(t *testing.T) {
 		{name: "secret-bearing domain refused unechoed", domainJSON: `"e2b.app/?token=SECRET-IN-DOMAIN"`, refused: true},
 		{name: "whitespace before root dot refused unechoed", domainJSON: `"SECRET-KEY-0123 ."`, refused: true},
 		{name: "root-only domain refused", domainJSON: `"."`, refused: true},
+		{name: "padded domain refused", domainJSON: `"\t example.test "`, refused: true},
+		{name: "blank domain refused", domainJSON: `" "`, refused: true},
+		{name: "empty domain falls back", domainJSON: `""`, wantHost: "49983-sbx-1.fallback.example"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -77,8 +81,13 @@ func TestEnvdHostFollowsTheResponseDomain2917(t *testing.T) {
 					t.Fatalf("NewEnvd(domain %s) = %+v, %v; want refusal", tc.domainJSON, envd, err)
 				}
 				// The raw provider value may carry anything; the refusal names
-				// the reason, never the value.
-				if raw := strings.Trim(tc.domainJSON, `"`); strings.Contains(err.Error(), raw) || strings.Contains(err.Error(), "SECRET") {
+				// the reason, never the value. Blank padding alone is not a
+				// value, so only the non-blank content is checked.
+				var raw string
+				if err := json.Unmarshal([]byte(tc.domainJSON), &raw); err != nil {
+					t.Fatal(err)
+				}
+				if content := strings.TrimSpace(raw); (content != "" && strings.Contains(err.Error(), content)) || strings.Contains(err.Error(), "SECRET") {
 					t.Fatalf("refusal echoes the provider's raw domain: %v", err)
 				}
 				return
