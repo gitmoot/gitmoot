@@ -159,21 +159,24 @@ func publishLowRiskReviewLevel(ctx context.Context, gh lowRiskReviewLevelGitHub,
 		log.Printf("low-risk merge gate: skipping %s status for %s#%d: %v", reviewLevelStatusContext, repo.FullName(), pr, err)
 		return
 	}
-	description := reviewLevelStatusDescription(shown)
+	// The state comes from the same rule `review level` posts (#2908): a level-3
+	// head is pending until a tested approval settles there. Writing success
+	// here would undo that on every poll.
+	state, description := reviewLevelStatus(ctx, home, repo.FullName(), pr, shown)
 	if current, err := gh.GetCombinedStatus(ctx, repo, decision.HeadSHA); err == nil {
 		for _, status := range current.Statuses {
 			if status.Context != reviewLevelStatusContext {
 				continue
 			}
 			// The combined status carries the newest status per context.
-			if status.State == "success" && status.Description == description {
+			if status.State == state && status.Description == description {
 				return
 			}
 			break
 		}
 	}
 	if _, err := gh.CreateCommitStatus(ctx, github.CommitStatusInput{
-		Repo: repo, SHA: decision.HeadSHA, State: "success",
+		Repo: repo, SHA: decision.HeadSHA, State: state,
 		Context: reviewLevelStatusContext, Description: description,
 	}); err != nil {
 		log.Printf("low-risk merge gate: could not post %s status for %s#%d: %v", reviewLevelStatusContext, repo.FullName(), pr, err)

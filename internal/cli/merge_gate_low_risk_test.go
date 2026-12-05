@@ -232,11 +232,13 @@ func TestLowRiskReviewLevelSharedHeadShowsTheStrictestLevel(t *testing.T) {
 				writeReviewLevelConfig(t, home, tc.config)
 			}
 			gh := &reviewLevelFakeGitHub{closed: map[int64]bool{8: tc.closed}, heads: map[int64]string{8: tc.head}, pullErr: tc.pullErr}
-			shown := "L3 review before merge (path)"
+			// What the head shows already: #8's level 3, pending until a tested
+			// approval settles there (#2908).
+			shown, shownState := "L3 review before merge (path); waiting: no approved whole-head review at 0123456789ab", "pending"
 			if tc.shown != "" {
-				shown = tc.shown
+				shown, shownState = tc.shown, "success"
 			}
-			gh.show(github.CommitStatusInput{SHA: lowRiskCLIHead, State: "success", Context: reviewLevelStatusContext, Description: shown})
+			gh.show(github.CommitStatusInput{SHA: lowRiskCLIHead, State: shownState, Context: reviewLevelStatusContext, Description: shown})
 			classify := lowRiskReviewLevel(home, gh, func() reviewlevel.Judge { return &lowRiskFailingJudge{} }, func() time.Time { return now })
 			decision, err := classify(context.Background(), "jerryfane/auto-agent", 9, lowRiskCLIHead)
 			if err != nil || decision.Level != reviewlevel.LevelBackground {
