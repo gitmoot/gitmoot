@@ -214,12 +214,17 @@ func reviewLevelStatusFromStore(ctx context.Context, store *db.Store, home, repo
 		return "pending", truncateStatusDescription(description + "; waiting: reviews unreadable (" + err.Error() + ")")
 	case approval.Approved:
 		// A folded verdict passes the gate the same way, but it is not a raw
-		// approval, and the status must not read as one (#2925).
-		approved := "; approved by " + approval.JobID
+		// approval, and the status must not read as one (#2925). Within GitHub's
+		// limit the marker is kept whole: the level description gives way first,
+		// then the variable-length job ID.
+		approved := "; approved by "
 		if approval.Folded {
-			approved += " (folded from changes_requested)"
+			approved = "; approved (folded from changes_requested) by "
+			if room := statusDescriptionLimit - len(approved); len(description) > room {
+				description = description[:room]
+			}
 		}
-		return "success", truncateStatusDescription(description + approved)
+		return "success", truncateStatusDescription(description + approved + approval.JobID)
 	default:
 		return "pending", truncateStatusDescription(description + "; waiting: " + approval.Reason)
 	}
@@ -293,10 +298,13 @@ func (w jobWorker) refreshReviewLevelStatus(ctx context.Context, job db.Job, pay
 	}
 }
 
+// statusDescriptionLimit is GitHub's commit status description limit.
+const statusDescriptionLimit = 140
+
 // truncateStatusDescription keeps a description within GitHub's 140 characters.
 func truncateStatusDescription(text string) string {
-	if len(text) > 140 {
-		return text[:140]
+	if len(text) > statusDescriptionLimit {
+		return text[:statusDescriptionLimit]
 	}
 	return text
 }

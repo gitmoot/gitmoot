@@ -13,7 +13,7 @@ func TestReviewVerdictFactFoldsByRoundCapSeverity(t *testing.T) {
 	const prefix = `{"repo":"owner/repo","pull_request":12,"head_sha":"0bd967c5ba8e506607bd3a9999a94a4db5b881b4",` +
 		`"result":{"decision":"changes_requested","severity":"P1","evidence":"executed","tests_run":["go test ./..."],` +
 		`"findings":[{"severity":"P1","title":"old"},{"severity":"P2","title":"new"}]`
-	const folded = "review verdict approved (folded from changes_requested: round cap deferred its blocking findings to follow-up issues) from reviewer "
+	const folded = "review verdict approved (folded from changes_requested: "
 	cases := []struct {
 		name     string
 		roundCap string
@@ -21,8 +21,9 @@ func TestReviewVerdictFactFoldsByRoundCapSeverity(t *testing.T) {
 		detail   string
 	}{
 		{name: "no stamp keeps the verdict severity", roundCap: "", want: "changes_requested", detail: "review verdict changes_requested from reviewer "},
-		{name: "stamped P2 folds under P1", roundCap: `,"round_cap":{"round":4,"cap":4,"severity":"P2","deferred":[0]}`, want: "approved", detail: folded},
-		{name: "stamped nothing-blocks folds", roundCap: `,"round_cap":{"round":4,"cap":4,"severity":"","deferred":[0,1]}`, want: "approved", detail: folded},
+		{name: "stamped P2 folds under P1", roundCap: `,"round_cap":{"round":4,"cap":4,"severity":"P2","deferred":[0]}`, want: "approved", detail: folded + "round cap left only P2, below the blocking severity P1) from reviewer "},
+		{name: "stamped nothing-blocks folds", roundCap: `,"round_cap":{"round":4,"cap":4,"severity":"","deferred":[0,1]}`, want: "approved", detail: folded + "round cap left no finding blocking) from reviewer "},
+		{name: "stop round names its own stage", roundCap: `,"round_cap":{"round":6,"cap":0,"stop":6,"severity":"P2","deferred":[]}`, want: "approved", detail: folded + "stop round left only P2, below the blocking severity P1) from reviewer "},
 		{name: "stamped P0 still blocks", roundCap: `,"round_cap":{"round":4,"cap":4,"severity":"P0","deferred":[1]}`, want: "changes_requested", detail: "review verdict changes_requested from reviewer "},
 	}
 	for _, tc := range cases {

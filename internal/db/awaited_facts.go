@@ -535,6 +535,8 @@ type reviewVerdictPayload struct {
 		// decides the fold instead of the verdict's own severity.
 		RoundCap *struct {
 			Severity string `json:"severity"`
+			// Stop is set when the stop-round stage stamped the verdict.
+			Stop int `json:"stop,omitempty"`
 		} `json:"round_cap,omitempty"`
 	} `json:"result"`
 	// ReviewPurpose scopes a #2171 router verdict to the question it answers, so
@@ -784,9 +786,10 @@ type reviewVerdictObservation struct {
 	repo, headSHA, detail string
 	// alert leads the satisfied wake (unopened pinned evidence, #2483).
 	alert string
-	// decision is the folded decision word the detail reports.
-	decision    string
-	pullRequest int
+	// decision is the folded decision word the gate acts on; label is how it
+	// is shown, naming a fold (#2925), and leads every rendered surface.
+	decision, label string
+	pullRequest     int
 }
 
 // reviewVerdictFact renders the awaited-fact observation for one review job.
@@ -812,24 +815,25 @@ func reviewVerdictFact(jobID, agent, state, payload string, blockingSeverity fun
 	if decoded.Repo == "" || decoded.PullRequest <= 0 || decoded.HeadSHA == "" || decision == "" {
 		return reviewVerdictObservation{}, false
 	}
-	// The fold is named in the detail (#2925): the gate acts on the folded
-	// decision, but a reader must never take it for a raw approval.
-	shown := decision
+	// The fold is named wherever the verdict is shown (#2925): the gate acts on
+	// the folded decision, but a reader must never take it for a raw approval.
+	label := decision
 	if decision == "changes_requested" {
-		capped, cappedSeverity := decoded.Result.RoundCap != nil, ""
+		capped, stopRound, cappedSeverity := decoded.Result.RoundCap != nil, false, ""
 		if capped {
+			stopRound = decoded.Result.RoundCap.Stop > 0
 			cappedSeverity = strings.ToUpper(strings.TrimSpace(decoded.Result.RoundCap.Severity))
 		}
 		severity, threshold := strings.ToUpper(strings.TrimSpace(decoded.Result.Severity)), blockingSeverity(decoded.Repo)
 		if !reviewseverity.VerdictBlocks(severity, capped, cappedSeverity, threshold) {
 			decision = "approved"
-			shown = "approved (folded from changes_requested: " + reviewseverity.FoldReason(severity, capped, threshold) + ")"
+			label = "approved (folded from changes_requested: " + reviewseverity.FoldReason(severity, capped, stopRound, cappedSeverity, threshold) + ")"
 		}
 	}
 	detail := fmt.Sprintf("review verdict %s from %s job %s at head %s; findings=%d executed_checks=%d evidence=%s; inspect with gitmoot run show %s",
-		shown, strings.TrimSpace(agent), strings.TrimSpace(jobID), decoded.HeadSHA,
+		label, strings.TrimSpace(agent), strings.TrimSpace(jobID), decoded.HeadSHA,
 		len(decoded.Result.Findings), len(decoded.Result.TestsRun), firstNonEmptyString(strings.TrimSpace(decoded.Result.Evidence), "undeclared"), strings.TrimSpace(jobID))
-	return reviewVerdictObservation{repo: decoded.Repo, pullRequest: decoded.PullRequest, headSHA: decoded.HeadSHA, detail: detail, decision: decision}, true
+	return reviewVerdictObservation{repo: decoded.Repo, pullRequest: decoded.PullRequest, headSHA: decoded.HeadSHA, detail: detail, decision: decision, label: label}, true
 }
 
 func resolveStoredAwaitedReviewFactTx(ctx context.Context, tx *sql.Tx, jobID, state string, blockingSeverity func(repo string) string, now time.Time) error {
@@ -880,7 +884,7 @@ func resolveAwaitedReviewFactTx(ctx context.Context, tx *sql.Tx, jobID, agent, j
 			return err
 		}
 		if len(notOpened) > 0 {
-			fact.alert = ReviewEvidenceUnopenedLead(fact.decision, notOpened)
+			fact.alert = ReviewEvidenceUnopenedLead(fact.label, notOpened)
 		}
 	case "failed", "blocked", "cancelled":
 		var err error
