@@ -117,6 +117,19 @@ var (
 	_ [len(wakeOutboxStateDefinitions) - wakeOutboxStateCount]struct{}
 )
 
+// wakeOutboxOpenStateTerm excludes the terminal states, and it is the WHERE of
+// the partial idx_wake_outbox_open (#2913). It must name only states the
+// definitions above call terminal: the obligation read ANDs it onto its
+// predicate, so a non-terminal state listed here would drop obligations.
+//
+// The text is load-bearing in two ways. SQLite uses a partial index only for a
+// statement whose WHERE carries the index's own term, so the obligation read
+// can walk the ~1K open rows of a 69K-row outbox while every other statement
+// keeps the plan it had (a full index on state pulled five of them off better
+// plans). And the migration copies this constant, so changing it later leaves
+// existing stores with an index the read no longer matches: slow, not wrong.
+const wakeOutboxOpenStateTerm = `state NOT IN ('delivered', 'superseded')`
+
 // WakeOutboxEntry is one durable delivery item. A pending row is positive,
 // queryable evidence that no delivery attempt has happened yet.
 type WakeOutboxEntry struct {
@@ -588,8 +601,11 @@ const wakeOutboxDirectiveClass = `source_kind = 'workflow_note' AND coalesce_key
 // when it is non-empty.
 func wakeOutboxObligationQuery(attemptedBefore time.Time, targetRole string) (string, []any) {
 	predicate, args := wakeOutboxObligationPredicate(attemptedBefore)
+	// The open-state term is redundant (the predicate selects no terminal
+	// state) and is there for the planner: it makes idx_wake_outbox_open usable.
+	predicate = "(" + predicate + ") AND " + wakeOutboxOpenStateTerm
 	if targetRole != "" {
-		predicate = "(" + predicate + ") AND target_role = ?"
+		predicate += " AND target_role = ?"
 		args = append(args, targetRole)
 	}
 	return `
