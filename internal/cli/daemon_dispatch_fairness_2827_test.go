@@ -488,7 +488,11 @@ func TestPoolIsolationCandidateReservesAHostSlot2840(t *testing.T) {
 	h.sweep()
 	h.waitWaiter("owner/repo-a", "fair-a-2")
 
-	h.enqueue("fair-b-3", "owner/repo-b", 10*time.Second, true)
+	// repo-a's live pool can read fair-a-2 between its insert and the
+	// created_at stamp, so its waiter may carry the real insert time, which is
+	// after base+10s (#2890). An hour past base keeps fair-b-3 the newer job
+	// whichever read the waiter was named from.
+	h.enqueue("fair-b-3", "owner/repo-b", time.Hour, true)
 	h.release("fair-b-1")
 	if !waitForCondition(t, 3*time.Second, func() bool { return attempts.Load() > 0 }) {
 		t.Fatalf("no isolation attempt for fair-a-2 once repo-b freed a slot; repo-a waiter=%q, delivered=%v", h.waiter("owner/repo-a"), deliveredSnapshot(h.adapter))
