@@ -124,6 +124,14 @@ func runAgentAsk(args []string, stdout, stderr io.Writer) int {
 	if !ok {
 		return 2
 	}
+	// Refused before any config or store read: ask binds no head, so a review
+	// run through it would review whatever commit it resolves (#2905).
+	if !options.force && looksLikePullRequestReview(options.message) {
+		fmt.Fprintln(stderr, "ask: this asks for a review of a pull request, but `gitmoot ask` binds no head and records no pull request (#2905).")
+		fmt.Fprintln(stderr, "Use: gitmoot review request --repo <owner/repo> --pr <n> --head-sha <40-hex head> --message \"...\"")
+		fmt.Fprintln(stderr, "If this is not a review of that pull request, re-run with --force.")
+		return 2
+	}
 	if !resolveAgentOrgRole(&options.orgRole, options.home, "ask", stderr) {
 		return 2
 	}

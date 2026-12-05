@@ -166,6 +166,9 @@ gitmoot review request --repo owner/repo --pr <n> --head <40-hex-sha> --role <yo
 
 Pass review instructions with `--message "instructions"`. Ask a reviewer a
 read-only question with `gitmoot ask <reviewer> "question" --repo owner/repo`.
+`ask` binds no head, so it refuses a message asking to review a pull request
+(`#N`, `owner/repo#N`, `PR N`, a `/pull/N` link) and points to `review request`; `--force`
+sends it anyway.
 
 **Review level.** `gitmoot review level --repo owner/repo --pr <n>` decides how
 much review the head needs, posts it as the `gitmoot/review-level` commit
