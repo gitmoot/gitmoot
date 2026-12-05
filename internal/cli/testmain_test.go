@@ -321,12 +321,15 @@ func tempRootPATHSpellings(root string) ([]string, error) {
 		}
 		path = cwd + string(os.PathSeparator) + path
 	}
-	physical, err := filepath.EvalSymlinks(path)
-	if err != nil {
-		return nil, err
+	// The physical spelling is one candidate, not a precondition: expanding a
+	// short alias can exceed PATH_MAX while the alias itself stays usable.
+	candidates := []string{filepath.Clean(path)}
+	physical, physicalErr := filepath.EvalSymlinks(path)
+	if physicalErr == nil {
+		candidates = []string{physical, filepath.Clean(path)}
 	}
 	var spellings []string
-	for _, spelling := range []string{physical, filepath.Clean(path)} {
+	for _, spelling := range candidates {
 		if slices.Contains(spellings, spelling) || strings.ContainsRune(spelling, os.PathListSeparator) ||
 			strings.HasPrefix(spelling, "/proc/") {
 			continue
@@ -337,7 +340,7 @@ func tempRootPATHSpellings(root string) ([]string, error) {
 		spellings = append(spellings, spelling)
 	}
 	if len(spellings) == 0 {
-		return nil, fmt.Errorf("temp root %q has no spelling PATH can carry the gh stub in (it contains the PATH list separator %q or depends on the working directory); set TMPDIR to a plain absolute path", root, os.PathListSeparator)
+		return nil, errors.Join(fmt.Errorf("temp root %q has no spelling PATH can carry the gh stub in (it contains the PATH list separator %q or depends on the working directory); set TMPDIR to a plain absolute path", root, os.PathListSeparator), physicalErr)
 	}
 	return spellings, nil
 }

@@ -265,8 +265,9 @@ func TestHermeticGHUsesAPathSafeSpelling2918(t *testing.T) {
 }
 
 // A physical temp root near PATH_MAX cannot hold the stub's directory name,
-// but a short alias to it can: setup must fall back to the alias rather than
-// stop the suite (#2923 review).
+// and below a short alias it may not even be expandable, but the short alias
+// still works: setup must fall back to it rather than stop the suite (#2923
+// review).
 func TestHermeticGHFallsBackFromALongPhysicalRoot2918(t *testing.T) {
 	base, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
@@ -283,17 +284,24 @@ func TestHermeticGHFallsBackFromALongPhysicalRoot2918(t *testing.T) {
 	if err := os.Symlink(long, alias); err != nil {
 		t.Fatal(err)
 	}
-	inst, err := isolateForTest(t, alias)
-	if err != nil {
-		t.Fatalf("setup refused the short alias to a %d-byte root: %v", len(long), err)
+	// Made through the alias: its expanded spelling is past PATH_MAX.
+	child := filepath.Join(alias, "child-beyond-path-max")
+	if err := os.Mkdir(child, 0o755); err != nil {
+		t.Fatal(err)
 	}
-	if filepath.Dir(inst.dir) != alias {
-		t.Fatalf("stub dir %s, want it under the alias %s", inst.dir, alias)
+	for _, root := range []string{alias, child} {
+		inst, err := isolateForTest(t, root)
+		if err != nil {
+			t.Fatalf("root %q: setup refused a usable short spelling of a long root: %v", root, err)
+		}
+		if filepath.Dir(inst.dir) != root {
+			t.Fatalf("root %q: stub dir %s, want it under %s", root, inst.dir, root)
+		}
+		if resolved, err := exec.LookPath("gh"); err != nil || resolved != hermeticGHPath {
+			t.Fatalf("root %q: gh resolves to %q (err %v), want %q", root, resolved, err, hermeticGHPath)
+		}
+		requireRemoved(t, root, inst, inst.dir)
 	}
-	if resolved, err := exec.LookPath("gh"); err != nil || resolved != hermeticGHPath {
-		t.Fatalf("gh resolves to %q (err %v), want %q", resolved, err, hermeticGHPath)
-	}
-	requireRemoved(t, "long", inst, inst.dir)
 }
 
 // Cleanup removes the directory setup made, even after the alias TMPDIR named
