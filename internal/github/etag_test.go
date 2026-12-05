@@ -108,6 +108,29 @@ func TestConditionalRunStoresAndReplays304(t *testing.T) {
 	}
 }
 
+// The daemon re-reads the same pulls/N every tick; the second read must send
+// the stored validator and replay the cached PR on 304 (#2920).
+func TestGetPullRequestIsConditional2920(t *testing.T) {
+	resetConditionalState()
+	runner := &fakeRunner{
+		results: []subprocess.Result{
+			{Stdout: "HTTP/2.0 200 OK\r\nETag: W/\"pr-1\"\r\n\r\n{\"number\":7,\"head\":{\"sha\":\"abc\"}}"},
+			{Stdout: "HTTP/2.0 304 Not Modified\r\n\r\n"},
+		},
+		errs: []error{nil, errors.New("exit status 1")},
+	}
+	repo := Repository{Owner: "owner", Name: "repo"}
+	client := GhClient{Runner: runner}
+	if pr, err := client.GetPullRequest(context.Background(), repo, 7); err != nil || pr.Number != 7 || pr.HeadSHA != "abc" {
+		t.Fatalf("first read = %+v, %v", pr, err)
+	}
+	pr, err := client.GetPullRequest(context.Background(), repo, 7)
+	if err != nil || pr.Number != 7 || pr.HeadSHA != "abc" {
+		t.Fatalf("304 replay = %+v, %v", pr, err)
+	}
+	runner.wantArgs(t, 1, "api", "-i", "-H", `If-None-Match: W/"pr-1"`, "repos/owner/repo/pulls/7")
+}
+
 func TestConditionalFullPageFallsBackToUnconditionalPagination(t *testing.T) {
 	resetConditionalState()
 	page := make([]PullRequest, 100)
