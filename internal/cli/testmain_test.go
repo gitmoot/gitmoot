@@ -129,10 +129,11 @@ func TestMain(m *testing.M) {
 			return path
 		}
 	}
-	// The stub directory is created once, under TMPDIR as it is now, and its
-	// physical path is what teardown removes: tests may move TMPDIR and an
-	// alias may disappear, so cleanup never resolves TMPDIR again.
-	ghDir, err := isolateTestsFromGitHub(os.TempDir())
+	// The stub directory is created once, under TMPDIR as it is now, and
+	// teardown removes it through a handle on the directory it was made in:
+	// tests may move TMPDIR and an alias may disappear, so cleanup never
+	// resolves TMPDIR again.
+	ghInstall, err := isolateTestsFromGitHub(os.TempDir())
 	// One teardown for both exits. The owned short root contains the stub
 	// directory, so removing it removes both; without one, only the stub
 	// directory is removed from the shared temp dir.
@@ -143,7 +144,7 @@ func TestMain(m *testing.M) {
 			}
 			return
 		}
-		if err := removeHermeticGHDir(ghDir); err != nil {
+		if err := ghInstall.remove(); err != nil {
 			fmt.Fprintf(os.Stderr, "clean gh stub dir: %v\n", err)
 		}
 	}
@@ -163,9 +164,13 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
+// hermeticGHStubMarker is what the stub prints; setup and the guard test check
+// for it before trusting that `gh` is the stub.
+const hermeticGHStubMarker = "disabled under go test (#2918)"
+
 // hermeticGHStub answers every `gh` invocation the way an unreachable,
 // unauthenticated GitHub would: a non-zero exit and nothing on stdout.
-const hermeticGHStub = "#!/bin/sh\necho 'gh: disabled under go test (#2918): tests must install a fake gh or inject a runner' >&2\nexit 1\n"
+const hermeticGHStub = "#!/bin/sh\necho 'gh: " + hermeticGHStubMarker + ": tests must install a fake gh or inject a runner' >&2\nexit 1\n"
 
 // hermeticGHPath is the stub this process installed; the guard test checks
 // that `gh` resolves to it before executing anything.
@@ -173,6 +178,29 @@ var hermeticGHPath string
 
 // hermeticGHDirPrefix names the per-process stub directory under the temp root.
 const hermeticGHDirPrefix = "gh-hermetic-"
+
+// hermeticGHInstall is one installed stub directory. Cleanup goes through a
+// handle on the temp root it was made in, so it needs neither TMPDIR nor the
+// alias it was spelled by, nor a physical path that may be too long to name.
+type hermeticGHInstall struct {
+	root *os.Root // the temp root, opened by the spelling the stub was made under
+	name string   // the stub directory's name inside root
+	dir  string   // the stub directory as PATH spells it
+}
+
+// remove deletes the stub directory. name is computed, so only a single
+// element carrying the stub prefix is removed; anything else is refused.
+func (inst *hermeticGHInstall) remove() error {
+	if inst == nil || inst.root == nil {
+		return nil
+	}
+	root := inst.root
+	inst.root = nil
+	if !strings.HasPrefix(inst.name, hermeticGHDirPrefix) || filepath.Base(inst.name) != inst.name {
+		return errors.Join(fmt.Errorf("refusing to remove %q: not a %s* directory name", inst.name, hermeticGHDirPrefix), root.Close())
+	}
+	return errors.Join(root.RemoveAll(inst.name), root.Close())
+}
 
 // isolateTestsFromGitHub keeps the package's tests off real GitHub (#2918).
 // Many paths exec `gh` by name (the github client runner, doctor, update,
@@ -187,80 +215,82 @@ const hermeticGHDirPrefix = "gh-hermetic-"
 // The directory is fresh for each process (os.MkdirTemp): root may be shared
 // by concurrent test binaries when no private temp root could be made, and a
 // shared stub is rewritten under a running exec ("text file busy") and keeps
-// whatever config an earlier run left. It returns the physical path of the
-// directory it made, for removeHermeticGHDir.
+// whatever config an earlier run left. Each spelling of root that can carry
+// the stub is tried in turn until one installs and checks out.
 //
 // Tests that need a credential or a gh answer set them with t.Setenv.
-func isolateTestsFromGitHub(root string) (string, error) {
+func isolateTestsFromGitHub(root string) (*hermeticGHInstall, error) {
 	candidates, err := tempRootPATHSpellings(root)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-	// A spelling can name the directory and still refuse a child (a path too
-	// long once the stub's name is appended), so each is tried in turn.
-	var spelled string
+	basePATH := os.Getenv("PATH")
 	var errs []error
 	for _, candidate := range candidates {
-		if spelled, err = os.MkdirTemp(candidate, hermeticGHDirPrefix); err == nil {
-			break
+		inst, err := installHermeticGH(candidate, basePATH)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", candidate, err))
+			continue
 		}
-		errs = append(errs, err)
+		hermeticGHPath = filepath.Join(inst.dir, "bin", "gh")
+		if err := os.Setenv("GH_CONFIG_DIR", filepath.Join(inst.dir, "config")); err != nil {
+			return inst, err
+		}
+		if err := os.Setenv("GH_PROMPT_DISABLED", "1"); err != nil {
+			return inst, err
+		}
+		for _, name := range []string{"GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"} {
+			if err := os.Unsetenv(name); err != nil {
+				return inst, err
+			}
+		}
+		return inst, nil
 	}
-	if spelled == "" {
-		return "", errors.Join(errs...)
-	}
-	// PATH carries the spelling; cleanup removes the physical directory.
-	owned, err := filepath.EvalSymlinks(spelled)
+	return nil, errors.Join(errs...)
+}
+
+// installHermeticGH makes a stub directory under candidate and puts its bin
+// first on PATH, after checking what a child process actually sees: a
+// spelling can name the stub here and nothing for a child in another working
+// directory (/proc/self/cwd, directly or through a link), so the stub is run
+// from its config directory and must answer as the stub. A failed attempt is
+// removed and PATH is left as it was.
+func installHermeticGH(candidate, basePATH string) (*hermeticGHInstall, error) {
+	spelled, err := os.MkdirTemp(candidate, hermeticGHDirPrefix)
 	if err != nil {
-		return "", errors.Join(err, os.Remove(spelled))
+		return nil, err
 	}
-	bin := filepath.Join(spelled, "bin")
-	configDir := filepath.Join(owned, "config")
+	handle, err := os.OpenRoot(candidate)
+	if err != nil {
+		return nil, errors.Join(err, os.Remove(spelled))
+	}
+	inst := &hermeticGHInstall{root: handle, name: filepath.Base(spelled), dir: spelled}
+	fail := func(err error) (*hermeticGHInstall, error) {
+		return nil, errors.Join(err, inst.remove())
+	}
+	bin, configDir := filepath.Join(spelled, "bin"), filepath.Join(spelled, "config")
 	if err := os.Mkdir(bin, 0o755); err != nil {
-		return owned, err
+		return fail(err)
 	}
 	if err := os.Mkdir(configDir, 0o700); err != nil {
-		return owned, err
+		return fail(err)
 	}
 	stub := filepath.Join(bin, "gh")
 	if err := os.WriteFile(stub, []byte(hermeticGHStub), 0o755); err != nil {
-		return owned, err
+		return fail(err)
 	}
-	// Confirm `gh` resolves to the stub before any test runs.
-	if err := os.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH")); err != nil {
-		return owned, err
+	check := exec.Command(stub)
+	check.Dir = configDir
+	if out, _ := check.CombinedOutput(); !strings.Contains(string(out), hermeticGHStubMarker) {
+		return fail(fmt.Errorf("stub %s does not run from another working directory: %q", stub, out))
+	}
+	if err := os.Setenv("PATH", bin+string(os.PathListSeparator)+basePATH); err != nil {
+		return fail(err)
 	}
 	if resolved, err := exec.LookPath("gh"); err != nil || resolved != stub {
-		return owned, fmt.Errorf("gh resolves to %q (err %v), not the stub %q", resolved, err, stub)
+		return fail(errors.Join(fmt.Errorf("gh resolves to %q (err %v), not the stub %q", resolved, err, stub), os.Setenv("PATH", basePATH)))
 	}
-	hermeticGHPath = stub
-	if err := os.Setenv("GH_CONFIG_DIR", configDir); err != nil {
-		return owned, err
-	}
-	if err := os.Setenv("GH_PROMPT_DISABLED", "1"); err != nil {
-		return owned, err
-	}
-	for _, name := range []string{"GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"} {
-		if err := os.Unsetenv(name); err != nil {
-			return owned, err
-		}
-	}
-	return owned, nil
-}
-
-// removeHermeticGHDir deletes the directory isolateTestsFromGitHub returned.
-// dir is computed, so only a clean absolute path whose last element carries
-// the stub prefix is removed; anything else (empty aside) is refused.
-func removeHermeticGHDir(dir string) error {
-	if dir == "" {
-		return nil
-	}
-	parent := filepath.Dir(dir)
-	if !filepath.IsAbs(dir) || filepath.Clean(dir) != dir || parent == dir ||
-		!strings.HasPrefix(filepath.Base(dir), hermeticGHDirPrefix) {
-		return fmt.Errorf("refusing to remove %q: not an absolute %s* directory", dir, hermeticGHDirPrefix)
-	}
-	return os.RemoveAll(dir)
+	return inst, nil
 }
 
 // tempRootPATHSpellings returns the spellings of a temp root that can carry
