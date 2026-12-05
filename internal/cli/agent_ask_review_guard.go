@@ -6,8 +6,10 @@ import (
 )
 
 // askPullRequestRef matches a pull request named in an ask message: "#123",
-// "PR 123", "PR #123", "pull request 123", or a ".../pull/123" URL.
-var askPullRequestRef = regexp.MustCompile(`(?i)(^|[^\w&])#\d+\b|\bpr\s*#?\d+\b|\bpull\s+request\s*#?\d+\b|/pull/\d+\b`)
+// "owner/repo#123", "PR 123", "PR #123", "pull request 123", or a
+// ".../pull/123" URL. A "#" after a word character counts only in the
+// owner/repo#N form, so "C#12" and an "&#35;" entity do not match.
+var askPullRequestRef = regexp.MustCompile(`(?i)(^|[^\w&])#\d+\b|\b[\w.-]+/[\w.-]+#\d+\b|\bpr\s*#?\d+\b|\bpull\s+request\s*#?\d+\b|/pull/\d+\b`)
 
 // askReviewWord matches "review" as a word, including "reviews", "reviewed"
 // and "reviewing", but not "preview".

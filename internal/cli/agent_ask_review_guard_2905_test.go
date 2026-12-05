@@ -17,6 +17,9 @@ func TestLooksLikePullRequestReview2905(t *testing.T) {
 		{"Review PR 2047 for correctness", true},
 		{"can you review pr #12?", true},
 		{"reviewing pull request 7: is the lock released?", true},
+		{"review gitmoot/gitmoot#2906 before merge", true},
+		{"please review jerryfane/geelark-agent#302", true},
+		{"review the C#12 interop notes", false}, // a language name, not a PR
 		{"review https://github.com/gitmoot/gitmoot/pull/2903 please", true},
 		{"what does #2895 change in the scheduler?", false}, // names a PR, asks no review
 		{"how does the review router pick a model?", false}, // a review question, no PR
