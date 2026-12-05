@@ -721,6 +721,18 @@ func noteHostSlotWaiter(ctx context.Context, store *db.Store, tracker *inflightJ
 	}
 	checkouts, runtimes := tracker.seeds()
 	selector := queuedJobResourceSelector{checkouts: checkouts, runtimes: runtimes, reviews: map[string]string{}}
+	// A review this pass started holds the other heads of its pull request
+	// out of dispatch (#2726) while pending still lists them; the started
+	// jobs' checkouts and runtimes are in the tracker's seeds, their review
+	// heads only here. Without them discovery named a head admission would
+	// refuse, and a slot freed mid-scan stayed kept for it (#2892).
+	for i := range pending {
+		if started[pending[i].ID] {
+			if key, head, ok := queuedJobReviewOverlap(pending[i]); ok {
+				selector.reviews[key] = head
+			}
+		}
+	}
 	checkoutHeld := func(key string) bool { return checkouts[key] }
 	runtimeHeld := func(key string) bool { return runtimes[key] }
 	for i := range pending {

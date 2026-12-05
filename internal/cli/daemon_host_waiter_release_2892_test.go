@@ -2,11 +2,13 @@ package cli
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"testing"
 	"time"
 
 	"github.com/gitmoot/gitmoot/internal/db"
+	"github.com/gitmoot/gitmoot/internal/workflow"
 )
 
 // releaseFixture2892 is a one-slot host held by repo-c's "busy" job, with
@@ -176,5 +178,44 @@ func TestFinishedStartedJobKeepsNoSlot2892(t *testing.T) {
 	}
 	if !f.youngerTakesSlot() {
 		t.Fatal("repo-a could not take the slot fair-b-1 freed")
+	}
+}
+
+// TestReviewHeldByStartedHeadKeepsNoSlot2892 (#2895 review): repo-b's pass
+// starts a review of PR 7 at one head, filling the host; its queue list also
+// holds a review of PR 7 at another head, which admission refuses while the
+// first runs (#2726). If a slot frees mid-scan, discovery must not name that
+// second head: it cannot start, so the slot would idle while repo-a's job
+// waits.
+func TestReviewHeldByStartedHeadKeepsNoSlot2892(t *testing.T) {
+	f := newReleaseFixture2892(t)
+	f.tracker.setDispatchLimits(2, nil)
+	review := func(id, head string, seq int64) db.Job {
+		t.Helper()
+		payload, err := json.Marshal(workflow.JobPayload{Repo: "owner/repo-b", PullRequest: 7, HeadSHA: head})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return db.Job{ID: id, Type: "review", Payload: string(payload), CreatedAt: "2026-01-01 00:00:01", QueueSeq: seq}
+	}
+	b1 := review("review-b-1", "1111111111111111111111111111111111111111", 1)
+	b2 := review("review-b-2", "2222222222222222222222222222222222222222", 3)
+	if !f.tracker.beginWithin(2, 0, b1.ID, jobQueueOrder(b1), "owner/repo-b", "job:"+b1.ID, "") {
+		t.Fatal("setup: repo-b could not start the first review")
+	}
+	setNamingHook2892(t, func(repo, jobID string) {
+		if jobID == b2.ID {
+			f.tracker.end("busy")
+		}
+	})
+
+	noteHostSlotWaiter(context.Background(), nil, f.tracker, 2, "owner/repo-b", 2, false, nil, []db.Job{b1, b2}, nil, map[string]bool{b1.ID: true})
+	f.tracker.end("busy")
+
+	if got := f.waiterStanding(); got != "" {
+		t.Fatalf("repo-b waiter %q keeps a slot for a review its own running head holds back", got)
+	}
+	if !f.tracker.beginWithin(2, 0, "fair-a-1", f.a1, "owner/repo-a", "", "") {
+		t.Fatal("repo-a could not take the slot freed while repo-b's held review was named")
 	}
 }
