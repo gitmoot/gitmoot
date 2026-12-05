@@ -32,6 +32,8 @@ func TestEnvdHostFollowsTheResponseDomain2917(t *testing.T) {
 		{name: "userinfo redirect refused", domainJSON: `"e2b.app@evil.example"`, refused: true},
 		{name: "path refused", domainJSON: `"e2b.app/x"`, refused: true},
 		{name: "secret-bearing domain refused unechoed", domainJSON: `"e2b.app/?token=SECRET-IN-DOMAIN"`, refused: true},
+		{name: "whitespace before root dot refused unechoed", domainJSON: `"SECRET-KEY-0123 ."`, refused: true},
+		{name: "root-only domain refused", domainJSON: `"."`, refused: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
