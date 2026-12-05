@@ -3544,11 +3544,14 @@ CREATE INDEX IF NOT EXISTS idx_jobs_repo_pr_created ON jobs(repo, pull_request, 
 	`,
 	// #2913: the wake outbox obligation read ORs five state terms, and only
 	// pending and attempted had (partial) indexes, so SQLite scanned all of
-	// wake_outbox (69K rows on the live store, ~1K of them obligations) on
-	// every drain tick and every per-role turn-hook read. With every term
-	// indexable the planner switches to a multi-index OR: the per-role read
-	// went from 52 ms to 6 ms on a live-store snapshot.
+	// wake_outbox (69K rows on the live store, ~1K of them open) on every
+	// drain tick and every per-role turn-hook read. The index is PARTIAL on
+	// purpose: only a statement carrying wakeOutboxOpenStateTerm can use it, so
+	// no other wake_outbox statement changes plan. A full index on state was
+	// tried first and pulled five of them off rowid, attempted_at and covering
+	// plans (#2943 review r1). The rowid suffix gives ORDER BY created_at, id.
 	`
-CREATE INDEX IF NOT EXISTS idx_wake_outbox_state ON wake_outbox(state, created_at, id);
+CREATE INDEX IF NOT EXISTS idx_wake_outbox_open ON wake_outbox(created_at)
+	WHERE ` + wakeOutboxOpenStateTerm + `;
 	`,
 }
