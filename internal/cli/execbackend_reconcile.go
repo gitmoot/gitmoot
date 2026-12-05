@@ -94,7 +94,7 @@ func reconcileExecBackendInventory(ctx context.Context, worker jobWorker, stdout
 		return fmt.Errorf("resolve execution backend for reconciliation: %w", err)
 	}
 	var errs []error
-	for _, provider := range append([]string{config.RemoteExecProviderE2B}, config.RemoteExecSandboxdProviders()...) {
+	for _, provider := range append([]string{config.RemoteExecProviderE2B, config.RemoteExecProviderAnySandbox}, config.RemoteExecSandboxdProviders()...) {
 		// A remote-default home reconciles E2B every pass; anything else
 		// reconciles a provider only while it has recoverable attempts.
 		always := backend == execbackend.Remote && provider == config.RemoteExecProviderE2B

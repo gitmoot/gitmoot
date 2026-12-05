@@ -1364,7 +1364,7 @@ Usage of review request:
   -exec-backend string
     	execution backend for this review: local or remote (default local)
   -exec-provider string
-    	remote provider for this review: e2b (default), sandboxd or sandboxd-linux; a sandboxd provider implies --exec-backend remote and requires its [remote_exec.sandboxd] or [remote_exec.sandboxd-linux] section
+    	remote provider for this review: e2b (default), sandboxd, sandboxd-linux or anysandbox; a provider other than e2b implies --exec-backend remote and requires its [remote_exec.<provider>] section
   -full
     	review the full diff against the PR base even when a prior verdict at an ancestor head could bound the review
   -head string

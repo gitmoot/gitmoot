@@ -202,7 +202,7 @@ type reviewRequestOptions struct {
 	execBackend    string
 	execBackendSet bool
 	// execProvider opts this review into a remote provider other than the
-	// default E2B ("sandboxd" or "sandboxd-linux"); it implies --exec-backend
+	// default E2B ("sandboxd", "sandboxd-linux" or "anysandbox"); it implies --exec-backend
 	// remote.
 	execProvider string
 	// runtime is the operator escape from the omp pin below (#2180). A pinned
@@ -239,7 +239,7 @@ func runReviewRequest(args []string, stdout, stderr io.Writer) int {
 	fs.StringVar(&opts.runtime, "runtime", "", "override the runtime this review dispatches on (default omp)")
 	fs.BoolVar(&opts.allowPromptHeadMismatch, "allow-prompt-head-mismatch", false, "dispatch even when a carried finding cites a commit outside this pull request's history")
 	fs.StringVar(&opts.execBackend, "exec-backend", "", "execution backend for this review: local or remote (default local)")
-	fs.StringVar(&opts.execProvider, "exec-provider", "", "remote provider for this review: e2b (default), sandboxd or sandboxd-linux; a sandboxd provider implies --exec-backend remote and requires its [remote_exec.sandboxd] or [remote_exec.sandboxd-linux] section")
+	fs.StringVar(&opts.execProvider, "exec-provider", "", "remote provider for this review: e2b (default), sandboxd, sandboxd-linux or anysandbox; a provider other than e2b implies --exec-backend remote and requires its [remote_exec.<provider>] section")
 	fs.BoolVar(&opts.full, "full", false, "review the full diff against the PR base even when a prior verdict at an ancestor head could bound the review")
 	fs.BoolVar(&opts.postMerge, "post-merge", false, "review an already-merged head; findings become follow-ups instead of blocking a merge. A plain request at a head with an executed pre-merge verdict attaches to that verdict instead of reviewing the same tree again")
 	fs.StringVar(&opts.part, "part", "", "one part of a split review of the same head: a slug of letters, digits and dashes (e.g. mm-12-mm-15)")

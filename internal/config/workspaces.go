@@ -110,6 +110,11 @@ func applyWorkspacesField(policy *WorkspacesPolicy, key, value string) error {
 		if parsed != WorkspacesLocalProvider && !IsRemoteExecProvider(parsed) {
 			return fmt.Errorf("unknown provider %q (allowed: %q or %s)", parsed, WorkspacesLocalProvider, RemoteExecProviderChoices())
 		}
+		// AnySandbox (#2852) is a review opt-in: a workspace's long lifetime and
+		// timeout extensions are unproven there.
+		if parsed == RemoteExecProviderAnySandbox {
+			return fmt.Errorf("provider %q is not supported for workspaces; it serves opt-in reviews only", parsed)
+		}
 		policy.Provider = parsed
 		return nil
 	case "max_total_usd", "max_workspace_usd":

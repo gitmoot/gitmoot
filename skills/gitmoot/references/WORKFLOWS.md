@@ -39,9 +39,9 @@ review to that sandbox:
 ```toml
 [repos."owner/repo".review]
 checks_backend = "remote"
-checks_provider = "e2b"            # or "sandboxd"; default e2b
+checks_provider = "e2b"            # or "sandboxd", "sandboxd-linux", "anysandbox"; default e2b
 checks_template = "repo-review-v1" # the image with the toolchain
-# Optional, e2b only: upload a merged tree instead of letting the sandbox fetch.
+# Optional, e2b or anysandbox only: upload a merged tree instead of letting the sandbox fetch.
 checks_upload = "merged-tree"
 checks_upload_exclude = ["output/"]                  # paths from the repo root
 checks_upload_gate_command = "/abs/path/upload-gate" # must exit 0 to upload
@@ -73,6 +73,33 @@ upload policy (`checks_upload`, `checks_upload_exclude`,
 `checks_upload_gate_command`) is fixed when the review is routed: if the
 configuration later changes or drops any of them, the queued review is
 refused rather than built under another policy or fetched from GitHub.
+
+### Reviews on AnySandbox
+
+AnySandbox is an E2B-compatible API in front of other sandbox clouds. A review
+runs there only when it asks to, with `--exec-provider anysandbox` (or
+`checks_provider = "anysandbox"` for a repository); E2B stays the default. It
+takes the cloud E2B path, so the source is uploaded and the host's omp is used,
+but it has its own section, key, templates and budget:
+
+```toml
+[remote_exec.anysandbox]
+api_key_file = "/abs/path/key"   # any 8+ characters when a relay adds the real key
+template = "omp-review-v2"
+omp_template = "omp-review-v2"
+base_url = "http://127.0.0.1:7700/<role>/anysandbox/e2b"  # a path is allowed
+domain = "anysandbox.app"        # required: envd is https://<port>-<id>.<domain>
+cost_max_reserved_usd = 5        # same keys as [remote_exec]; unset admits nothing
+cost_per_attempt_usd = 1
+cost_per_hour_usd = 0.33
+cost_max_concurrent = 2
+```
+
+Its attempts are ledgered and reconciled under the provider name `anysandbox`,
+apart from E2B's. Sandboxes live at most one hour, as on E2B; whether the
+backing cloud honours timeout extensions depends on that cloud. Workspaces
+refuse the provider, and `--evidence-manifest` stays E2B-only. `gitmoot
+doctor` preflights a declared section, key file included.
 
 ## A seat's pull request, from push to merge
 

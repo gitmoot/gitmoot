@@ -64,6 +64,10 @@ type RemoteExecConfig struct {
 	// Each declares a sandboxd gateway beside E2B; a job runs there only when
 	// its payload names it (exec_provider = "sandboxd" or "sandboxd-linux").
 	SandboxdProviders map[string]*SandboxdProviderConfig
+	// AnySandbox holds the optional [remote_exec.anysandbox] section (#2852):
+	// an E2B-compatible provider a job uses only with exec_provider =
+	// "anysandbox".
+	AnySandbox *AnySandboxProviderConfig
 	// CredentialGatewayListen is the daemon bind address; URL is the HTTPS
 	// origin reachable from a sandbox. They are configured together and are
 	// used only for opt-in broker material, never for the provider control key.
@@ -108,12 +112,12 @@ func IsSandboxdProvider(name string) bool {
 
 // IsRemoteExecProvider reports whether a canonical provider name is known.
 func IsRemoteExecProvider(name string) bool {
-	return name == RemoteExecProviderE2B || IsSandboxdProvider(name)
+	return name == RemoteExecProviderE2B || name == RemoteExecProviderAnySandbox || IsSandboxdProvider(name)
 }
 
 // RemoteExecProviderChoices renders the allowed provider names for errors.
 func RemoteExecProviderChoices() string {
-	return fmt.Sprintf("%q, %q and %q", RemoteExecProviderE2B, RemoteExecProviderSandboxd, RemoteExecProviderSandboxdLinux)
+	return fmt.Sprintf("%q, %q, %q and %q", RemoteExecProviderE2B, RemoteExecProviderSandboxd, RemoteExecProviderSandboxdLinux, RemoteExecProviderAnySandbox)
 }
 
 // SandboxdProviderSection names a sandboxd provider's config.toml section.
@@ -188,6 +192,7 @@ func LoadRemoteExecConfig(paths Paths) (RemoteExecConfig, error) {
 	cfg := DefaultRemoteExecConfig()
 	current := false
 	var provider *SandboxdProviderConfig
+	var anySandbox *AnySandboxProviderConfig
 	providerSection := ""
 	// declaredBy remembers the header that declared each sandboxd provider.
 	// TOML refuses a table defined twice; any two spellings of one provider
@@ -201,8 +206,19 @@ func LoadRemoteExecConfig(paths Paths) (RemoteExecConfig, error) {
 		if section, ok := sectionHeader(line); ok {
 			current = section == "remote_exec"
 			provider = nil
+			anySandbox = nil
 			if remoteExecSubsection(section) == removedMacProvider {
 				return RemoteExecConfig{}, fmt.Errorf("config.toml section [remote_exec.%s] is no longer read: the provider was renamed %q, so rename the section to %s (same keys)", removedMacProvider, RemoteExecProviderSandboxd, SandboxdProviderSection(RemoteExecProviderSandboxd))
+			}
+			if remoteExecSubsection(section) == RemoteExecProviderAnySandbox {
+				providerSection = "[" + section + "]"
+				if previous, seen := declaredBy[RemoteExecProviderAnySandbox]; seen {
+					return RemoteExecConfig{}, fmt.Errorf("config.toml declares the %s provider twice, as %s and [%s]: keep one section", RemoteExecProviderAnySandbox, previous, section)
+				}
+				declaredBy[RemoteExecProviderAnySandbox] = providerSection
+				cfg.AnySandbox = &AnySandboxProviderConfig{}
+				anySandbox = cfg.AnySandbox
+				continue
 			}
 			name, declared := sandboxdProviderSectionName(section)
 			if declared {
@@ -221,7 +237,7 @@ func LoadRemoteExecConfig(paths Paths) (RemoteExecConfig, error) {
 			}
 			continue
 		}
-		if !current && provider == nil {
+		if !current && provider == nil && anySandbox == nil {
 			continue
 		}
 		key, value, ok := strings.Cut(line, "=")
@@ -230,6 +246,12 @@ func LoadRemoteExecConfig(paths Paths) (RemoteExecConfig, error) {
 		}
 		key = strings.TrimSpace(key)
 		value = strings.TrimSpace(value)
+		if anySandbox != nil {
+			if err := parseAnySandboxProviderKey(anySandbox, providerSection, key, value); err != nil {
+				return RemoteExecConfig{}, err
+			}
+			continue
+		}
 		if provider != nil {
 			if err := parseSandboxdProviderKey(provider, providerSection, key, value); err != nil {
 				return RemoteExecConfig{}, err
@@ -327,6 +349,11 @@ func validateRemoteExecConfig(cfg RemoteExecConfig) error {
 			}
 		}
 	}
+	if cfg.AnySandbox != nil {
+		if err := cfg.AnySandbox.validate(); err != nil {
+			return err
+		}
+	}
 	backend, err := execbackend.ParseImplemented(cfg.Backend)
 	if err != nil {
 		return fmt.Errorf("unsupported [remote_exec].backend: %w", err)
@@ -384,6 +411,14 @@ func (cfg RemoteExecConfig) ValidateE2BProvider() error {
 			return err
 		}
 	}
+	if cfg.Provider == RemoteExecProviderAnySandbox {
+		if cfg.AnySandbox == nil {
+			return fmt.Errorf("the %s remote provider is not configured: add a %s section", cfg.Provider, AnySandboxProviderSection())
+		}
+		if err := cfg.AnySandbox.validate(); err != nil {
+			return err
+		}
+	}
 	if err := cfg.ValidateCredentialGateway(); err != nil {
 		return err
 	}
@@ -408,11 +443,11 @@ func (cfg RemoteExecConfig) ValidateOMPExecutable() error {
 }
 
 // ForProvider returns the configuration one remote job runs with. An empty
-// name is the default, cloud E2B. "sandboxd" and "sandboxd-linux" substitute
-// their own section for the E2B endpoint, credentials, templates and caps;
-// the gateway listener and the rest of the section are shared. Any other
-// name, or a sandboxd provider without its section, is refused rather than
-// falling back to E2B.
+// name is the default, cloud E2B. "sandboxd", "sandboxd-linux" and
+// "anysandbox" substitute their own section for the E2B endpoint, credentials,
+// templates and caps; the gateway listener and the rest of the section are
+// shared. Any other name, or an opt-in provider without its section, is
+// refused rather than falling back to E2B.
 func (cfg RemoteExecConfig) ForProvider(name string) (RemoteExecConfig, error) {
 	canonical := strings.TrimSpace(name)
 	switch {
@@ -436,6 +471,22 @@ func (cfg RemoteExecConfig) ForProvider(name string) (RemoteExecConfig, error) {
 		// The ceiling only: the effective cap is read from the gateway's
 		// reported capacity at admission (#30).
 		cfg.ExecBackendCost = ExecBackendCostConfig{MaxConcurrent: sandboxd.MaxConcurrent}
+		return cfg, nil
+	case canonical == RemoteExecProviderAnySandbox:
+		if cfg.AnySandbox == nil {
+			return RemoteExecConfig{}, fmt.Errorf("remote execution provider %q is not configured: add a %s section to config.toml", canonical, AnySandboxProviderSection())
+		}
+		anySandbox := *cfg.AnySandbox
+		cfg.Provider = canonical
+		cfg.E2BAPIKeyFile = anySandbox.APIKeyFile
+		cfg.E2BTemplate = anySandbox.Template
+		cfg.E2BOMPTemplate = anySandbox.OMPTemplate
+		cfg.E2BBaseURL = anySandbox.BaseURL
+		// envd is reached at <port>-<sandbox>.<domain>, never E2B's domain.
+		cfg.E2BDomain = anySandbox.Domain
+		cfg.E2BEnvdBaseURL = ""
+		cfg.OMPGuestArch, cfg.OMPLinuxFile = "", ""
+		cfg.ExecBackendCost = anySandbox.Cost
 		return cfg, nil
 	default:
 		return RemoteExecConfig{}, UnknownRemoteExecProviderError("remote execution provider", canonical)
@@ -503,6 +554,9 @@ func (cfg RemoteExecConfig) ReviewChecksTemplateError(route ReviewChecksRoute, o
 func (cfg RemoteExecConfig) reviewChecksSection() string {
 	if IsSandboxdProvider(cfg.Provider) {
 		return SandboxdProviderSection(cfg.Provider)
+	}
+	if cfg.Provider == RemoteExecProviderAnySandbox {
+		return AnySandboxProviderSection()
 	}
 	return "[remote_exec]"
 }

@@ -616,7 +616,7 @@ func validateReviewChecksRoutes(paths Paths, cfg *ReviewConfig) {
 				route.Provider = RemoteExecProviderE2B
 			}
 			if route.Upload == ReviewChecksUploadMergedTree && IsSandboxdProvider(route.Provider) {
-				override.checksErr = fmt.Errorf("checks_upload = %q is supported on the E2B provider only, not %q", ReviewChecksUploadMergedTree, route.Provider)
+				override.checksErr = fmt.Errorf("checks_upload = %q is supported on the e2b and anysandbox providers only, not %q", ReviewChecksUploadMergedTree, route.Provider)
 				break
 			}
 			if remote == nil && remoteErr == nil {
