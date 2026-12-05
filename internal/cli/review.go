@@ -75,6 +75,10 @@ type reviewRequestOutput struct {
 	// PreMergeReview names the pre-merge review whose saved verdict answers
 	// this post-merge request at the same head (#2854): no new review is spent.
 	PreMergeReview string `json:"pre_merge_review,omitempty"`
+	// CarriedFrom records the carry when a pre-merge request at a head that
+	// only merged the target branch was answered by the verdict at the last
+	// reviewed head (#2853).
+	CarriedFrom string `json:"carried_from,omitempty"`
 	// RelatedPRs names each related pull request and the exact head whose tree
 	// the review receives read-only (#2509).
 	RelatedPRs    []workflow.ReviewRelatedPR `json:"related_prs,omitempty"`
@@ -588,6 +592,19 @@ func requestReview(ctx context.Context, store *db.Store, opts reviewRequestOptio
 		attached, ok, err := finishPostMergeAttach(ctx, store, output, source, opts)
 		if err != nil || ok {
 			return attached, err
+		}
+	}
+	// A plain request at a head that only merged the target branch into the
+	// last reviewed head attaches to that head's verdict (#2853), by the merge
+	// gate's own carry rule.
+	carrySource, carryPrev, carryEvidence, err := reviewCarrySource(ctx, store, opts, repo, record.CheckoutPath, head, noExecution, evidence != nil || len(related) > 0, jobGitHubClient("", newAgentDispatchGitHubClient(""), runner))
+	if err != nil {
+		return reviewRequestOutput{}, err
+	}
+	if carrySource.ID != "" {
+		carried, ok, err := finishReviewCarry(ctx, store, output, carrySource, carryPrev, carryEvidence, opts)
+		if err != nil || ok {
+			return carried, err
 		}
 	}
 	// The claim is taken on a job id minted here. The claim row — NOT the jobs
@@ -1699,6 +1716,9 @@ func printReviewRequestOutput(w io.Writer, output reviewRequestOutput) {
 	}
 	if output.Verdict != "" {
 		fmt.Fprintf(w, "verdict: %s (already saved; no new review spent)\n", output.Verdict)
+	}
+	if output.CarriedFrom != "" {
+		fmt.Fprintf(w, "carried: %s\n", output.CarriedFrom)
 	}
 	if output.PreMergeReview != "" {
 		fmt.Fprintf(w, "post-merge: answered by pre-merge review %s at this exact head\n", output.PreMergeReview)

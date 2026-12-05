@@ -5,10 +5,31 @@ import (
 	"database/sql"
 	"errors"
 	"strings"
+	"sync"
 
 	"github.com/gitmoot/gitmoot/internal/db"
+	"github.com/gitmoot/gitmoot/internal/github"
+	"github.com/gitmoot/gitmoot/internal/reviewcarry"
 	"github.com/gitmoot/gitmoot/internal/workflow"
 )
+
+// plainReviewRequest reports whether a request adds nothing to the question
+// a saved verdict answered, so it may attach to that verdict instead of
+// dispatching. Instructions, --full, --supersede, --campaign, evidence or
+// related trees, a no-execution contract, or any choice of reviewer, runtime,
+// model, effort, session, execution backend or provider asks for a review
+// that verdict did not give.
+func plainReviewRequest(opts reviewRequestOptions, noExecution, extraInputs bool) bool {
+	if noExecution || extraInputs || opts.full || opts.execBackendSet {
+		return false
+	}
+	for _, chosen := range []string{opts.supersede, opts.reviewer, opts.runtime, opts.model, opts.effort, opts.session, opts.execBackend, opts.execProvider, opts.message, opts.workflowID} {
+		if strings.TrimSpace(chosen) != "" {
+			return false
+		}
+	}
+	return true
+}
 
 // postMergeAttachSource picks the pre-merge review whose saved verdict answers
 // a post-merge request at the same exact head (#2854): the merged tree is the
@@ -21,13 +42,8 @@ import (
 // execution backend or provider asks for a review that verdict did not give,
 // so it takes the normal path.
 func postMergeAttachSource(ctx context.Context, store *db.Store, opts reviewRequestOptions, repo, head string, noExecution, extraInputs bool) (db.Job, error) {
-	if !opts.postMerge || noExecution || extraInputs || opts.full || opts.execBackendSet {
+	if !opts.postMerge || !plainReviewRequest(opts, noExecution, extraInputs) {
 		return db.Job{}, nil
-	}
-	for _, chosen := range []string{opts.supersede, opts.reviewer, opts.runtime, opts.model, opts.effort, opts.session, opts.execBackend, opts.execProvider, opts.message, opts.workflowID} {
-		if strings.TrimSpace(chosen) != "" {
-			return db.Job{}, nil
-		}
 	}
 	// A post-merge review already claimed for this question answers it, live
 	// or settled; the normal path attaches to that one.
@@ -186,6 +202,188 @@ func finishPostMergeAttach(ctx context.Context, store *db.Store, output reviewRe
 	output.Runtime = firstNonEmpty(payload.RuntimeOverride, source.Runtime)
 	output.ModelPool = payload.ReviewModelPool
 	output.PreMergeReview = source.ID
+	output.WatchCommand = jobWatchCommand(source.ID, opts.home)
+	output.Holds = append(output.Holds, holds...)
+	output.SubscriptionHolds = holds
+	output.AwaitedFactID = factID
+	return output, true, nil
+}
+
+// reviewCarryCache keeps decided carries (#2853). A decision is a pure
+// function of three immutable commits, and the merge gate asks again on every
+// poll, so only git failures, which may pass, are asked again.
+var reviewCarryCache = struct {
+	sync.Mutex
+	decided map[string]reviewCarryDecision
+}{decided: map[string]reviewCarryDecision{}}
+
+type reviewCarryDecision struct {
+	evidence reviewcarry.Evidence
+	err      error
+}
+
+const reviewCarryCacheLimit = 1024
+
+// gitReviewCarry is the workflow.ReviewCarryCheck over the repository's local
+// checkout: it fetches the head and base when they are missing and decides
+// with reviewcarry.Check. The merge gate and `review request` both use it. An
+// empty checkout carries nothing.
+func gitReviewCarry(checkout string) workflow.ReviewCarryCheck {
+	checkout = strings.TrimSpace(checkout)
+	if checkout == "" {
+		return nil
+	}
+	return func(ctx context.Context, _ string, _ int, prev, head, base string) (reviewcarry.Evidence, error) {
+		key := strings.Join([]string{checkout, prev, head, base}, "\x00")
+		reviewCarryCache.Lock()
+		cached, ok := reviewCarryCache.decided[key]
+		reviewCarryCache.Unlock()
+		if ok {
+			return cached.evidence, cached.err
+		}
+		gitDir, err := reviewcarry.GitDir(ctx, checkout)
+		if err != nil {
+			return reviewcarry.Evidence{}, err
+		}
+		if err := reviewcarry.Fetch(ctx, gitDir, head, base); err != nil {
+			return reviewcarry.Evidence{}, err
+		}
+		evidence, err := reviewcarry.Check(ctx, gitDir, prev, head, base)
+		var notCarried reviewcarry.NotCarriedError
+		if err == nil || errors.As(err, &notCarried) {
+			reviewCarryCache.Lock()
+			if len(reviewCarryCache.decided) >= reviewCarryCacheLimit {
+				reviewCarryCache.decided = map[string]reviewCarryDecision{}
+			}
+			reviewCarryCache.decided[key] = reviewCarryDecision{evidence: evidence, err: err}
+			reviewCarryCache.Unlock()
+		}
+		return evidence, err
+	}
+}
+
+// reviewCarrySource picks the saved verdict that answers a plain pre-merge
+// request at head because head only merged the target branch into the head
+// that verdict reviewed (#2853, owner decision 610440): the pull request's own
+// diff is the same patch and every merge since was git's own clean merge of
+// the target branch. It decides with workflow.CarriedReviewHead, the merge
+// gate's own rule, so a request never attaches to a verdict the gate would
+// read at another head. head must be the pull request's current head; the
+// gate still requires CI green at head before any merge.
+//
+// A claim for the question at head means a review of head exists or is being
+// dispatched; the normal path attaches to that one. A head with no settled
+// verdict for this purpose and part carries nothing, so it is reviewed.
+func reviewCarrySource(ctx context.Context, store *db.Store, opts reviewRequestOptions, repo github.Repository, checkout, head string, noExecution, extraInputs bool, gh github.Client) (source db.Job, prev string, evidence reviewcarry.Evidence, err error) {
+	if opts.postMerge || !plainReviewRequest(opts, noExecution, extraInputs) {
+		return db.Job{}, "", reviewcarry.Evidence{}, nil
+	}
+	purpose := db.ReviewRequestPurpose(opts.purpose, false, opts.part)
+	claimKey, err := db.ReviewRequestSubjectKey(repo.FullName(), opts.pr, head, purpose)
+	if err != nil {
+		return db.Job{}, "", reviewcarry.Evidence{}, err
+	}
+	if _, err := store.GetReviewRequest(ctx, claimKey); err == nil {
+		return db.Job{}, "", reviewcarry.Evidence{}, nil
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return db.Job{}, "", reviewcarry.Evidence{}, err
+	}
+	jobs, err := store.ListReviewJobsForPullRequest(ctx, repo.FullName(), opts.pr)
+	if err != nil {
+		return db.Job{}, "", reviewcarry.Evidence{}, err
+	}
+	candidate, _, ok := workflow.ReviewCarryCandidate(jobs, repo.FullName(), opts.pr, head)
+	if !ok {
+		return db.Job{}, "", reviewcarry.Evidence{}, nil
+	}
+	source, err = reviewVerdictAt(ctx, store, jobs, repo.FullName(), opts.pr, candidate, purpose)
+	if err != nil || source.ID == "" {
+		return db.Job{}, "", reviewcarry.Evidence{}, err
+	}
+	pr, err := gh.GetPullRequest(ctx, repo, int64(opts.pr))
+	if err != nil {
+		// The current head and base cannot be read, so nothing can be
+		// carried; the request dispatches a review as it would without #2853.
+		return db.Job{}, "", reviewcarry.Evidence{}, nil
+	}
+	if !strings.EqualFold(strings.TrimSpace(pr.HeadSHA), head) {
+		return db.Job{}, "", reviewcarry.Evidence{}, nil
+	}
+	prev, _, evidence, ok, _ = workflow.CarriedReviewHead(ctx, jobs, repo.FullName(), opts.pr, head, strings.ToLower(strings.TrimSpace(pr.BaseSHA)), gitReviewCarry(checkout))
+	if !ok || prev != candidate {
+		return db.Job{}, "", reviewcarry.Evidence{}, nil
+	}
+	return source, prev, evidence, nil
+}
+
+// reviewVerdictAt returns the review whose saved verdict answers purpose at
+// head, or a zero job when none does.
+func reviewVerdictAt(ctx context.Context, store *db.Store, jobs []db.Job, repo string, pr int, head, purpose string) (db.Job, error) {
+	key, err := db.ReviewRequestSubjectKey(repo, pr, head, purpose)
+	if err != nil {
+		return db.Job{}, err
+	}
+	jobID, err := store.CanonicalReviewVerdictJob(ctx, key)
+	if err != nil || jobID == "" {
+		return db.Job{}, err
+	}
+	for _, job := range jobs {
+		if job.ID == jobID {
+			return job, nil
+		}
+	}
+	return db.Job{}, nil
+}
+
+// finishReviewCarry answers the request with source's saved verdict at prev
+// and subscribes the requester to it, which wakes the requester at once
+// because the verdict exists. Nothing is enqueued and no claim is taken, as
+// for any attach. The subscription commits only if, under its write lock, no
+// claim for the question at head has appeared, prev is still the pull
+// request's last reviewed head and source still answers it; otherwise nothing
+// is written, attached is false, and the request dispatches a review.
+func finishReviewCarry(ctx context.Context, store *db.Store, output reviewRequestOutput, source db.Job, prev string, evidence reviewcarry.Evidence, opts reviewRequestOptions) (result reviewRequestOutput, attached bool, err error) {
+	payload, err := workflow.DecodeJobPayload(source)
+	if err != nil {
+		return reviewRequestOutput{}, false, err
+	}
+	head := output.HeadSHA
+	purpose := db.ReviewRequestPurpose(opts.purpose, false, opts.part)
+	claimKey, err := db.ReviewRequestSubjectKey(output.Repo, output.PullRequest, head, purpose)
+	if err != nil {
+		return reviewRequestOutput{}, false, err
+	}
+	pre := &db.AwaitedFactPrecondition{
+		Repo: output.Repo, PullRequest: output.PullRequest, AbsentReviewRequest: claimKey,
+		Check: func(canonicalJobID string, jobs []db.Job) bool {
+			candidate, _, ok := workflow.ReviewCarryCandidate(jobs, output.Repo, output.PullRequest, head)
+			return ok && candidate == prev && canonicalJobID == source.ID
+		},
+	}
+	factID, holds, err := subscribeRoleToReviewVerdictWhen(ctx, store, opts.role, output.Repo, output.PullRequest, prev, purpose, opts.ttl, pre)
+	if errors.Is(err, db.ErrAwaitedFactPreconditionFailed) {
+		return output, false, nil
+	}
+	if err != nil {
+		return reviewRequestOutput{}, false, err
+	}
+	line := evidence.Line(source.ID) + " to head " + head
+	if err := store.RecordJobEventOnce(ctx, db.JobEvent{
+		JobID:   source.ID,
+		Kind:    workflow.JobEventReviewVerdictCarried,
+		Message: "review request by " + opts.role + ": " + line,
+	}); err != nil {
+		return reviewRequestOutput{}, false, err
+	}
+	output.State = reviewRequestVerdictExists
+	output.Verdict = reviewVerdictDecision(source, payload)
+	output.JobID = source.ID
+	output.JobState = source.State
+	output.Reviewer = source.Agent
+	output.Model = firstNonEmpty(payload.Model, source.Model)
+	output.Runtime = firstNonEmpty(payload.RuntimeOverride, source.Runtime)
+	output.ModelPool = payload.ReviewModelPool
+	output.CarriedFrom = line
 	output.WatchCommand = jobWatchCommand(source.ID, opts.home)
 	output.Holds = append(output.Holds, holds...)
 	output.SubscriptionHolds = holds

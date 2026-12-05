@@ -623,6 +623,8 @@ func newDaemonPolicyMergeGateForRunner(store *db.Store, gh github.Client, checko
 		// defect as a comment naming a call site that does not exist, and this
 		// pairing is the one that wedged twice (#1850 R2-F1 and R3-F1).
 		LedgerResolvers: daemonLedgerResolvers(gh, checkout, runner),
+		// The same carry rule `review request` attaches by (#2853).
+		ReviewCarry: gitReviewCarry(checkout),
 	}
 }
 

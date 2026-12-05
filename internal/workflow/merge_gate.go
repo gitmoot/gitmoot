@@ -131,6 +131,11 @@ type PolicyMergeGate struct {
 	// either pretending or blocking, because the ledger's failure mode is "it did
 	// not remind you".
 	LedgerResolvers LedgerResolvers
+	// ReviewCarry decides whether the verdicts at the pull request's last
+	// reviewed head stand at a later head that only merged the target branch
+	// (#2853, owner decision 610440). Nil carries nothing: every head needs a
+	// review of its own.
+	ReviewCarry ReviewCarryCheck
 	// Clock is injectable for deterministic tests. Nil means time.Now.
 	Clock                      func() time.Time
 	taskClaimTTL               time.Duration
@@ -363,7 +368,7 @@ func (g PolicyMergeGate) Evaluate(ctx context.Context, request MergeRequest) (Me
 		return g.gateMiss(reason), nil
 	}
 	if !pullRequestMerged(pr) && strings.TrimSpace(pr.State) != "closed" {
-		pendingDecision, isPending, reason, err := g.reviewAndCIGateMiss(ctx, repo, request, pr.BaseRef, headSHA)
+		pendingDecision, isPending, reason, err := g.reviewAndCIGateMiss(ctx, repo, request, pr.BaseRef, pr.BaseSHA, headSHA)
 		if err != nil {
 			return MergeDecision{}, err
 		}
@@ -595,9 +600,11 @@ func (g PolicyMergeGate) gateMiss(reason MergeReason) MergeDecision {
 // to completion and at least one is missing, stale, or failed - the caller
 // escalates. Both zero-value means the gate is clean. baseRef is the pull
 // request's base branch; evaluateStatuses consults its protection (#2605).
-func (g PolicyMergeGate) reviewAndCIGateMiss(ctx context.Context, repo github.Repository, request MergeRequest, baseRef string, headSHA string) (pendingDecision MergeDecision, isPending bool, reason MergeReason, err error) {
+func (g PolicyMergeGate) reviewAndCIGateMiss(ctx context.Context, repo github.Repository, request MergeRequest, baseRef string, baseSHA string, headSHA string) (pendingDecision MergeDecision, isPending bool, reason MergeReason, err error) {
 	var miss MergeReason
-	if reviewErr := g.ensureFinalReviewCaptured(ctx, request, headSHA); reviewErr != nil {
+	// The review evidence may be read at an earlier head whose verdicts carry
+	// to headSHA (#2853); CI is always read at headSHA itself.
+	if reviewErr := g.ensureReviewEvidence(ctx, request, baseSHA, headSHA); reviewErr != nil {
 		var pending mergePending
 		if errors.As(reviewErr, &pending) {
 			decision, dErr := g.pending(ctx, request, headSHA, pending.reason)
@@ -1270,10 +1277,33 @@ func StopRoundDischargeForPullRequest(ctx context.Context, store *db.Store, repo
 	return discharge, nil
 }
 
+// ensureFinalReviewCaptured refuses unless the reviews at exactly headSHA
+// approve its merge; it carries no verdict from another head.
 func (g PolicyMergeGate) ensureFinalReviewCaptured(ctx context.Context, request MergeRequest, headSHA string) error {
+	return g.ensureReviewEvidence(ctx, request, "", headSHA)
+}
+
+// ensureReviewEvidence refuses unless the review evidence approves the merge
+// of headSHA. That evidence is the reviews at headSHA, or, when the pull
+// request has no review at headSHA and its last reviewed head carries to it
+// against baseSHA (ReviewCarry, #2853), the reviews at that earlier head: the
+// selection, the findings ledger and every head comparison below then read
+// that one head, exactly as they would have before the target branch was
+// merged in. An empty baseSHA carries nothing.
+func (g PolicyMergeGate) ensureReviewEvidence(ctx context.Context, request MergeRequest, baseSHA string, headSHA string) error {
 	jobs, err := g.Store.ListJobs(ctx)
 	if err != nil {
 		return err
+	}
+	if prev, jobID, evidence, ok, _ := CarriedReviewHead(ctx, jobs, request.Repo, request.PullRequest, headSHA, baseSHA, g.ReviewCarry); ok {
+		if err := g.Store.RecordJobEventOnce(ctx, db.JobEvent{
+			JobID:   jobID,
+			Kind:    JobEventReviewVerdictCarried,
+			Message: "merge gate: " + evidence.Line(jobID) + " to head " + headSHA,
+		}); err != nil {
+			return err
+		}
+		headSHA = prev
 	}
 	// Branch is carried so sameCorrelatedTask can refuse a cross-branch row when
 	// both sides record one (#1519); it is empty for callers that do not track a
