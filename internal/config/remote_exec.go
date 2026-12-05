@@ -791,6 +791,11 @@ func validateE2BBaseURL(base string) error {
 	parsed, err := url.Parse(base)
 	if err != nil {
 		// The raw value can carry credentials (#2930), and url.Error echoes it.
+		// Inner errors quote fragments of the authority (an invalid port), so
+		// with an '@' present they are withheld too (#2935).
+		if strings.Contains(base, "@") {
+			return errors.New("is not a valid URL (details withheld: it may contain credentials)")
+		}
 		var urlErr *url.Error
 		if errors.As(err, &urlErr) {
 			err = urlErr.Err
@@ -800,16 +805,39 @@ func validateE2BBaseURL(base string) error {
 	if parsed.Scheme != "http" && parsed.Scheme != "https" || parsed.Host == "" || parsed.RawQuery != "" || parsed.Fragment != "" {
 		return fmt.Errorf("must be an absolute HTTP(S) URL without query or fragment")
 	}
+	if misparsedUserinfo(base) {
+		return fmt.Errorf("has an '@' outside its userinfo; percent-encode '/', '?' and '#' in embedded credentials")
+	}
 	return nil
+}
+
+// misparsedUserinfo reports an '@' past the URL's authority: credentials with
+// an unencoded '/', '?' or '#' end the authority early, leaving the secret,
+// or the part of it after an earlier '@', in the path, query or fragment
+// where dropping the userinfo cannot reach it (#2935).
+func misparsedUserinfo(raw string) bool {
+	authority := ""
+	if i := strings.Index(raw, "://"); i >= 0 && !strings.ContainsAny(raw[:i], "/?#@") {
+		authority = raw[i+len("://"):]
+		if end := strings.IndexAny(authority, "/?#"); end >= 0 {
+			authority = authority[:end]
+		}
+	}
+	return strings.Count(raw, "@") > strings.Count(authority, "@")
 }
 
 // RedactedEndpoint renders a configured endpoint URL for diagnostics without
 // its userinfo (#2930): a relay URL may embed HTTP Basic credentials, and a
-// username alone can be a token. A value that does not parse is not echoed.
+// username alone can be a token. A value that does not parse, or whose
+// credentials did not parse as userinfo (#2935), is not echoed.
 func RedactedEndpoint(raw string) string {
-	parsed, err := url.Parse(strings.TrimSpace(raw))
+	raw = strings.TrimSpace(raw)
+	parsed, err := url.Parse(raw)
 	if err != nil {
 		return "<invalid URL>"
+	}
+	if misparsedUserinfo(raw) {
+		return "<URL withheld: '@' outside its userinfo>"
 	}
 	if parsed.User == nil {
 		return parsed.String()

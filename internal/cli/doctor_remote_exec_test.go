@@ -139,6 +139,11 @@ func TestRemoteExecDoctorHidesBaseURLCredentials2930(t *testing.T) {
 		{"valid relay URL", "http://relayuser:relay-secret@127.0.0.1:7700/gitmoot/anysandbox/e2b", "http://127.0.0.1:7700/gitmoot/anysandbox/e2b (credentials hidden)", true},
 		{"token as username", "https://relay-secret@relay.example/e2b", "https://relay.example/e2b (credentials hidden)", true},
 		{"malformed URL", "http://relayuser:relay-secret@127.0.0.1:7700/%zz", "is not a valid URL", false},
+		// #2935: an unencoded '/' ends the authority early, so the secret
+		// lands in the host or path where userinfo redaction cannot see it.
+		{"slash in a username token", "https://relayuser/relay-secret@relay.example/e2b", "'@' outside its userinfo", false},
+		{"slash in a password", "http://relayuser:12/relay-secret@relay.example/e2b", "'@' outside its userinfo", false},
+		{"password read as a port", "http://relayuser:relay-secret/x@relay.example/e2b", "details withheld", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			check, _ := remoteExecDoctorCheck(writeRemoteExecDoctorConfig(t, t.TempDir(), config(tc.baseURL)))
