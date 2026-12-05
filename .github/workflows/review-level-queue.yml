@@ -1,0 +1,51 @@
+name: review level (merge queue)
+
+# `gitmoot/review-level` is a required check on main (owner decision
+# 2026-12-05, #2915). The gitmoot daemon posts it as a commit status on pull
+# request HEADS only, so a merge_group commit would never receive it and every
+# queue entry would wait out the queue's check timeout. This job reports the
+# same context on the merge_group commit, and it re-reads the daemon's status on
+# the queued pull request's head rather than passing blindly.
+#
+# It runs on merge_group ONLY. A skipped job counts as a passing required
+# check, so a pull_request trigger here would let a PR head satisfy the
+# requirement without the daemon's status.
+
+on:
+  merge_group:
+
+permissions:
+  contents: read
+  pull-requests: read
+  statuses: read
+
+jobs:
+  review-level:
+    name: gitmoot/review-level
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require the daemon's success on the queued pull request's head
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          QUEUE_REF: ${{ github.event.merge_group.head_ref }}
+        run: |
+          set -euo pipefail
+          # refs/heads/gh-readonly-queue/<base>/pr-<number>-<base sha>
+          pr=$(printf '%s\n' "$QUEUE_REF" | sed -n 's#^refs/heads/gh-readonly-queue/.*/pr-\([0-9][0-9]*\)-[0-9a-f]\{40\}$#\1#p')
+          if [ -z "$pr" ]; then
+            echo "cannot read a pull request number from merge_group head_ref '$QUEUE_REF'" >&2
+            exit 1
+          fi
+          head=$(gh api "repos/$REPO/pulls/$pr" --jq .head.sha)
+          # The combined status pages its contexts (30 by default); read every
+          # page before calling the context missing.
+          states=$(gh api --paginate "repos/$REPO/commits/$head/status?per_page=100" \
+            --jq '.statuses[] | select(.context == "gitmoot/review-level") | .state')
+          state=${states%%$'\n'*}
+          state=${state:-missing}
+          echo "pull request #$pr head $head: gitmoot/review-level is $state"
+          if [ "$state" != "success" ]; then
+            echo "gitmoot/review-level must be success on the pull request head before it merges" >&2
+            exit 1
+          fi

@@ -180,9 +180,9 @@ status, and prints `level:`, `head:` and `reason:`:
 - `level3_required`: review before merge. The status stays `pending` until an
   approved review with non-empty `tests_run` settles at exactly that head, and
   nothing at the head is still running or objecting; the daemon then turns it
-  `success`. After a push, the next review to settle there decides the level
-  again if the pull request was classified before. A folded verdict reads
-  `(folded from changes_requested)` (references/RESULT_CONTRACT.md).
+  `success`, at a pushed head too once the pull request was classified. A folded
+  verdict reads `(folded from changes_requested)` (references/RESULT_CONTRACT.md).
+  Required on gitmoot; the merge queue re-checks it (`review-level-queue.yml`).
 
 Some paths always need review before merge without asking JEV: CI workflows
 (`.github/workflows/`), migrations, dependency lockfiles (`go.sum`,
