@@ -3365,7 +3365,9 @@ func runQueuedJobsForRepoPoolTracked(ctx context.Context, worker jobWorker, limi
 			if slots == 0 && limit-running > 0 && !tracker.touchHostWaiter(repoFilter) {
 				if waiting, err := listPendingQueuedJobs(ctx, worker, repoFilter, rootFilter, false); err == nil {
 					waiting = excludeBouncedBusy(ctx, worker, waiting, bouncedBusy, bouncedBusyRuntimes, runtimeKeyMemo)
-					noteHostSlotWaiter(ctx, worker.Store, tracker, hostCap, repoFilter, limit, laneOn, isolationWouldAttempt, waiting)
+					// The budget sample found the host full of running jobs
+					// (slots == 0 with room of its own): host-starved (#2890).
+					noteHostSlotWaiter(ctx, worker.Store, tracker, hostCap, repoFilter, limit, laneOn, isolationWouldAttempt, waiting, true)
 				}
 			}
 			pending := []db.Job(nil)
@@ -3601,7 +3603,7 @@ func runQueuedJobsForRepoPoolTracked(ctx context.Context, worker jobWorker, limi
 						done <- finished{jobID: iso.job.ID, checkoutKey: iso.checkoutKey, runtimeKey: iso.runtimeKey, worktreePath: iso.worktreePath, repoCheckout: iso.repoCheckout, runner: iso.runner, payloadBeforeIsolation: payloadBeforeIsolation, err: poolJobRunner(deliveryCtx, worker, iso.job)}
 					}()
 				}
-				noteHostSlotWaiter(ctx, worker.Store, tracker, hostCap, repoFilter, limit, laneOn, isolationWouldAttempt, pending)
+				noteHostSlotWaiter(ctx, worker.Store, tracker, hostCap, repoFilter, limit, laneOn, isolationWouldAttempt, pending, false)
 			}
 		}
 		if firstErr != nil && !selectionStopped {
