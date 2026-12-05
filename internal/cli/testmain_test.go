@@ -317,7 +317,16 @@ func tempRootPATHSpellings(root string) ([]string, error) {
 	if !filepath.IsAbs(path) {
 		cwd, err := syscall.Getwd()
 		if err != nil {
-			return nil, err
+			// A physical cwd past PATH_MAX is still reachable through the
+			// short absolute spelling the shell recorded, if it names the
+			// same directory; the candidates below are re-checked against root.
+			pwd := os.Getenv("PWD")
+			dot, dotErr := os.Stat(".")
+			info, pwdErr := os.Stat(pwd)
+			if !filepath.IsAbs(pwd) || dotErr != nil || pwdErr != nil || !os.SameFile(info, dot) {
+				return nil, err
+			}
+			cwd = pwd
 		}
 		path = cwd + string(os.PathSeparator) + path
 	}

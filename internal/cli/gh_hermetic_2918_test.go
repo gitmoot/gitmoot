@@ -302,6 +302,17 @@ func TestHermeticGHFallsBackFromALongPhysicalRoot2918(t *testing.T) {
 		}
 		requireRemoved(t, root, inst, inst.dir)
 	}
+	// A relative root from a cwd whose physical path is past PATH_MAX
+	// resolves through the shell's short PWD spelling.
+	t.Chdir(child)
+	inst, err := isolateForTest(t, ".")
+	if err != nil {
+		t.Fatalf("relative root from a long physical cwd: setup refused it: %v", err)
+	}
+	if filepath.Dir(inst.dir) != child {
+		t.Fatalf("relative root: stub dir %s, want it under %s", inst.dir, child)
+	}
+	requireRemoved(t, "relative", inst, inst.dir)
 }
 
 // Cleanup removes the directory setup made, even after the alias TMPDIR named
