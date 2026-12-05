@@ -132,6 +132,7 @@ func TestMain(m *testing.M) {
 	ghDir, err := isolateTestsFromGitHub(os.TempDir())
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "isolate tests from GitHub: %v\n", err)
+		_ = removeHermeticGHDir(os.TempDir(), ghDir)
 		os.Exit(1)
 	}
 	code := m.Run()
@@ -196,10 +197,19 @@ func isolateTestsFromGitHub(root string) (string, error) {
 	if err := os.WriteFile(stub, []byte(hermeticGHStub), 0o755); err != nil {
 		return dir, err
 	}
-	hermeticGHPath = stub
+	// A directory containing the list separator splits into two PATH entries
+	// and the stub silently stops being found, so refuse it, and confirm `gh`
+	// resolves to the stub before any test runs.
+	if strings.ContainsRune(bin, os.PathListSeparator) {
+		return dir, fmt.Errorf("gh stub directory %q contains the PATH list separator %q; set TMPDIR to a path without it", bin, os.PathListSeparator)
+	}
 	if err := os.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH")); err != nil {
 		return dir, err
 	}
+	if resolved, err := exec.LookPath("gh"); err != nil || resolved != stub {
+		return dir, fmt.Errorf("gh resolves to %q (err %v), not the stub %q", resolved, err, stub)
+	}
+	hermeticGHPath = stub
 	if err := os.Setenv("GH_CONFIG_DIR", configDir); err != nil {
 		return dir, err
 	}

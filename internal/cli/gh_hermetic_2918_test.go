@@ -84,3 +84,29 @@ func TestHermeticGHDirIsPrivatePerProcess2918(t *testing.T) {
 		t.Fatalf("removing one process's directory touched another's stub: %v", err)
 	}
 }
+
+// A temp root containing the PATH list separator splits the stub directory
+// into two PATH entries and `gh` falls through to whatever comes next (#2923
+// review). Setup must refuse that before any test runs, not install a stub
+// nothing can find.
+func TestHermeticGHRefusesAnUnrepresentableStubDir2918(t *testing.T) {
+	for _, name := range []string{"PATH", "GH_CONFIG_DIR", "GH_PROMPT_DISABLED"} {
+		t.Setenv(name, os.Getenv(name))
+	}
+	saved := hermeticGHPath
+	t.Cleanup(func() { hermeticGHPath = saved })
+	root := filepath.Join(t.TempDir(), "with"+string(os.PathListSeparator)+"colon")
+	if err := os.Mkdir(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dir, err := isolateTestsFromGitHub(root)
+	if err == nil {
+		t.Fatalf("setup accepted stub dir %s, which PATH cannot represent; gh resolves outside it", dir)
+	}
+	if hermeticGHPath != saved {
+		t.Fatalf("refused setup still recorded stub %q", hermeticGHPath)
+	}
+	if err := removeHermeticGHDir(root, dir); err != nil {
+		t.Fatal(err)
+	}
+}
