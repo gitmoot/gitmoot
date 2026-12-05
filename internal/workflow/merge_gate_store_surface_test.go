@@ -63,6 +63,18 @@ func TestMergeGateStoreAccessSurface(t *testing.T) {
 		//   - it can only ADD a hold, never remove one: a verdict it returns can
 		//     refuse a merge the other gates passed, and a read error refuses too.
 		"ListReviewJobsAtHeads",
+		// ListReviewJobsForPullRequest is a READ, added for #2853 (review verdict
+		// carry). Its authority implications:
+		//
+		//   - it reads the DECISION plane: the pull request's review job rows,
+		//     the same evidence ListJobs gives the review gate, narrowed in SQL
+		//     to one pull request. It returns no events, notes or artifacts.
+		//   - it CAN widen what passes: it picks the last reviewed head whose
+		//     verdicts may carry to the head. The carry stands only when the
+		//     ReviewCarry check proves the own diff unchanged and the merge of
+		//     the base clean, and CI ran and passed at the head; any row at the
+		//     head itself, a read error, or an ambiguous order carries nothing.
+		"ListReviewJobsForPullRequest",
 		"RecoverClaimedTaskState",
 		"ReleaseRetainedTaskStateClaim",
 		"ReleaseResourceLock",

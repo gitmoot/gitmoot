@@ -133,12 +133,15 @@ func checkCleanBaseMerge(ctx context.Context, gitDir, merge, first, second, base
 
 // ownPatchID is the stable patch-id of commit's change against its merge base
 // with base: the pull request's own diff. An empty diff has no patch-id.
+// --submodule=short pins a gitlink change to a hunk patch-id hashes, whatever
+// the repository's diff.submodule says; a non-empty diff git still gives no
+// patch-id for cannot be compared, so it does not carry.
 func ownPatchID(ctx context.Context, gitDir, commit, base string) (string, error) {
 	mergeBase, err := git(ctx, gitDir, "merge-base", commit, base)
 	if err != nil {
 		return "", err
 	}
-	diff, err := git(ctx, gitDir, "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--binary", "--full-index", firstLine(mergeBase), commit)
+	diff, err := git(ctx, gitDir, "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--submodule=short", "--binary", "--full-index", firstLine(mergeBase), commit)
 	if err != nil {
 		return "", err
 	}
@@ -149,7 +152,11 @@ func ownPatchID(ctx context.Context, gitDir, commit, base string) (string, error
 	if err != nil {
 		return "", err
 	}
-	return strings.Fields(id + " ")[0], nil
+	fields := strings.Fields(id)
+	if len(fields) == 0 {
+		return "", notCarried("git gives the change at %s no patch-id to compare", commit)
+	}
+	return fields[0], nil
 }
 
 func isAncestor(ctx context.Context, gitDir, ancestor, descendant string) (bool, error) {

@@ -140,6 +140,47 @@ func TestCarriesAcrossACleanMergeOfMain(t *testing.T) {
 	}
 }
 
+// A gitlink change is the pull request's own change whatever diff.submodule
+// the repository sets: two different gitlink bumps never share a patch-id,
+// and a gitlink-only pull request still carries across a clean merge of main.
+func TestGitlinkChangeIsComparedUnderDiffSubmoduleLog(t *testing.T) {
+	r := newRepo(t)
+	r.git("config", "diff.submodule", "log")
+	r.git("checkout", "-q", "-b", "pr")
+	r.git("update-index", "--add", "--cacheinfo", "160000,"+strings.Repeat("1", 40)+",sub")
+	r.git("commit", "-q", "-m", "bump sub")
+	prev := r.git("rev-parse", "HEAD")
+	r.git("checkout", "-q", "-b", "other", "main")
+	r.git("update-index", "--add", "--cacheinfo", "160000,"+strings.Repeat("2", 40)+",sub")
+	r.git("commit", "-q", "-m", "other bump")
+	other := r.git("rev-parse", "HEAD")
+	r.git("checkout", "-q", "pr")
+
+	gitDir := filepath.Join(r.dir, ".git")
+	main := r.git("rev-parse", "main")
+	prevID, err := ownPatchID(context.Background(), gitDir, prev, main)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherID, err := ownPatchID(context.Background(), gitDir, other, main)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if prevID == "" || prevID == otherID {
+		t.Fatalf("patch-ids %q and %q: two different gitlink bumps must differ", prevID, otherID)
+	}
+
+	mainMoves(r, "c.txt", "from main\n")
+	head := r.mergeMain("merge main")
+	evidence, err := r.check(prev, head)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if evidence.PatchID != prevID {
+		t.Fatalf("carried patch-id %q, want %q", evidence.PatchID, prevID)
+	}
+}
+
 func TestDoesNotCarryAnOwnCommit(t *testing.T) {
 	r := newRepo(t)
 	prev := prBranch(r)

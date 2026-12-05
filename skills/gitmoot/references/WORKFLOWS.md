@@ -103,18 +103,25 @@ refused rather than built under another policy or fetched from GitHub.
    judgement of the same pull request (`ratchet`, naming that decision).
 
    A head that only merged the base branch keeps its verdict (#2853). When
-   the pull request has no review at the head you ask about, its last
-   reviewed head is an ancestor, the pull request's own diff has the same
-   `git patch-id --stable` at both heads, and every commit between them that
-   is not on the base branch is a merge of the base that equals git's own
-   clean merge of its parents, a plain request attaches to that head's saved
-   verdict, approval or objection (`verdict_exists`, `carried_from` naming
-   the review, both heads and the patch-id): no review runs. Any commit of
-   your own, a conflict resolution, an edit made during the merge, a merge
-   of another branch, rewritten history, or a git error means a normal
-   review, and so does every non-plain request listed above. The merge gate
-   applies the same rule: with no review at the head, it reads the verdicts
-   at the carried head, and it still requires CI to pass at the head itself.
+   no review of any state, cancelled included, is bound to the head you ask
+   about, its last reviewed head is an ancestor, the pull request's own diff
+   has the same `git patch-id --stable` at both heads, and every commit
+   between them that is not on the base branch is a merge of the base that
+   equals git's own clean merge of its parents, a plain request attaches to
+   that head's saved verdict (`verdict_exists`, `carried_from` naming the
+   review, both heads and the patch-id): no review runs. The request carries
+   only an executed clean approval with no other review at that head open or
+   objecting, and only while the head's external CI is running or passed
+   with nothing failed; skipped checks and `gitmoot/*` statuses do not count.
+   Any commit of your own, a conflict resolution, an edit made during the
+   merge, a merge of another branch, rewritten history, or a git error means
+   a normal review, and so does every non-plain request listed above. The
+   merge gate applies the same carry rule: with no review at the head, it
+   reads the verdicts at the carried head, approval or objection, for both
+   the review gate and the pull request's own objections on shared commits.
+   It merges on a carried verdict only when at least one external check ran
+   and passed at the head itself; a head with no external CI is never
+   stamped `gitmoot/ci` for a carry.
 
 3. Keep working. Gitmoot wakes your role when the verdict is saved: a
    `review_verdict` message arrives in your role's inbox, typed into your

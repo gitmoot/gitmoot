@@ -146,6 +146,10 @@ type PolicyMergeGate struct {
 	// lowRiskRequiresCI is set by Evaluate for a LowRiskOnly automatic merge:
 	// a head with no external CI stays manual (no synthetic gitmoot/ci).
 	lowRiskRequiresCI bool
+	// carryRequiresCI is set for a CI evaluation whose review evidence was
+	// carried from an earlier head (#2853): the carry needs CI that ran and
+	// passed at the head, so a no-CI head never receives gitmoot/ci for it.
+	carryRequiresCI bool
 }
 
 // defaultMinCIWait is the built-in grace window used when MinCIWait is unset. It
@@ -367,8 +371,17 @@ func (g PolicyMergeGate) Evaluate(ctx context.Context, request MergeRequest) (Me
 		}
 		return g.gateMiss(reason), nil
 	}
+	reviewHead := headSHA
 	if !pullRequestMerged(pr) && strings.TrimSpace(pr.State) != "closed" {
-		pendingDecision, isPending, reason, err := g.reviewAndCIGateMiss(ctx, repo, request, pr.BaseRef, pr.BaseSHA, headSHA)
+		// The head whose review verdicts decide this merge: headSHA, or the
+		// last reviewed head when its verdicts carry to headSHA (#2853). The
+		// review gate and the shared-commit gate read it; CI, the commit range
+		// and the merge itself stay at headSHA.
+		reviewHead, err = g.carriedReviewHead(ctx, request, pr.BaseSHA, headSHA)
+		if err != nil {
+			return MergeDecision{}, err
+		}
+		pendingDecision, isPending, reason, err := g.reviewAndCIGateMiss(ctx, repo, request, pr.BaseRef, reviewHead, headSHA)
 		if err != nil {
 			return MergeDecision{}, err
 		}
@@ -395,7 +408,7 @@ func (g PolicyMergeGate) Evaluate(ctx context.Context, request MergeRequest) (Me
 		// #2755: the shared-commit review gate runs only after review, CI and
 		// low-risk eligibility pass, so an earlier refusal (a hold label's
 		// leave-open among them) keeps its own reason and costs no listing.
-		decision, held, err := g.sharedCommitGateDecision(ctx, repo, request, pr.BaseSHA, headSHA)
+		decision, held, err := g.sharedCommitGateDecision(ctx, repo, request, pr.BaseSHA, headSHA, reviewHead)
 		if err != nil || held {
 			return decision, err
 		}
@@ -600,11 +613,11 @@ func (g PolicyMergeGate) gateMiss(reason MergeReason) MergeDecision {
 // to completion and at least one is missing, stale, or failed - the caller
 // escalates. Both zero-value means the gate is clean. baseRef is the pull
 // request's base branch; evaluateStatuses consults its protection (#2605).
-func (g PolicyMergeGate) reviewAndCIGateMiss(ctx context.Context, repo github.Repository, request MergeRequest, baseRef string, baseSHA string, headSHA string) (pendingDecision MergeDecision, isPending bool, reason MergeReason, err error) {
+func (g PolicyMergeGate) reviewAndCIGateMiss(ctx context.Context, repo github.Repository, request MergeRequest, baseRef string, reviewHead string, headSHA string) (pendingDecision MergeDecision, isPending bool, reason MergeReason, err error) {
 	var miss MergeReason
-	// The review evidence may be read at an earlier head whose verdicts carry
-	// to headSHA (#2853); CI is always read at headSHA itself.
-	if reviewErr := g.ensureReviewEvidence(ctx, request, baseSHA, headSHA); reviewErr != nil {
+	// reviewHead is headSHA or the earlier head whose verdicts carry to it
+	// (#2853); CI is always read at headSHA itself.
+	if reviewErr := g.ensureFinalReviewCaptured(ctx, request, reviewHead); reviewErr != nil {
 		var pending mergePending
 		if errors.As(reviewErr, &pending) {
 			decision, dErr := g.pending(ctx, request, headSHA, pending.reason)
@@ -616,7 +629,13 @@ func (g PolicyMergeGate) reviewAndCIGateMiss(ctx context.Context, repo github.Re
 			return MergeDecision{}, false, MergeReason{}, missErr
 		}
 	}
-	if ciErr := g.ensureStatuses(ctx, repo, int64(request.PullRequest), baseRef, headSHA); ciErr != nil {
+	ciGate := g
+	ciGate.carryRequiresCI = reviewHead != headSHA
+	ciErr := ciGate.ensureStatuses(ctx, repo, int64(request.PullRequest), baseRef, headSHA)
+	if ciErr == nil && ciGate.carryRequiresCI {
+		ciErr = g.ensureCarriedCIPassed(ctx, repo, reviewHead, headSHA)
+	}
+	if ciErr != nil {
 		var pending mergePending
 		if errors.As(ciErr, &pending) {
 			decision, dErr := g.pending(ctx, request, headSHA, pending.reason)
@@ -638,8 +657,8 @@ func (g PolicyMergeGate) reviewAndCIGateMiss(ctx context.Context, repo github.Re
 // on the next poll; any other refusal is a SharedCommitReviewGate miss. baseSHA
 // is the evaluated base commit the complete commit range is pinned to when
 // GitHub's list cannot vouch for it.
-func (g PolicyMergeGate) sharedCommitGateDecision(ctx context.Context, repo github.Repository, request MergeRequest, baseSHA string, headSHA string) (MergeDecision, bool, error) {
-	sharedErr := g.ensureNoUnresolvedSharedChangesRequested(ctx, repo, request, baseSHA, headSHA)
+func (g PolicyMergeGate) sharedCommitGateDecision(ctx context.Context, repo github.Repository, request MergeRequest, baseSHA string, headSHA string, reviewHead string) (MergeDecision, bool, error) {
+	sharedErr := g.ensureNoUnresolvedSharedChangesRequested(ctx, repo, request, baseSHA, headSHA, reviewHead)
 	if sharedErr == nil {
 		return MergeDecision{}, false, nil
 	}
@@ -672,7 +691,12 @@ const pullRequestCommitListCap = 250
 // only add holds. It fails closed: a list or range that cannot be read is a
 // pending hold retried on the next poll, and a head in neither (or no base to
 // pin to) refuses.
-func (g PolicyMergeGate) ensureNoUnresolvedSharedChangesRequested(ctx context.Context, repo github.Repository, request MergeRequest, baseSHA string, headSHA string) error {
+//
+// reviewHead is the head whose verdicts the review gate read: headSHA, or the
+// earlier head they were carried from (#2853). The merging pull request's own
+// objections are judged against it, as the review gate judged them; the commit
+// range is always the one that reaches headSHA.
+func (g PolicyMergeGate) ensureNoUnresolvedSharedChangesRequested(ctx context.Context, repo github.Repository, request MergeRequest, baseSHA string, headSHA string, reviewHead string) error {
 	listed, err := g.GitHub.ListPullRequestCommits(ctx, repo, int64(request.PullRequest))
 	if err != nil {
 		return mergePending{reason: fmt.Sprintf("cannot list the commits of pull request #%d to check them against changes_requested reviews (%v); holding the merge until they can be read", request.PullRequest, err)}
@@ -699,7 +723,7 @@ func (g PolicyMergeGate) ensureNoUnresolvedSharedChangesRequested(ctx context.Co
 	if err != nil {
 		return fmt.Errorf("read review verdicts at the commits of pull request #%d: %w", request.PullRequest, err)
 	}
-	held, err := unresolvedSharedChangesRequested(jobs, request.Repo, request.PullRequest, headSHA, commits, request.ReviewBlockingSeverity)
+	held, err := unresolvedSharedChangesRequested(jobs, request.Repo, request.PullRequest, reviewHead, commits, request.ReviewBlockingSeverity)
 	if err != nil {
 		return err
 	}
@@ -1277,33 +1301,73 @@ func StopRoundDischargeForPullRequest(ctx context.Context, store *db.Store, repo
 	return discharge, nil
 }
 
-// ensureFinalReviewCaptured refuses unless the reviews at exactly headSHA
-// approve its merge; it carries no verdict from another head.
-func (g PolicyMergeGate) ensureFinalReviewCaptured(ctx context.Context, request MergeRequest, headSHA string) error {
-	return g.ensureReviewEvidence(ctx, request, "", headSHA)
+// carriedReviewHead returns the head whose review verdicts decide a merge of
+// headSHA: headSHA itself, or, when the pull request has no review at headSHA
+// and its last reviewed head carries to headSHA against baseSHA (ReviewCarry,
+// #2853), that earlier head, recording the carry on the review that names it.
+// A nil ReviewCarry or an unknown base carries nothing.
+func (g PolicyMergeGate) carriedReviewHead(ctx context.Context, request MergeRequest, baseSHA string, headSHA string) (string, error) {
+	if g.ReviewCarry == nil || strings.TrimSpace(baseSHA) == "" {
+		return headSHA, nil
+	}
+	// A READ of the pull request's review rows, the decision-plane evidence the
+	// review gate itself reads through ListJobs.
+	jobs, err := g.Store.ListReviewJobsForPullRequest(ctx, request.Repo, request.PullRequest)
+	if err != nil {
+		return "", err
+	}
+	prev, jobID, evidence, ok, _ := CarriedReviewHead(ctx, jobs, request.Repo, request.PullRequest, headSHA, baseSHA, g.ReviewCarry)
+	if !ok {
+		return headSHA, nil
+	}
+	if err := g.Store.RecordJobEventOnce(ctx, db.JobEvent{
+		JobID:   jobID,
+		Kind:    JobEventReviewVerdictCarried,
+		Message: "merge gate: " + evidence.Line(jobID) + " to head " + headSHA,
+	}); err != nil {
+		return "", err
+	}
+	return prev, nil
 }
 
-// ensureReviewEvidence refuses unless the review evidence approves the merge
-// of headSHA. That evidence is the reviews at headSHA, or, when the pull
-// request has no review at headSHA and its last reviewed head carries to it
-// against baseSHA (ReviewCarry, #2853), the reviews at that earlier head: the
-// selection, the findings ledger and every head comparison below then read
-// that one head, exactly as they would have before the target branch was
-// merged in. An empty baseSHA carries nothing.
-func (g PolicyMergeGate) ensureReviewEvidence(ctx context.Context, request MergeRequest, baseSHA string, headSHA string) error {
-	jobs, err := g.Store.ListJobs(ctx)
+// ensureCarriedCIPassed refuses a carried verdict (#2853) unless external CI
+// ran and passed at headSHA: at least one external commit status or check run
+// succeeded. ensureStatuses already refused any pending or failed one; a head
+// whose external checks were all skipped or neutral proves nothing about the
+// merged tree, so it needs a review of its own.
+func (g PolicyMergeGate) ensureCarriedCIPassed(ctx context.Context, repo github.Repository, reviewHead string, headSHA string) error {
+	status, err := g.GitHub.GetCombinedStatus(ctx, repo, headSHA)
 	if err != nil {
 		return err
 	}
-	if prev, jobID, evidence, ok, _ := CarriedReviewHead(ctx, jobs, request.Repo, request.PullRequest, headSHA, baseSHA, g.ReviewCarry); ok {
-		if err := g.Store.RecordJobEventOnce(ctx, db.JobEvent{
-			JobID:   jobID,
-			Kind:    JobEventReviewVerdictCarried,
-			Message: "merge gate: " + evidence.Line(jobID) + " to head " + headSHA,
-		}); err != nil {
-			return err
+	for _, item := range status.Statuses {
+		if !strings.HasPrefix(item.Context, "gitmoot/") && item.State == "success" {
+			return nil
 		}
-		headSHA = prev
+	}
+	checks, err := g.GitHub.ListCheckRunsForRef(ctx, repo, headSHA)
+	if err != nil {
+		return err
+	}
+	for _, check := range checks {
+		if strings.TrimSpace(check.Name) != GitmootMergeGateContext && checkSucceeded(check) {
+			return nil
+		}
+	}
+	return mergeBlocked{
+		reason: fmt.Sprintf("the review verdicts at %s carry to head %s only with external CI that ran and passed there, and none did; dispatch a review of the head", reviewHead, headSHA),
+		class:  MergeBlockTransient,
+	}
+}
+
+// ensureFinalReviewCaptured refuses unless the reviews at headSHA approve the
+// merge. Evaluate passes the head carriedReviewHead chose (#2853), so the
+// selection, the findings ledger and every head comparison below read that
+// one head.
+func (g PolicyMergeGate) ensureFinalReviewCaptured(ctx context.Context, request MergeRequest, headSHA string) error {
+	jobs, err := g.Store.ListJobs(ctx)
+	if err != nil {
+		return err
 	}
 	// Branch is carried so sameCorrelatedTask can refuse a cross-branch row when
 	// both sides record one (#1519); it is empty for callers that do not track a
@@ -2707,6 +2771,12 @@ func (g PolicyMergeGate) concludeNoExternalCI(ctx context.Context, repo github.R
 	// a repo-config/operator-policy condition, not a template defect, so it blocks
 	// as MergeBlockTransient (unharvested), and only here — never during the
 	// creation-lag race handled above.
+	if g.carryRequiresCI {
+		return mergeBlocked{
+			reason: fmt.Sprintf("head %s reports no external CI; a review verdict carried from an earlier head needs CI that ran and passed at the head, so dispatch a review of the head", shortHead),
+			class:  MergeBlockTransient,
+		}
+	}
 	if g.lowRiskRequiresCI {
 		return mergeBlocked{
 			reason: fmt.Sprintf("%shead %s reports no external CI; low-risk auto-merge requires real green CI", LowRiskAutoMergeLeaveOpenPrefix, shortHead),
@@ -2930,6 +3000,15 @@ func checkPassed(check github.PullRequestCheck) bool {
 	}
 	state := strings.ToLower(strings.TrimSpace(check.State))
 	return state == "success" || state == "skipped" || state == "neutral"
+}
+
+// checkSucceeded reports a check run that ran and passed: a skipped or
+// neutral one passes checkPassed but proves nothing.
+func checkSucceeded(check github.PullRequestCheck) bool {
+	if bucket := strings.ToLower(strings.TrimSpace(check.Bucket)); bucket != "" {
+		return bucket == "pass"
+	}
+	return strings.EqualFold(strings.TrimSpace(check.State), "success")
 }
 
 func pullRequestMerged(pr github.PullRequest) bool {

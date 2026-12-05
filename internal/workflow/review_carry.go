@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/gitmoot/gitmoot/internal/db"
+	"github.com/gitmoot/gitmoot/internal/github"
 	"github.com/gitmoot/gitmoot/internal/reviewcarry"
 )
 
@@ -21,8 +22,10 @@ const JobEventReviewVerdictCarried = "review_verdict_carried"
 
 // ReviewCarryCandidate returns the head of the pull request's most recent
 // review that was not cancelled, and that review's job id, when a carry to
-// head can be considered at all: no such review is bound to head itself, and
-// the most recent one is unambiguous. Reviews are created at the pull
+// head can be considered at all: no review in any state, cancelled included,
+// is bound to head itself, and the most recent one is unambiguous. A
+// cancelled slot at head is the head's own review slot: it carries nothing.
+// Reviews are created at the pull
 // request's current head and the daemon cancels unfinished reviews of a head
 // the pull request has left, so the most recent review's head is the last
 // reviewed head. Two reviews created in the same second at different heads
@@ -34,7 +37,7 @@ func ReviewCarryCandidate(jobs []db.Job, repo string, pullRequest int, head stri
 	latestHead := ""
 	ambiguous := false
 	for _, job := range jobs {
-		if job.Type != "review" || strings.TrimSpace(job.State) == "cancelled" {
+		if job.Type != "review" {
 			continue
 		}
 		payload, err := DecodeJobPayload(job)
@@ -50,6 +53,9 @@ func ReviewCarryCandidate(jobs []db.Job, repo string, pullRequest int, head stri
 		}
 		if reviewHead == head {
 			return "", "", false
+		}
+		if strings.TrimSpace(job.State) == "cancelled" {
+			continue
 		}
 		switch {
 		case latestHead == "" || job.CreatedAt > latest.CreatedAt:
@@ -82,4 +88,25 @@ func CarriedReviewHead(ctx context.Context, jobs []db.Job, repo string, pullRequ
 		return "", "", reviewcarry.Evidence{}, false, err
 	}
 	return prev, jobID, evidence, true, nil
+}
+
+// CarryCIAdmissible reports whether a pull request's checks let `review
+// request` carry a verdict to its head (#2853): at least one external check
+// is running or passed, and none failed or was cancelled. gitmoot's own
+// statuses are not CI, and skipped or neutral checks prove nothing. The merge
+// gate still requires an external check that ran and passed before it merges.
+func CarryCIAdmissible(checks []github.PullRequestCheck) bool {
+	ran := false
+	for _, check := range checks {
+		if strings.HasPrefix(strings.TrimSpace(check.Name), "gitmoot/") {
+			continue
+		}
+		switch {
+		case checkPending(check), checkSucceeded(check):
+			ran = true
+		case !checkPassed(check):
+			return false
+		}
+	}
+	return ran
 }
