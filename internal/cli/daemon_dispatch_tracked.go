@@ -525,6 +525,18 @@ func (t *inflightJobTracker) hostSlotFor(hostCap int, repo string, job db.Job) b
 	return t.hostSlotFreeLocked(hostCap, repo, &queued, time.Now())
 }
 
+// hostSlotsHeld reports whether the host's local slots are all in flight or
+// kept for live waiters of repos other than repo: only then can a job of repo
+// be refused for want of a host slot.
+func (t *inflightJobTracker) hostSlotsHeld(hostCap int, repo string) bool {
+	if t == nil || hostCap <= 0 {
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return !t.hostSlotFreeLocked(hostCap, repo, nil, time.Now())
+}
+
 // touchHostWaiter refreshes repo's host-slot waiter, reporting whether repo
 // has a live one. A pass that finds no host slot refreshes its standing
 // waiter this way instead of rescanning the queue to name it again. A lapsed
@@ -550,28 +562,28 @@ func (t *inflightJobTracker) touchHostWaiter(repo string) bool {
 	return true
 }
 
-// noteHostWaiter makes waiter repo's host-slot waiter, or clears repo's
-// waiter when waiter is nil. The job's hold clock is kept per job in
-// hostHolds, whichever jobs repo named in between.
-//
-// Naming does not look at whether a host slot is free right now (#2890).
-// The caller names only a job that could start but for the host and that its
-// pass did not refuse for another reason (noteHostSlotWaiter), so a slot free
-// now freed while the pass ran, and repo takes it on its next look. Clearing
-// the waiter for that slot handed it to whichever other repo looked first,
-// the very slot the reservation waited for. A waiter its repo still cannot
-// start keeps the slot for hostSlotWaiterMaxHold at most.
+// noteHostWaiter makes waiter repo's host-slot waiter when no host slot is
+// free for it under hostCap (the cap repo's pass admits against), and clears
+// repo's waiter otherwise. A nil waiter clears it. The job's hold clock is
+// kept per job in hostHolds, whichever jobs repo named in between.
 func (t *inflightJobTracker) noteHostWaiter(repo string, hostCap int, waiter *hostSlotWaiter) {
 	if t == nil {
 		return
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	now := time.Now()
 	if waiter == nil || hostCap <= 0 {
 		t.clearHostWaiterLocked(repo)
 		return
 	}
-	now := time.Now()
+	if t.hostSlotFreeLocked(hostCap, repo, &waiter.order, now) {
+		// A slot is free for it: if it did not start, something other than
+		// the host held it (memory admission, a lost race), and keeping a slot
+		// for it would only idle that slot.
+		t.clearHostWaiterLocked(repo)
+		return
+	}
 	waiter.repo, waiter.seen = repo, now
 	t.hostWaiters[repo] = *waiter
 	t.noteHostHoldLocked(waiter.jobID, now)
@@ -637,19 +649,11 @@ const isolatedWaiterKeyPrefix = "isolated:"
 // in flight took every freed slot first, indefinitely. Because the pass asks
 // the same question before it allocates, a slot is never kept for a job it
 // would skip. Discovery allocates nothing, and runs outside the tracker mutex.
-//
-// refused holds the jobs this pass had a host slot for and did not start for
-// another reason (memory admission): they wait for that, not for the host, so
-// none is named. Whether a host slot is free when discovery runs decides
-// nothing (#2890): with repo under its own limit and its refusals excluded, a
-// free slot is one freed during the pass, and the waiter must keep it, not
-// hand it to the next repo to look. A waiter no longer in pending, or no
-// longer runnable, is replaced or cleared by this scan.
-func noteHostSlotWaiter(ctx context.Context, store *db.Store, tracker *inflightJobTracker, hostCap int, repo string, repoLimit int, laneOn bool, canIsolate func(job db.Job, checkoutHeld, runtimeHeld func(key string) bool) bool, pending []db.Job, refused map[string]bool) {
+func noteHostSlotWaiter(ctx context.Context, store *db.Store, tracker *inflightJobTracker, hostCap int, repo string, repoLimit int, laneOn bool, canIsolate func(job db.Job, checkoutHeld, runtimeHeld func(key string) bool) bool, pending []db.Job) {
 	if tracker == nil || hostCap <= 0 {
 		return
 	}
-	if repoLimit-tracker.inflightLocal(repo) <= 0 {
+	if repoLimit-tracker.inflightLocal(repo) <= 0 || !tracker.hostSlotsHeld(hostCap, repo) {
 		tracker.noteHostWaiter(repo, hostCap, nil)
 		return
 	}
@@ -660,7 +664,7 @@ func noteHostSlotWaiter(ctx context.Context, store *db.Store, tracker *inflightJ
 	for i := range pending {
 		job := &pending[i]
 		remote := queuedJobUsesRemoteLane(*job)
-		if tracker.inflightJob(job.ID) || (laneOn && remote) || refused[job.ID] {
+		if tracker.inflightJob(job.ID) || (laneOn && remote) {
 			continue
 		}
 		claim := queuedJobResourceClaimFor(ctx, store, *job)
@@ -1494,23 +1498,16 @@ func dispatchQueuedJobsTracked(ctx context.Context, worker jobWorker, limit int,
 	// and beginWithinLane re-checks the host/remote caps under the tracker lock.
 	localBudget, remoteBudget, laneOn := laneBudgets(limit-tracker.inflightLocal(repoFilter), hostCap, tracker)
 	if localBudget+remoteBudget <= 0 || len(eligible) == 0 {
-		noteHostSlotWaiter(ctx, worker.Store, tracker, hostCap, repoFilter, limit, laneOn, nil, eligible, nil)
+		noteHostSlotWaiter(ctx, worker.Store, tracker, hostCap, repoFilter, limit, laneOn, nil, eligible)
 		return tracker.takeErr(repoFilter)
 	}
 	seedCheckouts, seedRuntimes := tracker.seeds()
 	queued, remaining := selectRunnableByLane(ctx, worker.Store, eligible, localBudget, remoteBudget, laneOn, seedCheckouts, seedRuntimes)
 	explainHeldBackJobs(ctx, worker, tracker, remaining)
-	// Jobs a host slot was budgeted for that memory admission refused: they
-	// wait for memory, not for the host (#2890).
-	var refused map[string]bool
 	for _, job := range queued {
 		job := job
 		if !worker.Admission.Reserve(job.ID, func() admissionEstimate { return worker.admissionEstimate(ctx, job) }) {
 			warnJobHeldBack(ctx, worker.Store, worker.Stdout, job.ID, admissionSkipReason(worker.Admission, worker.admissionEstimate(ctx, job)))
-			if refused == nil {
-				refused = map[string]bool{}
-			}
-			refused[job.ID] = true
 			continue
 		}
 		checkoutKey := queuedJobCheckoutKey(ctx, worker.Store, job)
@@ -1541,7 +1538,7 @@ func dispatchQueuedJobsTracked(ctx context.Context, worker jobWorker, limit int,
 	// freed slot is kept for it when it is the oldest waiting. Without it the
 	// sweep's fixed repo order gave every freed slot to the first repo with
 	// queued work.
-	noteHostSlotWaiter(ctx, worker.Store, tracker, hostCap, repoFilter, limit, laneOn, nil, eligible, refused)
+	noteHostSlotWaiter(ctx, worker.Store, tracker, hostCap, repoFilter, limit, laneOn, nil, eligible)
 	return tracker.takeErr(repoFilter)
 }
 

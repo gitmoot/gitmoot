@@ -3365,7 +3365,7 @@ func runQueuedJobsForRepoPoolTracked(ctx context.Context, worker jobWorker, limi
 			if slots == 0 && limit-running > 0 && !tracker.touchHostWaiter(repoFilter) {
 				if waiting, err := listPendingQueuedJobs(ctx, worker, repoFilter, rootFilter, false); err == nil {
 					waiting = excludeBouncedBusy(ctx, worker, waiting, bouncedBusy, bouncedBusyRuntimes, runtimeKeyMemo)
-					noteHostSlotWaiter(ctx, worker.Store, tracker, hostCap, repoFilter, limit, laneOn, isolationWouldAttempt, waiting, nil)
+					noteHostSlotWaiter(ctx, worker.Store, tracker, hostCap, repoFilter, limit, laneOn, isolationWouldAttempt, waiting)
 				}
 			}
 			pending := []db.Job(nil)
@@ -3437,15 +3437,6 @@ func runQueuedJobsForRepoPoolTracked(ctx context.Context, worker jobWorker, limi
 					seedRuntimes = unionStringSets(inflightRuntimes, trackerRuntimes)
 				}
 				queued, remaining := selectRunnableByLane(ctx, worker.Store, pending, localBudget, remoteBudget, laneOn, seedCheckouts, seedRuntimes)
-				// Jobs a host slot was budgeted for that memory admission
-				// refused: they wait for memory, not for the host (#2890).
-				var refused map[string]bool
-				refuse := func(jobID string) {
-					if refused == nil {
-						refused = map[string]bool{}
-					}
-					refused[jobID] = true
-				}
 				for _, job := range queued {
 					job := job
 					// Host-global admission gate (#365): reserve a session slot + RAM
@@ -3457,7 +3448,6 @@ func runQueuedJobsForRepoPoolTracked(ctx context.Context, worker jobWorker, limi
 						if tracker != nil {
 							warnJobHeldBack(ctx, worker.Store, worker.Stdout, job.ID, admissionSkipReason(worker.Admission, worker.admissionEstimate(ctx, job)))
 						}
-						refuse(job.ID)
 						continue
 					}
 					checkoutKey := queuedJobCheckoutKey(ctx, worker.Store, job)
@@ -3525,7 +3515,6 @@ func runQueuedJobsForRepoPoolTracked(ctx context.Context, worker jobWorker, limi
 						if tracker != nil {
 							warnJobHeldBack(ctx, worker.Store, worker.Stdout, job.ID, admissionSkipReason(worker.Admission, worker.admissionEstimate(ctx, job)))
 						}
-						refuse(job.ID)
 						continue
 					}
 					payloadBeforeIsolation := job.Payload
@@ -3612,7 +3601,7 @@ func runQueuedJobsForRepoPoolTracked(ctx context.Context, worker jobWorker, limi
 						done <- finished{jobID: iso.job.ID, checkoutKey: iso.checkoutKey, runtimeKey: iso.runtimeKey, worktreePath: iso.worktreePath, repoCheckout: iso.repoCheckout, runner: iso.runner, payloadBeforeIsolation: payloadBeforeIsolation, err: poolJobRunner(deliveryCtx, worker, iso.job)}
 					}()
 				}
-				noteHostSlotWaiter(ctx, worker.Store, tracker, hostCap, repoFilter, limit, laneOn, isolationWouldAttempt, pending, refused)
+				noteHostSlotWaiter(ctx, worker.Store, tracker, hostCap, repoFilter, limit, laneOn, isolationWouldAttempt, pending)
 			}
 		}
 		if firstErr != nil && !selectionStopped {
