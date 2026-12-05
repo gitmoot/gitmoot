@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -453,6 +454,165 @@ func TestPoolIsolationWaitsForHostSlotFairness2827(t *testing.T) {
 	h.release("fair-b-1")
 	if !waitForCondition(t, 3*time.Second, func() bool { return attempts.Load() > 0 }) {
 		t.Fatal("no isolation attempt for fair-a-2 once a host slot was free for it; the scenario never reached the isolation path")
+	}
+}
+
+// TestPoolIsolationCandidateReservesAHostSlot2840: a job the pool would run
+// out of its repo's held shared checkout in its own worktree waits for the
+// host, not for that checkout, so its repo names it as the host-slot waiter.
+// With three workers, repo-a holds its checkout with fair-a-1 and repo-b runs
+// two jobs. Before the fix, waiter discovery declined fair-a-2 on repo-a's
+// held checkout, so repo-a kept no slot and repo-b's live pool took every slot
+// its jobs freed with newer work, for as long as repo-b had work queued.
+func TestPoolIsolationCandidateReservesAHostSlot2840(t *testing.T) {
+	var attempts atomic.Int64
+	restore := poolIsolationAttemptObserver
+	poolIsolationAttemptObserver = func(jobID string) {
+		if jobID == "fair-a-2" {
+			attempts.Add(1)
+		}
+	}
+	t.Cleanup(func() { poolIsolationAttemptObserver = restore })
+	h := newFairnessHarness(t, true, 3, "owner/repo-a", "owner/repo-b")
+	h.worker.ConfigHome = t.TempDir() // enables isolation
+
+	h.enqueue("fair-a-1", "owner/repo-a", 0, false)
+	h.enqueue("fair-b-1", "owner/repo-b", 0, true)
+	h.enqueue("fair-b-2", "owner/repo-b", 0, true)
+	h.sweep()
+	h.waitDelivered("fair-a-1", "fair-b-1", "fair-b-2")
+
+	// fair-a-2 shares repo-a's checkout with fair-a-1, so only isolation runs
+	// it, and it is older than any work repo-b queues from here on.
+	h.enqueue("fair-a-2", "owner/repo-a", time.Second, false)
+	h.sweep()
+	h.waitWaiter("owner/repo-a", "fair-a-2")
+
+	h.enqueue("fair-b-3", "owner/repo-b", 10*time.Second, true)
+	h.release("fair-b-1")
+	if !waitForCondition(t, 3*time.Second, func() bool { return attempts.Load() > 0 }) {
+		t.Fatalf("no isolation attempt for fair-a-2 once repo-b freed a slot; repo-a waiter=%q, delivered=%v", h.waiter("owner/repo-a"), deliveredSnapshot(h.adapter))
+	}
+	if h.delivered("fair-b-3") {
+		t.Fatalf("repo-b's newer fair-b-3 took the slot kept for older fair-a-2; delivered=%v", deliveredSnapshot(h.adapter))
+	}
+}
+
+// TestBackedOffIsolationCandidateKeepsNoHostSlot2840 (#2883 review): a job
+// whose isolation allocation failed is skipped by its pool pass until the
+// backoff ends, so it must not be named the host-slot waiter meanwhile. Here
+// the allocation fails (the harness checkout is no git repository) and the
+// backoff is a minute: once the host fills again, the next slot repo-b frees
+// is repo-b's, not kept idle for fair-a-2.
+func TestBackedOffIsolationCandidateKeepsNoHostSlot2840(t *testing.T) {
+	restoreBackoff := poolIsolationRetryBackoff
+	poolIsolationRetryBackoff = time.Minute
+	t.Cleanup(func() { poolIsolationRetryBackoff = restoreBackoff })
+	var attempts atomic.Int64
+	restore := poolIsolationAttemptObserver
+	poolIsolationAttemptObserver = func(jobID string) {
+		if jobID == "fair-a-2" {
+			attempts.Add(1)
+		}
+	}
+	t.Cleanup(func() { poolIsolationAttemptObserver = restore })
+	var wakes atomic.Int64
+	restoreWakes := poolRequeryObserver
+	poolRequeryObserver = func() { wakes.Add(1) }
+	t.Cleanup(func() { poolRequeryObserver = restoreWakes })
+	h := newFairnessHarness(t, true, 3, "owner/repo-a", "owner/repo-b")
+	h.worker.ConfigHome = t.TempDir() // enables isolation
+
+	h.enqueue("fair-a-1", "owner/repo-a", 0, false)
+	h.enqueue("fair-b-1", "owner/repo-b", 0, true)
+	h.enqueue("fair-b-2", "owner/repo-b", 0, true)
+	h.sweep()
+	h.waitDelivered("fair-a-1", "fair-b-1", "fair-b-2")
+	h.enqueue("fair-a-2", "owner/repo-a", time.Second, false)
+	h.sweep()
+	h.waitWaiter("owner/repo-a", "fair-a-2")
+
+	h.enqueue("fair-b-3", "owner/repo-b", 10*time.Second, true)
+	h.release("fair-b-1")
+	if !waitForCondition(t, 3*time.Second, func() bool { return attempts.Load() > 0 }) {
+		t.Fatal("setup: no isolation attempt for fair-a-2, so it never entered the backoff")
+	}
+	// The slot the failed isolation could not use goes to repo-b's ready job.
+	h.waitDelivered("fair-b-3")
+	// With the host full again, let both live pool passes look at the queue
+	// on their bound: repo-a's pass must not name the backed-off fair-a-2.
+	from := wakes.Load()
+	if !waitForCondition(t, 3*time.Second, func() bool { return wakes.Load() >= from+6 }) {
+		t.Fatal("setup: the pool passes stopped re-querying")
+	}
+	if waiter := h.waiter("owner/repo-a"); waiter == "fair-a-2" {
+		t.Fatalf("repo-a named fair-a-2 its host-slot waiter while its isolation was backed off")
+	}
+
+	h.enqueue("fair-b-4", "owner/repo-b", 11*time.Second, true)
+	h.release("fair-b-2")
+	if !waitForCondition(t, 3*time.Second, func() bool { return h.delivered("fair-b-4") }) {
+		t.Fatalf("repo-b's fair-b-4 did not get the freed slot while fair-a-2 was backed off; repo-a waiter=%q, delivered=%v", h.waiter("owner/repo-a"), deliveredSnapshot(h.adapter))
+	}
+}
+
+// TestRuntimeLockedIsolationCandidateKeepsNoHostSlot2840 (#2883 review): the
+// pool skips an isolation candidate whose runtime session a foreground run
+// holds in the store, a lock the tracker never sees. Waiter discovery asks
+// the pool's own isolation decision, so it must not name that job either:
+// the slot repo-b frees is repo-b's, not kept for a job repo-a would skip.
+func TestRuntimeLockedIsolationCandidateKeepsNoHostSlot2840(t *testing.T) {
+	var wakes atomic.Int64
+	restoreWakes := poolRequeryObserver
+	poolRequeryObserver = func() { wakes.Add(1) }
+	t.Cleanup(func() { poolRequeryObserver = restoreWakes })
+	h := newFairnessHarness(t, true, 3, "owner/repo-a", "owner/repo-b")
+	h.worker.ConfigHome = t.TempDir() // enables isolation
+
+	h.enqueue("fair-a-1", "owner/repo-a", 0, false)
+	h.enqueue("fair-b-1", "owner/repo-b", 0, true)
+	h.enqueue("fair-b-2", "owner/repo-b", 0, true)
+	h.sweep()
+	h.waitDelivered("fair-a-1", "fair-b-1", "fair-b-2")
+	// fair-a-2 runs on a runtime session of its own (a per-job override), and
+	// a foreground run holds that session's lock in the store.
+	h.pr++
+	enqueueDaemonWorkerJob(t, h.store, workflow.JobRequest{
+		ID: "fair-a-2", Agent: "audit", Action: "ask", Repo: "owner/repo-a", Branch: "main", PullRequest: h.pr,
+		RuntimeOverride: "omp", RuntimeOverrideRef: "fg-session",
+	})
+	if err := h.store.ExecForTest(h.ctx, "UPDATE jobs SET created_at = ? WHERE id = ?", h.base.Add(time.Second).Format("2006-01-02 15:04:05"), "fair-a-2"); err != nil {
+		t.Fatalf("stamp created_at: %v", err)
+	}
+	job, err := h.store.GetJob(h.ctx, "fair-a-2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := queuedJobRuntimeResourceKey(h.ctx, h.store, job)
+	if key == "" {
+		t.Fatal("setup: fair-a-2 has no runtime session key")
+	}
+	hostname, _ := os.Hostname()
+	now := time.Now().UTC()
+	if acquired, err := h.store.AcquireResourceLock(h.ctx, db.ResourceLock{
+		ResourceKey: key, OwnerJobID: "foreground-ask", OwnerToken: "token-fg",
+		OwnerPID: int64(os.Getpid()), OwnerHostname: hostname, ExpiresAt: now.Add(time.Hour).Format(time.RFC3339Nano),
+	}, now); err != nil || !acquired {
+		t.Fatalf("AcquireResourceLock acquired=%v err=%v", acquired, err)
+	}
+	h.sweep()
+	from := wakes.Load()
+	if !waitForCondition(t, 3*time.Second, func() bool { return wakes.Load() >= from+6 }) {
+		t.Fatal("setup: the pool passes stopped re-querying")
+	}
+	if waiter := h.waiter("owner/repo-a"); waiter == "fair-a-2" {
+		t.Fatal("repo-a named fair-a-2 its host-slot waiter while a foreground run held its runtime session")
+	}
+
+	h.enqueue("fair-b-3", "owner/repo-b", 10*time.Second, true)
+	h.release("fair-b-1")
+	if !waitForCondition(t, 3*time.Second, func() bool { return h.delivered("fair-b-3") }) {
+		t.Fatalf("repo-b's fair-b-3 did not get the freed slot; repo-a waiter=%q, delivered=%v", h.waiter("owner/repo-a"), deliveredSnapshot(h.adapter))
 	}
 }
 
