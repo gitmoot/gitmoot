@@ -7,9 +7,11 @@ import (
 )
 
 // --exec-provider anysandbox is stored on the job and implies the remote
-// backend, and the sandbox's envd (which receives its access token) is
-// reached on the AnySandbox domain, not E2B's.
-func TestAnySandboxOptInRoutesEnvdToItsDomain2852(t *testing.T) {
+// backend. The configured AnySandbox domain reaches the client only as the
+// fallback envd domain: nothing here may install a resolver that overrides
+// the domain a create response names, because AnySandbox answers e2b.app for
+// a sandbox E2B runs (#2917).
+func TestAnySandboxOptInKeepsTheResponseDomain2852(t *testing.T) {
 	provider, backend, err := requestExecProvider("anysandbox", nil)
 	if err != nil {
 		t.Fatalf("requestExecProvider(anysandbox): %v", err)
@@ -24,11 +26,10 @@ func TestAnySandboxOptInRoutesEnvdToItsDomain2852(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	options := remoteEnvdOptions(view, nil)
-	if options.EndpointResolver == nil || options.FixedHostRouting {
-		t.Fatalf("envd options = %+v, want a per-sandbox host resolver", options)
+	if view.E2BDomain != "anysandbox.app" {
+		t.Fatalf("view.E2BDomain = %q, want the anysandbox.app fallback", view.E2BDomain)
 	}
-	if got := options.EndpointResolver("sbx1", 49983); got != "https://49983-sbx1.anysandbox.app" {
-		t.Fatalf("envd endpoint = %q, want https://49983-sbx1.anysandbox.app", got)
+	if options := remoteEnvdOptions(view, nil); options.EndpointResolver != nil || options.FixedHostRouting {
+		t.Fatalf("envd options = %+v, want no resolver so the response's domain is used", options)
 	}
 }

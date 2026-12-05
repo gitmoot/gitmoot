@@ -19,6 +19,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gitmoot/gitmoot/internal/config"
 	"github.com/gitmoot/gitmoot/internal/workflow"
 )
 
@@ -69,10 +70,13 @@ func (s State) String() string {
 }
 
 // Options configures a Client. Zero RequestTimeout selects the bounded default.
+// SandboxDomain is the envd host suffix used only when a create or connect
+// response names no domain of its own; empty selects DefaultSandboxDomain.
 type Options struct {
 	BaseURL        string
 	HTTPClient     *http.Client
 	RequestTimeout time.Duration
+	SandboxDomain  string
 }
 
 // Client calls E2B's control plane. It never logs and never reads credentials
@@ -82,6 +86,7 @@ type Client struct {
 	apiKey         string
 	httpClient     *http.Client
 	requestTimeout time.Duration
+	sandboxDomain  string
 }
 
 // NewClient constructs a bounded E2B control-plane client.
@@ -102,6 +107,13 @@ func NewClient(apiKey string, options Options) (*Client, error) {
 	}
 	parsed.Path = strings.TrimRight(parsed.Path, "/")
 
+	sandboxDomain := strings.TrimSpace(options.SandboxDomain)
+	if sandboxDomain == "" {
+		sandboxDomain = DefaultSandboxDomain
+	}
+	if err := config.ValidateE2BDomain(sandboxDomain); err != nil {
+		return nil, fmt.Errorf("E2B sandbox domain %q: %w", sandboxDomain, err)
+	}
 	timeout := options.RequestTimeout
 	if timeout == 0 {
 		timeout = DefaultRequestTimeout
@@ -118,7 +130,25 @@ func NewClient(apiKey string, options Options) (*Client, error) {
 	httpClientCopy.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
 		return http.ErrUseLastResponse
 	}
-	return &Client{baseURL: parsed, apiKey: apiKey, httpClient: &httpClientCopy, requestTimeout: timeout}, nil
+	return &Client{baseURL: parsed, apiKey: apiKey, httpClient: &httpClientCopy, requestTimeout: timeout, sandboxDomain: sandboxDomain}, nil
+}
+
+// responseDomain picks the envd host suffix for a sandbox the way the E2B SDK
+// does: the domain the provider's response names, else the configured
+// fallback. A provider that fronts several clouds (AnySandbox) answers with
+// the domain of whichever cloud runs the sandbox, so the response must win
+// (#2917). The response domain is interpolated into the URL that carries the
+// sandbox's access token, so anything but a bare DNS name (a "user@host", a
+// path) is a malformed response rather than a host to trust.
+func (c *Client) responseDomain(operation string, raw *string) (string, error) {
+	if raw == nil || strings.TrimSpace(*raw) == "" {
+		return c.sandboxDomain, nil
+	}
+	domain := strings.TrimSpace(*raw)
+	if err := config.ValidateE2BDomain(domain); err != nil {
+		return "", c.errorf(nil, "%s: malformed response: domain %q %v", operation, domain, err)
+	}
+	return domain, nil
 }
 
 // CreateOptions contains optional creation metadata. The provider TTL is a
@@ -363,9 +393,9 @@ func (c *Client) Create(ctx context.Context, templateID string, ttl time.Duratio
 	if strings.TrimSpace(response.EnvdAccessToken) == "" {
 		return Sandbox{}, EnvdCredential{}, c.errorf(nil, "create sandbox: secure response is missing envdAccessToken")
 	}
-	domain := DefaultSandboxDomain
-	if response.Domain != nil && strings.TrimSpace(*response.Domain) != "" {
-		domain = strings.TrimSpace(*response.Domain)
+	domain, err := c.responseDomain("create sandbox", response.Domain)
+	if err != nil {
+		return Sandbox{}, EnvdCredential{}, err
 	}
 	response.Sandbox.Domain = domain
 	return response.Sandbox, EnvdCredential{token: response.EnvdAccessToken}, nil
@@ -449,9 +479,9 @@ func (c *Client) Connect(ctx context.Context, sandboxID string) (Sandbox, EnvdCr
 	if strings.TrimSpace(response.EnvdAccessToken) == "" {
 		return Sandbox{}, EnvdCredential{}, Unknown, c.errorf(nil, "connect sandbox: detail is missing envdAccessToken; this provider cannot re-attach to a secure sandbox")
 	}
-	domain := DefaultSandboxDomain
-	if response.Domain != nil && strings.TrimSpace(*response.Domain) != "" {
-		domain = strings.TrimSpace(*response.Domain)
+	domain, err := c.responseDomain("connect sandbox", response.Domain)
+	if err != nil {
+		return Sandbox{}, EnvdCredential{}, Unknown, err
 	}
 	response.Sandbox.Domain = domain
 	return response.Sandbox, EnvdCredential{token: response.EnvdAccessToken}, Present, nil

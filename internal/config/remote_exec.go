@@ -396,7 +396,7 @@ func (cfg RemoteExecConfig) ValidateE2BProvider() error {
 	if strings.TrimSpace(cfg.E2BTemplate) == "" {
 		return fmt.Errorf("[remote_exec].e2b_template is required when backend=remote")
 	}
-	if err := validateE2BDomain(cfg.E2BDomain); err != nil {
+	if err := ValidateE2BDomain(cfg.E2BDomain); err != nil {
 		return fmt.Errorf("invalid [remote_exec].e2b_domain: %w", err)
 	}
 	if err := validateE2BBaseURL(cfg.E2BBaseURL); err != nil {
@@ -482,7 +482,8 @@ func (cfg RemoteExecConfig) ForProvider(name string) (RemoteExecConfig, error) {
 		cfg.E2BTemplate = anySandbox.Template
 		cfg.E2BOMPTemplate = anySandbox.OMPTemplate
 		cfg.E2BBaseURL = anySandbox.BaseURL
-		// envd is reached at <port>-<sandbox>.<domain>, never E2B's domain.
+		// The envd host suffix when a provider response names none; a
+		// response's own domain wins (an E2B-run sandbox reports e2b.app, #2917).
 		cfg.E2BDomain = anySandbox.Domain
 		cfg.E2BEnvdBaseURL = ""
 		cfg.OMPGuestArch, cfg.OMPLinuxFile = "", ""
@@ -782,7 +783,10 @@ func (cfg RemoteExecConfig) LoadE2BAPIKey() (string, error) {
 	return apiKey, nil
 }
 
-func validateE2BDomain(domain string) error {
+// ValidateE2BDomain accepts an empty value or a bare ASCII DNS name: the
+// envd host suffix, configured or named by a provider response, that is
+// interpolated into https://<port>-<sandbox>.<domain>.
+func ValidateE2BDomain(domain string) error {
 	domain = strings.TrimSpace(domain)
 	if domain == "" {
 		return nil
