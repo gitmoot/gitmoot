@@ -293,13 +293,21 @@ func reviewScopeFor(scopes map[reviewScopeKey]*ReviewScope, reviewer, delegation
 // duplicate review legs are prevented separately by the exact-head/round guard in
 // HandlePullRequestOpened.
 func (e Engine) reviewScopeUnavailableRecorded(ctx context.Context, taskID string, pullRequest int, headSHA string) (bool, error) {
+	return e.taskHeadEventRecorded(ctx, taskID, "review_scope_unavailable", pullRequest, headSHA)
+}
+
+func (e Engine) reviewSkippedStandingObjectionRecorded(ctx context.Context, taskID string, pullRequest int, headSHA string) (bool, error) {
+	return e.taskHeadEventRecorded(ctx, taskID, ReviewSkippedStandingObjectionEventKind, pullRequest, headSHA)
+}
+
+func (e Engine) taskHeadEventRecorded(ctx context.Context, taskID, kind string, pullRequest int, headSHA string) (bool, error) {
 	events, err := e.Store.ListTaskEvents(ctx, taskID)
 	if err != nil {
 		return false, err
 	}
 	identity := fmt.Sprintf("pull_request=%d head_sha=%s:", pullRequest, strings.TrimSpace(headSHA))
 	for i := len(events) - 1; i >= 0; i-- {
-		if events[i].Kind == "review_scope_unavailable" && strings.Contains(events[i].Reason, identity) {
+		if events[i].Kind == kind && strings.Contains(events[i].Reason, identity) {
 			return true, nil
 		}
 	}
@@ -540,7 +548,13 @@ func (e Engine) followUpReviewScopes(ctx context.Context, event PullRequestEvent
 				return nil, ReviewScopeUnavailableError{Reason: fmt.Sprintf("review scope from %s to %s named no merge base to read the pull request's own change from", previousHead, event.HeadSHA)}
 			}
 			if diff.EmptyAfterBaseMerge() {
-				return nil, ReviewScopeUnavailableError{Reason: fmt.Sprintf("review scope from %s to %s: the base was merged in and no own change is proven to have moved, so the pull request is re-read against its merge base", previousHead, event.HeadSHA)}
+				return nil, baseMergeEmptyScopeError{
+					previousHead: previousHead,
+					diff:         diff,
+					unavailable: ReviewScopeUnavailableError{
+						Reason: fmt.Sprintf("review scope from %s to %s: the base was merged in and no own change is proven to have moved, so the pull request is re-read against its merge base", previousHead, event.HeadSHA),
+					},
+				}
 			}
 			diff.ChangedFiles = sortedUniqueStrings(diff.ChangedFiles)
 			diffByHead[previousHead] = diff

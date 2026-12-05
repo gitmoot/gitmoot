@@ -23,6 +23,11 @@ type ReviewScopeDiff struct {
 	// BaseMoved reports that the merge base moved between the two rounds: the
 	// pull request merged its base branch in.
 	BaseMoved bool
+	// BaseChangedFiles lists the paths changed in the base branch between the
+	// prior merge base and the current merge base (mbPrev..mbHead) when BaseMoved
+	// is true. Used by standing-objection checks (#2904) to fail closed when the
+	// base merge itself edited a file cited by an open blocking finding.
+	BaseChangedFiles []string
 	// OwnFiles are the files in the pull request's own diff at the current head.
 	OwnFiles []string
 	// PriorOwnLines maps each file in the pull request's own diff at the PRIOR

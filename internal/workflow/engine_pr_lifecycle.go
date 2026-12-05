@@ -163,6 +163,26 @@ func (e Engine) HandlePullRequestOpened(ctx context.Context, event PullRequestEv
 	}
 	reviewScopes, err := e.followUpReviewScopes(ctx, event, reviewers, reviewJobs)
 	if err != nil {
+		var baseEmpty baseMergeEmptyScopeError
+		if errors.As(err, &baseEmpty) {
+			if standing, ok := e.checkStandingBaseMergeObjectionWithCachedDiff(ctx, reviewJobs, event.Repo, event.PullRequest, "", event.HeadSHA, db.DefaultReviewPurpose, baseEmpty.previousHead, baseEmpty.diff); ok {
+				if err := e.setTaskState(ctx, ref, TaskChangesRequested); err != nil {
+					return err
+				}
+				recorded, recordedErr := e.reviewSkippedStandingObjectionRecorded(ctx, event.TaskID, event.PullRequest, event.HeadSHA)
+				if recordedErr != nil {
+					return recordedErr
+				}
+				if !recorded {
+					reason := fmt.Sprintf("repo=%s pull_request=%d head_sha=%s: base-merge-only head has no own changes since %s; blocking changes_requested review %s still stands (%d open blocking finding(s): %s)",
+						event.Repo, event.PullRequest, event.HeadSHA, standing.PriorHead, standing.Job.ID, len(standing.FormattedList), strings.Join(standing.FormattedList, "; "))
+					if eventErr := e.Store.AddTaskEvent(ctx, db.TaskEvent{TaskID: event.TaskID, Kind: ReviewSkippedStandingObjectionEventKind, Reason: reason}); eventErr != nil {
+						return eventErr
+					}
+				}
+				return e.recordPullRequestBaseline(ctx, event)
+			}
+		}
 		var unavailable ReviewScopeUnavailableError
 		if !errors.As(err, &unavailable) {
 			return err

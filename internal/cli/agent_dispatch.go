@@ -456,6 +456,7 @@ type localAgentDispatchRequest struct {
 	// means a full review against the pull request base, which is what every
 	// router request did before delta review existed.
 	ReviewScope  *workflow.ReviewScope
+	FullReview   bool
 	remoteSource bool
 	jobRunner    subprocess.Runner
 	// checksRoute is the repository's checks routing applyReviewChecksRoute
@@ -513,6 +514,10 @@ type localAgentJobOutput struct {
 	// a head-blind review, or a dispatch with no head or no acting role. A
 	// requester that is not told waits its full TTL believing one is coming.
 	SubscriptionHolds []string `json:"subscription_holds,omitempty"`
+	// StandingObjectionHead names the prior reviewed head whose blocking
+	// changes_requested verdict still stands at a base-merge-only head (#2904).
+	StandingObjectionHead string   `json:"standing_objection_head,omitempty"`
+	StandingFindings      []string `json:"standing_findings,omitempty"`
 }
 
 // routerChosenReviewRuntime resolves the runtime a review dispatch should run
@@ -831,13 +836,70 @@ func dispatchLocalAgentJob(ctx context.Context, store *db.Store, request localAg
 	}
 	switch request.Action {
 	case "review":
+		var err error
+		request, err = resolveLocalReviewDispatchSubject(ctx, store, record, repo, request)
+		if err != nil {
+			return localAgentJobOutput{}, err
+		}
+		if request.ExecutionPath != reviewRequestExecutionPath &&
+			!request.FullReview &&
+			!request.PostMergeReview &&
+			strings.TrimSpace(request.ReviewSupersedes) == "" &&
+			request.ReviewEvidence == nil &&
+			len(request.ReviewRelatedPRs) == 0 {
+			wantPurpose := db.ReviewRequestPurpose(request.ReviewPurpose, request.PostMergeReview, request.ReviewPart)
+			blockingSeverity := loadReviewConfigFile(storeConfigFile(request.Home)).For(repo.FullName()).BlockingSeverity
+			if standing, ok := resolveStandingBaseMergeObjectionForCLI(
+				ctx, store, record, repo, request.PullRequest, request.HeadSHA, wantPurpose, blockingSeverity, request.remoteSource, localDispatchJobRunner(request),
+			); ok {
+				var (
+					skipAllowed bool
+					factID      int64
+					holds       []string
+				)
+				if role := strings.TrimSpace(request.ActingOrgRole); role != "" {
+					// Commit the requester's wait under SubscribeAwaitedFact's
+					// write-locked precondition; only skip if the precondition
+					// holds and commits, otherwise fall through to normal dispatch.
+					attachedFactID, attachedHolds, attached, subErr := subscribeStandingBaseMergeObjection(
+						ctx, store, role, repo.FullName(), request.PullRequest, request.HeadSHA,
+						wantPurpose, defaultReviewRequestTTL, blockingSeverity, standing,
+					)
+					if subErr == nil && attached {
+						skipAllowed = true
+						factID = attachedFactID
+						holds = attachedHolds
+					}
+				} else if priorKey, keyErr := db.ReviewRequestSubjectKey(repo.FullName(), request.PullRequest, standing.PriorHead, wantPurpose); keyErr == nil {
+					if canonicalJobID, cErr := store.CanonicalReviewVerdictJob(ctx, priorKey); cErr == nil && canonicalJobID == standing.Job.ID {
+						skipAllowed = true
+					}
+				}
+				if skipAllowed {
+					return localAgentJobOutput{
+						JobID:                 standing.Job.ID,
+						State:                 standing.Job.State,
+						Repo:                  repo.FullName(),
+						Agent:                 standing.Job.Agent,
+						Action:                "review",
+						SelectedAction:        request.SelectedAction,
+						SelectedActionReason:  request.SelectedActionReason,
+						ExecutionPath:         request.ExecutionPath,
+						Result:                standing.Payload.Result,
+						AwaitedFactID:         factID,
+						SubscriptionHolds:     holds,
+						StandingObjectionHead: standing.PriorHead,
+						StandingFindings:      append([]string(nil), standing.FormattedList...),
+					}, nil
+				}
+			}
+		}
 		if !request.remoteSource {
 			if err := reviewReadOnlyWorktreeCapacity(request.Home); err != nil {
 				return localAgentJobOutput{}, err
 			}
 		}
-		var err error
-		request, err = prepareLocalReviewDispatchRequest(ctx, store, record, repo, request)
+		request, err = prepareLocalReviewTask(ctx, store, repo, request)
 		if err != nil {
 			return localAgentJobOutput{}, err
 		}
@@ -1610,6 +1672,14 @@ func isHexString(value string) bool {
 }
 
 func prepareLocalReviewDispatchRequest(ctx context.Context, store *db.Store, record db.Repo, repo github.Repository, request localAgentDispatchRequest) (localAgentDispatchRequest, error) {
+	resolved, err := resolveLocalReviewDispatchSubject(ctx, store, record, repo, request)
+	if err != nil {
+		return localAgentDispatchRequest{}, err
+	}
+	return prepareLocalReviewTask(ctx, store, repo, resolved)
+}
+
+func resolveLocalReviewDispatchSubject(ctx context.Context, store *db.Store, record db.Repo, repo github.Repository, request localAgentDispatchRequest) (localAgentDispatchRequest, error) {
 	if request.PullRequest <= 0 {
 		return localAgentDispatchRequest{}, errors.New("review requires --pr number")
 	}
@@ -1645,7 +1715,7 @@ func prepareLocalReviewDispatchRequest(ctx context.Context, store *db.Store, rec
 	if err := dispatchHeadSHAError(request.HeadSHA); err != nil {
 		return localAgentDispatchRequest{}, err
 	}
-	return prepareLocalReviewTask(ctx, store, repo, request)
+	return request, nil
 }
 
 func prepareLocalReviewTask(ctx context.Context, store *db.Store, repo github.Repository, request localAgentDispatchRequest) (localAgentDispatchRequest, error) {
@@ -1977,6 +2047,11 @@ func printLocalAgentJobOutput(stdout io.Writer, output localAgentJobOutput) {
 	}
 	for _, hold := range output.SubscriptionHolds {
 		writeLine(stdout, "not awaiting verdict: %s", hold)
+	}
+	if output.StandingObjectionHead != "" {
+		writeLine(stdout, "standing_objection: blocking changes_requested from head %s still stands (base-merge-only head has no own changes; no new review spent)", output.StandingObjectionHead)
+		printStringList(stdout, "standing_findings", output.StandingFindings)
+		writeLine(stdout, "next: fix the open findings first, or pass --full to force a fresh review")
 	}
 	if output.WatchCommand != "" {
 		writeLine(stdout, "next: %s", output.WatchCommand)

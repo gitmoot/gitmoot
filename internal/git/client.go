@@ -1111,7 +1111,7 @@ func (c Client) DiffPatches(ctx context.Context, from string, to string) (map[st
 		return nil, err
 	}
 	from, to = strings.TrimSpace(from), strings.TrimSpace(to)
-	result, err := c.run(ctx, "diff", "--no-renames", "--no-color", "--no-ext-diff", "--no-textconv", "--full-index",
+	result, err := c.run(ctx, "diff", "-U3", "--no-renames", "--no-color", "--no-ext-diff", "--no-textconv", "--full-index",
 		"--submodule=short", "--src-prefix=a/", "--dst-prefix=b/", from, to, "--")
 	if err != nil {
 		return nil, err
