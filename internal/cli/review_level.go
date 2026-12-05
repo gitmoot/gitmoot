@@ -249,13 +249,20 @@ func (w jobWorker) refreshReviewLevelStatus(ctx context.Context, job db.Job, pay
 		if len(history) == 0 {
 			return
 		}
-		var warnings strings.Builder
-		if _, err := decideReviewLevel(ctx, w.ConfigHome, repo, payload.PullRequest, &warnings); err != nil || warnings.Len() > 0 {
-			message := strings.TrimSpace(warnings.String())
-			if err != nil {
-				message = strings.TrimSpace(err.Error() + "\n" + message)
-			}
-			_ = w.Store.AddJobEvent(ctx, db.JobEvent{JobID: job.ID, Kind: "review_level_status_failed", Message: message})
+		// Only a review of the pull request's current head decides its level
+		// again. A review of a superseded head (cancelled, failed, or raced by
+		// a push) costs this one lookup and decides nothing: otherwise every
+		// such settle would re-judge and re-post the current head.
+		pull, err := newReviewLevelGitHubClient().GetPullRequest(ctx, repo, int64(payload.PullRequest))
+		if err != nil {
+			_ = w.Store.AddJobEvent(ctx, db.JobEvent{JobID: job.ID, Kind: "review_level_status_failed", Message: err.Error()})
+			return
+		}
+		if !strings.EqualFold(strings.TrimSpace(pull.HeadSHA), head) {
+			return
+		}
+		if _, err := decideReviewLevel(ctx, w.ConfigHome, repo, payload.PullRequest, io.Discard); err != nil {
+			_ = w.Store.AddJobEvent(ctx, db.JobEvent{JobID: job.ID, Kind: "review_level_status_failed", Message: err.Error()})
 		}
 		return
 	}

@@ -73,6 +73,15 @@ func TestReviewLevelStatusHoldsAnL3HeadUntilATestedApproval2908(t *testing.T) {
 		if added := gh.statuses[posted:]; len(added) != 1 || added[0].SHA != pushed || added[0].State != "success" {
 			t.Fatalf("a tested approval at a pushed head: posted %+v, want one success at %s", added, pushed)
 		}
+		// A review that settles after the author pushed again (its head is no
+		// longer current and has no level entry) decides and posts nothing.
+		const stale = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		gh.heads = map[int64]string{7: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}
+		posted = len(gh.statuses)
+		settle(store, "review-stale", stale, []string{"go test ./internal/cli/"})
+		if len(gh.statuses) != posted {
+			t.Fatalf("a review of a superseded head posted %+v", gh.statuses[posted:])
+		}
 		// A pull request `review level` never classified keeps no status.
 		posted = len(gh.statuses)
 		other := workflow.JobPayload{Repo: "gitmoot/gitmoot", PullRequest: 8, HeadSHA: pushed,
