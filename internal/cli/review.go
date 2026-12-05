@@ -1773,11 +1773,13 @@ type reviewStatusEntry struct {
 	// folds a sub-threshold changes_requested into an approval with notes
 	// (#2809); empty when it equals Verdict. Severity is the severity that
 	// decided it: the round cap's remaining blocking severity when the cap
-	// stamped the verdict (RoundCapped), else the verdict's own.
+	// stamped the verdict (RoundCapped), else the verdict's own. StopRound
+	// says the stamp came from the stop round rather than the round cap.
 	EffectiveVerdict string `json:"effective_verdict,omitempty"`
 	Severity         string `json:"severity,omitempty"`
 	BlockingSeverity string `json:"blocking_severity,omitempty"`
 	RoundCapped      bool   `json:"round_capped,omitempty"`
+	StopRound        bool   `json:"stop_round,omitempty"`
 	Evidence         string `json:"evidence,omitempty"`
 	Findings         int    `json:"findings"`
 	Hold             string `json:"hold,omitempty"`
@@ -1821,7 +1823,7 @@ func runReviewStatus(args []string, stdout, stderr io.Writer) int {
 			return err
 		}
 		output = reviewStatusOutput{Repo: repo.FullName(), PullRequest: *pr, Gate: reviewGateState(*home, repo.FullName()), Requests: make([]reviewStatusEntry, 0, len(jobs))}
-		threshold, thresholdKnown := reviewStatusBlockingSeverity(*home, repo.FullName())
+		policy, policyKnown := reviewStatusPolicy(*home)
 		for _, job := range jobs {
 			entry := reviewStatusEntry{JobID: job.ID, State: job.State, Reviewer: job.Agent, Model: job.Model, UpdatedAt: job.UpdatedAt}
 			if payload, err := workflow.DecodeJobPayload(job); err == nil {
@@ -1838,12 +1840,18 @@ func runReviewStatus(args []string, stdout, stderr io.Writer) int {
 				if entry.Verdict != "" {
 					entry.Evidence = payload.Result.Evidence
 					entry.Findings = len(payload.Result.Findings)
-					if effective := workflow.EffectiveReviewDecision(payload.Result, threshold); thresholdKnown && effective != entry.Verdict {
+					// The policy is resolved for the job's own repository, the
+					// identity the gate and the result writer resolve it for,
+					// not the spelling status was asked with: repository
+					// overrides are case-sensitive and job rows are not.
+					threshold := policy.For(firstNonEmpty(payload.Repo, job.Repo)).BlockingSeverity
+					if effective := workflow.EffectiveReviewDecision(payload.Result, threshold); policyKnown && effective != entry.Verdict {
 						entry.EffectiveVerdict = effective
 						entry.BlockingSeverity = threshold
 						entry.Severity = strings.ToUpper(strings.TrimSpace(payload.Result.Severity))
 						if stamp := payload.Result.RoundCap; stamp != nil {
 							entry.RoundCapped = true
+							entry.StopRound = stamp.Stop > 0
 							entry.Severity = strings.ToUpper(strings.TrimSpace(stamp.Severity))
 						}
 					}
@@ -1878,11 +1886,15 @@ func runReviewStatus(args []string, stdout, stderr io.Writer) int {
 		}
 		if entry.Verdict != "" {
 			line += fmt.Sprintf(" verdict=%s", entry.Verdict)
+			stage := "round cap"
+			if entry.StopRound {
+				stage = "stop round"
+			}
 			switch {
 			case entry.EffectiveVerdict == "approved" && entry.RoundCapped && entry.Severity == "":
-				line += " (effective: approved with notes, the review round cap deferred every blocking finding)"
+				line += fmt.Sprintf(" (effective: approved with notes, the review %s deferred every blocking finding)", stage)
 			case entry.EffectiveVerdict == "approved" && entry.RoundCapped:
-				line += fmt.Sprintf(" (effective: approved with notes, the review round cap left %s below blocking %s)", entry.Severity, entry.BlockingSeverity)
+				line += fmt.Sprintf(" (effective: approved with notes, the review %s left %s below blocking %s)", stage, entry.Severity, entry.BlockingSeverity)
 			case entry.EffectiveVerdict == "approved":
 				line += fmt.Sprintf(" (effective: approved with notes, %s below blocking %s)", firstNonEmpty(entry.Severity, "no severity"), entry.BlockingSeverity)
 			case entry.EffectiveVerdict != "":
@@ -1898,17 +1910,17 @@ func runReviewStatus(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-// reviewStatusBlockingSeverity is the repository's blocking severity from the
-// config file of the store review status reads (storeConfigFile), under the
-// policy error rule the engine applies (loadReviewConfigFile), so status folds
-// a verdict as the gate does (#2809). ok is false when that home cannot be
-// resolved; status then shows the raw verdict only.
-func reviewStatusBlockingSeverity(home, repo string) (severity string, ok bool) {
+// reviewStatusPolicy is the [review] policy from the config file of the store
+// review status reads (storeConfigFile), under the policy error rule the
+// engine applies (loadReviewConfigFile), so status folds a verdict as the gate
+// does (#2809). ok is false when that home cannot be resolved; status then
+// shows the raw verdict only.
+func reviewStatusPolicy(home string) (policy config.ReviewConfig, ok bool) {
 	configFile := storeConfigFile(home)
 	if configFile == "" {
-		return "", false
+		return config.ReviewConfig{}, false
 	}
-	return loadReviewConfigFile(configFile).For(repo).BlockingSeverity, true
+	return loadReviewConfigFile(configFile), true
 }
 
 func shortReviewHead(head string) string {
