@@ -91,20 +91,6 @@ executable real file and `VERSION` (a real file, not a symlink) names a Go relea
 general and a read-only review seat cannot act on either, which is why they sit
 outside the list above:
 
-- **A local race run is a scoped PROBE, never the lane.** The lane is the
-  partitioned recipe below, and reproducing it takes `-tags e2e` (see the race
-  block): without the tag the compile silently drops 33 tagged `internal/cli`
-  files, 2 in `workflow` and 1 in `daemon`, and the shard plan derived from
-  `-test.list` shrinks to match with nothing failing. Measured on this host,
-  `internal/cli` LISTS **2236** tests with the tag and **2108** without it, so an
-  untagged binary carries 128 fewer tests to run. That is a count from
-  `-test.list` on both binaries; neither was executed to completion here, so the
-  claim is about what the shard plan can select, not about a passing run. `internal/db` lists 402 either way,
-  which is the trap: probing that package proves a race binary can be built and
-  run and says nothing about the lane. A probe that omits the tag cannot answer
-  "does the lane pass". Report what you ran. A race result is also
-  timing-sensitive, so a clean local run is weaker evidence than a clean CI run
-  rather than equal to it.
 - **Do not run two race workloads on this host at once.** This is a precaution,
   not a measurement: detection depends on the interleavings a run actually
   executes, and two competing full-repo race workloads change the scheduling
@@ -162,44 +148,6 @@ go test -timeout 25m ./...
 Writable test databases should copy the cached,
 migration-keyed schema through `internal/db/dbtest`; tests that exercise
 migration behavior must keep using the real `db.Open` path.
-
-Managed-worktree runtime seats append `-buildvcs=false` to inherited `GOFLAGS`
-so stray ancestor `.git` directories cannot confuse Go's VCS root detection.
-
-The explicit temporary `GOCACHE` is also part of the host setup. Managed
-worktrees can inherit a read-only `/root/.cache/go-build`; redirecting the cache
-keeps build, vet, and test from failing during package setup before compilation.
-This is documented instead of changing `/root/.cache` permissions because that
-directory is host-global external state, while the gate must remain runnable in
-each agent's environment.
-
-The race block deliberately does not delete `race_dir`: recursive deletion is
-policy-rejected for managed coordinators, and cleanup is not required for gate
-correctness. The printed per-run directory and
-`/tmp/gitmoot-go-build-cache` therefore persist for later owner-managed cleanup.
-
-`-buildvcs=false` is required, not optional, inside a gitmoot worktree (#1209):
-Go's VCS auto-stamp only recognizes a `.git` **directory** as a repo root
-(`cmd/go/internal/vcs.vcsGit.RootNames`), but a linked worktree's `.git` is a
-**file** (a `gitdir:` pointer), so the root-detection walk-up skips the
-worktree's real root and keeps going up. What happens next depends on what the
-walk finds, and it is stated once in the deploy recipe below rather than twice
-here: see "Deploy recipe (this host)", step 1. The short version is that the
-quiet outcome is the dangerous one, not the `exit status 128` failure. This is a
-Go toolchain behavior with linked worktrees, not something gitmoot's code or
-config can fix.
-
-Disabling it here costs nothing real: release binaries get their version
-info from the explicit `-ldflags -X ...Commit=$(git rev-parse HEAD)` recipe
-in the deploy section below, never from Go's auto-stamp.
-
-`-timeout 25m` on the plain `go test ./...` closes the same kind of gap
-(#1210): Go's default test timeout is 600s **per package**, not per `./...`
-invocation, and `internal/cli`'s suite alone can run past that on a clean
-local clone. CI's own build+generate+vet+test job isn't at risk (it
-completes in well under 10 minutes on its runners), so this was a
-local-only gap — but a command documented as "run this before committing"
-has to actually be able to finish.
 
 **What that failure LOOKS like, because two seats misread it within one hour:**
 omit the flag and the run dies with `panic: test timed out after 10m0s`, then a
@@ -273,31 +221,6 @@ Prefer driving engine-feature E2Es with **no LLM** via the `shell` runtime on an
 isolated `/tmp` home, and test home-scoped daemon seams at the true runtime
 boundary — component tests miss the home double-resolution bug class (#446/#459).
 
-## Repository layout
-
-- `cmd/gitmoot/` — CLI entrypoint.
-- `internal/cli/` — the command surface (reviewer, review, run, pr, campaign, org,
-  dashboard) **and the `daemon` command wiring / worker loop**.
-- `internal/daemon/` — the PR-watcher daemon package (poll/resume/revert logic).
-- Pipelines were retired in #2542; they live in
-  [stagehand](https://github.com/gitmoot/stagehand). There is no
-  `internal/pipeline/` package and no `gitmoot pipeline` command.
-- `internal/workflow/` — the run engine, mailbox, and the `gitmoot_result`
-  contract.
-- `internal/runtime/` — the omp/shell adapters.
-- `internal/config/` — config loaders (`init.go` holds the `DefaultConfig`
-  template + per-section loaders).
-- `internal/db/` — the SQLite store + the migrations slice.
-- `internal/keychain/` — resolves, validates and reads the operator keychain
-  file (`keychain.env`) for `gitmoot key`, the review-level classifier key and
-  the model-gateway credential.
-- Other notable `internal/` packages: `report` (bug reports),
-  `presence`, `doctor`, `cockpit` (the herdr wake client + org provider),
-  `plugin*`.
-- `skills/gitmoot/` — the packaged Agent Skill: `SKILL.md` + `references/`
-  (`CLI.md`, `WORKFLOWS.md`, `RESULT_CONTRACT.md`, `SAFETY.md`, …).
-- `scripts/` — repo scripts.
-
 ## Documentation — the skill ships with code
 
 There is no docs site and no `docs/` tree. The packaged skill
@@ -306,55 +229,13 @@ stays a short pointer to it. Every user-facing change updates the skill in the
 **same PR**, and you never document behavior you haven't verified against the
 code — grep `main`, not a stale feature checkout.
 
-## Runtime map / this host's live deployment
-
-The facts below describe **this box's** running deployment (operator reality), not
-portable code behavior.
-
-- The live daemon runs as `systemd --user gitmoot-daemon`. Its token is supplied
-  via a `chmod 600` EnvironmentFile at `/root/.config/gitmoot/daemon.env` (which
-  also carries `PATH`); `loginctl enable-linger` keeps it alive. Manage it with
-  `systemctl --user`, **not** `gitmoot daemon restart` (which spawns a 2nd
-  daemon). Footgun: `daemon run` does not update `daemon.json`, so
-  `gitmoot daemon status` / the dashboard can falsely read "stopped".
-- Deployed binary: `/root/.local/bin/gitmoot`.
-- `--home /x` resolves to `/x/.gitmoot`. The live daemon home is `/root/.gitmoot`.
-  **Never touch `/root/.gitmoot` in tests** — use throwaway `/tmp` homes only.
-- The daemon rebuilds its per-repo workflow engine each tick and warm-reloads
-  runtime config on `SIGHUP` (#577), so many config edits (e.g. worker count,
-  poll interval, `[admission]`) take effect without a full restart. Warm reload
-  never re-execs (it preserves inherited runtime auth — the #559 lesson).
-  **Send the SIGHUP to the main process only**: `systemctl --user reload
-  gitmoot-daemon` (the unit carries `ExecReload=/bin/kill -HUP $MAINPID`), or
-  `systemctl --user kill -s HUP --kill-whom=main gitmoot-daemon`. Never plain
-  `systemctl --user kill -s HUP gitmoot-daemon`: its default `--kill-whom=all`
-  signals every process in the cgroup, and on 2026-12-02 that killed 25
-  running review runtimes with exit 129. `KillMode=mixed` does not protect them;
-  it governs stop, not `kill`.
-- Public read-only dashboard: <https://gitmoot.themartian.app> (a separate
-  `gitmoot-dashboard-web` systemd service behind traefik). Docs site: gitmoot.io.
-  That service runs its **own copy of the binary** at
-  `/root/.local/bin/gitmoot-dashboard-web` (`ExecStart=… dashboard --web --addr
-  172.17.0.1:8790`), so replacing `/root/.local/bin/gitmoot` alone leaves the
-  public dashboard on the old build — see the deploy recipe.
-
 ## Hard rules (footguns)
 
 - **Never touch `/root/.gitmoot`** in tests/E2E — isolated `/tmp` homes only.
 - **Never re-resolve an already-resolved home** (`<home>/.gitmoot/.gitmoot` →
   silent nil; the #446/#459 bug class). Use the dual-mode resolver.
-- Manage the live daemon via `systemctl --user`, never `gitmoot daemon restart`.
 - In E2E set `HERDR_SOCKET_PATH=/tmp/throwaway` and unset `HERDR_ENV`
   or panes leak to the prod Telegram group.
-- `--home` is a flag of the subcommand, never of `gitmoot` itself
-  (`gitmoot --home DIR ...` is "unknown command"). Most subcommands read their
-  positional arguments first and their flags after them, so put `--home` and
-  other flags at the end: `run show <id> --home /tmp/h`,
-  `message send ROLE "TEXT" --home /tmp/h`, `pr show REF --home /tmp/h`.
-  Measured on `53e6f274`: `run show --home /tmp/h <id>` fails with "requires
-  exactly one id", and `campaign show --home /tmp/h x` reads `--home` as the
-  label. A few subcommands (`workspace show`, `note show`) accept either
-  order. `--home DIR` means `DIR/.gitmoot`.
 - Killing a foreground `ask` strands a runtime-session resource lock;
   clear the lock to recover.
 - Reviewer permission policies gate the shell: `--policy workspace-write` (omp
@@ -364,173 +245,17 @@ portable code behavior.
 - The single static binary is sacred: no cgo, no runtime deps (modernc pure-Go
   SQLite).
 
-## Runs & the result contract
+## This host
 
-gitmoot runs reviewers through registered runtimes — **omp** for every run
-(`gitmoot reviewer start --runtime omp`), plus subscribe-only `shell` for no-LLM tests.
-Reviews and asks run as throwaway sessions that return one `gitmoot_result`
-JSON object; gitmoot records it and the run ends. There is no fan-out, no
-coordinator continuation, and no `orchestrate` / `agent run`: a result carrying
-`delegations` or `human_questions` is refused. Contracts:
-
-- `skills/gitmoot/references/RESULT_CONTRACT.md` — the `gitmoot_result` fields.
-- `skills/gitmoot/references/SAFETY.md` — checkout/runtime locks.
-- `skills/gitmoot/SKILL.md` — the entry point for the Gitmoot agent skill.
-
-## Deploy recipe (this host)
-
-1. On `main` after merge, build with the pinned toolchain (above), from a clean
-   detached worktree at the exact tip rather than the shared `/root/gitmoot`
-   checkout, which usually carries uncommitted work. Stamp the version the way
-   `release.yml` does, or `gitmoot version` reports `commit: unknown`.
-   `-buildvcs=false` is required for the same reason as the test gate above: in
-   a linked worktree `.git` is a **file**, which the pinned toolchain does not
-   treat as a repository root, so it walks up to the parent directories. What
-   that walk finds decides the outcome. Measured with a throwaway module on
-   go1.26.4:
-
-   - **no repository anywhere above it**: the build succeeds and simply omits
-     the stamp. This case is tolerated, not an error;
-   - **a `.git` DIRECTORY above it that git rejects as a repository**: the build
-     **fails** with `error obtaining VCS status: exit status 128`. A `.git`
-     **file** never produces this: it is skipped, and the walk continues past
-     it. This is not hypothetical here: `/tmp/.git` exists on this host as a
-     directory (`ls -A` returns nothing, and `git -C /tmp status` fails), so a
-     deploy worktree anywhere under `/tmp` hits it, and it will not be the only
-     such directory on any given host;
-   - **a working unrelated repository above it**: the build **succeeds** and
-     stamps that repository's metadata. A binary built from commit `1f76f143`
-     embedded the ancestor's `vcs.revision 60f8282c` and `vcs.modified true`.
-
-   The third case is the one to design against, because it is silent. The
-   `-ldflags` below override `Commit`, so `gitmoot version` still prints the
-   right value and the wrong stamp stays hidden in the embedded build info.
-   Drop the ldflags and `buildinfo.Current` falls back to that VCS revision
-   (`internal/buildinfo/buildinfo.go`), so an unstamped binary reports an
-   ancestor's commit as its own and the daemon build-skew check compares a
-   false identity rather than an unknown one.
-
-   Treat the `.git`-file behavior as version-specific rather than permanent:
-   Go's handling of it is being changed upstream, and `-buildvcs=false` is what
-   makes all three outcomes moot.
-
-   ```sh
-   git worktree add --detach /root/gitmoot-deploy "$(git rev-parse HEAD)"
-   cd /root/gitmoot-deploy
-   PKG=github.com/gitmoot/gitmoot/internal/buildinfo
-   CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags \
-     "-s -w -X $PKG.Version=dev-$(git rev-parse --short HEAD) \
-      -X $PKG.Commit=$(git rev-parse HEAD) -X $PKG.Date=$(date -Iseconds)" \
-     -o /root/.local/bin/gitmoot.new ./cmd/gitmoot
-   ```
-
-   Remove the deploy worktree when the deploy is done:
-   `git worktree remove /root/gitmoot-deploy`.
-
-2. `mv`-rename the new binary into `/root/.local/bin/gitmoot` (same filesystem;
-   the rename avoids `ETXTBSY`).
-3. **Two services run two binaries.** The public dashboard has its own copy, so
-   a deploy that touches only `gitmoot` silently leaves the dashboard stale:
-
-   ```sh
-   cp /root/.local/bin/gitmoot /root/.local/bin/gitmoot-dashboard-web.new
-   mv /root/.local/bin/gitmoot-dashboard-web.new /root/.local/bin/gitmoot-dashboard-web
-   ```
-
-4. Restart when no **engine-dispatched** run is running; queued runs may
-   remain (owner standing decision 2026-11-01, record
-   `/root/fleet-tools/state/gitmoot-deploy/owner-restart-with-queued-standing-20261101.json`).
-   Session-recorded runs (`session-ask-*`/`session-implement-*`, #657) run
-   entirely outside the daemon process — no subprocess, no lease — and may
-   legitimately stay `running` for hours, so they don't belong in this check.
-   #1125's reaper keeps genuinely abandoned session runs from piling up
-   forever, but on an hours-to-a-day timescale; that is a background-hygiene
-   guarantee, not a substitute for checking right now.
-
-   With a non-empty queue the daemon claims new work every second, so an
-   empty running list is not stable on its own: a run claimed between the
-   check and the restart is killed by the restart and is not requeued. Drain
-   first, which stops claiming and leaves queued runs queued:
-
-   ```sh
-   # Restart ONLY if drain exits 0 (nothing engine-dispatched running). Exit 1
-   # means work is still in flight or drain itself failed: do not restart; rerun
-   # drain later (the marker stays on, nothing new is claimed meanwhile).
-   # Every step is a simple command (no pipelines): /bin/sh here has no
-   # pipefail, so a failing `gitmoot run list` inside a pipe would not stop it.
-   gitmoot daemon drain --timeout 60m &&
-     gitmoot run list --killed --json > killed-before-restart.json &&
-     gitmoot run list --state queued --json > queued-before-restart.json &&
-     jq -es 'length == 1 and (.[0] | type) == "array"' killed-before-restart.json > /dev/null &&
-     jq -es 'length == 1 and (.[0] | type) == "array"' queued-before-restart.json > /dev/null &&
-     systemctl --user restart gitmoot-daemon gitmoot-dashboard-web &&
-     gitmoot daemon drain --clear   # the drain marker survives the restart; nothing is claimed until cleared
-   ```
-
-   Afterwards confirm every non-`session-` id in `queued-before-restart.json`
-   still exists (`gitmoot run show <id>`, any state), and that
-   `gitmoot run list --killed --json` lists no id that was not already in
-   `killed-before-restart.json`; a new id there is a delivery the restart killed.
-5. Config-only changes (e.g. `[admission]`) usually need no restart
-   (re-read per tick / warm-reloaded on SIGHUP via `systemctl --user reload
-   gitmoot-daemon`; see the main-process-only rule above).
-6. **Public releases need explicit OWNER sign-off** —
-   `gh release create vX.Y.Z --latest` triggers `release.yml`. "Deploy locally"
-   is not "cut a release".
-
-## Live-probe
-
-Prove a deploy: `gitmoot version` (commit/build), `gitmoot daemon status`,
-`gitmoot doctor`. For engine features, a `shell`-runtime E2E on an isolated
-`/tmp` home is the no-LLM smoke test.
-
-`gitmoot version` only proves the binary **you** invoked, not what the services
-run. Probe the deployed behavior instead: `/root/.local/bin/gitmoot-dashboard-web
-version` for the dashboard service, and hit its API for a field the new build
-changed (e.g. `curl -s http://172.17.0.1:8790/api/campaigns`).
+The live deployment (daemon and dashboard services, binary paths, the deploy
+recipe with drain and restart, and live probes) is operator state, not code
+behavior: it lives in `/root/fleet-tools/state/gitmoot-deploy/RUNBOOK.md`.
+Read it before deploying or touching a service. Two probes to remember:
+`gitmoot version` proves only the binary you ran, so also run
+`/root/.local/bin/gitmoot-dashboard-web version`; and for engine features,
+a `shell`-runtime E2E on an isolated `/tmp` home is the no-LLM smoke test.
 
 ## Work strategy (lead-engineer)
-
-Issue-first → isolated worktrees off `main` → implement → adversarial-review →
-fix → verify on the integrated tree → reviewed PR → deploy affected-only →
-live-probe before close. **Merge authority is whatever the org config records
-for your role**: `merge_rule = "self"` lets the coordinator merge its own
-lane's PRs only under the standing delegation and safeguards below;
-`merge_rule = "owner"` leaves the merge with the owner. THREE DATED EVENTS, kept
-distinct because collapsing them into one date is what made this section
-contradict itself: the role field was set to `"self"` on **2026-08-31**
-(`config.toml` records jarvis setting it on the owner's direct instruction);
-owner row **107983** granted the standing merge delegation on **2026-09-02**,
-with the six safeguards below; and owner row **115499**, relayed to this lane as
-directive **115517**, removed the approval GATE on **2026-09-04** - the
-merge-authorized role merges without asking jarvis or the owner once ALL SIX
-safeguards below hold. The full condition is not summarised here on purpose: an
-earlier draft compressed it to "clean head plus one independent verdict", which
-silently dropped the non-empty `tests_run` evidence bar and the immediate
-pre-merge re-read - the two that caught a verdict which executed nothing and
-every head that moved under a review. One review is sufficient; another model
-family is preferred when available but never a gate. `/gitmoot merge` enforces
-the acting role's `merge_rule` from the PR implementer's recorded acting role
-(`run record --acting-role`): `"owner"` refuses
-a non-root acting role, while `"none"` refuses every acting role; each refusal
-names the remedy. Other merge paths
-remain advisory: **an armed engine merge gate may merge on its own
-approval-plus-green conditions, with no `merge_rule` holder acting at all**, so
-a holder MUST NOT rely on parking a local commit to protect a merge window.
-#1731 merged itself at 2026-09-02T11:23:26Z as
-squash `250b3fad` ("Gitmoot merge review-pr-1731-3f3a1026", committer GitHub);
-`merge_gates` row 963 flipped to `state=merged` four seconds later and six
-seconds *before* the approving verdict comment posted, and four fixes held back
-to protect the holder's window were excluded by that merge. Land work or record
-it durably; a window you do not control is not a queue. The
-gitmoot config is the authority of record and this file only describes it, so
-settle any future disagreement with a config read — `gitmoot org chart` prints
-`merge=<rule>` per role, `gitmoot org brief --role <role>` prints
-`merge_rule: <rule>`, `gitmoot org status --json` carries the field, and
-`[org.roles]` in `config.toml` is the source. Plain `gitmoot org status` has no
-merge column, so it cannot answer this. **Public releases are unchanged and
-still need explicit OWNER sign-off** — the three events above moved MERGE
-authority; release authority never moved.
 
 For the `gitmoot` role, owner standing-delegation row **107983** makes every
 self-merge conditional on all six checks below:
@@ -565,20 +290,6 @@ independently: did the head move, and did the base move?**
 `mergeable: MERGEABLE` / `mergeStateStatus: CLEAN` is a claim about *git* — that
 the branch applies with no textual conflict. It says nothing about whether
 anyone reviewed the tree that will land.
-
-CI is a **stronger** instrument than a file-level argument, but it has a
-staleness hazard. `.github/workflows/ci.yml` runs on `pull_request` with no
-`ref:` override, so each `actions/checkout` resolves `github.ref` =
-`refs/pull/N/merge` and GitHub **does** build the branch merged into the base —
-measured on this file's own PR, whose run log reads
-`git checkout --force refs/remotes/pull/1783/merge` /
-`HEAD is now at 7057f594 Merge 4b245ac5… into c3785d6d…`. But GitHub recomputes
-that merge ref when the base moves and **does not re-run CI**, and the
-check-runs are reported against the *branch head*. So a green check is a claim
-about `merge(head, base AS OF THAT RUN)` displayed against the head — which is
-exactly what makes a stale green look current. (Whether a manual "Re-run all
-jobs" re-resolves the merge ref against the new base or replays the original
-merge SHA is **unmeasured** — do not rely on either.)
 
 The two axes — the head axis has two shapes — and both axes can be true at once:
 
@@ -619,14 +330,6 @@ The two axes — the head axis has two shapes — and both axes can be true at o
   that does not compile. Same shape when a PR deletes a symbol the base has just
   begun to reference — live risk during a reduction epic.
 
-Measured on the first push of this very PR: it was stacked on a PR whose own
-base predated a large deletion; that parent was **squash**-merged, which makes
-the reviewed branch commits non-ancestors of the base, so the stack silently
-kept the parent's stale base. The branch reported MERGEABLE, no conflict, green
-CI — while its diff against the moved base re-added ~10,200 deleted lines, a
-mass revert of a merge from half an hour earlier. Stacking on a PR that will be
-squash-merged always requires a rebuild on the base once the parent lands.
-
 Where a tree comparison is the right tool, use **trees, not diff output**, with a
 positive control on every instrument. #1731 was waived on "only `AGENTS.md`
 changed" by the role that benefited from the waiver; reversing that bought a
@@ -639,21 +342,9 @@ have not registered yet reports zero check-runs and still reads CLEAN. An empty
 check list right after a push means "not started", never "not required". Read
 the count, not the label.
 
-Under ultracode, orchestrate via the Workflow tool with opus sub-agents
-(protect the scarcer fable quota).
-
 ## Workload mode
 
 **Current mode: THROUGHPUT.**
-
-A mode decision is an append-only
-`[operating-mode repo=<owner/repo> mode=<THROUGHPUT|STEADY|DRAIN>]` workflow
-note from the owner (or a coordinator acting on a recorded owner instruction).
-A PR that changes the marker above is a second materialization path, but it
-cannot invent a later decision merely by merging later. STEADY was decided by
-owner instruction in note 107313 on 2026-09-02: that is the decision's dated
-provenance, not a claim about today. Derive the ACTIVE mode as described below,
-because an id repeated in prose freezes while the ledger moves.
 
 Before a mode-marker PR is marked ready, post
 `[workload-mode-reconciliation repo=<owner/repo> pr=<number> head=<40-character-reviewed-head> mode=<mode> decision_note=<id|none>]`.
@@ -670,24 +361,6 @@ matching reconciliation row. An `AGENTS.md` entry whose patch is missing or
 ambiguous fails closed. The gate re-reads the PR and both note streams on every
 evaluation, so an older reconciled PR that merges after a newer owner decision
 cannot override the newer decision.
-
-Four properties of that enforcement are worth knowing before you write a row.
-Enforcement is keyed on the repository OWNER, so every `gitmoot/*` repo is held
-until a row exists, human-requested merges included. Repository names are
-compared case-insensitively on every stream, so a note recorded as
-`Gitmoot/gitmoot` still counts. A newest operating-mode note that cannot be
-read — a malformed field list, or a `mode` that is not a workload mode —
-SUPERSEDES like any other decision instead of reading as no decision: a row
-filed before it no longer reconciles, and the hold names the note and says to
-file a new exact-head row. It is a recency boundary, not a veto, so a fresh row
-that agrees with the PR's own marker still merges, and correcting the note is
-optional rather than the only exit. The gate only refuses outright when nothing
-readable remains, meaning the note is unreadable AND the PR's marker patch is
-missing or ambiguous, and the hold then names both steps of the exit: append a
-fresh readable operating-mode note AND file an exact-head row citing it. A
-reconciliation hold is retryable: the gate returns a pending decision whose
-reason names the cause, and the daemon re-evaluates it on a later poll, so the
-row landing merges.
 
 Resolve the active decision from both durable sources: read the marker from
 `origin/main:AGENTS.md`, never a seat worktree, and read the newest typed
@@ -724,49 +397,6 @@ at all. A ledger whose notes debate markers cannot be counted by matching marker
 text, and a heading or phrase copied from the artifact you are trying to
 discredit makes the search self-confirming: list the headings and read the
 section instead.
-
-Record every activation with:
-`[workload-mode-transition]`,
-`mode: <THROUGHPUT|STEADY|DRAIN>`,
-`decision_ref: workflow-note:<id>`,
-`change_ref: none|pr:<owner/repo>#<number>@<40-character-reviewed-head>`,
-`activation_ref: none|workflow-note:<id>|commit:<40-character-merge-sha>`,
-`decided_at: <RFC3339>`,
-`effective_at: none|<RFC3339>`,
-`observed_at: <RFC3339>`, zero or more
-`implementer: <seat> issue=<number> pr=<number|none> accepted_at=<RFC3339>`
-lines, zero or more `review: <job-id> pr=<number> created_at=<RFC3339>` lines,
-then `[/workload-mode-transition]`.
-
-RESOLVED IN ONE DIRECTION, because this document said both and a reader could
-pick either (#1783 round-8 review, F-3): ONLY A MERGED COMMIT ACTIVATES A MODE.
-`commit:<40-character-merge-sha>` is therefore the ONLY ACTIVATING form. The
-other two record a mode that is not active yet: `workflow-note:<id>` for a
-decision not yet materialised by a merged marker PR, and `none` for a record
-posted before any marker PR exists - never for claiming a mode is active. That
-matches point 1 of "DERIVE, never trust a marker id" above: the active mode is
-the marker line in `origin/main:AGENTS.md`, changed by a merged PR, and a
-decision note is not itself the marker. `decision_ref` carries the note,
-`change_ref` the PR and its reviewed head, `decided_at` the note's timestamp,
-and `effective_at` the merge commit's `mergedAt` - or `none` on both while no
-marker PR has merged, which the grammar line above now admits.
-
-A note-sourced DRAIN therefore does not become active on its note alone: it is
-decided at the note, freezes admissions from `decided_at` as below, and
-activates when its marker PR merges. If no marker PR has merged yet, post the
-record with `activation_ref: none` and `effective_at: none`, and re-post with
-both filled once it does.
-
-`activation_ref` and `change_ref` SHAs are 40 characters, matching
-`head=<40-character-reviewed-head>` in the reconciliation grammar above; an
-abbreviation grows ambiguous as the repository grows (F-6).
-
-RECORDS POSTED UNDER THE PRIOR GRAMMAR ARE GRANDFATHERED, stated rather than
-left undefined: a `[workload-mode-transition]` record carrying
-`effective_commit: <40-character SHA>` instead of `activation_ref`/`effective_at`
-remains valid and needs no re-post - the #1840 DRAIN-to-THROUGHPUT record at
-639fd973d83aa513575201e132587ab1313e6ca5 is one, and `effective_commit` maps to
-`activation_ref: commit:<same SHA>`. New records use the grammar above.
 
 A DRAIN decision freezes new admissions at `decided_at`; the previously active
 mode remains active while DRAIN prerequisites are installed. The transition
