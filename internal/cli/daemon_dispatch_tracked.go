@@ -702,8 +702,11 @@ const isolatedWaiterKeyPrefix = "isolated:"
 // would skip. Discovery allocates nothing, and runs outside the tracker mutex.
 // fullMark is the release mark (hostFullMark) the caller took before the
 // budget read that found no host slot, or nil for a caller that judged
-// nothing: discovery then judges the host itself (#2892).
-func noteHostSlotWaiter(ctx context.Context, store *db.Store, tracker *inflightJobTracker, hostCap int, repo string, repoLimit int, laneOn bool, canIsolate func(job db.Job, checkoutHeld, runtimeHeld func(key string) bool) bool, pending []db.Job, fullMark *uint64) {
+// nothing: discovery then judges the host itself (#2892). started holds the
+// jobs the caller's pass started: one that has already finished is no
+// longer in flight but still in pending, and its own release would
+// otherwise let it keep the slot it just freed.
+func noteHostSlotWaiter(ctx context.Context, store *db.Store, tracker *inflightJobTracker, hostCap int, repo string, repoLimit int, laneOn bool, canIsolate func(job db.Job, checkoutHeld, runtimeHeld func(key string) bool) bool, pending []db.Job, fullMark *uint64, started map[string]bool) {
 	if tracker == nil || hostCap <= 0 {
 		return
 	}
@@ -723,7 +726,7 @@ func noteHostSlotWaiter(ctx context.Context, store *db.Store, tracker *inflightJ
 	for i := range pending {
 		job := &pending[i]
 		remote := queuedJobUsesRemoteLane(*job)
-		if tracker.inflightJob(job.ID) || (laneOn && remote) {
+		if started[job.ID] || tracker.inflightJob(job.ID) || (laneOn && remote) {
 			continue
 		}
 		claim := queuedJobResourceClaimFor(ctx, store, *job)
@@ -1567,14 +1570,22 @@ func dispatchQueuedJobsTracked(ctx context.Context, worker jobWorker, limit int,
 	// One budget read per pass: the selection below uses exactly these values,
 	// and beginWithinLane re-checks the host/remote caps under the tracker lock.
 	fullMark := tracker.hostFullMark()
-	localBudget, remoteBudget, laneOn := laneBudgets(limit-tracker.inflightLocal(repoFilter), hostCap, tracker)
+	room := limit - tracker.inflightLocal(repoFilter)
+	localBudget, remoteBudget, laneOn := laneBudgets(room, hostCap, tracker)
 	if localBudget+remoteBudget <= 0 || len(eligible) == 0 {
-		noteHostSlotWaiter(ctx, worker.Store, tracker, hostCap, repoFilter, limit, laneOn, nil, eligible, &fullMark)
+		// #2892: only a read that left this repo room and the host none
+		// judged the host full; any other zero budget lets discovery judge.
+		var judged *uint64
+		if room > 0 && localBudget == 0 {
+			judged = &fullMark
+		}
+		noteHostSlotWaiter(ctx, worker.Store, tracker, hostCap, repoFilter, limit, laneOn, nil, eligible, judged, nil)
 		return tracker.takeErr(repoFilter)
 	}
 	seedCheckouts, seedRuntimes := tracker.seeds()
 	queued, remaining := selectRunnableByLane(ctx, worker.Store, eligible, localBudget, remoteBudget, laneOn, seedCheckouts, seedRuntimes)
 	explainHeldBackJobs(ctx, worker, tracker, remaining)
+	started := make(map[string]bool, len(queued))
 	for _, job := range queued {
 		job := job
 		if !worker.Admission.Reserve(job.ID, func() admissionEstimate { return worker.admissionEstimate(ctx, job) }) {
@@ -1590,6 +1601,7 @@ func dispatchQueuedJobsTracked(ctx context.Context, worker jobWorker, limit int,
 			worker.Admission.Release(job.ID)
 			continue
 		}
+		started[job.ID] = true
 		// #2726: held for the other heads of its pull request until this
 		// goroutine returns, whatever the outcome (runPoolJobRecovered turns a
 		// panic into an error, and the defers run either way).
@@ -1609,7 +1621,7 @@ func dispatchQueuedJobsTracked(ctx context.Context, worker jobWorker, limit int,
 	// freed slot is kept for it when it is the oldest waiting. Without it the
 	// sweep's fixed repo order gave every freed slot to the first repo with
 	// queued work.
-	noteHostSlotWaiter(ctx, worker.Store, tracker, hostCap, repoFilter, limit, laneOn, nil, eligible, nil)
+	noteHostSlotWaiter(ctx, worker.Store, tracker, hostCap, repoFilter, limit, laneOn, nil, eligible, nil, started)
 	return tracker.takeErr(repoFilter)
 }
 

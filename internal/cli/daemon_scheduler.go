@@ -3369,7 +3369,7 @@ func runQueuedJobsForRepoPoolTracked(ctx context.Context, worker jobWorker, limi
 			if slots == 0 && limit-running > 0 && !tracker.touchHostWaiter(repoFilter) {
 				if waiting, err := listPendingQueuedJobs(ctx, worker, repoFilter, rootFilter, false); err == nil {
 					waiting = excludeBouncedBusy(ctx, worker, waiting, bouncedBusy, bouncedBusyRuntimes, runtimeKeyMemo)
-					noteHostSlotWaiter(ctx, worker.Store, tracker, hostCap, repoFilter, limit, laneOn, isolationWouldAttempt, waiting, &fullMark)
+					noteHostSlotWaiter(ctx, worker.Store, tracker, hostCap, repoFilter, limit, laneOn, isolationWouldAttempt, waiting, &fullMark, nil)
 				}
 			}
 			pending := []db.Job(nil)
@@ -3441,6 +3441,7 @@ func runQueuedJobsForRepoPoolTracked(ctx context.Context, worker jobWorker, limi
 					seedRuntimes = unionStringSets(inflightRuntimes, trackerRuntimes)
 				}
 				queued, remaining := selectRunnableByLane(ctx, worker.Store, pending, localBudget, remoteBudget, laneOn, seedCheckouts, seedRuntimes)
+				started := make(map[string]bool, len(queued))
 				for _, job := range queued {
 					job := job
 					// Host-global admission gate (#365): reserve a session slot + RAM
@@ -3464,6 +3465,7 @@ func runQueuedJobsForRepoPoolTracked(ctx context.Context, worker jobWorker, limi
 						worker.Admission.Release(job.ID)
 						continue
 					}
+					started[job.ID] = true
 					deliveryCtx := tracker.trackedJobContext(job.ID, ctx)
 					inflightCheckouts[checkoutKey] = true
 					// #2726: held for the other heads of its pull request until
@@ -3587,6 +3589,7 @@ func runQueuedJobsForRepoPoolTracked(ctx context.Context, worker jobWorker, limi
 						_ = jobGitClient(iso.repoCheckout, iso.runner).RemoveWorktreeForce(context.WithoutCancel(ctx), iso.worktreePath)
 						continue
 					}
+					started[iso.job.ID] = true
 					deliveryCtx := tracker.trackedJobContext(iso.job.ID, ctx)
 					inflightCheckouts[iso.checkoutKey] = true
 					if iso.runtimeKey != "" {
@@ -3605,7 +3608,7 @@ func runQueuedJobsForRepoPoolTracked(ctx context.Context, worker jobWorker, limi
 						done <- finished{jobID: iso.job.ID, checkoutKey: iso.checkoutKey, runtimeKey: iso.runtimeKey, worktreePath: iso.worktreePath, repoCheckout: iso.repoCheckout, runner: iso.runner, payloadBeforeIsolation: payloadBeforeIsolation, err: poolJobRunner(deliveryCtx, worker, iso.job)}
 					}()
 				}
-				noteHostSlotWaiter(ctx, worker.Store, tracker, hostCap, repoFilter, limit, laneOn, isolationWouldAttempt, pending, nil)
+				noteHostSlotWaiter(ctx, worker.Store, tracker, hostCap, repoFilter, limit, laneOn, isolationWouldAttempt, pending, nil, started)
 			}
 		}
 		if firstErr != nil && !selectionStopped {

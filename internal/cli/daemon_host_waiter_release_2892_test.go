@@ -76,7 +76,7 @@ func TestWaiterKeptWhenItsSlotFreesMidScan2892(t *testing.T) {
 		}
 	})
 
-	noteHostSlotWaiter(context.Background(), nil, f.tracker, 1, "owner/repo-b", 1, false, nil, []db.Job{f.b1}, nil)
+	noteHostSlotWaiter(context.Background(), nil, f.tracker, 1, "owner/repo-b", 1, false, nil, []db.Job{f.b1}, nil, nil)
 
 	if got := f.waiterStanding(); got != f.b1.ID {
 		t.Fatalf("repo-b waiter after a mid-scan release = %q, want %q", got, f.b1.ID)
@@ -86,7 +86,7 @@ func TestWaiterKeptWhenItsSlotFreesMidScan2892(t *testing.T) {
 	}
 
 	hostWaiterNamingHook = nil
-	noteHostSlotWaiter(context.Background(), nil, f.tracker, 1, "owner/repo-b", 1, false, nil, []db.Job{f.b1}, nil)
+	noteHostSlotWaiter(context.Background(), nil, f.tracker, 1, "owner/repo-b", 1, false, nil, []db.Job{f.b1}, nil, nil)
 	if got := f.waiterStanding(); got != "" {
 		t.Fatalf("repo-b waiter %q still keeps a slot that stayed free with no release since", got)
 	}
@@ -105,7 +105,7 @@ func TestStarvedPassWaiterKeptWhenSlotFreesBeforeGate2892(t *testing.T) {
 	mark := f.tracker.hostFullMark()
 	f.tracker.end("busy")
 
-	noteHostSlotWaiter(context.Background(), nil, f.tracker, 1, "owner/repo-b", 1, false, nil, []db.Job{f.b1}, &mark)
+	noteHostSlotWaiter(context.Background(), nil, f.tracker, 1, "owner/repo-b", 1, false, nil, []db.Job{f.b1}, &mark, nil)
 
 	if got := f.waiterStanding(); got != f.b1.ID {
 		t.Fatalf("repo-b waiter after a release past the pass's mark = %q, want %q", got, f.b1.ID)
@@ -143,12 +143,38 @@ func TestWaiterClearedWhenSlotFreesWithoutRelease2892(t *testing.T) {
 		}
 	})
 
-	noteHostSlotWaiter(context.Background(), nil, f.tracker, 2, "owner/repo-b", 2, false, nil, []db.Job{f.b1}, nil)
+	noteHostSlotWaiter(context.Background(), nil, f.tracker, 2, "owner/repo-b", 2, false, nil, []db.Job{f.b1}, nil, nil)
 
 	if !ran {
 		t.Fatal("setup: discovery judged the host free and never reached naming")
 	}
 	if got := f.waiterStanding(); got != "" {
 		t.Fatalf("repo-b waiter %q keeps a slot freed by a dropped waiter, not a release", got)
+	}
+}
+
+// TestFinishedStartedJobKeepsNoSlot2892 (#2895 review): repo-b's pass starts
+// fair-b-1, which fills the host, and the host is judged full; fair-b-1 then
+// finishes before discovery scans the pass's queue list, where it still
+// sits. Its own release must not let it keep the slot it just freed: the
+// pass excludes the jobs it started, and repo-a's job takes the slot. The
+// explicit mark lands the judgement before the release, as the post-dispatch
+// gate's own observation would.
+func TestFinishedStartedJobKeepsNoSlot2892(t *testing.T) {
+	f := newReleaseFixture2892(t)
+	f.tracker.end("busy")
+	if !f.tracker.beginWithin(1, 0, f.b1.ID, jobQueueOrder(f.b1), "owner/repo-b", "", "") {
+		t.Fatal("setup: repo-b could not start fair-b-1")
+	}
+	mark := f.tracker.hostFullMark()
+	f.tracker.end(f.b1.ID)
+
+	noteHostSlotWaiter(context.Background(), nil, f.tracker, 1, "owner/repo-b", 1, false, nil, []db.Job{f.b1}, &mark, map[string]bool{f.b1.ID: true})
+
+	if got := f.waiterStanding(); got != "" {
+		t.Fatalf("repo-b waiter %q keeps the slot its own finished job freed", got)
+	}
+	if !f.youngerTakesSlot() {
+		t.Fatal("repo-a could not take the slot fair-b-1 freed")
 	}
 }
