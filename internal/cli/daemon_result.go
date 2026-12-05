@@ -499,6 +499,15 @@ func (w jobWorker) postJobResultComment(ctx context.Context, jobID string, agent
 	if err != nil {
 		return err
 	}
+	// Every settle site calls this function, so the review-level status is
+	// refreshed here, ahead of the guards below, which exist for comment
+	// delivery only: a posted comment, a cancelled review or a missing
+	// commenter must not leave the status stale (#2908).
+	if payload.PullRequest > 0 {
+		if repo, err := github.ParseRepository(payload.Repo); err == nil {
+			w.refreshReviewLevelStatus(ctx, job, payload, repo)
+		}
+	}
 	if job.State == string(workflow.JobCancelled) {
 		return nil
 	}
@@ -525,7 +534,6 @@ func (w jobWorker) postJobResultComment(ctx context.Context, jobID string, agent
 	if err != nil {
 		return err
 	}
-	w.refreshReviewLevelStatus(ctx, job, payload, repo)
 	advanceBlocked, err := w.jobAdvanceBlocked(ctx, job.ID)
 	if err != nil {
 		return err

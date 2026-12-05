@@ -9,6 +9,7 @@ import (
 
 	"github.com/gitmoot/gitmoot/internal/db"
 	"github.com/gitmoot/gitmoot/internal/github"
+	"github.com/gitmoot/gitmoot/internal/runtime"
 	"github.com/gitmoot/gitmoot/internal/workflow"
 )
 
@@ -34,7 +35,6 @@ func TestReviewLevelStatusHoldsAnL3HeadUntilATestedApproval2908(t *testing.T) {
 		t.Fatalf("unreviewed L3 head: statuses = %+v, want one pending status at %s", gh.statuses, head)
 	}
 
-	repo := github.Repository{Owner: "gitmoot", Name: "gitmoot"}
 	settle := func(store *db.Store, id, at string, tests []string) {
 		t.Helper()
 		payload := workflow.JobPayload{Repo: "gitmoot/gitmoot", PullRequest: 7, HeadSHA: at,
@@ -47,7 +47,11 @@ func TestReviewLevelStatusHoldsAnL3HeadUntilATestedApproval2908(t *testing.T) {
 		if err := store.CreateJob(ctx, job); err != nil {
 			t.Fatal(err)
 		}
-		jobWorker{Store: store, ConfigHome: home}.refreshReviewLevelStatus(ctx, job, payload, repo)
+		// The result path every settle site calls, with no commenter: comment
+		// delivery guards must not stop the status refresh.
+		if err := (jobWorker{Store: store, ConfigHome: home}).postJobResultComment(ctx, id, runtime.Agent{}, "", nil); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := withStore(home, func(store *db.Store) error {
 		settle(store, "review-untested", head, nil)
