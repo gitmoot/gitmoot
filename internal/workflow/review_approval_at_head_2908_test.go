@@ -84,3 +84,38 @@ func TestReviewApprovalAtHead2908(t *testing.T) {
 		})
 	}
 }
+
+// A changes_requested below the blocking severity passes the gate like an
+// approval, but gitmoot/review-level must say it was folded (#2925), and a raw
+// approval at the same head is the one named.
+func TestReviewApprovalAtHeadNamesTheFold2925(t *testing.T) {
+	job := func(id, decision string) db.Job {
+		payload := JobPayload{Repo: "gitmoot/gitmoot", PullRequest: 7, HeadSHA: approvalHead,
+			Result: &AgentResult{Decision: decision, Severity: "P3", TestsRun: []string{"go test ./..."}}}
+		encoded, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return db.Job{ID: id, Agent: "rev-" + id, Type: "review", State: "succeeded", Payload: string(encoded)}
+	}
+	for _, tc := range []struct {
+		name       string
+		jobs       []db.Job
+		wantJob    string
+		wantFolded bool
+	}{
+		{"only a folded verdict", []db.Job{job("f1", "changes_requested")}, "f1", true},
+		{"a raw approval is named over a fold", []db.Job{job("f1", "changes_requested"), job("a1", "approved")}, "a1", false},
+		{"only a raw approval", []db.Job{job("a1", "approved")}, "a1", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := ReviewApprovalAtHead(tc.jobs, "gitmoot/gitmoot", 7, approvalHead, "P2")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !got.Approved || got.JobID != tc.wantJob || got.Folded != tc.wantFolded {
+				t.Fatalf("got %+v, want approved by %s folded=%v", got, tc.wantJob, tc.wantFolded)
+			}
+		})
+	}
+}

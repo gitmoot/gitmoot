@@ -17,6 +17,10 @@ type HeadApproval struct {
 	JobID string
 	// Reason says why the head is not approved; empty when it is.
 	Reason string
+	// Folded is true when the approving review's stored decision is
+	// changes_requested and only the severity/round-cap fold makes it an
+	// approval (#2925). A raw approval at the head is named in preference.
+	Folded bool
 }
 
 // ReviewApprovalAtHead reads the merge gate's own selection of reviews at
@@ -37,6 +41,7 @@ func ReviewApprovalAtHead(jobs []db.Job, repo string, pullRequest int, headSHA, 
 		return HeadApproval{}, err
 	}
 	var approval *taskReview
+	approvalFolded := false
 	untested := ""
 	for i := range selection.active {
 		review := &selection.active[i]
@@ -61,12 +66,13 @@ func ReviewApprovalAtHead(jobs []db.Job, repo string, pullRequest int, headSHA, 
 			untested = review.job.ID
 			continue
 		}
-		if approval == nil {
-			approval = review
+		folded := strings.TrimSpace(review.payload.Result.Decision) != "approved"
+		if approval == nil || (approvalFolded && !folded) {
+			approval, approvalFolded = review, folded
 		}
 	}
 	if approval != nil {
-		return HeadApproval{Approved: true, JobID: approval.job.ID}, nil
+		return HeadApproval{Approved: true, JobID: approval.job.ID, Folded: approvalFolded}, nil
 	}
 	if untested != "" {
 		return HeadApproval{JobID: untested, Reason: fmt.Sprintf("approval %s at %s ran no tests (tests_run is empty)", untested, shortHead(headSHA))}, nil

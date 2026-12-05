@@ -105,6 +105,49 @@ func TestReviewLevelStatusHoldsAnL3HeadUntilATestedApproval2908(t *testing.T) {
 	}
 }
 
+// A folded verdict greens gitmoot/review-level like an approval, so the
+// description must say it was folded, and GitHub's 140-byte limit must cut the
+// variable-length job ID, never the marker (#2925 review).
+func TestReviewLevelStatusKeepsTheFoldMarker2925(t *testing.T) {
+	const head = "0123456789abcdef0123456789abcdef01234567"
+	ctx := context.Background()
+	home := t.TempDir()
+	decision := reviewlevel.Decision{Level: reviewlevel.LevelRequired, Source: reviewlevel.SourceRatchet, HeadSHA: head,
+		HeldBy: &reviewlevel.Hold{HeadSHA: "fedcba9876543210fedcba9876543210fedcba98", Judgement: reviewlevel.Judgement{Source: "llm"}}}
+	longID := "local-review-review-router-" + strings.Repeat("0123456789abcdef", 3) + "-folded-review-1"
+	if len(longID) < 89 {
+		t.Fatalf("job id is %d bytes; the case needs one at least 89 long", len(longID))
+	}
+	for _, tc := range []struct {
+		name, decision, want string
+		roundCap             *workflow.ReviewRoundCap
+	}{
+		{"folded by the round cap", "changes_requested", "; approved (folded from changes_requested) by local-review", &workflow.ReviewRoundCap{Round: 4, Cap: 4}},
+		{"raw approval keeps its format", "approved", "; approved by " + longID[:40], nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := withStore(t.TempDir(), func(store *db.Store) error {
+				payload := workflow.JobPayload{Repo: "gitmoot/gitmoot", PullRequest: 7, HeadSHA: head,
+					Result: &workflow.AgentResult{Decision: tc.decision, Severity: "P2", TestsRun: []string{"go test ./..."}, RoundCap: tc.roundCap}}
+				encoded, err := json.Marshal(payload)
+				if err != nil {
+					return err
+				}
+				if err := store.CreateJob(ctx, db.Job{ID: longID, Agent: "reviewer", Type: "review", State: string(workflow.JobSucceeded), Payload: string(encoded)}); err != nil {
+					return err
+				}
+				state, description := reviewLevelStatusFromStore(ctx, store, home, "gitmoot/gitmoot", 7, decision)
+				if state != "success" || len(description) > statusDescriptionLimit || !strings.Contains(description, tc.want) {
+					t.Fatalf("status %s %q (%d bytes), want success containing %q within %d bytes", state, description, len(description), tc.want, statusDescriptionLimit)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 // TestReviewLevelSharedHeadJudgesTheShownPullRequest2908: GitHub keeps one
 // status per head, and the head shows the strictest open pull request's level.
 // Approval is judged for THAT pull request, so a tested approval of a level-2

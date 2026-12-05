@@ -499,7 +499,7 @@ func TestAwaitedReviewFactDetailReportsEffectiveDecision(t *testing.T) {
 		threshold  string
 		wantDetail string
 	}{
-		{name: "sub-threshold folds to approved", threshold: reviewseverity.P1, wantDetail: "review verdict approved"},
+		{name: "sub-threshold folds to approved", threshold: reviewseverity.P1, wantDetail: "review verdict approved (folded from changes_requested: P2 is below the blocking severity P1) from audit "},
 		{name: "at-threshold stays blocking", threshold: reviewseverity.P2, wantDetail: "review verdict changes_requested"},
 		{name: "unset policy fails closed", threshold: "", wantDetail: "review verdict changes_requested"},
 	}
@@ -548,6 +548,47 @@ func TestAwaitedReviewFactDetailReportsEffectiveDecision(t *testing.T) {
 				t.Fatalf("resolution detail = %q, want prefix %q", got.ResolutionDetail, tc.wantDetail)
 			}
 		})
+	}
+}
+
+// A reviewer that never opened pinned evidence puts an alert AHEAD of the
+// detail (#2483), where a wake cut cannot drop it. When the verdict was folded,
+// that lead must say so too, not open with a bare "verdict approved" (#2925).
+func TestUnopenedEvidenceAlertNamesTheFold2925(t *testing.T) {
+	store := openAwaitedFactTestStore(t)
+	store.SetReviewBlockingSeverity(func(string) string { return reviewseverity.P1 })
+	ctx := context.Background()
+	payload := func(decision string) string {
+		t.Helper()
+		encoded, err := json.Marshal(map[string]any{
+			"repo": "acme/widget", "pull_request": 47, "head_sha": "head-alert",
+			"result": map[string]any{"decision": decision, "severity": "P2"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(encoded)
+	}
+	if err := store.CreateJobWithEvent(ctx, Job{
+		ID: "review-alert", Agent: "audit", Type: "review", State: "running", Payload: payload(""),
+	}, JobEvent{Kind: "running", Message: "started"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AddJobEvent(ctx, JobEvent{JobID: "review-alert", Kind: ReviewEvidenceInspectedEventKind, Message: `{"not_opened":["01-first.png"]}`}); err != nil {
+		t.Fatal(err)
+	}
+	fact := subscribeReviewFact(t, store, "lane", "acme/widget", 47, "head-alert")
+	if changed, err := store.TransitionJobStatePayloadWithEvent(ctx, "review-alert", "running", "succeeded",
+		payload("changes_requested"), JobEvent{Kind: "succeeded", Message: "verdict"}); err != nil || !changed {
+		t.Fatalf("transition changed=%v err=%v", changed, err)
+	}
+	got, err := store.GetAwaitedFact(ctx, fact.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const lead = "verdict approved (folded from changes_requested: P2 is below the blocking severity P1); reviewer never opened 1 pinned evidence file(s): 01-first.png; "
+	if !strings.HasPrefix(got.ResolutionDetail, lead) {
+		t.Fatalf("resolution = %q, want it to lead with %q", got.ResolutionDetail, lead)
 	}
 }
 

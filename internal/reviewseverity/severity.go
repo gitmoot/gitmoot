@@ -21,6 +21,28 @@ func Valid(value string) bool {
 	return ok
 }
 
+// FoldReason says why a changes-requested verdict that VerdictBlocks reports as
+// non-blocking reads as approved (#2925): every surface that shows the folded
+// decision names the fold, so it is never mistaken for a raw approval. capped
+// says a review-round stage stamped the verdict, stopRound which one (the stop
+// round, else the round cap), and cappedSeverity what still blocks after it.
+func FoldReason(severity string, capped, stopRound bool, cappedSeverity, threshold string) string {
+	if !capped {
+		if severity == "" {
+			severity = "unrated"
+		}
+		return severity + " is below the blocking severity " + threshold
+	}
+	stage := "round cap"
+	if stopRound {
+		stage = "stop round"
+	}
+	if cappedSeverity == "" {
+		return stage + " left no finding blocking"
+	}
+	return stage + " left only " + cappedSeverity + ", below the blocking severity " + threshold
+}
+
 // Rank returns the severity order, where a smaller rank is more severe.
 func Rank(value string) (int, bool) {
 	switch value {

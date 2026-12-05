@@ -191,6 +191,12 @@ round's named findings. Only a succeeded verdict counts as a round, and a
 split on the stored result as `round_cap`; a result an agent submits with
 `round_cap` is refused. Session reviews (`gitmoot run close`) are never capped.
 
+A capped `changes_requested` with no finding left blocking is acted on as an
+approval. Every surface that reports it as approved says so: the awaited
+review fact reads `review verdict approved (folded from changes_requested:
+<reason>)`, and `gitmoot/review-level` appends `(folded from
+changes_requested)`. The stored `decision` is unchanged.
+
 ### The review stop round
 
 From a pull request's `[review] stop_round` review round on (default `6`; `0`
