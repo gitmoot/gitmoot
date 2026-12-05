@@ -129,7 +129,8 @@ func TestMain(m *testing.M) {
 			return path
 		}
 	}
-	if err := isolateTestsFromGitHub(os.TempDir()); err != nil {
+	ghDir, err := isolateTestsFromGitHub(os.TempDir())
+	if err != nil {
 		fmt.Fprintf(os.Stderr, "isolate tests from GitHub: %v\n", err)
 		os.Exit(1)
 	}
@@ -138,6 +139,9 @@ func TestMain(m *testing.M) {
 		if err := removeTestTempRoot(tempRoot); err != nil {
 			fmt.Fprintf(os.Stderr, "clean test temp root: %v\n", err)
 		}
+	}
+	if err := removeHermeticGHDir(os.TempDir(), ghDir); err != nil {
+		fmt.Fprintf(os.Stderr, "clean gh stub dir: %v\n", err)
 	}
 	if err := cleanupSharedGitmootTestBinary(); err != nil {
 		fmt.Fprintf(os.Stderr, "clean shared gitmoot test binary: %v\n", err)
@@ -152,6 +156,13 @@ func TestMain(m *testing.M) {
 // unauthenticated GitHub would: a non-zero exit and nothing on stdout.
 const hermeticGHStub = "#!/bin/sh\necho 'gh: disabled under go test (#2918): tests must install a fake gh or inject a runner' >&2\nexit 1\n"
 
+// hermeticGHPath is the stub this process installed; the guard test checks
+// that `gh` resolves to it before executing anything.
+var hermeticGHPath string
+
+// hermeticGHDirPrefix names the per-process stub directory under the temp root.
+const hermeticGHDirPrefix = "gh-hermetic-"
+
 // isolateTestsFromGitHub keeps the package's tests off real GitHub (#2918).
 // Many paths exec `gh` by name (the github client runner, doctor, update,
 // remote review source), and tests that drive them against fake repositories
@@ -162,35 +173,58 @@ const hermeticGHStub = "#!/bin/sh\necho 'gh: disabled under go test (#2918): tes
 //     test that rebuilds PATH and reaches the real binary is unauthenticated
 //     and cannot spend the operator's quota.
 //
+// The directory is fresh for each process (os.MkdirTemp): root may be shared
+// by concurrent test binaries when no private temp root could be made, and a
+// shared stub is rewritten under a running exec ("text file busy") and keeps
+// whatever config an earlier run left. It returns the directory to remove.
+//
 // Tests that need a credential or a gh answer set them with t.Setenv.
-func isolateTestsFromGitHub(root string) error {
-	dir := filepath.Join(root, "gh-hermetic")
+func isolateTestsFromGitHub(root string) (string, error) {
+	dir, err := os.MkdirTemp(root, hermeticGHDirPrefix)
+	if err != nil {
+		return "", err
+	}
 	bin := filepath.Join(dir, "bin")
 	configDir := filepath.Join(dir, "config")
-	if err := os.MkdirAll(bin, 0o755); err != nil {
-		return err
+	if err := os.Mkdir(bin, 0o755); err != nil {
+		return dir, err
 	}
-	if err := os.MkdirAll(configDir, 0o700); err != nil {
-		return err
+	if err := os.Mkdir(configDir, 0o700); err != nil {
+		return dir, err
 	}
-	if err := os.WriteFile(filepath.Join(bin, "gh"), []byte(hermeticGHStub), 0o755); err != nil {
-		return err
+	stub := filepath.Join(bin, "gh")
+	if err := os.WriteFile(stub, []byte(hermeticGHStub), 0o755); err != nil {
+		return dir, err
 	}
+	hermeticGHPath = stub
 	if err := os.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH")); err != nil {
-		return err
+		return dir, err
 	}
 	if err := os.Setenv("GH_CONFIG_DIR", configDir); err != nil {
-		return err
+		return dir, err
 	}
 	if err := os.Setenv("GH_PROMPT_DISABLED", "1"); err != nil {
-		return err
+		return dir, err
 	}
 	for _, name := range []string{"GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"} {
 		if err := os.Unsetenv(name); err != nil {
-			return err
+			return dir, err
 		}
 	}
-	return nil
+	return dir, nil
+}
+
+// removeHermeticGHDir deletes the stub directory isolateTestsFromGitHub made,
+// and only a direct child of root carrying the stub prefix: dir is computed,
+// so anything else (empty, root itself, elsewhere) is refused, not removed.
+func removeHermeticGHDir(root, dir string) error {
+	if dir == "" {
+		return nil
+	}
+	if filepath.Dir(dir) != filepath.Clean(root) || !strings.HasPrefix(filepath.Base(dir), hermeticGHDirPrefix) {
+		return fmt.Errorf("refusing to remove %q: not a %s* directory directly under %q", dir, hermeticGHDirPrefix, root)
+	}
+	return os.RemoveAll(dir)
 }
 
 // makeShortTestTempRoot makes <parent>/gt<8 hex> under the first parent that

@@ -3,6 +3,7 @@ package cli
 import (
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -11,14 +12,9 @@ import (
 // go test that must reach TestMain's failing stub with no credential in
 // sight, never the operator's authenticated gh: tests driving fake
 // repositories spent ~420 REST calls of the shared quota in 20 minutes (#2918).
+// Everything is checked before anything is executed, so a regressed isolation
+// fails here without the guard itself making an authenticated request.
 func TestGHUnderGoTestIsTheHermeticStub2918(t *testing.T) {
-	output, err := exec.Command("gh", "auth", "status").CombinedOutput()
-	if err == nil {
-		t.Fatalf("gh auth status succeeded under go test; a real, authenticated gh is reachable:\n%s", output)
-	}
-	if !strings.Contains(string(output), "disabled under go test (#2918)") {
-		t.Fatalf("gh under go test is not the hermetic stub: %v\n%s", err, output)
-	}
 	for _, name := range []string{"GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"} {
 		if _, set := os.LookupEnv(name); set {
 			t.Fatalf("%s is visible to tests; a gh reached by a rebuilt PATH would spend the operator's quota", name)
@@ -30,5 +26,61 @@ func TestGHUnderGoTestIsTheHermeticStub2918(t *testing.T) {
 	}
 	if entries, err := os.ReadDir(configDir); err != nil || len(entries) != 0 {
 		t.Fatalf("GH_CONFIG_DIR %s = %d entries, %v; want an empty, readable dir", configDir, len(entries), err)
+	}
+	resolved, err := exec.LookPath("gh")
+	if err != nil || hermeticGHPath == "" || resolved != hermeticGHPath {
+		t.Fatalf("gh resolves to %q (err %v), not this run's stub %q; refusing to execute it", resolved, err, hermeticGHPath)
+	}
+	output, err := exec.Command(resolved, "auth", "status").CombinedOutput()
+	if err == nil || !strings.Contains(string(output), "disabled under go test (#2918)") {
+		t.Fatalf("gh under go test is not the hermetic stub: %v\n%s", err, output)
+	}
+}
+
+// Concurrent test binaries can share a temp root (#2923 review). Each process
+// must get its own stub and an empty config, whatever an earlier run left at
+// the old fixed path, and cleanup removes only its own directory.
+func TestHermeticGHDirIsPrivatePerProcess2918(t *testing.T) {
+	for _, name := range []string{"PATH", "GH_CONFIG_DIR", "GH_PROMPT_DISABLED"} {
+		t.Setenv(name, os.Getenv(name))
+	}
+	saved := hermeticGHPath
+	t.Cleanup(func() { hermeticGHPath = saved })
+	root := t.TempDir()
+	stale := filepath.Join(root, "gh-hermetic", "config")
+	if err := os.MkdirAll(stale, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stale, "hosts.yml"), []byte("github.com:\n  oauth_token: STALE\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	first, err := isolateTestsFromGitHub(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstStub := hermeticGHPath
+	second, err := isolateTestsFromGitHub(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first == second || firstStub == hermeticGHPath {
+		t.Fatalf("two processes share %s (stubs %s, %s)", first, firstStub, hermeticGHPath)
+	}
+	if entries, err := os.ReadDir(os.Getenv("GH_CONFIG_DIR")); err != nil || len(entries) != 0 {
+		t.Fatalf("GH_CONFIG_DIR = %d entries, %v; want empty", len(entries), err)
+	}
+	for _, bad := range []string{root, filepath.Dir(root), filepath.Join(root, "gh-hermetic"), filepath.Join(first, "bin")} {
+		if err := removeHermeticGHDir(root, bad); err == nil {
+			t.Fatalf("removeHermeticGHDir(%q) was allowed", bad)
+		}
+	}
+	if err := removeHermeticGHDir(root, first); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(first); !os.IsNotExist(err) {
+		t.Fatalf("%s still exists: %v", first, err)
+	}
+	if _, err := os.Stat(hermeticGHPath); err != nil {
+		t.Fatalf("removing one process's directory touched another's stub: %v", err)
 	}
 }
