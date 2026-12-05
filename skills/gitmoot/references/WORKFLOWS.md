@@ -118,19 +118,23 @@ refused rather than built under another policy or fetched from GitHub.
    moved since the last verdict, against the pull request's merge base with
    its base branch. Merging the base branch in between rounds adds nothing to
    it. A round that only merged the base in is a **merge-only delta review**
-   when all of these hold: the pull request's own patch is unchanged (equal
-   `git patch-id --stable` of its diff against its merge base at both heads),
-   the merge of the base was clean (no conflict), and the last verdict was
-   approved with no `changes_requested` at any head since. The reviewer then
-   reads only what the base brought in that touches the pull request's own
-   files, with the last verdict and its findings, and still records a normal
-   verdict at the exact head. A delta reviewer that finds anything new does
-   not decide the round: the round escalates to a full review at the same
-   head. Any other round that only merged the base in, with nothing proven to
-   have moved, is a full review against the merge base. A review reports only
-   defects in lines the pull request adds or changes; anything else goes under
-   "Outside this PR" as P3 at most, never blocks, and is not carried into the
-   next round. `--full` re-reads the whole diff.
+   when all of these hold: the pull request's own change is unchanged (the
+   same own diff against its merge base at both heads), every commit on the
+   first-parent path from the approved head is a clean two-parent merge of
+   the base branch's own history (no conflict resolved by hand), and the
+   approved verdict has no `changes_requested` or open obligation of the same
+   review at or after it in the head's ancestry. The reviewer then reads
+   everything the base brought in, traces its effect on the lines the pull
+   request adds or changes (a callee or data shape the base changed matters
+   even in a file the pull request never touched), and still records a normal
+   verdict at the exact head. A delta reviewer that finds anything new, or
+   cannot bound the base change's effect, does not decide the round: the
+   round escalates to a full review at the same head, and only that review's
+   verdict counts. Any other round that only merged the base in, with nothing
+   proven to have moved, is a full review against the merge base. A review
+   reports only defects in lines the pull request adds or changes; anything
+   else goes under "Outside this PR" as P3 at most, never blocks, and is not
+   carried into the next round. `--full` re-reads the whole diff.
    A review waits while another review of the same pull request (same
    repository and number) at a different head is running, or has been
    started by the daemon and is still preparing. A review that is only queued
