@@ -396,7 +396,7 @@ func (cfg RemoteExecConfig) ValidateE2BProvider() error {
 	if strings.TrimSpace(cfg.E2BTemplate) == "" {
 		return fmt.Errorf("[remote_exec].e2b_template is required when backend=remote")
 	}
-	if err := validateE2BDomain(cfg.E2BDomain); err != nil {
+	if err := execbackend.ValidateSandboxDomain(cfg.E2BDomain); err != nil {
 		return fmt.Errorf("invalid [remote_exec].e2b_domain: %w", err)
 	}
 	if err := validateE2BBaseURL(cfg.E2BBaseURL); err != nil {
@@ -482,7 +482,8 @@ func (cfg RemoteExecConfig) ForProvider(name string) (RemoteExecConfig, error) {
 		cfg.E2BTemplate = anySandbox.Template
 		cfg.E2BOMPTemplate = anySandbox.OMPTemplate
 		cfg.E2BBaseURL = anySandbox.BaseURL
-		// envd is reached at <port>-<sandbox>.<domain>, never E2B's domain.
+		// The envd host suffix when a provider response names none; a
+		// response's own domain wins (an E2B-run sandbox reports e2b.app, #2917).
 		cfg.E2BDomain = anySandbox.Domain
 		cfg.E2BEnvdBaseURL = ""
 		cfg.OMPGuestArch, cfg.OMPLinuxFile = "", ""
@@ -780,27 +781,6 @@ func (cfg RemoteExecConfig) LoadE2BAPIKey() (string, error) {
 		return "", fmt.Errorf("[remote_exec].e2b_api_key_file %s must contain exactly one key", path)
 	}
 	return apiKey, nil
-}
-
-func validateE2BDomain(domain string) error {
-	domain = strings.TrimSpace(domain)
-	if domain == "" {
-		return nil
-	}
-	if len(domain) > 253 || strings.Trim(domain, ".") != domain {
-		return fmt.Errorf("must be a DNS name without a trailing dot")
-	}
-	for _, label := range strings.Split(domain, ".") {
-		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
-			return fmt.Errorf("must be a DNS name")
-		}
-		for _, char := range label {
-			if char != '-' && (char < 'a' || char > 'z') && (char < 'A' || char > 'Z') && (char < '0' || char > '9') {
-				return fmt.Errorf("must be an ASCII DNS name")
-			}
-		}
-	}
-	return nil
 }
 
 func validateE2BBaseURL(base string) error {

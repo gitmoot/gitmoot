@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"github.com/gitmoot/gitmoot/internal/execbackend"
 )
 
 // RemoteExecProviderAnySandbox is AnySandbox (#2852): a hosted E2B-compatible
@@ -24,9 +26,11 @@ type AnySandboxProviderConfig struct {
 	// BaseURL is the control-plane URL and may carry a path, such as a local
 	// keyring relay route (http://127.0.0.1:7700/<role>/anysandbox/e2b).
 	BaseURL string
-	// Domain names the sandbox host suffix envd is reached at
-	// (https://<port>-<sandbox>.<domain>). It is required: without it a
-	// sandbox's access token would be sent to E2B's default domain.
+	// Domain is the envd host suffix (https://<port>-<sandbox>.<domain>) used
+	// when a create or connect response names no domain. A response's own
+	// domain wins: AnySandbox answers e2b.app for a sandbox E2B runs (#2917).
+	// It is required so a response without a domain never sends the sandbox
+	// token to E2B's default domain.
 	Domain string
 	// Cost is this provider's own compute-dollar cap, separate from cloud
 	// E2B's. Its zero value denies every provision, as for E2B.
@@ -98,9 +102,9 @@ func (anySandbox AnySandboxProviderConfig) validate() error {
 		return fmt.Errorf("%s.base_url: %w", section, err)
 	}
 	if anySandbox.Domain == "" {
-		return fmt.Errorf("%s.domain is required: envd hosts are <port>-<sandbox>.<domain>, and without it the sandbox token would go to E2B's domain", section)
+		return fmt.Errorf("%s.domain is required: it is the envd host suffix when a response names no domain, and without it the sandbox token would go to E2B's domain", section)
 	}
-	if err := validateE2BDomain(anySandbox.Domain); err != nil {
+	if err := execbackend.ValidateSandboxDomain(anySandbox.Domain); err != nil {
 		return fmt.Errorf("%s.domain: %w", section, err)
 	}
 	if err := anySandbox.Cost.Validate(); err != nil {
