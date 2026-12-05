@@ -38,6 +38,25 @@ func remoteExecDoctorCheck(paths config.Paths) (doctor.Check, bool) {
 				detail += fmt.Sprintf("; provider %s declared without an omp executable", provider)
 			}
 		}
+		// A declared AnySandbox provider is preflighted the way a request for
+		// it is (key file included), and a cap that admits nothing is named
+		// here rather than at the first refused provision.
+		if cfg.AnySandbox != nil {
+			provider := config.RemoteExecProviderAnySandbox
+			if err := cfg.ValidateProvider(provider); err != nil {
+				return doctor.Check{
+					Name:     remoteExecDoctorCheckName,
+					Required: true,
+					Detail:   fmt.Sprintf("invalid [remote_exec] configuration: %v", err),
+				}, true
+			}
+			view, _ := cfg.ForProvider(provider)
+			if admits, reason := view.ExecBackendCost.Admits(); admits {
+				detail += fmt.Sprintf("; provider %s at %s (domain %s)", provider, view.E2BBaseURL, view.E2BDomain)
+			} else {
+				detail += fmt.Sprintf("; provider %s admits no provision (%s cost keys): %s", provider, config.AnySandboxProviderSection(), reason)
+			}
+		}
 		return doctor.Check{
 			Name:     remoteExecDoctorCheckName,
 			OK:       true,

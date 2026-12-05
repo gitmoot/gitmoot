@@ -80,8 +80,11 @@ func (e *remoteProviderRefusalError) Error() string {
 func (e *remoteProviderRefusalError) Unwrap() error { return e.err }
 
 func remoteProviderLabel(provider string) string {
-	if provider == config.RemoteExecProviderE2B {
+	switch provider {
+	case config.RemoteExecProviderE2B:
 		return "E2B"
+	case config.RemoteExecProviderAnySandbox:
+		return "AnySandbox"
 	}
 	return provider
 }

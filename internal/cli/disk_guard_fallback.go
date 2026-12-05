@@ -130,15 +130,17 @@ func diskGuardReviewBandDispatch(ctx context.Context, worker jobWorker, jobs []d
 			diskGuardHoldReview(ctx, worker, job, payload, reason, err)
 			continue
 		}
-		e2b := false
+		// A sandboxd review runs from a local worktree; E2B and AnySandbox
+		// upload the source, so only they take the review off this disk.
+		uploads := false
 		if checksRouted {
-			e2b = route.Provider == config.RemoteExecProviderE2B
+			uploads = !config.IsSandboxdProvider(route.Provider)
 		} else {
 			backend, cfg, err := worker.resolveExecutionBackendForJob(job, payload)
-			e2b = err == nil && backend == execbackend.Remote && !config.IsSandboxdProvider(cfg.Provider)
+			uploads = err == nil && backend == execbackend.Remote && !config.IsSandboxdProvider(cfg.Provider)
 		}
-		if !e2b {
-			diskGuardHoldReview(ctx, worker, job, payload, reason, fmt.Errorf("warning-band reviews require E2B; the frozen or repository checks route selects another backend"))
+		if !uploads {
+			diskGuardHoldReview(ctx, worker, job, payload, reason, fmt.Errorf("warning-band reviews require E2B or AnySandbox; the frozen or repository checks route selects another backend"))
 			continue
 		}
 		routed[job.ID] = true

@@ -76,8 +76,8 @@ func reviewDispatchExecBackend(override *string) (execbackend.Backend, error) {
 // requestExecProvider resolves the --exec-provider opt-in. A provider implies
 // the remote backend when --exec-backend is omitted and contradicts an
 // explicit non-remote one. "e2b", the default, is stored as absent so payloads
-// carry exec_provider only for a sandboxd opt-in ("sandboxd" or
-// "sandboxd-linux").
+// carry exec_provider only for an opt-in provider ("sandboxd",
+// "sandboxd-linux" or "anysandbox").
 func requestExecProvider(provider string, backend *string) (string, *string, error) {
 	provider = strings.TrimSpace(provider)
 	if provider == "" {
