@@ -1044,7 +1044,7 @@ func TestWaiterHoldSurvivesRenominationFairness2827(t *testing.T) {
 		if !tracker.beginWithin(1, 0, "busy", queueOrder{}, "owner/repo-c", "", "") {
 			t.Fatal("setup: could not fill the host")
 		}
-		tracker.noteHostWaiter("owner/repo-b", 1, &waiter, false)
+		tracker.noteHostWaiter("owner/repo-b", 1, &waiter)
 		tracker.end("busy")
 		tracker.mu.Lock()
 		got := tracker.hostWaiters["owner/repo-b"].jobID
@@ -1092,20 +1092,24 @@ func TestWaiterHoldSurvivesRenominationFairness2827(t *testing.T) {
 	}
 }
 
-// TestWaiterKeptWhenItsSlotFreesMidPass2890: repo-a's pass samples its budget
-// with the host full, and repo-b frees a slot while the pass reads its queue.
-// Neither waiter discovery's free-slot check nor naming the same job may then
-// clear repo-a's live reservation: clearing handed the slot it waited for to
-// the first other repo to look (race flake of
-// TestPoolIsolationCandidateReservesAHostSlot2840). A pass that was not
-// host-starved (it had a slot and deferred the job, e.g. memory admission)
-// still clears, and a cleared waiter is not revived by a starved naming.
+// TestWaiterKeptWhenItsSlotFreesMidPass2890: repo-a's pass finds the host
+// full, and repo-b frees a slot before the pass's waiter discovery runs.
+// Discovery must keep repo-a's runnable waiter, not clear it because a slot
+// is free right then: clearing handed the slot it waited for to the first
+// other repo to look (race flake of
+// TestPoolIsolationCandidateReservesAHostSlot2840). Whether a slot is free
+// decides nothing; what discovery finds does. A job the pass refused for
+// memory, or one that left the queue, keeps no slot.
 func TestWaiterKeptWhenItsSlotFreesMidPass2890(t *testing.T) {
-	tracker := newInflightJobTracker(context.Background())
+	h := newFairnessHarness(t, false, 1, "owner/repo-a", "owner/repo-b")
+	tracker := h.tracker
 	tracker.setDispatchLimits(1, nil)
-	t.Cleanup(func() { tracker.drain(io.Discard, time.Second) })
-	a2 := hostSlotWaiter{jobID: "fair-a-2", order: queueOrder{createdAt: "2026-01-01 00:00:01", seq: 1}, checkoutKey: isolatedWaiterKeyPrefix + "fair-a-2"}
-	b3 := queueOrder{createdAt: "2026-01-01 00:00:10", seq: 2}
+	h.enqueue("fair-a-2", "owner/repo-a", time.Second, true)
+	a2, err := h.store.GetJob(h.ctx, "fair-a-2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b3 := queueOrder{createdAt: h.base.Add(10 * time.Second).Format("2006-01-02 15:04:05"), seq: a2.QueueSeq + 1}
 	probe := func() bool {
 		if !tracker.beginWithin(1, 0, "fair-b-3", b3, "owner/repo-b", "", "") {
 			return false
@@ -1113,30 +1117,32 @@ func TestWaiterKeptWhenItsSlotFreesMidPass2890(t *testing.T) {
 		tracker.end("fair-b-3")
 		return true
 	}
+	discover := func(pending []db.Job, refused map[string]bool) {
+		noteHostSlotWaiter(h.ctx, h.store, tracker, 1, "owner/repo-a", 1, false, nil, pending, refused)
+	}
 
 	if !tracker.beginWithin(1, 0, "fair-b-1", queueOrder{}, "owner/repo-b", "", "") {
 		t.Fatal("setup: could not fill the host")
 	}
-	tracker.noteHostWaiter("owner/repo-a", 1, &a2, false)
+	discover([]db.Job{a2}, nil)
+	if got := h.waiter("owner/repo-a"); got != "fair-a-2" {
+		t.Fatalf("setup: repo-a waiter = %q, want fair-a-2", got)
+	}
 	tracker.end("fair-b-1") // repo-b frees the slot while repo-a's pass runs
 
-	// Discovery runs after the release: the slot is free for repo-a.
-	noteHostSlotWaiter(context.Background(), nil, tracker, 1, "owner/repo-a", 1, false, nil, nil, true)
+	discover([]db.Job{a2}, nil)
 	if probe() {
 		t.Fatal("repo-b's newer fair-b-3 took the slot freed mid-pass: waiter discovery cleared repo-a's live reservation")
 	}
-	// Naming the same job into the free slot.
-	tracker.noteHostWaiter("owner/repo-a", 1, &a2, true)
-	if probe() {
-		t.Fatal("repo-b's newer fair-b-3 took the slot freed mid-pass: naming repo-a's live waiter into it cleared the reservation")
+
+	discover([]db.Job{a2}, map[string]bool{"fair-a-2": true})
+	if !probe() {
+		t.Fatal("a slot was kept for fair-a-2 after its pass refused it for memory")
 	}
 
-	tracker.noteHostWaiter("owner/repo-a", 1, &a2, false)
+	discover([]db.Job{a2}, nil)
+	discover(nil, nil) // fair-a-2 left the queue
 	if !probe() {
-		t.Fatal("a pass that had a free slot and did not start its waiter kept the slot for it")
-	}
-	tracker.noteHostWaiter("owner/repo-a", 1, &a2, true)
-	if !probe() {
-		t.Fatal("naming a cleared waiter into a free slot revived its reservation")
+		t.Fatal("a slot was kept for fair-a-2 after it left repo-a's queue")
 	}
 }
