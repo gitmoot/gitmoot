@@ -110,3 +110,30 @@ func TestHermeticGHRefusesAnUnrepresentableStubDir2918(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// A relative TMPDIR is a valid temp root (#2923 review): setup must install
+// an absolute stub that `gh` resolves to, and cleanup must still find it.
+func TestHermeticGHAcceptsARelativeTempRoot2918(t *testing.T) {
+	for _, name := range []string{"PATH", "GH_CONFIG_DIR", "GH_PROMPT_DISABLED"} {
+		t.Setenv(name, os.Getenv(name))
+	}
+	saved := hermeticGHPath
+	t.Cleanup(func() { hermeticGHPath = saved })
+	t.Chdir(t.TempDir())
+	dir, err := isolateTestsFromGitHub(".")
+	if err != nil {
+		t.Fatalf("setup refused the relative temp root: %v", err)
+	}
+	if !filepath.IsAbs(hermeticGHPath) {
+		t.Fatalf("stub %q is relative", hermeticGHPath)
+	}
+	if resolved, err := exec.LookPath("gh"); err != nil || resolved != hermeticGHPath {
+		t.Fatalf("gh resolves to %q (err %v), want %q", resolved, err, hermeticGHPath)
+	}
+	if err := removeHermeticGHDir(".", dir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Fatalf("%s still exists: %v", dir, err)
+	}
+}

@@ -181,6 +181,12 @@ const hermeticGHDirPrefix = "gh-hermetic-"
 //
 // Tests that need a credential or a gh answer set them with t.Setenv.
 func isolateTestsFromGitHub(root string) (string, error) {
+	// A relative TMPDIR is valid; PATH entries must be absolute, or the stub
+	// is found only as a relative path, which exec.LookPath refuses (ErrDot).
+	root, err := filepath.Abs(root)
+	if err != nil {
+		return "", err
+	}
 	dir, err := os.MkdirTemp(root, hermeticGHDirPrefix)
 	if err != nil {
 		return "", err
@@ -231,7 +237,11 @@ func removeHermeticGHDir(root, dir string) error {
 	if dir == "" {
 		return nil
 	}
-	if filepath.Dir(dir) != filepath.Clean(root) || !strings.HasPrefix(filepath.Base(dir), hermeticGHDirPrefix) {
+	root, err := filepath.Abs(root)
+	if err != nil {
+		return err
+	}
+	if filepath.Dir(dir) != root || !strings.HasPrefix(filepath.Base(dir), hermeticGHDirPrefix) {
 		return fmt.Errorf("refusing to remove %q: not a %s* directory directly under %q", dir, hermeticGHDirPrefix, root)
 	}
 	return os.RemoveAll(dir)
