@@ -1766,9 +1766,7 @@ func TestReviewStatusResolvesThePolicyForTheJobsRepository(t *testing.T) {
 	checkout := t.TempDir()
 	runGit(t, checkout, "init", "-q", "-b", "main")
 	runGit(t, checkout, "remote", "add", "origin", "https://github.com/Owner/Repo.git")
-	writeFile(t, filepath.Join(checkout, "README"), "x\n")
-	runGit(t, checkout, "add", "README")
-	runGit(t, checkout, "commit", "-q", "-m", "init")
+	seedGitHead(t, checkout)
 	for _, asked := range []string{"owner/repo", "Owner/Repo"} {
 		if asked == "Owner/Repo" {
 			t.Chdir(checkout)
