@@ -7,10 +7,11 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/gitmoot/gitmoot/internal/db"
-	"github.com/gitmoot/gitmoot/internal/runtime"
+	"github.com/gitmoot/gitmoot/internal/github"
 	"github.com/gitmoot/gitmoot/internal/workflow"
 )
 
@@ -265,14 +266,14 @@ func TestReviewRequestBaseMergeGuardFailsClosedOnRepositoryDiffContextZero(t *te
 
 // #2904: direct foreground `agent review` skips running the reviewer runtime
 // when a blocking changes_requested stands at a base-merge-only head, wakes the
-// requester with the earlier verdict, and respects `--full` to force a fresh run.
+// requester via SubscribeAwaitedFact's write-locked precondition, and respects
+// `--full` to force a fresh run.
 func TestForegroundAgentReviewSkipsBaseMergeWhenBlockingChangesRequestedStands(t *testing.T) {
 	home, store, checkout, _, secondHead := deltaReviewFixture(t)
 	mergedHead := addUnrelatedMainMerge(t, checkout)
 	ctx := context.Background()
 
-	shellCmd := `printf '{"gitmoot_result":{"decision":"approved","summary":"forced full review ran","findings":[],"changes_made":[],"tests_run":["true"],"evidence":"executed"}}\n'`
-	seedDaemonWorkerAgentWithPolicy(t, store, "fg-reviewer", runtime.ShellRuntime, shellCmd, []string{"review"}, "owner/repo", runtime.AutonomyPolicyReadOnly)
+	adapter := installReviewLeadTestAdapter(t, `{"gitmoot_result":{"decision":"approved","summary":"forced full review ran","findings":[],"changes_made":[],"tests_run":["true"],"evidence":"executed"}}`)
 
 	first, failure := runReviewRequestJSON(t, append(deltaReviewBase(home, secondHead), "--role", "joltra")...)
 	if failure != "" {
@@ -285,13 +286,16 @@ func TestForegroundAgentReviewSkipsBaseMergeWhenBlockingChangesRequestedStands(t
 
 	var stdout, stderr bytes.Buffer
 	code := runAgentReview([]string{
-		"fg-reviewer", "re-review after main merge",
+		"only-reviewer", "re-review after main merge",
 		"--foreground", "--repo", "owner/repo", "--pr", "12",
 		"--head-sha", mergedHead, "--branch", "feature/review",
 		"--org-role", "owner", "--home", home, "--json",
 	}, &stdout, &stderr)
 	if code != 0 {
 		t.Fatalf("foreground agent review exit = %d, stderr=%s", code, stderr.String())
+	}
+	if adapter.calls != 0 {
+		t.Fatalf("foreground skip invoked runtime %d times, want 0", adapter.calls)
 	}
 	if got := countReviewJobs(t, store); got != jobsBefore {
 		t.Fatalf("review jobs = %d, want %d (no new review job should exist)", got, jobsBefore)
@@ -313,20 +317,26 @@ func TestForegroundAgentReviewSkipsBaseMergeWhenBlockingChangesRequestedStands(t
 		t.Fatalf("GetAwaitedFact(%d): %v", factID, err)
 	}
 	if fact.State != db.AwaitedFactStateSatisfied {
-		t.Fatalf("foreground awaited fact state = %q, want %q", fact.State, db.AwaitedFactStateSatisfied)
+		t.Fatalf("foreground awaited fact state = %q, want %q (must satisfy through write-locked precondition)", fact.State, db.AwaitedFactStateSatisfied)
+	}
+	if !strings.Contains(fact.ResolutionDetail, first.JobID) || !strings.Contains(fact.ResolutionDetail, "changes_requested") {
+		t.Fatalf("foreground awaited fact resolution = %q, want prior job %s changes_requested", fact.ResolutionDetail, first.JobID)
 	}
 
 	// Explicit --full bypasses the standing-objection guard and executes the runtime.
 	stdout.Reset()
 	stderr.Reset()
 	code = runAgentReview([]string{
-		"fg-reviewer", "force full review",
+		"only-reviewer", "force full review",
 		"--foreground", "--full", "--repo", "owner/repo", "--pr", "12",
 		"--head-sha", mergedHead, "--branch", "feature/review",
 		"--org-role", "owner", "--home", home, "--json",
 	}, &stdout, &stderr)
 	if code != 0 {
 		t.Fatalf("foreground agent review --full exit = %d, stderr=%s", code, stderr.String())
+	}
+	if adapter.calls != 1 {
+		t.Fatalf("foreground --full invoked runtime %d times, want 1", adapter.calls)
 	}
 	var forced map[string]any
 	if err := json.Unmarshal(stdout.Bytes(), &forced); err != nil {
@@ -335,5 +345,72 @@ func TestForegroundAgentReviewSkipsBaseMergeWhenBlockingChangesRequestedStands(t
 	res, _ := forced["result"].(map[string]any)
 	if forced["run_id"] == first.JobID || forced["standing_objection_head"] != nil || res == nil || res["summary"] != "forced full review ran" {
 		t.Fatalf("forced foreground output = %+v, want fresh full review execution", forced)
+	}
+}
+
+// #2904 / #2907-f1: if a concurrent review_requests claim lands at mergedHead
+// after the standing-objection pre-check passes but before the foreground skip
+// commits, SubscribeAwaitedFact's write-locked AbsentReviewRequest precondition
+// rejects the skip and foreground dispatch falls through to a normal review.
+func TestForegroundAgentReviewFallsThroughWhenConcurrentClaimInvalidatesPrecondition(t *testing.T) {
+	home, store, checkout, _, secondHead := deltaReviewFixture(t)
+	mergedHead := addUnrelatedMainMerge(t, checkout)
+	ctx := context.Background()
+
+	adapter := installReviewLeadTestAdapter(t, `{"gitmoot_result":{"decision":"approved","summary":"fell through to fresh review","findings":[],"changes_made":[],"tests_run":["true"],"evidence":"executed"}}`)
+
+	first, failure := runReviewRequestJSON(t, append(deltaReviewBase(home, secondHead), "--role", "joltra")...)
+	if failure != "" {
+		t.Fatal(failure)
+	}
+	saveBlockingChangesRequested(t, store, first.JobID, "P1", []json.RawMessage{
+		json.RawMessage(`{"severity":"P1","state":"open","file":"review.txt","line":1,"title":"blocking bug in review.txt"}`),
+	})
+
+	mergedClaimKey, err := db.ReviewRequestSubjectKey("owner/repo", 12, mergedHead, db.DefaultReviewPurpose)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var (
+		fired    atomic.Bool
+		claimErr error
+	)
+	prevGH := newAgentDispatchGitHubClient
+	newAgentDispatchGitHubClient = func(dir string) github.Client {
+		// resolveStandingBaseMergeObjectionForCLI calls newAgentDispatchGitHubClient("")
+		// AFTER its early GetReviewRequest check passed; inject a concurrent claim
+		// at mergedHead right in that race window.
+		if dir == "" && fired.CompareAndSwap(false, true) {
+			_, _, claimErr = store.ClaimReviewRequest(ctx, mergedClaimKey, "concurrent-review-job", db.DefaultReviewPurpose, "joltra", db.ReviewRequestOwner{})
+		}
+		return prevGH(dir)
+	}
+	t.Cleanup(func() { newAgentDispatchGitHubClient = prevGH })
+
+	var stdout, stderr bytes.Buffer
+	code := runAgentReview([]string{
+		"only-reviewer", "re-review after main merge",
+		"--foreground", "--repo", "owner/repo", "--pr", "12",
+		"--head-sha", mergedHead, "--branch", "feature/review",
+		"--org-role", "owner", "--home", home, "--json",
+	}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("foreground agent review exit = %d, stderr=%s", code, stderr.String())
+	}
+	if claimErr != nil {
+		t.Fatalf("ClaimReviewRequest: %v", claimErr)
+	}
+	if !fired.Load() {
+		t.Fatalf("expected race-window hook to fire during standing-objection evaluation")
+	}
+	if adapter.calls != 1 {
+		t.Fatalf("adapter.calls = %d, want 1 (precondition failure must fall through to normal review)", adapter.calls)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(stdout.Bytes(), &decoded); err != nil {
+		t.Fatalf("decode foreground output: %v\nraw=%s", err, stdout.String())
+	}
+	if decoded["run_id"] == first.JobID || decoded["standing_objection_head"] != nil {
+		t.Fatalf("decoded output = %+v, want normal fresh review after precondition failure", decoded)
 	}
 }

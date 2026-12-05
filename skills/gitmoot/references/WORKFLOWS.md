@@ -128,10 +128,13 @@ refused rather than built under another policy or fetched from GitHub.
    unchanged since the last reviewed head) and that last effective verdict is a
    blocking `changes_requested` with open blocking findings in the pull
    request's untouched diff, Gitmoot skips starting a new review, keeps the
-   pull request blocked, reports that the earlier verdict and its findings
-   still stand, and wakes the requester with that verdict (across `review
-   request`, native follow-up, PR-comment, and foreground `agent review` paths;
-   pass `--full` to force a fresh review). Otherwise — for example after an
+   pull request blocked, and reports that the earlier verdict and its findings
+   still stand: `review request` and foreground `agent review` (with an acting
+   org role) report the standing verdict and wake the requester with it, native
+   follow-up keeps the task in `changes_requested` and records
+   `review_skipped_standing_objection`, and PR-comment review replies on the
+   pull request with the standing findings (pass `--full` to force a fresh
+   review on the CLI or in a PR comment). Otherwise — for example after an
    approval, when the base merge touched every open finding's file, or when
    anything is uncertain — a base-only round is a full review against the merge
    base. It reports only defects in

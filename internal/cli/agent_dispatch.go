@@ -852,16 +852,30 @@ func dispatchLocalAgentJob(ctx context.Context, store *db.Store, request localAg
 			if standing, ok := resolveStandingBaseMergeObjectionForCLI(
 				ctx, store, record, repo, request.PullRequest, request.HeadSHA, wantPurpose, blockingSeverity, request.remoteSource, localDispatchJobRunner(request),
 			); ok {
-				canonicalOK := true
-				if strings.TrimSpace(request.ActingOrgRole) != "" {
-					priorKey, keyErr := db.ReviewRequestSubjectKey(repo.FullName(), request.PullRequest, standing.PriorHead, wantPurpose)
-					if keyErr != nil {
-						canonicalOK = false
-					} else if canonicalJobID, cErr := store.CanonicalReviewVerdictJob(ctx, priorKey); cErr != nil || canonicalJobID != standing.Job.ID {
-						canonicalOK = false
+				var (
+					skipAllowed bool
+					factID      int64
+					holds       []string
+				)
+				if role := strings.TrimSpace(request.ActingOrgRole); role != "" {
+					// Commit the requester's wait under SubscribeAwaitedFact's
+					// write-locked precondition; only skip if the precondition
+					// holds and commits, otherwise fall through to normal dispatch.
+					attachedFactID, attachedHolds, attached, subErr := subscribeStandingBaseMergeObjection(
+						ctx, store, role, repo.FullName(), request.PullRequest, request.HeadSHA,
+						wantPurpose, defaultReviewRequestTTL, blockingSeverity, standing,
+					)
+					if subErr == nil && attached {
+						skipAllowed = true
+						factID = attachedFactID
+						holds = attachedHolds
+					}
+				} else if priorKey, keyErr := db.ReviewRequestSubjectKey(repo.FullName(), request.PullRequest, standing.PriorHead, wantPurpose); keyErr == nil {
+					if canonicalJobID, cErr := store.CanonicalReviewVerdictJob(ctx, priorKey); cErr == nil && canonicalJobID == standing.Job.ID {
+						skipAllowed = true
 					}
 				}
-				if canonicalOK {
+				if skipAllowed {
 					return localAgentJobOutput{
 						JobID:                 standing.Job.ID,
 						State:                 standing.Job.State,
@@ -872,6 +886,8 @@ func dispatchLocalAgentJob(ctx context.Context, store *db.Store, request localAg
 						SelectedActionReason:  request.SelectedActionReason,
 						ExecutionPath:         request.ExecutionPath,
 						Result:                standing.Payload.Result,
+						AwaitedFactID:         factID,
+						SubscriptionHolds:     holds,
 						StandingObjectionHead: standing.PriorHead,
 						StandingFindings:      append([]string(nil), standing.FormattedList...),
 					}, nil

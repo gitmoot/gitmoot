@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/gitmoot/gitmoot/internal/config"
 	"github.com/gitmoot/gitmoot/internal/db"
@@ -134,6 +135,52 @@ func resolveStandingBaseMergeObjectionForCLI(
 	)
 }
 
+// subscribeStandingBaseMergeObjection commits the requester's awaited-fact wait
+// against standing.PriorHead under SubscribeAwaitedFact's write-locked
+// precondition: no review_requests claim at head, and
+// StandingBaseMergeObjectionStillHolds against the canonical verdict job at
+// standing.PriorHead.
+//
+// When the precondition fails, nothing is written and attached=false with nil
+// error so the caller falls through to a normal review dispatch (#2904).
+func subscribeStandingBaseMergeObjection(
+	ctx context.Context,
+	store *db.Store,
+	role string,
+	repo string,
+	pullRequest int,
+	head string,
+	claimPurpose string,
+	ttl time.Duration,
+	blockingSeverity string,
+	standing workflow.StandingBaseMergeObjection,
+) (factID int64, holds []string, attached bool, err error) {
+	headClaimKey, err := db.ReviewRequestSubjectKey(repo, pullRequest, head, claimPurpose)
+	if err != nil {
+		return 0, nil, false, err
+	}
+	pre := &db.AwaitedFactPrecondition{
+		Repo:                repo,
+		PullRequest:         pullRequest,
+		AbsentReviewRequest: headClaimKey,
+		Check: func(canonicalJobID string, jobs []db.Job) bool {
+			return workflow.StandingBaseMergeObjectionStillHolds(
+				jobs, repo, pullRequest, head, claimPurpose, blockingSeverity, standing, canonicalJobID,
+			)
+		},
+	}
+	factID, holds, err = subscribeRoleToReviewVerdictWhen(
+		ctx, store, role, repo, pullRequest, standing.PriorHead, claimPurpose, ttl, pre,
+	)
+	if errors.Is(err, db.ErrAwaitedFactPreconditionFailed) {
+		return 0, nil, false, nil
+	}
+	if err != nil {
+		return 0, nil, false, err
+	}
+	return factID, holds, true, nil
+}
+
 // finishStandingObjectionAttach reports a standing blocking changes_requested
 // verdict at standing.PriorHead without creating a claim or enqueuing a review
 // at output.HeadSHA, and subscribes the requester to the prior head's verdict
@@ -152,29 +199,15 @@ func finishStandingObjectionAttach(
 	claimPurpose string,
 	blockingSeverity string,
 ) (result reviewRequestOutput, attached bool, err error) {
-	head := output.HeadSHA
-	headClaimKey, err := db.ReviewRequestSubjectKey(output.Repo, output.PullRequest, head, claimPurpose)
-	if err != nil {
-		return reviewRequestOutput{}, false, err
-	}
-	pre := &db.AwaitedFactPrecondition{
-		Repo:                output.Repo,
-		PullRequest:         output.PullRequest,
-		AbsentReviewRequest: headClaimKey,
-		Check: func(canonicalJobID string, jobs []db.Job) bool {
-			return workflow.StandingBaseMergeObjectionStillHolds(
-				jobs, output.Repo, output.PullRequest, head, claimPurpose, blockingSeverity, standing, canonicalJobID,
-			)
-		},
-	}
-	factID, holds, err := subscribeRoleToReviewVerdictWhen(
-		ctx, store, opts.role, output.Repo, output.PullRequest, standing.PriorHead, claimPurpose, opts.ttl, pre,
+	factID, holds, attached, err := subscribeStandingBaseMergeObjection(
+		ctx, store, opts.role, output.Repo, output.PullRequest, output.HeadSHA,
+		claimPurpose, opts.ttl, blockingSeverity, standing,
 	)
-	if errors.Is(err, db.ErrAwaitedFactPreconditionFailed) {
-		return output, false, nil
-	}
 	if err != nil {
 		return reviewRequestOutput{}, false, err
+	}
+	if !attached {
+		return output, false, nil
 	}
 	output.State = reviewRequestVerdictExists
 	output.Verdict = "changes_requested"

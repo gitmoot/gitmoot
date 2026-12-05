@@ -512,10 +512,23 @@ func runAgentReview(args []string, stdout, stderr io.Writer) int {
 // subscription is indistinguishable from a working one until the wait expires.
 func attachReviewVerdictWait(output *localAgentJobOutput, options agentRunOptions, stderr io.Writer) {
 	role := strings.TrimSpace(options.orgRole)
-	head := strings.TrimSpace(options.headSHA)
 	if strings.TrimSpace(output.StandingObjectionHead) != "" {
-		head = strings.TrimSpace(output.StandingObjectionHead)
+		// Standing-objection skips attach their wait inside dispatchLocalAgentJob
+		// under SubscribeAwaitedFact's write-locked precondition (#2904); never
+		// re-subscribe here without that precondition.
+		if output.AwaitedFactID != 0 || len(output.SubscriptionHolds) > 0 {
+			return
+		}
+		if role == "" {
+			output.SubscriptionHolds = append(output.SubscriptionHolds,
+				"no --org-role, so nobody is subscribed to this verdict: it will have to be relayed by hand")
+		} else {
+			output.SubscriptionHolds = append(output.SubscriptionHolds,
+				fmt.Sprintf("standing-objection skip did not attach a verdict wait for %s", role))
+		}
+		return
 	}
+	head := strings.TrimSpace(options.headSHA)
 	switch {
 	case role == "":
 		output.SubscriptionHolds = append(output.SubscriptionHolds,
