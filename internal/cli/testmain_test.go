@@ -129,12 +129,32 @@ func TestMain(m *testing.M) {
 			return path
 		}
 	}
-	code := m.Run()
-	if tempRoot != "" {
-		if err := removeTestTempRoot(tempRoot); err != nil {
-			fmt.Fprintf(os.Stderr, "clean test temp root: %v\n", err)
+	// The stub directory is created once, under TMPDIR as it is now, and
+	// teardown removes it through a handle on the directory it was made in:
+	// tests may move TMPDIR and an alias may disappear, so cleanup never
+	// resolves TMPDIR again.
+	ghInstall, err := isolateTestsFromGitHub(os.TempDir())
+	// One teardown for both exits. The owned short root contains the stub
+	// directory, so removing it removes both; without one, only the stub
+	// directory is removed from the shared temp dir.
+	teardown := func() {
+		if tempRoot != "" {
+			if err := removeTestTempRoot(tempRoot); err != nil {
+				fmt.Fprintf(os.Stderr, "clean test temp root: %v\n", err)
+			}
+			return
+		}
+		if err := ghInstall.remove(); err != nil {
+			fmt.Fprintf(os.Stderr, "clean gh stub dir: %v\n", err)
 		}
 	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "isolate tests from GitHub: %v\n", err)
+		teardown()
+		os.Exit(1)
+	}
+	code := m.Run()
+	teardown()
 	if err := cleanupSharedGitmootTestBinary(); err != nil {
 		fmt.Fprintf(os.Stderr, "clean shared gitmoot test binary: %v\n", err)
 		if code == 0 {
@@ -142,6 +162,196 @@ func TestMain(m *testing.M) {
 		}
 	}
 	os.Exit(code)
+}
+
+// hermeticGHStubMarker is what the stub prints; setup and the guard test check
+// for it before trusting that `gh` is the stub.
+const hermeticGHStubMarker = "disabled under go test (#2918)"
+
+// hermeticGHStub answers every `gh` invocation the way an unreachable,
+// unauthenticated GitHub would: a non-zero exit and nothing on stdout.
+const hermeticGHStub = "#!/bin/sh\necho 'gh: " + hermeticGHStubMarker + ": tests must install a fake gh or inject a runner' >&2\nexit 1\n"
+
+// hermeticGHPath is the stub this process installed; the guard test checks
+// that `gh` resolves to it before executing anything.
+var hermeticGHPath string
+
+// hermeticGHDirPrefix names the per-process stub directory under the temp root.
+const hermeticGHDirPrefix = "gh-hermetic-"
+
+// hermeticGHInstall is one installed stub directory. Cleanup goes through a
+// handle on the temp root it was made in, so it needs neither TMPDIR nor the
+// alias it was spelled by, nor a physical path that may be too long to name.
+type hermeticGHInstall struct {
+	root *os.Root // the temp root, opened by the spelling the stub was made under
+	name string   // the stub directory's name inside root
+	dir  string   // the stub directory as PATH spells it
+}
+
+// remove deletes the stub directory. name is computed, so only a single
+// element carrying the stub prefix is removed; anything else is refused.
+func (inst *hermeticGHInstall) remove() error {
+	if inst == nil || inst.root == nil {
+		return nil
+	}
+	root := inst.root
+	inst.root = nil
+	if !strings.HasPrefix(inst.name, hermeticGHDirPrefix) || filepath.Base(inst.name) != inst.name {
+		return errors.Join(fmt.Errorf("refusing to remove %q: not a %s* directory name", inst.name, hermeticGHDirPrefix), root.Close())
+	}
+	return errors.Join(root.RemoveAll(inst.name), root.Close())
+}
+
+// isolateTestsFromGitHub keeps the package's tests off real GitHub (#2918).
+// Many paths exec `gh` by name (the github client runner, doctor, update,
+// remote review source), and tests that drive them against fake repositories
+// were spending the operator's shared REST quota on 404s. Two layers:
+//   - a failing gh stub first on PATH, so `gh` resolves to it unless a test
+//     prepends its own fake, which still wins;
+//   - no GitHub credential: an empty GH_CONFIG_DIR and no token variables, so a
+//     test that rebuilds PATH and reaches the real binary is unauthenticated
+//     and cannot spend the operator's quota.
+//
+// The directory is fresh for each process (os.MkdirTemp): root may be shared
+// by concurrent test binaries when no private temp root could be made, and a
+// shared stub is rewritten under a running exec ("text file busy") and keeps
+// whatever config an earlier run left. Each spelling of root that can carry
+// the stub is tried in turn until one installs and checks out.
+//
+// Tests that need a credential or a gh answer set them with t.Setenv.
+func isolateTestsFromGitHub(root string) (*hermeticGHInstall, error) {
+	candidates, err := tempRootPATHSpellings(root)
+	if err != nil {
+		return nil, err
+	}
+	basePATH := os.Getenv("PATH")
+	var errs []error
+	for _, candidate := range candidates {
+		inst, err := installHermeticGH(candidate, basePATH)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", candidate, err))
+			continue
+		}
+		hermeticGHPath = filepath.Join(inst.dir, "bin", "gh")
+		if err := os.Setenv("GH_CONFIG_DIR", filepath.Join(inst.dir, "config")); err != nil {
+			return inst, err
+		}
+		if err := os.Setenv("GH_PROMPT_DISABLED", "1"); err != nil {
+			return inst, err
+		}
+		for _, name := range []string{"GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"} {
+			if err := os.Unsetenv(name); err != nil {
+				return inst, err
+			}
+		}
+		return inst, nil
+	}
+	return nil, errors.Join(errs...)
+}
+
+// installHermeticGH makes a stub directory under candidate and puts its bin
+// first on PATH, after checking what a child process actually sees: a
+// spelling can name the stub here and nothing for a child in another working
+// directory (/proc/self/cwd, directly or through a link), so the stub is run
+// from its config directory and must answer as the stub. A failed attempt is
+// removed and PATH is left as it was.
+func installHermeticGH(candidate, basePATH string) (*hermeticGHInstall, error) {
+	spelled, err := os.MkdirTemp(candidate, hermeticGHDirPrefix)
+	if err != nil {
+		return nil, err
+	}
+	handle, err := os.OpenRoot(candidate)
+	if err != nil {
+		return nil, errors.Join(err, os.Remove(spelled))
+	}
+	inst := &hermeticGHInstall{root: handle, name: filepath.Base(spelled), dir: spelled}
+	fail := func(err error) (*hermeticGHInstall, error) {
+		return nil, errors.Join(err, inst.remove())
+	}
+	bin, configDir := filepath.Join(spelled, "bin"), filepath.Join(spelled, "config")
+	if err := os.Mkdir(bin, 0o755); err != nil {
+		return fail(err)
+	}
+	if err := os.Mkdir(configDir, 0o700); err != nil {
+		return fail(err)
+	}
+	stub := filepath.Join(bin, "gh")
+	if err := os.WriteFile(stub, []byte(hermeticGHStub), 0o755); err != nil {
+		return fail(err)
+	}
+	check := exec.Command(stub)
+	check.Dir = configDir
+	if out, _ := check.CombinedOutput(); !strings.Contains(string(out), hermeticGHStubMarker) {
+		return fail(fmt.Errorf("stub %s does not run from another working directory: %q", stub, out))
+	}
+	if err := os.Setenv("PATH", bin+string(os.PathListSeparator)+basePATH); err != nil {
+		return fail(err)
+	}
+	if resolved, err := exec.LookPath("gh"); err != nil || resolved != stub {
+		return fail(errors.Join(fmt.Errorf("gh resolves to %q (err %v), not the stub %q", resolved, err, stub), os.Setenv("PATH", basePATH)))
+	}
+	return inst, nil
+}
+
+// tempRootPATHSpellings returns the spellings of a temp root that can carry
+// the stub on PATH (#2923 review), best first. A spelling qualifies only if it
+// names the directory the kernel opens for root (os.SameFile), contains no
+// PATH list separator (it would split into two entries), and does not start
+// with /proc/ (/proc/self/cwd names a different directory for a child in
+// another working directory). Two are considered:
+//   - the physical path, which is stable for every child. The kernel resolves
+//     a relative root against the PHYSICAL working directory and a `..` after
+//     a symlink against the link's target; EvalSymlinks expands each link
+//     before the next `..`, and a relative root is joined uncleaned to getcwd.
+//   - the lexically cleaned spelling, anchored to that working directory, so
+//     an operator's alias stays usable when its target carries the separator
+//     or is too long for the stub's name.
+//
+// None qualifying is refused, before any test runs.
+func tempRootPATHSpellings(root string) ([]string, error) {
+	want, err := os.Stat(root)
+	if err != nil {
+		return nil, err
+	}
+	path := root
+	if !filepath.IsAbs(path) {
+		cwd, err := syscall.Getwd()
+		if err != nil {
+			// A physical cwd past PATH_MAX is still reachable through the
+			// short absolute spelling the shell recorded, if it names the
+			// same directory; the candidates below are re-checked against root.
+			pwd := os.Getenv("PWD")
+			dot, dotErr := os.Stat(".")
+			info, pwdErr := os.Stat(pwd)
+			if !filepath.IsAbs(pwd) || dotErr != nil || pwdErr != nil || !os.SameFile(info, dot) {
+				return nil, err
+			}
+			cwd = pwd
+		}
+		path = cwd + string(os.PathSeparator) + path
+	}
+	// The physical spelling is one candidate, not a precondition: expanding a
+	// short alias can exceed PATH_MAX while the alias itself stays usable.
+	candidates := []string{filepath.Clean(path)}
+	physical, physicalErr := filepath.EvalSymlinks(path)
+	if physicalErr == nil {
+		candidates = []string{physical, filepath.Clean(path)}
+	}
+	var spellings []string
+	for _, spelling := range candidates {
+		if slices.Contains(spellings, spelling) || strings.ContainsRune(spelling, os.PathListSeparator) ||
+			strings.HasPrefix(spelling, "/proc/") {
+			continue
+		}
+		if info, err := os.Stat(spelling); err != nil || !os.SameFile(info, want) {
+			continue
+		}
+		spellings = append(spellings, spelling)
+	}
+	if len(spellings) == 0 {
+		return nil, errors.Join(fmt.Errorf("temp root %q has no spelling PATH can carry the gh stub in (it contains the PATH list separator %q or depends on the working directory); set TMPDIR to a plain absolute path", root, os.PathListSeparator), physicalErr)
+	}
+	return spellings, nil
 }
 
 // makeShortTestTempRoot makes <parent>/gt<8 hex> under the first parent that
