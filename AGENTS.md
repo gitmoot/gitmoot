@@ -537,7 +537,15 @@ self-merge conditional on all six checks below:
 
 1. The PR is OPEN, MERGEABLE, and CLEAN. Every check has succeeded; none is
    pending or failing.
-2. A review has succeeded with `decision=approved` at the current PR head.
+2. A review has succeeded at the current PR head with an approving EFFECTIVE
+   decision: either a raw `decision=approved`, or a `changes_requested` that the
+   round cap, the stop round or the blocking-severity threshold folded to
+   approval (owner decision 2026-12-05, jarvis message 617101). A folded
+   verdict qualifies only when no P0 or P1 finding remains open, and its
+   remaining P2/P3 findings must exist as follow-up issues; name the fold and
+   those issues in the merge note. Since #2925 the awaited fact and the
+   `gitmoot/review-level` status label a fold as
+   `approved (folded from changes_requested…)`, never as a bare approval.
 3. The verdict has non-empty `tests_run`; an evidence-free approval does not
    qualify.
 4. The reviewer is neither the implementer nor the lead. One independent
