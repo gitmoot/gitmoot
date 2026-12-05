@@ -34,7 +34,7 @@ func TestApplyReviewPolicyOffByDefault(t *testing.T) {
 		t.Fatal(err)
 	}
 	var engine workflow.Engine
-	applyReviewPolicy(&engine, root)
+	applyReviewPolicy(&engine, rootConfigFile(root))
 	if engine.NativeReviewFanoutEnabled == nil || engine.NativeReviewFanoutEnabled("owner/repo") {
 		t.Fatal("applyReviewPolicy must install native fanout OFF when [review] is absent")
 	}
@@ -54,7 +54,7 @@ func TestApplyReviewPolicyEnabledFromConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	var engine workflow.Engine
-	applyReviewPolicy(&engine, root)
+	applyReviewPolicy(&engine, rootConfigFile(root))
 	if engine.NativeReviewFanoutEnabled == nil || !engine.NativeReviewFanoutEnabled("owner/on") {
 		t.Fatal("global native_fanout_enabled = true was not applied")
 	}
@@ -80,7 +80,7 @@ func TestApplyReviewPolicyInvalidSeverityRetainsValidSafetyPolicy(t *testing.T) 
 		t.Fatal(err)
 	}
 	var engine workflow.Engine
-	applyReviewPolicy(&engine, root)
+	applyReviewPolicy(&engine, rootConfigFile(root))
 
 	if engine.NativeReviewFanoutEnabled == nil || !engine.NativeReviewFanoutEnabled("owner/repo") {
 		t.Fatal("invalid threshold discarded valid native fanout policy")
@@ -101,7 +101,7 @@ func TestApplyReviewPolicyMalformedNonSeverityFieldFailsClosed(t *testing.T) {
 		t.Fatal(err)
 	}
 	var engine workflow.Engine
-	applyReviewPolicy(&engine, root)
+	applyReviewPolicy(&engine, rootConfigFile(root))
 
 	if engine.NativeReviewFanoutEnabled == nil || engine.NativeReviewFanoutEnabled("owner/repo") {
 		t.Fatal("malformed review config must leave native fanout off")
@@ -123,7 +123,7 @@ func TestApplyReviewPolicyInvalidRepoSeverityOverridesPermissiveGlobal(t *testin
 		t.Fatal(err)
 	}
 	var engine workflow.Engine
-	applyReviewPolicy(&engine, root)
+	applyReviewPolicy(&engine, rootConfigFile(root))
 
 	if got := engine.ReviewBlockingSeverity("owner/ordinary"); got != reviewseverity.P1 {
 		t.Fatalf("ordinary repository blocking severity = %q, want global P1", got)
@@ -137,12 +137,12 @@ func TestApplyReviewPolicyInvalidRepoSeverityOverridesPermissiveGlobal(t *testin
 }
 
 func TestApplyReviewPolicyEmptyHomeIsOff(t *testing.T) {
-	// applyReviewPolicy("") resolves config.DefaultPaths() from $HOME, so without
-	// this the assertions below read the operator's live ~/.gitmoot/config.toml
-	// and a host with [review] set turns the whole package red (#1924).
+	// An empty root resolves config.DefaultPaths() from $HOME, so without this
+	// the assertions below read the operator's live ~/.gitmoot/config.toml and
+	// a host with [review] set turns the whole package red (#1924).
 	t.Setenv("HOME", t.TempDir())
 	var engine workflow.Engine
-	applyReviewPolicy(&engine, "")
+	applyReviewPolicy(&engine, rootConfigFile(""))
 	if engine.NativeReviewFanoutEnabled == nil || engine.NativeReviewFanoutEnabled("owner/repo") {
 		t.Fatal("empty home must resolve native fanout OFF")
 	}

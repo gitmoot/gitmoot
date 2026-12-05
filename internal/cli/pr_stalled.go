@@ -392,14 +392,17 @@ type prStalledEnv struct {
 	configuredLevel func(repo string) string
 }
 
+// newPRStalledEnv takes the resolved <home>/.gitmoot root (config.Paths.Home),
+// not a raw --home: its review policy is read from rootConfigFile(home).
 func newPRStalledEnv(ctx context.Context, store *db.Store, home string, gh prStalledGitHub) *prStalledEnv {
 	env := &prStalledEnv{gh: gh}
-	// One parse serves both rules: blocking severity follows loadReviewConfig's
-	// fallback, while the level keeps its own error boundary, so an unrelated
-	// field error that resets the review policy cannot drop it.
+	// One parse serves both rules: blocking severity follows
+	// loadReviewConfigFile's fallback, while the level keeps its own error
+	// boundary, so an unrelated field error that resets the review policy
+	// cannot drop it.
 	parsed := config.ReviewConfig{}
 	reviewConfig := config.ReviewConfig{Global: config.DefaultReviewPolicy()}
-	if configFile := resolveConfigFile(home); configFile != "" {
+	if configFile := rootConfigFile(home); configFile != "" {
 		var err error
 		parsed, err = config.LoadReviewConfig(config.Paths{ConfigFile: configFile})
 		reviewConfig = reviewPolicyConfig(parsed, err)

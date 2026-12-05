@@ -203,7 +203,7 @@ func writeFindingsAdvisoryConfig(t *testing.T, home, repo string) {
 	}
 	// PRECONDITION: the fixture must actually declare advisory through the same
 	// loader production uses, or the test passes for the wrong reason.
-	if !loadReviewConfig(home).For(repo).FindingsAreAdvisory() {
+	if !loadReviewConfigFile(storeConfigFile(home)).For(repo).FindingsAreAdvisory() {
 		t.Fatalf("fixture config does not read back as advisory for %s, so this test cannot exercise the waiver", repo)
 	}
 }
