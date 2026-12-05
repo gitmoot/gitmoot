@@ -128,12 +128,15 @@ refused rather than built under another policy or fetched from GitHub.
    review is always full). The reviewer then reads
    everything the base brought in, traces its effect on the lines the pull
    request adds or changes (a callee or data shape the base changed matters
-   even in a file the pull request never touched), and still records a normal
-   verdict at the exact head. A delta reviewer that finds anything new, or
-   cannot bound the base change's effect, does not decide the round: the
-   round escalates to a full review at the same head in the same round, and
-   only that review's verdict counts. `gitmoot run watch` on the delta run
-   reports the escalation and follows the full review to its end. Any other
+   even in a file the pull request never touched). It decides the round only
+   by approving with no findings and with checks it actually executed (a
+   static-only result does not count). Any other outcome, including one that
+   finds anything new, cannot bound the base change's effect, or never
+   produces a valid result, escalates: the delta run ends as `escalated`
+   (no verdict, not a failure), and a full review at the same head in the
+   same round replaces it; only that review's verdict counts.
+   `gitmoot run watch` on the delta run reports the escalation and follows
+   the full review to its end. Any other
    round that only merged the base in, with nothing proven to have moved, is
    a full review against the merge base. A review
    reports only defects in lines the pull request adds or changes; anything
