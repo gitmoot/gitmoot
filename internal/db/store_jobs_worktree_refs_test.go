@@ -235,6 +235,8 @@ func TestListJobWorktreeRefsDefersSQLiteMisreadsToEncodingJSON2913(t *testing.T)
 		"nul-in-key":        `{"worktree_path\u0000evil":"/w/other"}`,
 		"raw-nul-trailer":   `{"worktree_path":"/w/a"}` + "\x00junk",
 		"raw-nul-duplicate": `{"worktree_path":"/w/a"` + "\x00" + `,"worktree_path":"/w/b"}`,
+		// The old LIKE's '_' wildcard admitted this row through the prompt.
+		"like-wildcard-only": `{"prompt":"worktree-path","\u0077orktree_path":"/w/owner"}`,
 	}
 	for id, payload := range cases {
 		insertWorktreeRefJob(t, store, id, "running", payload)
@@ -259,10 +261,28 @@ func TestListJobWorktreeRefsDefersSQLiteMisreadsToEncodingJSON2913(t *testing.T)
 // historical index entry.
 func TestListJobWorktreeRefsPlans2913(t *testing.T) {
 	store := openStoreOperationsTestStore(t)
+	// The r2 review's shape: a large history with a few hints, analyzed, so
+	// the planner has the statistics that made it prefer the hint index.
+	if _, err := store.db.ExecContext(context.Background(), `
+WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 40000)
+INSERT INTO jobs (id, agent, type, state, payload, created_at, updated_at)
+SELECT 'plan-' || i, 'a', 'review', 'succeeded',
+	CASE WHEN i % 100 = 0 THEN '{"worktree_path":"/w/' || i || '"}' ELSE '{"prompt":"x"}' END,
+	'2026-09-01 00:00:00', '2026-09-02 00:00:00'
+FROM n`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.ExecContext(context.Background(), `ANALYZE`); err != nil {
+		t.Fatal(err)
+	}
 	if plan := explainPlan(t, store, listJobWorktreeRefsFullSQL, int64(math.MinInt64)); !strings.Contains(plan, "idx_jobs_worktree_ref_hint") {
 		t.Errorf("full read does not use the hint index:\n%s", plan)
 	}
-	if plan := explainPlan(t, store, listJobWorktreeRefsAfterSQL, int64(7)); !strings.Contains(plan, "INTEGER PRIMARY KEY (rowid>?)") {
+	var last int64
+	if err := store.db.QueryRowContext(context.Background(), `SELECT max(rowid) FROM jobs`).Scan(&last); err != nil {
+		t.Fatal(err)
+	}
+	if plan := explainPlan(t, store, listJobWorktreeRefsAfterSQL, last); !strings.Contains(plan, "INTEGER PRIMARY KEY (rowid>?)") {
 		t.Errorf("incremental read does not seek by rowid:\n%s", plan)
 	}
 }

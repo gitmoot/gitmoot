@@ -3476,10 +3476,13 @@ func annotateJobInsertConflict(jobID string, err error) error {
 // column for the few new rows.
 const (
 	listJobWorktreeRefsColumns = `SELECT rowid, id, state, updated_at, created_at, worktree_ref_hint,
-	CASE WHEN worktree_ref_hint = '?' THEN payload END FROM jobs`
-	listJobWorktreeRefsFullSQL = listJobWorktreeRefsColumns + `
+	CASE WHEN worktree_ref_hint = '?' THEN payload END`
+	listJobWorktreeRefsFullSQL = listJobWorktreeRefsColumns + ` FROM jobs
 	WHERE +rowid > ? AND worktree_ref_hint IS NOT NULL AND worktree_ref_hint != ''`
-	listJobWorktreeRefsAfterSQL = listJobWorktreeRefsColumns + `
+	// NOT INDEXED keeps the incremental read on its rowid seek: after ANALYZE
+	// the planner otherwise prefers walking every historical hint entry
+	// (#2942 review r2). It still permits the INTEGER PRIMARY KEY range.
+	listJobWorktreeRefsAfterSQL = listJobWorktreeRefsColumns + ` FROM jobs NOT INDEXED
 	WHERE rowid > ? AND worktree_ref_hint IS NOT NULL AND worktree_ref_hint != ''`
 )
 

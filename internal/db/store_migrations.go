@@ -3561,16 +3561,18 @@ CREATE INDEX IF NOT EXISTS idx_jobs_repo_pr_created ON jobs(repo, pull_request, 
 	//     onto a letter of the key;
 	//   - valid JSON with a top-level string value of printable ASCII, which
 	//     both decoders unescape identically; '?' itself is excluded.
-	// Every other row that mentions the key in any ASCII case, and every row
+	// Every other row the old prefilter admitted (payload LIKE
+	// '%worktree_path%', where '_' matches any character), and every row
 	// with a raw NUL, is '?', which the store decodes with encoding/json, so
-	// the set read contains the old LIKE prefilter's. json_valid guards the
-	// extraction, because an index computes the column at write time and
-	// json_extract fails on malformed JSON.
+	// the set read contains the old LIKE prefilter's. A row the LIKE admits
+	// only through the wildcard has no literal key, fails the count, and is
+	// '?'. json_valid guards the extraction, because an index computes the
+	// column at write time and json_extract fails on malformed JSON.
 	`
 ALTER TABLE jobs ADD COLUMN worktree_ref_hint TEXT GENERATED ALWAYS AS (
 	CASE
 	WHEN instr(CAST(payload AS BLOB), x'00') > 0 THEN '?'
-	WHEN instr(lower(payload), 'worktree_path') = 0 THEN NULL
+	WHEN payload NOT LIKE '%worktree_path%' THEN NULL
 	WHEN length(payload) - length(replace(lower(payload), 'worktree_path', '')) = 13
 		AND NOT (payload GLOB '*\u00[4-7][0-9a-fA-F]*')
 		AND instr(payload, '\u0000') = 0
