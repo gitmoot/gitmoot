@@ -154,26 +154,29 @@ func lowRiskReviewLevel(home string, gh lowRiskReviewLevelGitHub, judge func() r
 // pull request at the head cannot be read and could change the status, the
 // status is left as it is.
 func publishLowRiskReviewLevel(ctx context.Context, gh lowRiskReviewLevelGitHub, home string, repo github.Repository, pr int, decision reviewlevel.Decision) {
-	shown, err := sharedHeadReviewLevel(ctx, gh, home, repo, pr, decision)
+	shown, shownPR, err := sharedHeadReviewLevel(ctx, gh, home, repo, pr, decision)
 	if err != nil {
 		log.Printf("low-risk merge gate: skipping %s status for %s#%d: %v", reviewLevelStatusContext, repo.FullName(), pr, err)
 		return
 	}
-	description := reviewLevelStatusDescription(shown)
+	// The state comes from the same rule `review level` posts (#2908): a level-3
+	// head is pending until a tested approval of the shown pull request settles
+	// there. Writing success here would undo that on every poll.
+	state, description := reviewLevelStatus(ctx, home, repo.FullName(), shownPR, shown)
 	if current, err := gh.GetCombinedStatus(ctx, repo, decision.HeadSHA); err == nil {
 		for _, status := range current.Statuses {
 			if status.Context != reviewLevelStatusContext {
 				continue
 			}
 			// The combined status carries the newest status per context.
-			if status.State == "success" && status.Description == description {
+			if status.State == state && status.Description == description {
 				return
 			}
 			break
 		}
 	}
 	if _, err := gh.CreateCommitStatus(ctx, github.CommitStatusInput{
-		Repo: repo, SHA: decision.HeadSHA, State: "success",
+		Repo: repo, SHA: decision.HeadSHA, State: state,
 		Context: reviewLevelStatusContext, Description: description,
 	}); err != nil {
 		log.Printf("low-risk merge gate: could not post %s status for %s#%d: %v", reviewLevelStatusContext, repo.FullName(), pr, err)
@@ -198,19 +201,21 @@ func publishLowRiskReviewLevel(ctx context.Context, gh lowRiskReviewLevelGitHub,
 // the status alone: an unknown neither replaces a stricter status nor restores
 // a stale one. A configured decision is shown as is, since the policy covers
 // every pull request of the repository. An unreadable record leaves this pull
-// request's decision.
-func sharedHeadReviewLevel(ctx context.Context, gh lowRiskReviewLevelGitHub, home string, repo github.Repository, pr int, decision reviewlevel.Decision) (reviewlevel.Decision, error) {
+// request's decision. shownPR is the pull request whose decision is shown:
+// approval at the head is judged for that pull request (#2908), so a sibling's
+// approval never greens a stricter pull request's status.
+func sharedHeadReviewLevel(ctx context.Context, gh reviewLevelGitHubClient, home string, repo github.Repository, pr int, decision reviewlevel.Decision) (shown reviewlevel.Decision, shownPR int, err error) {
 	if decision.Source == reviewlevel.SourceConfig {
-		return decision, nil
+		return decision, pr, nil
 	}
 	atHead := map[int]reviewLevelLogEntry{}
-	err := scanReviewLevelLog(home, func(entry reviewLevelLogEntry) {
+	err = scanReviewLevelLog(home, func(entry reviewLevelLogEntry) {
 		if entry.PR != pr && strings.EqualFold(strings.TrimSpace(entry.Repo), repo.FullName()) && judgedEntryAtHead(entry, decision.HeadSHA) {
 			atHead[entry.PR] = entry
 		}
 	})
 	if err != nil {
-		return decision, nil
+		return decision, pr, nil
 	}
 	compare := func(aPR int, aLevel string, bPR int, bLevel string) int {
 		if c := cmp.Compare(reviewlevel.Rank(bLevel), reviewlevel.Rank(aLevel)); c != 0 {
@@ -230,13 +235,13 @@ func sharedHeadReviewLevel(ctx context.Context, gh lowRiskReviewLevelGitHub, hom
 	for _, other := range candidates {
 		pull, err := gh.GetPullRequest(ctx, repo, int64(other))
 		if err != nil {
-			return decision, fmt.Errorf("read sibling pull request #%d: %w", other, err)
+			return decision, pr, fmt.Errorf("read sibling pull request #%d: %w", other, err)
 		}
 		if strings.EqualFold(pull.State, "open") && strings.EqualFold(strings.TrimSpace(pull.HeadSHA), decision.HeadSHA) {
-			return atHead[other].Decision, nil
+			return atHead[other].Decision, other, nil
 		}
 	}
-	return decision, nil
+	return decision, pr, nil
 }
 
 // failedClosed reports a recorded level 3 that judged nothing; the gate asks

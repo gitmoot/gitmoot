@@ -23,6 +23,7 @@ import (
 	"github.com/gitmoot/gitmoot/internal/jev"
 	"github.com/gitmoot/gitmoot/internal/keychain"
 	"github.com/gitmoot/gitmoot/internal/reviewlevel"
+	"github.com/gitmoot/gitmoot/internal/workflow"
 )
 
 const (
@@ -157,16 +158,117 @@ func decideReviewLevel(ctx context.Context, home string, repo github.Repository,
 	if !publish {
 		return decision, nil
 	}
+	// The head shows the strictest open pull request's decision there, judged
+	// for that pull request (#2908); an unreadable sibling leaves it as it is.
+	shown, shownPR, err := sharedHeadReviewLevel(ctx, gh, home, repo, pr, decision)
+	if err != nil {
+		fmt.Fprintf(warn, "warning: left the %s status as it is: %v\n", reviewLevelStatusContext, err)
+		return decision, nil
+	}
+	state, description := reviewLevelStatus(ctx, home, repo.FullName(), shownPR, shown)
 	if _, err := gh.CreateCommitStatus(ctx, github.CommitStatusInput{
 		Repo:        repo,
 		SHA:         decision.HeadSHA,
-		State:       "success",
+		State:       state,
 		Context:     reviewLevelStatusContext,
-		Description: reviewLevelStatusDescription(decision),
+		Description: description,
 	}); err != nil {
 		fmt.Fprintf(warn, "warning: could not post %s status: %v\n", reviewLevelStatusContext, err)
 	}
 	return decision, nil
+}
+
+// reviewLevelStatus is the gitmoot/review-level state and description for
+// decision (#2908). Level 1 and 2 are success. Level 3 is success only once
+// the head carries an approved, tested review (workflow.ReviewApprovalAtHead),
+// and pending otherwise, so a required check holds the merge until then. An
+// unreadable store reads as pending: the status must not pass on no evidence.
+func reviewLevelStatus(ctx context.Context, home, repo string, pr int, decision reviewlevel.Decision) (state, description string) {
+	if decision.Level != reviewlevel.LevelRequired {
+		return "success", reviewLevelStatusDescription(decision)
+	}
+	err := withStore(home, func(store *db.Store) error {
+		state, description = reviewLevelStatusFromStore(ctx, store, home, repo, pr, decision)
+		return nil
+	})
+	if err != nil {
+		return "pending", truncateStatusDescription(reviewLevelStatusDescription(decision) + "; waiting: reviews unreadable (" + err.Error() + ")")
+	}
+	return state, description
+}
+
+// reviewLevelStatusFromStore is reviewLevelStatus over an open store.
+func reviewLevelStatusFromStore(ctx context.Context, store *db.Store, home, repo string, pr int, decision reviewlevel.Decision) (state, description string) {
+	if decision.Level != reviewlevel.LevelRequired {
+		return "success", reviewLevelStatusDescription(decision)
+	}
+	jobs, err := store.ListReviewJobsForPullRequest(ctx, repo, pr)
+	var approval workflow.HeadApproval
+	if err == nil {
+		severity := loadReviewConfigFile(storeConfigFile(home)).For(repo).BlockingSeverity
+		approval, err = workflow.ReviewApprovalAtHead(jobs, repo, pr, decision.HeadSHA, severity)
+	}
+	description = reviewLevelStatusDescription(decision)
+	switch {
+	case err != nil:
+		return "pending", truncateStatusDescription(description + "; waiting: reviews unreadable (" + err.Error() + ")")
+	case approval.Approved:
+		return "success", truncateStatusDescription(description + "; approved by " + approval.JobID)
+	default:
+		return "pending", truncateStatusDescription(description + "; waiting: " + approval.Reason)
+	}
+}
+
+// refreshReviewLevelStatus re-posts gitmoot/review-level for a review's head
+// when that review settles (#2908), so an approval turns a pending level-3
+// status to success without a poll. It acts only where `review level` already
+// recorded level 3 at that exact head: it never decides a level, and a head
+// with no recorded decision keeps no status. Best effort, like the comment.
+func (w jobWorker) refreshReviewLevelStatus(ctx context.Context, job db.Job, payload workflow.JobPayload, repo github.Repository) {
+	if job.Type != "review" {
+		return
+	}
+	switch workflow.JobState(job.State) {
+	case workflow.JobSucceeded, workflow.JobFailed, workflow.JobBlocked, workflow.JobCancelled:
+	default:
+		return
+	}
+	head := strings.TrimSpace(payload.HeadSHA)
+	if head == "" {
+		return
+	}
+	history, err := reviewLevelHistory(w.ConfigHome, repo.FullName(), payload.PullRequest)
+	if err != nil {
+		return
+	}
+	entry, ok := latestReviewLevelEntryAtHead(history, head)
+	if !ok || entry.Level != reviewlevel.LevelRequired {
+		return
+	}
+	gh := newReviewLevelGitHubClient()
+	shown, shownPR, err := sharedHeadReviewLevel(ctx, gh, w.ConfigHome, repo, payload.PullRequest, entry.Decision)
+	if err != nil {
+		_ = w.Store.AddJobEvent(ctx, db.JobEvent{JobID: job.ID, Kind: "review_level_status_failed", Message: err.Error()})
+		return
+	}
+	state, description := reviewLevelStatusFromStore(ctx, w.Store, w.ConfigHome, repo.FullName(), shownPR, shown)
+	if _, err := gh.CreateCommitStatus(ctx, github.CommitStatusInput{
+		Repo:        repo,
+		SHA:         head,
+		State:       state,
+		Context:     reviewLevelStatusContext,
+		Description: description,
+	}); err != nil {
+		_ = w.Store.AddJobEvent(ctx, db.JobEvent{JobID: job.ID, Kind: "review_level_status_failed", Message: err.Error()})
+	}
+}
+
+// truncateStatusDescription keeps a description within GitHub's 140 characters.
+func truncateStatusDescription(text string) string {
+	if len(text) > 140 {
+		return text[:140]
+	}
+	return text
 }
 
 // configuredReviewLevel is the level set for repo in the Gitmoot config

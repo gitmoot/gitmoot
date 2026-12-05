@@ -232,11 +232,13 @@ func TestLowRiskReviewLevelSharedHeadShowsTheStrictestLevel(t *testing.T) {
 				writeReviewLevelConfig(t, home, tc.config)
 			}
 			gh := &reviewLevelFakeGitHub{closed: map[int64]bool{8: tc.closed}, heads: map[int64]string{8: tc.head}, pullErr: tc.pullErr}
-			shown := "L3 review before merge (path)"
+			// What the head shows already: #8's level 3, pending until a tested
+			// approval settles there (#2908).
+			shown, shownState := "L3 review before merge (path); waiting: no approved whole-head review at 0123456789ab", "pending"
 			if tc.shown != "" {
-				shown = tc.shown
+				shown, shownState = tc.shown, "success"
 			}
-			gh.show(github.CommitStatusInput{SHA: lowRiskCLIHead, State: "success", Context: reviewLevelStatusContext, Description: shown})
+			gh.show(github.CommitStatusInput{SHA: lowRiskCLIHead, State: shownState, Context: reviewLevelStatusContext, Description: shown})
 			classify := lowRiskReviewLevel(home, gh, func() reviewlevel.Judge { return &lowRiskFailingJudge{} }, func() time.Time { return now })
 			decision, err := classify(context.Background(), "jerryfane/auto-agent", 9, lowRiskCLIHead)
 			if err != nil || decision.Level != reviewlevel.LevelBackground {
@@ -284,7 +286,7 @@ func TestLowRiskReviewLevelSharedHeadLookupErrorIncludesSiblingAndCause(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = sharedHeadReviewLevel(context.Background(), gh, home, repo, 9, reviewlevel.Decision{HeadSHA: lowRiskCLIHead, Level: reviewlevel.LevelBackground, Source: "jev"})
+	_, _, err = sharedHeadReviewLevel(context.Background(), gh, home, repo, 9, reviewlevel.Decision{HeadSHA: lowRiskCLIHead, Level: reviewlevel.LevelBackground, Source: "jev"})
 	if !errors.Is(err, cause) || !strings.Contains(err.Error(), "#8") {
 		t.Fatalf("err = %v, want sibling #8 wrapping %v", err, cause)
 	}

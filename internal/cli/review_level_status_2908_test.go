@@ -1,0 +1,124 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gitmoot/gitmoot/internal/db"
+	"github.com/gitmoot/gitmoot/internal/github"
+	"github.com/gitmoot/gitmoot/internal/reviewlevel"
+	"github.com/gitmoot/gitmoot/internal/runtime"
+	"github.com/gitmoot/gitmoot/internal/workflow"
+)
+
+// TestReviewLevelStatusHoldsAnL3HeadUntilATestedApproval2908 walks check #5's
+// sequence through the real entry points: `review level` posts pending at an
+// unreviewed level-3 head; a settled, tested approval at that head turns it to
+// success through the daemon's result path; and a review at a pushed head,
+// where no level was decided, posts nothing, so that head stays unmarked.
+func TestReviewLevelStatusHoldsAnL3HeadUntilATestedApproval2908(t *testing.T) {
+	const head = "0123456789abcdef0123456789abcdef01234567"
+	const pushed = "fedcba9876543210fedcba9876543210fedcba98"
+	ctx := context.Background()
+	gh := &reviewLevelFakeGitHub{files: []github.PullRequestFile{{Filename: "README.md", Patch: "+typo"}}}
+	stubReviewLevel(t, gh, &reviewLevelCountingJudge{})
+	home := t.TempDir()
+
+	var stdout, stderr bytes.Buffer
+	if code := Run([]string{"review", "level", "--home", home, "--repo", "gitmoot/gitmoot", "--pr", "7"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("review level exit %d: %s", code, stderr.String())
+	}
+	if len(gh.statuses) != 1 || gh.statuses[0].State != "pending" || gh.statuses[0].SHA != head ||
+		!strings.HasPrefix(gh.statuses[0].Description, "L3 review before merge") {
+		t.Fatalf("unreviewed L3 head: statuses = %+v, want one pending status at %s", gh.statuses, head)
+	}
+
+	settle := func(store *db.Store, id, at string, tests []string) {
+		t.Helper()
+		payload := workflow.JobPayload{Repo: "gitmoot/gitmoot", PullRequest: 7, HeadSHA: at,
+			Result: &workflow.AgentResult{Decision: "approved", TestsRun: tests}}
+		encoded, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		job := db.Job{ID: id, Agent: "reviewer", Type: "review", State: string(workflow.JobSucceeded), Payload: string(encoded)}
+		if err := store.CreateJob(ctx, job); err != nil {
+			t.Fatal(err)
+		}
+		// The result path every settle site calls, with no commenter: comment
+		// delivery guards must not stop the status refresh.
+		if err := (jobWorker{Store: store, ConfigHome: home}).postJobResultComment(ctx, id, runtime.Agent{}, "", nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := withStore(home, func(store *db.Store) error {
+		settle(store, "review-untested", head, nil)
+		if last := gh.statuses[len(gh.statuses)-1]; last.State != "pending" || !strings.Contains(last.Description, "tests_run is empty") {
+			t.Fatalf("an untested approval: last status = %+v, want pending naming the empty tests_run", last)
+		}
+		settle(store, "review-tested", head, []string{"go test ./internal/cli/"})
+		if last := gh.statuses[len(gh.statuses)-1]; last.State != "success" || last.SHA != head {
+			t.Fatalf("a tested approval: last status = %+v, want success at %s", last, head)
+		}
+		posted := len(gh.statuses)
+		settle(store, "review-pushed", pushed, []string{"go test ./internal/cli/"})
+		if len(gh.statuses) != posted {
+			t.Fatalf("a review at a head with no level decision posted %+v", gh.statuses[posted:])
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestReviewLevelSharedHeadJudgesTheShownPullRequest2908: GitHub keeps one
+// status per head, and the head shows the strictest open pull request's level.
+// Approval is judged for THAT pull request, so a tested approval of a level-2
+// sibling at the same head never greens a level-3 pull request nobody reviewed.
+func TestReviewLevelSharedHeadJudgesTheShownPullRequest2908(t *testing.T) {
+	ctx := context.Background()
+	home := t.TempDir()
+	now := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
+	for pr, level := range map[int]string{8: reviewlevel.LevelRequired, 9: reviewlevel.LevelBackground} {
+		if err := appendReviewLevelLog(home, "jerryfane/auto-agent", pr, reviewlevel.Decision{HeadSHA: lowRiskCLIHead, Level: level, Source: "jev"}, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	approve := func(id string, pr int) {
+		t.Helper()
+		encoded, err := json.Marshal(workflow.JobPayload{Repo: "jerryfane/auto-agent", PullRequest: pr, HeadSHA: lowRiskCLIHead,
+			Result: &workflow.AgentResult{Decision: "approved", TestsRun: []string{"go test ./..."}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := withStore(home, func(store *db.Store) error {
+			return store.CreateJob(ctx, db.Job{ID: id, Agent: "reviewer", Type: "review", State: string(workflow.JobSucceeded), Payload: string(encoded)})
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	poll := func() github.CommitStatusInput {
+		t.Helper()
+		gh := &reviewLevelFakeGitHub{}
+		classify := lowRiskReviewLevel(home, gh, func() reviewlevel.Judge { return &lowRiskFailingJudge{} }, func() time.Time { return now })
+		if _, err := classify(ctx, "jerryfane/auto-agent", 9, lowRiskCLIHead); err != nil {
+			t.Fatal(err)
+		}
+		if len(gh.statuses) != 1 {
+			t.Fatalf("statuses = %+v, want one", gh.statuses)
+		}
+		return gh.statuses[0]
+	}
+	approve("review-of-9", 9)
+	if got := poll(); got.State != "pending" || !strings.HasPrefix(got.Description, "L3 review before merge") {
+		t.Fatalf("#9's approval with #8 unreviewed at the head: %+v, want #8's level 3 pending", got)
+	}
+	approve("review-of-8", 8)
+	if got := poll(); got.State != "success" || !strings.Contains(got.Description, "review-of-8") {
+		t.Fatalf("#8 approved at the head: %+v, want success naming review-of-8", got)
+	}
+}
