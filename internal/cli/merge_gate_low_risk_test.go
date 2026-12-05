@@ -286,7 +286,7 @@ func TestLowRiskReviewLevelSharedHeadLookupErrorIncludesSiblingAndCause(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = sharedHeadReviewLevel(context.Background(), gh, home, repo, 9, reviewlevel.Decision{HeadSHA: lowRiskCLIHead, Level: reviewlevel.LevelBackground, Source: "jev"})
+	_, _, err = sharedHeadReviewLevel(context.Background(), gh, home, repo, 9, reviewlevel.Decision{HeadSHA: lowRiskCLIHead, Level: reviewlevel.LevelBackground, Source: "jev"})
 	if !errors.Is(err, cause) || !strings.Contains(err.Error(), "#8") {
 		t.Fatalf("err = %v, want sibling #8 wrapping %v", err, cause)
 	}

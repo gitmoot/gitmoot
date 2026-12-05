@@ -158,7 +158,14 @@ func decideReviewLevel(ctx context.Context, home string, repo github.Repository,
 	if !publish {
 		return decision, nil
 	}
-	state, description := reviewLevelStatus(ctx, home, repo.FullName(), pr, decision)
+	// The head shows the strictest open pull request's decision there, judged
+	// for that pull request (#2908); an unreadable sibling leaves it as it is.
+	shown, shownPR, err := sharedHeadReviewLevel(ctx, gh, home, repo, pr, decision)
+	if err != nil {
+		fmt.Fprintf(warn, "warning: left the %s status as it is: %v\n", reviewLevelStatusContext, err)
+		return decision, nil
+	}
+	state, description := reviewLevelStatus(ctx, home, repo.FullName(), shownPR, shown)
 	if _, err := gh.CreateCommitStatus(ctx, github.CommitStatusInput{
 		Repo:        repo,
 		SHA:         decision.HeadSHA,
@@ -238,8 +245,14 @@ func (w jobWorker) refreshReviewLevelStatus(ctx context.Context, job db.Job, pay
 	if !ok || entry.Level != reviewlevel.LevelRequired {
 		return
 	}
-	state, description := reviewLevelStatusFromStore(ctx, w.Store, w.ConfigHome, repo.FullName(), payload.PullRequest, entry.Decision)
-	if _, err := newReviewLevelGitHubClient().CreateCommitStatus(ctx, github.CommitStatusInput{
+	gh := newReviewLevelGitHubClient()
+	shown, shownPR, err := sharedHeadReviewLevel(ctx, gh, w.ConfigHome, repo, payload.PullRequest, entry.Decision)
+	if err != nil {
+		_ = w.Store.AddJobEvent(ctx, db.JobEvent{JobID: job.ID, Kind: "review_level_status_failed", Message: err.Error()})
+		return
+	}
+	state, description := reviewLevelStatusFromStore(ctx, w.Store, w.ConfigHome, repo.FullName(), shownPR, shown)
+	if _, err := gh.CreateCommitStatus(ctx, github.CommitStatusInput{
 		Repo:        repo,
 		SHA:         head,
 		State:       state,
