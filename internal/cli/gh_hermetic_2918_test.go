@@ -184,10 +184,11 @@ func TestHermeticGHFollowsTheKernelThroughSymlinks2918(t *testing.T) {
 	}
 }
 
-// A clean absolute TMPDIR alias already names the right directory and fits in
-// PATH, so it is kept even when its target's name carries the PATH separator;
-// canonicalizing it would bring that separator in and refuse a usable root.
-func TestHermeticGHKeepsACleanAbsoluteAlias2918(t *testing.T) {
+// Any absolute TMPDIR spelling that names the right directory and fits in PATH
+// is usable, so the setup must find it: a clean alias whose target's name
+// carries the PATH separator, the same alias with a trailing slash, and an
+// alias carrying the separator whose physical target does not.
+func TestHermeticGHUsesAPathSafeSpelling2918(t *testing.T) {
 	for _, name := range []string{"PATH", "GH_CONFIG_DIR", "GH_PROMPT_DISABLED"} {
 		t.Setenv(name, os.Getenv(name))
 	}
@@ -197,28 +198,40 @@ func TestHermeticGHKeepsACleanAbsoluteAlias2918(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	target := filepath.Join(base, "with"+string(os.PathListSeparator)+"sep")
-	if err := os.Mkdir(target, 0o755); err != nil {
+	sep := string(os.PathListSeparator)
+	colonTarget, plainTarget := filepath.Join(base, "with"+sep+"sep"), filepath.Join(base, "plain")
+	alias, colonAlias := filepath.Join(base, "alias"), filepath.Join(base, "alias"+sep+"sep")
+	for _, dir := range []string{colonTarget, plainTarget} {
+		if err := os.Mkdir(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(colonTarget, alias); err != nil {
 		t.Fatal(err)
 	}
-	alias := filepath.Join(base, "alias")
-	if err := os.Symlink(target, alias); err != nil {
+	if err := os.Symlink(plainTarget, colonAlias); err != nil {
 		t.Fatal(err)
 	}
-	dir, err := isolateTestsFromGitHub(alias)
-	if err != nil {
-		t.Fatalf("alias %s -> %s: setup failed: %v", alias, target, err)
-	}
-	if filepath.Dir(dir) != alias {
-		t.Fatalf("stub dir %s, want it under the alias %s", dir, alias)
-	}
-	if resolved, err := exec.LookPath("gh"); err != nil || resolved != hermeticGHPath {
-		t.Fatalf("gh resolves to %q (err %v), want %q", resolved, err, hermeticGHPath)
-	}
-	if err := removeHermeticGHDir(alias, dir); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(dir); !os.IsNotExist(err) {
-		t.Fatalf("%s still exists: %v", dir, err)
+	for _, tc := range []struct{ root, wantParent string }{
+		{alias, alias},
+		{alias + string(os.PathSeparator), alias},
+		{colonAlias, plainTarget},
+	} {
+		dir, err := isolateTestsFromGitHub(tc.root)
+		if err != nil {
+			t.Fatalf("root %q: setup failed: %v", tc.root, err)
+		}
+		if filepath.Dir(dir) != tc.wantParent {
+			t.Fatalf("root %q: stub dir %s, want it in %s", tc.root, dir, tc.wantParent)
+		}
+		if resolved, err := exec.LookPath("gh"); err != nil || resolved != hermeticGHPath {
+			t.Fatalf("root %q: gh resolves to %q (err %v), want %q", tc.root, resolved, err, hermeticGHPath)
+		}
+		if err := removeHermeticGHDir(tc.root, dir); err != nil {
+			t.Fatalf("root %q: %v", tc.root, err)
+		}
+		if _, err := os.Stat(dir); !os.IsNotExist(err) {
+			t.Fatalf("root %q: %s still exists: %v", tc.root, dir, err)
+		}
 	}
 }

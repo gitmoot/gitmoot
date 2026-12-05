@@ -256,19 +256,26 @@ func removeHermeticGHDir(root, dir string) error {
 }
 
 // absTempRoot returns a PATH spelling of a temp root that names the directory
-// the kernel opens (#2923 review). A clean absolute root (no `.` or `..`, no
-// doubled or trailing separator) is kept as given: the kernel resolves it to the
-// same directory, and an alias the operator chose stays free of separators its
-// target may carry. Any other spelling is canonicalized, because the kernel
-// resolves TMPDIR component by component: a relative root against the PHYSICAL
-// working directory, and a `..` after a symlink against the link's target.
-// filepath.Abs and filepath.Clean fold `..` lexically (and Abs starts from $PWD,
-// the logical path), so either can name a different directory. EvalSymlinks
-// expands each link before the next `..`, and a relative root is joined
-// uncleaned to the kernel's getcwd first.
+// the kernel opens (#2923 review), preferring one free of the PATH list
+// separator. Two spellings qualify, tried in order:
+//   - the lexically cleaned root, when it is absolute and has no `..`
+//     component: cleaning then only drops `.`, doubled and trailing separators,
+//     which never change the directory, and it keeps an alias the operator
+//     chose, whose target may carry the separator;
+//   - the physical path, as the kernel resolves it component by component: a
+//     relative root against the PHYSICAL working directory, and a `..` after a
+//     symlink against the link's target. filepath.Abs and filepath.Clean fold
+//     `..` lexically (and Abs starts from $PWD, the logical path), so either can
+//     name a different directory. EvalSymlinks expands each link before the
+//     next `..`, and a relative root is joined uncleaned to getcwd first.
+//
+// When both carry the separator, the physical path is returned and the caller
+// refuses it.
 func absTempRoot(root string) (string, error) {
-	if filepath.IsAbs(root) && filepath.Clean(root) == root {
-		return root, nil
+	if filepath.IsAbs(root) && !slices.Contains(strings.Split(root, string(os.PathSeparator)), "..") {
+		if lexical := filepath.Clean(root); !strings.ContainsRune(lexical, os.PathListSeparator) {
+			return lexical, nil
+		}
 	}
 	path := root
 	if !filepath.IsAbs(path) {
