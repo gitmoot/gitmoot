@@ -212,11 +212,22 @@ func TestHermeticGHUsesAPathSafeSpelling2918(t *testing.T) {
 	if err := os.Symlink(plainTarget, colonAlias); err != nil {
 		t.Fatal(err)
 	}
+	// /proc/self/cwd names a different directory for a child that changes
+	// directory, so the stable physical spelling must win when it fits PATH.
+	t.Chdir(base)
+	cwdDependent := "/proc/self/cwd/plain/"
 	for _, tc := range []struct{ root, wantParent string }{
 		{alias, alias},
 		{alias + string(os.PathSeparator), alias},
 		{colonAlias, plainTarget},
+		{cwdDependent, plainTarget},
 	} {
+		if tc.root == cwdDependent {
+			if _, err := os.Stat(cwdDependent); err != nil {
+				t.Logf("skipping %s: %v", cwdDependent, err)
+				continue
+			}
+		}
 		dir, err := isolateTestsFromGitHub(tc.root)
 		if err != nil {
 			t.Fatalf("root %q: setup failed: %v", tc.root, err)

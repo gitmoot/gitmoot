@@ -258,25 +258,21 @@ func removeHermeticGHDir(root, dir string) error {
 // absTempRoot returns a PATH spelling of a temp root that names the directory
 // the kernel opens (#2923 review), preferring one free of the PATH list
 // separator. Two spellings qualify, tried in order:
-//   - the lexically cleaned root, when it is absolute and has no `..`
-//     component: cleaning then only drops `.`, doubled and trailing separators,
-//     which never change the directory, and it keeps an alias the operator
-//     chose, whose target may carry the separator;
 //   - the physical path, as the kernel resolves it component by component: a
 //     relative root against the PHYSICAL working directory, and a `..` after a
 //     symlink against the link's target. filepath.Abs and filepath.Clean fold
 //     `..` lexically (and Abs starts from $PWD, the logical path), so either can
 //     name a different directory. EvalSymlinks expands each link before the
-//     next `..`, and a relative root is joined uncleaned to getcwd first.
+//     next `..`, and a relative root is joined uncleaned to getcwd first. It is
+//     stable for a child in any working directory, unlike /proc/self/cwd.
+//   - only when the physical path carries the separator: the lexically cleaned
+//     root, when it is absolute and has no `..` component, so cleaning drops
+//     only `.`, doubled and trailing separators and never changes the
+//     directory. That keeps an operator's alias whose target carries it.
 //
 // When both carry the separator, the physical path is returned and the caller
 // refuses it.
 func absTempRoot(root string) (string, error) {
-	if filepath.IsAbs(root) && !slices.Contains(strings.Split(root, string(os.PathSeparator)), "..") {
-		if lexical := filepath.Clean(root); !strings.ContainsRune(lexical, os.PathListSeparator) {
-			return lexical, nil
-		}
-	}
 	path := root
 	if !filepath.IsAbs(path) {
 		cwd, err := syscall.Getwd()
@@ -285,7 +281,16 @@ func absTempRoot(root string) (string, error) {
 		}
 		path = cwd + string(os.PathSeparator) + path
 	}
-	return filepath.EvalSymlinks(path)
+	physical, err := filepath.EvalSymlinks(path)
+	if err != nil || !strings.ContainsRune(physical, os.PathListSeparator) {
+		return physical, err
+	}
+	if filepath.IsAbs(root) && !slices.Contains(strings.Split(root, string(os.PathSeparator)), "..") {
+		if lexical := filepath.Clean(root); !strings.ContainsRune(lexical, os.PathListSeparator) {
+			return lexical, nil
+		}
+	}
+	return physical, nil
 }
 
 // makeShortTestTempRoot makes <parent>/gt<8 hex> under the first parent that
