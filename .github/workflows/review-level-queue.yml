@@ -38,8 +38,12 @@ jobs:
             exit 1
           fi
           head=$(gh api "repos/$REPO/pulls/$pr" --jq .head.sha)
-          state=$(gh api "repos/$REPO/commits/$head/status" \
-            --jq '[.statuses[] | select(.context == "gitmoot/review-level")][0] | .state // "missing"')
+          # The combined status pages its contexts (30 by default); read every
+          # page before calling the context missing.
+          states=$(gh api --paginate "repos/$REPO/commits/$head/status?per_page=100" \
+            --jq '.statuses[] | select(.context == "gitmoot/review-level") | .state')
+          state=${states%%$'\n'*}
+          state=${state:-missing}
           echo "pull request #$pr head $head: gitmoot/review-level is $state"
           if [ "$state" != "success" ]; then
             echo "gitmoot/review-level must be success on the pull request head before it merges" >&2
