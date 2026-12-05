@@ -1,0 +1,75 @@
+package workflow
+
+import (
+	"fmt"
+	"strings"
+
+	"github.com/gitmoot/gitmoot/internal/db"
+)
+
+// HeadApproval is whether a pull request head carries an approved, tested
+// review (#2908), the condition the gitmoot/review-level status reports for a
+// level-3 head.
+type HeadApproval struct {
+	Approved bool
+	// JobID names the approving review when Approved, else the review that
+	// keeps the head unapproved (empty when no review is at the head).
+	JobID string
+	// Reason says why the head is not approved; empty when it is.
+	Reason string
+}
+
+// ReviewApprovalAtHead reads the merge gate's own selection of reviews at
+// headSHA (selectReviewsAtHead, correlated by repo and pull request only) and
+// reports the head approved only when:
+//   - no active review at the head is queued, running, blocked or failed;
+//   - every succeeded active verdict is effectively approved at
+//     blockingSeverity;
+//   - at least one of them is a whole-head approval (no --part) whose
+//     tests_run is non-empty.
+//
+// Reviewer independence is not judged here: an in-session change has no
+// implement job to attribute, so that check stays with whoever merges.
+func ReviewApprovalAtHead(jobs []db.Job, repo string, pullRequest int, headSHA, blockingSeverity string) (HeadApproval, error) {
+	headSHA = strings.TrimSpace(headSHA)
+	selection, err := selectReviewsAtHead(jobs, JobPayload{Repo: repo, PullRequest: pullRequest}, headSHA)
+	if err != nil {
+		return HeadApproval{}, err
+	}
+	var approval *taskReview
+	untested := ""
+	for i := range selection.active {
+		review := &selection.active[i]
+		switch JobState(review.job.State) {
+		case JobCancelled:
+			continue
+		case JobSucceeded:
+		default:
+			return HeadApproval{JobID: review.job.ID, Reason: fmt.Sprintf("review %s at %s is %s", review.job.ID, shortHead(headSHA), review.job.State)}, nil
+		}
+		decision := effectiveReviewDecision(review.payload.Result, blockingSeverity)
+		if decision != "approved" {
+			if decision == "" {
+				decision = "no decision"
+			}
+			return HeadApproval{JobID: review.job.ID, Reason: fmt.Sprintf("review %s at %s: %s", review.job.ID, shortHead(headSHA), decision)}, nil
+		}
+		if reviewPartOf(review.payload) != "" {
+			continue
+		}
+		if len(review.payload.Result.TestsRun) == 0 {
+			untested = review.job.ID
+			continue
+		}
+		if approval == nil {
+			approval = review
+		}
+	}
+	if approval != nil {
+		return HeadApproval{Approved: true, JobID: approval.job.ID}, nil
+	}
+	if untested != "" {
+		return HeadApproval{JobID: untested, Reason: fmt.Sprintf("approval %s at %s ran no tests (tests_run is empty)", untested, shortHead(headSHA))}, nil
+	}
+	return HeadApproval{Reason: fmt.Sprintf("no approved whole-head review at %s", shortHead(headSHA))}, nil
+}

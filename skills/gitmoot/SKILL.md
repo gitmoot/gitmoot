@@ -174,7 +174,11 @@ status, and prints `level:`, `head:` and `reason:`:
 - `level1_no_review`: merge without review.
 - `level2_background`: merge, then request a review of the merged head with
   `--post-merge`; the command prints that request for you.
-- `level3_required`: review before merge.
+- `level3_required`: review before merge. The status stays `pending` until an
+  approved review with non-empty `tests_run` settles at exactly that head, and
+  nothing at the head is still running or objecting. The daemon turns it to
+  `success` when that review settles. A pushed head has no status until you run
+  `review level` there again.
 
 Some paths always need review before merge without asking JEV: CI workflows
 (`.github/workflows/`), migrations, dependency lockfiles (`go.sum`,

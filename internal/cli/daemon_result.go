@@ -525,6 +525,7 @@ func (w jobWorker) postJobResultComment(ctx context.Context, jobID string, agent
 	if err != nil {
 		return err
 	}
+	w.refreshReviewLevelStatus(ctx, job, payload, repo)
 	advanceBlocked, err := w.jobAdvanceBlocked(ctx, job.ID)
 	if err != nil {
 		return err
