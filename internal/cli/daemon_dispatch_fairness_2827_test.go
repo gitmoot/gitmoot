@@ -1069,3 +1069,40 @@ func TestWaiterHoldSurvivesRenominationFairness2827(t *testing.T) {
 		t.Fatalf("fair-b-1 still kept the slot %s after its hold began: renaming it after fair-b-2 reset its hold", time.Since(start).Round(time.Millisecond))
 	}
 }
+
+// TestWaiterKeptWhenItsSlotFreesMidPass2890: a pass that found the host full
+// names its waiter after another repo freed a slot. Naming it then must keep
+// the live reservation, not clear it: clearing handed the slot it waited for
+// to the first other repo to look (race flake of
+// TestPoolIsolationCandidateReservesAHostSlot2840). A waiter already cleared
+// is not revived by naming it into a free slot.
+func TestWaiterKeptWhenItsSlotFreesMidPass2890(t *testing.T) {
+	tracker := newInflightJobTracker(context.Background())
+	tracker.setDispatchLimits(1, nil)
+	t.Cleanup(func() { tracker.drain(io.Discard, time.Second) })
+	a2 := hostSlotWaiter{jobID: "fair-a-2", order: queueOrder{createdAt: "2026-01-01 00:00:01", seq: 1}, checkoutKey: isolatedWaiterKeyPrefix + "fair-a-2"}
+	b3 := queueOrder{createdAt: "2026-01-01 00:00:10", seq: 2}
+	probe := func() bool {
+		if !tracker.beginWithin(1, 0, "fair-b-3", b3, "owner/repo-b", "", "") {
+			return false
+		}
+		tracker.end("fair-b-3")
+		return true
+	}
+
+	if !tracker.beginWithin(1, 0, "fair-b-1", queueOrder{}, "owner/repo-b", "", "") {
+		t.Fatal("setup: could not fill the host")
+	}
+	tracker.noteHostWaiter("owner/repo-a", 1, &a2)
+	tracker.end("fair-b-1") // repo-b frees the slot while repo-a's pass runs
+	tracker.noteHostWaiter("owner/repo-a", 1, &a2)
+	if probe() {
+		t.Fatal("repo-b's newer fair-b-3 took the slot freed mid-pass: naming repo-a's live waiter into it cleared the reservation")
+	}
+
+	tracker.dropHostWaiter("owner/repo-a")
+	tracker.noteHostWaiter("owner/repo-a", 1, &a2)
+	if !probe() {
+		t.Fatal("naming a cleared waiter into a free slot revived its reservation")
+	}
+}

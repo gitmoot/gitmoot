@@ -566,6 +566,14 @@ func (t *inflightJobTracker) touchHostWaiter(repo string) bool {
 // free for it under hostCap (the cap repo's pass admits against), and clears
 // repo's waiter otherwise. A nil waiter clears it. The job's hold clock is
 // kept per job in hostHolds, whichever jobs repo named in between.
+//
+// One exception (#2890): a slot that is free now for repo's live waiter of
+// this same job keeps that waiter as it stands. The caller found every slot
+// held before naming (noteHostSlotWaiter clears when one is free for repo), so
+// the slot freed during the pass: clearing then handed it to whichever other
+// repo looked first, the very slot the reservation waited for. The kept
+// waiter is not refreshed, so it still lapses within hostSlotWaiterTTL if its
+// repo does not take the slot, and hostSlotWaiterMaxHold still bounds it.
 func (t *inflightJobTracker) noteHostWaiter(repo string, hostCap int, waiter *hostSlotWaiter) {
 	if t == nil {
 		return
@@ -578,6 +586,9 @@ func (t *inflightJobTracker) noteHostWaiter(repo string, hostCap int, waiter *ho
 		return
 	}
 	if t.hostSlotFreeLocked(hostCap, repo, &waiter.order, now) {
+		if live, ok := t.hostWaiters[repo]; ok && live.jobID == waiter.jobID && !live.seen.IsZero() && now.Sub(live.seen) <= hostSlotWaiterTTL {
+			return
+		}
 		// A slot is free for it: if it did not start, something other than
 		// the host held it (memory admission, a lost race), and keeping a slot
 		// for it would only idle that slot.
