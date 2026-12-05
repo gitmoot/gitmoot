@@ -156,6 +156,7 @@ func TestWaiterClearedWhenSlotFreesWithoutRelease2892(t *testing.T) {
 	if got := f.waiterStanding(); got != "" {
 		t.Fatalf("repo-b waiter %q keeps a slot freed by a dropped waiter, not a release", got)
 	}
+	f.tracker.end("busy")
 }
 
 // TestPostDispatchDiscoveryClearsOnFreeSlot2892 (#2895 review rounds 1-3):
@@ -200,4 +201,6 @@ func TestPostDispatchDiscoveryClearsOnFreeSlot2892(t *testing.T) {
 	if !f.tracker.beginWithin(2, 0, "fair-a-1", f.a1, "owner/repo-a", "", "") {
 		t.Fatal("repo-a could not take the slot freed during repo-b's post-dispatch discovery")
 	}
+	f.tracker.end("fair-a-1")
+	f.tracker.end(b1.ID)
 }
