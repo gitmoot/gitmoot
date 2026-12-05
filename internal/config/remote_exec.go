@@ -805,16 +805,15 @@ func validateE2BBaseURL(base string) error {
 	if parsed.Scheme != "http" && parsed.Scheme != "https" || parsed.Host == "" || parsed.RawQuery != "" || parsed.Fragment != "" {
 		return fmt.Errorf("must be an absolute HTTP(S) URL without query or fragment")
 	}
-	if misparsedUserinfo(base) {
-		return fmt.Errorf("has an '@' outside its userinfo; percent-encode '/', '?' and '#' in embedded credentials")
-	}
 	return nil
 }
 
-// misparsedUserinfo reports an '@' past the URL's authority: credentials with
-// an unencoded '/', '?' or '#' end the authority early, leaving the secret,
-// or the part of it after an earlier '@', in the path, query or fragment
-// where dropping the userinfo cannot reach it (#2935).
+// misparsedUserinfo reports an '@' past the URL's authority. A literal '@' is
+// valid in a path (a tenant-qualified relay route), but it is also what
+// credentials with an unencoded '/', '?' or '#' leave behind when they end
+// the authority early, putting the secret where dropping the userinfo cannot
+// reach it (#2935). The two are indistinguishable, so this only keeps such a
+// value out of diagnostics; it never refuses the endpoint.
 func misparsedUserinfo(raw string) bool {
 	authority := ""
 	if i := strings.Index(raw, "://"); i >= 0 && !strings.ContainsAny(raw[:i], "/?#@") {
