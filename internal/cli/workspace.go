@@ -890,7 +890,7 @@ func newWorkspaceProvider(paths config.Paths, providerName, template string) (*w
 	if err != nil {
 		return nil, wsErrorf(wsErrProviderUnavailable, "%v", err)
 	}
-	client, err := e2b.NewClient(apiKey, e2b.Options{BaseURL: cfg.E2BBaseURL, SandboxDomain: cfg.E2BDomain})
+	client, err := newRemoteE2BClient(cfg, apiKey)
 	if err != nil {
 		return nil, wsErrorf(wsErrProviderUnavailable, "%v", err)
 	}

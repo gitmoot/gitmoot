@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"github.com/gitmoot/gitmoot/internal/execbackend"
 )
 
 // RemoteExecProviderAnySandbox is AnySandbox (#2852): a hosted E2B-compatible
@@ -102,7 +104,7 @@ func (anySandbox AnySandboxProviderConfig) validate() error {
 	if anySandbox.Domain == "" {
 		return fmt.Errorf("%s.domain is required: it is the envd host suffix when a response names no domain, and without it the sandbox token would go to E2B's domain", section)
 	}
-	if err := ValidateE2BDomain(anySandbox.Domain); err != nil {
+	if err := execbackend.ValidateSandboxDomain(anySandbox.Domain); err != nil {
 		return fmt.Errorf("%s.domain: %w", section, err)
 	}
 	if err := anySandbox.Cost.Validate(); err != nil {

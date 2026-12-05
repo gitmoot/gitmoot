@@ -143,7 +143,7 @@ func (w jobWorker) defaultExecutionBackend(backend execbackend.Backend, cfg conf
 		if err != nil {
 			return nil, err
 		}
-		client, err := e2b.NewClient(apiKey, e2b.Options{BaseURL: cfg.E2BBaseURL, SandboxDomain: cfg.E2BDomain})
+		client, err := newRemoteE2BClient(cfg, apiKey)
 		if err != nil {
 			return nil, err
 		}
@@ -200,17 +200,32 @@ func (w jobWorker) defaultExecutionBackend(backend execbackend.Backend, cfg conf
 	})
 }
 
+// newRemoteE2BClient is the one control-plane constructor for every remote
+// provider view. The configured domain is the client's fallback for a create
+// or connect response that names none; without it an AnySandbox sandbox whose
+// response omits the domain would send its token to E2B's default (#2917).
+func newRemoteE2BClient(cfg config.RemoteExecConfig, apiKey string) (*e2b.Client, error) {
+	return e2b.NewClient(apiKey, e2b.Options{BaseURL: cfg.E2BBaseURL, SandboxDomain: cfg.E2BDomain})
+}
+
 // remoteEnvdOptions resolves a provider's envd endpoints: an injected
-// resolver (offline tests) or the fixed [remote_exec.sandboxd] envd_base_url.
-// Otherwise envd is https://<port>-<sandbox>.<domain> with the domain the
-// provider's response named, falling back to the configured one through
-// e2b.Options.SandboxDomain; a resolver built here from the configured domain
-// overrode the response and sent E2B-run AnySandbox sandboxes to the wrong
-// host (#2917).
+// resolver (offline tests), the fixed [remote_exec.sandboxd] envd_base_url,
+// or plain E2B's [remote_exec].e2b_domain, which is a documented OVERRIDE of
+// the domain E2B's responses name (a private envd route). Otherwise envd is
+// https://<port>-<sandbox>.<domain> with the response's domain: AnySandbox
+// answers e2b.app for a sandbox E2B runs, so its configured domain is only
+// the client's fallback, never an override (#2917).
 func remoteEnvdOptions(cfg config.RemoteExecConfig, resolver func(string, int) string) e2b.EnvdOptions {
-	if resolver == nil && cfg.E2BEnvdBaseURL != "" {
-		origin := cfg.E2BEnvdBaseURL
-		resolver = func(string, int) string { return origin }
+	if resolver == nil {
+		if cfg.E2BEnvdBaseURL != "" {
+			origin := cfg.E2BEnvdBaseURL
+			resolver = func(string, int) string { return origin }
+		} else if cfg.E2BDomain != "" && cfg.Provider != config.RemoteExecProviderAnySandbox {
+			domain := cfg.E2BDomain
+			resolver = func(sandboxID string, port int) string {
+				return fmt.Sprintf("https://%d-%s.%s", port, sandboxID, domain)
+			}
+		}
 	}
 	return e2b.EnvdOptions{EndpointResolver: resolver, FixedHostRouting: cfg.E2BEnvdBaseURL != ""}
 }

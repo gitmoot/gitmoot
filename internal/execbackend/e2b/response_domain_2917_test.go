@@ -13,8 +13,9 @@ import (
 // A provider fronting several clouds (AnySandbox) names, per sandbox, the
 // domain whose envd serves it. The envd request carrying the sandbox token
 // must go to that domain; the configured domain is only the fallback for a
-// response that names none, and a response domain that is not a bare DNS
-// name is refused before any token is sent (#2917).
+// response that names none. A response domain that is not a bare DNS name is
+// refused by NewEnvd, before any request carries the token, while Create still
+// returns the sandbox ID so the caller can delete what it allocated (#2917).
 func TestEnvdHostFollowsTheResponseDomain2917(t *testing.T) {
 	t.Parallel()
 
@@ -22,13 +23,13 @@ func TestEnvdHostFollowsTheResponseDomain2917(t *testing.T) {
 		name       string
 		domainJSON string
 		wantHost   string
-		wantErr    string
+		refused    bool
 	}{
 		{name: "e2b-run sandbox", domainJSON: `"e2b.app"`, wantHost: "49983-sbx-1.e2b.app"},
 		{name: "provider-run sandbox", domainJSON: `"anysandbox.app"`, wantHost: "49983-sbx-1.anysandbox.app"},
 		{name: "no domain falls back", domainJSON: `null`, wantHost: "49983-sbx-1.fallback.example"},
-		{name: "userinfo redirect refused", domainJSON: `"e2b.app@evil.example"`, wantErr: "malformed response"},
-		{name: "path refused", domainJSON: `"e2b.app/x"`, wantErr: "malformed response"},
+		{name: "userinfo redirect refused", domainJSON: `"e2b.app@evil.example"`, refused: true},
+		{name: "path refused", domainJSON: `"e2b.app/x"`, refused: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -52,21 +53,13 @@ func TestEnvdHostFollowsTheResponseDomain2917(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			created, credential, createErr := client.Create(context.Background(), "t", time.Minute, CreateOptions{})
-			connected, _, _, connectErr := client.Connect(context.Background(), "sbx-1")
-			if tc.wantErr != "" {
-				for op, err := range map[string]error{"Create": createErr, "Connect": connectErr} {
-					if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
-						t.Fatalf("%s(domain %s) err = %v, want %q", op, tc.domainJSON, err, tc.wantErr)
-					}
-				}
-				return
+			created, credential, err := client.Create(context.Background(), "t", time.Minute, CreateOptions{})
+			if err != nil || created.ID != "sbx-1" {
+				t.Fatalf("Create = %+v, %v; want the sandbox ID whatever its domain", created, err)
 			}
-			if createErr != nil || connectErr != nil {
-				t.Fatalf("Create err = %v, Connect err = %v", createErr, connectErr)
-			}
-			if connected.Domain != created.Domain {
-				t.Fatalf("Connect domain %q != Create domain %q", connected.Domain, created.Domain)
+			connected, _, _, err := client.Connect(context.Background(), "sbx-1")
+			if err != nil || connected.Domain != created.Domain {
+				t.Fatalf("Connect domain %q (err %v), want Create's %q", connected.Domain, err, created.Domain)
 			}
 
 			var host, token string
@@ -75,6 +68,12 @@ func TestEnvdHostFollowsTheResponseDomain2917(t *testing.T) {
 				return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(`[]`)), Request: request}, nil
 			})}
 			envd, err := NewEnvd(created, credential, EnvdOptions{HTTPClient: envdHTTP})
+			if tc.refused {
+				if err == nil || envd != nil {
+					t.Fatalf("NewEnvd(domain %s) = %+v, %v; want refusal", tc.domainJSON, envd, err)
+				}
+				return
+			}
 			if err != nil {
 				t.Fatal(err)
 			}

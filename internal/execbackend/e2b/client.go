@@ -19,7 +19,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gitmoot/gitmoot/internal/config"
+	"github.com/gitmoot/gitmoot/internal/execbackend"
 	"github.com/gitmoot/gitmoot/internal/workflow"
 )
 
@@ -111,7 +111,7 @@ func NewClient(apiKey string, options Options) (*Client, error) {
 	if sandboxDomain == "" {
 		sandboxDomain = DefaultSandboxDomain
 	}
-	if err := config.ValidateE2BDomain(sandboxDomain); err != nil {
+	if err := execbackend.ValidateSandboxDomain(sandboxDomain); err != nil {
 		return nil, fmt.Errorf("E2B sandbox domain %q: %w", sandboxDomain, err)
 	}
 	timeout := options.RequestTimeout
@@ -137,18 +137,13 @@ func NewClient(apiKey string, options Options) (*Client, error) {
 // does: the domain the provider's response names, else the configured
 // fallback. A provider that fronts several clouds (AnySandbox) answers with
 // the domain of whichever cloud runs the sandbox, so the response must win
-// (#2917). The response domain is interpolated into the URL that carries the
-// sandbox's access token, so anything but a bare DNS name (a "user@host", a
-// path) is a malformed response rather than a host to trust.
-func (c *Client) responseDomain(operation string, raw *string) (string, error) {
+// (#2917). NewEnvd validates it before any request carries the token; Create
+// still returns the sandbox so a refused domain can be torn down by ID.
+func (c *Client) responseDomain(raw *string) string {
 	if raw == nil || strings.TrimSpace(*raw) == "" {
-		return c.sandboxDomain, nil
+		return c.sandboxDomain
 	}
-	domain := strings.TrimSpace(*raw)
-	if err := config.ValidateE2BDomain(domain); err != nil {
-		return "", c.errorf(nil, "%s: malformed response: domain %q %v", operation, domain, err)
-	}
-	return domain, nil
+	return strings.TrimSpace(*raw)
 }
 
 // CreateOptions contains optional creation metadata. The provider TTL is a
@@ -393,11 +388,7 @@ func (c *Client) Create(ctx context.Context, templateID string, ttl time.Duratio
 	if strings.TrimSpace(response.EnvdAccessToken) == "" {
 		return Sandbox{}, EnvdCredential{}, c.errorf(nil, "create sandbox: secure response is missing envdAccessToken")
 	}
-	domain, err := c.responseDomain("create sandbox", response.Domain)
-	if err != nil {
-		return Sandbox{}, EnvdCredential{}, err
-	}
-	response.Sandbox.Domain = domain
+	response.Sandbox.Domain = c.responseDomain(response.Domain)
 	return response.Sandbox, EnvdCredential{token: response.EnvdAccessToken}, nil
 }
 
@@ -479,11 +470,7 @@ func (c *Client) Connect(ctx context.Context, sandboxID string) (Sandbox, EnvdCr
 	if strings.TrimSpace(response.EnvdAccessToken) == "" {
 		return Sandbox{}, EnvdCredential{}, Unknown, c.errorf(nil, "connect sandbox: detail is missing envdAccessToken; this provider cannot re-attach to a secure sandbox")
 	}
-	domain, err := c.responseDomain("connect sandbox", response.Domain)
-	if err != nil {
-		return Sandbox{}, EnvdCredential{}, Unknown, err
-	}
-	response.Sandbox.Domain = domain
+	response.Sandbox.Domain = c.responseDomain(response.Domain)
 	return response.Sandbox, EnvdCredential{token: response.EnvdAccessToken}, Present, nil
 }
 

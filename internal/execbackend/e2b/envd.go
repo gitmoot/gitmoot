@@ -95,6 +95,11 @@ func NewEnvd(sandbox Sandbox, credential EnvdCredential, options EnvdOptions) (*
 		if domain == "" {
 			domain = DefaultSandboxDomain
 		}
+		// The domain comes from the provider's response (#2917) and is
+		// interpolated into the URL that carries the access token.
+		if err := execbackend.ValidateSandboxDomain(domain); err != nil {
+			return nil, fmt.Errorf("E2B sandbox %s domain %q %v", sandboxID, domain, err)
+		}
 		resolver = func(id string, port int) string {
 			return fmt.Sprintf("https://%d-%s.%s", port, id, domain)
 		}

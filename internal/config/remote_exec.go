@@ -396,7 +396,7 @@ func (cfg RemoteExecConfig) ValidateE2BProvider() error {
 	if strings.TrimSpace(cfg.E2BTemplate) == "" {
 		return fmt.Errorf("[remote_exec].e2b_template is required when backend=remote")
 	}
-	if err := ValidateE2BDomain(cfg.E2BDomain); err != nil {
+	if err := execbackend.ValidateSandboxDomain(cfg.E2BDomain); err != nil {
 		return fmt.Errorf("invalid [remote_exec].e2b_domain: %w", err)
 	}
 	if err := validateE2BBaseURL(cfg.E2BBaseURL); err != nil {
@@ -781,30 +781,6 @@ func (cfg RemoteExecConfig) LoadE2BAPIKey() (string, error) {
 		return "", fmt.Errorf("[remote_exec].e2b_api_key_file %s must contain exactly one key", path)
 	}
 	return apiKey, nil
-}
-
-// ValidateE2BDomain accepts an empty value or a bare ASCII DNS name: the
-// envd host suffix, configured or named by a provider response, that is
-// interpolated into https://<port>-<sandbox>.<domain>.
-func ValidateE2BDomain(domain string) error {
-	domain = strings.TrimSpace(domain)
-	if domain == "" {
-		return nil
-	}
-	if len(domain) > 253 || strings.Trim(domain, ".") != domain {
-		return fmt.Errorf("must be a DNS name without a trailing dot")
-	}
-	for _, label := range strings.Split(domain, ".") {
-		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
-			return fmt.Errorf("must be a DNS name")
-		}
-		for _, char := range label {
-			if char != '-' && (char < 'a' || char > 'z') && (char < 'A' || char > 'Z') && (char < '0' || char > '9') {
-				return fmt.Errorf("must be an ASCII DNS name")
-			}
-		}
-	}
-	return nil
 }
 
 func validateE2BBaseURL(base string) error {
