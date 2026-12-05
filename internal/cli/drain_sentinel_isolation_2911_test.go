@@ -11,7 +11,7 @@ import (
 // (#2911, TestSessionJobFullChainE2E failing only during a deploy).
 func TestTestWorkersNeverWatchTheOperatorsDrainSentinel2911(t *testing.T) {
 	if operatorGitmootHome == "" {
-		t.Skip("no operator home to protect")
+		t.Fatal("cannot resolve the operator's home, so this guard cannot run; UserHomeDir failed at package init")
 	}
 	worker := defaultJobWorker(openCLIJobStore(t, t.TempDir()), io.Discard)
 	if worker.DrainSentinelPath == "" {

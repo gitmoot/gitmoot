@@ -39,8 +39,17 @@ import (
 const daemonRunChildHomeEnv = "GITMOOT_TEST_DAEMON_RUN_CHILD_HOME"
 
 // operatorGitmootHome is the real <home>/.gitmoot of the user running the
-// tests, captured before any test moves HOME (#2911).
-var operatorGitmootHome string
+// tests. It is captured at package initialisation, before TestMain or any
+// test can move HOME, and independently of the redirect below, so a test
+// guarding the redirect fails rather than skips when the redirect is gone
+// (#2911).
+var operatorGitmootHome = func() string {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return ""
+	}
+	return filepath.Join(home, config.DirName)
+}()
 
 func pathIsUnder(path, root string) bool {
 	rel, err := filepath.Rel(root, path)
@@ -111,8 +120,7 @@ func TestMain(m *testing.M) {
 	// drain sentinel the live daemon sets on every deploy (#2911). Redirect any
 	// sentinel inside that home to this run's temp dir; a test that moves HOME
 	// with t.Setenv resolves elsewhere and is untouched.
-	if home, err := os.UserHomeDir(); err == nil && home != "" {
-		operatorGitmootHome = filepath.Join(home, config.DirName)
+	if operatorGitmootHome != "" {
 		redirected := filepath.Join(os.TempDir(), "operator-home-drain-redirected")
 		drainSentinelRedirect = func(path string) string {
 			if pathIsUnder(path, operatorGitmootHome) {
