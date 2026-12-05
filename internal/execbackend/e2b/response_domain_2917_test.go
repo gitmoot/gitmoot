@@ -28,8 +28,10 @@ func TestEnvdHostFollowsTheResponseDomain2917(t *testing.T) {
 		{name: "e2b-run sandbox", domainJSON: `"e2b.app"`, wantHost: "49983-sbx-1.e2b.app"},
 		{name: "provider-run sandbox", domainJSON: `"anysandbox.app"`, wantHost: "49983-sbx-1.anysandbox.app"},
 		{name: "no domain falls back", domainJSON: `null`, wantHost: "49983-sbx-1.fallback.example"},
+		{name: "absolute dns name", domainJSON: `"example.test."`, wantHost: "49983-sbx-1.example.test."},
 		{name: "userinfo redirect refused", domainJSON: `"e2b.app@evil.example"`, refused: true},
 		{name: "path refused", domainJSON: `"e2b.app/x"`, refused: true},
+		{name: "secret-bearing domain refused unechoed", domainJSON: `"e2b.app/?token=SECRET-IN-DOMAIN"`, refused: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -71,6 +73,11 @@ func TestEnvdHostFollowsTheResponseDomain2917(t *testing.T) {
 			if tc.refused {
 				if err == nil || envd != nil {
 					t.Fatalf("NewEnvd(domain %s) = %+v, %v; want refusal", tc.domainJSON, envd, err)
+				}
+				// The raw provider value may carry anything; the refusal names
+				// the reason, never the value.
+				if raw := strings.Trim(tc.domainJSON, `"`); strings.Contains(err.Error(), raw) || strings.Contains(err.Error(), "SECRET") {
+					t.Fatalf("refusal echoes the provider's raw domain: %v", err)
 				}
 				return
 			}

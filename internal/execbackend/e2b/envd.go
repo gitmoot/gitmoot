@@ -96,9 +96,12 @@ func NewEnvd(sandbox Sandbox, credential EnvdCredential, options EnvdOptions) (*
 			domain = DefaultSandboxDomain
 		}
 		// The domain comes from the provider's response (#2917) and is
-		// interpolated into the URL that carries the access token.
-		if err := execbackend.ValidateSandboxDomain(domain); err != nil {
-			return nil, fmt.Errorf("E2B sandbox %s domain %q %v", sandboxID, domain, err)
+		// interpolated into the URL that carries the access token. One
+		// terminal root dot is an absolute DNS name, which E2B accepted before;
+		// the refusal names only the reason, never the provider's raw value,
+		// which may carry anything (credentials included).
+		if err := execbackend.ValidateSandboxDomain(strings.TrimSuffix(domain, ".")); err != nil {
+			return nil, fmt.Errorf("E2B sandbox %s: provider envd domain refused: %v", sandboxID, err)
 		}
 		resolver = func(id string, port int) string {
 			return fmt.Sprintf("https://%d-%s.%s", port, id, domain)
