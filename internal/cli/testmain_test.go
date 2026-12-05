@@ -17,6 +17,7 @@ import (
 	"syscall"
 	"testing"
 
+	"github.com/gitmoot/gitmoot/internal/config"
 	"github.com/gitmoot/gitmoot/internal/sandbox"
 	"github.com/gitmoot/gitmoot/internal/workflow"
 )
@@ -36,6 +37,15 @@ import (
 // E2E must launch genuine child processes, and re-exec'ing the already-built
 // test binary is how it gets them without shelling out to `go build`.
 const daemonRunChildHomeEnv = "GITMOOT_TEST_DAEMON_RUN_CHILD_HOME"
+
+// operatorGitmootHome is the real <home>/.gitmoot of the user running the
+// tests, captured before any test moves HOME (#2911).
+var operatorGitmootHome string
+
+func pathIsUnder(path, root string) bool {
+	rel, err := filepath.Rel(root, path)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
 
 func TestMain(m *testing.M) {
 	if len(os.Args) > 1 && os.Args[1] == "sandbox-exec" {
@@ -96,6 +106,20 @@ func TestMain(m *testing.M) {
 			return diskFilesystemUsage{}, err
 		}
 		return diskFilesystemUsage{TotalBytes: 1_000_000_000_000, FreeBytes: 500_000_000_000}, nil
+	}
+	// A worker built without a home resolves the operator's real home, whose
+	// drain sentinel the live daemon sets on every deploy (#2911). Redirect any
+	// sentinel inside that home to this run's temp dir; a test that moves HOME
+	// with t.Setenv resolves elsewhere and is untouched.
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		operatorGitmootHome = filepath.Join(home, config.DirName)
+		redirected := filepath.Join(os.TempDir(), "operator-home-drain-redirected")
+		drainSentinelRedirect = func(path string) string {
+			if pathIsUnder(path, operatorGitmootHome) {
+				return redirected
+			}
+			return path
+		}
 	}
 	code := m.Run()
 	if tempRoot != "" {
