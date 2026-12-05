@@ -117,11 +117,20 @@ refused rather than built under another policy or fetched from GitHub.
    The re-review is a follow-up: it reads only the files whose own change
    moved since the last verdict, against the pull request's merge base with
    its base branch. Merging the base branch in between rounds adds nothing to
-   it; a round that only merged the base in, with nothing proven to have
-   moved, is a full review against the merge base. It reports only defects in
-   lines the pull request adds or changes; anything else goes under "Outside
-   this PR" as P3 at most, never blocks, and is not carried into the next
-   round. `--full` re-reads the whole diff.
+   it. A round that only merged the base in is a **merge-only delta review**
+   when all of these hold: the pull request's own patch is unchanged (equal
+   `git patch-id --stable` of its diff against its merge base at both heads),
+   the merge of the base was clean (no conflict), and the last verdict was
+   approved with no `changes_requested` at any head since. The reviewer then
+   reads only what the base brought in that touches the pull request's own
+   files, with the last verdict and its findings, and still records a normal
+   verdict at the exact head. A delta reviewer that finds anything new does
+   not decide the round: the round escalates to a full review at the same
+   head. Any other round that only merged the base in, with nothing proven to
+   have moved, is a full review against the merge base. A review reports only
+   defects in lines the pull request adds or changes; anything else goes under
+   "Outside this PR" as P3 at most, never blocks, and is not carried into the
+   next round. `--full` re-reads the whole diff.
    A review waits while another review of the same pull request (same
    repository and number) at a different head is running, or has been
    started by the daemon and is still preparing. A review that is only queued
