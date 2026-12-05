@@ -150,29 +150,47 @@ func listRuns(args []string, stdout, stderr io.Writer, command, onlyType string)
 	var paths config.Paths
 	if err := withStoreAndPaths(*home, func(resolvedPaths config.Paths, store *db.Store) error {
 		paths = resolvedPaths
-		var err error
-		if strings.TrimSpace(*workflowID) != "" {
-			jobs, err = store.ListDetailedJobsByWorkflow(context.Background(), strings.TrimSpace(*workflowID), 0)
-		} else {
-			jobs, err = store.ListJobs(context.Background())
-		}
-		if err != nil {
-			return err
-		}
-		preflightFailed, _ = store.JobIDsWithEventKind(context.Background(), "delegation_preflight_failed")
+		ctx := context.Background()
 		if *killed {
 			// A LOOKUP FAILURE MUST NOT SILENTLY WIDEN THE FILTER. Every other map
 			// here is best-effort because losing it only drops a column; losing this
 			// one would list every job as killed, which is the wrong direction for a
 			// filter an operator uses to find abandoned work.
-			signalKilled, killedErr = store.JobIDsWithEventKind(context.Background(), workflow.DeliverySignalKilledEvent)
+			signalKilled, killedErr = store.JobIDsWithEventKind(ctx, workflow.DeliverySignalKilledEvent)
 			if killedErr != nil {
 				return nil
 			}
-			jobs = retainJobsWithID(jobs, signalKilled)
 		}
+		var err error
+		if strings.TrimSpace(*workflowID) != "" {
+			jobs, err = store.ListDetailedJobsByWorkflow(ctx, strings.TrimSpace(*workflowID), 0)
+			if err == nil && *killed {
+				jobs = retainJobsWithID(jobs, signalKilled)
+			}
+		} else {
+			// #2914: state, type and the killed set are applied in SQL, and so
+			// is the limit when no payload filter is left for Go, so a filtered
+			// listing reads only its own rows' payloads instead of every job's.
+			filter := db.JobListFilter{State: strings.TrimSpace(*state), Type: onlyType}
+			if *killed {
+				filter.IDs = make([]string, 0, len(signalKilled))
+				for id := range signalKilled {
+					filter.IDs = append(filter.IDs, id)
+				}
+			}
+			if strings.TrimSpace(*repo) == "" && *pr == 0 {
+				filter.Newest = *limit
+			}
+			jobs, err = store.ListJobsFiltered(ctx, filter)
+		}
+		if err != nil {
+			return err
+		}
+		preflightFailed, _ = store.JobIDsWithEventKind(ctx, "delegation_preflight_failed")
 		// Filter before the per-job derivations: each is a pure function of one
-		// job, so deriving only the listed rows changes no output.
+		// job, so deriving only the listed rows changes no output. The SQL
+		// filters make the state and type checks here no-ops; repo and pull
+		// request live in the payload and are decided here.
 		jobs = filterJobs(jobs, *repo, *state, onlyType, *pr)
 		if *limit > 0 {
 			jobs = newestJobs(jobs, *limit)
@@ -1531,6 +1549,10 @@ func newestJobs(jobs []db.Job, n int) []db.Job {
 	return kept
 }
 
+// jobListPayload decodes a job's payload for display. Every caller only reads
+// fields, so it takes the single-parse decoder: on the live store that is
+// 4.9 s instead of 17.6 s for 39K payloads (#2914), with identical fields and
+// errors. Code that rewrites a payload must use daemonJobPayload instead.
 func jobListPayload(job db.Job) (workflow.JobPayload, error) {
 	if job.Payload == "" {
 		return workflow.JobPayload{
@@ -1539,7 +1561,11 @@ func jobListPayload(job db.Job) (workflow.JobPayload, error) {
 			WorkflowID:  job.WorkflowID,
 		}, nil
 	}
-	return daemonJobPayload(job)
+	payload, err := workflow.DecodeJobPayloadForDisplay([]byte(job.Payload))
+	if err != nil {
+		return workflow.JobPayload{}, fmt.Errorf("parse job payload %q: %w", job.ID, err)
+	}
+	return payload, nil
 }
 
 func printJob(stdout io.Writer, job db.Job, payload workflow.JobPayload, reason stuckReason, processActive bool, reviewStatus reviewStatusDisplay) {
