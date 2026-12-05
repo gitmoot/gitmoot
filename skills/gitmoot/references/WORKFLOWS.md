@@ -107,7 +107,14 @@ refused rather than built under another policy or fetched from GitHub.
    session if your role has a Herdr pane. Without a pane, run the `watch:`
    command `review request` printed (`gitmoot run watch <run-id>`); it returns
    when the review ends. To look sooner:
-   `gitmoot review status --repo owner/repo --pr 42`.
+   `gitmoot review status --repo owner/repo --pr 42`. When the repository's
+   `[review] blocking_severity` folds a `changes_requested` into an approval
+   with notes, status prints both, for example
+   `verdict=changes_requested (effective: approved with notes, P2 below blocking P1)`;
+   the merge gate acts on the effective verdict, resolved with the policy of
+   the review's own repository as the gate resolves it. `--json` carries it
+   as `effective_verdict`, `severity`, `blocking_severity`, `round_capped`
+   and `stop_round` (the round cap or the stop round stamped it).
 4. On `changes_requested`, read the findings
    (`gitmoot findings --repo owner/repo --pr 42`), fix them, push, and request
    a review of the new head. The implement record from step 2 covers every

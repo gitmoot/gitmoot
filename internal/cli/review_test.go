@@ -1675,6 +1675,115 @@ func TestReviewStatusShowsBaseline(t *testing.T) {
 	}
 }
 
+// #2809: under blocking_severity P1 a P2 changes_requested verdict is an
+// approval with notes to the merge gate, and review status says so next to
+// the raw verdict instead of reading like a merge over a blocking review.
+func TestReviewStatusShowsTheEffectiveVerdict(t *testing.T) {
+	home, store, head := reviewRouterHome(t)
+	file, err := os.OpenFile(config.PathsForHome(home).ConfigFile, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := file.WriteString("\n[review]\nblocking_severity = \"P1\"\n"); err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	request, failure := runReviewRequestJSON(t, "--repo", "owner/repo", "--pr", "12", "--head", head, "--branch", "feature/review", "--home", home, "--json", "--role", "joltra")
+	if failure != "" {
+		t.Fatal(failure)
+	}
+	saveReviewRouterVerdictWith(t, store, request.JobID, "changes_requested", []string{"rename helper"})
+	// #2877 review: a config.toml directly under --home is not the config of
+	// the store status reads, so its threshold must not decide the fold.
+	if err := os.WriteFile(filepath.Join(home, config.ConfigName), []byte("[review]\nblocking_severity = \"P3\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// A round-capped verdict is explained by the cap's remaining severity,
+	// not by its raw one, and a stop-round stamp names the stop round.
+	for _, capped := range []struct {
+		id, remaining string
+		cap, stop     int
+	}{{"capped-p2", "P2", 4, 0}, {"capped-none", "", 4, 0}, {"stopped-none", "", 0, 6}} {
+		payload, err := json.Marshal(workflow.JobPayload{Repo: "owner/repo", PullRequest: 12, HeadSHA: head, ReviewPurpose: "code", Result: &workflow.AgentResult{
+			Decision: "changes_requested", Severity: "P1", Summary: "capped", Evidence: "executed", TestsRun: []string{"go test ./..."},
+			RoundCap: &workflow.ReviewRoundCap{Round: 6, Cap: capped.cap, Stop: capped.stop, Severity: capped.remaining},
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.CreateJob(context.Background(), db.Job{ID: capped.id, Agent: "reviewer", Type: "review", Repo: "owner/repo", PullRequest: 12, State: string(workflow.JobSucceeded), Payload: string(payload)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var stdout, stderr bytes.Buffer
+	if code := runReview([]string{"status", "--repo", "owner/repo", "--pr", "12", "--home", home}, &stdout, &stderr); code != 0 {
+		t.Fatalf("review status exit=%d stderr=%q", code, stderr.String())
+	}
+	for _, want := range []string{
+		"verdict=changes_requested (effective: approved with notes, P2 below blocking P1)",
+		"verdict=changes_requested (effective: approved with notes, the review round cap left P2 below blocking P1)",
+		"verdict=changes_requested (effective: approved with notes, the review round cap deferred every blocking finding)",
+		"verdict=changes_requested (effective: approved with notes, the review stop round deferred every blocking finding)",
+	} {
+		if !strings.Contains(stdout.String(), want) {
+			t.Fatalf("review status:\n%s\nwant %q", stdout.String(), want)
+		}
+	}
+	for _, line := range strings.Split(stdout.String(), "\n") {
+		if strings.Contains(line, "stopped-none") && strings.Contains(line, "round cap") {
+			t.Fatalf("a stop-round stamp is attributed to the round cap: %q", line)
+		}
+	}
+}
+
+// #2885 review: the policy is resolved for the job's own repository, as the
+// gate resolves it, whatever spelling status is asked with. Repository
+// overrides are case-sensitive and job rows are selected case-insensitively,
+// so asking as Owner/Repo must not fall back to the global threshold and
+// report an approval the gate does not see.
+func TestReviewStatusResolvesThePolicyForTheJobsRepository(t *testing.T) {
+	home, store, head := reviewRouterHome(t)
+	file, err := os.OpenFile(config.PathsForHome(home).ConfigFile, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := file.WriteString("\n[review]\nblocking_severity = \"P1\"\n\n[repos.\"owner/repo\".review]\nblocking_severity = \"P3\"\n"); err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	request, failure := runReviewRequestJSON(t, "--repo", "owner/repo", "--pr", "12", "--head", head, "--branch", "feature/review", "--home", home, "--json", "--role", "joltra")
+	if failure != "" {
+		t.Fatal(failure)
+	}
+	saveReviewRouterVerdictWith(t, store, request.JobID, "changes_requested", []string{"rename helper"})
+	// Owner/Repo is not the registered spelling, so status resolves it from
+	// the working checkout, as the reviewer's repro did.
+	checkout := t.TempDir()
+	runGit(t, checkout, "init", "-q", "-b", "main")
+	runGit(t, checkout, "remote", "add", "origin", "https://github.com/Owner/Repo.git")
+	seedGitHead(t, checkout)
+	for _, asked := range []string{"owner/repo", "Owner/Repo"} {
+		if asked == "Owner/Repo" {
+			t.Chdir(checkout)
+		}
+		var stdout, stderr bytes.Buffer
+		if code := runReview([]string{"status", "--repo", asked, "--pr", "12", "--home", home}, &stdout, &stderr); code != 0 {
+			t.Fatalf("review status --repo %s exit=%d stderr=%q", asked, code, stderr.String())
+		}
+		if !strings.Contains(stdout.String(), request.JobID) {
+			t.Fatalf("review status --repo %s:\n%s\nwant the review %s", asked, stdout.String(), request.JobID)
+		}
+		if strings.Contains(stdout.String(), "effective:") {
+			t.Fatalf("review status --repo %s:\n%s\nwant no effective approval: owner/repo blocks at P3", asked, stdout.String())
+		}
+	}
+}
+
 // Mutant (a) from the round-1 battery: `continue` -> `break` on the
 // not-a-follow-up arm. Needs TWO candidates where the NEWER is a non-ancestor
 // and the OLDER is an ancestor, which no earlier test exercised.
