@@ -1639,6 +1639,14 @@ func (s *Store) claimRunningJob(ctx context.Context, id string, from string, to 
 
 }
 
+// listRunningJobIDsFromForeignBootSQL sorts by +id (#2913): a bare ORDER BY id
+// let the planner satisfy the sort by walking the primary-key index, which
+// scanned every job (and its payload pages) every 15 seconds to find the few
+// running ones. The unary + leaves the partial running index to find them.
+const listRunningJobIDsFromForeignBootSQL = `SELECT id FROM jobs
+		WHERE state = 'running' AND runner_boot_id != '' AND runner_boot_id != ?
+		ORDER BY +id`
+
 // ListRunningJobIDsFromForeignBoot returns running jobs whose recorded runner
 // belongs to a previous host boot. It does not change state: daemon recovery
 // owns the terminal policy and records the evidence-bearing transition.
@@ -1647,9 +1655,7 @@ func (s *Store) ListRunningJobIDsFromForeignBoot(ctx context.Context, currentBoo
 	if currentBootID == "" {
 		return nil, nil
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT id FROM jobs
-		WHERE state = 'running' AND runner_boot_id != '' AND runner_boot_id != ?
-		ORDER BY id`, currentBootID)
+	rows, err := s.db.QueryContext(ctx, listRunningJobIDsFromForeignBootSQL, currentBootID)
 	if err != nil {
 		return nil, err
 	}
