@@ -489,7 +489,6 @@ func TestPoolIsolationWaitsForHostSlotFairness2827(t *testing.T) {
 // held checkout, so repo-a kept no slot and repo-b's live pool took every slot
 // its jobs freed with newer work, for as long as repo-b had work queued.
 func TestPoolIsolationCandidateReservesAHostSlot2840(t *testing.T) {
-	skipUnderRaceForWaiterMidPass2892(t)
 	var attempts atomic.Int64
 	restore := poolIsolationAttemptObserver
 	poolIsolationAttemptObserver = func(jobID string) {
@@ -530,7 +529,6 @@ func TestPoolIsolationCandidateReservesAHostSlot2840(t *testing.T) {
 // backoff is a minute: once the host fills again, the next slot repo-b frees
 // is repo-b's, not kept idle for fair-a-2.
 func TestBackedOffIsolationCandidateKeepsNoHostSlot2840(t *testing.T) {
-	skipUnderRaceForWaiterMidPass2892(t)
 	restoreBackoff := poolIsolationRetryBackoff
 	poolIsolationRetryBackoff = time.Minute
 	t.Cleanup(func() { poolIsolationRetryBackoff = restoreBackoff })
@@ -579,19 +577,6 @@ func TestBackedOffIsolationCandidateKeepsNoHostSlot2840(t *testing.T) {
 	h.release("fair-b-2")
 	if !waitForCondition(t, 3*time.Second, func() bool { return h.delivered("fair-b-4") }) {
 		t.Fatalf("repo-b's fair-b-4 did not get the freed slot while fair-a-2 was backed off; repo-a waiter=%q, delivered=%v", h.waiter("owner/repo-a"), deliveredSnapshot(h.adapter))
-	}
-}
-
-// skipUnderRaceForWaiterMidPass2892 quarantines a 2840 isolation test in the
-// -race lane only (#2890, jarvis msg 613559). Under race slowness the
-// production gap #2892 (a host-slot waiter cleared when its slot frees during
-// its repo's pass) hands the slot to another repo often enough to fail these
-// tests (9 of 40 race runs); the plain lane keeps running them. #2892's fix
-// removes this skip and must leave the race lane green with them running.
-func skipUnderRaceForWaiterMidPass2892(t *testing.T) {
-	t.Helper()
-	if raceEnabled {
-		t.Skip("quarantined under -race until #2892 (host-slot waiter cleared when its slot frees mid-pass)")
 	}
 }
 

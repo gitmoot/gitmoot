@@ -3347,6 +3347,10 @@ func runQueuedJobsForRepoPoolTracked(ctx context.Context, worker jobWorker, limi
 			// every poolRequeryInterval only to discard the result at the `slots > 0`
 			// test. The wake still happens — the pass must stay alive to reap — it
 			// just no longer re-scans a queue it is not allowed to draw from.
+			// #2892: the release mark goes before the budget read, so a slot
+			// released while the side scan below reads the queue keeps its
+			// waiter rather than clearing it for the next pass to take.
+			fullMark := tracker.hostFullMark()
 			localBudget, remoteBudget, laneOn := laneBudgets(limit-running, hostCap, tracker)
 			slots := localBudget + remoteBudget
 			// #2827: the exception is a repo with room of its own and none on the
@@ -3365,7 +3369,7 @@ func runQueuedJobsForRepoPoolTracked(ctx context.Context, worker jobWorker, limi
 			if slots == 0 && limit-running > 0 && !tracker.touchHostWaiter(repoFilter) {
 				if waiting, err := listPendingQueuedJobs(ctx, worker, repoFilter, rootFilter, false); err == nil {
 					waiting = excludeBouncedBusy(ctx, worker, waiting, bouncedBusy, bouncedBusyRuntimes, runtimeKeyMemo)
-					noteHostSlotWaiter(ctx, worker.Store, tracker, hostCap, repoFilter, limit, laneOn, isolationWouldAttempt, waiting)
+					noteHostSlotWaiter(ctx, worker.Store, tracker, hostCap, repoFilter, limit, laneOn, isolationWouldAttempt, waiting, &fullMark)
 				}
 			}
 			pending := []db.Job(nil)
@@ -3601,7 +3605,7 @@ func runQueuedJobsForRepoPoolTracked(ctx context.Context, worker jobWorker, limi
 						done <- finished{jobID: iso.job.ID, checkoutKey: iso.checkoutKey, runtimeKey: iso.runtimeKey, worktreePath: iso.worktreePath, repoCheckout: iso.repoCheckout, runner: iso.runner, payloadBeforeIsolation: payloadBeforeIsolation, err: poolJobRunner(deliveryCtx, worker, iso.job)}
 					}()
 				}
-				noteHostSlotWaiter(ctx, worker.Store, tracker, hostCap, repoFilter, limit, laneOn, isolationWouldAttempt, pending)
+				noteHostSlotWaiter(ctx, worker.Store, tracker, hostCap, repoFilter, limit, laneOn, isolationWouldAttempt, pending, nil)
 			}
 		}
 		if firstErr != nil && !selectionStopped {
