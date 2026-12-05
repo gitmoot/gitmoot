@@ -664,6 +664,13 @@ func requestReview(ctx context.Context, store *db.Store, opts reviewRequestOptio
 			}
 		}
 	}
+	// #2853: write-then-read against the merge gate's carry fence. This
+	// request's claim is written; a gate that took the fence first may not
+	// have seen it, so a live fence means do not dispatch.
+	if err := refuseDuringCarriedMerge(ctx, store, repo.FullName(), opts.pr, head); err != nil {
+		abandonClaim()
+		return reviewRequestOutput{}, err
+	}
 	reviewer, selectedRuntime, err := selectReviewRouterAgent(ctx, store, repo.FullName(), opts.pr, head, claimPurpose, opts.reviewer, opts.role)
 	if err != nil {
 		abandonClaim()

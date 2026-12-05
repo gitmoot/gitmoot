@@ -2,12 +2,60 @@ package workflow
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"fmt"
+	"os"
 	"strings"
+	"time"
 
 	"github.com/gitmoot/gitmoot/internal/db"
 	"github.com/gitmoot/gitmoot/internal/github"
 	"github.com/gitmoot/gitmoot/internal/reviewcarry"
 )
+
+// ReviewCarryFenceWindow bounds a carry-merge fence whose holder's liveness
+// cannot be read (no recorded owner, or no readable process table). The gate
+// holds a fence for one merge call, seconds; it bounds that call well inside
+// this window (reviewCarryMergeTimeout).
+const ReviewCarryFenceWindow = 10 * time.Minute
+
+// ReviewCarryFenceLive reports whether fence is still held: the merge gate
+// and review request judge a fence by this one rule. A holder on another boot
+// or a provably dead process has let go; a live or unknowable holder holds,
+// with the age bound only as the fallback, and an unreadable timestamp holds
+// (fail closed: a held fence costs a retry, a wrongly released one a merge
+// past a review request).
+func ReviewCarryFenceLive(fence db.ReviewCarryFence, now time.Time) bool {
+	if boot, current := strings.TrimSpace(fence.Owner.BootID), db.BootID(); boot != "" && current != "" {
+		if boot != current {
+			return false
+		}
+		if live, known := RuntimeProcessLiveness(fence.Owner.PID, fence.Owner.PIDStartTime); known {
+			return live
+		}
+	}
+	created, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(fence.CreatedAt))
+	if err != nil {
+		return true
+	}
+	return now.Sub(created) <= ReviewCarryFenceWindow
+}
+
+// reviewCarryFenceOwner identifies this process as a fence holder, in the
+// shape a review claim records.
+func reviewCarryFenceOwner() db.ReviewRequestOwner {
+	pid := os.Getpid()
+	return db.ReviewRequestOwner{PID: pid, PIDStartTime: RuntimeProcessIdentity(pid), BootID: db.BootID()}
+}
+
+func newReviewCarryFenceToken() (string, error) {
+	var bytes [16]byte
+	if _, err := rand.Read(bytes[:]); err != nil {
+		return "", fmt.Errorf("generate review carry fence token: %w", err)
+	}
+	return hex.EncodeToString(bytes[:]), nil
+}
 
 // ReviewCarryCheck decides whether the verdicts given at the earlier reviewed
 // head prev of a pull request still stand at head, base being the current tip

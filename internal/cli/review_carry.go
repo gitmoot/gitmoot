@@ -4,14 +4,40 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/gitmoot/gitmoot/internal/db"
 	"github.com/gitmoot/gitmoot/internal/github"
 	"github.com/gitmoot/gitmoot/internal/reviewcarry"
 	"github.com/gitmoot/gitmoot/internal/workflow"
 )
+
+// refuseDuringCarriedMerge refuses a review request that has taken its claim
+// at head while the merge gate holds head's carry fence (db.ReviewCarryFence):
+// the gate took the fence before reading head's claims, so it may not have
+// seen this one and may merge on a verdict carried from an earlier head. Not
+// dispatching keeps the request from becoming a review the merge never waited
+// for. A fence whose holder is gone does not refuse.
+func refuseDuringCarriedMerge(ctx context.Context, store *db.Store, repo string, pullRequest int, head string) error {
+	key, err := db.ReviewVerdictSubjectKey(repo, pullRequest, head)
+	if err != nil {
+		return err
+	}
+	fence, err := store.GetReviewCarryFence(ctx, key)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !workflow.ReviewCarryFenceLive(fence, time.Now().UTC()) {
+		return nil
+	}
+	return fmt.Errorf("review request: the merge gate is merging %s#%d at %s on a review verdict carried from an earlier head (#2853), so this review was not dispatched; re-run it once that merge settles (if the pull request merged, ask for a --post-merge review)", repo, pullRequest, head)
+}
 
 // plainReviewRequest reports whether a request adds nothing to the question
 // a saved verdict answered, so it may attach to that verdict instead of

@@ -104,13 +104,14 @@ refused rather than built under another policy or fetched from GitHub.
 
    A head that only merged the base branch keeps its verdict (#2853). When
    no review of any state, cancelled included, is bound to the head you ask
-   about, its last reviewed head is an ancestor, the pull request's own diff
-   reads the same at both heads (context and whitespace included; only hunk
-   line numbers and blob ids may differ), and every commit between them that
-   is not on the base branch is a merge of the base that equals git's own
-   clean merge of its parents, a plain request attaches to that head's saved
-   verdict (`verdict_exists`, `carried_from` naming the review, both heads
-   and the diff id): no review runs. The request carries only when every
+   about, its last reviewed head is an ancestor, the pull request changes
+   the same files to the same contents at both heads and the base branch
+   did not touch any of those files (compared as git tree entries, so no
+   diff setting, context width or whitespace rule enters), and every commit
+   between them that is not on the base branch is a merge of the base that
+   equals git's own clean merge of its parents, a plain request attaches to
+   that head's saved verdict (`verdict_exists`, `carried_from` naming the
+   review, both heads and the change id): no review runs. The request carries only when every
    review at that head succeeded as an executed clean approval (no open,
    failed, cancelled or objecting slot), and only while external CI read at
    the head's SHA is running or passed with nothing failed; skipped or
@@ -121,7 +122,11 @@ refused rather than built under another policy or fetched from GitHub.
    the same carry rule: with no review at the head, it reads the verdicts at
    the carried head, approval or objection, for both the review gate and the
    pull request's own objections on shared commits. A review of the head
-   that appears meanwhile, up to the merge itself, decides instead. The gate
+   that appears meanwhile, up to the merge itself, decides instead, and so
+   does a review request still dispatching (its claim counts before its job
+   exists). The gate merges a carried verdict under a fence on the head;
+   a review request made while that fence is held is refused, not
+   dispatched, and says so: re-run it once the merge settles. The gate
    merges on a carried verdict only when, in the same CI read that finds
    nothing pending or failed, at least one external check or status ran and
    succeeded at the head; a head with no external CI is never stamped

@@ -132,16 +132,16 @@ func TestCarriesAcrossACleanMergeOfMain(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if evidence.DiffID == "" || !slices.Equal(evidence.Merges, []string{head}) {
-		t.Fatalf("evidence = %+v, want a diff id and the one merge %s", evidence, head)
+	if evidence.ChangeID == "" || !slices.Equal(evidence.Merges, []string{head}) {
+		t.Fatalf("evidence = %+v, want a change id and the one merge %s", evidence, head)
 	}
-	if line := evidence.Line("job-1"); !strings.Contains(line, "carried from job-1 at "+prev) || !strings.Contains(line, evidence.DiffID) {
+	if line := evidence.Line("job-1"); !strings.Contains(line, "carried from job-1 at "+prev) || !strings.Contains(line, evidence.ChangeID) {
 		t.Fatalf("line = %q", line)
 	}
 }
 
 // A gitlink change is the pull request's own change whatever diff.submodule
-// the repository sets: two different gitlink bumps never share a diff id,
+// the repository sets: two different gitlink bumps never share a change id,
 // and a gitlink-only pull request still carries across a clean merge of main.
 func TestGitlinkChangeIsComparedUnderDiffSubmoduleLog(t *testing.T) {
 	r := newRepo(t)
@@ -158,16 +158,16 @@ func TestGitlinkChangeIsComparedUnderDiffSubmoduleLog(t *testing.T) {
 
 	gitDir := filepath.Join(r.dir, ".git")
 	main := r.git("rev-parse", "main")
-	prevID, err := ownDiffID(context.Background(), gitDir, prev, main)
+	prevID, err := ownChangeID(context.Background(), gitDir, prev, main)
 	if err != nil {
 		t.Fatal(err)
 	}
-	otherID, err := ownDiffID(context.Background(), gitDir, other, main)
+	otherID, err := ownChangeID(context.Background(), gitDir, other, main)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if prevID == "" || prevID == otherID {
-		t.Fatalf("diff ids %q and %q: two different gitlink bumps must differ", prevID, otherID)
+		t.Fatalf("change ids %q and %q: two different gitlink bumps must differ", prevID, otherID)
 	}
 
 	mainMoves(r, "c.txt", "from main\n")
@@ -176,8 +176,8 @@ func TestGitlinkChangeIsComparedUnderDiffSubmoduleLog(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if evidence.DiffID != prevID {
-		t.Fatalf("carried diff id %q, want %q", evidence.DiffID, prevID)
+	if evidence.ChangeID != prevID {
+		t.Fatalf("carried change id %q, want %q", evidence.ChangeID, prevID)
 	}
 }
 
@@ -244,8 +244,8 @@ func TestDoesNotCarryRewrittenHistory(t *testing.T) {
 	requireNotCarried(t, err, "does not extend")
 }
 
-// Main changing lines inside the pull request's diff context changes its own
-// diff even though the merge is clean: a fresh review, by design.
+// Main changing lines inside the pull request's diff context changes what
+// the reviewed code reads even though the merge is clean: a fresh review.
 func TestDoesNotCarryWhenMainChangesTheDiffContext(t *testing.T) {
 	r := newRepo(t)
 	prev := prBranch(r)
@@ -255,7 +255,45 @@ func TestDoesNotCarryWhenMainChangesTheDiffContext(t *testing.T) {
 	r.git("checkout", "-q", "pr")
 	head := r.mergeMain("merge main")
 	_, err := r.check(prev, head)
-	requireNotCarried(t, err, "own diff changed")
+	requireNotCarried(t, err, "a file it changes moved")
+}
+
+// #2884 r3: main changing a function's default far above the pull request's
+// change merges cleanly and sits outside any diff context (only a hunk
+// heading would show it), yet the reviewed return now runs with another
+// default. Any change on main to a file the pull request changes means a
+// fresh review.
+func TestDoesNotCarryWhenMainEditsAFileThePullRequestChanges(t *testing.T) {
+	r := newRepo(t)
+	r.replaceLine("a.txt", 2, `def run(mode="dry run"):`)
+	r.commit("function")
+	prev := prBranch(r)
+	r.git("checkout", "-q", "main")
+	r.replaceLine("a.txt", 2, `def run(mode="dryrun"):`)
+	r.commit("main changes the default")
+	r.git("checkout", "-q", "pr")
+	head := r.mergeMain("merge main")
+	_, err := r.check(prev, head)
+	requireNotCarried(t, err, "a file it changes moved")
+}
+
+// #2884 r3: a repository-local diff.context = 0 hides the condition just
+// above the pull request's change (line 13; line 14 between them keeps git's
+// merge clean) from any diff text. The carry proof does not read diff text,
+// so the setting cannot make the changed condition invisible.
+func TestRepositoryDiffContextCannotAuthorizeACarry(t *testing.T) {
+	r := newRepo(t)
+	r.git("config", "diff.context", "0")
+	r.replaceLine("a.txt", 13, `if mode == "dry run":`)
+	r.commit("condition")
+	prev := prBranch(r)
+	r.git("checkout", "-q", "main")
+	r.replaceLine("a.txt", 13, `if mode == "dryrun":`)
+	r.commit("main drops a space")
+	r.git("checkout", "-q", "pr")
+	head := r.mergeMain("merge main")
+	_, err := r.check(prev, head)
+	requireNotCarried(t, err, "a file it changes moved")
 }
 
 // Whitespace is part of the change: main removing one space from a line in
@@ -273,12 +311,13 @@ func TestDoesNotCarryAWhitespaceChangeInTheContext(t *testing.T) {
 	r.git("checkout", "-q", "pr")
 	head := r.mergeMain("merge main")
 	_, err := r.check(prev, head)
-	requireNotCarried(t, err, "own diff changed")
+	requireNotCarried(t, err, "a file it changes moved")
 }
 
 // Seeded property check: across random histories of own edits, main edits
 // and merges of main into the branch, a carry is granted only when the branch
-// added no commit of its own and its own diff reads the same, line for line.
+// added no commit of its own, changes the same paths to the same entries,
+// and main left every one of those paths as the reviewed head found it.
 func TestCarryOnlyWhenTheOwnChangeIsUnchanged(t *testing.T) {
 	var carried atomic.Int32
 	t.Run("cases", func(t *testing.T) {
@@ -331,8 +370,8 @@ func TestCarryOnlyWhenTheOwnChangeIsUnchanged(t *testing.T) {
 					if ownAfter {
 						t.Fatal("carried although the branch added an own commit")
 					}
-					if a, b := ownDiffLines(r, prev, base), ownDiffLines(r, head, base); a != b {
-						t.Fatalf("carried although the own diff changed:\n%s\n---\n%s", a, b)
+					if a, b := ownEntries(r, prev, base), ownEntries(r, head, base); a != b {
+						t.Fatalf("carried although the own change or a file it changes moved:\n%s\n---\n%s", a, b)
 					}
 				case errors.As(err, &not):
 				default:
@@ -346,16 +385,32 @@ func TestCarryOnlyWhenTheOwnChangeIsUnchanged(t *testing.T) {
 	}
 }
 
-// ownDiffLines is the pull request's own diff without index and hunk headers:
-// what a reviewer reads, independent of line numbers.
-func ownDiffLines(r repo, commit, base string) string {
+// ownEntries is the pull request's own change read from full trees with
+// ls-tree, independently of diff-tree: each path whose entry differs between
+// the merge base and commit, with the entry on both sides.
+func ownEntries(r repo, commit, base string) string {
 	mergeBase := r.git("merge-base", commit, base)
-	var kept []string
-	for _, line := range strings.Split(r.git("diff", mergeBase, commit), "\n") {
-		if strings.HasPrefix(line, "index ") || strings.HasPrefix(line, "@@") {
-			continue
+	entries := func(c string) map[string]string {
+		m := map[string]string{}
+		for _, line := range strings.Split(r.git("ls-tree", "-r", "--full-tree", c), "\n") {
+			if meta, path, ok := strings.Cut(line, "\t"); ok {
+				m[path] = meta
+			}
 		}
-		kept = append(kept, line)
+		return m
 	}
-	return strings.Join(kept, "\n")
+	from, to := entries(mergeBase), entries(commit)
+	var changed []string
+	for path, meta := range to {
+		if from[path] != meta {
+			changed = append(changed, path+" "+from[path]+" -> "+meta)
+		}
+	}
+	for path, meta := range from {
+		if _, ok := to[path]; !ok {
+			changed = append(changed, path+" "+meta+" -> deleted")
+		}
+	}
+	slices.Sort(changed)
+	return strings.Join(changed, "\n")
 }

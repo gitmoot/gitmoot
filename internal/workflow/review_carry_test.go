@@ -26,7 +26,7 @@ func fakeCarry(err error, calls *[]carryCall) ReviewCarryCheck {
 		if err != nil {
 			return reviewcarry.Evidence{}, err
 		}
-		return reviewcarry.Evidence{Prev: prev, Head: head, Base: base, DiffID: "d", Merges: []string{head}}, nil
+		return reviewcarry.Evidence{Prev: prev, Head: head, Base: base, ChangeID: "d", Merges: []string{head}}, nil
 	}
 }
 

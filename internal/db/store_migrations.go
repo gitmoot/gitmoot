@@ -3542,4 +3542,18 @@ CREATE TABLE pr_recovery_comment_threads (
 	`
 CREATE INDEX IF NOT EXISTS idx_jobs_repo_pr_created ON jobs(repo, pull_request, created_at, id);
 	`,
+	// #2853 (#2884 review r3): the merge gate's fence while it merges a head on
+	// a review verdict carried from an earlier head, serialized with review
+	// admission at that head (see ReviewCarryFence). The owner columns make a
+	// fence left by a dead gate a liveness question, as for review_requests.
+	`
+CREATE TABLE review_carry_fences (
+	subject_key TEXT PRIMARY KEY,
+	token TEXT NOT NULL,
+	owner_pid INTEGER NOT NULL DEFAULT 0,
+	owner_pid_start_time TEXT NOT NULL DEFAULT '',
+	owner_boot_id TEXT NOT NULL DEFAULT '',
+	created_at TEXT NOT NULL
+);
+	`,
 }

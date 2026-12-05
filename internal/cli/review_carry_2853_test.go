@@ -2,16 +2,67 @@ package cli
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gitmoot/gitmoot/internal/db"
 	"github.com/gitmoot/gitmoot/internal/github"
 	"github.com/gitmoot/gitmoot/internal/github/githubtest"
 	"github.com/gitmoot/gitmoot/internal/workflow"
 )
+
+// #2884 r3: review admission is serialized with a merge on a carried verdict.
+// A request that claims the head while the merge gate holds the head's carry
+// fence may be invisible to that gate, so it does not dispatch and gives its
+// claim back; a fence whose holder is gone (another boot) does not refuse.
+func TestReviewRequestDoesNotDispatchUnderALiveCarryFence(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name     string
+		owner    db.ReviewRequestOwner
+		dispatch bool
+	}{
+		{"a live gate holds the fence", db.ReviewRequestOwner{PID: 1, BootID: db.BootID(), PIDStartTime: workflow.RuntimeProcessIdentity(1)}, false},
+		{"the holder is on another boot", db.ReviewRequestOwner{PID: 1, BootID: "another-boot"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home, store, head := reviewRouterHome(t)
+			fenceKey, err := db.ReviewVerdictSubjectKey("owner/repo", 12, head)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, won, err := store.TakeReviewCarryFence(ctx, fenceKey, "gate", tc.owner); err != nil || !won {
+				t.Fatalf("fence: won=%v err=%v", won, err)
+			}
+			if !tc.dispatch && !workflow.ReviewCarryFenceLive(db.ReviewCarryFence{Owner: tc.owner, CreatedAt: time.Now().UTC().Format(time.RFC3339Nano)}, time.Now().UTC()) {
+				t.Fatal("fixture: pid 1's fence must read as live")
+			}
+			output, failure := runReviewRequestJSON(t, "--repo", "owner/repo", "--pr", "12", "--head", head, "--branch", "feature/review", "--home", home, "--json", "--role", "joltra")
+			claimKey, err := db.ReviewRequestSubjectKey("owner/repo", 12, head, db.ReviewRequestPurpose("", false, ""))
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, claimErr := store.GetReviewRequest(ctx, claimKey)
+			if !tc.dispatch {
+				if !strings.Contains(failure, "was not dispatched") {
+					t.Fatalf("request under a live carry fence = %+v (%s), want it refused", output, failure)
+				}
+				if !errors.Is(claimErr, sql.ErrNoRows) {
+					t.Fatalf("claim after the refusal: err = %v, want it released", claimErr)
+				}
+				return
+			}
+			if failure != "" || output.JobID == "" || claimErr != nil {
+				t.Fatalf("request past a dead fence: output=%+v failure=%q claim err=%v, want a dispatched review", output, failure, claimErr)
+			}
+		})
+	}
+}
 
 // carryFixtureClient reports the pull request at head over base. Its checks
 // are the pull request's (by number) and, unless ciAtAnotherHead, also the

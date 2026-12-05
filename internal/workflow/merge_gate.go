@@ -510,23 +510,29 @@ func (g PolicyMergeGate) Evaluate(ctx context.Context, request MergeRequest) (Me
 	} else if required && !reconciled {
 		return g.pending(ctx, request, headSHA, holdDetail)
 	}
+	mergeCtx := ctx
 	if reviewHead != headSHA {
 		// #2853: the carried verdict decides only while no review of the head
-		// exists. Re-read at the merge boundary, so a review enqueued while
-		// the gate ran its git proof and CI reads decides instead.
-		jobs, err := g.Store.ListReviewJobsForPullRequest(ctx, request.Repo, request.PullRequest)
+		// was asked for. Under the carry fence, re-read the head's review
+		// claims and job rows at the merge boundary, so a review requested
+		// while the gate ran its git proof and CI reads decides instead, even
+		// one still dispatching with no job row yet; and a request arriving
+		// after this read sees the fence and does not dispatch (see
+		// db.ReviewCarryFence).
+		release, err := g.fenceCarriedMerge(ctx, request, reviewHead, headSHA)
 		if err != nil {
-			return MergeDecision{}, err
-		}
-		if err := carryStillStands(jobs, request, reviewHead, headSHA); err != nil {
 			var pending mergePending
 			if errors.As(err, &pending) {
 				return g.pending(ctx, request, headSHA, pending.reason)
 			}
 			return MergeDecision{}, err
 		}
+		defer release()
+		var cancel context.CancelFunc
+		mergeCtx, cancel = context.WithTimeout(ctx, reviewCarryMergeTimeout)
+		defer cancel()
 	}
-	result, err := g.executePullRequestMergeFenced(ctx, request, github.MergePullRequestInput{
+	result, err := g.executePullRequestMergeFenced(mergeCtx, request, github.MergePullRequestInput{
 		Repo:            repo,
 		Number:          int64(request.PullRequest),
 		Method:          mergeMethod(g.MergeMethod),
@@ -1333,6 +1339,13 @@ func (g PolicyMergeGate) carriedReviewHead(ctx context.Context, request MergeReq
 	if !ok {
 		return headSHA, nil
 	}
+	// A review of the head asked for and still dispatching has a claim but no
+	// job row yet: it decides, not the carry.
+	if claimed, err := g.reviewRequestedAtHead(ctx, request, headSHA); err != nil {
+		return "", err
+	} else if claimed {
+		return headSHA, nil
+	}
 	if err := g.Store.RecordJobEventOnce(ctx, db.JobEvent{
 		JobID:   jobID,
 		Kind:    JobEventReviewVerdictCarried,
@@ -1353,6 +1366,75 @@ func carryStillStands(jobs []db.Job, request MergeRequest, reviewHead string, he
 		return nil
 	}
 	return mergePending{reason: fmt.Sprintf("the review verdicts at %s no longer carry to head %s: a review of the head or a later review appeared, and it decides", shortSHA(reviewHead), shortSHA(headSHA))}
+}
+
+// reviewCarryMergeTimeout bounds the merge call made under a carry fence, so
+// the fence is never held near ReviewCarryFenceWindow, past which a holder
+// with unreadable liveness counts as gone.
+const reviewCarryMergeTimeout = 2 * time.Minute
+
+// reviewRequestedAtHead reports whether a review of exactly headSHA, of any
+// purpose, was asked for: a review claim exists from before its job row does.
+func (g PolicyMergeGate) reviewRequestedAtHead(ctx context.Context, request MergeRequest, headSHA string) (bool, error) {
+	key, err := db.ReviewVerdictSubjectKey(request.Repo, request.PullRequest, headSHA)
+	if err != nil {
+		return false, err
+	}
+	return g.Store.HasReviewRequestAtHead(ctx, key)
+}
+
+// fenceCarriedMerge takes the carry fence for headSHA (db.ReviewCarryFence)
+// and then refuses, as pending, if a review of headSHA was asked for (a claim
+// or a job row) or reviewHead is no longer the head whose verdicts carry. On
+// nil error the caller merges and then calls release; on any refusal the
+// fence is already released. A fence another live gate holds is pending; one
+// whose holder is gone is taken over by compare-and-set.
+func (g PolicyMergeGate) fenceCarriedMerge(ctx context.Context, request MergeRequest, reviewHead string, headSHA string) (func(), error) {
+	key, err := db.ReviewVerdictSubjectKey(request.Repo, request.PullRequest, headSHA)
+	if err != nil {
+		return nil, err
+	}
+	token, err := newReviewCarryFenceToken()
+	if err != nil {
+		return nil, err
+	}
+	owner := reviewCarryFenceOwner()
+	held, won, err := g.Store.TakeReviewCarryFence(ctx, key, token, owner)
+	if err != nil {
+		return nil, err
+	}
+	if !won {
+		if ReviewCarryFenceLive(held, time.Now().UTC()) {
+			return nil, mergePending{reason: fmt.Sprintf("another merge of head %s on a carried review verdict holds its fence", shortSHA(headSHA))}
+		}
+		moved, err := g.Store.ReplaceReviewCarryFence(ctx, key, held.Token, token, owner)
+		if err != nil {
+			return nil, err
+		}
+		if !moved {
+			return nil, mergePending{reason: fmt.Sprintf("the carry fence of head %s moved while this merge was taking it", shortSHA(headSHA))}
+		}
+	}
+	release := func() { _ = g.Store.ReleaseReviewCarryFence(context.WithoutCancel(ctx), key, token) }
+	claimed, err := g.Store.HasReviewRequestAtHead(ctx, key)
+	if err != nil {
+		release()
+		return nil, err
+	}
+	if claimed {
+		release()
+		return nil, mergePending{reason: fmt.Sprintf("a review of head %s was requested (it may still be dispatching); it decides, not the verdicts carried from %s", shortSHA(headSHA), shortSHA(reviewHead))}
+	}
+	jobs, err := g.Store.ListReviewJobsForPullRequest(ctx, request.Repo, request.PullRequest)
+	if err != nil {
+		release()
+		return nil, err
+	}
+	if err := carryStillStands(jobs, request, reviewHead, headSHA); err != nil {
+		release()
+		return nil, err
+	}
+	return release, nil
 }
 
 // ensureFinalReviewCaptured refuses unless the reviews at exactly headSHA

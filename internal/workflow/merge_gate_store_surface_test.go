@@ -10,7 +10,7 @@ import (
 )
 
 // TestMergeGateStoreAccessSurface is the interface-level firewall between the
-// merge authority and display-only review evidence. The nineteen calls below are
+// merge authority and display-only review evidence. The twenty-five calls below are
 // the complete *db.Store surface used by PolicyMergeGate, plus the native review
 // aggregation read in allRequiredReviewersApproved. Adding any store call makes
 // this test fail until its authority implications are reviewed explicitly.
@@ -35,6 +35,15 @@ func TestMergeGateStoreAccessSurface(t *testing.T) {
 		"CompleteTaskStateClaim",
 		"GetNoCIObservation",
 		"GetTask",
+		// HasReviewRequestAtHead is a READ, added for #2853 (#2884 review r3).
+		// Its authority implications:
+		//
+		//   - it reads the DECISION plane: whether a review claim exists at the
+		//     exact head, the admission record review request writes before
+		//     its job row. No verdict, findings or narrative.
+		//   - it can only REMOVE a carry, never grant one: a claim at the head,
+		//     or a read error, means the carried verdict does not decide.
+		"HasReviewRequestAtHead",
 		// JobIDsWithEventKind is a READ, added for #1713, and the guard demands its
 		// authority implications be stated rather than assumed:
 		//
@@ -78,6 +87,20 @@ func TestMergeGateStoreAccessSurface(t *testing.T) {
 		"RecoverClaimedTaskState",
 		"ReleaseRetainedTaskStateClaim",
 		"ReleaseResourceLock",
+		// TakeReviewCarryFence, ReplaceReviewCarryFence and
+		// ReleaseReviewCarryFence are WRITES of the carry-merge fence, added for
+		// #2853 (#2884 review r3). Their authority implications:
+		//
+		//   - they write no evidence: the fence serializes a merge on a carried
+		//     verdict with review admission at the same head, so a request
+		//     either is seen by the gate or sees the fence and does not
+		//     dispatch.
+		//   - they can only HOLD a merge: a fence another live gate holds, a
+		//     lost compare-and-set or a write error leaves the merge pending,
+		//     and holding the fence decides nothing by itself.
+		"ReleaseReviewCarryFence",
+		"ReplaceReviewCarryFence",
+		"TakeReviewCarryFence",
 		"RecordJobEventOnce",
 		"ReleaseTaskStateClaim",
 		"RenewTaskStateClaim",

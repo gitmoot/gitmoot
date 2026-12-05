@@ -2,6 +2,8 @@ package workflow
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"testing"
 	"time"
 
@@ -49,12 +51,39 @@ func carryGateFixture(t *testing.T) (*db.Store, *fakeMergeGateGitHub, PolicyMerg
 // judged at the head its verdicts were carried from, as the review gate judged
 // it: the approval there answers it, so the carried head merges.
 func TestGateJudgesOwnObjectionsAtTheCarriedHead(t *testing.T) {
-	_, gh, gate, request, calls := carryGateFixture(t)
+	store, gh, gate, request, calls := carryGateFixture(t)
+	fenceKey, err := db.ReviewVerdictSubjectKey(request.Repo, request.PullRequest, sharedCommitHead)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The merge call runs under the carry fence, which is released after it.
+	heldDuringMerge := false
+	gate.GitHub = mergeHookGitHub{fakeMergeGateGitHub: gh, hook: func() {
+		_, err := store.GetReviewCarryFence(context.Background(), fenceKey)
+		heldDuringMerge = err == nil
+	}}
 	decision, err := gate.Evaluate(context.Background(), request)
 	assertSharedCommitMerged(t, decision, err, gh)
 	if len(*calls) == 0 || (*calls)[0].prev != sharedCommitOther || (*calls)[0].head != sharedCommitHead {
 		t.Fatalf("carry checks = %+v, want one from %s to %s", *calls, sharedCommitOther, sharedCommitHead)
 	}
+	if !heldDuringMerge {
+		t.Fatal("the carried merge ran without the carry fence")
+	}
+	if _, err := store.GetReviewCarryFence(context.Background(), fenceKey); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("carry fence after the merge: err = %v, want it released", err)
+	}
+}
+
+// mergeHookGitHub runs hook when the gate calls the merge.
+type mergeHookGitHub struct {
+	*fakeMergeGateGitHub
+	hook func()
+}
+
+func (h mergeHookGitHub) MergePullRequest(ctx context.Context, input github.MergePullRequestInput) (github.MergeResult, error) {
+	h.hook()
+	return h.fakeMergeGateGitHub.MergePullRequest(ctx, input)
 }
 
 // A carried verdict needs external CI that ran and passed at the head: a
@@ -88,8 +117,8 @@ func TestGateRefusesACarryWithoutCIThatRan(t *testing.T) {
 				now = now.Add(48 * time.Hour)
 			}
 			for _, status := range gh.statuses {
-				if status.Context == GitmootMergeGateContext && status.State == "success" {
-					t.Fatalf("statuses = %+v; gitmoot/ci was stamped for a carried verdict", gh.statuses)
+				if status.Context == gitmootNoCIContext && status.State == "success" {
+					t.Fatalf("statuses = %+v; %s was stamped for a carried verdict", gh.statuses, gitmootNoCIContext)
 				}
 			}
 		})
@@ -122,7 +151,7 @@ func TestGateDoesNotMergeACarryPastAReviewQueuedAtTheHead(t *testing.T) {
 		store, gh, gate, request, _ := carryGateFixture(t)
 		gate.ReviewCarry = func(ctx context.Context, repo string, pr int, prev, head, base string) (reviewcarry.Evidence, error) {
 			queueReviewOfHead(t, store)
-			return reviewcarry.Evidence{Prev: prev, Head: head, Base: base, DiffID: "d", Merges: []string{head}}, nil
+			return reviewcarry.Evidence{Prev: prev, Head: head, Base: base, ChangeID: "d", Merges: []string{head}}, nil
 		}
 		decision, err := gate.Evaluate(context.Background(), request)
 		if err != nil {
@@ -155,6 +184,73 @@ func TestGateDoesNotMergeACarryPastAReviewQueuedAtTheHead(t *testing.T) {
 		}
 		if decision.Merged || len(gh.merges) != 0 {
 			t.Fatalf("decision = %+v (reason %q); merged on a carry past a queued review of the head", decision, decision.Reason.Render())
+		}
+	})
+	// #2884 r3: a review request claims the head seconds before its job row
+	// exists (worktree allocation, runtime preflight). The claim alone stops
+	// the carry, whether it appears during the proof or before the merge.
+	claimReviewOfHead := func(t *testing.T, store *db.Store) {
+		key, err := db.ReviewRequestSubjectKey(lowRiskTestRepo, 7, sharedCommitHead, "code")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, won, err := store.ClaimReviewRequest(context.Background(), key, "review-still-dispatching", "code", "seat", db.ReviewRequestOwner{}); err != nil || !won {
+			t.Fatalf("claim: won=%v err=%v", won, err)
+		}
+	}
+	t.Run("claimed and still dispatching during the carry proof", func(t *testing.T) {
+		store, gh, gate, request, _ := carryGateFixture(t)
+		gate.ReviewCarry = func(ctx context.Context, repo string, pr int, prev, head, base string) (reviewcarry.Evidence, error) {
+			claimReviewOfHead(t, store)
+			return reviewcarry.Evidence{Prev: prev, Head: head, Base: base, ChangeID: "d", Merges: []string{head}}, nil
+		}
+		decision, err := gate.Evaluate(context.Background(), request)
+		if err != nil {
+			t.Fatalf("Evaluate: %v", err)
+		}
+		if decision.Merged || len(gh.merges) != 0 {
+			t.Fatalf("decision = %+v (reason %q); merged on a carry past a review of the head still dispatching", decision, decision.Reason.Render())
+		}
+	})
+	t.Run("claimed and still dispatching before the merge", func(t *testing.T) {
+		store, gh, gate, request, _ := carryGateFixture(t)
+		claimed := false
+		gate.GitHub = compareHookGitHub{fakeMergeGateGitHub: gh, hook: func() {
+			if !claimed {
+				claimed = true
+				claimReviewOfHead(t, store)
+			}
+		}}
+		decision, err := gate.Evaluate(context.Background(), request)
+		if err != nil {
+			t.Fatalf("Evaluate: %v", err)
+		}
+		if !claimed {
+			t.Fatal("the gate never compared the head with its base")
+		}
+		if decision.Merged || len(gh.merges) != 0 {
+			t.Fatalf("decision = %+v (reason %q); merged on a carry past a review of the head still dispatching", decision, decision.Reason.Render())
+		}
+		key, _ := db.ReviewVerdictSubjectKey(request.Repo, request.PullRequest, sharedCommitHead)
+		if _, err := store.GetReviewCarryFence(context.Background(), key); !errors.Is(err, sql.ErrNoRows) {
+			t.Fatalf("carry fence after a refused carry: err = %v, want it released", err)
+		}
+	})
+	t.Run("another live gate holds the fence", func(t *testing.T) {
+		store, gh, gate, request, _ := carryGateFixture(t)
+		key, _ := db.ReviewVerdictSubjectKey(request.Repo, request.PullRequest, sharedCommitHead)
+		if _, won, err := store.TakeReviewCarryFence(context.Background(), key, "other-gate", reviewCarryFenceOwner()); err != nil || !won {
+			t.Fatalf("fence: won=%v err=%v", won, err)
+		}
+		decision, err := gate.Evaluate(context.Background(), request)
+		if err != nil {
+			t.Fatalf("Evaluate: %v", err)
+		}
+		if decision.Merged || len(gh.merges) != 0 {
+			t.Fatalf("decision = %+v (reason %q); merged while another gate held the carry fence", decision, decision.Reason.Render())
+		}
+		if fence, err := store.GetReviewCarryFence(context.Background(), key); err != nil || fence.Token != "other-gate" {
+			t.Fatalf("fence = %+v, err = %v; the other gate's fence must stand", fence, err)
 		}
 	})
 }
