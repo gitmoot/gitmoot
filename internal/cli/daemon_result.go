@@ -491,7 +491,7 @@ func (w jobWorker) reviewBlockingSeverityForComment(job db.Job, payload workflow
 	if !strings.EqualFold(strings.TrimSpace(job.Type), "review") {
 		return ""
 	}
-	return loadReviewConfig(w.ConfigHome).For(payload.Repo).BlockingSeverity
+	return loadReviewConfigFile(storeConfigFile(w.ConfigHome)).For(payload.Repo).BlockingSeverity
 }
 
 func (w jobWorker) postJobResultComment(ctx context.Context, jobID string, agent runtime.Agent, _ string, cause error) error {

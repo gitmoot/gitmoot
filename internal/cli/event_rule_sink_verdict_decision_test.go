@@ -158,7 +158,7 @@ func reviewVerdictWakeRun(t *testing.T, ctx context.Context, fx reviewVerdictFix
 
 	sink := &recordingSink{}
 	engine := workflow.Engine{Store: store, EventSink: sink}
-	applyReviewPolicy(&engine, root)
+	applyReviewPolicy(&engine, rootConfigFile(root))
 
 	mailbox := workflow.NewMailbox(store)
 	if _, err := mailbox.Enqueue(ctx, workflow.JobRequest{

@@ -2410,7 +2410,7 @@ func withStoreAndPaths(home string, fn func(config.Paths, *db.Store) error) erro
 	// the daemon reconstructs that engine each tick; this callback independently
 	// keeps the transactional wake detail fresh at its own invocation boundary.
 	store.SetReviewBlockingSeverity(func(repo string) string {
-		return loadReviewConfig(home).For(repo).BlockingSeverity
+		return loadReviewConfigFile(paths.ConfigFile).For(repo).BlockingSeverity
 	})
 	defer store.Close()
 	return fn(paths, store)

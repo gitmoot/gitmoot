@@ -233,7 +233,7 @@ func runStalledSweep(t *testing.T, home string, store *db.Store, gh *fakeStalled
 	policy := config.DefaultPRStalledPolicy()
 	policy.Enabled = true
 	sweep := &prStalledSweep{newEnv: func() *prStalledEnv {
-		return newPRStalledEnv(ctx, store, home, gh)
+		return newPRStalledEnv(ctx, store, config.PathsForHome(home).Home, gh)
 	}}
 	sink := &eventRuleSink{store: store, home: home}
 	if err := sweepStalledPullRequests(ctx, store, sink, sweep, "gitmoot/gitmoot", policy, io.Discard, now); err != nil {
@@ -424,7 +424,7 @@ func TestPRHoldWithoutRepoColumnIsHonoured(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	report, err := evaluateStalledPullRequests(ctx, store, newPRStalledEnv(ctx, store, home, gh), repo, config.DefaultPRStalledPolicy(), stallNow)
+	report, err := evaluateStalledPullRequests(ctx, store, newPRStalledEnv(ctx, store, config.PathsForHome(home).Home, gh), repo, config.DefaultPRStalledPolicy(), stallNow)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -476,7 +476,7 @@ func TestPRHoldSurvivesManyNotesOnOtherPRs(t *testing.T) {
 			insert(formatPRHoldClearNote(repo, 8, "owner"))
 		}
 	}
-	env := newPRStalledEnv(ctx, store, home, gh)
+	env := newPRStalledEnv(ctx, store, config.PathsForHome(home).Home, gh)
 	report, err := evaluateStalledPullRequests(ctx, store, env, repo, config.DefaultPRStalledPolicy(), stallNow)
 	if err != nil {
 		t.Fatal(err)
@@ -497,7 +497,7 @@ func TestPRStalledReportsTruncatedChecks(t *testing.T) {
 	truncated := greenStallFacts(3 * time.Hour).PR
 	truncated.ChecksTruncated = true
 	gh.pulls = []github.PullRequestFacts{truncated}
-	report, err := evaluateStalledPullRequests(ctx, store, newPRStalledEnv(ctx, store, home, gh), "gitmoot/gitmoot", config.DefaultPRStalledPolicy(), stallNow)
+	report, err := evaluateStalledPullRequests(ctx, store, newPRStalledEnv(ctx, store, config.PathsForHome(home).Home, gh), "gitmoot/gitmoot", config.DefaultPRStalledPolicy(), stallNow)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -548,7 +548,7 @@ func TestPRStalledUsesConfiguredLevel(t *testing.T) {
 			)
 			pull := greenStallFacts(72 * time.Hour).PR
 			gh.pulls = []github.PullRequestFacts{pull}
-			report, err := evaluateStalledPullRequests(ctx, store, newPRStalledEnv(ctx, store, home, gh), repo, config.DefaultPRStalledPolicy(), stallNow)
+			report, err := evaluateStalledPullRequests(ctx, store, newPRStalledEnv(ctx, store, config.PathsForHome(home).Home, gh), repo, config.DefaultPRStalledPolicy(), stallNow)
 			if err != nil {
 				t.Fatal(err)
 			}

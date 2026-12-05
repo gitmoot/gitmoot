@@ -131,7 +131,7 @@ func runFindings(args []string, stdout, stderr io.Writer) int {
 		return runFindingsRows(strings.TrimSpace(*repo), *pullRequest, *home, *jsonOutput, stdout, stderr)
 	}
 
-	reviewCfg := loadReviewConfig(*home)
+	reviewCfg := loadReviewConfigFile(storeConfigFile(*home))
 	var rows []db.ReviewFindingConsumption
 	if err := withStoreAndPaths(*home, func(_ config.Paths, store *db.Store) error {
 		var err error
@@ -364,7 +364,7 @@ func findingsLedgerScope(ctx context.Context, store *db.Store, home, repo string
 	resolvers = daemonLedgerResolvers(github.NewClient(checkout), checkout, subprocess.ExecRunner{})
 	scope = resolvers.ScopeFor(repo, pullRequest, "")
 	scope.Repo = repo
-	scope.FindingsAdvisory = loadReviewConfig(home).For(repo).FindingsAreAdvisory()
+	scope.FindingsAdvisory = loadReviewConfigFile(storeConfigFile(home)).For(repo).FindingsAreAdvisory()
 	return rows, resolvers, scope, checkout, checkoutErr, nil
 }
 
@@ -692,7 +692,7 @@ func runFindingsMergedUnresolved(repoFilter string, home string, jsonOutput bool
 		return 1
 	}
 
-	reviewCfg := loadReviewConfig(home)
+	reviewCfg := loadReviewConfigFile(storeConfigFile(home))
 	seenRepos := map[string]bool{}
 	for _, pair := range pairs {
 		if repoFilter != "" && !strings.EqualFold(pair.Repo, repoFilter) {

@@ -127,7 +127,7 @@ func TestPRStalledNoCIConfiguredIsNotNoCIOnHead(t *testing.T) {
 	t.Run("pr stalled reports it", func(t *testing.T) {
 		home, store, gh := stalledSweepFixture(t)
 		gh.pulls = []github.PullRequestFacts{noCIFacts(t, noCIBody{})}
-		report, err := evaluateStalledPullRequests(context.Background(), store, newPRStalledEnv(context.Background(), store, home, gh),
+		report, err := evaluateStalledPullRequests(context.Background(), store, newPRStalledEnv(context.Background(), store, config.PathsForHome(home).Home, gh),
 			"gitmoot/gitmoot", policy, stallNow)
 		if err != nil {
 			t.Fatal(err)
@@ -170,7 +170,7 @@ func TestPRStalledOrphanedOwnerGoesToTheCoordinator(t *testing.T) {
 	home, store, gh := orphanedStalledFixture(t)
 	ctx := context.Background()
 	gh.pulls = []github.PullRequestFacts{noCIPull(8, stallHeadA, stallNow.Add(-2*time.Hour)), noCIPull(9, stallHeadB, stallNow.Add(-time.Hour))}
-	report, err := evaluateStalledPullRequests(ctx, store, newPRStalledEnv(ctx, store, home, gh), "gitmoot/gitmoot", config.DefaultPRStalledPolicy(), stallNow)
+	report, err := evaluateStalledPullRequests(ctx, store, newPRStalledEnv(ctx, store, config.PathsForHome(home).Home, gh), "gitmoot/gitmoot", config.DefaultPRStalledPolicy(), stallNow)
 	if err != nil {
 		t.Fatal(err)
 	}

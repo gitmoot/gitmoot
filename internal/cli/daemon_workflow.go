@@ -77,7 +77,7 @@ func daemonWorkflowEngineForRunner(store *db.Store, gh github.Client, checkout s
 		ResultCheckMode: resultChecksMode(home),
 	}
 	// Copy the [review] policy resolvers onto the engine.
-	applyReviewPolicy(&engine, home)
+	applyReviewPolicy(&engine, rootConfigFile(home))
 	wireReviewPostMergeIssues(&engine, gh)
 	// The review-scope seam needs the daemon's CHECKOUT, not just the API client:
 	// no hosted compare response can prove its own file list is the whole range,

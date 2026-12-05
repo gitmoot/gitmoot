@@ -375,7 +375,7 @@ func runDaemonRun(args []string, stdout, stderr io.Writer) int {
 			// Result-check audit (#526), home-aware and fail-safe to the default warn.
 			ResultCheckMode: resultChecksMode(*home),
 		}
-		applyReviewPolicy(&engine, *home)
+		applyReviewPolicy(&engine, storeConfigFile(*home))
 		// The review round cap (#2799) defers findings into follow-up issues
 		// through this hook, so a cap without it would defer without filing.
 		wireReviewPostMergeIssues(&engine, gh)
