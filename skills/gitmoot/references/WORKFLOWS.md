@@ -102,6 +102,28 @@ refused rather than built under another policy or fetched from GitHub.
    the normal post-merge path. The level never drops below an earlier
    judgement of the same pull request (`ratchet`, naming that decision).
 
+   A head that only merged the base branch keeps its verdict (#2853). A
+   plain request attaches to the last reviewed head's saved verdict
+   (`verdict_exists`, `carried_from` naming the review, both heads and the
+   change id), and the merge gate reads that head's verdicts, only when all
+   of these hold:
+   - every commit since the reviewed head that is not on the base branch is
+     a merge of the base equal to git's own clean merge of its parents;
+   - the pull request changes the same files to the same contents at both
+     heads, and the base branch touched none of those files (compared as git
+     tree entries, so no diff setting or whitespace rule enters);
+   - the head contains the current tip of the base branch, so merging it
+     changes nothing CI did not run on;
+   - external CI at the head ran and passed, with nothing pending or failed
+     (skipped or neutral checks and `gitmoot/*` statuses do not count);
+   - no review of the head, of any purpose or part, exists or was asked
+     for, and every review at the reviewed head is an executed clean
+     approval.
+   Anything else means a normal review, and so does every non-plain request
+   listed above. The gate merges a carried verdict under a short fence on
+   the head: a review asked for at that head while the fence is held, by any
+   route, is refused and says so; ask again once the merge settles.
+
 3. Keep working. Gitmoot wakes your role when the verdict is saved: a
    `review_verdict` message arrives in your role's inbox, typed into your
    session if your role has a Herdr pane. Without a pane, run the `watch:`
