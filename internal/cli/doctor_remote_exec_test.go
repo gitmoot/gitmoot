@@ -115,6 +115,43 @@ local_root = "/tmp/gitmoot-explicit-home"
 	}
 }
 
+// A relay base_url may embed HTTP Basic credentials; doctor must name the
+// endpoint without them, in a passing check and in a parse failure (#2930).
+func TestRemoteExecDoctorHidesBaseURLCredentials2930(t *testing.T) {
+	dir := t.TempDir()
+	key, e2bKey := filepath.Join(dir, "anysandbox.key"), filepath.Join(dir, "e2b.key")
+	for _, file := range []string{key, e2bKey} {
+		if err := os.WriteFile(file, []byte("placeholder-key-123456"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	config := func(baseURL string) string {
+		return "[remote_exec]\nbackend = \"local\"\ne2b_api_key_file = \"" + e2bKey + "\"\ne2b_template = \"base\"\n" +
+			"cost_max_reserved_usd = 90\ncost_per_attempt_usd = 4.5\n\n" +
+			"[remote_exec.anysandbox]\napi_key_file = \"" + key + "\"\ntemplate = \"omp-review-v2\"\nomp_template = \"omp-review-v2\"\n" +
+			"base_url = \"" + baseURL + "\"\ndomain = \"anysandbox.app\"\n" +
+			"cost_max_reserved_usd = 5\ncost_per_attempt_usd = 1\ncost_max_concurrent = 2\n"
+	}
+	for _, tc := range []struct {
+		name, baseURL, want string
+		ok                  bool
+	}{
+		{"valid relay URL", "http://relayuser:relay-secret@127.0.0.1:7700/gitmoot/anysandbox/e2b", "http://127.0.0.1:7700/gitmoot/anysandbox/e2b (credentials hidden)", true},
+		{"token as username", "https://relay-secret@relay.example/e2b", "https://relay.example/e2b (credentials hidden)", true},
+		{"malformed URL", "http://relayuser:relay-secret@127.0.0.1:7700/%zz", "is not a valid URL", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			check, _ := remoteExecDoctorCheck(writeRemoteExecDoctorConfig(t, t.TempDir(), config(tc.baseURL)))
+			if check.OK != tc.ok || !strings.Contains(check.Detail, tc.want) {
+				t.Fatalf("check ok=%v detail %q, want ok=%v containing %q", check.OK, check.Detail, tc.ok, tc.want)
+			}
+			if strings.Contains(check.Detail, "relay-secret") || strings.Contains(check.Detail, "relayuser") {
+				t.Fatalf("doctor detail exposes the base_url credentials: %q", check.Detail)
+			}
+		})
+	}
+}
+
 func writeRemoteExecDoctorConfig(t *testing.T, home, body string) config.Paths {
 	t.Helper()
 	paths := config.PathsForHome(home)

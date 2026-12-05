@@ -52,7 +52,7 @@ func remoteExecDoctorCheck(paths config.Paths) (doctor.Check, bool) {
 			}
 			view, _ := cfg.ForProvider(provider)
 			if admits, reason := view.ExecBackendCost.Admits(); admits {
-				detail += fmt.Sprintf("; provider %s at %s (domain %s)", provider, view.E2BBaseURL, view.E2BDomain)
+				detail += fmt.Sprintf("; provider %s at %s (domain %s)", provider, config.RedactedEndpoint(view.E2BBaseURL), view.E2BDomain)
 			} else {
 				detail += fmt.Sprintf("; provider %s admits no provision (%s cost keys): %s", provider, config.AnySandboxProviderSection(), reason)
 			}
