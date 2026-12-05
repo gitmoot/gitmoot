@@ -120,9 +120,9 @@ go test -timeout 25m ./...
     bundle="$race_dir/$package"
     mkdir -p "$bundle/partitions"
     # -tags e2e is REQUIRED, matching ci.yml: without it this compile silently
-    # drops the 33 tagged internal/cli files (plus 2 in workflow and 1 in
-    # daemon), and the shard plan derived from -test.list shrinks to match with
-    # nothing failing.
+    # drops every e2e-tagged test file (31 in internal/cli on 2026-12-05), and
+    # the shard plan derived from -test.list shrinks to match with nothing
+    # failing.
     go test -c -race -tags e2e -o "$bundle/$package.test" "./internal/$package/"
     (
       cd "internal/$package"
@@ -307,13 +307,16 @@ The two axes — the head axis has two shapes — and both axes can be true at o
     fail-closed policy, not because the base necessarily changed.
 - **The base moved.** The verdict still names a commit that still exists and git
   still reports CLEAN, yet nobody reviewed `base` + branch, which is what lands.
-  **The sound instrument is to build and test the merge result** — re-trigger CI
-  at the current base and read that run. To re-trigger it, **push to the
-  branch** (rebase onto the base, or merge the base in): that fires
-  `pull_request: synchronize`, which produces a fresh merge ref AND a fresh run.
-  Do not rely on the GitHub UI's "Re-run all jobs" — whether it re-resolves the
-  merge ref against the new base or replays the original merge SHA is unmeasured
-  here, so it may report green for the tree you were trying to leave behind.
+  **The sound instrument is to build and test the merge result.** On this
+  repository that is the merge queue: CI runs on `merge_group` with every lane
+  enabled and tests the queued candidate merged onto the current base, so
+  entering the queue already tests the merged tree; do not push just to refresh
+  CI, because a new head voids the exact-head review. Only on a path that
+  bypasses the queue, re-trigger CI by **pushing to the branch** (rebase onto
+  the base, or merge the base in), which fires `pull_request: synchronize` with a
+  fresh merge ref and run. Do not rely on the GitHub UI's "Re-run all jobs" —
+  whether it re-resolves the merge ref against the new base or replays the
+  original merge SHA is unmeasured here.
 
   **A green merge build is necessary, not sufficient.** It proves the merged tree
   compiles and its tests pass; it cannot notice an assertion that stopped
@@ -346,6 +349,12 @@ the count, not the label.
 
 **Current mode: THROUGHPUT.**
 
+A mode decision is an append-only
+`[operating-mode repo=<owner/repo> mode=<THROUGHPUT|STEADY|DRAIN>]` workflow
+note from the owner (or a coordinator acting on a recorded owner instruction).
+The gate does not check a note's author, so this authority rule is yours to
+keep.
+
 Before a mode-marker PR is marked ready, post
 `[workload-mode-reconciliation repo=<owner/repo> pr=<number> head=<40-character-reviewed-head> mode=<mode> decision_note=<id|none>]`.
 For a PR-sourced decision, use `decision_note=none`; the reconciliation row's
@@ -361,6 +370,10 @@ matching reconciliation row. An `AGENTS.md` entry whose patch is missing or
 ambiguous fails closed. The gate re-reads the PR and both note streams on every
 evaluation, so an older reconciled PR that merges after a newer owner decision
 cannot override the newer decision.
+
+A missing patch is a hold, not a dead end: a fresh readable operating-mode note
+plus an exact-head reconciliation row citing it clears the hold even while
+GitHub still omits the patch.
 
 Resolve the active decision from both durable sources: read the marker from
 `origin/main:AGENTS.md`, never a seat worktree, and read the newest typed
@@ -397,6 +410,21 @@ at all. A ledger whose notes debate markers cannot be counted by matching marker
 text, and a heading or phrase copied from the artifact you are trying to
 discredit makes the search self-confirming: list the headings and read the
 section instead.
+
+Record every activation with a `[workload-mode-transition]` block carrying
+`mode`, `decision_ref: workflow-note:<id>`,
+`change_ref: none|pr:<owner/repo>#<number>@<40-character-reviewed-head>`,
+`activation_ref: none|workflow-note:<id>|commit:<40-character-merge-sha>`,
+`decided_at`, `effective_at: none|<RFC3339>` and `observed_at`, plus one
+`implementer: <seat> issue=<number> pr=<number|none> accepted_at=<RFC3339>`
+line per grandfathered implementation and one
+`review: <job-id> pr=<number> created_at=<RFC3339>` line per grandfathered
+review, closed by `[/workload-mode-transition]`. Only a merged commit
+activates a mode: `activation_ref: commit:<sha>` with `effective_at` = its
+`mergedAt`. Post `none` on both before the marker PR merges, then re-post.
+Those listed lines are the roster the DRAIN exemptions below apply to; the gate
+does not check this record. Older records with `effective_commit: <sha>` stay
+valid as `activation_ref: commit:<sha>`.
 
 A DRAIN decision freezes new admissions at `decided_at`; the previously active
 mode remains active while DRAIN prerequisites are installed. The transition
