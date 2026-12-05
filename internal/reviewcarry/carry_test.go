@@ -132,16 +132,16 @@ func TestCarriesAcrossACleanMergeOfMain(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if evidence.PatchID == "" || !slices.Equal(evidence.Merges, []string{head}) {
-		t.Fatalf("evidence = %+v, want a patch-id and the one merge %s", evidence, head)
+	if evidence.DiffID == "" || !slices.Equal(evidence.Merges, []string{head}) {
+		t.Fatalf("evidence = %+v, want a diff id and the one merge %s", evidence, head)
 	}
-	if line := evidence.Line("job-1"); !strings.Contains(line, "carried from job-1 at "+prev) || !strings.Contains(line, evidence.PatchID) {
+	if line := evidence.Line("job-1"); !strings.Contains(line, "carried from job-1 at "+prev) || !strings.Contains(line, evidence.DiffID) {
 		t.Fatalf("line = %q", line)
 	}
 }
 
 // A gitlink change is the pull request's own change whatever diff.submodule
-// the repository sets: two different gitlink bumps never share a patch-id,
+// the repository sets: two different gitlink bumps never share a diff id,
 // and a gitlink-only pull request still carries across a clean merge of main.
 func TestGitlinkChangeIsComparedUnderDiffSubmoduleLog(t *testing.T) {
 	r := newRepo(t)
@@ -158,16 +158,16 @@ func TestGitlinkChangeIsComparedUnderDiffSubmoduleLog(t *testing.T) {
 
 	gitDir := filepath.Join(r.dir, ".git")
 	main := r.git("rev-parse", "main")
-	prevID, err := ownPatchID(context.Background(), gitDir, prev, main)
+	prevID, err := ownDiffID(context.Background(), gitDir, prev, main)
 	if err != nil {
 		t.Fatal(err)
 	}
-	otherID, err := ownPatchID(context.Background(), gitDir, other, main)
+	otherID, err := ownDiffID(context.Background(), gitDir, other, main)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if prevID == "" || prevID == otherID {
-		t.Fatalf("patch-ids %q and %q: two different gitlink bumps must differ", prevID, otherID)
+		t.Fatalf("diff ids %q and %q: two different gitlink bumps must differ", prevID, otherID)
 	}
 
 	mainMoves(r, "c.txt", "from main\n")
@@ -176,8 +176,8 @@ func TestGitlinkChangeIsComparedUnderDiffSubmoduleLog(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if evidence.PatchID != prevID {
-		t.Fatalf("carried patch-id %q, want %q", evidence.PatchID, prevID)
+	if evidence.DiffID != prevID {
+		t.Fatalf("carried diff id %q, want %q", evidence.DiffID, prevID)
 	}
 }
 
@@ -258,6 +258,24 @@ func TestDoesNotCarryWhenMainChangesTheDiffContext(t *testing.T) {
 	requireNotCarried(t, err, "own diff changed")
 }
 
+// Whitespace is part of the change: main removing one space from a line in
+// the own diff's context (`mode == "dry run"` becoming `mode == "dryrun"`)
+// merges cleanly, yet the reviewed code now reads differently, so the verdict
+// does not carry. git patch-id would call both diffs the same.
+func TestDoesNotCarryAWhitespaceChangeInTheContext(t *testing.T) {
+	r := newRepo(t)
+	r.replaceLine("a.txt", 13, `if mode == "dry run":`)
+	r.commit("condition")
+	prev := prBranch(r)
+	r.git("checkout", "-q", "main")
+	r.replaceLine("a.txt", 13, `if mode == "dryrun":`)
+	r.commit("main drops a space")
+	r.git("checkout", "-q", "pr")
+	head := r.mergeMain("merge main")
+	_, err := r.check(prev, head)
+	requireNotCarried(t, err, "own diff changed")
+}
+
 // Seeded property check: across random histories of own edits, main edits
 // and merges of main into the branch, a carry is granted only when the branch
 // added no commit of its own and its own diff reads the same, line for line.
@@ -272,7 +290,7 @@ func TestCarryOnlyWhenTheOwnChangeIsUnchanged(t *testing.T) {
 				prev := prBranch(r)
 				ownAfter := false
 				for step := rng.IntN(4); step >= 0; step-- {
-					switch rng.IntN(4) {
+					switch rng.IntN(5) {
 					case 0: // main edits a separate file
 						mainMoves(r, fmt.Sprintf("m%d.txt", rng.IntN(3)), fmt.Sprintf("main %d\n", rng.IntN(1000)))
 					case 1: // main edits a.txt somewhere
@@ -292,6 +310,15 @@ func TestCarryOnlyWhenTheOwnChangeIsUnchanged(t *testing.T) {
 						r.write(fmt.Sprintf("own%d.txt", rng.IntN(3)), fmt.Sprintf("own %d\n", rng.IntN(1000)))
 						r.commit("own")
 						ownAfter = true
+					case 4: // main changes only the whitespace of an a.txt line
+						line := 1 + rng.IntN(20)
+						if line == 15 {
+							line = 16
+						}
+						r.git("checkout", "-q", "main")
+						r.replaceLine("a.txt", line, fmt.Sprintf("line%d", line))
+						r.commit("main whitespace")
+						r.git("checkout", "-q", "pr")
 					}
 				}
 				head := r.git("rev-parse", "HEAD")

@@ -1,16 +1,19 @@
 // Package reviewcarry decides whether a review verdict given at one head of a
 // pull request still stands at a later head (#2853). It stands only when the
 // later head adds nothing of the pull request's own: the pull request's own
-// diff is byte-for-byte the same change (git patch-id), and every commit
-// between the two heads that is not on the target branch is a merge of the
-// target branch that git resolves on its own, with no conflict and no hand
-// edit in the merge. Anything else, including any git error, means a fresh
-// review. CI at the later head is the merge gate's concern, not this one's.
+// diff is the same text at both heads, whitespace included, up to the hunk
+// line numbers and blob ids a base move shifts, and every commit between the
+// two heads that is not on the target branch is a merge of the target branch
+// that git resolves on its own, with no conflict and no hand edit in the
+// merge. Anything else, including any git error, means a fresh review. CI at
+// the later head is the merge gate's concern, not this one's.
 package reviewcarry
 
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -21,17 +24,17 @@ import (
 // Evidence records why a verdict carries from Prev to Head.
 type Evidence struct {
 	Prev, Head, Base string
-	// PatchID is the stable patch-id of the pull request's own diff, equal at
-	// both heads.
-	PatchID string
+	// DiffID identifies the pull request's own diff, equal at both heads: a
+	// SHA-256 of its text with hunk line numbers and blob ids left out.
+	DiffID string
 	// Merges are the target-branch merges between the heads.
 	Merges []string
 }
 
 // Line is the one-line record of the carry, kept with the carried verdict.
 func (e Evidence) Line(fromJob string) string {
-	return fmt.Sprintf("carried from %s at %s: own patch-id %s unchanged; base merge clean (%s) (#2853)",
-		fromJob, e.Prev, e.PatchID, strings.Join(e.Merges, ", "))
+	return fmt.Sprintf("carried from %s at %s: own diff %s unchanged; base merge clean (%s) (#2853)",
+		fromJob, e.Prev, e.DiffID, strings.Join(e.Merges, ", "))
 }
 
 // NotCarriedError explains why a verdict does not carry. It is the expected
@@ -89,11 +92,11 @@ func Check(ctx context.Context, gitDir, prev, head, base string) (Evidence, erro
 	if len(merges) == 0 {
 		return Evidence{}, notCarried("no merge of the target branch between %s and %s", prev, head)
 	}
-	prevID, err := ownPatchID(ctx, gitDir, prev, base)
+	prevID, err := ownDiffID(ctx, gitDir, prev, base)
 	if err != nil {
 		return Evidence{}, err
 	}
-	headID, err := ownPatchID(ctx, gitDir, head, base)
+	headID, err := ownDiffID(ctx, gitDir, head, base)
 	if err != nil {
 		return Evidence{}, err
 	}
@@ -101,9 +104,9 @@ func Check(ctx context.Context, gitDir, prev, head, base string) (Evidence, erro
 		return Evidence{}, notCarried("the reviewed head %s has no change of its own against the target branch", prev)
 	}
 	if prevID != headID {
-		return Evidence{}, notCarried("the pull request's own diff changed (patch-id %s at %s, %s at %s)", prevID, prev, headID, head)
+		return Evidence{}, notCarried("the pull request's own diff changed (diff %s at %s, %s at %s)", prevID, prev, headID, head)
 	}
-	return Evidence{Prev: prev, Head: head, Base: base, PatchID: prevID, Merges: merges}, nil
+	return Evidence{Prev: prev, Head: head, Base: base, DiffID: prevID, Merges: merges}, nil
 }
 
 // checkCleanBaseMerge requires merge to bring in the target branch and to hold
@@ -131,32 +134,39 @@ func checkCleanBaseMerge(ctx context.Context, gitDir, merge, first, second, base
 	return nil
 }
 
-// ownPatchID is the stable patch-id of commit's change against its merge base
-// with base: the pull request's own diff. An empty diff has no patch-id.
-// --submodule=short pins a gitlink change to a hunk patch-id hashes, whatever
-// the repository's diff.submodule says; a non-empty diff git still gives no
-// patch-id for cannot be compared, so it does not carry.
-func ownPatchID(ctx context.Context, gitDir, commit, base string) (string, error) {
+// ownDiffID identifies commit's change against its merge base with base: the
+// pull request's own diff. It hashes the diff text as git prints it, context
+// and whitespace included, leaving out only what a move of the base shifts
+// without changing the change: the line numbers of each hunk header and the
+// blob ids on `index` lines. git patch-id is not used: it drops whitespace,
+// and whitespace can be behavior. --submodule=short prints a gitlink change
+// as a hunk whatever the repository's diff.submodule says. An empty diff has
+// no id.
+func ownDiffID(ctx context.Context, gitDir, commit, base string) (string, error) {
 	mergeBase, err := git(ctx, gitDir, "merge-base", commit, base)
 	if err != nil {
 		return "", err
 	}
-	diff, err := git(ctx, gitDir, "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--submodule=short", "--binary", "--full-index", firstLine(mergeBase), commit)
+	diff, err := git(ctx, gitDir, "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "--submodule=short", "--binary", "--full-index", firstLine(mergeBase), commit)
 	if err != nil {
 		return "", err
 	}
 	if diff == "" {
 		return "", nil
 	}
-	id, err := gitWithInput(ctx, gitDir, diff, "patch-id", "--stable")
-	if err != nil {
-		return "", err
+	sum := sha256.New()
+	for _, line := range strings.SplitAfter(diff, "\n") {
+		// A diff body line always starts with ' ', '+', '-', '\' or a binary
+		// length letter, so only a header starts with "@@" or "index ".
+		switch {
+		case strings.HasPrefix(line, "@@"):
+			line = "@@\n"
+		case strings.HasPrefix(line, "index "):
+			continue
+		}
+		sum.Write([]byte(line))
 	}
-	fields := strings.Fields(id)
-	if len(fields) == 0 {
-		return "", notCarried("git gives the change at %s no patch-id to compare", commit)
-	}
-	return fields[0], nil
+	return hex.EncodeToString(sum.Sum(nil)), nil
 }
 
 func isAncestor(ctx context.Context, gitDir, ancestor, descendant string) (bool, error) {

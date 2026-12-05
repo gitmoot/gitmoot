@@ -90,13 +90,25 @@ func CarriedReviewHead(ctx context.Context, jobs []db.Job, repo string, pullRequ
 	return prev, jobID, evidence, true, nil
 }
 
-// CarryCIAdmissible reports whether a pull request's checks let `review
-// request` carry a verdict to its head (#2853): at least one external check
-// is running or passed, and none failed or was cancelled. gitmoot's own
-// statuses are not CI, and skipped or neutral checks prove nothing. The merge
-// gate still requires an external check that ran and passed before it merges.
-func CarryCIAdmissible(checks []github.PullRequestCheck) bool {
+// CarryCIAdmissible reports whether the CI read at one head lets `review
+// request` carry a verdict to it (#2853): at least one external commit status
+// or check run is running or succeeded, and none failed, errored or was
+// cancelled. Both inputs must be read by the head's SHA, never by pull
+// request number, so a push cannot lend the new head's CI to the old one.
+// gitmoot's own statuses are not CI, and skipped or neutral checks prove
+// nothing. The merge gate still requires CI that ran and passed before it
+// merges.
+func CarryCIAdmissible(status github.CombinedStatus, checks []github.PullRequestCheck) bool {
 	ran := false
+	for _, item := range status.Statuses {
+		if strings.HasPrefix(strings.TrimSpace(item.Context), "gitmoot/") {
+			continue
+		}
+		if !statusPending(item.State) && item.State != "success" {
+			return false
+		}
+		ran = true
+	}
 	for _, check := range checks {
 		if strings.HasPrefix(strings.TrimSpace(check.Name), "gitmoot/") {
 			continue

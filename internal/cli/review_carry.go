@@ -271,10 +271,11 @@ func gitReviewCarry(checkout string) workflow.ReviewCarryCheck {
 // CI must be running or passed with nothing failed; the gate still requires
 // CI that ran and passed at head before any merge.
 //
-// Only a verdict postMergeAttachVerdict accepts at the reviewed head carries:
-// an executed clean approval, with no other review there still open or
-// objecting. A claim for the question at head means a review of head exists or
-// is being dispatched; the normal path attaches to that one.
+// Only a verdict carryAttachVerdict accepts at the reviewed head carries:
+// every review there settled as an executed clean approval, so the request
+// is never answered by a head whose open, failed or cancelled slot the merge
+// gate still waits on. A claim for the question at head means a review of
+// head exists or is being dispatched; the normal path attaches to that one.
 func reviewCarrySource(ctx context.Context, store *db.Store, opts reviewRequestOptions, repo github.Repository, checkout, head string, noExecution, extraInputs bool, gh github.Client) (source db.Job, prev string, evidence reviewcarry.Evidence, err error) {
 	if opts.postMerge || !plainReviewRequest(opts, noExecution, extraInputs) {
 		return db.Job{}, "", reviewcarry.Evidence{}, nil
@@ -305,7 +306,7 @@ func reviewCarrySource(ctx context.Context, store *db.Store, opts reviewRequestO
 	if err != nil {
 		return db.Job{}, "", reviewcarry.Evidence{}, err
 	}
-	source, ok = postMergeAttachVerdict(jobs, canonicalJobID, candidate)
+	source, ok = carryAttachVerdict(jobs, canonicalJobID, candidate)
 	if !ok {
 		return db.Job{}, "", reviewcarry.Evidence{}, nil
 	}
@@ -315,12 +316,17 @@ func reviewCarrySource(ctx context.Context, store *db.Store, opts reviewRequestO
 	}
 	// The current head, base and CI cannot be read, so nothing can be
 	// carried; the request dispatches a review as it would without #2853.
+	// CI is read by the head's SHA, so a push cannot lend its CI to head.
 	pr, err := gh.GetPullRequest(ctx, repo, int64(opts.pr))
 	if err != nil || !strings.EqualFold(strings.TrimSpace(pr.HeadSHA), head) || strings.TrimSpace(pr.BaseSHA) == "" {
 		return db.Job{}, "", reviewcarry.Evidence{}, nil
 	}
-	checks, err := gh.ListPullRequestChecks(ctx, repo, int64(opts.pr))
-	if err != nil || !workflow.CarryCIAdmissible(checks) {
+	status, err := gh.GetCombinedStatus(ctx, repo, head)
+	if err != nil {
+		return db.Job{}, "", reviewcarry.Evidence{}, nil
+	}
+	checks, err := gh.ListCheckRunsForRef(ctx, repo, head)
+	if err != nil || !workflow.CarryCIAdmissible(status, checks) {
 		return db.Job{}, "", reviewcarry.Evidence{}, nil
 	}
 	evidence, err = check(ctx, repo.FullName(), opts.pr, candidate, head, strings.ToLower(strings.TrimSpace(pr.BaseSHA)))
@@ -328,6 +334,39 @@ func reviewCarrySource(ctx context.Context, store *db.Store, opts reviewRequestO
 		return db.Job{}, "", reviewcarry.Evidence{}, nil
 	}
 	return source, candidate, evidence, nil
+}
+
+// carryAttachVerdict decides whether a request at a later head may carry the
+// verdict canonicalJobID gave at prev, given every review job of the pull
+// request (#2853). It is pure so the selection and the commit-time
+// precondition cannot disagree. It is deliberately stricter than the merge
+// gate: every review at prev, whatever its purpose or part, must have
+// succeeded with an executed clean approval and none may be a post-merge
+// review. A queued, running, blocked, failed or cancelled slot, a review with
+// no verdict, or any objection sends the request to a review of its own, so
+// it never reports a verdict the gate would not accept. A review whose
+// payload does not decode cannot be placed, so it refuses.
+func carryAttachVerdict(jobs []db.Job, canonicalJobID, prev string) (db.Job, bool) {
+	var source db.Job
+	for _, job := range jobs {
+		if job.Type != "review" {
+			continue
+		}
+		payload, err := workflow.DecodeJobPayload(job)
+		if err != nil {
+			return db.Job{}, false
+		}
+		if !strings.EqualFold(strings.TrimSpace(payload.HeadSHA), prev) {
+			continue
+		}
+		if payload.PostMergeReview || job.State != string(workflow.JobSucceeded) || !cleanExecutedApproval(job, payload) {
+			return db.Job{}, false
+		}
+		if job.ID == canonicalJobID {
+			source = job
+		}
+	}
+	return source, source.ID != ""
 }
 
 // finishReviewCarry answers the request with source's saved verdict at prev
@@ -355,7 +394,7 @@ func finishReviewCarry(ctx context.Context, store *db.Store, output reviewReques
 			if !ok || candidate != prev {
 				return false
 			}
-			still, ok := postMergeAttachVerdict(jobs, canonicalJobID, prev)
+			still, ok := carryAttachVerdict(jobs, canonicalJobID, prev)
 			return ok && still.ID == source.ID
 		},
 	}

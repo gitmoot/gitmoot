@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"encoding/json"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -9,13 +10,18 @@ import (
 	"github.com/gitmoot/gitmoot/internal/db"
 	"github.com/gitmoot/gitmoot/internal/github"
 	"github.com/gitmoot/gitmoot/internal/github/githubtest"
+	"github.com/gitmoot/gitmoot/internal/workflow"
 )
 
-// carryFixtureClient reports the pull request at head over base, with checks.
+// carryFixtureClient reports the pull request at head over base. Its checks
+// are the pull request's (by number) and, unless ciAtAnotherHead, also the
+// check runs at head (by SHA): a push lands the PR-level checks on a newer
+// head the request did not name.
 type carryFixtureClient struct {
 	githubtest.NoopClient
-	head, base string
-	checks     []github.PullRequestCheck
+	head, base      string
+	checks          []github.PullRequestCheck
+	ciAtAnotherHead bool
 }
 
 func (c *carryFixtureClient) GetPullRequest(_ context.Context, _ github.Repository, number int64) (github.PullRequest, error) {
@@ -24,6 +30,17 @@ func (c *carryFixtureClient) GetPullRequest(_ context.Context, _ github.Reposito
 
 func (c *carryFixtureClient) ListPullRequestChecks(context.Context, github.Repository, int64) ([]github.PullRequestCheck, error) {
 	return c.checks, nil
+}
+
+func (c *carryFixtureClient) ListCheckRunsForRef(_ context.Context, _ github.Repository, ref string) ([]github.PullRequestCheck, error) {
+	if c.ciAtAnotherHead || !strings.EqualFold(ref, c.head) {
+		return nil, nil
+	}
+	return c.checks, nil
+}
+
+func (c *carryFixtureClient) GetCombinedStatus(context.Context, github.Repository, string) (github.CombinedStatus, error) {
+	return github.CombinedStatus{}, nil
 }
 
 // carryScenario is a pull request reviewed at reviewedHead with decision,
@@ -137,6 +154,7 @@ func TestReviewRequestDoesNotCarryWithoutHealthyCI(t *testing.T) {
 	}{
 		{"no checks", nil},
 		{"skipped only", []github.PullRequestCheck{{Name: "ci", Bucket: "skipping"}}},
+		{"neutral only", []github.PullRequestCheck{{Name: "ci", Bucket: "pass", State: "NEUTRAL"}}},
 		{"gitmoot status only", []github.PullRequestCheck{{Name: "gitmoot/ci", Bucket: "pass"}}},
 		{"a failure", []github.PullRequestCheck{{Name: "ci", Bucket: "pass"}, {Name: "lint", Bucket: "fail"}}},
 	} {
@@ -144,6 +162,49 @@ func TestReviewRequestDoesNotCarryWithoutHealthyCI(t *testing.T) {
 			s := newCarryScenario(t, "approved")
 			s.client.checks = tc.checks
 			s.requireReviewOfItsOwn(t, s.request(s.merged), "with "+tc.name)
+		})
+	}
+}
+
+// CI is read by the head's SHA: checks the pull request reports for another
+// head, such as a newer push, never let the requested head carry.
+func TestReviewRequestReadsCarryCIAtTheRequestedHead(t *testing.T) {
+	s := newCarryScenario(t, "approved")
+	s.client.ciAtAnotherHead = true
+	s.requireReviewOfItsOwn(t, s.request(s.merged), "with CI only at another head")
+}
+
+// #2884 r2: the carry is never more permissive than the merge gate. Every
+// review at the reviewed head must have settled as an executed clean
+// approval; a failed or cancelled slot with no verdict, which a post-merge
+// attach would skip, means the head is reviewed instead.
+func TestCarryAttachVerdictNeedsEverySlotAtTheReviewedHeadApproved(t *testing.T) {
+	const prev = "1111111111111111111111111111111111111111"
+	job := func(t *testing.T, id, state, part string, result *workflow.AgentResult) db.Job {
+		t.Helper()
+		encoded, err := json.Marshal(workflow.JobPayload{Repo: "owner/repo", PullRequest: 12, HeadSHA: prev, ReviewPurpose: "code", ReviewPart: part, Result: result})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return db.Job{ID: id, Agent: "reviewer", Type: "review", State: state, Payload: string(encoded)}
+	}
+	approved := &workflow.AgentResult{Decision: "approved", Summary: "ok", TestsRun: []string{"go test ./..."}, Evidence: "executed"}
+	for _, tc := range []struct {
+		name  string
+		other func(t *testing.T) db.Job
+		want  bool
+	}{
+		{"another part approved", func(t *testing.T) db.Job { return job(t, "b", string(workflow.JobSucceeded), "parser", approved) }, true},
+		{"a failed slot with no verdict", func(t *testing.T) db.Job { return job(t, "b", string(workflow.JobFailed), "parser", nil) }, false},
+		{"a cancelled slot with no verdict", func(t *testing.T) db.Job { return job(t, "b", string(workflow.JobCancelled), "parser", nil) }, false},
+		{"a queued slot", func(t *testing.T) db.Job { return job(t, "b", string(workflow.JobQueued), "parser", nil) }, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			jobs := []db.Job{tc.other(t), job(t, "a", string(workflow.JobSucceeded), "", approved)}
+			source, ok := carryAttachVerdict(jobs, "a", prev)
+			if ok != tc.want || (ok && source.ID != "a") {
+				t.Fatalf("carry = %v (%q), want %v", ok, source.ID, tc.want)
+			}
 		})
 	}
 }
