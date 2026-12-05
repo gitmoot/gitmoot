@@ -320,6 +320,12 @@ func runReviewRequest(args []string, stdout, stderr io.Writer) int {
 		}
 		*alias.value = aliasValue
 	}
+	// Refused here, before hub routing, repository resolution or any store
+	// access, so an abbreviated head never reaches a dispatch path (#2901).
+	if err := dispatchHeadSHAError(opts.head); err != nil {
+		fmt.Fprintf(stderr, "review request: %v\n", err)
+		return 2
+	}
 	if part := strings.TrimSpace(opts.part); part != "" && !db.ValidReviewPart(part) {
 		fmt.Fprintf(stderr, "review request: --part %q must be 1-64 letters, digits or dashes, starting and ending with a letter or digit\n", part)
 		return 2
