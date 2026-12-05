@@ -129,6 +129,10 @@ func TestMain(m *testing.M) {
 			return path
 		}
 	}
+	if err := isolateTestsFromGitHub(os.TempDir()); err != nil {
+		fmt.Fprintf(os.Stderr, "isolate tests from GitHub: %v\n", err)
+		os.Exit(1)
+	}
 	code := m.Run()
 	if tempRoot != "" {
 		if err := removeTestTempRoot(tempRoot); err != nil {
@@ -142,6 +146,51 @@ func TestMain(m *testing.M) {
 		}
 	}
 	os.Exit(code)
+}
+
+// hermeticGHStub answers every `gh` invocation the way an unreachable,
+// unauthenticated GitHub would: a non-zero exit and nothing on stdout.
+const hermeticGHStub = "#!/bin/sh\necho 'gh: disabled under go test (#2918): tests must install a fake gh or inject a runner' >&2\nexit 1\n"
+
+// isolateTestsFromGitHub keeps the package's tests off real GitHub (#2918).
+// Many paths exec `gh` by name (the github client runner, doctor, update,
+// remote review source), and tests that drive them against fake repositories
+// were spending the operator's shared REST quota on 404s. Two layers:
+//   - a failing gh stub first on PATH, so `gh` resolves to it unless a test
+//     prepends its own fake, which still wins;
+//   - no GitHub credential: an empty GH_CONFIG_DIR and no token variables, so a
+//     test that rebuilds PATH and reaches the real binary is unauthenticated
+//     and cannot spend the operator's quota.
+//
+// Tests that need a credential or a gh answer set them with t.Setenv.
+func isolateTestsFromGitHub(root string) error {
+	dir := filepath.Join(root, "gh-hermetic")
+	bin := filepath.Join(dir, "bin")
+	configDir := filepath.Join(dir, "config")
+	if err := os.MkdirAll(bin, 0o755); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(configDir, 0o700); err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(bin, "gh"), []byte(hermeticGHStub), 0o755); err != nil {
+		return err
+	}
+	if err := os.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH")); err != nil {
+		return err
+	}
+	if err := os.Setenv("GH_CONFIG_DIR", configDir); err != nil {
+		return err
+	}
+	if err := os.Setenv("GH_PROMPT_DISABLED", "1"); err != nil {
+		return err
+	}
+	for _, name := range []string{"GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"} {
+		if err := os.Unsetenv(name); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // makeShortTestTempRoot makes <parent>/gt<8 hex> under the first parent that
