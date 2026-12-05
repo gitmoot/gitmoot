@@ -499,7 +499,7 @@ func TestAwaitedReviewFactDetailReportsEffectiveDecision(t *testing.T) {
 		threshold  string
 		wantDetail string
 	}{
-		{name: "sub-threshold folds to approved", threshold: reviewseverity.P1, wantDetail: "review verdict approved"},
+		{name: "sub-threshold folds to approved", threshold: reviewseverity.P1, wantDetail: "review verdict approved (folded from changes_requested: P2 is below the blocking severity P1) from audit "},
 		{name: "at-threshold stays blocking", threshold: reviewseverity.P2, wantDetail: "review verdict changes_requested"},
 		{name: "unset policy fails closed", threshold: "", wantDetail: "review verdict changes_requested"},
 	}

@@ -812,17 +812,22 @@ func reviewVerdictFact(jobID, agent, state, payload string, blockingSeverity fun
 	if decoded.Repo == "" || decoded.PullRequest <= 0 || decoded.HeadSHA == "" || decision == "" {
 		return reviewVerdictObservation{}, false
 	}
+	// The fold is named in the detail (#2925): the gate acts on the folded
+	// decision, but a reader must never take it for a raw approval.
+	shown := decision
 	if decision == "changes_requested" {
 		capped, cappedSeverity := decoded.Result.RoundCap != nil, ""
 		if capped {
 			cappedSeverity = strings.ToUpper(strings.TrimSpace(decoded.Result.RoundCap.Severity))
 		}
-		if !reviewseverity.VerdictBlocks(strings.ToUpper(strings.TrimSpace(decoded.Result.Severity)), capped, cappedSeverity, blockingSeverity(decoded.Repo)) {
+		severity, threshold := strings.ToUpper(strings.TrimSpace(decoded.Result.Severity)), blockingSeverity(decoded.Repo)
+		if !reviewseverity.VerdictBlocks(severity, capped, cappedSeverity, threshold) {
 			decision = "approved"
+			shown = "approved (folded from changes_requested: " + reviewseverity.FoldReason(severity, capped, threshold) + ")"
 		}
 	}
 	detail := fmt.Sprintf("review verdict %s from %s job %s at head %s; findings=%d executed_checks=%d evidence=%s; inspect with gitmoot run show %s",
-		decision, strings.TrimSpace(agent), strings.TrimSpace(jobID), decoded.HeadSHA,
+		shown, strings.TrimSpace(agent), strings.TrimSpace(jobID), decoded.HeadSHA,
 		len(decoded.Result.Findings), len(decoded.Result.TestsRun), firstNonEmptyString(strings.TrimSpace(decoded.Result.Evidence), "undeclared"), strings.TrimSpace(jobID))
 	return reviewVerdictObservation{repo: decoded.Repo, pullRequest: decoded.PullRequest, headSHA: decoded.HeadSHA, detail: detail, decision: decision}, true
 }

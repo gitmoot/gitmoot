@@ -213,7 +213,13 @@ func reviewLevelStatusFromStore(ctx context.Context, store *db.Store, home, repo
 	case err != nil:
 		return "pending", truncateStatusDescription(description + "; waiting: reviews unreadable (" + err.Error() + ")")
 	case approval.Approved:
-		return "success", truncateStatusDescription(description + "; approved by " + approval.JobID)
+		// A folded verdict passes the gate the same way, but it is not a raw
+		// approval, and the status must not read as one (#2925).
+		approved := "; approved by " + approval.JobID
+		if approval.Folded {
+			approved += " (folded from changes_requested)"
+		}
+		return "success", truncateStatusDescription(description + approved)
 	default:
 		return "pending", truncateStatusDescription(description + "; waiting: " + approval.Reason)
 	}
