@@ -129,21 +129,31 @@ func TestMain(m *testing.M) {
 			return path
 		}
 	}
-	ghDir, err := isolateTestsFromGitHub(os.TempDir())
+	// The stub root is read once: tests may move TMPDIR, and cleanup must
+	// resolve the same directory setup used.
+	ghRoot := os.TempDir()
+	ghDir, err := isolateTestsFromGitHub(ghRoot)
+	// One teardown for both exits. The owned short root contains the stub
+	// directory, so removing it removes both; without one, only the stub
+	// directory is removed from the shared temp dir.
+	teardown := func() {
+		if tempRoot != "" {
+			if err := removeTestTempRoot(tempRoot); err != nil {
+				fmt.Fprintf(os.Stderr, "clean test temp root: %v\n", err)
+			}
+			return
+		}
+		if err := removeHermeticGHDir(ghRoot, ghDir); err != nil {
+			fmt.Fprintf(os.Stderr, "clean gh stub dir: %v\n", err)
+		}
+	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "isolate tests from GitHub: %v\n", err)
-		_ = removeHermeticGHDir(os.TempDir(), ghDir)
+		teardown()
 		os.Exit(1)
 	}
 	code := m.Run()
-	if tempRoot != "" {
-		if err := removeTestTempRoot(tempRoot); err != nil {
-			fmt.Fprintf(os.Stderr, "clean test temp root: %v\n", err)
-		}
-	}
-	if err := removeHermeticGHDir(os.TempDir(), ghDir); err != nil {
-		fmt.Fprintf(os.Stderr, "clean gh stub dir: %v\n", err)
-	}
+	teardown()
 	if err := cleanupSharedGitmootTestBinary(); err != nil {
 		fmt.Fprintf(os.Stderr, "clean shared gitmoot test binary: %v\n", err)
 		if code == 0 {
@@ -181,9 +191,7 @@ const hermeticGHDirPrefix = "gh-hermetic-"
 //
 // Tests that need a credential or a gh answer set them with t.Setenv.
 func isolateTestsFromGitHub(root string) (string, error) {
-	// A relative TMPDIR is valid; PATH entries must be absolute, or the stub
-	// is found only as a relative path, which exec.LookPath refuses (ErrDot).
-	root, err := filepath.Abs(root)
+	root, err := absTempRoot(root)
 	if err != nil {
 		return "", err
 	}
@@ -237,7 +245,7 @@ func removeHermeticGHDir(root, dir string) error {
 	if dir == "" {
 		return nil
 	}
-	root, err := filepath.Abs(root)
+	root, err := absTempRoot(root)
 	if err != nil {
 		return err
 	}
@@ -245,6 +253,25 @@ func removeHermeticGHDir(root, dir string) error {
 		return fmt.Errorf("refusing to remove %q: not a %s* directory directly under %q", dir, hermeticGHDirPrefix, root)
 	}
 	return os.RemoveAll(dir)
+}
+
+// absTempRoot returns the canonical physical path of a temp root, for use in
+// PATH (#2923 review). The kernel resolves TMPDIR component by component: a
+// relative root against the PHYSICAL working directory, and a `..` after a
+// symlink against the link's target. filepath.Abs and filepath.Clean fold `..`
+// lexically (and Abs starts from $PWD, the logical path), so either can name a
+// different directory. EvalSymlinks expands each link before the next `..`,
+// and a relative root is joined uncleaned to the kernel's getcwd first.
+func absTempRoot(root string) (string, error) {
+	path := root
+	if !filepath.IsAbs(path) {
+		cwd, err := syscall.Getwd()
+		if err != nil {
+			return "", err
+		}
+		path = cwd + string(os.PathSeparator) + path
+	}
+	return filepath.EvalSymlinks(path)
 }
 
 // makeShortTestTempRoot makes <parent>/gt<8 hex> under the first parent that

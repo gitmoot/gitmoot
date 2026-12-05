@@ -137,3 +137,49 @@ func TestHermeticGHAcceptsARelativeTempRoot2918(t *testing.T) {
 		t.Fatalf("%s still exists: %v", dir, err)
 	}
 }
+
+// A `..` after a symlink is resolved by the kernel against the link's target,
+// whether the root is relative to a cwd reached through the link or absolute
+// (#2923 review). The stub must land in the directory the kernel names, and
+// cleanup must find it there.
+func TestHermeticGHFollowsTheKernelThroughSymlinks2918(t *testing.T) {
+	for _, name := range []string{"PATH", "GH_CONFIG_DIR", "GH_PROMPT_DISABLED"} {
+		t.Setenv(name, os.Getenv(name))
+	}
+	saved := hermeticGHPath
+	t.Cleanup(func() { hermeticGHPath = saved })
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	work, target := filepath.Join(base, "physical", "work"), filepath.Join(base, "physical", "physical-only")
+	for _, dir := range []string{work, target, filepath.Join(base, "logical")} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	link := filepath.Join(base, "logical", "link")
+	if err := os.Symlink(work, link); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(link)
+	t.Setenv("PWD", link)
+	for _, root := range []string{"../physical-only", link + "/../physical-only"} {
+		dir, err := isolateTestsFromGitHub(root)
+		if err != nil {
+			t.Fatalf("root %q: setup failed: %v", root, err)
+		}
+		if filepath.Dir(dir) != target {
+			t.Fatalf("root %q: stub dir %s, want it in %s", root, dir, target)
+		}
+		if resolved, err := exec.LookPath("gh"); err != nil || resolved != hermeticGHPath {
+			t.Fatalf("root %q: gh resolves to %q (err %v), want %q", root, resolved, err, hermeticGHPath)
+		}
+		if err := removeHermeticGHDir(root, dir); err != nil {
+			t.Fatalf("root %q: %v", root, err)
+		}
+		if _, err := os.Stat(dir); !os.IsNotExist(err) {
+			t.Fatalf("root %q: %s still exists: %v", root, dir, err)
+		}
+	}
+}
