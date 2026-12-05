@@ -3542,4 +3542,38 @@ CREATE TABLE pr_recovery_comment_threads (
 	`
 CREATE INDEX IF NOT EXISTS idx_jobs_repo_pr_created ON jobs(repo, pull_request, created_at, id);
 	`,
+	// #2913: the reclaim guard's ListJobWorktreeRefs read the payload of every
+	// job mentioning worktree_path on every pass (most of 623 MB on the live
+	// store), so the path moves into a VIRTUAL generated column the partial
+	// index below covers. The column is json_extract's value ONLY where it
+	// provably equals encoding/json's (#2149: Go lets the last duplicate key win
+	// and folds key case, json_extract does neither):
+	//   - exactly one ASCII-case-insensitive "worktree_path" in the whole text,
+	//     so there is no duplicate and no case variant;
+	//   - no KELVIN SIGN, raw or \u-escaped, the one non-ASCII rune Go folds
+	//     onto a letter of the key;
+	//   - valid JSON with a top-level string value of printable ASCII, which
+	//     both decoders unescape identically; '?' itself is excluded.
+	// Every other row that mentions the key in any ASCII case is '?', which the
+	// store decodes with encoding/json, so the set read is the old LIKE
+	// prefilter's. json_valid guards the extraction, because an index computes
+	// the column at write time and json_extract fails on malformed JSON.
+	`
+ALTER TABLE jobs ADD COLUMN worktree_ref_hint TEXT GENERATED ALWAYS AS (
+	CASE
+	WHEN instr(lower(payload), 'worktree_path') = 0 THEN NULL
+	WHEN length(payload) - length(replace(lower(payload), 'worktree_path', '')) = 13
+		AND instr(payload, char(8490)) = 0
+		AND instr(lower(payload), '\u212a') = 0
+		AND json_valid(payload)
+		AND json_type(payload, '$.worktree_path') = 'text'
+		AND NOT (json_extract(payload, '$.worktree_path') GLOB '*[^ -~]*')
+		AND json_extract(payload, '$.worktree_path') != '?'
+	THEN json_extract(payload, '$.worktree_path')
+	ELSE '?'
+	END
+) VIRTUAL;
+CREATE INDEX IF NOT EXISTS idx_jobs_worktree_ref_hint ON jobs(worktree_ref_hint, id, state, updated_at, created_at)
+	WHERE worktree_ref_hint IS NOT NULL AND worktree_ref_hint != '';
+	`,
 }

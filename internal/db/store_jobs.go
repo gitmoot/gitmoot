@@ -3454,12 +3454,27 @@ func annotateJobInsertConflict(jobID string, err error) error {
 // - and the live store contains zero such rows. If a foreign writer ever
 // appears, this prefilter is where it breaks.
 //
+// #2913: the prefilter still read the payload of every row that mentions the
+// key (15,189 of 39,050 rows and most of the table's 623 MB on the live store)
+// on every reclaim pass. The jobs.worktree_ref_hint generated column (see its
+// migration) moves that read to write time without moving the decision out of
+// encoding/json: it holds json_extract's answer only where that answer
+// provably equals encoding/json's, and '?' everywhere else the key appears in
+// any ASCII case, which is exactly the rows the LIKE prefilter matched. A '?'
+// row is decoded below as before. The partial index makes the read index-only.
+//
 // The rowid bound lets a caller that already holds every row up to some rowid
 // read only the rows inserted since (#2691). Production code never deletes
 // jobs and SQLite serializes writers, so rowids only grow and a later insert
-// always lands above every rowid an earlier read returned.
-const listJobWorktreeRefsSQL = `SELECT rowid, id, state, updated_at, created_at, payload
-	FROM jobs WHERE rowid > ? AND payload LIKE '%worktree_path%'`
+// always lands above every rowid an earlier read returned. The unary + keeps
+// the bound out of index selection: on a full read (MinInt64) the planner
+// would otherwise walk the whole table by rowid.
+const listJobWorktreeRefsSQL = `SELECT rowid, id, state, updated_at, created_at, worktree_ref_hint
+	FROM jobs WHERE +rowid > ? AND worktree_ref_hint IS NOT NULL AND worktree_ref_hint != ''`
+
+// worktreeRefHintUndecided marks a row whose worktree path only encoding/json
+// may decide.
+const worktreeRefHintUndecided = "?"
 
 // JobWorktreeRef is the minimum the reclaim guard needs about another job:
 // identity, finality, and age, plus the path itself.
@@ -3502,16 +3517,43 @@ func (s *Store) ListJobWorktreeRefsAfter(ctx context.Context, afterRowID int64) 
 	if err != nil {
 		return nil, last, err
 	}
-	defer rows.Close()
 	var refs []JobWorktreeRef
+	var undecided []JobWorktreeRef
+	var undecidedRowIDs []int64
 	for rows.Next() {
 		var ref JobWorktreeRef
 		var rowID int64
-		var payload string
-		if err := rows.Scan(&rowID, &ref.ID, &ref.State, &ref.UpdatedAt, &ref.CreatedAt, &payload); err != nil {
+		if err := rows.Scan(&rowID, &ref.ID, &ref.State, &ref.UpdatedAt, &ref.CreatedAt, &ref.WorktreePath); err != nil {
+			rows.Close()
 			return nil, afterRowID, err
 		}
 		last = max(last, rowID)
+		if ref.WorktreePath == worktreeRefHintUndecided {
+			undecided = append(undecided, ref)
+			undecidedRowIDs = append(undecidedRowIDs, rowID)
+			continue
+		}
+		if strings.TrimSpace(ref.WorktreePath) == "" {
+			continue
+		}
+		refs = append(refs, ref)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, afterRowID, err
+	}
+	// Closed before the payload reads so a single-connection pool cannot
+	// deadlock on its own open cursor.
+	rows.Close()
+	for i, ref := range undecided {
+		var payload string
+		err := s.db.QueryRowContext(ctx, `SELECT payload FROM jobs WHERE rowid = ?`, undecidedRowIDs[i]).Scan(&payload)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return nil, afterRowID, err
+		}
 		// A payload that does not parse is SKIPPED, matching what the caller
 		// did with a ParseJobPayload error. Silence is correct here: an
 		// unparseable payload records no worktree path to protect.
@@ -3526,9 +3568,6 @@ func (s *Store) ListJobWorktreeRefsAfter(ctx context.Context, afterRowID int64) 
 		}
 		ref.WorktreePath = decoded.WorktreePath
 		refs = append(refs, ref)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, afterRowID, err
 	}
 	return refs, last, nil
 }

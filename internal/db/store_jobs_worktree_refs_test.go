@@ -2,6 +2,10 @@ package db
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
+	"math/rand"
+	"strings"
 	"testing"
 )
 
@@ -131,5 +135,75 @@ func TestListJobWorktreeRefsPrefilterIsASuperset(t *testing.T) {
 	}
 	if _, ok := refs["unrelated"]; ok {
 		t.Error("a row that never mentions the key was returned")
+	}
+}
+
+// #2913: the indexed hint column answers only where json_extract provably
+// agrees with encoding/json and defers everything else to the decoder. A
+// seeded pass over the payload shapes that separate the two (duplicate keys,
+// case variants, a KELVIN SIGN key beside the real one, nested keys, values
+// that are not printable-ASCII strings, broken JSON) requires the store to
+// return exactly what decoding every row with encoding/json returns.
+func TestListJobWorktreeRefsMatchesEncodingJSONOnGeneratedPayloads2913(t *testing.T) {
+	store := openStoreOperationsTestStore(t)
+	rng := rand.New(rand.NewSource(2913))
+	keys := []string{`worktree_path`, `WORKTREE_PATH`, `Worktree_Path`, `prompt`, `note`}
+	values := []string{`"/w/a"`, `"/w/b"`, `"/w/\u00e9"`, `"/w/é"`, `"?"`, `""`, `"   "`, `"/w\/c"`, `7`, `null`, `"mentions worktree_path"`, `{"worktree_path":"/nested"}`}
+	want := map[string]string{}
+	for i := 0; i < 400; i++ {
+		var fields []string
+		ascii := false
+		for n := rng.Intn(4); n >= 0; n-- {
+			key := keys[rng.Intn(len(keys))]
+			ascii = ascii || strings.EqualFold(key, "worktree_path")
+			fields = append(fields, fmt.Sprintf("%q:%s", key, values[rng.Intn(len(values))]))
+		}
+		// The Kelvin-sign spelling only ever rides beside an ASCII spelling:
+		// a payload whose only spelling is the Kelvin sign is the documented
+		// prefilter gap, which this change neither opens nor closes.
+		if ascii && rng.Intn(4) == 0 {
+			kelvin := []string{"wor\u212atree_path", `wor\u212atree_path`}[rng.Intn(2)]
+			fields = append(fields, `"`+kelvin+`":"/w/kelvin"`)
+		}
+		payload := "{" + strings.Join(fields, ",") + "}"
+		if rng.Intn(10) == 0 {
+			payload = payload[:len(payload)-1]
+		}
+		id := fmt.Sprintf("gen-%03d", i)
+		insertWorktreeRefJob(t, store, id, "running", payload)
+		var decoded struct {
+			WorktreePath string `json:"worktree_path"`
+		}
+		if json.Unmarshal([]byte(payload), &decoded) == nil && strings.TrimSpace(decoded.WorktreePath) != "" {
+			want[id] = decoded.WorktreePath
+		}
+	}
+	got := refsByID(t, store)
+	for id, path := range want {
+		if got[id].WorktreePath != path {
+			t.Errorf("%s: store path %q, encoding/json path %q", id, got[id].WorktreePath, path)
+		}
+	}
+	for id, ref := range got {
+		if _, ok := want[id]; !ok {
+			t.Errorf("%s: store returned %q, encoding/json records no path", id, ref.WorktreePath)
+		}
+	}
+}
+
+// A job gets its worktree path at dispatch, after insert: the indexed column
+// must follow the update, or the guard loses sight of a live co-owner.
+func TestListJobWorktreeRefsSeesAPathSetAfterInsert2913(t *testing.T) {
+	store := openStoreOperationsTestStore(t)
+	insertWorktreeRefJob(t, store, "late", "queued", `{"prompt":"x"}`)
+	if _, ok := refsByID(t, store)["late"]; ok {
+		t.Fatal("a job without a path was returned")
+	}
+	if _, err := store.db.ExecContext(context.Background(),
+		`UPDATE jobs SET payload = ? WHERE id = 'late'`, `{"prompt":"x","worktree_path":"/w/late"}`); err != nil {
+		t.Fatal(err)
+	}
+	if got := refsByID(t, store)["late"]; got.WorktreePath != "/w/late" {
+		t.Fatalf("after dispatch the store returned %+v, want path /w/late", got)
 	}
 }
