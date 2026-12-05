@@ -177,7 +177,17 @@ func TestListJobWorktreeRefsMatchesEncodingJSONOnGeneratedPayloads2913(t *testin
 			payload += "\x00" + `,"worktree_path":"/w/after-nul"}`
 		}
 		id := fmt.Sprintf("gen-%03d", i)
-		insertWorktreeRefJob(t, store, id, "running", payload)
+		if rng.Intn(2) == 0 {
+			insertWorktreeRefJob(t, store, id, "running", payload)
+		} else {
+			// The payload trigger, not the insert trigger, writes this row's
+			// hint, starting from a different path so every outcome changes it.
+			insertWorktreeRefJob(t, store, id, "running", `{"worktree_path":"/w/stale"}`)
+			if _, err := store.db.ExecContext(context.Background(),
+				`UPDATE jobs SET payload = ? WHERE id = ?`, payload, id); err != nil {
+				t.Fatal(err)
+			}
+		}
 		var decoded struct {
 			WorktreePath string `json:"worktree_path"`
 		}
@@ -212,6 +222,16 @@ func TestListJobWorktreeRefsMatchesEncodingJSONOnGeneratedPayloads2913(t *testin
 		t.Fatal(err)
 	}
 	compare("full", want, refs)
+	// The rows read are exactly the old prefilter's candidates, so the cursor
+	// lands where the pre-index statement left it (#2942 review r4).
+	var baseLast int64
+	if err := store.db.QueryRowContext(context.Background(),
+		`SELECT max(rowid) FROM jobs WHERE payload LIKE '%worktree_path%'`).Scan(&baseLast); err != nil {
+		t.Fatal(err)
+	}
+	if last != baseLast {
+		t.Errorf("full read cursor %d, pre-index statement cursor %d", last, baseLast)
+	}
 	// The incremental read plans differently (rowid seek), so it gets the
 	// same check over rows inserted after the full read.
 	added := map[string]string{}
@@ -286,9 +306,27 @@ FROM n`); err != nil {
 	if plan := explainPlan(t, store, listJobWorktreeRefsAfterSQL, last); !strings.Contains(plan, "INTEGER PRIMARY KEY (rowid>?)") {
 		t.Errorf("incremental read does not seek by rowid:\n%s", plan)
 	}
-	// #2942 review r3: the incremental read must not compute the hint column
-	// for fresh rows; its json_* calls cost 2.4 s on 500 large payloads.
-	rows, err := store.db.QueryContext(context.Background(), "EXPLAIN "+listJobWorktreeRefsAfterSQL, last)
+	// #2942 review r3: the incremental read must not compute the hint for
+	// fresh rows; its json_* calls cost 2.4 s on 500 large payloads.
+	if call := bytecodeCall(t, store, "json_", listJobWorktreeRefsAfterSQL, last); call != "" {
+		t.Fatalf("incremental read computes the hint column: bytecode calls %q", call)
+	}
+	// #2942 review r4: a transition must not evaluate the hint. The index
+	// covers state and updated_at, so a VIRTUAL hint was evaluated twice per
+	// transition (1.38 s against 93 ms for 100 large payloads). The statement
+	// writes updated_at alone: it takes the same index maintenance as a state
+	// write, which tests may not issue directly (the lifecycle seam guard).
+	if call := bytecodeCall(t, store, "json_", `UPDATE jobs SET updated_at = ? WHERE id = ?`,
+		"2026-09-03 00:00:00", "plan-100"); call != "" {
+		t.Fatalf("a transition evaluates the hint column: bytecode calls %q", call)
+	}
+}
+
+// bytecodeCall returns the first cell of EXPLAIN query's bytecode that
+// contains fn, or "" when none does.
+func bytecodeCall(t *testing.T, store *Store, fn, query string, args ...any) string {
+	t.Helper()
+	rows, err := store.db.QueryContext(context.Background(), "EXPLAIN "+query, args...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -307,13 +345,58 @@ FROM n`); err != nil {
 			t.Fatal(err)
 		}
 		for _, cell := range cells {
-			if strings.Contains(cell.String, "json_") {
-				t.Fatalf("incremental read computes the hint column: bytecode calls %q", cell.String)
+			if strings.Contains(cell.String, fn) {
+				return cell.String
 			}
 		}
 	}
 	if err := rows.Err(); err != nil {
 		t.Fatal(err)
+	}
+	return ""
+}
+
+// #2942 review r4: with a path on every row and large payloads, ANALYZE led
+// the planner to scan jobs for the full read (6.36 s against 1.12 ms).
+func TestListJobWorktreeRefsDenseFullReadUsesHintIndex2913(t *testing.T) {
+	store := openStoreOperationsTestStore(t)
+	if _, err := store.db.ExecContext(context.Background(), `
+WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 500)
+INSERT INTO jobs (id, agent, type, state, payload, created_at, updated_at)
+SELECT 'dense-' || i, 'a', 'review', 'running',
+	'{"prompt":"' || printf('%.*c', 16384, 'x') || '","worktree_path":"/w/' || i || '"}',
+	'2026-09-01 00:00:00', '2026-09-02 00:00:00'
+FROM n`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.ExecContext(context.Background(), `ANALYZE`); err != nil {
+		t.Fatal(err)
+	}
+	if plan := explainPlan(t, store, listJobWorktreeRefsFullSQL, int64(math.MinInt64)); !strings.Contains(plan, "USING INDEX idx_jobs_worktree_ref_hint") {
+		t.Errorf("dense full read does not use the hint index:\n%s", plan)
+	}
+	if refs := refsByID(t, store); len(refs) != 500 || refs["dense-500"].WorktreePath != "/w/500" {
+		t.Errorf("dense full read returned %d refs, dense-500 %+v; want 500 and /w/500", len(refs), refs["dense-500"])
+	}
+}
+
+// #2942 review r4 (P3): a raw-NUL payload the old prefilter rejected (its key
+// only after the NUL, where LIKE stops) is not read: the cursor stays on the
+// last candidate, as the pre-index statement left it.
+func TestListJobWorktreeRefsSkipsRawNULNonCandidates2913(t *testing.T) {
+	store := openStoreOperationsTestStore(t)
+	insertWorktreeRefJob(t, store, "keyed", "running", `{"worktree_path":"/w/k"}`)
+	insertWorktreeRefJob(t, store, "nul", "running", `{"prompt":"x"}`+"\x00"+`,"worktree_path":"/w/after"}`)
+	var keyed int64
+	if err := store.db.QueryRowContext(context.Background(), `SELECT rowid FROM jobs WHERE id = 'keyed'`).Scan(&keyed); err != nil {
+		t.Fatal(err)
+	}
+	refs, last, err := store.ListJobWorktreeRefs(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(refs) != 1 || refs[0].ID != "keyed" || last != keyed {
+		t.Errorf("refs %+v, cursor %d; want only keyed, cursor %d", refs, last, keyed)
 	}
 }
 
@@ -360,11 +443,26 @@ func TestListJobWorktreeRefsSeesAPathSetAfterInsert2913(t *testing.T) {
 	if _, ok := refsByID(t, store)["late"]; ok {
 		t.Fatal("a job without a path was returned")
 	}
+	for _, step := range []struct{ label, payload, want string }{
+		{"dispatch", `{"prompt":"x","worktree_path":"/w/late"}`, "/w/late"},
+		{"move", `{"prompt":"x","worktree_path":"/w/moved"}`, "/w/moved"},
+		{"clear", `{"prompt":"y"}`, ""},
+	} {
+		if _, err := store.db.ExecContext(context.Background(),
+			`UPDATE jobs SET payload = ? WHERE id = 'late'`, step.payload); err != nil {
+			t.Fatal(err)
+		}
+		if got := refsByID(t, store)["late"]; got.WorktreePath != step.want {
+			t.Fatalf("after %s the store returned %+v, want path %q", step.label, got, step.want)
+		}
+	}
+	// INSERT OR REPLACE deletes and reinserts, so the insert trigger writes it.
 	if _, err := store.db.ExecContext(context.Background(),
-		`UPDATE jobs SET payload = ? WHERE id = 'late'`, `{"prompt":"x","worktree_path":"/w/late"}`); err != nil {
+		`INSERT OR REPLACE INTO jobs (id, agent, type, state, payload, created_at, updated_at)
+		 VALUES ('late', 'a', 'review', 'running', '{"worktree_path":"/w/replaced"}', '2026-09-01 00:00:00', '2026-09-02 00:00:00')`); err != nil {
 		t.Fatal(err)
 	}
-	if got := refsByID(t, store)["late"]; got.WorktreePath != "/w/late" {
-		t.Fatalf("after dispatch the store returned %+v, want path /w/late", got)
+	if got := refsByID(t, store)["late"]; got.WorktreePath != "/w/replaced" {
+		t.Fatalf("after replace the store returned %+v, want path /w/replaced", got)
 	}
 }

@@ -3462,11 +3462,12 @@ func annotateJobInsertConflict(jobID string, err error) error {
 //
 // #2913: the prefilter still read the payload of every row that mentions the
 // key (15,189 of 39,050 rows and most of the table's 623 MB on the live store)
-// on every reclaim pass. The jobs.worktree_ref_hint generated column (see its
-// migration) moves that read to write time without moving the decision out of
-// encoding/json: it holds json_extract's answer only where that answer
-// provably equals encoding/json's, and '?' everywhere else the key appears in
-// any ASCII case, which is exactly the rows the LIKE prefilter matched. A '?'
+// on every reclaim pass. The jobs.worktree_ref_hint column (see its migration
+// and worktreeRefHintSQL) moves that read to write time without moving the
+// decision out of encoding/json: it holds json_extract's answer only where
+// that answer provably equals encoding/json's, and '?' for every other row
+// the LIKE prefilter matches. Triggers write it when a payload is inserted or
+// changed, so a state transition never evaluates it (#2942 review r4). A '?'
 // row's payload comes back in the SAME statement and is decoded below, so the
 // candidate set and every payload decoded come from one snapshot. SQLite
 // defers the table seek until a column needs it, so only '?' rows touch the
@@ -3476,21 +3477,21 @@ func annotateJobInsertConflict(jobID string, err error) error {
 // read only the rows inserted since (#2691). Production code never deletes
 // jobs and SQLite serializes writers, so rowids only grow and a later insert
 // always lands above every rowid an earlier read returned. The two reads need
-// different plans. A full read walks the hint index (the unary + keeps the
-// bound out of index selection, or the planner walks every row by rowid).
-// An incremental read is the pre-index statement unchanged: it seeks past the
-// cursor by rowid and decodes every LIKE candidate in Go, because filtering on
-// the virtual column would recompute it from each fresh payload (#2942 review
-// r3: 2.4 s against 0.07 s for 500 large fresh rows). Its hint column is the
-// literal '?', so the loop below decodes every row it returns.
+// different plans. A full read names the hint index: on a dense, analyzed
+// table the planner otherwise scans every row (#2942 review r4: 6.36 s
+// against 1.12 ms). An incremental read is the pre-index statement unchanged:
+// it seeks past the cursor by rowid and decodes every LIKE candidate in Go,
+// because the hint is the row's last column and reading it from the table
+// walks each fresh payload's overflow pages. Its hint column is the literal
+// '?', so the loop below decodes every row it returns.
 //
 // Both reads return the explicit-empty rows (an empty-string hint, or a '?'
 // row decoding to an empty path) so the cursor advances past them, as it
 // always did; the loop drops them after counting their rowid.
 const (
 	listJobWorktreeRefsFullSQL = `SELECT rowid, id, state, updated_at, created_at, worktree_ref_hint,
-	CASE WHEN worktree_ref_hint = '?' THEN payload END FROM jobs
-	WHERE +rowid > ? AND worktree_ref_hint IS NOT NULL`
+	CASE WHEN worktree_ref_hint = '?' THEN payload END FROM jobs INDEXED BY idx_jobs_worktree_ref_hint
+	WHERE rowid > ? AND worktree_ref_hint IS NOT NULL`
 	listJobWorktreeRefsAfterSQL = `SELECT rowid, id, state, updated_at, created_at, '?', payload FROM jobs
 	WHERE rowid > ? AND payload LIKE '%worktree_path%'`
 )
