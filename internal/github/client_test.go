@@ -819,7 +819,7 @@ func TestGetPullRequestDecodesBaseSHA(t *testing.T) {
 	if pr.HeadSHA != "head123" || pr.BaseSHA != "base123" {
 		t.Fatalf("pull request = %+v", pr)
 	}
-	runner.wantArgs(t, 0, "api", "repos/gitmoot/gitmoot/pulls/2")
+	runner.wantArgs(t, 0, "api", "-i", "repos/gitmoot/gitmoot/pulls/2")
 }
 
 func TestGetPullRequestDecodesHeadRepository(t *testing.T) {
@@ -1308,7 +1308,7 @@ func TestMergePullRequestUsesSafeHeadMatch(t *testing.T) {
 		"--match-head-commit", "abc123",
 		"--delete-branch",
 	)
-	runner.wantArgs(t, 1, "api", "repos/gitmoot/gitmoot/pulls/2")
+	runner.wantArgs(t, 1, "api", "-i", "repos/gitmoot/gitmoot/pulls/2")
 }
 
 func TestMergePullRequestRequiresConfirmedMergedState(t *testing.T) {
@@ -1425,7 +1425,7 @@ func TestCreatePullRequestFetchesCreatedPR(t *testing.T) {
 		"--base", "main",
 		"--draft",
 	)
-	runner.wantArgs(t, 1, "api", "repos/gitmoot/gitmoot/pulls/7")
+	runner.wantArgs(t, 1, "api", "-i", "repos/gitmoot/gitmoot/pulls/7")
 }
 
 func TestGetOpenPullRequestByHead(t *testing.T) {

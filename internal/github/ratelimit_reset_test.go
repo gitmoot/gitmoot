@@ -33,7 +33,14 @@ X-Ratelimit-Used: 5000
 // rather than read off the original result.
 const measuredRateLimitStderr = `gh: API rate limit exceeded for user ID 38183696.`
 
-func rateLimitTestClient(runner subprocess.Runner) *GhClient {
+// rateLimitTestClient drives the #1994 header probe on a PLAIN read: these
+// tests count `-i` arguments to tell the probe from the request, and a
+// conditional read (#2920) carries `-i` on the request itself.
+func rateLimitTestClient(t *testing.T, runner subprocess.Runner) *GhClient {
+	t.Helper()
+	previous := conditionalEnabled()
+	ConfigureConditional(false)
+	t.Cleanup(func() { ConfigureConditional(previous) })
 	return &GhClient{
 		Runner:     runner,
 		Dir:        ".",
@@ -59,7 +66,7 @@ func TestPrimaryRateLimitRefusalNamesItsReset(t *testing.T) {
 	runner.results = append(runner.results, subprocess.Result{Stdout: measuredRateLimit403})
 	runner.errs = append(runner.errs, errors.New("exit status 1"))
 
-	client := rateLimitTestClient(runner)
+	client := rateLimitTestClient(t, runner)
 	_, err := client.GetPullRequest(context.Background(), Repository{Owner: "gitmoot", Name: "gitmoot"}, 1941)
 	if err == nil {
 		t.Fatal("GetPullRequest succeeded against an exhausted bucket")
@@ -118,7 +125,7 @@ func TestNonRateLimitFailureIsUnchanged(t *testing.T) {
 		results: []subprocess.Result{{Stderr: "gh: Not Found (HTTP 404)"}},
 		errs:    []error{errors.New("exit status 1")},
 	}
-	client := rateLimitTestClient(runner)
+	client := rateLimitTestClient(t, runner)
 	_, err := client.GetPullRequest(context.Background(), Repository{Owner: "gitmoot", Name: "gitmoot"}, 1941)
 	if err == nil {
 		t.Fatal("GetPullRequest succeeded on a 404")
@@ -145,7 +152,7 @@ func TestSecondaryRateLimitIsNotProbed(t *testing.T) {
 		runner.results = append(runner.results, subprocess.Result{Stderr: secondary})
 		runner.errs = append(runner.errs, errors.New("exit status 1"))
 	}
-	client := rateLimitTestClient(runner)
+	client := rateLimitTestClient(t, runner)
 	_, err := client.GetPullRequest(context.Background(), Repository{Owner: "gitmoot", Name: "gitmoot"}, 1941)
 	if err == nil {
 		t.Fatal("GetPullRequest succeeded against a secondary limit")
@@ -176,7 +183,7 @@ func TestRateLimitProbeWithoutAResetLeavesTheFailureAlone(t *testing.T) {
 	runner.results = append(runner.results, subprocess.Result{Stdout: "HTTP/2.0 403 Forbidden\nX-Ratelimit-Remaining: 0\n"})
 	runner.errs = append(runner.errs, errors.New("exit status 1"))
 
-	client := rateLimitTestClient(runner)
+	client := rateLimitTestClient(t, runner)
 	_, err := client.GetPullRequest(context.Background(), Repository{Owner: "gitmoot", Name: "gitmoot"}, 1941)
 	if err == nil {
 		t.Fatal("GetPullRequest succeeded against an exhausted bucket")

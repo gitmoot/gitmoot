@@ -1889,10 +1889,24 @@ func (c *GhClient) DeleteFile(ctx context.Context, input DeleteFileInput) (Repos
 	return RepositoryFile{Path: path, SHA: sha}, nil
 }
 
+// getPullRequest is one core read, conditional when ETags are on: the daemon
+// re-reads the same pulls/N every tick, and a 304 replays the cached body
+// without spending the shared REST quota (#2920).
 func (c *GhClient) getPullRequest(ctx context.Context, repo Repository, number int64) (PullRequest, error) {
 	var pr PullRequest
-	err := c.apiJSON(ctx, false, &pr, endpoint(repo, "pulls", number))
-	return pr, err
+	if !conditionalEnabled() {
+		err := c.apiJSON(ctx, false, &pr, endpoint(repo, "pulls", number))
+		return pr, err
+	}
+	result, key, err := c.conditionalRun(ctx, repo, endpoint(repo, "pulls", number))
+	if err != nil {
+		return PullRequest{}, err
+	}
+	if err := json.Unmarshal([]byte(result.Stdout), &pr); err != nil {
+		evictConditionalEntry(key)
+		return PullRequest{}, fmt.Errorf("decode gh api response: %w", err)
+	}
+	return pr, nil
 }
 
 func (c *GhClient) apiJSON(ctx context.Context, mutate bool, output any, args ...string) error {
