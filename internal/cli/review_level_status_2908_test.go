@@ -18,8 +18,9 @@ import (
 // TestReviewLevelStatusHoldsAnL3HeadUntilATestedApproval2908 walks check #5's
 // sequence through the real entry points: `review level` posts pending at an
 // unreviewed level-3 head; a settled, tested approval at that head turns it to
-// success through the daemon's result path; and a review at a pushed head,
-// where no level was decided, posts nothing, so that head stays unmarked.
+// success through the daemon's result path. After a push, a tested approval at
+// the new head posts success there by itself, with no second `review level`
+// (#2915), while a pull request never classified still gets no status.
 func TestReviewLevelStatusHoldsAnL3HeadUntilATestedApproval2908(t *testing.T) {
 	const head = "0123456789abcdef0123456789abcdef01234567"
 	const pushed = "fedcba9876543210fedcba9876543210fedcba98"
@@ -64,10 +65,30 @@ func TestReviewLevelStatusHoldsAnL3HeadUntilATestedApproval2908(t *testing.T) {
 		if last := gh.statuses[len(gh.statuses)-1]; last.State != "success" || last.SHA != head {
 			t.Fatalf("a tested approval: last status = %+v, want success at %s", last, head)
 		}
+		// The author pushes. The approval at the new head decides its level
+		// and posts success there; nothing is written to the old head.
+		gh.heads = map[int64]string{7: pushed}
 		posted := len(gh.statuses)
 		settle(store, "review-pushed", pushed, []string{"go test ./internal/cli/"})
+		if added := gh.statuses[posted:]; len(added) != 1 || added[0].SHA != pushed || added[0].State != "success" {
+			t.Fatalf("a tested approval at a pushed head: posted %+v, want one success at %s", added, pushed)
+		}
+		// A pull request `review level` never classified keeps no status.
+		posted = len(gh.statuses)
+		other := workflow.JobPayload{Repo: "gitmoot/gitmoot", PullRequest: 8, HeadSHA: pushed,
+			Result: &workflow.AgentResult{Decision: "approved", TestsRun: []string{"go test ./..."}}}
+		encoded, err := json.Marshal(other)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.CreateJob(ctx, db.Job{ID: "review-unclassified", Agent: "reviewer", Type: "review", State: string(workflow.JobSucceeded), Payload: string(encoded)}); err != nil {
+			t.Fatal(err)
+		}
+		if err := (jobWorker{Store: store, ConfigHome: home}).postJobResultComment(ctx, "review-unclassified", runtime.Agent{}, "", nil); err != nil {
+			t.Fatal(err)
+		}
 		if len(gh.statuses) != posted {
-			t.Fatalf("a review at a head with no level decision posted %+v", gh.statuses[posted:])
+			t.Fatalf("a review of a never-classified pull request posted %+v", gh.statuses[posted:])
 		}
 		return nil
 	}); err != nil {

@@ -221,9 +221,12 @@ func reviewLevelStatusFromStore(ctx context.Context, store *db.Store, home, repo
 
 // refreshReviewLevelStatus re-posts gitmoot/review-level for a review's head
 // when that review settles (#2908), so an approval turns a pending level-3
-// status to success without a poll. It acts only where `review level` already
-// recorded level 3 at that exact head: it never decides a level, and a head
-// with no recorded decision keeps no status. Best effort, like the comment.
+// status to success without a poll. Where `review level` recorded level 3 at
+// that exact head it re-posts from that decision. A pull request with an
+// earlier decision but none at this head (the author pushed since) has its
+// level decided again here, which records it and posts the status, so an
+// approval on a new head needs no second `review level` (#2915). A pull
+// request never classified keeps no status. Best effort, like the comment.
 func (w jobWorker) refreshReviewLevelStatus(ctx context.Context, job db.Job, payload workflow.JobPayload, repo github.Repository) {
 	if job.Type != "review" {
 		return
@@ -242,7 +245,21 @@ func (w jobWorker) refreshReviewLevelStatus(ctx context.Context, job db.Job, pay
 		return
 	}
 	entry, ok := latestReviewLevelEntryAtHead(history, head)
-	if !ok || entry.Level != reviewlevel.LevelRequired {
+	if !ok {
+		if len(history) == 0 {
+			return
+		}
+		var warnings strings.Builder
+		if _, err := decideReviewLevel(ctx, w.ConfigHome, repo, payload.PullRequest, &warnings); err != nil || warnings.Len() > 0 {
+			message := strings.TrimSpace(warnings.String())
+			if err != nil {
+				message = strings.TrimSpace(err.Error() + "\n" + message)
+			}
+			_ = w.Store.AddJobEvent(ctx, db.JobEvent{JobID: job.ID, Kind: "review_level_status_failed", Message: message})
+		}
+		return
+	}
+	if entry.Level != reviewlevel.LevelRequired {
 		return
 	}
 	gh := newReviewLevelGitHubClient()
