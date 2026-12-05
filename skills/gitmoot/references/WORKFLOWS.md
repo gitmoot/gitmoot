@@ -137,13 +137,18 @@ refused rather than built under another policy or fetched from GitHub.
    request adds or changes (a callee or data shape the base changed matters
    even in a file the pull request never touched). It decides the round only
    by approving with no findings and with checks it actually executed (a
-   static-only result does not count). Any other outcome, including one that
+   static-only result does not count). Any other result, including one that
    finds anything new, cannot bound the base change's effect, or never
-   produces a valid result, escalates: the delta run ends as `escalated`
-   (no verdict, not a failure), and a full review at the same head in the
-   same round replaces it; only that review's verdict counts.
-   `gitmoot run watch` on the delta run reports the escalation and follows
-   the full review to its end. Any other
+   produces a valid result, is **advisory**, never a verdict: the delta run
+   settles normally with scope `merge_only`, the merge gate and
+   `review status` ignore it (status marks it `merge-only (advisory)`), and
+   gitmoot queues an ordinary full review of the same head against the merge
+   base. Only that review's verdict counts. It sees the advisory run's
+   findings as context, not as obligations it must answer. An advisory run is
+   not a round: it never counts toward the round cap or the stop round, so
+   the full review is judged at the round it would have had without it.
+   `gitmoot run watch` on the delta run ends when the delta settles, and
+   names the full review it queued. Any other
    round that only merged the base in, with nothing proven to have moved, is
    a full review against the merge base. A review
    reports only defects in lines the pull request adds or changes; anything
