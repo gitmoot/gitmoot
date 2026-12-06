@@ -2,8 +2,11 @@ package github
 
 import (
 	"context"
-	"encoding/json"
+	"crypto/sha256"
 	"errors"
+	"fmt"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -15,6 +18,7 @@ func resetConditionalState() {
 	conditionalRequests.Lock()
 	conditionalRequests.enabled = true
 	conditionalRequests.entries = map[string]conditionalCacheEntry{}
+	conditionalRequests.listPages = map[string]int{}
 	conditionalRequests.Unlock()
 }
 
@@ -131,30 +135,322 @@ func TestGetPullRequestIsConditional2920(t *testing.T) {
 	runner.wantArgs(t, 1, "api", "-i", "-H", `If-None-Match: W/"pr-1"`, "repos/owner/repo/pulls/7")
 }
 
-func TestConditionalFullPageFallsBackToUnconditionalPagination(t *testing.T) {
-	resetConditionalState()
-	page := make([]PullRequest, 100)
-	for i := range page {
-		page[i].Number = int64(i + 1)
+// listServer is a fake gh that serves one list endpoint the way GitHub does:
+// pages by `-f page=N`, a content ETag per page, 304 for a matching
+// If-None-Match, and every page for --paginate. billed counts the responses
+// GitHub charges to the REST quota, i.e. everything except a 304.
+type listServer struct {
+	numbers []int
+	calls   [][]string
+	billed  int
+	// ctx is the context poll reads with; nil means context.Background().
+	ctx context.Context
+	// failPaginate makes every --paginate read fail.
+	failPaginate bool
+	// beforePaginate, when set, runs just before a --paginate read is served.
+	beforePaginate func()
+}
+
+func (s *listServer) setRange(from, count int) {
+	s.numbers = s.numbers[:0]
+	for i := 0; i < count; i++ {
+		s.numbers = append(s.numbers, from+i)
 	}
-	body, err := json.Marshal(page)
+}
+
+func (s *listServer) page(page int) string {
+	parts := []string{}
+	for i := (page - 1) * 100; i < page*100 && i < len(s.numbers); i++ {
+		parts = append(parts, fmt.Sprintf(`{"number":%d}`, s.numbers[i]))
+	}
+	return "[" + strings.Join(parts, ",") + "]"
+}
+
+func (s *listServer) Run(_ context.Context, _ string, _ string, args ...string) (subprocess.Result, error) {
+	s.calls = append(s.calls, args)
+	if slices.Contains(args, "--paginate") {
+		if s.beforePaginate != nil {
+			s.beforePaginate()
+		}
+		if s.failPaginate {
+			return subprocess.Result{Stderr: "HTTP 502"}, errors.New("exit status 1")
+		}
+		var out strings.Builder
+		for page := 1; ; page++ {
+			s.billed++
+			out.WriteString(s.page(page))
+			if page*100 > len(s.numbers) {
+				return subprocess.Result{Stdout: out.String()}, nil
+			}
+		}
+	}
+	page, validator := 1, ""
+	for i := 0; i+1 < len(args); i++ {
+		switch {
+		case args[i] == "-H":
+			validator = strings.TrimPrefix(args[i+1], "If-None-Match: ")
+		case args[i] == "-f" && strings.HasPrefix(args[i+1], "page="):
+			page, _ = strconv.Atoi(strings.TrimPrefix(args[i+1], "page="))
+		}
+	}
+	body := s.page(page)
+	etag := fmt.Sprintf(`"%x"`, sha256.Sum256([]byte(body)))
+	if validator == etag {
+		return subprocess.Result{Stdout: "HTTP/2.0 304 Not Modified\r\n\r\n"}, errors.New("exit status 1")
+	}
+	s.billed++
+	return subprocess.Result{Stdout: "HTTP/2 200 OK\nETag: " + etag + "\n\n" + body}, nil
+}
+
+func (s *listServer) LookPath(string) (string, error) { return "/usr/bin/gh", nil }
+
+// poll lists the server's issues and reports what that one read cost.
+func (s *listServer) poll(t *testing.T, client *GhClient, state string) (calls, billed int) {
+	t.Helper()
+	callsBefore, billedBefore := len(s.calls), s.billed
+	ctx := s.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	issues, err := client.ListIssues(ctx, Repository{Owner: "owner", Name: "repo"}, state)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("ListIssues: %v", err)
 	}
-	runner := &fakeRunner{results: []subprocess.Result{
-		{Stdout: "HTTP/2 200 OK\nETag: \"full\"\n\n" + string(body)},
-		{Stdout: string(body)},
-	}}
-	client := GhClient{Runner: runner}
-	repo := Repository{Owner: "owner", Name: "repo"}
-	pulls, err := client.ListPullRequests(context.Background(), repo, "open")
-	if err != nil || len(pulls) != 100 {
-		t.Fatalf("pulls=%d err=%v", len(pulls), err)
+	if len(issues) != len(s.numbers) {
+		t.Fatalf("ListIssues returned %d issues, want %d", len(issues), len(s.numbers))
 	}
-	runner.wantArgs(t, 1, "api", "--paginate", "-X", "GET", "repos/owner/repo/pulls", "-f", "state=open")
-	key := conditionalRequestKey(repo, []string{"api", "-X", "GET", "repos/owner/repo/pulls", "-f", "state=open", "-f", "per_page=100"})
-	if _, ok := loadConditionalEntry(key); ok {
-		t.Fatal("full first page remained cached")
+	for i, issue := range issues {
+		if int(issue.Number) != s.numbers[i] {
+			t.Fatalf("issue %d = #%d, want #%d", i, issue.Number, s.numbers[i])
+		}
+	}
+	return len(s.calls) - callsBefore, s.billed - billedBefore
+}
+
+func (s *listServer) pageCalls(from int) int {
+	count := 0
+	for _, call := range s.calls[from:] {
+		for _, arg := range call {
+			if strings.HasPrefix(arg, "page=") {
+				count++
+			}
+		}
+	}
+	return count
+}
+
+func cachedConditionalEntries() int {
+	conditionalRequests.RLock()
+	defer conditionalRequests.RUnlock()
+	return len(conditionalRequests.entries)
+}
+
+// A full first page used to evict its ETag and re-read every page with
+// --paginate on every poll: an unchanged 481-item list cost six billed requests
+// per tick. After the first batched read the list is read page by page with an
+// ETag on every page, and an unchanged list costs nothing (#2952).
+func TestOpenListUnchangedCostsNoQuotaAfterFirstRead2952(t *testing.T) {
+	resetConditionalState()
+	server := &listServer{}
+	server.setRange(1, 481)
+	client := &GhClient{Runner: server}
+	if calls, billed := server.poll(t, client, "open"); calls != 2 || billed != 6 {
+		t.Fatalf("first read: calls=%d billed=%d, want the batched read (2 calls, 6 billed)", calls, billed)
+	}
+	if calls, billed := server.poll(t, client, "open"); calls != 5 || billed != 4 {
+		t.Fatalf("second read: calls=%d billed=%d, want page 1 as 304 and pages 2-5 fetched", calls, billed)
+	}
+	if calls, billed := server.poll(t, client, "open"); calls != 5 || billed != 0 {
+		t.Fatalf("unchanged read: calls=%d billed=%d, want five 304s", calls, billed)
+	}
+	server.numbers[250] = 9999
+	if calls, billed := server.poll(t, client, "open"); calls != 5 || billed != 1 {
+		t.Fatalf("one changed page: calls=%d billed=%d, want only page 3 billed", calls, billed)
+	}
+}
+
+// The walk follows a list one page past its last known length; a list that
+// grew further is read batched once, and the next read walks the new length.
+func TestOpenListGrowthBeyondOnePageFallsBackToBatch2952(t *testing.T) {
+	resetConditionalState()
+	server := &listServer{}
+	server.setRange(1, 250)
+	client := &GhClient{Runner: server}
+	server.poll(t, client, "open")
+	server.poll(t, client, "open")
+	server.setRange(1, 390)
+	if calls, billed := server.poll(t, client, "open"); calls != 4 || billed != 2 {
+		t.Fatalf("grew by one page: calls=%d billed=%d, want pages 1-4 with pages 3-4 billed", calls, billed)
+	}
+	server.setRange(1, 750)
+	before := len(server.calls)
+	if calls, _ := server.poll(t, client, "open"); calls != 6 || !slices.Contains(server.calls[len(server.calls)-1], "--paginate") {
+		t.Fatalf("grew by several pages: calls=%d (%v), want pages 1-5 then one --paginate", calls, server.calls[before:])
+	}
+	if calls, billed := server.poll(t, client, "open"); calls != 8 || billed != 3 {
+		t.Fatalf("after the batch: calls=%d billed=%d, want an 8-page walk with pages 6-8 billed", calls, billed)
+	}
+}
+
+// A list that shrinks drops the cached pages past its new end.
+func TestOpenListShrinkEvictsCachedTail2952(t *testing.T) {
+	resetConditionalState()
+	server := &listServer{}
+	server.setRange(1, 481)
+	client := &GhClient{Runner: server}
+	server.poll(t, client, "open")
+	server.poll(t, client, "open")
+	if got := cachedConditionalEntries(); got != 5 {
+		t.Fatalf("cached pages = %d, want 5", got)
+	}
+	server.setRange(1, 230)
+	server.poll(t, client, "open")
+	if got := cachedConditionalEntries(); got != 3 {
+		t.Fatalf("cached pages after shrinking to 3 pages = %d, want 3", got)
+	}
+	server.setRange(1, 40)
+	server.poll(t, client, "open")
+	if got := cachedConditionalEntries(); got != 1 {
+		t.Fatalf("cached pages after shrinking to 1 page = %d, want 1", got)
+	}
+}
+
+// Lists past maxConditionalListPages, and every list while the limiter spacing
+// would make a page walk slow, keep the batched read: the same cost as before
+// #2952 and never one page walk per poll.
+func TestOpenListPageWalkStaysWithinBudgetAndPacing2952(t *testing.T) {
+	t.Run("oversized", func(t *testing.T) {
+		resetConditionalState()
+		server := &listServer{}
+		server.setRange(1, maxConditionalListPages*100+1)
+		client := &GhClient{Runner: server}
+		for poll := 0; poll < 3; poll++ {
+			before := len(server.calls)
+			if calls, _ := server.poll(t, client, "open"); calls != 2 || server.pageCalls(before) != 0 {
+				t.Fatalf("poll %d: calls=%d page calls=%d, want page 1 and one --paginate", poll, calls, server.pageCalls(before))
+			}
+		}
+	})
+	for _, tc := range []struct {
+		interval time.Duration
+		walk     bool
+	}{
+		{interval: time.Second, walk: true},
+		{interval: 2 * time.Second, walk: false},
+	} {
+		t.Run(tc.interval.String(), func(t *testing.T) {
+			resetConditionalState()
+			clock := time.Date(2026, 12, 6, 0, 0, 0, 0, time.UTC)
+			limiter := NewRateLimiter(RateLimiterConfig{
+				MinInterval: tc.interval,
+				Now:         func() time.Time { return clock },
+				Sleep: func(_ context.Context, d time.Duration) error {
+					clock = clock.Add(d)
+					return nil
+				},
+			})
+			server := &listServer{}
+			server.setRange(1, 481)
+			client := &GhClient{Runner: server, Limiter: limiter}
+			server.poll(t, client, "open")
+			before := len(server.calls)
+			server.poll(t, client, "open")
+			if walked := server.pageCalls(before) > 0; walked != tc.walk {
+				t.Fatalf("min_interval %s: walked=%v, want %v (%v)", tc.interval, walked, tc.walk, server.calls[before:])
+			}
+		})
+	}
+}
+
+// A walk that no longer fits the caller's deadline (page one may have waited
+// out a backoff) takes the batched read instead.
+func TestOpenListPageWalkRespectsCallerDeadline2952(t *testing.T) {
+	for _, tc := range []struct {
+		remaining time.Duration
+		walk      bool
+	}{
+		{remaining: time.Minute, walk: true},
+		// 30s covers a 5-page walk (10s) and a batch of the list's current
+		// length (14s), but not a batch of a list that grew to the page cap.
+		{remaining: 30 * time.Second, walk: false},
+		{remaining: 20 * time.Second, walk: false},
+		{remaining: 3 * time.Second, walk: false},
+	} {
+		t.Run(tc.remaining.String(), func(t *testing.T) {
+			resetConditionalState()
+			server := &listServer{}
+			server.setRange(1, 481)
+			client := &GhClient{Runner: server}
+			server.poll(t, client, "open")
+			ctx, cancel := context.WithTimeout(context.Background(), tc.remaining)
+			defer cancel()
+			server.ctx = ctx
+			before := len(server.calls)
+			server.poll(t, client, "open")
+			if walked := server.pageCalls(before) > 0; walked != tc.walk {
+				t.Fatalf("%s left: walked=%v, want %v (%v)", tc.remaining, walked, tc.walk, server.calls[before:])
+			}
+		})
+	}
+}
+
+// A batch that shows the list ending before the pages a walk just validated
+// must drop those pages too.
+func TestOpenListBatchShrinkEvictsWalkedPages2952(t *testing.T) {
+	resetConditionalState()
+	server := &listServer{}
+	server.setRange(1, 250)
+	client := &GhClient{Runner: server}
+	server.poll(t, client, "open")
+	server.poll(t, client, "open")
+	server.setRange(1, 401)
+	server.beforePaginate = func() { server.setRange(1, 40) }
+	server.poll(t, client, "open")
+	if got := cachedConditionalEntries(); got != 1 {
+		t.Fatalf("cached pages after a batch that found 1 page = %d, want 1", got)
+	}
+}
+
+// A walk that cached a page past the list's known end and then failed its
+// batched fallback must not leave that page behind once the list shrinks.
+func TestOpenListFailedFallbackLeavesNoSpeculativePage2952(t *testing.T) {
+	resetConditionalState()
+	server := &listServer{}
+	server.setRange(1, 250)
+	client := &GhClient{Runner: server}
+	server.poll(t, client, "open")
+	server.poll(t, client, "open")
+	server.setRange(1, 450)
+	server.failPaginate = true
+	if _, err := client.ListIssues(context.Background(), Repository{Owner: "owner", Name: "repo"}, "open"); err == nil {
+		t.Fatal("ListIssues succeeded although the batched fallback failed")
+	}
+	if got := cachedConditionalEntries(); got != 4 {
+		t.Fatalf("cached pages after the failed fallback = %d, want 4", got)
+	}
+	server.failPaginate = false
+	server.setRange(1, 40)
+	server.poll(t, client, "open")
+	if got := cachedConditionalEntries(); got != 1 {
+		t.Fatalf("cached pages after shrinking to 1 page = %d, want 1", got)
+	}
+}
+
+// Closed and all-state lists keep the pre-#2952 read exactly: a full first page
+// is evicted and the list is read with one --paginate call.
+func TestClosedListKeepsBatchedRead2952(t *testing.T) {
+	resetConditionalState()
+	server := &listServer{}
+	server.setRange(1, 481)
+	client := &GhClient{Runner: server}
+	for poll := 0; poll < 2; poll++ {
+		before := len(server.calls)
+		if calls, billed := server.poll(t, client, "closed"); calls != 2 || billed != 6 || server.pageCalls(before) != 0 {
+			t.Fatalf("poll %d: calls=%d billed=%d page calls=%d, want the batched read", poll, calls, billed, server.pageCalls(before))
+		}
+		if got := cachedConditionalEntries(); got != 0 {
+			t.Fatalf("poll %d: %d entries cached, want none", poll, got)
+		}
 	}
 }
 
