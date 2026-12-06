@@ -155,17 +155,15 @@ func TestListJobWorktreeRefsMatchesEncodingJSONOnGeneratedPayloads2913(t *testin
 	values := []string{`"/w/a"`, `"/w/b"`, `"/w/\u00e9"`, `"/w/é"`, `"?"`, `""`, `"   "`, `"/w\/c"`, `7`, `null`, `"mentions worktree_path"`, `{"worktree_path":"/nested"}`}
 	generate := func(i int) (string, string, bool) {
 		var fields []string
-		ascii := false
 		for n := rng.Intn(4); n >= 0; n-- {
 			key := keys[rng.Intn(len(keys))]
-			ascii = ascii || strings.EqualFold(key, `"worktree_path"`)
 			fields = append(fields, key+":"+values[rng.Intn(len(values))])
 		}
-		// Spellings only encoding/json reads as the key ride beside an ASCII
-		// spelling: a payload whose ONLY spelling is one of them is the
-		// documented prefilter gap, which this change neither opens nor closes.
-		if ascii && rng.Intn(3) == 0 {
-			hidden := []string{"wor\u212atree_path", `wor\u212atree_path`, `\u0077orktree_path`, `worktree\u005fpath`}[rng.Intn(4)]
+		// Spellings only an unescaping or case-folding decoder reads as the
+		// key, alone or beside an ASCII spelling. Alone they were the LIKE
+		// prefilter's documented gap until #2951 admitted them.
+		if rng.Intn(3) == 0 {
+			hidden := []string{"wor\u212atree_path", `wor\u212atree_path`, `wor\u212Atree_path`, `\u0077orktree_path`, `worktree\u005fpath`}[rng.Intn(5)]
 			fields = append(fields, `"`+hidden+`":"/w/hidden"`)
 		}
 		payload := "{" + strings.Join(fields, ",") + "}"
@@ -222,11 +220,11 @@ func TestListJobWorktreeRefsMatchesEncodingJSONOnGeneratedPayloads2913(t *testin
 		t.Fatal(err)
 	}
 	compare("full", want, refs)
-	// The rows read are exactly the old prefilter's candidates, so the cursor
-	// lands where the pre-index statement left it (#2942 review r4).
+	// The rows read are exactly the prefilter's candidates, so the cursor
+	// lands where the unindexed statement leaves it (#2942 review r4).
 	var baseLast int64
 	if err := store.db.QueryRowContext(context.Background(),
-		`SELECT max(rowid) FROM jobs WHERE payload LIKE '%worktree_path%'`).Scan(&baseLast); err != nil {
+		`SELECT max(rowid) FROM jobs WHERE `+worktreeRefCandidateSQL("payload")).Scan(&baseLast); err != nil {
 		t.Fatal(err)
 	}
 	if last != baseLast {

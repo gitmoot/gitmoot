@@ -2888,8 +2888,8 @@ func (s *Store) reclaimCandidatesByQuery(ctx context.Context, query string, args
 // marker. Blocked is excluded: it is resumable and therefore still owns its
 // worktree. The payload predicates exclude ordinary task worktrees.
 //
-// The `job_wt` MATERIALIZED CTE extracts each job's worktree_path (and the other
-// payload fields) EXACTLY ONCE. The prior form correlated the owner NOT EXISTS
+// The `job_wt` MATERIALIZED CTE resolves each job's worktree_path EXACTLY ONCE.
+// The prior form correlated the owner NOT EXISTS
 // with json_extract(owner.payload,...) = json_extract(j.payload,...), so SQLite
 // re-parsed every owner row's full JSON payload for every outer candidate row —
 // O(jobs^2) JSON reparses. On this host's live store (~3500 jobs, some payloads
@@ -2899,31 +2899,40 @@ func (s *Store) reclaimCandidatesByQuery(ctx context.Context, query string, args
 // ~700x faster (verified against a live snapshot). The MATERIALIZED hint is
 // required — without it SQLite inlines the CTE and re-parses per reference.
 //
-// The `WHERE json_valid(payload)` guard is load-bearing: the CTE extracts eagerly
-// over every row, and json_extract ERRORS on a non-JSON payload — and ” is the
-// column's schema default (payload TEXT NOT NULL DEFAULT ”), a tolerated store
-// state (the write path swallows marshal errors). Without the guard a single
-// bad-payload row would fail this query on every reclaim tick. Invalid-payload
-// rows have no worktree_path, so they can never be a candidate or an owner: the
-// guard is a no-op on the result set and matches the sibling json_valid guards
-// (store_jobs.go json*Reclaim queries).
+// #2951: job_wt reads each job's path from jobs.worktree_ref_hint (see
+// worktreeRefHintSQL) instead of parsing every payload: the full parse cost
+// 1.6-1.9 s per call on the live store's 594 MB of payloads, every reclaim
+// interval. The hint holds json_extract's own answer wherever it is not '?',
+// so those rows match the parse exactly; a '?' row is parsed here with
+// json_extract as before. A NULL hint is conclusive: worktreeRefCandidateSQL
+// found no way for the payload to spell worktree_path, so json_extract finds
+// no path there either (#2951 made the prefilter admit escaped and KELVIN SIGN
+// keys for this). Rows without a path can be neither a candidate nor an
+// owner, so leaving them out changes no result. An invalid '?' payload gets a
+// NULL path for the same reason; json_extract ERRORS on non-JSON text, so the
+// json_valid guard stays.
+// The candidate payload fields (repo, delegation_id, read_only_worktree,
+// fix_worktree) are parsed only for rows that survive every column filter in
+// pre (2 rows on the live store), and the repo window then ranks the same set
+// the old single filter produced.
 // Current-generation obligations supply the terminal clock and completion state.
 // Publication may refresh jobs.updated_at; old removal events belong to old
 // generations and cannot suppress a replacement generation's obligation.
 // Like DelegationReclaimCandidates, the window is per repository (#2517).
 func (s *Store) AgedDelegationReclaimCandidates(ctx context.Context, cutoff time.Time) ([]ReclaimCandidate, error) {
 	cutoffStr := cutoff.UTC().Format("2006-01-02 15:04:05")
-	rows, err := s.db.QueryContext(ctx, `
+	return s.reclaimCandidatesByQuery(ctx, agedDelegationReclaimCandidatesSQL,
+		cutoffStr, cutoffStr, delegationWorktreeReclaimCandidateLimit)
+}
+
+const agedDelegationReclaimCandidatesSQL = `
 		WITH job_wt AS MATERIALIZED (
 			SELECT id, state, lifecycle_generation,
-			       COALESCE(json_extract(payload, '$.repo'), '') AS repo,
 			       unixepoch(COALESCE(NULLIF(updated_at, ''), created_at)) AS ts,
-			       json_extract(payload, '$.worktree_path') AS worktree_path,
-			       COALESCE(json_extract(payload, '$.delegation_id'), '') AS delegation_id,
-			       COALESCE(json_extract(payload, '$.read_only_worktree'), 0) AS read_only_worktree,
-			       COALESCE(json_extract(payload, '$.fix_worktree'), 0) AS fix_worktree
-			FROM jobs
-			WHERE json_valid(payload)
+			       CASE WHEN worktree_ref_hint <> '` + worktreeRefHintUndecided + `' THEN worktree_ref_hint
+			            WHEN json_valid(payload) THEN json_extract(payload, '$.worktree_path') END AS worktree_path
+			FROM jobs INDEXED BY idx_jobs_worktree_ref_hint
+			WHERE worktree_ref_hint IS NOT NULL
 		), cleanup_wt AS MATERIALIZED (
 			SELECT j.*, obligation.resource_id,
 			       obligation.lifecycle_generation AS cleanup_generation,
@@ -2936,6 +2945,35 @@ func (s *Store) AgedDelegationReclaimCandidates(ctx context.Context, cutoff time
 			LEFT JOIN cleanup_obligations obligation
 			  ON obligation.owner_job_id = j.id
 			 AND obligation.expected_path = j.worktree_path
+		), pre AS MATERIALIZED (
+			SELECT j.* FROM cleanup_wt j
+			WHERE j.state IN ('succeeded', 'failed', 'cancelled')
+			  AND j.terminal_ts <= unixepoch(?1)
+			  AND COALESCE(j.worktree_path, '') <> ''
+			  AND NOT EXISTS (
+				SELECT 1 FROM cleanup_wt owner
+				WHERE owner.id <> j.id
+				  AND owner.worktree_path = j.worktree_path
+				  AND (owner.state NOT IN ('succeeded', 'failed', 'cancelled')
+				       OR owner.terminal_ts IS NULL
+				       OR owner.terminal_ts > unixepoch(?2))
+			  )
+			  AND (j.resource_id IS NOT NULL OR NOT EXISTS (
+				SELECT 1 FROM job_events e
+				WHERE e.job_id = j.id
+				  AND e.kind IN ('delegation_worktree_removed', 'delegation_worktree_reclaimed_ttl')
+			  ))
+			  AND (j.resource_id IS NULL OR j.cleanup_generation < j.lifecycle_generation OR (
+				j.cleanup_state IN ('pending', 'retryable')
+				AND unixepoch(j.next_attempt_at) <= unixepoch('now')
+			  ))
+		), cand AS (
+			SELECT pre.*, COALESCE(json_extract(jobs.payload, '$.repo'), '') AS repo
+			FROM pre JOIN jobs ON jobs.id = pre.id
+			WHERE json_valid(jobs.payload)
+			  AND (COALESCE(json_extract(jobs.payload, '$.delegation_id'), '') <> ''
+			       OR COALESCE(json_extract(jobs.payload, '$.read_only_worktree'), 0) = 1
+			       OR COALESCE(json_extract(jobs.payload, '$.fix_worktree'), 0) = 1)
 		)
 		SELECT id, repo FROM (
 		SELECT j.id, j.repo,
@@ -2946,45 +2984,10 @@ func (s *Store) AgedDelegationReclaimCandidates(ctx context.Context, cutoff time
 		            CASE WHEN j.cleanup_generation = j.lifecycle_generation
 		                 THEN COALESCE(unixepoch(j.next_attempt_at), j.terminal_ts)
 		                 ELSE j.terminal_ts END, j.id) AS repo_rank
-		FROM cleanup_wt j
-		WHERE j.state IN ('succeeded', 'failed', 'cancelled')
-		  AND j.terminal_ts <= unixepoch(?)
-		  AND COALESCE(j.worktree_path, '') <> ''
-		  AND (j.delegation_id <> '' OR j.read_only_worktree = 1 OR j.fix_worktree = 1)
-		  AND NOT EXISTS (
-			SELECT 1 FROM cleanup_wt owner
-			WHERE owner.id <> j.id
-			  AND owner.worktree_path = j.worktree_path
-			  AND (owner.state NOT IN ('succeeded', 'failed', 'cancelled')
-			       OR owner.terminal_ts IS NULL
-			       OR owner.terminal_ts > unixepoch(?))
-		  )
-		  AND (j.resource_id IS NOT NULL OR NOT EXISTS (
-			SELECT 1 FROM job_events e
-			WHERE e.job_id = j.id
-			  AND e.kind IN ('delegation_worktree_removed', 'delegation_worktree_reclaimed_ttl')
-		  ))
-		  AND (j.resource_id IS NULL OR j.cleanup_generation < j.lifecycle_generation OR (
-			j.cleanup_state IN ('pending', 'retryable')
-			AND unixepoch(j.next_attempt_at) <= unixepoch('now')
-		  ))
+		FROM cand j
 		)
-		WHERE repo_rank <= ?
-		ORDER BY due, id`, cutoffStr, cutoffStr, delegationWorktreeReclaimCandidateLimit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var candidates []ReclaimCandidate
-	for rows.Next() {
-		var candidate ReclaimCandidate
-		if err := rows.Scan(&candidate.JobID, &candidate.Repo); err != nil {
-			return nil, err
-		}
-		candidates = append(candidates, candidate)
-	}
-	return candidates, rows.Err()
-}
+		WHERE repo_rank <= ?3
+		ORDER BY due, id`
 
 // JobIDsWithPendingAdvanceRetry returns the IDs of jobs whose LATEST post-delivery
 // advancement event (by id) is still an unreconciled attempt marker
@@ -3506,12 +3509,12 @@ func annotateJobInsertConflict(jobID string, err error) error {
 // rows, which is 69 MORE than the json_extract predicate returned - those 69
 // are exactly the rows the previous version would have dropped.
 //
-// THE ONE GAP, stated rather than hidden: a payload whose KEY is written with
-// JSON escapes, "\u0077orktree_path", would be matched by encoding/json and
-// missed by this prefilter. No writer can produce it - every payload in this
-// table is marshalled by encoding/json, which never escapes a plain ASCII key
-// - and the live store contains zero such rows. If a foreign writer ever
-// appears, this prefilter is where it breaks.
+// #2951 closed the one gap the LIKE alone left: a payload whose KEY is
+// written with JSON escapes ("\u0077orktree_path") or a KELVIN SIGN is read
+// as the key by encoding/json, but the LIKE missed it. Both reads now use
+// worktreeRefCandidateSQL, which admits those rows too. No writer produces
+// them (encoding/json never escapes a plain ASCII key), so the live
+// candidate set does not change.
 //
 // #2913: the prefilter still read the payload of every row that mentions the
 // key (15,189 of 39,050 rows and most of the table's 623 MB on the live store)
@@ -3519,7 +3522,7 @@ func annotateJobInsertConflict(jobID string, err error) error {
 // and worktreeRefHintSQL) moves that read to write time without moving the
 // decision out of encoding/json: it holds json_extract's answer only where
 // that answer provably equals encoding/json's, and '?' for every other row
-// the LIKE prefilter matches. Triggers write it when a payload is inserted or
+// the prefilter admits. Triggers write it when a payload is inserted or
 // changed, so a state transition never evaluates it (#2942 review r4). A '?'
 // row's payload comes back in the SAME statement and is decoded below, so the
 // candidate set and every payload decoded come from one snapshot. SQLite
@@ -3532,8 +3535,8 @@ func annotateJobInsertConflict(jobID string, err error) error {
 // always lands above every rowid an earlier read returned. The two reads need
 // different plans. A full read names the hint index: on a dense, analyzed
 // table the planner otherwise scans every row (#2942 review r4: 6.36 s
-// against 1.12 ms). An incremental read is the pre-index statement unchanged:
-// it seeks past the cursor by rowid and decodes every LIKE candidate in Go,
+// against 1.12 ms). An incremental read skips the index and its hint column:
+// it seeks past the cursor by rowid and decodes every prefilter candidate in Go,
 // because the hint is the row's last column and reading it from the table
 // walks each fresh payload's overflow pages. Its hint column is the literal
 // '?', so the loop below decodes every row it returns.
@@ -3541,13 +3544,12 @@ func annotateJobInsertConflict(jobID string, err error) error {
 // Both reads return the explicit-empty rows (an empty-string hint, or a '?'
 // row decoding to an empty path) so the cursor advances past them, as it
 // always did; the loop drops them after counting their rowid.
-const (
-	listJobWorktreeRefsFullSQL = `SELECT rowid, id, state, updated_at, created_at, worktree_ref_hint,
+const listJobWorktreeRefsFullSQL = `SELECT rowid, id, state, updated_at, created_at, worktree_ref_hint,
 	CASE WHEN worktree_ref_hint = '?' THEN payload END FROM jobs INDEXED BY idx_jobs_worktree_ref_hint
 	WHERE rowid > ? AND worktree_ref_hint IS NOT NULL`
-	listJobWorktreeRefsAfterSQL = `SELECT rowid, id, state, updated_at, created_at, '?', payload FROM jobs
-	WHERE rowid > ? AND payload LIKE '%worktree_path%'`
-)
+
+var listJobWorktreeRefsAfterSQL = `SELECT rowid, id, state, updated_at, created_at, '?', payload FROM jobs
+	WHERE rowid > ? AND ` + worktreeRefCandidateSQL("payload")
 
 // worktreeRefHintUndecided marks a row whose worktree path only encoding/json
 // may decide.
