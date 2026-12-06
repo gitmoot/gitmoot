@@ -71,9 +71,10 @@ func TestPriorVerdictMemoMatchesFullRender2963(t *testing.T) {
 				repo, i, rng.Intn(1000), []string{"approved", "changes_requested"}[rng.Intn(2)], rng.Intn(4), summaries[rng.Intn(len(summaries))]+fmt.Sprint(rng.Intn(1000)), findings[rng.Intn(len(findings))])
 		}
 	}
-	memo := &priorVerdictMemo{lists: map[string]map[string]priorVerdictMemoEntry{}}
+	memo := &priorVerdictMemo{lists: map[string]*priorVerdictMemoList{}}
 	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
-	if got, err := memo.render(ctx, store, paths.Database, repo, now); err != nil || !bytes.Equal(got, freshPriorVerdicts(t, store, repo, now)) {
+	clock := func() time.Time { return now }
+	if got, _, err := memo.render(ctx, store, paths.Database, repo, clock); err != nil || !bytes.Equal(got, freshPriorVerdicts(t, store, repo, now)) {
 		t.Fatalf("empty store: memo artifact %q, err %v; want the full render's", got, err)
 	}
 	var ids []string
@@ -97,8 +98,7 @@ func TestPriorVerdictMemoMatchesFullRender2963(t *testing.T) {
 			Payload: `{"repo":"other/repo","result":{"decision":"approved"}}`}); err != nil {
 			t.Fatal(err)
 		}
-		// Rewrites change the result, so each is visible to the key even
-		// within the second the job was written in.
+		// Rewrites change the result, so a full render shows each.
 		for n := rng.Intn(4); n > 0 && len(ids) > 0; n-- {
 			id := ids[rng.Intn(len(ids))]
 			job, err := store.GetJob(ctx, id)
@@ -114,8 +114,7 @@ func TestPriorVerdictMemoMatchesFullRender2963(t *testing.T) {
 			}
 			changed++
 		}
-		before := memo.decoded
-		got, err := memo.render(ctx, store, paths.Database, repo, now)
+		got, decoded, err := memo.render(ctx, store, paths.Database, repo, clock)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -124,13 +123,46 @@ func TestPriorVerdictMemoMatchesFullRender2963(t *testing.T) {
 		}
 		// A rewrite may hit a job created this round, so decodes are at
 		// most the changes, and never the whole history.
-		if decoded := memo.decoded - before; decoded > changed {
+		if decoded > changed {
 			t.Fatalf("round %d decoded %d payloads for %d new or changed jobs", round, decoded, changed)
 		}
 	}
-	before := memo.decoded
-	if _, err := memo.render(ctx, store, paths.Database, repo, now); err != nil || memo.decoded != before {
-		t.Fatalf("an unchanged store decoded %d payloads (err %v); want 0", memo.decoded-before, err)
+	// A rewrite that moves only the attribution - same result, same length,
+	// most likely the same second - is still a new version of the payload.
+	attributed := func(pr int) string {
+		return fmt.Sprintf(`{"repo":%q,"pull_request":%d,"head_sha":"%040d","result":{"decision":"approved","summary":"same"}}`, repo, pr, pr)
+	}
+	if err := store.CreateJob(ctx, db.Job{ID: "review-attributed", Agent: "reviewer", Type: "review", State: "succeeded", Payload: attributed(100)}); err != nil {
+		t.Fatal(err)
+	}
+	for _, pr := range []int{101, 102} {
+		if _, _, err := memo.render(ctx, store, paths.Database, repo, clock); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.UpdateJobPayload(ctx, "review-attributed", attributed(pr)); err != nil {
+			t.Fatal(err)
+		}
+		got, _, err := memo.render(ctx, store, paths.Database, repo, clock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := freshPriorVerdicts(t, store, repo, now); !bytes.Equal(got, want) {
+			t.Fatalf("attribution rewrite to PR %d: memo artifact differs from a full render\ngot:\n%s\nwant:\n%s", pr, got, want)
+		}
+	}
+	if _, decoded, err := memo.render(ctx, store, paths.Database, repo, clock); err != nil || decoded != 0 {
+		t.Fatalf("an unchanged store decoded %d payloads (err %v); want 0", decoded, err)
+	}
+	// as_of is read after the jobs: a verdict recorded while the clock is
+	// read is later than the list and must not be in it.
+	late := func() time.Time {
+		if err := store.CreateJob(ctx, db.Job{ID: "review-late", Agent: "reviewer", Type: "review", State: "succeeded", Payload: attributed(200)}); err != nil {
+			t.Fatal(err)
+		}
+		return now
+	}
+	if got, _, err := memo.render(ctx, store, paths.Database, repo, late); err != nil || bytes.Contains(got, []byte("review-late")) {
+		t.Fatalf("a verdict recorded after the jobs were read is in the list (err %v)", err)
 	}
 	if !strings.Contains(string(freshPriorVerdicts(t, store, repo, now)), "review-") {
 		t.Fatal("no seeded verdict reached the artifact; the comparison proves nothing")
