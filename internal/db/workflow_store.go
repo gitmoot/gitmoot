@@ -1194,25 +1194,34 @@ ORDER BY d.created_at ASC, d.id ASC`, targetRole, targetRole, targetRole)
 // at all - they arrive as ordinary note bodies - so a write-time stamp would
 // have to infer the same thing from the same text in a place where nothing
 // checks it, and a missed path would be silent and permanent. See #2139.
+//
+// Every arm repeats idx_workflow_notes_directive_markers' partial predicate,
+// '[org:directive-', as a literal term. The longer prefix implies it, but the
+// planner only matches the literal, and without it each arm scanned every
+// note: 110,388 notes and 91 MB of bodies on the live store, twice per CTE,
+// every minute (#2971).
 const directiveTerminalMarkersCTE = `markers AS MATERIALIZED (
 	SELECT m.workflow_id AS wid,
 		substr(m.body, length('[org:directive-cancel id=') + 1,
 			instr(substr(m.body, length('[org:directive-cancel id=') + 1), ' ') - 1) AS target
 	FROM workflow_notes m
-	WHERE substr(m.body, 1, length('[org:directive-cancel id=')) = '[org:directive-cancel id='
+	WHERE substr(m.body, 1, length('[org:directive-')) = '[org:directive-'
+		AND substr(m.body, 1, length('[org:directive-cancel id=')) = '[org:directive-cancel id='
 		AND instr(substr(m.body, length('[org:directive-cancel id=') + 1), ' ') > 1
 	UNION ALL
 	SELECT m.workflow_id,
 		substr(m.body, length('[org:directive-done id=') + 1,
 			instr(substr(m.body, length('[org:directive-done id=') + 1), ' ') - 1)
 	FROM workflow_notes m
-	WHERE substr(m.body, 1, length('[org:directive-done id=')) = '[org:directive-done id='
+	WHERE substr(m.body, 1, length('[org:directive-')) = '[org:directive-'
+		AND substr(m.body, 1, length('[org:directive-done id=')) = '[org:directive-done id='
 		AND instr(substr(m.body, length('[org:directive-done id=') + 1), ' ') > 1
 )`
 
 // directiveAckMarkersCTE is the same rewrite for the ack timestamp the sweep
 // reads alongside the open set. It was a correlated MIN() per candidate row,
 // which is why the LIST half measured 21.16s against the COUNT half's 16.96s.
+// Its arms carry the markers index's partial predicate for the same reason.
 const directiveAckMarkersCTE = `acks AS MATERIALIZED (
 	SELECT wid, target, MIN(created_at) AS acked_at FROM (
 		SELECT a.workflow_id AS wid,
@@ -1220,7 +1229,8 @@ const directiveAckMarkersCTE = `acks AS MATERIALIZED (
 				instr(substr(a.body, length('[org:directive-ack id=') + 1), ' ') - 1) AS target,
 			a.created_at
 		FROM workflow_notes a
-		WHERE substr(a.body, 1, length('[org:directive-ack id=')) = '[org:directive-ack id='
+		WHERE substr(a.body, 1, length('[org:directive-')) = '[org:directive-'
+			AND substr(a.body, 1, length('[org:directive-ack id=')) = '[org:directive-ack id='
 			AND instr(substr(a.body, length('[org:directive-ack id=') + 1), ' ') > 1
 		UNION ALL
 		SELECT a.workflow_id,
@@ -1228,7 +1238,8 @@ const directiveAckMarkersCTE = `acks AS MATERIALIZED (
 				instr(substr(a.body, length('[org:directive-delivered id=') + 1), ' ') - 1),
 			a.created_at
 		FROM workflow_notes a
-		WHERE substr(a.body, 1, length('[org:directive-delivered id=')) = '[org:directive-delivered id='
+		WHERE substr(a.body, 1, length('[org:directive-')) = '[org:directive-'
+			AND substr(a.body, 1, length('[org:directive-delivered id=')) = '[org:directive-delivered id='
 			AND instr(substr(a.body, length('[org:directive-delivered id=') + 1), ' ') > 1
 	) GROUP BY wid, target
 )`
@@ -1236,14 +1247,20 @@ const directiveAckMarkersCTE = `acks AS MATERIALIZED (
 // countOpenOrgDirectiveObligationsSQL and listOpenOrgDirectiveObligationsSQL are
 // named so a test can EXPLAIN the SHIPPED text. Asserting on a copy of a query
 // proves nothing about the query that runs (#2138).
+//
+// The terminal anti-join is a row-value NOT IN, which SQLite answers from one
+// ephemeral index on (wid, target) built once. The LEFT JOIN it replaces got
+// an automatic index on wid alone, and nearly every directive shares one
+// workflow, so each directive walked every marker: quadratic again, 0.9s per
+// statement through modernc on the live store (#2971). Every column involved
+// is NOT NULL and target is never NULL, so NOT IN cannot turn UNKNOWN.
 const countOpenOrgDirectiveObligationsSQL = `
 WITH ` + directiveTerminalMarkersCTE + `
 SELECT COUNT(*)
 FROM workflow_notes d
-LEFT JOIN markers k ON k.wid = d.workflow_id AND k.target = CAST(d.id AS TEXT)
 WHERE substr(d.body, 1, length('[org:directive ')) = '[org:directive '
 	AND TRIM(d.directive_parked_at) = ''
-	AND k.target IS NULL`
+	AND (d.workflow_id, CAST(d.id AS TEXT)) NOT IN (SELECT wid, target FROM markers)`
 
 const listOpenOrgDirectiveObligationsSQL = `
 WITH ` + directiveTerminalMarkersCTE + `,
@@ -1253,11 +1270,10 @@ SELECT d.id, d.workflow_id, d.author, d.body, d.repo, d.created_at,
 	d.directive_done_nudge_count, d.directive_exhausted_at,
 	COALESCE(a.acked_at, '')
 FROM workflow_notes d
-LEFT JOIN markers k ON k.wid = d.workflow_id AND k.target = CAST(d.id AS TEXT)
 LEFT JOIN acks a ON a.wid = d.workflow_id AND a.target = CAST(d.id AS TEXT)
 WHERE substr(d.body, 1, length('[org:directive ')) = '[org:directive '
 	AND TRIM(d.directive_parked_at) = ''
-	AND k.target IS NULL
+	AND (d.workflow_id, CAST(d.id AS TEXT)) NOT IN (SELECT wid, target FROM markers)
 ORDER BY d.created_at ASC, d.id ASC
 LIMIT ?`
 
