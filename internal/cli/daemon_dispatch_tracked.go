@@ -134,6 +134,7 @@ type inflightJobTracker struct {
 	wakeOutboxHealthLast       replyWakeOutboxHealth
 	wakeOutboxHealthLogged     bool
 	jobEvents                  jobEventCandidateCache
+	advanceBackoff             advanceRetryBackoff
 	liveness                   *daemonLivenessSweep
 	orphanedClaims             orphanedClaimSweep
 	// remoteCap (#2470) is the remote lane's ceiling: [remote_exec]
@@ -1172,6 +1173,16 @@ func (t *inflightJobTracker) jobEventCandidateCache() *jobEventCandidateCache {
 		return nil
 	}
 	return &t.jobEvents
+}
+
+// advanceRetryBackoff returns the supervisor's retry schedule for failing
+// post-delivery advancements (#2974). A nil tracker returns nil, which retries
+// every candidate every tick, as untracked paths always have.
+func (t *inflightJobTracker) advanceRetryBackoff() *advanceRetryBackoff {
+	if t == nil {
+		return nil
+	}
+	return &t.advanceBackoff
 }
 
 // orphanedClaimSweep returns the supervisor's #2618 orphaned-claim sweep. A nil
