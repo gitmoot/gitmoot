@@ -1996,9 +1996,12 @@ func (c *GhClient) pageWalkFits(ctx context.Context, pages int) bool {
 	}
 	// The walk may end in the batched fallback, so the deadline must cover
 	// both: pages-1 page calls, then one more admission whose --paginate
-	// reads at least pages+1 pages.
+	// reads the list at whatever length it has grown to. The fallback is
+	// budgeted for the longest list a walk serves (maxConditionalListPages
+	// plus the terminal page); a list longer than that needs at least as long
+	// in the batched read without a walk.
 	walk := spacing + pageWalkCallAllowance*time.Duration(pages-1)
-	fallback := state.MinInterval + pageWalkCallAllowance*time.Duration(pages+1)
+	fallback := state.MinInterval + pageWalkCallAllowance*time.Duration(maxConditionalListPages+1)
 	return time.Until(deadline) >= walk+fallback
 }
 

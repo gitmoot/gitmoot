@@ -370,6 +370,9 @@ func TestOpenListPageWalkRespectsCallerDeadline2952(t *testing.T) {
 		walk      bool
 	}{
 		{remaining: time.Minute, walk: true},
+		// 30s covers a 5-page walk (10s) and a batch of the list's current
+		// length (14s), but not a batch of a list that grew to the page cap.
+		{remaining: 30 * time.Second, walk: false},
 		{remaining: 20 * time.Second, walk: false},
 		{remaining: 3 * time.Second, walk: false},
 	} {
