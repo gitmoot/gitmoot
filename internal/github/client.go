@@ -652,7 +652,7 @@ func (c *GhClient) ListPullRequests(ctx context.Context, repo Repository, state 
 	if !conditionalEnabled() {
 		return apiPaginatedJSON[PullRequest](ctx, c, getFieldArgs(endpoint(repo, "pulls"), fields)...)
 	}
-	return conditionalListJSON[PullRequest](ctx, c, repo, conditionalListPageBudget(state), endpoint(repo, "pulls"), fields...)
+	return conditionalListJSON[PullRequest](ctx, c, repo, state == "open", endpoint(repo, "pulls"), fields...)
 }
 
 // recentClosedPullRequestsPerPage caps the bounded closed-PR scan (#467) at one
@@ -718,7 +718,7 @@ func (c *GhClient) listIssues(ctx context.Context, repo Repository, state string
 	var issues []Issue
 	var err error
 	if conditionalEnabled() {
-		issues, err = conditionalListJSON[Issue](ctx, c, repo, conditionalListPageBudget(state), endpoint(repo, "issues"), fields...)
+		issues, err = conditionalListJSON[Issue](ctx, c, repo, state == "open", endpoint(repo, "issues"), fields...)
 	} else {
 		issues, err = apiPaginatedJSON[Issue](ctx, c, getFieldArgs(endpoint(repo, "issues"), fields)...)
 	}
@@ -1947,23 +1947,14 @@ func conditionalPageJSON[T any](ctx context.Context, c *GhClient, repo Repositor
 // conditionalListPageSize is the page size of every conditional list read.
 const conditionalListPageSize = 100
 
-// maxConditionalOpenListPages bounds the page-wise walk of an open-state list.
-// Every page is a separate gh call, so each one takes its own limiter admission
-// (min_interval, secondary-limit backoff). Past this many pages the list is
-// re-read in one batched --paginate call instead, as before #2952.
-const maxConditionalOpenListPages = 10
+// maxConditionalListPages is the longest list read page by page. Every page is
+// a separate gh call with its own limiter admission, so longer lists keep the
+// batched --paginate read they had before #2952.
+const maxConditionalListPages = 10
 
-// conditionalListPageBudget returns how many pages a conditional list read may
-// walk one by one. Open lists are polled every tick and stay small, so they are
-// read page-wise. Closed and all-state lists grow without bound and are read
-// rarely, so they keep the single conditional first page with a batched
-// --paginate fallback.
-func conditionalListPageBudget(state string) int {
-	if state == "open" {
-		return maxConditionalOpenListPages
-	}
-	return 1
-}
+// maxPageWalkPacing bounds the limiter spacing a page-wise read may add over the
+// batched read. With a larger min_interval the list is read batched.
+const maxPageWalkPacing = 5 * time.Second
 
 func getFieldArgs(path string, fields []string) []string {
 	args := make([]string, 0, 3+2*len(fields))
@@ -1974,37 +1965,98 @@ func getFieldArgs(path string, fields []string) []string {
 	return args
 }
 
-// conditionalListJSON reads a list endpoint with up to maxPages ETag requests,
-// one per page (`-f page=N`), stopping at the first short page. An unchanged
-// list therefore costs only 304s, which GitHub does not count against the REST
-// quota (#2952). Page 1 keeps the single-page request key, so lists shorter than
-// one page reuse the validators they already had. A list longer than maxPages
-// pages is re-read with one batched --paginate call, and the pages read so far
-// are dropped from the cache so a list that size never keeps cache entries.
-func conditionalListJSON[T any](ctx context.Context, c *GhClient, repo Repository, maxPages int, path string, fields ...string) ([]T, error) {
+func listPageArgs(pageOne []string, page int) []string {
+	if page == 1 {
+		return pageOne
+	}
+	return append(pageOne[:len(pageOne):len(pageOne)], "-f", "page="+strconv.Itoa(page))
+}
+
+// pageWalkFits reports whether reading pages one gh call at a time adds at most
+// maxPageWalkPacing of limiter spacing. During a secondary-limit backoff every
+// list is read batched.
+func (c *GhClient) pageWalkFits(pages int) bool {
+	limiter := c.Limiter
+	if limiter == nil {
+		limiter = DefaultLimiter()
+	}
+	state := limiter.Snapshot()
+	return !state.InBackoff && state.MinInterval*time.Duration(pages-1) <= maxPageWalkPacing
+}
+
+// conditionalListJSON reads a list endpoint whose first page is an ETag request.
+// A short first page is the whole list, as before #2952.
+//
+// A full first page used to be followed by a batched --paginate read on every
+// call, which GitHub bills page by page even when nothing changed. With pageWise
+// set, the read instead remembers how many pages the list took last time and,
+// when that fits maxConditionalListPages and the limiter pacing, reads the other
+// pages as ETag requests too (`-f page=N`), so an unchanged list costs only
+// 304s, which GitHub does not count against the REST quota (#2952). The walk may
+// follow the list one page further than last time; a list that grew more than
+// that, a first read, or an oversized list is read batched, which costs what it
+// did before. Pages past the current end are dropped from the cache.
+//
+// Without pageWise (closed and all-state lists: large and read rarely) the old
+// behaviour holds exactly: a full first page is evicted and the list is read
+// batched.
+func conditionalListJSON[T any](ctx context.Context, c *GhClient, repo Repository, pageWise bool, path string, fields ...string) ([]T, error) {
 	args := getFieldArgs(path, fields)
 	pageOne := append(args[:len(args):len(args)], "-f", "per_page="+strconv.Itoa(conditionalListPageSize))
-	var values []T
-	keys := make([]string, 0, maxPages)
-	for page := 1; page <= maxPages; page++ {
-		pageArgs := pageOne
-		if page > 1 {
-			pageArgs = append(pageOne[:len(pageOne):len(pageOne)], "-f", "page="+strconv.Itoa(page))
+	first, firstKey, err := conditionalPageJSON[T](ctx, c, repo, pageOne...)
+	if err != nil {
+		return nil, err
+	}
+	if !pageWise {
+		if len(first) < conditionalListPageSize {
+			return first, nil
 		}
-		items, key, err := conditionalPageJSON[T](ctx, c, repo, pageArgs...)
+		evictConditionalEntry(firstKey)
+		return apiPaginatedJSON[T](ctx, c, args...)
+	}
+	known, _ := loadListPages(firstKey)
+	// settle records the list's page count and drops cached pages after the
+	// last page still cached.
+	settle := func(cachedThrough, pages, stale int) {
+		for page := cachedThrough + 1; page <= stale; page++ {
+			evictConditionalEntry(conditionalRequestKey(repo, append([]string{"api"}, listPageArgs(pageOne, page)...)))
+		}
+		storeListPages(firstKey, pages)
+	}
+	if len(first) < conditionalListPageSize {
+		if known != 1 {
+			settle(1, 1, known)
+		}
+		return first, nil
+	}
+	// batch reads the whole list in one --paginate call. Pages up to
+	// cachedThrough were just validated and stay cached; later ones up to
+	// stale are dropped.
+	batch := func(cachedThrough, stale int) ([]T, error) {
+		values, err := apiPaginatedJSON[T](ctx, c, args...)
+		if err != nil {
+			return nil, err
+		}
+		settle(cachedThrough, len(values)/conditionalListPageSize+1, stale)
+		return values, nil
+	}
+	limit := min(known+1, maxConditionalListPages)
+	if known < 2 || known > maxConditionalListPages || !c.pageWalkFits(limit) {
+		return batch(1, known)
+	}
+	values := first
+	for page := 2; page <= limit; page++ {
+		items, _, err := conditionalPageJSON[T](ctx, c, repo, listPageArgs(pageOne, page)...)
 		if err != nil {
 			return nil, err
 		}
 		values = append(values, items...)
 		if len(items) < conditionalListPageSize {
+			settle(page, page, max(known, limit))
 			return values, nil
 		}
-		keys = append(keys, key)
 	}
-	for _, key := range keys {
-		evictConditionalEntry(key)
-	}
-	return apiPaginatedJSON[T](ctx, c, args...)
+	return batch(limit, limit)
 }
 
 func decodePaginatedJSON[T any](output string) ([]T, error) {

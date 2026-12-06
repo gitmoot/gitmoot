@@ -19,9 +19,13 @@ var conditionalRequests = struct {
 	sync.RWMutex
 	enabled bool
 	entries map[string]conditionalCacheEntry
+	// listPages remembers, per page-one key of a page-wise list read, how many
+	// pages the last complete read of that list took (#2952).
+	listPages map[string]int
 }{
-	enabled: true,
-	entries: map[string]conditionalCacheEntry{},
+	enabled:   true,
+	entries:   map[string]conditionalCacheEntry{},
+	listPages: map[string]int{},
 }
 
 // ConditionalRequestStats describes the polling reads made by one GhClient.
@@ -39,6 +43,7 @@ func ConfigureConditional(enabled bool) {
 	conditionalRequests.enabled = enabled
 	if !enabled {
 		conditionalRequests.entries = map[string]conditionalCacheEntry{}
+		conditionalRequests.listPages = map[string]int{}
 	}
 	conditionalRequests.Unlock()
 }
@@ -47,6 +52,19 @@ func conditionalEnabled() bool {
 	conditionalRequests.RLock()
 	defer conditionalRequests.RUnlock()
 	return conditionalRequests.enabled
+}
+
+func loadListPages(key string) (int, bool) {
+	conditionalRequests.RLock()
+	defer conditionalRequests.RUnlock()
+	pages, ok := conditionalRequests.listPages[key]
+	return pages, ok
+}
+
+func storeListPages(key string, pages int) {
+	conditionalRequests.Lock()
+	conditionalRequests.listPages[key] = pages
+	conditionalRequests.Unlock()
 }
 
 func conditionalRequestKey(repo Repository, args []string) string {
