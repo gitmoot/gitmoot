@@ -117,19 +117,6 @@ var (
 	_ [len(wakeOutboxStateDefinitions) - wakeOutboxStateCount]struct{}
 )
 
-// wakeOutboxOpenStateTerm excludes the terminal states, and it is the WHERE of
-// the partial idx_wake_outbox_open (#2913). It must name only states the
-// definitions above call terminal: the obligation read ANDs it onto its
-// predicate, so a non-terminal state listed here would drop obligations.
-//
-// The text is load-bearing in two ways. SQLite uses a partial index only for a
-// statement whose WHERE carries the index's own term, so the obligation read
-// can walk the ~1K open rows of a 69K-row outbox while every other statement
-// keeps the plan it had (a full index on state pulled five of them off better
-// plans). And the migration copies this constant, so changing it later leaves
-// existing stores with an index the read no longer matches: slow, not wrong.
-const wakeOutboxOpenStateTerm = `state NOT IN ('delivered', 'superseded')`
-
 // WakeOutboxEntry is one durable delivery item. A pending row is positive,
 // queryable evidence that no delivery attempt has happened yet.
 type WakeOutboxEntry struct {
@@ -412,9 +399,7 @@ func (s *Store) LatestWakeOutboxID(ctx context.Context) (int64, error) {
 // afterID < id <= throughID. The bounds are a rowid range, so the drain
 // loop's fresh check reads only the rows queued since it last looked.
 func (s *Store) ListPendingWakeOutboxRoles(ctx context.Context, afterID, throughID int64) (map[int64]string, error) {
-	rows, err := s.db.QueryContext(ctx, `
-SELECT id, target_role FROM wake_outbox
-WHERE id > ? AND id <= ? AND state = ?`, afterID, throughID, WakeOutboxStatePending)
+	rows, err := s.db.QueryContext(ctx, listPendingWakeOutboxRolesSQL, afterID, throughID, WakeOutboxStatePending)
 	if err != nil {
 		return nil, err
 	}
@@ -430,6 +415,12 @@ WHERE id > ? AND id <= ? AND state = ?`, afterID, throughID, WakeOutboxStatePend
 	}
 	return out, rows.Err()
 }
+
+// listPendingWakeOutboxRolesSQL reads one fresh-drain window. The window is a
+// rowid range, so its cost is the window, not the pending backlog (#2944).
+const listPendingWakeOutboxRolesSQL = `
+SELECT id, target_role FROM wake_outbox
+WHERE id > ? AND id <= ? AND state = ?`
 
 // ListWakeOutboxObligations projects undelivered work. Failed and uncertain
 // attempts remain visible, but are never returned as automatically retryable.
@@ -603,7 +594,7 @@ func wakeOutboxObligationQuery(attemptedBefore time.Time, targetRole string) (st
 	predicate, args := wakeOutboxObligationPredicate(attemptedBefore)
 	// The open-state term is redundant (the predicate selects no terminal
 	// state) and is there for the planner: it makes idx_wake_outbox_open usable.
-	predicate = "(" + predicate + ") AND " + wakeOutboxOpenStateTerm
+	predicate = "(" + predicate + ") AND " + idxWakeOutboxOpenTerm2913
 	if targetRole != "" {
 		predicate += " AND target_role = ?"
 		args = append(args, targetRole)

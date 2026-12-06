@@ -508,9 +508,11 @@ func (s *Store) ListJobs(ctx context.Context) ([]Job, error) {
 type JobListFilter struct {
 	State string // exact jobs.state
 	Type  string // exact jobs.type
-	// IDs, when non-nil, keeps only those ids. An empty non-nil slice matches
-	// no job, so a caller's empty evidence set never widens into "all".
-	IDs []string
+	// EventKind, when non-empty, keeps only jobs with at least one job_event
+	// of that kind. It is a subquery in the same statement, so the listing
+	// and its evidence come from one snapshot and a failed read fails the
+	// listing rather than widening it (#2946).
+	EventKind string
 	// Newest, when positive, keeps only the n newest matches by created_at,
 	// then id, the order run list's --limit has always used.
 	Newest int
@@ -531,15 +533,9 @@ func (s *Store) ListJobsFiltered(ctx context.Context, filter JobListFilter) ([]J
 		where = append(where, "type = ?")
 		args = append(args, filter.Type)
 	}
-	if filter.IDs != nil {
-		// One JSON array parameter rather than one placeholder per id: the id
-		// set has no upper bound and SQLite limits bound parameters.
-		ids, err := json.Marshal(filter.IDs)
-		if err != nil {
-			return nil, err
-		}
-		where = append(where, "id IN (SELECT value FROM json_each(?))")
-		args = append(args, string(ids))
+	if filter.EventKind != "" {
+		where = append(where, "id IN (SELECT job_id FROM job_events WHERE kind = ?)")
+		args = append(args, filter.EventKind)
 	}
 	query := `SELECT ` + jobColumns + ` FROM jobs`
 	if len(where) > 0 {
@@ -2992,7 +2988,7 @@ const agedDelegationReclaimCandidatesSQL = `
 		WITH job_wt AS MATERIALIZED (
 			SELECT id, state, lifecycle_generation,
 			       unixepoch(COALESCE(NULLIF(updated_at, ''), created_at)) AS ts,
-			       CASE WHEN worktree_ref_hint <> '` + worktreeRefHintUndecided + `' THEN worktree_ref_hint
+			       CASE WHEN worktree_ref_hint <> '?' THEN worktree_ref_hint
 			            WHEN json_valid(payload) THEN json_extract(payload, '$.worktree_path') END AS worktree_path
 			FROM jobs INDEXED BY idx_jobs_worktree_ref_hint
 			WHERE worktree_ref_hint IS NOT NULL
@@ -3614,10 +3610,6 @@ const listJobWorktreeRefsFullSQL = `SELECT rowid, id, state, updated_at, created
 var listJobWorktreeRefsAfterSQL = `SELECT rowid, id, state, updated_at, created_at, '?', payload FROM jobs
 	WHERE rowid > ? AND ` + worktreeRefCandidateSQL("payload")
 
-// worktreeRefHintUndecided marks a row whose worktree path only encoding/json
-// may decide.
-const worktreeRefHintUndecided = "?"
-
 // JobWorktreeRef is the minimum the reclaim guard needs about another job:
 // identity, finality, and age, plus the path itself.
 type JobWorktreeRef struct {
@@ -3673,7 +3665,9 @@ func (s *Store) ListJobWorktreeRefsAfter(ctx context.Context, afterRowID int64) 
 			return nil, afterRowID, err
 		}
 		last = max(last, rowID)
-		if ref.WorktreePath == worktreeRefHintUndecided {
+		if payload.Valid {
+			// Both reads project a payload exactly where the path is left to
+			// encoding/json (#2950), so the SQL alone decides the fallback.
 			// A payload that does not parse is SKIPPED, matching what the
 			// caller did with a ParseJobPayload error. Silence is correct
 			// here: an unparseable payload records no worktree path to protect.
