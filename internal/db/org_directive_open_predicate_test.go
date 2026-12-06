@@ -62,7 +62,88 @@ func TestOpenOrgDirectivePredicateIsNotCorrelated(t *testing.T) {
 			if !strings.Contains(strings.ToUpper(test.plan), "MATERIALIZE") {
 				t.Fatalf("%s plan does not materialize the marker set, so the absence of CORRELATED proves nothing:\n%s", test.name, test.plan)
 			}
+			// #2971: each marker arm reads the markers partial index, never
+			// every note.
+			for _, line := range strings.Split(test.plan, "\n") {
+				fields := strings.Fields(line)
+				if len(fields) >= 2 && fields[0] == "SCAN" && (fields[1] == "m" || fields[1] == "a") && !strings.Contains(line, "idx_workflow_notes_directive_markers") {
+					t.Fatalf("%s plan scans every note for markers (%q):\n%s", test.name, line, test.plan)
+				}
+			}
+			if arms := strings.Count(test.plan, "idx_workflow_notes_directive_markers"); arms < 2 {
+				t.Fatalf("%s plan reads the markers index in %d arms; want every arm:\n%s", test.name, arms, test.plan)
+			}
+			// #2971: the terminal set is probed as one (wid, target) list, not
+			// joined through an index on wid alone that walks every marker of
+			// the shared workflow for each directive.
+			if strings.Contains(test.plan, "SEARCH k") || !strings.Contains(test.plan, "LIST SUBQUERY") {
+				t.Fatalf("%s plan does not probe the terminal markers as one list:\n%s", test.name, test.plan)
+			}
 		})
+	}
+}
+
+// explainOps returns the program SQLite compiles for the SHIPPED sql text.
+func explainOps(t *testing.T, store *Store, sql string, args ...any) []struct {
+	op string
+	p1 int64
+} {
+	t.Helper()
+	rows, err := store.db.QueryContext(context.Background(), "EXPLAIN "+sql, args...)
+	if err != nil {
+		t.Fatalf("explain: %v", err)
+	}
+	defer rows.Close()
+	var ops []struct {
+		op string
+		p1 int64
+	}
+	for rows.Next() {
+		var addr, p1, p2, p3 int64
+		var op string
+		var p4, p5, comment any
+		if err := rows.Scan(&addr, &op, &p1, &p2, &p3, &p4, &p5, &comment); err != nil {
+			t.Fatalf("scan program row: %v", err)
+		}
+		ops = append(ops, struct {
+			op string
+			p1 int64
+		}{op, p1})
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("program rows: %v", err)
+	}
+	return ops
+}
+
+// #2972 review: a terminal lookup that misses must stop at the index probe.
+// NOT IN compiles a fallback that rewinds the whole marker list on each miss
+// looking for a NULL, so cost was open directives times every marker; the plan
+// cannot show it, the program can (a Rewind of the probed cursor).
+func TestOpenOrgDirectiveTerminalProbeHasNoNullScan2971(t *testing.T) {
+	store := openWorkflowTestStore(t)
+	for name, ops := range map[string][]struct {
+		op string
+		p1 int64
+	}{
+		"count": explainOps(t, store, countOpenOrgDirectiveObligationsSQL),
+		"list":  explainOps(t, store, listOpenOrgDirectiveObligationsSQL, 10),
+	} {
+		probes := 0
+		for i, probe := range ops {
+			if probe.op != "Found" && probe.op != "NotFound" {
+				continue
+			}
+			probes++
+			for _, later := range ops[i+1:] {
+				if later.op == "Rewind" && later.p1 == probe.p1 {
+					t.Fatalf("%s: cursor %d is rewound after its %s probe, so a miss scans the whole marker list", name, probe.p1, probe.op)
+				}
+			}
+		}
+		if probes == 0 {
+			t.Fatalf("%s: no membership probe in the program, so the absence of a rewind proves nothing", name)
+		}
 	}
 }
 
