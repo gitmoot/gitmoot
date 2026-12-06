@@ -3608,24 +3608,30 @@ UPDATE jobs SET worktree_ref_hint = ` + worktreeRefHintSQL("payload") + `
 
 // worktreeRefCandidateSQL is true for payload text p that may carry a
 // worktree_path member for json_extract or encoding/json, and false only where
-// neither can find one:
-//   - p LIKE '%worktree_path%' (ASCII-case-insensitive, and '_' matches any
-//     character) catches the key in any ASCII case;
-//   - a \u escape that spells an ASCII letter or underscore (\u0040 to
-//     \u007f) can spell the key without its text, so it is a candidate too.
-//     encoding/json never writes one, so real payloads are not affected;
-//   - a KELVIN SIGN, raw or \u-escaped, is the one non-ASCII rune Go folds
-//     onto a letter of the key.
+// neither can find one: p LIKE '%worktree_path%' (ASCII-case-insensitive, and
+// '_' matches any character) catches the key in any ASCII case, and
+// worktreeRefAltSpellingSQL catches every other way to spell it.
 //
 // SQLite's text functions stop at a raw NUL, and so does json_extract. A raw
 // NUL is never valid JSON, so encoding/json rejects the row and text after it
 // can hide nothing.
 func worktreeRefCandidateSQL(p string) string {
-	return strings.ReplaceAll(`({p} LIKE '%worktree_path%'
-	OR {p} GLOB '*\u00[4-7][0-9a-fA-F]*'
+	return "(" + p + " LIKE '%worktree_path%' OR " + worktreeRefAltSpellingSQL(p) + ")"
+}
+
+// worktreeRefAltSpellingSQL is true for payload text p that may spell the
+// key without its plain text. It is the one definition of those spellings,
+// used both to admit a row (worktreeRefCandidateSQL) and to keep it off the
+// json_extract fast path (worktreeRefHintSQLWithPrefilter):
+//   - a \u escape that spells an ASCII letter or underscore (\u0040 to
+//     \u007f). encoding/json never writes one, so real payloads are not
+//     affected;
+//   - a KELVIN SIGN, raw or \u-escaped in either hex case, the one non-ASCII
+//     rune Go folds onto a letter of the key.
+func worktreeRefAltSpellingSQL(p string) string {
+	return strings.ReplaceAll(`({p} GLOB '*\u00[4-7][0-9a-fA-F]*'
 	OR instr({p}, char(8490)) > 0
-	OR instr({p}, '\u212a') > 0
-	OR instr({p}, '\u212A') > 0)`, "{p}", p)
+	OR instr(lower({p}), '\u212a') > 0)`, "{p}", p)
 }
 
 // worktreeRefHintSQL is the jobs.worktree_ref_hint value for payload text p:
@@ -3642,12 +3648,10 @@ func worktreeRefCandidateSQL(p string) string {
 //   - exactly one ASCII-case-insensitive "worktree_path" in the whole text,
 //     so there is no duplicate and no case variant. A row the LIKE admits
 //     only through the wildcard has no literal key and fails this;
-//   - no \u escape that spells an ASCII letter or underscore (\u0040 to
-//     \u007f) and no \u0000: either can form a member name equal to the
-//     key, or truncate one in SQLite, without the text containing it.
-//     encoding/json never writes these, so real payloads keep the fast path;
-//   - no KELVIN SIGN, raw or \u-escaped, the one non-ASCII rune Go folds onto
-//     a letter of the key;
+//   - no worktreeRefAltSpellingSQL spelling and no \u0000: either can form a
+//     member name equal to the key, or truncate one in SQLite, without the
+//     text containing it. encoding/json never writes these, so real payloads
+//     keep the fast path;
 //   - valid JSON with a top-level string value of printable ASCII, which both
 //     decoders unescape identically; '?' itself is excluded.
 //
@@ -3673,10 +3677,8 @@ func worktreeRefHintSQLWithPrefilter(p, prefilter string) string {
 	WHEN NOT (`+prefilter+`) THEN NULL
 	WHEN instr(CAST({p} AS BLOB), x'00') > 0 THEN '?'
 	WHEN length({p}) - length(replace(lower({p}), 'worktree_path', '')) = 13
-		AND NOT ({p} GLOB '*\u00[4-7][0-9a-fA-F]*')
+		AND NOT `+worktreeRefAltSpellingSQL("{p}")+`
 		AND instr({p}, '\u0000') = 0
-		AND instr({p}, char(8490)) = 0
-		AND instr(lower({p}), '\u212a') = 0
 		AND json_valid({p})
 		AND json_type({p}, '$.worktree_path') = 'text'
 		AND NOT (json_extract({p}, '$.worktree_path') GLOB '*[^ -~]*')

@@ -136,6 +136,9 @@ func TestStoreOpenPolicy(t *testing.T) {
 	// #2850: adds idx_jobs_repo_pr_created to a populated database built from
 	// the migrations before it, through the real Open path.
 	realPathTests["TestPullRequestJobAttributionSeeksThePullRequestAfterUpgrade"] = true
+	// #2951: rewrites worktree_ref_hint on a populated database built from
+	// the migrations before it, through the real Open path.
+	realPathTests["TestWorktreeRefHintUpgradeAdmitsEscapedKeys2951"] = true
 	directOpenFunctions := map[string]bool{
 		"ensureCachedMigratedTestTemplateOnce": true,
 		"openRealTestStore":                    true,
