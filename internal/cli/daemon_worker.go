@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -1851,16 +1852,99 @@ func renderPriorVerdictsFile(ctx context.Context, paths config.Paths, reviewRepo
 		return nil, fmt.Sprintf("workflow evidence: open store read-only: %v", err)
 	}
 	defer func() { _ = store.Close() }()
-	jobs, err := store.ListReviewJobsByRepo(ctx, repo)
+	body, err := priorVerdicts.render(ctx, store, paths.Database, repo, time.Now())
 	if err != nil {
 		return nil, fmt.Sprintf("workflow evidence: list prior verdicts: %v", err)
 	}
-	rendered := renderPriorVerdicts(repo, jobs)
-	body, err := json.MarshalIndent(rendered, "", "  ")
+	return body, ""
+}
+
+// priorVerdicts is the process's memo of rendered verdict elements.
+var priorVerdicts = &priorVerdictMemo{lists: map[string]map[string]priorVerdictMemoEntry{}}
+
+// priorVerdictMemo keeps each review job's rendered verdict element by the
+// key of the payload version it came from, per store and repo. Staging runs
+// at every review start; reading and decoding every review payload of the
+// repo each time cost about 12 s of CPU per 120 s on the live store (3,169
+// reviews and 50 MB of payloads for gitmoot/gitmoot, #2963). With the memo a
+// render reads the keys from the index and decodes only new or changed jobs.
+type priorVerdictMemo struct {
+	mu    sync.Mutex
+	lists map[string]map[string]priorVerdictMemoEntry
+	// decoded counts payloads read and decoded, the cost the memo saves.
+	decoded int
+}
+
+// priorVerdictMemoEntry is one job's element at one key; a nil element is a
+// job with no verdict to show.
+type priorVerdictMemoEntry struct {
+	key     db.ReviewJobKey
+	element []byte
+}
+
+// render returns the artifact for repo, byte-identical to MarshalIndent of
+// the priorVerdictList the jobs project onto, with a trailing newline.
+func (m *priorVerdictMemo) render(ctx context.Context, store *db.Store, database, repo string, now time.Time) ([]byte, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	listKey := database + "\x00" + repo
+	cached := m.lists[listKey]
+	keys, payloads, err := store.ReviewJobPayloads(ctx, repo, func(key db.ReviewJobKey) bool {
+		entry, ok := cached[key.ID]
+		return !ok || entry.key != key
+	})
+	m.decoded += len(payloads)
 	if err != nil {
-		return nil, fmt.Sprintf("workflow evidence: render prior verdicts: %v", err)
+		return nil, err
 	}
-	return append(body, '\n'), ""
+	next := make(map[string]priorVerdictMemoEntry, len(keys))
+	elements := make([][]byte, 0, len(keys))
+	for _, key := range keys {
+		entry, ok := cached[key.ID]
+		if !ok || entry.key != key {
+			entry = priorVerdictMemoEntry{key: key}
+			if verdict, ok := priorVerdictFromPayload(key.ID, key.Agent, payloads[key.ID]); ok {
+				if entry.element, err = json.MarshalIndent(verdict, "    ", "  "); err != nil {
+					return nil, err
+				}
+			}
+		}
+		next[key.ID] = entry
+		if entry.element != nil {
+			elements = append(elements, entry.element)
+		}
+	}
+	m.lists[listKey] = next
+	return assemblePriorVerdicts(repo, now, elements)
+}
+
+// assemblePriorVerdicts writes the priorVerdictList document around elements,
+// each already indented for its depth, exactly as MarshalIndent with a
+// two-space indent would.
+func assemblePriorVerdicts(repo string, now time.Time, elements [][]byte) ([]byte, error) {
+	var buf bytes.Buffer
+	buf.WriteString("{\n")
+	for _, field := range []struct{ name, value string }{
+		{"repo", repo}, {"as_of", now.UTC().Format(time.RFC3339)}, {"note", priorVerdictNote},
+	} {
+		value, err := json.Marshal(field.value)
+		if err != nil {
+			return nil, err
+		}
+		buf.WriteString(`  "` + field.name + `": `)
+		buf.Write(value)
+		buf.WriteString(",\n")
+	}
+	buf.WriteString(`  "verdicts": `)
+	if len(elements) == 0 {
+		buf.WriteString("[]")
+	} else {
+		buf.WriteString("[\n    ")
+		buf.Write(bytes.Join(elements, []byte(",\n    ")))
+		buf.WriteString("\n  ]")
+	}
+	buf.WriteString("\n}\n")
+	return buf.Bytes(), nil
 }
 
 // priorVerdictList is the rendered artifact's shape. It states its own scope
@@ -1901,41 +1985,30 @@ type priorVerdictPayload struct {
 	Result      *workflow.AgentResult `json:"result"`
 }
 
-// renderPriorVerdicts projects review jobs onto the artifact. Anything not
-// named here is structurally absent from what the seat can read.
-func renderPriorVerdicts(repo string, jobs []db.Job) priorVerdictList {
-	list := priorVerdictList{
-		Repo: repo,
-		AsOf: time.Now().UTC().Format(time.RFC3339),
-		Note: "Frozen at as_of, scoped to the repo of the job under review, rendered from the workflow store. " +
-			"Not a live query: a verdict recorded after as_of is absent rather than missing.",
-		Verdicts: []priorVerdict{},
+// priorVerdictNote is the artifact's statement of its own scope.
+const priorVerdictNote = "Frozen at as_of, scoped to the repo of the job under review, rendered from the workflow store. " +
+	"Not a live query: a verdict recorded after as_of is absent rather than missing."
+
+// priorVerdictFromPayload projects one review job onto the artifact; ok is
+// false for a job with no decodable result. Anything not named here is
+// structurally absent from what the seat can read.
+func priorVerdictFromPayload(id, agent, raw string) (priorVerdict, bool) {
+	var payload priorVerdictPayload
+	if err := json.Unmarshal([]byte(raw), &payload); err != nil || payload.Result == nil {
+		return priorVerdict{}, false
 	}
-	for _, job := range jobs {
-		if strings.TrimSpace(job.Type) != "review" {
-			continue
-		}
-		var payload priorVerdictPayload
-		if err := json.Unmarshal([]byte(job.Payload), &payload); err != nil {
-			continue
-		}
-		if payload.Result == nil {
-			continue
-		}
-		list.Verdicts = append(list.Verdicts, priorVerdict{
-			JobID:          job.ID,
-			Agent:          job.Agent,
-			PullRequest:    payload.PullRequest,
-			HeadSHA:        payload.HeadSHA,
-			Decision:       payload.Result.Decision,
-			Severity:       payload.Result.Severity,
-			Evidence:       payload.Result.Evidence,
-			Findings:       len(payload.Result.Findings),
-			FindingDetails: payload.Result.Findings,
-			Summary:        payload.Result.Summary,
-		})
-	}
-	return list
+	return priorVerdict{
+		JobID:          id,
+		Agent:          agent,
+		PullRequest:    payload.PullRequest,
+		HeadSHA:        payload.HeadSHA,
+		Decision:       payload.Result.Decision,
+		Severity:       payload.Result.Severity,
+		Evidence:       payload.Result.Evidence,
+		Findings:       len(payload.Result.Findings),
+		FindingDetails: payload.Result.Findings,
+		Summary:        payload.Result.Summary,
+	}, true
 }
 
 func readOnlyRuntimeSandboxGrants(home string, agent runtime.Agent, checkout string, reviewRepo string) (grants readOnlySandboxGrants, err error) {

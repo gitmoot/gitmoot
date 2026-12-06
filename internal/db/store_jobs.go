@@ -671,23 +671,90 @@ func (s *Store) ListJobsByRepo(ctx context.Context, repo string) ([]Job, error) 
 	return scanJobs(rows)
 }
 
-// listReviewJobsByRepoSQL reads only the review rows of one repository through
-// the partial review index, in id order. Its WHERE restates the index's
-// partial predicate, and INDEXED BY pins the plan so the general
-// jobs(repo, ...) indexes cannot displace it (#2850).
-const listReviewJobsByRepoSQL = `SELECT ` + jobColumns + ` FROM jobs INDEXED BY idx_jobs_review_repo_pr
+// listReviewJobKeysSQL reads the review rows of one repository through the
+// partial review index, in id order. Its WHERE restates the index's partial
+// predicate, and INDEXED BY pins the plan so the general jobs(repo, ...)
+// indexes cannot displace it (#2850). octet_length reads the payload's size
+// from the record header without loading the text, so the read costs no
+// payload (#2963).
+const listReviewJobKeysSQL = `SELECT id, agent, updated_at, result_hash, octet_length(payload)
+		FROM jobs INDEXED BY idx_jobs_review_repo_pr
 		WHERE type = 'review' AND repo = ?
 		ORDER BY id`
 
-// ListReviewJobsByRepo returns the review jobs of repo in id order, reading no
-// other job type's payload. Prior-verdict staging runs at every review start,
-// and ListJobsByRepo there read every implement payload of the repo (#2856).
-func (s *Store) ListReviewJobsByRepo(ctx context.Context, repo string) ([]Job, error) {
-	rows, err := s.db.QueryContext(ctx, listReviewJobsByRepoSQL, repo)
+// ReviewJobKey identifies one version of a review job's payload without
+// reading it: every payload write sets updated_at, and a result write also
+// sets result_hash. A rewrite in the same second that keeps the payload's
+// size and result is the one change the key cannot see.
+type ReviewJobKey struct {
+	ID           string
+	Agent        string
+	UpdatedAt    string
+	ResultHash   string
+	PayloadBytes int64
+}
+
+// ReviewJobPayloads lists the review jobs of repo in id order, reading no
+// other job type's rows (#2856), and returns the payload of each job need
+// selects. Both reads share one read transaction, so every payload belongs
+// to the version its key names. Prior-verdict staging runs at every review
+// start and decodes only payloads it has not seen at that key (#2963).
+func (s *Store) ReviewJobPayloads(ctx context.Context, repo string, need func(ReviewJobKey) bool) ([]ReviewJobKey, map[string]string, error) {
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return scanJobs(rows)
+	defer func() { _ = tx.Rollback() }()
+	rows, err := tx.QueryContext(ctx, listReviewJobKeysSQL, repo)
+	if err != nil {
+		return nil, nil, err
+	}
+	var keys []ReviewJobKey
+	var wanted []string
+	for rows.Next() {
+		var key ReviewJobKey
+		if err := rows.Scan(&key.ID, &key.Agent, &key.UpdatedAt, &key.ResultHash, &key.PayloadBytes); err != nil {
+			_ = rows.Close()
+			return nil, nil, err
+		}
+		keys = append(keys, key)
+		if need(key) {
+			wanted = append(wanted, key.ID)
+		}
+	}
+	if err := rows.Close(); err != nil {
+		return nil, nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, nil, err
+	}
+	payloads := make(map[string]string, len(wanted))
+	for start := 0; start < len(wanted); start += 500 {
+		chunk := wanted[start:min(start+500, len(wanted))]
+		args := make([]any, len(chunk))
+		for i, id := range chunk {
+			args[i] = id
+		}
+		rows, err := tx.QueryContext(ctx, `SELECT id, payload FROM jobs WHERE id IN (?`+strings.Repeat(",?", len(chunk)-1)+`)`, args...)
+		if err != nil {
+			return nil, nil, err
+		}
+		for rows.Next() {
+			var id, payload string
+			if err := rows.Scan(&id, &payload); err != nil {
+				_ = rows.Close()
+				return nil, nil, err
+			}
+			payloads[id] = payload
+		}
+		if err := rows.Close(); err != nil {
+			return nil, nil, err
+		}
+		if err := rows.Err(); err != nil {
+			return nil, nil, err
+		}
+	}
+	return keys, payloads, nil
 }
 
 // ListReviewJobsForPullRequests returns the review jobs of the given pull
