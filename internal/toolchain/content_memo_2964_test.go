@@ -19,8 +19,9 @@ func countContentReads(t *testing.T) *[]string {
 }
 
 // settleEverything makes every existing file count as settled, so a test need
-// not wait contentSettle, and returns the clock's offset from now for a test
-// to advance. It skips where no file has a content key.
+// not wait contentSettle, and returns an offset a test advances the clock by.
+// The clock is fixed apart from that offset, so scheduling delays cannot move
+// it. It skips where no file has a content key.
 func settleEverything(t *testing.T) *time.Duration {
 	t.Helper()
 	info, err := os.Stat(t.TempDir())
@@ -30,9 +31,23 @@ func settleEverything(t *testing.T) *time.Duration {
 	if _, ok := statContentKey(info); !ok {
 		t.Skip("no content key on this platform; every digest is a full read")
 	}
-	offset := time.Hour
-	t.Cleanup(installContentClockHook(func() time.Time { return time.Now().Add(offset) }))
+	start := time.Now().Add(time.Hour)
+	var offset time.Duration
+	t.Cleanup(installContentClockHook(func() time.Time { return start.Add(offset) }))
 	return &offset
+}
+
+// sourceDigestReads digests path as a runtime source and returns what that
+// digest alone read, so a published copy's verification cannot satisfy it.
+func sourceDigestReads(t *testing.T, path string) []string {
+	t.Helper()
+	var reads []string
+	release := installContentReadHook(func(name string) { reads = append(reads, name) })
+	defer release()
+	if _, err := openTestStageSource(t, path).digest(); err != nil {
+		t.Fatal(err)
+	}
+	return reads
 }
 
 // rewrite replaces path's content in place and returns once its modification
@@ -117,11 +132,11 @@ func TestStageRuntimeReadsUnchangedSourcesOnce2964(t *testing.T) {
 		t.Fatal(err)
 	}
 	*reads = nil
+	if _, err := openTestStageSource(t, source).digest(); err != nil || len(*reads) != 1 {
+		t.Fatalf("a mode change read the source %v (err %v); want a full read", *reads, err)
+	}
 	if _, _, err := StageRuntime(home, "claude", source); err != nil {
 		t.Fatal(err)
-	}
-	if len(*reads) == 0 {
-		t.Fatal("a mode change was served from the memo; want a full read")
 	}
 
 	published, err := StagedRuntimeRoot(home, second)
@@ -137,34 +152,33 @@ func TestStageRuntimeReadsUnchangedSourcesOnce2964(t *testing.T) {
 // #2964: without settling, a file written moments ago is read every time, so
 // a second write inside the same ctime tick cannot be served a stale digest.
 func TestUnsettledFilesAreAlwaysRead2964(t *testing.T) {
+	// A clock fixed before the fixtures exist keeps them younger than
+	// contentSettle however long the test is paused.
+	start := time.Now()
+	t.Cleanup(installContentClockHook(func() time.Time { return start }))
 	home := t.TempDir()
 	source := filepath.Join(t.TempDir(), "claude")
 	if err := os.WriteFile(source, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	reads := countContentReads(t)
+	toolchainRoot := goInstall(t, t.TempDir())
 	for range 3 {
 		if _, _, err := StageRuntime(home, "claude", source); err != nil {
 			t.Fatal(err)
 		}
+		if _, err := Identify(toolchainRoot); err != nil {
+			t.Fatal(err)
+		}
 	}
-	*reads = nil
-	if _, _, err := StageRuntime(home, "claude", source); err != nil {
+	if got := sourceDigestReads(t, source); len(got) != 1 {
+		t.Fatalf("a source younger than contentSettle read %v; want a full read", got)
+	}
+	reads := countContentReads(t)
+	if _, err := Identify(toolchainRoot); err != nil {
 		t.Fatal(err)
 	}
 	if len(*reads) == 0 {
-		t.Fatal("a file younger than contentSettle was served from the memo")
-	}
-	*reads = nil
-	toolchainRoot := goInstall(t, t.TempDir())
-	if _, err := Identify(toolchainRoot); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := Identify(toolchainRoot); err != nil {
-		t.Fatal(err)
-	}
-	if len(*reads) < 2 {
-		t.Fatalf("identifying a fresh toolchain twice read %v; want every executable both times", *reads)
+		t.Fatal("a toolchain younger than contentSettle was served from the memo")
 	}
 }
 
@@ -336,53 +350,58 @@ func TestMemoizedDigestsExpire2964(t *testing.T) {
 // the version collected before that write.
 func TestDigestReadAcrossAWriteIsNotCached2964(t *testing.T) {
 	settleEverything(t)
-	source := filepath.Join(t.TempDir(), "claude")
-	if err := os.WriteFile(source, []byte("#!/bin/sh\nprintf 'v1\\n'\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	first, second := openTestStageSource(t, source), openTestStageSource(t, source)
-	var reads []string
-	release := installContentReadHook(func(name string) {
-		reads = append(reads, name)
-		if len(reads) == 1 {
-			rewrite(t, source, "#!/bin/sh\nprintf 'v2\\n'\n")
-		}
-	})
-	if _, err := first.digest(); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := second.digest(); err != nil {
-		t.Fatal(err)
-	}
-	if len(reads) != 2 {
-		t.Fatalf("a caller holding the pre-write version read %v; want a full read after a digest that overlapped the write", reads)
-	}
-	release()
-
-	root := goInstall(t, t.TempDir())
-	compiler := filepath.Join(root, "bin", "go")
-	var before contentKey
-	release = installContentReadHook(func(name string) {
-		if name != "bin/go" {
-			return
-		}
-		info, err := os.Stat(compiler)
-		if err != nil {
+	t.Run("runtime tree", func(t *testing.T) {
+		source := filepath.Join(t.TempDir(), "claude")
+		if err := os.WriteFile(source, []byte("#!/bin/sh\nprintf 'v1\\n'\n"), 0o755); err != nil {
 			t.Fatal(err)
 		}
-		before, _ = statContentKey(info)
-		rewrite(t, compiler, "#!/bin/sh\necho og\n")
+		collected := openTestStageSource(t, source)
+		before, ok := treeContentKey(collected.members, contentClock())
+		if !ok {
+			t.Fatal("the collected source is not memoizable; the test proves nothing")
+		}
+		var reads []string
+		t.Cleanup(installContentReadHook(func(name string) {
+			reads = append(reads, name)
+			if len(reads) == 1 {
+				rewrite(t, source, "#!/bin/sh\nprintf 'v2\\n'\n")
+			}
+		}))
+		if _, err := collected.digest(); err != nil {
+			t.Fatal(err)
+		}
+		if len(reads) != 1 {
+			t.Fatalf("the digest read %v; want one read, across the write", reads)
+		}
+		if _, ok := treeDigests.load(before, contentClock()); ok {
+			t.Fatal("a tree digest read across a write was cached under the version before it")
+		}
 	})
-	defer release()
-	if _, err := Identify(root); err != nil {
-		t.Fatal(err)
-	}
-	if before == (contentKey{}) {
-		t.Fatal("bin/go was never read; the test proves nothing")
-	}
-	if _, ok := fileDigests.load(before, contentClock()); ok {
-		t.Fatal("a sum read across a write was cached under the version before it")
-	}
+	t.Run("go executable", func(t *testing.T) {
+		root := goInstall(t, t.TempDir())
+		compiler := filepath.Join(root, "bin", "go")
+		var before contentKey
+		t.Cleanup(installContentReadHook(func(name string) {
+			if name != "bin/go" {
+				return
+			}
+			info, err := os.Stat(compiler)
+			if err != nil {
+				t.Fatal(err)
+			}
+			before, _ = statContentKey(info)
+			rewrite(t, compiler, "#!/bin/sh\necho og\n")
+		}))
+		if _, err := Identify(root); err != nil {
+			t.Fatal(err)
+		}
+		if before == (contentKey{}) {
+			t.Fatal("bin/go was never read; the test proves nothing")
+		}
+		if _, ok := fileDigests.load(before, contentClock()); ok {
+			t.Fatal("a sum read across a write was cached under the version before it")
+		}
+	})
 }
 
 // #2964 review: an executable's memo hit is accepted only while its open

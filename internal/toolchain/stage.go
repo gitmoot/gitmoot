@@ -56,6 +56,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"syscall"
+	"time"
 )
 
 // DirName is the daemon-owned directory holding staged copies, under the gitmoot
@@ -653,14 +654,21 @@ func digestMember(root *os.Root, member string, into map[string][sha256.Size]byt
 		if !info.Mode().IsRegular() || info.Mode().Perm()&0o111 == 0 {
 			return nil
 		}
-		now := contentClock()
-		key, memoizable := settledContentKey(info, now)
-		if memoizable && reuse == reuseSettledDigests {
+		// Verifying a published copy only hashes: it neither reads the clock
+		// nor consults or fills the memo.
+		var key contentKey
+		var now time.Time
+		memoizable := false
+		if reuse == reuseSettledDigests {
+			now = contentClock()
+			key, memoizable = settledContentKey(info, now)
 			// The hit must match the descriptor's version NOW, not only the
 			// stat the walk took before this visit.
-			if sum, ok := fileDigests.load(key, now); ok && descriptorStillAt(handle, key) {
-				into[displayPath] = sum
-				return nil
+			if memoizable {
+				if sum, ok := fileDigests.load(key, now); ok && descriptorStillAt(handle, key) {
+					into[displayPath] = sum
+					return nil
+				}
 			}
 		}
 		noteContentRead(displayPath)

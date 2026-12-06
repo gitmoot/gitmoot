@@ -161,9 +161,9 @@ func treeContentKey(members []stagedMember, now time.Time) ([sha256.Size]byte, b
 		}
 		word(uint64(len(member.relative)))
 		_, _ = io.WriteString(sum, member.relative)
-		for _, value := range []uint64{key.dev, key.ino, uint64(key.size), uint64(key.mode), uint64(key.mtime), uint64(key.ctime)} {
-			word(value)
-		}
+		// The whole fixed-width key, so a field added to contentKey changes
+		// the tree key as it changes file-memo equality.
+		_ = binary.Write(sum, binary.BigEndian, key)
 	}
 	return [sha256.Size]byte(sum.Sum(nil)), true
 }
