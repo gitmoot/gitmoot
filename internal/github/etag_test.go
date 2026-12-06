@@ -131,31 +131,119 @@ func TestGetPullRequestIsConditional2920(t *testing.T) {
 	runner.wantArgs(t, 1, "api", "-i", "-H", `If-None-Match: W/"pr-1"`, "repos/owner/repo/pulls/7")
 }
 
-func TestConditionalFullPageFallsBackToUnconditionalPagination(t *testing.T) {
-	resetConditionalState()
-	page := make([]PullRequest, 100)
-	for i := range page {
-		page[i].Number = int64(i + 1)
+func conditionalPage[T any](t *testing.T, status, etag string, values []T) subprocess.Result {
+	t.Helper()
+	if status == "304" {
+		return subprocess.Result{Stdout: "HTTP/2.0 304 Not Modified\r\n\r\n"}
 	}
-	body, err := json.Marshal(page)
+	body, err := json.Marshal(values)
 	if err != nil {
 		t.Fatal(err)
 	}
-	runner := &fakeRunner{results: []subprocess.Result{
-		{Stdout: "HTTP/2 200 OK\nETag: \"full\"\n\n" + string(body)},
-		{Stdout: string(body)},
-	}}
-	client := GhClient{Runner: runner}
+	return subprocess.Result{Stdout: "HTTP/2 200 OK\nETag: " + etag + "\n\n" + string(body)}
+}
+
+func numberedIssues(from, count int) []Issue {
+	issues := make([]Issue, count)
+	for i := range issues {
+		issues[i].Number = int64(from + i)
+	}
+	return issues
+}
+
+// A list longer than one page used to drop its ETag and re-read every page
+// with --paginate on every poll, so an unchanged 481-item list cost six
+// billed requests per tick. Each page is now its own conditional read, and an
+// unchanged list costs only 304s (#2952).
+func TestConditionalMultiPageListReplaysEveryPageOn304_2952(t *testing.T) {
+	resetConditionalState()
+	runner := &fakeRunner{
+		results: []subprocess.Result{
+			conditionalPage(t, "200", `"p1"`, numberedIssues(1, 100)),
+			conditionalPage(t, "200", `"p2"`, numberedIssues(101, 100)),
+			conditionalPage(t, "200", `"p3"`, numberedIssues(201, 5)),
+			conditionalPage[Issue](t, "304", "", nil),
+			conditionalPage[Issue](t, "304", "", nil),
+			conditionalPage[Issue](t, "304", "", nil),
+		},
+		errs: []error{nil, nil, nil, errors.New("exit status 1"), errors.New("exit status 1"), errors.New("exit status 1")},
+	}
 	repo := Repository{Owner: "owner", Name: "repo"}
-	pulls, err := client.ListPullRequests(context.Background(), repo, "open")
-	if err != nil || len(pulls) != 100 {
-		t.Fatalf("pulls=%d err=%v", len(pulls), err)
+	for round := 0; round < 2; round++ {
+		client := GhClient{Runner: runner}
+		issues, err := client.ListIssues(context.Background(), repo, "open")
+		if err != nil || len(issues) != 205 || issues[0].Number != 1 || issues[204].Number != 205 {
+			t.Fatalf("round %d: issues=%d err=%v", round, len(issues), err)
+		}
+		if round == 1 {
+			if got := client.ConditionalRequestStats(); got.Calls != 3 || got.Misses != 0 {
+				t.Fatalf("unchanged list stats = %+v, want 3 calls and no misses", got)
+			}
+		}
 	}
-	runner.wantArgs(t, 1, "api", "--paginate", "-X", "GET", "repos/owner/repo/pulls", "-f", "state=open")
-	key := conditionalRequestKey(repo, []string{"api", "-X", "GET", "repos/owner/repo/pulls", "-f", "state=open", "-f", "per_page=100"})
-	if _, ok := loadConditionalEntry(key); ok {
-		t.Fatal("full first page remained cached")
+	if len(runner.calls) != 6 {
+		t.Fatalf("calls = %d, want 6: %v", len(runner.calls), runner.calls)
 	}
+	runner.wantArgs(t, 0, "api", "-i", "-X", "GET", "repos/owner/repo/issues", "-f", "state=open", "-f", "per_page=100")
+	runner.wantArgs(t, 2, "api", "-i", "-X", "GET", "repos/owner/repo/issues", "-f", "state=open", "-f", "per_page=100", "-f", "page=3")
+	runner.wantArgs(t, 3, "api", "-i", "-H", `If-None-Match: "p1"`, "-X", "GET", "repos/owner/repo/issues", "-f", "state=open", "-f", "per_page=100")
+	runner.wantArgs(t, 4, "api", "-i", "-H", `If-None-Match: "p2"`, "-X", "GET", "repos/owner/repo/issues", "-f", "state=open", "-f", "per_page=100", "-f", "page=2")
+	runner.wantArgs(t, 5, "api", "-i", "-H", `If-None-Match: "p3"`, "-X", "GET", "repos/owner/repo/issues", "-f", "state=open", "-f", "per_page=100", "-f", "page=3")
+}
+
+// One changed page is re-read alone; the unchanged pages still replay their
+// cached bodies, and a page that grew past a full page is followed by the next.
+func TestConditionalMultiPageListMixesChangedAndCachedPages2952(t *testing.T) {
+	resetConditionalState()
+	pulls := func(from, count int) []PullRequest {
+		values := make([]PullRequest, count)
+		for i := range values {
+			values[i].Number = int64(from + i)
+		}
+		return values
+	}
+	runner := &fakeRunner{
+		results: []subprocess.Result{
+			conditionalPage(t, "200", `"a1"`, pulls(1, 100)),
+			conditionalPage(t, "200", `"a2"`, pulls(101, 40)),
+			conditionalPage[PullRequest](t, "304", "", nil),
+			conditionalPage(t, "200", `"b2"`, pulls(501, 100)),
+			conditionalPage(t, "200", `"b3"`, []PullRequest{}),
+		},
+		errs: []error{nil, nil, errors.New("exit status 1")},
+	}
+	repo := Repository{Owner: "owner", Name: "repo"}
+	client := GhClient{Runner: runner}
+	if _, err := client.ListPullRequests(context.Background(), repo, "closed"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := client.ListPullRequests(context.Background(), repo, "closed")
+	if err != nil || len(got) != 200 || got[99].Number != 100 || got[100].Number != 501 || got[199].Number != 600 {
+		t.Fatalf("pulls=%d err=%v", len(got), err)
+	}
+	runner.wantArgs(t, 3, "api", "-i", "-H", `If-None-Match: "a2"`, "-X", "GET", "repos/owner/repo/pulls", "-f", "state=closed", "-f", "per_page=100", "-f", "page=2")
+	runner.wantArgs(t, 4, "api", "-i", "-X", "GET", "repos/owner/repo/pulls", "-f", "state=closed", "-f", "per_page=100", "-f", "page=3")
+}
+
+func TestConditionalIssueCommentsAreReadPageWise2952(t *testing.T) {
+	resetConditionalState()
+	comment := func(id int64) IssueComment { return IssueComment{ID: id, Body: "c"} }
+	runner := &fakeRunner{
+		results: []subprocess.Result{
+			conditionalPage(t, "200", `"c1"`, []IssueComment{comment(11), comment(11), comment(12)}),
+			conditionalPage[IssueComment](t, "304", "", nil),
+		},
+		errs: []error{nil, errors.New("exit status 1")},
+	}
+	repo := Repository{Owner: "gitmoot", Name: "gitmoot"}
+	client := GhClient{Runner: runner}
+	for round := 0; round < 2; round++ {
+		comments, err := client.ListIssueComments(context.Background(), repo, 2)
+		if err != nil || len(comments) != 2 || comments[0].ID != 11 || comments[1].ID != 12 {
+			t.Fatalf("round %d: comments=%+v err=%v", round, comments, err)
+		}
+	}
+	runner.wantArgs(t, 1, "api", "-i", "-H", `If-None-Match: "c1"`, "-X", "GET", "repos/gitmoot/gitmoot/issues/2/comments", "-f", "per_page=100")
 }
 
 func TestConditional304CorruptCacheEvictsAndRetriesOnce(t *testing.T) {

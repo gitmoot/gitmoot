@@ -652,18 +652,7 @@ func (c *GhClient) ListPullRequests(ctx context.Context, repo Repository, state 
 	if !conditionalEnabled() {
 		return apiPaginatedJSON[PullRequest](ctx, c, args...)
 	}
-	page, key, err := conditionalPageJSON[PullRequest](ctx, c, repo,
-		append(args, "-f", "per_page=100")...)
-	if err != nil {
-		return nil, err
-	}
-	if len(page) == 100 {
-		// A full first page may have more results. Preserve the existing complete
-		// pagination path and never retain the partial page in the ETag cache.
-		evictConditionalEntry(key)
-		return apiPaginatedJSON[PullRequest](ctx, c, args...)
-	}
-	return page, nil
+	return conditionalPaginatedJSON[PullRequest](ctx, c, repo, 100, args...)
 }
 
 // recentClosedPullRequestsPerPage caps the bounded closed-PR scan (#467) at one
@@ -729,13 +718,7 @@ func (c *GhClient) listIssues(ctx context.Context, repo Repository, state string
 	var issues []Issue
 	var err error
 	if conditionalEnabled() {
-		var key string
-		issues, key, err = conditionalPageJSON[Issue](ctx, c, repo,
-			append(args, "-f", "per_page=100")...)
-		if err == nil && len(issues) == 100 {
-			evictConditionalEntry(key)
-			issues, err = apiPaginatedJSON[Issue](ctx, c, args...)
-		}
+		issues, err = conditionalPaginatedJSON[Issue](ctx, c, repo, 100, args...)
 	} else {
 		issues, err = apiPaginatedJSON[Issue](ctx, c, args...)
 	}
@@ -897,9 +880,17 @@ func isPullRequestAlreadyExists(err error) bool {
 
 // ListIssueComments reads one issue or PR conversation whole, in comment order,
 // CommentPageSize per page: a thread shorter than that is one request, so no
-// concurrent edit can shift a comment between pages of the read (#2791).
+// concurrent edit can shift a comment between pages of the read (#2791). With
+// conditional reads on, each page is its own ETag request (#2952).
 func (c *GhClient) ListIssueComments(ctx context.Context, repo Repository, issueNumber int64) ([]IssueComment, error) {
-	comments, err := apiPaginatedJSON[IssueComment](ctx, c, endpoint(repo, "issues", issueNumber, "comments")+"?per_page="+strconv.Itoa(CommentPageSize))
+	path := endpoint(repo, "issues", issueNumber, "comments")
+	var comments []IssueComment
+	var err error
+	if conditionalEnabled() {
+		comments, err = conditionalPaginatedJSON[IssueComment](ctx, c, repo, CommentPageSize, "-X", "GET", path)
+	} else {
+		comments, err = apiPaginatedJSON[IssueComment](ctx, c, path+"?per_page="+strconv.Itoa(CommentPageSize))
+	}
 	return dedupeComments(comments), err
 }
 
@@ -1959,6 +1950,30 @@ func conditionalPageJSON[T any](ctx context.Context, c *GhClient, repo Repositor
 		return nil, key, fmt.Errorf("decode gh api response: %w", err)
 	}
 	return values, key, nil
+}
+
+// conditionalPaginatedJSON reads every page of a list endpoint, each page as
+// its own ETag request (`-f page=N`), and stops at the first page shorter than
+// perPage. An unchanged list therefore costs only 304s, which GitHub does not
+// count against the REST quota (#2952). Page 1 keeps the single-page request
+// key, so lists shorter than one page reuse the validators they already had.
+func conditionalPaginatedJSON[T any](ctx context.Context, c *GhClient, repo Repository, perPage int, args ...string) ([]T, error) {
+	base := append(args[:len(args):len(args)], "-f", "per_page="+strconv.Itoa(perPage))
+	var values []T
+	for page := 1; ; page++ {
+		pageArgs := base
+		if page > 1 {
+			pageArgs = append(base[:len(base):len(base)], "-f", "page="+strconv.Itoa(page))
+		}
+		items, _, err := conditionalPageJSON[T](ctx, c, repo, pageArgs...)
+		if err != nil {
+			return nil, err
+		}
+		values = append(values, items...)
+		if len(items) < perPage {
+			return values, nil
+		}
+	}
 }
 
 func decodePaginatedJSON[T any](output string) ([]T, error) {
