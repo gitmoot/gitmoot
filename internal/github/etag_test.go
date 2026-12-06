@@ -143,6 +143,10 @@ type listServer struct {
 	numbers []int
 	calls   [][]string
 	billed  int
+	// ctx is the context poll reads with; nil means context.Background().
+	ctx context.Context
+	// failPaginate makes every --paginate read fail.
+	failPaginate bool
 }
 
 func (s *listServer) setRange(from, count int) {
@@ -163,6 +167,9 @@ func (s *listServer) page(page int) string {
 func (s *listServer) Run(_ context.Context, _ string, _ string, args ...string) (subprocess.Result, error) {
 	s.calls = append(s.calls, args)
 	if slices.Contains(args, "--paginate") {
+		if s.failPaginate {
+			return subprocess.Result{Stderr: "HTTP 502"}, errors.New("exit status 1")
+		}
 		var out strings.Builder
 		for page := 1; ; page++ {
 			s.billed++
@@ -196,7 +203,11 @@ func (s *listServer) LookPath(string) (string, error) { return "/usr/bin/gh", ni
 func (s *listServer) poll(t *testing.T, client *GhClient, state string) (calls, billed int) {
 	t.Helper()
 	callsBefore, billedBefore := len(s.calls), s.billed
-	issues, err := client.ListIssues(context.Background(), Repository{Owner: "owner", Name: "repo"}, state)
+	ctx := s.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	issues, err := client.ListIssues(ctx, Repository{Owner: "owner", Name: "repo"}, state)
 	if err != nil {
 		t.Fatalf("ListIssues: %v", err)
 	}
@@ -343,6 +354,59 @@ func TestOpenListPageWalkStaysWithinBudgetAndPacing2952(t *testing.T) {
 				t.Fatalf("min_interval %s: walked=%v, want %v (%v)", tc.interval, walked, tc.walk, server.calls[before:])
 			}
 		})
+	}
+}
+
+// A walk that no longer fits the caller's deadline (page one may have waited
+// out a backoff) takes the batched read instead.
+func TestOpenListPageWalkRespectsCallerDeadline2952(t *testing.T) {
+	for _, tc := range []struct {
+		remaining time.Duration
+		walk      bool
+	}{
+		{remaining: time.Minute, walk: true},
+		{remaining: 3 * time.Second, walk: false},
+	} {
+		t.Run(tc.remaining.String(), func(t *testing.T) {
+			resetConditionalState()
+			server := &listServer{}
+			server.setRange(1, 481)
+			client := &GhClient{Runner: server}
+			server.poll(t, client, "open")
+			ctx, cancel := context.WithTimeout(context.Background(), tc.remaining)
+			defer cancel()
+			server.ctx = ctx
+			before := len(server.calls)
+			server.poll(t, client, "open")
+			if walked := server.pageCalls(before) > 0; walked != tc.walk {
+				t.Fatalf("%s left: walked=%v, want %v (%v)", tc.remaining, walked, tc.walk, server.calls[before:])
+			}
+		})
+	}
+}
+
+// A walk that cached a page past the list's known end and then failed its
+// batched fallback must not leave that page behind once the list shrinks.
+func TestOpenListFailedFallbackLeavesNoSpeculativePage2952(t *testing.T) {
+	resetConditionalState()
+	server := &listServer{}
+	server.setRange(1, 250)
+	client := &GhClient{Runner: server}
+	server.poll(t, client, "open")
+	server.poll(t, client, "open")
+	server.setRange(1, 450)
+	server.failPaginate = true
+	if _, err := client.ListIssues(context.Background(), Repository{Owner: "owner", Name: "repo"}, "open"); err == nil {
+		t.Fatal("ListIssues succeeded although the batched fallback failed")
+	}
+	if got := cachedConditionalEntries(); got != 4 {
+		t.Fatalf("cached pages after the failed fallback = %d, want 4", got)
+	}
+	server.failPaginate = false
+	server.setRange(1, 40)
+	server.poll(t, client, "open")
+	if got := cachedConditionalEntries(); got != 1 {
+		t.Fatalf("cached pages after shrinking to 1 page = %d, want 1", got)
 	}
 }
 
