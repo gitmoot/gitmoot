@@ -106,7 +106,16 @@ func (s *stageSource) hasEntrypoint() bool {
 // published name with no SHA-256 collision. Every record now carries the byte
 // length of its name and of its contents, so no two distinct trees share a
 // stream.
+//
+// An unchanged member list returns the digest it had, without a read
+// (#2964; see content_memo.go for when a member list counts as unchanged).
 func (s *stageSource) digest() (string, error) {
+	memoKey, memoizable := treeContentKey(s.members, contentClock())
+	if memoizable {
+		if digest, ok := treeDigests.load(memoKey); ok {
+			return digest, nil
+		}
+	}
 	sum := sha256.New()
 	var scratch [8]byte
 	binary.BigEndian.PutUint64(scratch[:], uint64(len(s.members)))
@@ -114,6 +123,7 @@ func (s *stageSource) digest() (string, error) {
 		return "", err
 	}
 	for _, member := range s.members {
+		noteContentRead(member.relative)
 		if _, err := member.file.Seek(0, io.SeekStart); err != nil {
 			return "", fmt.Errorf("%w: rewind %q: %v", ErrRuntimeNotStageable, member.relative, err)
 		}
@@ -136,7 +146,11 @@ func (s *stageSource) digest() (string, error) {
 			return "", fmt.Errorf("%w: %q changed size while being hashed (%d vs %d)", ErrRuntimeNotStageable, member.relative, written, member.info.Size())
 		}
 	}
-	return hex.EncodeToString(sum.Sum(nil))[:16], nil
+	digest := hex.EncodeToString(sum.Sum(nil))[:16]
+	if memoizable {
+		treeDigests.store(memoKey, digest)
+	}
+	return digest, nil
 }
 
 // copyInto writes every member into an already-created staging directory,

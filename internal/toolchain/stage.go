@@ -643,17 +643,31 @@ func fingerprintExecutables(root *os.Root) (string, error) {
 //
 // It also happens to retain exactly the per-member values the deferred cross-pass
 // reconciliation needs, which is the one thing that decides that issue's cost.
+//
+// An unchanged executable reuses its sum without a read (#2964; see
+// content_memo.go). info is the fstat of handle, taken before this clock read.
 func digestMember(root *os.Root, member string, into map[string][sha256.Size]byte) error {
 	return walkAnchored(root, member, func(parent *os.Root, leaf, displayPath string, info fs.FileInfo, handle *os.File) error {
 		if !info.Mode().IsRegular() || info.Mode().Perm()&0o111 == 0 {
 			return nil
 		}
+		key, memoizable := settledContentKey(info, contentClock())
+		if memoizable {
+			if sum, ok := fileDigests.load(key); ok {
+				into[displayPath] = sum
+				return nil
+			}
+		}
+		noteContentRead(displayPath)
 		// reads the handle the WALK opened; no second resolution of this name
 		perFile := sha256.New()
 		if _, err := io.Copy(perFile, handle); err != nil {
 			return fmt.Errorf("%w: fingerprint %s: %v", ErrNotPinned, displayPath, err)
 		}
 		into[displayPath] = [sha256.Size]byte(perFile.Sum(nil))
+		if memoizable {
+			fileDigests.store(key, into[displayPath])
+		}
 		return nil
 	})
 }
