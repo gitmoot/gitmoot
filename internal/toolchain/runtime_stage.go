@@ -137,10 +137,11 @@ func stageRuntimeBounded(gitmootHome string, name string, executable string, cha
 	}
 	defer source.close()
 
-	fingerprint, err := source.digest()
+	memberDigest, err := source.digest()
 	if err != nil {
 		return "", nil, err
 	}
+	fingerprint := memberDigest
 
 	// THE INTERPRETER IS PART OF THE IDENTITY. A script runtime that cannot run
 	// without node is a different artifact when node changes, so the staged
@@ -182,7 +183,7 @@ func stageRuntimeBounded(gitmootHome string, name string, executable string, cha
 		if err := validatePublished(published, name, relative, fingerprint); err != nil {
 			return "", nil, err
 		}
-	} else if err := source.publish(root, publishedName, name, relative, interpreter, fingerprint); err != nil {
+	} else if err := source.publish(root, publishedName, name, relative, interpreter, fingerprint, memberDigest); err != nil {
 		return "", nil, err
 	}
 	if err := markRuntimeUsed(root, publishedName, time.Now()); err != nil {

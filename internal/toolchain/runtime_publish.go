@@ -106,7 +106,49 @@ func (s *stageSource) hasEntrypoint() bool {
 // published name with no SHA-256 collision. Every record now carries the byte
 // length of its name and of its contents, so no two distinct trees share a
 // stream.
+//
+// An unchanged member list returns the digest it had, without a read
+// (#2964; see content_memo.go for when a member list counts as unchanged).
+// A digest is cached only if no member's version moved while it was read.
 func (s *stageSource) digest() (string, error) {
+	now := contentClock()
+	memoKey, memoizable := treeContentKey(s.members, now)
+	if memoizable {
+		// A hit must also match every descriptor's version NOW: a member
+		// written after its own fstat but before the rest were collected
+		// would otherwise be named by the stats it had before that write.
+		if digest, ok := treeDigests.load(memoKey, now); ok && s.unchangedSinceCollected() {
+			return digest, nil
+		}
+	}
+	digest, err := s.frame(nil)
+	if err != nil {
+		return "", err
+	}
+	if memoizable && s.unchangedSinceCollected() {
+		treeDigests.store(memoKey, digest, now)
+	}
+	return digest, nil
+}
+
+// unchangedSinceCollected reports whether every member's descriptor still
+// presents the version it was collected at, so a digest read across a
+// concurrent write is never cached under the earlier key, and a hit is never
+// accepted for a member written after its own fstat.
+func (s *stageSource) unchangedSinceCollected() bool {
+	for _, member := range s.members {
+		key, ok := statContentKey(member.info)
+		if !ok || !descriptorStillAt(member.file, key) {
+			return false
+		}
+	}
+	return true
+}
+
+// frame reads every member once, from the start of its descriptor, into the
+// length-framed digest, and into the writer open returns for it when open is
+// set. It never consults the memo: its result describes the bytes it read.
+func (s *stageSource) frame(open func(stagedMember) (*os.File, error)) (string, error) {
 	sum := sha256.New()
 	var scratch [8]byte
 	binary.BigEndian.PutUint64(scratch[:], uint64(len(s.members)))
@@ -114,6 +156,7 @@ func (s *stageSource) digest() (string, error) {
 		return "", err
 	}
 	for _, member := range s.members {
+		noteContentRead(member.relative)
 		if _, err := member.file.Seek(0, io.SeekStart); err != nil {
 			return "", fmt.Errorf("%w: rewind %q: %v", ErrRuntimeNotStageable, member.relative, err)
 		}
@@ -128,28 +171,40 @@ func (s *stageSource) digest() (string, error) {
 		if _, err := sum.Write(scratch[:]); err != nil {
 			return "", err
 		}
-		written, err := io.Copy(sum, member.file)
+		var into io.Writer = sum
+		var target *os.File
+		if open != nil {
+			var err error
+			if target, err = open(member); err != nil {
+				return "", err
+			}
+			into = io.MultiWriter(sum, target)
+		}
+		written, err := io.Copy(into, member.file)
+		if target != nil {
+			if closeErr := target.Close(); err == nil && closeErr != nil {
+				return "", closeErr
+			}
+		}
 		if err != nil {
-			return "", fmt.Errorf("%w: hash %q: %v", ErrRuntimeNotStageable, member.relative, err)
+			return "", fmt.Errorf("%w: copy %q: %w", ErrRuntimeNotStageable, member.relative, err)
 		}
 		if written != member.info.Size() {
-			return "", fmt.Errorf("%w: %q changed size while being hashed (%d vs %d)", ErrRuntimeNotStageable, member.relative, written, member.info.Size())
+			return "", fmt.Errorf("%w: %q changed size while being read (%d vs %d)", ErrRuntimeNotStageable, member.relative, written, member.info.Size())
 		}
 	}
 	return hex.EncodeToString(sum.Sum(nil))[:16], nil
 }
 
 // copyInto writes every member into an already-created staging directory,
-// reading from the SAME descriptors the digest used.
-func (s *stageSource) copyInto(destination *os.Root, staging string) error {
-	for _, member := range s.members {
-		if _, err := member.file.Seek(0, io.SeekStart); err != nil {
-			return fmt.Errorf("%w: rewind %q: %v", ErrRuntimeNotStageable, member.relative, err)
-		}
+// reading from the SAME descriptors the digest used, and returns the
+// length-framed digest of exactly the bytes it wrote.
+func (s *stageSource) copyInto(destination *os.Root, staging string) (string, error) {
+	return s.frame(func(member stagedMember) (*os.File, error) {
 		target := filepath.Join(staging, member.relative)
 		if parent := filepath.Dir(target); parent != "." {
 			if err := destination.MkdirAll(parent, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
-				return err
+				return nil, err
 			}
 		}
 		// EXECUTE BITS ARE PRESERVED because the copy must run; write bits are
@@ -158,19 +213,8 @@ func (s *stageSource) copyInto(destination *os.Root, staging string) error {
 		if member.info.Mode().Perm()&0o111 != 0 {
 			mode = 0o500
 		}
-		written, err := destination.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
-		if err != nil {
-			return err
-		}
-		if _, err := io.Copy(written, member.file); err != nil {
-			_ = written.Close()
-			return err
-		}
-		if err := written.Close(); err != nil {
-			return err
-		}
-	}
-	return nil
+		return destination.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
+	})
 }
 
 // readRecordedDigests reads the two values recorded beside a published tree:
@@ -260,5 +304,7 @@ func publishedMembersDigest(publishedPath string, entrypoint string) (string, er
 		kept = append(kept, member)
 	}
 	source := &stageSource{tree: tree, members: kept, entrypoint: entrypoint}
-	return source.digest()
+	// readEveryByte: this is the tamper and corruption check of a published
+	// copy, so it never takes a digest from the memo (#2964).
+	return source.frame(nil)
 }

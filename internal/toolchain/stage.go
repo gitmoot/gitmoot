@@ -56,6 +56,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"syscall"
+	"time"
 )
 
 // DirName is the daemon-owned directory holding staged copies, under the gitmoot
@@ -199,12 +200,13 @@ func Identify(source string) (Identity, error) {
 		return Identity{}, fmt.Errorf("%w: %v", ErrNotPinned, err)
 	}
 	defer root.Close()
-	return identifyRoot(root)
+	return identifyRoot(root, reuseSettledDigests)
 }
 
 // identifyRoot derives the identity from an already-open root, so the descriptor
-// that proves the installation is the one that reads it.
-func identifyRoot(root *os.Root) (Identity, error) {
+// that proves the installation is the one that reads it. reuse says whether
+// executables' sums may come from the memo (see contentReuse).
+func identifyRoot(root *os.Root, reuse contentReuse) (Identity, error) {
 	if err := requireExecutableGo(root); err != nil {
 		return Identity{}, err
 	}
@@ -216,7 +218,7 @@ func identifyRoot(root *os.Root) (Identity, error) {
 	if err != nil {
 		return Identity{}, err
 	}
-	fingerprint, err := fingerprintExecutables(root)
+	fingerprint, err := fingerprintExecutables(root, reuse)
 	if err != nil {
 		return Identity{}, err
 	}
@@ -589,15 +591,15 @@ func readVersion(root *os.Root) (string, error) {
 
 // fingerprintExecutables digests every regular file carrying an exec bit, in
 // sorted order, path and content.
-func fingerprintExecutables(root *os.Root) (string, error) {
+func fingerprintExecutables(root *os.Root, reuse contentReuse) (string, error) {
 	perFile := make(map[string][sha256.Size]byte, 64)
 	for _, member := range requiredMembers {
-		if err := digestMember(root, member, perFile); err != nil {
+		if err := digestMember(root, member, perFile, reuse); err != nil {
 			return "", fmt.Errorf("required member %s: %w", member, err)
 		}
 	}
 	for _, member := range optionalMembers {
-		if err := digestMember(root, member, perFile); err != nil {
+		if err := digestMember(root, member, perFile, reuse); err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				continue
 			}
@@ -643,17 +645,42 @@ func fingerprintExecutables(root *os.Root) (string, error) {
 //
 // It also happens to retain exactly the per-member values the deferred cross-pass
 // reconciliation needs, which is the one thing that decides that issue's cost.
-func digestMember(root *os.Root, member string, into map[string][sha256.Size]byte) error {
+//
+// An unchanged executable may reuse its sum without a read (#2964; see
+// content_memo.go). info is the fstat of handle, taken before this clock read,
+// and a sum is cached only if handle presents the same version after the read.
+func digestMember(root *os.Root, member string, into map[string][sha256.Size]byte, reuse contentReuse) error {
 	return walkAnchored(root, member, func(parent *os.Root, leaf, displayPath string, info fs.FileInfo, handle *os.File) error {
 		if !info.Mode().IsRegular() || info.Mode().Perm()&0o111 == 0 {
 			return nil
 		}
+		// Verifying a published copy only hashes: it neither reads the clock
+		// nor consults or fills the memo.
+		var key contentKey
+		var now time.Time
+		memoizable := false
+		if reuse == reuseSettledDigests {
+			now = contentClock()
+			key, memoizable = settledContentKey(info, now)
+			// The hit must match the descriptor's version NOW, not only the
+			// stat the walk took before this visit.
+			if memoizable {
+				if sum, ok := fileDigests.load(key, now); ok && descriptorStillAt(handle, key) {
+					into[displayPath] = sum
+					return nil
+				}
+			}
+		}
+		noteContentRead(displayPath)
 		// reads the handle the WALK opened; no second resolution of this name
 		perFile := sha256.New()
 		if _, err := io.Copy(perFile, handle); err != nil {
 			return fmt.Errorf("%w: fingerprint %s: %v", ErrNotPinned, displayPath, err)
 		}
 		into[displayPath] = [sha256.Size]byte(perFile.Sum(nil))
+		if memoizable && descriptorStillAt(handle, key) {
+			fileDigests.store(key, into[displayPath], now)
+		}
 		return nil
 	})
 }
@@ -786,7 +813,7 @@ func Stage(gitmootHome, source string) (string, error) {
 	}
 	defer sourceRoot.Close()
 
-	identity, err := identifyRoot(sourceRoot)
+	identity, err := identifyRoot(sourceRoot, reuseSettledDigests)
 	if err != nil {
 		// NAME THE TREE (#2143). The member walk reports the path it refused
 		// RELATIVE to the installation, so a failure read
@@ -894,7 +921,7 @@ func verifyPublished(destinationRoot *os.Root, name string, identity Identity) e
 		return err
 	}
 	defer nested.Close()
-	found, err := identifyRoot(nested)
+	found, err := identifyRoot(nested, readEveryByte)
 	if err != nil {
 		return err
 	}

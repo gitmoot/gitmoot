@@ -776,7 +776,7 @@ func TestStageRefusesToPublishUnderAnIdentityItCannotProve(t *testing.T) {
 	}
 	defer sourceRoot.Close()
 
-	honest, err := identifyRoot(sourceRoot)
+	honest, err := identifyRoot(sourceRoot, readEveryByte)
 	if err != nil {
 		t.Fatal(err)
 	}
