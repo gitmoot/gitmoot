@@ -648,11 +648,11 @@ func (c *GhClient) ListPullRequests(ctx context.Context, repo Repository, state 
 	if state == "" {
 		state = "open"
 	}
-	args := []string{"-X", "GET", endpoint(repo, "pulls"), "-f", "state=" + state}
+	fields := []string{"state=" + state}
 	if !conditionalEnabled() {
-		return apiPaginatedJSON[PullRequest](ctx, c, args...)
+		return apiPaginatedJSON[PullRequest](ctx, c, getFieldArgs(endpoint(repo, "pulls"), fields)...)
 	}
-	return conditionalPaginatedJSON[PullRequest](ctx, c, repo, 100, args...)
+	return conditionalListJSON[PullRequest](ctx, c, repo, conditionalListPageBudget(state), endpoint(repo, "pulls"), fields...)
 }
 
 // recentClosedPullRequestsPerPage caps the bounded closed-PR scan (#467) at one
@@ -705,7 +705,7 @@ func (c *GhClient) listIssues(ctx context.Context, repo Repository, state string
 	if state == "" {
 		state = "open"
 	}
-	args := []string{"-X", "GET", endpoint(repo, "issues"), "-f", "state=" + state}
+	fields := []string{"state=" + state}
 	cleaned := make([]string, 0, len(labels))
 	for _, label := range labels {
 		if trimmed := strings.TrimSpace(label); trimmed != "" {
@@ -713,14 +713,14 @@ func (c *GhClient) listIssues(ctx context.Context, repo Repository, state string
 		}
 	}
 	if len(cleaned) > 0 {
-		args = append(args, "-f", "labels="+strings.Join(cleaned, ","))
+		fields = append(fields, "labels="+strings.Join(cleaned, ","))
 	}
 	var issues []Issue
 	var err error
 	if conditionalEnabled() {
-		issues, err = conditionalPaginatedJSON[Issue](ctx, c, repo, 100, args...)
+		issues, err = conditionalListJSON[Issue](ctx, c, repo, conditionalListPageBudget(state), endpoint(repo, "issues"), fields...)
 	} else {
-		issues, err = apiPaginatedJSON[Issue](ctx, c, args...)
+		issues, err = apiPaginatedJSON[Issue](ctx, c, getFieldArgs(endpoint(repo, "issues"), fields)...)
 	}
 	if err != nil {
 		return nil, err
@@ -880,17 +880,9 @@ func isPullRequestAlreadyExists(err error) bool {
 
 // ListIssueComments reads one issue or PR conversation whole, in comment order,
 // CommentPageSize per page: a thread shorter than that is one request, so no
-// concurrent edit can shift a comment between pages of the read (#2791). With
-// conditional reads on, each page is its own ETag request (#2952).
+// concurrent edit can shift a comment between pages of the read (#2791).
 func (c *GhClient) ListIssueComments(ctx context.Context, repo Repository, issueNumber int64) ([]IssueComment, error) {
-	path := endpoint(repo, "issues", issueNumber, "comments")
-	var comments []IssueComment
-	var err error
-	if conditionalEnabled() {
-		comments, err = conditionalPaginatedJSON[IssueComment](ctx, c, repo, CommentPageSize, "-X", "GET", path)
-	} else {
-		comments, err = apiPaginatedJSON[IssueComment](ctx, c, path+"?per_page="+strconv.Itoa(CommentPageSize))
-	}
+	comments, err := apiPaginatedJSON[IssueComment](ctx, c, endpoint(repo, "issues", issueNumber, "comments")+"?per_page="+strconv.Itoa(CommentPageSize))
 	return dedupeComments(comments), err
 }
 
@@ -1952,28 +1944,67 @@ func conditionalPageJSON[T any](ctx context.Context, c *GhClient, repo Repositor
 	return values, key, nil
 }
 
-// conditionalPaginatedJSON reads every page of a list endpoint, each page as
-// its own ETag request (`-f page=N`), and stops at the first page shorter than
-// perPage. An unchanged list therefore costs only 304s, which GitHub does not
-// count against the REST quota (#2952). Page 1 keeps the single-page request
-// key, so lists shorter than one page reuse the validators they already had.
-func conditionalPaginatedJSON[T any](ctx context.Context, c *GhClient, repo Repository, perPage int, args ...string) ([]T, error) {
-	base := append(args[:len(args):len(args)], "-f", "per_page="+strconv.Itoa(perPage))
+// conditionalListPageSize is the page size of every conditional list read.
+const conditionalListPageSize = 100
+
+// maxConditionalOpenListPages bounds the page-wise walk of an open-state list.
+// Every page is a separate gh call, so each one takes its own limiter admission
+// (min_interval, secondary-limit backoff). Past this many pages the list is
+// re-read in one batched --paginate call instead, as before #2952.
+const maxConditionalOpenListPages = 10
+
+// conditionalListPageBudget returns how many pages a conditional list read may
+// walk one by one. Open lists are polled every tick and stay small, so they are
+// read page-wise. Closed and all-state lists grow without bound and are read
+// rarely, so they keep the single conditional first page with a batched
+// --paginate fallback.
+func conditionalListPageBudget(state string) int {
+	if state == "open" {
+		return maxConditionalOpenListPages
+	}
+	return 1
+}
+
+func getFieldArgs(path string, fields []string) []string {
+	args := make([]string, 0, 3+2*len(fields))
+	args = append(args, "-X", "GET", path)
+	for _, field := range fields {
+		args = append(args, "-f", field)
+	}
+	return args
+}
+
+// conditionalListJSON reads a list endpoint with up to maxPages ETag requests,
+// one per page (`-f page=N`), stopping at the first short page. An unchanged
+// list therefore costs only 304s, which GitHub does not count against the REST
+// quota (#2952). Page 1 keeps the single-page request key, so lists shorter than
+// one page reuse the validators they already had. A list longer than maxPages
+// pages is re-read with one batched --paginate call, and the pages read so far
+// are dropped from the cache so a list that size never keeps cache entries.
+func conditionalListJSON[T any](ctx context.Context, c *GhClient, repo Repository, maxPages int, path string, fields ...string) ([]T, error) {
+	args := getFieldArgs(path, fields)
+	pageOne := append(args[:len(args):len(args)], "-f", "per_page="+strconv.Itoa(conditionalListPageSize))
 	var values []T
-	for page := 1; ; page++ {
-		pageArgs := base
+	keys := make([]string, 0, maxPages)
+	for page := 1; page <= maxPages; page++ {
+		pageArgs := pageOne
 		if page > 1 {
-			pageArgs = append(base[:len(base):len(base)], "-f", "page="+strconv.Itoa(page))
+			pageArgs = append(pageOne[:len(pageOne):len(pageOne)], "-f", "page="+strconv.Itoa(page))
 		}
-		items, _, err := conditionalPageJSON[T](ctx, c, repo, pageArgs...)
+		items, key, err := conditionalPageJSON[T](ctx, c, repo, pageArgs...)
 		if err != nil {
 			return nil, err
 		}
 		values = append(values, items...)
-		if len(items) < perPage {
+		if len(items) < conditionalListPageSize {
 			return values, nil
 		}
+		keys = append(keys, key)
 	}
+	for _, key := range keys {
+		evictConditionalEntry(key)
+	}
+	return apiPaginatedJSON[T](ctx, c, args...)
 }
 
 func decodePaginatedJSON[T any](output string) ([]T, error) {

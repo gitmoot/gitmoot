@@ -207,8 +207,6 @@ func TestDeleteRepository(t *testing.T) {
 }
 
 func TestListIssueCommentsDedupesByID(t *testing.T) {
-	ConfigureConditional(false)
-	t.Cleanup(resetConditionalState)
 	runner := &fakeRunner{
 		results: []subprocess.Result{{
 			Stdout: `[
