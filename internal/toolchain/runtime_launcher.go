@@ -126,8 +126,9 @@ func (s *stageSource) stageInterpreter(gitmootHome string, chain []string) (stri
 
 // publish copies the accepted members into the engine root and publishes them by
 // rename, writing the recorded digest and the launcher before the rename so a
-// partially built tree never acquires the published name.
-func (s *stageSource) publish(root string, publishedName string, runtimeName string, entrypoint string, interpreter string, fingerprint string) error {
+// partially built tree never acquires the published name. identified is the
+// member digest the published name was derived from.
+func (s *stageSource) publish(root string, publishedName string, runtimeName string, entrypoint string, interpreter string, fingerprint string, identified string) error {
 	if err := os.MkdirAll(root, 0o700); err != nil {
 		return err
 	}
@@ -152,12 +153,16 @@ func (s *stageSource) publish(root string, publishedName string, runtimeName str
 		}
 	}()
 
-	if err := s.copyInto(destination, staging); err != nil {
-		return err
-	}
-	memberDigest, err := s.digest()
+	// THE RECORDED DIGEST DESCRIBES THE BYTES COPIED, not a second look at the
+	// source (#2964 review): the copy hashes what it writes, and a source that
+	// changed since its name was derived - which a memoized digest would not
+	// notice - is refused before the tree gets that name.
+	memberDigest, err := s.copyInto(destination, staging)
 	if err != nil {
 		return err
+	}
+	if memberDigest != identified {
+		return fmt.Errorf("%w: source members changed while being published (copied %s, identified %s)", ErrRuntimeNotStageable, memberDigest, identified)
 	}
 	// BOTH VALUES ARE RECORDED: the member digest proves the bytes on reuse, and
 	// the published fingerprint proves the claim - they differ when a script
