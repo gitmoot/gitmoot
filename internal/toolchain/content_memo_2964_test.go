@@ -72,10 +72,10 @@ func rewrite(t *testing.T, path string, content string) {
 	t.Fatalf("%s kept its modification time across 2 s of rewrites", path)
 }
 
-// #2964: a second dispatch over an unchanged runtime reads no file content, and
-// a same-size content change, a mode change, or a same-size change to the
-// published copy each forces a full read again.
-func TestStageRuntimeReadsUnchangedTreesOnce2964(t *testing.T) {
+// #2964: a second dispatch over an unchanged runtime reads only its published
+// copy, and a same-size content change, a mode change, or a same-size change
+// to the published copy each forces a full read again.
+func TestStageRuntimeReadsUnchangedSourcesOnce2964(t *testing.T) {
 	settleEverything(t)
 	home := t.TempDir()
 	source := filepath.Join(t.TempDir(), "claude")
@@ -87,18 +87,17 @@ func TestStageRuntimeReadsUnchangedTreesOnce2964(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The first dispatch publishes, so its published copy is new; a second
-	// one validates that copy in full, and only a third has nothing to read.
-	if _, _, err := StageRuntime(home, "claude", source); err != nil {
-		t.Fatal(err)
-	}
-	*reads = nil
-	again, _, err := StageRuntime(home, "claude", source)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if again != first || len(*reads) != 0 {
-		t.Fatalf("an unchanged dispatch staged %q (first %q) and read %v; want the same path and no reads", again, first, *reads)
+	// A repeat dispatch takes the source's identity from the memo and reads
+	// only the published copy, which verification always reads in full.
+	for range 2 {
+		*reads = nil
+		again, _, err := StageRuntime(home, "claude", source)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if again != first || len(*reads) != 1 {
+			t.Fatalf("an unchanged dispatch staged %q (first %q) and read %v; want the same path and one read, of the published copy", again, first, *reads)
+		}
 	}
 
 	rewrite(t, source, "#!/bin/sh\nprintf 'v2\\n'\n")
@@ -214,8 +213,8 @@ func openTestStageSource(t *testing.T, path string) *stageSource {
 }
 
 // #2964 review: publishing hashes the bytes it copies. A source rewritten in
-// place after its name was derived - here with the member's earlier stats
-// still in hand, so its digest is served from the memo - is refused.
+// place after its name was derived is refused rather than published under
+// that name.
 func TestPublishRefusesBytesThatDifferFromTheIdentifiedDigest2964(t *testing.T) {
 	settleEverything(t)
 	source := filepath.Join(t.TempDir(), "claude")
@@ -231,9 +230,6 @@ func TestPublishRefusesBytesThatDifferFromTheIdentifiedDigest2964(t *testing.T) 
 		t.Fatal(err)
 	}
 	rewrite(t, source, "#!/bin/sh\nprintf 'v2\\n'\n")
-	if again, err := stale.digest(); err != nil || again != identified {
-		t.Fatalf("the stale source digested to %q (err %v); this test needs the memo to serve %q", again, err, identified)
-	}
 	root := t.TempDir()
 	err = stale.publish(root, "claude-test", "claude", "claude", "", identified, identified)
 	if !errors.Is(err, ErrRuntimeNotStageable) {
@@ -241,6 +237,66 @@ func TestPublishRefusesBytesThatDifferFromTheIdentifiedDigest2964(t *testing.T) 
 	}
 	if _, statErr := os.Lstat(filepath.Join(root, "claude-test")); !errors.Is(statErr, os.ErrNotExist) {
 		t.Fatalf("a refused publish left the published name behind (%v)", statErr)
+	}
+}
+
+// #2964 review: a memo hit is accepted only while every descriptor still
+// presents the version it was collected at.
+func TestMemoHitRechecksDescriptorVersions2964(t *testing.T) {
+	settleEverything(t)
+	source := filepath.Join(t.TempDir(), "claude")
+	if err := os.WriteFile(source, []byte("#!/bin/sh\nprintf 'v1\\n'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	identified, err := openTestStageSource(t, source).digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	collected := openTestStageSource(t, source)
+	rewrite(t, source, "#!/bin/sh\nprintf 'v2\\n'\n")
+	reads := countContentReads(t)
+	got, err := collected.digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got == identified || len(*reads) != 1 {
+		t.Fatalf("a source collected before a write digested to %q (before the write %q) and read %v; want the new bytes read", got, identified, *reads)
+	}
+}
+
+// #2964 review: verifying a published toolchain copy reads every byte, so a
+// same-size change to a warm, settled copy is restaged rather than served.
+func TestStageVerifiesAWarmPublishedCopyInFull2964(t *testing.T) {
+	settleEverything(t)
+	base := t.TempDir()
+	home := filepath.Join(base, "home")
+	source := goInstall(t, filepath.Join(base, "src"))
+	staged, err := Stage(home, source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reads := countContentReads(t)
+	for range 2 {
+		*reads = nil
+		if _, err := Stage(home, source); err != nil {
+			t.Fatal(err)
+		}
+		if len(*reads) != 1 || (*reads)[0] != "bin/go" {
+			t.Fatalf("a warm Stage read %v; want only the published bin/go, read in full", *reads)
+		}
+	}
+	compiler := filepath.Join(staged, "bin", "go")
+	original, err := os.ReadFile(compiler)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rewrite(t, compiler, strings.Replace(string(original), "echo go", "echo og", 1))
+	restaged, err := Stage(home, source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if content, err := os.ReadFile(filepath.Join(restaged, "bin", "go")); err != nil || string(content) != string(original) {
+		t.Fatalf("Stage served bin/go %q (err %v), want the source's %q", content, err, original)
 	}
 }
 

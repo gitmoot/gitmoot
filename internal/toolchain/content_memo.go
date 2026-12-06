@@ -10,12 +10,13 @@ import (
 	"time"
 )
 
-// CONTENT DIGESTS ARE MEMOIZED BY FILE VERSION (#2964). Every read-only review
+// SOURCE DIGESTS ARE MEMOIZED BY FILE VERSION (#2964). Every read-only review
 // dispatch digests the runtime source, the published runtime copy and the Go
 // toolchain's executables; on the live host that re-read the same unchanged
-// bytes at about 18 s of CPU per 120 s under review load. A digest is now kept
-// against the fstat of the descriptor that was read, and an unchanged tree
-// costs the stats the walk already makes.
+// bytes at about 18 s of CPU per 120 s under review load, 13 s of it on the
+// sources. A source digest is now kept against the fstat of the descriptor
+// that was read, so an unchanged source costs the stats the walk already
+// makes. Published copies are still read in full on every verification.
 //
 // WHAT MAKES A KEY NAME ONE CONTENT, and the guard it needs:
 //
@@ -40,19 +41,26 @@ import (
 //     filed under the version that preceded it.
 //   - Timestamps are not a complete change record: a store through a shared
 //     writable mapping whose page is already dirty does not stamp the file
-//     again (and tmpfs never writes back to re-arm the stamp). So a memoized
-//     digest lives contentMemoLifetime and the file is then read in full
-//     again: such a writer - which must already hold write access to an
-//     installed toolchain, runtime, or the engine's own published copy - can
-//     go unseen for at most that long. Validation was always a point-in-time
-//     check; this bounds how stale its point may be.
-//   - Publishing never trusts the memo: the copy hashes the bytes it writes
-//     and must match the digest the published name came from.
+//     again (and tmpfs never writes back to re-arm the stamp). So the memo
+//     serves only IDENTITY - the name a source is published under - and never
+//     VERIFICATION (see contentReuse). A source changed that way keeps its
+//     previous identity for up to contentMemoLifetime, which selects the
+//     previous genuine copy, itself verified by a full read; publishing a new
+//     copy hashes the bytes it writes and must match the name.
 //   - A miss of any kind, including a platform without these stat fields, is a
-//     full read. The memo can only skip work, never change a result that a
-//     full read of the same descriptors would give at a time inside its
-//     lifetime.
+//     full read.
 const contentSettle = 2 * time.Second
+
+// contentReuse says whether a digest may come from the memo.
+type contentReuse bool
+
+const (
+	// reuseSettledDigests: deriving the identity of a source installation.
+	reuseSettledDigests contentReuse = true
+	// readEveryByte: verifying a published copy, which is the check that a
+	// tampered or crash-truncated copy is never handed to a seat.
+	readEveryByte contentReuse = false
+)
 
 // contentMemoLifetime bounds how long a memoized digest is trusted.
 const contentMemoLifetime = 5 * time.Minute

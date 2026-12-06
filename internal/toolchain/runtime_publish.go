@@ -114,7 +114,10 @@ func (s *stageSource) digest() (string, error) {
 	now := contentClock()
 	memoKey, memoizable := treeContentKey(s.members, now)
 	if memoizable {
-		if digest, ok := treeDigests.load(memoKey, now); ok {
+		// A hit must also match every descriptor's version NOW: a member
+		// written after its own fstat but before the rest were collected
+		// would otherwise be named by the stats it had before that write.
+		if digest, ok := treeDigests.load(memoKey, now); ok && s.unchangedSinceCollected() {
 			return digest, nil
 		}
 	}
@@ -188,7 +191,7 @@ func (s *stageSource) frame(open func(stagedMember) (*os.File, error)) (string, 
 			}
 		}
 		if err != nil {
-			return "", fmt.Errorf("%w: read %q: %v", ErrRuntimeNotStageable, member.relative, err)
+			return "", fmt.Errorf("%w: copy %q: %w", ErrRuntimeNotStageable, member.relative, err)
 		}
 		if written != member.info.Size() {
 			return "", fmt.Errorf("%w: %q changed size while being read (%d vs %d)", ErrRuntimeNotStageable, member.relative, written, member.info.Size())
@@ -305,5 +308,7 @@ func publishedMembersDigest(publishedPath string, entrypoint string) (string, er
 		kept = append(kept, member)
 	}
 	source := &stageSource{tree: tree, members: kept, entrypoint: entrypoint}
-	return source.digest()
+	// readEveryByte: this is the tamper and corruption check of a published
+	// copy, so it never takes a digest from the memo (#2964).
+	return source.frame(nil)
 }
