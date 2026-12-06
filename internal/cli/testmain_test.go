@@ -20,6 +20,7 @@ import (
 	"github.com/gitmoot/gitmoot/internal/config"
 	"github.com/gitmoot/gitmoot/internal/sandbox"
 	"github.com/gitmoot/gitmoot/internal/workflow"
+	"golang.org/x/sys/unix"
 )
 
 // TestMain MUST stay in the default build (#1760 step 3). It is the package's
@@ -281,8 +282,10 @@ func installHermeticGH(candidate, basePATH string) (*hermeticGHInstall, error) {
 	}
 	check := exec.Command(stub)
 	check.Dir = configDir
-	if out, _ := check.CombinedOutput(); !strings.Contains(string(out), hermeticGHStubMarker) {
-		return fail(fmt.Errorf("stub %s does not run from another working directory: %q", stub, out))
+	if out, err := check.CombinedOutput(); !strings.Contains(string(out), hermeticGHStubMarker) {
+		// The stub exits non-zero by design, so err matters only when the
+		// marker is missing: it names why the stub did not run (#2938).
+		return fail(fmt.Errorf("stub %s does not run from another working directory: %q (%v)", stub, out, err))
 	}
 	if err := os.Setenv("PATH", bin+string(os.PathListSeparator)+basePATH); err != nil {
 		return fail(err)
@@ -296,9 +299,10 @@ func installHermeticGH(candidate, basePATH string) (*hermeticGHInstall, error) {
 // tempRootPATHSpellings returns the spellings of a temp root that can carry
 // the stub on PATH (#2923 review), best first. A spelling qualifies only if it
 // names the directory the kernel opens for root (os.SameFile), contains no
-// PATH list separator (it would split into two entries), and does not start
-// with /proc/ (/proc/self/cwd names a different directory for a child in
-// another working directory). Two are considered:
+// PATH list separator (it would split into two entries), and resolves without
+// passing through /proc (resolvesThroughProc): /proc/self/cwd names a
+// different directory for a child in another working directory, however it is
+// reached. Two are considered:
 //   - the physical path, which is stable for every child. The kernel resolves
 //     a relative root against the PHYSICAL working directory and a `..` after
 //     a symlink against the link's target; EvalSymlinks expands each link
@@ -339,8 +343,10 @@ func tempRootPATHSpellings(root string) ([]string, error) {
 	}
 	var spellings []string
 	for _, spelling := range candidates {
-		if slices.Contains(spellings, spelling) || strings.ContainsRune(spelling, os.PathListSeparator) ||
-			strings.HasPrefix(spelling, "/proc/") {
+		if slices.Contains(spellings, spelling) || strings.ContainsRune(spelling, os.PathListSeparator) {
+			continue
+		}
+		if viaProc, err := resolvesThroughProc(spelling); err != nil || viaProc {
 			continue
 		}
 		if info, err := os.Stat(spelling); err != nil || !os.SameFile(info, want) {
@@ -352,6 +358,85 @@ func tempRootPATHSpellings(root string) ([]string, error) {
 		return nil, errors.Join(fmt.Errorf("temp root %q has no spelling PATH can carry the gh stub in (it contains the PATH list separator %q or depends on the working directory); set TMPDIR to a plain absolute path", root, os.PathListSeparator), physicalErr)
 	}
 	return spellings, nil
+}
+
+// resolvesThroughProc reports whether resolving path, component by component
+// as the kernel does (a link's target replaces it, and a later ".." applies to
+// that target), reaches /proc at any step. A spelling that does depends on
+// the resolving process, directly or through any chain of links (#2938: a
+// link to /proc/self/cwd followed by enough ".." to climb back out passed a
+// check made from one working directory and named nothing from a deeper one).
+// Each step is relative to an open directory, so a physical path past
+// PATH_MAX that a short alias reaches is still walked.
+func resolvesThroughProc(path string) (bool, error) {
+	if !filepath.IsAbs(path) {
+		return false, fmt.Errorf("%q is not absolute", path)
+	}
+	const dirFlags = unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC
+	dir, err := unix.Open("/", dirFlags, 0)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = unix.Close(dir) }()
+	enter := func(name string, flags int) error {
+		next, err := unix.Openat(dir, name, flags, 0)
+		if err != nil {
+			return fmt.Errorf("%q: open %q: %w", path, name, err)
+		}
+		_ = unix.Close(dir)
+		dir = next
+		return nil
+	}
+	under := func(at string) bool { return at == "/proc" || strings.HasPrefix(at, "/proc/") }
+	// current is the physical location of dir: links are expanded, never
+	// entered, so ".." is its lexical parent.
+	current, pending, links := "/", strings.Split(path, "/"), 0
+	for len(pending) > 0 {
+		name := pending[0]
+		pending = pending[1:]
+		switch name {
+		case "", ".":
+			continue
+		case "..":
+			if err := enter("..", dirFlags); err != nil {
+				return false, err
+			}
+			current = filepath.Dir(current)
+			continue
+		}
+		next := filepath.Join(current, name)
+		if under(next) {
+			return true, nil
+		}
+		var stat unix.Stat_t
+		if err := unix.Fstatat(dir, name, &stat, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+			return false, fmt.Errorf("%q: stat %q: %w", path, name, err)
+		}
+		if stat.Mode&unix.S_IFMT != unix.S_IFLNK {
+			if err := enter(name, dirFlags|unix.O_NOFOLLOW); err != nil {
+				return false, err
+			}
+			current = next
+			continue
+		}
+		if links++; links > 255 {
+			return false, fmt.Errorf("%q: too many levels of symbolic links", path)
+		}
+		buf := make([]byte, unix.PathMax)
+		n, err := unix.Readlinkat(dir, name, buf)
+		if err != nil {
+			return false, fmt.Errorf("%q: readlink %q: %w", path, name, err)
+		}
+		target := string(buf[:n])
+		if filepath.IsAbs(target) {
+			if err := enter("/", dirFlags); err != nil {
+				return false, err
+			}
+			current = "/"
+		}
+		pending = append(strings.Split(target, "/"), pending...)
+	}
+	return false, nil
 }
 
 // makeShortTestTempRoot makes <parent>/gt<8 hex> under the first parent that

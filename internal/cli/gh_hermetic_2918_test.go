@@ -316,13 +316,14 @@ func TestHermeticGHFallsBackFromALongPhysicalRoot2918(t *testing.T) {
 }
 
 // Cleanup removes the directory setup made, even after the alias TMPDIR named
-// it by is gone (#2923 review).
+// it by is gone (#2923 review). The target carries the PATH list separator,
+// so setup can only have gone through the alias (#2938).
 func TestHermeticGHCleanupSurvivesAVanishedAlias2918(t *testing.T) {
 	base, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
-	target, alias := filepath.Join(base, "target"), filepath.Join(base, "alias")
+	target, alias := filepath.Join(base, "tar"+string(os.PathListSeparator)+"get"), filepath.Join(base, "alias")
 	if err := os.Mkdir(target, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -333,6 +334,9 @@ func TestHermeticGHCleanupSurvivesAVanishedAlias2918(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if filepath.Dir(inst.dir) != alias {
+		t.Fatalf("stub dir %s was not set up through the alias %s", inst.dir, alias)
+	}
 	if err := os.Remove(alias); err != nil {
 		t.Fatal(err)
 	}
@@ -341,5 +345,41 @@ func TestHermeticGHCleanupSurvivesAVanishedAlias2918(t *testing.T) {
 	}
 	if entries, err := os.ReadDir(target); err != nil || len(entries) != 0 {
 		t.Fatalf("target after cleanup = %d entries, %v; want the stub dir gone", len(entries), err)
+	}
+}
+
+// #2938: a spelling that reaches the temp root through /proc/self/cwd names
+// it only from working directories at the depth the check ran in, however
+// many links lead there. Setup must refuse it rather than install a stub a
+// deeper child cannot find.
+func TestHermeticGHRefusesASpellingThroughProcSelfCwd2938(t *testing.T) {
+	if _, err := os.Stat("/proc/self/cwd"); err != nil {
+		t.Skip("no /proc/self/cwd here")
+	}
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The root itself carries the list separator, so only the alias could
+	// carry the stub.
+	root := filepath.Join(base, "ro"+string(os.PathListSeparator)+"ot")
+	if err := os.Mkdir(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	viaCwd := filepath.Join(base, "via-cwd")
+	if err := os.Symlink("/proc/self/cwd"+strings.Repeat("/..", 64)+root, viaCwd); err != nil {
+		t.Fatal(err)
+	}
+	indirect := filepath.Join(base, "indirect")
+	if err := os.Symlink(viaCwd, indirect); err != nil {
+		t.Fatal(err)
+	}
+	for _, alias := range []string{viaCwd, indirect} {
+		if info, err := os.Stat(alias); err != nil || !info.IsDir() {
+			t.Fatalf("%s does not reach the root from here (%v); the test proves nothing", alias, err)
+		}
+		if inst, err := isolateForTest(t, alias); err == nil {
+			t.Fatalf("setup accepted %s, which resolves through /proc/self/cwd, as stub dir %s", alias, inst.dir)
+		}
 	}
 }
