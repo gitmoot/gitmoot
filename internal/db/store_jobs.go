@@ -2888,8 +2888,8 @@ func (s *Store) reclaimCandidatesByQuery(ctx context.Context, query string, args
 // marker. Blocked is excluded: it is resumable and therefore still owns its
 // worktree. The payload predicates exclude ordinary task worktrees.
 //
-// The `job_wt` MATERIALIZED CTE extracts each job's worktree_path (and the other
-// payload fields) EXACTLY ONCE. The prior form correlated the owner NOT EXISTS
+// The `job_wt` MATERIALIZED CTE resolves each job's worktree_path EXACTLY ONCE.
+// The prior form correlated the owner NOT EXISTS
 // with json_extract(owner.payload,...) = json_extract(j.payload,...), so SQLite
 // re-parsed every owner row's full JSON payload for every outer candidate row —
 // O(jobs^2) JSON reparses. On this host's live store (~3500 jobs, some payloads
@@ -2899,78 +2899,30 @@ func (s *Store) reclaimCandidatesByQuery(ctx context.Context, query string, args
 // ~700x faster (verified against a live snapshot). The MATERIALIZED hint is
 // required — without it SQLite inlines the CTE and re-parses per reference.
 //
-// The `WHERE json_valid(payload)` guard is load-bearing: the CTE extracts eagerly
-// over every row, and json_extract ERRORS on a non-JSON payload — and ” is the
-// column's schema default (payload TEXT NOT NULL DEFAULT ”), a tolerated store
-// state (the write path swallows marshal errors). Without the guard a single
-// bad-payload row would fail this query on every reclaim tick. Invalid-payload
-// rows have no worktree_path, so they can never be a candidate or an owner: the
-// guard is a no-op on the result set and matches the sibling json_valid guards
-// (store_jobs.go json*Reclaim queries).
+// #2951: job_wt reads each job's path from jobs.worktree_ref_hint (see
+// worktreeRefHintSQL) instead of parsing every payload: the full parse cost
+// 1.6-1.9 s per call on the live store's 594 MB of payloads, every reclaim
+// interval. The hint holds json_extract's own answer wherever it is not '?',
+// so those rows match the parse exactly; a '?' row is parsed here with
+// json_extract as before. A NULL hint means the payload never contains the
+// text worktree_path, so json_extract finds no path there (the one gap, a key
+// spelled with \u escapes, is the same as listJobWorktreeRefsFullSQL's: no
+// writer produces it). Rows without a path can be neither a candidate nor an
+// owner, so leaving them out changes no result. An invalid '?' payload gets a
+// NULL path for the same reason; json_extract ERRORS on non-JSON text, so the
+// json_valid guard stays.
+// The candidate payload fields (repo, delegation_id, read_only_worktree,
+// fix_worktree) are parsed only for rows that survive every column filter in
+// pre (2 rows on the live store), and the repo window then ranks the same set
+// the old single filter produced.
 // Current-generation obligations supply the terminal clock and completion state.
 // Publication may refresh jobs.updated_at; old removal events belong to old
 // generations and cannot suppress a replacement generation's obligation.
 // Like DelegationReclaimCandidates, the window is per repository (#2517).
 func (s *Store) AgedDelegationReclaimCandidates(ctx context.Context, cutoff time.Time) ([]ReclaimCandidate, error) {
 	cutoffStr := cutoff.UTC().Format("2006-01-02 15:04:05")
-	rows, err := s.db.QueryContext(ctx, `
-		WITH job_wt AS MATERIALIZED (
-			SELECT id, state, lifecycle_generation,
-			       COALESCE(json_extract(payload, '$.repo'), '') AS repo,
-			       unixepoch(COALESCE(NULLIF(updated_at, ''), created_at)) AS ts,
-			       json_extract(payload, '$.worktree_path') AS worktree_path,
-			       COALESCE(json_extract(payload, '$.delegation_id'), '') AS delegation_id,
-			       COALESCE(json_extract(payload, '$.read_only_worktree'), 0) AS read_only_worktree,
-			       COALESCE(json_extract(payload, '$.fix_worktree'), 0) AS fix_worktree
-			FROM jobs
-			WHERE json_valid(payload)
-		), cleanup_wt AS MATERIALIZED (
-			SELECT j.*, obligation.resource_id,
-			       obligation.lifecycle_generation AS cleanup_generation,
-			       obligation.state AS cleanup_state, obligation.next_attempt_at,
-			       CASE WHEN obligation.resource_id IS NULL
-			                  OR obligation.lifecycle_generation < j.lifecycle_generation THEN j.ts
-			            WHEN obligation.lifecycle_generation = j.lifecycle_generation
-			                  THEN unixepoch(obligation.terminal_at) END AS terminal_ts
-			FROM job_wt j
-			LEFT JOIN cleanup_obligations obligation
-			  ON obligation.owner_job_id = j.id
-			 AND obligation.expected_path = j.worktree_path
-		)
-		SELECT id, repo FROM (
-		SELECT j.id, j.repo,
-		       CASE WHEN j.cleanup_generation = j.lifecycle_generation
-		            THEN COALESCE(unixepoch(j.next_attempt_at), j.terminal_ts)
-		            ELSE j.terminal_ts END AS due,
-		       ROW_NUMBER() OVER (PARTITION BY j.repo ORDER BY
-		            CASE WHEN j.cleanup_generation = j.lifecycle_generation
-		                 THEN COALESCE(unixepoch(j.next_attempt_at), j.terminal_ts)
-		                 ELSE j.terminal_ts END, j.id) AS repo_rank
-		FROM cleanup_wt j
-		WHERE j.state IN ('succeeded', 'failed', 'cancelled')
-		  AND j.terminal_ts <= unixepoch(?)
-		  AND COALESCE(j.worktree_path, '') <> ''
-		  AND (j.delegation_id <> '' OR j.read_only_worktree = 1 OR j.fix_worktree = 1)
-		  AND NOT EXISTS (
-			SELECT 1 FROM cleanup_wt owner
-			WHERE owner.id <> j.id
-			  AND owner.worktree_path = j.worktree_path
-			  AND (owner.state NOT IN ('succeeded', 'failed', 'cancelled')
-			       OR owner.terminal_ts IS NULL
-			       OR owner.terminal_ts > unixepoch(?))
-		  )
-		  AND (j.resource_id IS NOT NULL OR NOT EXISTS (
-			SELECT 1 FROM job_events e
-			WHERE e.job_id = j.id
-			  AND e.kind IN ('delegation_worktree_removed', 'delegation_worktree_reclaimed_ttl')
-		  ))
-		  AND (j.resource_id IS NULL OR j.cleanup_generation < j.lifecycle_generation OR (
-			j.cleanup_state IN ('pending', 'retryable')
-			AND unixepoch(j.next_attempt_at) <= unixepoch('now')
-		  ))
-		)
-		WHERE repo_rank <= ?
-		ORDER BY due, id`, cutoffStr, cutoffStr, delegationWorktreeReclaimCandidateLimit)
+	rows, err := s.db.QueryContext(ctx, agedDelegationReclaimCandidatesSQL,
+		cutoffStr, cutoffStr, delegationWorktreeReclaimCandidateLimit)
 	if err != nil {
 		return nil, err
 	}
@@ -2985,6 +2937,70 @@ func (s *Store) AgedDelegationReclaimCandidates(ctx context.Context, cutoff time
 	}
 	return candidates, rows.Err()
 }
+
+const agedDelegationReclaimCandidatesSQL = `
+		WITH job_wt AS MATERIALIZED (
+			SELECT id, state, lifecycle_generation,
+			       unixepoch(COALESCE(NULLIF(updated_at, ''), created_at)) AS ts,
+			       CASE WHEN worktree_ref_hint <> '?' THEN worktree_ref_hint
+			            WHEN json_valid(payload) THEN json_extract(payload, '$.worktree_path') END AS worktree_path
+			FROM jobs INDEXED BY idx_jobs_worktree_ref_hint
+			WHERE worktree_ref_hint IS NOT NULL
+		), cleanup_wt AS MATERIALIZED (
+			SELECT j.*, obligation.resource_id,
+			       obligation.lifecycle_generation AS cleanup_generation,
+			       obligation.state AS cleanup_state, obligation.next_attempt_at,
+			       CASE WHEN obligation.resource_id IS NULL
+			                  OR obligation.lifecycle_generation < j.lifecycle_generation THEN j.ts
+			            WHEN obligation.lifecycle_generation = j.lifecycle_generation
+			                  THEN unixepoch(obligation.terminal_at) END AS terminal_ts
+			FROM job_wt j
+			LEFT JOIN cleanup_obligations obligation
+			  ON obligation.owner_job_id = j.id
+			 AND obligation.expected_path = j.worktree_path
+		), pre AS MATERIALIZED (
+			SELECT j.* FROM cleanup_wt j
+			WHERE j.state IN ('succeeded', 'failed', 'cancelled')
+			  AND j.terminal_ts <= unixepoch(?1)
+			  AND COALESCE(j.worktree_path, '') <> ''
+			  AND NOT EXISTS (
+				SELECT 1 FROM cleanup_wt owner
+				WHERE owner.id <> j.id
+				  AND owner.worktree_path = j.worktree_path
+				  AND (owner.state NOT IN ('succeeded', 'failed', 'cancelled')
+				       OR owner.terminal_ts IS NULL
+				       OR owner.terminal_ts > unixepoch(?2))
+			  )
+			  AND (j.resource_id IS NOT NULL OR NOT EXISTS (
+				SELECT 1 FROM job_events e
+				WHERE e.job_id = j.id
+				  AND e.kind IN ('delegation_worktree_removed', 'delegation_worktree_reclaimed_ttl')
+			  ))
+			  AND (j.resource_id IS NULL OR j.cleanup_generation < j.lifecycle_generation OR (
+				j.cleanup_state IN ('pending', 'retryable')
+				AND unixepoch(j.next_attempt_at) <= unixepoch('now')
+			  ))
+		), cand AS (
+			SELECT pre.*, COALESCE(json_extract(jobs.payload, '$.repo'), '') AS repo
+			FROM pre JOIN jobs ON jobs.id = pre.id
+			WHERE json_valid(jobs.payload)
+			  AND (COALESCE(json_extract(jobs.payload, '$.delegation_id'), '') <> ''
+			       OR COALESCE(json_extract(jobs.payload, '$.read_only_worktree'), 0) = 1
+			       OR COALESCE(json_extract(jobs.payload, '$.fix_worktree'), 0) = 1)
+		)
+		SELECT id, repo FROM (
+		SELECT j.id, j.repo,
+		       CASE WHEN j.cleanup_generation = j.lifecycle_generation
+		            THEN COALESCE(unixepoch(j.next_attempt_at), j.terminal_ts)
+		            ELSE j.terminal_ts END AS due,
+		       ROW_NUMBER() OVER (PARTITION BY j.repo ORDER BY
+		            CASE WHEN j.cleanup_generation = j.lifecycle_generation
+		                 THEN COALESCE(unixepoch(j.next_attempt_at), j.terminal_ts)
+		                 ELSE j.terminal_ts END, j.id) AS repo_rank
+		FROM cand j
+		)
+		WHERE repo_rank <= ?3
+		ORDER BY due, id`
 
 // JobIDsWithPendingAdvanceRetry returns the IDs of jobs whose LATEST post-delivery
 // advancement event (by id) is still an unreconciled attempt marker
