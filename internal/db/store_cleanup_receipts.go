@@ -213,7 +213,7 @@ func (s *Store) RecordCleanupArtifactSnapshot(ctx context.Context, owner Job, sn
 	}
 	defer tx.Rollback()
 	row := tx.QueryRowContext(ctx, `UPDATE jobs
-		SET payload=json_set(payload, '$.cleanup_artifacts', json(?)), updated_at=CURRENT_TIMESTAMP
+		SET payload=json_set(payload, '$.cleanup_artifacts', json(?)), payload_rev = payload_rev + 1, updated_at=CURRENT_TIMESTAMP
 		WHERE id=? AND lifecycle_generation=? AND state=? AND CAST(payload AS TEXT)=?
 		  AND state IN ('succeeded', 'failed', 'cancelled')
 		RETURNING payload`,
@@ -238,7 +238,7 @@ func (s *Store) RecordReadOnlyCleanupDiff(ctx context.Context, owner Job, diff s
 	row := tx.QueryRowContext(ctx, `UPDATE jobs SET payload=json_set(payload,
 		'$.read_only_worktree_diff', ?,
 		'$.read_only_worktree_diff_truncated', json(?),
-		'$.read_only_worktree_diff_error', ?), updated_at=CURRENT_TIMESTAMP
+		'$.read_only_worktree_diff_error', ?), payload_rev = payload_rev + 1, updated_at=CURRENT_TIMESTAMP
 		WHERE id=? AND lifecycle_generation=? AND state=? AND CAST(payload AS TEXT)=?
 		  AND state IN ('succeeded', 'failed', 'cancelled')
 		RETURNING payload`,

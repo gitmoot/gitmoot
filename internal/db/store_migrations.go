@@ -3604,6 +3604,21 @@ END;
 UPDATE jobs SET worktree_ref_hint = ` + worktreeRefHintSQL("payload") + `
 	WHERE worktree_ref_hint IS NULL AND ` + worktreeRefCandidateSQL("payload") + `;
 	`,
+	// #2963: an exact version of a job's payload, so a reader can tell
+	// whether it changed without reading it. Every statement in this tree
+	// that writes payload sets payload_rev = payload_rev + 1 in the same
+	// string literal (TestEveryPayloadWriteBumpsRevision2963 holds them to
+	// it). The trigger covers every other writer - an older binary still
+	// running against this store, or manual SQL - and fires only when the
+	// writer left payload_rev unchanged, so a current writer pays no second
+	// row write. Adding a column with a constant default rewrites no row.
+	`
+ALTER TABLE jobs ADD COLUMN payload_rev INTEGER NOT NULL DEFAULT 0;
+CREATE TRIGGER jobs_payload_rev AFTER UPDATE OF payload ON jobs
+	WHEN NEW.payload_rev IS OLD.payload_rev BEGIN
+	UPDATE jobs SET payload_rev = OLD.payload_rev + 1 WHERE rowid = NEW.rowid;
+END;
+	`,
 }
 
 // worktreeRefCandidateSQL is true for payload text p that may carry a
