@@ -143,58 +143,62 @@ func listRuns(args []string, stdout, stderr io.Writer, command, onlyType string)
 	var reasonEvents map[string]db.JobEvent
 	var locks []db.ResourceLock
 	var reviewStatuses map[string]reviewStatusDisplay
-	// signalKilled is the #1726 filter set; killedErr is kept so a lookup failure
-	// refuses the listing rather than widening it.
-	var signalKilled map[string]string
+	// killedErr is kept so a campaign listing's evidence lookup failure refuses
+	// the listing rather than widening it.
 	var killedErr error
 	var paths config.Paths
 	if err := withStoreAndPaths(*home, func(resolvedPaths config.Paths, store *db.Store) error {
 		paths = resolvedPaths
 		ctx := context.Background()
-		if *killed {
-			// A LOOKUP FAILURE MUST NOT SILENTLY WIDEN THE FILTER. Every other map
-			// here is best-effort because losing it only drops a column; losing this
-			// one would list every job as killed, which is the wrong direction for a
-			// filter an operator uses to find abandoned work.
-			signalKilled, killedErr = store.JobIDsWithEventKind(ctx, workflow.DeliverySignalKilledEvent)
-			if killedErr != nil {
-				return nil
-			}
-		}
 		var err error
 		if strings.TrimSpace(*workflowID) != "" {
 			jobs, err = store.ListDetailedJobsByWorkflow(ctx, strings.TrimSpace(*workflowID), 0)
-			if err == nil && *killed {
+			if err != nil {
+				return err
+			}
+			if *killed {
+				// A LOOKUP FAILURE MUST NOT SILENTLY WIDEN THE FILTER. Every
+				// other map here is best-effort because losing it only drops a
+				// column; losing this one would list every job as killed, the
+				// wrong direction for a filter that finds abandoned work.
+				var signalKilled map[string]string
+				signalKilled, killedErr = store.JobIDsWithEventKind(ctx, workflow.DeliverySignalKilledEvent)
+				if killedErr != nil {
+					return nil
+				}
 				jobs = retainJobsWithID(jobs, signalKilled)
 			}
+			// Filter before the per-job derivations: each is a pure function
+			// of one job, so deriving only the listed rows changes no output.
+			jobs = filterJobs(jobs, *repo, *state, onlyType, *pr)
+			if *limit > 0 {
+				jobs = newestJobs(jobs, *limit)
+			}
 		} else {
-			// #2914: state, type and the killed set are applied in SQL, and so
-			// is the limit when no payload filter is left for Go, so a filtered
-			// listing reads only its own rows' payloads instead of every job's.
+			// #2914: state, type and the killed evidence are applied in SQL,
+			// and so is the limit when no payload filter is left for Go, so a
+			// filtered listing reads only its own rows' payloads instead of
+			// every job's. The rows come back in id order; only repo and pull
+			// request, which live in the payload, are decided here (#2946).
 			filter := db.JobListFilter{State: strings.TrimSpace(*state), Type: onlyType}
 			if *killed {
-				filter.IDs = make([]string, 0, len(signalKilled))
-				for id := range signalKilled {
-					filter.IDs = append(filter.IDs, id)
-				}
+				filter.EventKind = workflow.DeliverySignalKilledEvent
 			}
-			if strings.TrimSpace(*repo) == "" && *pr == 0 {
+			payloadFiltered := strings.TrimSpace(*repo) != "" || *pr != 0
+			if !payloadFiltered {
 				filter.Newest = *limit
 			}
-			jobs, err = store.ListJobsFiltered(ctx, filter)
-		}
-		if err != nil {
-			return err
+			if jobs, err = store.ListJobsFiltered(ctx, filter); err != nil {
+				return err
+			}
+			if payloadFiltered {
+				jobs = retainPayloadMatches(jobs, *repo, *pr)
+				if *limit > 0 {
+					jobs = newestJobs(jobs, *limit)
+				}
+			}
 		}
 		preflightFailed, _ = store.JobIDsWithEventKind(ctx, "delegation_preflight_failed")
-		// Filter before the per-job derivations: each is a pure function of one
-		// job, so deriving only the listed rows changes no output. The SQL
-		// filters make the state and type checks here no-ops; repo and pull
-		// request live in the payload and are decided here.
-		jobs = filterJobs(jobs, *repo, *state, onlyType, *pr)
-		if *limit > 0 {
-			jobs = newestJobs(jobs, *limit)
-		}
 		reasonEvents, _ = store.LatestJobEventsOfKinds(context.Background(), stuckReasonEventKinds)
 		locks, _ = store.ListResourceLocks(context.Background())
 		reviewStatuses = deriveReviewStatuses(context.Background(), store, jobs, time.Now().UTC())
@@ -1503,30 +1507,34 @@ func retainJobsWithID(jobs []db.Job, keep map[string]string) []db.Job {
 // filterJobs keeps the jobs matching every non-empty filter, sorted by id. A
 // pullRequest of 0 matches any; the payload is decoded at most once per job.
 func filterJobs(jobs []db.Job, repoFilter, stateFilter, typeFilter string, pullRequest int) []db.Job {
-	repoFilter = strings.TrimSpace(repoFilter)
 	stateFilter = strings.TrimSpace(stateFilter)
 	filtered := make([]db.Job, 0, len(jobs))
 	for _, job := range jobs {
-		if stateFilter != "" && job.State != stateFilter {
-			continue
+		if (stateFilter == "" || job.State == stateFilter) && (typeFilter == "" || job.Type == typeFilter) {
+			filtered = append(filtered, job)
 		}
-		if typeFilter != "" && job.Type != typeFilter {
-			continue
-		}
-		if repoFilter != "" || pullRequest != 0 {
-			payload, err := jobListPayload(job)
-			if err != nil ||
-				(repoFilter != "" && payload.Repo != repoFilter) ||
-				(pullRequest != 0 && payload.PullRequest != pullRequest) {
-				continue
-			}
-		}
-		filtered = append(filtered, job)
 	}
+	filtered = retainPayloadMatches(filtered, repoFilter, pullRequest)
 	sort.Slice(filtered, func(i, j int) bool {
 		return filtered[i].ID < filtered[j].ID
 	})
 	return filtered
+}
+
+// retainPayloadMatches keeps, in order and in place, the jobs whose payload
+// names repoFilter (when non-blank) and pullRequest (when non-zero). A payload
+// that does not decode matches neither.
+func retainPayloadMatches(jobs []db.Job, repoFilter string, pullRequest int) []db.Job {
+	repoFilter = strings.TrimSpace(repoFilter)
+	if repoFilter == "" && pullRequest == 0 {
+		return jobs
+	}
+	return slices.DeleteFunc(jobs, func(job db.Job) bool {
+		payload, err := jobListPayload(job)
+		return err != nil ||
+			(repoFilter != "" && payload.Repo != repoFilter) ||
+			(pullRequest != 0 && payload.PullRequest != pullRequest)
+	})
 }
 
 // newestJobs keeps the n newest of jobs, then restores filterJobs' id order.

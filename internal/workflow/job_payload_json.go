@@ -45,13 +45,15 @@ func (p *JobPayload) ClearExecBackendOverride() {
 }
 
 // UnmarshalJSON retains unknown members so a newer payload can pass through an
-// older daemon without losing fields that daemon does not understand.
+// older daemon without losing fields that daemon does not understand. Its typed
+// pass IS DecodeJobPayloadForDisplay, so the two agree on every field and
+// error by construction (#2946).
 func (p *JobPayload) UnmarshalJSON(data []byte) error {
-	var decoded jobPayloadJSON
-	if err := json.Unmarshal(data, &decoded); err != nil {
+	decoded, err := DecodeJobPayloadForDisplay(data)
+	if err != nil {
 		return err
 	}
-	*p = JobPayload(decoded)
+	*p = decoded
 
 	var envelope map[string]json.RawMessage
 	if err := json.Unmarshal(data, &envelope); err != nil {
@@ -70,10 +72,10 @@ func (p *JobPayload) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// DecodeJobPayloadForDisplay decodes the known members only, with exactly the
-// field values and errors of UnmarshalJSON. It skips the second parse that
-// UnmarshalJSON spends on retaining unknown members and on exec_backend
-// presence, which roughly halves the cost of listing every job (#2914).
+// DecodeJobPayloadForDisplay decodes the known members only; it is the typed
+// pass of UnmarshalJSON. It skips the second parse that UnmarshalJSON spends
+// on retaining unknown members and on exec_backend presence, which roughly
+// halves the cost of listing every job (#2914).
 // The result is READ-ONLY: re-marshalling it would drop the unknown members,
 // and ExecBackendOverride cannot tell an explicit empty selector from none.
 func DecodeJobPayloadForDisplay(data []byte) (JobPayload, error) {

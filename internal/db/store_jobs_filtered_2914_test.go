@@ -11,7 +11,7 @@ import (
 
 // #2914: ListJobsFiltered must list exactly what filtering ListJobs in Go
 // lists: the same jobs, in id order, with --limit's newest-by-created_at-then-id
-// rule, and an empty id set matching nothing rather than everything.
+// rule, and an event kind no job has matching nothing rather than everything.
 func TestListJobsFilteredMatchesFilteringListJobs2914(t *testing.T) {
 	store := openStoreOperationsTestStore(t)
 	ctx := context.Background()
@@ -31,20 +31,32 @@ func TestListJobsFilteredMatchesFilteringListJobs2914(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// #2946: a job carries zero to two events of each recorded kind.
+	kinds := []string{"delivery_signal_killed", "queued", "never_recorded"}
+	events := map[string]map[string]bool{}
+	for _, id := range ids {
+		for _, kind := range kinds[:2] {
+			for range rng.Intn(3) {
+				if _, err := store.db.ExecContext(ctx, `INSERT INTO job_events (job_id, kind, message) VALUES (?, ?, '')`, id, kind); err != nil {
+					t.Fatal(err)
+				}
+				if events[kind] == nil {
+					events[kind] = map[string]bool{}
+				}
+				events[kind][id] = true
+			}
+		}
+	}
 	all, err := store.ListJobs(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	reference := func(filter JobListFilter) []string {
-		keep := map[string]bool{}
-		for _, id := range filter.IDs {
-			keep[id] = true
-		}
 		var matched []Job
 		for _, job := range all {
 			if (filter.State == "" || job.State == filter.State) &&
 				(filter.Type == "" || job.Type == filter.Type) &&
-				(filter.IDs == nil || keep[job.ID]) {
+				(filter.EventKind == "" || events[filter.EventKind][job.ID]) {
 				matched = append(matched, job)
 			}
 		}
@@ -72,11 +84,8 @@ func TestListJobsFilteredMatchesFilteringListJobs2914(t *testing.T) {
 		if rng.Intn(2) == 0 {
 			filter.Type = types[rng.Intn(len(types))]
 		}
-		switch rng.Intn(4) {
-		case 0:
-			filter.IDs = []string{}
-		case 1:
-			filter.IDs = []string{ids[rng.Intn(len(ids))], ids[rng.Intn(len(ids))], "no-such-job"}
+		if rng.Intn(2) == 0 {
+			filter.EventKind = kinds[rng.Intn(len(kinds))]
 		}
 		if rng.Intn(2) == 0 {
 			filter.Newest = 1 + rng.Intn(15)

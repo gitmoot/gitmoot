@@ -3,7 +3,6 @@ package toolchain
 import (
 	"crypto/sha256"
 	"encoding/binary"
-	"io"
 	"io/fs"
 	"os"
 	"sync"
@@ -77,6 +76,17 @@ type contentKey struct {
 	mtime, ctime int64
 }
 
+// appendBinary appends every field of k as one big-endian word, in
+// declaration order, without allocating (#2969: binary.Append's reflection
+// allocated once per tree member). TestContentKeyEncodingCoversEveryField2969
+// fails when a field is added to contentKey and not here.
+func (k contentKey) appendBinary(b []byte) []byte {
+	for _, word := range [...]uint64{k.dev, k.ino, uint64(k.size), uint64(k.mode), uint64(k.mtime), uint64(k.ctime)} {
+		b = binary.BigEndian.AppendUint64(b, word)
+	}
+	return b
+}
+
 // settledContentKey returns info's key and whether a digest of it may be
 // memoized: info must come from fstat of the descriptor about to be read, and
 // now must be read after that fstat.
@@ -148,22 +158,19 @@ var treeDigests = &memoTable[[sha256.Size]byte, string]{limit: 256}
 // is memoizable only when every member is.
 func treeContentKey(members []stagedMember, now time.Time) ([sha256.Size]byte, bool) {
 	sum := sha256.New()
-	var scratch [8]byte
-	word := func(value uint64) {
-		binary.BigEndian.PutUint64(scratch[:], value)
-		sum.Write(scratch[:])
-	}
-	word(uint64(len(members)))
+	// One buffer per tree, reused for each member's whole record (#2969):
+	// encoding the key and converting the name each allocated per member.
+	record := binary.BigEndian.AppendUint64(make([]byte, 0, 256), uint64(len(members)))
+	sum.Write(record)
 	for _, member := range members {
 		key, ok := settledContentKey(member.info, now)
 		if !ok {
 			return [sha256.Size]byte{}, false
 		}
-		word(uint64(len(member.relative)))
-		_, _ = io.WriteString(sum, member.relative)
-		// The whole fixed-width key, so a field added to contentKey changes
-		// the tree key as it changes file-memo equality.
-		_ = binary.Write(sum, binary.BigEndian, key)
+		record = binary.BigEndian.AppendUint64(record[:0], uint64(len(member.relative)))
+		record = append(record, member.relative...)
+		record = key.appendBinary(record)
+		sum.Write(record)
 	}
 	return [sha256.Size]byte(sum.Sum(nil)), true
 }

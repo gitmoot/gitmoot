@@ -169,9 +169,11 @@ func TestPriorVerdictMemoMatchesFullRender2963(t *testing.T) {
 	}
 }
 
-// #2963: past its budget the memo forgets the least recently rendered other
-// repo, never the one just rendered, and a forgotten repo renders cold and
-// correct.
+// #2963: past its budget the memo forgets the least recently rendered idle
+// other repo, never the one just rendered nor one a render is using, and a
+// forgotten repo renders cold and correct. #2967: every entry is charged, and
+// a repo whose memo alone exceeds the budget renders without retaining it.
+// #2970 review: what a busy repo kept over budget is trimmed when it goes idle.
 func TestPriorVerdictMemoForgetsIdleReposPastBudget2963(t *testing.T) {
 	ctx := context.Background()
 	paths := config.PathsForHome(t.TempDir())
@@ -183,16 +185,21 @@ func TestPriorVerdictMemoForgetsIdleReposPastBudget2963(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = store.Close() })
-	repos := []string{"acme/a", "acme/b", "acme/c"}
+	repos := []string{"acme/a", "acme/b", "acme/c", "acme/d"}
 	for _, repo := range repos {
 		if err := store.CreateJob(ctx, db.Job{ID: "review-" + repo, Agent: "reviewer", Type: "review", State: "succeeded",
 			Payload: fmt.Sprintf(`{"repo":%q,"pull_request":1,"result":{"decision":"approved","summary":"s"}}`, repo)}); err != nil {
 			t.Fatal(err)
 		}
+		// A job with no verdict still costs its entry.
+		if err := store.CreateJob(ctx, db.Job{ID: "review-none-" + repo, Agent: "reviewer", Type: "review", State: "queued",
+			Payload: fmt.Sprintf(`{"repo":%q,"pull_request":1}`, repo)}); err != nil {
+			t.Fatal(err)
+		}
 	}
 	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
 	clock := func() time.Time { return now }
-	memo := &priorVerdictMemo{lists: map[string]*priorVerdictMemoList{}, budget: 1}
+	memo := &priorVerdictMemo{lists: map[string]*priorVerdictMemoList{}, budget: priorVerdictMemoBudget}
 	render := func(repo string) int {
 		t.Helper()
 		got, decoded, err := memo.render(ctx, store, repo, clock)
@@ -201,16 +208,42 @@ func TestPriorVerdictMemoForgetsIdleReposPastBudget2963(t *testing.T) {
 		}
 		return decoded
 	}
-	for _, repo := range repos {
+	scope := func(repo string) string { return store.DatabasePath() + "\x00" + repo }
+	render("acme/a")
+	size := memo.lists[scope("acme/a")].bytes
+	if element := len(memo.lists[scope("acme/a")].elements["review-acme/a"].element); size < element+2*priorVerdictMemoEntryCost {
+		t.Fatalf("a repo of one verdict and one empty job retained %d bytes; want both entries charged above the %d-byte element", size, element)
+	}
+
+	// Room for one repo: rendering the others forgets all but the last,
+	// except a repo another render is using.
+	memo.budget = 2*size - 1
+	busy := memo.acquire(scope("acme/a"))
+	for _, repo := range repos[1:] {
 		render(repo)
 	}
-	if len(memo.lists) != 1 {
-		t.Fatalf("a one-byte budget kept %d repos; want only the last rendered", len(memo.lists))
+	if _, ok := memo.lists[scope("acme/a")]; !ok || len(memo.lists) != 2 {
+		t.Fatalf("a budget for one repo kept %d repos (busy acme/a kept: %v); want the busy one and the last rendered", len(memo.lists), ok)
 	}
-	if decoded := render("acme/c"); decoded != 0 {
+	memo.release(busy)
+	if _, ok := memo.lists[scope("acme/d")]; !ok || len(memo.lists) != 1 {
+		t.Fatalf("after the busy repo went idle the memo kept %d repos (acme/d kept: %v); want it trimmed back to the last rendered", len(memo.lists), ok)
+	}
+	if decoded := render("acme/d"); decoded != 0 {
 		t.Fatalf("the last rendered repo decoded %d payloads; it should have been kept", decoded)
 	}
-	if decoded := render("acme/a"); decoded != 1 {
-		t.Fatalf("a forgotten repo decoded %d payloads; want a cold render of 1", decoded)
+	if decoded := render("acme/b"); decoded != 2 {
+		t.Fatalf("a forgotten repo decoded %d payloads; want a cold render of 2", decoded)
+	}
+
+	// Smaller than one repo: every render is correct and retains nothing.
+	memo.budget = size - 1
+	for range 2 {
+		if decoded := render("acme/c"); decoded != 2 {
+			t.Fatalf("an oversized repo decoded %d payloads; want every render cold", decoded)
+		}
+	}
+	if list := memo.lists[scope("acme/c")]; list.bytes != 0 || list.elements != nil {
+		t.Fatalf("an oversized repo retained %d bytes and %d entries; want none", list.bytes, len(list.elements))
 	}
 }
