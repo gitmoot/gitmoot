@@ -54,12 +54,23 @@ func sourceDigestReads(t *testing.T, path string) []string {
 // time has moved, which a write moves together with ctime. Writes inside one
 // coarse kernel tick share both, which is the case the settle rule exists
 // for; settleEverything switches that rule off, so the test must leave the
-// tick itself.
+// tick itself. A read-only file (a published copy) is made writable for the
+// write and given its mode back, since only root may write it as it is.
 func rewrite(t *testing.T, path string, content string) {
 	t.Helper()
 	before, err := os.Stat(path)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if mode := before.Mode().Perm(); mode&0o200 == 0 {
+		if err := os.Chmod(path, mode|0o200); err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if err := os.Chmod(path, mode); err != nil {
+				t.Fatal(err)
+			}
+		}()
 	}
 	for range 400 {
 		file, err := os.OpenFile(path, os.O_WRONLY|os.O_TRUNC, 0)
