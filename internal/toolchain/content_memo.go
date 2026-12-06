@@ -35,10 +35,27 @@ import (
 //     runs more than contentSettle behind could admit a version whose tick is
 //     still open; the trees this package reads are local installations and
 //     the engine's own home.
+//   - A digest is cached only if the descriptor still presents the same key
+//     after the read, so bytes read across a concurrent write are never
+//     filed under the version that preceded it.
+//   - Timestamps are not a complete change record: a store through a shared
+//     writable mapping whose page is already dirty does not stamp the file
+//     again (and tmpfs never writes back to re-arm the stamp). So a memoized
+//     digest lives contentMemoLifetime and the file is then read in full
+//     again: such a writer - which must already hold write access to an
+//     installed toolchain, runtime, or the engine's own published copy - can
+//     go unseen for at most that long. Validation was always a point-in-time
+//     check; this bounds how stale its point may be.
+//   - Publishing never trusts the memo: the copy hashes the bytes it writes
+//     and must match the digest the published name came from.
 //   - A miss of any kind, including a platform without these stat fields, is a
 //     full read. The memo can only skip work, never change a result that a
-//     full read of the same descriptors would give.
+//     full read of the same descriptors would give at a time inside its
+//     lifetime.
 const contentSettle = 2 * time.Second
+
+// contentMemoLifetime bounds how long a memoized digest is trusted.
+const contentMemoLifetime = 5 * time.Minute
 
 // contentKey identifies one version of a regular file.
 type contentKey struct {
@@ -60,29 +77,41 @@ func settledContentKey(info fs.FileInfo, now time.Time) (contentKey, bool) {
 	return key, key.ctime < settled && key.mtime < settled
 }
 
-// memoTable is a bounded map; reaching the bound forgets every entry, which
-// costs one full digest per tree and keeps a host that stages many trees from
+// memoTable is a bounded map of entries that expire after
+// contentMemoLifetime; reaching the bound forgets every entry, which costs
+// one full digest per tree and keeps a host that stages many trees from
 // growing without limit.
 type memoTable[K comparable, V any] struct {
 	mu      sync.Mutex
 	limit   int
-	entries map[K]V
+	entries map[K]memoEntry[V]
 }
 
-func (m *memoTable[K, V]) load(key K) (V, bool) {
+type memoEntry[V any] struct {
+	value  V
+	stored time.Time
+}
+
+// load returns the value stored for key, unless it was stored more than
+// contentMemoLifetime before now or after now (a clock that moved back).
+func (m *memoTable[K, V]) load(key K, now time.Time) (V, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	value, ok := m.entries[key]
-	return value, ok
+	entry, ok := m.entries[key]
+	if !ok || now.Before(entry.stored) || now.Sub(entry.stored) > contentMemoLifetime {
+		var zero V
+		return zero, false
+	}
+	return entry.value, true
 }
 
-func (m *memoTable[K, V]) store(key K, value V) {
+func (m *memoTable[K, V]) store(key K, value V, now time.Time) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.entries == nil || len(m.entries) >= m.limit {
-		m.entries = make(map[K]V)
+		m.entries = make(map[K]memoEntry[V])
 	}
-	m.entries[key] = value
+	m.entries[key] = memoEntry[V]{value: value, stored: now}
 }
 
 // fileDigests holds per-file sha256 sums for fingerprintExecutables.

@@ -645,15 +645,17 @@ func fingerprintExecutables(root *os.Root) (string, error) {
 // reconciliation needs, which is the one thing that decides that issue's cost.
 //
 // An unchanged executable reuses its sum without a read (#2964; see
-// content_memo.go). info is the fstat of handle, taken before this clock read.
+// content_memo.go). info is the fstat of handle, taken before this clock read,
+// and a sum is cached only if handle presents the same version after the read.
 func digestMember(root *os.Root, member string, into map[string][sha256.Size]byte) error {
 	return walkAnchored(root, member, func(parent *os.Root, leaf, displayPath string, info fs.FileInfo, handle *os.File) error {
 		if !info.Mode().IsRegular() || info.Mode().Perm()&0o111 == 0 {
 			return nil
 		}
-		key, memoizable := settledContentKey(info, contentClock())
+		now := contentClock()
+		key, memoizable := settledContentKey(info, now)
 		if memoizable {
-			if sum, ok := fileDigests.load(key); ok {
+			if sum, ok := fileDigests.load(key, now); ok {
 				into[displayPath] = sum
 				return nil
 			}
@@ -666,7 +668,11 @@ func digestMember(root *os.Root, member string, into map[string][sha256.Size]byt
 		}
 		into[displayPath] = [sha256.Size]byte(perFile.Sum(nil))
 		if memoizable {
-			fileDigests.store(key, into[displayPath])
+			if after, err := handle.Stat(); err == nil {
+				if afterKey, ok := statContentKey(after); ok && afterKey == key {
+					fileDigests.store(key, into[displayPath], now)
+				}
+			}
 		}
 		return nil
 	})
