@@ -83,6 +83,70 @@ func TestOpenOrgDirectivePredicateIsNotCorrelated(t *testing.T) {
 	}
 }
 
+// explainOps returns the program SQLite compiles for the SHIPPED sql text.
+func explainOps(t *testing.T, store *Store, sql string, args ...any) []struct {
+	op string
+	p1 int64
+} {
+	t.Helper()
+	rows, err := store.db.QueryContext(context.Background(), "EXPLAIN "+sql, args...)
+	if err != nil {
+		t.Fatalf("explain: %v", err)
+	}
+	defer rows.Close()
+	var ops []struct {
+		op string
+		p1 int64
+	}
+	for rows.Next() {
+		var addr, p1, p2, p3 int64
+		var op string
+		var p4, p5, comment any
+		if err := rows.Scan(&addr, &op, &p1, &p2, &p3, &p4, &p5, &comment); err != nil {
+			t.Fatalf("scan program row: %v", err)
+		}
+		ops = append(ops, struct {
+			op string
+			p1 int64
+		}{op, p1})
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("program rows: %v", err)
+	}
+	return ops
+}
+
+// #2972 review: a terminal lookup that misses must stop at the index probe.
+// NOT IN compiles a fallback that rewinds the whole marker list on each miss
+// looking for a NULL, so cost was open directives times every marker; the plan
+// cannot show it, the program can (a Rewind of the probed cursor).
+func TestOpenOrgDirectiveTerminalProbeHasNoNullScan2971(t *testing.T) {
+	store := openWorkflowTestStore(t)
+	for name, ops := range map[string][]struct {
+		op string
+		p1 int64
+	}{
+		"count": explainOps(t, store, countOpenOrgDirectiveObligationsSQL),
+		"list":  explainOps(t, store, listOpenOrgDirectiveObligationsSQL, 10),
+	} {
+		probes := 0
+		for i, probe := range ops {
+			if probe.op != "Found" && probe.op != "NotFound" {
+				continue
+			}
+			probes++
+			for _, later := range ops[i+1:] {
+				if later.op == "Rewind" && later.p1 == probe.p1 {
+					t.Fatalf("%s: cursor %d is rewound after its %s probe, so a miss scans the whole marker list", name, probe.p1, probe.op)
+				}
+			}
+		}
+		if probes == 0 {
+			t.Fatalf("%s: no membership probe in the program, so the absence of a rewind proves nothing", name)
+		}
+	}
+}
+
 // The rewrite derives the target id by TEXT extraction instead of building a
 // per-row literal, and these are the cases where a careless extraction silently
 // changes which directives read as open. Each one is a wrong ANSWER, not a

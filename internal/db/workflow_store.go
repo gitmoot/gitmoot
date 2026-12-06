@@ -1248,19 +1248,26 @@ const directiveAckMarkersCTE = `acks AS MATERIALIZED (
 // named so a test can EXPLAIN the SHIPPED text. Asserting on a copy of a query
 // proves nothing about the query that runs (#2138).
 //
-// The terminal anti-join is a row-value NOT IN, which SQLite answers from one
-// ephemeral index on (wid, target) built once. The LEFT JOIN it replaces got
-// an automatic index on wid alone, and nearly every directive shares one
-// workflow, so each directive walked every marker: quadratic again, 0.9s per
-// statement through modernc on the live store (#2971). Every column involved
-// is NOT NULL and target is never NULL, so NOT IN cannot turn UNKNOWN.
+// The terminal anti-join is a membership test against one ephemeral index on
+// (wid, target), built once. The LEFT JOIN it replaces got an automatic index
+// on wid alone, and nearly every directive shares one workflow, so each
+// directive walked every marker: quadratic again, 0.9s per statement through
+// modernc on the live store (#2971).
+//
+// It is spelled CASE WHEN ... IN, not NOT IN, on purpose. NOT IN must tell
+// false from UNKNOWN, so on every miss SQLite rewinds the whole marker list
+// looking for a NULL, which is open directives times every marker again
+// (#2972 review). A CASE condition treats UNKNOWN as false and stops at the
+// index probe. No NULL can occur anyway: every column involved is NOT NULL.
+const directiveNotTerminalSQL = `CASE WHEN (d.workflow_id, CAST(d.id AS TEXT)) IN (SELECT wid, target FROM markers) THEN 0 ELSE 1 END = 1`
+
 const countOpenOrgDirectiveObligationsSQL = `
 WITH ` + directiveTerminalMarkersCTE + `
 SELECT COUNT(*)
 FROM workflow_notes d
 WHERE substr(d.body, 1, length('[org:directive ')) = '[org:directive '
 	AND TRIM(d.directive_parked_at) = ''
-	AND (d.workflow_id, CAST(d.id AS TEXT)) NOT IN (SELECT wid, target FROM markers)`
+	AND ` + directiveNotTerminalSQL
 
 const listOpenOrgDirectiveObligationsSQL = `
 WITH ` + directiveTerminalMarkersCTE + `,
@@ -1273,7 +1280,7 @@ FROM workflow_notes d
 LEFT JOIN acks a ON a.wid = d.workflow_id AND a.target = CAST(d.id AS TEXT)
 WHERE substr(d.body, 1, length('[org:directive ')) = '[org:directive '
 	AND TRIM(d.directive_parked_at) = ''
-	AND (d.workflow_id, CAST(d.id AS TEXT)) NOT IN (SELECT wid, target FROM markers)
+	AND ` + directiveNotTerminalSQL + `
 ORDER BY d.created_at ASC, d.id ASC
 LIMIT ?`
 
