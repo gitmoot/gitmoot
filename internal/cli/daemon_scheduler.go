@@ -1191,6 +1191,10 @@ type tickCandidates struct {
 	// (#2691), so a pass reads every job's worktree_path once instead of once
 	// per candidate. See worktreeRefIndex.
 	worktreeRefs *workflow.WorktreeRefIndex
+	// advanceBackoff is the supervisor's CROSS-tick retry schedule for
+	// post-delivery advancements that keep failing (#2974). Like events it
+	// hangs off the tracker; nil retries every candidate every tick.
+	advanceBackoff *advanceRetryBackoff
 }
 
 type blockedSinceSinkMemo struct {
@@ -1719,7 +1723,13 @@ func retryPendingJobAdvancements(ctx context.Context, worker jobWorker, repoFilt
 	if err != nil {
 		return err
 	}
+	cand.advanceBackoff.retain(jobIDs)
 	for _, jobID := range jobIDs {
+		// Checked first because it is free: a job still backing off skips
+		// every lookup below (#2974).
+		if !cand.advanceBackoff.due(jobID) {
+			continue
+		}
 		if owned, err := cand.candidateBelongsToRepo(ctx, worker.Store, jobID, repoFilter); err != nil {
 			return err
 		} else if !owned {
@@ -1747,8 +1757,17 @@ func retryPendingJobAdvancements(ctx context.Context, worker jobWorker, repoFilt
 		if checkoutHeld != nil && checkoutHeld(pendingAdvancementCheckoutKey(ctx, worker.Store, job)) {
 			continue
 		}
-		if err := worker.advanceJob(ctx, job); err != nil {
-			writeLine(worker.Stdout, "job %s pending advancement retry failed: %v", job.ID, err)
+		advanceErr := worker.advanceJob(ctx, job)
+		if advanceErr != nil {
+			writeLine(worker.Stdout, "job %s pending advancement retry failed: %v", job.ID, advanceErr)
+		}
+		if cand.advanceBackoff != nil {
+			pending, checkErr := worker.jobNeedsAdvanceRetry(ctx, job.ID)
+			if advanceErr != nil || checkErr != nil || pending {
+				cand.advanceBackoff.failed(job.ID)
+			} else {
+				cand.advanceBackoff.settled(job.ID)
+			}
 		}
 	}
 	return nil
@@ -2278,6 +2297,7 @@ func runDaemonWorkerTickTracked(ctx context.Context, store *db.Store, worker job
 	if cand == nil {
 		cand = newTickCandidates(worker.Store)
 		cand.events = tracker.jobEventCandidateCache()
+		cand.advanceBackoff = tracker.advanceRetryBackoff()
 		cand.reclaimBudget.resume = tracker.reclaimResumeState()
 		defer cand.finishReclaimTick()
 		runWorktreeReclaim := tracker.worktreeReclaimDue(now)
@@ -2462,6 +2482,7 @@ func runEnabledRepoWorkerTicksTracked(ctx context.Context, store *db.Store, work
 	// The cursor cache is the one piece of candidate state that DOES span ticks:
 	// it hangs off the tracker, and the fresh carrier borrows it for this sweep.
 	cand.events = tracker.jobEventCandidateCache()
+	cand.advanceBackoff = tracker.advanceRetryBackoff()
 	// So does the reclaim resume position (#2517): the sweep's last repo is
 	// known only once the loop below ends.
 	cand.reclaimBudget.resume = tracker.reclaimResumeState()
