@@ -25,11 +25,11 @@ func resetConditionalState() {
 func TestConditionalRequestKeyIncludesLiteralArguments(t *testing.T) {
 	t.Setenv("GH_HOST", "github.example.com")
 	repo := Repository{Owner: "owner", Name: "repo"}
-	base := conditionalRequestKey(repo, []string{"api", "-X", "GET", "repos/owner/repo/issues", "-f", "state=open", "-f", "per_page=100"})
+	base := conditionalRequestKey(repo, []string{"-X", "GET", "repos/owner/repo/issues", "-f", "state=open", "-f", "per_page=100"})
 	for name, args := range map[string][]string{
-		"state":    {"api", "-X", "GET", "repos/owner/repo/issues", "-f", "state=closed", "-f", "per_page=100"},
-		"since":    {"api", "-X", "GET", "repos/owner/repo/issues", "-f", "state=open", "-f", "per_page=100", "-f", "since=2026-07-14T00:00:00Z"},
-		"per_page": {"api", "-X", "GET", "repos/owner/repo/issues", "-f", "state=open", "-f", "per_page=50"},
+		"state":    {"-X", "GET", "repos/owner/repo/issues", "-f", "state=closed", "-f", "per_page=100"},
+		"since":    {"-X", "GET", "repos/owner/repo/issues", "-f", "state=open", "-f", "per_page=100", "-f", "since=2026-07-14T00:00:00Z"},
+		"per_page": {"-X", "GET", "repos/owner/repo/issues", "-f", "state=open", "-f", "per_page=50"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			if got := conditionalRequestKey(repo, args); got == base {
@@ -411,6 +411,24 @@ func TestOpenListBatchShrinkEvictsWalkedPages2952(t *testing.T) {
 	}
 }
 
+// #2958: a batch that ends exactly on a page boundary keeps only the pages
+// that hold rows; the empty-page probe its page count allows for is not a
+// reason to keep a walked page past them.
+func TestOpenListExactMultipleBatchShrinkEvictsObsoletePage2958(t *testing.T) {
+	resetConditionalState()
+	server := &listServer{}
+	server.setRange(1, 250)
+	client := &GhClient{Runner: server}
+	server.poll(t, client, "open")
+	server.poll(t, client, "open")
+	server.setRange(1, 401)
+	server.beforePaginate = func() { server.setRange(1, 200) }
+	server.poll(t, client, "open")
+	if got := cachedConditionalEntries(); got != 2 {
+		t.Fatalf("cached pages after a batch that found exactly 2 full pages = %d, want 2", got)
+	}
+}
+
 // A walk that cached a page past the list's known end and then failed its
 // batched fallback must not leave that page behind once the list shrinks.
 func TestOpenListFailedFallbackLeavesNoSpeculativePage2952(t *testing.T) {
@@ -457,7 +475,7 @@ func TestClosedListKeepsBatchedRead2952(t *testing.T) {
 func TestConditional304CorruptCacheEvictsAndRetriesOnce(t *testing.T) {
 	resetConditionalState()
 	repo := Repository{Owner: "owner", Name: "repo"}
-	args := []string{"api", "-X", "GET", "repos/owner/repo/pulls", "-f", "state=open", "-f", "per_page=100"}
+	args := []string{"-X", "GET", "repos/owner/repo/pulls", "-f", "state=open", "-f", "per_page=100"}
 	key := conditionalRequestKey(repo, args)
 	conditionalRequests.Lock()
 	conditionalRequests.entries[key] = conditionalCacheEntry{etag: `"bad"`, body: []byte("not-json")}

@@ -3546,13 +3546,13 @@ CREATE INDEX IF NOT EXISTS idx_jobs_repo_pr_created ON jobs(repo, pull_request, 
 	// pending and attempted had (partial) indexes, so SQLite scanned all of
 	// wake_outbox (69K rows on the live store, ~1K of them open) on every
 	// drain tick and every per-role turn-hook read. The index is PARTIAL on
-	// purpose: only a statement carrying wakeOutboxOpenStateTerm can use it, so
+	// purpose: only a statement carrying idxWakeOutboxOpenTerm2913 can use it, so
 	// no other wake_outbox statement changes plan. A full index on state was
 	// tried first and pulled five of them off rowid, attempted_at and covering
 	// plans (#2943 review r1). The rowid suffix gives ORDER BY created_at, id.
 	`
 CREATE INDEX IF NOT EXISTS idx_wake_outbox_open ON wake_outbox(created_at)
-	WHERE ` + wakeOutboxOpenStateTerm + `;
+	WHERE ` + idxWakeOutboxOpenTerm2913 + `;
 	`,
 	// #2913: the reclaim guard's ListJobWorktreeRefs read the payload of every
 	// job mentioning worktree_path on every pass (most of 623 MB on the live
@@ -3568,7 +3568,7 @@ CREATE INDEX IF NOT EXISTS idx_wake_outbox_open ON wake_outbox(created_at)
 	`
 ALTER TABLE jobs ADD COLUMN worktree_ref_hint TEXT;
 UPDATE jobs SET worktree_ref_hint = ` + worktreeRefHintBefore2951SQL("payload") + `
-	WHERE payload LIKE '%worktree_path%';
+	WHERE ` + worktreeRefPlainKeySQL("payload") + `;
 CREATE INDEX IF NOT EXISTS idx_jobs_worktree_ref_hint ON jobs(worktree_ref_hint, id, state, updated_at, created_at)
 	WHERE worktree_ref_hint IS NOT NULL;
 CREATE TRIGGER IF NOT EXISTS jobs_worktree_ref_hint_insert AFTER INSERT ON jobs BEGIN
@@ -3584,10 +3584,12 @@ END;
 	`,
 	// #2951: the hint's NULL ("no worktree path") must be conclusive, because
 	// the aged reclaim query now skips NULL rows instead of parsing them. The
-	// old prefilter missed a key spelled only with JSON escapes or a KELVIN
-	// SIGN, which json_extract and encoding/json both read as the key. The
-	// triggers are recreated with worktreeRefCandidateSQL as the prefilter,
-	// and only NULL rows can change, so the rewrite touches those alone.
+	// old prefilter missed a key spelled only with JSON \u escapes, which
+	// json_extract and encoding/json both unescape, or with a KELVIN SIGN,
+	// which only encoding/json folds onto the key's "k" (SQLite does not fold
+	// it). The triggers are recreated with worktreeRefCandidateSQL as the
+	// prefilter, and only NULL rows can change, so the rewrite touches those
+	// alone.
 	`
 DROP TRIGGER IF EXISTS jobs_worktree_ref_hint_insert;
 DROP TRIGGER IF EXISTS jobs_worktree_ref_hint_payload;
@@ -3621,17 +3623,39 @@ END;
 	`,
 }
 
+// idxWakeOutboxOpenTerm2913 is the WHERE of the partial idx_wake_outbox_open
+// (#2913) and is MIGRATION TEXT, shared with the obligation read that needs it
+// (#2944). It must name only terminal states: the read ANDs it onto its
+// predicate, so a non-terminal state listed here would drop obligations.
+//
+// SQLite uses a partial index only for a statement whose WHERE carries the
+// index's own term, so the obligation read walks the ~1K open rows of a
+// 69K-row outbox while every other statement keeps its plan (a full index on
+// state pulled five of them off better plans). Never edit it, even to reorder
+// the literals: fresh stores would get a new index text, upgraded stores keep
+// this one, and the read would stop matching the index (slow, not wrong). A
+// change is a new migration that replaces the index, with a new constant.
+const idxWakeOutboxOpenTerm2913 = `state NOT IN ('delivered', 'superseded')`
+
+// worktreeRefPlainKeySQL is true for payload text p that contains the key in
+// plain text, in any ASCII case ('_' in the pattern matches any character).
+// It is the one spelling of that test: the #2942 backfill and prefilter, the
+// #2951 candidate test and the incremental read all build on it, so they
+// cannot drift apart.
+func worktreeRefPlainKeySQL(p string) string {
+	return p + " LIKE '%worktree_path%'"
+}
+
 // worktreeRefCandidateSQL is true for payload text p that may carry a
 // worktree_path member for json_extract or encoding/json, and false only where
-// neither can find one: p LIKE '%worktree_path%' (ASCII-case-insensitive, and
-// '_' matches any character) catches the key in any ASCII case, and
-// worktreeRefAltSpellingSQL catches every other way to spell it.
+// neither can find one: worktreeRefPlainKeySQL catches the key in any ASCII
+// case, and worktreeRefAltSpellingSQL catches every other way to spell it.
 //
 // SQLite's text functions stop at a raw NUL, and so does json_extract. A raw
 // NUL is never valid JSON, so encoding/json rejects the row and text after it
 // can hide nothing.
 func worktreeRefCandidateSQL(p string) string {
-	return "(" + p + " LIKE '%worktree_path%' OR " + worktreeRefAltSpellingSQL(p) + ")"
+	return "(" + worktreeRefPlainKeySQL(p) + " OR " + worktreeRefAltSpellingSQL(p) + ")"
 }
 
 // worktreeRefAltSpellingSQL is true for payload text p that may spell the
@@ -3668,12 +3692,16 @@ func worktreeRefAltSpellingSQL(p string) string {
 //     text containing it. encoding/json never writes these, so real payloads
 //     keep the fast path;
 //   - valid JSON with a top-level string value of printable ASCII, which both
-//     decoders unescape identically; '?' itself is excluded.
+//     decoders unescape identically. A value of '?' takes either branch and
+//     yields '?' both ways.
 //
 // json_valid guards the extraction, which fails on malformed JSON and would
-// fail the write. The text is migration SQL: changing it changes no store
-// already migrated, so a change needs a new migration that recreates the
-// triggers and rewrites the column.
+// fail the write. The text is migration SQL: changing what it computes
+// changes no store already migrated, so such a change needs a new migration
+// that recreates the triggers and rewrites the column. #2950 rewrote it
+// without changing its value on any input (the key length spelled as
+// length(), a comparison whose branches agreed dropped), which changes only
+// the trigger text a fresh store records.
 func worktreeRefHintSQL(p string) string {
 	return worktreeRefHintSQLWithPrefilter(p, worktreeRefCandidateSQL("{p}"))
 }
@@ -3682,7 +3710,7 @@ func worktreeRefHintSQL(p string) string {
 // with the LIKE alone as its prefilter. That migration keeps it so a store
 // migrated before #2951 and a fresh one pass through the same states.
 func worktreeRefHintBefore2951SQL(p string) string {
-	return worktreeRefHintSQLWithPrefilter(p, `{p} LIKE '%worktree_path%'`)
+	return worktreeRefHintSQLWithPrefilter(p, worktreeRefPlainKeySQL("{p}"))
 }
 
 // worktreeRefHintSQLWithPrefilter is the hint CASE for payload text p, NULL
@@ -3691,13 +3719,12 @@ func worktreeRefHintSQLWithPrefilter(p, prefilter string) string {
 	return strings.ReplaceAll(`CASE
 	WHEN NOT (`+prefilter+`) THEN NULL
 	WHEN instr(CAST({p} AS BLOB), x'00') > 0 THEN '?'
-	WHEN length({p}) - length(replace(lower({p}), 'worktree_path', '')) = 13
+	WHEN length({p}) - length(replace(lower({p}), 'worktree_path', '')) = length('worktree_path')
 		AND NOT `+worktreeRefAltSpellingSQL("{p}")+`
 		AND instr({p}, '\u0000') = 0
 		AND json_valid({p})
 		AND json_type({p}, '$.worktree_path') = 'text'
 		AND NOT (json_extract({p}, '$.worktree_path') GLOB '*[^ -~]*')
-		AND json_extract({p}, '$.worktree_path') != '?'
 	THEN json_extract({p}, '$.worktree_path')
 	ELSE '?'
 	END`, "{p}", p)

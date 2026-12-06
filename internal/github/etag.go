@@ -54,11 +54,12 @@ func conditionalEnabled() bool {
 	return conditionalRequests.enabled
 }
 
-func loadListPages(key string) (int, bool) {
+// loadListPages returns how many pages the list keyed by its first page took
+// last time, or 0 when unknown.
+func loadListPages(key string) int {
 	conditionalRequests.RLock()
 	defer conditionalRequests.RUnlock()
-	pages, ok := conditionalRequests.listPages[key]
-	return pages, ok
+	return conditionalRequests.listPages[key]
 }
 
 func storeListPages(key string, pages int) {
@@ -67,6 +68,10 @@ func storeListPages(key string, pages int) {
 	conditionalRequests.Unlock()
 }
 
+// conditionalRequestKey is the cache key of the `gh api` call with arguments
+// args (everything after "api"). It is the one key builder: the read that
+// stores an entry and the eviction that drops it both pass endpoint arguments
+// here, so they cannot disagree on the prefix (#2956, #2959).
 func conditionalRequestKey(repo Repository, args []string) string {
 	host := strings.TrimSpace(os.Getenv("GH_HOST"))
 	if host == "" {
@@ -75,7 +80,7 @@ func conditionalRequestKey(repo Repository, args []string) string {
 	// Length-prefix each literal arg so distinct argv lists cannot collide even
 	// when values contain spaces or separators.
 	var fingerprint strings.Builder
-	for _, arg := range args {
+	for _, arg := range append([]string{"api"}, args...) {
 		fingerprint.WriteString(strconv.Itoa(len(arg)))
 		fingerprint.WriteByte(':')
 		fingerprint.WriteString(arg)

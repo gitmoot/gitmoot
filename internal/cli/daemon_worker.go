@@ -1872,10 +1872,11 @@ const priorVerdictMemoBudget = 64 << 20
 // repo each time cost about 12 s of CPU per 120 s on the live store (3,169
 // reviews and 50 MB of payloads for gitmoot/gitmoot, #2963). With the memo a
 // render reads the keys from the index and decodes only new or changed jobs.
-// Past budget, the least recently rendered other repos are forgotten and
-// their next render is a cold one.
+// Past budget, the least recently rendered other repos that no render is
+// using or waiting for are forgotten and their next render is a cold one; a
+// repo whose own memo exceeds the budget renders without retaining one.
 type priorVerdictMemo struct {
-	mu     sync.Mutex // guards lists and each list's bytes and used
+	mu     sync.Mutex // guards lists and each list's bytes, used and users
 	lists  map[string]*priorVerdictMemoList
 	budget int
 	clock  uint64
@@ -1883,12 +1884,15 @@ type priorVerdictMemo struct {
 
 // priorVerdictMemoList is the memo of one store and repo. Its slot lets one
 // render at a time use and replace elements; renders of other repos do not
-// wait for it, and a waiting render gives up when its context ends.
+// wait for it, and a waiting render gives up when its context ends. users
+// counts the renders holding or awaiting the slot: while it is non-zero the
+// list stays registered, so every caller of a scope shares one slot (#2967).
 type priorVerdictMemoList struct {
 	slot     chan struct{}
 	elements map[string]priorVerdictMemoEntry
 	bytes    int
 	used     uint64
+	users    int
 }
 
 // priorVerdictMemoEntry is one job's element at one key; a nil element is a
@@ -1898,7 +1902,13 @@ type priorVerdictMemoEntry struct {
 	element []byte
 }
 
-func (m *priorVerdictMemo) list(scope string) *priorVerdictMemoList {
+// priorVerdictMemoEntryCost is what retaining one entry costs besides its
+// element and job id: the map slot and the entry itself. A job with no
+// verdict is charged this too.
+const priorVerdictMemoEntryCost = 128
+
+// acquire registers a user of scope's list, creating it if needed.
+func (m *priorVerdictMemo) acquire(scope string) *priorVerdictMemoList {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	list := m.lists[scope]
@@ -1906,16 +1916,29 @@ func (m *priorVerdictMemo) list(scope string) *priorVerdictMemoList {
 		list = &priorVerdictMemoList{slot: make(chan struct{}, 1)}
 		m.lists[scope] = list
 	}
+	list.users++
 	return list
 }
 
+func (m *priorVerdictMemo) release(list *priorVerdictMemoList) {
+	m.mu.Lock()
+	list.users--
+	m.mu.Unlock()
+}
+
 // retain records list's new size and forgets the least recently rendered
-// other lists until the memo fits its budget.
-func (m *priorVerdictMemo) retain(scope string, list *priorVerdictMemoList, size int) {
+// idle other lists until the memo fits its budget. It reports false, and
+// records nothing, when size alone exceeds the budget.
+func (m *priorVerdictMemo) retain(scope string, list *priorVerdictMemoList, size int) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.clock++
-	list.bytes, list.used = size, m.clock
+	list.used = m.clock
+	if size > m.budget {
+		list.bytes = 0
+		return false
+	}
+	list.bytes = size
 	total := 0
 	for _, other := range m.lists {
 		total += other.bytes
@@ -1923,16 +1946,17 @@ func (m *priorVerdictMemo) retain(scope string, list *priorVerdictMemoList, size
 	for total > m.budget {
 		oldest := ""
 		for name, other := range m.lists {
-			if name != scope && (oldest == "" || other.used < m.lists[oldest].used) {
+			if name != scope && other.users == 0 && (oldest == "" || other.used < m.lists[oldest].used) {
 				oldest = name
 			}
 		}
 		if oldest == "" {
-			return
+			return true
 		}
 		total -= m.lists[oldest].bytes
 		delete(m.lists, oldest)
 	}
+	return true
 }
 
 // render returns the artifact for repo, byte-identical to MarshalIndent of
@@ -1940,7 +1964,8 @@ func (m *priorVerdictMemo) retain(scope string, list *priorVerdictMemoList, size
 // how many payloads it read and decoded.
 func (m *priorVerdictMemo) render(ctx context.Context, store *db.Store, repo string, clock func() time.Time) ([]byte, int, error) {
 	scope := store.DatabasePath() + "\x00" + repo
-	list := m.list(scope)
+	list := m.acquire(scope)
+	defer m.release(list)
 	select {
 	case list.slot <- struct{}{}:
 	case <-ctx.Done():
@@ -1971,21 +1996,24 @@ func (m *priorVerdictMemo) render(ctx context.Context, store *db.Store, repo str
 			}
 		}
 		next[key.ID] = entry
+		retained += priorVerdictMemoEntryCost + len(key.ID) + len(entry.element)
 		if entry.element != nil {
 			elements = append(elements, entry.element)
-			retained += len(entry.element)
 		}
 	}
-	list.elements = next
-	m.retain(scope, list, retained)
+	if m.retain(scope, list, retained) {
+		list.elements = next
+	} else {
+		list.elements = nil
+	}
 	body, err := assemblePriorVerdicts(repo, asOf, elements)
 	return body, len(payloads), err
 }
 
-// priorVerdictListVerdicts is how MarshalIndent with a two-space indent
-// writes an empty Verdicts. A JSON string escapes every quote, so this text
-// can occur only as the field itself.
-const priorVerdictListVerdicts = `"verdicts": []`
+// priorVerdictListArray is how MarshalIndent writes an empty Verdicts. No
+// other member of the envelope encodes to it (#2967 checks that it occurs
+// once), so the splice does not depend on the field's JSON name.
+const priorVerdictListArray = `[]`
 
 // assemblePriorVerdicts writes the priorVerdictList document around elements,
 // each already indented for its depth, exactly as MarshalIndent with a
@@ -2002,12 +2030,11 @@ func assemblePriorVerdicts(repo string, asOf time.Time, elements [][]byte) ([]by
 	if len(elements) == 0 {
 		return append(envelope, '\n'), nil
 	}
-	at := bytes.Index(envelope, []byte(priorVerdictListVerdicts))
-	if at < 0 {
-		return nil, fmt.Errorf("prior verdict list has no verdicts array")
+	if bytes.Count(envelope, []byte(priorVerdictListArray)) != 1 {
+		return nil, fmt.Errorf("prior verdict list envelope does not hold exactly one empty array")
 	}
-	at += len(priorVerdictListVerdicts) - len("[]")
-	head, tail := envelope[:at], envelope[at+len("[]"):]
+	at := bytes.Index(envelope, []byte(priorVerdictListArray))
+	head, tail := envelope[:at], envelope[at+len(priorVerdictListArray):]
 	const open, separator, closing = "[\n    ", ",\n    ", "\n  ]"
 	size := len(head) + len(open) + (len(elements)-1)*len(separator) + len(closing) + len(tail) + 1
 	for _, element := range elements {

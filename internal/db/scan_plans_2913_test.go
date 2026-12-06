@@ -29,7 +29,7 @@ func TestWakeOutboxOpenStateTermExcludesExactlyTheTerminalStates2913(t *testing.
 	for _, definition := range wakeOutboxStateDefinitions {
 		var open bool
 		if err := store.db.QueryRowContext(context.Background(),
-			`SELECT `+wakeOutboxOpenStateTerm+` FROM (SELECT ? AS state)`, definition.state).Scan(&open); err != nil {
+			`SELECT `+idxWakeOutboxOpenTerm2913+` FROM (SELECT ? AS state)`, definition.state).Scan(&open); err != nil {
 			t.Fatal(err)
 		}
 		if terminal := definition.interpretation == wakeOutboxStateTerminal; open == terminal {
@@ -48,12 +48,24 @@ func TestWakeOutboxOpenIndexIsPartialOnTheOpenTerm2913(t *testing.T) {
 		`SELECT sql FROM sqlite_master WHERE type = 'index' AND tbl_name = 'wake_outbox' AND name = 'idx_wake_outbox_open'`).Scan(&sql); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(sql, "WHERE "+wakeOutboxOpenStateTerm) {
+	if !strings.Contains(sql, "WHERE "+idxWakeOutboxOpenTerm2913) {
 		t.Errorf("idx_wake_outbox_open is not partial on the open-state term:\n%s", sql)
 	}
-	plan := explainPlan(t, store, `SELECT id, target_role FROM wake_outbox WHERE id > ? AND id <= ? AND state = ?`, 1, 2, WakeOutboxStatePending)
-	if strings.Contains(plan, "idx_wake_outbox_open") {
-		t.Errorf("a statement without the open-state term chose the open index:\n%s", plan)
+	// #2944: the production fresh-drain statement, against an analyzed
+	// pending backlog, must keep off the open index and seek its one-ID
+	// window by rowid; a plan on either state index would read the backlog.
+	for i := range 500 {
+		if _, err := store.db.ExecContext(context.Background(),
+			`INSERT INTO wake_outbox (source_kind, source_id, target_role, coalesce_key) VALUES ('test', ?, 'gitmoot', 'k')`, i); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := store.db.ExecContext(context.Background(), `ANALYZE`); err != nil {
+		t.Fatal(err)
+	}
+	plan := explainPlan(t, store, listPendingWakeOutboxRolesSQL, 1, 2, WakeOutboxStatePending)
+	if strings.Contains(plan, "idx_wake_outbox_open") || !strings.Contains(plan, "USING INTEGER PRIMARY KEY (rowid>? AND rowid<?)") {
+		t.Errorf("the fresh-drain window does not seek by rowid:\n%s", plan)
 	}
 }
 
