@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -1851,16 +1852,179 @@ func renderPriorVerdictsFile(ctx context.Context, paths config.Paths, reviewRepo
 		return nil, fmt.Sprintf("workflow evidence: open store read-only: %v", err)
 	}
 	defer func() { _ = store.Close() }()
-	jobs, err := store.ListReviewJobsByRepo(ctx, repo)
+	body, _, err := priorVerdicts.render(ctx, store, repo, time.Now)
 	if err != nil {
 		return nil, fmt.Sprintf("workflow evidence: list prior verdicts: %v", err)
 	}
-	rendered := renderPriorVerdicts(repo, jobs)
-	body, err := json.MarshalIndent(rendered, "", "  ")
-	if err != nil {
-		return nil, fmt.Sprintf("workflow evidence: render prior verdicts: %v", err)
+	return body, ""
+}
+
+// priorVerdicts is the process's memo of rendered verdict elements.
+var priorVerdicts = &priorVerdictMemo{lists: map[string]*priorVerdictMemoList{}, budget: priorVerdictMemoBudget}
+
+// priorVerdictMemoBudget bounds the element bytes the memo retains across
+// repos. The live store's largest repo renders to about 11 MB.
+const priorVerdictMemoBudget = 64 << 20
+
+// priorVerdictMemo keeps each review job's rendered verdict element by the
+// key of the payload version it came from, per store and repo. Staging runs
+// at every review start; reading and decoding every review payload of the
+// repo each time cost about 12 s of CPU per 120 s on the live store (3,169
+// reviews and 50 MB of payloads for gitmoot/gitmoot, #2963). With the memo a
+// render reads the keys from the index and decodes only new or changed jobs.
+// Past budget, the least recently rendered other repos are forgotten and
+// their next render is a cold one.
+type priorVerdictMemo struct {
+	mu     sync.Mutex // guards lists and each list's bytes and used
+	lists  map[string]*priorVerdictMemoList
+	budget int
+	clock  uint64
+}
+
+// priorVerdictMemoList is the memo of one store and repo. Its slot lets one
+// render at a time use and replace elements; renders of other repos do not
+// wait for it, and a waiting render gives up when its context ends.
+type priorVerdictMemoList struct {
+	slot     chan struct{}
+	elements map[string]priorVerdictMemoEntry
+	bytes    int
+	used     uint64
+}
+
+// priorVerdictMemoEntry is one job's element at one key; a nil element is a
+// job with no verdict to show.
+type priorVerdictMemoEntry struct {
+	key     db.ReviewJobKey
+	element []byte
+}
+
+func (m *priorVerdictMemo) list(scope string) *priorVerdictMemoList {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	list := m.lists[scope]
+	if list == nil {
+		list = &priorVerdictMemoList{slot: make(chan struct{}, 1)}
+		m.lists[scope] = list
 	}
-	return append(body, '\n'), ""
+	return list
+}
+
+// retain records list's new size and forgets the least recently rendered
+// other lists until the memo fits its budget.
+func (m *priorVerdictMemo) retain(scope string, list *priorVerdictMemoList, size int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.clock++
+	list.bytes, list.used = size, m.clock
+	total := 0
+	for _, other := range m.lists {
+		total += other.bytes
+	}
+	for total > m.budget {
+		oldest := ""
+		for name, other := range m.lists {
+			if name != scope && (oldest == "" || other.used < m.lists[oldest].used) {
+				oldest = name
+			}
+		}
+		if oldest == "" {
+			return
+		}
+		total -= m.lists[oldest].bytes
+		delete(m.lists, oldest)
+	}
+}
+
+// render returns the artifact for repo, byte-identical to MarshalIndent of
+// the priorVerdictList the jobs project onto, with a trailing newline, and
+// how many payloads it read and decoded.
+func (m *priorVerdictMemo) render(ctx context.Context, store *db.Store, repo string, clock func() time.Time) ([]byte, int, error) {
+	scope := store.DatabasePath() + "\x00" + repo
+	list := m.list(scope)
+	select {
+	case list.slot <- struct{}{}:
+	case <-ctx.Done():
+		return nil, 0, ctx.Err()
+	}
+	defer func() { <-list.slot }()
+	keys, payloads, err := store.ReviewJobPayloads(ctx, repo, func(key db.ReviewJobKey) bool {
+		entry, ok := list.elements[key.ID]
+		return !ok || entry.key != key
+	})
+	if err != nil {
+		return nil, 0, err
+	}
+	// The read transaction has ended, so every verdict in the list was
+	// committed at or before as_of.
+	asOf := clock()
+	next := make(map[string]priorVerdictMemoEntry, len(keys))
+	elements := make([][]byte, 0, len(keys))
+	retained := 0
+	for _, key := range keys {
+		entry := list.elements[key.ID]
+		if payload, fetched := payloads[key.ID]; fetched {
+			entry = priorVerdictMemoEntry{key: key}
+			if verdict, ok := priorVerdictFromPayload(key.ID, key.Agent, payload); ok {
+				if entry.element, err = json.MarshalIndent(verdict, "    ", "  "); err != nil {
+					return nil, 0, err
+				}
+			}
+		}
+		next[key.ID] = entry
+		if entry.element != nil {
+			elements = append(elements, entry.element)
+			retained += len(entry.element)
+		}
+	}
+	list.elements = next
+	m.retain(scope, list, retained)
+	body, err := assemblePriorVerdicts(repo, asOf, elements)
+	return body, len(payloads), err
+}
+
+// priorVerdictListVerdicts is how MarshalIndent with a two-space indent
+// writes an empty Verdicts. A JSON string escapes every quote, so this text
+// can occur only as the field itself.
+const priorVerdictListVerdicts = `"verdicts": []`
+
+// assemblePriorVerdicts writes the priorVerdictList document around elements,
+// each already indented for its depth, exactly as MarshalIndent with a
+// two-space indent would. The envelope is the struct's own encoding with an
+// empty Verdicts, so its fields are defined once; elements are spliced into
+// that array wherever the struct places it.
+func assemblePriorVerdicts(repo string, asOf time.Time, elements [][]byte) ([]byte, error) {
+	envelope, err := json.MarshalIndent(priorVerdictList{
+		Repo: repo, AsOf: asOf.UTC().Format(time.RFC3339), Note: priorVerdictNote, Verdicts: []priorVerdict{},
+	}, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	if len(elements) == 0 {
+		return append(envelope, '\n'), nil
+	}
+	at := bytes.Index(envelope, []byte(priorVerdictListVerdicts))
+	if at < 0 {
+		return nil, fmt.Errorf("prior verdict list has no verdicts array")
+	}
+	at += len(priorVerdictListVerdicts) - len("[]")
+	head, tail := envelope[:at], envelope[at+len("[]"):]
+	const open, separator, closing = "[\n    ", ",\n    ", "\n  ]"
+	size := len(head) + len(open) + (len(elements)-1)*len(separator) + len(closing) + len(tail) + 1
+	for _, element := range elements {
+		size += len(element)
+	}
+	out := make([]byte, 0, size)
+	out = append(out, head...)
+	out = append(out, open...)
+	for i, element := range elements {
+		if i > 0 {
+			out = append(out, separator...)
+		}
+		out = append(out, element...)
+	}
+	out = append(out, closing...)
+	out = append(out, tail...)
+	return append(out, '\n'), nil
 }
 
 // priorVerdictList is the rendered artifact's shape. It states its own scope
@@ -1901,41 +2065,30 @@ type priorVerdictPayload struct {
 	Result      *workflow.AgentResult `json:"result"`
 }
 
-// renderPriorVerdicts projects review jobs onto the artifact. Anything not
-// named here is structurally absent from what the seat can read.
-func renderPriorVerdicts(repo string, jobs []db.Job) priorVerdictList {
-	list := priorVerdictList{
-		Repo: repo,
-		AsOf: time.Now().UTC().Format(time.RFC3339),
-		Note: "Frozen at as_of, scoped to the repo of the job under review, rendered from the workflow store. " +
-			"Not a live query: a verdict recorded after as_of is absent rather than missing.",
-		Verdicts: []priorVerdict{},
+// priorVerdictNote is the artifact's statement of its own scope.
+const priorVerdictNote = "Frozen at as_of, scoped to the repo of the job under review, rendered from the workflow store. " +
+	"Not a live query: a verdict recorded after as_of is absent rather than missing."
+
+// priorVerdictFromPayload projects one review job onto the artifact; ok is
+// false for a job with no decodable result. Anything not named here is
+// structurally absent from what the seat can read.
+func priorVerdictFromPayload(id, agent, raw string) (priorVerdict, bool) {
+	var payload priorVerdictPayload
+	if err := json.Unmarshal([]byte(raw), &payload); err != nil || payload.Result == nil {
+		return priorVerdict{}, false
 	}
-	for _, job := range jobs {
-		if strings.TrimSpace(job.Type) != "review" {
-			continue
-		}
-		var payload priorVerdictPayload
-		if err := json.Unmarshal([]byte(job.Payload), &payload); err != nil {
-			continue
-		}
-		if payload.Result == nil {
-			continue
-		}
-		list.Verdicts = append(list.Verdicts, priorVerdict{
-			JobID:          job.ID,
-			Agent:          job.Agent,
-			PullRequest:    payload.PullRequest,
-			HeadSHA:        payload.HeadSHA,
-			Decision:       payload.Result.Decision,
-			Severity:       payload.Result.Severity,
-			Evidence:       payload.Result.Evidence,
-			Findings:       len(payload.Result.Findings),
-			FindingDetails: payload.Result.Findings,
-			Summary:        payload.Result.Summary,
-		})
-	}
-	return list
+	return priorVerdict{
+		JobID:          id,
+		Agent:          agent,
+		PullRequest:    payload.PullRequest,
+		HeadSHA:        payload.HeadSHA,
+		Decision:       payload.Result.Decision,
+		Severity:       payload.Result.Severity,
+		Evidence:       payload.Result.Evidence,
+		Findings:       len(payload.Result.Findings),
+		FindingDetails: payload.Result.Findings,
+		Summary:        payload.Result.Summary,
+	}, true
 }
 
 func readOnlyRuntimeSandboxGrants(home string, agent runtime.Agent, checkout string, reviewRepo string) (grants readOnlySandboxGrants, err error) {

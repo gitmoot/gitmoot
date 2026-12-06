@@ -24,17 +24,17 @@ func TestJobInsertsStoreTheTypeCanonically(t *testing.T) {
 	if err := store.CreateExternallyDrivenJobWithEvent(ctx, Job{ID: "session", Agent: "reviewer", Type: "\treview", State: "running", Payload: payload}, JobEvent{Kind: "running"}); err != nil {
 		t.Fatal(err)
 	}
-	jobs, err := store.ListReviewJobsByRepo(ctx, "acme/widget")
+	keys, _, err := store.ReviewJobPayloads(ctx, "acme/widget", func(ReviewJobKey) bool { return false })
 	if err != nil {
 		t.Fatal(err)
 	}
-	found := map[string]string{}
-	for _, job := range jobs {
-		found[job.ID] = job.Type
+	found := map[string]bool{}
+	for _, key := range keys {
+		found[key.ID] = true
 	}
 	for _, id := range []string{"plain", "with-event", "session"} {
-		if found[id] != "review" {
-			t.Fatalf("job %s type = %q in the indexed review read (found %v), want stored as \"review\"", id, found[id], found)
+		if !found[id] {
+			t.Fatalf("job %s is missing from the indexed review read (found %v): its type was not stored as \"review\"", id, found)
 		}
 	}
 }
