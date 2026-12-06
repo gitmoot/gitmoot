@@ -147,6 +147,8 @@ type listServer struct {
 	ctx context.Context
 	// failPaginate makes every --paginate read fail.
 	failPaginate bool
+	// beforePaginate, when set, runs just before a --paginate read is served.
+	beforePaginate func()
 }
 
 func (s *listServer) setRange(from, count int) {
@@ -167,6 +169,9 @@ func (s *listServer) page(page int) string {
 func (s *listServer) Run(_ context.Context, _ string, _ string, args ...string) (subprocess.Result, error) {
 	s.calls = append(s.calls, args)
 	if slices.Contains(args, "--paginate") {
+		if s.beforePaginate != nil {
+			s.beforePaginate()
+		}
 		if s.failPaginate {
 			return subprocess.Result{Stderr: "HTTP 502"}, errors.New("exit status 1")
 		}
@@ -365,6 +370,7 @@ func TestOpenListPageWalkRespectsCallerDeadline2952(t *testing.T) {
 		walk      bool
 	}{
 		{remaining: time.Minute, walk: true},
+		{remaining: 20 * time.Second, walk: false},
 		{remaining: 3 * time.Second, walk: false},
 	} {
 		t.Run(tc.remaining.String(), func(t *testing.T) {
@@ -382,6 +388,23 @@ func TestOpenListPageWalkRespectsCallerDeadline2952(t *testing.T) {
 				t.Fatalf("%s left: walked=%v, want %v (%v)", tc.remaining, walked, tc.walk, server.calls[before:])
 			}
 		})
+	}
+}
+
+// A batch that shows the list ending before the pages a walk just validated
+// must drop those pages too.
+func TestOpenListBatchShrinkEvictsWalkedPages2952(t *testing.T) {
+	resetConditionalState()
+	server := &listServer{}
+	server.setRange(1, 250)
+	client := &GhClient{Runner: server}
+	server.poll(t, client, "open")
+	server.poll(t, client, "open")
+	server.setRange(1, 401)
+	server.beforePaginate = func() { server.setRange(1, 40) }
+	server.poll(t, client, "open")
+	if got := cachedConditionalEntries(); got != 1 {
+		t.Fatalf("cached pages after a batch that found 1 page = %d, want 1", got)
 	}
 }
 

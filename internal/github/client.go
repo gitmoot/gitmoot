@@ -1991,7 +1991,15 @@ func (c *GhClient) pageWalkFits(ctx context.Context, pages int) bool {
 		return false
 	}
 	deadline, ok := ctx.Deadline()
-	return !ok || time.Until(deadline) >= spacing+pageWalkCallAllowance*time.Duration(pages-1)
+	if !ok {
+		return true
+	}
+	// The walk may end in the batched fallback, so the deadline must cover
+	// both: pages-1 page calls, then one more admission whose --paginate
+	// reads at least pages+1 pages.
+	walk := spacing + pageWalkCallAllowance*time.Duration(pages-1)
+	fallback := state.MinInterval + pageWalkCallAllowance*time.Duration(pages+1)
+	return time.Until(deadline) >= walk+fallback
 }
 
 // conditionalListJSON reads a list endpoint whose first page is an ETag request.
@@ -2042,13 +2050,15 @@ func conditionalListJSON[T any](ctx context.Context, c *GhClient, repo Repositor
 		return first, nil
 	}
 	// batch reads the whole list in one --paginate call. Pages up to
-	// cachedThrough were just validated and stay cached.
+	// cachedThrough were just validated and stay cached unless the batch
+	// shows the list now ends before them.
 	batch := func(cachedThrough int) ([]T, error) {
 		values, err := apiPaginatedJSON[T](ctx, c, args...)
 		if err != nil {
 			return nil, err
 		}
-		settle(cachedThrough, len(values)/conditionalListPageSize+1)
+		pages := len(values)/conditionalListPageSize + 1
+		settle(min(cachedThrough, pages), pages)
 		return values, nil
 	}
 	limit := min(known+1, maxConditionalListPages)
