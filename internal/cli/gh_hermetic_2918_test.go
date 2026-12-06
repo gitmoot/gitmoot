@@ -4,6 +4,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -381,5 +383,34 @@ func TestHermeticGHRefusesASpellingThroughProcSelfCwd2938(t *testing.T) {
 		if inst, err := isolateForTest(t, alias); err == nil {
 			t.Fatalf("setup accepted %s, which resolves through /proc/self/cwd, as stub dir %s", alias, inst.dir)
 		}
+	}
+}
+
+// The /proc walk needs only search permission on the directories it passes:
+// a seat may traverse an ancestor of its TMPDIR it cannot list, and its temp
+// root must still be accepted (#2970 review). Root bypasses the permission,
+// so only a non-root run can fail here.
+func TestHermeticGHWalksAnAncestorItCannotList2970(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("search-only directory handles are linux-only here")
+	}
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	locked := filepath.Join(base, "locked")
+	root := filepath.Join(locked, "root")
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(locked, 0o311); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(locked, 0o755) })
+	if viaProc, err := resolvesThroughProc(root); err != nil || viaProc {
+		t.Fatalf("resolvesThroughProc(%s) = %v, %v; want false with no error through a search-only ancestor", root, viaProc, err)
+	}
+	if spellings, err := tempRootPATHSpellings(root); err != nil || !slices.Contains(spellings, root) {
+		t.Fatalf("tempRootPATHSpellings(%s) = %q, %v; want the physical root accepted", root, spellings, err)
 	}
 }

@@ -173,6 +173,7 @@ func TestPriorVerdictMemoMatchesFullRender2963(t *testing.T) {
 // other repo, never the one just rendered nor one a render is using, and a
 // forgotten repo renders cold and correct. #2967: every entry is charged, and
 // a repo whose memo alone exceeds the budget renders without retaining it.
+// #2970 review: what a busy repo kept over budget is trimmed when it goes idle.
 func TestPriorVerdictMemoForgetsIdleReposPastBudget2963(t *testing.T) {
 	ctx := context.Background()
 	paths := config.PathsForHome(t.TempDir())
@@ -221,9 +222,12 @@ func TestPriorVerdictMemoForgetsIdleReposPastBudget2963(t *testing.T) {
 	for _, repo := range repos[1:] {
 		render(repo)
 	}
-	memo.release(busy)
 	if _, ok := memo.lists[scope("acme/a")]; !ok || len(memo.lists) != 2 {
 		t.Fatalf("a budget for one repo kept %d repos (busy acme/a kept: %v); want the busy one and the last rendered", len(memo.lists), ok)
+	}
+	memo.release(busy)
+	if _, ok := memo.lists[scope("acme/d")]; !ok || len(memo.lists) != 1 {
+		t.Fatalf("after the busy repo went idle the memo kept %d repos (acme/d kept: %v); want it trimmed back to the last rendered", len(memo.lists), ok)
 	}
 	if decoded := render("acme/d"); decoded != 0 {
 		t.Fatalf("the last rendered repo decoded %d payloads; it should have been kept", decoded)

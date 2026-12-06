@@ -372,7 +372,7 @@ func resolvesThroughProc(path string) (bool, error) {
 	if !filepath.IsAbs(path) {
 		return false, fmt.Errorf("%q is not absolute", path)
 	}
-	const dirFlags = unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC
+	const dirFlags = searchDirFlags
 	dir, err := unix.Open("/", dirFlags, 0)
 	if err != nil {
 		return false, err

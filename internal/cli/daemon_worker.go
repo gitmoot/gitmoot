@@ -1920,10 +1920,22 @@ func (m *priorVerdictMemo) acquire(scope string) *priorVerdictMemoList {
 	return list
 }
 
+// release drops a user of list. Once no render uses any list, the memo is
+// trimmed, so lists retained over budget while the others were busy do not
+// outlive the renders that kept them (#2970 review). Trimming earlier would
+// forget the repo just rendered to make room for one still in use.
 func (m *priorVerdictMemo) release(list *priorVerdictMemoList) {
 	m.mu.Lock()
-	list.users--
-	m.mu.Unlock()
+	defer m.mu.Unlock()
+	if list.users--; list.users > 0 {
+		return
+	}
+	for _, other := range m.lists {
+		if other.users > 0 {
+			return
+		}
+	}
+	m.trim("")
 }
 
 // retain records list's new size and forgets the least recently rendered
@@ -1939,24 +1951,31 @@ func (m *priorVerdictMemo) retain(scope string, list *priorVerdictMemoList, size
 		return false
 	}
 	list.bytes = size
+	m.trim(scope)
+	return true
+}
+
+// trim forgets the least recently rendered lists no render is using, other
+// than keep, until the memo fits its budget or none is left to forget. The
+// caller holds mu.
+func (m *priorVerdictMemo) trim(keep string) {
 	total := 0
-	for _, other := range m.lists {
-		total += other.bytes
+	for _, list := range m.lists {
+		total += list.bytes
 	}
 	for total > m.budget {
 		oldest := ""
-		for name, other := range m.lists {
-			if name != scope && other.users == 0 && (oldest == "" || other.used < m.lists[oldest].used) {
+		for name, list := range m.lists {
+			if name != keep && list.users == 0 && (oldest == "" || list.used < m.lists[oldest].used) {
 				oldest = name
 			}
 		}
 		if oldest == "" {
-			return true
+			return
 		}
 		total -= m.lists[oldest].bytes
 		delete(m.lists, oldest)
 	}
-	return true
 }
 
 // render returns the artifact for repo, byte-identical to MarshalIndent of
