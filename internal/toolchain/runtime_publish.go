@@ -131,18 +131,14 @@ func (s *stageSource) digest() (string, error) {
 	return digest, nil
 }
 
-// unchangedSinceCollected re-stats every member's descriptor and reports
-// whether each still presents the version it was collected at, so a digest
-// read across a concurrent write is never cached under the earlier key.
+// unchangedSinceCollected reports whether every member's descriptor still
+// presents the version it was collected at, so a digest read across a
+// concurrent write is never cached under the earlier key, and a hit is never
+// accepted for a member written after its own fstat.
 func (s *stageSource) unchangedSinceCollected() bool {
 	for _, member := range s.members {
-		now, err := member.file.Stat()
-		if err != nil {
-			return false
-		}
-		before, ok := statContentKey(member.info)
-		after, ok2 := statContentKey(now)
-		if !ok || !ok2 || before != after {
+		key, ok := statContentKey(member.info)
+		if !ok || !descriptorStillAt(member.file, key) {
 			return false
 		}
 	}

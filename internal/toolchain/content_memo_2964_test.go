@@ -384,3 +384,30 @@ func TestDigestReadAcrossAWriteIsNotCached2964(t *testing.T) {
 		t.Fatal("a sum read across a write was cached under the version before it")
 	}
 }
+
+// #2964 review: an executable's memo hit is accepted only while its open
+// descriptor still presents the version the walk stat'ed, so a write between
+// that stat and the lookup is read.
+func TestExecutableHitRechecksItsDescriptor2964(t *testing.T) {
+	settleEverything(t)
+	root := goInstall(t, t.TempDir())
+	first, err := Identify(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	compiler := filepath.Join(root, "bin", "go")
+	release := installMemberWindowHook(func(name string) {
+		if name == "bin/go" {
+			rewrite(t, compiler, "#!/bin/sh\necho og\n")
+		}
+	})
+	defer release()
+	reads := countContentReads(t)
+	changed, err := Identify(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if changed == first || len(*reads) != 1 {
+		t.Fatalf("bin/go written after its stat identified as %v (before %v) and read %v; want it read and a new identity", changed, first, *reads)
+	}
+}

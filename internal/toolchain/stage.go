@@ -656,7 +656,9 @@ func digestMember(root *os.Root, member string, into map[string][sha256.Size]byt
 		now := contentClock()
 		key, memoizable := settledContentKey(info, now)
 		if memoizable && reuse == reuseSettledDigests {
-			if sum, ok := fileDigests.load(key, now); ok {
+			// The hit must match the descriptor's version NOW, not only the
+			// stat the walk took before this visit.
+			if sum, ok := fileDigests.load(key, now); ok && descriptorStillAt(handle, key) {
 				into[displayPath] = sum
 				return nil
 			}
@@ -668,12 +670,8 @@ func digestMember(root *os.Root, member string, into map[string][sha256.Size]byt
 			return fmt.Errorf("%w: fingerprint %s: %v", ErrNotPinned, displayPath, err)
 		}
 		into[displayPath] = [sha256.Size]byte(perFile.Sum(nil))
-		if memoizable {
-			if after, err := handle.Stat(); err == nil {
-				if afterKey, ok := statContentKey(after); ok && afterKey == key {
-					fileDigests.store(key, into[displayPath], now)
-				}
-			}
+		if memoizable && descriptorStillAt(handle, key) {
+			fileDigests.store(key, into[displayPath], now)
 		}
 		return nil
 	})

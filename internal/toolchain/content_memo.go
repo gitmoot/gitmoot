@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"io"
 	"io/fs"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -62,8 +63,11 @@ const (
 	readEveryByte contentReuse = false
 )
 
-// contentMemoLifetime bounds how long a memoized digest is trusted.
-const contentMemoLifetime = 5 * time.Minute
+// contentMemoLifetime bounds how long a memoized digest is trusted: the
+// longest a source changed without a timestamp update can keep its previous
+// identity. Review dispatches run several times a minute under load, so most
+// still hit; an idle daemon reads in full on its next dispatch.
+const contentMemoLifetime = time.Minute
 
 // contentKey identifies one version of a regular file.
 type contentKey struct {
@@ -83,6 +87,17 @@ func settledContentKey(info fs.FileInfo, now time.Time) (contentKey, bool) {
 	}
 	settled := now.Add(-contentSettle).UnixNano()
 	return key, key.ctime < settled && key.mtime < settled
+}
+
+// descriptorStillAt re-stats an open descriptor and reports whether it still
+// presents key.
+func descriptorStillAt(handle *os.File, key contentKey) bool {
+	info, err := handle.Stat()
+	if err != nil {
+		return false
+	}
+	now, ok := statContentKey(info)
+	return ok && now == key
 }
 
 // memoTable is a bounded map of entries that expire after
