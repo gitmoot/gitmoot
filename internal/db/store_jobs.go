@@ -2904,10 +2904,10 @@ func (s *Store) reclaimCandidatesByQuery(ctx context.Context, query string, args
 // 1.6-1.9 s per call on the live store's 594 MB of payloads, every reclaim
 // interval. The hint holds json_extract's own answer wherever it is not '?',
 // so those rows match the parse exactly; a '?' row is parsed here with
-// json_extract as before. A NULL hint means the payload never contains the
-// text worktree_path, so json_extract finds no path there (the one gap, a key
-// spelled with \u escapes, is the same as listJobWorktreeRefsFullSQL's: no
-// writer produces it). Rows without a path can be neither a candidate nor an
+// json_extract as before. A NULL hint is conclusive: worktreeRefCandidateSQL
+// found no way for the payload to spell worktree_path, so json_extract finds
+// no path there either (#2951 made the prefilter admit escaped and KELVIN SIGN
+// keys for this). Rows without a path can be neither a candidate nor an
 // owner, so leaving them out changes no result. An invalid '?' payload gets a
 // NULL path for the same reason; json_extract ERRORS on non-JSON text, so the
 // json_valid guard stays.
@@ -2921,28 +2921,15 @@ func (s *Store) reclaimCandidatesByQuery(ctx context.Context, query string, args
 // Like DelegationReclaimCandidates, the window is per repository (#2517).
 func (s *Store) AgedDelegationReclaimCandidates(ctx context.Context, cutoff time.Time) ([]ReclaimCandidate, error) {
 	cutoffStr := cutoff.UTC().Format("2006-01-02 15:04:05")
-	rows, err := s.db.QueryContext(ctx, agedDelegationReclaimCandidatesSQL,
+	return s.reclaimCandidatesByQuery(ctx, agedDelegationReclaimCandidatesSQL,
 		cutoffStr, cutoffStr, delegationWorktreeReclaimCandidateLimit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var candidates []ReclaimCandidate
-	for rows.Next() {
-		var candidate ReclaimCandidate
-		if err := rows.Scan(&candidate.JobID, &candidate.Repo); err != nil {
-			return nil, err
-		}
-		candidates = append(candidates, candidate)
-	}
-	return candidates, rows.Err()
 }
 
 const agedDelegationReclaimCandidatesSQL = `
 		WITH job_wt AS MATERIALIZED (
 			SELECT id, state, lifecycle_generation,
 			       unixepoch(COALESCE(NULLIF(updated_at, ''), created_at)) AS ts,
-			       CASE WHEN worktree_ref_hint <> '?' THEN worktree_ref_hint
+			       CASE WHEN worktree_ref_hint <> '` + worktreeRefHintUndecided + `' THEN worktree_ref_hint
 			            WHEN json_valid(payload) THEN json_extract(payload, '$.worktree_path') END AS worktree_path
 			FROM jobs INDEXED BY idx_jobs_worktree_ref_hint
 			WHERE worktree_ref_hint IS NOT NULL
@@ -3522,12 +3509,12 @@ func annotateJobInsertConflict(jobID string, err error) error {
 // rows, which is 69 MORE than the json_extract predicate returned - those 69
 // are exactly the rows the previous version would have dropped.
 //
-// THE ONE GAP, stated rather than hidden: a payload whose KEY is written with
-// JSON escapes, "\u0077orktree_path", would be matched by encoding/json and
-// missed by this prefilter. No writer can produce it - every payload in this
-// table is marshalled by encoding/json, which never escapes a plain ASCII key
-// - and the live store contains zero such rows. If a foreign writer ever
-// appears, this prefilter is where it breaks.
+// #2951 closed the one gap the LIKE alone left: a payload whose KEY is
+// written with JSON escapes ("\u0077orktree_path") or a KELVIN SIGN is read
+// as the key by encoding/json, but the LIKE missed it. Both reads now use
+// worktreeRefCandidateSQL, which admits those rows too. No writer produces
+// them (encoding/json never escapes a plain ASCII key), so the live
+// candidate set does not change.
 //
 // #2913: the prefilter still read the payload of every row that mentions the
 // key (15,189 of 39,050 rows and most of the table's 623 MB on the live store)
@@ -3535,7 +3522,7 @@ func annotateJobInsertConflict(jobID string, err error) error {
 // and worktreeRefHintSQL) moves that read to write time without moving the
 // decision out of encoding/json: it holds json_extract's answer only where
 // that answer provably equals encoding/json's, and '?' for every other row
-// the LIKE prefilter matches. Triggers write it when a payload is inserted or
+// the prefilter admits. Triggers write it when a payload is inserted or
 // changed, so a state transition never evaluates it (#2942 review r4). A '?'
 // row's payload comes back in the SAME statement and is decoded below, so the
 // candidate set and every payload decoded come from one snapshot. SQLite
@@ -3548,8 +3535,8 @@ func annotateJobInsertConflict(jobID string, err error) error {
 // always lands above every rowid an earlier read returned. The two reads need
 // different plans. A full read names the hint index: on a dense, analyzed
 // table the planner otherwise scans every row (#2942 review r4: 6.36 s
-// against 1.12 ms). An incremental read is the pre-index statement unchanged:
-// it seeks past the cursor by rowid and decodes every LIKE candidate in Go,
+// against 1.12 ms). An incremental read skips the index and its hint column:
+// it seeks past the cursor by rowid and decodes every prefilter candidate in Go,
 // because the hint is the row's last column and reading it from the table
 // walks each fresh payload's overflow pages. Its hint column is the literal
 // '?', so the loop below decodes every row it returns.
@@ -3557,13 +3544,12 @@ func annotateJobInsertConflict(jobID string, err error) error {
 // Both reads return the explicit-empty rows (an empty-string hint, or a '?'
 // row decoding to an empty path) so the cursor advances past them, as it
 // always did; the loop drops them after counting their rowid.
-const (
-	listJobWorktreeRefsFullSQL = `SELECT rowid, id, state, updated_at, created_at, worktree_ref_hint,
+const listJobWorktreeRefsFullSQL = `SELECT rowid, id, state, updated_at, created_at, worktree_ref_hint,
 	CASE WHEN worktree_ref_hint = '?' THEN payload END FROM jobs INDEXED BY idx_jobs_worktree_ref_hint
 	WHERE rowid > ? AND worktree_ref_hint IS NOT NULL`
-	listJobWorktreeRefsAfterSQL = `SELECT rowid, id, state, updated_at, created_at, '?', payload FROM jobs
-	WHERE rowid > ? AND payload LIKE '%worktree_path%'`
-)
+
+var listJobWorktreeRefsAfterSQL = `SELECT rowid, id, state, updated_at, created_at, '?', payload FROM jobs
+	WHERE rowid > ? AND ` + worktreeRefCandidateSQL("payload")
 
 // worktreeRefHintUndecided marks a row whose worktree path only encoding/json
 // may decide.

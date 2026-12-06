@@ -3567,30 +3567,74 @@ CREATE INDEX IF NOT EXISTS idx_wake_outbox_open ON wake_outbox(created_at)
 	// the key costs one LIKE and no second row write.
 	`
 ALTER TABLE jobs ADD COLUMN worktree_ref_hint TEXT;
-UPDATE jobs SET worktree_ref_hint = ` + worktreeRefHintSQL("payload") + `
+UPDATE jobs SET worktree_ref_hint = ` + worktreeRefHintBefore2951SQL("payload") + `
 	WHERE payload LIKE '%worktree_path%';
 CREATE INDEX IF NOT EXISTS idx_jobs_worktree_ref_hint ON jobs(worktree_ref_hint, id, state, updated_at, created_at)
 	WHERE worktree_ref_hint IS NOT NULL;
 CREATE TRIGGER IF NOT EXISTS jobs_worktree_ref_hint_insert AFTER INSERT ON jobs BEGIN
 	UPDATE jobs SET worktree_ref_hint = hint.value
-	FROM (SELECT ` + worktreeRefHintSQL("NEW.payload") + ` AS value) AS hint
+	FROM (SELECT ` + worktreeRefHintBefore2951SQL("NEW.payload") + ` AS value) AS hint
 	WHERE jobs.rowid = NEW.rowid AND jobs.worktree_ref_hint IS NOT hint.value;
 END;
 CREATE TRIGGER IF NOT EXISTS jobs_worktree_ref_hint_payload AFTER UPDATE OF payload ON jobs BEGIN
 	UPDATE jobs SET worktree_ref_hint = hint.value
-	FROM (SELECT ` + worktreeRefHintSQL("NEW.payload") + ` AS value) AS hint
+	FROM (SELECT ` + worktreeRefHintBefore2951SQL("NEW.payload") + ` AS value) AS hint
 	WHERE jobs.rowid = NEW.rowid AND jobs.worktree_ref_hint IS NOT hint.value;
 END;
 	`,
+	// #2951: the hint's NULL ("no worktree path") must be conclusive, because
+	// the aged reclaim query now skips NULL rows instead of parsing them. The
+	// old prefilter missed a key spelled only with JSON escapes or a KELVIN
+	// SIGN, which json_extract and encoding/json both read as the key. The
+	// triggers are recreated with worktreeRefCandidateSQL as the prefilter,
+	// and only NULL rows can change, so the rewrite touches those alone.
+	`
+DROP TRIGGER IF EXISTS jobs_worktree_ref_hint_insert;
+DROP TRIGGER IF EXISTS jobs_worktree_ref_hint_payload;
+CREATE TRIGGER jobs_worktree_ref_hint_insert AFTER INSERT ON jobs BEGIN
+	UPDATE jobs SET worktree_ref_hint = hint.value
+	FROM (SELECT ` + worktreeRefHintSQL("NEW.payload") + ` AS value) AS hint
+	WHERE jobs.rowid = NEW.rowid AND jobs.worktree_ref_hint IS NOT hint.value;
+END;
+CREATE TRIGGER jobs_worktree_ref_hint_payload AFTER UPDATE OF payload ON jobs BEGIN
+	UPDATE jobs SET worktree_ref_hint = hint.value
+	FROM (SELECT ` + worktreeRefHintSQL("NEW.payload") + ` AS value) AS hint
+	WHERE jobs.rowid = NEW.rowid AND jobs.worktree_ref_hint IS NOT hint.value;
+END;
+UPDATE jobs SET worktree_ref_hint = ` + worktreeRefHintSQL("payload") + `
+	WHERE worktree_ref_hint IS NULL AND ` + worktreeRefCandidateSQL("payload") + `;
+	`,
+}
+
+// worktreeRefCandidateSQL is true for payload text p that may carry a
+// worktree_path member for json_extract or encoding/json, and false only where
+// neither can find one:
+//   - p LIKE '%worktree_path%' (ASCII-case-insensitive, and '_' matches any
+//     character) catches the key in any ASCII case;
+//   - a \u escape that spells an ASCII letter or underscore (\u0040 to
+//     \u007f) can spell the key without its text, so it is a candidate too.
+//     encoding/json never writes one, so real payloads are not affected;
+//   - a KELVIN SIGN, raw or \u-escaped, is the one non-ASCII rune Go folds
+//     onto a letter of the key.
+//
+// SQLite's text functions stop at a raw NUL, and so does json_extract. A raw
+// NUL is never valid JSON, so encoding/json rejects the row and text after it
+// can hide nothing.
+func worktreeRefCandidateSQL(p string) string {
+	return strings.ReplaceAll(`({p} LIKE '%worktree_path%'
+	OR {p} GLOB '*\u00[4-7][0-9a-fA-F]*'
+	OR instr({p}, char(8490)) > 0
+	OR instr({p}, '\u212a') > 0
+	OR instr({p}, '\u212A') > 0)`, "{p}", p)
 }
 
 // worktreeRefHintSQL is the jobs.worktree_ref_hint value for payload text p:
-// NULL where the old prefilter (p LIKE '%worktree_path%', where '_' matches
-// any character) rejects the row, json_extract's worktree path where it
+// NULL where worktreeRefCandidateSQL rejects the row (#2951: before that, the
+// LIKE alone, which missed escaped keys), json_extract's worktree path where it
 // provably equals encoding/json's, and '?' for every other candidate, which
-// the store decodes with encoding/json. So the set read is exactly the old
-// prefilter's. json_extract's answer is used ONLY where (#2149: Go lets the
-// last duplicate key win and folds key case, json_extract does neither):
+// the store decodes with encoding/json. json_extract's answer is used ONLY
+// where (#2149: Go lets the last duplicate key win and folds key case,
+// json_extract does neither):
 //   - no raw NUL byte anywhere: SQLite's text and JSON functions stop at the
 //     first one, so text after it is invisible to every rule below (checked
 //     as a BLOB, which does not stop). LIKE stops there too, as it always
@@ -3612,8 +3656,21 @@ END;
 // already migrated, so a change needs a new migration that recreates the
 // triggers and rewrites the column.
 func worktreeRefHintSQL(p string) string {
+	return worktreeRefHintSQLWithPrefilter(p, worktreeRefCandidateSQL("{p}"))
+}
+
+// worktreeRefHintBefore2951SQL is the hint as the #2942 migration wrote it,
+// with the LIKE alone as its prefilter. That migration keeps it so a store
+// migrated before #2951 and a fresh one pass through the same states.
+func worktreeRefHintBefore2951SQL(p string) string {
+	return worktreeRefHintSQLWithPrefilter(p, `{p} LIKE '%worktree_path%'`)
+}
+
+// worktreeRefHintSQLWithPrefilter is the hint CASE for payload text p, NULL
+// where prefilter, SQL over {p}, is false.
+func worktreeRefHintSQLWithPrefilter(p, prefilter string) string {
 	return strings.ReplaceAll(`CASE
-	WHEN {p} NOT LIKE '%worktree_path%' THEN NULL
+	WHEN NOT (`+prefilter+`) THEN NULL
 	WHEN instr(CAST({p} AS BLOB), x'00') > 0 THEN '?'
 	WHEN length({p}) - length(replace(lower({p}), 'worktree_path', '')) = 13
 		AND NOT ({p} GLOB '*\u00[4-7][0-9a-fA-F]*')

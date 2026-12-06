@@ -2,7 +2,9 @@ package db
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
+	"maps"
 	"math/rand"
 	"path/filepath"
 	"slices"
@@ -108,7 +110,7 @@ func TestAgedDelegationReclaimHintMatchesPayloadParse2951(t *testing.T) {
 				fields = append(fields, `"fix_worktree":true`)
 			}
 			var payload string
-			switch pick(8) {
+			switch pick(10) {
 			case 0: // no path: NULL hint
 				payload = "{" + strings.Join(fields, ",") + "}"
 			case 1: // case variant: '?' hint, json_extract reads the exact key
@@ -119,6 +121,10 @@ func TestAgedDelegationReclaimHintMatchesPayloadParse2951(t *testing.T) {
 				payload = `{"worktree_path":"` + path + `"`
 			case 4: // empty path: '' hint
 				payload = "{" + strings.Join(append(fields, `"worktree_path":""`), ",") + "}"
+			case 5: // key spelled only with an escape: json_extract reads it (#2951 review r1)
+				payload = "{" + strings.Join(append(fields, fmt.Sprintf(`"\u0077orktree_path":%q`, path)), ",") + "}"
+			case 6: // KELVIN SIGN key: encoding/json folds it, json_extract does not
+				payload = "{" + strings.Join(append(fields, fmt.Sprintf(`"wor\u212atree_path":%q`, path)), ",") + "}"
 			default:
 				payload = "{" + strings.Join(append(fields, fmt.Sprintf(`"worktree_path":%q`, path)), ",") + "}"
 			}
@@ -193,6 +199,73 @@ func TestAgedDelegationReclaimReadsHintIndex2951(t *testing.T) {
 	plan := explainPlan(t, store, agedDelegationReclaimCandidatesSQL, "2026-01-01 00:00:00", "2026-01-01 00:00:00", 64)
 	if !strings.Contains(plan, "idx_jobs_worktree_ref_hint") || strings.Contains(plan, "SCAN jobs\n") {
 		t.Fatalf("aged reclaim does not read the hint index:\n%s", plan)
+	}
+}
+
+// #2951 review r1: a store migrated before #2951 holds NULL hints for keys the
+// LIKE missed. The upgrade must rewrite exactly those to '?', so the aged
+// reclaim query sees them, and leave every other hint alone.
+func TestWorktreeRefHintUpgradeAdmitsEscapedKeys2951(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "previous-release.db")
+	raw, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	previous := &Store{db: raw}
+	for version, migration := range migrationsBefore(t, "DROP TRIGGER IF EXISTS jobs_worktree_ref_hint_insert") {
+		if err := previous.applyMigration(ctx, version+1, migration); err != nil {
+			_ = raw.Close()
+			t.Fatalf("applyMigration(%d): %v", version+1, err)
+		}
+	}
+	payloads := map[string]string{
+		"escaped": `{"\u0077orktree_path":"/w/escaped","delegation_id":"d"}`,
+		"kelvin":  `{"wor\u212atree_path":"/w/kelvin"}`,
+		"plain":   `{"worktree_path":"/w/plain"}`,
+		"none":    `{"prompt":"\u003chello\u003e"}`,
+	}
+	for id, payload := range payloads {
+		if _, err := raw.ExecContext(ctx, `INSERT INTO jobs (id, agent, type, state, payload, created_at, updated_at)
+			VALUES (?, 'a', 'implement', 'succeeded', ?, '2026-01-01 00:00:00', '2026-01-01 00:00:00')`, id, payload); err != nil {
+			_ = raw.Close()
+			t.Fatal(err)
+		}
+	}
+	hints := func(db *sql.DB) map[string]string {
+		t.Helper()
+		out := map[string]string{}
+		for id := range payloads {
+			var hint sql.NullString
+			if err := db.QueryRowContext(ctx, `SELECT worktree_ref_hint FROM jobs WHERE id = ?`, id).Scan(&hint); err != nil {
+				t.Fatal(err)
+			}
+			out[id] = hint.String
+			if !hint.Valid {
+				out[id] = "NULL"
+			}
+		}
+		return out
+	}
+	before := hints(raw)
+	if err := raw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if before["escaped"] != "NULL" || before["kelvin"] != "NULL" {
+		t.Fatalf("the previous release already admits escaped keys, so this test proves nothing: %v", before)
+	}
+	store, err := openRealTestStore(t, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	want := map[string]string{"escaped": "?", "kelvin": "?", "plain": "/w/plain", "none": "NULL"}
+	if got := hints(store.db); !maps.Equal(got, want) {
+		t.Fatalf("hints after upgrade = %v, want %v", got, want)
+	}
+	ids, err := candidateJobIDs(store.AgedDelegationReclaimCandidates(ctx, time.Now().UTC()))
+	if err != nil || !slices.Contains(ids, "escaped") {
+		t.Fatalf("aged reclaim after upgrade = %v, %v; want the escaped-key job", ids, err)
 	}
 }
 
