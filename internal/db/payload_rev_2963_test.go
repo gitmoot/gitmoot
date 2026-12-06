@@ -50,7 +50,9 @@ func TestEveryPayloadWriteBumpsRevision2963(t *testing.T) {
 }
 
 // #2963: a payload write changes payload_rev even when the new payload has
-// the old one's length and result.
+// the old one's length and result: a current writer by exactly one, and a
+// writer that does not know the column - an older binary on the same store -
+// through the trigger.
 func TestPayloadWriteIncrementsRevision2963(t *testing.T) {
 	ctx := t.Context()
 	store, err := openCachedTestStore(t, filepath.Join(t.TempDir(), "gitmoot.db"))
@@ -74,7 +76,14 @@ func TestPayloadWriteIncrementsRevision2963(t *testing.T) {
 	if err := store.UpdateJobPayload(ctx, "review-1", `{"repo":"acme/widget","pull_request":102,"result":{"decision":"approved"}}`); err != nil {
 		t.Fatal(err)
 	}
-	if got := revision(); got == first {
-		t.Fatalf("payload_rev stayed %d across a payload write", got)
+	if got := revision(); got != first+1 {
+		t.Fatalf("a current writer moved payload_rev from %d to %d; want one step, with no trigger write", first, got)
+	}
+	if _, err := store.db.ExecContext(ctx, `UPDATE jobs SET payload = ?, state = 'succeeded' WHERE id = ?`,
+		`{"repo":"acme/widget","pull_request":103,"result":{"decision":"approved"}}`, "review-1"); err != nil {
+		t.Fatal(err)
+	}
+	if got := revision(); got != first+2 {
+		t.Fatalf("a writer that does not set payload_rev left it at %d; want %d", got, first+2)
 	}
 }

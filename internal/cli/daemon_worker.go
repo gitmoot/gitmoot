@@ -1852,7 +1852,7 @@ func renderPriorVerdictsFile(ctx context.Context, paths config.Paths, reviewRepo
 		return nil, fmt.Sprintf("workflow evidence: open store read-only: %v", err)
 	}
 	defer func() { _ = store.Close() }()
-	body, _, err := priorVerdicts.render(ctx, store, paths.Database, repo, time.Now)
+	body, _, err := priorVerdicts.render(ctx, store, repo, time.Now)
 	if err != nil {
 		return nil, fmt.Sprintf("workflow evidence: list prior verdicts: %v", err)
 	}
@@ -1860,7 +1860,11 @@ func renderPriorVerdictsFile(ctx context.Context, paths config.Paths, reviewRepo
 }
 
 // priorVerdicts is the process's memo of rendered verdict elements.
-var priorVerdicts = &priorVerdictMemo{lists: map[string]*priorVerdictMemoList{}}
+var priorVerdicts = &priorVerdictMemo{lists: map[string]*priorVerdictMemoList{}, budget: priorVerdictMemoBudget}
+
+// priorVerdictMemoBudget bounds the element bytes the memo retains across
+// repos. The live store's largest repo renders to about 11 MB.
+const priorVerdictMemoBudget = 64 << 20
 
 // priorVerdictMemo keeps each review job's rendered verdict element by the
 // key of the payload version it came from, per store and repo. Staging runs
@@ -1868,11 +1872,13 @@ var priorVerdicts = &priorVerdictMemo{lists: map[string]*priorVerdictMemoList{}}
 // repo each time cost about 12 s of CPU per 120 s on the live store (3,169
 // reviews and 50 MB of payloads for gitmoot/gitmoot, #2963). With the memo a
 // render reads the keys from the index and decodes only new or changed jobs.
-// It holds one list per repo a review has started on, each the size of that
-// repo's rendered artifact.
+// Past budget, the least recently rendered other repos are forgotten and
+// their next render is a cold one.
 type priorVerdictMemo struct {
-	mu    sync.Mutex // guards lists, not their contents
-	lists map[string]*priorVerdictMemoList
+	mu     sync.Mutex // guards lists and each list's bytes and used
+	lists  map[string]*priorVerdictMemoList
+	budget int
+	clock  uint64
 }
 
 // priorVerdictMemoList is the memo of one store and repo. Its slot lets one
@@ -1881,6 +1887,8 @@ type priorVerdictMemo struct {
 type priorVerdictMemoList struct {
 	slot     chan struct{}
 	elements map[string]priorVerdictMemoEntry
+	bytes    int
+	used     uint64
 }
 
 // priorVerdictMemoEntry is one job's element at one key; a nil element is a
@@ -1890,23 +1898,49 @@ type priorVerdictMemoEntry struct {
 	element []byte
 }
 
-func (m *priorVerdictMemo) list(database, repo string) *priorVerdictMemoList {
+func (m *priorVerdictMemo) list(scope string) *priorVerdictMemoList {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	key := database + "\x00" + repo
-	list := m.lists[key]
+	list := m.lists[scope]
 	if list == nil {
 		list = &priorVerdictMemoList{slot: make(chan struct{}, 1)}
-		m.lists[key] = list
+		m.lists[scope] = list
 	}
 	return list
+}
+
+// retain records list's new size and forgets the least recently rendered
+// other lists until the memo fits its budget.
+func (m *priorVerdictMemo) retain(scope string, list *priorVerdictMemoList, size int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.clock++
+	list.bytes, list.used = size, m.clock
+	total := 0
+	for _, other := range m.lists {
+		total += other.bytes
+	}
+	for total > m.budget {
+		oldest := ""
+		for name, other := range m.lists {
+			if name != scope && (oldest == "" || other.used < m.lists[oldest].used) {
+				oldest = name
+			}
+		}
+		if oldest == "" {
+			return
+		}
+		total -= m.lists[oldest].bytes
+		delete(m.lists, oldest)
+	}
 }
 
 // render returns the artifact for repo, byte-identical to MarshalIndent of
 // the priorVerdictList the jobs project onto, with a trailing newline, and
 // how many payloads it read and decoded.
-func (m *priorVerdictMemo) render(ctx context.Context, store *db.Store, database, repo string, clock func() time.Time) ([]byte, int, error) {
-	list := m.list(database, repo)
+func (m *priorVerdictMemo) render(ctx context.Context, store *db.Store, repo string, clock func() time.Time) ([]byte, int, error) {
+	scope := store.DatabasePath() + "\x00" + repo
+	list := m.list(scope)
 	select {
 	case list.slot <- struct{}{}:
 	case <-ctx.Done():
@@ -1925,11 +1959,12 @@ func (m *priorVerdictMemo) render(ctx context.Context, store *db.Store, database
 	asOf := clock()
 	next := make(map[string]priorVerdictMemoEntry, len(keys))
 	elements := make([][]byte, 0, len(keys))
+	retained := 0
 	for _, key := range keys {
-		entry, ok := list.elements[key.ID]
-		if !ok || entry.key != key {
+		entry := list.elements[key.ID]
+		if payload, fetched := payloads[key.ID]; fetched {
 			entry = priorVerdictMemoEntry{key: key}
-			if verdict, ok := priorVerdictFromPayload(key.ID, key.Agent, payloads[key.ID]); ok {
+			if verdict, ok := priorVerdictFromPayload(key.ID, key.Agent, payload); ok {
 				if entry.element, err = json.MarshalIndent(verdict, "    ", "  "); err != nil {
 					return nil, 0, err
 				}
@@ -1938,21 +1973,25 @@ func (m *priorVerdictMemo) render(ctx context.Context, store *db.Store, database
 		next[key.ID] = entry
 		if entry.element != nil {
 			elements = append(elements, entry.element)
+			retained += len(entry.element)
 		}
 	}
 	list.elements = next
+	m.retain(scope, list, retained)
 	body, err := assemblePriorVerdicts(repo, asOf, elements)
 	return body, len(payloads), err
 }
 
-// priorVerdictListTail is how MarshalIndent with a two-space indent ends a
-// priorVerdictList with no verdicts: Verdicts is its last field.
-const priorVerdictListTail = "[]\n}"
+// priorVerdictListVerdicts is how MarshalIndent with a two-space indent
+// writes an empty Verdicts. A JSON string escapes every quote, so this text
+// can occur only as the field itself.
+const priorVerdictListVerdicts = `"verdicts": []`
 
 // assemblePriorVerdicts writes the priorVerdictList document around elements,
 // each already indented for its depth, exactly as MarshalIndent with a
 // two-space indent would. The envelope is the struct's own encoding with an
-// empty Verdicts, so its fields are defined once.
+// empty Verdicts, so its fields are defined once; elements are spliced into
+// that array wherever the struct places it.
 func assemblePriorVerdicts(repo string, asOf time.Time, elements [][]byte) ([]byte, error) {
 	envelope, err := json.MarshalIndent(priorVerdictList{
 		Repo: repo, AsOf: asOf.UTC().Format(time.RFC3339), Note: priorVerdictNote, Verdicts: []priorVerdict{},
@@ -1960,15 +1999,17 @@ func assemblePriorVerdicts(repo string, asOf time.Time, elements [][]byte) ([]by
 	if err != nil {
 		return nil, err
 	}
-	if !bytes.HasSuffix(envelope, []byte(priorVerdictListTail)) {
-		return nil, fmt.Errorf("prior verdict list does not end with its verdicts")
-	}
 	if len(elements) == 0 {
 		return append(envelope, '\n'), nil
 	}
-	const open, separator, closing = "[\n    ", ",\n    ", "\n  ]\n}\n"
-	head := envelope[:len(envelope)-len(priorVerdictListTail)]
-	size := len(head) + len(open) + (len(elements)-1)*len(separator) + len(closing)
+	at := bytes.Index(envelope, []byte(priorVerdictListVerdicts))
+	if at < 0 {
+		return nil, fmt.Errorf("prior verdict list has no verdicts array")
+	}
+	at += len(priorVerdictListVerdicts) - len("[]")
+	head, tail := envelope[:at], envelope[at+len("[]"):]
+	const open, separator, closing = "[\n    ", ",\n    ", "\n  ]"
+	size := len(head) + len(open) + (len(elements)-1)*len(separator) + len(closing) + len(tail) + 1
 	for _, element := range elements {
 		size += len(element)
 	}
@@ -1981,7 +2022,9 @@ func assemblePriorVerdicts(repo string, asOf time.Time, elements [][]byte) ([]by
 		}
 		out = append(out, element...)
 	}
-	return append(out, closing...), nil
+	out = append(out, closing...)
+	out = append(out, tail...)
+	return append(out, '\n'), nil
 }
 
 // priorVerdictList is the rendered artifact's shape. It states its own scope

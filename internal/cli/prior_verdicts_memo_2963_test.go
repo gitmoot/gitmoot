@@ -71,10 +71,10 @@ func TestPriorVerdictMemoMatchesFullRender2963(t *testing.T) {
 				repo, i, rng.Intn(1000), []string{"approved", "changes_requested"}[rng.Intn(2)], rng.Intn(4), summaries[rng.Intn(len(summaries))]+fmt.Sprint(rng.Intn(1000)), findings[rng.Intn(len(findings))])
 		}
 	}
-	memo := &priorVerdictMemo{lists: map[string]*priorVerdictMemoList{}}
+	memo := &priorVerdictMemo{lists: map[string]*priorVerdictMemoList{}, budget: priorVerdictMemoBudget}
 	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
 	clock := func() time.Time { return now }
-	if got, _, err := memo.render(ctx, store, paths.Database, repo, clock); err != nil || !bytes.Equal(got, freshPriorVerdicts(t, store, repo, now)) {
+	if got, _, err := memo.render(ctx, store, repo, clock); err != nil || !bytes.Equal(got, freshPriorVerdicts(t, store, repo, now)) {
 		t.Fatalf("empty store: memo artifact %q, err %v; want the full render's", got, err)
 	}
 	var ids []string
@@ -114,7 +114,7 @@ func TestPriorVerdictMemoMatchesFullRender2963(t *testing.T) {
 			}
 			changed++
 		}
-		got, decoded, err := memo.render(ctx, store, paths.Database, repo, clock)
+		got, decoded, err := memo.render(ctx, store, repo, clock)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -136,13 +136,13 @@ func TestPriorVerdictMemoMatchesFullRender2963(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, pr := range []int{101, 102} {
-		if _, _, err := memo.render(ctx, store, paths.Database, repo, clock); err != nil {
+		if _, _, err := memo.render(ctx, store, repo, clock); err != nil {
 			t.Fatal(err)
 		}
 		if err := store.UpdateJobPayload(ctx, "review-attributed", attributed(pr)); err != nil {
 			t.Fatal(err)
 		}
-		got, _, err := memo.render(ctx, store, paths.Database, repo, clock)
+		got, _, err := memo.render(ctx, store, repo, clock)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -150,7 +150,7 @@ func TestPriorVerdictMemoMatchesFullRender2963(t *testing.T) {
 			t.Fatalf("attribution rewrite to PR %d: memo artifact differs from a full render\ngot:\n%s\nwant:\n%s", pr, got, want)
 		}
 	}
-	if _, decoded, err := memo.render(ctx, store, paths.Database, repo, clock); err != nil || decoded != 0 {
+	if _, decoded, err := memo.render(ctx, store, repo, clock); err != nil || decoded != 0 {
 		t.Fatalf("an unchanged store decoded %d payloads (err %v); want 0", decoded, err)
 	}
 	// as_of is read after the jobs: a verdict recorded while the clock is
@@ -161,10 +161,56 @@ func TestPriorVerdictMemoMatchesFullRender2963(t *testing.T) {
 		}
 		return now
 	}
-	if got, _, err := memo.render(ctx, store, paths.Database, repo, late); err != nil || bytes.Contains(got, []byte("review-late")) {
+	if got, _, err := memo.render(ctx, store, repo, late); err != nil || bytes.Contains(got, []byte("review-late")) {
 		t.Fatalf("a verdict recorded after the jobs were read is in the list (err %v)", err)
 	}
 	if !strings.Contains(string(freshPriorVerdicts(t, store, repo, now)), "review-") {
 		t.Fatal("no seeded verdict reached the artifact; the comparison proves nothing")
+	}
+}
+
+// #2963: past its budget the memo forgets the least recently rendered other
+// repo, never the one just rendered, and a forgotten repo renders cold and
+// correct.
+func TestPriorVerdictMemoForgetsIdleReposPastBudget2963(t *testing.T) {
+	ctx := context.Background()
+	paths := config.PathsForHome(t.TempDir())
+	if err := os.MkdirAll(paths.Home, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	store, err := db.Open(paths.Database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	repos := []string{"acme/a", "acme/b", "acme/c"}
+	for _, repo := range repos {
+		if err := store.CreateJob(ctx, db.Job{ID: "review-" + repo, Agent: "reviewer", Type: "review", State: "succeeded",
+			Payload: fmt.Sprintf(`{"repo":%q,"pull_request":1,"result":{"decision":"approved","summary":"s"}}`, repo)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+	memo := &priorVerdictMemo{lists: map[string]*priorVerdictMemoList{}, budget: 1}
+	render := func(repo string) int {
+		t.Helper()
+		got, decoded, err := memo.render(ctx, store, repo, clock)
+		if err != nil || !bytes.Equal(got, freshPriorVerdicts(t, store, repo, now)) {
+			t.Fatalf("%s: memo artifact %q, err %v; want the full render's", repo, got, err)
+		}
+		return decoded
+	}
+	for _, repo := range repos {
+		render(repo)
+	}
+	if len(memo.lists) != 1 {
+		t.Fatalf("a one-byte budget kept %d repos; want only the last rendered", len(memo.lists))
+	}
+	if decoded := render("acme/c"); decoded != 0 {
+		t.Fatalf("the last rendered repo decoded %d payloads; it should have been kept", decoded)
+	}
+	if decoded := render("acme/a"); decoded != 1 {
+		t.Fatalf("a forgotten repo decoded %d payloads; want a cold render of 1", decoded)
 	}
 }
