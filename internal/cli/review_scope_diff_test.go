@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
@@ -195,6 +196,27 @@ func TestReviewScopeExcludesAFileMovedOnlyByTheBaseMerge(t *testing.T) {
 	}
 	if !slices.Equal(diff.OwnFiles, []string{"y.go", "z.go"}) {
 		t.Fatalf("own files = %v, want y.go and z.go", diff.OwnFiles)
+	}
+}
+
+// #2977 r2: the local instrument is the one that may authorize a carried
+// approval, so it must see a file-mode change: an own file made executable
+// after a base merge is in scope and the diff says its modes were compared.
+func TestReviewScopeSeesAnOwnFileModeChangeAfterABaseMerge(t *testing.T) {
+	r := newOwnScopeRepos(t)
+	r.advanceBase(t)
+	r.mergeBase(t)
+	if err := os.Chmod(filepath.Join(r.origin, "y.go"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	head := r.commit(t, "own y.go executable")
+
+	diff := r.scope(t, r.prev, head)
+	if !diff.ModesProven {
+		t.Fatal("the local scope diff must report that file modes were compared")
+	}
+	if !slices.Equal(diff.ChangedFiles, []string{"y.go"}) {
+		t.Fatalf("scope = %v, want [y.go]: its mode changed after the approved head", diff.ChangedFiles)
 	}
 }
 

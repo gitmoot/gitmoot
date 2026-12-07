@@ -186,6 +186,8 @@ func localReviewScopeDiff(ctx context.Context, git gitutil.Client, subject *revi
 		BaseChangedFiles: baseChanged,
 		OwnFiles:         sortedPatchPaths(headPatches),
 		PriorOwnLines:    priorLines,
+		// git diff keeps old/new mode lines, which normalizedOwnPatch retains.
+		ModesProven: true,
 	}, nil
 }
 

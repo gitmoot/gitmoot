@@ -20,6 +20,7 @@ func baseMergeOnlyScope(changed ...string) func(context.Context, string, int, st
 				MergeBase:    "mb-two",
 				BaseMoved:    true,
 				OwnFiles:     []string{"own/y.go"},
+				ModesProven:  true,
 			}, nil
 		}
 		return ReviewScopeDiff{}, ReviewScopeUnavailableError{Reason: "not ancestor"}
@@ -125,6 +126,7 @@ func TestNativeFollowUpReviewsWhenApprovalCannotCarry(t *testing.T) {
 		name    string
 		result  AgentResult
 		changed []string
+		apiOnly bool
 	}{
 		{
 			name:    "own patch changed",
@@ -139,12 +141,27 @@ func TestNativeFollowUpReviewsWhenApprovalCannotCarry(t *testing.T) {
 			name:   "prior verdict is not an approval",
 			result: AgentResult{Decision: "changes_requested", Summary: "fix it", TestsRun: []string{"go test ./..."}},
 		},
+		{
+			// The compare API omits file modes, so it cannot prove an
+			// executable-bit change did not ride in with the base merge.
+			name:    "own patch compared without file modes",
+			result:  AgentResult{Decision: "approved", Summary: "ok", TestsRun: []string{"go test ./..."}},
+			apiOnly: true,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
 			store, engine := reviewRefanoutFixture(t)
 			insertPriorReviewResult(t, store, "prior-review", "head-one", tc.result)
-			engine.ReviewChangedFiles = baseMergeOnlyScope(tc.changed...)
+			scope := baseMergeOnlyScope(tc.changed...)
+			engine.ReviewChangedFiles = scope
+			if tc.apiOnly {
+				engine.ReviewChangedFiles = func(ctx context.Context, repo string, pr int, base, prev, head string) (ReviewScopeDiff, error) {
+					diff, err := scope(ctx, repo, pr, base, prev, head)
+					diff.ModesProven = false
+					return diff, err
+				}
+			}
 			engine.MergeGate = &fakeMergeGate{decision: MergeDecision{Deferred: true}}
 
 			if err := engine.HandlePullRequestOpened(ctx, reviewRefanoutEvent("head-two")); err != nil {
@@ -545,5 +562,143 @@ func TestPolicyMergeGateCarryNeedsOneTestedIndependentApproval(t *testing.T) {
 		if heads := carriedEventHeads(t, store, id); len(heads) != 0 {
 			t.Fatalf("carried events on %s = %v, want none", id, heads)
 		}
+	}
+}
+
+// #2977 r2: a review at the new head of ANY purpose, a split-review part
+// included, decides that head, so the carry is not recorded over it and the
+// normal review path stays in charge.
+func TestNativeFollowUpDoesNotCarryOverAPartReviewAtTheHead(t *testing.T) {
+	ctx := context.Background()
+	store, engine := reviewRefanoutFixture(t)
+	insertPriorReviewResult(t, store, "prior-review", "head-one", AgentResult{
+		Decision: "approved", Summary: "ok", TestsRun: []string{"go test ./..."},
+	})
+	insertCompletedJob(t, store, db.Job{ID: "part-at-two", Agent: "audit", Type: "review"}, JobPayload{
+		Repo: "gitmoot/gitmoot", Branch: "task-1678", PullRequest: 1678, HeadSHA: "head-two", TaskID: "task-1678",
+		ReviewRound: "review-2", ReviewPart: "api",
+		Result: &AgentResult{Decision: "approved", Summary: "part ok", TestsRun: []string{"go test ./api/"}},
+	})
+	engine.ReviewChangedFiles = baseMergeOnlyScope()
+	engine.MergeGate = &fakeMergeGate{decision: MergeDecision{Deferred: true}}
+	if err := engine.HandlePullRequestOpened(ctx, reviewRefanoutEvent("head-two")); err != nil {
+		t.Fatalf("HandlePullRequestOpened: %v", err)
+	}
+	if heads := carriedEventHeads(t, store, "prior-review"); len(heads) != 0 {
+		t.Fatalf("carried events = %v, want none over a review at head-two", heads)
+	}
+}
+
+// #2977 r2: a recorded carry is read without git, so it must not outlive a
+// newer externally driven headless objection that a fresh proof would honor.
+func TestReviewApprovalAtHeadOrCarriedDropsACarryANewerHeadlessObjectionVoids(t *testing.T) {
+	ctx := context.Background()
+	store, _ := reviewRefanoutFixture(t)
+	insertPriorReviewResult(t, store, "prior-review", "head-one", AgentResult{
+		Decision: "approved", Summary: "ok", TestsRun: []string{"go test ./..."},
+	})
+	setMergeGateJobTimestamps(t, store, "prior-review", "2026-12-07 10:00:00")
+	if err := recordCarriedApproval(ctx, store, CarriedApproval{
+		Head: "head-two", PriorHead: "head-one", MergeBase: "mb-two",
+		Approval: HeadApproval{Approved: true, JobID: "prior-review"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	read := func() HeadApproval {
+		t.Helper()
+		jobs, err := store.ListReviewJobsForPullRequest(ctx, "gitmoot/gitmoot", 1678)
+		if err != nil {
+			t.Fatal(err)
+		}
+		approval, err := ReviewApprovalAtHeadOrCarried(ctx, jobs, "gitmoot/gitmoot", 1678, "head-two", "", store.ListJobEvents)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return approval
+	}
+	if got := read(); !got.Approved {
+		t.Fatalf("control: head-two = %+v, want the recorded carry", got)
+	}
+	encoded, err := marshalPayload(JobPayload{
+		Repo: "gitmoot/gitmoot", PullRequest: 1678, TaskID: "task-1678",
+		Result: &AgentResult{Decision: "changes_requested", Summary: "broken", Severity: "P1", TestsRun: []string{"go test ./..."}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedMergeGateFixtureAgent(t, store, "outside")
+	if err := store.CreateExternallyDrivenJobWithEvent(ctx, db.Job{
+		ID: "headless-objection", Agent: "outside", Type: "review", State: string(JobSucceeded), Payload: encoded,
+	}, db.JobEvent{Kind: string(JobSucceeded), Message: "done"}); err != nil {
+		t.Fatal(err)
+	}
+	setMergeGateJobTimestamps(t, store, "headless-objection", "2026-12-07 11:00:00")
+	if got := read(); got.Approved {
+		t.Fatalf("head-two = %+v, want unapproved after a newer headless objection", got)
+	}
+}
+
+// #2977 r2: when several tested approvals sit at the proven head, the gate
+// accepts the carry on any eligible (latest-round, independent) one, not only
+// on whichever the proof happened to name.
+func TestPolicyMergeGateCarryUsesAnEligibleTestedApproval(t *testing.T) {
+	ctx := context.Background()
+	store, _, gate := carriedGateFixture(t,
+		carriedGateReview(t, "a-older-review", "alpha-reviewer", "review-1", AgentResult{
+			Decision: "approved", Summary: "ok", TestsRun: []string{"go test ./..."},
+		}),
+		carriedGateReview(t, "b-newer-review", "beta-reviewer", "review-2", AgentResult{
+			Decision: "approved", Summary: "ok", TestsRun: []string{"go test ./..."},
+		}),
+	)
+	setMergeGateJobTimestamps(t, store, "a-older-review", "2026-12-07 10:00:00")
+	setMergeGateJobTimestamps(t, store, "b-newer-review", "2026-12-07 11:00:00")
+	decision, err := gate.Evaluate(ctx, MergeRequest{Repo: "gitmoot/gitmoot", PullRequest: 9, TaskID: "task-9"})
+	if err != nil {
+		t.Fatalf("Evaluate: %v", err)
+	}
+	if decision.LeaveOpen || !(decision.Ready || decision.Merged) {
+		t.Fatalf("decision = %+v (%s), want the carry accepted on the eligible newer approval", decision, decision.Reason.Render())
+	}
+}
+
+// #2977 r2: a carry the gate proves, or a native status post that failed,
+// must not leave the head waiting on a stale pending gitmoot/review-level:
+// the gate re-posts it before reading CI, and only while it is not success.
+func TestPolicyMergeGateReconcilesAStaleCarriedReviewLevel(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		state string
+		calls int
+	}{
+		{name: "pending status is re-posted", state: "pending", calls: 1},
+		{name: "success status is left alone", state: "success", calls: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			_, gh, gate := carriedGateFixture(t, carriedGateReview(t, "review-job", "alpha-reviewer", "review-1", AgentResult{
+				Decision: "approved", Summary: "ok", TestsRun: []string{"go test ./..."},
+			}))
+			gh.status = github.CombinedStatus{State: tc.state, Statuses: []github.CommitStatus{
+				{Context: "ci", State: "success"},
+				{Context: ReviewLevelStatusContext, State: tc.state},
+			}}
+			var calls []CarriedApproval
+			gate.ApprovalCarried = func(_ context.Context, repo string, pullRequest int, carried CarriedApproval) {
+				if repo != "gitmoot/gitmoot" || pullRequest != 9 {
+					t.Errorf("ApprovalCarried(%s#%d), want gitmoot/gitmoot#9", repo, pullRequest)
+				}
+				calls = append(calls, carried)
+			}
+			if _, err := gate.Evaluate(ctx, MergeRequest{Repo: "gitmoot/gitmoot", PullRequest: 9, TaskID: "task-9"}); err != nil {
+				t.Fatalf("Evaluate: %v", err)
+			}
+			if len(calls) != tc.calls {
+				t.Fatalf("ApprovalCarried calls = %d, want %d", len(calls), tc.calls)
+			}
+			if tc.calls > 0 && (calls[0].Head != "head-two" || calls[0].Approval.JobID != "review-job") {
+				t.Fatalf("ApprovalCarried got %+v, want head-two carried by review-job", calls[0])
+			}
+		})
 	}
 }

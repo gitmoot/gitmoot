@@ -28,7 +28,7 @@ import (
 
 const (
 	reviewLevelAPIKeyName    = "OPENROUTER_API_KEY"
-	reviewLevelStatusContext = "gitmoot/review-level"
+	reviewLevelStatusContext = workflow.ReviewLevelStatusContext
 )
 
 type reviewLevelGitHubClient interface {
@@ -219,6 +219,10 @@ func reviewLevelStatusFromStore(ctx context.Context, store *db.Store, home, repo
 		// then the variable-length job ID.
 		approved := "; approved by "
 		switch {
+		case approval.CarriedFrom != "" && approval.Folded:
+			// Both facts stand (#2977, #2925): the stored verdict was
+			// changes_requested, and it was carried across a base merge.
+			approved = "; approved (folded from changes_requested, carried from " + shortSHA(approval.CarriedFrom) + ") by "
 		case approval.CarriedFrom != "":
 			// Carried across a base-branch merge (#2977): say so, and from where.
 			approved = "; approved (carried from " + shortSHA(approval.CarriedFrom) + ") by "

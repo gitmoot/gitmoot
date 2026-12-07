@@ -183,6 +183,39 @@ func TestReviewLevelStatusNamesACarriedApproval2977(t *testing.T) {
 	}
 }
 
+// A carried approval that is itself a fold (#2925) keeps both qualifiers: the
+// stored verdict was changes_requested AND it was carried across a base merge.
+func TestReviewLevelStatusKeepsTheFoldOnACarriedApproval2977(t *testing.T) {
+	const approved = "0123456789abcdef0123456789abcdef01234567"
+	const merged = "fedcba9876543210fedcba9876543210fedcba98"
+	ctx := context.Background()
+	home := t.TempDir()
+	decision := reviewlevel.Decision{Level: reviewlevel.LevelRequired, HeadSHA: merged}
+	if err := withStore(t.TempDir(), func(store *db.Store) error {
+		encoded, err := json.Marshal(workflow.JobPayload{Repo: "gitmoot/gitmoot", PullRequest: 7, HeadSHA: approved,
+			Result: &workflow.AgentResult{Decision: "changes_requested", Severity: "P2", Summary: "deferred", TestsRun: []string{"go test ./..."},
+				// Round-cap fold (#2925): no open finding still blocks.
+				RoundCap: &workflow.ReviewRoundCap{Round: 6, Cap: 4, Stop: 6, Severity: ""}}})
+		if err != nil {
+			return err
+		}
+		if err := store.CreateJob(ctx, db.Job{ID: "review-folded", Agent: "reviewer", Type: "review", State: string(workflow.JobSucceeded), Payload: string(encoded)}); err != nil {
+			return err
+		}
+		if err := store.AddJobEvent(ctx, db.JobEvent{JobID: "review-folded", Kind: workflow.ApprovalCarriedEventKind,
+			Message: "head=" + merged + " prior=" + approved + " merge_base=abc: carried"}); err != nil {
+			return err
+		}
+		state, description := reviewLevelStatusFromStore(ctx, store, home, "gitmoot/gitmoot", 7, decision)
+		if want := "; approved (folded from changes_requested, carried from " + approved[:12] + ") by "; state != "success" || !strings.Contains(description, want) {
+			t.Fatalf("carried fold: status %s %q, want success containing %q", state, description, want)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // TestReviewLevelSharedHeadJudgesTheShownPullRequest2908: GitHub keeps one
 // status per head, and the head shows the strictest open pull request's level.
 // Approval is judged for THAT pull request, so a tested approval of a level-2

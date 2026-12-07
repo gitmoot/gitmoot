@@ -70,6 +70,11 @@ func ResolveCarriedApproval(
 	if isAncestor == nil || scopeDiff == nil {
 		return CarriedApproval{}, false
 	}
+	// Any review at the new head, of any purpose or part, decides it; the
+	// reader applies the same rule, so a carry is never recorded over one.
+	if exists, err := reviewExistsAtHead(jobs, repo, pullRequest, headSHA); err != nil || exists {
+		return CarriedApproval{}, false
+	}
 	priorHead, _, ok := selectLatestAncestorVerdict(jobs, repo, pullRequest, headSHA, db.DefaultReviewPurpose,
 		func(ancestor, descendant string) (bool, error) {
 			return isAncestor(ctx, ancestor, descendant)
@@ -86,8 +91,10 @@ func ResolveCarriedApproval(
 	if err != nil || !approval.Approved {
 		return CarriedApproval{}, false
 	}
+	// The own patches must be proven identical with their file modes: the
+	// compare API omits modes, so its diff cannot authorize a carry.
 	diff, err := scopeDiff(ctx, priorHead, headSHA)
-	if err != nil || !diff.EmptyAfterBaseMerge() {
+	if err != nil || !diff.EmptyAfterBaseMerge() || !diff.ModesProven {
 		return CarriedApproval{}, false
 	}
 	mergeBase := strings.ToLower(strings.TrimSpace(diff.MergeBase))
@@ -256,15 +263,25 @@ func reviewExistsAtHead(jobs []db.Job, repo string, pullRequest int, headSHA str
 // newestVerdictHead is the head of the pull request's newest settled pre-merge
 // verdict at a head other than headSHA, lowercased. It reads no git, so it is
 // the head a carry was proven from only when that proof was recorded for
-// headSHA; ok is false when no such verdict exists or a row is unreadable.
+// headSHA; ok is false when no such verdict exists, a row is unreadable, or an
+// externally driven headless verdict landed at or after it (the same rule
+// selectLatestAncestorVerdict applies, so a recorded carry does not outlive
+// what a fresh proof would refuse).
 func newestVerdictHead(jobs []db.Job, repo string, pullRequest int, headSHA string) (string, bool) {
 	var newest *standingVerdictRow
+	latestHeadless := ""
 	for _, job := range jobs {
 		row, ok, err := preMergeVerdictRow(job, repo, pullRequest, db.DefaultReviewPurpose)
 		if err != nil {
 			return "", false
 		}
-		if !ok || row.head == "" || row.head == headSHA {
+		if !ok || row.head == headSHA {
+			continue
+		}
+		if row.head == "" {
+			if job.ExternallyDriven && job.UpdatedAt > latestHeadless {
+				latestHeadless = job.UpdatedAt
+			}
 			continue
 		}
 		if newest == nil || laterStandingVerdict(row, *newest) {
@@ -272,7 +289,7 @@ func newestVerdictHead(jobs []db.Job, repo string, pullRequest int, headSHA stri
 			newest = &r
 		}
 	}
-	if newest == nil {
+	if newest == nil || (latestHeadless != "" && latestHeadless >= newest.job.UpdatedAt) {
 		return "", false
 	}
 	return newest.head, true

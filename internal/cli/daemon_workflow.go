@@ -90,17 +90,7 @@ func daemonWorkflowEngineForRunner(store *db.Store, gh github.Client, checkout s
 	// consumers, so no future wiring can supply one side and not the other.
 	engine.LedgerResolvers = daemonLedgerResolvers(gh, checkout, runner)
 	if strings.TrimSpace(home) != "" {
-		// #2977: a carried approval settles no review at its head, so re-post
-		// that head's gitmoot/review-level here, as a settled review would.
-		// home is the resolved root; jobWorker takes the --home form (#459).
-		rawHome := rawHomeFromResolved(home)
-		engine.ApprovalCarried = func(ctx context.Context, repo string, pullRequest int, carried workflow.CarriedApproval) {
-			repository, err := github.ParseRepository(repo)
-			if err != nil {
-				return
-			}
-			(jobWorker{Store: store, ConfigHome: rawHome}).refreshReviewLevelStatusAt(ctx, carried.Approval.JobID, repository, pullRequest, carried.Head)
-		}
+		engine.ApprovalCarried = carriedReviewLevelRefresher(store, home)
 		engine.CleanupRetention = func() (time.Duration, error) {
 			return config.LoadDelegationWorktreeTTL(config.Paths{ConfigFile: filepath.Join(home, "config.toml")})
 		}
@@ -233,6 +223,9 @@ func (g daemonMergeGate) Evaluate(ctx context.Context, request workflow.MergeReq
 	gh := g.githubClient(checkout)
 	gate := newDaemonPolicyMergeGateForRunner(g.Store, gh, checkout, g.Runner)
 	applyResolvedMergeGatePolicy(&gate, policy)
+	if strings.TrimSpace(g.Home) != "" {
+		gate.ApprovalCarried = carriedReviewLevelRefresher(g.Store, g.Home)
+	}
 	if gate.LowRiskOnly {
 		gate.ReviewLevel = daemonLowRiskReviewLevel(g.Home, gh)
 	}
@@ -638,6 +631,23 @@ func newDaemonPolicyMergeGateForRunner(store *db.Store, gh github.Client, checko
 		// carried across a base-branch merge (#2977) with the same instrument
 		// the engine used to skip that head's review.
 		ReviewChangedFiles: newReviewChangedFiles(gh, checkout, runner),
+	}
+}
+
+// carriedReviewLevelRefresher re-posts gitmoot/review-level at the head an
+// approval was carried to across a base-branch merge (#2977), as a settled
+// review would: no review settles at that head. The engine calls it when the
+// native follow-up records the carry, the merge gate whenever that status is
+// still not success. home may be the resolved root or the raw --home;
+// jobWorker takes the raw form (#459).
+func carriedReviewLevelRefresher(store *db.Store, home string) func(ctx context.Context, repo string, pullRequest int, carried workflow.CarriedApproval) {
+	worker := jobWorker{Store: store, ConfigHome: rawHomeFromResolved(home)}
+	return func(ctx context.Context, repo string, pullRequest int, carried workflow.CarriedApproval) {
+		repository, err := github.ParseRepository(repo)
+		if err != nil {
+			return
+		}
+		worker.refreshReviewLevelStatusAt(ctx, carried.Approval.JobID, repository, pullRequest, carried.Head)
 	}
 }
 

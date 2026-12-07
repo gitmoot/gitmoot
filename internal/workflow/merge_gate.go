@@ -149,6 +149,12 @@ type PolicyMergeGate struct {
 	// across a base-branch merge (#2977): nobody reviewed the merged tree, so
 	// real CI must pass on it; a head with no external CI stays unmerged.
 	carriedApprovalRequiresCI bool
+	// ApprovalCarried re-posts the gitmoot/review-level status of a head whose
+	// approval the gate carried across a base-branch merge (#2977). The gate
+	// calls it whenever that status is not yet success at the head, so a carry
+	// the gate proves itself, or a best-effort post that failed on the native
+	// path, does not leave the head waiting on a stale pending status.
+	ApprovalCarried func(ctx context.Context, repo string, pullRequest int, carried CarriedApproval)
 }
 
 // defaultMinCIWait is the built-in grace window used when MinCIWait is unset. It
@@ -627,6 +633,9 @@ func (g PolicyMergeGate) reviewAndCIGateMiss(ctx context.Context, repo github.Re
 	// A carried approval reviewed the pull request's own change, not the tree
 	// the base merge produced, so that tree must pass real CI (#2977).
 	g.carriedApprovalRequiresCI = carried.Head != ""
+	if g.carriedApprovalRequiresCI {
+		g.reconcileCarriedReviewLevel(ctx, repo, request, *carried)
+	}
 	if ciErr := g.ensureStatuses(ctx, repo, int64(request.PullRequest), baseRef, headSHA); ciErr != nil {
 		var pending mergePending
 		if errors.As(ciErr, &pending) {
@@ -640,6 +649,29 @@ func (g PolicyMergeGate) reviewAndCIGateMiss(ctx context.Context, repo github.Re
 		}
 	}
 	return MergeDecision{}, false, miss, nil
+}
+
+// ReviewLevelStatusContext is the commit status `gitmoot review level` posts.
+const ReviewLevelStatusContext = "gitmoot/review-level"
+
+// reconcileCarriedReviewLevel re-posts the head's gitmoot/review-level through
+// ApprovalCarried when the head reports that status and it is not success,
+// before CI is read (#2977). Best effort: an unreadable status is left to the
+// CI read, which reports it.
+func (g PolicyMergeGate) reconcileCarriedReviewLevel(ctx context.Context, repo github.Repository, request MergeRequest, carried CarriedApproval) {
+	if g.ApprovalCarried == nil || g.GitHub == nil {
+		return
+	}
+	status, err := g.GitHub.GetCombinedStatus(ctx, repo, carried.Head)
+	if err != nil {
+		return
+	}
+	for _, entry := range status.Statuses {
+		if entry.Context == ReviewLevelStatusContext && !strings.EqualFold(strings.TrimSpace(entry.State), "success") {
+			g.ApprovalCarried(ctx, request.Repo, request.PullRequest, carried)
+			return
+		}
+	}
 }
 
 // sharedCommitGateDecision runs the shared-commit review gate (#2755) for every
@@ -1750,9 +1782,10 @@ func (g PolicyMergeGate) ensureFinalReview(ctx context.Context, request MergeReq
 		eligible = append(eligible, eligibleReview{job: job, payload: payload})
 	}
 	// #2977: an approval at an older head is waived from the head binding only
-	// when the gate re-proves the carry AND the approval that proof rests on is
-	// itself an eligible row of this round, so the tests and the independence
-	// come from the same review.
+	// when the gate re-proves the carry AND an eligible (independent) row of
+	// this round at the proven head is itself a tested whole-head approval, so
+	// the tests and the independence come from one review. Any such row will
+	// do: which tested approval the proof names is irrelevant to the gate.
 	var carried CarriedApproval
 	carriedOK := false
 	for _, review := range eligible {
@@ -1762,7 +1795,7 @@ func (g PolicyMergeGate) ensureFinalReview(ctx context.Context, request MergeReq
 		}
 		if proof, ok := g.resolveCarriedApproval(ctx, request, jobs, headSHA); ok {
 			for _, candidate := range eligible {
-				if candidate.job.ID == proof.Approval.JobID {
+				if eligibleTestedApprovalAt(candidate.payload, proof.PriorHead, request.ReviewBlockingSeverity) {
 					carried, carriedOK = proof, true
 					break
 				}
@@ -1824,6 +1857,15 @@ func (g PolicyMergeGate) ensureFinalReview(ctx context.Context, request MergeReq
 		}
 	}
 	return nil
+}
+
+// eligibleTestedApprovalAt reports whether payload is a whole-head approval at
+// head (effective at blockingSeverity) whose tests_run is non-empty.
+func eligibleTestedApprovalAt(payload JobPayload, head, blockingSeverity string) bool {
+	return strings.ToLower(strings.TrimSpace(payload.HeadSHA)) == head &&
+		reviewPartOf(payload) == "" &&
+		payload.Result != nil && len(payload.Result.TestsRun) > 0 &&
+		effectiveReviewDecision(payload.Result, blockingSeverity) == "approved"
 }
 
 // resolveCarriedApproval runs the #2977 carry proof for headSHA on the gate's

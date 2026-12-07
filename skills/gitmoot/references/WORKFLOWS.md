@@ -171,17 +171,22 @@ doctor` preflights a declared section, key file included.
    approved head is an ancestor of the new head and the newest verdict of the
    pull request, the base branch moved, every one of the pull request's
    own file patches against the new merge base is identical to the approved
-   one (the same hunks in the same order, base hunks overlapping none), and no
-   blocking findings-ledger obligation holds the new head (only a review there
-   discharges one). Any review already at the new head, even a cancelled one,
-   decides it instead. The merge gate accepts the carried approval only at the
+   one (the same hunks in the same order, base hunks overlapping none, file
+   modes included, so only the daemon's local checkout can prove it; the API
+   fallback never carries), and no blocking findings-ledger obligation holds
+   the new head (only a review there discharges one). Any review already at
+   the new head, of any purpose or split-review part and even a cancelled one,
+   decides it instead, and a newer externally driven headless objection voids
+   a recorded carry. The merge gate accepts the carried approval only at the
    head it names, only when one approving review is both tested and
    independent, and only with real CI there, since nobody reviewed the merged
    tree: at least one check or status must have run and succeeded (skipped or
    neutral checks alone do not count), a head with no external CI stays open,
    and a head that has fallen behind its base again is not merged as is. The
-   carry re-posts `gitmoot/review-level` at the new head as
-   `approved (carried from <head>)`, as does `gitmoot review level` there. A
+   carry posts `gitmoot/review-level` at the new head as
+   `approved (carried from <head>)` (with `folded from changes_requested` too
+   when the carried verdict was a fold), and the merge gate re-posts it while
+   it is not yet success; `gitmoot review level` there reads the same. A
    review request on the CLI or in a PR
    comment still runs. Otherwise — when the base merge touched every open
    finding's file, or when anything is uncertain — a base-only round is a

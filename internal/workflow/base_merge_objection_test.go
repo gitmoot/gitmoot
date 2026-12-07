@@ -110,6 +110,7 @@ func TestNativeFollowUpRunsNormalReviewWhenStandingObjectionDoesNotApply(t *test
 		BaseMoved:     true,
 		OwnFiles:      []string{"own/y.go"},
 		PriorOwnLines: map[string][]ReviewLineRange{"own/y.go": {{Start: 1, End: 5}}},
+		ModesProven:   true,
 	}
 
 	cases := []struct {
