@@ -167,6 +167,14 @@ type ReviewPolicy struct {
 	RemotePurposes []string
 	// RemoteFinalReviews also routes routine, ready exact heads after green CI.
 	RemoteFinalReviews bool
+	// CarryApprovalAcrossBaseMerge opts a repository into carrying a review
+	// approval to a head that only merged the base branch in, with the pull
+	// request's own patches unchanged (#2977). Repository-scoped and default
+	// false: setting it states that the repository lands pull requests through
+	// a path that runs its required CI on the tree that lands (a merge queue or
+	// merge train), since nobody reviews the merged tree. An unreadable value
+	// or config never carries.
+	CarryApprovalAcrossBaseMerge bool
 	// FindingsConsumption declares whether a repository CONSUMES review findings
 	// or treats them as ADVISORY (#1969). Three values, and the empty one is not
 	// a synonym for either:
@@ -308,6 +316,8 @@ type reviewPolicyOverride struct {
 	// kept per repository so dispatch refuses reviews of THAT repository
 	// instead of quietly running them locally, while other repositories load.
 	checksErr error
+	// carryApprovalAcrossBaseMerge is the #2977 opt-in, nil when undeclared.
+	carryApprovalAcrossBaseMerge *bool
 	// execution is the repository's declared review execution policy (#2364),
 	// empty when undeclared. executionErr is why the declaration could not be
 	// read; ReviewExecution then refuses rather than allow execution.
@@ -517,6 +527,9 @@ func (c ReviewConfig) For(repo string) ReviewPolicy {
 	}
 	if ok && override.remoteFinalReviews != nil {
 		policy.RemoteFinalReviews = *override.remoteFinalReviews
+	}
+	if ok && override.carryApprovalAcrossBaseMerge != nil {
+		policy.CarryApprovalAcrossBaseMerge = *override.carryApprovalAcrossBaseMerge
 	}
 	return policy
 }
@@ -770,7 +783,7 @@ func applyReviewPolicyField(policy *ReviewPolicy, key string, value string) erro
 		}
 		policy.FindingsConsumption = parsed
 		return nil
-	case "checks_backend", "checks_provider", "checks_template", "checks_upload", "checks_upload_exclude", "checks_upload_gate_command", "execution":
+	case "checks_backend", "checks_provider", "checks_template", "checks_upload", "checks_upload_exclude", "checks_upload_gate_command", "execution", "carry_approval_across_base_merge":
 		return fmt.Errorf("%s is repository-scoped: set it in [repos.\"owner/repo\".review]", key)
 	default:
 		return nil
@@ -810,6 +823,15 @@ func applyReviewPolicyOverrideField(override *reviewPolicyOverride, key string, 
 			return err
 		}
 		override.remoteFinalReviews = &parsed
+		return nil
+	case "carry_approval_across_base_merge":
+		parsed, err := parseConfigBool(value)
+		if err != nil {
+			safe := false
+			override.carryApprovalAcrossBaseMerge = &safe
+			return err
+		}
+		override.carryApprovalAcrossBaseMerge = &parsed
 		return nil
 	case "remote_purposes":
 		parsed, err := parseRemoteReviewPurposes(value)

@@ -91,7 +91,6 @@ func daemonWorkflowEngineForRunner(store *db.Store, gh github.Client, checkout s
 	engine.LedgerResolvers = daemonLedgerResolvers(gh, checkout, runner)
 	if strings.TrimSpace(home) != "" {
 		engine.ApprovalCarried = carriedReviewLevelRefresher(store, home)
-		engine.CarryApprovalAllowed = carryApprovalAllowedResolver(home)
 		engine.CleanupRetention = func() (time.Duration, error) {
 			return config.LoadDelegationWorktreeTTL(config.Paths{ConfigFile: filepath.Join(home, "config.toml")})
 		}

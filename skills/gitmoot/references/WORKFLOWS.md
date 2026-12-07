@@ -163,11 +163,21 @@ doctor` preflights a declared section, key file included.
    pull request with the standing findings (pass `--full` to force a fresh
    review on the CLI or in a PR comment). When instead the last verdict
    approved that head (a whole-head approval whose `tests_run` is not empty,
-   with nothing unsettled or blocking at it) and the repository's native gate
-   never auto-merges (`auto_merge = false` for it; `true`, `"low_risk"` or an
-   unreadable config never carries), the approval carries to the new head:
-   native follow-up dispatches no review and records
-   `review_skipped_carried_approval` on the task and
+   with nothing unsettled or blocking at it) and the repository opted in, the
+   approval carries to the new head. The opt-in is per repository and off by
+   default:
+
+   ```toml
+   [repos."owner/repo".review]
+   carry_approval_across_base_merge = true
+   ```
+
+   Set it only for a repository that lands through a path that tests the tree
+   it lands, such as a merge queue or a merge train. The key is refused in the
+   global `[review]` section, and any error in the review config (a malformed
+   repository header or a value that is not a boolean) loads the defaults, so
+   a broken config never carries. The carry runs when the daemon's PR watcher
+   sees the new head: it dispatches no review, runs no merge gate, and records
    `approval_carried_base_merge` on the approving review, once per new head,
    naming the new head, the approved head and the new merge base. The carry
    needs all of these: the
@@ -185,8 +195,8 @@ doctor` preflights a declared section, key file included.
    (with `folded from changes_requested` too when the carried verdict was a
    fold); `gitmoot review level` there reads the same. The native merge gate,
    `/gitmoot merge` included, never accepts a carried approval: it still asks
-   for a review at that head. A carried head lands through a path that tests
-   the tree it lands — a person, a merge queue or a merge train. A review
+   for a review at that head, so a carried head lands through the queue or
+   train the opt-in declares, or a person. A review
    request on the CLI or in a PR
    comment still runs. Otherwise — when the base merge touched every open
    finding's file, or when anything is uncertain — a base-only round is a

@@ -41,64 +41,62 @@ func carriedEventHeads(t *testing.T, store *db.Store, jobID string) []string {
 	return heads
 }
 
-// #2977: a head that only merged the base branch into an approved head, with
-// the pull request's own patches unchanged, keeps the approval: no review is
-// dispatched, the carry is recorded once on the approving review and on the
-// task, and the merge gate runs for the new head (which checks its CI).
-func TestNativeFollowUpCarriesApprovalAcrossBaseMergeOnlyHead(t *testing.T) {
-	ctx := context.Background()
+// testedApproval is an approved, tested whole-head review result.
+var testedApproval = AgentResult{Decision: "approved", Summary: "looks right", Evidence: EvidenceExecuted, TestsRun: []string{"go test ./..."}}
+
+// carryFixture is a pull request (gitmoot/gitmoot#1678) whose head-one holds
+// prior-review with result, whose head-two only merged the base branch in,
+// and whose repository opted into the carry. hooks collects ApprovalCarried
+// calls, and the merge gate records any evaluation.
+func carryFixture(t *testing.T, result AgentResult) (*db.Store, Engine, *[]CarriedApproval, *fakeMergeGate) {
+	t.Helper()
 	store, engine := reviewRefanoutFixture(t)
-	insertPriorReviewResult(t, store, "prior-review", "head-one", AgentResult{
-		Decision: "approved",
-		Summary:  "looks right",
-		Evidence: EvidenceExecuted,
-		TestsRun: []string{"go test ./..."},
-	})
+	insertPriorReviewResult(t, store, "prior-review", "head-one", result)
 	engine.ReviewChangedFiles = baseMergeOnlyScope()
 	engine.CarryApprovalAllowed = func(repo string) bool { return repo == "gitmoot/gitmoot" }
-	var carriedHooks []CarriedApproval
+	hooks := &[]CarriedApproval{}
 	engine.ApprovalCarried = func(_ context.Context, repo string, pullRequest int, carried CarriedApproval) {
 		if repo != "gitmoot/gitmoot" || pullRequest != 1678 {
 			t.Errorf("ApprovalCarried(%s#%d), want gitmoot/gitmoot#1678", repo, pullRequest)
 		}
-		carriedHooks = append(carriedHooks, carried)
+		*hooks = append(*hooks, carried)
 	}
 	gate := &fakeMergeGate{decision: MergeDecision{Deferred: true}}
 	engine.MergeGate = gate
+	return store, engine, hooks, gate
+}
 
-	for poll := 0; poll < 2; poll++ {
-		if err := engine.HandlePullRequestOpened(ctx, reviewRefanoutEvent("head-two")); err != nil {
-			t.Fatalf("HandlePullRequestOpened poll %d: %v", poll, err)
-		}
+// observeHeadTwo is the daemon observing head-two on the pull request.
+func observeHeadTwo(t *testing.T, engine Engine) {
+	t.Helper()
+	if err := engine.CarryApprovalOnObservedHead(context.Background(), "gitmoot/gitmoot", 1678, "main", "head-two"); err != nil {
+		t.Fatalf("CarryApprovalOnObservedHead: %v", err)
 	}
+}
+
+// #2977: the daemon observes a head that only merged the base branch into an
+// approved head, with the pull request's own patches unchanged. The approval
+// carries: one record on the approving review across repeated observations,
+// review-level refreshed through ApprovalCarried, and nothing dispatched or
+// merged (the native gate never accepts a carried approval).
+func TestCarryApprovalOnObservedHeadRecordsTheCarry(t *testing.T) {
+	ctx := context.Background()
+	store, engine, hooks, gate := carryFixture(t, testedApproval)
+	observeHeadTwo(t, engine)
+	observeHeadTwo(t, engine)
+
 	jobs, err := store.ListReviewJobsForPullRequest(ctx, "gitmoot/gitmoot", 1678)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(jobs) != 1 || jobs[0].ID != "prior-review" {
-		t.Fatalf("review jobs = %+v, want only prior-review (the approval carries)", jobs)
+		t.Fatalf("review jobs = %+v, want only prior-review", jobs)
 	}
 	if heads := carriedEventHeads(t, store, "prior-review"); len(heads) != 1 || heads[0] != "head-two" {
 		t.Fatalf("carried events = %v, want one for head-two", heads)
 	}
-	events, err := store.ListTaskEvents(ctx, "task-1678")
-	if err != nil {
-		t.Fatal(err)
-	}
-	skipped := 0
-	for _, event := range events {
-		if event.Kind == ReviewSkippedCarriedApprovalEventKind {
-			skipped++
-			if !strings.Contains(event.Reason, "approved head head-one (merge base mb-two)") {
-				t.Fatalf("task event reason = %q, want the approved head and merge base", event.Reason)
-			}
-		}
-	}
-	if skipped != 1 {
-		t.Fatalf("%s task events = %d, want 1 across two polls", ReviewSkippedCarriedApprovalEventKind, skipped)
-	}
-	if len(gate.requests) != 2 || gate.requests[0].HeadSHA != "head-two" {
-		t.Fatalf("merge gate requests = %+v, want the carried head evaluated on each poll", gate.requests)
+	if len(gate.requests) != 0 {
+		t.Fatalf("merge gate requests = %+v, want none: the carry merges nothing", gate.requests)
 	}
 	approval, err := ReviewApprovalAtHeadOrCarried(ctx, jobs, "gitmoot/gitmoot", 1678, "head-two", "", store.ListJobEvents)
 	if err != nil {
@@ -107,76 +105,90 @@ func TestNativeFollowUpCarriesApprovalAcrossBaseMergeOnlyHead(t *testing.T) {
 	if !approval.Approved || approval.JobID != "prior-review" || approval.CarriedFrom != "head-one" {
 		t.Fatalf("approval at head-two = %+v, want carried from head-one by prior-review", approval)
 	}
-	// No review settles at head-two, so the carry itself must refresh its
-	// gitmoot/review-level status.
-	if len(carriedHooks) == 0 {
+	if len(*hooks) == 0 {
 		t.Fatal("ApprovalCarried was never called; head-two's review-level status would stay stale")
 	}
-	for _, hook := range carriedHooks {
-		if hook.Head != "head-two" || hook.Approval.JobID != "prior-review" {
-			t.Fatalf("ApprovalCarried got %+v, want head-two carried by prior-review", hook)
+	for _, hook := range *hooks {
+		if hook.Head != "head-two" || hook.PriorHead != "head-one" || hook.Approval.JobID != "prior-review" {
+			t.Fatalf("ApprovalCarried got %+v, want head-two carried from head-one by prior-review", hook)
 		}
 	}
 }
 
-// #2977 fail-closed controls: whenever the carry is not proven, the head gets
-// a review of its own exactly as before.
-func TestNativeFollowUpReviewsWhenApprovalCannotCarry(t *testing.T) {
+// #2977 fail-closed controls: whenever the repository did not opt in or the
+// carry is not proven, nothing is recorded and review-level is not touched.
+func TestCarryApprovalOnObservedHeadRefusesUnlessProven(t *testing.T) {
 	for _, tc := range []struct {
-		name    string
-		result  AgentResult
-		changed []string
-		apiOnly bool
+		name   string
+		result AgentResult
+		setup  func(t *testing.T, store *db.Store, engine *Engine)
 	}{
-		{
-			name:    "own patch changed",
-			result:  AgentResult{Decision: "approved", Summary: "ok", TestsRun: []string{"go test ./..."}},
-			changed: []string{"own/y.go"},
-		},
-		{
-			name:   "approval ran no tests",
-			result: AgentResult{Decision: "approved", Summary: "ok"},
-		},
-		{
-			name:   "prior verdict is not an approval",
-			result: AgentResult{Decision: "changes_requested", Summary: "fix it", TestsRun: []string{"go test ./..."}},
-		},
+		{name: "no opt-in hook", setup: func(_ *testing.T, _ *db.Store, engine *Engine) { engine.CarryApprovalAllowed = nil }},
+		{name: "repository not opted in", setup: func(_ *testing.T, _ *db.Store, engine *Engine) {
+			engine.CarryApprovalAllowed = func(string) bool { return false }
+		}},
+		{name: "own patch changed", setup: func(_ *testing.T, _ *db.Store, engine *Engine) {
+			engine.ReviewChangedFiles = baseMergeOnlyScope("own/y.go")
+		}},
+		{name: "approval ran no tests", result: AgentResult{Decision: "approved", Summary: "ok"}},
+		{name: "prior verdict is not an approval", result: AgentResult{Decision: "changes_requested", Summary: "fix it", TestsRun: []string{"go test ./..."}}},
 		{
 			// The compare API omits file modes, so it cannot prove an
 			// executable-bit change did not ride in with the base merge.
-			name:    "own patch compared without file modes",
-			result:  AgentResult{Decision: "approved", Summary: "ok", TestsRun: []string{"go test ./..."}},
-			apiOnly: true,
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			ctx := context.Background()
-			store, engine := reviewRefanoutFixture(t)
-			insertPriorReviewResult(t, store, "prior-review", "head-one", tc.result)
-			scope := baseMergeOnlyScope(tc.changed...)
-			engine.ReviewChangedFiles = scope
-			engine.CarryApprovalAllowed = func(string) bool { return true }
-			if tc.apiOnly {
+			name: "own patch compared without file modes",
+			setup: func(_ *testing.T, _ *db.Store, engine *Engine) {
+				scope := baseMergeOnlyScope()
 				engine.ReviewChangedFiles = func(ctx context.Context, repo string, pr int, base, prev, head string) (ReviewScopeDiff, error) {
 					diff, err := scope(ctx, repo, pr, base, prev, head)
 					diff.ModesProven = false
 					return diff, err
 				}
+			},
+		},
+		{
+			// A review at the new head of any purpose, a split-review part
+			// included, decides that head.
+			name: "part review at the head",
+			setup: func(t *testing.T, store *db.Store, _ *Engine) {
+				insertCompletedJob(t, store, db.Job{ID: "part-at-two", Agent: "audit", Type: "review"}, JobPayload{
+					Repo: "gitmoot/gitmoot", Branch: "task-1678", PullRequest: 1678, HeadSHA: "head-two", TaskID: "task-1678",
+					ReviewRound: "review-2", ReviewPart: "api",
+					Result: &AgentResult{Decision: "approved", Summary: "part ok", TestsRun: []string{"go test ./api/"}},
+				})
+			},
+		},
+		{
+			// The base merge can touch an answered finding's relevance key
+			// without moving the own patch, and only a review at the new head
+			// discharges a ledger obligation there.
+			name: "ledger holds the head",
+			setup: func(t *testing.T, store *db.Store, _ *Engine) {
+				if _, err := store.RecordReviewFindingObservation(context.Background(), db.ReviewFindingObservation{
+					Repo: "gitmoot/gitmoot", PullRequest: 1678, HeadSHA: strings.Repeat("a", 40), ObserverJob: "earlier-review",
+					State: db.FindingOpen, Severity: "P1", RoundLabel: "F-1", Title: "unfixed defect",
+					File: "own/y.go", EvidenceKind: db.EvidenceExecuted,
+					ExecutedCommands: []string{"go test ./own/ -> FAIL"}, ExecutedCount: 1,
+				}); err != nil {
+					t.Fatalf("seed observation: %v", err)
+				}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result := tc.result
+			if result.Decision == "" {
+				result = testedApproval
 			}
-			engine.MergeGate = &fakeMergeGate{decision: MergeDecision{Deferred: true}}
-
-			if err := engine.HandlePullRequestOpened(ctx, reviewRefanoutEvent("head-two")); err != nil {
-				t.Fatalf("HandlePullRequestOpened: %v", err)
+			store, engine, hooks, _ := carryFixture(t, result)
+			if tc.setup != nil {
+				tc.setup(t, store, &engine)
 			}
-			jobs, err := store.ListReviewJobsForPullRequest(ctx, "gitmoot/gitmoot", 1678)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if len(jobs) != 2 {
-				t.Fatalf("review jobs = %d, want prior-review plus a new review at head-two", len(jobs))
-			}
+			observeHeadTwo(t, engine)
 			if heads := carriedEventHeads(t, store, "prior-review"); len(heads) != 0 {
 				t.Fatalf("carried events = %v, want none", heads)
+			}
+			if len(*hooks) != 0 {
+				t.Fatalf("ApprovalCarried calls = %+v, want none", *hooks)
 			}
 		})
 	}
@@ -340,44 +352,6 @@ func TestResolveCarriedApprovalRefusesWhenTheOwnPatchMoved(t *testing.T) {
 	}
 }
 
-// #2977 r1: the base merge can touch an answered finding's relevance key
-// without moving the pull request's own patch, and only a review at the new
-// head discharges a ledger obligation there, so an open blocking finding
-// stops the carry and the head is reviewed.
-func TestNativeFollowUpReviewsWhenTheLedgerHoldsTheHead(t *testing.T) {
-	ctx := context.Background()
-	store, engine := reviewRefanoutFixture(t)
-	insertPriorReviewResult(t, store, "prior-review", "head-one", AgentResult{
-		Decision: "approved", Summary: "ok", TestsRun: []string{"go test ./..."},
-	})
-	// An open P1 from an earlier round (the store requires a full hex head).
-	if _, err := store.RecordReviewFindingObservation(ctx, db.ReviewFindingObservation{
-		Repo: "gitmoot/gitmoot", PullRequest: 1678, HeadSHA: strings.Repeat("a", 40), ObserverJob: "earlier-review",
-		State: db.FindingOpen, Severity: "P1", RoundLabel: "F-1", Title: "unfixed defect",
-		File: "own/y.go", EvidenceKind: db.EvidenceExecuted,
-		ExecutedCommands: []string{"go test ./own/ -> FAIL"}, ExecutedCount: 1,
-	}); err != nil {
-		t.Fatalf("seed observation: %v", err)
-	}
-	engine.ReviewChangedFiles = baseMergeOnlyScope()
-	engine.CarryApprovalAllowed = func(string) bool { return true }
-	engine.MergeGate = &fakeMergeGate{decision: MergeDecision{Deferred: true}}
-
-	if err := engine.HandlePullRequestOpened(ctx, reviewRefanoutEvent("head-two")); err != nil {
-		t.Fatalf("HandlePullRequestOpened: %v", err)
-	}
-	jobs, err := store.ListReviewJobsForPullRequest(ctx, "gitmoot/gitmoot", 1678)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(jobs) != 2 {
-		t.Fatalf("review jobs = %d, want prior-review plus a review at head-two for the ledger obligation", len(jobs))
-	}
-	if heads := carriedEventHeads(t, store, "prior-review"); len(heads) != 0 {
-		t.Fatalf("carried events = %v, want none while the ledger holds head-two", heads)
-	}
-}
-
 // #2977 r1: a review at the head decides it in any state. A cancelled review
 // there is a refusal the merge gate keeps, so a recorded carry must not hide it.
 func TestReviewApprovalAtHeadOrCarriedDefersToACancelledReviewAtTheHead(t *testing.T) {
@@ -415,31 +389,6 @@ func TestReviewApprovalAtHeadOrCarriedDefersToACancelledReviewAtTheHead(t *testi
 	}
 	if approval.Approved || approval.CarriedFrom != "" {
 		t.Fatalf("head-two = %+v, want unapproved: its own cancelled review decides it", approval)
-	}
-}
-
-// #2977 r2: a review at the new head of ANY purpose, a split-review part
-// included, decides that head, so the carry is not recorded over it and the
-// normal review path stays in charge.
-func TestNativeFollowUpDoesNotCarryOverAPartReviewAtTheHead(t *testing.T) {
-	ctx := context.Background()
-	store, engine := reviewRefanoutFixture(t)
-	insertPriorReviewResult(t, store, "prior-review", "head-one", AgentResult{
-		Decision: "approved", Summary: "ok", TestsRun: []string{"go test ./..."},
-	})
-	insertCompletedJob(t, store, db.Job{ID: "part-at-two", Agent: "audit", Type: "review"}, JobPayload{
-		Repo: "gitmoot/gitmoot", Branch: "task-1678", PullRequest: 1678, HeadSHA: "head-two", TaskID: "task-1678",
-		ReviewRound: "review-2", ReviewPart: "api",
-		Result: &AgentResult{Decision: "approved", Summary: "part ok", TestsRun: []string{"go test ./api/"}},
-	})
-	engine.ReviewChangedFiles = baseMergeOnlyScope()
-	engine.CarryApprovalAllowed = func(string) bool { return true }
-	engine.MergeGate = &fakeMergeGate{decision: MergeDecision{Deferred: true}}
-	if err := engine.HandlePullRequestOpened(ctx, reviewRefanoutEvent("head-two")); err != nil {
-		t.Fatalf("HandlePullRequestOpened: %v", err)
-	}
-	if heads := carriedEventHeads(t, store, "prior-review"); len(heads) != 0 {
-		t.Fatalf("carried events = %v, want none over a review at head-two", heads)
 	}
 }
 
@@ -489,44 +438,6 @@ func TestReviewApprovalAtHeadOrCarriedDropsACarryANewerHeadlessObjectionVoids(t 
 	setMergeGateJobTimestamps(t, store, "headless-objection", "2026-12-07 11:00:00")
 	if got := read(); got.Approved {
 		t.Fatalf("head-two = %+v, want unapproved after a newer headless objection", got)
-	}
-}
-
-// #2977 r3: carries happen only where the native gate never auto-merges. With
-// no hook, or a hook that refuses the repository, a base-merge-only head gets
-// its own review exactly as before, and no carry is recorded.
-func TestNativeFollowUpReviewsWhenCarryIsNotAllowed(t *testing.T) {
-	for _, tc := range []struct {
-		name  string
-		allow func(string) bool
-	}{
-		{name: "no hook"},
-		{name: "auto-merge repository", allow: func(string) bool { return false }},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			ctx := context.Background()
-			store, engine := reviewRefanoutFixture(t)
-			insertPriorReviewResult(t, store, "prior-review", "head-one", AgentResult{
-				Decision: "approved", Summary: "ok", TestsRun: []string{"go test ./..."},
-			})
-			engine.ReviewChangedFiles = baseMergeOnlyScope()
-			engine.CarryApprovalAllowed = tc.allow
-			engine.MergeGate = &fakeMergeGate{decision: MergeDecision{Deferred: true}}
-
-			if err := engine.HandlePullRequestOpened(ctx, reviewRefanoutEvent("head-two")); err != nil {
-				t.Fatalf("HandlePullRequestOpened: %v", err)
-			}
-			jobs, err := store.ListReviewJobsForPullRequest(ctx, "gitmoot/gitmoot", 1678)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if len(jobs) != 2 {
-				t.Fatalf("review jobs = %d, want prior-review plus a new review at head-two", len(jobs))
-			}
-			if heads := carriedEventHeads(t, store, "prior-review"); len(heads) != 0 {
-				t.Fatalf("carried events = %v, want none", heads)
-			}
-		})
 	}
 }
 

@@ -14,11 +14,6 @@ import (
 // merge_base=<sha>:", and the head it names is the only head it approves.
 const ApprovalCarriedEventKind = "approval_carried_base_merge"
 
-// ReviewSkippedCarriedApprovalEventKind is the task event recorded when the
-// review a base-merge-only head would have dispatched is skipped because the
-// approval at the prior head carries to it (#2977).
-const ReviewSkippedCarriedApprovalEventKind = "review_skipped_carried_approval"
-
 // CarriedApproval is the proof that an approval at PriorHead carries to Head
 // (#2977):
 //   - PriorHead holds the pull request's newest pre-merge verdict, every other
@@ -135,16 +130,55 @@ func recordCarriedApproval(ctx context.Context, store *db.Store, carried Carried
 	})
 }
 
-func (e Engine) checkCarriedApprovalWithCachedDiff(ctx context.Context, jobs []db.Job, repo string, pullRequest int, taskID string, headSHA string, cachedPrev string, cachedDiff ReviewScopeDiff) (CarriedApproval, bool) {
-	isAncestor, scopeDiff, ok := e.baseMergeProofResolvers(ctx, repo, pullRequest, "", headSHA, cachedPrev, cachedDiff)
+// CarryApprovalOnObservedHead is the #2977 carry for a pull request head the
+// daemon observed: a push that only merged the base branch into an approved
+// head. On a repository that opted in (CarryApprovalAllowed) and with the
+// proof holding, it records the carry on the approving review and tells
+// ApprovalCarried, which re-posts gitmoot/review-level at the head as
+// "approved (carried from <head>)". It dispatches nothing and merges nothing:
+// the native merge gate never accepts a carried approval, so the head lands
+// through the repository's merge queue or train. baseBranch is the pull
+// request's current base. Uncertainty records nothing; only a store failure
+// is an error.
+func (e Engine) CarryApprovalOnObservedHead(ctx context.Context, repo string, pullRequest int, baseBranch string, headSHA string) error {
+	if e.CarryApprovalAllowed == nil || !e.CarryApprovalAllowed(repo) || e.Store == nil {
+		return nil
+	}
+	jobs, err := e.Store.ListReviewJobsForPullRequest(ctx, repo, pullRequest)
+	if err != nil {
+		return err
+	}
+	isAncestor, scopeDiff, ok := e.baseMergeProofResolvers(ctx, repo, pullRequest, baseBranch, headSHA, "", ReviewScopeDiff{})
 	if !ok {
-		return CarriedApproval{}, false
+		return nil
 	}
 	carried, ok := ResolveCarriedApproval(ctx, jobs, repo, pullRequest, headSHA, e.reviewBlockingSeverity(repo), isAncestor, scopeDiff)
-	if !ok || e.ledgerHoldsHead(ctx, jobs, repo, pullRequest, taskID, headSHA) {
-		return CarriedApproval{}, false
+	if !ok || e.ledgerHoldsHead(ctx, jobs, repo, pullRequest, approvingTaskID(jobs, carried.Approval.JobID), carried.Head) {
+		return nil
 	}
-	return carried, true
+	if err := recordCarriedApproval(ctx, e.Store, carried); err != nil {
+		return err
+	}
+	if e.ApprovalCarried != nil {
+		e.ApprovalCarried(ctx, repo, pullRequest, carried)
+	}
+	return nil
+}
+
+// approvingTaskID is the task of review job jobID, which scopes the findings
+// ledger the carry consults; "" when the job is missing or unreadable.
+func approvingTaskID(jobs []db.Job, jobID string) string {
+	for _, job := range jobs {
+		if job.ID != jobID {
+			continue
+		}
+		payload, err := DecodeJobPayload(job)
+		if err != nil {
+			return ""
+		}
+		return payload.TaskID
+	}
+	return ""
 }
 
 // ledgerHoldsHead reports whether the #1822 findings ledger holds headSHA on
@@ -170,51 +204,6 @@ func (e Engine) ledgerHoldsHead(ctx context.Context, jobs []db.Job, repo string,
 		}
 	}
 	return false
-}
-
-// carryApprovalAcrossBaseMerge handles a base-merge-only head whose prior
-// approval carries (#2977): no review is dispatched, the carry is recorded on
-// the approving review and on the task, and the merge gate runs as it would
-// after an approval. The gate never accepts a carried approval, and carries
-// happen only where it does not auto-merge, so the head stays open for a
-// human, merge queue or merge train that tests the tree it lands.
-func (e Engine) carryApprovalAcrossBaseMerge(ctx context.Context, event PullRequestEvent, ref taskRef, carried CarriedApproval) error {
-	if err := recordCarriedApproval(ctx, e.Store, carried); err != nil {
-		return err
-	}
-	recorded, err := e.taskHeadEventRecorded(ctx, event.TaskID, ReviewSkippedCarriedApprovalEventKind, event.PullRequest, event.HeadSHA)
-	if err != nil {
-		return err
-	}
-	if !recorded {
-		reason := fmt.Sprintf("repo=%s pull_request=%d head_sha=%s: base-merge-only head; the pull request's own change is patch-identical to approved head %s (merge base %s), so approval %s carries and no review was dispatched",
-			event.Repo, event.PullRequest, event.HeadSHA, carried.PriorHead, carried.MergeBase, carried.Approval.JobID)
-		if err := e.Store.AddTaskEvent(ctx, db.TaskEvent{TaskID: event.TaskID, Kind: ReviewSkippedCarriedApprovalEventKind, Reason: reason}); err != nil {
-			return err
-		}
-	}
-	if e.ApprovalCarried != nil {
-		e.ApprovalCarried(ctx, event.Repo, event.PullRequest, carried)
-	}
-	decision, err := e.runMergeGate(ctx, "", JobPayload{
-		Repo:                    event.Repo,
-		Branch:                  event.Branch,
-		PullRequest:             event.PullRequest,
-		PullRequestDraft:        event.PullRequestDraft,
-		PullRequestDraftUnknown: event.PullRequestDraftUnknown,
-		HeadSHA:                 event.HeadSHA,
-		GoalID:                  event.GoalID,
-		TaskID:                  event.TaskID,
-		TaskTitle:               event.TaskTitle,
-		LeadAgent:               event.LeadAgent,
-	}, ref, TaskPullRequestOpen)
-	if err != nil {
-		return err
-	}
-	if decision.Merged {
-		return nil
-	}
-	return e.recordPullRequestBaseline(ctx, event)
 }
 
 // ReviewApprovalAtHeadOrCarried is ReviewApprovalAtHead, except that a head

@@ -90,6 +90,11 @@ func applyReviewPolicy(engine *workflow.Engine, configFile string) {
 		policy := cfg.For(repo)
 		return policy.RoundCap, policy.StopRound
 	}
+	// #2977: the base-merge approval carry, a repository-scoped opt-in from the
+	// same cfg value. Any config error loads the defaults, which never carry.
+	engine.CarryApprovalAllowed = func(repo string) bool {
+		return cfg.For(repo).CarryApprovalAcrossBaseMerge
+	}
 }
 
 // wireReviewPostMergeIssues installs the engine seam that files one issue per

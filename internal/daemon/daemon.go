@@ -2051,14 +2051,18 @@ func (d Daemon) pullRequestStoredMerged(ctx context.Context, pull github.PullReq
 }
 
 // handlePullRequestWorkflow runs the PR-watcher's per-change workflow step:
-// superseding review jobs that target an older head. The watcher no longer
-// arms a native review fanout; that arm was gated on a branch lock, retired in
-// #2591.
+// superseding review jobs that target an older head, then the #2977 approval
+// carry for a head that only merged the base branch in (a no-op unless the
+// repository opted in). The watcher no longer arms a native review fanout;
+// that arm was gated on a branch lock, retired in #2591.
 func (d Daemon) handlePullRequestWorkflow(ctx context.Context, pull github.PullRequest, memo *reviewJobsMemo) error {
 	if d.Workflow == nil {
 		return nil
 	}
-	return d.supersedeStaleReviewJobs(ctx, pull, memo)
+	if err := d.supersedeStaleReviewJobs(ctx, pull, memo); err != nil {
+		return err
+	}
+	return d.Workflow.CarryApprovalOnObservedHead(ctx, d.Repo.FullName(), int(pull.Number), pull.BaseRef, pull.HeadSHA)
 }
 
 func (d Daemon) supersedeStaleReviewJobs(ctx context.Context, pull github.PullRequest, memo *reviewJobsMemo) error {

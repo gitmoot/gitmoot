@@ -129,38 +129,39 @@ auto_merge = false
 	}
 }
 
-// #2977 r3: an approval carry is allowed only on a repository whose native
-// gate never auto-merges (low_risk included), and an unreadable config allows
-// none.
-func TestCarryApprovalAllowedOnlyWithoutAutoMerge(t *testing.T) {
+// #2977: an approval carry is an explicit repository-scoped opt-in. A repo
+// without it, a malformed section header, an unreadable value or the key in
+// the global [review] section never carries.
+func TestCarryApprovalAllowedOnlyOnAnExplicitRepoOptIn(t *testing.T) {
 	home := t.TempDir()
 	paths := config.PathsForHome(home)
 	if err := config.Initialize(paths); err != nil {
 		t.Fatalf("Initialize: %v", err)
 	}
-	if err := os.WriteFile(paths.ConfigFile, []byte(config.DefaultConfig(paths)+`
-[merge_gate]
-auto_merge = false
-
-[repos."gitmoot/test-check".merge_gate]
-auto_merge = "low_risk"
-
-[repos."gitmoot/auto".merge_gate]
-auto_merge = true
-`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	allowed := carryApprovalAllowedResolver(paths.Home)
-	for repo, want := range map[string]bool{"jerryfane/noted": true, "gitmoot/test-check": false, "gitmoot/auto": false} {
-		if got := allowed(repo); got != want {
-			t.Fatalf("carry allowed on %s = %v, want %v", repo, got, want)
+	allowed := func(body string, repo string) bool {
+		t.Helper()
+		if err := os.WriteFile(paths.ConfigFile, []byte(config.DefaultConfig(paths)+body), 0o600); err != nil {
+			t.Fatal(err)
 		}
+		var engine workflow.Engine
+		applyReviewPolicy(&engine, paths.ConfigFile)
+		return engine.CarryApprovalAllowed(repo)
 	}
-	if err := os.WriteFile(paths.ConfigFile, []byte("[merge_gate\n"), 0o600); err != nil {
-		t.Fatal(err)
+	optIn := "\n[repos.\"jerryfane/efm\".review]\ncarry_approval_across_base_merge = true\n"
+	if !allowed(optIn, "jerryfane/efm") {
+		t.Fatal("the opted-in repository does not carry")
 	}
-	if allowed("jerryfane/noted") {
-		t.Fatal("an unreadable config allowed a carry")
+	for name, tc := range map[string]struct{ body, repo string }{
+		"another repository":      {optIn, "jerryfane/noted"},
+		"undeclared":              {"", "jerryfane/efm"},
+		"malformed header":        {"\n[repos.\"jerryfane/efm\".review]]\ncarry_approval_across_base_merge = true\n", "jerryfane/efm"},
+		"unreadable value":        {"\n[repos.\"jerryfane/efm\".review]\ncarry_approval_across_base_merge = yes\n", "jerryfane/efm"},
+		"global section":          {"\n[review]\ncarry_approval_across_base_merge = true\n", "jerryfane/efm"},
+		"opt-in beside a bad key": {optIn + "round_cap = many\n", "jerryfane/efm"},
+	} {
+		if allowed(tc.body, tc.repo) {
+			t.Fatalf("%s: carry allowed on %s", name, tc.repo)
+		}
 	}
 }
 
