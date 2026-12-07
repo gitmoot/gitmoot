@@ -129,6 +129,41 @@ auto_merge = false
 	}
 }
 
+// #2977 r3: an approval carry is allowed only on a repository whose native
+// gate never auto-merges (low_risk included), and an unreadable config allows
+// none.
+func TestCarryApprovalAllowedOnlyWithoutAutoMerge(t *testing.T) {
+	home := t.TempDir()
+	paths := config.PathsForHome(home)
+	if err := config.Initialize(paths); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+	if err := os.WriteFile(paths.ConfigFile, []byte(config.DefaultConfig(paths)+`
+[merge_gate]
+auto_merge = false
+
+[repos."gitmoot/test-check".merge_gate]
+auto_merge = "low_risk"
+
+[repos."gitmoot/auto".merge_gate]
+auto_merge = true
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	allowed := carryApprovalAllowedResolver(paths.Home)
+	for repo, want := range map[string]bool{"jerryfane/noted": true, "gitmoot/test-check": false, "gitmoot/auto": false} {
+		if got := allowed(repo); got != want {
+			t.Fatalf("carry allowed on %s = %v, want %v", repo, got, want)
+		}
+	}
+	if err := os.WriteFile(paths.ConfigFile, []byte("[merge_gate\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if allowed("jerryfane/noted") {
+		t.Fatal("an unreadable config allowed a carry")
+	}
+}
+
 func TestMergeRuleRefusalNamesActingRoleAndRemedy(t *testing.T) {
 	home := t.TempDir()
 	paths := config.PathsForHome(home)

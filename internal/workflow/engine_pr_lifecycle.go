@@ -182,8 +182,12 @@ func (e Engine) HandlePullRequestOpened(ctx context.Context, event PullRequestEv
 				}
 				return e.recordPullRequestBaseline(ctx, event)
 			}
-			if carried, ok := e.checkCarriedApprovalWithCachedDiff(ctx, reviewJobs, event.Repo, event.PullRequest, event.TaskID, event.HeadSHA, baseEmpty.previousHead, baseEmpty.diff); ok {
-				return e.carryApprovalAcrossBaseMerge(ctx, event, ref, carried)
+			// Only where the native gate never merges (#2977): a carried head
+			// then lands only through a path that tests the tree it lands.
+			if e.CarryApprovalAllowed != nil && e.CarryApprovalAllowed(event.Repo) {
+				if carried, ok := e.checkCarriedApprovalWithCachedDiff(ctx, reviewJobs, event.Repo, event.PullRequest, event.TaskID, event.HeadSHA, baseEmpty.previousHead, baseEmpty.diff); ok {
+					return e.carryApprovalAcrossBaseMerge(ctx, event, ref, carried)
+				}
 			}
 		}
 		var unavailable ReviewScopeUnavailableError

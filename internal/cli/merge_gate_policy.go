@@ -36,3 +36,13 @@ func autoMergeEnabledResolver(home string) func(repo string) bool {
 		return ok && policy.AutoMerge
 	}
 }
+
+// carryApprovalAllowedResolver allows a #2977 approval carry only on a
+// repository whose native gate never auto-merges, re-read per call. Invalid or
+// unreadable configuration fails closed: no carry, so the head is reviewed.
+func carryApprovalAllowedResolver(home string) func(repo string) bool {
+	return func(repo string) bool {
+		policy, ok := resolvedMergeGatePolicy(home, repo)
+		return ok && !policy.AutoMerge
+	}
+}

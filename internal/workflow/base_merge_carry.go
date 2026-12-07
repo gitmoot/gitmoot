@@ -111,12 +111,24 @@ func ResolveCarriedApproval(
 
 // recordCarriedApproval writes the durable record of a proven carry: one
 // ApprovalCarriedEventKind event per head on the approving review, which is
-// what ReviewApprovalAtHeadOrCarried reads.
+// what ReviewApprovalAtHeadOrCarried reads. It dedups on the head the event
+// names, not on the kind: one approval can carry to several successive
+// base-merge heads, and each needs its own record; a replay for a head
+// already recorded writes nothing.
 func recordCarriedApproval(ctx context.Context, store *db.Store, carried CarriedApproval) error {
 	if store == nil {
 		return fmt.Errorf("record carried approval: no store")
 	}
-	return store.AddJobEventIfAbsent(ctx, db.JobEvent{
+	events, err := store.ListJobEvents(ctx, carried.Approval.JobID)
+	if err != nil {
+		return err
+	}
+	for _, event := range events {
+		if event.Kind == ApprovalCarriedEventKind && carriedApprovalEventHead(event.Message) == carried.Head {
+			return nil
+		}
+	}
+	return store.AddJobEvent(ctx, db.JobEvent{
 		JobID:   carried.Approval.JobID,
 		Kind:    ApprovalCarriedEventKind,
 		Message: carried.eventMessage(),
@@ -163,7 +175,9 @@ func (e Engine) ledgerHoldsHead(ctx context.Context, jobs []db.Job, repo string,
 // carryApprovalAcrossBaseMerge handles a base-merge-only head whose prior
 // approval carries (#2977): no review is dispatched, the carry is recorded on
 // the approving review and on the task, and the merge gate runs as it would
-// after an approval, so it still requires green CI at this head.
+// after an approval. The gate never accepts a carried approval, and carries
+// happen only where it does not auto-merge, so the head stays open for a
+// human, merge queue or merge train that tests the tree it lands.
 func (e Engine) carryApprovalAcrossBaseMerge(ctx context.Context, event PullRequestEvent, ref taskRef, carried CarriedApproval) error {
 	if err := recordCarriedApproval(ctx, e.Store, carried); err != nil {
 		return err

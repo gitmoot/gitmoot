@@ -193,6 +193,7 @@ func TestNativeFollowUpRunsNormalReviewWhenStandingObjectionDoesNotApply(t *test
 				}
 				return ReviewScopeDiff{}, ReviewScopeUnavailableError{Reason: "not ancestor"}
 			}
+			engine.CarryApprovalAllowed = func(string) bool { return true }
 			if err := engine.HandlePullRequestOpened(ctx, reviewRefanoutEvent("head-two")); err != nil {
 				t.Fatalf("HandlePullRequestOpened: %v", err)
 			}

@@ -205,6 +205,12 @@ type Engine struct {
 	// settles at that head, so this is what re-posts its gitmoot/review-level
 	// status. Best effort; nil does nothing.
 	ApprovalCarried func(ctx context.Context, repo string, pullRequest int, carried CarriedApproval)
+	// CarryApprovalAllowed decides per repository whether native follow-up may
+	// carry an approval across a base-branch merge (#2977). The native merge
+	// gate never accepts a carried approval, so a carry is only safe where it
+	// never merges: a human, a merge queue or a merge train then lands the
+	// head and tests the tree that lands. Nil allows no carry.
+	CarryApprovalAllowed func(repo string) bool
 }
 
 func (e Engine) block(ctx context.Context, ref taskRef, reason string) error {

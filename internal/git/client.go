@@ -1081,7 +1081,7 @@ func (c Client) DiffPaths(ctx context.Context, from string, to string) ([]string
 	if err := validateRef(to); err != nil {
 		return nil, err
 	}
-	result, err := c.run(ctx, "diff", "-z", "--name-only", "--no-renames", "--submodule=short", from, to, "--")
+	result, err := c.run(ctx, "diff", "-z", "--name-only", "--no-renames", "--submodule=short", "--ignore-submodules=none", from, to, "--")
 	if err != nil {
 		return nil, err
 	}
@@ -1112,7 +1112,7 @@ func (c Client) DiffPatches(ctx context.Context, from string, to string) (map[st
 	}
 	from, to = strings.TrimSpace(from), strings.TrimSpace(to)
 	result, err := c.run(ctx, "diff", "-U3", "--no-renames", "--no-color", "--no-ext-diff", "--no-textconv", "--full-index",
-		"--submodule=short", "--src-prefix=a/", "--dst-prefix=b/", from, to, "--")
+		"--submodule=short", "--ignore-submodules=none", "--src-prefix=a/", "--dst-prefix=b/", from, to, "--")
 	if err != nil {
 		return nil, err
 	}

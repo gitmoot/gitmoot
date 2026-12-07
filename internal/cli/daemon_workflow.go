@@ -91,6 +91,7 @@ func daemonWorkflowEngineForRunner(store *db.Store, gh github.Client, checkout s
 	engine.LedgerResolvers = daemonLedgerResolvers(gh, checkout, runner)
 	if strings.TrimSpace(home) != "" {
 		engine.ApprovalCarried = carriedReviewLevelRefresher(store, home)
+		engine.CarryApprovalAllowed = carryApprovalAllowedResolver(home)
 		engine.CleanupRetention = func() (time.Duration, error) {
 			return config.LoadDelegationWorktreeTTL(config.Paths{ConfigFile: filepath.Join(home, "config.toml")})
 		}
@@ -223,9 +224,6 @@ func (g daemonMergeGate) Evaluate(ctx context.Context, request workflow.MergeReq
 	gh := g.githubClient(checkout)
 	gate := newDaemonPolicyMergeGateForRunner(g.Store, gh, checkout, g.Runner)
 	applyResolvedMergeGatePolicy(&gate, policy)
-	if strings.TrimSpace(g.Home) != "" {
-		gate.ApprovalCarried = carriedReviewLevelRefresher(g.Store, g.Home)
-	}
 	if gate.LowRiskOnly {
 		gate.ReviewLevel = daemonLowRiskReviewLevel(g.Home, gh)
 	}
@@ -627,19 +625,14 @@ func newDaemonPolicyMergeGateForRunner(store *db.Store, gh github.Client, checko
 		// defect as a comment naming a call site that does not exist, and this
 		// pairing is the one that wedged twice (#1850 R2-F1 and R3-F1).
 		LedgerResolvers: daemonLedgerResolvers(gh, checkout, runner),
-		// The engine's review-scope resolver, so the gate proves an approval
-		// carried across a base-branch merge (#2977) with the same instrument
-		// the engine used to skip that head's review.
-		ReviewChangedFiles: newReviewChangedFiles(gh, checkout, runner),
 	}
 }
 
 // carriedReviewLevelRefresher re-posts gitmoot/review-level at the head an
 // approval was carried to across a base-branch merge (#2977), as a settled
 // review would: no review settles at that head. The engine calls it when the
-// native follow-up records the carry, the merge gate whenever that status is
-// still not success. home may be the resolved root or the raw --home;
-// jobWorker takes the raw form (#459).
+// native follow-up records the carry. home may be the resolved root or the raw
+// --home; jobWorker takes the raw form (#459).
 func carriedReviewLevelRefresher(store *db.Store, home string) func(ctx context.Context, repo string, pullRequest int, carried workflow.CarriedApproval) {
 	worker := jobWorker{Store: store, ConfigHome: rawHomeFromResolved(home)}
 	return func(ctx context.Context, repo string, pullRequest int, carried workflow.CarriedApproval) {

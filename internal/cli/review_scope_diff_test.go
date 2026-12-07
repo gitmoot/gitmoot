@@ -220,6 +220,34 @@ func TestReviewScopeSeesAnOwnFileModeChangeAfterABaseMerge(t *testing.T) {
 	}
 }
 
+// #2977 r3: a carried approval rests on the own diff being empty, so the
+// checkout's diff.ignoreSubmodules must not hide an own submodule pin change
+// made after a base merge.
+func TestReviewScopeSeesAnOwnSubmodulePinChangeDespiteIgnoreSubmodules(t *testing.T) {
+	r := newOwnScopeRepos(t)
+	runGit(t, r.checkout, "config", "diff.ignoreSubmodules", "all")
+	runGit(t, r.origin, "config", "diff.ignoreSubmodules", "all")
+	pin := func(sha string) {
+		runGit(t, r.origin, "update-index", "--add", "--cacheinfo", "160000,"+sha+",sub")
+	}
+	pin("1111111111111111111111111111111111111111")
+	runGit(t, r.origin, "commit", "-q", "-m", "pin sub")
+	r.prev = strings.TrimSpace(runGitOutput(t, r.origin, "rev-parse", "HEAD"))
+	r.advanceBase(t)
+	r.mergeBase(t)
+	pin("2222222222222222222222222222222222222222")
+	runGit(t, r.origin, "commit", "-q", "-m", "repin sub")
+	head := strings.TrimSpace(runGitOutput(t, r.origin, "rev-parse", "HEAD"))
+
+	diff := r.scope(t, r.prev, head)
+	if diff.EmptyAfterBaseMerge() {
+		t.Fatal("an own submodule pin change after the base merge must not read as an empty own diff")
+	}
+	if !slices.Equal(diff.ChangedFiles, []string{"sub"}) {
+		t.Fatalf("scope = %v, want [sub]: its pin changed after the approved head", diff.ChangedFiles)
+	}
+}
+
 // An own edit whose neighbouring base lines moved stays in scope: the context
 // the reviewer reads it in changed.
 func TestReviewScopeKeepsAnOwnEditWhoseContextTheBaseMoved(t *testing.T) {

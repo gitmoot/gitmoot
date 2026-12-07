@@ -28,7 +28,7 @@ import (
 
 const (
 	reviewLevelAPIKeyName    = "OPENROUTER_API_KEY"
-	reviewLevelStatusContext = workflow.ReviewLevelStatusContext
+	reviewLevelStatusContext = "gitmoot/review-level"
 )
 
 type reviewLevelGitHubClient interface {
