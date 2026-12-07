@@ -253,11 +253,19 @@ func (w jobWorker) refreshReviewLevelStatus(ctx context.Context, job db.Job, pay
 	default:
 		return
 	}
-	head := strings.TrimSpace(payload.HeadSHA)
+	w.refreshReviewLevelStatusAt(ctx, job.ID, repo, payload.PullRequest, payload.HeadSHA)
+}
+
+// refreshReviewLevelStatusAt is refreshReviewLevelStatus for head of
+// repo#pullRequest, with failures recorded on jobID. An approval carried to a
+// head across a base-branch merge (#2977) re-posts through it, since no review
+// settles at that head.
+func (w jobWorker) refreshReviewLevelStatusAt(ctx context.Context, jobID string, repo github.Repository, pullRequest int, head string) {
+	head = strings.TrimSpace(head)
 	if head == "" {
 		return
 	}
-	history, err := reviewLevelHistory(w.ConfigHome, repo.FullName(), payload.PullRequest)
+	history, err := reviewLevelHistory(w.ConfigHome, repo.FullName(), pullRequest)
 	if err != nil {
 		return
 	}
@@ -270,16 +278,16 @@ func (w jobWorker) refreshReviewLevelStatus(ctx context.Context, job db.Job, pay
 		// again. A review of a superseded head (cancelled, failed, or raced by
 		// a push) costs this one lookup and decides nothing: otherwise every
 		// such settle would re-judge and re-post the current head.
-		pull, err := newReviewLevelGitHubClient().GetPullRequest(ctx, repo, int64(payload.PullRequest))
+		pull, err := newReviewLevelGitHubClient().GetPullRequest(ctx, repo, int64(pullRequest))
 		if err != nil {
-			_ = w.Store.AddJobEvent(ctx, db.JobEvent{JobID: job.ID, Kind: "review_level_status_failed", Message: err.Error()})
+			_ = w.Store.AddJobEvent(ctx, db.JobEvent{JobID: jobID, Kind: "review_level_status_failed", Message: err.Error()})
 			return
 		}
 		if !strings.EqualFold(strings.TrimSpace(pull.HeadSHA), head) {
 			return
 		}
-		if _, err := decideReviewLevel(ctx, w.ConfigHome, repo, payload.PullRequest, io.Discard); err != nil {
-			_ = w.Store.AddJobEvent(ctx, db.JobEvent{JobID: job.ID, Kind: "review_level_status_failed", Message: err.Error()})
+		if _, err := decideReviewLevel(ctx, w.ConfigHome, repo, pullRequest, io.Discard); err != nil {
+			_ = w.Store.AddJobEvent(ctx, db.JobEvent{JobID: jobID, Kind: "review_level_status_failed", Message: err.Error()})
 		}
 		return
 	}
@@ -287,9 +295,9 @@ func (w jobWorker) refreshReviewLevelStatus(ctx context.Context, job db.Job, pay
 		return
 	}
 	gh := newReviewLevelGitHubClient()
-	shown, shownPR, err := sharedHeadReviewLevel(ctx, gh, w.ConfigHome, repo, payload.PullRequest, entry.Decision)
+	shown, shownPR, err := sharedHeadReviewLevel(ctx, gh, w.ConfigHome, repo, pullRequest, entry.Decision)
 	if err != nil {
-		_ = w.Store.AddJobEvent(ctx, db.JobEvent{JobID: job.ID, Kind: "review_level_status_failed", Message: err.Error()})
+		_ = w.Store.AddJobEvent(ctx, db.JobEvent{JobID: jobID, Kind: "review_level_status_failed", Message: err.Error()})
 		return
 	}
 	state, description := reviewLevelStatusFromStore(ctx, w.Store, w.ConfigHome, repo.FullName(), shownPR, shown)
@@ -300,7 +308,7 @@ func (w jobWorker) refreshReviewLevelStatus(ctx context.Context, job db.Job, pay
 		Context:     reviewLevelStatusContext,
 		Description: description,
 	}); err != nil {
-		_ = w.Store.AddJobEvent(ctx, db.JobEvent{JobID: job.ID, Kind: "review_level_status_failed", Message: err.Error()})
+		_ = w.Store.AddJobEvent(ctx, db.JobEvent{JobID: jobID, Kind: "review_level_status_failed", Message: err.Error()})
 	}
 }
 

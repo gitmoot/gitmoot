@@ -116,12 +116,41 @@ func recordCarriedApproval(ctx context.Context, store *db.Store, carried Carried
 	})
 }
 
-func (e Engine) checkCarriedApprovalWithCachedDiff(ctx context.Context, jobs []db.Job, repo string, pullRequest int, headSHA string, cachedPrev string, cachedDiff ReviewScopeDiff) (CarriedApproval, bool) {
+func (e Engine) checkCarriedApprovalWithCachedDiff(ctx context.Context, jobs []db.Job, repo string, pullRequest int, taskID string, headSHA string, cachedPrev string, cachedDiff ReviewScopeDiff) (CarriedApproval, bool) {
 	isAncestor, scopeDiff, ok := e.baseMergeProofResolvers(ctx, repo, pullRequest, "", headSHA, cachedPrev, cachedDiff)
 	if !ok {
 		return CarriedApproval{}, false
 	}
-	return ResolveCarriedApproval(ctx, jobs, repo, pullRequest, headSHA, e.reviewBlockingSeverity(repo), isAncestor, scopeDiff)
+	carried, ok := ResolveCarriedApproval(ctx, jobs, repo, pullRequest, headSHA, e.reviewBlockingSeverity(repo), isAncestor, scopeDiff)
+	if !ok || e.ledgerHoldsHead(ctx, jobs, repo, pullRequest, taskID, headSHA) {
+		return CarriedApproval{}, false
+	}
+	return carried, true
+}
+
+// ledgerHoldsHead reports whether the #1822 findings ledger holds headSHA on
+// a blocking obligation, which only a review at that head can discharge: the
+// base merge can touch an answered finding's relevance key without changing
+// the pull request's own patch. Unreadable means held.
+func (e Engine) ledgerHoldsHead(ctx context.Context, jobs []db.Job, repo string, pullRequest int, taskID string, headSHA string) bool {
+	observations, err := e.Store.ListReviewFindingObservations(ctx, repo, int64(pullRequest))
+	if err != nil {
+		return true
+	}
+	if len(observations) == 0 {
+		return false
+	}
+	selection, err := selectReviewsAtHead(jobs, JobPayload{Repo: repo, PullRequest: pullRequest, TaskID: taskID}, headSHA)
+	if err != nil {
+		return true
+	}
+	discharged := selection.stopRoundDischarged(repo)
+	for _, obligation := range LedgerObligationsAtHead(ctx, observations, headSHA, e.ledgerScopeFor(repo, pullRequest, taskID)) {
+		if !discharged[obligation.FindingUID] && obligationSeverityBlocks(obligation.Severity) {
+			return true
+		}
+	}
+	return false
 }
 
 // carryApprovalAcrossBaseMerge handles a base-merge-only head whose prior
@@ -142,6 +171,9 @@ func (e Engine) carryApprovalAcrossBaseMerge(ctx context.Context, event PullRequ
 		if err := e.Store.AddTaskEvent(ctx, db.TaskEvent{TaskID: event.TaskID, Kind: ReviewSkippedCarriedApprovalEventKind, Reason: reason}); err != nil {
 			return err
 		}
+	}
+	if e.ApprovalCarried != nil {
+		e.ApprovalCarried(ctx, event.Repo, event.PullRequest, carried)
 	}
 	decision, err := e.runMergeGate(ctx, "", JobPayload{
 		Repo:                    event.Repo,
@@ -172,7 +204,11 @@ func (e Engine) carryApprovalAcrossBaseMerge(ctx context.Context, event PullRequ
 func ReviewApprovalAtHeadOrCarried(ctx context.Context, jobs []db.Job, repo string, pullRequest int, headSHA, blockingSeverity string, listEvents func(ctx context.Context, jobID string) ([]db.JobEvent, error)) (HeadApproval, error) {
 	direct, err := ReviewApprovalAtHead(jobs, repo, pullRequest, headSHA, blockingSeverity)
 	if err != nil || direct.Approved || direct.JobID != "" || listEvents == nil {
-		// A review at the head decides it, whatever its state.
+		return direct, err
+	}
+	// A review at the head decides it, whatever its state: ReviewApprovalAtHead
+	// names none for a cancelled one, which the gate still refuses.
+	if exists, err := reviewExistsAtHead(jobs, repo, pullRequest, headSHA); err != nil || exists {
 		return direct, err
 	}
 	head := strings.ToLower(strings.TrimSpace(headSHA))
@@ -195,6 +231,26 @@ func ReviewApprovalAtHeadOrCarried(ctx context.Context, jobs []db.Job, repo stri
 		}
 	}
 	return direct, nil
+}
+
+// reviewExistsAtHead reports whether any review row of repo#pullRequest, in
+// any state and of any purpose, is bound to headSHA.
+func reviewExistsAtHead(jobs []db.Job, repo string, pullRequest int, headSHA string) (bool, error) {
+	head := strings.ToLower(strings.TrimSpace(headSHA))
+	for _, job := range jobs {
+		if !strings.EqualFold(strings.TrimSpace(job.Type), "review") {
+			continue
+		}
+		payload, err := DecodeJobPayload(job)
+		if err != nil {
+			return false, err
+		}
+		if strings.EqualFold(strings.TrimSpace(payload.Repo), strings.TrimSpace(repo)) && payload.PullRequest == pullRequest &&
+			strings.ToLower(strings.TrimSpace(payload.HeadSHA)) == head {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // newestVerdictHead is the head of the pull request's newest settled pre-merge

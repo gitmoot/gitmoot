@@ -200,6 +200,11 @@ type Engine struct {
 	// and re-reviews the full PR at that head, which re-anchors the prior head so
 	// the next round is scoped again.
 	ReviewChangedFiles func(ctx context.Context, repo string, pullRequest int, baseBranch string, previousHead string, currentHead string) (ReviewScopeDiff, error)
+	// ApprovalCarried is told when native follow-up carries an approval to a
+	// base-merge-only head (#2977), after the carry is recorded. No review
+	// settles at that head, so this is what re-posts its gitmoot/review-level
+	// status. Best effort; nil does nothing.
+	ApprovalCarried func(ctx context.Context, repo string, pullRequest int, carried CarriedApproval)
 }
 
 func (e Engine) block(ctx context.Context, ref taskRef, reason string) error {

@@ -370,8 +370,11 @@ func (g PolicyMergeGate) Evaluate(ctx context.Context, request MergeRequest) (Me
 		}
 		return g.gateMiss(reason), nil
 	}
+	// carried is the approval the review gate carried to this head across a
+	// base-branch merge (#2977), if any.
+	var carried CarriedApproval
 	if !pullRequestMerged(pr) && strings.TrimSpace(pr.State) != "closed" {
-		pendingDecision, isPending, reason, err := g.reviewAndCIGateMiss(ctx, repo, request, pr.BaseRef, headSHA)
+		pendingDecision, isPending, reason, err := g.reviewAndCIGateMiss(ctx, repo, request, pr.BaseRef, headSHA, &carried)
 		if err != nil {
 			return MergeDecision{}, err
 		}
@@ -386,6 +389,10 @@ func (g PolicyMergeGate) Evaluate(ctx context.Context, request MergeRequest) (Me
 			return g.gateMiss(reason), nil
 		}
 	}
+	// A carried approval reviewed the pull request's own change, not the tree
+	// the base merge produced: that tree must pass real CI, and it must be the
+	// tree that lands, so the behind-base exemption is off (#2977).
+	g.carriedApprovalRequiresCI = carried.Head != ""
 	lowRiskLevel := ""
 	if g.LowRiskOnly && !request.HumanMergeRequested && !pullRequestMerged(pr) && strings.TrimSpace(pr.State) != "closed" {
 		level, reason := g.lowRiskAutoMergeLevel(ctx, request, pr, headSHA)
@@ -603,10 +610,9 @@ func (g PolicyMergeGate) gateMiss(reason MergeReason) MergeDecision {
 // to completion and at least one is missing, stale, or failed - the caller
 // escalates. Both zero-value means the gate is clean. baseRef is the pull
 // request's base branch; evaluateStatuses consults its protection (#2605).
-func (g PolicyMergeGate) reviewAndCIGateMiss(ctx context.Context, repo github.Repository, request MergeRequest, baseRef string, headSHA string) (pendingDecision MergeDecision, isPending bool, reason MergeReason, err error) {
+func (g PolicyMergeGate) reviewAndCIGateMiss(ctx context.Context, repo github.Repository, request MergeRequest, baseRef string, headSHA string, carried *CarriedApproval) (pendingDecision MergeDecision, isPending bool, reason MergeReason, err error) {
 	var miss MergeReason
-	var carried CarriedApproval
-	if reviewErr := g.ensureFinalReview(ctx, request, headSHA, &carried); reviewErr != nil {
+	if reviewErr := g.ensureFinalReview(ctx, request, headSHA, carried); reviewErr != nil {
 		var pending mergePending
 		if errors.As(reviewErr, &pending) {
 			decision, dErr := g.pending(ctx, request, headSHA, pending.reason)
@@ -1743,16 +1749,31 @@ func (g PolicyMergeGate) ensureFinalReview(ctx context.Context, request MergeReq
 		}
 		eligible = append(eligible, eligibleReview{job: job, payload: payload})
 	}
+	// #2977: an approval at an older head is waived from the head binding only
+	// when the gate re-proves the carry AND the approval that proof rests on is
+	// itself an eligible row of this round, so the tests and the independence
+	// come from the same review.
 	var carried CarriedApproval
-	carriedOK, carryResolved := false, false
+	carriedOK := false
+	for _, review := range eligible {
+		reviewHead := strings.ToLower(strings.TrimSpace(review.payload.HeadSHA))
+		if reviewHead == "" || reviewHead == strings.ToLower(strings.TrimSpace(headSHA)) {
+			continue
+		}
+		if proof, ok := g.resolveCarriedApproval(ctx, request, jobs, headSHA); ok {
+			for _, candidate := range eligible {
+				if candidate.job.ID == proof.Approval.JobID {
+					carried, carriedOK = proof, true
+					break
+				}
+			}
+		}
+		break
+	}
 	for _, review := range eligible {
 		job := review.job
 		payload := review.payload
 		reviewHead := strings.ToLower(strings.TrimSpace(payload.HeadSHA))
-		if reviewHead != "" && reviewHead != strings.ToLower(strings.TrimSpace(headSHA)) && !carryResolved {
-			carried, carriedOK = g.resolveCarriedApproval(ctx, request, jobs, headSHA)
-			carryResolved = true
-		}
 		if !carriedOK || reviewHead != carried.PriorHead {
 			if err := g.ensureReviewMatchesHead(ctx, request, payload, headSHA, effectiveReviewerIdentityName(job, payload)); err != nil {
 				if reason := authorship.failureReason(); reason != "" {
@@ -2245,7 +2266,10 @@ func (g PolicyMergeGate) ensureBranchFresh(ctx context.Context, repo github.Repo
 	}
 	status := strings.ToLower(strings.TrimSpace(compare.Status))
 	if compare.BehindBy > 0 || status == "behind" || status == "diverged" {
-		if mergeableWithoutConflict(pr) && g.baseAllowsBehindMerge(ctx, repo, base) {
+		// #2977: never for a carried approval. Its CI ran on this head, so the
+		// tree that lands must be this head; a branch update makes a new head
+		// that carries again once its own CI is green.
+		if mergeableWithoutConflict(pr) && !g.carriedApprovalRequiresCI && g.baseAllowsBehindMerge(ctx, repo, base) {
 			// #1865: the base has moved, and GitHub does not require an
 			// up-to-date head here. Requesting the update at this point would
 			// create a merge commit and supersede the head the verdict is bound
@@ -2524,19 +2548,30 @@ func isIntegrationWorktreeReview(payload JobPayload) bool {
 }
 
 func (g PolicyMergeGate) ensureStatuses(ctx context.Context, repo github.Repository, pullRequest int64, baseRef string, headSHA string) error {
-	externalCount, err := g.evaluateStatuses(ctx, repo, pullRequest, baseRef, headSHA)
+	green := 0
+	externalCount, err := g.evaluateStatuses(ctx, repo, pullRequest, baseRef, headSHA, &green)
 	if err != nil {
 		return err
 	}
 	if externalCount == 0 {
 		return g.concludeNoExternalCI(ctx, repo, pullRequest, headSHA)
 	}
+	if g.carriedApprovalRequiresCI && green == 0 {
+		// Skipped and ignored checks count as reported CI, but none of them ran
+		// on the merged tree a carried approval never reviewed (#2977).
+		return mergeBlocked{
+			reason: fmt.Sprintf("head %s has no successful external CI result; its approval was carried across a base-branch merge and needs real green CI on the merged tree, or one independent review at this head", shortSHA(headSHA)),
+			class:  MergeBlockTransient,
+		}
+	}
 	return nil
 }
 
 // evaluateStatuses applies the native merge gate's explicit state semantics and
 // returns the total external status/check count. The caller chooses its
-// zero-signal policy: the native gate uses its bounded no-CI machinery.
+// zero-signal policy: the native gate uses its bounded no-CI machinery. green,
+// when not nil, receives the number of external results that actually
+// succeeded (a skipped, neutral or ignored check is not one).
 //
 // #2605: a check run whose state is action_required and whose name is NOT a
 // required status-check context of the protection on baseRef is ignored
@@ -2552,7 +2587,7 @@ func (g PolicyMergeGate) ensureStatuses(ctx context.Context, repo github.Reposit
 // a check was skipped, every required context other than the gate's own must
 // have reported as a check run or a commit status; a required context that
 // has not reported holds the gate pending, never success (#2605 review).
-func (g PolicyMergeGate) evaluateStatuses(ctx context.Context, repo github.Repository, pullRequest int64, baseRef string, headSHA string) (int, error) {
+func (g PolicyMergeGate) evaluateStatuses(ctx context.Context, repo github.Repository, pullRequest int64, baseRef string, headSHA string, green *int) (int, error) {
 	status, err := g.GitHub.GetCombinedStatus(ctx, repo, headSHA)
 	if err != nil {
 		return 0, err
@@ -2588,6 +2623,7 @@ func (g PolicyMergeGate) evaluateStatuses(ctx context.Context, repo github.Repos
 	}
 	externalCheckCount := 0
 	skippedCount := 0
+	succeededChecks := 0
 	var (
 		requiredLoaded bool
 		requiredKnown  bool
@@ -2622,6 +2658,9 @@ func (g PolicyMergeGate) evaluateStatuses(ctx context.Context, repo github.Repos
 			}
 			return 0, mergeBlocked{reason: fmt.Sprintf("external CI check %q is not successful", name)}
 		}
+		if checkSucceeded(check) {
+			succeededChecks++
+		}
 	}
 	if skippedCount > 0 {
 		var missing []string
@@ -2634,6 +2673,9 @@ func (g PolicyMergeGate) evaluateStatuses(ctx context.Context, repo github.Repos
 			sort.Strings(missing)
 			return 0, mergePending{reason: fmt.Sprintf("required status check %q has not reported", missing[0])}
 		}
+	}
+	if green != nil {
+		*green = externalStatusCount + succeededChecks
 	}
 	return externalCheckCount + externalStatusCount + skippedCount, nil
 }
@@ -2952,6 +2994,15 @@ func checkPassed(check github.PullRequestCheck) bool {
 	}
 	state := strings.ToLower(strings.TrimSpace(check.State))
 	return state == "success" || state == "skipped" || state == "neutral"
+}
+
+// checkSucceeded reports whether a check actually ran and passed, unlike
+// checkPassed, which also accepts a skipped or neutral check.
+func checkSucceeded(check github.PullRequestCheck) bool {
+	if bucket := strings.ToLower(strings.TrimSpace(check.Bucket)); bucket != "" {
+		return bucket == "pass"
+	}
+	return strings.EqualFold(strings.TrimSpace(check.State), "success")
 }
 
 func pullRequestMerged(pr github.PullRequest) bool {

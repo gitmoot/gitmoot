@@ -90,6 +90,17 @@ func daemonWorkflowEngineForRunner(store *db.Store, gh github.Client, checkout s
 	// consumers, so no future wiring can supply one side and not the other.
 	engine.LedgerResolvers = daemonLedgerResolvers(gh, checkout, runner)
 	if strings.TrimSpace(home) != "" {
+		// #2977: a carried approval settles no review at its head, so re-post
+		// that head's gitmoot/review-level here, as a settled review would.
+		// home is the resolved root; jobWorker takes the --home form (#459).
+		rawHome := rawHomeFromResolved(home)
+		engine.ApprovalCarried = func(ctx context.Context, repo string, pullRequest int, carried workflow.CarriedApproval) {
+			repository, err := github.ParseRepository(repo)
+			if err != nil {
+				return
+			}
+			(jobWorker{Store: store, ConfigHome: rawHome}).refreshReviewLevelStatusAt(ctx, carried.Approval.JobID, repository, pullRequest, carried.Head)
+		}
 		engine.CleanupRetention = func() (time.Duration, error) {
 			return config.LoadDelegationWorktreeTTL(config.Paths{ConfigFile: filepath.Join(home, "config.toml")})
 		}
