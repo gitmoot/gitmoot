@@ -96,8 +96,9 @@ func TestNativeFollowUpSkipsReviewWhenBlockingChangesRequestedStandsAtBaseMergeH
 
 // #2904 fail-closed controls: whenever the earlier verdict is not a standing
 // blocking changes_requested with open blocking findings in the PR's untouched
-// diff, native follow-up dispatches a normal review. (Guard test: passes on old
-// code by design; verifies the new guard does not over-skip.)
+// diff, native follow-up does not report a standing objection. An effective
+// approval (a folded one included) carries to the base-merge-only head
+// instead (#2977); every other case dispatches a normal review.
 func TestNativeFollowUpRunsNormalReviewWhenStandingObjectionDoesNotApply(t *testing.T) {
 	openP1InOwn := json.RawMessage(`{"severity":"P1","state":"open","file":"own/y.go","line":2,"title":"nil deref"}`)
 	openP2InOwn := json.RawMessage(`{"severity":"P2","state":"open","file":"own/y.go","line":2,"title":"minor nit"}`)
@@ -117,6 +118,9 @@ func TestNativeFollowUpRunsNormalReviewWhenStandingObjectionDoesNotApply(t *test
 		result           AgentResult
 		extraSetup       func(t *testing.T, eng *Engine)
 		diff             ReviewScopeDiff
+		// carries: the verdict is an effective, tested approval, so it carries
+		// to head-two (#2977) and no review is dispatched.
+		carries bool
 	}{
 		{
 			name:             "folded approved with notes (P2 below blocking P1)",
@@ -125,7 +129,8 @@ func TestNativeFollowUpRunsNormalReviewWhenStandingObjectionDoesNotApply(t *test
 				Decision: "changes_requested", Severity: "P2", Summary: "only P2",
 				Findings: []json.RawMessage{openP2InOwn}, Evidence: EvidenceExecuted, TestsRun: []string{"go test ./..."},
 			},
-			diff: baseDiff,
+			diff:    baseDiff,
+			carries: true,
 		},
 		{
 			name: "round cap deferred all blocking findings",
@@ -135,7 +140,8 @@ func TestNativeFollowUpRunsNormalReviewWhenStandingObjectionDoesNotApply(t *test
 				RoundCap: &ReviewRoundCap{Round: 4, Cap: 4, Severity: "", Deferred: []int{0}, Issues: []string{"https://github.com/owner/repo/issues/99"}},
 				Evidence: EvidenceExecuted, TestsRun: []string{"go test ./..."},
 			},
-			diff: baseDiff,
+			diff:    baseDiff,
+			carries: true,
 		},
 		{
 			name: "no open findings (all answered)",
@@ -189,7 +195,17 @@ func TestNativeFollowUpRunsNormalReviewWhenStandingObjectionDoesNotApply(t *test
 			if err := engine.HandlePullRequestOpened(ctx, reviewRefanoutEvent("head-two")); err != nil {
 				t.Fatalf("HandlePullRequestOpened: %v", err)
 			}
-			if _, err := store.GetJob(ctx, "review-audit-task-1678-review-2"); err != nil {
+			_, err := store.GetJob(ctx, "review-audit-task-1678-review-2")
+			if tc.carries {
+				if err == nil {
+					t.Fatal("a review was enqueued, want the effective approval carried")
+				}
+				if heads := carriedEventHeads(t, store, "prior-review-1"); len(heads) != 1 || heads[0] != "head-two" {
+					t.Fatalf("carried events = %v, want one for head-two", heads)
+				}
+				return
+			}
+			if err != nil {
 				t.Fatalf("expected normal review job to be enqueued, got error: %v", err)
 			}
 		})

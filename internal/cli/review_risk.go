@@ -369,11 +369,20 @@ func wireReviewChangedFiles(engine *workflow.Engine, gh github.Client, checkout 
 	if engine == nil {
 		return
 	}
+	if resolver := newReviewChangedFiles(gh, checkout, runner); resolver != nil {
+		engine.ReviewChangedFiles = resolver
+	}
+}
+
+// newReviewChangedFiles is the review-scope resolver wireReviewChangedFiles
+// describes, or nil when there is neither a checkout nor a GitHub client. The
+// merge gate holds the same resolver to prove a carried approval (#2977).
+func newReviewChangedFiles(gh github.Client, checkout string, runner subprocess.Runner) func(ctx context.Context, repo string, number int, baseBranch string, previousHead string, currentHead string) (workflow.ReviewScopeDiff, error) {
 	checkout = strings.TrimSpace(checkout)
 	if gh == nil && checkout == "" {
-		return
+		return nil
 	}
-	engine.ReviewChangedFiles = func(ctx context.Context, repo string, number int, baseBranch string, previousHead string, currentHead string) (workflow.ReviewScopeDiff, error) {
+	return func(ctx context.Context, repo string, number int, baseBranch string, previousHead string, currentHead string) (workflow.ReviewScopeDiff, error) {
 		owner, name, ok := strings.Cut(strings.TrimSpace(repo), "/")
 		if !ok || owner == "" || name == "" || strings.Contains(name, "/") {
 			return workflow.ReviewScopeDiff{}, fmt.Errorf("review scope: invalid repo %q", repo)

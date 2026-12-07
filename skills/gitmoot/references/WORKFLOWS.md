@@ -161,10 +161,25 @@ doctor` preflights a declared section, key file included.
    follow-up keeps the task in `changes_requested` and records
    `review_skipped_standing_objection`, and PR-comment review replies on the
    pull request with the standing findings (pass `--full` to force a fresh
-   review on the CLI or in a PR comment). Otherwise — for example after an
-   approval, when the base merge touched every open finding's file, or when
-   anything is uncertain — a base-only round is a full review against the merge
-   base. It reports only defects in
+   review on the CLI or in a PR comment). When instead the last verdict
+   approved that head (a whole-head approval whose `tests_run` is not empty,
+   with nothing unsettled or blocking at it), the approval carries to the new
+   head: native follow-up dispatches no review and records
+   `review_skipped_carried_approval` on the task and
+   `approval_carried_base_merge` on the approving review, naming the new head,
+   the approved head and the new merge base. The carry needs all three: the
+   approved head is an ancestor of the new head and the newest verdict of the
+   pull request, the base branch moved, and every one of the pull request's
+   own file patches against the new merge base is identical to the approved
+   one (the same hunks in the same order, base hunks overlapping none). The merge
+   gate accepts the carried approval only at the head it names and only with
+   real green CI there, since nobody reviewed the merged tree; a head with no
+   external CI stays open. `gitmoot review level` at the new head posts
+   `gitmoot/review-level` as `approved (carried from <head>)`. A review
+   request on the CLI or in a PR
+   comment still runs. Otherwise — when the base merge touched every open
+   finding's file, or when anything is uncertain — a base-only round is a
+   full review against the merge base. It reports only defects in
    lines the pull request adds or changes; anything else goes under "Outside
    this PR" as P3 at most, never blocks, and is not carried into the next
    round. `--full` re-reads the whole diff.

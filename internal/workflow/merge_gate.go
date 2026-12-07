@@ -131,6 +131,10 @@ type PolicyMergeGate struct {
 	// either pretending or blocking, because the ledger's failure mode is "it did
 	// not remind you".
 	LedgerResolvers LedgerResolvers
+	// ReviewChangedFiles is the engine's review-scope resolver (Engine.
+	// ReviewChangedFiles). With it the gate accepts an approval carried across
+	// a base-branch merge (#2977); nil keeps every approval exact-head.
+	ReviewChangedFiles func(ctx context.Context, repo string, pullRequest int, baseBranch string, previousHead string, currentHead string) (ReviewScopeDiff, error)
 	// Clock is injectable for deterministic tests. Nil means time.Now.
 	Clock                      func() time.Time
 	taskClaimTTL               time.Duration
@@ -141,6 +145,10 @@ type PolicyMergeGate struct {
 	// lowRiskRequiresCI is set by Evaluate for a LowRiskOnly automatic merge:
 	// a head with no external CI stays manual (no synthetic gitmoot/ci).
 	lowRiskRequiresCI bool
+	// carriedApprovalRequiresCI is set when the head's approval was carried
+	// across a base-branch merge (#2977): nobody reviewed the merged tree, so
+	// real CI must pass on it; a head with no external CI stays unmerged.
+	carriedApprovalRequiresCI bool
 }
 
 // defaultMinCIWait is the built-in grace window used when MinCIWait is unset. It
@@ -597,7 +605,8 @@ func (g PolicyMergeGate) gateMiss(reason MergeReason) MergeDecision {
 // request's base branch; evaluateStatuses consults its protection (#2605).
 func (g PolicyMergeGate) reviewAndCIGateMiss(ctx context.Context, repo github.Repository, request MergeRequest, baseRef string, headSHA string) (pendingDecision MergeDecision, isPending bool, reason MergeReason, err error) {
 	var miss MergeReason
-	if reviewErr := g.ensureFinalReviewCaptured(ctx, request, headSHA); reviewErr != nil {
+	var carried CarriedApproval
+	if reviewErr := g.ensureFinalReview(ctx, request, headSHA, &carried); reviewErr != nil {
 		var pending mergePending
 		if errors.As(reviewErr, &pending) {
 			decision, dErr := g.pending(ctx, request, headSHA, pending.reason)
@@ -609,6 +618,9 @@ func (g PolicyMergeGate) reviewAndCIGateMiss(ctx context.Context, repo github.Re
 			return MergeDecision{}, false, MergeReason{}, missErr
 		}
 	}
+	// A carried approval reviewed the pull request's own change, not the tree
+	// the base merge produced, so that tree must pass real CI (#2977).
+	g.carriedApprovalRequiresCI = carried.Head != ""
 	if ciErr := g.ensureStatuses(ctx, repo, int64(request.PullRequest), baseRef, headSHA); ciErr != nil {
 		var pending mergePending
 		if errors.As(ciErr, &pending) {
@@ -1271,6 +1283,13 @@ func StopRoundDischargeForPullRequest(ctx context.Context, store *db.Store, repo
 }
 
 func (g PolicyMergeGate) ensureFinalReviewCaptured(ctx context.Context, request MergeRequest, headSHA string) error {
+	return g.ensureFinalReview(ctx, request, headSHA, nil)
+}
+
+// ensureFinalReview enforces the review half of the gate at headSHA. When the
+// accepted approval was carried to headSHA across a base-branch merge (#2977)
+// and carry is not nil, the carry is stored in it.
+func (g PolicyMergeGate) ensureFinalReview(ctx context.Context, request MergeRequest, headSHA string, carry *CarriedApproval) error {
 	jobs, err := g.Store.ListJobs(ctx)
 	if err != nil {
 		return err
@@ -1724,14 +1743,23 @@ func (g PolicyMergeGate) ensureFinalReviewCaptured(ctx context.Context, request 
 		}
 		eligible = append(eligible, eligibleReview{job: job, payload: payload})
 	}
+	var carried CarriedApproval
+	carriedOK, carryResolved := false, false
 	for _, review := range eligible {
 		job := review.job
 		payload := review.payload
-		if err := g.ensureReviewMatchesHead(ctx, request, payload, headSHA, effectiveReviewerIdentityName(job, payload)); err != nil {
-			if reason := authorship.failureReason(); reason != "" {
-				return errors.New(reason)
+		reviewHead := strings.ToLower(strings.TrimSpace(payload.HeadSHA))
+		if reviewHead != "" && reviewHead != strings.ToLower(strings.TrimSpace(headSHA)) && !carryResolved {
+			carried, carriedOK = g.resolveCarriedApproval(ctx, request, jobs, headSHA)
+			carryResolved = true
+		}
+		if !carriedOK || reviewHead != carried.PriorHead {
+			if err := g.ensureReviewMatchesHead(ctx, request, payload, headSHA, effectiveReviewerIdentityName(job, payload)); err != nil {
+				if reason := authorship.failureReason(); reason != "" {
+					return errors.New(reason)
+				}
+				return err
 			}
-			return err
 		}
 		switch effectiveReviewDecision(payload.Result, request.ReviewBlockingSeverity) {
 		case "approved":
@@ -1766,7 +1794,25 @@ func (g PolicyMergeGate) ensureFinalReviewCaptured(ctx context.Context, request 
 	for _, approval := range acceptedApprovals {
 		g.recordApprovalEvidence(ctx, approval.job, approval.payload)
 	}
+	if carriedOK {
+		if err := recordCarriedApproval(ctx, g.Store, carried); err != nil {
+			return err
+		}
+		if carry != nil {
+			*carry = carried
+		}
+	}
 	return nil
+}
+
+// resolveCarriedApproval runs the #2977 carry proof for headSHA on the gate's
+// resolvers; ok is false without a review-scope resolver.
+func (g PolicyMergeGate) resolveCarriedApproval(ctx context.Context, request MergeRequest, jobs []db.Job, headSHA string) (CarriedApproval, bool) {
+	if g.ReviewChangedFiles == nil {
+		return CarriedApproval{}, false
+	}
+	isAncestor, scopeDiff := baseMergeProofResolversFor(g.LedgerResolvers.IsAncestor, g.ReviewChangedFiles, request.Repo, request.PullRequest, "", headSHA, "", ReviewScopeDiff{})
+	return ResolveCarriedApproval(ctx, jobs, request.Repo, request.PullRequest, headSHA, request.ReviewBlockingSeverity, isAncestor, scopeDiff)
 }
 
 // reviewPartOf is the normalized part of a split review (#2372), "" for a
@@ -2680,6 +2726,12 @@ func (g PolicyMergeGate) concludeNoExternalCI(ctx context.Context, repo github.R
 	if g.lowRiskRequiresCI {
 		return mergeBlocked{
 			reason: fmt.Sprintf("%shead %s reports no external CI; low-risk auto-merge requires real green CI", LowRiskAutoMergeLeaveOpenPrefix, shortHead),
+			class:  MergeBlockTransient,
+		}
+	}
+	if g.carriedApprovalRequiresCI {
+		return mergeBlocked{
+			reason: fmt.Sprintf("head %s reports no external CI; its approval was carried across a base-branch merge and needs real green CI on the merged tree, or one independent review at this head", shortHead),
 			class:  MergeBlockTransient,
 		}
 	}

@@ -206,7 +206,7 @@ func reviewLevelStatusFromStore(ctx context.Context, store *db.Store, home, repo
 	var approval workflow.HeadApproval
 	if err == nil {
 		severity := loadReviewConfigFile(storeConfigFile(home)).For(repo).BlockingSeverity
-		approval, err = workflow.ReviewApprovalAtHead(jobs, repo, pr, decision.HeadSHA, severity)
+		approval, err = workflow.ReviewApprovalAtHeadOrCarried(ctx, jobs, repo, pr, decision.HeadSHA, severity, store.ListJobEvents)
 	}
 	description = reviewLevelStatusDescription(decision)
 	switch {
@@ -218,8 +218,14 @@ func reviewLevelStatusFromStore(ctx context.Context, store *db.Store, home, repo
 		// limit the marker is kept whole: the level description gives way first,
 		// then the variable-length job ID.
 		approved := "; approved by "
-		if approval.Folded {
+		switch {
+		case approval.CarriedFrom != "":
+			// Carried across a base-branch merge (#2977): say so, and from where.
+			approved = "; approved (carried from " + shortSHA(approval.CarriedFrom) + ") by "
+		case approval.Folded:
 			approved = "; approved (folded from changes_requested) by "
+		}
+		if approval.Folded || approval.CarriedFrom != "" {
 			if room := statusDescriptionLimit - len(approved); len(description) > room {
 				description = description[:room]
 			}

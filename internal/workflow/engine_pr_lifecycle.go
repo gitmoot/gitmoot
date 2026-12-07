@@ -182,6 +182,9 @@ func (e Engine) HandlePullRequestOpened(ctx context.Context, event PullRequestEv
 				}
 				return e.recordPullRequestBaseline(ctx, event)
 			}
+			if carried, ok := e.checkCarriedApprovalWithCachedDiff(ctx, reviewJobs, event.Repo, event.PullRequest, event.HeadSHA, baseEmpty.previousHead, baseEmpty.diff); ok {
+				return e.carryApprovalAcrossBaseMerge(ctx, event, ref, carried)
+			}
 		}
 		var unavailable ReviewScopeUnavailableError
 		if !errors.As(err, &unavailable) {
