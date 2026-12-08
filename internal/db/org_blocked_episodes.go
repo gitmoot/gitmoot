@@ -158,6 +158,36 @@ func (s *Store) ListBlockedEpisodes(ctx context.Context) ([]BlockedEpisode, erro
 		FROM org_blocked_episodes ORDER BY subject`)
 }
 
+// ListBlockedEpisodesWithPrefix returns the open episodes whose subject starts
+// with prefix, byte for byte, in stable subject order. It reads a range of the
+// subject primary key (BINARY collation) instead of the whole table, and,
+// unlike LIKE, cannot case-fold a sibling subject. A prefix with no upper
+// bound (empty or all 0xff bytes) is refused: ListBlockedEpisodes lists all.
+func (s *Store) ListBlockedEpisodesWithPrefix(ctx context.Context, prefix string) ([]BlockedEpisode, error) {
+	upper, bounded := prefixUpperBound(prefix)
+	if !bounded {
+		return nil, fmt.Errorf("blocked episode prefix %q has no upper bound", prefix)
+	}
+	return s.queryBlockedEpisodes(ctx, `SELECT subject, blocked_since, COALESCE(emitted_at, ''),
+			task_emit_count, task_exhausted_at, updated_at
+		FROM org_blocked_episodes WHERE subject >= ? AND subject < ? ORDER BY subject`, prefix, upper)
+}
+
+// prefixUpperBound is the least string greater than every string starting
+// with prefix in byte order; bounded is false when none exists (prefix empty
+// or all 0xff bytes).
+func prefixUpperBound(prefix string) (upper string, bounded bool) {
+	b := []byte(prefix)
+	for len(b) > 0 && b[len(b)-1] == 0xff {
+		b = b[:len(b)-1]
+	}
+	if len(b) == 0 {
+		return "", false
+	}
+	b[len(b)-1]++
+	return string(b), true
+}
+
 func (s *Store) queryBlockedEpisodes(ctx context.Context, query string, args ...any) ([]BlockedEpisode, error) {
 	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {

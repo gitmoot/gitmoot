@@ -98,8 +98,15 @@ func TestReclaimLoopClosesAbsentWorktreeOfUnregisteredRepo(t *testing.T) {
 	worker := defaultJobWorker(store, io.Discard, home)
 	tracker := newInflightJobTracker(ctx)
 	var stdout bytes.Buffer
-	runWorktreeReclaimLoopPass(ctx, store, worker, tracker, "", fleetReclaimRepos, &stdout, time.Now().UTC(), time.Time{})
+	// A pass that started a reclaim asks the loop to come back soon (#2913).
+	if _, busy := runWorktreeReclaimLoopPass(ctx, store, worker, tracker, "", fleetReclaimRepos, &stdout, time.Now().UTC(), time.Time{}); !busy {
+		t.Fatalf("pass that reclaimed a worktree reported idle; log=%q", stdout.String())
+	}
 	requireCleanupObligationRemoved(t, store, id, path, "delegation_worktree_reclaimed_ttl")
+	// With nothing left to start, the next pass is idle and the loop slows.
+	if _, busy := runWorktreeReclaimLoopPass(ctx, store, worker, tracker, "", fleetReclaimRepos, &stdout, time.Now().UTC(), time.Now().UTC()); busy {
+		t.Fatalf("pass with nothing to reclaim reported busy; log=%q", stdout.String())
+	}
 	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("the pass created the absent path: %v", err)
 	}

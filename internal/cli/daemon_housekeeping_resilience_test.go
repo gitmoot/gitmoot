@@ -823,8 +823,13 @@ func TestReclaimLoopSweepsLeftoverCleanupTrash(t *testing.T) {
 	renamed := seed("renamed", "owner/old-name")
 	// Busy and unhandled entries are skipped for a while once seen, so within
 	// a few passes the sweep reaches ours behind them.
+	disposed := false
 	for pass := 0; pass < 3; pass++ {
-		runWorktreeReclaimLoopPass(h.ctx, h.store, h.worker, h.tracker, "", none, &h.stdout, time.Now().UTC(), time.Now().UTC())
+		_, busy := runWorktreeReclaimLoopPass(h.ctx, h.store, h.worker, h.tracker, "", none, &h.stdout, time.Now().UTC(), time.Now().UTC())
+		disposed = disposed || busy
+	}
+	if !disposed {
+		t.Fatal("no pass that disposed of trash reported busy (#2913)")
 	}
 	for _, item := range []db.PendingCleanupTrash{ours, renamed} {
 		if _, err := os.Lstat(item.Path); !errors.Is(err, os.ErrNotExist) {

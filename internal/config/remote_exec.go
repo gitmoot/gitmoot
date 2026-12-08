@@ -189,6 +189,54 @@ func LoadRemoteExecConfig(paths Paths) (RemoteExecConfig, error) {
 	if err != nil {
 		return RemoteExecConfig{}, err
 	}
+	cfg, err := remoteExecMemo.load(paths.ConfigFile, content, parseRemoteExecConfig, RemoteExecConfig.clone)
+	if err != nil {
+		return RemoteExecConfig{}, err
+	}
+	// Validation runs on every load, outside the memo: with backend=remote it
+	// reads the API key file, whose mode and contents can change while
+	// config.toml does not.
+	if err := validateRemoteExecConfig(cfg); err != nil {
+		return RemoteExecConfig{}, err
+	}
+	return cfg, nil
+}
+
+var remoteExecMemo contentMemo[RemoteExecConfig]
+
+// clone copies every field a caller could mutate: the two id pointers, the
+// provider map and its values, and the AnySandbox section.
+func (c RemoteExecConfig) clone() RemoteExecConfig {
+	if c.LocalUID != nil {
+		uid := *c.LocalUID
+		c.LocalUID = &uid
+	}
+	if c.LocalGID != nil {
+		gid := *c.LocalGID
+		c.LocalGID = &gid
+	}
+	if c.SandboxdProviders != nil {
+		providers := make(map[string]*SandboxdProviderConfig, len(c.SandboxdProviders))
+		for name, provider := range c.SandboxdProviders {
+			if provider != nil {
+				copied := *provider
+				provider = &copied
+			}
+			providers[name] = provider
+		}
+		c.SandboxdProviders = providers
+	}
+	if c.AnySandbox != nil {
+		anySandbox := *c.AnySandbox
+		c.AnySandbox = &anySandbox
+	}
+	return c
+}
+
+// parseRemoteExecConfig reads the [remote_exec] sections from content. It
+// depends on the bytes alone, so LoadRemoteExecConfig memoizes it and
+// validates its result separately.
+func parseRemoteExecConfig(content []byte) (RemoteExecConfig, error) {
 	cfg := DefaultRemoteExecConfig()
 	current := false
 	var provider *SandboxdProviderConfig
@@ -331,9 +379,6 @@ func LoadRemoteExecConfig(paths Paths) (RemoteExecConfig, error) {
 		default:
 			// Ignore unknown keys so the section remains forward-compatible.
 		}
-	}
-	if err := validateRemoteExecConfig(cfg); err != nil {
-		return RemoteExecConfig{}, err
 	}
 	return cfg, nil
 }

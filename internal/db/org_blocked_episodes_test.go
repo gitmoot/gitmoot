@@ -70,6 +70,66 @@ func TestBlockedEpisodeRoundTripKeepsFirstBlockedSince(t *testing.T) {
 	}
 }
 
+func TestListBlockedEpisodesWithPrefixReturnsExactlyThePrefixRange(t *testing.T) {
+	store, err := openCachedTestStore(t, filepath.Join(t.TempDir(), "gitmoot.db"))
+	if err != nil {
+		t.Fatalf("Open() error = %v", err)
+	}
+	defer store.Close()
+	ctx := context.Background()
+	now := time.Date(2026, 12, 8, 9, 0, 0, 0, time.UTC)
+	// Inserted out of order; the case-variant repo, the sibling repo and the
+	// subject equal to the exclusive upper bound ("task:owner/repo;") must all
+	// stay out, and the two in-range subjects must come back in subject order.
+	for _, subject := range []string{
+		"task:owner/repo:t2",
+		"task:Owner/Repo:t1",
+		"task:owner/repo2:t1",
+		"task:owner/repo;",
+		"pr-stall:owner/repo:1",
+		"task:owner/repo:t1",
+		"task:owner/rep:t1",
+	} {
+		if err := store.UpsertBlockedEpisode(ctx, subject, now, now); err != nil {
+			t.Fatalf("UpsertBlockedEpisode(%q) error = %v", subject, err)
+		}
+	}
+	got, err := store.ListBlockedEpisodesWithPrefix(ctx, "task:owner/repo:")
+	if err != nil {
+		t.Fatalf("ListBlockedEpisodesWithPrefix() error = %v", err)
+	}
+	var subjects []string
+	for _, episode := range got {
+		subjects = append(subjects, episode.Subject)
+	}
+	want := []string{"task:owner/repo:t1", "task:owner/repo:t2"}
+	if len(subjects) != len(want) || subjects[0] != want[0] || subjects[1] != want[1] {
+		t.Fatalf("subjects = %q, want %q", subjects, want)
+	}
+	if _, err := store.ListBlockedEpisodesWithPrefix(ctx, ""); err == nil {
+		t.Fatal("ListBlockedEpisodesWithPrefix(\"\") error = nil, want a refusal (no upper bound)")
+	}
+}
+
+func TestPrefixUpperBound(t *testing.T) {
+	for _, tc := range []struct {
+		prefix  string
+		upper   string
+		bounded bool
+	}{
+		{"task:a:", "task:a;", true},
+		{"a\xff", "b", true},
+		{"a\xff\xff", "b", true},
+		{"\xff\xff", "", false},
+		{"", "", false},
+	} {
+		upper, bounded := prefixUpperBound(tc.prefix)
+		if upper != tc.upper || bounded != tc.bounded {
+			t.Errorf("prefixUpperBound(%q) = (%q, %v), want (%q, %v)", tc.prefix, upper, bounded, tc.upper, tc.bounded)
+		}
+	}
+}
+
 func TestUpsertBlockedEpisodeRejectsEmptySubject(t *testing.T) {
 	store, err := openCachedTestStore(t, filepath.Join(t.TempDir(), "gitmoot.db"))
 	if err != nil {
