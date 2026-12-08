@@ -142,7 +142,8 @@ type runtimePath struct {
 // to this thread only, and execve hands it to the runtime.
 //
 // When no runtime path exists there is nothing to hide, and the seat starts in
-// the host mount namespace. Otherwise it fails closed: when the namespace or
+// its caller's mount namespace (a root seat's own, see pidns_linux.go; else the
+// host's). Otherwise it fails closed: when the namespace or
 // any cover cannot be set up (no CAP_SYS_ADMIN, since a user namespace is
 // deliberately not used, or mounts denied by an enclosing Landlock domain), the
 // seat must not start. A per-user path the daemon cannot inspect is reported
