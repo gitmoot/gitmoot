@@ -133,6 +133,7 @@ func TestRunSecondaryThenOtherFailureIsRateLimit(t *testing.T) {
 // A secondary hit that a retry RECOVERS from must NOT pause the whole process:
 // the call succeeds, so the limiter stays clear (byte-identical to today).
 func TestRunRecoveredSecondaryDoesNotBackoff(t *testing.T) {
+	conditionalOff(t)
 	clock := newFakeClock()
 	limiter := NewRateLimiter(RateLimiterConfig{
 		BackoffEnabled: true,

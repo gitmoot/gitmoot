@@ -18,6 +18,7 @@ func resetConditionalState() {
 	conditionalRequests.Lock()
 	conditionalRequests.enabled = true
 	conditionalRequests.entries = map[string]conditionalCacheEntry{}
+	conditionalRequests.bytes = 0
 	conditionalRequests.listPages = map[string]int{}
 	conditionalRequests.Unlock()
 }
@@ -479,6 +480,7 @@ func TestConditional304CorruptCacheEvictsAndRetriesOnce(t *testing.T) {
 	key := conditionalRequestKey(repo, args)
 	conditionalRequests.Lock()
 	conditionalRequests.entries[key] = conditionalCacheEntry{etag: `"bad"`, body: []byte("not-json")}
+	conditionalRequests.bytes += len("not-json")
 	conditionalRequests.Unlock()
 	runner := &fakeRunner{
 		results: []subprocess.Result{

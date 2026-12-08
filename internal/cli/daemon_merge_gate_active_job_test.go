@@ -1253,8 +1253,11 @@ func (r *terminalPollGitHubRunner) Run(_ context.Context, _ string, _ string, ar
 		return subprocess.Result{Stdout: body}, nil
 	case strings.Contains(joined, "/commits/head-1732/status"):
 		return subprocess.Result{Stdout: `{"state":"success","statuses":[]}`}, nil
-	case strings.Contains(joined, "/commits/head-1732/check-runs"):
+	case strings.Contains(joined, "/commits/head-1732/check-runs") && strings.Contains(joined, "--paginate"):
 		return subprocess.Result{Stdout: `{"name":"build","status":"completed","conclusion":"success"}`}, nil
+	case strings.Contains(joined, "/commits/head-1732/check-runs"):
+		// The single-page ETag read (#3001) gets GitHub's own response shape.
+		return subprocess.Result{Stdout: `{"total_count":1,"check_runs":[{"name":"build","status":"completed","conclusion":"success"}]}`}, nil
 	case strings.Contains(joined, "/compare/"):
 		return subprocess.Result{Stdout: `{"status":"ahead","ahead_by":1,"behind_by":0}`}, nil
 	case len(args) >= 2 && args[0] == "pr" && args[1] == "checks":
