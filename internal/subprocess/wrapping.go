@@ -6,6 +6,9 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
+	"slices"
+	"sync"
 )
 
 // WrappingRunner launches commands through Gitmoot's hidden sandbox-exec shim.
@@ -28,6 +31,49 @@ type WrappingRunner struct {
 	// job-private state root it was granted, so the runtime never writes the
 	// operator profile or the ambient cache.
 	Env []string
+	// Attachments receives the files StageAttachment staged, which the sandbox
+	// then grants as read-only files. It is a pointer so every copy of the
+	// runner (the wrappers above hold it by value) sees the same set. A
+	// sandbox that names its reads needs it to stage at all.
+	Attachments *AttachmentReads
+}
+
+// AttachmentReads is the set of staged attachment files a sandbox must be able
+// to read. Safe for concurrent use.
+type AttachmentReads struct {
+	mu    sync.Mutex
+	files []string
+}
+
+func (a *AttachmentReads) add(path string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.files = append(a.files, path)
+}
+
+func (a *AttachmentReads) remove(path string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if i := slices.Index(a.files, path); i >= 0 {
+		a.files = slices.Delete(a.files, i, i+1)
+	}
+}
+
+// Files lists the staged files the sandbox currently grants.
+func (a *AttachmentReads) Files() []string {
+	if a == nil {
+		return nil
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return slices.Clone(a.files)
+}
+
+// SandboxReadsWholeFilesystem is sandbox-exec's rule for when no read is
+// named: the whole filesystem stays readable and only writes are confined.
+// The sandbox and the staging code share it so they cannot disagree.
+func SandboxReadsWholeFilesystem(readPaths, readFiles []string) bool {
+	return len(readPaths) == 0 && len(readFiles) == 0
 }
 
 func (r WrappingRunner) inner() Runner {
@@ -56,6 +102,9 @@ func (r WrappingRunner) command(command string, args []string) (string, []string
 		wrapped = append(wrapped, "--read", path)
 	}
 	for _, path := range r.ReadableFiles {
+		wrapped = append(wrapped, "--read-file", path)
+	}
+	for _, path := range r.Attachments.Files() {
 		wrapped = append(wrapped, "--read-file", path)
 	}
 	for _, path := range r.WritablePaths {
@@ -208,4 +257,57 @@ func (r WrappingRunner) RunEnvStreamWithPID(ctx context.Context, dir string, env
 
 func (r WrappingRunner) LookPath(file string) (string, error) {
 	return r.inner().LookPath(file)
+}
+
+// StageAttachment stages where the command runs, then makes the file readable
+// inside the sandbox. The inner runner stages when it can (an execution
+// instance writes inside itself, owned by the instance's user); otherwise the
+// command runs on this host and the file goes in the temp dir. Either way the
+// path joins Attachments, which the sandbox grants as a read-only file, and the
+// cleanup withdraws it. A sandbox that reads the whole filesystem needs no
+// grant, so it only forwards; one that names its reads but has no Attachments
+// refuses, because nothing could make the file readable.
+func (r WrappingRunner) StageAttachment(ctx context.Context, name string, content []byte) (string, func(), error) {
+	stager, innerStages := r.inner().(AttachmentStager)
+	if SandboxReadsWholeFilesystem(r.ReadablePaths, r.ReadableFiles) {
+		if innerStages {
+			return stager.StageAttachment(ctx, name, content)
+		}
+		return "", func() {}, fmt.Errorf("sandbox runner reads the whole filesystem: %w", ErrAttachmentStagingUnsupported)
+	}
+	if r.Attachments == nil {
+		return "", func() {}, fmt.Errorf("sandbox runner names its reads but has no attachment grants for %q", name)
+	}
+	path, cleanup, err := "", func() {}, error(ErrAttachmentStagingUnsupported)
+	if innerStages {
+		path, cleanup, err = stager.StageAttachment(ctx, name, content)
+	}
+	if errors.Is(err, ErrAttachmentStagingUnsupported) {
+		path, cleanup, err = StageLocalAttachment("", name, content)
+	}
+	if err != nil {
+		return "", func() {}, err
+	}
+	r.Attachments.add(path)
+	return path, func() {
+		r.Attachments.remove(path)
+		cleanup()
+	}, nil
+}
+
+// StageLocalAttachment writes content to name inside a fresh private directory
+// under parent (the process temp dir when parent is empty). The cleanup removes
+// the directory.
+func StageLocalAttachment(parent, name string, content []byte) (string, func(), error) {
+	dir, err := os.MkdirTemp(parent, "gitmoot-attachment-*")
+	if err != nil {
+		return "", func() {}, fmt.Errorf("stage attachment %q: %w", name, err)
+	}
+	remove := func() { _ = os.RemoveAll(dir) }
+	path := filepath.Join(dir, name)
+	if err := os.WriteFile(path, content, 0o600); err != nil {
+		remove()
+		return "", func() {}, fmt.Errorf("write attachment %q: %w", name, err)
+	}
+	return path, remove, nil
 }

@@ -3519,6 +3519,104 @@ func TestOmpOversizePromptUsesExecutionBackendAttachment(t *testing.T) {
 	}
 }
 
+// TestOmpOversizePromptBehindWrappers (#3004): the env and tee wrappers
+// implement AttachmentStager only to forward to a remote runner. In the chains
+// production builds, an oversize prompt must still be staged, and a sandboxed
+// read-only seat must be granted the staged file: the seat on this host runs as
+// Env{Wrapping{Tee{InstanceRunner{LocalBackend}}}}, whose instance root is
+// outside every sandbox grant.
+func TestOmpOversizePromptBehindWrappers(t *testing.T) {
+	prompt := strings.Repeat("wrapped prompt\n", ompMaxArgvPromptBytes/8)
+	local := subprocess.GroupRunner{}
+	stage := func(t *testing.T, runner subprocess.Runner) (string, func()) {
+		t.Helper()
+		promptArg, attachArgs, cleanup, err := ompPromptDeliveryForRunner(context.Background(), runner, prompt)
+		if err != nil {
+			t.Fatalf("oversize prompt was not staged: %v", err)
+		}
+		if promptArg != ompAttachedPromptPointer() || len(attachArgs) != 1 || !strings.HasPrefix(attachArgs[0], "@") {
+			t.Fatalf("prompt delivery arg=%q attachments=%v", promptArg, attachArgs)
+		}
+		path := strings.TrimPrefix(attachArgs[0], "@")
+		content, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(content) != prompt {
+			t.Fatalf("staged prompt bytes=%d, want %d", len(content), len(prompt))
+		}
+		return path, cleanup
+	}
+	for name, runner := range map[string]subprocess.Runner{
+		"env around tee (local run)":     subprocess.EnvInjectingRunner{Inner: subprocess.TeeRunner{Inner: local}, Env: []string{"K=V"}},
+		"tee alone":                      subprocess.TeeRunner{Inner: local},
+		"sandbox reading the whole disk": subprocess.WrappingRunner{Inner: subprocess.TeeRunner{Inner: local}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			path, cleanup := stage(t, runner)
+			defer cleanup()
+			if !strings.HasPrefix(path, os.TempDir()+string(os.PathSeparator)) {
+				t.Fatalf("staged at %s, want the temp dir", path)
+			}
+		})
+	}
+
+	backend, err := execbackend.NewLocalBackend(filepath.Join(t.TempDir(), "instances"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	instance, err := backend.Provision(context.Background(), execbackend.JobScope{JobID: "job-sandboxed-omp-prompt"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = backend.Destroy(context.Background(), instance) })
+	for name, inner := range map[string]subprocess.Runner{
+		"local instance (deployed chain)": subprocess.TeeRunner{Inner: execbackend.InstanceRunner{Backend: backend, Instance: instance}},
+		"plain local process":             subprocess.TeeRunner{Inner: local},
+	} {
+		t.Run("read-only seat on a "+name+" is granted the staged prompt", func(t *testing.T) {
+			grants := &subprocess.AttachmentReads{}
+			seat := subprocess.EnvInjectingRunner{Env: []string{"K=V"}, Inner: subprocess.WrappingRunner{
+				Inner:           inner,
+				ReadablePaths:   []string{t.TempDir()},
+				WritablePaths:   []string{t.TempDir()},
+				ReadOnlyWorkdir: true,
+				Attachments:     grants,
+			}}
+			path, cleanup := stage(t, seat)
+			if !reflect.DeepEqual(grants.Files(), []string{path}) {
+				t.Fatalf("sandbox grants %v, want the staged prompt %s", grants.Files(), path)
+			}
+			cleanup()
+			if len(grants.Files()) != 0 {
+				t.Fatalf("cleanup left grants %v", grants.Files())
+			}
+		})
+	}
+	t.Run("sandbox naming reads with no grant set refuses", func(t *testing.T) {
+		seat := subprocess.WrappingRunner{Inner: subprocess.TeeRunner{Inner: local}, ReadablePaths: []string{t.TempDir()}}
+		if _, _, _, err := ompPromptDeliveryForRunner(context.Background(), seat, prompt); err == nil {
+			t.Fatal("staged a prompt the sandbox could not read")
+		}
+	})
+	for name, wrap := range map[string]func(subprocess.Runner) subprocess.Runner{
+		"env":     func(r subprocess.Runner) subprocess.Runner { return subprocess.EnvInjectingRunner{Inner: r} },
+		"sandbox": func(r subprocess.Runner) subprocess.Runner { return subprocess.WrappingRunner{Inner: r} },
+	} {
+		t.Run(name+" around a remote runner still forwards", func(t *testing.T) {
+			remote := &remoteOmpAttachmentRunner{}
+			_, attachArgs, cleanup, err := ompPromptDeliveryForRunner(context.Background(), wrap(remote), prompt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cleanup()
+			if !reflect.DeepEqual(attachArgs, []string{"@/home/user/.gitmoot/runtime/attachments/hash/prompt.md"}) || string(remote.content) != prompt {
+				t.Fatalf("attachment args = %v, remote staged %d bytes", attachArgs, len(remote.content))
+			}
+		})
+	}
+}
+
 // TestOmpDeliverMaxTimeFromDeadline: omp's own deadline flushes a complete NDJSON
 // envelope, while gitmoot's context deadline SIGKILLs the process group and loses
 // every byte. Kills: never emitting --max-time.

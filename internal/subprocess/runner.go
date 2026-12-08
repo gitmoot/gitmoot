@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -28,6 +29,14 @@ type Runner interface {
 type AttachmentStager interface {
 	StageAttachment(ctx context.Context, name string, content []byte) (path string, cleanup func(), err error)
 }
+
+// ErrAttachmentStagingUnsupported is returned by a forwarding runner's
+// StageAttachment when nothing beneath it stages and nothing confines what the
+// command may read on this host. Callers treat it like a runner that is not an
+// AttachmentStager at all and stage in the local temp dir instead. A sandboxing
+// wrapper never returns it for a sandbox that names its reads: it stages and
+// grants the file itself.
+var ErrAttachmentStagingUnsupported = errors.New("runner cannot stage attachments")
 
 // EnvRunner is an optional Runner capability: it runs a command with extra
 // environment variables (KEY=VALUE entries) appended to the inherited
@@ -202,7 +211,7 @@ func (t TeeRunner) LookPath(file string) (string, error) {
 func (t TeeRunner) StageAttachment(ctx context.Context, name string, content []byte) (string, func(), error) {
 	stager, ok := t.inner().(AttachmentStager)
 	if !ok {
-		return "", func() {}, errors.New("tee runner inner cannot stage attachments")
+		return "", func() {}, fmt.Errorf("tee runner inner: %w", ErrAttachmentStagingUnsupported)
 	}
 	return stager.StageAttachment(ctx, name, content)
 }
@@ -302,7 +311,7 @@ func (r EnvInjectingRunner) LookPath(file string) (string, error) {
 func (r EnvInjectingRunner) StageAttachment(ctx context.Context, name string, content []byte) (string, func(), error) {
 	stager, ok := r.inner().(AttachmentStager)
 	if !ok {
-		return "", func() {}, errors.New("environment-injecting runner inner cannot stage attachments")
+		return "", func() {}, fmt.Errorf("environment-injecting runner inner: %w", ErrAttachmentStagingUnsupported)
 	}
 	return stager.StageAttachment(ctx, name, content)
 }
