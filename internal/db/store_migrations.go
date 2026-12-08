@@ -3634,6 +3634,16 @@ CREATE TABLE review_model_cooldowns (
 	set_at TEXT NOT NULL
 );
 	`,
+	// #3012: `gitmoot review prioritize` moves a queued job ahead of its repo's
+	// other queued jobs. One row per bumped job; bumped_at is a fixed-width UTC
+	// timestamp, so it compares as text.
+	`
+CREATE TABLE job_priority_bumps (
+	job_id TEXT PRIMARY KEY,
+	bumped_by TEXT NOT NULL DEFAULT '',
+	bumped_at TEXT NOT NULL
+);
+	`,
 }
 
 // idxWakeOutboxOpenTerm2913 is the WHERE of the partial idx_wake_outbox_open

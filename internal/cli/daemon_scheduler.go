@@ -2951,6 +2951,7 @@ func listPendingQueuedJobs(ctx context.Context, worker jobWorker, repoFilter str
 	if err != nil {
 		return nil, err
 	}
+	jobs = orderBumpedQueuedJobs(ctx, worker.Store, jobs)
 	// #2726: a review waits while another review of the same (repo, PR) at a
 	// different head is running, or dispatched by this process and not yet
 	// reaped, so its prior-verdict list, rendered at dispatch, has that

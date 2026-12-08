@@ -1268,6 +1268,7 @@ Usage:
   gitmoot review watch <id> [--poll 1s] [--json] [--transcript [--log-path path] [--runtime runtime]]
   gitmoot review cancel <id>
   gitmoot review cancel --state blocked [--older-than 168h|7d] [--repo owner/repo] [--reviewer name] [--yes]
+  gitmoot review prioritize <id> [--role ROLE] [--home DIR]
 
 request routes one independent review of the pull request's current (or --head) commit.
 Gitmoot picks a review-capable reviewer (or --reviewer), runs it on omp with the [review_router] model pool
@@ -1287,6 +1288,9 @@ only the files whose own change (merge base to head) moved since that verdict, r
 the pull request's merge base, so files a merge of the base branch brought in are not in
 it. Findings outside the pull request's own diff never block and are not carried forward.
 --full re-reads the whole diff instead.
+
+prioritize moves a queued review ahead of its repo's other queued jobs, first-moved first,
+and records who moved it (event priority_bumped). Other repos keep their place in the queue.
 ```
 
 ## gitmoot review cancel
