@@ -188,28 +188,38 @@ export default function gitmootInbox(pi: Api) {
 		}
 	}
 
-	// Why an idle session cannot take a note right now, or undefined.
-	function idleGate(now: number): Reason | undefined {
+	// Why an idle session cannot take a note right now, or undefined. `detail`
+	// names the branch that fired so a held wake can be diagnosed from the
+	// daemon's last_error without probing the pane.
+	type Gate = { reason: Reason; detail?: string };
+	function idleGate(now: number): Gate | undefined {
 		const official = officialActivity();
-		if (official?.submitting || submissionPending(now) || now - lastKeyAt < RECENT_KEY_MS) return "operator_active";
+		if (official?.submitting) return { reason: "operator_active", detail: "submitting" };
+		if (submissionPending(now)) return { reason: "operator_active", detail: "submission_pending" };
+		if (now - lastKeyAt < RECENT_KEY_MS) return { reason: "operator_active", detail: "recent_key" };
+		// Ten minutes without operator input releases every UI check below. It runs
+		// first so that no UI branch, including a missing TUI handle on an OMP
+		// without the input-activity API, can hold an idle pane forever.
+		if (now - Math.max(lastKeyAt, loadedAt) >= INACTIVITY_OVERRIDE_MS) return undefined;
 		if (official) {
-			if (now - Math.max(lastKeyAt, loadedAt) >= INACTIVITY_OVERRIDE_MS) return undefined;
-			if (official.dialogOpen || !official.editorFocused) return "dialog";
-			return official.hasDraft ? "draft" : undefined;
+			if (official.dialogOpen) return { reason: "dialog", detail: "dialog_open" };
+			if (!official.editorFocused) return { reason: "dialog", detail: "editor_unfocused" };
+			return official.hasDraft ? { reason: "draft" } : undefined;
 		}
 		const ui = uiState();
-		// Without the TUI handle nothing proves the prompt is free: fail closed.
-		if (!ui.tuiAvailable) return "dialog";
-		if (now - Math.max(lastKeyAt, loadedAt) >= INACTIVITY_OVERRIDE_MS) return undefined;
-		if (ui.overlay || !ui.editorFocused) return "dialog";
-		if (ctx!.ui.getEditorText() !== "") return "draft";
+		// Without the TUI handle nothing proves the prompt is free: fail closed
+		// until the inactivity override above releases it.
+		if (!ui.tuiAvailable) return { reason: "dialog", detail: "no_tui_handle" };
+		if (ui.overlay) return { reason: "dialog", detail: "overlay" };
+		if (!ui.editorFocused) return { reason: "dialog", detail: "editor_unfocused" };
+		if (ctx!.ui.getEditorText() !== "") return { reason: "draft" };
 		return undefined;
 	}
 
 	// The admission decision. Callers must act on it in the same synchronous turn.
 	// `stranded` marks an idle session whose queue outlived the grace while the
 	// operator stayed away.
-	function admission(now: number): { reason: Reason } | { mode: "idle" | "working"; stranded?: boolean } {
+	function admission(now: number): Gate | { mode: "idle" | "working"; stranded?: boolean } {
 		if (active(manualCompactAt, now) || active(autoCompactAt, now) || active(retryAt, now)) return { reason: "busy" };
 		if (!ctx!.isIdle()) {
 			queuedSince = 0;
@@ -218,15 +228,15 @@ export default function gitmootInbox(pi: Api) {
 		if (!ctx!.hasPendingMessages()) queuedSince = 0;
 		else if (queuedSince === 0) queuedSince = now;
 		if (queuedSince !== 0 && now - queuedSince < QUEUE_GRACE_MS) return { reason: "busy" };
-		const reason = idleGate(now);
-		if (reason) return { reason };
+		const gate = idleGate(now);
+		if (gate) return gate;
 		if (queuedSince === 0) return { mode: "idle" };
 		if (now - Math.max(lastKeyAt, loadedAt) < INACTIVITY_OVERRIDE_MS) return { reason: "busy" };
 		return { mode: "idle", stranded: true };
 	}
 
 	function deliver(id: unknown, request: Record<string, unknown>): Reply {
-		const deferred = (reason: Reason) => ({ v: PROTOCOL_VERSION, id, status: "deferred", reason });
+		const deferred = (reason: Reason, detail?: string) => ({ v: PROTOCOL_VERSION, id, status: "deferred", reason, ...(detail ? { detail } : {}) });
 		const pinned = parseTarget(request.target);
 		if (!pinned) return deferred("invalid");
 		if (!ctx) return deferred("unavailable");
@@ -235,7 +245,7 @@ export default function gitmootInbox(pi: Api) {
 			return deferred("stale_session");
 		if (typeof request.content !== "string" || request.content.trim() === "") return deferred("invalid");
 		const decision = admission(Date.now());
-		if ("reason" in decision) return deferred(decision.reason);
+		if ("reason" in decision) return deferred(decision.reason, decision.detail);
 		const content = request.content.replace(CONTROL_CHARS, "");
 		const ids = messageIds(content);
 		try {
@@ -276,7 +286,7 @@ export default function gitmootInbox(pi: Api) {
 				submissionPending: submissionPending(now),
 				compacting: active(manualCompactAt, now) || active(autoCompactAt, now),
 				retrying: active(retryAt, now),
-				admission: "reason" in decision ? { status: "deferred", reason: decision.reason } : { status: "accepted", mode: decision.mode },
+				admission: "reason" in decision ? { status: "deferred", reason: decision.reason, ...(decision.detail ? { detail: decision.detail } : {}) } : { status: "accepted", mode: decision.mode },
 				...(lastError ? { lastError } : {}),
 			},
 		};

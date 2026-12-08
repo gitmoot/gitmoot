@@ -163,8 +163,8 @@ func TestMessageDeferralNoticeTellsTheSenderOnce(t *testing.T) {
 				fmt.Sprintf("Your message %d to worker", message.ID),
 				"waited 16m undelivered",
 				"Current reason: " + test.reason + ".",
-				"stays queued and will be delivered when worker can take it",
-				"no need to type it into worker's pane",
+				"stays queued and gitmoot keeps retrying",
+				"ask worker's coordinator to check the pane",
 			} {
 				if !strings.Contains(notices[0].Body, want) {
 					t.Fatalf("notice %q does not contain %q", notices[0].Body, want)

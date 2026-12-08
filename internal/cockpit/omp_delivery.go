@@ -97,6 +97,24 @@ type ompDeliverReply struct {
 	Status string `json:"status"`
 	Mode   string `json:"mode"`
 	Reason string `json:"reason"`
+	// Detail names the add-on gate branch that deferred, e.g. "no_tui_handle".
+	// Older add-ons omit it.
+	Detail string `json:"detail"`
+}
+
+// ompDeferralReason renders a deferral as "reason (detail)". The detail comes
+// from another process and lands in last_error, so only a short identifier is
+// kept; anything else is dropped rather than echoed.
+func ompDeferralReason(reply ompDeliverReply) string {
+	if reply.Detail == "" || len(reply.Detail) > 32 {
+		return reply.Reason
+	}
+	for _, r := range reply.Detail {
+		if (r < 'a' || r > 'z') && r != '_' {
+			return reply.Reason
+		}
+	}
+	return reply.Reason + " (" + reply.Detail + ")"
 }
 
 func capabilityUnavailable(detail string) *NotificationDeferred {
@@ -326,7 +344,7 @@ func deliverOMPNotification(ctx context.Context, registration ompRegistration, c
 	case reply.Status == "accepted" && (reply.Mode == "idle" || reply.Mode == "working"):
 		return true, false, nil
 	case reply.Status == "deferred" && reply.Reason != "":
-		return false, false, &NotificationDeferred{Reason: reply.Reason}
+		return false, false, &NotificationDeferred{Reason: ompDeferralReason(reply)}
 	default:
 		return false, true, fmt.Errorf("notification receipt %s status=%q mode=%q reason=%q is not a decision", id, reply.Status, reply.Mode, reply.Reason)
 	}
