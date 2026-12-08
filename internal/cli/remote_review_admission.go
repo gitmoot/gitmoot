@@ -185,13 +185,15 @@ type remoteReviewCheckState struct {
 	detail      string
 }
 
-// The merge gate consumes review results, so it cannot be a prerequisite for
-// obtaining them. Match the native gate's canonical self-check exclusion; other
-// gitmoot statuses, including security checks, remain prerequisites.
+// The merge gate and the review-level status both consume review results (an
+// L3 review-level status stays pending until a review approves), so neither can
+// be a prerequisite for obtaining one: counting either would hold every L3
+// review off the remote backend forever. Other gitmoot statuses, including
+// security checks, remain prerequisites.
 func classifyRemoteReviewChecks(checks []github.PullRequestCheck) remoteReviewCheckState {
 	result := remoteReviewCheckState{green: true}
 	for _, check := range checks {
-		if strings.TrimSpace(check.Name) == workflow.GitmootMergeGateContext {
+		if name := strings.TrimSpace(check.Name); name == workflow.GitmootMergeGateContext || name == reviewLevelStatusContext {
 			continue
 		}
 		result.present = true
