@@ -251,112 +251,8 @@ func SelectStandingBaseMergeObjectionCandidate(
 	blockingSeverity string,
 	isAncestor func(ancestor, descendant string) (bool, error),
 ) (StandingBaseMergeObjection, bool) {
-	headSHA = strings.ToLower(strings.TrimSpace(headSHA))
-	repo = strings.ToLower(strings.TrimSpace(repo))
-	wantPurpose = strings.ToLower(strings.TrimSpace(wantPurpose))
-	if wantPurpose == "" {
-		wantPurpose = db.DefaultReviewPurpose
-	}
-	if repo == "" || pullRequest <= 0 || headSHA == "" || isAncestor == nil {
-		return StandingBaseMergeObjection{}, false
-	}
-
-	var candidates []standingVerdictRow
-	var latestHeadlessUpdatedAt string
-	for _, job := range jobs {
-		if !strings.EqualFold(strings.TrimSpace(job.Type), "review") {
-			continue
-		}
-		if strings.TrimSpace(job.Repo) != "" && !strings.EqualFold(strings.TrimSpace(job.Repo), repo) {
-			continue
-		}
-		if job.PullRequest > 0 && job.PullRequest != pullRequest {
-			continue
-		}
-		payload, err := DecodeJobPayload(job)
-		if err != nil {
-			// Unreadable row: cannot prove whether it is a newer verdict or
-			// an existing review at head. Fail closed -> normal review.
-			return StandingBaseMergeObjection{}, false
-		}
-		if !strings.EqualFold(strings.TrimSpace(payload.Repo), repo) || payload.PullRequest != pullRequest {
-			continue
-		}
-		purpose := strings.ToLower(strings.TrimSpace(db.ReviewRequestPurpose(payload.ReviewPurpose, payload.PostMergeReview, payload.ReviewPart)))
-		rowHead := strings.ToLower(strings.TrimSpace(payload.HeadSHA))
-		if rowHead == headSHA && purpose == wantPurpose {
-			// An exact-head review already exists in some state (queued,
-			// running, failed, cancelled, blocked, or settled): never bypass it.
-			return StandingBaseMergeObjection{}, false
-		}
-		if job.State != string(JobSucceeded) || payload.Result == nil {
-			continue
-		}
-		decision := strings.ToLower(strings.TrimSpace(payload.Result.Decision))
-		if decision != "approved" && decision != "changes_requested" {
-			continue
-		}
-		if rowHead == "" {
-			if job.ExternallyDriven && !payload.PostMergeReview && purpose == wantPurpose {
-				if job.UpdatedAt > latestHeadlessUpdatedAt {
-					latestHeadlessUpdatedAt = job.UpdatedAt
-				}
-			}
-			continue
-		}
-		if payload.PostMergeReview || purpose != wantPurpose {
-			continue
-		}
-		candidates = append(candidates, standingVerdictRow{job: job, payload: payload, head: rowHead})
-	}
-	if len(candidates) == 0 {
-		return StandingBaseMergeObjection{}, false
-	}
-
-	ancestorCache := make(map[string]bool)
-	var reachable []standingVerdictRow
-	for _, c := range candidates {
-		anc, cached := ancestorCache[c.head]
-		if !cached {
-			var err error
-			anc, err = isAncestor(c.head, headSHA)
-			if err != nil {
-				return StandingBaseMergeObjection{}, false
-			}
-			ancestorCache[c.head] = anc
-		}
-		if anc {
-			reachable = append(reachable, c)
-		}
-	}
-	if len(reachable) == 0 {
-		return StandingBaseMergeObjection{}, false
-	}
-
-	newest := reachable[0]
-	for _, c := range reachable[1:] {
-		if laterStandingVerdict(c, newest) {
-			newest = c
-		}
-	}
-	prevHead := newest.head
-
-	// Verify linearity: every other reachable reviewed head must be an ancestor
-	// of prevHead so no verdict sits between prevHead and headSHA or on an
-	// incomparable branch.
-	checkedOther := make(map[string]bool)
-	for _, c := range reachable {
-		if c.head == prevHead || checkedOther[c.head] {
-			continue
-		}
-		checkedOther[c.head] = true
-		anc, err := isAncestor(c.head, prevHead)
-		if err != nil || !anc {
-			return StandingBaseMergeObjection{}, false
-		}
-	}
-
-	if latestHeadlessUpdatedAt != "" && latestHeadlessUpdatedAt >= newest.job.UpdatedAt {
+	prevHead, reachable, ok := selectLatestAncestorVerdict(jobs, repo, pullRequest, headSHA, wantPurpose, isAncestor)
+	if !ok {
 		return StandingBaseMergeObjection{}, false
 	}
 
@@ -566,27 +462,60 @@ func (e Engine) CheckStandingBaseMergeObjection(ctx context.Context, repo string
 }
 
 func (e Engine) checkStandingBaseMergeObjectionWithCachedDiff(ctx context.Context, jobs []db.Job, repo string, pullRequest int, baseBranch string, headSHA string, wantPurpose string, cachedPrev string, cachedDiff ReviewScopeDiff) (StandingBaseMergeObjection, bool) {
-	if e.ReviewChangedFiles == nil {
+	isAncestor, scopeDiff, ok := e.baseMergeProofResolvers(ctx, repo, pullRequest, baseBranch, headSHA, cachedPrev, cachedDiff)
+	if !ok {
 		return StandingBaseMergeObjection{}, false
+	}
+	return ResolveStandingBaseMergeObjection(
+		ctx, jobs, repo, pullRequest, headSHA, wantPurpose, e.reviewBlockingSeverity(repo),
+		isAncestor, scopeDiff,
+	)
+}
+
+// baseMergeProofResolvers builds the ancestry and scope-diff instruments the
+// base-merge-only proofs (#2904 standing objection, #2977 carried approval)
+// run on, from the engine's resolvers. ok is false when the engine has no
+// changed-files resolver or the pull request's base branch is unreadable.
+func (e Engine) baseMergeProofResolvers(ctx context.Context, repo string, pullRequest int, baseBranch string, headSHA string, cachedPrev string, cachedDiff ReviewScopeDiff) (baseMergeIsAncestor, baseMergeScopeDiff, bool) {
+	if e.ReviewChangedFiles == nil {
+		return nil, nil, false
 	}
 	baseBranch = strings.TrimSpace(baseBranch)
 	if baseBranch == "" && e.Store != nil {
 		if pull, err := e.Store.GetPullRequest(ctx, repo, int64(pullRequest)); err == nil {
 			baseBranch = strings.TrimSpace(pull.BaseBranch)
 		} else if !errors.Is(err, sql.ErrNoRows) {
-			return StandingBaseMergeObjection{}, false
+			return nil, nil, false
 		}
 	}
+	isAncestor, scopeDiff := baseMergeProofResolversFor(e.LedgerResolvers.IsAncestor, e.ReviewChangedFiles, repo, pullRequest, baseBranch, headSHA, cachedPrev, cachedDiff)
+	return isAncestor, scopeDiff, true
+}
+
+type (
+	baseMergeIsAncestor func(ctx context.Context, ancestor, descendant string) (bool, error)
+	baseMergeScopeDiff  func(ctx context.Context, baseline, head string) (ReviewScopeDiff, error)
+)
+
+// baseMergeProofResolversFor is baseMergeProofResolvers over explicit
+// resolvers.
+// changedFiles must be non-nil. A cached diff for cachedPrev..headSHA is
+// reused, and its success already proves the ancestry.
+func baseMergeProofResolversFor(
+	ledgerIsAncestor func(ctx context.Context, repo string, pullRequest int, ancestorHead string, currentHead string) (bool, error),
+	changedFiles func(ctx context.Context, repo string, pullRequest int, baseBranch string, previousHead string, currentHead string) (ReviewScopeDiff, error),
+	repo string, pullRequest int, baseBranch string, headSHA string, cachedPrev string, cachedDiff ReviewScopeDiff,
+) (baseMergeIsAncestor, baseMergeScopeDiff) {
 	cachedPrev = strings.ToLower(strings.TrimSpace(cachedPrev))
 	targetHead := strings.ToLower(strings.TrimSpace(headSHA))
 	isAncestor := func(ctx context.Context, ancestor, descendant string) (bool, error) {
 		if cachedPrev != "" && strings.EqualFold(strings.TrimSpace(ancestor), cachedPrev) && strings.EqualFold(strings.TrimSpace(descendant), targetHead) {
 			return true, nil
 		}
-		if e.LedgerResolvers.IsAncestor != nil {
-			return e.LedgerResolvers.IsAncestor(ctx, repo, pullRequest, ancestor, descendant)
+		if ledgerIsAncestor != nil {
+			return ledgerIsAncestor(ctx, repo, pullRequest, ancestor, descendant)
 		}
-		_, err := e.ReviewChangedFiles(ctx, repo, pullRequest, baseBranch, ancestor, descendant)
+		_, err := changedFiles(ctx, repo, pullRequest, baseBranch, ancestor, descendant)
 		if err == nil {
 			return true, nil
 		}
@@ -600,10 +529,7 @@ func (e Engine) checkStandingBaseMergeObjectionWithCachedDiff(ctx context.Contex
 		if cachedPrev != "" && strings.EqualFold(strings.TrimSpace(baseline), cachedPrev) && strings.EqualFold(strings.TrimSpace(head), targetHead) {
 			return cachedDiff, nil
 		}
-		return e.ReviewChangedFiles(ctx, repo, pullRequest, baseBranch, baseline, head)
+		return changedFiles(ctx, repo, pullRequest, baseBranch, baseline, head)
 	}
-	return ResolveStandingBaseMergeObjection(
-		ctx, jobs, repo, pullRequest, headSHA, wantPurpose, e.reviewBlockingSeverity(repo),
-		isAncestor, scopeDiff,
-	)
+	return isAncestor, scopeDiff
 }

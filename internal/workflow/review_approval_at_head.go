@@ -21,6 +21,9 @@ type HeadApproval struct {
 	// changes_requested and only the severity/round-cap fold makes it an
 	// approval (#2925). A raw approval at the head is named in preference.
 	Folded bool
+	// CarriedFrom is the earlier head whose approval was carried to this head
+	// across a base-branch merge (#2977); empty for an approval at the head.
+	CarriedFrom string
 }
 
 // ReviewApprovalAtHead reads the merge gate's own selection of reviews at

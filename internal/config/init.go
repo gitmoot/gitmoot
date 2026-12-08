@@ -368,6 +368,13 @@ max_consecutive_missed_wakes = 0
 # blocking_severity = "P1"
 # remote_require_ci_green = true
 # findings_consumption = "advisory"
+# carry_approval_across_base_merge = true keeps an approval on a head that
+# only merged the base branch in, with the pull request's own patches
+# unchanged (#2977), and posts gitmoot/review-level "approved (carried from
+# <head>)" there. Set it only where pull requests land through a merge queue
+# or merge train that runs required CI on the landing tree: nobody reviews the
+# merged tree, and the native merge gate never merges a carried head.
+# Repository-scoped, default false.
 # execution = "none" makes every review of the repository a no-execution
 # review: the reviewer reads code and the exact-head CI evidence and its seat
 # cannot start any program (omp 18.10.4, 18.18.6 or 18.18.8, local backend,

@@ -129,6 +129,85 @@ auto_merge = false
 	}
 }
 
+// #2977: an approval carry is an explicit repository-scoped opt-in. A repo
+// without it, a malformed section header, an unreadable value or the key in
+// the global [review] section never carries.
+func TestCarryApprovalAllowedOnlyOnAnExplicitRepoOptIn(t *testing.T) {
+	home := t.TempDir()
+	paths := config.PathsForHome(home)
+	if err := config.Initialize(paths); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+	allowed := func(body string, repo string) bool {
+		t.Helper()
+		if err := os.WriteFile(paths.ConfigFile, []byte(config.DefaultConfig(paths)+body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var engine workflow.Engine
+		applyReviewPolicy(&engine, paths.ConfigFile)
+		return engine.CarryApprovalAllowed(repo)
+	}
+	optIn := "\n[repos.\"jerryfane/efm\".review]\ncarry_approval_across_base_merge = true\n"
+	if !allowed(optIn, "jerryfane/efm") {
+		t.Fatal("the opted-in repository does not carry")
+	}
+	for name, tc := range map[string]struct{ body, repo string }{
+		"another repository":      {optIn, "jerryfane/noted"},
+		"undeclared":              {"", "jerryfane/efm"},
+		"malformed header":        {"\n[repos.\"jerryfane/efm\".review]]\ncarry_approval_across_base_merge = true\n", "jerryfane/efm"},
+		"unreadable value":        {"\n[repos.\"jerryfane/efm\".review]\ncarry_approval_across_base_merge = yes\n", "jerryfane/efm"},
+		"global section":          {"\n[review]\ncarry_approval_across_base_merge = true\n", "jerryfane/efm"},
+		"opt-in beside a bad key": {optIn + "round_cap = many\n", "jerryfane/efm"},
+		// The shared loader keeps other fields on a bad blocking_severity;
+		// the carry must not.
+		"opt-in beside a bad severity": {optIn + "blocking_severity = \"P9\"\n", "jerryfane/efm"},
+		// Per-repository errors stay out of the joined load error.
+		"opt-in beside a bad execution": {optIn + "execution = \"sometimes\"\n", "jerryfane/efm"},
+		// A skipped malformed header would otherwise hide its false override.
+		"malformed false after a valid true":     {optIn + "\n[repos.\"jerryfane/efm\".review]]\ncarry_approval_across_base_merge = false\n", "jerryfane/efm"},
+		"trailing-text false after a valid true": {optIn + "\n[repos.\"jerryfane/efm\".review] x\ncarry_approval_across_base_merge = false\n", "jerryfane/efm"},
+		"spaced trailing-text false":             {optIn + "\n[repos.\"jerryfane/efm\".review ] x\ncarry_approval_across_base_merge = false\n", "jerryfane/efm"},
+		"false then true in one section":         {"\n[repos.\"jerryfane/efm\".review]\ncarry_approval_across_base_merge = false\ncarry_approval_across_base_merge = true\n", "jerryfane/efm"},
+		"conflicting capitalizations":            {optIn + "\n[repos.\"JerryFane/EFM\".review]\ncarry_approval_across_base_merge = false\n", "jerryfane/efm"},
+		// r9: a header the loader does not resolve hides its false whatever
+		// its shape, and so does a quoted key.
+		"quoted review key false":     {optIn + "\n[repos.\"jerryfane/efm\".\"review\"]\ncarry_approval_across_base_merge = false\n", "jerryfane/efm"},
+		"quoted opt-in key false":     {optIn + "\"carry_approval_across_base_merge\" = false\n", "jerryfane/efm"},
+		"false in a non-review table": {optIn + "\n[repos.\"jerryfane/efm\"]\ncarry_approval_across_base_merge = false\n", "jerryfane/efm"},
+		// The opt-in is read from the section For reads, so the blocking
+		// severity that judges a carried verdict comes from the same place.
+		"declared under another capitalization": {optIn, "JerryFane/EFM"},
+		// r7: an invalid declaration refuses even when a later line or the
+		// loader's leniency would otherwise hide it.
+		"misplaced global level":           {optIn + "\n[review]\nlevel = \"level3_required\"\n", "jerryfane/efm"},
+		"invalid level overwritten":        {optIn + "level = \"sometimes\"\nlevel = \"level3_required\"\n", "jerryfane/efm"},
+		"invalid execution overwritten":    {optIn + "execution = \"sometimes\"\nexecution = \"allowed\"\n", "jerryfane/efm"},
+		"false without an assignment":      {optIn + "carry_approval_across_base_merge false\n", "jerryfane/efm"},
+		"false without an assignment, alt": {optIn + "\n[repos.\"jerryfane/efm\".review]\ncarry_approval_across_base_merge false\n", "jerryfane/efm"},
+		// r10: a TOML escape spells the key or the repository without its
+		// text, and the line loader does not decode it.
+		"escaped key false":       {optIn + "\n[repos.\"JerryFane/EFM\".review]\n\"\\u0063arry_approval_across_base_merge\" = false\n", "jerryfane/efm"},
+		"escaped repository name": {optIn + "\n[repos.\"jerryfane/\\u0065fm\".review]\ncarry_approval_across_base_merge = false\n", "jerryfane/efm"},
+	} {
+		if allowed(tc.body, tc.repo) {
+			t.Fatalf("%s: carry allowed on %s", name, tc.repo)
+		}
+	}
+	// Names and other sections that only contain the word review do not
+	// refuse: quoted names (basic or literal) and longer keys.
+	for _, body := range []string{
+		"\n[repos.\"jerryfane/notes.review.tools\"]\nmax_parallel = 1\n",
+		"\n[repos.'jerryfane/notes.review']\nmax_parallel = 1\n",
+		"\n[review_router]\n",
+		"\n[repos.\"jerryfane/other\".review]]\nblocking_severity = \"P1\"\n",
+		"\n[repos.\"jerryfane/efm\".review]\nexecution = \"allowed\" # a\\b\n",
+	} {
+		if !allowed(optIn+body, "jerryfane/efm") {
+			t.Fatalf("carry refused beside %q", body)
+		}
+	}
+}
+
 func TestMergeRuleRefusalNamesActingRoleAndRemedy(t *testing.T) {
 	home := t.TempDir()
 	paths := config.PathsForHome(home)

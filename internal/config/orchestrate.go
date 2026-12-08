@@ -238,6 +238,68 @@ type ReviewConfig struct {
 	// It is kept out of the joined load error so it never resets unrelated
 	// review controls; only ReviewLevel returns it.
 	levelMisplaced error
+	// carryRefused reports a review config the #2977 approval carry must not
+	// trust: any field parse error, even one a later line overwrote, a
+	// misplaced global level, a line without an assignment in a review
+	// section, or any line naming carry_approval_across_base_merge that the
+	// loader did not apply as a repository's declaration.
+	carryRefused bool
+}
+
+// CarryApprovalAcrossBaseMerge reports the #2977 opt-in of repo: whether an
+// approval may carry to a head that only merged the base branch in, with the
+// pull request's own patches unchanged. Setting it states that the repository
+// lands pull requests through a path that runs its required CI on the tree
+// that lands (a merge queue or merge train), since nobody reviews the merged
+// tree. The opt-in is read from the same section For reads for repo, so the
+// policy that judges a carried verdict (its blocking severity) is the one
+// that allowed it. It is strict where For is lenient: a false declaration
+// wins, including one under another capitalization of the name or an earlier
+// line of the same section, and a review config with any invalid declaration
+// (a field error, a misplaced level, a line that assigns nothing, or any
+// mention of the key the loader did not apply, such as one under a header it
+// skipped) never carries.
+func (c ReviewConfig) CarryApprovalAcrossBaseMerge(repo string) bool {
+	if c.carryRefused {
+		return false
+	}
+	repo = strings.TrimSpace(repo)
+	override, ok := c.repos[repo]
+	if !ok || override.carryApprovalAcrossBaseMerge == nil || !*override.carryApprovalAcrossBaseMerge {
+		return false
+	}
+	for name, other := range c.repos {
+		if strings.EqualFold(name, repo) && other.carryApprovalAcrossBaseMerge != nil && !*other.carryApprovalAcrossBaseMerge {
+			return false
+		}
+	}
+	return true
+}
+
+// carryApprovalKey is the #2977 opt-in key.
+const carryApprovalKey = "carry_approval_across_base_merge"
+
+// appliedCarryDeclaration reports whether line, which names the opt-in key, is
+// one the loader applies: a bare-key assignment inside a repository's review
+// section. Any other mention (under a header the loader skipped, in the
+// global section, quoted, or without an assignment) is a declaration that
+// went nowhere, and it may be the false that should have won.
+func appliedCarryDeclaration(line string, inSection bool, repo string) bool {
+	key, _, ok := strings.Cut(line, "=")
+	return ok && inSection && repo != "" && strings.TrimSpace(key) == carryApprovalKey
+}
+
+// escapedKey reports whether line spells an assignment key with a TOML
+// escape, which this line loader does not decode:
+// `"\u0063arry_approval_across_base_merge" = false` would otherwise be
+// skipped. (A header naming a repository through an escape resolves to no
+// repository, so the opt-in key under it is an unapplied mention.)
+func escapedKey(line string) bool {
+	if strings.HasPrefix(line, "[") {
+		return false
+	}
+	key, _, _ := strings.Cut(line, "=")
+	return strings.Contains(key, `\`)
 }
 
 type reviewConfigFieldError struct {
@@ -308,6 +370,8 @@ type reviewPolicyOverride struct {
 	// kept per repository so dispatch refuses reviews of THAT repository
 	// instead of quietly running them locally, while other repositories load.
 	checksErr error
+	// carryApprovalAcrossBaseMerge is the #2977 opt-in, nil when undeclared.
+	carryApprovalAcrossBaseMerge *bool
 	// execution is the repository's declared review execution policy (#2364),
 	// empty when undeclared. executionErr is why the declaration could not be
 	// read; ReviewExecution then refuses rather than allow execution.
@@ -543,6 +607,15 @@ func LoadReviewConfig(paths Paths) (ReviewConfig, error) {
 		if line == "" {
 			continue
 		}
+		// Classified by mention, not by header shape: no header heuristic
+		// can name every way a section is skipped, but every hidden opt-in
+		// still names its key. The one way to spell a key without its text
+		// is a TOML escape, which needs a backslash before the first `=`
+		// (bare keys and literal strings cannot hold one).
+		if strings.Contains(line, carryApprovalKey) && !appliedCarryDeclaration(line, inSection, repo) ||
+			escapedKey(line) {
+			cfg.carryRefused = true
+		}
 		if section, ok := sectionHeader(line); ok {
 			if section == "" && malformedHeaderTargets(line, "review") {
 				return ReviewConfig{}, fmt.Errorf("parse review section: missing closing ]")
@@ -560,6 +633,9 @@ func LoadReviewConfig(paths Paths) (ReviewConfig, error) {
 		}
 		key, value, ok := strings.Cut(line, "=")
 		if !ok {
+			// `carry_approval_across_base_merge false` assigns nothing, and
+			// skipping it must not let an earlier true stand.
+			cfg.carryRefused = true
 			continue
 		}
 		key = strings.TrimSpace(key)
@@ -567,6 +643,7 @@ func LoadReviewConfig(paths Paths) (ReviewConfig, error) {
 		if repo == "" {
 			if key == "level" {
 				cfg.levelMisplaced = fmt.Errorf("[review] level is repository-scoped: set it in [repos.\"owner/repo\".review]")
+				cfg.carryRefused = true
 				continue
 			}
 			if err := applyReviewPolicyField(&cfg.Global, key, value); err != nil {
@@ -582,9 +659,23 @@ func LoadReviewConfig(paths Paths) (ReviewConfig, error) {
 				section: fmt.Sprintf("[repos.%q.review]", repo), field: key, err: err,
 			})
 		}
+		if override.levelErr != nil || override.executionErr != nil {
+			// Sticky: a later valid line overwrites the field error.
+			cfg.carryRefused = true
+		}
 		cfg.repos[repo] = override
 	}
 	validateReviewChecksRoutes(paths, &cfg)
+	if len(parseErrors) > 0 {
+		cfg.carryRefused = true
+	}
+	// Per-repository errors stay out of the joined error so they never reset
+	// another repository's policy, but the carry trusts only a complete parse.
+	for _, override := range cfg.repos {
+		if override.levelErr != nil || override.executionErr != nil || override.checksErr != nil {
+			cfg.carryRefused = true
+		}
+	}
 	return cfg, errors.Join(parseErrors...)
 }
 
@@ -770,7 +861,7 @@ func applyReviewPolicyField(policy *ReviewPolicy, key string, value string) erro
 		}
 		policy.FindingsConsumption = parsed
 		return nil
-	case "checks_backend", "checks_provider", "checks_template", "checks_upload", "checks_upload_exclude", "checks_upload_gate_command", "execution":
+	case "checks_backend", "checks_provider", "checks_template", "checks_upload", "checks_upload_exclude", "checks_upload_gate_command", "execution", "carry_approval_across_base_merge":
 		return fmt.Errorf("%s is repository-scoped: set it in [repos.\"owner/repo\".review]", key)
 	default:
 		return nil
@@ -810,6 +901,20 @@ func applyReviewPolicyOverrideField(override *reviewPolicyOverride, key string, 
 			return err
 		}
 		override.remoteFinalReviews = &parsed
+		return nil
+	case "carry_approval_across_base_merge":
+		parsed, err := parseConfigBool(value)
+		if err != nil {
+			safe := false
+			override.carryApprovalAcrossBaseMerge = &safe
+			return err
+		}
+		// A false declared earlier in the section is kept: the carry trusts
+		// an explicit refusal over a later line.
+		if override.carryApprovalAcrossBaseMerge != nil && !*override.carryApprovalAcrossBaseMerge {
+			return nil
+		}
+		override.carryApprovalAcrossBaseMerge = &parsed
 		return nil
 	case "remote_purposes":
 		parsed, err := parseRemoteReviewPurposes(value)

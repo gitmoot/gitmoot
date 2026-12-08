@@ -37,6 +37,10 @@ type ReviewScopeDiff struct {
 	// express in lines (binary, or a patch the forge omitted): any line counts
 	// as inside. A nil map means the prior own diff is unknown.
 	PriorOwnLines map[string][]ReviewLineRange
+	// ModesProven reports that the own patches were compared with their file
+	// modes: the local git instrument keeps mode lines, the compare API does
+	// not. Only a mode-proven diff can authorize a carried approval (#2977).
+	ModesProven bool
 }
 
 // EmptyAfterBaseMerge reports a scope that came out empty only because the

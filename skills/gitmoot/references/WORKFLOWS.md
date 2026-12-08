@@ -161,10 +161,72 @@ doctor` preflights a declared section, key file included.
    follow-up keeps the task in `changes_requested` and records
    `review_skipped_standing_objection`, and PR-comment review replies on the
    pull request with the standing findings (pass `--full` to force a fresh
-   review on the CLI or in a PR comment). Otherwise — for example after an
-   approval, when the base merge touched every open finding's file, or when
-   anything is uncertain — a base-only round is a full review against the merge
-   base. It reports only defects in
+   review on the CLI or in a PR comment). When instead the last verdict
+   approved that head (a whole-head approval whose `tests_run` is not empty,
+   with nothing unsettled or blocking at it) and the repository opted in, the
+   approval carries to the new head. The opt-in is per repository and off by
+   default:
+
+   ```toml
+   [repos."owner/repo".review]
+   carry_approval_across_base_merge = true
+   ```
+
+   Set it only for a repository that lands through a path that tests the tree
+   it lands, such as a merge queue or a merge train. Declare it under the
+   repository's name exactly as gitmoot registers it (the same section the
+   rest of that repository's review policy, such as `blocking_severity`, is
+   read from); a `false` wins over a `true`, whether under another
+   capitalization of the name or earlier in the same section. The
+   key is refused in the global `[review]` section, and the carry is off for
+   every repository while the review config has any invalid declaration (a
+   value that is not a boolean, a bad `blocking_severity`, `execution` or
+   `level` even when a later line fixes it, a `level` in the global
+   `[review]` section, a line without `=`, any key written with a TOML
+   escape, or any line naming
+   `carry_approval_across_base_merge` that is not a plain assignment inside a
+   repository's review section, such as one under a malformed or quoted
+   header), so a broken config never carries. Turning the opt-in off also revokes carries
+   already recorded. The carry runs when the daemon's PR watcher
+   sees the new head of a same-repository pull request (fork pull requests
+   never carry: the watcher's per-head steps skip a head branch outside the
+   repository): it
+   dispatches no review, runs no merge gate, and records
+   `approval_carried_base_merge` on the approving review, once per new head,
+   naming the new head, the approved head and the new merge base. The carry
+   needs all of these: the
+   approved head is an ancestor of the new head and the newest verdict of the
+   pull request, the base branch moved, every one of the pull request's
+   own file patches against the new merge base is identical to the approved
+   one (the same hunks in the same order, base hunks overlapping none, file
+   modes and submodule pins included, so only the daemon's local checkout can
+   prove it; the API fallback never carries), no blocking findings-ledger
+   obligation holds the new head (only a review there discharges one), and
+   the pull request was never retargeted: GitHub's event log for it has no
+   `base_ref_changed` or `automatic_base_change_succeeded` event (an
+   unreadable log counts as retargeted). Retargeting a pull request after a
+   carry records `approval_carry_revoked` on the next poll and voids that
+   carry for good, even if it is retargeted back. After a daemon restart the
+   event log is read again; while it cannot be read the carry is suspended
+   (`approval_carry_suspended`, status back to pending) and it counts again
+   once the log shows no retarget (`approval_carry_resumed`). Any
+   review at the new head, of any purpose or split-review part and in any
+   state (queued, running or cancelled included), decides it instead, and a
+   newer externally driven headless objection voids a recorded carry. The
+   carry posts `gitmoot/review-level` at the new head as
+   `approved (carried from <head>)` (with `folded from changes_requested` too
+   when the carried verdict was a fold); `gitmoot review level` there reads
+   the same. The daemon re-checks a carried head on every poll and posts the
+   status again only when the carry stops or starts counting, so requesting a
+   review at that head, a newer objection or opting out turns it back to
+   pending without waiting for a review to settle. The native merge gate,
+   `/gitmoot merge` included, never accepts a carried approval: it still asks
+   for a review at that head, so a carried head lands through the queue or
+   train the opt-in declares, or a person. A review
+   request on the CLI or in a PR
+   comment still runs. Otherwise — when the base merge touched every open
+   finding's file, or when anything is uncertain — a base-only round is a
+   full review against the merge base. It reports only defects in
    lines the pull request adds or changes; anything else goes under "Outside
    this PR" as P3 at most, never blocks, and is not carried into the next
    round. `--full` re-reads the whole diff.

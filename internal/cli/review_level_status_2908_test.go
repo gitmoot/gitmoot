@@ -4,6 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -143,6 +147,169 @@ func TestReviewLevelStatusKeepsTheFoldMarker2925(t *testing.T) {
 				return nil
 			}); err != nil {
 				t.Fatal(err)
+			}
+		})
+	}
+}
+
+// writeCarryOptIn writes home's config with the #2977 carry opt-in for repo
+// set to value.
+func writeCarryOptIn(t *testing.T, home, repo string, value bool) {
+	t.Helper()
+	file := storeConfigFile(home)
+	if err := os.MkdirAll(filepath.Dir(file), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	body := fmt.Sprintf("[repos.%q.review]\ncarry_approval_across_base_merge = %t\n", repo, value)
+	if err := os.WriteFile(file, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// An approval carried across a base-branch merge (#2977) greens the new head
+// of an opted-in repository, and the status says where it was carried from.
+// Without the recorded carry the head stays pending, and so it does once the
+// repository opts out: the opt-in revokes recorded carries, not just new ones.
+func TestReviewLevelStatusNamesACarriedApproval2977(t *testing.T) {
+	const approved = "0123456789abcdef0123456789abcdef01234567"
+	const merged = "fedcba9876543210fedcba9876543210fedcba98"
+	ctx := context.Background()
+	home := t.TempDir()
+	writeCarryOptIn(t, home, "gitmoot/gitmoot", true)
+	decision := reviewlevel.Decision{Level: reviewlevel.LevelRequired, HeadSHA: merged}
+	if err := withStore(t.TempDir(), func(store *db.Store) error {
+		encoded, err := json.Marshal(workflow.JobPayload{Repo: "gitmoot/gitmoot", PullRequest: 7, HeadSHA: approved,
+			Result: &workflow.AgentResult{Decision: "approved", TestsRun: []string{"go test ./..."}}})
+		if err != nil {
+			return err
+		}
+		if err := store.CreateJob(ctx, db.Job{ID: "review-approved", Agent: "reviewer", Type: "review", State: string(workflow.JobSucceeded), Payload: string(encoded)}); err != nil {
+			return err
+		}
+		if state, description := reviewLevelStatusFromStore(ctx, store, home, "gitmoot/gitmoot", 7, decision); state != "pending" {
+			t.Fatalf("no recorded carry: status %s %q, want pending", state, description)
+		}
+		if err := store.AddJobEvent(ctx, db.JobEvent{JobID: "review-approved", Kind: workflow.ApprovalCarriedEventKind,
+			Message: "head=" + merged + " prior=" + approved + " merge_base=abc: carried"}); err != nil {
+			return err
+		}
+		state, description := reviewLevelStatusFromStore(ctx, store, home, "gitmoot/gitmoot", 7, decision)
+		if want := "; approved (carried from " + approved[:12]; state != "success" || !strings.Contains(description, want) {
+			t.Fatalf("recorded carry: status %s %q, want success containing %q", state, description, want)
+		}
+		writeCarryOptIn(t, home, "gitmoot/gitmoot", false)
+		if state, description := reviewLevelStatusFromStore(ctx, store, home, "gitmoot/gitmoot", 7, decision); state != "pending" {
+			t.Fatalf("opted out: status %s %q, want pending", state, description)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A carried approval that is itself a fold (#2925) keeps both qualifiers: the
+// stored verdict was changes_requested AND it was carried across a base merge.
+func TestReviewLevelStatusKeepsTheFoldOnACarriedApproval2977(t *testing.T) {
+	const approved = "0123456789abcdef0123456789abcdef01234567"
+	const merged = "fedcba9876543210fedcba9876543210fedcba98"
+	ctx := context.Background()
+	home := t.TempDir()
+	writeCarryOptIn(t, home, "gitmoot/gitmoot", true)
+	decision := reviewlevel.Decision{Level: reviewlevel.LevelRequired, HeadSHA: merged}
+	if err := withStore(t.TempDir(), func(store *db.Store) error {
+		encoded, err := json.Marshal(workflow.JobPayload{Repo: "gitmoot/gitmoot", PullRequest: 7, HeadSHA: approved,
+			Result: &workflow.AgentResult{Decision: "changes_requested", Severity: "P2", Summary: "deferred", TestsRun: []string{"go test ./..."},
+				// Round-cap fold (#2925): no open finding still blocks.
+				RoundCap: &workflow.ReviewRoundCap{Round: 6, Cap: 4, Stop: 6, Severity: ""}}})
+		if err != nil {
+			return err
+		}
+		if err := store.CreateJob(ctx, db.Job{ID: "review-folded", Agent: "reviewer", Type: "review", State: string(workflow.JobSucceeded), Payload: string(encoded)}); err != nil {
+			return err
+		}
+		if err := store.AddJobEvent(ctx, db.JobEvent{JobID: "review-folded", Kind: workflow.ApprovalCarriedEventKind,
+			Message: "head=" + merged + " prior=" + approved + " merge_base=abc: carried"}); err != nil {
+			return err
+		}
+		state, description := reviewLevelStatusFromStore(ctx, store, home, "gitmoot/gitmoot", 7, decision)
+		if want := "; approved (folded from changes_requested, carried from " + approved[:12] + ") by "; state != "success" || !strings.Contains(description, want) {
+			t.Fatalf("carried fold: status %s %q, want success containing %q", state, description, want)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// #2977 r6: a carried head usually has review-level history only for the
+// prior head, so its first post goes through the decide path. A failed status
+// write there must read as failed, or the reconciler would remember the head
+// as posted and never retry it.
+func TestReviewLevelPosterReportsAFailedFirstPostAtANewHead2977(t *testing.T) {
+	const merged = "fedcba9876543210fedcba9876543210fedcba98"
+	gh := &reviewLevelFakeGitHub{files: []github.PullRequestFile{{Filename: "README.md", Patch: "+typo"}}}
+	stubReviewLevel(t, gh, &reviewLevelCountingJudge{})
+	home := t.TempDir()
+	var stdout, stderr bytes.Buffer
+	if code := Run([]string{"review", "level", "--home", home, "--repo", "gitmoot/gitmoot", "--pr", "7"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("review level exit %d: %s", code, stderr.String())
+	}
+	gh.heads = map[int64]string{7: merged}
+	if err := withStore(home, func(store *db.Store) error {
+		post := reviewLevelPoster(store, home)
+		posted := len(gh.statuses)
+		gh.failStatuses = 1
+		if post(context.Background(), "gitmoot/gitmoot", 7, merged, "review-approved") {
+			t.Fatal("a failed status write at the new head reported as posted")
+		}
+		if !post(context.Background(), "gitmoot/gitmoot", 7, merged, "review-approved") {
+			t.Fatal("the retry reported a failure")
+		}
+		if added := gh.statuses[posted:]; len(added) != 1 || added[0].SHA != merged {
+			t.Fatalf("statuses after the retry = %+v, want one at %s", added, merged)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// retargetEventsGitHub answers a pull request's event log; the embedded
+// client is never called.
+type retargetEventsGitHub struct {
+	github.Client
+	events []github.IssueEvent
+	err    error
+}
+
+func (f retargetEventsGitHub) ListIssueEvents(context.Context, github.Repository, int64) ([]github.IssueEvent, error) {
+	return f.events, f.err
+}
+
+// #2979: a pull request whose base was ever changed, by a person or by
+// GitHub after the old base was deleted, never carries, and an unreadable
+// event log reads as retargeted.
+func TestPullRequestRetargetedReadsTheEventLog2979(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		events []github.IssueEvent
+		err    error
+		want   bool
+	}{
+		{name: "never retargeted", events: []github.IssueEvent{{Event: "labeled"}, {Event: "head_ref_force_pushed"}}},
+		{name: "retargeted", events: []github.IssueEvent{{Event: "labeled"}, {Event: "base_ref_changed"}}, want: true},
+		{name: "retargeted by GitHub", events: []github.IssueEvent{{Event: "automatic_base_change_succeeded"}}, want: true},
+		{name: "event log unreadable", err: errors.New("HTTP 502"), want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var engine workflow.Engine
+			wirePullRequestRetargeted(&engine, retargetEventsGitHub{events: tc.events, err: tc.err})
+			if engine.PullRequestRetargeted == nil {
+				t.Fatal("no retarget check installed")
+			}
+			got, err := engine.PullRequestRetargeted(context.Background(), "gitmoot/gitmoot", 7)
+			if got != tc.want || (err != nil) != (tc.err != nil) {
+				t.Fatalf("retargeted = %t, %v; want %t", got, err, tc.want)
 			}
 		})
 	}

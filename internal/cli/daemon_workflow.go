@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gitmoot/gitmoot/internal/config"
@@ -79,6 +80,7 @@ func daemonWorkflowEngineForRunner(store *db.Store, gh github.Client, checkout s
 	// Copy the [review] policy resolvers onto the engine.
 	applyReviewPolicy(&engine, rootConfigFile(home))
 	wireReviewPostMergeIssues(&engine, gh)
+	wirePullRequestRetargeted(&engine, gh)
 	// The review-scope seam needs the daemon's CHECKOUT, not just the API client:
 	// no hosted compare response can prove its own file list is the whole range,
 	// so a >300-file follow-up is only scopable by enumerating it with local git.
@@ -90,6 +92,8 @@ func daemonWorkflowEngineForRunner(store *db.Store, gh github.Client, checkout s
 	// consumers, so no future wiring can supply one side and not the other.
 	engine.LedgerResolvers = daemonLedgerResolvers(gh, checkout, runner)
 	if strings.TrimSpace(home) != "" {
+		engine.PostReviewLevel = reviewLevelPoster(store, home)
+		engine.CarriedStatus = daemonCarriedStatusMemo(store)
 		engine.CleanupRetention = func() (time.Duration, error) {
 			return config.LoadDelegationWorktreeTTL(config.Paths{ConfigFile: filepath.Join(home, "config.toml")})
 		}
@@ -624,6 +628,73 @@ func newDaemonPolicyMergeGateForRunner(store *db.Store, gh github.Client, checko
 		// pairing is the one that wedged twice (#1850 R2-F1 and R3-F1).
 		LedgerResolvers: daemonLedgerResolvers(gh, checkout, runner),
 	}
+}
+
+// issueEventLister reads a pull request's event log.
+type issueEventLister interface {
+	ListIssueEvents(ctx context.Context, repo github.Repository, issueNumber int64) ([]github.IssueEvent, error)
+}
+
+// wirePullRequestRetargeted installs the #2979 retarget check from the pull
+// request's event log. A client that cannot read it leaves the check unset,
+// which reads as retargeted, so nothing carries.
+func wirePullRequestRetargeted(engine *workflow.Engine, gh github.Client) {
+	lister, ok := gh.(issueEventLister)
+	if engine == nil || !ok {
+		return
+	}
+	engine.PullRequestRetargeted = func(ctx context.Context, repo string, pullRequest int) (bool, error) {
+		repository, err := github.ParseRepository(repo)
+		if err != nil {
+			return true, err
+		}
+		events, err := lister.ListIssueEvents(ctx, repository, int64(pullRequest))
+		if err != nil {
+			return true, err
+		}
+		return pullRequestEventsRetarget(events), nil
+	}
+}
+
+// pullRequestEventsRetarget reports whether events record a change of the
+// pull request's base branch, by a person or by GitHub after the old base was
+// deleted.
+func pullRequestEventsRetarget(events []github.IssueEvent) bool {
+	for _, event := range events {
+		switch event.Event {
+		case "base_ref_changed", "automatic_base_change_succeeded":
+			return true
+		}
+	}
+	return false
+}
+
+// reviewLevelPoster re-posts gitmoot/review-level at a head from the store,
+// as a settled review would. The #2977 carried-status reconciler calls it,
+// since no review settles at a carried head. home may be the resolved root or
+// the raw --home; jobWorker takes the raw form (#459).
+func reviewLevelPoster(store *db.Store, home string) func(ctx context.Context, repo string, pullRequest int, head string, jobID string) bool {
+	worker := jobWorker{Store: store, ConfigHome: rawHomeFromResolved(home)}
+	return func(ctx context.Context, repo string, pullRequest int, head string, jobID string) bool {
+		repository, err := github.ParseRepository(repo)
+		if err != nil {
+			return true
+		}
+		return worker.refreshReviewLevelStatusAt(ctx, jobID, repository, pullRequest, head)
+	}
+}
+
+// carriedStatusMemos holds one workflow.CarriedStatusMemo per store, because
+// the daemon rebuilds its engine every tick and the memo is what keeps the
+// #2977 reconciler from re-posting an unchanged status on every poll.
+var carriedStatusMemos sync.Map
+
+func daemonCarriedStatusMemo(store *db.Store) *workflow.CarriedStatusMemo {
+	if memo, ok := carriedStatusMemos.Load(store); ok {
+		return memo.(*workflow.CarriedStatusMemo)
+	}
+	memo, _ := carriedStatusMemos.LoadOrStore(store, workflow.NewCarriedStatusMemo())
+	return memo.(*workflow.CarriedStatusMemo)
 }
 
 // daemonLedgerResolvers builds the ONE #1822 ledger resolver value that both the

@@ -200,6 +200,28 @@ type Engine struct {
 	// and re-reviews the full PR at that head, which re-anchors the prior head so
 	// the next round is scoped again.
 	ReviewChangedFiles func(ctx context.Context, repo string, pullRequest int, baseBranch string, previousHead string, currentHead string) (ReviewScopeDiff, error)
+	// PostReviewLevel re-posts gitmoot/review-level at head of repo#pullRequest
+	// from the store, with failures recorded on jobID. The #2977 carried-status
+	// reconciler calls it, since no review settles at a carried head. It
+	// reports false when a retry may succeed. Nil posts nothing.
+	PostReviewLevel func(ctx context.Context, repo string, pullRequest int, head string, jobID string) bool
+	// CarriedStatus remembers what ReconcileCarriedApprovalStatus last posted
+	// per pull request, so a poll posts only on change. It must outlive the
+	// per-tick engine rebuild. Nil reconciles nothing.
+	CarriedStatus *CarriedStatusMemo
+	// CarryApprovalAllowed is the repository's #2977 opt-in
+	// ([repos."o/r".review] carry_approval_across_base_merge). The native merge
+	// gate never accepts a carried approval; the opt-in states that the
+	// repository lands pull requests through a merge queue or train that runs
+	// required CI on the landing tree. Nil allows no carry.
+	CarryApprovalAllowed func(repo string) bool
+	// PullRequestRetargeted reports whether repo#pullRequest's base branch
+	// was ever changed (GitHub's base_ref_changed and
+	// automatic_base_change_succeeded events). An approval of a pull request
+	// that was retargeted at any time never carries (#2979): nothing records
+	// which base a reviewer's diff was against, and two heads compared
+	// against the current base cannot show it. Nil reads as retargeted.
+	PullRequestRetargeted func(ctx context.Context, repo string, pullRequest int) (bool, error)
 }
 
 func (e Engine) block(ctx context.Context, ref taskRef, reason string) error {

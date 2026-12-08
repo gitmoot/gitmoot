@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
@@ -195,6 +196,55 @@ func TestReviewScopeExcludesAFileMovedOnlyByTheBaseMerge(t *testing.T) {
 	}
 	if !slices.Equal(diff.OwnFiles, []string{"y.go", "z.go"}) {
 		t.Fatalf("own files = %v, want y.go and z.go", diff.OwnFiles)
+	}
+}
+
+// #2977 r2: the local instrument is the one that may authorize a carried
+// approval, so it must see a file-mode change: an own file made executable
+// after a base merge is in scope and the diff says its modes were compared.
+func TestReviewScopeSeesAnOwnFileModeChangeAfterABaseMerge(t *testing.T) {
+	r := newOwnScopeRepos(t)
+	r.advanceBase(t)
+	r.mergeBase(t)
+	if err := os.Chmod(filepath.Join(r.origin, "y.go"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	head := r.commit(t, "own y.go executable")
+
+	diff := r.scope(t, r.prev, head)
+	if !diff.ModesProven {
+		t.Fatal("the local scope diff must report that file modes were compared")
+	}
+	if !slices.Equal(diff.ChangedFiles, []string{"y.go"}) {
+		t.Fatalf("scope = %v, want [y.go]: its mode changed after the approved head", diff.ChangedFiles)
+	}
+}
+
+// #2977 r3: a carried approval rests on the own diff being empty, so the
+// checkout's diff.ignoreSubmodules must not hide an own submodule pin change
+// made after a base merge.
+func TestReviewScopeSeesAnOwnSubmodulePinChangeDespiteIgnoreSubmodules(t *testing.T) {
+	r := newOwnScopeRepos(t)
+	runGit(t, r.checkout, "config", "diff.ignoreSubmodules", "all")
+	runGit(t, r.origin, "config", "diff.ignoreSubmodules", "all")
+	pin := func(sha string) {
+		runGit(t, r.origin, "update-index", "--add", "--cacheinfo", "160000,"+sha+",sub")
+	}
+	pin("1111111111111111111111111111111111111111")
+	runGit(t, r.origin, "commit", "-q", "-m", "pin sub")
+	r.prev = strings.TrimSpace(runGitOutput(t, r.origin, "rev-parse", "HEAD"))
+	r.advanceBase(t)
+	r.mergeBase(t)
+	pin("2222222222222222222222222222222222222222")
+	runGit(t, r.origin, "commit", "-q", "-m", "repin sub")
+	head := strings.TrimSpace(runGitOutput(t, r.origin, "rev-parse", "HEAD"))
+
+	diff := r.scope(t, r.prev, head)
+	if diff.EmptyAfterBaseMerge() {
+		t.Fatal("an own submodule pin change after the base merge must not read as an empty own diff")
+	}
+	if !slices.Equal(diff.ChangedFiles, []string{"sub"}) {
+		t.Fatalf("scope = %v, want [sub]: its pin changed after the approved head", diff.ChangedFiles)
 	}
 }
 

@@ -124,10 +124,19 @@ func runReviewLevel(args []string, stdout, stderr io.Writer) int {
 // the commit status. `review level` and the hub API both call it; warnings
 // about the log and the status go to warn and do not fail the decision.
 func decideReviewLevel(ctx context.Context, home string, repo github.Repository, pr int, warn io.Writer) (reviewlevel.Decision, error) {
+	decision, _, err := decideAndPostReviewLevel(ctx, home, repo, pr, warn)
+	return decision, err
+}
+
+// decideAndPostReviewLevel is decideReviewLevel that also reports whether the
+// status is settled: false when it should have been posted and was not, so a
+// caller that retries (the #2977 carried-status reconciler) can tell a warning
+// from a post.
+func decideAndPostReviewLevel(ctx context.Context, home string, repo github.Repository, pr int, warn io.Writer) (reviewlevel.Decision, bool, error) {
 	gh := newReviewLevelGitHubClient()
 	pull, err := gh.GetPullRequest(ctx, repo, int64(pr))
 	if err != nil {
-		return reviewlevel.Decision{}, err
+		return reviewlevel.Decision{}, false, err
 	}
 	input := reviewlevel.Input{Repo: repo.FullName(), PR: pr, Title: pull.Title, HeadSHA: pull.HeadSHA}
 	configured, err := configuredReviewLevel(home, repo.FullName())
@@ -140,7 +149,7 @@ func decideReviewLevel(ctx context.Context, home string, repo github.Repository,
 		// A configured level needs neither the diff nor JEV.
 		files, err := gh.ListPullRequestFiles(ctx, repo, int64(pr))
 		if err != nil {
-			return reviewlevel.Decision{}, err
+			return reviewlevel.Decision{}, false, err
 		}
 		for _, file := range files {
 			input.Files = append(input.Files, reviewlevel.File{Path: file.Filename, Patch: file.Patch})
@@ -156,14 +165,15 @@ func decideReviewLevel(ctx context.Context, home string, repo github.Repository,
 		fmt.Fprintf(warn, "warning: the decision was not saved to %s: %s\n", reviewLevelLogName, decision.Reason)
 	}
 	if !publish {
-		return decision, nil
+		// Unpublished on a lock or write failure is retryable, not posted.
+		return decision, err == nil, nil
 	}
 	// The head shows the strictest open pull request's decision there, judged
 	// for that pull request (#2908); an unreadable sibling leaves it as it is.
 	shown, shownPR, err := sharedHeadReviewLevel(ctx, gh, home, repo, pr, decision)
 	if err != nil {
 		fmt.Fprintf(warn, "warning: left the %s status as it is: %v\n", reviewLevelStatusContext, err)
-		return decision, nil
+		return decision, false, nil
 	}
 	state, description := reviewLevelStatus(ctx, home, repo.FullName(), shownPR, shown)
 	if _, err := gh.CreateCommitStatus(ctx, github.CommitStatusInput{
@@ -174,8 +184,9 @@ func decideReviewLevel(ctx context.Context, home string, repo github.Repository,
 		Description: description,
 	}); err != nil {
 		fmt.Fprintf(warn, "warning: could not post %s status: %v\n", reviewLevelStatusContext, err)
+		return decision, false, nil
 	}
-	return decision, nil
+	return decision, true, nil
 }
 
 // reviewLevelStatus is the gitmoot/review-level state and description for
@@ -205,8 +216,16 @@ func reviewLevelStatusFromStore(ctx context.Context, store *db.Store, home, repo
 	jobs, err := store.ListReviewJobsForPullRequest(ctx, repo, pr)
 	var approval workflow.HeadApproval
 	if err == nil {
-		severity := loadReviewConfigFile(storeConfigFile(home)).For(repo).BlockingSeverity
-		approval, err = workflow.ReviewApprovalAtHead(jobs, repo, pr, decision.HeadSHA, severity)
+		cfg := loadReviewConfigFile(storeConfigFile(home))
+		severity := cfg.For(repo).BlockingSeverity
+		// A recorded carry counts only while the repository still opts in
+		// (#2977): turning the opt-in off revokes every carry, not just new
+		// ones. An exact-head approval never depends on it.
+		if cfg.CarryApprovalAcrossBaseMerge(repo) {
+			approval, err = workflow.ReviewApprovalAtHeadOrCarried(ctx, jobs, repo, pr, decision.HeadSHA, severity, store.ListJobEvents)
+		} else {
+			approval, err = workflow.ReviewApprovalAtHead(jobs, repo, pr, decision.HeadSHA, severity)
+		}
 	}
 	description = reviewLevelStatusDescription(decision)
 	switch {
@@ -218,8 +237,18 @@ func reviewLevelStatusFromStore(ctx context.Context, store *db.Store, home, repo
 		// limit the marker is kept whole: the level description gives way first,
 		// then the variable-length job ID.
 		approved := "; approved by "
-		if approval.Folded {
+		switch {
+		case approval.CarriedFrom != "" && approval.Folded:
+			// Both facts stand (#2977, #2925): the stored verdict was
+			// changes_requested, and it was carried across a base merge.
+			approved = "; approved (folded from changes_requested, carried from " + shortSHA(approval.CarriedFrom) + ") by "
+		case approval.CarriedFrom != "":
+			// Carried across a base-branch merge (#2977): say so, and from where.
+			approved = "; approved (carried from " + shortSHA(approval.CarriedFrom) + ") by "
+		case approval.Folded:
 			approved = "; approved (folded from changes_requested) by "
+		}
+		if approval.Folded || approval.CarriedFrom != "" {
 			if room := statusDescriptionLimit - len(approved); len(description) > room {
 				description = description[:room]
 			}
@@ -247,44 +276,59 @@ func (w jobWorker) refreshReviewLevelStatus(ctx context.Context, job db.Job, pay
 	default:
 		return
 	}
-	head := strings.TrimSpace(payload.HeadSHA)
+	w.refreshReviewLevelStatusAt(ctx, job.ID, repo, payload.PullRequest, payload.HeadSHA)
+}
+
+// refreshReviewLevelStatusAt is refreshReviewLevelStatus for head of
+// repo#pullRequest, with failures recorded on jobID. The #2977 carried-status
+// reconciler re-posts through it, since no review settles at a carried head.
+// It reports false when a read or the post failed and a retry may succeed,
+// and true once the status is posted or there is nothing to post.
+func (w jobWorker) refreshReviewLevelStatusAt(ctx context.Context, jobID string, repo github.Repository, pullRequest int, head string) bool {
+	head = strings.TrimSpace(head)
 	if head == "" {
-		return
+		return true
 	}
-	history, err := reviewLevelHistory(w.ConfigHome, repo.FullName(), payload.PullRequest)
+	history, err := reviewLevelHistory(w.ConfigHome, repo.FullName(), pullRequest)
 	if err != nil {
-		return
+		return false
 	}
 	entry, ok := latestReviewLevelEntryAtHead(history, head)
 	if !ok {
 		if len(history) == 0 {
-			return
+			return true
 		}
 		// Only a review of the pull request's current head decides its level
 		// again. A review of a superseded head (cancelled, failed, or raced by
 		// a push) costs this one lookup and decides nothing: otherwise every
 		// such settle would re-judge and re-post the current head.
-		pull, err := newReviewLevelGitHubClient().GetPullRequest(ctx, repo, int64(payload.PullRequest))
+		pull, err := newReviewLevelGitHubClient().GetPullRequest(ctx, repo, int64(pullRequest))
 		if err != nil {
-			_ = w.Store.AddJobEvent(ctx, db.JobEvent{JobID: job.ID, Kind: "review_level_status_failed", Message: err.Error()})
-			return
+			_ = w.Store.AddJobEvent(ctx, db.JobEvent{JobID: jobID, Kind: "review_level_status_failed", Message: err.Error()})
+			return false
 		}
 		if !strings.EqualFold(strings.TrimSpace(pull.HeadSHA), head) {
-			return
+			return true
 		}
-		if _, err := decideReviewLevel(ctx, w.ConfigHome, repo, payload.PullRequest, io.Discard); err != nil {
-			_ = w.Store.AddJobEvent(ctx, db.JobEvent{JobID: job.ID, Kind: "review_level_status_failed", Message: err.Error()})
+		var warnings strings.Builder
+		_, posted, err := decideAndPostReviewLevel(ctx, w.ConfigHome, repo, pullRequest, &warnings)
+		if err != nil {
+			_ = w.Store.AddJobEvent(ctx, db.JobEvent{JobID: jobID, Kind: "review_level_status_failed", Message: err.Error()})
+			return false
 		}
-		return
+		if !posted {
+			_ = w.Store.AddJobEvent(ctx, db.JobEvent{JobID: jobID, Kind: "review_level_status_failed", Message: strings.TrimSpace(warnings.String())})
+		}
+		return posted
 	}
 	if entry.Level != reviewlevel.LevelRequired {
-		return
+		return true
 	}
 	gh := newReviewLevelGitHubClient()
-	shown, shownPR, err := sharedHeadReviewLevel(ctx, gh, w.ConfigHome, repo, payload.PullRequest, entry.Decision)
+	shown, shownPR, err := sharedHeadReviewLevel(ctx, gh, w.ConfigHome, repo, pullRequest, entry.Decision)
 	if err != nil {
-		_ = w.Store.AddJobEvent(ctx, db.JobEvent{JobID: job.ID, Kind: "review_level_status_failed", Message: err.Error()})
-		return
+		_ = w.Store.AddJobEvent(ctx, db.JobEvent{JobID: jobID, Kind: "review_level_status_failed", Message: err.Error()})
+		return false
 	}
 	state, description := reviewLevelStatusFromStore(ctx, w.Store, w.ConfigHome, repo.FullName(), shownPR, shown)
 	if _, err := gh.CreateCommitStatus(ctx, github.CommitStatusInput{
@@ -294,8 +338,10 @@ func (w jobWorker) refreshReviewLevelStatus(ctx context.Context, job db.Job, pay
 		Context:     reviewLevelStatusContext,
 		Description: description,
 	}); err != nil {
-		_ = w.Store.AddJobEvent(ctx, db.JobEvent{JobID: job.ID, Kind: "review_level_status_failed", Message: err.Error()})
+		_ = w.Store.AddJobEvent(ctx, db.JobEvent{JobID: jobID, Kind: "review_level_status_failed", Message: err.Error()})
+		return false
 	}
+	return true
 }
 
 // statusDescriptionLimit is GitHub's commit status description limit.
