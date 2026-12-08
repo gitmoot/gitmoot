@@ -316,12 +316,14 @@ func parseCarryDeclarations(content []byte) (carryTrue, carryVeto map[string]boo
 	if err != nil {
 		return nil, nil, false
 	}
-	// A table array under repos makes every later [repos.<name>.review]
-	// heading a subtable of an array element, whose own heading does not
-	// say so: no declaration there is a repository's.
+	// A table array whose name is a prefix of a declaration's table (repos,
+	// repos.<name> or the review table itself) makes that table a subtable
+	// of an array element, whose own heading does not say so: such a
+	// declaration is no repository's. Unrelated table arrays do not matter.
+	var arrays []parser.Key
 	for _, section := range doc.Sections {
-		if heading := section.Heading; heading != nil && heading.IsArray && len(heading.Name) > 0 && heading.Name[0] == "repos" {
-			return nil, nil, false
+		if heading := section.Heading; heading != nil && heading.IsArray {
+			arrays = append(arrays, heading.Name)
 		}
 	}
 	carryTrue, carryVeto, ok = map[string]bool{}, map[string]bool{}, true
@@ -342,9 +344,9 @@ func parseCarryDeclarations(content []byte) (carryTrue, carryVeto map[string]boo
 			value = token.String()
 		}
 		heading := entry.Section.Heading
-		plain := heading != nil && !heading.IsArray && heading.Name.Equals(key[:3]) && len(entry.KeyValue.Name) == 1
+		plain := heading != nil && heading.Name.Equals(key[:3]) && len(entry.KeyValue.Name) == 1
 		switch {
-		case heading != nil && heading.IsArray:
+		case slices.ContainsFunc(arrays, func(array parser.Key) bool { return array.IsPrefixOf(key[:3]) }):
 			ok = false
 		case value == "false":
 			carryVeto[strings.ToLower(key[1])] = true

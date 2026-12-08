@@ -204,7 +204,8 @@ func TestCarryApprovalAllowedOnlyOnAnExplicitRepoOptIn(t *testing.T) {
 		"exact-name true only inside a string": {"note = '''\n[repos.\"jerryfane/efm\".review]\ncarry_approval_across_base_merge = true\n# '''\n[repos.\"JerryFane/EFM\".review]\ncarry_approval_across_base_merge = true\n", "jerryfane/efm"},
 		// r4: after a table array under repos, a review heading belongs to
 		// an array element.
-		"review table of an array element": {"[[repos]]\nname = \"x\"\n[repos.\"jerryfane/efm\".review]\ncarry_approval_across_base_merge = true\n", "jerryfane/efm"},
+		"review table of an array element":   {"[[repos]]\nname = \"x\"\n[repos.\"jerryfane/efm\".review]\ncarry_approval_across_base_merge = true\n", "jerryfane/efm"},
+		"review table of a repository array": {"[[repos.\"jerryfane/efm\"]]\nname = \"x\"\n[repos.\"jerryfane/efm\".review]\ncarry_approval_across_base_merge = true\n", "jerryfane/efm"},
 	} {
 		if allowed(tc.body, tc.repo) {
 			t.Fatalf("%s: carry allowed on %s", name, tc.repo)
@@ -223,6 +224,8 @@ func TestCarryApprovalAllowedOnlyOnAnExplicitRepoOptIn(t *testing.T) {
 		// the key, declare nothing.
 		"\n[repos.\"jerryfane/other\".workspace]\nrequire = [\"test -f \\\"${HOME}/.cache/toolchain/version\\\"\"]\n",
 		"\n[repos.\"jerryfane/other\"]\nmetadata = { command = \"echo \\\"hello\\\"\" }\n",
+		// A table array that is no ancestor of a review table.
+		"\n[[repos.\"jerryfane/other\".hooks]]\nname = \"x\"\n",
 		"\n# carry_approval_across_base_merge = false is the default\n",
 	} {
 		if !allowed(optIn+body, "jerryfane/efm") {
