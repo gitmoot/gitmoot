@@ -3,6 +3,7 @@
 package sandbox
 
 import (
+	"io"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -78,5 +79,38 @@ func TestSandboxExecRelaysTerminationIntoThePIDNamespaceE2E(t *testing.T) {
 	err = seat.Wait()
 	if !strings.Contains(string(rest[:m]), "got-term") || seat.ProcessState.ExitCode() != 7 {
 		t.Fatalf("SIGTERM not relayed: output %q, exit %d, err %v", rest[:m], seat.ProcessState.ExitCode(), err)
+	}
+}
+
+// The worker cancels with a signal to the seat's whole process group. The
+// runtime must get it once, as it did when sandbox-exec exec'd it: a runtime
+// that reads a second SIGTERM as "force quit" would skip its graceful shutdown.
+func TestSandboxExecDeliversAGroupSignalToTheRuntimeOnceE2E(t *testing.T) {
+	requireLandlockABI(t)
+	gitmoot := buildGitmootBinary(t)
+	seat := exec.Command(gitmoot, "sandbox-exec", "--write", t.TempDir(), "--", "/bin/sh", "-c",
+		`trap 'echo got-term' TERM; echo ready; sleep 30 & wait; sleep 2 & wait; sleep 2 & wait; exit 7`)
+	seat.Dir = t.TempDir()
+	seat.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	out, err := seat.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := seat.Start(); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 64)
+	n, _ := out.Read(buf)
+	if !strings.Contains(string(buf[:n]), "ready") {
+		_ = syscall.Kill(-seat.Process.Pid, syscall.SIGKILL)
+		t.Fatalf("seat did not start: %q", buf[:n])
+	}
+	if err := syscall.Kill(-seat.Process.Pid, syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	rest, _ := io.ReadAll(out)
+	err = seat.Wait()
+	if got := strings.Count(string(rest), "got-term"); got != 1 || seat.ProcessState.ExitCode() != 7 {
+		t.Fatalf("runtime got SIGTERM %d times, want 1: output %q, exit %d, err %v", got, rest, seat.ProcessState.ExitCode(), err)
 	}
 }

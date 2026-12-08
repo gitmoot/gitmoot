@@ -95,7 +95,7 @@ func runSandboxExec(args []string, _ io.Writer, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "sandbox-exec requires -- <command> [args...]")
 		return 2
 	}
-	if *pidNSInit || (!*inPIDNS && !*noExecutionChild) {
+	if *pidNSInit || (!*inPIDNS && !*noExecutionChild && os.Geteuid() == 0) {
 		self, selfErr := os.Executable()
 		if selfErr != nil {
 			fmt.Fprintf(stderr, "sandbox-exec: resolve self: %v\n", selfErr)
@@ -106,8 +106,9 @@ func runSandboxExec(args []string, _ io.Writer, stderr io.Writer) int {
 		if *pidNSInit {
 			code, err = sandbox.PIDNamespaceInit(self, argv)
 		} else {
-			// The runtime gets its own PID namespace before any other step, so
-			// it can signal nothing outside the seat (see sandbox.RunInPIDNamespace).
+			// A root runtime gets its own PID namespace before any other step,
+			// so it can signal nothing outside the seat (see
+			// sandbox.RunInPIDNamespace).
 			code, err = sandbox.RunInPIDNamespace(self, append([]string{"sandbox-exec", "--pid-ns-init", "--", "sandbox-exec", "--in-pid-ns"}, args...))
 		}
 		if err != nil {

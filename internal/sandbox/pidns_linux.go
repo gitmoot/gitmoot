@@ -32,26 +32,32 @@ import (
 // When the init dies, for any reason including SIGKILL of the worker's process
 // group, the kernel kills every process in the namespace: nothing outlives it.
 //
+// Each signal reaches the seat once. The init gets its own process group, so
+// the worker's group signal reaches only the host side, which forwards it to
+// the init; the init forwards it with kill(-1), which inside the namespace
+// reaches every seat process but itself, as the group signal did before.
+//
 // The namespace also gets its own mount namespace with a fresh /proc, so /proc
 // describes the seat's processes, not the host's: the sandbox's own /proc/<pid>
 // grants then name the seat's processes, and the runtime cannot list host ones.
+//
+// Only root gets the namespace. Creating it needs CAP_SYS_ADMIN, which a
+// non-root caller could get only from a user namespace that many distributions
+// strip of capabilities, and a non-root seat already cannot signal another
+// user's processes.
 
 // RunInPIDNamespace starts self with args as the init of a new PID and mount
 // namespace and relays signals to it until it exits, returning its exit code.
-// As root it needs only CLONE_NEWPID and CLONE_NEWNS; any other user also gets
-// a user namespace that maps its own uid and gid to themselves, so file access
-// is unchanged. It fails closed: a seat that cannot be isolated does not run.
+// It needs root. It fails closed: a seat that cannot be isolated does not run.
 func RunInPIDNamespace(self string, args []string) (int, error) {
-	attr := &syscall.SysProcAttr{Cloneflags: syscall.CLONE_NEWPID | syscall.CLONE_NEWNS, Pdeathsig: syscall.SIGKILL}
-	if uid, gid := os.Getuid(), os.Getgid(); uid != 0 {
-		attr.Cloneflags |= syscall.CLONE_NEWUSER
-		attr.UidMappings = []syscall.SysProcIDMap{{ContainerID: uid, HostID: uid, Size: 1}}
-		attr.GidMappings = []syscall.SysProcIDMap{{ContainerID: gid, HostID: gid, Size: 1}}
-	}
 	cmd := exec.Command(self, args...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
-	cmd.SysProcAttr = attr
-	code, err := runRelaying(cmd)
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		Cloneflags: syscall.CLONE_NEWPID | syscall.CLONE_NEWNS,
+		Setpgid:    true,
+		Pdeathsig:  syscall.SIGKILL,
+	}
+	code, err := runRelaying(cmd, func(sig syscall.Signal) { _ = cmd.Process.Signal(sig) })
 	if err != nil {
 		return code, fmt.Errorf("isolate the runtime in its own PID namespace: %w", err)
 	}
@@ -77,13 +83,13 @@ func PIDNamespaceInit(self string, childArgs []string) (int, error) {
 	cmd := exec.Command(self, childArgs...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
-	return runRelaying(cmd)
+	return runRelaying(cmd, func(sig syscall.Signal) { _ = syscall.Kill(-1, sig) })
 }
 
-// runRelaying starts cmd, forwards SIGTERM, SIGINT, SIGHUP and SIGQUIT to it
-// and waits for it. Waiting on any child also reaps the orphans that reparent
-// to a namespace's pid 1; only the relayed child's status is the result.
-func runRelaying(cmd *exec.Cmd) (int, error) {
+// runRelaying starts cmd, passes SIGTERM, SIGINT, SIGHUP and SIGQUIT to
+// forward and waits for cmd. Waiting on any child also reaps the orphans that
+// reparent to a namespace's pid 1; only cmd's status is the result.
+func runRelaying(cmd *exec.Cmd, forward func(syscall.Signal)) (int, error) {
 	// Pdeathsig fires when the creating thread exits, so keep it alive for the
 	// child's whole life.
 	runtime.LockOSThread()
@@ -96,7 +102,7 @@ func runRelaying(cmd *exec.Cmd) (int, error) {
 	}
 	go func() {
 		for sig := range signals {
-			_ = cmd.Process.Signal(sig)
+			forward(sig.(syscall.Signal))
 		}
 	}()
 	child := cmd.Process.Pid
