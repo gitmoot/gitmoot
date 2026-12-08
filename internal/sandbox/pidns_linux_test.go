@@ -123,37 +123,35 @@ func TestSandboxExecDeliversAGroupSignalToTheRuntimeOnceE2E(t *testing.T) {
 func TestSandboxExecSIGKILLEndsTheNamespaceE2E(t *testing.T) {
 	requirePIDNamespaceLaunch(t)
 	gitmoot := buildGitmootBinary(t)
-	marker := "3" + strconv.Itoa(os.Getpid()%100000+100000)
-	seat := exec.Command(gitmoot, "sandbox-exec", "--write", t.TempDir(), "--", "/bin/sh", "-c",
-		`echo ready; exec sleep `+marker)
+	// A fractional duration makes the command line unique to this run and
+	// bounds the fixture's life if teardown ever fails.
+	marker := "90." + strconv.Itoa(os.Getpid()) + strconv.FormatInt(time.Now().UnixNano()%1000000, 10)
+	cmdline := "sleep\x00" + marker + "\x00"
+	seat := exec.Command(gitmoot, "sandbox-exec", "--write", t.TempDir(), "--", "/bin/sh", "-c", "exec sleep "+marker)
 	seat.Dir = t.TempDir()
-	out, err := seat.StdoutPipe()
-	if err != nil {
-		t.Fatal(err)
-	}
 	if err := seat.Start(); err != nil {
 		t.Fatal(err)
 	}
-	buf := make([]byte, 64)
-	n, _ := out.Read(buf)
-	if !strings.Contains(string(buf[:n]), "ready") {
-		_ = seat.Process.Kill()
-		t.Fatalf("seat did not start: %q", buf[:n])
+	t.Cleanup(func() { _ = seat.Process.Kill(); _ = seat.Wait() })
+	// The runtime is ready once the exec'ed fixture itself is visible.
+	var pids []string
+	for deadline := time.Now().Add(10 * time.Second); len(pids) == 0 && time.Now().Before(deadline); {
+		if pids = processesRunning(t, cmdline); len(pids) == 0 {
+			time.Sleep(20 * time.Millisecond)
+		}
 	}
-	if pids := processesRunning(t, "sleep\x00"+marker+"\x00"); len(pids) != 1 {
-		_ = seat.Process.Kill()
+	if len(pids) != 1 {
 		t.Fatalf("seat runtime pids = %v, want exactly one", pids)
 	}
 	_ = seat.Process.Kill()
 	_ = seat.Wait()
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		if len(processesRunning(t, "sleep\x00"+marker+"\x00")) == 0 {
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); {
+		if len(processesRunning(t, cmdline)) == 0 {
 			return
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	t.Fatalf("seat runtime survived SIGKILL of sandbox-exec: %v", processesRunning(t, "sleep\x00"+marker+"\x00"))
+	t.Fatalf("seat runtime survived SIGKILL of sandbox-exec: %v", processesRunning(t, cmdline))
 }
 
 // processesRunning returns the host pids whose full command line is cmdline.

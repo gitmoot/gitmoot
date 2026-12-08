@@ -41,7 +41,9 @@ What gitmoot enforces today, and what a seat must not work around.
   any host process (`kill -1` reaches only the seat), and everything it started
   dies with it. If the namespace cannot be created, the run fails instead of
   running unisolated. A non-root daemon's seats get no namespace; they cannot
-  signal other users' processes, but can signal the daemon user's own.
+  signal other users' processes, but can signal the daemon user's own. A
+  namespaced runtime killed by a signal is reported as exit `128+N` (for
+  example 143 for SIGTERM) rather than as a signal.
 - A review seat gets no GitHub credential. The host fetches the exact-head CI
   check runs (and failing job log tails) with its own credentials and appends
   them to the review prompt.
