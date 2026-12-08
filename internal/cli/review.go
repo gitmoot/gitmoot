@@ -121,6 +121,8 @@ func runReview(args []string, stdout, stderr io.Writer) int {
 		return runReviewStatus(args[1:], stdout, stderr)
 	case "level":
 		return runReviewLevel(args[1:], stdout, stderr)
+	case "prioritize":
+		return runReviewPrioritize(args[1:], stdout, stderr)
 	default:
 		fmt.Fprintf(stderr, "unknown review subcommand %q\n\n", args[0])
 		printReviewUsage(stderr)
@@ -138,6 +140,7 @@ func printReviewUsage(w io.Writer) {
 	fmt.Fprintln(w, "  gitmoot review watch <id> [--poll 1s] [--json] [--transcript [--log-path path] [--runtime runtime]]")
 	fmt.Fprintln(w, "  gitmoot review cancel <id>")
 	fmt.Fprintln(w, "  gitmoot review cancel --state blocked [--older-than 168h|7d] [--repo owner/repo] [--reviewer name] [--yes]")
+	fmt.Fprintln(w, "  gitmoot review prioritize <id> [--role ROLE] [--home DIR]")
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "request routes one independent review of the pull request's current (or --head) commit.")
 	fmt.Fprintln(w, "Gitmoot picks a review-capable reviewer (or --reviewer), runs it on omp with the [review_router] model pool")
@@ -157,6 +160,9 @@ func printReviewUsage(w io.Writer) {
 	fmt.Fprintln(w, "the pull request's merge base, so files a merge of the base branch brought in are not in")
 	fmt.Fprintln(w, "it. Findings outside the pull request's own diff never block and are not carried forward.")
 	fmt.Fprintln(w, "--full re-reads the whole diff instead.")
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, "prioritize moves a queued review ahead of its repo's other queued jobs, first-moved first,")
+	fmt.Fprintln(w, "and records who moved it (event priority_bumped). Other repos keep their place in the queue.")
 }
 
 type reviewRequestOptions struct {

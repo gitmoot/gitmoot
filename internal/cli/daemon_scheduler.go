@@ -3055,7 +3055,9 @@ func listPendingQueuedJobs(ctx context.Context, worker jobWorker, repoFilter str
 		}
 		pending = append(pending, job)
 	}
-	return pending, nil
+	// #3012: bumps reorder only the eligible jobs, so a bumped job a filter above
+	// held takes no slot from its repo's eligible work.
+	return orderBumpedQueuedJobs(ctx, worker.Store, pending)
 }
 
 // runQueuedJobsForRepoPool is the opt-in (--scheduler=pool) continuous scheduler

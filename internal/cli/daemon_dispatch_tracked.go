@@ -205,14 +205,19 @@ type hostSlotHold struct {
 // at registration.
 const hostSlotHoldRetention = 10 * time.Minute
 
-// queueOrder is a queued job's place in the queue, the order listQueuedJobsSQL
-// reads it in: created_at, then rowid.
+// queueOrder is a queued job's place in the queue: the order listQueuedJobsSQL
+// reads it in (created_at, then rowid), except that a job a priority bump
+// moved (#3012, orderBumpedQueuedJobs) takes the place of the slot it moved
+// into, so its repo competes across repos at the same age as without the bump.
 type queueOrder struct {
 	createdAt string
 	seq       int64
 }
 
 func jobQueueOrder(job db.Job) queueOrder {
+	if job.QueueSlotSeq != 0 {
+		return queueOrder{createdAt: job.QueueSlotCreatedAt, seq: job.QueueSlotSeq}
+	}
 	return queueOrder{createdAt: job.CreatedAt, seq: job.QueueSeq}
 }
 
