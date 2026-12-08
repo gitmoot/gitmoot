@@ -57,22 +57,47 @@ func carriedApprovalEventHead(message string) string {
 // recorded carry for that head no longer counts.
 const ApprovalCarryRevokedEventKind = "approval_carry_revoked"
 
-// carryHeldFor reports whether events record a carry for head that has not
-// been revoked.
-func carryHeldFor(events []db.JobEvent, head string) bool {
-	carried := false
+// ApprovalCarrySuspendedEventKind and ApprovalCarryResumedEventKind bracket a
+// stretch in which a recorded carry for a head could not be confirmed (the
+// pull request's event log was unreadable): the carry does not count while
+// suspended, and counts again once resumed, unless revoked meanwhile. Their
+// messages start "head=<sha> ".
+const (
+	ApprovalCarrySuspendedEventKind = "approval_carry_suspended"
+	ApprovalCarryResumedEventKind   = "approval_carry_resumed"
+)
+
+// carryState is what events record about a carry for head: recorded, revoked
+// for good, and whether its newest suspension is still open.
+type carryState struct {
+	recorded, revoked, suspended bool
+}
+
+func carryStateFor(events []db.JobEvent, head string) carryState {
+	var state carryState
 	for _, event := range events {
 		if carriedApprovalEventHead(event.Message) != head {
 			continue
 		}
 		switch event.Kind {
 		case ApprovalCarriedEventKind:
-			carried = true
+			state.recorded = true
 		case ApprovalCarryRevokedEventKind:
-			return false
+			state.revoked = true
+		case ApprovalCarrySuspendedEventKind:
+			state.suspended = true
+		case ApprovalCarryResumedEventKind:
+			state.suspended = false
 		}
 	}
-	return carried
+	return state
+}
+
+// carryHeldFor reports whether events record a carry for head that is
+// neither revoked nor suspended.
+func carryHeldFor(events []db.JobEvent, head string) bool {
+	state := carryStateFor(events, head)
+	return state.recorded && !state.revoked && !state.suspended
 }
 
 // ResolveCarriedApproval runs the #2977 proof for headSHA. Any error or
@@ -317,21 +342,33 @@ func (e Engine) ReconcileCarriedApprovalStatus(ctx context.Context, repo string,
 	if base := strings.TrimSpace(baseBranch); base != "" && entry.base != base {
 		// The base differs from the one the carry was seen under, or the
 		// carry was recorded before this process started: only a pull
-		// request never retargeted keeps it.
-		retargeted := entry.base != ""
+		// request never retargeted keeps it. An unreadable event log
+		// suspends the carry until a later poll can confirm it.
+		retargeted, confirmed := entry.base != "", true
+		var err error
 		if !retargeted {
-			var err error
 			if retargeted, err = e.pullRequestRetargeted(ctx, repo, pullRequest); err != nil {
-				return err
+				retargeted, confirmed = false, false
 			}
 		}
-		if retargeted {
-			if err := revokeCarry(ctx, e.Store, entry.recordJob, head, base); err != nil {
-				return err
-			}
+		switch {
+		case retargeted:
+			err = markCarry(ctx, e.Store, entry.recordJob, head, ApprovalCarryRevokedEventKind,
+				fmt.Sprintf("the pull request was retargeted (it now targets %s), so the approval was not reviewed against its base; the carried approval no longer holds", base))
+		case !confirmed:
+			err = markCarry(ctx, e.Store, entry.recordJob, head, ApprovalCarrySuspendedEventKind,
+				"the pull request's event log could not be read, so whether it was retargeted is unknown; the carried approval does not count until it is")
+		default:
+			err = markCarry(ctx, e.Store, entry.recordJob, head, ApprovalCarryResumedEventKind,
+				"the pull request was never retargeted; the carried approval counts")
 		}
-		entry.base = base
-		e.CarriedStatus.put(repo, pullRequest, entry)
+		if err != nil {
+			return err
+		}
+		if confirmed {
+			entry.base = base
+			e.CarriedStatus.put(repo, pullRequest, entry)
+		}
 	}
 	carried := false
 	if e.CarryApprovalAllowed != nil && e.CarryApprovalAllowed(repo) {
@@ -358,24 +395,23 @@ func (e Engine) ReconcileCarriedApprovalStatus(ctx context.Context, repo string,
 	return nil
 }
 
-// revokeCarry records ApprovalCarryRevokedEventKind on recordJob for head once
-// the pull request is found retargeted, so the carry is void for good: the
-// standing head then needs its own review, even if the pull request is
-// retargeted back.
-func revokeCarry(ctx context.Context, store *db.Store, recordJob, head, base string) error {
+// markCarry records kind (ApprovalCarryRevokedEventKind, or the suspended or
+// resumed kind) for head on recordJob when it changes the carry's state: a
+// revocation is for good, so the standing head then needs its own review even
+// if the pull request is retargeted back; a suspension holds until a resume.
+func markCarry(ctx context.Context, store *db.Store, recordJob, head, kind, reason string) error {
 	events, err := store.ListJobEvents(ctx, recordJob)
 	if err != nil {
 		return err
 	}
 	head = strings.ToLower(head)
-	if !carryHeldFor(events, head) {
+	state := carryStateFor(events, head)
+	if !state.recorded || state.revoked ||
+		kind == ApprovalCarrySuspendedEventKind && state.suspended ||
+		kind == ApprovalCarryResumedEventKind && !state.suspended {
 		return nil
 	}
-	return store.AddJobEvent(ctx, db.JobEvent{
-		JobID:   recordJob,
-		Kind:    ApprovalCarryRevokedEventKind,
-		Message: fmt.Sprintf("head=%s base=%s: the pull request was retargeted (it now targets %s), so the approval was not reviewed against its base; the carried approval no longer holds", head, base, firstNonEmptyString(base, "an unknown base")),
-	})
+	return store.AddJobEvent(ctx, db.JobEvent{JobID: recordJob, Kind: kind, Message: fmt.Sprintf("head=%s %s", head, reason)})
 }
 
 // carryRecordJob is the succeeded review of jobs, bound to another head, that

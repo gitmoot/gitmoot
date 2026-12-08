@@ -182,7 +182,8 @@ doctor` preflights a declared section, key file included.
    every repository while the review config has any invalid declaration (a
    value that is not a boolean, a bad `blocking_severity`, `execution` or
    `level` even when a later line fixes it, a `level` in the global
-   `[review]` section, a line without `=`, or any line naming
+   `[review]` section, a line without `=`, any key written with a TOML
+   escape, or any line naming
    `carry_approval_across_base_merge` that is not a plain assignment inside a
    repository's review section, such as one under a malformed or quoted
    header), so a broken config never carries. Turning the opt-in off also revokes carries
@@ -205,7 +206,10 @@ doctor` preflights a declared section, key file included.
    `base_ref_changed` or `automatic_base_change_succeeded` event (an
    unreadable log counts as retargeted). Retargeting a pull request after a
    carry records `approval_carry_revoked` on the next poll and voids that
-   carry for good, even if it is retargeted back. Any
+   carry for good, even if it is retargeted back. After a daemon restart the
+   event log is read again; while it cannot be read the carry is suspended
+   (`approval_carry_suspended`, status back to pending) and it counts again
+   once the log shows no retarget (`approval_carry_resumed`). Any
    review at the new head, of any purpose or split-review part and in any
    state (queued, running or cancelled included), decides it instead, and a
    newer externally driven headless objection voids a recorded carry. The
