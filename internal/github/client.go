@@ -885,6 +885,20 @@ func (c *GhClient) ListIssueComments(ctx context.Context, repo Repository, issue
 	return dedupeComments(comments), err
 }
 
+// IssueEvent is one entry of an issue's or pull request's event log. Event
+// names the kind, such as base_ref_changed for a pull request retargeted to
+// another base branch.
+type IssueEvent struct {
+	Event     string `json:"event"`
+	CreatedAt string `json:"created_at"`
+}
+
+// ListIssueEvents returns every event of issue or pull request issueNumber
+// (GET /repos/{owner}/{repo}/issues/{number}/events), all pages.
+func (c *GhClient) ListIssueEvents(ctx context.Context, repo Repository, issueNumber int64) ([]IssueEvent, error) {
+	return apiPaginatedJSON[IssueEvent](ctx, c, endpoint(repo, "issues", issueNumber, "events")+"?per_page=100")
+}
+
 // ListRepoIssueComments returns a SINGLE bounded page of the repo's issue/PR
 // conversation comments updated at or after `since` (#566), ordered oldest-first
 // (sort=updated&direction=asc) so the poller always makes forward progress and can

@@ -51,50 +51,11 @@ func carriedApprovalEventHead(message string) string {
 	return strings.ToLower(strings.TrimSpace(head))
 }
 
-// ReviewBaseEventKind is the job event a settled review records with the base
-// branch its pull request targeted when it settled at the reviewed head
-// (#2977). Its message is ReviewBaseEventMessage. A carry from that review
-// needs the pull request's current base to be the same branch: after a
-// retarget, the approved head's own diff against the new base is not the diff
-// that was reviewed, and comparing two heads against the new base cannot show
-// it.
-const ReviewBaseEventKind = "review_base"
-
-// ReviewStartBaseEventKind records the base branch a review's pull request
-// targeted when the review started running, with a ReviewBaseEventMessage.
-// ReviewBaseEventKind is recorded at settlement only when the newest one
-// names the same branch, so a retarget while the review ran never reads as
-// the base it reviewed.
-const ReviewStartBaseEventKind = "review_base_at_start"
-
 // ApprovalCarryRevokedEventKind is recorded on the approving review when a
 // carry recorded for a head stops holding while that head stands, because the
 // pull request was retargeted. Its message starts "head=<sha> ", and the
 // recorded carry for that head no longer counts.
 const ApprovalCarryRevokedEventKind = "approval_carry_revoked"
-
-// ReviewBaseEventMessage is the ReviewBaseEventKind message for base.
-func ReviewBaseEventMessage(base string) string {
-	return "base=" + strings.TrimSpace(base)
-}
-
-// reviewBaseOf is the branch the newest ReviewBaseEventKind event of events
-// names; "" when there is none.
-func reviewBaseOf(events []db.JobEvent) string {
-	return ReviewBaseOfKind(events, ReviewBaseEventKind)
-}
-
-// ReviewBaseOfKind is the branch the newest event of kind in events names; ""
-// when there is none.
-func ReviewBaseOfKind(events []db.JobEvent, kind string) string {
-	base := ""
-	for _, event := range events {
-		if event.Kind == kind {
-			base, _ = strings.CutPrefix(strings.TrimSpace(event.Message), "base=")
-		}
-	}
-	return strings.TrimSpace(base)
-}
 
 // carryHeldFor reports whether events record a carry for head that has not
 // been revoked.
@@ -202,8 +163,9 @@ func recordCarriedApproval(ctx context.Context, store *db.Store, carried Carried
 // at the head as "approved (carried from <head>)". It dispatches nothing and
 // merges nothing: the native merge gate never accepts a carried approval, so
 // the head lands through the repository's merge queue or train. baseBranch is
-// the pull request's current base. Uncertainty records nothing; only a store
-// failure is an error.
+// the pull request's current base. A pull request that was ever retargeted
+// never carries (see PullRequestRetargeted). Uncertainty records nothing; only
+// a store failure is an error.
 func (e Engine) CarryApprovalOnObservedHead(ctx context.Context, repo string, pullRequest int, baseBranch string, headSHA string) error {
 	if e.CarryApprovalAllowed == nil || !e.CarryApprovalAllowed(repo) || e.Store == nil {
 		return nil
@@ -225,20 +187,24 @@ func (e Engine) CarryApprovalOnObservedHead(ctx context.Context, repo string, pu
 	if !ok || e.ledgerHoldsHead(ctx, jobs, repo, pullRequest, approvingTaskID(jobs, carried.Approval.JobID), carried.Head) {
 		return nil
 	}
-	approvalEvents, err := e.Store.ListJobEvents(ctx, carried.Approval.JobID)
-	if err != nil {
-		return err
-	}
-	if base := reviewBaseOf(approvalEvents); base == "" || base != strings.TrimSpace(baseBranch) {
-		// No base recorded at the approval, or the pull request was
-		// retargeted since: the reviewed diff is not the one compared here.
+	if retargeted, err := e.pullRequestRetargeted(ctx, repo, pullRequest); err != nil || retargeted {
 		return nil
 	}
 	if err := recordCarriedApproval(ctx, e.Store, carried); err != nil {
 		return err
 	}
-	e.CarriedStatus.noteRecord(repo, pullRequest, carried.Head, carried.Approval.JobID)
+	e.CarriedStatus.noteRecord(repo, pullRequest, carried.Head, carried.Approval.JobID, baseBranch)
 	return nil
+}
+
+// pullRequestRetargeted reports whether repo#pullRequest's base branch was
+// ever changed. Without PullRequestRetargeted the answer is unknown, which
+// reads as retargeted so nothing carries.
+func (e Engine) pullRequestRetargeted(ctx context.Context, repo string, pullRequest int) (bool, error) {
+	if e.PullRequestRetargeted == nil {
+		return true, nil
+	}
+	return e.PullRequestRetargeted(ctx, repo, pullRequest)
 }
 
 // CarriedStatusMemo is what the #2977 carried-status reconciler knows about
@@ -261,6 +227,9 @@ type carriedStatusEntry struct {
 	head string
 	// recordJob is the review holding a carry record for head, "" for none.
 	recordJob string
+	// base is the base branch the pull request was seen targeting, unproven
+	// as never retargeted while "": a change from it is a retarget.
+	base string
 	// posted reports a successful post at head; postedCarried is whether
 	// the carry counted then.
 	posted        bool
@@ -302,11 +271,12 @@ func (m *CarriedStatusMemo) recorded(repo string, pullRequest int, head string) 
 	return ok && entry.recordJob != ""
 }
 
-// noteRecord notes a carry newly recorded for head on jobID, not yet posted.
-// CarryApprovalOnObservedHead returns before the proof for a head already
-// known to hold a record, so a replay never resets its post state.
-func (m *CarriedStatusMemo) noteRecord(repo string, pullRequest int, head string, jobID string) {
-	m.put(repo, pullRequest, carriedStatusEntry{head: strings.TrimSpace(head), recordJob: jobID})
+// noteRecord notes a carry newly recorded for head on jobID while the pull
+// request targets base, not yet posted. CarryApprovalOnObservedHead returns
+// before the proof for a head already known to hold a record, so a replay
+// never resets its post state.
+func (m *CarriedStatusMemo) noteRecord(repo string, pullRequest int, head string, jobID string, base string) {
+	m.put(repo, pullRequest, carriedStatusEntry{head: strings.TrimSpace(head), recordJob: jobID, base: strings.TrimSpace(base)})
 }
 
 // ReconcileCarriedApprovalStatus keeps gitmoot/review-level at headSHA of
@@ -344,8 +314,24 @@ func (e Engine) ReconcileCarriedApprovalStatus(ctx context.Context, repo string,
 	if entry.recordJob == "" {
 		return nil
 	}
-	if err := revokeRetargetedCarry(ctx, e.Store, entry.recordJob, head, baseBranch); err != nil {
-		return err
+	if base := strings.TrimSpace(baseBranch); base != "" && entry.base != base {
+		// The base differs from the one the carry was seen under, or the
+		// carry was recorded before this process started: only a pull
+		// request never retargeted keeps it.
+		retargeted := entry.base != ""
+		if !retargeted {
+			var err error
+			if retargeted, err = e.pullRequestRetargeted(ctx, repo, pullRequest); err != nil {
+				return err
+			}
+		}
+		if retargeted {
+			if err := revokeCarry(ctx, e.Store, entry.recordJob, head, base); err != nil {
+				return err
+			}
+		}
+		entry.base = base
+		e.CarriedStatus.put(repo, pullRequest, entry)
 	}
 	carried := false
 	if e.CarryApprovalAllowed != nil && e.CarryApprovalAllowed(repo) {
@@ -372,29 +358,23 @@ func (e Engine) ReconcileCarriedApprovalStatus(ctx context.Context, repo string,
 	return nil
 }
 
-// revokeRetargetedCarry records ApprovalCarryRevokedEventKind on recordJob for
-// head when the pull request's current base is not the branch the approving
-// review recorded, so a retarget after the carry voids it for good: the
+// revokeCarry records ApprovalCarryRevokedEventKind on recordJob for head once
+// the pull request is found retargeted, so the carry is void for good: the
 // standing head then needs its own review, even if the pull request is
-// retargeted back. An empty baseBranch is unknown and revokes nothing.
-func revokeRetargetedCarry(ctx context.Context, store *db.Store, recordJob, head, baseBranch string) error {
-	base := strings.TrimSpace(baseBranch)
-	if base == "" {
-		return nil
-	}
+// retargeted back.
+func revokeCarry(ctx context.Context, store *db.Store, recordJob, head, base string) error {
 	events, err := store.ListJobEvents(ctx, recordJob)
 	if err != nil {
 		return err
 	}
 	head = strings.ToLower(head)
-	reviewed := reviewBaseOf(events)
-	if !carryHeldFor(events, head) || reviewed == base {
+	if !carryHeldFor(events, head) {
 		return nil
 	}
 	return store.AddJobEvent(ctx, db.JobEvent{
 		JobID:   recordJob,
 		Kind:    ApprovalCarryRevokedEventKind,
-		Message: fmt.Sprintf("head=%s base=%s: the pull request now targets %s, not the base the approval was reviewed against (%s); the carried approval no longer holds", head, base, base, firstNonEmptyString(reviewed, "unrecorded")),
+		Message: fmt.Sprintf("head=%s base=%s: the pull request was retargeted (it now targets %s), so the approval was not reviewed against its base; the carried approval no longer holds", head, base, firstNonEmptyString(base, "an unknown base")),
 	})
 }
 

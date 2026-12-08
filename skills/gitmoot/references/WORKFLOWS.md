@@ -182,8 +182,10 @@ doctor` preflights a declared section, key file included.
    every repository while the review config has any invalid declaration (a
    value that is not a boolean, a bad `blocking_severity`, `execution` or
    `level` even when a later line fixes it, a `level` in the global
-   `[review]` section, a line without `=`, a malformed `review` header), so a
-   broken config never carries. Turning the opt-in off also revokes carries
+   `[review]` section, a line without `=`, or any line naming
+   `carry_approval_across_base_merge` that is not a plain assignment inside a
+   repository's review section, such as one under a malformed or quoted
+   header), so a broken config never carries. Turning the opt-in off also revokes carries
    already recorded. The carry runs when the daemon's PR watcher
    sees the new head of a same-repository pull request (fork pull requests
    never carry: the watcher's per-head steps skip a head branch outside the
@@ -199,15 +201,11 @@ doctor` preflights a declared section, key file included.
    modes and submodule pins included, so only the daemon's local checkout can
    prove it; the API fallback never carries), no blocking findings-ledger
    obligation holds the new head (only a review there discharges one), and
-   the pull request still targets the base the approval was reviewed
-   against. On an opted-in repository a review records its pull request's
-   base as it starts running (`review_base_at_start`), and on succeeding at
-   the pull request's current head, still against that base, records it as
-   `review_base`; an approval without one (it started before the opt-in,
-   the pull request was retargeted while it ran, or the head moved) never
-   carries, and retargeting the pull request after a carry records
-   `approval_carry_revoked` on the next poll and voids that carry for good,
-   even if it is retargeted back. Any
+   the pull request was never retargeted: GitHub's event log for it has no
+   `base_ref_changed` or `automatic_base_change_succeeded` event (an
+   unreadable log counts as retargeted). Retargeting a pull request after a
+   carry records `approval_carry_revoked` on the next poll and voids that
+   carry for good, even if it is retargeted back. Any
    review at the new head, of any purpose or split-review part and in any
    state (queued, running or cancelled included), decides it instead, and a
    newer externally driven headless objection voids a recorded carry. The

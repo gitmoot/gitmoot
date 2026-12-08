@@ -240,9 +240,9 @@ type ReviewConfig struct {
 	levelMisplaced error
 	// carryRefused reports a review config the #2977 approval carry must not
 	// trust: any field parse error, even one a later line overwrote, a
-	// misplaced global level, a line without an assignment, or a malformed
-	// header aimed at a review section (a following false override would
-	// otherwise be skipped).
+	// misplaced global level, a line without an assignment in a review
+	// section, or any line naming carry_approval_across_base_merge that the
+	// loader did not apply as a repository's declaration.
 	carryRefused bool
 }
 
@@ -256,8 +256,9 @@ type ReviewConfig struct {
 // that allowed it. It is strict where For is lenient: a false declaration
 // wins, including one under another capitalization of the name or an earlier
 // line of the same section, and a review config with any invalid declaration
-// (a field error, a misplaced level, a line that assigns nothing, or a
-// malformed review header) never carries.
+// (a field error, a misplaced level, a line that assigns nothing, or any
+// mention of the key the loader did not apply, such as one under a header it
+// skipped) never carries.
 func (c ReviewConfig) CarryApprovalAcrossBaseMerge(repo string) bool {
 	if c.carryRefused {
 		return false
@@ -275,37 +276,17 @@ func (c ReviewConfig) CarryApprovalAcrossBaseMerge(repo string) bool {
 	return true
 }
 
-// malformedReviewHeader reports a section header that parseReviewSection did
-// not accept although one of its dotted segments is the word review, followed
-// by anything that cannot continue a bare key: `[repos."o/r".review]]`,
-// `[repos."o/r".review] x` and `[repos."o/r".review ] x` are skipped like
-// unknown sections, so the keys under them silently go nowhere. A longer key
-// such as review_router is another section. Quoted text is a name, not
-// segments, so a repository named `o/x.review.y` is no review header.
-func malformedReviewHeader(header string) bool {
-	var unquoted strings.Builder
-	quoted := false
-	for _, r := range header {
-		if r == '"' {
-			quoted = !quoted
-			continue
-		}
-		if !quoted {
-			unquoted.WriteRune(r)
-		}
-	}
-	for _, segment := range strings.Split(unquoted.String(), ".") {
-		rest, ok := strings.CutPrefix(strings.TrimLeft(segment, "[ \t"), "review")
-		if ok && (rest == "" || !isBareKeyByte(rest[0])) {
-			return true
-		}
-	}
-	return false
-}
+// carryApprovalKey is the #2977 opt-in key.
+const carryApprovalKey = "carry_approval_across_base_merge"
 
-// isBareKeyByte reports whether c may continue a TOML bare key.
-func isBareKeyByte(c byte) bool {
-	return c == '_' || c == '-' || c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
+// appliedCarryDeclaration reports whether line, which names the opt-in key, is
+// one the loader applies: a bare-key assignment inside a repository's review
+// section. Any other mention (under a header the loader skipped, in the
+// global section, quoted, or without an assignment) is a declaration that
+// went nowhere, and it may be the false that should have won.
+func appliedCarryDeclaration(line string, inSection bool, repo string) bool {
+	key, _, ok := strings.Cut(line, "=")
+	return ok && inSection && repo != "" && strings.TrimSpace(key) == carryApprovalKey
 }
 
 type reviewConfigFieldError struct {
@@ -613,14 +594,17 @@ func LoadReviewConfig(paths Paths) (ReviewConfig, error) {
 		if line == "" {
 			continue
 		}
+		// Classified by mention, not by header shape: no header heuristic
+		// can name every way a section is skipped, but every hidden opt-in
+		// still names its key.
+		if strings.Contains(line, carryApprovalKey) && !appliedCarryDeclaration(line, inSection, repo) {
+			cfg.carryRefused = true
+		}
 		if section, ok := sectionHeader(line); ok {
 			if section == "" && malformedHeaderTargets(line, "review") {
 				return ReviewConfig{}, fmt.Errorf("parse review section: missing closing ]")
 			}
 			repo, inSection = parseReviewSection(section)
-			if !inSection && malformedReviewHeader(line) {
-				cfg.carryRefused = true
-			}
 			if inSection && repo != "" {
 				if _, ok := cfg.repos[repo]; !ok {
 					cfg.repos[repo] = reviewPolicyOverride{}

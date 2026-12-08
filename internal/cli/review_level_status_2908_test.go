@@ -274,85 +274,42 @@ func TestReviewLevelPosterReportsAFailedFirstPostAtANewHead2977(t *testing.T) {
 	}
 }
 
-// #2979: a review records the base its pull request targets when it starts
-// running, and on succeeding at the pull request's current head it is bound
-// to that base (review_base) only if the pull request still targets it. A
-// retarget while it ran, a failed start lookup, a head that moved, a failed
-// review, or a repository that does not opt in binds nothing, and the last
-// costs no lookup.
-func TestRecordReviewBaseBindsTheReviewedBase2979(t *testing.T) {
-	const head = "0123456789abcdef0123456789abcdef01234567"
-	repo := github.Repository{Owner: "gitmoot", Name: "gitmoot"}
+// retargetEventsGitHub answers a pull request's event log; the embedded
+// client is never called.
+type retargetEventsGitHub struct {
+	github.Client
+	events []github.IssueEvent
+	err    error
+}
+
+func (f retargetEventsGitHub) ListIssueEvents(context.Context, github.Repository, int64) ([]github.IssueEvent, error) {
+	return f.events, f.err
+}
+
+// #2979: a pull request whose base was ever changed, by a person or by
+// GitHub after the old base was deleted, never carries, and an unreadable
+// event log reads as retargeted.
+func TestPullRequestRetargetedReadsTheEventLog2979(t *testing.T) {
 	for _, tc := range []struct {
-		name       string
-		optedIn    bool
-		failStart  bool
-		startBase  string
-		settleBase string
-		pullHead   string
-		state      workflow.JobState
-		want       string
+		name   string
+		events []github.IssueEvent
+		err    error
+		want   bool
 	}{
-		{name: "approved at the current head", optedIn: true, startBase: "release", settleBase: "release", pullHead: head, state: workflow.JobSucceeded, want: "release"},
-		{name: "retargeted while it ran", optedIn: true, startBase: "main", settleBase: "release", pullHead: head, state: workflow.JobSucceeded},
-		{name: "start lookup failed", optedIn: true, failStart: true, settleBase: "release", pullHead: head, state: workflow.JobSucceeded},
-		{name: "head moved before it settled", optedIn: true, startBase: "release", settleBase: "release", pullHead: "fedcba9876543210fedcba9876543210fedcba98", state: workflow.JobSucceeded},
-		{name: "failed review", optedIn: true, startBase: "release", settleBase: "release", pullHead: head, state: workflow.JobFailed},
-		{name: "not opted in", startBase: "release", settleBase: "release", pullHead: head, state: workflow.JobSucceeded},
+		{name: "never retargeted", events: []github.IssueEvent{{Event: "labeled"}, {Event: "head_ref_force_pushed"}}},
+		{name: "retargeted", events: []github.IssueEvent{{Event: "labeled"}, {Event: "base_ref_changed"}}, want: true},
+		{name: "retargeted by GitHub", events: []github.IssueEvent{{Event: "automatic_base_change_succeeded"}}, want: true},
+		{name: "event log unreadable", err: errors.New("HTTP 502"), want: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx := context.Background()
-			gh := &reviewLevelFakeGitHub{base: tc.startBase, heads: map[int64]string{7: head}}
-			if tc.failStart || !tc.optedIn {
-				gh.pullErr = errors.New("pull request lookup failed")
+			var engine workflow.Engine
+			wirePullRequestRetargeted(&engine, retargetEventsGitHub{events: tc.events, err: tc.err})
+			if engine.PullRequestRetargeted == nil {
+				t.Fatal("no retarget check installed")
 			}
-			stubReviewLevel(t, gh, &reviewLevelCountingJudge{})
-			home := t.TempDir()
-			writeCarryOptIn(t, home, repo.FullName(), tc.optedIn)
-			if err := withStore(t.TempDir(), func(store *db.Store) error {
-				payload := workflow.JobPayload{Repo: repo.FullName(), PullRequest: 7, HeadSHA: head}
-				job := db.Job{ID: "review-1", Agent: "reviewer", Type: "review", State: string(workflow.JobRunning)}
-				if err := store.CreateJob(ctx, job); err != nil {
-					return err
-				}
-				worker := jobWorker{Store: store, ConfigHome: home}
-				// An earlier start against the same base must not stand in
-				// for a failed lookup at this one.
-				if tc.failStart {
-					if err := store.AddJobEvent(ctx, db.JobEvent{JobID: job.ID, Kind: workflow.ReviewStartBaseEventKind, Message: workflow.ReviewBaseEventMessage(tc.settleBase)}); err != nil {
-						return err
-					}
-				}
-				worker.recordReviewStartBase(ctx, job, payload)
-				if tc.optedIn {
-					gh.pullErr = nil
-				}
-				gh.base, gh.heads[7] = tc.settleBase, tc.pullHead
-				job.State = string(tc.state)
-				worker.recordReviewBase(ctx, job, payload)
-				events, err := store.ListJobEvents(ctx, job.ID)
-				if err != nil {
-					return err
-				}
-				if !tc.optedIn && len(events) != 0 {
-					t.Fatalf("events = %+v, want none on a repository that does not opt in", events)
-				}
-				var bound []string
-				for _, event := range events {
-					if event.Kind == workflow.ReviewBaseEventKind {
-						bound = append(bound, event.Message)
-					}
-				}
-				var want []string
-				if tc.want != "" {
-					want = []string{workflow.ReviewBaseEventMessage(tc.want)}
-				}
-				if strings.Join(bound, "\n") != strings.Join(want, "\n") {
-					t.Fatalf("%s events = %q, want %q", workflow.ReviewBaseEventKind, bound, want)
-				}
-				return nil
-			}); err != nil {
-				t.Fatal(err)
+			got, err := engine.PullRequestRetargeted(context.Background(), "gitmoot/gitmoot", 7)
+			if got != tc.want || (err != nil) != (tc.err != nil) {
+				t.Fatalf("retargeted = %t, %v; want %t", got, err, tc.want)
 			}
 		})
 	}

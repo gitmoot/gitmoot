@@ -2,6 +2,7 @@ package workflow
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 
@@ -45,9 +46,12 @@ func carriedEventHeads(t *testing.T, store *db.Store, jobID string) []string {
 var testedApproval = AgentResult{Decision: "approved", Summary: "looks right", Evidence: EvidenceExecuted, TestsRun: []string{"go test ./..."}}
 
 // carryPosts records PostReviewLevel calls; fail makes the next post fail.
+// retargeted and retargetErr answer PullRequestRetargeted.
 type carryPosts struct {
-	heads []string
-	fail  bool
+	heads       []string
+	fail        bool
+	retargeted  bool
+	retargetErr error
 }
 
 // carryFixture is a pull request (gitmoot/gitmoot#1678) whose head-one holds
@@ -58,12 +62,12 @@ func carryFixture(t *testing.T, result AgentResult) (*db.Store, Engine, *carryPo
 	t.Helper()
 	store, engine := reviewRefanoutFixture(t)
 	insertPriorReviewResult(t, store, "prior-review", "head-one", result)
-	if err := store.AddJobEvent(context.Background(), db.JobEvent{JobID: "prior-review", Kind: ReviewBaseEventKind, Message: ReviewBaseEventMessage("main")}); err != nil {
-		t.Fatal(err)
-	}
 	engine.ReviewChangedFiles = baseMergeOnlyScope()
 	engine.CarryApprovalAllowed = func(repo string) bool { return repo == "gitmoot/gitmoot" }
 	posts := &carryPosts{}
+	engine.PullRequestRetargeted = func(context.Context, string, int) (bool, error) {
+		return posts.retargeted, posts.retargetErr
+	}
 	engine.CarriedStatus = NewCarriedStatusMemo()
 	engine.PostReviewLevel = func(_ context.Context, repo string, pullRequest int, head string, jobID string) bool {
 		if repo != "gitmoot/gitmoot" || pullRequest != 1678 || jobID != "prior-review" {
@@ -572,10 +576,12 @@ func TestRecordCarriedApprovalKeepsOneRecordPerHead(t *testing.T) {
 	}
 }
 
-// #2979: an approval that settled against another base never carries, and a
-// retarget after a carry revokes it for good: retargeting back does not
-// restore it, and a later observation does not record it again.
-func TestCarryIsBoundToTheReviewedBase(t *testing.T) {
+// #2979: a pull request that was ever retargeted never carries, and an
+// unreadable event log or a missing check reads as retargeted. A retarget
+// after a carry revokes it for good: retargeting back does not restore it, a
+// later observation does not record it again, and a restarted daemon finds
+// it from the event log.
+func TestCarryRefusesARetargetedPullRequest(t *testing.T) {
 	ctx := context.Background()
 	approvedAtHeadTwo := func(t *testing.T, store *db.Store) HeadApproval {
 		t.Helper()
@@ -589,15 +595,20 @@ func TestCarryIsBoundToTheReviewedBase(t *testing.T) {
 		}
 		return approval
 	}
-	t.Run("reviewed against another base", func(t *testing.T) {
-		store, engine, _, _ := carryFixture(t, testedApproval)
-		if err := engine.CarryApprovalOnObservedHead(ctx, "gitmoot/gitmoot", 1678, "release", "head-two"); err != nil {
-			t.Fatal(err)
-		}
-		if heads := carriedEventHeads(t, store, "prior-review"); len(heads) != 0 {
-			t.Fatalf("carried events = %v, want none: the approval settled against main", heads)
-		}
-	})
+	for name, setup := range map[string]func(*Engine, *carryPosts){
+		"retargeted before":    func(_ *Engine, posts *carryPosts) { posts.retargeted = true },
+		"event log unreadable": func(_ *Engine, posts *carryPosts) { posts.retargetErr = errors.New("HTTP 502") },
+		"no retarget check":    func(engine *Engine, _ *carryPosts) { engine.PullRequestRetargeted = nil },
+	} {
+		t.Run(name, func(t *testing.T) {
+			store, engine, posts, _ := carryFixture(t, testedApproval)
+			setup(&engine, posts)
+			observeHeadTwo(t, engine)
+			if heads := carriedEventHeads(t, store, "prior-review"); len(heads) != 0 {
+				t.Fatalf("carried events = %v, want none", heads)
+			}
+		})
+	}
 	t.Run("retargeted after the carry", func(t *testing.T) {
 		store, engine, _, _ := carryFixture(t, testedApproval)
 		observeHeadTwo(t, engine)
@@ -610,6 +621,16 @@ func TestCarryIsBoundToTheReviewedBase(t *testing.T) {
 		observeHeadTwo(t, engineWithFreshMemo(engine))
 		if approval := approvedAtHeadTwo(t, store); approval.Approved {
 			t.Fatalf("approval at head-two = %+v, want none once retargeted, even back to main", approval)
+		}
+	})
+	t.Run("retargeted while the daemon was down", func(t *testing.T) {
+		store, engine, posts, _ := carryFixture(t, testedApproval)
+		observeHeadTwo(t, engine)
+		reconcileHeadTwo(t, engine)
+		posts.retargeted = true
+		reconcileHeadTwo(t, engineWithFreshMemo(engine))
+		if approval := approvedAtHeadTwo(t, store); approval.Approved {
+			t.Fatalf("approval at head-two = %+v, want none: the event log shows a retarget", approval)
 		}
 	})
 }

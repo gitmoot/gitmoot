@@ -215,6 +215,13 @@ type Engine struct {
 	// repository lands pull requests through a merge queue or train that runs
 	// required CI on the landing tree. Nil allows no carry.
 	CarryApprovalAllowed func(repo string) bool
+	// PullRequestRetargeted reports whether repo#pullRequest's base branch
+	// was ever changed (GitHub's base_ref_changed and
+	// automatic_base_change_succeeded events). An approval of a pull request
+	// that was retargeted at any time never carries (#2979): nothing records
+	// which base a reviewer's diff was against, and two heads compared
+	// against the current base cannot show it. Nil reads as retargeted.
+	PullRequestRetargeted func(ctx context.Context, repo string, pullRequest int) (bool, error)
 }
 
 func (e Engine) block(ctx context.Context, ref taskRef, reason string) error {

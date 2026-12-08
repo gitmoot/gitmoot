@@ -169,6 +169,11 @@ func TestCarryApprovalAllowedOnlyOnAnExplicitRepoOptIn(t *testing.T) {
 		"spaced trailing-text false":             {optIn + "\n[repos.\"jerryfane/efm\".review ] x\ncarry_approval_across_base_merge = false\n", "jerryfane/efm"},
 		"false then true in one section":         {"\n[repos.\"jerryfane/efm\".review]\ncarry_approval_across_base_merge = false\ncarry_approval_across_base_merge = true\n", "jerryfane/efm"},
 		"conflicting capitalizations":            {optIn + "\n[repos.\"JerryFane/EFM\".review]\ncarry_approval_across_base_merge = false\n", "jerryfane/efm"},
+		// r9: a header the loader does not resolve hides its false whatever
+		// its shape, and so does a quoted key.
+		"quoted review key false":     {optIn + "\n[repos.\"jerryfane/efm\".\"review\"]\ncarry_approval_across_base_merge = false\n", "jerryfane/efm"},
+		"quoted opt-in key false":     {optIn + "\"carry_approval_across_base_merge\" = false\n", "jerryfane/efm"},
+		"false in a non-review table": {optIn + "\n[repos.\"jerryfane/efm\"]\ncarry_approval_across_base_merge = false\n", "jerryfane/efm"},
 		// The opt-in is read from the section For reads, so the blocking
 		// severity that judges a carried verdict comes from the same place.
 		"declared under another capitalization": {optIn, "JerryFane/EFM"},
@@ -184,13 +189,17 @@ func TestCarryApprovalAllowedOnlyOnAnExplicitRepoOptIn(t *testing.T) {
 			t.Fatalf("%s: carry allowed on %s", name, tc.repo)
 		}
 	}
-	// A dotted repository name is a quoted name, not a review header.
-	if !allowed(optIn+"\n[repos.\"jerryfane/notes.review.tools\"]\nmax_parallel = 1\n", "jerryfane/efm") {
-		t.Fatal("a repository named jerryfane/notes.review.tools refused the carry")
-	}
-	// review_router is another section, not a malformed review header.
-	if !allowed(optIn+"\n[review_router]\n", "jerryfane/efm") {
-		t.Fatal("a [review_router] section refused the carry")
+	// Names and other sections that only contain the word review do not
+	// refuse: quoted names (basic or literal) and longer keys.
+	for _, body := range []string{
+		"\n[repos.\"jerryfane/notes.review.tools\"]\nmax_parallel = 1\n",
+		"\n[repos.'jerryfane/notes.review']\nmax_parallel = 1\n",
+		"\n[review_router]\n",
+		"\n[repos.\"jerryfane/other\".review]]\nblocking_severity = \"P1\"\n",
+	} {
+		if !allowed(optIn+body, "jerryfane/efm") {
+			t.Fatalf("carry refused beside %q", body)
+		}
 	}
 }
 

@@ -421,9 +421,6 @@ func (w jobWorker) run(ctx context.Context, job db.Job) (returnErr error) {
 		// Registered before preparation's cleanup defers, so monitoring covers
 		// the whole delivery and its provider/worktree cleanup.
 		defer func() { returnErr = errors.Join(returnErr, stop()) }()
-		// Before preparation reads the diff: the #2977 carry binds an approval
-		// to the base its pull request targeted from here to settlement.
-		w.recordReviewStartBase(ctx, job, payload)
 	}
 	if sourceOnly && !payload.ReadOnlySeat {
 		payload.ReadOnlySeat = true

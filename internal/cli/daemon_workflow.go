@@ -80,6 +80,7 @@ func daemonWorkflowEngineForRunner(store *db.Store, gh github.Client, checkout s
 	// Copy the [review] policy resolvers onto the engine.
 	applyReviewPolicy(&engine, rootConfigFile(home))
 	wireReviewPostMergeIssues(&engine, gh)
+	wirePullRequestRetargeted(&engine, gh)
 	// The review-scope seam needs the daemon's CHECKOUT, not just the API client:
 	// no hosted compare response can prove its own file list is the whole range,
 	// so a >300-file follow-up is only scopable by enumerating it with local git.
@@ -627,6 +628,45 @@ func newDaemonPolicyMergeGateForRunner(store *db.Store, gh github.Client, checko
 		// pairing is the one that wedged twice (#1850 R2-F1 and R3-F1).
 		LedgerResolvers: daemonLedgerResolvers(gh, checkout, runner),
 	}
+}
+
+// issueEventLister reads a pull request's event log.
+type issueEventLister interface {
+	ListIssueEvents(ctx context.Context, repo github.Repository, issueNumber int64) ([]github.IssueEvent, error)
+}
+
+// wirePullRequestRetargeted installs the #2979 retarget check from the pull
+// request's event log. A client that cannot read it leaves the check unset,
+// which reads as retargeted, so nothing carries.
+func wirePullRequestRetargeted(engine *workflow.Engine, gh github.Client) {
+	lister, ok := gh.(issueEventLister)
+	if engine == nil || !ok {
+		return
+	}
+	engine.PullRequestRetargeted = func(ctx context.Context, repo string, pullRequest int) (bool, error) {
+		repository, err := github.ParseRepository(repo)
+		if err != nil {
+			return true, err
+		}
+		events, err := lister.ListIssueEvents(ctx, repository, int64(pullRequest))
+		if err != nil {
+			return true, err
+		}
+		return pullRequestEventsRetarget(events), nil
+	}
+}
+
+// pullRequestEventsRetarget reports whether events record a change of the
+// pull request's base branch, by a person or by GitHub after the old base was
+// deleted.
+func pullRequestEventsRetarget(events []github.IssueEvent) bool {
+	for _, event := range events {
+		switch event.Event {
+		case "base_ref_changed", "automatic_base_change_succeeded":
+			return true
+		}
+	}
+	return false
 }
 
 // reviewLevelPoster re-posts gitmoot/review-level at a head from the store,

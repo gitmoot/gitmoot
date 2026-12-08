@@ -502,11 +502,9 @@ func (w jobWorker) postJobResultComment(ctx context.Context, jobID string, agent
 	// Every settle site calls this function, so the review-level status is
 	// refreshed here, ahead of the guards below, which exist for comment
 	// delivery only: a posted comment, a cancelled review or a missing
-	// commenter must not leave the status stale (#2908). The base a review
-	// settled against is recorded first, for the #2977 carry.
+	// commenter must not leave the status stale (#2908).
 	if payload.PullRequest > 0 {
 		if repo, err := github.ParseRepository(payload.Repo); err == nil {
-			w.recordReviewBase(ctx, job, payload)
 			w.refreshReviewLevelStatus(ctx, job, payload, repo)
 		}
 	}
