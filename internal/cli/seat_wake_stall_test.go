@@ -3,13 +3,16 @@ package cli
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/gitmoot/gitmoot/internal/db"
+	"github.com/gitmoot/gitmoot/internal/events"
 	"github.com/gitmoot/gitmoot/internal/org"
+	"github.com/gitmoot/gitmoot/internal/workflow"
 )
 
 // stallNotices returns every seat wake stall notice in the store.
@@ -43,27 +46,98 @@ func (f deferralNoticeFixture) stallNotices() []db.Message {
 // incident's event and awaited-fact rows) and returns its id and creation time.
 func (f deferralNoticeFixture) blockedWake() (int64, time.Time) {
 	f.t.Helper()
+	f.routeBlockedWakes()
+	return f.blockedWakeFor("job-worker", time.Time{})
+}
+
+func (f deferralNoticeFixture) routeBlockedWakes() {
+	f.t.Helper()
 	if err := f.store.AddEventRule(context.Background(), db.EventRule{
 		ID: "blocked-worker", OnKind: "blocked", WakeRole: "worker", Enabled: true,
 	}); err != nil {
 		f.t.Fatal(err)
 	}
-	insertOptionalBlockedWake(f.t, f.store, "worker")
-	rows, err := f.store.ListWakeOutbox(context.Background(), db.WakeOutboxStatePending)
+}
+
+// blockedWakeFor queues a blocked wake for job; a non-zero createdAt backdates
+// or postdates the row so a test can place it on the drain's clock.
+func (f deferralNoticeFixture) blockedWakeFor(job string, createdAt time.Time) (int64, time.Time) {
+	f.t.Helper()
+	ctx := context.Background()
+	event := events.NewEvent(
+		events.EventJobBlocked, job, "blocked-"+job, "owner/repo",
+		"blocked", "requires attention", time.Now().UTC(), workflow.RedactCommentText,
+	)
+	event.WakeTargetRole = "worker"
+	payload, err := json.Marshal(event)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	if err := f.store.InsertWakeOutbox(ctx, db.WakeOutboxSourceBlocked, string(payload), db.WakeOutboxKindBlocked, []string{"worker"}); err != nil {
+		f.t.Fatal(err)
+	}
+	rows, err := f.store.ListWakeOutbox(ctx, db.WakeOutboxStatePending)
 	if err != nil {
 		f.t.Fatal(err)
 	}
 	for _, row := range rows {
-		if row.SourceKind == db.WakeOutboxSourceBlocked && row.TargetRole == "worker" {
-			createdAt, err := time.Parse(time.RFC3339Nano, row.CreatedAt)
+		if row.SourceKind != db.WakeOutboxSourceBlocked || row.SourceID != string(payload) {
+			continue
+		}
+		if !createdAt.IsZero() {
+			raw, err := sql.Open("sqlite", f.store.DatabasePath())
 			if err != nil {
+				f.t.Fatal(err)
+			}
+			defer raw.Close()
+			if _, err := raw.Exec(`UPDATE wake_outbox SET created_at = ? WHERE id = ?`, createdAt.UTC().Format(time.RFC3339Nano), row.ID); err != nil {
 				f.t.Fatal(err)
 			}
 			return row.ID, createdAt
 		}
+		created, err := time.Parse(time.RFC3339Nano, row.CreatedAt)
+		if err != nil {
+			f.t.Fatal(err)
+		}
+		return row.ID, created
 	}
-	f.t.Fatalf("no blocked wake row for worker in %+v", rows)
+	f.t.Fatalf("no blocked wake row for %s in %+v", job, rows)
 	return 0, time.Time{}
+}
+
+// #3009 review: one notice per hold EPISODE, not per row. Wakes that keep
+// arriving while the seat stays held add no notice; once the episode's wakes
+// are delivered, a later hold is a new episode and is reported again.
+func TestSeatWakeStallNoticeOncePerHoldEpisode(t *testing.T) {
+	f := newDeferralNoticeFixture(t, "agent:worker")
+	f.routeBlockedWakes()
+	first, t0 := f.blockedWakeFor("job-a", time.Time{})
+	f.tick(t0.Add(16 * time.Minute))
+	if notices := f.stallNotices(); len(notices) != 1 {
+		t.Fatalf("stall notices after the first hold = %+v, want one", notices)
+	}
+	second, _ := f.blockedWakeFor("job-b", t0.Add(20*time.Minute))
+	f.tick(t0.Add(21 * time.Minute))
+	f.tick(t0.Add(40 * time.Minute))
+	if notices := f.stallNotices(); len(notices) != 1 {
+		t.Fatalf("stall notices while the seat stays held = %+v, want still one", notices)
+	}
+
+	f.bindWorker()
+	f.tick(t0.Add(41 * time.Minute))
+	for _, id := range []int64{first, second} {
+		if row := f.wakeRowByID(id); row.State == db.WakeOutboxStatePending {
+			t.Fatalf("wake row %d after binding = %+v, want out of pending", id, row)
+		}
+	}
+
+	delete(f.snapshot.PaneBindings, "worker")
+	_, t1 := f.blockedWakeFor("job-c", t0.Add(50*time.Minute))
+	f.tick(t1.Add(16 * time.Minute))
+	notices := f.stallNotices()
+	if len(notices) != 2 || !strings.Contains(notices[1].Body, "waited 16m") {
+		t.Fatalf("stall notices after a second hold = %+v, want a second notice for the new episode", notices)
+	}
 }
 
 func (f deferralNoticeFixture) wakeRowByID(id int64) db.WakeOutboxEntry {

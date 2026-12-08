@@ -487,11 +487,11 @@ func (p *replyWakeDrainPass) drainGroup(ctx context.Context, items []db.WakeOutb
 		if claimed {
 			p.mutated = true
 			groupClaimed = true
-			logWakeDeliveredAfterDeferral(recipient, batch, now)
 			event.WakeOutboxIDs = ids
 			if err := emitReplyWakeOutboxEvent(ctx, delivery.sink, event, matchingRules); err != nil {
 				return fmt.Errorf("emit claimed %s wake: %w", event.WakeKind, err)
 			}
+			logWakeDeliveredAfterDeferral(recipient, batch, now)
 		}
 		start = end
 	}
@@ -602,9 +602,9 @@ func (p *replyWakeDrainPass) deferRows(ctx context.Context, recipient string, id
 	return nil
 }
 
-// logWakeDeliveredAfterDeferral records why a claimed batch had waited: the
-// claim ends the rows' pending state, so the deferral reason they carried is
-// otherwise gone once they are delivered (#3009).
+// logWakeDeliveredAfterDeferral records, once a claimed batch's wake has been
+// emitted, why it had waited: the claim ends the rows' pending state, so the
+// deferral reason they carried is otherwise gone (#3009).
 func logWakeDeliveredAfterDeferral(recipient string, batch []db.WakeOutboxObligation, now time.Time) {
 	var deferred []int64
 	reason := ""
@@ -626,7 +626,7 @@ func logWakeDeliveredAfterDeferral(recipient string, batch []db.WakeOutboxObliga
 	if !oldest.IsZero() {
 		waited = now.Sub(oldest).Truncate(time.Second).String()
 	}
-	slog.Info("seat wake delivered after deferral", "role", recipient, "wake_outbox_rows", deferred, "waited", waited, "last_reason", reason)
+	slog.Info("seat wake emitted after deferral", "role", recipient, "wake_outbox_rows", deferred, "waited", waited, "last_reason", reason)
 }
 
 type wakeOutboxExpirer interface {

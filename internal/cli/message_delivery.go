@@ -116,14 +116,19 @@ func isSeatWakeStallReason(reason string) bool {
 }
 
 type seatWakeStallNotifier interface {
-	SendSeatWakeStallNotice(ctx context.Context, wakeIDs []int64, parent, body string, now time.Time) (bool, error)
+	SendSeatWakeStallNotice(ctx context.Context, wakeIDs []int64, parent string, body func(stamped []int64) string, now time.Time) (bool, error)
 }
 
-// noticeStalledSeatWakes tells a seat's org parent, once per row, that wakes
-// for the seat have waited past seatWakeStallAfter in a momentary state
-// (#3009). A row whose inbox message has a role sender is excluded: that
-// sender is told instead (noticeDeferredMessages). Rows are batched per seat, so a seat with many
-// waiting facts costs its parent one message per pass, not one per fact.
+// noticeStalledSeatWakes tells a seat's org parent, once per HOLD EPISODE,
+// that wakes for the seat have waited past seatWakeStallAfter in a momentary
+// state (#3009). A row whose inbox message has a role sender is excluded: that
+// sender is told instead (noticeDeferredMessages).
+//
+// An episode starts when the seat's oldest held wake crosses the threshold.
+// The notice stamps EVERY held wake of the seat, younger ones included, and
+// while any stamped wake is still pending the seat is in the same episode, so
+// facts that keep arriving during a long hold add no further notices. The
+// episode ends when its wakes leave pending (delivered, superseded, expired).
 //
 // BEST EFFORT like noticeDeferredMessages: a failure is logged and the rows
 // stay unstamped, so the notice is still owed on the next drain.
@@ -144,20 +149,29 @@ func noticeStalledSeatWakes(
 		ids    []int64
 		reason string
 		wait   time.Duration
+		owed   bool
 	}
 	stalled := map[string]*stalledSeat{}
+	inEpisode := map[string]bool{}
 	var order []string
 	for _, row := range pending {
+		seat := strings.ToLower(strings.TrimSpace(row.TargetRole))
+		if seatWakeHasRoleSender(row) {
+			continue
+		}
+		if row.DeferralNoticeAt != "" {
+			inEpisode[seat] = true
+			continue
+		}
 		reason, recorded := reasons[row.ID]
 		if !recorded {
 			reason = row.LastError
 		}
 		reason = strings.TrimSpace(reason)
-		wait, owed := seatWakeStallOwed(row, reason, now)
-		if !owed {
+		wait, held := seatWakeHeld(row, reason, now)
+		if !held {
 			continue
 		}
-		seat := strings.TrimSpace(row.TargetRole)
 		entry := stalled[seat]
 		if entry == nil {
 			entry = &stalledSeat{}
@@ -165,10 +179,20 @@ func noticeStalledSeatWakes(
 			order = append(order, seat)
 		}
 		entry.ids = append(entry.ids, row.ID)
+		if wait > seatWakeStallAfter && wait <= messageDeferralNoticeMaxAge {
+			entry.owed = true
+		}
 		if wait >= entry.wait {
 			entry.wait, entry.reason = wait, reason
 		}
 	}
+	owed := order[:0]
+	for _, seat := range order {
+		if stalled[seat].owed && !inEpisode[seat] {
+			owed = append(owed, seat)
+		}
+	}
+	order = owed
 	if len(order) == 0 {
 		return
 	}
@@ -201,7 +225,9 @@ func noticeStalledSeatWakes(
 			continue
 		}
 		entry := stalled[seat]
-		body := seatWakeStallNoticeBody(role.Name, entry.ids, entry.wait, entry.reason)
+		body := func(stamped []int64) string {
+			return seatWakeStallNoticeBody(role.Name, stamped, entry.wait, entry.reason)
+		}
 		sent, err := notifier.SendSeatWakeStallNotice(ctx, entry.ids, parent, body, now)
 		if err != nil {
 			slog.Warn("seat wake stall notice failed", "role", role.Name, "parent", parent, "wake_outbox_rows", entry.ids, "error", err)
@@ -214,12 +240,13 @@ func noticeStalledSeatWakes(
 	}
 }
 
-// seatWakeStallOwed reports whether a pending row is owed a stall notice to
-// its seat's parent, and how long it has waited. Only a wake nobody else hears
-// about qualifies: one with no inbox message, or whose message is a system
-// notification (awaited facts, events) or the seat writing to itself.
-func seatWakeStallOwed(row db.WakeOutboxObligation, reason string, now time.Time) (time.Duration, bool) {
-	if row.DeferralNoticeAt != "" || !isSeatWakeStallReason(reason) || seatWakeHasRoleSender(row) {
+// seatWakeHeld reports whether a pending, not-yet-noticed row with no role
+// sender is held in a momentary state, and how long it has waited. Only a
+// wake nobody else hears about counts: one with no inbox message, or whose
+// message is a system notification (awaited facts, events) or the seat
+// writing to itself. The caller filters role senders and stamped rows.
+func seatWakeHeld(row db.WakeOutboxObligation, reason string, now time.Time) (time.Duration, bool) {
+	if !isSeatWakeStallReason(reason) {
 		return 0, false
 	}
 	if row.DirectivePhase == db.WakeOutboxDirectivePhaseCompletion || row.DirectivePhase == db.WakeOutboxDirectivePhaseTerminal {
@@ -229,8 +256,7 @@ func seatWakeStallOwed(row db.WakeOutboxObligation, reason string, now time.Time
 	if err != nil {
 		return 0, false
 	}
-	wait := now.Sub(createdAt)
-	return wait, wait > seatWakeStallAfter && wait <= messageDeferralNoticeMaxAge
+	return now.Sub(createdAt), true
 }
 
 // seatWakeHasRoleSender reports whether the row's inbox message was sent by a
