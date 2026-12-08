@@ -357,6 +357,7 @@ func drainReplyWakeOutboxWithHealth(ctx context.Context, store wakeOutboxStore, 
 	}
 	// After delivery, so a row this pass delivered is never reported waiting.
 	noticeDeferredMessages(ctx, store, current.Pending, pass.deferredReasons, now, pass.orgLoader, resolve)
+	noticeStalledSeatWakes(ctx, store, current.Pending, pass.deferredReasons, now, pass.orgLoader, resolve)
 	return classifyWakeOutboxObligations(ctx, store, current, attemptedBefore, now, pass.hold, resolve, pass.skipped)
 }
 
@@ -490,6 +491,7 @@ func (p *replyWakeDrainPass) drainGroup(ctx context.Context, items []db.WakeOutb
 			if err := emitReplyWakeOutboxEvent(ctx, delivery.sink, event, matchingRules); err != nil {
 				return fmt.Errorf("emit claimed %s wake: %w", event.WakeKind, err)
 			}
+			logWakeDeliveredAfterDeferral(recipient, batch, now)
 		}
 		start = end
 	}
@@ -585,10 +587,46 @@ func (p *replyWakeDrainPass) deferRows(ctx context.Context, recipient string, id
 	if err := recorder.DeferMessageNotifications(ctx, keep, reason); err != nil {
 		return err
 	}
+	var changed []int64
 	for _, id := range keep {
+		if p.rows[id].LastError != reason {
+			changed = append(changed, id)
+		}
 		p.deferredReasons[id] = reason
 	}
+	// The reason is logged once per change, not once per pass, and the row
+	// keeps it in last_error until delivery (#3009).
+	if len(changed) > 0 {
+		slog.Info("seat wake deferred", "role", recipient, "wake_outbox_rows", changed, "reason", reason)
+	}
 	return nil
+}
+
+// logWakeDeliveredAfterDeferral records, once a claimed batch's wake has been
+// emitted, why it had waited: the claim ends the rows' pending state, so the
+// deferral reason they carried is otherwise gone (#3009).
+func logWakeDeliveredAfterDeferral(recipient string, batch []db.WakeOutboxObligation, now time.Time) {
+	var deferred []int64
+	reason := ""
+	oldest := time.Time{}
+	for _, entry := range batch {
+		if strings.TrimSpace(entry.LastError) == "" {
+			continue
+		}
+		deferred = append(deferred, entry.ID)
+		reason = entry.LastError
+		if created, err := time.Parse(time.RFC3339Nano, entry.CreatedAt); err == nil && (oldest.IsZero() || created.Before(oldest)) {
+			oldest = created
+		}
+	}
+	if len(deferred) == 0 {
+		return
+	}
+	waited := ""
+	if !oldest.IsZero() {
+		waited = now.Sub(oldest).Truncate(time.Second).String()
+	}
+	slog.Info("seat wake emitted after deferral", "role", recipient, "wake_outbox_rows", deferred, "waited", waited, "last_reason", reason)
 }
 
 type wakeOutboxExpirer interface {

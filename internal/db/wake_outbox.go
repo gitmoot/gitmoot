@@ -164,8 +164,10 @@ type WakeOutboxObligation struct {
 	MessageSender        string
 	MessageBody          string
 	MessageSourcePayload string
-	// DeferralNoticeAt is when the message's sender was told this wake is
-	// still undelivered ("" when not yet): one notice per row (#2574).
+	// DeferralNoticeAt is when someone was told this wake is still
+	// undelivered ("" when not yet): the message's sender (#2574) or, for a
+	// wake that carries no message, the seat's org parent (#3009). One notice
+	// per row.
 	DeferralNoticeAt string
 }
 
