@@ -5,8 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -769,8 +767,10 @@ func ompMaxTimeArg(ctx context.Context) string {
 // no message would be a turn with no instruction), so it is a short pointer at the
 // attached content; the real instructions travel inside the file.
 //
-// Local staging uses a dedicated temp dir (never the job worktree), and remote
-// staging uses the instance runtime-material dir. Neither can enter `git add`.
+// Local staging uses a dedicated temp dir (never the job worktree), a sandboxed
+// read-only seat stages inside its own write grant (which the seat validates is
+// outside the checkout), and remote staging uses the instance runtime-material
+// dir. None can enter `git add`.
 func ompPromptDeliveryForRunner(ctx context.Context, runner subprocess.Runner, prompt string) (promptArg string, attachArgs []string, cleanup func(), err error) {
 	if len(prompt) < ompMaxArgvPromptBytes || len(prompt) > ompMaxAttachmentBytes {
 		return ompPromptDelivery(prompt)
@@ -781,12 +781,12 @@ func ompPromptDeliveryForRunner(ctx context.Context, runner subprocess.Runner, p
 	}
 	staged, cleanup, err := stager.StageAttachment(ctx, "prompt.md", []byte(prompt))
 	if errors.Is(err, subprocess.ErrAttachmentStagingUnsupported) {
-		// A wrapper (credential env, live tee) around a local runner: the
-		// command runs on this host, so local staging is the right channel.
+		// Forwarding wrappers (credential env, live tee) around an unconfined
+		// local runner: the command reads this host's temp dir.
 		return ompPromptDelivery(prompt)
 	}
 	if err != nil {
-		return "", nil, func() {}, fmt.Errorf("stage oversize omp prompt in execution backend: %w", err)
+		return "", nil, func() {}, fmt.Errorf("stage oversize omp prompt for runner: %w", err)
 	}
 	return ompAttachedPromptPointer(), []string{"@" + staged}, cleanup, nil
 }
@@ -805,15 +805,9 @@ func ompPromptDelivery(prompt string) (promptArg string, attachArgs []string, cl
 			"omp prompt is %d bytes, above omp's %d-byte @file attachment ceiling: omp would replace the contents with a `(skipped: too large)` placeholder and answer a task it never received",
 			len(prompt), ompMaxAttachmentBytes)
 	}
-	dir, err := os.MkdirTemp("", "gitmoot-omp-prompt-*")
+	path, remove, err := subprocess.StageLocalAttachment("", "prompt.md", []byte(prompt))
 	if err != nil {
 		return "", nil, noop, fmt.Errorf("stage oversize omp prompt: %w", err)
-	}
-	remove := func() { _ = os.RemoveAll(dir) }
-	path := filepath.Join(dir, "prompt.md")
-	if err := os.WriteFile(path, []byte(prompt), 0o600); err != nil {
-		remove()
-		return "", nil, noop, fmt.Errorf("write oversize omp prompt: %w", err)
 	}
 	return ompAttachedPromptPointer(), []string{"@" + path}, remove, nil
 }

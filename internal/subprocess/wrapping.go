@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 )
 
 // WrappingRunner launches commands through Gitmoot's hidden sandbox-exec shim.
@@ -208,4 +209,44 @@ func (r WrappingRunner) RunEnvStreamWithPID(ctx context.Context, dir string, env
 
 func (r WrappingRunner) LookPath(file string) (string, error) {
 	return r.inner().LookPath(file)
+}
+
+// StageAttachment forwards to an inner runner that can stage (a remote
+// instance). Otherwise the command runs on this host inside the sandbox, so the
+// attachment must sit where the sandbox lets it read: the first write grant,
+// whose Landlock rule includes read access. A sandbox that
+// reads the whole filesystem returns ErrAttachmentStagingUnsupported so the
+// caller's own temp-dir staging applies; one that names its reads but grants
+// no write directory refuses, because a temp-dir copy would be unreadable.
+func (r WrappingRunner) StageAttachment(ctx context.Context, name string, content []byte) (string, func(), error) {
+	if stager, ok := r.inner().(AttachmentStager); ok {
+		path, cleanup, err := stager.StageAttachment(ctx, name, content)
+		if !errors.Is(err, ErrAttachmentStagingUnsupported) {
+			return path, cleanup, err
+		}
+	}
+	if len(r.ReadablePaths) == 0 && len(r.ReadableFiles) == 0 {
+		return "", func() {}, fmt.Errorf("sandbox runner reads the whole filesystem: %w", ErrAttachmentStagingUnsupported)
+	}
+	if len(r.WritablePaths) == 0 {
+		return "", func() {}, fmt.Errorf("sandbox runner grants no write directory to stage attachment %q in", name)
+	}
+	return StageLocalAttachment(r.WritablePaths[0], name, content)
+}
+
+// StageLocalAttachment writes content to name inside a fresh private directory
+// under parent (the process temp dir when parent is empty). The cleanup removes
+// the directory.
+func StageLocalAttachment(parent, name string, content []byte) (string, func(), error) {
+	dir, err := os.MkdirTemp(parent, "gitmoot-attachment-*")
+	if err != nil {
+		return "", func() {}, fmt.Errorf("stage attachment %q: %w", name, err)
+	}
+	remove := func() { _ = os.RemoveAll(dir) }
+	path := filepath.Join(dir, name)
+	if err := os.WriteFile(path, content, 0o600); err != nil {
+		remove()
+		return "", func() {}, fmt.Errorf("write attachment %q: %w", name, err)
+	}
+	return path, remove, nil
 }
