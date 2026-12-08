@@ -394,6 +394,7 @@ func messageDeferralNoticeBody(messageID int64, recipient string, wait time.Dura
 	waited := strings.TrimSuffix(wait.Truncate(time.Minute).String(), "0s")
 	return fmt.Sprintf(
 		"Your message %d to %s has waited %s undelivered. Current reason: %s. "+
-			"It stays queued and will be delivered when %s can take it; there is no need to type it into %s's pane.",
-		messageID, recipient, waited, reason, recipient, recipient)
+			"It stays queued and gitmoot keeps retrying, but a pane can stay stuck; "+
+			"if it is time-sensitive, ask %s's coordinator to check the pane.",
+		messageID, recipient, waited, reason, recipient)
 }

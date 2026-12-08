@@ -167,6 +167,12 @@ func TestOMPNotifyReceiptDecidesOutcome(t *testing.T) {
 		{name: "operator active", reply: func(id string) string {
 			return `{"v":1,"id":"` + id + `","status":"deferred","reason":"operator_active"}`
 		}, deferredReason: "operator_active"},
+		{name: "deferral detail names the gate branch", reply: func(id string) string {
+			return `{"v":1,"id":"` + id + `","status":"deferred","reason":"dialog","detail":"no_tui_handle"}`
+		}, deferredReason: "dialog (no_tui_handle)"},
+		{name: "deferral detail that is not an identifier is dropped", reply: func(id string) string {
+			return `{"v":1,"id":"` + id + `","status":"deferred","reason":"dialog","detail":"x\nforged: line"}`
+		}, deferredReason: "dialog"},
 		{name: "receipt lost after write", reply: func(string) string { return "" }, uncertain: true},
 		{name: "no reply before deadline", reply: func(string) string { return "hang" }, uncertain: true},
 		{name: "unreadable receipt", reply: func(string) string { return `{"v":1,"status":` }, uncertain: true},
