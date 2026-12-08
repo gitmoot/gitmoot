@@ -479,12 +479,13 @@ func TestPolicyRoutedReviewRechecksCIImmediatelyBeforeProvision(t *testing.T) {
 
 func TestPolicyRoutedReviewUsesOnlyPrerequisiteCI(t *testing.T) {
 	for _, test := range []struct {
-		name       string
-		gateBucket string
-		external   *github.PullRequestCheck
-		diskGuard  bool
-		requireCI  bool
-		refusal    string
+		name        string
+		gateBucket  string
+		external    *github.PullRequestCheck
+		reviewLevel string
+		diskGuard   bool
+		requireCI   bool
+		refusal     string
 	}{
 		{name: "green CI does not wait for review gate", gateBucket: "pending", external: &github.PullRequestCheck{Name: "build", Bucket: "pass"}},
 		{name: "capacity route with no external CI", gateBucket: "pending", diskGuard: true},
@@ -495,6 +496,8 @@ func TestPolicyRoutedReviewUsesOnlyPrerequisiteCI(t *testing.T) {
 		{name: "unknown external result still blocks", gateBucket: "pending", external: &github.PullRequestCheck{Name: "build"}, refusal: remoteReviewAvoidedRedCI},
 		{name: "pending bucket overrides successful state", gateBucket: "pending", external: &github.PullRequestCheck{Name: "build", Bucket: "pending", State: "SUCCESS"}, refusal: remoteReviewAvoidedCIPending},
 		{name: "bare pending state still waits", gateBucket: "pending", external: &github.PullRequestCheck{Name: "build", State: "IN_PROGRESS"}, refusal: remoteReviewAvoidedCIPending},
+		{name: "pending review-level status does not wait", gateBucket: "pending", reviewLevel: "pending", external: &github.PullRequestCheck{Name: "build", Bucket: "pass"}},
+		{name: "pending review-level status is not CI", gateBucket: "pending", reviewLevel: "pending", refusal: remoteReviewAvoidedRedCI},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			f := newRemoteReviewAdmissionFixture(t, runtime.ShellRuntime)
@@ -527,6 +530,9 @@ func TestPolicyRoutedReviewUsesOnlyPrerequisiteCI(t *testing.T) {
 			}
 			f.github.checks = []github.PullRequestCheck{
 				{Name: workflow.GitmootMergeGateContext, Bucket: test.gateBucket},
+			}
+			if test.reviewLevel != "" {
+				f.github.checks = append(f.github.checks, github.PullRequestCheck{Name: reviewLevelStatusContext, Bucket: test.reviewLevel})
 			}
 			if test.external != nil {
 				f.github.checks = append(f.github.checks, *test.external)
