@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"strconv"
 	"strings"
 	"time"
 
@@ -27,6 +28,18 @@ const (
 	// The first daemon after an upgrade would otherwise announce weeks of old
 	// backlog at once; a live daemon notices a row long before it is this old.
 	messageDeferralNoticeMaxAge = 24 * time.Hour
+
+	// Momentary delivery states: the seat exists and is reachable in
+	// principle, but its pane cannot take a wake right now. A wake held for one
+	// of these past seatWakeStallAfter escalates to the seat's org parent
+	// (#3009), because the seat itself cannot be told.
+	messageRecipientStateUnavailableReason = "recipient state unavailable; notification deferred"
+	messageRecipientUnboundReason          = "recipient is offline or its binding is unresolved"
+	messageRecipientNotDeliverablePrefix   = "recipient activity is not safely deliverable"
+
+	// seatWakeStallAfter is how long a seat wake that carries no inbox message
+	// may wait in a momentary state before its seat's parent is told (#3009).
+	seatWakeStallAfter = 15 * time.Minute
 )
 
 type messageRecipientStatus struct {
@@ -60,11 +73,11 @@ func messageRecipientReadiness(home string) func(context.Context, string) (messa
 		defer cancel()
 		snapshot, err := orgProviderSnapshot(probe, cfg)
 		if err != nil {
-			return messageRecipientStatus{reason: "recipient state unavailable; notification deferred"}, nil
+			return messageRecipientStatus{reason: messageRecipientStateUnavailableReason}, nil
 		}
 		binding, ok := snapshot.PaneBindings[role.Name]
 		if !ok || binding.PaneID == "" || binding.Ambiguous {
-			return messageRecipientStatus{reason: "recipient is offline or its binding is unresolved"}, nil
+			return messageRecipientStatus{reason: messageRecipientUnboundReason}, nil
 		}
 		status := messageRecipientStatus{state: snapshot.States[role.Name].State}
 		if _, _, remote := cockpit.RemoteBinding(role.Pane); remote {
@@ -79,10 +92,170 @@ func messageRecipientReadiness(home string) func(context.Context, string) (messa
 			status.reason = cockpit.NotificationCapability(snapshot.Sessions[role.Name].Agent)
 			status.skipRestOfPass = status.reason != ""
 		default:
-			status.reason = "recipient activity is not safely deliverable; notification deferred"
+			// Name the observed state: "blocked" (a dialog or question waiting
+			// on a human) and "unknown" call for different responses (#3009).
+			status.reason = fmt.Sprintf("%s (state %s); notification deferred", messageRecipientNotDeliverablePrefix, orUnknownState(status.state))
 		}
 		return status, nil
 	}
+}
+
+func orUnknownState(state org.LifecycleState) org.LifecycleState {
+	if strings.TrimSpace(string(state)) == "" {
+		return org.StateUnknown
+	}
+	return state
+}
+
+// isSeatWakeStallReason reports whether reason is a momentary delivery state
+// rather than a configuration state with its own alert path (unregistered,
+// seatless, remote, turn-hook runtime).
+func isSeatWakeStallReason(reason string) bool {
+	return reason == messageRecipientStateUnavailableReason || reason == messageRecipientUnboundReason ||
+		strings.HasPrefix(reason, messageRecipientNotDeliverablePrefix)
+}
+
+type seatWakeStallNotifier interface {
+	SendSeatWakeStallNotice(ctx context.Context, wakeIDs []int64, parent, body string, now time.Time) (bool, error)
+}
+
+// noticeStalledSeatWakes tells a seat's org parent, once per row, that wakes
+// for the seat have waited past seatWakeStallAfter in a momentary state
+// (#3009). A row whose inbox message has a role sender is excluded: that
+// sender is told instead (noticeDeferredMessages). Rows are batched per seat, so a seat with many
+// waiting facts costs its parent one message per pass, not one per fact.
+//
+// BEST EFFORT like noticeDeferredMessages: a failure is logged and the rows
+// stay unstamped, so the notice is still owed on the next drain.
+func noticeStalledSeatWakes(
+	ctx context.Context,
+	store wakeOutboxStore,
+	pending []db.WakeOutboxObligation,
+	reasons map[int64]string,
+	now time.Time,
+	loadOrg func() (config.OrgConfig, error),
+	resolve replyWakeDeliveryResolver,
+) {
+	notifier, ok := store.(seatWakeStallNotifier)
+	if !ok {
+		return
+	}
+	type stalledSeat struct {
+		ids    []int64
+		reason string
+		wait   time.Duration
+	}
+	stalled := map[string]*stalledSeat{}
+	var order []string
+	for _, row := range pending {
+		reason, recorded := reasons[row.ID]
+		if !recorded {
+			reason = row.LastError
+		}
+		reason = strings.TrimSpace(reason)
+		wait, owed := seatWakeStallOwed(row, reason, now)
+		if !owed {
+			continue
+		}
+		seat := strings.TrimSpace(row.TargetRole)
+		entry := stalled[seat]
+		if entry == nil {
+			entry = &stalledSeat{}
+			stalled[seat] = entry
+			order = append(order, seat)
+		}
+		entry.ids = append(entry.ids, row.ID)
+		if wait >= entry.wait {
+			entry.wait, entry.reason = wait, reason
+		}
+	}
+	if len(order) == 0 {
+		return
+	}
+	if loadOrg == nil && resolve != nil {
+		delivery, err := resolve(ctx)
+		if err != nil {
+			slog.Warn("seat wake stall notice: resolve delivery", "error", err)
+			return
+		}
+		loadOrg = delivery.loadOrg
+	}
+	if loadOrg == nil {
+		return
+	}
+	cfg, err := loadOrg()
+	if err != nil {
+		slog.Warn("seat wake stall notice: load org registry", "error", err)
+		return
+	}
+	for _, seat := range order {
+		role, registered := cfg.Role(seat)
+		if !registered {
+			continue
+		}
+		parent := strings.TrimSpace(role.Parent)
+		if parent == "" || strings.EqualFold(parent, role.Name) {
+			continue
+		}
+		if _, registered := cfg.Role(parent); !registered {
+			continue
+		}
+		entry := stalled[seat]
+		body := seatWakeStallNoticeBody(role.Name, entry.ids, entry.wait, entry.reason)
+		sent, err := notifier.SendSeatWakeStallNotice(ctx, entry.ids, parent, body, now)
+		if err != nil {
+			slog.Warn("seat wake stall notice failed", "role", role.Name, "parent", parent, "wake_outbox_rows", entry.ids, "error", err)
+			continue
+		}
+		if sent {
+			slog.Warn("seat wake stalled; parent notified", "role", role.Name, "parent", parent,
+				"wake_outbox_rows", entry.ids, "waited", entry.wait.Truncate(time.Second).String(), "reason", entry.reason)
+		}
+	}
+}
+
+// seatWakeStallOwed reports whether a pending row is owed a stall notice to
+// its seat's parent, and how long it has waited. Only a wake nobody else hears
+// about qualifies: one with no inbox message, or whose message is a system
+// notification (awaited facts, events) or the seat writing to itself.
+func seatWakeStallOwed(row db.WakeOutboxObligation, reason string, now time.Time) (time.Duration, bool) {
+	if row.DeferralNoticeAt != "" || !isSeatWakeStallReason(reason) || seatWakeHasRoleSender(row) {
+		return 0, false
+	}
+	if row.DirectivePhase == db.WakeOutboxDirectivePhaseCompletion || row.DirectivePhase == db.WakeOutboxDirectivePhaseTerminal {
+		return 0, false
+	}
+	createdAt, err := time.Parse(time.RFC3339Nano, row.CreatedAt)
+	if err != nil {
+		return 0, false
+	}
+	wait := now.Sub(createdAt)
+	return wait, wait > seatWakeStallAfter && wait <= messageDeferralNoticeMaxAge
+}
+
+// seatWakeHasRoleSender reports whether the row's inbox message was sent by a
+// role other than the recipient, whose sender notice (#2574) covers it.
+func seatWakeHasRoleSender(row db.WakeOutboxObligation) bool {
+	sender := strings.TrimSpace(row.MessageSender)
+	return row.MessageID > 0 && sender != "" && sender != db.MessageSystemSender &&
+		!strings.EqualFold(sender, strings.TrimSpace(row.TargetRole))
+}
+
+func seatWakeStallNoticeBody(seat string, ids []int64, wait time.Duration, reason string) string {
+	waited := strings.TrimSuffix(wait.Truncate(time.Minute).String(), "0s")
+	return fmt.Sprintf(
+		"Wakes for %s have waited %s undelivered (wake rows %s). Current reason: %s. "+
+			"They stay queued and are delivered once %s's pane is idle or working; "+
+			"if the pane is waiting on a dialog or question, that needs a human.",
+		seat, waited, joinWakeIDs(ids), reason, seat)
+}
+
+func joinWakeIDs(ids []int64) string {
+	parts := make([]string, 0, len(ids))
+	for _, id := range ids {
+		parts = append(parts, strconv.FormatInt(id, 10))
+	}
+	return strings.Join(parts, ", ")
 }
 
 func messageOrgLoader(home string) func() (config.OrgConfig, error) {

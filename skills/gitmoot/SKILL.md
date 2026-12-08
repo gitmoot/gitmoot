@@ -383,9 +383,9 @@ notification state:
 
 So "delivered" is `submitted`, and "deferred" is a `queued` message whose
 reason ends in "notification deferred": delivery is waiting until the recipient
-can take it. If a message to a role stays undelivered for more than 15 minutes,
-gitmoot sends you, the sender, one notice saying how long it has waited and why.
-The message stays queued and is delivered when the recipient can take it. Do
+can take it (a pane in a state other than idle/working is named, e.g. `state blocked`). After 15 minutes undelivered,
+the sender of a role message gets one notice of the wait and reason; for system wakes (awaited facts, events)
+the seat's org parent gets it instead. The wake stays queued and is delivered when the recipient can take it. Do
 not type it into the recipient's pane yourself.
 
 Read your inbox when you start or resume, and keep message ids in handoffs.

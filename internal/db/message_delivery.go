@@ -76,6 +76,68 @@ WHERE id = ? AND state = 'pending' AND deferral_notice_at = ''
 	return true, tx.Commit()
 }
 
+// SendSeatWakeStallNotice tells a seat's org parent that wakes for the seat
+// are still undelivered (#3009). It stamps deferral_notice_at on every row in
+// wakeIDs that is still pending, unstamped and carries no message from another
+// role (whose sender is told instead), then
+// inserts ONE system message to parent, in one transaction: each row is
+// reported at most once, and a failed send leaves every row owed. When no row
+// qualifies any more it returns false and writes nothing.
+func (s *Store) SendSeatWakeStallNotice(ctx context.Context, wakeIDs []int64, parent, body string, now time.Time) (bool, error) {
+	parent = strings.TrimSpace(parent)
+	if len(wakeIDs) == 0 || parent == "" || parent == MessageSystemSender || strings.TrimSpace(body) == "" {
+		return false, errors.New("seat wake stall notice needs wake rows, a parent and a body")
+	}
+	writeCtx, cancel := s.durableWriteContext(ctx, 2)
+	defer cancel()
+	sent := false
+	err := retryNotificationWrite(writeCtx, func() error {
+		var err error
+		sent, err = s.sendSeatWakeStallNoticeOnce(writeCtx, wakeIDs, parent, body, now)
+		return err
+	})
+	return sent, err
+}
+
+func (s *Store) sendSeatWakeStallNoticeOnce(ctx context.Context, wakeIDs []int64, parent, body string, now time.Time) (bool, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	stamp := now.UTC().Format(time.RFC3339Nano)
+	stamped := int64(0)
+	for _, id := range wakeIDs {
+		result, err := tx.ExecContext(ctx, `
+UPDATE wake_outbox SET deferral_notice_at = ?
+WHERE id = ? AND state = 'pending' AND deferral_notice_at = ''
+	AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.source_kind = wake_outbox.source_kind
+		AND m.source_id = wake_outbox.source_id AND m.recipient = wake_outbox.target_role
+		AND m.sender != ? AND lower(m.sender) != lower(wake_outbox.target_role))`,
+			stamp, id, MessageSystemSender)
+		if err != nil {
+			return false, err
+		}
+		changed, err := result.RowsAffected()
+		if err != nil {
+			return false, err
+		}
+		stamped += changed
+	}
+	if stamped == 0 {
+		return false, nil
+	}
+	message := Message{Sender: MessageSystemSender, Recipient: parent, Body: body, Kind: "message", SourceKind: WakeOutboxSourceWorkflowNote}
+	if _, err := insertWorkflowNoteTx(ctx, tx, WorkflowNote{
+		Author:          MessageSystemSender,
+		Body:            fmt.Sprintf("[message from=%s to=%s]\n%s", MessageSystemSender, parent, body),
+		AddressedTarget: parent, Inbox: &message,
+	}); err != nil {
+		return false, err
+	}
+	return true, tx.Commit()
+}
+
 // WakeExpiredReasonPrefix starts the reason of every wake row
 // ExpireUndeliverableWakeOutbox ends, so the inbox can tell a stopped wake
 // from one that a resolution or coalescing superseded.
