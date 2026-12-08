@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -45,6 +46,12 @@ func LoadRepoConcurrency(paths Paths) ([]RepoConcurrency, error) {
 	if err != nil {
 		return nil, err
 	}
+	return repoConcurrencyMemo.load(paths.ConfigFile, content, parseRepoConcurrency, slices.Clone[[]RepoConcurrency])
+}
+
+var repoConcurrencyMemo contentMemo[[]RepoConcurrency]
+
+func parseRepoConcurrency(content []byte) ([]RepoConcurrency, error) {
 	collected := map[string]*RepoConcurrency{}
 	order := make([]string, 0)
 	var current *RepoConcurrency

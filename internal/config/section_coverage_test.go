@@ -48,8 +48,8 @@ var (
 		"hub.go::LoadHubConfig",       // TestLoadHubConfig malformed-header case (#2710)
 		"orchestrate.go::LoadReviewConfig",
 		"pr_stalled.go::LoadPRStalledPolicy", // TestLoadPRStalledPolicyRefusesInvalidValues (#2677)
-		"remote_exec.go::LoadRemoteExecConfig",
-		"repo_concurrency.go::LoadRepoConcurrency",
+		"remote_exec.go::parseRemoteExecConfig",
+		"repo_concurrency.go::parseRepoConcurrency",
 		"require_workflow.go::LoadRequireWorkflow",
 		"result_checks.go::LoadResultChecksMode",
 		"review_router.go::LoadReviewRouterSettings",

@@ -228,14 +228,15 @@ func evaluateBlockedTaskEpisodes(ctx context.Context, store *db.Store, sink even
 		staleSubjects[subject] = candidate.ID
 	}
 
-	// The episode table is tiny (off-by-default, few blocked subjects), so a full
-	// list + byte-exact Go prefix filter is negligible and — unlike a SQL LIKE —
-	// cannot case-fold a sibling repo whose name differs only in ASCII case.
-	episodes, err := store.ListBlockedEpisodes(ctx)
+	// Runs per enabled repo every worker tick, so it reads only this repo's
+	// task episodes: a byte-exact subject range, which (unlike a SQL LIKE)
+	// cannot case-fold a sibling repo whose name differs only in ASCII case
+	// (#2913).
+	taskPrefix := "task:" + strings.TrimSpace(repo) + ":"
+	episodes, err := store.ListBlockedEpisodesWithPrefix(ctx, taskPrefix)
 	if err != nil {
 		return err
 	}
-	taskPrefix := "task:" + strings.TrimSpace(repo) + ":"
 	var digestItems []blockedTaskDigestItem
 	var exhaustedItems []blockedTaskDigestItem
 	for _, episode := range episodes {
