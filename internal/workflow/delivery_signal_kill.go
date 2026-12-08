@@ -39,14 +39,18 @@ const DeliverySignalKilledEvent = "delivery_signal_killed"
 // an exit code and the NAME IS LOST. A predicate matching only "signal:" would
 // silently miss every claude and omp death - which is most of the reviews this
 // campaign exists to protect.
-var signalExitStatusPattern = regexp.MustCompile(`exit status (129|130|137|143)\b`)
+var signalExitStatusPattern = regexp.MustCompile(`exit status (129|130|131|137|143)\b`)
 
 // signalNames maps the 128+N codes this recognises to the signal they encode.
-// Deliberately short: only signals actually observed ending a delivery on this
-// fleet, so an unrecognised code stays unclassified rather than being guessed.
+// Deliberately short: the signals a delivery's worker or the sandbox's relay
+// actually delivers (SIGQUIT among them; signalNamePattern already names it),
+// so an unrecognised code stays unclassified rather than being guessed. Since
+// #3026 a root seat's sandbox reports every runtime signal death as 128+N, so
+// each name signalNamePattern accepts needs its code here too.
 var signalNames = map[string]string{
 	"129": "hangup",
 	"130": "interrupt",
+	"131": "quit",
 	"137": "killed",
 	"143": "terminated",
 }

@@ -57,6 +57,12 @@ func TestClassifyDeliverySignalKillAcceptsBothRenderings(t *testing.T) {
 			wantSignal:    "hangup",
 			wantRendering: "exit_status",
 		},
+		{
+			name:          "exit status 131, as a namespaced root seat reports a SIGQUIT",
+			err:           errors.New("delivery failed: exit status 131"),
+			wantSignal:    "quit",
+			wantRendering: "exit_status",
+		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			kill, ok := classifyDeliverySignalKill(tt.err)
