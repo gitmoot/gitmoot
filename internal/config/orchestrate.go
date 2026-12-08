@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -244,14 +245,15 @@ type ReviewConfig struct {
 	// carryRefused reports a review config the #2977 approval carry must not
 	// trust: any field parse error, even one a later line overwrote, a
 	// misplaced global level, a line without an assignment in a review
-	// section, a file the strict TOML parser rejects, or a declaration of
-	// carry_approval_across_base_merge outside a repository's review table.
+	// section, a file the TOML parser rejects, or a declaration of
+	// carry_approval_across_base_merge in any other shape than a boolean
+	// under a repository's review table.
 	carryRefused bool
-	// carryDeclared holds each repository's carry declarations as the strict
-	// TOML parser decodes them (quoting, escapes, inline tables and comments
-	// included), keyed by the lower-cased name: true only when every one is
-	// true.
-	carryDeclared map[string]bool
+	// carryTrue holds the repository names, exactly as written, whose plain
+	// [repos."<name>".review] table assigns the carry key true, as the TOML
+	// parser decodes the file; carryVeto holds the lower-cased names with a
+	// false declaration in any shape.
+	carryTrue, carryVeto map[string]bool
 }
 
 // CarryApprovalAcrossBaseMerge reports the #2977 opt-in of repo: whether an
@@ -265,10 +267,11 @@ type ReviewConfig struct {
 // wins, including one under another capitalization of the name or an earlier
 // line of the same section, and a review config with any invalid declaration
 // (a field error, a misplaced level, a line that assigns nothing, a file the
-// strict TOML parser rejects, or the key declared anywhere but a repository's
-// review table) never carries. The line loader and the strict parser must
-// both read a true: the parser decodes what the loader cannot (escapes,
-// quoted keys, inline tables, strings holding `#`).
+// TOML parser rejects, or the key declared in any other shape than a boolean
+// under a repository's review table) never carries. The line loader and the
+// TOML parser must both read a true under the exact name: the parser decodes
+// what the loader cannot (escapes, quoted keys, inline tables, strings
+// holding `#`).
 func (c ReviewConfig) CarryApprovalAcrossBaseMerge(repo string) bool {
 	if c.carryRefused {
 		return false
@@ -283,41 +286,85 @@ func (c ReviewConfig) CarryApprovalAcrossBaseMerge(repo string) bool {
 			return false
 		}
 	}
-	return c.carryDeclared[strings.ToLower(repo)]
+	return c.carryTrue[repo] && !c.carryVeto[strings.ToLower(repo)]
 }
 
 // carryApprovalKey is the #2977 opt-in key.
 const carryApprovalKey = "carry_approval_across_base_merge"
 
 // parseCarryDeclarations decodes every carry_approval_across_base_merge
-// declaration in content with the strict TOML parser, keyed by the
-// lower-cased repository name (true only when all its declarations are
-// true). ok is false when content is not TOML the parser accepts, or a
-// declaration sits anywhere but repos.<name>.review or holds a non-boolean.
-func parseCarryDeclarations(content []byte) (declared map[string]bool, ok bool) {
+// declaration in content with the TOML parser. carryTrue names, exactly as
+// written, each repository whose plain [repos."<name>".review] table assigns
+// it true; carryVeto names, lower-cased, each repository with a false in any
+// shape. ok is false when the parser rejects content, or the key appears in
+// any other shape: a table heading or dotted path through it, an
+// array-of-tables or array element, a path other than repos.<name>.review,
+// a non-boolean, or a true the line loader cannot see (dotted or inline).
+func parseCarryDeclarations(content []byte) (carryTrue, carryVeto map[string]bool, ok bool) {
 	doc, err := tomledit.Parse(bytes.NewReader(content))
 	if err != nil {
-		return nil, false
+		return nil, nil, false
 	}
-	declared, ok = map[string]bool{}, true
+	carryTrue, carryVeto, ok = map[string]bool{}, map[string]bool{}, true
 	doc.Scan(func(key parser.Key, entry *tomledit.Entry) bool {
-		if entry.KeyValue == nil || len(key) == 0 || key[len(key)-1] != carryApprovalKey {
+		if entry.KeyValue != nil && arrayNamesCarryKey(entry.KeyValue.Value.X) {
+			ok = false
+			return false
+		}
+		if !slices.Contains(key, carryApprovalKey) {
 			return true
+		}
+		if entry.KeyValue == nil || len(key) != 4 || key[0] != "repos" || key[2] != "review" || key[3] != carryApprovalKey {
+			ok = false
+			return false
 		}
 		value := ""
 		if token, isToken := entry.KeyValue.Value.X.(parser.Token); isToken {
 			value = token.String()
 		}
-		if len(key) != 4 || key[0] != "repos" || key[2] != "review" || value != "true" && value != "false" {
+		heading := entry.Section.Heading
+		plain := heading != nil && !heading.IsArray && heading.Name.Equals(key[:3]) && len(entry.KeyValue.Name) == 1
+		switch {
+		case heading != nil && heading.IsArray:
 			ok = false
-			return false
+		case value == "false":
+			carryVeto[strings.ToLower(key[1])] = true
+		case value == "true" && plain:
+			carryTrue[key[1]] = true
+		default:
+			ok = false
 		}
-		name := strings.ToLower(key[1])
-		previous, seen := declared[name]
-		declared[name] = value == "true" && (!seen || previous)
-		return true
+		return ok
 	})
-	return declared, ok
+	return carryTrue, carryVeto, ok
+}
+
+// arrayNamesCarryKey reports whether datum is an array holding, at any
+// depth, an inline table with a key path through carryApprovalKey.
+func arrayNamesCarryKey(datum parser.Datum) bool {
+	array, isArray := datum.(parser.Array)
+	if !isArray {
+		return false
+	}
+	var walk func(parser.Datum) bool
+	walk = func(datum parser.Datum) bool {
+		switch value := datum.(type) {
+		case parser.Array:
+			for _, item := range value {
+				if element, isValue := item.(parser.Value); isValue && walk(element.X) {
+					return true
+				}
+			}
+		case parser.Inline:
+			for _, kv := range value {
+				if slices.Contains(kv.Name, carryApprovalKey) || walk(kv.Value.X) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	return walk(array)
 }
 
 type reviewConfigFieldError struct {
@@ -688,8 +735,8 @@ func LoadReviewConfig(paths Paths) (ReviewConfig, error) {
 	// Without the key's literal text the line loader applied no true, so the
 	// carry is off and the strict parse can be skipped.
 	if bytes.Contains(content, []byte(carryApprovalKey)) {
-		declared, ok := parseCarryDeclarations(content)
-		cfg.carryDeclared = declared
+		carryTrue, carryVeto, ok := parseCarryDeclarations(content)
+		cfg.carryTrue, cfg.carryVeto = carryTrue, carryVeto
 		cfg.carryRefused = cfg.carryRefused || !ok
 	}
 	return cfg, errors.Join(parseErrors...)

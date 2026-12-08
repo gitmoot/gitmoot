@@ -193,8 +193,15 @@ func TestCarryApprovalAllowedOnlyOnAnExplicitRepoOptIn(t *testing.T) {
 		// comment.
 		"escaped key after a literal #":             {optIn + "\n[repos.\"JerryFane/EFM\"]\nreview = { checks_upload_gate_command = '/opt/review/check#1', \"\\u0063arry_approval_across_base_merge\" = false }\n", "jerryfane/efm"},
 		"escaped key after a triple-quoted literal": {optIn + "\n[repos.\"JerryFane/EFM\"]\nreview = { checks_upload_gate_command = '''echo \"isn't #1\"''', \"\\u0063arry_approval_across_base_merge\" = false }\n", "jerryfane/efm"},
-		// A file the strict TOML parser rejects never carries.
+		// A file the TOML parser rejects never carries.
 		"invalid TOML elsewhere": {optIn + "\n[repos.\"jerryfane/other\"]\nnote = \"unterminated\n", "jerryfane/efm"},
+		// r3: the key in any shape but a boolean in a review table refuses,
+		// and only a true under the exact name opts in.
+		"key as a table heading":  {optIn + "\n[repos.\"jerryfane/other\".review.carry_approval_across_base_merge]\nenabled = false\n", "jerryfane/efm"},
+		"key as a dotted table":   {optIn + "\n[repos.\"jerryfane/other\".review]\ncarry_approval_across_base_merge.enabled = false\n", "jerryfane/efm"},
+		"key in an array element": {optIn + "\n[repos.\"JerryFane/EFM\"]\nreview = [{ carry_approval_across_base_merge = false }]\n", "jerryfane/efm"},
+		// The string closes on a line the loader reads as a comment.
+		"exact-name true only inside a string": {"note = '''\n[repos.\"jerryfane/efm\".review]\ncarry_approval_across_base_merge = true\n# '''\n[repos.\"JerryFane/EFM\".review]\ncarry_approval_across_base_merge = true\n", "jerryfane/efm"},
 	} {
 		if allowed(tc.body, tc.repo) {
 			t.Fatalf("%s: carry allowed on %s", name, tc.repo)
@@ -206,6 +213,7 @@ func TestCarryApprovalAllowedOnlyOnAnExplicitRepoOptIn(t *testing.T) {
 		"\n[repos.\"jerryfane/notes.review.tools\"]\nmax_parallel = 1\n",
 		"\n[repos.'jerryfane/notes.review']\nmax_parallel = 1\n",
 		"\n[review_router]\n",
+		// The parser tolerates this stray bracket, so it does not refuse.
 		"\n[repos.\"jerryfane/other\".review]]\nblocking_severity = \"P1\"\n",
 		"\n[repos.\"jerryfane/efm\".review]\nexecution = \"allowed\" # a\\b\n",
 		// Braces and escapes inside string values, and a comment naming

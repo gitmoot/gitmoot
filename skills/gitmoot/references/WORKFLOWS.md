@@ -182,12 +182,13 @@ doctor` preflights a declared section, key file included.
    every repository while the review config has any invalid declaration (a
    value that is not a boolean, a bad `blocking_severity`, `execution` or
    `level` even when a later line fixes it, a `level` in the global
-   `[review]` section, a line without `=`, a config file that is not valid
-   TOML, or `carry_approval_across_base_merge` declared anywhere but a
-   `repos."owner/repo".review` table), so a broken config never carries. The
-   declarations are also decoded with a strict TOML parser, so quoted or
-   escaped keys, inline tables and `#` inside strings cannot hide a `false`;
-   both readings must say `true`. Turning the opt-in off also revokes carries
+   `[review]` section, a line without `=`, a config file gitmoot's TOML
+   parser rejects, or `carry_approval_across_base_merge` in any other shape
+   than a boolean in a `repos."owner/repo".review` table: a table, dotted
+   path, array element or table array), so a broken config never carries. The
+   declarations are also decoded by that parser, so quoted or escaped keys,
+   inline tables and `#` inside strings cannot hide a `false`; the opt-in
+   needs a `true` under the exact registered name in both readings. Turning the opt-in off also revokes carries
    already recorded. The carry runs when the daemon's PR watcher
    sees the new head of a same-repository pull request (fork pull requests
    never carry: the watcher's per-head steps skip a head branch outside the
