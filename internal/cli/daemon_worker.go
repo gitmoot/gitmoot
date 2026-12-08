@@ -2623,8 +2623,11 @@ func landlockRuntimeRunner(runner subprocess.Runner, reads, readFiles, writes, e
 	files := append([]string(nil), readFiles...)
 	writable := append([]string(nil), writes...)
 	runtimeEnv := append([]string(nil), env...)
+	// One grant set per runner: a prompt staged for this job becomes a
+	// read-only file inside its sandbox (#3004).
+	attachments := &subprocess.AttachmentReads{}
 	wrap := func(inner subprocess.Runner) subprocess.WrappingRunner {
-		return subprocess.WrappingRunner{Inner: inner, ReadablePaths: readable, ReadableFiles: files, WritablePaths: writable, ReadOnlyWorkdir: readOnlyWorkdir, NoExecution: noExecution, Env: runtimeEnv}
+		return subprocess.WrappingRunner{Inner: inner, ReadablePaths: readable, ReadableFiles: files, WritablePaths: writable, ReadOnlyWorkdir: readOnlyWorkdir, NoExecution: noExecution, Env: runtimeEnv, Attachments: attachments}
 	}
 	if tee, ok := runner.(subprocess.TeeRunner); ok {
 		inner := tee.Inner

@@ -15,6 +15,8 @@ import (
 
 	"github.com/landlock-lsm/go-landlock/landlock"
 	llsys "github.com/landlock-lsm/go-landlock/landlock/syscall"
+
+	"github.com/gitmoot/gitmoot/internal/subprocess"
 )
 
 // MinimumABI is the oldest Landlock ABI that confines file truncation as well
@@ -112,12 +114,12 @@ func execSandbox(readPaths, readFiles, writePaths []string, argv []string, readO
 	}
 
 	var rules []landlock.Rule
-	if noExecution && len(readPaths) == 0 && len(readFiles) == 0 {
+	if noExecution && subprocess.SandboxReadsWholeFilesystem(readPaths, readFiles) {
 		// A no-execution seat must name its reads; the historical RO "/" rule
 		// would grant Execute on the whole filesystem.
 		return errors.New("no-execution sandbox requires explicit read paths")
 	}
-	if len(readPaths) == 0 && len(readFiles) == 0 {
+	if subprocess.SandboxReadsWholeFilesystem(readPaths, readFiles) {
 		// Preserve the original write-confinement contract for existing produce
 		// stages: the filesystem is readable while writes remain allowlisted.
 		rules = append(rules, landlock.RODirs("/"))

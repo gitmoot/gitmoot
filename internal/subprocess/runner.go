@@ -34,7 +34,8 @@ type AttachmentStager interface {
 // StageAttachment when nothing beneath it stages and nothing confines what the
 // command may read on this host. Callers treat it like a runner that is not an
 // AttachmentStager at all and stage in the local temp dir instead. A sandboxing
-// wrapper stages inside its own grants rather than returning it.
+// wrapper never returns it for a sandbox that names its reads: it stages and
+// grants the file itself.
 var ErrAttachmentStagingUnsupported = errors.New("runner cannot stage attachments")
 
 // EnvRunner is an optional Runner capability: it runs a command with extra

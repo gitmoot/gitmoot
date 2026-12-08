@@ -767,10 +767,10 @@ func ompMaxTimeArg(ctx context.Context) string {
 // no message would be a turn with no instruction), so it is a short pointer at the
 // attached content; the real instructions travel inside the file.
 //
-// Local staging uses a dedicated temp dir (never the job worktree), a sandboxed
-// read-only seat stages inside its own write grant (which the seat validates is
-// outside the checkout), and remote staging uses the instance runtime-material
-// dir. None can enter `git add`.
+// Local staging uses a dedicated temp dir (never the job worktree) and remote
+// staging uses the instance runtime-material dir; a sandboxed seat additionally
+// grants the staged file as a read-only file inside its sandbox. Neither path
+// can enter `git add`.
 func ompPromptDeliveryForRunner(ctx context.Context, runner subprocess.Runner, prompt string) (promptArg string, attachArgs []string, cleanup func(), err error) {
 	if len(prompt) < ompMaxArgvPromptBytes || len(prompt) > ompMaxAttachmentBytes {
 		return ompPromptDelivery(prompt)

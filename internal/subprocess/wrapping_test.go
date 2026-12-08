@@ -64,6 +64,36 @@ func TestWrappingRunnerReadOnlyWorkdirArgv(t *testing.T) {
 	}
 }
 
+// TestWrappingRunnerGrantsAStagedAttachment (#3004): a sandbox that names its
+// reads passes each staged attachment to sandbox-exec as --read-file, through
+// a copy of the runner too, and withdraws it at cleanup.
+func TestWrappingRunnerGrantsAStagedAttachment(t *testing.T) {
+	capture := &wrappingCaptureRunner{}
+	runner := WrappingRunner{Inner: capture, Executable: "/opt/gitmoot", ReadablePaths: []string{"/review"}, Attachments: &AttachmentReads{}}
+	path, cleanup, err := runner.StageAttachment(context.Background(), "prompt.md", []byte("task"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	copied := runner
+	if _, err := copied.Run(context.Background(), "/review", "omp", "@"+path); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"sandbox-exec", "--read", "/review", "--read-file", path, "--", "omp", "@" + path}
+	if !reflect.DeepEqual(capture.args, want) {
+		t.Fatalf("args %v, want %v", capture.args, want)
+	}
+	cleanup()
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("staged file survived cleanup: %v", err)
+	}
+	if _, err := runner.Run(context.Background(), "/review", "omp"); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"sandbox-exec", "--read", "/review", "--", "omp"}; !reflect.DeepEqual(capture.args, want) {
+		t.Fatalf("after cleanup args %v, want %v", capture.args, want)
+	}
+}
+
 func TestWrappingRunnerPIDMethodsFallBackToPlainRunner(t *testing.T) {
 	tests := []struct {
 		name string

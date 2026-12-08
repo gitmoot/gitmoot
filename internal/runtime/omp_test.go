@@ -3521,54 +3521,81 @@ func TestOmpOversizePromptUsesExecutionBackendAttachment(t *testing.T) {
 
 // TestOmpOversizePromptBehindWrappers (#3004): the env and tee wrappers
 // implement AttachmentStager only to forward to a remote runner. In the chains
-// production builds around a local runner, an oversize prompt must still be
-// staged, and staged where the command can read it: the process temp dir for an
-// unconfined run, the sandbox's write grant for a read-only seat.
+// production builds, an oversize prompt must still be staged, and a sandboxed
+// read-only seat must be granted the staged file: the seat on this host runs as
+// Env{Wrapping{Tee{InstanceRunner{LocalBackend}}}}, whose instance root is
+// outside every sandbox grant.
 func TestOmpOversizePromptBehindWrappers(t *testing.T) {
 	prompt := strings.Repeat("wrapped prompt\n", ompMaxArgvPromptBytes/8)
-	grant := t.TempDir()
 	local := subprocess.GroupRunner{}
-	seat := subprocess.WrappingRunner{
-		Inner:           subprocess.TeeRunner{Inner: local},
-		ReadablePaths:   []string{t.TempDir()},
-		WritablePaths:   []string{grant},
-		ReadOnlyWorkdir: true,
+	stage := func(t *testing.T, runner subprocess.Runner) (string, func()) {
+		t.Helper()
+		promptArg, attachArgs, cleanup, err := ompPromptDeliveryForRunner(context.Background(), runner, prompt)
+		if err != nil {
+			t.Fatalf("oversize prompt was not staged: %v", err)
+		}
+		if promptArg != ompAttachedPromptPointer() || len(attachArgs) != 1 || !strings.HasPrefix(attachArgs[0], "@") {
+			t.Fatalf("prompt delivery arg=%q attachments=%v", promptArg, attachArgs)
+		}
+		path := strings.TrimPrefix(attachArgs[0], "@")
+		content, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(content) != prompt {
+			t.Fatalf("staged prompt bytes=%d, want %d", len(content), len(prompt))
+		}
+		return path, cleanup
 	}
-	for name, tc := range map[string]struct {
-		runner subprocess.Runner
-		under  string
-	}{
-		"env around tee (local run)":     {runner: subprocess.EnvInjectingRunner{Inner: subprocess.TeeRunner{Inner: local}, Env: []string{"K=V"}}, under: os.TempDir()},
-		"tee alone":                      {runner: subprocess.TeeRunner{Inner: local}, under: os.TempDir()},
-		"env around sandbox (read-only)": {runner: subprocess.EnvInjectingRunner{Inner: seat, Env: []string{"K=V"}}, under: grant},
-		"sandbox reading the whole disk": {runner: subprocess.WrappingRunner{Inner: subprocess.TeeRunner{Inner: local}, WritablePaths: []string{grant}}, under: os.TempDir()},
+	for name, runner := range map[string]subprocess.Runner{
+		"env around tee (local run)":     subprocess.EnvInjectingRunner{Inner: subprocess.TeeRunner{Inner: local}, Env: []string{"K=V"}},
+		"tee alone":                      subprocess.TeeRunner{Inner: local},
+		"sandbox reading the whole disk": subprocess.WrappingRunner{Inner: subprocess.TeeRunner{Inner: local}},
 	} {
 		t.Run(name, func(t *testing.T) {
-			promptArg, attachArgs, cleanup, err := ompPromptDeliveryForRunner(context.Background(), tc.runner, prompt)
-			if err != nil {
-				t.Fatalf("oversize prompt was not staged: %v", err)
-			}
+			path, cleanup := stage(t, runner)
 			defer cleanup()
-			if promptArg != ompAttachedPromptPointer() || len(attachArgs) != 1 || !strings.HasPrefix(attachArgs[0], "@") {
-				t.Fatalf("prompt delivery arg=%q attachments=%v", promptArg, attachArgs)
-			}
-			path := strings.TrimPrefix(attachArgs[0], "@")
-			if !strings.HasPrefix(path, tc.under+string(os.PathSeparator)) {
-				t.Fatalf("staged at %s, want under %s", path, tc.under)
-			}
-			content, err := os.ReadFile(path)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if string(content) != prompt {
-				t.Fatalf("staged prompt bytes=%d, want %d", len(content), len(prompt))
+			if !strings.HasPrefix(path, os.TempDir()+string(os.PathSeparator)) {
+				t.Fatalf("staged at %s, want the temp dir", path)
 			}
 		})
 	}
-	t.Run("sandbox naming reads but no write grant refuses", func(t *testing.T) {
-		noWrite := seat
-		noWrite.WritablePaths = nil
-		if _, _, _, err := ompPromptDeliveryForRunner(context.Background(), noWrite, prompt); err == nil {
+
+	backend, err := execbackend.NewLocalBackend(filepath.Join(t.TempDir(), "instances"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	instance, err := backend.Provision(context.Background(), execbackend.JobScope{JobID: "job-sandboxed-omp-prompt"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = backend.Destroy(context.Background(), instance) })
+	for name, inner := range map[string]subprocess.Runner{
+		"local instance (deployed chain)": subprocess.TeeRunner{Inner: execbackend.InstanceRunner{Backend: backend, Instance: instance}},
+		"plain local process":             subprocess.TeeRunner{Inner: local},
+	} {
+		t.Run("read-only seat on a "+name+" is granted the staged prompt", func(t *testing.T) {
+			grants := &subprocess.AttachmentReads{}
+			seat := subprocess.EnvInjectingRunner{Env: []string{"K=V"}, Inner: subprocess.WrappingRunner{
+				Inner:           inner,
+				ReadablePaths:   []string{t.TempDir()},
+				WritablePaths:   []string{t.TempDir()},
+				ReadOnlyWorkdir: true,
+				Attachments:     grants,
+			}}
+			path, cleanup := stage(t, seat)
+			if !reflect.DeepEqual(grants.Files(), []string{path}) {
+				t.Fatalf("sandbox grants %v, want the staged prompt %s", grants.Files(), path)
+			}
+			cleanup()
+			if len(grants.Files()) != 0 {
+				t.Fatalf("cleanup left grants %v", grants.Files())
+			}
+		})
+	}
+	t.Run("sandbox naming reads with no grant set refuses", func(t *testing.T) {
+		seat := subprocess.WrappingRunner{Inner: subprocess.TeeRunner{Inner: local}, ReadablePaths: []string{t.TempDir()}}
+		if _, _, _, err := ompPromptDeliveryForRunner(context.Background(), seat, prompt); err == nil {
 			t.Fatal("staged a prompt the sandbox could not read")
 		}
 	})
