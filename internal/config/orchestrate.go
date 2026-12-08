@@ -289,20 +289,59 @@ func appliedCarryDeclaration(line string, inSection bool, repo string) bool {
 	return ok && inSection && repo != "" && strings.TrimSpace(key) == carryApprovalKey
 }
 
-// escapedKey reports whether line may spell a key with a TOML escape, which
-// this line loader does not decode:
-// `"\u0063arry_approval_across_base_merge" = false`, or the same key inside an
-// inline table, would otherwise be skipped. A backslash before the first `=`
-// is in a key (bare keys and literal strings cannot hold one); on a line with
-// an inline table any backslash counts. (A header naming a repository through
-// an escape resolves to no repository, so the opt-in key under it is an
-// unapplied mention.)
-func escapedKey(line string) bool {
-	if strings.HasPrefix(line, "[") {
-		return false
+// scanCarryLine reads raw as TOML for the carry refusal, which the line
+// loader's own comment stripping cannot serve: that stripper knows only
+// basic strings, so a `#` inside a literal string would cut off a declaration
+// after it. code is raw up to its comment, recognizing basic and literal
+// strings. escaped reports whether the line may spell a key with a TOML
+// escape the loader does not decode, as in
+// `"\u0063arry_approval_across_base_merge" = false` or the same key inside an
+// inline table: a backslash before the first `=` (bare keys and literal
+// strings cannot hold one), or any backslash on a line whose value opens an
+// inline table outside a string (so `"${HOME}"` is not one). A table header
+// never counts: one naming a repository through an escape resolves to no
+// repository, so the opt-in key under it is an unapplied mention.
+func scanCarryLine(raw string) (code string, escaped bool) {
+	line := strings.TrimSpace(raw)
+	header := strings.HasPrefix(line, "[")
+	const (
+		bare = iota
+		basic
+		literal
+	)
+	state, assigned, inline, keyBackslash, backslash := bare, false, false, false, false
+	for index := 0; index < len(line); index++ {
+		switch c := line[index]; state {
+		case basic:
+			switch c {
+			case '\\':
+				backslash, keyBackslash = true, keyBackslash || !assigned
+				index++
+			case '"':
+				state = bare
+			}
+		case literal:
+			if c == '\'' {
+				state = bare
+			}
+		default:
+			switch c {
+			case '#':
+				line = line[:index]
+			case '"':
+				state = basic
+			case '\'':
+				state = literal
+			case '=':
+				assigned = true
+			case '{':
+				inline = inline || assigned
+			case '\\':
+				backslash, keyBackslash = true, keyBackslash || !assigned
+			}
+		}
 	}
-	key, value, _ := strings.Cut(line, "=")
-	return strings.Contains(key, `\`) || strings.Contains(value, "{") && strings.Contains(value, `\`)
+	return strings.TrimSpace(line), !header && (keyBackslash || inline && backslash)
 }
 
 type reviewConfigFieldError struct {
@@ -612,11 +651,9 @@ func LoadReviewConfig(paths Paths) (ReviewConfig, error) {
 		}
 		// Classified by mention, not by header shape: no header heuristic
 		// can name every way a section is skipped, but every hidden opt-in
-		// still names its key. The one way to spell a key without its text
-		// is a TOML escape, which needs a backslash in a key or an inline
-		// table (bare keys and literal strings cannot hold one).
-		if strings.Contains(line, carryApprovalKey) && !appliedCarryDeclaration(line, inSection, repo) ||
-			escapedKey(line) {
+		// still names its key, unless a TOML escape spells it.
+		if code, escaped := scanCarryLine(raw); escaped ||
+			strings.Contains(code, carryApprovalKey) && !appliedCarryDeclaration(code, inSection, repo) {
 			cfg.carryRefused = true
 		}
 		if section, ok := sectionHeader(line); ok {

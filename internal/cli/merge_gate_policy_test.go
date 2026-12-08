@@ -189,6 +189,8 @@ func TestCarryApprovalAllowedOnlyOnAnExplicitRepoOptIn(t *testing.T) {
 		"escaped key false":              {optIn + "\n[repos.\"JerryFane/EFM\".review]\n\"\\u0063arry_approval_across_base_merge\" = false\n", "jerryfane/efm"},
 		"escaped repository name":        {optIn + "\n[repos.\"jerryfane/\\u0065fm\".review]\ncarry_approval_across_base_merge = false\n", "jerryfane/efm"},
 		"escaped key in an inline table": {optIn + "\n[repos.\"JerryFane/EFM\"]\nreview = { \"\\u0063arry_approval_across_base_merge\" = false }\n", "jerryfane/efm"},
+		// A # inside a literal string is not a comment.
+		"escaped key after a literal #": {optIn + "\n[repos.\"JerryFane/EFM\"]\nreview = { checks_upload_gate_command = '/opt/review/check#1', \"\\u0063arry_approval_across_base_merge\" = false }\n", "jerryfane/efm"},
 	} {
 		if allowed(tc.body, tc.repo) {
 			t.Fatalf("%s: carry allowed on %s", name, tc.repo)
@@ -202,6 +204,10 @@ func TestCarryApprovalAllowedOnlyOnAnExplicitRepoOptIn(t *testing.T) {
 		"\n[review_router]\n",
 		"\n[repos.\"jerryfane/other\".review]]\nblocking_severity = \"P1\"\n",
 		"\n[repos.\"jerryfane/efm\".review]\nexecution = \"allowed\" # a\\b\n",
+		// A brace and a backslash inside a string value are not an inline
+		// table, and a comment naming the key declares nothing.
+		"\n[repos.\"jerryfane/other\".workspace]\nrequire = [\"test -f \\\"${HOME}/.cache/toolchain/version\\\"\"]\n",
+		"\n# carry_approval_across_base_merge = false is the default\n",
 	} {
 		if !allowed(optIn+body, "jerryfane/efm") {
 			t.Fatalf("carry refused beside %q", body)

@@ -183,7 +183,8 @@ doctor` preflights a declared section, key file included.
    value that is not a boolean, a bad `blocking_severity`, `execution` or
    `level` even when a later line fixes it, a `level` in the global
    `[review]` section, a line without `=`, a backslash in a key or on a
-   line with an inline table (a TOML escape could hide a key), or any line naming
+   line whose value opens an inline table (a TOML escape could hide a key;
+   a brace inside a string opens none), or any line naming
    `carry_approval_across_base_merge` that is not a plain assignment inside a
    repository's review section, such as one under a malformed or quoted
    header), so a broken config never carries. Turning the opt-in off also revokes carries
