@@ -156,3 +156,17 @@ func TestConditionalCacheStaysWithinItsByteBound(t *testing.T) {
 		t.Fatal("the entry just stored was dropped")
 	}
 }
+
+// A body that is not a check-runs page fails the read instead of reporting a
+// commit with no CI.
+func TestListCheckRunsForRefRefusesAPageWithoutTotalCount(t *testing.T) {
+	resetConditionalState()
+	runner := &fakeRunner{results: []subprocess.Result{ok200(`W/"k1"`, `{"name":"build","status":"completed","conclusion":"success"}`)}}
+	checks, err := (&GhClient{Runner: runner}).ListCheckRunsForRef(context.Background(), Repository{Owner: "o", Name: "r"}, "abc")
+	if err == nil {
+		t.Fatalf("ListCheckRunsForRef = %+v, nil; want an error", checks)
+	}
+	if cachedConditionalEntries() != 0 {
+		t.Fatal("the malformed page stayed cached")
+	}
+}

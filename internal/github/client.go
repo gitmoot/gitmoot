@@ -1557,7 +1557,7 @@ func (c *GhClient) conditionalCheckRuns(ctx context.Context, repo Repository, pa
 		return nil, false, err
 	}
 	var page struct {
-		TotalCount int `json:"total_count"`
+		TotalCount *int `json:"total_count"`
 		CheckRuns  []struct {
 			App *struct {
 				ID int64 `json:"id"`
@@ -1574,7 +1574,13 @@ func (c *GhClient) conditionalCheckRuns(ctx context.Context, repo Repository, pa
 		evictConditionalEntry(key)
 		return nil, false, fmt.Errorf("decode gh check-runs response: %w", err)
 	}
-	if page.TotalCount > len(page.CheckRuns) {
+	// A response without total_count is not a check-runs page; reading it as
+	// an empty one would report a commit with no CI.
+	if page.TotalCount == nil {
+		evictConditionalEntry(key)
+		return nil, false, errors.New("decode gh check-runs response: no total_count")
+	}
+	if *page.TotalCount > len(page.CheckRuns) {
 		evictConditionalEntry(key)
 		storeListPages(key, 2)
 		return nil, false, nil
