@@ -1169,6 +1169,10 @@ type tickCandidates struct {
 	skipAgedReclaim    bool
 	// reclaimBudget is this tick's worktree reclaim budget state (#2517).
 	reclaimBudget reclaimTickState
+	// reclaimAttempts counts the reclaim attempts this carrier reserved
+	// checkouts for and started; the background loop reads it to choose its
+	// next pause (#2913).
+	reclaimAttempts int
 	// reserve claims checkout keys for a reclaim attempt; nil reserves
 	// nothing (a tick that runs reclaim itself holds the dispatch goroutine).
 	reserve func(keys ...string) (func(), bool)
@@ -1992,6 +1996,9 @@ func attemptDelegationReclaim(ctx context.Context, worker jobWorker, cand *tickC
 		return false, nil
 	}
 	defer release()
+	if cand != nil {
+		cand.reclaimAttempts++
+	}
 	_, ok, err := prepareDelegationCleanup(ctx, worker, label, job, path, now)
 	if err != nil {
 		return false, stopDelegationCleanupPass(err)

@@ -1,8 +1,10 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -81,4 +83,78 @@ func TestRepoConcurrencyMemoFollowsEditsAndIsolatesCallers(t *testing.T) {
 	if err != nil || len(third) != 1 || third[0].MaxParallel != 3 {
 		t.Fatalf("after edit = %+v, %v; want max_parallel 3", third, err)
 	}
+}
+
+// Validation reads the API key file, which changes independently of
+// config.toml: fixing its mode, or creating it, must take effect on the next
+// load of an unchanged config, as it did before the memo.
+func TestRemoteExecConfigMemoRevalidatesKeyFileEachLoad(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.toml")
+	paths := Paths{ConfigFile: path}
+	keyFile := filepath.Join(dir, "e2b-api-key")
+	writeMemoTestConfig(t, path, fmt.Sprintf("[remote_exec]\nbackend = \"remote\"\ne2b_api_key_file = %q\ne2b_template = \"template-test\"\ne2b_omp_template = \"omp-template-test\"\ne2b_base_url = \"https://control.example\"\ne2b_domain = \"sandboxes.example\"\ncredential_gateway_listen = \"127.0.0.1:8443\"\ncredential_gateway_url = \"https://broker.example:8443\"\n", keyFile))
+
+	if _, err := LoadRemoteExecConfig(paths); err == nil {
+		t.Fatal("load with the key file missing: error = nil")
+	}
+	if err := os.WriteFile(keyFile, []byte("api-key-GITMOOT-IMPL\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(keyFile, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadRemoteExecConfig(paths); err == nil || !strings.Contains(err.Error(), "permissions") {
+		t.Fatalf("load with a group-readable key file: error = %v, want a permissions refusal", err)
+	}
+	if err := os.Chmod(keyFile, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadRemoteExecConfig(paths)
+	if err != nil || cfg.Backend != "remote" {
+		t.Fatalf("load after fixing the key file = %q, %v; want backend remote", cfg.Backend, err)
+	}
+}
+
+// clone copies the mutable fields by name. A field added later that can alias
+// (pointer, map, slice, interface, func, chan) would be shared between callers
+// through the memo; this fails until clone handles it and the field is listed.
+func TestRemoteExecConfigCloneCoversEveryAliasingField(t *testing.T) {
+	handled := map[string]bool{
+		"RemoteExecConfig.LocalUID":          true,
+		"RemoteExecConfig.LocalGID":          true,
+		"RemoteExecConfig.SandboxdProviders": true,
+		"RemoteExecConfig.AnySandbox":        true,
+	}
+	var walk func(reflect.Type)
+	seen := map[reflect.Type]bool{}
+	walk = func(typ reflect.Type) {
+		if seen[typ] {
+			return
+		}
+		seen[typ] = true
+		for i := 0; i < typ.NumField(); i++ {
+			field := typ.Field(i)
+			name := typ.Name() + "." + field.Name
+			switch field.Type.Kind() {
+			case reflect.Pointer, reflect.Map, reflect.Slice, reflect.Interface, reflect.Func, reflect.Chan:
+				if !handled[name] {
+					t.Errorf("%s (%s) can alias between memo callers: copy it in RemoteExecConfig.clone and list it here", name, field.Type)
+				}
+				if field.Type.Kind() == reflect.Interface || field.Type.Kind() == reflect.Func {
+					continue
+				}
+				elem := field.Type.Elem()
+				if field.Type.Kind() == reflect.Map && elem.Kind() == reflect.Pointer {
+					elem = elem.Elem()
+				}
+				if elem.Kind() == reflect.Struct {
+					walk(elem)
+				}
+			case reflect.Struct:
+				walk(field.Type)
+			}
+		}
+	}
+	walk(reflect.TypeOf(RemoteExecConfig{}))
 }

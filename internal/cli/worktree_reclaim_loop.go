@@ -118,7 +118,7 @@ func runWorktreeReclaimLoopPass(ctx context.Context, store *db.Store, worker job
 		if cand.agedReclaim.attempted {
 			next = now
 		}
-		if len(cand.reclaimBudget.started) > 0 {
+		if cand.reclaimAttempts > 0 {
 			busy = true
 		}
 	}()

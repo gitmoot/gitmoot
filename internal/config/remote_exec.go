@@ -189,7 +189,17 @@ func LoadRemoteExecConfig(paths Paths) (RemoteExecConfig, error) {
 	if err != nil {
 		return RemoteExecConfig{}, err
 	}
-	return remoteExecMemo.load(paths.ConfigFile, content, parseRemoteExecConfig, RemoteExecConfig.clone)
+	cfg, err := remoteExecMemo.load(paths.ConfigFile, content, parseRemoteExecConfig, RemoteExecConfig.clone)
+	if err != nil {
+		return RemoteExecConfig{}, err
+	}
+	// Validation runs on every load, outside the memo: with backend=remote it
+	// reads the API key file, whose mode and contents can change while
+	// config.toml does not.
+	if err := validateRemoteExecConfig(cfg); err != nil {
+		return RemoteExecConfig{}, err
+	}
+	return cfg, nil
 }
 
 var remoteExecMemo contentMemo[RemoteExecConfig]
@@ -223,6 +233,9 @@ func (c RemoteExecConfig) clone() RemoteExecConfig {
 	return c
 }
 
+// parseRemoteExecConfig reads the [remote_exec] sections from content. It
+// depends on the bytes alone, so LoadRemoteExecConfig memoizes it and
+// validates its result separately.
 func parseRemoteExecConfig(content []byte) (RemoteExecConfig, error) {
 	cfg := DefaultRemoteExecConfig()
 	current := false
@@ -366,9 +379,6 @@ func parseRemoteExecConfig(content []byte) (RemoteExecConfig, error) {
 		default:
 			// Ignore unknown keys so the section remains forward-compatible.
 		}
-	}
-	if err := validateRemoteExecConfig(cfg); err != nil {
-		return RemoteExecConfig{}, err
 	}
 	return cfg, nil
 }

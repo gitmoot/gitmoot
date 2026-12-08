@@ -106,6 +106,9 @@ func TestListBlockedEpisodesWithPrefixReturnsExactlyThePrefixRange(t *testing.T)
 	if len(subjects) != len(want) || subjects[0] != want[0] || subjects[1] != want[1] {
 		t.Fatalf("subjects = %q, want %q", subjects, want)
 	}
+	if _, err := store.ListBlockedEpisodesWithPrefix(ctx, ""); err == nil {
+		t.Fatal("ListBlockedEpisodesWithPrefix(\"\") error = nil, want a refusal (no upper bound)")
+	}
 }
 
 func TestPrefixUpperBound(t *testing.T) {

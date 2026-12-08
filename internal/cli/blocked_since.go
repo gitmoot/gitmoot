@@ -240,9 +240,6 @@ func evaluateBlockedTaskEpisodes(ctx context.Context, store *db.Store, sink even
 	var digestItems []blockedTaskDigestItem
 	var exhaustedItems []blockedTaskDigestItem
 	for _, episode := range episodes {
-		if !strings.HasPrefix(episode.Subject, taskPrefix) {
-			continue
-		}
 		// Tasks have an authoritative blocked set (gitmoot's own state), so an
 		// episode whose task is no longer blocked is cleared immediately — no
 		// staleness heuristic needed (unlike the ambiguous Herdr role source).

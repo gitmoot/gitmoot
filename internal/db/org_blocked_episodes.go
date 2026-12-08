@@ -161,13 +161,12 @@ func (s *Store) ListBlockedEpisodes(ctx context.Context) ([]BlockedEpisode, erro
 // ListBlockedEpisodesWithPrefix returns the open episodes whose subject starts
 // with prefix, byte for byte, in stable subject order. It reads a range of the
 // subject primary key (BINARY collation) instead of the whole table, and,
-// unlike LIKE, cannot case-fold a sibling subject. An empty prefix lists all.
+// unlike LIKE, cannot case-fold a sibling subject. A prefix with no upper
+// bound (empty or all 0xff bytes) is refused: ListBlockedEpisodes lists all.
 func (s *Store) ListBlockedEpisodesWithPrefix(ctx context.Context, prefix string) ([]BlockedEpisode, error) {
 	upper, bounded := prefixUpperBound(prefix)
 	if !bounded {
-		return s.queryBlockedEpisodes(ctx, `SELECT subject, blocked_since, COALESCE(emitted_at, ''),
-				task_emit_count, task_exhausted_at, updated_at
-			FROM org_blocked_episodes WHERE subject >= ? ORDER BY subject`, prefix)
+		return nil, fmt.Errorf("blocked episode prefix %q has no upper bound", prefix)
 	}
 	return s.queryBlockedEpisodes(ctx, `SELECT subject, blocked_since, COALESCE(emitted_at, ''),
 			task_emit_count, task_exhausted_at, updated_at
