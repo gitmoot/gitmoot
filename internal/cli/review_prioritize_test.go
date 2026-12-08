@@ -118,6 +118,31 @@ func TestReviewPrioritizeMovesAReviewAheadWithinItsRepoOnly(t *testing.T) {
 	if got, want := order(), "b1,a2,b2,a3,ask1"; got != want {
 		t.Fatalf("queue order after a3 was requeued = %s, want %s", got, want)
 	}
+
+	// A bumped job a later filter holds (here a blocker retry in the future)
+	// takes no slot: its repo's eligible job keeps its own queue position.
+	future := time.Now().Add(time.Hour).UTC().Format(time.RFC3339Nano)
+	for _, s := range []struct{ id, payload string }{
+		{"c1", `{"repo":"owner/c"}`},
+		{"c2", `{"repo":"owner/c","blocker_retry_at":"` + future + `"}`},
+	} {
+		if err := store.CreateJobWithEvent(ctx, db.Job{
+			ID: s.id, Agent: "worker", Type: "review", State: string(workflow.JobQueued),
+			Repo: "owner/c", Payload: s.payload,
+		}, db.JobEvent{Kind: string(workflow.JobQueued), Message: "seed"}); err != nil {
+			t.Fatalf("seed %s: %v", s.id, err)
+		}
+	}
+	if code, _, errOut := prioritize("c2"); code != 0 {
+		t.Fatalf("prioritize c2: code=%d stderr=%q", code, errOut)
+	}
+	pending, err := listPendingQueuedJobs(ctx, defaultJobWorker(store, io.Discard, home), "owner/c", "", true)
+	if err != nil {
+		t.Fatalf("listPendingQueuedJobs: %v", err)
+	}
+	if len(pending) != 1 || pending[0].ID != "c1" || pending[0].QueueSlotSeq != 0 {
+		t.Fatalf("eligible owner/c work = %+v, want c1 alone at its own queue position", pending)
+	}
 }
 
 // A moved job dispatches at the queue position of the slot it moved into, so

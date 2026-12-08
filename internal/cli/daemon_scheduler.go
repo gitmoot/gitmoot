@@ -2951,9 +2951,6 @@ func listPendingQueuedJobs(ctx context.Context, worker jobWorker, repoFilter str
 	if err != nil {
 		return nil, err
 	}
-	if jobs, err = orderBumpedQueuedJobs(ctx, worker.Store, jobs); err != nil {
-		return nil, err
-	}
 	// #2726: a review waits while another review of the same (repo, PR) at a
 	// different head is running, or dispatched by this process and not yet
 	// reaped, so its prior-verdict list, rendered at dispatch, has that
@@ -3058,7 +3055,9 @@ func listPendingQueuedJobs(ctx context.Context, worker jobWorker, repoFilter str
 		}
 		pending = append(pending, job)
 	}
-	return pending, nil
+	// #3012: bumps reorder only the eligible jobs, so a bumped job a filter above
+	// held takes no slot from its repo's eligible work.
+	return orderBumpedQueuedJobs(ctx, worker.Store, pending)
 }
 
 // runQueuedJobsForRepoPool is the opt-in (--scheduler=pool) continuous scheduler
