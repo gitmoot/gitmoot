@@ -202,6 +202,9 @@ func TestCarryApprovalAllowedOnlyOnAnExplicitRepoOptIn(t *testing.T) {
 		"key in an array element": {optIn + "\n[repos.\"JerryFane/EFM\"]\nreview = [{ carry_approval_across_base_merge = false }]\n", "jerryfane/efm"},
 		// The string closes on a line the loader reads as a comment.
 		"exact-name true only inside a string": {"note = '''\n[repos.\"jerryfane/efm\".review]\ncarry_approval_across_base_merge = true\n# '''\n[repos.\"JerryFane/EFM\".review]\ncarry_approval_across_base_merge = true\n", "jerryfane/efm"},
+		// r4: after a table array under repos, a review heading belongs to
+		// an array element.
+		"review table of an array element": {"[[repos]]\nname = \"x\"\n[repos.\"jerryfane/efm\".review]\ncarry_approval_across_base_merge = true\n", "jerryfane/efm"},
 	} {
 		if allowed(tc.body, tc.repo) {
 			t.Fatalf("%s: carry allowed on %s", name, tc.repo)

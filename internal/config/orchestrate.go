@@ -289,6 +289,17 @@ func (c ReviewConfig) CarryApprovalAcrossBaseMerge(repo string) bool {
 	return c.carryTrue[repo] && !c.carryVeto[strings.ToLower(repo)]
 }
 
+// anyCarryTrue reports whether the line loader applied a true carry opt-in
+// to any repository.
+func (c ReviewConfig) anyCarryTrue() bool {
+	for _, override := range c.repos {
+		if override.carryApprovalAcrossBaseMerge != nil && *override.carryApprovalAcrossBaseMerge {
+			return true
+		}
+	}
+	return false
+}
+
 // carryApprovalKey is the #2977 opt-in key.
 const carryApprovalKey = "carry_approval_across_base_merge"
 
@@ -304,6 +315,14 @@ func parseCarryDeclarations(content []byte) (carryTrue, carryVeto map[string]boo
 	doc, err := tomledit.Parse(bytes.NewReader(content))
 	if err != nil {
 		return nil, nil, false
+	}
+	// A table array under repos makes every later [repos.<name>.review]
+	// heading a subtable of an array element, whose own heading does not
+	// say so: no declaration there is a repository's.
+	for _, section := range doc.Sections {
+		if heading := section.Heading; heading != nil && heading.IsArray && len(heading.Name) > 0 && heading.Name[0] == "repos" {
+			return nil, nil, false
+		}
 	}
 	carryTrue, carryVeto, ok = map[string]bool{}, map[string]bool{}, true
 	doc.Scan(func(key parser.Key, entry *tomledit.Entry) bool {
@@ -732,12 +751,12 @@ func LoadReviewConfig(paths Paths) (ReviewConfig, error) {
 			cfg.carryRefused = true
 		}
 	}
-	// Without the key's literal text the line loader applied no true, so the
-	// carry is off and the strict parse can be skipped.
-	if bytes.Contains(content, []byte(carryApprovalKey)) {
+	// Without a true the line loader applied, the carry is off whatever the
+	// file holds, so the strict parse is skipped (stock configs included).
+	if !cfg.carryRefused && cfg.anyCarryTrue() {
 		carryTrue, carryVeto, ok := parseCarryDeclarations(content)
 		cfg.carryTrue, cfg.carryVeto = carryTrue, carryVeto
-		cfg.carryRefused = cfg.carryRefused || !ok
+		cfg.carryRefused = !ok
 	}
 	return cfg, errors.Join(parseErrors...)
 }
