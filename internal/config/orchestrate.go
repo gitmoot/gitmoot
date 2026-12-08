@@ -289,17 +289,20 @@ func appliedCarryDeclaration(line string, inSection bool, repo string) bool {
 	return ok && inSection && repo != "" && strings.TrimSpace(key) == carryApprovalKey
 }
 
-// escapedKey reports whether line spells an assignment key with a TOML
-// escape, which this line loader does not decode:
-// `"\u0063arry_approval_across_base_merge" = false` would otherwise be
-// skipped. (A header naming a repository through an escape resolves to no
-// repository, so the opt-in key under it is an unapplied mention.)
+// escapedKey reports whether line may spell a key with a TOML escape, which
+// this line loader does not decode:
+// `"\u0063arry_approval_across_base_merge" = false`, or the same key inside an
+// inline table, would otherwise be skipped. A backslash before the first `=`
+// is in a key (bare keys and literal strings cannot hold one); on a line with
+// an inline table any backslash counts. (A header naming a repository through
+// an escape resolves to no repository, so the opt-in key under it is an
+// unapplied mention.)
 func escapedKey(line string) bool {
 	if strings.HasPrefix(line, "[") {
 		return false
 	}
-	key, _, _ := strings.Cut(line, "=")
-	return strings.Contains(key, `\`)
+	key, value, _ := strings.Cut(line, "=")
+	return strings.Contains(key, `\`) || strings.Contains(value, "{") && strings.Contains(value, `\`)
 }
 
 type reviewConfigFieldError struct {
@@ -610,8 +613,8 @@ func LoadReviewConfig(paths Paths) (ReviewConfig, error) {
 		// Classified by mention, not by header shape: no header heuristic
 		// can name every way a section is skipped, but every hidden opt-in
 		// still names its key. The one way to spell a key without its text
-		// is a TOML escape, which needs a backslash before the first `=`
-		// (bare keys and literal strings cannot hold one).
+		// is a TOML escape, which needs a backslash in a key or an inline
+		// table (bare keys and literal strings cannot hold one).
 		if strings.Contains(line, carryApprovalKey) && !appliedCarryDeclaration(line, inSection, repo) ||
 			escapedKey(line) {
 			cfg.carryRefused = true

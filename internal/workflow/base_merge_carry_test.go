@@ -649,6 +649,20 @@ func TestCarryRefusesARetargetedPullRequest(t *testing.T) {
 			t.Fatalf("approval at head-two = %+v, want the carry back once the log shows no retarget", approval)
 		}
 	})
+	t.Run("suspended, then restarted again before a readable poll", func(t *testing.T) {
+		store, engine, posts, _ := carryFixture(t, testedApproval)
+		observeHeadTwo(t, engine)
+		reconcileHeadTwo(t, engine)
+		posts.retargetErr = errors.New("HTTP 502")
+		reconcileHeadTwo(t, engineWithFreshMemo(engine))
+		posts.retargetErr = nil
+		again := engineWithFreshMemo(engine)
+		observeHeadTwo(t, again)
+		reconcileHeadTwo(t, again)
+		if approval := approvedAtHeadTwo(t, store); approval.CarriedFrom != "head-one" {
+			t.Fatalf("approval at head-two = %+v, want the carry back once the log shows no retarget", approval)
+		}
+	})
 }
 
 // engineWithFreshMemo is engine with a fresh carried-status memo, as after a

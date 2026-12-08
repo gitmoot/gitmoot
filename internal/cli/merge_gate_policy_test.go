@@ -186,8 +186,9 @@ func TestCarryApprovalAllowedOnlyOnAnExplicitRepoOptIn(t *testing.T) {
 		"false without an assignment, alt": {optIn + "\n[repos.\"jerryfane/efm\".review]\ncarry_approval_across_base_merge false\n", "jerryfane/efm"},
 		// r10: a TOML escape spells the key or the repository without its
 		// text, and the line loader does not decode it.
-		"escaped key false":       {optIn + "\n[repos.\"JerryFane/EFM\".review]\n\"\\u0063arry_approval_across_base_merge\" = false\n", "jerryfane/efm"},
-		"escaped repository name": {optIn + "\n[repos.\"jerryfane/\\u0065fm\".review]\ncarry_approval_across_base_merge = false\n", "jerryfane/efm"},
+		"escaped key false":              {optIn + "\n[repos.\"JerryFane/EFM\".review]\n\"\\u0063arry_approval_across_base_merge\" = false\n", "jerryfane/efm"},
+		"escaped repository name":        {optIn + "\n[repos.\"jerryfane/\\u0065fm\".review]\ncarry_approval_across_base_merge = false\n", "jerryfane/efm"},
+		"escaped key in an inline table": {optIn + "\n[repos.\"JerryFane/EFM\"]\nreview = { \"\\u0063arry_approval_across_base_merge\" = false }\n", "jerryfane/efm"},
 	} {
 		if allowed(tc.body, tc.repo) {
 			t.Fatalf("%s: carry allowed on %s", name, tc.repo)
