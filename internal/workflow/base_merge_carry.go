@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 
 	"github.com/gitmoot/gitmoot/internal/db"
 )
@@ -133,15 +134,20 @@ func recordCarriedApproval(ctx context.Context, store *db.Store, carried Carried
 // CarryApprovalOnObservedHead is the #2977 carry for a pull request head the
 // daemon observed: a push that only merged the base branch into an approved
 // head. On a repository that opted in (CarryApprovalAllowed) and with the
-// proof holding, it records the carry on the approving review and tells
-// ApprovalCarried, which re-posts gitmoot/review-level at the head as
-// "approved (carried from <head>)". It dispatches nothing and merges nothing:
-// the native merge gate never accepts a carried approval, so the head lands
-// through the repository's merge queue or train. baseBranch is the pull
-// request's current base. Uncertainty records nothing; only a store failure
-// is an error.
+// proof holding, it records the carry on the approving review and notes it in
+// CarriedStatus, so ReconcileCarriedApprovalStatus posts gitmoot/review-level
+// at the head as "approved (carried from <head>)". It dispatches nothing and
+// merges nothing: the native merge gate never accepts a carried approval, so
+// the head lands through the repository's merge queue or train. baseBranch is
+// the pull request's current base. Uncertainty records nothing; only a store
+// failure is an error.
 func (e Engine) CarryApprovalOnObservedHead(ctx context.Context, repo string, pullRequest int, baseBranch string, headSHA string) error {
 	if e.CarryApprovalAllowed == nil || !e.CarryApprovalAllowed(repo) || e.Store == nil {
+		return nil
+	}
+	if e.CarriedStatus.recorded(repo, pullRequest, headSHA) {
+		// Recorded already: a retained review of an older head keeps the
+		// watcher calling here on every poll, and the proof costs git reads.
 		return nil
 	}
 	jobs, err := e.Store.ListReviewJobsForPullRequest(ctx, repo, pullRequest)
@@ -159,10 +165,160 @@ func (e Engine) CarryApprovalOnObservedHead(ctx context.Context, repo string, pu
 	if err := recordCarriedApproval(ctx, e.Store, carried); err != nil {
 		return err
 	}
-	if e.ApprovalCarried != nil {
-		e.ApprovalCarried(ctx, repo, pullRequest, carried)
-	}
+	e.CarriedStatus.noteRecord(repo, pullRequest, carried.Head, carried.Approval.JobID)
 	return nil
+}
+
+// CarriedStatusMemo is what the #2977 carried-status reconciler knows about
+// each pull request's current head: which review holds a carry record for it,
+// and what the last successful gitmoot/review-level post there reflected.
+// GitHub keeps at most 1,000 statuses per SHA and context, so a poll posts
+// only when the carry's validity changes. It lives in process memory: after a
+// restart each recorded head is posted once more, then only on change.
+type CarriedStatusMemo struct {
+	mu    sync.Mutex
+	pulls map[carriedStatusKey]carriedStatusEntry
+}
+
+type carriedStatusKey struct {
+	repo        string
+	pullRequest int
+}
+
+type carriedStatusEntry struct {
+	head string
+	// recordJob is the review holding a carry record for head, "" for none.
+	recordJob string
+	// posted reports a successful post at head; postedCarried is whether
+	// the carry counted then.
+	posted        bool
+	postedCarried bool
+}
+
+// NewCarriedStatusMemo is an empty memo.
+func NewCarriedStatusMemo() *CarriedStatusMemo {
+	return &CarriedStatusMemo{pulls: map[carriedStatusKey]carriedStatusEntry{}}
+}
+
+func carriedStatusKeyFor(repo string, pullRequest int) carriedStatusKey {
+	return carriedStatusKey{repo: strings.ToLower(strings.TrimSpace(repo)), pullRequest: pullRequest}
+}
+
+// entry is the memo's entry for repo#pullRequest at head; ok is false when it
+// holds none for that head (a nil memo holds nothing).
+func (m *CarriedStatusMemo) entry(repo string, pullRequest int, head string) (carriedStatusEntry, bool) {
+	if m == nil {
+		return carriedStatusEntry{}, false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	entry, ok := m.pulls[carriedStatusKeyFor(repo, pullRequest)]
+	return entry, ok && entry.head == strings.TrimSpace(head)
+}
+
+func (m *CarriedStatusMemo) put(repo string, pullRequest int, entry carriedStatusEntry) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.pulls[carriedStatusKeyFor(repo, pullRequest)] = entry
+}
+
+func (m *CarriedStatusMemo) recorded(repo string, pullRequest int, head string) bool {
+	entry, ok := m.entry(repo, pullRequest, head)
+	return ok && entry.recordJob != ""
+}
+
+// noteRecord notes a carry newly recorded for head on jobID, not yet posted.
+// CarryApprovalOnObservedHead returns before the proof for a head already
+// known to hold a record, so a replay never resets its post state.
+func (m *CarriedStatusMemo) noteRecord(repo string, pullRequest int, head string, jobID string) {
+	m.put(repo, pullRequest, carriedStatusEntry{head: strings.TrimSpace(head), recordJob: jobID})
+}
+
+// ReconcileCarriedApprovalStatus keeps gitmoot/review-level at headSHA of
+// repo#pullRequest in step with its #2977 carry, on every poll. A head with
+// no carry record costs one lookup the first time it is seen and nothing
+// after. For a head with one, the carry counts while the repository opts in
+// and the store reader still approves the head as carried; no review at the
+// head, of any state, and no newer headless objection. Whenever that differs
+// from the last successful post, the status is posted again from the store,
+// so an exact-head review request, an objection or an opt-out turns a
+// carried success back to pending without waiting for a review to settle. A
+// failed post is retried on the next poll.
+func (e Engine) ReconcileCarriedApprovalStatus(ctx context.Context, repo string, pullRequest int, headSHA string) error {
+	if e.CarriedStatus == nil || e.PostReviewLevel == nil || e.Store == nil {
+		return nil
+	}
+	head := strings.TrimSpace(headSHA)
+	if head == "" {
+		return nil
+	}
+	entry, known := e.CarriedStatus.entry(repo, pullRequest, head)
+	var jobs []db.Job
+	if !known {
+		var err error
+		if jobs, err = e.Store.ListReviewJobsForPullRequest(ctx, repo, pullRequest); err != nil {
+			return err
+		}
+		recordJob, err := carryRecordJob(ctx, e.Store, jobs, head)
+		if err != nil {
+			return err
+		}
+		entry = carriedStatusEntry{head: head, recordJob: recordJob}
+		e.CarriedStatus.put(repo, pullRequest, entry)
+	}
+	if entry.recordJob == "" {
+		return nil
+	}
+	carried := false
+	if e.CarryApprovalAllowed != nil && e.CarryApprovalAllowed(repo) {
+		if jobs == nil {
+			var err error
+			if jobs, err = e.Store.ListReviewJobsForPullRequest(ctx, repo, pullRequest); err != nil {
+				return err
+			}
+		}
+		approval, err := ReviewApprovalAtHeadOrCarried(ctx, jobs, repo, pullRequest, head, e.reviewBlockingSeverity(repo), e.Store.ListJobEvents)
+		if err != nil {
+			return err
+		}
+		carried = approval.Approved && approval.CarriedFrom != ""
+	}
+	if entry.posted && entry.postedCarried == carried {
+		return nil
+	}
+	if !e.PostReviewLevel(ctx, repo, pullRequest, head, entry.recordJob) {
+		return nil
+	}
+	entry.posted, entry.postedCarried = true, carried
+	e.CarriedStatus.put(repo, pullRequest, entry)
+	return nil
+}
+
+// carryRecordJob is the succeeded review of jobs, bound to another head, that
+// holds an ApprovalCarriedEventKind record for head; "" when none does.
+func carryRecordJob(ctx context.Context, store *db.Store, jobs []db.Job, head string) (string, error) {
+	for _, job := range jobs {
+		if job.State != string(JobSucceeded) {
+			continue
+		}
+		payload, err := DecodeJobPayload(job)
+		if err != nil || strings.EqualFold(strings.TrimSpace(payload.HeadSHA), head) {
+			continue
+		}
+		events, err := store.ListJobEvents(ctx, job.ID)
+		if err != nil {
+			return "", err
+		}
+		for _, event := range events {
+			if event.Kind == ApprovalCarriedEventKind && carriedApprovalEventHead(event.Message) == head {
+				return job.ID, nil
+			}
+		}
+	}
+	return "", nil
 }
 
 // approvingTaskID is the task of review job jobID, which scopes the findings

@@ -173,11 +173,17 @@ doctor` preflights a declared section, key file included.
    ```
 
    Set it only for a repository that lands through a path that tests the tree
-   it lands, such as a merge queue or a merge train. The key is refused in the
-   global `[review]` section, and any error in the review config (a malformed
-   repository header or a value that is not a boolean) loads the defaults, so
-   a broken config never carries. The carry runs when the daemon's PR watcher
-   sees the new head: it dispatches no review, runs no merge gate, and records
+   it lands, such as a merge queue or a merge train. Repository names match
+   without regard to case, and any `false` declaration among them wins. The
+   key is refused in the global `[review]` section, and the carry is off for
+   every repository while the review config has any error (a value that is not
+   a boolean, a bad `blocking_severity`, a malformed `review` header), so a
+   broken config never carries. Turning the opt-in off also revokes carries
+   already recorded. The carry runs when the daemon's PR watcher
+   sees the new head of a same-repository pull request (fork pull requests
+   never carry: the watcher's per-head steps skip a head branch outside the
+   repository): it
+   dispatches no review, runs no merge gate, and records
    `approval_carried_base_merge` on the approving review, once per new head,
    naming the new head, the approved head and the new merge base. The carry
    needs all of these: the
@@ -188,12 +194,16 @@ doctor` preflights a declared section, key file included.
    modes and submodule pins included, so only the daemon's local checkout can
    prove it; the API fallback never carries), and no blocking findings-ledger
    obligation holds the new head (only a review there discharges one). Any
-   review already at the new head, of any purpose or split-review part and
-   even a cancelled one, decides it instead, and a newer externally driven
-   headless objection voids a recorded carry. The carry posts
-   `gitmoot/review-level` at the new head as `approved (carried from <head>)`
-   (with `folded from changes_requested` too when the carried verdict was a
-   fold); `gitmoot review level` there reads the same. The native merge gate,
+   review at the new head, of any purpose or split-review part and in any
+   state (queued, running or cancelled included), decides it instead, and a
+   newer externally driven headless objection voids a recorded carry. The
+   carry posts `gitmoot/review-level` at the new head as
+   `approved (carried from <head>)` (with `folded from changes_requested` too
+   when the carried verdict was a fold); `gitmoot review level` there reads
+   the same. The daemon re-checks a carried head on every poll and posts the
+   status again only when the carry stops or starts counting, so requesting a
+   review at that head, a newer objection or opting out turns it back to
+   pending without waiting for a review to settle. The native merge gate,
    `/gitmoot merge` included, never accepts a carried approval: it still asks
    for a review at that head, so a carried head lands through the queue or
    train the opt-in declares, or a person. A review

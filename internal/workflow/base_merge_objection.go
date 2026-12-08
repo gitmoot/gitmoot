@@ -498,7 +498,7 @@ type (
 )
 
 // baseMergeProofResolversFor is baseMergeProofResolvers over explicit
-// resolvers, so the merge gate builds the same instruments the engine does.
+// resolvers.
 // changedFiles must be non-nil. A cached diff for cachedPrev..headSHA is
 // reused, and its success already proves the ancestry.
 func baseMergeProofResolversFor(

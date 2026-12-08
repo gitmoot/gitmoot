@@ -200,11 +200,15 @@ type Engine struct {
 	// and re-reviews the full PR at that head, which re-anchors the prior head so
 	// the next round is scoped again.
 	ReviewChangedFiles func(ctx context.Context, repo string, pullRequest int, baseBranch string, previousHead string, currentHead string) (ReviewScopeDiff, error)
-	// ApprovalCarried is told when CarryApprovalOnObservedHead carries an
-	// approval to a base-merge-only head (#2977), after the carry is recorded.
-	// No review settles at that head, so this is what re-posts its
-	// gitmoot/review-level status. Best effort; nil does nothing.
-	ApprovalCarried func(ctx context.Context, repo string, pullRequest int, carried CarriedApproval)
+	// PostReviewLevel re-posts gitmoot/review-level at head of repo#pullRequest
+	// from the store, with failures recorded on jobID. The #2977 carried-status
+	// reconciler calls it, since no review settles at a carried head. It
+	// reports false when a retry may succeed. Nil posts nothing.
+	PostReviewLevel func(ctx context.Context, repo string, pullRequest int, head string, jobID string) bool
+	// CarriedStatus remembers what ReconcileCarriedApprovalStatus last posted
+	// per pull request, so a poll posts only on change. It must outlive the
+	// per-tick engine rebuild. Nil reconciles nothing.
+	CarriedStatus *CarriedStatusMemo
 	// CarryApprovalAllowed is the repository's #2977 opt-in
 	// ([repos."o/r".review] carry_approval_across_base_merge). The native merge
 	// gate never accepts a carried approval; the opt-in states that the

@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -148,14 +151,30 @@ func TestReviewLevelStatusKeepsTheFoldMarker2925(t *testing.T) {
 	}
 }
 
-// An approval carried across a base-branch merge (#2977) greens the new head,
-// and the status says where it was carried from; without the recorded carry
-// the head stays pending.
+// writeCarryOptIn writes home's config with the #2977 carry opt-in for repo
+// set to value.
+func writeCarryOptIn(t *testing.T, home, repo string, value bool) {
+	t.Helper()
+	file := storeConfigFile(home)
+	if err := os.MkdirAll(filepath.Dir(file), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	body := fmt.Sprintf("[repos.%q.review]\ncarry_approval_across_base_merge = %t\n", repo, value)
+	if err := os.WriteFile(file, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// An approval carried across a base-branch merge (#2977) greens the new head
+// of an opted-in repository, and the status says where it was carried from.
+// Without the recorded carry the head stays pending, and so it does once the
+// repository opts out: the opt-in revokes recorded carries, not just new ones.
 func TestReviewLevelStatusNamesACarriedApproval2977(t *testing.T) {
 	const approved = "0123456789abcdef0123456789abcdef01234567"
 	const merged = "fedcba9876543210fedcba9876543210fedcba98"
 	ctx := context.Background()
 	home := t.TempDir()
+	writeCarryOptIn(t, home, "gitmoot/gitmoot", true)
 	decision := reviewlevel.Decision{Level: reviewlevel.LevelRequired, HeadSHA: merged}
 	if err := withStore(t.TempDir(), func(store *db.Store) error {
 		encoded, err := json.Marshal(workflow.JobPayload{Repo: "gitmoot/gitmoot", PullRequest: 7, HeadSHA: approved,
@@ -177,6 +196,10 @@ func TestReviewLevelStatusNamesACarriedApproval2977(t *testing.T) {
 		if want := "; approved (carried from " + approved[:12]; state != "success" || !strings.Contains(description, want) {
 			t.Fatalf("recorded carry: status %s %q, want success containing %q", state, description, want)
 		}
+		writeCarryOptIn(t, home, "gitmoot/gitmoot", false)
+		if state, description := reviewLevelStatusFromStore(ctx, store, home, "gitmoot/gitmoot", 7, decision); state != "pending" {
+			t.Fatalf("opted out: status %s %q, want pending", state, description)
+		}
 		return nil
 	}); err != nil {
 		t.Fatal(err)
@@ -190,6 +213,7 @@ func TestReviewLevelStatusKeepsTheFoldOnACarriedApproval2977(t *testing.T) {
 	const merged = "fedcba9876543210fedcba9876543210fedcba98"
 	ctx := context.Background()
 	home := t.TempDir()
+	writeCarryOptIn(t, home, "gitmoot/gitmoot", true)
 	decision := reviewlevel.Decision{Level: reviewlevel.LevelRequired, HeadSHA: merged}
 	if err := withStore(t.TempDir(), func(store *db.Store) error {
 		encoded, err := json.Marshal(workflow.JobPayload{Repo: "gitmoot/gitmoot", PullRequest: 7, HeadSHA: approved,

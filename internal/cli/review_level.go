@@ -205,8 +205,16 @@ func reviewLevelStatusFromStore(ctx context.Context, store *db.Store, home, repo
 	jobs, err := store.ListReviewJobsForPullRequest(ctx, repo, pr)
 	var approval workflow.HeadApproval
 	if err == nil {
-		severity := loadReviewConfigFile(storeConfigFile(home)).For(repo).BlockingSeverity
-		approval, err = workflow.ReviewApprovalAtHeadOrCarried(ctx, jobs, repo, pr, decision.HeadSHA, severity, store.ListJobEvents)
+		cfg := loadReviewConfigFile(storeConfigFile(home))
+		severity := cfg.For(repo).BlockingSeverity
+		// A recorded carry counts only while the repository still opts in
+		// (#2977): turning the opt-in off revokes every carry, not just new
+		// ones. An exact-head approval never depends on it.
+		if cfg.CarryApprovalAcrossBaseMerge(repo) {
+			approval, err = workflow.ReviewApprovalAtHeadOrCarried(ctx, jobs, repo, pr, decision.HeadSHA, severity, store.ListJobEvents)
+		} else {
+			approval, err = workflow.ReviewApprovalAtHead(jobs, repo, pr, decision.HeadSHA, severity)
+		}
 	}
 	description = reviewLevelStatusDescription(decision)
 	switch {
@@ -261,22 +269,23 @@ func (w jobWorker) refreshReviewLevelStatus(ctx context.Context, job db.Job, pay
 }
 
 // refreshReviewLevelStatusAt is refreshReviewLevelStatus for head of
-// repo#pullRequest, with failures recorded on jobID. An approval carried to a
-// head across a base-branch merge (#2977) re-posts through it, since no review
-// settles at that head.
-func (w jobWorker) refreshReviewLevelStatusAt(ctx context.Context, jobID string, repo github.Repository, pullRequest int, head string) {
+// repo#pullRequest, with failures recorded on jobID. The #2977 carried-status
+// reconciler re-posts through it, since no review settles at a carried head.
+// It reports false when a read or the post failed and a retry may succeed,
+// and true once the status is posted or there is nothing to post.
+func (w jobWorker) refreshReviewLevelStatusAt(ctx context.Context, jobID string, repo github.Repository, pullRequest int, head string) bool {
 	head = strings.TrimSpace(head)
 	if head == "" {
-		return
+		return true
 	}
 	history, err := reviewLevelHistory(w.ConfigHome, repo.FullName(), pullRequest)
 	if err != nil {
-		return
+		return false
 	}
 	entry, ok := latestReviewLevelEntryAtHead(history, head)
 	if !ok {
 		if len(history) == 0 {
-			return
+			return true
 		}
 		// Only a review of the pull request's current head decides its level
 		// again. A review of a superseded head (cancelled, failed, or raced by
@@ -285,24 +294,25 @@ func (w jobWorker) refreshReviewLevelStatusAt(ctx context.Context, jobID string,
 		pull, err := newReviewLevelGitHubClient().GetPullRequest(ctx, repo, int64(pullRequest))
 		if err != nil {
 			_ = w.Store.AddJobEvent(ctx, db.JobEvent{JobID: jobID, Kind: "review_level_status_failed", Message: err.Error()})
-			return
+			return false
 		}
 		if !strings.EqualFold(strings.TrimSpace(pull.HeadSHA), head) {
-			return
+			return true
 		}
 		if _, err := decideReviewLevel(ctx, w.ConfigHome, repo, pullRequest, io.Discard); err != nil {
 			_ = w.Store.AddJobEvent(ctx, db.JobEvent{JobID: jobID, Kind: "review_level_status_failed", Message: err.Error()})
+			return false
 		}
-		return
+		return true
 	}
 	if entry.Level != reviewlevel.LevelRequired {
-		return
+		return true
 	}
 	gh := newReviewLevelGitHubClient()
 	shown, shownPR, err := sharedHeadReviewLevel(ctx, gh, w.ConfigHome, repo, pullRequest, entry.Decision)
 	if err != nil {
 		_ = w.Store.AddJobEvent(ctx, db.JobEvent{JobID: jobID, Kind: "review_level_status_failed", Message: err.Error()})
-		return
+		return false
 	}
 	state, description := reviewLevelStatusFromStore(ctx, w.Store, w.ConfigHome, repo.FullName(), shownPR, shown)
 	if _, err := gh.CreateCommitStatus(ctx, github.CommitStatusInput{
@@ -313,7 +323,9 @@ func (w jobWorker) refreshReviewLevelStatusAt(ctx context.Context, jobID string,
 		Description: description,
 	}); err != nil {
 		_ = w.Store.AddJobEvent(ctx, db.JobEvent{JobID: jobID, Kind: "review_level_status_failed", Message: err.Error()})
+		return false
 	}
+	return true
 }
 
 // statusDescriptionLimit is GitHub's commit status description limit.

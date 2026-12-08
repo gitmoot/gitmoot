@@ -167,14 +167,6 @@ type ReviewPolicy struct {
 	RemotePurposes []string
 	// RemoteFinalReviews also routes routine, ready exact heads after green CI.
 	RemoteFinalReviews bool
-	// CarryApprovalAcrossBaseMerge opts a repository into carrying a review
-	// approval to a head that only merged the base branch in, with the pull
-	// request's own patches unchanged (#2977). Repository-scoped and default
-	// false: setting it states that the repository lands pull requests through
-	// a path that runs its required CI on the tree that lands (a merge queue or
-	// merge train), since nobody reviews the merged tree. An unreadable value
-	// or config never carries.
-	CarryApprovalAcrossBaseMerge bool
 	// FindingsConsumption declares whether a repository CONSUMES review findings
 	// or treats them as ADVISORY (#1969). Three values, and the empty one is not
 	// a synonym for either:
@@ -246,6 +238,50 @@ type ReviewConfig struct {
 	// It is kept out of the joined load error so it never resets unrelated
 	// review controls; only ReviewLevel returns it.
 	levelMisplaced error
+	// carryRefused reports a review config the #2977 approval carry must not
+	// trust: any field parse error, or a malformed header aimed at a review
+	// section (a following false override would otherwise be skipped).
+	carryRefused bool
+}
+
+// CarryApprovalAcrossBaseMerge reports the #2977 opt-in of repo: whether an
+// approval may carry to a head that only merged the base branch in, with the
+// pull request's own patches unchanged. Setting it states that the repository
+// lands pull requests through a path that runs its required CI on the tree
+// that lands (a merge queue or merge train), since nobody reviews the merged
+// tree. It is strict where For is lenient: repository names match without
+// regard to case, as GitHub's do, any false declaration among them wins, and
+// a review config with any parse error or a malformed review header never
+// carries.
+func (c ReviewConfig) CarryApprovalAcrossBaseMerge(repo string) bool {
+	if c.carryRefused {
+		return false
+	}
+	repo = strings.TrimSpace(repo)
+	allowed := false
+	for name, override := range c.repos {
+		if override.carryApprovalAcrossBaseMerge == nil || !strings.EqualFold(name, repo) {
+			continue
+		}
+		if !*override.carryApprovalAcrossBaseMerge {
+			return false
+		}
+		allowed = true
+	}
+	return allowed
+}
+
+// malformedReviewHeader reports a section header that parseReviewSection did
+// not accept although one of its dotted segments, stripped of brackets, is
+// review: `[repos."o/r".review]]` is skipped like any unknown section, so the
+// keys under it silently go nowhere.
+func malformedReviewHeader(section string) bool {
+	for _, segment := range strings.Split(section, ".") {
+		if strings.Trim(strings.TrimSpace(segment), "[] ") == "review" {
+			return true
+		}
+	}
+	return false
 }
 
 type reviewConfigFieldError struct {
@@ -528,9 +564,6 @@ func (c ReviewConfig) For(repo string) ReviewPolicy {
 	if ok && override.remoteFinalReviews != nil {
 		policy.RemoteFinalReviews = *override.remoteFinalReviews
 	}
-	if ok && override.carryApprovalAcrossBaseMerge != nil {
-		policy.CarryApprovalAcrossBaseMerge = *override.carryApprovalAcrossBaseMerge
-	}
 	return policy
 }
 
@@ -561,6 +594,9 @@ func LoadReviewConfig(paths Paths) (ReviewConfig, error) {
 				return ReviewConfig{}, fmt.Errorf("parse review section: missing closing ]")
 			}
 			repo, inSection = parseReviewSection(section)
+			if !inSection && malformedReviewHeader(section) {
+				cfg.carryRefused = true
+			}
 			if inSection && repo != "" {
 				if _, ok := cfg.repos[repo]; !ok {
 					cfg.repos[repo] = reviewPolicyOverride{}
@@ -598,6 +634,9 @@ func LoadReviewConfig(paths Paths) (ReviewConfig, error) {
 		cfg.repos[repo] = override
 	}
 	validateReviewChecksRoutes(paths, &cfg)
+	if len(parseErrors) > 0 {
+		cfg.carryRefused = true
+	}
 	return cfg, errors.Join(parseErrors...)
 }
 

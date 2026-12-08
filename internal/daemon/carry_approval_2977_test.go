@@ -35,7 +35,7 @@ func TestPollOnceCarriesApprovalOnAnObservedBaseMergeHead(t *testing.T) {
 			}
 			pull := reviewPull("head-two")
 			client := &fakeGitHub{pulls: []github.PullRequest{pull}, comments: map[int64][]github.IssueComment{7: {}}}
-			var carried []workflow.CarriedApproval
+			var posted []string
 			engine := workflow.Engine{
 				Store: store,
 				ReviewChangedFiles: func(_ context.Context, _ string, _ int, _ string, prev, head string) (workflow.ReviewScopeDiff, error) {
@@ -45,13 +45,19 @@ func TestPollOnceCarriesApprovalOnAnObservedBaseMergeHead(t *testing.T) {
 					return workflow.ReviewScopeDiff{}, workflow.ReviewScopeUnavailableError{Reason: "not ancestor"}
 				},
 				CarryApprovalAllowed: func(string) bool { return tc.optedIn },
-				ApprovalCarried: func(_ context.Context, _ string, _ int, approval workflow.CarriedApproval) {
-					carried = append(carried, approval)
+				CarriedStatus:        workflow.NewCarriedStatusMemo(),
+				PostReviewLevel: func(_ context.Context, _ string, _ int, head string, _ string) bool {
+					posted = append(posted, head)
+					return true
 				},
 			}
 			daemon := Daemon{Repo: repo, Store: store, GitHub: client, Workflow: &engine}
-			if err := daemon.PollOnce(ctx); err != nil {
-				t.Fatalf("PollOnce: %v", err)
+			// Three polls: the first observes the new head; the later ones must
+			// neither record nor post again.
+			for poll := 0; poll < 3; poll++ {
+				if err := daemon.PollOnce(ctx); err != nil {
+					t.Fatalf("PollOnce %d: %v", poll, err)
+				}
 			}
 			events, err := store.ListJobEvents(ctx, "prior-review")
 			if err != nil {
@@ -66,12 +72,12 @@ func TestPollOnceCarriesApprovalOnAnObservedBaseMergeHead(t *testing.T) {
 			if records != len(tc.wantHead) {
 				t.Fatalf("%s events = %d, want %d", workflow.ApprovalCarriedEventKind, records, len(tc.wantHead))
 			}
-			if len(carried) != len(tc.wantHead) {
-				t.Fatalf("ApprovalCarried calls = %+v, want %d", carried, len(tc.wantHead))
+			if len(posted) != len(tc.wantHead) {
+				t.Fatalf("review-level posts = %v, want %v once across three polls", posted, tc.wantHead)
 			}
 			for i, head := range tc.wantHead {
-				if carried[i].Head != head || carried[i].PriorHead != "head-one" {
-					t.Fatalf("ApprovalCarried got %+v, want %s carried from head-one", carried[i], head)
+				if posted[i] != head {
+					t.Fatalf("review-level posted at %s, want %s", posted[i], head)
 				}
 			}
 		})

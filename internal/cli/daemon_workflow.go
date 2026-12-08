@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gitmoot/gitmoot/internal/config"
@@ -90,7 +91,8 @@ func daemonWorkflowEngineForRunner(store *db.Store, gh github.Client, checkout s
 	// consumers, so no future wiring can supply one side and not the other.
 	engine.LedgerResolvers = daemonLedgerResolvers(gh, checkout, runner)
 	if strings.TrimSpace(home) != "" {
-		engine.ApprovalCarried = carriedReviewLevelRefresher(store, home)
+		engine.PostReviewLevel = reviewLevelPoster(store, home)
+		engine.CarriedStatus = daemonCarriedStatusMemo(store)
 		engine.CleanupRetention = func() (time.Duration, error) {
 			return config.LoadDelegationWorktreeTTL(config.Paths{ConfigFile: filepath.Join(home, "config.toml")})
 		}
@@ -627,20 +629,32 @@ func newDaemonPolicyMergeGateForRunner(store *db.Store, gh github.Client, checko
 	}
 }
 
-// carriedReviewLevelRefresher re-posts gitmoot/review-level at the head an
-// approval was carried to across a base-branch merge (#2977), as a settled
-// review would: no review settles at that head. The engine calls it when the
-// native follow-up records the carry. home may be the resolved root or the raw
-// --home; jobWorker takes the raw form (#459).
-func carriedReviewLevelRefresher(store *db.Store, home string) func(ctx context.Context, repo string, pullRequest int, carried workflow.CarriedApproval) {
+// reviewLevelPoster re-posts gitmoot/review-level at a head from the store,
+// as a settled review would. The #2977 carried-status reconciler calls it,
+// since no review settles at a carried head. home may be the resolved root or
+// the raw --home; jobWorker takes the raw form (#459).
+func reviewLevelPoster(store *db.Store, home string) func(ctx context.Context, repo string, pullRequest int, head string, jobID string) bool {
 	worker := jobWorker{Store: store, ConfigHome: rawHomeFromResolved(home)}
-	return func(ctx context.Context, repo string, pullRequest int, carried workflow.CarriedApproval) {
+	return func(ctx context.Context, repo string, pullRequest int, head string, jobID string) bool {
 		repository, err := github.ParseRepository(repo)
 		if err != nil {
-			return
+			return true
 		}
-		worker.refreshReviewLevelStatusAt(ctx, carried.Approval.JobID, repository, pullRequest, carried.Head)
+		return worker.refreshReviewLevelStatusAt(ctx, jobID, repository, pullRequest, head)
 	}
+}
+
+// carriedStatusMemos holds one workflow.CarriedStatusMemo per store, because
+// the daemon rebuilds its engine every tick and the memo is what keeps the
+// #2977 reconciler from re-posting an unchanged status on every poll.
+var carriedStatusMemos sync.Map
+
+func daemonCarriedStatusMemo(store *db.Store) *workflow.CarriedStatusMemo {
+	if memo, ok := carriedStatusMemos.Load(store); ok {
+		return memo.(*workflow.CarriedStatusMemo)
+	}
+	memo, _ := carriedStatusMemos.LoadOrStore(store, workflow.NewCarriedStatusMemo())
+	return memo.(*workflow.CarriedStatusMemo)
 }
 
 // daemonLedgerResolvers builds the ONE #1822 ledger resolver value that both the

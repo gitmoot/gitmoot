@@ -90,11 +90,9 @@ func applyReviewPolicy(engine *workflow.Engine, configFile string) {
 		policy := cfg.For(repo)
 		return policy.RoundCap, policy.StopRound
 	}
-	// #2977: the base-merge approval carry, a repository-scoped opt-in from the
-	// same cfg value. Any config error loads the defaults, which never carry.
-	engine.CarryApprovalAllowed = func(repo string) bool {
-		return cfg.For(repo).CarryApprovalAcrossBaseMerge
-	}
+	// #2977: the base-merge approval carry, a strict repository-scoped opt-in
+	// from the same cfg value (see config.ReviewConfig.CarryApprovalAcrossBaseMerge).
+	engine.CarryApprovalAllowed = cfg.CarryApprovalAcrossBaseMerge
 }
 
 // wireReviewPostMergeIssues installs the engine seam that files one issue per
@@ -374,20 +372,11 @@ func wireReviewChangedFiles(engine *workflow.Engine, gh github.Client, checkout 
 	if engine == nil {
 		return
 	}
-	if resolver := newReviewChangedFiles(gh, checkout, runner); resolver != nil {
-		engine.ReviewChangedFiles = resolver
-	}
-}
-
-// newReviewChangedFiles is the review-scope resolver wireReviewChangedFiles
-// describes, or nil when there is neither a checkout nor a GitHub client. The
-// merge gate holds the same resolver to prove a carried approval (#2977).
-func newReviewChangedFiles(gh github.Client, checkout string, runner subprocess.Runner) func(ctx context.Context, repo string, number int, baseBranch string, previousHead string, currentHead string) (workflow.ReviewScopeDiff, error) {
 	checkout = strings.TrimSpace(checkout)
 	if gh == nil && checkout == "" {
-		return nil
+		return
 	}
-	return func(ctx context.Context, repo string, number int, baseBranch string, previousHead string, currentHead string) (workflow.ReviewScopeDiff, error) {
+	engine.ReviewChangedFiles = func(ctx context.Context, repo string, number int, baseBranch string, previousHead string, currentHead string) (workflow.ReviewScopeDiff, error) {
 		owner, name, ok := strings.Cut(strings.TrimSpace(repo), "/")
 		if !ok || owner == "" || name == "" || strings.Contains(name, "/") {
 			return workflow.ReviewScopeDiff{}, fmt.Errorf("review scope: invalid repo %q", repo)

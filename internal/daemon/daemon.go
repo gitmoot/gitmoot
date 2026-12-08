@@ -404,6 +404,16 @@ func (d Daemon) PollOnce(ctx context.Context) error {
 					return err
 				}
 			}
+			// The #2977 carried review-level status is reconciled on every poll,
+			// not only when the head changes: an exact-head review request, a
+			// later headless objection or the repository opting out can each
+			// void a published carry while the head stands still. It posts only
+			// when the carry's validity changes.
+			if d.Workflow != nil {
+				if err := d.Workflow.ReconcileCarriedApprovalStatus(ctx, d.Repo.FullName(), int(pull.Number), pull.HeadSHA); err != nil && firstErr == nil {
+					firstErr = err
+				}
+			}
 			// Change routing and merge eligibility are independent. A retained stale
 			// review can keep routing "changed" after its job is terminal, while a
 			// ready task still needs its gate re-evaluated on every poll (#1336).

@@ -44,26 +44,38 @@ func carriedEventHeads(t *testing.T, store *db.Store, jobID string) []string {
 // testedApproval is an approved, tested whole-head review result.
 var testedApproval = AgentResult{Decision: "approved", Summary: "looks right", Evidence: EvidenceExecuted, TestsRun: []string{"go test ./..."}}
 
+// carryPosts records PostReviewLevel calls; fail makes the next post fail.
+type carryPosts struct {
+	heads []string
+	fail  bool
+}
+
 // carryFixture is a pull request (gitmoot/gitmoot#1678) whose head-one holds
 // prior-review with result, whose head-two only merged the base branch in,
-// and whose repository opted into the carry. hooks collects ApprovalCarried
-// calls, and the merge gate records any evaluation.
-func carryFixture(t *testing.T, result AgentResult) (*db.Store, Engine, *[]CarriedApproval, *fakeMergeGate) {
+// and whose repository opted into the carry. posts collects review-level
+// posts, and the merge gate records any evaluation.
+func carryFixture(t *testing.T, result AgentResult) (*db.Store, Engine, *carryPosts, *fakeMergeGate) {
 	t.Helper()
 	store, engine := reviewRefanoutFixture(t)
 	insertPriorReviewResult(t, store, "prior-review", "head-one", result)
 	engine.ReviewChangedFiles = baseMergeOnlyScope()
 	engine.CarryApprovalAllowed = func(repo string) bool { return repo == "gitmoot/gitmoot" }
-	hooks := &[]CarriedApproval{}
-	engine.ApprovalCarried = func(_ context.Context, repo string, pullRequest int, carried CarriedApproval) {
-		if repo != "gitmoot/gitmoot" || pullRequest != 1678 {
-			t.Errorf("ApprovalCarried(%s#%d), want gitmoot/gitmoot#1678", repo, pullRequest)
+	posts := &carryPosts{}
+	engine.CarriedStatus = NewCarriedStatusMemo()
+	engine.PostReviewLevel = func(_ context.Context, repo string, pullRequest int, head string, jobID string) bool {
+		if repo != "gitmoot/gitmoot" || pullRequest != 1678 || jobID != "prior-review" {
+			t.Errorf("PostReviewLevel(%s#%d, job %s), want gitmoot/gitmoot#1678 on prior-review", repo, pullRequest, jobID)
 		}
-		*hooks = append(*hooks, carried)
+		if posts.fail {
+			posts.fail = false
+			return false
+		}
+		posts.heads = append(posts.heads, head)
+		return true
 	}
 	gate := &fakeMergeGate{decision: MergeDecision{Deferred: true}}
 	engine.MergeGate = gate
-	return store, engine, hooks, gate
+	return store, engine, posts, gate
 }
 
 // observeHeadTwo is the daemon observing head-two on the pull request.
@@ -74,16 +86,27 @@ func observeHeadTwo(t *testing.T, engine Engine) {
 	}
 }
 
+// reconcileHeadTwo is one poll's status reconcile at head-two.
+func reconcileHeadTwo(t *testing.T, engine Engine) {
+	t.Helper()
+	if err := engine.ReconcileCarriedApprovalStatus(context.Background(), "gitmoot/gitmoot", 1678, "head-two"); err != nil {
+		t.Fatalf("ReconcileCarriedApprovalStatus: %v", err)
+	}
+}
+
 // #2977: the daemon observes a head that only merged the base branch into an
 // approved head, with the pull request's own patches unchanged. The approval
 // carries: one record on the approving review across repeated observations,
-// review-level refreshed through ApprovalCarried, and nothing dispatched or
-// merged (the native gate never accepts a carried approval).
+// review-level posted once across repeated polls (GitHub keeps 1,000 statuses
+// per SHA and context), and nothing dispatched or merged (the native gate
+// never accepts a carried approval).
 func TestCarryApprovalOnObservedHeadRecordsTheCarry(t *testing.T) {
 	ctx := context.Background()
-	store, engine, hooks, gate := carryFixture(t, testedApproval)
-	observeHeadTwo(t, engine)
-	observeHeadTwo(t, engine)
+	store, engine, posts, gate := carryFixture(t, testedApproval)
+	for poll := 0; poll < 3; poll++ {
+		observeHeadTwo(t, engine)
+		reconcileHeadTwo(t, engine)
+	}
 
 	jobs, err := store.ListReviewJobsForPullRequest(ctx, "gitmoot/gitmoot", 1678)
 	if err != nil {
@@ -105,14 +128,78 @@ func TestCarryApprovalOnObservedHeadRecordsTheCarry(t *testing.T) {
 	if !approval.Approved || approval.JobID != "prior-review" || approval.CarriedFrom != "head-one" {
 		t.Fatalf("approval at head-two = %+v, want carried from head-one by prior-review", approval)
 	}
-	if len(*hooks) == 0 {
-		t.Fatal("ApprovalCarried was never called; head-two's review-level status would stay stale")
+	if len(posts.heads) != 1 || posts.heads[0] != "head-two" {
+		t.Fatalf("review-level posts = %v, want exactly one at head-two across three polls", posts.heads)
 	}
-	for _, hook := range *hooks {
-		if hook.Head != "head-two" || hook.PriorHead != "head-one" || hook.Approval.JobID != "prior-review" {
-			t.Fatalf("ApprovalCarried got %+v, want head-two carried from head-one by prior-review", hook)
+}
+
+// #2977 r5: a published carry is reconciled on every poll, so whatever voids
+// it while the head stands still posts the status again once, without waiting
+// for a review to settle; a failed post is retried; and a restarted daemon
+// (an empty memo) posts a recorded head once more, then only on change.
+func TestReconcileCarriedApprovalStatusPostsOnlyOnChange(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		void func(t *testing.T, store *db.Store, engine *Engine)
+	}{
+		{name: "exact-head review requested", void: func(t *testing.T, store *db.Store, _ *Engine) {
+			encoded, err := marshalPayload(JobPayload{
+				Repo: "gitmoot/gitmoot", Branch: "task-1678", PullRequest: 1678, HeadSHA: "head-two", TaskID: "task-1678", ReviewRound: "review-2",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := store.CreateJob(context.Background(), db.Job{ID: "review-at-two", Agent: "audit", Type: "review", State: string(JobQueued), Payload: encoded}); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "repository opted out", void: func(_ *testing.T, _ *db.Store, engine *Engine) {
+			engine.CarryApprovalAllowed = func(string) bool { return false }
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, engine, posts, _ := carryFixture(t, testedApproval)
+			observeHeadTwo(t, engine)
+			reconcileHeadTwo(t, engine)
+			tc.void(t, store, &engine)
+			reconcileHeadTwo(t, engine)
+			reconcileHeadTwo(t, engine)
+			if len(posts.heads) != 2 {
+				t.Fatalf("review-level posts = %v, want the carry, then one re-post once voided", posts.heads)
+			}
+		})
+	}
+	t.Run("failed post is retried", func(t *testing.T) {
+		_, engine, posts, _ := carryFixture(t, testedApproval)
+		observeHeadTwo(t, engine)
+		posts.fail = true
+		reconcileHeadTwo(t, engine)
+		reconcileHeadTwo(t, engine)
+		reconcileHeadTwo(t, engine)
+		if len(posts.heads) != 1 {
+			t.Fatalf("review-level posts = %v, want one success after the failed try", posts.heads)
 		}
-	}
+	})
+	t.Run("restart posts a recorded head once", func(t *testing.T) {
+		_, engine, posts, _ := carryFixture(t, testedApproval)
+		observeHeadTwo(t, engine)
+		reconcileHeadTwo(t, engine)
+		engine.CarriedStatus = NewCarriedStatusMemo()
+		reconcileHeadTwo(t, engine)
+		reconcileHeadTwo(t, engine)
+		if len(posts.heads) != 2 {
+			t.Fatalf("review-level posts = %v, want one before and one after the restart", posts.heads)
+		}
+	})
+	t.Run("head without a record", func(t *testing.T) {
+		_, engine, posts, _ := carryFixture(t, testedApproval)
+		engine.CarryApprovalAllowed = func(string) bool { return false }
+		observeHeadTwo(t, engine)
+		reconcileHeadTwo(t, engine)
+		if len(posts.heads) != 0 {
+			t.Fatalf("review-level posts = %v, want none", posts.heads)
+		}
+	})
 }
 
 // #2977 fail-closed controls: whenever the repository did not opt in or the
@@ -179,16 +266,17 @@ func TestCarryApprovalOnObservedHeadRefusesUnlessProven(t *testing.T) {
 			if result.Decision == "" {
 				result = testedApproval
 			}
-			store, engine, hooks, _ := carryFixture(t, result)
+			store, engine, posts, _ := carryFixture(t, result)
 			if tc.setup != nil {
 				tc.setup(t, store, &engine)
 			}
 			observeHeadTwo(t, engine)
+			reconcileHeadTwo(t, engine)
 			if heads := carriedEventHeads(t, store, "prior-review"); len(heads) != 0 {
 				t.Fatalf("carried events = %v, want none", heads)
 			}
-			if len(*hooks) != 0 {
-				t.Fatalf("ApprovalCarried calls = %+v, want none", *hooks)
+			if len(posts.heads) != 0 {
+				t.Fatalf("review-level posts = %v, want none", posts.heads)
 			}
 		})
 	}

@@ -151,6 +151,10 @@ func TestCarryApprovalAllowedOnlyOnAnExplicitRepoOptIn(t *testing.T) {
 	if !allowed(optIn, "jerryfane/efm") {
 		t.Fatal("the opted-in repository does not carry")
 	}
+	// GitHub repository names are case-insensitive, and so is the opt-in.
+	if !allowed(optIn, "JerryFane/EFM") {
+		t.Fatal("the opt-in depends on how the repository name is capitalized")
+	}
 	for name, tc := range map[string]struct{ body, repo string }{
 		"another repository":      {optIn, "jerryfane/noted"},
 		"undeclared":              {"", "jerryfane/efm"},
@@ -158,6 +162,12 @@ func TestCarryApprovalAllowedOnlyOnAnExplicitRepoOptIn(t *testing.T) {
 		"unreadable value":        {"\n[repos.\"jerryfane/efm\".review]\ncarry_approval_across_base_merge = yes\n", "jerryfane/efm"},
 		"global section":          {"\n[review]\ncarry_approval_across_base_merge = true\n", "jerryfane/efm"},
 		"opt-in beside a bad key": {optIn + "round_cap = many\n", "jerryfane/efm"},
+		// The shared loader keeps other fields on a bad blocking_severity;
+		// the carry must not.
+		"opt-in beside a bad severity": {optIn + "blocking_severity = \"P9\"\n", "jerryfane/efm"},
+		// A skipped malformed header would otherwise hide its false override.
+		"malformed false after a valid true": {optIn + "\n[repos.\"jerryfane/efm\".review]]\ncarry_approval_across_base_merge = false\n", "jerryfane/efm"},
+		"conflicting capitalizations":        {optIn + "\n[repos.\"JerryFane/EFM\".review]\ncarry_approval_across_base_merge = false\n", "jerryfane/efm"},
 	} {
 		if allowed(tc.body, tc.repo) {
 			t.Fatalf("%s: carry allowed on %s", name, tc.repo)
