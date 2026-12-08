@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os/exec"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -104,7 +105,7 @@ func classifyDeliverySignalKill(err error, diag *FailureDiagnostics) (DeliverySi
 	var exitErr *exec.ExitError
 	if errors.As(err, &exitErr) {
 		if status, ok := exitErr.Sys().(syscall.WaitStatus); ok && status.Signaled() {
-			return classifySignalName(status.Signal().String())
+			return classifySignal(status.Signal())
 		}
 		return classifyExitCode(exitErr.ExitCode())
 	}
@@ -122,7 +123,16 @@ func classifyDeliverySignalKill(err error, diag *FailureDiagnostics) (DeliverySi
 	return classifyExitCode(code)
 }
 
-// classifySignalName classifies os/exec's name for a terminating signal.
+// classifySignal classifies a typed terminating signal from a wait status.
+func classifySignal(sig syscall.Signal) (DeliverySignalKill, bool) {
+	if slices.Contains(deliverySignals, sig) {
+		return DeliverySignalKill{Signal: sig.String(), Rendering: "signal_name"}, true
+	}
+	return DeliverySignalKill{}, false
+}
+
+// classifySignalName classifies os/exec's name for a terminating signal, as
+// recorded diagnostics and error text carry it.
 func classifySignalName(name string) (DeliverySignalKill, bool) {
 	for _, sig := range deliverySignals {
 		if sig.String() == name {
