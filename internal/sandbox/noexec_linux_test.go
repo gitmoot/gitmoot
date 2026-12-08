@@ -49,8 +49,12 @@ func newNoExecHarness(t *testing.T) noExecHarness {
 	return noExecHarness{t: t, gitmoot: gitmoot, probe: probe, readDir: readDir, write: t.TempDir()}
 }
 
+// command runs the no-execution sandbox outside the root-only PID namespace
+// (--in-pid-ns): these tests check the supervisor and read the probe's pids
+// from this namespace, so a namespace-local pid would name an unrelated host
+// process. pidns_linux_test.go covers the namespace.
 func (h noExecHarness) command(runtimePath string, args ...string) *exec.Cmd {
-	argv := []string{"sandbox-exec", "--no-execution", "--read", h.readDir, "--read", filepath.Dir(runtimePath), "--write", h.write}
+	argv := []string{"sandbox-exec", "--in-pid-ns", "--no-execution", "--read", h.readDir, "--read", filepath.Dir(runtimePath), "--write", h.write}
 	for _, system := range []string{"/usr", "/bin", "/lib", "/lib64", "/etc"} {
 		if _, err := os.Stat(system); err == nil {
 			argv = append(argv, "--read", system)

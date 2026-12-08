@@ -198,7 +198,7 @@ func SuperviseNoExecution(self string, childArgs []string) (int, error) {
 	childEnd.Close()
 
 	signals := make(chan os.Signal, 4)
-	signal.Notify(signals, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP, syscall.SIGQUIT)
+	signal.Notify(signals, relayedSignals...)
 	defer signal.Stop(signals)
 	go func() {
 		for sig := range signals {

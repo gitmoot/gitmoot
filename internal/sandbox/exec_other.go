@@ -40,6 +40,6 @@ func RunInPIDNamespace(_ string, _ []string) (int, error) {
 	return 1, errors.New("PID namespace isolation is supported only on Linux")
 }
 
-func PIDNamespaceInit(_ string, _ []string) (int, error) {
+func PIDNamespaceInit(_ string, _ []string, _ bool) (int, error) {
 	return 1, errors.New("PID namespace isolation is supported only on Linux")
 }
