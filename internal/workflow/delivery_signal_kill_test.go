@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os/exec"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -126,5 +128,37 @@ func TestDeliverySignalKillMessageNamesTheSignalAndItsEvidence(t *testing.T) {
 		if !strings.Contains(message, want) {
 			t.Errorf("message %q does not name %q", message, want)
 		}
+	}
+}
+
+// A status mentioned inside the error, such as runtime output quoted into it, is
+// not how the process ended: only the terminal rendering counts. The first case
+// is a real ShellAdapter failure a review reproduced.
+func TestClassifyDeliverySignalKillReadsOnlyTheTerminalStatus(t *testing.T) {
+	for _, text := range []string{
+		"delivery failed: expected exit status 131 from the fixture: exit status 1",
+		"delivery failed: runtime printed signal: terminated: exit status 2",
+		"delivery failed: exit status 143 was seen earlier; retry exhausted",
+	} {
+		if kill, ok := classifyDeliverySignalKill(errors.New(text)); ok {
+			t.Errorf("%q was classified as a signal kill (%+v)", text, kill)
+		}
+	}
+}
+
+// When the error carries the process's own wait status, that status decides,
+// whatever the surrounding text says.
+func TestClassifyDeliverySignalKillUsesTheProcessWaitStatus(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("needs a POSIX shell and signals")
+	}
+	quit := exec.Command("/bin/sh", "-c", "kill -QUIT $$").Run()
+	kill, ok := classifyDeliverySignalKill(fmt.Errorf("delivery failed: exit status 1 in output: %w", quit))
+	if !ok || kill.Signal != "quit" || kill.Rendering != "signal_name" {
+		t.Fatalf("SIGQUIT-killed process = %+v, %v; want quit via signal_name", kill, ok)
+	}
+	plain := exec.Command("/bin/sh", "-c", "exit 1").Run()
+	if kill, ok := classifyDeliverySignalKill(fmt.Errorf("delivery failed: exit status 143 in output: %w", plain)); ok {
+		t.Fatalf("a process that exited 1 was classified as a signal kill (%+v)", kill)
 	}
 }
