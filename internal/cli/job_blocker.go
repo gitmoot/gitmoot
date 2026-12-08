@@ -178,7 +178,11 @@ func reviewFallbackSwitchesToOmp(effectiveRuntime string) bool {
 // is passed over and returned in skipped so the caller can record why. A remote
 // review uses it to never spend a sandbox on a model that cannot authenticate
 // there (#2333); the pool itself is untouched, so local reviews keep the entry.
-func nextReviewPoolModel(payload workflow.JobPayload, classification blockerClassification, usable func(model string) bool) (next string, skipped []string, ok bool) {
+//
+// cooled, when non-nil, names entries cooling down pool-wide after a
+// runtime_quota (#3013). They are passed over without being reported as
+// skipped: the cooldown is already recorded where it was set.
+func nextReviewPoolModel(payload workflow.JobPayload, classification blockerClassification, usable, cooled func(model string) bool) (next string, skipped []string, ok bool) {
 	switch classification.Class {
 	case blockerClassRuntimeQuota, blockerClassRuntimeAuth, blockerClassModelUnavailable, blockerClassModelRefused:
 	case blockerClassNetworkOutage:
@@ -204,6 +208,9 @@ func nextReviewPoolModel(payload workflow.JobPayload, classification blockerClas
 		}
 	}
 	for _, model := range untried {
+		if cooled != nil && cooled(model) {
+			continue
+		}
 		if usable != nil && !usable(model) {
 			skipped = append(skipped, model)
 			continue
@@ -872,7 +879,8 @@ func (w jobWorker) deferOperationalBlockerPreTerminal(ctx context.Context, jobID
 	eventKind := blockerDeferredEventKind
 	previousModel := payload.Model
 	previousRuntime := strings.TrimSpace(payload.RuntimeOverride)
-	next, skipped, ok := nextReviewPoolModel(payload, classification, w.reviewFallbackModelFilter(latest, payload))
+	cooled := w.recordReviewModelQuotaCooldown(ctx, jobID, previousModel, payload, classification)
+	next, skipped, ok := nextReviewPoolModel(payload, classification, w.reviewFallbackModelFilter(latest, payload), cooled)
 	if len(skipped) > 0 {
 		// Best effort, like the exhausted-budget event above: losing the record
 		// must not cost the job its fallback.

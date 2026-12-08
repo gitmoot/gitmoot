@@ -368,6 +368,13 @@ func (w jobWorker) run(ctx context.Context, job db.Job) (returnErr error) {
 	if !owned {
 		return nil
 	}
+	job, payload, owned, err = w.applyReviewModelCooldown(ctx, job, payload)
+	if err != nil {
+		return w.finishQueuedJob(ctx, job, workflow.JobFailed, err)
+	}
+	if !owned {
+		return nil
+	}
 	// Resolve WHERE the runtime executes before any path can construct or start
 	// an adapter, so no path can bypass the backend boundary.
 	execBackend, execConfig, err := w.resolveExecutionBackendForJob(job, payload)

@@ -1278,6 +1278,9 @@ retry), and
 wakes --role (default $GITMOOT_ORG_ROLE) when the verdict is saved. A second request for
 the same head attaches to the running review or to its saved verdict; it never spends
 another reviewer. No verdict ever triggers a model change.
+A quota failure also cools that model down for every review until the provider's reset
+(15 minutes when it names none): queued reviews start on the next pool model, and a
+fallback passes over cooling models (event review_model_cooldown_skip).
 
 A request at a later head of a pull request with a saved verdict is a follow-up: it reviews
 only the files whose own change (merge base to head) moved since that verdict, read against
