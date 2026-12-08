@@ -62,6 +62,7 @@ func runReviewLevel(args []string, stdout, stderr io.Writer) int {
 	repoFlag := fs.String("repo", "", "OWNER/REPO")
 	pr := fs.Int("pr", 0, "pull request number")
 	asJSON := fs.Bool("json", false, "print the decision as JSON")
+	gate := fs.Bool("gate", false, "exit 1 when the level requires review before merge and the head has no approved review yet (chain a merge with &&)")
 	home := fs.String("home", "", "gitmoot home")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -75,10 +76,12 @@ func runReviewLevel(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	var decision reviewlevel.Decision
+	var verdict *reviewLevelGateResult
 	handled, code := withHubClient(*home, "", "review level", stderr, func(ctx context.Context, client *hubclient.Client, role string) error {
 		var answer struct {
-			Decision reviewlevel.Decision `json:"decision"`
-			Warnings []string             `json:"warnings"`
+			Decision reviewlevel.Decision   `json:"decision"`
+			Gate     *reviewLevelGateResult `json:"gate"`
+			Warnings []string               `json:"warnings"`
 		}
 		if err := client.Do(ctx, http.MethodPost, "/v1/reviews/level", role, map[string]any{"repo": repo.FullName(), "pr": *pr}, &answer); err != nil {
 			return err
@@ -87,6 +90,7 @@ func runReviewLevel(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintln(stderr, warning)
 		}
 		decision = answer.Decision
+		verdict = answer.Gate
 		return nil
 	})
 	if handled && code != 0 {
@@ -99,6 +103,23 @@ func runReviewLevel(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "review level: %v\n", err)
 			return 1
 		}
+		if *gate {
+			result := reviewLevelGate(context.Background(), *home, repo.FullName(), *pr, decision)
+			verdict = &result
+		}
+	}
+	gateCode := 0
+	if *gate {
+		switch {
+		case decision.Level != reviewlevel.LevelRequired:
+		case verdict == nil:
+			// A hub from before #3006 reports no gate: closed, never assumed open.
+			fmt.Fprintf(stderr, "review level: gate closed: %s requires review before merge and the hub did not report whether head %s is approved\n", decision.Level, decision.HeadSHA)
+			gateCode = 1
+		case !verdict.Passed:
+			fmt.Fprintf(stderr, "review level: gate closed: %s requires an approved review at head %s before merge (%s)\n", decision.Level, decision.HeadSHA, verdict.Reason)
+			gateCode = 1
+		}
 	}
 
 	if *asJSON {
@@ -108,7 +129,7 @@ func runReviewLevel(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "review level: %v\n", err)
 			return 1
 		}
-		return 0
+		return gateCode
 	}
 	fmt.Fprintf(stdout, "level: %s\n", decision.Level)
 	fmt.Fprintf(stdout, "head: %s\n", decision.HeadSHA)
@@ -117,7 +138,24 @@ func runReviewLevel(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "after merging: gitmoot review request --repo %s --pr %d --head %s --role <your role> --post-merge\n",
 			repo.FullName(), *pr, decision.HeadSHA)
 	}
-	return 0
+	return gateCode
+}
+
+// reviewLevelGateResult is whether a decision lets the head merge now (#3006).
+type reviewLevelGateResult struct {
+	Passed bool   `json:"passed"`
+	Reason string `json:"reason"`
+}
+
+// reviewLevelGate passes levels 1 and 2. Level 3 passes only when the
+// gitmoot/review-level status for this pull request's own decision would be
+// success: an approved, tested review at exactly the decided head.
+func reviewLevelGate(ctx context.Context, home, repo string, pr int, decision reviewlevel.Decision) reviewLevelGateResult {
+	if decision.Level != reviewlevel.LevelRequired {
+		return reviewLevelGateResult{Passed: true, Reason: reviewLevelStatusDescription(decision)}
+	}
+	state, description := reviewLevelStatus(ctx, home, repo, pr, decision)
+	return reviewLevelGateResult{Passed: state == "success", Reason: description}
 }
 
 // decideReviewLevel classifies a pull request, saves the decision and posts

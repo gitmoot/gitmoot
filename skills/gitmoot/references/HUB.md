@@ -94,7 +94,7 @@ with 403 naming the group.
 | `POST /v1/messages/{id}/reply` `{"body"}` | `message reply ID BODY` |
 | `GET /v1/org/brief` | `org brief --role <caller's role>` (presence noted as `org brief (hub: MACHINE)`) |
 | `GET /v1/tasks?ref=REF&repo=OWNER/REPO` | `pr show REF [--repo]` |
-| `POST /v1/reviews/level` `{"repo", "pr"}` | `review level`; returns `{"decision", "warnings"}` |
+| `POST /v1/reviews/level` `{"repo", "pr"}` | `review level`; returns `{"decision", "gate", "warnings"}`, where `gate` is `{"passed", "reason"}` for `--gate` |
 | `POST /v1/reviews` `{"repo", "pr", "head_sha"?, "message", "purpose"?, "reviewer"?, "model"?, "post_merge"?, "no_execution"?}` | `review request --org-role <caller's role>`; returns `{"review", "warnings"}` |
 | `POST /v1/notifications/claim` `{"runtime", "event"}` | `message pending --claim --hook EVENT --runtime claude\|codex` for the caller's role; returns `{"hook_output"}` (null when nothing is pending), the same output a local turn hook prints |
 

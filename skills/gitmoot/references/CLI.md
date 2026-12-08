@@ -1262,7 +1262,7 @@ Usage of repo set-interval:
 Usage:
   gitmoot review request --pr NUMBER [--repo OWNER/REPO] [--head SHA] [--branch NAME] [--purpose code|security|ui|architecture] [--role ROLE] [--ttl DURATION] [--reviewer NAME] [--message TEXT] [--runtime NAME] [--exec-backend local|remote] [--exec-provider e2b|sandboxd|sandboxd-linux] [--model PROVIDER/MODEL] [--effort LEVEL] [--campaign LABEL] [--session REF] [--full] [--post-merge] [--no-execution] [--part NAME [--supersede RUN --reason TEXT]] [--related-pr N]... [--allow-prompt-head-mismatch] [--background] [--json] [--home DIR] [-- "review instructions"]
   gitmoot review status --pr NUMBER [--repo OWNER/REPO] [--json] [--home DIR]
-  gitmoot review level --repo OWNER/REPO --pr NUMBER [--json] [--home DIR]
+  gitmoot review level --repo OWNER/REPO --pr NUMBER [--gate] [--json] [--home DIR]
   gitmoot review list [--repo owner/repo] [--pr n] [--state state] [--campaign label] [--killed] [--limit n] [--json]
   gitmoot review show <id> [--json]
   gitmoot review watch <id> [--poll 1s] [--json] [--transcript [--log-path path] [--runtime runtime]]
@@ -1313,6 +1313,8 @@ Usage:
 
 ```text
 Usage of review level:
+  -gate
+    	exit 1 when the level requires review before merge and the head has no approved review yet (chain a merge with &&)
   -home string
     	gitmoot home
   -json
