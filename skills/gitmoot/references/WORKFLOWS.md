@@ -173,12 +173,15 @@ doctor` preflights a declared section, key file included.
    ```
 
    Set it only for a repository that lands through a path that tests the tree
-   it lands, such as a merge queue or a merge train. Repository names match
-   without regard to case, and any `false` declaration among them wins. The
+   it lands, such as a merge queue or a merge train. Declare it under the
+   repository's name exactly as gitmoot registers it (the same section the
+   rest of that repository's review policy, such as `blocking_severity`, is
+   read from); a `false` wins over a `true`, whether under another
+   capitalization of the name or earlier in the same section. The
    key is refused in the global `[review]` section, and the carry is off for
    every repository while the review config has any error (a value that is not
-   a boolean, a bad `blocking_severity`, a malformed `review` header), so a
-   broken config never carries. Turning the opt-in off also revokes carries
+   a boolean, a bad `blocking_severity` or `execution`, a malformed `review`
+   header), so a broken config never carries. Turning the opt-in off also revokes carries
    already recorded. The carry runs when the daemon's PR watcher
    sees the new head of a same-repository pull request (fork pull requests
    never carry: the watcher's per-head steps skip a head branch outside the

@@ -249,35 +249,38 @@ type ReviewConfig struct {
 // pull request's own patches unchanged. Setting it states that the repository
 // lands pull requests through a path that runs its required CI on the tree
 // that lands (a merge queue or merge train), since nobody reviews the merged
-// tree. It is strict where For is lenient: repository names match without
-// regard to case, as GitHub's do, any false declaration among them wins, and
-// a review config with any parse error or a malformed review header never
-// carries.
+// tree. The opt-in is read from the same section For reads for repo, so the
+// policy that judges a carried verdict (its blocking severity) is the one
+// that allowed it. It is strict where For is lenient: a false declaration
+// wins, including one under another capitalization of the name or an earlier
+// line of the same section, and a review config with any field error or a
+// malformed review header never carries.
 func (c ReviewConfig) CarryApprovalAcrossBaseMerge(repo string) bool {
 	if c.carryRefused {
 		return false
 	}
 	repo = strings.TrimSpace(repo)
-	allowed := false
-	for name, override := range c.repos {
-		if override.carryApprovalAcrossBaseMerge == nil || !strings.EqualFold(name, repo) {
-			continue
-		}
-		if !*override.carryApprovalAcrossBaseMerge {
+	override, ok := c.repos[repo]
+	if !ok || override.carryApprovalAcrossBaseMerge == nil || !*override.carryApprovalAcrossBaseMerge {
+		return false
+	}
+	for name, other := range c.repos {
+		if strings.EqualFold(name, repo) && other.carryApprovalAcrossBaseMerge != nil && !*other.carryApprovalAcrossBaseMerge {
 			return false
 		}
-		allowed = true
 	}
-	return allowed
+	return true
 }
 
 // malformedReviewHeader reports a section header that parseReviewSection did
-// not accept although one of its dotted segments, stripped of brackets, is
-// review: `[repos."o/r".review]]` is skipped like any unknown section, so the
-// keys under it silently go nowhere.
-func malformedReviewHeader(section string) bool {
-	for _, segment := range strings.Split(section, ".") {
-		if strings.Trim(strings.TrimSpace(segment), "[] ") == "review" {
+// not accept although one of its dotted segments is review, alone or closing
+// a header with trailing text: `[repos."o/r".review]]` and
+// `[repos."o/r".review] x` are skipped like unknown sections, so the keys
+// under them silently go nowhere.
+func malformedReviewHeader(header string) bool {
+	for _, segment := range strings.Split(header, ".") {
+		segment = strings.TrimLeft(strings.TrimSpace(segment), "[ ")
+		if strings.TrimRight(segment, "] ") == "review" || strings.HasPrefix(segment, "review]") {
 			return true
 		}
 	}
@@ -594,7 +597,7 @@ func LoadReviewConfig(paths Paths) (ReviewConfig, error) {
 				return ReviewConfig{}, fmt.Errorf("parse review section: missing closing ]")
 			}
 			repo, inSection = parseReviewSection(section)
-			if !inSection && malformedReviewHeader(section) {
+			if !inSection && malformedReviewHeader(line) {
 				cfg.carryRefused = true
 			}
 			if inSection && repo != "" {
@@ -636,6 +639,13 @@ func LoadReviewConfig(paths Paths) (ReviewConfig, error) {
 	validateReviewChecksRoutes(paths, &cfg)
 	if len(parseErrors) > 0 {
 		cfg.carryRefused = true
+	}
+	// Per-repository errors stay out of the joined error so they never reset
+	// another repository's policy, but the carry trusts only a complete parse.
+	for _, override := range cfg.repos {
+		if override.levelErr != nil || override.executionErr != nil || override.checksErr != nil {
+			cfg.carryRefused = true
+		}
 	}
 	return cfg, errors.Join(parseErrors...)
 }
@@ -869,6 +879,11 @@ func applyReviewPolicyOverrideField(override *reviewPolicyOverride, key string, 
 			safe := false
 			override.carryApprovalAcrossBaseMerge = &safe
 			return err
+		}
+		// A false declared earlier in the section is kept: the carry trusts
+		// an explicit refusal over a later line.
+		if override.carryApprovalAcrossBaseMerge != nil && !*override.carryApprovalAcrossBaseMerge {
+			return nil
 		}
 		override.carryApprovalAcrossBaseMerge = &parsed
 		return nil

@@ -124,10 +124,19 @@ func runReviewLevel(args []string, stdout, stderr io.Writer) int {
 // the commit status. `review level` and the hub API both call it; warnings
 // about the log and the status go to warn and do not fail the decision.
 func decideReviewLevel(ctx context.Context, home string, repo github.Repository, pr int, warn io.Writer) (reviewlevel.Decision, error) {
+	decision, _, err := decideAndPostReviewLevel(ctx, home, repo, pr, warn)
+	return decision, err
+}
+
+// decideAndPostReviewLevel is decideReviewLevel that also reports whether the
+// status is settled: false when it should have been posted and was not, so a
+// caller that retries (the #2977 carried-status reconciler) can tell a warning
+// from a post.
+func decideAndPostReviewLevel(ctx context.Context, home string, repo github.Repository, pr int, warn io.Writer) (reviewlevel.Decision, bool, error) {
 	gh := newReviewLevelGitHubClient()
 	pull, err := gh.GetPullRequest(ctx, repo, int64(pr))
 	if err != nil {
-		return reviewlevel.Decision{}, err
+		return reviewlevel.Decision{}, false, err
 	}
 	input := reviewlevel.Input{Repo: repo.FullName(), PR: pr, Title: pull.Title, HeadSHA: pull.HeadSHA}
 	configured, err := configuredReviewLevel(home, repo.FullName())
@@ -140,7 +149,7 @@ func decideReviewLevel(ctx context.Context, home string, repo github.Repository,
 		// A configured level needs neither the diff nor JEV.
 		files, err := gh.ListPullRequestFiles(ctx, repo, int64(pr))
 		if err != nil {
-			return reviewlevel.Decision{}, err
+			return reviewlevel.Decision{}, false, err
 		}
 		for _, file := range files {
 			input.Files = append(input.Files, reviewlevel.File{Path: file.Filename, Patch: file.Patch})
@@ -156,14 +165,14 @@ func decideReviewLevel(ctx context.Context, home string, repo github.Repository,
 		fmt.Fprintf(warn, "warning: the decision was not saved to %s: %s\n", reviewLevelLogName, decision.Reason)
 	}
 	if !publish {
-		return decision, nil
+		return decision, true, nil
 	}
 	// The head shows the strictest open pull request's decision there, judged
 	// for that pull request (#2908); an unreadable sibling leaves it as it is.
 	shown, shownPR, err := sharedHeadReviewLevel(ctx, gh, home, repo, pr, decision)
 	if err != nil {
 		fmt.Fprintf(warn, "warning: left the %s status as it is: %v\n", reviewLevelStatusContext, err)
-		return decision, nil
+		return decision, false, nil
 	}
 	state, description := reviewLevelStatus(ctx, home, repo.FullName(), shownPR, shown)
 	if _, err := gh.CreateCommitStatus(ctx, github.CommitStatusInput{
@@ -174,8 +183,9 @@ func decideReviewLevel(ctx context.Context, home string, repo github.Repository,
 		Description: description,
 	}); err != nil {
 		fmt.Fprintf(warn, "warning: could not post %s status: %v\n", reviewLevelStatusContext, err)
+		return decision, false, nil
 	}
-	return decision, nil
+	return decision, true, nil
 }
 
 // reviewLevelStatus is the gitmoot/review-level state and description for
@@ -299,11 +309,16 @@ func (w jobWorker) refreshReviewLevelStatusAt(ctx context.Context, jobID string,
 		if !strings.EqualFold(strings.TrimSpace(pull.HeadSHA), head) {
 			return true
 		}
-		if _, err := decideReviewLevel(ctx, w.ConfigHome, repo, pullRequest, io.Discard); err != nil {
+		var warnings strings.Builder
+		_, posted, err := decideAndPostReviewLevel(ctx, w.ConfigHome, repo, pullRequest, &warnings)
+		if err != nil {
 			_ = w.Store.AddJobEvent(ctx, db.JobEvent{JobID: jobID, Kind: "review_level_status_failed", Message: err.Error()})
 			return false
 		}
-		return true
+		if !posted {
+			_ = w.Store.AddJobEvent(ctx, db.JobEvent{JobID: jobID, Kind: "review_level_status_failed", Message: strings.TrimSpace(warnings.String())})
+		}
+		return posted
 	}
 	if entry.Level != reviewlevel.LevelRequired {
 		return true

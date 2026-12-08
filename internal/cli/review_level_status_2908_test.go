@@ -240,6 +240,39 @@ func TestReviewLevelStatusKeepsTheFoldOnACarriedApproval2977(t *testing.T) {
 	}
 }
 
+// #2977 r6: a carried head usually has review-level history only for the
+// prior head, so its first post goes through the decide path. A failed status
+// write there must read as failed, or the reconciler would remember the head
+// as posted and never retry it.
+func TestReviewLevelPosterReportsAFailedFirstPostAtANewHead2977(t *testing.T) {
+	const merged = "fedcba9876543210fedcba9876543210fedcba98"
+	gh := &reviewLevelFakeGitHub{files: []github.PullRequestFile{{Filename: "README.md", Patch: "+typo"}}}
+	stubReviewLevel(t, gh, &reviewLevelCountingJudge{})
+	home := t.TempDir()
+	var stdout, stderr bytes.Buffer
+	if code := Run([]string{"review", "level", "--home", home, "--repo", "gitmoot/gitmoot", "--pr", "7"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("review level exit %d: %s", code, stderr.String())
+	}
+	gh.heads = map[int64]string{7: merged}
+	if err := withStore(home, func(store *db.Store) error {
+		post := reviewLevelPoster(store, home)
+		posted := len(gh.statuses)
+		gh.failStatuses = 1
+		if post(context.Background(), "gitmoot/gitmoot", 7, merged, "review-approved") {
+			t.Fatal("a failed status write at the new head reported as posted")
+		}
+		if !post(context.Background(), "gitmoot/gitmoot", 7, merged, "review-approved") {
+			t.Fatal("the retry reported a failure")
+		}
+		if added := gh.statuses[posted:]; len(added) != 1 || added[0].SHA != merged {
+			t.Fatalf("statuses after the retry = %+v, want one at %s", added, merged)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // TestReviewLevelSharedHeadJudgesTheShownPullRequest2908: GitHub keeps one
 // status per head, and the head shows the strictest open pull request's level.
 // Approval is judged for THAT pull request, so a tested approval of a level-2

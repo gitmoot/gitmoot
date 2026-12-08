@@ -151,10 +151,6 @@ func TestCarryApprovalAllowedOnlyOnAnExplicitRepoOptIn(t *testing.T) {
 	if !allowed(optIn, "jerryfane/efm") {
 		t.Fatal("the opted-in repository does not carry")
 	}
-	// GitHub repository names are case-insensitive, and so is the opt-in.
-	if !allowed(optIn, "JerryFane/EFM") {
-		t.Fatal("the opt-in depends on how the repository name is capitalized")
-	}
 	for name, tc := range map[string]struct{ body, repo string }{
 		"another repository":      {optIn, "jerryfane/noted"},
 		"undeclared":              {"", "jerryfane/efm"},
@@ -165,9 +161,16 @@ func TestCarryApprovalAllowedOnlyOnAnExplicitRepoOptIn(t *testing.T) {
 		// The shared loader keeps other fields on a bad blocking_severity;
 		// the carry must not.
 		"opt-in beside a bad severity": {optIn + "blocking_severity = \"P9\"\n", "jerryfane/efm"},
+		// Per-repository errors stay out of the joined load error.
+		"opt-in beside a bad execution": {optIn + "execution = \"sometimes\"\n", "jerryfane/efm"},
 		// A skipped malformed header would otherwise hide its false override.
-		"malformed false after a valid true": {optIn + "\n[repos.\"jerryfane/efm\".review]]\ncarry_approval_across_base_merge = false\n", "jerryfane/efm"},
-		"conflicting capitalizations":        {optIn + "\n[repos.\"JerryFane/EFM\".review]\ncarry_approval_across_base_merge = false\n", "jerryfane/efm"},
+		"malformed false after a valid true":     {optIn + "\n[repos.\"jerryfane/efm\".review]]\ncarry_approval_across_base_merge = false\n", "jerryfane/efm"},
+		"trailing-text false after a valid true": {optIn + "\n[repos.\"jerryfane/efm\".review] x\ncarry_approval_across_base_merge = false\n", "jerryfane/efm"},
+		"false then true in one section":         {"\n[repos.\"jerryfane/efm\".review]\ncarry_approval_across_base_merge = false\ncarry_approval_across_base_merge = true\n", "jerryfane/efm"},
+		"conflicting capitalizations":            {optIn + "\n[repos.\"JerryFane/EFM\".review]\ncarry_approval_across_base_merge = false\n", "jerryfane/efm"},
+		// The opt-in is read from the section For reads, so the blocking
+		// severity that judges a carried verdict comes from the same place.
+		"declared under another capitalization": {optIn, "JerryFane/EFM"},
 	} {
 		if allowed(tc.body, tc.repo) {
 			t.Fatalf("%s: carry allowed on %s", name, tc.repo)
