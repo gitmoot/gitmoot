@@ -1113,7 +1113,7 @@ func (m Mailbox) run(ctx context.Context, jobID string, agent runtime.Agent, ada
 		}
 		// #1726: classify a SIGNALLED death beside the failure so the abandoned
 		// population is findable. Recording only; nothing requeues.
-		m.recordDeliverySignalKill(ctx, job.ID, firstErr)
+		m.recordDeliverySignalKill(ctx, job.ID, firstErr, firstDiag)
 		// Typed DeliveryError: this error is FROM the delivery seam (not about the
 		// agent's output), the precondition for #532 operational classification.
 		return AgentResult{}, deliveryErr
@@ -1191,7 +1191,7 @@ func (m Mailbox) run(ctx context.Context, jobID string, agent runtime.Agent, ada
 				// the first-delivery terminal above. Best-effort.
 				m.storeFailureDiagnostics(ctx, job.ID, &payload, repairDiag)
 				_ = m.fail(ctx, job.ID, fmt.Sprintf("repair delivery failed: %v", repairErr))
-				m.recordDeliverySignalKill(ctx, job.ID, repairErr)
+				m.recordDeliverySignalKill(ctx, job.ID, repairErr, repairDiag)
 				return AgentResult{}, deliveryErr
 			}
 			// Same #531 override + #665 ephemeral guard as the first delivery: never

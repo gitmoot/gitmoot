@@ -67,7 +67,7 @@ func TestClassifyDeliverySignalKillAcceptsBothRenderings(t *testing.T) {
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			kill, ok := classifyDeliverySignalKill(tt.err)
+			kill, ok := classifyDeliverySignalKill(tt.err, nil)
 			if !ok {
 				t.Fatalf("%v was not classified as a signal kill", tt.err)
 			}
@@ -107,7 +107,7 @@ func TestClassifyDeliverySignalKillRefusesEverythingElse(t *testing.T) {
 		{name: "an auth failure", err: errors.New("delivery failed: OAuth session expired")},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			if kill, ok := classifyDeliverySignalKill(tt.err); ok {
+			if kill, ok := classifyDeliverySignalKill(tt.err, nil); ok {
 				t.Fatalf("%v was classified as a signal kill (%+v)", tt.err, kill)
 			}
 		})
@@ -119,7 +119,7 @@ func TestClassifyDeliverySignalKillRefusesEverythingElse(t *testing.T) {
 // how a death was reported, the operator needs to know which one produced the
 // classification.
 func TestDeliverySignalKillMessageNamesTheSignalAndItsEvidence(t *testing.T) {
-	kill, ok := classifyDeliverySignalKill(errors.New("delivery failed: exit status 129"))
+	kill, ok := classifyDeliverySignalKill(errors.New("delivery failed: exit status 129"), nil)
 	if !ok {
 		t.Fatal("exit status 129 was not classified")
 	}
@@ -140,7 +140,7 @@ func TestClassifyDeliverySignalKillReadsOnlyTheTerminalStatus(t *testing.T) {
 		"delivery failed: runtime printed signal: terminated: exit status 2",
 		"delivery failed: exit status 143 was seen earlier; retry exhausted",
 	} {
-		if kill, ok := classifyDeliverySignalKill(errors.New(text)); ok {
+		if kill, ok := classifyDeliverySignalKill(errors.New(text), nil); ok {
 			t.Errorf("%q was classified as a signal kill (%+v)", text, kill)
 		}
 	}
@@ -153,12 +153,41 @@ func TestClassifyDeliverySignalKillUsesTheProcessWaitStatus(t *testing.T) {
 		t.Skip("needs a POSIX shell and signals")
 	}
 	quit := exec.Command("/bin/sh", "-c", "kill -QUIT $$").Run()
-	kill, ok := classifyDeliverySignalKill(fmt.Errorf("delivery failed: exit status 1 in output: %w", quit))
+	kill, ok := classifyDeliverySignalKill(fmt.Errorf("delivery failed: exit status 1 in output: %w", quit), nil)
 	if !ok || kill.Signal != "quit" || kill.Rendering != "signal_name" {
 		t.Fatalf("SIGQUIT-killed process = %+v, %v; want quit via signal_name", kill, ok)
 	}
 	plain := exec.Command("/bin/sh", "-c", "exit 1").Run()
-	if kill, ok := classifyDeliverySignalKill(fmt.Errorf("delivery failed: exit status 143 in output: %w", plain)); ok {
+	if kill, ok := classifyDeliverySignalKill(fmt.Errorf("delivery failed: exit status 143 in output: %w", plain), nil); ok {
 		t.Fatalf("a process that exited 1 was classified as a signal kill (%+v)", kill)
+	}
+}
+
+// The runtime process's own exit, as the adapter recorded it, outranks the
+// error text: a runtime that exited 0 but reported "exit status 131" in its
+// failed-turn message was not killed, and a wrapped runtime's 131 is SIGQUIT
+// even when the text says nothing (#3032 review, OmpAdapter probe).
+func TestClassifyDeliverySignalKillPrefersTheRecordedProcessExit(t *testing.T) {
+	zero, quitCode := 0, 131
+	reported := errors.New("delivery failed: omp turn failed: worker reported: exit status 131")
+	if kill, ok := classifyDeliverySignalKill(reported, &FailureDiagnostics{ExitCode: &zero}); ok {
+		t.Fatalf("a runtime that exited 0 was classified as a signal kill (%+v)", kill)
+	}
+	kill, ok := classifyDeliverySignalKill(errors.New("delivery failed: turn aborted"), &FailureDiagnostics{ExitCode: &quitCode})
+	if !ok || kill.Signal != "quit" || kill.Rendering != "exit_status" {
+		t.Fatalf("recorded exit 131 = %+v, %v; want quit via exit_status", kill, ok)
+	}
+	kill, ok = classifyDeliverySignalKill(errors.New("delivery failed: exit status 1"), &FailureDiagnostics{Signal: "quit"})
+	if !ok || kill.Signal != "quit" || kill.Rendering != "signal_name" {
+		t.Fatalf("recorded signal quit = %+v, %v; want quit via signal_name", kill, ok)
+	}
+}
+
+// Go appends " (core dumped)" to a signal rendering when the core bit is set;
+// the text fallback still reads that terminal segment.
+func TestClassifyDeliverySignalKillAcceptsACoreDumpedSignal(t *testing.T) {
+	kill, ok := classifyDeliverySignalKill(errors.New("delivery failed: signal: quit (core dumped)"), nil)
+	if !ok || kill.Signal != "quit" {
+		t.Fatalf("core-dumped SIGQUIT = %+v, %v; want quit", kill, ok)
 	}
 }

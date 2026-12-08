@@ -33,40 +33,33 @@ import (
 // cannot double-run anything.
 const DeliverySignalKilledEvent = "delivery_signal_killed"
 
-// The 128+N rendering is not a fallback: it is the ONLY rendering available for
-// the runtimes this campaign is about.
+// HOW A DELIVERY ENDED IS READ FROM THE PROCESS, NOT FROM PROSE. In order:
 //
-// Measured across this store's history: signal-NAMED deaths (`signal: hangup`
-// and friends) come from direct-child runtimes such as shell, while claude and
-// omp render `exit status 129`, because a wrapped CLI translates the signal into
-// an exit code and the NAME IS LOST. A predicate matching only "signal:" would
-// silently miss every claude and omp death - which is most of the reviews this
-// campaign exists to protect.
+//  1. the runtime process's own exit, as the adapter decoded it into the
+//     delivery's FailureDiagnostics (exit code or signal) - present for almost
+//     every delivery, and an exit 0 there means "not killed", whatever the
+//     error text quotes;
+//  2. an *exec.ExitError carried in the error chain;
+//  3. only when neither exists, the error text's LAST segment, which is where
+//     every wrapper on the delivery path appends os/exec's rendering.
 //
-// signalNames alone decides which codes count: the 128+N codes this recognises
-// and the signal each encodes. Deliberately short: the signals a delivery's
-// worker or the sandbox's relay actually delivers, so an unrecognised code stays
-// unclassified rather than being guessed. Since #3026 a root seat's sandbox
-// reports every runtime signal death as 128+N, so each signal named in
-// signalNamePattern needs its code here too.
-var signalNames = map[int]string{
-	129: "hangup",
-	130: "interrupt",
-	131: "quit",
-	137: "killed",
-	143: "terminated",
-}
+// Text anywhere else in the error is runtime output, not evidence: a worker
+// may report "exit status 131" about something else entirely (#3032 review).
+//
+// The 128+N exit code is not a fallback: claude and omp translate a signal into
+// an exit code and the NAME IS LOST (33 of 35 recorded kills on this store were
+// omp exiting 129 or 143), and since #3026 a root seat's sandbox reports every
+// runtime signal death the same way.
+//
+// deliverySignals is the one table: the signals a delivery's worker or the
+// sandbox's relay actually delivers. A signal outside it, and an exit code that
+// is not 128 plus one of them, stays unclassified rather than being guessed.
+var deliverySignals = []syscall.Signal{syscall.SIGHUP, syscall.SIGINT, syscall.SIGQUIT, syscall.SIGKILL, syscall.SIGTERM}
 
-// terminalProcessEndPattern matches how os/exec renders a process's end -
-// `signal: <name>` for a signalled direct child, `exit status <code>` otherwise -
-// but only as the error's LAST segment, which is where every wrapper on the
-// delivery path appends it. A status merely mentioned earlier in the text, such
-// as runtime output quoted into the error, is not the process's own end.
-var terminalProcessEndPattern = regexp.MustCompile(`(?:^|: )(?:signal: ([a-z ]+)|exit status (\d+))\s*$`)
-
-// signalNamePattern lists the signal names classified from Go's own rendering
-// for a child killed by a signal.
-var signalNamePattern = regexp.MustCompile(`^(hangup|interrupt|killed|terminated|quit)$`)
+// terminalProcessEndPattern matches os/exec's rendering of a process's end -
+// `signal: <name>` (with Go's ` (core dumped)` suffix when the core bit is set)
+// or `exit status <code>` - only as the error's last segment.
+var terminalProcessEndPattern = regexp.MustCompile(`(?:^|: )(?:signal: ([a-z ]+?)(?: \(core dumped\))?|exit status (\d+))\s*$`)
 
 // DeliverySignalKill describes a signalled delivery death.
 type DeliverySignalKill struct {
@@ -78,7 +71,9 @@ type DeliverySignalKill struct {
 	Rendering string
 }
 
-// classifyDeliverySignalKill reports whether a delivery error is a signal death.
+// classifyDeliverySignalKill reports whether a delivery that failed with err,
+// whose runtime process ended as diag records (nil when unknown), was killed
+// by a signal.
 //
 // IT EXCLUDES THE JOB'S OWN DEADLINE, and that exclusion is the point rather
 // than a detail. A timeout also ends a delivery non-zero, and on this store 8 of
@@ -88,16 +83,23 @@ type DeliverySignalKill struct {
 // that in fact burned its full 45-minute wall - and would be the wrong input to
 // any later requeue policy, since re-running a timeout just times out again.
 //
-// Deadline and cancellation are therefore refused FIRST, before the process's
-// end is read, so the ordering cannot be reversed by a later edit without this
-// comment going with it. The process's own wait status is used when the error
-// carries one; only otherwise is the end read from the error's text.
-func classifyDeliverySignalKill(err error) (DeliverySignalKill, bool) {
+// Deadline and cancellation are therefore refused FIRST, before any evidence is
+// read, so the ordering cannot be reversed by a later edit without this comment
+// going with it.
+func classifyDeliverySignalKill(err error, diag *FailureDiagnostics) (DeliverySignalKill, bool) {
 	if err == nil {
 		return DeliverySignalKill{}, false
 	}
 	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 		return DeliverySignalKill{}, false
+	}
+	if diag != nil {
+		if name := strings.TrimSpace(diag.Signal); name != "" {
+			return classifySignalName(name)
+		}
+		if diag.ExitCode != nil {
+			return classifyExitCode(*diag.ExitCode)
+		}
 	}
 	var exitErr *exec.ExitError
 	if errors.As(err, &exitErr) {
@@ -120,19 +122,24 @@ func classifyDeliverySignalKill(err error) (DeliverySignalKill, bool) {
 	return classifyExitCode(code)
 }
 
+// classifySignalName classifies os/exec's name for a terminating signal.
 func classifySignalName(name string) (DeliverySignalKill, bool) {
-	if !signalNamePattern.MatchString(name) {
-		return DeliverySignalKill{}, false
+	for _, sig := range deliverySignals {
+		if sig.String() == name {
+			return DeliverySignalKill{Signal: name, Rendering: "signal_name"}, true
+		}
 	}
-	return DeliverySignalKill{Signal: name, Rendering: "signal_name"}, true
+	return DeliverySignalKill{}, false
 }
 
+// classifyExitCode classifies a 128+N exit code.
 func classifyExitCode(code int) (DeliverySignalKill, bool) {
-	name, ok := signalNames[code]
-	if !ok {
-		return DeliverySignalKill{}, false
+	for _, sig := range deliverySignals {
+		if code == 128+int(sig) {
+			return DeliverySignalKill{Signal: sig.String(), Rendering: "exit_status"}, true
+		}
 	}
-	return DeliverySignalKill{Signal: name, Rendering: "exit_status"}, true
+	return DeliverySignalKill{}, false
 }
 
 // recordDeliverySignalKill attaches the classification beside the terminal
@@ -148,8 +155,8 @@ func classifyExitCode(code int) (DeliverySignalKill, bool) {
 // operator restart. Two independent exclusions for one class, because a
 // misclassified timeout tells an operator a restart lost work that in fact
 // burned its whole wall.
-func (m Mailbox) recordDeliverySignalKill(ctx context.Context, jobID string, err error) {
-	kill, ok := classifyDeliverySignalKill(err)
+func (m Mailbox) recordDeliverySignalKill(ctx context.Context, jobID string, err error, diag *FailureDiagnostics) {
+	kill, ok := classifyDeliverySignalKill(err, diag)
 	if !ok || m.store == nil {
 		return
 	}
