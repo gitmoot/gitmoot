@@ -15,10 +15,18 @@ import (
 	"github.com/gitmoot/gitmoot/internal/db"
 )
 
-// worktreeReclaimLoopInterval is the pause between background reclaim passes.
-// Each pass is bounded by reclaimTickBudget per pass kind, so this only sets
-// how soon a finished job's worktree is looked at again.
+// worktreeReclaimLoopInterval is the pause after a background reclaim pass
+// that started work: a reclaim or trash disposal attempt. Each pass is bounded
+// by reclaimTickBudget per pass kind, so this only sets how soon a backlog is
+// worked on again.
 const worktreeReclaimLoopInterval = 5 * time.Second
+
+// worktreeReclaimLoopIdleInterval is the pause after a pass that started
+// nothing. An idle pass still lists every repo's candidates and the pending
+// trash records, which at the busy cadence was a steady share of the daemon's
+// idle CPU (#2913); a newly finished job's worktree now waits at most this
+// long before the next pass looks at it.
+const worktreeReclaimLoopIdleInterval = 30 * time.Second
 
 // startWorktreeReclaimLoop runs the skipped and aged delegation worktree
 // reclaim passes on their own goroutine (#2517 step 3). They used to run in the
@@ -49,11 +57,16 @@ func startWorktreeReclaimLoop(ctx context.Context, store *db.Store, worker jobWo
 		defer close(done)
 		var agedAt time.Time
 		for {
-			agedAt = runWorktreeReclaimLoopPass(loopCtx, store, worker, tracker, rootFilter, repos, stdout, time.Now().UTC(), agedAt)
+			var busy bool
+			agedAt, busy = runWorktreeReclaimLoopPass(loopCtx, store, worker, tracker, rootFilter, repos, stdout, time.Now().UTC(), agedAt)
+			pause := worktreeReclaimLoopIdleInterval
+			if busy {
+				pause = worktreeReclaimLoopInterval
+			}
 			select {
 			case <-loopCtx.Done():
 				return
-			case <-time.After(worktreeReclaimLoopInterval):
+			case <-time.After(pause):
 			}
 		}
 	}()
@@ -84,16 +97,18 @@ func fixedReclaimRepos(names ...string) reclaimLoopRepos {
 
 // runWorktreeReclaimLoopPass visits every repo once. agedAt is when the aged
 // pass last attempted anything; it runs again after worktreeReclaimInterval,
-// the cadence it had in the tick. The updated value is returned. A panic is
-// logged, never propagated: a reclaim fault must not take the daemon down.
-func runWorktreeReclaimLoopPass(ctx context.Context, store *db.Store, worker jobWorker, tracker *inflightJobTracker, rootFilter string, repos reclaimLoopRepos, stdout io.Writer, now time.Time, agedAt time.Time) (next time.Time) {
+// the cadence it had in the tick. The updated value is returned, with busy
+// set when the pass started a reclaim or a trash disposal, so the loop comes
+// back soon to a backlog. A panic is logged, never propagated: a reclaim
+// fault must not take the daemon down.
+func runWorktreeReclaimLoopPass(ctx context.Context, store *db.Store, worker jobWorker, tracker *inflightJobTracker, rootFilter string, repos reclaimLoopRepos, stdout io.Writer, now time.Time, agedAt time.Time) (next time.Time, busy bool) {
 	next = agedAt
 	defer func() {
 		if r := recover(); r != nil {
 			writeLine(stdout, "worktree reclaim loop pass panicked: %v\n%s", r, debug.Stack())
 		}
 	}()
-	sweepCleanupTrash(ctx, store, worker, tracker, stdout)
+	busy = sweepCleanupTrash(ctx, store, worker, tracker, stdout)
 	cand := newTickCandidates(store)
 	cand.reserve = tracker.tryReserveCheckouts
 	cand.reclaimBudget.resume = tracker.reclaimResumeState()
@@ -103,21 +118,24 @@ func runWorktreeReclaimLoopPass(ctx context.Context, store *db.Store, worker job
 		if cand.agedReclaim.attempted {
 			next = now
 		}
+		if len(cand.reclaimBudget.started) > 0 {
+			busy = true
+		}
 	}()
 	names, err := repos(ctx, store, cand, now)
 	if err != nil {
 		writeLine(stdout, "worktree reclaim loop: list repos: %v", err)
-		return next
+		return next, busy
 	}
 	for _, repo := range names {
 		if ctx.Err() != nil {
-			return next
+			return next, busy
 		}
 		if err := runDelegationReclaimPasses(ctx, store, worker, repo, rootFilter, tracker.checkoutHeld, cand, stdout, now); err != nil {
 			writeLine(stdout, "%s: worktree reclaim failed: %v", repo, err)
 		}
 	}
-	return next
+	return next, busy
 }
 
 // fleetReclaimRepos lists the enabled registered repos, the set the fleet
@@ -175,21 +193,23 @@ const (
 // deletion, or a failed deletion. The worktree's own reclaim already
 // completed; this only frees the space. Like an attempt, it reserves the
 // repo's registered checkout, whose worktree metadata the deletion rewrites.
-func sweepCleanupTrash(ctx context.Context, store *db.Store, worker jobWorker, tracker *inflightJobTracker, stdout io.Writer) {
+// It reports whether it reached the deletion step for any record.
+func sweepCleanupTrash(ctx context.Context, store *db.Store, worker jobWorker, tracker *inflightJobTracker, stdout io.Writer) (attempted bool) {
 	pending, err := store.PendingCleanupTrashes(ctx, cleanupTrashSweepWindow, time.Now().Add(-cleanupTrashRetryAfter))
 	if err != nil {
 		writeLine(stdout, "worktree reclaim loop: list cleanup trash: %v", err)
-		return
+		return false
 	}
 	attempts := 0
 	for _, item := range pending {
 		if ctx.Err() != nil || attempts >= cleanupTrashSweepLimit {
-			return
+			break
 		}
 		if disposeCleanupTrashOnce(ctx, store, worker, tracker, stdout, item) {
 			attempts++
 		}
 	}
+	return attempts > 0
 }
 
 // disposeCleanupTrashOnce makes one disposal attempt; it reports whether it
