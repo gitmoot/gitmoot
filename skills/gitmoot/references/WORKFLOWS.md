@@ -200,12 +200,14 @@ doctor` preflights a declared section, key file included.
    prove it; the API fallback never carries), no blocking findings-ledger
    obligation holds the new head (only a review there discharges one), and
    the pull request still targets the base the approval was reviewed
-   against. A review that succeeds at the pull request's current head on an
-   opted-in repository records that base as `review_base` on itself; an
-   approval without one (it settled before the opt-in, or after the head
-   moved) never carries, and retargeting the pull request after a carry
-   records `approval_carry_revoked` and voids that carry for good, even if
-   it is retargeted back. Any
+   against. On an opted-in repository a review records its pull request's
+   base as it starts running (`review_base_at_start`), and on succeeding at
+   the pull request's current head, still against that base, records it as
+   `review_base`; an approval without one (it started before the opt-in,
+   the pull request was retargeted while it ran, or the head moved) never
+   carries, and retargeting the pull request after a carry records
+   `approval_carry_revoked` on the next poll and voids that carry for good,
+   even if it is retargeted back. Any
    review at the new head, of any purpose or split-review part and in any
    state (queued, running or cancelled included), decides it instead, and a
    newer externally driven headless objection voids a recorded carry. The

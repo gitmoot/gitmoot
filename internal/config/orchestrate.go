@@ -276,11 +276,12 @@ func (c ReviewConfig) CarryApprovalAcrossBaseMerge(repo string) bool {
 }
 
 // malformedReviewHeader reports a section header that parseReviewSection did
-// not accept although one of its dotted segments is review, alone or closing
-// a header with trailing text: `[repos."o/r".review]]` and
-// `[repos."o/r".review] x` are skipped like unknown sections, so the keys
-// under them silently go nowhere. Quoted text is a name, not segments, so a
-// repository named `o/x.review.y` is no review header.
+// not accept although one of its dotted segments is the word review, followed
+// by anything that cannot continue a bare key: `[repos."o/r".review]]`,
+// `[repos."o/r".review] x` and `[repos."o/r".review ] x` are skipped like
+// unknown sections, so the keys under them silently go nowhere. A longer key
+// such as review_router is another section. Quoted text is a name, not
+// segments, so a repository named `o/x.review.y` is no review header.
 func malformedReviewHeader(header string) bool {
 	var unquoted strings.Builder
 	quoted := false
@@ -294,12 +295,17 @@ func malformedReviewHeader(header string) bool {
 		}
 	}
 	for _, segment := range strings.Split(unquoted.String(), ".") {
-		segment = strings.TrimLeft(strings.TrimSpace(segment), "[ ")
-		if strings.TrimRight(segment, "] ") == "review" || strings.HasPrefix(segment, "review]") {
+		rest, ok := strings.CutPrefix(strings.TrimLeft(segment, "[ \t"), "review")
+		if ok && (rest == "" || !isBareKeyByte(rest[0])) {
 			return true
 		}
 	}
 	return false
+}
+
+// isBareKeyByte reports whether c may continue a TOML bare key.
+func isBareKeyByte(c byte) bool {
+	return c == '_' || c == '-' || c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
 }
 
 type reviewConfigFieldError struct {

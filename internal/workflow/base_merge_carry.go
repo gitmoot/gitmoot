@@ -60,6 +60,13 @@ func carriedApprovalEventHead(message string) string {
 // it.
 const ReviewBaseEventKind = "review_base"
 
+// ReviewStartBaseEventKind records the base branch a review's pull request
+// targeted when the review started running, with a ReviewBaseEventMessage.
+// ReviewBaseEventKind is recorded at settlement only when the newest one
+// names the same branch, so a retarget while the review ran never reads as
+// the base it reviewed.
+const ReviewStartBaseEventKind = "review_base_at_start"
+
 // ApprovalCarryRevokedEventKind is recorded on the approving review when a
 // carry recorded for a head stops holding while that head stands, because the
 // pull request was retargeted. Its message starts "head=<sha> ", and the
@@ -74,9 +81,15 @@ func ReviewBaseEventMessage(base string) string {
 // reviewBaseOf is the branch the newest ReviewBaseEventKind event of events
 // names; "" when there is none.
 func reviewBaseOf(events []db.JobEvent) string {
+	return ReviewBaseOfKind(events, ReviewBaseEventKind)
+}
+
+// ReviewBaseOfKind is the branch the newest event of kind in events names; ""
+// when there is none.
+func ReviewBaseOfKind(events []db.JobEvent, kind string) string {
 	base := ""
 	for _, event := range events {
-		if event.Kind == ReviewBaseEventKind {
+		if event.Kind == kind {
 			base, _ = strings.CutPrefix(strings.TrimSpace(event.Message), "base=")
 		}
 	}

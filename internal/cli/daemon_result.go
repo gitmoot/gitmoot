@@ -506,7 +506,7 @@ func (w jobWorker) postJobResultComment(ctx context.Context, jobID string, agent
 	// settled against is recorded first, for the #2977 carry.
 	if payload.PullRequest > 0 {
 		if repo, err := github.ParseRepository(payload.Repo); err == nil {
-			w.recordReviewBase(ctx, job, payload, repo)
+			w.recordReviewBase(ctx, job, payload)
 			w.refreshReviewLevelStatus(ctx, job, payload, repo)
 		}
 	}

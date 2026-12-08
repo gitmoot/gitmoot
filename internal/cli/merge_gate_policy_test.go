@@ -166,6 +166,7 @@ func TestCarryApprovalAllowedOnlyOnAnExplicitRepoOptIn(t *testing.T) {
 		// A skipped malformed header would otherwise hide its false override.
 		"malformed false after a valid true":     {optIn + "\n[repos.\"jerryfane/efm\".review]]\ncarry_approval_across_base_merge = false\n", "jerryfane/efm"},
 		"trailing-text false after a valid true": {optIn + "\n[repos.\"jerryfane/efm\".review] x\ncarry_approval_across_base_merge = false\n", "jerryfane/efm"},
+		"spaced trailing-text false":             {optIn + "\n[repos.\"jerryfane/efm\".review ] x\ncarry_approval_across_base_merge = false\n", "jerryfane/efm"},
 		"false then true in one section":         {"\n[repos.\"jerryfane/efm\".review]\ncarry_approval_across_base_merge = false\ncarry_approval_across_base_merge = true\n", "jerryfane/efm"},
 		"conflicting capitalizations":            {optIn + "\n[repos.\"JerryFane/EFM\".review]\ncarry_approval_across_base_merge = false\n", "jerryfane/efm"},
 		// The opt-in is read from the section For reads, so the blocking
@@ -186,6 +187,10 @@ func TestCarryApprovalAllowedOnlyOnAnExplicitRepoOptIn(t *testing.T) {
 	// A dotted repository name is a quoted name, not a review header.
 	if !allowed(optIn+"\n[repos.\"jerryfane/notes.review.tools\"]\nmax_parallel = 1\n", "jerryfane/efm") {
 		t.Fatal("a repository named jerryfane/notes.review.tools refused the carry")
+	}
+	// review_router is another section, not a malformed review header.
+	if !allowed(optIn+"\n[review_router]\n", "jerryfane/efm") {
+		t.Fatal("a [review_router] section refused the carry")
 	}
 }
 
