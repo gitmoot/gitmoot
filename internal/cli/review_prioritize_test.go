@@ -6,6 +6,7 @@ import (
 	"io"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gitmoot/gitmoot/internal/config"
 	"github.com/gitmoot/gitmoot/internal/db"
@@ -97,13 +98,47 @@ func TestReviewPrioritizeMovesAReviewAheadWithinItsRepoOnly(t *testing.T) {
 		t.Fatalf("a3 has %d priority_bumped events, want 1", bumps)
 	}
 
-	if code, _, errOut := prioritize("ask1"); code == 0 || !strings.Contains(errOut, "review prioritize") {
-		t.Fatalf("prioritize of a non-review: code=%d stderr=%q, want a refusal", code, errOut)
+	if code, _, errOut := prioritize("ask1"); code == 0 || !strings.Contains(errOut, "only queued reviews can be prioritized") || strings.Contains(errOut, "gitmoot run") {
+		t.Fatalf("prioritize of a non-review: code=%d stderr=%q, want a refusal naming no run twin", code, errOut)
 	}
 	if err := store.UpdateJobState(ctx, "a1", string(workflow.JobRunning)); err != nil {
 		t.Fatalf("UpdateJobState: %v", err)
 	}
 	if code, _, errOut := prioritize("a1"); code == 0 || !strings.Contains(errOut, "not queued") {
 		t.Fatalf("prioritize of a running review: code=%d stderr=%q, want a refusal", code, errOut)
+	}
+
+	// A bump lasts one stay in the queue: a3 claimed and later requeued waits
+	// its normal turn again.
+	for _, state := range []workflow.JobState{workflow.JobRunning, workflow.JobQueued} {
+		if err := store.UpdateJobState(ctx, "a3", string(state)); err != nil {
+			t.Fatalf("UpdateJobState a3 %s: %v", state, err)
+		}
+	}
+	if got, want := order(), "b1,a2,b2,a3,ask1"; got != want {
+		t.Fatalf("queue order after a3 was requeued = %s, want %s", got, want)
+	}
+}
+
+// A moved job dispatches at the queue position of the slot it moved into, so
+// its repo meets other repos at host-slot arbitration at the same age as
+// without the bump.
+func TestBumpedJobTakesItsSlotsQueueOrder(t *testing.T) {
+	jobs := []db.Job{
+		{ID: "b1", Repo: "owner/b", CreatedAt: "2026-12-08 10:00:01", QueueSeq: 1},
+		{ID: "a2", Repo: "owner/a", CreatedAt: "2026-12-08 10:00:02", QueueSeq: 2},
+		{ID: "b3", Repo: "owner/b", CreatedAt: "2026-12-08 10:00:03", QueueSeq: 3},
+	}
+	out := orderBumpedFirstWithinRepo(jobs, map[string]time.Time{"b3": time.Unix(1, 0)})
+	if out[0].ID != "b3" || out[2].ID != "b1" {
+		t.Fatalf("order = %s,%s,%s, want b3 first and b1 last", out[0].ID, out[1].ID, out[2].ID)
+	}
+	for i := range jobs {
+		if jobQueueOrder(out[i]) != jobQueueOrder(jobs[i]) {
+			t.Fatalf("slot %d: %s dispatches at %+v, want the slot's %+v", i, out[i].ID, jobQueueOrder(out[i]), jobQueueOrder(jobs[i]))
+		}
+	}
+	if !jobQueueOrder(out[0]).before(jobQueueOrder(jobs[1])) {
+		t.Fatalf("bumped repo b lost its age against repo a's a2")
 	}
 }

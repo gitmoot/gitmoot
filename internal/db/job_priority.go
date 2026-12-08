@@ -70,7 +70,8 @@ ON CONFLICT(job_id) DO NOTHING`, jobID, by, now.UTC().Format(jobPriorityLayout))
 }
 
 // QueuedJobPriorityBumps returns the bump time of every bumped job that is
-// still queued, keyed by job id. Bumps of jobs that left the queue are ignored.
+// still queued, keyed by job id. The job_priority_bumps_clear trigger drops a
+// bump when its job leaves the queue; the join also skips bumps of deleted jobs.
 func (s *Store) QueuedJobPriorityBumps(ctx context.Context) (map[string]time.Time, error) {
 	rows, err := s.db.QueryContext(ctx, `
 SELECT b.job_id, b.bumped_at FROM job_priority_bumps b

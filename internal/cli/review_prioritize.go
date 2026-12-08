@@ -7,66 +7,14 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"log/slog"
-	"sort"
 	"strings"
 	"time"
 
 	"github.com/gitmoot/gitmoot/internal/db"
 )
 
-// orderBumpedQueuedJobs moves bumped jobs (#3012) ahead of the other queued
-// jobs of their own repo and changes nothing else: each repo keeps exactly the
-// positions it held in jobs, so the interleaving across repos, and with it
-// every repo's share of the queue, is the same as without bumps. Bumped jobs
-// run first-bumped first; the rest keep queue order. A failed read keeps queue
-// order, because a bump is a preference and never a reason to stop claiming.
-func orderBumpedQueuedJobs(ctx context.Context, store *db.Store, jobs []db.Job) []db.Job {
-	if len(jobs) < 2 {
-		return jobs
-	}
-	bumps, err := store.QueuedJobPriorityBumps(ctx)
-	if err != nil {
-		slog.Warn("queued job priority read failed; keeping queue order", "error", err)
-		return jobs
-	}
-	return orderBumpedFirstWithinRepo(jobs, bumps)
-}
-
-func orderBumpedFirstWithinRepo(jobs []db.Job, bumps map[string]time.Time) []db.Job {
-	if len(bumps) == 0 {
-		return jobs
-	}
-	positions := map[string][]int{}
-	repos := []string{}
-	for i, job := range jobs {
-		if _, seen := positions[job.Repo]; !seen {
-			repos = append(repos, job.Repo)
-		}
-		positions[job.Repo] = append(positions[job.Repo], i)
-	}
-	out := make([]db.Job, len(jobs))
-	for _, repo := range repos {
-		slots := positions[repo]
-		members := make([]db.Job, len(slots))
-		for k, i := range slots {
-			members[k] = jobs[i]
-		}
-		sort.SliceStable(members, func(a, b int) bool {
-			at, aBumped := bumps[members[a].ID]
-			bt, bBumped := bumps[members[b].ID]
-			if aBumped != bBumped {
-				return aBumped
-			}
-			return aBumped && at.Before(bt)
-		})
-		for k, i := range slots {
-			out[i] = members[k]
-		}
-	}
-	return out
-}
-
+// runReviewPrioritize records a priority bump (#3012) for one queued review;
+// orderBumpedQueuedJobs applies it at dispatch.
 func runReviewPrioritize(args []string, stdout, stderr io.Writer) int {
 	const command = "review prioritize"
 	fs := flag.NewFlagSet(command, flag.ContinueOnError)
@@ -110,8 +58,8 @@ func runReviewPrioritize(args []string, stdout, stderr io.Writer) int {
 		if err != nil {
 			return err
 		}
-		if err := checkRunType(job, reviewRunType, command); err != nil {
-			return err
+		if job.Type != reviewRunType {
+			return fmt.Errorf("%s is a %s run, not a review; only queued reviews can be prioritized", job.ID, job.Type)
 		}
 		bumped, err = store.BumpQueuedJobPriority(ctx, job.ID, *role, time.Now())
 		return err

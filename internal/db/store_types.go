@@ -185,6 +185,12 @@ type Job struct {
 	// second keep their insertion order (#2827). Populated by
 	// ListQueuedJobsInScope; other readers leave it zero.
 	QueueSeq int64
+	// QueueSlotCreatedAt and QueueSlotSeq are the queue position the scheduler
+	// dispatches the job at when a priority bump (#3012) moved it into an older
+	// slot of its repo: that slot's (created_at, rowid). QueueSlotSeq is zero
+	// when the job sits at its own position. Set only by the scheduler.
+	QueueSlotCreatedAt string
+	QueueSlotSeq       int64
 	// ResultHash is the SHA-256 hex of the compacted raw payload.result JSON.
 	// It is populated by ListJobsByRoot for store-integrity projection; general
 	// readers may leave it empty.

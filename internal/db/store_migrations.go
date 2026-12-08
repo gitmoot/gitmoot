@@ -3636,13 +3636,19 @@ CREATE TABLE review_model_cooldowns (
 	`,
 	// #3012: `gitmoot review prioritize` moves a queued job ahead of its repo's
 	// other queued jobs. One row per bumped job; bumped_at is a fixed-width UTC
-	// timestamp, so it compares as text.
+	// timestamp, so it compares as text. A bump lasts one stay in the queue: the
+	// trigger drops it when the job leaves queued, so a job that is requeued
+	// later (blocker retry, recovery) waits its normal turn.
 	`
 CREATE TABLE job_priority_bumps (
 	job_id TEXT PRIMARY KEY,
 	bumped_by TEXT NOT NULL DEFAULT '',
 	bumped_at TEXT NOT NULL
 );
+CREATE TRIGGER job_priority_bumps_clear AFTER UPDATE OF state ON jobs
+	WHEN OLD.state = 'queued' AND NEW.state <> 'queued' BEGIN
+	DELETE FROM job_priority_bumps WHERE job_id = NEW.id;
+END;
 	`,
 }
 
