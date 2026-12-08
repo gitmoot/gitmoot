@@ -880,8 +880,26 @@ func isPullRequestAlreadyExists(err error) bool {
 // ListIssueComments reads one issue or PR conversation whole, in comment order,
 // CommentPageSize per page: a thread shorter than that is one request, so no
 // concurrent edit can shift a comment between pages of the read (#2791).
+// When ETags are on, the first page is an ETag request, so an unchanged short
+// thread costs a 304, which GitHub does not count against the REST quota
+// (#3001). A thread once seen to fill a page is read batched, as before.
 func (c *GhClient) ListIssueComments(ctx context.Context, repo Repository, issueNumber int64) ([]IssueComment, error) {
-	comments, err := apiPaginatedJSON[IssueComment](ctx, c, endpoint(repo, "issues", issueNumber, "comments")+"?per_page="+strconv.Itoa(CommentPageSize))
+	path := endpoint(repo, "issues", issueNumber, "comments") + "?per_page=" + strconv.Itoa(CommentPageSize)
+	if conditionalEnabled() {
+		key := conditionalRequestKey(repo, []string{path})
+		if loadListPages(key) <= 1 {
+			first, _, err := conditionalPageJSON[IssueComment](ctx, c, repo, path)
+			if err != nil {
+				return nil, err
+			}
+			if len(first) < CommentPageSize {
+				return dedupeComments(first), nil
+			}
+			evictConditionalEntry(key)
+			storeListPages(key, 2)
+		}
+	}
+	comments, err := apiPaginatedJSON[IssueComment](ctx, c, path)
 	return dedupeComments(comments), err
 }
 
@@ -1443,7 +1461,7 @@ func (c *GhClient) RequiredStatusCheckContexts(ctx context.Context, repo Reposit
 // than a harmless no-op (#1714 round-8 review).
 func (c *GhClient) GetCombinedStatus(ctx context.Context, repo Repository, ref string) (CombinedStatus, error) {
 	var status CombinedStatus
-	err := c.apiJSON(ctx, false, &status, endpoint(repo, "commits", ref, "status")+"?per_page=100")
+	err := c.readJSON(ctx, repo, &status, endpoint(repo, "commits", ref, "status")+"?per_page=100")
 	return status, err
 }
 
@@ -1463,49 +1481,28 @@ func (c *GhClient) GetCombinedStatus(ctx context.Context, repo Repository, ref s
 // never hidden. A run with a missing started_at (a queued rerun) is always kept and can supersede
 // nothing. App-less runs (app id 0) are never deduplicated.
 func (c *GhClient) ListCheckRunsForRef(ctx context.Context, repo Repository, ref string) ([]PullRequestCheck, error) {
-	type checkRun struct {
-		AppID       int64  `json:"app_id"`
-		Name        string `json:"name"`
-		Status      string `json:"status"`
-		Conclusion  string `json:"conclusion"`
-		HTMLURL     string `json:"html_url"`
-		StartedAt   string `json:"started_at"`
-		CompletedAt string `json:"completed_at"`
-	}
-	result, err := c.run(ctx, false,
-		"api", "--paginate", "--jq",
-		".check_runs[] | {app_id: .app.id, name, status, conclusion, html_url, started_at, completed_at}",
-		endpoint(repo, "commits", ref, "check-runs")+"?per_page=100",
-	)
+	path := endpoint(repo, "commits", ref, "check-runs") + "?per_page=100"
+	runs, whole, err := c.conditionalCheckRuns(ctx, repo, path)
 	if err != nil {
 		return nil, err
 	}
-	var runs []checkRun
+	if !whole {
+		if runs, err = c.paginatedCheckRuns(ctx, path); err != nil {
+			return nil, err
+		}
+	}
 	type key struct {
 		app  int64
 		name string
 	}
 	latestStart := map[key]time.Time{}
-	scanner := bufio.NewScanner(strings.NewReader(result.Stdout))
-	for line := 1; scanner.Scan(); line++ {
-		raw := strings.TrimSpace(scanner.Text())
-		if raw == "" {
-			continue
-		}
-		var run checkRun
-		if err := json.Unmarshal([]byte(raw), &run); err != nil {
-			return nil, fmt.Errorf("decode gh check-run line %d: %w", line, err)
-		}
-		runs = append(runs, run)
+	for _, run := range runs {
 		if started, ok := parseCheckRunStart(run.StartedAt); ok && run.AppID != 0 {
 			k := key{app: run.AppID, name: run.Name}
 			if started.After(latestStart[k]) {
 				latestStart[k] = started
 			}
 		}
-	}
-	if err := scanner.Err(); err != nil {
-		return nil, fmt.Errorf("scan gh check-runs response: %w", err)
 	}
 	checks := make([]PullRequestCheck, 0, len(runs))
 	for _, run := range runs {
@@ -1528,6 +1525,99 @@ func (c *GhClient) ListCheckRunsForRef(ctx context.Context, repo Repository, ref
 func parseCheckRunStart(value string) (time.Time, bool) {
 	parsed, err := time.Parse(time.RFC3339, strings.TrimSpace(value))
 	return parsed, err == nil
+}
+
+// checkRun is the part of a check run ListCheckRunsForRef reads.
+type checkRun struct {
+	AppID       int64  `json:"app_id"`
+	Name        string `json:"name"`
+	Status      string `json:"status"`
+	Conclusion  string `json:"conclusion"`
+	HTMLURL     string `json:"html_url"`
+	StartedAt   string `json:"started_at"`
+	CompletedAt string `json:"completed_at"`
+}
+
+// conditionalCheckRuns reads the first page of a commit's check runs as an
+// ETag request, so an unchanged commit costs a 304, which GitHub does not count
+// against the REST quota (#3001). whole is false when the page is not the whole
+// list (more runs than one page, or ETags off); the caller then reads it
+// batched, as before. A commit once seen to need more than one page skips the
+// probe, so a long list costs no more than it did.
+func (c *GhClient) conditionalCheckRuns(ctx context.Context, repo Repository, path string) (runs []checkRun, whole bool, err error) {
+	if !conditionalEnabled() {
+		return nil, false, nil
+	}
+	key := conditionalRequestKey(repo, []string{path})
+	if loadListPages(key) > 1 {
+		return nil, false, nil
+	}
+	result, key, err := c.conditionalRun(ctx, repo, path)
+	if err != nil {
+		return nil, false, err
+	}
+	var page struct {
+		TotalCount int `json:"total_count"`
+		CheckRuns  []struct {
+			App *struct {
+				ID int64 `json:"id"`
+			} `json:"app"`
+			Name        string `json:"name"`
+			Status      string `json:"status"`
+			Conclusion  string `json:"conclusion"`
+			HTMLURL     string `json:"html_url"`
+			StartedAt   string `json:"started_at"`
+			CompletedAt string `json:"completed_at"`
+		} `json:"check_runs"`
+	}
+	if err := json.Unmarshal([]byte(result.Stdout), &page); err != nil {
+		evictConditionalEntry(key)
+		return nil, false, fmt.Errorf("decode gh check-runs response: %w", err)
+	}
+	if page.TotalCount > len(page.CheckRuns) {
+		evictConditionalEntry(key)
+		storeListPages(key, 2)
+		return nil, false, nil
+	}
+	runs = make([]checkRun, 0, len(page.CheckRuns))
+	for _, run := range page.CheckRuns {
+		record := checkRun{Name: run.Name, Status: run.Status, Conclusion: run.Conclusion, HTMLURL: run.HTMLURL, StartedAt: run.StartedAt, CompletedAt: run.CompletedAt}
+		if run.App != nil {
+			record.AppID = run.App.ID
+		}
+		runs = append(runs, record)
+	}
+	return runs, true, nil
+}
+
+// paginatedCheckRuns reads every page of a commit's check runs in one batched
+// call.
+func (c *GhClient) paginatedCheckRuns(ctx context.Context, path string) ([]checkRun, error) {
+	result, err := c.run(ctx, false,
+		"api", "--paginate", "--jq",
+		".check_runs[] | {app_id: .app.id, name, status, conclusion, html_url, started_at, completed_at}",
+		path,
+	)
+	if err != nil {
+		return nil, err
+	}
+	var runs []checkRun
+	scanner := bufio.NewScanner(strings.NewReader(result.Stdout))
+	for line := 1; scanner.Scan(); line++ {
+		raw := strings.TrimSpace(scanner.Text())
+		if raw == "" {
+			continue
+		}
+		var run checkRun
+		if err := json.Unmarshal([]byte(raw), &run); err != nil {
+			return nil, fmt.Errorf("decode gh check-run line %d: %w", line, err)
+		}
+		runs = append(runs, run)
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, fmt.Errorf("scan gh check-runs response: %w", err)
+	}
+	return runs, nil
 }
 
 // ActionsJobLog reads the plain-text log of one GitHub Actions job. It is a
@@ -1600,7 +1690,7 @@ const compareFilesCap = 300
 func (c *GhClient) CompareCommits(ctx context.Context, repo Repository, base string, head string) (CompareResult, error) {
 	var result CompareResult
 	path := endpoint(repo, "compare", url.PathEscape(base+"..."+head))
-	if err := c.apiJSON(ctx, false, &result, path); err != nil {
+	if err := c.readJSON(ctx, repo, &result, path); err != nil {
 		return CompareResult{}, err
 	}
 	result.Truncated = len(result.Files) >= compareFilesCap
@@ -1753,7 +1843,27 @@ func checkBucket(item statusCheckRollupItem) string {
 	return ""
 }
 
+// CreateCommitStatus posts a commit status. When ETags are on it first reads
+// the commit's combined status, an ETag request that costs a 304 when nothing
+// changed, and posts nothing when the context already carries exactly this
+// state, description and target URL (#3001): the daemon re-asserts the same
+// status on every poll, and each post spent the shared REST quota. The read is
+// of GitHub's current state, never a local memory, so a status another process
+// changed meanwhile is still corrected. A failed read posts as before.
 func (c *GhClient) CreateCommitStatus(ctx context.Context, input CommitStatusInput) (CommitStatus, error) {
+	if conditionalEnabled() {
+		if current, err := c.GetCombinedStatus(ctx, input.Repo, input.SHA); err == nil {
+			for _, existing := range current.Statuses {
+				if existing.Context != input.Context {
+					continue
+				}
+				if existing.State == input.State && existing.Description == input.Description && existing.TargetURL == input.TargetURL {
+					return existing, nil
+				}
+				break
+			}
+		}
+	}
 	var status CommitStatus
 	args := []string{
 		endpoint(input.Repo, "statuses", input.SHA),
@@ -1890,19 +2000,28 @@ func (c *GhClient) DeleteFile(ctx context.Context, input DeleteFileInput) (Repos
 // without spending the shared REST quota (#2920).
 func (c *GhClient) getPullRequest(ctx context.Context, repo Repository, number int64) (PullRequest, error) {
 	var pr PullRequest
-	if !conditionalEnabled() {
-		err := c.apiJSON(ctx, false, &pr, endpoint(repo, "pulls", number))
-		return pr, err
-	}
-	result, key, err := c.conditionalRun(ctx, repo, endpoint(repo, "pulls", number))
-	if err != nil {
+	if err := c.readJSON(ctx, repo, &pr, endpoint(repo, "pulls", number)); err != nil {
 		return PullRequest{}, err
 	}
-	if err := json.Unmarshal([]byte(result.Stdout), &pr); err != nil {
-		evictConditionalEntry(key)
-		return PullRequest{}, fmt.Errorf("decode gh api response: %w", err)
-	}
 	return pr, nil
+}
+
+// readJSON decodes one GET of path into output, as an ETag request when ETags
+// are on: a 304 replays the cached body without spending the shared REST
+// quota.
+func (c *GhClient) readJSON(ctx context.Context, repo Repository, output any, path string) error {
+	if !conditionalEnabled() {
+		return c.apiJSON(ctx, false, output, path)
+	}
+	result, key, err := c.conditionalRun(ctx, repo, path)
+	if err != nil {
+		return err
+	}
+	if err := json.Unmarshal([]byte(result.Stdout), output); err != nil {
+		evictConditionalEntry(key)
+		return fmt.Errorf("decode gh api response: %w", err)
+	}
+	return nil
 }
 
 func (c *GhClient) apiJSON(ctx context.Context, mutate bool, output any, args ...string) error {

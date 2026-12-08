@@ -10,6 +10,16 @@ import (
 
 const maxConditionalBodyBytes = 1 << 20
 
+// maxConditionalCacheBytes bounds the cached bodies of the whole process.
+// Commit-keyed reads (check runs, combined status, compare) add a key per
+// commit, so without a bound the cache grows for the daemon's lifetime
+// (#3001). Over the bound, arbitrary entries are dropped down to three
+// quarters of it; a dropped entry costs one full read the next time.
+const maxConditionalCacheBytes = 64 << 20
+
+// maxListPageEntries bounds listPages the same way; it is reset when full.
+const maxListPageEntries = 20000
+
 type conditionalCacheEntry struct {
 	etag string
 	body []byte
@@ -19,6 +29,8 @@ var conditionalRequests = struct {
 	sync.RWMutex
 	enabled bool
 	entries map[string]conditionalCacheEntry
+	// bytes is the total size of the cached bodies.
+	bytes int
 	// listPages remembers, per page-one key of a page-wise list read, how many
 	// pages the last complete read of that list took (#2952).
 	listPages map[string]int
@@ -43,6 +55,7 @@ func ConfigureConditional(enabled bool) {
 	conditionalRequests.enabled = enabled
 	if !enabled {
 		conditionalRequests.entries = map[string]conditionalCacheEntry{}
+		conditionalRequests.bytes = 0
 		conditionalRequests.listPages = map[string]int{}
 	}
 	conditionalRequests.Unlock()
@@ -64,6 +77,9 @@ func loadListPages(key string) int {
 
 func storeListPages(key string, pages int) {
 	conditionalRequests.Lock()
+	if _, known := conditionalRequests.listPages[key]; !known && len(conditionalRequests.listPages) >= maxListPageEntries {
+		conditionalRequests.listPages = map[string]int{}
+	}
 	conditionalRequests.listPages[key] = pages
 	conditionalRequests.Unlock()
 }
@@ -101,20 +117,39 @@ func loadConditionalEntry(key string) (conditionalCacheEntry, bool) {
 func storeConditionalEntry(key, etag string, body []byte) {
 	conditionalRequests.Lock()
 	defer conditionalRequests.Unlock()
+	dropConditionalEntryLocked(key)
 	if etag == "" || len(body) > maxConditionalBodyBytes {
-		delete(conditionalRequests.entries, key)
 		return
 	}
 	conditionalRequests.entries[key] = conditionalCacheEntry{
 		etag: etag,
 		body: append([]byte(nil), body...),
 	}
+	conditionalRequests.bytes += len(body)
+	if conditionalRequests.bytes <= maxConditionalCacheBytes {
+		return
+	}
+	for other := range conditionalRequests.entries {
+		if conditionalRequests.bytes <= maxConditionalCacheBytes/4*3 {
+			break
+		}
+		if other != key {
+			dropConditionalEntryLocked(other)
+		}
+	}
 }
 
 func evictConditionalEntry(key string) {
 	conditionalRequests.Lock()
-	delete(conditionalRequests.entries, key)
+	dropConditionalEntryLocked(key)
 	conditionalRequests.Unlock()
+}
+
+func dropConditionalEntryLocked(key string) {
+	if entry, ok := conditionalRequests.entries[key]; ok {
+		conditionalRequests.bytes -= len(entry.body)
+		delete(conditionalRequests.entries, key)
+	}
 }
 
 type conditionalResponse struct {

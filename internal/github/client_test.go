@@ -207,6 +207,7 @@ func TestDeleteRepository(t *testing.T) {
 }
 
 func TestListIssueCommentsDedupesByID(t *testing.T) {
+	conditionalOff(t)
 	runner := &fakeRunner{
 		results: []subprocess.Result{{
 			Stdout: `[
@@ -771,6 +772,7 @@ func TestGetUserPermissionMapsNotFoundToNone(t *testing.T) {
 }
 
 func TestCreateCommitStatusUsesStatusesEndpoint(t *testing.T) {
+	conditionalOff(t)
 	runner := &fakeRunner{
 		results: []subprocess.Result{{
 			Stdout: `{"id": 31, "state": "success", "context": "gitmoot/task", "description": "ok", "target_url": "https://example.com"}`,
@@ -861,6 +863,7 @@ func TestGetPullRequestDecodesMergeCommitAndBaseDefaultBranch(t *testing.T) {
 // A renamed file in a compare names its old path: the design-notes sweep
 // (#2566) treats a finding citing that path as removed since the merge.
 func TestCompareCommitsDecodesRenamedFilesPreviousPath(t *testing.T) {
+	conditionalOff(t)
 	runner := &fakeRunner{
 		results: []subprocess.Result{{
 			Stdout: `{"status":"ahead","ahead_by":1,"files":[{"filename":"b.go","status":"renamed","previous_filename":"a.go","patch":"@@ -1 +1 @@"}]}`,
@@ -965,6 +968,7 @@ func TestListRecentClosedPullRequestsDecodesMergedAt(t *testing.T) {
 }
 
 func TestCompareCommitsUsesEscapedCompareEndpoint(t *testing.T) {
+	conditionalOff(t)
 	runner := &fakeRunner{
 		results: []subprocess.Result{{
 			Stdout: `{"status": "ahead", "ahead_by": 3, "behind_by": 0, "files": [{"filename": "internal/review.go", "status": "modified"}]}`,
@@ -1077,6 +1081,7 @@ func TestListPullRequestChecksUsesGhChecksOutput(t *testing.T) {
 }
 
 func TestListCheckRunsForRefUsesExactCommitSHAAndPaginates(t *testing.T) {
+	conditionalOff(t)
 	runner := &fakeRunner{results: []subprocess.Result{{Stdout: `
 {"name":"page-1-build","status":"completed","conclusion":"success","html_url":"https://example.test/build","completed_at":"2026-07-23T10:00:00Z"}
 
@@ -1109,6 +1114,7 @@ func TestListCheckRunsForRefUsesExactCommitSHAAndPaginates(t *testing.T) {
 // local-review-review-router-18e2806d13ce54a5-1): failures are always kept, a queued rerun
 // (started_at null) is always kept and supersedes nothing, and app-less runs are never merged.
 func TestListCheckRunsForRefDropsOnlySupersededCancelledRuns(t *testing.T) {
+	conditionalOff(t)
 	runner := &fakeRunner{results: []subprocess.Result{{Stdout: `
 {"app_id":15368,"name":"test (linux)","status":"completed","conclusion":"cancelled","html_url":"u/dup-cancelled","started_at":"2026-10-27T19:00:00Z"}
 {"app_id":15368,"name":"test (linux)","status":"completed","conclusion":"success","html_url":"u/dup-success","started_at":"2026-10-27T19:00:10Z"}
@@ -1162,6 +1168,7 @@ func TestListCheckRunsForRefDropsOnlySupersededCancelledRuns(t *testing.T) {
 }
 
 func TestListCheckRunsForRefRejectsMalformedNDJSON(t *testing.T) {
+	conditionalOff(t)
 	runner := &fakeRunner{results: []subprocess.Result{{Stdout: `
 {"name":"build","status":"completed","conclusion":"success"}
 not-json
@@ -1354,6 +1361,7 @@ func TestMergePullRequestReportsQueuedMergeAsPending(t *testing.T) {
 }
 
 func TestRateLimitBackoffRetries(t *testing.T) {
+	conditionalOff(t)
 	runner := &fakeRunner{
 		results: []subprocess.Result{
 			{Stderr: "HTTP 429: secondary rate limit"},
@@ -1621,6 +1629,15 @@ func TestWorkflowsExistAtRef(t *testing.T) {
 			t.Fatal("WorkflowsExistAtRef swallowed a non-404 error; caller must be able to fail safe")
 		}
 	})
+}
+
+// conditionalOff runs the test with ETag reads off, for tests of the batched
+// and unconditional wire formats.
+func conditionalOff(t *testing.T) {
+	t.Helper()
+	previous := conditionalEnabled()
+	ConfigureConditional(false)
+	t.Cleanup(func() { ConfigureConditional(previous) })
 }
 
 type fakeRunner struct {
