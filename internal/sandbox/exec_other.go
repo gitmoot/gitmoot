@@ -35,3 +35,11 @@ func SuperviseNoExecution(_ string, _ []string) (int, error) {
 func ExecNoNetwork(_ []string) error {
 	return errors.New("no-network sandbox is supported only on linux/amd64")
 }
+
+func RunInPIDNamespace(_ string, _ []string) (int, error) {
+	return 1, errors.New("PID namespace isolation is supported only on Linux")
+}
+
+func PIDNamespaceInit(_ string, _ []string) (int, error) {
+	return 1, errors.New("PID namespace isolation is supported only on Linux")
+}

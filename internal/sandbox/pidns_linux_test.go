@@ -1,0 +1,82 @@
+//go:build linux
+
+package sandbox
+
+import (
+	"os/exec"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+)
+
+// A sandboxed runtime must not be able to signal any process outside its seat
+// (2026-12-08: a review seat's `kill -s TERM -- -1` stopped every process on
+// the host). The probe targets one host process by pid instead of -1, so a
+// regression fails this test rather than taking down the machine running it.
+func TestSandboxExecRuntimeCannotSignalHostProcessesE2E(t *testing.T) {
+	requireLandlockABI(t)
+	gitmoot := buildGitmootBinary(t)
+
+	victim := exec.Command("sleep", "300")
+	if err := victim.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = victim.Process.Kill(); _ = victim.Wait() })
+	pid := strconv.Itoa(victim.Process.Pid)
+
+	// Inside the seat: its own pid is small (a fresh namespace), signalling
+	// the host victim's pid fails, and the command still runs and exits 0.
+	probe := exec.Command(gitmoot, "sandbox-exec", "--write", t.TempDir(), "--", "/bin/sh", "-c",
+		`echo "self=$$"; if kill -TERM "$0" 2>/dev/null; then echo signalled; else echo refused; fi`, pid)
+	probe.Dir = t.TempDir()
+	output, err := probe.CombinedOutput()
+	if err != nil {
+		t.Fatalf("sandbox-exec probe failed: %v\n%s", err, output)
+	}
+	text := string(output)
+	if !strings.Contains(text, "refused") || strings.Contains(text, "signalled") {
+		t.Fatalf("seat could signal host pid %s:\n%s", pid, text)
+	}
+	if self := strings.TrimPrefix(strings.Fields(text)[0], "self="); self == pid || len(self) > 2 {
+		t.Fatalf("seat pid %q is not namespace-local:\n%s", self, text)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if err := victim.Process.Signal(syscall.Signal(0)); err != nil {
+		t.Fatalf("host victim %s died: %v", pid, err)
+	}
+}
+
+// The worker cancels a seat by signalling the sandbox-exec it started; the
+// signal must still reach the runtime through the namespace init, and the
+// seat's exit status must report it.
+func TestSandboxExecRelaysTerminationIntoThePIDNamespaceE2E(t *testing.T) {
+	requireLandlockABI(t)
+	gitmoot := buildGitmootBinary(t)
+	seat := exec.Command(gitmoot, "sandbox-exec", "--write", t.TempDir(), "--", "/bin/sh", "-c",
+		`trap 'echo got-term; exit 7' TERM; echo ready; sleep 30 & wait`)
+	seat.Dir = t.TempDir()
+	out, err := seat.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := seat.Start(); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 64)
+	n, _ := out.Read(buf)
+	if !strings.Contains(string(buf[:n]), "ready") {
+		_ = seat.Process.Kill()
+		t.Fatalf("seat did not start: %q", buf[:n])
+	}
+	if err := seat.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	rest := make([]byte, 64)
+	m, _ := out.Read(rest)
+	err = seat.Wait()
+	if !strings.Contains(string(rest[:m]), "got-term") || seat.ProcessState.ExitCode() != 7 {
+		t.Fatalf("SIGTERM not relayed: output %q, exit %d, err %v", rest[:m], seat.ProcessState.ExitCode(), err)
+	}
+}

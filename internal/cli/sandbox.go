@@ -79,6 +79,8 @@ func runSandboxExec(args []string, _ io.Writer, stderr io.Writer) int {
 	readOnlyWorkdir := fs.Bool("read-only-workdir", false, "deny writes to the sandbox working directory")
 	noExecution := fs.Bool("no-execution", false, "allow starting only the target runtime; refuse every later exec (implies --read-only-workdir)")
 	noExecutionChild := fs.Bool("no-execution-child", false, "internal: confined child of --no-execution")
+	pidNSInit := fs.Bool("pid-ns-init", false, "internal: pid 1 of the sandbox's PID namespace; runs the command after --")
+	inPIDNS := fs.Bool("in-pid-ns", false, "internal: already inside the sandbox's PID namespace")
 	fs.Var(&reads, "read", "absolute directory readable by the sandbox (repeatable)")
 	fs.Var(&readFiles, "read-file", "absolute file readable by the sandbox (repeatable)")
 	fs.Var(&writes, "write", "absolute directory writable by the sandbox (repeatable)")
@@ -92,6 +94,26 @@ func runSandboxExec(args []string, _ io.Writer, stderr io.Writer) int {
 	if len(argv) == 0 {
 		fmt.Fprintln(stderr, "sandbox-exec requires -- <command> [args...]")
 		return 2
+	}
+	if *pidNSInit || (!*inPIDNS && !*noExecutionChild) {
+		self, selfErr := os.Executable()
+		if selfErr != nil {
+			fmt.Fprintf(stderr, "sandbox-exec: resolve self: %v\n", selfErr)
+			return 1
+		}
+		var code int
+		var err error
+		if *pidNSInit {
+			code, err = sandbox.PIDNamespaceInit(self, argv)
+		} else {
+			// The runtime gets its own PID namespace before any other step, so
+			// it can signal nothing outside the seat (see sandbox.RunInPIDNamespace).
+			code, err = sandbox.RunInPIDNamespace(self, append([]string{"sandbox-exec", "--pid-ns-init", "--", "sandbox-exec", "--in-pid-ns"}, args...))
+		}
+		if err != nil {
+			fmt.Fprintf(stderr, "sandbox-exec: %v\n", err)
+		}
+		return code
 	}
 	if *noExecution && !*noExecutionChild {
 		// Supervisor: re-run this command as the confined child and stay as its
