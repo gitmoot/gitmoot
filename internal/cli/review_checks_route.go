@@ -65,7 +65,11 @@ func (r reviewChecksRoute) reason() string {
 	if template == "" {
 		template = "provider default"
 	}
-	return fmt.Sprintf("backend=remote source=repo_checks reason=%s provider=%s template=%s", r.setting(), r.Provider, template)
+	reason := fmt.Sprintf("backend=remote source=repo_checks reason=%s provider=%s template=%s", r.setting(), r.Provider, template)
+	if r.RouterPrefer != "" {
+		reason += " router_prefer=" + r.RouterPrefer
+	}
+	return reason
 }
 
 // selectionError refuses a review whose own backend or provider selection
@@ -113,12 +117,13 @@ func (r reviewChecksRoute) runtimeError(paths config.Paths, agentName, runtimeNa
 }
 
 // routed reports whether payload already carries exactly this route,
-// including its whole upload policy and, for a merged-tree upload, the
-// workspace notice.
+// including its router preference, its whole upload policy and, for a
+// merged-tree upload, the workspace notice.
 func (r reviewChecksRoute) routed(payload workflow.JobPayload) bool {
 	backend, set := payload.ExecBackendOverride()
 	return set && strings.TrimSpace(backend) == string(execbackend.Remote) && payload.ReviewChecksRouted &&
 		strings.TrimSpace(payload.ExecProvider) == r.provider && strings.TrimSpace(payload.ExecTemplate) == r.Template &&
+		payload.ExecRouterPrefer == r.RouterPrefer &&
 		uploadPolicyMatches(payload, r.ReviewChecksRoute) &&
 		(r.Upload != config.ReviewChecksUploadMergedTree || strings.Contains(payload.Instructions, mergedTreeReviewNotice))
 }
@@ -204,6 +209,7 @@ func (w jobWorker) routeReviewChecks(ctx context.Context, job db.Job, payload wo
 	payload.ExecBackend = string(execbackend.Remote)
 	payload.ExecProvider = route.provider
 	payload.ExecTemplate = route.Template
+	payload.ExecRouterPrefer = route.RouterPrefer
 	payload.ReviewChecksRouted = true
 	// The route is capability, not spend: neither the policy CI gate nor the
 	// disk guard's undo-to-local applies to it.

@@ -85,6 +85,9 @@ type Options struct {
 	// WorkspaceGuestHome is the guest home remote workspaces live under. Empty
 	// is DefaultWorkspaceGuestHome; an offline fake provider sets its own.
 	WorkspaceGuestHome string
+	// RouterPrefer is sent on each job sandbox's create request (#3033); see
+	// e2b.CreateOptions.RouterPrefer. Empty sends nothing.
+	RouterPrefer string
 }
 
 // Backend owns E2B sandboxes for one daemon process.
@@ -101,6 +104,7 @@ type Backend struct {
 
 	shouldRenewTTL func(jobID string) bool
 	guestHome      string
+	routerPrefer   string
 
 	mu        sync.Mutex
 	sandboxes map[string]*sandboxState
@@ -143,6 +147,7 @@ func NewBackend(client *e2b.Client, options Options) (*Backend, error) {
 		envd:           options.Envd,
 		shouldRenewTTL: options.ShouldRenewTTL,
 		guestHome:      strings.TrimSpace(options.WorkspaceGuestHome),
+		routerPrefer:   options.RouterPrefer,
 		bootID:         hostBootID(),
 		pidNamespace:   processPIDNamespace(),
 		ownerPID:       pid,
@@ -217,7 +222,7 @@ func (b *Backend) Provision(ctx context.Context, scope execbackend.JobScope) (*e
 		createTTL = ProviderMaxTTL
 		needsRefresh = true
 	}
-	sandbox, credential, err := b.client.Create(ctx, b.templateID, createTTL, e2b.CreateOptions{Metadata: metadata})
+	sandbox, credential, err := b.client.Create(ctx, b.templateID, createTTL, e2b.CreateOptions{Metadata: metadata, RouterPrefer: b.routerPrefer})
 	if err != nil {
 		return nil, fmt.Errorf("provision remote execution sandbox: %w", err)
 	}

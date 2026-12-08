@@ -154,7 +154,15 @@ func (c *Client) responseDomain(raw *string) string {
 type CreateOptions struct {
 	Metadata map[string]string
 	Env      map[string]string
+	// RouterPrefer, when set, is sent as RouterPreferHeader on the create
+	// request only: AnySandbox's ordered backend preference (#3033), which it
+	// falls back from on its own. Cloud E2B never receives it; config refuses
+	// it for any provider but anysandbox.
+	RouterPrefer string
 }
+
+// RouterPreferHeader is AnySandbox's backend preference header (#3033).
+const RouterPreferHeader = "X-Router-Prefer"
 
 // Sandbox contains the control-plane fields needed to identify and track a
 // sandbox. Envd access credentials are intentionally not represented here.
@@ -373,8 +381,12 @@ func (c *Client) Create(ctx context.Context, templateID string, ttl time.Duratio
 	if err != nil {
 		return Sandbox{}, EnvdCredential{}, fmt.Errorf("E2B create TTL: %w", err)
 	}
+	var header http.Header
+	if options.RouterPrefer != "" {
+		header = http.Header{RouterPreferHeader: []string{options.RouterPrefer}}
+	}
 	var response createResponse
-	_, err = c.doJSON(ctx, http.MethodPost, "/sandboxes", createPayload{
+	state, _, err := c.doJSONStateWith(ctx, header, http.MethodPost, "/sandboxes", createPayload{
 		TemplateID: templateID,
 		Timeout:    ttlSeconds,
 		AutoPause:  false,
@@ -384,6 +396,9 @@ func (c *Client) Create(ctx context.Context, templateID string, ttl time.Duratio
 	}, http.StatusCreated, &response)
 	if err != nil {
 		return Sandbox{}, EnvdCredential{}, err
+	}
+	if state != Present {
+		return Sandbox{}, EnvdCredential{}, c.errorf(nil, "%s %s: E2B endpoint was not found", http.MethodPost, "/sandboxes")
 	}
 	if strings.TrimSpace(response.ID) == "" {
 		return Sandbox{}, EnvdCredential{}, c.errorf(nil, "create sandbox: malformed response: missing sandboxID")
@@ -533,6 +548,12 @@ func (c *Client) doJSON(ctx context.Context, method, path string, input any, exp
 }
 
 func (c *Client) doJSONState(ctx context.Context, method, path string, input any, expectedStatus int, output any) (State, http.Header, error) {
+	return c.doJSONStateWith(ctx, nil, method, path, input, expectedStatus, output)
+}
+
+// doJSONStateWith is doJSONState with extra request headers. They are set
+// before the client's own, so none can replace X-API-Key or the media types.
+func (c *Client) doJSONStateWith(ctx context.Context, header http.Header, method, path string, input any, expectedStatus int, output any) (State, http.Header, error) {
 	var body io.Reader
 	if input != nil {
 		encoded, err := json.Marshal(input)
@@ -548,6 +569,11 @@ func (c *Client) doJSONState(ctx context.Context, method, path string, input any
 	req, err := http.NewRequestWithContext(requestCtx, method, endpoint, body)
 	if err != nil {
 		return Unknown, nil, c.errorf(err, "%s %s: build request", method, path)
+	}
+	for name, values := range header {
+		for _, value := range values {
+			req.Header.Add(name, value)
+		}
 	}
 	req.Header.Set("X-API-Key", c.apiKey)
 	req.Header.Set("Accept", "application/json")

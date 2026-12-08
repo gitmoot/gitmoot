@@ -51,6 +51,10 @@ type RemoteExecConfig struct {
 	// itself always describes cloud E2B; ForProvider returns the view of an
 	// opted-in job, whose provider is chosen per job, never home-wide.
 	Provider string
+	// RouterPrefer is job-scoped like Provider and never read from
+	// [remote_exec]: a repository's checks_router_prefer (#3033), carried on
+	// the job payload, sent as AnySandbox's X-Router-Prefer on sandbox create.
+	RouterPrefer string
 	// OMPLinuxFile and OMPGuestArch are set only in a sandboxd view: the
 	// host-side Linux OMP executable uploaded into that provider's guests and
 	// the guest architecture its key declares (omp_linux_arm64_file or

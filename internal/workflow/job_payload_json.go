@@ -36,11 +36,13 @@ func (p JobPayload) ExecBackendOverride() (string, bool) {
 }
 
 // ClearExecBackendOverride removes the job-scoped selector and its remote
-// provider and template, so the job falls back to the default (local) backend.
+// provider, template and router preference, so the job falls back to the
+// default (local) backend.
 func (p *JobPayload) ClearExecBackendOverride() {
 	p.ExecBackend = ""
 	p.ExecProvider = ""
 	p.ExecTemplate = ""
+	p.ExecRouterPrefer = ""
 	p.execBackendPresent = false
 }
 
