@@ -780,6 +780,11 @@ func ompPromptDeliveryForRunner(ctx context.Context, runner subprocess.Runner, p
 		return ompPromptDelivery(prompt)
 	}
 	staged, cleanup, err := stager.StageAttachment(ctx, "prompt.md", []byte(prompt))
+	if errors.Is(err, subprocess.ErrAttachmentStagingUnsupported) {
+		// A wrapper (credential env, live tee) around a local runner: the
+		// command runs on this host, so local staging is the right channel.
+		return ompPromptDelivery(prompt)
+	}
 	if err != nil {
 		return "", nil, func() {}, fmt.Errorf("stage oversize omp prompt in execution backend: %w", err)
 	}

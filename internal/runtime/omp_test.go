@@ -3519,6 +3519,47 @@ func TestOmpOversizePromptUsesExecutionBackendAttachment(t *testing.T) {
 	}
 }
 
+// TestOmpOversizePromptBehindWrapperOfLocalRunner (#3004): credential-env and
+// tee wrappers implement AttachmentStager only to forward to a remote inner
+// runner. Around a local runner they must fall back to local staging instead of
+// failing the job, and around a remote runner they must still forward.
+func TestOmpOversizePromptBehindWrapperOfLocalRunner(t *testing.T) {
+	prompt := strings.Repeat("wrapped prompt\n", ompMaxArgvPromptBytes/8)
+	for name, runner := range map[string]subprocess.Runner{
+		"env-injecting": subprocess.EnvInjectingRunner{Inner: subprocess.GroupRunner{}, Env: []string{"K=V"}},
+		"tee":           subprocess.TeeRunner{Inner: subprocess.GroupRunner{}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			promptArg, attachArgs, cleanup, err := ompPromptDeliveryForRunner(context.Background(), runner, prompt)
+			if err != nil {
+				t.Fatalf("oversize prompt behind a wrapped local runner failed: %v", err)
+			}
+			defer cleanup()
+			if promptArg != ompAttachedPromptPointer() || len(attachArgs) != 1 || !strings.HasPrefix(attachArgs[0], "@") {
+				t.Fatalf("prompt delivery arg=%q attachments=%v", promptArg, attachArgs)
+			}
+			content, err := os.ReadFile(strings.TrimPrefix(attachArgs[0], "@"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(content) != prompt {
+				t.Fatalf("staged prompt bytes=%d, want %d", len(content), len(prompt))
+			}
+		})
+	}
+	t.Run("env-injecting around a remote runner still forwards", func(t *testing.T) {
+		remote := &remoteOmpAttachmentRunner{}
+		_, attachArgs, cleanup, err := ompPromptDeliveryForRunner(context.Background(), subprocess.EnvInjectingRunner{Inner: remote}, prompt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cleanup()
+		if !reflect.DeepEqual(attachArgs, []string{"@/home/user/.gitmoot/runtime/attachments/hash/prompt.md"}) || string(remote.content) != prompt {
+			t.Fatalf("attachment args = %v, remote staged %d bytes", attachArgs, len(remote.content))
+		}
+	})
+}
+
 // TestOmpDeliverMaxTimeFromDeadline: omp's own deadline flushes a complete NDJSON
 // envelope, while gitmoot's context deadline SIGKILLs the process group and loses
 // every byte. Kills: never emitting --max-time.
