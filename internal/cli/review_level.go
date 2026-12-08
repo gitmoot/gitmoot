@@ -165,7 +165,8 @@ func decideAndPostReviewLevel(ctx context.Context, home string, repo github.Repo
 		fmt.Fprintf(warn, "warning: the decision was not saved to %s: %s\n", reviewLevelLogName, decision.Reason)
 	}
 	if !publish {
-		return decision, true, nil
+		// Unpublished on a lock or write failure is retryable, not posted.
+		return decision, err == nil, nil
 	}
 	// The head shows the strictest open pull request's decision there, judged
 	// for that pull request (#2908); an unreadable sibling leaves it as it is.
@@ -276,6 +277,31 @@ func (w jobWorker) refreshReviewLevelStatus(ctx context.Context, job db.Job, pay
 		return
 	}
 	w.refreshReviewLevelStatusAt(ctx, job.ID, repo, payload.PullRequest, payload.HeadSHA)
+}
+
+// recordReviewBase records, on a review that succeeded at its pull request's
+// current head, the base branch the pull request targets now (#2977, #2979).
+// A carry from that review needs the base to be the same branch when the
+// daemon sees the base merge, so an approval reviewed against one branch never
+// carries onto a pull request retargeted to another. Only repositories that
+// opt into the carry pay the lookup; a review that settled before the opt-in,
+// or whose head moved before it settled, records nothing and never carries.
+func (w jobWorker) recordReviewBase(ctx context.Context, job db.Job, payload workflow.JobPayload, repo github.Repository) {
+	head := strings.TrimSpace(payload.HeadSHA)
+	if job.Type != "review" || workflow.JobState(job.State) != workflow.JobSucceeded || head == "" ||
+		!loadReviewConfigFile(storeConfigFile(w.ConfigHome)).CarryApprovalAcrossBaseMerge(repo.FullName()) {
+		return
+	}
+	pull, err := newReviewLevelGitHubClient().GetPullRequest(ctx, repo, int64(payload.PullRequest))
+	if err != nil {
+		_ = w.Store.AddJobEvent(ctx, db.JobEvent{JobID: job.ID, Kind: "review_base_failed", Message: err.Error()})
+		return
+	}
+	base := strings.TrimSpace(pull.BaseRef)
+	if base == "" || !strings.EqualFold(strings.TrimSpace(pull.HeadSHA), head) {
+		return
+	}
+	_ = w.Store.AddJobEventIfAbsent(ctx, db.JobEvent{JobID: job.ID, Kind: workflow.ReviewBaseEventKind, Message: workflow.ReviewBaseEventMessage(base)})
 }
 
 // refreshReviewLevelStatusAt is refreshReviewLevelStatus for head of

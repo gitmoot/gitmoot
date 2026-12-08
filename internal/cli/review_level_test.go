@@ -29,6 +29,8 @@ type reviewLevelFakeGitHub struct {
 	closed map[int64]bool
 	// heads overrides a pull request's head; the default is lowRiskCLIHead.
 	heads map[int64]string
+	// base is every pull request's base branch.
+	base string
 	// failPulls lists pull requests whose lookup fails.
 	failPulls map[int64]bool
 }
@@ -65,7 +67,7 @@ func (f *reviewLevelFakeGitHub) GetPullRequest(_ context.Context, _ github.Repos
 	if f.heads[number] != "" {
 		head = f.heads[number]
 	}
-	return github.PullRequest{Title: "Change", State: state, HeadSHA: head}, nil
+	return github.PullRequest{Title: "Change", State: state, HeadSHA: head, BaseRef: f.base}, nil
 }
 
 func (f *reviewLevelFakeGitHub) ListPullRequestFiles(context.Context, github.Repository, int64) ([]github.PullRequestFile, error) {

@@ -12,15 +12,21 @@ import (
 // #2977 / #2982: the approval carry runs where a base merge is actually seen,
 // the PR watcher observing a new head. A poll that sees PR #7 move from an
 // approved head-one to head-two, which only merged the base branch in, records
-// the carry on an opted-in repository and nothing on any other.
+// the carry on an opted-in repository and nothing on any other. The approval
+// carries only when it settled against the pull request's current base: one
+// reviewed while it targeted another branch, or with no base recorded, needs
+// its own review (#2979).
 func TestPollOnceCarriesApprovalOnAnObservedBaseMergeHead(t *testing.T) {
 	for _, tc := range []struct {
-		name     string
-		optedIn  bool
-		wantHead []string
+		name         string
+		optedIn      bool
+		reviewedBase string
+		wantHead     []string
 	}{
-		{name: "opted in", optedIn: true, wantHead: []string{"head-two"}},
-		{name: "not opted in", optedIn: false},
+		{name: "opted in", optedIn: true, reviewedBase: "main", wantHead: []string{"head-two"}},
+		{name: "not opted in", optedIn: false, reviewedBase: "main"},
+		{name: "reviewed against another base", optedIn: true, reviewedBase: "release"},
+		{name: "no base recorded", optedIn: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -29,6 +35,12 @@ func TestPollOnceCarriesApprovalOnAnObservedBaseMergeHead(t *testing.T) {
 			seedReviewJob(t, store, repo.FullName(), "prior-review", "head-one", workflow.JobSucceeded, &workflow.AgentResult{
 				Decision: "approved", Summary: "looks right", Evidence: workflow.EvidenceExecuted, TestsRun: []string{"go test ./..."},
 			})
+			if tc.reviewedBase != "" {
+				if err := store.AddJobEvent(ctx, db.JobEvent{JobID: "prior-review", Kind: workflow.ReviewBaseEventKind,
+					Message: workflow.ReviewBaseEventMessage(tc.reviewedBase)}); err != nil {
+					t.Fatal(err)
+				}
+			}
 			if err := store.UpsertPullRequest(ctx, db.PullRequest{RepoFullName: repo.FullName(), Number: 7,
 				HeadBranch: "task-7", BaseBranch: "main", HeadSHA: "head-one", State: "open"}); err != nil {
 				t.Fatal(err)

@@ -406,11 +406,11 @@ func (d Daemon) PollOnce(ctx context.Context) error {
 			}
 			// The #2977 carried review-level status is reconciled on every poll,
 			// not only when the head changes: an exact-head review request, a
-			// later headless objection or the repository opting out can each
-			// void a published carry while the head stands still. It posts only
-			// when the carry's validity changes.
+			// later headless objection, a retarget or the repository opting out
+			// can each void a published carry while the head stands still. It
+			// posts only when the carry's validity changes.
 			if d.Workflow != nil {
-				if err := d.Workflow.ReconcileCarriedApprovalStatus(ctx, d.Repo.FullName(), int(pull.Number), pull.HeadSHA); err != nil && firstErr == nil {
+				if err := d.Workflow.ReconcileCarriedApprovalStatus(ctx, d.Repo.FullName(), int(pull.Number), pull.BaseRef, pull.HeadSHA); err != nil && firstErr == nil {
 					firstErr = err
 				}
 			}

@@ -239,8 +239,10 @@ type ReviewConfig struct {
 	// review controls; only ReviewLevel returns it.
 	levelMisplaced error
 	// carryRefused reports a review config the #2977 approval carry must not
-	// trust: any field parse error, or a malformed header aimed at a review
-	// section (a following false override would otherwise be skipped).
+	// trust: any field parse error, even one a later line overwrote, a
+	// misplaced global level, a line without an assignment, or a malformed
+	// header aimed at a review section (a following false override would
+	// otherwise be skipped).
 	carryRefused bool
 }
 
@@ -253,8 +255,9 @@ type ReviewConfig struct {
 // policy that judges a carried verdict (its blocking severity) is the one
 // that allowed it. It is strict where For is lenient: a false declaration
 // wins, including one under another capitalization of the name or an earlier
-// line of the same section, and a review config with any field error or a
-// malformed review header never carries.
+// line of the same section, and a review config with any invalid declaration
+// (a field error, a misplaced level, a line that assigns nothing, or a
+// malformed review header) never carries.
 func (c ReviewConfig) CarryApprovalAcrossBaseMerge(repo string) bool {
 	if c.carryRefused {
 		return false
@@ -276,9 +279,21 @@ func (c ReviewConfig) CarryApprovalAcrossBaseMerge(repo string) bool {
 // not accept although one of its dotted segments is review, alone or closing
 // a header with trailing text: `[repos."o/r".review]]` and
 // `[repos."o/r".review] x` are skipped like unknown sections, so the keys
-// under them silently go nowhere.
+// under them silently go nowhere. Quoted text is a name, not segments, so a
+// repository named `o/x.review.y` is no review header.
 func malformedReviewHeader(header string) bool {
-	for _, segment := range strings.Split(header, ".") {
+	var unquoted strings.Builder
+	quoted := false
+	for _, r := range header {
+		if r == '"' {
+			quoted = !quoted
+			continue
+		}
+		if !quoted {
+			unquoted.WriteRune(r)
+		}
+	}
+	for _, segment := range strings.Split(unquoted.String(), ".") {
 		segment = strings.TrimLeft(strings.TrimSpace(segment), "[ ")
 		if strings.TrimRight(segment, "] ") == "review" || strings.HasPrefix(segment, "review]") {
 			return true
@@ -612,6 +627,9 @@ func LoadReviewConfig(paths Paths) (ReviewConfig, error) {
 		}
 		key, value, ok := strings.Cut(line, "=")
 		if !ok {
+			// `carry_approval_across_base_merge false` assigns nothing, and
+			// skipping it must not let an earlier true stand.
+			cfg.carryRefused = true
 			continue
 		}
 		key = strings.TrimSpace(key)
@@ -619,6 +637,7 @@ func LoadReviewConfig(paths Paths) (ReviewConfig, error) {
 		if repo == "" {
 			if key == "level" {
 				cfg.levelMisplaced = fmt.Errorf("[review] level is repository-scoped: set it in [repos.\"owner/repo\".review]")
+				cfg.carryRefused = true
 				continue
 			}
 			if err := applyReviewPolicyField(&cfg.Global, key, value); err != nil {
@@ -633,6 +652,10 @@ func LoadReviewConfig(paths Paths) (ReviewConfig, error) {
 			parseErrors = append(parseErrors, &reviewConfigFieldError{
 				section: fmt.Sprintf("[repos.%q.review]", repo), field: key, err: err,
 			})
+		}
+		if override.levelErr != nil || override.executionErr != nil {
+			// Sticky: a later valid line overwrites the field error.
+			cfg.carryRefused = true
 		}
 		cfg.repos[repo] = override
 	}

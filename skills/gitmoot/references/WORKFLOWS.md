@@ -179,9 +179,11 @@ doctor` preflights a declared section, key file included.
    read from); a `false` wins over a `true`, whether under another
    capitalization of the name or earlier in the same section. The
    key is refused in the global `[review]` section, and the carry is off for
-   every repository while the review config has any error (a value that is not
-   a boolean, a bad `blocking_severity` or `execution`, a malformed `review`
-   header), so a broken config never carries. Turning the opt-in off also revokes carries
+   every repository while the review config has any invalid declaration (a
+   value that is not a boolean, a bad `blocking_severity`, `execution` or
+   `level` even when a later line fixes it, a `level` in the global
+   `[review]` section, a line without `=`, a malformed `review` header), so a
+   broken config never carries. Turning the opt-in off also revokes carries
    already recorded. The carry runs when the daemon's PR watcher
    sees the new head of a same-repository pull request (fork pull requests
    never carry: the watcher's per-head steps skip a head branch outside the
@@ -195,8 +197,15 @@ doctor` preflights a declared section, key file included.
    own file patches against the new merge base is identical to the approved
    one (the same hunks in the same order, base hunks overlapping none, file
    modes and submodule pins included, so only the daemon's local checkout can
-   prove it; the API fallback never carries), and no blocking findings-ledger
-   obligation holds the new head (only a review there discharges one). Any
+   prove it; the API fallback never carries), no blocking findings-ledger
+   obligation holds the new head (only a review there discharges one), and
+   the pull request still targets the base the approval was reviewed
+   against. A review that succeeds at the pull request's current head on an
+   opted-in repository records that base as `review_base` on itself; an
+   approval without one (it settled before the opt-in, or after the head
+   moved) never carries, and retargeting the pull request after a carry
+   records `approval_carry_revoked` and voids that carry for good, even if
+   it is retargeted back. Any
    review at the new head, of any purpose or split-review part and in any
    state (queued, running or cancelled included), decides it instead, and a
    newer externally driven headless objection voids a recorded carry. The

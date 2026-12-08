@@ -58,6 +58,9 @@ func carryFixture(t *testing.T, result AgentResult) (*db.Store, Engine, *carryPo
 	t.Helper()
 	store, engine := reviewRefanoutFixture(t)
 	insertPriorReviewResult(t, store, "prior-review", "head-one", result)
+	if err := store.AddJobEvent(context.Background(), db.JobEvent{JobID: "prior-review", Kind: ReviewBaseEventKind, Message: ReviewBaseEventMessage("main")}); err != nil {
+		t.Fatal(err)
+	}
 	engine.ReviewChangedFiles = baseMergeOnlyScope()
 	engine.CarryApprovalAllowed = func(repo string) bool { return repo == "gitmoot/gitmoot" }
 	posts := &carryPosts{}
@@ -89,7 +92,14 @@ func observeHeadTwo(t *testing.T, engine Engine) {
 // reconcileHeadTwo is one poll's status reconcile at head-two.
 func reconcileHeadTwo(t *testing.T, engine Engine) {
 	t.Helper()
-	if err := engine.ReconcileCarriedApprovalStatus(context.Background(), "gitmoot/gitmoot", 1678, "head-two"); err != nil {
+	reconcileHeadTwoOn(t, engine, "main")
+}
+
+// reconcileHeadTwoOn is one poll's status reconcile at head-two while the
+// pull request targets base.
+func reconcileHeadTwoOn(t *testing.T, engine Engine, base string) {
+	t.Helper()
+	if err := engine.ReconcileCarriedApprovalStatus(context.Background(), "gitmoot/gitmoot", 1678, base, "head-two"); err != nil {
 		t.Fatalf("ReconcileCarriedApprovalStatus: %v", err)
 	}
 }
@@ -141,6 +151,7 @@ func TestReconcileCarriedApprovalStatusPostsOnlyOnChange(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		void func(t *testing.T, store *db.Store, engine *Engine)
+		base string
 	}{
 		{name: "exact-head review requested", void: func(t *testing.T, store *db.Store, _ *Engine) {
 			encoded, err := marshalPayload(JobPayload{
@@ -156,14 +167,21 @@ func TestReconcileCarriedApprovalStatusPostsOnlyOnChange(t *testing.T) {
 		{name: "repository opted out", void: func(_ *testing.T, _ *db.Store, engine *Engine) {
 			engine.CarryApprovalAllowed = func(string) bool { return false }
 		}},
+		// #2979: a retarget after the carry voids it; comparing both heads
+		// against the new base cannot see what changed in the reviewed diff.
+		{name: "pull request retargeted", void: func(*testing.T, *db.Store, *Engine) {}, base: "release"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store, engine, posts, _ := carryFixture(t, testedApproval)
 			observeHeadTwo(t, engine)
 			reconcileHeadTwo(t, engine)
 			tc.void(t, store, &engine)
-			reconcileHeadTwo(t, engine)
-			reconcileHeadTwo(t, engine)
+			base := tc.base
+			if base == "" {
+				base = "main"
+			}
+			reconcileHeadTwoOn(t, engine, base)
+			reconcileHeadTwoOn(t, engine, base)
 			if len(posts.heads) != 2 {
 				t.Fatalf("review-level posts = %v, want the carry, then one re-post once voided", posts.heads)
 			}
@@ -552,4 +570,53 @@ func TestRecordCarriedApprovalKeepsOneRecordPerHead(t *testing.T) {
 	if heads := carriedEventHeads(t, store, "prior-review"); len(heads) != 2 || heads[0] != "head-two" || heads[1] != "head-three" {
 		t.Fatalf("carried events = %v, want one each for head-two and head-three", heads)
 	}
+}
+
+// #2979: an approval that settled against another base never carries, and a
+// retarget after a carry revokes it for good: retargeting back does not
+// restore it, and a later observation does not record it again.
+func TestCarryIsBoundToTheReviewedBase(t *testing.T) {
+	ctx := context.Background()
+	approvedAtHeadTwo := func(t *testing.T, store *db.Store) HeadApproval {
+		t.Helper()
+		jobs, err := store.ListReviewJobsForPullRequest(ctx, "gitmoot/gitmoot", 1678)
+		if err != nil {
+			t.Fatal(err)
+		}
+		approval, err := ReviewApprovalAtHeadOrCarried(ctx, jobs, "gitmoot/gitmoot", 1678, "head-two", "", store.ListJobEvents)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return approval
+	}
+	t.Run("reviewed against another base", func(t *testing.T) {
+		store, engine, _, _ := carryFixture(t, testedApproval)
+		if err := engine.CarryApprovalOnObservedHead(ctx, "gitmoot/gitmoot", 1678, "release", "head-two"); err != nil {
+			t.Fatal(err)
+		}
+		if heads := carriedEventHeads(t, store, "prior-review"); len(heads) != 0 {
+			t.Fatalf("carried events = %v, want none: the approval settled against main", heads)
+		}
+	})
+	t.Run("retargeted after the carry", func(t *testing.T) {
+		store, engine, _, _ := carryFixture(t, testedApproval)
+		observeHeadTwo(t, engine)
+		reconcileHeadTwo(t, engine)
+		if approval := approvedAtHeadTwo(t, store); approval.CarriedFrom != "head-one" {
+			t.Fatalf("approval at head-two = %+v, want carried before the retarget", approval)
+		}
+		reconcileHeadTwoOn(t, engine, "release")
+		reconcileHeadTwoOn(t, engine, "main")
+		observeHeadTwo(t, engineWithFreshMemo(engine))
+		if approval := approvedAtHeadTwo(t, store); approval.Approved {
+			t.Fatalf("approval at head-two = %+v, want none once retargeted, even back to main", approval)
+		}
+	})
+}
+
+// engineWithFreshMemo is engine with a fresh carried-status memo, as after a
+// daemon restart.
+func engineWithFreshMemo(engine Engine) Engine {
+	engine.CarriedStatus = NewCarriedStatusMemo()
+	return engine
 }

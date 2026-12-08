@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -270,6 +271,64 @@ func TestReviewLevelPosterReportsAFailedFirstPostAtANewHead2977(t *testing.T) {
 		return nil
 	}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// #2979: a review that succeeds at its pull request's current head records
+// the base the pull request targets, which a carry from it must match. A
+// review whose head moved before it settled, or one on a repository that does
+// not opt in, records nothing, and the latter costs no lookup.
+func TestRecordReviewBaseBindsTheReviewedBase2979(t *testing.T) {
+	const head = "0123456789abcdef0123456789abcdef01234567"
+	repo := github.Repository{Owner: "gitmoot", Name: "gitmoot"}
+	for _, tc := range []struct {
+		name     string
+		optedIn  bool
+		pullHead string
+		state    workflow.JobState
+		want     string
+	}{
+		{name: "approved at the current head", optedIn: true, pullHead: head, state: workflow.JobSucceeded, want: "base=release"},
+		{name: "head moved before it settled", optedIn: true, pullHead: "fedcba9876543210fedcba9876543210fedcba98", state: workflow.JobSucceeded},
+		{name: "failed review", optedIn: true, pullHead: head, state: workflow.JobFailed},
+		{name: "not opted in", pullHead: head, state: workflow.JobSucceeded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			gh := &reviewLevelFakeGitHub{base: "release", heads: map[int64]string{7: tc.pullHead}}
+			if !tc.optedIn {
+				gh.pullErr = errors.New("looked up a pull request on a repository that does not opt in")
+			}
+			stubReviewLevel(t, gh, &reviewLevelCountingJudge{})
+			home := t.TempDir()
+			writeCarryOptIn(t, home, repo.FullName(), tc.optedIn)
+			if err := withStore(t.TempDir(), func(store *db.Store) error {
+				payload := workflow.JobPayload{Repo: repo.FullName(), PullRequest: 7, HeadSHA: head}
+				job := db.Job{ID: "review-1", Agent: "reviewer", Type: "review", State: string(tc.state)}
+				if err := store.CreateJob(ctx, job); err != nil {
+					return err
+				}
+				jobWorker{Store: store, ConfigHome: home}.recordReviewBase(ctx, job, payload, repo)
+				events, err := store.ListJobEvents(ctx, job.ID)
+				if err != nil {
+					return err
+				}
+				var got []string
+				for _, event := range events {
+					got = append(got, event.Kind+" "+event.Message)
+				}
+				want := []string(nil)
+				if tc.want != "" {
+					want = []string{workflow.ReviewBaseEventKind + " " + tc.want}
+				}
+				if strings.Join(got, "\n") != strings.Join(want, "\n") {
+					t.Fatalf("events = %q, want %q", got, want)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }
 

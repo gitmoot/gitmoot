@@ -171,10 +171,21 @@ func TestCarryApprovalAllowedOnlyOnAnExplicitRepoOptIn(t *testing.T) {
 		// The opt-in is read from the section For reads, so the blocking
 		// severity that judges a carried verdict comes from the same place.
 		"declared under another capitalization": {optIn, "JerryFane/EFM"},
+		// r7: an invalid declaration refuses even when a later line or the
+		// loader's leniency would otherwise hide it.
+		"misplaced global level":           {optIn + "\n[review]\nlevel = \"level3_required\"\n", "jerryfane/efm"},
+		"invalid level overwritten":        {optIn + "level = \"sometimes\"\nlevel = \"level3_required\"\n", "jerryfane/efm"},
+		"invalid execution overwritten":    {optIn + "execution = \"sometimes\"\nexecution = \"allowed\"\n", "jerryfane/efm"},
+		"false without an assignment":      {optIn + "carry_approval_across_base_merge false\n", "jerryfane/efm"},
+		"false without an assignment, alt": {optIn + "\n[repos.\"jerryfane/efm\".review]\ncarry_approval_across_base_merge false\n", "jerryfane/efm"},
 	} {
 		if allowed(tc.body, tc.repo) {
 			t.Fatalf("%s: carry allowed on %s", name, tc.repo)
 		}
+	}
+	// A dotted repository name is a quoted name, not a review header.
+	if !allowed(optIn+"\n[repos.\"jerryfane/notes.review.tools\"]\nmax_parallel = 1\n", "jerryfane/efm") {
+		t.Fatal("a repository named jerryfane/notes.review.tools refused the carry")
 	}
 }
 
