@@ -3621,6 +3621,19 @@ CREATE TRIGGER jobs_payload_rev AFTER UPDATE OF payload ON jobs
 	UPDATE jobs SET payload_rev = OLD.payload_rev + 1 WHERE rowid = NEW.rowid;
 END;
 	`,
+	// #3013: a review model that failed on runtime_quota cools down for the
+	// whole review pool until its reset, so every review stops spending an
+	// attempt on it first. One row per model; until is a fixed-width UTC
+	// timestamp, so it compares as text.
+	`
+CREATE TABLE review_model_cooldowns (
+	model TEXT PRIMARY KEY,
+	until TEXT NOT NULL,
+	reason TEXT NOT NULL DEFAULT '',
+	job_id TEXT NOT NULL DEFAULT '',
+	set_at TEXT NOT NULL
+);
+	`,
 }
 
 // idxWakeOutboxOpenTerm2913 is the WHERE of the partial idx_wake_outbox_open
