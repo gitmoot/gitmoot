@@ -1,14 +1,18 @@
 package config
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/creachadair/tomledit"
+	"github.com/creachadair/tomledit/parser"
 	"github.com/gitmoot/gitmoot/internal/execbackend"
 	"github.com/gitmoot/gitmoot/internal/reviewlevel"
 	"github.com/gitmoot/gitmoot/internal/reviewseverity"
@@ -241,9 +245,15 @@ type ReviewConfig struct {
 	// carryRefused reports a review config the #2977 approval carry must not
 	// trust: any field parse error, even one a later line overwrote, a
 	// misplaced global level, a line without an assignment in a review
-	// section, or any line naming carry_approval_across_base_merge that the
-	// loader did not apply as a repository's declaration.
+	// section, a file the TOML parser rejects, or a declaration of
+	// carry_approval_across_base_merge in any other shape than a boolean
+	// under a repository's review table.
 	carryRefused bool
+	// carryTrue holds the repository names, exactly as written, whose plain
+	// [repos."<name>".review] table assigns the carry key true, as the TOML
+	// parser decodes the file; carryVeto holds the lower-cased names with a
+	// false declaration in any shape.
+	carryTrue, carryVeto map[string]bool
 }
 
 // CarryApprovalAcrossBaseMerge reports the #2977 opt-in of repo: whether an
@@ -256,9 +266,12 @@ type ReviewConfig struct {
 // that allowed it. It is strict where For is lenient: a false declaration
 // wins, including one under another capitalization of the name or an earlier
 // line of the same section, and a review config with any invalid declaration
-// (a field error, a misplaced level, a line that assigns nothing, or any
-// mention of the key the loader did not apply, such as one under a header it
-// skipped) never carries.
+// (a field error, a misplaced level, a line that assigns nothing, a file the
+// TOML parser rejects, or the key declared in any other shape than a boolean
+// under a repository's review table) never carries. The line loader and the
+// TOML parser must both read a true under the exact name: the parser decodes
+// what the loader cannot (escapes, quoted keys, inline tables, strings
+// holding `#`).
 func (c ReviewConfig) CarryApprovalAcrossBaseMerge(repo string) bool {
 	if c.carryRefused {
 		return false
@@ -273,33 +286,106 @@ func (c ReviewConfig) CarryApprovalAcrossBaseMerge(repo string) bool {
 			return false
 		}
 	}
-	return true
+	return c.carryTrue[repo] && !c.carryVeto[strings.ToLower(repo)]
+}
+
+// anyCarryTrue reports whether the line loader applied a true carry opt-in
+// to any repository.
+func (c ReviewConfig) anyCarryTrue() bool {
+	for _, override := range c.repos {
+		if override.carryApprovalAcrossBaseMerge != nil && *override.carryApprovalAcrossBaseMerge {
+			return true
+		}
+	}
+	return false
 }
 
 // carryApprovalKey is the #2977 opt-in key.
 const carryApprovalKey = "carry_approval_across_base_merge"
 
-// appliedCarryDeclaration reports whether line, which names the opt-in key, is
-// one the loader applies: a bare-key assignment inside a repository's review
-// section. Any other mention (under a header the loader skipped, in the
-// global section, quoted, or without an assignment) is a declaration that
-// went nowhere, and it may be the false that should have won.
-func appliedCarryDeclaration(line string, inSection bool, repo string) bool {
-	key, _, ok := strings.Cut(line, "=")
-	return ok && inSection && repo != "" && strings.TrimSpace(key) == carryApprovalKey
+// parseCarryDeclarations decodes every carry_approval_across_base_merge
+// declaration in content with the TOML parser. carryTrue names, exactly as
+// written, each repository whose plain [repos."<name>".review] table assigns
+// it true; carryVeto names, lower-cased, each repository with a false in any
+// shape. ok is false when the parser rejects content, or the key appears in
+// any other shape: a table heading or dotted path through it, an
+// array-of-tables or array element, a path other than repos.<name>.review,
+// a non-boolean, or a true the line loader cannot see (dotted or inline).
+func parseCarryDeclarations(content []byte) (carryTrue, carryVeto map[string]bool, ok bool) {
+	doc, err := tomledit.Parse(bytes.NewReader(content))
+	if err != nil {
+		return nil, nil, false
+	}
+	// A table array whose name is a prefix of a declaration's table (repos,
+	// repos.<name> or the review table itself) makes that table a subtable
+	// of an array element, whose own heading does not say so: such a
+	// declaration is no repository's. Unrelated table arrays do not matter.
+	var arrays []parser.Key
+	for _, section := range doc.Sections {
+		if heading := section.Heading; heading != nil && heading.IsArray {
+			arrays = append(arrays, heading.Name)
+		}
+	}
+	carryTrue, carryVeto, ok = map[string]bool{}, map[string]bool{}, true
+	doc.Scan(func(key parser.Key, entry *tomledit.Entry) bool {
+		if entry.KeyValue != nil && arrayNamesCarryKey(entry.KeyValue.Value.X) {
+			ok = false
+			return false
+		}
+		if !slices.Contains(key, carryApprovalKey) {
+			return true
+		}
+		if entry.KeyValue == nil || len(key) != 4 || key[0] != "repos" || key[2] != "review" || key[3] != carryApprovalKey {
+			ok = false
+			return false
+		}
+		value := ""
+		if token, isToken := entry.KeyValue.Value.X.(parser.Token); isToken {
+			value = token.String()
+		}
+		heading := entry.Section.Heading
+		plain := heading != nil && heading.Name.Equals(key[:3]) && len(entry.KeyValue.Name) == 1
+		switch {
+		case slices.ContainsFunc(arrays, func(array parser.Key) bool { return array.IsPrefixOf(key[:3]) }):
+			ok = false
+		case value == "false":
+			carryVeto[strings.ToLower(key[1])] = true
+		case value == "true" && plain:
+			carryTrue[key[1]] = true
+		default:
+			ok = false
+		}
+		return ok
+	})
+	return carryTrue, carryVeto, ok
 }
 
-// escapedKey reports whether line spells an assignment key with a TOML
-// escape, which this line loader does not decode:
-// `"\u0063arry_approval_across_base_merge" = false` would otherwise be
-// skipped. (A header naming a repository through an escape resolves to no
-// repository, so the opt-in key under it is an unapplied mention.)
-func escapedKey(line string) bool {
-	if strings.HasPrefix(line, "[") {
+// arrayNamesCarryKey reports whether datum is an array holding, at any
+// depth, an inline table with a key path through carryApprovalKey.
+func arrayNamesCarryKey(datum parser.Datum) bool {
+	array, isArray := datum.(parser.Array)
+	if !isArray {
 		return false
 	}
-	key, _, _ := strings.Cut(line, "=")
-	return strings.Contains(key, `\`)
+	var walk func(parser.Datum) bool
+	walk = func(datum parser.Datum) bool {
+		switch value := datum.(type) {
+		case parser.Array:
+			for _, item := range value {
+				if element, isValue := item.(parser.Value); isValue && walk(element.X) {
+					return true
+				}
+			}
+		case parser.Inline:
+			for _, kv := range value {
+				if slices.Contains(kv.Name, carryApprovalKey) || walk(kv.Value.X) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	return walk(array)
 }
 
 type reviewConfigFieldError struct {
@@ -607,15 +693,6 @@ func LoadReviewConfig(paths Paths) (ReviewConfig, error) {
 		if line == "" {
 			continue
 		}
-		// Classified by mention, not by header shape: no header heuristic
-		// can name every way a section is skipped, but every hidden opt-in
-		// still names its key. The one way to spell a key without its text
-		// is a TOML escape, which needs a backslash before the first `=`
-		// (bare keys and literal strings cannot hold one).
-		if strings.Contains(line, carryApprovalKey) && !appliedCarryDeclaration(line, inSection, repo) ||
-			escapedKey(line) {
-			cfg.carryRefused = true
-		}
 		if section, ok := sectionHeader(line); ok {
 			if section == "" && malformedHeaderTargets(line, "review") {
 				return ReviewConfig{}, fmt.Errorf("parse review section: missing closing ]")
@@ -675,6 +752,13 @@ func LoadReviewConfig(paths Paths) (ReviewConfig, error) {
 		if override.levelErr != nil || override.executionErr != nil || override.checksErr != nil {
 			cfg.carryRefused = true
 		}
+	}
+	// Without a true the line loader applied, the carry is off whatever the
+	// file holds, so the strict parse is skipped (stock configs included).
+	if !cfg.carryRefused && cfg.anyCarryTrue() {
+		carryTrue, carryVeto, ok := parseCarryDeclarations(content)
+		cfg.carryTrue, cfg.carryVeto = carryTrue, carryVeto
+		cfg.carryRefused = !ok
 	}
 	return cfg, errors.Join(parseErrors...)
 }

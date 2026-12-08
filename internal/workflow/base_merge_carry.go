@@ -218,6 +218,13 @@ func (e Engine) CarryApprovalOnObservedHead(ctx context.Context, repo string, pu
 	if err := recordCarriedApproval(ctx, e.Store, carried); err != nil {
 		return err
 	}
+	// The event log was just read and shows no retarget, so a suspension
+	// left by an earlier unreadable read ends here too: the memo's base is
+	// set below, and the reconciler resumes only on a base it has not seen.
+	if err := markCarry(ctx, e.Store, carried.Approval.JobID, carried.Head, ApprovalCarryResumedEventKind,
+		"the pull request was never retargeted; the carried approval counts"); err != nil {
+		return err
+	}
 	e.CarriedStatus.noteRecord(repo, pullRequest, carried.Head, carried.Approval.JobID, baseBranch)
 	return nil
 }
