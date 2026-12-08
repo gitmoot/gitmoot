@@ -129,6 +129,18 @@ doctor` preflights a declared section, key file included.
    the normal post-merge path. The level never drops below an earlier
    judgement of the same pull request (`ratchet`, naming that decision).
 
+   `review level` exits 0 at every level, so `review level && gh pr merge`
+   merges a level 3 head that nobody has approved. Chain a merge on `--gate`.
+   It exits 1 and says why when the level is `level3_required` and the decided
+   head has no approved, tested review yet. Levels 1 and 2 still exit 0. Bind
+   the merge to the same head, so a push between the two commands cannot slip
+   through:
+
+   ```sh
+   gitmoot review level --repo owner/repo --pr 42 --gate &&
+     gh pr merge 42 --repo owner/repo --match-head-commit <40-hex-sha>
+   ```
+
 3. Keep working. Gitmoot wakes your role when the verdict is saved: a
    `review_verdict` message arrives in your role's inbox, typed into your
    session if your role has a Herdr pane. Without a pane, run the `watch:`

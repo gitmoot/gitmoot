@@ -96,7 +96,8 @@ func registerHubWorkEndpoints(handle func(string, hubHandler), home string, stor
 		if err != nil {
 			return http.StatusBadGateway, nil, fmt.Errorf("review level: %w", err)
 		}
-		return http.StatusOK, map[string]any{"decision": decision, "warnings": hubWarnings(warnings)}, nil
+		gate := reviewLevelGate(ctx, home, repo.FullName(), input.PR, decision)
+		return http.StatusOK, map[string]any{"decision": decision, "gate": gate, "warnings": hubWarnings(warnings)}, nil
 	})
 	handle("POST /v1/reviews", func(ctx context.Context, caller hub.Caller, org config.OrgConfig, r *http.Request) (int, any, error) {
 		var input struct {
