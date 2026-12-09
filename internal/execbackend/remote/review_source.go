@@ -89,10 +89,10 @@ func (b *Backend) syncRemoteReview(ctx context.Context, instance *execbackend.In
 	}
 	state.mu.Lock()
 	defer state.mu.Unlock()
-	if _, err := runEnvd(ctx, state.envd, e2b.StartRequest{Name: "mkdir", Args: []string{"-p", ".gitmoot-source"}, Dir: "/home/user", MaxOutputBytes: 256}); err != nil {
+	if _, err := runEnvd(ctx, state.envd, e2b.StartRequest{Name: "mkdir", Args: []string{"-p", ".gitmoot-source"}, Dir: DefaultWorkspaceGuestHome, MaxOutputBytes: 256}); err != nil {
 		return err
 	}
-	if _, err := runEnvd(ctx, state.envd, e2b.StartRequest{Name: "chmod", Args: []string{"0700", ".gitmoot-source"}, Dir: "/home/user", MaxOutputBytes: 256}); err != nil {
+	if _, err := runEnvd(ctx, state.envd, e2b.StartRequest{Name: "chmod", Args: []string{"0700", ".gitmoot-source"}, Dir: DefaultWorkspaceGuestHome, MaxOutputBytes: 256}); err != nil {
 		return err
 	}
 	files := []struct {
@@ -107,12 +107,12 @@ func (b *Backend) syncRemoteReview(ctx context.Context, instance *execbackend.In
 			return fmt.Errorf("upload remote source identity %s: %w", file.name, err)
 		}
 	}
-	if _, err := runEnvd(ctx, state.envd, e2b.StartRequest{Name: "sh", Args: []string{"-c", "chmod 0600 .gitmoot-source/*"}, Dir: "/home/user", MaxOutputBytes: 256}); err != nil {
+	if _, err := runEnvd(ctx, state.envd, e2b.StartRequest{Name: "sh", Args: []string{"-c", "chmod 0600 .gitmoot-source/*"}, Dir: DefaultWorkspaceGuestHome, MaxOutputBytes: 256}); err != nil {
 		return err
 	}
 	result, err := runEnvd(ctx, state.envd, e2b.StartRequest{
 		Name: "sh", Args: []string{"-c", prepareReviewSourceScript, "gitmoot-source", source.Head, source.BaseRef, source.DiffBase, source.MergedSHA},
-		Dir: "/home/user", MaxOutputBytes: 4096,
+		Dir: DefaultWorkspaceGuestHome, MaxOutputBytes: 4096,
 	})
 	if err != nil {
 		// The script names its failing step on stderr (#2736); without it a bare

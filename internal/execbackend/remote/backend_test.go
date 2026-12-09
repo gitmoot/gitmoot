@@ -118,9 +118,16 @@ func TestRemoteDestroyIsIdempotent(t *testing.T) {
 
 func TestRemoteInstallInstanceFileUploadsInBoundedPartsAndVerifiesTheWhole(t *testing.T) {
 	const partBytes = 7
-	destination := execbackend.RuntimeOmpExecutablePath
-	for _, size := range []int{5, partBytes, 4 * partBytes, 4*partBytes + 2} {
-		t.Run(fmt.Sprintf("bytes=%d", size), func(t *testing.T) {
+	omp := execbackend.RuntimeOmpExecutablePath
+	// GNU sha256sum escapes a file name holding a backslash in its output; the
+	// verification must not depend on that.
+	backslash := execbackend.RuntimeMaterialDir + `/bin/valid\name`
+	for _, tc := range []struct {
+		destination string
+		size        int
+	}{{omp, 5}, {omp, partBytes}, {omp, 4 * partBytes}, {omp, 4*partBytes + 2}, {backslash, 2*partBytes + 1}} {
+		destination, size := tc.destination, tc.size
+		t.Run(fmt.Sprintf("%s/bytes=%d", filepath.Base(destination), size), func(t *testing.T) {
 			harness := newProviderHarness(t)
 			backend := harness.backend(t)
 			backend.partBytes = partBytes
@@ -173,26 +180,90 @@ func TestRemoteInstallInstanceFileUploadsInBoundedPartsAndVerifiesTheWhole(t *te
 }
 
 func TestRemoteInstallInstanceFileRefusesAPartDamagedInFlight(t *testing.T) {
-	harness := newProviderHarness(t)
-	harness.mutateUpload = func(path string, data []byte) []byte {
-		if strings.HasSuffix(path, ".part-0002") {
-			return data[:len(data)-1]
-		}
-		return data
+	destination := execbackend.RuntimeOmpExecutablePath
+	for _, tc := range []struct {
+		name    string
+		damaged string
+		content string
+	}{
+		{"later_part", destination + ".part-0002", "0123456789ab"},
+		{"first_of_several", destination, "0123456789ab"},
+		{"only_part", destination, "012"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			harness := newProviderHarness(t)
+			harness.mutateUpload = func(path string, data []byte) []byte {
+				if path == tc.damaged {
+					return data[:len(data)-1]
+				}
+				return data
+			}
+			backend := harness.backend(t)
+			backend.partBytes = 4
+			instance, err := backend.Provision(context.Background(), execbackend.JobScope{JobID: "job-damaged", TTL: time.Minute})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = backend.InstallInstanceFile(context.Background(), instance, destination, strings.NewReader(tc.content), 0o700)
+			if err == nil || !strings.Contains(err.Error(), "sha256") {
+				t.Fatalf("InstallInstanceFile error = %v, want a sha256 mismatch", err)
+			}
+			local := filepath.Join(filepath.Dir(harness.workspace), filepath.FromSlash(strings.TrimPrefix(destination, "/home/user/")))
+			if info, statErr := os.Stat(local); statErr == nil && info.Mode().Perm()&0o100 != 0 {
+				t.Fatalf("damaged file was made executable (mode %04o)", info.Mode().Perm())
+			}
+		})
 	}
+}
+
+// cancelAtEOF yields its data, then cancels the caller's context just before
+// reporting EOF: a source that finishes while the upload is being cancelled.
+type cancelAtEOF struct {
+	data   *strings.Reader
+	cancel context.CancelFunc
+}
+
+func (r *cancelAtEOF) Read(p []byte) (int, error) {
+	n, err := r.data.Read(p)
+	if err == io.EOF {
+		r.cancel()
+	}
+	return n, err
+}
+
+func TestRemoteInstallInstanceFileHonorsCancellationAtAPartBoundary(t *testing.T) {
+	harness := newProviderHarness(t)
 	backend := harness.backend(t)
 	backend.partBytes = 4
-	instance, err := backend.Provision(context.Background(), execbackend.JobScope{JobID: "job-damaged", TTL: time.Minute})
+	instance, err := backend.Provision(context.Background(), execbackend.JobScope{JobID: "job-cancel", TTL: time.Minute})
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = backend.InstallInstanceFile(context.Background(), instance, execbackend.RuntimeOmpExecutablePath, strings.NewReader("0123456789ab"), 0o700)
-	if err == nil || !strings.Contains(err.Error(), "sha256") {
-		t.Fatalf("InstallInstanceFile error = %v, want a sha256 mismatch", err)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	source := &cancelAtEOF{data: strings.NewReader("0123"), cancel: cancel}
+	if _, err := backend.InstallInstanceFile(ctx, instance, execbackend.RuntimeOmpExecutablePath, source, 0o700); !errors.Is(err, context.Canceled) {
+		t.Fatalf("InstallInstanceFile error = %v, want context.Canceled", err)
 	}
-	local := filepath.Join(filepath.Dir(harness.workspace), filepath.FromSlash(strings.TrimPrefix(execbackend.RuntimeOmpExecutablePath, "/home/user/")))
-	if info, statErr := os.Stat(local); statErr == nil && info.Mode().Perm()&0o100 != 0 {
-		t.Fatalf("damaged file was made executable (mode %04o)", info.Mode().Perm())
+}
+
+func TestPathBelowHandlesRootAndTrailingSlashHomes(t *testing.T) {
+	for _, tc := range []struct {
+		home, destination, relative string
+		ok                          bool
+	}{
+		{"/home/user", "/home/user/.gitmoot/runtime/bin/omp", ".gitmoot/runtime/bin/omp", true},
+		{"/home/user/", "/home/user/f", "f", true},
+		{"/", "/f", "f", true},
+		{"/", "/home/user/f", "home/user/f", true},
+		{"/home/user", "/home/user", "", false},
+		{"/home/user", "/home/username/f", "", false},
+		{"/home/user", "/etc/passwd", "", false},
+	} {
+		_, relative, ok := pathBelow(tc.home, tc.destination)
+		if ok != tc.ok || (ok && relative != tc.relative) {
+			t.Errorf("pathBelow(%q, %q) = %q, %v; want %q, %v", tc.home, tc.destination, relative, ok, tc.relative, tc.ok)
+		}
 	}
 }
 
