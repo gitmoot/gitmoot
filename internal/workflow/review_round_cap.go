@@ -226,7 +226,7 @@ func (m Mailbox) stampReviewRoundCap(ctx context.Context, job db.Job, payload *J
 }
 
 // stampReviewStopRound applies the stop-round stage: every open finding that is
-// neither P0 nor marked regression_vs_base: true is deferred into ONE follow-up
+// neither P0 nor a P1 marked regression_vs_base: true is deferred into ONE follow-up
 // issue linked from the PR. If GitHub refuses that issue, the candidates are
 // deferred against a local receipt the daemon retries (#3085); only a receipt
 // that cannot be stored leaves every candidate blocking.
@@ -376,11 +376,12 @@ func classifyRoundCapFindings(result *AgentResult, scope *ReviewScope) (roundCap
 }
 
 // classifyStopRoundFindings splits a stop-round review's open findings: only
-// P0 findings and findings explicitly marked regression_vs_base: true keep
-// blocking; every other open finding is a deferral candidate.
+// P0 findings and P1 findings explicitly marked regression_vs_base: true keep
+// blocking; every other open finding, a P2 or P3 regression included, is a
+// deferral candidate (#3088, owner decision 645756).
 func classifyStopRoundFindings(result *AgentResult) (roundCapSplit, bool) {
 	return classifyReviewDeferral(result, func(severity string, wire reviewFindingWire) bool {
-		return severity != reviewseverity.P0 && !bool(wire.RegressionVsBase)
+		return severity != reviewseverity.P0 && !(severity == reviewseverity.P1 && bool(wire.RegressionVsBase))
 	})
 }
 

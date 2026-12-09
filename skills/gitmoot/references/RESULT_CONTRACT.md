@@ -212,9 +212,10 @@ changes_requested)`. The stored `decision` is unchanged.
 
 From a pull request's `[review] stop_round` review round on (default `6`; `0`
 turns it off; a repository override under `[repos."owner/repo".review]` wins),
-an open finding blocks only if it is `P0` or marked `"regression_vs_base": true`
-(the PR makes something worse than the base branch: behavior that works on base
-breaks). `continues_uid` and `in_delta` no longer keep a finding blocking at or
+an open finding blocks only if it is `P0`, or `P1` and marked
+`"regression_vs_base": true` (the PR makes something worse than the base
+branch: behavior that works on base breaks); a `P2` or `P3` regression is
+deferred like any other finding (#3088). `continues_uid` and `in_delta` no longer keep a finding blocking at or
 after `stop_round`, and the stop round applies even when `round_cap` is `0`.
 
 On every review, mark each open finding `"regression_vs_base": true` only when
