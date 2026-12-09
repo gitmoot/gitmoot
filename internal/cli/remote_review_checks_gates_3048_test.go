@@ -236,6 +236,38 @@ func TestChecksRoutedReviewKeepsTheRemoteGates(t *testing.T) {
 			}
 		})
 	}
+
+	// #3048 review rounds 13-14: a typo in a review-policy field admission
+	// does not read, in this repository's section or globally, leaves the
+	// review admitted on green CI; main never read the config for it.
+	t.Run("a merge-policy typo does not fail the review", func(t *testing.T) {
+		f := checksRoutedAdmissionFixture(t, "blocking_severity = \"critical\"\n")
+		appendConfig(t, f.paths, "\n[review]\nblocking_severity = \"critical\"\n")
+		f.github.checks = []github.PullRequestCheck{{Name: "build", State: "success"}}
+		f.run(t)
+		if f.backend.provisionCalls != 1 {
+			t.Fatalf("provider calls = %d; want the green review admitted to its provider", f.backend.provisionCalls)
+		}
+	})
+
+	// #3048 review round 14: a skip set while the checks were read is not in
+	// the payload; the pending hold is dropped and the review stays queued
+	// without a blocker, so the next delivery admits it past the gates.
+	t.Run("a skip set during the checks read drops the pending hold", func(t *testing.T) {
+		f := checksRoutedAdmissionFixture(t, "")
+		forge := &checksByRef3048{stub: f.github,
+			checks: map[string][]github.PullRequestCheck{f.head: {{Name: "build", State: "pending", Bucket: "pending"}}}}
+		forge.duringChecks = func() { appendConfig(t, f.paths, "checks_remote_gates = \"skip\"\n") }
+		f.worker.ReviewAdmissionGitHubFactory = func(string) remoteReviewAdmissionGitHub { return forge }
+		f.run(t)
+		if f.factoryCalls != 0 || f.backend.provisionCalls != 0 {
+			t.Fatalf("backend factory/provider calls = %d/%d, want 0/0", f.factoryCalls, f.backend.provisionCalls)
+		}
+		job := f.requireJobState(t, string(workflow.JobQueued))
+		if payload, err := daemonJobPayload(job); err != nil || payload.BlockerRetryAt != "" {
+			t.Fatalf("payload = %+v, %v; want no hold on a review whose repository now skips the gates", payload, err)
+		}
+	})
 }
 
 // checksByRef3048 serves each commit's own check runs and, for every commit,

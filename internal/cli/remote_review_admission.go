@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -120,10 +121,14 @@ func (w jobWorker) admitRemoteReview(ctx context.Context, job db.Job, payload wo
 	}
 	reviewConfig, configErr := config.LoadReviewConfig(paths)
 	if !reviewChecksGatesSkipped(reviewConfig, payload) {
-		// A field error in another repository's section leaves this
-		// repository's policy as loaded; only one that can change it, or an
-		// unreadable file, refuses the review (#3048).
-		if configErr != nil && config.ReviewConfigErrorAffectsRepo(configErr, repo.FullName()) {
+		// The only review-policy setting admission reads is
+		// remote_require_ci_green, and a checks-routed review is gated on its
+		// CI whatever that says (an empty rollup holds it either way), so no
+		// config error changes its admission; main never read the config
+		// for it. Other routes refuse an unreadable file or an error in that
+		// field, globally or in their own repository's section, and admit
+		// past a typo anywhere else (#3048).
+		if configErr != nil && !payload.ReviewChecksRouted && config.ReviewConfigErrorAffectsField(configErr, repo.FullName(), "remote_require_ci_green") {
 			return false, fmt.Errorf("load remote review admission policy: %w", configErr)
 		}
 		// A checks-routed review was gated only from #3048 on: a GitHub read
@@ -442,39 +447,38 @@ const (
 // eligibility is decided once, up front. The hold sets only
 // blocker_retry_at, as a compare-and-swap on the payload last read: a write
 // that landed meanwhile (an isolation restore clearing the worktree) is
-// re-read and the hold re-applied to it, never overwritten. A re-read that
-// finds the job claimed, at a newer generation, no longer eligible (a
-// dispatch scan moved it back to local), or on another delivery route (a
-// scan moved it to another provider, whose gates may differ) is an obsolete
-// delivery: the refusal was about a route the job no longer has.
+// re-read and the hold re-applied to it, never overwritten. The hold belongs
+// to the route and gate policy that produced the refusal, so it is an
+// obsolete delivery, written nowhere, when a re-read finds the job claimed,
+// at a newer generation, no longer eligible (a dispatch scan moved it back
+// to local) or on another route (provider, template, upload policy), or when
+// its repository now skips the gates.
 func (w jobWorker) holdChecksRoutedReview(ctx context.Context, job db.Job, kind, detail string) (checksHoldOutcome, error) {
-	if !checksHoldEligible(job) {
-		return checksHoldIneligible, nil
-	}
 	evaluated, err := daemonJobPayload(job)
-	if err != nil {
-		return checksHoldIneligible, err
+	if err != nil || !checksHoldEligible(evaluated) {
+		return checksHoldIneligible, nil
 	}
 	retryAt := time.Now().UTC().Add(diskGuardCIPendingRetryInterval)
 	event := db.JobEvent{JobID: job.ID, Kind: kind,
 		Message: "this review waits and retries at " + retryAt.Format(time.RFC3339) + ": " + detail}
+	payload := evaluated
 	for attempt := 0; attempt < queuedPayloadSwapAttempts; attempt++ {
 		if attempt > 0 {
 			current, err := w.Store.GetJob(ctx, job.ID)
 			if err != nil {
 				return checksHoldIneligible, err
 			}
-			if current.State != string(workflow.JobQueued) || current.LifecycleGeneration != job.LifecycleGeneration || !checksHoldEligible(current) {
+			if current.State != string(workflow.JobQueued) || current.LifecycleGeneration != job.LifecycleGeneration {
 				return checksHoldObsolete, nil
 			}
-			if fresh, err := daemonJobPayload(current); err != nil || !sameRemoteReviewDelivery(evaluated, fresh) {
+			fresh, err := daemonJobPayload(current)
+			if err != nil || !checksHoldEligible(fresh) || !sameChecksHoldRoute(evaluated, fresh) {
 				return checksHoldObsolete, nil
 			}
-			job = current
+			job, payload = current, fresh
 		}
-		payload, err := daemonJobPayload(job)
-		if err != nil {
-			return checksHoldIneligible, err
+		if w.checksGatesSkippedNow(payload) {
+			return checksHoldObsolete, nil
 		}
 		payload.BlockerRetryAt = retryAt.Format(time.RFC3339Nano)
 		encoded, err := json.Marshal(payload)
@@ -492,11 +496,35 @@ func (w jobWorker) holdChecksRoutedReview(ctx context.Context, job db.Job, kind,
 	return checksHoldIneligible, fmt.Errorf("hold review %s for its checks: its queued payload kept changing", job.ID)
 }
 
-// checksHoldEligible reports whether job's payload is a checks-routed review
-// the checks hold applies to.
-func checksHoldEligible(job db.Job) bool {
-	payload, err := daemonJobPayload(job)
-	return err == nil && payload.ReviewChecksRouted && !payload.DiskGuardRouted
+// checksHoldEligible reports whether payload is a checks-routed review the
+// checks hold applies to.
+func checksHoldEligible(payload workflow.JobPayload) bool {
+	return payload.ReviewChecksRouted && !payload.DiskGuardRouted
+}
+
+// sameChecksHoldRoute reports whether two payloads of one review carry the
+// same checks route: the same delivery and the same upload policy. Fields
+// outside the route (an isolation worktree, a hold) may differ.
+func sameChecksHoldRoute(a, b workflow.JobPayload) bool {
+	return sameRemoteReviewDelivery(a, b) &&
+		a.ReviewChecksRouteDerived == b.ReviewChecksRouteDerived &&
+		a.ReviewChecksUpload == b.ReviewChecksUpload &&
+		slices.Equal(a.ReviewChecksUploadExclude, b.ReviewChecksUploadExclude) &&
+		a.ReviewChecksUploadGate == b.ReviewChecksUploadGate
+}
+
+// checksGatesSkippedNow reports whether payload's repository skips the
+// remote gates under the configuration as it reads now: a skip set while the
+// refused delivery read its CI is not in the payload, and the next delivery
+// admits the review without waiting. Configuration that cannot be read keeps
+// the gates, as admission does.
+func (w jobWorker) checksGatesSkippedNow(payload workflow.JobPayload) bool {
+	paths, err := w.configPaths()
+	if err != nil {
+		return false
+	}
+	reviewConfig, _ := config.LoadReviewConfig(paths)
+	return reviewChecksGatesSkipped(reviewConfig, payload)
 }
 
 func (w jobWorker) recordRetryableRemoteProviderFailure(ctx context.Context, job db.Job, err error) {

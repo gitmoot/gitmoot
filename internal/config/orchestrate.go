@@ -445,12 +445,14 @@ func ReviewConfigErrorsOnlyBlockingSeverity(err error) bool {
 	return seen && onlyBlockingSeverity
 }
 
-// ReviewConfigErrorAffectsRepo reports whether a LoadReviewConfig error can
-// change repo's review policy: a field error in the global [review] section
-// or in repo's own section, or any error that is not a field error. A field
-// error in another repository's section leaves repo's policy as loaded, so a
-// typo there must not fail repo's reviews (#3048).
-func ReviewConfigErrorAffectsRepo(err error, repo string) bool {
+// ReviewConfigErrorAffectsField reports whether a LoadReviewConfig error can
+// change field in repo's effective review policy: a parse error of that field
+// in the global [review] section or in repo's own section, or any error that
+// is not a field error (an unreadable or malformed file). The loader keeps
+// every other field as parsed and falls back per failed field, so a typo in a
+// field the caller does not read, or in another repository's section, must
+// not fail the caller's work (#3048).
+func ReviewConfigErrorAffectsField(err error, repo, field string) bool {
 	affects := false
 	var visit func(error)
 	visit = func(current error) {
@@ -458,7 +460,7 @@ func ReviewConfigErrorAffectsRepo(err error, repo string) bool {
 			return
 		}
 		if fieldErr, ok := current.(*reviewConfigFieldError); ok {
-			if fieldErr.repo == "" || strings.EqualFold(fieldErr.repo, strings.TrimSpace(repo)) {
+			if fieldErr.field == field && (fieldErr.repo == "" || strings.EqualFold(fieldErr.repo, strings.TrimSpace(repo))) {
 				affects = true
 			}
 			return
