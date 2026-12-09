@@ -343,6 +343,10 @@ func (b *ledgeredExecutionBackend) reconcileInventory(ctx context.Context, repor
 			writeLine(b.stdout, "execution backend recovery: provider sandbox %s has no matching ledger row", id)
 			continue
 		}
+		// The exact identity matched: the provider holds this attempt's
+		// sandbox. Recorded before the handle is persisted, so a failed
+		// attachment stays retryable and is never read as absence (#3063).
+		matched[key] = struct{}{}
 		if attempt.SandboxID == nil {
 			if attempt.State == db.ExecBackendAttemptStateReserved {
 				if changed, markErr := b.store.MarkExecBackendAttemptProvisioning(persistCtx, key); markErr != nil || !changed {
@@ -357,7 +361,6 @@ func (b *ledgeredExecutionBackend) reconcileInventory(ctx context.Context, repor
 			attempt.SandboxID = &id
 			attempt.State = db.ExecBackendAttemptStateRunning
 		}
-		matched[key] = struct{}{}
 		if !instance.Reapable {
 			continue
 		}
@@ -385,6 +388,16 @@ func (b *ledgeredExecutionBackend) reconcileInventory(ctx context.Context, repor
 				continue
 			}
 			writeLine(b.stdout, "execution backend recovery: ledger attempt %s/%d/%d was not observed in provider inventory", key.JobID, key.LifecycleGeneration, key.Attempt)
+			// A create that failed or never answered leaves its attempt with
+			// no handle (#3063). Nothing can name it to the provider, so the
+			// provider's own timeout is the only proof that whatever it made
+			// is gone, exactly as for a handled attempt.
+			if !report.InventoryComplete && (attempt.State == db.ExecBackendAttemptStateReserved || execBackendAttemptStateLive(attempt.State)) {
+				if settleErr := b.settleExpiredAbandonedAttempt(persistCtx, attempt); settleErr != nil {
+					reconcileErrs = append(reconcileErrs, settleErr)
+				}
+				continue
+			}
 			if report.InventoryComplete {
 				if changed, markErr := b.store.MarkExecBackendAttemptOrphaned(persistCtx, key); markErr != nil || !changed {
 					reconcileErrs = append(reconcileErrs, errors.Join(fmt.Errorf("mark execution backend attempt %+v orphaned", key), markErr))
@@ -412,7 +425,7 @@ func (b *ledgeredExecutionBackend) reconcileInventory(ctx context.Context, repor
 				continue
 			}
 			if !report.InventoryComplete && execBackendAttemptStateLive(attempt.State) {
-				if settleErr := b.settleExpiredAbandonedAttempt(persistCtx, attempt, id); settleErr != nil {
+				if settleErr := b.settleExpiredAbandonedAttempt(persistCtx, attempt); settleErr != nil {
 					reconcileErrs = append(reconcileErrs, settleErr)
 				}
 				continue
@@ -499,7 +512,9 @@ func execBackendAttemptStateLive(state string) bool {
 // running job, a missing job row or an unparseable TTL keeps the reservation.
 // The write is keyed to the exact (job, generation, attempt), so a live
 // re-provision of the same job is never touched. A per-ID 404 is not consulted.
-func (b *ledgeredExecutionBackend) settleExpiredAbandonedAttempt(ctx context.Context, attempt *db.ExecBackendAttempt, sandboxID string) error {
+// An attempt with no sandbox id is one whose create never returned a handle
+// (#3063).
+func (b *ledgeredExecutionBackend) settleExpiredAbandonedAttempt(ctx context.Context, attempt *db.ExecBackendAttempt) error {
 	key := attempt.ExecBackendAttemptKey
 	enforcer, ok := b.inner.(execbackend.ProviderTTLEnforcer)
 	if !ok {
@@ -527,13 +542,18 @@ func (b *ledgeredExecutionBackend) settleExpiredAbandonedAttempt(ctx context.Con
 	if err != nil || !changed {
 		return errors.Join(fmt.Errorf("settle expired execution backend attempt %+v", key), err)
 	}
-	b.mu.Lock()
-	if b.attempt[sandboxID] == key {
-		delete(b.attempt, sandboxID)
+	subject := "attempt without a sandbox handle"
+	if attempt.SandboxID != nil {
+		sandboxID := *attempt.SandboxID
+		subject = "sandbox " + sandboxID
+		b.mu.Lock()
+		if b.attempt[sandboxID] == key {
+			delete(b.attempt, sandboxID)
+		}
+		b.mu.Unlock()
 	}
-	b.mu.Unlock()
-	message := fmt.Sprintf("execution backend sandbox %s (generation %d, attempt %d) settled destroyed: attempt was %s with job %s %s, absent from provider inventory and past its provider-enforced timeout (ttl_expires_at %s + %s grace); its cost reservation is released",
-		sandboxID, key.LifecycleGeneration, key.Attempt, attempt.State, key.JobID, job.State, ttlExpiresAt.UTC().Format(time.RFC3339), enforcer.ProviderTTLGrace())
+	message := fmt.Sprintf("execution backend %s (generation %d, attempt %d) settled destroyed: attempt was %s with job %s %s, absent from provider inventory and past its provider-enforced timeout (ttl_expires_at %s + %s grace); its cost reservation is released",
+		subject, key.LifecycleGeneration, key.Attempt, attempt.State, key.JobID, job.State, ttlExpiresAt.UTC().Format(time.RFC3339), enforcer.ProviderTTLGrace())
 	writeLine(b.stdout, "execution backend recovery: %s", message)
 	if err := b.store.AddJobEvent(ctx, db.JobEvent{JobID: key.JobID, Kind: "execbackend_expired_attempt_settled", Message: message}); err != nil {
 		return fmt.Errorf("record settled expired execution backend attempt %+v: %w", key, err)
