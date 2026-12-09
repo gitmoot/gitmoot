@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/gitmoot/gitmoot/internal/execbackend"
@@ -65,16 +66,19 @@ const captureReplayScript = `set -- ` + captureDir + `; ` + captureHelperPATH + 
 [ -f "$1/complete" ] && cat "$1/out" && cat "$1/err" >&2`
 
 // captureExecWrappable reports whether the wrapper starts request exactly as
-// envd would: its name cannot read as an option to exec, and a shell passes
-// every entry of its environment on (every name is a shell identifier). Any
-// other request runs unwrapped, as it would without the capture.
+// envd would. It fails safe: anything the shell could change runs unwrapped,
+// as it would without the capture. That is a name exec could read as an
+// option, an environment name that is not a shell identifier (a shell drops
+// it), and a name the shell itself sets or resets at startup
+// (captureShellManagedNames), whose requested value would not reach the
+// command.
 func captureExecWrappable(request e2b.StartRequest) bool {
 	if strings.HasPrefix(request.Name, "-") {
 		return false
 	}
 	for _, entry := range request.Env {
 		name, _, _ := strings.Cut(entry, "=")
-		if name == "" || name[0] >= '0' && name[0] <= '9' {
+		if name == "" || name[0] >= '0' && name[0] <= '9' || slices.Contains(captureShellManagedNames, name) {
 			return false
 		}
 		for i := 0; i < len(name); i++ {
@@ -85,6 +89,20 @@ func captureExecWrappable(request e2b.StartRequest) bool {
 		}
 	}
 	return true
+}
+
+// captureShellManagedNames are the variables a shell used as /bin/sh assigns,
+// resets or drops when it starts or runs a command, so a value the caller
+// requested for one of them may not reach the command through the wrapper.
+// Probed with `env NAME=value sh -c 'exec printenv NAME'`: dash changes IFS,
+// PWD, PPID and OPTIND; busybox also SHLVL; bash PWD, SHLVL, PPID,
+// SHELLOPTS, BASHOPTS, UID, EUID, RANDOM, GROUPS and FUNCNAME. The rest are
+// other shell parameters a shell may set (OLDPWD follows the directory, ENV
+// and BASH_ENV are read at startup).
+var captureShellManagedNames = []string{
+	"IFS", "PWD", "OLDPWD", "SHLVL", "_", "PPID", "OPTIND", "OPTARG", "PS1", "PS2", "PS4", "LINENO",
+	"ENV", "BASH_ENV", "SHELLOPTS", "BASHOPTS", "POSIXLY_CORRECT", "CDPATH",
+	"UID", "EUID", "RANDOM", "GROUPS", "FUNCNAME", "BASHPID", "SECONDS",
 }
 
 // captureExecRequest wraps request so the sandbox keeps a complete copy of its

@@ -703,17 +703,18 @@ func (b *Backend) Exec(ctx context.Context, instance *execbackend.Instance, comm
 	// A command with a live writer streams as it runs, and one the wrapper
 	// would not start exactly as requested (captureExecWrappable) runs
 	// directly: neither is wrapped, and a gap in its stream fails it.
-	if command.Output != nil || !captureExecWrappable(request) {
-		stream, err := envd.Start(ctx, request)
-		if err != nil {
-			return nil, fmt.Errorf("start remote execution command: %w", err)
-		}
-		return stream, nil
+	capture := command.Output == nil && captureExecWrappable(request)
+	outgoing, id := request, ""
+	if capture {
+		id = rand.Text()
+		outgoing = captureExecRequest(request, id)
 	}
-	id := rand.Text()
-	stream, err := envd.Start(ctx, captureExecRequest(request, id))
+	stream, err := envd.Start(ctx, outgoing)
 	if err != nil {
 		return nil, fmt.Errorf("start remote execution command: %w", err)
+	}
+	if !capture {
+		return stream, nil
 	}
 	return &capturedStream{ctx: ctx, envd: envd, request: request, id: id, stream: stream}, nil
 }

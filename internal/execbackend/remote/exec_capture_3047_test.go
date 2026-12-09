@@ -221,6 +221,7 @@ func TestRemoteExecKeepsTheCallersEnvironment(t *testing.T) {
 	}{
 		{"identifier names are wrapped", []string{"d", "p", "ps", "o", "s", "e", "i"}, true},
 		{"a non-identifier name runs unwrapped", []string{"d", "npm_config_example-opt"}, false},
+		{"a name the shell resets runs unwrapped", []string{"d", "IFS", "PWD"}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("TMPDIR", t.TempDir())
