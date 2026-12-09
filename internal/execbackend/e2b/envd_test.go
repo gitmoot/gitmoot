@@ -561,7 +561,7 @@ func readTestEndEvent(t *testing.T, event string) (execbackend.ExecResult, error
 	writeConnectTestFrame(t, &stream, 0, `{"event":{"end":`+event+`}}`)
 	writeConnectTestFrame(t, &stream, connectEndStreamFlag, `{}`)
 	envd := &Envd{credential: EnvdCredential{token: testEnvdToken}}
-	return envd.readStartStream(&stream, StartRequest{Name: "sh"})
+	return envd.readStartStream(context.Background(), &stream, StartRequest{Name: "sh"})
 }
 
 func assertEnvdRequest(t *testing.T, request *http.Request, path, contentType string) {
@@ -738,7 +738,7 @@ func TestEnvdUnknownEndEventCallbackContract(t *testing.T) {
 			}
 			writeConnectTestFrame(t, &stream, connectEndStreamFlag, `{}`)
 
-			_, err = envd.readStartStream(&stream, StartRequest{Name: "sh"})
+			_, err = envd.readStartStream(context.Background(), &stream, StartRequest{Name: "sh"})
 			if test.wantError == "" {
 				if err != nil {
 					t.Fatalf("readStartStream: %v", err)
@@ -761,7 +761,7 @@ func TestEnvdRequiresConnectTerminalFrameAfterProcessEnd(t *testing.T) {
 	writeConnectTestFrame(t, &stream, 0, `{"event":{"end":{"exitCode":0,"exited":true,"status":"exit status 0","error":""}}}`)
 
 	envd := &Envd{credential: EnvdCredential{token: testEnvdToken}}
-	_, err := envd.readStartStream(&stream, StartRequest{Name: "sh"})
+	_, err := envd.readStartStream(context.Background(), &stream, StartRequest{Name: "sh"})
 	if err == nil || !strings.Contains(err.Error(), "without a terminal frame") {
 		t.Fatalf("readStartStream = %v; want missing terminal-frame error", err)
 	}

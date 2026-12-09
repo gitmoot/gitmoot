@@ -652,6 +652,16 @@ type providerHarness struct {
 	// did not land on the exact host commit.
 	syncReportsHEAD string
 
+	// dropStart, when it matches a Start request's args, cuts that Start
+	// stream after half of the process's stdout, the way a provider restart
+	// cut a live review (#3047); Connect then reports only the process end, so
+	// the rest of its output is lost from the stream.
+	dropStart func(args []string) bool
+	detached  *testDetachedProcess
+	// refuseConnect answers Connect with a 404: the process cannot be
+	// reattached, so the run ends with what was streamed before the cut.
+	refuseConnect bool
+
 	workspace string
 	control   *httptest.Server
 	envd      *httptest.Server
@@ -765,6 +775,8 @@ func (h *providerHarness) serveEnvd(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`[]`))
 	case r.Method == http.MethodPost && r.URL.Path == "/process.Process/Start":
 		h.serveStart(w, r)
+	case r.Method == http.MethodPost && r.URL.Path == "/process.Process/Connect":
+		h.serveConnect(w)
 	default:
 		h.t.Errorf("unexpected envd request: %s %s", r.Method, r.URL.String())
 		http.NotFound(w, r)
@@ -794,6 +806,20 @@ func (h *providerHarness) serveStart(w http.ResponseWriter, r *http.Request) {
 	stdout, stderr, exitCode, providerError := h.runProcess(r.Context(), request.Process.Command, request.Process.Args, request.Process.Dir, request.Process.Env)
 	w.Header().Set("Content-Type", "application/connect+json")
 	writeTestConnectJSON(h.t, w, 0, map[string]any{"event": map[string]any{"start": map[string]any{"pid": 42}}})
+	status := fmt.Sprintf("exit status %d", exitCode)
+	h.mu.Lock()
+	drop := h.dropStart != nil && h.dropStart(request.Process.Args)
+	if drop {
+		h.detached = &testDetachedProcess{exitCode: exitCode, status: status, providerError: providerError}
+	}
+	h.mu.Unlock()
+	if drop {
+		if half := stdout[:len(stdout)/2]; len(half) > 0 {
+			writeTestConnectJSON(h.t, w, 0, map[string]any{"event": map[string]any{"data": map[string]any{"stdout": half}}})
+		}
+		w.(http.Flusher).Flush()
+		panic(http.ErrAbortHandler)
+	}
 	const testDataFrameBytes = 1 << 20
 	for len(stdout) > 0 {
 		count := min(len(stdout), testDataFrameBytes)
@@ -805,9 +831,40 @@ func (h *providerHarness) serveStart(w http.ResponseWriter, r *http.Request) {
 		writeTestConnectJSON(h.t, w, 0, map[string]any{"event": map[string]any{"data": map[string]any{"stderr": stderr[:count]}}})
 		stderr = stderr[count:]
 	}
-	status := fmt.Sprintf("exit status %d", exitCode)
 	writeTestConnectJSON(h.t, w, 0, map[string]any{"event": map[string]any{"end": map[string]any{
 		"exitCode": exitCode, "exited": true, "status": status, "error": providerError,
+	}}})
+	writeTestConnectJSON(h.t, w, 2, map[string]any{})
+}
+
+// testDetachedProcess is the end of a process whose Start stream dropStart cut.
+type testDetachedProcess struct {
+	exitCode      int
+	status        string
+	providerError string
+}
+
+// serveConnect reattaches to the process dropStart detached. The process has
+// already ended, so the new stream carries only its end: every byte it wrote
+// after the cut is gone from the stream.
+func (h *providerHarness) serveConnect(w http.ResponseWriter) {
+	h.mu.Lock()
+	detached, refuse := h.detached, h.refuseConnect
+	h.detached = nil
+	h.mu.Unlock()
+	if refuse {
+		http.NotFound(w, nil)
+		return
+	}
+	if detached == nil {
+		h.t.Errorf("Connect with no detached process")
+		http.NotFound(w, nil)
+		return
+	}
+	w.Header().Set("Content-Type", "application/connect+json")
+	writeTestConnectJSON(h.t, w, 0, map[string]any{"event": map[string]any{"start": map[string]any{"pid": 42}}})
+	writeTestConnectJSON(h.t, w, 0, map[string]any{"event": map[string]any{"end": map[string]any{
+		"exitCode": detached.exitCode, "exited": true, "status": detached.status, "error": detached.providerError,
 	}}})
 	writeTestConnectJSON(h.t, w, 2, map[string]any{})
 }

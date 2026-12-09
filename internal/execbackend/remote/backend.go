@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -691,18 +692,31 @@ func (b *Backend) Exec(ctx context.Context, instance *execbackend.Instance, comm
 	}
 	// OnStart is intentionally not forwarded. A sandbox PID checked against host
 	// /proc can alias an unrelated host process and authorize a wrong kill.
-	stream, err := envd.Start(ctx, e2b.StartRequest{
+	request := e2b.StartRequest{
 		Name:           command.Name,
 		Args:           append([]string(nil), command.Args...),
 		Dir:            dir,
 		Env:            append([]string(nil), command.Env...),
 		Output:         command.Output,
 		MaxOutputBytes: command.MaxOutputBytes,
-	})
+	}
+	// A command with a live writer streams as it runs, and one the wrapper
+	// would not start exactly as requested (captureExecWrappable) runs
+	// directly: neither is wrapped, and a gap in its stream fails it.
+	capture := command.Output == nil && captureExecWrappable(request)
+	outgoing, id := request, ""
+	if capture {
+		id = rand.Text()
+		outgoing = captureExecRequest(request, id)
+	}
+	stream, err := envd.Start(ctx, outgoing)
 	if err != nil {
 		return nil, fmt.Errorf("start remote execution command: %w", err)
 	}
-	return stream, nil
+	if !capture {
+		return stream, nil
+	}
+	return &capturedStream{ctx: ctx, envd: envd, request: request, id: id, stream: stream}, nil
 }
 
 func (b *Backend) Cancel(ctx context.Context, instance *execbackend.Instance) error {
