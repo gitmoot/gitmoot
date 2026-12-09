@@ -240,8 +240,18 @@ func stripConfigComment(value string) string {
 	return value
 }
 
+// parseConfigString decodes a TOML string value: a "basic" string with its
+// escapes, or a 'literal' string taken verbatim.
 func parseConfigString(value string) (string, error) {
-	parsed, err := strconv.Unquote(strings.TrimSpace(value))
+	value = strings.TrimSpace(value)
+	if len(value) >= 2 && value[0] == '\'' && value[len(value)-1] == '\'' {
+		inner := value[1 : len(value)-1]
+		if strings.ContainsAny(inner, "'\n") {
+			return "", fmt.Errorf("invalid literal string %s", value)
+		}
+		return inner, nil
+	}
+	parsed, err := strconv.Unquote(value)
 	if err != nil {
 		return "", err
 	}

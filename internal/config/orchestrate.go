@@ -871,8 +871,8 @@ func LoadReviewConfig(paths Paths) (ReviewConfig, error) {
 			cfg.carryRefused = true
 			continue
 		}
-		key, value := item.key, item.value
-		if invalidBackgroundVeto && keyTextNames(key, backgroundPathsKey) {
+		key, value := assignmentKey(item.key), item.value
+		if invalidBackgroundVeto && keyTextNames(item.key, backgroundPathsKey) {
 			// A background_paths setting this reading found in a review
 			// table of a file TOML rejects cannot be read, so the carry is
 			// refused as for any unreadable review setting. Only the

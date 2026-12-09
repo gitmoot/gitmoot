@@ -213,6 +213,18 @@ func tableHeaderKey(s string) (key, rest string, ok bool) {
 	return s[:end], s[end:], end > 0
 }
 
+// assignmentKey is the key of a `key = value` line as TOML reads it: a
+// "basic" or 'literal' key is unquoted, so `"remote_provider" = "e2b"` sets
+// remote_provider. Anything that is not exactly one key is returned trimmed,
+// matching nothing a loader recognizes.
+func assignmentKey(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if key, rest, ok := tableHeaderKey(raw); ok && strings.TrimSpace(rest) == "" {
+		return key
+	}
+	return raw
+}
+
 func malformedTableHeader(line string, array bool) tableHeader {
 	body := strings.TrimLeft(line, "[ \t")
 	if end := strings.IndexByte(body, ']'); end >= 0 {

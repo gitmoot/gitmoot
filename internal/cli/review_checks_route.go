@@ -317,6 +317,12 @@ func (w jobWorker) reviewChecksRoutedPayload(ctx context.Context, job db.Job, pa
 	// instead of being refused as if it had been pinned.
 	derived := payload.ReviewChecksRouteDerived
 	if derived && !route.routed(payload) {
+		// A review that was already remote before the route reached it
+		// keeps the upload boundary it was routed with, as a fixed route
+		// does: clearing first would let a removed policy go unnoticed.
+		if payload.ReviewChecksRouteKeptBackend && payload.ReviewChecksUpload != "" && !uploadPolicyMatches(payload, route.ReviewChecksRoute) {
+			return payload, "", uploadPolicyChangedError(payload.Repo)
+		}
 		clearDerivedReviewChecksRoute(&payload)
 		payload.ReviewChecksRouted = false
 	}

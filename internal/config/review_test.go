@@ -187,6 +187,32 @@ remote_provider = "e2b"
 	}
 }
 
+// A quoted assignment key and a 'literal' string value are plain TOML
+// (#3106, #3107): a quoted pin keeps its repository on E2B, and literal
+// selectors choose AnySandbox and its router preference.
+func TestARemoteSelectorIsReadInEveryTOMLSpelling(t *testing.T) {
+	cfg, err := LoadReviewConfig(writeReviewConfig(t, `
+[review]
+remote_provider = 'anysandbox'
+remote_router_prefer = 'lizard'
+[repos."owner/pinned".review]
+"remote_provider" = "e2b"
+[repos."owner/literal-key".review]
+'remote_provider' = 'e2b'
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if provider, prefer, diag := cfg.RemoteReviewDefault("owner/unset"); provider != RemoteExecProviderAnySandbox || prefer != "lizard" || diag != nil {
+		t.Fatalf("literal fleet default = %q/%q (%v), want anysandbox/lizard", provider, prefer, diag)
+	}
+	for _, repo := range []string{"owner/pinned", "owner/literal-key"} {
+		if provider, prefer, diag := cfg.RemoteReviewDefault(repo); provider != "" || prefer != "" || diag != nil {
+			t.Fatalf("%s quoted pin resolved to %q/%q (%v), want E2B", repo, provider, prefer, diag)
+		}
+	}
+}
+
 // A typo in one repository's selector keeps that repository on E2B and is
 // reported for it alone (#3095 r1): it does not enter the load error, which
 // would reset every repository's review policy and remote admission. An
