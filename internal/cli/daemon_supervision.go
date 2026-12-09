@@ -119,6 +119,7 @@ func runRegisteredRepoSupervisor(ctx context.Context, home string, live *daemonR
 		}
 		sqliteMaintenance := &sqliteMaintenanceState{}
 		designNotes := &designNotesSweepState{}
+		var reviewDeferralsRun time.Time
 		for {
 			if err := receiveSupervisorWorkerError(workerErr); err != nil {
 				return err
@@ -151,6 +152,9 @@ func runRegisteredRepoSupervisor(ctx context.Context, home string, live *daemonR
 				}
 				if err := runDesignNotesSweepOnce(ctx, store, time.Now().UTC(), designNotes, stdout); err != nil {
 					writeLine(stdout, "design notes sweep error: %s", err)
+				}
+				if err := runReviewDeferralFilingsOnce(ctx, store, "", time.Now().UTC(), &reviewDeferralsRun, stdout); err != nil {
+					writeLine(stdout, "review deferral sweep error: %s", err)
 				}
 			}
 			timer := time.NewTimer(wait)
@@ -242,6 +246,7 @@ func runSingleRepoSupervisor(ctx context.Context, home string, d daemon.Daemon, 
 	}
 	sqliteMaintenance := &sqliteMaintenanceState{}
 	designNotes := &designNotesSweepState{}
+	var reviewDeferralsRun time.Time
 	// Bounds the poll-error diagnostics below. The poll interval has no minimum, so a
 	// persistently failing poll would otherwise write an unbounded, perfectly repetitive
 	// stream into the operator's one log -- a diagnostic that drowns the log is a different
@@ -309,6 +314,9 @@ func runSingleRepoSupervisor(ctx context.Context, home string, d daemon.Daemon, 
 		}
 		if err := runDesignNotesSweepOnce(ctx, store, time.Now().UTC(), designNotes, stdout); err != nil {
 			writeLine(stdout, "design notes sweep error: %s", err)
+		}
+		if err := runReviewDeferralFilingsOnce(ctx, store, d.Repo.FullName(), time.Now().UTC(), &reviewDeferralsRun, stdout); err != nil {
+			writeLine(stdout, "review deferral sweep error: %s", err)
 		}
 		// Read the warm-reloadable poll interval each cycle (#577) so a SIGHUP
 		// change takes effect on the next tick. Fall back to the historical 30s

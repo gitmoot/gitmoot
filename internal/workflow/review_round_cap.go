@@ -21,10 +21,12 @@ import (
 // a prior ledger finding discharges that uid at the deferring head only, through
 // the merge gate's own verdict selection (stopRoundDischarges).
 //
-// DEFERRED MEANS FILED. The issue is filed BEFORE the verdict's terminal write,
-// and a finding whose issue could not be filed is not deferred: it keeps
-// blocking. So no finding can be dropped from the merge gate without landing in
-// GitHub, and nothing has to be retried after the review settles.
+// DEFERRED MEANS FILED OR RECEIPTED. The issue is filed BEFORE the verdict's
+// terminal write. A finding whose issue GitHub would not take yet is deferred
+// against a local receipt that the daemon retries (#3085,
+// review_deferral_filings.go); only a finding with neither an issue nor a
+// stored receipt keeps blocking. So no finding can be dropped from the merge
+// gate without a durable record of where it is owed.
 //
 // A round is a review at a new head of the same pull request, so split parts,
 // several reviewers and re-runs at one head all count as one round.
@@ -52,16 +54,19 @@ type ReviewRoundCap struct {
 	// empty value is the decision, not a missing one.
 	Severity string `json:"severity"`
 	// Deferred lists the indices into Findings that no longer block, and
-	// Issues the follow-up issue filed for each, in the same order.
+	// Issues the record of each, in the same order: the follow-up issue URL,
+	// or ReviewDeferralReceiptPrefix+uid when GitHub refused the issue and a
+	// local receipt holds it until the daemon files it (#3085).
 	Deferred []int    `json:"deferred"`
 	Issues   []string `json:"issues"`
 }
 
 // FiledIssues is the stamp's one reading of its Deferred/Issues pairs: finding
-// index to filed issue URL. The FIRST pair naming an index decides it, and a
-// blank or missing URL means not filed: a deferral without its issue is not a
-// deferral, so every reader that relaxes a finding on the stamp's word reads
-// this map. A nil or empty stamp gives an empty map.
+// index to its record, a filed issue URL or a local receipt (#3085). The
+// FIRST pair naming an index decides it, and a blank or missing record means
+// not deferred: a deferral without its issue or receipt is not a deferral, so
+// every reader that relaxes a finding on the stamp's word reads this map. A
+// nil or empty stamp gives an empty map.
 func (c *ReviewRoundCap) FiledIssues() map[int]string {
 	filed := map[int]string{}
 	if c == nil {
@@ -178,17 +183,19 @@ func (m Mailbox) stampReviewRoundCap(ctx context.Context, job db.Job, payload *J
 		body := fmt.Sprintf("Review round %d of pull request #%d in %s reached the round cap (%d), so this %s finding did not block the merge: it is not P0, does not continue an earlier finding, and the reviewer marked it as already present before the change since the previously reviewed head.\n\n- Pull request: #%d\n- Reviewed head: `%s`\n- Review job: `%s`\n- Severity: %s\n- Location: %s\n\n%s\n",
 			round, payload.PullRequest, payload.Repo, capLimit, finding.severity,
 			payload.PullRequest, payload.HeadSHA, job.ID, finding.severity, finding.location, finding.detail)
-		url, err := m.reviewFollowUpIssue(ctx, FollowUpIssue{Repo: payload.Repo, UID: followUpIssueUID(uidPrefix, candidate.index),
-			Title: title, Body: body, Labels: labels, RequireLabels: true})
-		if err == nil && strings.TrimSpace(url) == "" {
-			err = errFollowUpIssueNoURL
-		}
+		request := FollowUpIssue{Repo: payload.Repo, UID: followUpIssueUID(uidPrefix, candidate.index),
+			Title: title, Body: body, Labels: labels, RequireLabels: true}
+		url, err := fileFollowUpIssue(ctx, m.reviewFollowUpIssue, request)
 		if err != nil {
-			split.keepBlocking(candidate.severity, candidate.rank)
-			unfiled.keepBlocking(candidate.severity, candidate.rank)
-			_ = m.addEvent(ctx, job.ID, ReviewRoundCapFilingFailedEventKind, fmt.Sprintf(
-				"finding[%d] keeps blocking: its follow-up issue could not be filed: %v", candidate.index, err))
-			continue
+			receipt, storeErr := m.deferWithReceipt(ctx, job, payload.PullRequest, request, err)
+			if storeErr != nil {
+				split.keepBlocking(candidate.severity, candidate.rank)
+				unfiled.keepBlocking(candidate.severity, candidate.rank)
+				_ = m.addEvent(ctx, job.ID, ReviewRoundCapFilingFailedEventKind, fmt.Sprintf(
+					"finding[%d] keeps blocking: its follow-up issue could not be filed (%v) and no receipt could be stored: %v", candidate.index, err, storeErr))
+				continue
+			}
+			url = receipt
 		}
 		stamp.Deferred = append(stamp.Deferred, candidate.index)
 		stamp.Issues = append(stamp.Issues, url)
@@ -204,14 +211,14 @@ func (m Mailbox) stampReviewRoundCap(ctx context.Context, job db.Job, payload *J
 		blocking = "none"
 	}
 	_ = m.addEvent(ctx, job.ID, ReviewRoundCapAppliedEventKind, fmt.Sprintf(
-		"review round %d reached the round cap %d: %d finding(s) deferred to follow-up issues %s; highest still-blocking severity %s",
-		round, capLimit, len(stamp.Deferred), strings.Join(stamp.Issues, " "), blocking))
+		"review round %d reached the round cap %d: %d finding(s) deferred to follow-up issues %s%s; highest still-blocking severity %s",
+		round, capLimit, len(stamp.Deferred), strings.Join(stamp.Issues, " "), deferralReceiptNote(stamp.Issues...), blocking))
 	if role != "" && strings.TrimSpace(payload.WorkflowID) != "" {
 		_, _ = m.store.InsertWorkflowNote(ctx, db.WorkflowNote{
 			WorkflowID: payload.WorkflowID,
 			Author:     "gitmoot",
-			Body: fmt.Sprintf("Review round %d of %s#%d at %s reached the round cap: %d finding(s) did not block and were filed as follow-up issues: %s. Review job %s.",
-				round, payload.Repo, payload.PullRequest, payload.HeadSHA, len(stamp.Issues), strings.Join(stamp.Issues, " "), job.ID),
+			Body: fmt.Sprintf("Review round %d of %s#%d at %s reached the round cap: %d finding(s) did not block and were filed as follow-up issues or recorded locally: %s%s. Review job %s.",
+				round, payload.Repo, payload.PullRequest, payload.HeadSHA, len(stamp.Issues), strings.Join(stamp.Issues, " "), deferralReceiptNote(stamp.Issues...), job.ID),
 			Repo:            payload.Repo,
 			AddressedTarget: role,
 		})
@@ -220,8 +227,9 @@ func (m Mailbox) stampReviewRoundCap(ctx context.Context, job db.Job, payload *J
 
 // stampReviewStopRound applies the stop-round stage: every open finding that is
 // neither P0 nor marked regression_vs_base: true is deferred into ONE follow-up
-// issue linked from the PR. If that issue cannot be filed, every candidate
-// keeps blocking.
+// issue linked from the PR. If GitHub refuses that issue, the candidates are
+// deferred against a local receipt the daemon retries (#3085); only a receipt
+// that cannot be stored leaves every candidate blocking.
 func (m Mailbox) stampReviewStopRound(ctx context.Context, job db.Job, payload *JobPayload, round, capLimit, stopLimit int, role string, labels []string, uidPrefix string) {
 	split, ok := classifyStopRoundFindings(payload.Result)
 	if !ok {
@@ -240,7 +248,7 @@ func (m Mailbox) stampReviewStopRound(ctx context.Context, job db.Job, payload *
 			fmt.Fprintf(&body, "\n%s\n", finding.detail)
 		}
 	}
-	url, err := m.reviewFollowUpIssue(ctx, FollowUpIssue{
+	request := FollowUpIssue{
 		Repo:   payload.Repo,
 		UID:    uidPrefix + ":stop",
 		Title:  title,
@@ -249,19 +257,21 @@ func (m Mailbox) stampReviewStopRound(ctx context.Context, job db.Job, payload *
 		// A receipt requires the labels (#2821): a reused issue without them,
 		// or a creation whose labelling failed, is a failed filing.
 		RequireLabels: true,
-	})
-	if err == nil && strings.TrimSpace(url) == "" {
-		err = errFollowUpIssueNoURL
 	}
+	url, err := fileFollowUpIssue(ctx, m.reviewFollowUpIssue, request)
 	if err != nil {
-		unfiled := roundCapSplit{rank: len(reviewseverity.Values)}
-		for _, candidate := range split.candidates {
-			unfiled.keepBlocking(candidate.severity, candidate.rank)
+		receipt, storeErr := m.deferWithReceipt(ctx, job, payload.PullRequest, request, err)
+		if storeErr != nil {
+			unfiled := roundCapSplit{rank: len(reviewseverity.Values)}
+			for _, candidate := range split.candidates {
+				unfiled.keepBlocking(candidate.severity, candidate.rank)
+			}
+			_ = m.addEvent(ctx, job.ID, ReviewRoundCapFilingFailedEventKind, fmt.Sprintf(
+				"%d finding(s) keep blocking: stop-round follow-up issue could not be filed (%v) and no receipt could be stored: %v", len(split.candidates), err, storeErr))
+			requireBlockingVerdict(ctx, m, job.ID, payload.Result, unfiled)
+			return
 		}
-		_ = m.addEvent(ctx, job.ID, ReviewRoundCapFilingFailedEventKind, fmt.Sprintf(
-			"%d finding(s) keep blocking: stop-round follow-up issue could not be filed: %v", len(split.candidates), err))
-		requireBlockingVerdict(ctx, m, job.ID, payload.Result, unfiled)
-		return
+		url = receipt
 	}
 	stamp := &ReviewRoundCap{Round: round, Cap: capLimit, Stop: stopLimit, Severity: split.severity}
 	for _, candidate := range split.candidates {
@@ -274,14 +284,14 @@ func (m Mailbox) stampReviewStopRound(ctx context.Context, job db.Job, payload *
 		blocking = "none"
 	}
 	_ = m.addEvent(ctx, job.ID, ReviewRoundCapAppliedEventKind, fmt.Sprintf(
-		"review round %d reached the stop round %d: %d finding(s) deferred to follow-up issue %s; highest still-blocking severity %s",
-		round, stopLimit, len(stamp.Deferred), url, blocking))
+		"review round %d reached the stop round %d: %d finding(s) deferred to follow-up issue %s%s; highest still-blocking severity %s",
+		round, stopLimit, len(stamp.Deferred), url, deferralReceiptNote(url), blocking))
 	if role != "" && strings.TrimSpace(payload.WorkflowID) != "" {
 		_, _ = m.store.InsertWorkflowNote(ctx, db.WorkflowNote{
 			WorkflowID: payload.WorkflowID,
 			Author:     "gitmoot",
-			Body: fmt.Sprintf("Review round %d of %s#%d at %s reached the stop round: %d finding(s) did not block and were filed as follow-up issue %s. Review job %s.",
-				round, payload.Repo, payload.PullRequest, payload.HeadSHA, len(stamp.Deferred), url, job.ID),
+			Body: fmt.Sprintf("Review round %d of %s#%d at %s reached the stop round: %d finding(s) did not block and were filed as follow-up issue (or recorded locally) %s%s. Review job %s.",
+				round, payload.Repo, payload.PullRequest, payload.HeadSHA, len(stamp.Deferred), url, deferralReceiptNote(url), job.ID),
 			Repo:            payload.Repo,
 			AddressedTarget: role,
 		})
