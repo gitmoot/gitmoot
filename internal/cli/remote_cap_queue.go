@@ -53,11 +53,7 @@ func newRemoteCapQueue() *remoteCapQueue {
 func (q *remoteCapQueue) wait(provider, jobID string, at time.Time) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	for other, byJob := range q.waiters {
-		if other != provider {
-			delete(byJob, jobID)
-		}
-	}
+	q.dropOtherProvidersLocked(provider, jobID)
 	byJob := q.waiters[provider]
 	if byJob == nil {
 		byJob = map[string]*remoteCapWaiter{}
@@ -71,6 +67,16 @@ func (q *remoteCapQueue) wait(provider, jobID string, at time.Time) {
 	waiter.lastRefusal = at
 }
 
+// dropOtherProvidersLocked keeps jobID in at most provider's line: a job
+// waits on one provider at a time. q.mu must be held.
+func (q *remoteCapQueue) dropOtherProvidersLocked(provider, jobID string) {
+	for other, byJob := range q.waiters {
+		if other != provider {
+			delete(byJob, jobID)
+		}
+	}
+}
+
 // claim holds jobID's place while its worker prepares the source and reaches
 // the reservation, up to remoteCapClaimHoldBound; release ends the hold. A job
 // with no live place is unaffected, and an expired place is dropped rather
@@ -79,11 +85,7 @@ func (q *remoteCapQueue) wait(provider, jobID string, at time.Time) {
 func (q *remoteCapQueue) claim(provider, jobID string, now time.Time, window time.Duration) (release func()) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	for other, byJob := range q.waiters {
-		if other != provider {
-			delete(byJob, jobID)
-		}
-	}
+	q.dropOtherProvidersLocked(provider, jobID)
 	waiter := q.waiters[provider][jobID]
 	if waiter == nil {
 		return func() {}

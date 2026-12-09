@@ -109,24 +109,6 @@ func TestRemoteCapQueueDropsAPlaceOnAProviderItLeft(t *testing.T) {
 	}
 }
 
-// #3079 r4: a review whose route moved provisions on its new provider while
-// it still held a place on the old one; provisioning drops that place, so it
-// no longer holds a slot back from the old provider's newcomers.
-func TestProvisionedReviewLeavesItsOldProvidersLine(t *testing.T) {
-	const old, jobID = "reroute-old-cloud", "rerouted-review"
-	ctx, worker := queuedListingFixture(t, 0, 0)
-	now := time.Now()
-	remoteCapWaiters.wait(old, jobID, now)
-	t.Cleanup(func() { remoteCapWaiters.leaveAll(jobID) })
-	worker.clearRemoteReviewCapWait(ctx, db.Job{ID: jobID}, "reroute-new-cloud")
-	headroom := -1
-	stop := errors.New("probe")
-	_ = remoteCapWaiters.reserve(old, "newcomer", now, remoteReviewCapWaitLiveWindow(), func(h int) error { headroom = h; return stop })
-	if headroom != 0 {
-		t.Fatalf("after provisioning elsewhere the review still holds %d place(s) on its old provider", headroom)
-	}
-}
-
 // The ledger reserves every dollar-capped provision through its queue.
 func TestLedgerProvisionLeavesTheLastSlotToAnOlderWaiter(t *testing.T) {
 	ctx := context.Background()

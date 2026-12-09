@@ -48,6 +48,11 @@ const remoteReviewCapWaitDefaultBound = time.Hour
 
 var remoteReviewCapWaitNow = func() time.Time { return time.Now().UTC() }
 
+// remoteCapQueueNow is the process-local queue's clock. It keeps Go's
+// monotonic reading, which UTC() strips, so a wall-clock step cannot make a
+// stale place count again or stretch a claim past its bound (#3079 r6).
+var remoteCapQueueNow = time.Now
+
 // waitForRemoteReviewCapacity is called when provisioning an admitted remote
 // review failed. If the cause is a full provider cap (or, for sandboxd, no
 // reported capacity or a create refused with 409), it returns the admitted
@@ -109,7 +114,7 @@ func (w jobWorker) waitForRemoteReviewCapacity(ctx context.Context, job db.Job, 
 	// Sandboxd reservations do not consume cloud places, so their waits stay
 	// out of the queue.
 	if !sandboxd {
-		remoteCapWaiters.wait(provider, job.ID, now)
+		remoteCapWaiters.wait(provider, job.ID, remoteCapQueueNow())
 	} else {
 		remoteCapWaiters.leaveAll(job.ID)
 	}
@@ -135,9 +140,6 @@ func remoteReviewCapacityWaitCause(cause error, sandboxd bool) bool {
 // it removes the hold and the wait start, so a later retry of this job waits
 // against a fresh bound, and records how long the review waited.
 func (w jobWorker) clearRemoteReviewCapWait(ctx context.Context, job db.Job, provider string) {
-	// The review holds a slot now: a place it kept on any provider, including
-	// one it waited on before its route moved, holds nothing back any more.
-	remoteCapWaiters.leaveAll(job.ID)
 	latest, err := w.Store.GetJob(ctx, job.ID)
 	if err != nil || latest.LifecycleGeneration != job.LifecycleGeneration {
 		return

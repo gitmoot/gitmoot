@@ -118,6 +118,16 @@ func TestChecksRoutedReviewWaitsForFullCapThenIsAdmitted(t *testing.T) {
 	if f.backend.provisionCalls != 2 {
 		t.Fatalf("provision calls = %d; want the waiting review admitted again", f.backend.provisionCalls)
 	}
+	// That retry failed for another reason and was not requeued for
+	// capacity, so it must not keep holding a place (#3079 r6).
+	remoteCapWaiters.mu.Lock()
+	for name, byJob := range remoteCapWaiters.waiters {
+		if byJob[f.job.ID] != nil {
+			remoteCapWaiters.mu.Unlock()
+			t.Fatalf("a review that failed without a capacity requeue still holds a place on %s", name)
+		}
+	}
+	remoteCapWaiters.mu.Unlock()
 	events, err = f.store.ListJobEvents(f.ctx, f.job.ID)
 	if err != nil {
 		t.Fatal(err)

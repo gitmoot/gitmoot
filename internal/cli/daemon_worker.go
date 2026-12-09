@@ -1008,6 +1008,7 @@ func (w jobWorker) run(ctx context.Context, job db.Job) (returnErr error) {
 		return w.recordRemoteReviewAdmissionRefusal(ctx, job, admissionErr)
 	}
 	runCtx := ctx
+	requeuedForCapacity := false
 	stopRun := func() {}
 	if remoteReviewAdmitted {
 		// Admission claimed exactly this generation (ClaimRunningJobAtGeneration).
@@ -1018,8 +1019,16 @@ func (w jobWorker) run(ctx context.Context, job db.Job) (returnErr error) {
 		defer stopRun()
 		// A capacity waiter keeps its place in line while it prepares its
 		// source and reaches the reservation, for a bounded time (#3079).
-		releaseCapPlace := remoteCapWaiters.claim(execConfig.Provider, job.ID, remoteReviewCapWaitNow(), remoteReviewCapWaitLiveWindow())
-		defer releaseCapPlace()
+		// The place outlives this lifecycle only when it goes back to the
+		// queue for capacity; any other end drops it, so a review that failed
+		// for another reason holds no slot back (#3079 r6).
+		releaseCapPlace := remoteCapWaiters.claim(execConfig.Provider, job.ID, remoteCapQueueNow(), remoteReviewCapWaitLiveWindow())
+		defer func() {
+			releaseCapPlace()
+			if !requeuedForCapacity {
+				remoteCapWaiters.leaveAll(job.ID)
+			}
+		}()
 	}
 	// Acquire the execution-backend lifecycle only after checkout validation and
 	// runtime-session admission. The instance then survives every Mailbox repair
@@ -1040,6 +1049,7 @@ func (w jobWorker) run(ctx context.Context, job db.Job) (returnErr error) {
 		if remoteReviewAdmitted {
 			requeued, expired := w.waitForRemoteReviewCapacity(ctx, job, execConfig.Provider, jobTimeout, lifecycleErr)
 			if requeued {
+				requeuedForCapacity = true
 				return nil
 			}
 			if expired != nil {
