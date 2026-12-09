@@ -37,6 +37,9 @@ type ledgeredExecutionBackend struct {
 	// capacity, set only for sandboxd, replaces cost on every provision with
 	// the policy derived from the gateway's reported capacity (sandboxd #30).
 	capacity *sandboxdCapacitySource
+	// capQueue orders this provider's capacity waiters (#3079). Every
+	// dollar-capped provision reserves through it.
+	capQueue *remoteCapQueue
 
 	mu      sync.Mutex
 	attempt map[string]db.ExecBackendAttemptKey
@@ -76,6 +79,7 @@ func newLedgeredExecutionBackend(store *db.Store, inner execbackend.ExecutionBac
 		cost:            cost,
 		now:             time.Now,
 		attempt:         make(map[string]db.ExecBackendAttemptKey),
+		capQueue:        remoteCapWaiters,
 	}, nil
 }
 
@@ -105,20 +109,35 @@ func (b *ledgeredExecutionBackend) Provision(ctx context.Context, scope execback
 		}
 		cost, template = policy, b.capacity.template
 	}
-	if err := b.store.ReserveExecBackendAttempt(ctx, db.ExecBackendAttemptReservation{
-		ExecBackendAttemptKey: key,
-		Provider:              b.provider,
-		DaemonFencingToken:    b.fencingToken,
-		BootID:                b.bootID,
-		TTLExpiresAt:          b.now().UTC().Add(scope.TTL),
-		// The WORST-CASE cost of this attempt, reserved before the provider is
-		// called. It is deliberately not an estimate refined later: the whole
-		// point of reserving before provisioning is that parallel legs contend
-		// on a bound that is already pessimistic.
-		CostReservedUSD: cost.PerAttemptUSD,
-		Template:        template,
-	}, cost); err != nil {
-		return nil, fmt.Errorf("reserve execution backend attempt: %w", err)
+	reserve := func(headroom int) error {
+		return b.store.ReserveExecBackendAttempt(ctx, db.ExecBackendAttemptReservation{
+			ExecBackendAttemptKey: key,
+			Provider:              b.provider,
+			DaemonFencingToken:    b.fencingToken,
+			BootID:                b.bootID,
+			TTLExpiresAt:          b.now().UTC().Add(scope.TTL),
+			// The WORST-CASE cost of this attempt, reserved before the provider is
+			// called. It is deliberately not an estimate refined later: the whole
+			// point of reserving before provisioning is that parallel legs contend
+			// on a bound that is already pessimistic.
+			CostReservedUSD: cost.PerAttemptUSD,
+			Template:        template,
+			Headroom:        headroom,
+		}, cost)
+	}
+	var reserveErr error
+	if b.capacity == nil && b.capQueue != nil {
+		// A dollar-capped provider's slots fit any of its waiters, so the
+		// older ones are served first (#3079). sandboxd's per-template
+		// capacity does not, and keeps first-come admission.
+		reserveErr = b.capQueue.reserve(b.provider, key.JobID, b.now(), remoteReviewCapWaitLiveWindow(), func(id string) bool {
+			return remoteCapWaiterCompetes(ctx, b.store, id, b.provider)
+		}, reserve)
+	} else {
+		reserveErr = reserve(0)
+	}
+	if reserveErr != nil {
+		return nil, fmt.Errorf("reserve execution backend attempt: %w", reserveErr)
 	}
 	changed, err := b.store.MarkExecBackendAttemptProvisioning(ctx, key)
 	if err != nil || !changed {
@@ -213,6 +232,10 @@ func (b *ledgeredExecutionBackend) teardown(ctx context.Context, instance *execb
 	key, tracked := b.keyFor(instance)
 	var ledgerErrs []error
 	if tracked {
+		// While this delete is in flight the reaper must not send its own: the
+		// loser would see a 404, which proves nothing (#3079).
+		execBackendTeardowns.add(key)
+		defer execBackendTeardowns.remove(key)
 		if _, err := b.store.MarkExecBackendAttemptCollecting(context.WithoutCancel(ctx), key); err != nil {
 			ledgerErrs = append(ledgerErrs, fmt.Errorf("mark execution backend attempt collecting for teardown: %w", err))
 		}
@@ -319,6 +342,7 @@ func (b *ledgeredExecutionBackend) reconcileInventory(ctx context.Context, repor
 	observed := make(map[string]struct{}, len(report.Inventory))
 	matched := make(map[db.ExecBackendAttemptKey]struct{}, len(report.Inventory))
 	destroyed := make(map[string]struct{}, len(report.Destroyed))
+	retriedTeardown := make(map[db.ExecBackendAttemptKey]struct{})
 	for _, id := range report.Destroyed {
 		destroyed[strings.TrimSpace(id)] = struct{}{}
 	}
@@ -360,6 +384,27 @@ func (b *ledgeredExecutionBackend) reconcileInventory(ctx context.Context, repor
 			}
 			attempt.SandboxID = &id
 			attempt.State = db.ExecBackendAttemptStateRunning
+		}
+		// A destroying attempt of this process whose delete is not in flight
+		// had its teardown fail (a provider 502/503). Its owner decided the
+		// teardown and its exact identity matched, so the delete is retried
+		// even though the owner (this daemon) is alive; before, the row held
+		// a cap slot until its TTL ran out (#3079). The reaper takes the
+		// teardown marker first and then re-reads the row, so an owner that
+		// finished its delete after this pass listed the attempts is seen as
+		// destroyed and not sent a second, inconclusive DELETE.
+		if attempt.State == db.ExecBackendAttemptStateDestroying && attempt.DaemonFencingToken == b.fencingToken && execBackendTeardowns.tryAdd(key) {
+			defer execBackendTeardowns.remove(key)
+			current, getErr := b.store.GetExecBackendAttempt(persistCtx, key)
+			if getErr != nil {
+				reconcileErrs = append(reconcileErrs, fmt.Errorf("re-read execution backend attempt %+v before retrying its teardown: %w", key, getErr))
+				continue
+			}
+			if current.State != db.ExecBackendAttemptStateDestroying || current.DaemonFencingToken != b.fencingToken {
+				continue
+			}
+			instance.Reapable = true
+			retriedTeardown[key] = struct{}{}
 		}
 		if !instance.Reapable {
 			continue
@@ -409,8 +454,14 @@ func (b *ledgeredExecutionBackend) reconcileInventory(ctx context.Context, repor
 		if _, ok := matched[key]; ok {
 			if _, gone := destroyed[id]; gone {
 				// Only a provider-confirmed deletion of this exact allocation
-				// releases its reservation; no billed amount was reported.
-				if changed, markErr := b.store.MarkExecBackendAttemptReconciledDestroyed(persistCtx, key, nil); markErr != nil || !changed {
+				// releases its reservation. A retried teardown of this
+				// process's own attempt records its runtime cost, as the
+				// owner's teardown would have; other reaps report none.
+				var actual *float64
+				if _, retried := retriedTeardown[key]; retried {
+					actual = b.actualCostUSD(persistCtx, key)
+				}
+				if changed, markErr := b.store.MarkExecBackendAttemptReconciledDestroyed(persistCtx, key, actual); markErr != nil || !changed {
 					reconcileErrs = append(reconcileErrs, errors.Join(fmt.Errorf("mark reaped execution backend attempt %+v destroyed", key), markErr))
 				}
 			}

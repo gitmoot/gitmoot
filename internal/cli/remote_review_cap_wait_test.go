@@ -73,6 +73,25 @@ func TestChecksRoutedReviewWaitsForFullCapThenIsAdmitted(t *testing.T) {
 	if held["blocker_retry_at"] == nil || held["remote_cap_wait_since"] == nil {
 		t.Fatalf("waiting payload has no hold: %v", held)
 	}
+	// The refusal takes a place in its provider's line, so a newcomer's
+	// reservation there leaves it room (#3079).
+	provider := ""
+	remoteCapWaiters.mu.Lock()
+	for name, byJob := range remoteCapWaiters.waiters {
+		if byJob[f.job.ID] != nil {
+			provider = name
+		}
+	}
+	remoteCapWaiters.mu.Unlock()
+	if provider == "" {
+		t.Fatal("cap-refused review holds no place in any provider's line")
+	}
+	headroom := -1
+	probe := errors.New("probe")
+	_ = remoteCapWaiters.reserve(provider, "newcomer-probe", time.Now(), remoteReviewCapWaitLiveWindow(), nil, func(h int) error { headroom = h; return probe })
+	if headroom < 1 {
+		t.Fatalf("a newcomer on %s leaves %d places; want room for the cap-refused review", provider, headroom)
+	}
 	if !queuedJobBlockerHeld(waiting, time.Now()) {
 		t.Fatal("waiting review is not held from the next scheduler tick")
 	}
@@ -99,6 +118,16 @@ func TestChecksRoutedReviewWaitsForFullCapThenIsAdmitted(t *testing.T) {
 	if f.backend.provisionCalls != 2 {
 		t.Fatalf("provision calls = %d; want the waiting review admitted again", f.backend.provisionCalls)
 	}
+	// That retry failed for another reason and was not requeued for
+	// capacity, so it must not keep holding a place (#3079 r6).
+	remoteCapWaiters.mu.Lock()
+	for name, byJob := range remoteCapWaiters.waiters {
+		if byJob[f.job.ID] != nil {
+			remoteCapWaiters.mu.Unlock()
+			t.Fatalf("a review that failed without a capacity requeue still holds a place on %s", name)
+		}
+	}
+	remoteCapWaiters.mu.Unlock()
 	events, err = f.store.ListJobEvents(f.ctx, f.job.ID)
 	if err != nil {
 		t.Fatal(err)

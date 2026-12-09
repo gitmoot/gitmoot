@@ -301,6 +301,7 @@ func (w jobWorker) persistReviewRoute(ctx context.Context, job db.Job, payload w
 		return job, payload, false, nil
 	}
 	job.Payload = string(encoded)
+	remoteCapWaiters.keepOnly(queuedJobRemoteLane(job), job.ID)
 	return job, payload, true, nil
 }
 

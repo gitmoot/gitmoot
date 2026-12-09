@@ -33,6 +33,15 @@ const (
 // before its next reservation attempt. It is a variable for tests.
 var remoteReviewCapWaitRetryInterval = 30 * time.Second
 
+// remoteReviewCapWaitLiveWindow is how long after its last cap refusal an
+// idle waiter keeps its place in line (#3079). A waiter refused again renews
+// it every retry interval, so four intervals tolerate a slow scheduler tick,
+// while a waiter that stopped retrying (rerouted, cancelled, failed) drops out
+// within about two minutes instead of holding later reviews back.
+func remoteReviewCapWaitLiveWindow() time.Duration {
+	return 4 * remoteReviewCapWaitRetryInterval
+}
+
 // remoteReviewCapWaitDefaultBound bounds the wait when the job has no
 // resolved timeout.
 const remoteReviewCapWaitDefaultBound = time.Hour
@@ -70,6 +79,7 @@ func (w jobWorker) waitForRemoteReviewCapacity(ctx context.Context, job db.Job, 
 	}
 	waited := now.Sub(since)
 	if waited >= bound {
+		remoteCapWaiters.leaveAll(job.ID)
 		return false, fmt.Errorf("remote review waited %s for %s capacity, its bound (the job timeout %s), and the provider cap is still full: %w",
 			waited.Round(time.Second), provider, bound, cause)
 	}
@@ -92,6 +102,18 @@ func (w jobWorker) waitForRemoteReviewCapacity(ctx context.Context, job db.Job, 
 		job.LifecycleGeneration, string(workflow.JobQueued), string(encoded), event)
 	if err != nil || !moved {
 		return false, nil
+	}
+	// Its place in line lives in this process only: it dates from the
+	// review's first refusal on this provider here, and a restart starts the
+	// line afresh, as before the queue existed (#3079 r4 cut the restore).
+	// Sandboxd reservations do not consume cloud places, so their waits stay
+	// out of the queue.
+	if !sandboxd {
+		// time.Now, not UTC(): the monotonic reading keeps a wall-clock step
+		// from reviving a stale place (#3079 r6).
+		remoteCapWaiters.wait(provider, job.ID, time.Now())
+	} else {
+		remoteCapWaiters.leaveAll(job.ID)
 	}
 	writeLine(w.Stdout, "job %s: %s capacity full, review queued until %s: %v", job.ID, provider, retryAt.Format(time.RFC3339), cause)
 	return true, nil

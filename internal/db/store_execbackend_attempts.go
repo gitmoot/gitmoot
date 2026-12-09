@@ -44,6 +44,11 @@ type ExecBackendAttemptReservation struct {
 	// Template is the template this attempt provisions. A capacity-only
 	// policy with MaxConcurrentTemplate bounds attempts of the same template.
 	Template string
+	// Headroom is how many further attempts this reservation must leave
+	// room for under the provider's dollar and concurrency caps: the older
+	// capacity waiters the caller serves first (#3079). Zero reserves against
+	// the caps alone.
+	Headroom int
 }
 
 // ExecBackendAttempt is one durable execution-backend lifecycle row. SandboxID
@@ -147,6 +152,9 @@ func (s *Store) ReserveExecBackendAttempt(ctx context.Context, reservation ExecB
 	concurrency := "1=1"
 	templateConcurrency := "1=1"
 	dollar := "1=1"
+	if reservation.Headroom < 0 {
+		return errors.New("execution backend reservation headroom must be non-negative")
+	}
 	args := []any{
 		reservation.JobID, reservation.Attempt, reservation.LifecycleGeneration,
 		reservation.Provider, reservation.DaemonFencingToken, reservation.BootID,
@@ -155,16 +163,16 @@ func (s *Store) ReserveExecBackendAttempt(ctx context.Context, reservation ExecB
 	}
 	if !policy.CapacityOnly {
 		dollar = `(SELECT COALESCE(SUM(cost_reserved_usd), 0) FROM execbackend_attempts
-			WHERE provider = ? AND state IN (` + marks + `)) + ? <= ?`
+			WHERE provider = ? AND state IN (` + marks + `)) + ? * (1 + ?) <= ?`
 		args = append(args, reservation.Provider)
 		args = append(args, stateArgs...)
-		args = append(args, reservation.CostReservedUSD, policy.MaxReservedUSD)
+		args = append(args, reservation.CostReservedUSD, reservation.Headroom, policy.MaxReservedUSD)
 	}
 	if policy.MaxConcurrent > 0 {
-		concurrency = `(SELECT COUNT(*) FROM execbackend_attempts WHERE provider = ? AND state IN (` + marks + `)) + 1 <= ?`
+		concurrency = `(SELECT COUNT(*) FROM execbackend_attempts WHERE provider = ? AND state IN (` + marks + `)) + 1 + ? <= ?`
 		args = append(args, reservation.Provider)
 		args = append(args, stateArgs...)
-		args = append(args, policy.MaxConcurrent)
+		args = append(args, reservation.Headroom, policy.MaxConcurrent)
 	}
 	// A worker serving two templates counts in both templates' totals, so the
 	// per-template bound alone would over-admit; it narrows the provider-wide
@@ -210,7 +218,8 @@ func (s *Store) ReserveExecBackendAttempt(ctx context.Context, reservation ExecB
 		FROM execbackend_attempts WHERE provider = ? AND state IN (`+marks+`)`, append([]any{reservation.Provider}, stateArgs...)...).Scan(&refusal.ReservedUSD); err != nil && refusal.OperandsErr == nil {
 		refusal.OperandsErr = err
 	}
-	if policy.MaxConcurrent > 0 && refusal.LiveCount+1 > policy.MaxConcurrent {
+	refusal.QueuedAhead = reservation.Headroom
+	if policy.MaxConcurrent > 0 && refusal.LiveCount+1+refusal.QueuedAhead > policy.MaxConcurrent {
 		refusal.Clause = "concurrency"
 	}
 	if policy.MaxConcurrentTemplate > 0 && reservation.Template != "" {

@@ -119,6 +119,15 @@ func newRemoteReviewAdmissionFixture(t *testing.T, runtimeName string) *remoteRe
 		fixture.commentCalls++
 		return &cliPollFakeGitHub{}
 	}
+	// A cap refusal takes a place in the process-wide line (#3079); give it
+	// back so it cannot hold the slots of a later test's reservations.
+	t.Cleanup(func() {
+		remoteCapWaiters.mu.Lock()
+		defer remoteCapWaiters.mu.Unlock()
+		for _, byJob := range remoteCapWaiters.waiters {
+			delete(byJob, fixture.job.ID)
+		}
+	})
 	return fixture
 }
 
@@ -209,8 +218,17 @@ func TestRemoteReviewAdmissionRefusesBeforeReservationAndProvider(t *testing.T) 
 	t.Run("stale", func(t *testing.T) {
 		f := newRemoteReviewAdmissionFixture(t, runtime.ShellRuntime)
 		f.github.pull.HeadSHA = strings.Repeat("a", 40)
+		// An earlier attempt hit a full cap and took a place in line (#3079 r7).
+		remoteCapWaiters.wait("e2b", f.job.ID, time.Now())
 		f.run(t)
 		f.assertRefusedBeforeProvision(t, remoteReviewAvoidedStale, 0)
+		remoteCapWaiters.mu.Lock()
+		defer remoteCapWaiters.mu.Unlock()
+		for provider, byJob := range remoteCapWaiters.waiters {
+			if _, ok := byJob[f.job.ID]; ok {
+				t.Fatalf("refused review still holds its %s place", provider)
+			}
+		}
 	})
 
 	t.Run("duplicate", func(t *testing.T) {

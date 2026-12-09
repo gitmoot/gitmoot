@@ -26,6 +26,9 @@ type ledgerTestBackend struct {
 	cancels     int
 	observedErr error
 	observedIDs []string
+	// onDestroyObserved runs after each observed delete, to interleave other
+	// work with a reap pass.
+	onDestroyObserved func(execbackend.ProviderInstance)
 }
 
 func TestProvisionExecutionBackendPreservesInstanceOnProvisionError(t *testing.T) {
@@ -93,6 +96,9 @@ func (b *ledgerTestBackend) ReapInventory(context.Context) (execbackend.ReapRepo
 
 func (b *ledgerTestBackend) DestroyObserved(_ context.Context, instance execbackend.ProviderInstance) error {
 	b.observedIDs = append(b.observedIDs, instance.ID)
+	if b.onDestroyObserved != nil {
+		b.onDestroyObserved(instance)
+	}
 	return b.observedErr
 }
 
