@@ -2,11 +2,13 @@ package cli
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/gitmoot/gitmoot/internal/config"
 	"github.com/gitmoot/gitmoot/internal/db"
@@ -80,12 +82,17 @@ func (w jobWorker) admitRemoteReview(ctx context.Context, job db.Job, payload wo
 		return false, newRemoteReviewRefusal(remoteReviewAvoidedStale, fmt.Sprintf("remote review admission requires an exact head: %v", err))
 	}
 
-	// A review its repository's checks_backend routed remote (#2316) needs the
-	// remote toolchain to run its checks at all, so the stale-head and CI-green
-	// gates, which exist to avoid spending cloud capacity on a review that
-	// could run locally, do not apply; it is admitted the way a local review
-	// would run. The retry and duplicate-subject guards below still do.
-	if !payload.ReviewChecksRouted {
+	// A review its repository's checks_backend routed remote (#2316) passes the
+	// stale-head and CI-green gates like any other remote review, so choosing a
+	// provider never also spends cloud capacity on a stale or red head (#3048).
+	// Only checks_remote_gates = "skip" exempts it: a repository whose CI
+	// cannot go green on a review head. The retry and duplicate-subject guards
+	// below apply either way.
+	paths, err := w.configPaths()
+	if err != nil {
+		return false, err
+	}
+	if !reviewChecksGatesSkipped(paths, payload) {
 		client := w.remoteReviewAdmissionClient(checkout, runner)
 		pull, err := client.GetPullRequest(ctx, repo, int64(payload.PullRequest))
 		if err != nil {
@@ -96,27 +103,23 @@ func (w jobWorker) admitRemoteReview(ctx context.Context, job db.Job, payload wo
 			return false, newRemoteReviewRefusal(remoteReviewAvoidedStale, fmt.Sprintf("remote review head %s is stale; pull request #%d is now at %s", head, payload.PullRequest, currentHead))
 		}
 
-		paths, err := w.configPaths()
-		if err != nil {
-			return false, err
-		}
 		reviewConfig, err := config.LoadReviewConfig(paths)
 		if err != nil {
 			return false, fmt.Errorf("load remote review admission policy: %w", err)
 		}
-		if payload.PolicyRoutedReview || reviewConfig.For(repo.FullName()).RemoteRequireCIGreen {
+		if payload.PolicyRoutedReview || payload.ReviewChecksRouted || reviewConfig.For(repo.FullName()).RemoteRequireCIGreen {
 			checks, err := client.ListPullRequestChecks(ctx, repo, int64(payload.PullRequest))
 			if err != nil {
 				return false, newRemoteReviewRefusal(remoteReviewAvoidedRedCI, fmt.Sprintf("remote review CI policy could not read current-head checks: %v", err))
 			}
-			// A review moved here for capacity (#2372, owner decision): a
-			// repository with no CI at all is allowed, because it can never
-			// turn green and the review would otherwise wait forever. Red or
-			// still-pending checks keep blocking, so money is not spent
-			// reviewing a head that fails CI. A repository that requires
-			// green CI by its own policy keeps requiring it.
+			// A review moved here for capacity (#2372, owner decision) or by a
+			// checks route (#3048): a repository with no CI at all is allowed,
+			// because it can never turn green and the review would otherwise
+			// wait forever. Red or still-pending checks keep blocking, so money
+			// is not spent reviewing a head that fails CI. A repository that
+			// requires green CI by its own policy keeps requiring it.
 			ci := classifyRemoteReviewChecks(checks)
-			zeroChecksAllowed := payload.DiskGuardRouted && !ci.present && !reviewConfig.For(repo.FullName()).RemoteRequireCIGreen
+			zeroChecksAllowed := (payload.DiskGuardRouted || payload.ReviewChecksRouted) && !ci.present && !reviewConfig.For(repo.FullName()).RemoteRequireCIGreen
 			if !ci.green && !zeroChecksAllowed {
 				reason := remoteReviewAvoidedRedCI
 				if ci.pendingOnly {
@@ -277,10 +280,49 @@ func (w jobWorker) recordRemoteReviewAdmissionRefusal(ctx context.Context, job d
 		return w.finishQueuedJob(ctx, job, workflow.JobFailed, err)
 	}
 	kind := "remote_review_admission_avoided_" + refusal.reason
+	if refusal.reason == remoteReviewAvoidedCIPending {
+		if held, holdErr := w.holdChecksRoutedReviewForCI(ctx, job, kind, refusal.message); held || holdErr != nil {
+			return holdErr
+		}
+	}
 	if _, eventErr := w.Store.ClaimJobEvent(ctx, db.JobEvent{JobID: job.ID, Kind: kind, Message: refusal.message}); eventErr != nil {
 		return eventErr
 	}
 	return w.finishQueuedJob(ctx, job, workflow.JobFailed, err)
+}
+
+// reviewChecksGatesSkipped reports whether payload's review skips the remote
+// stale-head and CI-green gates: only a checks-routed review whose repository
+// sets checks_remote_gates = "skip" (#3048). Routing that cannot be read keeps
+// the gates, the side that spends nothing.
+func reviewChecksGatesSkipped(paths config.Paths, payload workflow.JobPayload) bool {
+	if !payload.ReviewChecksRouted {
+		return false
+	}
+	route, routed, err := loadReviewChecksRoute(paths, payload.Repo)
+	return err == nil && routed && route.SkipRemoteGates
+}
+
+// holdChecksRoutedReviewForCI keeps a checks-routed review whose current-head
+// CI is still pending queued until diskGuardCIPendingRetryInterval from now,
+// rather than failing it (#3048): CI can still turn green, and a review is
+// usually requested moments after its push. A disk-guard-routed review is
+// left to undoDiskGuardRoute, which holds it the same way. It reports whether
+// it held the job.
+func (w jobWorker) holdChecksRoutedReviewForCI(ctx context.Context, job db.Job, kind, detail string) (bool, error) {
+	payload, err := daemonJobPayload(job)
+	if err != nil || !payload.ReviewChecksRouted || payload.DiskGuardRouted {
+		return false, nil
+	}
+	retryAt := time.Now().UTC().Add(diskGuardCIPendingRetryInterval)
+	payload.BlockerRetryAt = retryAt.Format(time.RFC3339Nano)
+	encoded, err := json.Marshal(payload)
+	if err != nil {
+		return false, err
+	}
+	event := db.JobEvent{JobID: job.ID, Kind: kind,
+		Message: "current-head CI is still pending, so this review waits and retries at " + retryAt.Format(time.RFC3339) + ": " + detail}
+	return w.Store.RerouteQueuedJobPayload(ctx, job.ID, string(encoded), job.LifecycleGeneration, event)
 }
 
 func (w jobWorker) recordRetryableRemoteProviderFailure(ctx context.Context, job db.Job, err error) {

@@ -79,7 +79,7 @@ func TestWaiterKeptWhenItsSlotFreesMidScan2892(t *testing.T) {
 		}
 	})
 
-	noteHostSlotWaiter(context.Background(), nil, f.tracker, 1, "owner/repo-b", 1, false, nil, []db.Job{f.b1}, &mark)
+	noteHostSlotWaiter(context.Background(), nil, f.tracker, 1, "owner/repo-b", 1, nil, []db.Job{f.b1}, &mark)
 
 	if got := f.waiterStanding(); got != f.b1.ID {
 		t.Fatalf("repo-b waiter after a mid-scan release = %q, want %q", got, f.b1.ID)
@@ -90,7 +90,7 @@ func TestWaiterKeptWhenItsSlotFreesMidScan2892(t *testing.T) {
 
 	hostWaiterNamingHook = nil
 	mark = f.tracker.hostFullMark()
-	noteHostSlotWaiter(context.Background(), nil, f.tracker, 1, "owner/repo-b", 1, false, nil, []db.Job{f.b1}, &mark)
+	noteHostSlotWaiter(context.Background(), nil, f.tracker, 1, "owner/repo-b", 1, nil, []db.Job{f.b1}, &mark)
 	if got := f.waiterStanding(); got != "" {
 		t.Fatalf("repo-b waiter %q still keeps a slot that stayed free with no release since", got)
 	}
@@ -109,7 +109,7 @@ func TestStarvedPassWaiterKeptWhenSlotFreesBeforeGate2892(t *testing.T) {
 	mark := f.tracker.hostFullMark()
 	f.tracker.end("busy")
 
-	noteHostSlotWaiter(context.Background(), nil, f.tracker, 1, "owner/repo-b", 1, false, nil, []db.Job{f.b1}, &mark)
+	noteHostSlotWaiter(context.Background(), nil, f.tracker, 1, "owner/repo-b", 1, nil, []db.Job{f.b1}, &mark)
 
 	if got := f.waiterStanding(); got != f.b1.ID {
 		t.Fatalf("repo-b waiter after a release past the pass's mark = %q, want %q", got, f.b1.ID)
@@ -148,7 +148,7 @@ func TestWaiterClearedWhenSlotFreesWithoutRelease2892(t *testing.T) {
 		}
 	})
 
-	noteHostSlotWaiter(context.Background(), nil, f.tracker, 2, "owner/repo-b", 2, false, nil, []db.Job{f.b1}, &mark)
+	noteHostSlotWaiter(context.Background(), nil, f.tracker, 2, "owner/repo-b", 2, nil, []db.Job{f.b1}, &mark)
 
 	if !ran {
 		t.Fatal("setup: discovery judged the host free and never reached naming")
@@ -190,7 +190,7 @@ func TestPostDispatchDiscoveryClearsOnFreeSlot2892(t *testing.T) {
 		}
 	})
 
-	noteHostSlotWaiter(context.Background(), nil, f.tracker, 2, "owner/repo-b", 2, false, nil, []db.Job{b1, b2}, nil)
+	noteHostSlotWaiter(context.Background(), nil, f.tracker, 2, "owner/repo-b", 2, nil, []db.Job{b1, b2}, nil)
 
 	if !ran {
 		t.Fatal("setup: discovery never reached naming the held review")

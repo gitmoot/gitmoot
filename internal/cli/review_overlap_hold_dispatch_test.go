@@ -45,7 +45,7 @@ func TestReviewHoldCountsADispatchedUnclaimedReview(t *testing.T) {
 
 	tracker := newInflightJobTracker(ctx)
 	defer tracker.drain(io.Discard, 5*time.Second)
-	tracker.setRemoteCap(2)
+	tracker.setRemoteCaps(remoteLanes{"e2b": 2})
 	if !tracker.tryBeginPool("owner/repo") {
 		t.Fatal("could not begin the pool pass")
 	}

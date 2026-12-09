@@ -3146,9 +3146,10 @@ var poolIsolationAttemptObserver func(jobID string)
 
 // poolIsolationCandidate is poolIsolationEligible restricted to the host lane
 // (#2470): isolation allocates a HOST worktree and takes a host slot, so a job
-// pinned to the E2B lane is never isolated; it waits for remote headroom.
+// pinned to a remote lane (E2B or AnySandbox, #3048) is never isolated; it
+// waits for that lane's headroom.
 func poolIsolationCandidate(job db.Job, payload workflow.JobPayload) bool {
-	return poolIsolationEligible(job, payload) && !queuedJobUsesRemoteLane(job)
+	return poolIsolationEligible(job, payload) && queuedJobRemoteLane(job) == ""
 }
 
 // poolIsolatesFromCheckout reports whether the pool's isolation pass (#394)
@@ -3382,7 +3383,7 @@ func runQueuedJobsForRepoPoolTracked(ctx context.Context, worker jobWorker, limi
 			// waiter rather than clearing it for the next pass to take.
 			fullMark := tracker.hostFullMark()
 			localBudget, remoteBudget, laneOn := laneBudgets(limit-running, hostCap, tracker)
-			slots := localBudget + remoteBudget
+			slots := localBudget + remoteBudget.total()
 			// #2827: the exception is a repo with room of its own and none on the
 			// host. It reads the queue once more to name the job it waits with
 			// (see noteHostSlotWaiter), so a freed host slot is kept for that job
@@ -3399,7 +3400,7 @@ func runQueuedJobsForRepoPoolTracked(ctx context.Context, worker jobWorker, limi
 			if slots == 0 && limit-running > 0 && !tracker.touchHostWaiter(repoFilter) {
 				if waiting, err := listPendingQueuedJobs(ctx, worker, repoFilter, rootFilter, false); err == nil {
 					waiting = excludeBouncedBusy(ctx, worker, waiting, bouncedBusy, bouncedBusyRuntimes, runtimeKeyMemo)
-					noteHostSlotWaiter(ctx, worker.Store, tracker, hostCap, repoFilter, limit, laneOn, isolationWouldAttempt, waiting, &fullMark)
+					noteHostSlotWaiter(ctx, worker.Store, tracker, hostCap, repoFilter, limit, isolationWouldAttempt, waiting, &fullMark)
 				}
 			}
 			pending := []db.Job(nil)
@@ -3489,7 +3490,7 @@ func runQueuedJobsForRepoPoolTracked(ctx context.Context, worker jobWorker, limi
 					// beginWithin re-checks the host-global cap atomically with
 					// registration: a concurrent pass for another repo may have consumed
 					// the headroom this pass's slot computation saw.
-					admitted, onRemote := tracker.beginWithinLane(hostCap, limit, queuedJobUsesRemoteLane(job), job.ID, jobQueueOrder(job), repoFilter, checkoutKey, runtimeKey)
+					admitted, onRemote := tracker.beginWithinLane(hostCap, limit, queuedJobRemoteLane(job), job.ID, jobQueueOrder(job), repoFilter, checkoutKey, runtimeKey)
 					if !admitted {
 						worker.Admission.Release(job.ID)
 						continue
@@ -3635,7 +3636,7 @@ func runQueuedJobsForRepoPoolTracked(ctx context.Context, worker jobWorker, limi
 						done <- finished{jobID: iso.job.ID, checkoutKey: iso.checkoutKey, runtimeKey: iso.runtimeKey, worktreePath: iso.worktreePath, repoCheckout: iso.repoCheckout, runner: iso.runner, payloadBeforeIsolation: payloadBeforeIsolation, err: poolJobRunner(deliveryCtx, worker, iso.job)}
 					}()
 				}
-				noteHostSlotWaiter(ctx, worker.Store, tracker, hostCap, repoFilter, limit, laneOn, isolationWouldAttempt, pending, nil)
+				noteHostSlotWaiter(ctx, worker.Store, tracker, hostCap, repoFilter, limit, isolationWouldAttempt, pending, nil)
 			}
 		}
 		if firstErr != nil && !selectionStopped {
