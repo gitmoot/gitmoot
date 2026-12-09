@@ -170,10 +170,10 @@ func (e Engine) recordFoldedReviewOutcome(ctx context.Context, job db.Job, paylo
 		payload.Result.Severity, blockingSeverity)
 	if stamp := payload.Result.RoundCap; stamp != nil {
 		if stamp.Stop > 0 {
-			message = fmt.Sprintf("review round %d reached the stop round %d: no finding that still blocks meets repository blocking severity %s; %d deferred finding(s) go to a follow-up issue and no fix is dispatched",
+			message = fmt.Sprintf("review round %d reached the stop round %d: no finding that still blocks meets repository blocking severity %s; %d finding(s) deferred and no fix is dispatched",
 				stamp.Round, stamp.Stop, blockingSeverity, len(stamp.Deferred))
 		} else {
-			message = fmt.Sprintf("review round %d reached the round cap %d: no finding that still blocks meets repository blocking severity %s; %d deferred finding(s) go to follow-up issues and no fix is dispatched",
+			message = fmt.Sprintf("review round %d reached the round cap %d: no finding that still blocks meets repository blocking severity %s; %d finding(s) deferred and no fix is dispatched",
 				stamp.Round, stamp.Cap, blockingSeverity, len(stamp.Deferred))
 		}
 	}

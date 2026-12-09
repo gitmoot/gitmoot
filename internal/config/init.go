@@ -337,7 +337,7 @@ max_consecutive_missed_wakes = 0
 # blocks only if it is P0, continues an earlier finding, or was introduced by the
 # change since the previously reviewed head; other findings are filed as
 # review-deferred follow-up issues. Default 4; 0 disables it. stop_round is the
-# review round from which a finding blocks only if it is P0 or marked a
+# review round from which a finding blocks only if it is P0, or P1 and marked a
 # regression against the base branch (regression_vs_base: true); every other
 # open finding goes into one review-deferred follow-up issue. Default 6; 0
 # disables it.

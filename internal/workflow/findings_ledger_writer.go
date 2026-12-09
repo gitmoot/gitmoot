@@ -55,8 +55,8 @@ type reviewFindingWire struct {
 	InDelta *bool `json:"in_delta"`
 	// RegressionVsBase is the reviewer's answer to whether this finding is a
 	// regression against the base branch (behavior that works on base breaks).
-	// From the stop round on, only P0 findings and explicit regression_vs_base:
-	// true findings still block; absent means not a regression.
+	// From the stop round on, only P0 findings and P1 findings marked
+	// regression_vs_base: true still block; absent means not a regression.
 	RegressionVsBase regressionVsBaseFlag `json:"regression_vs_base"`
 	// Ledger fields. A reviewer that has read the brief can CONTINUE a prior
 	// finding by citing its uid; absent that, mint-by-default creates a new

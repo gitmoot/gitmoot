@@ -413,7 +413,7 @@ func TestReviewStopRoundWorksWhenRoundCapDisabled(t *testing.T) {
 	}
 }
 
-func TestReviewStopRoundKeepsP0AndRegressionsBlocking(t *testing.T) {
+func TestReviewStopRoundKeepsP0AndP1RegressionsBlocking(t *testing.T) {
 	finding := func(fields map[string]any) json.RawMessage {
 		raw, err := json.Marshal(fields)
 		if err != nil {
@@ -451,6 +451,16 @@ func TestReviewStopRoundKeepsP0AndRegressionsBlocking(t *testing.T) {
 				finding(map[string]any{"severity": "P2", "title": "minor nit"}),
 			},
 			wantStamped: true, wantSeverity: "P1", wantDeferred: []int{1},
+		},
+		{
+			// #3088: after the stop round a P2 or P3 regression no longer blocks.
+			name: "P2 and P3 regressions defer while a P1 regression blocks",
+			findings: []json.RawMessage{
+				finding(map[string]any{"severity": "P1", "title": "broke base behavior", "regression_vs_base": true}),
+				finding(map[string]any{"severity": "P2", "title": "slower on base path", "regression_vs_base": true}),
+				finding(map[string]any{"severity": "P3", "title": "log wording regressed", "regression_vs_base": true}),
+			},
+			wantStamped: true, wantSeverity: "P1", wantDeferred: []int{1, 2},
 		},
 		{
 			name: "only P0 and regressions leaves nothing to defer",
@@ -995,14 +1005,16 @@ func TestReviewStopRoundFilingDoesNotDischargeAnotherActiveReviewsOpenRow(t *tes
 		yFiler  *roundCapFiler
 		yLedger bool
 	}{
-		{name: "Y regression at P2", yOutput: func(uid string) string { return stopRoundP2Continuation(uid, true) }, yFiler: &roundCapFiler{}, yLedger: true},
-		{name: "Y regression at P2 before its ledger rows are written", yOutput: func(uid string) string { return stopRoundP2Continuation(uid, true) }, yFiler: &roundCapFiler{}},
+		// A P2 regression no longer holds a finding open at the stop round
+		// (#3088): Y holds uid open because its deferral could not be filed
+		// and no local receipt could be stored (#3085).
 		{name: "Y filing failed", yOutput: func(uid string) string { return stopRoundP2Continuation(uid, false) }, yFiler: &roundCapFiler{err: fmt.Errorf("github 502"), noReceipt: true}, yLedger: true},
+		{name: "Y filing failed before its ledger rows are written", yOutput: func(uid string) string { return stopRoundP2Continuation(uid, true) }, yFiler: &roundCapFiler{err: fmt.Errorf("github 502"), noReceipt: true}},
 		// The `uid` alias with a declared answer the ledger downgrades to OPEN
 		// (quoted evidence only) is an objection like continues_uid.
 		{name: "Y answer through the uid alias", yOutput: func(uid string) string {
 			return strings.Replace(stopRoundP2Continuation(uid, true), `"continues_uid":`, `"state":"answered","uid":`, 1)
-		}, yFiler: &roundCapFiler{}, yLedger: true},
+		}, yFiler: &roundCapFiler{err: fmt.Errorf("github 502"), noReceipt: true}, yLedger: true},
 	} {
 		t.Run(tc.name+" while active refuses", func(t *testing.T) {
 			store, uid := setup(t, tc.yOutput, tc.yFiler, tc.yLedger)
@@ -1013,7 +1025,7 @@ func TestReviewStopRoundFilingDoesNotDischargeAnotherActiveReviewsOpenRow(t *tes
 		})
 	}
 	t.Run("superseded Y merges", func(t *testing.T) {
-		store, uid := setup(t, func(uid string) string { return stopRoundP2Continuation(uid, true) }, &roundCapFiler{}, true)
+		store, uid := setup(t, func(uid string) string { return stopRoundP2Continuation(uid, true) }, &roundCapFiler{err: fmt.Errorf("github 502"), noReceipt: true}, true)
 		setMergeGateJobTimestamps(t, store, "stop-y", sameSecond)
 		setMergeGateJobTimestamps(t, store, "stop-x", laterSecond)
 		if err := stopRoundGateAt(t, store, head, "P1"); err != nil {

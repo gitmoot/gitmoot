@@ -150,7 +150,7 @@ type Engine struct {
 	// round cap (#2799) and stop round (owner decision 2026-12-04). From the cap
 	// round of a pull request on, a finding blocks only if it is P0, continues
 	// an earlier finding, or the delta since the previously reviewed head
-	// introduced it; from the stop round on, only P0 findings and findings
+	// introduced it; from the stop round on, only P0 findings and P1 findings
 	// marked regression_vs_base: true block, and every other open finding goes
 	// into one follow-up issue. A zero limit, or a nil resolver, disables that
 	// stage, so a direct Engine construction keeps every finding blocking.

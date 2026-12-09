@@ -148,8 +148,8 @@ type ReviewPolicy struct {
 	// a review at a new head. Default 4; 0 disables the cap.
 	RoundCap int
 	// StopRound is the review round of a pull request from which a finding
-	// blocks only if it is P0 or marked a regression against the base branch
-	// (regression_vs_base: true); every other open finding is deferred into
+	// blocks only if it is P0, or P1 and marked a regression against the base
+	// branch (regression_vs_base: true); every other open finding is deferred into
 	// one follow-up issue linked from the PR. Default 6; 0 disables it.
 	StopRound int
 	// HighRiskPaths is the changed-path glob list that resolves the `high` tier.

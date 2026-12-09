@@ -225,11 +225,11 @@ func (m Mailbox) stampReviewRoundCap(ctx context.Context, job db.Job, payload *J
 	}
 }
 
-// stampReviewStopRound applies the stop-round stage: every open finding that is
-// neither P0 nor marked regression_vs_base: true is deferred into ONE follow-up
-// issue linked from the PR. If GitHub refuses that issue, the candidates are
-// deferred against a local receipt the daemon retries (#3085); only a receipt
-// that cannot be stored leaves every candidate blocking.
+// stampReviewStopRound applies the stop-round stage to the deferral candidates
+// classifyStopRoundFindings selects: they are deferred into ONE follow-up issue
+// linked from the PR. If GitHub refuses that issue, the candidates are deferred
+// against a local receipt the daemon retries (#3085); only a receipt that
+// cannot be stored leaves every candidate blocking.
 func (m Mailbox) stampReviewStopRound(ctx context.Context, job db.Job, payload *JobPayload, round, capLimit, stopLimit int, role string, labels []string, uidPrefix string) {
 	split, ok := classifyStopRoundFindings(payload.Result)
 	if !ok {
@@ -238,7 +238,7 @@ func (m Mailbox) stampReviewStopRound(ctx context.Context, job db.Job, payload *
 	title := fmt.Sprintf("[review-deferred] PR #%d: %d finding(s) deferred at review round %d",
 		payload.PullRequest, len(split.candidates), round)
 	var body strings.Builder
-	fmt.Fprintf(&body, "Review round %d of pull request #%d in %s reached the stop round (%d), so these %d finding(s) did not block the merge: none is P0 and none was marked a regression against the base branch.\n\n- Pull request: #%d\n- Reviewed head: `%s`\n- Review job: `%s`\n",
+	fmt.Fprintf(&body, "Review round %d of pull request #%d in %s reached the stop round (%d), so these %d finding(s) were deferred at the stop round and did not block the merge.\n\n- Pull request: #%d\n- Reviewed head: `%s`\n- Review job: `%s`\n",
 		round, payload.PullRequest, payload.Repo, stopLimit, len(split.candidates),
 		payload.PullRequest, payload.HeadSHA, job.ID)
 	for _, candidate := range split.candidates {
@@ -376,11 +376,12 @@ func classifyRoundCapFindings(result *AgentResult, scope *ReviewScope) (roundCap
 }
 
 // classifyStopRoundFindings splits a stop-round review's open findings: only
-// P0 findings and findings explicitly marked regression_vs_base: true keep
-// blocking; every other open finding is a deferral candidate.
+// P0 findings and P1 findings explicitly marked regression_vs_base: true keep
+// blocking; every other open finding, a P2 or P3 regression included, is a
+// deferral candidate (#3088, owner decision 645756).
 func classifyStopRoundFindings(result *AgentResult) (roundCapSplit, bool) {
 	return classifyReviewDeferral(result, func(severity string, wire reviewFindingWire) bool {
-		return severity != reviewseverity.P0 && !bool(wire.RegressionVsBase)
+		return severity != reviewseverity.P0 && !(severity == reviewseverity.P1 && bool(wire.RegressionVsBase))
 	})
 }
 
