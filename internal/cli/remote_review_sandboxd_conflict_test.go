@@ -124,9 +124,6 @@ func requireQueuedOnSandboxdConflict(t *testing.T, f *remoteReviewAdmissionFixtu
 	}
 	// Sandboxd reservations never consume a cloud place, so the wait takes
 	// none: an entry would stay in the queue forever (#3079).
-	if held["remote_cap_wait_provider"] != nil {
-		t.Fatalf("sandboxd wait recorded a cloud cap provider: %v", held)
-	}
 	remoteCapWaiters.mu.Lock()
 	for provider, byJob := range remoteCapWaiters.waiters {
 		if byJob[f.job.ID] != nil {

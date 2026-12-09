@@ -73,11 +73,18 @@ func TestChecksRoutedReviewWaitsForFullCapThenIsAdmitted(t *testing.T) {
 	if held["blocker_retry_at"] == nil || held["remote_cap_wait_since"] == nil {
 		t.Fatalf("waiting payload has no hold: %v", held)
 	}
-	// The refusal takes a place in the line of the provider the payload
-	// records, so a newcomer's reservation there leaves it room (#3079).
-	provider, _ := held["remote_cap_wait_provider"].(string)
+	// The refusal takes a place in its provider's line, so a newcomer's
+	// reservation there leaves it room (#3079).
+	provider := ""
+	remoteCapWaiters.mu.Lock()
+	for name, byJob := range remoteCapWaiters.waiters {
+		if byJob[f.job.ID] != nil {
+			provider = name
+		}
+	}
+	remoteCapWaiters.mu.Unlock()
 	if provider == "" {
-		t.Fatalf("waiting payload records no cap provider: %v", held)
+		t.Fatal("cap-refused review holds no place in any provider's line")
 	}
 	headroom := -1
 	probe := errors.New("probe")

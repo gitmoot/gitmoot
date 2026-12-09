@@ -88,20 +88,6 @@ func (w jobWorker) waitForRemoteReviewCapacity(ctx context.Context, job db.Job, 
 		retryAt = deadline
 	}
 	payload.RemoteCapWaitSince = since.Format(time.RFC3339Nano)
-	// The place in line dates from the first refusal on this provider, not
-	// from the whole wait: a review moved to another provider competes there
-	// from its first refusal there.
-	queueSince := now
-	if strings.TrimSpace(payload.RemoteCapWaitProvider) == provider {
-		if parsed, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(payload.RemoteCapQueueSince)); err == nil {
-			queueSince = parsed
-		}
-	}
-	payload.RemoteCapWaitProvider, payload.RemoteCapQueueSince = "", ""
-	if !sandboxd {
-		payload.RemoteCapWaitProvider = provider
-		payload.RemoteCapQueueSince = queueSince.Format(time.RFC3339Nano)
-	}
 	payload.BlockerRetryAt = retryAt.Format(time.RFC3339Nano)
 	encoded, err := json.Marshal(payload)
 	if err != nil {
@@ -117,11 +103,13 @@ func (w jobWorker) waitForRemoteReviewCapacity(ctx context.Context, job db.Job, 
 	if err != nil || !moved {
 		return false, nil
 	}
-	// Its place survives the requeue and a daemon restart (the payload keeps
-	// the provider and the place's start). Sandboxd reservations do not
-	// consume cloud places, so their waits stay out of the queue.
+	// Its place in line lives in this process only: it dates from the
+	// review's first refusal on this provider here, and a restart starts the
+	// line afresh, as before the queue existed (#3079 r4 cut the restore).
+	// Sandboxd reservations do not consume cloud places, so their waits stay
+	// out of the queue.
 	if !sandboxd {
-		remoteCapWaiters.wait(provider, job.ID, queueSince, now)
+		remoteCapWaiters.wait(provider, job.ID, now, now)
 	} else {
 		remoteCapWaiters.leaveAll(job.ID)
 	}
@@ -147,6 +135,9 @@ func remoteReviewCapacityWaitCause(cause error, sandboxd bool) bool {
 // it removes the hold and the wait start, so a later retry of this job waits
 // against a fresh bound, and records how long the review waited.
 func (w jobWorker) clearRemoteReviewCapWait(ctx context.Context, job db.Job, provider string) {
+	// The review holds a slot now: a place it kept on any provider, including
+	// one it waited on before its route moved, holds nothing back any more.
+	remoteCapWaiters.leaveAll(job.ID)
 	latest, err := w.Store.GetJob(ctx, job.ID)
 	if err != nil || latest.LifecycleGeneration != job.LifecycleGeneration {
 		return
@@ -160,8 +151,6 @@ func (w jobWorker) clearRemoteReviewCapWait(ctx context.Context, job db.Job, pro
 		waited = " after waiting " + remoteReviewCapWaitNow().Sub(since).Round(time.Second).String()
 	}
 	payload.RemoteCapWaitSince = ""
-	payload.RemoteCapWaitProvider = ""
-	payload.RemoteCapQueueSince = ""
 	payload.BlockerRetryAt = ""
 	encoded, err := json.Marshal(payload)
 	if err != nil {

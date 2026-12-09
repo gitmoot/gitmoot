@@ -1,12 +1,8 @@
 package cli
 
 import (
-	"strings"
 	"sync"
 	"time"
-
-	"github.com/gitmoot/gitmoot/internal/config"
-	"github.com/gitmoot/gitmoot/internal/db"
 )
 
 // remoteCapQueue serves the remote reviews waiting on one provider's cost or
@@ -18,14 +14,14 @@ import (
 // waits on a cap: waitForRemoteReviewCapacity records a refusal here, the
 // worker holds its job's place from claim to reservation, and the ledger's
 // reservation counts and consumes places under the same lock. Order uses the
-// first refusal's instant (kept in the payload, so it survives a restart);
+// first refusal's instant on that provider in this process; a restart starts
+// the line afresh, as before the queue existed;
 // freshness uses only cap refusals, so no other retry or blocker can renew a
 // place. It orders dollar-capped cloud providers only, whose waiters can all
 // use any free slot.
 type remoteCapQueue struct {
-	mu             sync.Mutex
-	waiters        map[string]map[string]*remoteCapWaiter // provider -> job ID
-	restoredScopes map[string]struct{}                    // dispatch scopes already restored
+	mu      sync.Mutex
+	waiters map[string]map[string]*remoteCapWaiter // provider -> job ID
 }
 
 type remoteCapWaiter struct {
@@ -47,7 +43,7 @@ func (w *remoteCapWaiter) live(now time.Time, window time.Duration) bool {
 var remoteCapWaiters = newRemoteCapQueue()
 
 func newRemoteCapQueue() *remoteCapQueue {
-	return &remoteCapQueue{waiters: map[string]map[string]*remoteCapWaiter{}, restoredScopes: map[string]struct{}{}}
+	return &remoteCapQueue{waiters: map[string]map[string]*remoteCapWaiter{}}
 }
 
 // wait records a cap refusal of jobID on provider. The first refusal on
@@ -57,10 +53,6 @@ func newRemoteCapQueue() *remoteCapQueue {
 func (q *remoteCapQueue) wait(provider, jobID string, since, now time.Time) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	q.waitLocked(provider, jobID, since, now)
-}
-
-func (q *remoteCapQueue) waitLocked(provider, jobID string, since, now time.Time) {
 	for other, byJob := range q.waiters {
 		if other != provider {
 			delete(byJob, jobID)
@@ -77,46 +69,6 @@ func (q *remoteCapQueue) waitLocked(provider, jobID string, since, now time.Time
 		byJob[jobID] = waiter
 	}
 	waiter.lastRefusal = now
-}
-
-// restoreScope gives back, once per dispatch scope, the places of the
-// scope's queued reviews that a previous daemon process left waiting on a
-// cloud cap. The dispatch scan calls it with exactly the jobs it may
-// dispatch, before it selects any, so a newcomer cannot take the next slot
-// while an older review's retry hold runs out, and a review this process
-// cannot run (another repository or session) holds no place. A restored
-// place counts as refused at now, so it expires like any other if its review
-// never retries.
-func (q *remoteCapQueue) restoreScope(scope string, jobs []db.Job, now time.Time) int {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	if _, done := q.restoredScopes[scope]; done {
-		return 0
-	}
-	q.restoredScopes[scope] = struct{}{}
-	restored := 0
-	for _, job := range jobs {
-		// Only a waiter's payload carries the key; the scan's other jobs are
-		// not decoded a second time.
-		if !strings.Contains(job.Payload, `"remote_cap_wait_provider"`) {
-			continue
-		}
-		payload, err := daemonJobPayload(job)
-		if err != nil {
-			continue
-		}
-		provider := strings.TrimSpace(payload.RemoteCapWaitProvider)
-		since, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(payload.RemoteCapQueueSince))
-		if provider == "" || err != nil || config.IsSandboxdProvider(provider) {
-			continue
-		}
-		if _, held := q.waiters[provider][job.ID]; held {
-			continue
-		}
-		q.waitLocked(provider, job.ID, since, now)
-		restored++
-	}
-	return restored
 }
 
 // claim holds jobID's place while its worker prepares the source and reaches

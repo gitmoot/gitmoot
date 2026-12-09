@@ -2951,11 +2951,6 @@ func listPendingQueuedJobs(ctx context.Context, worker jobWorker, repoFilter str
 	if err != nil {
 		return nil, err
 	}
-	// #3079: before this scope selects any work, restore the cloud cap places
-	// its queued reviews held under a previous daemon process.
-	if forDispatch {
-		remoteCapWaiters.restoreScope(repoFilter+"\x00"+rootFilter, jobs, remoteReviewCapWaitNow())
-	}
 	// #2726: a review waits while another review of the same (repo, PR) at a
 	// different head is running, or dispatched by this process and not yet
 	// reaped, so its prior-verdict list, rendered at dispatch, has that
