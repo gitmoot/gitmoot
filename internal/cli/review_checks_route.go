@@ -256,6 +256,38 @@ func (w jobWorker) persistReviewRoute(ctx context.Context, job db.Job, payload w
 	return job, payload, true, nil
 }
 
+// routeQueuedReviewChecks applies routeReviewChecks to the queued reviews of
+// a dispatch scan whose repository routes them and that are not routed yet,
+// so lane selection sees the remote job each one is (#3048). A review the
+// route refuses is left as it is, for run to refuse; one that left the queue
+// meanwhile is dropped. The configuration is read once per scan, and only a
+// review still to be routed pays for routeReviewChecks.
+func routeQueuedReviewChecks(ctx context.Context, worker jobWorker, jobs []db.Job) []db.Job {
+	paths, err := worker.configPaths()
+	if err != nil {
+		return jobs
+	}
+	reviewConfig, _ := config.LoadReviewConfig(paths)
+	kept := jobs[:0]
+	for _, job := range jobs {
+		if strings.EqualFold(strings.TrimSpace(job.Type), "review") {
+			if payload, err := daemonJobPayload(job); err == nil && !payload.ReviewChecksRouted {
+				if route, err := reviewConfig.ChecksRoute(strings.TrimSpace(payload.Repo)); err == nil && route.Enabled() {
+					routed, _, owned, err := worker.routeReviewChecks(ctx, job, payload)
+					if !owned {
+						continue
+					}
+					if err == nil {
+						job = routed
+					}
+				}
+			}
+		}
+		kept = append(kept, job)
+	}
+	return kept
+}
+
 // reviewChecksRouteEnabled reports whether a review of repo is routed remote
 // by its checks routing, counting an invalid routing as routed: run refuses it
 // loudly instead of it waiting as a local review.

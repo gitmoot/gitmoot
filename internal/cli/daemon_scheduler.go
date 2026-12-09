@@ -2989,6 +2989,12 @@ func listPendingQueuedJobs(ctx context.Context, worker jobWorker, repoFilter str
 		if draining {
 			return nil, nil
 		}
+		// #3048: a repository's checks route decides a review's lane, so it is
+		// applied before the lanes are chosen. Native fan-out enqueues reviews
+		// with no backend, and without this an AnySandbox-routed review waited
+		// for, and was charged to, a host slot. It also goes before the disk
+		// guard, which then passes a routed review through unchanged.
+		jobs = routeQueuedReviewChecks(ctx, worker, jobs)
 		// Below the hard floor nothing new dispatches, reviews included. In the
 		// review warning band ([disk_guard] remote_reviews) reviews move to E2B
 		// and every other job keeps dispatching. This runs after the drain check,
@@ -3636,7 +3642,18 @@ func runQueuedJobsForRepoPoolTracked(ctx context.Context, worker jobWorker, limi
 						done <- finished{jobID: iso.job.ID, checkoutKey: iso.checkoutKey, runtimeKey: iso.runtimeKey, worktreePath: iso.worktreePath, repoCheckout: iso.repoCheckout, runner: iso.runner, payloadBeforeIsolation: payloadBeforeIsolation, err: poolJobRunner(deliveryCtx, worker, iso.job)}
 					}()
 				}
-				noteHostSlotWaiter(ctx, worker.Store, tracker, hostCap, repoFilter, limit, isolationWouldAttempt, pending, nil)
+				// #3048: a pass that found no host slot and started nothing
+				// scanned only because a remote lane had room; its queue list is
+				// as fresh as the side scan's above, so it keeps that scan's
+				// host-full evidence and a host slot freed during the scan stays
+				// with the waiter. A pass that started a job keeps the
+				// clear-on-free rule (#2895): its list may name what admission
+				// would now refuse for that start.
+				var hostFull *uint64
+				if localBudget == 0 && dispatched == 0 {
+					hostFull = &fullMark
+				}
+				noteHostSlotWaiter(ctx, worker.Store, tracker, hostCap, repoFilter, limit, isolationWouldAttempt, pending, hostFull)
 			}
 		}
 		if firstErr != nil && !selectionStopped {

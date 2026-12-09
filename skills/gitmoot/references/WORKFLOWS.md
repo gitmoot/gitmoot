@@ -45,16 +45,18 @@ checks_template = "repo-review-v1" # the image with the toolchain
 checks_upload = "merged-tree"
 checks_upload_exclude = ["output/"]                  # paths from the repo root
 checks_upload_gate_command = "/abs/path/upload-gate" # must exit 0 to upload
-checks_remote_gates = "skip"       # optional; see below
+# checks_remote_gates = "skip"     # only if CI cannot go green; see below
 ```
 
 Such a review passes the same gates as any other remote review before a
 sandbox is created: the pull request must still be at the review's head, and
-its current-head CI must be green. A repository with no CI at all is admitted.
-Red CI or a moved head fails the review; CI that is still running keeps it
-queued and re-checks every 2 minutes. `checks_remote_gates = "skip"` turns both
-gates off for that repository alone, for a repository whose CI cannot go green
-on a review head; `"skip"` is the only value.
+its current-head CI must be green. Red CI or a moved head fails the review. CI
+that is still running, or a head or checks GitHub cannot report right now,
+keeps it queued and re-checks every 2 minutes. A pull request with no checks at
+all is treated as still waiting for them for its first 10 minutes in the queue,
+then admitted as a repository without CI. `checks_remote_gates = "skip"` turns
+both gates off for that repository alone, for a repository whose CI cannot go
+green on a review head; `"skip"` is the only value.
 
 Reviews on E2B and reviews on AnySandbox wait for capacity separately: each
 provider admits up to its own `cost_max_concurrent`, and neither takes a slot

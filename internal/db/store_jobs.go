@@ -2121,7 +2121,10 @@ func (s *Store) RerouteQueuedJobPayload(ctx context.Context, id string, payload 
 // A queued review the review overlap hold (#2726) holds is left out of the
 // count (routeCapHeldReviewSQL): it may have been routed before its hold began,
 // and it cannot start until its holder ends, so counting it would let a held
-// review keep an unrelated one waiting for the whole hold.
+// review keep an unrelated one waiting for the whole hold. So is a queued job
+// held until a future blocker_retry_at (a review waiting for its CI, #3048, or
+// for provider capacity): it reserves nothing and cannot start before then, and
+// it is counted again once its hold lapses.
 func (s *Store) RouteQueuedJobRemote(ctx context.Context, id string, payload string, atGeneration int64, cap ExecBackendCostCap, event JobEvent) (bool, error) {
 	if !cap.Configured || cap.MaxReservedUSD <= 0 || cap.PerAttemptUSD <= 0 {
 		return false, nil
@@ -2140,8 +2143,9 @@ func (s *Store) RouteQueuedJobRemote(ctx context.Context, id string, payload str
 	pending := `(SELECT COUNT(*) FROM jobs r WHERE r.state IN ('queued','running') AND json_extract(r.payload, '$.exec_backend') = 'remote'
 		AND COALESCE(NULLIF(json_extract(r.payload, '$.exec_provider'), ''), 'e2b') = ?
 		AND r.id NOT IN (SELECT a.job_id FROM execbackend_attempts a WHERE a.provider = ? AND a.state IN (` + marks + `))
-		AND NOT (` + routeCapHeldReviewSQL + `))`
-	pendingArgs := append([]any{provider, provider}, states...)
+		AND NOT (` + routeCapHeldReviewSQL + `)
+		AND NOT (r.state = 'queued' AND COALESCE(julianday(r.blocker_retry_at) > julianday(?), 0)))`
+	pendingArgs := append(append([]any{provider, provider}, states...), time.Now().UTC().Format(time.RFC3339Nano))
 	billing := `FROM execbackend_attempts WHERE provider = ? AND state IN (` + marks + `)`
 	billingArgs := append([]any{provider}, states...)
 	clause := ` AND (SELECT COALESCE(SUM(cost_reserved_usd), 0) ` + billing + `)

@@ -3,6 +3,7 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -11,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gitmoot/gitmoot/internal/config"
 	"github.com/gitmoot/gitmoot/internal/db"
 	"github.com/gitmoot/gitmoot/internal/github"
 	"github.com/gitmoot/gitmoot/internal/runtime"
@@ -99,13 +101,102 @@ func TestChecksRoutedReviewKeepsTheRemoteGates(t *testing.T) {
 		}
 	})
 
-	t.Run("a repository with no CI is admitted", func(t *testing.T) {
+	t.Run("no checks yet holds the review while they may still register", func(t *testing.T) {
+		f := checksRoutedAdmissionFixture(t, "")
+		f.run(t)
+		f.assertRefusedBeforeProvision(t, remoteReviewAvoidedCIPending, 0)
+		f.requireJobState(t, string(workflow.JobQueued))
+	})
+
+	t.Run("a repository with no CI is admitted once the grace has passed", func(t *testing.T) {
+		restore := reviewChecksNoCIGrace
+		reviewChecksNoCIGrace = 0
+		t.Cleanup(func() { reviewChecksNoCIGrace = restore })
 		f := checksRoutedAdmissionFixture(t, "")
 		f.run(t)
 		if f.backend.provisionCalls != 1 {
 			t.Fatalf("provider calls = %d, want 1: a repository with no CI can never turn green", f.backend.provisionCalls)
 		}
 	})
+
+	// A GitHub outage says nothing about the head or its CI: the review waits
+	// and reads again rather than failing for good.
+	for name, broken := range map[string]func(*remoteReviewAdmissionGitHubStub){
+		"an unreadable head": func(s *remoteReviewAdmissionGitHubStub) { s.pullErr = errors.New("HTTP 502") },
+		"unreadable checks":  func(s *remoteReviewAdmissionGitHubStub) { s.checksErr = errors.New("rate limited") },
+	} {
+		t.Run(name+" holds the review queued", func(t *testing.T) {
+			f := checksRoutedAdmissionFixture(t, "")
+			broken(f.github)
+			f.run(t)
+			f.assertRefusedBeforeProvision(t, remoteReviewAvoidedForgeUnreadable, 0)
+			payload, err := daemonJobPayload(f.requireJobState(t, string(workflow.JobQueued)))
+			if err != nil || payload.BlockerRetryAt == "" {
+				t.Fatalf("held payload blocker_retry_at = %q (%v); want a retry time", payload.BlockerRetryAt, err)
+			}
+		})
+	}
+
+	t.Run("a push between the head and checks reads fails the review as stale", func(t *testing.T) {
+		f := checksRoutedAdmissionFixture(t, "")
+		moved := &headMovesAfterChecks3048{stub: f.github, checks: []github.PullRequestCheck{{Name: "build", State: "success", Bucket: "pass"}}}
+		f.worker.ReviewAdmissionGitHubFactory = func(string) remoteReviewAdmissionGitHub { return moved }
+		f.run(t)
+		f.assertRefusedBeforeProvision(t, remoteReviewAvoidedStale, 0)
+		f.requireJobState(t, string(workflow.JobFailed))
+	})
+}
+
+// headMovesAfterChecks3048 reports the dispatched head until the checks are
+// read, then green checks that belong to a push landing between the reads,
+// and the new head from then on.
+type headMovesAfterChecks3048 struct {
+	stub    *remoteReviewAdmissionGitHubStub
+	checks  []github.PullRequestCheck
+	checked bool
+}
+
+func (m *headMovesAfterChecks3048) GetPullRequest(ctx context.Context, repo github.Repository, number int64) (github.PullRequest, error) {
+	pull, err := m.stub.GetPullRequest(ctx, repo, number)
+	if m.checked {
+		pull.HeadSHA = strings.Repeat("b", 40)
+	}
+	return pull, err
+}
+
+func (m *headMovesAfterChecks3048) ListPullRequestChecks(context.Context, github.Repository, int64) ([]github.PullRequestCheck, error) {
+	m.checked = true
+	return m.checks, nil
+}
+
+// #3048 review: native fan-out enqueues a review with no backend; its
+// repository's checks route must put it on its provider's lane before lanes
+// are chosen, not only once a worker (and a host slot) already took it.
+func TestDispatchScanRoutesChecksReviewsOntoTheirLane(t *testing.T) {
+	f := newRouterPreferFixture(t)
+	if lane := queuedJobRemoteLane(f.job); lane != "" {
+		t.Fatalf("enqueued lane = %q; the fixture must start unrouted", lane)
+	}
+	pending, err := listPendingQueuedJobs(f.ctx, f.worker, "owner/repo", "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var scanned *db.Job
+	for i := range pending {
+		if pending[i].ID == f.job.ID {
+			scanned = &pending[i]
+		}
+	}
+	if scanned == nil {
+		t.Fatalf("dispatch scan of %d jobs lacks the queued review %s", len(pending), f.job.ID)
+	}
+	if lane := queuedJobRemoteLane(*scanned); lane != config.RemoteExecProviderAnySandbox {
+		t.Fatalf("scanned lane = %q; want anysandbox before lane selection", lane)
+	}
+	stored, err := f.store.GetJob(f.ctx, f.job.ID)
+	if err != nil || queuedJobRemoteLane(stored) != config.RemoteExecProviderAnySandbox {
+		t.Fatalf("stored lane = %q (%v); want the route persisted", queuedJobRemoteLane(stored), err)
+	}
 }
 
 func TestChecksRoutedReviewSkipsTheGatesOnlyWhenTheRepositorySaysSo(t *testing.T) {

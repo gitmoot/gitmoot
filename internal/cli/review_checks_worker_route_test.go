@@ -13,6 +13,7 @@ import (
 	"github.com/gitmoot/gitmoot/internal/config"
 	"github.com/gitmoot/gitmoot/internal/db"
 	"github.com/gitmoot/gitmoot/internal/execbackend"
+	"github.com/gitmoot/gitmoot/internal/github"
 	"github.com/gitmoot/gitmoot/internal/runtime"
 	"github.com/gitmoot/gitmoot/internal/workflow"
 )
@@ -59,6 +60,9 @@ func newProducerReviewFixture(t *testing.T, runtimeName, checksConfig string, re
 		t.Fatal(err)
 	}
 	fixture := &producerReviewFixture{remoteReviewAdmissionFixture: base}
+	// A routed review passes the CI gate since #3048: green CI keeps these
+	// tests about routing.
+	base.github.checks = []github.PullRequestCheck{{Name: "build", State: "success", Bucket: "pass"}}
 	fixture.job = job
 	fixture.worker.ExecutionBackendFactory = func(backend execbackend.Backend, cfg config.RemoteExecConfig) (execbackend.ExecutionBackend, error) {
 		fixture.backends = append(fixture.backends, backend)

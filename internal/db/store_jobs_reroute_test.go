@@ -114,3 +114,33 @@ func TestRouteQueuedJobRemoteCountsOnlyTheRoutedProvider(t *testing.T) {
 		t.Fatalf("second E2B route with the slot taken: routed=%v err=%v", routed, err)
 	}
 }
+
+// #3048 review: a queued remote review held until a future blocker_retry_at
+// (waiting for its CI) reserves nothing and cannot start, so it must not keep
+// the one slot from another review; once its hold lapses it counts again.
+func TestRouteQueuedJobRemoteSkipsFutureHeldJobs(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		retryAt time.Time
+		want    bool
+	}{
+		{"held", time.Now().Add(time.Hour), true},
+		{"hold lapsed", time.Now().Add(-time.Minute), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			store := openStoreOperationsTestStore(t)
+			insertWorktreeRefJob(t, store, "held", "queued", `{"repo":"o/r"}`)
+			heldPayload := `{"repo":"o/r","exec_backend":"remote","blocker_retry_at":"` + tc.retryAt.UTC().Format(time.RFC3339Nano) + `"}`
+			if ok, err := store.RerouteQueuedJobPayload(ctx, "held", heldPayload, 0, JobEvent{JobID: "held", Kind: "hold", Message: "m"}); err != nil || !ok {
+				t.Fatalf("hold: ok=%v err=%v", ok, err)
+			}
+			insertWorktreeRefJob(t, store, "a", "queued", `{"repo":"o/r"}`)
+			cap := ExecBackendCostCap{Configured: true, MaxReservedUSD: 100, PerAttemptUSD: 1, MaxConcurrent: 1}
+			ev := JobEvent{Kind: "disk_guard_routed_remote", Message: "m"}
+			if routed, err := store.RouteQueuedJobRemote(ctx, "a", `{"repo":"o/r","exec_backend":"remote"}`, 0, cap, ev); err != nil || routed != tc.want {
+				t.Fatalf("route beside a %s review: routed=%v err=%v, want %v", tc.name, routed, err, tc.want)
+			}
+		})
+	}
+}
