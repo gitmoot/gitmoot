@@ -73,6 +73,10 @@ func TestChecksRoutedReviewWaitsForFullCapThenIsAdmitted(t *testing.T) {
 	if held["blocker_retry_at"] == nil || held["remote_cap_wait_since"] == nil {
 		t.Fatalf("waiting payload has no hold: %v", held)
 	}
+	// The waiter's place in line is per provider (#3079).
+	if provider, _ := held["remote_cap_wait_provider"].(string); provider == "" {
+		t.Fatalf("waiting payload does not name the provider it waits on: %v", held)
+	}
 	if !queuedJobBlockerHeld(waiting, time.Now()) {
 		t.Fatal("waiting review is not held from the next scheduler tick")
 	}

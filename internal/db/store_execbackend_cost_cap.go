@@ -97,6 +97,9 @@ type ExecBackendCapRefusal struct {
 	Template              string
 	TemplateLiveCount     int
 	MaxConcurrentTemplate int
+	// QueuedAhead is how many older capacity waiters on this provider the
+	// reservation had to leave room for (#3079).
+	QueuedAhead int
 }
 
 // ExecBackendProviderSandboxd and ExecBackendProviderSandboxdLinux are the
@@ -138,6 +141,9 @@ func (r *ExecBackendCapRefusal) Error() string {
 	default:
 		fmt.Fprintf(&b, "execution backend cost cap refused this provision: reserving $%.4f against $%.4f already reserved, cap $%.4f",
 			r.RequestUSD, r.ReservedUSD, r.MaxReservedUSD)
+	}
+	if r.QueuedAhead > 0 {
+		fmt.Fprintf(&b, "; %d older waiting review(s) are served first", r.QueuedAhead)
 	}
 	if r.OperandsErr != nil {
 		fmt.Fprintf(&b, "; operands unavailable: %v", r.OperandsErr)

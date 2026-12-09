@@ -117,6 +117,8 @@ func (b *ledgeredExecutionBackend) Provision(ctx context.Context, scope execback
 		// on a bound that is already pessimistic.
 		CostReservedUSD: cost.PerAttemptUSD,
 		Template:        template,
+		// Older capacity waiters on this provider are served first (#3079).
+		QueueActiveAfter: remoteReviewCapWaitActiveAfter(b.now().UTC()),
 	}, cost); err != nil {
 		return nil, fmt.Errorf("reserve execution backend attempt: %w", err)
 	}
@@ -360,6 +362,14 @@ func (b *ledgeredExecutionBackend) reconcileInventory(ctx context.Context, repor
 			}
 			attempt.SandboxID = &id
 			attempt.State = db.ExecBackendAttemptStateRunning
+		}
+		// A destroying attempt's teardown was already decided by its owner, so
+		// the exact ledger match authorizes the delete even while that owner
+		// (this daemon) is alive. Without it, a DELETE that failed once (a
+		// provider 502/503) was never retried, and the row held a cap slot
+		// until its TTL ran out (#3079).
+		if attempt.State == db.ExecBackendAttemptStateDestroying {
+			instance.Reapable = true
 		}
 		if !instance.Reapable {
 			continue

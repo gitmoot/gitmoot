@@ -408,6 +408,11 @@ type JobPayload struct {
 	// provider's cost or concurrency cap full (RFC 3339). The wait is bounded
 	// from this instant; it is cleared once the review provisions.
 	RemoteCapWaitSince string `json:"remote_cap_wait_since,omitempty"`
+	// RemoteCapWaitProvider names the provider whose cap the review is waiting
+	// on, set and cleared with RemoteCapWaitSince. A reservation on that
+	// provider leaves room for every older waiter still retrying, so the
+	// oldest waiter gets the next free slot (#3079).
+	RemoteCapWaitProvider string `json:"remote_cap_wait_provider,omitempty"`
 	// DiskGuardRouted marks a review the disk guard switched to the remote
 	// backend while local disk was low ([disk_guard] remote_reviews). Any
 	// refusal of that remote run puts it back to waiting locally instead of
