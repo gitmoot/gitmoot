@@ -369,6 +369,7 @@ func (w jobWorker) run(ctx context.Context, job db.Job) (returnErr error) {
 	if err != nil {
 		return w.finishQueuedJob(ctx, job, workflow.JobFailed, err)
 	}
+	scannedLane := queuedJobRemoteLane(job)
 	job, payload, owned, err := w.routeReviewChecks(ctx, job, payload)
 	if err != nil {
 		if finishErr := w.finishQueuedJob(ctx, job, workflow.JobFailed, err); finishErr != nil {
@@ -378,6 +379,15 @@ func (w jobWorker) run(ctx context.Context, job db.Job) (returnErr error) {
 		return nil
 	}
 	if !owned {
+		return nil
+	}
+	// #3048: the scheduler admitted this job against the remote lane it
+	// scanned. A route refreshed since onto another lane (a changed
+	// checks_provider) would run against that lane's reservation, so the job
+	// stays queued and the next selection admits it on its own lane. A job
+	// admitted on a host slot keeps it: that over-counts, never under-counts.
+	if lane := queuedJobRemoteLane(job); scannedLane != "" && lane != scannedLane {
+		writeLine(w.Stdout, "job %s: checks routing moved it from lane %q to %q; returned to selection", job.ID, scannedLane, lane)
 		return nil
 	}
 	job, payload, owned, err = w.applyReviewModelCooldown(ctx, job, payload)

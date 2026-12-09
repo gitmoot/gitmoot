@@ -121,6 +121,11 @@ func runRemoteReviewAgainstProviderWith(t *testing.T, configure func(*remoteLife
 		}
 	}
 	worker.CommenterFactory = func(string) github.Client { return &cliPollFakeGitHub{} }
+	// The dispatch scan routes a queued review before it is admitted to a
+	// lane (#3048), so run sees the job as dispatch hands it over.
+	if scanned := routeQueuedReviewChecks(ctx, worker, []db.Job{job}); len(scanned) == 1 {
+		job = scanned[0]
+	}
 	_ = worker.run(ctx, job)
 
 	outcome := remoteProviderRetryOutcome{}

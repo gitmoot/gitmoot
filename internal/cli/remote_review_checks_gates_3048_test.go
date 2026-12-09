@@ -173,15 +173,28 @@ func TestChecksRoutedReviewKeepsTheRemoteGates(t *testing.T) {
 		f.run(t)
 		f.assertRefusedBeforeProvision(t, remoteReviewAvoidedCIPending, 0)
 	})
+	// A push while the reviewed head's checks are read leaves them green on a
+	// head the pull request no longer has: the review is refused as stale.
+	t.Run("a push during the checks read is caught", func(t *testing.T) {
+		f := checksRoutedAdmissionFixture(t, "")
+		forge := &checksByRef3048{stub: f.github,
+			checks:     map[string][]github.PullRequestCheck{f.head: {{Name: "build", State: "success"}}},
+			moveHeadTo: strings.Repeat("c", 40)}
+		f.worker.ReviewAdmissionGitHubFactory = func(string) remoteReviewAdmissionGitHub { return forge }
+		f.run(t)
+		f.assertRefusedBeforeProvision(t, remoteReviewAvoidedStale, 0)
+	})
 }
 
 // checksByRef3048 serves each commit's own check runs and, for every commit,
-// statuses; it records the refs whose checks were read.
+// statuses; it records the refs whose checks were read. moveHeadTo, when set,
+// moves the pull request's head while its checks are being read.
 type checksByRef3048 struct {
-	stub     *remoteReviewAdmissionGitHubStub
-	checks   map[string][]github.PullRequestCheck
-	statuses []github.CommitStatus
-	refs     []string
+	stub       *remoteReviewAdmissionGitHubStub
+	checks     map[string][]github.PullRequestCheck
+	statuses   []github.CommitStatus
+	refs       []string
+	moveHeadTo string
 }
 
 func (f *checksByRef3048) GetPullRequest(ctx context.Context, repo github.Repository, number int64) (github.PullRequest, error) {
@@ -190,6 +203,9 @@ func (f *checksByRef3048) GetPullRequest(ctx context.Context, repo github.Reposi
 
 func (f *checksByRef3048) ListCheckRunsForRef(_ context.Context, _ github.Repository, ref string) ([]github.PullRequestCheck, error) {
 	f.refs = append(f.refs, ref)
+	if f.moveHeadTo != "" {
+		f.stub.pull.HeadSHA = f.moveHeadTo
+	}
 	return f.checks[ref], nil
 }
 
@@ -264,6 +280,89 @@ func TestDispatchScanReroutesADerivedRouteWhenTheProviderChanges(t *testing.T) {
 	}
 	if _, _, _, err := f.worker.routeReviewChecks(f.ctx, stored, payload); err != nil {
 		t.Fatalf("worker refused the re-routed review: %v", err)
+	}
+}
+
+// scanStoredJob3048 runs a dispatch scan of owner/repo and returns the stored
+// review with its payload.
+func scanStoredJob3048(t *testing.T, f *producerReviewFixture) (db.Job, workflow.JobPayload) {
+	t.Helper()
+	if _, err := listPendingQueuedJobs(f.ctx, f.worker, "owner/repo", "", true); err != nil {
+		t.Fatal(err)
+	}
+	stored, err := f.store.GetJob(f.ctx, f.job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload, err := daemonJobPayload(stored)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return stored, payload
+}
+
+// #3048 review round 3: removing the route returns a derived route's review
+// to the unrouted review it was enqueued as, as if no scan had reached it.
+// The route first drops its router preference, so the removal is what clears
+// the route, not the #3033 preference rule.
+func TestDispatchScanClearsADerivedRouteWhenTheRouteIsRemoved(t *testing.T) {
+	f := newRouterPreferFixture(t)
+	rewriteRouterPreferConfig(t, f, routerPreferLine, "")
+	if stored, payload := scanStoredJob3048(t, f); queuedJobRemoteLane(stored) != config.RemoteExecProviderAnySandbox || payload.ExecRouterPrefer != "" {
+		t.Fatalf("first scan lane = %q prefer %q; want anysandbox without a preference", queuedJobRemoteLane(stored), payload.ExecRouterPrefer)
+	}
+	rewriteRouterPreferConfig(t, f, routerPreferRoute[:len(routerPreferRoute)-len(routerPreferLine)], "")
+	stored, payload := scanStoredJob3048(t, f)
+	if _, set := payload.ExecBackendOverride(); set || payload.ExecProvider != "" || payload.ReviewChecksRouted || payload.ReviewChecksRouteDerived || payload.ExecRouterPrefer != "" {
+		t.Fatalf("payload after removing the route = %+v; want the derived route cleared", payload)
+	}
+	if lane := queuedJobRemoteLane(stored); lane != "" {
+		t.Fatalf("lane after removing the route = %q; want none", lane)
+	}
+}
+
+// #3048 review round 3: a review admitted on one remote lane whose derived
+// route moved to another before it ran does not run against the lane it was
+// admitted on; it stays queued for the next selection.
+func TestWorkerReturnsAReviewWhoseRouteChangedLaneToSelection(t *testing.T) {
+	f := newRouterPreferFixture(t)
+	scanned, _ := scanStoredJob3048(t, f)
+	if lane := queuedJobRemoteLane(scanned); lane != config.RemoteExecProviderAnySandbox {
+		t.Fatalf("scanned lane = %q; want anysandbox", lane)
+	}
+	rewriteRouterPreferConfig(t, f, "checks_provider = \"anysandbox\"\n"+routerPreferLine, "checks_provider = \"e2b\"\nchecks_template = \"swift-tmpl\"\n")
+	if err := f.worker.run(f.ctx, scanned); err != nil {
+		t.Fatal(err)
+	}
+	stored, err := f.store.GetJob(f.ctx, f.job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.State != string(workflow.JobQueued) || queuedJobRemoteLane(stored) != config.RemoteExecProviderE2B {
+		t.Fatalf("review after its lane moved: state %q lane %q; want queued on e2b", stored.State, queuedJobRemoteLane(stored))
+	}
+}
+
+// #3048 review round 3: a route fixed at dispatch, E2B stored as an empty
+// provider, is never rewritten by a scan when the configured provider
+// changes, and run refuses it instead of moving it.
+func TestDispatchScanNeverRewritesARouteFixedAtDispatch(t *testing.T) {
+	f := newRouterPreferFixture(t)
+	stored, payload := scanStoredJob3048(t, f)
+	payload.ExecProvider, payload.ExecRouterPrefer, payload.ReviewChecksRouteDerived = "", "", false
+	encoded, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.store.UpdateJobPayload(f.ctx, f.job.ID, string(encoded)); err != nil {
+		t.Fatal(err)
+	}
+	stored, payload = scanStoredJob3048(t, f)
+	if lane := queuedJobRemoteLane(stored); lane != config.RemoteExecProviderE2B || payload.ExecProvider != "" {
+		t.Fatalf("pinned E2B review after a scan under an AnySandbox route: lane %q provider %q; want it left on E2B", lane, payload.ExecProvider)
+	}
+	if _, _, _, err := f.worker.routeReviewChecks(f.ctx, stored, payload); err == nil || !strings.Contains(err.Error(), "routed at dispatch") {
+		t.Fatalf("run route err = %v; want the pinned review refused", err)
 	}
 }
 

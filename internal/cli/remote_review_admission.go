@@ -134,18 +134,30 @@ func (w jobWorker) admitRemoteReview(ctx context.Context, job db.Job, payload wo
 			return newRemoteReviewRefusal(fallback, detail)
 		}
 		client := w.remoteReviewAdmissionClient(checkout, runner)
-		pull, err := client.GetPullRequest(ctx, repo, int64(payload.PullRequest))
-		if err != nil {
-			return false, unreadable(remoteReviewAvoidedStale, fmt.Sprintf("re-read pull request head before remote review: %v", err))
+		// The head is read before the checks, which are then read for that
+		// SHA, and read again after them: a push while the checks were read
+		// leaves green checks on a head the pull request no longer has.
+		headCurrent := func() error {
+			pull, err := client.GetPullRequest(ctx, repo, int64(payload.PullRequest))
+			if err != nil {
+				return unreadable(remoteReviewAvoidedStale, fmt.Sprintf("re-read pull request head before remote review: %v", err))
+			}
+			if currentHead := strings.ToLower(strings.TrimSpace(pull.HeadSHA)); currentHead != head {
+				return newRemoteReviewRefusal(remoteReviewAvoidedStale, fmt.Sprintf("remote review head %s is stale; pull request #%d is now at %s", head, payload.PullRequest, currentHead))
+			}
+			return nil
 		}
-		if currentHead := strings.ToLower(strings.TrimSpace(pull.HeadSHA)); currentHead != head {
-			return false, newRemoteReviewRefusal(remoteReviewAvoidedStale, fmt.Sprintf("remote review head %s is stale; pull request #%d is now at %s", head, payload.PullRequest, currentHead))
+		if err := headCurrent(); err != nil {
+			return false, err
 		}
 		requireGreen := reviewConfig.For(repo.FullName()).RemoteRequireCIGreen
 		if payload.PolicyRoutedReview || payload.ReviewChecksRouted || requireGreen {
 			checks, err := remoteReviewHeadChecks(ctx, client, repo, head)
 			if err != nil {
 				return false, unreadable(remoteReviewAvoidedRedCI, fmt.Sprintf("remote review CI policy could not read the checks of head %s: %v", head, err))
+			}
+			if err := headCurrent(); err != nil {
+				return false, err
 			}
 			ci := classifyRemoteReviewChecks(checks)
 			// A checks-routed review never takes an empty rollup as proof that
