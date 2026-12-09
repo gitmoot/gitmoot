@@ -390,6 +390,18 @@ func (e Engine) ReconcileCarriedApprovalStatus(ctx context.Context, repo string,
 			return err
 		}
 		carried = approval.Approved && approval.CarriedFrom != ""
+		// The carry was recorded under the blocking threshold of its day
+		// (#3084): an open finding below it did not hold the head. A
+		// threshold raised since makes that finding hold, and only a review
+		// at the head can discharge it, so the carry is revoked for every
+		// reader, not just this status.
+		if carried && e.ledgerHoldsHead(ctx, jobs, repo, pullRequest, approvingTaskID(jobs, approval.JobID), head) {
+			if err := markCarry(ctx, e.Store, entry.recordJob, head, ApprovalCarryRevokedEventKind,
+				fmt.Sprintf("an open finding now holds the head under blocking_severity %s, which only a review at the head can discharge; the carried approval no longer holds", e.reviewBlockingSeverity(repo))); err != nil {
+				return err
+			}
+			carried = false
+		}
 	}
 	if entry.posted && entry.postedCarried == carried {
 		return nil

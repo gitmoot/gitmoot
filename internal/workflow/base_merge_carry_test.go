@@ -665,6 +665,71 @@ func TestCarryRefusesARetargetedPullRequest(t *testing.T) {
 	})
 }
 
+// #3084 r1: a carry recorded while an open P2 sat below a P1 threshold is
+// revoked when the threshold is raised to P2 with the head unchanged: the P2
+// now holds the head, which only a review there can discharge, so no reader
+// may keep counting the carry and the status is posted again.
+func TestCarryIsRevokedWhenARaisedThresholdMakesAnOpenFindingHold(t *testing.T) {
+	ctx := context.Background()
+	// The ledger keys on real head SHAs, so this builds carryFixture's pull
+	// request with hexadecimal heads.
+	headOne, headTwo := strings.Repeat("1", 40), strings.Repeat("2", 40)
+	store, engine := reviewRefanoutFixture(t)
+	insertPriorReviewResult(t, store, "prior-review", headOne, testedApproval)
+	engine.ReviewChangedFiles = func(_ context.Context, _ string, _ int, _ string, prev, head string) (ReviewScopeDiff, error) {
+		if prev == headOne && head == headTwo {
+			return ReviewScopeDiff{MergeBase: "mb-two", BaseMoved: true, OwnFiles: []string{"own/y.go"}, ModesProven: true}, nil
+		}
+		return ReviewScopeDiff{}, ReviewScopeUnavailableError{Reason: "not ancestor"}
+	}
+	engine.CarryApprovalAllowed = func(string) bool { return true }
+	engine.PullRequestRetargeted = func(context.Context, string, int) (bool, error) { return false, nil }
+	engine.CarriedStatus = NewCarriedStatusMemo()
+	var posts []string
+	engine.PostReviewLevel = func(_ context.Context, _ string, _ int, head string, _ string) bool {
+		posts = append(posts, head)
+		return true
+	}
+	engine.MergeGate = &fakeMergeGate{decision: MergeDecision{Deferred: true}}
+	threshold := "P1"
+	engine.ReviewBlockingSeverity = func(string) string { return threshold }
+	seedFinding(t, store, 1678, headOne, "F-1", "P2")
+	atHeadTwo := func() HeadApproval {
+		t.Helper()
+		jobs, err := store.ListReviewJobsForPullRequest(ctx, "gitmoot/gitmoot", 1678)
+		if err != nil {
+			t.Fatal(err)
+		}
+		approval, err := ReviewApprovalAtHeadOrCarried(ctx, jobs, "gitmoot/gitmoot", 1678, headTwo, "", store.ListJobEvents)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return approval
+	}
+	reconcile := func() {
+		t.Helper()
+		if err := engine.ReconcileCarriedApprovalStatus(ctx, "gitmoot/gitmoot", 1678, "main", headTwo); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := engine.CarryApprovalOnObservedHead(ctx, "gitmoot/gitmoot", 1678, "main", headTwo); err != nil {
+		t.Fatal(err)
+	}
+	reconcile()
+	if approval := atHeadTwo(); approval.CarriedFrom != headOne {
+		t.Fatalf("approval at head two = %+v, want the carry: a P2 does not hold under P1", approval)
+	}
+	threshold = "P2"
+	reconcile()
+	if approval := atHeadTwo(); approval.Approved {
+		t.Fatalf("approval at head two = %+v, want none: the open P2 holds the head under P2", approval)
+	}
+	if len(posts) != 2 {
+		t.Fatalf("review-level posts = %v, want a second post withdrawing the carried success", posts)
+	}
+}
+
 // engineWithFreshMemo is engine with a fresh carried-status memo, as after a
 // daemon restart.
 func engineWithFreshMemo(engine Engine) Engine {

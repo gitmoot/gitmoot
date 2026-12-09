@@ -528,8 +528,8 @@ func EnsureLedgerObligationsObserved(ctx context.Context, store *db.Store, repo 
 			_ = store.AddTaskEvent(ctx, db.TaskEvent{
 				TaskID: taskID,
 				Kind:   "findings_ledger_reported_not_blocking",
-				Reason: fmt.Sprintf("%d finding(s) at head %s do not hold the merge under note 129657: %s",
-					len(reported), shortHead(headSHA), namedObligations(reported)),
+				Reason: fmt.Sprintf("%d finding(s) at head %s do not hold the merge: below blocking_severity %s, or P3 (note 129657, #3084): %s",
+					len(reported), shortHead(headSHA), normalizedReviewBlockingSeverity(scope.BlockingSeverity), namedObligations(reported)),
 			})
 		}
 	}
