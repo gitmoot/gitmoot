@@ -229,6 +229,15 @@ candidate keep blocking. The engine records the stop round on `round_cap.stop`
 and repeats the single issue URL (or receipt) per deferred index in
 `round_cap.issues`.
 
+Two rounds past the stop round (`stop_round + 2`, round 8 by default; off with
+the stop round) is the review round ceiling. Past it, `gitmoot review request`
+refuses a pre-merge review of that pull request unless it carries
+`--beyond-round-ceiling "<why>"`; the reason is recorded on the review as a
+`review_round_ceiling_overridden` event. The hub path does not take the flag.
+Native fan-out stops past the ceiling and records a
+`review_round_ceiling_reached` task event. Post-merge reviews and PR comment
+commands are not limited.
+
 ## changes_made, tests_run, needs
 
 Emit strings. An object element is accepted and stored as compact JSON, a

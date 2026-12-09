@@ -24,7 +24,10 @@ func (e Engine) HandlePullRequestOpened(ctx context.Context, event PullRequestEv
 		return err
 	}
 	ref := taskRefFromPullRequest(event)
-	if err := e.setTaskState(ctx, ref, TaskPullRequestOpen); err != nil {
+	// taskID is the row the branch actually advanced: a retry carrying a fresh
+	// task id for an existing branch advances the branch's canonical task.
+	taskID, err := e.setTaskStateResolved(ctx, ref, TaskPullRequestOpen)
+	if err != nil {
 		return err
 	}
 	if err := e.ensureAgentAllowed(ctx, JobRequest{
@@ -157,31 +160,41 @@ func (e Engine) HandlePullRequestOpened(ctx context.Context, event PullRequestEv
 		}
 		reviewers = filtered
 	}
+	// Before the dispatch round is derived: a refused fan-out needs none of it.
+	if past, err := e.fanoutPastRoundCeiling(ctx, event, taskID); err != nil {
+		return err
+	} else if past {
+		// A refused fan-out dispatches nothing, but a base-merge-only head must
+		// still leave a standing objection standing, exactly as below.
+		jobs, err := e.Store.ListJobs(ctx)
+		if err != nil {
+			return err
+		}
+		if _, scopeErr := e.followUpReviewScopes(ctx, event, reviewers, jobs); scopeErr != nil {
+			held, err := e.holdStandingBaseMergeObjection(ctx, ref, event, jobs, scopeErr)
+			if err != nil {
+				return err
+			}
+			// A comparison that failed proves nothing either way: return it
+			// before the baseline moves, so the next poll retries the proof,
+			// as the dispatching path below does.
+			var unavailable ReviewScopeUnavailableError
+			if !held && !errors.As(scopeErr, &unavailable) {
+				return scopeErr
+			}
+		}
+		return e.recordPullRequestBaseline(ctx, event)
+	}
 	reviewRound, reviewJobs, err := e.nextReviewRound(ctx, event)
 	if err != nil {
 		return err
 	}
 	reviewScopes, err := e.followUpReviewScopes(ctx, event, reviewers, reviewJobs)
 	if err != nil {
-		var baseEmpty baseMergeEmptyScopeError
-		if errors.As(err, &baseEmpty) {
-			if standing, ok := e.checkStandingBaseMergeObjectionWithCachedDiff(ctx, reviewJobs, event.Repo, event.PullRequest, "", event.HeadSHA, db.DefaultReviewPurpose, baseEmpty.previousHead, baseEmpty.diff); ok {
-				if err := e.setTaskState(ctx, ref, TaskChangesRequested); err != nil {
-					return err
-				}
-				recorded, recordedErr := e.reviewSkippedStandingObjectionRecorded(ctx, event.TaskID, event.PullRequest, event.HeadSHA)
-				if recordedErr != nil {
-					return recordedErr
-				}
-				if !recorded {
-					reason := fmt.Sprintf("repo=%s pull_request=%d head_sha=%s: base-merge-only head has no own changes since %s; blocking changes_requested review %s still stands (%d open blocking finding(s): %s)",
-						event.Repo, event.PullRequest, event.HeadSHA, standing.PriorHead, standing.Job.ID, len(standing.FormattedList), strings.Join(standing.FormattedList, "; "))
-					if eventErr := e.Store.AddTaskEvent(ctx, db.TaskEvent{TaskID: event.TaskID, Kind: ReviewSkippedStandingObjectionEventKind, Reason: reason}); eventErr != nil {
-						return eventErr
-					}
-				}
-				return e.recordPullRequestBaseline(ctx, event)
-			}
+		if held, holdErr := e.holdStandingBaseMergeObjection(ctx, ref, event, reviewJobs, err); holdErr != nil {
+			return holdErr
+		} else if held {
+			return e.recordPullRequestBaseline(ctx, event)
 		}
 		var unavailable ReviewScopeUnavailableError
 		if !errors.As(err, &unavailable) {
@@ -931,6 +944,37 @@ func (e Engine) nextReviewRound(ctx context.Context, event PullRequestEvent) (st
 		return existingHeadRound, jobs, nil
 	}
 	return "review-" + strconv.Itoa(maxReviewRound+1), jobs, nil
+}
+
+// holdStandingBaseMergeObjection keeps a blocking verdict standing when the
+// head only merged the base in since it (scopeErr is a baseMergeEmptyScopeError
+// and that verdict's blocking findings are untouched): the task stays
+// changes_requested and the skip is recorded once per head. It reports whether
+// it held one.
+func (e Engine) holdStandingBaseMergeObjection(ctx context.Context, ref taskRef, event PullRequestEvent, reviewJobs []db.Job, scopeErr error) (bool, error) {
+	var baseEmpty baseMergeEmptyScopeError
+	if !errors.As(scopeErr, &baseEmpty) {
+		return false, nil
+	}
+	standing, ok := e.checkStandingBaseMergeObjectionWithCachedDiff(ctx, reviewJobs, event.Repo, event.PullRequest, "", event.HeadSHA, db.DefaultReviewPurpose, baseEmpty.previousHead, baseEmpty.diff)
+	if !ok {
+		return false, nil
+	}
+	if err := e.setTaskState(ctx, ref, TaskChangesRequested); err != nil {
+		return false, err
+	}
+	recorded, err := e.reviewSkippedStandingObjectionRecorded(ctx, event.TaskID, event.PullRequest, event.HeadSHA)
+	if err != nil {
+		return false, err
+	}
+	if !recorded {
+		reason := fmt.Sprintf("repo=%s pull_request=%d head_sha=%s: base-merge-only head has no own changes since %s; blocking changes_requested review %s still stands (%d open blocking finding(s): %s)",
+			event.Repo, event.PullRequest, event.HeadSHA, standing.PriorHead, standing.Job.ID, len(standing.FormattedList), strings.Join(standing.FormattedList, "; "))
+		if err := e.Store.AddTaskEvent(ctx, db.TaskEvent{TaskID: event.TaskID, Kind: ReviewSkippedStandingObjectionEventKind, Reason: reason}); err != nil {
+			return false, err
+		}
+	}
+	return true, nil
 }
 
 func (e Engine) reviewApprovalAlreadyAdvanced(ctx context.Context, ref taskRef) (bool, error) {

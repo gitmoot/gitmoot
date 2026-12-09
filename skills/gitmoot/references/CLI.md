@@ -1260,7 +1260,7 @@ Usage of repo set-interval:
 
 ```text
 Usage:
-  gitmoot review request --pr NUMBER [--repo OWNER/REPO] [--head SHA] [--branch NAME] [--purpose code|security|ui|architecture] [--role ROLE] [--ttl DURATION] [--reviewer NAME] [--message TEXT] [--runtime NAME] [--exec-backend local|remote] [--exec-provider e2b|sandboxd|sandboxd-linux] [--model PROVIDER/MODEL] [--effort LEVEL] [--campaign LABEL] [--session REF] [--full] [--post-merge] [--no-execution] [--part NAME [--supersede RUN --reason TEXT]] [--related-pr N]... [--allow-prompt-head-mismatch] [--background] [--json] [--home DIR] [-- "review instructions"]
+  gitmoot review request --pr NUMBER [--repo OWNER/REPO] [--head SHA] [--branch NAME] [--purpose code|security|ui|architecture] [--role ROLE] [--ttl DURATION] [--reviewer NAME] [--message TEXT] [--runtime NAME] [--exec-backend local|remote] [--exec-provider e2b|sandboxd|sandboxd-linux] [--model PROVIDER/MODEL] [--effort LEVEL] [--campaign LABEL] [--session REF] [--full] [--post-merge] [--no-execution] [--part NAME [--supersede RUN --reason TEXT]] [--related-pr N]... [--allow-prompt-head-mismatch] [--beyond-round-ceiling REASON] [--background] [--json] [--home DIR] [-- "review instructions"]
   gitmoot review status --pr NUMBER [--repo OWNER/REPO] [--json] [--home DIR]
   gitmoot review level --repo OWNER/REPO --pr NUMBER [--gate] [--json] [--home DIR]
   gitmoot review list [--repo owner/repo] [--pr n] [--state state] [--campaign label] [--killed] [--limit n] [--json]
@@ -1362,6 +1362,8 @@ Usage of review request:
     	dispatch even when a carried finding cites a commit outside this pull request's history
   -background
     	accepted for compatibility: the router always queues the review for the daemon
+  -beyond-round-ceiling string
+    	request a pre-merge review past the review round ceiling (stop_round + 2) anyway; the reason is recorded on the review. Past the ceiling the seat ships with a follow-up issue or redesigns
   -branch string
     	pull request head branch (defaults to the pull request's branch)
   -campaign string

@@ -457,6 +457,9 @@ type localAgentDispatchRequest struct {
 	// without the required audit. It is set by prepareLocalReviewTask and never
 	// persisted in the job payload.
 	ReviewTaskHeadDivergence string
+	// RequiredJobEvents are inserted with the queued job, in the same
+	// transaction, such as a review's round-ceiling override reason (#3086).
+	RequiredJobEvents []db.JobEvent
 	// JobID, when set, replaces the minted per-dispatch id. `gitmoot review
 	// request` (#2171) derives it from repo/PR/head/purpose so the jobs.id
 	// PRIMARY KEY insert is the atomic claim between concurrent requesters:
@@ -1158,7 +1161,7 @@ func dispatchLocalAgentJob(ctx context.Context, store *db.Store, request localAg
 	if !request.Background {
 		effectiveRuntimeAtEnqueue = effectiveAgent.Runtime
 	}
-	var requiredEvents []db.JobEvent
+	requiredEvents := append([]db.JobEvent(nil), request.RequiredJobEvents...)
 	if divergence := strings.TrimSpace(request.ReviewTaskHeadDivergence); divergence != "" {
 		requiredEvents = append(requiredEvents, db.JobEvent{Kind: "review_task_head_divergence", Message: divergence})
 	}
