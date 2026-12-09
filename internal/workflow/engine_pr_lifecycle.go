@@ -161,6 +161,11 @@ func (e Engine) HandlePullRequestOpened(ctx context.Context, event PullRequestEv
 	if err != nil {
 		return err
 	}
+	if past, err := e.fanoutPastRoundCeiling(ctx, event); err != nil {
+		return err
+	} else if past {
+		return e.recordPullRequestBaseline(ctx, event)
+	}
 	reviewScopes, err := e.followUpReviewScopes(ctx, event, reviewers, reviewJobs)
 	if err != nil {
 		var baseEmpty baseMergeEmptyScopeError

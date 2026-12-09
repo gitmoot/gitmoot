@@ -132,7 +132,7 @@ func runReview(args []string, stdout, stderr io.Writer) int {
 
 func printReviewUsage(w io.Writer) {
 	fmt.Fprintln(w, "Usage:")
-	fmt.Fprintln(w, "  gitmoot review request --pr NUMBER [--repo OWNER/REPO] [--head SHA] [--branch NAME] [--purpose code|security|ui|architecture] [--role ROLE] [--ttl DURATION] [--reviewer NAME] [--message TEXT] [--runtime NAME] [--exec-backend local|remote] [--exec-provider e2b|sandboxd|sandboxd-linux] [--model PROVIDER/MODEL] [--effort LEVEL] [--campaign LABEL] [--session REF] [--full] [--post-merge] [--no-execution] [--part NAME [--supersede RUN --reason TEXT]] [--related-pr N]... [--allow-prompt-head-mismatch] [--background] [--json] [--home DIR] [-- \"review instructions\"]")
+	fmt.Fprintln(w, "  gitmoot review request --pr NUMBER [--repo OWNER/REPO] [--head SHA] [--branch NAME] [--purpose code|security|ui|architecture] [--role ROLE] [--ttl DURATION] [--reviewer NAME] [--message TEXT] [--runtime NAME] [--exec-backend local|remote] [--exec-provider e2b|sandboxd|sandboxd-linux] [--model PROVIDER/MODEL] [--effort LEVEL] [--campaign LABEL] [--session REF] [--full] [--post-merge] [--no-execution] [--part NAME [--supersede RUN --reason TEXT]] [--related-pr N]... [--allow-prompt-head-mismatch] [--beyond-round-ceiling REASON] [--background] [--json] [--home DIR] [-- \"review instructions\"]")
 	fmt.Fprintln(w, "  gitmoot review status --pr NUMBER [--repo OWNER/REPO] [--json] [--home DIR]")
 	fmt.Fprintln(w, "  gitmoot review level --repo OWNER/REPO --pr NUMBER [--gate] [--json] [--home DIR]")
 	fmt.Fprintln(w, "  gitmoot review list [--repo owner/repo] [--pr n] [--state state] [--campaign label] [--killed] [--limit n] [--json]")
@@ -225,7 +225,11 @@ type reviewRequestOptions struct {
 	// relatedPRs are same-repository pull requests whose exact head trees the
 	// review receives read-only at .gitmoot-related/pr-N (#2509).
 	relatedPRs []int
-	json       bool
+	// beyondRoundCeiling is the requester's reason for a pre-merge review past
+	// the review round ceiling, stop_round + 2 (#3086); without it such a
+	// request is refused.
+	beyondRoundCeiling string
+	json               bool
 }
 
 func runReviewRequest(args []string, stdout, stderr io.Writer) int {
@@ -255,6 +259,7 @@ func runReviewRequest(args []string, stdout, stderr io.Writer) int {
 	fs.StringVar(&opts.supersede, "supersede", "", "re-review at the same head: the settled review (of this --part, or the whole-head review without --part) whose verdict this request replaces once it lands; it must be blocking, an approval whose reviewer declared no evidence mode (stored static_only by default), or an approval while the findings ledger still lists obligations at that head (see gitmoot findings --at-head); same reviewer only; requires --reason")
 	fs.StringVar(&opts.supersedeReason, "reason", "", "why --supersede re-reviews the part; recorded on both runs")
 	fs.BoolVar(&opts.noExecution, "no-execution", false, "review by reading code and the exact-head CI evidence only; the reviewer seat cannot run any program (omp, local backend, linux/amd64)")
+	fs.StringVar(&opts.beyondRoundCeiling, "beyond-round-ceiling", "", "request a pre-merge review past the review round ceiling (stop_round + 2) anyway; the reason is recorded on the review. Past the ceiling the seat ships with a follow-up issue or redesigns")
 	fs.StringVar(&opts.evidenceManifest, "evidence-manifest", "", "absolute path of a JSON manifest (schema_version 1, head_sha, files[{path,bytes,sha256}]) of private files to install read-only into this remote E2B review's sandbox; every file is hash-verified now and again inside the sandbox; requires --exec-backend remote")
 	fs.Func("related-pr", "same-repository pull request whose exact head tree the reviewer gets read-only at .gitmoot-related/pr-N; repeatable; the daemon fetches refs/pull/N/head on this host and pins its head now", func(value string) error {
 		number, err := strconv.Atoi(strings.TrimSpace(value))
@@ -364,7 +369,7 @@ func runReviewRequest(args []string, stdout, stderr io.Writer) int {
 			"--campaign": opts.workflowID != "", "--session": opts.session != "", "--branch": opts.branch != "",
 			"--ttl": opts.ttl != defaultReviewRequestTTL, "--full": opts.full, "--allow-prompt-head-mismatch": opts.allowPromptHeadMismatch,
 			"--exec-backend": opts.execBackendSet, "--exec-provider": opts.execProvider != "", "--runtime": opts.runtime != "",
-			"--evidence-manifest": opts.evidenceManifest != "", "--related-pr": len(opts.relatedPRs) != 0,
+			"--evidence-manifest": opts.evidenceManifest != "", "--related-pr": len(opts.relatedPRs) != 0, "--beyond-round-ceiling": opts.beyondRoundCeiling != "",
 		} {
 			if set {
 				unsupported = append(unsupported, flagName)
@@ -623,6 +628,13 @@ func requestReview(ctx context.Context, store *db.Store, opts reviewRequestOptio
 			return attached, err
 		}
 	}
+	// Past the round ceiling a review loop is not converging (#3086): the
+	// request is refused before any claim unless the seat says why it wants
+	// one more round.
+	ceilingRound, err := reviewRoundCeilingCheck(ctx, store, paths, repo.FullName(), opts, head)
+	if err != nil {
+		return reviewRequestOutput{}, err
+	}
 	// The claim is taken on a job id minted here. The claim row — NOT the jobs
 	// row — is the mutual exclusion: dispatch takes seconds (worktree allocation,
 	// runtime preflight) before Mailbox.Enqueue inserts the job, so during that
@@ -778,6 +790,12 @@ func requestReview(ctx context.Context, store *db.Store, opts reviewRequestOptio
 	if err != nil {
 		abandonClaim()
 		return reviewRequestOutput{}, err
+	}
+	if ceilingRound > 0 {
+		if err := store.AddJobEvent(ctx, db.JobEvent{JobID: dispatched.JobID, Kind: workflow.ReviewRoundCeilingOverriddenEventKind,
+			Message: fmt.Sprintf("review round %d is past the round ceiling; requested by %s anyway: %s", ceilingRound, opts.role, opts.beyondRoundCeiling)}); err != nil {
+			fmt.Fprintf(stderr, "review request: warning: review %s dispatched, but recording its round-ceiling override failed: %v\n", dispatched.JobID, err)
+		}
 	}
 	if opts.supersede != "" {
 		// The new job carries the linkage in its payload from the moment it
