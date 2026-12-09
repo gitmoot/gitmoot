@@ -3436,6 +3436,7 @@ func runQueuedJobsForRepoPoolTracked(ctx context.Context, worker jobWorker, limi
 			if slots == 0 && limit-running > 0 && !tracker.touchHostWaiter(repoFilter) {
 				if waiting, err := listPendingQueuedJobs(ctx, worker, repoFilter, rootFilter, false); err == nil {
 					waiting = excludeBouncedBusy(ctx, worker, waiting, bouncedBusy, bouncedBusyRuntimes, runtimeKeyMemo)
+					waiting = excludeLaneReselectHeld(waiting, laneReselectHeld, time.Now())
 					noteHostSlotWaiter(ctx, worker.Store, tracker, hostCap, repoFilter, limit, isolationWouldAttempt, waiting, &fullMark)
 				}
 			}

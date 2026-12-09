@@ -387,8 +387,8 @@ func excludeLaneReselectHeld(pending []db.Job, held map[string]time.Time, now ti
 // restoreQueuedPoolIsolation undoes what allocatePoolIsolationWorktree wrote
 // into a job that went back to the queue unclaimed: the worktree path, the
 // read-only seat and the checkout note, and nothing else, so a route the
-// worker refreshed meanwhile is kept. It writes only while the row is queued
-// and references worktreePath, fenced to the generation it read.
+// worker refreshed meanwhile is kept. The write is one conditional update:
+// queued, at the generation read, still naming worktreePath.
 //
 // removable reports whether no row references the worktree any longer: the
 // restore succeeded, or the row had already moved off it. A row that still
@@ -415,14 +415,18 @@ func restoreQueuedPoolIsolation(ctx context.Context, store *db.Store, jobID, wor
 	}
 	current.WorktreePath = before.WorktreePath
 	current.ReadOnlySeat = before.ReadOnlySeat
-	if note := workflow.ReadOnlyWorktreeContextNote(repoCheckout); note != "" && !strings.Contains(before.Instructions, note) {
-		current.Instructions = strings.Replace(current.Instructions, note, "", 1)
+	// Allocation appended the note last; a route note may follow it. Undo
+	// that append, the last copy, whatever the original prompt contained.
+	if note := workflow.ReadOnlyWorktreeContextNote(repoCheckout); note != "" {
+		if at := strings.LastIndex(current.Instructions, note); at >= 0 {
+			current.Instructions = current.Instructions[:at] + current.Instructions[at+len(note):]
+		}
 	}
 	encoded, err := json.Marshal(current)
 	if err != nil {
 		return false, err
 	}
-	changed, err := store.UpdateJobPayloadAtGeneration(ctx, jobID, string(encoded), job.LifecycleGeneration)
+	changed, err := store.UpdateQueuedJobPayloadOnWorktree(ctx, jobID, string(encoded), job.LifecycleGeneration, worktreePath)
 	if err != nil {
 		return false, err
 	}

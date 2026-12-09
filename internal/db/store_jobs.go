@@ -2258,6 +2258,38 @@ func (s *Store) rerouteQueuedJob(ctx context.Context, id string, payload string,
 
 }
 
+// UpdateQueuedJobPayloadOnWorktree writes payload only while the job is
+// queued at atGeneration and its stored payload still names worktreePath, in
+// one conditional write, so a claim or reassignment between a caller's read
+// and this write makes it change nothing (#3048).
+func (s *Store) UpdateQueuedJobPayloadOnWorktree(ctx context.Context, id string, payload string, atGeneration int64, worktreePath string) (bool, error) {
+	ctx, releaseLifecycle, fenceErr := s.AcquireJobLifecycle(ctx)
+	if fenceErr != nil {
+		return false, fenceErr
+	}
+	defer releaseLifecycle()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	projection := jobProjectionFromPayload(payload)
+	result, err := tx.ExecContext(ctx, `UPDATE jobs SET payload = ?, payload_rev = payload_rev + 1, result_hash = ?, repo = ?, root_id = ?, pull_request = ?, blocker_retry_at = ?, blocker_suggested_action = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND workflow_id = ? AND lifecycle_generation = ? AND state = 'queued' AND json_extract(payload, '$.worktree_path') = ?`,
+		payload, jobResultHashFromPayload(payload), projection.Repo, jobRootID(id, projection), projection.PullRequest, projection.BlockerRetryAt,
+		projection.BlockerSuggestedAction, id, projection.WorkflowID, atGeneration, worktreePath)
+	if err != nil {
+		return false, err
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	if affected == 0 {
+		return false, tx.Commit()
+	}
+	return true, tx.Commit()
+}
+
 func (s *Store) UpdateJobPayloadAtGeneration(ctx context.Context, id string, payload string, atGeneration int64) (bool, error) {
 	ctx, releaseLifecycle, fenceErr := s.AcquireJobLifecycle(ctx)
 	if fenceErr != nil {

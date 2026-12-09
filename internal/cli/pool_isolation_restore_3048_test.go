@@ -82,6 +82,62 @@ func TestRestoreQueuedPoolIsolationIsFencedToTheQueuedRow(t *testing.T) {
 	}
 }
 
+// #3048 review round 8: the restore is one conditional write, so a claim
+// between the helper's read and its write changes nothing; and the
+// allocation's note is undone even when the original prompt held the same
+// text.
+func TestRestoreQueuedPoolIsolationLosesToAClaimAndUndoesOnlyTheAppendedNote(t *testing.T) {
+	const (
+		jobID    = "isolated-review"
+		worktree = "/tmp/pool-isolation-worktree"
+		checkout = "/srv/checkout"
+	)
+	ctx := context.Background()
+	note := workflow.ReadOnlyWorktreeContextNote(checkout)
+	payload := workflow.JobPayload{Repo: "owner/repo", Instructions: "review it" + note + note, WorktreePath: worktree, ReadOnlySeat: true}
+	encoded, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := openExecBackendLedgerTestStore(t)
+	if err := store.CreateJob(ctx, db.Job{ID: jobID, Agent: "reviewer", Type: "review", State: string(workflow.JobQueued), Payload: string(encoded)}); err != nil {
+		t.Fatal(err)
+	}
+	read, err := store.GetJob(ctx, jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if changed, err := store.TransitionJobState(ctx, jobID, string(workflow.JobQueued), string(workflow.JobRunning)); err != nil || !changed {
+		t.Fatalf("claim: changed=%v err=%v", changed, err)
+	}
+	if changed, err := store.UpdateQueuedJobPayloadOnWorktree(ctx, jobID, `{"repo":"owner/repo"}`, read.LifecycleGeneration, worktree); err != nil || changed {
+		t.Fatalf("write after a claim: changed=%v err=%v; want nothing changed", changed, err)
+	}
+
+	queued := openExecBackendLedgerTestStore(t)
+	if err := queued.CreateJob(ctx, db.Job{ID: jobID, Agent: "reviewer", Type: "review", State: string(workflow.JobQueued), Payload: string(encoded)}); err != nil {
+		t.Fatal(err)
+	}
+	before, err := json.Marshal(workflow.JobPayload{Repo: "owner/repo", Instructions: "review it" + note})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if removable, err := restoreQueuedPoolIsolation(ctx, queued, jobID, worktree, checkout, string(before)); err != nil || !removable {
+		t.Fatalf("restore: removable=%v err=%v", removable, err)
+	}
+	stored, err := queued.GetJob(ctx, jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := daemonJobPayload(stored)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Instructions != "review it"+note {
+		t.Fatalf("instructions = %q; want the original prompt with only the appended note removed", got.Instructions)
+	}
+}
+
 // #3048 review round 7: a review held for flapping between lanes is left out
 // of selection only until its cooldown expires.
 func TestExcludeLaneReselectHeldExpires(t *testing.T) {
