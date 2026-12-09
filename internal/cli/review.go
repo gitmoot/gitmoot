@@ -228,8 +228,9 @@ type reviewRequestOptions struct {
 	// beyondRoundCeiling is the requester's reason for a pre-merge review past
 	// the review round ceiling, stop_round + 2 (#3086); without it such a
 	// request is refused.
-	beyondRoundCeiling string
-	json               bool
+	beyondRoundCeiling    string
+	beyondRoundCeilingSet bool
+	json                  bool
 }
 
 func runReviewRequest(args []string, stdout, stderr io.Writer) int {
@@ -291,8 +292,11 @@ func runReviewRequest(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	fs.Visit(func(current *flag.Flag) {
-		if current.Name == "exec-backend" {
+		switch current.Name {
+		case "exec-backend":
 			opts.execBackendSet = true
+		case "beyond-round-ceiling":
+			opts.beyondRoundCeilingSet = true
 		}
 	})
 	if fs.NArg() == 1 {
@@ -369,7 +373,7 @@ func runReviewRequest(args []string, stdout, stderr io.Writer) int {
 			"--campaign": opts.workflowID != "", "--session": opts.session != "", "--branch": opts.branch != "",
 			"--ttl": opts.ttl != defaultReviewRequestTTL, "--full": opts.full, "--allow-prompt-head-mismatch": opts.allowPromptHeadMismatch,
 			"--exec-backend": opts.execBackendSet, "--exec-provider": opts.execProvider != "", "--runtime": opts.runtime != "",
-			"--evidence-manifest": opts.evidenceManifest != "", "--related-pr": len(opts.relatedPRs) != 0, "--beyond-round-ceiling": opts.beyondRoundCeiling != "",
+			"--evidence-manifest": opts.evidenceManifest != "", "--related-pr": len(opts.relatedPRs) != 0, "--beyond-round-ceiling": opts.beyondRoundCeilingSet,
 		} {
 			if set {
 				unsupported = append(unsupported, flagName)
@@ -628,13 +632,6 @@ func requestReview(ctx context.Context, store *db.Store, opts reviewRequestOptio
 			return attached, err
 		}
 	}
-	// Past the round ceiling a review loop is not converging (#3086): the
-	// request is refused before any claim unless the seat says why it wants
-	// one more round.
-	ceilingRound, err := reviewRoundCeilingCheck(ctx, store, paths, repo.FullName(), opts, head)
-	if err != nil {
-		return reviewRequestOutput{}, err
-	}
 	// The claim is taken on a job id minted here. The claim row — NOT the jobs
 	// row — is the mutual exclusion: dispatch takes seconds (worktree allocation,
 	// runtime preflight) before Mailbox.Enqueue inserts the job, so during that
@@ -691,6 +688,15 @@ func requestReview(ctx context.Context, store *db.Store, opts reviewRequestOptio
 				return finishReviewAttach(ctx, store, output, attach, current, opts)
 			}
 		}
+	}
+	// Past the round ceiling a review loop is not converging (#3086): a request
+	// that would create a review job is refused unless the seat says why it
+	// wants one more round. Attaching to a review already queued or decided for
+	// this head (above) creates none and is never refused.
+	ceilingRound, err := reviewRoundCeilingCheck(ctx, store, paths, repo.FullName(), opts, head)
+	if err != nil {
+		abandonClaim()
+		return reviewRequestOutput{}, err
 	}
 	reviewer, selectedRuntime, err := selectReviewRouterAgent(ctx, store, repo.FullName(), opts.pr, head, claimPurpose, opts.reviewer, opts.role)
 	if err != nil {
@@ -786,16 +792,16 @@ func requestReview(ctx context.Context, store *db.Store, opts reviewRequestOptio
 	if block := reviewEvidenceInstructions(evidence); block != "" {
 		request.Instructions += "\n\n" + block
 	}
+	if ceilingRound > 0 {
+		// Committed with the queued job, so no review runs past the ceiling
+		// without its recorded reason.
+		request.RequiredJobEvents = append(request.RequiredJobEvents, db.JobEvent{Kind: workflow.ReviewRoundCeilingOverriddenEventKind,
+			Message: fmt.Sprintf("review round %d is past the round ceiling; requested by %s anyway: %s", ceilingRound, opts.role, opts.beyondRoundCeiling)})
+	}
 	dispatched, err := dispatchLocalAgentJobFromCLI(ctx, store, request)
 	if err != nil {
 		abandonClaim()
 		return reviewRequestOutput{}, err
-	}
-	if ceilingRound > 0 {
-		if err := store.AddJobEvent(ctx, db.JobEvent{JobID: dispatched.JobID, Kind: workflow.ReviewRoundCeilingOverriddenEventKind,
-			Message: fmt.Sprintf("review round %d is past the round ceiling; requested by %s anyway: %s", ceilingRound, opts.role, opts.beyondRoundCeiling)}); err != nil {
-			fmt.Fprintf(stderr, "review request: warning: review %s dispatched, but recording its round-ceiling override failed: %v\n", dispatched.JobID, err)
-		}
 	}
 	if opts.supersede != "" {
 		// The new job carries the linkage in its payload from the moment it

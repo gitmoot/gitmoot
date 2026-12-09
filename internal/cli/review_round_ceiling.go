@@ -14,14 +14,14 @@ import (
 // past the repository's review round ceiling, stop_round + 2 (#3086), unless
 // the request carries --beyond-round-ceiling. It returns the round when such
 // a request goes ahead on that reason, and 0 when the ceiling does not apply.
-// A post-merge review is not a review round. A review policy that cannot be
-// read leaves the default stop round in place, as the round stamp does.
+// A post-merge review is not a review round. The stop round is the one the
+// engine applies (loadReviewConfigFile): a policy that cannot be read turns
+// it off, and the ceiling with it.
 func reviewRoundCeilingCheck(ctx context.Context, store *db.Store, paths config.Paths, repo string, opts reviewRequestOptions, head string) (int, error) {
 	if opts.postMerge {
 		return 0, nil
 	}
-	reviewConfig, _ := config.LoadReviewConfig(paths)
-	stopRound := reviewConfig.For(repo).StopRound
+	stopRound := loadReviewConfigFile(paths.ConfigFile).For(repo).StopRound
 	ceiling := workflow.ReviewRoundCeiling(stopRound)
 	if ceiling == 0 {
 		return 0, nil

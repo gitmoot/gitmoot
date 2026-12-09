@@ -3,6 +3,7 @@ package workflow
 import (
 	"context"
 	"fmt"
+	"math"
 
 	"github.com/gitmoot/gitmoot/internal/db"
 )
@@ -21,10 +22,14 @@ const (
 )
 
 // ReviewRoundCeiling is the last review round that runs automatically for a
-// stop round, or 0 when the stop round is off and so is the ceiling.
+// stop round, or 0 when the stop round is off and so is the ceiling. A stop
+// round within two of the largest int saturates instead of wrapping negative.
 func ReviewRoundCeiling(stopRound int) int {
 	if stopRound <= 0 {
 		return 0
+	}
+	if stopRound > math.MaxInt-2 {
+		return math.MaxInt
 	}
 	return stopRound + 2
 }
@@ -44,8 +49,9 @@ func ReviewRoundCeilingRefusal(repo string, pullRequest, round, stopRound int) s
 }
 
 // fanoutPastRoundCeiling reports whether the native fan-out must not start
-// another round for event, recording why on the task when it must not.
-func (e Engine) fanoutPastRoundCeiling(ctx context.Context, event PullRequestEvent) (bool, error) {
+// another round for event, recording why on taskID, the task row the event's
+// branch actually advanced, when it must not.
+func (e Engine) fanoutPastRoundCeiling(ctx context.Context, event PullRequestEvent, taskID string) (bool, error) {
 	if e.ReviewRoundLimits == nil {
 		return false, nil
 	}
@@ -65,5 +71,5 @@ func (e Engine) fanoutPastRoundCeiling(ctx context.Context, event PullRequestEve
 	if event.ActingOrgRole != "" {
 		reason += " (owning role " + event.ActingOrgRole + ")"
 	}
-	return true, e.Store.AddTaskEvent(ctx, db.TaskEvent{TaskID: event.TaskID, Kind: ReviewRoundCeilingEventKind, Reason: reason})
+	return true, e.Store.AddTaskEvent(ctx, db.TaskEvent{TaskID: taskID, Kind: ReviewRoundCeilingEventKind, Reason: reason})
 }

@@ -56,6 +56,12 @@ func TestReviewRequestPastTheRoundCeilingNeedsAReason(t *testing.T) {
 	if failure != "" {
 		t.Fatal(failure)
 	}
+	// A second requester attaches to the review already queued past the
+	// ceiling: that creates no review job, so it needs no reason of its own.
+	attached, failure := runReviewRequestJSON(t, args...)
+	if failure != "" || attached.JobID != output.JobID {
+		t.Fatalf("plain request after the override = job %q failure %q, want it attached to %s", attached.JobID, failure, output.JobID)
+	}
 	events, err := store.ListJobEvents(ctx, output.JobID)
 	if err != nil {
 		t.Fatal(err)

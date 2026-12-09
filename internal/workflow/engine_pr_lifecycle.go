@@ -24,8 +24,14 @@ func (e Engine) HandlePullRequestOpened(ctx context.Context, event PullRequestEv
 		return err
 	}
 	ref := taskRefFromPullRequest(event)
-	if err := e.setTaskState(ctx, ref, TaskPullRequestOpen); err != nil {
+	// taskID is the row the branch actually advanced: a retry carrying a fresh
+	// task id for an existing branch advances the branch's canonical task.
+	taskID, err := e.setTaskStateResolved(ctx, ref, TaskPullRequestOpen)
+	if err != nil {
 		return err
+	}
+	if taskID == "" {
+		taskID = event.TaskID
 	}
 	if err := e.ensureAgentAllowed(ctx, JobRequest{
 		Agent:  event.LeadAgent,
@@ -157,14 +163,15 @@ func (e Engine) HandlePullRequestOpened(ctx context.Context, event PullRequestEv
 		}
 		reviewers = filtered
 	}
-	reviewRound, reviewJobs, err := e.nextReviewRound(ctx, event)
-	if err != nil {
-		return err
-	}
-	if past, err := e.fanoutPastRoundCeiling(ctx, event); err != nil {
+	// Before the dispatch round is derived: a refused fan-out needs none of it.
+	if past, err := e.fanoutPastRoundCeiling(ctx, event, taskID); err != nil {
 		return err
 	} else if past {
 		return e.recordPullRequestBaseline(ctx, event)
+	}
+	reviewRound, reviewJobs, err := e.nextReviewRound(ctx, event)
+	if err != nil {
+		return err
 	}
 	reviewScopes, err := e.followUpReviewScopes(ctx, event, reviewers, reviewJobs)
 	if err != nil {

@@ -1362,6 +1362,8 @@ Usage of review request:
     	dispatch even when a carried finding cites a commit outside this pull request's history
   -background
     	accepted for compatibility: the router always queues the review for the daemon
+  -beyond-round-ceiling string
+    	request a pre-merge review past the review round ceiling (stop_round + 2) anyway; the reason is recorded on the review. Past the ceiling the seat ships with a follow-up issue or redesigns
   -branch string
     	pull request head branch (defaults to the pull request's branch)
   -campaign string
