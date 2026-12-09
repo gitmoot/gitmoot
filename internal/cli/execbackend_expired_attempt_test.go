@@ -34,6 +34,7 @@ func TestReconcileSettlesExpiredRunningAttemptOfAFinishedJob(t *testing.T) {
 		jobState    string // "" = no job row
 		listed      []string
 		pastTimeout bool
+		handleless  bool // the create failed before returning a sandbox (#3063)
 		wantSettled bool
 	}{
 		{name: "failed job, unlisted, past E2B's timeout", jobState: "failed", pastTimeout: true, wantSettled: true},
@@ -42,6 +43,9 @@ func TestReconcileSettlesExpiredRunningAttemptOfAFinishedJob(t *testing.T) {
 		{name: "failed job, past the timeout, but still listed", jobState: "failed", listed: []string{sandbox}, pastTimeout: true},
 		{name: "running job, unlisted, past the timeout", jobState: "running", pastTimeout: true},
 		{name: "no owning job row, unlisted, past the timeout", pastTimeout: true},
+		{name: "failed create without a handle, past the timeout", jobState: "failed", pastTimeout: true, handleless: true, wantSettled: true},
+		{name: "failed create without a handle, before the timeout", jobState: "failed", handleless: true},
+		{name: "create without a handle of a running job, past the timeout", jobState: "running", pastTimeout: true, handleless: true},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -53,7 +57,13 @@ func TestReconcileSettlesExpiredRunningAttemptOfAFinishedJob(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			seedExecBackendAttemptAt(t, store, key, sandbox, ttlExpiresAt)
+			wantHeld := db.ExecBackendAttemptStateRunning
+			if test.handleless {
+				seedHandlelessExecBackendAttemptAt(t, store, key, ttlExpiresAt)
+				wantHeld = db.ExecBackendAttemptStateProvisioning
+			} else {
+				seedExecBackendAttemptAt(t, store, key, sandbox, ttlExpiresAt)
+			}
 
 			capPolicy := db.ExecBackendCostCap{Configured: true, MaxReservedUSD: 100, MaxConcurrent: 1, PerAttemptUSD: 1}
 			next := db.ExecBackendAttemptReservation{
@@ -120,8 +130,8 @@ func TestReconcileSettlesExpiredRunningAttemptOfAFinishedJob(t *testing.T) {
 			}
 			reserveErr := store.ReserveExecBackendAttempt(ctx, next, capPolicy)
 			if !test.wantSettled {
-				if state != db.ExecBackendAttemptStateRunning || len(settled) != 0 {
-					t.Fatalf("attempt = %q, events = %+v; want running and no settle", state, settled)
+				if state != wantHeld || len(settled) != 0 {
+					t.Fatalf("attempt = %q, events = %+v; want %s and no settle", state, settled, wantHeld)
 				}
 				if !db.IsExecBackendCapRefusal(reserveErr) {
 					t.Fatalf("reservation = %v, want the slot still held", reserveErr)
@@ -131,12 +141,32 @@ func TestReconcileSettlesExpiredRunningAttemptOfAFinishedJob(t *testing.T) {
 			if state != db.ExecBackendAttemptStateDestroyed {
 				t.Fatalf("attempt = %q, want destroyed\noutput:\n%s", state, output.String())
 			}
-			if len(settled) != 1 || !strings.Contains(settled[0].Message, sandbox) || !strings.Contains(settled[0].Message, test.jobState) {
-				t.Fatalf("settle events = %+v, want one naming %s and the job state", settled, sandbox)
+			named := sandbox
+			if test.handleless {
+				named = "without a sandbox handle"
+			}
+			if len(settled) != 1 || !strings.Contains(settled[0].Message, named) || !strings.Contains(settled[0].Message, test.jobState) {
+				t.Fatalf("settle events = %+v, want one naming %q and the job state", settled, named)
 			}
 			if reserveErr != nil {
 				t.Fatalf("reservation after the slot settled = %v, want admitted", reserveErr)
 			}
 		})
+	}
+}
+
+// seedHandlelessExecBackendAttemptAt leaves an attempt where a failed create
+// does: provisioning, with no sandbox id.
+func seedHandlelessExecBackendAttemptAt(t *testing.T, store *db.Store, key db.ExecBackendAttemptKey, ttlExpiresAt time.Time) {
+	t.Helper()
+	ctx := context.Background()
+	if err := store.ReserveExecBackendAttempt(ctx, db.ExecBackendAttemptReservation{
+		ExecBackendAttemptKey: key, Provider: e2bAttemptProvider, DaemonFencingToken: "fence-current", BootID: "boot-current",
+		TTLExpiresAt: ttlExpiresAt, CostReservedUSD: 1,
+	}, testCLIExecBackendUncappedPolicy()); err != nil {
+		t.Fatal(err)
+	}
+	if changed, err := store.MarkExecBackendAttemptProvisioning(ctx, key); err != nil || !changed {
+		t.Fatalf("mark provisioning: changed=%v err=%v", changed, err)
 	}
 }
