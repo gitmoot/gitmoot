@@ -1,0 +1,97 @@
+package cli
+
+import (
+	"context"
+	"encoding/json"
+	"testing"
+	"time"
+
+	"github.com/gitmoot/gitmoot/internal/config"
+	"github.com/gitmoot/gitmoot/internal/db"
+	"github.com/gitmoot/gitmoot/internal/workflow"
+)
+
+// #3048 review round 7: an unclaimed review's pool isolation is undone field
+// by field on the queued generation that references the worktree, keeping a
+// route the worker refreshed; any other row keeps the worktree.
+func TestRestoreQueuedPoolIsolationIsFencedToTheQueuedRow(t *testing.T) {
+	const (
+		jobID    = "isolated-review"
+		worktree = "/tmp/pool-isolation-worktree"
+		checkout = "/srv/checkout"
+	)
+	note := workflow.ReadOnlyWorktreeContextNote(checkout)
+	before := workflow.JobPayload{Repo: "owner/repo", Instructions: "review it"}
+	beforeJSON, err := json.Marshal(before)
+	if err != nil {
+		t.Fatal(err)
+	}
+	isolated := before
+	isolated.WorktreePath, isolated.ReadOnlySeat, isolated.Instructions = worktree, true, before.Instructions+note
+	// The worker refreshed the route after isolation.
+	isolated.ExecProvider, isolated.ReviewChecksRouted, isolated.ReviewChecksRouteDerived = config.RemoteExecProviderE2B, true, true
+
+	for _, tc := range []struct {
+		name          string
+		state         string
+		worktreePath  string
+		wantRemovable bool
+		wantRestored  bool
+	}{
+		{name: "queued row on the worktree", state: string(workflow.JobQueued), worktreePath: worktree, wantRemovable: true, wantRestored: true},
+		{name: "row claimed since", state: string(workflow.JobRunning), worktreePath: worktree},
+		{name: "row already off the worktree", state: string(workflow.JobQueued), worktreePath: "", wantRemovable: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			store := openExecBackendLedgerTestStore(t)
+			payload := isolated
+			payload.WorktreePath = tc.worktreePath
+			encoded, err := json.Marshal(payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := store.CreateJob(ctx, db.Job{ID: jobID, Agent: "reviewer", Type: "review", State: tc.state, Payload: string(encoded)}); err != nil {
+				t.Fatal(err)
+			}
+			removable, err := restoreQueuedPoolIsolation(ctx, store, jobID, worktree, checkout, string(beforeJSON))
+			if err != nil || removable != tc.wantRemovable {
+				t.Fatalf("removable = %v err = %v; want %v", removable, err, tc.wantRemovable)
+			}
+			stored, err := store.GetJob(ctx, jobID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !tc.wantRestored {
+				if stored.Payload != string(encoded) {
+					t.Fatalf("payload rewritten:\n%s", stored.Payload)
+				}
+				return
+			}
+			got, err := daemonJobPayload(stored)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.WorktreePath != "" || got.ReadOnlySeat || got.Instructions != before.Instructions {
+				t.Fatalf("isolation not undone: worktree %q read_only %v instructions %q", got.WorktreePath, got.ReadOnlySeat, got.Instructions)
+			}
+			if got.ExecProvider != config.RemoteExecProviderE2B || !got.ReviewChecksRouted {
+				t.Fatalf("refreshed route lost: provider %q routed %v", got.ExecProvider, got.ReviewChecksRouted)
+			}
+		})
+	}
+}
+
+// #3048 review round 7: a review held for flapping between lanes is left out
+// of selection only until its cooldown expires.
+func TestExcludeLaneReselectHeldExpires(t *testing.T) {
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	held := map[string]time.Time{"held": now.Add(time.Second)}
+	jobs := []db.Job{{ID: "held"}, {ID: "free"}}
+	if got := excludeLaneReselectHeld(append([]db.Job(nil), jobs...), held, now); len(got) != 1 || got[0].ID != "free" {
+		t.Fatalf("inside the cooldown: %+v; want only the free job", got)
+	}
+	if got := excludeLaneReselectHeld(append([]db.Job(nil), jobs...), held, now.Add(2*time.Second)); len(got) != 2 || len(held) != 0 {
+		t.Fatalf("after the cooldown: %+v held %v; want both jobs and the hold forgotten", got, held)
+	}
+}

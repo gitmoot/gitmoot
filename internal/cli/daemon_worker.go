@@ -356,9 +356,78 @@ func (w jobWorker) currentRemoteReviewDelivery(ctx context.Context, job db.Job, 
 // the job to the next selection.
 var errReviewLaneReselect = errors.New("checks routing moved the review to another lane")
 
-// reviewLaneReselectLimit bounds how often one pool invocation re-admits a
+// reviewLaneReselectLimit is how many returns to lane selection one pool
+// invocation re-admits at once before reviewLaneReselectCooldown holds a
 // review whose route keeps moving it between lanes.
 const reviewLaneReselectLimit = 3
+
+// reviewLaneReselectCooldown is how long such a review stays out of
+// selection; a stable route is re-admitted when it expires.
+var reviewLaneReselectCooldown = 30 * time.Second
+
+// excludeLaneReselectHeld drops the jobs inside their reselection cooldown,
+// forgetting expired holds.
+func excludeLaneReselectHeld(pending []db.Job, held map[string]time.Time, now time.Time) []db.Job {
+	if len(held) == 0 {
+		return pending
+	}
+	kept := pending[:0]
+	for _, job := range pending {
+		if until, ok := held[job.ID]; ok {
+			if now.Before(until) {
+				continue
+			}
+			delete(held, job.ID)
+		}
+		kept = append(kept, job)
+	}
+	return kept
+}
+
+// restoreQueuedPoolIsolation undoes what allocatePoolIsolationWorktree wrote
+// into a job that went back to the queue unclaimed: the worktree path, the
+// read-only seat and the checkout note, and nothing else, so a route the
+// worker refreshed meanwhile is kept. It writes only while the row is queued
+// and references worktreePath, fenced to the generation it read.
+//
+// removable reports whether no row references the worktree any longer: the
+// restore succeeded, or the row had already moved off it. A row that still
+// references it in any other state (claimed by run start, or a newer
+// generation) keeps it.
+func restoreQueuedPoolIsolation(ctx context.Context, store *db.Store, jobID, worktreePath, repoCheckout, payloadBeforeIsolation string) (removable bool, err error) {
+	job, err := store.GetJob(ctx, jobID)
+	if err != nil {
+		return false, err
+	}
+	current, err := daemonJobPayload(job)
+	if err != nil {
+		return false, err
+	}
+	if strings.TrimSpace(current.WorktreePath) != strings.TrimSpace(worktreePath) {
+		return true, nil
+	}
+	if job.State != string(workflow.JobQueued) {
+		return false, nil
+	}
+	var before workflow.JobPayload
+	if err := json.Unmarshal([]byte(payloadBeforeIsolation), &before); err != nil {
+		return false, err
+	}
+	current.WorktreePath = before.WorktreePath
+	current.ReadOnlySeat = before.ReadOnlySeat
+	if note := workflow.ReadOnlyWorktreeContextNote(repoCheckout); note != "" && !strings.Contains(before.Instructions, note) {
+		current.Instructions = strings.Replace(current.Instructions, note, "", 1)
+	}
+	encoded, err := json.Marshal(current)
+	if err != nil {
+		return false, err
+	}
+	changed, err := store.UpdateJobPayloadAtGeneration(ctx, jobID, string(encoded), job.LifecycleGeneration)
+	if err != nil {
+		return false, err
+	}
+	return changed, nil
+}
 
 type schedulerLaneAdmissionKey struct{}
 
