@@ -173,6 +173,85 @@ func TestRestoreQueuedPoolIsolationLosesToAClaimAndUndoesOnlyTheAppendedNote(t *
 	}
 }
 
+// #3048 review round 10: the checks hold and the isolation restore each keep
+// the other's change, whichever commits first, even when the hold decides on
+// a snapshot read before the restore.
+func TestChecksHoldAndIsolationRestoreKeepEachOthersWrite(t *testing.T) {
+	const (
+		jobID    = "isolated-review"
+		worktree = "/tmp/pool-isolation-worktree"
+		checkout = "/srv/checkout"
+	)
+	ctx := context.Background()
+	note := workflow.ReadOnlyWorktreeContextNote(checkout)
+	before := workflow.JobPayload{Repo: "owner/repo", Instructions: "review it", ReviewChecksRouted: true}
+	beforeJSON, err := json.Marshal(before)
+	if err != nil {
+		t.Fatal(err)
+	}
+	isolated := before
+	isolated.WorktreePath, isolated.ReadOnlySeat, isolated.Instructions = worktree, true, before.Instructions+note
+	isolatedJSON, err := json.Marshal(isolated)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, restoreFirst := range []bool{true, false} {
+		store := openExecBackendLedgerTestStore(t)
+		if err := store.CreateJob(ctx, db.Job{ID: jobID, Agent: "reviewer", Type: "review", State: string(workflow.JobQueued), Payload: string(isolatedJSON)}); err != nil {
+			t.Fatal(err)
+		}
+		snapshot, err := store.GetJob(ctx, jobID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		restore := func() {
+			if _, err := restoreQueuedPoolIsolation(ctx, store, jobID, worktree, checkout, string(beforeJSON)); err != nil {
+				t.Fatalf("restoreFirst=%v: restore: %v", restoreFirst, err)
+			}
+		}
+		if restoreFirst {
+			restore()
+		}
+		if held, err := (jobWorker{Store: store}).holdChecksRoutedReview(ctx, snapshot, "remote_review_admission_avoided_ci_pending", "ci pending"); err != nil || !held {
+			t.Fatalf("restoreFirst=%v: hold: held=%v err=%v", restoreFirst, held, err)
+		}
+		if !restoreFirst {
+			restore()
+		}
+		stored, err := store.GetJob(ctx, jobID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := daemonJobPayload(stored)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.BlockerRetryAt == "" || got.WorktreePath != "" || got.ReadOnlySeat || got.Instructions != before.Instructions {
+			t.Fatalf("restoreFirst=%v: payload = %+v; want the hold kept and the isolation undone", restoreFirst, got)
+		}
+	}
+}
+
+// #3048 review round 10: routing trims the blank line in front of a note that
+// opened the prompt; the undo still finds it, and keeps a copy the original
+// prompt carried.
+func TestRemoveAppendedNoteIgnoresTrimmedSeparator(t *testing.T) {
+	note := workflow.ReadOnlyWorktreeContextNote("/srv/checkout")
+	body := note[2:]
+	notice := "merged-tree notice"
+	for _, tc := range []struct{ name, instructions, original, want string }{
+		{"appended after text", "review it" + note + "\n\n" + notice, "review it", "review it\n\n" + notice},
+		{"opened an empty prompt, trimmed", body + "\n\n" + notice, "", "\n\n" + notice},
+		{"trimmed to only the note", body, "", ""},
+		{"original carries a copy", body + note, body, body},
+		{"no appended copy", body, body, body},
+	} {
+		if got := removeAppendedNote(tc.instructions, tc.original, note); got != tc.want {
+			t.Errorf("%s: got %q; want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
 // #3048 review round 7: a review held for flapping between lanes is left out
 // of selection only until its cooldown expires.
 func TestExcludeLaneReselectHeldExpires(t *testing.T) {

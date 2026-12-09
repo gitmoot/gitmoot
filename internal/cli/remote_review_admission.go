@@ -369,20 +369,42 @@ func reviewChecksGatesSkipped(reviewConfig config.ReviewConfig, payload workflow
 // moments after its push. A disk-guard-routed review is left to
 // undoDiskGuardRoute, which holds it the same way. It reports whether it held
 // the job.
+//
+// job is the snapshot the gate decided on, read before its GitHub reads. The
+// hold sets only blocker_retry_at, as a compare-and-swap on that snapshot's
+// payload: a write that landed meanwhile (an isolation restore clearing the
+// worktree, a reroute) is re-read and the hold re-applied to it, never
+// overwritten with the stale snapshot.
 func (w jobWorker) holdChecksRoutedReview(ctx context.Context, job db.Job, kind, detail string) (bool, error) {
-	payload, err := daemonJobPayload(job)
-	if err != nil || !payload.ReviewChecksRouted || payload.DiskGuardRouted {
-		return false, nil
-	}
 	retryAt := time.Now().UTC().Add(diskGuardCIPendingRetryInterval)
-	payload.BlockerRetryAt = retryAt.Format(time.RFC3339Nano)
-	encoded, err := json.Marshal(payload)
-	if err != nil {
-		return false, err
-	}
 	event := db.JobEvent{JobID: job.ID, Kind: kind,
 		Message: "this review waits and retries at " + retryAt.Format(time.RFC3339) + ": " + detail}
-	return w.Store.RerouteQueuedJobPayload(ctx, job.ID, string(encoded), job.LifecycleGeneration, event)
+	for attempt := 0; attempt < queuedPayloadSwapAttempts; attempt++ {
+		if attempt > 0 {
+			current, err := w.Store.GetJob(ctx, job.ID)
+			if err != nil {
+				return false, err
+			}
+			if current.State != string(workflow.JobQueued) || current.LifecycleGeneration != job.LifecycleGeneration {
+				return false, nil
+			}
+			job = current
+		}
+		payload, err := daemonJobPayload(job)
+		if err != nil || !payload.ReviewChecksRouted || payload.DiskGuardRouted {
+			return false, nil
+		}
+		payload.BlockerRetryAt = retryAt.Format(time.RFC3339Nano)
+		encoded, err := json.Marshal(payload)
+		if err != nil {
+			return false, err
+		}
+		held, err := w.Store.RerouteQueuedJobPayloadIfUnchanged(ctx, job.ID, job.Payload, string(encoded), job.LifecycleGeneration, event)
+		if err != nil || held {
+			return held, err
+		}
+	}
+	return false, fmt.Errorf("hold review %s for its checks: its queued payload kept changing", job.ID)
 }
 
 func (w jobWorker) recordRetryableRemoteProviderFailure(ctx context.Context, job db.Job, err error) {

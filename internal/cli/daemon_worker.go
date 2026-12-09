@@ -400,8 +400,7 @@ func restoreQueuedPoolIsolation(ctx context.Context, store *db.Store, jobID, wor
 	if err := json.Unmarshal([]byte(payloadBeforeIsolation), &before); err != nil {
 		return false, err
 	}
-	note := workflow.ReadOnlyWorktreeContextNote(repoCheckout)
-	for attempt := 0; attempt < poolIsolationRestoreAttempts; attempt++ {
+	for attempt := 0; attempt < queuedPayloadSwapAttempts; attempt++ {
 		job, err := store.GetJob(ctx, jobID)
 		if err != nil {
 			return false, err
@@ -418,13 +417,7 @@ func restoreQueuedPoolIsolation(ctx context.Context, store *db.Store, jobID, wor
 		}
 		current.WorktreePath = before.WorktreePath
 		current.ReadOnlySeat = before.ReadOnlySeat
-		// Allocation appended the note last; a route note may follow it. Undo
-		// that append, the last copy, whatever the original prompt contained.
-		if note != "" {
-			if at := strings.LastIndex(current.Instructions, note); at >= 0 {
-				current.Instructions = current.Instructions[:at] + current.Instructions[at+len(note):]
-			}
-		}
+		current.Instructions = removeAppendedNote(current.Instructions, before.Instructions, workflow.ReadOnlyWorktreeContextNote(repoCheckout))
 		encoded, err := json.Marshal(current)
 		if err != nil {
 			return false, err
@@ -437,9 +430,28 @@ func restoreQueuedPoolIsolation(ctx context.Context, store *db.Store, jobID, wor
 	return false, nil
 }
 
-// poolIsolationRestoreAttempts bounds the re-reads of a restore that keeps
-// losing its swap to other writers; it then keeps the worktree.
-const poolIsolationRestoreAttempts = 5
+// queuedPayloadSwapAttempts bounds the re-reads of a queued-payload
+// compare-and-swap that keeps losing to other writers.
+const queuedPayloadSwapAttempts = 5
+
+// removeAppendedNote undoes one append of note to the original instructions:
+// it removes the last copy of note's text, with the blank-line separator note
+// carried in front of it if that is still there, whenever instructions holds
+// more copies than original did. Routing trims the instructions it rewrites,
+// which strips that separator when the note opened them, so the text is
+// matched without it; a copy the original prompt carried is kept.
+func removeAppendedNote(instructions, original, note string) string {
+	body := strings.TrimLeft(note, "\n")
+	if body == "" || strings.Count(instructions, body) <= strings.Count(original, body) {
+		return instructions
+	}
+	at := strings.LastIndex(instructions, body)
+	start := at
+	if separator := note[:len(note)-len(body)]; strings.HasSuffix(instructions[:at], separator) {
+		start -= len(separator)
+	}
+	return instructions[:start] + instructions[at+len(body):]
+}
 
 type schedulerLaneAdmissionKey struct{}
 

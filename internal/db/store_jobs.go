@@ -2105,7 +2105,7 @@ func (s *Store) UpdateJobPayload(ctx context.Context, id string, payload string)
 // transaction, only while the job is still queued at atGeneration. It reports
 // false, changing nothing, if the job was claimed, cancelled or re-queued.
 func (s *Store) RerouteQueuedJobPayload(ctx context.Context, id string, payload string, atGeneration int64, event JobEvent) (bool, error) {
-	return s.rerouteQueuedJob(ctx, id, payload, atGeneration, event, "", nil)
+	return s.rerouteQueuedJob(ctx, id, payload, atGeneration, &event, "", nil)
 }
 
 // RouteQueuedJobRemote is RerouteQueuedJobPayload for a payload that moves the
@@ -2155,7 +2155,7 @@ func (s *Store) RouteQueuedJobRemote(ctx context.Context, id string, payload str
 		clause += ` AND (SELECT COUNT(*) ` + billing + `) + ` + pending + ` + 1 <= ?`
 		args = append(append(append(args, billingArgs...), pendingArgs...), cap.MaxConcurrent)
 	}
-	return s.rerouteQueuedJob(ctx, id, payload, atGeneration, event, clause, args)
+	return s.rerouteQueuedJob(ctx, id, payload, atGeneration, &event, clause, args)
 }
 
 // ReviewIdentity is the canonical form of a review's repo or head for the
@@ -2221,7 +2221,10 @@ var routeCapHeldReviewSQL = `r.state = 'queued' AND r.type = 'review' AND ` + re
 			AND ` + reviewIdentitySQL(`COALESCE(json_extract(h.payload, '$.head_sha'), '')`) + ` != ''
 			AND ` + reviewIdentitySQL(`COALESCE(json_extract(h.payload, '$.head_sha'), '')`) + ` != ` + reviewIdentitySQL(`json_extract(r.payload, '$.head_sha')`) + `)`
 
-func (s *Store) rerouteQueuedJob(ctx context.Context, id string, payload string, atGeneration int64, event JobEvent, clause string, clauseArgs []any) (bool, error) {
+// rerouteQueuedJob is the one queued-payload write: it replaces payload and
+// every projection column it feeds, while the job is queued at atGeneration
+// and clause holds, and records event, if any, in the same transaction.
+func (s *Store) rerouteQueuedJob(ctx context.Context, id string, payload string, atGeneration int64, event *JobEvent, clause string, clauseArgs []any) (bool, error) {
 	ctx, releaseLifecycle, fenceErr := s.AcquireJobLifecycle(ctx)
 	if fenceErr != nil {
 		return false, fenceErr
@@ -2250,46 +2253,32 @@ func (s *Store) rerouteQueuedJob(ctx context.Context, id string, payload string,
 		}
 		return false, nil
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO job_events(job_id, kind, message, runtime, provider) VALUES (?, ?, ?, ?, ?)`,
-		id, event.Kind, event.Message, event.Runtime, event.Provider); err != nil {
-		return false, err
+	if event != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO job_events(job_id, kind, message, runtime, provider) VALUES (?, ?, ?, ?, ?)`,
+			id, event.Kind, event.Message, event.Runtime, event.Provider); err != nil {
+			return false, err
+		}
 	}
 	return true, tx.Commit()
-
 }
 
+// queuedPayloadUnchangedClause makes a queued-payload write a compare-and-swap
+// on the exact payload the caller read (#3048): any other write since that
+// read (a claim, a hold, a reroute, an isolation restore) makes it change
+// nothing, so the caller re-reads and re-applies its own change instead of
+// writing another writer's fields back to what it read.
+const queuedPayloadUnchangedClause = ` AND payload = ?`
+
 // UpdateQueuedJobPayloadIfUnchanged writes payload only while the job is
-// queued at atGeneration and its stored payload is still exactly expected,
-// in one conditional write. Any other write since the caller's read (a claim,
-// a hold, a reroute) makes it change nothing, so the caller re-reads and
-// re-applies its change instead of overwriting another writer's fields
-// (#3048).
+// queued at atGeneration and its stored payload is still exactly expected.
 func (s *Store) UpdateQueuedJobPayloadIfUnchanged(ctx context.Context, id string, expected string, payload string, atGeneration int64) (bool, error) {
-	ctx, releaseLifecycle, fenceErr := s.AcquireJobLifecycle(ctx)
-	if fenceErr != nil {
-		return false, fenceErr
-	}
-	defer releaseLifecycle()
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return false, err
-	}
-	defer tx.Rollback()
-	projection := jobProjectionFromPayload(payload)
-	result, err := tx.ExecContext(ctx, `UPDATE jobs SET payload = ?, payload_rev = payload_rev + 1, result_hash = ?, repo = ?, root_id = ?, pull_request = ?, blocker_retry_at = ?, blocker_suggested_action = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND workflow_id = ? AND lifecycle_generation = ? AND state = 'queued' AND payload = ?`,
-		payload, jobResultHashFromPayload(payload), projection.Repo, jobRootID(id, projection), projection.PullRequest, projection.BlockerRetryAt,
-		projection.BlockerSuggestedAction, id, projection.WorkflowID, atGeneration, expected)
-	if err != nil {
-		return false, err
-	}
-	affected, err := result.RowsAffected()
-	if err != nil {
-		return false, err
-	}
-	if affected == 0 {
-		return false, tx.Commit()
-	}
-	return true, tx.Commit()
+	return s.rerouteQueuedJob(ctx, id, payload, atGeneration, nil, queuedPayloadUnchangedClause, []any{expected})
+}
+
+// RerouteQueuedJobPayloadIfUnchanged is UpdateQueuedJobPayloadIfUnchanged
+// that also records event in the same transaction.
+func (s *Store) RerouteQueuedJobPayloadIfUnchanged(ctx context.Context, id string, expected string, payload string, atGeneration int64, event JobEvent) (bool, error) {
+	return s.rerouteQueuedJob(ctx, id, payload, atGeneration, &event, queuedPayloadUnchangedClause, []any{expected})
 }
 
 func (s *Store) UpdateJobPayloadAtGeneration(ctx context.Context, id string, payload string, atGeneration int64) (bool, error) {
