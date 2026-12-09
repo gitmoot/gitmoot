@@ -1017,8 +1017,8 @@ func (w jobWorker) run(ctx context.Context, job db.Job) (returnErr error) {
 		runCtx, stopRun = w.runningJobContext(ctx, job.ID)
 		defer stopRun()
 		// A capacity waiter keeps its place in line while it prepares its
-		// source and reaches the reservation (#3079).
-		releaseCapPlace := remoteCapWaiters.claim(execConfig.Provider, job.ID)
+		// source and reaches the reservation, for a bounded time (#3079).
+		releaseCapPlace := remoteCapWaiters.claim(execConfig.Provider, job.ID, remoteReviewCapWaitNow(), remoteReviewCapWaitLiveWindow())
 		defer releaseCapPlace()
 	}
 	// Acquire the execution-backend lifecycle only after checkout validation and

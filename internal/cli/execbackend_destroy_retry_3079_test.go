@@ -69,3 +69,49 @@ func TestExecBackendLedgerRetriesAFailedTeardownOfItsOwnAttempt(t *testing.T) {
 		}
 	}
 }
+
+// #3079 r2: the reaper's snapshot of a destroying attempt can be stale by the
+// time it reaches the sandbox: the owner's teardown may have deleted it and
+// recorded destroyed. The reaper re-reads the row under the teardown marker
+// and sends no second DELETE, whose 404 would prove nothing.
+func TestExecBackendLedgerSkipsARetryWhoseTeardownFinishedMeanwhile(t *testing.T) {
+	store := openExecBackendLedgerTestStore(t)
+	ctx := context.Background()
+	destroying := func(jobID, sandboxID string) db.ExecBackendAttemptKey {
+		t.Helper()
+		key := seedRunningExecBackendAttempt(t, store, jobID, sandboxID, "fence", "boot")
+		if changed, err := store.MarkExecBackendAttemptCollecting(ctx, key); err != nil || !changed {
+			t.Fatalf("mark collecting: changed=%v err=%v", changed, err)
+		}
+		if changed, err := store.MarkExecBackendAttemptDestroying(ctx, key); err != nil || !changed {
+			t.Fatalf("mark destroying: changed=%v err=%v", changed, err)
+		}
+		return key
+	}
+	first := destroying("job-first", "sandbox-first")
+	stale := destroying("job-stale", "sandbox-stale")
+	listed := func(id string, key db.ExecBackendAttemptKey) execbackend.ProviderInstance {
+		return execbackend.ProviderInstance{ID: id, JobID: key.JobID, Attempt: 1, LifecycleGeneration: 3, DaemonFencingToken: "fence", BootID: "boot"}
+	}
+	inner := &ledgerTestBackend{report: execbackend.ReapReport{InventoryObserved: true, Inventory: []execbackend.ProviderInstance{
+		listed("sandbox-first", first),
+		listed("sandbox-stale", stale),
+	}}}
+	// The owner of the second attempt finishes its teardown while the reaper
+	// deletes the first sandbox.
+	inner.onDestroyObserved = func(instance execbackend.ProviderInstance) {
+		if instance.ID != "sandbox-first" {
+			return
+		}
+		if changed, err := store.MarkExecBackendAttemptDestroyed(ctx, stale, nil); err != nil || !changed {
+			t.Errorf("owner teardown: changed=%v err=%v", changed, err)
+		}
+	}
+	backend := newExecBackendLedgerForTest(t, store, inner, &bytes.Buffer{}, "fence", "boot")
+	if _, err := backend.ReapInventory(ctx); err != nil {
+		t.Fatalf("reap: %v", err)
+	}
+	if len(inner.observedIDs) != 1 || inner.observedIDs[0] != "sandbox-first" {
+		t.Fatalf("deleted %v, want only the sandbox whose teardown was still failed", inner.observedIDs)
+	}
+}

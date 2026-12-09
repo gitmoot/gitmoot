@@ -88,6 +88,10 @@ func (w jobWorker) waitForRemoteReviewCapacity(ctx context.Context, job db.Job, 
 		retryAt = deadline
 	}
 	payload.RemoteCapWaitSince = since.Format(time.RFC3339Nano)
+	payload.RemoteCapWaitProvider = ""
+	if !sandboxd {
+		payload.RemoteCapWaitProvider = provider
+	}
 	payload.BlockerRetryAt = retryAt.Format(time.RFC3339Nano)
 	encoded, err := json.Marshal(payload)
 	if err != nil {
@@ -104,8 +108,12 @@ func (w jobWorker) waitForRemoteReviewCapacity(ctx context.Context, job db.Job, 
 		return false, nil
 	}
 	// Its place in line dates from the first refusal, so it survives the
-	// requeue and a daemon restart (the payload keeps the start).
-	remoteCapWaiters.wait(provider, job.ID, since, now)
+	// requeue and a daemon restart (the payload keeps the start and the
+	// provider). Sandboxd reservations do not consume cloud places, so their
+	// waits stay out of the queue.
+	if !sandboxd {
+		remoteCapWaiters.wait(provider, job.ID, since, now)
+	}
 	writeLine(w.Stdout, "job %s: %s capacity full, review queued until %s: %v", job.ID, provider, retryAt.Format(time.RFC3339), cause)
 	return true, nil
 }
@@ -141,6 +149,7 @@ func (w jobWorker) clearRemoteReviewCapWait(ctx context.Context, job db.Job, pro
 		waited = " after waiting " + remoteReviewCapWaitNow().Sub(since).Round(time.Second).String()
 	}
 	payload.RemoteCapWaitSince = ""
+	payload.RemoteCapWaitProvider = ""
 	payload.BlockerRetryAt = ""
 	encoded, err := json.Marshal(payload)
 	if err != nil {

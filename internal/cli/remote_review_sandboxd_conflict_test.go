@@ -122,6 +122,19 @@ func requireQueuedOnSandboxdConflict(t *testing.T, f *remoteReviewAdmissionFixtu
 	if held["blocker_retry_at"] == nil || held["remote_cap_wait_since"] == nil {
 		t.Fatalf("waiting payload has no hold: %v", held)
 	}
+	// Sandboxd reservations never consume a cloud place, so the wait takes
+	// none: an entry would stay in the queue forever (#3079).
+	if held["remote_cap_wait_provider"] != nil {
+		t.Fatalf("sandboxd wait recorded a cloud cap provider: %v", held)
+	}
+	remoteCapWaiters.mu.Lock()
+	for provider, byJob := range remoteCapWaiters.waiters {
+		if byJob[f.job.ID] != nil {
+			remoteCapWaiters.mu.Unlock()
+			t.Fatalf("sandboxd wait holds a place in the %s cap queue", provider)
+		}
+	}
+	remoteCapWaiters.mu.Unlock()
 	if !queuedJobBlockerHeld(waiting, time.Now()) {
 		t.Fatal("waiting review is not held from the next scheduler tick")
 	}

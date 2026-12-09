@@ -38,3 +38,15 @@ func (s *execBackendAttemptSet) has(key db.ExecBackendAttemptKey) bool {
 	defer s.mu.Unlock()
 	return s.keys[key] > 0
 }
+
+// tryAdd adds key only when no teardown of it is in flight, and reports
+// whether it did: the reaper's claim on retrying a failed teardown.
+func (s *execBackendAttemptSet) tryAdd(key db.ExecBackendAttemptKey) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.keys[key] > 0 {
+		return false
+	}
+	s.keys[key] = 1
+	return true
+}

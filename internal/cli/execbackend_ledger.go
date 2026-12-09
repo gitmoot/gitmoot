@@ -387,8 +387,20 @@ func (b *ledgeredExecutionBackend) reconcileInventory(ctx context.Context, repor
 		// had its teardown fail (a provider 502/503). Its owner decided the
 		// teardown and its exact identity matched, so the delete is retried
 		// even though the owner (this daemon) is alive; before, the row held
-		// a cap slot until its TTL ran out (#3079).
-		if attempt.State == db.ExecBackendAttemptStateDestroying && attempt.DaemonFencingToken == b.fencingToken && !execBackendTeardowns.has(key) {
+		// a cap slot until its TTL ran out (#3079). The reaper takes the
+		// teardown marker first and then re-reads the row, so an owner that
+		// finished its delete after this pass listed the attempts is seen as
+		// destroyed and not sent a second, inconclusive DELETE.
+		if attempt.State == db.ExecBackendAttemptStateDestroying && attempt.DaemonFencingToken == b.fencingToken && execBackendTeardowns.tryAdd(key) {
+			defer execBackendTeardowns.remove(key)
+			current, getErr := b.store.GetExecBackendAttempt(persistCtx, key)
+			if getErr != nil {
+				reconcileErrs = append(reconcileErrs, fmt.Errorf("re-read execution backend attempt %+v before retrying its teardown: %w", key, getErr))
+				continue
+			}
+			if current.State != db.ExecBackendAttemptStateDestroying || current.DaemonFencingToken != b.fencingToken {
+				continue
+			}
 			instance.Reapable = true
 			retriedTeardown[key] = struct{}{}
 		}

@@ -3,12 +3,15 @@ package cli
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"testing"
 	"time"
 
+	"github.com/gitmoot/gitmoot/internal/config"
 	"github.com/gitmoot/gitmoot/internal/db"
 	"github.com/gitmoot/gitmoot/internal/execbackend"
+	"github.com/gitmoot/gitmoot/internal/workflow"
 )
 
 // #3079: a freed cap slot goes to the oldest waiter still in line.
@@ -49,16 +52,59 @@ func TestRemoteCapQueueServesTheOldestLiveWaiterFirst(t *testing.T) {
 		t.Fatalf("after the oldest reserved, the next waiter must leave room for %d, want 0", got)
 	}
 
-	// A claimed waiter keeps its place through a long preparation; an idle
-	// one that stopped being refused drops out.
-	release := q.claim("anysandbox", "young")
-	late := now.Add(10 * time.Minute)
+	// A claimed waiter keeps its place through a long preparation, up to the
+	// claim bound; an idle one that stopped being refused drops out.
+	release := q.claim("anysandbox", "young", now, window)
+	late := now.Add(remoteCapClaimHoldBound - time.Minute)
 	if got := headroomFor(q, "anysandbox", "newcomer", late); got != 1 {
 		t.Fatalf("claimed waiter held %d places for a newcomer, want 1", got)
 	}
+	stalled := now.Add(remoteCapClaimHoldBound + time.Minute)
+	if got := headroomFor(q, "anysandbox", "newcomer", stalled); got != 0 {
+		t.Fatalf("a claim stalled past its bound still held %d places, want 0", got)
+	}
 	release()
-	if got := headroomFor(q, "anysandbox", "newcomer", late); got != 0 {
-		t.Fatalf("idle waiter past the window still held %d places, want 0", got)
+
+	// An expired place is not revived by a claim.
+	q.wait("anysandbox", "lapsed", t0, t0)
+	q.claim("anysandbox", "lapsed", t0.Add(window+time.Second), window)
+	if got := headroomFor(q, "anysandbox", "newcomer", t0.Add(window+2*time.Second)); got != 0 {
+		t.Fatalf("a claim revived an expired place: newcomer leaves %d, want 0", got)
+	}
+}
+
+// #3079 r2: a restarted daemon restores the cloud waiters of the previous
+// process before it reserves, so a newcomer cannot take the slot an older
+// review is waiting for. Sandboxd waits are not restored.
+func TestRestoreRemoteCapWaitersKeepsTheirPlaceAcrossARestart(t *testing.T) {
+	ctx := context.Background()
+	store := openExecBackendLedgerTestStore(t)
+	since := time.Now().Add(-time.Hour).UTC()
+	seed := func(id string, payload workflow.JobPayload) {
+		t.Helper()
+		encoded, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.CreateJob(ctx, db.Job{ID: id, Agent: "reviewer", Type: "review", State: string(workflow.JobQueued), Payload: string(encoded)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seed("cloud-waiter", workflow.JobPayload{Repo: "owner/repo", RemoteCapWaitSince: since.Format(time.RFC3339Nano), RemoteCapWaitProvider: e2bAttemptProvider})
+	seed("sandboxd-waiter", workflow.JobPayload{Repo: "owner/repo", RemoteCapWaitSince: since.Format(time.RFC3339Nano), RemoteCapWaitProvider: config.RemoteExecProviderSandboxd})
+	seed("not-waiting", workflow.JobPayload{Repo: "owner/repo"})
+
+	q := newRemoteCapQueue()
+	now := time.Now()
+	n, err := restoreRemoteCapWaiters(ctx, store, q, now)
+	if err != nil || n != 1 {
+		t.Fatalf("restored %d (%v), want only the cloud waiter", n, err)
+	}
+	headroom := -1
+	stop := errors.New("probe")
+	_ = q.reserve(e2bAttemptProvider, "newcomer", now, remoteReviewCapWaitLiveWindow(), func(h int) error { headroom = h; return stop })
+	if headroom != 1 {
+		t.Fatalf("newcomer after restart leaves %d places, want 1 for the restored waiter", headroom)
 	}
 }
 
