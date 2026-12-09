@@ -190,7 +190,7 @@ func (w *Workspace) Sync(ctx context.Context, hostTemp string, source WorkspaceS
 	if err != nil {
 		return "", fmt.Errorf("export workspace history: %w", err)
 	}
-	if err := uploadWorkspaceArchive(ctx, w.envd, path.Join(w.GuestHome, ".gitmoot-ws-sync.tar.gz"), history, nil); err != nil {
+	if err := uploadWorkspaceArchive(ctx, w.envd, w.GuestHome, path.Join(w.GuestHome, ".gitmoot-ws-sync.tar.gz"), history, nil, envdUploadPartBytes); err != nil {
 		return "", fmt.Errorf("upload workspace source: %w", err)
 	}
 	result, err := runEnvd(ctx, w.envd, e2b.StartRequest{
@@ -244,7 +244,7 @@ func (w *Workspace) UploadHomeFile(ctx context.Context, name string, reader io.R
 	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\x00") {
 		return fmt.Errorf("workspace upload name %q is not one plain file name", name)
 	}
-	return w.envd.Upload(ctx, path.Join(w.GuestHome, name), reader)
+	return uploadInParts(ctx, w.envd, w.GuestHome, path.Join(w.GuestHome, name), reader, envdUploadPartBytes)
 }
 
 // Home is the guest home the workspace lives under.
