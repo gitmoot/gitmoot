@@ -458,18 +458,52 @@ func (e Engine) CheckStandingBaseMergeObjection(ctx context.Context, repo string
 	if err != nil {
 		return StandingBaseMergeObjection{}, false
 	}
-	return e.checkStandingBaseMergeObjectionWithCachedDiff(ctx, jobs, repo, pullRequest, baseBranch, headSHA, wantPurpose, "", ReviewScopeDiff{})
+	standing, ok, _ := e.standingBaseMergeObjectionProof(ctx, jobs, repo, pullRequest, baseBranch, headSHA, wantPurpose, "", ReviewScopeDiff{})
+	return standing, ok
 }
 
-func (e Engine) checkStandingBaseMergeObjectionWithCachedDiff(ctx context.Context, jobs []db.Job, repo string, pullRequest int, baseBranch string, headSHA string, wantPurpose string, cachedPrev string, cachedDiff ReviewScopeDiff) (StandingBaseMergeObjection, bool) {
+// standingObjectionProofError is a standing-objection proof that could not
+// be completed: an ancestry or compare lookup failed, so "no objection" is
+// unknown rather than proven (#3108).
+type standingObjectionProofError struct{ err error }
+
+func (e standingObjectionProofError) Error() string {
+	return "standing objection proof unavailable: " + e.err.Error()
+}
+func (e standingObjectionProofError) Unwrap() error { return e.err }
+
+// standingBaseMergeObjectionProof is the standing objection, if any, with a
+// standingObjectionProofError when a lookup the proof needed failed. A
+// ReviewScopeUnavailableError is an answer (not comparable), not a failure.
+func (e Engine) standingBaseMergeObjectionProof(ctx context.Context, jobs []db.Job, repo string, pullRequest int, baseBranch string, headSHA string, wantPurpose string, cachedPrev string, cachedDiff ReviewScopeDiff) (StandingBaseMergeObjection, bool, error) {
 	isAncestor, scopeDiff, ok := e.baseMergeProofResolvers(ctx, repo, pullRequest, baseBranch, headSHA, cachedPrev, cachedDiff)
 	if !ok {
-		return StandingBaseMergeObjection{}, false
+		return StandingBaseMergeObjection{}, false, nil
 	}
-	return ResolveStandingBaseMergeObjection(
+	var lookupErr error
+	record := func(err error) {
+		var unavailable ReviewScopeUnavailableError
+		if err != nil && lookupErr == nil && !errors.As(err, &unavailable) {
+			lookupErr = err
+		}
+	}
+	standing, held := ResolveStandingBaseMergeObjection(
 		ctx, jobs, repo, pullRequest, headSHA, wantPurpose, e.reviewBlockingSeverity(repo),
-		isAncestor, scopeDiff,
+		func(ctx context.Context, ancestor, descendant string) (bool, error) {
+			anc, err := isAncestor(ctx, ancestor, descendant)
+			record(err)
+			return anc, err
+		},
+		func(ctx context.Context, baseline, head string) (ReviewScopeDiff, error) {
+			diff, err := scopeDiff(ctx, baseline, head)
+			record(err)
+			return diff, err
+		},
 	)
+	if !held && lookupErr != nil {
+		return StandingBaseMergeObjection{}, false, standingObjectionProofError{err: lookupErr}
+	}
+	return standing, held, nil
 }
 
 // baseMergeProofResolvers builds the ancestry and scope-diff instruments the

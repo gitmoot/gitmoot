@@ -87,14 +87,17 @@ func TestTheReviewRoundCeilingSaturates(t *testing.T) {
 // is queued. A comparison that fails first returns its error with the
 // baseline unmoved, so the next poll proves it.
 func TestTheRoundCeilingKeepsAStandingObjectionOnABaseOnlyUpdate(t *testing.T) {
-	for _, failFirst := range []bool{false, true} {
-		t.Run(fmt.Sprintf("compare fails first %v", failFirst), func(t *testing.T) {
-			testRoundCeilingKeepsAStandingObjection(t, failFirst)
+	// failPrev names the comparison that fails once with a transient error:
+	// none, the head-one scope compare, or (#3108) the ancestry lookup for an
+	// older reviewed head that the standing-objection proof runs after it.
+	for _, failPrev := range []string{"", "head-one", "head-a"} {
+		t.Run("transient failure on "+failPrev, func(t *testing.T) {
+			testRoundCeilingKeepsAStandingObjection(t, failPrev)
 		})
 	}
 }
 
-func testRoundCeilingKeepsAStandingObjection(t *testing.T, failFirst bool) {
+func testRoundCeilingKeepsAStandingObjection(t *testing.T, failPrev string) {
 	ctx := context.Background()
 	store, engine := reviewRefanoutFixture(t)
 	for _, head := range []string{"head-a", "head-b"} {
@@ -108,21 +111,25 @@ func testRoundCeilingKeepsAStandingObjection(t *testing.T, failFirst bool) {
 		Evidence: EvidenceExecuted,
 		TestsRun: []string{"go test ./..."},
 	})
+	failing := failPrev
 	engine.ReviewChangedFiles = func(_ context.Context, _ string, _ int, _ string, prev, head string) (ReviewScopeDiff, error) {
+		if failing != "" && prev == failing && head == "head-two" {
+			failing = ""
+			return ReviewScopeDiff{}, errors.New("compare: HTTP 502")
+		}
 		if prev == "head-one" && head == "head-two" {
-			if failFirst {
-				failFirst = false
-				return ReviewScopeDiff{}, errors.New("compare: HTTP 502")
-			}
 			return ReviewScopeDiff{MergeBase: "mb-two", BaseMoved: true, OwnFiles: []string{"own/y.go"},
 				PriorOwnLines: map[string][]ReviewLineRange{"own/y.go": {{Start: 1, End: 5}}}}, nil
 		}
 		return ReviewScopeDiff{}, ReviewScopeUnavailableError{Reason: "not ancestor"}
 	}
 	engine.ReviewRoundLimits = func(string) (int, int) { return 0, 1 }
-	if failFirst {
+	if failPrev != "" {
 		if err := engine.HandlePullRequestOpened(ctx, reviewRefanoutEvent("head-two")); err == nil {
 			t.Fatal("a failed comparison past the ceiling returned success")
+		}
+		if failing != "" {
+			t.Fatalf("the %s comparison was never made", failPrev)
 		}
 		if pr, err := store.GetPullRequest(ctx, "gitmoot/gitmoot", 1678); err == nil && pr.HeadSHA == "head-two" {
 			t.Fatal("the baseline moved to head-two on a failed comparison")

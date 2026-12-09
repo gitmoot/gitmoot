@@ -191,7 +191,11 @@ func (e Engine) HandlePullRequestOpened(ctx context.Context, event PullRequestEv
 	}
 	reviewScopes, err := e.followUpReviewScopes(ctx, event, reviewers, reviewJobs)
 	if err != nil {
-		if held, holdErr := e.holdStandingBaseMergeObjection(ctx, ref, event, reviewJobs, err); holdErr != nil {
+		held, holdErr := e.holdStandingBaseMergeObjection(ctx, ref, event, reviewJobs, err)
+		// A proof that could not finish falls through to the full review
+		// below, which re-reviews instead of moving on unproven.
+		var unproven standingObjectionProofError
+		if holdErr != nil && !errors.As(holdErr, &unproven) {
 			return holdErr
 		} else if held {
 			return e.recordPullRequestBaseline(ctx, event)
@@ -956,7 +960,10 @@ func (e Engine) holdStandingBaseMergeObjection(ctx context.Context, ref taskRef,
 	if !errors.As(scopeErr, &baseEmpty) {
 		return false, nil
 	}
-	standing, ok := e.checkStandingBaseMergeObjectionWithCachedDiff(ctx, reviewJobs, event.Repo, event.PullRequest, "", event.HeadSHA, db.DefaultReviewPurpose, baseEmpty.previousHead, baseEmpty.diff)
+	standing, ok, err := e.standingBaseMergeObjectionProof(ctx, reviewJobs, event.Repo, event.PullRequest, "", event.HeadSHA, db.DefaultReviewPurpose, baseEmpty.previousHead, baseEmpty.diff)
+	if err != nil {
+		return false, err
+	}
 	if !ok {
 		return false, nil
 	}
