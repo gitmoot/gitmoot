@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -602,6 +603,11 @@ type ReviewChecksRoute struct {
 	Upload            string
 	UploadExclude     []string
 	UploadGateCommand string
+	// RouterPrefer is checks_router_prefer (#3033): AnySandbox's ordered,
+	// comma-separated backend preference, sent as X-Router-Prefer when a
+	// review's sandbox is created. Valid only with checks_provider =
+	// "anysandbox"; AnySandbox falls back past an unavailable backend itself.
+	RouterPrefer string
 }
 
 // ReviewChecksUploadMergedTree uploads two parentless commits built on the
@@ -616,7 +622,7 @@ func (r ReviewChecksRoute) Enabled() bool {
 
 func (r ReviewChecksRoute) isZero() bool {
 	return r.Backend == "" && r.Provider == "" && r.Template == "" && r.Upload == "" &&
-		len(r.UploadExclude) == 0 && r.UploadGateCommand == ""
+		len(r.UploadExclude) == 0 && r.UploadGateCommand == "" && r.RouterPrefer == ""
 }
 
 // ChecksRoute returns repo's checks routing. An error means the repository
@@ -783,7 +789,7 @@ func validateReviewChecksRoutes(paths Paths, cfg *ReviewConfig) {
 		case override.checksErr != nil:
 			// A checks_* value failed to parse; keep that error.
 		case !route.Enabled():
-			override.checksErr = fmt.Errorf("checks_provider, checks_template and checks_upload* require checks_backend = %q", ReviewChecksBackendRemote)
+			override.checksErr = fmt.Errorf("checks_provider, checks_template, checks_router_prefer and checks_upload* require checks_backend = %q", ReviewChecksBackendRemote)
 		case route.Upload != ReviewChecksUploadMergedTree && (len(route.UploadExclude) > 0 || route.UploadGateCommand != ""):
 			override.checksErr = fmt.Errorf("checks_upload_exclude and checks_upload_gate_command require checks_upload = %q", ReviewChecksUploadMergedTree)
 		default:
@@ -792,6 +798,10 @@ func validateReviewChecksRoutes(paths Paths, cfg *ReviewConfig) {
 			}
 			if route.Upload == ReviewChecksUploadMergedTree && IsSandboxdProvider(route.Provider) {
 				override.checksErr = fmt.Errorf("checks_upload = %q is supported on the e2b and anysandbox providers only, not %q", ReviewChecksUploadMergedTree, route.Provider)
+				break
+			}
+			if route.RouterPrefer != "" && route.Provider != RemoteExecProviderAnySandbox {
+				override.checksErr = fmt.Errorf("checks_router_prefer is an AnySandbox routing preference and requires checks_provider = %q, not %q", RemoteExecProviderAnySandbox, route.Provider)
 				break
 			}
 			if remote == nil && remoteErr == nil {
@@ -945,7 +955,7 @@ func applyReviewPolicyField(policy *ReviewPolicy, key string, value string) erro
 		}
 		policy.FindingsConsumption = parsed
 		return nil
-	case "checks_backend", "checks_provider", "checks_template", "checks_upload", "checks_upload_exclude", "checks_upload_gate_command", "execution", "carry_approval_across_base_merge":
+	case "checks_backend", "checks_provider", "checks_template", "checks_router_prefer", "checks_upload", "checks_upload_exclude", "checks_upload_gate_command", "execution", "carry_approval_across_base_merge":
 		return fmt.Errorf("%s is repository-scoped: set it in [repos.\"owner/repo\".review]", key)
 	default:
 		return nil
@@ -1041,7 +1051,7 @@ func applyReviewPolicyOverrideField(override *reviewPolicyOverride, key string, 
 		}
 		override.findingsConsumption = &parsed
 		return nil
-	case "checks_backend", "checks_provider", "checks_template", "checks_upload", "checks_upload_exclude", "checks_upload_gate_command":
+	case "checks_backend", "checks_provider", "checks_template", "checks_router_prefer", "checks_upload", "checks_upload_exclude", "checks_upload_gate_command":
 		// Errors stay on the repository (see validateReviewChecksRoutes) and
 		// are deliberately not returned into the joined load error.
 		if err := applyReviewChecksField(&override.checks, key, value); err != nil && override.checksErr == nil {
@@ -1148,9 +1158,6 @@ func applyReviewChecksField(route *ReviewChecksRoute, key string, value string) 
 			return fmt.Errorf("unsupported checks_upload %q: the only value is %q", parsed, ReviewChecksUploadMergedTree)
 		}
 		route.Upload = parsed
-		return nil
-	}
-	switch key {
 	case "checks_backend":
 		if parsed != ReviewChecksBackendRemote {
 			return fmt.Errorf("unsupported checks_backend %q: the only value is %q", parsed, ReviewChecksBackendRemote)
@@ -1161,13 +1168,42 @@ func applyReviewChecksField(route *ReviewChecksRoute, key string, value string) 
 			return UnknownRemoteExecProviderError("checks_provider", parsed)
 		}
 		route.Provider = parsed
-	default:
+	case "checks_router_prefer":
+		normalized, err := parseRouterPrefer(parsed)
+		if err != nil {
+			return err
+		}
+		route.RouterPrefer = normalized
+	case "checks_template":
 		if parsed == "" {
 			return errors.New("checks_template must name a template")
 		}
 		route.Template = parsed
+	default:
+		return fmt.Errorf("unknown checks key %q", key)
 	}
 	return nil
+}
+
+// routerPreferBackend is one AnySandbox backend name in checks_router_prefer.
+var routerPreferBackend = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
+
+// parseRouterPrefer normalizes checks_router_prefer to the header value: a
+// comma-separated list of lowercase backend names, spaces around commas
+// removed. An empty list is refused; delete the line to turn it off.
+func parseRouterPrefer(value string) (string, error) {
+	if value == "" {
+		return "", errors.New("checks_router_prefer must name at least one backend (remove the line to turn it off)")
+	}
+	names := strings.Split(value, ",")
+	for i, name := range names {
+		name = strings.TrimSpace(name)
+		if !routerPreferBackend.MatchString(name) {
+			return "", fmt.Errorf("checks_router_prefer %q: backend %q must be a lowercase name of letters, digits, '-' or '_'", value, name)
+		}
+		names[i] = name
+	}
+	return strings.Join(names, ","), nil
 }
 
 // parseFindingsConsumption accepts only the two declarations and the empty

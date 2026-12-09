@@ -295,6 +295,9 @@ func (w jobWorker) resolveExecutionBackendForJob(job db.Job, payload workflow.Jo
 		if template := strings.TrimSpace(payload.ExecTemplate); template != "" {
 			return "", config.RemoteExecConfig{}, fmt.Errorf("exec_template %q requires the remote execution backend, but job %s resolved to %s", template, job.ID, backend)
 		}
+		if prefer := payload.ExecRouterPrefer; prefer != "" {
+			return "", config.RemoteExecConfig{}, fmt.Errorf("exec_router_prefer %q requires the remote execution backend, but job %s resolved to %s", prefer, job.ID, backend)
+		}
 		return backend, cfg, nil
 	}
 	cfg, err = cfg.ForProvider(payload.ExecProvider)
@@ -307,6 +310,14 @@ func (w jobWorker) resolveExecutionBackendForJob(job db.Job, payload workflow.Jo
 	if template := strings.TrimSpace(payload.ExecTemplate); template != "" {
 		cfg.E2BTemplate = template
 		cfg.E2BOMPTemplate = template
+	}
+	// A repository's checks_router_prefer (#3033) is an AnySandbox header;
+	// no other provider is ever sent it.
+	if prefer := payload.ExecRouterPrefer; prefer != "" {
+		if cfg.Provider != config.RemoteExecProviderAnySandbox {
+			return "", config.RemoteExecConfig{}, fmt.Errorf("exec_router_prefer %q requires provider %q, but job %s runs on %q", prefer, config.RemoteExecProviderAnySandbox, job.ID, cfg.Provider)
+		}
+		cfg.RouterPrefer = prefer
 	}
 	return backend, cfg, nil
 }
@@ -332,7 +343,8 @@ func (w jobWorker) currentRemoteReviewDelivery(ctx context.Context, job db.Job, 
 		fresh.RuntimeOverrideRef != payload.RuntimeOverrideRef ||
 		fresh.HeadSHA != payload.HeadSHA ||
 		freshBackend != backend || freshOverridden != overridden ||
-		fresh.ExecProvider != payload.ExecProvider || fresh.ExecTemplate != payload.ExecTemplate {
+		fresh.ExecProvider != payload.ExecProvider || fresh.ExecTemplate != payload.ExecTemplate ||
+		fresh.ExecRouterPrefer != payload.ExecRouterPrefer {
 		return job, payload, false, nil
 	}
 	return current, fresh, true, nil

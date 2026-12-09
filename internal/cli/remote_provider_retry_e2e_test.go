@@ -25,6 +25,9 @@ type remoteProviderRetryOutcome struct {
 	creates  int
 	deleted  []string
 	started  bool
+
+	// createRequests are the provider's create requests, in order.
+	createRequests []remoteLifecycleCreateRequest
 }
 
 func (o remoteProviderRetryOutcome) eventsOfKind(kind string) []db.JobEvent {
@@ -50,6 +53,14 @@ func (o remoteProviderRetryOutcome) trail() string {
 // installs, and reports what it left.
 func runRemoteReviewAgainstProvider(t *testing.T, configure func(*remoteLifecycleHarness, *db.Store)) remoteProviderRetryOutcome {
 	t.Helper()
+	return runRemoteReviewAgainstProviderWith(t, configure, nil, nil)
+}
+
+// runRemoteReviewAgainstProviderWith is runRemoteReviewAgainstProvider with
+// extra config appended (given the fake control-plane URL) and the review
+// request adjusted before it is enqueued; nil leaves either as is.
+func runRemoteReviewAgainstProviderWith(t *testing.T, configure func(*remoteLifecycleHarness, *db.Store), extraConfig func(controlURL string) string, adjust func(*workflow.JobRequest)) remoteProviderRetryOutcome {
+	t.Helper()
 	previous := remoteProviderRetryBackoffs
 	remoteProviderRetryBackoffs = []time.Duration{time.Millisecond, time.Millisecond}
 	t.Cleanup(func() { remoteProviderRetryBackoffs = previous })
@@ -67,6 +78,11 @@ func runRemoteReviewAgainstProvider(t *testing.T, configure func(*remoteLifecycl
 	runDaemonWorkerGit(t, checkout, "commit", "-m", "review subject")
 	head := daemonWorkerHeadSHA(t, checkout)
 	serveReviewSourceFixture(t, paths, checkout, "ghs_unused2680")
+	// After the source fixture: it appends [remote_exec] keys without a
+	// section header, which must not land in an extra section.
+	if extraConfig != nil {
+		appendReviewChecksConfig(t, paths, extraConfig(harness.control.URL))
+	}
 
 	const repo = "owner/repo"
 	seedDaemonWorkerRepo(t, store, repo, filepath.Join(home, "unavailable-host-checkout"))
@@ -78,16 +94,22 @@ func runRemoteReviewAgainstProvider(t *testing.T, configure func(*remoteLifecycl
 		t.Fatal(err)
 	}
 	remote := "remote"
-	job, err := workflow.NewMailbox(store).Enqueue(ctx, workflow.JobRequest{
+	request := workflow.JobRequest{
 		ID: "provider-retry-2680", Agent: "retry-reviewer", Action: "review",
 		Repo: repo, PullRequest: 2680, HeadSHA: head, Branch: "feature",
 		ReviewPurpose: db.DefaultReviewPurpose, Instructions: "review it",
 		ExecBackend: &remote,
-	})
+	}
+	if adjust != nil {
+		adjust(&request)
+	}
+	job, err := workflow.NewMailbox(store).Enqueue(ctx, request)
 	if err != nil {
 		t.Fatal(err)
 	}
-	configure(harness, store)
+	if configure != nil {
+		configure(harness, store)
+	}
 
 	worker := executionBackendJobWorker(store, io.Discard, home)
 	worker.RemoteEnvdEndpointResolver = func(string, int) string { return harness.envd.URL }
@@ -112,7 +134,7 @@ func runRemoteReviewAgainstProvider(t *testing.T, configure func(*remoteLifecycl
 		t.Fatal(err)
 	}
 	creates, deleted, _, _, started := harness.snapshot()
-	outcome.creates, outcome.deleted, outcome.started = len(creates), deleted, started
+	outcome.creates, outcome.createRequests, outcome.deleted, outcome.started = len(creates), creates, deleted, started
 	return outcome
 }
 

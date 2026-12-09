@@ -210,6 +210,9 @@ type JobRequest struct {
 	// ExecTemplate replaces the provider's configured template for this job
 	// only. It is set by a repository's checks_template (#2316).
 	ExecTemplate string
+	// ExecRouterPrefer is AnySandbox's ordered backend preference for this
+	// job's sandbox, a repository's checks_router_prefer (#3033).
+	ExecRouterPrefer string
 	// PolicyRoutedReview requires a fresh green current-head CI check before a
 	// policy-selected remote review can reserve cloud capacity.
 	PolicyRoutedReview bool
@@ -376,7 +379,11 @@ type JobPayload struct {
 	// ExecTemplate replaces the provider's configured template for this job
 	// only (a repository's checks_template, #2316). Persisted so retries and
 	// model fallbacks keep the same image.
-	ExecTemplate       string `json:"exec_template,omitempty"`
+	ExecTemplate string `json:"exec_template,omitempty"`
+	// ExecRouterPrefer is sent as X-Router-Prefer when an anysandbox job's
+	// sandbox is created (a repository's checks_router_prefer, #3033).
+	// Persisted with the route so retries keep it; rerouting rewrites it.
+	ExecRouterPrefer   string `json:"exec_router_prefer,omitempty"`
 	PolicyRoutedReview bool   `json:"policy_routed_review,omitempty"`
 	// ReviewChecksRouted marks a review its repository's checks_backend routed
 	// remote (#2316): admission skips the CI-green and stale-head spend gates,
@@ -672,6 +679,7 @@ func (m Mailbox) prepareEnqueue(ctx context.Context, request JobRequest) (db.Job
 		ExecBackend:            jobRequestExecBackend(request.ExecBackend),
 		ExecProvider:           strings.TrimSpace(request.ExecProvider),
 		ExecTemplate:           strings.TrimSpace(request.ExecTemplate),
+		ExecRouterPrefer:       strings.TrimSpace(request.ExecRouterPrefer),
 		PolicyRoutedReview:     request.PolicyRoutedReview,
 		DiskGuardRouted:        request.DiskGuardRouted,
 		ReviewChecksRouted:     request.ReviewChecksRouted,

@@ -449,6 +449,8 @@ type createRequest struct {
 	TemplateID string            `json:"templateID"`
 	Timeout    int               `json:"timeout"`
 	Metadata   map[string]string `json:"metadata"`
+	// RouterPrefer is the create request's X-Router-Prefer header (#3033).
+	RouterPrefer string `json:"-"`
 }
 
 type providerHarness struct {
@@ -509,6 +511,7 @@ func (h *providerHarness) serveControl(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
+		request.RouterPrefer = r.Header.Get(e2b.RouterPreferHeader)
 		h.mu.Lock()
 		h.creates = append(h.creates, request)
 		id := fmt.Sprintf("sandbox-%d", len(h.creates))

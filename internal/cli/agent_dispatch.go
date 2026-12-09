@@ -295,6 +295,7 @@ func applyReviewChecksRoute(request *localAgentDispatchRequest, repo string) (bo
 	request.ExecBackend = &remote
 	request.ExecProvider = route.provider
 	request.ExecTemplate = route.Template
+	request.ExecRouterPrefer = route.RouterPrefer
 	request.ReviewChecksRouted = true
 	request.PolicyRoutedReview = false
 	request.ReviewRouteReason = route.reason()
@@ -355,9 +356,11 @@ type localAgentDispatchRequest struct {
 	// refused at dispatch unless the job is remote and the provider is
 	// configured, so a typo can never quietly run on E2B instead.
 	ExecProvider string
-	// ExecTemplate and ReviewChecksRouted carry a repository's checks routing
-	// (#2316) onto the payload; see applyReviewChecksRoute.
+	// ExecTemplate, ExecRouterPrefer and ReviewChecksRouted carry a
+	// repository's checks routing (#2316, #3033) onto the payload; see
+	// applyReviewChecksRoute.
 	ExecTemplate       string
+	ExecRouterPrefer   string
 	ReviewChecksRouted bool
 	// ExecsDeclaredBinary is EXPLICIT and CALLER-SUPPLIED (#1817, ruling 123815):
 	// the dispatch entry declares that this request will build a REAL runtime
@@ -1167,6 +1170,7 @@ func dispatchLocalAgentJob(ctx context.Context, store *db.Store, request localAg
 		ExecBackend:            request.ExecBackend,
 		ExecProvider:           request.ExecProvider,
 		ExecTemplate:           request.ExecTemplate,
+		ExecRouterPrefer:       request.ExecRouterPrefer,
 		PolicyRoutedReview:     request.PolicyRoutedReview,
 		DiskGuardRouted:        request.DiskGuardRouted,
 		ReviewChecksRouted:     request.ReviewChecksRouted,

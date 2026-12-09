@@ -101,6 +101,24 @@ backing cloud honours timeout extensions depends on that cloud. Workspaces
 refuse the provider, and `--evidence-manifest` stays E2B-only. `gitmoot
 doctor` preflights a declared section, key file included.
 
+A repository routed to AnySandbox can also name which cloud behind it to try
+first:
+
+```toml
+[repos."owner/repo".review]
+checks_backend = "remote"
+checks_provider = "anysandbox"
+checks_router_prefer = "lizard"  # ordered, comma-separated: "lizard,e2b"
+```
+
+Each of that repository's review sandboxes is then created with the header
+`X-Router-Prefer: lizard`; AnySandbox falls back to its next cloud when the
+preferred one fails. Names are lowercase letters, digits, `-` and `_`; an
+empty value is an error. Any other `checks_provider` refuses the repository's
+reviews rather than dropping or forwarding the setting. Delete the line to
+turn it off: reviews still queued are re-routed without it, and the route
+event (`review_backend_route_selected`) names the preference while it is set.
+
 ## A seat's pull request, from push to merge
 
 1. Write the change on your branch, push it, open the pull request.

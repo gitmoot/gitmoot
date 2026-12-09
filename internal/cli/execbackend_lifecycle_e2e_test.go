@@ -27,6 +27,7 @@ import (
 	"github.com/gitmoot/gitmoot/internal/config"
 	"github.com/gitmoot/gitmoot/internal/db"
 	"github.com/gitmoot/gitmoot/internal/execbackend"
+	"github.com/gitmoot/gitmoot/internal/execbackend/e2b"
 	"github.com/gitmoot/gitmoot/internal/runtime"
 	"github.com/gitmoot/gitmoot/internal/subprocess"
 )
@@ -297,6 +298,8 @@ type remoteLifecycleCreateRequest struct {
 	AutoPause  bool              `json:"autoPause"`
 	Secure     bool              `json:"secure"`
 	Metadata   map[string]string `json:"metadata"`
+	// RouterPrefer is the request's X-Router-Prefer header (#3033).
+	RouterPrefer string `json:"-"`
 }
 
 type remoteLifecycleStartRequest struct {
@@ -378,6 +381,7 @@ func (h *remoteLifecycleHarness) serveControl(w http.ResponseWriter, r *http.Req
 			http.Error(w, "bad create", http.StatusBadRequest)
 			return
 		}
+		request.RouterPrefer = r.Header.Get(e2b.RouterPreferHeader)
 		h.mu.Lock()
 		h.creates = append(h.creates, request)
 		if h.createdAt.IsZero() {

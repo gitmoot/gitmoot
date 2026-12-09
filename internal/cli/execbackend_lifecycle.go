@@ -153,6 +153,7 @@ func (w jobWorker) defaultExecutionBackend(backend execbackend.Backend, cfg conf
 			// resolver exists only so the lifecycle E2E remains offline and spend-free.
 			Envd:           remoteEnvdOptions(cfg, w.RemoteEnvdEndpointResolver),
 			ShouldRenewTTL: w.shouldRenewSandboxTTL,
+			RouterPrefer:   cfg.RouterPrefer,
 		})
 		if err != nil {
 			return nil, err
