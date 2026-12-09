@@ -32,21 +32,85 @@ func Match(pattern, path string) bool {
 	return matchSegments(strings.Split(pattern, "/"), strings.Split(path, "/"))
 }
 
-// Valid reports whether every segment of pattern is a well-formed
-// filepath.Match pattern, so a typo cannot silently match nothing.
+// Valid reports whether pattern is well formed throughout: every segment is
+// non-empty and its whole filepath.Match syntax (escapes and character
+// classes) is valid, wherever it sits. filepath.Match itself reports a
+// syntax error only when matching reaches it, so a malformed tail after a
+// literal prefix would otherwise pass as a glob that silently matches
+// nothing.
 func Valid(pattern string) bool {
 	if strings.TrimSpace(pattern) == "" {
 		return false
 	}
-	for _, segment := range strings.Split(filepath.ToSlash(pattern), "/") {
+	for _, segment := range strings.Split(strings.TrimPrefix(filepath.ToSlash(pattern), "./"), "/") {
 		if segment == "**" {
 			continue
 		}
-		if _, err := filepath.Match(segment, ""); err != nil {
+		if segment == "" || !validSegment(segment) {
 			return false
 		}
 	}
 	return true
+}
+
+// validSegment checks one segment against filepath.Match's grammar on a
+// /-separated system: `\` escapes the next character, and `[` opens a
+// non-empty class of characters or `lo-hi` ranges, optionally negated with
+// `^`, closed by `]`; inside it an unescaped `-` or `]` cannot start a term.
+func validSegment(s string) bool {
+	for i := 0; i < len(s); {
+		switch s[i] {
+		case '\\':
+			if i+1 >= len(s) {
+				return false
+			}
+			i += 2
+		case '[':
+			i++
+			if i < len(s) && s[i] == '^' {
+				i++
+			}
+			for terms := 0; ; terms++ {
+				if i >= len(s) {
+					return false
+				}
+				if s[i] == ']' && terms > 0 {
+					i++
+					break
+				}
+				width, ok := classChar(s, i)
+				if !ok {
+					return false
+				}
+				i += width
+				if i < len(s) && s[i] == '-' {
+					width, ok := classChar(s, i+1)
+					if !ok {
+						return false
+					}
+					i += 1 + width
+				}
+			}
+		default:
+			i++
+		}
+	}
+	return true
+}
+
+// classChar is the width of the class term character at s[i], escape
+// included; a bare `-` or `]`, a dangling escape and the end are invalid.
+func classChar(s string, i int) (int, bool) {
+	if i >= len(s) || s[i] == '-' || s[i] == ']' {
+		return 0, false
+	}
+	if s[i] == '\\' {
+		if i+1 >= len(s) {
+			return 0, false
+		}
+		return 2, true
+	}
+	return 1, true
 }
 
 func matchSegments(pat, name []string) bool {

@@ -28,6 +28,12 @@ func TestBackgroundPathsDecideLevel2WithoutTheClassifier(t *testing.T) {
 			LevelRequired, "path", 0},
 		{"one file does not match", []File{{Path: "docs/a.md", Patch: "@@"}, {Path: "src/app.ts", Patch: "@@"}},
 			LevelNoReview, "jev", 1},
+		{"a rename within background paths", []File{{Path: "docs/new.md", PreviousPath: "docs/old.md", Patch: "@@"}},
+			LevelBackground, SourceBackgroundPaths, 0},
+		{"a rename out of a non-background path", []File{{Path: "docs/app.ts", PreviousPath: "src/app.ts", Patch: "@@"}},
+			LevelNoReview, "jev", 1},
+		{"a rename out of a fixed path", []File{{Path: "docs/ci.yml", PreviousPath: ".github/workflows/ci.yml", Patch: "@@"}},
+			LevelRequired, "path", 0},
 		// JEV is asked; the existing truncation rule then lifts its level 1.
 		{"a file list at GitHub's cap", many, LevelBackground, "truncated", 1},
 	} {

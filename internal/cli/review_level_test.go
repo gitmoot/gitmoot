@@ -31,6 +31,9 @@ type reviewLevelFakeGitHub struct {
 	heads map[int64]string
 	// failPulls lists pull requests whose lookup fails.
 	failPulls map[int64]bool
+	// moveHeadOnFiles, when set, is the pull request's head once its files
+	// were listed: a push landing mid-classification.
+	moveHeadOnFiles string
 }
 
 func (f *reviewLevelFakeGitHub) show(input github.CommitStatusInput) {
@@ -68,7 +71,13 @@ func (f *reviewLevelFakeGitHub) GetPullRequest(_ context.Context, _ github.Repos
 	return github.PullRequest{Title: "Change", State: state, HeadSHA: head}, nil
 }
 
-func (f *reviewLevelFakeGitHub) ListPullRequestFiles(context.Context, github.Repository, int64) ([]github.PullRequestFile, error) {
+func (f *reviewLevelFakeGitHub) ListPullRequestFiles(_ context.Context, _ github.Repository, number int64) ([]github.PullRequestFile, error) {
+	if f.moveHeadOnFiles != "" {
+		if f.heads == nil {
+			f.heads = map[int64]string{}
+		}
+		f.heads[number] = f.moveHeadOnFiles
+	}
 	return f.files, nil
 }
 

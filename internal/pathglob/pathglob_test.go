@@ -1,6 +1,10 @@
 package pathglob
 
-import "testing"
+import (
+	"math/rand"
+	"path/filepath"
+	"testing"
+)
 
 func TestMatch(t *testing.T) {
 	cases := []struct {
@@ -26,9 +30,36 @@ func TestMatch(t *testing.T) {
 }
 
 func TestValid(t *testing.T) {
-	for pattern, want := range map[string]bool{"docs/**": true, "**/*.md": true, "src/[a-": false, "": false} {
+	for pattern, want := range map[string]bool{
+		"docs/**": true, "**/*.md": true, "web/[a-z]?/*.json": true, `a\*b`: true, "[^x]": true, "[a\\]]": true,
+		"src/[a-": false, "": false, "src/file*[": false, "file[": false, "x[]": false, "[-a]": false, "[a-]": false,
+		`a\`: false, "docs/": false, "docs//x": false,
+	} {
 		if got := Valid(pattern); got != want {
 			t.Errorf("Valid(%q) = %v, want %v", pattern, got, want)
+		}
+	}
+}
+
+// Valid never accepts a pattern filepath.Match reports malformed for any
+// name, whatever literal prefix precedes the error (seeded, 500 patterns).
+func TestValidRejectsEveryPatternMatchCanReportMalformed(t *testing.T) {
+	rng := rand.New(rand.NewSource(3090))
+	const alphabet = "ab*?[]^-\\"
+	names := []string{"", "a", "b", "ab", "ba", "aab", "-", "]", "^", "*", "a-b", "[a]"}
+	for range 500 {
+		pattern := make([]byte, 1+rng.Intn(7))
+		for i := range pattern {
+			pattern[i] = alphabet[rng.Intn(len(alphabet))]
+		}
+		malformed := false
+		for _, name := range names {
+			if _, err := filepath.Match(string(pattern), name); err != nil {
+				malformed = true
+			}
+		}
+		if malformed && Valid(string(pattern)) {
+			t.Fatalf("Valid(%q) accepted a pattern filepath.Match reports malformed", pattern)
 		}
 	}
 }

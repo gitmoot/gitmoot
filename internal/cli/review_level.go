@@ -177,9 +177,10 @@ func decideAndPostReviewLevel(ctx context.Context, home string, repo github.Repo
 		return reviewlevel.Decision{}, false, err
 	}
 	input := reviewlevel.Input{Repo: repo.FullName(), PR: pr, Title: pull.Title, HeadSHA: pull.HeadSHA}
-	configured, err := configuredReviewLevel(home, repo.FullName())
-	if err != nil {
-		fmt.Fprintf(warn, "warning: ignoring the configured review level: %v\n", err)
+	// The level and background_paths come from one config snapshot.
+	configured, configuredErr, background, backgroundErr := configuredReviewLevelSettings(home, repo.FullName())
+	if configuredErr != nil {
+		fmt.Fprintf(warn, "warning: ignoring the configured review level: %v\n", configuredErr)
 	}
 	input.ConfiguredLevel = configured
 	var judge reviewlevel.Judge
@@ -189,12 +190,18 @@ func decideAndPostReviewLevel(ctx context.Context, home string, repo github.Repo
 		if err != nil {
 			return reviewlevel.Decision{}, false, err
 		}
-		for _, file := range files {
-			input.Files = append(input.Files, reviewlevel.File{Path: file.Filename, Patch: file.Patch})
-		}
-		background, err := configuredReviewBackgroundPaths(home, repo.FullName())
+		// The file list has no head of its own: re-read the head so the
+		// files judged are the files of the head the status is posted on.
+		after, err := gh.GetPullRequest(ctx, repo, int64(pr))
 		if err != nil {
-			fmt.Fprintf(warn, "warning: ignoring the configured background_paths: %v\n", err)
+			return reviewlevel.Decision{}, false, err
+		}
+		if !strings.EqualFold(strings.TrimSpace(after.HeadSHA), strings.TrimSpace(pull.HeadSHA)) {
+			return reviewlevel.Decision{}, false, fmt.Errorf("head of %s#%d moved from %s to %s during classification; run it again", repo.FullName(), pr, strings.TrimSpace(pull.HeadSHA), strings.TrimSpace(after.HeadSHA))
+		}
+		input.Files = reviewLevelFiles(files)
+		if backgroundErr != nil {
+			fmt.Fprintf(warn, "warning: ignoring the configured background_paths: %v\n", backgroundErr)
 		}
 		input.BackgroundPaths = background
 		judge = newReviewLevelJudge(reviewLevelAPIKey(ctx, home))
@@ -398,25 +405,25 @@ func truncateStatusDescription(text string) string {
 	return text
 }
 
-// configuredReviewLevel is the level set for repo in the Gitmoot config
-// ([repos."owner/repo".review] level), "" when none. On an error it returns ""
-// with the error, and the caller decides by the normal rules.
-func configuredReviewLevel(home, repo string) (string, error) {
+// configuredReviewLevelSettings is repo's configured level and
+// background_paths (#3090), read from one snapshot of home's config. Each
+// error leaves its setting unset, and the caller applies the normal rules.
+func configuredReviewLevelSettings(home, repo string) (level string, levelErr error, background []string, backgroundErr error) {
 	paths, err := pathsFromFlag(home)
 	if err != nil {
-		return "", err
+		return "", err, nil, err
 	}
-	return config.LoadReviewLevel(paths, repo)
+	return config.LoadReviewLevelSettings(paths, repo)
 }
 
-// configuredReviewBackgroundPaths is repo's background_paths (#3090) from the
-// config of home; an error leaves none in effect.
-func configuredReviewBackgroundPaths(home, repo string) ([]string, error) {
-	paths, err := pathsFromFlag(home)
-	if err != nil {
-		return nil, err
+// reviewLevelFiles is GitHub's changed files as the level decision reads
+// them, a renamed file's old path included.
+func reviewLevelFiles(files []github.PullRequestFile) []reviewlevel.File {
+	out := make([]reviewlevel.File, 0, len(files))
+	for _, file := range files {
+		out = append(out, reviewlevel.File{Path: file.Filename, PreviousPath: file.PreviousFilename, Patch: file.Patch})
 	}
-	return config.LoadReviewBackgroundPaths(paths, repo)
+	return out
 }
 
 // reviewLevelLogName is the file, in the Gitmoot home, that keeps every level

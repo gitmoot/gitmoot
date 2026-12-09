@@ -82,10 +82,20 @@ func IsFixedPath(path string) bool {
 }
 
 // File is one changed file. Patch is empty when GitHub omitted it (binary or
-// too large), which makes the diff incomplete.
+// too large), which makes the diff incomplete. PreviousPath is a renamed
+// file's old path, empty otherwise.
 type File struct {
-	Path  string
-	Patch string
+	Path         string
+	PreviousPath string
+	Patch        string
+}
+
+// paths are the file's names: its path, and its old path when renamed.
+func (f File) paths() []string {
+	if f.PreviousPath == "" || f.PreviousPath == f.Path {
+		return []string{f.Path}
+	}
+	return []string{f.PreviousPath, f.Path}
 }
 
 // Input is one pull request head.
@@ -318,8 +328,12 @@ func Decide(ctx context.Context, judge Judge, model string, in Input) Decision {
 	}
 	var fixed []string
 	for _, file := range in.Files {
-		if IsFixedPath(file.Path) {
-			fixed = append(fixed, file.Path)
+		// A rename changes both names: moving a fixed path out is as
+		// consequential as moving one in.
+		for _, path := range file.paths() {
+			if IsFixedPath(path) {
+				fixed = append(fixed, path)
+			}
 		}
 	}
 	if len(fixed) > 0 {
@@ -384,14 +398,17 @@ func configuredDecision(in Input, configured string) Decision {
 }
 
 // backgroundPathsCover reports whether every changed file of in matches one of
-// its background_paths. An empty or possibly truncated file list never does.
+// its background_paths, under both names when renamed. An empty or possibly
+// truncated file list never does.
 func backgroundPathsCover(in Input) bool {
 	if len(in.BackgroundPaths) == 0 || len(in.Files) == 0 || len(in.Files) >= pullRequestFilesLimit {
 		return false
 	}
 	for _, file := range in.Files {
-		if _, ok := pathglob.MatchAny(file.Path, in.BackgroundPaths); !ok {
-			return false
+		for _, path := range file.paths() {
+			if _, ok := pathglob.MatchAny(path, in.BackgroundPaths); !ok {
+				return false
+			}
 		}
 	}
 	return true

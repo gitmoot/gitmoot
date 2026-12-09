@@ -95,7 +95,8 @@ func lowRiskReviewLevel(home string, gh lowRiskReviewLevelGitHub, judge func() r
 			publishLowRiskReviewLevel(ctx, gh, home, repo, pr, decision)
 			return decision
 		}
-		configured, err := configuredReviewLevel(home, repo.FullName())
+		// The level and background_paths come from one config snapshot.
+		configured, err, background, backgroundErr := configuredReviewLevelSettings(home, repo.FullName())
 		if err != nil {
 			log.Printf("low-risk merge gate: ignoring the configured review level for %s#%d: %v", repo.FullName(), pr, err)
 		}
@@ -111,13 +112,18 @@ func lowRiskReviewLevel(home string, gh lowRiskReviewLevelGitHub, judge func() r
 			return reviewLevelHistoryUnreadable(reviewlevel.Decision{HeadSHA: headSHA}, err), nil
 		}
 		// A configured level recorded earlier is not reused once the setting
-		// is gone: the head is judged by the normal rules.
-		if entry, found := latestJudgedEntryAtHead(history, headSHA); found &&
+		// is gone: the head is judged by the normal rules. Nor is a
+		// background_paths level: it stands only while the current globs
+		// still cover the head, so it is decided again (no JEV call while
+		// they do), and the earlier record still holds the ratchet.
+		entry, found := latestJudgedEntryAtHead(history, headSHA)
+		if found && entry.Source != reviewlevel.SourceBackgroundPaths &&
 			!(failedClosed(entry.Source) && reviewLevelEntryAge(entry, now()) >= lowRiskClassifierRetryAfter) {
 			// A level recorded before the ratchet existed, or before a higher
 			// one was recorded, is raised and recorded once.
 			return settle(entry.Decision, true), nil
 		}
+		redecided := found && entry.Source == reviewlevel.SourceBackgroundPaths
 		pull, err := gh.GetPullRequest(ctx, repo, int64(pr))
 		if err != nil {
 			return reviewlevel.Decision{}, err
@@ -138,16 +144,15 @@ func lowRiskReviewLevel(home string, gh lowRiskReviewLevelGitHub, judge func() r
 		if !strings.EqualFold(strings.TrimSpace(after.HeadSHA), headSHA) {
 			return reviewlevel.Decision{}, fmt.Errorf("head moved to %s during classification", strings.TrimSpace(after.HeadSHA))
 		}
-		input := reviewlevel.Input{Repo: repo.FullName(), PR: pr, Title: pull.Title, HeadSHA: headSHA}
-		for _, file := range files {
-			input.Files = append(input.Files, reviewlevel.File{Path: file.Filename, Patch: file.Patch})
-		}
-		background, err := configuredReviewBackgroundPaths(home, repo.FullName())
-		if err != nil {
-			log.Printf("low-risk merge gate: ignoring the configured background_paths for %s#%d: %v", repo.FullName(), pr, err)
-		}
+		input := reviewlevel.Input{Repo: repo.FullName(), PR: pr, Title: pull.Title, HeadSHA: headSHA, Files: reviewLevelFiles(files)}
 		input.BackgroundPaths = background
-		return settle(reviewlevel.Decide(ctx, judge(), jev.DefaultModel, input), false), nil
+		if backgroundErr != nil {
+			log.Printf("low-risk merge gate: ignoring the configured background_paths for %s#%d: %v", repo.FullName(), pr, backgroundErr)
+		}
+		decision := reviewlevel.Decide(ctx, judge(), jev.DefaultModel, input)
+		// A background_paths level is decided again on every poll; it is
+		// recorded again only when it changes.
+		return settle(decision, redecided && decision.Source == reviewlevel.SourceBackgroundPaths && decision.Level == entry.Level), nil
 	}
 }
 

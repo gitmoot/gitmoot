@@ -201,15 +201,21 @@ It is refused for `gitmoot/gitmoot`, which always needs review; an invalid
 value prints a warning and the normal rules apply.
 
 A repository can also list paths that need no review before merge:
-`background_paths = ["docs/**", "**/*.md"]` under
+`background_paths = ["docs/**", "**/*.md"]` directly under
 `[repos."owner/repo".review]` (`**` matches any number of directories, `*`
-one name). When every changed file matches, the level is 2 without asking JEV
-and `reason:` says `background_paths:`. The fixed paths above and
-`gitmoot/gitmoot` still need review first, one file outside the list goes to
-JEV as usual, and so does a pull request of 3000 or more files (GitHub may have
-cut the list short). Like a JEV level it is held up by an earlier, higher level.
-An invalid list, or one in the global `[review]` section, prints a warning and
-is ignored.
+one name; the array may span lines). When every changed file matches, a
+renamed file under both its old and new name, the level is 2 without asking
+JEV and `reason:` says `background_paths:`. The fixed paths above (a file
+renamed into or out of one included) and `gitmoot/gitmoot` still need review
+first, one file outside the list goes to JEV as usual, and so does a pull
+request of 3000 or more files (GitHub may have cut the list short). The
+daemon checks a head's level 2 against the current list on every poll, so
+narrowing or removing it takes effect on heads already judged; like a JEV
+level it is held up by an earlier, higher level. An unreadable list (an
+invalid or empty glob, a value that is not a list of strings, a second
+declaration, a config that is not valid TOML) or one anywhere else, such as
+the global `[review]` section, prints a warning, is ignored, and also turns
+off `carry_approval_across_base_merge`.
 
 A pull request's level never drops: if an earlier head of it, or an earlier
 run on the same head, was judged higher, that level holds. `reason:` then says
