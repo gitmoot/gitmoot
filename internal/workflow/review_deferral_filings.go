@@ -2,6 +2,7 @@ package workflow
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -55,30 +56,43 @@ func reviewDeferralRetryDelay(attempts int) time.Duration {
 	return delay
 }
 
+// fileFollowUpIssue files request through hook. Every filing path, the
+// round's own and the receipt retry, treats an empty URL as a failure.
+func fileFollowUpIssue(ctx context.Context, hook func(context.Context, FollowUpIssue) (string, error), request FollowUpIssue) (string, error) {
+	url, err := hook(ctx, request)
+	if err == nil && strings.TrimSpace(url) == "" {
+		err = errFollowUpIssueNoURL
+	}
+	return url, err
+}
+
 // deferWithReceipt records request, whose filing failed with cause, as a
 // pending filing and returns the receipt to stamp in place of the issue URL.
-// ok is false when the receipt could not be stored; the finding then keeps
+// The error is why no receipt could be stored; the finding then keeps
 // blocking.
-func (m Mailbox) deferWithReceipt(ctx context.Context, job db.Job, pullRequest int, request FollowUpIssue, cause error) (string, bool) {
+func (m Mailbox) deferWithReceipt(ctx context.Context, job db.Job, pullRequest int, request FollowUpIssue, cause error) (string, error) {
 	uid := strings.TrimSpace(request.UID)
 	record := m.recordDeferralReceipt
 	if record == nil && m.store != nil {
 		record = m.store.RecordReviewDeferralFiling
 	}
-	if record == nil || uid == "" {
-		return "", false
+	if record == nil {
+		return "", errors.New("no receipt store")
+	}
+	if uid == "" {
+		return "", errors.New("the deferral has no uid to key a receipt")
 	}
 	now := time.Now().UTC()
 	if err := record(ctx, db.ReviewDeferralFiling{
 		UID: uid, Repo: request.Repo, JobID: job.ID, PullRequest: pullRequest,
 		Title: request.Title, Body: request.Body, Labels: request.Labels, RequireLabels: request.RequireLabels,
 	}, cause.Error(), now, now.Add(reviewDeferralRetryDelay(1))); err != nil {
-		return "", false
+		return "", err
 	}
 	receipt := ReviewDeferralReceiptPrefix + uid
 	_ = m.addEvent(ctx, job.ID, ReviewRoundCapDeferredLocallyEventKind, fmt.Sprintf(
 		"follow-up issue could not be filed yet (%v): deferred against local receipt %s; the daemon retries the filing", cause, receipt))
-	return receipt, true
+	return receipt, nil
 }
 
 // deferralReceiptNote is appended to a deferral's event and note when any of
@@ -100,21 +114,27 @@ type ReviewDeferralRetryResult struct {
 }
 
 // RetryReviewDeferralFilings attempts up to limit due receipts through the
-// follow-up issue hook. Only a store failure is returned.
-func (e Engine) RetryReviewDeferralFilings(ctx context.Context, limit int) (ReviewDeferralRetryResult, error) {
+// follow-up issue hook; a non-empty repo limits it to that repository. Only a
+// store failure is returned. A sweep whose context ends stops before the next
+// receipt, and a receipt whose attempt failed only because of that is left
+// due as it was, so a timed-out sweep never backs off what it did not try.
+func (e Engine) RetryReviewDeferralFilings(ctx context.Context, repo string, limit int) (ReviewDeferralRetryResult, error) {
 	var result ReviewDeferralRetryResult
 	if e.Store == nil || e.PostMergeFollowUpIssue == nil {
 		return result, nil
 	}
-	due, err := e.Store.DueReviewDeferralFilings(ctx, e.now(), limit)
+	due, err := e.Store.DueReviewDeferralFilings(ctx, repo, e.now(), limit)
 	if err != nil {
 		return result, err
 	}
 	for _, filing := range due {
-		url, err := e.PostMergeFollowUpIssue(ctx, FollowUpIssue{Repo: filing.Repo, UID: filing.UID, Title: filing.Title,
+		if ctx.Err() != nil {
+			break
+		}
+		url, err := fileFollowUpIssue(ctx, e.PostMergeFollowUpIssue, FollowUpIssue{Repo: filing.Repo, UID: filing.UID, Title: filing.Title,
 			Body: filing.Body, Labels: filing.Labels, RequireLabels: filing.RequireLabels})
-		if err == nil && strings.TrimSpace(url) == "" {
-			err = errFollowUpIssueNoURL
+		if err != nil && ctx.Err() != nil {
+			break
 		}
 		now := e.now()
 		receipt := ReviewDeferralReceiptPrefix + filing.UID

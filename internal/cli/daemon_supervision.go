@@ -153,7 +153,7 @@ func runRegisteredRepoSupervisor(ctx context.Context, home string, live *daemonR
 				if err := runDesignNotesSweepOnce(ctx, store, time.Now().UTC(), designNotes, stdout); err != nil {
 					writeLine(stdout, "design notes sweep error: %s", err)
 				}
-				if err := runReviewDeferralFilingsOnce(ctx, store, time.Now().UTC(), &reviewDeferralsRun, stdout); err != nil {
+				if err := runReviewDeferralFilingsOnce(ctx, store, "", time.Now().UTC(), &reviewDeferralsRun, stdout); err != nil {
 					writeLine(stdout, "review deferral sweep error: %s", err)
 				}
 			}
@@ -315,7 +315,7 @@ func runSingleRepoSupervisor(ctx context.Context, home string, d daemon.Daemon, 
 		if err := runDesignNotesSweepOnce(ctx, store, time.Now().UTC(), designNotes, stdout); err != nil {
 			writeLine(stdout, "design notes sweep error: %s", err)
 		}
-		if err := runReviewDeferralFilingsOnce(ctx, store, time.Now().UTC(), &reviewDeferralsRun, stdout); err != nil {
+		if err := runReviewDeferralFilingsOnce(ctx, store, d.Repo.FullName(), time.Now().UTC(), &reviewDeferralsRun, stdout); err != nil {
 			writeLine(stdout, "review deferral sweep error: %s", err)
 		}
 		// Read the warm-reloadable poll interval each cycle (#577) so a SIGHUP

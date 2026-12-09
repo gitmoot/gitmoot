@@ -68,13 +68,16 @@ ON CONFLICT(uid) DO NOTHING`,
 }
 
 // DueReviewDeferralFilings returns up to limit pending filings whose next
-// attempt is due at now, oldest due first.
-func (s *Store) DueReviewDeferralFilings(ctx context.Context, now time.Time, limit int) ([]ReviewDeferralFiling, error) {
+// attempt is due at now, oldest due first. A non-empty repo limits them to
+// that repository (case-insensitively), before the limit applies, so a
+// single-repository daemon never files another repository's issues.
+func (s *Store) DueReviewDeferralFilings(ctx context.Context, repo string, now time.Time, limit int) ([]ReviewDeferralFiling, error) {
+	repo = strings.TrimSpace(repo)
 	rows, err := s.db.QueryContext(ctx, `SELECT `+reviewDeferralColumns+`
 FROM review_deferral_filings
-WHERE state = ? AND next_attempt_at <= ?
+WHERE state = ? AND next_attempt_at <= ? AND (? = '' OR lower(repo) = lower(?))
 ORDER BY next_attempt_at, uid
-LIMIT ?`, ReviewDeferralPending, now.UTC().Format(reviewDeferralLayout), limit)
+LIMIT ?`, ReviewDeferralPending, now.UTC().Format(reviewDeferralLayout), repo, repo, limit)
 	if err != nil {
 		return nil, err
 	}

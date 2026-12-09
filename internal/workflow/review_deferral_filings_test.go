@@ -85,12 +85,12 @@ func TestRetryReviewDeferralFilings(t *testing.T) {
 		return "", fmt.Errorf("github 502")
 	}}
 
-	if result, err := engine.RetryReviewDeferralFilings(ctx, 20); err != nil || len(calls) != 0 || result.Retrying != 0 {
+	if result, err := engine.RetryReviewDeferralFilings(ctx, "", 20); err != nil || len(calls) != 0 || result.Retrying != 0 {
 		t.Fatalf("before due: result %+v err %v calls %d, want nothing attempted", result, err, len(calls))
 	}
 
 	now = base.Add(11 * time.Minute)
-	result, err := engine.RetryReviewDeferralFilings(ctx, 20)
+	result, err := engine.RetryReviewDeferralFilings(ctx, "", 20)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -115,11 +115,11 @@ func TestRetryReviewDeferralFilings(t *testing.T) {
 	// Settled rows are never retried; the flaky one waits out its doubled delay.
 	calls = nil
 	now = base.Add(11*time.Minute + reviewDeferralRetryDelay(2) - time.Minute)
-	if _, err := engine.RetryReviewDeferralFilings(ctx, 20); err != nil || len(calls) != 0 {
+	if _, err := engine.RetryReviewDeferralFilings(ctx, "", 20); err != nil || len(calls) != 0 {
 		t.Fatalf("inside backoff: err %v calls %+v, want none", err, calls)
 	}
 	now = base.Add(11*time.Minute + reviewDeferralRetryDelay(2))
-	if _, err := engine.RetryReviewDeferralFilings(ctx, 20); err != nil || len(calls) != 1 || calls[0].UID != "flaky" {
+	if _, err := engine.RetryReviewDeferralFilings(ctx, "", 20); err != nil || len(calls) != 1 || calls[0].UID != "flaky" {
 		t.Fatalf("after backoff: err %v calls %+v, want only flaky", err, calls)
 	}
 }
@@ -128,6 +128,75 @@ func TestReviewDeferralRetryDelayDoublesToSixHours(t *testing.T) {
 	for attempts, want := range map[int]time.Duration{1: 10 * time.Minute, 2: 20 * time.Minute, 3: 40 * time.Minute, 6: 320 * time.Minute, 7: 6 * time.Hour, 50: 6 * time.Hour} {
 		if got := reviewDeferralRetryDelay(attempts); got != want {
 			t.Fatalf("delay(%d) = %v, want %v", attempts, got, want)
+		}
+	}
+}
+
+// recordDueReceipts records one pending receipt per uid, uid i of repos[i],
+// due in order: the first is the oldest.
+func recordDueReceipts(t *testing.T, store *db.Store, base time.Time, uids, repos []string) {
+	t.Helper()
+	for i, uid := range uids {
+		at := base.Add(time.Duration(i) * time.Second)
+		if err := store.RecordReviewDeferralFiling(context.Background(), db.ReviewDeferralFiling{UID: uid, Repo: repos[i], JobID: "job-" + uid,
+			PullRequest: 7, Title: "t " + uid, Body: "b"}, "github 502", at, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// #3096 r1: a single-repository daemon sweeps only its repository's receipts,
+// and the scope applies before the limit, so an older receipt of another
+// repository neither gets filed nor crowds this one out.
+func TestRetryReviewDeferralFilingsKeepsToItsRepository(t *testing.T) {
+	ctx := context.Background()
+	store := openTestStore(t)
+	base := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	recordDueReceipts(t, store, base, []string{"other", "mine"}, []string{"owner/other", "Owner/Repo"})
+	var filed []string
+	engine := Engine{Store: store, Now: func() time.Time { return base.Add(time.Hour) }, PostMergeFollowUpIssue: func(_ context.Context, issue FollowUpIssue) (string, error) {
+		filed = append(filed, issue.Repo)
+		return "https://github.com/" + issue.Repo + "/issues/1", nil
+	}}
+	if _, err := engine.RetryReviewDeferralFilings(ctx, "owner/repo", 1); err != nil {
+		t.Fatal(err)
+	}
+	if len(filed) != 1 || filed[0] != "Owner/Repo" {
+		t.Fatalf("filed in %v, want only Owner/Repo", filed)
+	}
+	other, _, err := store.ReviewDeferralFilingByUID(ctx, "other")
+	if err != nil || other.State != db.ReviewDeferralPending || other.Attempts != 1 {
+		t.Fatalf("other repository's receipt = %+v err %v, want it untouched", other, err)
+	}
+}
+
+// #3096 r1: a sweep whose context ends mid-way attempts nothing more, and the
+// receipt whose call failed only because of the cancellation, like every
+// receipt it never reached, stays due with its attempts and schedule as they
+// were; a run of timed-out sweeps cannot back them off.
+func TestRetryReviewDeferralFilingsCancelledSweepLeavesReceiptsDue(t *testing.T) {
+	store := openTestStore(t)
+	base := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	recordDueReceipts(t, store, base, []string{"a", "b"}, []string{"o/r", "o/r"})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var calls int
+	engine := Engine{Store: store, Now: func() time.Time { return base.Add(time.Hour) }, PostMergeFollowUpIssue: func(callCtx context.Context, _ FollowUpIssue) (string, error) {
+		calls++
+		cancel()
+		return "", callCtx.Err()
+	}}
+	result, err := engine.RetryReviewDeferralFilings(ctx, "", 20)
+	if err != nil || calls != 1 || result.Retrying != 0 {
+		t.Fatalf("result %+v err %v calls %d, want one attempt and nothing counted", result, err, calls)
+	}
+	for i, uid := range []string{"a", "b"} {
+		filing, _, err := store.ReviewDeferralFilingByUID(context.Background(), uid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if filing.State != db.ReviewDeferralPending || filing.Attempts != 1 || !filing.NextAttemptAt.Equal(base.Add(time.Duration(i)*time.Second)) {
+			t.Fatalf("receipt %s = %+v, want still due as recorded", uid, filing)
 		}
 	}
 }

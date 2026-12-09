@@ -32,7 +32,7 @@ func TestRecordReviewDeferralFilingKeepsTheFirstReceipt(t *testing.T) {
 	if got.Title != "first" || got.JobID != "job-1" || got.Attempts != 2 || !got.NextAttemptAt.Equal(base.Add(30*time.Minute)) {
 		t.Fatalf("receipt = %+v, want the first request with its retry state", got)
 	}
-	due, err := store.DueReviewDeferralFilings(ctx, base.Add(2*time.Hour), 10)
+	due, err := store.DueReviewDeferralFilings(ctx, "", base.Add(2*time.Hour), 10)
 	if err != nil || len(due) != 1 {
 		t.Fatalf("due = %+v err %v, want one row", due, err)
 	}

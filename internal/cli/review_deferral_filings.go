@@ -27,9 +27,10 @@ var newReviewDeferralGitHubClient = func() github.Client {
 }
 
 // runReviewDeferralFilingsOnce retries the follow-up issues of review-round
-// deferrals held by local receipts (#3085). The cadence advances on every
-// attempt, so a failing GitHub is not retried every tick.
-func runReviewDeferralFilingsOnce(ctx context.Context, store *db.Store, now time.Time, lastRun *time.Time, stdout io.Writer) error {
+// deferrals held by local receipts (#3085), of repo only when it is set (a
+// single-repository daemon). The cadence advances on every attempt, so a
+// failing GitHub is not retried every tick.
+func runReviewDeferralFilingsOnce(ctx context.Context, store *db.Store, repo string, now time.Time, lastRun *time.Time, stdout io.Writer) error {
 	if store == nil || lastRun == nil {
 		return fmt.Errorf("review deferral sweep requires a store and state")
 	}
@@ -41,7 +42,7 @@ func runReviewDeferralFilingsOnce(ctx context.Context, store *db.Store, now time
 	defer cancel()
 	engine := workflow.Engine{Store: store, Now: time.Now}
 	wireReviewPostMergeIssues(&engine, newReviewDeferralGitHubClient())
-	result, err := engine.RetryReviewDeferralFilings(sweepCtx, reviewDeferralSweepLimit)
+	result, err := engine.RetryReviewDeferralFilings(sweepCtx, repo, reviewDeferralSweepLimit)
 	for _, url := range result.Filed {
 		writeLine(stdout, "review deferral: filed %s", url)
 	}
