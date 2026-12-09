@@ -2258,11 +2258,13 @@ func (s *Store) rerouteQueuedJob(ctx context.Context, id string, payload string,
 
 }
 
-// UpdateQueuedJobPayloadOnWorktree writes payload only while the job is
-// queued at atGeneration and its stored payload still names worktreePath, in
-// one conditional write, so a claim or reassignment between a caller's read
-// and this write makes it change nothing (#3048).
-func (s *Store) UpdateQueuedJobPayloadOnWorktree(ctx context.Context, id string, payload string, atGeneration int64, worktreePath string) (bool, error) {
+// UpdateQueuedJobPayloadIfUnchanged writes payload only while the job is
+// queued at atGeneration and its stored payload is still exactly expected,
+// in one conditional write. Any other write since the caller's read (a claim,
+// a hold, a reroute) makes it change nothing, so the caller re-reads and
+// re-applies its change instead of overwriting another writer's fields
+// (#3048).
+func (s *Store) UpdateQueuedJobPayloadIfUnchanged(ctx context.Context, id string, expected string, payload string, atGeneration int64) (bool, error) {
 	ctx, releaseLifecycle, fenceErr := s.AcquireJobLifecycle(ctx)
 	if fenceErr != nil {
 		return false, fenceErr
@@ -2274,9 +2276,9 @@ func (s *Store) UpdateQueuedJobPayloadOnWorktree(ctx context.Context, id string,
 	}
 	defer tx.Rollback()
 	projection := jobProjectionFromPayload(payload)
-	result, err := tx.ExecContext(ctx, `UPDATE jobs SET payload = ?, payload_rev = payload_rev + 1, result_hash = ?, repo = ?, root_id = ?, pull_request = ?, blocker_retry_at = ?, blocker_suggested_action = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND workflow_id = ? AND lifecycle_generation = ? AND state = 'queued' AND json_extract(payload, '$.worktree_path') = ?`,
+	result, err := tx.ExecContext(ctx, `UPDATE jobs SET payload = ?, payload_rev = payload_rev + 1, result_hash = ?, repo = ?, root_id = ?, pull_request = ?, blocker_retry_at = ?, blocker_suggested_action = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND workflow_id = ? AND lifecycle_generation = ? AND state = 'queued' AND payload = ?`,
 		payload, jobResultHashFromPayload(payload), projection.Repo, jobRootID(id, projection), projection.PullRequest, projection.BlockerRetryAt,
-		projection.BlockerSuggestedAction, id, projection.WorkflowID, atGeneration, worktreePath)
+		projection.BlockerSuggestedAction, id, projection.WorkflowID, atGeneration, expected)
 	if err != nil {
 		return false, err
 	}

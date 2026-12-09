@@ -387,51 +387,59 @@ func excludeLaneReselectHeld(pending []db.Job, held map[string]time.Time, now ti
 // restoreQueuedPoolIsolation undoes what allocatePoolIsolationWorktree wrote
 // into a job that went back to the queue unclaimed: the worktree path, the
 // read-only seat and the checkout note, and nothing else, so a route the
-// worker refreshed meanwhile is kept. The write is one conditional update:
-// queued, at the generation read, still naming worktreePath.
+// worker refreshed or a hold another writer set meanwhile is kept. Each write
+// is a compare-and-swap on the exact payload read (queued, same generation);
+// a lost swap re-reads and re-applies, so no other writer's fields are lost.
 //
 // removable reports whether no row references the worktree any longer: the
 // restore succeeded, or the row had already moved off it. A row that still
 // references it in any other state (claimed by run start, or a newer
-// generation) keeps it.
+// generation), or one that kept changing, keeps it.
 func restoreQueuedPoolIsolation(ctx context.Context, store *db.Store, jobID, worktreePath, repoCheckout, payloadBeforeIsolation string) (removable bool, err error) {
-	job, err := store.GetJob(ctx, jobID)
-	if err != nil {
-		return false, err
-	}
-	current, err := daemonJobPayload(job)
-	if err != nil {
-		return false, err
-	}
-	if strings.TrimSpace(current.WorktreePath) != strings.TrimSpace(worktreePath) {
-		return true, nil
-	}
-	if job.State != string(workflow.JobQueued) {
-		return false, nil
-	}
 	var before workflow.JobPayload
 	if err := json.Unmarshal([]byte(payloadBeforeIsolation), &before); err != nil {
 		return false, err
 	}
-	current.WorktreePath = before.WorktreePath
-	current.ReadOnlySeat = before.ReadOnlySeat
-	// Allocation appended the note last; a route note may follow it. Undo
-	// that append, the last copy, whatever the original prompt contained.
-	if note := workflow.ReadOnlyWorktreeContextNote(repoCheckout); note != "" {
-		if at := strings.LastIndex(current.Instructions, note); at >= 0 {
-			current.Instructions = current.Instructions[:at] + current.Instructions[at+len(note):]
+	note := workflow.ReadOnlyWorktreeContextNote(repoCheckout)
+	for attempt := 0; attempt < poolIsolationRestoreAttempts; attempt++ {
+		job, err := store.GetJob(ctx, jobID)
+		if err != nil {
+			return false, err
+		}
+		current, err := daemonJobPayload(job)
+		if err != nil {
+			return false, err
+		}
+		if strings.TrimSpace(current.WorktreePath) != strings.TrimSpace(worktreePath) {
+			return true, nil
+		}
+		if job.State != string(workflow.JobQueued) {
+			return false, nil
+		}
+		current.WorktreePath = before.WorktreePath
+		current.ReadOnlySeat = before.ReadOnlySeat
+		// Allocation appended the note last; a route note may follow it. Undo
+		// that append, the last copy, whatever the original prompt contained.
+		if note != "" {
+			if at := strings.LastIndex(current.Instructions, note); at >= 0 {
+				current.Instructions = current.Instructions[:at] + current.Instructions[at+len(note):]
+			}
+		}
+		encoded, err := json.Marshal(current)
+		if err != nil {
+			return false, err
+		}
+		changed, err := store.UpdateQueuedJobPayloadIfUnchanged(ctx, jobID, job.Payload, string(encoded), job.LifecycleGeneration)
+		if err != nil || changed {
+			return changed, err
 		}
 	}
-	encoded, err := json.Marshal(current)
-	if err != nil {
-		return false, err
-	}
-	changed, err := store.UpdateQueuedJobPayloadOnWorktree(ctx, jobID, string(encoded), job.LifecycleGeneration, worktreePath)
-	if err != nil {
-		return false, err
-	}
-	return changed, nil
+	return false, nil
 }
+
+// poolIsolationRestoreAttempts bounds the re-reads of a restore that keeps
+// losing its swap to other writers; it then keeps the worktree.
+const poolIsolationRestoreAttempts = 5
 
 type schedulerLaneAdmissionKey struct{}
 

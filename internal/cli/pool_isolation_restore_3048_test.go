@@ -110,8 +110,43 @@ func TestRestoreQueuedPoolIsolationLosesToAClaimAndUndoesOnlyTheAppendedNote(t *
 	if changed, err := store.TransitionJobState(ctx, jobID, string(workflow.JobQueued), string(workflow.JobRunning)); err != nil || !changed {
 		t.Fatalf("claim: changed=%v err=%v", changed, err)
 	}
-	if changed, err := store.UpdateQueuedJobPayloadOnWorktree(ctx, jobID, `{"repo":"owner/repo"}`, read.LifecycleGeneration, worktree); err != nil || changed {
+	if changed, err := store.UpdateQueuedJobPayloadIfUnchanged(ctx, jobID, read.Payload, `{"repo":"owner/repo"}`, read.LifecycleGeneration); err != nil || changed {
 		t.Fatalf("write after a claim: changed=%v err=%v; want nothing changed", changed, err)
+	}
+
+	// #3048 review round 9: another writer's hold committed between the
+	// read and the swap is not erased by it.
+	held := openExecBackendLedgerTestStore(t)
+	if err := held.CreateJob(ctx, db.Job{ID: jobID, Agent: "reviewer", Type: "review", State: string(workflow.JobQueued), Payload: string(encoded)}); err != nil {
+		t.Fatal(err)
+	}
+	stale, err := held.GetJob(ctx, jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	withHold := payload
+	withHold.BlockerRetryAt = "2026-12-09T13:00:00Z"
+	holdJSON, err := json.Marshal(withHold)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := held.UpdateJobPayload(ctx, jobID, string(holdJSON)); err != nil {
+		t.Fatal(err)
+	}
+	if changed, err := held.UpdateQueuedJobPayloadIfUnchanged(ctx, jobID, stale.Payload, `{"repo":"owner/repo"}`, stale.LifecycleGeneration); err != nil || changed {
+		t.Fatalf("swap over a newer hold: changed=%v err=%v; want nothing changed", changed, err)
+	}
+	beforeHold, err := json.Marshal(workflow.JobPayload{Repo: "owner/repo", Instructions: "review it" + note})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if removable, err := restoreQueuedPoolIsolation(ctx, held, jobID, worktree, checkout, string(beforeHold)); err != nil || !removable {
+		t.Fatalf("restore after the hold: removable=%v err=%v", removable, err)
+	}
+	if restored, err := held.GetJob(ctx, jobID); err != nil {
+		t.Fatal(err)
+	} else if got, err := daemonJobPayload(restored); err != nil || got.BlockerRetryAt != withHold.BlockerRetryAt || got.WorktreePath != "" {
+		t.Fatalf("restored payload = %+v, %v; want the hold kept and the worktree cleared", got, err)
 	}
 
 	queued := openExecBackendLedgerTestStore(t)
