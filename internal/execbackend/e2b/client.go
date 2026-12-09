@@ -386,7 +386,7 @@ func (c *Client) Create(ctx context.Context, templateID string, ttl time.Duratio
 		header = http.Header{RouterPreferHeader: []string{options.RouterPrefer}}
 	}
 	var response createResponse
-	state, _, err := c.doJSONStateWith(ctx, header, http.MethodPost, "/sandboxes", createPayload{
+	_, err = c.doJSON(ctx, header, http.MethodPost, "/sandboxes", createPayload{
 		TemplateID: templateID,
 		Timeout:    ttlSeconds,
 		AutoPause:  false,
@@ -396,9 +396,6 @@ func (c *Client) Create(ctx context.Context, templateID string, ttl time.Duratio
 	}, http.StatusCreated, &response)
 	if err != nil {
 		return Sandbox{}, EnvdCredential{}, err
-	}
-	if state != Present {
-		return Sandbox{}, EnvdCredential{}, c.errorf(nil, "%s %s: E2B endpoint was not found", http.MethodPost, "/sandboxes")
 	}
 	if strings.TrimSpace(response.ID) == "" {
 		return Sandbox{}, EnvdCredential{}, c.errorf(nil, "create sandbox: malformed response: missing sandboxID")
@@ -421,7 +418,7 @@ func (c *Client) List(ctx context.Context) ([]Sandbox, error) {
 			query.Set("nextToken", nextToken)
 		}
 		var page sandboxPage
-		headers, err := c.doJSON(ctx, http.MethodGet, "/v2/sandboxes?"+query.Encode(), nil, http.StatusOK, &page)
+		headers, err := c.doJSON(ctx, nil, http.MethodGet, "/v2/sandboxes?"+query.Encode(), nil, http.StatusOK, &page)
 		if err != nil {
 			return nil, err
 		}
@@ -536,8 +533,10 @@ func (c *Client) Metrics(ctx context.Context, sandboxID string) (MetricsObservat
 	return MetricsObservation{State: Present, Metrics: metrics}, nil
 }
 
-func (c *Client) doJSON(ctx context.Context, method, path string, input any, expectedStatus int, output any) (http.Header, error) {
-	state, headers, err := c.doJSONState(ctx, method, path, input, expectedStatus, output)
+// doJSON is doJSONStateWith for a call whose endpoint must exist. header holds
+// request-local extras (nil for none).
+func (c *Client) doJSON(ctx context.Context, header http.Header, method, path string, input any, expectedStatus int, output any) (http.Header, error) {
+	state, headers, err := c.doJSONStateWith(ctx, header, method, path, input, expectedStatus, output)
 	if err != nil {
 		return nil, err
 	}

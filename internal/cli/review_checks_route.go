@@ -183,8 +183,18 @@ func (w jobWorker) routeReviewChecks(ctx context.Context, job db.Job, payload wo
 		return job, payload, true, err
 	}
 	route, enabled, err := loadReviewChecksRoute(paths, strings.TrimSpace(payload.Repo))
-	if err != nil || !enabled {
+	if err != nil {
 		return job, payload, true, err
+	}
+	if !enabled {
+		// A router preference exists only while its repository opts in
+		// (#3033): a queued review routed under a since-removed route loses it
+		// and keeps every other selector it was given.
+		if payload.ExecRouterPrefer == "" {
+			return job, payload, true, nil
+		}
+		payload.ExecRouterPrefer = ""
+		return w.persistReviewRoute(ctx, job, payload, fmt.Sprintf("router_prefer cleared: [repos.%q.review] no longer routes reviews remotely", strings.TrimSpace(payload.Repo)))
 	}
 	backend, backendSet := payload.ExecBackendOverride()
 	if err := route.selectionError(backend, backendSet, payload.ExecProvider, false); err != nil {
@@ -221,12 +231,19 @@ func (w jobWorker) routeReviewChecks(ctx context.Context, job db.Job, payload wo
 	if route.Upload == config.ReviewChecksUploadMergedTree && !strings.Contains(payload.Instructions, mergedTreeReviewNotice) {
 		payload.Instructions = strings.TrimSpace(payload.Instructions + "\n\n" + mergedTreeReviewNotice)
 	}
+	return w.persistReviewRoute(ctx, job, payload, route.reason())
+}
+
+// persistReviewRoute writes a queued review's rerouted payload with its
+// review_backend_route_selected event. owned is false when the job left the
+// queued state first.
+func (w jobWorker) persistReviewRoute(ctx context.Context, job db.Job, payload workflow.JobPayload, reason string) (db.Job, workflow.JobPayload, bool, error) {
 	encoded, err := json.Marshal(payload)
 	if err != nil {
 		return job, payload, true, err
 	}
 	moved, err := w.Store.RerouteQueuedJobPayload(ctx, job.ID, string(encoded), job.LifecycleGeneration, db.JobEvent{
-		JobID: job.ID, Kind: "review_backend_route_selected", Message: route.reason(),
+		JobID: job.ID, Kind: "review_backend_route_selected", Message: reason,
 	})
 	if err != nil {
 		return job, payload, true, fmt.Errorf("persist checks routing of review %s: %w", job.ID, err)

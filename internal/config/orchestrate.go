@@ -1152,23 +1152,12 @@ func applyReviewChecksField(route *ReviewChecksRoute, key string, value string) 
 		return nil
 	}
 	parsed = strings.TrimSpace(parsed)
-	if key == "checks_router_prefer" {
-		normalized, err := parseRouterPrefer(parsed)
-		if err != nil {
-			return err
-		}
-		route.RouterPrefer = normalized
-		return nil
-	}
 	switch key {
 	case "checks_upload":
 		if parsed != ReviewChecksUploadMergedTree {
 			return fmt.Errorf("unsupported checks_upload %q: the only value is %q", parsed, ReviewChecksUploadMergedTree)
 		}
 		route.Upload = parsed
-		return nil
-	}
-	switch key {
 	case "checks_backend":
 		if parsed != ReviewChecksBackendRemote {
 			return fmt.Errorf("unsupported checks_backend %q: the only value is %q", parsed, ReviewChecksBackendRemote)
@@ -1179,11 +1168,19 @@ func applyReviewChecksField(route *ReviewChecksRoute, key string, value string) 
 			return UnknownRemoteExecProviderError("checks_provider", parsed)
 		}
 		route.Provider = parsed
-	default:
+	case "checks_router_prefer":
+		normalized, err := parseRouterPrefer(parsed)
+		if err != nil {
+			return err
+		}
+		route.RouterPrefer = normalized
+	case "checks_template":
 		if parsed == "" {
 			return errors.New("checks_template must name a template")
 		}
 		route.Template = parsed
+	default:
+		return fmt.Errorf("unknown checks key %q", key)
 	}
 	return nil
 }
