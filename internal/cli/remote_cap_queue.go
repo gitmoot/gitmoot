@@ -14,8 +14,13 @@ import (
 // slots: it is queued or running and its payload pins provider's lane. A job
 // that ended, or that a route change moved to another lane, does not, however
 // its place got there. A read that fails keeps the place, as before the check.
+// The read takes the provisioning context, because reserve holds the queue
+// lock across it: a cancelled provision stops reading and evicts no one.
 func remoteCapWaiterCompetes(ctx context.Context, store *db.Store, jobID, provider string) bool {
-	job, err := store.GetJob(context.WithoutCancel(ctx), jobID)
+	if ctx.Err() != nil {
+		return true
+	}
+	job, err := store.GetJob(ctx, jobID)
 	if err != nil {
 		return true
 	}
