@@ -48,11 +48,6 @@ const remoteReviewCapWaitDefaultBound = time.Hour
 
 var remoteReviewCapWaitNow = func() time.Time { return time.Now().UTC() }
 
-// remoteCapQueueNow is the process-local queue's clock. It keeps Go's
-// monotonic reading, which UTC() strips, so a wall-clock step cannot make a
-// stale place count again or stretch a claim past its bound (#3079 r6).
-var remoteCapQueueNow = time.Now
-
 // waitForRemoteReviewCapacity is called when provisioning an admitted remote
 // review failed. If the cause is a full provider cap (or, for sandboxd, no
 // reported capacity or a create refused with 409), it returns the admitted
@@ -114,7 +109,9 @@ func (w jobWorker) waitForRemoteReviewCapacity(ctx context.Context, job db.Job, 
 	// Sandboxd reservations do not consume cloud places, so their waits stay
 	// out of the queue.
 	if !sandboxd {
-		remoteCapWaiters.wait(provider, job.ID, remoteCapQueueNow())
+		// time.Now, not UTC(): the monotonic reading keeps a wall-clock step
+		// from reviving a stale place (#3079 r6).
+		remoteCapWaiters.wait(provider, job.ID, time.Now())
 	} else {
 		remoteCapWaiters.leaveAll(job.ID)
 	}

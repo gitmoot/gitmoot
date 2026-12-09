@@ -1005,7 +1005,17 @@ func (w jobWorker) run(ctx context.Context, job db.Job) (returnErr error) {
 		if errors.Is(admissionErr, errRemoteReviewDeliveryStale) {
 			return returnStaleRemoteReviewDelivery(ctx, job)
 		}
-		return w.recordRemoteReviewAdmissionRefusal(ctx, job, admissionErr)
+		refusalErr := w.recordRemoteReviewAdmissionRefusal(ctx, job, admissionErr)
+		// A refusal that settled ends this lifecycle's attempt, so a capacity
+		// place it took on an earlier attempt goes too. A refusal that could
+		// not be written leaves the job queued with its place, and a newer
+		// lifecycle that won the job meanwhile keeps its own (#3079 r7, r8).
+		if refusalErr == nil {
+			if current, err := w.Store.GetJob(context.WithoutCancel(ctx), job.ID); err == nil && current.LifecycleGeneration == job.LifecycleGeneration {
+				remoteCapWaiters.leaveAll(job.ID)
+			}
+		}
+		return refusalErr
 	}
 	runCtx := ctx
 	requeuedForCapacity := false
@@ -1022,7 +1032,7 @@ func (w jobWorker) run(ctx context.Context, job db.Job) (returnErr error) {
 		// The place outlives this lifecycle only when it goes back to the
 		// queue for capacity; any other end drops it, so a review that failed
 		// for another reason holds no slot back (#3079 r6).
-		releaseCapPlace := remoteCapWaiters.claim(execConfig.Provider, job.ID, remoteCapQueueNow(), remoteReviewCapWaitLiveWindow())
+		releaseCapPlace := remoteCapWaiters.claim(execConfig.Provider, job.ID, time.Now(), remoteReviewCapWaitLiveWindow())
 		defer func() {
 			releaseCapPlace()
 			if !requeuedForCapacity {
