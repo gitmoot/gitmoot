@@ -25,8 +25,10 @@ const (
 
 	// GitmootMergeGateContext is the canonical commit-status context for the
 	// native merge gate and every observer of its current-head verdict.
-	GitmootMergeGateContext            = "gitmoot/merge-gate"
-	gitmootNoCIContext                 = "gitmoot/ci"
+	GitmootMergeGateContext = "gitmoot/merge-gate"
+	// GitmootNoCIContext is the merge gate's synthetic success stamped on a
+	// head that genuinely reports no external CI; it is not CI itself.
+	GitmootNoCIContext                 = "gitmoot/ci"
 	mergeGateFamilyAdvisoryEventKind   = "merge_gate_family_advisory"
 	mergeGateFamilyUnresolvedEventKind = "merge_gate_family_unresolved"
 	// MergeLeaveOpenAutoMergeKillSwitchReason is persisted with a parked task so
@@ -2695,7 +2697,7 @@ func (g PolicyMergeGate) concludeNoExternalCI(ctx context.Context, repo github.R
 		Repo:        repo,
 		SHA:         headSHA,
 		State:       "success",
-		Context:     gitmootNoCIContext,
+		Context:     GitmootNoCIContext,
 		Description: "No external CI reported",
 	})
 	return err

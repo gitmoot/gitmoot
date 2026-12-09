@@ -159,6 +159,20 @@ func TestChecksRoutedReviewKeepsTheRemoteGates(t *testing.T) {
 		f.run(t)
 		f.assertRefusedBeforeProvision(t, remoteReviewAvoidedCIPending, 0)
 	})
+	// gitmoot posts its own statuses (gitmoot/review-level, gitmoot/ci) on a
+	// head; they are not CI, so a head carrying only them still waits.
+	t.Run("gitmoot's own statuses are not CI", func(t *testing.T) {
+		f := checksRoutedAdmissionFixture(t, "")
+		forge := &checksByRef3048{stub: f.github,
+			checks: map[string][]github.PullRequestCheck{},
+			statuses: []github.CommitStatus{
+				{Context: "gitmoot/review-level", State: "success"},
+				{Context: "gitmoot/ci", State: "success"},
+			}}
+		f.worker.ReviewAdmissionGitHubFactory = func(string) remoteReviewAdmissionGitHub { return forge }
+		f.run(t)
+		f.assertRefusedBeforeProvision(t, remoteReviewAvoidedCIPending, 0)
+	})
 }
 
 // checksByRef3048 serves each commit's own check runs and, for every commit,

@@ -239,7 +239,11 @@ type remoteReviewCheckState struct {
 func classifyRemoteReviewChecks(checks []github.PullRequestCheck) remoteReviewCheckState {
 	result := remoteReviewCheckState{green: true}
 	for _, check := range checks {
-		if name := strings.TrimSpace(check.Name); name == workflow.GitmootMergeGateContext || name == reviewLevelStatusContext {
+		// gitmoot's own bookkeeping statuses are not CI: the review level, the
+		// merge gate's verdict, and gitmoot/ci, the merge gate's stamp that it
+		// found no CI. A head reporting only those has no CI reported yet. A
+		// gitmoot check that gates the code (gitmoot/security) still counts.
+		if name := strings.TrimSpace(check.Name); name == workflow.GitmootMergeGateContext || name == reviewLevelStatusContext || name == workflow.GitmootNoCIContext {
 			continue
 		}
 		result.present = true
