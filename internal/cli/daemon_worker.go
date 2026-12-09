@@ -1016,6 +1016,10 @@ func (w jobWorker) run(ctx context.Context, job db.Job) (returnErr error) {
 		// must begin before the cost ledger or provider can see this job.
 		runCtx, stopRun = w.runningJobContext(ctx, job.ID)
 		defer stopRun()
+		// A capacity waiter keeps its place in line while it prepares its
+		// source and reaches the reservation (#3079).
+		releaseCapPlace := remoteCapWaiters.claim(execConfig.Provider, job.ID)
+		defer releaseCapPlace()
 	}
 	// Acquire the execution-backend lifecycle only after checkout validation and
 	// runtime-session admission. The instance then survives every Mailbox repair

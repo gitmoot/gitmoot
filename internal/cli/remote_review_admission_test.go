@@ -119,6 +119,15 @@ func newRemoteReviewAdmissionFixture(t *testing.T, runtimeName string) *remoteRe
 		fixture.commentCalls++
 		return &cliPollFakeGitHub{}
 	}
+	// A cap refusal takes a place in the process-wide line (#3079); give it
+	// back so it cannot hold the slots of a later test's reservations.
+	t.Cleanup(func() {
+		remoteCapWaiters.mu.Lock()
+		defer remoteCapWaiters.mu.Unlock()
+		for _, byJob := range remoteCapWaiters.waiters {
+			delete(byJob, fixture.job.ID)
+		}
+	})
 	return fixture
 }
 

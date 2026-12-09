@@ -33,13 +33,13 @@ const (
 // before its next reservation attempt. It is a variable for tests.
 var remoteReviewCapWaitRetryInterval = 30 * time.Second
 
-// remoteReviewCapWaitActiveAfter is the oldest blocker_retry_at at which a
-// capacity waiter still holds its place in line (#3079). A waiter refused
-// again resets its retry one interval ahead, so four intervals tolerate a slow
-// scheduler tick, while a waiter nothing claims any more drops out of the
-// line within about two minutes instead of holding every later review back.
-func remoteReviewCapWaitActiveAfter(now time.Time) time.Time {
-	return now.Add(-4 * remoteReviewCapWaitRetryInterval)
+// remoteReviewCapWaitLiveWindow is how long after its last cap refusal an
+// idle waiter keeps its place in line (#3079). A waiter refused again renews
+// it every retry interval, so four intervals tolerate a slow scheduler tick,
+// while a waiter that stopped retrying (rerouted, cancelled, failed) drops out
+// within about two minutes instead of holding later reviews back.
+func remoteReviewCapWaitLiveWindow() time.Duration {
+	return 4 * remoteReviewCapWaitRetryInterval
 }
 
 // remoteReviewCapWaitDefaultBound bounds the wait when the job has no
@@ -79,6 +79,7 @@ func (w jobWorker) waitForRemoteReviewCapacity(ctx context.Context, job db.Job, 
 	}
 	waited := now.Sub(since)
 	if waited >= bound {
+		remoteCapWaiters.leave(provider, job.ID)
 		return false, fmt.Errorf("remote review waited %s for %s capacity, its bound (the job timeout %s), and the provider cap is still full: %w",
 			waited.Round(time.Second), provider, bound, cause)
 	}
@@ -87,7 +88,6 @@ func (w jobWorker) waitForRemoteReviewCapacity(ctx context.Context, job db.Job, 
 		retryAt = deadline
 	}
 	payload.RemoteCapWaitSince = since.Format(time.RFC3339Nano)
-	payload.RemoteCapWaitProvider = provider
 	payload.BlockerRetryAt = retryAt.Format(time.RFC3339Nano)
 	encoded, err := json.Marshal(payload)
 	if err != nil {
@@ -103,6 +103,9 @@ func (w jobWorker) waitForRemoteReviewCapacity(ctx context.Context, job db.Job, 
 	if err != nil || !moved {
 		return false, nil
 	}
+	// Its place in line dates from the first refusal, so it survives the
+	// requeue and a daemon restart (the payload keeps the start).
+	remoteCapWaiters.wait(provider, job.ID, since, now)
 	writeLine(w.Stdout, "job %s: %s capacity full, review queued until %s: %v", job.ID, provider, retryAt.Format(time.RFC3339), cause)
 	return true, nil
 }
@@ -138,7 +141,6 @@ func (w jobWorker) clearRemoteReviewCapWait(ctx context.Context, job db.Job, pro
 		waited = " after waiting " + remoteReviewCapWaitNow().Sub(since).Round(time.Second).String()
 	}
 	payload.RemoteCapWaitSince = ""
-	payload.RemoteCapWaitProvider = ""
 	payload.BlockerRetryAt = ""
 	encoded, err := json.Marshal(payload)
 	if err != nil {

@@ -44,14 +44,11 @@ type ExecBackendAttemptReservation struct {
 	// Template is the template this attempt provisions. A capacity-only
 	// policy with MaxConcurrentTemplate bounds attempts of the same template.
 	Template string
-	// QueueActiveAfter, when set, serves the provider's capacity waiters
-	// oldest first (#3079): the reservation must leave room for every queued
-	// job waiting on this provider's cap (payload remote_cap_wait_provider)
-	// that began waiting before this job did, or every such waiter if this
-	// job has not waited. A waiter counts only while it is still retrying,
-	// meaning its blocker_retry_at is at or after QueueActiveAfter, so a
-	// waiter the scheduler stopped claiming cannot hold the line.
-	QueueActiveAfter time.Time
+	// Headroom is how many further attempts this reservation must leave
+	// room for under the provider's dollar and concurrency caps: the older
+	// capacity waiters the caller serves first (#3079). Zero reserves against
+	// the caps alone.
+	Headroom int
 }
 
 // ExecBackendAttempt is one durable execution-backend lifecycle row. SandboxID
@@ -155,12 +152,8 @@ func (s *Store) ReserveExecBackendAttempt(ctx context.Context, reservation ExecB
 	concurrency := "1=1"
 	templateConcurrency := "1=1"
 	dollar := "1=1"
-	// ahead is evaluated inside the guarded INSERT, so the count of older
-	// waiters and the cap it narrows are one decision. A payload that is not
-	// JSON is skipped rather than failing the statement for every provision.
-	ahead, aheadArgs := "0", []any(nil)
-	if !reservation.QueueActiveAfter.IsZero() {
-		ahead, aheadArgs = execBackendQueuedAhead(reservation)
+	if reservation.Headroom < 0 {
+		return errors.New("execution backend reservation headroom must be non-negative")
 	}
 	args := []any{
 		reservation.JobID, reservation.Attempt, reservation.LifecycleGeneration,
@@ -170,19 +163,16 @@ func (s *Store) ReserveExecBackendAttempt(ctx context.Context, reservation ExecB
 	}
 	if !policy.CapacityOnly {
 		dollar = `(SELECT COALESCE(SUM(cost_reserved_usd), 0) FROM execbackend_attempts
-			WHERE provider = ? AND state IN (` + marks + `)) + ? * (1 + ` + ahead + `) <= ?`
+			WHERE provider = ? AND state IN (` + marks + `)) + ? * (1 + ?) <= ?`
 		args = append(args, reservation.Provider)
 		args = append(args, stateArgs...)
-		args = append(args, reservation.CostReservedUSD)
-		args = append(args, aheadArgs...)
-		args = append(args, policy.MaxReservedUSD)
+		args = append(args, reservation.CostReservedUSD, reservation.Headroom, policy.MaxReservedUSD)
 	}
 	if policy.MaxConcurrent > 0 {
-		concurrency = `(SELECT COUNT(*) FROM execbackend_attempts WHERE provider = ? AND state IN (` + marks + `)) + 1 + ` + ahead + ` <= ?`
+		concurrency = `(SELECT COUNT(*) FROM execbackend_attempts WHERE provider = ? AND state IN (` + marks + `)) + 1 + ? <= ?`
 		args = append(args, reservation.Provider)
 		args = append(args, stateArgs...)
-		args = append(args, aheadArgs...)
-		args = append(args, policy.MaxConcurrent)
+		args = append(args, reservation.Headroom, policy.MaxConcurrent)
 	}
 	// A worker serving two templates counts in both templates' totals, so the
 	// per-template bound alone would over-admit; it narrows the provider-wide
@@ -228,11 +218,7 @@ func (s *Store) ReserveExecBackendAttempt(ctx context.Context, reservation ExecB
 		FROM execbackend_attempts WHERE provider = ? AND state IN (`+marks+`)`, append([]any{reservation.Provider}, stateArgs...)...).Scan(&refusal.ReservedUSD); err != nil && refusal.OperandsErr == nil {
 		refusal.OperandsErr = err
 	}
-	if !reservation.QueueActiveAfter.IsZero() {
-		if err := s.db.QueryRowContext(ctx, `SELECT `+ahead, aheadArgs...).Scan(&refusal.QueuedAhead); err != nil && refusal.OperandsErr == nil {
-			refusal.OperandsErr = err
-		}
-	}
+	refusal.QueuedAhead = reservation.Headroom
 	if policy.MaxConcurrent > 0 && refusal.LiveCount+1+refusal.QueuedAhead > policy.MaxConcurrent {
 		refusal.Clause = "concurrency"
 	}
@@ -245,21 +231,6 @@ func (s *Store) ReserveExecBackendAttempt(ctx context.Context, reservation ExecB
 		}
 	}
 	return refusal
-}
-
-// execBackendQueuedAhead is a scalar subquery counting the capacity waiters
-// queued ahead of reservation's job on its provider; see QueueActiveAfter.
-// Times are RFC 3339 strings written by one formatter and compared as text.
-func execBackendQueuedAhead(reservation ExecBackendAttemptReservation) (string, []any) {
-	const field = `CASE WHEN json_valid(%[1]s.payload) THEN json_extract(%[1]s.payload, '$.%[2]s') END`
-	waiterSince := fmt.Sprintf(field, "w", "remote_cap_wait_since")
-	ownSince := fmt.Sprintf(field, "own", "remote_cap_wait_since")
-	query := `(SELECT COUNT(*) FROM jobs w WHERE w.state = 'queued' AND w.id <> ?
-		AND ` + fmt.Sprintf(field, "w", "remote_cap_wait_provider") + ` = ?
-		AND ` + fmt.Sprintf(field, "w", "blocker_retry_at") + ` >= ?
-		AND COALESCE(` + waiterSince + ` < (SELECT ` + ownSince + ` FROM jobs own WHERE own.id = ?), 1))`
-	return query, []any{reservation.JobID, reservation.Provider,
-		reservation.QueueActiveAfter.UTC().Format(time.RFC3339Nano), reservation.JobID}
 }
 
 // MarkExecBackendAttemptProvisioning claims a reserved row for provider setup.
