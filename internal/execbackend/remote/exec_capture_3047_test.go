@@ -281,31 +281,39 @@ func TestRemoteExecLeavesAnOptionShapedNameUnwrapped(t *testing.T) {
 	}
 }
 
-// Every variable a shell on this host changes between the environment it was
-// started with and a command it execs is one captureShellManaged names: the
-// candidates are each shell's own variables plus bash's documented dynamic
-// ones, probed with every shell found here.
+// Every variable a shell changes between the environment it was started with
+// and a command it execs is one captureShellManaged names: the candidates are
+// each shell's own variables plus bash's documented dynamic ones. The
+// wrapper's own shell, captureShell, is always probed; other shells found
+// here are supplemental (#3049 review round 9).
 func TestCaptureShellManagedCoversWhatShellsChange(t *testing.T) {
 	candidates := map[string]bool{}
 	for _, name := range strings.Fields("EPOCHSECONDS EPOCHREALTIME SRANDOM RANDOM SECONDS BASHPID BASH_ARGV0 BASH_COMMAND BASH_SUBSHELL BASH_LINENO BASH_SOURCE BASH_ARGC BASH_ARGV BASH_REMATCH BASH_EXECUTION_STRING BASH_COMPAT BASH_MONOSECONDS BASH_TRAPSIG HISTCMD DIRSTACK PIPESTATUS MAPFILE REPLY COMP_WORDBREAKS LINENO OPTIND OPTARG IFS PWD OLDPWD PPID SHLVL UID EUID GROUPS FUNCNAME HOSTNAME HOSTTYPE MACHTYPE OSTYPE HOME LANG TERM TMPDIR MAIL HISTFILE") {
 		candidates[name] = true
 	}
-	var shells [][]string
+	shells := [][]string{{captureShell}}
 	for _, shell := range [][]string{{"dash"}, {"bash"}, {"bash", "--posix"}, {"busybox", "sh"}} {
 		if path, err := exec.LookPath(shell[0]); err == nil {
 			shells = append(shells, append([]string{path}, shell[1:]...))
-			list := exec.Command(path, append(shell[1:], "-c", "set")...)
-			list.Env = []string{}
-			out, _ := list.Output()
-			for _, line := range strings.Split(string(out), "\n") {
-				if name, _, ok := strings.Cut(line, "="); ok && name != "" && !strings.ContainsAny(name, " \t'") {
-					candidates[name] = true
-				}
-			}
 		}
 	}
-	if len(shells) == 0 {
-		t.Skip("no shell to probe")
+	for _, shell := range shells {
+		list := exec.Command(shell[0], append(slices.Clone(shell[1:]), "-c", "set")...)
+		list.Env = []string{}
+		out, err := list.Output()
+		if err != nil {
+			t.Fatalf("%v: listing its variables failed: %v", shell, err)
+		}
+		listed := 0
+		for _, line := range strings.Split(string(out), "\n") {
+			if name, _, ok := strings.Cut(line, "="); ok && name != "" && !strings.ContainsAny(name, " \t'") {
+				candidates[name] = true
+				listed++
+			}
+		}
+		if listed == 0 {
+			t.Fatalf("%v listed no variables: %q", shell, out)
+		}
 	}
 	for _, shell := range shells {
 		for name := range candidates {
@@ -313,13 +321,38 @@ func TestCaptureShellManagedCoversWhatShellsChange(t *testing.T) {
 				continue
 			}
 			const value = "x:y z"
-			probe := exec.Command(shell[0], append(shell[1:], "-c", `exec /usr/bin/printenv "$1"`, "probe", name)...)
+			probe := exec.Command(shell[0], append(slices.Clone(shell[1:]), "-c", `exec /usr/bin/printenv "$1"`, "probe", name)...)
 			probe.Env = []string{"PATH=/usr/bin:/bin", name + "=" + value}
-			out, _ := probe.Output()
-			if string(out) != value+"\n" {
-				t.Errorf("%v changes %s to %q, but captureShellManaged does not name it", shell, name, out)
+			out, err := probe.Output()
+			if err != nil || string(out) != value+"\n" {
+				t.Errorf("%v changes %s to %q (%v), but captureShellManaged does not name it", shell, name, out, err)
 			}
 		}
+	}
+}
+
+// A relative $TMPDIR that begins with "-" is a path to every capture helper,
+// never options (#3049 review round 9).
+func TestRemoteExecCapturesUnderADashTMPDIR(t *testing.T) {
+	harness := newProviderHarness(t)
+	backend := harness.backend(t)
+	instance := provisionAndSync(t, backend, testSourceRepo(t))
+	if err := os.Mkdir(filepath.Join(harness.workspace, "-scratch"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	harness.mu.Lock()
+	harness.dropStart = func(args []string) bool { return slices.Contains(args, "gitmoot-exec") }
+	harness.mu.Unlock()
+	stream, err := backend.Exec(context.Background(), instance, execbackend.Command{
+		Name: "sh", Args: []string{"-c", gapScript}, Dir: workspacePath, Env: []string{"TMPDIR=-scratch"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := stream.Wait()
+	var exit *e2b.ExitError
+	if result.Stdout != "first\n{\"type\":\"agent_end\",\"final\":true}\n" || !errors.As(err, &exit) || exit.Code != 3 {
+		t.Fatalf("Wait = %+v, %v; want the whole output replayed from -scratch and the command's exit 3", result, err)
 	}
 }
 

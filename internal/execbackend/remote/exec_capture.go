@@ -53,9 +53,11 @@ const (
 //
 // Arguments: the capture id, the command and its arguments. After the set:
 // $1 directory, $2 PATH set or empty, $3 PATH, $4 id, then the command.
+// Every helper takes the capture path after "--": a relative $TMPDIR may
+// begin with "-" and must not read as options.
 const captureExecScript = `set -- ` + captureDir + ` "${PATH+set}" "${PATH-}" "$@"; ` + captureHelperPATH + `
-mkdir -m 700 -p "$1" || exit 125
-{ { ( if [ -n "$2" ]; then PATH=$3; else unset PATH; fi; shift 4; exec "$@" ) 2>&1 1>&3 3>&-; echo "$?" >"$1/status"; } | { tee "$1/err" >&2 3>&-; echo "$?" >"$1/err.tee"; }; } 3>&1 | tee "$1/out"
+mkdir -m 700 -p -- "$1" || exit 125
+{ { ( if [ -n "$2" ]; then PATH=$3; else unset PATH; fi; shift 4; exec "$@" ) 2>&1 1>&3 3>&-; echo "$?" >"$1/status"; } | { tee -- "$1/err" >&2 3>&-; echo "$?" >"$1/err.tee"; }; } 3>&1 | tee -- "$1/out"
 o=$?
 read -r s <"$1/status" && read -r e <"$1/err.tee" && [ "$o" = 0 ] && [ "$e" = 0 ] && : >"$1/complete" || { echo "gitmoot-exec: could not keep a copy of this command's output" >&2; exit 125; }
 exit "$s"`
@@ -63,7 +65,7 @@ exit "$s"`
 // captureReplayScript prints a complete copy, or fails if the copy was never
 // marked complete.
 const captureReplayScript = `set -- ` + captureDir + `; ` + captureHelperPATH + `
-[ -f "$1/complete" ] && cat "$1/out" && cat "$1/err" >&2`
+[ -f "$1/complete" ] && cat -- "$1/out" && cat -- "$1/err" >&2`
 
 // captureExecWrappable reports whether the wrapper starts request exactly as
 // envd would. It fails safe: anything the shell could change runs unwrapped,
