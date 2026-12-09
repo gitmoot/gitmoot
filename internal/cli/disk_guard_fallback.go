@@ -185,8 +185,11 @@ func diskGuardHoldReview(ctx context.Context, worker jobWorker, job db.Job, payl
 }
 
 // diskGuardRoutedAlertText describes a remote move for the requester.
-func diskGuardRoutedAlertText(reason string) string {
-	return "moved to the remote (E2B) backend because it cannot run on this host now: " + reason + "."
+func diskGuardRoutedAlertText(provider, reason string) string {
+	if provider == "" {
+		provider = "E2B"
+	}
+	return "moved to the remote (" + provider + ") backend because it cannot run on this host now: " + reason + "."
 }
 
 // diskGuardRemoteAvailable reports whether the remote (E2B) backend is

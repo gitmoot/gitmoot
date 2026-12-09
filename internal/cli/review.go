@@ -723,6 +723,9 @@ func requestReview(ctx context.Context, store *db.Store, opts reviewRequestOptio
 		RuntimeSession: strings.TrimSpace(opts.session),
 		ExecBackend:    selectedExecBackend,
 		ExecProvider:   execProvider,
+		// "e2b" is stored as empty; a named E2B still overrides the
+		// [review] remote_provider default (#3095).
+		ExecProviderNamed: strings.TrimSpace(opts.execProvider) != "",
 		// The router SELECTS the reviewer, so it also chooses the runtime: omp
 		// unless the operator names another. The escape matters because a pinned
 		// runtime with no override is refused outright whenever an availability

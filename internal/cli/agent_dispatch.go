@@ -356,12 +356,19 @@ type localAgentDispatchRequest struct {
 	// refused at dispatch unless the job is remote and the provider is
 	// configured, so a typo can never quietly run on E2B instead.
 	ExecProvider string
+	// ExecProviderNamed is set when the caller named a provider, E2B
+	// included, which ExecProvider stores as empty. The [review]
+	// remote_provider default applies only when it is unset (#3095).
+	ExecProviderNamed bool
 	// ExecTemplate, ExecRouterPrefer and ReviewChecksRouted carry a
 	// repository's checks routing (#2316, #3033) onto the payload; see
 	// applyReviewChecksRoute.
-	ExecTemplate       string
-	ExecRouterPrefer   string
-	ReviewChecksRouted bool
+	ExecTemplate     string
+	ExecRouterPrefer string
+	// ExecProviderDefaulted marks ExecProvider and ExecRouterPrefer as the
+	// [review] remote_provider default (#3095).
+	ExecProviderDefaulted bool
+	ReviewChecksRouted    bool
 	// ExecsDeclaredBinary is EXPLICIT and CALLER-SUPPLIED (#1817, ruling 123815):
 	// the dispatch entry declares that this request will build a REAL runtime
 	// adapter which execs its runtime's declared CLI binary. It is deliberately
@@ -628,6 +635,11 @@ func dispatchLocalAgentJob(ctx context.Context, store *db.Store, request localAg
 	// The claiming worker resolves it again from the durable payload/config at
 	// execution time; this ingress decision governs only pre-enqueue work.
 	var foregroundAdapterFactory foregroundRuntimeAdapterFactory
+	// "e2b" is stored as absent, so whether a provider was named at all is
+	// read before that: a named E2B is a choice the [review] remote_provider
+	// default must not override (#3095).
+	providerNamed := request.ExecProviderNamed || strings.TrimSpace(request.ExecProvider) != ""
+	request.ExecProviderNamed = providerNamed
 	request.ExecProvider, request.ExecBackend, err = requestExecProvider(request.ExecProvider, request.ExecBackend)
 	if err != nil {
 		return localAgentJobOutput{}, err
@@ -713,6 +725,11 @@ func dispatchLocalAgentJob(ctx context.Context, store *db.Store, request localAg
 			}
 		}
 	}
+	if request.Action == "review" && execBackend == execbackend.Remote && !request.ReviewChecksRouted && !providerNamed && strings.TrimSpace(request.ExecProvider) == "" {
+		if err := applyRemoteReviewDefaultToRequest(&request, repo.FullName()); err != nil {
+			return localAgentJobOutput{}, err
+		}
+	}
 	request.remoteSource = request.Action == "review" && execBackend == execbackend.Remote && !config.IsSandboxdProvider(request.ExecProvider)
 	var stopCapacity func() error
 	ctx, stopCapacity, err = admitDispatchPreparation(ctx, store, &request, repo, record)
@@ -765,6 +782,7 @@ func dispatchLocalAgentJob(ctx context.Context, store *db.Store, request localAg
 		// An opt-in policy must not turn an otherwise valid local review into a
 		// failed dispatch when its selected runtime is not remote-capable.
 		request.ExecBackend = nil
+		request.ExecProvider, request.ExecRouterPrefer, request.ExecProviderDefaulted = "", "", false
 		request.PolicyRoutedReview = false
 		execBackend = execbackend.Local
 		request.ReviewRouteReason = "backend=local source=policy reason=selected runtime is not remote-capable"
@@ -1171,6 +1189,8 @@ func dispatchLocalAgentJob(ctx context.Context, store *db.Store, request localAg
 		ExecProvider:           request.ExecProvider,
 		ExecTemplate:           request.ExecTemplate,
 		ExecRouterPrefer:       request.ExecRouterPrefer,
+		ExecProviderDefaulted:  request.ExecProviderDefaulted,
+		ExecProviderNamed:      request.ExecProviderNamed,
 		PolicyRoutedReview:     request.PolicyRoutedReview,
 		DiskGuardRouted:        request.DiskGuardRouted,
 		ReviewChecksRouted:     request.ReviewChecksRouted,

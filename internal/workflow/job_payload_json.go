@@ -43,6 +43,7 @@ func (p *JobPayload) ClearExecBackendOverride() {
 	p.ExecProvider = ""
 	p.ExecTemplate = ""
 	p.ExecRouterPrefer = ""
+	p.ExecProviderDefaulted = false
 	p.execBackendPresent = false
 }
 

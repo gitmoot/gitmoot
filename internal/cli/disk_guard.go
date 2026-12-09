@@ -306,17 +306,24 @@ var diskGuardCIPendingRetryInterval = 2 * time.Minute
 // refusal for still-pending CI only holds it until blocker_retry_at, after
 // which a later pass switches it again.
 func diskGuardRemoteReviews(ctx context.Context, worker jobWorker, jobs []db.Job, reason string) []db.Job {
-	// Only the cloud E2B provider: a routed payload never gets exec_provider,
-	// and the cap below is the E2B dollar cap. The sandboxd provider is used only by
-	// a job that opted in at request time or whose repository's checks_provider
-	// names it (#2316); such a job carries exec_backend, or gets it from
-	// routeReviewChecks when it runs, and is passed through below without
-	// rerouting.
+	// Cloud E2B, or the [review] remote_provider default (#3095), whose own
+	// dollar cap then bounds the switch. The sandboxd provider is used only by
+	// a job that opted in at request time or whose repository's
+	// checks_provider names it (#2316); such a job carries exec_backend, or
+	// gets it from routeReviewChecks when it runs, and is passed through
+	// below without rerouting.
 	backend, cfg, err := daemonJobExecBackendFor(worker, string(execbackend.Remote), true)
 	if err != nil || backend != execbackend.Remote {
 		return nil
 	}
 	cap := execBackendStoreCap(cfg.ExecBackendCost)
+	// One review config snapshot per scan, so a concurrent edit cannot split
+	// the default across the reviews this scan switches. Unreadable fields
+	// keep E2B for their own scope only.
+	var reviewConfig config.ReviewConfig
+	if paths, err := worker.configPaths(); err == nil {
+		reviewConfig, _ = config.LoadReviewConfig(paths)
+	}
 	var allowed []db.Job
 	for _, job := range jobs {
 		if !strings.EqualFold(strings.TrimSpace(job.Type), "review") {
@@ -343,7 +350,20 @@ func diskGuardRemoteReviews(ctx context.Context, worker jobWorker, jobs []db.Job
 			diskGuardHoldReview(ctx, worker, job, payload, reason, err)
 			continue
 		}
+		jobCap := cap
+		provider, prefer := remoteReviewPayloadDefault(reviewConfig, payload)
+		if provider != "" {
+			view, err := cfg.ForProvider(provider)
+			if err != nil {
+				// A default naming an unconfigured provider keeps E2B, the
+				// provider this switch used before the default existed.
+				provider, prefer = "", ""
+			} else {
+				jobCap = execBackendStoreCap(view.ExecBackendCost)
+			}
+		}
 		payload.ExecBackend = string(execbackend.Remote)
+		payload.ExecProvider, payload.ExecRouterPrefer, payload.ExecProviderDefaulted = provider, prefer, provider != ""
 		payload.PolicyRoutedReview = true
 		payload.DiskGuardRouted = true
 		payload.BlockerRetryAt = ""
@@ -351,7 +371,7 @@ func diskGuardRemoteReviews(ctx context.Context, worker jobWorker, jobs []db.Job
 		if err != nil {
 			continue
 		}
-		routed, err := worker.Store.RouteQueuedJobRemote(ctx, job.ID, string(encoded), job.LifecycleGeneration, cap, db.JobEvent{
+		routed, err := worker.Store.RouteQueuedJobRemote(ctx, job.ID, string(encoded), job.LifecycleGeneration, jobCap, db.JobEvent{
 			JobID:   job.ID,
 			Kind:    diskGuardRoutedRemoteEventKind,
 			Message: "disk guard paused local dispatch, so this review runs on the remote backend: " + reason,
@@ -359,7 +379,7 @@ func diskGuardRemoteReviews(ctx context.Context, worker jobWorker, jobs []db.Job
 		if err != nil || !routed {
 			continue
 		}
-		diskGuardAlert(ctx, worker, job, payload, diskGuardRoutedAlertEventKind, diskGuardRoutedAlertText(reason))
+		diskGuardAlert(ctx, worker, job, payload, diskGuardRoutedAlertEventKind, diskGuardRoutedAlertText(provider, reason))
 		job.Payload = string(encoded)
 		allowed = append(allowed, job)
 	}

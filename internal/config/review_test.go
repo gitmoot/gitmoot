@@ -121,6 +121,130 @@ remote_final_reviews = true
 	}
 }
 
+func TestLoadReviewConfigReadsTheRemoteReviewDefault(t *testing.T) {
+	cfg, err := LoadReviewConfig(writeReviewConfig(t, `
+[review]
+remote_provider = "AnySandbox"
+remote_router_prefer = "lizard"
+[repos."owner/pinned".review]
+remote_provider = "e2b"
+[repos."owner/other-router".review]
+remote_provider = "anysandbox"
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if provider, prefer, diag := cfg.RemoteReviewDefault("owner/any"); provider != RemoteExecProviderAnySandbox || prefer != "lizard" || diag != nil {
+		t.Fatalf("inherited default = %q/%q (%v), want anysandbox/lizard", provider, prefer, diag)
+	}
+	if provider, prefer, _ := cfg.RemoteReviewDefault("owner/pinned"); provider != "" || prefer != "" {
+		t.Fatalf("e2b-pinned repository default = %q/%q, want E2B", provider, prefer)
+	}
+	// A repository naming its own provider does not inherit the global preference.
+	if provider, prefer, _ := cfg.RemoteReviewDefault("owner/other-router"); provider != RemoteExecProviderAnySandbox || prefer != "" {
+		t.Fatalf("repository provider default = %q/%q, want anysandbox without the global preference", provider, prefer)
+	}
+}
+
+// A typo in one repository's selector keeps that repository on E2B and is
+// reported for it alone (#3095 r1): it does not enter the load error, which
+// would reset every repository's review policy and remote admission. An
+// unreadable preference beside a valid provider is E2B too (r2): the
+// effective selector is resolved as one.
+func TestAnUnreadableRemoteSelectorKeepsOnlyItsScopeOnE2B(t *testing.T) {
+	cfg, err := LoadReviewConfig(writeReviewConfig(t, `
+[review]
+remote_provider = "anysandbox"
+remote_router_prefer = "lizard"
+[repos."owner/repo".review]
+remote_provider = "ansysandbox"
+[repos."owner/prefer".review]
+remote_router_prefer = "Lizard"
+[repos."owner/other".review]
+blocking_severity = "P1"
+`))
+	if err != nil {
+		t.Fatalf("a repository selector typo entered the shared load error: %v", err)
+	}
+	if provider, _, diag := cfg.RemoteReviewDefault("owner/repo"); provider != "" || diag == nil || !strings.Contains(diag.Error(), "ansysandbox") {
+		t.Fatalf("unreadable repository provider = %q (%v), want E2B and the typo named", provider, diag)
+	}
+	if provider, prefer, diag := cfg.RemoteReviewDefault("owner/prefer"); provider != "" || prefer != "" || diag == nil {
+		t.Fatalf("unreadable repository preference = %q/%q (%v), want E2B and a diagnostic", provider, prefer, diag)
+	}
+	if provider, prefer, diag := cfg.RemoteReviewDefault("owner/other"); provider != RemoteExecProviderAnySandbox || prefer != "lizard" || diag != nil || cfg.For("owner/other").BlockingSeverity != "P1" {
+		t.Fatalf("unrelated repository default %q/%q (%v) severity %q, want anysandbox/lizard and P1", provider, prefer, diag, cfg.For("owner/other").BlockingSeverity)
+	}
+	global, err := LoadReviewConfig(writeReviewConfig(t, "\n[review]\nremote_provider = \"anysandbox\"\nremote_router_prefer = \"Lizard\"\nblocking_severity = \"P1\"\n"))
+	provider, prefer, diag := global.RemoteReviewDefault("owner/x")
+	if err != nil || global.Global.BlockingSeverity != "P1" || provider != "" || prefer != "" || diag == nil {
+		t.Fatalf("global preference typo: err %v severity %q default %q/%q (%v), want no load error, P1 kept, E2B and a diagnostic", err, global.Global.BlockingSeverity, provider, prefer, diag)
+	}
+}
+
+// A fleet field the repository section replaces is not inherited, so its
+// error does not apply to that repository: an invalid fleet preference does
+// not override a repository's own complete provider and preference, nor a
+// repository provider (which drops the fleet preference), while a repository
+// that inherits it stays on E2B.
+func TestAnUnreadableFleetFieldAppliesOnlyWhereItIsInherited(t *testing.T) {
+	cfg, err := LoadReviewConfig(writeReviewConfig(t, `
+[review]
+remote_provider = "anysandbox"
+remote_router_prefer = "Lizard"
+[repos."owner/complete".review]
+remote_provider = "anysandbox"
+remote_router_prefer = "lizard"
+[repos."owner/provider".review]
+remote_provider = "anysandbox"
+[repos."owner/prefer".review]
+remote_router_prefer = "lizard"
+`))
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	for repo, want := range map[string][2]string{
+		"owner/complete": {RemoteExecProviderAnySandbox, "lizard"},
+		"owner/provider": {RemoteExecProviderAnySandbox, ""},
+		"owner/prefer":   {RemoteExecProviderAnySandbox, "lizard"},
+	} {
+		if provider, prefer, diag := cfg.RemoteReviewDefault(repo); provider != want[0] || prefer != want[1] || diag != nil {
+			t.Fatalf("%s default %q/%q (%v), want %q/%q", repo, provider, prefer, diag, want[0], want[1])
+		}
+	}
+	if provider, _, diag := cfg.RemoteReviewDefault("owner/inherits"); provider != "" || diag == nil {
+		t.Fatalf("inheriting repository default %q (%v), want E2B and a diagnostic", provider, diag)
+	}
+	broken, _ := LoadReviewConfig(writeReviewConfig(t, "\n[review]\nremote_provider = \"ansysandbox\"\n[repos.\"owner/own\".review]\nremote_provider = \"anysandbox\"\n"))
+	if provider, _, diag := broken.RemoteReviewDefault("owner/own"); provider != RemoteExecProviderAnySandbox || diag != nil {
+		t.Fatalf("repository provider under a broken fleet provider %q (%v), want anysandbox", provider, diag)
+	}
+}
+
+// GitHub repository names are case-insensitive, so a pin written in another
+// case holds, and spellings that disagree fall back to E2B with a diagnostic.
+func TestARemoteProviderPinMatchesTheRepositoryInAnyCase(t *testing.T) {
+	cfg, err := LoadReviewConfig(writeReviewConfig(t, `
+[review]
+remote_provider = "anysandbox"
+[repos."Owner/Repo".review]
+remote_provider = "e2b"
+[repos."Owner/Split".review]
+remote_provider = "e2b"
+[repos."owner/split".review]
+remote_router_prefer = "lizard"
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if provider, _, _ := cfg.RemoteReviewDefault("owner/repo"); provider != "" {
+		t.Fatalf("pin written as Owner/Repo gave owner/repo %q, want E2B", provider)
+	}
+	if provider, _, diag := cfg.RemoteReviewDefault("OWNER/SPLIT"); provider != "" || diag == nil {
+		t.Fatalf("conflicting spellings gave %q (%v), want E2B and a diagnostic", provider, diag)
+	}
+}
+
 func TestInvalidRemotePurposeCannotEnableCloudRouting(t *testing.T) {
 	cfg, err := LoadReviewConfig(writeReviewConfig(t, `
 [review]

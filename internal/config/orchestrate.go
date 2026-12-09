@@ -172,6 +172,18 @@ type ReviewPolicy struct {
 	RemotePurposes []string
 	// RemoteFinalReviews also routes routine, ready exact heads after green CI.
 	RemoteFinalReviews bool
+	// RemoteProvider is the provider a remote review runs on when nothing
+	// else names one (#3095): empty or "e2b" is cloud E2B, "anysandbox"
+	// AnySandbox. It covers policy, disk-guard and explicit remote reviews.
+	// A repository's checks route still wins; unlike one, this default does
+	// not mark the review checks-routed, so the stale-head and CI-green
+	// admission gates still apply. A repository that declares its own
+	// remote_provider takes remote_router_prefer from its own section only.
+	// Only [review] values are kept here: ReviewConfig.RemoteReviewDefault
+	// resolves a repository's effective default.
+	RemoteProvider string
+	// RemoteRouterPrefer is AnySandbox's X-Router-Prefer for those reviews.
+	RemoteRouterPrefer string
 	// FindingsConsumption declares whether a repository CONSUMES review findings
 	// or treats them as ADVISORY (#1969). Three values, and the empty one is not
 	// a synonym for either:
@@ -234,6 +246,66 @@ func (p ReviewPolicy) FindingsAreAdvisory() bool {
 	return strings.EqualFold(strings.TrimSpace(p.FindingsConsumption), FindingsAdvisory)
 }
 
+// RemoteReviewDefault is the provider and router preference a remote review
+// of repo that names no provider runs on (#3095), repository section first.
+// E2B is returned as "", the value a payload has always carried for it, and a
+// preference only with AnySandbox. Provider, preference and diagnostic are
+// resolved together: any unreadable selector repo inherits from [review], any
+// unreadable selector in a section naming repo in any letter case, or such
+// sections spelled differently that disagree, returns E2B with diag saying
+// why. A [review] field the repository section replaces is not inherited, so
+// its error does not apply.
+func (c ReviewConfig) RemoteReviewDefault(repo string) (provider, routerPrefer string, diag error) {
+	overrideProvider, overridePrefer, err := c.remoteDefaultOverride(repo)
+	// The repository's provider replaces the fleet preference with it.
+	inheritsProvider := overrideProvider == nil
+	inheritsPrefer := inheritsProvider && overridePrefer == nil
+	if inheritsProvider {
+		err = errors.Join(err, c.remoteProviderErr)
+	}
+	if inheritsPrefer {
+		err = errors.Join(err, c.remotePreferErr)
+	}
+	if err != nil {
+		return "", "", err
+	}
+	provider, routerPrefer = c.Global.RemoteProvider, c.Global.RemoteRouterPrefer
+	if !inheritsProvider {
+		provider, routerPrefer = *overrideProvider, ""
+	}
+	if overridePrefer != nil {
+		routerPrefer = *overridePrefer
+	}
+	if provider != RemoteExecProviderAnySandbox {
+		return "", "", nil
+	}
+	return RemoteExecProviderAnySandbox, routerPrefer, nil
+}
+
+// parseRemoteReviewProvider accepts the cloud providers a review lane serves.
+// sandboxd providers are opt-in per job and stay out of a fleet default.
+func parseRemoteReviewProvider(value string) (string, error) {
+	parsed, err := parseConfigString(value)
+	if err != nil {
+		return "", err
+	}
+	switch provider := strings.ToLower(strings.TrimSpace(parsed)); provider {
+	case RemoteExecProviderE2B, RemoteExecProviderAnySandbox:
+		return provider, nil
+	default:
+		return "", fmt.Errorf("unsupported remote_provider %q: use %q or %q", parsed, RemoteExecProviderE2B, RemoteExecProviderAnySandbox)
+	}
+}
+
+// parseRemoteReviewRouterPrefer reads remote_router_prefer.
+func parseRemoteReviewRouterPrefer(value string) (string, error) {
+	parsed, err := parseConfigString(value)
+	if err != nil {
+		return "", err
+	}
+	return parseRouterPrefer("remote_router_prefer", strings.TrimSpace(parsed))
+}
+
 // ReviewConfig is the parsed global [review] policy plus repository-scoped
 // native_fanout_enabled and blocking_severity overrides.
 type ReviewConfig struct {
@@ -243,6 +315,13 @@ type ReviewConfig struct {
 	// It is kept out of the joined load error so it never resets unrelated
 	// review controls; only ReviewLevel returns it.
 	levelMisplaced error
+	// remoteProviderErr and remotePreferErr are why [review] remote_provider
+	// or remote_router_prefer could not be read (#3095). Like levelMisplaced
+	// they stay out of the joined load error: no other review control or
+	// repository is reset by them, and a repository that inherits the field
+	// keeps E2B.
+	remoteProviderErr error
+	remotePreferErr   error
 	// carryRefused reports a review config the #2977 approval carry must not
 	// trust: any field parse error, even one a later line overwrote, a
 	// misplaced global level, a line without an assignment in a review
@@ -473,7 +552,13 @@ type reviewPolicyOverride struct {
 	remoteRoutingEnabled *bool
 	remotePurposes       *[]string
 	remoteFinalReviews   *bool
-	checks               ReviewChecksRoute
+	remoteProvider       *string
+	remoteRouterPrefer   *string
+	// remoteDefaultErr is why this section's remote_provider or
+	// remote_router_prefer could not be read; the field keeps E2B for this
+	// repository only (RemoteReviewDefaultError).
+	remoteDefaultErr error
+	checks           ReviewChecksRoute
 	// checksErr is why this repository's checks_* routing is unusable. It is
 	// kept per repository so dispatch refuses reviews of THAT repository
 	// instead of quietly running them locally, while other repositories load.
@@ -698,6 +783,45 @@ func (c ReviewConfig) For(repo string) ReviewPolicy {
 	return policy
 }
 
+// isRemoteReviewDefaultKey reports the #3095 selector keys, whose read errors
+// are kept to their own scope instead of the joined load error.
+func isRemoteReviewDefaultKey(key string) bool {
+	return key == "remote_provider" || key == "remote_router_prefer"
+}
+
+// remoteDefaultOverride is the remote_provider and remote_router_prefer a
+// repository section declares for repo (#3095), nil when undeclared. GitHub
+// repository names are case-insensitive, so every spelling of repo counts;
+// spellings that disagree pin E2B and report the conflict rather than choose
+// one. err joins each matching section's read errors.
+func (c ReviewConfig) remoteDefaultOverride(repo string) (provider, prefer *string, err error) {
+	repo = strings.TrimSpace(repo)
+	var names []string
+	for name := range c.repos {
+		if strings.EqualFold(strings.TrimSpace(name), repo) {
+			names = append(names, name)
+		}
+	}
+	slices.Sort(names)
+	found := ""
+	for _, name := range names {
+		override := c.repos[name]
+		err = errors.Join(err, override.remoteDefaultErr)
+		if override.remoteProvider == nil && override.remoteRouterPrefer == nil {
+			continue
+		}
+		if found != "" && (!equalOptionalString(provider, override.remoteProvider) || !equalOptionalString(prefer, override.remoteRouterPrefer)) {
+			return nil, nil, errors.Join(err, fmt.Errorf("[repos.%q.review] and [repos.%q.review] name one repository with different remote_provider or remote_router_prefer", found, name))
+		}
+		provider, prefer, found = override.remoteProvider, override.remoteRouterPrefer, name
+	}
+	return provider, prefer, err
+}
+
+func equalOptionalString(a, b *string) bool {
+	return (a == nil) == (b == nil) && (a == nil || *a == *b)
+}
+
 // LoadReviewConfig parses [review] and [repos."owner/repo".review]. A missing
 // config file or section yields blocking severity P3, with native fanout
 // disabled. Invalid fields retain their safe defaults while valid
@@ -764,7 +888,19 @@ func LoadReviewConfig(paths Paths) (ReviewConfig, error) {
 				}
 				continue
 			}
-			if err := applyReviewPolicyField(&cfg.Global, key, value); err != nil {
+			field := &cfg.Global
+			if isRemoteReviewDefaultKey(key) {
+				if err := applyReviewPolicyField(field, key, value); err != nil {
+					fieldErr := &reviewConfigFieldError{section: "[review]", field: key, err: err}
+					if key == "remote_provider" {
+						cfg.remoteProviderErr = errors.Join(cfg.remoteProviderErr, fieldErr)
+					} else {
+						cfg.remotePreferErr = errors.Join(cfg.remotePreferErr, fieldErr)
+					}
+				}
+				continue
+			}
+			if err := applyReviewPolicyField(field, key, value); err != nil {
 				parseErrors = append(parseErrors, &reviewConfigFieldError{
 					section: "[review]", field: key, err: err,
 				})
@@ -772,6 +908,15 @@ func LoadReviewConfig(paths Paths) (ReviewConfig, error) {
 			continue
 		}
 		override := cfg.repos[repo]
+		if isRemoteReviewDefaultKey(key) {
+			if err := applyReviewPolicyOverrideField(&override, key, value); err != nil {
+				override.remoteDefaultErr = errors.Join(override.remoteDefaultErr, &reviewConfigFieldError{
+					section: fmt.Sprintf("[repos.%q.review]", repo), field: key, err: err,
+				})
+			}
+			cfg.repos[repo] = override
+			continue
+		}
 		if err := applyReviewPolicyOverrideField(&override, key, value); err != nil {
 			parseErrors = append(parseErrors, &reviewConfigFieldError{
 				section: fmt.Sprintf("[repos.%q.review]", repo), field: key, err: err,
@@ -937,6 +1082,24 @@ func applyReviewPolicyField(policy *ReviewPolicy, key string, value string) erro
 		}
 		policy.RemotePurposes = parsed
 		return nil
+	case "remote_provider":
+		// An unreadable value keeps E2B, the provider remote reviews used
+		// before the default existed.
+		parsed, err := parseRemoteReviewProvider(value)
+		if err != nil {
+			policy.RemoteProvider = ""
+			return err
+		}
+		policy.RemoteProvider = parsed
+		return nil
+	case "remote_router_prefer":
+		parsed, err := parseRemoteReviewRouterPrefer(value)
+		if err != nil {
+			policy.RemoteRouterPrefer = ""
+			return err
+		}
+		policy.RemoteRouterPrefer = parsed
+		return nil
 	case "blocking_severity":
 		parsed, err := parseReviewBlockingSeverity(value)
 		if err != nil {
@@ -1054,6 +1217,24 @@ func applyReviewPolicyOverrideField(override *reviewPolicyOverride, key string, 
 			return err
 		}
 		override.remotePurposes = &parsed
+		return nil
+	case "remote_provider":
+		parsed, err := parseRemoteReviewProvider(value)
+		if err != nil {
+			safe := RemoteExecProviderE2B
+			override.remoteProvider = &safe
+			return err
+		}
+		override.remoteProvider = &parsed
+		return nil
+	case "remote_router_prefer":
+		parsed, err := parseRemoteReviewRouterPrefer(value)
+		if err != nil {
+			safe := ""
+			override.remoteRouterPrefer = &safe
+			return err
+		}
+		override.remoteRouterPrefer = &parsed
 		return nil
 	case "blocking_severity":
 		parsed, err := parseReviewBlockingSeverity(value)
@@ -1205,7 +1386,7 @@ func applyReviewChecksField(route *ReviewChecksRoute, key string, value string) 
 		}
 		route.Provider = parsed
 	case "checks_router_prefer":
-		normalized, err := parseRouterPrefer(parsed)
+		normalized, err := parseRouterPrefer(key, parsed)
 		if err != nil {
 			return err
 		}
@@ -1224,18 +1405,19 @@ func applyReviewChecksField(route *ReviewChecksRoute, key string, value string) 
 // routerPreferBackend is one AnySandbox backend name in checks_router_prefer.
 var routerPreferBackend = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
 
-// parseRouterPrefer normalizes checks_router_prefer to the header value: a
-// comma-separated list of lowercase backend names, spaces around commas
-// removed. An empty list is refused; delete the line to turn it off.
-func parseRouterPrefer(value string) (string, error) {
+// parseRouterPrefer normalizes a router preference key (checks_router_prefer,
+// remote_router_prefer) to the header value: a comma-separated list of
+// lowercase backend names, spaces around commas removed. An empty list is
+// refused; delete the line to turn it off.
+func parseRouterPrefer(key, value string) (string, error) {
 	if value == "" {
-		return "", errors.New("checks_router_prefer must name at least one backend (remove the line to turn it off)")
+		return "", fmt.Errorf("%s must name at least one backend (remove the line to turn it off)", key)
 	}
 	names := strings.Split(value, ",")
 	for i, name := range names {
 		name = strings.TrimSpace(name)
 		if !routerPreferBackend.MatchString(name) {
-			return "", fmt.Errorf("checks_router_prefer %q: backend %q must be a lowercase name of letters, digits, '-' or '_'", value, name)
+			return "", fmt.Errorf("%s %q: backend %q must be a lowercase name of letters, digits, '-' or '_'", key, value, name)
 		}
 		names[i] = name
 	}
