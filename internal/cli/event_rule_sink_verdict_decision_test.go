@@ -13,17 +13,15 @@ import (
 	"github.com/gitmoot/gitmoot/internal/workflow"
 )
 
-// #1945: THE REVIEW-VERDICT WAKE MUST ANNOUNCE THE REVIEWER'S RECORDED DECISION.
+// #1945 and #3084: THE REVIEW-VERDICT WAKE ANNOUNCES A FOLDED VERDICT AS A FOLD.
 //
-// Measured twice on #1943, hours apart and with distinct reviewer payload
-// shapes: the wake said `approved` while the persisted job row recorded
-// `changes_requested`. The path is exact and short. engine_types.go computes a
-// THRESHOLD-ADJUSTED decision, review_threshold.go:42 folds a
-// changes_requested whose severity does not meet the repository bar into
-// "approved", and event_rule_sink.go renders event.ReviewDecision verbatim into
-// `gitmoot review verdict %s for ...`. A coordinator then acts on the word
-// instead of rereading the row, and `approved` is precisely the word that
-// suppresses that reflex.
+// #1945 measured a wake that said a bare `approved` while the job row recorded
+// `changes_requested`, which suppressed the reflex to reread the row. The fix
+// announced the recorded word instead, and #3084 measured the opposite cost: a
+// bare `changes_requested` for a verdict the merge gate had already passed sent
+// seats into fix rounds nobody needed (141 runs after P2/P3-only verdicts and
+// 205 after folds, Dec 1-9). The wake now carries the awaited fact's label
+// (#2925): "approved (folded from changes_requested: <reason>)".
 //
 // THIS TEST LIVES AT THE PRODUCTION EVENT-TO-WAKE PATH, not on a helper. It
 // drives the real engine to a review terminal through the real mailbox, takes
@@ -31,15 +29,12 @@ import (
 // eventRuleWakePrompt, the same function the daemon calls. The blocking bar is
 // installed by applyReviewPolicy from a real config file rather than by setting
 // the field, so the configuration half is production too.
-//
-// It is RED at origin/main, where the prompt reads "approved".
-func TestReviewVerdictWakeAnnouncesRecordedChangesRequested(t *testing.T) {
+func TestReviewVerdictWakeAnnouncesAFoldedVerdictAsAFold(t *testing.T) {
 	ctx := context.Background()
 	sink, event := runReviewVerdictWakeFixture(t, ctx, reviewVerdictFixture{
 		jobID: "review-1945", pullRequest: 1945, taskID: "task-1945",
-		// P3 is BELOW the configured P1 bar, so the threshold transform folds this
-		// recorded changes_requested to "approved" for the merge gate. The gate is
-		// right to do that; the notification is not.
+		// P3 is BELOW the configured P1 bar, so the gate folds this recorded
+		// changes_requested to an approval.
 		decision: "changes_requested", severity: "P3",
 		blockingSeverity: "P1",
 	})
@@ -47,17 +42,13 @@ func TestReviewVerdictWakeAnnouncesRecordedChangesRequested(t *testing.T) {
 	if event.Cause != events.EventCauseReviewVerdict {
 		t.Fatalf("event cause = %q, want %q (all=%+v)", event.Cause, events.EventCauseReviewVerdict, sink.events)
 	}
-	if event.ReviewDecision != "changes_requested" {
-		t.Fatalf("event.ReviewDecision = %q, want %q: the wake must carry the RECORDED reviewer decision, not the threshold-adjusted one",
-			event.ReviewDecision, "changes_requested")
+	const want = "approved (folded from changes_requested: P3 is below the blocking severity P1)"
+	if event.ReviewDecision != want {
+		t.Fatalf("event.ReviewDecision = %q, want %q", event.ReviewDecision, want)
 	}
-
 	prompt := eventRuleWakePrompt(eventRuleKindReviewVerdict, event)
-	if !strings.Contains(prompt, "changes_requested") {
-		t.Fatalf("wake prompt does not announce the recorded decision: %q", prompt)
-	}
-	if strings.Contains(prompt, "approved") {
-		t.Fatalf("wake prompt announces approved for a recorded changes_requested review, which is #1945: %q", prompt)
+	if !strings.Contains(prompt, "gitmoot review verdict "+want+" for ") {
+		t.Fatalf("wake prompt does not announce the fold: %q", prompt)
 	}
 }
 
@@ -80,16 +71,11 @@ func TestReviewVerdictWakeStillAnnouncesGenuineApproved(t *testing.T) {
 	}
 }
 
-// THE VOCABULARY INVARIANT the fix relies on instead of a defensive branch.
-//
-// engine_types.go admits a wake only when the THRESHOLD-ADJUSTED decision is
-// approved or changes_requested, then announces the RECORDED one. That is only
-// safe because the transform's single rule maps changes_requested -> approved,
-// so an admitted effective word always implies an admitted recorded word. I did
-// not add an unreachable fallback for a third word - an unfalsifiable guard is
-// worse than none - so this test is what fails if a future transform breaks the
-// implication and widens what a human can be told.
-func TestReviewVerdictWakeVocabularyStaysTwoWords(t *testing.T) {
+// What the wake announces for each verdict: a folded one names the fold, a
+// blocking one keeps the reviewer's changes_requested (the seat owes a fix),
+// and an approval stays approved. The P2 rows pin that the fold follows the
+// repository's blocking severity rather than a fixed list (#3084).
+func TestReviewVerdictWakeVocabulary(t *testing.T) {
 	ctx := context.Background()
 	for _, tc := range []struct {
 		name             string
@@ -98,8 +84,10 @@ func TestReviewVerdictWakeVocabularyStaysTwoWords(t *testing.T) {
 		blockingSeverity string
 		want             string
 	}{
-		{"below bar folds for the gate, recorded word announced", "changes_requested", "P3", "P1", "changes_requested"},
+		{"below bar folds, the fold is announced", "changes_requested", "P3", "P1", "approved (folded from changes_requested: P3 is below the blocking severity P1)"},
+		{"P2 below a P1 bar folds too", "changes_requested", "P2", "P1", "approved (folded from changes_requested: P2 is below the blocking severity P1)"},
 		{"at bar blocks, recorded word announced", "changes_requested", "P1", "P1", "changes_requested"},
+		{"P2 at a P2 bar blocks", "changes_requested", "P2", "P2", "changes_requested"},
 		{"approved stays approved", "approved", "", "P1", "approved"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -109,9 +97,6 @@ func TestReviewVerdictWakeVocabularyStaysTwoWords(t *testing.T) {
 			})
 			if event.ReviewDecision != tc.want {
 				t.Fatalf("announced %q, want %q", event.ReviewDecision, tc.want)
-			}
-			if event.ReviewDecision != "approved" && event.ReviewDecision != "changes_requested" {
-				t.Fatalf("the wake vocabulary widened to %q; a human can now be told a third word", event.ReviewDecision)
 			}
 		})
 	}

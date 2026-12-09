@@ -303,9 +303,10 @@ func TestEngineEmitsSubthresholdReviewVerdictWithRecordedDecision(t *testing.T) 
 	if len(finished) != 1 {
 		t.Fatalf("job.finished emissions = %d, want 1; all=%+v", len(finished), sink.snapshot())
 	}
-	// HALF TWO, the wake: announces what the reviewer recorded.
-	if got := finished[0].ReviewDecision; got != "changes_requested" {
-		t.Fatalf("sub-threshold wake decision = %q, want changes_requested: the notification must carry the RECORDED verdict (#1945)", got)
+	// HALF TWO, the wake: names the fold, so it neither hides the recorded
+	// changes_requested (#1945) nor sends the seat into another round (#3084).
+	if got, want := finished[0].ReviewDecision, "approved (folded from changes_requested: P2 is below the blocking severity P1)"; got != want {
+		t.Fatalf("sub-threshold wake decision = %q, want %q", got, want)
 	}
 }
 

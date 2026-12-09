@@ -1363,7 +1363,9 @@ func (g PolicyMergeGate) ensureFinalReviewCaptured(ctx context.Context, request 
 	// per-finding ranges, PathExistsAtHead resolves cited locators, and a missing
 	// or failing resolver DEGRADES with a recorded note rather than either
 	// pretending or blocking.
-	if err := EnsureLedgerObligationsObserved(ctx, g.Store, request.Repo, int64(request.PullRequest), headSHA, g.ledgerScope(request), stopRoundDischarged); err != nil {
+	ledgerScope := g.ledgerScope(request)
+	ledgerScope.BlockingSeverity = request.ReviewBlockingSeverity
+	if err := EnsureLedgerObligationsObserved(ctx, g.Store, request.Repo, int64(request.PullRequest), headSHA, ledgerScope, stopRoundDischarged); err != nil {
 		// #1969: an ADVISORY repository records its findings and does not merge
 		// on them. The refusal is not discarded, it is DEMOTED to a recorded
 		// note, because "advisory" has to mean stated rather than silent - the

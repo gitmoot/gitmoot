@@ -244,7 +244,7 @@ func TestFindingsSummaryStatesTheSeverityRule(t *testing.T) {
 		t.Fatalf("findings exit = %d, stderr=%s", code, stderr.String())
 	}
 	out := stdout.String()
-	if !strings.Contains(out, "OPEN P1 and P2 findings block a merge") {
+	if !strings.Contains(out, "OPEN findings at or above the repository's blocking_severity block a merge") {
 		t.Fatalf("the summary does not name the blocking set:\n%s", out)
 	}
 	if !strings.Contains(out, "does not hold the merge") {

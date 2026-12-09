@@ -66,8 +66,14 @@ A repository's `[review] blocking_severity` (default `P3`) is the least severe
 `changes_requested` verdict that counts as blocking. With
 `blocking_severity = "P1"`, a `P2` or `P3` `changes_requested` resolves as
 approved-with-notes; the original verdict and findings are still stored.
-Separately, the merge gate holds on any open P0, P1 or P2 finding at the head.
-P3 findings never hold a merge; after merge they go to the design-notes issue.
+The merge gate also holds on an open finding at the head whose severity is at
+or above `blocking_severity` (so `P0` and `P1` under `"P1"`), or that has no
+recognised severity. P3 findings never hold a merge; after merge they go to the
+design-notes issue.
+
+The review-verdict wake follows the same fold: a `changes_requested` the gate
+passes is announced as `approved (folded from changes_requested: <reason>)`,
+never as a bare `changes_requested`, so it does not prompt another fix round.
 
 When a seat records its own review with `gitmoot run record --type review`, a
 `changes_requested` decision needs `--severity P0|P1|P2|P3` too.

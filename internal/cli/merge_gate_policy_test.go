@@ -151,13 +151,28 @@ func TestCarryApprovalAllowedOnlyOnAnExplicitRepoOptIn(t *testing.T) {
 	if !allowed(optIn, "jerryfane/efm") {
 		t.Fatal("the opted-in repository does not carry")
 	}
+	// #3084: the [review] key opts every repository in.
+	global := "\n[review]\ncarry_approval_across_base_merge = true\n"
+	for _, repo := range []string{"jerryfane/efm", "gitmoot/gitmoot"} {
+		if !allowed(global, repo) {
+			t.Fatalf("the global opt-in does not carry %s", repo)
+		}
+	}
 	for name, tc := range map[string]struct{ body, repo string }{
-		"another repository":      {optIn, "jerryfane/noted"},
-		"undeclared":              {"", "jerryfane/efm"},
-		"malformed header":        {"\n[repos.\"jerryfane/efm\".review]]\ncarry_approval_across_base_merge = true\n", "jerryfane/efm"},
-		"unreadable value":        {"\n[repos.\"jerryfane/efm\".review]\ncarry_approval_across_base_merge = yes\n", "jerryfane/efm"},
-		"global section":          {"\n[review]\ncarry_approval_across_base_merge = true\n", "jerryfane/efm"},
-		"opt-in beside a bad key": {optIn + "round_cap = many\n", "jerryfane/efm"},
+		"another repository": {optIn, "jerryfane/noted"},
+		"undeclared":         {"", "jerryfane/efm"},
+		"malformed header":   {"\n[repos.\"jerryfane/efm\".review]]\ncarry_approval_across_base_merge = true\n", "jerryfane/efm"},
+		"unreadable value":   {"\n[repos.\"jerryfane/efm\".review]\ncarry_approval_across_base_merge = yes\n", "jerryfane/efm"},
+		// #3084: a repository's false wins over the global true, and the
+		// global key follows the repository key's strictness.
+		"global true, repository false": {global + "\n[repos.\"JerryFane/EFM\".review]\ncarry_approval_across_base_merge = false\n", "jerryfane/efm"},
+		"global unreadable value":       {"\n[review]\ncarry_approval_across_base_merge = yes\n", "jerryfane/efm"},
+		"global false then true":        {"\n[review]\ncarry_approval_across_base_merge = false\ncarry_approval_across_base_merge = true\n", "jerryfane/efm"},
+		"global true beside a bad key":  {global + "round_cap = many\n", "jerryfane/efm"},
+		"global quoted key false":       {global + "\"carry_approval_across_base_merge\" = false\n", "jerryfane/efm"},
+		"global true only in a string":  {"note = '''\n[review]\ncarry_approval_across_base_merge = true\n# '''\n", "jerryfane/efm"},
+		"global key as a dotted table":  {global + "\n[review.carry_approval_across_base_merge]\nenabled = false\n", "jerryfane/efm"},
+		"opt-in beside a bad key":       {optIn + "round_cap = many\n", "jerryfane/efm"},
 		// The shared loader keeps other fields on a bad blocking_severity;
 		// the carry must not.
 		"opt-in beside a bad severity": {optIn + "blocking_severity = \"P9\"\n", "jerryfane/efm"},

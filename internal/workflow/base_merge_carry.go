@@ -479,7 +479,7 @@ func (e Engine) ledgerHoldsHead(ctx context.Context, jobs []db.Job, repo string,
 	}
 	discharged := selection.stopRoundDischarged(repo)
 	for _, obligation := range LedgerObligationsAtHead(ctx, observations, headSHA, e.ledgerScopeFor(repo, pullRequest, taskID)) {
-		if !discharged[obligation.FindingUID] && obligationSeverityBlocks(obligation.Severity) {
+		if !discharged[obligation.FindingUID] && obligationSeverityBlocks(obligation.Severity, e.reviewBlockingSeverity(repo)) {
 			return true
 		}
 	}

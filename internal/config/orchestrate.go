@@ -255,12 +255,19 @@ type ReviewConfig struct {
 	// parser decodes the file; carryVeto holds the lower-cased names with a
 	// false declaration in any shape.
 	carryTrue, carryVeto map[string]bool
+	// globalCarry is the line loader's [review] carry declaration, nil when
+	// undeclared (#3084); globalCarryTrue and globalCarryVeto are the TOML
+	// parser's reading of the same plain [review] key.
+	globalCarry                      *bool
+	globalCarryTrue, globalCarryVeto bool
 }
 
 // CarryApprovalAcrossBaseMerge reports the #2977 opt-in of repo: whether an
 // approval may carry to a head that only merged the base branch in, with the
-// pull request's own patches unchanged. Setting it states that the repository
-// lands pull requests through a path that runs its required CI on the tree
+// pull request's own patches unchanged. A repository opts in in its own
+// review table, or every repository does through [review] (#3084); a
+// repository's false always wins over the global true. Setting it states that
+// the repository lands pull requests through a path that runs its required CI on the tree
 // that lands (a merge queue or merge train), since nobody reviews the merged
 // tree. The opt-in is read from the same section For reads for repo, so the
 // policy that judges a carried verdict (its blocking severity) is the one
@@ -269,30 +276,36 @@ type ReviewConfig struct {
 // line of the same section, and a review config with any invalid declaration
 // (a field error, a misplaced level, a line that assigns nothing, a file the
 // TOML parser rejects, or the key declared in any other shape than a boolean
-// under a repository's review table) never carries. The line loader and the
+// under a repository's review table or [review]) never carries. The line loader and the
 // TOML parser must both read a true under the exact name: the parser decodes
 // what the loader cannot (escapes, quoted keys, inline tables, strings
-// holding `#`).
+// holding `#`). The global key follows the same rules under [review].
 func (c ReviewConfig) CarryApprovalAcrossBaseMerge(repo string) bool {
 	if c.carryRefused {
 		return false
 	}
 	repo = strings.TrimSpace(repo)
-	override, ok := c.repos[repo]
-	if !ok || override.carryApprovalAcrossBaseMerge == nil || !*override.carryApprovalAcrossBaseMerge {
-		return false
-	}
 	for name, other := range c.repos {
 		if strings.EqualFold(name, repo) && other.carryApprovalAcrossBaseMerge != nil && !*other.carryApprovalAcrossBaseMerge {
 			return false
 		}
 	}
-	return c.carryTrue[repo] && !c.carryVeto[strings.ToLower(repo)]
+	if c.carryVeto[strings.ToLower(repo)] {
+		return false
+	}
+	if override, ok := c.repos[repo]; ok && override.carryApprovalAcrossBaseMerge != nil {
+		// A repository's own true counts only when the parser read it too.
+		return c.carryTrue[repo]
+	}
+	return c.globalCarry != nil && *c.globalCarry && c.globalCarryTrue && !c.globalCarryVeto
 }
 
 // anyCarryTrue reports whether the line loader applied a true carry opt-in
-// to any repository.
+// globally or to any repository.
 func (c ReviewConfig) anyCarryTrue() bool {
+	if c.globalCarry != nil && *c.globalCarry {
+		return true
+	}
 	for _, override := range c.repos {
 		if override.carryApprovalAcrossBaseMerge != nil && *override.carryApprovalAcrossBaseMerge {
 			return true
@@ -308,14 +321,16 @@ const carryApprovalKey = "carry_approval_across_base_merge"
 // declaration in content with the TOML parser. carryTrue names, exactly as
 // written, each repository whose plain [repos."<name>".review] table assigns
 // it true; carryVeto names, lower-cased, each repository with a false in any
-// shape. ok is false when the parser rejects content, or the key appears in
-// any other shape: a table heading or dotted path through it, an
-// array-of-tables or array element, a path other than repos.<name>.review,
-// a non-boolean, or a true the line loader cannot see (dotted or inline).
-func parseCarryDeclarations(content []byte) (carryTrue, carryVeto map[string]bool, ok bool) {
+// shape. globalTrue and globalVeto read the same for the plain [review]
+// table (#3084). ok is false when the parser rejects content, or the key
+// appears in any other shape: a table heading or dotted path through it, an
+// array-of-tables or array element, a path other than repos.<name>.review or
+// review, a non-boolean, or a true the line loader cannot see (dotted or
+// inline).
+func parseCarryDeclarations(content []byte) (carryTrue, carryVeto map[string]bool, globalTrue, globalVeto, ok bool) {
 	doc, err := tomledit.Parse(bytes.NewReader(content))
 	if err != nil {
-		return nil, nil, false
+		return nil, nil, false, false, false
 	}
 	// A table array whose name is a prefix of a declaration's table (repos,
 	// repos.<name> or the review table itself) makes that table a subtable
@@ -336,21 +351,27 @@ func parseCarryDeclarations(content []byte) (carryTrue, carryVeto map[string]boo
 		if !slices.Contains(key, carryApprovalKey) {
 			return true
 		}
-		if entry.KeyValue == nil || len(key) != 4 || key[0] != "repos" || key[2] != "review" || key[3] != carryApprovalKey {
+		global := entry.KeyValue != nil && len(key) == 2 && key[0] == "review" && key[1] == carryApprovalKey
+		if !global && (entry.KeyValue == nil || len(key) != 4 || key[0] != "repos" || key[2] != "review" || key[3] != carryApprovalKey) {
 			ok = false
 			return false
 		}
+		table := key[:len(key)-1]
 		value := ""
 		if token, isToken := entry.KeyValue.Value.X.(parser.Token); isToken {
 			value = token.String()
 		}
 		heading := entry.Section.Heading
-		plain := heading != nil && heading.Name.Equals(key[:3]) && len(entry.KeyValue.Name) == 1
+		plain := heading != nil && heading.Name.Equals(table) && len(entry.KeyValue.Name) == 1
 		switch {
-		case slices.ContainsFunc(arrays, func(array parser.Key) bool { return array.IsPrefixOf(key[:3]) }):
+		case slices.ContainsFunc(arrays, func(array parser.Key) bool { return array.IsPrefixOf(table) }):
 			ok = false
+		case value == "false" && global:
+			globalVeto = true
 		case value == "false":
 			carryVeto[strings.ToLower(key[1])] = true
+		case value == "true" && plain && global:
+			globalTrue = true
 		case value == "true" && plain:
 			carryTrue[key[1]] = true
 		default:
@@ -358,7 +379,7 @@ func parseCarryDeclarations(content []byte) (carryTrue, carryVeto map[string]boo
 		}
 		return ok
 	})
-	return carryTrue, carryVeto, ok
+	return carryTrue, carryVeto, globalTrue, globalVeto, ok
 }
 
 // arrayNamesCarryKey reports whether datum is an array holding, at any
@@ -729,6 +750,20 @@ func LoadReviewConfig(paths Paths) (ReviewConfig, error) {
 				cfg.carryRefused = true
 				continue
 			}
+			if key == carryApprovalKey {
+				// #3084: the fleet-wide opt-in. Like a repository's, an
+				// unreadable value refuses and an earlier false is kept.
+				parsed, err := parseConfigBool(value)
+				if err != nil {
+					cfg.carryRefused = true
+					parseErrors = append(parseErrors, &reviewConfigFieldError{section: "[review]", field: key, err: err})
+					continue
+				}
+				if cfg.globalCarry == nil || *cfg.globalCarry {
+					cfg.globalCarry = &parsed
+				}
+				continue
+			}
 			if err := applyReviewPolicyField(&cfg.Global, key, value); err != nil {
 				parseErrors = append(parseErrors, &reviewConfigFieldError{
 					section: "[review]", field: key, err: err,
@@ -762,8 +797,9 @@ func LoadReviewConfig(paths Paths) (ReviewConfig, error) {
 	// Without a true the line loader applied, the carry is off whatever the
 	// file holds, so the strict parse is skipped (stock configs included).
 	if !cfg.carryRefused && cfg.anyCarryTrue() {
-		carryTrue, carryVeto, ok := parseCarryDeclarations(content)
+		carryTrue, carryVeto, globalTrue, globalVeto, ok := parseCarryDeclarations(content)
 		cfg.carryTrue, cfg.carryVeto = carryTrue, carryVeto
+		cfg.globalCarryTrue, cfg.globalCarryVeto = globalTrue, globalVeto
 		cfg.carryRefused = !ok
 	}
 	return cfg, errors.Join(parseErrors...)
@@ -955,7 +991,7 @@ func applyReviewPolicyField(policy *ReviewPolicy, key string, value string) erro
 		}
 		policy.FindingsConsumption = parsed
 		return nil
-	case "checks_backend", "checks_provider", "checks_template", "checks_router_prefer", "checks_upload", "checks_upload_exclude", "checks_upload_gate_command", "execution", "carry_approval_across_base_merge":
+	case "checks_backend", "checks_provider", "checks_template", "checks_router_prefer", "checks_upload", "checks_upload_exclude", "checks_upload_gate_command", "execution":
 		return fmt.Errorf("%s is repository-scoped: set it in [repos.\"owner/repo\".review]", key)
 	default:
 		return nil
