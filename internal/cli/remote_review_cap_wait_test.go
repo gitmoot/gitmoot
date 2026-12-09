@@ -88,7 +88,7 @@ func TestChecksRoutedReviewWaitsForFullCapThenIsAdmitted(t *testing.T) {
 	}
 	headroom := -1
 	probe := errors.New("probe")
-	_ = remoteCapWaiters.reserve(provider, "newcomer-probe", time.Now(), remoteReviewCapWaitLiveWindow(), func(h int) error { headroom = h; return probe })
+	_ = remoteCapWaiters.reserve(provider, "newcomer-probe", time.Now(), remoteReviewCapWaitLiveWindow(), nil, func(h int) error { headroom = h; return probe })
 	if headroom < 1 {
 		t.Fatalf("a newcomer on %s leaves %d places; want room for the cap-refused review", provider, headroom)
 	}

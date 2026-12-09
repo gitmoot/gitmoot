@@ -1,9 +1,29 @@
 package cli
 
 import (
+	"context"
+	"strings"
 	"sync"
 	"time"
+
+	"github.com/gitmoot/gitmoot/internal/db"
+	"github.com/gitmoot/gitmoot/internal/workflow"
 )
+
+// remoteCapWaiterCompetes reports whether jobID still competes for provider's
+// slots: it is queued or running and its payload pins provider's lane. A job
+// that ended, or that a route change moved to another lane, does not, however
+// its place got there. A read that fails keeps the place, as before the check.
+func remoteCapWaiterCompetes(ctx context.Context, store *db.Store, jobID, provider string) bool {
+	job, err := store.GetJob(context.WithoutCancel(ctx), jobID)
+	if err != nil {
+		return true
+	}
+	if state := strings.TrimSpace(job.State); state != string(workflow.JobQueued) && state != string(workflow.JobRunning) {
+		return false
+	}
+	return queuedJobRemoteLane(job) == provider
+}
 
 // remoteCapQueue serves the remote reviews waiting on one provider's cost or
 // concurrency cap oldest first (#3079). Each waiter retries on its own timer,
@@ -132,7 +152,13 @@ func (q *remoteCapQueue) leaveAll(jobID string) {
 // while its job is claimed for at most remoteCapClaimHoldBound; others,
 // jobID's own included, are dropped. The lock spans reserveFn, so counting
 // and reserving are one decision in this process.
-func (q *remoteCapQueue) reserve(provider, jobID string, now time.Time, window time.Duration, reserveFn func(headroom int) error) error {
+//
+// competing, when set, is asked about every live place ahead before it is
+// counted, and a place whose job no longer competes on provider is dropped.
+// The hooks that drop places on a route change or a refusal race the worker
+// that records a refusal (#3079 r9, r10), so the count does not trust them:
+// it reads what the job is now.
+func (q *remoteCapQueue) reserve(provider, jobID string, now time.Time, window time.Duration, competing func(jobID string) bool, reserveFn func(headroom int) error) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	byJob := q.waiters[provider]
@@ -146,7 +172,7 @@ func (q *remoteCapQueue) reserve(provider, jobID string, now time.Time, window t
 		if id == jobID {
 			continue
 		}
-		if !waiter.live(now, window) {
+		if !waiter.live(now, window) || (competing != nil && !competing(id)) {
 			delete(byJob, id)
 			continue
 		}

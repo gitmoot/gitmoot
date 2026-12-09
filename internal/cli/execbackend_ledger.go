@@ -130,7 +130,9 @@ func (b *ledgeredExecutionBackend) Provision(ctx context.Context, scope execback
 		// A dollar-capped provider's slots fit any of its waiters, so the
 		// older ones are served first (#3079). sandboxd's per-template
 		// capacity does not, and keeps first-come admission.
-		reserveErr = b.capQueue.reserve(b.provider, key.JobID, b.now(), remoteReviewCapWaitLiveWindow(), reserve)
+		reserveErr = b.capQueue.reserve(b.provider, key.JobID, b.now(), remoteReviewCapWaitLiveWindow(), func(id string) bool {
+			return remoteCapWaiterCompetes(ctx, b.store, id, b.provider)
+		}, reserve)
 	} else {
 		reserveErr = reserve(0)
 	}

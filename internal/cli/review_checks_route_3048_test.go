@@ -130,6 +130,18 @@ func TestDispatchScanClearsADerivedRouteWhenTheRouteIsRemoved(t *testing.T) {
 	if provider, ok := capPlaceOf(f.job.ID); ok {
 		t.Fatalf("review back on the host lane still holds its %s capacity place", provider)
 	}
+	// r10: the worker that recorded the cap refusal can register the place
+	// again after the scan dropped it. A newcomer's reservation reads the job
+	// and does not count a place whose review left the lane.
+	remoteCapWaiters.wait(config.RemoteExecProviderAnySandbox, f.job.ID, time.Now())
+	headroom := -1
+	probe := errors.New("probe")
+	_ = remoteCapWaiters.reserve(config.RemoteExecProviderAnySandbox, "newcomer-probe", time.Now(), time.Minute, func(id string) bool {
+		return remoteCapWaiterCompetes(f.ctx, f.store, id, config.RemoteExecProviderAnySandbox)
+	}, func(h int) error { headroom = h; return probe })
+	if headroom != 0 {
+		t.Fatalf("newcomer headroom = %d; want 0: the re-registered place belongs to a review on the host lane", headroom)
+	}
 }
 
 // capPlaceOf reports a provider on which jobID holds a capacity place.

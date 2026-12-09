@@ -19,7 +19,7 @@ func TestRemoteCapQueueServesTheOldestLiveWaiterFirst(t *testing.T) {
 		t.Helper()
 		got := -1
 		stop := errors.New("probe")
-		if err := q.reserve(provider, jobID, now, window, func(headroom int) error { got = headroom; return stop }); !errors.Is(err, stop) {
+		if err := q.reserve(provider, jobID, now, window, nil, func(headroom int) error { got = headroom; return stop }); !errors.Is(err, stop) {
 			t.Fatalf("reserve returned %v", err)
 		}
 		return got
@@ -42,7 +42,7 @@ func TestRemoteCapQueueServesTheOldestLiveWaiterFirst(t *testing.T) {
 	}
 
 	// A failed reservation keeps the place; a successful one consumes it.
-	if err := q.reserve("anysandbox", "old", now, window, func(int) error { return nil }); err != nil {
+	if err := q.reserve("anysandbox", "old", now, window, nil, func(int) error { return nil }); err != nil {
 		t.Fatal(err)
 	}
 	if got := headroomFor(q, "anysandbox", "young", now); got != 0 {
@@ -91,7 +91,7 @@ func TestRemoteCapQueueDropsAPlaceOnAProviderItLeft(t *testing.T) {
 		t.Helper()
 		headroom := -1
 		stop := errors.New("probe")
-		_ = q.reserve("anysandbox", "newcomer", moved, 2*time.Minute, func(h int) error { headroom = h; return stop })
+		_ = q.reserve("anysandbox", "newcomer", moved, 2*time.Minute, nil, func(h int) error { headroom = h; return stop })
 		return headroom
 	}
 	refused := newRemoteCapQueue()
