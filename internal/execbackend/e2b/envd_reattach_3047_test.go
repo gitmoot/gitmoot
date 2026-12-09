@@ -344,14 +344,20 @@ func TestEnvdEndStreamMetadataIsNotAnError(t *testing.T) {
 			}
 		})
 	}
-	s := &reattachTestServer{
-		start: startThenDrop(t),
-		connect: func(w http.ResponseWriter, _ int32) bool {
-			writeConnectTestFrame(t, w, connectEndStreamFlag, `{"error":{"code":"internal"},"metadata":{"request-id":["42"]}}`)
-			return false
-		},
-	}
-	if _, _, err := startReattachTest(t, context.Background(), s, nil); err == nil || !strings.Contains(err.Error(), "terminal error") {
-		t.Fatalf("Wait = %v; want an error member to stay an error", err)
+	for trailer, want := range map[string]string{
+		`{"error":{"code":"internal"},"metadata":{"request-id":["42"]}}`: "terminal error",
+		`null`: "not a JSON object",
+	} {
+		s := &reattachTestServer{
+			start: startThenDrop(t),
+			connect: func(w http.ResponseWriter, _ int32) bool {
+				writeConnectTestFrame(t, w, 0, `{"event":{"end":{"exitCode":0,"exited":true,"status":"exit status 0"}}}`)
+				writeConnectTestFrame(t, w, connectEndStreamFlag, trailer)
+				return false
+			},
+		}
+		if _, _, err := startReattachTest(t, context.Background(), s, nil); err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("trailer %s: Wait = %v; want %q", trailer, err, want)
+		}
 	}
 }

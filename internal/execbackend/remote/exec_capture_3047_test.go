@@ -208,6 +208,33 @@ func TestRemoteExecRunsTheRequestedExecutableWithTheCallersPATH(t *testing.T) {
 	}
 }
 
+// The wrapper's bookkeeping never overwrites a variable the caller exported
+// (#3049 review round 4): the command sees the caller's environment exactly.
+func TestRemoteExecKeepsTheCallersEnvironment(t *testing.T) {
+	t.Setenv("TMPDIR", t.TempDir())
+	harness := newProviderHarness(t)
+	backend := harness.backend(t)
+	instance := provisionAndSync(t, backend, testSourceRepo(t))
+
+	names := []string{"d", "p", "ps", "o", "s", "e", "i"}
+	env := make([]string, 0, len(names))
+	want := ""
+	for _, name := range names {
+		env = append(env, name+"=caller-"+name)
+		want += "caller-" + name + "\n"
+	}
+	stream, err := backend.Exec(context.Background(), instance, execbackend.Command{
+		Name: "printenv", Args: names, Dir: workspacePath, Env: env,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := stream.Wait()
+	if err != nil || result.Stdout != want {
+		t.Fatalf("Wait = %+v, %v; want the caller's values %q", result, err, want)
+	}
+}
+
 // The copy is complete only once every writer is done, as a direct stream is:
 // a descendant's output after the command itself exited is in the replay.
 func TestRemoteExecCopyIncludesADescendantsLateOutput(t *testing.T) {

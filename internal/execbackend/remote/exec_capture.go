@@ -20,44 +20,53 @@ import (
 // command with a live Output writer is not wrapped, and a gap in its stream
 // fails it.
 //
-// captureDirScript is the one definition of a capture's location: $1 is the
-// capture id, and the directory is below the guest's $TMPDIR. Capture and
-// replay both run with the command's environment, so it resolves to the same
+// captureDirScript is the one definition of a capture's location: it replaces
+// $1, the capture id, with the capture directory below the guest's $TMPDIR, so
+// "$1" names the directory and "$2" the id from then on. Capture and replay
+// both run with the command's environment, so it resolves to the same
 // absolute path. captureHelperPATH finds the wrapper's own helpers (mkdir, tee,
-// cat) whatever PATH the caller passed.
+// cat) whatever PATH the caller passed. The wrapper keeps its bookkeeping in
+// positional parameters, never in a shell variable: an assignment to a
+// variable the caller exported would change the command's environment.
 const (
-	captureDirScript  = `d="${TMPDIR:-/tmp}/gitmoot-exec-$1"; shift`
+	captureDirScript  = `set -- "${TMPDIR:-/tmp}/gitmoot-exec-$1" "$@"`
 	captureHelperPATH = `PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`
+	// captureShell starts both scripts by absolute path: a request runs
+	// under the caller's PATH, which need not find a shell.
+	captureShell = "/bin/sh"
 )
 
 // captureExecScript runs the rest of its arguments as the command. The command
 // is started with exec under the caller's own PATH (unset if the caller left
 // it unset), so it is the external executable envd would have started, never
-// a shell builtin of the same name, with its argv untouched. The capture
-// completes only when every writer has closed the pipes, as a direct envd
-// stream does, so a descendant's late output is in the copy. The copy is
-// marked complete only after both tees succeeded; a copy that could not be
-// written fails the command with exit 125 instead of reporting its status,
-// and a replay refuses an unmarked copy. Otherwise the command's own status is
-// the wrapper's. The files stay until the sandbox is destroyed.
+// a shell builtin of the same name, with its argv and environment untouched.
+// The capture completes only when every writer has closed the pipes, as a
+// direct envd stream does, so a descendant's late output is in the copy. The
+// copy is marked complete only after both tees succeeded; a copy that could
+// not be written fails the command with exit 125 instead of reporting its
+// status, and a replay refuses an unmarked copy. Otherwise the command's own
+// status is the wrapper's. The files stay until the sandbox is destroyed.
+//
+// Positional parameters after the second set: $1 directory, $2 PATH set or
+// empty, $3 PATH, $4 directory again, $5 id, then the command.
 const captureExecScript = captureDirScript + `
-ps=${PATH+set}; p=${PATH-}; ` + captureHelperPATH + `
-mkdir -m 700 -p "$d" || exit 125
-{ { ( if [ -n "$ps" ]; then PATH=$p; else unset PATH; fi; exec "$@" ) 2>&1 1>&3 3>&-; echo "$?" >"$d/status"; } | { tee "$d/err" >&2 3>&-; echo "$?" >"$d/err.tee"; }; } 3>&1 | tee "$d/out"
+set -- "$1" "${PATH+set}" "${PATH-}" "$@"; ` + captureHelperPATH + `
+mkdir -m 700 -p "$1" || exit 125
+{ { ( if [ -n "$2" ]; then PATH=$3; else unset PATH; fi; shift 5; exec "$@" ) 2>&1 1>&3 3>&-; echo "$?" >"$1/status"; } | { tee "$1/err" >&2 3>&-; echo "$?" >"$1/err.tee"; }; } 3>&1 | tee "$1/out"
 o=$?
-read -r s <"$d/status" && read -r e <"$d/err.tee" && [ "$o" = 0 ] && [ "$e" = 0 ] && : >"$d/complete" || { echo "gitmoot-exec: could not keep a copy of this command's output" >&2; exit 125; }
+read -r s <"$1/status" && read -r e <"$1/err.tee" && [ "$o" = 0 ] && [ "$e" = 0 ] && : >"$1/complete" || { echo "gitmoot-exec: could not keep a copy of this command's output" >&2; exit 125; }
 exit "$s"`
 
 // captureReplayScript prints a complete copy, or fails if the copy was never
 // marked complete.
 const captureReplayScript = captureDirScript + `; ` + captureHelperPATH + `
-[ -f "$d/complete" ] && cat "$d/out" && cat "$d/err" >&2`
+[ -f "$1/complete" ] && cat "$1/out" && cat "$1/err" >&2`
 
 // captureExecRequest wraps request so the sandbox keeps a complete copy of its
 // output under id.
 func captureExecRequest(request e2b.StartRequest, id string) e2b.StartRequest {
 	wrapped := request
-	wrapped.Name = "sh"
+	wrapped.Name = captureShell
 	wrapped.Args = append([]string{"-c", captureExecScript, "gitmoot-exec", id, request.Name}, request.Args...)
 	return wrapped
 }
@@ -81,7 +90,7 @@ func (s *capturedStream) Wait() (execbackend.ExecResult, error) {
 		return result, err
 	}
 	replayed, replayErr := runEnvd(s.ctx, s.envd, e2b.StartRequest{
-		Name:           "sh",
+		Name:           captureShell,
 		Args:           []string{"-c", captureReplayScript, "gitmoot-replay", s.id},
 		Dir:            s.request.Dir,
 		Env:            s.request.Env,

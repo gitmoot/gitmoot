@@ -647,8 +647,14 @@ func (e *Envd) consume(p *processStream, reader io.Reader, method string) error 
 // (https://connectrpc.com/docs/protocol/#streaming-response). An envelope that
 // is not a JSON object is refused rather than read as success.
 func (e *Envd) endStreamError(method string, data []byte) error {
-	if len(bytes.TrimSpace(data)) == 0 {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 {
 		return nil
+	}
+	// Unmarshal reads a literal null into the struct as an empty object; the
+	// envelope must be an object.
+	if trimmed[0] != '{' {
+		return e.errorf(nil, "envd %s end-of-stream frame is not a JSON object: %s", method, string(trimmed))
 	}
 	var envelope struct {
 		Error json.RawMessage `json:"error"`
