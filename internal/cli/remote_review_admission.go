@@ -340,7 +340,7 @@ func (w jobWorker) recordRemoteReviewAdmissionRefusal(ctx context.Context, job d
 	}
 	kind := "remote_review_admission_avoided_" + refusal.reason
 	if refusal.reason == remoteReviewAvoidedCIPending || refusal.reason == remoteReviewAvoidedForgeUnreadable {
-		if held, holdErr := w.holdChecksRoutedReview(ctx, job, kind, refusal.message); held || holdErr != nil {
+		if handled, holdErr := w.holdChecksRoutedReview(ctx, job, kind, refusal.message); handled || holdErr != nil {
 			return holdErr
 		}
 	}
@@ -367,14 +367,19 @@ func reviewChecksGatesSkipped(reviewConfig config.ReviewConfig, payload workflow
 // when its current-head CI is still pending or GitHub could not report its
 // head or checks: either can still resolve, and a review is usually requested
 // moments after its push. A disk-guard-routed review is left to
-// undoDiskGuardRoute, which holds it the same way. It reports whether it held
-// the job.
+// undoDiskGuardRoute, which holds it the same way. It reports whether it
+// handled the refusal: it held the job, or the delivery is obsolete.
 //
 // job is the snapshot the gate decided on, read before its GitHub reads. The
 // hold sets only blocker_retry_at, as a compare-and-swap on that snapshot's
 // payload: a write that landed meanwhile (an isolation restore clearing the
 // worktree, a reroute) is re-read and the hold re-applied to it, never
-// overwritten with the stale snapshot.
+// overwritten with the stale snapshot. A re-read that finds the job claimed,
+// at a newer generation, or no longer eligible for the hold (a dispatch scan
+// moved it back to local) makes the refusal obsolete: the job is left for its
+// new owner or the next selection, never failed on the stale snapshot's
+// verdict. Only a snapshot that was never eligible returns false, so the
+// caller fails it as before.
 func (w jobWorker) holdChecksRoutedReview(ctx context.Context, job db.Job, kind, detail string) (bool, error) {
 	retryAt := time.Now().UTC().Add(diskGuardCIPendingRetryInterval)
 	event := db.JobEvent{JobID: job.ID, Kind: kind,
@@ -386,13 +391,13 @@ func (w jobWorker) holdChecksRoutedReview(ctx context.Context, job db.Job, kind,
 				return false, err
 			}
 			if current.State != string(workflow.JobQueued) || current.LifecycleGeneration != job.LifecycleGeneration {
-				return false, nil
+				return true, nil
 			}
 			job = current
 		}
 		payload, err := daemonJobPayload(job)
 		if err != nil || !payload.ReviewChecksRouted || payload.DiskGuardRouted {
-			return false, nil
+			return attempt > 0, nil
 		}
 		payload.BlockerRetryAt = retryAt.Format(time.RFC3339Nano)
 		encoded, err := json.Marshal(payload)

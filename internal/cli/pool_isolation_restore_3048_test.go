@@ -232,6 +232,52 @@ func TestChecksHoldAndIsolationRestoreKeepEachOthersWrite(t *testing.T) {
 	}
 }
 
+// #3048 review round 11: a checks refusal decided on a snapshot whose derived
+// route a dispatch scan has since removed is obsolete; the review stays
+// queued for selection instead of failing at the same generation. A snapshot
+// that was never checks-routed is still the caller's to fail.
+func TestChecksRefusalAfterRouteReturnsToLocalLeavesReviewQueued(t *testing.T) {
+	const jobID = "routed-review"
+	ctx := context.Background()
+	routed, err := json.Marshal(workflow.JobPayload{Repo: "owner/repo", ReviewChecksRouted: true, ReviewChecksRouteDerived: true, ExecProvider: config.RemoteExecProviderE2B})
+	if err != nil {
+		t.Fatal(err)
+	}
+	local, err := json.Marshal(workflow.JobPayload{Repo: "owner/repo"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := openExecBackendLedgerTestStore(t)
+	if err := store.CreateJob(ctx, db.Job{ID: jobID, Agent: "reviewer", Type: "review", State: string(workflow.JobQueued), Payload: string(routed)}); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := store.GetJob(ctx, jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpdateJobPayload(ctx, jobID, string(local)); err != nil {
+		t.Fatal(err)
+	}
+	w := jobWorker{Store: store}
+	refusal := newRemoteReviewRefusal(remoteReviewAvoidedCIPending, "ci pending")
+	if err := w.recordRemoteReviewAdmissionRefusal(ctx, snapshot, refusal); err != nil {
+		t.Fatalf("refusal: %v", err)
+	}
+	stored, err := store.GetJob(ctx, jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.State != string(workflow.JobQueued) || stored.Payload != string(local) {
+		t.Fatalf("job = %s %s; want the local review left queued and untouched", stored.State, stored.Payload)
+	}
+
+	never := snapshot
+	never.Payload = string(local)
+	if handled, err := w.holdChecksRoutedReview(ctx, never, "remote_review_admission_avoided_ci_pending", "ci pending"); err != nil || handled {
+		t.Fatalf("never-routed snapshot: handled=%v err=%v; want it left to the caller to fail", handled, err)
+	}
+}
+
 // #3048 review round 10: routing trims the blank line in front of a note that
 // opened the prompt; the undo still finds it, and keeps a copy the original
 // prompt carried.
