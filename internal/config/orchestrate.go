@@ -960,6 +960,7 @@ func LoadReviewConfig(paths Paths) (ReviewConfig, error) {
 	// background_paths waives review, so it is read strictly and any doubt
 	// about it refuses the carry too.
 	cfg.background = parseBackgroundPaths(content)
+	cfg.crossCheckReviewLevels()
 	if cfg.background.doubtful() {
 		cfg.carryRefused = true
 	}

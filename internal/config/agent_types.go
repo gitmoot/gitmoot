@@ -215,18 +215,25 @@ func validateAgentTypeAutonomyPolicy(policy string) error {
 	}
 }
 
+// stripConfigComment drops a trailing # comment, never a # inside a "basic"
+// or 'literal' TOML string: a literal glob such as 'docs/C#/**' once lost the
+// rest of its line, and with it the end of a multi-line array (#3090).
 func stripConfigComment(value string) string {
-	inString := false
+	var quote rune
 	escaped := false
 	for index, r := range value {
 		switch {
 		case escaped:
 			escaped = false
-		case r == '\\' && inString:
+		case r == '\\' && quote == '"':
 			escaped = true
-		case r == '"':
-			inString = !inString
-		case r == '#' && !inString:
+		case quote != 0:
+			if r == quote {
+				quote = 0
+			}
+		case r == '"' || r == '\'':
+			quote = r
+		case r == '#':
 			return value[:index]
 		}
 	}

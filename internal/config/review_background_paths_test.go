@@ -68,6 +68,8 @@ func TestAnUnreadableBackgroundPathsRefusesTheApprovalCarry(t *testing.T) {
 		// would add settings to the one background_paths was read from.
 		"redefined table": "[repos.\"owner/repo\".review]\nbackground_paths = [\"docs/**\"]\n[repos.\"owner/repo\".review]\nlevel = \"2\"\n",
 		"key set twice":   "[repos.\"owner/repo\".review]\nbackground_paths = [\"docs/**\"]\nlevel = \"2\"\nlevel = \"3\"\n",
+		// An inline table defines the review table as well (r3).
+		"inline table redefined": "[repos.\"owner/repo\"]\nreview = {}\n[repos.\"owner/repo\".review]\nbackground_paths = [\"docs/**\"]\n",
 	} {
 		path := writeReviewConfig(t, "[review]\ncarry_approval_across_base_merge = true\nblocking_severity = \"P1\"\n"+declaration)
 		cfg, err := LoadReviewConfig(path)
@@ -96,6 +98,53 @@ func TestAnUnreadableBackgroundPathsRefusesTheApprovalCarry(t *testing.T) {
 		}
 		if _, _, background, backgroundErr := LoadReviewLevelSettings(path, "owner/repo"); len(background) != 2 || backgroundErr != nil {
 			t.Fatalf("%s: background_paths %v (%v), want both globs", name, background, backgroundErr)
+		}
+	}
+}
+
+// #3090 r3: validity is TOML's, decided by a full decode. A # inside a
+// literal glob is not a comment, so the level after the array still applies,
+// and subtables of distinct array elements are valid, so they disable
+// nothing.
+func TestBackgroundPathsFollowTOMLSemantics(t *testing.T) {
+	path := writeReviewConfig(t, "[review]\ncarry_approval_across_base_merge = true\n[repos.\"owner/repo\".review]\nbackground_paths = ['docs/C#/**', 'docs/**']\nlevel = \"level3_required\"\n")
+	level, levelErr, background, backgroundErr := LoadReviewLevelSettings(path, "owner/repo")
+	if level != "level3_required" || levelErr != nil {
+		t.Fatalf("level %q (%v), want the explicit level3_required after a literal # glob", level, levelErr)
+	}
+	if !slices.Equal(background, []string{"docs/C#/**", "docs/**"}) || backgroundErr != nil {
+		t.Fatalf("background_paths %q (%v)", background, backgroundErr)
+	}
+
+	path = writeReviewConfig(t, "[review]\ncarry_approval_across_base_merge = true\n[[example]]\n[example.meta]\nx = 1\n[[example]]\n[example.meta]\nx = 2\n[repos.\"owner/repo\".review]\nbackground_paths = [\"docs/**\"]\n")
+	cfg, err := LoadReviewConfig(path)
+	if err != nil || !cfg.CarryApprovalAcrossBaseMerge("owner/repo") {
+		t.Fatalf("subtables of distinct array elements refused the carry (err %v)", err)
+	}
+	if _, _, background, backgroundErr := LoadReviewLevelSettings(path, "owner/repo"); !slices.Equal(background, []string{"docs/**"}) || backgroundErr != nil {
+		t.Fatalf("background_paths %q (%v), want docs/**", background, backgroundErr)
+	}
+}
+
+// A level the line loader and the TOML decode read differently is an error
+// for that repository, and its background_paths are refused with it: the
+// normal level rules decide instead of either reading.
+func TestALevelReadDifferentlyAsTOMLIsRefused(t *testing.T) {
+	for name, lineLevel := range map[string]string{"line loader missed it": "", "line loader read another": "level1_no_review"} {
+		cfg := ReviewConfig{
+			repos: map[string]reviewPolicyOverride{"owner/repo": {level: lineLevel}},
+			background: backgroundPathsPolicy{
+				repos:   map[string][]string{"owner/repo": {"docs/**"}},
+				repoErr: map[string]error{},
+				levels:  map[string]any{"owner/repo": "level3_required"},
+			},
+		}
+		cfg.crossCheckReviewLevels()
+		if level, err := cfg.ReviewLevel("owner/repo"); level != "" || err == nil {
+			t.Fatalf("%s: level %q (%v), want an error", name, level, err)
+		}
+		if background, err := cfg.ReviewBackgroundPaths("owner/repo"); background != nil || err == nil {
+			t.Fatalf("%s: background_paths %q (%v), want none and an error", name, background, err)
 		}
 	}
 }

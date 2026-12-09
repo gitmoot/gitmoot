@@ -215,10 +215,13 @@ a head JEV judged level 1 against the list too, so a list added later still
 gives it level 2; like a JEV level it is held up by an earlier, higher level.
 A push or a base change while the files are read is an error: run it again.
 An unreadable list (an invalid or empty glob, a value that is not a list of
-strings, a second declaration, a config that is not valid TOML, a table
-defined twice or a key set twice included) or one anywhere else, such as the
-global `[review]` section, prints a warning, is ignored, and also turns off
-`carry_approval_across_base_merge`.
+strings, a second declaration, or a config file that is not valid TOML by a
+full TOML decode, such as a table or key defined twice) or one anywhere else,
+such as the global `[review]` section, prints a warning, is ignored, and also
+turns off `carry_approval_across_base_merge`. Globs are matched exactly as
+written, spaces included. If a repository's `level` reads differently as TOML
+than gitmoot's line-by-line reading of it, both its level and its list are
+ignored with a warning, and the normal rules apply.
 
 A pull request's level never drops: if an earlier head of it, or an earlier
 run on the same head, was judged higher, that level holds. `reason:` then says

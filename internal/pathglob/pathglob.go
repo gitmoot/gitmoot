@@ -9,12 +9,12 @@ import (
 	"unicode/utf8"
 )
 
-// MatchAny returns the first glob in globs that matches path, if any. Blank
-// globs are skipped.
+// MatchAny returns the first glob in globs that matches path, if any. A glob
+// is matched as given: surrounding spaces are part of a decoded TOML string,
+// so only a blank entry is skipped.
 func MatchAny(path string, globs []string) (string, bool) {
 	for _, g := range globs {
-		g = strings.TrimSpace(g)
-		if g == "" {
+		if strings.TrimSpace(g) == "" {
 			continue
 		}
 		if Match(g, path) {

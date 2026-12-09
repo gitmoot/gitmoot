@@ -8,6 +8,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/BurntSushi/toml"
 	"github.com/creachadair/tomledit"
 	"github.com/creachadair/tomledit/parser"
 	"github.com/creachadair/tomledit/scanner"
@@ -31,6 +32,10 @@ type backgroundPathsPolicy struct {
 	// background_paths is declared somewhere other than directly under a
 	// [repos."owner/repo".review] table. It applies to every repository.
 	err error
+	// levels maps a repository name, as written, to the level value a full
+	// TOML decode read under its review table (nil when the file is not
+	// valid TOML): the line loader's level must agree with it.
+	levels map[string]any
 }
 
 // doubtful reports whether any declaration could not be read.
@@ -41,6 +46,15 @@ func (p backgroundPathsPolicy) doubtful() bool {
 // parseBackgroundPaths reads every background_paths declaration in content.
 func parseBackgroundPaths(content []byte) backgroundPathsPolicy {
 	policy := backgroundPathsPolicy{repos: map[string][]string{}, repoErr: map[string]error{}}
+	// Every TOML rule applies (redefined tables and keys, inline tables,
+	// subtables of array elements): a full decode decides validity, and the
+	// structural parse below only locates the declarations.
+	var decoded map[string]any
+	if _, err := toml.Decode(string(content), &decoded); err != nil {
+		policy.err = fmt.Errorf("background_paths cannot be read: the config is not valid TOML: %w", err)
+		return policy
+	}
+	policy.levels = decodedReviewLevels(decoded)
 	doc, err := tomledit.Parse(bytes.NewReader(content))
 	if err != nil {
 		policy.err = fmt.Errorf("background_paths cannot be read: the config is not valid TOML: %w", err)
@@ -53,10 +67,6 @@ func parseBackgroundPaths(content []byte) backgroundPathsPolicy {
 		if heading := section.Heading; heading != nil && heading.IsArray {
 			arrays = append(arrays, heading.Name)
 		}
-	}
-	if err := tomlRedefinition(doc, arrays); err != nil {
-		policy.err = fmt.Errorf("background_paths cannot be read: the config is not valid TOML: %w", err)
-		return policy
 	}
 	misplaced := fmt.Errorf("background_paths is set only as `background_paths = [\"glob\", ...]` directly under [repos.\"owner/repo\".review]")
 	doc.Scan(func(key parser.Key, entry *tomledit.Entry) bool {
@@ -95,39 +105,57 @@ func parseBackgroundPaths(content []byte) backgroundPathsPolicy {
 	return policy
 }
 
-// tomlRedefinition is the TOML rule tomledit's structural parse does not
-// apply: a table defined twice, or a key set twice in one table, makes the
-// document invalid. Without it a second [repos."o/r".review] could add
-// settings to a table background_paths was read from. Keys inside an array
-// of tables repeat by design and are skipped.
-func tomlRedefinition(doc *tomledit.Document, arrays []parser.Key) error {
-	tables := map[string]bool{}
-	for _, section := range doc.Sections {
-		heading := section.Heading
-		if heading == nil || heading.IsArray {
+// decodedReviewLevels is each repos."owner/repo".review level in a decoded
+// document, keyed by the repository name as written.
+func decodedReviewLevels(decoded map[string]any) map[string]any {
+	levels := map[string]any{}
+	repos, _ := decoded["repos"].(map[string]any)
+	for repo, table := range repos {
+		repoTable, _ := table.(map[string]any)
+		review, _ := repoTable["review"].(map[string]any)
+		if level, ok := review["level"]; ok {
+			levels[repo] = level
+		}
+	}
+	return levels
+}
+
+// crossCheckReviewLevels compares every repository level the line loader
+// read with the full TOML decode of the same file. A level either reader
+// saw differently (a line the loader misread, or a table it never reached)
+// is an error for that repository: its configured level and background_paths
+// are both ignored, so the normal level rules decide its pull requests.
+func (c *ReviewConfig) crossCheckReviewLevels() {
+	if c.background.levels == nil {
+		return
+	}
+	names := map[string]bool{}
+	for name := range c.background.levels {
+		names[name] = true
+	}
+	for name, override := range c.repos {
+		if override.level != "" || override.levelErr != nil {
+			names[name] = true
+		}
+	}
+	for name := range names {
+		override, seen := c.repos[name]
+		if seen && override.levelErr != nil {
 			continue
 		}
-		name := strings.Join(heading.Name, "\x00")
-		if tables[name] {
-			return fmt.Errorf("table [%s] is defined more than once", strings.Join(heading.Name, "."))
+		decoded, ok := c.background.levels[name].(string)
+		if ok && seen && strings.TrimSpace(decoded) == override.level {
+			continue
 		}
-		tables[name] = true
+		err := fmt.Errorf("level is read differently line by line and as TOML; check the [repos.%q.review] table", name)
+		if c.repos == nil {
+			c.repos = map[string]reviewPolicyOverride{}
+		}
+		override.level, override.levelErr = "", err
+		c.repos[name] = override
+		delete(c.background.repos, name)
+		c.background.repoErr[name] = err
 	}
-	keys := map[string]bool{}
-	var err error
-	doc.Scan(func(key parser.Key, entry *tomledit.Entry) bool {
-		if entry.KeyValue == nil || slices.ContainsFunc(arrays, func(array parser.Key) bool { return array.IsPrefixOf(key) }) {
-			return true
-		}
-		name := strings.Join(key, "\x00")
-		if keys[name] {
-			err = fmt.Errorf("key %s is set more than once", strings.Join(key, "."))
-			return false
-		}
-		keys[name] = true
-		return true
-	})
-	return err
 }
 
 // backgroundPathsValue decodes a background_paths value: a non-empty array

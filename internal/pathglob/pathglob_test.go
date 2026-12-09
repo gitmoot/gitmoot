@@ -29,6 +29,17 @@ func TestMatch(t *testing.T) {
 	}
 }
 
+// A decoded glob is matched as given (#3090 r3): ' docs/**' names a
+// directory with a leading space, not docs/.
+func TestMatchAnyKeepsSignificantWhitespace(t *testing.T) {
+	if g, ok := MatchAny("docs/guide.md", []string{" docs/**", "   "}); ok {
+		t.Fatalf("MatchAny matched %q", g)
+	}
+	if g, ok := MatchAny(" docs/guide.md", []string{" docs/**"}); !ok || g != " docs/**" {
+		t.Fatalf("MatchAny = %q %v, want the spaced glob", g, ok)
+	}
+}
+
 func TestValid(t *testing.T) {
 	for pattern, want := range map[string]bool{
 		"docs/**": true, "**/*.md": true, "web/[a-z]?/*.json": true, `a\*b`: true, "[^x]": true, "[a\\]]": true,
