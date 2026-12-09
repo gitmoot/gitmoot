@@ -71,40 +71,67 @@ func TestRemoteCapQueueServesTheOldestLiveWaiterFirst(t *testing.T) {
 	if got := headroomFor(q, "anysandbox", "newcomer", t0.Add(window+2*time.Second)); got != 0 {
 		t.Fatalf("a claim revived an expired place: newcomer leaves %d, want 0", got)
 	}
+
+	// A worker whose own place expired while it stalled does not reserve
+	// ahead of a live waiter that refused after it.
+	q.wait("anysandbox", "stalled", t0, t0)
+	q.claim("anysandbox", "stalled", t0, window)
+	resumed := t0.Add(remoteCapClaimHoldBound + 5*time.Minute)
+	q.wait("anysandbox", "live", t0.Add(5*time.Minute), resumed)
+	if got := headroomFor(q, "anysandbox", "stalled", resumed); got != 1 {
+		t.Fatalf("a stalled worker's expired place left room for %d, want 1 (the live waiter)", got)
+	}
 }
 
-// #3079 r2: a restarted daemon restores the cloud waiters of the previous
-// process before it reserves, so a newcomer cannot take the slot an older
-// review is waiting for. Sandboxd waits are not restored.
-func TestRestoreRemoteCapWaitersKeepsTheirPlaceAcrossARestart(t *testing.T) {
-	ctx := context.Background()
-	store := openExecBackendLedgerTestStore(t)
-	since := time.Now().Add(-time.Hour).UTC()
-	seed := func(id string, payload workflow.JobPayload) {
+// #3079 r3: a review that moves to another provider waits only in that
+// provider's line; its old place no longer holds back the old provider.
+func TestRemoteCapQueueDropsAPlaceOnAProviderItLeft(t *testing.T) {
+	t0 := time.Date(2026, 12, 9, 14, 0, 0, 0, time.UTC)
+	q := newRemoteCapQueue()
+	q.wait("anysandbox", "mover", t0, t0)
+	moved := t0.Add(time.Minute)
+	q.wait("e2b", "mover", moved, moved)
+	headroom := -1
+	stop := errors.New("probe")
+	_ = q.reserve("anysandbox", "newcomer", moved, 2*time.Minute, func(h int) error { headroom = h; return stop })
+	if headroom != 0 {
+		t.Fatalf("a review that moved to e2b still holds %d anysandbox places, want 0", headroom)
+	}
+}
+
+// #3079 r2/r3: the first dispatch scan of a scope restores the cloud waiters
+// a previous process left among exactly that scope's queued jobs, so a
+// newcomer cannot take the slot an older review is waiting for. Sandboxd
+// waits are not restored, and a later scan restores nothing again.
+func TestRestoreScopeKeepsCloudWaitersTheirPlaceAcrossARestart(t *testing.T) {
+	since := time.Now().Add(-time.Hour).UTC().Format(time.RFC3339Nano)
+	job := func(id string, payload workflow.JobPayload) db.Job {
 		t.Helper()
 		encoded, err := json.Marshal(payload)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := store.CreateJob(ctx, db.Job{ID: id, Agent: "reviewer", Type: "review", State: string(workflow.JobQueued), Payload: string(encoded)}); err != nil {
-			t.Fatal(err)
-		}
+		return db.Job{ID: id, Type: "review", State: string(workflow.JobQueued), Payload: string(encoded)}
 	}
-	seed("cloud-waiter", workflow.JobPayload{Repo: "owner/repo", RemoteCapWaitSince: since.Format(time.RFC3339Nano), RemoteCapWaitProvider: e2bAttemptProvider})
-	seed("sandboxd-waiter", workflow.JobPayload{Repo: "owner/repo", RemoteCapWaitSince: since.Format(time.RFC3339Nano), RemoteCapWaitProvider: config.RemoteExecProviderSandboxd})
-	seed("not-waiting", workflow.JobPayload{Repo: "owner/repo"})
-
+	jobs := []db.Job{
+		job("cloud-waiter", workflow.JobPayload{Repo: "owner/repo", RemoteCapWaitSince: since, RemoteCapWaitProvider: e2bAttemptProvider, RemoteCapQueueSince: since}),
+		job("sandboxd-waiter", workflow.JobPayload{Repo: "owner/repo", RemoteCapWaitSince: since, RemoteCapWaitProvider: config.RemoteExecProviderSandboxd, RemoteCapQueueSince: since}),
+		job("not-waiting", workflow.JobPayload{Repo: "owner/repo"}),
+	}
 	q := newRemoteCapQueue()
 	now := time.Now()
-	n, err := restoreRemoteCapWaiters(ctx, store, q, now)
-	if err != nil || n != 1 {
-		t.Fatalf("restored %d (%v), want only the cloud waiter", n, err)
+	if n := q.restoreScope("owner/repo\x00", jobs, now); n != 1 {
+		t.Fatalf("restored %d, want only the cloud waiter", n)
 	}
 	headroom := -1
 	stop := errors.New("probe")
 	_ = q.reserve(e2bAttemptProvider, "newcomer", now, remoteReviewCapWaitLiveWindow(), func(h int) error { headroom = h; return stop })
 	if headroom != 1 {
 		t.Fatalf("newcomer after restart leaves %d places, want 1 for the restored waiter", headroom)
+	}
+	q.leaveAll("cloud-waiter")
+	if n := q.restoreScope("owner/repo\x00", jobs, now); n != 0 {
+		t.Fatalf("a second scan of the scope restored %d, want 0", n)
 	}
 }
 
@@ -125,5 +152,33 @@ func TestLedgerProvisionLeavesTheLastSlotToAnOlderWaiter(t *testing.T) {
 	}
 	if _, err := backend.Provision(ctx, execbackend.JobScope{JobID: "job-waiting", TTL: time.Hour}); err != nil {
 		t.Fatalf("oldest waiter refused the free slot: %v", err)
+	}
+}
+
+// #3079 r3: the dispatch scan restores waiters from exactly its scope: a
+// review of a repository this pass does not dispatch holds no place.
+func TestDispatchScanRestoresOnlyItsScopesCapWaiters(t *testing.T) {
+	const provider = "restore-scope-test-cloud"
+	ctx, worker := queuedListingFixture(t, 0, 0)
+	since := time.Now().Add(-time.Hour).UTC().Format(time.RFC3339Nano)
+	for _, repo := range []string{"owner/cap-restore-in", "owner/cap-restore-out"} {
+		payload, err := json.Marshal(workflow.JobPayload{Repo: repo, RemoteCapWaitSince: since, RemoteCapWaitProvider: provider, RemoteCapQueueSince: since})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := worker.Store.CreateJobWithEvent(ctx, db.Job{ID: repo + "-waiter", Agent: "worker", Type: "ask", State: string(workflow.JobQueued), Payload: string(payload)},
+			db.JobEvent{Kind: string(workflow.JobQueued), Message: "seed"}); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { remoteCapWaiters.leaveAll(repo + "-waiter") })
+	}
+	if _, err := listPendingQueuedJobs(ctx, worker, "owner/cap-restore-in", "", true); err != nil {
+		t.Fatal(err)
+	}
+	headroom := -1
+	stop := errors.New("probe")
+	_ = remoteCapWaiters.reserve(provider, "newcomer", time.Now(), remoteReviewCapWaitLiveWindow(), func(h int) error { headroom = h; return stop })
+	if headroom != 1 {
+		t.Fatalf("after one in-scope scan a newcomer leaves %d places, want 1: the in-scope waiter only", headroom)
 	}
 }

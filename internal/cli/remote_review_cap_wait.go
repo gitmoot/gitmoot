@@ -79,7 +79,7 @@ func (w jobWorker) waitForRemoteReviewCapacity(ctx context.Context, job db.Job, 
 	}
 	waited := now.Sub(since)
 	if waited >= bound {
-		remoteCapWaiters.leave(provider, job.ID)
+		remoteCapWaiters.leaveAll(job.ID)
 		return false, fmt.Errorf("remote review waited %s for %s capacity, its bound (the job timeout %s), and the provider cap is still full: %w",
 			waited.Round(time.Second), provider, bound, cause)
 	}
@@ -88,9 +88,19 @@ func (w jobWorker) waitForRemoteReviewCapacity(ctx context.Context, job db.Job, 
 		retryAt = deadline
 	}
 	payload.RemoteCapWaitSince = since.Format(time.RFC3339Nano)
-	payload.RemoteCapWaitProvider = ""
+	// The place in line dates from the first refusal on this provider, not
+	// from the whole wait: a review moved to another provider competes there
+	// from its first refusal there.
+	queueSince := now
+	if strings.TrimSpace(payload.RemoteCapWaitProvider) == provider {
+		if parsed, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(payload.RemoteCapQueueSince)); err == nil {
+			queueSince = parsed
+		}
+	}
+	payload.RemoteCapWaitProvider, payload.RemoteCapQueueSince = "", ""
 	if !sandboxd {
 		payload.RemoteCapWaitProvider = provider
+		payload.RemoteCapQueueSince = queueSince.Format(time.RFC3339Nano)
 	}
 	payload.BlockerRetryAt = retryAt.Format(time.RFC3339Nano)
 	encoded, err := json.Marshal(payload)
@@ -107,12 +117,13 @@ func (w jobWorker) waitForRemoteReviewCapacity(ctx context.Context, job db.Job, 
 	if err != nil || !moved {
 		return false, nil
 	}
-	// Its place in line dates from the first refusal, so it survives the
-	// requeue and a daemon restart (the payload keeps the start and the
-	// provider). Sandboxd reservations do not consume cloud places, so their
-	// waits stay out of the queue.
+	// Its place survives the requeue and a daemon restart (the payload keeps
+	// the provider and the place's start). Sandboxd reservations do not
+	// consume cloud places, so their waits stay out of the queue.
 	if !sandboxd {
-		remoteCapWaiters.wait(provider, job.ID, since, now)
+		remoteCapWaiters.wait(provider, job.ID, queueSince, now)
+	} else {
+		remoteCapWaiters.leaveAll(job.ID)
 	}
 	writeLine(w.Stdout, "job %s: %s capacity full, review queued until %s: %v", job.ID, provider, retryAt.Format(time.RFC3339), cause)
 	return true, nil
@@ -150,6 +161,7 @@ func (w jobWorker) clearRemoteReviewCapWait(ctx context.Context, job db.Job, pro
 	}
 	payload.RemoteCapWaitSince = ""
 	payload.RemoteCapWaitProvider = ""
+	payload.RemoteCapQueueSince = ""
 	payload.BlockerRetryAt = ""
 	encoded, err := json.Marshal(payload)
 	if err != nil {

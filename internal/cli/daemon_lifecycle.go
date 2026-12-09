@@ -1545,17 +1545,6 @@ func daemonRunStartupReconcile(ctx context.Context, home string, argv []string, 
 			writeLine(stdout, "read-only seat temp sweep: %v", err)
 		}
 	}
-	// Before the supervisor reserves anything, give back the cloud cap places
-	// of reviews the previous process left waiting (#3079).
-	if err := withStore(home, func(store *db.Store) error {
-		n, err := restoreRemoteCapWaiters(ctx, store, remoteCapWaiters, remoteReviewCapWaitNow())
-		if n > 0 {
-			writeLine(stdout, "restored %d remote cap waiter place(s)", n)
-		}
-		return err
-	}); err != nil {
-		writeLine(stdout, "restore remote cap waiters: %v", err)
-	}
 	return cleanup
 }
 

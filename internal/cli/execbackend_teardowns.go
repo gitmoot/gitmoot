@@ -33,12 +33,6 @@ func (s *execBackendAttemptSet) remove(key db.ExecBackendAttemptKey) {
 	s.keys[key]--
 }
 
-func (s *execBackendAttemptSet) has(key db.ExecBackendAttemptKey) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.keys[key] > 0
-}
-
 // tryAdd adds key only when no teardown of it is in flight, and reports
 // whether it did: the reaper's claim on retrying a failed teardown.
 func (s *execBackendAttemptSet) tryAdd(key db.ExecBackendAttemptKey) bool {

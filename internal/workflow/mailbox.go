@@ -409,9 +409,12 @@ type JobPayload struct {
 	// from this instant; it is cleared once the review provisions.
 	RemoteCapWaitSince string `json:"remote_cap_wait_since,omitempty"`
 	// RemoteCapWaitProvider is the cloud provider whose cap that review waits
-	// on, so a restarted daemon restores its place in line before admitting
-	// newer reviews (#3079). Sandboxd waits are not ordered and leave it empty.
+	// on, and RemoteCapQueueSince its first refusal there: its place in that
+	// provider's line, which a restarted daemon restores before admitting
+	// newer reviews (#3079). Sandboxd waits are not ordered and leave both
+	// empty.
 	RemoteCapWaitProvider string `json:"remote_cap_wait_provider,omitempty"`
+	RemoteCapQueueSince   string `json:"remote_cap_queue_since,omitempty"`
 	// DiskGuardRouted marks a review the disk guard switched to the remote
 	// backend while local disk was low ([disk_guard] remote_reviews). Any
 	// refusal of that remote run puts it back to waiting locally instead of
