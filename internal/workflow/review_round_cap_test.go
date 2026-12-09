@@ -997,7 +997,8 @@ func TestReviewStopRoundFilingDoesNotDischargeAnotherActiveReviewsOpenRow(t *tes
 			store, uid := setup(t, tc.yOutput, tc.yFiler, tc.yLedger)
 			setMergeGateJobTimestamps(t, store, "stop-x", sameSecond)
 			setMergeGateJobTimestamps(t, store, "stop-y", sameSecond)
-			requireLedgerRefusal(t, stopRoundGateAt(t, store, head, "P1"), uid, "active Y holds uid open at the head")
+			// #3084: Y's open row is a P2, which holds only under a P2 bar.
+			requireLedgerRefusal(t, stopRoundGateAt(t, store, head, "P2"), uid, "active Y holds uid open at the head")
 		})
 	}
 	t.Run("superseded Y merges", func(t *testing.T) {

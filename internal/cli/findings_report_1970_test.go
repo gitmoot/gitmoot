@@ -157,7 +157,7 @@ func TestFindingsReportSaysStaleOpenFindingsStillBlock(t *testing.T) {
 	//
 	// It now asserts the part that DIFFERS between the two rules. Re-pinning the
 	// new full sentence would reproduce the defect one wording later.
-	if !strings.Contains(output, "OPEN P1 and P2 findings block a merge at every later head") {
+	if !strings.Contains(output, "OPEN findings at or above the repository's blocking_severity block a merge at every later") {
 		t.Fatalf("report does not say a stale open P1/P2 still blocks, so its largest column reads as expired:\n%s", output)
 	}
 	if !strings.Contains(output, "does not hold the merge") {

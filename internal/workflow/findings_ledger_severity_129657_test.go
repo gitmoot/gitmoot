@@ -97,7 +97,7 @@ func TestP3BesideAP1StillBlocksOnTheP1(t *testing.T) {
 // direction that loses obligations.
 func TestAnUnrecognisedSeverityStillBlocks(t *testing.T) {
 	for _, severity := range []string{"", "   ", "p4", "minor", "NIT", "critical"} {
-		if !obligationSeverityBlocks(severity) {
+		if !obligationSeverityBlocks(severity, "P1") {
 			t.Errorf("severity %q does not block; an unrecognised label is a merge bypass", severity)
 		}
 	}
@@ -125,7 +125,7 @@ func TestP0BlocksEndToEnd(t *testing.T) {
 // it having always done so.
 func TestP3ExemptionToleratesCaseAndSpace(t *testing.T) {
 	for _, severity := range []string{"P3", "p3", " P3 ", "\tp3\n"} {
-		if obligationSeverityBlocks(severity) {
+		if obligationSeverityBlocks(severity, "") {
 			t.Errorf("severity %q blocked; note 129657 exempts P3 however it is spelled", severity)
 		}
 	}
@@ -347,8 +347,13 @@ func TestTheObligationBriefStatesTheSeverityRule(t *testing.T) {
 	if strings.TrimSpace(brief) == "" {
 		t.Fatal("no brief produced, so this test cannot check what it says")
 	}
-	if !strings.Contains(brief, "every P1 and P2") {
+	if !strings.Contains(brief, "every P0, P1 and P2 carries") {
 		t.Fatalf("the brief does not name the blocking set, so a reviewer cannot know what holds the merge:\n%s", brief)
+	}
+	// #3084: the named set follows the repository's blocking_severity.
+	engine.ReviewBlockingSeverity = func(string) string { return "P1" }
+	if p1 := engine.ledgerObligationBrief(ctx, "gitmoot/gitmoot", 7012, head, "task-7012"); !strings.Contains(p1, "every P0 and P1 carries") {
+		t.Fatalf("under blocking_severity P1 the brief still names another set:\n%s", p1)
 	}
 	if !strings.Contains(brief, "does not hold the merge") {
 		t.Fatalf("the brief does not say a P3 cannot block, which is the rule the gate now enforces:\n%s", brief)
@@ -356,5 +361,47 @@ func TestTheObligationBriefStatesTheSeverityRule(t *testing.T) {
 	// AND IT MUST NOT TELL THEM A P3 IS FREE TO IGNORE.
 	if !strings.Contains(brief, "still worth") {
 		t.Fatalf("the brief stops asking for P3 answers entirely; reported-not-blocking is not the same as retired:\n%s", brief)
+	}
+}
+
+// #3084 (owner decision 645756): an obligation below the repository's
+// blocking_severity no longer holds the merge, the same rule a verdict
+// follows. Blank or unknown severities still block under any threshold, and
+// an unset or unknown threshold keeps the historical P3-only exemption.
+func TestObligationSeverityFollowsTheBlockingThreshold(t *testing.T) {
+	for _, tc := range []struct {
+		severity, threshold string
+		blocks              bool
+	}{
+		{"P2", "P1", false},
+		{"p2", "p1", false},
+		{"P1", "P1", true},
+		{"P0", "P1", true},
+		{"P2", "P2", true},
+		{"P2", "", true},
+		{"P2", "bogus", true},
+		{"P1", "P0", false},
+		{"", "P1", true},
+		{"minor", "P0", true},
+		{"P3", "P3", false},
+	} {
+		if got := obligationSeverityBlocks(tc.severity, tc.threshold); got != tc.blocks {
+			t.Errorf("obligationSeverityBlocks(%q, %q) = %v, want %v", tc.severity, tc.threshold, got, tc.blocks)
+		}
+	}
+}
+
+// End to end: an open P2 obligation holds a blocking_severity = "P2" pull
+// request and does not hold a "P1" one.
+func TestAP2ObligationHoldsOnlyUnderAP2Threshold(t *testing.T) {
+	ctx := context.Background()
+	store := openEngineStore(t)
+	oldHead, head := strings.Repeat("9", 40), strings.Repeat("0", 40)
+	seedFinding(t, store, 7084, oldHead, "F-1", "P2")
+	if err := EnsureLedgerObligationsObserved(ctx, store, "gitmoot/gitmoot", 7084, head, LedgerScope{TaskID: "task-7084", BlockingSeverity: "P2"}, nil); err == nil {
+		t.Fatal("a P2 obligation did not hold the merge under blocking_severity P2")
+	}
+	if err := EnsureLedgerObligationsObserved(ctx, store, "gitmoot/gitmoot", 7084, head, LedgerScope{TaskID: "task-7084", BlockingSeverity: "P1"}, nil); err != nil {
+		t.Fatalf("a P2 obligation held the merge under blocking_severity P1: %v", err)
 	}
 }

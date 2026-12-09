@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/gitmoot/gitmoot/internal/db"
+	"github.com/gitmoot/gitmoot/internal/reviewseverity"
 )
 
 // The #1822 findings-ledger acceptance invariant.
@@ -133,6 +134,10 @@ type LedgerScope struct {
 	// so the gate passes DATA and the ledger, which already holds the store, does
 	// the writing.
 	TaskID string
+	// BlockingSeverity is the repository's [review] blocking_severity: an
+	// obligation below it is reported and does not hold the merge (#3084).
+	// Empty keeps the historical threshold, where only P3 is exempt.
+	BlockingSeverity string
 	// Degraded overrides the default task-event recording, for tests.
 	Degraded func(note string)
 }
@@ -483,8 +488,9 @@ func EnsureLedgerObligationsObserved(ctx context.Context, store *db.Store, repo 
 		return nil
 	}
 	// SEVERITY DECIDES WHETHER AN OBLIGATION HOLDS THE MERGE, NOT WHETHER IT
-	// EXISTS (owner decision, workflow note 129657). P1 and P2 hold. P3 is
-	// REPORTED and does not hold.
+	// EXISTS (owner decision, workflow note 129657). Severities at or above the
+	// repository's blocking_severity hold (#3084); P3 never does. The rest are
+	// REPORTED and do not hold.
 	//
 	// The split is here, at the blocking boundary, and NOT in
 	// LedgerObligationsAtHead - so `gitmoot findings` and every other reader
@@ -493,7 +499,7 @@ func EnsureLedgerObligationsObserved(ctx context.Context, store *db.Store, repo 
 	// different and worse change than the one that was ruled.
 	var blocking, reported []LedgerObligation
 	for _, obligation := range pending {
-		if obligationSeverityBlocks(obligation.Severity) {
+		if obligationSeverityBlocks(obligation.Severity, scope.BlockingSeverity) {
 			blocking = append(blocking, obligation)
 			continue
 		}
@@ -522,8 +528,8 @@ func EnsureLedgerObligationsObserved(ctx context.Context, store *db.Store, repo 
 			_ = store.AddTaskEvent(ctx, db.TaskEvent{
 				TaskID: taskID,
 				Kind:   "findings_ledger_reported_not_blocking",
-				Reason: fmt.Sprintf("%d finding(s) at head %s do not hold the merge under note 129657: %s",
-					len(reported), shortHead(headSHA), namedObligations(reported)),
+				Reason: fmt.Sprintf("%d finding(s) at head %s do not hold the merge: below blocking_severity %s, or P3 (note 129657, #3084): %s",
+					len(reported), shortHead(headSHA), normalizedReviewBlockingSeverity(scope.BlockingSeverity), namedObligations(reported)),
 			})
 		}
 	}
@@ -569,31 +575,48 @@ func shortHead(head string) string {
 }
 
 // obligationSeverityBlocks decides whether an outstanding obligation HOLDS the
-// merge. Owner decision, workflow note 129657: P1 and P2 hold, P3 does not.
+// merge under the repository's blocking threshold. Owner decision, workflow
+// note 129657: P3 never holds. Owner decision 645756 (#3084): an obligation
+// ranked below the repository's blocking_severity does not hold either, the
+// same rule a verdict follows, so a P2 under blocking_severity = "P1" no
+// longer brings a passed pull request back for another round.
 //
 // DEFAULT-DENY, AND THE STORE IS WHY RATHER THAN THE PRINCIPLE. 44 of the 1,015
 // recorded observations carry an EMPTY severity. If "not P1 and not P2" meant
 // "does not block", every one of those would become a free pass, and so would
 // any future typo or new label - a merge bypass created by a spelling. Only a
-// severity that is RECOGNISED and RANKED BELOW P2 stops holding the merge;
-// everything else, including the unrecognised and the blank, still blocks.
+// severity that is RECOGNISED and RANKED BELOW the threshold stops holding
+// the merge; everything else, including the unrecognised and the blank, still
+// blocks, and so does every recognised severity under an unrecognised
+// threshold (the historical P3 one applies).
 //
-// ONLY "P3" IS EXEMPT, AND P4/P5 ARE DELIBERATELY NOT. An earlier draft exempted
-// them too; neither exists in the store (the vocabulary is P1 318, P2 414,
-// P3 239, empty 44) and the ruling named P3. Exempting a label nobody uses is a
-// bypass waiting for someone to start using it.
-//
-// AND THE BLANKS ARE LEFT BLOCKING ON PURPOSE. Reading "P1 and P2 only" as
-// "nothing else blocks" would silently RELAX 44 existing rows, which is a wider
-// change than the one ruled and in the direction that loses obligations. The
-// ruling's subject was P3, so P3 is what changed.
-func obligationSeverityBlocks(severity string) bool {
-	switch strings.ToUpper(strings.TrimSpace(severity)) {
-	case "P3":
+// P4/P5 ARE DELIBERATELY NOT EXEMPT: neither exists in the store (the
+// vocabulary is P1 318, P2 414, P3 239, empty 44). Exempting a label nobody
+// uses is a bypass waiting for someone to start using it.
+func obligationSeverityBlocks(severity, threshold string) bool {
+	normalized := strings.ToUpper(strings.TrimSpace(severity))
+	if normalized == reviewseverity.P3 {
 		return false
-	default:
+	}
+	if _, recognised := reviewseverity.Rank(normalized); !recognised {
 		return true
 	}
+	return reviewseverity.Blocks(normalized, normalizedReviewBlockingSeverity(threshold))
+}
+
+// obligationBlockingSet names the severities that hold the merge under
+// threshold, for the sentences that state the rule ("P0, P1 and P2").
+func obligationBlockingSet(threshold string) string {
+	var held []string
+	for _, severity := range reviewseverity.Values {
+		if obligationSeverityBlocks(severity, threshold) {
+			held = append(held, severity)
+		}
+	}
+	if len(held) <= 1 {
+		return strings.Join(held, "")
+	}
+	return strings.Join(held[:len(held)-1], ", ") + " and " + held[len(held)-1]
 }
 
 // namedObligations renders obligations for an operator-facing line.

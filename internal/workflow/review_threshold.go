@@ -49,6 +49,28 @@ func effectiveReviewDecision(result *AgentResult, blockingSeverity string) strin
 	return decision
 }
 
+// reviewDecisionLabel is how a notification announces a verdict: the recorded
+// decision, except that a changes_requested the engine folded to an approval
+// reads "approved (folded from changes_requested: <reason>)", as the awaited
+// fact does (#2925). A bare changes_requested for a verdict the gate already
+// passed sent seats into fix rounds nobody needed (#3084); a bare approved
+// would hide the reviewer's word (#1945). The label names both.
+func reviewDecisionLabel(result *AgentResult, blockingSeverity string) string {
+	if result == nil {
+		return ""
+	}
+	decision := strings.TrimSpace(result.Decision)
+	if decision != "changes_requested" || effectiveReviewDecision(result, blockingSeverity) != "approved" {
+		return decision
+	}
+	capped := result.RoundCap != nil
+	stopRound := capped && result.RoundCap.Stop > 0
+	return "approved (folded from changes_requested: " + reviewseverity.FoldReason(
+		strings.ToUpper(strings.TrimSpace(result.Severity)), capped, stopRound,
+		strings.ToUpper(strings.TrimSpace(roundCapSeverity(result.RoundCap))),
+		normalizedReviewBlockingSeverity(blockingSeverity)) + ")"
+}
+
 func roundCapSeverity(stamp *ReviewRoundCap) string {
 	if stamp == nil {
 		return ""

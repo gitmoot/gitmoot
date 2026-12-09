@@ -665,6 +665,54 @@ func TestCarryRefusesARetargetedPullRequest(t *testing.T) {
 	})
 }
 
+// #3084 r2: an approval is not carried past an open P2 even under a P1
+// threshold. A carry outlives the policy it was recorded under, so it keeps
+// the fixed P0-P2 rule: a threshold raised later can never make a recorded
+// carry stale, which leaves no carry to revoke.
+func TestCarryIsNotRecordedPastAnOpenP2UnderALowerThreshold(t *testing.T) {
+	ctx := context.Background()
+	// The ledger keys on real head SHAs, so this builds carryFixture's pull
+	// request with hexadecimal heads.
+	headOne, headTwo := strings.Repeat("1", 40), strings.Repeat("2", 40)
+	store, engine := reviewRefanoutFixture(t)
+	insertPriorReviewResult(t, store, "prior-review", headOne, testedApproval)
+	engine.ReviewChangedFiles = func(_ context.Context, _ string, _ int, _ string, prev, head string) (ReviewScopeDiff, error) {
+		if prev == headOne && head == headTwo {
+			return ReviewScopeDiff{MergeBase: "mb-two", BaseMoved: true, OwnFiles: []string{"own/y.go"}, ModesProven: true}, nil
+		}
+		return ReviewScopeDiff{}, ReviewScopeUnavailableError{Reason: "not ancestor"}
+	}
+	engine.CarryApprovalAllowed = func(string) bool { return true }
+	engine.PullRequestRetargeted = func(context.Context, string, int) (bool, error) { return false, nil }
+	engine.CarriedStatus = NewCarriedStatusMemo()
+	var posts []string
+	engine.PostReviewLevel = func(_ context.Context, _ string, _ int, head string, _ string) bool {
+		posts = append(posts, head)
+		return true
+	}
+	engine.MergeGate = &fakeMergeGate{decision: MergeDecision{Deferred: true}}
+	engine.ReviewBlockingSeverity = func(string) string { return "P1" }
+	seedFinding(t, store, 1678, headOne, "F-1", "P2")
+
+	if err := engine.CarryApprovalOnObservedHead(ctx, "gitmoot/gitmoot", 1678, "main", headTwo); err != nil {
+		t.Fatal(err)
+	}
+	if err := engine.ReconcileCarriedApprovalStatus(ctx, "gitmoot/gitmoot", 1678, "main", headTwo); err != nil {
+		t.Fatal(err)
+	}
+	jobs, err := store.ListReviewJobsForPullRequest(ctx, "gitmoot/gitmoot", 1678)
+	if err != nil {
+		t.Fatal(err)
+	}
+	approval, err := ReviewApprovalAtHeadOrCarried(ctx, jobs, "gitmoot/gitmoot", 1678, headTwo, "", store.ListJobEvents)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if approval.Approved || approval.CarriedFrom != "" {
+		t.Fatalf("approval at head two = %+v, want no carry past the open P2", approval)
+	}
+}
+
 // engineWithFreshMemo is engine with a fresh carried-status memo, as after a
 // daemon restart.
 func engineWithFreshMemo(engine Engine) Engine {

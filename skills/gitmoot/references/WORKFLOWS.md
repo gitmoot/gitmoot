@@ -226,11 +226,14 @@ re-run it.
    review on the CLI or in a PR comment). When instead the last verdict
    approved that head (a whole-head approval whose `tests_run` is not empty,
    with nothing unsettled or blocking at it) and the repository opted in, the
-   approval carries to the new head. The opt-in is per repository and off by
-   default:
+   approval carries to the new head. The opt-in is off by default, and is
+   set for one repository or for every repository:
 
    ```toml
    [repos."owner/repo".review]
+   carry_approval_across_base_merge = true
+
+   [review]                                   # every repository
    carry_approval_across_base_merge = true
    ```
 
@@ -239,18 +242,18 @@ re-run it.
    repository's name exactly as gitmoot registers it (the same section the
    rest of that repository's review policy, such as `blocking_severity`, is
    read from); a `false` wins over a `true`, whether under another
-   capitalization of the name or earlier in the same section. The
-   key is refused in the global `[review]` section, and the carry is off for
+   capitalization of the name, earlier in the same section, or in a
+   repository's section against the global `true`. The carry is off for
    every repository while the review config has any invalid declaration (a
    value that is not a boolean, a bad `blocking_severity`, `execution` or
    `level` even when a later line fixes it, a `level` in the global
    `[review]` section, a line without `=`, a config file gitmoot's TOML
    parser rejects, or `carry_approval_across_base_merge` in any other shape
-   than a boolean in a `repos."owner/repo".review` table: a table, dotted
-   path, array element or table array), so a broken config never carries. The
+   than a boolean in `[review]` or a `repos."owner/repo".review` table: a
+   table, dotted path, array element or table array), so a broken config never carries. The
    declarations are also decoded by that parser, so quoted or escaped keys,
    inline tables and `#` inside strings cannot hide a `false`; the opt-in
-   needs a `true` under the exact registered name in both readings. Turning the opt-in off also revokes carries
+   needs a `true` under the exact registered name (or in `[review]`) in both readings. Turning the opt-in off also revokes carries
    already recorded. The carry runs when the daemon's PR watcher
    sees the new head of a same-repository pull request (fork pull requests
    never carry: the watcher's per-head steps skip a head branch outside the

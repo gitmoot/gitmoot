@@ -112,29 +112,19 @@ func (e Engine) mailbox() Mailbox {
 					event.Cause = events.EventCauseReviewVerdict
 					wakeTargetRole = owner
 					event.PullRequest = payload.PullRequest
-					// #1945: THE WAKE ANNOUNCES THE REVIEWER'S RECORDED DECISION, NOT
-					// THE GATE'S TRANSFORMED ONE. `decision` above is
-					// threshold-adjusted, and that adjustment is correct for the merge
-					// gate: a changes_requested whose severity is below the repository
-					// bar does not block a merge. It is NOT correct for a human
-					// notification. review_threshold.go:42 folds changes_requested to
-					// "approved" when the severity does not block, so the wake told a
-					// coordinator `approved` for a job row that records
-					// changes_requested. Measured twice on #1943, hours apart, with
-					// distinct reviewer payload shapes. `approved` is precisely the
-					// word that suppresses the reflex to reread the row.
+					// #1945: THE WAKE NEVER ANNOUNCES A BARE "approved" FOR A
+					// RECORDED changes_requested: that word suppressed the reflex
+					// to reread the row. #3084: nor a bare "changes_requested"
+					// for a verdict the gate already passed, which sent seats
+					// into fix rounds nobody needed (141 runs after P2/P3-only
+					// verdicts and 205 after folds, Dec 1-9). A folded verdict
+					// announces "approved (folded from changes_requested:
+					// <reason>)", the awaited fact's label (#2925), naming both.
 					//
 					// ONLY THE ANNOUNCED VALUE CHANGES. Admission above and the
-					// changes_requested retargeting below deliberately keep the
-					// threshold-effective decision: which wake fires, and who
-					// receives it, are gate concerns and are not this defect. The
-					// only divergence the transform can produce is
-					// changes_requested -> approved, so whenever admission passes the
-					// recorded word is also one of the two admitted words; there is
-					// no input where this widens the wake vocabulary, and
-					// TestReviewVerdictWakeVocabularyStaysTwoWords pins that rather
-					// than a defensive branch that no mutant could kill.
-					event.ReviewDecision = strings.TrimSpace(payload.Result.Decision)
+					// changes_requested retargeting below keep the
+					// threshold-effective decision.
+					event.ReviewDecision = reviewDecisionLabel(payload.Result, e.reviewBlockingSeverity(payload.Repo))
 					if decision == "changes_requested" {
 						// Sender is a transport or agent identity, not necessarily a
 						// routable org role. ActingOrgRole is the persisted requester
