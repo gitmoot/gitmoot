@@ -994,6 +994,9 @@ func (w jobWorker) run(ctx context.Context, job db.Job) (returnErr error) {
 		if errors.Is(admissionErr, errRemoteReviewAdmissionCancelled) {
 			return nil
 		}
+		if errors.Is(admissionErr, errRemoteReviewDeliveryStale) {
+			return returnStaleRemoteReviewDelivery(ctx, job)
+		}
 		return w.recordRemoteReviewAdmissionRefusal(ctx, job, admissionErr)
 	}
 	runCtx := ctx

@@ -185,17 +185,69 @@ func TestChecksRoutedReviewKeepsTheRemoteGates(t *testing.T) {
 		f.run(t)
 		f.assertRefusedBeforeProvision(t, remoteReviewAvoidedStale, 0)
 	})
+
+	// #3048 review round 12: a dispatch scan that removes the route while the
+	// checks are read makes every verdict on the read payload stale. Red CI
+	// does not fail the now-local review, and green CI does not provision the
+	// old route's provider; the review stays queued for selection.
+	for name, checks := range map[string][]github.PullRequestCheck{
+		"red CI after the route is removed leaves the review queued":   {{Name: "build", State: "failure", Bucket: "fail"}},
+		"green CI after the route is removed leaves the review queued": {{Name: "build", State: "success"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := checksRoutedAdmissionFixture(t, "")
+			forge := &checksByRef3048{stub: f.github, checks: map[string][]github.PullRequestCheck{f.head: checks}}
+			forge.duringChecks = func() {
+				job, err := f.store.GetJob(f.ctx, f.job.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				payload, err := daemonJobPayload(job)
+				if err != nil {
+					t.Fatal(err)
+				}
+				clearDerivedReviewChecksRoute(&payload)
+				payload.ReviewChecksRouted = false
+				encoded, err := json.Marshal(payload)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := f.store.UpdateJobPayload(f.ctx, f.job.ID, string(encoded)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			f.worker.ReviewAdmissionGitHubFactory = func(string) remoteReviewAdmissionGitHub { return forge }
+			f.run(t)
+			if f.factoryCalls != 0 || f.backend.provisionCalls != 0 {
+				t.Fatalf("backend factory/provider calls = %d/%d, want 0/0", f.factoryCalls, f.backend.provisionCalls)
+			}
+			job := f.requireJobState(t, string(workflow.JobQueued))
+			if payload, err := daemonJobPayload(job); err != nil || payload.ReviewChecksRouted {
+				t.Fatalf("payload = %+v, %v; want the local route kept", payload, err)
+			}
+			events, err := f.store.ListJobEvents(f.ctx, f.job.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, event := range events {
+				if strings.HasPrefix(event.Kind, "remote_review_admission_avoided_") {
+					t.Fatalf("event %q recorded a refusal about the removed route", event.Kind)
+				}
+			}
+		})
+	}
 }
 
 // checksByRef3048 serves each commit's own check runs and, for every commit,
 // statuses; it records the refs whose checks were read. moveHeadTo, when set,
 // moves the pull request's head while its checks are being read.
 type checksByRef3048 struct {
-	stub       *remoteReviewAdmissionGitHubStub
-	checks     map[string][]github.PullRequestCheck
-	statuses   []github.CommitStatus
-	refs       []string
-	moveHeadTo string
+	stub         *remoteReviewAdmissionGitHubStub
+	checks       map[string][]github.PullRequestCheck
+	statuses     []github.CommitStatus
+	refs         []string
+	moveHeadTo   string
+	duringChecks func()
 }
 
 func (f *checksByRef3048) GetPullRequest(ctx context.Context, repo github.Repository, number int64) (github.PullRequest, error) {
@@ -206,6 +258,9 @@ func (f *checksByRef3048) ListCheckRunsForRef(_ context.Context, _ github.Reposi
 	f.refs = append(f.refs, ref)
 	if f.moveHeadTo != "" {
 		f.stub.pull.HeadSHA = f.moveHeadTo
+	}
+	if f.duringChecks != nil {
+		f.duringChecks()
 	}
 	return f.checks[ref], nil
 }

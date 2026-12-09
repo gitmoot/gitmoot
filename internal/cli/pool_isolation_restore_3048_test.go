@@ -212,8 +212,8 @@ func TestChecksHoldAndIsolationRestoreKeepEachOthersWrite(t *testing.T) {
 		if restoreFirst {
 			restore()
 		}
-		if held, err := (jobWorker{Store: store}).holdChecksRoutedReview(ctx, snapshot, "remote_review_admission_avoided_ci_pending", "ci pending"); err != nil || !held {
-			t.Fatalf("restoreFirst=%v: hold: held=%v err=%v", restoreFirst, held, err)
+		if outcome, err := (jobWorker{Store: store}).holdChecksRoutedReview(ctx, snapshot, "remote_review_admission_avoided_ci_pending", "ci pending"); err != nil || outcome != checksHoldHeld {
+			t.Fatalf("restoreFirst=%v: hold: outcome=%v err=%v", restoreFirst, outcome, err)
 		}
 		if !restoreFirst {
 			restore()
@@ -273,8 +273,8 @@ func TestChecksRefusalAfterRouteReturnsToLocalLeavesReviewQueued(t *testing.T) {
 
 	never := snapshot
 	never.Payload = string(local)
-	if handled, err := w.holdChecksRoutedReview(ctx, never, "remote_review_admission_avoided_ci_pending", "ci pending"); err != nil || handled {
-		t.Fatalf("never-routed snapshot: handled=%v err=%v; want it left to the caller to fail", handled, err)
+	if outcome, err := w.holdChecksRoutedReview(ctx, never, "remote_review_admission_avoided_ci_pending", "ci pending"); err != nil || outcome != checksHoldIneligible {
+		t.Fatalf("never-routed snapshot: outcome=%v err=%v; want it left to the caller to fail", outcome, err)
 	}
 }
 

@@ -1572,6 +1572,20 @@ func (s *Store) TransitionJobStateWithEvent(ctx context.Context, id string, from
 // transition and the follow-up leaves a marker a later sweep can rediscover
 // rather than a silently half-finished settlement.
 func (s *Store) TransitionJobStateWithEventAtGeneration(ctx context.Context, id string, from string, fromGeneration int64, to string, event JobEvent, additionalEvents ...JobEvent) (bool, error) {
+	return s.transitionJobStateAtGeneration(ctx, id, from, fromGeneration, nil, to, event, additionalEvents...)
+}
+
+// TransitionQueuedJobIfPayloadUnchanged is TransitionJobStateWithEventAtGeneration
+// from queued that also requires the stored payload to be exactly expected:
+// a verdict formed on a payload snapshot (a remote review's admission
+// refusal, #3048) closes the job only if no route change, hold or other
+// write landed since that snapshot. False means the row moved; the caller
+// re-reads it.
+func (s *Store) TransitionQueuedJobIfPayloadUnchanged(ctx context.Context, id string, fromGeneration int64, expected string, to string, event JobEvent, additionalEvents ...JobEvent) (bool, error) {
+	return s.transitionJobStateAtGeneration(ctx, id, "queued", fromGeneration, &expected, to, event, additionalEvents...)
+}
+
+func (s *Store) transitionJobStateAtGeneration(ctx context.Context, id string, from string, fromGeneration int64, expectedPayload *string, to string, event JobEvent, additionalEvents ...JobEvent) (bool, error) {
 	ctx, releaseLifecycle, fenceErr := s.AcquireJobLifecycle(ctx)
 	if fenceErr != nil {
 		return false, fenceErr
@@ -1583,7 +1597,13 @@ func (s *Store) TransitionJobStateWithEventAtGeneration(ctx context.Context, id 
 	}
 	defer tx.Rollback()
 
-	moved, err := updateJobState(ctx, tx, id, to, `UPDATE jobs SET state = ?, `+bumpLifecycleGenerationSQL+`, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND state = ? AND lifecycle_generation = ?`, to, to, id, from, fromGeneration)
+	query := `UPDATE jobs SET state = ?, ` + bumpLifecycleGenerationSQL + `, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND state = ? AND lifecycle_generation = ?`
+	args := []any{to, to, id, from, fromGeneration}
+	if expectedPayload != nil {
+		query += queuedPayloadUnchangedClause
+		args = append(args, *expectedPayload)
+	}
+	moved, err := updateJobState(ctx, tx, id, to, query, args...)
 	if err != nil {
 		return false, err
 	}
@@ -1707,16 +1727,24 @@ func (s *Store) transitionJobStatePayloadAtGeneration(ctx context.Context, id st
 // recovery applies. It returns false (no event written) when the row was not in
 // `from` state, exactly like TransitionJobStateWithEvent.
 func (s *Store) ClaimRunningJob(ctx context.Context, id string, from string, to string, event JobEvent, runnerPID int, runnerBootID string) (bool, error) {
-	return s.claimRunningJob(ctx, id, from, to, event, runnerPID, runnerBootID, nil)
+	return s.claimRunningJob(ctx, id, from, to, event, runnerPID, runnerBootID, nil, nil)
 }
 
 // ClaimRunningJobAtGeneration claims only the lifecycle that passed admission.
 // Re-queues between admission and claim cannot consume a later generation.
 func (s *Store) ClaimRunningJobAtGeneration(ctx context.Context, id string, from string, generation int64, to string, event JobEvent, runnerPID int, runnerBootID string) (bool, error) {
-	return s.claimRunningJob(ctx, id, from, to, event, runnerPID, runnerBootID, &generation)
+	return s.claimRunningJob(ctx, id, from, to, event, runnerPID, runnerBootID, &generation, nil)
 }
 
-func (s *Store) claimRunningJob(ctx context.Context, id string, from string, to string, event JobEvent, runnerPID int, runnerBootID string, generation *int64) (bool, error) {
+// ClaimQueuedJobIfPayloadUnchanged is ClaimRunningJobAtGeneration from queued
+// that also requires the stored payload to be exactly expected, so a delivery
+// admitted on a payload snapshot does not start after its route changed
+// (#3048).
+func (s *Store) ClaimQueuedJobIfPayloadUnchanged(ctx context.Context, id string, generation int64, expected string, to string, event JobEvent, runnerPID int, runnerBootID string) (bool, error) {
+	return s.claimRunningJob(ctx, id, "queued", to, event, runnerPID, runnerBootID, &generation, &expected)
+}
+
+func (s *Store) claimRunningJob(ctx context.Context, id string, from string, to string, event JobEvent, runnerPID int, runnerBootID string, generation *int64, expectedPayload *string) (bool, error) {
 	ctx, releaseLifecycle, fenceErr := s.AcquireJobLifecycle(ctx)
 	if fenceErr != nil {
 		return false, fenceErr
@@ -1733,6 +1761,10 @@ func (s *Store) claimRunningJob(ctx context.Context, id string, from string, to 
 	if generation != nil {
 		query += ` AND lifecycle_generation = ?`
 		args = append(args, *generation)
+	}
+	if expectedPayload != nil {
+		query += queuedPayloadUnchangedClause
+		args = append(args, *expectedPayload)
 	}
 	moved, err := updateJobState(ctx, tx, id, to, query, args...)
 	if err != nil {
@@ -2266,8 +2298,10 @@ func (s *Store) rerouteQueuedJob(ctx context.Context, id string, payload string,
 // on the exact payload the caller read (#3048): any other write since that
 // read (a claim, a hold, a reroute, an isolation restore) makes it change
 // nothing, so the caller re-reads and re-applies its own change instead of
-// writing another writer's fields back to what it read.
-const queuedPayloadUnchangedClause = ` AND payload = ?`
+// writing another writer's fields back to what it read. payload is NOT NULL,
+// so IS compares exactly as = would; it is spelled IS so the clause cannot be
+// mistaken for a payload assignment (TestEveryPayloadWriteBumpsRevision2963).
+const queuedPayloadUnchangedClause = ` AND payload IS ?`
 
 // UpdateQueuedJobPayloadIfUnchanged writes payload only while the job is
 // queued at atGeneration and its stored payload is still exactly expected.
