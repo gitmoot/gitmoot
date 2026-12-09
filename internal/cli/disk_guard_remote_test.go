@@ -133,6 +133,65 @@ func TestReviewThresholdsApplyBeforeFreshSpaceAdmission(t *testing.T) {
 	}
 }
 
+// #3042: a review queued before its repository got a checks route carries no
+// backend, and the route applies only at claim. The dispatch fresh-space step
+// must measure it as the route will run it (E2B, source only), not hold it for
+// local space it never uses. The live shape: a review whose disk-guard remote
+// route was already declined for red CI, so the disk guard never moves it again.
+func TestFreshSpaceAdmissionCountsTheRepositoryChecksRoute(t *testing.T) {
+	ctx, store, worker := diskGuardRemoteFixture(t, true, 4)
+	paths, err := diskGuardPaths(worker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A checks route to e2b is valid only with the E2B key configured.
+	key := filepath.Join(t.TempDir(), "e2b-key")
+	if err := os.WriteFile(key, []byte("isolated-test-key"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	configured, err := os.ReadFile(paths.ConfigFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	withKey := strings.Replace(string(configured), "\n[remote_exec]\n", fmt.Sprintf("\n[remote_exec]\ne2b_api_key_file = %q\n", key), 1)
+	if withKey == string(configured) {
+		t.Fatal("fixture has no [remote_exec] table to configure")
+	}
+	if err := os.WriteFile(paths.ConfigFile, []byte(withKey), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	appendConfig(t, paths, fmt.Sprintf("\n[janitor_capacity]\nenabled = true\nexecutable = \"/usr/local/bin/janitor\"\nreview_admission = \"fresh_space\"\npolicy_hash = %q\n", janitorTestPolicyHash))
+	const free = 15_000_000_000
+	replaceDiskGuardMeasurement(t, func(string) (diskFilesystemUsage, error) {
+		return diskFilesystemUsage{TotalBytes: 500_000_000_000, FreeBytes: free}, nil
+	})
+	hostPaths, root, err := janitorHostPaths(ctx, store, paths, "owner/repo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	devices, err := janitorHostDevices(hostPaths, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var volumes []string
+	for device := range devices {
+		volumes = append(volumes, fmt.Sprintf(`{"filesystem_key":"device:%d","device":%d,"state":"cleanup_needed","admission_hold":false,"available_bytes":%d,"reserve_bytes":10000000000,"target_bytes":20000000000}`, device, device, free))
+	}
+	replaceJanitorStatus(t, janitorStatusJSON(time.Now(), time.Minute, janitorTestPolicyHash, volumes...), nil)
+	queueDiskGuardJob(t, ctx, store, "declined", "rev-omp", "review", `,"disk_guard_route_declined":true`)
+
+	if got := pendingIDs(t, ctx, worker); len(got) != 0 {
+		t.Fatalf("without a checks route a declined review must wait in the warning band, got %v", got)
+	}
+	appendConfig(t, paths, "\n[repos.\"owner/repo\".review]\nchecks_backend = \"remote\"\nchecks_provider = \"e2b\"\nchecks_template = \"review-tmpl\"\n")
+	if _, routed, err := loadReviewChecksRoute(paths, "owner/repo"); err != nil || !routed {
+		t.Fatalf("fixture checks route is not valid: routed=%v err=%v", routed, err)
+	}
+	if got := pendingIDs(t, ctx, worker); !slices.Equal(got, []string{"declined"}) {
+		t.Fatalf("dispatch after adding the checks route = %v, want [declined]", got)
+	}
+}
+
 const diskGuardRemoteHead = "0123456789abcdef0123456789abcdef01234567"
 
 // diskGuardRemoteFixture is a daemon home in the review-only warning band,
