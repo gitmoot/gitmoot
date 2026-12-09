@@ -28,6 +28,18 @@ const (
 	connectEndStreamFlag     = byte(2)
 	connectCompressedFlag    = byte(1)
 	connectProtocolMediaType = "application/connect+json"
+
+	// DefaultEnvdReattachWindow is how long a dropped process stream keeps
+	// trying to reattach (#3047). A provider proxy restart drops every open
+	// envd stream while the sandbox process keeps running (AnySandbox,
+	// 2026-12-09: SIGTERM, a 90 s drain, then SIGKILL), so the window covers a
+	// drain plus a restart.
+	DefaultEnvdReattachWindow  = 3 * time.Minute
+	defaultEnvdReattachBackoff = time.Second
+	maxEnvdReattachBackoff     = 15 * time.Second
+	// maxEnvdReattaches bounds reattaches per process, so a stream that keeps
+	// dropping cannot hold a run open indefinitely.
+	maxEnvdReattaches = 8
 )
 
 // EnvdOptions configures sandbox envd calls. Zero RequestTimeout selects the
@@ -53,6 +65,11 @@ type EnvdOptions struct {
 	// observable, but the client still applies its existing interpretation if an
 	// unknown field changes the meaning of a modeled field.
 	OnUnknownEndEventFields func(fields []string)
+
+	// ReattachWindow bounds how long a dropped process stream retries
+	// reattaching to its still-running process (#3047). Zero selects
+	// DefaultEnvdReattachWindow; a negative value disables reattaching.
+	ReattachWindow time.Duration
 }
 
 // Envd calls one sandbox's authenticated envd endpoint.
@@ -65,6 +82,8 @@ type Envd struct {
 	uploadTimeout           time.Duration
 	onUnknownEndEventFields func(fields []string)
 	resolveEndpoint         func(string, int) string
+	reattachWindow          time.Duration
+	reattachBackoff         time.Duration
 }
 
 // NewEnvd constructs an authenticated envd client. A missing credential is a
@@ -87,6 +106,11 @@ func NewEnvd(sandbox Sandbox, credential EnvdCredential, options EnvdOptions) (*
 	}
 	if timeout < 0 {
 		return nil, errors.New("E2B envd request timeout must be positive")
+	}
+
+	reattachWindow := options.ReattachWindow
+	if reattachWindow == 0 {
+		reattachWindow = DefaultEnvdReattachWindow
 	}
 
 	resolver := options.EndpointResolver
@@ -124,6 +148,8 @@ func NewEnvd(sandbox Sandbox, credential EnvdCredential, options EnvdOptions) (*
 		uploadTimeout:    uploadTimeout,
 		fixedHostRouting: options.FixedHostRouting,
 		resolveEndpoint:  resolver,
+		reattachWindow:   reattachWindow,
+		reattachBackoff:  defaultEnvdReattachBackoff,
 
 		onUnknownEndEventFields: options.OnUnknownEndEventFields,
 	}
@@ -286,7 +312,7 @@ func (e *Envd) Start(ctx context.Context, request StartRequest) (*Stream, error)
 	go func() {
 		defer resp.Body.Close()
 		defer cancel()
-		result, readErr := e.readStartStream(resp.Body, request)
+		result, readErr := e.readStartStream(requestCtx, resp.Body, request)
 		stream.result <- streamResult{result: result, err: readErr}
 	}()
 	return stream, nil
@@ -394,100 +420,239 @@ func (e *Envd) unary(ctx context.Context, method string, input any) error {
 	return nil
 }
 
-func (e *Envd) readStartStream(reader io.Reader, request StartRequest) (execbackend.ExecResult, error) {
-	result := execbackend.ExecResult{Command: request.Name, Args: append([]string(nil), request.Args...)}
-	stdout := outputTail{max: request.MaxOutputBytes}
-	stderr := outputTail{max: request.MaxOutputBytes}
-	started := false
-	ended := false
-	terminal := false
-	var processEnd endEvent
+// readStartStream follows a started process to its end. When its stream drops
+// after the start event, it reattaches to the same pid with Connect instead of
+// failing a run that may be an hour in (#3047).
+func (e *Envd) readStartStream(ctx context.Context, reader io.Reader, request StartRequest) (execbackend.ExecResult, error) {
+	p := &processStream{
+		request: request,
+		stdout:  outputTail{max: request.MaxOutputBytes},
+		stderr:  outputTail{max: request.MaxOutputBytes},
+	}
+	err := e.consume(p, reader, "Start")
+	for reattaches := 0; err != nil; reattaches++ {
+		var drop *streamDropError
+		if !errors.As(err, &drop) {
+			break
+		}
+		if p.pid == 0 || p.ended || ctx.Err() != nil || e.reattachWindow <= 0 || reattaches >= maxEnvdReattaches {
+			err = drop.err
+			break
+		}
+		err = e.reattach(ctx, p, drop.err)
+	}
+	result := execbackend.ExecResult{
+		Command: request.Name,
+		Args:    append([]string(nil), request.Args...),
+		Stdout:  p.stdout.String(),
+		Stderr:  p.stderr.String(),
+	}
+	if err != nil {
+		return result, err
+	}
+	if !p.ended {
+		return result, e.errorf(nil, "envd Start stream ended without a process result")
+	}
+	if err := e.endEventError(p.processEnd); err != nil {
+		return result, err
+	}
+	return result, nil
+}
 
+// processStream is one envd process as seen across its Start stream and the
+// Connect streams that reattach to it (#3047). Output the process wrote while
+// no stream was attached is lost, because Connect does not replay it; a
+// line-oriented consumer sees at most one spliced line at each gap.
+type processStream struct {
+	request    StartRequest
+	stdout     outputTail
+	stderr     outputTail
+	pid        int
+	ended      bool
+	terminal   bool
+	processEnd endEvent
+}
+
+// streamDropError is a process stream that broke before envd's terminal frame:
+// the connection failed or closed early. The process may still be running.
+type streamDropError struct{ err error }
+
+func (e *streamDropError) Error() string { return e.err.Error() }
+func (e *streamDropError) Unwrap() error { return e.err }
+
+// consume reads one Connect-protocol process stream into p. method names the
+// RPC in errors. A reattached stream may open with one start event, and only
+// for the pid it reattached to.
+func (e *Envd) consume(p *processStream, reader io.Reader, method string) error {
+	reattached := p.pid > 0
+	restarted := false
 	for {
 		flag, data, err := readConnectFrame(reader)
 		if errors.Is(err, io.EOF) {
 			break
 		}
 		if err != nil {
-			return result, e.errorf(err, "read envd Start stream")
+			if _, oversized := err.(*connectFrameSizeError); oversized {
+				return e.errorf(err, "read envd %s stream", method)
+			}
+			return &streamDropError{err: e.errorf(err, "read envd %s stream", method)}
 		}
 		if flag&connectCompressedFlag != 0 {
-			return result, e.errorf(nil, "envd Start returned an unsupported compressed Connect frame")
+			return e.errorf(nil, "envd %s returned an unsupported compressed Connect frame", method)
 		}
 		if flag&connectEndStreamFlag != 0 {
-			terminal = true
+			p.terminal = true
 			if detail := strings.TrimSpace(string(data)); detail != "" && detail != "{}" {
-				return result, e.errorf(nil, "envd Start terminal error: %s", detail)
+				return e.errorf(nil, "envd %s terminal error: %s", method, detail)
 			}
 			break
 		}
 		if flag != 0 {
-			return result, e.errorf(nil, "envd Start returned unsupported Connect frame flags %d", flag)
+			return e.errorf(nil, "envd %s returned unsupported Connect frame flags %d", method, flag)
 		}
 
 		var response startResponse
 		decoder := json.NewDecoder(bytes.NewReader(data))
 		if err := decoder.Decode(&response); err != nil {
-			return result, e.errorf(err, "decode envd Start event")
+			return e.errorf(err, "decode envd %s event", method)
 		}
 		if err := requireJSONEOF(decoder); err != nil {
-			return result, e.errorf(err, "decode envd Start event")
+			return e.errorf(err, "decode envd %s event", method)
 		}
 		switch {
 		case response.Event.Start != nil:
-			if started || response.Event.Start.PID <= 0 {
-				return result, e.errorf(nil, "envd Start returned an invalid start event")
-			}
-			started = true
-			if request.OnStart != nil {
-				request.OnStart(response.Event.Start.PID)
+			pid := response.Event.Start.PID
+			switch {
+			case !reattached && p.pid == 0 && pid > 0:
+				p.pid = pid
+				if p.request.OnStart != nil {
+					p.request.OnStart(pid)
+				}
+			case reattached && !restarted && pid == p.pid:
+				restarted = true
+			default:
+				return e.errorf(nil, "envd %s returned an invalid start event", method)
 			}
 		case response.Event.Data != nil:
-			if !started || ended {
-				return result, e.errorf(nil, "envd Start returned process data outside its lifetime")
+			if p.pid == 0 || p.ended {
+				return e.errorf(nil, "envd %s returned process data outside its lifetime", method)
 			}
 			if len(response.Event.Data.Stdout) > 0 {
-				if err := writeProcessOutput(&stdout, request.Output, response.Event.Data.Stdout); err != nil {
-					return result, e.errorf(err, "stream envd stdout")
+				if err := writeProcessOutput(&p.stdout, p.request.Output, response.Event.Data.Stdout); err != nil {
+					return e.errorf(err, "stream envd stdout")
 				}
 			}
 			if len(response.Event.Data.Stderr) > 0 {
-				errOutput := request.Output
-				if request.ErrOutput != nil {
-					errOutput = request.ErrOutput
+				errOutput := p.request.Output
+				if p.request.ErrOutput != nil {
+					errOutput = p.request.ErrOutput
 				}
-				if err := writeProcessOutput(&stderr, errOutput, response.Event.Data.Stderr); err != nil {
-					return result, e.errorf(err, "stream envd stderr")
+				if err := writeProcessOutput(&p.stderr, errOutput, response.Event.Data.Stderr); err != nil {
+					return e.errorf(err, "stream envd stderr")
 				}
 			}
 		case response.Event.End != nil:
-			if !started || ended {
-				return result, e.errorf(nil, "envd Start returned an invalid end event")
+			if p.pid == 0 || p.ended {
+				return e.errorf(nil, "envd %s returned an invalid end event", method)
 			}
-			ended = true
-			processEnd = *response.Event.End
-			if len(processEnd.UnknownFields) > 0 && e.onUnknownEndEventFields != nil {
-				e.onUnknownEndEventFields(processEnd.UnknownFields)
+			p.ended = true
+			p.processEnd = *response.Event.End
+			if len(p.processEnd.UnknownFields) > 0 && e.onUnknownEndEventFields != nil {
+				e.onUnknownEndEventFields(p.processEnd.UnknownFields)
 			}
 		case response.Event.Keepalive != nil:
 			continue
 		default:
-			return result, e.errorf(nil, "envd Start returned an unknown process event")
+			return e.errorf(nil, "envd %s returned an unknown process event", method)
 		}
 	}
+	if !p.terminal {
+		return &streamDropError{err: e.errorf(nil, "envd %s stream ended without a terminal frame", method)}
+	}
+	return nil
+}
 
-	result.Stdout = stdout.String()
-	result.Stderr = stderr.String()
-	if !terminal {
-		return result, e.errorf(nil, "envd Start stream ended without a terminal frame")
+// reattach connects to p's process after its stream dropped with cause. It
+// retries a failed request or a gateway answer with backoff until the reattach
+// window closes, then reads the new stream. It returns that stream's outcome:
+// nil, another drop (which the caller reattaches again), or a final error.
+func (e *Envd) reattach(ctx context.Context, p *processStream, cause error) error {
+	deadline := time.Now().Add(e.reattachWindow)
+	delay := e.reattachBackoff
+	if delay <= 0 {
+		delay = defaultEnvdReattachBackoff
 	}
-	if !ended {
-		return result, e.errorf(nil, "envd Start stream ended without a process result")
+	for {
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return cause
+		case <-timer.C:
+		}
+		body, cancel, retryable, err := e.connect(ctx, p.pid)
+		if err == nil {
+			err = e.consume(p, body, "Connect")
+			body.Close()
+			cancel()
+			return err
+		}
+		if ctx.Err() != nil {
+			return cause
+		}
+		delay = min(delay*2, maxEnvdReattachBackoff)
+		if !retryable || !time.Now().Add(delay).Before(deadline) {
+			return e.errorf(nil, "%v; reattach to process %d failed: %v", cause, p.pid, err)
+		}
 	}
-	if err := e.endEventError(processEnd); err != nil {
-		return result, err
+}
+
+// connect opens a Connect stream to a running process (#3047). Like Start, it
+// bounds only the response-header handshake. retryable reports whether the
+// failure was the transport or a gateway answer, which a restarting provider
+// proxy produces, rather than an answer about the process.
+func (e *Envd) connect(ctx context.Context, pid int) (body io.ReadCloser, cancel context.CancelFunc, retryable bool, err error) {
+	payload, err := json.Marshal(struct {
+		Process processSelector `json:"process"`
+	}{Process: processSelector{PID: pid}})
+	if err != nil {
+		return nil, nil, false, e.errorf(err, "encode envd Connect request")
 	}
-	return result, nil
+	endpoint, err := e.endpoint("/process.Process/Connect")
+	if err != nil {
+		return nil, nil, false, err
+	}
+	requestCtx, cancel := context.WithCancel(ctx)
+	req, err := http.NewRequestWithContext(requestCtx, http.MethodPost, endpoint, bytes.NewReader(connectFrame(0, payload)))
+	if err != nil {
+		cancel()
+		return nil, nil, false, e.errorf(err, "build envd Connect request")
+	}
+	e.authenticate(req)
+	req.Header.Set("Content-Type", connectProtocolMediaType)
+	req.Header.Set("Accept", connectProtocolMediaType)
+	req.Header.Set("connect-protocol-version", "1")
+
+	handshake := time.AfterFunc(e.requestTimeout, cancel)
+	resp, err := e.httpClient.Do(req)
+	handshake.Stop()
+	if err != nil {
+		cancel()
+		return nil, nil, true, e.errorf(err, "envd Connect request failed")
+	}
+	if resp.StatusCode != http.StatusOK {
+		data, _, _ := readProviderResponseBody(resp.Body)
+		resp.Body.Close()
+		cancel()
+		retryable := resp.StatusCode == http.StatusRequestTimeout || resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= http.StatusInternalServerError
+		return nil, nil, retryable, e.errorf(nil, "envd Connect returned HTTP %d: %s", resp.StatusCode, data)
+	}
+	if err := requireConnectMediaType(resp.Header); err != nil {
+		resp.Body.Close()
+		cancel()
+		return nil, nil, false, e.errorf(err, "envd Connect response has the wrong codec")
+	}
+	return resp.Body, cancel, true, nil
 }
 
 func (e *Envd) endEventError(event endEvent) error {
@@ -731,13 +896,21 @@ func readConnectFrame(reader io.Reader) (byte, []byte, error) {
 	}
 	length := binary.BigEndian.Uint32(header[1:])
 	if length > maxConnectFrameBytes {
-		return 0, nil, fmt.Errorf("Connect frame length %d exceeds %d bytes", length, maxConnectFrameBytes)
+		return 0, nil, &connectFrameSizeError{length: length}
 	}
 	payload := make([]byte, int(length))
 	if _, err := io.ReadFull(reader, payload); err != nil {
 		return 0, nil, err
 	}
 	return header[0], payload, nil
+}
+
+// connectFrameSizeError is a frame larger than this client accepts: a protocol
+// answer, not a broken connection, so it is never reattached.
+type connectFrameSizeError struct{ length uint32 }
+
+func (e *connectFrameSizeError) Error() string {
+	return fmt.Sprintf("Connect frame length %d exceeds %d bytes", e.length, maxConnectFrameBytes)
 }
 
 func requireConnectMediaType(headers http.Header) error {
