@@ -209,14 +209,16 @@ func TestRemoteExecRunsTheRequestedExecutableWithTheCallersPATH(t *testing.T) {
 }
 
 // The wrapper's bookkeeping never overwrites a variable the caller exported
-// (#3049 review round 4): the command sees the caller's environment exactly.
+// (#3049 review round 4), and an entry whose name is not a shell identifier,
+// which a shell drops, still reaches the command (round 5): the command sees
+// the caller's environment exactly.
 func TestRemoteExecKeepsTheCallersEnvironment(t *testing.T) {
 	t.Setenv("TMPDIR", t.TempDir())
 	harness := newProviderHarness(t)
 	backend := harness.backend(t)
 	instance := provisionAndSync(t, backend, testSourceRepo(t))
 
-	names := []string{"d", "p", "ps", "o", "s", "e", "i"}
+	names := []string{"d", "p", "ps", "o", "s", "e", "i", "npm_config_example-opt"}
 	env := make([]string, 0, len(names))
 	want := ""
 	for _, name := range names {

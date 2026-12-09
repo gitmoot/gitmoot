@@ -700,7 +700,10 @@ func (b *Backend) Exec(ctx context.Context, instance *execbackend.Instance, comm
 		Output:         command.Output,
 		MaxOutputBytes: command.MaxOutputBytes,
 	}
-	if command.Output != nil {
+	// A name holding "=" would read as an environment assignment to the
+	// wrapper's env(1) launch (captureExecScript), so it runs unwrapped, like a
+	// command with a live writer.
+	if command.Output != nil || strings.Contains(command.Name, "=") {
 		stream, err := envd.Start(ctx, request)
 		if err != nil {
 			return nil, fmt.Errorf("start remote execution command: %w", err)
