@@ -343,6 +343,51 @@ func TestWorkerReturnsAReviewWhoseRouteChangedLaneToSelection(t *testing.T) {
 	}
 }
 
+// #3048 review round 4: a review admitted on a host slot whose route was
+// added before it ran goes back to selection rather than running past the
+// remote lane's admission.
+func TestWorkerReturnsAHostAdmittedReviewNowRoutedRemoteToSelection(t *testing.T) {
+	f := newRouterPreferFixture(t)
+	unscanned, err := f.store.GetJob(f.ctx, f.job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lane := queuedJobRemoteLane(unscanned); lane != "" {
+		t.Fatalf("fixture lane = %q; want a host-admitted review", lane)
+	}
+	if err := f.worker.run(f.ctx, unscanned); err != nil {
+		t.Fatal(err)
+	}
+	stored, err := f.store.GetJob(f.ctx, f.job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.State != string(workflow.JobQueued) || queuedJobRemoteLane(stored) != config.RemoteExecProviderAnySandbox {
+		t.Fatalf("review after a route was added: state %q lane %q; want queued on anysandbox", stored.State, queuedJobRemoteLane(stored))
+	}
+}
+
+// #3048 review round 4: a scan does not write a configuration it sees during
+// the wait onto a route fixed at dispatch. An upload policy enabled and then
+// reverted before the worker runs leaves the review as it was dispatched.
+func TestDispatchScanLeavesARouteFixedAtDispatchUnwritten(t *testing.T) {
+	f := newRouterPreferFixture(t)
+	_, payload := scanStoredJob3048(t, f)
+	payload.ReviewChecksRouteDerived = false
+	encoded, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.store.UpdateJobPayload(f.ctx, f.job.ID, string(encoded)); err != nil {
+		t.Fatal(err)
+	}
+	rewriteRouterPreferConfig(t, f, routerPreferLine, routerPreferLine+"checks_upload = \"merged-tree\"\n")
+	stored, scanned := scanStoredJob3048(t, f)
+	if stored.Payload != string(encoded) {
+		t.Fatalf("scan rewrote a route fixed at dispatch: upload %q\n%s", scanned.ReviewChecksUpload, stored.Payload)
+	}
+}
+
 // #3048 review round 3: a route fixed at dispatch, E2B stored as an empty
 // provider, is never rewritten by a scan when the configured provider
 // changes, and run refuses it instead of moving it.

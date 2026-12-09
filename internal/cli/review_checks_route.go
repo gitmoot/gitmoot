@@ -348,12 +348,15 @@ func routeQueuedReviewChecks(ctx context.Context, worker jobWorker, jobs []db.Jo
 }
 
 // stale reports whether a dispatch scan should apply this route to payload:
-// an enabled route a review does not carry exactly (a route fixed at dispatch
-// that contradicts it is refused by the apply, not rewritten), or, for a
-// disabled route, a derived route or a router preference (#3033) to clear.
+// an enabled route a review does not carry exactly, or, for a disabled route,
+// a derived route or a router preference (#3033) to clear. A route fixed at
+// dispatch is never written by a scan: its lane is already in the payload,
+// and the worker applies the configuration current when it runs, so a
+// configuration that changes and reverts during the wait leaves no trace.
 func (r reviewChecksRoute) stale(payload workflow.JobPayload, enabled bool) bool {
 	if enabled {
-		return !r.routed(payload)
+		pinned := payload.ReviewChecksRouted && !payload.ReviewChecksRouteDerived
+		return !pinned && !r.routed(payload)
 	}
 	return payload.ExecRouterPrefer != "" || payload.ReviewChecksRouteDerived
 }

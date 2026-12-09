@@ -128,9 +128,15 @@ func newRemoteReviewAdmissionFixture(t *testing.T, runtimeName string) *remoteRe
 	return fixture
 }
 
+// run hands the job to the worker the way dispatch does: after the scan that
+// routes a queued review onto its lane (#3048).
 func (f *remoteReviewAdmissionFixture) run(t *testing.T) {
 	t.Helper()
-	if err := f.worker.run(f.ctx, f.job); err != nil {
+	job := f.job
+	if scanned := routeQueuedReviewChecks(f.ctx, f.worker, []db.Job{job}); len(scanned) == 1 {
+		job = scanned[0]
+	}
+	if err := f.worker.run(f.ctx, job); err != nil {
 		t.Fatalf("worker.run returned error: %v", err)
 	}
 }

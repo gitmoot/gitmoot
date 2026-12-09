@@ -381,12 +381,12 @@ func (w jobWorker) run(ctx context.Context, job db.Job) (returnErr error) {
 	if !owned {
 		return nil
 	}
-	// #3048: the scheduler admitted this job against the remote lane it
-	// scanned. A route refreshed since onto another lane (a changed
-	// checks_provider) would run against that lane's reservation, so the job
-	// stays queued and the next selection admits it on its own lane. A job
-	// admitted on a host slot keeps it: that over-counts, never under-counts.
-	if lane := queuedJobRemoteLane(job); scannedLane != "" && lane != scannedLane {
+	// #3048: the scheduler admitted this job against the lane it scanned, a
+	// remote provider's or the host's. A route refreshed since onto another
+	// lane (a changed checks_provider, a route added or removed) would run
+	// past that lane's admission, so the job stays queued and the next
+	// selection admits it on its own lane.
+	if lane := queuedJobRemoteLane(job); lane != scannedLane {
 		writeLine(w.Stdout, "job %s: checks routing moved it from lane %q to %q; returned to selection", job.ID, scannedLane, lane)
 		return nil
 	}
