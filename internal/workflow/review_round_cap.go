@@ -238,7 +238,7 @@ func (m Mailbox) stampReviewStopRound(ctx context.Context, job db.Job, payload *
 	title := fmt.Sprintf("[review-deferred] PR #%d: %d finding(s) deferred at review round %d",
 		payload.PullRequest, len(split.candidates), round)
 	var body strings.Builder
-	fmt.Fprintf(&body, "Review round %d of pull request #%d in %s reached the stop round (%d), so these %d finding(s) did not block the merge: none is P0 and none was marked a regression against the base branch.\n\n- Pull request: #%d\n- Reviewed head: `%s`\n- Review job: `%s`\n",
+	fmt.Fprintf(&body, "Review round %d of pull request #%d in %s reached the stop round (%d), so these %d finding(s) were deferred at the stop round and did not block the merge.\n\n- Pull request: #%d\n- Reviewed head: `%s`\n- Review job: `%s`\n",
 		round, payload.PullRequest, payload.Repo, stopLimit, len(split.candidates),
 		payload.PullRequest, payload.HeadSHA, job.ID)
 	for _, candidate := range split.candidates {

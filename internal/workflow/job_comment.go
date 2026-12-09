@@ -73,7 +73,7 @@ func RenderJobResultComment(comment JobResultComment) string {
 			threshold := normalizedReviewBlockingSeverity(comment.ReviewBlockingSeverity)
 			if stamp := comment.Result.RoundCap; stamp != nil {
 				if stamp.Stop > 0 {
-					outcome += fmt.Sprintf(" (review round %d reached the stop round %d; %d non-P0, non-regression finding(s) go to a follow-up issue)",
+					outcome += fmt.Sprintf(" (review round %d reached the stop round %d; %d finding(s) deferred at the stop round go to a follow-up issue)",
 						stamp.Round, stamp.Stop, len(stamp.Deferred))
 				} else {
 					outcome += fmt.Sprintf(" (review round %d reached the round cap %d; %d finding(s) that are not P0 and not from the change since the previous review go to follow-up issues)",
