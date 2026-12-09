@@ -23,8 +23,12 @@ func (s diffBaseForgeStub) GetPullRequest(context.Context, github.Repository, in
 	return s.pull, nil
 }
 
-func (s diffBaseForgeStub) ListPullRequestChecks(context.Context, github.Repository, int64) ([]github.PullRequestCheck, error) {
+func (s diffBaseForgeStub) ListCheckRunsForRef(context.Context, github.Repository, string) ([]github.PullRequestCheck, error) {
 	return nil, nil
+}
+
+func (s diffBaseForgeStub) GetCombinedStatus(context.Context, github.Repository, string) (github.CombinedStatus, error) {
+	return github.CombinedStatus{}, nil
 }
 
 // A queued review resolves its sandbox scope from origin/<base>. When the

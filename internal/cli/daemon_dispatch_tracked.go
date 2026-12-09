@@ -1686,6 +1686,7 @@ func dispatchQueuedJobsTracked(ctx context.Context, worker jobWorker, limit int,
 	seedCheckouts, seedRuntimes := tracker.seeds()
 	queued, remaining := selectRunnableByLane(ctx, worker.Store, eligible, localBudget, remoteBudget, laneOn, seedCheckouts, seedRuntimes)
 	explainHeldBackJobs(ctx, worker, tracker, remaining)
+	started := 0
 	for _, job := range queued {
 		job := job
 		if !worker.Admission.Reserve(job.ID, func() admissionEstimate { return worker.admissionEstimate(ctx, job) }) {
@@ -1705,6 +1706,7 @@ func dispatchQueuedJobsTracked(ctx context.Context, worker jobWorker, limit int,
 		// goroutine returns, whatever the outcome (runPoolJobRecovered turns a
 		// panic into an error, and the defers run either way).
 		worker.dispatchedReviews.register(job)
+		started++
 		runCtx := tracker.trackedJobContext(job.ID, ctx)
 		go func() {
 			defer tracker.end(job.ID)
@@ -1719,8 +1721,15 @@ func dispatchQueuedJobsTracked(ctx context.Context, worker jobWorker, limit int,
 	// #2827: name the job this repo waits with for a host slot, so the next
 	// freed slot is kept for it when it is the oldest waiting. Without it the
 	// sweep's fixed repo order gave every freed slot to the first repo with
-	// queued work.
-	noteHostSlotWaiter(ctx, worker.Store, tracker, hostCap, repoFilter, limit, nil, eligible, nil)
+	// queued work. #3048: a pass that left this repo room, found the host
+	// full and started nothing selected only because a remote lane had room;
+	// it keeps the host-full judgement the early return above would have, so
+	// a host slot freed meanwhile stays with the waiter.
+	var judged *uint64
+	if room > 0 && localBudget == 0 && started == 0 {
+		judged = &fullMark
+	}
+	noteHostSlotWaiter(ctx, worker.Store, tracker, hostCap, repoFilter, limit, nil, eligible, judged)
 	return tracker.takeErr(repoFilter)
 }
 

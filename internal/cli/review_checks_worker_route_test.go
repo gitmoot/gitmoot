@@ -209,7 +209,7 @@ func TestMergedTreeReviewRefusedWhenConfigurationNoLongerSetsIt(t *testing.T) {
 	}
 }
 
-// #2861 round 2: a queued review keeps the upload policy it was routed with.
+// #2861 round 2: a review a dispatch verb routed keeps its upload policy.
 // Rerouting after the configured exclusions change, or after checks_upload
 // is removed while checks_backend stays, refuses it instead of overwriting
 // the policy; provisioning refuses a payload whose policy the configuration
@@ -250,6 +250,10 @@ func TestMergedTreeReviewKeepsItsRoutedUploadPolicy(t *testing.T) {
 				t.Fatalf("first route: owned=%v err=%v upload=%q", owned, err, payload.ReviewChecksUpload)
 			}
 			tc.change(t, f)
+			// A dispatch verb's route is pinned; a derived one follows the
+			// configuration while queued (#3048,
+			// TestDispatchScanReroutesADerivedRouteWhenTheProviderChanges).
+			payload.ReviewChecksRouteDerived = false
 			_, rerouted, _, err := f.worker.routeReviewChecks(f.ctx, job, payload)
 			if err == nil || !strings.Contains(err.Error(), "no longer sets") {
 				t.Fatalf("reroute err = %v, want the routed policy kept and the review refused", err)

@@ -50,17 +50,29 @@ checks_upload_gate_command = "/abs/path/upload-gate" # must exit 0 to upload
 
 Such a review passes the same gates as any other remote review before a
 sandbox is created: the pull request must still be at the review's head, and
-its current-head CI must be green. Red CI or a moved head fails the review. CI
-that is still running, or a head or checks GitHub cannot report right now,
-keeps it queued and re-checks every 2 minutes. A pull request with no checks at
-all is treated as still waiting for them for its first 10 minutes in the queue,
-then admitted as a repository without CI. `checks_remote_gates = "skip"` turns
-both gates off for that repository alone, for a repository whose CI cannot go
-green on a review head; `"skip"` is the only value.
+the CI checks and commit statuses on that exact head must be green. Red CI or
+a moved head fails the review. CI that is still running, a head with no checks
+or statuses yet, or a head or checks GitHub cannot report right now keeps it
+queued and re-checks every 2 minutes. A head with no checks waits for as long
+as it has none: the review is never admitted as "no CI". A repository without
+CI, or whose CI cannot go green on a review head, sets
+`checks_remote_gates = "skip"`, which turns both gates off for that repository
+alone; `"skip"` is the only value.
+
+A review the daemon routes itself (one enqueued without a backend or provider
+of its own by a producer other than the dispatch commands, such as the pull
+request watcher or a comment trigger) follows the repository's current
+routing while it waits: changing `checks_provider`, `checks_template` or the
+upload policy re-routes it. A review routed by a dispatch command
+(`gitmoot review request`, `gitmoot ask` and the other dispatch verbs) keeps
+the route it was dispatched with, and is refused if the routing changes under
+it.
 
 Reviews on E2B and reviews on AnySandbox wait for capacity separately: each
 provider admits up to its own `cost_max_concurrent`, and neither takes a slot
-from this host's workers or from the other provider.
+from this host's workers or from the other provider. A provider needs a
+positive `cost_max_concurrent` to have a lane; without one its remote reviews
+take this host's worker slots instead.
 
 With `checks_upload = "merged-tree"` the sandbox gets no GitHub access. The
 daemon fetches the pull request's exact head and the tip of its target branch

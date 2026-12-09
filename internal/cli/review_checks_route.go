@@ -41,6 +41,12 @@ func loadReviewChecksRoute(paths config.Paths, repo string) (reviewChecksRoute, 
 	// The joined error covers every [review] field; only this repository's
 	// checks routing decides here, and its error is kept per repository.
 	reviewConfig, _ := config.LoadReviewConfig(paths)
+	return reviewChecksRouteFrom(reviewConfig, repo)
+}
+
+// reviewChecksRouteFrom is loadReviewChecksRoute over an already read
+// configuration.
+func reviewChecksRouteFrom(reviewConfig config.ReviewConfig, repo string) (reviewChecksRoute, bool, error) {
 	route, err := reviewConfig.ChecksRoute(repo)
 	if err != nil {
 		return reviewChecksRoute{}, false, fmt.Errorf("review of %s refused: its checks routing is invalid: %w", repo, err)
@@ -186,6 +192,13 @@ func (w jobWorker) routeReviewChecks(ctx context.Context, job db.Job, payload wo
 	if err != nil {
 		return job, payload, true, err
 	}
+	return w.applyReviewChecksRouteToJob(ctx, job, payload, paths, route, enabled)
+}
+
+// applyReviewChecksRouteToJob is routeReviewChecks for a route the caller has
+// already read, so a dispatch scan applies the same configuration it
+// classified the review by.
+func (w jobWorker) applyReviewChecksRouteToJob(ctx context.Context, job db.Job, payload workflow.JobPayload, paths config.Paths, route reviewChecksRoute, enabled bool) (db.Job, workflow.JobPayload, bool, error) {
 	if !enabled {
 		// A router preference exists only while its repository opts in
 		// (#3033): a queued review routed under a since-removed route loses it
@@ -196,9 +209,22 @@ func (w jobWorker) routeReviewChecks(ctx context.Context, job db.Job, payload wo
 		payload.ExecRouterPrefer = ""
 		return w.persistReviewRoute(ctx, job, payload, fmt.Sprintf("router_prefer cleared: [repos.%q.review] no longer routes reviews remotely", strings.TrimSpace(payload.Repo)))
 	}
+	// A route the daemon derived for a review enqueued without selectors
+	// (#3048) is not the requester's choice: while the review waits it follows
+	// the repository's current route, provider and upload policy included,
+	// instead of being refused as if it had been pinned.
+	derived := payload.ReviewChecksRouteDerived
+	if derived && !route.routed(payload) {
+		payload.ClearExecBackendOverride()
+		payload.ReviewChecksUpload, payload.ReviewChecksUploadExclude, payload.ReviewChecksUploadGate = "", nil, ""
+		payload.Instructions = strings.TrimSpace(strings.ReplaceAll(payload.Instructions, mergedTreeReviewNotice, ""))
+	}
 	backend, backendSet := payload.ExecBackendOverride()
 	if err := route.selectionError(backend, backendSet, payload.ExecProvider, false); err != nil {
 		return job, payload, true, err
+	}
+	if !backendSet && strings.TrimSpace(payload.ExecProvider) == "" {
+		derived = true
 	}
 	// Checked on every run, routed or not: a model-pool fallback can move a
 	// routed review onto a runtime this route has no template for.
@@ -221,6 +247,7 @@ func (w jobWorker) routeReviewChecks(ctx context.Context, job db.Job, payload wo
 	payload.ExecTemplate = route.Template
 	payload.ExecRouterPrefer = route.RouterPrefer
 	payload.ReviewChecksRouted = true
+	payload.ReviewChecksRouteDerived = derived
 	// The route is capability, not spend: neither the policy CI gate nor the
 	// disk guard's undo-to-local applies to it.
 	payload.PolicyRoutedReview = false
@@ -256,24 +283,35 @@ func (w jobWorker) persistReviewRoute(ctx context.Context, job db.Job, payload w
 	return job, payload, true, nil
 }
 
-// routeQueuedReviewChecks applies routeReviewChecks to the queued reviews of
-// a dispatch scan whose repository routes them and that are not routed yet,
-// so lane selection sees the remote job each one is (#3048). A review the
-// route refuses is left as it is, for run to refuse; one that left the queue
-// meanwhile is dropped. The configuration is read once per scan, and only a
-// review still to be routed pays for routeReviewChecks.
+// routeQueuedReviewChecks applies the checks routing to the queued reviews of
+// a dispatch scan whose payload does not carry their repository's current
+// route, so lane selection sees the remote job each one is (#3048): a review
+// not routed yet, and a derived route the configuration has since changed. A
+// review the route refuses is left as it is, for run to refuse; one that left
+// the queue meanwhile is dropped. The configuration is read once per scan,
+// only when the scan holds a review, and each review is routed by that one
+// snapshot.
 func routeQueuedReviewChecks(ctx context.Context, worker jobWorker, jobs []db.Job) []db.Job {
-	paths, err := worker.configPaths()
-	if err != nil {
-		return jobs
-	}
-	reviewConfig, _ := config.LoadReviewConfig(paths)
+	var (
+		paths        config.Paths
+		reviewConfig config.ReviewConfig
+		loaded       bool
+	)
 	kept := jobs[:0]
 	for _, job := range jobs {
 		if strings.EqualFold(strings.TrimSpace(job.Type), "review") {
-			if payload, err := daemonJobPayload(job); err == nil && !payload.ReviewChecksRouted {
-				if route, err := reviewConfig.ChecksRoute(strings.TrimSpace(payload.Repo)); err == nil && route.Enabled() {
-					routed, _, owned, err := worker.routeReviewChecks(ctx, job, payload)
+			if !loaded {
+				var err error
+				if paths, err = worker.configPaths(); err != nil {
+					return jobs
+				}
+				reviewConfig, _ = config.LoadReviewConfig(paths)
+				loaded = true
+			}
+			if payload, err := daemonJobPayload(job); err == nil {
+				route, enabled, err := reviewChecksRouteFrom(reviewConfig, strings.TrimSpace(payload.Repo))
+				if err == nil && route.stale(payload, enabled) {
+					routed, _, owned, err := worker.applyReviewChecksRouteToJob(ctx, job, payload, paths, route, enabled)
 					if !owned {
 						continue
 					}
@@ -286,6 +324,16 @@ func routeQueuedReviewChecks(ctx context.Context, worker jobWorker, jobs []db.Jo
 		kept = append(kept, job)
 	}
 	return kept
+}
+
+// stale reports whether payload lacks what applyReviewChecksRouteToJob would
+// write for this route: an enabled route it does not carry exactly, or, for a
+// disabled one, a router preference it would clear (#3033).
+func (r reviewChecksRoute) stale(payload workflow.JobPayload, enabled bool) bool {
+	if enabled {
+		return !r.routed(payload)
+	}
+	return payload.ExecRouterPrefer != ""
 }
 
 // reviewChecksRouteEnabled reports whether a review of repo is routed remote

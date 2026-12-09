@@ -46,9 +46,31 @@ type remoteReviewAdmissionRefusal struct {
 
 func (e *remoteReviewAdmissionRefusal) Error() string { return e.message }
 
+// remoteReviewAdmissionGitHub reads a pull request's head and the checks of one
+// commit. Checks are read by the review's own head SHA, never by pull request
+// number, so they always describe the commit under review (#3048).
 type remoteReviewAdmissionGitHub interface {
 	GetPullRequest(context.Context, github.Repository, int64) (github.PullRequest, error)
-	ListPullRequestChecks(context.Context, github.Repository, int64) ([]github.PullRequestCheck, error)
+	ListCheckRunsForRef(context.Context, github.Repository, string) ([]github.PullRequestCheck, error)
+	GetCombinedStatus(context.Context, github.Repository, string) (github.CombinedStatus, error)
+}
+
+// remoteReviewHeadChecks is every check reported on head: its check runs and
+// its commit statuses, a status named by its context. Together they are what
+// a pull request's check rollup shows for that commit.
+func remoteReviewHeadChecks(ctx context.Context, client remoteReviewAdmissionGitHub, repo github.Repository, head string) ([]github.PullRequestCheck, error) {
+	checks, err := client.ListCheckRunsForRef(ctx, repo, head)
+	if err != nil {
+		return nil, err
+	}
+	combined, err := client.GetCombinedStatus(ctx, repo, head)
+	if err != nil {
+		return nil, err
+	}
+	for _, status := range combined.Statuses {
+		checks = append(checks, github.PullRequestCheck{Name: status.Context, State: status.State, Link: status.TargetURL})
+	}
+	return checks, nil
 }
 
 func (w jobWorker) remoteReviewAdmissionClient(checkout string, runner subprocess.Runner) remoteReviewAdmissionGitHub {
@@ -112,53 +134,41 @@ func (w jobWorker) admitRemoteReview(ctx context.Context, job db.Job, payload wo
 			return newRemoteReviewRefusal(fallback, detail)
 		}
 		client := w.remoteReviewAdmissionClient(checkout, runner)
-		readHead := func() error {
-			pull, err := client.GetPullRequest(ctx, repo, int64(payload.PullRequest))
-			if err != nil {
-				return unreadable(remoteReviewAvoidedStale, fmt.Sprintf("re-read pull request head before remote review: %v", err))
-			}
-			if currentHead := strings.ToLower(strings.TrimSpace(pull.HeadSHA)); currentHead != head {
-				return newRemoteReviewRefusal(remoteReviewAvoidedStale, fmt.Sprintf("remote review head %s is stale; pull request #%d is now at %s", head, payload.PullRequest, currentHead))
-			}
-			return nil
+		pull, err := client.GetPullRequest(ctx, repo, int64(payload.PullRequest))
+		if err != nil {
+			return false, unreadable(remoteReviewAvoidedStale, fmt.Sprintf("re-read pull request head before remote review: %v", err))
 		}
-		if err := readHead(); err != nil {
-			return false, err
+		if currentHead := strings.ToLower(strings.TrimSpace(pull.HeadSHA)); currentHead != head {
+			return false, newRemoteReviewRefusal(remoteReviewAvoidedStale, fmt.Sprintf("remote review head %s is stale; pull request #%d is now at %s", head, payload.PullRequest, currentHead))
 		}
 		requireGreen := reviewConfig.For(repo.FullName()).RemoteRequireCIGreen
 		if payload.PolicyRoutedReview || payload.ReviewChecksRouted || requireGreen {
-			checks, err := client.ListPullRequestChecks(ctx, repo, int64(payload.PullRequest))
+			checks, err := remoteReviewHeadChecks(ctx, client, repo, head)
 			if err != nil {
-				return false, unreadable(remoteReviewAvoidedRedCI, fmt.Sprintf("remote review CI policy could not read current-head checks: %v", err))
+				return false, unreadable(remoteReviewAvoidedRedCI, fmt.Sprintf("remote review CI policy could not read the checks of head %s: %v", head, err))
 			}
-			// A review moved here for capacity (#2372, owner decision) or by a
-			// checks route (#3048): a repository with no CI at all is allowed,
-			// because it can never turn green and the review would otherwise
-			// wait forever. Red or still-pending checks keep blocking, so money
-			// is not spent reviewing a head that fails CI. A repository that
-			// requires green CI by its own policy keeps requiring it.
 			ci := classifyRemoteReviewChecks(checks)
-			zeroChecksAllowed := (payload.DiskGuardRouted || payload.ReviewChecksRouted) && !ci.present && !requireGreen
-			// GitHub registers a push's checks moments after it, so an empty
-			// rollup on a checks-routed review is first read as pending: only a
-			// review still seeing none reviewChecksNoCIGrace after it was queued
-			// is taken to be in a repository without CI.
-			if zeroChecksAllowed && payload.ReviewChecksRouted && !payload.DiskGuardRouted && reviewChecksNoCIGraceRunning(job) {
-				return false, newRemoteReviewRefusal(remoteReviewAvoidedCIPending, fmt.Sprintf("no current-head checks are reported yet; the review is admitted without checks only if none appear within %s of it being queued", reviewChecksNoCIGrace))
+			// A checks-routed review never takes an empty rollup as proof that
+			// the repository has no CI: GitHub registers a push's checks after
+			// it, and nothing here can tell "not yet" from "never". It waits
+			// for checks, however long; a repository without CI turns the
+			// gates off with checks_remote_gates = "skip".
+			if payload.ReviewChecksRouted && !ci.present {
+				return false, newRemoteReviewRefusal(remoteReviewAvoidedCIPending, fmt.Sprintf("no checks are reported for head %s yet; a checks-routed review waits for them (a repository without CI sets checks_remote_gates = \"skip\")", head))
 			}
+			// A review moved here for capacity (#2372, owner decision): a
+			// repository with no CI at all is allowed, because it can never
+			// turn green and the review would otherwise wait forever. Red or
+			// still-pending checks keep blocking, so money is not spent
+			// reviewing a head that fails CI. A repository that requires green
+			// CI by its own policy keeps requiring it.
+			zeroChecksAllowed := payload.DiskGuardRouted && !ci.present && !requireGreen
 			if !ci.green && !zeroChecksAllowed {
 				reason := remoteReviewAvoidedRedCI
 				if ci.pendingOnly {
 					reason = remoteReviewAvoidedCIPending
 				}
 				return false, newRemoteReviewRefusal(reason, ci.detail)
-			}
-			// The checks were read by pull request number, so a push landing
-			// between the two reads would have them describe the new head:
-			// the head is read once more, and the checks count only if it
-			// has not moved.
-			if err := readHead(); err != nil {
-				return false, err
 			}
 		}
 	}
@@ -334,20 +344,6 @@ func reviewChecksGatesSkipped(reviewConfig config.ReviewConfig, payload workflow
 	}
 	route, err := reviewConfig.ChecksRoute(strings.TrimSpace(payload.Repo))
 	return err == nil && route.Enabled() && route.SkipRemoteGates
-}
-
-// reviewChecksNoCIGrace is how long after it was queued a checks-routed review
-// that sees no current-head checks at all waits for some to appear before it
-// is admitted as a review of a repository without CI (#3048). It is a
-// variable for tests.
-var reviewChecksNoCIGrace = 10 * time.Minute
-
-// reviewChecksNoCIGraceRunning reports whether job is still inside
-// reviewChecksNoCIGrace. A creation time that cannot be read counts as inside
-// it, the side that spends nothing.
-func reviewChecksNoCIGraceRunning(job db.Job) bool {
-	created := parseTranscriptStoreTime(job.CreatedAt)
-	return created.IsZero() || time.Since(created) < reviewChecksNoCIGrace
 }
 
 // holdChecksRoutedReview keeps a checks-routed review queued until
