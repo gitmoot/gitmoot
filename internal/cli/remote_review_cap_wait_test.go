@@ -12,6 +12,7 @@ import (
 	"github.com/gitmoot/gitmoot/internal/config"
 	"github.com/gitmoot/gitmoot/internal/db"
 	"github.com/gitmoot/gitmoot/internal/execbackend"
+	"github.com/gitmoot/gitmoot/internal/github"
 	"github.com/gitmoot/gitmoot/internal/runtime"
 	"github.com/gitmoot/gitmoot/internal/workflow"
 )
@@ -38,6 +39,9 @@ func markChecksRouted(t *testing.T, f *remoteReviewAdmissionFixture, template st
 		t.Fatal(err)
 	}
 	f.job = job
+	// Checks-routed reviews pass the CI gate since #3048: green CI keeps
+	// these tests about the provider cap.
+	f.github.checks = []github.PullRequestCheck{{Name: "build", State: "success", Bucket: "pass"}}
 }
 
 func TestChecksRoutedReviewWaitsForFullCapThenIsAdmitted(t *testing.T) {

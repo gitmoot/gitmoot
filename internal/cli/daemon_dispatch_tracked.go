@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -94,10 +95,10 @@ type inflightDispatch struct {
 	repo        string
 	checkoutKey string
 	runtimeKey  string
-	// remote marks a job admitted on the remote lane (#2470): it runs its
-	// runtime in a provider sandbox, so it is bounded by remoteCap instead of
-	// the host --workers cap.
-	remote    bool
+	// lane is the remote lane the job was admitted on (#2470, #3048): the
+	// cloud provider whose sandbox runs its runtime, so it is bounded by that
+	// provider's cap instead of the host --workers cap. "" is the host lane.
+	lane      string
 	runCtx    context.Context
 	cancelRun context.CancelFunc
 }
@@ -137,12 +138,14 @@ type inflightJobTracker struct {
 	advanceBackoff             advanceRetryBackoff
 	liveness                   *daemonLivenessSweep
 	orphanedClaims             orphanedClaimSweep
-	// remoteCap (#2470) is the remote lane's ceiling: [remote_exec]
-	// cost_max_concurrent, refreshed each tick. A job whose payload pins the
-	// remote backend uses this lane instead of the host --workers cap, because
-	// its runtime and memory live in the provider sandbox. <= 0 disables the
-	// lane, so remote jobs count against --workers exactly as before.
-	remoteCap int
+	// remoteCaps (#2470, #3048) are the remote lanes' ceilings, one per cloud
+	// provider: [remote_exec] cost_max_concurrent for E2B and
+	// [remote_exec.anysandbox] cost_max_concurrent for AnySandbox, refreshed
+	// each tick. A job whose payload pins one of those providers uses its lane
+	// instead of the host --workers cap, because its runtime and memory live in
+	// the provider sandbox. A provider without a positive cap has no lane, so
+	// its jobs count against --workers exactly as before.
+	remoteCaps remoteLanes
 	// hostWaiters (#2827) is, per repo, the oldest queued job that repo could
 	// run now but for a free host slot. beginWithinLane keeps a freed host slot
 	// for an older waiter of another repo, so freed slots go to the oldest
@@ -177,9 +180,9 @@ type hostSlotWaiter struct {
 	repo  string
 	jobID string
 	order queueOrder
-	// remote is whether the job's payload pins the remote lane: it needs no
-	// host slot whenever that lane is on.
-	remote bool
+	// lane is the remote lane the job's payload pins ("" for the host): it
+	// needs no host slot whenever that lane is on.
+	lane string
 	// checkoutKey and runtimeKey are the keys the job would take.
 	checkoutKey, runtimeKey string
 	// seen is the waiter's last refresh; zero once cleared. It keeps a slot
@@ -323,17 +326,17 @@ func (t *inflightJobTracker) trackedJobContext(jobID string, fallback context.Co
 // host-slot waiter of another repo that could take it (#2827, see
 // hostSlotFreeLocked).
 func (t *inflightJobTracker) beginWithin(hostCap, repoLimit int, jobID string, queued queueOrder, repo, checkoutKey, runtimeKey string) bool {
-	admitted, _ := t.beginWithinLane(hostCap, repoLimit, false, jobID, queued, repo, checkoutKey, runtimeKey)
+	admitted, _ := t.beginWithinLane(hostCap, repoLimit, "", jobID, queued, repo, checkoutKey, runtimeKey)
 	return admitted
 }
 
-// beginWithinLane is beginWithin for a job that may run on the remote lane
-// (#2470). With the lane enabled a remote job is admitted against remoteCap and
-// never consumes a host slot; a local job is admitted against hostCap and never
-// consumes a remote slot. With the lane disabled every job is local. onRemote
-// reports the lane the job was registered on, so a caller keeping its own
-// per-lane counters charges the right one.
-func (t *inflightJobTracker) beginWithinLane(hostCap, repoLimit int, remote bool, jobID string, queued queueOrder, repo, checkoutKey, runtimeKey string) (admitted, onRemote bool) {
+// beginWithinLane is beginWithin for a job that may run on a remote lane
+// (#2470, #3048). With its lane enabled a remote job is admitted against that
+// lane's cap and never consumes a host slot; a local job is admitted against
+// hostCap and never consumes a remote slot. A job whose lane is disabled is
+// local. onRemote reports whether the job was registered on a remote lane, so
+// a caller keeping its own per-lane counters charges the right one.
+func (t *inflightJobTracker) beginWithinLane(hostCap, repoLimit int, lane string, jobID string, queued queueOrder, repo, checkoutKey, runtimeKey string) (admitted, onRemote bool) {
 	if t == nil {
 		return true, false
 	}
@@ -350,7 +353,10 @@ func (t *inflightJobTracker) beginWithinLane(hostCap, repoLimit int, remote bool
 		// the job stays queued for a later pass (#2517 step 3).
 		return false, false
 	}
-	remote = remote && t.remoteCap > 0
+	if !t.remoteLaneOnLocked(lane) {
+		lane = ""
+	}
+	remote := lane != ""
 	if !remote {
 		// A sweep may have lowered the limits since the caller sampled them
 		// (a pool pass samples them before a slow isolation allocation): the
@@ -369,7 +375,7 @@ func (t *inflightJobTracker) beginWithinLane(hostCap, repoLimit int, remote bool
 	}
 	switch {
 	case remote:
-		if _, remoteInFlight := t.laneTotalsLocked(); remoteInFlight >= t.remoteCap {
+		if t.remoteInFlightLocked(lane) >= t.remoteCaps[lane] {
 			return false, false
 		}
 	case hostCap > 0:
@@ -379,7 +385,7 @@ func (t *inflightJobTracker) beginWithinLane(hostCap, repoLimit int, remote bool
 		}
 	}
 	jobCtx, cancelJob := context.WithCancel(t.runCtx)
-	t.jobs[jobID] = inflightDispatch{repo: repo, checkoutKey: checkoutKey, runtimeKey: runtimeKey, remote: remote, runCtx: jobCtx, cancelRun: cancelJob}
+	t.jobs[jobID] = inflightDispatch{repo: repo, checkoutKey: checkoutKey, runtimeKey: runtimeKey, lane: lane, runCtx: jobCtx, cancelRun: cancelJob}
 	if checkoutKey != "" {
 		t.checkouts[checkoutKey]++
 	}
@@ -413,7 +419,7 @@ func (t *inflightJobTracker) hostSlotFreeLocked(hostCap int, repo string, queued
 	if hostCap <= 0 {
 		return true
 	}
-	held, _ := t.laneTotalsLocked()
+	held := t.localInFlightLocked()
 	if held >= hostCap {
 		return false
 	}
@@ -508,11 +514,11 @@ func (t *inflightJobTracker) dispatchLimits(repo string, limit, hostCap int) (in
 }
 
 // waiterCanStartLocked reports whether waiter's repo could start it now but
-// for the host: it needs a host slot (the remote lane is off or the job is
+// for the host: it needs a host slot (its remote lane is off or the job is
 // local), the repo runs fewer local jobs than repoLimit, and the job's
 // checkout and runtime session are free. Caller holds t.mu.
 func (t *inflightJobTracker) waiterCanStartLocked(waiter hostSlotWaiter, repoLimit int) bool {
-	if waiter.remote && t.remoteCap > 0 {
+	if t.remoteLaneOnLocked(waiter.lane) {
 		return false
 	}
 	if waiter.checkoutKey != "" && (t.checkouts[waiter.checkoutKey] > 0 || t.reserved[waiter.checkoutKey] > 0) {
@@ -710,7 +716,7 @@ const isolatedWaiterKeyPrefix = "isolated:"
 // started jobs sees a queue list some of which admission would now refuse
 // for its own starts (a finished started job, another head of a review it
 // started), and keeping a slot for one of them would idle it.
-func noteHostSlotWaiter(ctx context.Context, store *db.Store, tracker *inflightJobTracker, hostCap int, repo string, repoLimit int, laneOn bool, canIsolate func(job db.Job, checkoutHeld, runtimeHeld func(key string) bool) bool, pending []db.Job, fullMark *uint64) {
+func noteHostSlotWaiter(ctx context.Context, store *db.Store, tracker *inflightJobTracker, hostCap int, repo string, repoLimit int, canIsolate func(job db.Job, checkoutHeld, runtimeHeld func(key string) bool) bool, pending []db.Job, fullMark *uint64) {
 	if tracker == nil || hostCap <= 0 {
 		return
 	}
@@ -724,8 +730,8 @@ func noteHostSlotWaiter(ctx context.Context, store *db.Store, tracker *inflightJ
 	runtimeHeld := func(key string) bool { return runtimes[key] }
 	for i := range pending {
 		job := &pending[i]
-		remote := queuedJobUsesRemoteLane(*job)
-		if tracker.inflightJob(job.ID) || (laneOn && remote) {
+		lane := queuedJobRemoteLane(*job)
+		if tracker.inflightJob(job.ID) || tracker.remoteLaneOn(lane) {
 			continue
 		}
 		claim := queuedJobResourceClaimFor(ctx, store, *job)
@@ -737,7 +743,7 @@ func noteHostSlotWaiter(ctx context.Context, store *db.Store, tracker *inflightJ
 				hook(repo, job.ID)
 			}
 			waiter := &hostSlotWaiter{
-				jobID: job.ID, order: jobQueueOrder(*job), remote: remote,
+				jobID: job.ID, order: jobQueueOrder(*job), lane: lane,
 				checkoutKey: claim.checkoutKey, runtimeKey: claim.runtimeKey,
 			}
 			if fullMark != nil {
@@ -756,48 +762,94 @@ func noteHostSlotWaiter(ctx context.Context, store *db.Store, tracker *inflightJ
 // deterministically (#2892).
 var hostWaiterNamingHook func(repo, jobID string)
 
-// laneTotalsLocked counts in-flight jobs per lane. Caller holds t.mu.
-func (t *inflightJobTracker) laneTotalsLocked() (local, remote int) {
-	for _, dispatch := range t.jobs {
-		if dispatch.remote {
-			remote++
-		} else {
-			local++
-		}
+// remoteLanes maps a remote lane, named by its cloud provider as
+// queuedJobRemoteLane returns it, to a count: a cap, or headroom (#3048).
+type remoteLanes map[string]int
+
+func (r remoteLanes) total() int {
+	n := 0
+	for _, count := range r {
+		n += count
 	}
-	return local, remote
+	return n
 }
 
-// setRemoteCap refreshes the remote lane ceiling from the tick's config read.
-// Lowering it never evicts running jobs; it only stops new remote admissions.
-func (t *inflightJobTracker) setRemoteCap(remoteCap int) {
+// localInFlightLocked counts in-flight jobs on the host lane. Caller holds t.mu.
+func (t *inflightJobTracker) localInFlightLocked() int {
+	n := 0
+	for _, dispatch := range t.jobs {
+		if dispatch.lane == "" {
+			n++
+		}
+	}
+	return n
+}
+
+// remoteInFlightLocked counts in-flight jobs on one remote lane. Caller holds
+// t.mu.
+func (t *inflightJobTracker) remoteInFlightLocked(lane string) int {
+	n := 0
+	for _, dispatch := range t.jobs {
+		if dispatch.lane == lane {
+			n++
+		}
+	}
+	return n
+}
+
+// remoteLaneOnLocked reports whether lane is a remote lane with a positive
+// cap. Caller holds t.mu.
+func (t *inflightJobTracker) remoteLaneOnLocked(lane string) bool {
+	return lane != "" && t.remoteCaps[lane] > 0
+}
+
+// remoteLaneOn is remoteLaneOnLocked for a caller not holding t.mu.
+func (t *inflightJobTracker) remoteLaneOn(lane string) bool {
+	if t == nil || lane == "" {
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.remoteLaneOnLocked(lane)
+}
+
+// setRemoteCaps refreshes the remote lane ceilings from the tick's config
+// read. Lowering one never evicts running jobs; it only stops new admissions
+// on that lane.
+func (t *inflightJobTracker) setRemoteCaps(caps remoteLanes) {
 	if t == nil {
 		return
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.remoteCap = remoteCap
+	t.remoteCaps = caps
 }
 
-// laneHeadroom reports how many more local (bounded by hostCap) and remote
-// (bounded by remoteCap) jobs may begin. remote is 0 when the lane is off.
-// hostCap <= 0 means the local lane is unbounded within this pass's limit.
-func (t *inflightJobTracker) laneHeadroom(hostCap int) (local, remote int, laneOn bool) {
+// laneHeadroom reports how many more local (bounded by hostCap) jobs may
+// begin, and per enabled remote lane how many more jobs that lane admits. A
+// lane without a positive cap is absent from remote; laneOn reports whether
+// any is present. hostCap <= 0 means the local lane is unbounded within this
+// pass's limit.
+func (t *inflightJobTracker) laneHeadroom(hostCap int) (local int, remote remoteLanes, laneOn bool) {
 	if hostCap <= 0 {
 		hostCap = math.MaxInt32 // unbounded local lane, as beginWithin treats it
 	}
 	if t == nil {
-		return hostCap, 0, false
+		return hostCap, nil, false
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	localInFlight, remoteInFlight := t.laneTotalsLocked()
-	local = hostCap - localInFlight
-	if t.remoteCap > 0 {
-		remote = t.remoteCap - remoteInFlight
-		laneOn = true
+	local = hostCap - t.localInFlightLocked()
+	for lane, laneCap := range t.remoteCaps {
+		if laneCap <= 0 {
+			continue
+		}
+		if remote == nil {
+			remote = remoteLanes{}
+		}
+		remote[lane] = max(laneCap-t.remoteInFlightLocked(lane), 0)
 	}
-	return max(local, 0), max(remote, 0), laneOn
+	return max(local, 0), remote, len(remote) > 0
 }
 
 // cancelJob interrupts one tracked delivery after the durable liveness
@@ -829,7 +881,7 @@ func (t *inflightJobTracker) end(jobID string) {
 		return
 	}
 	delete(t.jobs, jobID)
-	if !dispatch.remote {
+	if dispatch.lane == "" {
 		t.releaseSeq++
 	}
 	if dispatch.cancelRun != nil {
@@ -937,7 +989,7 @@ func (t *inflightJobTracker) inflightLocal(repo string) int {
 func (t *inflightJobTracker) inflightLocalLocked(repo string) int {
 	n := 0
 	for _, dispatch := range t.jobs {
-		if dispatch.repo == repo && !dispatch.remote {
+		if dispatch.repo == repo && dispatch.lane == "" {
 			n++
 		}
 	}
@@ -950,105 +1002,140 @@ func (t *inflightJobTracker) inflightLocalLocked(repo string) int {
 // keeps --workers a HOST-wide bound: without it, per-repo async dispatch would
 // multiply the cap by the number of enabled repos (main's inline sweep ran one
 // repo's batch at a time, so at most `workers` jobs ever ran host-wide). Jobs on
-// the remote lane (#2470) are excluded: remoteCap bounds them instead.
+// the remote lanes (#2470, #3048) are excluded: their caps bound them instead.
 func (t *inflightJobTracker) total() int {
 	if t == nil {
 		return 0
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	local, _ := t.laneTotalsLocked()
-	return local
+	return t.localInFlightLocked()
 }
 
-// refreshRemoteLaneCap re-reads [remote_exec] cost_max_concurrent once per tick
-// so the remote lane (#2470) follows live config edits like --workers does. An
-// unreadable config turns the lane off (0), the conservative fallback: remote
-// jobs then count against --workers exactly as before #2470. The execution
-// backend's own reservation still enforces the cost cap at provisioning.
+// refreshRemoteLaneCap re-reads each cloud provider's cost_max_concurrent once
+// per tick so the remote lanes (#2470, #3048) follow live config edits like
+// --workers does. An unreadable config turns every lane off, the conservative
+// fallback: remote jobs then count against --workers exactly as before #2470.
+// The execution backend's own reservation still enforces each provider's cost
+// cap at provisioning.
 func refreshRemoteLaneCap(worker jobWorker, tracker *inflightJobTracker) {
 	if tracker == nil {
 		return
 	}
-	remoteCap := 0
+	var caps remoteLanes
 	if paths, err := worker.configPaths(); err == nil {
 		if cfg, err := config.LoadRemoteExecConfig(paths); err == nil {
-			remoteCap = max(cfg.ExecBackendCost.MaxConcurrent, 0)
+			caps = remoteLaneCaps(cfg)
 		}
 	}
-	tracker.setRemoteCap(remoteCap)
+	tracker.setRemoteCaps(caps)
 }
 
-// queuedJobUsesRemoteLane reports whether a queued job's persisted payload pins
-// the E2B remote backend (#2470). Only the persisted override counts: it is what
-// the worker will honor, and routing (the review router, disk-guard switch)
-// writes it before dispatch. sandboxd providers stay on the host lane: the Linux
-// one runs its Firecracker guests on this host, and both already enforce their
-// own small caps. An unreadable payload is treated as local, the conservative
-// lane.
-func queuedJobUsesRemoteLane(job db.Job) bool {
+// remoteLaneCaps is each cloud provider's lane cap in cfg. sandboxd providers
+// have no lane: see queuedJobRemoteLane.
+func remoteLaneCaps(cfg config.RemoteExecConfig) remoteLanes {
+	caps := remoteLanes{config.RemoteExecProviderE2B: max(cfg.ExecBackendCost.MaxConcurrent, 0)}
+	if cfg.AnySandbox != nil {
+		caps[config.RemoteExecProviderAnySandbox] = max(cfg.AnySandbox.Cost.MaxConcurrent, 0)
+	}
+	return caps
+}
+
+// queuedJobRemoteLane is the remote lane a queued job's persisted payload pins
+// (#2470, #3048): its cloud provider when the payload overrides the backend to
+// remote, else "" (the host lane). Only the persisted override counts: it is
+// what the worker will honor, and routing (the review router, disk-guard
+// switch, a repository checks route) writes it before dispatch. E2B and
+// AnySandbox run the runtime in a provider sandbox and use no host worker.
+// sandboxd providers stay on the host lane: the Linux one runs its
+// Firecracker guests on this host, and both already enforce their own small
+// caps. An unreadable payload is treated as local, the conservative lane.
+func queuedJobRemoteLane(job db.Job) string {
 	payload, err := daemonJobPayload(job)
 	if err != nil {
-		return false
+		return ""
 	}
 	backend, present := payload.ExecBackendOverride()
 	if !present || !strings.EqualFold(strings.TrimSpace(backend), "remote") {
-		return false
+		return ""
 	}
-	provider := strings.ToLower(strings.TrimSpace(payload.ExecProvider))
-	return provider == "" || provider == "e2b"
+	switch provider := strings.ToLower(strings.TrimSpace(payload.ExecProvider)); provider {
+	case "", config.RemoteExecProviderE2B:
+		return config.RemoteExecProviderE2B
+	case config.RemoteExecProviderAnySandbox:
+		return config.RemoteExecProviderAnySandbox
+	default:
+		return ""
+	}
 }
 
 // laneBudgets is a pass's dispatch budget per lane (#2470). The per-repo limit
 // bounds host work only, so the local budget is the repo's LOCAL remainder
-// clamped by host headroom, and the remote budget is remote headroom alone:
-// remote jobs neither consume nor are bounded by per-repo slots. With the lane
-// off every job is local and remote is 0, exactly the pre-#2470 budget.
-func laneBudgets(repoLocalSlots, hostCap int, tracker *inflightJobTracker) (local, remote int, laneOn bool) {
+// clamped by host headroom, and each remote budget is that lane's headroom
+// alone: remote jobs neither consume nor are bounded by per-repo slots. With
+// every lane off every job is local, exactly the pre-#2470 budget.
+func laneBudgets(repoLocalSlots, hostCap int, tracker *inflightJobTracker) (local int, remote remoteLanes, laneOn bool) {
 	hostLocal, remote, laneOn := tracker.laneHeadroom(hostCap)
 	return max(min(repoLocalSlots, hostLocal), 0), remote, laneOn
 }
 
-// selectRunnableByLane is selectRunnableQueuedJobsSeeded with the remote lane
-// (#2470): local jobs are selected against the local budget and remote jobs
-// against the remote budget, each in FIFO order, so a local backlog on a full
-// host never consumes slots a remote job could use, and vice versa. The remote
-// pass is seeded with the keys the local pass just selected so the two never
-// pick jobs that share a checkout or runtime session, or reviews of one pull
-// request at different heads (#2726). With the lane off this is exactly the
-// single selection used before #2470.
-func selectRunnableByLane(ctx context.Context, store *db.Store, pending []db.Job, local, remote int, laneOn bool, seedCheckouts, seedRuntimes map[string]bool) ([]db.Job, []db.Job) {
+// selectRunnableByLane is selectRunnableQueuedJobsSeeded with the remote lanes
+// (#2470, #3048): local jobs are selected against the local budget and each
+// remote lane's jobs against that lane's budget, each in FIFO order, so a
+// backlog on one lane never consumes slots another lane's job could use. Each
+// later selection is seeded with the keys the earlier ones just selected, so
+// no two picks share a checkout or runtime session, or are reviews of one
+// pull request at different heads (#2726). A job whose lane has no budget
+// entry (lane off) is local. With every lane off this is exactly the single
+// selection used before #2470.
+func selectRunnableByLane(ctx context.Context, store *db.Store, pending []db.Job, local int, remote remoteLanes, laneOn bool, seedCheckouts, seedRuntimes map[string]bool) ([]db.Job, []db.Job) {
 	if !laneOn {
 		return selectRunnableQueuedJobsSeeded(ctx, store, pending, local, seedCheckouts, seedRuntimes, nil)
 	}
-	var localJobs, remoteJobs []db.Job
+	var localJobs []db.Job
+	laneJobs := map[string][]db.Job{}
 	for _, job := range pending {
-		if queuedJobUsesRemoteLane(job) {
-			remoteJobs = append(remoteJobs, job)
-		} else {
-			localJobs = append(localJobs, job)
+		if lane := queuedJobRemoteLane(job); lane != "" {
+			if _, on := remote[lane]; on {
+				laneJobs[lane] = append(laneJobs[lane], job)
+				continue
+			}
 		}
+		localJobs = append(localJobs, job)
 	}
 	queued, remaining := selectRunnableQueuedJobsSeeded(ctx, store, localJobs, local, seedCheckouts, seedRuntimes, nil)
-	if len(remoteJobs) == 0 {
+	if len(laneJobs) == 0 {
 		return queued, remaining
 	}
 	checkouts := copyStringSet(seedCheckouts)
 	runtimes := copyStringSet(seedRuntimes)
 	reviews := map[string]string{}
-	for _, job := range queued {
-		if key := queuedJobCheckoutKey(ctx, store, job); key != "" {
-			checkouts[key] = true
-		}
-		if key := queuedJobRuntimeResourceKey(ctx, store, job); key != "" {
-			runtimes[key] = true
-		}
-		if key, head, ok := queuedJobReviewOverlap(job); ok {
-			reviews[key] = head
+	seed := func(selected []db.Job) {
+		for _, job := range selected {
+			if key := queuedJobCheckoutKey(ctx, store, job); key != "" {
+				checkouts[key] = true
+			}
+			if key := queuedJobRuntimeResourceKey(ctx, store, job); key != "" {
+				runtimes[key] = true
+			}
+			if key, head, ok := queuedJobReviewOverlap(job); ok {
+				reviews[key] = head
+			}
 		}
 	}
-	remoteQueued, remoteRemaining := selectRunnableQueuedJobsSeeded(ctx, store, remoteJobs, remote, checkouts, runtimes, reviews)
-	return append(queued, remoteQueued...), append(remaining, remoteRemaining...)
+	seed(queued)
+	lanes := make([]string, 0, len(laneJobs))
+	for lane := range laneJobs {
+		lanes = append(lanes, lane)
+	}
+	slices.Sort(lanes)
+	for _, lane := range lanes {
+		laneQueued, laneRemaining := selectRunnableQueuedJobsSeeded(ctx, store, laneJobs[lane], remote[lane], checkouts, runtimes, reviews)
+		seed(laneQueued)
+		queued = append(queued, laneQueued...)
+		remaining = append(remaining, laneRemaining...)
+	}
+	return queued, remaining
 }
 
 // checkoutHeld reports whether an in-flight dispatched job currently holds the
@@ -1586,19 +1673,20 @@ func dispatchQueuedJobsTracked(ctx context.Context, worker jobWorker, limit int,
 	fullMark := tracker.hostFullMark()
 	room := limit - tracker.inflightLocal(repoFilter)
 	localBudget, remoteBudget, laneOn := laneBudgets(room, hostCap, tracker)
-	if localBudget+remoteBudget <= 0 || len(eligible) == 0 {
+	if localBudget+remoteBudget.total() <= 0 || len(eligible) == 0 {
 		// #2892: only a read that left this repo room and the host none
 		// judged the host full; any other zero budget lets discovery judge.
 		var judged *uint64
 		if room > 0 && localBudget == 0 {
 			judged = &fullMark
 		}
-		noteHostSlotWaiter(ctx, worker.Store, tracker, hostCap, repoFilter, limit, laneOn, nil, eligible, judged)
+		noteHostSlotWaiter(ctx, worker.Store, tracker, hostCap, repoFilter, limit, nil, eligible, judged)
 		return tracker.takeErr(repoFilter)
 	}
 	seedCheckouts, seedRuntimes := tracker.seeds()
 	queued, remaining := selectRunnableByLane(ctx, worker.Store, eligible, localBudget, remoteBudget, laneOn, seedCheckouts, seedRuntimes)
 	explainHeldBackJobs(ctx, worker, tracker, remaining)
+	started := 0
 	for _, job := range queued {
 		job := job
 		if !worker.Admission.Reserve(job.ID, func() admissionEstimate { return worker.admissionEstimate(ctx, job) }) {
@@ -1610,7 +1698,7 @@ func dispatchQueuedJobsTracked(ctx context.Context, worker jobWorker, limit int,
 		// beginWithin re-checks the host-global cap atomically with registration:
 		// a concurrent pool pass for another repo may have consumed the headroom
 		// this pass's slot computation saw.
-		if admitted, _ := tracker.beginWithinLane(hostCap, limit, queuedJobUsesRemoteLane(job), job.ID, jobQueueOrder(job), repoFilter, checkoutKey, runtimeKey); !admitted {
+		if admitted, _ := tracker.beginWithinLane(hostCap, limit, queuedJobRemoteLane(job), job.ID, jobQueueOrder(job), repoFilter, checkoutKey, runtimeKey); !admitted {
 			worker.Admission.Release(job.ID)
 			continue
 		}
@@ -1618,13 +1706,14 @@ func dispatchQueuedJobsTracked(ctx context.Context, worker jobWorker, limit int,
 		// goroutine returns, whatever the outcome (runPoolJobRecovered turns a
 		// panic into an error, and the defers run either way).
 		worker.dispatchedReviews.register(job)
+		started++
 		runCtx := tracker.trackedJobContext(job.ID, ctx)
 		go func() {
 			defer tracker.end(job.ID)
 			defer worker.dispatchedReviews.release(job.ID)
 			defer worker.Admission.Release(job.ID)
 			err := runPoolJobRecovered(runCtx, worker, job)
-			if err != nil && !errors.Is(err, errRuntimeSessionBusy) && !errors.Is(err, context.Canceled) {
+			if err != nil && !errors.Is(err, errRuntimeSessionBusy) && !errors.Is(err, errReviewLaneReselect) && !errors.Is(err, context.Canceled) {
 				tracker.recordErr(repoFilter, err)
 			}
 		}()
@@ -1632,8 +1721,15 @@ func dispatchQueuedJobsTracked(ctx context.Context, worker jobWorker, limit int,
 	// #2827: name the job this repo waits with for a host slot, so the next
 	// freed slot is kept for it when it is the oldest waiting. Without it the
 	// sweep's fixed repo order gave every freed slot to the first repo with
-	// queued work.
-	noteHostSlotWaiter(ctx, worker.Store, tracker, hostCap, repoFilter, limit, laneOn, nil, eligible, nil)
+	// queued work. #3048: a pass that left this repo room, found the host
+	// full and started nothing selected only because a remote lane had room;
+	// it keeps the host-full judgement the early return above would have, so
+	// a host slot freed meanwhile stays with the waiter.
+	var judged *uint64
+	if room > 0 && localBudget == 0 && started == 0 {
+		judged = &fullMark
+	}
+	noteHostSlotWaiter(ctx, worker.Store, tracker, hostCap, repoFilter, limit, nil, eligible, judged)
 	return tracker.takeErr(repoFilter)
 }
 

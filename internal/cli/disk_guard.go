@@ -387,9 +387,49 @@ func (w jobWorker) undoDiskGuardRoute(ctx context.Context, job db.Job, state wor
 	if err != nil || latest.LifecycleGeneration != job.LifecycleGeneration {
 		return false
 	}
-	payload, err := daemonJobPayload(latest)
-	if err != nil || !payload.DiskGuardRouted {
+	payload, encoded, event, waitFor, ok := diskGuardUndoneRoute(latest, cause)
+	if !ok {
 		return false
+	}
+	var undone bool
+	if running {
+		undone, err = w.Store.TransitionJobStatePayloadWithEventAtGeneration(ctx, job.ID, string(workflow.JobRunning),
+			job.LifecycleGeneration, string(workflow.JobQueued), encoded, event)
+	} else {
+		undone, err = w.Store.RerouteQueuedJobPayload(ctx, job.ID, encoded, job.LifecycleGeneration, event)
+	}
+	if err != nil || !undone {
+		return false
+	}
+	w.reportDiskGuardRouteUndone(ctx, latest, payload, waitFor, cause)
+	return true
+}
+
+// undoDiskGuardRouteIfUnchanged undoes the disk-guard route of a queued
+// review only while the row still holds snapshot's payload, the one remote
+// admission refused (#3048). A dispatch scan that rerouted the review in the
+// meantime makes it change nothing: undone is false and the caller returns the
+// review to selection rather than settling it.
+func (w jobWorker) undoDiskGuardRouteIfUnchanged(ctx context.Context, snapshot db.Job, cause error) (bool, error) {
+	payload, encoded, event, waitFor, ok := diskGuardUndoneRoute(snapshot, cause)
+	if !ok {
+		return false, nil
+	}
+	undone, err := w.Store.RerouteQueuedJobPayloadIfUnchanged(ctx, snapshot.ID, snapshot.Payload, encoded, snapshot.LifecycleGeneration, event)
+	if err != nil || !undone {
+		return false, err
+	}
+	w.reportDiskGuardRouteUndone(ctx, snapshot, payload, waitFor, cause)
+	return true, nil
+}
+
+// diskGuardUndoneRoute is job's payload with its disk-guard route undone, the
+// event recording it, and what the review now waits for; ok is false when job
+// is not disk-guard routed.
+func diskGuardUndoneRoute(job db.Job, cause error) (payload workflow.JobPayload, encoded string, event db.JobEvent, waitFor string, ok bool) {
+	payload, err := daemonJobPayload(job)
+	if err != nil || !payload.DiskGuardRouted {
+		return payload, "", db.JobEvent{}, "", false
 	}
 	payload.ClearExecBackendOverride()
 	payload.PolicyRoutedReview = false
@@ -399,11 +439,11 @@ func (w jobWorker) undoDiskGuardRoute(ctx context.Context, job db.Job, state wor
 	// in the registered checkout and fail on the head (#2527). Mark it as owning
 	// a read-only worktree, the shape a retried seat already has (#2341), so
 	// the worker allocates its exact-head seat before running it locally.
-	if latest.Type == "review" && payload.PullRequest > 0 && strings.TrimSpace(payload.HeadSHA) != "" &&
+	if job.Type == "review" && payload.PullRequest > 0 && strings.TrimSpace(payload.HeadSHA) != "" &&
 		strings.TrimSpace(payload.WorktreePath) == "" {
 		payload.ReadOnlyWorktree = true
 	}
-	waitFor := "waits for local disk again"
+	waitFor = "waits for local disk again"
 	var refusal *remoteReviewAdmissionRefusal
 	if errors.As(cause, &refusal) && refusal.reason == remoteReviewAvoidedCIPending {
 		retryAt := time.Now().UTC().Add(diskGuardCIPendingRetryInterval)
@@ -412,27 +452,20 @@ func (w jobWorker) undoDiskGuardRoute(ctx context.Context, job db.Job, state wor
 	} else {
 		payload.DiskGuardRouteDeclined = true
 	}
-	encoded, err := json.Marshal(payload)
+	raw, err := json.Marshal(payload)
 	if err != nil {
-		return false
+		return payload, "", db.JobEvent{}, "", false
 	}
-	event := db.JobEvent{JobID: job.ID, Kind: diskGuardRouteUndoneEventKind,
+	event = db.JobEvent{JobID: job.ID, Kind: diskGuardRouteUndoneEventKind,
 		Message: "remote run did not start, so this review " + waitFor + ": " + cause.Error()}
-	var undone bool
-	if running {
-		undone, err = w.Store.TransitionJobStatePayloadWithEventAtGeneration(ctx, job.ID, string(workflow.JobRunning),
-			job.LifecycleGeneration, string(workflow.JobQueued), string(encoded), event)
-	} else {
-		undone, err = w.Store.RerouteQueuedJobPayload(ctx, job.ID, string(encoded), job.LifecycleGeneration, event)
-	}
-	if err != nil || !undone {
-		return false
-	}
+	return payload, string(raw), event, waitFor, true
+}
+
+func (w jobWorker) reportDiskGuardRouteUndone(ctx context.Context, job db.Job, payload workflow.JobPayload, waitFor string, cause error) {
 	writeLine(w.Stdout, "job %s: disk-guard remote route undone, waiting locally: %v", job.ID, cause)
 	// One alert per job for the undo, separate from the routed alert (#2372).
-	diskGuardAlert(ctx, w, latest, payload, diskGuardRouteUndoneAlertEventKind,
+	diskGuardAlert(ctx, w, job, payload, diskGuardRouteUndoneAlertEventKind,
 		fmt.Sprintf("The remote run of this review did not start, so it %s. Cause: %s", waitFor, cause.Error()))
-	return true
 }
 
 func daemonDiskGuardLine(paths config.Paths) string {

@@ -41,6 +41,12 @@ func loadReviewChecksRoute(paths config.Paths, repo string) (reviewChecksRoute, 
 	// The joined error covers every [review] field; only this repository's
 	// checks routing decides here, and its error is kept per repository.
 	reviewConfig, _ := config.LoadReviewConfig(paths)
+	return reviewChecksRouteFrom(reviewConfig, repo)
+}
+
+// reviewChecksRouteFrom is loadReviewChecksRoute over an already read
+// configuration.
+func reviewChecksRouteFrom(reviewConfig config.ReviewConfig, repo string) (reviewChecksRoute, bool, error) {
 	route, err := reviewConfig.ChecksRoute(repo)
 	if err != nil {
 		return reviewChecksRoute{}, false, fmt.Errorf("review of %s refused: its checks routing is invalid: %w", repo, err)
@@ -186,7 +192,23 @@ func (w jobWorker) routeReviewChecks(ctx context.Context, job db.Job, payload wo
 	if err != nil {
 		return job, payload, true, err
 	}
+	return w.applyReviewChecksRouteToJob(ctx, job, payload, paths, route, enabled)
+}
+
+// applyReviewChecksRouteToJob is routeReviewChecks for a route the caller has
+// already read, so a dispatch scan applies the same configuration it
+// classified the review by.
+func (w jobWorker) applyReviewChecksRouteToJob(ctx context.Context, job db.Job, payload workflow.JobPayload, paths config.Paths, route reviewChecksRoute, enabled bool) (db.Job, workflow.JobPayload, bool, error) {
 	if !enabled {
+		// A route the daemon derived (#3048) leaves with the configuration
+		// that set it: the review waits as the unrouted review it was
+		// enqueued as, which is what it would have been had no scan reached
+		// it before the route was removed.
+		if payload.ReviewChecksRouteDerived {
+			clearDerivedReviewChecksRoute(&payload)
+			payload.ReviewChecksRouted, payload.ReviewChecksRouteDerived = false, false
+			return w.persistReviewRoute(ctx, job, payload, fmt.Sprintf("checks routing cleared: [repos.%q.review] no longer routes reviews remotely", strings.TrimSpace(payload.Repo)))
+		}
 		// A router preference exists only while its repository opts in
 		// (#3033): a queued review routed under a since-removed route loses it
 		// and keeps every other selector it was given.
@@ -196,9 +218,26 @@ func (w jobWorker) routeReviewChecks(ctx context.Context, job db.Job, payload wo
 		payload.ExecRouterPrefer = ""
 		return w.persistReviewRoute(ctx, job, payload, fmt.Sprintf("router_prefer cleared: [repos.%q.review] no longer routes reviews remotely", strings.TrimSpace(payload.Repo)))
 	}
+	// A route the daemon derived for a review enqueued without selectors
+	// (#3048) is not the requester's choice: while the review waits it follows
+	// the repository's current route, provider and upload policy included,
+	// instead of being refused as if it had been pinned.
+	derived := payload.ReviewChecksRouteDerived
+	if derived && !route.routed(payload) {
+		clearDerivedReviewChecksRoute(&payload)
+	}
+	// A route fixed at dispatch keeps its provider, E2B included: a dispatch
+	// stores E2B as an empty provider, which selectionError would otherwise
+	// read as "none named" and let the current route replace.
+	if payload.ReviewChecksRouted && !derived && strings.TrimSpace(payload.ExecProvider) != route.provider {
+		return job, payload, true, fmt.Errorf("review of %s refused: it was routed at dispatch to provider %q, but %s now routes to %q; re-dispatch it", strings.TrimSpace(payload.Repo), firstNonEmptyRemoteReview(strings.TrimSpace(payload.ExecProvider), config.RemoteExecProviderE2B), route.setting(), route.Provider)
+	}
 	backend, backendSet := payload.ExecBackendOverride()
 	if err := route.selectionError(backend, backendSet, payload.ExecProvider, false); err != nil {
 		return job, payload, true, err
+	}
+	if !backendSet && strings.TrimSpace(payload.ExecProvider) == "" {
+		derived = true
 	}
 	// Checked on every run, routed or not: a model-pool fallback can move a
 	// routed review onto a runtime this route has no template for.
@@ -221,6 +260,7 @@ func (w jobWorker) routeReviewChecks(ctx context.Context, job db.Job, payload wo
 	payload.ExecTemplate = route.Template
 	payload.ExecRouterPrefer = route.RouterPrefer
 	payload.ReviewChecksRouted = true
+	payload.ReviewChecksRouteDerived = derived
 	// The route is capability, not spend: neither the policy CI gate nor the
 	// disk guard's undo-to-local applies to it.
 	payload.PolicyRoutedReview = false
@@ -232,6 +272,14 @@ func (w jobWorker) routeReviewChecks(ctx context.Context, job db.Job, payload wo
 		payload.Instructions = strings.TrimSpace(payload.Instructions + "\n\n" + mergedTreeReviewNotice)
 	}
 	return w.persistReviewRoute(ctx, job, payload, route.reason())
+}
+
+// clearDerivedReviewChecksRoute removes the selectors, upload policy and
+// workspace notice a derived checks route wrote.
+func clearDerivedReviewChecksRoute(payload *workflow.JobPayload) {
+	payload.ClearExecBackendOverride()
+	payload.ReviewChecksUpload, payload.ReviewChecksUploadExclude, payload.ReviewChecksUploadGate = "", nil, ""
+	payload.Instructions = strings.TrimSpace(strings.ReplaceAll(payload.Instructions, mergedTreeReviewNotice, ""))
 }
 
 // persistReviewRoute writes a queued review's rerouted payload with its
@@ -254,6 +302,66 @@ func (w jobWorker) persistReviewRoute(ctx context.Context, job db.Job, payload w
 	}
 	job.Payload = string(encoded)
 	return job, payload, true, nil
+}
+
+// routeQueuedReviewChecks applies the checks routing to the queued reviews of
+// a dispatch scan whose payload does not carry their repository's current
+// route, so lane selection sees the remote job each one is (#3048): a review
+// not routed yet, and a derived route the configuration has since changed. A
+// review the route refuses is left as it is, for run to refuse; one that left
+// the queue meanwhile is dropped. The configuration is read once per scan,
+// only when the scan holds a review, and each review is routed by that one
+// snapshot.
+func routeQueuedReviewChecks(ctx context.Context, worker jobWorker, jobs []db.Job) []db.Job {
+	var (
+		paths        config.Paths
+		reviewConfig config.ReviewConfig
+		loaded       bool
+	)
+	kept := jobs[:0]
+	for _, job := range jobs {
+		if strings.EqualFold(strings.TrimSpace(job.Type), "review") {
+			if !loaded {
+				var err error
+				if paths, err = worker.configPaths(); err != nil {
+					return jobs
+				}
+				reviewConfig, _ = config.LoadReviewConfig(paths)
+				loaded = true
+			}
+			if payload, err := daemonJobPayload(job); err == nil {
+				route, enabled, err := reviewChecksRouteFrom(reviewConfig, strings.TrimSpace(payload.Repo))
+				if err == nil && route.stale(payload, enabled) {
+					routed, _, owned, err := worker.applyReviewChecksRouteToJob(ctx, job, payload, paths, route, enabled)
+					if !owned {
+						continue
+					}
+					if err == nil {
+						job = routed
+					}
+				}
+			}
+		}
+		kept = append(kept, job)
+	}
+	return kept
+}
+
+// stale reports whether a dispatch scan should apply this route to payload:
+// an enabled route a review does not carry exactly, or, for a disabled route,
+// a derived route or a router preference (#3033) to clear. A route fixed at
+// dispatch is never written by a scan in either case: its lane is already in
+// the payload, and the worker applies the configuration current when it
+// runs, so a configuration that changes and reverts during the wait leaves
+// no trace on the row.
+func (r reviewChecksRoute) stale(payload workflow.JobPayload, enabled bool) bool {
+	if payload.ReviewChecksRouted && !payload.ReviewChecksRouteDerived {
+		return false
+	}
+	if enabled {
+		return !r.routed(payload)
+	}
+	return payload.ExecRouterPrefer != "" || payload.ReviewChecksRouteDerived
 }
 
 // reviewChecksRouteEnabled reports whether a review of repo is routed remote

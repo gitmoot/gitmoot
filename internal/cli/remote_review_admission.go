@@ -150,7 +150,11 @@ func (w jobWorker) admitRemoteReview(ctx context.Context, job db.Job, payload wo
 		return false, newRemoteReviewRefusal(remoteReviewAvoidedDuplicate, fmt.Sprintf("remote review subject %s is already owned by job %s", subjectKey, claim.JobID))
 	}
 
-	claimed, err := w.Store.ClaimRunningJobAtGeneration(ctx, job.ID, string(workflow.JobQueued), job.LifecycleGeneration, string(workflow.JobRunning), db.JobEvent{
+	// The claim is fenced on the exact payload admission evaluated (#3048): a
+	// dispatch scan that moved or removed the route while GitHub was read
+	// makes it change nothing, and the stale delivery goes back to selection
+	// without provisioning the old route's provider.
+	claimed, err := w.Store.ClaimQueuedJobIfPayloadUnchanged(ctx, job.ID, job.LifecycleGeneration, job.Payload, string(workflow.JobRunning), db.JobEvent{
 		JobID:   job.ID,
 		Kind:    string(workflow.JobRunning),
 		Message: "remote review admitted before execution-backend reservation",
@@ -168,6 +172,9 @@ func (w jobWorker) admitRemoteReview(ctx context.Context, job db.Job, payload wo
 		}
 		if latest.State == string(workflow.JobCancelled) {
 			return false, errRemoteReviewAdmissionCancelled
+		}
+		if latest.State == string(workflow.JobQueued) && latest.LifecycleGeneration == job.LifecycleGeneration {
+			return false, errRemoteReviewDeliveryStale
 		}
 		return false, fmt.Errorf("remote review admission lost queued claim: job %s is %s", job.ID, latest.State)
 	}
@@ -271,16 +278,63 @@ func (w jobWorker) remoteReviewRetryAdmission(ctx context.Context, job db.Job) e
 	return newRemoteReviewRefusal(remoteReviewAvoidedRetry, fmt.Sprintf("remote review job %s already used its one cloud attempt for this exact-head subject; retry requires explicit operator action or a classified retryable provider failure", job.ID))
 }
 
+// errRemoteReviewDeliveryStale is a remote review whose queued payload
+// changed after admission read it (#3048): a dispatch scan moved or removed
+// its route, or another writer held it. Nothing admission decided on that
+// snapshot applies; the job stays queued for selection.
+var errRemoteReviewDeliveryStale = errors.New("remote review payload changed during admission")
+
+// returnStaleRemoteReviewDelivery leaves a stale delivery's job queued. A
+// scheduler-admitted delivery returns errReviewLaneReselect, so the pool reap
+// restores any isolation and selection admits the job on its current route;
+// a foreground delivery returns nothing to do.
+func returnStaleRemoteReviewDelivery(ctx context.Context, job db.Job) error {
+	if schedulerLaneAdmitted(ctx) {
+		return fmt.Errorf("%w: job %s payload changed during remote review admission", errReviewLaneReselect, job.ID)
+	}
+	return nil
+}
+
+// recordRemoteReviewAdmissionRefusal fails the job for a refusal admission
+// formed on job's payload snapshot, fenced on that same snapshot, so a refusal
+// about a route a dispatch scan has since changed fails nothing and the job
+// goes back to selection (#3048). A disk-guard-routed review is still undone
+// to its local route, fenced on the same snapshot.
 func (w jobWorker) recordRemoteReviewAdmissionRefusal(ctx context.Context, job db.Job, err error) error {
 	var refusal *remoteReviewAdmissionRefusal
 	if !errors.As(err, &refusal) {
 		return w.finishQueuedJob(ctx, job, workflow.JobFailed, err)
 	}
 	kind := "remote_review_admission_avoided_" + refusal.reason
-	if _, eventErr := w.Store.ClaimJobEvent(ctx, db.JobEvent{JobID: job.ID, Kind: kind, Message: refusal.message}); eventErr != nil {
-		return eventErr
+	if payload, payloadErr := daemonJobPayload(job); payloadErr == nil && payload.DiskGuardRouted {
+		// The undo is fenced too: a scan that rerouted the review while its CI
+		// was read leaves the undo, and then the fenced failure below,
+		// changing nothing, and the review returns to selection (#3048).
+		undone, undoErr := w.undoDiskGuardRouteIfUnchanged(ctx, job, err)
+		if undoErr != nil {
+			return undoErr
+		}
+		if undone {
+			_, eventErr := w.Store.ClaimJobEvent(ctx, db.JobEvent{JobID: job.ID, Kind: kind, Message: refusal.message})
+			return eventErr
+		}
 	}
-	return w.finishQueuedJob(ctx, job, workflow.JobFailed, err)
+	failed, transitionErr := w.Store.TransitionQueuedJobIfPayloadUnchanged(ctx, job.ID, job.LifecycleGeneration, job.Payload, string(workflow.JobFailed),
+		db.JobEvent{JobID: job.ID, Kind: kind, Message: refusal.message},
+		db.JobEvent{JobID: job.ID, Kind: string(workflow.JobFailed), Message: err.Error()})
+	if transitionErr != nil {
+		return transitionErr
+	}
+	if !failed {
+		latest, getErr := w.Store.GetJob(ctx, job.ID)
+		if getErr != nil {
+			return getErr
+		}
+		if latest.State == string(workflow.JobQueued) && latest.LifecycleGeneration == job.LifecycleGeneration {
+			return returnStaleRemoteReviewDelivery(ctx, job)
+		}
+	}
+	return w.afterQueuedJobTransition(ctx, job.ID, workflow.JobFailed, err, failed)
 }
 
 func (w jobWorker) recordRetryableRemoteProviderFailure(ctx context.Context, job db.Job, err error) {

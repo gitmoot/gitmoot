@@ -154,7 +154,7 @@ func TestReclaimLoopRemovesWorktreeOfUnregisteredRepoThroughOwningCheckout(t *te
 		mu.Lock()
 		checkouts = append(checkouts, engineCheckout)
 		mu.Unlock()
-		if admitted, _ := tracker.beginWithinLane(0, 0, false, "renamed-probe", queueOrder{}, "renamed/repo", "repo:renamed/repo", ""); admitted {
+		if admitted, _ := tracker.beginWithinLane(0, 0, "", "renamed-probe", queueOrder{}, "renamed/repo", "repo:renamed/repo", ""); admitted {
 			renamedRepoStarted = true
 			tracker.end("renamed-probe")
 		}

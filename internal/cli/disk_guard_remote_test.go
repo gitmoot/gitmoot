@@ -46,8 +46,20 @@ func TestWarningBandRejectsNonE2BReviewRoutes(t *testing.T) {
 				t.Fatalf("non-E2B review escaped warning band: %v", got)
 			}
 			after, err := store.GetJob(ctx, before.ID)
-			if err != nil || after.Payload != before.Payload || after.State != before.State {
+			if err != nil || after.State != before.State {
 				t.Fatalf("holding the route changed its identity: %+v, %v", after, err)
+			}
+			// The dispatch scan persists a route it derives from the
+			// repository's checks route (#3048) before the guard holds the
+			// review; holding it writes nothing else.
+			if !checksRoute && after.Payload != before.Payload {
+				t.Fatalf("holding the route changed its payload: %s", after.Payload)
+			}
+			if checksRoute {
+				payload, err := daemonJobPayload(after)
+				if err != nil || payload.ExecProvider != "sandboxd" || !payload.ReviewChecksRouteDerived {
+					t.Fatalf("held review payload = %+v, %v; want only the derived sandboxd route", payload, err)
+				}
 			}
 		})
 	}

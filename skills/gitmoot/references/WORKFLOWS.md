@@ -47,6 +47,21 @@ checks_upload_exclude = ["output/"]                  # paths from the repo root
 checks_upload_gate_command = "/abs/path/upload-gate" # must exit 0 to upload
 ```
 
+A review the daemon routes itself (one enqueued without a backend or provider
+of its own by a producer other than the dispatch commands, such as the pull
+request watcher or a comment trigger) follows the repository's current
+routing while it waits: changing `checks_provider`, `checks_template` or the
+upload policy re-routes it. A review routed by a dispatch command
+(`gitmoot review request`, `gitmoot ask` and the other dispatch verbs) keeps
+the route it was dispatched with, and is refused if the routing changes under
+it.
+
+Reviews on E2B and reviews on AnySandbox wait for capacity separately: each
+provider admits up to its own `cost_max_concurrent`, and neither takes a slot
+from this host's workers or from the other provider. A provider needs a
+positive `cost_max_concurrent` to have a lane; without one its remote reviews
+take this host's worker slots instead.
+
 With `checks_upload = "merged-tree"` the sandbox gets no GitHub access. The
 daemon fetches the pull request's exact head and the tip of its target branch
 into `~/.gitmoot/review-sources/<owner>/<repo>.git`, merges them, and refuses

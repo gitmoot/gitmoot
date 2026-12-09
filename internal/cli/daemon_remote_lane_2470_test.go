@@ -50,7 +50,7 @@ func TestRemoteLaneAdmitsE2BJobsWhileHostIsFull(t *testing.T) {
 	const repoLimit = 1
 	tracker := newInflightJobTracker(ctx)
 	defer tracker.drain(io.Discard, 5*time.Second)
-	tracker.setRemoteCap(2)
+	tracker.setRemoteCaps(remoteLanes{"e2b": 2})
 	// The host is full: one local job already in flight on another checkout.
 	if !tracker.beginWithin(hostCap, 0, "busy-local", queueOrder{}, "owner/other", "repo:owner/other", "") {
 		t.Fatal("could not seed the in-flight local job")
@@ -60,8 +60,8 @@ func TestRemoteLaneAdmitsE2BJobsWhileHostIsFull(t *testing.T) {
 	// Budgets come from the same helper the pool and barrier passes use, with
 	// the repo's LOCAL remainder.
 	local, remoteRoom, laneOn := laneBudgets(repoLimit-tracker.inflightLocal("owner/repo"), hostCap, tracker)
-	if local != 0 || remoteRoom != 2 || !laneOn {
-		t.Fatalf("budgets local=%d remote=%d laneOn=%v, want 0/2/true", local, remoteRoom, laneOn)
+	if local != 0 || remoteRoom["e2b"] != 2 || len(remoteRoom) != 1 || !laneOn {
+		t.Fatalf("budgets local=%d remote=%v laneOn=%v, want 0/{e2b:2}/true", local, remoteRoom, laneOn)
 	}
 	queued, _ := selectRunnableByLane(ctx, store, pending, local, remoteRoom, laneOn, nil, nil)
 	var ids []string
@@ -72,16 +72,16 @@ func TestRemoteLaneAdmitsE2BJobsWhileHostIsFull(t *testing.T) {
 		t.Fatalf("selected %v with the host full, want the first two E2B jobs %v (sandboxd stays on the host lane)", ids, want)
 	}
 	for _, job := range queued {
-		admitted, onRemote := tracker.beginWithinLane(hostCap, 0, queuedJobUsesRemoteLane(job), job.ID, queueOrder{}, "owner/repo", "", "")
+		admitted, onRemote := tracker.beginWithinLane(hostCap, 0, queuedJobRemoteLane(job), job.ID, queueOrder{}, "owner/repo", "", "")
 		if !admitted || !onRemote {
 			t.Fatalf("remote lane refused %s below its cap (admitted=%v onRemote=%v)", job.ID, admitted, onRemote)
 		}
 		defer tracker.end(job.ID)
 	}
-	if admitted, _ := tracker.beginWithinLane(hostCap, 0, true, "remote-3", queueOrder{}, "owner/repo", "", ""); admitted {
+	if admitted, _ := tracker.beginWithinLane(hostCap, 0, "e2b", "remote-3", queueOrder{}, "owner/repo", "", ""); admitted {
 		t.Fatal("remote lane admitted a job past cost_max_concurrent")
 	}
-	if admitted, _ := tracker.beginWithinLane(hostCap, 0, false, "local-1", queueOrder{}, "owner/repo", "", ""); admitted {
+	if admitted, _ := tracker.beginWithinLane(hostCap, 0, "", "local-1", queueOrder{}, "owner/repo", "", ""); admitted {
 		t.Fatal("a local job was admitted past --workers because remote jobs were in flight")
 	}
 	if got := tracker.total(); got != 1 {
@@ -103,19 +103,100 @@ func TestRemoteLaneAdmitsE2BJobsWhileHostIsFull(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if queuedJobUsesRemoteLane(job) && poolIsolationCandidate(job, payload) {
+		if queuedJobRemoteLane(job) != "" && poolIsolationCandidate(job, payload) {
 			t.Fatalf("E2B job %s is an isolation candidate; isolation takes a host slot", job.ID)
 		}
 	}
 
 	// With the lane off (no cost_max_concurrent), E2B jobs share --workers as before.
-	tracker.setRemoteCap(0)
+	tracker.setRemoteCaps(nil)
 	if !tracker.beginWithin(hostCap, 0, "busy-local-2", queueOrder{}, "owner/other", "repo:owner/other", "") {
 		t.Fatal("could not refill the host")
 	}
 	defer tracker.end("busy-local-2")
-	if admitted, _ := tracker.beginWithinLane(hostCap, 0, true, "remote-3", queueOrder{}, "owner/repo", "", ""); admitted {
+	if admitted, _ := tracker.beginWithinLane(hostCap, 0, "e2b", "remote-3", queueOrder{}, "owner/repo", "", ""); admitted {
 		t.Fatal("with the remote lane off an E2B job bypassed the full host cap")
+	}
+}
+
+// #3048. AnySandbox runs the runtime in a cloud sandbox like E2B, so its jobs
+// take its own lane, bounded only by [remote_exec.anysandbox]
+// cost_max_concurrent: never a host slot, and never E2B's cap either way.
+func TestRemoteLaneAdmitsAnySandboxJobsOnItsOwnCap(t *testing.T) {
+	ctx := context.Background()
+	store := daemonWorkerStore(t)
+	seedDaemonWorkerRepo(t, store, "owner/repo", t.TempDir())
+	remote := "remote"
+	enqueue := func(id, provider string) db.Job {
+		t.Helper()
+		seedDaemonWorkerAgent(t, store, "agent-"+id, runtime.ShellRuntime, "unused", []string{"review"}, "owner/repo")
+		enqueueDaemonWorkerJob(t, store, workflow.JobRequest{ID: id, Agent: "agent-" + id, Action: "review", Repo: "owner/repo", Branch: "main", PullRequest: 1, HeadSHA: "0123456789abcdef0123456789abcdef01234567", ExecBackend: &remote, ExecProvider: provider})
+		job, err := store.GetJob(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return job
+	}
+	pending := []db.Job{
+		enqueue("any-1", "anysandbox"),
+		enqueue("any-2", "anysandbox"),
+		enqueue("any-3", "anysandbox"),
+		enqueue("e2b-1", ""),
+		enqueue("e2b-2", "e2b"),
+	}
+
+	const hostCap = 1
+	tracker := newInflightJobTracker(ctx)
+	defer tracker.drain(io.Discard, 5*time.Second)
+	tracker.setRemoteCaps(remoteLanes{"e2b": 1, "anysandbox": 2})
+	if !tracker.beginWithin(hostCap, 0, "busy-local", queueOrder{}, "owner/other", "repo:owner/other", "") {
+		t.Fatal("could not seed the in-flight local job")
+	}
+	defer tracker.end("busy-local")
+
+	local, room, laneOn := laneBudgets(1, hostCap, tracker)
+	if local != 0 || room["anysandbox"] != 2 || room["e2b"] != 1 || !laneOn {
+		t.Fatalf("budgets local=%d remote=%v laneOn=%v, want 0/{anysandbox:2 e2b:1}/true", local, room, laneOn)
+	}
+	queued, _ := selectRunnableByLane(ctx, store, pending, local, room, laneOn, nil, nil)
+	var ids []string
+	for _, job := range queued {
+		ids = append(ids, job.ID)
+	}
+	slices.Sort(ids)
+	if want := []string{"any-1", "any-2", "e2b-1"}; !slices.Equal(ids, want) {
+		t.Fatalf("selected %v with the host full, want %v: each lane up to its own cap", ids, want)
+	}
+	for _, job := range queued {
+		admitted, onRemote := tracker.beginWithinLane(hostCap, 0, queuedJobRemoteLane(job), job.ID, queueOrder{}, "owner/repo", "", "")
+		if !admitted || !onRemote {
+			t.Fatalf("remote lane refused %s below its cap (admitted=%v onRemote=%v)", job.ID, admitted, onRemote)
+		}
+		defer tracker.end(job.ID)
+	}
+	if admitted, _ := tracker.beginWithinLane(hostCap, 0, "anysandbox", "any-3", queueOrder{}, "owner/repo", "", ""); admitted {
+		t.Fatal("AnySandbox lane admitted a job past its cost_max_concurrent")
+	}
+	if admitted, _ := tracker.beginWithinLane(hostCap, 0, "e2b", "e2b-2", queueOrder{}, "owner/repo", "", ""); admitted {
+		t.Fatal("E2B lane admitted a job past its cap while the AnySandbox lane had room")
+	}
+	if got := tracker.total(); got != 1 {
+		t.Fatalf("host in-flight total = %d, want 1: AnySandbox jobs must not consume host slots", got)
+	}
+	for _, job := range pending {
+		payload, err := daemonJobPayload(job)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if poolIsolationCandidate(job, payload) {
+			t.Fatalf("remote job %s is an isolation candidate; isolation takes a host slot", job.ID)
+		}
+	}
+
+	// Without an AnySandbox cap its jobs share --workers as before #3048.
+	tracker.setRemoteCaps(remoteLanes{"e2b": 1})
+	if admitted, _ := tracker.beginWithinLane(hostCap, 0, "anysandbox", "any-3", queueOrder{}, "owner/repo", "", ""); admitted {
+		t.Fatal("with the AnySandbox lane off its job bypassed the full host cap")
 	}
 }
 
@@ -140,16 +221,27 @@ func TestRefreshRemoteLaneCapFollowsConfig(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	capNow := func() int { tracker.mu.Lock(); defer tracker.mu.Unlock(); return tracker.remoteCap }
+	capsNow := func() remoteLanes { tracker.mu.Lock(); defer tracker.mu.Unlock(); return tracker.remoteCaps }
+	key := filepath.Join(home, "anysandbox.key")
+	if err := os.WriteFile(key, []byte("placeholder"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	anySandbox := "[remote_exec.anysandbox]\napi_key_file = \"" + key + "\"\ntemplate = \"omp-review-v2\"\nomp_template = \"omp-review-v2\"\n" +
+		"base_url = \"https://anysandbox.example/e2b\"\ndomain = \"anysandbox.example\"\ncost_max_reserved_usd = 12\ncost_per_attempt_usd = 1\ncost_max_concurrent = 10\n"
 	write("[remote_exec]\ncost_max_reserved_usd = 90.0\ncost_per_attempt_usd = 4.5\ncost_max_concurrent = 20\n")
 	refreshRemoteLaneCap(worker, tracker)
-	if got := capNow(); got != 20 {
-		t.Fatalf("remote cap = %d, want 20 from config", got)
+	if got := capsNow(); got["e2b"] != 20 || got["anysandbox"] != 0 {
+		t.Fatalf("remote caps = %v, want e2b 20 from config and no AnySandbox lane without its section", got)
+	}
+	write("[remote_exec]\ncost_max_reserved_usd = 90.0\ncost_per_attempt_usd = 4.5\ncost_max_concurrent = 20\n" + anySandbox)
+	refreshRemoteLaneCap(worker, tracker)
+	if got := capsNow(); got["e2b"] != 20 || got["anysandbox"] != 10 {
+		t.Fatalf("remote caps = %v, want e2b 20 and anysandbox 10 from config", got)
 	}
 	write("[remote_exec]\ncost_max_concurrent = \"not a number\"\n")
 	refreshRemoteLaneCap(worker, tracker)
-	if got := capNow(); got != 0 {
-		t.Fatalf("remote cap = %d after an unreadable config, want 0 (lane off)", got)
+	if got := capsNow(); got.total() != 0 {
+		t.Fatalf("remote caps = %v after an unreadable config, want none (lanes off)", got)
 	}
 }
 
@@ -182,7 +274,7 @@ func TestPoolPassStaysAliveUntilRemoteLaneJobsAreReaped(t *testing.T) {
 	worker := poolSchedulerWorker(t, store, &cliWorkerFakeAdapter{output: poolSchedulerAskResult}, true)
 	tracker := newInflightJobTracker(ctx)
 	defer tracker.drain(io.Discard, 5*time.Second)
-	tracker.setRemoteCap(2)
+	tracker.setRemoteCaps(remoteLanes{"e2b": 2})
 	if !tracker.tryBeginPool("owner/repo") {
 		t.Fatal("could not begin the pool pass")
 	}

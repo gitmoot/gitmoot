@@ -336,18 +336,142 @@ func (w jobWorker) currentRemoteReviewDelivery(ctx context.Context, job db.Job, 
 	if err != nil {
 		return job, payload, false, err
 	}
-	backend, overridden := payload.ExecBackendOverride()
-	freshBackend, freshOverridden := fresh.ExecBackendOverride()
-	if current.Agent != job.Agent || fresh.Model != payload.Model ||
-		fresh.RuntimeOverride != payload.RuntimeOverride ||
-		fresh.RuntimeOverrideRef != payload.RuntimeOverrideRef ||
-		fresh.HeadSHA != payload.HeadSHA ||
-		freshBackend != backend || freshOverridden != overridden ||
-		fresh.ExecProvider != payload.ExecProvider || fresh.ExecTemplate != payload.ExecTemplate ||
-		fresh.ExecRouterPrefer != payload.ExecRouterPrefer {
+	if current.Agent != job.Agent || !sameRemoteReviewDelivery(payload, fresh) {
 		return job, payload, false, nil
 	}
 	return current, fresh, true, nil
+}
+
+// sameRemoteReviewDelivery reports whether two payloads of one review would
+// be delivered the same way: same model and runtime, same head, and the same
+// backend, provider, template and router preference. Anything else the
+// payload carries (an isolation worktree, a hold) is not delivery identity.
+func sameRemoteReviewDelivery(a, b workflow.JobPayload) bool {
+	backend, overridden := a.ExecBackendOverride()
+	otherBackend, otherOverridden := b.ExecBackendOverride()
+	return a.Model == b.Model &&
+		a.RuntimeOverride == b.RuntimeOverride &&
+		a.RuntimeOverrideRef == b.RuntimeOverrideRef &&
+		a.HeadSHA == b.HeadSHA &&
+		backend == otherBackend && overridden == otherOverridden &&
+		a.ExecProvider == b.ExecProvider && a.ExecTemplate == b.ExecTemplate &&
+		a.ExecRouterPrefer == b.ExecRouterPrefer
+}
+
+// errReviewLaneReselect is a scheduler-admitted review whose checks route
+// moved it to another lane before it ran (#3048). It was never claimed and
+// stays queued; the dispatcher restores any pool-isolation payload and leaves
+// the job to the next selection.
+var errReviewLaneReselect = errors.New("checks routing moved the review to another lane")
+
+// reviewLaneReselectLimit is how many returns to lane selection one pool
+// invocation re-admits at once before reviewLaneReselectCooldown holds a
+// review whose route keeps moving it between lanes.
+const reviewLaneReselectLimit = 3
+
+// reviewLaneReselectCooldown is how long such a review stays out of
+// selection; a stable route is re-admitted when it expires.
+var reviewLaneReselectCooldown = 30 * time.Second
+
+// excludeLaneReselectHeld drops the jobs inside their reselection cooldown,
+// forgetting expired holds.
+func excludeLaneReselectHeld(pending []db.Job, held map[string]time.Time, now time.Time) []db.Job {
+	if len(held) == 0 {
+		return pending
+	}
+	kept := pending[:0]
+	for _, job := range pending {
+		if until, ok := held[job.ID]; ok {
+			if now.Before(until) {
+				continue
+			}
+			delete(held, job.ID)
+		}
+		kept = append(kept, job)
+	}
+	return kept
+}
+
+// restoreQueuedPoolIsolation undoes what allocatePoolIsolationWorktree wrote
+// into a job that went back to the queue unclaimed: the worktree path, the
+// read-only seat and the checkout note, and nothing else, so a route the
+// worker refreshed or a hold another writer set meanwhile is kept. Each write
+// is a compare-and-swap on the exact payload read (queued, same generation);
+// a lost swap re-reads and re-applies, so no other writer's fields are lost.
+//
+// removable reports whether no row references the worktree any longer: the
+// restore succeeded, or the row had already moved off it. A row that still
+// references it in any other state (claimed by run start, or a newer
+// generation), or one that kept changing, keeps it.
+func restoreQueuedPoolIsolation(ctx context.Context, store *db.Store, jobID, worktreePath, repoCheckout, payloadBeforeIsolation string) (removable bool, err error) {
+	var before workflow.JobPayload
+	if err := json.Unmarshal([]byte(payloadBeforeIsolation), &before); err != nil {
+		return false, err
+	}
+	for attempt := 0; attempt < queuedPayloadSwapAttempts; attempt++ {
+		job, err := store.GetJob(ctx, jobID)
+		if err != nil {
+			return false, err
+		}
+		current, err := daemonJobPayload(job)
+		if err != nil {
+			return false, err
+		}
+		if strings.TrimSpace(current.WorktreePath) != strings.TrimSpace(worktreePath) {
+			return true, nil
+		}
+		if job.State != string(workflow.JobQueued) {
+			return false, nil
+		}
+		current.WorktreePath = before.WorktreePath
+		current.ReadOnlySeat = before.ReadOnlySeat
+		current.Instructions = removeAppendedNote(current.Instructions, before.Instructions, workflow.ReadOnlyWorktreeContextNote(repoCheckout))
+		encoded, err := json.Marshal(current)
+		if err != nil {
+			return false, err
+		}
+		changed, err := store.UpdateQueuedJobPayloadIfUnchanged(ctx, jobID, job.Payload, string(encoded), job.LifecycleGeneration)
+		if err != nil || changed {
+			return changed, err
+		}
+	}
+	return false, nil
+}
+
+// queuedPayloadSwapAttempts bounds the re-reads of a queued-payload
+// compare-and-swap that keeps losing to other writers.
+const queuedPayloadSwapAttempts = 5
+
+// removeAppendedNote undoes one append of note to the original instructions:
+// it removes the last copy of note's text, with the blank-line separator note
+// carried in front of it if that is still there, whenever instructions holds
+// more copies than original did. Routing trims the instructions it rewrites,
+// which strips that separator when the note opened them, so the text is
+// matched without it; a copy the original prompt carried is kept.
+func removeAppendedNote(instructions, original, note string) string {
+	body := strings.TrimLeft(note, "\n")
+	if body == "" || strings.Count(instructions, body) <= strings.Count(original, body) {
+		return instructions
+	}
+	at := strings.LastIndex(instructions, body)
+	start := at
+	if separator := note[:len(note)-len(body)]; strings.HasSuffix(instructions[:at], separator) {
+		start -= len(separator)
+	}
+	return instructions[:start] + instructions[at+len(body):]
+}
+
+type schedulerLaneAdmissionKey struct{}
+
+// withSchedulerLaneAdmission marks ctx as a scheduler delivery: the job was
+// admitted against the lane its scan recorded.
+func withSchedulerLaneAdmission(ctx context.Context) context.Context {
+	return context.WithValue(ctx, schedulerLaneAdmissionKey{}, true)
+}
+
+func schedulerLaneAdmitted(ctx context.Context) bool {
+	admitted, _ := ctx.Value(schedulerLaneAdmissionKey{}).(bool)
+	return admitted
 }
 
 func (w jobWorker) run(ctx context.Context, job db.Job) (returnErr error) {
@@ -369,6 +493,7 @@ func (w jobWorker) run(ctx context.Context, job db.Job) (returnErr error) {
 	if err != nil {
 		return w.finishQueuedJob(ctx, job, workflow.JobFailed, err)
 	}
+	scannedLane := queuedJobRemoteLane(job)
 	job, payload, owned, err := w.routeReviewChecks(ctx, job, payload)
 	if err != nil {
 		if finishErr := w.finishQueuedJob(ctx, job, workflow.JobFailed, err); finishErr != nil {
@@ -379,6 +504,16 @@ func (w jobWorker) run(ctx context.Context, job db.Job) (returnErr error) {
 	}
 	if !owned {
 		return nil
+	}
+	// #3048: the scheduler admitted this job against the lane it scanned, a
+	// remote provider's or the host's. A route refreshed since onto another
+	// lane (a changed checks_provider, a route added or removed) would run
+	// past that lane's admission, so the job stays queued and the next
+	// selection admits it on its own lane. A caller that admitted no lane
+	// (run start) delivers it as routed.
+	if lane := queuedJobRemoteLane(job); lane != scannedLane && schedulerLaneAdmitted(ctx) {
+		writeLine(w.Stdout, "job %s: checks routing moved it from lane %q to %q; returned to selection", job.ID, scannedLane, lane)
+		return fmt.Errorf("%w: job %s moved from lane %q to %q", errReviewLaneReselect, job.ID, scannedLane, lane)
 	}
 	job, payload, owned, err = w.applyReviewModelCooldown(ctx, job, payload)
 	if err != nil {
@@ -866,6 +1001,9 @@ func (w jobWorker) run(ctx context.Context, job db.Job) (returnErr error) {
 	if admissionErr != nil {
 		if errors.Is(admissionErr, errRemoteReviewAdmissionCancelled) {
 			return nil
+		}
+		if errors.Is(admissionErr, errRemoteReviewDeliveryStale) {
+			return returnStaleRemoteReviewDelivery(ctx, job)
 		}
 		return w.recordRemoteReviewAdmissionRefusal(ctx, job, admissionErr)
 	}

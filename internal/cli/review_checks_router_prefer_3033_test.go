@@ -60,6 +60,9 @@ func TestReviewChecksRouterPreferLeavesAQueuedReviewWhenTheRouteIsRemoved(t *tes
 	if err != nil || !owned || payload.ExecRouterPrefer != "lizard" {
 		t.Fatalf("route: owned=%v err=%v router_prefer=%q; want lizard", owned, err, payload.ExecRouterPrefer)
 	}
+	// A route fixed at dispatch; a derived route is cleared whole instead
+	// (TestDispatchScanClearsADerivedRouteWhenTheRouteIsRemoved).
+	payload.ReviewChecksRouteDerived = false
 	rewriteRouterPreferConfig(t, f, routerPreferRoute, "")
 	if _, payload, owned, err = f.worker.routeReviewChecks(f.ctx, job, payload); err != nil || !owned || payload.ExecRouterPrefer != "" || payload.ExecProvider != config.RemoteExecProviderAnySandbox {
 		t.Fatalf("after removing the route: owned=%v err=%v router_prefer=%q provider=%q; want the preference cleared, anysandbox kept", owned, err, payload.ExecRouterPrefer, payload.ExecProvider)

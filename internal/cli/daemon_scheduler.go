@@ -2782,13 +2782,13 @@ func runQueuedJobsForRepo(ctx context.Context, worker jobWorker, limit int, repo
 				defer wg.Done()
 				defer worker.dispatchedReviews.release(job.ID)
 				defer worker.Admission.Release(job.ID)
-				errs <- worker.run(ctx, job)
+				errs <- worker.run(withSchedulerLaneAdmission(ctx), job)
 			}()
 		}
 		wg.Wait()
 		close(errs)
 		for err := range errs {
-			if err != nil && !errors.Is(err, errRuntimeSessionBusy) {
+			if err != nil && !errors.Is(err, errRuntimeSessionBusy) && !errors.Is(err, errReviewLaneReselect) {
 				return err
 			}
 		}
@@ -2989,6 +2989,12 @@ func listPendingQueuedJobs(ctx context.Context, worker jobWorker, repoFilter str
 		if draining {
 			return nil, nil
 		}
+		// #3048: a repository's checks route decides a review's lane, so it is
+		// applied before the lanes are chosen. Native fan-out enqueues reviews
+		// with no backend, and without this an AnySandbox-routed review waited
+		// for, and was charged to, a host slot. It also goes before the disk
+		// guard, which then passes a routed review through unchanged.
+		jobs = routeQueuedReviewChecks(ctx, worker, jobs)
 		// Below the hard floor nothing new dispatches, reviews included. In the
 		// review warning band ([disk_guard] remote_reviews) reviews move to E2B
 		// and every other job keeps dispatching. This runs after the drain check,
@@ -3146,9 +3152,10 @@ var poolIsolationAttemptObserver func(jobID string)
 
 // poolIsolationCandidate is poolIsolationEligible restricted to the host lane
 // (#2470): isolation allocates a HOST worktree and takes a host slot, so a job
-// pinned to the E2B lane is never isolated; it waits for remote headroom.
+// pinned to a remote lane (E2B or AnySandbox, #3048) is never isolated; it
+// waits for that lane's headroom.
 func poolIsolationCandidate(job db.Job, payload workflow.JobPayload) bool {
-	return poolIsolationEligible(job, payload) && !queuedJobUsesRemoteLane(job)
+	return poolIsolationEligible(job, payload) && queuedJobRemoteLane(job) == ""
 }
 
 // poolIsolatesFromCheckout reports whether the pool's isolation pass (#394)
@@ -3286,6 +3293,12 @@ func runQueuedJobsForRepoPoolTracked(ctx context.Context, worker jobWorker, limi
 	var firstErr error
 	// selectionStopped is set once firstErr ends selection for this pass.
 	selectionStopped := false
+	// laneReselects counts each review's returns to lane selection in this
+	// invocation (#3048), and laneReselectHeld the time until which one that
+	// keeps moving is left out of selection. Dispatcher-goroutine-owned like
+	// the sets above.
+	laneReselects := map[string]int{}
+	laneReselectHeld := map[string]time.Time{}
 
 	reap := func(f finished) {
 		delete(inflightCheckouts, f.checkoutKey)
@@ -3300,8 +3313,21 @@ func runQueuedJobsForRepoPoolTracked(ctx context.Context, worker jobWorker, limi
 		// removal) so its next dispatch re-evaluates cleanly instead of
 		// preflight-failing terminally on a reaped path. Done before tracker.end
 		// so no other selector can re-dispatch it mid-restore.
-		if f.payloadBeforeIsolation != "" && errors.Is(f.err, errRuntimeSessionBusy) {
-			_ = worker.Store.UpdateJobPayload(context.WithoutCancel(ctx), f.jobID, f.payloadBeforeIsolation)
+		// A review returned to lane selection (#3048) is restored the same
+		// way; the next scan derives its route again from the configuration.
+		//
+		// The restore is fenced: it writes only the pool-owned fields, and
+		// only on the still-queued generation whose row references this
+		// worktree. The worktree is removed only when the row no longer
+		// references it; a failed or lost restore keeps it, and a failed one
+		// ends the pass, instead of deleting a checkout a job still uses.
+		keepWorktree := false
+		if f.payloadBeforeIsolation != "" && (errors.Is(f.err, errRuntimeSessionBusy) || errors.Is(f.err, errReviewLaneReselect)) {
+			removable, err := restoreQueuedPoolIsolation(context.WithoutCancel(ctx), worker.Store, f.jobID, f.worktreePath, f.repoCheckout, f.payloadBeforeIsolation)
+			keepWorktree = !removable
+			if err != nil && firstErr == nil {
+				firstErr = fmt.Errorf("restore pre-isolation payload of job %s; its isolation worktree %s is kept: %w", f.jobID, f.worktreePath, err)
+			}
 		} else if f.payloadBeforeIsolation != "" {
 			// Operational-blocker deferral (#532) × pool isolation: a deferred job
 			// is queued again but its payload still points at the isolation
@@ -3326,10 +3352,10 @@ func runQueuedJobsForRepoPoolTracked(ctx context.Context, worker jobWorker, limi
 		// on a non-cancellable context so it still runs during daemon shutdown; both
 		// the add (in allocatePoolIsolationWorktree) and this remove run on the
 		// dispatcher goroutine under the tick's per-repo lock, so they never race.
-		if f.worktreePath != "" && f.repoCheckout != "" {
+		if f.worktreePath != "" && f.repoCheckout != "" && !keepWorktree {
 			_ = jobGitClient(f.repoCheckout, f.runner).RemoveWorktreeForce(context.WithoutCancel(ctx), f.worktreePath)
 		}
-		if f.err != nil && firstErr == nil && !errors.Is(f.err, errRuntimeSessionBusy) {
+		if f.err != nil && firstErr == nil && !errors.Is(f.err, errRuntimeSessionBusy) && !errors.Is(f.err, errReviewLaneReselect) {
 			firstErr = f.err
 		}
 		// A job that bounced busy must not be re-selected/re-dispatched again in
@@ -3340,6 +3366,17 @@ func runQueuedJobsForRepoPoolTracked(ctx context.Context, worker jobWorker, limi
 			bouncedBusy[f.jobID] = true
 			if f.runtimeKey != "" {
 				bouncedBusyRuntimes[f.runtimeKey] = true
+			}
+		}
+		// A review returned to lane selection (#3048) is re-admitted by the
+		// next pass's scan once this reap has released its old reservation. A
+		// route that keeps moving it is left out of selection for a cooldown
+		// after reviewLaneReselectLimit returns, without holding back
+		// siblings; the cooldown expires inside this invocation.
+		if errors.Is(f.err, errReviewLaneReselect) {
+			laneReselects[f.jobID]++
+			if laneReselects[f.jobID] >= reviewLaneReselectLimit {
+				laneReselectHeld[f.jobID] = time.Now().Add(reviewLaneReselectCooldown)
 			}
 		}
 	}
@@ -3382,7 +3419,7 @@ func runQueuedJobsForRepoPoolTracked(ctx context.Context, worker jobWorker, limi
 			// waiter rather than clearing it for the next pass to take.
 			fullMark := tracker.hostFullMark()
 			localBudget, remoteBudget, laneOn := laneBudgets(limit-running, hostCap, tracker)
-			slots := localBudget + remoteBudget
+			slots := localBudget + remoteBudget.total()
 			// #2827: the exception is a repo with room of its own and none on the
 			// host. It reads the queue once more to name the job it waits with
 			// (see noteHostSlotWaiter), so a freed host slot is kept for that job
@@ -3399,7 +3436,8 @@ func runQueuedJobsForRepoPoolTracked(ctx context.Context, worker jobWorker, limi
 			if slots == 0 && limit-running > 0 && !tracker.touchHostWaiter(repoFilter) {
 				if waiting, err := listPendingQueuedJobs(ctx, worker, repoFilter, rootFilter, false); err == nil {
 					waiting = excludeBouncedBusy(ctx, worker, waiting, bouncedBusy, bouncedBusyRuntimes, runtimeKeyMemo)
-					noteHostSlotWaiter(ctx, worker.Store, tracker, hostCap, repoFilter, limit, laneOn, isolationWouldAttempt, waiting, &fullMark)
+					waiting = excludeLaneReselectHeld(waiting, laneReselectHeld, time.Now())
+					noteHostSlotWaiter(ctx, worker.Store, tracker, hostCap, repoFilter, limit, isolationWouldAttempt, waiting, &fullMark)
 				}
 			}
 			pending := []db.Job(nil)
@@ -3451,6 +3489,7 @@ func runQueuedJobsForRepoPoolTracked(ctx context.Context, worker jobWorker, limi
 				// busy-excluded the loop reaches dispatched==0 && running==0 and
 				// returns, so "busy must not count as progress" holds structurally.
 				pending = excludeBouncedBusy(ctx, worker, pending, bouncedBusy, bouncedBusyRuntimes, runtimeKeyMemo)
+				pending = excludeLaneReselectHeld(pending, laneReselectHeld, time.Now())
 				// Union in the supervisor tracker's in-flight keys (#562): a tracked
 				// non-pool job (e.g. dispatched before a warm scheduler flip) must
 				// block same-key pool dispatch exactly like a pool-local one. Jobs
@@ -3489,7 +3528,7 @@ func runQueuedJobsForRepoPoolTracked(ctx context.Context, worker jobWorker, limi
 					// beginWithin re-checks the host-global cap atomically with
 					// registration: a concurrent pass for another repo may have consumed
 					// the headroom this pass's slot computation saw.
-					admitted, onRemote := tracker.beginWithinLane(hostCap, limit, queuedJobUsesRemoteLane(job), job.ID, jobQueueOrder(job), repoFilter, checkoutKey, runtimeKey)
+					admitted, onRemote := tracker.beginWithinLane(hostCap, limit, queuedJobRemoteLane(job), job.ID, jobQueueOrder(job), repoFilter, checkoutKey, runtimeKey)
 					if !admitted {
 						worker.Admission.Release(job.ID)
 						continue
@@ -3635,7 +3674,18 @@ func runQueuedJobsForRepoPoolTracked(ctx context.Context, worker jobWorker, limi
 						done <- finished{jobID: iso.job.ID, checkoutKey: iso.checkoutKey, runtimeKey: iso.runtimeKey, worktreePath: iso.worktreePath, repoCheckout: iso.repoCheckout, runner: iso.runner, payloadBeforeIsolation: payloadBeforeIsolation, err: poolJobRunner(deliveryCtx, worker, iso.job)}
 					}()
 				}
-				noteHostSlotWaiter(ctx, worker.Store, tracker, hostCap, repoFilter, limit, laneOn, isolationWouldAttempt, pending, nil)
+				// #3048: a pass that found no host slot and started nothing
+				// scanned only because a remote lane had room; its queue list is
+				// as fresh as the side scan's above, so it keeps that scan's
+				// host-full evidence and a host slot freed during the scan stays
+				// with the waiter. A pass that started a job keeps the
+				// clear-on-free rule (#2895): its list may name what admission
+				// would now refuse for that start.
+				var hostFull *uint64
+				if localBudget == 0 && dispatched == 0 {
+					hostFull = &fullMark
+				}
+				noteHostSlotWaiter(ctx, worker.Store, tracker, hostCap, repoFilter, limit, isolationWouldAttempt, pending, hostFull)
 			}
 		}
 		if firstErr != nil && !selectionStopped {
@@ -3705,7 +3755,7 @@ func runPoolJobRecovered(ctx context.Context, worker jobWorker, job db.Job) (err
 			err = fmt.Errorf("pool worker panicked on job %s: %v", job.ID, r)
 		}
 	}()
-	return worker.run(ctx, job)
+	return worker.run(withSchedulerLaneAdmission(ctx), job)
 }
 
 // poolIsolationEligible reports whether a queued job blocked by a contended
