@@ -234,7 +234,8 @@ func TestCarryApprovalAllowedOnlyOnAnExplicitRepoOptIn(t *testing.T) {
 		"\n[review_router]\n",
 		// The parser tolerates this stray bracket, so it does not refuse.
 		"\n[repos.\"jerryfane/other\".review]]\nblocking_severity = \"P1\"\n",
-		"\n[repos.\"jerryfane/efm\".review]\nexecution = \"allowed\" # a\\b\n",
+		// Continues optIn's table: a second heading for it is invalid TOML.
+		"execution = \"allowed\" # a\\b\n",
 		// Braces and escapes inside string values, and a comment naming
 		// the key, declare nothing.
 		"\n[repos.\"jerryfane/other\".workspace]\nrequire = [\"test -f \\\"${HOME}/.cache/toolchain/version\\\"\"]\n",

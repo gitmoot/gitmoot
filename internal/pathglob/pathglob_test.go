@@ -42,13 +42,14 @@ func TestValid(t *testing.T) {
 }
 
 // Valid never accepts a pattern filepath.Match reports malformed for any
-// name, whatever literal prefix precedes the error (seeded, 500 patterns).
+// name, whatever literal prefix precedes the error (seeded, 500 patterns,
+// multi-byte runes included: Match reads a class term as a whole rune).
 func TestValidRejectsEveryPatternMatchCanReportMalformed(t *testing.T) {
 	rng := rand.New(rand.NewSource(3090))
-	const alphabet = "ab*?[]^-\\"
-	names := []string{"", "a", "b", "ab", "ba", "aab", "-", "]", "^", "*", "a-b", "[a]"}
+	alphabet := []rune("ab*?[]^-\\éñ")
+	names := []string{"", "a", "b", "ab", "ba", "aab", "-", "]", "^", "*", "a-b", "[a]", "é", "ñ", "aé"}
 	for range 500 {
-		pattern := make([]byte, 1+rng.Intn(7))
+		pattern := make([]rune, 1+rng.Intn(7))
 		for i := range pattern {
 			pattern[i] = alphabet[rng.Intn(len(alphabet))]
 		}
@@ -59,7 +60,10 @@ func TestValidRejectsEveryPatternMatchCanReportMalformed(t *testing.T) {
 			}
 		}
 		if malformed && Valid(string(pattern)) {
-			t.Fatalf("Valid(%q) accepted a pattern filepath.Match reports malformed", pattern)
+			t.Fatalf("Valid(%q) accepted a pattern filepath.Match reports malformed", string(pattern))
 		}
+	}
+	if Valid("[a-é-ñ]") {
+		t.Fatal(`Valid("[a-é-ñ]") accepted a class filepath.Match reports malformed`)
 	}
 }

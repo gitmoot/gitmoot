@@ -50,20 +50,51 @@ func TestTheDaemonRedecidesABackgroundLevelAgainstTheCurrentGlobs(t *testing.T) 
 	}
 }
 
-// `review level` never posts a background_paths level for a head whose file
-// list it did not read: a push between reading the head and its files is an
-// error, and no status is written.
-func TestReviewLevelRefusesAFileListFromAnotherHead(t *testing.T) {
-	gh := &reviewLevelFakeGitHub{files: []github.PullRequestFile{{Filename: "docs/guide.md", Patch: "+text"}}, moveHeadOnFiles: strings.Repeat("f", 40)}
-	judge := &reviewLevelCountingJudge{}
-	stubReviewLevel(t, gh, judge)
+// A JEV level 1 recorded for a head does not hide background_paths added
+// later: the daemon checks the current globs before reusing it, and the head
+// they cover gets level 2 (its review after merge) without asking JEV.
+func TestACachedLevel1YieldsToNewlyMatchingBackgroundPaths(t *testing.T) {
 	home := t.TempDir()
-	writeReviewLevelConfig(t, home, backgroundDocsConfig)
-	var stdout, stderr bytes.Buffer
-	if code := Run([]string{"review", "level", "--repo", "jerryfane/joltra", "--pr", "7", "--home", home}, &stdout, &stderr); code == 0 {
-		t.Fatalf("exit 0 with stdout %q, want the moved head refused", stdout.String())
+	writeReviewLevelConfig(t, home, "")
+	gh := &reviewLevelFakeGitHub{files: []github.PullRequestFile{{Filename: "docs/guide.md", Patch: "+text"}}}
+	cached := reviewlevel.Decision{HeadSHA: lowRiskCLIHead, Level: reviewlevel.LevelNoReview, Source: "jev", Reason: "impact judged by JEV", DiffComplete: true}
+	if _, _, _, err := settleReviewLevel(home, "jerryfane/joltra", 7, cached, time.Now(), false); err != nil {
+		t.Fatal(err)
 	}
-	if len(gh.statuses) != 0 || judge.calls != 0 || !strings.Contains(stderr.String(), "moved") {
-		t.Fatalf("statuses %+v classifier calls %d stderr %q, want nothing posted and the move named", gh.statuses, judge.calls, stderr.String())
+	judge := &lowRiskFailingJudge{}
+	classify := lowRiskReviewLevel(home, gh, func() reviewlevel.Judge { return judge }, time.Now)
+	if decision, err := classify(context.Background(), "jerryfane/joltra", 7, lowRiskCLIHead); err != nil || decision.Level != reviewlevel.LevelNoReview {
+		t.Fatalf("without background_paths: decision %+v err %v, want the cached level 1", decision, err)
+	}
+	writeReviewLevelConfig(t, home, backgroundDocsConfig)
+	decision, err := classify(context.Background(), "jerryfane/joltra", 7, lowRiskCLIHead)
+	if err != nil || decision.Level != reviewlevel.LevelBackground || decision.Source != reviewlevel.SourceBackgroundPaths || judge.calls != 0 {
+		t.Fatalf("after adding background_paths: decision %+v err %v classifier calls %d, want background_paths level 2", decision, err, judge.calls)
+	}
+}
+
+// `review level` never posts a background_paths level for a comparison
+// whose file list it did not read: a push, or a retarget to another base,
+// between reading the pull request and its files is an error, and no status
+// is written.
+func TestReviewLevelRefusesAFileListFromAnotherHead(t *testing.T) {
+	for name, gh := range map[string]*reviewLevelFakeGitHub{
+		"push":     {moveHeadOnFiles: strings.Repeat("f", 40)},
+		"retarget": {retargetOnFiles: "release"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			gh.files = []github.PullRequestFile{{Filename: "docs/guide.md", Patch: "+text"}}
+			judge := &reviewLevelCountingJudge{}
+			stubReviewLevel(t, gh, judge)
+			home := t.TempDir()
+			writeReviewLevelConfig(t, home, backgroundDocsConfig)
+			var stdout, stderr bytes.Buffer
+			if code := Run([]string{"review", "level", "--repo", "jerryfane/joltra", "--pr", "7", "--home", home}, &stdout, &stderr); code == 0 {
+				t.Fatalf("exit 0 with stdout %q, want the moved comparison refused", stdout.String())
+			}
+			if len(gh.statuses) != 0 || judge.calls != 0 || !strings.Contains(stderr.String(), "moved") {
+				t.Fatalf("statuses %+v classifier calls %d stderr %q, want nothing posted and the move named", gh.statuses, judge.calls, stderr.String())
+			}
+		})
 	}
 }

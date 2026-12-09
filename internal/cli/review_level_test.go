@@ -34,6 +34,10 @@ type reviewLevelFakeGitHub struct {
 	// moveHeadOnFiles, when set, is the pull request's head once its files
 	// were listed: a push landing mid-classification.
 	moveHeadOnFiles string
+	// retargetOnFiles, when set, is the pull request's base branch once its
+	// files were listed; the base is main before.
+	retargetOnFiles string
+	base            string
 }
 
 func (f *reviewLevelFakeGitHub) show(input github.CommitStatusInput) {
@@ -68,7 +72,11 @@ func (f *reviewLevelFakeGitHub) GetPullRequest(_ context.Context, _ github.Repos
 	if f.heads[number] != "" {
 		head = f.heads[number]
 	}
-	return github.PullRequest{Title: "Change", State: state, HeadSHA: head}, nil
+	base := "main"
+	if f.base != "" {
+		base = f.base
+	}
+	return github.PullRequest{Title: "Change", State: state, HeadSHA: head, BaseRef: base}, nil
 }
 
 func (f *reviewLevelFakeGitHub) ListPullRequestFiles(_ context.Context, _ github.Repository, number int64) ([]github.PullRequestFile, error) {
@@ -77,6 +85,9 @@ func (f *reviewLevelFakeGitHub) ListPullRequestFiles(_ context.Context, _ github
 			f.heads = map[int64]string{}
 		}
 		f.heads[number] = f.moveHeadOnFiles
+	}
+	if f.retargetOnFiles != "" {
+		f.base = f.retargetOnFiles
 	}
 	return f.files, nil
 }

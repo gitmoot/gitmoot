@@ -6,6 +6,7 @@ package pathglob
 import (
 	"path/filepath"
 	"strings"
+	"unicode/utf8"
 )
 
 // MatchAny returns the first glob in globs that matches path, if any. Blank
@@ -99,7 +100,8 @@ func validSegment(s string) bool {
 }
 
 // classChar is the width of the class term character at s[i], escape
-// included; a bare `-` or `]`, a dangling escape and the end are invalid.
+// included, as filepath.Match reads it: one whole UTF-8 rune. A bare `-` or
+// `]`, a dangling escape and the end are invalid.
 func classChar(s string, i int) (int, bool) {
 	if i >= len(s) || s[i] == '-' || s[i] == ']' {
 		return 0, false
@@ -108,9 +110,11 @@ func classChar(s string, i int) (int, bool) {
 		if i+1 >= len(s) {
 			return 0, false
 		}
-		return 2, true
+		_, width := utf8.DecodeRuneInString(s[i+1:])
+		return 1 + width, true
 	}
-	return 1, true
+	_, width := utf8.DecodeRuneInString(s[i:])
+	return width, true
 }
 
 func matchSegments(pat, name []string) bool {

@@ -210,12 +210,15 @@ renamed into or out of one included) and `gitmoot/gitmoot` still need review
 first, one file outside the list goes to JEV as usual, and so does a pull
 request of 3000 or more files (GitHub may have cut the list short). The
 daemon checks a head's level 2 against the current list on every poll, so
-narrowing or removing it takes effect on heads already judged; like a JEV
-level it is held up by an earlier, higher level. An unreadable list (an
-invalid or empty glob, a value that is not a list of strings, a second
-declaration, a config that is not valid TOML) or one anywhere else, such as
-the global `[review]` section, prints a warning, is ignored, and also turns
-off `carry_approval_across_base_merge`.
+narrowing or removing it takes effect on heads already judged, and it checks
+a head JEV judged level 1 against the list too, so a list added later still
+gives it level 2; like a JEV level it is held up by an earlier, higher level.
+A push or a base change while the files are read is an error: run it again.
+An unreadable list (an invalid or empty glob, a value that is not a list of
+strings, a second declaration, a config that is not valid TOML, a table
+defined twice or a key set twice included) or one anywhere else, such as the
+global `[review]` section, prints a warning, is ignored, and also turns off
+`carry_approval_across_base_merge`.
 
 A pull request's level never drops: if an earlier head of it, or an earlier
 run on the same head, was judged higher, that level holds. `reason:` then says

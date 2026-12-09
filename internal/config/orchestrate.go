@@ -842,9 +842,17 @@ func LoadReviewConfig(paths Paths) (ReviewConfig, error) {
 	var repo string
 	inSection := false
 	var parseErrors []error
+	// arrayDepth is the open array brackets of a value that continues on the
+	// following lines (a multi-line background_paths, #3090): those lines
+	// belong to it and are neither headers nor assignments.
+	arrayDepth := 0
 	for _, raw := range strings.Split(string(content), "\n") {
 		line := strings.TrimSpace(stripConfigComment(raw))
 		if line == "" {
+			continue
+		}
+		if arrayDepth > 0 {
+			arrayDepth = tomlArrayDepth(line, arrayDepth)
 			continue
 		}
 		if section, ok := sectionHeader(line); ok {
@@ -859,10 +867,13 @@ func LoadReviewConfig(paths Paths) (ReviewConfig, error) {
 			}
 			continue
 		}
+		key, value, ok := strings.Cut(line, "=")
+		if ok {
+			arrayDepth = tomlArrayDepth(value, 0)
+		}
 		if !inSection {
 			continue
 		}
-		key, value, ok := strings.Cut(line, "=")
 		if !ok {
 			// `carry_approval_across_base_merge false` assigns nothing, and
 			// skipping it must not let an earlier true stand.
@@ -930,6 +941,10 @@ func LoadReviewConfig(paths Paths) (ReviewConfig, error) {
 			cfg.carryRefused = true
 		}
 		cfg.repos[repo] = override
+	}
+	if arrayDepth > 0 {
+		// An array never closed: what followed it is unread.
+		cfg.carryRefused = true
 	}
 	validateReviewChecksRoutes(paths, &cfg)
 	if len(parseErrors) > 0 {
@@ -1014,6 +1029,31 @@ func validateReviewChecksRoutes(paths Paths, cfg *ReviewConfig) {
 		override.checks = route
 		cfg.repos[repo] = override
 	}
+}
+
+// tomlArrayDepth is depth after reading s: the array brackets it opens and
+// closes outside its strings. A value that leaves one open continues on the
+// following lines.
+func tomlArrayDepth(s string, depth int) int {
+	var quote byte
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case quote != 0:
+			if c == '\\' && quote == '"' {
+				i++
+			} else if c == quote {
+				quote = 0
+			}
+		case c == '"' || c == '\'':
+			quote = c
+		case c == '[':
+			depth++
+		case c == ']' && depth > 0:
+			depth--
+		}
+	}
+	return depth
 }
 
 func parseReviewSection(section string) (string, bool) {

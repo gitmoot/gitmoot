@@ -115,10 +115,13 @@ func lowRiskReviewLevel(home string, gh lowRiskReviewLevelGitHub, judge func() r
 		// is gone: the head is judged by the normal rules. Nor is a
 		// background_paths level: it stands only while the current globs
 		// still cover the head, so it is decided again (no JEV call while
-		// they do), and the earlier record still holds the ratchet.
+		// they do), and the earlier record still holds the ratchet. A cached
+		// level 1 is reused only after the current globs are checked: ones
+		// added since may cover the head, which needs its review after merge.
 		entry, found := latestJudgedEntryAtHead(history, headSHA)
-		if found && entry.Source != reviewlevel.SourceBackgroundPaths &&
-			!(failedClosed(entry.Source) && reviewLevelEntryAge(entry, now()) >= lowRiskClassifierRetryAfter) {
+		reuse := found && entry.Source != reviewlevel.SourceBackgroundPaths &&
+			!(failedClosed(entry.Source) && reviewLevelEntryAge(entry, now()) >= lowRiskClassifierRetryAfter)
+		if reuse && (entry.Level != reviewlevel.LevelNoReview || len(background) == 0) {
 			// A level recorded before the ratchet existed, or before a higher
 			// one was recorded, is raised and recorded once.
 			return settle(entry.Decision, true), nil
@@ -135,19 +138,27 @@ func lowRiskReviewLevel(home string, gh lowRiskReviewLevelGitHub, judge func() r
 		if err != nil {
 			return reviewlevel.Decision{}, err
 		}
-		// The file list has no head of its own: re-read the head so the diff
-		// judged is the diff of headSHA.
+		// The file list has no head or base of its own: re-read the pull
+		// request so the diff judged is the comparison of headSHA.
 		after, err := gh.GetPullRequest(ctx, repo, int64(pr))
 		if err != nil {
 			return reviewlevel.Decision{}, err
 		}
-		if !strings.EqualFold(strings.TrimSpace(after.HeadSHA), headSHA) {
-			return reviewlevel.Decision{}, fmt.Errorf("head moved to %s during classification", strings.TrimSpace(after.HeadSHA))
+		if moved := reviewLevelComparisonMoved(pull, after); moved != "" {
+			return reviewlevel.Decision{}, fmt.Errorf("comparison %s during classification", moved)
 		}
 		input := reviewlevel.Input{Repo: repo.FullName(), PR: pr, Title: pull.Title, HeadSHA: headSHA, Files: reviewLevelFiles(files)}
 		input.BackgroundPaths = background
 		if backgroundErr != nil {
 			log.Printf("low-risk merge gate: ignoring the configured background_paths for %s#%d: %v", repo.FullName(), pr, backgroundErr)
+		}
+		if reuse {
+			// The cached level 1 stands unless the current globs decide
+			// the head without JEV.
+			if decision, ok := reviewlevel.DecideWithoutJudge(input); ok {
+				return settle(decision, false), nil
+			}
+			return settle(entry.Decision, true), nil
 		}
 		decision := reviewlevel.Decide(ctx, judge(), jev.DefaultModel, input)
 		// A background_paths level is decided again on every poll; it is

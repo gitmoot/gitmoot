@@ -190,14 +190,15 @@ func decideAndPostReviewLevel(ctx context.Context, home string, repo github.Repo
 		if err != nil {
 			return reviewlevel.Decision{}, false, err
 		}
-		// The file list has no head of its own: re-read the head so the
-		// files judged are the files of the head the status is posted on.
+		// The file list has no head or base of its own: re-read the pull
+		// request so the files judged are the comparison the status is
+		// posted on.
 		after, err := gh.GetPullRequest(ctx, repo, int64(pr))
 		if err != nil {
 			return reviewlevel.Decision{}, false, err
 		}
-		if !strings.EqualFold(strings.TrimSpace(after.HeadSHA), strings.TrimSpace(pull.HeadSHA)) {
-			return reviewlevel.Decision{}, false, fmt.Errorf("head of %s#%d moved from %s to %s during classification; run it again", repo.FullName(), pr, strings.TrimSpace(pull.HeadSHA), strings.TrimSpace(after.HeadSHA))
+		if moved := reviewLevelComparisonMoved(pull, after); moved != "" {
+			return reviewlevel.Decision{}, false, fmt.Errorf("comparison of %s#%d %s during classification; run it again", repo.FullName(), pr, moved)
 		}
 		input.Files = reviewLevelFiles(files)
 		if backgroundErr != nil {
@@ -414,6 +415,22 @@ func configuredReviewLevelSettings(home, repo string) (level string, levelErr er
 		return "", err, nil, err
 	}
 	return config.LoadReviewLevelSettings(paths, repo)
+}
+
+// reviewLevelComparisonMoved names what changed between two reads of a pull
+// request that a file list taken between them depends on: its head, base
+// branch or base commit ("" when none did).
+func reviewLevelComparisonMoved(before, after github.PullRequest) string {
+	for _, field := range [][3]string{
+		{"head", before.HeadSHA, after.HeadSHA},
+		{"base branch", before.BaseRef, after.BaseRef},
+		{"base", before.BaseSHA, after.BaseSHA},
+	} {
+		if from, to := strings.TrimSpace(field[1]), strings.TrimSpace(field[2]); !strings.EqualFold(from, to) {
+			return fmt.Sprintf("moved: %s %s to %s", field[0], from, to)
+		}
+	}
+	return ""
 }
 
 // reviewLevelFiles is GitHub's changed files as the level decision reads

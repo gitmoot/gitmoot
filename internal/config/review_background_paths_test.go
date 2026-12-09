@@ -63,9 +63,14 @@ func TestReviewBackgroundPaths(t *testing.T) {
 func TestAnUnreadableBackgroundPathsRefusesTheApprovalCarry(t *testing.T) {
 	for name, declaration := range map[string]string{
 		"not a list":     "[repos.\"owner/repo\".review]\nbackground_paths = true\n",
-		"global section": "[review]\nbackground_paths = [\"docs/**\"]\n",
+		"global section": "background_paths = [\"docs/**\"]\n",
+		// Invalid TOML that a structural parse accepts: the second table
+		// would add settings to the one background_paths was read from.
+		"redefined table": "[repos.\"owner/repo\".review]\nbackground_paths = [\"docs/**\"]\n[repos.\"owner/repo\".review]\nlevel = \"2\"\n",
+		"key set twice":   "[repos.\"owner/repo\".review]\nbackground_paths = [\"docs/**\"]\nlevel = \"2\"\nlevel = \"3\"\n",
 	} {
-		cfg, err := LoadReviewConfig(writeReviewConfig(t, "[review]\ncarry_approval_across_base_merge = true\nblocking_severity = \"P1\"\n"+declaration))
+		path := writeReviewConfig(t, "[review]\ncarry_approval_across_base_merge = true\nblocking_severity = \"P1\"\n"+declaration)
+		cfg, err := LoadReviewConfig(path)
 		if err != nil {
 			t.Fatalf("%s: load: %v", name, err)
 		}
@@ -75,9 +80,22 @@ func TestAnUnreadableBackgroundPathsRefusesTheApprovalCarry(t *testing.T) {
 		if cfg.Global.BlockingSeverity != "P1" {
 			t.Fatalf("%s: blocking severity %q, want P1 kept", name, cfg.Global.BlockingSeverity)
 		}
+		if _, _, background, backgroundErr := LoadReviewLevelSettings(path, "owner/repo"); background != nil || backgroundErr == nil {
+			t.Fatalf("%s: background_paths %v (%v), want none and an error", name, background, backgroundErr)
+		}
 	}
-	cfg, err := LoadReviewConfig(writeReviewConfig(t, "[review]\ncarry_approval_across_base_merge = true\n[repos.\"owner/repo\".review]\nbackground_paths = [\"docs/**\"]\n"))
-	if err != nil || !cfg.CarryApprovalAcrossBaseMerge("owner/repo") {
-		t.Fatalf("a valid background_paths refused the carry (err %v)", err)
+	// Formatting a valid value across lines changes nothing.
+	for name, declaration := range map[string]string{
+		"one line":   "background_paths = [\"docs/**\", \"**/*.md\"]\n",
+		"multi-line": "background_paths = [\n  \"docs/**\", # guides\n  '**/*.md',\n]\n",
+	} {
+		path := writeReviewConfig(t, "[review]\ncarry_approval_across_base_merge = true\n[repos.\"owner/repo\".review]\n"+declaration+"blocking_severity = \"P1\"\n")
+		cfg, err := LoadReviewConfig(path)
+		if err != nil || !cfg.CarryApprovalAcrossBaseMerge("owner/repo") || cfg.For("owner/repo").BlockingSeverity != "P1" {
+			t.Fatalf("%s: a valid background_paths refused the carry or lost the next setting (err %v)", name, err)
+		}
+		if _, _, background, backgroundErr := LoadReviewLevelSettings(path, "owner/repo"); len(background) != 2 || backgroundErr != nil {
+			t.Fatalf("%s: background_paths %v (%v), want both globs", name, background, backgroundErr)
+		}
 	}
 }

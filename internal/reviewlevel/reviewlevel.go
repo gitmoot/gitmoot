@@ -316,36 +316,13 @@ func Decide(ctx context.Context, judge Judge, model string, in Input) Decision {
 	if configured := strings.TrimSpace(in.ConfiguredLevel); configured != "" && !AlwaysReviewRepo(in.Repo) {
 		return configuredDecision(in, configured)
 	}
+	if decision, ok := DecideWithoutJudge(in); ok {
+		return decision
+	}
 	state, complete := BuildState(in)
 	decision := Decision{HeadSHA: in.HeadSHA, DiffComplete: complete}
 	required := func(source, reason string) Decision {
 		decision.Level, decision.Source, decision.Reason = LevelRequired, source, reason
-		return decision
-	}
-
-	if AlwaysReviewRepo(in.Repo) {
-		return required("repo", strings.TrimSpace(in.Repo)+" always requires review before merge")
-	}
-	var fixed []string
-	for _, file := range in.Files {
-		// A rename changes both names: moving a fixed path out is as
-		// consequential as moving one in.
-		for _, path := range file.paths() {
-			if IsFixedPath(path) {
-				fixed = append(fixed, path)
-			}
-		}
-	}
-	if len(fixed) > 0 {
-		if len(fixed) > 3 {
-			fixed = fixed[:3]
-		}
-		return required("path", "fixed path: "+strings.Join(fixed, ", "))
-	}
-	if backgroundPathsCover(in) {
-		decision.Level, decision.Source = LevelBackground, SourceBackgroundPaths
-		repo := strings.TrimSpace(in.Repo)
-		decision.Reason = fmt.Sprintf("every changed file matches [repos.%q.review] background_paths", repo)
 		return decision
 	}
 	if judge == nil {
@@ -379,6 +356,41 @@ func Decide(ctx context.Context, judge Judge, model string, in Input) Decision {
 	decision.Level, decision.Source = level.Choice, "jev"
 	decision.Reason = fmt.Sprintf("impact judged by JEV (risk p=%.2f)", risk)
 	return decision
+}
+
+// DecideWithoutJudge is Decide's decision for an unconfigured level when the
+// repository, a fixed path or background_paths settles it; ok is false when
+// only JEV can.
+func DecideWithoutJudge(in Input) (Decision, bool) {
+	_, complete := BuildState(in)
+	decision := Decision{HeadSHA: in.HeadSHA, DiffComplete: complete}
+	if AlwaysReviewRepo(in.Repo) {
+		decision.Level, decision.Source, decision.Reason = LevelRequired, "repo", strings.TrimSpace(in.Repo)+" always requires review before merge"
+		return decision, true
+	}
+	var fixed []string
+	for _, file := range in.Files {
+		// A rename changes both names: moving a fixed path out is as
+		// consequential as moving one in.
+		for _, path := range file.paths() {
+			if IsFixedPath(path) {
+				fixed = append(fixed, path)
+			}
+		}
+	}
+	if len(fixed) > 0 {
+		if len(fixed) > 3 {
+			fixed = fixed[:3]
+		}
+		decision.Level, decision.Source, decision.Reason = LevelRequired, "path", "fixed path: "+strings.Join(fixed, ", ")
+		return decision, true
+	}
+	if backgroundPathsCover(in) {
+		decision.Level, decision.Source = LevelBackground, SourceBackgroundPaths
+		decision.Reason = fmt.Sprintf("every changed file matches [repos.%q.review] background_paths", strings.TrimSpace(in.Repo))
+		return decision, true
+	}
+	return Decision{}, false
 }
 
 // configuredDecision is the decision for a level set in config. The diff is

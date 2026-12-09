@@ -54,6 +54,10 @@ func parseBackgroundPaths(content []byte) backgroundPathsPolicy {
 			arrays = append(arrays, heading.Name)
 		}
 	}
+	if err := tomlRedefinition(doc, arrays); err != nil {
+		policy.err = fmt.Errorf("background_paths cannot be read: the config is not valid TOML: %w", err)
+		return policy
+	}
 	misplaced := fmt.Errorf("background_paths is set only as `background_paths = [\"glob\", ...]` directly under [repos.\"owner/repo\".review]")
 	doc.Scan(func(key parser.Key, entry *tomledit.Entry) bool {
 		if entry.KeyValue != nil && inlineNamesKey(entry.KeyValue.Value.X, backgroundPathsKey) {
@@ -89,6 +93,41 @@ func parseBackgroundPaths(content []byte) backgroundPathsPolicy {
 		return true
 	})
 	return policy
+}
+
+// tomlRedefinition is the TOML rule tomledit's structural parse does not
+// apply: a table defined twice, or a key set twice in one table, makes the
+// document invalid. Without it a second [repos."o/r".review] could add
+// settings to a table background_paths was read from. Keys inside an array
+// of tables repeat by design and are skipped.
+func tomlRedefinition(doc *tomledit.Document, arrays []parser.Key) error {
+	tables := map[string]bool{}
+	for _, section := range doc.Sections {
+		heading := section.Heading
+		if heading == nil || heading.IsArray {
+			continue
+		}
+		name := strings.Join(heading.Name, "\x00")
+		if tables[name] {
+			return fmt.Errorf("table [%s] is defined more than once", strings.Join(heading.Name, "."))
+		}
+		tables[name] = true
+	}
+	keys := map[string]bool{}
+	var err error
+	doc.Scan(func(key parser.Key, entry *tomledit.Entry) bool {
+		if entry.KeyValue == nil || slices.ContainsFunc(arrays, func(array parser.Key) bool { return array.IsPrefixOf(key) }) {
+			return true
+		}
+		name := strings.Join(key, "\x00")
+		if keys[name] {
+			err = fmt.Errorf("key %s is set more than once", strings.Join(key, "."))
+			return false
+		}
+		keys[name] = true
+		return true
+	})
+	return err
 }
 
 // backgroundPathsValue decodes a background_paths value: a non-empty array
