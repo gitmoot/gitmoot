@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/gitmoot/gitmoot/internal/execbackend"
 	"github.com/gitmoot/gitmoot/internal/execbackend/e2b"
@@ -35,12 +36,13 @@ const (
 	captureShell = "/bin/sh"
 )
 
-// captureExecScript runs the command its arguments name. A shell passes on
-// only the environment entries whose names are shell identifiers, so the
-// command is started by env(1) with the request's whole environment as
-// assignments, under the caller's own PATH (unset if the caller left it
-// unset): it is the external executable envd would have started, never a
-// shell builtin of the same name, with its argv and environment as requested.
+// captureExecScript runs the command its arguments name, under the caller's
+// own PATH (unset if the caller left it unset): exec starts the external
+// executable envd would have started, never a shell builtin of the same name,
+// with its argv as requested and the environment the shell passes on. A
+// shell passes on only entries whose names are shell identifiers, and some
+// shells read a command name starting with "-" as an option to exec, so such
+// a request is never wrapped (captureExecWrappable).
 // The capture completes only when every writer has closed the pipes, as a
 // direct envd stream does, so a descendant's late output is in the copy. The
 // copy is marked complete only after both tees succeeded; a copy that could
@@ -48,14 +50,11 @@ const (
 // status, and a replay refuses an unmarked copy. Otherwise the command's own
 // status is the wrapper's. The files stay until the sandbox is destroyed.
 //
-// Arguments: the capture id, the request's environment entries, the command
-// and its arguments. After the set: $1 directory, $2 PATH set or empty, $3
-// PATH, $4 id, then the entries and the command, which env(1) tells apart:
-// every argument holding "=" before the command is an assignment, and a
-// command whose name holds "=" is never wrapped.
+// Arguments: the capture id, the command and its arguments. After the set:
+// $1 directory, $2 PATH set or empty, $3 PATH, $4 id, then the command.
 const captureExecScript = `set -- ` + captureDir + ` "${PATH+set}" "${PATH-}" "$@"; ` + captureHelperPATH + `
 mkdir -m 700 -p "$1" || exit 125
-{ { ( if [ -n "$2" ]; then PATH=$3; else unset PATH; fi; shift 4; exec /usr/bin/env "$@" ) 2>&1 1>&3 3>&-; echo "$?" >"$1/status"; } | { tee "$1/err" >&2 3>&-; echo "$?" >"$1/err.tee"; }; } 3>&1 | tee "$1/out"
+{ { ( if [ -n "$2" ]; then PATH=$3; else unset PATH; fi; shift 4; exec "$@" ) 2>&1 1>&3 3>&-; echo "$?" >"$1/status"; } | { tee "$1/err" >&2 3>&-; echo "$?" >"$1/err.tee"; }; } 3>&1 | tee "$1/out"
 o=$?
 read -r s <"$1/status" && read -r e <"$1/err.tee" && [ "$o" = 0 ] && [ "$e" = 0 ] && : >"$1/complete" || { echo "gitmoot-exec: could not keep a copy of this command's output" >&2; exit 125; }
 exit "$s"`
@@ -65,13 +64,36 @@ exit "$s"`
 const captureReplayScript = `set -- ` + captureDir + `; ` + captureHelperPATH + `
 [ -f "$1/complete" ] && cat "$1/out" && cat "$1/err" >&2`
 
+// captureExecWrappable reports whether the wrapper starts request exactly as
+// envd would: its name cannot read as an option to exec, and a shell passes
+// every entry of its environment on (every name is a shell identifier). Any
+// other request runs unwrapped, as it would without the capture.
+func captureExecWrappable(request e2b.StartRequest) bool {
+	if strings.HasPrefix(request.Name, "-") {
+		return false
+	}
+	for _, entry := range request.Env {
+		name, _, _ := strings.Cut(entry, "=")
+		if name == "" || name[0] >= '0' && name[0] <= '9' {
+			return false
+		}
+		for i := 0; i < len(name); i++ {
+			c := name[i]
+			if c != '_' && (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (c < '0' || c > '9') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // captureExecRequest wraps request so the sandbox keeps a complete copy of its
-// output under id. request.Name must not hold "=".
+// output under id. The environment stays in the request's environment only.
 func captureExecRequest(request e2b.StartRequest, id string) e2b.StartRequest {
 	wrapped := request
 	wrapped.Name = captureShell
-	args := make([]string, 0, 4+len(request.Env)+len(request.Args))
-	args = append(append(append(args, "-c", captureExecScript, "gitmoot-exec", id), request.Env...), request.Name)
+	args := make([]string, 0, 5+len(request.Args))
+	args = append(args, "-c", captureExecScript, "gitmoot-exec", id, request.Name)
 	wrapped.Args = append(args, request.Args...)
 	return wrapped
 }

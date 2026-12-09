@@ -209,31 +209,69 @@ func TestRemoteExecRunsTheRequestedExecutableWithTheCallersPATH(t *testing.T) {
 }
 
 // The wrapper's bookkeeping never overwrites a variable the caller exported
-// (#3049 review round 4), and an entry whose name is not a shell identifier,
-// which a shell drops, still reaches the command (round 5): the command sees
-// the caller's environment exactly.
+// (#3049 review round 4), an entry whose name is not a shell identifier,
+// which a shell drops, still reaches the command (round 5), and no value is
+// copied into a process argument (round 6): the command sees the caller's
+// environment exactly, and only the environment carries it.
 func TestRemoteExecKeepsTheCallersEnvironment(t *testing.T) {
-	t.Setenv("TMPDIR", t.TempDir())
-	harness := newProviderHarness(t)
-	backend := harness.backend(t)
-	instance := provisionAndSync(t, backend, testSourceRepo(t))
+	for _, tc := range []struct {
+		name    string
+		names   []string
+		wrapped bool
+	}{
+		{"identifier names are wrapped", []string{"d", "p", "ps", "o", "s", "e", "i"}, true},
+		{"a non-identifier name runs unwrapped", []string{"d", "npm_config_example-opt"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("TMPDIR", t.TempDir())
+			harness := newProviderHarness(t)
+			backend := harness.backend(t)
+			instance := provisionAndSync(t, backend, testSourceRepo(t))
+			var starts [][]string
+			harness.mu.Lock()
+			harness.dropStart = func(args []string) bool {
+				starts = append(starts, slices.Clone(args))
+				return false
+			}
+			harness.mu.Unlock()
 
-	names := []string{"d", "p", "ps", "o", "s", "e", "i", "npm_config_example-opt"}
-	env := make([]string, 0, len(names))
-	want := ""
-	for _, name := range names {
-		env = append(env, name+"=caller-"+name)
-		want += "caller-" + name + "\n"
+			env := make([]string, 0, len(tc.names))
+			want := ""
+			for _, name := range tc.names {
+				env = append(env, name+"=caller-secret-"+name)
+				want += "caller-secret-" + name + "\n"
+			}
+			stream, err := backend.Exec(context.Background(), instance, execbackend.Command{
+				Name: "printenv", Args: tc.names, Dir: workspacePath, Env: env,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			result, err := stream.Wait()
+			if err != nil || result.Stdout != want {
+				t.Fatalf("Wait = %+v, %v; want the caller's values %q", result, err, want)
+			}
+			harness.mu.Lock()
+			defer harness.mu.Unlock()
+			if len(starts) != 1 || slices.Contains(starts[0], "gitmoot-exec") != tc.wrapped {
+				t.Fatalf("starts = %q; want one start, wrapped=%v", starts, tc.wrapped)
+			}
+			for _, arg := range starts[0] {
+				if strings.Contains(arg, "caller-secret-") {
+					t.Fatalf("start argument %q carries an environment value", arg)
+				}
+			}
+		})
 	}
-	stream, err := backend.Exec(context.Background(), instance, execbackend.Command{
-		Name: "printenv", Args: names, Dir: workspacePath, Env: env,
-	})
-	if err != nil {
-		t.Fatal(err)
+}
+
+// A command name an exec builtin could read as an option runs unwrapped.
+func TestRemoteExecLeavesAnOptionShapedNameUnwrapped(t *testing.T) {
+	if captureExecWrappable(e2b.StartRequest{Name: "--version"}) {
+		t.Fatal("--version would be wrapped")
 	}
-	result, err := stream.Wait()
-	if err != nil || result.Stdout != want {
-		t.Fatalf("Wait = %+v, %v; want the caller's values %q", result, err, want)
+	if !captureExecWrappable(e2b.StartRequest{Name: "git", Env: []string{"GIT_DIR=/x", "_a1=b"}}) {
+		t.Fatal("an ordinary command would run unwrapped")
 	}
 }
 
