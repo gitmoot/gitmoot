@@ -171,8 +171,16 @@ func (e Engine) HandlePullRequestOpened(ctx context.Context, event PullRequestEv
 			return err
 		}
 		if _, scopeErr := e.followUpReviewScopes(ctx, event, reviewers, jobs); scopeErr != nil {
-			if _, err := e.holdStandingBaseMergeObjection(ctx, ref, event, jobs, scopeErr); err != nil {
+			held, err := e.holdStandingBaseMergeObjection(ctx, ref, event, jobs, scopeErr)
+			if err != nil {
 				return err
+			}
+			// A comparison that failed proves nothing either way: return it
+			// before the baseline moves, so the next poll retries the proof,
+			// as the dispatching path below does.
+			var unavailable ReviewScopeUnavailableError
+			if !held && !errors.As(scopeErr, &unavailable) {
+				return scopeErr
 			}
 		}
 		return e.recordPullRequestBaseline(ctx, event)

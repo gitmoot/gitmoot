@@ -3,6 +3,7 @@ package workflow
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"strings"
@@ -83,8 +84,17 @@ func TestTheReviewRoundCeilingSaturates(t *testing.T) {
 // A refused fan-out still keeps a standing objection standing: past the
 // ceiling, a base-merge-only head whose latest verdict holds an untouched
 // blocking P1 stays changes_requested, with the skip recorded, and no review
-// is queued.
+// is queued. A comparison that fails first returns its error with the
+// baseline unmoved, so the next poll proves it.
 func TestTheRoundCeilingKeepsAStandingObjectionOnABaseOnlyUpdate(t *testing.T) {
+	for _, failFirst := range []bool{false, true} {
+		t.Run(fmt.Sprintf("compare fails first %v", failFirst), func(t *testing.T) {
+			testRoundCeilingKeepsAStandingObjection(t, failFirst)
+		})
+	}
+}
+
+func testRoundCeilingKeepsAStandingObjection(t *testing.T, failFirst bool) {
 	ctx := context.Background()
 	store, engine := reviewRefanoutFixture(t)
 	for _, head := range []string{"head-a", "head-b"} {
@@ -100,12 +110,24 @@ func TestTheRoundCeilingKeepsAStandingObjectionOnABaseOnlyUpdate(t *testing.T) {
 	})
 	engine.ReviewChangedFiles = func(_ context.Context, _ string, _ int, _ string, prev, head string) (ReviewScopeDiff, error) {
 		if prev == "head-one" && head == "head-two" {
+			if failFirst {
+				failFirst = false
+				return ReviewScopeDiff{}, errors.New("compare: HTTP 502")
+			}
 			return ReviewScopeDiff{MergeBase: "mb-two", BaseMoved: true, OwnFiles: []string{"own/y.go"},
 				PriorOwnLines: map[string][]ReviewLineRange{"own/y.go": {{Start: 1, End: 5}}}}, nil
 		}
 		return ReviewScopeDiff{}, ReviewScopeUnavailableError{Reason: "not ancestor"}
 	}
 	engine.ReviewRoundLimits = func(string) (int, int) { return 0, 1 }
+	if failFirst {
+		if err := engine.HandlePullRequestOpened(ctx, reviewRefanoutEvent("head-two")); err == nil {
+			t.Fatal("a failed comparison past the ceiling returned success")
+		}
+		if pr, err := store.GetPullRequest(ctx, "gitmoot/gitmoot", 1678); err == nil && pr.HeadSHA == "head-two" {
+			t.Fatal("the baseline moved to head-two on a failed comparison")
+		}
+	}
 	if err := engine.HandlePullRequestOpened(ctx, reviewRefanoutEvent("head-two")); err != nil {
 		t.Fatal(err)
 	}
