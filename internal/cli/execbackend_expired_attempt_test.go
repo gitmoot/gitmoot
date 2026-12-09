@@ -170,3 +170,47 @@ func seedHandlelessExecBackendAttemptAt(t *testing.T, store *db.Store, key db.Ex
 		t.Fatalf("mark provisioning: changed=%v err=%v", changed, err)
 	}
 }
+
+// ttlEnforcingLedgerTestBackend is a ledgerTestBackend whose provider kills a
+// sandbox at its TTL, so the ledger may settle an unobserved attempt.
+type ttlEnforcingLedgerTestBackend struct{ *ledgerTestBackend }
+
+func (ttlEnforcingLedgerTestBackend) ProviderTTLGrace() time.Duration { return time.Minute }
+
+// #3065 review round 1: a handle-less attempt the provider still lists under
+// its exact identity is never settled, even past its TTL with its job final,
+// when attaching the listed handle fails. The failed attachment stays
+// retryable and holds the reservation.
+func TestReconcileKeepsAListedHandlelessAttemptWhoseHandleWriteFails(t *testing.T) {
+	ctx := context.Background()
+	store := openExecBackendLedgerTestStore(t)
+	ttlExpiresAt := time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC)
+	key := db.ExecBackendAttemptKey{JobID: "job-failed-create", Attempt: 1, LifecycleGeneration: 0}
+	if err := store.CreateJob(ctx, db.Job{ID: key.JobID, Agent: "reviewer", Type: "review", State: "failed", Payload: "{}"}); err != nil {
+		t.Fatal(err)
+	}
+	seedHandlelessExecBackendAttemptAt(t, store, key, ttlExpiresAt)
+	if err := store.ExecForTest(ctx, `CREATE TRIGGER block_handle BEFORE UPDATE OF sandbox_id ON execbackend_attempts
+		BEGIN SELECT RAISE(ABORT, 'forced handle write failure'); END;`); err != nil {
+		t.Fatal(err)
+	}
+	inner := &ledgerTestBackend{report: execbackend.ReapReport{
+		InventoryObserved: true,
+		Inventory: []execbackend.ProviderInstance{{
+			ID: "sbx-still-listed", JobID: key.JobID, Attempt: key.Attempt, LifecycleGeneration: key.LifecycleGeneration,
+			DaemonFencingToken: "fence-current", BootID: "boot-current",
+		}},
+	}}
+	var output bytes.Buffer
+	ledgered, err := newLedgeredExecutionBackend(store, ttlEnforcingLedgerTestBackend{inner}, e2bAttemptProvider, "fence-current", "boot-current", &output, testCLIExecBackendUncappedPolicy())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ledgered.now = func() time.Time { return ttlExpiresAt.Add(time.Hour) }
+	if _, err := ledgered.ReapInventory(ctx); err == nil || !strings.Contains(err.Error(), "forced handle write failure") {
+		t.Fatalf("reap = %v; want the failed handle write reported", err)
+	}
+	if state := execBackendAttemptForTest(t, store, key).State; state != db.ExecBackendAttemptStateProvisioning {
+		t.Fatalf("attempt = %q, want provisioning: a listed sandbox's reservation was released\noutput:\n%s", state, output.String())
+	}
+}
