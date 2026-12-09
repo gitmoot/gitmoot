@@ -120,7 +120,10 @@ func (w jobWorker) admitRemoteReview(ctx context.Context, job db.Job, payload wo
 	}
 	reviewConfig, configErr := config.LoadReviewConfig(paths)
 	if !reviewChecksGatesSkipped(reviewConfig, payload) {
-		if configErr != nil {
+		// A field error in another repository's section leaves this
+		// repository's policy as loaded; only one that can change it, or an
+		// unreadable file, refuses the review (#3048).
+		if configErr != nil && config.ReviewConfigErrorAffectsRepo(configErr, repo.FullName()) {
 			return false, fmt.Errorf("load remote review admission policy: %w", configErr)
 		}
 		// A checks-routed review was gated only from #3048 on: a GitHub read
@@ -440,11 +443,17 @@ const (
 // blocker_retry_at, as a compare-and-swap on the payload last read: a write
 // that landed meanwhile (an isolation restore clearing the worktree) is
 // re-read and the hold re-applied to it, never overwritten. A re-read that
-// finds the job claimed, at a newer generation, or no longer eligible (a
-// dispatch scan moved it back to local) is an obsolete delivery.
+// finds the job claimed, at a newer generation, no longer eligible (a
+// dispatch scan moved it back to local), or on another delivery route (a
+// scan moved it to another provider, whose gates may differ) is an obsolete
+// delivery: the refusal was about a route the job no longer has.
 func (w jobWorker) holdChecksRoutedReview(ctx context.Context, job db.Job, kind, detail string) (checksHoldOutcome, error) {
 	if !checksHoldEligible(job) {
 		return checksHoldIneligible, nil
+	}
+	evaluated, err := daemonJobPayload(job)
+	if err != nil {
+		return checksHoldIneligible, err
 	}
 	retryAt := time.Now().UTC().Add(diskGuardCIPendingRetryInterval)
 	event := db.JobEvent{JobID: job.ID, Kind: kind,
@@ -456,6 +465,9 @@ func (w jobWorker) holdChecksRoutedReview(ctx context.Context, job db.Job, kind,
 				return checksHoldIneligible, err
 			}
 			if current.State != string(workflow.JobQueued) || current.LifecycleGeneration != job.LifecycleGeneration || !checksHoldEligible(current) {
+				return checksHoldObsolete, nil
+			}
+			if fresh, err := daemonJobPayload(current); err != nil || !sameRemoteReviewDelivery(evaluated, fresh) {
 				return checksHoldObsolete, nil
 			}
 			job = current

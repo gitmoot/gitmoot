@@ -206,6 +206,32 @@ native_fanout_enabled = true
 	}
 }
 
+// #3048 review round 13: a field error in one repository's section can
+// change only that repository's policy; a global field error changes all.
+func TestReviewConfigErrorAffectsRepoIsScopedToItsSection(t *testing.T) {
+	_, repoErr := LoadReviewConfig(writeReviewConfig(t, `[repos."owner/sensitive".review]
+blocking_severity = "critical"
+`))
+	if repoErr == nil {
+		t.Fatal("bad repository field must report a parse error")
+	}
+	if ReviewConfigErrorAffectsRepo(repoErr, "owner/ordinary") {
+		t.Fatalf("owner/sensitive's field error affects owner/ordinary: %v", repoErr)
+	}
+	if !ReviewConfigErrorAffectsRepo(repoErr, "owner/sensitive") || !ReviewConfigErrorAffectsRepo(repoErr, "Owner/Sensitive") {
+		t.Fatalf("owner/sensitive's field error does not affect owner/sensitive: %v", repoErr)
+	}
+	_, globalErr := LoadReviewConfig(writeReviewConfig(t, `[review]
+blocking_severity = "critical"
+`))
+	if globalErr == nil || !ReviewConfigErrorAffectsRepo(globalErr, "owner/ordinary") {
+		t.Fatalf("global field error %v must affect every repository", globalErr)
+	}
+	if ReviewConfigErrorAffectsRepo(nil, "owner/ordinary") {
+		t.Fatal("no error affects nothing")
+	}
+}
+
 func TestReviewConfigRemoteRequireCIGreenIsExplicitAndRepositoryScoped(t *testing.T) {
 	paths := writeReviewConfig(t, `[review]
 remote_require_ci_green = true

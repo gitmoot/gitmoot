@@ -278,6 +278,39 @@ func TestChecksRefusalAfterRouteReturnsToLocalLeavesReviewQueued(t *testing.T) {
 	}
 }
 
+// #3048 review round 13: a scan that moved the review to another provider
+// while its CI was read makes the pending refusal obsolete; the hold is not
+// written onto the new route, whose gates may differ.
+func TestChecksHoldDropsARefusalWhoseProviderChanged(t *testing.T) {
+	const jobID = "routed-review"
+	ctx := context.Background()
+	e2bRoute, err := json.Marshal(workflow.JobPayload{Repo: "owner/repo", ReviewChecksRouted: true, ReviewChecksRouteDerived: true, ExecProvider: config.RemoteExecProviderE2B})
+	if err != nil {
+		t.Fatal(err)
+	}
+	anysandboxRoute, err := json.Marshal(workflow.JobPayload{Repo: "owner/repo", ReviewChecksRouted: true, ReviewChecksRouteDerived: true, ExecProvider: config.RemoteExecProviderAnySandbox})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := openExecBackendLedgerTestStore(t)
+	if err := store.CreateJob(ctx, db.Job{ID: jobID, Agent: "reviewer", Type: "review", State: string(workflow.JobQueued), Payload: string(e2bRoute)}); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := store.GetJob(ctx, jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpdateJobPayload(ctx, jobID, string(anysandboxRoute)); err != nil {
+		t.Fatal(err)
+	}
+	if outcome, err := (jobWorker{Store: store}).holdChecksRoutedReview(ctx, snapshot, "remote_review_admission_avoided_ci_pending", "ci pending"); err != nil || outcome != checksHoldObsolete {
+		t.Fatalf("hold after a provider change: outcome=%v err=%v; want obsolete", outcome, err)
+	}
+	if stored, err := store.GetJob(ctx, jobID); err != nil || stored.State != string(workflow.JobQueued) || stored.Payload != string(anysandboxRoute) {
+		t.Fatalf("job = %+v, %v; want the new route queued and untouched", stored, err)
+	}
+}
+
 // #3048 review round 10: routing trims the blank line in front of a note that
 // opened the prompt; the undo still finds it, and keeps a copy the original
 // prompt carried.

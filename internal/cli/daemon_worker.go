@@ -336,18 +336,26 @@ func (w jobWorker) currentRemoteReviewDelivery(ctx context.Context, job db.Job, 
 	if err != nil {
 		return job, payload, false, err
 	}
-	backend, overridden := payload.ExecBackendOverride()
-	freshBackend, freshOverridden := fresh.ExecBackendOverride()
-	if current.Agent != job.Agent || fresh.Model != payload.Model ||
-		fresh.RuntimeOverride != payload.RuntimeOverride ||
-		fresh.RuntimeOverrideRef != payload.RuntimeOverrideRef ||
-		fresh.HeadSHA != payload.HeadSHA ||
-		freshBackend != backend || freshOverridden != overridden ||
-		fresh.ExecProvider != payload.ExecProvider || fresh.ExecTemplate != payload.ExecTemplate ||
-		fresh.ExecRouterPrefer != payload.ExecRouterPrefer {
+	if current.Agent != job.Agent || !sameRemoteReviewDelivery(payload, fresh) {
 		return job, payload, false, nil
 	}
 	return current, fresh, true, nil
+}
+
+// sameRemoteReviewDelivery reports whether two payloads of one review would
+// be delivered the same way: same model and runtime, same head, and the same
+// backend, provider, template and router preference. Anything else the
+// payload carries (an isolation worktree, a hold) is not delivery identity.
+func sameRemoteReviewDelivery(a, b workflow.JobPayload) bool {
+	backend, overridden := a.ExecBackendOverride()
+	otherBackend, otherOverridden := b.ExecBackendOverride()
+	return a.Model == b.Model &&
+		a.RuntimeOverride == b.RuntimeOverride &&
+		a.RuntimeOverrideRef == b.RuntimeOverrideRef &&
+		a.HeadSHA == b.HeadSHA &&
+		backend == otherBackend && overridden == otherOverridden &&
+		a.ExecProvider == b.ExecProvider && a.ExecTemplate == b.ExecTemplate &&
+		a.ExecRouterPrefer == b.ExecRouterPrefer
 }
 
 // errReviewLaneReselect is a scheduler-admitted review whose checks route

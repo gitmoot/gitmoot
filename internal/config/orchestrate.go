@@ -391,8 +391,11 @@ func arrayNamesCarryKey(datum parser.Datum) bool {
 
 type reviewConfigFieldError struct {
 	section string
-	field   string
-	err     error
+	// repo is the repository whose section held the field; empty for the
+	// global [review] section, which applies to every repository.
+	repo  string
+	field string
+	err   error
 }
 
 func (e *reviewConfigFieldError) Error() string {
@@ -440,6 +443,36 @@ func ReviewConfigErrorsOnlyBlockingSeverity(err error) bool {
 	}
 	visit(err)
 	return seen && onlyBlockingSeverity
+}
+
+// ReviewConfigErrorAffectsRepo reports whether a LoadReviewConfig error can
+// change repo's review policy: a field error in the global [review] section
+// or in repo's own section, or any error that is not a field error. A field
+// error in another repository's section leaves repo's policy as loaded, so a
+// typo there must not fail repo's reviews (#3048).
+func ReviewConfigErrorAffectsRepo(err error, repo string) bool {
+	affects := false
+	var visit func(error)
+	visit = func(current error) {
+		if current == nil || affects {
+			return
+		}
+		if fieldErr, ok := current.(*reviewConfigFieldError); ok {
+			if fieldErr.repo == "" || strings.EqualFold(fieldErr.repo, strings.TrimSpace(repo)) {
+				affects = true
+			}
+			return
+		}
+		if joined, ok := current.(interface{ Unwrap() []error }); ok {
+			for _, child := range joined.Unwrap() {
+				visit(child)
+			}
+			return
+		}
+		affects = true
+	}
+	visit(err)
+	return affects
 }
 
 type reviewPolicyOverride struct {
@@ -748,7 +781,7 @@ func LoadReviewConfig(paths Paths) (ReviewConfig, error) {
 		override := cfg.repos[repo]
 		if err := applyReviewPolicyOverrideField(&override, key, value); err != nil {
 			parseErrors = append(parseErrors, &reviewConfigFieldError{
-				section: fmt.Sprintf("[repos.%q.review]", repo), field: key, err: err,
+				section: fmt.Sprintf("[repos.%q.review]", repo), repo: repo, field: key, err: err,
 			})
 		}
 		if override.levelErr != nil || override.executionErr != nil {
