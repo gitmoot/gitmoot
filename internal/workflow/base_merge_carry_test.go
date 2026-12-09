@@ -665,11 +665,11 @@ func TestCarryRefusesARetargetedPullRequest(t *testing.T) {
 	})
 }
 
-// #3084 r1: a carry recorded while an open P2 sat below a P1 threshold is
-// revoked when the threshold is raised to P2 with the head unchanged: the P2
-// now holds the head, which only a review there can discharge, so no reader
-// may keep counting the carry and the status is posted again.
-func TestCarryIsRevokedWhenARaisedThresholdMakesAnOpenFindingHold(t *testing.T) {
+// #3084 r2: an approval is not carried past an open P2 even under a P1
+// threshold. A carry outlives the policy it was recorded under, so it keeps
+// the fixed P0-P2 rule: a threshold raised later can never make a recorded
+// carry stale, which leaves no carry to revoke.
+func TestCarryIsNotRecordedPastAnOpenP2UnderALowerThreshold(t *testing.T) {
 	ctx := context.Background()
 	// The ledger keys on real head SHAs, so this builds carryFixture's pull
 	// request with hexadecimal heads.
@@ -691,42 +691,25 @@ func TestCarryIsRevokedWhenARaisedThresholdMakesAnOpenFindingHold(t *testing.T) 
 		return true
 	}
 	engine.MergeGate = &fakeMergeGate{decision: MergeDecision{Deferred: true}}
-	threshold := "P1"
-	engine.ReviewBlockingSeverity = func(string) string { return threshold }
+	engine.ReviewBlockingSeverity = func(string) string { return "P1" }
 	seedFinding(t, store, 1678, headOne, "F-1", "P2")
-	atHeadTwo := func() HeadApproval {
-		t.Helper()
-		jobs, err := store.ListReviewJobsForPullRequest(ctx, "gitmoot/gitmoot", 1678)
-		if err != nil {
-			t.Fatal(err)
-		}
-		approval, err := ReviewApprovalAtHeadOrCarried(ctx, jobs, "gitmoot/gitmoot", 1678, headTwo, "", store.ListJobEvents)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return approval
-	}
-	reconcile := func() {
-		t.Helper()
-		if err := engine.ReconcileCarriedApprovalStatus(ctx, "gitmoot/gitmoot", 1678, "main", headTwo); err != nil {
-			t.Fatal(err)
-		}
-	}
 
 	if err := engine.CarryApprovalOnObservedHead(ctx, "gitmoot/gitmoot", 1678, "main", headTwo); err != nil {
 		t.Fatal(err)
 	}
-	reconcile()
-	if approval := atHeadTwo(); approval.CarriedFrom != headOne {
-		t.Fatalf("approval at head two = %+v, want the carry: a P2 does not hold under P1", approval)
+	if err := engine.ReconcileCarriedApprovalStatus(ctx, "gitmoot/gitmoot", 1678, "main", headTwo); err != nil {
+		t.Fatal(err)
 	}
-	threshold = "P2"
-	reconcile()
-	if approval := atHeadTwo(); approval.Approved {
-		t.Fatalf("approval at head two = %+v, want none: the open P2 holds the head under P2", approval)
+	jobs, err := store.ListReviewJobsForPullRequest(ctx, "gitmoot/gitmoot", 1678)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if len(posts) != 2 {
-		t.Fatalf("review-level posts = %v, want a second post withdrawing the carried success", posts)
+	approval, err := ReviewApprovalAtHeadOrCarried(ctx, jobs, "gitmoot/gitmoot", 1678, headTwo, "", store.ListJobEvents)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if approval.Approved || approval.CarriedFrom != "" {
+		t.Fatalf("approval at head two = %+v, want no carry past the open P2", approval)
 	}
 }
 

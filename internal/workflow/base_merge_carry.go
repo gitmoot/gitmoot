@@ -390,18 +390,6 @@ func (e Engine) ReconcileCarriedApprovalStatus(ctx context.Context, repo string,
 			return err
 		}
 		carried = approval.Approved && approval.CarriedFrom != ""
-		// The carry was recorded under the blocking threshold of its day
-		// (#3084): an open finding below it did not hold the head. A
-		// threshold raised since makes that finding hold, and only a review
-		// at the head can discharge it, so the carry is revoked for every
-		// reader, not just this status.
-		if carried && e.ledgerHoldsHead(ctx, jobs, repo, pullRequest, approvingTaskID(jobs, approval.JobID), head) {
-			if err := markCarry(ctx, e.Store, entry.recordJob, head, ApprovalCarryRevokedEventKind,
-				fmt.Sprintf("an open finding now holds the head under blocking_severity %s, which only a review at the head can discharge; the carried approval no longer holds", e.reviewBlockingSeverity(repo))); err != nil {
-				return err
-			}
-			carried = false
-		}
 	}
 	if entry.posted && entry.postedCarried == carried {
 		return nil
@@ -477,6 +465,12 @@ func approvingTaskID(jobs []db.Job, jobID string) string {
 // a blocking obligation, which only a review at that head can discharge: the
 // base merge can touch an answered finding's relevance key without changing
 // the pull request's own patch. Unreadable means held.
+//
+// It decides whether an approval may be carried, and a carry outlives the
+// policy it was recorded under. So an obligation holds here when it blocks
+// under the repository's threshold OR under the fixed P0-P2 rule the ledger
+// used before thresholds (#3084 r2): a threshold raised after the carry can
+// then never make a recorded carry stale.
 func (e Engine) ledgerHoldsHead(ctx context.Context, jobs []db.Job, repo string, pullRequest int, taskID string, headSHA string) bool {
 	observations, err := e.Store.ListReviewFindingObservations(ctx, repo, int64(pullRequest))
 	if err != nil {
@@ -491,7 +485,7 @@ func (e Engine) ledgerHoldsHead(ctx context.Context, jobs []db.Job, repo string,
 	}
 	discharged := selection.stopRoundDischarged(repo)
 	for _, obligation := range LedgerObligationsAtHead(ctx, observations, headSHA, e.ledgerScopeFor(repo, pullRequest, taskID)) {
-		if !discharged[obligation.FindingUID] && obligationSeverityBlocks(obligation.Severity, e.reviewBlockingSeverity(repo)) {
+		if !discharged[obligation.FindingUID] && (obligationSeverityBlocks(obligation.Severity, "P2") || obligationSeverityBlocks(obligation.Severity, e.reviewBlockingSeverity(repo))) {
 			return true
 		}
 	}
