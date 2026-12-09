@@ -10,6 +10,7 @@ import (
 	"io"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gitmoot/gitmoot/internal/config"
 	"github.com/gitmoot/gitmoot/internal/db"
@@ -114,6 +115,10 @@ func TestDispatchScanClearsADerivedRouteWhenTheRouteIsRemoved(t *testing.T) {
 	if stored, payload := scanStoredJob3048(t, f); queuedJobRemoteLane(stored) != config.RemoteExecProviderAnySandbox || payload.ExecRouterPrefer != "" {
 		t.Fatalf("first scan lane = %q prefer %q; want anysandbox without a preference", queuedJobRemoteLane(stored), payload.ExecRouterPrefer)
 	}
+	// It waited at AnySandbox's full cap (#3079 r9): leaving the lane gives
+	// its place up, or it would hold the slot of a review still competing.
+	remoteCapWaiters.wait(config.RemoteExecProviderAnySandbox, f.job.ID, time.Now())
+	t.Cleanup(func() { remoteCapWaiters.leaveAll(f.job.ID) })
 	rewriteRouterPreferConfig(t, f, routerPreferRoute[:len(routerPreferRoute)-len(routerPreferLine)], "")
 	stored, payload := scanStoredJob3048(t, f)
 	if _, set := payload.ExecBackendOverride(); set || payload.ExecProvider != "" || payload.ReviewChecksRouted || payload.ReviewChecksRouteDerived || payload.ExecRouterPrefer != "" {
@@ -122,6 +127,21 @@ func TestDispatchScanClearsADerivedRouteWhenTheRouteIsRemoved(t *testing.T) {
 	if lane := queuedJobRemoteLane(stored); lane != "" {
 		t.Fatalf("lane after removing the route = %q; want none", lane)
 	}
+	if provider, ok := capPlaceOf(f.job.ID); ok {
+		t.Fatalf("review back on the host lane still holds its %s capacity place", provider)
+	}
+}
+
+// capPlaceOf reports a provider on which jobID holds a capacity place.
+func capPlaceOf(jobID string) (string, bool) {
+	remoteCapWaiters.mu.Lock()
+	defer remoteCapWaiters.mu.Unlock()
+	for provider, byJob := range remoteCapWaiters.waiters {
+		if _, ok := byJob[jobID]; ok {
+			return provider, true
+		}
+	}
+	return "", false
 }
 
 // #3048 review round 3: a review admitted on one remote lane whose derived

@@ -77,6 +77,16 @@ func (q *remoteCapQueue) dropOtherProvidersLocked(provider, jobID string) {
 	}
 }
 
+// keepOnly drops jobID's places on every provider but provider, all of them
+// when provider is "": a committed route change moved the queued job to
+// another line, or off the cloud lanes, so a place elsewhere would hold a
+// slot for a review that no longer competes there (#3079 r9).
+func (q *remoteCapQueue) keepOnly(provider, jobID string) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.dropOtherProvidersLocked(provider, jobID)
+}
+
 // claim holds jobID's place while its worker prepares the source and reaches
 // the reservation, up to remoteCapClaimHoldBound; release ends the hold. A job
 // with no live place is unaffected, and an expired place is dropped rather
