@@ -115,21 +115,7 @@ func parseRequireWorkflowSection(section string) (string, bool) {
 	if section == "workflow" {
 		return "", true
 	}
-	if !strings.HasPrefix(section, "repos.") {
-		return "", false
-	}
-	rest := strings.TrimSpace(strings.TrimPrefix(section, "repos."))
-	if strings.HasPrefix(rest, "\"") {
-		unquoted, err := strconv.Unquote(rest)
-		if err != nil || strings.TrimSpace(unquoted) == "" {
-			return "", false
-		}
-		return strings.TrimSpace(unquoted), true
-	}
-	if rest == "" {
-		return "", false
-	}
-	return rest, true
+	return repoTableKey(section, "")
 }
 
 func applyRequireWorkflowField(o *requireWorkflowOverride, key, value string) error {

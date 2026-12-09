@@ -219,9 +219,9 @@ type JobRequest struct {
 	// ExecProviderDefaulted marks ExecProvider and ExecRouterPrefer as the
 	// [review] remote_provider default (#3095) rather than a caller's choice.
 	ExecProviderDefaulted bool
-	// ExecProviderNamed records that the caller named the provider, E2B
-	// included (which ExecProvider stores as empty); see JobPayload.
-	ExecProviderNamed bool
+	// ExecProviderIntent records whether the caller named the provider; see
+	// JobPayload.
+	ExecProviderIntent string
 	// PolicyRoutedReview requires a fresh green current-head CI check before a
 	// policy-selected remote review can reserve cloud capacity.
 	PolicyRoutedReview bool
@@ -398,11 +398,15 @@ type JobPayload struct {
 	// disk guard and re-read from the configuration whenever the review is
 	// routed: checks routing treats such a review as one naming no provider.
 	ExecProviderDefaulted bool `json:"exec_provider_defaulted,omitempty"`
-	// ExecProviderNamed marks a provider the caller named, E2B included,
-	// which ExecProvider stores as empty: the [review] remote_provider
-	// default never replaces it (#3095).
-	ExecProviderNamed  bool `json:"exec_provider_named,omitempty"`
-	PolicyRoutedReview bool `json:"policy_routed_review,omitempty"`
+	// ExecProviderIntent records, for a review queued since #3095, whether
+	// its caller named the provider (ExecProviderIntentNamed, E2B included,
+	// which ExecProvider stores as empty) or left it open
+	// (ExecProviderIntentOpen), so the [review] remote_provider default and a
+	// derived checks route may choose it. A row queued before #3095 has none:
+	// its stored shape cannot tell "--exec-provider e2b" from no provider, so
+	// it keeps the routing base gave it.
+	ExecProviderIntent string `json:"exec_provider_intent,omitempty"`
+	PolicyRoutedReview bool   `json:"policy_routed_review,omitempty"`
 	// ReviewChecksRouted marks a review its repository's checks_backend routed
 	// remote (#2316): admission skips the CI-green and stale-head gates, and a
 	// full provider cap returns it to the queue instead of failing it.
@@ -714,7 +718,7 @@ func (m Mailbox) prepareEnqueue(ctx context.Context, request JobRequest) (db.Job
 		ExecTemplate:           strings.TrimSpace(request.ExecTemplate),
 		ExecRouterPrefer:       strings.TrimSpace(request.ExecRouterPrefer),
 		ExecProviderDefaulted:  request.ExecProviderDefaulted,
-		ExecProviderNamed:      request.ExecProviderNamed,
+		ExecProviderIntent:     request.ExecProviderIntent,
 		PolicyRoutedReview:     request.PolicyRoutedReview,
 		DiskGuardRouted:        request.DiskGuardRouted,
 		ReviewChecksRouted:     request.ReviewChecksRouted,
@@ -2104,3 +2108,9 @@ type EphemeralSpec struct {
 	Runtime string `json:"runtime"`
 	Model   string `json:"model,omitempty"`
 }
+
+// The ExecProviderIntent values (#3095).
+const (
+	ExecProviderIntentNamed = "named"
+	ExecProviderIntentOpen  = "open"
+)

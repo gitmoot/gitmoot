@@ -62,12 +62,51 @@ func remoteReviewDefaultReason(provider, prefer string) string {
 
 // remoteReviewPayloadDefault is remoteReviewDefault for a queued review (the
 // disk guard's switch, or the worker re-reading it), from the caller's one
-// review config snapshot. A review whose caller named a provider, E2B
-// included, keeps it.
+// review config snapshot. Only a review its caller provably left without a
+// provider takes it (reviewProviderUnnamed).
 func remoteReviewPayloadDefault(reviewConfig config.ReviewConfig, payload workflow.JobPayload) (provider, routerPrefer string) {
-	if payload.ExecProviderNamed || strings.TrimSpace(payload.ExecProvider) != "" {
+	if !reviewProviderUnnamed(payload) || strings.TrimSpace(payload.ExecProvider) != "" {
 		return "", ""
 	}
 	provider, routerPrefer, _ = remoteReviewDefault(reviewConfig, payload.Repo, payload.ReviewEvidence != nil || len(payload.ReviewRelatedPRs) > 0)
 	return provider, routerPrefer
+}
+
+// reviewExecProviderIntent is the ExecProviderIntent a dispatch records for a
+// review ("" for any other job).
+func reviewExecProviderIntent(action string, named bool) string {
+	switch {
+	case action != "review":
+		return ""
+	case named:
+		return workflow.ExecProviderIntentNamed
+	default:
+		return workflow.ExecProviderIntentOpen
+	}
+}
+
+// reviewProviderUnnamed reports whether a queued review's caller provably
+// named no provider, so the configuration may choose one: the dispatch
+// recorded it, or the review was queued with no backend at all, which no
+// provider can be named without. A remote review queued before #3095
+// recorded intent carries neither and keeps its provider, E2B included: its
+// stored shape cannot tell "--exec-provider e2b" from no provider.
+func reviewProviderUnnamed(payload workflow.JobPayload) bool {
+	switch payload.ExecProviderIntent {
+	case workflow.ExecProviderIntentOpen:
+		return true
+	case workflow.ExecProviderIntentNamed:
+		return false
+	}
+	_, set := payload.ExecBackendOverride()
+	return !set
+}
+
+// reviewNamedProvider is the provider a queued review's caller named, for a
+// conflict check: a named E2B is stored as empty, and is still E2B.
+func reviewNamedProvider(payload workflow.JobPayload) string {
+	if payload.ExecProviderIntent == workflow.ExecProviderIntentNamed && strings.TrimSpace(payload.ExecProvider) == "" {
+		return config.RemoteExecProviderE2B
+	}
+	return payload.ExecProvider
 }

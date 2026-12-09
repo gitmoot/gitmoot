@@ -242,16 +242,51 @@ func (w jobWorker) stampRemoteReviewDefault(reviewConfig config.ReviewConfig, pa
 		return ""
 	}
 	provider, prefer := remoteReviewPayloadDefault(reviewConfig, *payload)
-	if provider == "" {
-		return ""
-	}
-	if _, cfg, err := daemonJobExecBackendFor(w, string(execbackend.Remote), true); err != nil {
-		return ""
-	} else if _, err := cfg.ForProvider(provider); err != nil {
+	if provider == "" || !w.remoteProviderConfigured(provider) {
 		return ""
 	}
 	payload.ExecProvider, payload.ExecRouterPrefer, payload.ExecProviderDefaulted = provider, prefer, true
 	return remoteReviewDefaultReason(provider, prefer)
+}
+
+// remoteProviderConfigured reports whether this daemon's remote execution
+// configuration has provider.
+func (w jobWorker) remoteProviderConfigured(provider string) bool {
+	_, cfg, err := daemonJobExecBackendFor(w, string(execbackend.Remote), true)
+	if err != nil {
+		return false
+	}
+	_, err = cfg.ForProvider(provider)
+	return err == nil
+}
+
+// remoteDefaultStale reports whether a queued remote review whose provider
+// the configuration chooses carries another one than the current default
+// would give it (stampRemoteReviewDefault), so a dispatch scan re-stamps it
+// before lane selection: left in the old provider's lane, it would wait for
+// a slot there before the worker could move it. configured answers
+// remoteProviderConfigured.
+func remoteDefaultStale(reviewConfig config.ReviewConfig, payload workflow.JobPayload, configured func(string) bool) bool {
+	backend, set := payload.ExecBackendOverride()
+	if !set || strings.TrimSpace(backend) != string(execbackend.Remote) || payload.ReviewChecksRouted {
+		return false
+	}
+	queuedProvider, queuedPrefer := strings.TrimSpace(payload.ExecProvider), strings.TrimSpace(payload.ExecRouterPrefer)
+	if payload.ExecProviderDefaulted {
+		payload.ExecProvider, payload.ExecRouterPrefer = "", ""
+	} else if queuedProvider != "" {
+		return false
+	}
+	provider, prefer := remoteReviewPayloadDefault(reviewConfig, payload)
+	if provider != "" && !configured(provider) {
+		provider, prefer = "", ""
+	}
+	if provider == "" {
+		// E2B: a defaulted review returns to it, and one already on it is
+		// current.
+		return payload.ExecProviderDefaulted
+	}
+	return provider != queuedProvider || prefer != queuedPrefer
 }
 
 // reviewChecksRoutedPayload is payload under the repository's current checks
@@ -292,15 +327,17 @@ func (w jobWorker) reviewChecksRoutedPayload(ctx context.Context, job db.Job, pa
 		return payload, "", fmt.Errorf("review of %s refused: it was routed at dispatch to provider %q, but %s now routes to %q; re-dispatch it", strings.TrimSpace(payload.Repo), firstNonEmptyRemoteReview(strings.TrimSpace(payload.ExecProvider), config.RemoteExecProviderE2B), route.setting(), route.Provider)
 	}
 	backend, backendSet := payload.ExecBackendOverride()
-	if err := route.selectionError(backend, backendSet, payload.ExecProvider, false); err != nil {
+	if err := route.selectionError(backend, backendSet, reviewNamedProvider(payload), false); err != nil {
 		return payload, "", err
 	}
-	// A review queued without a provider follows the route only while it
-	// lasts (#3095): one queued with no backend returns to it, and one
-	// queued for the remote backend (a policy, disk-guard or explicit remote
-	// review on E2B or the remote default) gets its admission gates back.
+	// A review whose caller provably named no provider follows the route
+	// only while it lasts (#3095): one queued with no backend returns to it,
+	// and one queued for the remote backend (a policy, disk-guard or explicit
+	// remote review on E2B or the remote default) gets its admission gates
+	// back. A named provider, E2B included, and a remote review queued before
+	// #3095 recorded intent keep the route fixed, as base did.
 	keepBackend := false
-	if !payload.ReviewChecksRouted && strings.TrimSpace(payload.ExecProvider) == "" {
+	if !payload.ReviewChecksRouted && strings.TrimSpace(payload.ExecProvider) == "" && reviewProviderUnnamed(payload) {
 		derived, keepBackend = true, backendSet
 	}
 	// Checked on every run, routed or not: a model-pool fallback can move a
@@ -384,17 +421,28 @@ func (w jobWorker) persistReviewRoute(ctx context.Context, job db.Job, payload w
 // routeQueuedReviewChecks applies the checks routing to the queued reviews of
 // a dispatch scan whose payload does not carry their repository's current
 // route, so lane selection sees the remote job each one is (#3048): a review
-// not routed yet, and a derived route the configuration has since changed. A
-// review the route refuses is left as it is, for run to refuse; one that left
-// the queue meanwhile is dropped. The configuration is read once per scan,
-// only when the scan holds a review, and each review is routed by that one
+// not routed yet, and a derived route the configuration has since changed.
+// It does the same for a review whose [review] remote_provider default
+// changed (#3095), so the review waits in its new provider's lane. A review
+// the route refuses is left as it is, for run to refuse; one that left the
+// queue meanwhile is dropped. The configuration is read once per scan, only
+// when the scan holds a review, and each review is routed by that one
 // snapshot.
 func routeQueuedReviewChecks(ctx context.Context, worker jobWorker, jobs []db.Job) []db.Job {
 	var (
 		paths        config.Paths
 		reviewConfig config.ReviewConfig
 		loaded       bool
+		configured   = map[string]bool{}
 	)
+	providerConfigured := func(provider string) bool {
+		ok, seen := configured[provider]
+		if !seen {
+			ok = worker.remoteProviderConfigured(provider)
+			configured[provider] = ok
+		}
+		return ok
+	}
 	kept := jobs[:0]
 	for _, job := range jobs {
 		if strings.EqualFold(strings.TrimSpace(job.Type), "review") {
@@ -408,7 +456,7 @@ func routeQueuedReviewChecks(ctx context.Context, worker jobWorker, jobs []db.Jo
 			}
 			if payload, err := daemonJobPayload(job); err == nil {
 				route, enabled, err := reviewChecksRouteFrom(reviewConfig, strings.TrimSpace(payload.Repo))
-				if err == nil && route.stale(payload, enabled) {
+				if err == nil && (route.stale(payload, enabled) || (!enabled && remoteDefaultStale(reviewConfig, payload, providerConfigured))) {
 					routed, _, owned, err := worker.applyReviewChecksRouteToJob(ctx, job, payload, paths, reviewConfig, route, enabled)
 					if !owned {
 						continue

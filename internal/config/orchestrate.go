@@ -1012,21 +1012,7 @@ func parseReviewSection(section string) (string, bool) {
 	if section == "review" {
 		return "", true
 	}
-	if !strings.HasPrefix(section, "repos.") || !strings.HasSuffix(section, ".review") {
-		return "", false
-	}
-	rest := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(section, "repos."), ".review"))
-	if rest == "" {
-		return "", false
-	}
-	if strings.HasPrefix(rest, "\"") {
-		unquoted, err := strconv.Unquote(rest)
-		if err != nil || strings.TrimSpace(unquoted) == "" {
-			return "", false
-		}
-		return strings.TrimSpace(unquoted), true
-	}
-	return rest, true
+	return repoTableKey(section, "review")
 }
 
 func parseRemoteReviewPurposes(value string) ([]string, error) {

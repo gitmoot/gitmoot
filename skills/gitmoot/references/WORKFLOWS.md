@@ -155,16 +155,20 @@ CI; a disk-guard-routed review waits on red or pending CI but runs when the
 repository has no CI at all, unless `remote_require_ci_green` is set; an
 explicit `--exec-backend remote` review waits only under
 `remote_require_ci_green`). A review that names a provider, E2B included,
-keeps it; a repository's checks route wins at dispatch; and reviews carrying
-`--related-pr` trees or an evidence manifest stay on E2B. The default is read
-again whenever a queued review is routed, so a changed default moves the
-reviews still waiting. While a review waits, a checks route enabled for its
-repository replaces the default as it would for any review naming no
-provider (upload policy included, and an invalid route refuses the review);
-removing the route again gives the review back its default and its admission
-gates. A repository that sets its own `remote_provider` takes
+keeps it, and a checks route to another provider refuses it; a repository's
+checks route wins at dispatch; and reviews carrying `--related-pr` trees or an
+evidence manifest stay on E2B. Remote reviews already queued by a gitmoot
+older than this setting keep their provider too, because their records cannot
+tell an explicit `--exec-provider e2b` from none. The default is read again
+whenever a queued review is routed, and the daemon moves a waiting review to
+a changed default's queue on its next poll. While a review waits, a checks
+route enabled for its repository replaces the default as it would for any
+review naming no provider (upload policy included, and an invalid route
+refuses the review); removing the route again gives the review back its
+default and its admission gates. A repository that sets its own `remote_provider` takes
 `remote_router_prefer` only from its own section; repository names match in
-any letter case. A value that cannot be read, or sections spelled differently
+any letter case, and a repository header may quote the name either way
+(`[repos.'owner/repo'.review]`). A value that cannot be read, or sections spelled differently
 that disagree, sends the reviews that use it to E2B (a dispatch warning names
 it); a `[review]` field a repository section replaces does not affect that
 repository, and no other review setting is disabled. If

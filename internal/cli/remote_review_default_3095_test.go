@@ -245,18 +245,69 @@ func TestAnE2BPinnedReviewGetsItsGatesBackWhenATemporaryRouteGoes(t *testing.T) 
 	}
 }
 
-// A review whose caller named E2B keeps it when the worker re-reads the
-// default.
-func TestTheWorkerNeverDefaultsAReviewThatNamedE2B(t *testing.T) {
+// The worker re-reading the default moves only a remote review whose caller
+// provably named no provider: a named E2B keeps it, and so does a remote
+// review queued before #3095 recorded intent, whose stored shape is the same
+// as an explicit --exec-provider e2b.
+func TestTheWorkerDefaultsOnlyAReviewThatProvablyNamedNoProvider(t *testing.T) {
+	for intent, want := range map[string]string{
+		workflow.ExecProviderIntentNamed: "",
+		"":                               "",
+		workflow.ExecProviderIntentOpen:  config.RemoteExecProviderAnySandbox,
+	} {
+		t.Run("intent "+strconv.Quote(intent), func(t *testing.T) {
+			f := remoteReviewDefaultFixture(t, "", func(payload *workflow.JobPayload) {
+				payload.ExecBackend, payload.ExecProviderIntent, payload.PolicyRoutedReview = "remote", intent, true
+			})
+			payload, err := daemonJobPayload(f.job)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, routed, owned, err := f.worker.routeReviewChecks(f.ctx, f.job, payload)
+			if err != nil || !owned || routed.ExecProvider != want || routed.ExecProviderDefaulted != (want != "") {
+				t.Fatalf("provider %q defaulted %v owned %v err %v, want provider %q", routed.ExecProvider, routed.ExecProviderDefaulted, owned, err, want)
+			}
+		})
+	}
+}
+
+// A checks route applied to a review whose caller named E2B is that
+// caller's route: a later route to another provider is refused, not
+// followed.
+func TestAChangedChecksRouteNeverMovesANamedE2BReview(t *testing.T) {
 	f := remoteReviewDefaultFixture(t, "", func(payload *workflow.JobPayload) {
-		payload.ExecBackend, payload.ExecProviderNamed, payload.PolicyRoutedReview = "remote", true, true
+		payload.ExecBackend, payload.ExecProviderIntent, payload.PolicyRoutedReview = "remote", workflow.ExecProviderIntentNamed, true
 	})
+	appendConfig(t, f.paths, "\n[repos.\"owner/repo\".review]\nchecks_backend = \"remote\"\nchecks_provider = \"anysandbox\"\n")
 	payload, err := daemonJobPayload(f.job)
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, routed, owned, err := f.worker.routeReviewChecks(f.ctx, f.job, payload)
-	if err != nil || !owned || routed.ExecProvider != "" || routed.ExecProviderDefaulted {
-		t.Fatalf("named E2B review: provider %q defaulted %v owned %v err %v, want E2B kept", routed.ExecProvider, routed.ExecProviderDefaulted, owned, err)
+	if _, routed, _, err := f.worker.routeReviewChecks(f.ctx, f.job, payload); err == nil {
+		t.Fatalf("named E2B review routed to %q, want refused", routed.ExecProvider)
+	}
+}
+
+// A defaulted review waiting in the old provider's lane moves to the new
+// default at the next scan, before lane selection needs a slot there.
+func TestAScanMovesAReviewToAChangedDefaultBeforeLaneSelection(t *testing.T) {
+	f := remoteReviewDefaultFixture(t, "", func(payload *workflow.JobPayload) {
+		payload.ExecBackend, payload.ExecProviderIntent, payload.PolicyRoutedReview = "remote", workflow.ExecProviderIntentOpen, true
+		payload.ExecProvider, payload.ExecRouterPrefer, payload.ExecProviderDefaulted = config.RemoteExecProviderAnySandbox, "lizard", true
+	})
+	contents, err := os.ReadFile(f.paths.ConfigFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	edited := strings.Replace(string(contents), "remote_provider = \"anysandbox\"\nremote_router_prefer = \"lizard\"\n", "", 1)
+	if edited == string(contents) {
+		t.Fatal("fixture default not found")
+	}
+	if err := os.WriteFile(f.paths.ConfigFile, []byte(edited), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	kept := routeQueuedReviewChecks(f.ctx, f.worker, []db.Job{f.job})
+	if len(kept) != 1 || queuedJobRemoteLane(kept[0]) != config.RemoteExecProviderE2B {
+		t.Fatalf("scan kept %d jobs, lane %q, want the review in the E2B lane", len(kept), queuedJobRemoteLane(kept[0]))
 	}
 }

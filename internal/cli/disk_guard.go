@@ -363,7 +363,10 @@ func diskGuardRemoteReviews(ctx context.Context, worker jobWorker, jobs []db.Job
 			}
 		}
 		payload.ExecBackend = string(execbackend.Remote)
+		// It was queued with no backend, so no provider was named: the
+		// remote default keeps choosing it once the backend is set.
 		payload.ExecProvider, payload.ExecRouterPrefer, payload.ExecProviderDefaulted = provider, prefer, provider != ""
+		payload.ExecProviderIntent = workflow.ExecProviderIntentOpen
 		payload.PolicyRoutedReview = true
 		payload.DiskGuardRouted = true
 		payload.BlockerRetryAt = ""

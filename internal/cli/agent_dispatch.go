@@ -272,7 +272,13 @@ func applyReviewChecksRoute(request *localAgentDispatchRequest, repo string) (bo
 	if request.ExecBackend != nil {
 		backend = *request.ExecBackend
 	}
-	if err := route.selectionError(backend, request.ExecBackend != nil, request.ExecProvider, true); err != nil {
+	// A named E2B is stored as an empty provider: it is still a provider the
+	// caller chose, which a route to another provider conflicts with.
+	provider := request.ExecProvider
+	if strings.TrimSpace(provider) == "" && request.ExecProviderNamed {
+		provider = config.RemoteExecProviderE2B
+	}
+	if err := route.selectionError(backend, request.ExecBackend != nil, provider, true); err != nil {
 		return true, err
 	}
 	if !request.Background {
@@ -1190,7 +1196,7 @@ func dispatchLocalAgentJob(ctx context.Context, store *db.Store, request localAg
 		ExecTemplate:           request.ExecTemplate,
 		ExecRouterPrefer:       request.ExecRouterPrefer,
 		ExecProviderDefaulted:  request.ExecProviderDefaulted,
-		ExecProviderNamed:      request.ExecProviderNamed,
+		ExecProviderIntent:     reviewExecProviderIntent(request.Action, request.ExecProviderNamed),
 		PolicyRoutedReview:     request.PolicyRoutedReview,
 		DiskGuardRouted:        request.DiskGuardRouted,
 		ReviewChecksRouted:     request.ReviewChecksRouted,

@@ -185,22 +185,7 @@ func parseMergeGateSection(section string) (string, bool) {
 	if section == "merge_gate" {
 		return "", true
 	}
-	if !strings.HasPrefix(section, "repos.") || !strings.HasSuffix(section, ".merge_gate") {
-		return "", false
-	}
-	rest := strings.TrimSuffix(strings.TrimPrefix(section, "repos."), ".merge_gate")
-	rest = strings.TrimSpace(rest)
-	if rest == "" {
-		return "", false
-	}
-	if strings.HasPrefix(rest, "\"") {
-		unquoted, err := strconv.Unquote(rest)
-		if err != nil || strings.TrimSpace(unquoted) == "" {
-			return "", false
-		}
-		return strings.TrimSpace(unquoted), true
-	}
-	return rest, true
+	return repoTableKey(section, "merge_gate")
 }
 
 func applyMergeGateGlobalField(policy *MergeGatePolicy, key string, value string) error {

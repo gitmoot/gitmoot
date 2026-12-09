@@ -146,6 +146,47 @@ remote_provider = "anysandbox"
 	}
 }
 
+// A repository table header is read as TOML: a 'literal' key, or spaces
+// around the dots, still name the repository, so a pin written that way is
+// not silently dropped. Every repository loader reads headers the same way.
+func TestARepositoryHeaderIsDecodedAsTOML(t *testing.T) {
+	cfg, err := LoadReviewConfig(writeReviewConfig(t, `
+[review]
+remote_provider = "anysandbox"
+remote_router_prefer = "lizard"
+[repos.'owner/literal'.review]
+remote_provider = "e2b"
+[ repos . "owner/spaced" . review ]
+remote_provider = "e2b"
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, repo := range []string{"owner/literal", "owner/spaced"} {
+		if provider, prefer, diag := cfg.RemoteReviewDefault(repo); provider != "" || prefer != "" || diag != nil {
+			t.Fatalf("%s pinned to e2b resolved to %q/%q (%v), want E2B", repo, provider, prefer, diag)
+		}
+	}
+	for section, want := range map[string]string{
+		`repos.'owner/repo'.merge_gate`: "owner/repo",
+		`repos."owner/repo".merge_gate`: "owner/repo",
+		`repos.owner/repo.merge_gate`:   "owner/repo",
+	} {
+		if repo, ok := parseMergeGateSection(section); !ok || repo != want {
+			t.Fatalf("parseMergeGateSection(%s) = %q %v, want %q", section, repo, ok, want)
+		}
+	}
+	if repo, ok := parseRepoConcurrencySection(`repos.'owner/repo'`); !ok || repo != "owner/repo" {
+		t.Fatalf("parseRepoConcurrencySection literal = %q %v", repo, ok)
+	}
+	if _, ok := parseRepoConcurrencySection(`repos."owner/repo".review`); ok {
+		t.Fatal("a repository's review table read as its concurrency table")
+	}
+	if repo, ok := parseCleanupBudgetSection(`repos.'owner/repo'.cleanup_budget`); !ok || repo != "owner/repo" {
+		t.Fatalf("parseCleanupBudgetSection literal = %q %v", repo, ok)
+	}
+}
+
 // A typo in one repository's selector keeps that repository on E2B and is
 // reported for it alone (#3095 r1): it does not enter the load error, which
 // would reset every repository's review policy and remote admission. An
