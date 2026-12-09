@@ -15,7 +15,11 @@ const (
 	remoteOmpForwarderURL  = "http://127.0.0.1:43123"
 	remoteOmpAgentDir      = execbackend.RuntimeMaterialDir + "/omp-agent"
 	remoteOmpModelsPath    = remoteOmpAgentDir + "/models.yml"
-	remoteOmpRuntimePATH   = execbackend.RuntimeMaterialDir + "/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+	// remoteOmpRuntimePATH includes /usr/local/go/bin, where the review images
+	// install Go: E2B does not apply a template's own ENV/PATH at run time, so
+	// without it every remote review of a Go repository starts with
+	// "go: not found" (#3036).
+	remoteOmpRuntimePATH = execbackend.RuntimeMaterialDir + "/bin:/usr/local/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 )
 
 // remoteOmpForwarder terminates plain loopback HTTP from omp and forwards it to
