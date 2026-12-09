@@ -299,7 +299,7 @@ func returnStaleRemoteReviewDelivery(ctx context.Context, job db.Job) error {
 // formed on job's payload snapshot, fenced on that same snapshot, so a refusal
 // about a route a dispatch scan has since changed fails nothing and the job
 // goes back to selection (#3048). A disk-guard-routed review is still undone
-// to its local route by finishQueuedJob.
+// to its local route, fenced on the same snapshot.
 func (w jobWorker) recordRemoteReviewAdmissionRefusal(ctx context.Context, job db.Job, err error) error {
 	var refusal *remoteReviewAdmissionRefusal
 	if !errors.As(err, &refusal) {
@@ -307,10 +307,17 @@ func (w jobWorker) recordRemoteReviewAdmissionRefusal(ctx context.Context, job d
 	}
 	kind := "remote_review_admission_avoided_" + refusal.reason
 	if payload, payloadErr := daemonJobPayload(job); payloadErr == nil && payload.DiskGuardRouted {
-		if _, eventErr := w.Store.ClaimJobEvent(ctx, db.JobEvent{JobID: job.ID, Kind: kind, Message: refusal.message}); eventErr != nil {
+		// The undo is fenced too: a scan that rerouted the review while its CI
+		// was read leaves the undo, and then the fenced failure below,
+		// changing nothing, and the review returns to selection (#3048).
+		undone, undoErr := w.undoDiskGuardRouteIfUnchanged(ctx, job, err)
+		if undoErr != nil {
+			return undoErr
+		}
+		if undone {
+			_, eventErr := w.Store.ClaimJobEvent(ctx, db.JobEvent{JobID: job.ID, Kind: kind, Message: refusal.message})
 			return eventErr
 		}
-		return w.finishQueuedJob(ctx, job, workflow.JobFailed, err)
 	}
 	failed, transitionErr := w.Store.TransitionQueuedJobIfPayloadUnchanged(ctx, job.ID, job.LifecycleGeneration, job.Payload, string(workflow.JobFailed),
 		db.JobEvent{JobID: job.ID, Kind: kind, Message: refusal.message},
