@@ -2,6 +2,7 @@ package workflow
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"math"
 	"strings"
@@ -76,5 +77,62 @@ func TestTheReviewRoundCeilingSaturates(t *testing.T) {
 	}
 	if ceiling := ReviewRoundCeiling(6); ceiling != 8 {
 		t.Fatalf("ceiling for stop_round 6 = %d, want 8", ceiling)
+	}
+}
+
+// A refused fan-out still keeps a standing objection standing: past the
+// ceiling, a base-merge-only head whose latest verdict holds an untouched
+// blocking P1 stays changes_requested, with the skip recorded, and no review
+// is queued.
+func TestTheRoundCeilingKeepsAStandingObjectionOnABaseOnlyUpdate(t *testing.T) {
+	ctx := context.Background()
+	store, engine := reviewRefanoutFixture(t)
+	for _, head := range []string{"head-a", "head-b"} {
+		insertPriorReviewResult(t, store, "prior-"+head, head, AgentResult{Decision: "changes_requested", Severity: "P2", Summary: "earlier round"})
+	}
+	insertPriorReviewResult(t, store, "prior-review", "head-one", AgentResult{
+		Decision: "changes_requested",
+		Severity: "P1",
+		Summary:  "blocking nil deref",
+		Findings: []json.RawMessage{json.RawMessage(`{"severity":"P1","state":"open","file":"own/y.go","line":2,"title":"nil deref on empty input"}`)},
+		Evidence: EvidenceExecuted,
+		TestsRun: []string{"go test ./..."},
+	})
+	engine.ReviewChangedFiles = func(_ context.Context, _ string, _ int, _ string, prev, head string) (ReviewScopeDiff, error) {
+		if prev == "head-one" && head == "head-two" {
+			return ReviewScopeDiff{MergeBase: "mb-two", BaseMoved: true, OwnFiles: []string{"own/y.go"},
+				PriorOwnLines: map[string][]ReviewLineRange{"own/y.go": {{Start: 1, End: 5}}}}, nil
+		}
+		return ReviewScopeDiff{}, ReviewScopeUnavailableError{Reason: "not ancestor"}
+	}
+	engine.ReviewRoundLimits = func(string) (int, int) { return 0, 1 }
+	if err := engine.HandlePullRequestOpened(ctx, reviewRefanoutEvent("head-two")); err != nil {
+		t.Fatal(err)
+	}
+	jobs, err := store.ListReviewJobsForPullRequest(ctx, "gitmoot/gitmoot", 1678)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(jobs) != 3 {
+		t.Fatalf("review jobs = %d, want the 3 prior ones only", len(jobs))
+	}
+	task, err := store.GetTask(ctx, "task-1678")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if task.State != string(TaskChangesRequested) {
+		t.Fatalf("task state = %q, want %q: the P1 on head-one still stands", task.State, TaskChangesRequested)
+	}
+	events, err := store.ListTaskEvents(ctx, "task-1678")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var skipped, refused bool
+	for _, event := range events {
+		skipped = skipped || event.Kind == ReviewSkippedStandingObjectionEventKind
+		refused = refused || event.Kind == ReviewRoundCeilingEventKind
+	}
+	if !skipped || !refused {
+		t.Fatalf("standing-objection event %v, ceiling event %v; want both (events %+v)", skipped, refused, events)
 	}
 }

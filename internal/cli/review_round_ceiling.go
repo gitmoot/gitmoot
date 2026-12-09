@@ -63,7 +63,7 @@ func reviewRoundCeilingCheck(ctx context.Context, store *db.Store, paths config.
 	}
 	if strings.TrimSpace(opts.beyondRoundCeiling) == "" {
 		return 0, errors.New(workflow.ReviewRoundCeilingRefusal(repo, opts.pr, round, stopRound) +
-			`; to review it anyway, re-run with --beyond-round-ceiling "<why>"`)
+			`; to review it anyway, re-run with --beyond-round-ceiling "<why>" on the host that runs the daemon (a hub client cannot pass it)`)
 	}
 	return round, nil
 }
