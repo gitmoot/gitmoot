@@ -578,10 +578,7 @@ func (e *Envd) consume(p *processStream, reader io.Reader, method string) error 
 			return e.errorf(nil, "envd %s returned an unsupported compressed Connect frame", method)
 		}
 		if flag&connectEndStreamFlag != 0 {
-			if detail := strings.TrimSpace(string(data)); detail != "" && detail != "{}" {
-				return e.errorf(nil, "envd %s terminal error: %s", method, detail)
-			}
-			return nil
+			return e.endStreamError(method, data)
 		}
 		if flag != 0 {
 			return e.errorf(nil, "envd %s returned unsupported Connect frame flags %d", method, flag)
@@ -643,6 +640,26 @@ func (e *Envd) consume(p *processStream, reader io.Reader, method string) error 
 		}
 	}
 	return &streamDropError{err: e.errorf(nil, "envd %s stream ended without a terminal frame", method)}
+}
+
+// endStreamError reads a Connect end-of-stream envelope. A successful stream
+// may end with only trailing metadata; only an "error" member is an RPC error
+// (https://connectrpc.com/docs/protocol/#streaming-response). An envelope that
+// is not a JSON object is refused rather than read as success.
+func (e *Envd) endStreamError(method string, data []byte) error {
+	if len(bytes.TrimSpace(data)) == 0 {
+		return nil
+	}
+	var envelope struct {
+		Error json.RawMessage `json:"error"`
+	}
+	if err := json.Unmarshal(data, &envelope); err != nil {
+		return e.errorf(err, "decode envd %s end-of-stream frame", method)
+	}
+	if detail := bytes.TrimSpace(envelope.Error); len(detail) > 0 && string(detail) != "null" {
+		return e.errorf(nil, "envd %s terminal error: %s", method, strings.TrimSpace(string(data)))
+	}
+	return nil
 }
 
 // reattach connects to p's process after its stream dropped with cause. It

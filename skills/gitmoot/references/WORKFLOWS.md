@@ -123,16 +123,18 @@ event (`review_backend_route_selected`) names the preference while it is set.
 
 A remote command's output stream can drop while the command keeps running in
 its sandbox, for example while E2B's or AnySandbox's API restarts. Gitmoot then
-reattaches to the same process for up to 3 minutes (backoff from 1 s to 15 s,
-at most 8 reattaches per command) instead of failing a review that may be an
-hour in. Output written while detached is not replayed by the provider, so a
-review's commands keep a copy of their stdout and stderr inside the sandbox and
-a reattached command is answered from that copy; output still streams while
-the command runs. A command whose copy cannot be read, or one streaming live
-output, fails with "the captured output is incomplete" rather than return
-output with a hole in it, and a command whose copy cannot be written exits 125
-("could not keep a copy of this command's output"). A review the window could
-not save fails as before; re-run it.
+reattaches to the same process instead of failing a review that may be an hour
+in. Each drop gets its own 3-minute window of retries (backoff from 1 s to
+15 s); a command is reattached at most 8 times, counting only reattaches that
+connected, not failed attempts. Output written while detached is not replayed
+by the provider, so a review's commands stream as usual while keeping a copy of
+their stdout and stderr inside the sandbox, and a reattached command is
+answered from that copy. A command whose copy is missing or incomplete keeps
+what it streamed and fails with "the captured output is incomplete" rather
+than return output with a hole in it; so does a command streaming live output.
+A command whose copy cannot be written exits 125 ("could not keep a copy of
+this command's output"). A review the window could not save fails as before;
+re-run it.
 
 ## A seat's pull request, from push to merge
 

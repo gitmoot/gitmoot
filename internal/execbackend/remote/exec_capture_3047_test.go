@@ -3,6 +3,7 @@ package remote
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"errors"
 	"io"
 	"os"
@@ -82,7 +83,7 @@ func TestRemoteExecWithLiveOutputFailsOnADetachedStream(t *testing.T) {
 // lost usage records it had already emitted).
 func TestCaptureWrapperStreamsWhileTheCommandRuns(t *testing.T) {
 	t.Setenv("TMPDIR", t.TempDir())
-	cmd := exec.Command("sh", "-c", captureExecScript, "gitmoot-exec", newCaptureID(), "sh", "-c", "echo usage-row; sleep 8")
+	cmd := exec.Command("sh", "-c", captureExecScript, "gitmoot-exec", rand.Text(), "sh", "-c", "echo usage-row; sleep 8")
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -137,38 +138,73 @@ func TestRemoteExecKeepsStreamedOutputWhenTheStreamCannotBeRecovered(t *testing.
 	}
 }
 
-// A copy the wrapper could not keep fails the command instead of reporting the
-// command's own success over a copy a replay would read short.
-func TestRemoteExecFailsWhenItCannotKeepACopy(t *testing.T) {
-	t.Setenv("TMPDIR", t.TempDir())
-	bin := t.TempDir()
-	for _, tool := range []string{"sh", "mkdir"} {
-		target, err := exec.LookPath(tool)
-		if err != nil {
-			t.Skipf("%s not found: %v", tool, err)
-		}
-		if err := os.Symlink(target, filepath.Join(bin, tool)); err != nil {
+// A copy the wrapper could not write fails the command with exit 125 and is
+// never marked complete, so a replay refuses it rather than replace output
+// that streamed whole with a short copy (#3049 review round 3).
+func TestCaptureWrapperNeverMarksAShortCopyComplete(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("TMPDIR", tmp)
+	const id = "SHORTCOPY"
+	dir := filepath.Join(tmp, "gitmoot-exec-"+id)
+	if err := os.MkdirAll(filepath.Join(dir, "out"), 0o700); err != nil { // tee cannot open out
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	cmd := exec.Command("sh", "-c", captureExecScript, "gitmoot-exec", id, "echo", "usage-row")
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	err := cmd.Run()
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != 125 || !strings.Contains(stderr.String(), "could not keep a copy") {
+		t.Fatalf("wrapper = %v, stderr %q; want exit 125 naming the copy", err, stderr.String())
+	}
+	if stdout.String() != "usage-row\n" {
+		t.Fatalf("wrapper streamed %q; want the row streamed whole", stdout.String())
+	}
+	if _, err := os.Stat(filepath.Join(dir, "complete")); !os.IsNotExist(err) {
+		t.Fatalf("complete marker stat = %v; want none for a short copy", err)
+	}
+	// A copy cut short with its files still readable (a file-size limit) must
+	// be refused too: only the marker says the copy is whole.
+	short := filepath.Join(tmp, "gitmoot-exec-SHORTFILES")
+	if err := os.MkdirAll(short, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for name, content := range map[string]string{"out": "usage-r", "err": ""} {
+		if err := os.WriteFile(filepath.Join(short, name), []byte(content), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
+	if err := exec.Command("sh", "-c", captureReplayScript, "gitmoot-replay", "SHORTFILES").Run(); err == nil {
+		t.Fatal("replay of an unmarked copy succeeded; want it refused")
+	}
+}
+
+// The wrapper starts the executable envd would have started, found on the
+// caller's PATH and with its argv untouched, never a shell builtin, and finds
+// its own helpers without that PATH (#3049 review round 3).
+func TestRemoteExecRunsTheRequestedExecutableWithTheCallersPATH(t *testing.T) {
+	t.Setenv("TMPDIR", t.TempDir())
 	echo, err := exec.LookPath("echo")
 	if err != nil {
 		t.Skip(err)
+	}
+	bin := t.TempDir() // the caller's PATH: echo and nothing the wrapper needs
+	if err := os.Symlink(echo, filepath.Join(bin, "echo")); err != nil {
+		t.Fatal(err)
 	}
 	harness := newProviderHarness(t)
 	backend := harness.backend(t)
 	instance := provisionAndSync(t, backend, testSourceRepo(t))
 
 	stream, err := backend.Exec(context.Background(), instance, execbackend.Command{
-		Name: echo, Args: []string{"hello"}, Dir: workspacePath, Env: []string{"PATH=" + bin},
+		Name: "echo", Args: []string{"-e", `a\nb`}, Dir: workspacePath, Env: []string{"PATH=" + bin},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	result, err := stream.Wait()
-	var exit *e2b.ExitError
-	if !errors.As(err, &exit) || exit.Code != 125 || !strings.Contains(result.Stderr, "could not keep a copy") {
-		t.Fatalf("Wait = %+v, %v; want exit 125 naming the missing copy (no tee on PATH)", result, err)
+	if err != nil || result.Stdout != "a\nb\n" {
+		t.Fatalf("Wait = %+v, %v; want the external echo's \"a\\nb\\n\"", result, err)
 	}
 }
 

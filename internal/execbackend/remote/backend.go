@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -706,7 +707,7 @@ func (b *Backend) Exec(ctx context.Context, instance *execbackend.Instance, comm
 		}
 		return stream, nil
 	}
-	id := newCaptureID()
+	id := rand.Text()
 	stream, err := envd.Start(ctx, captureExecRequest(request, id))
 	if err != nil {
 		return nil, fmt.Errorf("start remote execution command: %w", err)

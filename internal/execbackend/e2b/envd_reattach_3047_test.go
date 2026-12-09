@@ -319,3 +319,39 @@ func TestEnvdReattachStopsWhenContextIsCancelled(t *testing.T) {
 		t.Fatalf("Wait = %v after %d Connect calls; want the cancellation, keeping the original drop", err, connects)
 	}
 }
+
+// A successful Connect stream may end with trailing metadata and no error
+// member; that is success, not a terminal error (#3049 review round 3). An
+// error member still fails it.
+func TestEnvdEndStreamMetadataIsNotAnError(t *testing.T) {
+	t.Parallel()
+	for name, trailer := range map[string]string{
+		"metadata":   `{"metadata":{"request-id":["42"]}}`,
+		"null error": `{"error":null}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := &reattachTestServer{
+				start: startThenDrop(t),
+				connect: func(w http.ResponseWriter, _ int32) bool {
+					writeConnectTestFrame(t, w, 0, `{"event":{"end":{"exitCode":0,"exited":true,"status":"exit status 0"}}}`)
+					writeConnectTestFrame(t, w, connectEndStreamFlag, trailer)
+					return false
+				},
+			}
+			_, _, err := startReattachTest(t, context.Background(), s, nil)
+			if gap := requireGap(t, err, 1); gap.ProcessErr != nil {
+				t.Fatalf("gap process result = %v; want the zero exit", gap.ProcessErr)
+			}
+		})
+	}
+	s := &reattachTestServer{
+		start: startThenDrop(t),
+		connect: func(w http.ResponseWriter, _ int32) bool {
+			writeConnectTestFrame(t, w, connectEndStreamFlag, `{"error":{"code":"internal"},"metadata":{"request-id":["42"]}}`)
+			return false
+		},
+	}
+	if _, _, err := startReattachTest(t, context.Background(), s, nil); err == nil || !strings.Contains(err.Error(), "terminal error") {
+		t.Fatalf("Wait = %v; want an error member to stay an error", err)
+	}
+}
