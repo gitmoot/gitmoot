@@ -3293,6 +3293,9 @@ func runQueuedJobsForRepoPoolTracked(ctx context.Context, worker jobWorker, limi
 	var firstErr error
 	// selectionStopped is set once firstErr ends selection for this pass.
 	selectionStopped := false
+	// laneReselects counts each review's returns to lane selection in this
+	// invocation (#3048). Dispatcher-goroutine-owned like the sets above.
+	laneReselects := map[string]int{}
 
 	reap := func(f finished) {
 		delete(inflightCheckouts, f.checkoutKey)
@@ -3309,8 +3312,18 @@ func runQueuedJobsForRepoPoolTracked(ctx context.Context, worker jobWorker, limi
 		// so no other selector can re-dispatch it mid-restore.
 		// A review returned to lane selection (#3048) is restored the same
 		// way; the next scan derives its route again from the configuration.
+		//
+		// A restore that fails leaves the row pointing at the isolation
+		// worktree, so the worktree is kept and the failure ends this pass
+		// instead of deleting a checkout a queued job still references.
+		restoreFailed := false
 		if f.payloadBeforeIsolation != "" && (errors.Is(f.err, errRuntimeSessionBusy) || errors.Is(f.err, errReviewLaneReselect)) {
-			_ = worker.Store.UpdateJobPayload(context.WithoutCancel(ctx), f.jobID, f.payloadBeforeIsolation)
+			if err := worker.Store.UpdateJobPayload(context.WithoutCancel(ctx), f.jobID, f.payloadBeforeIsolation); err != nil {
+				restoreFailed = true
+				if firstErr == nil {
+					firstErr = fmt.Errorf("restore pre-isolation payload of job %s; its isolation worktree %s is kept: %w", f.jobID, f.worktreePath, err)
+				}
+			}
 		} else if f.payloadBeforeIsolation != "" {
 			// Operational-blocker deferral (#532) × pool isolation: a deferred job
 			// is queued again but its payload still points at the isolation
@@ -3335,7 +3348,7 @@ func runQueuedJobsForRepoPoolTracked(ctx context.Context, worker jobWorker, limi
 		// on a non-cancellable context so it still runs during daemon shutdown; both
 		// the add (in allocatePoolIsolationWorktree) and this remove run on the
 		// dispatcher goroutine under the tick's per-repo lock, so they never race.
-		if f.worktreePath != "" && f.repoCheckout != "" {
+		if f.worktreePath != "" && f.repoCheckout != "" && !restoreFailed {
 			_ = jobGitClient(f.repoCheckout, f.runner).RemoveWorktreeForce(context.WithoutCancel(ctx), f.worktreePath)
 		}
 		if f.err != nil && firstErr == nil && !errors.Is(f.err, errRuntimeSessionBusy) && !errors.Is(f.err, errReviewLaneReselect) {
@@ -3351,11 +3364,15 @@ func runQueuedJobsForRepoPoolTracked(ctx context.Context, worker jobWorker, limi
 				bouncedBusyRuntimes[f.runtimeKey] = true
 			}
 		}
-		// A review returned to lane selection (#3048) waits for the next
-		// invocation, whose scan admits it on its new lane; siblings on its
-		// runtime are not held back.
+		// A review returned to lane selection (#3048) is re-admitted by the
+		// next pass's scan once this reap has released its old reservation. A
+		// route that keeps moving it is held for the rest of this invocation
+		// after reviewLaneReselectLimit returns, without holding back siblings.
 		if errors.Is(f.err, errReviewLaneReselect) {
-			bouncedBusy[f.jobID] = true
+			laneReselects[f.jobID]++
+			if laneReselects[f.jobID] >= reviewLaneReselectLimit {
+				bouncedBusy[f.jobID] = true
+			}
 		}
 	}
 

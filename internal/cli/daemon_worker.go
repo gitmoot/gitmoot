@@ -356,6 +356,10 @@ func (w jobWorker) currentRemoteReviewDelivery(ctx context.Context, job db.Job, 
 // the job to the next selection.
 var errReviewLaneReselect = errors.New("checks routing moved the review to another lane")
 
+// reviewLaneReselectLimit bounds how often one pool invocation re-admits a
+// review whose route keeps moving it between lanes.
+const reviewLaneReselectLimit = 3
+
 type schedulerLaneAdmissionKey struct{}
 
 // withSchedulerLaneAdmission marks ctx as a scheduler delivery: the job was
