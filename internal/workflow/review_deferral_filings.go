@@ -116,8 +116,9 @@ type ReviewDeferralRetryResult struct {
 // RetryReviewDeferralFilings attempts up to limit due receipts through the
 // follow-up issue hook; a non-empty repo limits it to that repository. Only a
 // store failure is returned. A sweep whose context ends stops before the next
-// receipt, and a receipt whose attempt failed only because of that is left
-// due as it was, so a timed-out sweep never backs off what it did not try.
+// receipt. A receipt whose attempt failed only because of that is not
+// charged an attempt or backed off, but goes behind the receipts already due,
+// so a repository that times out every sweep cannot starve the others.
 func (e Engine) RetryReviewDeferralFilings(ctx context.Context, repo string, limit int) (ReviewDeferralRetryResult, error) {
 	var result ReviewDeferralRetryResult
 	if e.Store == nil || e.PostMergeFollowUpIssue == nil {
@@ -134,7 +135,7 @@ func (e Engine) RetryReviewDeferralFilings(ctx context.Context, repo string, lim
 		url, err := fileFollowUpIssue(ctx, e.PostMergeFollowUpIssue, FollowUpIssue{Repo: filing.Repo, UID: filing.UID, Title: filing.Title,
 			Body: filing.Body, Labels: filing.Labels, RequireLabels: filing.RequireLabels})
 		if err != nil && ctx.Err() != nil {
-			break
+			return result, e.Store.RotateReviewDeferralFiling(ctx, filing.UID, e.now())
 		}
 		now := e.now()
 		receipt := ReviewDeferralReceiptPrefix + filing.UID

@@ -170,33 +170,44 @@ func TestRetryReviewDeferralFilingsKeepsToItsRepository(t *testing.T) {
 	}
 }
 
-// #3096 r1: a sweep whose context ends mid-way attempts nothing more, and the
-// receipt whose call failed only because of the cancellation, like every
-// receipt it never reached, stays due with its attempts and schedule as they
-// were; a run of timed-out sweeps cannot back them off.
+// #3096 r1, r2: a sweep whose context ends mid-way attempts nothing more.
+// No receipt is charged an attempt or backed off, and the one whose call
+// failed only because of the cancellation goes behind the others, so the
+// next sweep reaches them even when that one would time out every sweep.
 func TestRetryReviewDeferralFilingsCancelledSweepLeavesReceiptsDue(t *testing.T) {
 	store := openTestStore(t)
 	base := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
-	recordDueReceipts(t, store, base, []string{"a", "b"}, []string{"o/r", "o/r"})
+	now := base.Add(time.Hour)
+	recordDueReceipts(t, store, base, []string{"a", "b"}, []string{"o/slow", "o/r"})
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	var calls int
-	engine := Engine{Store: store, Now: func() time.Time { return base.Add(time.Hour) }, PostMergeFollowUpIssue: func(callCtx context.Context, _ FollowUpIssue) (string, error) {
-		calls++
+	var attempted []string
+	engine := Engine{Store: store, Now: func() time.Time { return now }, PostMergeFollowUpIssue: func(callCtx context.Context, issue FollowUpIssue) (string, error) {
+		attempted = append(attempted, issue.UID)
 		cancel()
 		return "", callCtx.Err()
 	}}
 	result, err := engine.RetryReviewDeferralFilings(ctx, "", 20)
-	if err != nil || calls != 1 || result.Retrying != 0 {
-		t.Fatalf("result %+v err %v calls %d, want one attempt and nothing counted", result, err, calls)
+	if err != nil || len(attempted) != 1 || result.Retrying != 0 {
+		t.Fatalf("result %+v err %v attempted %v, want one attempt and nothing counted", result, err, attempted)
 	}
-	for i, uid := range []string{"a", "b"} {
+	for uid, next := range map[string]time.Time{"a": now, "b": base.Add(time.Second)} {
 		filing, _, err := store.ReviewDeferralFilingByUID(context.Background(), uid)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if filing.State != db.ReviewDeferralPending || filing.Attempts != 1 || !filing.NextAttemptAt.Equal(base.Add(time.Duration(i)*time.Second)) {
-			t.Fatalf("receipt %s = %+v, want still due as recorded", uid, filing)
+		if filing.State != db.ReviewDeferralPending || filing.Attempts != 1 || !filing.NextAttemptAt.Equal(next) {
+			t.Fatalf("receipt %s = %+v, want pending, one attempt, due at %s", uid, filing, next)
 		}
+	}
+	// The next sweep, cut short after one call again, reaches b.
+	ctx, cancel = context.WithCancel(context.Background())
+	defer cancel()
+	attempted = nil
+	if _, err := engine.RetryReviewDeferralFilings(ctx, "", 1); err != nil {
+		t.Fatal(err)
+	}
+	if len(attempted) != 1 || attempted[0] != "b" {
+		t.Fatalf("second sweep attempted %v, want b: the receipt that timed out must not hold the head", attempted)
 	}
 }

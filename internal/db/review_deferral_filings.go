@@ -108,6 +108,21 @@ WHERE uid = ? AND state = ?`,
 	return err
 }
 
+// RotateReviewDeferralFiling moves a pending row's next attempt to now
+// without charging an attempt: a sweep that ran out of time on it puts it
+// behind the rows already due, so one slow repository cannot hold the head
+// of the queue on every sweep. The write outlives ctx's end, which is when
+// it is called.
+func (s *Store) RotateReviewDeferralFiling(ctx context.Context, uid string, now time.Time) error {
+	writeCtx, cancel := s.durableWriteContext(ctx, 1)
+	defer cancel()
+	stamp := now.UTC().Format(reviewDeferralLayout)
+	_, err := s.db.ExecContext(writeCtx, `
+UPDATE review_deferral_filings SET next_attempt_at = ?, updated_at = ? WHERE uid = ? AND state = ?`,
+		stamp, stamp, strings.TrimSpace(uid), ReviewDeferralPending)
+	return err
+}
+
 // ReviewDeferralFilingByUID returns the filing recorded under uid.
 func (s *Store) ReviewDeferralFilingByUID(ctx context.Context, uid string) (ReviewDeferralFiling, bool, error) {
 	filing, err := scanReviewDeferralFiling(s.db.QueryRowContext(ctx,
