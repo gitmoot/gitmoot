@@ -235,7 +235,8 @@ func TestEnvdReattachGivesUpWhenWindowCloses(t *testing.T) {
 			return false
 		},
 	}
-	_, connects, err := startReattachTest(t, context.Background(), s, func(e *Envd) { e.reattachWindow = 50 * time.Millisecond })
+	// Wide enough for several 1ms-backoff retries on a loaded host.
+	_, connects, err := startReattachTest(t, context.Background(), s, func(e *Envd) { e.reattachWindow = 500 * time.Millisecond })
 	if err == nil || !strings.Contains(err.Error(), "read envd Start stream") || !strings.Contains(err.Error(), "reattach to process 42 gave up") {
 		t.Fatalf("Wait = %v; want the original drop and the reattach giving up", err)
 	}

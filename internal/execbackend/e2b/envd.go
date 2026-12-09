@@ -262,63 +262,70 @@ func (e *Envd) Start(ctx context.Context, request StartRequest) (*Stream, error)
 		return nil, e.errorf(err, "encode envd Start request")
 	}
 	body := connectFrame(0, payload)
-	resp, bound, cancel, err := e.openProcessStream(ctx, "Start", body, e.requestTimeout)
+	stream, cancel, err := e.openProcessStream(ctx, "Start", body, e.requestTimeout)
 	if err != nil {
-		return nil, err
-	}
-	if resp.StatusCode != http.StatusOK {
-		defer bound.Stop()
-		defer resp.Body.Close()
-		defer cancel()
-		data, oversized, readErr := readProviderResponseBody(resp.Body)
-		if readErr != nil {
-			return nil, e.statusError(resp.StatusCode, OperationEnvdStart, e.errorf(readErr, "envd Start returned HTTP %d and its response could not be read", resp.StatusCode))
+		var rejected *processStreamRejection
+		if !errors.As(err, &rejected) {
+			return nil, err
 		}
-		if oversized {
-			return nil, e.statusError(resp.StatusCode, OperationEnvdStart, e.errorf(nil, "envd Start returned HTTP %d with an oversized response", resp.StatusCode))
+		switch {
+		case rejected.readErr != nil:
+			return nil, e.statusError(rejected.status, OperationEnvdStart, e.errorf(rejected.readErr, "envd Start returned HTTP %d and its response could not be read", rejected.status))
+		case rejected.oversized:
+			return nil, e.statusError(rejected.status, OperationEnvdStart, e.errorf(nil, "envd Start returned HTTP %d with an oversized response", rejected.status))
+		case rejected.status == http.StatusUnsupportedMediaType:
+			return nil, e.statusError(rejected.status, OperationEnvdStart, e.errorf(nil, "envd Start reached the route but HTTP 415 rejected the Connect codec: %s", rejected.body))
+		default:
+			return nil, e.statusError(rejected.status, OperationEnvdStart, e.errorf(nil, "envd Start returned HTTP %d: %s", rejected.status, rejected.body))
 		}
-		if resp.StatusCode == http.StatusUnsupportedMediaType {
-			return nil, e.statusError(resp.StatusCode, OperationEnvdStart, e.errorf(nil, "envd Start reached the route but HTTP 415 rejected the Connect codec: %s", data))
-		}
-		return nil, e.statusError(resp.StatusCode, OperationEnvdStart, e.errorf(nil, "envd Start returned HTTP %d: %s", resp.StatusCode, data))
-	}
-	if err := requireConnectMediaType(resp.Header); err != nil {
-		resp.Body.Close()
-		cancel()
-		return nil, e.errorf(err, "envd Start response has the wrong codec")
-	}
-	if !bound.Stop() {
-		resp.Body.Close()
-		cancel()
-		return nil, e.errorf(context.DeadlineExceeded, "envd Start handshake timed out")
 	}
 
-	stream := &Stream{result: make(chan streamResult, 1)}
+	result := &Stream{result: make(chan streamResult, 1)}
 	go func() {
-		defer resp.Body.Close()
+		defer stream.Close()
 		defer cancel()
-		result, readErr := e.readStartStream(ctx, resp.Body, request)
-		stream.result <- streamResult{result: result, err: readErr}
+		res, readErr := e.readStartStream(ctx, stream, request)
+		result.result <- streamResult{result: res, err: readErr}
 	}()
-	return stream, nil
+	return result, nil
 }
 
+// processStreamRejection is a streaming process RPC that envd's route answered
+// with a non-200 status. The body is read under the handshake bound.
+type processStreamRejection struct {
+	status    int
+	body      []byte
+	oversized bool
+	readErr   error
+}
+
+func (r *processStreamRejection) Error() string {
+	return fmt.Sprintf("envd returned HTTP %d: %s", r.status, r.body)
+}
+
+// processStreamCodecError is a 200 answer in the wrong codec: an answer about
+// the route, not a gateway restart, so Connect does not retry it.
+type processStreamCodecError struct{ err error }
+
+func (e *processStreamCodecError) Error() string { return e.err.Error() }
+
 // openProcessStream posts one Connect-protocol streaming process RPC (Start or
-// Connect) and returns its response whatever the status. bound cancels the
-// request once it elapses, and keeps running through any error-body read;
-// the caller stops it once it commits to reading the stream, because the
-// caller's context, not a per-request timer, owns a live process stream. A
-// false Stop means the bound already fired. cancel ends the request.
-func (e *Envd) openProcessStream(ctx context.Context, method string, frame []byte, bound time.Duration) (*http.Response, *time.Timer, context.CancelFunc, error) {
+// Connect) and returns its accepted stream with the request's cancel. bound
+// limits the whole handshake: the request, a rejection's error body, and the
+// codec check. An accepted stream is not limited, because the caller's
+// context owns a live process. A failure is a *processStreamRejection, a
+// *processStreamCodecError, or the transport or bound error; nothing is left
+// open.
+func (e *Envd) openProcessStream(ctx context.Context, method string, frame []byte, bound time.Duration) (io.ReadCloser, context.CancelFunc, error) {
 	endpoint, err := e.endpoint("/process.Process/" + method)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, err
 	}
 	requestCtx, cancel := context.WithCancel(ctx)
 	req, err := http.NewRequestWithContext(requestCtx, http.MethodPost, endpoint, bytes.NewReader(frame))
 	if err != nil {
 		cancel()
-		return nil, nil, nil, e.errorf(err, "build envd %s request", method)
+		return nil, nil, e.errorf(err, "build envd %s request", method)
 	}
 	e.authenticate(req)
 	req.Header.Set("Content-Type", connectProtocolMediaType)
@@ -329,9 +336,27 @@ func (e *Envd) openProcessStream(ctx context.Context, method string, frame []byt
 	if err != nil {
 		timer.Stop()
 		cancel()
-		return nil, nil, nil, e.errorf(err, "envd %s request failed", method)
+		return nil, nil, e.errorf(err, "envd %s request failed", method)
 	}
-	return resp, timer, cancel, nil
+	if resp.StatusCode != http.StatusOK {
+		data, oversized, readErr := readProviderResponseBody(resp.Body)
+		timer.Stop()
+		resp.Body.Close()
+		cancel()
+		return nil, nil, &processStreamRejection{status: resp.StatusCode, body: data, oversized: oversized, readErr: readErr}
+	}
+	if err := requireConnectMediaType(resp.Header); err != nil {
+		timer.Stop()
+		resp.Body.Close()
+		cancel()
+		return nil, nil, &processStreamCodecError{err: e.errorf(err, "envd %s response has the wrong codec", method)}
+	}
+	if !timer.Stop() {
+		resp.Body.Close()
+		cancel()
+		return nil, nil, e.errorf(context.DeadlineExceeded, "envd %s handshake timed out", method)
+	}
+	return resp.Body, cancel, nil
 }
 
 // Upload streams one file into the same user account envd uses for Start.
@@ -676,30 +701,21 @@ func (e *Envd) connect(ctx context.Context, pid int, bound time.Duration) (body 
 	if err != nil {
 		return nil, nil, false, e.errorf(err, "encode envd Connect request")
 	}
-	resp, timer, cancel, err := e.openProcessStream(ctx, "Connect", connectFrame(0, payload), bound)
-	if err != nil {
+	body, cancel, err = e.openProcessStream(ctx, "Connect", connectFrame(0, payload), bound)
+	if err == nil {
+		return body, cancel, true, nil
+	}
+	var rejected *processStreamRejection
+	switch {
+	case errors.As(err, &rejected):
+		status := rejected.status
+		retryable := status == http.StatusRequestTimeout || status == http.StatusTooManyRequests || status >= http.StatusInternalServerError
+		return nil, nil, retryable, e.errorf(nil, "envd Connect returned HTTP %d: %s", status, rejected.body)
+	case errors.As(err, new(*processStreamCodecError)):
+		return nil, nil, false, err
+	default:
 		return nil, nil, true, err
 	}
-	if resp.StatusCode != http.StatusOK {
-		data, _, _ := readProviderResponseBody(resp.Body)
-		timer.Stop()
-		resp.Body.Close()
-		cancel()
-		retryable := resp.StatusCode == http.StatusRequestTimeout || resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= http.StatusInternalServerError
-		return nil, nil, retryable, e.errorf(nil, "envd Connect returned HTTP %d: %s", resp.StatusCode, data)
-	}
-	if err := requireConnectMediaType(resp.Header); err != nil {
-		timer.Stop()
-		resp.Body.Close()
-		cancel()
-		return nil, nil, false, e.errorf(err, "envd Connect response has the wrong codec")
-	}
-	if !timer.Stop() {
-		resp.Body.Close()
-		cancel()
-		return nil, nil, true, e.errorf(context.DeadlineExceeded, "envd Connect handshake timed out")
-	}
-	return resp.Body, cancel, true, nil
 }
 
 func (e *Envd) endEventError(event endEvent) error {

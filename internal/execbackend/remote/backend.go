@@ -706,10 +706,7 @@ func (b *Backend) Exec(ctx context.Context, instance *execbackend.Instance, comm
 		}
 		return stream, nil
 	}
-	id, err := newCaptureID()
-	if err != nil {
-		return nil, err
-	}
+	id := newCaptureID()
 	stream, err := envd.Start(ctx, captureExecRequest(request, id))
 	if err != nil {
 		return nil, fmt.Errorf("start remote execution command: %w", err)

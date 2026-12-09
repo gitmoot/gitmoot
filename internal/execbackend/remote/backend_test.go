@@ -658,6 +658,9 @@ type providerHarness struct {
 	// the rest of its output is lost from the stream.
 	dropStart func(args []string) bool
 	detached  *testDetachedProcess
+	// refuseConnect answers Connect with a 404: the process cannot be
+	// reattached, so the run ends with what was streamed before the cut.
+	refuseConnect bool
 
 	workspace string
 	control   *httptest.Server
@@ -846,9 +849,13 @@ type testDetachedProcess struct {
 // after the cut is gone from the stream.
 func (h *providerHarness) serveConnect(w http.ResponseWriter) {
 	h.mu.Lock()
-	detached := h.detached
+	detached, refuse := h.detached, h.refuseConnect
 	h.detached = nil
 	h.mu.Unlock()
+	if refuse {
+		http.NotFound(w, nil)
+		return
+	}
 	if detached == nil {
 		h.t.Errorf("Connect with no detached process")
 		http.NotFound(w, nil)
