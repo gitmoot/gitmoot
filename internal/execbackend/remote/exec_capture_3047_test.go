@@ -181,15 +181,13 @@ func TestCaptureWrapperNeverMarksAShortCopyComplete(t *testing.T) {
 
 // The wrapper starts the executable envd would have started, found on the
 // caller's PATH and with its argv untouched, never a shell builtin, and finds
-// its own helpers without that PATH (#3049 review round 3).
+// its own helpers without that PATH (#3049 review rounds 3 and 8): the
+// caller's PATH holds an echo of its own, which neither the helper PATH nor
+// the builtin would run.
 func TestRemoteExecRunsTheRequestedExecutableWithTheCallersPATH(t *testing.T) {
 	t.Setenv("TMPDIR", t.TempDir())
-	echo, err := exec.LookPath("echo")
-	if err != nil {
-		t.Skip(err)
-	}
-	bin := t.TempDir() // the caller's PATH: echo and nothing the wrapper needs
-	if err := os.Symlink(echo, filepath.Join(bin, "echo")); err != nil {
+	bin := t.TempDir() // the caller's PATH: its own echo and nothing the wrapper needs
+	if err := os.WriteFile(filepath.Join(bin, "echo"), []byte("#!/bin/sh\nprintf 'caller-echo:%s|' \"$@\"\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	harness := newProviderHarness(t)
@@ -203,8 +201,8 @@ func TestRemoteExecRunsTheRequestedExecutableWithTheCallersPATH(t *testing.T) {
 		t.Fatal(err)
 	}
 	result, err := stream.Wait()
-	if err != nil || result.Stdout != "a\nb\n" {
-		t.Fatalf("Wait = %+v, %v; want the external echo's \"a\\nb\\n\"", result, err)
+	if want := `caller-echo:-e|caller-echo:a\nb|`; err != nil || result.Stdout != want {
+		t.Fatalf("Wait = %+v, %v; want the caller's own echo with its argv, %q", result, err, want)
 	}
 }
 
@@ -266,13 +264,62 @@ func TestRemoteExecKeepsTheCallersEnvironment(t *testing.T) {
 	}
 }
 
-// A command name an exec builtin could read as an option runs unwrapped.
+// A command name an exec builtin could read as an option runs unwrapped, and
+// so does an environment naming a variable bash manages even where dash
+// leaves it intact (#3049 review round 8).
 func TestRemoteExecLeavesAnOptionShapedNameUnwrapped(t *testing.T) {
 	if captureExecWrappable(e2b.StartRequest{Name: "--version"}) {
 		t.Fatal("--version would be wrapped")
 	}
-	if !captureExecWrappable(e2b.StartRequest{Name: "git", Env: []string{"GIT_DIR=/x", "_a1=b"}}) {
+	for _, name := range []string{"EPOCHSECONDS", "BASH_ARGV0", "SRANDOM"} {
+		if captureExecWrappable(e2b.StartRequest{Name: "printenv", Env: []string{name + "=1"}}) {
+			t.Fatalf("%s would be wrapped", name)
+		}
+	}
+	if !captureExecWrappable(e2b.StartRequest{Name: "git", Env: []string{"GIT_DIR=/x", "_a1=b", "HOME=/h", "LANG=C", "TMPDIR=/t"}}) {
 		t.Fatal("an ordinary command would run unwrapped")
+	}
+}
+
+// Every variable a shell on this host changes between the environment it was
+// started with and a command it execs is one captureShellManaged names: the
+// candidates are each shell's own variables plus bash's documented dynamic
+// ones, probed with every shell found here.
+func TestCaptureShellManagedCoversWhatShellsChange(t *testing.T) {
+	candidates := map[string]bool{}
+	for _, name := range strings.Fields("EPOCHSECONDS EPOCHREALTIME SRANDOM RANDOM SECONDS BASHPID BASH_ARGV0 BASH_COMMAND BASH_SUBSHELL BASH_LINENO BASH_SOURCE BASH_ARGC BASH_ARGV BASH_REMATCH BASH_EXECUTION_STRING BASH_COMPAT BASH_MONOSECONDS BASH_TRAPSIG HISTCMD DIRSTACK PIPESTATUS MAPFILE REPLY COMP_WORDBREAKS LINENO OPTIND OPTARG IFS PWD OLDPWD PPID SHLVL UID EUID GROUPS FUNCNAME HOSTNAME HOSTTYPE MACHTYPE OSTYPE HOME LANG TERM TMPDIR MAIL HISTFILE") {
+		candidates[name] = true
+	}
+	var shells [][]string
+	for _, shell := range [][]string{{"dash"}, {"bash"}, {"bash", "--posix"}, {"busybox", "sh"}} {
+		if path, err := exec.LookPath(shell[0]); err == nil {
+			shells = append(shells, append([]string{path}, shell[1:]...))
+			list := exec.Command(path, append(shell[1:], "-c", "set")...)
+			list.Env = []string{}
+			out, _ := list.Output()
+			for _, line := range strings.Split(string(out), "\n") {
+				if name, _, ok := strings.Cut(line, "="); ok && name != "" && !strings.ContainsAny(name, " \t'") {
+					candidates[name] = true
+				}
+			}
+		}
+	}
+	if len(shells) == 0 {
+		t.Skip("no shell to probe")
+	}
+	for _, shell := range shells {
+		for name := range candidates {
+			if name == "PATH" || captureShellManaged(name) {
+				continue
+			}
+			const value = "x:y z"
+			probe := exec.Command(shell[0], append(shell[1:], "-c", `exec /usr/bin/printenv "$1"`, "probe", name)...)
+			probe.Env = []string{"PATH=/usr/bin:/bin", name + "=" + value}
+			out, _ := probe.Output()
+			if string(out) != value+"\n" {
+				t.Errorf("%v changes %s to %q, but captureShellManaged does not name it", shell, name, out)
+			}
+		}
 	}
 }
 

@@ -69,16 +69,15 @@ const captureReplayScript = `set -- ` + captureDir + `; ` + captureHelperPATH + 
 // envd would. It fails safe: anything the shell could change runs unwrapped,
 // as it would without the capture. That is a name exec could read as an
 // option, an environment name that is not a shell identifier (a shell drops
-// it), and a name the shell itself sets or resets at startup
-// (captureShellManagedNames), whose requested value would not reach the
-// command.
+// it), and a variable a shell manages (captureShellManaged), whose requested
+// value may not reach the command.
 func captureExecWrappable(request e2b.StartRequest) bool {
 	if strings.HasPrefix(request.Name, "-") {
 		return false
 	}
 	for _, entry := range request.Env {
 		name, _, _ := strings.Cut(entry, "=")
-		if name == "" || name[0] >= '0' && name[0] <= '9' || slices.Contains(captureShellManagedNames, name) {
+		if name == "" || name[0] >= '0' && name[0] <= '9' || captureShellManaged(name) {
 			return false
 		}
 		for i := 0; i < len(name); i++ {
@@ -91,18 +90,34 @@ func captureExecWrappable(request e2b.StartRequest) bool {
 	return true
 }
 
-// captureShellManagedNames are the variables a shell used as /bin/sh assigns,
-// resets or drops when it starts or runs a command, so a value the caller
-// requested for one of them may not reach the command through the wrapper.
-// Probed with `env NAME=value sh -c 'exec printenv NAME'`: dash changes IFS,
-// PWD, PPID and OPTIND; busybox also SHLVL; bash PWD, SHLVL, PPID,
-// SHELLOPTS, BASHOPTS, UID, EUID, RANDOM, GROUPS and FUNCNAME. The rest are
-// other shell parameters a shell may set (OLDPWD follows the directory, ENV
-// and BASH_ENV are read at startup).
+// captureShellManaged reports whether name is a variable a shell used as
+// /bin/sh (dash, busybox ash, or bash in any version) may assign, reset,
+// unset or regenerate itself, so the command could see another value than
+// the caller requested. The set is the shells' documented variables, not a
+// probe of one version: every name in bash's "Shell Variables" that bash
+// sets (all BASH*, EPOCH*, COMP_* and READLINE_* names among them), and the
+// POSIX shell parameters dash and busybox set. Variables a shell only reads
+// (HOME, LANG, TERM, TMPDIR, MAIL, HISTFILE...) pass through unchanged and
+// are not in it, so ordinary runtime environments keep their capture.
+func captureShellManaged(name string) bool {
+	for _, prefix := range []string{"BASH", "EPOCH", "COMP_", "READLINE_"} {
+		if strings.HasPrefix(name, prefix) {
+			return true
+		}
+	}
+	return slices.Contains(captureShellManagedNames, name)
+}
+
+// captureShellManagedNames are the managed variables captureShellManaged's
+// prefixes do not cover. Probed with env NAME=value sh -c 'exec printenv
+// NAME', dash changes IFS, PWD, PPID and OPTIND, busybox also SHLVL, and bash
+// 5.2 PWD, SHLVL, PPID, SHELLOPTS, UID, EUID, GROUPS and FUNCNAME; the rest
+// are variables the manuals say the shell sets.
 var captureShellManagedNames = []string{
-	"IFS", "PWD", "OLDPWD", "SHLVL", "_", "PPID", "OPTIND", "OPTARG", "PS1", "PS2", "PS4", "LINENO",
-	"ENV", "BASH_ENV", "SHELLOPTS", "BASHOPTS", "POSIXLY_CORRECT", "CDPATH",
-	"UID", "EUID", "RANDOM", "GROUPS", "FUNCNAME", "BASHPID", "SECONDS",
+	"_", "CHILD_MAX", "COPROC", "COMPREPLY", "DIRSTACK", "ENV", "EUID", "FUNCNAME", "FUNCNEST", "GROUPS",
+	"HISTCMD", "HOSTNAME", "HOSTTYPE", "IFS", "LINENO", "MACHTYPE", "MAPFILE", "OLDPWD", "OPTARG", "OPTERR",
+	"OPTIND", "OSTYPE", "PIPESTATUS", "POSIXLY_CORRECT", "PPID", "PS1", "PS2", "PS4", "PWD", "RANDOM",
+	"REPLY", "SECONDS", "SHELLOPTS", "SHLVL", "SRANDOM", "UID",
 }
 
 // captureExecRequest wraps request so the sandbox keeps a complete copy of its
