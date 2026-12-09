@@ -200,6 +200,17 @@ held up by an earlier level of the pull request, and `reason:` says `config:`.
 It is refused for `gitmoot/gitmoot`, which always needs review; an invalid
 value prints a warning and the normal rules apply.
 
+A repository can also list paths that need no review before merge:
+`background_paths = ["docs/**", "**/*.md"]` under
+`[repos."owner/repo".review]` (`**` matches any number of directories, `*`
+one name). When every changed file matches, the level is 2 without asking JEV
+and `reason:` says `background_paths:`. The fixed paths above and
+`gitmoot/gitmoot` still need review first, one file outside the list goes to
+JEV as usual, and so does a pull request of 3000 or more files (GitHub may have
+cut the list short). Like a JEV level it is held up by an earlier, higher level.
+An invalid list, or one in the global `[review]` section, prints a warning and
+is ignored.
+
 A pull request's level never drops: if an earlier head of it, or an earlier
 run on the same head, was judged higher, that level holds. `reason:` then says
 `ratchet:` and names the earlier decision (head, time, reason) and this head's

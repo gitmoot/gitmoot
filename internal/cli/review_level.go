@@ -192,6 +192,11 @@ func decideAndPostReviewLevel(ctx context.Context, home string, repo github.Repo
 		for _, file := range files {
 			input.Files = append(input.Files, reviewlevel.File{Path: file.Filename, Patch: file.Patch})
 		}
+		background, err := configuredReviewBackgroundPaths(home, repo.FullName())
+		if err != nil {
+			fmt.Fprintf(warn, "warning: ignoring the configured background_paths: %v\n", err)
+		}
+		input.BackgroundPaths = background
 		judge = newReviewLevelJudge(reviewLevelAPIKey(ctx, home))
 	}
 
@@ -402,6 +407,16 @@ func configuredReviewLevel(home, repo string) (string, error) {
 		return "", err
 	}
 	return config.LoadReviewLevel(paths, repo)
+}
+
+// configuredReviewBackgroundPaths is repo's background_paths (#3090) from the
+// config of home; an error leaves none in effect.
+func configuredReviewBackgroundPaths(home, repo string) ([]string, error) {
+	paths, err := pathsFromFlag(home)
+	if err != nil {
+		return nil, err
+	}
+	return config.LoadReviewBackgroundPaths(paths, repo)
 }
 
 // reviewLevelLogName is the file, in the Gitmoot home, that keeps every level

@@ -5,8 +5,9 @@
 // reviewed, a repository can have its level set in config, and a small set of
 // paths (CI workflows, migrations, dependency lockfiles, Gitmoot's merge gate and
 // credential gateway; never an example or sample file) always is reviewed.
-// Everything else is judged by JEV on the diff itself. Every failure to judge
-// decides "review before merge".
+// A head whose every file matches the repository's background_paths is then
+// level 2. Everything else is judged by JEV on the diff itself. Every failure
+// to judge decides "review before merge".
 package reviewlevel
 
 import (
@@ -18,6 +19,7 @@ import (
 	"strings"
 
 	"github.com/gitmoot/gitmoot/internal/jev"
+	"github.com/gitmoot/gitmoot/internal/pathglob"
 )
 
 const (
@@ -97,6 +99,10 @@ type Input struct {
 	// ([repos."owner/repo".review] level), "" when none. It wins over the
 	// fixed paths and JEV, never over AlwaysReviewRepos.
 	ConfiguredLevel string
+	// BackgroundPaths are Repo's background_paths globs
+	// ([repos."owner/repo".review], #3090). A head whose every changed file
+	// matches one, touching no fixed path, is level 2 without asking JEV.
+	BackgroundPaths []string
 }
 
 // Decision is the chosen level and why.
@@ -145,6 +151,14 @@ const (
 	// not a judgement of the pull request, so the ratchet neither holds it
 	// down to an earlier level nor lets it hold a later one.
 	SourceConfig = "config"
+	// SourceBackgroundPaths: every changed file matches the repository's
+	// background_paths, and none is a fixed path. It is a judgement of the
+	// pull request's files, so the ratchet applies to it.
+	SourceBackgroundPaths = "background_paths"
+	// pullRequestFilesLimit is the most files GitHub lists for a pull request.
+	// A list that long may be cut short, so it cannot show that every changed
+	// file matches background_paths.
+	pullRequestFilesLimit = 3000
 )
 
 // ValidLevel reports whether level is one of the three review levels.
@@ -165,7 +179,7 @@ type Record struct {
 // repeat an earlier one.
 func RealJudgement(source string) bool {
 	switch strings.TrimSpace(source) {
-	case "repo", "path", "risk", "uncertain", "jev", "truncated", "truncated_near_tie":
+	case "repo", "path", "risk", "uncertain", "jev", "truncated", "truncated_near_tie", SourceBackgroundPaths:
 		return true
 	}
 	return false
@@ -314,6 +328,12 @@ func Decide(ctx context.Context, judge Judge, model string, in Input) Decision {
 		}
 		return required("path", "fixed path: "+strings.Join(fixed, ", "))
 	}
+	if backgroundPathsCover(in) {
+		decision.Level, decision.Source = LevelBackground, SourceBackgroundPaths
+		repo := strings.TrimSpace(in.Repo)
+		decision.Reason = fmt.Sprintf("every changed file matches [repos.%q.review] background_paths", repo)
+		return decision
+	}
 	if judge == nil {
 		return required("classifier_unavailable", "no JEV API key configured")
 	}
@@ -361,6 +381,20 @@ func configuredDecision(in Input, configured string) Decision {
 	decision.Level, decision.Source = configured, SourceConfig
 	decision.Reason = fmt.Sprintf("level set for %s in [repos.%q.review]", repo, repo)
 	return decision
+}
+
+// backgroundPathsCover reports whether every changed file of in matches one of
+// its background_paths. An empty or possibly truncated file list never does.
+func backgroundPathsCover(in Input) bool {
+	if len(in.BackgroundPaths) == 0 || len(in.Files) == 0 || len(in.Files) >= pullRequestFilesLimit {
+		return false
+	}
+	for _, file := range in.Files {
+		if _, ok := pathglob.MatchAny(file.Path, in.BackgroundPaths); !ok {
+			return false
+		}
+	}
+	return true
 }
 
 func riskAnswer(response jev.Response) (float64, error) {

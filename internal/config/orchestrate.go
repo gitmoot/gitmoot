@@ -15,6 +15,7 @@ import (
 	"github.com/creachadair/tomledit"
 	"github.com/creachadair/tomledit/parser"
 	"github.com/gitmoot/gitmoot/internal/execbackend"
+	"github.com/gitmoot/gitmoot/internal/pathglob"
 	"github.com/gitmoot/gitmoot/internal/reviewlevel"
 	"github.com/gitmoot/gitmoot/internal/reviewseverity"
 )
@@ -322,6 +323,10 @@ type ReviewConfig struct {
 	// keeps E2B.
 	remoteProviderErr error
 	remotePreferErr   error
+	// backgroundPathsMisplaced reports background_paths in the global [review]
+	// section. Like levelMisplaced it stays out of the joined load error; only
+	// ReviewBackgroundPaths returns it.
+	backgroundPathsMisplaced error
 	// carryRefused reports a review config the #2977 approval carry must not
 	// trust: any field parse error, even one a later line overwrote, a
 	// misplaced global level, a line without an assignment in a review
@@ -575,6 +580,11 @@ type reviewPolicyOverride struct {
 	// returns it and callers keep the normal rules (fixed paths, then JEV).
 	level    string
 	levelErr error
+	// backgroundPaths are the repository's background_paths globs (#3090).
+	// backgroundPathsErr is why the declaration could not be read;
+	// ReviewBackgroundPaths then returns it and callers use none.
+	backgroundPaths    []string
+	backgroundPathsErr error
 }
 
 // Review execution policy (#2364). "allowed" is the default: a reviewer may
@@ -661,6 +671,45 @@ func LoadReviewLevel(paths Paths, repo string) (string, error) {
 		return "", fmt.Errorf("load review level: %w", err)
 	}
 	return cfg.ReviewLevel(repo)
+}
+
+// ReviewBackgroundPaths is repo's [repos."owner/repo".review] background_paths
+// (#3090): globs whose changes alone are level 2 without asking JEV, while the
+// fixed paths still decide level 3. The repository name matches
+// case-insensitively. A value that could not be read, sections in different
+// casing that disagree, or a background_paths in the global [review] section
+// is an error; the caller then uses none.
+func (c ReviewConfig) ReviewBackgroundPaths(repo string) ([]string, error) {
+	if c.backgroundPathsMisplaced != nil {
+		return nil, c.backgroundPathsMisplaced
+	}
+	repo = strings.TrimSpace(repo)
+	var paths []string
+	declared := ""
+	for name, override := range c.repos {
+		if !strings.EqualFold(name, repo) || (override.backgroundPaths == nil && override.backgroundPathsErr == nil) {
+			continue
+		}
+		if override.backgroundPathsErr != nil {
+			return nil, fmt.Errorf("[repos.%q.review] %w", name, override.backgroundPathsErr)
+		}
+		if declared != "" && !slices.Equal(paths, override.backgroundPaths) {
+			return nil, fmt.Errorf("[repos.%q.review] and [repos.%q.review] set different background_paths for the same repository", declared, name)
+		}
+		paths, declared = override.backgroundPaths, name
+	}
+	return append([]string(nil), paths...), nil
+}
+
+// LoadReviewBackgroundPaths reads repo's background_paths from the config
+// file. A config file that cannot be read is an error; a field error in an
+// unrelated key is ignored here.
+func LoadReviewBackgroundPaths(paths Paths, repo string) ([]string, error) {
+	cfg, err := LoadReviewConfig(paths)
+	if err != nil && cfg.repos == nil {
+		return nil, fmt.Errorf("load review background_paths: %w", err)
+	}
+	return cfg.ReviewBackgroundPaths(repo)
 }
 
 // findReviewConfigFieldError returns the first field error for field in a
@@ -872,6 +921,10 @@ func LoadReviewConfig(paths Paths) (ReviewConfig, error) {
 			if key == "level" {
 				cfg.levelMisplaced = fmt.Errorf("[review] level is repository-scoped: set it in [repos.\"owner/repo\".review]")
 				cfg.carryRefused = true
+				continue
+			}
+			if key == "background_paths" {
+				cfg.backgroundPathsMisplaced = fmt.Errorf("[review] background_paths is repository-scoped: set it in [repos.\"owner/repo\".review]")
 				continue
 			}
 			if key == carryApprovalKey {
@@ -1289,6 +1342,24 @@ func applyReviewPolicyOverrideField(override *reviewPolicyOverride, key string, 
 			return nil
 		}
 		override.level, override.levelErr = parsed, nil
+		return nil
+	case "background_paths":
+		// On the repository only, like level: an unreadable value is reported
+		// by ReviewBackgroundPaths and the normal rules apply.
+		parsed, err := parseConfigStringArray(value)
+		for _, pattern := range parsed {
+			if err == nil && !pathglob.Valid(pattern) {
+				err = fmt.Errorf("invalid glob %q", pattern)
+			}
+		}
+		if err == nil && len(parsed) == 0 {
+			err = fmt.Errorf("an empty list routes nothing; remove the key instead")
+		}
+		if err != nil {
+			override.backgroundPaths, override.backgroundPathsErr = nil, fmt.Errorf("background_paths: %w", err)
+			return nil
+		}
+		override.backgroundPaths, override.backgroundPathsErr = parsed, nil
 		return nil
 	default:
 		return nil

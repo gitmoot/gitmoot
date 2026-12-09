@@ -142,6 +142,11 @@ func lowRiskReviewLevel(home string, gh lowRiskReviewLevelGitHub, judge func() r
 		for _, file := range files {
 			input.Files = append(input.Files, reviewlevel.File{Path: file.Filename, Patch: file.Patch})
 		}
+		background, err := configuredReviewBackgroundPaths(home, repo.FullName())
+		if err != nil {
+			log.Printf("low-risk merge gate: ignoring the configured background_paths for %s#%d: %v", repo.FullName(), pr, err)
+		}
+		input.BackgroundPaths = background
 		return settle(reviewlevel.Decide(ctx, judge(), jev.DefaultModel, input), false), nil
 	}
 }
