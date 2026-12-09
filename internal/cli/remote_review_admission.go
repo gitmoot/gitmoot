@@ -2,14 +2,11 @@ package cli
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
-	"slices"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/gitmoot/gitmoot/internal/config"
 	"github.com/gitmoot/gitmoot/internal/db"
@@ -32,10 +29,6 @@ const (
 	// (undoDiskGuardRoute) instead of declining the remote route for good.
 	remoteReviewAvoidedCIPending = "ci_pending"
 	remoteReviewAvoidedRetry     = "retry"
-	// remoteReviewAvoidedForgeUnreadable is a checks-routed review whose head
-	// or checks GitHub could not report (#3048). Like ci_pending it holds the
-	// review queued and retries rather than failing it.
-	remoteReviewAvoidedForgeUnreadable = "forge_unreadable"
 )
 
 var errRemoteReviewAdmissionCancelled = errors.New("remote review admission was cancelled")
@@ -47,31 +40,9 @@ type remoteReviewAdmissionRefusal struct {
 
 func (e *remoteReviewAdmissionRefusal) Error() string { return e.message }
 
-// remoteReviewAdmissionGitHub reads a pull request's head and the checks of one
-// commit. Checks are read by the review's own head SHA, never by pull request
-// number, so they always describe the commit under review (#3048).
 type remoteReviewAdmissionGitHub interface {
 	GetPullRequest(context.Context, github.Repository, int64) (github.PullRequest, error)
-	ListCheckRunsForRef(context.Context, github.Repository, string) ([]github.PullRequestCheck, error)
-	GetCombinedStatus(context.Context, github.Repository, string) (github.CombinedStatus, error)
-}
-
-// remoteReviewHeadChecks is every check reported on head: its check runs and
-// its commit statuses, a status named by its context. Together they are what
-// a pull request's check rollup shows for that commit.
-func remoteReviewHeadChecks(ctx context.Context, client remoteReviewAdmissionGitHub, repo github.Repository, head string) ([]github.PullRequestCheck, error) {
-	checks, err := client.ListCheckRunsForRef(ctx, repo, head)
-	if err != nil {
-		return nil, err
-	}
-	combined, err := client.GetCombinedStatus(ctx, repo, head)
-	if err != nil {
-		return nil, err
-	}
-	for _, status := range combined.Statuses {
-		checks = append(checks, github.PullRequestCheck{Name: status.Context, State: status.State, Link: status.TargetURL})
-	}
-	return checks, nil
+	ListPullRequestChecks(context.Context, github.Repository, int64) ([]github.PullRequestCheck, error)
 }
 
 func (w jobWorker) remoteReviewAdmissionClient(checkout string, runner subprocess.Runner) remoteReviewAdmissionGitHub {
@@ -109,80 +80,43 @@ func (w jobWorker) admitRemoteReview(ctx context.Context, job db.Job, payload wo
 		return false, newRemoteReviewRefusal(remoteReviewAvoidedStale, fmt.Sprintf("remote review admission requires an exact head: %v", err))
 	}
 
-	// A review its repository's checks_backend routed remote (#2316) passes the
-	// stale-head and CI-green gates like any other remote review, so choosing a
-	// provider never also spends cloud capacity on a stale or red head (#3048).
-	// Only checks_remote_gates = "skip" exempts it: a repository whose CI
-	// cannot go green on a review head. The retry and duplicate-subject guards
-	// below apply either way.
-	paths, err := w.configPaths()
-	if err != nil {
-		return false, err
-	}
-	reviewConfig, configErr := config.LoadReviewConfig(paths)
-	if !reviewChecksGatesSkipped(reviewConfig, payload) {
-		// The only review-policy setting admission reads is
-		// remote_require_ci_green, and a checks-routed review is gated on its
-		// CI whatever that says (an empty rollup holds it either way), so no
-		// config error changes its admission; main never read the config
-		// for it. Other routes refuse an unreadable file or an error in that
-		// field, globally or in their own repository's section, and admit
-		// past a typo anywhere else (#3048).
-		if configErr != nil && !payload.ReviewChecksRouted && config.ReviewConfigErrorAffectsField(configErr, repo.FullName(), "remote_require_ci_green") {
-			return false, fmt.Errorf("load remote review admission policy: %w", configErr)
-		}
-		// A checks-routed review was gated only from #3048 on: a GitHub read
-		// that fails says nothing about its head or CI, so it waits and reads
-		// again (holdChecksRoutedReview) instead of failing a review no later
-		// fan-out re-enqueues. Other routes keep failing closed as before.
-		unreadable := func(fallback, detail string) error {
-			if payload.ReviewChecksRouted {
-				return newRemoteReviewRefusal(remoteReviewAvoidedForgeUnreadable, detail)
-			}
-			return newRemoteReviewRefusal(fallback, detail)
-		}
+	// A review its repository's checks_backend routed remote (#2316) needs the
+	// remote toolchain to run its checks at all, so the stale-head and CI-green
+	// gates, which exist to avoid spending cloud capacity on a review that
+	// could run locally, do not apply; it is admitted the way a local review
+	// would run. The retry and duplicate-subject guards below still do.
+	if !payload.ReviewChecksRouted {
 		client := w.remoteReviewAdmissionClient(checkout, runner)
-		// The head is read before the checks, which are then read for that
-		// SHA, and read again after them: a push while the checks were read
-		// leaves green checks on a head the pull request no longer has.
-		headCurrent := func() error {
-			pull, err := client.GetPullRequest(ctx, repo, int64(payload.PullRequest))
-			if err != nil {
-				return unreadable(remoteReviewAvoidedStale, fmt.Sprintf("re-read pull request head before remote review: %v", err))
-			}
-			if currentHead := strings.ToLower(strings.TrimSpace(pull.HeadSHA)); currentHead != head {
-				return newRemoteReviewRefusal(remoteReviewAvoidedStale, fmt.Sprintf("remote review head %s is stale; pull request #%d is now at %s", head, payload.PullRequest, currentHead))
-			}
-			return nil
+		pull, err := client.GetPullRequest(ctx, repo, int64(payload.PullRequest))
+		if err != nil {
+			return false, newRemoteReviewRefusal(remoteReviewAvoidedStale, fmt.Sprintf("re-read pull request head before remote review: %v", err))
 		}
-		if err := headCurrent(); err != nil {
+		currentHead := strings.ToLower(strings.TrimSpace(pull.HeadSHA))
+		if currentHead != head {
+			return false, newRemoteReviewRefusal(remoteReviewAvoidedStale, fmt.Sprintf("remote review head %s is stale; pull request #%d is now at %s", head, payload.PullRequest, currentHead))
+		}
+
+		paths, err := w.configPaths()
+		if err != nil {
 			return false, err
 		}
-		requireGreen := reviewConfig.For(repo.FullName()).RemoteRequireCIGreen
-		if payload.PolicyRoutedReview || payload.ReviewChecksRouted || requireGreen {
-			checks, err := remoteReviewHeadChecks(ctx, client, repo, head)
+		reviewConfig, err := config.LoadReviewConfig(paths)
+		if err != nil {
+			return false, fmt.Errorf("load remote review admission policy: %w", err)
+		}
+		if payload.PolicyRoutedReview || reviewConfig.For(repo.FullName()).RemoteRequireCIGreen {
+			checks, err := client.ListPullRequestChecks(ctx, repo, int64(payload.PullRequest))
 			if err != nil {
-				return false, unreadable(remoteReviewAvoidedRedCI, fmt.Sprintf("remote review CI policy could not read the checks of head %s: %v", head, err))
-			}
-			if err := headCurrent(); err != nil {
-				return false, err
-			}
-			ci := classifyRemoteReviewChecks(checks)
-			// A checks-routed review never takes an empty rollup as proof that
-			// the repository has no CI: GitHub registers a push's checks after
-			// it, and nothing here can tell "not yet" from "never". It waits
-			// for checks, however long; a repository without CI turns the
-			// gates off with checks_remote_gates = "skip".
-			if payload.ReviewChecksRouted && !ci.present {
-				return false, newRemoteReviewRefusal(remoteReviewAvoidedCIPending, fmt.Sprintf("no checks are reported for head %s yet; a checks-routed review waits for them (a repository without CI sets checks_remote_gates = \"skip\")", head))
+				return false, newRemoteReviewRefusal(remoteReviewAvoidedRedCI, fmt.Sprintf("remote review CI policy could not read current-head checks: %v", err))
 			}
 			// A review moved here for capacity (#2372, owner decision): a
 			// repository with no CI at all is allowed, because it can never
 			// turn green and the review would otherwise wait forever. Red or
 			// still-pending checks keep blocking, so money is not spent
-			// reviewing a head that fails CI. A repository that requires green
-			// CI by its own policy keeps requiring it.
-			zeroChecksAllowed := payload.DiskGuardRouted && !ci.present && !requireGreen
+			// reviewing a head that fails CI. A repository that requires
+			// green CI by its own policy keeps requiring it.
+			ci := classifyRemoteReviewChecks(checks)
+			zeroChecksAllowed := payload.DiskGuardRouted && !ci.present && !reviewConfig.For(repo.FullName()).RemoteRequireCIGreen
 			if !ci.green && !zeroChecksAllowed {
 				reason := remoteReviewAvoidedRedCI
 				if ci.pendingOnly {
@@ -266,11 +200,7 @@ type remoteReviewCheckState struct {
 func classifyRemoteReviewChecks(checks []github.PullRequestCheck) remoteReviewCheckState {
 	result := remoteReviewCheckState{green: true}
 	for _, check := range checks {
-		// gitmoot's own bookkeeping statuses are not CI: the review level, the
-		// merge gate's verdict, and gitmoot/ci, the merge gate's stamp that it
-		// found no CI. A head reporting only those has no CI reported yet. A
-		// gitmoot check that gates the code (gitmoot/security) still counts.
-		if name := strings.TrimSpace(check.Name); name == workflow.GitmootMergeGateContext || name == reviewLevelStatusContext || name == workflow.GitmootNoCIContext {
+		if name := strings.TrimSpace(check.Name); name == workflow.GitmootMergeGateContext || name == reviewLevelStatusContext {
 			continue
 		}
 		result.present = true
@@ -365,28 +295,17 @@ func returnStaleRemoteReviewDelivery(ctx context.Context, job db.Job) error {
 	return nil
 }
 
-// recordRemoteReviewAdmissionRefusal settles a refusal admission formed on
-// job's payload snapshot. A checks-routed review whose CI may still resolve
-// is held; any other refusal fails the job, fenced on that same snapshot, so
-// a refusal about a route a dispatch scan has since changed fails nothing
-// and the job goes back to selection (#3048). A disk-guard-routed review is
-// still undone to its local route by finishQueuedJob.
+// recordRemoteReviewAdmissionRefusal fails the job for a refusal admission
+// formed on job's payload snapshot, fenced on that same snapshot, so a refusal
+// about a route a dispatch scan has since changed fails nothing and the job
+// goes back to selection (#3048). A disk-guard-routed review is still undone
+// to its local route by finishQueuedJob.
 func (w jobWorker) recordRemoteReviewAdmissionRefusal(ctx context.Context, job db.Job, err error) error {
 	var refusal *remoteReviewAdmissionRefusal
 	if !errors.As(err, &refusal) {
 		return w.finishQueuedJob(ctx, job, workflow.JobFailed, err)
 	}
 	kind := "remote_review_admission_avoided_" + refusal.reason
-	if refusal.reason == remoteReviewAvoidedCIPending || refusal.reason == remoteReviewAvoidedForgeUnreadable {
-		switch outcome, holdErr := w.holdChecksRoutedReview(ctx, job, kind, refusal.message); {
-		case holdErr != nil:
-			return holdErr
-		case outcome == checksHoldHeld:
-			return nil
-		case outcome == checksHoldObsolete:
-			return returnStaleRemoteReviewDelivery(ctx, job)
-		}
-	}
 	if payload, payloadErr := daemonJobPayload(job); payloadErr == nil && payload.DiskGuardRouted {
 		if _, eventErr := w.Store.ClaimJobEvent(ctx, db.JobEvent{JobID: job.ID, Kind: kind, Message: refusal.message}); eventErr != nil {
 			return eventErr
@@ -409,122 +328,6 @@ func (w jobWorker) recordRemoteReviewAdmissionRefusal(ctx context.Context, job d
 		}
 	}
 	return w.afterQueuedJobTransition(ctx, job.ID, workflow.JobFailed, err, failed)
-}
-
-// reviewChecksGatesSkipped reports whether payload's review skips the remote
-// stale-head and CI-green gates: only a checks-routed review whose repository
-// sets checks_remote_gates = "skip" (#3048). Routing that cannot be read keeps
-// the gates, the side that spends nothing.
-func reviewChecksGatesSkipped(reviewConfig config.ReviewConfig, payload workflow.JobPayload) bool {
-	if !payload.ReviewChecksRouted {
-		return false
-	}
-	route, err := reviewConfig.ChecksRoute(strings.TrimSpace(payload.Repo))
-	return err == nil && route.Enabled() && route.SkipRemoteGates
-}
-
-type checksHoldOutcome int
-
-const (
-	// checksHoldIneligible: the snapshot admission refused was never a
-	// checks-routed review; the refusal fails it as before.
-	checksHoldIneligible checksHoldOutcome = iota
-	// checksHoldHeld: the review waits until its retry time.
-	checksHoldHeld
-	// checksHoldObsolete: the row changed since the snapshot so that the
-	// hold no longer applies; nothing decided on the snapshot does either.
-	checksHoldObsolete
-)
-
-// holdChecksRoutedReview keeps a checks-routed review queued until
-// diskGuardCIPendingRetryInterval from now, rather than failing it (#3048),
-// when its current-head CI is still pending or GitHub could not report its
-// head or checks: either can still resolve, and a review is usually requested
-// moments after its push. A disk-guard-routed review is left to
-// undoDiskGuardRoute, which holds it the same way.
-//
-// job is the snapshot the gate decided on, read before its GitHub reads; its
-// eligibility is decided once, up front. The hold sets only
-// blocker_retry_at, as a compare-and-swap on the payload last read: a write
-// that landed meanwhile (an isolation restore clearing the worktree) is
-// re-read and the hold re-applied to it, never overwritten. The hold belongs
-// to the route and gate policy that produced the refusal, so it is an
-// obsolete delivery, written nowhere, when a re-read finds the job claimed,
-// at a newer generation, no longer eligible (a dispatch scan moved it back
-// to local) or on another route (provider, template, upload policy), or when
-// its repository now skips the gates.
-func (w jobWorker) holdChecksRoutedReview(ctx context.Context, job db.Job, kind, detail string) (checksHoldOutcome, error) {
-	evaluated, err := daemonJobPayload(job)
-	if err != nil || !checksHoldEligible(evaluated) {
-		return checksHoldIneligible, nil
-	}
-	retryAt := time.Now().UTC().Add(diskGuardCIPendingRetryInterval)
-	event := db.JobEvent{JobID: job.ID, Kind: kind,
-		Message: "this review waits and retries at " + retryAt.Format(time.RFC3339) + ": " + detail}
-	payload := evaluated
-	for attempt := 0; attempt < queuedPayloadSwapAttempts; attempt++ {
-		if attempt > 0 {
-			current, err := w.Store.GetJob(ctx, job.ID)
-			if err != nil {
-				return checksHoldIneligible, err
-			}
-			if current.State != string(workflow.JobQueued) || current.LifecycleGeneration != job.LifecycleGeneration {
-				return checksHoldObsolete, nil
-			}
-			fresh, err := daemonJobPayload(current)
-			if err != nil || !checksHoldEligible(fresh) || !sameChecksHoldRoute(evaluated, fresh) {
-				return checksHoldObsolete, nil
-			}
-			job, payload = current, fresh
-		}
-		if w.checksGatesSkippedNow(payload) {
-			return checksHoldObsolete, nil
-		}
-		payload.BlockerRetryAt = retryAt.Format(time.RFC3339Nano)
-		encoded, err := json.Marshal(payload)
-		if err != nil {
-			return checksHoldIneligible, err
-		}
-		held, err := w.Store.RerouteQueuedJobPayloadIfUnchanged(ctx, job.ID, job.Payload, string(encoded), job.LifecycleGeneration, event)
-		if err != nil {
-			return checksHoldIneligible, err
-		}
-		if held {
-			return checksHoldHeld, nil
-		}
-	}
-	return checksHoldIneligible, fmt.Errorf("hold review %s for its checks: its queued payload kept changing", job.ID)
-}
-
-// checksHoldEligible reports whether payload is a checks-routed review the
-// checks hold applies to.
-func checksHoldEligible(payload workflow.JobPayload) bool {
-	return payload.ReviewChecksRouted && !payload.DiskGuardRouted
-}
-
-// sameChecksHoldRoute reports whether two payloads of one review carry the
-// same checks route: the same delivery and the same upload policy. Fields
-// outside the route (an isolation worktree, a hold) may differ.
-func sameChecksHoldRoute(a, b workflow.JobPayload) bool {
-	return sameRemoteReviewDelivery(a, b) &&
-		a.ReviewChecksRouteDerived == b.ReviewChecksRouteDerived &&
-		a.ReviewChecksUpload == b.ReviewChecksUpload &&
-		slices.Equal(a.ReviewChecksUploadExclude, b.ReviewChecksUploadExclude) &&
-		a.ReviewChecksUploadGate == b.ReviewChecksUploadGate
-}
-
-// checksGatesSkippedNow reports whether payload's repository skips the
-// remote gates under the configuration as it reads now: a skip set while the
-// refused delivery read its CI is not in the payload, and the next delivery
-// admits the review without waiting. Configuration that cannot be read keeps
-// the gates, as admission does.
-func (w jobWorker) checksGatesSkippedNow(payload workflow.JobPayload) bool {
-	paths, err := w.configPaths()
-	if err != nil {
-		return false
-	}
-	reviewConfig, _ := config.LoadReviewConfig(paths)
-	return reviewChecksGatesSkipped(reviewConfig, payload)
 }
 
 func (w jobWorker) recordRetryableRemoteProviderFailure(ctx context.Context, job db.Job, err error) {

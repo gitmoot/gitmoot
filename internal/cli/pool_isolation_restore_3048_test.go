@@ -173,70 +173,10 @@ func TestRestoreQueuedPoolIsolationLosesToAClaimAndUndoesOnlyTheAppendedNote(t *
 	}
 }
 
-// #3048 review round 10: the checks hold and the isolation restore each keep
-// the other's change, whichever commits first, even when the hold decides on
-// a snapshot read before the restore.
-func TestChecksHoldAndIsolationRestoreKeepEachOthersWrite(t *testing.T) {
-	const (
-		jobID    = "isolated-review"
-		worktree = "/tmp/pool-isolation-worktree"
-		checkout = "/srv/checkout"
-	)
-	ctx := context.Background()
-	note := workflow.ReadOnlyWorktreeContextNote(checkout)
-	before := workflow.JobPayload{Repo: "owner/repo", Instructions: "review it", ReviewChecksRouted: true}
-	beforeJSON, err := json.Marshal(before)
-	if err != nil {
-		t.Fatal(err)
-	}
-	isolated := before
-	isolated.WorktreePath, isolated.ReadOnlySeat, isolated.Instructions = worktree, true, before.Instructions+note
-	isolatedJSON, err := json.Marshal(isolated)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, restoreFirst := range []bool{true, false} {
-		store := openExecBackendLedgerTestStore(t)
-		if err := store.CreateJob(ctx, db.Job{ID: jobID, Agent: "reviewer", Type: "review", State: string(workflow.JobQueued), Payload: string(isolatedJSON)}); err != nil {
-			t.Fatal(err)
-		}
-		snapshot, err := store.GetJob(ctx, jobID)
-		if err != nil {
-			t.Fatal(err)
-		}
-		restore := func() {
-			if _, err := restoreQueuedPoolIsolation(ctx, store, jobID, worktree, checkout, string(beforeJSON)); err != nil {
-				t.Fatalf("restoreFirst=%v: restore: %v", restoreFirst, err)
-			}
-		}
-		if restoreFirst {
-			restore()
-		}
-		if outcome, err := (jobWorker{Store: store, ConfigHome: t.TempDir()}).holdChecksRoutedReview(ctx, snapshot, "remote_review_admission_avoided_ci_pending", "ci pending"); err != nil || outcome != checksHoldHeld {
-			t.Fatalf("restoreFirst=%v: hold: outcome=%v err=%v", restoreFirst, outcome, err)
-		}
-		if !restoreFirst {
-			restore()
-		}
-		stored, err := store.GetJob(ctx, jobID)
-		if err != nil {
-			t.Fatal(err)
-		}
-		got, err := daemonJobPayload(stored)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if got.BlockerRetryAt == "" || got.WorktreePath != "" || got.ReadOnlySeat || got.Instructions != before.Instructions {
-			t.Fatalf("restoreFirst=%v: payload = %+v; want the hold kept and the isolation undone", restoreFirst, got)
-		}
-	}
-}
-
-// #3048 review round 11: a checks refusal decided on a snapshot whose derived
-// route a dispatch scan has since removed is obsolete; the review stays
-// queued for selection instead of failing at the same generation. A snapshot
-// that was never checks-routed is still the caller's to fail.
-func TestChecksRefusalAfterRouteReturnsToLocalLeavesReviewQueued(t *testing.T) {
+// #3048 review round 11: an admission refusal decided on a snapshot whose
+// derived route a dispatch scan has since removed is obsolete; the review
+// stays queued for selection instead of failing at the same generation.
+func TestAdmissionRefusalAfterRouteReturnsToLocalLeavesReviewQueued(t *testing.T) {
 	const jobID = "routed-review"
 	ctx := context.Background()
 	routed, err := json.Marshal(workflow.JobPayload{Repo: "owner/repo", ReviewChecksRouted: true, ReviewChecksRouteDerived: true, ExecProvider: config.RemoteExecProviderE2B})
@@ -269,53 +209,6 @@ func TestChecksRefusalAfterRouteReturnsToLocalLeavesReviewQueued(t *testing.T) {
 	}
 	if stored.State != string(workflow.JobQueued) || stored.Payload != string(local) {
 		t.Fatalf("job = %s %s; want the local review left queued and untouched", stored.State, stored.Payload)
-	}
-
-	never := snapshot
-	never.Payload = string(local)
-	if outcome, err := w.holdChecksRoutedReview(ctx, never, "remote_review_admission_avoided_ci_pending", "ci pending"); err != nil || outcome != checksHoldIneligible {
-		t.Fatalf("never-routed snapshot: outcome=%v err=%v; want it left to the caller to fail", outcome, err)
-	}
-}
-
-// #3048 review rounds 13-14: a scan that moved the review to another provider,
-// or changed its upload policy on the same provider, while its CI was read
-// makes the pending refusal obsolete; the hold is not written onto the new
-// route, whose gates may differ.
-func TestChecksHoldDropsARefusalWhoseRouteChanged(t *testing.T) {
-	const jobID = "routed-review"
-	ctx := context.Background()
-	base := workflow.JobPayload{Repo: "owner/repo", ReviewChecksRouted: true, ReviewChecksRouteDerived: true, ExecProvider: config.RemoteExecProviderE2B}
-	e2bRoute, err := json.Marshal(base)
-	if err != nil {
-		t.Fatal(err)
-	}
-	otherProvider := base
-	otherProvider.ExecProvider = config.RemoteExecProviderAnySandbox
-	otherUpload := base
-	otherUpload.ReviewChecksUpload = config.ReviewChecksUploadMergedTree
-	for name, moved := range map[string]workflow.JobPayload{"provider": otherProvider, "upload policy": otherUpload} {
-		movedJSON, err := json.Marshal(moved)
-		if err != nil {
-			t.Fatal(err)
-		}
-		store := openExecBackendLedgerTestStore(t)
-		if err := store.CreateJob(ctx, db.Job{ID: jobID, Agent: "reviewer", Type: "review", State: string(workflow.JobQueued), Payload: string(e2bRoute)}); err != nil {
-			t.Fatal(err)
-		}
-		snapshot, err := store.GetJob(ctx, jobID)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := store.UpdateJobPayload(ctx, jobID, string(movedJSON)); err != nil {
-			t.Fatal(err)
-		}
-		if outcome, err := (jobWorker{Store: store, ConfigHome: t.TempDir()}).holdChecksRoutedReview(ctx, snapshot, "remote_review_admission_avoided_ci_pending", "ci pending"); err != nil || outcome != checksHoldObsolete {
-			t.Fatalf("%s changed: outcome=%v err=%v; want obsolete", name, outcome, err)
-		}
-		if stored, err := store.GetJob(ctx, jobID); err != nil || stored.State != string(workflow.JobQueued) || stored.Payload != string(movedJSON) {
-			t.Fatalf("%s changed: job = %+v, %v; want the new route queued and untouched", name, stored, err)
-		}
 	}
 }
 

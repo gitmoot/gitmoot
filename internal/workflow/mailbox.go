@@ -386,9 +386,8 @@ type JobPayload struct {
 	ExecRouterPrefer   string `json:"exec_router_prefer,omitempty"`
 	PolicyRoutedReview bool   `json:"policy_routed_review,omitempty"`
 	// ReviewChecksRouted marks a review its repository's checks_backend routed
-	// remote (#2316): admission keeps the CI-green and stale-head gates unless
-	// the repository sets checks_remote_gates = "skip" (#3048), and a full
-	// provider cap returns it to the queue instead of failing it.
+	// remote (#2316): admission skips the CI-green and stale-head gates, and a
+	// full provider cap returns it to the queue instead of failing it.
 	ReviewChecksRouted bool `json:"review_checks_routed,omitempty"`
 	// ReviewChecksRouteDerived marks a route the daemon derived for a review
 	// enqueued without selectors (native fan-out, comment reviews), rather

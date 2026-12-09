@@ -45,19 +45,7 @@ checks_template = "repo-review-v1" # the image with the toolchain
 checks_upload = "merged-tree"
 checks_upload_exclude = ["output/"]                  # paths from the repo root
 checks_upload_gate_command = "/abs/path/upload-gate" # must exit 0 to upload
-# checks_remote_gates = "skip"     # only if CI cannot go green; see below
 ```
-
-Such a review passes the same gates as any other remote review before a
-sandbox is created: the pull request must still be at the review's head, and
-the CI checks and commit statuses on that exact head must be green. Red CI or
-a moved head fails the review. CI that is still running, a head with no checks
-or statuses yet, or a head or checks GitHub cannot report right now keeps it
-queued and re-checks every 2 minutes. A head with no checks waits for as long
-as it has none: the review is never admitted as "no CI". A repository without
-CI, or whose CI cannot go green on a review head, sets
-`checks_remote_gates = "skip"`, which turns both gates off for that repository
-alone; `"skip"` is the only value.
 
 A review the daemon routes itself (one enqueued without a backend or provider
 of its own by a producer other than the dispatch commands, such as the pull

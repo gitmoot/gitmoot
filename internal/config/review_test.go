@@ -206,40 +206,6 @@ native_fanout_enabled = true
 	}
 }
 
-// #3048 review rounds 13-14: a field error changes only that field, and only
-// in its own section or, from [review], everywhere; a typo in a field the
-// caller does not read leaves the caller's work alone.
-func TestReviewConfigErrorAffectsFieldIsScopedToFieldAndSection(t *testing.T) {
-	_, repoErr := LoadReviewConfig(writeReviewConfig(t, `[repos."owner/sensitive".review]
-blocking_severity = "critical"
-remote_require_ci_green = maybe
-`))
-	if repoErr == nil {
-		t.Fatal("bad repository fields must report a parse error")
-	}
-	if ReviewConfigErrorAffectsField(repoErr, "owner/ordinary", "remote_require_ci_green") {
-		t.Fatalf("owner/sensitive's field error affects owner/ordinary: %v", repoErr)
-	}
-	if !ReviewConfigErrorAffectsField(repoErr, "Owner/Sensitive", "remote_require_ci_green") {
-		t.Fatalf("owner/sensitive's remote_require_ci_green error does not affect it: %v", repoErr)
-	}
-	_, severityErr := LoadReviewConfig(writeReviewConfig(t, `[repos."owner/sensitive".review]
-blocking_severity = "critical"
-`))
-	if severityErr == nil || ReviewConfigErrorAffectsField(severityErr, "owner/sensitive", "remote_require_ci_green") {
-		t.Fatalf("a blocking_severity typo %v must not affect remote_require_ci_green", severityErr)
-	}
-	_, globalErr := LoadReviewConfig(writeReviewConfig(t, `[review]
-remote_require_ci_green = maybe
-`))
-	if globalErr == nil || !ReviewConfigErrorAffectsField(globalErr, "owner/ordinary", "remote_require_ci_green") {
-		t.Fatalf("global field error %v must affect every repository", globalErr)
-	}
-	if ReviewConfigErrorAffectsField(nil, "owner/ordinary", "remote_require_ci_green") {
-		t.Fatal("no error affects nothing")
-	}
-}
-
 func TestReviewConfigRemoteRequireCIGreenIsExplicitAndRepositoryScoped(t *testing.T) {
 	paths := writeReviewConfig(t, `[review]
 remote_require_ci_green = true

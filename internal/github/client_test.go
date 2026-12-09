@@ -1109,25 +1109,6 @@ func TestListCheckRunsForRefUsesExactCommitSHAAndPaginates(t *testing.T) {
 	)
 }
 
-// #3048 review: a ref with more status contexts than one page holds has every
-// page read, so a failing context past the first page is seen.
-func TestGetCombinedStatusReadsEveryPage(t *testing.T) {
-	conditionalOff(t)
-	runner := &fakeRunner{results: []subprocess.Result{
-		{Stdout: `{"state":"failure","total_count":2,"statuses":[{"context":"page-1","state":"success"}]}`},
-		{Stdout: "{\"context\":\"page-1\",\"state\":\"success\"}\n{\"context\":\"page-2\",\"state\":\"failure\"}\n"},
-	}}
-	client := GhClient{Runner: runner}
-	status, err := client.GetCombinedStatus(context.Background(), Repository{Owner: "gitmoot", Name: "gitmoot"}, "head123")
-	if err != nil {
-		t.Fatalf("GetCombinedStatus: %v", err)
-	}
-	if len(status.Statuses) != 2 || status.Statuses[1].Context != "page-2" || status.Statuses[1].State != "failure" {
-		t.Fatalf("statuses = %+v; want both pages", status.Statuses)
-	}
-	runner.wantArgs(t, 1, "api", "--paginate", "--jq", ".statuses[]", "repos/gitmoot/gitmoot/commits/head123/status?per_page=100")
-}
-
 // #2413: a cancelled run superseded by a LATER-started run of the same check at the same head
 // must not decide the result, and nothing else may be dropped (fail-closed, review of
 // local-review-review-router-18e2806d13ce54a5-1): failures are always kept, a queued rerun

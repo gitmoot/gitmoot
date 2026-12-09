@@ -262,7 +262,7 @@ func TestPolicyMergeGateMergesPassingPullRequest(t *testing.T) {
 	// A PR with a passing external check merges through the gate WITHOUT the
 	// synthetic gitmoot/ci no-CI stamp (#596: that stamp is only for genuinely
 	// CI-less heads, and only after the grace window).
-	if !hasStatus(gh.statuses, GitmootMergeGateContext, "success") || hasStatus(gh.statuses, GitmootNoCIContext, "success") {
+	if !hasStatus(gh.statuses, GitmootMergeGateContext, "success") || hasStatus(gh.statuses, gitmootNoCIContext, "success") {
 		t.Fatalf("statuses = %+v", gh.statuses)
 	}
 	if len(gh.statuses) != 1 || gh.statuses[0].SHA != "head123" {
