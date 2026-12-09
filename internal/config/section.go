@@ -95,6 +95,8 @@ type tableHeader struct {
 	// path is the key path with every key unquoted, joined by "."; empty when
 	// the header is malformed.
 	path string
+	// keys are the header's keys, unquoted; nil when the header is malformed.
+	keys []string
 	// array reports the [[...]] array-of-tables form.
 	array bool
 	// loose is a best-effort reading of the keys of a malformed header, so a
@@ -135,7 +137,50 @@ func parseTableHeader(line string) tableHeader {
 		return malformedTableHeader(line, h.array)
 	}
 	h.path = strings.Join(keys, ".")
+	h.keys = keys
 	return h
+}
+
+// repoTableKey returns the repository a [repos.<repo>] (table "") or
+// [repos.<repo>.<table>] section names, given the section name sectionHeader
+// returned. The key is decoded as TOML reads it, bare, "basic" or 'literal'
+// with whitespace allowed around the dots: a 'literal' key once kept its
+// quotes and so matched no repository, silently dropping that repository's
+// settings. A section that is not a valid TOML header keeps the lenient
+// reading the repository loaders have always given it, an optional "basic"
+// key or else the bare remainder, so [repos.owner/repo] still names
+// owner/repo.
+func repoTableKey(section, table string) (string, bool) {
+	section = strings.TrimSpace(section)
+	if h := parseTableHeader("[" + section + "]"); h.keys != nil {
+		want := 2
+		if table != "" {
+			want = 3
+		}
+		if h.array || len(h.keys) != want || h.keys[0] != "repos" || (table != "" && h.keys[2] != table) {
+			return "", false
+		}
+		repo := strings.TrimSpace(h.keys[1])
+		return repo, repo != ""
+	}
+	rest, ok := strings.CutPrefix(section, "repos.")
+	if !ok {
+		return "", false
+	}
+	if table != "" {
+		if rest, ok = strings.CutSuffix(rest, "."+table); !ok {
+			return "", false
+		}
+	}
+	rest = strings.TrimSpace(rest)
+	if strings.HasPrefix(rest, "\"") {
+		unquoted, err := strconv.Unquote(rest)
+		if err != nil {
+			return "", false
+		}
+		rest = strings.TrimSpace(unquoted)
+	}
+	return rest, rest != ""
 }
 
 // tableHeaderKey reads one key at the start of s and returns it unquoted with

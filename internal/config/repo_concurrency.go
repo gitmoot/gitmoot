@@ -112,27 +112,10 @@ func RepoConcurrencyFor(list []RepoConcurrency, repo string) (RepoConcurrency, b
 }
 
 // parseRepoConcurrencySection extracts the "owner/repo" from a section of the
-// form repos."owner/repo" (or a bare repos.<key>). It returns ok=false for any
-// other section so unrelated sections are ignored. A repo name contains a '/',
-// which is not a legal TOML bare key, so the quoted-key form is the expected
-// shape; a bare remainder is still accepted for leniency.
+// form repos."owner/repo" (see repoTableKey). It returns ok=false for any
+// other section so unrelated sections are ignored.
 func parseRepoConcurrencySection(section string) (string, bool) {
-	section = strings.TrimSpace(section)
-	if !strings.HasPrefix(section, "repos.") {
-		return "", false
-	}
-	rest := strings.TrimSpace(strings.TrimPrefix(section, "repos."))
-	if rest == "" {
-		return "", false
-	}
-	if strings.HasPrefix(rest, "\"") {
-		unquoted, err := strconv.Unquote(rest)
-		if err != nil || strings.TrimSpace(unquoted) == "" {
-			return "", false
-		}
-		return strings.TrimSpace(unquoted), true
-	}
-	return rest, true
+	return repoTableKey(section, "")
 }
 
 func applyRepoConcurrencyField(entry *RepoConcurrency, key string, value string) error {

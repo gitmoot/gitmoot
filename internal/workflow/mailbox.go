@@ -216,6 +216,12 @@ type JobRequest struct {
 	// ExecRouterPrefer is AnySandbox's ordered backend preference for this
 	// job's sandbox, a repository's checks_router_prefer (#3033).
 	ExecRouterPrefer string
+	// ExecProviderDefaulted marks ExecProvider and ExecRouterPrefer as the
+	// [review] remote_provider default (#3095) rather than a caller's choice.
+	ExecProviderDefaulted bool
+	// ExecProviderIntent records whether the caller named the provider; see
+	// JobPayload.
+	ExecProviderIntent string
 	// PolicyRoutedReview requires a fresh green current-head CI check before a
 	// policy-selected remote review can reserve cloud capacity.
 	PolicyRoutedReview bool
@@ -386,7 +392,20 @@ type JobPayload struct {
 	// ExecRouterPrefer is sent as X-Router-Prefer when an anysandbox job's
 	// sandbox is created (a repository's checks_router_prefer, #3033).
 	// Persisted with the route so retries keep it; rerouting rewrites it.
-	ExecRouterPrefer   string `json:"exec_router_prefer,omitempty"`
+	ExecRouterPrefer string `json:"exec_router_prefer,omitempty"`
+	// ExecProviderDefaulted marks ExecProvider and ExecRouterPrefer as the
+	// [review] remote_provider default (#3095), stamped at dispatch or by the
+	// disk guard and re-read from the configuration whenever the review is
+	// routed: checks routing treats such a review as one naming no provider.
+	ExecProviderDefaulted bool `json:"exec_provider_defaulted,omitempty"`
+	// ExecProviderIntent records, for a review queued since #3095, whether
+	// its caller named the provider (ExecProviderIntentNamed, E2B included,
+	// which ExecProvider stores as empty) or left it open
+	// (ExecProviderIntentOpen), so the [review] remote_provider default and a
+	// derived checks route may choose it. A row queued before #3095 has none:
+	// its stored shape cannot tell "--exec-provider e2b" from no provider, so
+	// it keeps the routing base gave it.
+	ExecProviderIntent string `json:"exec_provider_intent,omitempty"`
 	PolicyRoutedReview bool   `json:"policy_routed_review,omitempty"`
 	// ReviewChecksRouted marks a review its repository's checks_backend routed
 	// remote (#2316): admission skips the CI-green and stale-head gates, and a
@@ -398,6 +417,15 @@ type JobPayload struct {
 	// repository's current route until the review starts; a dispatch-fixed
 	// route is refused when the configured route changes.
 	ReviewChecksRouteDerived bool `json:"review_checks_route_derived,omitempty"`
+	// ReviewChecksRouteKeptBackend marks a derived route applied to a review
+	// already queued for the remote backend with no provider (a policy,
+	// disk-guard or explicit remote review, #3095). Removing the route keeps
+	// the remote backend and restores ReviewChecksRoutePriorPolicy and
+	// ReviewChecksRoutePriorDiskGuard, the admission marks the route
+	// replaced, instead of clearing the backend.
+	ReviewChecksRouteKeptBackend    bool `json:"review_checks_route_kept_backend,omitempty"`
+	ReviewChecksRoutePriorPolicy    bool `json:"review_checks_route_prior_policy,omitempty"`
+	ReviewChecksRoutePriorDiskGuard bool `json:"review_checks_route_prior_disk_guard,omitempty"`
 	// ReviewChecksUpload, ReviewChecksUploadExclude and
 	// ReviewChecksUploadGate are the upload policy the routing validated
 	// (#2861): checks_upload, checks_upload_exclude and
@@ -689,6 +717,8 @@ func (m Mailbox) prepareEnqueue(ctx context.Context, request JobRequest) (db.Job
 		ExecProvider:           strings.TrimSpace(request.ExecProvider),
 		ExecTemplate:           strings.TrimSpace(request.ExecTemplate),
 		ExecRouterPrefer:       strings.TrimSpace(request.ExecRouterPrefer),
+		ExecProviderDefaulted:  request.ExecProviderDefaulted,
+		ExecProviderIntent:     request.ExecProviderIntent,
 		PolicyRoutedReview:     request.PolicyRoutedReview,
 		DiskGuardRouted:        request.DiskGuardRouted,
 		ReviewChecksRouted:     request.ReviewChecksRouted,
@@ -2078,3 +2108,9 @@ type EphemeralSpec struct {
 	Runtime string `json:"runtime"`
 	Model   string `json:"model,omitempty"`
 }
+
+// The ExecProviderIntent values (#3095).
+const (
+	ExecProviderIntentNamed = "named"
+	ExecProviderIntentOpen  = "open"
+)

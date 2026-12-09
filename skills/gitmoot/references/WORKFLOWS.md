@@ -92,8 +92,9 @@ refused rather than built under another policy or fetched from GitHub.
 ### Reviews on AnySandbox
 
 AnySandbox is an E2B-compatible API in front of other sandbox clouds. A review
-runs there only when it asks to, with `--exec-provider anysandbox` (or
-`checks_provider = "anysandbox"` for a repository); E2B stays the default. It
+runs there only when it asks to, with `--exec-provider anysandbox`, when its
+repository routes to it (`checks_provider = "anysandbox"`), or when the fleet
+default below names it; otherwise E2B stays the default. It
 takes the cloud E2B path, so the source is uploaded and the host's omp is used,
 but it has its own section, key, templates and budget:
 
@@ -133,6 +134,47 @@ empty value is an error. Any other `checks_provider` refuses the repository's
 reviews rather than dropping or forwarding the setting. Delete the line to
 turn it off: reviews still queued are re-routed without it, and the route
 event (`review_backend_route_selected`) names the preference while it is set.
+
+To send every remote review that names no provider to AnySandbox, set the
+default in `[review]` instead of routing each repository:
+
+```toml
+[review]
+remote_provider = "anysandbox"   # or "e2b" (the default when unset)
+remote_router_prefer = "lizard"  # optional; same format as checks_router_prefer
+
+[repos."owner/pinned".review]
+remote_provider = "e2b"          # this repository stays on E2B
+```
+
+It covers policy-routed, disk-guard-routed and `--exec-backend remote`
+reviews. Unlike a checks route, the default does not change a review's
+admission gates: a review whose pull request moved past its head is still
+held, and the CI policy is unchanged (policy-routed reviews wait for green
+CI; a disk-guard-routed review waits on red or pending CI but runs when the
+repository has no CI at all, unless `remote_require_ci_green` is set; an
+explicit `--exec-backend remote` review waits only under
+`remote_require_ci_green`). A review that names a provider, E2B included,
+keeps it, and a checks route to another provider refuses it; a repository's
+checks route wins at dispatch; and reviews carrying `--related-pr` trees or an
+evidence manifest stay on E2B. Remote reviews already queued by a gitmoot
+older than this setting keep their provider too, because their records cannot
+tell an explicit `--exec-provider e2b` from none. The default is read again
+whenever a queued review is routed, and the daemon moves a waiting review to
+a changed default's queue on its next poll. While a review waits, a checks
+route enabled for its repository replaces the default as it would for any
+review naming no provider (upload policy included, and an invalid route
+refuses the review); removing the route again gives the review back its
+default and its admission gates. A repository that sets its own `remote_provider` takes
+`remote_router_prefer` only from its own section; repository names match in
+any letter case, and a repository header may quote the name either way
+(`[repos.'owner/repo'.review]`). A value that cannot be read, or sections spelled differently
+that disagree, sends the reviews that use it to E2B (a dispatch warning names
+it); a `[review]` field a repository section replaces does not affect that
+repository, and no other review setting is disabled. If
+`[remote_exec.anysandbox]` is missing, a requested review is refused, and the
+disk guard and the daemon keep the reviews they route on E2B. The disk guard
+checks AnySandbox's own budget when it moves a review there.
 
 ### When the provider's stream drops
 

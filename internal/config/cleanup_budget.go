@@ -119,15 +119,11 @@ func parseCleanupBudgetSection(section string) (string, bool) {
 	if section == "cleanup_budget" {
 		return "", true
 	}
-	if !strings.HasPrefix(section, "repos.") || !strings.HasSuffix(section, ".cleanup_budget") {
+	repo, ok := repoTableKey(section, "cleanup_budget")
+	if !ok || strings.Count(repo, "/") != 1 {
 		return "", false
 	}
-	quoted := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(section, "repos."), ".cleanup_budget"))
-	repo, err := strconv.Unquote(quoted)
-	if err != nil || strings.TrimSpace(repo) == "" || strings.Count(repo, "/") != 1 {
-		return "", false
-	}
-	return strings.TrimSpace(repo), true
+	return repo, true
 }
 
 var cleanupBudgetKeys = []string{"limit_bytes", "owner", "approval", "max_entries", "max_depth", "timeout_ms"}
