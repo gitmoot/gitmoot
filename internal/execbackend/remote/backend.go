@@ -4,9 +4,12 @@ package remote
 
 import (
 	"archive/tar"
+	"bufio"
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -25,6 +28,7 @@ import (
 )
 
 const (
+	guestUserHome   = "/home/user"
 	workspacePath   = "/home/user/workspace"
 	syncArchivePath = "/home/user/.gitmoot-sync.tar.gz"
 
@@ -101,6 +105,8 @@ type Backend struct {
 	ownerPID     int
 	ownerStart   string
 	ownerAlive   func(pid int, bootID, startTime string) bool
+	// partBytes overrides envdUploadPartBytes; tests lower it.
+	partBytes int64
 
 	shouldRenewTTL func(jobID string) bool
 	guestHome      string
@@ -502,7 +508,7 @@ func (b *Backend) SyncIn(ctx context.Context, instance *execbackend.Instance, ma
 
 	state.mu.Lock()
 	defer state.mu.Unlock()
-	if err := uploadWorkspaceArchive(ctx, state.envd, syncArchivePath, history, inputPatch); err != nil {
+	if err := uploadWorkspaceArchive(ctx, state.envd, guestUserHome, syncArchivePath, history, inputPatch, b.uploadPartBytes()); err != nil {
 		return fmt.Errorf("upload remote execution workspace: %w", err)
 	}
 	result, err := runEnvd(ctx, state.envd, e2b.StartRequest{
@@ -533,7 +539,7 @@ func (b *Backend) syncMergedTree(ctx context.Context, instance *execbackend.Inst
 	}
 	state.mu.Lock()
 	defer state.mu.Unlock()
-	if err := uploadWorkspaceArchive(ctx, state.envd, syncArchivePath, source.History, nil); err != nil {
+	if err := uploadWorkspaceArchive(ctx, state.envd, guestUserHome, syncArchivePath, source.History, nil, b.uploadPartBytes()); err != nil {
 		return fmt.Errorf("upload merged-tree review source: %w", err)
 	}
 	result, err := runEnvd(ctx, state.envd, e2b.StartRequest{
@@ -639,16 +645,17 @@ func (b *Backend) InstallInstanceFile(ctx context.Context, instance *execbackend
 	if mode != 0o600 && mode != 0o700 {
 		return "", fmt.Errorf("remote runtime file %q has unsupported mode %04o", destination, mode)
 	}
+	relative := strings.TrimPrefix(destination, guestUserHome+"/")
 	if _, err := runEnvd(ctx, state.envd, e2b.StartRequest{
-		Name: "mkdir", Args: []string{"-p", path.Dir(destination)}, Dir: "/home/user", MaxOutputBytes: 256,
+		Name: "mkdir", Args: []string{"-p", path.Dir(relative)}, Dir: guestUserHome, MaxOutputBytes: 256,
 	}); err != nil {
 		return "", fmt.Errorf("create remote runtime directory: %w", err)
 	}
-	if err := state.envd.Upload(ctx, destination, reader); err != nil {
+	if err := uploadInParts(ctx, state.envd, guestUserHome, destination, reader, b.uploadPartBytes()); err != nil {
 		return "", fmt.Errorf("upload remote runtime file %s: %w", path.Base(destination), err)
 	}
 	if _, err := runEnvd(ctx, state.envd, e2b.StartRequest{
-		Name: "chmod", Args: []string{fmt.Sprintf("%04o", mode.Perm()), destination}, Dir: "/home/user", MaxOutputBytes: 256,
+		Name: "chmod", Args: []string{fmt.Sprintf("%04o", mode.Perm()), relative}, Dir: guestUserHome, MaxOutputBytes: 256,
 	}); err != nil {
 		return "", fmt.Errorf("protect remote runtime file %s: %w", path.Base(destination), err)
 	}
@@ -890,7 +897,7 @@ func runEnvd(ctx context.Context, envd *e2b.Envd, request e2b.StartRequest) (exe
 	return stream.Wait()
 }
 
-func uploadWorkspaceArchive(ctx context.Context, envd *e2b.Envd, archivePath, history string, inputPatch []byte) error {
+func uploadWorkspaceArchive(ctx context.Context, envd *e2b.Envd, home, archivePath, history string, inputPatch []byte, partBytes int64) error {
 	reader, writer := io.Pipe()
 	done := make(chan error, 1)
 	go func() {
@@ -898,10 +905,84 @@ func uploadWorkspaceArchive(ctx context.Context, envd *e2b.Envd, archivePath, hi
 		_ = writer.CloseWithError(archiveErr)
 		done <- archiveErr
 	}()
-	uploadErr := envd.Upload(ctx, archivePath, reader)
+	uploadErr := uploadInParts(ctx, envd, home, archivePath, reader, partBytes)
 	_ = reader.CloseWithError(uploadErr)
 	archiveErr := <-done
 	return errors.Join(uploadErr, archiveErr)
+}
+
+// envdUploadPartBytes bounds the body of one envd upload request. AnySandbox's
+// envd hosts sit behind Cloudflare, which rejects a body over 100 MB with HTTP
+// 413, and the omp runtime alone is several times that (#3040). anysandbox
+// verified 64 MB parts reassembled with cat through that proxy.
+const envdUploadPartBytes int64 = 64 << 20
+
+func (b *Backend) uploadPartBytes() int64 {
+	if b.partBytes > 0 {
+		return b.partBytes
+	}
+	return envdUploadPartBytes
+}
+
+// assemblePartsScript appends each later part to the first and removes it,
+// then refuses the result unless it hashes to what the host streamed: a part
+// lost or cut short must fail the install, never run as a truncated binary.
+const assemblePartsScript = `set -e
+destination=$1
+want=$2
+shift 2
+for part do
+	cat -- "$part" >> "$destination"
+	rm -f -- "$part"
+done
+got=$(sha256sum -- "$destination")
+got=${got%% *}
+if [ "$got" != "$want" ]; then
+	echo "assembled $destination has sha256 $got, want $want" >&2
+	exit 1
+fi`
+
+// uploadInParts streams reader to destination, a path below home, sending at
+// most partBytes per request. The first part goes straight to destination, so
+// anything that fits is one request with no extra command; later parts land
+// beside it and are appended in the sandbox by assemblePartsScript, run from
+// home.
+func uploadInParts(ctx context.Context, envd *e2b.Envd, home, destination string, reader io.Reader, partBytes int64) error {
+	home = path.Clean(home)
+	relative, ok := strings.CutPrefix(destination, home+"/")
+	if !ok || relative == "" {
+		return fmt.Errorf("upload destination %q must be below %s", destination, home)
+	}
+	source := bufio.NewReader(reader)
+	digest := sha256.New()
+	hashed := io.TeeReader(source, digest)
+	if err := envd.Upload(ctx, destination, io.LimitReader(hashed, partBytes)); err != nil {
+		return err
+	}
+	var parts []string
+	for {
+		if _, err := source.Peek(1); errors.Is(err, io.EOF) {
+			break
+		} else if err != nil {
+			return fmt.Errorf("read upload source: %w", err)
+		}
+		part := fmt.Sprintf("%s.part-%04d", destination, len(parts)+1)
+		if err := envd.Upload(ctx, part, io.LimitReader(hashed, partBytes)); err != nil {
+			return fmt.Errorf("upload part %d: %w", len(parts)+1, err)
+		}
+		parts = append(parts, strings.TrimPrefix(part, home+"/"))
+	}
+	if len(parts) == 0 {
+		return nil
+	}
+	args := append([]string{"-c", assemblePartsScript, "gitmoot-upload", relative, hex.EncodeToString(digest.Sum(nil))}, parts...)
+	if result, err := runEnvd(ctx, envd, e2b.StartRequest{Name: "sh", Args: args, Dir: home, MaxOutputBytes: 1024}); err != nil {
+		if detail := strings.TrimSpace(result.Stderr); detail != "" {
+			return fmt.Errorf("assemble %d parts: %s: %w", len(parts)+1, detail, err)
+		}
+		return fmt.Errorf("assemble %d parts: %w", len(parts)+1, err)
+	}
+	return nil
 }
 
 // writeWorkspaceArchive packs ONLY the history repository's object store and

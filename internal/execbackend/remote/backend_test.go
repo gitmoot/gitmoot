@@ -116,6 +116,86 @@ func TestRemoteDestroyIsIdempotent(t *testing.T) {
 	}
 }
 
+func TestRemoteInstallInstanceFileUploadsInBoundedPartsAndVerifiesTheWhole(t *testing.T) {
+	const partBytes = 7
+	destination := execbackend.RuntimeOmpExecutablePath
+	for _, size := range []int{5, partBytes, 4 * partBytes, 4*partBytes + 2} {
+		t.Run(fmt.Sprintf("bytes=%d", size), func(t *testing.T) {
+			harness := newProviderHarness(t)
+			backend := harness.backend(t)
+			backend.partBytes = partBytes
+			instance, err := backend.Provision(context.Background(), execbackend.JobScope{JobID: "job-parts", TTL: time.Minute})
+			if err != nil {
+				t.Fatal(err)
+			}
+			content := make([]byte, size)
+			for i := range content {
+				content[i] = byte('a' + i%26)
+			}
+			if _, err := backend.InstallInstanceFile(context.Background(), instance, destination, bytes.NewReader(content), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			harness.mu.Lock()
+			requests := len(harness.uploads)
+			for path, body := range harness.uploads {
+				if len(body) > partBytes || len(body) == 0 {
+					t.Errorf("upload %s carried %d bytes, want 1..%d", path, len(body), partBytes)
+				}
+			}
+			harness.mu.Unlock()
+			if want := (size + partBytes - 1) / partBytes; requests != want {
+				t.Errorf("upload requests = %d, want %d", requests, want)
+			}
+			local := filepath.Join(filepath.Dir(harness.workspace), filepath.FromSlash(strings.TrimPrefix(destination, "/home/user/")))
+			got, err := os.ReadFile(local)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(got, content) {
+				t.Fatalf("assembled file = %q, want %q", got, content)
+			}
+			info, err := os.Stat(local)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if info.Mode().Perm() != 0o700 {
+				t.Errorf("assembled file mode = %04o, want 0700", info.Mode().Perm())
+			}
+			leftovers, err := filepath.Glob(local + ".part-*")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(leftovers) != 0 {
+				t.Errorf("parts left beside the file: %v", leftovers)
+			}
+		})
+	}
+}
+
+func TestRemoteInstallInstanceFileRefusesAPartDamagedInFlight(t *testing.T) {
+	harness := newProviderHarness(t)
+	harness.mutateUpload = func(path string, data []byte) []byte {
+		if strings.HasSuffix(path, ".part-0002") {
+			return data[:len(data)-1]
+		}
+		return data
+	}
+	backend := harness.backend(t)
+	backend.partBytes = 4
+	instance, err := backend.Provision(context.Background(), execbackend.JobScope{JobID: "job-damaged", TTL: time.Minute})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = backend.InstallInstanceFile(context.Background(), instance, execbackend.RuntimeOmpExecutablePath, strings.NewReader("0123456789ab"), 0o700)
+	if err == nil || !strings.Contains(err.Error(), "sha256") {
+		t.Fatalf("InstallInstanceFile error = %v, want a sha256 mismatch", err)
+	}
+	local := filepath.Join(filepath.Dir(harness.workspace), filepath.FromSlash(strings.TrimPrefix(execbackend.RuntimeOmpExecutablePath, "/home/user/")))
+	if info, statErr := os.Stat(local); statErr == nil && info.Mode().Perm()&0o100 != 0 {
+		t.Fatalf("damaged file was made executable (mode %04o)", info.Mode().Perm())
+	}
+}
+
 func TestRemoteInstallCredentialMaterialUploadsProtectedBrokerOnlyBundle(t *testing.T) {
 	harness := newProviderHarness(t)
 	backend := harness.backend(t)
@@ -283,6 +363,35 @@ func TestRemoteSyncInAppliesHostChanges(t *testing.T) {
 		if string(data) != want {
 			t.Fatalf("synced %s = %q, want %q", name, data, want)
 		}
+	}
+}
+
+// #3040: a workspace archive larger than one upload request still lands whole,
+// so the real sync script unpacks it and the host changes arrive.
+func TestRemoteSyncInAssemblesAnArchiveSentInParts(t *testing.T) {
+	source := testSourceRepo(t)
+	harness := newProviderHarness(t)
+	backend := harness.backend(t)
+	backend.partBytes = 512
+	provisionAndSync(t, backend, source)
+
+	harness.mu.Lock()
+	parts := 0
+	for path := range harness.uploads {
+		if strings.HasPrefix(path, syncArchivePath+".part-") {
+			parts++
+		}
+	}
+	harness.mu.Unlock()
+	if parts == 0 {
+		t.Fatal("archive went up in one request; lower partBytes so this test exercises assembly")
+	}
+	data, err := os.ReadFile(filepath.Join(harness.workspace, "input.txt"))
+	if err != nil {
+		t.Fatalf("read synced input.txt: %v", err)
+	}
+	if string(data) != "host input change\n" {
+		t.Fatalf("synced input.txt = %q", data)
 	}
 }
 
@@ -463,6 +572,10 @@ type providerHarness struct {
 	uploads               map[string][]byte
 	credentialModeApplied bool
 
+	// mutateUpload, when set, rewrites an upload's bytes before they land:
+	// a request the proxy or provider damaged in flight.
+	mutateUpload func(path string, data []byte) []byte
+
 	// syncReportsHEAD, when set, is what the instance claims its synced HEAD
 	// is instead of running the sync script: a provider-side workspace that
 	// did not land on the exact host commit.
@@ -561,6 +674,9 @@ func (h *providerHarness) serveEnvd(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		remotePath := r.URL.Query().Get("path")
+		if h.mutateUpload != nil {
+			data = h.mutateUpload(remotePath, data)
+		}
 		// Land the upload where the instance would see it, so the REAL sync
 		// script runs against it instead of a Go re-implementation.
 		if strings.HasPrefix(remotePath, "/home/user/") {
