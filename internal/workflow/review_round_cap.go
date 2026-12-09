@@ -225,11 +225,11 @@ func (m Mailbox) stampReviewRoundCap(ctx context.Context, job db.Job, payload *J
 	}
 }
 
-// stampReviewStopRound applies the stop-round stage: every open finding that is
-// neither P0 nor a P1 marked regression_vs_base: true is deferred into ONE follow-up
-// issue linked from the PR. If GitHub refuses that issue, the candidates are
-// deferred against a local receipt the daemon retries (#3085); only a receipt
-// that cannot be stored leaves every candidate blocking.
+// stampReviewStopRound applies the stop-round stage to the deferral candidates
+// classifyStopRoundFindings selects: they are deferred into ONE follow-up issue
+// linked from the PR. If GitHub refuses that issue, the candidates are deferred
+// against a local receipt the daemon retries (#3085); only a receipt that
+// cannot be stored leaves every candidate blocking.
 func (m Mailbox) stampReviewStopRound(ctx context.Context, job db.Job, payload *JobPayload, round, capLimit, stopLimit int, role string, labels []string, uidPrefix string) {
 	split, ok := classifyStopRoundFindings(payload.Result)
 	if !ok {
