@@ -3650,6 +3650,31 @@ CREATE TRIGGER job_priority_bumps_clear AFTER UPDATE OF state ON jobs
 	DELETE FROM job_priority_bumps WHERE job_id = NEW.id;
 END;
 	`,
+	// #3085: a review-round deferral whose follow-up issue could not be filed
+	// is recorded here and retried, instead of raising the verdict back to
+	// blocking. state is pending (retry at next_attempt_at), filed (issue_url
+	// set) or local_only (GitHub refused for good, e.g. Issues disabled; the
+	// row is the only record). Instants are fixed-width UTC text.
+	`
+CREATE TABLE review_deferral_filings (
+	uid TEXT PRIMARY KEY,
+	repo TEXT NOT NULL,
+	job_id TEXT NOT NULL,
+	pull_request INTEGER NOT NULL,
+	title TEXT NOT NULL,
+	body TEXT NOT NULL,
+	labels TEXT NOT NULL DEFAULT '[]',
+	require_labels INTEGER NOT NULL DEFAULT 0,
+	state TEXT NOT NULL DEFAULT 'pending',
+	issue_url TEXT NOT NULL DEFAULT '',
+	attempts INTEGER NOT NULL DEFAULT 0,
+	last_error TEXT NOT NULL DEFAULT '',
+	next_attempt_at TEXT NOT NULL,
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
+CREATE INDEX idx_review_deferral_filings_due ON review_deferral_filings(state, next_attempt_at);
+	`,
 }
 
 // idxWakeOutboxOpenTerm2913 is the WHERE of the partial idx_wake_outbox_open

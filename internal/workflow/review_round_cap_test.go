@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gitmoot/gitmoot/internal/db"
 )
@@ -26,10 +27,17 @@ func seedReviewedHeads(t *testing.T, store *db.Store, heads ...string) {
 
 // roundCapFiler is a fake follow-up issue hook that records each call and
 // returns err when set, no URL when noURL is set, or a URL numbered by call.
+// noReceipt also refuses the local receipt a failed filing falls back to
+// (#3085), the one path on which a finding still keeps blocking.
 type roundCapFiler struct {
-	calls []FollowUpIssue
-	err   error
-	noURL bool
+	calls     []FollowUpIssue
+	err       error
+	noURL     bool
+	noReceipt bool
+}
+
+func (f *roundCapFiler) refuseReceipt(context.Context, db.ReviewDeferralFiling, string, time.Time, time.Time) error {
+	return errors.New("receipt store refused the write")
 }
 
 func (f *roundCapFiler) file(_ context.Context, issue FollowUpIssue) (string, error) {
@@ -68,6 +76,9 @@ func runReviewAtHeadWithCaps(t *testing.T, store *db.Store, id, head, output str
 		resultCheckMode:     ResultChecksOff,
 		reviewRoundLimits:   func(string) (int, int) { return capLimit, stopLimit },
 		reviewFollowUpIssue: filer.file,
+	}
+	if filer.noReceipt {
+		mailbox.recordDeferralReceipt = filer.refuseReceipt
 	}
 	if _, err := mailbox.Enqueue(ctx, JobRequest{ID: id, Agent: "audit", Action: "review", Repo: roundCapRepo,
 		PullRequest: 7, HeadSHA: head, ReviewScope: scope, ReviewRequester: "gitmoot"}); err != nil {
@@ -235,7 +246,7 @@ func TestRoundCapFindingWhoseIssueCannotBeFiledKeepsBlocking(t *testing.T) {
 	scope := &ReviewScope{PreviousHeadSHA: "h3", MergeBase: "base", ChangedFiles: []string{"b.go"}}
 	store := openTestStore(t)
 	seedReviewedHeads(t, store, "h1", "h2", "h3")
-	filer := &roundCapFiler{err: fmt.Errorf("github is down")}
+	filer := &roundCapFiler{err: fmt.Errorf("github is down"), noReceipt: true}
 	payload := runCappedReviewFiling(t, store, "capped-review-unfiled", lateRoundOutput, scope, filer)
 	if len(filer.calls) != 1 {
 		t.Fatalf("issue calls = %d, want the one attempt", len(filer.calls))
@@ -265,7 +276,7 @@ func TestRoundCapUnfiledFindingTurnsACapAwareApprovalBlocking(t *testing.T) {
 	seedReviewedHeads(t, store, "h1", "h2", "h3")
 	approvedOutput := strings.Replace(strings.Replace(lateRoundOutput, `"decision":"changes_requested","severity":"P1"`, `"decision":"approved","severity":"P3"`, 1),
 		`"in_delta":true`, `"in_delta":false`, 1)
-	payload := runCappedReviewFiling(t, store, "capped-approval-unfiled", approvedOutput, scope, &roundCapFiler{err: fmt.Errorf("github is down")})
+	payload := runCappedReviewFiling(t, store, "capped-approval-unfiled", approvedOutput, scope, &roundCapFiler{err: fmt.Errorf("github is down"), noReceipt: true})
 	if payload.Result.Decision != "changes_requested" || payload.Result.Severity != "P1" {
 		t.Fatalf("verdict = %s %s, want changes_requested P1: the reviewer approved expecting the P1 to be filed", payload.Result.Decision, payload.Result.Severity)
 	}
@@ -505,7 +516,7 @@ func TestReviewStopRoundFilingFailureKeepsAllBlocking(t *testing.T) {
 	store := openTestStore(t)
 	seedReviewedHeads(t, store, "h1", "h2", "h3", "h4", "h5")
 	approvedOutput := strings.Replace(stopRoundOutput, `"decision":"changes_requested","severity":"P1"`, `"decision":"approved","severity":"P3"`, 1)
-	filer := &roundCapFiler{err: fmt.Errorf("github unavailable")}
+	filer := &roundCapFiler{err: fmt.Errorf("github unavailable"), noReceipt: true}
 	payload := runReviewWithCaps(t, store, "stop-filing-failed", approvedOutput, scope, 4, 6, filer)
 	if len(filer.calls) != 1 {
 		t.Fatalf("issue calls = %d, want 1 attempt", len(filer.calls))
@@ -548,7 +559,7 @@ func TestReviewStopRoundAndRoundCapFilingsRequireTheirLabels(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			store := openTestStore(t)
 			seedReviewedHeads(t, store, "h1", "h2", "h3", "h4", "h5")
-			filer := &roundCapFiler{err: errors.New("follow-up issue lacks label(s) review-deferred and adding them failed: HTTP 403")}
+			filer := &roundCapFiler{err: errors.New("follow-up issue lacks label(s) review-deferred and adding them failed: HTTP 403"), noReceipt: true}
 			payload := runReviewWithCaps(t, store, "deferral-labels", tc.output, scope, 4, tc.stopLimit, filer)
 			if len(filer.calls) == 0 {
 				t.Fatal("no filing was attempted")
@@ -759,7 +770,7 @@ func TestReviewStopRoundDeferralWithoutIssueURLDoesNotDischarge(t *testing.T) {
 		store := openEngineStore(t)
 		uid := seedLocatorlessPriorP1(t, store, "1111111111111111111111111111111111111111")
 		seedReviewedHeads(t, store, "h1", "h2", "h3", "h4", "h5")
-		payload := runStopRoundReviewIntoLedger(t, store, "stop-empty-url", head, stopRoundContinuation(uid, "", false), &roundCapFiler{noURL: true})
+		payload := runStopRoundReviewIntoLedger(t, store, "stop-empty-url", head, stopRoundContinuation(uid, "", false), &roundCapFiler{noURL: true, noReceipt: true})
 		if payload.Result.RoundCap != nil || payload.Result.Decision != "changes_requested" {
 			t.Fatalf("result = %+v, want no stamp and changes_requested when the issue has no URL", payload.Result)
 		}
@@ -881,7 +892,7 @@ func TestReviewStopRoundRetriedJobFilingDischargesOnlyThroughSupersession(t *tes
 			t.Fatalf("first attempt = %+v, %v; want a failed job", job, err)
 		}
 
-		open := runStopRoundReviewIntoLedger(t, store, "stop-open", head, stopRoundContinuation(uid, "", false), &roundCapFiler{err: fmt.Errorf("github 502")})
+		open := runStopRoundReviewIntoLedger(t, store, "stop-open", head, stopRoundContinuation(uid, "", false), &roundCapFiler{err: fmt.Errorf("github 502"), noReceipt: true})
 		if open.Result.RoundCap != nil || open.Result.Decision != "changes_requested" {
 			t.Fatalf("open review = %+v, want no stamp and changes_requested: its filing failed", open.Result)
 		}
@@ -986,7 +997,7 @@ func TestReviewStopRoundFilingDoesNotDischargeAnotherActiveReviewsOpenRow(t *tes
 	}{
 		{name: "Y regression at P2", yOutput: func(uid string) string { return stopRoundP2Continuation(uid, true) }, yFiler: &roundCapFiler{}, yLedger: true},
 		{name: "Y regression at P2 before its ledger rows are written", yOutput: func(uid string) string { return stopRoundP2Continuation(uid, true) }, yFiler: &roundCapFiler{}},
-		{name: "Y filing failed", yOutput: func(uid string) string { return stopRoundP2Continuation(uid, false) }, yFiler: &roundCapFiler{err: fmt.Errorf("github 502")}, yLedger: true},
+		{name: "Y filing failed", yOutput: func(uid string) string { return stopRoundP2Continuation(uid, false) }, yFiler: &roundCapFiler{err: fmt.Errorf("github 502"), noReceipt: true}, yLedger: true},
 		// The `uid` alias with a declared answer the ledger downgrades to OPEN
 		// (quoted evidence only) is an objection like continues_uid.
 		{name: "Y answer through the uid alias", yOutput: func(uid string) string {
@@ -1081,7 +1092,7 @@ func TestReviewStopRoundRetriedFilersStaleOpenRowsDoNotVetoEachOther(t *testing.
 	agent := shellAgent()
 	agent.Role = "reviewer"
 	for _, id := range []string{"stop-x", "stop-y"} {
-		first := runStopRoundReviewIntoLedger(t, store, id, head, stopRoundContinuation(uid, "", false), &roundCapFiler{err: fmt.Errorf("github 502")})
+		first := runStopRoundReviewIntoLedger(t, store, id, head, stopRoundContinuation(uid, "", false), &roundCapFiler{err: fmt.Errorf("github 502"), noReceipt: true})
 		if first.Result.RoundCap != nil {
 			t.Fatalf("%s first attempt stamp = %+v, want none: its filing failed", id, first.Result.RoundCap)
 		}

@@ -105,6 +105,9 @@ type Mailbox struct {
 	// reviewFollowUpIssue files deferred findings' follow-up issues.
 	reviewRoundLimits   func(repo string) (roundCap, stopRound int)
 	reviewFollowUpIssue func(ctx context.Context, issue FollowUpIssue) (string, error)
+	// recordDeferralReceipt stores a deferral's local receipt when its issue
+	// could not be filed (#3085); nil records it in store.
+	recordDeferralReceipt func(ctx context.Context, filing db.ReviewDeferralFiling, lastError string, now, next time.Time) error
 }
 
 // NewMailbox constructs a Mailbox over store. Optional seams are set on the

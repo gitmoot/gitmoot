@@ -182,9 +182,14 @@ review without a prior-head scope, keeps it blocking.
 Choose `decision` and `severity` from every open finding as if there were no
 cap; the engine applies it. A deferred finding is filed as a GitHub issue
 labelled `review-deferred` and `agent:<requesting role>` before the verdict is
-saved. A finding whose issue cannot be filed is not deferred and keeps
-blocking: the engine raises the verdict to `changes_requested` at that
-finding's severity if the reviewer returned less. A deferred finding stays in
+saved. If GitHub refuses the issue (an outage, an empty quota, Issues
+disabled), the finding is deferred anyway against a local receipt, recorded in
+`round_cap.issues` as `gitmoot-deferral:<uid>` in place of the URL, and the
+daemon retries the filing with backoff (10 minutes doubling to 6 hours). A
+repository with Issues disabled keeps the receipt as the record. A finding
+keeps blocking only when neither the issue nor its receipt can be stored: the
+engine raises the verdict to `changes_requested` at that finding's severity if
+the reviewer returned less. A deferred finding stays in
 the stored verdict but is left out of the findings ledger and of the next
 round's named findings. Only a succeeded verdict counts as a round, and a
 `[review]` policy that cannot be read turns the cap off. The engine records the
@@ -210,10 +215,12 @@ On every review, mark each open finding `"regression_vs_base": true` only when
 the PR breaks behavior that works on the base branch, else
 `"regression_vs_base": false`; an omitted value is treated as not a regression.
 Every other open finding is deferred into ONE GitHub issue labelled
-`review-deferred` and `agent:<requesting role>` linked from the PR. If that
-issue cannot be filed, every candidate keeps blocking. The engine records the
-stop round on `round_cap.stop` and repeats the single issue URL per deferred
-index in `round_cap.issues`.
+`review-deferred` and `agent:<requesting role>` linked from the PR. If GitHub
+refuses that issue, the candidates are deferred against a local receipt the
+daemon retries, as above; only if the receipt cannot be stored does every
+candidate keep blocking. The engine records the stop round on `round_cap.stop`
+and repeats the single issue URL (or receipt) per deferred index in
+`round_cap.issues`.
 
 ## changes_made, tests_run, needs
 
