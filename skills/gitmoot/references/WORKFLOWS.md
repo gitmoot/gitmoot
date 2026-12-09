@@ -119,6 +119,19 @@ reviews rather than dropping or forwarding the setting. Delete the line to
 turn it off: reviews still queued are re-routed without it, and the route
 event (`review_backend_route_selected`) names the preference while it is set.
 
+### When the provider's stream drops
+
+A remote command's output stream can drop while the command keeps running in
+its sandbox, for example while E2B's or AnySandbox's API restarts. Gitmoot then
+reattaches to the same process for up to 3 minutes (backoff from 1 s to 15 s,
+at most 8 reattaches per command) instead of failing a review that may be an
+hour in. Output written while detached is not replayed by the provider, so a
+review's commands keep a copy of their stdout and stderr inside the sandbox and
+a reattached command is answered from that copy. A command whose copy cannot be
+read, or one streaming live output, fails with "the captured output is
+incomplete" rather than return output with a hole in it. A review the window
+could not save fails as before; re-run it.
+
 ## A seat's pull request, from push to merge
 
 1. Write the change on your branch, push it, open the pull request.

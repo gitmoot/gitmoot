@@ -691,18 +691,30 @@ func (b *Backend) Exec(ctx context.Context, instance *execbackend.Instance, comm
 	}
 	// OnStart is intentionally not forwarded. A sandbox PID checked against host
 	// /proc can alias an unrelated host process and authorize a wrong kill.
-	stream, err := envd.Start(ctx, e2b.StartRequest{
+	request := e2b.StartRequest{
 		Name:           command.Name,
 		Args:           append([]string(nil), command.Args...),
 		Dir:            dir,
 		Env:            append([]string(nil), command.Env...),
 		Output:         command.Output,
 		MaxOutputBytes: command.MaxOutputBytes,
-	})
+	}
+	if command.Output != nil {
+		stream, err := envd.Start(ctx, request)
+		if err != nil {
+			return nil, fmt.Errorf("start remote execution command: %w", err)
+		}
+		return stream, nil
+	}
+	id, err := newCaptureID()
+	if err != nil {
+		return nil, err
+	}
+	stream, err := envd.Start(ctx, captureExecRequest(request, id))
 	if err != nil {
 		return nil, fmt.Errorf("start remote execution command: %w", err)
 	}
-	return stream, nil
+	return &capturedStream{ctx: ctx, envd: envd, request: request, id: id, stream: stream}, nil
 }
 
 func (b *Backend) Cancel(ctx context.Context, instance *execbackend.Instance) error {

@@ -262,32 +262,12 @@ func (e *Envd) Start(ctx context.Context, request StartRequest) (*Stream, error)
 		return nil, e.errorf(err, "encode envd Start request")
 	}
 	body := connectFrame(0, payload)
-	endpoint, err := e.endpoint("/process.Process/Start")
+	resp, bound, cancel, err := e.openProcessStream(ctx, "Start", body, e.requestTimeout)
 	if err != nil {
 		return nil, err
 	}
-
-	requestCtx, cancel := context.WithCancel(ctx)
-	req, err := http.NewRequestWithContext(requestCtx, http.MethodPost, endpoint, bytes.NewReader(body))
-	if err != nil {
-		cancel()
-		return nil, e.errorf(err, "build envd Start request")
-	}
-	e.authenticate(req)
-	req.Header.Set("Content-Type", connectProtocolMediaType)
-	req.Header.Set("Accept", connectProtocolMediaType)
-	req.Header.Set("connect-protocol-version", "1")
-
-	// Bound only the response-header handshake. Once envd starts streaming, the
-	// caller's context owns the process lifetime rather than a per-request timer.
-	handshake := time.AfterFunc(e.requestTimeout, cancel)
-	resp, err := e.httpClient.Do(req)
-	handshake.Stop()
-	if err != nil {
-		cancel()
-		return nil, e.errorf(err, "envd Start request failed")
-	}
 	if resp.StatusCode != http.StatusOK {
+		defer bound.Stop()
 		defer resp.Body.Close()
 		defer cancel()
 		data, oversized, readErr := readProviderResponseBody(resp.Body)
@@ -307,15 +287,51 @@ func (e *Envd) Start(ctx context.Context, request StartRequest) (*Stream, error)
 		cancel()
 		return nil, e.errorf(err, "envd Start response has the wrong codec")
 	}
+	if !bound.Stop() {
+		resp.Body.Close()
+		cancel()
+		return nil, e.errorf(context.DeadlineExceeded, "envd Start handshake timed out")
+	}
 
 	stream := &Stream{result: make(chan streamResult, 1)}
 	go func() {
 		defer resp.Body.Close()
 		defer cancel()
-		result, readErr := e.readStartStream(requestCtx, resp.Body, request)
+		result, readErr := e.readStartStream(ctx, resp.Body, request)
 		stream.result <- streamResult{result: result, err: readErr}
 	}()
 	return stream, nil
+}
+
+// openProcessStream posts one Connect-protocol streaming process RPC (Start or
+// Connect) and returns its response whatever the status. bound cancels the
+// request once it elapses, and keeps running through any error-body read;
+// the caller stops it once it commits to reading the stream, because the
+// caller's context, not a per-request timer, owns a live process stream. A
+// false Stop means the bound already fired. cancel ends the request.
+func (e *Envd) openProcessStream(ctx context.Context, method string, frame []byte, bound time.Duration) (*http.Response, *time.Timer, context.CancelFunc, error) {
+	endpoint, err := e.endpoint("/process.Process/" + method)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	requestCtx, cancel := context.WithCancel(ctx)
+	req, err := http.NewRequestWithContext(requestCtx, http.MethodPost, endpoint, bytes.NewReader(frame))
+	if err != nil {
+		cancel()
+		return nil, nil, nil, e.errorf(err, "build envd %s request", method)
+	}
+	e.authenticate(req)
+	req.Header.Set("Content-Type", connectProtocolMediaType)
+	req.Header.Set("Accept", connectProtocolMediaType)
+	req.Header.Set("connect-protocol-version", "1")
+	timer := time.AfterFunc(bound, cancel)
+	resp, err := e.httpClient.Do(req)
+	if err != nil {
+		timer.Stop()
+		cancel()
+		return nil, nil, nil, e.errorf(err, "envd %s request failed", method)
+	}
+	return resp, timer, cancel, nil
 }
 
 // Upload streams one file into the same user account envd uses for Start.
@@ -422,7 +438,9 @@ func (e *Envd) unary(ctx context.Context, method string, input any) error {
 
 // readStartStream follows a started process to its end. When its stream drops
 // after the start event, it reattaches to the same pid with Connect instead of
-// failing a run that may be an hour in (#3047).
+// failing a run that may be an hour in (#3047). A process that ended after a
+// reattach reports a StreamGapError, because its captured output is missing
+// whatever it wrote while detached.
 func (e *Envd) readStartStream(ctx context.Context, reader io.Reader, request StartRequest) (execbackend.ExecResult, error) {
 	p := &processStream{
 		request: request,
@@ -435,7 +453,11 @@ func (e *Envd) readStartStream(ctx context.Context, reader io.Reader, request St
 		if !errors.As(err, &drop) {
 			break
 		}
-		if p.pid == 0 || p.ended || ctx.Err() != nil || e.reattachWindow <= 0 || reattaches >= maxEnvdReattaches {
+		if ctx.Err() != nil {
+			err = canceledAfterDrop(ctx, drop.err)
+			break
+		}
+		if p.pid == 0 || p.ended || e.reattachWindow <= 0 || reattaches >= maxEnvdReattaches {
 			err = drop.err
 			break
 		}
@@ -453,23 +475,53 @@ func (e *Envd) readStartStream(ctx context.Context, reader io.Reader, request St
 	if !p.ended {
 		return result, e.errorf(nil, "envd Start stream ended without a process result")
 	}
-	if err := e.endEventError(p.processEnd); err != nil {
-		return result, err
+	processErr := e.endEventError(p.processEnd)
+	if p.gaps > 0 {
+		return result, &StreamGapError{PID: p.pid, Gaps: p.gaps, ProcessErr: processErr}
 	}
-	return result, nil
+	return result, processErr
+}
+
+// canceledAfterDrop reports a caller cancellation or deadline that stopped
+// recovery from a dropped stream. It matches the context's error, so callers
+// still see their own cancellation, and keeps the drop for diagnosis.
+func canceledAfterDrop(ctx context.Context, drop error) error {
+	return fmt.Errorf("%w; envd process stream had dropped: %w", ctx.Err(), drop)
+}
+
+// StreamGapError reports a process that ran to its end while its output stream
+// was detached at least once (#3047). Connect does not replay what the process
+// wrote while detached, so the captured output is incomplete and must not be
+// read as the process's output. ProcessErr is the process's own result, nil
+// for a zero exit. It is deliberately not unwrapped: a caller that cannot
+// recover the output another way must fail rather than trust an exit status
+// paired with output that is missing parts. Remote Exec recovers it from the
+// sandbox and then returns ProcessErr.
+type StreamGapError struct {
+	PID        int
+	Gaps       int
+	ProcessErr error
+}
+
+func (e *StreamGapError) Error() string {
+	message := fmt.Sprintf("envd process %d finished, but its output stream was detached %d time(s) and Connect does not replay output written while detached, so the captured output is incomplete", e.PID, e.Gaps)
+	if e.ProcessErr != nil {
+		message += "; process result: " + e.ProcessErr.Error()
+	}
+	return message
 }
 
 // processStream is one envd process as seen across its Start stream and the
 // Connect streams that reattach to it (#3047). Output the process wrote while
-// no stream was attached is lost, because Connect does not replay it; a
-// line-oriented consumer sees at most one spliced line at each gap.
+// no stream was attached is lost, because Connect does not replay it; gaps
+// counts the reattaches, so the result can say so.
 type processStream struct {
 	request    StartRequest
 	stdout     outputTail
 	stderr     outputTail
 	pid        int
 	ended      bool
-	terminal   bool
+	gaps       int
 	processEnd endEvent
 }
 
@@ -501,11 +553,10 @@ func (e *Envd) consume(p *processStream, reader io.Reader, method string) error 
 			return e.errorf(nil, "envd %s returned an unsupported compressed Connect frame", method)
 		}
 		if flag&connectEndStreamFlag != 0 {
-			p.terminal = true
 			if detail := strings.TrimSpace(string(data)); detail != "" && detail != "{}" {
 				return e.errorf(nil, "envd %s terminal error: %s", method, detail)
 			}
-			break
+			return nil
 		}
 		if flag != 0 {
 			return e.errorf(nil, "envd %s returned unsupported Connect frame flags %d", method, flag)
@@ -566,91 +617,87 @@ func (e *Envd) consume(p *processStream, reader io.Reader, method string) error 
 			return e.errorf(nil, "envd %s returned an unknown process event", method)
 		}
 	}
-	if !p.terminal {
-		return &streamDropError{err: e.errorf(nil, "envd %s stream ended without a terminal frame", method)}
-	}
-	return nil
+	return &streamDropError{err: e.errorf(nil, "envd %s stream ended without a terminal frame", method)}
 }
 
 // reattach connects to p's process after its stream dropped with cause. It
 // retries a failed request or a gateway answer with backoff until the reattach
-// window closes, then reads the new stream. It returns that stream's outcome:
-// nil, another drop (which the caller reattaches again), or a final error.
+// window closes, then reads the new stream. Every wait and every handshake,
+// including a failed one's error body, is bounded by what is left of the
+// window; an established stream is not. It returns that stream's outcome: nil,
+// another drop (which the caller reattaches again), or a final error.
 func (e *Envd) reattach(ctx context.Context, p *processStream, cause error) error {
 	deadline := time.Now().Add(e.reattachWindow)
 	delay := e.reattachBackoff
 	if delay <= 0 {
 		delay = defaultEnvdReattachBackoff
 	}
+	var lastErr error
 	for {
-		timer := time.NewTimer(delay)
+		timer := time.NewTimer(min(delay, max(time.Until(deadline), 0)))
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			return cause
+			return canceledAfterDrop(ctx, cause)
 		case <-timer.C:
 		}
-		body, cancel, retryable, err := e.connect(ctx, p.pid)
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return e.errorf(nil, "%v; reattach to process %d gave up after %s: %v", cause, p.pid, e.reattachWindow, lastErr)
+		}
+		body, cancel, retryable, err := e.connect(ctx, p.pid, min(e.requestTimeout, remaining))
 		if err == nil {
+			p.gaps++
 			err = e.consume(p, body, "Connect")
 			body.Close()
 			cancel()
 			return err
 		}
 		if ctx.Err() != nil {
-			return cause
+			return canceledAfterDrop(ctx, cause)
 		}
-		delay = min(delay*2, maxEnvdReattachBackoff)
-		if !retryable || !time.Now().Add(delay).Before(deadline) {
+		if !retryable {
 			return e.errorf(nil, "%v; reattach to process %d failed: %v", cause, p.pid, err)
 		}
+		lastErr = err
+		delay = min(delay*2, maxEnvdReattachBackoff)
 	}
 }
 
-// connect opens a Connect stream to a running process (#3047). Like Start, it
-// bounds only the response-header handshake. retryable reports whether the
-// failure was the transport or a gateway answer, which a restarting provider
-// proxy produces, rather than an answer about the process.
-func (e *Envd) connect(ctx context.Context, pid int) (body io.ReadCloser, cancel context.CancelFunc, retryable bool, err error) {
+// connect opens a Connect stream to a running process (#3047). bound limits the
+// handshake, including a failed answer's error body; an established stream is
+// not limited. retryable reports whether the failure was the transport, a
+// gateway answer or the bound, which a restarting provider proxy produces,
+// rather than an answer about the process.
+func (e *Envd) connect(ctx context.Context, pid int, bound time.Duration) (body io.ReadCloser, cancel context.CancelFunc, retryable bool, err error) {
 	payload, err := json.Marshal(struct {
 		Process processSelector `json:"process"`
 	}{Process: processSelector{PID: pid}})
 	if err != nil {
 		return nil, nil, false, e.errorf(err, "encode envd Connect request")
 	}
-	endpoint, err := e.endpoint("/process.Process/Connect")
+	resp, timer, cancel, err := e.openProcessStream(ctx, "Connect", connectFrame(0, payload), bound)
 	if err != nil {
-		return nil, nil, false, err
-	}
-	requestCtx, cancel := context.WithCancel(ctx)
-	req, err := http.NewRequestWithContext(requestCtx, http.MethodPost, endpoint, bytes.NewReader(connectFrame(0, payload)))
-	if err != nil {
-		cancel()
-		return nil, nil, false, e.errorf(err, "build envd Connect request")
-	}
-	e.authenticate(req)
-	req.Header.Set("Content-Type", connectProtocolMediaType)
-	req.Header.Set("Accept", connectProtocolMediaType)
-	req.Header.Set("connect-protocol-version", "1")
-
-	handshake := time.AfterFunc(e.requestTimeout, cancel)
-	resp, err := e.httpClient.Do(req)
-	handshake.Stop()
-	if err != nil {
-		cancel()
-		return nil, nil, true, e.errorf(err, "envd Connect request failed")
+		return nil, nil, true, err
 	}
 	if resp.StatusCode != http.StatusOK {
 		data, _, _ := readProviderResponseBody(resp.Body)
+		timer.Stop()
 		resp.Body.Close()
 		cancel()
 		retryable := resp.StatusCode == http.StatusRequestTimeout || resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= http.StatusInternalServerError
 		return nil, nil, retryable, e.errorf(nil, "envd Connect returned HTTP %d: %s", resp.StatusCode, data)
 	}
 	if err := requireConnectMediaType(resp.Header); err != nil {
+		timer.Stop()
 		resp.Body.Close()
 		cancel()
 		return nil, nil, false, e.errorf(err, "envd Connect response has the wrong codec")
+	}
+	if !timer.Stop() {
+		resp.Body.Close()
+		cancel()
+		return nil, nil, true, e.errorf(context.DeadlineExceeded, "envd Connect handshake timed out")
 	}
 	return resp.Body, cancel, true, nil
 }

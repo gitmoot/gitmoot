@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -94,6 +95,17 @@ func startReattachTest(t *testing.T, ctx context.Context, s *reattachTestServer,
 	return output.String(), s.connects.Load(), err
 }
 
+// requireGap asserts err reports a process that ended while its stream had
+// been detached gaps times, with processErr as its own result.
+func requireGap(t *testing.T, err error, gaps int) *StreamGapError {
+	t.Helper()
+	var gap *StreamGapError
+	if !errors.As(err, &gap) || gap.PID != 42 || gap.Gaps != gaps {
+		t.Fatalf("Wait = %v; want a StreamGapError for pid 42 after %d gap(s)", err, gaps)
+	}
+	return gap
+}
+
 func TestEnvdReattachesToRunningProcessAfterStreamDrop(t *testing.T) {
 	t.Parallel()
 	s := &reattachTestServer{
@@ -101,11 +113,33 @@ func TestEnvdReattachesToRunningProcessAfterStreamDrop(t *testing.T) {
 		connect: func(w http.ResponseWriter, _ int32) bool { connectAndFinish(t, w); return false },
 	}
 	output, connects, err := startReattachTest(t, context.Background(), s, nil)
-	if err != nil {
-		t.Fatalf("Wait = %v; want the reattached process result", err)
+	if gap := requireGap(t, err, 1); gap.ProcessErr != nil {
+		t.Fatalf("gap process result = %v; want the zero exit", gap.ProcessErr)
 	}
 	if output != "before-after" || connects != 1 {
 		t.Fatalf("output %q after %d Connect calls; want before-after after 1", output, connects)
+	}
+}
+
+// A process reattached after a gap may have written its decisive output while
+// detached, so even a zero exit is not reported as success (#3047 review).
+func TestEnvdReportsAGapEvenWhenTheProcessExitsNonZero(t *testing.T) {
+	t.Parallel()
+	s := &reattachTestServer{
+		start: startThenDrop(t),
+		connect: func(w http.ResponseWriter, _ int32) bool {
+			writeConnectTestFrame(t, w, 0, `{"event":{"end":{"exitCode":3,"exited":true,"status":"exit status 3"}}}`)
+			writeConnectTestFrame(t, w, connectEndStreamFlag, `{}`)
+			return false
+		},
+	}
+	_, _, err := startReattachTest(t, context.Background(), s, nil)
+	var exit *ExitError
+	if gap := requireGap(t, err, 1); !errors.As(gap.ProcessErr, &exit) || exit.Code != 3 {
+		t.Fatalf("gap process result = %v; want exit 3", gap.ProcessErr)
+	}
+	if errors.As(err, &exit) {
+		t.Fatalf("Wait = %v; a gap must not unwrap to a trustworthy exit status", err)
 	}
 }
 
@@ -124,8 +158,56 @@ func TestEnvdReattachRetriesGatewayAnswers(t *testing.T) {
 		},
 	}
 	output, connects, err := startReattachTest(t, context.Background(), s, nil)
-	if err != nil || output != "before-after" || connects != 3 {
-		t.Fatalf("Wait = %v, output %q after %d Connect calls; want success after 3", err, output, connects)
+	requireGap(t, err, 1)
+	if output != "before-after" || connects != 3 {
+		t.Fatalf("output %q after %d Connect calls; want before-after after 3", output, connects)
+	}
+}
+
+// A gateway that sends its error headers and then stalls the body must not
+// hold Wait past the reattach window (#3047 review).
+func TestEnvdReattachBoundsAStalledGatewayAnswer(t *testing.T) {
+	t.Parallel()
+	release := make(chan struct{})
+	defer close(release) // before the server's Cleanup Close waits on this handler
+	s := &reattachTestServer{
+		start: startThenDrop(t),
+		connect: func(w http.ResponseWriter, _ int32) bool {
+			w.Header().Set("Content-Type", "text/plain")
+			w.WriteHeader(http.StatusBadGateway)
+			w.(http.Flusher).Flush()
+			<-release
+			return false
+		},
+	}
+	began := time.Now()
+	_, _, err := startReattachTest(t, context.Background(), s, func(e *Envd) { e.reattachWindow = 200 * time.Millisecond })
+	if err == nil || !strings.Contains(err.Error(), "reattach to process 42 gave up") {
+		t.Fatalf("Wait = %v; want the reattach to give up", err)
+	}
+	if elapsed := time.Since(began); elapsed > 2*time.Second {
+		t.Fatalf("Wait took %s; want it bounded by the 200ms reattach window", elapsed)
+	}
+}
+
+// A backoff longer than the window is cut to the window, and no Connect is
+// attempted once it has closed (#3047 review).
+func TestEnvdReattachDoesNotConnectAfterTheWindowCloses(t *testing.T) {
+	t.Parallel()
+	s := &reattachTestServer{
+		start:   startThenDrop(t),
+		connect: func(w http.ResponseWriter, _ int32) bool { connectAndFinish(t, w); return false },
+	}
+	began := time.Now()
+	_, connects, err := startReattachTest(t, context.Background(), s, func(e *Envd) {
+		e.reattachWindow = 50 * time.Millisecond
+		e.reattachBackoff = time.Hour
+	})
+	if err == nil || connects != 0 {
+		t.Fatalf("Wait = %v after %d Connect calls; want no Connect once the window closed", err, connects)
+	}
+	if elapsed := time.Since(began); elapsed > 2*time.Second {
+		t.Fatalf("Wait took %s; want the backoff cut to the 50ms window", elapsed)
 	}
 }
 
@@ -154,8 +236,8 @@ func TestEnvdReattachGivesUpWhenWindowCloses(t *testing.T) {
 		},
 	}
 	_, connects, err := startReattachTest(t, context.Background(), s, func(e *Envd) { e.reattachWindow = 50 * time.Millisecond })
-	if err == nil || !strings.Contains(err.Error(), "read envd Start stream") || !strings.Contains(err.Error(), "reattach to process 42 failed") || !strings.Contains(err.Error(), "HTTP 503") {
-		t.Fatalf("Wait = %v; want the original drop and the last reattach failure", err)
+	if err == nil || !strings.Contains(err.Error(), "read envd Start stream") || !strings.Contains(err.Error(), "reattach to process 42 gave up") {
+		t.Fatalf("Wait = %v; want the original drop and the reattach giving up", err)
 	}
 	if connects < 2 {
 		t.Fatalf("Connect calls = %d; want retries inside the window", connects)
@@ -232,7 +314,7 @@ func TestEnvdReattachStopsWhenContextIsCancelled(t *testing.T) {
 		},
 	}
 	_, connects, err := startReattachTest(t, ctx, s, nil)
-	if err == nil || strings.Contains(err.Error(), "reattach to process") || connects != 1 {
-		t.Fatalf("Wait = %v after %d Connect calls; want the original drop once the run is cancelled", err, connects)
+	if !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), "read envd Start stream") || strings.Contains(err.Error(), "reattach to process") || connects != 1 {
+		t.Fatalf("Wait = %v after %d Connect calls; want the cancellation, keeping the original drop", err, connects)
 	}
 }
