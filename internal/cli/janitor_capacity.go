@@ -492,8 +492,13 @@ func janitorPressureQueuedDispatch(ctx context.Context, worker jobWorker, jobs [
 		if payload, perr := daemonJobPayload(job); perr == nil {
 			repo = payload.Repo
 			if job.Type == "review" {
-				backend, remoteConfig, resolveErr := worker.resolveExecutionBackendForJob(job, payload)
-				if resolveErr == nil {
+				// A repository checks route (#2316) moves the review at claim
+				// (routeReviewChecks), after this step, so a review queued before
+				// the route existed carries no backend yet. Measure it as the route
+				// will run it, or it is held for local space it never uses (#3042).
+				if route, routed, routeErr := loadReviewChecksRoute(paths, repo); routeErr == nil && routed {
+					sourceOnly = !config.IsSandboxdProvider(route.Provider)
+				} else if backend, remoteConfig, resolveErr := worker.resolveExecutionBackendForJob(job, payload); resolveErr == nil {
 					sourceOnly = backend == execbackend.Remote && !config.IsSandboxdProvider(remoteConfig.Provider)
 				}
 			}
