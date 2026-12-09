@@ -26,11 +26,11 @@ func TestRemoteCapQueueServesTheOldestLiveWaiterFirst(t *testing.T) {
 	}
 
 	q := newRemoteCapQueue()
-	q.wait("anysandbox", "old", t0, t0)
-	q.wait("anysandbox", "young", t0.Add(20*time.Minute), t0.Add(20*time.Minute))
-	q.wait("e2b", "other-provider", t0.Add(-time.Hour), t0.Add(20*time.Minute))
+	q.wait("anysandbox", "old", t0)
+	q.wait("anysandbox", "young", t0.Add(20*time.Minute))
+	q.wait("e2b", "other-provider", t0.Add(20*time.Minute))
 	now := t0.Add(20*time.Minute + 10*time.Second)
-	q.wait("anysandbox", "old", t0.Add(19*time.Minute), now) // a renewal keeps the first place
+	q.wait("anysandbox", "old", now) // a renewal keeps the first place
 	if got := headroomFor(q, "anysandbox", "old", now); got != 0 {
 		t.Fatalf("oldest waiter must leave room for %d, want 0", got)
 	}
@@ -63,7 +63,7 @@ func TestRemoteCapQueueServesTheOldestLiveWaiterFirst(t *testing.T) {
 	release()
 
 	// An expired place is not revived by a claim.
-	q.wait("anysandbox", "lapsed", t0, t0)
+	q.wait("anysandbox", "lapsed", t0)
 	q.claim("anysandbox", "lapsed", t0.Add(window+time.Second), window)
 	if got := headroomFor(q, "anysandbox", "newcomer", t0.Add(window+2*time.Second)); got != 0 {
 		t.Fatalf("a claim revived an expired place: newcomer leaves %d, want 0", got)
@@ -71,28 +71,41 @@ func TestRemoteCapQueueServesTheOldestLiveWaiterFirst(t *testing.T) {
 
 	// A worker whose own place expired while it stalled does not reserve
 	// ahead of a live waiter that refused after it.
-	q.wait("anysandbox", "stalled", t0, t0)
+	q.wait("anysandbox", "stalled", t0)
 	q.claim("anysandbox", "stalled", t0, window)
 	resumed := t0.Add(remoteCapClaimHoldBound + 5*time.Minute)
-	q.wait("anysandbox", "live", t0.Add(5*time.Minute), resumed)
+	q.wait("anysandbox", "live", resumed)
 	if got := headroomFor(q, "anysandbox", "stalled", resumed); got != 1 {
 		t.Fatalf("a stalled worker's expired place left room for %d, want 1 (the live waiter)", got)
 	}
 }
 
-// #3079 r3: a review that moves to another provider waits only in that
-// provider's line; its old place no longer holds back the old provider.
+// #3079 r3/r5: a review that moves to another provider waits only in that
+// provider's line; its old place no longer holds back the old provider, from
+// its first refusal there or, earlier, from the worker's claim on the new
+// route.
 func TestRemoteCapQueueDropsAPlaceOnAProviderItLeft(t *testing.T) {
 	t0 := time.Date(2026, 12, 9, 14, 0, 0, 0, time.UTC)
-	q := newRemoteCapQueue()
-	q.wait("anysandbox", "mover", t0, t0)
 	moved := t0.Add(time.Minute)
-	q.wait("e2b", "mover", moved, moved)
-	headroom := -1
-	stop := errors.New("probe")
-	_ = q.reserve("anysandbox", "newcomer", moved, 2*time.Minute, func(h int) error { headroom = h; return stop })
-	if headroom != 0 {
-		t.Fatalf("a review that moved to e2b still holds %d anysandbox places, want 0", headroom)
+	headroomOnAnysandbox := func(q *remoteCapQueue) int {
+		t.Helper()
+		headroom := -1
+		stop := errors.New("probe")
+		_ = q.reserve("anysandbox", "newcomer", moved, 2*time.Minute, func(h int) error { headroom = h; return stop })
+		return headroom
+	}
+	refused := newRemoteCapQueue()
+	refused.wait("anysandbox", "mover", t0)
+	refused.wait("e2b", "mover", moved)
+	if got := headroomOnAnysandbox(refused); got != 0 {
+		t.Fatalf("a review refused on e2b still holds %d anysandbox places, want 0", got)
+	}
+	claimed := newRemoteCapQueue()
+	claimed.wait("anysandbox", "mover", t0)
+	release := claimed.claim("e2b", "mover", moved, 2*time.Minute)
+	defer release()
+	if got := headroomOnAnysandbox(claimed); got != 0 {
+		t.Fatalf("a review claimed on e2b still holds %d anysandbox places, want 0", got)
 	}
 }
 
@@ -103,7 +116,7 @@ func TestProvisionedReviewLeavesItsOldProvidersLine(t *testing.T) {
 	const old, jobID = "reroute-old-cloud", "rerouted-review"
 	ctx, worker := queuedListingFixture(t, 0, 0)
 	now := time.Now()
-	remoteCapWaiters.wait(old, jobID, now, now)
+	remoteCapWaiters.wait(old, jobID, now)
 	t.Cleanup(func() { remoteCapWaiters.leaveAll(jobID) })
 	worker.clearRemoteReviewCapWait(ctx, db.Job{ID: jobID}, "reroute-new-cloud")
 	headroom := -1
@@ -125,7 +138,7 @@ func TestLedgerProvisionLeavesTheLastSlotToAnOlderWaiter(t *testing.T) {
 	}
 	backend.capQueue = newRemoteCapQueue()
 	now := time.Now()
-	backend.capQueue.wait(e2bAttemptProvider, "job-waiting", now.Add(-time.Hour), now)
+	backend.capQueue.wait(e2bAttemptProvider, "job-waiting", now)
 	if _, err := backend.Provision(ctx, execbackend.JobScope{JobID: "job-new", TTL: time.Hour}); !db.IsExecBackendCapRefusal(err) {
 		t.Fatalf("newcomer provision err = %v, want a cap refusal leaving the slot to the waiter", err)
 	}

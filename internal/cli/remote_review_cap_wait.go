@@ -109,7 +109,7 @@ func (w jobWorker) waitForRemoteReviewCapacity(ctx context.Context, job db.Job, 
 	// Sandboxd reservations do not consume cloud places, so their waits stay
 	// out of the queue.
 	if !sandboxd {
-		remoteCapWaiters.wait(provider, job.ID, now, now)
+		remoteCapWaiters.wait(provider, job.ID, now)
 	} else {
 		remoteCapWaiters.leaveAll(job.ID)
 	}

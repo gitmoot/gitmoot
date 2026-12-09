@@ -46,11 +46,11 @@ func newRemoteCapQueue() *remoteCapQueue {
 	return &remoteCapQueue{waiters: map[string]map[string]*remoteCapWaiter{}}
 }
 
-// wait records a cap refusal of jobID on provider. The first refusal on
-// provider sets the place in line; later ones only renew it. A job waits in
-// one line: a place it held on another provider is dropped, since it no
-// longer competes there.
-func (q *remoteCapQueue) wait(provider, jobID string, since, now time.Time) {
+// wait records a cap refusal of jobID on provider at the given instant. The
+// first refusal on provider sets the place in line; later ones only renew it.
+// A job waits in one line: a place it held on another provider is dropped,
+// since it no longer competes there.
+func (q *remoteCapQueue) wait(provider, jobID string, at time.Time) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	for other, byJob := range q.waiters {
@@ -65,19 +65,25 @@ func (q *remoteCapQueue) wait(provider, jobID string, since, now time.Time) {
 	}
 	waiter := byJob[jobID]
 	if waiter == nil {
-		waiter = &remoteCapWaiter{since: since}
+		waiter = &remoteCapWaiter{since: at}
 		byJob[jobID] = waiter
 	}
-	waiter.lastRefusal = now
+	waiter.lastRefusal = at
 }
 
 // claim holds jobID's place while its worker prepares the source and reaches
 // the reservation, up to remoteCapClaimHoldBound; release ends the hold. A job
 // with no live place is unaffected, and an expired place is dropped rather
-// than reclaimed.
+// than reclaimed. The claim is where a rerouted review's new provider takes
+// effect, so its places on every other provider are dropped here.
 func (q *remoteCapQueue) claim(provider, jobID string, now time.Time, window time.Duration) (release func()) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	for other, byJob := range q.waiters {
+		if other != provider {
+			delete(byJob, jobID)
+		}
+	}
 	waiter := q.waiters[provider][jobID]
 	if waiter == nil {
 		return func() {}
