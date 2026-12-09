@@ -30,9 +30,6 @@ func (e Engine) HandlePullRequestOpened(ctx context.Context, event PullRequestEv
 	if err != nil {
 		return err
 	}
-	if taskID == "" {
-		taskID = event.TaskID
-	}
 	if err := e.ensureAgentAllowed(ctx, JobRequest{
 		Agent:  event.LeadAgent,
 		Action: "implement",

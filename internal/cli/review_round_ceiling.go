@@ -2,13 +2,41 @@ package cli
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"strings"
+	"time"
 
 	"github.com/gitmoot/gitmoot/internal/config"
 	"github.com/gitmoot/gitmoot/internal/db"
 	"github.com/gitmoot/gitmoot/internal/workflow"
 )
+
+// attachOnlyPastRoundCeiling serves a request the round ceiling refused
+// (#3086) without publishing or replacing a claim: it attaches to a review
+// another request already holds for this subject, as a losing requester
+// would, and is refused when there is none to attach to or the holder is
+// gone. A superseding request always creates a review, so it is refused.
+func attachOnlyPastRoundCeiling(ctx context.Context, store *db.Store, output reviewRequestOutput, subjectKey string, opts reviewRequestOptions, refusal error) (reviewRequestOutput, error) {
+	if opts.supersede != "" {
+		return reviewRequestOutput{}, refusal
+	}
+	claim, err := store.GetReviewRequest(ctx, subjectKey)
+	if errors.Is(err, sql.ErrNoRows) {
+		return reviewRequestOutput{}, refusal
+	}
+	if err != nil {
+		return reviewRequestOutput{}, err
+	}
+	attach, takeover, err := resolveLostReviewClaim(ctx, store, claim, time.Now().UTC())
+	if err != nil {
+		return reviewRequestOutput{}, err
+	}
+	if takeover {
+		return reviewRequestOutput{}, refusal
+	}
+	return finishReviewAttach(ctx, store, output, attach, claim, opts)
+}
 
 // reviewRoundCeilingCheck refuses a pre-merge review request whose round is
 // past the repository's review round ceiling, stop_round + 2 (#3086), unless

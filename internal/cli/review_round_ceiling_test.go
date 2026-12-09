@@ -52,6 +52,31 @@ func TestReviewRequestPastTheRoundCeilingNeedsAReason(t *testing.T) {
 	if jobs, err := store.ListJobs(ctx); err != nil || len(jobs) != 3 {
 		t.Fatalf("jobs after the refusal = %d (err %v), want only the 3 prior reviews", len(jobs), err)
 	}
+	// A refused request never publishes a claim another requester could
+	// attach to: a claim whose review ended without a verdict, which a
+	// request creating a review would take over, stays as it was.
+	deadPayload, err := json.Marshal(workflow.JobPayload{Repo: "owner/repo", PullRequest: 12, HeadSHA: head})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CreateJobWithEvent(ctx, db.Job{ID: "dead-review", Agent: "reviewer", Type: "review",
+		State: string(workflow.JobFailed), Payload: string(deadPayload)}, db.JobEvent{Kind: string(workflow.JobFailed)}); err != nil {
+		t.Fatal(err)
+	}
+	purpose := db.ReviewRequestPurpose("", false, "")
+	subjectKey, err := db.ReviewRequestSubjectKey("owner/repo", 12, head, purpose)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, won, err := store.ClaimReviewRequest(ctx, subjectKey, "dead-review", purpose, "other", db.ReviewRequestOwner{}); err != nil || !won {
+		t.Fatalf("seed stale claim: won %v err %v", won, err)
+	}
+	if _, failure := runReviewRequestJSON(t, args...); !strings.Contains(failure, "--beyond-round-ceiling") {
+		t.Fatalf("request over a stale claim = %q, want the ceiling refusal", failure)
+	}
+	if claim, err := store.GetReviewRequest(ctx, subjectKey); err != nil || claim.JobID != "dead-review" {
+		t.Fatalf("stale claim after the refusal = %+v (err %v), want it untouched on dead-review", claim, err)
+	}
 	output, failure := runReviewRequestJSON(t, append(args, "--beyond-round-ceiling", "redesigned the parser")...)
 	if failure != "" {
 		t.Fatal(failure)
