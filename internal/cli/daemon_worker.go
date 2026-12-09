@@ -350,6 +350,25 @@ func (w jobWorker) currentRemoteReviewDelivery(ctx context.Context, job db.Job, 
 	return current, fresh, true, nil
 }
 
+// errReviewLaneReselect is a scheduler-admitted review whose checks route
+// moved it to another lane before it ran (#3048). It was never claimed and
+// stays queued; the dispatcher restores any pool-isolation payload and leaves
+// the job to the next selection.
+var errReviewLaneReselect = errors.New("checks routing moved the review to another lane")
+
+type schedulerLaneAdmissionKey struct{}
+
+// withSchedulerLaneAdmission marks ctx as a scheduler delivery: the job was
+// admitted against the lane its scan recorded.
+func withSchedulerLaneAdmission(ctx context.Context) context.Context {
+	return context.WithValue(ctx, schedulerLaneAdmissionKey{}, true)
+}
+
+func schedulerLaneAdmitted(ctx context.Context) bool {
+	admitted, _ := ctx.Value(schedulerLaneAdmissionKey{}).(bool)
+	return admitted
+}
+
 func (w jobWorker) run(ctx context.Context, job db.Job) (returnErr error) {
 	// Registered first so it runs last: after the capacity monitor stops and
 	// every cleanup defer, a run this worker claimed must not stay running.
@@ -385,10 +404,11 @@ func (w jobWorker) run(ctx context.Context, job db.Job) (returnErr error) {
 	// remote provider's or the host's. A route refreshed since onto another
 	// lane (a changed checks_provider, a route added or removed) would run
 	// past that lane's admission, so the job stays queued and the next
-	// selection admits it on its own lane.
-	if lane := queuedJobRemoteLane(job); lane != scannedLane {
+	// selection admits it on its own lane. A caller that admitted no lane
+	// (run start) delivers it as routed.
+	if lane := queuedJobRemoteLane(job); lane != scannedLane && schedulerLaneAdmitted(ctx) {
 		writeLine(w.Stdout, "job %s: checks routing moved it from lane %q to %q; returned to selection", job.ID, scannedLane, lane)
-		return nil
+		return fmt.Errorf("%w: job %s moved from lane %q to %q", errReviewLaneReselect, job.ID, scannedLane, lane)
 	}
 	job, payload, owned, err = w.applyReviewModelCooldown(ctx, job, payload)
 	if err != nil {

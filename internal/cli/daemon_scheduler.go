@@ -2782,13 +2782,13 @@ func runQueuedJobsForRepo(ctx context.Context, worker jobWorker, limit int, repo
 				defer wg.Done()
 				defer worker.dispatchedReviews.release(job.ID)
 				defer worker.Admission.Release(job.ID)
-				errs <- worker.run(ctx, job)
+				errs <- worker.run(withSchedulerLaneAdmission(ctx), job)
 			}()
 		}
 		wg.Wait()
 		close(errs)
 		for err := range errs {
-			if err != nil && !errors.Is(err, errRuntimeSessionBusy) {
+			if err != nil && !errors.Is(err, errRuntimeSessionBusy) && !errors.Is(err, errReviewLaneReselect) {
 				return err
 			}
 		}
@@ -3307,7 +3307,9 @@ func runQueuedJobsForRepoPoolTracked(ctx context.Context, worker jobWorker, limi
 		// removal) so its next dispatch re-evaluates cleanly instead of
 		// preflight-failing terminally on a reaped path. Done before tracker.end
 		// so no other selector can re-dispatch it mid-restore.
-		if f.payloadBeforeIsolation != "" && errors.Is(f.err, errRuntimeSessionBusy) {
+		// A review returned to lane selection (#3048) is restored the same
+		// way; the next scan derives its route again from the configuration.
+		if f.payloadBeforeIsolation != "" && (errors.Is(f.err, errRuntimeSessionBusy) || errors.Is(f.err, errReviewLaneReselect)) {
 			_ = worker.Store.UpdateJobPayload(context.WithoutCancel(ctx), f.jobID, f.payloadBeforeIsolation)
 		} else if f.payloadBeforeIsolation != "" {
 			// Operational-blocker deferral (#532) × pool isolation: a deferred job
@@ -3336,7 +3338,7 @@ func runQueuedJobsForRepoPoolTracked(ctx context.Context, worker jobWorker, limi
 		if f.worktreePath != "" && f.repoCheckout != "" {
 			_ = jobGitClient(f.repoCheckout, f.runner).RemoveWorktreeForce(context.WithoutCancel(ctx), f.worktreePath)
 		}
-		if f.err != nil && firstErr == nil && !errors.Is(f.err, errRuntimeSessionBusy) {
+		if f.err != nil && firstErr == nil && !errors.Is(f.err, errRuntimeSessionBusy) && !errors.Is(f.err, errReviewLaneReselect) {
 			firstErr = f.err
 		}
 		// A job that bounced busy must not be re-selected/re-dispatched again in
@@ -3348,6 +3350,12 @@ func runQueuedJobsForRepoPoolTracked(ctx context.Context, worker jobWorker, limi
 			if f.runtimeKey != "" {
 				bouncedBusyRuntimes[f.runtimeKey] = true
 			}
+		}
+		// A review returned to lane selection (#3048) waits for the next
+		// invocation, whose scan admits it on its new lane; siblings on its
+		// runtime are not held back.
+		if errors.Is(f.err, errReviewLaneReselect) {
+			bouncedBusy[f.jobID] = true
 		}
 	}
 
@@ -3723,7 +3731,7 @@ func runPoolJobRecovered(ctx context.Context, worker jobWorker, job db.Job) (err
 			err = fmt.Errorf("pool worker panicked on job %s: %v", job.ID, r)
 		}
 	}()
-	return worker.run(ctx, job)
+	return worker.run(withSchedulerLaneAdmission(ctx), job)
 }
 
 // poolIsolationEligible reports whether a queued job blocked by a contended

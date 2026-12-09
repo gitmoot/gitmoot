@@ -1713,7 +1713,7 @@ func dispatchQueuedJobsTracked(ctx context.Context, worker jobWorker, limit int,
 			defer worker.dispatchedReviews.release(job.ID)
 			defer worker.Admission.Release(job.ID)
 			err := runPoolJobRecovered(runCtx, worker, job)
-			if err != nil && !errors.Is(err, errRuntimeSessionBusy) && !errors.Is(err, context.Canceled) {
+			if err != nil && !errors.Is(err, errRuntimeSessionBusy) && !errors.Is(err, errReviewLaneReselect) && !errors.Is(err, context.Canceled) {
 				tracker.recordErr(repoFilter, err)
 			}
 		}()

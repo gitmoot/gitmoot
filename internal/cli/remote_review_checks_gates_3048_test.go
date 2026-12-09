@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"strings"
@@ -331,8 +332,8 @@ func TestWorkerReturnsAReviewWhoseRouteChangedLaneToSelection(t *testing.T) {
 		t.Fatalf("scanned lane = %q; want anysandbox", lane)
 	}
 	rewriteRouterPreferConfig(t, f, "checks_provider = \"anysandbox\"\n"+routerPreferLine, "checks_provider = \"e2b\"\nchecks_template = \"swift-tmpl\"\n")
-	if err := f.worker.run(f.ctx, scanned); err != nil {
-		t.Fatal(err)
+	if err := f.worker.run(withSchedulerLaneAdmission(f.ctx), scanned); !errors.Is(err, errReviewLaneReselect) {
+		t.Fatalf("run = %v; want the review returned to lane selection", err)
 	}
 	stored, err := f.store.GetJob(f.ctx, f.job.ID)
 	if err != nil {
@@ -345,25 +346,55 @@ func TestWorkerReturnsAReviewWhoseRouteChangedLaneToSelection(t *testing.T) {
 
 // #3048 review round 4: a review admitted on a host slot whose route was
 // added before it ran goes back to selection rather than running past the
-// remote lane's admission.
+// remote lane's admission. Round 5: only a scheduler delivery does; run start
+// admitted no lane and delivers the review as routed, as on main.
 func TestWorkerReturnsAHostAdmittedReviewNowRoutedRemoteToSelection(t *testing.T) {
+	for _, scheduled := range []bool{true, false} {
+		t.Run(fmt.Sprintf("scheduled=%t", scheduled), func(t *testing.T) {
+			f := newRouterPreferFixture(t)
+			unscanned, err := f.store.GetJob(f.ctx, f.job.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if lane := queuedJobRemoteLane(unscanned); lane != "" {
+				t.Fatalf("fixture lane = %q; want a host-admitted review", lane)
+			}
+			ctx := f.ctx
+			if scheduled {
+				ctx = withSchedulerLaneAdmission(ctx)
+			}
+			runErr := f.worker.run(ctx, unscanned)
+			stored, err := f.store.GetJob(f.ctx, f.job.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if queuedJobRemoteLane(stored) != config.RemoteExecProviderAnySandbox {
+				t.Fatalf("lane after a route was added = %q; want anysandbox", queuedJobRemoteLane(stored))
+			}
+			returned := errors.Is(runErr, errReviewLaneReselect) && stored.State == string(workflow.JobQueued)
+			if returned != scheduled {
+				t.Fatalf("scheduled=%t: run = %v, state %q; want returned to selection only for a scheduler delivery", scheduled, runErr, stored.State)
+			}
+		})
+	}
+}
+
+// #3048 review round 5: a scan under a removed route does not write a route
+// fixed at dispatch either; its router preference is the worker's to clear.
+func TestDispatchScanLeavesAFixedRouteUnwrittenWhenTheRouteIsRemoved(t *testing.T) {
 	f := newRouterPreferFixture(t)
-	unscanned, err := f.store.GetJob(f.ctx, f.job.ID)
+	_, payload := scanStoredJob3048(t, f)
+	payload.ReviewChecksRouteDerived = false
+	encoded, err := json.Marshal(payload)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if lane := queuedJobRemoteLane(unscanned); lane != "" {
-		t.Fatalf("fixture lane = %q; want a host-admitted review", lane)
-	}
-	if err := f.worker.run(f.ctx, unscanned); err != nil {
+	if err := f.store.UpdateJobPayload(f.ctx, f.job.ID, string(encoded)); err != nil {
 		t.Fatal(err)
 	}
-	stored, err := f.store.GetJob(f.ctx, f.job.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if stored.State != string(workflow.JobQueued) || queuedJobRemoteLane(stored) != config.RemoteExecProviderAnySandbox {
-		t.Fatalf("review after a route was added: state %q lane %q; want queued on anysandbox", stored.State, queuedJobRemoteLane(stored))
+	rewriteRouterPreferConfig(t, f, routerPreferRoute, "")
+	if stored, _ := scanStoredJob3048(t, f); stored.Payload != string(encoded) {
+		t.Fatalf("scan rewrote a route fixed at dispatch after the route was removed:\n%s", stored.Payload)
 	}
 }
 
