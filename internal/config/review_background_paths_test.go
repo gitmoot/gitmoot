@@ -24,6 +24,12 @@ func TestReviewBackgroundPaths(t *testing.T) {
 		{"escaped string", section + "background_paths = [\"docs/\\u002a\\u002a\"]\n", []string{"docs/**"}, ""},
 		{"spellings agree", section + "background_paths = [\"docs/**\"]\n[repos.\"OWNER/repo\".review]\nbackground_paths = [\"docs/**\"]\n", []string{"docs/**"}, ""},
 		{"spellings disagree", section + "background_paths = [\"docs/**\"]\n[repos.\"OWNER/repo\".review]\nbackground_paths = [\"**\"]\n", nil, "different background_paths"},
+		// #3116: a padded repository name is the same repository, as the
+		// level loader reads it (TestALevelUnderATrimmedRepositoryNameIsKept).
+		{"padded name", "[repos.\"owner/repo \".review]\nbackground_paths = [\"docs/**\"]\n", []string{"docs/**"}, ""},
+		{"padded spelling agrees", section + "background_paths = [\"docs/**\"]\n[repos.\"owner/repo \".review]\nbackground_paths = [\"docs/**\"]\n", []string{"docs/**"}, ""},
+		{"padded spelling disagrees", section + "background_paths = [\"docs/**\"]\n[repos.\"owner/repo \".review]\nbackground_paths = [\"**\"]\n", nil, "different background_paths"},
+		{"padded spelling unreadable", section + "background_paths = [\"docs/**\"]\n[repos.\" owner/repo\".review]\nbackground_paths = []\n", nil, "empty list"},
 		{"not a list", section + "background_paths = \"docs/**\"\n", nil, "want an array"},
 		{"empty list", section + "background_paths = []\n", nil, "empty list"},
 		{"empty element", section + "background_paths = [\"docs/**\", \"\"]\n", nil, "empty glob"},
