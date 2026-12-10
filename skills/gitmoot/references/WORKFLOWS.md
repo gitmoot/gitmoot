@@ -198,8 +198,10 @@ requeued once on E2B: its stream dropped and could not be reattached, the
 cloud ended the stream with the Connect code `unavailable` (Lizard's
 `lizard: unavailable` for a dead sandbox), or a reattach met a cloud that
 answers Connect with `unimplemented` (Lizard does, so the reattach above never
-saves a review there). Only what the sandbox's process stream itself reported
-counts; a command that exited, whatever its output says, is never requeued.
+saves a review there) or `not_found` (it no longer knows the process). Only
+what the reviewer's own process stream reported counts; a reviewer that
+exited, whatever its output says, is never requeued, even when reading its
+output back afterwards fails.
 The job goes back to the queue as a new attempt pinned to E2B, without the
 router preference: neither `remote_provider` nor `checks_provider =
 "anysandbox"` sends it back, and a checks route keeps its template and upload

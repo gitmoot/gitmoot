@@ -78,11 +78,15 @@ func (w jobWorker) requeueRemoteReviewOnE2B(ctx context.Context, job db.Job, pay
 	}
 	// Only the envd client decides that the provider lost the process
 	// (e2b.ProviderLostError): an unrecovered stream drop, a terminal
-	// "unavailable", or a reattach the provider does not implement. Text
-	// anywhere in the delivery message, such as the reviewer's stderr, never
-	// counts.
+	// "unavailable", or a reattach the provider does not implement or no
+	// longer knows the process for. Text anywhere in the delivery message,
+	// such as the reviewer's stderr, never counts. A StreamGapError anywhere
+	// in the chain is the reviewer's own process reporting its end, so a loss
+	// beside it belongs to a later helper (the output replay) and the
+	// reviewer was not lost.
 	var providerLost *e2b.ProviderLostError
-	if !errors.As(cause, &providerLost) {
+	var gap *e2b.StreamGapError
+	if !errors.As(cause, &providerLost) || errors.As(cause, &gap) {
 		return false, nil
 	}
 	lost := payload.ExecProvider
@@ -132,7 +136,8 @@ func (r reviewChecksRoute) withProviderFallback(payload workflow.JobPayload) rev
 	if r.Provider != config.RemoteExecProviderAnySandbox && r.Provider != config.RemoteExecProviderE2B {
 		return r
 	}
-	r.Provider, r.provider, r.RouterPrefer = config.RemoteExecProviderE2B, "", ""
+	r.Provider, r.RouterPrefer = config.RemoteExecProviderE2B, ""
+	r.provider = reviewChecksProviderSelector(r.Provider)
 	return r
 }
 

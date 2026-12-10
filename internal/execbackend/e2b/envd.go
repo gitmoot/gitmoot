@@ -529,6 +529,11 @@ const (
 	// with the Connect error code "unimplemented": it cannot reattach at all,
 	// so the dropped stream that needed it is lost.
 	ProviderLostReattachUnimplemented = "reattach_unimplemented"
+	// ProviderLostProcessGone is a reattach the provider answered with the
+	// Connect error code "not_found": it no longer knows the process, so the
+	// dropped stream cannot be recovered, as with a handshake refused with
+	// HTTP 404.
+	ProviderLostProcessGone = "process_gone"
 )
 
 // ProviderLostError reports a process the provider lost before the process
@@ -708,6 +713,8 @@ func (e *Envd) endStreamError(method string, data []byte) error {
 			return &ProviderLostError{Reason: ProviderLostUnavailable, Err: err}
 		case rpc.Code == "unimplemented" && method == "Connect":
 			return &ProviderLostError{Reason: ProviderLostReattachUnimplemented, Err: err}
+		case rpc.Code == "not_found" && method == "Connect":
+			return &ProviderLostError{Reason: ProviderLostProcessGone, Err: err}
 		}
 		return err
 	}

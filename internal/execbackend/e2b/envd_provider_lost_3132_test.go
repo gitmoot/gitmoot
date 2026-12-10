@@ -63,6 +63,11 @@ func TestEnvdReportsAProcessTheProviderLost3132(t *testing.T) {
 		{
 			name:   "drop and the process is gone",
 			server: &reattachTestServer{start: startThenDrop(t), connect: connectAnswers(`{"error":{"code":"not_found","message":"process with pid 42 not found"}}`)},
+			want:   ProviderLostProcessGone,
+		},
+		{
+			name:   "Start answered not_found",
+			server: &reattachTestServer{start: terminal(`{"error":{"code":"not_found"}}`), connect: finish},
 		},
 		{
 			name:   "terminal internal error",

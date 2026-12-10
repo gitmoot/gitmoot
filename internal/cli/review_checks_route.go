@@ -54,11 +54,16 @@ func reviewChecksRouteFrom(reviewConfig config.ReviewConfig, repo string) (revie
 	if !route.Enabled() {
 		return reviewChecksRoute{}, false, nil
 	}
-	provider := route.Provider
+	return reviewChecksRoute{ReviewChecksRoute: route, repo: repo, provider: reviewChecksProviderSelector(route.Provider)}, true, nil
+}
+
+// reviewChecksProviderSelector is the payload provider a route to provider
+// stores: E2B is stored as none named, every other provider by name.
+func reviewChecksProviderSelector(provider string) string {
 	if provider == config.RemoteExecProviderE2B {
-		provider = ""
+		return ""
 	}
-	return reviewChecksRoute{ReviewChecksRoute: route, repo: repo, provider: provider}, true, nil
+	return provider
 }
 
 func (r reviewChecksRoute) setting() string {

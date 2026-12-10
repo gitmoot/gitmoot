@@ -198,6 +198,11 @@ func TestAnySandboxReviewFailureThatIsNotAProviderLossIsNotRetried3132(t *testin
 		{name: "omp turn error", cause: errors.New("omp turn failed (stopReason error): the model refused the request"), wantState: string(workflow.JobFailed)},
 		{name: "provider loss text in stderr", cause: errors.New("exit status 1: " + providerLossTerminated)},
 		{name: "provider loss cut by the deadline", cause: providerLost(e2b.ProviderLostStreamDropped, fmt.Errorf("read envd Start stream: %w", context.DeadlineExceeded))},
+		// The reviewer exited (its stream reattached and reported the end);
+		// only the helper that reads its output back was lost.
+		{name: "output replay lost after the reviewer exited", cause: fmt.Errorf("%w; reading the sandbox's copy of its output failed: %w",
+			&e2b.StreamGapError{PID: 42, Gaps: 1, ProcessErr: errors.New("exit status 1")},
+			providerLost(e2b.ProviderLostStreamDropped, errors.New("envd Start stream ended without a terminal frame")))},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			f, backend := newProviderLossFixture(t, test.cause)
