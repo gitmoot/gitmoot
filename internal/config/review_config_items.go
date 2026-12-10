@@ -12,14 +12,18 @@ import (
 // reviewTOML is the config file parsed as TOML once, for the review loader
 // and the background_paths reader alike.
 type reviewTOML struct {
-	// decoded is the full decode and doc the structural parse; both are set
-	// only when err is nil.
+	// decoded is the full decode, set when err is nil.
 	decoded map[string]any
-	doc     *tomledit.Document
+	// doc is the structural parse, set when err and docErr are nil.
+	doc *tomledit.Document
 	// err is why the file is not valid TOML. The full decode decides:
 	// tomledit alone accepts some invalid files, such as a header closed by
 	// a stray `]]`, and reads their headers as if they were valid.
 	err error
+	// docErr is why a valid file has no structural parse: tomledit rejects
+	// some valid TOML, such as a multi-line inline table. The decode stays
+	// authoritative for what it decides (levels, background_paths).
+	docErr error
 }
 
 func parseReviewTOML(content []byte) reviewTOML {
@@ -27,10 +31,64 @@ func parseReviewTOML(content []byte) reviewTOML {
 	if _, file.err = toml.Decode(string(content), &file.decoded); file.err != nil {
 		return reviewTOML{err: file.err}
 	}
-	if file.doc, file.err = tomledit.Parse(bytes.NewReader(content)); file.err != nil {
-		return reviewTOML{err: file.err}
-	}
+	file.doc, file.docErr = tomledit.Parse(bytes.NewReader(content))
 	return file
+}
+
+// itemsDeclareKey reports whether any assignment items holds sets key under
+// any TOML spelling of its name (quoted, escaped, dotted) or inside an inline
+// table or array value. Comments and string values never declare it.
+func itemsDeclareKey(items []reviewConfigItem, key string) bool {
+	for _, item := range items {
+		if !item.assigns {
+			continue
+		}
+		if tomlTextNamesKey(item.key+" = 0", key) {
+			return true
+		}
+		if strings.HasPrefix(item.value, "{") || strings.HasPrefix(item.value, "[") {
+			if tomlTextNamesKey("x = "+item.value, key) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// tomlTextNamesKey decodes one assignment and reports whether it names key.
+// Text that does not decode on its own is judged by whether it contains key,
+// so an unreadable spelling fails closed.
+func tomlTextNamesKey(text, key string) bool {
+	var decoded map[string]any
+	if _, err := toml.Decode(text, &decoded); err != nil {
+		return strings.Contains(text, key)
+	}
+	return valueNamesKey(decoded, key)
+}
+
+// valueNamesKey reports whether key names any table entry inside v.
+func valueNamesKey(v any, key string) bool {
+	switch v := v.(type) {
+	case map[string]any:
+		for k, sub := range v {
+			if k == key || valueNamesKey(sub, key) {
+				return true
+			}
+		}
+	case []map[string]any:
+		for _, sub := range v {
+			if valueNamesKey(sub, key) {
+				return true
+			}
+		}
+	case []any:
+		for _, sub := range v {
+			if valueNamesKey(sub, key) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // reviewConfigItem is one table header or one assignment of the config file,
@@ -48,11 +106,12 @@ type reviewConfigItem struct {
 // reviewConfigItems splits content into the headers and assignments the
 // review loader reads. A valid TOML file is split at TOML's own boundaries:
 // a multi-line string or array is one value, so text inside it is never read
-// as a header or an assignment (#3090). Only an invalid file keeps the
-// line-by-line reading the loader has always given it, so one typo does not
-// reset every review setting.
+// as a header or an assignment (#3090). A file without a structural parse
+// (invalid, or valid TOML tomledit rejects) keeps the line-by-line reading
+// the loader has always given it, so one typo does not reset every review
+// setting; the decode's level cross-check still applies to a valid one.
 func reviewConfigItems(content []byte, file reviewTOML) []reviewConfigItem {
-	if file.err == nil {
+	if file.doc != nil {
 		return tomlReviewConfigItems(file.doc)
 	}
 	var items []reviewConfigItem

@@ -1,7 +1,6 @@
 package config
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"slices"
@@ -42,9 +41,9 @@ func (p backgroundPathsPolicy) doubtful() bool {
 	return p.err != nil || len(p.repoErr) > 0
 }
 
-// parseBackgroundPaths reads every background_paths declaration in content,
-// parsed as file.
-func parseBackgroundPaths(content []byte, file reviewTOML) backgroundPathsPolicy {
+// parseBackgroundPaths reads every background_paths declaration in file;
+// items is the loader's reading of the same file.
+func parseBackgroundPaths(file reviewTOML, items []reviewConfigItem) backgroundPathsPolicy {
 	policy := backgroundPathsPolicy{repos: map[string][]string{}, repoErr: map[string]error{}}
 	// Every TOML rule applies (redefined tables and keys, inline tables,
 	// subtables of array elements): a full decode decides validity, and the
@@ -52,13 +51,19 @@ func parseBackgroundPaths(content []byte, file reviewTOML) backgroundPathsPolicy
 	if file.err != nil {
 		// Validity matters to the waiver alone: a file that declares no
 		// background_paths keeps the reading it had before (#3090 r4).
-		if bytes.Contains(content, []byte(backgroundPathsKey)) {
+		if itemsDeclareKey(items, backgroundPathsKey) {
 			policy.err = fmt.Errorf("background_paths cannot be read: the config is not valid TOML: %w", file.err)
 		}
 		return policy
 	}
 	policy.levels = decodedReviewLevels(file.decoded)
 	doc := file.doc
+	if doc == nil {
+		if valueNamesKey(file.decoded, backgroundPathsKey) {
+			policy.err = fmt.Errorf("background_paths cannot be read: the config uses TOML gitmoot cannot locate declarations in: %w", file.docErr)
+		}
+		return policy
+	}
 	// A table array whose name is a prefix of the declaration's table makes
 	// it a table of an array element, which is no repository's.
 	var arrays []parser.Key
@@ -104,19 +109,38 @@ func parseBackgroundPaths(content []byte, file reviewTOML) backgroundPathsPolicy
 	return policy
 }
 
+// levelConflict is the decoded level of a repository spelled two ways that
+// name it alike (such as a trailing space) with different values.
+type levelConflict struct{}
+
 // decodedReviewLevels is each repos."owner/repo".review level in a decoded
-// document, keyed by the repository name as written.
+// document, keyed by the repository name as the review loader names it
+// (trimmed, like repoTableKey).
 func decodedReviewLevels(decoded map[string]any) map[string]any {
 	levels := map[string]any{}
 	repos, _ := decoded["repos"].(map[string]any)
 	for repo, table := range repos {
 		repoTable, _ := table.(map[string]any)
 		review, _ := repoTable["review"].(map[string]any)
-		if level, ok := review["level"]; ok {
-			levels[repo] = level
+		level, ok := review["level"]
+		if !ok {
+			continue
 		}
+		name := strings.TrimSpace(repo)
+		if earlier, seen := levels[name]; seen && !sameLevelString(earlier, level) {
+			level = levelConflict{}
+		}
+		levels[name] = level
 	}
 	return levels
+}
+
+// sameLevelString reports whether two decoded levels are the same string. A
+// decoded value may be any TOML type, and arrays and tables do not compare.
+func sameLevelString(a, b any) bool {
+	as, aok := a.(string)
+	bs, bok := b.(string)
+	return aok && bok && as == bs
 }
 
 // crossCheckReviewLevels compares every repository level the line loader
@@ -179,7 +203,7 @@ func backgroundPathsValue(datum parser.Datum) ([]string, error) {
 		switch token.Type {
 		case scanner.String:
 			decoded, err := scanner.Unescape([]byte(strings.TrimSuffix(strings.TrimPrefix(text, `"`), `"`)))
-			if err != nil || bytes.ContainsRune(decoded, utf8.RuneError) {
+			if err != nil || !utf8.Valid(decoded) {
 				return nil, fmt.Errorf("unreadable string %s", text)
 			}
 			glob = string(decoded)

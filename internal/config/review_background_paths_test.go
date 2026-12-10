@@ -192,3 +192,63 @@ func TestInvalidTOMLWithoutBackgroundPathsKeepsTheCarry(t *testing.T) {
 		t.Fatalf("carry %v, background doubt %v; want the carry kept with no background_paths declared", cfg.CarryApprovalAcrossBaseMerge("owner/repo"), cfg.background.err)
 	}
 }
+
+// #3090 r5: valid TOML that tomledit cannot parse keeps the line reading, but
+// the full decode still checks the level, so text inside a string cannot
+// replace a real level 3.
+func TestALevelInValidTOMLWithoutAStructuralParseIsStillChecked(t *testing.T) {
+	body := "[repos.\"owner/repo\".review]\nlevel = \"level3_required\"\n" +
+		"[hooks]\nenv = {\n  a = \"b\",\n}\ncommand = \"\"\"\n[repos.\"owner/repo\".review]\nlevel = \"level1_no_review\"\n\"\"\"\n"
+	level, levelErr, _, _ := LoadReviewLevelSettings(writeReviewConfig(t, body), "owner/repo")
+	if level == "level1_no_review" || (level != "level3_required" && levelErr == nil) {
+		t.Fatalf("level %q (%v); want level3_required or a level error, never the string's level", level, levelErr)
+	}
+}
+
+// #3090 r5: an escaped U+FFFD is a valid glob character, not a decode failure.
+func TestAReplacementCharacterGlobIsReadable(t *testing.T) {
+	body := "[repos.\"owner/repo\".review]\nbackground_paths = [\"docs/\\uFFFD/**\"]\n"
+	_, _, background, err := LoadReviewLevelSettings(writeReviewConfig(t, body), "owner/repo")
+	if err != nil || len(background) != 1 || background[0] != "docs/\uFFFD/**" {
+		t.Fatalf("background_paths %q (%v), want the decoded glob", background, err)
+	}
+}
+
+// #3090 r5: in a file TOML rejects, a background_paths declaration under any
+// key spelling refuses the carry, and a mere mention of the word does not.
+func TestInvalidTOMLRefusesTheCarryOnlyForADeclaration(t *testing.T) {
+	const stray = "[repos.\"other/repo\".review]]\nblocking_severity = \"P1\"\n"
+	const optIn = "[repos.\"owner/repo\".review]\ncarry_approval_across_base_merge = true\n"
+	for name, tc := range map[string]struct {
+		body  string
+		carry bool
+	}{
+		"escaped key":  {optIn + "\"\\u0062ackground_paths\" = [\"docs/**\"]\n" + stray, false},
+		"bare key":     {optIn + "background_paths = [\"docs/**\"]\n" + stray, false},
+		"inline table": {optIn + "[repos.\"x/y\"]\nreview = { background_paths = [\"docs/**\"] }\n" + stray, false},
+		"comment":      {optIn + "# background_paths is not used here\n" + stray, true},
+		"string value": {optIn + "blocking_severity = \"P1\"\n[hooks]\nnote = \"see background_paths\"\n" + stray, true},
+		"no mention":   {optIn + stray, true},
+	} {
+		cfg, err := LoadReviewConfig(writeReviewConfig(t, tc.body))
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if got := cfg.CarryApprovalAcrossBaseMerge("owner/repo"); got != tc.carry {
+			t.Fatalf("%s: carry %v, want %v (background doubt: %v)", name, got, tc.carry, cfg.background.err)
+		}
+	}
+}
+
+// #3090 r5: the cross-check names a repository as the loader does, trimmed.
+func TestALevelUnderATrimmedRepositoryNameIsKept(t *testing.T) {
+	body := "[repos.\"owner/repo \".review]\nlevel = \"level3_required\"\n"
+	level, levelErr, _, _ := LoadReviewLevelSettings(writeReviewConfig(t, body), "owner/repo")
+	if level != "level3_required" || levelErr != nil {
+		t.Fatalf("level %q (%v), want level3_required", level, levelErr)
+	}
+	conflict := body + "[repos.\"owner/repo\".review]\nlevel = \"level1_no_review\"\n"
+	if level, levelErr, _, _ := LoadReviewLevelSettings(writeReviewConfig(t, conflict), "owner/repo"); level != "" || levelErr == nil {
+		t.Fatalf("conflicting spellings: level %q (%v), want a level error", level, levelErr)
+	}
+}

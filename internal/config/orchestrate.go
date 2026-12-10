@@ -843,7 +843,8 @@ func LoadReviewConfig(paths Paths) (ReviewConfig, error) {
 	inSection := false
 	var parseErrors []error
 	file := parseReviewTOML(content)
-	for _, item := range reviewConfigItems(content, file) {
+	items := reviewConfigItems(content, file)
+	for _, item := range items {
 		if item.header {
 			section, _ := sectionHeader(item.line)
 			if section == "" && malformedHeaderTargets(item.line, "review") {
@@ -940,7 +941,7 @@ func LoadReviewConfig(paths Paths) (ReviewConfig, error) {
 	}
 	// background_paths waives review, so it is read strictly and any doubt
 	// about it refuses the carry too.
-	cfg.background = parseBackgroundPaths(content, file)
+	cfg.background = parseBackgroundPaths(file, items)
 	cfg.crossCheckReviewLevels()
 	if cfg.background.doubtful() {
 		cfg.carryRefused = true
