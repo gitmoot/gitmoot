@@ -427,7 +427,7 @@ func TestJanitorPressureRoutesReviewWithCapAndAlerts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !worker.undoDiskGuardRoute(ctx, job, workflow.JobFailed, false, errors.New("remote provider refused")) {
+	if undone, _ := worker.undoDiskGuardRoute(ctx, job, workflow.JobFailed, false, errors.New("remote provider refused")); !undone {
 		t.Fatal("remote refusal did not restore local waiting")
 	}
 	if storedBackend(t, ctx, store, job.ID) == "remote" || !storedPayload(t, ctx, store, job.ID).DiskGuardRouteDeclined {

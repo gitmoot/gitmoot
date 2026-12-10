@@ -74,29 +74,44 @@ func (w jobWorker) requeueRemoteReviewOnE2B(ctx context.Context, job db.Job, pay
 	if !ok {
 		return false, nil
 	}
+	// The prompt was delivered and may have run commands, so the retry
+	// carries the reconciliation notice.
+	return w.requeueOnE2B(ctx, job, payload, providerLost.Reason, providerLost.Error(), false)
+}
+
+// requeueOnE2B is the one requeue of a running AnySandbox remote review onto
+// E2B (#3132, #3135). It records the fallback, clears the AnySandbox provider
+// and its router preference, stamps the operational-retry blocker, and writes
+// payload, event and the running -> queued transition in one CAS at job's
+// generation. That transition bumps lifecycle_generation by exactly one, so
+// the event's leading marker names the generation it creates and remote
+// admission grants that one its cloud attempt. preDelivery tells the retry
+// whether this lifecycle's prompt was never delivered; an earlier lifecycle
+// that was delivered one (a model fallback after a mid-delivery blocker)
+// keeps the reconciliation notice. The capacity wait the lost provider began,
+// if any, ends here: E2B's cap gets its own wait. It reports whether it
+// requeued.
+func (w jobWorker) requeueOnE2B(ctx context.Context, job db.Job, payload workflow.JobPayload, reason, detail string, preDelivery bool) (bool, error) {
 	lost := payload.ExecProvider
 	if payload.ExecRouterPrefer != "" {
 		lost += " (router_prefer=" + payload.ExecRouterPrefer + ")"
 	}
+	delivered := payload.BlockerAttempts > 0 && strings.TrimSpace(payload.BlockerClass) != "" && !payload.BlockerPreDelivery
 	payload.ExecProviderFallback = config.RemoteExecProviderE2B
 	payload.ExecProvider, payload.ExecRouterPrefer, payload.ExecProviderDefaulted = "", "", false
+	payload.RemoteCapWaitSince = ""
 	payload.BlockerClass = string(blockerClassRemoteProviderLost)
 	payload.BlockerAttempts++
 	payload.BlockerRetryAt = time.Now().UTC().Format(time.RFC3339Nano)
 	payload.BlockerSuggestedAction = ""
-	// The prompt was delivered and may have run commands, so the retry
-	// carries the reconciliation notice.
-	payload.BlockerPreDelivery = false
+	payload.BlockerPreDelivery = preDelivery && !delivered
 	encoded, err := json.Marshal(payload)
 	if err != nil {
 		return false, err
 	}
-	// The running -> queued transition bumps lifecycle_generation by exactly
-	// one; the marker names the generation it creates, as the model fallback
-	// does, and one CAS writes payload, event and transition together.
 	message := fmt.Sprintf("%s%d; %s on %s (%s); requeued once on %s: %s",
 		remoteReviewProviderFallbackMarker, job.LifecycleGeneration+1, blockerClassRemoteProviderLost, lost,
-		providerLost.Reason, config.RemoteExecProviderE2B, firstLineTrimmed(providerLost.Error()))
+		reason, config.RemoteExecProviderE2B, firstLineTrimmed(detail))
 	moved, err := w.Store.TransitionJobStatePayloadWithEventAtGeneration(ctx, job.ID, string(workflow.JobRunning),
 		job.LifecycleGeneration, string(workflow.JobQueued), string(encoded),
 		db.JobEvent{JobID: job.ID, Kind: remoteReviewProviderFallbackEventKind, Message: message})

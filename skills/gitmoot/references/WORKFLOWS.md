@@ -240,6 +240,19 @@ not stored and does not prevent the retry.
 The template a checks route names must exist on E2B too, or the requeued
 review fails to start.
 
+A review the disk guard moved to AnySandbox can also fail before its reviewer
+starts, while its sandbox is set up (uploading the runtime or the source). When
+the cloud's sandbox failed that setup (an `envd` request answered with a 5xx,
+or a lost `envd` process stream), the failed sandbox is destroyed and the
+review is requeued once on E2B the same way, instead of going back to wait for
+local disk; it posts no result for the failed attempt. If that sandbox could
+not be destroyed, the review is not moved to E2B. Any other setup failure, or a
+second one on E2B, sends it back to wait for local disk as before, unless local
+disk can never run it: when `[disk_guard] remote_reviews_below_bytes` is larger
+than the whole filesystem (review containment), the review fails, its failure
+names that reason, and the requester gets one `disk_guard_route_contained`
+alert, rather than waiting forever.
+
 ### A different model for later review rounds
 
 A repository can override the first review model for pre-merge rounds 2+

@@ -399,22 +399,27 @@ func diskGuardRemoteReviews(ctx context.Context, worker jobWorker, jobs []db.Job
 // turn green, so the review is held for diskGuardCIPendingRetryInterval and
 // diskGuardRemoteReviews switches it again after that. running is true once
 // remote admission has claimed the job. It reports whether it took ownership
-// of the job's outcome.
-func (w jobWorker) undoDiskGuardRoute(ctx context.Context, job db.Job, state workflow.JobState, running bool, cause error) bool {
+// of the job's outcome; when it did not, failWith is the cause the caller
+// settles the job with: cause itself, or under review containment cause
+// wrapped in a diskGuardContainedError naming why it fails instead of waiting
+// (#3135).
+func (w jobWorker) undoDiskGuardRoute(ctx context.Context, job db.Job, state workflow.JobState, running bool, cause error) (undone bool, failWith error) {
 	if state != workflow.JobFailed && state != workflow.JobBlocked {
-		return false
+		return false, cause
 	}
 	// The stored row, not the caller's snapshot: pre-delivery steps (a
 	// native review's worktree allocation) persist fields the job must keep.
 	latest, err := w.Store.GetJob(ctx, job.ID)
 	if err != nil || latest.LifecycleGeneration != job.LifecycleGeneration {
-		return false
+		return false, cause
 	}
 	payload, encoded, event, waitFor, ok := diskGuardUndoneRoute(latest, cause)
 	if !ok {
-		return false
+		return false, cause
 	}
-	var undone bool
+	if contained := w.diskGuardContainedCause(payload, cause); contained != nil {
+		return false, contained
+	}
 	if running {
 		undone, err = w.Store.TransitionJobStatePayloadWithEventAtGeneration(ctx, job.ID, string(workflow.JobRunning),
 			job.LifecycleGeneration, string(workflow.JobQueued), encoded, event)
@@ -422,28 +427,32 @@ func (w jobWorker) undoDiskGuardRoute(ctx context.Context, job db.Job, state wor
 		undone, err = w.Store.RerouteQueuedJobPayload(ctx, job.ID, encoded, job.LifecycleGeneration, event)
 	}
 	if err != nil || !undone {
-		return false
+		return false, cause
 	}
 	w.reportDiskGuardRouteUndone(ctx, latest, payload, waitFor, cause)
-	return true
+	return true, nil
 }
 
 // undoDiskGuardRouteIfUnchanged undoes the disk-guard route of a queued
 // review only while the row still holds snapshot's payload, the one remote
 // admission refused (#3048). A dispatch scan that rerouted the review in the
 // meantime makes it change nothing: undone is false and the caller returns the
-// review to selection rather than settling it.
-func (w jobWorker) undoDiskGuardRouteIfUnchanged(ctx context.Context, snapshot db.Job, cause error) (bool, error) {
+// review to selection rather than settling it. failWith is as for
+// undoDiskGuardRoute.
+func (w jobWorker) undoDiskGuardRouteIfUnchanged(ctx context.Context, snapshot db.Job, cause error) (undone bool, failWith error, err error) {
 	payload, encoded, event, waitFor, ok := diskGuardUndoneRoute(snapshot, cause)
 	if !ok {
-		return false, nil
+		return false, cause, nil
 	}
-	undone, err := w.Store.RerouteQueuedJobPayloadIfUnchanged(ctx, snapshot.ID, snapshot.Payload, encoded, snapshot.LifecycleGeneration, event)
+	if contained := w.diskGuardContainedCause(payload, cause); contained != nil {
+		return false, contained, nil
+	}
+	undone, err = w.Store.RerouteQueuedJobPayloadIfUnchanged(ctx, snapshot.ID, snapshot.Payload, encoded, snapshot.LifecycleGeneration, event)
 	if err != nil || !undone {
-		return false, err
+		return false, cause, err
 	}
 	w.reportDiskGuardRouteUndone(ctx, snapshot, payload, waitFor, cause)
-	return true, nil
+	return true, nil, nil
 }
 
 // diskGuardUndoneRoute is job's payload with its disk-guard route undone, the

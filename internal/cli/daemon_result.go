@@ -20,7 +20,8 @@ import (
 // pre-flight caller passes the db.Job it admitted so the state transition is
 // atomic in both the job id and that row's lifecycle generation.
 func (w jobWorker) finishQueuedJob(ctx context.Context, job db.Job, state workflow.JobState, cause error) error {
-	if w.undoDiskGuardRoute(ctx, job, state, false, cause) {
+	undone, cause := w.undoDiskGuardRoute(ctx, job, state, false, cause)
+	if undone {
 		return nil
 	}
 	return w.finishQueuedJobAtGeneration(ctx, job.ID, job.LifecycleGeneration, state, cause)
@@ -56,7 +57,8 @@ func (w jobWorker) finishQueuedJobAtGeneration(ctx context.Context, jobID string
 // won the atomic queued->running claim before provider reservation. It shares
 // the pre-delivery continuation so delegation failures still advance.
 func (w jobWorker) finishAdmittedReviewJob(ctx context.Context, job db.Job, state workflow.JobState, cause error) error {
-	if w.undoDiskGuardRoute(ctx, job, state, true, cause) {
+	undone, cause := w.undoDiskGuardRoute(ctx, job, state, true, cause)
+	if undone {
 		return nil
 	}
 	event := db.JobEvent{JobID: job.ID, Kind: string(state), Message: cause.Error()}
@@ -97,6 +99,9 @@ func (w jobWorker) afterQueuedJobTransition(ctx context.Context, jobID string, s
 		if eventKind, ok := daemonTerminalEventKind(state); ok {
 			emitDaemonTerminalEvent(ctx, w.eventSink(), w.Store, jobID, eventKind, string(state), cause.Error())
 		}
+		// The containment reason rode in the fenced transition's event; the
+		// requester hears of it only now that the failure committed (#3135).
+		w.alertDiskGuardContained(ctx, jobID, cause)
 	}
 	return nil
 }

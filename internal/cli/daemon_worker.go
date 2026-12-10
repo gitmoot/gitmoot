@@ -1055,9 +1055,14 @@ func (w jobWorker) run(ctx context.Context, job db.Job) (returnErr error) {
 	// delivery executes in the distinct backend workspace.
 	provisionStartedAt := time.Now()
 	lifecycle, instance, credentialLease, credentialEnv, lifecycleErr := w.provisionExecutionBackend(runCtx, execBackend, execConfig, agent.Runtime, job, jobTimeout+runtimeLeaseTeardownGrace, checkout)
-	if instance != nil {
-		defer w.destroyExecutionBackend(job.ID, lifecycle, instance)
-	}
+	// One teardown per instance: when the #3135 fallback below has attempted
+	// it, a failure is left to the ledger reconciler rather than repeated.
+	tornDown := false
+	defer func() {
+		if instance != nil && !tornDown {
+			w.destroyExecutionBackend(job.ID, lifecycle, instance)
+		}
+	}()
 	if credentialLease != nil {
 		defer credentialLease.Revoke()
 	}
@@ -1072,6 +1077,21 @@ func (w jobWorker) run(ctx context.Context, job db.Job) (returnErr error) {
 			}
 			if expired != nil {
 				lifecycleErr = expired
+			}
+		}
+		if remoteReviewAdmitted {
+			// Before settling: a requeue on E2B publishes no result for
+			// this lifecycle (#3135).
+			requeued, err := w.requeueDiskGuardReviewOnE2B(ctx, job, lifecycleErr, func() error {
+				tornDown = true
+				credentialLease.Revoke()
+				return w.destroyExecutionBackend(job.ID, lifecycle, instance)
+			})
+			if err != nil {
+				return err
+			}
+			if requeued {
+				return nil
 			}
 		}
 		if finishErr := w.finishPreDeliveryJob(ctx, job, remoteReviewAdmitted, workflow.JobFailed, lifecycleErr); finishErr != nil {

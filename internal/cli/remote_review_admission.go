@@ -538,7 +538,7 @@ func (w jobWorker) recordRemoteReviewAdmissionRefusal(ctx context.Context, job d
 		// The undo is fenced too: a scan that rerouted the review while its CI
 		// was read leaves the undo, and then the fenced failure below,
 		// changing nothing, and the review returns to selection (#3048).
-		undone, undoErr := w.undoDiskGuardRouteIfUnchanged(ctx, job, err)
+		undone, failWith, undoErr := w.undoDiskGuardRouteIfUnchanged(ctx, job, err)
 		if undoErr != nil {
 			return undoErr
 		}
@@ -546,6 +546,7 @@ func (w jobWorker) recordRemoteReviewAdmissionRefusal(ctx context.Context, job d
 			_, eventErr := w.Store.ClaimJobEvent(ctx, db.JobEvent{JobID: job.ID, Kind: kind, Message: refusal.message})
 			return eventErr
 		}
+		err = failWith
 	}
 	failed, transitionErr := w.Store.TransitionQueuedJobIfPayloadUnchanged(ctx, job.ID, job.LifecycleGeneration, job.Payload, string(workflow.JobFailed),
 		db.JobEvent{JobID: job.ID, Kind: kind, Message: refusal.message},

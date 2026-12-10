@@ -502,7 +502,7 @@ func TestUndoingADiskRouteIsOnlyForFailures(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if worker.undoDiskGuardRoute(ctx, job, workflow.JobCancelled, false, errors.New("operator cancel")) {
+	if undone, _ := worker.undoDiskGuardRoute(ctx, job, workflow.JobCancelled, false, errors.New("operator cancel")); undone {
 		t.Fatal("a cancelled switched review was put back to waiting")
 	}
 	if b := storedBackend(t, ctx, store, "routed"); b != "remote" {
