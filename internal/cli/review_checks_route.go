@@ -93,12 +93,9 @@ func (r reviewChecksRoute) selectionError(backend string, backendSet bool, provi
 	if backend = strings.TrimSpace(backend); backendSet && backend != string(execbackend.Remote) {
 		return fmt.Errorf("%s %s refused for %s: %s runs every review of this repository remotely so its checks have their toolchain; remove that setting to review it locally", backendName, firstNonEmptyRemoteReview(backend, `""`), r.repo, r.setting())
 	}
-	provider = strings.TrimSpace(provider)
-	normalized := provider
-	if normalized == config.RemoteExecProviderE2B {
-		normalized = ""
-	}
-	if provider != "" && normalized != r.selector() {
+	// A named provider, E2B included, is compared by its canonical name; the
+	// stored payload form (selector) matters only where a payload is written.
+	if provider = strings.TrimSpace(provider); provider != "" && provider != r.Provider {
 		return fmt.Errorf("%s %s refused for %s: %s routes every review of this repository to checks_provider %q", providerName, provider, r.repo, r.setting(), r.Provider)
 	}
 	return nil
