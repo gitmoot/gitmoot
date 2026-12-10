@@ -17,6 +17,7 @@ import (
 	"github.com/gitmoot/gitmoot/internal/db"
 	"github.com/gitmoot/gitmoot/internal/execbackend"
 	"github.com/gitmoot/gitmoot/internal/execbackend/e2b"
+	"github.com/gitmoot/gitmoot/internal/runtime"
 	"github.com/gitmoot/gitmoot/internal/workflow"
 )
 
@@ -300,6 +301,35 @@ func TestAFallenBackReviewFollowsARouteMovedToSandboxd3132(t *testing.T) {
 			}
 			if err == nil || !strings.Contains(err.Error(), "re-dispatch it") {
 				t.Fatalf("fixed route after the move: err=%v provider=%q; want the re-dispatch refusal", err, routed.ExecProvider)
+			}
+		})
+	}
+}
+
+// #3132 review: only a loss of the reviewer's own process authorizes the E2B
+// attempt. A helper the runtime ran before the reviewer (staging an oversize
+// prompt) or after it exited (reading its output back) being lost does not.
+func TestOnlyTheReviewersOwnProcessLossCounts3132(t *testing.T) {
+	lost := providerLost(e2b.ProviderLostStreamDropped, errors.New(providerLossStreamDrop))
+	agent := func(err error) error { return &runtime.AgentProcessError{Err: err} }
+	delivery := func(err error) error {
+		return workflow.DeliveryError{Err: fmt.Errorf("delivery failed: %w", err)}
+	}
+	for _, test := range []struct {
+		name  string
+		cause error
+		want  bool
+	}{
+		{name: "reviewer lost", cause: delivery(agent(fmt.Errorf("omp stream ended: %w", lost))), want: true},
+		{name: "prompt staging helper lost", cause: delivery(fmt.Errorf("stage oversize omp prompt for runner: %w", lost))},
+		{name: "output replay lost after the reviewer exited", cause: delivery(agent(fmt.Errorf("%w; reading the sandbox's copy of its output failed: %w",
+			&e2b.StreamGapError{PID: 42, Gaps: 1, ProcessErr: errors.New("exit status 1")}, lost)))},
+		{name: "not a delivery failure", cause: agent(lost)},
+		{name: "reviewer cancelled", cause: delivery(agent(fmt.Errorf("%w: %w", context.Canceled, lost)))},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if _, got := reviewerLostByProvider(test.cause); got != test.want {
+				t.Fatalf("reviewerLostByProvider(%v) = %v, want %v", test.cause, got, test.want)
 			}
 		})
 	}

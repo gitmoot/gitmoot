@@ -30,9 +30,16 @@ import (
 type reviewChecksRoute struct {
 	config.ReviewChecksRoute
 	repo string
-	// provider is Provider as a payload stores it: absent for e2b, the
-	// convention requestExecProvider uses.
-	provider string
+}
+
+// selector is Provider as a payload stores it: absent for e2b, the
+// convention requestExecProvider uses. It is derived on every read, so a
+// route whose Provider changes cannot keep a stale selector.
+func (r reviewChecksRoute) selector() string {
+	if r.Provider == config.RemoteExecProviderE2B {
+		return ""
+	}
+	return r.Provider
 }
 
 // loadReviewChecksRoute reads repo's checks routing and reports whether it
@@ -54,16 +61,7 @@ func reviewChecksRouteFrom(reviewConfig config.ReviewConfig, repo string) (revie
 	if !route.Enabled() {
 		return reviewChecksRoute{}, false, nil
 	}
-	return reviewChecksRoute{ReviewChecksRoute: route, repo: repo, provider: reviewChecksProviderSelector(route.Provider)}, true, nil
-}
-
-// reviewChecksProviderSelector is the payload provider a route to provider
-// stores: E2B is stored as none named, every other provider by name.
-func reviewChecksProviderSelector(provider string) string {
-	if provider == config.RemoteExecProviderE2B {
-		return ""
-	}
-	return provider
+	return reviewChecksRoute{ReviewChecksRoute: route, repo: repo}, true, nil
 }
 
 func (r reviewChecksRoute) setting() string {
@@ -100,7 +98,7 @@ func (r reviewChecksRoute) selectionError(backend string, backendSet bool, provi
 	if normalized == config.RemoteExecProviderE2B {
 		normalized = ""
 	}
-	if provider != "" && normalized != r.provider {
+	if provider != "" && normalized != r.selector() {
 		return fmt.Errorf("%s %s refused for %s: %s routes every review of this repository to checks_provider %q", providerName, provider, r.repo, r.setting(), r.Provider)
 	}
 	return nil
@@ -133,7 +131,7 @@ func (r reviewChecksRoute) runtimeError(paths config.Paths, agentName, runtimeNa
 func (r reviewChecksRoute) routed(payload workflow.JobPayload) bool {
 	backend, set := payload.ExecBackendOverride()
 	return set && strings.TrimSpace(backend) == string(execbackend.Remote) && payload.ReviewChecksRouted &&
-		strings.TrimSpace(payload.ExecProvider) == r.provider && strings.TrimSpace(payload.ExecTemplate) == r.Template &&
+		strings.TrimSpace(payload.ExecProvider) == r.selector() && strings.TrimSpace(payload.ExecTemplate) == r.Template &&
 		payload.ExecRouterPrefer == r.RouterPrefer &&
 		uploadPolicyMatches(payload, r.ReviewChecksRoute) &&
 		(r.Upload != config.ReviewChecksUploadMergedTree || strings.Contains(payload.Instructions, mergedTreeReviewNotice))
@@ -334,7 +332,7 @@ func (w jobWorker) reviewChecksRoutedPayload(ctx context.Context, job db.Job, pa
 	// A route fixed at dispatch keeps its provider, E2B included: a dispatch
 	// stores E2B as an empty provider, which selectionError would otherwise
 	// read as "none named" and let the current route replace.
-	if payload.ReviewChecksRouted && !derived && strings.TrimSpace(payload.ExecProvider) != route.provider {
+	if payload.ReviewChecksRouted && !derived && strings.TrimSpace(payload.ExecProvider) != route.selector() {
 		return payload, "", fmt.Errorf("review of %s refused: it was routed at dispatch to provider %q, but %s now routes to %q; re-dispatch it", strings.TrimSpace(payload.Repo), firstNonEmptyRemoteReview(strings.TrimSpace(payload.ExecProvider), config.RemoteExecProviderE2B), route.setting(), route.Provider)
 	}
 	backend, backendSet := payload.ExecBackendOverride()
@@ -372,7 +370,7 @@ func (w jobWorker) reviewChecksRoutedPayload(ctx context.Context, job db.Job, pa
 		payload.ReviewChecksRoutePriorPolicy, payload.ReviewChecksRoutePriorDiskGuard = payload.PolicyRoutedReview, payload.DiskGuardRouted
 	}
 	payload.ExecBackend = string(execbackend.Remote)
-	payload.ExecProvider = route.provider
+	payload.ExecProvider = route.selector()
 	payload.ExecTemplate = route.Template
 	payload.ExecRouterPrefer = route.RouterPrefer
 	payload.ReviewChecksRouted = true

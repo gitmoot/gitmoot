@@ -660,6 +660,24 @@ func runAgentCommand(ctx context.Context, runner subprocess.Runner, dir string, 
 	return envRunner.RunEnv(ctx, dir, env, command, args...)
 }
 
+// AgentProcessError marks the error of a delivery's agent command, the one
+// process the agent itself runs in, as opposed to a helper an adapter runs
+// before or after it, such as staging an oversize prompt (#3132). Err is the
+// runner's error; the marker only says which process it came from.
+type AgentProcessError struct {
+	Err error
+}
+
+func (e *AgentProcessError) Error() string { return e.Err.Error() }
+func (e *AgentProcessError) Unwrap() error { return e.Err }
+
+func agentProcessError(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &AgentProcessError{Err: err}
+}
+
 type ShellAdapter struct {
 	Runner subprocess.Runner
 	Dir    string
@@ -701,6 +719,7 @@ func (a ShellAdapter) Deliver(ctx context.Context, agent Agent, job Job) (Result
 	} else {
 		result, err = runner.Run(ctx, a.Dir, "sh", "-c", agent.RuntimeRef, "gitmoot", job.Prompt)
 	}
+	err = agentProcessError(err)
 	// A shell "session" is a command line, not a session id, so SessionID stays
 	// empty; the exit/stderr diagnostics still apply.
 	if err != nil {

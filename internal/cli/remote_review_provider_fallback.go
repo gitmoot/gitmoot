@@ -13,6 +13,7 @@ import (
 	"github.com/gitmoot/gitmoot/internal/db"
 	"github.com/gitmoot/gitmoot/internal/execbackend"
 	"github.com/gitmoot/gitmoot/internal/execbackend/e2b"
+	"github.com/gitmoot/gitmoot/internal/runtime"
 	"github.com/gitmoot/gitmoot/internal/workflow"
 )
 
@@ -70,23 +71,8 @@ func (w jobWorker) requeueRemoteReviewOnE2B(ctx context.Context, job db.Job, pay
 	if payload.Result != nil || strings.TrimSpace(payload.ParentJobID) != "" || len(payload.RawOutputs) > 0 {
 		return false, nil
 	}
-	var delivery workflow.DeliveryError
-	var lifetime *execbackend.SandboxLifetimeExceededError
-	if !errors.As(cause, &delivery) || errors.As(cause, &lifetime) ||
-		errors.Is(cause, context.Canceled) || errors.Is(cause, context.DeadlineExceeded) {
-		return false, nil
-	}
-	// Only the envd client decides that the provider lost the process
-	// (e2b.ProviderLostError): an unrecovered stream drop, a terminal
-	// "unavailable", or a reattach the provider does not implement or no
-	// longer knows the process for. Text anywhere in the delivery message,
-	// such as the reviewer's stderr, never counts. A StreamGapError anywhere
-	// in the chain is the reviewer's own process reporting its end, so a loss
-	// beside it belongs to a later helper (the output replay) and the
-	// reviewer was not lost.
-	var providerLost *e2b.ProviderLostError
-	var gap *e2b.StreamGapError
-	if !errors.As(cause, &providerLost) || errors.As(cause, &gap) {
+	providerLost, ok := reviewerLostByProvider(cause)
+	if !ok {
 		return false, nil
 	}
 	lost := payload.ExecProvider
@@ -122,6 +108,32 @@ func (w jobWorker) requeueRemoteReviewOnE2B(ctx context.Context, job db.Job, pay
 	return true, nil
 }
 
+// reviewerLostByProvider reports the provider loss of a review delivery's own
+// agent process, if that is what failed it. Only the envd client decides that
+// the provider lost a process (e2b.ProviderLostError), and only the reviewer's
+// process counts: the loss must sit inside the error of the agent command
+// (runtime.AgentProcessError), not in a helper the runtime ran before it, such
+// as staging an oversize prompt. Inside it, a StreamGapError is the reviewer
+// reporting its end, so a loss beside it belongs to the output replay that
+// follows and the reviewer was not lost. A delivery the caller cancelled or
+// whose deadline or sandbox lifetime ran out is never a loss, and text
+// anywhere in the message, such as the reviewer's stderr, never counts.
+func reviewerLostByProvider(cause error) (*e2b.ProviderLostError, bool) {
+	var delivery workflow.DeliveryError
+	var lifetime *execbackend.SandboxLifetimeExceededError
+	if !errors.As(cause, &delivery) || errors.As(cause, &lifetime) ||
+		errors.Is(cause, context.Canceled) || errors.Is(cause, context.DeadlineExceeded) {
+		return nil, false
+	}
+	var agentProcess *runtime.AgentProcessError
+	var providerLost *e2b.ProviderLostError
+	var gap *e2b.StreamGapError
+	if !errors.As(cause, &agentProcess) || !errors.As(agentProcess.Err, &providerLost) || errors.As(agentProcess.Err, &gap) {
+		return nil, false
+	}
+	return providerLost, true
+}
+
 // withProviderFallback is the route a review that fell back to E2B (#3132)
 // runs under: the repository's route with E2B in place of its provider and
 // no router preference, which is AnySandbox's alone. The template and upload
@@ -137,7 +149,6 @@ func (r reviewChecksRoute) withProviderFallback(payload workflow.JobPayload) rev
 		return r
 	}
 	r.Provider, r.RouterPrefer = config.RemoteExecProviderE2B, ""
-	r.provider = reviewChecksProviderSelector(r.Provider)
 	return r
 }
 
