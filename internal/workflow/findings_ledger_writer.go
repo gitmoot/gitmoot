@@ -58,6 +58,17 @@ type reviewFindingWire struct {
 	// From the stop round on, only P0 findings and P1 findings marked
 	// regression_vs_base: true still block; absent means not a regression.
 	RegressionVsBase regressionVsBaseFlag `json:"regression_vs_base"`
+	// Trigger names the concrete real input, request, config or run that makes
+	// the defect happen (#3087). Required for P1 findings and findings with
+	// regression_vs_base: true. Only a non-blank JSON string counts.
+	Trigger findingEvidenceText `json:"trigger"`
+	// BaseVsHead is {"base": ..., "head": ...}: what base and this head each
+	// do for Trigger (#3087). Required for regression_vs_base: true; it counts
+	// only when both are non-blank strings and they differ.
+	BaseVsHead findingBaseVsHead `json:"base_vs_head"`
+	// DowngradeReason is engine-populated when normalizeReviewFinding downgrades
+	// severity or clears regression_vs_base (#3087).
+	DowngradeReason string `json:"downgrade_reason"`
 	// Ledger fields. A reviewer that has read the brief can CONTINUE a prior
 	// finding by citing its uid; absent that, mint-by-default creates a new
 	// finding and the prior one stays unobserved, which is the fail-safe.

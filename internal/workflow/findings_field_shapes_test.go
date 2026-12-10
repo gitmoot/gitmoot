@@ -230,6 +230,7 @@ func TestEachMeasuredFieldShapeIsRecorded(t *testing.T) {
 func TestFindingWithSeveralOddFieldsIsRecorded(t *testing.T) {
 	run := recordShapedFindings(t, true, false, `{
 		"id":"F7","severity":"P1","title":"the retry loop never backs off",
+		"trigger":"run retry worker against a 503 upstream",
 		"line":"14,27-28,52-55",
 		"evidence":["internal/retry.go:14 - no sleep",{"command":"go test ./internal/retry","observed":"FAIL"}],
 		"evidence_locator":["internal/retry.go:14","internal/retry.go:52"],
@@ -344,7 +345,7 @@ func TestPostMergeClassifierKeepsAFindingWithAnOddField(t *testing.T) {
 		t.Fatalf("followup = %+v", got)
 	}
 	urgent, _ := classifyPostMergeFindings("job-2", []json.RawMessage{json.RawMessage(
-		`{"severity":"P1","title":"t","location":{"path":"internal/a.go","start_line":9}}`)})
+		`{"severity":"P1","title":"t","trigger":"real request","location":{"path":"internal/a.go","start_line":9}}`)})
 	if len(urgent) != 1 || urgent[0].location != "internal/a.go:9" {
 		t.Fatalf("urgent = %+v, want location rendered as internal/a.go:9", urgent)
 	}

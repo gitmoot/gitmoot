@@ -75,6 +75,9 @@ var normalizationOwnedResultFields = map[string]string{
 	// Stamped by the mailbox with the review round cap's split of a verdict's
 	// findings (#2799). It relaxes blocking, so a result carrying it is refused.
 	"round_cap": "stamped by the engine's review round cap, never requested from an agent",
+	// Recorded by finding normalization when it lowers a verdict (#3087), so
+	// the evidence clamp can re-derive it; a supplied value is overwritten.
+	"verdict_downgrade_reason": "recorded by finding normalization, never requested from an agent",
 }
 
 func contractFieldNames() []string {

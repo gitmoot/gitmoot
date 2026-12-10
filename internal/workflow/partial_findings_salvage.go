@@ -146,6 +146,7 @@ func (m Mailbox) salvagePartialReviewFindings(ctx context.Context, job db.Job, p
 		Summary:  summary,
 		Findings: findings,
 	}
+	normalizeResultFindings(payload.Result)
 	writeCtx, cancel := terminalWriteContext(ctx)
 	defer cancel()
 	if err := m.savePayload(writeCtx, job.ID, *payload); err != nil {

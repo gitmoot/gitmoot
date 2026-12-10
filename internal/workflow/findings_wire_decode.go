@@ -10,6 +10,9 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/gitmoot/gitmoot/internal/db"
+	"github.com/gitmoot/gitmoot/internal/reviewseverity"
 )
 
 // ONE ODD FIELD NO LONGER DROPS THE FINDING (tandem seat, message 412412,
@@ -115,7 +118,10 @@ func (w *reviewFindingWire) UnmarshalJSON(data []byte) error {
 
 // decodeReviewFinding reads one reported finding: an object field by field, a
 // bare string through wireFromBareFindingText, and anything else - a number, a
-// boolean, an array - is refused with a reason naming what it was.
+// boolean, an array - is refused with a reason naming what it was. It reads a
+// stored finding as recorded: the #3087 trigger rule was applied once, when
+// the result was taken in (normalizeResultFindings), so a verdict recorded
+// before the rule existed is never reinterpreted.
 func decodeReviewFinding(raw json.RawMessage) (reviewFindingWire, error) {
 	var wire reviewFindingWire
 	err := json.Unmarshal(raw, &wire)
@@ -131,6 +137,274 @@ func decodeReviewFinding(raw json.RawMessage) (reviewFindingWire, error) {
 		return reviewFindingWire{}, fmt.Errorf("finding object could not be decoded: %v", err)
 	}
 	return reviewFindingWire{}, fmt.Errorf("finding is a JSON %s, neither an object nor a string", jsonValueKind(trimmed))
+}
+
+// findingEvidenceText is a #3087 evidence field. Only a JSON string is
+// evidence: a boolean, number, object or array names no input, so it is
+// refused (noted on the finding) and reads as missing.
+type findingEvidenceText string
+
+func (t *findingEvidenceText) UnmarshalJSON(data []byte) error {
+	var text string
+	if err := json.Unmarshal(data, &text); err != nil {
+		return fmt.Errorf("value %s is not a string", boundedJSONText(data))
+	}
+	*t = findingEvidenceText(text)
+	return nil
+}
+
+func (t findingEvidenceText) present() bool { return strings.TrimSpace(string(t)) != "" }
+
+// findingBaseVsHead is a regression's {"base": ..., "head": ...} comparison
+// (#3087). Any other shape, or a side that is not a string, is refused and
+// reads as missing.
+type findingBaseVsHead struct {
+	Base string `json:"base"`
+	Head string `json:"head"`
+}
+
+func (b *findingBaseVsHead) UnmarshalJSON(data []byte) error {
+	var sides struct {
+		Base findingEvidenceText `json:"base"`
+		Head findingEvidenceText `json:"head"`
+	}
+	if err := json.Unmarshal(data, &sides); err != nil {
+		return fmt.Errorf("value %s is not {\"base\": text, \"head\": text}", boundedJSONText(data))
+	}
+	*b = findingBaseVsHead{Base: string(sides.Base), Head: string(sides.Head)}
+	return nil
+}
+
+// distinct reports whether the comparison names two different outcomes. A
+// blank side names none; otherwise the sides compare exactly as written, past
+// surrounding whitespace, because case and spacing can be the regression (a
+// path, an exact output).
+func (b findingBaseVsHead) distinct() bool {
+	base, head := strings.TrimSpace(b.Base), strings.TrimSpace(b.Head)
+	return base != "" && head != "" && base != head
+}
+
+// p1DowngradePrefix starts the downgrade_reason of every P1 the trigger rule
+// lowered. It is a record for readers; the verdict never trusts it, since a
+// producer can write the same text.
+const p1DowngradePrefix = "P1 downgraded to P2"
+
+// findingNormalization is what the #3087 rule changes on one finding.
+type findingNormalization struct {
+	severityDowngraded bool
+	regressionCleared  bool
+	reason             string
+}
+
+func (n findingNormalization) changed() bool { return n.severityDowngraded || n.regressionCleared }
+
+// normalizeReviewFinding enforces #3087 on one finding as taken in: a P1 must
+// name a concrete trigger, and a regression must name a trigger and a
+// base_vs_head whose base and head outcomes differ. A finding that falls
+// short is downgraded to P2 (when it was P1) and non-regression, with the
+// reason. P0 is untouched.
+func normalizeReviewFinding(wire reviewFindingWire) findingNormalization {
+	severity := strings.ToUpper(strings.TrimSpace(wire.Severity))
+	if severity == reviewseverity.P0 {
+		return findingNormalization{}
+	}
+	regression := bool(wire.RegressionVsBase)
+	var missing []string
+	if !wire.Trigger.present() && (severity == reviewseverity.P1 || regression) {
+		missing = append(missing, "trigger")
+	}
+	if regression && !wire.BaseVsHead.distinct() {
+		missing = append(missing, "base_vs_head with different base and head outcomes")
+	}
+	if len(missing) == 0 {
+		return findingNormalization{}
+	}
+	n := findingNormalization{severityDowngraded: severity == reviewseverity.P1, regressionCleared: regression}
+	missingText := strings.Join(missing, " and ")
+	switch {
+	case n.severityDowngraded && n.regressionCleared:
+		n.reason = fmt.Sprintf("%s and regression_vs_base cleared: missing %s", p1DowngradePrefix, missingText)
+	case n.severityDowngraded:
+		n.reason = fmt.Sprintf("%s: missing %s", p1DowngradePrefix, missingText)
+	default:
+		n.reason = fmt.Sprintf("regression_vs_base cleared: missing %s", missingText)
+	}
+	return n
+}
+
+// normalizeResultFindings applies the #3087 trigger rule to a result as it is
+// taken in (ExtractAgentResult, a session close, a salvaged partial review):
+// it persists each changed finding's severity, regression_vs_base and
+// downgrade_reason, then lowers a P1 verdict to P2 when its open findings
+// hold no P0 or P1 and at least one is a P1 this pass downgraded. Only this
+// pass's own edits count: a downgrade_reason the producer wrote lowers
+// nothing. Any unreadable finding keeps the verdict as declared. Every later
+// reader sees the stored, normalized values. The caller's Findings slice is
+// never written: the first rewrite gives the result its own copy.
+func normalizeResultFindings(result *AgentResult) {
+	if result == nil {
+		return
+	}
+	result.VerdictDowngradeReason = ""
+	lowerable := strings.ToUpper(strings.TrimSpace(result.Severity)) == reviewseverity.P1
+	var tally verdictFindingTally
+	copied := false
+	for i, raw := range result.Findings {
+		wire, err := decodeReviewFinding(raw)
+		if err != nil {
+			tally.unreadable = true
+			continue
+		}
+		downgraded := false
+		if n := normalizeReviewFinding(wire); n.changed() {
+			if rewritten, ok := persistNormalizedFinding(raw, wire, n); ok {
+				if !copied {
+					result.Findings = append([]json.RawMessage(nil), result.Findings...)
+					copied = true
+				}
+				result.Findings[i] = rewritten
+				if wire, err = decodeReviewFinding(rewritten); err != nil {
+					tally.unreadable = true
+					continue
+				}
+				downgraded = n.severityDowngraded
+			}
+		}
+		if lowerable {
+			tally.add(wire, *result, downgraded)
+		}
+	}
+	if lowerable && tally.downgradedOpen && !tally.openP0OrP1 && !tally.unreadable {
+		result.Severity = reviewseverity.P2
+		result.VerdictDowngradeReason = "verdict P1 lowered to P2: every open P1 finding was downgraded for missing trigger evidence"
+	}
+}
+
+// verdictFindingTally is what the verdict severity rests on, over a result's
+// findings as classified.
+type verdictFindingTally struct {
+	downgradedOpen, openP0OrP1, unreadable bool
+}
+
+func (t *verdictFindingTally) add(wire reviewFindingWire, result AgentResult, downgraded bool) {
+	if classifyLedgerFinding(wire, result).state != db.FindingOpen {
+		return
+	}
+	severity := strings.ToUpper(strings.TrimSpace(wire.Severity))
+	if !reviewseverity.Valid(severity) {
+		t.unreadable = true
+		return
+	}
+	if severity == reviewseverity.P0 || severity == reviewseverity.P1 {
+		t.openP0OrP1 = true
+	}
+	if downgraded {
+		t.downgradedOpen = true
+	}
+}
+
+// restoreVerdictSeverity restores a verdict normalizeResultFindings lowered
+// once the classification opens a P0 or P1 again (the remote evidence clamp
+// reopens answered continuations) or a finding cannot be read. The clamp only
+// ever reopens findings, so it never lowers a verdict; a result intake did not
+// lower is left alone without classifying anything.
+func restoreVerdictSeverity(result *AgentResult) {
+	if result == nil || result.VerdictDowngradeReason == "" {
+		return
+	}
+	var tally verdictFindingTally
+	for _, raw := range result.Findings {
+		wire, err := decodeReviewFinding(raw)
+		if err != nil {
+			tally.unreadable = true
+			break
+		}
+		tally.add(wire, *result, false)
+	}
+	if tally.openP0OrP1 || tally.unreadable {
+		result.Severity = reviewseverity.P1
+		result.VerdictDowngradeReason = ""
+	}
+}
+
+// persistNormalizedFinding writes n onto the finding's JSON. An object keeps
+// every member in its place: only the members naming severity,
+// regression_vs_base and downgrade_reason (in any spelling the decoder reads,
+// duplicates included) take the new value, and a field the object lacks is
+// appended, so the precedence of every other member is unchanged.
+func persistNormalizedFinding(raw json.RawMessage, wire reviewFindingWire, n findingNormalization) (json.RawMessage, bool) {
+	reason, err := json.Marshal(n.reason)
+	if err != nil {
+		return nil, false
+	}
+	replace := map[string]json.RawMessage{"downgrade_reason": reason}
+	if n.severityDowngraded {
+		replace["severity"] = json.RawMessage(`"` + reviewseverity.P2 + `"`)
+	}
+	if n.regressionCleared {
+		replace["regression_vs_base"] = json.RawMessage("false")
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		// A bare-text finding becomes an object with what it was read as.
+		obj := map[string]any{"severity": wire.Severity, "downgrade_reason": n.reason}
+		if n.severityDowngraded {
+			obj["severity"] = reviewseverity.P2
+		}
+		if strings.TrimSpace(wire.Title) != "" {
+			obj["title"] = wire.Title
+		}
+		if strings.TrimSpace(wire.File) != "" {
+			obj["file"] = wire.File
+		}
+		if wire.Line > 0 {
+			obj["line"] = wire.Line
+		}
+		out, err := json.Marshal(obj)
+		return out, err == nil
+	}
+	members, err := orderedJSONMembers(trimmed)
+	if err != nil {
+		return nil, false
+	}
+	var out bytes.Buffer
+	out.WriteByte('{')
+	written := map[string]bool{}
+	write := func(key string, value json.RawMessage) bool {
+		encoded, err := json.Marshal(key)
+		if err != nil {
+			return false
+		}
+		if out.Len() > 1 {
+			out.WriteByte(',')
+		}
+		out.Write(encoded)
+		out.WriteByte(':')
+		out.Write(value)
+		return true
+	}
+	for _, member := range members {
+		value := member.raw
+		if index := reviewFindingWireFieldIndex(member.key); index >= 0 {
+			name := reviewFindingWireFieldNames[index]
+			if next, ok := replace[name]; ok {
+				value = next
+				written[name] = true
+			}
+		}
+		if !write(member.key, value) {
+			return nil, false
+		}
+	}
+	for _, name := range []string{"severity", "regression_vs_base", "downgrade_reason"} {
+		if next, ok := replace[name]; ok && !written[name] {
+			if !write(name, next) {
+				return nil, false
+			}
+		}
+	}
+	out.WriteByte('}')
+	return out.Bytes(), true
 }
 
 // regressionVsBaseFlag is a finding's regression_vs_base. A JSON boolean is

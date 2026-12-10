@@ -101,7 +101,7 @@ func runReviewAtHeadWithCaps(t *testing.T, store *db.Store, id, head, output str
 }
 
 const lateRoundOutput = `{"gitmoot_result":{"decision":"changes_requested","severity":"P1","summary":"one old defect, one new nit","evidence":"executed","findings":[` +
-	`{"severity":"P1","title":"old defect found late","detail":"the parser drops the last row","file":"a.go","line":3,"in_delta":false},` +
+	`{"severity":"P1","title":"old defect found late","detail":"the parser drops the last row","file":"a.go","line":3,"in_delta":false,"trigger":"parsing a 2-row CSV without trailing newline"},` +
 	`{"severity":"P2","title":"new edge case","detail":"empty input logs twice","file":"b.go","line":9,"in_delta":true}` +
 	`],"changes_made":[],"tests_run":["go test ./..."],"needs":[]}}`
 
@@ -177,8 +177,8 @@ func TestClassifyRoundCapFindings(t *testing.T) {
 			finding(map[string]any{"severity": "P2", "title": "old nit", "in_delta": false}),
 		}, wantStamped: true, wantSeverity: "P0", wantDeferred: []int{1}},
 		{name: "a continued finding still blocks", findings: []json.RawMessage{
-			finding(map[string]any{"severity": "P1", "title": "still broken", "continues_uid": "gitmoot/gitmoot#7-f1", "in_delta": false}),
-			finding(map[string]any{"severity": "P1", "title": "old defect", "in_delta": false}),
+			finding(map[string]any{"severity": "P1", "title": "still broken", "continues_uid": "gitmoot/gitmoot#7-f1", "in_delta": false, "trigger": "real request"}),
+			finding(map[string]any{"severity": "P1", "title": "old defect", "in_delta": false, "trigger": "real request"}),
 		}, wantStamped: true, wantSeverity: "P1", wantDeferred: []int{1}},
 		{name: "a finding that does not say stays in the delta", findings: []json.RawMessage{
 			finding(map[string]any{"severity": "P1", "title": "unsaid"}),
@@ -349,8 +349,8 @@ func TestDeferredFindingsAreKeptOutOfTheLedgerAndTheNextRound(t *testing.T) {
 }
 
 const stopRoundOutput = `{"gitmoot_result":{"decision":"changes_requested","severity":"P1","summary":"in-delta and continued findings","evidence":"executed","findings":[` +
-	`{"severity":"P1","title":"in-delta edge case","detail":"fails on empty header","file":"a.go","line":12,"in_delta":true,"regression_vs_base":false},` +
-	`{"severity":"P1","title":"continued finding","detail":"still logs twice","file":"b.go","line":24,"continues_uid":"gitmoot/gitmoot#7-f1"}` +
+	`{"severity":"P1","title":"in-delta edge case","detail":"fails on empty header","file":"a.go","line":12,"in_delta":true,"regression_vs_base":false,"trigger":"HTTP request with empty X-Header"},` +
+	`{"severity":"P1","title":"continued finding","detail":"still logs twice","file":"b.go","line":24,"continues_uid":"gitmoot/gitmoot#7-f1","trigger":"normal startup"}` +
 	`],"changes_made":[],"tests_run":["go test ./..."],"needs":[]}}`
 
 func TestReviewStopRoundDefersNonP0NonRegressionIntoOneIssue(t *testing.T) {
@@ -439,15 +439,15 @@ func TestReviewStopRoundKeepsP0AndP1RegressionsBlocking(t *testing.T) {
 		{
 			name: "regression_vs_base true still blocks while non-regression defers",
 			findings: []json.RawMessage{
-				finding(map[string]any{"severity": "P1", "title": "broke base behavior", "regression_vs_base": true}),
-				finding(map[string]any{"severity": "P1", "title": "new feature edge case", "regression_vs_base": false}),
+				finding(map[string]any{"severity": "P1", "title": "broke base behavior", "regression_vs_base": true, "trigger": "POST /sync", "base_vs_head": map[string]any{"base": "returns 200", "head": "returns 500"}}),
+				finding(map[string]any{"severity": "P1", "title": "new feature edge case", "regression_vs_base": false, "trigger": "POST /new"}),
 			},
 			wantStamped: true, wantSeverity: "P1", wantDeferred: []int{1},
 		},
 		{
 			name: "string true on regression_vs_base still blocks",
 			findings: []json.RawMessage{
-				finding(map[string]any{"severity": "P1", "title": "quoted regression", "regression_vs_base": "true"}),
+				finding(map[string]any{"severity": "P1", "title": "quoted regression", "regression_vs_base": "true", "trigger": "POST /sync", "base_vs_head": map[string]any{"base": "succeeds", "head": "errors"}}),
 				finding(map[string]any{"severity": "P2", "title": "minor nit"}),
 			},
 			wantStamped: true, wantSeverity: "P1", wantDeferred: []int{1},
@@ -456,9 +456,9 @@ func TestReviewStopRoundKeepsP0AndP1RegressionsBlocking(t *testing.T) {
 			// #3088: after the stop round a P2 or P3 regression no longer blocks.
 			name: "P2 and P3 regressions defer while a P1 regression blocks",
 			findings: []json.RawMessage{
-				finding(map[string]any{"severity": "P1", "title": "broke base behavior", "regression_vs_base": true}),
-				finding(map[string]any{"severity": "P2", "title": "slower on base path", "regression_vs_base": true}),
-				finding(map[string]any{"severity": "P3", "title": "log wording regressed", "regression_vs_base": true}),
+				finding(map[string]any{"severity": "P1", "title": "broke base behavior", "regression_vs_base": true, "trigger": "POST /sync", "base_vs_head": map[string]any{"base": "returns 200", "head": "returns 500"}}),
+				finding(map[string]any{"severity": "P2", "title": "slower on base path", "regression_vs_base": true, "trigger": "POST /sync", "base_vs_head": map[string]any{"base": "10ms", "head": "20ms"}}),
+				finding(map[string]any{"severity": "P3", "title": "log wording regressed", "regression_vs_base": true, "trigger": "POST /sync", "base_vs_head": map[string]any{"base": "says ok", "head": "says done"}}),
 			},
 			wantStamped: true, wantSeverity: "P1", wantDeferred: []int{1, 2},
 		},
@@ -466,7 +466,7 @@ func TestReviewStopRoundKeepsP0AndP1RegressionsBlocking(t *testing.T) {
 			name: "only P0 and regressions leaves nothing to defer",
 			findings: []json.RawMessage{
 				finding(map[string]any{"severity": "P0", "title": "crash"}),
-				finding(map[string]any{"severity": "P1", "title": "regression", "regression_vs_base": true}),
+				finding(map[string]any{"severity": "P1", "title": "regression", "regression_vs_base": true, "trigger": "POST /sync", "base_vs_head": map[string]any{"base": "returns 200", "head": "panics"}}),
 			},
 			wantStamped: false,
 		},
@@ -652,7 +652,7 @@ func stopRoundContinuation(uid, file string, regression bool) string {
 		location = `"file":"` + file + `","line":3,`
 	}
 	return fmt.Sprintf(`{"gitmoot_result":{"decision":"changes_requested","severity":"P1","summary":"stop round","evidence":"static_only","findings":[`+
-		`{"severity":"P1","title":"parser still drops the last row","detail":"the off-by-one is unchanged",%s"continues_uid":%q,"regression_vs_base":%t}`+
+		`{"severity":"P1","title":"parser still drops the last row","detail":"the off-by-one is unchanged",%s"continues_uid":%q,"regression_vs_base":%t,"trigger":"parsing 2-row CSV","base_vs_head":{"base":"parses 2 rows","head":"drops row 2"}}`+
 		`],"changes_made":[],"tests_run":[],"needs":[]}}`, location, uid, regression)
 }
 

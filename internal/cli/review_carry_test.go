@@ -142,7 +142,7 @@ func TestPreMergeVerdictAtHeadAttachesOnlyToAgreedCleanApprovals(t *testing.T) {
 	// #2873 round 4: a P3 approval still holding an open P1 finding owes the
 	// post-merge fix-or-revert action.
 	openP1 := approved()
-	openP1.Severity, openP1.Findings = "P3", []json.RawMessage{json.RawMessage(`{"severity":"P1","title":"nil map write"}`)}
+	openP1.Severity, openP1.Findings = "P3", []json.RawMessage{json.RawMessage(`{"severity":"P1","title":"nil map write","trigger":"POST /sync on cold start"}`)}
 	skipped := approved()
 	skipped.Decision = "skipped"
 	for _, tc := range []struct {
@@ -209,7 +209,7 @@ func TestPostMergeAttachVerdictCountsEveryReviewAtTheHead(t *testing.T) {
 	}
 	approved := &workflow.AgentResult{Decision: "approved", Summary: "ok", TestsRun: []string{"go test ./..."}, Evidence: "executed"}
 	openP1 := &workflow.AgentResult{Decision: "approved", Summary: "ok", TestsRun: []string{"go test ./..."}, Evidence: "executed",
-		Severity: "P3", Findings: []json.RawMessage{json.RawMessage(`{"severity":"P1","title":"nil map write"}`)}}
+		Severity: "P3", Findings: []json.RawMessage{json.RawMessage(`{"severity":"P1","title":"nil map write","trigger":"POST /sync on cold start"}`)}}
 	blocking := &workflow.AgentResult{Decision: "changes_requested", Severity: "P2", Summary: "no", TestsRun: []string{"go test ./..."}, Evidence: "executed"}
 	succeeded, running, failed := string(workflow.JobSucceeded), string(workflow.JobRunning), string(workflow.JobFailed)
 	for _, tc := range []struct {
@@ -318,7 +318,7 @@ func TestReviewRequestPostMergeDoesNotHideASplitReviewObjection(t *testing.T) {
 	saveReviewRouterVerdictWith(t, store, preMerge.JobID, "approved", []string{"rename helper"})
 	encoded, err := json.Marshal(workflow.JobPayload{Repo: "owner/repo", PullRequest: 12, HeadSHA: head, ReviewPurpose: "code", ReviewPart: "parser",
 		Result: &workflow.AgentResult{Decision: "approved", Severity: "P3", Summary: "ok", TestsRun: []string{"go test ./..."}, Evidence: "executed",
-			Findings: []json.RawMessage{json.RawMessage(`{"severity":"P1","title":"nil map write"}`)}}})
+			Findings: []json.RawMessage{json.RawMessage(`{"severity":"P1","title":"nil map write","trigger":"POST /sync on cold start"}`)}}})
 	if err != nil {
 		t.Fatal(err)
 	}

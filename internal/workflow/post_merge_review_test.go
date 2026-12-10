@@ -48,7 +48,7 @@ func TestPostMergeReviewFilesFollowUpsWithoutReviewLifecycle(t *testing.T) {
 				Repo: "jerryfane/joltra", Branch: "task-5", PullRequest: 5, HeadSHA: "head5", TaskID: "task-5",
 				WorkflowID: "wf-post-merge", ReviewRequester: "deimos", PostMergeReview: true,
 				Result: &AgentResult{Decision: decision, Summary: "post-merge verdict", Findings: []json.RawMessage{
-					rawPostMergeFinding(t, map[string]any{"severity": "P1", "title": "Retry can no longer restart a stuck pass", "detail": "the retry path returns early", "file": "src/retry.ts", "line": 12}),
+					rawPostMergeFinding(t, map[string]any{"severity": "P1", "title": "Retry can no longer restart a stuck pass", "detail": "the retry path returns early", "file": "src/retry.ts", "line": 12, "trigger": "retrying a stuck pass"}),
 					rawPostMergeFinding(t, map[string]any{"severity": "P2", "title": "Playhead desyncs on collapsed cuts", "detail": "offset is not projected", "file": "src/player.ts", "line": 40}),
 					rawPostMergeFinding(t, map[string]any{"severity": "P3", "title": "Naming nit"}),
 					rawPostMergeFinding(t, map[string]any{"severity": "P2", "title": "Withdrawn claim", "state": "withdrawn"}),
