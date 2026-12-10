@@ -299,6 +299,48 @@ remote_provider = "e2b"
 		if provider, _, diag := cfg.RemoteReviewDefault("owner/inherit"); provider != RemoteExecProviderAnySandbox || diag != nil {
 			t.Fatalf("%s: owner/inherit = %q (%v), want the fleet anysandbox", name, provider, diag)
 		}
+		// r5: a header-shaped line inside a string sets no scope, so the
+		// real safeguards after the string still apply.
+		cfg, err = LoadReviewConfig(writeReviewChecksConfig(t, `[repos."owner/guarded".review]
+checks_backend = "remote"
+checks_upload = "merged-tree"
+notes = """
+[repos."owner/guarded ".review]
+"""
+checks_upload_exclude = ["secrets/**"]
+checks_upload_gate_command = "/usr/local/bin/gate"
+`+extra))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if route, err := cfg.ChecksRoute("owner/guarded"); err != nil || strings.Join(route.UploadExclude, ",") != "secrets/**" || route.UploadGateCommand != "/usr/local/bin/gate" {
+			t.Fatalf("%s: owner/guarded route = %+v, %v; want both upload safeguards", name, route, err)
+		}
+		// r5 (#3126): an exclusion declared as a dotted table is refused,
+		// never read as no exclusions.
+		cfg, err = LoadReviewConfig(writeReviewChecksConfig(t, `[repos."owner/dotted".review]
+checks_backend = "remote"
+"checks_upload" = "merged-tree"
+checks_upload_exclude.paths = ["fixtures/private/**"]
+`+extra))
+		if err == nil {
+			if route, routeErr := cfg.ChecksRoute("owner/dotted"); routeErr == nil {
+				t.Fatalf("%s: owner/dotted route = %+v: a dotted table declaration was not refused", name, route)
+			}
+		}
+		// An inline review table is not a review table on either valid
+		// path: the repository keeps the fleet default.
+		cfg, err = LoadReviewConfig(writeReviewConfig(t, `[review]
+remote_provider = "anysandbox"
+[repos."owner/inline"]
+review = { remote_provider = "e2b" }
+`+extra))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if provider, _, diag := cfg.RemoteReviewDefault("owner/inline"); provider != RemoteExecProviderAnySandbox || diag != nil {
+			t.Fatalf("%s: owner/inline = %q (%v), want the fleet anysandbox", name, provider, diag)
+		}
 	}
 	// r3: a DEL inside an unrelated string of an invalid file is no
 	// background_paths declaration, as on main.

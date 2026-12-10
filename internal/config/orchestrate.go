@@ -873,7 +873,10 @@ func LoadReviewConfig(paths Paths) (ReviewConfig, error) {
 		}
 		key, value := item.key, item.value
 		if item.structural {
-			key = assignmentKey(key)
+			key = item.field
+			if item.dotted {
+				value = unreadableTOMLValue
+			}
 		}
 		if invalidBackgroundVeto && keyTextNames(item.key, backgroundPathsKey) {
 			// A background_paths setting this reading found in a review
