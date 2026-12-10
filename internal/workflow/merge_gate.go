@@ -26,6 +26,9 @@ const (
 	// GitmootMergeGateContext is the canonical commit-status context for the
 	// native merge gate and every observer of its current-head verdict.
 	GitmootMergeGateContext = "gitmoot/merge-gate"
+	// GitmootReviewLevelContext is the commit-status context `gitmoot review
+	// level` and the review worker post a pull request's review level under.
+	GitmootReviewLevelContext = "gitmoot/review-level"
 	// GitmootNoCIContext is the merge gate's synthetic success stamped on a
 	// head that genuinely reports no external CI; it is not CI itself.
 	GitmootNoCIContext                 = "gitmoot/ci"

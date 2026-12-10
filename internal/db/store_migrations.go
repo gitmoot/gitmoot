@@ -3675,6 +3675,17 @@ CREATE TABLE review_deferral_filings (
 );
 CREATE INDEX idx_review_deferral_filings_due ON review_deferral_filings(state, next_attempt_at);
 	`,
+	// #3159: the pull requests the daemon has seen open. A row whose PR leaves
+	// the open listing is settled once: any gitmoot/merge-gate or
+	// gitmoot/review-level status still pending on its final head gets a
+	// terminal state, and the row is deleted.
+	`
+CREATE TABLE pr_status_watch (
+	repo_full_name TEXT NOT NULL,
+	pr_number INTEGER NOT NULL,
+	PRIMARY KEY (repo_full_name, pr_number)
+);
+	`,
 }
 
 // idxWakeOutboxOpenTerm2913 is the WHERE of the partial idx_wake_outbox_open

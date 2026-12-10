@@ -1449,6 +1449,42 @@ func (s *Store) ForgetCommentThread(ctx context.Context, repoFullName string, pr
 	return err
 }
 
+// ListStatusWatchedPullRequests returns the PRs of a repo the daemon has seen
+// open and has not yet settled after they closed (#3159).
+func (s *Store) ListStatusWatchedPullRequests(ctx context.Context, repoFullName string) (map[int64]struct{}, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT pr_number FROM pr_status_watch WHERE repo_full_name = ?`, strings.TrimSpace(repoFullName))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	watched := map[int64]struct{}{}
+	for rows.Next() {
+		var number int64
+		if err := rows.Scan(&number); err != nil {
+			return nil, err
+		}
+		watched[number] = struct{}{}
+	}
+	return watched, rows.Err()
+}
+
+// WatchPullRequestStatuses records an open PR, so its gitmoot statuses are
+// settled once it closes (#3159).
+func (s *Store) WatchPullRequestStatuses(ctx context.Context, repoFullName string, prNumber int64) error {
+	repoFullName = strings.TrimSpace(repoFullName)
+	if repoFullName == "" {
+		return errors.New("repo full name is required")
+	}
+	_, err := s.db.ExecContext(ctx, `INSERT OR IGNORE INTO pr_status_watch(repo_full_name, pr_number) VALUES (?, ?)`, repoFullName, prNumber)
+	return err
+}
+
+// ForgetPullRequestStatusWatch drops a settled PR's row.
+func (s *Store) ForgetPullRequestStatusWatch(ctx context.Context, repoFullName string, prNumber int64) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM pr_status_watch WHERE repo_full_name = ? AND pr_number = ?`, strings.TrimSpace(repoFullName), prNumber)
+	return err
+}
+
 // ListRecoveryCommentThreads returns the PRs of a repo whose whole comment thread
 // the recovery-only PR poller has read and handled while open (#2819). It is
 // apart from pr_comment_threads because that poller handles only recovery

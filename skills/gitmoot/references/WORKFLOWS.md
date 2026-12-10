@@ -476,7 +476,12 @@ a comment or another table never turns it off.
    through Gitmoot: enqueue the head with
    `gh pr merge 42 --repo owner/repo --squash --match-head-commit <40-hex-sha>`.
    Wait on CI checks, not on the `gitmoot/merge-gate` status, which is
-   Gitmoot's own.
+   Gitmoot's own. A gate pending only on `gitmoot/review-level` is evaluated
+   again on each poll and merges once that turns green. When a pull request
+   merges or closes (inside Gitmoot or not), the daemon's next poll turns any
+   `gitmoot/merge-gate` or `gitmoot/review-level` still pending on its final
+   head into success ("pull request merged") or failure ("pull request closed
+   without merging"); a status already settled is left as it is.
 6. If the pull request stops moving between steps (no CI on the head, red CI,
    a level 3 head nobody asked to review, green but unmerged, a forgotten
    draft), `gitmoot pr stalled --repo owner/repo` names the state, the owning

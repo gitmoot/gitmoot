@@ -517,6 +517,11 @@ func (d Daemon) PollOnce(ctx context.Context) error {
 	if err := d.reconcileStaleTasks(ctx, openBranches); err != nil && firstErr == nil {
 		firstErr = err
 	}
+	// After the reconcilers above, so a terminal status the gate posts for a
+	// closed pull request lands first and is left as it is (#3159).
+	if err := d.settleClosedPullRequestStatuses(ctx, pulls); err != nil && firstErr == nil {
+		firstErr = err
+	}
 	if d.WatchIssues {
 		if err := d.PollIssuesOnce(ctx); err != nil && firstErr == nil {
 			firstErr = err
@@ -2030,12 +2035,7 @@ func mergeGateMarkerApplies(state string) bool {
 }
 
 func latestMergeGateStatus(statuses []github.CommitStatus) (github.CommitStatus, bool) {
-	for i := len(statuses) - 1; i >= 0; i-- {
-		if strings.TrimSpace(statuses[i].Context) == workflow.GitmootMergeGateContext {
-			return statuses[i], true
-		}
-	}
-	return github.CommitStatus{}, false
+	return latestStatusForContext(statuses, workflow.GitmootMergeGateContext)
 }
 
 func (d Daemon) recordMergeGateStatusObservation(ctx context.Context, pullRequest int64, headSHA string, kind string) {
