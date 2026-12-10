@@ -412,13 +412,18 @@ func classifyRemoteReviewChecks(checks []github.PullRequestCheck, protection *re
 			continue
 		}
 		result.green = false
-		if result.detail == "" {
-			result.detail = fmt.Sprintf("remote review CI policy requires green current-head checks; %q is %s", check.Name, firstNonEmptyRemoteReview(bucket, state, "unknown"))
-		}
+		detail := fmt.Sprintf("remote review CI policy requires green current-head checks; %q is %s", check.Name, firstNonEmptyRemoteReview(bucket, state, "unknown"))
 		result.pendingOnly = bucket == "pending" || (bucket == "" &&
 			(state == "pending" || state == "queued" || state == "in_progress" || state == "expected" || state == "waiting" || state == "requested"))
 		if !result.pendingOnly {
+			// The failed check decides the refusal, so it is the one the
+			// detail names, not a still-pending check listed before it: a
+			// red-CI refusal that names a running check reads as a wait.
+			result.detail = detail
 			return result
+		}
+		if result.detail == "" {
+			result.detail = detail
 		}
 	}
 	if ignored && result.green {
