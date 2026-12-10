@@ -19,9 +19,7 @@ const (
 	closedPullRequestSettleLimit = 20
 	// settleQuietPeriod is how long a closure and every job naming its pull
 	// request or head must have been still before the closure is settled.
-	settleQuietPeriod        = 10 * time.Minute
-	settledMergedDescription = "pull request merged; gitmoot stopped tracking this head"
-	settledClosedDescription = "pull request closed; gitmoot stopped tracking this head"
+	settleQuietPeriod = 10 * time.Minute
 )
 
 // settledStatusContexts are the gitmoot-owned contexts a closed pull request
@@ -178,10 +176,7 @@ func (d Daemon) settleClosedPullRequest(ctx context.Context, number int64, openH
 	if err != nil {
 		return false, err
 	}
-	description := settledClosedDescription
-	if pullRequestListedAsMerged(pull) {
-		description = settledMergedDescription
-	}
+	description := workflow.GitmootClosureDescription
 	// Every pending context is tried even when one write fails, so a context
 	// GitHub refuses (it keeps at most 1000 statuses per context and SHA) does
 	// not keep the other pending. The writes skip the client's own duplicate

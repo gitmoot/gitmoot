@@ -278,7 +278,7 @@ CI is green. Otherwise ask the role that may merge (your coordinator, or the
 owner).
 
 **The `gitmoot/merge-gate` status is Gitmoot's own, not CI.** It shows what
-the gate last decided at that head, and the daemon updates it on its next poll. Once a pull request merges or closes, it or `gitmoot/review-level` left pending turns `error` after a 10-minute quiet period, never success.
+the gate last decided at that head, and the daemon updates it on its next poll. For a pull request the daemon saw open, it or `gitmoot/review-level` left pending turns `error` on an eligible poll after it merges or closes, never success (timing and exceptions: `references/WORKFLOWS.md`).
 Wait on your CI checks, not on it: `gh pr checks --watch` also waits on this
 status. Read the gate's actual answer with `review status` or `/gitmoot merge`.
 

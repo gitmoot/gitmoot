@@ -1506,19 +1506,17 @@ type PullRequestStatusWriter struct {
 // blocked at or after since: a blocked review still posts its pending result.
 // It reads the denormalized repo and pull_request columns and only the head
 // from the payload, so no verdict data is decoded. GitHub repository names
-// are case-insensitive, so repo is too.
+// are case-insensitive, so repo is too. Each state has its own branch so
+// SQLite reads only that state's rows through its partial index.
 func (s *Store) ListPullRequestStatusWriters(ctx context.Context, repoFullName string, since time.Time) ([]PullRequestStatusWriter, error) {
 	repoFullName = strings.TrimSpace(repoFullName)
 	cutoff := since.UTC().Format("2006-01-02 15:04:05")
-	rows, err := s.db.QueryContext(ctx, `SELECT pull_request, CASE WHEN json_valid(payload) THEN COALESCE(json_extract(payload, '$.head_sha'), '') ELSE '' END
-FROM jobs WHERE state IN ('queued', 'running') AND lower(repo) = lower(?)
-UNION ALL
-SELECT pull_request, CASE WHEN json_valid(payload) THEN COALESCE(json_extract(payload, '$.head_sha'), '') ELSE '' END
-FROM jobs WHERE state IN ('succeeded', 'failed', 'cancelled') AND updated_at >= ? AND lower(repo) = lower(?)
-UNION ALL
-SELECT pull_request, CASE WHEN json_valid(payload) THEN COALESCE(json_extract(payload, '$.head_sha'), '') ELSE '' END
-FROM jobs WHERE state = 'blocked' AND updated_at >= ? AND lower(repo) = lower(?)`,
-		repoFullName, cutoff, repoFullName, cutoff, repoFullName)
+	const writerSelect = `SELECT pull_request, CASE WHEN json_valid(payload) THEN COALESCE(json_extract(payload, '$.head_sha'), '') ELSE '' END FROM jobs WHERE `
+	rows, err := s.db.QueryContext(ctx, writerSelect+`state = 'queued' AND lower(repo) = lower(?)
+UNION ALL `+writerSelect+`state = 'running' AND lower(repo) = lower(?)
+UNION ALL `+writerSelect+`state IN ('succeeded', 'failed', 'cancelled') AND updated_at >= ? AND lower(repo) = lower(?)
+UNION ALL `+writerSelect+`state = 'blocked' AND updated_at >= ? AND lower(repo) = lower(?)`,
+		repoFullName, repoFullName, cutoff, repoFullName, cutoff, repoFullName)
 	if err != nil {
 		return nil, err
 	}
