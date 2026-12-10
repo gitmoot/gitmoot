@@ -193,6 +193,15 @@ A command whose copy cannot be written exits 125 ("could not keep a copy of
 this command's output"). A review the window could not save fails as before;
 re-run it.
 
+### A different model for later review rounds
+
+A repository can override the first review model for pre-merge rounds 2+
+under `[repos."owner/repo".review]` with `later_rounds_model = "provider/model"`
+and an optional expiry `later_rounds_model_until = "YYYY-MM-DD"` (inclusive
+through end of UTC day, or an RFC3339 timestamp). Round 1 stays on the
+`[review_router]` pool; rounds 2+ prepend `later_rounds_model` ahead of the
+existing fallback chain. An invalid value warns and keeps the default pool.
+
 ## Paths that need no review
 
 A repository can list paths that need no review before merge:

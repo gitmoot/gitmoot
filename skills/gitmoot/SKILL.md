@@ -200,13 +200,6 @@ held up by an earlier level of the pull request, and `reason:` says `config:`.
 It is refused for `gitmoot/gitmoot`, which always needs review; an invalid
 value prints a warning and the normal rules apply. Paths that need no review (`background_paths`): [references/WORKFLOWS.md](references/WORKFLOWS.md#paths-that-need-no-review).
 
-A repository can also override the first review model for pre-merge rounds 2+
-under `[repos."owner/repo".review]` with `later_rounds_model = "provider/model"`
-and an optional expiry `later_rounds_model_until = "YYYY-MM-DD"` (inclusive
-through end of UTC day, or an RFC3339 timestamp). Round 1 stays on the
-`[review_router]` pool; rounds 2+ prepend `later_rounds_model` ahead of the
-existing fallback chain. An invalid value warns and keeps the default pool.
-
 A pull request's level never drops: if an earlier head of it, or an earlier
 run on the same head, was judged higher, that level holds. `reason:` then says
 `ratchet:` and names the earlier decision (head, time, reason) and this head's
