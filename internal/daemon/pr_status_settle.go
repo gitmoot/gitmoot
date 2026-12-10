@@ -14,8 +14,7 @@ const (
 	// closedPullRequestSettleLimit bounds the pull requests settled per poll, so
 	// a backlog of closures drains over several polls instead of one burst of
 	// GitHub calls. Each closure costs one pull request read and one combined
-	// status read; only one that still has a pending gitmoot context adds a
-	// write per such context and one status list read.
+	// status read, plus a write per gitmoot context still pending.
 	closedPullRequestSettleLimit = 20
 	settledMergedDescription     = "pull request merged"
 	settledClosedDescription     = "pull request closed without merging"
@@ -65,19 +64,31 @@ func (d Daemon) settleClosedPullRequestStatuses(ctx context.Context, pulls []git
 			openHeads[head] = struct{}{}
 		}
 	}
-	var firstErr error
-	attempted := 0
+	var closed []int64
 	for _, number := range watched {
 		if _, ok := open[number]; ok {
 			continue
 		}
-		if attempted == closedPullRequestSettleLimit {
+		closed = append(closed, number)
+		if len(closed) == closedPullRequestSettleLimit {
 			break
 		}
-		attempted++
-		settled, err := d.settleClosedPullRequest(ctx, number, openHeads)
-		if err != nil {
-			d.logf("settling gitmoot statuses for closed %s#%d failed: %v", repo, number, err)
+	}
+	if len(closed) == 0 {
+		return nil
+	}
+	writing, err := d.pullRequestsWithActiveJobs(ctx)
+	if err != nil {
+		return err
+	}
+	var firstErr error
+	for _, number := range closed {
+		settled := false
+		if _, busy := writing[number]; !busy {
+			settled, err = d.settleClosedPullRequest(ctx, number, openHeads)
+			if err != nil {
+				d.logf("settling gitmoot statuses for closed %s#%d failed: %v", repo, number, err)
+			}
 		}
 		if settled {
 			err = d.Store.ForgetPullRequestStatusWatch(ctx, repo, number)
@@ -89,6 +100,29 @@ func (d Daemon) settleClosedPullRequestStatuses(ctx context.Context, pulls []git
 		}
 	}
 	return firstErr
+}
+
+// pullRequestsWithActiveJobs returns this repository's pull requests that a
+// queued or running job is working on. Such a job posts its own verdict on
+// gitmoot/review-level or gitmoot/merge-gate when it finishes, and GitHub has
+// no conditional status write, so a settlement in flight beside it could
+// replace that newer verdict. The settlement waits until no job is working on
+// the pull request instead.
+func (d Daemon) pullRequestsWithActiveJobs(ctx context.Context) (map[int64]struct{}, error) {
+	jobs, err := d.Store.ListActiveJobs(ctx)
+	if err != nil {
+		return nil, err
+	}
+	repo := d.Repo.FullName()
+	writing := map[int64]struct{}{}
+	for _, job := range jobs {
+		payload, err := workflow.DecodeJobPayload(job)
+		if err != nil || payload.PullRequest <= 0 || !strings.EqualFold(strings.TrimSpace(payload.Repo), repo) {
+			continue
+		}
+		writing[int64(payload.PullRequest)] = struct{}{}
+	}
+	return writing, nil
 }
 
 // settleClosedPullRequest settles one pull request that left the open listing.
@@ -122,78 +156,29 @@ func (d Daemon) settleClosedPullRequest(ctx context.Context, number int64, openH
 	}
 	// Every pending context is tried even when one write fails, so a context
 	// GitHub refuses (it keeps at most 1000 statuses per context and SHA) does
-	// not keep the other pending.
+	// not keep the other pending. The writes skip the client's own duplicate
+	// check: the combined status was read just above.
 	var writeErrs []error
-	written := map[string]settledStatusWrite{}
 	for _, context := range settledStatusContexts {
 		pending, found := latestStatusForContext(combined.Statuses, context)
 		if !found || strings.TrimSpace(pending.State) != "pending" {
 			continue
 		}
-		posted, err := d.GitHub.CreateCommitStatus(ctx, github.CommitStatusInput{
+		if _, err := d.GitHub.CreateCommitStatus(ctx, github.CommitStatusInput{
 			Repo:          d.Repo,
 			SHA:           head,
 			State:         state,
 			Context:       context,
 			Description:   description,
 			Unconditional: true,
-		})
-		if err != nil {
+		}); err != nil {
 			writeErrs = append(writeErrs, fmt.Errorf("%s: %w", context, err))
-			continue
-		}
-		written[context] = settledStatusWrite{pending: pending.ID, posted: posted.ID}
-	}
-	if len(written) > 0 {
-		if err := d.restoreOverwrittenVerdicts(ctx, head, written); err != nil {
-			writeErrs = append(writeErrs, err)
 		}
 	}
 	if err := errors.Join(writeErrs...); err != nil {
 		return false, err
 	}
 	return true, nil
-}
-
-// settledStatusWrite is one settlement post: the pending status it read and
-// the status it posted.
-type settledStatusWrite struct {
-	pending, posted int64
-}
-
-// restoreOverwrittenVerdicts re-posts a verdict another gitmoot writer posted
-// between the settlement's read and its write. GitHub has no conditional status
-// write, so the settlement cannot refuse to post over it; instead it reads the
-// statuses posted since, newest first, and a terminal status of the same
-// context newer than the pending one it read and older than its own post is
-// that verdict, which it posts again so it is the latest once more. A verdict
-// posted after the settlement's own post is already the latest.
-func (d Daemon) restoreOverwrittenVerdicts(ctx context.Context, head string, written map[string]settledStatusWrite) error {
-	statuses, err := d.GitHub.ListCommitStatuses(ctx, d.Repo, head)
-	if err != nil {
-		return fmt.Errorf("checking settled statuses for a newer verdict: %w", err)
-	}
-	var errs []error
-	for context, write := range written {
-		for _, status := range statuses {
-			if strings.TrimSpace(status.Context) != context || status.ID <= write.pending || status.ID >= write.posted || strings.TrimSpace(status.State) == "pending" {
-				continue
-			}
-			if _, err := d.GitHub.CreateCommitStatus(ctx, github.CommitStatusInput{
-				Repo:          d.Repo,
-				SHA:           head,
-				State:         status.State,
-				Context:       context,
-				Description:   status.Description,
-				TargetURL:     status.TargetURL,
-				Unconditional: true,
-			}); err != nil {
-				errs = append(errs, fmt.Errorf("%s: restoring a newer verdict: %w", context, err))
-			}
-			break
-		}
-	}
-	return errors.Join(errs...)
 }
 
 func latestStatusForContext(statuses []github.CommitStatus, context string) (github.CommitStatus, bool) {

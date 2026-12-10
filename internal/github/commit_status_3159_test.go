@@ -22,14 +22,3 @@ func TestCreateCommitStatusUnconditionalPostsWithoutARead3159(t *testing.T) {
 		t.Fatalf("calls = %v, want only the post", runner.calls)
 	}
 }
-
-// The status list is every status on the commit, newest first, with its ID.
-func TestListCommitStatusesReadsEveryStatusOfTheCommit3159(t *testing.T) {
-	resetConditionalState()
-	runner := &fakeRunner{results: []subprocess.Result{ok200(`W/"l1"`, `[{"id":3,"context":"gitmoot/review-level","state":"failure"},{"id":2,"context":"gitmoot/review-level","state":"success"}]`)}}
-	statuses, err := (&GhClient{Runner: runner}).ListCommitStatuses(context.Background(), Repository{Owner: "o", Name: "r"}, "abc")
-	if err != nil || len(statuses) != 2 || statuses[0].ID != 3 || statuses[1].State != "success" {
-		t.Fatalf("ListCommitStatuses = %+v, %v; want both statuses, newest first", statuses, err)
-	}
-	runner.wantArgs(t, 0, "api", "-i", "repos/o/r/commits/abc/statuses?per_page=100")
-}

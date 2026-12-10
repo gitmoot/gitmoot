@@ -135,10 +135,6 @@ func (NoopClient) CreateCommitStatus(context.Context, github.CommitStatusInput) 
 	return github.CommitStatus{}, errors.ErrUnsupported
 }
 
-func (NoopClient) ListCommitStatuses(context.Context, github.Repository, string) ([]github.CommitStatus, error) {
-	return nil, errors.ErrUnsupported
-}
-
 func (NoopClient) ListPullRequestFiles(context.Context, github.Repository, int64) ([]github.PullRequestFile, error) {
 	return nil, errors.ErrUnsupported
 }

@@ -60,7 +60,6 @@ type Client interface {
 	CompareCommits(ctx context.Context, repo Repository, base string, head string) (CompareResult, error)
 	ListPullRequestChecks(ctx context.Context, repo Repository, number int64) ([]PullRequestCheck, error)
 	CreateCommitStatus(ctx context.Context, input CommitStatusInput) (CommitStatus, error)
-	ListCommitStatuses(ctx context.Context, repo Repository, ref string) ([]CommitStatus, error)
 	ListPullRequestFiles(ctx context.Context, repo Repository, number int64) ([]PullRequestFile, error)
 	ListPullRequestCommits(ctx context.Context, repo Repository, number int64) ([]PullRequestCommit, error)
 	ListCompareCommits(ctx context.Context, repo Repository, base string, head string) ([]PullRequestCommit, error)
@@ -1932,16 +1931,6 @@ func (c *GhClient) CreateCommitStatus(ctx context.Context, input CommitStatusInp
 	}
 	err := c.apiJSON(ctx, true, &status, args...)
 	return status, err
-}
-
-// ListCommitStatuses reads the newest page of a ref's commit statuses, every
-// status ever posted and not only the latest per context, newest first.
-func (c *GhClient) ListCommitStatuses(ctx context.Context, repo Repository, ref string) ([]CommitStatus, error) {
-	var statuses []CommitStatus
-	if err := c.readJSON(ctx, repo, &statuses, endpoint(repo, "commits", ref, "statuses")+"?per_page=100"); err != nil {
-		return nil, err
-	}
-	return statuses, nil
 }
 
 func (c *GhClient) ListPullRequestFiles(ctx context.Context, repo Repository, number int64) ([]PullRequestFile, error) {

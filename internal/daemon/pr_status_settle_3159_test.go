@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gitmoot/gitmoot/internal/db"
 	"github.com/gitmoot/gitmoot/internal/github"
 	"github.com/gitmoot/gitmoot/internal/workflow"
 )
@@ -219,24 +220,35 @@ func TestPollOnceDefersSettlingAHeadAnOpenPullRequestShares3159(t *testing.T) {
 	}
 }
 
-// #3159 review P1: a verdict another gitmoot writer posts between the
-// settlement's read and its write is restored, so the settlement never
-// leaves a newer tested verdict overwritten.
-func TestPollOnceRestoresAVerdictPostedDuringSettlement3159(t *testing.T) {
+// #3159 review P1 (rounds 1 and 2): a job working on the pull request posts
+// its own verdict when it finishes, and GitHub has no conditional status
+// write, so a settlement beside it could replace that newer verdict. The
+// settlement waits until no queued or running job is working on the pull
+// request, and the job's verdict stands.
+func TestPollOnceDefersSettlingWhileAJobWorksOnThePullRequest3159(t *testing.T) {
+	ctx := context.Background()
 	f := newSettleFixture(t)
 	f.poll()
 	f.status(workflow.GitmootReviewLevelContext, "pending")
-	f.client.beforeStatus = func(input github.CommitStatusInput) {
-		if input.Description != settledClosedDescription {
-			return
-		}
-		f.client.beforeStatus = nil
-		f.status(workflow.GitmootReviewLevelContext, "success")
+	seeded := len(f.client.statuses)
+	payload := `{"repo":"jerryfane/local-image-studio","pull_request":80}`
+	if err := f.daemon.Store.CreateJob(ctx, db.Job{ID: "review-80", Agent: "reviewer", Type: "review", State: string(workflow.JobRunning), Payload: payload}); err != nil {
+		t.Fatal(err)
 	}
 	f.leave(false)
 	f.poll()
+	if posted := f.postedAfter(seeded); len(posted) != 0 {
+		t.Fatalf("posted %+v while a job works on the pull request; want nothing", posted)
+	}
+
+	// The job posts its verdict and ends; settlement leaves the verdict alone.
+	f.status(workflow.GitmootReviewLevelContext, "success")
+	if err := f.daemon.Store.UpdateJobState(ctx, "review-80", string(workflow.JobSucceeded)); err != nil {
+		t.Fatal(err)
+	}
+	f.poll()
 	if got := f.latest(workflow.GitmootReviewLevelContext); got.State != "success" || got.Description != "seeded" {
-		t.Fatalf("review-level is %+v; want the verdict posted during settlement restored", got)
+		t.Fatalf("review-level is %+v; want the job's verdict to stand", got)
 	}
 }
 
