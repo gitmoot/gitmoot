@@ -30,9 +30,16 @@ import (
 type reviewChecksRoute struct {
 	config.ReviewChecksRoute
 	repo string
-	// provider is Provider as a payload stores it: absent for e2b, the
-	// convention requestExecProvider uses.
-	provider string
+}
+
+// selector is Provider as a payload stores it: absent for e2b, the
+// convention requestExecProvider uses. It is derived on every read, so a
+// route whose Provider changes cannot keep a stale selector.
+func (r reviewChecksRoute) selector() string {
+	if r.Provider == config.RemoteExecProviderE2B {
+		return ""
+	}
+	return r.Provider
 }
 
 // loadReviewChecksRoute reads repo's checks routing and reports whether it
@@ -54,11 +61,7 @@ func reviewChecksRouteFrom(reviewConfig config.ReviewConfig, repo string) (revie
 	if !route.Enabled() {
 		return reviewChecksRoute{}, false, nil
 	}
-	provider := route.Provider
-	if provider == config.RemoteExecProviderE2B {
-		provider = ""
-	}
-	return reviewChecksRoute{ReviewChecksRoute: route, repo: repo, provider: provider}, true, nil
+	return reviewChecksRoute{ReviewChecksRoute: route, repo: repo}, true, nil
 }
 
 func (r reviewChecksRoute) setting() string {
@@ -95,7 +98,7 @@ func (r reviewChecksRoute) selectionError(backend string, backendSet bool, provi
 	if normalized == config.RemoteExecProviderE2B {
 		normalized = ""
 	}
-	if provider != "" && normalized != r.provider {
+	if provider != "" && normalized != r.selector() {
 		return fmt.Errorf("%s %s refused for %s: %s routes every review of this repository to checks_provider %q", providerName, provider, r.repo, r.setting(), r.Provider)
 	}
 	return nil
@@ -128,7 +131,7 @@ func (r reviewChecksRoute) runtimeError(paths config.Paths, agentName, runtimeNa
 func (r reviewChecksRoute) routed(payload workflow.JobPayload) bool {
 	backend, set := payload.ExecBackendOverride()
 	return set && strings.TrimSpace(backend) == string(execbackend.Remote) && payload.ReviewChecksRouted &&
-		strings.TrimSpace(payload.ExecProvider) == r.provider && strings.TrimSpace(payload.ExecTemplate) == r.Template &&
+		strings.TrimSpace(payload.ExecProvider) == r.selector() && strings.TrimSpace(payload.ExecTemplate) == r.Template &&
 		payload.ExecRouterPrefer == r.RouterPrefer &&
 		uploadPolicyMatches(payload, r.ReviewChecksRoute) &&
 		(r.Upload != config.ReviewChecksUploadMergedTree || strings.Contains(payload.Instructions, mergedTreeReviewNotice))
@@ -192,7 +195,7 @@ func (w jobWorker) routeReviewChecks(ctx context.Context, job db.Job, payload wo
 	// checks routing and remote default decide here, each with its own
 	// diagnostics.
 	reviewConfig, _ := config.LoadReviewConfig(paths)
-	route, enabled, err := reviewChecksRouteFrom(reviewConfig, strings.TrimSpace(payload.Repo))
+	route, enabled, err := reviewChecksRouteForPayload(reviewConfig, payload)
 	if err != nil {
 		return job, payload, true, err
 	}
@@ -292,7 +295,7 @@ func remoteDefaultStale(reviewConfig config.ReviewConfig, payload workflow.JobPa
 // pinnedChecksRouteMoved reports whether payload's checks route was fixed at
 // dispatch to another provider than route now names, which refuses it.
 func pinnedChecksRouteMoved(payload workflow.JobPayload, route reviewChecksRoute) bool {
-	return payload.ReviewChecksRouted && !payload.ReviewChecksRouteDerived && strings.TrimSpace(payload.ExecProvider) != route.provider
+	return payload.ReviewChecksRouted && !payload.ReviewChecksRouteDerived && strings.TrimSpace(payload.ExecProvider) != route.selector()
 }
 
 // reviewChecksRoutedPayload is payload under the repository's current checks
@@ -373,7 +376,7 @@ func (w jobWorker) reviewChecksRoutedPayload(ctx context.Context, job db.Job, pa
 		payload.ReviewChecksRoutePriorPolicy, payload.ReviewChecksRoutePriorDiskGuard = payload.PolicyRoutedReview, payload.DiskGuardRouted
 	}
 	payload.ExecBackend = string(execbackend.Remote)
-	payload.ExecProvider = route.provider
+	payload.ExecProvider = route.selector()
 	payload.ExecTemplate = route.Template
 	payload.ExecRouterPrefer = route.RouterPrefer
 	payload.ReviewChecksRouted = true
@@ -467,7 +470,7 @@ func routeQueuedReviewChecks(ctx context.Context, worker jobWorker, jobs []db.Jo
 				loaded = true
 			}
 			if payload, err := daemonJobPayload(job); err == nil {
-				route, enabled, err := reviewChecksRouteFrom(reviewConfig, strings.TrimSpace(payload.Repo))
+				route, enabled, err := reviewChecksRouteForPayload(reviewConfig, payload)
 				if err == nil && (route.stale(payload, enabled) || (!enabled && remoteDefaultStale(reviewConfig, payload, providerConfigured))) {
 					routed, _, owned, err := worker.applyReviewChecksRouteToJob(ctx, job, payload, paths, reviewConfig, route, enabled)
 					if !owned {

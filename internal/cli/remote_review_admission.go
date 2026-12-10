@@ -474,6 +474,15 @@ func (w jobWorker) remoteReviewRetryAdmission(ctx context.Context, job db.Job) e
 		// pool: the new model was refused before it ever started.
 		// #2316: a review requeued while its provider cap was full reserved
 		// nothing, so its next lifecycle keeps the cloud attempt it never used.
+		// #3132: an AnySandbox review whose provider lost its run is requeued
+		// once on E2B, a different provider, so that lifecycle gets its attempt.
+		// Its generation is a parsed field, never a substring of provider text.
+		if event.Kind == remoteReviewProviderFallbackEventKind {
+			if granted, ok := remoteReviewProviderFallbackGeneration(event.Message); ok && granted == generation {
+				return nil
+			}
+			continue
+		}
 		if (event.Kind == "retry_queued" || event.Kind == "remote_review_provider_retryable" ||
 			event.Kind == reviewModelFallbackEventKind || event.Kind == remoteReviewCapWaitingEventKind) && strings.Contains(event.Message, marker) {
 			return nil

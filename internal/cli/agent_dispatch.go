@@ -284,22 +284,22 @@ func applyReviewChecksRoute(request *localAgentDispatchRequest, repo string) (bo
 	if !request.Background {
 		return true, fmt.Errorf("foreground review of %s refused: %s runs every review of this repository remotely, which only the daemon can run; dispatch it with --background or --org-role", repo, route.setting())
 	}
-	if err := validateRequestExecProvider(request.Home, route.provider); err != nil {
+	if err := validateRequestExecProvider(request.Home, route.selector()); err != nil {
 		return true, fmt.Errorf("review of %s refused: %s: %w", repo, route.setting(), err)
 	}
 	// Private review evidence is delivered only on E2B (#2476). A checks route
 	// that would move the review to a sandboxd provider is refused here, before
 	// enqueue, rather than shipping the files somewhere they were not pinned for.
-	if request.ReviewEvidence != nil && !reviewEvidenceProviderAllowed(route.provider) {
-		return true, fmt.Errorf("review of %s refused: %s routes it to provider %q, but --evidence-manifest is delivered only to E2B reviews", repo, route.setting(), route.provider)
+	if request.ReviewEvidence != nil && !reviewEvidenceProviderAllowed(route.selector()) {
+		return true, fmt.Errorf("review of %s refused: %s routes it to provider %q, but --evidence-manifest is delivered only to E2B reviews", repo, route.setting(), route.selector())
 	}
 	// Related pull request trees (#2509) reach local and E2B reviews only.
-	if len(request.ReviewRelatedPRs) > 0 && !reviewEvidenceProviderAllowed(route.provider) {
-		return true, fmt.Errorf("review of %s refused: %s routes it to provider %q, but --related-pr trees are delivered only to local and E2B reviews", repo, route.setting(), route.provider)
+	if len(request.ReviewRelatedPRs) > 0 && !reviewEvidenceProviderAllowed(route.selector()) {
+		return true, fmt.Errorf("review of %s refused: %s routes it to provider %q, but --related-pr trees are delivered only to local and E2B reviews", repo, route.setting(), route.selector())
 	}
 	remote := string(execbackend.Remote)
 	request.ExecBackend = &remote
-	request.ExecProvider = route.provider
+	request.ExecProvider = route.selector()
 	request.ExecTemplate = route.Template
 	request.ExecRouterPrefer = route.RouterPrefer
 	request.ReviewChecksRouted = true
