@@ -213,6 +213,39 @@ remote_router_prefer = 'lizard'
 	}
 }
 
+// #3109 r1: in a valid file, text inside a multi-line string is never a
+// setting, so a quoted selector there cannot override a repository's E2B pin;
+// and a '#' inside a literal string is part of the value, not a comment.
+func TestStringContentsAreNeverRemoteSettings(t *testing.T) {
+	cfg, err := LoadReviewConfig(writeReviewConfig(t, `
+[review]
+remote_provider = "anysandbox"
+[repos."owner/pinned".review]
+remote_provider = "e2b"
+checks_upload_gate_command = """
+"remote_provider" = "anysandbox"
+"""
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if provider, prefer, diag := cfg.RemoteReviewDefault("owner/pinned"); provider != "" || prefer != "" || diag != nil {
+		t.Fatalf("pin resolved to %q/%q (%v), want E2B", provider, prefer, diag)
+	}
+	cfg, err = LoadReviewConfig(writeReviewChecksConfig(t, `[repos."owner/hash".review]
+checks_backend = "remote"
+checks_upload = "merged-tree"
+checks_upload_exclude = ['fixtures/case#1/'] # an exclusion
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	route, err := cfg.ChecksRoute("owner/hash")
+	if err != nil || strings.Join(route.UploadExclude, ",") != "fixtures/case#1" {
+		t.Fatalf("owner/hash route = %+v, %v; want the exclusion fixtures/case#1", route, err)
+	}
+}
+
 // A typo in one repository's selector keeps that repository on E2B and is
 // reported for it alone (#3095 r1): it does not enter the load error, which
 // would reset every repository's review policy and remote admission. An
