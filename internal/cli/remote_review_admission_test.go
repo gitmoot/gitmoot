@@ -29,6 +29,14 @@ type remoteReviewAdmissionGitHubStub struct {
 	pullErr   error
 	checks    []github.PullRequestCheck
 	checksErr error
+	// required and requiredKnown are the base branch's protection; unknown
+	// unless a test sets it.
+	required      []string
+	requiredKnown bool
+}
+
+func (s remoteReviewAdmissionGitHubStub) RequiredStatusCheckContexts(context.Context, github.Repository, string) ([]string, bool, error) {
+	return s.required, s.requiredKnown, nil
 }
 
 func (s remoteReviewAdmissionGitHubStub) GetPullRequest(context.Context, github.Repository, int64) (github.PullRequest, error) {

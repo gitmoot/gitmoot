@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"slices"
 	"strconv"
 	"strings"
 
@@ -146,6 +145,9 @@ func (w jobWorker) admitRemoteReview(ctx context.Context, job db.Job, payload wo
 		// The head is read before the checks, which are then read for that
 		// SHA, and read again after them: a push while the checks were read
 		// leaves green checks on a head the pull request no longer has.
+		// baseRef is the branch the pull request targets, as the last head
+		// read reported it: only its protection can say a check is optional.
+		var baseRef string
 		headCurrent := func() error {
 			pull, err := client.GetPullRequest(ctx, repo, int64(payload.PullRequest))
 			if err != nil {
@@ -154,6 +156,7 @@ func (w jobWorker) admitRemoteReview(ctx context.Context, job db.Job, payload wo
 			if currentHead := strings.ToLower(strings.TrimSpace(pull.HeadSHA)); currentHead != head {
 				return newRemoteReviewGateRefusal(remoteReviewAvoidedStale, fmt.Sprintf("remote review head %s is stale; pull request #%d is now at %s", head, payload.PullRequest, currentHead))
 			}
+			baseRef = pull.BaseRef
 			return nil
 		}
 		if err := headCurrent(); err != nil {
@@ -168,7 +171,7 @@ func (w jobWorker) admitRemoteReview(ctx context.Context, job db.Job, payload wo
 			if err := headCurrent(); err != nil {
 				return false, err
 			}
-			ci := classifyRemoteReviewChecks(checks)
+			ci := classifyRemoteReviewChecks(checks, optionalActionRequiredCheck(ctx, client, repo, baseRef))
 			// A checks-routed review never takes an empty rollup as proof that
 			// the repository has no CI: GitHub registers a push's checks after
 			// it, and nothing here can tell "not yet" from "never". It waits
@@ -264,19 +267,65 @@ type remoteReviewCheckState struct {
 	detail      string
 }
 
+// remoteReviewRequiredChecks is the branch-protection read a GitHub client
+// may offer; one that does not leaves every check required.
+type remoteReviewRequiredChecks interface {
+	RequiredStatusCheckContexts(context.Context, github.Repository, string) ([]string, bool, error)
+}
+
+// optionalActionRequiredCheck reports whether a check run named name, whose
+// conclusion is action_required, is one baseRef's protection does not
+// require (#3048, as the merge gate's #2605): such a check waits on a person
+// to run it on demand and never decides the head. The protection is read at
+// most once, and only when such a check is seen. A protection that is
+// unknown, or a client that cannot read it, keeps the check blocking.
+func optionalActionRequiredCheck(ctx context.Context, client remoteReviewAdmissionGitHub, repo github.Repository, baseRef string) func(string) bool {
+	var (
+		loaded   bool
+		known    bool
+		required map[string]bool
+	)
+	return func(name string) bool {
+		if name == "" || strings.TrimSpace(baseRef) == "" {
+			return false
+		}
+		if !loaded {
+			loaded = true
+			reader, ok := client.(remoteReviewRequiredChecks)
+			if !ok {
+				return false
+			}
+			contexts, contextsKnown, err := reader.RequiredStatusCheckContexts(ctx, repo, baseRef)
+			if err != nil || !contextsKnown {
+				return false
+			}
+			known, required = true, make(map[string]bool, len(contexts))
+			for _, context := range contexts {
+				required[strings.TrimSpace(context)] = true
+			}
+		}
+		return known && !required[name]
+	}
+}
+
 // The merge gate and the review-level status both consume review results (an
 // L3 review-level status stays pending until a review approves), so neither can
 // be a prerequisite for obtaining one: counting either would hold every L3
 // review off the remote backend forever. Other gitmoot statuses, including
 // security checks, remain prerequisites.
-func classifyRemoteReviewChecks(checks []github.PullRequestCheck) remoteReviewCheckState {
+//
+// optional, when set, reports whether an action_required check run of that
+// name is one branch protection does not require: it counts as reported CI
+// and decides nothing.
+func classifyRemoteReviewChecks(checks []github.PullRequestCheck, optional func(string) bool) remoteReviewCheckState {
 	result := remoteReviewCheckState{green: true}
 	for _, check := range checks {
 		// gitmoot's own bookkeeping statuses are not CI: the review level, the
 		// merge gate's verdict, and gitmoot/ci, the merge gate's stamp that it
 		// found no CI. A head reporting only those has no CI reported yet. A
 		// gitmoot check that gates the code (gitmoot/security) still counts.
-		if name := strings.TrimSpace(check.Name); name == workflow.GitmootMergeGateContext || name == reviewLevelStatusContext || name == workflow.GitmootNoCIContext {
+		name := strings.TrimSpace(check.Name)
+		if name == workflow.GitmootMergeGateContext || name == reviewLevelStatusContext || name == workflow.GitmootNoCIContext {
 			continue
 		}
 		result.present = true
@@ -287,6 +336,9 @@ func classifyRemoteReviewChecks(checks []github.PullRequestCheck) remoteReviewCh
 		}
 		if bucket == "pass" || bucket == "skipping" ||
 			(bucket == "" && (state == "success" || state == "skipped" || state == "neutral")) {
+			continue
+		}
+		if state == "action_required" && optional != nil && optional(name) {
 			continue
 		}
 		result.green = false
@@ -452,9 +504,7 @@ func checksHoldEligible(payload workflow.JobPayload) bool {
 func sameChecksHoldRoute(a, b workflow.JobPayload) bool {
 	return sameRemoteReviewDelivery(a, b) &&
 		a.ReviewChecksRouteDerived == b.ReviewChecksRouteDerived &&
-		a.ReviewChecksUpload == b.ReviewChecksUpload &&
-		slices.Equal(a.ReviewChecksUploadExclude, b.ReviewChecksUploadExclude) &&
-		a.ReviewChecksUploadGate == b.ReviewChecksUploadGate
+		uploadPolicyMatches(b, config.ReviewChecksRoute{Upload: a.ReviewChecksUpload, UploadExclude: a.ReviewChecksUploadExclude, UploadGateCommand: a.ReviewChecksUploadGate})
 }
 
 // checksGatesSkippedNow reports whether payload's repository skips the

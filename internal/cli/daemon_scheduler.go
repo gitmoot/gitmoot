@@ -3378,8 +3378,10 @@ func runQueuedJobsForRepoPoolTracked(ctx context.Context, worker jobWorker, limi
 		// next pass's scan once this reap has released its old reservation. A
 		// route that keeps moving it is left out of selection for a cooldown
 		// after reviewLaneReselectLimit returns, without holding back
-		// siblings; the cooldown expires inside this invocation.
-		if errors.Is(f.err, errReviewLaneReselect) {
+		// siblings; the cooldown expires inside this invocation. A review
+		// waiting for its checks did not move and is not counted: its own
+		// wait keeps it out of selection.
+		if countsAsLaneReselect(f.err) {
 			laneReselects[f.jobID]++
 			if laneReselects[f.jobID] >= reviewLaneReselectLimit {
 				laneReselectHeld[f.jobID] = time.Now().Add(reviewLaneReselectCooldown)

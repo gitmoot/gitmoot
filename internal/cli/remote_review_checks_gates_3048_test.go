@@ -8,8 +8,10 @@ import (
 	"errors"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gitmoot/gitmoot/internal/db"
 	"github.com/gitmoot/gitmoot/internal/github"
@@ -213,11 +215,13 @@ func TestChecksRoutedReviewKeepsTheRemoteGates(t *testing.T) {
 
 	// #3048 review round 12: a dispatch scan that removes the route while the
 	// checks are read makes every verdict on the read payload stale. Red CI
-	// does not fail the now-local review, and green CI does not provision the
-	// old route's provider; the review stays queued for selection.
+	// does not fail the now-local review, green CI does not provision the old
+	// route's provider, and pending CI records no wait about the removed
+	// route (r1 of #3133); the review stays queued for selection.
 	for name, checks := range map[string][]github.PullRequestCheck{
-		"red CI after the route is removed leaves the review queued":   {{Name: "build", State: "failure", Bucket: "fail"}},
-		"green CI after the route is removed leaves the review queued": {{Name: "build", State: "success"}},
+		"red CI after the route is removed leaves the review queued":     {{Name: "build", State: "failure", Bucket: "fail"}},
+		"green CI after the route is removed leaves the review queued":   {{Name: "build", State: "success"}},
+		"pending CI after the route is removed leaves the review queued": {{Name: "build", State: "pending", Bucket: "pending"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := checksRoutedAdmissionFixture(t, "")
@@ -352,6 +356,90 @@ func TestChecksRoutedReviewKeepsTheRemoteGates(t *testing.T) {
 		}
 		if got, err := daemonJobPayload(*listed); err != nil || got.ReviewChecksRouted {
 			t.Fatalf("listed payload = %+v, %v; want the derived route cleared", got, err)
+		}
+	})
+
+	// #3133 r1: an on-demand check run (action_required) that branch
+	// protection does not require waits on a person, not on CI, and decides
+	// nothing, as in the merge gate (#2605). A required one, or one under a
+	// protection that cannot be read, still fails the review.
+	for name, tc := range map[string]struct {
+		required []string
+		known    bool
+		admitted bool
+	}{
+		"a non-required action_required check is not CI":       {required: []string{"build"}, known: true, admitted: true},
+		"a required action_required check fails the review":    {required: []string{"build", "deploy-preview"}, known: true},
+		"an unknown protection keeps action_required blocking": {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := checksRoutedAdmissionFixture(t, "")
+			f.github.pull.BaseRef = "main"
+			f.github.required, f.github.requiredKnown = tc.required, tc.known
+			f.github.checks = []github.PullRequestCheck{{Name: "build", State: "success"}, {Name: "deploy-preview", State: "action_required"}}
+			f.run(t)
+			if tc.admitted {
+				if f.backend.provisionCalls != 1 {
+					t.Fatalf("provider calls = %d; want the review admitted past an optional on-demand check", f.backend.provisionCalls)
+				}
+				return
+			}
+			f.assertRefusedBeforeProvision(t, remoteReviewAvoidedRedCI, 0)
+			f.requireJobState(t, string(workflow.JobFailed))
+		})
+	}
+
+	// #3133 r1: a scheduler delivery that waits for its checks gives back a
+	// capacity place an earlier attempt took (#3079), so it holds no slot
+	// while it waits, and it does not count as a route that keeps moving.
+	t.Run("a scheduler wait leaves its capacity place and is no reselect", func(t *testing.T) {
+		f := checksRoutedAdmissionFixture(t, "")
+		f.github.checks = []github.PullRequestCheck{{Name: "build", State: "pending", Bucket: "pending"}}
+		remoteCapWaiters.wait("e2b", f.job.ID, time.Now())
+		job := f.job
+		if scanned := routeQueuedReviewChecks(f.ctx, f.worker, []db.Job{job}); len(scanned) == 1 {
+			job = scanned[0]
+		}
+		err := f.worker.run(withSchedulerLaneAdmission(f.ctx), job)
+		if !errors.Is(err, errReviewLaneReselect) {
+			t.Fatalf("worker.run = %v; want a lane return so the pool restores isolation", err)
+		}
+		if countsAsLaneReselect(err) {
+			t.Fatalf("worker.run = %v counts toward the lane reselect cooldown; a checks wait did not move", err)
+		}
+		if !f.waiting(t) {
+			t.Fatal("review is selectable; want it waiting for its checks")
+		}
+		remoteCapWaiters.mu.Lock()
+		defer remoteCapWaiters.mu.Unlock()
+		for provider, byJob := range remoteCapWaiters.waiters {
+			if _, ok := byJob[f.job.ID]; ok {
+				t.Fatalf("waiting review still holds its %s capacity place", provider)
+			}
+		}
+	})
+
+	// #3133 r1: a route fixed at dispatch keeps its provider, so a
+	// configuration that now routes elsewhere refuses its next delivery; its
+	// wait ends at once instead of delaying that refusal.
+	t.Run("a pinned route's wait ends when its provider moves", func(t *testing.T) {
+		f := checksRoutedAdmissionFixture(t, "")
+		f.github.checks = []github.PullRequestCheck{{Name: "build", State: "pending", Bucket: "pending"}}
+		f.run(t)
+		if !f.waiting(t) {
+			t.Fatal("pending review is selectable; want it waiting before its provider moves")
+		}
+		key := filepath.Join(t.TempDir(), "anysandbox.key")
+		if err := os.WriteFile(key, []byte("test-key\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		appendConfig(t, f.paths, "checks_provider = \"anysandbox\"\n\n[remote_exec.anysandbox]\napi_key_file = \""+key+"\"\ntemplate = \"omp-review-v2\"\nomp_template = \"omp-review-v2\"\n"+
+			"base_url = \"https://anysandbox.example/e2b\"\ndomain = \"anysandbox.example\"\n")
+		if route, enabled, err := loadReviewChecksRoute(f.paths, "owner/repo"); err != nil || !enabled || route.provider != "anysandbox" {
+			t.Fatalf("route = %+v, %v, %v; want the repository routed to anysandbox", route, enabled, err)
+		}
+		if f.waiting(t) {
+			t.Fatal("review still waits; want its wait ended now that its pinned provider is no longer routed")
 		}
 	})
 }

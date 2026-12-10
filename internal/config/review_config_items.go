@@ -101,18 +101,25 @@ func keyTextNames(keyText, key string) bool {
 // reviewTablesSetKey reports whether items, read as LoadReviewConfig reads
 // them, assign key (by its decoded key text) inside a review table.
 func reviewTablesSetKey(items []reviewConfigItem, key string) bool {
-	inSection := false
+	return len(reviewReposSettingKey(items, key)) > 0
+}
+
+// reviewReposSettingKey is the repositories whose review tables in items
+// assign key (by its decoded key text); "" is [review] itself.
+func reviewReposSettingKey(items []reviewConfigItem, key string) map[string]bool {
+	repos := map[string]bool{}
+	repo, inSection := "", false
 	for _, item := range items {
 		if item.header {
 			section, _ := sectionHeader(item.line)
-			_, inSection = parseReviewSection(section)
+			repo, inSection = parseReviewSection(section)
 			continue
 		}
 		if inSection && item.assigns && keyTextNames(item.key, key) {
-			return true
+			repos[repo] = true
 		}
 	}
-	return false
+	return repos
 }
 
 // valueNamesKey reports whether key names any table entry inside v.

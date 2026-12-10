@@ -1011,10 +1011,12 @@ func (w jobWorker) run(ctx context.Context, job db.Job) (returnErr error) {
 		}
 		refusalErr := w.recordRemoteReviewAdmissionRefusal(ctx, job, admissionErr)
 		// A refusal that settled ends this lifecycle's attempt, so a capacity
-		// place it took on an earlier attempt goes too. A refusal that could
-		// not be written leaves the job queued with its place, and a newer
-		// lifecycle that won the job meanwhile keeps its own (#3079 r7, r8).
-		if refusalErr == nil {
+		// place it took on an earlier attempt goes too; so does one that
+		// left the review waiting for its checks, which competes for no slot
+		// meanwhile (#3048). A refusal that could not be written leaves the
+		// job queued with its place, and a newer lifecycle that won the job
+		// meanwhile keeps its own (#3079 r7, r8).
+		if refusalErr == nil || errors.Is(refusalErr, errChecksGateDeferred) {
 			if current, err := w.Store.GetJob(context.WithoutCancel(ctx), job.ID); err == nil && current.LifecycleGeneration == job.LifecycleGeneration {
 				remoteCapWaiters.leaveAll(job.ID)
 			}

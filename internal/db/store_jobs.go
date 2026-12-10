@@ -2331,6 +2331,26 @@ func (s *Store) RerouteQueuedJobPayloadIfUnchanged(ctx context.Context, id strin
 	return s.rerouteQueuedJob(ctx, id, payload, atGeneration, &event, queuedPayloadUnchangedClause, []any{expected})
 }
 
+// RecordQueuedJobEventIfPayloadUnchanged records event only while the job is
+// queued at atGeneration and its stored payload is still exactly expected,
+// and reports whether it did. It writes no payload, so a reader's note on a
+// snapshot cannot outlive a writer that changed the job since (#3048).
+func (s *Store) RecordQueuedJobEventIfPayloadUnchanged(ctx context.Context, id string, expected string, atGeneration int64, event JobEvent) (bool, error) {
+	ctx, releaseLifecycle, fenceErr := s.AcquireJobLifecycle(ctx)
+	if fenceErr != nil {
+		return false, fenceErr
+	}
+	defer releaseLifecycle()
+	result, err := s.db.ExecContext(ctx, `INSERT INTO job_events(job_id, kind, message, runtime, provider)
+		SELECT id, ?, ?, ?, ? FROM jobs WHERE id = ? AND lifecycle_generation = ? AND state = 'queued'`+queuedPayloadUnchangedClause,
+		event.Kind, event.Message, event.Runtime, event.Provider, id, atGeneration, expected)
+	if err != nil {
+		return false, err
+	}
+	inserted, err := result.RowsAffected()
+	return inserted == 1, err
+}
+
 func (s *Store) UpdateJobPayloadAtGeneration(ctx context.Context, id string, payload string, atGeneration int64) (bool, error) {
 	ctx, releaseLifecycle, fenceErr := s.AcquireJobLifecycle(ctx)
 	if fenceErr != nil {

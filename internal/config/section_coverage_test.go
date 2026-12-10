@@ -72,9 +72,9 @@ var (
 		"stale_tasks.go::LoadDelegationWorktreeTTL",
 		"stale_tasks.go::LoadPlannedTaskTTL",
 		"stale_tasks.go::LoadStaleTaskTTL",
-		// Reads headings tomledit rendered from a parsed document (#3090), so a
-		// malformed two-bracket heading never reaches it.
-		"review_config_items.go::reviewTablesSetKey",
+		// Reads headings tomledit rendered from a parsed document (#3090,
+		// #3133), so a malformed two-bracket heading never reaches it.
+		"review_config_items.go::reviewReposSettingKey",
 		"workflow_lifecycle.go::LoadWorkflowLifecycle",
 	}
 )

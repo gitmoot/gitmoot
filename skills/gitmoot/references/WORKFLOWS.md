@@ -50,13 +50,16 @@ checks_upload_gate_command = "/abs/path/upload-gate" # must exit 0 to upload
 
 Such a review passes the same gates as any other remote review before a
 sandbox is created: the pull request must still be at the review's head, and
-the CI checks and commit statuses on that exact head must be green. Red CI or
-a moved head fails the review. CI that is still running, a head with no checks
-or statuses yet, or a head or checks GitHub cannot report right now keeps it
-queued and re-checks every 2 minutes. The daemon keeps that wait in memory
-and writes nothing to the review: a restart re-checks at once, and a route
-change or a `checks_remote_gates = "skip"` added meanwhile applies on the next
-poll. A head with no checks waits for as long as it has none: the review is
+the CI checks and commit statuses on that exact head must be green. A check
+run waiting for someone to start it (`action_required`) that the base
+branch's protection does not require is ignored, as the merge gate does; one
+it requires, or any such check when the protection cannot be read, counts as
+red. Red CI or a moved head fails the review. CI that is still running, a head
+with no checks or statuses yet, or a head or checks GitHub cannot report right
+now keeps it queued and re-checks every 2 minutes. The daemon keeps that wait
+in memory and writes nothing to the review: a restart re-checks at once, and a
+route change or a `checks_remote_gates = "skip"` added meanwhile applies on the
+next poll. A head with no checks waits for as long as it has none: the review is
 never admitted as "no CI". A repository without CI, or whose CI cannot go
 green on a review head, sets `checks_remote_gates = "skip"`, which turns both
 gates off for that repository alone; `"skip"` is the only value. A skip added

@@ -2,6 +2,9 @@ package cli
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -9,6 +12,20 @@ import (
 	"github.com/gitmoot/gitmoot/internal/db"
 	"github.com/gitmoot/gitmoot/internal/workflow"
 )
+
+// errChecksGateDeferred is a scheduler delivery that left its review waiting
+// for its checks (waitForChecksGate). It is a lane reselect, so the pool reap
+// restores any isolation worktree, but its route did not move: it never
+// counts toward reviewLaneReselectLimit, whose cooldown is for a route that
+// keeps moving.
+var errChecksGateDeferred = fmt.Errorf("%w: the review waits for its checks", errReviewLaneReselect)
+
+// countsAsLaneReselect reports whether a delivery that ended with err counts
+// toward its review's reviewLaneReselectLimit: a lane reselect, unless the
+// review only waits for its checks.
+func countsAsLaneReselect(err error) bool {
+	return errors.Is(err, errReviewLaneReselect) && !errors.Is(err, errChecksGateDeferred)
+}
 
 // checksGateWaits keeps checks-routed reviews whose CI is still pending, or
 // whose head or checks GitHub could not report, out of selection until
@@ -19,10 +36,12 @@ import (
 // belongs to the route admission refused, so it ends by itself when anything
 // that decided the refusal changes: a new lifecycle generation, a payload
 // whose route differs (a dispatch scan moved it back to local, to another
-// provider or template, or changed its upload policy or head), or a
-// repository that now sets checks_remote_gates = "skip". Nothing has to find
-// and clear it, so no later write can leave a stale wait behind. A restart
-// forgets every wait, and each review then reads its CI once more.
+// provider or template, or changed its upload policy or head), a repository
+// that now sets checks_remote_gates = "skip", or a route fixed at dispatch
+// whose provider the configuration no longer names, which the next delivery
+// refuses. Nothing has to find and clear it, so no later write can leave a
+// stale wait behind. A restart forgets every wait, and each review then reads
+// its CI once more.
 type checksGateWaits struct {
 	mu    sync.Mutex
 	waits map[string]checksGateWait
@@ -49,10 +68,21 @@ func (s *checksGateWaits) hold(jobID string, generation int64, route workflow.Jo
 	s.waits[jobID] = checksGateWait{generation: generation, route: route, until: until}
 }
 
+// live reports whether any wait is recorded.
+func (s *checksGateWaits) live() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.waits) > 0
+}
+
 // filter drops the jobs still waiting and forgets every wait that no longer
-// applies. skipped reports whether a payload's repository now skips the
-// gates; it is called only for a job whose wait is otherwise still live.
-func (s *checksGateWaits) filter(jobs []db.Job, now time.Time, skipped func(workflow.JobPayload) bool) []db.Job {
+// applies. obsolete reports whether a payload's wait no longer applies under
+// the current configuration; it is called only for a job whose wait is
+// otherwise still live, and must not block: it runs under the set's lock.
+func (s *checksGateWaits) filter(jobs []db.Job, now time.Time, obsolete func(workflow.JobPayload) bool) []db.Job {
 	if s == nil {
 		return jobs
 	}
@@ -69,7 +99,7 @@ func (s *checksGateWaits) filter(jobs []db.Job, now time.Time, skipped func(work
 	kept := make([]db.Job, 0, len(jobs))
 	for _, job := range jobs {
 		wait, ok := s.waits[job.ID]
-		if ok && s.waiting(job, wait, skipped) {
+		if ok && s.waiting(job, wait, obsolete) {
 			continue
 		}
 		if ok {
@@ -80,7 +110,7 @@ func (s *checksGateWaits) filter(jobs []db.Job, now time.Time, skipped func(work
 	return kept
 }
 
-func (s *checksGateWaits) waiting(job db.Job, wait checksGateWait, skipped func(workflow.JobPayload) bool) bool {
+func (s *checksGateWaits) waiting(job db.Job, wait checksGateWait, obsolete func(workflow.JobPayload) bool) bool {
 	if job.LifecycleGeneration != wait.generation {
 		return false
 	}
@@ -88,40 +118,59 @@ func (s *checksGateWaits) waiting(job db.Job, wait checksGateWait, skipped func(
 	if err != nil || !checksHoldEligible(payload) || !sameChecksHoldRoute(wait.route, payload) {
 		return false
 	}
-	return !skipped(payload)
+	return !obsolete(payload)
+}
+
+// checksGateWaitObsolete reports whether reviewConfig ends the checks wait
+// of payload's review: its repository now skips the gates, or its route was
+// fixed at dispatch to a provider the repository no longer routes to, which
+// its next delivery refuses (reviewChecksRoutedPayload).
+func checksGateWaitObsolete(reviewConfig config.ReviewConfig, payload workflow.JobPayload) bool {
+	if reviewChecksGatesSkipped(reviewConfig, payload) {
+		return true
+	}
+	route, enabled, err := reviewChecksRouteFrom(reviewConfig, strings.TrimSpace(payload.Repo))
+	return err == nil && enabled && pinnedChecksRouteMoved(payload, route)
 }
 
 // filterChecksGateWaits applies the worker's checks waits to jobs. The review
-// configuration is read at most once per call, and only when a wait is live.
+// configuration is read once per call, outside the set's lock, and only when
+// a wait is recorded.
 func (w jobWorker) filterChecksGateWaits(jobs []db.Job) []db.Job {
-	var (
-		loaded       bool
-		reviewConfig config.ReviewConfig
-	)
+	if !w.checksGateWaits.live() {
+		return jobs
+	}
+	paths, err := w.configPaths()
+	if err != nil {
+		return w.checksGateWaits.filter(jobs, time.Now(), func(workflow.JobPayload) bool { return false })
+	}
+	reviewConfig, _ := config.LoadReviewConfig(paths)
 	return w.checksGateWaits.filter(jobs, time.Now(), func(payload workflow.JobPayload) bool {
-		if !loaded {
-			loaded = true
-			paths, err := w.configPaths()
-			if err != nil {
-				return false
-			}
-			reviewConfig, _ = config.LoadReviewConfig(paths)
-		}
-		return reviewChecksGatesSkipped(reviewConfig, payload)
+		return checksGateWaitObsolete(reviewConfig, payload)
 	})
 }
 
 // waitForChecksGate settles a checks-routed review refused because its CI is
 // pending or unreadable: it stays queued, unchanged, and this daemon leaves it
-// out of selection until the retry time. A scheduler delivery returns to
-// selection so the pool restores any isolation worktree; a foreground delivery
-// has nothing to restore and the daemon's next pass reads the CI again.
+// out of selection until the retry time. The wait and its event are fenced on
+// the payload admission evaluated: a scan that moved the review meanwhile
+// records neither, and the delivery goes back to selection. A scheduler
+// delivery returns errChecksGateDeferred so the pool restores any isolation
+// worktree; a foreground delivery has nothing to restore and the daemon's
+// next pass reads the CI again.
 func (w jobWorker) waitForChecksGate(ctx context.Context, job db.Job, evaluated workflow.JobPayload, kind, detail string) error {
 	retryAt := time.Now().UTC().Add(diskGuardCIPendingRetryInterval)
-	w.checksGateWaits.hold(job.ID, job.LifecycleGeneration, evaluated, retryAt)
-	if _, err := w.Store.ClaimJobEvent(ctx, db.JobEvent{JobID: job.ID, Kind: kind,
-		Message: "this review waits and retries at " + retryAt.Format(time.RFC3339) + ": " + detail}); err != nil {
+	recorded, err := w.Store.RecordQueuedJobEventIfPayloadUnchanged(ctx, job.ID, job.Payload, job.LifecycleGeneration, db.JobEvent{JobID: job.ID, Kind: kind,
+		Message: "this review waits and retries at " + retryAt.Format(time.RFC3339) + ": " + detail})
+	if err != nil {
 		return err
 	}
-	return returnStaleRemoteReviewDelivery(ctx, job)
+	if !recorded {
+		return returnStaleRemoteReviewDelivery(ctx, job)
+	}
+	w.checksGateWaits.hold(job.ID, job.LifecycleGeneration, evaluated, retryAt)
+	if schedulerLaneAdmitted(ctx) {
+		return fmt.Errorf("%w: job %s", errChecksGateDeferred, job.ID)
+	}
+	return nil
 }

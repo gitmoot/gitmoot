@@ -822,6 +822,9 @@ const ReviewChecksUploadMergedTree = "merged-tree"
 // ReviewChecksRemoteGatesSkip is the only checks_remote_gates value (#3048).
 const ReviewChecksRemoteGatesSkip = "skip"
 
+// checksRemoteGatesKey is the checks route setting that skips the gates.
+const checksRemoteGatesKey = "checks_remote_gates"
+
 // Enabled reports whether the repository routes its reviews remotely.
 func (r ReviewChecksRoute) Enabled() bool {
 	return r.Backend == ReviewChecksBackendRemote
@@ -945,7 +948,20 @@ func LoadReviewConfig(paths Paths) (ReviewConfig, error) {
 	// An invalid file's background_paths setting refuses the carry (below)
 	// only where TOML's own boundaries, when tomledit can still find them,
 	// agree it is a setting: text inside a multi-line string is not (#3090).
-	invalidBackgroundVeto := file.err != nil && (file.lenient == nil || reviewTablesSetKey(tomlReviewConfigItems(file.lenient), backgroundPathsKey))
+	var lenientItems []reviewConfigItem
+	if file.err != nil && file.lenient != nil {
+		lenientItems = tomlReviewConfigItems(file.lenient)
+	}
+	invalidBackgroundVeto := file.err != nil && (file.lenient == nil || reviewTablesSetKey(lenientItems, backgroundPathsKey))
+	// An invalid file's checks_remote_gates opt-out turns the remote gates
+	// off, so it counts only in a repository whose review table TOML's own
+	// boundaries show assigning it: a sample line inside a multi-line string
+	// is not one, and when tomledit cannot find the boundaries either, no
+	// line is (#3048). The rest of the route still loads.
+	var invalidGateSkips map[string]bool
+	if file.err != nil {
+		invalidGateSkips = reviewReposSettingKey(lenientItems, checksRemoteGatesKey)
+	}
 	for _, item := range items {
 		if item.header {
 			section, _ := sectionHeader(item.line)
@@ -982,6 +998,9 @@ func LoadReviewConfig(paths Paths) (ReviewConfig, error) {
 			// refused as for any unreadable review setting. Only the
 			// loader's own reading counts: text elsewhere decides nothing.
 			cfg.carryRefused = true
+		}
+		if invalidGateSkips != nil && repo != "" && keyTextNames(item.key, checksRemoteGatesKey) && !invalidGateSkips[repo] {
+			continue
 		}
 		if repo == "" {
 			if key == "level" {
@@ -1543,7 +1562,7 @@ func applyReviewChecksField(route *ReviewChecksRoute, key string, value string) 
 			return err
 		}
 		route.RouterPrefer = normalized
-	case "checks_remote_gates":
+	case checksRemoteGatesKey:
 		if parsed != ReviewChecksRemoteGatesSkip {
 			return fmt.Errorf("unsupported checks_remote_gates %q: the only value is %q (remove the line to keep the gates)", parsed, ReviewChecksRemoteGatesSkip)
 		}
