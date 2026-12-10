@@ -158,17 +158,21 @@ type reviewConfigItem struct {
 // reviewConfigItems splits content into the headers and assignments the
 // review loader reads. A valid TOML file is split at TOML's own boundaries:
 // a multi-line string or array is one value, so text inside it is never read
-// as a header or an assignment (#3090). A file without a structural parse
-// (invalid, or valid TOML tomledit rejects) keeps the line-by-line reading
-// the loader has always given it, so one typo does not reset every review
-// setting; the decode's level cross-check still applies to a valid one. On a
-// valid file a line whose key the decoded table holds takes the decoded key
-// and value, so a quoted key and a literal string mean what TOML says, and a
-// line inside a string can only repeat the table's real value (#3109).
+// as a header or an assignment (#3090). An invalid file keeps the
+// line-by-line reading the loader has always given it, so one typo does not
+// reset every review setting.
+//
+// Valid TOML that tomledit rejects is read by lines, but its decode decides
+// (#3109): an assignment counts only when its decoded key is in the decoded
+// table of its header, and then carries the decoded key and value, so a
+// quoted key and a literal string mean what TOML says and text inside a
+// string or inline table sets nothing. A value the loader's parsers cannot
+// read canonically keeps its text, so the field's own validator rejects it.
 func reviewConfigItems(content []byte, file reviewTOML) []reviewConfigItem {
 	if file.doc != nil {
 		return tomlReviewConfigItems(file.doc)
 	}
+	valid := file.decoded != nil
 	var items []reviewConfigItem
 	table := file.decoded
 	for _, raw := range strings.Split(string(content), "\n") {
@@ -178,19 +182,25 @@ func reviewConfigItems(content []byte, file reviewTOML) []reviewConfigItem {
 		}
 		if _, ok := sectionHeader(line); ok {
 			items = append(items, reviewConfigItem{header: true, line: line})
-			if file.decoded != nil {
+			if valid {
 				table = decodedTable(file.decoded, line)
 			}
 			continue
 		}
 		key, value, ok := strings.Cut(line, "=")
 		item := reviewConfigItem{key: strings.TrimSpace(key), value: strings.TrimSpace(value), assigns: ok}
-		if ok && table != nil {
+		if valid {
+			if !ok {
+				continue
+			}
 			name := assignmentKey(item.key)
-			if decoded, found := table[name]; found {
-				if canonical, ok := canonicalGoValue(decoded); ok {
-					item.key, item.value = name, canonical
-				}
+			decoded, found := table[name]
+			if !found {
+				continue
+			}
+			item.key = name
+			if canonical, ok := canonicalGoValue(decoded); ok {
+				item.value = canonical
 			}
 		}
 		items = append(items, item)

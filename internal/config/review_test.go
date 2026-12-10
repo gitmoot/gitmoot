@@ -273,6 +273,32 @@ checks_upload_exclude = ['fixtures/case#1/', 'fixtures/end\', 'fixtures/other'] 
 		if err != nil || strings.Join(route.UploadExclude, ",") != `fixtures/case#1,fixtures/end\,fixtures/other` {
 			t.Fatalf("%s: owner/hash route = %+v, %v; want three exclusions as TOML reads them", name, route, err)
 		}
+		// r4: a quoted upload key with an exclusion list the loader cannot
+		// read never enables an upload without its exclusions.
+		cfg, err = LoadReviewConfig(writeReviewChecksConfig(t, `[repos."owner/mixed".review]
+checks_backend = "remote"
+"checks_upload" = "merged-tree"
+"checks_upload_exclude" = ["secrets/**", 1]
+`+extra))
+		if err == nil {
+			if route, routeErr := cfg.ChecksRoute("owner/mixed"); routeErr == nil && route.Upload == ReviewChecksUploadMergedTree {
+				t.Fatalf("%s: owner/mixed route = %+v: a merged-tree upload without its refused exclusions", name, route)
+			}
+		}
+		// r4: a bare selector line inside a string pins nothing.
+		cfg, err = LoadReviewConfig(writeReviewConfig(t, `[review]
+remote_provider = "anysandbox"
+[repos."owner/inherit".review]
+checks_upload_gate_command = """
+remote_provider = "e2b"
+"""
+`+extra))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if provider, _, diag := cfg.RemoteReviewDefault("owner/inherit"); provider != RemoteExecProviderAnySandbox || diag != nil {
+			t.Fatalf("%s: owner/inherit = %q (%v), want the fleet anysandbox", name, provider, diag)
+		}
 	}
 	// r3: a DEL inside an unrelated string of an invalid file is no
 	// background_paths declaration, as on main.
