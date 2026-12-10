@@ -22,8 +22,11 @@ const (
 
 	// messageDeferralNoticeAfter is how long a message's wake may stay
 	// undelivered, measured from the wake row's creation, before its sender
-	// gets one system notice saying so (#2574).
-	messageDeferralNoticeAfter = 15 * time.Minute
+	// (and the [org] held_wake_watcher) gets one system notice saying so and
+	// why (#2574). Three minutes (#3136): a hold of a few minutes (a draft, a
+	// sign-in dialog) is when a sender would otherwise type into the pane by
+	// hand, and the per-row stamp keeps it to one notice however long it lasts.
+	messageDeferralNoticeAfter = 3 * time.Minute
 	// messageDeferralNoticeMaxAge bounds the notice to rows younger than this.
 	// The first daemon after an upgrade would otherwise announce weeks of old
 	// backlog at once; a live daemon notices a row long before it is this old.
@@ -39,6 +42,9 @@ const (
 
 	// seatWakeStallAfter is how long a seat wake that carries no inbox message
 	// may wait in a momentary state before its seat's parent is told (#3009).
+	// It stays 15 minutes when the sender notice moved to three (#3136): no
+	// sender waits on these wakes (awaited facts, events), and the notice
+	// pages a coordinator about a stalled seat, a different signal.
 	seatWakeStallAfter = 15 * time.Minute
 )
 
@@ -291,7 +297,8 @@ func messageOrgLoader(home string) func() (config.OrgConfig, error) {
 }
 
 // noticeDeferredMessages tells each sender, once, that a message it sent is
-// still undelivered (#2574), so nobody types into a recipient's pane by hand.
+// still undelivered and why (#2574), so nobody types into a recipient's pane
+// by hand; the [org] held_wake_watcher, if set, gets a copy (#3136).
 // It issues no read of its own: it filters the drain's pending projection in
 // memory, reads the org registry only when some row is owed a notice, and
 // writes once per owed row. reasons overrides a row's projected last_error
@@ -311,7 +318,7 @@ func noticeDeferredMessages(
 	resolve replyWakeDeliveryResolver,
 ) {
 	notifier, ok := store.(interface {
-		SendMessageDeferralNotice(context.Context, int64, string, string, time.Time) (bool, error)
+		SendMessageDeferralNotice(context.Context, db.MessageDeferralNotice, time.Time) (bool, error)
 	})
 	if !ok {
 		return
@@ -350,13 +357,30 @@ func noticeDeferredMessages(
 		slog.Warn("message deferral notice: load org registry", "error", err)
 		return
 	}
+	watcher := cfg.HeldWakeWatcher()
+	if _, registered := cfg.Role(watcher); watcher != "" && !registered {
+		// A typo must not stop the sender's notice: skip only the copy.
+		slog.Warn("message deferral notice: [org] held_wake_watcher is not a registered role; no copy sent", "watcher", watcher)
+		watcher = ""
+	}
 	for _, notice := range owed {
 		sender := strings.TrimSpace(notice.row.MessageSender)
 		if _, registered := cfg.Role(sender); !registered {
 			continue
 		}
-		body := messageDeferralNoticeBody(notice.row.MessageID, strings.TrimSpace(notice.row.TargetRole), notice.wait, notice.reason)
-		if _, err := notifier.SendMessageDeferralNotice(ctx, notice.row.ID, sender, body, now); err != nil {
+		recipient := strings.TrimSpace(notice.row.TargetRole)
+		send := db.MessageDeferralNotice{
+			WakeID: notice.row.ID, Sender: sender,
+			Body: messageDeferralNoticeBody(notice.row.MessageID, recipient, notice.wait, notice.reason),
+		}
+		// The watcher is told about other roles' messages only: a sender is
+		// already told, and a held wake to the watcher would only queue
+		// behind itself.
+		if watcher != "" && !strings.EqualFold(watcher, sender) && !strings.EqualFold(watcher, recipient) {
+			send.Watcher = watcher
+			send.WatcherBody = heldWakeWatcherNoticeBody(notice.row.MessageID, sender, recipient, notice.wait, notice.reason)
+		}
+		if _, err := notifier.SendMessageDeferralNotice(ctx, send, now); err != nil {
 			slog.Warn("message deferral notice failed",
 				"wake_outbox_row", notice.row.ID, "message", notice.row.MessageID, "sender", sender, "error", err)
 		}
@@ -397,4 +421,12 @@ func messageDeferralNoticeBody(messageID int64, recipient string, wait time.Dura
 			"It stays queued and gitmoot keeps retrying, but a pane can stay stuck; "+
 			"if it is time-sensitive, ask %s's coordinator to check the pane.",
 		messageID, recipient, waited, reason, recipient)
+}
+
+func heldWakeWatcherNoticeBody(messageID int64, sender, recipient string, wait time.Duration, reason string) string {
+	waited := strings.TrimSuffix(wait.Truncate(time.Minute).String(), "0s")
+	return fmt.Sprintf(
+		"Message %d from %s to %s has waited %s undelivered. Current reason: %s. "+
+			"It stays queued and gitmoot keeps retrying; %s was told.",
+		messageID, sender, recipient, waited, reason, sender)
 }

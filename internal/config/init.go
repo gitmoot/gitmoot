@@ -425,6 +425,9 @@ max_consecutive_missed_wakes = 0
 # notification_stale_after = "30m" # flag a notification still waiting to be
 #                                  # delivered after this long on the dashboard,
 #                                  # in doctor and in daemon status (never resends)
+# held_wake_watcher = "coordinator" # role that also gets the one notice a
+#                                  # sender gets when its message is held
+#                                  # undelivered for 3 minutes, with the reason
 # [org.roles."owner"]
 # scope = ["*"]
 # merge_rule = "owner"

@@ -212,6 +212,45 @@ func TestLoadOrgNotificationStaleAfter(t *testing.T) {
 	}
 }
 
+// #3136: [org] held_wake_watcher names a role by its lowercased name. A role
+// missing from the roster still loads (the notice skips it); a value that is
+// no role name, or a duplicate, is refused.
+func TestLoadOrgHeldWakeWatcher3136(t *testing.T) {
+	paths := PathsForHome(t.TempDir())
+	if err := os.MkdirAll(filepath.Dir(paths.ConfigFile), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		name, fields, want, wantErr string
+	}{
+		{name: "unset"},
+		{name: "configured", fields: "held_wake_watcher = \"Jarvis\"\n", want: "jarvis"},
+		{name: "not in the roster", fields: "held_wake_watcher = \"ghost\"\n", want: "ghost"},
+		{name: "not a role name", fields: "held_wake_watcher = \"two words\"\n", wantErr: "is not a role name"},
+		{name: "duplicate refused", fields: "held_wake_watcher = \"a\"\nheld_wake_watcher = \"b\"\n", wantErr: "duplicate [org].held_wake_watcher"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			body := "[org]\n" + test.fields + "[org.roles.\"owner\"]\nscope=[\"*\"]\n"
+			if err := os.WriteFile(paths.ConfigFile, []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := LoadOrg(paths)
+			if test.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), test.wantErr) {
+					t.Fatalf("LoadOrg() error = %v, want containing %q", err, test.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := cfg.HeldWakeWatcher(); got != test.want {
+				t.Fatalf("HeldWakeWatcher() = %q, want %q", got, test.want)
+			}
+		})
+	}
+}
+
 func TestLoadOrgRecycleAfterFailsClosed(t *testing.T) {
 	paths := PathsForHome(t.TempDir())
 	if err := os.MkdirAll(filepath.Dir(paths.ConfigFile), 0o700); err != nil {

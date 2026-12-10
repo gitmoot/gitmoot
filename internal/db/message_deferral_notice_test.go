@@ -53,13 +53,13 @@ func TestMessageDeferralNoticeMigrationUpgradesThroughOpen(t *testing.T) {
 		t.Fatalf("message wake row: %v", err)
 	}
 	now := time.Date(2026, 11, 11, 12, 0, 0, 0, time.UTC)
-	if sent, err := store.SendMessageDeferralNotice(ctx, wakeID, "intruder", "notice", now); err != nil || sent {
+	if sent, err := store.SendMessageDeferralNotice(ctx, MessageDeferralNotice{WakeID: wakeID, Sender: "intruder", Body: "notice"}, now); err != nil || sent {
 		t.Fatalf("notice to a non-sender = %v, %v; want nothing sent", sent, err)
 	}
-	if sent, err := store.SendMessageDeferralNotice(ctx, wakeID, "owner", "notice", now); err != nil || !sent {
+	if sent, err := store.SendMessageDeferralNotice(ctx, MessageDeferralNotice{WakeID: wakeID, Sender: "owner", Body: "notice"}, now); err != nil || !sent {
 		t.Fatalf("first notice = %v, %v; want sent", sent, err)
 	}
-	if sent, err := store.SendMessageDeferralNotice(ctx, wakeID, "owner", "notice", now.Add(time.Minute)); err != nil || sent {
+	if sent, err := store.SendMessageDeferralNotice(ctx, MessageDeferralNotice{WakeID: wakeID, Sender: "owner", Body: "notice"}, now.Add(time.Minute)); err != nil || sent {
 		t.Fatalf("second notice = %v, %v; want nothing sent", sent, err)
 	}
 	inbox, err := store.ListMessages(ctx, "owner", 0, 10)

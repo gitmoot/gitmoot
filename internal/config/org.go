@@ -40,6 +40,7 @@ type OrgConfig struct {
 	directiveDoneTTL       time.Duration
 	directiveMaxNudges     int
 	notificationStaleAfter time.Duration
+	heldWakeWatcher        string
 	roles                  map[string]OrgRole
 }
 
@@ -97,6 +98,12 @@ func (c OrgConfig) NotificationStaleAfter() time.Duration {
 		return DefaultNotificationStaleAfter
 	}
 	return c.notificationStaleAfter
+}
+
+// HeldWakeWatcher is the role ([org] held_wake_watcher) that gets a copy of
+// every held-message notice a sender gets (#3136), or "" for none.
+func (c OrgConfig) HeldWakeWatcher() string {
+	return c.heldWakeWatcher
 }
 
 // Ancestors returns name's parent chain, nearest parent first. The cycle guard
@@ -203,6 +210,7 @@ func parseOrgContent(content []byte) (OrgConfig, error) {
 	seenDirectiveDoneTTL := false
 	seenDirectiveMaxNudges := false
 	seenNotificationStaleAfter := false
+	seenHeldWakeWatcher := false
 	current := ""
 	inOrg := false
 	lines := strings.Split(string(content), "\n")
@@ -262,7 +270,7 @@ func parseOrgContent(content []byte) (OrgConfig, error) {
 			if key != "enforce" && key != "recycle_after" && key != "recycle_enforce" &&
 				key != "directive_ack_ttl" && key != "directive_done_ttl" &&
 				key != "directive_max_nudges" &&
-				key != "notification_stale_after" {
+				key != "notification_stale_after" && key != "held_wake_watcher" {
 				return OrgConfig{}, fmt.Errorf("unknown [org] field %q", key)
 			}
 			switch key {
@@ -345,6 +353,20 @@ func parseOrgContent(content []byte) (OrgConfig, error) {
 					return OrgConfig{}, fmt.Errorf("org notification_stale_after must be positive")
 				}
 				cfg.notificationStaleAfter = v
+			case "held_wake_watcher":
+				if seenHeldWakeWatcher {
+					return OrgConfig{}, fmt.Errorf("duplicate [org].held_wake_watcher")
+				}
+				seenHeldWakeWatcher = true
+				v, err := parseOrgTOMLString(value)
+				if err != nil {
+					return OrgConfig{}, fmt.Errorf("parse [org].held_wake_watcher: %w", err)
+				}
+				v = strings.ToLower(strings.TrimSpace(v))
+				if v != "" && !validOrgRoleName(v) {
+					return OrgConfig{}, fmt.Errorf("org held_wake_watcher %q is not a role name", v)
+				}
+				cfg.heldWakeWatcher = v
 			}
 			continue
 		}
