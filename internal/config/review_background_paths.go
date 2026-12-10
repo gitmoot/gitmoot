@@ -26,10 +26,17 @@ type backgroundPathsPolicy struct {
 	// repoErr maps a section's repository name to why its declaration could
 	// not be read.
 	repoErr map[string]error
-	// err is a doubt about the whole file: it is not valid TOML, or
-	// background_paths is declared somewhere other than directly under a
-	// [repos."owner/repo".review] table. It applies to every repository.
+	// err is a doubt about the whole file: background_paths is declared
+	// somewhere other than directly under a [repos."owner/repo".review]
+	// table, or a valid file hides a declaration gitmoot cannot locate. It
+	// applies to every repository.
 	err error
+	// withheld is why no declaration was read from a file TOML rejects. The
+	// waiver needs a valid file, so none applies and the normal level rules
+	// decide; it is only a warning, and the carry is decided as it is
+	// without background_paths (#3090 r7: detecting a declaration in an
+	// invalid file can only be a guess, so no behavior may rest on it).
+	withheld error
 	// levels maps a repository name, as written, to the level value a full
 	// TOML decode read under its review table (nil when the file is not
 	// valid TOML): the line loader's level must agree with it.
@@ -49,16 +56,16 @@ func parseBackgroundPaths(file reviewTOML, items []reviewConfigItem) backgroundP
 	// subtables of array elements): a full decode decides validity, and the
 	// structural parse below only locates the declarations.
 	if file.err != nil {
-		// Validity matters to the waiver alone: a file that declares no
-		// background_paths keeps the reading it had before (#3090 r4).
-		// tomledit's boundaries, where it can parse the file, keep text
-		// inside a multi-line string or array from reading as a declaration.
+		// No declaration is read from an invalid file, so no waiver applies.
+		// Detection only decides whether to warn: tomledit's boundaries,
+		// where it can parse the file, keep text inside a multi-line string
+		// or array from reading as a declaration.
 		declarations := items
 		if file.lenient != nil {
 			declarations = tomlReviewConfigItems(file.lenient)
 		}
 		if itemsDeclareKey(declarations, backgroundPathsKey) {
-			policy.err = fmt.Errorf("background_paths cannot be read: the config is not valid TOML: %w", file.err)
+			policy.withheld = fmt.Errorf("background_paths ignored: the config is not valid TOML: %w", file.err)
 		}
 		return policy
 	}
@@ -262,6 +269,9 @@ func inlineNamesKey(datum parser.Datum, key string) bool {
 func (c ReviewConfig) ReviewBackgroundPaths(repo string) ([]string, error) {
 	if c.background.err != nil {
 		return nil, c.background.err
+	}
+	if c.background.withheld != nil {
+		return nil, c.background.withheld
 	}
 	repo = strings.TrimSpace(repo)
 	for name, err := range c.background.repoErr {

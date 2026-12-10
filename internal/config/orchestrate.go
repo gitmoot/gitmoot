@@ -868,6 +868,13 @@ func LoadReviewConfig(paths Paths) (ReviewConfig, error) {
 			continue
 		}
 		key, value := item.key, item.value
+		if file.err != nil && keyTextNames(key, backgroundPathsKey) {
+			// A background_paths setting this reading found in a review
+			// table of a file TOML rejects cannot be read, so the carry is
+			// refused as for any unreadable review setting. Only the
+			// loader's own reading counts: text elsewhere decides nothing.
+			cfg.carryRefused = true
+		}
 		if repo == "" {
 			if key == "level" {
 				cfg.levelMisplaced = fmt.Errorf("[review] level is repository-scoped: set it in [repos.\"owner/repo\".review]")

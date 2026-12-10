@@ -83,6 +83,18 @@ func tomlTextNamesKey(text, key string) bool {
 	return valueNamesKey(decoded, key)
 }
 
+// keyTextNames reports whether an assignment's key text, decoded as a TOML
+// key (quoted, escaped, dotted), names key. Key text that does not decode
+// names nothing: unlike tomlTextNamesKey, a fragment of some other value
+// never counts.
+func keyTextNames(keyText, key string) bool {
+	var decoded map[string]any
+	if _, err := toml.Decode(keyText+" = 0", &decoded); err != nil {
+		return false
+	}
+	return valueNamesKey(decoded, key)
+}
+
 // valueNamesKey reports whether key names any table entry inside v.
 func valueNamesKey(v any, key string) bool {
 	switch v := v.(type) {

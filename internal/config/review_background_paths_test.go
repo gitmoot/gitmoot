@@ -214,32 +214,50 @@ func TestAReplacementCharacterGlobIsReadable(t *testing.T) {
 	}
 }
 
-// #3090 r5: in a file TOML rejects, a background_paths declaration under any
-// key spelling refuses the carry, and a mere mention of the word does not.
-func TestInvalidTOMLRefusesTheCarryOnlyForADeclaration(t *testing.T) {
+// #3090 r7: a file TOML rejects never applies background_paths. Its carry is
+// refused only for a background_paths setting the loader itself reads in a
+// review table (any key spelling); text elsewhere decides nothing, and a
+// declaration found elsewhere only adds a warning.
+func TestInvalidTOMLWithholdsBackgroundPathsAndLeavesTheCarry(t *testing.T) {
 	const stray = "[repos.\"other/repo\".review]]\nblocking_severity = \"P1\"\n"
 	const optIn = "[repos.\"owner/repo\".review]\ncarry_approval_across_base_merge = true\n"
 	for name, tc := range map[string]struct {
-		body  string
-		carry bool
+		body        string
+		warn, carry bool
 	}{
-		"escaped key":  {optIn + "\"\\u0062ackground_paths\" = [\"docs/**\"]\n" + stray, false},
-		"bare key":     {optIn + "background_paths = [\"docs/**\"]\n" + stray, false},
-		"inline table": {optIn + "[repos.\"x/y\"]\nreview = { background_paths = [\"docs/**\"] }\n" + stray, false},
-		"comment":      {optIn + "# background_paths is not used here\n" + stray, true},
-		"string value": {optIn + "blocking_severity = \"P1\"\n[hooks]\nnote = \"see background_paths\"\n" + stray, true},
-		"no mention":   {optIn + stray, true},
-		// #3090 r6: tomledit's boundaries, where it parses the file.
-		"assignment inside a multi-line string": {optIn + "[hooks]\ncommand = \"\"\"\nbackground_paths = [\"docs/**\"]\n\"\"\"\n" + stray, true},
-		"escaped key in a multi-line array":     {optIn + "[repos.\"x/y\"]\nreview = [\n  { \"\\u0062ackground_paths\" = [\"docs/**\"] },\n]\n" + stray, false},
-		"table heading":                         {optIn + "[repos.\"x/y\".review.background_paths]\nglob = \"docs/**\"\n" + stray, false},
+		"escaped key":                           {optIn + "\"\\u0062ackground_paths\" = [\"docs/**\"]\n" + stray, true, false},
+		"bare key":                              {optIn + "background_paths = [\"docs/**\"]\n" + stray, true, false},
+		"inline table":                          {optIn + "[repos.\"x/y\"]\nreview = { background_paths = [\"docs/**\"] }\n" + stray, true, true},
+		"comment":                               {optIn + "# background_paths is not used here\n" + stray, false, true},
+		"string value":                          {optIn + "blocking_severity = \"P1\"\n[hooks]\nnote = \"see background_paths\"\n" + stray, false, true},
+		"no mention":                            {optIn + stray, false, true},
+		"assignment inside a multi-line string": {optIn + "[hooks]\ncommand = \"\"\"\nbackground_paths = [\"docs/**\"]\n\"\"\"\n" + stray, false, true},
+		"escaped key in a multi-line array":     {optIn + "[repos.\"x/y\"]\nreview = [\n  { \"\\u0062ackground_paths\" = [\"docs/**\"] },\n]\n" + stray, true, true},
+		"table heading":                         {optIn + "[repos.\"x/y\".review.background_paths]\nglob = \"docs/**\"\n" + stray, true, true},
 	} {
 		cfg, err := LoadReviewConfig(writeReviewConfig(t, tc.body))
 		if err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
-		if got := cfg.CarryApprovalAcrossBaseMerge("owner/repo"); got != tc.carry {
-			t.Fatalf("%s: carry %v, want %v (background doubt: %v)", name, got, tc.carry, cfg.background.err)
+		if got := cfg.CarryApprovalAcrossBaseMerge("owner/repo"); got != tc.carry || cfg.background.doubtful() {
+			t.Fatalf("%s: carry %v (want %v), background doubt %v", name, got, tc.carry, cfg.background.err)
+		}
+		for _, repo := range []string{"owner/repo", "x/y"} {
+			background, err := cfg.ReviewBackgroundPaths(repo)
+			if background != nil || (err != nil) != tc.warn {
+				t.Fatalf("%s: %s background_paths %q (%v), want none, warning %v", name, repo, background, err, tc.warn)
+			}
+		}
+	}
+	// The r7 case: a string inside a malformed array of another table
+	// leaves the carry as it is with an ordinary string (kept, as on main).
+	for _, word := range []string{"background_paths", "ordinary"} {
+		cfg, err := LoadReviewConfig(writeReviewConfig(t, optIn+"[hooks]\nnotes = [\n  { dup = 1, dup = \""+word+"\" },\n]\n"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !cfg.CarryApprovalAcrossBaseMerge("owner/repo") {
+			t.Fatalf("%s: a string inside a malformed array turned the carry off", word)
 		}
 	}
 }
