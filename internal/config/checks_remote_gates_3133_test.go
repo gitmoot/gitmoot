@@ -6,24 +6,26 @@ import (
 	"testing"
 )
 
-// #3133 r1: checks_remote_gates = "skip" turns the remote gates off, so in a
-// file TOML rejects it counts only where TOML's own boundaries show the
-// repository's review table assigning it. A sample line inside a multi-line
-// string is not an assignment, whatever the line-by-line reading finds.
+// #3133 r1, r2: checks_remote_gates = "skip" turns the remote gates off, so
+// in a file TOML rejects only TOML's own boundaries decide it: the
+// repository's review table must assign it, and that assignment's value is
+// the one taken. A sample line inside a multi-line string neither sets it
+// nor overrides a real assignment, whatever the line-by-line reading finds.
 func TestInvalidConfigTakesTheGateSkipOnlyFromAnAssignment(t *testing.T) {
 	// The repeated key makes the file invalid TOML elsewhere in the table.
 	const invalid = "remote_require_ci_green = true\nremote_require_ci_green = true\n"
+	sample := func(value string) string {
+		return "notes = \"\"\"\nchecks_remote_gates = \"" + value + "\"\n\"\"\"\n"
+	}
 	for name, tc := range map[string]struct {
-		table string
-		skip  bool
+		table   string
+		skip    bool
+		invalid bool // the route itself is refused
 	}{
-		"a sample inside a multi-line string is not a skip": {
-			table: "notes = \"\"\"\nchecks_remote_gates = \"skip\"\n\"\"\"\n" + invalid,
-		},
-		"an assignment still skips": {
-			table: "checks_remote_gates = \"skip\"\n" + invalid,
-			skip:  true,
-		},
+		"a sample inside a multi-line string is not a skip": {table: sample("skip") + invalid},
+		"an assignment still skips":                         {table: "checks_remote_gates = \"skip\"\n" + invalid, skip: true},
+		"a skip sample does not replace a real value":       {table: "\"checks_remote_gates\" = \"off\"\n" + sample("skip") + invalid, invalid: true},
+		"another sample does not replace a real skip":       {table: "checks_remote_gates = \"skip\"\n" + sample("off") + invalid, skip: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -41,6 +43,12 @@ func TestInvalidConfigTakesTheGateSkipOnlyFromAnAssignment(t *testing.T) {
 			}
 			cfg, _ := LoadReviewConfig(Paths{ConfigFile: path})
 			route, routeErr := cfg.ChecksRoute("owner/repo")
+			if tc.invalid {
+				if routeErr == nil || route.SkipRemoteGates {
+					t.Fatalf("route = %+v, %v; want the real invalid value refused, not the sample's skip", route, routeErr)
+				}
+				return
+			}
 			if routeErr != nil || !route.Enabled() {
 				t.Fatalf("route = %+v, %v; want the checks route to load past the parse error", route, routeErr)
 			}

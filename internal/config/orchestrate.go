@@ -954,13 +954,15 @@ func LoadReviewConfig(paths Paths) (ReviewConfig, error) {
 	}
 	invalidBackgroundVeto := file.err != nil && (file.lenient == nil || reviewTablesSetKey(lenientItems, backgroundPathsKey))
 	// An invalid file's checks_remote_gates opt-out turns the remote gates
-	// off, so it counts only in a repository whose review table TOML's own
-	// boundaries show assigning it: a sample line inside a multi-line string
-	// is not one, and when tomledit cannot find the boundaries either, no
-	// line is (#3048). The rest of the route still loads.
-	var invalidGateSkips map[string]bool
+	// off, so only TOML's own boundaries decide it: in a repository whose
+	// review table tomledit shows assigning it, every line the line reading
+	// takes for it gets that assignment's value, and in any other repository
+	// none counts. A sample inside a multi-line string therefore neither sets
+	// nor overrides it, and when tomledit cannot find the boundaries either,
+	// no line counts (#3048). The rest of the route still loads.
+	var invalidGateValues map[string]string
 	if file.err != nil {
-		invalidGateSkips = reviewReposSettingKey(lenientItems, checksRemoteGatesKey)
+		invalidGateValues = reviewRepoKeyValues(lenientItems, checksRemoteGatesKey)
 	}
 	for _, item := range items {
 		if item.header {
@@ -999,8 +1001,12 @@ func LoadReviewConfig(paths Paths) (ReviewConfig, error) {
 			// loader's own reading counts: text elsewhere decides nothing.
 			cfg.carryRefused = true
 		}
-		if invalidGateSkips != nil && repo != "" && keyTextNames(item.key, checksRemoteGatesKey) && !invalidGateSkips[repo] {
-			continue
+		if invalidGateValues != nil && repo != "" && keyTextNames(item.key, checksRemoteGatesKey) {
+			structural, ok := invalidGateValues[repo]
+			if !ok {
+				continue
+			}
+			key, value = checksRemoteGatesKey, structural
 		}
 		if repo == "" {
 			if key == "level" {

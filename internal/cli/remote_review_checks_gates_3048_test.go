@@ -362,32 +362,61 @@ func TestChecksRoutedReviewKeepsTheRemoteGates(t *testing.T) {
 	// #3133 r1: an on-demand check run (action_required) that branch
 	// protection does not require waits on a person, not on CI, and decides
 	// nothing, as in the merge gate (#2605). A required one, or one under a
-	// protection that cannot be read, still fails the review.
+	// protection that cannot be read, still fails the review. r2: once one
+	// is ignored, every required check must have reported; the optional one
+	// cannot stand in for a required check GitHub has not registered yet.
+	optionalPreview := github.PullRequestCheck{Name: "deploy-preview", State: "action_required"}
 	for name, tc := range map[string]struct {
 		required []string
 		known    bool
-		admitted bool
+		checks   []github.PullRequestCheck
+		reason   string // "" admits the review
+		state    workflow.JobState
 	}{
-		"a non-required action_required check is not CI":       {required: []string{"build"}, known: true, admitted: true},
-		"a required action_required check fails the review":    {required: []string{"build", "deploy-preview"}, known: true},
-		"an unknown protection keeps action_required blocking": {},
+		"a non-required action_required check is not CI": {required: []string{"build"}, known: true,
+			checks: []github.PullRequestCheck{{Name: "build", State: "success"}, optionalPreview}},
+		"a required action_required check fails the review": {required: []string{"build", "deploy-preview"}, known: true,
+			checks: []github.PullRequestCheck{{Name: "build", State: "success"}, optionalPreview}, reason: remoteReviewAvoidedRedCI, state: workflow.JobFailed},
+		"an unknown protection keeps action_required blocking": {
+			checks: []github.PullRequestCheck{{Name: "build", State: "success"}, optionalPreview}, reason: remoteReviewAvoidedRedCI, state: workflow.JobFailed},
+		"an ignored check waits for an unreported required one": {required: []string{"required-build"}, known: true,
+			checks: []github.PullRequestCheck{{Name: "lint", State: "success"}, optionalPreview}, reason: remoteReviewAvoidedCIPending, state: workflow.JobQueued},
+		"an ignored check alone is no CI yet": {required: []string{"required-build"}, known: true,
+			checks: []github.PullRequestCheck{optionalPreview}, reason: remoteReviewAvoidedCIPending, state: workflow.JobQueued},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := checksRoutedAdmissionFixture(t, "")
 			f.github.pull.BaseRef = "main"
 			f.github.required, f.github.requiredKnown = tc.required, tc.known
-			f.github.checks = []github.PullRequestCheck{{Name: "build", State: "success"}, {Name: "deploy-preview", State: "action_required"}}
+			f.github.checks = tc.checks
 			f.run(t)
-			if tc.admitted {
+			if tc.reason == "" {
 				if f.backend.provisionCalls != 1 {
 					t.Fatalf("provider calls = %d; want the review admitted past an optional on-demand check", f.backend.provisionCalls)
 				}
 				return
 			}
-			f.assertRefusedBeforeProvision(t, remoteReviewAvoidedRedCI, 0)
-			f.requireJobState(t, string(workflow.JobFailed))
+			f.assertRefusedBeforeProvision(t, tc.reason, 0)
+			f.requireJobState(t, string(tc.state))
 		})
 	}
+
+	// #3133 r2: classifying reads the base branch's protection, so a push
+	// during that read leaves green checks on a head the pull request no
+	// longer has: the review is refused as stale, never provisioned.
+	t.Run("a push during the protection read is caught", func(t *testing.T) {
+		f := checksRoutedAdmissionFixture(t, "")
+		f.github.pull.BaseRef = "main"
+		f.github.required, f.github.requiredKnown = []string{"build"}, true
+		f.github.checks = []github.PullRequestCheck{{Name: "build", State: "success"}, optionalPreview}
+		forge := &protectionMovesHead3133{stub: f.github, moveHeadTo: strings.Repeat("d", 40)}
+		f.worker.ReviewAdmissionGitHubFactory = func(string) remoteReviewAdmissionGitHub { return forge }
+		f.run(t)
+		if !forge.read {
+			t.Fatal("the base branch's protection was never read; the test needs the head to move during that read")
+		}
+		f.assertRefusedBeforeProvision(t, remoteReviewAvoidedStale, 0)
+	})
 
 	// #3133 r1: a scheduler delivery that waits for its checks gives back a
 	// capacity place an earlier attempt took (#3079), so it holds no slot
@@ -419,29 +448,65 @@ func TestChecksRoutedReviewKeepsTheRemoteGates(t *testing.T) {
 		}
 	})
 
-	// #3133 r1: a route fixed at dispatch keeps its provider, so a
-	// configuration that now routes elsewhere refuses its next delivery; its
-	// wait ends at once instead of delaying that refusal.
-	t.Run("a pinned route's wait ends when its provider moves", func(t *testing.T) {
-		f := checksRoutedAdmissionFixture(t, "")
-		f.github.checks = []github.PullRequestCheck{{Name: "build", State: "pending", Bucket: "pending"}}
-		f.run(t)
-		if !f.waiting(t) {
-			t.Fatal("pending review is selectable; want it waiting before its provider moves")
-		}
-		key := filepath.Join(t.TempDir(), "anysandbox.key")
-		if err := os.WriteFile(key, []byte("test-key\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		appendConfig(t, f.paths, "checks_provider = \"anysandbox\"\n\n[remote_exec.anysandbox]\napi_key_file = \""+key+"\"\ntemplate = \"omp-review-v2\"\nomp_template = \"omp-review-v2\"\n"+
-			"base_url = \"https://anysandbox.example/e2b\"\ndomain = \"anysandbox.example\"\n")
-		if route, enabled, err := loadReviewChecksRoute(f.paths, "owner/repo"); err != nil || !enabled || route.provider != "anysandbox" {
-			t.Fatalf("route = %+v, %v, %v; want the repository routed to anysandbox", route, enabled, err)
-		}
-		if f.waiting(t) {
-			t.Fatal("review still waits; want its wait ended now that its pinned provider is no longer routed")
-		}
-	})
+	// #3133 r1, r2: a route fixed at dispatch is rewritten to the current
+	// route, or refused, on its next delivery, so a configuration that now
+	// routes it elsewhere (another provider, or another template on the same
+	// one) ends its wait at once instead of delaying that delivery.
+	for name, routeLines := range map[string]func(t *testing.T) string{
+		"a pinned route's wait ends when its provider moves": func(t *testing.T) string {
+			key := filepath.Join(t.TempDir(), "anysandbox.key")
+			if err := os.WriteFile(key, []byte("test-key\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			return "checks_provider = \"anysandbox\"\n\n[remote_exec.anysandbox]\napi_key_file = \"" + key + "\"\ntemplate = \"omp-review-v2\"\nomp_template = \"omp-review-v2\"\n" +
+				"base_url = \"https://anysandbox.example/e2b\"\ndomain = \"anysandbox.example\"\n"
+		},
+		"a pinned route's wait ends when its template changes": func(*testing.T) string {
+			return "checks_template = \"review-v9\"\n"
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := checksRoutedAdmissionFixture(t, "")
+			f.github.checks = []github.PullRequestCheck{{Name: "build", State: "pending", Bucket: "pending"}}
+			f.run(t)
+			if !f.waiting(t) {
+				t.Fatal("pending review is selectable; want it waiting before its route changes")
+			}
+			appendConfig(t, f.paths, routeLines(t))
+			if _, enabled, err := loadReviewChecksRoute(f.paths, "owner/repo"); err != nil || !enabled {
+				t.Fatalf("route enabled=%v err=%v; want the changed route valid", enabled, err)
+			}
+			if f.waiting(t) {
+				t.Fatal("review still waits; want its wait ended now that its pinned route is no longer the configured one")
+			}
+		})
+	}
+}
+
+// protectionMovesHead3133 moves the pull request's head while the base
+// branch's protection is read.
+type protectionMovesHead3133 struct {
+	stub       *remoteReviewAdmissionGitHubStub
+	moveHeadTo string
+	read       bool
+}
+
+func (f *protectionMovesHead3133) GetPullRequest(ctx context.Context, repo github.Repository, number int64) (github.PullRequest, error) {
+	return f.stub.GetPullRequest(ctx, repo, number)
+}
+
+func (f *protectionMovesHead3133) ListCheckRunsForRef(ctx context.Context, repo github.Repository, ref string) ([]github.PullRequestCheck, error) {
+	return f.stub.ListCheckRunsForRef(ctx, repo, ref)
+}
+
+func (f *protectionMovesHead3133) GetCombinedStatus(ctx context.Context, repo github.Repository, ref string) (github.CombinedStatus, error) {
+	return f.stub.GetCombinedStatus(ctx, repo, ref)
+}
+
+func (f *protectionMovesHead3133) RequiredStatusCheckContexts(ctx context.Context, repo github.Repository, branch string) ([]string, bool, error) {
+	f.read = true
+	f.stub.pull.HeadSHA = f.moveHeadTo
+	return f.stub.RequiredStatusCheckContexts(ctx, repo, branch)
 }
 
 // checksByRef3048 serves each commit's own check runs and, for every commit,

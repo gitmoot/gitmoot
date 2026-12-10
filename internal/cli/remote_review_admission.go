@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -168,10 +169,13 @@ func (w jobWorker) admitRemoteReview(ctx context.Context, job db.Job, payload wo
 			if err != nil {
 				return false, unreadable(remoteReviewAvoidedRedCI, fmt.Sprintf("remote review CI policy could not read the checks of head %s: %v", head, err))
 			}
+			// Classifying can read the base branch's protection, so the head
+			// is read again after it: a push during either read leaves a
+			// verdict about a head the pull request no longer has.
+			ci := classifyRemoteReviewChecks(checks, newRemoteReviewBaseProtection(ctx, client, repo, baseRef))
 			if err := headCurrent(); err != nil {
 				return false, err
 			}
-			ci := classifyRemoteReviewChecks(checks, optionalActionRequiredCheck(ctx, client, repo, baseRef))
 			// A checks-routed review never takes an empty rollup as proof that
 			// the repository has no CI: GitHub registers a push's checks after
 			// it, and nothing here can tell "not yet" from "never". It waits
@@ -273,72 +277,111 @@ type remoteReviewRequiredChecks interface {
 	RequiredStatusCheckContexts(context.Context, github.Repository, string) ([]string, bool, error)
 }
 
-// optionalActionRequiredCheck reports whether a check run named name, whose
-// conclusion is action_required, is one baseRef's protection does not
-// require (#3048, as the merge gate's #2605): such a check waits on a person
-// to run it on demand and never decides the head. The protection is read at
-// most once, and only when such a check is seen. A protection that is
-// unknown, or a client that cannot read it, keeps the check blocking.
-func optionalActionRequiredCheck(ctx context.Context, client remoteReviewAdmissionGitHub, repo github.Repository, baseRef string) func(string) bool {
-	var (
-		loaded   bool
-		known    bool
-		required map[string]bool
-	)
-	return func(name string) bool {
-		if name == "" || strings.TrimSpace(baseRef) == "" {
-			return false
-		}
-		if !loaded {
-			loaded = true
-			reader, ok := client.(remoteReviewRequiredChecks)
-			if !ok {
-				return false
-			}
-			contexts, contextsKnown, err := reader.RequiredStatusCheckContexts(ctx, repo, baseRef)
-			if err != nil || !contextsKnown {
-				return false
-			}
-			known, required = true, make(map[string]bool, len(contexts))
-			for _, context := range contexts {
-				required[strings.TrimSpace(context)] = true
-			}
-		}
-		return known && !required[name]
-	}
+// remoteReviewBaseProtection is the status checks the base branch's
+// protection requires, read at most once and only when an action_required
+// check run asks for it. A protection that is unknown, or a client that
+// cannot read it, makes no check optional.
+type remoteReviewBaseProtection struct {
+	read     func() ([]string, bool, error)
+	loaded   bool
+	known    bool
+	required map[string]bool
 }
 
+func newRemoteReviewBaseProtection(ctx context.Context, client remoteReviewAdmissionGitHub, repo github.Repository, baseRef string) *remoteReviewBaseProtection {
+	protection := &remoteReviewBaseProtection{}
+	if reader, ok := client.(remoteReviewRequiredChecks); ok && strings.TrimSpace(baseRef) != "" {
+		protection.read = func() ([]string, bool, error) {
+			return reader.RequiredStatusCheckContexts(ctx, repo, baseRef)
+		}
+	}
+	return protection
+}
+
+// optional reports whether a check run named name, whose conclusion is
+// action_required, is one the protection does not require (#3048, as the
+// merge gate's #2605): such a check waits on a person to run it on demand
+// and never decides the head.
+func (p *remoteReviewBaseProtection) optional(name string) bool {
+	if p == nil || p.read == nil || name == "" {
+		return false
+	}
+	if !p.loaded {
+		p.loaded = true
+		contexts, known, err := p.read()
+		if err != nil || !known {
+			return false
+		}
+		p.known, p.required = true, make(map[string]bool, len(contexts))
+		for _, context := range contexts {
+			p.required[strings.TrimSpace(context)] = true
+		}
+	}
+	return p.known && !p.required[name]
+}
+
+// unreported is a required context, other than gitmoot's own bookkeeping,
+// that reported does not hold ("" when every one reported). It is
+// meaningful only after optional has read a known protection.
+func (p *remoteReviewBaseProtection) unreported(reported map[string]bool) string {
+	if p == nil || !p.known {
+		return ""
+	}
+	missing := make([]string, 0, len(p.required))
+	for context := range p.required {
+		if context == "" || reported[context] || remoteReviewBookkeepingCheck(context) {
+			continue
+		}
+		missing = append(missing, context)
+	}
+	if len(missing) == 0 {
+		return ""
+	}
+	slices.Sort(missing)
+	return missing[0]
+}
+
+// remoteReviewBookkeepingCheck reports whether name is one of gitmoot's own
+// bookkeeping statuses, which are not CI: the review level, the merge gate's
+// verdict, and gitmoot/ci, the merge gate's stamp that it found no CI. A
+// gitmoot check that gates the code (gitmoot/security) still counts.
+//
 // The merge gate and the review-level status both consume review results (an
 // L3 review-level status stays pending until a review approves), so neither can
 // be a prerequisite for obtaining one: counting either would hold every L3
-// review off the remote backend forever. Other gitmoot statuses, including
-// security checks, remain prerequisites.
-//
-// optional, when set, reports whether an action_required check run of that
-// name is one branch protection does not require: it counts as reported CI
-// and decides nothing.
-func classifyRemoteReviewChecks(checks []github.PullRequestCheck, optional func(string) bool) remoteReviewCheckState {
+// review off the remote backend forever.
+func remoteReviewBookkeepingCheck(name string) bool {
+	return name == workflow.GitmootMergeGateContext || name == reviewLevelStatusContext || name == workflow.GitmootNoCIContext
+}
+
+// classifyRemoteReviewChecks reads checks as the remote CI gate. protection,
+// when set, lets an action_required check run its base branch does not
+// require be ignored, as the merge gate does. An ignored check is not
+// reported CI, and once one is ignored every context the protection
+// requires must have reported before the checks are green: the optional
+// check cannot stand in for a required one GitHub has not registered yet.
+func classifyRemoteReviewChecks(checks []github.PullRequestCheck, protection *remoteReviewBaseProtection) remoteReviewCheckState {
 	result := remoteReviewCheckState{green: true}
+	reported := make(map[string]bool, len(checks))
+	ignored := false
 	for _, check := range checks {
-		// gitmoot's own bookkeeping statuses are not CI: the review level, the
-		// merge gate's verdict, and gitmoot/ci, the merge gate's stamp that it
-		// found no CI. A head reporting only those has no CI reported yet. A
-		// gitmoot check that gates the code (gitmoot/security) still counts.
 		name := strings.TrimSpace(check.Name)
-		if name == workflow.GitmootMergeGateContext || name == reviewLevelStatusContext || name == workflow.GitmootNoCIContext {
+		reported[name] = true
+		if remoteReviewBookkeepingCheck(name) {
 			continue
 		}
-		result.present = true
 		bucket := strings.ToLower(strings.TrimSpace(check.Bucket))
 		state := ""
 		if bucket == "" {
 			state = strings.ToLower(strings.TrimSpace(check.State))
 		}
-		if bucket == "pass" || bucket == "skipping" ||
-			(bucket == "" && (state == "success" || state == "skipped" || state == "neutral")) {
+		if state == "action_required" && protection.optional(name) {
+			ignored = true
 			continue
 		}
-		if state == "action_required" && optional != nil && optional(name) {
+		result.present = true
+		if bucket == "pass" || bucket == "skipping" ||
+			(bucket == "" && (state == "success" || state == "skipped" || state == "neutral")) {
 			continue
 		}
 		result.green = false
@@ -354,6 +397,13 @@ func classifyRemoteReviewChecks(checks []github.PullRequestCheck, optional func(
 	if !result.present {
 		result.green = false
 		result.detail = "remote review CI policy requires at least one current-head prerequisite check, but none were reported"
+		return result
+	}
+	if ignored && result.green {
+		if missing := protection.unreported(reported); missing != "" {
+			result.green, result.pendingOnly = false, true
+			result.detail = fmt.Sprintf("remote review CI policy requires green current-head checks; required check %q has not reported yet", missing)
+		}
 	}
 	return result
 }

@@ -2788,7 +2788,7 @@ func runQueuedJobsForRepo(ctx context.Context, worker jobWorker, limit int, repo
 		wg.Wait()
 		close(errs)
 		for err := range errs {
-			if err != nil && !errors.Is(err, errRuntimeSessionBusy) && !errors.Is(err, errReviewLaneReselect) {
+			if laneReturnReported(err) {
 				return err
 			}
 		}
@@ -3361,7 +3361,7 @@ func runQueuedJobsForRepoPoolTracked(ctx context.Context, worker jobWorker, limi
 		if f.worktreePath != "" && f.repoCheckout != "" && !keepWorktree {
 			_ = jobGitClient(f.repoCheckout, f.runner).RemoveWorktreeForce(context.WithoutCancel(ctx), f.worktreePath)
 		}
-		if f.err != nil && firstErr == nil && !errors.Is(f.err, errRuntimeSessionBusy) && !errors.Is(f.err, errReviewLaneReselect) {
+		if firstErr == nil && laneReturnReported(f.err) {
 			firstErr = f.err
 		}
 		// A job that bounced busy must not be re-selected/re-dispatched again in

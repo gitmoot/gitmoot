@@ -27,6 +27,19 @@ func countsAsLaneReselect(err error) bool {
 	return errors.Is(err, errReviewLaneReselect) && !errors.Is(err, errChecksGateDeferred)
 }
 
+// errChecksGateUnrecorded is a scheduler delivery whose checks wait could not
+// be written. It returns to lane selection like any lane reselect, so the
+// pool restores an isolation worktree the queued row still references, but
+// unlike one it is an error the pass reports.
+var errChecksGateUnrecorded = fmt.Errorf("%w: its checks wait could not be recorded", errReviewLaneReselect)
+
+// laneReturnReported reports whether a delivery that ended with err is an
+// error the pool pass reports: anything but a busy runtime session or a
+// quiet lane return.
+func laneReturnReported(err error) bool {
+	return err != nil && !errors.Is(err, errRuntimeSessionBusy) && (!errors.Is(err, errReviewLaneReselect) || errors.Is(err, errChecksGateUnrecorded))
+}
+
 // checksGateWaits keeps checks-routed reviews whose CI is still pending, or
 // whose head or checks GitHub could not report, out of selection until
 // diskGuardCIPendingRetryInterval passes (#3048): either can still resolve,
@@ -122,15 +135,17 @@ func (s *checksGateWaits) waiting(job db.Job, wait checksGateWait, obsolete func
 }
 
 // checksGateWaitObsolete reports whether reviewConfig ends the checks wait
-// of payload's review: its repository now skips the gates, or its route was
-// fixed at dispatch to a provider the repository no longer routes to, which
-// its next delivery refuses (reviewChecksRoutedPayload).
+// of payload's review: its repository now skips the gates, or its enabled
+// route no longer matches the route the review carries. The next delivery
+// then rewrites a route fixed at dispatch to the current one, or refuses it
+// (reviewChecksRoutedPayload), so the wait must not delay either; a review
+// on the current route matches again after that one delivery.
 func checksGateWaitObsolete(reviewConfig config.ReviewConfig, payload workflow.JobPayload) bool {
 	if reviewChecksGatesSkipped(reviewConfig, payload) {
 		return true
 	}
 	route, enabled, err := reviewChecksRouteFrom(reviewConfig, strings.TrimSpace(payload.Repo))
-	return err == nil && enabled && pinnedChecksRouteMoved(payload, route)
+	return err == nil && enabled && !route.routed(payload)
 }
 
 // filterChecksGateWaits applies the worker's checks waits to jobs. The review
@@ -157,12 +172,17 @@ func (w jobWorker) filterChecksGateWaits(jobs []db.Job) []db.Job {
 // records neither, and the delivery goes back to selection. A scheduler
 // delivery returns errChecksGateDeferred so the pool restores any isolation
 // worktree; a foreground delivery has nothing to restore and the daemon's
-// next pass reads the CI again.
+// next pass reads the CI again. An event that could not be written records
+// no wait: a scheduler delivery still returns to selection, so its isolation
+// is restored, with the write error kept visible (errChecksGateUnrecorded).
 func (w jobWorker) waitForChecksGate(ctx context.Context, job db.Job, evaluated workflow.JobPayload, kind, detail string) error {
 	retryAt := time.Now().UTC().Add(diskGuardCIPendingRetryInterval)
 	recorded, err := w.Store.RecordQueuedJobEventIfPayloadUnchanged(ctx, job.ID, job.Payload, job.LifecycleGeneration, db.JobEvent{JobID: job.ID, Kind: kind,
 		Message: "this review waits and retries at " + retryAt.Format(time.RFC3339) + ": " + detail})
 	if err != nil {
+		if schedulerLaneAdmitted(ctx) {
+			return fmt.Errorf("%w: job %s: %w", errChecksGateUnrecorded, job.ID, err)
+		}
 		return err
 	}
 	if !recorded {
