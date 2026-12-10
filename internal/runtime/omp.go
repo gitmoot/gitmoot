@@ -327,6 +327,7 @@ func (a OmpAdapter) Deliver(ctx context.Context, agent Agent, job Job) (Result, 
 	// deadline, and this parser would diagnose the empty stream as "ended without an
 	// agent_end event" — the wrong cause for a wiring bug.
 	result, err := runAgentCommand(ctx, a.runner(), runDir, job.AgentEnv, job.OnPID, "omp", args...)
+	err = agentProcessError(err)
 	// Parse before branching on err: the header id and runtime-reported provider
 	// are worth capturing. Only the complete-success path below publishes the
 	// provider as execution evidence.

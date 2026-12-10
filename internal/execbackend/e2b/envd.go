@@ -484,6 +484,9 @@ func (e *Envd) readStartStream(ctx context.Context, reader io.Reader, request St
 		}
 		if p.pid == 0 || p.ended || e.reattachWindow <= 0 || reattaches >= maxEnvdReattaches {
 			err = drop.err
+			if !p.ended {
+				err = &ProviderLostError{Reason: ProviderLostStreamDropped, Err: drop.err}
+			}
 			break
 		}
 		err = e.reattach(ctx, p, drop.err)
@@ -513,6 +516,37 @@ func (e *Envd) readStartStream(ctx context.Context, reader io.Reader, request St
 func canceledAfterDrop(ctx context.Context, drop error) error {
 	return fmt.Errorf("%w; envd process stream had dropped: %w", ctx.Err(), drop)
 }
+
+// The ProviderLostError reasons.
+const (
+	// ProviderLostStreamDropped is a process stream that dropped before the
+	// process reported its end and could not be reattached.
+	ProviderLostStreamDropped = "stream_dropped"
+	// ProviderLostUnavailable is a stream the provider ended with the
+	// Connect error code "unavailable": its backing sandbox is gone.
+	ProviderLostUnavailable = "unavailable"
+	// ProviderLostReattachUnimplemented is a reattach the provider answered
+	// with the Connect error code "unimplemented": it cannot reattach at all,
+	// so the dropped stream that needed it is lost.
+	ProviderLostReattachUnimplemented = "reattach_unimplemented"
+	// ProviderLostProcessGone is a reattach the provider answered with the
+	// Connect error code "not_found": it no longer knows the process, so the
+	// dropped stream cannot be recovered, as with a handshake refused with
+	// HTTP 404.
+	ProviderLostProcessGone = "process_gone"
+)
+
+// ProviderLostError reports a process the provider lost before the process
+// reported its end (#3132). It is set only here, from what the envd stream
+// itself said: a process that exited, whatever its status or stderr, is never
+// lost, and neither is one its caller cancelled. Err is the envd error.
+type ProviderLostError struct {
+	Reason string
+	Err    error
+}
+
+func (e *ProviderLostError) Error() string { return e.Err.Error() }
+func (e *ProviderLostError) Unwrap() error { return e.Err }
 
 // StreamGapError reports a process that ran to its end while its output stream
 // was detached at least once (#3047). Connect does not replay what the process
@@ -578,7 +612,13 @@ func (e *Envd) consume(p *processStream, reader io.Reader, method string) error 
 			return e.errorf(nil, "envd %s returned an unsupported compressed Connect frame", method)
 		}
 		if flag&connectEndStreamFlag != 0 {
-			return e.endStreamError(method, data)
+			err := e.endStreamError(method, data)
+			// A process that already reported its end was not lost.
+			var lost *ProviderLostError
+			if p.ended && errors.As(err, &lost) {
+				return lost.Err
+			}
+			return err
 		}
 		if flag != 0 {
 			return e.errorf(nil, "envd %s returned unsupported Connect frame flags %d", method, flag)
@@ -663,7 +703,20 @@ func (e *Envd) endStreamError(method string, data []byte) error {
 		return e.errorf(err, "decode envd %s end-of-stream frame", method)
 	}
 	if detail := bytes.TrimSpace(envelope.Error); len(detail) > 0 && string(detail) != "null" {
-		return e.errorf(nil, "envd %s terminal error: %s", method, strings.TrimSpace(string(data)))
+		err := e.errorf(nil, "envd %s terminal error: %s", method, strings.TrimSpace(string(data)))
+		var rpc struct {
+			Code string `json:"code"`
+		}
+		_ = json.Unmarshal(detail, &rpc)
+		switch {
+		case rpc.Code == "unavailable":
+			return &ProviderLostError{Reason: ProviderLostUnavailable, Err: err}
+		case rpc.Code == "unimplemented" && method == "Connect":
+			return &ProviderLostError{Reason: ProviderLostReattachUnimplemented, Err: err}
+		case rpc.Code == "not_found" && method == "Connect":
+			return &ProviderLostError{Reason: ProviderLostProcessGone, Err: err}
+		}
+		return err
 	}
 	return nil
 }
@@ -691,7 +744,7 @@ func (e *Envd) reattach(ctx context.Context, p *processStream, cause error) erro
 		}
 		remaining := time.Until(deadline)
 		if remaining <= 0 {
-			return e.errorf(nil, "%v; reattach to process %d gave up after %s: %v", cause, p.pid, e.reattachWindow, lastErr)
+			return &ProviderLostError{Reason: ProviderLostStreamDropped, Err: e.errorf(nil, "%v; reattach to process %d gave up after %s: %v", cause, p.pid, e.reattachWindow, lastErr)}
 		}
 		body, cancel, retryable, err := e.connect(ctx, p.pid, min(e.requestTimeout, remaining))
 		if err == nil {
@@ -705,7 +758,7 @@ func (e *Envd) reattach(ctx context.Context, p *processStream, cause error) erro
 			return canceledAfterDrop(ctx, cause)
 		}
 		if !retryable {
-			return e.errorf(nil, "%v; reattach to process %d failed: %v", cause, p.pid, err)
+			return &ProviderLostError{Reason: ProviderLostStreamDropped, Err: e.errorf(nil, "%v; reattach to process %d failed: %v", cause, p.pid, err)}
 		}
 		lastErr = err
 		delay = min(delay*2, maxEnvdReattachBackoff)

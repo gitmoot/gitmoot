@@ -63,9 +63,10 @@ func remoteReviewDefaultReason(provider, prefer string) string {
 // remoteReviewPayloadDefault is remoteReviewDefault for a queued review (the
 // disk guard's switch, or the worker re-reading it), from the caller's one
 // review config snapshot. Only a review its caller provably left without a
-// provider takes it (reviewProviderUnnamed).
+// provider takes it (reviewProviderUnnamed), and never one its provider lost
+// and that fell back to E2B (#3132).
 func remoteReviewPayloadDefault(reviewConfig config.ReviewConfig, payload workflow.JobPayload) (provider, routerPrefer string) {
-	if !reviewProviderUnnamed(payload) || strings.TrimSpace(payload.ExecProvider) != "" {
+	if !reviewProviderUnnamed(payload) || strings.TrimSpace(payload.ExecProvider) != "" || payload.ExecProviderFallback != "" {
 		return "", ""
 	}
 	provider, routerPrefer, _ = remoteReviewDefault(reviewConfig, payload.Repo, payload.ReviewEvidence != nil || len(payload.ReviewRelatedPRs) > 0)
