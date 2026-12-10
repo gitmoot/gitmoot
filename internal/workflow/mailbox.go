@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gitmoot/gitmoot/internal/config"
 	"github.com/gitmoot/gitmoot/internal/db"
 	"github.com/gitmoot/gitmoot/internal/evidence"
 	"github.com/gitmoot/gitmoot/internal/execbackend"
@@ -85,6 +86,10 @@ type Mailbox struct {
 	// the CLI (dispatchLocalAgentJob) and the engine (e.enqueue). Arming it per
 	// dispatch path is how the fallback shipped unreachable in the first place.
 	ReviewModelPool func(purpose string) []string
+	// ReviewLaterRoundsModel resolves a repository's optional later_rounds_model
+	// for pre-merge review rounds >= 2 (#3089). When non-empty, it is prepended
+	// to ReviewModelPool while keeping the default pool behind it as fallbacks.
+	ReviewLaterRoundsModel func(repo string, now time.Time) (string, error)
 	// RuntimeDefaultEffort mirrors RuntimeDefaultModel for reasoning effort. It is
 	// consulted only as the final fallback after payload.Effort and agent.Effort;
 	// nil or empty forces no runtime argument.
@@ -633,6 +638,14 @@ func (m Mailbox) prepareEnqueue(ctx context.Context, request JobRequest) (db.Job
 			reviewPurpose = "code"
 		}
 		reviewPool = compactStrings(m.ReviewModelPool(reviewPurpose))
+		if len(reviewPool) > 0 && !request.PostMergeReview && m.ReviewLaterRoundsModel != nil &&
+			request.PullRequest > 0 && strings.TrimSpace(request.Repo) != "" && strings.TrimSpace(request.HeadSHA) != "" {
+			if round, roundErr := ReviewRoundAtHead(ctx, m.store, request.Repo, request.PullRequest, request.HeadSHA); roundErr == nil && round >= 2 {
+				if laterModel, laterErr := m.ReviewLaterRoundsModel(request.Repo, time.Now().UTC()); laterErr == nil && strings.TrimSpace(laterModel) != "" {
+					reviewPool = config.PrependReviewModel(reviewPool, laterModel)
+				}
+			}
+		}
 	}
 	// The advisory does NOT require a resolver to be present. Gating it on one
 	// made the only case that matters silent: a producer that wired no resolver

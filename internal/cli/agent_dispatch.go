@@ -1171,6 +1171,7 @@ func dispatchLocalAgentJob(ctx context.Context, store *db.Store, request localAg
 	mailbox := workflow.NewMailbox(store)
 	mailbox.RuntimeDefaultModel = runtimeDefaultModelResolver(request.Home)
 	mailbox.ReviewModelPool = reviewModelPoolResolver(request.Home)
+	mailbox.ReviewLaterRoundsModel = reviewLaterRoundsModelResolver(request.Home)
 	mailbox.RequireWorkflowPolicy = requireWorkflowPolicyResolver(request.Home)
 	mailbox.OrgPolicy = orgPolicy
 	job, err := mailbox.Enqueue(ctx, workflow.JobRequest{
@@ -1424,6 +1425,7 @@ func dispatchLocalAgentJob(ctx context.Context, store *db.Store, request localAg
 		mailbox := workflow.NewMailbox(store)
 		mailbox.RuntimeDefaultModel = runtimeDefaultModelResolver(request.Home)
 		mailbox.ReviewModelPool = reviewModelPoolResolver(request.Home)
+		mailbox.ReviewLaterRoundsModel = reviewLaterRoundsModelResolver(request.Home)
 		mailbox.RuntimeDefaultEffort = runtimeDefaultEffortResolver(request.Home)
 		_, runErr := mailbox.Run(runCtx, job.ID, effectiveAgent, adapter)
 		if runErr != nil {
@@ -1575,6 +1577,7 @@ func enqueuePermissionBlockedLocalAgentJob(ctx context.Context, store *db.Store,
 	mailbox := workflow.NewMailbox(store)
 	mailbox.RuntimeDefaultModel = runtimeDefaultModelResolver(request.Home)
 	mailbox.ReviewModelPool = reviewModelPoolResolver(request.Home)
+	mailbox.ReviewLaterRoundsModel = reviewLaterRoundsModelResolver(request.Home)
 	mailbox.RequireWorkflowPolicy = requireWorkflowPolicyResolver(request.Home)
 	mailbox.OrgPolicy = orgPolicy
 	job, err := mailbox.Enqueue(ctx, workflow.JobRequest{

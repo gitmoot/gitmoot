@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"time"
 )
@@ -55,6 +56,33 @@ func (s ReviewRouterSettings) Models(purpose string) ([]string, error) {
 		return nil, fmt.Errorf("no review models configured for %s", purpose)
 	}
 	return models, nil
+}
+
+// PrependReviewModel returns a new model pool with model first and the
+// remaining entries of pool behind it in order (without duplicating model if
+// it already appears in pool). When model is empty, it returns a copy of pool.
+func PrependReviewModel(pool []string, model string) []string {
+	model = strings.TrimSpace(model)
+	if model == "" {
+		return slices.Clone(pool)
+	}
+	out := make([]string, 0, len(pool)+1)
+	out = append(out, model)
+	for _, entry := range pool {
+		if strings.TrimSpace(entry) == model {
+			continue
+		}
+		out = append(out, entry)
+	}
+	return out
+}
+
+func validateProviderQualifiedModel(model string) error {
+	provider, name, qualified := strings.Cut(model, "/")
+	if !qualified || provider == "" || name == "" || strings.ContainsAny(model, " \t\r\n") {
+		return fmt.Errorf("invalid provider/model %q", model)
+	}
+	return nil
 }
 
 // LoadReviewRouterSettings reads [review_router]. Each purpose key is an

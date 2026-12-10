@@ -578,6 +578,14 @@ type reviewPolicyOverride struct {
 	// returns it and callers keep the normal rules (fixed paths, then JEV).
 	level    string
 	levelErr error
+	// laterRoundsModel overrides the first model in the review pool for
+	// pre-merge review rounds >= 2 (#3089). laterRoundsModelUntil bounds the
+	// override so a trial expires without a config edit; zero means no expiry.
+	// laterRoundsModelErr stays on this repository only so an invalid value
+	// leaves the default pool in force without affecting other repositories.
+	laterRoundsModel      string
+	laterRoundsModelUntil time.Time
+	laterRoundsModelErr   error
 }
 
 // Review execution policy (#2364). "allowed" is the default: a reviewer may
@@ -664,6 +672,52 @@ func LoadReviewLevel(paths Paths, repo string) (string, error) {
 		return "", fmt.Errorf("load review level: %w", err)
 	}
 	return cfg.ReviewLevel(repo)
+}
+
+// LaterRoundsModel returns the provider-qualified model configured for
+// pre-merge review rounds >= 2 on repo at time now, or "" when unset or
+// expired (#3089). Repository names match case-insensitively. An invalid
+// later_rounds_model or later_rounds_model_until, or disagreeing sections in
+// different casing, returns an error so callers leave the default pool in force.
+func (c ReviewConfig) LaterRoundsModel(repo string, now time.Time) (string, error) {
+	repo = strings.TrimSpace(repo)
+	model, declared := "", ""
+	var until time.Time
+	for name, override := range c.repos {
+		if !strings.EqualFold(name, repo) || (override.laterRoundsModel == "" && override.laterRoundsModelUntil.IsZero() && override.laterRoundsModelErr == nil) {
+			continue
+		}
+		if override.laterRoundsModelErr != nil {
+			return "", fmt.Errorf("[repos.%q.review] %w", name, override.laterRoundsModelErr)
+		}
+		if declared != "" && (override.laterRoundsModel != model || !override.laterRoundsModelUntil.Equal(until)) {
+			return "", fmt.Errorf("[repos.%q.review] and [repos.%q.review] set different later_rounds_model settings for the same repository", declared, name)
+		}
+		model, until, declared = override.laterRoundsModel, override.laterRoundsModelUntil, name
+	}
+	if model == "" {
+		return "", nil
+	}
+	if !until.IsZero() && !now.UTC().Before(until) {
+		return "", nil
+	}
+	return model, nil
+}
+
+// LoadLaterRoundsModel reads repo's later_rounds_model setting at time now.
+// A field error in an unrelated key does not affect this answer and is ignored.
+func LoadLaterRoundsModel(paths Paths, repo string, now time.Time) (string, error) {
+	cfg, err := LoadReviewConfig(paths)
+	if err != nil && cfg.repos == nil {
+		return "", fmt.Errorf("load later_rounds_model: %w", err)
+	}
+	if misplaced := findReviewConfigFieldError(err, "later_rounds_model"); misplaced != nil {
+		return "", misplaced
+	}
+	if misplaced := findReviewConfigFieldError(err, "later_rounds_model_until"); misplaced != nil {
+		return "", misplaced
+	}
+	return cfg.LaterRoundsModel(repo, now)
 }
 
 // findReviewConfigFieldError returns the first field error for field in a
@@ -933,7 +987,7 @@ func LoadReviewConfig(paths Paths) (ReviewConfig, error) {
 				section: fmt.Sprintf("[repos.%q.review]", repo), field: key, err: err,
 			})
 		}
-		if override.levelErr != nil || override.executionErr != nil {
+		if override.levelErr != nil || override.executionErr != nil || override.laterRoundsModelErr != nil {
 			// Sticky: a later valid line overwrites the field error.
 			cfg.carryRefused = true
 		}
@@ -946,7 +1000,7 @@ func LoadReviewConfig(paths Paths) (ReviewConfig, error) {
 	// Per-repository errors stay out of the joined error so they never reset
 	// another repository's policy, but the carry trusts only a complete parse.
 	for _, override := range cfg.repos {
-		if override.levelErr != nil || override.executionErr != nil || override.checksErr != nil {
+		if override.levelErr != nil || override.executionErr != nil || override.checksErr != nil || override.laterRoundsModelErr != nil {
 			cfg.carryRefused = true
 		}
 	}
@@ -1158,7 +1212,7 @@ func applyReviewPolicyField(policy *ReviewPolicy, key string, value string) erro
 		}
 		policy.FindingsConsumption = parsed
 		return nil
-	case "checks_backend", "checks_provider", "checks_template", "checks_router_prefer", "checks_upload", "checks_upload_exclude", "checks_upload_gate_command", "execution":
+	case "checks_backend", "checks_provider", "checks_template", "checks_router_prefer", "checks_upload", "checks_upload_exclude", "checks_upload_gate_command", "execution", "later_rounds_model", "later_rounds_model_until":
 		return fmt.Errorf("%s is repository-scoped: set it in [repos.\"owner/repo\".review]", key)
 	default:
 		return nil
@@ -1308,9 +1362,53 @@ func applyReviewPolicyOverrideField(override *reviewPolicyOverride, key string, 
 		}
 		override.level, override.levelErr = parsed, nil
 		return nil
+	case "later_rounds_model":
+		// On the repository only: an invalid model leaves the default pool in
+		// force for this repository without disturbing other repositories.
+		parsed, err := parseConfigString(value)
+		parsed = strings.TrimSpace(parsed)
+		if err == nil {
+			err = validateProviderQualifiedModel(parsed)
+		}
+		if err != nil {
+			override.laterRoundsModel = ""
+			override.laterRoundsModelErr = errors.Join(override.laterRoundsModelErr, fmt.Errorf("later_rounds_model: %w", err))
+			return nil
+		}
+		override.laterRoundsModel = parsed
+		return nil
+	case "later_rounds_model_until":
+		// Accepts YYYY-MM-DD (inclusive through the end of that UTC day) or an
+		// RFC3339 timestamp (active before that instant).
+		parsed, err := parseConfigString(value)
+		parsed = strings.TrimSpace(parsed)
+		var until time.Time
+		if err == nil {
+			until, err = parseLaterRoundsModelUntil(parsed)
+		}
+		if err != nil {
+			override.laterRoundsModelUntil = time.Time{}
+			override.laterRoundsModelErr = errors.Join(override.laterRoundsModelErr, fmt.Errorf("later_rounds_model_until: %w", err))
+			return nil
+		}
+		override.laterRoundsModelUntil = until
+		return nil
 	default:
 		return nil
 	}
+}
+
+func parseLaterRoundsModelUntil(raw string) (time.Time, error) {
+	if raw == "" {
+		return time.Time{}, errors.New("expected YYYY-MM-DD or RFC3339 timestamp, got empty string")
+	}
+	if d, err := time.Parse(time.DateOnly, raw); err == nil {
+		return d.UTC().AddDate(0, 0, 1), nil
+	}
+	if ts, err := time.Parse(time.RFC3339, raw); err == nil {
+		return ts.UTC(), nil
+	}
+	return time.Time{}, fmt.Errorf("invalid date %q: use YYYY-MM-DD or RFC3339", raw)
 }
 
 // parseConfigLiteralStringArray parses a string array keeping each element's

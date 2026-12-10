@@ -10,6 +10,7 @@ import (
 	"os"
 	"strings"
 	"text/tabwriter"
+	"time"
 
 	"github.com/gitmoot/gitmoot/internal/config"
 	"github.com/gitmoot/gitmoot/internal/runtime"
@@ -120,6 +121,15 @@ func reviewModelPoolResolver(home string) func(string) []string {
 			return nil
 		}
 		return models
+	}
+}
+
+// reviewLaterRoundsModelResolver reads [repos."owner/repo".review]
+// later_rounds_model / later_rounds_model_until on each call (#3089), mirroring
+// reviewModelPoolResolver so config edits take effect without a restart.
+func reviewLaterRoundsModelResolver(home string) func(string, time.Time) (string, error) {
+	return func(repo string, now time.Time) (string, error) {
+		return config.LoadLaterRoundsModel(config.Paths{ConfigFile: resolveConfigFile(home)}, repo, now)
 	}
 }
 
