@@ -23,10 +23,13 @@ func TestFindingTriggerNormalizationLedgerAndStopRound(t *testing.T) {
 		}{
 			{name: "missing trigger", triggerField: ""},
 			{name: "whitespace trigger", triggerField: `,"trigger":"   \t\n  "`},
+			// r1: a placeholder of another type names no input.
+			{name: "boolean trigger", triggerField: `,"trigger":false`},
+			{name: "empty object trigger", triggerField: `,"trigger":{}`},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				rawOutput := `{"gitmoot_result":{"decision":"changes_requested","severity":"P1","summary":"possible bug","evidence":"executed","findings":[` +
-					`{"severity":"P1","title":"possible nil deref","detail":"might panic","file":"a.go","line":10,"regression_vs_base":true,"base_vs_head":"base safe; head panics"` + tc.triggerField + `}` +
+					`{"severity":"P1","title":"possible nil deref","detail":"might panic","file":"a.go","line":10,"regression_vs_base":true,"base_vs_head":{"base":"safe","head":"panics"}` + tc.triggerField + `}` +
 					`],"changes_made":[],"tests_run":["go test ./..."],"needs":[]}}`
 
 				// 1. Ledger path (below stop round so the finding is recorded to the ledger).
@@ -122,10 +125,9 @@ func TestFindingTriggerNormalizationLedgerAndStopRound(t *testing.T) {
 	})
 }
 
-// TestFindingRegressionWithoutBaseVsHeadCleared covers #3087 (c):
-// regression_vs_base: true with a trigger but missing (or whitespace-only)
-// base_vs_head has regression_vs_base cleared to false and is deferred at
-// stop_round, while keeping P1 severity when trigger is present.
+// TestFindingRegressionWithoutBaseVsHeadCleared covers #3087 (c): a
+// regression with a trigger but no comparison of two different outcomes is
+// downgraded to P2 and non-regression, and defers at stop_round.
 func TestFindingRegressionWithoutBaseVsHeadCleared(t *testing.T) {
 	for _, tc := range []struct {
 		name            string
@@ -133,6 +135,10 @@ func TestFindingRegressionWithoutBaseVsHeadCleared(t *testing.T) {
 	}{
 		{name: "missing base_vs_head", baseVsHeadField: ""},
 		{name: "whitespace base_vs_head", baseVsHeadField: `,"base_vs_head":"  \n "`},
+		{name: "prose base_vs_head", baseVsHeadField: `,"base_vs_head":"base returns 200; head returns 500"`},
+		{name: "empty object base_vs_head", baseVsHeadField: `,"base_vs_head":{}`},
+		{name: "same outcome on base and head", baseVsHeadField: `,"base_vs_head":{"base":"returns 500","head":" Returns  500 "}`},
+		{name: "one side only", baseVsHeadField: `,"base_vs_head":{"head":"returns 500"}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rawOutput := `{"gitmoot_result":{"decision":"changes_requested","severity":"P1","summary":"claimed regression","evidence":"executed","findings":[` +
@@ -144,13 +150,12 @@ func TestFindingRegressionWithoutBaseVsHeadCleared(t *testing.T) {
 			filer := &roundCapFiler{}
 			payload := runReviewAtHeadWithCaps(t, store, "rev-reg-no-diff", "h6", rawOutput, nil, 4, 6, filer)
 
-			// Severity stays P1 (it has a trigger), but regression_vs_base is cleared.
 			var persisted map[string]any
 			if err := json.Unmarshal(payload.Result.Findings[0], &persisted); err != nil {
 				t.Fatal(err)
 			}
-			if persisted["severity"] != "P1" || persisted["regression_vs_base"] != false {
-				t.Fatalf("persisted finding = %+v, want severity=P1 regression_vs_base=false", persisted)
+			if persisted["severity"] != "P2" || persisted["regression_vs_base"] != false {
+				t.Fatalf("persisted finding = %+v, want severity=P2 regression_vs_base=false", persisted)
 			}
 			reason, _ := persisted["downgrade_reason"].(string)
 			if !strings.Contains(reason, "base_vs_head") {
@@ -315,5 +320,52 @@ func TestFindingTriggerEffectiveBlockingSeverity(t *testing.T) {
 	}
 	if !foundFold {
 		t.Fatalf("session close events = %+v, want %s", events, ReviewApprovedWithNotesEventKind)
+	}
+}
+
+// #3111 r1: a verdict lowered at intake is derived again when the remote
+// evidence clamp reclassifies the result, and an open P1 restores it.
+func TestTheEvidenceClampRederivesALoweredVerdict(t *testing.T) {
+	result := AgentResult{
+		Decision: "changes_requested", Severity: "P2", Evidence: EvidenceExecuted,
+		VerdictDowngradeReason: "lowered at intake",
+		TestsRun:               ResultStringList{"go test ./... -> bash: go: command not found"},
+		Findings: []json.RawMessage{json.RawMessage(
+			`{"severity":"P1","title":"open p1","detail":"fails","file":"a.go","line":3,"trigger":"POST /x"}`)},
+	}
+	if _, clamped := ApplyRemoteChecksEvidenceCeiling(&result); !clamped {
+		t.Fatal("evidence was not clamped")
+	}
+	if result.Severity != "P1" || result.VerdictDowngradeReason != "" {
+		t.Fatalf("severity %q, reason %q; want the P1 restored", result.Severity, result.VerdictDowngradeReason)
+	}
+}
+
+// #3111 r1: the rewrite keeps every other member where it was, so duplicate
+// and case-folded keys resolve as they did before it.
+func TestNormalizationKeepsMemberPrecedence(t *testing.T) {
+	result := AgentResult{Severity: "P2", Findings: []json.RawMessage{json.RawMessage(
+		`{"severity":"P1","title":"first","Title":"second","file":"a.go","line":1}`)}}
+	normalizeResultFindings(&result)
+	wire, err := decodeReviewFinding(result.Findings[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wire.Severity != "P2" || wire.Title != "second" {
+		t.Fatalf("severity %q title %q, want P2 and the later title", wire.Severity, wire.Title)
+	}
+}
+
+// #3111 r1: normalizing a result copy never rewrites the caller's findings.
+func TestNormalizationDoesNotWriteTheCallersFindings(t *testing.T) {
+	original := json.RawMessage(`{"severity":"P1","title":"no trigger","file":"a.go","line":1}`)
+	callers := []json.RawMessage{original}
+	result := AgentResult{Severity: "P1", Findings: callers}
+	normalizeResultFindings(&result)
+	if string(callers[0]) != string(original) {
+		t.Fatalf("caller's finding rewritten to %s", callers[0])
+	}
+	if string(result.Findings[0]) == string(original) {
+		t.Fatal("the result's own finding was not normalized")
 	}
 }

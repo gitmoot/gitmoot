@@ -144,24 +144,32 @@ the fix.
 ### Trigger and base-vs-head checks
 
 Every `P1` finding and every finding with `"regression_vs_base": true` must
-include concrete evidence fields (whitespace-only counts as blank):
+include concrete evidence fields:
 
-- `trigger`: the concrete real input, request, config, or run that makes the
-  defect happen. Required for every `P1` finding and every finding with
-  `"regression_vs_base": true`.
-- `base_vs_head`: what the base branch does versus what this head does for that
-  `trigger`. Required alongside `trigger` when `"regression_vs_base": true`.
+- `trigger`: a string naming the concrete real input, request, config, or run
+  that makes the defect happen. Required for every `P1` finding and every
+  finding with `"regression_vs_base": true`. Blank text, or any value that is
+  not a string (`false`, `{}`), counts as missing.
+- `base_vs_head`: `{"base": "...", "head": "..."}`, what the base branch and
+  this head each do for that `trigger`. Required when
+  `"regression_vs_base": true`. It counts only when both sides are non-blank
+  strings that differ (case and spacing aside); prose, `{}`, one side, or the
+  same outcome on both sides counts as missing.
 
 `P0` findings are untouched. Gitmoot enforces this once, when it records the
 result, and stores the changed values:
 
 - a `P1` without `trigger` is downgraded to `P2`;
-- a finding with `"regression_vs_base": true` without `trigger` or without
-  `base_vs_head` has `regression_vs_base` cleared to `false`;
+- a finding with `"regression_vs_base": true` without `trigger` or without a
+  valid `base_vs_head` has `regression_vs_base` cleared to `false`, and a `P1`
+  is downgraded to `P2`;
 - the engine records `downgrade_reason` on the finding so the verdict view shows
-  why it changed;
+  why it changed; every other field stays as sent, in its place;
 - if top-level `severity` is `P1` only because of open findings that were all
-  downgraded to `P2`, the recorded `severity` becomes `P2`.
+  downgraded to `P2`, the recorded `severity` becomes `P2` and
+  `verdict_downgrade_reason` says why. If the remote evidence check later
+  records the review as `static_only` and that opens a `P0` or `P1` finding,
+  the `P1` is restored.
 
 A verdict recorded before this check existed keeps its findings as they were.
 

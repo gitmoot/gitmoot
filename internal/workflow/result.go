@@ -304,6 +304,12 @@ type AgentResult struct {
 	// EvidenceWasExecuted still answers the same question. This only makes the
 	// silence countable, which is the prerequisite for anyone acting on it.
 	EvidenceDeclared bool `json:"evidence_declared,omitempty"`
+	// VerdictDowngradeReason is ENGINE-OWNED (#3087): set when the verdict's P1
+	// was lowered to P2 because every open P1 finding behind it was downgraded
+	// for missing trigger evidence. Intake resets any producer value, and
+	// deriveVerdictSeverity restores the P1 (clearing this) when a later
+	// re-classification, such as the remote evidence clamp, opens a P0 or P1.
+	VerdictDowngradeReason string `json:"verdict_downgrade_reason,omitempty"`
 	// ChecksBlocked names WHY a reviewer could not run some or all of the
 	// project's checks, one of ChecksBlockedKinds (#2314). It is optional and
 	// carries no policy: Evidence still says whether anything was executed. It

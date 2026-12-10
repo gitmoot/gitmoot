@@ -281,7 +281,7 @@ var nonContentProbeValues = map[string]string{
 	"locator": `"internal/x.go:1"`, "location": `"internal/x.go:1"`,
 	"withdraw_reason": `"no longer applies"`, "line": `42`,
 	"relevance_keys": `["k"]`, "lens": `"security"`, "severity": `"P3"`, "in_delta": `false`, "regression_vs_base": `false`,
-	"trigger": `"POST /items with empty body"`, "base_vs_head": `"base returns 200; head returns 500"`, "downgrade_reason": `"P1 downgraded to P2: missing trigger"`,
+	"trigger": `"POST /items with empty body"`, "base_vs_head": `{"base":"returns 200","head":"returns 500"}`, "downgrade_reason": `"P1 downgraded to P2: missing trigger"`,
 }
 
 // THE FIFTH DIRECTION (#2078 f5). Every previous guard ran advertised -> works.
