@@ -3,6 +3,7 @@ package config
 import (
 	"bytes"
 	"encoding/json"
+	"strconv"
 	"strings"
 
 	"github.com/BurntSushi/toml"
@@ -160,12 +161,16 @@ type reviewConfigItem struct {
 // as a header or an assignment (#3090). A file without a structural parse
 // (invalid, or valid TOML tomledit rejects) keeps the line-by-line reading
 // the loader has always given it, so one typo does not reset every review
-// setting; the decode's level cross-check still applies to a valid one.
+// setting; the decode's level cross-check still applies to a valid one. On a
+// valid file a line whose key the decoded table holds takes the decoded key
+// and value, so a quoted key and a literal string mean what TOML says, and a
+// line inside a string can only repeat the table's real value (#3109).
 func reviewConfigItems(content []byte, file reviewTOML) []reviewConfigItem {
 	if file.doc != nil {
 		return tomlReviewConfigItems(file.doc)
 	}
 	var items []reviewConfigItem
+	table := file.decoded
 	for _, raw := range strings.Split(string(content), "\n") {
 		line := strings.TrimSpace(stripConfigComment(raw))
 		if line == "" {
@@ -173,12 +178,43 @@ func reviewConfigItems(content []byte, file reviewTOML) []reviewConfigItem {
 		}
 		if _, ok := sectionHeader(line); ok {
 			items = append(items, reviewConfigItem{header: true, line: line})
+			if file.decoded != nil {
+				table = decodedTable(file.decoded, line)
+			}
 			continue
 		}
 		key, value, ok := strings.Cut(line, "=")
-		items = append(items, reviewConfigItem{key: strings.TrimSpace(key), value: strings.TrimSpace(value), assigns: ok})
+		item := reviewConfigItem{key: strings.TrimSpace(key), value: strings.TrimSpace(value), assigns: ok}
+		if ok && table != nil {
+			name := assignmentKey(item.key)
+			if decoded, found := table[name]; found {
+				if canonical, ok := canonicalGoValue(decoded); ok {
+					item.key, item.value = name, canonical
+				}
+			}
+		}
+		items = append(items, item)
 	}
 	return items
+}
+
+// decodedTable is the decoded table a header line names, or nil when the
+// header names no table of the decode (an array of tables, or text the
+// decode did not read as a header).
+func decodedTable(root map[string]any, header string) map[string]any {
+	md, err := toml.Decode(header, new(map[string]any))
+	if err != nil || len(md.Keys()) == 0 {
+		return nil
+	}
+	table := root
+	for _, segment := range md.Keys()[0] {
+		next, ok := table[segment].(map[string]any)
+		if !ok {
+			return nil
+		}
+		table = next
+	}
+	return table
 }
 
 func tomlReviewConfigItems(doc *tomledit.Document) []reviewConfigItem {
@@ -215,27 +251,43 @@ func canonicalTOMLValue(text string) string {
 	if _, err := toml.Decode("v = "+text, &decoded); err != nil {
 		return text
 	}
-	switch v := decoded.V.(type) {
+	if canonical, ok := canonicalGoValue(decoded.V); ok {
+		return canonical
+	}
+	return text
+}
+
+// canonicalGoValue renders a decoded string, array of strings, boolean or
+// integer as the loader's parsers read it; ok is false for any other value.
+func canonicalGoValue(v any) (string, bool) {
+	switch v := v.(type) {
 	case string:
-		return jsonQuote(v)
+		return jsonQuote(v), true
+	case bool:
+		return strconv.FormatBool(v), true
+	case int64:
+		return strconv.FormatInt(v, 10), true
 	case []any:
 		parts := make([]string, 0, len(v))
 		for _, element := range v {
 			s, ok := element.(string)
 			if !ok {
-				return text
+				return "", false
 			}
 			parts = append(parts, jsonQuote(s))
 		}
-		return "[" + strings.Join(parts, ", ") + "]"
+		return "[" + strings.Join(parts, ", ") + "]", true
 	}
-	return text
+	return "", false
 }
 
+// jsonQuote quotes s as JSON, which escapes every control character TOML
+// refuses in a basic string except DEL; DEL is escaped too, so the result
+// is always a valid TOML string (#3109).
 func jsonQuote(s string) string {
 	var out bytes.Buffer
 	encoder := json.NewEncoder(&out)
 	encoder.SetEscapeHTML(false)
 	_ = encoder.Encode(s) // a string always encodes
-	return strings.TrimSuffix(out.String(), "\n")
+	return strings.ReplaceAll(strings.TrimSuffix(out.String(), "\n"), "\x7f", `\u007f`)
 }

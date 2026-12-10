@@ -228,38 +228,60 @@ remote_provider = "e2b"
 checks_upload_gate_command = """
 "remote_provider" = "anysandbox"
 """
+[repos."owner/quoted".review]
+"remote_provider" = "e2b"
 `
+	const tomleditRejects = "[hooks]\nx = {\n  a = 1\n}\n"
 	for name, extra := range map[string]string{
 		"structural":              "",
-		"valid, tomledit rejects": "[hooks]\nx = {\n  a = 1\n}\n",
+		"valid, tomledit rejects": tomleditRejects,
 		"invalid":                 "[hooks]\na = 1\na = 2\n",
 	} {
 		cfg, err := LoadReviewConfig(writeReviewConfig(t, pinned+extra))
 		if err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
-		if provider, prefer, diag := cfg.RemoteReviewDefault("owner/pinned"); provider != "" || prefer != "" || diag != nil {
-			t.Fatalf("%s: pin resolved to %q/%q (%v), want E2B", name, provider, prefer, diag)
+		repos := []string{"owner/pinned", "owner/quoted"}
+		if name == "invalid" {
+			// Main's plain line reading does not decode a quoted key in a
+			// file TOML rejects; only the string must not override the pin.
+			repos = repos[:1]
+		}
+		for _, repo := range repos {
+			if provider, prefer, diag := cfg.RemoteReviewDefault(repo); provider != "" || prefer != "" || diag != nil {
+				t.Fatalf("%s: %s pin resolved to %q/%q (%v), want E2B", name, repo, provider, prefer, diag)
+			}
 		}
 	}
-	cfg, err := LoadReviewConfig(writeReviewConfig(t, "[review]\nremote_provider = '''anysandbox'''\n"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if provider, _, diag := cfg.RemoteReviewDefault("owner/unset"); provider != RemoteExecProviderAnySandbox || diag != nil {
-		t.Fatalf("multi-line literal default = %q (%v), want anysandbox", provider, diag)
-	}
-	cfg, err = LoadReviewConfig(writeReviewChecksConfig(t, `[repos."owner/hash".review]
+	for name, extra := range map[string]string{"structural": "", "valid, tomledit rejects": tomleditRejects} {
+		cfg, err := LoadReviewConfig(writeReviewConfig(t, "[review]\nremote_provider = '''anysandbox'''\n"+extra))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if provider, _, diag := cfg.RemoteReviewDefault("owner/unset"); provider != RemoteExecProviderAnySandbox || diag != nil {
+			t.Fatalf("%s: multi-line literal default = %q (%v), want anysandbox", name, provider, diag)
+		}
+		cfg, err = LoadReviewConfig(writeReviewChecksConfig(t, `[repos."owner/hash".review]
 checks_backend = "remote"
 checks_upload = "merged-tree"
 checks_upload_exclude = ['fixtures/case#1/', 'fixtures/end\', 'fixtures/other'] # exclusions
-`))
+`+extra))
+		if err != nil {
+			t.Fatal(err)
+		}
+		route, err := cfg.ChecksRoute("owner/hash")
+		if err != nil || strings.Join(route.UploadExclude, ",") != `fixtures/case#1,fixtures/end\,fixtures/other` {
+			t.Fatalf("%s: owner/hash route = %+v, %v; want three exclusions as TOML reads them", name, route, err)
+		}
+	}
+	// r3: a DEL inside an unrelated string of an invalid file is no
+	// background_paths declaration, as on main.
+	cfg, err := LoadReviewConfig(writeReviewConfig(t, "[hooks]\nnotes = [\"\\u007f background_paths\"]\na = 1\na = 2\n"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	route, err := cfg.ChecksRoute("owner/hash")
-	if err != nil || strings.Join(route.UploadExclude, ",") != `fixtures/case#1,fixtures/end\,fixtures/other` {
-		t.Fatalf("owner/hash route = %+v, %v; want three exclusions as TOML reads them", route, err)
+	if _, err := cfg.ReviewBackgroundPaths("owner/repo"); err != nil {
+		t.Fatalf("background_paths warning %v for a string that declares nothing", err)
 	}
 }
 
