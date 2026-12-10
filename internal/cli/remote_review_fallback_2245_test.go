@@ -143,7 +143,7 @@ func TestRemoteReviewAdmissionRejectsUnexaminedGeneration(t *testing.T) {
 		t.Fatal(err)
 	}
 	admitted, err := f.worker.admitRemoteReview(f.ctx, f.job, payload,
-		runtime.Agent{Runtime: runtime.ShellRuntime}, execbackend.Remote, "", nil)
+		runtime.Agent{Runtime: runtime.ShellRuntime}, execbackend.Remote, "", nil, nil)
 	if admitted || err == nil {
 		t.Fatalf("stale generation admission = (%v, %v), want refusal", admitted, err)
 	}
@@ -182,7 +182,7 @@ func TestRemoteReviewLosingWorkerKeepsWinnerSubjectClaim(t *testing.T) {
 		t.Fatal(err)
 	}
 	admitted, err := f.worker.admitRemoteReview(f.ctx, f.job, payload,
-		runtime.Agent{Runtime: runtime.ShellRuntime}, execbackend.Remote, "", nil)
+		runtime.Agent{Runtime: runtime.ShellRuntime}, execbackend.Remote, "", nil, nil)
 	if admitted || err == nil {
 		t.Fatalf("loser admission = (%v, %v), want refusal", admitted, err)
 	}

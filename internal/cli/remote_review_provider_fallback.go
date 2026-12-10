@@ -12,7 +12,6 @@ import (
 	"github.com/gitmoot/gitmoot/internal/config"
 	"github.com/gitmoot/gitmoot/internal/db"
 	"github.com/gitmoot/gitmoot/internal/execbackend"
-	"github.com/gitmoot/gitmoot/internal/execbackend/e2b"
 	"github.com/gitmoot/gitmoot/internal/runtime"
 	"github.com/gitmoot/gitmoot/internal/workflow"
 )
@@ -125,17 +124,17 @@ func providerFallbackMessage(job db.Job, lost, reason, detail string) string {
 		reason, config.RemoteExecProviderE2B, firstLineTrimmed(detail))
 }
 
-// reviewerLostByProvider reports the provider loss of a review delivery's own
-// agent process, if that is what failed it. Only the envd client decides that
-// the provider lost a process (e2b.ProviderLostError), and only the reviewer's
-// process counts: the loss must sit inside the error of the agent command
-// (runtime.AgentProcessError), not in a helper the runtime ran before it, such
-// as staging an oversize prompt. Inside it, a StreamGapError is the reviewer
-// reporting its end, so a loss beside it belongs to the output replay that
-// follows and the reviewer was not lost. A delivery the caller cancelled or
-// whose deadline or sandbox lifetime ran out is never a loss, and text
-// anywhere in the message, such as the reviewer's stderr, never counts.
-func reviewerLostByProvider(cause error) (*e2b.ProviderLostError, bool) {
+// reviewerLostByProvider reports the backend's loss of a review delivery's own
+// agent process, if that is what failed it. Two positive markers decide it,
+// never the shape of the error chain or its text: the backend marks a loss of
+// the command it was asked to run (execbackend.CommandLostError), set only
+// from that command's own stream and never from a helper such as the output
+// replay that follows a reattach (#3141); and the runtime marks the agent
+// command's error (runtime.AgentProcessError), so a helper the runtime ran
+// before it, such as staging an oversize prompt, does not count even though
+// its command was lost too. A delivery the caller cancelled or whose deadline
+// or sandbox lifetime ran out is never a loss.
+func reviewerLostByProvider(cause error) (*execbackend.CommandLostError, bool) {
 	var delivery workflow.DeliveryError
 	var lifetime *execbackend.SandboxLifetimeExceededError
 	if !errors.As(cause, &delivery) || errors.As(cause, &lifetime) ||
@@ -143,12 +142,11 @@ func reviewerLostByProvider(cause error) (*e2b.ProviderLostError, bool) {
 		return nil, false
 	}
 	var agentProcess *runtime.AgentProcessError
-	var providerLost *e2b.ProviderLostError
-	var gap *e2b.StreamGapError
-	if !errors.As(cause, &agentProcess) || !errors.As(agentProcess.Err, &providerLost) || errors.As(agentProcess.Err, &gap) {
+	var commandLost *execbackend.CommandLostError
+	if !errors.As(cause, &agentProcess) || !errors.As(agentProcess.Err, &commandLost) {
 		return nil, false
 	}
-	return providerLost, true
+	return commandLost, true
 }
 
 // withProviderFallback is the route a review that fell back to E2B (#3132)

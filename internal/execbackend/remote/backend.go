@@ -714,7 +714,7 @@ func (b *Backend) Exec(ctx context.Context, instance *execbackend.Instance, comm
 		return nil, fmt.Errorf("start remote execution command: %w", err)
 	}
 	if !capture {
-		return stream, nil
+		return commandStream{stream: stream}, nil
 	}
 	return &capturedStream{ctx: ctx, envd: envd, request: request, id: id, stream: stream}, nil
 }

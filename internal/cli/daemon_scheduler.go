@@ -2788,7 +2788,7 @@ func runQueuedJobsForRepo(ctx context.Context, worker jobWorker, limit int, repo
 		wg.Wait()
 		close(errs)
 		for err := range errs {
-			if err != nil && !errors.Is(err, errRuntimeSessionBusy) && !errors.Is(err, errReviewLaneReselect) {
+			if laneReturnReported(err) {
 				return err
 			}
 		}
@@ -3011,6 +3011,12 @@ func listPendingQueuedJobs(ctx context.Context, worker jobWorker, repoFilter str
 			return nil, nil
 		}
 	}
+	// #3048: a checks-routed review waiting on its pending or unreadable CI
+	// stays queued unchanged; this daemon leaves it out until its retry time,
+	// or until its route, generation or gate policy changes. It runs after
+	// the dispatch scan above, so a route that scan just moved or removed
+	// ends the wait on this same pass.
+	jobs = worker.filterChecksGateWaits(jobs)
 	// Nothing in scope: the role read below would go unused.
 	if len(jobs) == 0 {
 		return nil, nil
@@ -3355,7 +3361,7 @@ func runQueuedJobsForRepoPoolTracked(ctx context.Context, worker jobWorker, limi
 		if f.worktreePath != "" && f.repoCheckout != "" && !keepWorktree {
 			_ = jobGitClient(f.repoCheckout, f.runner).RemoveWorktreeForce(context.WithoutCancel(ctx), f.worktreePath)
 		}
-		if f.err != nil && firstErr == nil && !errors.Is(f.err, errRuntimeSessionBusy) && !errors.Is(f.err, errReviewLaneReselect) {
+		if firstErr == nil && laneReturnReported(f.err) {
 			firstErr = f.err
 		}
 		// A job that bounced busy must not be re-selected/re-dispatched again in
@@ -3372,8 +3378,10 @@ func runQueuedJobsForRepoPoolTracked(ctx context.Context, worker jobWorker, limi
 		// next pass's scan once this reap has released its old reservation. A
 		// route that keeps moving it is left out of selection for a cooldown
 		// after reviewLaneReselectLimit returns, without holding back
-		// siblings; the cooldown expires inside this invocation.
-		if errors.Is(f.err, errReviewLaneReselect) {
+		// siblings; the cooldown expires inside this invocation. A review
+		// waiting for its checks did not move and is not counted: its own
+		// wait keeps it out of selection.
+		if countsAsLaneReselect(f.err) {
 			laneReselects[f.jobID]++
 			if laneReselects[f.jobID] >= reviewLaneReselectLimit {
 				laneReselectHeld[f.jobID] = time.Now().Add(reviewLaneReselectCooldown)

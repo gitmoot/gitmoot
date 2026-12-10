@@ -36,6 +36,33 @@ func resolveReviewSourceCredential(ctx context.Context, upstream string) (credgw
 	return credgw.ResolvedCredential{Upstream: upstream, AuthKind: credgw.ProxyAuthGitRead, Value: token}, nil
 }
 
+// remoteReviewAdmittedBaseKey carries, from admission to source preparation,
+// the base branch whose protection decided the review's CI verdict.
+type remoteReviewAdmittedBaseKey struct{}
+
+func withRemoteReviewAdmittedBase(ctx context.Context, base string) context.Context {
+	if base == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, remoteReviewAdmittedBaseKey{}, base)
+}
+
+func remoteReviewAdmittedBase(ctx context.Context) string {
+	base, _ := ctx.Value(remoteReviewAdmittedBaseKey{}).(string)
+	return base
+}
+
+// remoteReviewRetargetedSinceAdmission refuses a source built for baseRef
+// when the CI verdict that admitted the review read another target's
+// protection: a retarget since then leaves the verdict about another branch.
+// Every source builder checks the pull request it reads.
+func remoteReviewRetargetedSinceAdmission(ctx context.Context, baseRef string) error {
+	if admitted := remoteReviewAdmittedBase(ctx); admitted != "" && strings.TrimSpace(baseRef) != admitted {
+		return fmt.Errorf("remote source pull request was retargeted from %s to %s after its CI gate read %s's protection", admitted, strings.TrimSpace(baseRef), admitted)
+	}
+	return nil
+}
+
 func (w jobWorker) prepareRemoteReviewSource(ctx context.Context, job db.Job, cfg config.RemoteExecConfig, ttl time.Duration) (*remoteReviewSourcePlan, error) {
 	payload, err := daemonJobPayload(job)
 	if err != nil {
@@ -59,11 +86,17 @@ func (w jobWorker) prepareRemoteReviewSource(ctx context.Context, job db.Job, cf
 	if err != nil {
 		return nil, fmt.Errorf("read remote source subject: %w", err)
 	}
-	if !payload.ReviewChecksRouted && !strings.EqualFold(strings.TrimSpace(pull.HeadSHA), strings.TrimSpace(payload.HeadSHA)) {
+	// A review that skips the remote gates (checks_remote_gates = "skip")
+	// reviews whatever head its pull request has; every other one must still
+	// be at the head its gates admitted (#3048).
+	if !strings.EqualFold(strings.TrimSpace(pull.HeadSHA), strings.TrimSpace(payload.HeadSHA)) && !w.checksGatesSkippedNow(payload) {
 		return nil, errors.New("remote source pull request head moved")
 	}
 	if strings.TrimSpace(pull.BaseRef) == "" {
 		return nil, errors.New("remote source pull request has no target branch")
+	}
+	if err := remoteReviewRetargetedSinceAdmission(ctx, pull.BaseRef); err != nil {
+		return nil, err
 	}
 	if strings.TrimSpace(cfg.CredentialGatewayListen) == "" || strings.TrimSpace(cfg.ProviderCredentialGatewayURL()) == "" {
 		return nil, errors.New("E2B reviews require the configured job-scoped source credential gateway")

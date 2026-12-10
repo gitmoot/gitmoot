@@ -93,12 +93,9 @@ func (r reviewChecksRoute) selectionError(backend string, backendSet bool, provi
 	if backend = strings.TrimSpace(backend); backendSet && backend != string(execbackend.Remote) {
 		return fmt.Errorf("%s %s refused for %s: %s runs every review of this repository remotely so its checks have their toolchain; remove that setting to review it locally", backendName, firstNonEmptyRemoteReview(backend, `""`), r.repo, r.setting())
 	}
-	provider = strings.TrimSpace(provider)
-	normalized := provider
-	if normalized == config.RemoteExecProviderE2B {
-		normalized = ""
-	}
-	if provider != "" && normalized != r.selector() {
+	// A named provider, E2B included, is compared by its canonical name; the
+	// stored payload form (selector) matters only where a payload is written.
+	if provider = strings.TrimSpace(provider); provider != "" && provider != r.Provider {
 		return fmt.Errorf("%s %s refused for %s: %s routes every review of this repository to checks_provider %q", providerName, provider, r.repo, r.setting(), r.Provider)
 	}
 	return nil
@@ -292,6 +289,12 @@ func remoteDefaultStale(reviewConfig config.ReviewConfig, payload workflow.JobPa
 	return provider != queuedProvider || prefer != queuedPrefer
 }
 
+// pinnedChecksRouteMoved reports whether payload's checks route was fixed at
+// dispatch to another provider than route now names, which refuses it.
+func pinnedChecksRouteMoved(payload workflow.JobPayload, route reviewChecksRoute) bool {
+	return payload.ReviewChecksRouted && !payload.ReviewChecksRouteDerived && strings.TrimSpace(payload.ExecProvider) != route.selector()
+}
+
 // reviewChecksRoutedPayload is payload under the repository's current checks
 // route, with the reason for the change ("" when there is none).
 func (w jobWorker) reviewChecksRoutedPayload(ctx context.Context, job db.Job, payload workflow.JobPayload, paths config.Paths, route reviewChecksRoute, enabled bool) (workflow.JobPayload, string, error) {
@@ -332,7 +335,7 @@ func (w jobWorker) reviewChecksRoutedPayload(ctx context.Context, job db.Job, pa
 	// A route fixed at dispatch keeps its provider, E2B included: a dispatch
 	// stores E2B as an empty provider, which selectionError would otherwise
 	// read as "none named" and let the current route replace.
-	if payload.ReviewChecksRouted && !derived && strings.TrimSpace(payload.ExecProvider) != route.selector() {
+	if pinnedChecksRouteMoved(payload, route) {
 		return payload, "", fmt.Errorf("review of %s refused: it was routed at dispatch to provider %q, but %s now routes to %q; re-dispatch it", strings.TrimSpace(payload.Repo), firstNonEmptyRemoteReview(strings.TrimSpace(payload.ExecProvider), config.RemoteExecProviderE2B), route.setting(), route.Provider)
 	}
 	backend, backendSet := payload.ExecBackendOverride()

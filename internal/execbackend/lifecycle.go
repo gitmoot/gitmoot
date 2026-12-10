@@ -1031,6 +1031,21 @@ func (e *SandboxLifetimeExceededError) Error() string {
 
 func (e *SandboxLifetimeExceededError) Unwrap() error { return e.Err }
 
+// CommandLostError reports that the backend lost the requested command
+// before the command reported its end (#3132, #3141): its provider dropped
+// the command's own stream beyond recovery, or retired the sandbox under it.
+// A backend sets it only from that command's own stream, never from a helper
+// it runs afterwards (such as reading the command's output back), so a
+// caller's retry policy reads this marker rather than the shape of the error
+// chain. Reason is the provider's classification; Err keeps every detail.
+type CommandLostError struct {
+	Reason string
+	Err    error
+}
+
+func (e *CommandLostError) Error() string { return e.Err.Error() }
+func (e *CommandLostError) Unwrap() error { return e.Err }
+
 // formatSandboxLifetime renders whole hours as "1h" rather than Go's "1h0m0s".
 func formatSandboxLifetime(d time.Duration) string {
 	if d > 0 && d%time.Hour == 0 {

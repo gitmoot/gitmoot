@@ -208,7 +208,7 @@ func reviewPolicyBackend(ctx context.Context, request localAgentDispatchRequest,
 	if err != nil {
 		return execbackend.Local, true, "current-head CI unavailable: " + err.Error()
 	}
-	if ci := classifyRemoteReviewChecks(checks); !ci.green {
+	if ci := classifyRemoteReviewChecks(checks, nil); !ci.green {
 		return execbackend.Local, true, ci.detail
 	}
 	labels := make([]string, 0, len(pr.Labels))
