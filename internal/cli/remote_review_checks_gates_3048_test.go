@@ -59,7 +59,7 @@ func (f *remoteReviewAdmissionFixture) waiting(t *testing.T) bool {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return len(f.worker.filterChecksGateWaits([]db.Job{job})) == 0
+	return len(f.worker.filterChecksGateWaits([]db.Job{job}, nil)) == 0
 }
 
 // requireQueuedOnRoute asserts the review is queued on the route it was
@@ -548,7 +548,7 @@ func TestChecksRoutedReviewKeepsTheRemoteGates(t *testing.T) {
 		f.github.checks = []github.PullRequestCheck{{Name: "build", State: "pending", Bucket: "pending"}}
 		remoteCapWaiters.wait("e2b", f.job.ID, time.Now())
 		job := f.job
-		if scanned := routeQueuedReviewChecks(f.ctx, f.worker, []db.Job{job}); len(scanned) == 1 {
+		if scanned := routeQueuedReviewChecks(f.ctx, f.worker, []db.Job{job}, nil); len(scanned) == 1 {
 			job = scanned[0]
 		}
 		err := f.worker.run(withSchedulerLaneAdmission(f.ctx), job)
