@@ -213,11 +213,14 @@ remote_router_prefer = 'lizard'
 	}
 }
 
-// #3109 r1: in a valid file, text inside a multi-line string is never a
-// setting, so a quoted selector there cannot override a repository's E2B pin;
-// and a '#' inside a literal string is part of the value, not a comment.
+// #3109 r1/r2: text inside a multi-line string is never a setting, so a quoted
+// selector there cannot override a repository's E2B pin, whether the file is
+// split at TOML's boundaries or read line by line (valid TOML tomledit
+// rejects, or invalid TOML); and string values mean what TOML says: a '#'
+// inside a literal is part of the value, a triple-quoted literal is a string,
+// and a literal ending in a backslash ends there.
 func TestStringContentsAreNeverRemoteSettings(t *testing.T) {
-	cfg, err := LoadReviewConfig(writeReviewConfig(t, `
+	const pinned = `
 [review]
 remote_provider = "anysandbox"
 [repos."owner/pinned".review]
@@ -225,24 +228,38 @@ remote_provider = "e2b"
 checks_upload_gate_command = """
 "remote_provider" = "anysandbox"
 """
-`))
+`
+	for name, extra := range map[string]string{
+		"structural":              "",
+		"valid, tomledit rejects": "[hooks]\nx = {\n  a = 1\n}\n",
+		"invalid":                 "[hooks]\na = 1\na = 2\n",
+	} {
+		cfg, err := LoadReviewConfig(writeReviewConfig(t, pinned+extra))
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if provider, prefer, diag := cfg.RemoteReviewDefault("owner/pinned"); provider != "" || prefer != "" || diag != nil {
+			t.Fatalf("%s: pin resolved to %q/%q (%v), want E2B", name, provider, prefer, diag)
+		}
+	}
+	cfg, err := LoadReviewConfig(writeReviewConfig(t, "[review]\nremote_provider = '''anysandbox'''\n"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if provider, prefer, diag := cfg.RemoteReviewDefault("owner/pinned"); provider != "" || prefer != "" || diag != nil {
-		t.Fatalf("pin resolved to %q/%q (%v), want E2B", provider, prefer, diag)
+	if provider, _, diag := cfg.RemoteReviewDefault("owner/unset"); provider != RemoteExecProviderAnySandbox || diag != nil {
+		t.Fatalf("multi-line literal default = %q (%v), want anysandbox", provider, diag)
 	}
 	cfg, err = LoadReviewConfig(writeReviewChecksConfig(t, `[repos."owner/hash".review]
 checks_backend = "remote"
 checks_upload = "merged-tree"
-checks_upload_exclude = ['fixtures/case#1/'] # an exclusion
+checks_upload_exclude = ['fixtures/case#1/', 'fixtures/end\', 'fixtures/other'] # exclusions
 `))
 	if err != nil {
 		t.Fatal(err)
 	}
 	route, err := cfg.ChecksRoute("owner/hash")
-	if err != nil || strings.Join(route.UploadExclude, ",") != "fixtures/case#1" {
-		t.Fatalf("owner/hash route = %+v, %v; want the exclusion fixtures/case#1", route, err)
+	if err != nil || strings.Join(route.UploadExclude, ",") != `fixtures/case#1,fixtures/end\,fixtures/other` {
+		t.Fatalf("owner/hash route = %+v, %v; want three exclusions as TOML reads them", route, err)
 	}
 }
 

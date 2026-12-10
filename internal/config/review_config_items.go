@@ -2,6 +2,7 @@ package config
 
 import (
 	"bytes"
+	"encoding/json"
 	"strings"
 
 	"github.com/BurntSushi/toml"
@@ -147,6 +148,10 @@ type reviewConfigItem struct {
 	// false for a line in a section that assigns nothing.
 	key, value string
 	assigns    bool
+	// structural is true for an item TOML's own boundaries delimit. Only
+	// its key is decoded as a TOML key: a fallback line may be text inside
+	// a string, and a quoted key there must not become a setting (#3109).
+	structural bool
 }
 
 // reviewConfigItems splits content into the headers and assignments the
@@ -184,7 +189,7 @@ func tomlReviewConfigItems(doc *tomledit.Document) []reviewConfigItem {
 			if !ok {
 				continue
 			}
-			items = append(items, reviewConfigItem{key: kv.Name.String(), value: kv.Value.String(), assigns: true})
+			items = append(items, reviewConfigItem{key: kv.Name.String(), value: canonicalTOMLValue(kv.Value.String()), assigns: true, structural: true})
 		}
 	}
 	add(doc.Global)
@@ -196,4 +201,41 @@ func tomlReviewConfigItems(doc *tomledit.Document) []reviewConfigItem {
 		add(section)
 	}
 	return items
+}
+
+// canonicalTOMLValue renders a value that TOML decodes to a string, or to an
+// array of strings, in the one quoting the loader's own parsers read exactly:
+// JSON quoting, which is both a Go and a TOML basic string. So a triple-quoted
+// literal or a literal ending in a backslash means what TOML says (#3109). Any other
+// value is kept as written.
+func canonicalTOMLValue(text string) string {
+	var decoded struct {
+		V any `toml:"v"`
+	}
+	if _, err := toml.Decode("v = "+text, &decoded); err != nil {
+		return text
+	}
+	switch v := decoded.V.(type) {
+	case string:
+		return jsonQuote(v)
+	case []any:
+		parts := make([]string, 0, len(v))
+		for _, element := range v {
+			s, ok := element.(string)
+			if !ok {
+				return text
+			}
+			parts = append(parts, jsonQuote(s))
+		}
+		return "[" + strings.Join(parts, ", ") + "]"
+	}
+	return text
+}
+
+func jsonQuote(s string) string {
+	var out bytes.Buffer
+	encoder := json.NewEncoder(&out)
+	encoder.SetEscapeHTML(false)
+	_ = encoder.Encode(s) // a string always encodes
+	return strings.TrimSuffix(out.String(), "\n")
 }
