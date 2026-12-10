@@ -363,6 +363,20 @@ func TestReviewRoundTrialMetricsSQL(t *testing.T) {
 	if len(selectStmts) != 3 {
 		t.Fatalf("found %d report SELECT statements, want 3", len(selectStmts))
 	}
+	// The script's window and repository list are the operator's deployment
+	// inputs and move with each trial. Replace them with the fixture's own
+	// window and cohort; the report SELECTs read these views at query time,
+	// so the assertions below test query behavior, not today's dates (#3123).
+	for _, stmt := range []string{
+		`DROP VIEW IF EXISTS temp.trial_report_params`,
+		`CREATE TEMP VIEW trial_report_params AS SELECT '2026-12-10 00:00:00' AS since_utc, '2026-12-18 00:00:00' AS until_utc`,
+		`DROP VIEW IF EXISTS temp.trial_report_repos`,
+		`CREATE TEMP VIEW trial_report_repos AS SELECT 'jerryfane/energy-finance-map' AS repo`,
+	} {
+		if _, err := conn.ExecContext(ctx, stmt); err != nil {
+			t.Fatalf("install test parameters %q: %v", stmt, err)
+		}
+	}
 
 	// Query 1: Rounds per PR.
 	type roundsRow struct {

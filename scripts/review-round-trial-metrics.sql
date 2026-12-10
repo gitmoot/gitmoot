@@ -1,4 +1,4 @@
--- Read-only metrics report for the #3089 7-day later-rounds review model trial.
+-- Read-only metrics report for the #3089 later-rounds review model trial.
 --
 -- Compares the trial cohort against all other repositories for:
 --   1. Rounds per PR
@@ -14,11 +14,16 @@
 -- Adjust the date window and trial repository list once in the TEMP VIEWs
 -- below - all three report statements read from these single inputs.
 
+-- The window is the trial's actual activation interval, half-open
+-- [since_utc, until_utc): the trial config went live at 2026-12-10T05:06:02Z
+-- and the owner shortened it to three days (jarvis note 648788), so it ends
+-- at 2026-12-13T05:06:02Z. A calendar-day window would count reviews from
+-- before activation or after the restore as trial rounds (#3122).
 DROP VIEW IF EXISTS temp.trial_report_params;
 CREATE TEMP VIEW trial_report_params AS
 SELECT
-    '2026-12-10 00:00:00' AS since_utc,
-    '2026-12-18 00:00:00' AS until_utc;
+    '2026-12-10 05:06:02' AS since_utc,
+    '2026-12-13 05:06:02' AS until_utc;
 
 DROP VIEW IF EXISTS temp.trial_report_repos;
 CREATE TEMP VIEW trial_report_repos AS
