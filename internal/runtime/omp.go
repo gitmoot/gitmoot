@@ -330,7 +330,7 @@ func (a OmpAdapter) Deliver(ctx context.Context, agent Agent, job Job) (Result, 
 	// Parse before branching on err: the header id and runtime-reported provider
 	// are worth capturing. Only the complete-success path below publishes the
 	// provider as execution evidence.
-	content, sessionID, usage, upstreamProvider, parseErr := parseOmpStreamJSONWithProvider(result.Stdout)
+	content, sessionID, usage, final, parseErr := parseOmpStreamJSONWithProvider(result.Stdout)
 	// A FAILED RUN IS STILL BILLED, on this path as much as on the parse-error path
 	// below: a run that spent 400k tokens and then died on a non-zero exit (an OOM
 	// kill, a crashed Bun binary, a SIGKILLed process group) spent them for real, and
@@ -374,8 +374,8 @@ func (a OmpAdapter) Deliver(ctx context.Context, agent Agent, job Job) (Result, 
 		InputTokens:      usage.InputTokens,
 		OutputTokens:     usage.OutputTokens,
 		PlanMode:         planMode,
-		UpstreamProvider: upstreamProvider,
-		ExecutedModel:    effModel,
+		UpstreamProvider: final.Provider,
+		ExecutedModel:    final.Model,
 		SessionDiag:      newSessionDiag(result, nil, sessionID),
 	}, nil
 }
@@ -1372,10 +1372,18 @@ func parseOmpStreamJSON(output string) (string, string, ompUsage, error) {
 	return text, sessionID, usage, err
 }
 
-// parseOmpStreamJSONWithProvider returns the upstream provider reported on the
-// final successful assistant message. The provider is unavailable on every
-// failure path and when the runtime omits either provider or model metadata.
-func parseOmpStreamJSONWithProvider(output string) (string, string, ompUsage, string, error) {
+// ompFinalModel is what the final successful assistant message says about the
+// model that wrote it: the upstream provider and the provider/model selector.
+// Both are empty on every failure path and when the message omits either
+// provider or model metadata, so nothing is credited without evidence (#3120).
+type ompFinalModel struct {
+	Provider string
+	Model    string
+}
+
+// parseOmpStreamJSONWithProvider returns the provider and model reported on
+// the final successful assistant message.
+func parseOmpStreamJSONWithProvider(output string) (string, string, ompUsage, ompFinalModel, error) {
 	var (
 		sessionID string
 		// finalText/finalStop describe the LAST assistant message_end on the wire —
@@ -1384,7 +1392,7 @@ func parseOmpStreamJSONWithProvider(output string) (string, string, ompUsage, st
 		// from a run that never spoke at all when the failure is reported.
 		finalText     string
 		finalStop     string
-		finalProvider string
+		final         ompFinalModel
 		sawText       bool
 		summed        ompUsage
 		rollup        ompUsage
@@ -1506,12 +1514,15 @@ func parseOmpStreamJSONWithProvider(output string) (string, string, ompUsage, st
 			}
 			finalText = content
 			finalStop = message.StopReason
-			finalProvider = ""
+			final = ompFinalModel{}
 			if provider, err := OmpModelProvider(message.Provider + "/" + message.Model); err == nil {
-				finalProvider = provider
+				final = ompFinalModel{
+					Provider: provider,
+					Model:    strings.TrimSpace(message.Provider) + "/" + strings.TrimSpace(message.Model),
+				}
 				if upstream := strings.TrimSpace(message.UpstreamProvider); upstream != "" &&
 					!strings.ContainsAny(upstream, "\t\r\n") {
-					finalProvider = upstream
+					final.Provider = upstream
 				}
 			}
 		case "auto_retry_start":
@@ -1575,19 +1586,19 @@ func parseOmpStreamJSONWithProvider(output string) (string, string, ompUsage, st
 	// that makes the other verdicts provisional — the unread row may itself have been
 	// the failure, the answer, or the terminal settle.
 	if unreadable != nil {
-		return "", sessionID, usage, "", unreadable
+		return "", sessionID, usage, ompFinalModel{}, unreadable
 	}
 	if turnFailed {
-		return "", sessionID, usage, "", firstErr
+		return "", sessionID, usage, ompFinalModel{}, firstErr
 	}
 	if agentEndCount == 0 {
-		return "", sessionID, usage, "", errors.New("omp stream ended without an agent_end event: the CLI died mid-stream or its --mode=json envelope changed")
+		return "", sessionID, usage, ompFinalModel{}, errors.New("omp stream ended without an agent_end event: the CLI died mid-stream or its --mode=json envelope changed")
 	}
 	if !lastTerminal && lastAwaiting {
-		return "", sessionID, usage, "", errors.New("omp stream ended while the run was waiting for background work (agent_end awaitingAsyncWork): omp exited before the background job finished")
+		return "", sessionID, usage, ompFinalModel{}, errors.New("omp stream ended while the run was waiting for background work (agent_end awaitingAsyncWork): omp exited before the background job finished")
 	}
 	if !lastTerminal {
-		return "", sessionID, usage, "", errors.New("omp stream ended on a non-terminal agent_end (isTerminal false): the run was scheduling a continuation (retry, model fallback or auto-compaction) and the stream stopped before it finished")
+		return "", sessionID, usage, ompFinalModel{}, errors.New("omp stream ended on a non-terminal agent_end (isTerminal false): the run was scheduling a continuation (retry, model fallback or auto-compaction) and the stream stopped before it finished")
 	}
 	// Envelope integrity is settled; the retry STATE MACHINE has to be settled too.
 	// omp closes every saga it opens, on both verdicts and from every dead end
@@ -1595,22 +1606,22 @@ func parseOmpStreamJSONWithProvider(output string) (string, string, ompUsage, st
 	// with nothing after it means the process died mid-retry. Fail closed: a pending
 	// retry is a failure, never "the error was being handled".
 	if retryPending {
-		return "", sessionID, usage, "", errors.New("omp stream ended with a retry saga still open (an auto_retry_start with no auto_retry_end after it): the CLI died mid-retry, so the run neither recovered nor reported a verdict")
+		return "", sessionID, usage, ompFinalModel{}, errors.New("omp stream ended with a retry saga still open (an auto_retry_start with no auto_retry_end after it): the CLI died mid-retry, so the run neither recovered nor reported a verdict")
 	}
 	// The envelope and the retry state machine are settled; what is left is whether
 	// the run actually ANSWERED. Both checks below read the FINAL assistant message
 	// only: an earlier turn's sentence was written before the cut, so handing it back
 	// as the job's Summary is the stale-text false green (see TRUNCATION above).
 	if ompStopReasonIsTruncation(finalStop) {
-		return "", sessionID, usage, "", fmt.Errorf("omp run was TRUNCATED: its final assistant message stopped on %q instead of \"stop\", so the run was cut mid-work (Gitmoot's --max-time deadline for the job, or the provider's output cap) and never wrote a final answer", finalStop)
+		return "", sessionID, usage, ompFinalModel{}, fmt.Errorf("omp run was TRUNCATED: its final assistant message stopped on %q instead of \"stop\", so the run was cut mid-work (Gitmoot's --max-time deadline for the job, or the provider's output cap) and never wrote a final answer", finalStop)
 	}
 	if strings.TrimSpace(finalText) == "" {
 		if sawText {
-			return "", sessionID, usage, "", errors.New("omp run was TRUNCATED: its final assistant message carried no text (a tool call it never got to answer, or a content-less stop), so the only text on the stream was written BEFORE the run was cut — and that is not the run's answer")
+			return "", sessionID, usage, ompFinalModel{}, errors.New("omp run was TRUNCATED: its final assistant message carried no text (a tool call it never got to answer, or a content-less stop), so the only text on the stream was written BEFORE the run was cut — and that is not the run's answer")
 		}
-		return "", sessionID, usage, "", errors.New("omp stream carried no assistant text")
+		return "", sessionID, usage, ompFinalModel{}, errors.New("omp stream carried no assistant text")
 	}
-	return finalText, sessionID, usage, finalProvider, nil
+	return finalText, sessionID, usage, final, nil
 }
 
 // ompStopReasonIsTruncation reports whether a FINAL assistant stopReason means the

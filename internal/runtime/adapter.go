@@ -194,10 +194,11 @@ type Result struct {
 	// final successful runtime message; callers must not infer it from a requested
 	// model string or an agent default. Native runtimes leave it empty.
 	UpstreamProvider string
-	// ExecutedModel is execution evidence of the model an adapter actually
-	// launched with on a successful delivery (#3089). Adapters that run a model
-	// (such as OmpAdapter) set it on success; adapters that do not execute a
-	// model (such as ShellAdapter) leave it empty so metrics report unknown.
+	// ExecutedModel is execution evidence of the model that produced a
+	// successful delivery (#3089): the provider/model the runtime's final
+	// successful message names, never the requested selector (#3120). It is
+	// empty when the runtime reported no model, including adapters that run
+	// none (such as ShellAdapter), so metrics report unknown.
 	ExecutedModel string
 	// SessionDiag carries process-level diagnostics for the runtime CLI run
 	// backing this delivery (#806). Adapters populate it best-effort on every

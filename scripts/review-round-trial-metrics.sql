@@ -26,6 +26,18 @@ SELECT 'jerryfane/energy-finance-map' AS repo
 UNION ALL SELECT 'themartianapp/tandem'
 UNION ALL SELECT 'jerryfane/anysandbox';
 
+-- Reviews whose verdict settled before until_utc: the latest 'succeeded'
+-- event of the job is before the cutoff. Enqueue time places a review in the
+-- window, and this keeps a verdict that settles after the cutoff out of a
+-- closed window, so re-running the report later cannot change it (#3121).
+DROP VIEW IF EXISTS temp.trial_report_settled_reviews;
+CREATE TEMP VIEW trial_report_settled_reviews AS
+SELECT e.job_id
+FROM job_events e, temp.trial_report_params p
+WHERE e.kind = 'succeeded'
+GROUP BY e.job_id
+HAVING MAX(julianday(e.created_at)) < julianday(MAX(p.until_utc));
+
 -- 1. Rounds per PR (trial vs other)
 -- Number distinct reviewed heads over the full PR history up to until_utc,
 -- then keep PRs that had at least one pre-merge verdict inside
@@ -39,6 +51,7 @@ WITH pre_merge_heads AS (
     FROM jobs j, temp.trial_report_params p
     WHERE j.type = 'review'
       AND j.state = 'succeeded'
+      AND j.id IN (SELECT job_id FROM temp.trial_report_settled_reviews)
       AND j.pull_request > 0
       AND j.created_at < p.until_utc
       AND json_valid(j.payload)
@@ -94,6 +107,7 @@ WITH pre_merge_verdicts AS (
     FROM jobs j, temp.trial_report_params p
     WHERE j.type = 'review'
       AND j.state = 'succeeded'
+      AND j.id IN (SELECT job_id FROM temp.trial_report_settled_reviews)
       AND j.pull_request > 0
       AND j.created_at >= p.since_utc
       AND j.created_at < p.until_utc
@@ -127,6 +141,7 @@ WITH eligible_prs AS (
     FROM jobs j, temp.trial_report_params p
     WHERE j.type = 'review'
       AND j.state = 'succeeded'
+      AND j.id IN (SELECT job_id FROM temp.trial_report_settled_reviews)
       AND j.pull_request > 0
       AND j.created_at >= p.since_utc
       AND j.created_at < p.until_utc
@@ -151,6 +166,7 @@ post_merge_reviews AS (
      AND ep.pull_request = j.pull_request
     WHERE j.type = 'review'
       AND j.state = 'succeeded'
+      AND j.id IN (SELECT job_id FROM temp.trial_report_settled_reviews)
       AND j.pull_request > 0
       AND j.created_at >= p.since_utc
       AND j.created_at < p.until_utc
