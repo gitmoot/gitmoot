@@ -8,7 +8,6 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/BurntSushi/toml"
 	"github.com/creachadair/tomledit"
 	"github.com/creachadair/tomledit/parser"
 	"github.com/creachadair/tomledit/scanner"
@@ -43,23 +42,23 @@ func (p backgroundPathsPolicy) doubtful() bool {
 	return p.err != nil || len(p.repoErr) > 0
 }
 
-// parseBackgroundPaths reads every background_paths declaration in content.
-func parseBackgroundPaths(content []byte) backgroundPathsPolicy {
+// parseBackgroundPaths reads every background_paths declaration in content,
+// parsed as file.
+func parseBackgroundPaths(content []byte, file reviewTOML) backgroundPathsPolicy {
 	policy := backgroundPathsPolicy{repos: map[string][]string{}, repoErr: map[string]error{}}
 	// Every TOML rule applies (redefined tables and keys, inline tables,
 	// subtables of array elements): a full decode decides validity, and the
 	// structural parse below only locates the declarations.
-	var decoded map[string]any
-	if _, err := toml.Decode(string(content), &decoded); err != nil {
-		policy.err = fmt.Errorf("background_paths cannot be read: the config is not valid TOML: %w", err)
+	if file.err != nil {
+		// Validity matters to the waiver alone: a file that declares no
+		// background_paths keeps the reading it had before (#3090 r4).
+		if bytes.Contains(content, []byte(backgroundPathsKey)) {
+			policy.err = fmt.Errorf("background_paths cannot be read: the config is not valid TOML: %w", file.err)
+		}
 		return policy
 	}
-	policy.levels = decodedReviewLevels(decoded)
-	doc, err := tomledit.Parse(bytes.NewReader(content))
-	if err != nil {
-		policy.err = fmt.Errorf("background_paths cannot be read: the config is not valid TOML: %w", err)
-		return policy
-	}
+	policy.levels = decodedReviewLevels(file.decoded)
+	doc := file.doc
 	// A table array whose name is a prefix of the declaration's table makes
 	// it a table of an array element, which is no repository's.
 	var arrays []parser.Key
@@ -263,6 +262,11 @@ func LoadReviewLevelSettings(paths Paths, repo string) (level string, levelErr e
 		return "", err, nil, err
 	}
 	level, levelErr = cfg.ReviewLevel(repo)
+	if levelErr != nil {
+		// An explicit level that cannot be read or reconciled may be level 3:
+		// the waiver is withheld and the normal rules classify the head.
+		return "", levelErr, nil, fmt.Errorf("background_paths withheld: the configured level cannot be read: %w", levelErr)
+	}
 	background, backgroundErr = cfg.ReviewBackgroundPaths(repo)
-	return level, levelErr, background, backgroundErr
+	return level, nil, background, backgroundErr
 }

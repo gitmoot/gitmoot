@@ -218,10 +218,14 @@ An unreadable list (an invalid or empty glob, a value that is not a list of
 strings, a second declaration, or a config file that is not valid TOML by a
 full TOML decode, such as a table or key defined twice) or one anywhere else,
 such as the global `[review]` section, prints a warning, is ignored, and also
-turns off `carry_approval_across_base_merge`. Globs are matched exactly as
-written, spaces included. If a repository's `level` reads differently as TOML
-than gitmoot's line-by-line reading of it, both its level and its list are
-ignored with a warning, and the normal rules apply.
+turns off `carry_approval_across_base_merge`; a config file that is not valid
+TOML but declares no `background_paths` keeps its carry. Globs are matched
+exactly as written, spaces included. If a repository's `level` cannot be read,
+reads differently as TOML than gitmoot's own reading of it, or conflicts with
+the level of a differently-cased spelling of the repository, both its level
+and its list are ignored with a warning, and the normal rules apply. In a
+valid TOML file, text inside a multi-line string is never read as a section
+or a setting.
 
 A pull request's level never drops: if an earlier head of it, or an earlier
 run on the same head, was judged higher, that level holds. `reason:` then says

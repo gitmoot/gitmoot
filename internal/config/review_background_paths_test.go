@@ -148,3 +148,47 @@ func TestALevelReadDifferentlyAsTOMLIsRefused(t *testing.T) {
 		}
 	}
 }
+
+// #3090 r4: an explicit level that cannot be read or reconciled may be level
+// 3, so the waiver is withheld with it and the normal rules classify the head.
+func TestAnUnreadableLevelWithholdsTheBackgroundWaiver(t *testing.T) {
+	for name, body := range map[string]string{
+		"level the line loader cannot read": "[repos.\"owner/repo\".review]\nbackground_paths = [\"docs/**\"]\nlevel = \"level9\"\n",
+		"conflicting casings": "[repos.\"owner/repo\".review]\nbackground_paths = [\"docs/**\"]\nlevel = \"level3_required\"\n" +
+			"[repos.\"Owner/Repo\".review]\nlevel = \"level2_background\"\n",
+	} {
+		level, levelErr, background, backgroundErr := LoadReviewLevelSettings(writeReviewConfig(t, body), "owner/repo")
+		if level != "" || levelErr == nil || background != nil || backgroundErr == nil {
+			t.Fatalf("%s: level %q (%v), background_paths %q (%v); want no level, no waiver, both errors", name, level, levelErr, background, backgroundErr)
+		}
+	}
+}
+
+// #3090 r4: a valid file is read at TOML's assignment boundaries, so text
+// inside a multi-line string is neither a header nor an assignment and cannot
+// override the real review table before it.
+func TestTextInsideAMultiLineStringIsNotReadAsConfig(t *testing.T) {
+	body := "[repos.\"owner/repo\".review]\nblocking_severity = \"P1\"\nlevel = \"level3_required\"\n" +
+		"[hooks]\ncommand = \"\"\"\npattern = [draft\n[repos.\"owner/repo\".review]\nblocking_severity = \"P3\"\nlevel = \"level1_no_review\"\n\"\"\"\n"
+	path := writeReviewConfig(t, body)
+	cfg, err := LoadReviewConfig(path)
+	if err != nil || cfg.For("owner/repo").BlockingSeverity != "P1" {
+		t.Fatalf("blocking severity %q (%v), want P1 from the real table", cfg.For("owner/repo").BlockingSeverity, err)
+	}
+	if level, levelErr, _, _ := LoadReviewLevelSettings(path, "owner/repo"); level != "level3_required" || levelErr != nil {
+		t.Fatalf("level %q (%v), want level3_required from the real table", level, levelErr)
+	}
+}
+
+// #3090 r4: with no background_paths anywhere, a file TOML rejects keeps the
+// approval carry the loader gave it before.
+func TestInvalidTOMLWithoutBackgroundPathsKeepsTheCarry(t *testing.T) {
+	path := writeReviewConfig(t, "[review]\ncarry_approval_across_base_merge = true\n[repos.\"other/repo\".review]]\nblocking_severity = \"P1\"\n")
+	cfg, err := LoadReviewConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.background.doubtful() || !cfg.CarryApprovalAcrossBaseMerge("owner/repo") {
+		t.Fatalf("carry %v, background doubt %v; want the carry kept with no background_paths declared", cfg.CarryApprovalAcrossBaseMerge("owner/repo"), cfg.background.err)
+	}
+}
