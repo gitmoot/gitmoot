@@ -48,7 +48,8 @@ const (
 // a request is never wrapped (captureExecWrappable).
 //
 // The copy is bounded (#3052). Each stream passes through a tee whose copy
-// goes down an anonymous pipe (/dev/fd/5) to gitmoot_exec_copy, which keeps
+// goes down an anonymous pipe (fd 5, opened as /proc/self/fd/5, or /dev/fd/5
+// where there is no /proc) to gitmoot_exec_copy, which keeps
 // only what a replay could use: in "tail" mode the last $5 bytes, which is
 // all a replay returns under the request's MaxOutputBytes, and in "head" mode
 // (no MaxOutputBytes) the first $5 bytes, where a copy that reached $5 is one
@@ -84,8 +85,9 @@ const (
 const captureExecScript = `set -- ` + captureDir + ` "${PATH+set}" "${PATH-}" "$@"; ` + captureHelperPATH + `
 gitmoot_exec_run() { if [ -n "$2" ]; then PATH=$3; else unset PATH; fi; shift 6; exec "$@"; }
 gitmoot_exec_copy() { if [ "$3" = tail ]; then tail -c "$2"; else head -c "$2"; fi >"$1/$4"; echo "$?" >"$1/$4.copy"; cat >/dev/null; }
+gitmoot_exec_tee() { if [ -d /proc/self/fd ]; then tee -- /proc/self/fd/5; else tee -- /dev/fd/5; fi; }
 { mkdir -m 700 -p -- "$1" && echo 999 >"$1/status"; } 2>/dev/null || gitmoot_exec_run "$@"
-{ { { ( gitmoot_exec_run "$@" ) 2>&1 1>&3 3>&- 4>&-; printf '%3d\n' "$?" 1<>"$1/status" 2>/dev/null; } | { tee -- /dev/fd/5 5>&1 >&2 2>/dev/null 3>&- 4>&-; echo "$?" >"$1/err.tee" 2>/dev/null; } | gitmoot_exec_copy "$1" "$5" "$6" err >/dev/null 2>&1 3>&- 4>&-; } 3>&1 | { tee -- /dev/fd/5 5>&1 >&4 2>/dev/null 4>&-; echo "$?" >"$1/out.tee" 2>/dev/null; } | gitmoot_exec_copy "$1" "$5" "$6" out >/dev/null 2>&1 4>&-; } 4>&1
+{ { { ( gitmoot_exec_run "$@" ) 2>&1 1>&3 3>&- 4>&-; printf '%3d\n' "$?" 1<>"$1/status" 2>/dev/null; } | { gitmoot_exec_tee 5>&1 >&2 2>/dev/null 3>&- 4>&-; echo "$?" >"$1/err.tee" 2>/dev/null; } | gitmoot_exec_copy "$1" "$5" "$6" err >/dev/null 2>&1 3>&- 4>&-; } 3>&1 | { gitmoot_exec_tee 5>&1 >&4 2>/dev/null 4>&-; echo "$?" >"$1/out.tee" 2>/dev/null; } | gitmoot_exec_copy "$1" "$5" "$6" out >/dev/null 2>&1 4>&-; } 4>&1
 { read -r s <"$1/status" && [ "$s" != 999 ]; } 2>/dev/null || { echo "gitmoot-exec: lost this command's exit status" >&2; exit 125; }
 { read -r o <"$1/out.tee" && read -r e <"$1/err.tee" && read -r a <"$1/out.copy" && read -r b <"$1/err.copy" && [ "$o$e$a$b" = 0000 ] && { [ "$6" = tail ] || { x=$(wc -c <"$1/out") && y=$(wc -c <"$1/err") && [ "${x##* }" -lt "$5" ] && [ "${y##* }" -lt "$5" ]; }; } && ( : >"$1/complete" ); } 2>/dev/null
 exit "$s"`

@@ -151,6 +151,31 @@ func TestCaptureWrapperFinishesWhenATeeNeverOpensItsCopy3052(t *testing.T) {
 	}
 }
 
+// A Linux guest can mount /proc without the /dev/fd alias. The tee then
+// reaches its copy through /proc/self/fd, and the copy is still complete
+// (#3156 review round 4).
+func TestCaptureWrapperCopiesWithoutTheDevFdAlias3052(t *testing.T) {
+	if _, err := os.Stat("/proc/self/fd"); err != nil {
+		t.Skipf("no /proc/self/fd: %v", err)
+	}
+	tee, err := exec.LookPath("tee")
+	if err != nil {
+		t.Skip(err)
+	}
+	// This tee cannot open anything under /dev/fd, as in such a guest.
+	helpers := failingHelper(t, "tee", `for f; do case "$f" in /dev/fd/*) exit 1;; esac; done; exec `+tee+` "$@"`)
+	stdout, stderr, code, dir := runCaptureWrapper(t, t.TempDir(), "NODEVFD", e2b.StartRequest{Name: "sh", Args: []string{"-c", "echo row; echo warn >&2"}}, captureCopyLimit, helpers)
+	if code != 0 || stdout != "row\n" || stderr != "warn\n" {
+		t.Fatalf("wrapper exit %d stdout %q stderr %q; want exit 0 and both streams", code, stdout, stderr)
+	}
+	if !exists(filepath.Join(dir, "complete")) {
+		t.Fatal("copy is not marked complete without the /dev/fd alias")
+	}
+	if out, _ := os.ReadFile(filepath.Join(dir, "out")); string(out) != "row\n" {
+		t.Fatalf("stdout copy = %q; want %q", out, "row\n")
+	}
+}
+
 // The command inherits only its three streams. A descendant holding one of
 // the wrapper's own descriptors (its real stdout, kept for the tee) would keep
 // envd's stream open after the command and the wrapper have ended.
