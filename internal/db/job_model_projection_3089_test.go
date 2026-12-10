@@ -181,8 +181,8 @@ func TestReviewRoundTrialMetricsSQL(t *testing.T) {
 	head1 := strings.Repeat("a", 40)
 	head2 := strings.Repeat("b", 40)
 	for _, job := range []struct {
-		id, repo, model, payload, created string
-		pr                                int
+		id, repo, model, payload, created, settled string
+		pr                                         int
 	}{
 		// Trial PR #1: round 1 on head1 (GPT), round 2 on head2 (Opus).
 		{
@@ -275,6 +275,19 @@ func TestReviewRoundTrialMetricsSQL(t *testing.T) {
 			payload: `{"repo":"jerryfane/energy-finance-map","pull_request":99,"head_sha":"` + head1 + `","executed_model":"openai-codex/gpt-6.2-sol","post_merge_review":true,"result":{"decision":"changes_requested"}}`,
 			created: "2026-12-11 14:00:00",
 		},
+		// #3121: queued inside the window, settled after until_utc. Neither
+		// may change the closed window: a late pre-merge approval on a new
+		// trial PR #7, and a clean post-merge review of trial PR #5.
+		{
+			id: "t7-late-approval", repo: "jerryfane/energy-finance-map", pr: 7, model: "anthropic/claude-opus-5-5",
+			payload: `{"repo":"jerryfane/energy-finance-map","pull_request":7,"head_sha":"` + head1 + `","executed_model":"anthropic/claude-opus-5-5","review_routing_round":2,"result":{"decision":"approved"}}`,
+			created: "2026-12-17 23:50:00", settled: "2026-12-18 00:30:00",
+		},
+		{
+			id: "t5-pm-late-clean", repo: "jerryfane/energy-finance-map", pr: 5, model: "openai-codex/gpt-6.2-sol",
+			payload: `{"repo":"jerryfane/energy-finance-map","pull_request":5,"head_sha":"` + head1 + `","executed_model":"openai-codex/gpt-6.2-sol","post_merge_review":true,"result":{"decision":"approved"}}`,
+			created: "2026-12-17 23:55:00", settled: "2026-12-18 00:40:00",
+		},
 	} {
 		if err := store.CreateJob(ctx, Job{
 			ID: job.id, Agent: "reviewer", Type: "review", State: "succeeded",
@@ -284,6 +297,13 @@ func TestReviewRoundTrialMetricsSQL(t *testing.T) {
 		}
 		if _, err := store.db.ExecContext(ctx, `UPDATE jobs SET created_at = ? WHERE id = ?`, job.created, job.id); err != nil {
 			t.Fatalf("set created_at(%s): %v", job.id, err)
+		}
+		settled := job.settled
+		if settled == "" {
+			settled = job.created
+		}
+		if _, err := store.db.ExecContext(ctx, `INSERT INTO job_events(job_id, kind, message, created_at) VALUES (?, 'succeeded', 'job succeeded', ?)`, job.id, settled); err != nil {
+			t.Fatalf("insert succeeded event(%s): %v", job.id, err)
 		}
 	}
 	if _, err := store.db.ExecContext(ctx, `

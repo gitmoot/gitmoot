@@ -367,12 +367,12 @@ type JobPayload struct {
 	ReadOnlyWorktreeDiffTruncated bool   `json:"read_only_worktree_diff_truncated,omitempty"`
 	ReadOnlyWorktreeDiffError     string `json:"read_only_worktree_diff_error,omitempty"`
 	Model                         string `json:"model,omitempty"`
-	// ExecutedModel is the effective model actually resolved at successful
-	// delivery (runtime.EffectiveModel(agent, delivery), #3089). Unlike
-	// jobs.model (which holds an enqueue-time snapshot for unpinned jobs) and
-	// Model (the requested/fallback pin), ExecutedModel is written only when a
-	// delivery succeeds, so reports never mistake an enqueue snapshot for
-	// execution evidence.
+	// ExecutedModel is the model the runtime reported producing a successful
+	// delivery (runtime.Result.ExecutedModel, #3089/#3120). Unlike jobs.model
+	// (which holds an enqueue-time snapshot for unpinned jobs) and Model (the
+	// requested/fallback pin), ExecutedModel is written only when a delivery
+	// succeeds with model evidence, so reports never mistake a request or an
+	// enqueue snapshot for execution evidence.
 	ExecutedModel string `json:"executed_model,omitempty"`
 	Effort        string `json:"effort,omitempty"`
 	// Plan / PlanInto are the requested plan mode (#1479); PlanMode is the

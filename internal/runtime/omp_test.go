@@ -4075,8 +4075,8 @@ func TestOmpProviderEvidenceComesFromSuccessfulRuntimeOutput(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if result.UpstreamProvider != "anthropic" {
-			t.Fatalf("provider = %q, want runtime-reported anthropic instead of requested devin", result.UpstreamProvider)
+		if result.UpstreamProvider != "anthropic" || result.ExecutedModel != "anthropic/claude-opus-4" {
+			t.Fatalf("provider/model = %q/%q, want runtime-reported anthropic/claude-opus-4 instead of requested devin/swe-2", result.UpstreamProvider, result.ExecutedModel)
 		}
 	})
 	t.Run("gateway reports actual upstream provider", func(t *testing.T) {
@@ -4090,8 +4090,8 @@ func TestOmpProviderEvidenceComesFromSuccessfulRuntimeOutput(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if result.UpstreamProvider != "OpenAI" {
-			t.Fatalf("provider = %q, want response-reported OpenAI instead of gateway openrouter", result.UpstreamProvider)
+		if result.UpstreamProvider != "OpenAI" || result.ExecutedModel != "openrouter/gpt-5.6" {
+			t.Fatalf("provider/model = %q/%q, want response-reported OpenAI and openrouter/gpt-5.6", result.UpstreamProvider, result.ExecutedModel)
 		}
 	})
 
@@ -4120,8 +4120,8 @@ func TestOmpProviderEvidenceComesFromSuccessfulRuntimeOutput(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if result.UpstreamProvider != "" {
-			t.Fatalf("requested model manufactured provider %q without runtime metadata", result.UpstreamProvider)
+		if result.UpstreamProvider != "" || result.ExecutedModel != "" {
+			t.Fatalf("requested model manufactured provider %q / model %q without runtime metadata", result.UpstreamProvider, result.ExecutedModel)
 		}
 	})
 
@@ -4133,8 +4133,8 @@ func TestOmpProviderEvidenceComesFromSuccessfulRuntimeOutput(t *testing.T) {
 		if err == nil {
 			t.Fatal("Deliver succeeded on malformed stream")
 		}
-		if result.UpstreamProvider != "" {
-			t.Fatalf("failed run manufactured provider %q", result.UpstreamProvider)
+		if result.UpstreamProvider != "" || result.ExecutedModel != "" {
+			t.Fatalf("failed run manufactured provider %q / model %q", result.UpstreamProvider, result.ExecutedModel)
 		}
 	})
 }
