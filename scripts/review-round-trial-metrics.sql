@@ -162,13 +162,17 @@ post_merge_prs AS (
     FROM post_merge_reviews
 ),
 post_merge_finding_uids AS (
+    -- Only observations before the cutoff seed a finding: a later answer must
+    -- not pull an older finding into a closed trial's fold.
     SELECT DISTINCT
         pm.repo,
         pm.pull_request,
         rfo.finding_uid
     FROM post_merge_reviews pm
+    JOIN temp.trial_report_params p ON 1 = 1
     JOIN review_finding_observations rfo
       ON rfo.observer_job = pm.job_id
+     AND julianday(rfo.observed_at) < julianday(p.until_utc)
 ),
 folded_findings AS (
     SELECT

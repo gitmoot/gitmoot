@@ -1583,62 +1583,6 @@ func newCLIEnqueueMailbox(store *db.Store, home string, orgPolicy func(string) w
 	return mailbox
 }
 
-func enqueuePermissionBlockedLocalAgentJob(ctx context.Context, store *db.Store, request localAgentDispatchRequest, repo string, defaultBranch string, agentName string, overrideRuntime string, overrideRef string, orgPolicy func(string) workflow.OrgEnforcement) (localAgentJobOutput, error) {
-	mailbox := newCLIEnqueueMailbox(store, request.Home, orgPolicy)
-	job, err := mailbox.Enqueue(ctx, workflow.JobRequest{
-		ID:             localAgentJobID(request.Action, agentName),
-		Agent:          agentName,
-		Action:         request.Action,
-		Repo:           repo,
-		Branch:         firstNonEmpty(request.Branch, defaultBranch),
-		PullRequest:    request.PullRequest,
-		HeadSHA:        request.HeadSHA,
-		GoalID:         request.GoalID,
-		TaskID:         request.TaskID,
-		TaskTitle:      request.TaskTitle,
-		Reviewers:      request.Reviewers,
-		Sender:         "local",
-		ActingOrgRole:  request.ActingOrgRole,
-		OperatorOrigin: request.OperatorOrigin,
-		Instructions:   request.Instructions,
-		// Persist the per-job --model and the resolved --runtime/--session override
-		// (#531) on the BLOCKED job too: `gitmoot job retry` re-runs the stored
-		// payload as-is, so dropping them here would silently retry the job on the
-		// agent's default runtime — resuming the default-runtime session the user's
-		// --runtime explicitly asked it to stay off.
-		Model:              request.Model,
-		Effort:             request.Effort,
-		WorkflowID:         request.WorkflowID,
-		RuntimeOverride:    overrideRuntime,
-		RuntimeOverrideRef: overrideRef,
-	})
-	if err != nil {
-		return localAgentJobOutput{}, err
-	}
-	if reason := strings.TrimSpace(request.RouterBypassReason); reason != "" {
-		if err := store.AddJobEvent(ctx, db.JobEvent{JobID: job.ID, Kind: "router_bypassed", Message: "dispatched WITHOUT the review router: " + reason + " cannot be expressed by `review request`"}); err != nil {
-			return localAgentJobOutput{}, err
-		}
-	}
-	if err := store.AddJobEvent(ctx, db.JobEvent{JobID: job.ID, Kind: "route_selected", Message: routeSelectedMessage(request)}); err != nil {
-		return localAgentJobOutput{}, err
-	}
-	if _, err := markJobPermissionBlocked(ctx, store, job); err != nil {
-		return localAgentJobOutput{}, err
-	}
-	return localAgentJobOutput{
-		JobID:                job.ID,
-		State:                string(workflow.JobBlocked),
-		Repo:                 repo,
-		Agent:                job.Agent,
-		Action:               job.Type,
-		SelectedAction:       request.SelectedAction,
-		SelectedActionReason: request.SelectedActionReason,
-		ExecutionPath:        request.ExecutionPath,
-		RawOutputCount:       0,
-	}, nil
-}
-
 func routeSelectedMessage(request localAgentDispatchRequest) string {
 	action := strings.TrimSpace(request.SelectedAction)
 	if action == "" {

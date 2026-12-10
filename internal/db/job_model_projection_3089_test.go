@@ -295,8 +295,13 @@ func TestReviewRoundTrialMetricsSQL(t *testing.T) {
 			('f-t1', 'jerryfane/energy-finance-map', 1, ?, '2026-12-12T15:00:00Z', 't1-pm-followup', 'answered', 'P1', 'EXECUTED'),
 			('f-t3', 'jerryfane/energy-finance-map', 3, ?, '2026-12-12T13:05:00Z', 't3-pm', 'open', 'P1', 'STATIC'),
 			('f-t3', 'jerryfane/energy-finance-map', 3, ?, '2026-12-19T00:00:00Z', 't3-pm-after-window', 'answered', 'P1', 'EXECUTED'),
-			('f-99', 'jerryfane/energy-finance-map', 99, ?, '2026-12-11T14:05:00Z', 't99-pm-unrelated', 'open', 'P1', 'STATIC')
-	`, head1, head1, head2, head2, head2, head2, head1); err != nil {
+			('f-99', 'jerryfane/energy-finance-map', 99, ?, '2026-12-11T14:05:00Z', 't99-pm-unrelated', 'open', 'P1', 'STATIC'),
+			-- r4 probe: an older pre-merge P1 that the in-window post-merge
+			-- review t1-pm only answers AFTER the cutoff. The late answer must
+			-- not seed the finding into the closed window's fold.
+			('f-late', 'jerryfane/energy-finance-map', 1, ?, '2026-12-11T10:30:00Z', 't-r1', 'open', 'P1', 'STATIC'),
+			('f-late', 'jerryfane/energy-finance-map', 1, ?, '2026-12-19T01:00:00Z', 't1-pm', 'answered', 'P1', 'EXECUTED')
+	`, head1, head1, head2, head2, head2, head2, head1, head1, head2); err != nil {
 		t.Fatalf("insert post-merge findings: %v", err)
 	}
 
