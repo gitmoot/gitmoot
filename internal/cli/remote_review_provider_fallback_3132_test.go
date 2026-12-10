@@ -28,9 +28,15 @@ const (
 	providerLossTerminated = `envd Start terminal error: {"error":{"code":"unavailable","message":"lizard: unavailable: terminated"}}`
 )
 
-// providerLost is the error the envd client returns for a process the
-// provider lost.
+// providerLost is the error the remote backend returns for a command whose
+// own stream the provider lost: the envd loss, marked as the command's.
 func providerLost(reason string, err error) error {
+	return &execbackend.CommandLostError{Reason: reason, Err: helperLost(reason, err)}
+}
+
+// helperLost is an envd provider loss the backend did not mark as the
+// requested command's, such as the output replay's (#3141).
+func helperLost(reason string, err error) error {
 	return &e2b.ProviderLostError{Reason: reason, Err: err}
 }
 
@@ -203,7 +209,7 @@ func TestAnySandboxReviewFailureThatIsNotAProviderLossIsNotRetried3132(t *testin
 		// only the helper that reads its output back was lost.
 		{name: "output replay lost after the reviewer exited", cause: fmt.Errorf("%w; reading the sandbox's copy of its output failed: %w",
 			&e2b.StreamGapError{PID: 42, Gaps: 1, ProcessErr: errors.New("exit status 1")},
-			providerLost(e2b.ProviderLostStreamDropped, errors.New("envd Start stream ended without a terminal frame")))},
+			helperLost(e2b.ProviderLostStreamDropped, errors.New("envd Start stream ended without a terminal frame")))},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			f, backend := newProviderLossFixture(t, test.cause)
@@ -323,7 +329,11 @@ func TestOnlyTheReviewersOwnProcessLossCounts3132(t *testing.T) {
 		{name: "reviewer lost", cause: delivery(agent(fmt.Errorf("omp stream ended: %w", lost))), want: true},
 		{name: "prompt staging helper lost", cause: delivery(fmt.Errorf("stage oversize omp prompt for runner: %w", lost))},
 		{name: "output replay lost after the reviewer exited", cause: delivery(agent(fmt.Errorf("%w; reading the sandbox's copy of its output failed: %w",
-			&e2b.StreamGapError{PID: 42, Gaps: 1, ProcessErr: errors.New("exit status 1")}, lost)))},
+			&e2b.StreamGapError{PID: 42, Gaps: 1, ProcessErr: errors.New("exit status 1")},
+			helperLost(e2b.ProviderLostStreamDropped, errors.New(providerLossStreamDrop)))))},
+		// #3141: only the backend's marker counts, not an envd loss alone,
+		// whatever wraps it.
+		{name: "unmarked envd loss", cause: delivery(agent(fmt.Errorf("omp stream ended: %w", helperLost(e2b.ProviderLostStreamDropped, errors.New(providerLossStreamDrop)))))},
 		{name: "not a delivery failure", cause: agent(lost)},
 		{name: "reviewer cancelled", cause: delivery(agent(fmt.Errorf("%w: %w", context.Canceled, lost)))},
 	} {

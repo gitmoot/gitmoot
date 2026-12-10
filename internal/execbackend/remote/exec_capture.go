@@ -149,7 +149,7 @@ func (s *capturedStream) Wait() (execbackend.ExecResult, error) {
 	result.Command, result.Args = s.request.Name, append([]string(nil), s.request.Args...)
 	var gap *e2b.StreamGapError
 	if !errors.As(err, &gap) {
-		return result, err
+		return result, commandLost(err)
 	}
 	replayed, replayErr := runEnvd(s.ctx, s.envd, e2b.StartRequest{
 		Name:           captureShell,
@@ -164,8 +164,33 @@ func (s *capturedStream) Wait() (execbackend.ExecResult, error) {
 		replayErr = s.ctx.Err()
 	}
 	if replayErr != nil {
+		// The command ended; only the read-back failed. A loss of the
+		// replay helper stays in the chain for diagnosis and is never
+		// marked as a loss of the command.
 		return result, fmt.Errorf("%w; reading the sandbox's copy of its output failed: %w", gap, replayErr)
 	}
 	result.Stdout, result.Stderr = replayed.Stdout, replayed.Stderr
 	return result, gap.ProcessErr
+}
+
+// commandStream answers a command that runs unwrapped: its stream is the
+// command's own, so a provider loss on it is the command's.
+type commandStream struct {
+	stream *e2b.Stream
+}
+
+func (s commandStream) Wait() (execbackend.ExecResult, error) {
+	result, err := s.stream.Wait()
+	return result, commandLost(err)
+}
+
+// commandLost marks a provider loss on the requested command's own stream as
+// execbackend.CommandLostError (#3141). Callers pass only that stream's
+// error, never a helper's.
+func commandLost(err error) error {
+	var lost *e2b.ProviderLostError
+	if !errors.As(err, &lost) {
+		return err
+	}
+	return &execbackend.CommandLostError{Reason: lost.Reason, Err: err}
 }
