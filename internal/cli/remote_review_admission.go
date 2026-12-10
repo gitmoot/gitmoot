@@ -139,15 +139,21 @@ func (w jobWorker) admitRemoteReview(ctx context.Context, job db.Job, payload wo
 		if configErr != nil && !payload.ReviewChecksRouted && config.ReviewConfigErrorAffectsField(configErr, repo.FullName(), "remote_require_ci_green") {
 			return false, fmt.Errorf("load remote review admission policy: %w", configErr)
 		}
+		// Every refusal by these gates is built here, so a checks-routed
+		// review's wait or failure always says when the config file cannot
+		// turn them off (#3145).
+		refuse := func(reason, detail string) error {
+			return newRemoteReviewGateRefusal(reason, detail+checksGateOptOutUnreadableNote(reviewConfig, payload))
+		}
 		// A checks-routed review was gated only from #3048 on: a GitHub read
 		// that fails says nothing about its head or CI, so it waits and reads
 		// again (waitForChecksGate) instead of failing a review no later
 		// fan-out re-enqueues. Other routes keep failing closed as before.
 		unreadable := func(fallback, detail string) error {
 			if payload.ReviewChecksRouted {
-				return newRemoteReviewGateRefusal(remoteReviewAvoidedForgeUnreadable, detail)
+				return refuse(remoteReviewAvoidedForgeUnreadable, detail)
 			}
-			return newRemoteReviewGateRefusal(fallback, detail)
+			return refuse(fallback, detail)
 		}
 		client := w.remoteReviewAdmissionClient(checkout, runner)
 		// The head is read before the checks, which are then read for that
@@ -159,7 +165,7 @@ func (w jobWorker) admitRemoteReview(ctx context.Context, job db.Job, payload wo
 				return pull, unreadable(remoteReviewAvoidedStale, fmt.Sprintf("re-read pull request head before remote review: %v", err))
 			}
 			if currentHead := strings.ToLower(strings.TrimSpace(pull.HeadSHA)); currentHead != head {
-				return pull, newRemoteReviewGateRefusal(remoteReviewAvoidedStale, fmt.Sprintf("remote review head %s is stale; pull request #%d is now at %s", head, payload.PullRequest, currentHead))
+				return pull, refuse(remoteReviewAvoidedStale, fmt.Sprintf("remote review head %s is stale; pull request #%d is now at %s", head, payload.PullRequest, currentHead))
 			}
 			return pull, nil
 		}
@@ -197,7 +203,7 @@ func (w jobWorker) admitRemoteReview(ctx context.Context, job db.Job, payload wo
 					break
 				}
 				if retargets == remoteReviewMaxRetargets {
-					return false, newRemoteReviewGateRefusal(remoteReviewAvoidedStale, fmt.Sprintf("pull request #%d was retargeted %d times while its checks were classified (last to %s)", payload.PullRequest, retargets+1, current.BaseRef))
+					return false, refuse(remoteReviewAvoidedStale, fmt.Sprintf("pull request #%d was retargeted %d times while its checks were classified (last to %s)", payload.PullRequest, retargets+1, current.BaseRef))
 				}
 				baseRef = current.BaseRef
 			}
@@ -207,7 +213,7 @@ func (w jobWorker) admitRemoteReview(ctx context.Context, job db.Job, payload wo
 			// for checks, however long; a repository without CI turns the
 			// gates off with checks_remote_gates = "skip".
 			if payload.ReviewChecksRouted && !ci.present {
-				return false, newRemoteReviewGateRefusal(remoteReviewAvoidedCIPending, fmt.Sprintf("no checks are reported for head %s yet; a checks-routed review waits for them (a repository without CI sets checks_remote_gates = \"skip\")", head))
+				return false, refuse(remoteReviewAvoidedCIPending, fmt.Sprintf("no checks are reported for head %s yet; a checks-routed review waits for them (a repository without CI sets checks_remote_gates = \"skip\")", head))
 			}
 			// A review moved here for capacity (#2372, owner decision): a
 			// repository with no CI at all is allowed, because it can never
@@ -221,7 +227,7 @@ func (w jobWorker) admitRemoteReview(ctx context.Context, job db.Job, payload wo
 				if ci.pendingOnly {
 					reason = remoteReviewAvoidedCIPending
 				}
-				return false, newRemoteReviewGateRefusal(reason, ci.detail)
+				return false, refuse(reason, ci.detail)
 			}
 		}
 	}
@@ -385,11 +391,9 @@ func remoteReviewBookkeepingCheck(name string) bool {
 // check cannot stand in for a required one GitHub has not registered yet.
 func classifyRemoteReviewChecks(checks []github.PullRequestCheck, protection *remoteReviewBaseProtection) remoteReviewCheckState {
 	result := remoteReviewCheckState{green: true}
-	reported := make(map[string]bool, len(checks))
 	ignored := false
 	for _, check := range checks {
 		name := strings.TrimSpace(check.Name)
-		reported[name] = true
 		if remoteReviewBookkeepingCheck(name) {
 			continue
 		}
@@ -421,6 +425,10 @@ func classifyRemoteReviewChecks(checks []github.PullRequestCheck, protection *re
 		// A required context that has not reported is CI the repository
 		// has, whatever else reported: the head waits for it rather than
 		// reading as a repository without CI.
+		reported := make(map[string]bool, len(checks))
+		for _, check := range checks {
+			reported[strings.TrimSpace(check.Name)] = true
+		}
 		if missing := protection.unreported(reported); missing != "" {
 			result.present, result.green, result.pendingOnly = true, false, true
 			result.detail = fmt.Sprintf("remote review CI policy requires green current-head checks; required check %q has not reported yet", missing)
@@ -576,6 +584,20 @@ func reviewChecksGatesSkipped(reviewConfig config.ReviewConfig, payload workflow
 	}
 	route, err := reviewConfig.ChecksRoute(strings.TrimSpace(payload.Repo))
 	return err == nil && route.Enabled() && route.SkipRemoteGates
+}
+
+// checksGateOptOutUnreadableNote is the suffix of a checks-routed review's
+// gate refusal when the config file is not valid TOML: no
+// checks_remote_gates = "skip" applies then, so the operator learns why an
+// opt-out did not hold (#3145).
+func checksGateOptOutUnreadableNote(reviewConfig config.ReviewConfig, payload workflow.JobPayload) string {
+	if !payload.ReviewChecksRouted {
+		return ""
+	}
+	if err := reviewConfig.ChecksRemoteGatesUnreadable(); err != nil {
+		return "; " + err.Error()
+	}
+	return ""
 }
 
 // checksHoldEligible reports whether payload is a checks-routed review the

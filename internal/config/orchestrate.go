@@ -315,6 +315,10 @@ type ReviewConfig struct {
 	// It is kept out of the joined load error so it never resets unrelated
 	// review controls; only ReviewLevel returns it.
 	levelMisplaced error
+	// gatesOptOutUnreadable is why no checks_remote_gates = "skip" applies:
+	// the file is not valid TOML. A diagnostic only, never a load error
+	// (ChecksRemoteGatesUnreadable).
+	gatesOptOutUnreadable error
 	// remoteProviderErr and remotePreferErr are why [review] remote_provider
 	// or remote_router_prefer could not be read (#3095). Like levelMisplaced
 	// they stay out of the joined load error: no other review control or
@@ -554,7 +558,9 @@ func ReviewConfigErrorsOnlyBlockingSeverity(err error) bool {
 // is not a field error (an unreadable or malformed file). The loader keeps
 // every other field as parsed and falls back per failed field, so a typo in a
 // field the caller does not read, or in another repository's section, must
-// not fail the caller's work (#3048).
+// not fail the caller's work (#3048). A section counts under the same key For
+// resolves its values by, so an error is applicable exactly where a valid
+// value would apply (#3145).
 func ReviewConfigErrorAffectsField(err error, repo, field string) bool {
 	affects := false
 	var visit func(error)
@@ -563,7 +569,7 @@ func ReviewConfigErrorAffectsField(err error, repo, field string) bool {
 			return
 		}
 		if fieldErr, ok := current.(*reviewConfigFieldError); ok {
-			if fieldErr.field == field && (fieldErr.repo == "" || strings.EqualFold(fieldErr.repo, strings.TrimSpace(repo))) {
+			if fieldErr.field == field && (fieldErr.repo == "" || fieldErr.repo == strings.TrimSpace(repo)) {
 				affects = true
 			}
 			return
@@ -849,6 +855,17 @@ func (c ReviewConfig) ChecksRoute(repo string) (ReviewChecksRoute, error) {
 	return override.checks, nil
 }
 
+// ChecksRemoteGatesUnreadable reports why no repository's
+// checks_remote_gates = "skip" applies: the config file is not valid TOML,
+// so the remote gates stay on until it parses. It names the file, not a
+// repository: no reading of a broken file can tell a real skip from a sample
+// of one. It is a diagnostic, never a load error, so an invalid file does not
+// also reset the review policy every caller of LoadReviewConfig applies
+// (#3145). nil when the file parses.
+func (c ReviewConfig) ChecksRemoteGatesUnreadable() error {
+	return c.gatesOptOutUnreadable
+}
+
 // For resolves the effective policy for repo. Risk classification settings remain global;
 // native fanout, blocking severity, findings consumption, and remote CI
 // admission support repository overrides.
@@ -961,11 +978,16 @@ func LoadReviewConfig(paths Paths) (ReviewConfig, error) {
 	// spends nothing, until the file parses; the rest of the route still
 	// loads and the parse error is reported as for any invalid file.
 	dropGateOptOut := file.err != nil
+	if dropGateOptOut {
+		cfg.gatesOptOutUnreadable = fmt.Errorf("the config file is not valid TOML (%v), so no %s = %q applies and the remote gates stay on until it parses", file.err, checksRemoteGatesKey, ReviewChecksRemoteGatesSkip)
+	}
 	for _, item := range items {
 		if item.header {
 			section, _ := sectionHeader(item.line)
 			if section == "" && malformedHeaderTargets(item.line, "review") {
-				return ReviewConfig{}, fmt.Errorf("parse review section: missing closing ]")
+				// No policy is applied from a file this broken, but the
+				// reason no skip applies still reaches the gates (#3145).
+				return ReviewConfig{gatesOptOutUnreadable: cfg.gatesOptOutUnreadable}, fmt.Errorf("parse review section: missing closing ]")
 			}
 			repo, inSection = parseReviewSection(section)
 			if inSection && repo != "" {

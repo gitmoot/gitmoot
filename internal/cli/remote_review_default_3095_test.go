@@ -185,7 +185,7 @@ func TestAChecksRouteReplacesTheDefaultWhileItLastsAndRestoresItsGates(t *testin
 	keptDefault("unrouted worker pass", routed)
 
 	appendConfig(t, f.paths, "\n[repos.\"owner/repo\".review]\nchecks_backend = \"remote\"\nchecks_upload = \"merged-tree\"\nchecks_upload_exclude = [\"secrets/**\"]\n")
-	if scanned := routeQueuedReviewChecks(f.ctx, f.worker, []db.Job{f.job}); len(scanned) != 1 {
+	if scanned := routeQueuedReviewChecks(f.ctx, f.worker, []db.Job{f.job}, nil); len(scanned) != 1 {
 		t.Fatalf("dispatch scan kept %d jobs, want 1", len(scanned))
 	}
 	stored, err := f.store.GetJob(f.ctx, f.job.ID)
@@ -222,7 +222,7 @@ func TestAnAlreadyRemoteReviewKeepsItsUploadBoundaryWhileTheRouteStays(t *testin
 	f := remoteReviewDefaultFixture(t, "", nil)
 	payload := f.diskGuardRoute(t)
 	appendConfig(t, f.paths, "\n[repos.\"owner/repo\".review]\nchecks_backend = \"remote\"\nchecks_upload = \"merged-tree\"\nchecks_upload_exclude = [\"secrets/**\"]\n")
-	routeQueuedReviewChecks(f.ctx, f.worker, []db.Job{f.job})
+	routeQueuedReviewChecks(f.ctx, f.worker, []db.Job{f.job}, nil)
 	stored, err := f.store.GetJob(f.ctx, f.job.ID)
 	if err != nil {
 		t.Fatal(err)
@@ -260,7 +260,7 @@ func TestAnE2BPinnedReviewGetsItsGatesBackWhenATemporaryRouteGoes(t *testing.T) 
 	}
 	payload := f.diskGuardRoute(t)
 	appendConfig(t, f.paths, "checks_backend = \"remote\"\n")
-	routeQueuedReviewChecks(f.ctx, f.worker, []db.Job{f.job})
+	routeQueuedReviewChecks(f.ctx, f.worker, []db.Job{f.job}, nil)
 	stored, err := f.store.GetJob(f.ctx, f.job.ID)
 	if err != nil {
 		t.Fatal(err)
@@ -271,7 +271,7 @@ func TestAnE2BPinnedReviewGetsItsGatesBackWhenATemporaryRouteGoes(t *testing.T) 
 	if err := os.WriteFile(f.paths.ConfigFile, original, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	routeQueuedReviewChecks(f.ctx, f.worker, []db.Job{stored})
+	routeQueuedReviewChecks(f.ctx, f.worker, []db.Job{stored}, nil)
 	if stored, err = f.store.GetJob(f.ctx, f.job.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -342,7 +342,7 @@ func TestAScanMovesAReviewToAChangedDefaultBeforeLaneSelection(t *testing.T) {
 	if err := os.WriteFile(f.paths.ConfigFile, []byte(edited), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	kept := routeQueuedReviewChecks(f.ctx, f.worker, []db.Job{f.job})
+	kept := routeQueuedReviewChecks(f.ctx, f.worker, []db.Job{f.job}, nil)
 	if len(kept) != 1 || queuedJobRemoteLane(kept[0]) != config.RemoteExecProviderE2B {
 		t.Fatalf("scan kept %d jobs, lane %q, want the review in the E2B lane", len(kept), queuedJobRemoteLane(kept[0]))
 	}

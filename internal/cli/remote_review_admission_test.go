@@ -150,7 +150,7 @@ func newRemoteReviewAdmissionFixture(t *testing.T, runtimeName string) *remoteRe
 func (f *remoteReviewAdmissionFixture) run(t *testing.T) {
 	t.Helper()
 	job := f.job
-	if scanned := routeQueuedReviewChecks(f.ctx, f.worker, []db.Job{job}); len(scanned) == 1 {
+	if scanned := routeQueuedReviewChecks(f.ctx, f.worker, []db.Job{job}, nil); len(scanned) == 1 {
 		job = scanned[0]
 	}
 	if err := f.worker.run(f.ctx, job); err != nil {

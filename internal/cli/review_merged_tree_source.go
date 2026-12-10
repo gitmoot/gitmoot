@@ -82,13 +82,10 @@ func (w jobWorker) prepareMergedTreeReviewSource(ctx context.Context, job db.Job
 	if err != nil {
 		return nil, nil, fmt.Errorf("read merged-tree upload subject: %w", err)
 	}
-	baseRef := strings.TrimSpace(pull.BaseRef)
-	if baseRef == "" {
-		return nil, nil, errors.New("merged-tree upload: pull request has no target branch")
-	}
-	if err := remoteReviewRetargetedSinceAdmission(ctx, baseRef); err != nil {
+	if err := w.remoteReviewSubjectMoved(ctx, payload, pull); err != nil {
 		return nil, nil, fmt.Errorf("merged-tree upload: %w", err)
 	}
+	baseRef := strings.TrimSpace(pull.BaseRef)
 	paths, err := w.configPaths()
 	if err != nil {
 		return nil, nil, err

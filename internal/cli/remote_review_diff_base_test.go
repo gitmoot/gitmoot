@@ -496,3 +496,78 @@ func writeReviewBaseFile(t *testing.T, dir, name, content string) {
 		t.Fatalf("WriteFile %s: %v", name, err)
 	}
 }
+
+// #3145: a Sandboxd review's diff base comes from its target branch, and the
+// CI verdict that admitted it read that target's protection. The cached pull
+// request row can lag a retarget, so an admitted review takes its target from
+// the forge and is refused when that is no longer the admitted one, before
+// the sandbox is provisioned.
+func TestRemoteReviewDiffBaseHEADRefusesARetargetSinceAdmission(t *testing.T) {
+	ctx := context.Background()
+	origin := createDaemonWorkerGitCheckout(t, "main")
+	runDaemonWorkerGit(t, origin, "remote", "remove", "origin")
+	mainTip := gitOutputForTest(t, origin, "rev-parse", "HEAD")
+	runDaemonWorkerGit(t, origin, "switch", "-c", "release")
+	writeReviewBaseFile(t, origin, "release.txt", "release only\n")
+	runDaemonWorkerGit(t, origin, "add", "-A")
+	runDaemonWorkerGit(t, origin, "commit", "-m", "release commit")
+	releaseTip := gitOutputForTest(t, origin, "rev-parse", "HEAD")
+	runDaemonWorkerGit(t, origin, "switch", "-c", "review-head")
+	writeReviewBaseFile(t, origin, "under-review.txt", "review subject\n")
+	runDaemonWorkerGit(t, origin, "add", "-A")
+	runDaemonWorkerGit(t, origin, "commit", "-m", "review head")
+	head := gitOutputForTest(t, origin, "rev-parse", "HEAD")
+	runDaemonWorkerGit(t, origin, "switch", "main")
+
+	checkout := t.TempDir()
+	runDaemonWorkerGit(t, checkout, "clone", origin, checkout)
+	runDaemonWorkerGit(t, checkout, "fetch", "origin", "review-head")
+	const repo = "owner/repo"
+	for name, tc := range map[string]struct {
+		admitted, forge string
+		// scoped: a follow-up review whose scope is frozen at mainTip; the
+		// admitted target is still checked before that scope is used.
+		scoped bool
+		want   string // the diff base; "" wants the retarget refused
+	}{
+		"the admitted target":                               {admitted: "main", forge: "main", want: mainTip},
+		"a retarget the cached row has not seen":            {admitted: "main", forge: "release"},
+		"a target admitted after the cached row went stale": {admitted: "release", forge: "release", want: releaseTip},
+		"a frozen scope on the admitted target":             {admitted: "main", forge: "main", scoped: true, want: mainTip},
+		"a retarget under a frozen scope":                   {admitted: "main", forge: "release", scoped: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			store := daemonWorkerStore(t)
+			seedDaemonWorkerRepo(t, store, repo, checkout)
+			if err := store.UpsertPullRequest(ctx, db.PullRequest{
+				RepoFullName: repo, Number: 3145, URL: "https://github.com/owner/repo/pull/3145",
+				HeadBranch: "review-head", BaseBranch: "main", HeadSHA: head, State: "open",
+			}); err != nil {
+				t.Fatalf("UpsertPullRequest: %v", err)
+			}
+			worker := defaultJobWorker(store, io.Discard)
+			request := workflow.JobPayload{Repo: repo, Branch: "review-head", PullRequest: 3145, HeadSHA: head}
+			if tc.scoped {
+				request.ReviewScope = &workflow.ReviewScope{PreviousHeadSHA: mainTip}
+			}
+			payload, err := json.Marshal(request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			job := db.Job{ID: "review-retargeted", Agent: "reviewer", Type: "review", Payload: string(payload)}
+			worker.ReviewAdmissionGitHubFactory = func(string) remoteReviewAdmissionGitHub {
+				return diffBaseForgeStub{pull: github.PullRequest{BaseRef: tc.forge, HeadSHA: head}}
+			}
+			base, err := worker.remoteReviewDiffBaseHEAD(withRemoteReviewAdmittedBase(ctx, tc.admitted), job, checkout)
+			if tc.want == "" {
+				if err == nil || !strings.Contains(err.Error(), "retargeted from "+tc.admitted+" to "+tc.forge) {
+					t.Fatalf("diff base = %s, %v; want the retarget refused", base, err)
+				}
+				return
+			}
+			if err != nil || base != tc.want {
+				t.Fatalf("diff base = %s, %v; want %s", base, err, tc.want)
+			}
+		})
+	}
+}

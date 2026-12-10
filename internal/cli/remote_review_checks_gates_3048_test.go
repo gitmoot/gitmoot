@@ -13,7 +13,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gitmoot/gitmoot/internal/config"
 	"github.com/gitmoot/gitmoot/internal/db"
+	"github.com/gitmoot/gitmoot/internal/execbackend"
 	"github.com/gitmoot/gitmoot/internal/github"
 	"github.com/gitmoot/gitmoot/internal/runtime"
 	"github.com/gitmoot/gitmoot/internal/workflow"
@@ -59,7 +61,7 @@ func (f *remoteReviewAdmissionFixture) waiting(t *testing.T) bool {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return len(f.worker.filterChecksGateWaits([]db.Job{job})) == 0
+	return len(f.worker.filterChecksGateWaits([]db.Job{job}, nil)) == 0
 }
 
 // requireQueuedOnRoute asserts the review is queued on the route it was
@@ -431,6 +433,7 @@ func TestChecksRoutedReviewKeepsTheRemoteGates(t *testing.T) {
 		routeLines     string
 		checks         []github.PullRequestCheck
 		retargetAtRead int
+		moveHeadAtRead int
 		reason         string // "" admits the review
 		state          workflow.JobState
 		provisions     int
@@ -449,6 +452,11 @@ func TestChecksRoutedReviewKeepsTheRemoteGates(t *testing.T) {
 		"a retarget after admission stops a merged-tree upload": {
 			routeLines: "checks_upload = \"merged-tree\"\n",
 			checks:     []github.PullRequestCheck{{Name: "build", State: "success"}, optionalPreview}, retargetAtRead: 3, event: "merged-tree upload: remote source pull request was retargeted from main to release"},
+		// #3145: the merged-tree upload checks the head it reads, as the
+		// GitHub-fetching source does.
+		"a push after admission stops a merged-tree upload": {
+			routeLines: "checks_upload = \"merged-tree\"\n",
+			checks:     []github.PullRequestCheck{{Name: "build", State: "success"}}, moveHeadAtRead: 3, event: "merged-tree upload: remote source pull request head moved"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := checksRoutedAdmissionFixture(t, tc.routeLines)
@@ -462,11 +470,11 @@ func TestChecksRoutedReviewKeepsTheRemoteGates(t *testing.T) {
 			f.github.pull.BaseRef = base
 			f.github.requiredKnown = true
 			f.github.checks = tc.checks
-			forge := &protectionMovesHead3133{stub: f.github, retargetTo: "release", retargetAtRead: tc.retargetAtRead, requiredByBranch: required}
+			forge := &protectionMovesHead3133{stub: f.github, retargetTo: "release", retargetAtRead: tc.retargetAtRead, moveHeadAtRead: tc.moveHeadAtRead, requiredByBranch: required}
 			f.worker.ReviewAdmissionGitHubFactory = func(string) remoteReviewAdmissionGitHub { return forge }
 			f.run(t)
-			if forge.pullReads < tc.retargetAtRead {
-				t.Fatalf("pull request read %d times; the test needs the retarget at read %d", forge.pullReads, tc.retargetAtRead)
+			if reads := max(tc.retargetAtRead, tc.moveHeadAtRead); forge.pullReads < reads {
+				t.Fatalf("pull request read %d times; the test needs the move at read %d", forge.pullReads, reads)
 			}
 			if tc.reason != "" {
 				f.assertRefusedBeforeProvision(t, tc.reason, 0)
@@ -491,6 +499,88 @@ func TestChecksRoutedReviewKeepsTheRemoteGates(t *testing.T) {
 			t.Fatalf("no job event contains %q; events: %+v", tc.event, events)
 		})
 	}
+
+	// #3145: a skip bypasses the staleness gate, not the job's exact-head
+	// identity. With the pull request moved on, the upload still builds its
+	// export from the queued head, fetched from a local remote standing in
+	// for GitHub. The queued head and the target tip diverge, so the export
+	// is a real merge, and the backend records the source it is handed.
+	t.Run("a merged-tree upload that skips the gates exports the queued head", func(t *testing.T) {
+		f := checksRoutedAdmissionFixture(t, "checks_upload = \"merged-tree\"\nchecks_remote_gates = \"skip\"\n")
+		remote := os.Getenv("GITMOOT_TEST_FIX_REMOTE")
+		t.Setenv("GIT_CONFIG_COUNT", "1")
+		t.Setenv("GIT_CONFIG_KEY_0", "url."+remote+".insteadOf")
+		t.Setenv("GIT_CONFIG_VALUE_0", "https://github.com/owner/repo.git")
+		clone := t.TempDir()
+		runDaemonWorkerGit(t, clone, "clone", "--quiet", remote, clone)
+		runDaemonWorkerGit(t, clone, "config", "user.email", "gitmoot@example.com")
+		runDaemonWorkerGit(t, clone, "config", "user.name", "Gitmoot")
+		commit := func(branch, file string) string {
+			runDaemonWorkerGit(t, clone, "checkout", "--quiet", "-b", branch, f.head)
+			writeReviewBaseFile(t, clone, file, branch+"\n")
+			runDaemonWorkerGit(t, clone, "add", file)
+			runDaemonWorkerGit(t, clone, "commit", "--quiet", "-m", branch)
+			runDaemonWorkerGit(t, clone, "push", "--quiet", "origin", branch)
+			return gitOutputForTest(t, clone, "rev-parse", "HEAD")
+		}
+		queued, target := commit("pr-head", "pr.txt"), commit("target", "target.txt")
+		payload, err := daemonJobPayload(f.job)
+		if err != nil {
+			t.Fatal(err)
+		}
+		payload.HeadSHA = queued
+		encoded, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ok, err := f.store.RerouteQueuedJobPayload(f.ctx, f.job.ID, string(encoded), f.job.LifecycleGeneration, db.JobEvent{JobID: f.job.ID, Kind: "test_head", Message: "test"}); err != nil || !ok {
+			t.Fatalf("queue the diverged head: ok=%v err=%v", ok, err)
+		}
+		if f.job, err = f.store.GetJob(f.ctx, f.job.ID); err != nil {
+			t.Fatal(err)
+		}
+		f.head = queued
+		f.github.pull.HeadSHA, f.github.pull.BaseRef = queued, "target"
+		forge := &protectionMovesHead3133{stub: f.github, moveHeadAtRead: 1}
+		f.worker.ReviewAdmissionGitHubFactory = func(string) remoteReviewAdmissionGitHub { return forge }
+		backend := &mergedTreeRecordingBackend3145{remoteReviewProbeBackend: f.backend}
+		f.worker.ExecutionBackendFactory = func(execbackend.Backend, config.RemoteExecConfig) (execbackend.ExecutionBackend, error) {
+			return backend, nil
+		}
+		f.run(t)
+		if forge.pullReads == 0 {
+			t.Fatal("the pull request was never read; the test needs the source builder to see the moved head")
+		}
+		if backend.source == nil {
+			events, _ := f.store.ListJobEvents(f.ctx, f.job.ID)
+			t.Fatalf("no merged-tree source reached the backend; events: %+v", events)
+		}
+		if backend.source.PullHead != queued || backend.source.MainSHA != target {
+			t.Fatalf("exported %s into %s; want the queued head %s into the target tip %s", backend.source.PullHead, backend.source.MainSHA, queued, target)
+		}
+	})
+
+	// #3145: when the config file is not valid TOML no skip applies, and
+	// every gate refusal of a checks-routed review says so, a wait on
+	// checks GitHub could not report included.
+	t.Run("an unreadable CI wait names the config file no skip can come from", func(t *testing.T) {
+		f := checksRoutedAdmissionFixture(t, "checks_remote_gates = \"skip\"\nremote_require_ci_green = true\nremote_require_ci_green = true\n")
+		f.github.checksErr = errors.New("HTTP 502")
+		f.run(t)
+		if f.backend.provisionCalls != 0 {
+			t.Fatalf("provider calls = %d; an invalid file must keep the gates on", f.backend.provisionCalls)
+		}
+		events, err := f.store.ListJobEvents(f.ctx, f.job.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, event := range events {
+			if strings.Contains(event.Message, "HTTP 502") && strings.Contains(event.Message, "not valid TOML") {
+				return
+			}
+		}
+		t.Fatalf("no job event names both the unreadable checks and the invalid config file; events: %+v", events)
+	})
 
 	// #3133 r3: a capacity-moved review may admit a repository with no CI,
 	// read as no check present. A required context the protection names
@@ -531,7 +621,7 @@ func TestChecksRoutedReviewKeepsTheRemoteGates(t *testing.T) {
 		f.github.checks = []github.PullRequestCheck{{Name: "build", State: "pending", Bucket: "pending"}}
 		remoteCapWaiters.wait("e2b", f.job.ID, time.Now())
 		job := f.job
-		if scanned := routeQueuedReviewChecks(f.ctx, f.worker, []db.Job{job}); len(scanned) == 1 {
+		if scanned := routeQueuedReviewChecks(f.ctx, f.worker, []db.Job{job}, nil); len(scanned) == 1 {
 			job = scanned[0]
 		}
 		err := f.worker.run(withSchedulerLaneAdmission(f.ctx), job)
@@ -597,6 +687,7 @@ type protectionMovesHead3133 struct {
 	moveHeadTo       string
 	retargetTo       string
 	retargetAtRead   int
+	moveHeadAtRead   int
 	requiredByBranch map[string][]string
 	read             bool
 	pullReads        int
@@ -606,6 +697,9 @@ func (f *protectionMovesHead3133) GetPullRequest(ctx context.Context, repo githu
 	f.pullReads++
 	if f.retargetAtRead > 0 && f.pullReads == f.retargetAtRead {
 		f.stub.pull.BaseRef = f.retargetTo
+	}
+	if f.moveHeadAtRead > 0 && f.pullReads == f.moveHeadAtRead {
+		f.stub.pull.HeadSHA = strings.Repeat("e", 40)
 	}
 	return f.stub.GetPullRequest(ctx, repo, number)
 }
@@ -671,4 +765,24 @@ func TestChecksRoutedReviewSkipsTheGatesOnlyWhenTheRepositorySaysSo(t *testing.T
 	if f.backend.provisionCalls != 1 {
 		t.Fatalf("provider calls = %d, want 1: checks_remote_gates = \"skip\" admits a red, moved head", f.backend.provisionCalls)
 	}
+}
+
+// mergedTreeRecordingBackend3145 provisions an instance and records the
+// merged-tree source SyncIn is handed, then stops the run.
+type mergedTreeRecordingBackend3145 struct {
+	*remoteReviewProbeBackend
+	source *execbackend.MergedTreeSource
+}
+
+func (b *mergedTreeRecordingBackend3145) Provision(_ context.Context, scope execbackend.JobScope) (*execbackend.Instance, error) {
+	b.provisionCalls++
+	return &execbackend.Instance{ID: "probe", JobID: scope.JobID, LifecycleGeneration: scope.LifecycleGeneration}, nil
+}
+
+func (b *mergedTreeRecordingBackend3145) SyncIn(_ context.Context, _ *execbackend.Instance, materials execbackend.Materials) error {
+	if materials.MergedTree != nil {
+		source := *materials.MergedTree
+		b.source = &source
+	}
+	return errors.New("probe stops after SyncIn")
 }

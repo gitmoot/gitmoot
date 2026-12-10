@@ -14,6 +14,7 @@ import (
 	"github.com/gitmoot/gitmoot/internal/db"
 	"github.com/gitmoot/gitmoot/internal/execbackend"
 	"github.com/gitmoot/gitmoot/internal/github"
+	"github.com/gitmoot/gitmoot/internal/workflow"
 )
 
 type remoteReviewSourcePlan struct {
@@ -55,12 +56,28 @@ func remoteReviewAdmittedBase(ctx context.Context) string {
 // remoteReviewRetargetedSinceAdmission refuses a source built for baseRef
 // when the CI verdict that admitted the review read another target's
 // protection: a retarget since then leaves the verdict about another branch.
-// Every source builder checks the pull request it reads.
+// Every source builder checks the pull request it reads, the Sandboxd diff
+// base included (#3145).
 func remoteReviewRetargetedSinceAdmission(ctx context.Context, baseRef string) error {
 	if admitted := remoteReviewAdmittedBase(ctx); admitted != "" && strings.TrimSpace(baseRef) != admitted {
 		return fmt.Errorf("remote source pull request was retargeted from %s to %s after its CI gate read %s's protection", admitted, strings.TrimSpace(baseRef), admitted)
 	}
 	return nil
+}
+
+// remoteReviewSubjectMoved refuses a source built from pull when the pull
+// request moved since its gates admitted the review: a new head, unless the
+// review skips the remote gates (checks_remote_gates = "skip") and so reviews
+// whatever head its pull request has, or a new target branch (#3048). Both
+// source builders apply it to the pull request they read (#3145).
+func (w jobWorker) remoteReviewSubjectMoved(ctx context.Context, payload workflow.JobPayload, pull github.PullRequest) error {
+	if !strings.EqualFold(strings.TrimSpace(pull.HeadSHA), strings.TrimSpace(payload.HeadSHA)) && !w.checksGatesSkippedNow(payload) {
+		return errors.New("remote source pull request head moved")
+	}
+	if strings.TrimSpace(pull.BaseRef) == "" {
+		return errors.New("remote source pull request has no target branch")
+	}
+	return remoteReviewRetargetedSinceAdmission(ctx, pull.BaseRef)
 }
 
 func (w jobWorker) prepareRemoteReviewSource(ctx context.Context, job db.Job, cfg config.RemoteExecConfig, ttl time.Duration) (*remoteReviewSourcePlan, error) {
@@ -86,16 +103,7 @@ func (w jobWorker) prepareRemoteReviewSource(ctx context.Context, job db.Job, cf
 	if err != nil {
 		return nil, fmt.Errorf("read remote source subject: %w", err)
 	}
-	// A review that skips the remote gates (checks_remote_gates = "skip")
-	// reviews whatever head its pull request has; every other one must still
-	// be at the head its gates admitted (#3048).
-	if !strings.EqualFold(strings.TrimSpace(pull.HeadSHA), strings.TrimSpace(payload.HeadSHA)) && !w.checksGatesSkippedNow(payload) {
-		return nil, errors.New("remote source pull request head moved")
-	}
-	if strings.TrimSpace(pull.BaseRef) == "" {
-		return nil, errors.New("remote source pull request has no target branch")
-	}
-	if err := remoteReviewRetargetedSinceAdmission(ctx, pull.BaseRef); err != nil {
+	if err := w.remoteReviewSubjectMoved(ctx, payload, pull); err != nil {
 		return nil, err
 	}
 	if strings.TrimSpace(cfg.CredentialGatewayListen) == "" || strings.TrimSpace(cfg.ProviderCredentialGatewayURL()) == "" {
