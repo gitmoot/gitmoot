@@ -141,6 +141,30 @@ object renders as readable markdown in the posted comment:
 No key is mandatory for the comment. Cite the file and line, the failure, and
 the fix.
 
+### Trigger and base-vs-head checks
+
+Every `P1` finding and every finding with `"regression_vs_base": true` must
+include concrete evidence fields (whitespace-only counts as blank):
+
+- `trigger`: the concrete real input, request, config, or run that makes the
+  defect happen. Required for every `P1` finding and every finding with
+  `"regression_vs_base": true`.
+- `base_vs_head`: what the base branch does versus what this head does for that
+  `trigger`. Required alongside `trigger` when `"regression_vs_base": true`.
+
+`P0` findings are untouched. Gitmoot enforces this once, when it records the
+result, and stores the changed values:
+
+- a `P1` without `trigger` is downgraded to `P2`;
+- a finding with `"regression_vs_base": true` without `trigger` or without
+  `base_vs_head` has `regression_vs_base` cleared to `false`;
+- the engine records `downgrade_reason` on the finding so the verdict view shows
+  why it changed;
+- if top-level `severity` is `P1` only because of open findings that were all
+  downgraded to `P2`, the recorded `severity` becomes `P2`.
+
+A verdict recorded before this check existed keeps its findings as they were.
+
 ### The findings ledger
 
 Each object finding of a completed review is also recorded in the findings

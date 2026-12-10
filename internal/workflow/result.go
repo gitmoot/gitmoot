@@ -662,6 +662,7 @@ func normalizeAgentResult(result *AgentResult) {
 	if result.Needs == nil {
 		result.Needs = []string{}
 	}
+	normalizeResultFindings(result)
 }
 
 func stateForDecision(decision string) JobState {

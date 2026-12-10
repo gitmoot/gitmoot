@@ -240,6 +240,7 @@ func (m Mailbox) CloseExternalJobWithUsage(ctx context.Context, jobID string, re
 	// only: a session review never reaches AdvanceJob, where deferred findings
 	// are filed as follow-up issues, so it keeps every finding blocking.
 	resultCopy.RoundCap = nil
+	normalizeResultFindings(&resultCopy)
 	payload.Result = &resultCopy
 	if job.Type == "review" {
 		payload.ReviewStatusGrade = evidence.SessionReviewGrade

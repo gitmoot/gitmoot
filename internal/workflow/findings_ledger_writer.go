@@ -58,6 +58,18 @@ type reviewFindingWire struct {
 	// From the stop round on, only P0 findings and P1 findings marked
 	// regression_vs_base: true still block; absent means not a regression.
 	RegressionVsBase regressionVsBaseFlag `json:"regression_vs_base"`
+	// Trigger names the concrete real input, request, config or run that makes
+	// the defect happen (#3087). Required for P1 findings and findings with
+	// regression_vs_base: true; absent or blank downgrades P1 to P2 and clears
+	// regression_vs_base.
+	Trigger string `json:"trigger"`
+	// BaseVsHead names what base does versus what this head does for Trigger
+	// (#3087). Required alongside Trigger when regression_vs_base is true;
+	// absent or blank clears regression_vs_base.
+	BaseVsHead string `json:"base_vs_head"`
+	// DowngradeReason is engine-populated when normalizeReviewFinding downgrades
+	// severity or clears regression_vs_base (#3087).
+	DowngradeReason string `json:"downgrade_reason"`
 	// Ledger fields. A reviewer that has read the brief can CONTINUE a prior
 	// finding by citing its uid; absent that, mint-by-default creates a new
 	// finding and the prior one stays unobserved, which is the fail-safe.
@@ -148,6 +160,11 @@ type reviewFindingWire struct {
 	// that is not a number). Unexported and untagged: never decoded, only
 	// reported when the finding is still not recorded.
 	decodeNotes []string
+	// severityDowngraded and regressionCleared record whether
+	// normalizeReviewFinding (#3087) changed this finding during decode.
+	// Unexported and untagged: never decoded from input.
+	severityDowngraded bool
+	regressionCleared  bool
 }
 
 // pathFromLensEvidence extracts the leading repo-relative path from a lens
