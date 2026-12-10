@@ -249,15 +249,22 @@ func TestInvalidTOMLWithholdsBackgroundPathsAndLeavesTheCarry(t *testing.T) {
 			}
 		}
 	}
-	// The r7 case: a string inside a malformed array of another table
-	// leaves the carry as it is with an ordinary string (kept, as on main).
+	// The r7 case (a string inside a malformed array of another table) and
+	// the r8 case (a fake review section inside a multi-line command, with a
+	// stray bracket elsewhere) leave the carry as an ordinary string does:
+	// kept, as on main.
 	for _, word := range []string{"background_paths", "ordinary"} {
-		cfg, err := LoadReviewConfig(writeReviewConfig(t, optIn+"[hooks]\nnotes = [\n  { dup = 1, dup = \""+word+"\" },\n]\n"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !cfg.CarryApprovalAcrossBaseMerge("owner/repo") {
-			t.Fatalf("%s: a string inside a malformed array turned the carry off", word)
+		for name, body := range map[string]string{
+			"r7": "[hooks]\nnotes = [\n  { dup = 1, dup = \"" + word + "\" },\n]\n",
+			"r8": "[hooks]\ncommand = \"\"\"\n[review]\n" + word + " = [\"docs/**\"]\n[not_review]\n\"\"\"\n[unrelated]]\n",
+		} {
+			cfg, err := LoadReviewConfig(writeReviewConfig(t, optIn+body))
+			if err != nil {
+				t.Fatalf("%s %s: %v", name, word, err)
+			}
+			if !cfg.CarryApprovalAcrossBaseMerge("owner/repo") {
+				t.Fatalf("%s %s: text inside a string value turned the carry off", name, word)
+			}
 		}
 	}
 }

@@ -198,38 +198,7 @@ A repository can have its level set in config, for every pull request:
 `[repos."owner/repo".review]`. It wins over the fixed paths and JEV, is not
 held up by an earlier level of the pull request, and `reason:` says `config:`.
 It is refused for `gitmoot/gitmoot`, which always needs review; an invalid
-value prints a warning and the normal rules apply.
-
-A repository can also list paths that need no review before merge:
-`background_paths = ["docs/**", "**/*.md"]` directly under
-`[repos."owner/repo".review]` (`**` matches any number of directories, `*`
-one name; the array may span lines). When every changed file matches, a
-renamed file under both its old and new name, the level is 2 without asking
-JEV and `reason:` says `background_paths:`. The fixed paths above (a file
-renamed into or out of one included) and `gitmoot/gitmoot` still need review
-first, one file outside the list goes to JEV as usual, and so does a pull
-request of 3000 or more files (GitHub may have cut the list short). The
-daemon checks a head's level 2 against the current list on every poll, so
-narrowing or removing it takes effect on heads already judged, and it checks
-a head JEV judged level 1 against the list too, so a list added later still
-gives it level 2; like a JEV level it is held up by an earlier, higher level.
-A push or a base change while the files are read is an error: run it again.
-An unreadable list (an invalid or empty glob, a value that is not a list of
-strings, a second declaration) or one anywhere else, such as the global
-`[review]` section, prints a warning, is ignored, and also turns off
-`carry_approval_across_base_merge`. A config file that is not valid TOML by a
-full TOML decode (such as a table or key defined twice) never applies a list:
-one it declares prints a warning and is ignored, and the carry is turned off
-only when gitmoot's own line-by-line reading finds a `background_paths`
-setting in a `[repos."owner/repo".review]` or `[review]` table. Text
-elsewhere in an invalid file, in strings, comments or other tables, never
-turns the carry off. Globs are matched
-exactly as written, spaces included. If a repository's `level` cannot be read,
-reads differently as TOML than gitmoot's own reading of it, or conflicts with
-the level of a differently-cased spelling of the repository, both its level
-and its list are ignored with a warning, and the normal rules apply. In a
-valid TOML file, text inside a multi-line string is never read as a section
-or a setting.
+value prints a warning and the normal rules apply. Paths that need no review (`background_paths`): [references/WORKFLOWS.md](references/WORKFLOWS.md#paths-that-need-no-review).
 
 A pull request's level never drops: if an earlier head of it, or an earlier
 run on the same head, was judged higher, that level holds. `reason:` then says

@@ -844,6 +844,10 @@ func LoadReviewConfig(paths Paths) (ReviewConfig, error) {
 	var parseErrors []error
 	file := parseReviewTOML(content)
 	items := reviewConfigItems(content, file)
+	// An invalid file's background_paths setting refuses the carry (below)
+	// only where TOML's own boundaries, when tomledit can still find them,
+	// agree it is a setting: text inside a multi-line string is not (#3090).
+	invalidBackgroundVeto := file.err != nil && (file.lenient == nil || reviewTablesSetKey(tomlReviewConfigItems(file.lenient), backgroundPathsKey))
 	for _, item := range items {
 		if item.header {
 			section, _ := sectionHeader(item.line)
@@ -868,7 +872,7 @@ func LoadReviewConfig(paths Paths) (ReviewConfig, error) {
 			continue
 		}
 		key, value := item.key, item.value
-		if file.err != nil && keyTextNames(key, backgroundPathsKey) {
+		if invalidBackgroundVeto && keyTextNames(key, backgroundPathsKey) {
 			// A background_paths setting this reading found in a review
 			// table of a file TOML rejects cannot be read, so the carry is
 			// refused as for any unreadable review setting. Only the

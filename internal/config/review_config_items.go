@@ -95,6 +95,23 @@ func keyTextNames(keyText, key string) bool {
 	return valueNamesKey(decoded, key)
 }
 
+// reviewTablesSetKey reports whether items, read as LoadReviewConfig reads
+// them, assign key (by its decoded key text) inside a review table.
+func reviewTablesSetKey(items []reviewConfigItem, key string) bool {
+	inSection := false
+	for _, item := range items {
+		if item.header {
+			section, _ := sectionHeader(item.line)
+			_, inSection = parseReviewSection(section)
+			continue
+		}
+		if inSection && item.assigns && keyTextNames(item.key, key) {
+			return true
+		}
+	}
+	return false
+}
+
 // valueNamesKey reports whether key names any table entry inside v.
 func valueNamesKey(v any, key string) bool {
 	switch v := v.(type) {
