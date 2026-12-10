@@ -86,19 +86,25 @@ func (w jobWorker) requeueRemoteReviewOnE2B(ctx context.Context, job db.Job, pay
 // generation. That transition bumps lifecycle_generation by exactly one, so
 // the event's leading marker names the generation it creates and remote
 // admission grants that one its cloud attempt. preDelivery tells the retry
-// whether the prompt was never delivered. It reports whether it requeued.
+// whether this lifecycle's prompt was never delivered; an earlier lifecycle
+// that was delivered one (a model fallback after a mid-delivery blocker)
+// keeps the reconciliation notice. The capacity wait the lost provider began,
+// if any, ends here: E2B's cap gets its own wait. It reports whether it
+// requeued.
 func (w jobWorker) requeueOnE2B(ctx context.Context, job db.Job, payload workflow.JobPayload, reason, detail string, preDelivery bool) (bool, error) {
 	lost := payload.ExecProvider
 	if payload.ExecRouterPrefer != "" {
 		lost += " (router_prefer=" + payload.ExecRouterPrefer + ")"
 	}
+	delivered := payload.BlockerAttempts > 0 && strings.TrimSpace(payload.BlockerClass) != "" && !payload.BlockerPreDelivery
 	payload.ExecProviderFallback = config.RemoteExecProviderE2B
 	payload.ExecProvider, payload.ExecRouterPrefer, payload.ExecProviderDefaulted = "", "", false
+	payload.RemoteCapWaitSince = ""
 	payload.BlockerClass = string(blockerClassRemoteProviderLost)
 	payload.BlockerAttempts++
 	payload.BlockerRetryAt = time.Now().UTC().Format(time.RFC3339Nano)
 	payload.BlockerSuggestedAction = ""
-	payload.BlockerPreDelivery = preDelivery
+	payload.BlockerPreDelivery = preDelivery && !delivered
 	encoded, err := json.Marshal(payload)
 	if err != nil {
 		return false, err

@@ -130,6 +130,52 @@ func TestADiskRoutedAnySandboxReviewWhoseSetupFailsIsRetriedOnceOnE2B3135(t *tes
 	}
 }
 
+// #3135 review round 2: the E2B retry starts its own capacity wait, so a
+// first E2B cap refusal waits rather than ending on the clock AnySandbox's
+// cap started; and a lifecycle delivered before (a model fallback after a
+// mid-delivery blocker) keeps its reconciliation notice.
+func TestTheE2BSetupRetryStartsFreshAndKeepsAnEarlierDelivery3135(t *testing.T) {
+	f, _ := diskRoutedAnySandboxFixture(t, lizardUploadFailure())
+	payload, err := daemonJobPayload(f.job)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload.RemoteCapWaitSince = time.Now().UTC().Add(-72 * time.Hour).Format(time.RFC3339Nano)
+	payload.BlockerClass, payload.BlockerAttempts, payload.BlockerPreDelivery = "quota", 1, false
+	encoded, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.store.UpdateJobPayload(f.ctx, f.job.ID, string(encoded)); err != nil {
+		t.Fatal(err)
+	}
+	f.job.Payload = string(encoded)
+	f.run(t)
+	_, payload, _ = f.reload(t)
+	if payload.ExecProviderFallback != config.RemoteExecProviderE2B {
+		t.Fatalf("fallback = %q; want the E2B retry", payload.ExecProviderFallback)
+	}
+	if payload.BlockerPreDelivery {
+		t.Fatal("the E2B retry dropped the reconciliation notice an earlier delivered lifecycle requires")
+	}
+	if err := f.store.ReserveExecBackendAttempt(f.ctx, db.ExecBackendAttemptReservation{
+		ExecBackendAttemptKey: db.ExecBackendAttemptKey{JobID: f.job.ID, Attempt: 1, LifecycleGeneration: 0},
+		Provider:              config.RemoteExecProviderAnySandbox, DaemonFencingToken: "test-fence", BootID: "test-boot",
+		TTLExpiresAt: time.Now().UTC().Add(time.Minute), CostReservedUSD: 1,
+	}, db.ExecBackendCostCap{Configured: true, MaxReservedUSD: 25, PerAttemptUSD: 1}); err != nil {
+		t.Fatal(err)
+	}
+	f.backend.provisionErr = &db.ExecBackendCapRefusal{Clause: "concurrency", LiveCount: 2, MaxConcurrent: 2}
+	f.run(t)
+	job, payload, events := f.reload(t)
+	if job.State != string(workflow.JobQueued) || !hasEventKind(events, remoteReviewCapWaitingEventKind) {
+		t.Fatalf("after the first E2B cap refusal: state=%s events=%+v; want queued waiting for E2B capacity", job.State, events)
+	}
+	if since, err := time.Parse(time.RFC3339Nano, payload.RemoteCapWaitSince); err != nil || time.Since(since) > time.Hour {
+		t.Fatalf("E2B wait since %q; want a fresh wait", payload.RemoteCapWaitSince)
+	}
+}
+
 // #3135: a setup failure that is not the provider's sandbox failing keeps
 // today's undo, so the review waits for local disk.
 func TestADiskRoutedAnySandboxReviewWhoseSetupFailsLocallyStillWaits3135(t *testing.T) {
@@ -204,8 +250,9 @@ func TestADiskRoutedSetupFailureIsNotRetriedOnE2BWhileTheSandboxMayLive3135(t *t
 			return leaky, nil
 		}
 		f.run(t)
-		if leaky.destroyCalls == 0 {
-			t.Fatal("the failed sandbox was never torn down")
+		// One DELETE: a failed one is left to the ledger reconciler.
+		if leaky.destroyCalls != 1 {
+			t.Fatalf("destroy calls = %d; want exactly one teardown", leaky.destroyCalls)
 		}
 		assertNotRetriedOnE2B(t, f)
 	})
