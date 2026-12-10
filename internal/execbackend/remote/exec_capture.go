@@ -53,10 +53,15 @@ const (
 // mode (no MaxOutputBytes) the first $5 bytes, where a copy that reached $5
 // is one byte over captureCopyLimit and never complete. The reader
 // (gitmoot_exec_copy) drains the rest, so a copy it cannot write never stops
-// the stream. A reader still waiting to open its FIFO after the pipeline
-// ended (a tee that failed before opening it) is released by a read-write
-// open, which never blocks, so the wrapper cannot wait on it forever; that
-// tee's failure leaves the copy unmarked.
+// the stream.
+//
+// Waiting for the readers is bounded, whatever happened to their FIFOs. Once
+// the command's streams have ended, a reader that has not finished within
+// captureReaderGrace seconds (its tee never opened the FIFO, so it still
+// waits to open it, or its copy stalls) is killed. A killed reader never
+// records its copy's status, so the copy stays unmarked. The pids live in
+// shell variables only once the command has ended, or inside the readers'
+// own subshell.
 //
 // The capture completes only when every writer has closed the pipes, as a
 // direct envd stream does, so a descendant's late output is in the copy. The
@@ -81,12 +86,14 @@ const captureExecScript = `set -- ` + captureDir + ` "${PATH+set}" "${PATH-}" "$
 gitmoot_exec_run() { if [ -n "$2" ]; then PATH=$3; else unset PATH; fi; shift 6; exec "$@"; }
 gitmoot_exec_copy() { if [ "$3" = tail ]; then tail -c "$2"; else head -c "$2"; fi >"$1/$4"; echo "$?" >"$1/$4.copy"; cat >/dev/null; }
 { mkdir -m 700 -p -- "$1" && echo 999 >"$1/status" && mkfifo -m 600 -- "$1/out.pipe" "$1/err.pipe"; } 2>/dev/null || gitmoot_exec_run "$@"
-gitmoot_exec_copy "$1" "$5" "$6" out <"$1/out.pipe" >/dev/null 2>&1 &
-gitmoot_exec_copy "$1" "$5" "$6" err <"$1/err.pipe" >/dev/null 2>&1 &
+( gitmoot_exec_copy "$1" "$5" "$6" out <"$1/out.pipe" & p=$!; gitmoot_exec_copy "$1" "$5" "$6" err <"$1/err.pipe" & q=$!; trap 'kill $p $q' TERM; wait ) >/dev/null 2>&1 &
 { { ( gitmoot_exec_run "$@" ) 2>&1 1>&3 3>&-; printf '%3d\n' "$?" 1<>"$1/status" 2>/dev/null; } | { tee -- "$1/err.pipe" >&2 2>/dev/null 3>&-; echo "$?" >"$1/err.tee" 2>/dev/null; }; } 3>&1 | tee -- "$1/out.pipe" 2>/dev/null
 o=$?
-( : 4<>"$1/out.pipe" 5<>"$1/err.pipe" ) 2>/dev/null
-wait
+r=$!
+( sleep ` + captureReaderGrace + ` && kill $r ) >/dev/null 2>&1 &
+w=$!
+wait $r 2>/dev/null
+kill $w 2>/dev/null
 { read -r s <"$1/status" && [ "$s" != 999 ]; } 2>/dev/null || { echo "gitmoot-exec: lost this command's exit status" >&2; exit 125; }
 { read -r e <"$1/err.tee" && read -r a <"$1/out.copy" && read -r b <"$1/err.copy" && [ "$o$e$a$b" = 0000 ] && { [ "$6" = tail ] || { x=$(wc -c <"$1/out") && y=$(wc -c <"$1/err") && [ "${x##* }" -lt "$5" ] && [ "${y##* }" -lt "$5" ]; }; } && ( : >"$1/complete" ); } 2>/dev/null
 exit "$s"`
@@ -101,6 +108,11 @@ const captureCopyLimit = 64 << 20
 // command's own context: the command has already answered, so a stalled
 // retirement must not hold its result.
 const captureRetireTimeout = 5 * time.Second
+
+// captureReaderGrace is how long, in seconds, the wrapper waits for the copy
+// readers once the command's streams have ended. They then hold at most a
+// pipe buffer of output each, so only a fault keeps them past it.
+const captureReaderGrace = "5"
 
 // captureReplayScript prints a complete copy, or fails if the copy was never
 // marked complete.

@@ -132,19 +132,63 @@ func failingHelper(t *testing.T, name, body string) string {
 	return dir
 }
 
-// A tee that passes the stream on but never opens its FIFO leaves that
-// FIFO's reader waiting to open it; the wrapper releases it instead of
-// waiting forever, reports the command's own status and leaves the copy
-// unmarked (#3156 review round 2).
-func TestCaptureWrapperFinishesWhenATeeNeverOpensItsFIFO3052(t *testing.T) {
-	tee := failingHelper(t, "tee", "cat; exit 1")
-	stdout, stderr, code, dir := runCaptureWrapper(t, t.TempDir(), "NOTEE", e2b.StartRequest{Name: "sh", Args: []string{"-c", "echo row; echo warn >&2; exit 3"}}, captureCopyLimit, tee)
-	if code != 3 || stdout != "row\n" || stderr != "warn\n" {
-		t.Fatalf("wrapper exit %d stdout %q stderr %q; want the command's exit 3 and its whole output", code, stdout, stderr)
+// The wrapper never waits on a copy reader that cannot finish: a reader whose
+// tee never opened its FIFO (it still waits to open it) or whose copy stalls
+// is killed captureReaderGrace seconds after the command's streams ended. The
+// command's status and whole output are unchanged, the copy stays unmarked,
+// and a reader stuck opening its FIFO does not outlive the wrapper (#3156
+// review rounds 2 and 3).
+func TestCaptureWrapperNeverWaitsOnAReaderThatCannotFinish3052(t *testing.T) {
+	for name, test := range map[string]struct{ helper, body string }{
+		"tee never opens its FIFO": {"tee", "cat; exit 1"},
+		"copy stalls":              {"head", "sleep 25"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			helpers := failingHelper(t, test.helper, test.body)
+			started := time.Now()
+			tmp := t.TempDir()
+			stdout, stderr, code, dir := runCaptureWrapper(t, tmp, "STUCK", e2b.StartRequest{Name: "sh", Args: []string{"-c", "echo row; echo warn >&2; exit 3"}}, captureCopyLimit, helpers)
+			if elapsed := time.Since(started); elapsed > 15*time.Second {
+				t.Fatalf("wrapper took %v; want it to stop waiting about %ss after the command ended", elapsed, captureReaderGrace)
+			}
+			if code != 3 || stdout != "row\n" || stderr != "warn\n" {
+				t.Fatalf("wrapper exit %d stdout %q stderr %q; want the command's exit 3 and its whole output", code, stdout, stderr)
+			}
+			if exists(filepath.Join(dir, "complete")) {
+				t.Fatal("a copy whose reader never finished is marked complete")
+			}
+			if test.helper == "tee" {
+				// Nothing ever opened the FIFOs for writing, so a reader
+				// still alive would wait to open one forever.
+				if blocked := processesOpeningAFIFO(t, tmp); len(blocked) > 0 {
+					t.Fatalf("processes %v of the wrapper still wait to open a FIFO after it exited", blocked)
+				}
+			}
+		})
 	}
-	if exists(filepath.Join(dir, "complete")) {
-		t.Fatal("a copy whose tee failed is marked complete")
+}
+
+// processesOpeningAFIFO lists the processes run with TMPDIR at tmp that wait
+// in the kernel for a FIFO's other end: what a copy reader blocked opening
+// its FIFO does. It reads /proc and skips the test where there is none.
+func processesOpeningAFIFO(t *testing.T, tmp string) []string {
+	t.Helper()
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		t.Skipf("no /proc: %v", err)
 	}
+	var blocked []string
+	for _, entry := range entries {
+		if _, err := strconv.Atoi(entry.Name()); err != nil {
+			continue
+		}
+		wchan, _ := os.ReadFile(filepath.Join("/proc", entry.Name(), "wchan"))
+		environ, _ := os.ReadFile(filepath.Join("/proc", entry.Name(), "environ"))
+		if string(wchan) == "wait_for_partner" && slices.Contains(strings.Split(string(environ), "\x00"), "TMPDIR="+tmp) {
+			blocked = append(blocked, entry.Name())
+		}
+	}
+	return blocked
 }
 
 // A size check that fails is no proof the copy fits its limit, whatever it
