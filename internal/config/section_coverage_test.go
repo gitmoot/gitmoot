@@ -75,9 +75,6 @@ var (
 		// Reads headings tomledit rendered from a parsed document (#3090), so a
 		// malformed two-bracket heading never reaches it.
 		"review_config_items.go::reviewTablesSetKey",
-		// Only collects header lines of a file the full decode accepted; the
-		// decode, not this reading, decides each table (#3109).
-		"review_config_items.go::decodedReviewConfigItems",
 		"workflow_lifecycle.go::LoadWorkflowLifecycle",
 	}
 )

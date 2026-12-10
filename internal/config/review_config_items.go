@@ -3,7 +3,6 @@ package config
 import (
 	"bytes"
 	"encoding/json"
-	"slices"
 	"strconv"
 	"strings"
 
@@ -196,41 +195,37 @@ func reviewConfigItems(content []byte, file reviewTOML) []reviewConfigItem {
 const unreadableTOMLValue = "<TOML value of a type no review setting takes>"
 
 // decodedReviewConfigItems reads valid TOML that tomledit rejects from its
-// decode alone (#3109): every review table, in document order, with its
-// decoded fields, so no raw line, inside a string or not, sets a scope or a
-// value. A field holds its canonical value, or unreadableTOMLValue when the
-// loader cannot read its type. As on the structural path, only a table
-// opened by its own header line is a review table: an inline or dotted-key
-// review table is not one.
+// decode alone (#3109): every review table opened by its own header, in
+// heading order, with its decoded fields, so no text inside a string sets a
+// scope or a value. A field holds its canonical value, or unreadableTOMLValue
+// when the loader cannot read its type. As on the structural path, an inline
+// or dotted-key review table is not a review table.
 func decodedReviewConfigItems(content []byte, file reviewTOML) []reviewConfigItem {
-	headers := map[string]bool{}
-	for _, raw := range strings.Split(string(content), "\n") {
-		line := strings.TrimSpace(stripConfigComment(raw))
-		if _, ok := sectionHeader(line); !ok {
-			continue
-		}
-		if md, err := toml.Decode(line, new(map[string]any)); err == nil && len(md.Keys()) > 0 {
-			headers[md.Keys()[0].String()] = true
-		}
-	}
-	keys := file.meta.Keys()
-	var items []reviewConfigItem
-	emitted := map[string]bool{}
-	for _, key := range keys {
-		var path toml.Key
-		switch {
-		case len(key) >= 1 && key[0] == "review":
-			path = key[:1]
-		case len(key) >= 3 && key[0] == "repos" && key[2] == "review":
-			path = key[:3]
-		default:
+	// Each review table's direct fields, in the order the decode met them.
+	fields := map[string][]string{}
+	seen := map[string]bool{}
+	for _, key := range file.meta.Keys() {
+		path := reviewTablePath(key)
+		if path == nil || len(key) == len(path) {
 			continue
 		}
 		id := path.String()
-		if emitted[id] || !headers[id] {
+		if field := key[len(path)]; !seen[id+"\x00"+field] {
+			seen[id+"\x00"+field] = true
+			fields[id] = append(fields[id], field)
+		}
+	}
+	var items []reviewConfigItem
+	for _, heading := range tomlHeadingLines(string(content)) {
+		md, err := toml.Decode(heading, new(map[string]any))
+		if err != nil || len(md.Keys()) == 0 {
+			// An array-of-tables heading [[...]] names no review table.
 			continue
 		}
-		emitted[id] = true
+		path := md.Keys()[0]
+		if p := reviewTablePath(path); p == nil || len(p) != len(path) {
+			continue
+		}
 		table := decodedTable(file.decoded, path)
 		if table == nil {
 			continue
@@ -240,15 +235,7 @@ func decodedReviewConfigItems(content []byte, file reviewTOML) []reviewConfigIte
 			header = "[repos." + jsonQuote(path[1]) + ".review]"
 		}
 		items = append(items, reviewConfigItem{header: true, line: header})
-		var fields []string
-		seen := map[string]bool{}
-		for _, k := range keys {
-			if len(k) > len(path) && slices.Equal(k[:len(path)], path) && !seen[k[len(path)]] {
-				seen[k[len(path)]] = true
-				fields = append(fields, k[len(path)])
-			}
-		}
-		for _, field := range fields {
+		for _, field := range fields[path.String()] {
 			value, ok := canonicalGoValue(table[field])
 			if !ok {
 				value = unreadableTOMLValue
@@ -257,6 +244,87 @@ func decodedReviewConfigItems(content []byte, file reviewTOML) []reviewConfigIte
 		}
 	}
 	return items
+}
+
+// reviewTablePath is the review table key belongs to or is ([review] or
+// [repos."owner/repo".review]), or nil.
+func reviewTablePath(key toml.Key) toml.Key {
+	switch {
+	case len(key) >= 1 && key[0] == "review":
+		return key[:1]
+	case len(key) >= 3 && key[0] == "repos" && key[2] == "review":
+		return key[:3]
+	}
+	return nil
+}
+
+// tomlHeadingLines returns the table headings of a valid TOML document, in
+// order, each as its line without a trailing comment: a '[' that starts a
+// line outside every string, comment and value. Text inside a string, a
+// multi-line array or a multi-line inline table is never a heading.
+func tomlHeadingLines(content string) []string {
+	var headings []string
+	depth := 0    // open [ and { of values
+	quote := ""   // the open string's delimiter: ", ', """ or '''
+	blank := true // only whitespace since the line started
+	for i := 0; i < len(content); {
+		c := content[i]
+		if quote != "" {
+			switch {
+			case c == '\\' && quote[0] == '"':
+				i += 2
+			case strings.HasPrefix(content[i:], quote):
+				// A multi-line string may end with up to two more quote
+				// characters that belong to its content.
+				end := i + len(quote)
+				for len(quote) == 3 && end < len(content) && end-i < 5 && content[end] == quote[0] {
+					end++
+				}
+				i, quote = end, ""
+			default:
+				i++
+			}
+			continue
+		}
+		switch {
+		case c == '\n':
+			blank = true
+			i++
+			continue
+		case c == ' ' || c == '\t' || c == '\r':
+			i++
+			continue
+		case c == '#':
+			for i < len(content) && content[i] != '\n' {
+				i++
+			}
+			continue
+		case c == '[' && depth == 0 && blank:
+			end := strings.IndexByte(content[i:], '\n')
+			if end < 0 {
+				end = len(content) - i
+			}
+			headings = append(headings, strings.TrimSpace(stripConfigComment(content[i:i+end])))
+			i += end
+			continue
+		case c == '"' || c == '\'':
+			quote = string(c)
+			if strings.HasPrefix(content[i:], strings.Repeat(quote, 3)) {
+				quote = strings.Repeat(quote, 3)
+			}
+			i += len(quote)
+		case c == '[' || c == '{':
+			depth++
+			i++
+		case c == ']' || c == '}':
+			depth--
+			i++
+		default:
+			i++
+		}
+		blank = false
+	}
+	return headings
 }
 
 // decodedTable is the decoded table at path, or nil when path names none.

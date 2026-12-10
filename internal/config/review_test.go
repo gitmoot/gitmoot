@@ -280,10 +280,11 @@ checks_backend = "remote"
 "checks_upload" = "merged-tree"
 "checks_upload_exclude" = ["secrets/**", 1]
 `+extra))
-		if err == nil {
-			if route, routeErr := cfg.ChecksRoute("owner/mixed"); routeErr == nil && route.Upload == ReviewChecksUploadMergedTree {
-				t.Fatalf("%s: owner/mixed route = %+v: a merged-tree upload without its refused exclusions", name, route)
-			}
+		if err != nil {
+			t.Fatalf("%s: load: %v", name, err)
+		}
+		if route, routeErr := cfg.ChecksRoute("owner/mixed"); routeErr == nil || !strings.Contains(routeErr.Error(), "checks_upload_exclude") {
+			t.Fatalf("%s: owner/mixed route = %+v, %v; want the exclusion list refused", name, route, routeErr)
 		}
 		// r4: a bare selector line inside a string pins nothing.
 		cfg, err = LoadReviewConfig(writeReviewConfig(t, `[review]
@@ -323,10 +324,11 @@ checks_backend = "remote"
 "checks_upload" = "merged-tree"
 checks_upload_exclude.paths = ["fixtures/private/**"]
 `+extra))
-		if err == nil {
-			if route, routeErr := cfg.ChecksRoute("owner/dotted"); routeErr == nil {
-				t.Fatalf("%s: owner/dotted route = %+v: a dotted table declaration was not refused", name, route)
-			}
+		if err != nil {
+			t.Fatalf("%s: load: %v", name, err)
+		}
+		if route, routeErr := cfg.ChecksRoute("owner/dotted"); routeErr == nil || !strings.Contains(routeErr.Error(), "checks_upload_exclude") {
+			t.Fatalf("%s: owner/dotted route = %+v, %v; want the dotted exclusion refused", name, route, routeErr)
 		}
 		// An inline review table is not a review table on either valid
 		// path: the repository keeps the fleet default.
@@ -340,6 +342,39 @@ review = { remote_provider = "e2b" }
 		}
 		if provider, _, diag := cfg.RemoteReviewDefault("owner/inline"); provider != RemoteExecProviderAnySandbox || diag != nil {
 			t.Fatalf("%s: owner/inline = %q (%v), want the fleet anysandbox", name, provider, diag)
+		}
+		// r6: a heading inside a string opens no table, so it cannot make an
+		// inline review table count.
+		cfg, err = LoadReviewConfig(writeReviewConfig(t, `[review]
+remote_provider = "anysandbox"
+[repos."owner/inline2"]
+notes = """
+[repos."owner/inline2".review]
+"""
+review = { remote_provider = "e2b" }
+`+extra))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if provider, _, diag := cfg.RemoteReviewDefault("owner/inline2"); provider != RemoteExecProviderAnySandbox || diag != nil {
+			t.Fatalf("%s: owner/inline2 = %q (%v), want the fleet anysandbox", name, provider, diag)
+		}
+		// r6: review tables apply in heading order, whatever child table
+		// comes first: the later heading's gate wins, as on main.
+		cfg, err = LoadReviewConfig(writeReviewChecksConfig(t, `[repos."owner/order ".review.extra]
+x = 1
+[repos."owner/order".review]
+checks_backend = "remote"
+checks_upload = "merged-tree"
+checks_upload_gate_command = "/usr/local/bin/first-gate"
+[repos."owner/order ".review]
+checks_upload_gate_command = "/usr/local/bin/last-gate"
+`+extra))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if route, err := cfg.ChecksRoute("owner/order"); err != nil || route.UploadGateCommand != "/usr/local/bin/last-gate" {
+			t.Fatalf("%s: owner/order route = %+v, %v; want the later heading's gate", name, route, err)
 		}
 	}
 	// r3: a DEL inside an unrelated string of an invalid file is no
