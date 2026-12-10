@@ -229,6 +229,10 @@ func TestInvalidTOMLRefusesTheCarryOnlyForADeclaration(t *testing.T) {
 		"comment":      {optIn + "# background_paths is not used here\n" + stray, true},
 		"string value": {optIn + "blocking_severity = \"P1\"\n[hooks]\nnote = \"see background_paths\"\n" + stray, true},
 		"no mention":   {optIn + stray, true},
+		// #3090 r6: tomledit's boundaries, where it parses the file.
+		"assignment inside a multi-line string": {optIn + "[hooks]\ncommand = \"\"\"\nbackground_paths = [\"docs/**\"]\n\"\"\"\n" + stray, true},
+		"escaped key in a multi-line array":     {optIn + "[repos.\"x/y\"]\nreview = [\n  { \"\\u0062ackground_paths\" = [\"docs/**\"] },\n]\n" + stray, false},
+		"table heading":                         {optIn + "[repos.\"x/y\".review.background_paths]\nglob = \"docs/**\"\n" + stray, false},
 	} {
 		cfg, err := LoadReviewConfig(writeReviewConfig(t, tc.body))
 		if err != nil {
@@ -250,5 +254,10 @@ func TestALevelUnderATrimmedRepositoryNameIsKept(t *testing.T) {
 	conflict := body + "[repos.\"owner/repo\".review]\nlevel = \"level1_no_review\"\n"
 	if level, levelErr, _, _ := LoadReviewLevelSettings(writeReviewConfig(t, conflict), "owner/repo"); level != "" || levelErr == nil {
 		t.Fatalf("conflicting spellings: level %q (%v), want a level error", level, levelErr)
+	}
+	// #3090 r6: values the level reader trims to the same level agree.
+	same := body + "[repos.\"owner/repo\".review]\nlevel = \" level3_required \"\n"
+	if level, levelErr, _, _ := LoadReviewLevelSettings(writeReviewConfig(t, same), "owner/repo"); level != "level3_required" || levelErr != nil {
+		t.Fatalf("same level, two spellings: level %q (%v), want level3_required", level, levelErr)
 	}
 }

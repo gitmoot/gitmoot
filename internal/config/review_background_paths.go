@@ -51,7 +51,13 @@ func parseBackgroundPaths(file reviewTOML, items []reviewConfigItem) backgroundP
 	if file.err != nil {
 		// Validity matters to the waiver alone: a file that declares no
 		// background_paths keeps the reading it had before (#3090 r4).
-		if itemsDeclareKey(items, backgroundPathsKey) {
+		// tomledit's boundaries, where it can parse the file, keep text
+		// inside a multi-line string or array from reading as a declaration.
+		declarations := items
+		if file.lenient != nil {
+			declarations = tomlReviewConfigItems(file.lenient)
+		}
+		if itemsDeclareKey(declarations, backgroundPathsKey) {
 			policy.err = fmt.Errorf("background_paths cannot be read: the config is not valid TOML: %w", file.err)
 		}
 		return policy
@@ -135,12 +141,13 @@ func decodedReviewLevels(decoded map[string]any) map[string]any {
 	return levels
 }
 
-// sameLevelString reports whether two decoded levels are the same string. A
-// decoded value may be any TOML type, and arrays and tables do not compare.
+// sameLevelString reports whether two decoded levels are the same string as
+// the level reader trims it. A decoded value may be any TOML type, and arrays
+// and tables do not compare.
 func sameLevelString(a, b any) bool {
 	as, aok := a.(string)
 	bs, bok := b.(string)
-	return aok && bok && as == bs
+	return aok && bok && strings.TrimSpace(as) == strings.TrimSpace(bs)
 }
 
 // crossCheckReviewLevels compares every repository level the line loader

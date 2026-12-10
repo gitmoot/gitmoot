@@ -16,6 +16,11 @@ type reviewTOML struct {
 	decoded map[string]any
 	// doc is the structural parse, set when err and docErr are nil.
 	doc *tomledit.Document
+	// lenient is tomledit's parse of a file the full decode rejected, when
+	// tomledit accepts it: not trusted for settings, only for where its
+	// assignments start and end, so text inside a string is never read as a
+	// declaration.
+	lenient *tomledit.Document
 	// err is why the file is not valid TOML. The full decode decides:
 	// tomledit alone accepts some invalid files, such as a header closed by
 	// a stray `]]`, and reads their headers as if they were valid.
@@ -28,10 +33,15 @@ type reviewTOML struct {
 
 func parseReviewTOML(content []byte) reviewTOML {
 	var file reviewTOML
+	doc, docErr := tomledit.Parse(bytes.NewReader(content))
 	if _, file.err = toml.Decode(string(content), &file.decoded); file.err != nil {
-		return reviewTOML{err: file.err}
+		invalid := reviewTOML{err: file.err}
+		if docErr == nil {
+			invalid.lenient = doc
+		}
+		return invalid
 	}
-	file.doc, file.docErr = tomledit.Parse(bytes.NewReader(content))
+	file.doc, file.docErr = doc, docErr
 	return file
 }
 
@@ -40,6 +50,13 @@ func parseReviewTOML(content []byte) reviewTOML {
 // table or array value. Comments and string values never declare it.
 func itemsDeclareKey(items []reviewConfigItem, key string) bool {
 	for _, item := range items {
+		if item.header {
+			// A table heading such as [repos."o/r".review.background_paths].
+			if tomlTextNamesKey(item.line, key) {
+				return true
+			}
+			continue
+		}
 		if !item.assigns {
 			continue
 		}
