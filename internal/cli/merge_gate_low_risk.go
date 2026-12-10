@@ -177,7 +177,7 @@ func lowRiskReviewLevel(home string, gh lowRiskReviewLevelGitHub, judge func() r
 func publishLowRiskReviewLevel(ctx context.Context, gh lowRiskReviewLevelGitHub, home string, repo github.Repository, pr int, decision reviewlevel.Decision) {
 	shown, shownPR, err := sharedHeadReviewLevel(ctx, gh, home, repo, pr, decision)
 	if err != nil {
-		log.Printf("low-risk merge gate: skipping %s status for %s#%d: %v", reviewLevelStatusContext, repo.FullName(), pr, err)
+		log.Printf("low-risk merge gate: skipping %s status for %s#%d: %v", workflow.GitmootReviewLevelContext, repo.FullName(), pr, err)
 		return
 	}
 	// The state comes from the same rule `review level` posts (#2908): a level-3
@@ -186,7 +186,7 @@ func publishLowRiskReviewLevel(ctx context.Context, gh lowRiskReviewLevelGitHub,
 	state, description := reviewLevelStatus(ctx, home, repo.FullName(), shownPR, shown)
 	if current, err := gh.GetCombinedStatus(ctx, repo, decision.HeadSHA); err == nil {
 		for _, status := range current.Statuses {
-			if status.Context != reviewLevelStatusContext {
+			if status.Context != workflow.GitmootReviewLevelContext {
 				continue
 			}
 			// The combined status carries the newest status per context.
@@ -198,9 +198,9 @@ func publishLowRiskReviewLevel(ctx context.Context, gh lowRiskReviewLevelGitHub,
 	}
 	if _, err := gh.CreateCommitStatus(ctx, github.CommitStatusInput{
 		Repo: repo, SHA: decision.HeadSHA, State: state,
-		Context: reviewLevelStatusContext, Description: description,
+		Context: workflow.GitmootReviewLevelContext, Description: description,
 	}); err != nil {
-		log.Printf("low-risk merge gate: could not post %s status for %s#%d: %v", reviewLevelStatusContext, repo.FullName(), pr, err)
+		log.Printf("low-risk merge gate: could not post %s status for %s#%d: %v", workflow.GitmootReviewLevelContext, repo.FullName(), pr, err)
 	}
 }
 

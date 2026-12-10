@@ -3678,11 +3678,13 @@ CREATE INDEX idx_review_deferral_filings_due ON review_deferral_filings(state, n
 	// #3159: the pull requests the daemon has seen open. A row whose PR leaves
 	// the open listing is settled once: any gitmoot/merge-gate or
 	// gitmoot/review-level status still pending on its final head gets a
-	// terminal state, and the row is deleted.
+	// terminal state, and the row is deleted. attempt orders the settlement
+	// backlog: each attempt moves a row behind every other row of its repo.
 	`
 CREATE TABLE pr_status_watch (
 	repo_full_name TEXT NOT NULL,
 	pr_number INTEGER NOT NULL,
+	attempt INTEGER NOT NULL DEFAULT 0,
 	PRIMARY KEY (repo_full_name, pr_number)
 );
 	`,

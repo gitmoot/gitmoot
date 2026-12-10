@@ -26,10 +26,7 @@ import (
 	"github.com/gitmoot/gitmoot/internal/workflow"
 )
 
-const (
-	reviewLevelAPIKeyName    = "OPENROUTER_API_KEY"
-	reviewLevelStatusContext = workflow.GitmootReviewLevelContext
-)
+const reviewLevelAPIKeyName = "OPENROUTER_API_KEY"
 
 type reviewLevelGitHubClient interface {
 	GetPullRequest(ctx context.Context, repo github.Repository, number int64) (github.PullRequest, error)
@@ -223,7 +220,7 @@ func decideAndPostReviewLevel(ctx context.Context, home string, repo github.Repo
 	// for that pull request (#2908); an unreadable sibling leaves it as it is.
 	shown, shownPR, err := sharedHeadReviewLevel(ctx, gh, home, repo, pr, decision)
 	if err != nil {
-		fmt.Fprintf(warn, "warning: left the %s status as it is: %v\n", reviewLevelStatusContext, err)
+		fmt.Fprintf(warn, "warning: left the %s status as it is: %v\n", workflow.GitmootReviewLevelContext, err)
 		return decision, false, nil
 	}
 	state, description := reviewLevelStatus(ctx, home, repo.FullName(), shownPR, shown)
@@ -231,10 +228,10 @@ func decideAndPostReviewLevel(ctx context.Context, home string, repo github.Repo
 		Repo:        repo,
 		SHA:         decision.HeadSHA,
 		State:       state,
-		Context:     reviewLevelStatusContext,
+		Context:     workflow.GitmootReviewLevelContext,
 		Description: description,
 	}); err != nil {
-		fmt.Fprintf(warn, "warning: could not post %s status: %v\n", reviewLevelStatusContext, err)
+		fmt.Fprintf(warn, "warning: could not post %s status: %v\n", workflow.GitmootReviewLevelContext, err)
 		return decision, false, nil
 	}
 	return decision, true, nil
@@ -386,7 +383,7 @@ func (w jobWorker) refreshReviewLevelStatusAt(ctx context.Context, jobID string,
 		Repo:        repo,
 		SHA:         head,
 		State:       state,
-		Context:     reviewLevelStatusContext,
+		Context:     workflow.GitmootReviewLevelContext,
 		Description: description,
 	}); err != nil {
 		_ = w.Store.AddJobEvent(ctx, db.JobEvent{JobID: jobID, Kind: "review_level_status_failed", Message: err.Error()})

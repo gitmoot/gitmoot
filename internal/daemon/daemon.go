@@ -323,6 +323,12 @@ func (d Daemon) PollOnce(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	// Right after the listing, before any step that can end this poll early,
+	// so a pull request seen open is settled even if it closes before the next
+	// poll that gets this far (#3159).
+	if err := d.watchOpenPullRequestStatuses(ctx, pulls); err != nil && firstErr == nil {
+		firstErr = err
+	}
 	if d.OnOpenPullRequests != nil {
 		d.OnOpenPullRequests(len(pulls))
 	}
@@ -1959,7 +1965,7 @@ func (d Daemon) ensureMergeGateStatus(ctx context.Context, pull github.PullReque
 		d.logf("merge-gate marker status lookup failed for %s#%d at %s: %v", d.Repo.FullName(), pull.Number, headSHA, err)
 		return
 	}
-	status, found := latestMergeGateStatus(combined.Statuses)
+	status, found := latestStatusForContext(combined.Statuses, workflow.GitmootMergeGateContext)
 	if applies {
 		if found && !(status.State == "success" && status.Description == mergeGateNotAppliedDescription) {
 			kind := mergeGateStatusObserved
@@ -1995,7 +2001,7 @@ func (d Daemon) ensureMergeGateStatus(ctx context.Context, pull github.PullReque
 	// check-runs. Measured before this change: 4 OPEN pull requests across 4
 	// repositories, each with a different reason text.
 	//
-	// Ownership of the context is the right predicate. latestMergeGateStatus only
+	// Ownership of the context is the right predicate. The lookup above only
 	// returns statuses whose context is GitmootMergeGateContext, so a pending one
 	// is ours by construction and ours to resolve once the gate no longer applies.
 	// Matching on message text meant every future reason was unclearable the day
@@ -2032,10 +2038,6 @@ func mergeGateMarkerApplies(state string) bool {
 	default:
 		return false
 	}
-}
-
-func latestMergeGateStatus(statuses []github.CommitStatus) (github.CommitStatus, bool) {
-	return latestStatusForContext(statuses, workflow.GitmootMergeGateContext)
 }
 
 func (d Daemon) recordMergeGateStatusObservation(ctx context.Context, pullRequest int64, headSHA string, kind string) {

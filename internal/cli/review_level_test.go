@@ -15,6 +15,7 @@ import (
 	"github.com/gitmoot/gitmoot/internal/github"
 	"github.com/gitmoot/gitmoot/internal/jev"
 	"github.com/gitmoot/gitmoot/internal/reviewlevel"
+	"github.com/gitmoot/gitmoot/internal/workflow"
 )
 
 type reviewLevelFakeGitHub struct {
@@ -137,7 +138,7 @@ func TestReviewLevelGitmootAlwaysRequiresReviewAndPostsStatus(t *testing.T) {
 	if judge.calls != 0 {
 		t.Fatalf("JEV called %d times for gitmoot/gitmoot", judge.calls)
 	}
-	if len(gh.statuses) != 1 || gh.statuses[0].Context != reviewLevelStatusContext ||
+	if len(gh.statuses) != 1 || gh.statuses[0].Context != workflow.GitmootReviewLevelContext ||
 		gh.statuses[0].SHA != "0123456789abcdef0123456789abcdef01234567" ||
 		!strings.HasPrefix(gh.statuses[0].Description, "L3 review before merge") {
 		t.Fatalf("statuses = %+v", gh.statuses)

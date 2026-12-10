@@ -1450,22 +1450,31 @@ func (s *Store) ForgetCommentThread(ctx context.Context, repoFullName string, pr
 }
 
 // ListStatusWatchedPullRequests returns the PRs of a repo the daemon has seen
-// open and has not yet settled after they closed (#3159).
-func (s *Store) ListStatusWatchedPullRequests(ctx context.Context, repoFullName string) (map[int64]struct{}, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT pr_number FROM pr_status_watch WHERE repo_full_name = ?`, strings.TrimSpace(repoFullName))
+// open and has not yet settled after they closed (#3159), least recently
+// attempted first.
+func (s *Store) ListStatusWatchedPullRequests(ctx context.Context, repoFullName string) ([]int64, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT pr_number FROM pr_status_watch WHERE repo_full_name = ? ORDER BY attempt, pr_number`, strings.TrimSpace(repoFullName))
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	watched := map[int64]struct{}{}
+	var watched []int64
 	for rows.Next() {
 		var number int64
 		if err := rows.Scan(&number); err != nil {
 			return nil, err
 		}
-		watched[number] = struct{}{}
+		watched = append(watched, number)
 	}
 	return watched, rows.Err()
+}
+
+// MarkPullRequestStatusWatchAttempted moves a PR behind every other watched PR
+// of its repo, so a settlement that keeps failing cannot hold the rest back.
+func (s *Store) MarkPullRequestStatusWatchAttempted(ctx context.Context, repoFullName string, prNumber int64) error {
+	repoFullName = strings.TrimSpace(repoFullName)
+	_, err := s.db.ExecContext(ctx, `UPDATE pr_status_watch SET attempt = (SELECT MAX(attempt) + 1 FROM pr_status_watch WHERE repo_full_name = ?) WHERE repo_full_name = ? AND pr_number = ?`, repoFullName, repoFullName, prNumber)
+	return err
 }
 
 // WatchPullRequestStatuses records an open PR, so its gitmoot statuses are

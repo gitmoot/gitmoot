@@ -3,8 +3,10 @@ package daemon
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gitmoot/gitmoot/internal/github"
 	"github.com/gitmoot/gitmoot/internal/workflow"
@@ -170,13 +172,142 @@ func TestPollOnceReevaluatesAGatePendingOnReviewLevel3159(t *testing.T) {
 	if gate.Context != workflow.GitmootMergeGateContext || gate.State != "pending" || !strings.Contains(gate.Description, workflow.GitmootReviewLevelContext) {
 		t.Fatalf("gate status = %+v; want pending on review-level", gate)
 	}
-	// GitHub's combined status carries only the latest status per context;
-	// this fake returns every one it was given, so the pending one is replaced.
-	client.statuses[0].State = "success"
+	if _, err := client.CreateCommitStatus(ctx, github.CommitStatusInput{Repo: daemon.Repo, SHA: "abc123", State: "success", Context: workflow.GitmootReviewLevelContext}); err != nil {
+		t.Fatal(err)
+	}
 	if err := daemon.PollOnce(ctx); err != nil {
 		t.Fatalf("PollOnce returned error: %v", err)
 	}
 	if len(client.merges) != 1 {
 		t.Fatalf("merges = %+v; want the next poll to merge once review-level is green", client.merges)
+	}
+}
+
+// latest returns the latest status of name at h80, as GitHub shows it.
+func (f settleFixture) latest(name string) github.CommitStatus {
+	f.t.Helper()
+	combined, err := f.client.GetCombinedStatus(context.Background(), f.daemon.Repo, "h80")
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	status, _ := latestStatusForContext(combined.Statuses, name)
+	return status
+}
+
+// #3159 review P1: statuses belong to a commit. While another open pull
+// request has the closed one's head, settling it would turn that open pull
+// request's required check green or red; it waits until none does.
+func TestPollOnceDefersSettlingAHeadAnOpenPullRequestShares3159(t *testing.T) {
+	f := newSettleFixture(t)
+	f.client.pulls = append(f.client.pulls, github.PullRequest{Number: 81, State: "open", HeadRef: "feature", BaseRef: "release", HeadSHA: "h80"})
+	f.poll()
+	f.status(workflow.GitmootReviewLevelContext, "pending")
+	seeded := len(f.client.statuses)
+
+	f.client.pullsByNumber[80] = github.PullRequest{Number: 80, State: "closed", HeadSHA: "h80", Merged: true, MergedAt: "2026-12-09T06:17:16Z"}
+	f.client.pulls = f.client.pulls[1:]
+	f.poll()
+	if posted := f.postedAfter(seeded); len(posted) != 0 {
+		t.Fatalf("posted %+v while open #81 shares the head; want nothing", posted)
+	}
+
+	f.client.pullsByNumber[81] = github.PullRequest{Number: 81, State: "closed", HeadSHA: "h80"}
+	f.client.pulls = nil
+	f.poll()
+	if got := f.latest(workflow.GitmootReviewLevelContext); got.State == "pending" {
+		t.Fatalf("review-level still %+v once no open pull request has the head", got)
+	}
+}
+
+// #3159 review P1: a verdict another gitmoot writer posts between the
+// settlement's read and its write is restored, so the settlement never
+// leaves a newer tested verdict overwritten.
+func TestPollOnceRestoresAVerdictPostedDuringSettlement3159(t *testing.T) {
+	f := newSettleFixture(t)
+	f.poll()
+	f.status(workflow.GitmootReviewLevelContext, "pending")
+	f.client.beforeStatus = func(input github.CommitStatusInput) {
+		if input.Description != settledClosedDescription {
+			return
+		}
+		f.client.beforeStatus = nil
+		f.status(workflow.GitmootReviewLevelContext, "success")
+	}
+	f.leave(false)
+	f.poll()
+	if got := f.latest(workflow.GitmootReviewLevelContext); got.State != "success" || got.Description != "seeded" {
+		t.Fatalf("review-level is %+v; want the verdict posted during settlement restored", got)
+	}
+}
+
+// #3159 review P1: a pull request is watched from the poll that lists it open,
+// even when that poll ends early, so a merge before the next full poll is
+// still settled.
+func TestPollOnceSettlesAPullRequestWhoseListingPollEndedEarly3159(t *testing.T) {
+	f := newSettleFixture(t)
+	f.status(workflow.GitmootReviewLevelContext, "pending")
+	seeded := len(f.client.statuses)
+	f.client.issueCommentsErr = errors.New("HTTP 502")
+	if err := f.daemon.PollOnce(context.Background()); err == nil {
+		t.Fatal("PollOnce succeeded; want the comment read error")
+	}
+	f.client.issueCommentsErr = nil
+	f.leave(true)
+	f.poll()
+	posted := f.postedAfter(seeded)
+	if len(posted) != 1 || posted[0].Context != workflow.GitmootReviewLevelContext || posted[0].State != "success" {
+		t.Fatalf("posted %+v; want review-level settled as merged", posted)
+	}
+}
+
+// #3159 review P2: one context GitHub refuses does not keep the other pending,
+// and the refused one is retried on a later poll.
+func TestPollOnceSettlesEveryContextItCanWrite3159(t *testing.T) {
+	f := newSettleFixture(t)
+	f.poll()
+	f.status(workflow.GitmootMergeGateContext, "pending")
+	f.status(workflow.GitmootReviewLevelContext, "pending")
+	f.client.statusErrs = []error{errors.New("HTTP 422: too many statuses")}
+	f.leave(false)
+	f.poll()
+	if got := f.latest(workflow.GitmootReviewLevelContext); got.State != "failure" {
+		t.Fatalf("review-level is %+v after the merge-gate write was refused; want it settled", got)
+	}
+	if got := f.latest(workflow.GitmootMergeGateContext); got.State != "pending" {
+		t.Fatalf("merge-gate is %+v; want it still pending after the refused write", got)
+	}
+	f.poll()
+	if got := f.latest(workflow.GitmootMergeGateContext); got.State != "failure" {
+		t.Fatalf("merge-gate is %+v; want it settled on the next poll", got)
+	}
+}
+
+// #3159 review P2: a backlog larger than one poll's limit drains even when the
+// first limit's worth keep failing: each attempt moves a pull request behind
+// the rest, whatever the clock says.
+func TestPollOnceReachesEveryClosedPullRequestPastOnesThatKeepFailing3159(t *testing.T) {
+	f := newSettleFixture(t)
+	f.daemon.Now = func() time.Time { return time.Date(2026, 12, 9, 6, 0, 0, 0, time.UTC) }
+	f.client.pulls = nil
+	for number := int64(1); number <= 30; number++ {
+		f.client.pulls = append(f.client.pulls, github.PullRequest{Number: number, State: "open", HeadRef: fmt.Sprintf("b%d", number), BaseRef: "main", HeadSHA: fmt.Sprintf("h%d", number)})
+	}
+	f.poll()
+	for number := int64(21); number <= 30; number++ {
+		head := fmt.Sprintf("h%d", number)
+		if _, err := f.client.CreateCommitStatus(context.Background(), github.CommitStatusInput{SHA: head, State: "pending", Context: workflow.GitmootReviewLevelContext}); err != nil {
+			t.Fatal(err)
+		}
+		// #1-#20 cannot be read; #21-#30 merged.
+		f.client.pullsByNumber[number] = github.PullRequest{Number: number, State: "closed", HeadSHA: head, Merged: true, MergedAt: "2026-12-09T06:17:16Z"}
+	}
+	f.client.pulls = nil
+	f.poll()
+	f.poll()
+	for number := 21; number <= 30; number++ {
+		combined, _ := f.client.GetCombinedStatus(context.Background(), f.daemon.Repo, fmt.Sprintf("h%d", number))
+		if status, _ := latestStatusForContext(combined.Statuses, workflow.GitmootReviewLevelContext); status.State != "success" {
+			t.Fatalf("#%d review-level is %+v after two polls; want it settled past the failing backlog", number, status)
+		}
 	}
 }

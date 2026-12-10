@@ -380,7 +380,7 @@ func (p *remoteReviewBaseProtection) unreported(reported map[string]bool) string
 // be a prerequisite for obtaining one: counting either would hold every L3
 // review off the remote backend forever.
 func remoteReviewBookkeepingCheck(name string) bool {
-	return name == workflow.GitmootMergeGateContext || name == reviewLevelStatusContext || name == workflow.GitmootNoCIContext
+	return name == workflow.GitmootMergeGateContext || name == workflow.GitmootReviewLevelContext || name == workflow.GitmootNoCIContext
 }
 
 // classifyRemoteReviewChecks reads checks as the remote CI gate. protection,

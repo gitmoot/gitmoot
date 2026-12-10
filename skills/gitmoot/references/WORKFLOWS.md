@@ -481,7 +481,10 @@ a comment or another table never turns it off.
    merges or closes (inside Gitmoot or not), the daemon's next poll turns any
    `gitmoot/merge-gate` or `gitmoot/review-level` still pending on its final
    head into success ("pull request merged") or failure ("pull request closed
-   without merging"); a status already settled is left as it is.
+   without merging"); a status already settled is left as it is. Statuses
+   belong to the commit, so while another open pull request has the same head
+   the settlement waits until none does. A verdict another Gitmoot writer posts
+   while the settlement writes is posted again, so it stays the latest.
 6. If the pull request stops moving between steps (no CI on the head, red CI,
    a level 3 head nobody asked to review, green but unmerged, a forgotten
    draft), `gitmoot pr stalled --repo owner/repo` names the state, the owning

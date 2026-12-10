@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -1155,6 +1156,9 @@ func newSkippedFanoutPendingGateDaemon(t *testing.T, initialState workflow.TaskS
 	return store, client, daemon, gate
 }
 
+// mergeGateRaceGitHub keeps a status ledger as GitHub does: every write gets
+// the next ID, the combined status carries only the latest status per context,
+// and the status list carries every one, newest first.
 type mergeGateRaceGitHub struct {
 	*fakeGitHub
 	checks              []github.PullRequestCheck
@@ -1162,23 +1166,51 @@ type mergeGateRaceGitHub struct {
 	statusSucceeded     []bool
 	statusErrs          []error
 	combinedStatusCalls int
-	merges              []github.MergePullRequestInput
+	listStatusCalls     int
+	// beforeStatus runs at the start of every write, as another writer could.
+	beforeStatus func(github.CommitStatusInput)
+	merges       []github.MergePullRequestInput
 }
 
-func (f *mergeGateRaceGitHub) GetCombinedStatus(_ context.Context, _ github.Repository, ref string) (github.CombinedStatus, error) {
-	f.combinedStatusCalls++
+// recordedStatuses returns the successful writes on ref, oldest first, with
+// each write's ledger index plus one as its ID.
+func (f *mergeGateRaceGitHub) recordedStatuses(ref string) []github.CommitStatus {
 	statuses := make([]github.CommitStatus, 0, len(f.statuses))
 	for i, input := range f.statuses {
 		if i >= len(f.statusSucceeded) || !f.statusSucceeded[i] || input.SHA != ref {
 			continue
 		}
 		statuses = append(statuses, github.CommitStatus{
+			ID:          int64(i + 1),
 			State:       input.State,
 			Context:     input.Context,
 			Description: input.Description,
+			TargetURL:   input.TargetURL,
 		})
 	}
-	return github.CombinedStatus{Statuses: statuses}, nil
+	return statuses
+}
+
+func (f *mergeGateRaceGitHub) GetCombinedStatus(_ context.Context, _ github.Repository, ref string) (github.CombinedStatus, error) {
+	f.combinedStatusCalls++
+	var latest []github.CommitStatus
+	at := map[string]int{}
+	for _, status := range f.recordedStatuses(ref) {
+		if i, ok := at[status.Context]; ok {
+			latest[i] = status
+			continue
+		}
+		at[status.Context] = len(latest)
+		latest = append(latest, status)
+	}
+	return github.CombinedStatus{Statuses: latest}, nil
+}
+
+func (f *mergeGateRaceGitHub) ListCommitStatuses(_ context.Context, _ github.Repository, ref string) ([]github.CommitStatus, error) {
+	f.listStatusCalls++
+	statuses := f.recordedStatuses(ref)
+	slices.Reverse(statuses)
+	return statuses, nil
 }
 
 func (f *mergeGateRaceGitHub) ListCheckRunsForRef(context.Context, github.Repository, string) ([]github.PullRequestCheck, error) {
@@ -1186,6 +1218,9 @@ func (f *mergeGateRaceGitHub) ListCheckRunsForRef(context.Context, github.Reposi
 }
 
 func (f *mergeGateRaceGitHub) CreateCommitStatus(_ context.Context, input github.CommitStatusInput) (github.CommitStatus, error) {
+	if f.beforeStatus != nil {
+		f.beforeStatus(input)
+	}
 	f.statuses = append(f.statuses, input)
 	var err error
 	if len(f.statusErrs) > 0 {
@@ -1193,7 +1228,7 @@ func (f *mergeGateRaceGitHub) CreateCommitStatus(_ context.Context, input github
 		f.statusErrs = f.statusErrs[1:]
 	}
 	f.statusSucceeded = append(f.statusSucceeded, err == nil)
-	return github.CommitStatus{Context: input.Context, State: input.State, Description: input.Description}, err
+	return github.CommitStatus{ID: int64(len(f.statuses)), Context: input.Context, State: input.State, Description: input.Description}, err
 }
 
 func (f *mergeGateRaceGitHub) CompareCommits(context.Context, github.Repository, string, string) (github.CompareResult, error) {
@@ -3605,6 +3640,7 @@ type fakeGitHub struct {
 	recentClosedCalls      int
 	getPullRequestCalls    []int64
 	getPullRequestErr      error
+	issueCommentsErr       error
 }
 
 type postedComment struct {
@@ -3697,6 +3733,9 @@ func (f *fakeGitHub) CloseIssue(context.Context, github.Repository, int64) (gith
 
 func (f *fakeGitHub) ListIssueComments(_ context.Context, _ github.Repository, issueNumber int64) ([]github.IssueComment, error) {
 	f.listIssueCommentsCalls++
+	if f.issueCommentsErr != nil {
+		return nil, f.issueCommentsErr
+	}
 	return append([]github.IssueComment(nil), f.comments[issueNumber]...), nil
 }
 
@@ -3824,6 +3863,10 @@ func (f *fakeGitHub) ListCheckRunsForRef(context.Context, github.Repository, str
 
 func (f *fakeGitHub) CreateCommitStatus(context.Context, github.CommitStatusInput) (github.CommitStatus, error) {
 	return github.CommitStatus{}, errors.New("not implemented")
+}
+
+func (f *fakeGitHub) ListCommitStatuses(context.Context, github.Repository, string) ([]github.CommitStatus, error) {
+	return nil, errors.New("not implemented")
 }
 
 func (f *fakeGitHub) ListPullRequestFiles(context.Context, github.Repository, int64) ([]github.PullRequestFile, error) {

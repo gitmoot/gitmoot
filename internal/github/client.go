@@ -60,6 +60,7 @@ type Client interface {
 	CompareCommits(ctx context.Context, repo Repository, base string, head string) (CompareResult, error)
 	ListPullRequestChecks(ctx context.Context, repo Repository, number int64) ([]PullRequestCheck, error)
 	CreateCommitStatus(ctx context.Context, input CommitStatusInput) (CommitStatus, error)
+	ListCommitStatuses(ctx context.Context, repo Repository, ref string) ([]CommitStatus, error)
 	ListPullRequestFiles(ctx context.Context, repo Repository, number int64) ([]PullRequestFile, error)
 	ListPullRequestCommits(ctx context.Context, repo Repository, number int64) ([]PullRequestCommit, error)
 	ListCompareCommits(ctx context.Context, repo Repository, base string, head string) ([]PullRequestCommit, error)
@@ -426,6 +427,9 @@ type CommitStatusInput struct {
 	Context     string
 	Description string
 	TargetURL   string
+	// Unconditional posts without CreateCommitStatus's duplicate check, for a
+	// caller that has just read the state it is replacing.
+	Unconditional bool
 }
 
 type CommitStatus struct {
@@ -1898,9 +1902,10 @@ func checkBucket(item statusCheckRollupItem) string {
 // state, description and target URL (#3001): the daemon re-asserts the same
 // status on every poll, and each post spent the shared REST quota. The read is
 // of GitHub's current state, never a local memory, so a status another process
-// changed meanwhile is still corrected. A failed read posts as before.
+// changed meanwhile is still corrected. A failed read posts as before. An
+// Unconditional input skips that read: its caller has just read the state.
 func (c *GhClient) CreateCommitStatus(ctx context.Context, input CommitStatusInput) (CommitStatus, error) {
-	if conditionalEnabled() {
+	if conditionalEnabled() && !input.Unconditional {
 		if current, err := c.GetCombinedStatus(ctx, input.Repo, input.SHA); err == nil {
 			for _, existing := range current.Statuses {
 				if existing.Context != input.Context {
@@ -1927,6 +1932,16 @@ func (c *GhClient) CreateCommitStatus(ctx context.Context, input CommitStatusInp
 	}
 	err := c.apiJSON(ctx, true, &status, args...)
 	return status, err
+}
+
+// ListCommitStatuses reads the newest page of a ref's commit statuses, every
+// status ever posted and not only the latest per context, newest first.
+func (c *GhClient) ListCommitStatuses(ctx context.Context, repo Repository, ref string) ([]CommitStatus, error) {
+	var statuses []CommitStatus
+	if err := c.readJSON(ctx, repo, &statuses, endpoint(repo, "commits", ref, "statuses")+"?per_page=100"); err != nil {
+		return nil, err
+	}
+	return statuses, nil
 }
 
 func (c *GhClient) ListPullRequestFiles(ctx context.Context, repo Repository, number int64) ([]PullRequestFile, error) {
