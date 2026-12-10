@@ -69,3 +69,24 @@ func TestInvalidConfigNeverTurnsTheRemoteGatesOff(t *testing.T) {
 		})
 	}
 }
+
+// #3145: a malformed review header still fails the load and applies no
+// policy, but the config it returns keeps saying why no skip applies, so a
+// checks-routed review waiting at the gates reports the broken file.
+func TestMalformedReviewHeaderKeepsTheGateDiagnostic(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.toml")
+	content := "[repos.\"owner/repo\".review]\nchecks_backend = \"remote\"\nchecks_remote_gates = \"skip\"\n[review\n"
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadReviewConfig(Paths{ConfigFile: path})
+	if err == nil {
+		t.Fatal("a malformed review header must still fail the load")
+	}
+	if route, routeErr := cfg.ChecksRoute("owner/repo"); routeErr != nil || route.Enabled() || route.SkipRemoteGates {
+		t.Fatalf("route = %+v, %v; a failed load applies no routing", route, routeErr)
+	}
+	if unreadable := cfg.ChecksRemoteGatesUnreadable(); unreadable == nil || !strings.Contains(unreadable.Error(), "not valid TOML") {
+		t.Fatalf("ChecksRemoteGatesUnreadable = %v; want the broken file reported", unreadable)
+	}
+}

@@ -985,7 +985,9 @@ func LoadReviewConfig(paths Paths) (ReviewConfig, error) {
 		if item.header {
 			section, _ := sectionHeader(item.line)
 			if section == "" && malformedHeaderTargets(item.line, "review") {
-				return ReviewConfig{}, fmt.Errorf("parse review section: missing closing ]")
+				// No policy is applied from a file this broken, but the
+				// reason no skip applies still reaches the gates (#3145).
+				return ReviewConfig{gatesOptOutUnreadable: cfg.gatesOptOutUnreadable}, fmt.Errorf("parse review section: missing closing ]")
 			}
 			repo, inSection = parseReviewSection(section)
 			if inSection && repo != "" {
