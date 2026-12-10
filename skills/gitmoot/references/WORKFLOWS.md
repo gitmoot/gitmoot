@@ -67,9 +67,9 @@ never admitted as "no CI". A repository without CI, or whose CI cannot go
 green on a review head, sets `checks_remote_gates = "skip"`, which turns both
 gates off for that repository alone; `"skip"` is the only value. A config file
 that is not valid TOML never turns the gates off: the skip applies again once
-the file parses, and meanwhile each CI wait or CI refusal of that repository's
-reviews ends with a note that its `checks_remote_gates` line was ignored and
-why. A skip added while a review's CI is read also stops that red or pending
+the file parses, and meanwhile every gate wait or refusal of a checks-routed
+review ends with a note that the file is not valid TOML, so no skip applies.
+A skip added while a review's CI is read also stops that red or pending
 result from failing or holding it.
 
 A review the daemon routes itself (one enqueued without a backend or provider

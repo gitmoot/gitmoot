@@ -21,15 +21,12 @@ func TestInvalidConfigNeverTurnsTheRemoteGatesOff(t *testing.T) {
 	for name, tc := range map[string]struct {
 		table string
 		skip  bool
-		// diagnosed: the dropped line is reported (#3145); a valid file
-		// reports nothing.
-		diagnosed bool
 	}{
 		"a valid assignment skips":                     {table: "checks_remote_gates = \"skip\"\n", skip: true},
-		"an assignment in an invalid file":             {table: "checks_remote_gates = \"skip\"\n" + invalid, diagnosed: true},
+		"an assignment in an invalid file":             {table: "checks_remote_gates = \"skip\"\n" + invalid},
 		"a sample inside a multi-line string":          {table: sample("checks_remote_gates = \"skip\"") + invalid},
 		"a nested key of the same name":                {table: "examples.checks_remote_gates = \"skip\"\n" + invalid},
-		"a duplicate declaration ending in skip":       {table: "checks_remote_gates = \"typo\"\n\"checks_remote_gates\" = \"skip\"\n", diagnosed: true},
+		"a duplicate declaration ending in skip":       {table: "checks_remote_gates = \"typo\"\n\"checks_remote_gates\" = \"skip\"\n"},
 		"a real skip after a sample table header":      {table: sample("[review]") + "checks_remote_gates = \"skip\"\n" + invalid},
 		"a skip sample beside a real non-skip setting": {table: "checks_remote_gates = \"off\"\n" + sample("checks_remote_gates = \"skip\"") + invalid},
 	} {
@@ -55,17 +52,19 @@ func TestInvalidConfigNeverTurnsTheRemoteGatesOff(t *testing.T) {
 			if route.SkipRemoteGates != tc.skip {
 				t.Fatalf("SkipRemoteGates = %v, want %v", route.SkipRemoteGates, tc.skip)
 			}
-			ignored := cfg.ChecksRemoteGatesIgnored("owner/repo")
-			if tc.skip && ignored != nil {
-				t.Fatalf("a valid file reports an ignored opt-out: %v", ignored)
+			// #3145: an invalid file says why no skip applies, naming the
+			// file rather than guessing which line was a real setting, and
+			// stays out of the load error, which would reset the review
+			// policy of every LoadReviewConfig caller.
+			unreadable := cfg.ChecksRemoteGatesUnreadable()
+			if tc.skip != (unreadable == nil) {
+				t.Fatalf("ChecksRemoteGatesUnreadable = %v; want it reported exactly when the file is invalid", unreadable)
 			}
-			if tc.diagnosed && (ignored == nil || !strings.Contains(ignored.Error(), "remote gates stay on")) {
-				t.Fatalf("ChecksRemoteGatesIgnored = %v; want the dropped checks_remote_gates reported", ignored)
+			if unreadable != nil && !strings.Contains(unreadable.Error(), "not valid TOML") {
+				t.Fatalf("ChecksRemoteGatesUnreadable = %v; want it to name the invalid file", unreadable)
 			}
-			// The diagnostic is not a load error: one would reset the review
-			// policy of every LoadReviewConfig caller (#3145).
-			if tc.diagnosed && loadErr != nil {
-				t.Fatalf("LoadReviewConfig error = %v; the dropped opt-out must stay a diagnostic", loadErr)
+			if loadErr != nil && strings.Contains(loadErr.Error(), "remote gates stay on") {
+				t.Fatalf("LoadReviewConfig error = %v; the diagnostic must stay out of it", loadErr)
 			}
 		})
 	}

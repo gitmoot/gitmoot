@@ -315,6 +315,10 @@ type ReviewConfig struct {
 	// It is kept out of the joined load error so it never resets unrelated
 	// review controls; only ReviewLevel returns it.
 	levelMisplaced error
+	// gatesOptOutUnreadable is why no checks_remote_gates = "skip" applies:
+	// the file is not valid TOML. A diagnostic only, never a load error
+	// (ChecksRemoteGatesUnreadable).
+	gatesOptOutUnreadable error
 	// remoteProviderErr and remotePreferErr are why [review] remote_provider
 	// or remote_router_prefer could not be read (#3095). Like levelMisplaced
 	// they stay out of the joined load error: no other review control or
@@ -603,10 +607,6 @@ type reviewPolicyOverride struct {
 	// kept per repository so dispatch refuses reviews of THAT repository
 	// instead of quietly running them locally, while other repositories load.
 	checksErr error
-	// gateOptOutIgnored is why this section's checks_remote_gates line was
-	// not applied: the file is not valid TOML, so the gates stay on
-	// (ChecksRemoteGatesIgnored).
-	gateOptOutIgnored error
 	// carryApprovalAcrossBaseMerge is the #2977 opt-in, nil when undeclared.
 	carryApprovalAcrossBaseMerge *bool
 	// execution is the repository's declared review execution policy (#2364),
@@ -855,13 +855,15 @@ func (c ReviewConfig) ChecksRoute(repo string) (ReviewChecksRoute, error) {
 	return override.checks, nil
 }
 
-// ChecksRemoteGatesIgnored reports why repo's checks_remote_gates line was
-// not applied: the config file is not valid TOML, so the remote gates stay
-// on. It is a diagnostic, never a load error, so an invalid file does not
+// ChecksRemoteGatesUnreadable reports why no repository's
+// checks_remote_gates = "skip" applies: the config file is not valid TOML,
+// so the remote gates stay on until it parses. It names the file, not a
+// repository: no reading of a broken file can tell a real skip from a sample
+// of one. It is a diagnostic, never a load error, so an invalid file does not
 // also reset the review policy every caller of LoadReviewConfig applies
-// (#3145). nil when no line was dropped.
-func (c ReviewConfig) ChecksRemoteGatesIgnored(repo string) error {
-	return c.repos[strings.TrimSpace(repo)].gateOptOutIgnored
+// (#3145). nil when the file parses.
+func (c ReviewConfig) ChecksRemoteGatesUnreadable() error {
+	return c.gatesOptOutUnreadable
 }
 
 // For resolves the effective policy for repo. Risk classification settings remain global;
@@ -976,6 +978,9 @@ func LoadReviewConfig(paths Paths) (ReviewConfig, error) {
 	// spends nothing, until the file parses; the rest of the route still
 	// loads and the parse error is reported as for any invalid file.
 	dropGateOptOut := file.err != nil
+	if dropGateOptOut {
+		cfg.gatesOptOutUnreadable = fmt.Errorf("the config file is not valid TOML (%v), so no %s = %q applies and the remote gates stay on until it parses", file.err, checksRemoteGatesKey, ReviewChecksRemoteGatesSkip)
+	}
 	for _, item := range items {
 		if item.header {
 			section, _ := sectionHeader(item.line)
@@ -1014,11 +1019,6 @@ func LoadReviewConfig(paths Paths) (ReviewConfig, error) {
 			cfg.carryRefused = true
 		}
 		if dropGateOptOut && keyTextNames(item.key, checksRemoteGatesKey) {
-			if repo != "" {
-				override := cfg.repos[repo]
-				override.gateOptOutIgnored = fmt.Errorf("[repos.%q.review] %s was ignored, so the remote gates stay on: the config file is not valid TOML (%v)", repo, checksRemoteGatesKey, file.err)
-				cfg.repos[repo] = override
-			}
 			continue
 		}
 		if repo == "" {

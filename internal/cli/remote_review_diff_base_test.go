@@ -523,18 +523,18 @@ func TestRemoteReviewDiffBaseHEADRefusesARetargetSinceAdmission(t *testing.T) {
 	runDaemonWorkerGit(t, checkout, "clone", origin, checkout)
 	runDaemonWorkerGit(t, checkout, "fetch", "origin", "review-head")
 	const repo = "owner/repo"
-	payload, err := json.Marshal(workflow.JobPayload{Repo: repo, Branch: "review-head", PullRequest: 3145, HeadSHA: head})
-	if err != nil {
-		t.Fatal(err)
-	}
-	job := db.Job{ID: "review-retargeted", Agent: "reviewer", Type: "review", Payload: string(payload)}
 	for name, tc := range map[string]struct {
 		admitted, forge string
-		want            string // the diff base; "" wants the retarget refused
+		// scoped: a follow-up review whose scope is frozen at mainTip; the
+		// admitted target is still checked before that scope is used.
+		scoped bool
+		want   string // the diff base; "" wants the retarget refused
 	}{
 		"the admitted target":                               {admitted: "main", forge: "main", want: mainTip},
 		"a retarget the cached row has not seen":            {admitted: "main", forge: "release"},
 		"a target admitted after the cached row went stale": {admitted: "release", forge: "release", want: releaseTip},
+		"a frozen scope on the admitted target":             {admitted: "main", forge: "main", scoped: true, want: mainTip},
+		"a retarget under a frozen scope":                   {admitted: "main", forge: "release", scoped: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			store := daemonWorkerStore(t)
@@ -546,6 +546,15 @@ func TestRemoteReviewDiffBaseHEADRefusesARetargetSinceAdmission(t *testing.T) {
 				t.Fatalf("UpsertPullRequest: %v", err)
 			}
 			worker := defaultJobWorker(store, io.Discard)
+			request := workflow.JobPayload{Repo: repo, Branch: "review-head", PullRequest: 3145, HeadSHA: head}
+			if tc.scoped {
+				request.ReviewScope = &workflow.ReviewScope{PreviousHeadSHA: mainTip}
+			}
+			payload, err := json.Marshal(request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			job := db.Job{ID: "review-retargeted", Agent: "reviewer", Type: "review", Payload: string(payload)}
 			worker.ReviewAdmissionGitHubFactory = func(string) remoteReviewAdmissionGitHub {
 				return diffBaseForgeStub{pull: github.PullRequest{BaseRef: tc.forge, HeadSHA: head}}
 			}

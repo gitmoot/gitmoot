@@ -572,45 +572,49 @@ func (w jobWorker) remoteReviewDiffBaseHEAD(ctx context.Context, job db.Job, che
 		return "", fmt.Errorf("resolve review head %q: %w", payload.HeadSHA, err)
 	}
 
+	var forgePull *github.PullRequest
+	loadForgePull := func() (github.PullRequest, error) {
+		if forgePull != nil {
+			return *forgePull, nil
+		}
+		repo, err := github.ParseRepository(payload.Repo)
+		if err != nil {
+			return github.PullRequest{}, fmt.Errorf("parse repo for PR #%d: %w", payload.PullRequest, err)
+		}
+		pull, err := w.remoteReviewAdmissionClient(checkout, hostJobSubprocessRunner{}).GetPullRequest(ctx, repo, int64(payload.PullRequest))
+		if err != nil {
+			return github.PullRequest{}, fmt.Errorf("load PR #%d from forge: %w", payload.PullRequest, err)
+		}
+		if strings.TrimSpace(pull.HeadSHA) != head {
+			return github.PullRequest{}, fmt.Errorf("PR #%d head moved from %s to %s", payload.PullRequest, head, pull.HeadSHA)
+		}
+		forgePull = &pull
+		return pull, nil
+	}
+	// The CI verdict that admitted the review read its target's protection,
+	// and a cached row can hide a retarget since then, so an admitted review
+	// takes its target from the forge and is refused when that is no longer
+	// the admitted one. This runs before the diff base is chosen, so a review
+	// with a frozen scope is checked too (#3145).
+	admittedTarget := ""
+	if remoteReviewAdmittedBase(ctx) != "" {
+		forge, err := loadForgePull()
+		if err != nil {
+			return "", err
+		}
+		admittedTarget = strings.TrimSpace(forge.BaseRef)
+		if err := remoteReviewRetargetedSinceAdmission(ctx, admittedTarget); err != nil {
+			return "", err
+		}
+	}
+
 	base := ""
 	if payload.ReviewScope != nil {
 		base = reviewScopeDiffBase(payload.ReviewScope)
 	}
 	if base == "" {
-		var forgePull *github.PullRequest
-		loadForgePull := func() (github.PullRequest, error) {
-			if forgePull != nil {
-				return *forgePull, nil
-			}
-			repo, err := github.ParseRepository(payload.Repo)
-			if err != nil {
-				return github.PullRequest{}, fmt.Errorf("parse repo for PR #%d: %w", payload.PullRequest, err)
-			}
-			pull, err := w.remoteReviewAdmissionClient(checkout, hostJobSubprocessRunner{}).GetPullRequest(ctx, repo, int64(payload.PullRequest))
-			if err != nil {
-				return github.PullRequest{}, fmt.Errorf("load PR #%d from forge: %w", payload.PullRequest, err)
-			}
-			if strings.TrimSpace(pull.HeadSHA) != head {
-				return github.PullRequest{}, fmt.Errorf("PR #%d head moved from %s to %s", payload.PullRequest, head, pull.HeadSHA)
-			}
-			forgePull = &pull
-			return pull, nil
-		}
-		baseBranch := ""
-		if remoteReviewAdmittedBase(ctx) != "" {
-			// The CI verdict that admitted the review read its target's
-			// protection, and a cached row can hide a retarget since then,
-			// so an admitted review takes its target from the forge and is
-			// refused when that is no longer the admitted one (#3145).
-			forge, err := loadForgePull()
-			if err != nil {
-				return "", err
-			}
-			baseBranch = strings.TrimSpace(forge.BaseRef)
-			if err := remoteReviewRetargetedSinceAdmission(ctx, baseBranch); err != nil {
-				return "", err
-			}
-		} else {
+		baseBranch := admittedTarget
+		if baseBranch == "" {
 			pull, err := w.Store.GetPullRequest(ctx, payload.Repo, int64(payload.PullRequest))
 			switch {
 			case err == nil:

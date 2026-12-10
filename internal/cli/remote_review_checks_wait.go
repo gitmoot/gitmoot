@@ -82,17 +82,25 @@ func (s *checksGateWaits) hold(jobID string, generation int64, route workflow.Jo
 }
 
 // prune forgets the waits expired at now and reports whether one of jobs
-// still holds a wait, so a pass with none reads no configuration.
+// still holds a wait, so a pass with none reads no configuration. A set with
+// no waits answers without looking at jobs. It is the pass's one expiry
+// sweep: filter checks only the waits of the jobs it is given.
 func (s *checksGateWaits) prune(jobs []db.Job, now time.Time) bool {
 	if s == nil {
 		return false
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if len(s.waits) == 0 {
+		return false
+	}
 	for id, wait := range s.waits {
 		if !now.Before(wait.until) {
 			delete(s.waits, id)
 		}
+	}
+	if len(s.waits) == 0 {
+		return false
 	}
 	for _, job := range jobs {
 		if _, ok := s.waits[job.ID]; ok {
@@ -102,10 +110,11 @@ func (s *checksGateWaits) prune(jobs []db.Job, now time.Time) bool {
 	return false
 }
 
-// filter drops the jobs still waiting and forgets every wait that no longer
-// applies. obsolete reports whether a payload's wait no longer applies under
-// the current configuration; it is called only for a job whose wait is
-// otherwise still live, and must not block: it runs under the set's lock.
+// filter drops the jobs still waiting and forgets the wait of each listed job
+// that no longer applies, an expired one included. obsolete reports whether a
+// payload's wait no longer applies under the current configuration; it is
+// called only for a job whose wait is otherwise still live, and must not
+// block: it runs under the set's lock.
 func (s *checksGateWaits) filter(jobs []db.Job, now time.Time, obsolete func(workflow.JobPayload) bool) []db.Job {
 	if s == nil {
 		return jobs
@@ -115,15 +124,10 @@ func (s *checksGateWaits) filter(jobs []db.Job, now time.Time, obsolete func(wor
 	if len(s.waits) == 0 {
 		return jobs
 	}
-	for id, wait := range s.waits {
-		if !now.Before(wait.until) {
-			delete(s.waits, id)
-		}
-	}
 	kept := make([]db.Job, 0, len(jobs))
 	for _, job := range jobs {
 		wait, ok := s.waits[job.ID]
-		if ok && s.waiting(job, wait, obsolete) {
+		if ok && now.Before(wait.until) && s.waiting(job, wait, obsolete) {
 			continue
 		}
 		if ok {
