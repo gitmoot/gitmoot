@@ -263,9 +263,10 @@ func inlineNamesKey(datum parser.Datum, key string) bool {
 // ReviewBackgroundPaths is repo's [repos."owner/repo".review] background_paths
 // (#3090): globs whose changes alone are level 2 without asking JEV, while the
 // fixed paths still decide level 3. The repository name matches
-// case-insensitively. A declaration that could not be read, sections in
-// different casing that disagree, or any doubt about the file is an error;
-// the caller then uses none.
+// case-insensitively and trimmed, as the level loader names it (#3116), so a
+// padded spelling is the same repository. A declaration that could not be
+// read, spellings that disagree, or any doubt about the file is an error; the
+// caller then uses none.
 func (c ReviewConfig) ReviewBackgroundPaths(repo string) ([]string, error) {
 	if c.background.err != nil {
 		return nil, c.background.err
@@ -275,14 +276,14 @@ func (c ReviewConfig) ReviewBackgroundPaths(repo string) ([]string, error) {
 	}
 	repo = strings.TrimSpace(repo)
 	for name, err := range c.background.repoErr {
-		if strings.EqualFold(name, repo) {
+		if strings.EqualFold(strings.TrimSpace(name), repo) {
 			return nil, fmt.Errorf("[repos.%q.review] %w", name, err)
 		}
 	}
 	var paths []string
 	declared := ""
 	for name, globs := range c.background.repos {
-		if !strings.EqualFold(name, repo) {
+		if !strings.EqualFold(strings.TrimSpace(name), repo) {
 			continue
 		}
 		if declared != "" && !slices.Equal(paths, globs) {
