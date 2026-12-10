@@ -191,7 +191,21 @@ what it streamed and fails with "the captured output is incomplete" rather
 than return output with a hole in it; so does a command streaming live output.
 A command whose copy cannot be written exits 125 ("could not keep a copy of
 this command's output"). A review the window could not save fails as before;
-re-run it.
+re-run it, unless it ran on AnySandbox (below).
+
+A review on AnySandbox that loses its run before producing a result is
+requeued once on E2B: its stream dropped (`INTERNAL_ERROR` or `GOAWAY`), the
+backing cloud reported its sandbox dead (`lizard: unavailable`), or a reattach
+met a cloud that does not implement it (Lizard answers Connect with
+`unimplemented`, so the reattach above never saves a review there). The job
+goes back to the queue as a new attempt pinned to E2B, without the router
+preference: neither `remote_provider` nor `checks_provider` sends it back, and
+a checks route keeps its template and upload policy. The job records a
+`remote_review_provider_fallback` event, and the retried prompt tells the
+reviewer its previous attempt stopped for an operational reason. A second loss,
+now on E2B, fails the job. A review that timed out, failed on its own turn,
+or already produced output is never requeued this way. The template a checks
+route names must exist on E2B too, or the requeued review fails to start.
 
 ### A different model for later review rounds
 

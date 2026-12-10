@@ -815,6 +815,13 @@ func (w jobWorker) deferOperationalBlockerPreTerminal(ctx context.Context, jobID
 	if err != nil {
 		return false, nil
 	}
+	// An AnySandbox review whose provider lost the run moves to E2B once
+	// (#3132). Checked before the classifier so a loss whose text also carries
+	// a generic transient signature cannot be requeued on the same provider,
+	// where remote admission refuses a generation nothing sanctioned.
+	if requeued, err := w.requeueRemoteReviewOnE2B(ctx, latest, payload, cause); requeued || err != nil {
+		return requeued, err
+	}
 	classification, ok := classifyOperationalBlocker(cause, time.Now().UTC())
 	if !ok {
 		return false, nil

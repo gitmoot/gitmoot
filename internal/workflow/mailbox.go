@@ -422,7 +422,16 @@ type JobPayload struct {
 	// its stored shape cannot tell "--exec-provider e2b" from no provider, so
 	// it keeps the routing base gave it.
 	ExecProviderIntent string `json:"exec_provider_intent,omitempty"`
-	PolicyRoutedReview bool   `json:"policy_routed_review,omitempty"`
+	// ExecProviderFallback is the provider a remote review was moved to after
+	// its own provider lost a run that had not produced a result (#3132): an
+	// AnySandbox stream that dropped, a sandbox the router reported dead, or a
+	// reattach the provider does not implement. Only "e2b" is written. It
+	// replaces the review's provider, router preference and checks-route
+	// provider for every later lifecycle of the job, so neither the [review]
+	// remote_provider default nor a checks_provider routes it back, and it is
+	// what makes the requeue happen at most once.
+	ExecProviderFallback string `json:"exec_provider_fallback,omitempty"`
+	PolicyRoutedReview   bool   `json:"policy_routed_review,omitempty"`
 	// ReviewChecksRouted marks a review its repository's checks_backend routed
 	// remote (#2316): admission skips the CI-green and stale-head gates, and a
 	// full provider cap returns it to the queue instead of failing it.
