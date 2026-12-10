@@ -480,14 +480,16 @@ a comment or another table never turns it off.
    again on each poll and merges once that turns green. When a pull request
    the daemon has seen open merges or closes (inside Gitmoot or not), a
    subsequent eligible poll turns any `gitmoot/merge-gate` or
-   `gitmoot/review-level` still pending on its final head into success ("pull
-   request merged") or failure ("pull request closed without merging"); a
-   status already settled is left as it is. A poll settles at most 20 closed
-   pull requests. Each waits 10 minutes of quiet first: 10 minutes since the
-   closure, and 10 minutes since any job naming the pull request or its head
-   ended, with no such job queued or running, so a verdict posted late still
-   stands. Statuses belong to the commit, so while another open pull request
-   has the same head the settlement also waits until none does.
+   `gitmoot/review-level` still pending on its final head into `error` ("pull
+   request merged; gitmoot stopped tracking this head", or "closed"). Never
+   success: statuses belong to the commit, so a later pull request at the same
+   head must not inherit a pass; Gitmoot posts afresh when it evaluates that
+   pull request. A status already settled is left as it is. A poll settles at
+   most 20 closed pull requests. Each waits 10 minutes of quiet first: 10
+   minutes since the closure, and 10 minutes since any job naming the pull
+   request or its head ended or blocked, with no such job queued or running,
+   so a verdict posted late still stands. While another open pull request has
+   the same head the settlement also waits until none does.
 6. If the pull request stops moving between steps (no CI on the head, red CI,
    a level 3 head nobody asked to review, green but unmerged, a forgotten
    draft), `gitmoot pr stalled --repo owner/repo` names the state, the owning

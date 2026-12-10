@@ -326,7 +326,8 @@ func (d Daemon) PollOnce(ctx context.Context) error {
 	// Right after the listing, before any step that can end this poll early,
 	// so a pull request seen open is settled even if it closes before the next
 	// poll that gets this far (#3159).
-	if err := d.watchOpenPullRequestStatuses(ctx, pulls); err != nil && firstErr == nil {
+	statusWatched, err := d.watchOpenPullRequestStatuses(ctx, pulls)
+	if err != nil && firstErr == nil {
 		firstErr = err
 	}
 	if d.OnOpenPullRequests != nil {
@@ -525,7 +526,7 @@ func (d Daemon) PollOnce(ctx context.Context) error {
 	}
 	// After the reconcilers above, so a terminal status the gate posts for a
 	// closed pull request lands first and is left as it is (#3159).
-	if err := d.settleClosedPullRequestStatuses(ctx, pulls); err != nil && firstErr == nil {
+	if err := d.settleClosedPullRequestStatuses(ctx, pulls, statusWatched); err != nil && firstErr == nil {
 		firstErr = err
 	}
 	if d.WatchIssues {

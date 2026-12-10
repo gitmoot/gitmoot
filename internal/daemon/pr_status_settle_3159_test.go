@@ -69,9 +69,9 @@ func (f settleFixture) postedAfter(n int) []github.CommitStatusInput {
 
 // #3159: local-image-studio#80. The gate went pending on review-level, the
 // pull request merged outside gitmoot, and nothing settled the gate. Once the
-// daemon sees it leave the open listing it posts success on every gitmoot
-// context still pending at the final head, leaves a settled one alone, and
-// never reads the pull request again.
+// daemon sees it leave the open listing it posts error (never success) on
+// every gitmoot context still pending at the final head, leaves a settled one
+// alone, and never reads the pull request again.
 func TestPollOnceSettlesPendingGitmootStatusesWhenAPullRequestMerges3159(t *testing.T) {
 	f := newSettleFixture(t)
 	f.poll()
@@ -83,9 +83,9 @@ func TestPollOnceSettlesPendingGitmootStatusesWhenAPullRequestMerges3159(t *test
 	f.leave(true)
 	f.poll()
 	posted := f.postedAfter(seeded)
-	if len(posted) != 1 || posted[0].Context != workflow.GitmootMergeGateContext || posted[0].State != "success" ||
+	if len(posted) != 1 || posted[0].Context != workflow.GitmootMergeGateContext || posted[0].State != "error" ||
 		posted[0].SHA != "h80" || posted[0].Description != settledMergedDescription {
-		t.Fatalf("posted %+v; want one merge-gate success %q at h80, nothing for review-level or external CI", posted, settledMergedDescription)
+		t.Fatalf("posted %+v; want one merge-gate error %q at h80, nothing for review-level or external CI", posted, settledMergedDescription)
 	}
 
 	reads, combined := len(f.client.getPullRequestCalls), f.client.combinedStatusCalls
@@ -94,6 +94,25 @@ func TestPollOnceSettlesPendingGitmootStatusesWhenAPullRequestMerges3159(t *test
 	if len(f.postedAfter(seeded)) != 1 || len(f.client.getPullRequestCalls) != reads || f.client.combinedStatusCalls != combined {
 		t.Fatalf("later polls posted %+v with %d pull and %d status reads; want nothing more and no reads",
 			f.postedAfter(seeded), len(f.client.getPullRequestCalls)-reads, f.client.combinedStatusCalls-combined)
+	}
+}
+
+// #3159 review P1 (round 4): statuses belong to the commit, so a settlement
+// must not leave a passing gate or review level for a later pull request that
+// reuses the head and was never reviewed.
+func TestPollOnceSettlementNeverPassesALaterPullRequestAtTheSameHead3159(t *testing.T) {
+	f := newSettleFixture(t)
+	f.poll()
+	f.status(workflow.GitmootMergeGateContext, "pending")
+	f.status(workflow.GitmootReviewLevelContext, "pending")
+	f.leave(true)
+	f.poll()
+	f.client.pulls = []github.PullRequest{{Number: 82, State: "open", HeadRef: "feature", BaseRef: "release", HeadSHA: "h80"}}
+	f.poll()
+	for _, context := range settledStatusContexts {
+		if got := f.latest(context); got.State == "success" || got.State == "pending" {
+			t.Fatalf("%s is %+v for open #82 at the merged head; want a non-passing terminal state", context, got)
+		}
 	}
 }
 
@@ -122,8 +141,8 @@ func TestPollOnceSettlesPendingGitmootStatusesWhenAPullRequestCloses3159(t *test
 				t.Fatalf("posted %+v; want terminal states on %v", posted, test.want)
 			}
 			for i, status := range posted {
-				if status.Context != test.want[i] || status.State != "failure" || status.Description != settledClosedDescription {
-					t.Fatalf("posted %+v; want failure %q on %v", posted, settledClosedDescription, test.want)
+				if status.Context != test.want[i] || status.State != "error" || status.Description != settledClosedDescription {
+					t.Fatalf("posted %+v; want error %q on %v", posted, settledClosedDescription, test.want)
 				}
 			}
 		})
@@ -150,7 +169,7 @@ func TestPollOnceKeepsWatchingAPullRequestItCouldNotSettle3159(t *testing.T) {
 	f.client.getPullRequestErr = nil
 	f.poll()
 	posted := f.postedAfter(seeded)
-	if len(posted) != 1 || posted[0].Context != workflow.GitmootReviewLevelContext || posted[0].State != "success" ||
+	if len(posted) != 1 || posted[0].Context != workflow.GitmootReviewLevelContext || posted[0].State != "error" ||
 		!strings.Contains(posted[0].Description, "merged") {
 		t.Fatalf("posted %+v; want the review-level settled as merged once the read succeeds", posted)
 	}
@@ -283,6 +302,36 @@ func TestPollOnceDefersSettlingAHeadAJobOnAnotherPullRequestNames3159(t *testing
 	}
 }
 
+// #3159 review P2 (round 4): a review that just turned blocked still posts its
+// pending result, and a job naming the repository in another case is the same
+// repository's; both hold the settlement.
+func TestPollOnceDefersSettlingForBlockedAndDifferentlyCasedJobs3159(t *testing.T) {
+	for name, job := range map[string]struct{ repo, state string }{
+		"freshly blocked":      {repo: "jerryfane/local-image-studio", state: string(workflow.JobBlocked)},
+		"repo in another case": {repo: "JerryFane/Local-Image-Studio", state: string(workflow.JobRunning)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			f := newSettleFixture(t)
+			f.poll()
+			f.status(workflow.GitmootReviewLevelContext, "pending")
+			seeded := len(f.client.statuses)
+			payload := fmt.Sprintf(`{"repo":%q,"pull_request":80,"head_sha":"h80"}`, job.repo)
+			if err := f.daemon.Store.CreateJob(ctx, db.Job{ID: "review-80", Agent: "reviewer", Type: "review", State: string(workflow.JobRunning), Payload: payload}); err != nil {
+				t.Fatal(err)
+			}
+			if err := f.daemon.Store.UpdateJobState(ctx, "review-80", job.state); err != nil {
+				t.Fatal(err)
+			}
+			f.leave(false)
+			f.poll()
+			if posted := f.postedAfter(seeded); len(posted) != 0 {
+				t.Fatalf("posted %+v while a %s job names the pull request; want nothing", posted, name)
+			}
+		})
+	}
+}
+
 // #3159 round 3: a closure younger than settleQuietPeriod is not settled yet,
 // so a verdict posted around the merge lands first.
 func TestPollOnceWaitsOutTheQuietPeriodAfterAClosure3159(t *testing.T) {
@@ -299,7 +348,7 @@ func TestPollOnceWaitsOutTheQuietPeriodAfterAClosure3159(t *testing.T) {
 	}
 	f.daemon.Now = nil
 	f.poll()
-	if got := f.latest(workflow.GitmootReviewLevelContext); got.State != "success" {
+	if got := f.latest(workflow.GitmootReviewLevelContext); got.State != "error" {
 		t.Fatalf("review-level is %+v once the quiet period passed; want it settled", got)
 	}
 }
@@ -319,7 +368,7 @@ func TestPollOnceSettlesAPullRequestWhoseListingPollEndedEarly3159(t *testing.T)
 	f.leave(true)
 	f.poll()
 	posted := f.postedAfter(seeded)
-	if len(posted) != 1 || posted[0].Context != workflow.GitmootReviewLevelContext || posted[0].State != "success" {
+	if len(posted) != 1 || posted[0].Context != workflow.GitmootReviewLevelContext || posted[0].State != "error" {
 		t.Fatalf("posted %+v; want review-level settled as merged", posted)
 	}
 }
@@ -334,14 +383,14 @@ func TestPollOnceSettlesEveryContextItCanWrite3159(t *testing.T) {
 	f.client.statusErrs = []error{errors.New("HTTP 422: too many statuses")}
 	f.leave(false)
 	f.poll()
-	if got := f.latest(workflow.GitmootReviewLevelContext); got.State != "failure" {
+	if got := f.latest(workflow.GitmootReviewLevelContext); got.State != "error" {
 		t.Fatalf("review-level is %+v after the merge-gate write was refused; want it settled", got)
 	}
 	if got := f.latest(workflow.GitmootMergeGateContext); got.State != "pending" {
 		t.Fatalf("merge-gate is %+v; want it still pending after the refused write", got)
 	}
 	f.poll()
-	if got := f.latest(workflow.GitmootMergeGateContext); got.State != "failure" {
+	if got := f.latest(workflow.GitmootMergeGateContext); got.State != "error" {
 		t.Fatalf("merge-gate is %+v; want it settled on the next poll", got)
 	}
 }
@@ -369,7 +418,7 @@ func TestPollOnceReachesEveryClosedPullRequestPastOnesThatKeepFailing3159(t *tes
 	f.poll()
 	for number := 21; number <= 30; number++ {
 		combined, _ := f.client.GetCombinedStatus(context.Background(), f.daemon.Repo, fmt.Sprintf("h%d", number))
-		if status, _ := latestStatusForContext(combined.Statuses, workflow.GitmootReviewLevelContext); status.State != "success" {
+		if status, _ := latestStatusForContext(combined.Statuses, workflow.GitmootReviewLevelContext); status.State != "error" {
 			t.Fatalf("#%d review-level is %+v after two polls; want it settled past the failing backlog", number, status)
 		}
 	}
