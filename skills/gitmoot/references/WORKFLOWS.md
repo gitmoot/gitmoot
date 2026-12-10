@@ -586,4 +586,20 @@ gitmoot message reply <id> "done"
 
 Keep the message ids you still owe an answer in your handoff notes. A message
 you send to a busy role stays `queued` until it can take it; you get one notice
-if it waits more than 15 minutes.
+if it waits more than 3 minutes, naming the reason (e.g. `notification
+deferred: draft` or `dialog`). Never twice for one message, and never while
+the recipient is unregistered or has no seat.
+
+To have a coordinator also hear about every held message, name its role in
+`[org]`:
+
+```toml
+[org]
+held_wake_watcher = "jarvis"
+```
+
+That role gets one copy of each notice, at the same moment as the sender. It
+gets none for a message it sent or one sent to it. A name that is not a
+registered role does not stop config from loading: the copy is skipped and the
+daemon logs a warning. Binaries older than this key reject it, so add it only
+after the daemon and the dashboard both run a build that knows it.
