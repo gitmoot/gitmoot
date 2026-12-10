@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -173,10 +174,11 @@ func TestRestoreQueuedPoolIsolationLosesToAClaimAndUndoesOnlyTheAppendedNote(t *
 	}
 }
 
-// #3048 review round 11: an admission refusal decided on a snapshot whose
-// derived route a dispatch scan has since removed is obsolete; the review
-// stays queued for selection instead of failing at the same generation.
-func TestAdmissionRefusalAfterRouteReturnsToLocalLeavesReviewQueued(t *testing.T) {
+// #3048 review round 11: a checks refusal decided on a snapshot whose derived
+// route a dispatch scan has since removed is obsolete; the review stays
+// queued for selection, untouched, instead of failing at the same
+// generation.
+func TestChecksRefusalAfterRouteReturnsToLocalLeavesReviewQueued(t *testing.T) {
 	const jobID = "routed-review"
 	ctx := context.Background()
 	routed, err := json.Marshal(workflow.JobPayload{Repo: "owner/repo", ReviewChecksRouted: true, ReviewChecksRouteDerived: true, ExecProvider: config.RemoteExecProviderE2B})
@@ -199,7 +201,7 @@ func TestAdmissionRefusalAfterRouteReturnsToLocalLeavesReviewQueued(t *testing.T
 		t.Fatal(err)
 	}
 	w := jobWorker{Store: store, ConfigHome: t.TempDir()}
-	refusal := newRemoteReviewRefusal(remoteReviewAvoidedCIPending, "ci pending")
+	refusal := newRemoteReviewGateRefusal(remoteReviewAvoidedCIPending, "ci pending")
 	if err := w.recordRemoteReviewAdmissionRefusal(ctx, snapshot, refusal); err != nil {
 		t.Fatalf("refusal: %v", err)
 	}
@@ -209,6 +211,74 @@ func TestAdmissionRefusalAfterRouteReturnsToLocalLeavesReviewQueued(t *testing.T
 	}
 	if stored.State != string(workflow.JobQueued) || stored.Payload != string(local) {
 		t.Fatalf("job = %s %s; want the local review left queued and untouched", stored.State, stored.Payload)
+	}
+}
+
+// #3048 review rounds 13-15: a checks wait belongs to the route admission
+// refused. Anything that decided the refusal changing ends it on the next
+// listing: the generation, the provider, the upload policy, the head, the
+// route itself, the gate policy, or the retry time passing. Fields outside
+// the route, such as a pool-isolation worktree, keep it.
+func TestChecksGateWaitEndsWhenItsRouteChanges(t *testing.T) {
+	const jobID = "routed-review"
+	now := time.Date(2026, 12, 10, 4, 0, 0, 0, time.UTC)
+	base := workflow.JobPayload{Repo: "owner/repo", HeadSHA: strings.Repeat("a", 40), ReviewChecksRouted: true, ReviewChecksRouteDerived: true, ExecProvider: config.RemoteExecProviderE2B}
+	job := func(t *testing.T, payload workflow.JobPayload, generation int64) db.Job {
+		t.Helper()
+		encoded, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return db.Job{ID: jobID, Type: "review", State: string(workflow.JobQueued), Payload: string(encoded), LifecycleGeneration: generation}
+	}
+	never := func(workflow.JobPayload) bool { return false }
+	isolated := base
+	isolated.WorktreePath, isolated.ReadOnlySeat = "/tmp/pool-isolation-worktree", true
+	otherProvider := base
+	otherProvider.ExecProvider = config.RemoteExecProviderAnySandbox
+	otherUpload := base
+	otherUpload.ReviewChecksUpload = config.ReviewChecksUploadMergedTree
+	otherHead := base
+	otherHead.HeadSHA = strings.Repeat("b", 40)
+	local := workflow.JobPayload{Repo: "owner/repo", HeadSHA: base.HeadSHA}
+	for _, tc := range []struct {
+		name       string
+		listed     workflow.JobPayload
+		generation int64
+		at         time.Time
+		skipped    func(workflow.JobPayload) bool
+		waiting    bool
+	}{
+		{name: "same route", listed: base, at: now, skipped: never, waiting: true},
+		{name: "same route, isolated", listed: isolated, at: now, skipped: never, waiting: true},
+		{name: "next generation", listed: base, generation: 1, at: now, skipped: never},
+		{name: "other provider", listed: otherProvider, at: now, skipped: never},
+		{name: "other upload policy", listed: otherUpload, at: now, skipped: never},
+		{name: "other head", listed: otherHead, at: now, skipped: never},
+		{name: "route removed", listed: local, at: now, skipped: never},
+		{name: "gates skipped", listed: base, at: now, skipped: func(workflow.JobPayload) bool { return true }},
+		{name: "retry time passed", listed: base, at: now.Add(diskGuardCIPendingRetryInterval), skipped: never},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			waits := newChecksGateWaits()
+			waits.hold(jobID, 0, base, now.Add(diskGuardCIPendingRetryInterval))
+			kept := waits.filter([]db.Job{job(t, tc.listed, tc.generation)}, tc.at, tc.skipped)
+			if waiting := len(kept) == 0; waiting != tc.waiting {
+				t.Fatalf("waiting = %v, want %v", waiting, tc.waiting)
+			}
+			if !tc.waiting {
+				// An ended wait is forgotten: the same review listed again
+				// on its original route is selectable.
+				if kept := waits.filter([]db.Job{job(t, base, 0)}, now, never); len(kept) != 1 {
+					t.Fatal("ended wait still holds the review")
+				}
+			}
+		})
+	}
+	var nilWaits *checksGateWaits
+	nilWaits.hold(jobID, 0, base, now.Add(time.Hour))
+	if kept := nilWaits.filter([]db.Job{job(t, base, 0)}, now, never); len(kept) != 1 {
+		t.Fatal("a nil wait set held the review")
 	}
 }
 
