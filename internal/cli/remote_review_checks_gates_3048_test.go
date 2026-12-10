@@ -595,6 +595,21 @@ func TestChecksRoutedReviewKeepsTheRemoteGates(t *testing.T) {
 		}
 	})
 
+	// A pending check listed before a failed one: the refusal is red CI,
+	// and its detail names the failed check, not the pending one.
+	t.Run("red CI names the failed check, not an earlier pending one", func(t *testing.T) {
+		ci := classifyRemoteReviewChecks([]github.PullRequestCheck{
+			{Name: "e2e (tagged)", State: "in_progress", Bucket: "pending"},
+			{Name: "build / vet / test", State: "failure", Bucket: "fail"},
+		}, nil)
+		if ci.green || ci.pendingOnly {
+			t.Fatalf("classified %+v; want red CI, not pending only", ci)
+		}
+		if !strings.Contains(ci.detail, `"build / vet / test" is fail`) || strings.Contains(ci.detail, "e2e") {
+			t.Fatalf("detail = %q; want it to name the failed check only", ci.detail)
+		}
+	})
+
 	// #3133 r3: a route that no longer resolves ends the wait, so the next
 	// delivery reaches the worker, which refuses it with the route's error.
 	t.Run("a wait ends when its route stops resolving", func(t *testing.T) {
