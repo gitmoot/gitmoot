@@ -83,7 +83,8 @@ func TestRemoteExecWithLiveOutputFailsOnADetachedStream(t *testing.T) {
 // lost usage records it had already emitted).
 func TestCaptureWrapperStreamsWhileTheCommandRuns(t *testing.T) {
 	t.Setenv("TMPDIR", t.TempDir())
-	cmd := exec.Command("sh", "-c", captureExecScript, "gitmoot-exec", rand.Text(), "sh", "-c", "echo usage-row; sleep 8")
+	wrapped := captureExecRequest(e2b.StartRequest{Name: "sh", Args: []string{"-c", "echo usage-row; sleep 8"}}, rand.Text())
+	cmd := exec.Command(wrapped.Name, wrapped.Args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -138,24 +139,26 @@ func TestRemoteExecKeepsStreamedOutputWhenTheStreamCannotBeRecovered(t *testing.
 	}
 }
 
-// A copy the wrapper could not write fails the command with exit 125 and is
-// never marked complete, so a replay refuses it rather than replace output
-// that streamed whole with a short copy (#3049 review round 3).
+// A copy the wrapper could not write is never marked complete, so a replay
+// refuses it rather than replace output that streamed whole with a short copy
+// (#3049 review round 3), and it never changes the command's own result: the
+// stream was whole, so the command reports its own status (#3052).
 func TestCaptureWrapperNeverMarksAShortCopyComplete(t *testing.T) {
 	tmp := t.TempDir()
 	t.Setenv("TMPDIR", tmp)
 	const id = "SHORTCOPY"
 	dir := filepath.Join(tmp, "gitmoot-exec-"+id)
-	if err := os.MkdirAll(filepath.Join(dir, "out"), 0o700); err != nil { // tee cannot open out
+	if err := os.MkdirAll(filepath.Join(dir, "out"), 0o700); err != nil { // the copy cannot open out
 		t.Fatal(err)
 	}
 	var stdout, stderr bytes.Buffer
-	cmd := exec.Command("sh", "-c", captureExecScript, "gitmoot-exec", id, "echo", "usage-row")
+	wrapped := captureExecRequest(e2b.StartRequest{Name: "sh", Args: []string{"-c", "echo usage-row; exit 4"}}, id)
+	cmd := exec.Command(wrapped.Name, wrapped.Args...)
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	err := cmd.Run()
 	var exit *exec.ExitError
-	if !errors.As(err, &exit) || exit.ExitCode() != 125 || !strings.Contains(stderr.String(), "could not keep a copy") {
-		t.Fatalf("wrapper = %v, stderr %q; want exit 125 naming the copy", err, stderr.String())
+	if !errors.As(err, &exit) || exit.ExitCode() != 4 || stderr.String() != "" {
+		t.Fatalf("wrapper = %v, stderr %q; want the command's own exit 4 and nothing added to its stderr", err, stderr.String())
 	}
 	if stdout.String() != "usage-row\n" {
 		t.Fatalf("wrapper streamed %q; want the row streamed whole", stdout.String())
@@ -229,7 +232,9 @@ func TestRemoteExecKeepsTheCallersEnvironment(t *testing.T) {
 			var starts [][]string
 			harness.mu.Lock()
 			harness.dropStart = func(args []string) bool {
-				starts = append(starts, slices.Clone(args))
+				if !slices.Contains(args, "gitmoot-retire") {
+					starts = append(starts, slices.Clone(args))
+				}
 				return false
 			}
 			harness.mu.Unlock()

@@ -214,8 +214,11 @@ their stdout and stderr inside the sandbox, and a reattached command is
 answered from that copy. A command whose copy is missing or incomplete keeps
 what it streamed and fails with "the captured output is incomplete" rather
 than return output with a hole in it; so does a command streaming live output.
-A command whose copy cannot be written exits 125 ("could not keep a copy of
-this command's output"). A review the window could not save fails as before;
+A copy that cannot be written never changes a command's result; it only means
+a later drop cannot be repaired. The copy is bounded (a command's
+`MaxOutputBytes` tail, else 64 MiB per stream, past which it is incomplete)
+and removed once Gitmoot has the output. A review the window could not save
+fails as before;
 re-run it, unless it ran on AnySandbox (below).
 
 A review on AnySandbox whose reviewer process the cloud loses is requeued once
