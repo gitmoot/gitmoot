@@ -16,19 +16,22 @@ import (
 	"github.com/gitmoot/gitmoot/internal/config"
 	"github.com/gitmoot/gitmoot/internal/db"
 	"github.com/gitmoot/gitmoot/internal/execbackend"
+	"github.com/gitmoot/gitmoot/internal/execbackend/e2b"
 	"github.com/gitmoot/gitmoot/internal/workflow"
 )
 
 // Provider-loss texts measured on failed AnySandbox reviews in the 24h Lizard
-// trial (#3132): the envd client's rendering of each, as the delivery error
-// carried it.
+// trial (#3132).
 const (
 	providerLossStreamDrop = `read envd Start stream: stream error: stream ID 69; INTERNAL_ERROR; received from peer`
-	providerLossGoaway     = `read envd Start stream: http2: server sent GOAWAY and closed the connection; LastStreamID=69, ErrCode=NO_ERROR, debug=""`
 	providerLossTerminated = `envd Start terminal error: {"error":{"code":"unavailable","message":"lizard: unavailable: terminated"}}`
-	providerLossStatus     = `envd Start terminal error: {"error":{"code":"unavailable","message":"lizard: unavailable: detached status check in bronze-mammal-qn89 returned unexpected output"}}`
-	providerLossConnect    = `envd Connect terminal error: {"error":{"code":"unimplemented","message":"process.Process/Connect is not supported by AnySandbox"}}`
 )
+
+// providerLost is the error the envd client returns for a process the
+// provider lost.
+func providerLost(reason string, err error) error {
+	return &e2b.ProviderLostError{Reason: reason, Err: err}
+}
 
 // providerLossBackend is a fake remote provider whose sandboxes provision and
 // sync, and whose agent command (the reviewer's script) fails with the n-th
@@ -130,7 +133,7 @@ func (f *producerReviewFixture) runAndReload(t *testing.T) (state string, genera
 // admission grants that generation its cloud attempt and the next provision
 // is E2B, with no router preference. A second drop, on E2B, fails the job.
 func TestAnySandboxReviewStreamDropRequeuesOnceOnE2B3132(t *testing.T) {
-	drop := errors.New(providerLossStreamDrop)
+	drop := providerLost(e2b.ProviderLostStreamDropped, errors.New(providerLossStreamDrop))
 	f, backend := newProviderLossFixture(t, drop, drop)
 
 	state, generation, payload := f.runAndReload(t)
@@ -143,7 +146,7 @@ func TestAnySandboxReviewStreamDropRequeuesOnceOnE2B3132(t *testing.T) {
 	}
 	_, _, events := f.jobAndEvents(t)
 	if fallbacks := eventsOfKind(events, remoteReviewProviderFallbackEventKind); len(fallbacks) != 1 ||
-		!strings.Contains(fallbacks[0].Message, "lifecycle_generation=1") || !strings.Contains(fallbacks[0].Message, "anysandbox (router_prefer=lizard)") {
+		!strings.HasPrefix(fallbacks[0].Message, "lifecycle_generation=1; ") || !strings.Contains(fallbacks[0].Message, "anysandbox (router_prefer=lizard)") {
 		t.Fatalf("%s events = %+v; want one naming anysandbox and lifecycle_generation=1", remoteReviewProviderFallbackEventKind, fallbacks)
 	}
 	if hasJobEvent(events, string(workflow.JobFailed)) {
@@ -181,9 +184,10 @@ func TestAnySandboxReviewStreamDropRequeuesOnceOnE2B3132(t *testing.T) {
 }
 
 // #3132: a review that failed on its own time, or on its own turn, is never
-// moved to another provider. A typed deadline and a turn error fail the job;
-// a deadline that reached the error only as text keeps AnySandbox whatever
-// the generic blocker path then does with it.
+// moved to another provider, and neither is one whose output merely names a
+// provider loss: only the envd client's typed error counts. A typed deadline
+// and a turn error fail the job; the others keep AnySandbox whatever the
+// generic blocker path then does with them.
 func TestAnySandboxReviewFailureThatIsNotAProviderLossIsNotRetried3132(t *testing.T) {
 	for _, test := range []struct {
 		name      string
@@ -192,7 +196,8 @@ func TestAnySandboxReviewFailureThatIsNotAProviderLossIsNotRetried3132(t *testin
 	}{
 		{name: "deadline", cause: fmt.Errorf("read envd Start stream: %w", context.DeadlineExceeded), wantState: string(workflow.JobFailed)},
 		{name: "omp turn error", cause: errors.New("omp turn failed (stopReason error): the model refused the request"), wantState: string(workflow.JobFailed)},
-		{name: "deadline as text", cause: errors.New("read envd Start stream: stream error: stream ID 69; INTERNAL_ERROR; context deadline exceeded")},
+		{name: "provider loss text in stderr", cause: errors.New("exit status 1: " + providerLossTerminated)},
+		{name: "provider loss cut by the deadline", cause: providerLost(e2b.ProviderLostStreamDropped, fmt.Errorf("read envd Start stream: %w", context.DeadlineExceeded))},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			f, backend := newProviderLossFixture(t, test.cause)
@@ -251,23 +256,46 @@ func TestTheRemoteProviderDefaultLeavesAFallenBackReviewOnE2B3132(t *testing.T) 
 	}
 }
 
-// #3132: every measured provider-loss shape is recognised, and neither a
-// generic transport failure nor a refused model is.
-func TestRemoteProviderLostMessage3132(t *testing.T) {
-	for _, text := range []string{providerLossStreamDrop, providerLossGoaway, providerLossTerminated, providerLossStatus, providerLossConnect} {
-		if !remoteProviderLostMessage("delivery failed: omp stream ended without an agent_end event: the CLI died mid-stream or its --mode=json envelope changed: " + text) {
-			t.Errorf("not recognised as a provider loss: %s", text)
-		}
+// #3132 review: a review that fell back to E2B follows a route an operator
+// has since moved to another provider. A route derived from the repository
+// takes the new provider; one fixed at dispatch is refused for re-dispatch.
+// Neither is run on E2B.
+func TestAFallenBackReviewFollowsARouteMovedToSandboxd3132(t *testing.T) {
+	sandboxdKey := t.TempDir() + "/sandboxd.key"
+	if err := os.WriteFile(sandboxdKey, []byte("sandboxd-test-key-0123456789"), 0o600); err != nil {
+		t.Fatal(err)
 	}
-	for _, text := range []string{
-		`envd Start terminal error: {"error":{"code":"internal"}}`,
-		`envd Connect terminal error: {"error":{"code":"not_found","message":"process 42 not found"}}`,
-		`read envd Start stream: unexpected EOF`,
-		`stream error: stream ID 69; INTERNAL_ERROR; received from peer`,
-		`omp turn failed (stopReason error): Provider stream stalled while waiting for the next event`,
-	} {
-		if remoteProviderLostMessage(text) {
-			t.Errorf("recognised as a provider loss: %s", text)
-		}
+	sandboxdRoute := "\n[remote_exec.sandboxd]\napi_key_file = \"" + sandboxdKey + "\"\ntemplate = \"review-arm64\"\nbase_url = \"https://sandboxd.example:8443\"\nenvd_base_url = \"https://sandboxd.example:8443\"\nmax_concurrent = 1\ncost_max_reserved_usd = 5.0\ncost_per_attempt_usd = 0.5\n" +
+		"\n[repos.\"owner/repo\".review]\nchecks_backend = \"remote\"\nchecks_provider = \"sandboxd\"\n"
+	for _, derived := range []bool{true, false} {
+		t.Run(fmt.Sprintf("derived=%v", derived), func(t *testing.T) {
+			f := newRouterPreferFixture(t)
+			payload, err := daemonJobPayload(f.job)
+			if err != nil {
+				t.Fatal(err)
+			}
+			job, payload, owned, err := f.worker.routeReviewChecks(f.ctx, f.job, payload)
+			if err != nil || !owned || payload.ExecProvider != config.RemoteExecProviderAnySandbox {
+				t.Fatalf("route: owned=%v err=%v provider=%q; want anysandbox", owned, err, payload.ExecProvider)
+			}
+			// What requeueRemoteReviewOnE2B leaves behind.
+			payload.ExecProviderFallback = config.RemoteExecProviderE2B
+			payload.ExecProvider, payload.ExecRouterPrefer, payload.ExecProviderDefaulted = "", "", false
+			payload.ReviewChecksRouteDerived = derived
+			rewriteRouterPreferConfig(t, f, routerPreferRoute, sandboxdRoute)
+			_, routed, owned, err := f.worker.routeReviewChecks(f.ctx, job, payload)
+			if !owned {
+				t.Fatal("route after the move: not owned")
+			}
+			if derived {
+				if err != nil || routed.ExecProvider != "sandboxd" {
+					t.Fatalf("derived route after the move: err=%v provider=%q; want sandboxd", err, routed.ExecProvider)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), "re-dispatch it") {
+				t.Fatalf("fixed route after the move: err=%v provider=%q; want the re-dispatch refusal", err, routed.ExecProvider)
+			}
+		})
 	}
 }

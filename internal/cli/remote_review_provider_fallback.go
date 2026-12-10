@@ -5,20 +5,22 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/gitmoot/gitmoot/internal/config"
 	"github.com/gitmoot/gitmoot/internal/db"
 	"github.com/gitmoot/gitmoot/internal/execbackend"
+	"github.com/gitmoot/gitmoot/internal/execbackend/e2b"
 	"github.com/gitmoot/gitmoot/internal/workflow"
 )
 
 // remoteReviewProviderFallbackEventKind records an AnySandbox review requeued
 // once on E2B because AnySandbox lost a run that had produced no result
-// (#3132). Its message names the lifecycle generation the requeue creates, the
-// marker remoteReviewRetryAdmission reads to grant that generation its cloud
-// attempt.
+// (#3132). Its message starts with the lifecycle generation the requeue
+// creates, which remoteReviewProviderFallbackGeneration parses exactly so
+// remoteReviewRetryAdmission can grant that generation its cloud attempt.
 const remoteReviewProviderFallbackEventKind = "remote_review_provider_fallback"
 
 // blockerClassRemoteProviderLost is the blocker class the requeue stamps, so
@@ -26,33 +28,25 @@ const remoteReviewProviderFallbackEventKind = "remote_review_provider_fallback"
 // attempt may have run commands before the provider lost it.
 const blockerClassRemoteProviderLost blockerClass = "remote_provider_lost"
 
-// remoteProviderLostMessage reports whether a delivery failure is AnySandbox
-// losing the command rather than the review failing. Every signature was
-// measured on failed reviews in the 24h Lizard trial (2026-12-09/10, gitmoot
-// #3132):
-//
-//   - a dropped envd stream: "read envd Start stream: stream error: stream ID
-//     69; INTERNAL_ERROR; received from peer", or "read envd Start stream:
-//     http2: server sent GOAWAY and closed the connection; ...";
-//   - a sandbox the router reported dead: "lizard: unavailable: terminated" and
-//     "lizard: unavailable: detached status check in <sandbox> returned
-//     unexpected output";
-//   - a reattach the provider cannot serve: "envd Connect terminal error:
-//     {"error":{"code":"unimplemented","message":"process.Process/Connect is
-//     not supported by AnySandbox"}}". Lizard does not implement Connect, so
-//     the #3047 reattach can never recover a dropped stream there.
-func remoteProviderLostMessage(text string) bool {
-	lower := strings.ToLower(text)
-	switch {
-	case strings.Contains(lower, "read envd ") &&
-		(strings.Contains(lower, "internal_error") || strings.Contains(lower, "server sent goaway")):
-		return true
-	case strings.Contains(lower, "lizard: unavailable"):
-		return true
-	case strings.Contains(lower, "envd connect terminal error") && strings.Contains(lower, `"code":"unimplemented"`):
-		return true
+const remoteReviewProviderFallbackMarker = "lifecycle_generation="
+
+// remoteReviewProviderFallbackGeneration reads the generation a provider
+// fallback event grants: its message is "lifecycle_generation=<n>; <detail>".
+// The detail is provider text and is never read.
+func remoteReviewProviderFallbackGeneration(message string) (int64, bool) {
+	rest, ok := strings.CutPrefix(message, remoteReviewProviderFallbackMarker)
+	if !ok {
+		return 0, false
 	}
-	return false
+	digits, _, ok := strings.Cut(rest, ";")
+	if !ok {
+		return 0, false
+	}
+	generation, err := strconv.ParseInt(digits, 10, 64)
+	if err != nil || generation <= 0 || strconv.FormatInt(generation, 10) != digits {
+		return 0, false
+	}
+	return generation, true
 }
 
 // requeueRemoteReviewOnE2B moves a running AnySandbox review whose delivery
@@ -82,10 +76,13 @@ func (w jobWorker) requeueRemoteReviewOnE2B(ctx context.Context, job db.Job, pay
 		errors.Is(cause, context.Canceled) || errors.Is(cause, context.DeadlineExceeded) {
 		return false, nil
 	}
-	text := cause.Error()
-	// A deadline that reached the error only as text (a stream read the run's
-	// own deadline cut) is the review's timeout, not a provider loss.
-	if !remoteProviderLostMessage(text) || strings.Contains(strings.ToLower(text), "deadline exceeded") {
+	// Only the envd client decides that the provider lost the process
+	// (e2b.ProviderLostError): an unrecovered stream drop, a terminal
+	// "unavailable", or a reattach the provider does not implement. Text
+	// anywhere in the delivery message, such as the reviewer's stderr, never
+	// counts.
+	var providerLost *e2b.ProviderLostError
+	if !errors.As(cause, &providerLost) {
 		return false, nil
 	}
 	lost := payload.ExecProvider
@@ -108,8 +105,9 @@ func (w jobWorker) requeueRemoteReviewOnE2B(ctx context.Context, job db.Job, pay
 	// The running -> queued transition bumps lifecycle_generation by exactly
 	// one; the marker names the generation it creates, as the model fallback
 	// does, and one CAS writes payload, event and transition together.
-	message := fmt.Sprintf("%s on %s; requeued once on %s lifecycle_generation=%d: %s",
-		blockerClassRemoteProviderLost, lost, config.RemoteExecProviderE2B, job.LifecycleGeneration+1, firstLineTrimmed(text))
+	message := fmt.Sprintf("%s%d; %s on %s (%s); requeued once on %s: %s",
+		remoteReviewProviderFallbackMarker, job.LifecycleGeneration+1, blockerClassRemoteProviderLost, lost,
+		providerLost.Reason, config.RemoteExecProviderE2B, firstLineTrimmed(providerLost.Error()))
 	moved, err := w.Store.TransitionJobStatePayloadWithEventAtGeneration(ctx, job.ID, string(workflow.JobRunning),
 		job.LifecycleGeneration, string(workflow.JobQueued), string(encoded),
 		db.JobEvent{JobID: job.ID, Kind: remoteReviewProviderFallbackEventKind, Message: message})
@@ -124,10 +122,24 @@ func (w jobWorker) requeueRemoteReviewOnE2B(ctx context.Context, job db.Job, pay
 // runs under: the repository's route with E2B in place of its provider and
 // no router preference, which is AnySandbox's alone. The template and upload
 // policy stay, so the review keeps its toolchain image and source boundary.
+// Only a route that is still AnySandbox or E2B is overlaid. A route an
+// operator moved to another provider since is returned as is, so the review
+// follows it, or is refused for re-dispatch if it was pinned.
 func (r reviewChecksRoute) withProviderFallback(payload workflow.JobPayload) reviewChecksRoute {
 	if payload.ExecProviderFallback != config.RemoteExecProviderE2B {
 		return r
 	}
+	if r.Provider != config.RemoteExecProviderAnySandbox && r.Provider != config.RemoteExecProviderE2B {
+		return r
+	}
 	r.Provider, r.provider, r.RouterPrefer = config.RemoteExecProviderE2B, "", ""
 	return r
+}
+
+// reviewChecksRouteForPayload is the checks route a queued review runs under:
+// its repository's route, with the E2B fallback applied. The dispatch scan and
+// the worker both resolve routes here, so they cannot disagree.
+func reviewChecksRouteForPayload(reviewConfig config.ReviewConfig, payload workflow.JobPayload) (reviewChecksRoute, bool, error) {
+	route, enabled, err := reviewChecksRouteFrom(reviewConfig, strings.TrimSpace(payload.Repo))
+	return route.withProviderFallback(payload), enabled, err
 }

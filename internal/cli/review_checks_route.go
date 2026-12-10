@@ -192,7 +192,7 @@ func (w jobWorker) routeReviewChecks(ctx context.Context, job db.Job, payload wo
 	// checks routing and remote default decide here, each with its own
 	// diagnostics.
 	reviewConfig, _ := config.LoadReviewConfig(paths)
-	route, enabled, err := reviewChecksRouteFrom(reviewConfig, strings.TrimSpace(payload.Repo))
+	route, enabled, err := reviewChecksRouteForPayload(reviewConfig, payload)
 	if err != nil {
 		return job, payload, true, err
 	}
@@ -212,7 +212,6 @@ func (w jobWorker) routeReviewChecks(ctx context.Context, job db.Job, payload wo
 // removed restores it, and a changed default moves the review's lane.
 func (w jobWorker) applyReviewChecksRouteToJob(ctx context.Context, job db.Job, payload workflow.JobPayload, paths config.Paths, reviewConfig config.ReviewConfig, route reviewChecksRoute, enabled bool) (db.Job, workflow.JobPayload, bool, error) {
 	queued := payload
-	route = route.withProviderFallback(payload)
 	if payload.ExecProviderDefaulted {
 		payload.ExecProvider, payload.ExecRouterPrefer, payload.ExecProviderDefaulted = "", "", false
 	}
@@ -462,8 +461,7 @@ func routeQueuedReviewChecks(ctx context.Context, worker jobWorker, jobs []db.Jo
 				loaded = true
 			}
 			if payload, err := daemonJobPayload(job); err == nil {
-				route, enabled, err := reviewChecksRouteFrom(reviewConfig, strings.TrimSpace(payload.Repo))
-				route = route.withProviderFallback(payload)
+				route, enabled, err := reviewChecksRouteForPayload(reviewConfig, payload)
 				if err == nil && (route.stale(payload, enabled) || (!enabled && remoteDefaultStale(reviewConfig, payload, providerConfigured))) {
 					routed, _, owned, err := worker.applyReviewChecksRouteToJob(ctx, job, payload, paths, reviewConfig, route, enabled)
 					if !owned {
