@@ -77,11 +77,13 @@ func jobRootID(id string, p jobPayloadProjection) string {
 	return id
 }
 
-// writeJobScope sets job id's repo and root_id from payload, the payload the
-// row now holds, for a writer that changed the row in tx without binding them.
+// writeJobScope sets job id's repo, root_id, and non-empty model from payload,
+// the payload the row now holds, for a writer that changed the row in tx
+// without binding them.
 func writeJobScope(ctx context.Context, tx *sql.Tx, id, payload string) error {
 	projection := jobProjectionFromPayload(payload)
-	_, err := tx.ExecContext(ctx, `UPDATE jobs SET repo = ?, root_id = ? WHERE id = ?`, projection.Repo, jobRootID(id, projection), id)
+	_, err := tx.ExecContext(ctx, `UPDATE jobs SET repo = ?, root_id = ?, model = COALESCE(NULLIF(?, ''), model) WHERE id = ?`,
+		projection.Repo, jobRootID(id, projection), strings.TrimSpace(projection.Model), id)
 	return err
 }
 

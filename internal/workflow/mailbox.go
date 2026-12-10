@@ -643,6 +643,9 @@ func (m Mailbox) prepareEnqueue(ctx context.Context, request JobRequest) (db.Job
 			if round, roundErr := ReviewRoundAtHead(ctx, m.store, request.Repo, request.PullRequest, request.HeadSHA); roundErr == nil && round >= 2 {
 				if laterModel, laterErr := m.ReviewLaterRoundsModel(request.Repo, time.Now().UTC()); laterErr == nil && strings.TrimSpace(laterModel) != "" {
 					reviewPool = config.PrependReviewModel(reviewPool, laterModel)
+					if strings.TrimSpace(request.Model) == "" && m.effectiveEnqueueRuntime(ctx, request) == runtime.OmpRuntime {
+						request.Model = reviewPool[0]
+					}
 				}
 			}
 		}
@@ -984,17 +987,33 @@ func adhocWorkflowID(agent string, now time.Time) string {
 // effective agent's model, then that effective runtime's registry default. A
 // runtime override changes the runtime and clears the registered model because
 // that model belongs to the agent's original runtime.
-func (m Mailbox) resolveEnqueueModel(ctx context.Context, request JobRequest) (string, error) {
+func (m Mailbox) resolveEnqueueAgent(ctx context.Context, request JobRequest) (runtime.Agent, error) {
 	agent := runtime.Agent{}
 	stored, err := m.store.GetAgent(ctx, request.Agent)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return "", err
+		return runtime.Agent{}, err
 	}
 	if err == nil {
 		agent.Runtime = stored.Runtime
 		agent.Model = stored.Model
 	}
-	agent = runtime.ApplyJobRuntimeOverride(agent, request.RuntimeOverride, request.RuntimeOverrideRef)
+	return runtime.ApplyJobRuntimeOverride(agent, request.RuntimeOverride, request.RuntimeOverrideRef), nil
+}
+
+func (m Mailbox) effectiveEnqueueRuntime(ctx context.Context, request JobRequest) string {
+	if agent, err := m.resolveEnqueueAgent(ctx, request); err == nil {
+		if trimmed := strings.TrimSpace(agent.Runtime); trimmed != "" {
+			return trimmed
+		}
+	}
+	return strings.TrimSpace(request.EffectiveRuntime)
+}
+
+func (m Mailbox) resolveEnqueueModel(ctx context.Context, request JobRequest) (string, error) {
+	agent, err := m.resolveEnqueueAgent(ctx, request)
+	if err != nil {
+		return "", err
+	}
 	runtimeDefaultModel := ""
 	if m.RuntimeDefaultModel != nil {
 		runtimeDefaultModel = m.RuntimeDefaultModel(strings.TrimSpace(agent.Runtime))

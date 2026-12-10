@@ -1425,7 +1425,6 @@ func dispatchLocalAgentJob(ctx context.Context, store *db.Store, request localAg
 		mailbox := workflow.NewMailbox(store)
 		mailbox.RuntimeDefaultModel = runtimeDefaultModelResolver(request.Home)
 		mailbox.ReviewModelPool = reviewModelPoolResolver(request.Home)
-		mailbox.ReviewLaterRoundsModel = reviewLaterRoundsModelResolver(request.Home)
 		mailbox.RuntimeDefaultEffort = runtimeDefaultEffortResolver(request.Home)
 		_, runErr := mailbox.Run(runCtx, job.ID, effectiveAgent, adapter)
 		if runErr != nil {

@@ -12,6 +12,8 @@
 -- Adjust the date window in the `params` CTE below to match the trial dates.
 
 -- 1. Rounds per PR (trial vs other)
+-- Number heads over the full PR history up to until_utc, then keep PRs that
+-- had at least one pre-merge verdict inside [since_utc, until_utc).
 WITH params AS (
     SELECT
         '2026-12-10 00:00:00' AS since_utc,
@@ -22,12 +24,12 @@ pre_merge_heads AS (
         lower(j.repo) AS repo,
         j.pull_request,
         lower(trim(json_extract(j.payload, '$.head_sha'))) AS head_sha,
-        MIN(j.created_at) AS first_seen_at
+        MIN(j.created_at) AS first_seen_at,
+        MAX(CASE WHEN j.created_at >= p.since_utc THEN 1 ELSE 0 END) AS in_window
     FROM jobs j, params p
     WHERE j.type = 'review'
       AND j.state = 'succeeded'
       AND j.pull_request > 0
-      AND j.created_at >= p.since_utc
       AND j.created_at < p.until_utc
       AND json_valid(j.payload)
       AND COALESCE(json_extract(j.payload, '$.post_merge_review'), 0) = 0
@@ -46,6 +48,7 @@ pr_rounds AS (
         COUNT(*) AS rounds
     FROM pre_merge_heads
     GROUP BY repo, pull_request
+    HAVING MAX(in_window) = 1
 )
 SELECT
     cohort,
@@ -59,6 +62,9 @@ GROUP BY cohort
 ORDER BY cohort DESC;
 
 -- 2. Approval rate per round bucket and executed model (trial vs other)
+-- Number rounds over the full PR history up to until_utc before applying the
+-- reporting window, so a round-2 verdict whose round 1 predates since_utc stays
+-- in bucket 2+.
 WITH params AS (
     SELECT
         '2026-12-10 00:00:00' AS since_utc,
@@ -77,7 +83,6 @@ pre_merge_verdicts AS (
     WHERE j.type = 'review'
       AND j.state = 'succeeded'
       AND j.pull_request > 0
-      AND j.created_at >= p.since_utc
       AND j.created_at < p.until_utc
       AND json_valid(j.payload)
       AND COALESCE(json_extract(j.payload, '$.post_merge_review'), 0) = 0
@@ -104,18 +109,37 @@ SELECT
     SUM(CASE WHEN v.decision = 'approved' THEN 1 ELSE 0 END) AS approved,
     ROUND(100.0 * SUM(CASE WHEN v.decision = 'approved' THEN 1 ELSE 0 END) / COUNT(*), 1) AS approval_rate_pct
 FROM pre_merge_verdicts v
+JOIN params p ON 1 = 1
 JOIN head_order h
   ON h.repo = v.repo
  AND h.pull_request = v.pull_request
  AND h.head_sha = v.head_sha
+WHERE v.created_at >= p.since_utc
+  AND v.created_at < p.until_utc
 GROUP BY cohort, round_bucket, v.executed_model
 ORDER BY cohort DESC, round_bucket ASC, reviews DESC;
 
 -- 3. Post-merge review open P0/P1 findings (trial vs other)
+-- Scoped to the same eligible PR cohort measured by the pre-merge report.
 WITH params AS (
     SELECT
         '2026-12-10 00:00:00' AS since_utc,
         '2026-12-18 00:00:00' AS until_utc
+),
+eligible_prs AS (
+    SELECT DISTINCT
+        lower(j.repo) AS repo,
+        j.pull_request
+    FROM jobs j, params p
+    WHERE j.type = 'review'
+      AND j.state = 'succeeded'
+      AND j.pull_request > 0
+      AND j.created_at >= p.since_utc
+      AND j.created_at < p.until_utc
+      AND json_valid(j.payload)
+      AND COALESCE(json_extract(j.payload, '$.post_merge_review'), 0) = 0
+      AND trim(COALESCE(json_extract(j.payload, '$.result.decision'), '')) IN ('approved', 'changes_requested')
+      AND trim(COALESCE(json_extract(j.payload, '$.head_sha'), '')) != ''
 ),
 post_merge_reviews AS (
     SELECT
@@ -126,7 +150,11 @@ post_merge_reviews AS (
             WHEN lower(j.repo) IN ('jerryfane/energy-finance-map', 'themartianapp/tandem', 'jerryfane/anysandbox') THEN 'trial'
             ELSE 'other'
         END AS cohort
-    FROM jobs j, params p
+    FROM jobs j
+    JOIN params p ON 1 = 1
+    JOIN eligible_prs ep
+      ON ep.repo = lower(j.repo)
+     AND ep.pull_request = j.pull_request
     WHERE j.type = 'review'
       AND j.state = 'succeeded'
       AND j.pull_request > 0
