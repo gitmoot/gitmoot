@@ -375,6 +375,7 @@ func (a OmpAdapter) Deliver(ctx context.Context, agent Agent, job Job) (Result, 
 		OutputTokens:     usage.OutputTokens,
 		PlanMode:         planMode,
 		UpstreamProvider: upstreamProvider,
+		ExecutedModel:    effModel,
 		SessionDiag:      newSessionDiag(result, nil, sessionID),
 	}, nil
 }

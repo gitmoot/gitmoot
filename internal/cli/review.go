@@ -664,7 +664,7 @@ func requestReview(ctx context.Context, store *db.Store, opts reviewRequestOptio
 	// is about to be refused. A refused request may still attach to a review
 	// another request already holds for this head (queued, dispatching or
 	// decided), which creates none.
-	ceilingRound, ceilingErr := reviewRoundCeilingCheck(ctx, store, paths, repo.FullName(), opts, head)
+	ceilingRound, ceilingErr := reviewRoundCeilingCheck(paths, repo.FullName(), opts, reviewRoutingRound)
 	if ceilingErr != nil {
 		return attachOnlyPastRoundCeiling(ctx, store, output, subjectKey, opts, ceilingErr)
 	}

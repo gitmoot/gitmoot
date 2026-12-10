@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -14,6 +15,7 @@ import (
 	"github.com/gitmoot/gitmoot/internal/config"
 	"github.com/gitmoot/gitmoot/internal/db"
 	"github.com/gitmoot/gitmoot/internal/db/dbtest"
+	"github.com/gitmoot/gitmoot/internal/runtime"
 	"github.com/gitmoot/gitmoot/internal/workflow"
 )
 
@@ -133,5 +135,136 @@ later_rounds_model = "bad-model"
 	}
 	if !strings.Contains(stderr.String(), "later_rounds_model") {
 		t.Fatalf("stderr = %q, want warning mentioning later_rounds_model", stderr.String())
+	}
+}
+
+func TestDirectCLIEnqueueRolelessReviewAppliesLaterRoundsModel(t *testing.T) {
+	ctx := context.Background()
+	home := t.TempDir()
+	checkout := t.TempDir()
+	runGit(t, checkout, "init", "-b", "main")
+	runGit(t, checkout, "remote", "add", "origin", "https://github.com/jerryfane/energy-finance-map.git")
+	runGit(t, checkout, "config", "user.email", "test@example.com")
+	runGit(t, checkout, "config", "user.name", "Test")
+	runGit(t, checkout, "commit", "--allow-empty", "-m", "c1")
+	runGit(t, checkout, "commit", "--allow-empty", "-m", "c2")
+	revParse := func(rev string) string {
+		t.Helper()
+		out, err := exec.Command("git", "-C", checkout, "rev-parse", rev).Output()
+		if err != nil {
+			t.Fatalf("git rev-parse %s: %v", rev, err)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	head1 := revParse("HEAD~1")
+	head2 := revParse("HEAD")
+
+	const (
+		repo       = "jerryfane/energy-finance-map"
+		defaultMod = "openai-codex/gpt-6.2-sol"
+		laterMod   = "anthropic/claude-opus-5-5"
+	)
+	paths, err := pathsFromFlag(home)
+	if err != nil {
+		t.Fatalf("pathsFromFlag: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(paths.ConfigFile), 0o755); err != nil {
+		t.Fatalf("mkdir config dir: %v", err)
+	}
+	cfgContent := `
+[review_router]
+code = ["` + defaultMod + `", "devin/swe-2"]
+
+[repos."` + repo + `".review]
+later_rounds_model = "` + laterMod + `"
+later_rounds_model_until = "2099-12-31"
+`
+	if err := os.WriteFile(paths.ConfigFile, []byte(cfgContent), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	store, err := dbtest.Open(t, paths.Database)
+	if err != nil {
+		t.Fatalf("dbtest.Open: %v", err)
+	}
+	defer store.Close()
+
+	if err := store.UpsertRepo(ctx, db.Repo{
+		Owner:         "jerryfane",
+		Name:          "energy-finance-map",
+		CheckoutPath:  checkout,
+		DefaultBranch: "main",
+	}); err != nil {
+		t.Fatalf("UpsertRepo: %v", err)
+	}
+	if err := store.UpsertAgent(ctx, db.Agent{
+		Name:           "omp-reviewer",
+		Role:           "agent",
+		Runtime:        runtime.OmpRuntime,
+		RuntimeRef:     "omp",
+		RepoScope:      repo,
+		Capabilities:   []string{"review"},
+		AutonomyPolicy: runtime.AutonomyPolicyReadOnly,
+		HealthStatus:   "ok",
+	}); err != nil {
+		t.Fatalf("UpsertAgent: %v", err)
+	}
+
+	// Seed a prior succeeded pre-merge verdict at head1 so head2 is round 2.
+	priorPayload, err := json.Marshal(workflow.JobPayload{
+		Repo:        repo,
+		PullRequest: 42,
+		HeadSHA:     head1,
+		Result:      &workflow.AgentResult{Decision: "changes_requested", Summary: "fix"},
+	})
+	if err != nil {
+		t.Fatalf("marshal prior payload: %v", err)
+	}
+	if err := store.CreateJob(ctx, db.Job{
+		ID:      "prior-r1-verdict",
+		Agent:   "omp-reviewer",
+		Type:    "review",
+		State:   string(workflow.JobSucceeded),
+		Payload: string(priorPayload),
+		Model:   defaultMod,
+	}); err != nil {
+		t.Fatalf("CreateJob(prior): %v", err)
+	}
+
+	// Roleless background dispatch bypasses `review request` and enters the
+	// active CLI enqueue mailbox directly with no pre-resolved ReviewModelPool.
+	out, err := dispatchLocalAgentJob(ctx, store, localAgentDispatchRequest{
+		RepoFlag:     repo,
+		Agent:        "omp-reviewer",
+		Action:       "review",
+		Instructions: "review round 2",
+		Background:   true,
+		Home:         home,
+		PullRequest:  42,
+		HeadSHA:      head2,
+		Branch:       "main",
+	})
+	if err != nil {
+		t.Fatalf("dispatchLocalAgentJob: %v", err)
+	}
+	job, err := store.GetJob(ctx, out.JobID)
+	if err != nil {
+		t.Fatalf("GetJob: %v", err)
+	}
+	payload, err := workflow.ParseJobPayload(job.Payload)
+	if err != nil {
+		t.Fatalf("ParseJobPayload: %v", err)
+	}
+	if payload.ReviewRoutingRound != 2 {
+		t.Fatalf("payload.ReviewRoutingRound = %d, want 2", payload.ReviewRoutingRound)
+	}
+	wantPool := []string{laterMod, defaultMod, "devin/swe-2"}
+	if !slices.Equal(payload.ReviewModelPool, wantPool) {
+		t.Fatalf("payload.ReviewModelPool = %v, want %v", payload.ReviewModelPool, wantPool)
+	}
+	if payload.Model != laterMod {
+		t.Fatalf("payload.Model = %q, want %q", payload.Model, laterMod)
+	}
+	if job.Model != laterMod {
+		t.Fatalf("jobs.model = %q, want %q", job.Model, laterMod)
 	}
 }

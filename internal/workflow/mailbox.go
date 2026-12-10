@@ -1550,11 +1550,11 @@ func (m Mailbox) deliver(ctx context.Context, adapter DeliveryAdapter, agent run
 		delivery.RuntimeDefaultEffort = m.RuntimeDefaultEffort(agent.Runtime)
 	}
 	result, err := adapter.Deliver(ctx, agent, delivery)
-	// Record the effective model resolved at successful delivery (#3089) so
-	// metrics and jobs.model reflect what actually ran rather than a stale
-	// enqueue-time default snapshot.
+	// Record the model the adapter actually executed with on successful delivery
+	// (#3089) so metrics and jobs.model reflect real execution evidence rather
+	// than a stale enqueue-time default or a model-less runtime like shell.
 	if err == nil {
-		payload.ExecutedModel = runtime.EffectiveModel(agent, delivery)
+		payload.ExecutedModel = strings.TrimSpace(result.ExecutedModel)
 	}
 	// A successful adapter return ends runtime-process supervision. Clear its
 	// identity before review checks and other settlement work: the runtime

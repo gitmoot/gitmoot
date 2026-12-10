@@ -253,11 +253,20 @@ func TestReviewRoundTrialMetricsSQL(t *testing.T) {
 		},
 		// P1 probe #3 (discharged post-merge finding):
 		// Trial PR #1 post-merge review opens a P1 finding that is later answered
-		// with EXECUTED evidence -> must fold to 0 open P1s (0% P0/P1 rate).
+		// in-window with EXECUTED evidence -> must fold to 0 open P1s.
 		{
 			id: "t1-pm", repo: "jerryfane/energy-finance-map", pr: 1, model: "openai-codex/gpt-6.2-sol",
 			payload: `{"repo":"jerryfane/energy-finance-map","pull_request":1,"head_sha":"` + head2 + `","executed_model":"openai-codex/gpt-6.2-sol","post_merge_review":true,"result":{"decision":"changes_requested"}}`,
 			created: "2026-12-12 12:00:00",
+		},
+		// P1 probe #4 (out-of-window answer cutoff):
+		// Trial PR #3 post-merge review opens a P1 finding in-window, and an
+		// EXECUTED answer is recorded AFTER until_utc (2026-12-19) -> must stay
+		// open for the closed 2026-12-10..2026-12-18 window.
+		{
+			id: "t3-pm", repo: "jerryfane/energy-finance-map", pr: 3, model: "openai-codex/gpt-6.2-sol",
+			payload: `{"repo":"jerryfane/energy-finance-map","pull_request":3,"head_sha":"` + head2 + `","executed_model":"openai-codex/gpt-6.2-sol","post_merge_review":true,"result":{"decision":"changes_requested"}}`,
+			created: "2026-12-12 13:00:00",
 		},
 		// Unrelated post-merge-only trial PR #99 (no pre-merge review in window):
 		// must NOT be counted in the post-merge trial cohort metrics.
@@ -278,14 +287,16 @@ func TestReviewRoundTrialMetricsSQL(t *testing.T) {
 		}
 	}
 	if _, err := store.db.ExecContext(ctx, `
-		INSERT INTO review_finding_observations(finding_uid, repo, pull_request, head_sha, observer_job, state, severity, evidence_kind)
+		INSERT INTO review_finding_observations(finding_uid, repo, pull_request, head_sha, observed_at, observer_job, state, severity, evidence_kind)
 		VALUES
-			('f-1', 'other/repo', 2, ?, 'o-pm', 'open', 'P1', 'STATIC'),
-			('f-1', 'other/repo', 2, ?, 'o-pm-quoted', 'answered', 'P1', 'QUOTED'),
-			('f-t1', 'jerryfane/energy-finance-map', 1, ?, 't1-pm', 'open', 'P1', 'STATIC'),
-			('f-t1', 'jerryfane/energy-finance-map', 1, ?, 't1-pm-followup', 'answered', 'P1', 'EXECUTED'),
-			('f-99', 'jerryfane/energy-finance-map', 99, ?, 't99-pm-unrelated', 'open', 'P1', 'STATIC')
-	`, head1, head1, head2, head2, head1); err != nil {
+			('f-1', 'other/repo', 2, ?, '2026-12-11T10:00:00Z', 'o-pm', 'open', 'P1', 'STATIC'),
+			('f-1', 'other/repo', 2, ?, '2026-12-11T11:00:00Z', 'o-pm-quoted', 'answered', 'P1', 'QUOTED'),
+			('f-t1', 'jerryfane/energy-finance-map', 1, ?, '2026-12-12T12:05:00Z', 't1-pm', 'open', 'P1', 'STATIC'),
+			('f-t1', 'jerryfane/energy-finance-map', 1, ?, '2026-12-12T15:00:00Z', 't1-pm-followup', 'answered', 'P1', 'EXECUTED'),
+			('f-t3', 'jerryfane/energy-finance-map', 3, ?, '2026-12-12T13:05:00Z', 't3-pm', 'open', 'P1', 'STATIC'),
+			('f-t3', 'jerryfane/energy-finance-map', 3, ?, '2026-12-19T00:00:00Z', 't3-pm-after-window', 'answered', 'P1', 'EXECUTED'),
+			('f-99', 'jerryfane/energy-finance-map', 99, ?, '2026-12-11T14:05:00Z', 't99-pm-unrelated', 'open', 'P1', 'STATIC')
+	`, head1, head1, head2, head2, head2, head2, head1); err != nil {
 		t.Fatalf("insert post-merge findings: %v", err)
 	}
 
@@ -428,10 +439,12 @@ func TestReviewRoundTrialMetricsSQL(t *testing.T) {
 	if err := rows3.Err(); err != nil {
 		t.Fatalf("rows #3 err: %v", err)
 	}
-	// Trial: PR #1 has 1 post-merge review whose P1 was answered with EXECUTED evidence (0 open P1s);
-	// unrelated PR #99 is excluded.
-	if got := q3["trial"]; got.prs != 1 || got.p0 != 0 || got.p1 != 0 || got.prsWithP0P1 != 0 || got.rate != 0 {
-		t.Fatalf("query #3 trial = %+v, want prs=1 p0=0 p1=0 prsWithP0P1=0 rate=0", got)
+	// Trial: PR #1 has 1 post-merge review whose P1 was answered in-window with
+	// EXECUTED evidence (cleared); PR #3 has 1 post-merge review whose P1 was
+	// answered after until_utc (still open in the closed window); unrelated
+	// PR #99 is excluded. Total: 2 post-merge PRs, 1 open P1, 50% rate.
+	if got := q3["trial"]; got.prs != 2 || got.p0 != 0 || got.p1 != 1 || got.prsWithP0P1 != 1 || got.rate != 50.0 {
+		t.Fatalf("query #3 trial = %+v, want prs=2 p0=0 p1=1 prsWithP0P1=1 rate=50.0", got)
 	}
 	// Other: PR #2 has 1 post-merge review whose P1 had only a QUOTED answer, so it stays open.
 	if got := q3["other"]; got.prs != 1 || got.p0 != 0 || got.p1 != 1 || got.prsWithP0P1 != 1 {

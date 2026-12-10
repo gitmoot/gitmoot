@@ -11,6 +11,7 @@ import (
 
 	"github.com/gitmoot/gitmoot/internal/db"
 	"github.com/gitmoot/gitmoot/internal/runtime"
+	"github.com/gitmoot/gitmoot/internal/subprocess"
 )
 
 func TestMailboxEnqueueAppliesLaterRoundsModelOnRoundTwo(t *testing.T) {
@@ -455,5 +456,141 @@ func TestMailboxPersistsRoutingRoundForReReviewAndOverlappingHeads(t *testing.T)
 	}
 	if p1Re.Model != laterModel {
 		t.Fatalf("head1 re-review Model = %q, want %q", p1Re.Model, laterModel)
+	}
+}
+
+type fakeOmpRunner3089 struct {
+	stdout string
+}
+
+func (r *fakeOmpRunner3089) LookPath(string) (string, error) { return "/usr/local/bin/omp", nil }
+
+func (r *fakeOmpRunner3089) Run(_ context.Context, _ string, _ string, _ ...string) (subprocess.Result, error) {
+	return subprocess.Result{Stdout: r.stdout}, nil
+}
+
+func (r *fakeOmpRunner3089) RunEnv(_ context.Context, _ string, _ []string, _ string, _ ...string) (subprocess.Result, error) {
+	return subprocess.Result{Stdout: r.stdout}, nil
+}
+
+func TestMailboxDeliverShellAdapterLeavesExecutedModelEmptyAndOmpAdapterRecordsIt(t *testing.T) {
+	ctx := context.Background()
+	store := openEngineStore(t)
+
+	const (
+		repo      = "jerryfane/energy-finance-map"
+		poolModel = "anthropic/claude-opus-5-5"
+	)
+	approvedJSON := `{"gitmoot_result":{"decision":"approved","summary":"ok","findings":[],"changes_made":[],"tests_run":["go test ./..."],"needs":[],"evidence":"executed"}}`
+
+	// 1. ShellAdapter runs a command and never executes an LLM model: even when
+	// a pool model and explicit model are carried on the job, executed_model must
+	// remain empty (SQL reports 'unknown').
+	if err := store.UpsertAgent(ctx, db.Agent{
+		Name:           "shell-reviewer",
+		Role:           "agent",
+		Runtime:        runtime.ShellRuntime,
+		RuntimeRef:     `printf '%s\n' '` + approvedJSON + `'`,
+		RepoScope:      repo,
+		Capabilities:   []string{"review"},
+		AutonomyPolicy: "auto",
+		HealthStatus:   "ok",
+	}); err != nil {
+		t.Fatalf("UpsertAgent(shell): %v", err)
+	}
+	mailbox := NewMailbox(store)
+	shellJob, err := mailbox.Enqueue(ctx, JobRequest{
+		ID:              "job-shell-no-model-evidence",
+		Agent:           "shell-reviewer",
+		Action:          "review",
+		Repo:            repo,
+		Branch:          "feat",
+		PullRequest:     91,
+		HeadSHA:         strings.Repeat("c", 40),
+		Model:           poolModel,
+		ReviewModelPool: []string{poolModel},
+	})
+	if err != nil {
+		t.Fatalf("Enqueue(shell): %v", err)
+	}
+	shellAgent := runtime.Agent{
+		Name:       "shell-reviewer",
+		Role:       "agent",
+		Runtime:    runtime.ShellRuntime,
+		RuntimeRef: `printf '%s\n' '` + approvedJSON + `'`,
+		RepoScope:  repo,
+	}
+	if _, err := mailbox.Run(ctx, shellJob.ID, shellAgent, runtime.ShellAdapter{Runner: subprocess.ExecRunner{}}); err != nil {
+		t.Fatalf("Run(shell): %v", err)
+	}
+	settledShell, err := store.GetJob(ctx, shellJob.ID)
+	if err != nil {
+		t.Fatalf("GetJob(shell): %v", err)
+	}
+	shellPayload, err := ParseJobPayload(settledShell.Payload)
+	if err != nil {
+		t.Fatalf("ParseJobPayload(shell): %v", err)
+	}
+	if shellPayload.ExecutedModel != "" {
+		t.Fatalf("shell settled payload.ExecutedModel = %q, want empty (shell ran no model)", shellPayload.ExecutedModel)
+	}
+
+	// 2. Real OmpAdapter launches omp with the effective model and reports it as
+	// ExecutedModel on successful delivery.
+	if err := store.UpsertAgent(ctx, db.Agent{
+		Name:           "omp-reviewer-real",
+		Role:           "agent",
+		Runtime:        runtime.OmpRuntime,
+		RuntimeRef:     "",
+		RepoScope:      repo,
+		Capabilities:   []string{"review"},
+		AutonomyPolicy: "auto",
+		HealthStatus:   "ok",
+	}); err != nil {
+		t.Fatalf("UpsertAgent(omp): %v", err)
+	}
+	ompJob, err := mailbox.Enqueue(ctx, JobRequest{
+		ID:              "job-omp-real-model-evidence",
+		Agent:           "omp-reviewer-real",
+		Action:          "review",
+		Repo:            repo,
+		Branch:          "feat",
+		PullRequest:     92,
+		HeadSHA:         strings.Repeat("d", 40),
+		Model:           poolModel,
+		ReviewModelPool: []string{poolModel},
+	})
+	if err != nil {
+		t.Fatalf("Enqueue(omp): %v", err)
+	}
+	approvedJSONQuoted, err := json.Marshal(approvedJSON)
+	if err != nil {
+		t.Fatalf("marshal approvedJSON: %v", err)
+	}
+	ompStream := `{"type":"message_end","message":{"role":"assistant","provider":"anthropic","model":"claude-opus-5-5","stopReason":"stop","content":[{"type":"text","text":` + string(approvedJSONQuoted) + `}]}}` + "\n" +
+		`{"type":"agent_end"}` + "\n"
+	ompAgent := runtime.Agent{
+		Name:       "omp-reviewer-real",
+		Role:       "agent",
+		Runtime:    runtime.OmpRuntime,
+		RuntimeRef: "",
+		RepoScope:  repo,
+	}
+	if _, err := mailbox.Run(ctx, ompJob.ID, ompAgent, runtime.OmpAdapter{Runner: &fakeOmpRunner3089{stdout: ompStream}}); err != nil {
+		t.Fatalf("Run(omp): %v", err)
+	}
+	settledOmp, err := store.GetJob(ctx, ompJob.ID)
+	if err != nil {
+		t.Fatalf("GetJob(omp): %v", err)
+	}
+	ompPayload, err := ParseJobPayload(settledOmp.Payload)
+	if err != nil {
+		t.Fatalf("ParseJobPayload(omp): %v", err)
+	}
+	if ompPayload.ExecutedModel != poolModel {
+		t.Fatalf("omp settled payload.ExecutedModel = %q, want %q", ompPayload.ExecutedModel, poolModel)
+	}
+	if settledOmp.Model != poolModel {
+		t.Fatalf("omp settled jobs.model = %q, want %q", settledOmp.Model, poolModel)
 	}
 }

@@ -115,10 +115,11 @@ ORDER BY cohort DESC, round_bucket ASC, reviews DESC;
 
 -- 3. Post-merge review open P0/P1 findings (trial vs other)
 -- Scoped to the same eligible PR cohort measured by the pre-merge report.
--- Folds all ledger observations per finding_uid (latest non-QUOTED row in
--- rowid insertion order, matching workflow.LatestObservationsInOrder) BEFORE
--- filtering for open P0/P1 so a later executed/static answer clears an earlier
--- open observation.
+-- Folds ledger observations recorded before until_utc per finding_uid (latest
+-- non-QUOTED row in rowid insertion order, matching
+-- workflow.LatestObservationsInOrder) BEFORE filtering for open P0/P1 so an
+-- in-window executed/static answer clears an earlier open observation while an
+-- answer recorded after until_utc cannot rewrite a closed trial window.
 WITH eligible_prs AS (
     SELECT DISTINCT
         lower(j.repo) AS repo,
@@ -181,10 +182,12 @@ folded_findings AS (
             ORDER BY CASE WHEN rfo.evidence_kind != 'QUOTED' THEN 1 ELSE 0 END DESC, rfo.rowid DESC
         ) AS rn
     FROM post_merge_finding_uids u
+    JOIN temp.trial_report_params p ON 1 = 1
     JOIN review_finding_observations rfo
       ON lower(rfo.repo) = u.repo
      AND rfo.pull_request = u.pull_request
      AND rfo.finding_uid = u.finding_uid
+     AND julianday(rfo.observed_at) < julianday(p.until_utc)
 ),
 open_post_merge_p0_p1 AS (
     SELECT

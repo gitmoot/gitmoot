@@ -1169,11 +1169,7 @@ func dispatchLocalAgentJob(ctx context.Context, store *db.Store, request localAg
 	if request.Action == "review" {
 		requiredEvents = append(requiredEvents, db.JobEvent{Kind: "review_backend_route_selected", Message: request.ReviewRouteReason})
 	}
-	mailbox := workflow.NewMailbox(store)
-	mailbox.RuntimeDefaultModel = runtimeDefaultModelResolver(request.Home)
-	mailbox.ReviewModelPool = reviewModelPoolResolver(request.Home)
-	mailbox.RequireWorkflowPolicy = requireWorkflowPolicyResolver(request.Home)
-	mailbox.OrgPolicy = orgPolicy
+	mailbox := newCLIEnqueueMailbox(store, request.Home, orgPolicy)
 	job, err := mailbox.Enqueue(ctx, workflow.JobRequest{
 		ID:                     jobID,
 		Agent:                  agent.Name,
@@ -1573,12 +1569,22 @@ func buildLocalAgentJobOutput(latest db.Job, request localAgentDispatchRequest) 
 	}, nil
 }
 
-func enqueuePermissionBlockedLocalAgentJob(ctx context.Context, store *db.Store, request localAgentDispatchRequest, repo string, defaultBranch string, agentName string, overrideRuntime string, overrideRef string, orgPolicy func(string) workflow.OrgEnforcement) (localAgentJobOutput, error) {
+// newCLIEnqueueMailbox constructs the shared CLI enqueue mailbox with the
+// home-aware resolvers (default model, review pool, later-rounds trial model,
+// workflow policy, and org policy) so every CLI enqueue path applies the same
+// routing rules (#3089).
+func newCLIEnqueueMailbox(store *db.Store, home string, orgPolicy func(string) workflow.OrgEnforcement) workflow.Mailbox {
 	mailbox := workflow.NewMailbox(store)
-	mailbox.RuntimeDefaultModel = runtimeDefaultModelResolver(request.Home)
-	mailbox.ReviewModelPool = reviewModelPoolResolver(request.Home)
-	mailbox.RequireWorkflowPolicy = requireWorkflowPolicyResolver(request.Home)
+	mailbox.RuntimeDefaultModel = runtimeDefaultModelResolver(home)
+	mailbox.ReviewModelPool = reviewModelPoolResolver(home)
+	mailbox.ReviewLaterRoundsModel = reviewLaterRoundsModelResolver(home)
+	mailbox.RequireWorkflowPolicy = requireWorkflowPolicyResolver(home)
 	mailbox.OrgPolicy = orgPolicy
+	return mailbox
+}
+
+func enqueuePermissionBlockedLocalAgentJob(ctx context.Context, store *db.Store, request localAgentDispatchRequest, repo string, defaultBranch string, agentName string, overrideRuntime string, overrideRef string, orgPolicy func(string) workflow.OrgEnforcement) (localAgentJobOutput, error) {
+	mailbox := newCLIEnqueueMailbox(store, request.Home, orgPolicy)
 	job, err := mailbox.Enqueue(ctx, workflow.JobRequest{
 		ID:             localAgentJobID(request.Action, agentName),
 		Agent:          agentName,
