@@ -569,13 +569,6 @@ func requestReview(ctx context.Context, store *db.Store, opts reviewRequestOptio
 	if err := dispatchHeadSHAError(head); err != nil {
 		return reviewRequestOutput{}, err
 	}
-	var reviewRoutingRound int
-	if !opts.postMerge {
-		pool, reviewRoutingRound, err = applyLaterRoundsReviewModel(ctx, store, paths, repo.FullName(), opts.pr, head, pool, time.Now().UTC(), stderr)
-		if err != nil {
-			return reviewRequestOutput{}, err
-		}
-	}
 	var evidence *workflow.ReviewEvidence
 	if manifest := strings.TrimSpace(opts.evidenceManifest); manifest != "" {
 		// Private evidence travels only through the E2B provisioning path that
@@ -603,7 +596,7 @@ func requestReview(ctx context.Context, store *db.Store, opts reviewRequestOptio
 		if execBackend == execbackend.Remote && !reviewEvidenceProviderAllowed(execProvider) {
 			return reviewRequestOutput{}, fmt.Errorf("--related-pr trees are delivered only to local and E2B reviews; this review targets provider %q", execProvider)
 		}
-		related, err = resolveReviewRelatedPRs(ctx, reviewRelatedPRFetchURL(record, repo), repo.FullName(), opts.relatedPRs)
+		related, err = reviewRelatedPRsResolver(ctx, reviewRelatedPRFetchURL(record, repo), repo.FullName(), opts.relatedPRs)
 		if err != nil {
 			return reviewRequestOutput{}, err
 		}
@@ -656,6 +649,18 @@ func requestReview(ctx context.Context, store *db.Store, opts reviewRequestOptio
 		if err != nil || ok {
 			return attached, err
 		}
+	}
+	// One snapshot of the pre-merge round, taken here at the pre-claim
+	// boundary after related inputs are fetched and attachments resolved,
+	// decides both the model routing and the ceiling (#3115 r7): a verdict
+	// settling earlier in this request can no longer split the two.
+	var reviewRoutingRound int
+	if !opts.postMerge {
+		pool, reviewRoutingRound, err = applyLaterRoundsReviewModel(ctx, store, paths, repo.FullName(), opts.pr, head, pool, time.Now().UTC(), stderr)
+		if err != nil {
+			return reviewRequestOutput{}, err
+		}
+		output.ModelPool = pool
 	}
 	// Past the round ceiling a review loop is not converging (#3086): a request
 	// that would create a review job is refused unless the seat says why it
