@@ -972,7 +972,7 @@ type fakeDelivery struct {
 	errorResult           runtime.Result
 }
 
-func (f *fakeDelivery) Deliver(_ context.Context, _ runtime.Agent, job runtime.Job) (runtime.Result, error) {
+func (f *fakeDelivery) Deliver(_ context.Context, agent runtime.Agent, job runtime.Job) (runtime.Result, error) {
 	f.prompts = append(f.prompts, job.Prompt)
 	f.models = append(f.models, job.Model)
 	f.efforts = append(f.efforts, job.Effort)
@@ -999,6 +999,9 @@ func (f *fakeDelivery) Deliver(_ context.Context, _ runtime.Agent, job runtime.J
 	// Stand in for a plan-capable adapter: report the shape that was dispatched.
 	// A job without plan mode yields "", so every non-plan test is unchanged.
 	result.PlanMode = runtime.PlanModeDescriptor(job.Plan, job.PlanInto)
+	if agent.Runtime == runtime.OmpRuntime {
+		result.ExecutedModel = runtime.EffectiveModel(agent, job)
+	}
 	if index >= len(f.outputs) {
 		return result, nil
 	}

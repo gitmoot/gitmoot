@@ -80,6 +80,10 @@ func reviewRelatedPRFetchURL(record db.Repo, repo github.Repository) string {
 	return "https://github.com/" + repo.FullName() + ".git"
 }
 
+// reviewRelatedPRsResolver is resolveReviewRelatedPRs; tests replace it to
+// act while a request is fetching its related pull requests.
+var reviewRelatedPRsResolver = resolveReviewRelatedPRs
+
 // resolveReviewRelatedPRs fetches refs/pull/N/head of each related pull request
 // on this host and pins the exact head it resolves to and its tree digest. Each
 // fetch lands in a private throwaway repository, so no shared checkout is

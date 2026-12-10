@@ -453,6 +453,24 @@ func effectiveReviewRuntime(override, selected string) string {
 // from generated framing.
 // reviewRequestModel resolves the model a review runs on: an explicit --model
 // wins, otherwise the pool head for the effective runtime (#2196 review).
+// applyLaterRoundsReviewModel prepends a repository's configured
+// later_rounds_model to pool on pre-merge review rounds >= 2 (#3089) and
+// returns the routing round computed via ReviewRoundAtHead. Round 1, expired
+// trials, other repositories, and invalid settings leave pool unchanged (an
+// invalid setting prints the shared decision diagnostic to stderr).
+func applyLaterRoundsReviewModel(ctx context.Context, store *db.Store, paths config.Paths, repo string, pr int, head string, pool []string, now time.Time, stderr io.Writer) ([]string, int, error) {
+	decision := workflow.ResolveLaterRoundsReviewPool(ctx, store, repo, pr, head, false, pool, now, func(r string, t time.Time) (string, error) {
+		return config.LoadLaterRoundsModel(paths, r, t)
+	})
+	if decision.RoundErr != nil {
+		return nil, 0, decision.RoundErr
+	}
+	if decision.Diagnostic != "" && stderr != nil {
+		fmt.Fprintf(stderr, "review request: warning: %s\n", decision.Diagnostic)
+	}
+	return decision.Pool, decision.Round, nil
+}
+
 func reviewRequestModel(opts reviewRequestOptions, runtimeName string, pool []string) string {
 	if explicit := strings.TrimSpace(opts.model); explicit != "" {
 		return explicit
@@ -578,7 +596,7 @@ func requestReview(ctx context.Context, store *db.Store, opts reviewRequestOptio
 		if execBackend == execbackend.Remote && !reviewEvidenceProviderAllowed(execProvider) {
 			return reviewRequestOutput{}, fmt.Errorf("--related-pr trees are delivered only to local and E2B reviews; this review targets provider %q", execProvider)
 		}
-		related, err = resolveReviewRelatedPRs(ctx, reviewRelatedPRFetchURL(record, repo), repo.FullName(), opts.relatedPRs)
+		related, err = reviewRelatedPRsResolver(ctx, reviewRelatedPRFetchURL(record, repo), repo.FullName(), opts.relatedPRs)
 		if err != nil {
 			return reviewRequestOutput{}, err
 		}
@@ -632,6 +650,18 @@ func requestReview(ctx context.Context, store *db.Store, opts reviewRequestOptio
 			return attached, err
 		}
 	}
+	// One snapshot of the pre-merge round, taken here at the pre-claim
+	// boundary after related inputs are fetched and attachments resolved,
+	// decides both the model routing and the ceiling (#3115 r7): a verdict
+	// settling earlier in this request can no longer split the two.
+	var reviewRoutingRound int
+	if !opts.postMerge {
+		pool, reviewRoutingRound, err = applyLaterRoundsReviewModel(ctx, store, paths, repo.FullName(), opts.pr, head, pool, time.Now().UTC(), stderr)
+		if err != nil {
+			return reviewRequestOutput{}, err
+		}
+		output.ModelPool = pool
+	}
 	// Past the round ceiling a review loop is not converging (#3086): a request
 	// that would create a review job is refused unless the seat says why it
 	// wants one more round. The check comes before this request publishes or
@@ -639,7 +669,7 @@ func requestReview(ctx context.Context, store *db.Store, opts reviewRequestOptio
 	// is about to be refused. A refused request may still attach to a review
 	// another request already holds for this head (queued, dispatching or
 	// decided), which creates none.
-	ceilingRound, ceilingErr := reviewRoundCeilingCheck(ctx, store, paths, repo.FullName(), opts, head)
+	ceilingRound, ceilingErr := reviewRoundCeilingCheck(paths, repo.FullName(), opts, reviewRoutingRound)
 	if ceilingErr != nil {
 		return attachOnlyPastRoundCeiling(ctx, store, output, subjectKey, opts, ceilingErr)
 	}
@@ -770,6 +800,7 @@ func requestReview(ctx context.Context, store *db.Store, opts reviewRequestOptio
 		JobID:                 jobID,
 		ReviewPurpose:         opts.purpose,
 		ReviewModelPool:       pool,
+		ReviewRoutingRound:    reviewRoutingRound,
 		ReviewRequester:       opts.role,
 		// A carried finding may legitimately cite a commit outside this PR
 		// (#2178 round 1): the citation classifier scans the delta brief, and

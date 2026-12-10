@@ -249,9 +249,9 @@ func (s *Store) RecordReadOnlyCleanupDiff(ctx context.Context, owner Job, diff s
 
 // commitReprojectedJobScope finishes a single-row payload rewrite done in SQL
 // (json_set) whose UPDATE returns the rewritten payload: no row means the
-// owner snapshot was stale and nothing changed. Otherwise it projects repo
-// and root_id from that payload in the same transaction, as every Go-built
-// payload write does in its UPDATE (#2735), then commits.
+// owner snapshot was stale and nothing changed. Otherwise it projects repo,
+// root_id, and non-empty model from that payload in the same transaction, as
+// every Go-built payload write does in its UPDATE (#2735, #3089), then commits.
 func commitReprojectedJobScope(ctx context.Context, tx *sql.Tx, row *sql.Row, id string) (bool, error) {
 	var payload string
 	if err := row.Scan(&payload); errors.Is(err, sql.ErrNoRows) {

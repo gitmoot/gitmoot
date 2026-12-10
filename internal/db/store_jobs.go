@@ -50,6 +50,20 @@ type jobPayloadProjection struct {
 	// writer re-projects jobs.root_id from the same decode as the payload it
 	// stores (#2735: the scheduler's session listing filters on that column).
 	RootJobID string `json:"root_job_id"`
+	// Model is the selected/fallback model in payload.model, and ExecutedModel
+	// is the model actually resolved at successful delivery (#3089). Every
+	// payload writer re-projects jobs.model from ExecutedModel (preferred) or
+	// Model when non-empty so fallbacks, cooldown moves, and unpinned default
+	// deliveries never leave a stale enqueue-time model behind.
+	Model         string `json:"model"`
+	ExecutedModel string `json:"executed_model"`
+}
+
+func jobModel(p jobPayloadProjection) string {
+	if executed := strings.TrimSpace(p.ExecutedModel); executed != "" {
+		return executed
+	}
+	return strings.TrimSpace(p.Model)
 }
 
 func jobProjectionFromPayload(payload string) jobPayloadProjection {
@@ -73,11 +87,13 @@ func jobRootID(id string, p jobPayloadProjection) string {
 	return id
 }
 
-// writeJobScope sets job id's repo and root_id from payload, the payload the
-// row now holds, for a writer that changed the row in tx without binding them.
+// writeJobScope sets job id's repo, root_id, and non-empty model from payload,
+// the payload the row now holds, for a writer that changed the row in tx
+// without binding them.
 func writeJobScope(ctx context.Context, tx *sql.Tx, id, payload string) error {
 	projection := jobProjectionFromPayload(payload)
-	_, err := tx.ExecContext(ctx, `UPDATE jobs SET repo = ?, root_id = ? WHERE id = ?`, projection.Repo, jobRootID(id, projection), id)
+	_, err := tx.ExecContext(ctx, `UPDATE jobs SET repo = ?, root_id = ?, model = COALESCE(NULLIF(?, ''), model) WHERE id = ?`,
+		projection.Repo, jobRootID(id, projection), jobModel(projection), id)
 	return err
 }
 
@@ -1675,8 +1691,8 @@ func (s *Store) transitionJobStatePayloadAtGeneration(ctx context.Context, id st
 	defer tx.Rollback()
 
 	projection := jobProjectionFromPayload(payload)
-	query := `UPDATE jobs SET state = ?, ` + bumpLifecycleGenerationSQL + `, payload = ?, payload_rev = payload_rev + 1, result_hash = ?, repo = ?, root_id = ?, pull_request = ?, blocker_retry_at = ?, blocker_suggested_action = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND state = ? AND lifecycle_generation = ? AND workflow_id = ?`
-	args := []any{to, to, payload, jobResultHashFromPayload(payload), projection.Repo, jobRootID(id, projection), projection.PullRequest, projection.BlockerRetryAt,
+	query := `UPDATE jobs SET state = ?, ` + bumpLifecycleGenerationSQL + `, payload = ?, payload_rev = payload_rev + 1, model = COALESCE(NULLIF(?, ''), model), result_hash = ?, repo = ?, root_id = ?, pull_request = ?, blocker_retry_at = ?, blocker_suggested_action = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND state = ? AND lifecycle_generation = ? AND workflow_id = ?`
+	args := []any{to, to, payload, jobModel(projection), jobResultHashFromPayload(payload), projection.Repo, jobRootID(id, projection), projection.PullRequest, projection.BlockerRetryAt,
 		projection.BlockerSuggestedAction, id, from, fromGeneration, projection.WorkflowID}
 	if runner != nil {
 		query += ` AND runner_pid = ? AND runner_boot_id = ?`
@@ -1852,9 +1868,9 @@ func (s *Store) TransitionJobStatePayloadWithEventUnlessAdvanceOwned(ctx context
 	defer tx.Rollback()
 
 	projection := jobProjectionFromPayload(payload)
-	result, err := tx.ExecContext(ctx, `UPDATE jobs SET state = ?, `+bumpLifecycleGenerationSQL+`, payload = ?, payload_rev = payload_rev + 1, result_hash = ?, repo = ?, root_id = ?, pull_request = ?, blocker_retry_at = ?, blocker_suggested_action = ?, updated_at = CURRENT_TIMESTAMP
+	result, err := tx.ExecContext(ctx, `UPDATE jobs SET state = ?, `+bumpLifecycleGenerationSQL+`, payload = ?, payload_rev = payload_rev + 1, model = COALESCE(NULLIF(?, ''), model), result_hash = ?, repo = ?, root_id = ?, pull_request = ?, blocker_retry_at = ?, blocker_suggested_action = ?, updated_at = CURRENT_TIMESTAMP
 		WHERE id = ? AND state = ? AND workflow_id = ?`+noLiveSupersedeAdvanceLockSQL,
-		to, to, payload, jobResultHashFromPayload(payload), projection.Repo, jobRootID(id, projection), projection.PullRequest, projection.BlockerRetryAt,
+		to, to, payload, jobModel(projection), jobResultHashFromPayload(payload), projection.Repo, jobRootID(id, projection), projection.PullRequest, projection.BlockerRetryAt,
 		projection.BlockerSuggestedAction, id, from, projection.WorkflowID, formatResourceLockTime(now))
 	if err != nil {
 		return false, err
@@ -1907,8 +1923,8 @@ func (s *Store) TransitionJobStatePayloadWithEvent(ctx context.Context, id strin
 	defer tx.Rollback()
 
 	projection := jobProjectionFromPayload(payload)
-	result, err := tx.ExecContext(ctx, `UPDATE jobs SET state = ?, `+bumpLifecycleGenerationSQL+`, payload = ?, payload_rev = payload_rev + 1, result_hash = ?, repo = ?, root_id = ?, pull_request = ?, blocker_retry_at = ?, blocker_suggested_action = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND state = ? AND workflow_id = ?`,
-		to, to, payload, jobResultHashFromPayload(payload), projection.Repo, jobRootID(id, projection), projection.PullRequest, projection.BlockerRetryAt,
+	result, err := tx.ExecContext(ctx, `UPDATE jobs SET state = ?, `+bumpLifecycleGenerationSQL+`, payload = ?, payload_rev = payload_rev + 1, model = COALESCE(NULLIF(?, ''), model), result_hash = ?, repo = ?, root_id = ?, pull_request = ?, blocker_retry_at = ?, blocker_suggested_action = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND state = ? AND workflow_id = ?`,
+		to, to, payload, jobModel(projection), jobResultHashFromPayload(payload), projection.Repo, jobRootID(id, projection), projection.PullRequest, projection.BlockerRetryAt,
 		projection.BlockerSuggestedAction, id, from, projection.WorkflowID)
 	if err != nil {
 		return false, err
@@ -2046,9 +2062,9 @@ func (s *Store) TransitionJobStatePayloadWithEventAndTaskTransition(ctx context.
 	}
 
 	projection := jobProjectionFromPayload(payload)
-	result, err := tx.ExecContext(ctx, `UPDATE jobs SET state = ?, `+bumpLifecycleGenerationSQL+`, payload = ?, payload_rev = payload_rev + 1, result_hash = ?, repo = ?, root_id = ?, pull_request = ?, blocker_retry_at = ?, blocker_suggested_action = ?, updated_at = CURRENT_TIMESTAMP
+	result, err := tx.ExecContext(ctx, `UPDATE jobs SET state = ?, `+bumpLifecycleGenerationSQL+`, payload = ?, payload_rev = payload_rev + 1, model = COALESCE(NULLIF(?, ''), model), result_hash = ?, repo = ?, root_id = ?, pull_request = ?, blocker_retry_at = ?, blocker_suggested_action = ?, updated_at = CURRENT_TIMESTAMP
 		WHERE id = ? AND state = ? AND workflow_id = ?`+noLiveSupersedeAdvanceLockSQL,
-		to, to, payload, jobResultHashFromPayload(payload), projection.Repo, jobRootID(id, projection), projection.PullRequest, projection.BlockerRetryAt,
+		to, to, payload, jobModel(projection), jobResultHashFromPayload(payload), projection.Repo, jobRootID(id, projection), projection.PullRequest, projection.BlockerRetryAt,
 		projection.BlockerSuggestedAction, id, from, projection.WorkflowID, formatResourceLockTime(now))
 	if err != nil {
 		return false, err
@@ -2092,8 +2108,8 @@ func (s *Store) UpdateJobPayload(ctx context.Context, id string, payload string)
 	}
 	defer tx.Rollback()
 	projection := jobProjectionFromPayload(payload)
-	result, err := tx.ExecContext(ctx, `UPDATE jobs SET payload = ?, payload_rev = payload_rev + 1, result_hash = ?, repo = ?, root_id = ?, pull_request = ?, blocker_retry_at = ?, blocker_suggested_action = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND workflow_id = ?`,
-		payload, jobResultHashFromPayload(payload), projection.Repo, jobRootID(id, projection), projection.PullRequest, projection.BlockerRetryAt,
+	result, err := tx.ExecContext(ctx, `UPDATE jobs SET payload = ?, payload_rev = payload_rev + 1, model = COALESCE(NULLIF(?, ''), model), result_hash = ?, repo = ?, root_id = ?, pull_request = ?, blocker_retry_at = ?, blocker_suggested_action = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND workflow_id = ?`,
+		payload, jobModel(projection), jobResultHashFromPayload(payload), projection.Repo, jobRootID(id, projection), projection.PullRequest, projection.BlockerRetryAt,
 		projection.BlockerSuggestedAction, id, projection.WorkflowID)
 	if err != nil {
 		return err
@@ -2268,9 +2284,9 @@ func (s *Store) rerouteQueuedJob(ctx context.Context, id string, payload string,
 	}
 	defer tx.Rollback()
 	projection := jobProjectionFromPayload(payload)
-	args := []any{payload, jobResultHashFromPayload(payload), projection.Repo, jobRootID(id, projection), projection.PullRequest, projection.BlockerRetryAt,
+	args := []any{payload, jobModel(projection), jobResultHashFromPayload(payload), projection.Repo, jobRootID(id, projection), projection.PullRequest, projection.BlockerRetryAt,
 		projection.BlockerSuggestedAction, id, projection.WorkflowID, atGeneration}
-	result, err := tx.ExecContext(ctx, `UPDATE jobs SET payload = ?, payload_rev = payload_rev + 1, result_hash = ?, repo = ?, root_id = ?, pull_request = ?, blocker_retry_at = ?, blocker_suggested_action = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND workflow_id = ? AND lifecycle_generation = ? AND state = 'queued'`+clause,
+	result, err := tx.ExecContext(ctx, `UPDATE jobs SET payload = ?, payload_rev = payload_rev + 1, model = COALESCE(NULLIF(?, ''), model), result_hash = ?, repo = ?, root_id = ?, pull_request = ?, blocker_retry_at = ?, blocker_suggested_action = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND workflow_id = ? AND lifecycle_generation = ? AND state = 'queued'`+clause,
 		append(args, clauseArgs...)...)
 	if err != nil {
 		return false, err
@@ -2327,8 +2343,8 @@ func (s *Store) UpdateJobPayloadAtGeneration(ctx context.Context, id string, pay
 	}
 	defer tx.Rollback()
 	projection := jobProjectionFromPayload(payload)
-	result, err := tx.ExecContext(ctx, `UPDATE jobs SET payload = ?, payload_rev = payload_rev + 1, result_hash = ?, repo = ?, root_id = ?, pull_request = ?, blocker_retry_at = ?, blocker_suggested_action = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND workflow_id = ? AND lifecycle_generation = ?`,
-		payload, jobResultHashFromPayload(payload), projection.Repo, jobRootID(id, projection), projection.PullRequest, projection.BlockerRetryAt,
+	result, err := tx.ExecContext(ctx, `UPDATE jobs SET payload = ?, payload_rev = payload_rev + 1, model = COALESCE(NULLIF(?, ''), model), result_hash = ?, repo = ?, root_id = ?, pull_request = ?, blocker_retry_at = ?, blocker_suggested_action = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND workflow_id = ? AND lifecycle_generation = ?`,
+		payload, jobModel(projection), jobResultHashFromPayload(payload), projection.Repo, jobRootID(id, projection), projection.PullRequest, projection.BlockerRetryAt,
 		projection.BlockerSuggestedAction, id, projection.WorkflowID, atGeneration)
 	if err != nil {
 		return false, err
@@ -2359,8 +2375,8 @@ func (s *Store) UpdateJobPayloadAndStateWithEvent(ctx context.Context, id string
 	}
 	defer tx.Rollback()
 	projection := jobProjectionFromPayload(payload)
-	result, err := tx.ExecContext(ctx, `UPDATE jobs SET state = ?, `+bumpLifecycleGenerationSQL+`, payload = ?, payload_rev = payload_rev + 1, result_hash = ?, repo = ?, root_id = ?, pull_request = ?, blocker_retry_at = ?, blocker_suggested_action = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND workflow_id = ?`,
-		state, state, payload, jobResultHashFromPayload(payload), projection.Repo, jobRootID(id, projection), projection.PullRequest, projection.BlockerRetryAt,
+	result, err := tx.ExecContext(ctx, `UPDATE jobs SET state = ?, `+bumpLifecycleGenerationSQL+`, payload = ?, payload_rev = payload_rev + 1, model = COALESCE(NULLIF(?, ''), model), result_hash = ?, repo = ?, root_id = ?, pull_request = ?, blocker_retry_at = ?, blocker_suggested_action = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND workflow_id = ?`,
+		state, state, payload, jobModel(projection), jobResultHashFromPayload(payload), projection.Repo, jobRootID(id, projection), projection.PullRequest, projection.BlockerRetryAt,
 		projection.BlockerSuggestedAction, id, projection.WorkflowID)
 	if err != nil {
 		return err
@@ -3451,8 +3467,8 @@ func (s *Store) TransitionJobStateWithPayloadAndEvents(ctx context.Context, id s
 		text := string(payload)
 		projection := jobProjectionFromPayload(text)
 		var result sql.Result
-		result, err = tx.ExecContext(ctx, `UPDATE jobs SET state = ?, payload = ?, payload_rev = payload_rev + 1, result_hash = ?, repo = ?, root_id = ?, pull_request = ?, blocker_retry_at = ?, blocker_suggested_action = ?, `+bumpLifecycleGenerationSQL+`, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND state = ?`,
-			to, text, jobResultHashFromPayload(text), projection.Repo, jobRootID(id, projection), projection.PullRequest,
+		result, err = tx.ExecContext(ctx, `UPDATE jobs SET state = ?, payload = ?, payload_rev = payload_rev + 1, model = COALESCE(NULLIF(?, ''), model), result_hash = ?, repo = ?, root_id = ?, pull_request = ?, blocker_retry_at = ?, blocker_suggested_action = ?, `+bumpLifecycleGenerationSQL+`, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND state = ?`,
+			to, text, jobModel(projection), jobResultHashFromPayload(text), projection.Repo, jobRootID(id, projection), projection.PullRequest,
 			projection.BlockerRetryAt, projection.BlockerSuggestedAction, to, id, from)
 		if err == nil {
 			var affected int64

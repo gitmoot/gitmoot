@@ -53,6 +53,7 @@ func (e Engine) mailbox() Mailbox {
 		return e.RecordReviewFindingsToLedger(ctx, job, payload)
 	}
 	mb.ReviewModelPool = e.ReviewModelPool
+	mb.ReviewLaterRoundsModel = e.ReviewLaterRoundsModel
 	mb.RuntimeDefaultEffort = e.RuntimeDefaultEffort
 	mb.resultCheckMode = normalizeResultCheckMode(e.ResultCheckMode)
 	// Session review jobs close through the Mailbox and never run AdvanceJob, so

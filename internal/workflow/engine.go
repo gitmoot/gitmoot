@@ -118,6 +118,9 @@ type Engine struct {
 	// pass through the same Mailbox chokepoint, so the resolver must reach it
 	// from here too or the fallback stays unreachable on that path.
 	ReviewModelPool func(purpose string) []string
+	// ReviewLaterRoundsModel resolves a repository's optional later_rounds_model
+	// for pre-merge review rounds >= 2 (#3089).
+	ReviewLaterRoundsModel func(repo string, now time.Time) (string, error)
 	// RuntimeDefaultEffort mirrors RuntimeDefaultModel for the runtime registry's
 	// default_effort fallback.
 	RuntimeDefaultEffort func(runtimeName string) string

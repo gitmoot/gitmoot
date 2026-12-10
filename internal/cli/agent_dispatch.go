@@ -468,9 +468,10 @@ type localAgentDispatchRequest struct {
 	JobID string
 	// ReviewPurpose, ReviewModelPool and ReviewRequester are persisted on the
 	// payload for the router's fallback and notification; see workflow.JobPayload.
-	ReviewPurpose   string
-	ReviewModelPool []string
-	ReviewRequester string
+	ReviewPurpose      string
+	ReviewModelPool    []string
+	ReviewRoutingRound int
+	ReviewRequester    string
 	// ReviewScope bounds a router delta review to baseline..head (#2177). Nil
 	// means a full review against the pull request base, which is what every
 	// router request did before delta review existed.
@@ -1168,11 +1169,7 @@ func dispatchLocalAgentJob(ctx context.Context, store *db.Store, request localAg
 	if request.Action == "review" {
 		requiredEvents = append(requiredEvents, db.JobEvent{Kind: "review_backend_route_selected", Message: request.ReviewRouteReason})
 	}
-	mailbox := workflow.NewMailbox(store)
-	mailbox.RuntimeDefaultModel = runtimeDefaultModelResolver(request.Home)
-	mailbox.ReviewModelPool = reviewModelPoolResolver(request.Home)
-	mailbox.RequireWorkflowPolicy = requireWorkflowPolicyResolver(request.Home)
-	mailbox.OrgPolicy = orgPolicy
+	mailbox := newCLIEnqueueMailbox(store, request.Home, orgPolicy)
 	job, err := mailbox.Enqueue(ctx, workflow.JobRequest{
 		ID:                     jobID,
 		Agent:                  agent.Name,
@@ -1221,6 +1218,7 @@ func dispatchLocalAgentJob(ctx context.Context, store *db.Store, request localAg
 		ReadOnlySeat:           readOnlyWorktreePath != "" || request.remoteSource,
 		ReviewPurpose:          request.ReviewPurpose,
 		ReviewModelPool:        request.ReviewModelPool,
+		ReviewRoutingRound:     request.ReviewRoutingRound,
 		ReviewRequester:        request.ReviewRequester,
 		ReviewScope:            request.ReviewScope,
 	})
@@ -1571,64 +1569,18 @@ func buildLocalAgentJobOutput(latest db.Job, request localAgentDispatchRequest) 
 	}, nil
 }
 
-func enqueuePermissionBlockedLocalAgentJob(ctx context.Context, store *db.Store, request localAgentDispatchRequest, repo string, defaultBranch string, agentName string, overrideRuntime string, overrideRef string, orgPolicy func(string) workflow.OrgEnforcement) (localAgentJobOutput, error) {
+// newCLIEnqueueMailbox constructs the shared CLI enqueue mailbox with the
+// home-aware resolvers (default model, review pool, later-rounds trial model,
+// workflow policy, and org policy) so every CLI enqueue path applies the same
+// routing rules (#3089).
+func newCLIEnqueueMailbox(store *db.Store, home string, orgPolicy func(string) workflow.OrgEnforcement) workflow.Mailbox {
 	mailbox := workflow.NewMailbox(store)
-	mailbox.RuntimeDefaultModel = runtimeDefaultModelResolver(request.Home)
-	mailbox.ReviewModelPool = reviewModelPoolResolver(request.Home)
-	mailbox.RequireWorkflowPolicy = requireWorkflowPolicyResolver(request.Home)
+	mailbox.RuntimeDefaultModel = runtimeDefaultModelResolver(home)
+	mailbox.ReviewModelPool = reviewModelPoolResolver(home)
+	mailbox.ReviewLaterRoundsModel = reviewLaterRoundsModelResolver(home)
+	mailbox.RequireWorkflowPolicy = requireWorkflowPolicyResolver(home)
 	mailbox.OrgPolicy = orgPolicy
-	job, err := mailbox.Enqueue(ctx, workflow.JobRequest{
-		ID:             localAgentJobID(request.Action, agentName),
-		Agent:          agentName,
-		Action:         request.Action,
-		Repo:           repo,
-		Branch:         firstNonEmpty(request.Branch, defaultBranch),
-		PullRequest:    request.PullRequest,
-		HeadSHA:        request.HeadSHA,
-		GoalID:         request.GoalID,
-		TaskID:         request.TaskID,
-		TaskTitle:      request.TaskTitle,
-		Reviewers:      request.Reviewers,
-		Sender:         "local",
-		ActingOrgRole:  request.ActingOrgRole,
-		OperatorOrigin: request.OperatorOrigin,
-		Instructions:   request.Instructions,
-		// Persist the per-job --model and the resolved --runtime/--session override
-		// (#531) on the BLOCKED job too: `gitmoot job retry` re-runs the stored
-		// payload as-is, so dropping them here would silently retry the job on the
-		// agent's default runtime — resuming the default-runtime session the user's
-		// --runtime explicitly asked it to stay off.
-		Model:              request.Model,
-		Effort:             request.Effort,
-		WorkflowID:         request.WorkflowID,
-		RuntimeOverride:    overrideRuntime,
-		RuntimeOverrideRef: overrideRef,
-	})
-	if err != nil {
-		return localAgentJobOutput{}, err
-	}
-	if reason := strings.TrimSpace(request.RouterBypassReason); reason != "" {
-		if err := store.AddJobEvent(ctx, db.JobEvent{JobID: job.ID, Kind: "router_bypassed", Message: "dispatched WITHOUT the review router: " + reason + " cannot be expressed by `review request`"}); err != nil {
-			return localAgentJobOutput{}, err
-		}
-	}
-	if err := store.AddJobEvent(ctx, db.JobEvent{JobID: job.ID, Kind: "route_selected", Message: routeSelectedMessage(request)}); err != nil {
-		return localAgentJobOutput{}, err
-	}
-	if _, err := markJobPermissionBlocked(ctx, store, job); err != nil {
-		return localAgentJobOutput{}, err
-	}
-	return localAgentJobOutput{
-		JobID:                job.ID,
-		State:                string(workflow.JobBlocked),
-		Repo:                 repo,
-		Agent:                job.Agent,
-		Action:               job.Type,
-		SelectedAction:       request.SelectedAction,
-		SelectedActionReason: request.SelectedActionReason,
-		ExecutionPath:        request.ExecutionPath,
-		RawOutputCount:       0,
-	}, nil
+	return mailbox
 }
 
 func routeSelectedMessage(request localAgentDispatchRequest) string {
