@@ -431,10 +431,12 @@ func TestChecksRoutedReviewKeepsTheRemoteGates(t *testing.T) {
 		routeLines     string
 		checks         []github.PullRequestCheck
 		retargetAtRead int
+		moveHeadAtRead int
 		reason         string // "" admits the review
 		state          workflow.JobState
 		provisions     int
 		event          string // a job event must contain it
+		noEvent        string // no job event may contain it
 	}{
 		"a retarget during admission classifies against the new target": {
 			checks: []github.PullRequestCheck{{Name: "build", State: "success"}, optionalPreview}, retargetAtRead: 2,
@@ -449,6 +451,15 @@ func TestChecksRoutedReviewKeepsTheRemoteGates(t *testing.T) {
 		"a retarget after admission stops a merged-tree upload": {
 			routeLines: "checks_upload = \"merged-tree\"\n",
 			checks:     []github.PullRequestCheck{{Name: "build", State: "success"}, optionalPreview}, retargetAtRead: 3, event: "merged-tree upload: remote source pull request was retargeted from main to release"},
+		// #3145: the merged-tree upload checks the head it reads, as the
+		// GitHub-fetching source does, and a skip still reviews whatever
+		// head the pull request has.
+		"a push after admission stops a merged-tree upload": {
+			routeLines: "checks_upload = \"merged-tree\"\n",
+			checks:     []github.PullRequestCheck{{Name: "build", State: "success"}}, moveHeadAtRead: 3, event: "merged-tree upload: remote source pull request head moved"},
+		"a merged-tree upload that skips the gates takes the moved head": {
+			routeLines: "checks_upload = \"merged-tree\"\nchecks_remote_gates = \"skip\"\n",
+			checks:     []github.PullRequestCheck{{Name: "build", State: "success"}}, moveHeadAtRead: 1, noEvent: "head moved"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := checksRoutedAdmissionFixture(t, tc.routeLines)
@@ -462,11 +473,11 @@ func TestChecksRoutedReviewKeepsTheRemoteGates(t *testing.T) {
 			f.github.pull.BaseRef = base
 			f.github.requiredKnown = true
 			f.github.checks = tc.checks
-			forge := &protectionMovesHead3133{stub: f.github, retargetTo: "release", retargetAtRead: tc.retargetAtRead, requiredByBranch: required}
+			forge := &protectionMovesHead3133{stub: f.github, retargetTo: "release", retargetAtRead: tc.retargetAtRead, moveHeadAtRead: tc.moveHeadAtRead, requiredByBranch: required}
 			f.worker.ReviewAdmissionGitHubFactory = func(string) remoteReviewAdmissionGitHub { return forge }
 			f.run(t)
-			if forge.pullReads < tc.retargetAtRead {
-				t.Fatalf("pull request read %d times; the test needs the retarget at read %d", forge.pullReads, tc.retargetAtRead)
+			if reads := max(tc.retargetAtRead, tc.moveHeadAtRead); forge.pullReads < reads {
+				t.Fatalf("pull request read %d times; the test needs the move at read %d", forge.pullReads, reads)
 			}
 			if tc.reason != "" {
 				f.assertRefusedBeforeProvision(t, tc.reason, 0)
@@ -476,7 +487,7 @@ func TestChecksRoutedReviewKeepsTheRemoteGates(t *testing.T) {
 			if f.backend.provisionCalls != tc.provisions {
 				t.Fatalf("provider calls = %d, want %d", f.backend.provisionCalls, tc.provisions)
 			}
-			if tc.event == "" {
+			if tc.event == "" && tc.noEvent == "" {
 				return
 			}
 			events, err := f.store.ListJobEvents(f.ctx, f.job.ID)
@@ -484,9 +495,15 @@ func TestChecksRoutedReviewKeepsTheRemoteGates(t *testing.T) {
 				t.Fatal(err)
 			}
 			for _, event := range events {
-				if strings.Contains(event.Message, tc.event) {
+				if tc.noEvent != "" && strings.Contains(event.Message, tc.noEvent) {
+					t.Fatalf("job event %q contains %q", event.Message, tc.noEvent)
+				}
+				if tc.event != "" && strings.Contains(event.Message, tc.event) {
 					return
 				}
+			}
+			if tc.event == "" {
+				return
 			}
 			t.Fatalf("no job event contains %q; events: %+v", tc.event, events)
 		})
@@ -597,6 +614,7 @@ type protectionMovesHead3133 struct {
 	moveHeadTo       string
 	retargetTo       string
 	retargetAtRead   int
+	moveHeadAtRead   int
 	requiredByBranch map[string][]string
 	read             bool
 	pullReads        int
@@ -606,6 +624,9 @@ func (f *protectionMovesHead3133) GetPullRequest(ctx context.Context, repo githu
 	f.pullReads++
 	if f.retargetAtRead > 0 && f.pullReads == f.retargetAtRead {
 		f.stub.pull.BaseRef = f.retargetTo
+	}
+	if f.moveHeadAtRead > 0 && f.pullReads == f.moveHeadAtRead {
+		f.stub.pull.HeadSHA = strings.Repeat("e", 40)
 	}
 	return f.stub.GetPullRequest(ctx, repo, number)
 }

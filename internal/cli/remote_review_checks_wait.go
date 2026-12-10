@@ -81,14 +81,25 @@ func (s *checksGateWaits) hold(jobID string, generation int64, route workflow.Jo
 	s.waits[jobID] = checksGateWait{generation: generation, route: route, until: until}
 }
 
-// live reports whether any wait is recorded.
-func (s *checksGateWaits) live() bool {
+// prune forgets the waits expired at now and reports whether one of jobs
+// still holds a wait, so a pass with none reads no configuration.
+func (s *checksGateWaits) prune(jobs []db.Job, now time.Time) bool {
 	if s == nil {
 		return false
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return len(s.waits) > 0
+	for id, wait := range s.waits {
+		if !now.Before(wait.until) {
+			delete(s.waits, id)
+		}
+	}
+	for _, job := range jobs {
+		if _, ok := s.waits[job.ID]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 // filter drops the jobs still waiting and forgets every wait that no longer
@@ -149,20 +160,44 @@ func checksGateWaitObsolete(reviewConfig config.ReviewConfig, payload workflow.J
 	return err != nil || (enabled && !route.routed(payload))
 }
 
+// reviewConfigSnapshot is one dispatch pass's review configuration: read at
+// most once, and only when something in the pass needs it, so the scan's
+// routing and the checks-wait filter judge the pass by one reading (#3145).
+// A nil snapshot reads its own.
+type reviewConfigSnapshot struct {
+	paths  config.Paths
+	config config.ReviewConfig
+	err    error
+	loaded bool
+}
+
+// load returns the snapshot, reading it on first use. err is a failure to
+// resolve the config paths; a file that does not parse yields what the
+// loader kept, as every reader of this configuration has used it.
+func (s *reviewConfigSnapshot) load(worker jobWorker) (config.Paths, config.ReviewConfig, error) {
+	if !s.loaded {
+		s.loaded = true
+		if s.paths, s.err = worker.configPaths(); s.err == nil {
+			s.config, _ = config.LoadReviewConfig(s.paths)
+		}
+	}
+	return s.paths, s.config, s.err
+}
+
 // filterChecksGateWaits applies the worker's checks waits to jobs. The review
-// configuration is read once per call, outside the set's lock, and only when
-// a wait is recorded.
-func (w jobWorker) filterChecksGateWaits(jobs []db.Job) []db.Job {
-	if !w.checksGateWaits.live() {
+// configuration comes from snapshot, outside the set's lock, and only when
+// one of jobs holds a wait.
+func (w jobWorker) filterChecksGateWaits(jobs []db.Job, snapshot *reviewConfigSnapshot) []db.Job {
+	now := time.Now()
+	if !w.checksGateWaits.prune(jobs, now) {
 		return jobs
 	}
-	paths, err := w.configPaths()
-	if err != nil {
-		return w.checksGateWaits.filter(jobs, time.Now(), func(workflow.JobPayload) bool { return false })
+	if snapshot == nil {
+		snapshot = &reviewConfigSnapshot{}
 	}
-	reviewConfig, _ := config.LoadReviewConfig(paths)
-	return w.checksGateWaits.filter(jobs, time.Now(), func(payload workflow.JobPayload) bool {
-		return checksGateWaitObsolete(reviewConfig, payload)
+	_, reviewConfig, err := snapshot.load(w)
+	return w.checksGateWaits.filter(jobs, now, func(payload workflow.JobPayload) bool {
+		return err == nil && checksGateWaitObsolete(reviewConfig, payload)
 	})
 }
 

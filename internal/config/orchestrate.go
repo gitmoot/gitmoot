@@ -554,7 +554,9 @@ func ReviewConfigErrorsOnlyBlockingSeverity(err error) bool {
 // is not a field error (an unreadable or malformed file). The loader keeps
 // every other field as parsed and falls back per failed field, so a typo in a
 // field the caller does not read, or in another repository's section, must
-// not fail the caller's work (#3048).
+// not fail the caller's work (#3048). A section counts under the same key For
+// resolves its values by, so an error is applicable exactly where a valid
+// value would apply (#3145).
 func ReviewConfigErrorAffectsField(err error, repo, field string) bool {
 	affects := false
 	var visit func(error)
@@ -563,7 +565,7 @@ func ReviewConfigErrorAffectsField(err error, repo, field string) bool {
 			return
 		}
 		if fieldErr, ok := current.(*reviewConfigFieldError); ok {
-			if fieldErr.field == field && (fieldErr.repo == "" || strings.EqualFold(fieldErr.repo, strings.TrimSpace(repo))) {
+			if fieldErr.field == field && (fieldErr.repo == "" || fieldErr.repo == strings.TrimSpace(repo)) {
 				affects = true
 			}
 			return
@@ -601,6 +603,10 @@ type reviewPolicyOverride struct {
 	// kept per repository so dispatch refuses reviews of THAT repository
 	// instead of quietly running them locally, while other repositories load.
 	checksErr error
+	// gateOptOutIgnored is why this section's checks_remote_gates line was
+	// not applied: the file is not valid TOML, so the gates stay on
+	// (ChecksRemoteGatesIgnored).
+	gateOptOutIgnored error
 	// carryApprovalAcrossBaseMerge is the #2977 opt-in, nil when undeclared.
 	carryApprovalAcrossBaseMerge *bool
 	// execution is the repository's declared review execution policy (#2364),
@@ -849,6 +855,15 @@ func (c ReviewConfig) ChecksRoute(repo string) (ReviewChecksRoute, error) {
 	return override.checks, nil
 }
 
+// ChecksRemoteGatesIgnored reports why repo's checks_remote_gates line was
+// not applied: the config file is not valid TOML, so the remote gates stay
+// on. It is a diagnostic, never a load error, so an invalid file does not
+// also reset the review policy every caller of LoadReviewConfig applies
+// (#3145). nil when no line was dropped.
+func (c ReviewConfig) ChecksRemoteGatesIgnored(repo string) error {
+	return c.repos[strings.TrimSpace(repo)].gateOptOutIgnored
+}
+
 // For resolves the effective policy for repo. Risk classification settings remain global;
 // native fanout, blocking severity, findings consumption, and remote CI
 // admission support repository overrides.
@@ -999,6 +1014,11 @@ func LoadReviewConfig(paths Paths) (ReviewConfig, error) {
 			cfg.carryRefused = true
 		}
 		if dropGateOptOut && keyTextNames(item.key, checksRemoteGatesKey) {
+			if repo != "" {
+				override := cfg.repos[repo]
+				override.gateOptOutIgnored = fmt.Errorf("[repos.%q.review] %s was ignored, so the remote gates stay on: the config file is not valid TOML (%v)", repo, checksRemoteGatesKey, file.err)
+				cfg.repos[repo] = override
+			}
 			continue
 		}
 		if repo == "" {

@@ -207,7 +207,7 @@ func (w jobWorker) admitRemoteReview(ctx context.Context, job db.Job, payload wo
 			// for checks, however long; a repository without CI turns the
 			// gates off with checks_remote_gates = "skip".
 			if payload.ReviewChecksRouted && !ci.present {
-				return false, newRemoteReviewGateRefusal(remoteReviewAvoidedCIPending, fmt.Sprintf("no checks are reported for head %s yet; a checks-routed review waits for them (a repository without CI sets checks_remote_gates = \"skip\")", head))
+				return false, newRemoteReviewGateRefusal(remoteReviewAvoidedCIPending, fmt.Sprintf("no checks are reported for head %s yet; a checks-routed review waits for them (a repository without CI sets checks_remote_gates = \"skip\")", head)+checksGateOptOutIgnoredNote(reviewConfig, payload))
 			}
 			// A review moved here for capacity (#2372, owner decision): a
 			// repository with no CI at all is allowed, because it can never
@@ -221,7 +221,7 @@ func (w jobWorker) admitRemoteReview(ctx context.Context, job db.Job, payload wo
 				if ci.pendingOnly {
 					reason = remoteReviewAvoidedCIPending
 				}
-				return false, newRemoteReviewGateRefusal(reason, ci.detail)
+				return false, newRemoteReviewGateRefusal(reason, ci.detail+checksGateOptOutIgnoredNote(reviewConfig, payload))
 			}
 		}
 	}
@@ -385,11 +385,9 @@ func remoteReviewBookkeepingCheck(name string) bool {
 // check cannot stand in for a required one GitHub has not registered yet.
 func classifyRemoteReviewChecks(checks []github.PullRequestCheck, protection *remoteReviewBaseProtection) remoteReviewCheckState {
 	result := remoteReviewCheckState{green: true}
-	reported := make(map[string]bool, len(checks))
 	ignored := false
 	for _, check := range checks {
 		name := strings.TrimSpace(check.Name)
-		reported[name] = true
 		if remoteReviewBookkeepingCheck(name) {
 			continue
 		}
@@ -421,6 +419,10 @@ func classifyRemoteReviewChecks(checks []github.PullRequestCheck, protection *re
 		// A required context that has not reported is CI the repository
 		// has, whatever else reported: the head waits for it rather than
 		// reading as a repository without CI.
+		reported := make(map[string]bool, len(checks))
+		for _, check := range checks {
+			reported[strings.TrimSpace(check.Name)] = true
+		}
 		if missing := protection.unreported(reported); missing != "" {
 			result.present, result.green, result.pendingOnly = true, false, true
 			result.detail = fmt.Sprintf("remote review CI policy requires green current-head checks; required check %q has not reported yet", missing)
@@ -575,6 +577,19 @@ func reviewChecksGatesSkipped(reviewConfig config.ReviewConfig, payload workflow
 	}
 	route, err := reviewConfig.ChecksRoute(strings.TrimSpace(payload.Repo))
 	return err == nil && route.Enabled() && route.SkipRemoteGates
+}
+
+// checksGateOptOutIgnoredNote names, for a checks-routed review the gates
+// refused, a checks_remote_gates = "skip" the loader could not apply, so the
+// operator learns why the configured opt-out did not hold (#3145).
+func checksGateOptOutIgnoredNote(reviewConfig config.ReviewConfig, payload workflow.JobPayload) string {
+	if !payload.ReviewChecksRouted {
+		return ""
+	}
+	if err := reviewConfig.ChecksRemoteGatesIgnored(strings.TrimSpace(payload.Repo)); err != nil {
+		return "; " + err.Error()
+	}
+	return ""
 }
 
 // checksHoldEligible reports whether payload is a checks-routed review the

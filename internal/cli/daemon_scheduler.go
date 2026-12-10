@@ -2981,6 +2981,9 @@ func listPendingQueuedJobs(ctx context.Context, worker jobWorker, repoFilter str
 	// construction - an operator can stop the intake, watch in-flight work finish,
 	// and restart into a real idle window - which is the half that needs no FD
 	// preservation and no owner-scale design decision.
+	// One reading of the review configuration serves the routing scan and
+	// the checks-wait filter below (#3145).
+	reviewConfig := &reviewConfigSnapshot{}
 	if forDispatch {
 		draining, err := daemonDrainActive(worker.DrainSentinelPath)
 		if err != nil {
@@ -2994,7 +2997,7 @@ func listPendingQueuedJobs(ctx context.Context, worker jobWorker, repoFilter str
 		// with no backend, and without this an AnySandbox-routed review waited
 		// for, and was charged to, a host slot. It also goes before the disk
 		// guard, which then passes a routed review through unchanged.
-		jobs = routeQueuedReviewChecks(ctx, worker, jobs)
+		jobs = routeQueuedReviewChecks(ctx, worker, jobs, reviewConfig)
 		// Below the hard floor nothing new dispatches, reviews included. In the
 		// review warning band ([disk_guard] remote_reviews) reviews move to E2B
 		// and every other job keeps dispatching. This runs after the drain check,
@@ -3016,7 +3019,7 @@ func listPendingQueuedJobs(ctx context.Context, worker jobWorker, repoFilter str
 	// or until its route, generation or gate policy changes. It runs after
 	// the dispatch scan above, so a route that scan just moved or removed
 	// ends the wait on this same pass.
-	jobs = worker.filterChecksGateWaits(jobs)
+	jobs = worker.filterChecksGateWaits(jobs, reviewConfig)
 	// Nothing in scope: the role read below would go unused.
 	if len(jobs) == 0 {
 		return nil, nil

@@ -437,16 +437,13 @@ func (w jobWorker) persistReviewRoute(ctx context.Context, job db.Job, payload w
 // It does the same for a review whose [review] remote_provider default
 // changed (#3095), so the review waits in its new provider's lane. A review
 // the route refuses is left as it is, for run to refuse; one that left the
-// queue meanwhile is dropped. The configuration is read once per scan, only
-// when the scan holds a review, and each review is routed by that one
-// snapshot.
-func routeQueuedReviewChecks(ctx context.Context, worker jobWorker, jobs []db.Job) []db.Job {
-	var (
-		paths        config.Paths
-		reviewConfig config.ReviewConfig
-		loaded       bool
-		configured   = map[string]bool{}
-	)
+// queue meanwhile is dropped. The configuration comes from snapshot, read
+// only when the scan holds a review, and each review is routed by it.
+func routeQueuedReviewChecks(ctx context.Context, worker jobWorker, jobs []db.Job, snapshot *reviewConfigSnapshot) []db.Job {
+	if snapshot == nil {
+		snapshot = &reviewConfigSnapshot{}
+	}
+	configured := map[string]bool{}
 	providerConfigured := func(provider string) bool {
 		ok, seen := configured[provider]
 		if !seen {
@@ -458,13 +455,9 @@ func routeQueuedReviewChecks(ctx context.Context, worker jobWorker, jobs []db.Jo
 	kept := jobs[:0]
 	for _, job := range jobs {
 		if strings.EqualFold(strings.TrimSpace(job.Type), "review") {
-			if !loaded {
-				var err error
-				if paths, err = worker.configPaths(); err != nil {
-					return jobs
-				}
-				reviewConfig, _ = config.LoadReviewConfig(paths)
-				loaded = true
+			paths, reviewConfig, err := snapshot.load(worker)
+			if err != nil {
+				return jobs
 			}
 			if payload, err := daemonJobPayload(job); err == nil {
 				route, enabled, err := reviewChecksRouteForPayload(reviewConfig, payload)

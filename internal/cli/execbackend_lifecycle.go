@@ -596,14 +596,29 @@ func (w jobWorker) remoteReviewDiffBaseHEAD(ctx context.Context, job db.Job, che
 			forgePull = &pull
 			return pull, nil
 		}
-		pull, err := w.Store.GetPullRequest(ctx, payload.Repo, int64(payload.PullRequest))
 		baseBranch := ""
-		switch {
-		case err == nil:
-			baseBranch = strings.TrimSpace(pull.BaseBranch)
-		case errors.Is(err, sql.ErrNoRows):
-		default:
-			return "", fmt.Errorf("load PR #%d: %w", payload.PullRequest, err)
+		if remoteReviewAdmittedBase(ctx) != "" {
+			// The CI verdict that admitted the review read its target's
+			// protection, and a cached row can hide a retarget since then,
+			// so an admitted review takes its target from the forge and is
+			// refused when that is no longer the admitted one (#3145).
+			forge, err := loadForgePull()
+			if err != nil {
+				return "", err
+			}
+			baseBranch = strings.TrimSpace(forge.BaseRef)
+			if err := remoteReviewRetargetedSinceAdmission(ctx, baseBranch); err != nil {
+				return "", err
+			}
+		} else {
+			pull, err := w.Store.GetPullRequest(ctx, payload.Repo, int64(payload.PullRequest))
+			switch {
+			case err == nil:
+				baseBranch = strings.TrimSpace(pull.BaseBranch)
+			case errors.Is(err, sql.ErrNoRows):
+			default:
+				return "", fmt.Errorf("load PR #%d: %w", payload.PullRequest, err)
+			}
 		}
 		if baseBranch == "" {
 			// The watcher only caches PRs it has seen, and some cached rows
