@@ -45,13 +45,18 @@ func (f settleFixture) status(name, state string) {
 	}
 }
 
-// leave takes pull request 80 out of the open listing, merged or closed.
+// settleClosedAt is a closure an hour old, past settleQuietPeriod.
+var settleClosedAt = time.Now().UTC().Add(-time.Hour).Format(time.RFC3339)
+
+// leave takes pull request 80 out of the open listing, merged or closed, an
+// hour ago.
 func (f settleFixture) leave(merged bool) {
 	pull := f.client.pulls[0]
 	pull.State = "closed"
 	pull.Merged = merged
+	pull.ClosedAt = settleClosedAt
 	if merged {
-		pull.MergedAt = "2026-12-09T06:17:16Z"
+		pull.MergedAt = settleClosedAt
 	}
 	f.client.pulls = nil
 	f.client.pullsByNumber[80] = pull
@@ -137,7 +142,7 @@ func TestPollOnceKeepsWatchingAPullRequestItCouldNotSettle3159(t *testing.T) {
 	f.client.pulls = nil
 	f.poll()
 	f.client.getPullRequestErr = errors.New("HTTP 502")
-	f.client.pullsByNumber[80] = github.PullRequest{Number: 80, State: "closed", HeadSHA: "h80", MergedAt: "2026-12-09T06:17:16Z"}
+	f.client.pullsByNumber[80] = github.PullRequest{Number: 80, State: "closed", HeadSHA: "h80", MergedAt: settleClosedAt}
 	f.poll()
 	if posted := f.postedAfter(seeded); len(posted) != 0 {
 		t.Fatalf("posted %+v while the pull request read as open or failed; want nothing yet", posted)
@@ -205,14 +210,14 @@ func TestPollOnceDefersSettlingAHeadAnOpenPullRequestShares3159(t *testing.T) {
 	f.status(workflow.GitmootReviewLevelContext, "pending")
 	seeded := len(f.client.statuses)
 
-	f.client.pullsByNumber[80] = github.PullRequest{Number: 80, State: "closed", HeadSHA: "h80", Merged: true, MergedAt: "2026-12-09T06:17:16Z"}
+	f.client.pullsByNumber[80] = github.PullRequest{Number: 80, State: "closed", HeadSHA: "h80", Merged: true, MergedAt: settleClosedAt, ClosedAt: settleClosedAt}
 	f.client.pulls = f.client.pulls[1:]
 	f.poll()
 	if posted := f.postedAfter(seeded); len(posted) != 0 {
 		t.Fatalf("posted %+v while open #81 shares the head; want nothing", posted)
 	}
 
-	f.client.pullsByNumber[81] = github.PullRequest{Number: 81, State: "closed", HeadSHA: "h80"}
+	f.client.pullsByNumber[81] = github.PullRequest{Number: 81, State: "closed", HeadSHA: "h80", ClosedAt: settleClosedAt}
 	f.client.pulls = nil
 	f.poll()
 	if got := f.latest(workflow.GitmootReviewLevelContext); got.State == "pending" {
@@ -220,18 +225,17 @@ func TestPollOnceDefersSettlingAHeadAnOpenPullRequestShares3159(t *testing.T) {
 	}
 }
 
-// #3159 review P1 (rounds 1 and 2): a job working on the pull request posts
-// its own verdict when it finishes, and GitHub has no conditional status
-// write, so a settlement beside it could replace that newer verdict. The
-// settlement waits until no queued or running job is working on the pull
-// request, and the job's verdict stands.
+// #3159 review P1 (rounds 1-3): a job working on the pull request posts its
+// own verdict, and may post it after the job turned terminal; GitHub has no
+// conditional status write. Settlement waits while the job is queued or
+// running and for settleQuietPeriod after it ends, and the verdict stands.
 func TestPollOnceDefersSettlingWhileAJobWorksOnThePullRequest3159(t *testing.T) {
 	ctx := context.Background()
 	f := newSettleFixture(t)
 	f.poll()
 	f.status(workflow.GitmootReviewLevelContext, "pending")
 	seeded := len(f.client.statuses)
-	payload := `{"repo":"jerryfane/local-image-studio","pull_request":80}`
+	payload := `{"repo":"jerryfane/local-image-studio","pull_request":80,"head_sha":"h80"}`
 	if err := f.daemon.Store.CreateJob(ctx, db.Job{ID: "review-80", Agent: "reviewer", Type: "review", State: string(workflow.JobRunning), Payload: payload}); err != nil {
 		t.Fatal(err)
 	}
@@ -241,14 +245,62 @@ func TestPollOnceDefersSettlingWhileAJobWorksOnThePullRequest3159(t *testing.T) 
 		t.Fatalf("posted %+v while a job works on the pull request; want nothing", posted)
 	}
 
-	// The job posts its verdict and ends; settlement leaves the verdict alone.
-	f.status(workflow.GitmootReviewLevelContext, "success")
+	// The job ends before its verdict is posted: settlement still waits.
 	if err := f.daemon.Store.UpdateJobState(ctx, "review-80", string(workflow.JobSucceeded)); err != nil {
 		t.Fatal(err)
 	}
 	f.poll()
+	if posted := f.postedAfter(seeded); len(posted) != 0 {
+		t.Fatalf("posted %+v right after the job ended; want nothing while its verdict may be in flight", posted)
+	}
+	f.status(workflow.GitmootReviewLevelContext, "success")
+	f.daemon.Now = func() time.Time { return time.Now().Add(settleQuietPeriod + time.Minute) }
+	f.poll()
 	if got := f.latest(workflow.GitmootReviewLevelContext); got.State != "success" || got.Description != "seeded" {
 		t.Fatalf("review-level is %+v; want the job's verdict to stand", got)
+	}
+}
+
+// #3159 review P2 (round 3): statuses belong to a commit, so a job on another
+// closed pull request with the same head holds the settlement too.
+func TestPollOnceDefersSettlingAHeadAJobOnAnotherPullRequestNames3159(t *testing.T) {
+	ctx := context.Background()
+	f := newSettleFixture(t)
+	f.client.pulls = append(f.client.pulls, github.PullRequest{Number: 81, State: "open", HeadRef: "feature", BaseRef: "release", HeadSHA: "h80"})
+	f.poll()
+	f.status(workflow.GitmootReviewLevelContext, "pending")
+	seeded := len(f.client.statuses)
+	payload := `{"repo":"jerryfane/local-image-studio","pull_request":81,"head_sha":"h80"}`
+	if err := f.daemon.Store.CreateJob(ctx, db.Job{ID: "review-81", Agent: "reviewer", Type: "review", State: string(workflow.JobRunning), Payload: payload}); err != nil {
+		t.Fatal(err)
+	}
+	f.client.pullsByNumber[80] = github.PullRequest{Number: 80, State: "closed", HeadSHA: "h80", ClosedAt: settleClosedAt}
+	f.client.pullsByNumber[81] = github.PullRequest{Number: 81, State: "closed", HeadSHA: "h80", ClosedAt: settleClosedAt}
+	f.client.pulls = nil
+	f.poll()
+	if posted := f.postedAfter(seeded); len(posted) != 0 {
+		t.Fatalf("posted %+v while a job on #81 names the head; want nothing", posted)
+	}
+}
+
+// #3159 round 3: a closure younger than settleQuietPeriod is not settled yet,
+// so a verdict posted around the merge lands first.
+func TestPollOnceWaitsOutTheQuietPeriodAfterAClosure3159(t *testing.T) {
+	f := newSettleFixture(t)
+	f.poll()
+	f.status(workflow.GitmootReviewLevelContext, "pending")
+	seeded := len(f.client.statuses)
+	f.leave(true)
+	closed, _ := time.Parse(time.RFC3339, settleClosedAt)
+	f.daemon.Now = func() time.Time { return closed.Add(settleQuietPeriod - time.Minute) }
+	f.poll()
+	if posted := f.postedAfter(seeded); len(posted) != 0 {
+		t.Fatalf("posted %+v %s after the merge; want nothing inside the quiet period", posted, settleQuietPeriod-time.Minute)
+	}
+	f.daemon.Now = nil
+	f.poll()
+	if got := f.latest(workflow.GitmootReviewLevelContext); got.State != "success" {
+		t.Fatalf("review-level is %+v once the quiet period passed; want it settled", got)
 	}
 }
 
@@ -299,7 +351,6 @@ func TestPollOnceSettlesEveryContextItCanWrite3159(t *testing.T) {
 // the rest, whatever the clock says.
 func TestPollOnceReachesEveryClosedPullRequestPastOnesThatKeepFailing3159(t *testing.T) {
 	f := newSettleFixture(t)
-	f.daemon.Now = func() time.Time { return time.Date(2026, 12, 9, 6, 0, 0, 0, time.UTC) }
 	f.client.pulls = nil
 	for number := int64(1); number <= 30; number++ {
 		f.client.pulls = append(f.client.pulls, github.PullRequest{Number: number, State: "open", HeadRef: fmt.Sprintf("b%d", number), BaseRef: "main", HeadSHA: fmt.Sprintf("h%d", number)})
@@ -311,7 +362,7 @@ func TestPollOnceReachesEveryClosedPullRequestPastOnesThatKeepFailing3159(t *tes
 			t.Fatal(err)
 		}
 		// #1-#20 cannot be read; #21-#30 merged.
-		f.client.pullsByNumber[number] = github.PullRequest{Number: number, State: "closed", HeadSHA: head, Merged: true, MergedAt: "2026-12-09T06:17:16Z"}
+		f.client.pullsByNumber[number] = github.PullRequest{Number: number, State: "closed", HeadSHA: head, Merged: true, MergedAt: settleClosedAt}
 	}
 	f.client.pulls = nil
 	f.poll()

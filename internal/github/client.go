@@ -98,6 +98,8 @@ type PullRequest struct {
 	// which is always false on the list. It defaults to "" so callers that ignore
 	// it are byte-identical.
 	MergedAt string `json:"merged_at"`
+	// ClosedAt is when the PR was closed or merged (RFC3339), or "" while open.
+	ClosedAt string `json:"closed_at"`
 	// Body is the PR description. It is additive (#467): the daemon's revert
 	// detection reads it for a GitHub Revert-button body (`Reverts owner/repo#NN`)
 	// to map a revert back to the original PR. It defaults to "" so every existing
@@ -155,6 +157,7 @@ func (p *PullRequest) UnmarshalJSON(data []byte) error {
 		Merged         bool            `json:"merged"`
 		Draft          json.RawMessage `json:"draft"`
 		MergedAt       string          `json:"merged_at"`
+		ClosedAt       string          `json:"closed_at"`
 		Body           string          `json:"body"`
 		Mergeable      *bool           `json:"mergeable"`
 		MergeableState string          `json:"mergeable_state"`
@@ -192,6 +195,7 @@ func (p *PullRequest) UnmarshalJSON(data []byte) error {
 	p.Draft = draft
 	p.DraftUnknown = draftUnknown
 	p.MergedAt = decoded.MergedAt
+	p.ClosedAt = decoded.ClosedAt
 	p.Body = decoded.Body
 	p.Mergeable = decoded.Mergeable
 	p.MergeableState = strings.TrimSpace(decoded.MergeableState)

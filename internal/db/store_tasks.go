@@ -1494,6 +1494,42 @@ func (s *Store) ForgetPullRequestStatusWatch(ctx context.Context, repoFullName s
 	return err
 }
 
+// PullRequestStatusWriter is the pull request and head a job of a repository
+// names: such a job can post gitmoot statuses on that head (#3159).
+type PullRequestStatusWriter struct {
+	PullRequest int64
+	HeadSHA     string
+}
+
+// ListPullRequestStatusWriters returns the pull request and head of every job
+// of repoFullName that is queued or running, or that reached a terminal state
+// at or after since. It reads the denormalized repo and pull_request columns
+// and only the head from the payload, so no verdict data is decoded. repo is
+// matched as written and lower-cased, the two spellings jobs carry.
+func (s *Store) ListPullRequestStatusWriters(ctx context.Context, repoFullName string, since time.Time) ([]PullRequestStatusWriter, error) {
+	repoFullName = strings.TrimSpace(repoFullName)
+	lower := strings.ToLower(repoFullName)
+	rows, err := s.db.QueryContext(ctx, `SELECT pull_request, CASE WHEN json_valid(payload) THEN COALESCE(json_extract(payload, '$.head_sha'), '') ELSE '' END
+FROM jobs WHERE state IN ('queued', 'running') AND repo IN (?, ?)
+UNION ALL
+SELECT pull_request, CASE WHEN json_valid(payload) THEN COALESCE(json_extract(payload, '$.head_sha'), '') ELSE '' END
+FROM jobs WHERE state IN ('succeeded', 'failed', 'cancelled') AND updated_at >= ? AND repo IN (?, ?)`,
+		repoFullName, lower, since.UTC().Format("2006-01-02 15:04:05"), repoFullName, lower)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var writers []PullRequestStatusWriter
+	for rows.Next() {
+		var writer PullRequestStatusWriter
+		if err := rows.Scan(&writer.PullRequest, &writer.HeadSHA); err != nil {
+			return nil, err
+		}
+		writers = append(writers, writer)
+	}
+	return writers, rows.Err()
+}
+
 // ListRecoveryCommentThreads returns the PRs of a repo whose whole comment thread
 // the recovery-only PR poller has read and handled while open (#2819). It is
 // apart from pr_comment_threads because that poller handles only recovery

@@ -1155,9 +1155,8 @@ func newSkippedFanoutPendingGateDaemon(t *testing.T, initialState workflow.TaskS
 	return store, client, daemon, gate
 }
 
-// mergeGateRaceGitHub keeps a status ledger as GitHub does: every write gets
-// the next ID, and the combined status carries only the latest status per
-// context.
+// mergeGateRaceGitHub keeps a status write ledger, and its combined status
+// carries only the latest successful status per context, as GitHub's does.
 type mergeGateRaceGitHub struct {
 	*fakeGitHub
 	checks              []github.PullRequestCheck
@@ -1168,32 +1167,17 @@ type mergeGateRaceGitHub struct {
 	merges              []github.MergePullRequestInput
 }
 
-// recordedStatuses returns the successful writes on ref, oldest first, with
-// each write's ledger index plus one as its ID.
-func (f *mergeGateRaceGitHub) recordedStatuses(ref string) []github.CommitStatus {
-	statuses := make([]github.CommitStatus, 0, len(f.statuses))
-	for i, input := range f.statuses {
-		if i >= len(f.statusSucceeded) || !f.statusSucceeded[i] || input.SHA != ref {
-			continue
-		}
-		statuses = append(statuses, github.CommitStatus{
-			ID:          int64(i + 1),
-			State:       input.State,
-			Context:     input.Context,
-			Description: input.Description,
-			TargetURL:   input.TargetURL,
-		})
-	}
-	return statuses
-}
-
 func (f *mergeGateRaceGitHub) GetCombinedStatus(_ context.Context, _ github.Repository, ref string) (github.CombinedStatus, error) {
 	f.combinedStatusCalls++
 	var latest []github.CommitStatus
 	at := map[string]int{}
-	for _, status := range f.recordedStatuses(ref) {
-		if i, ok := at[status.Context]; ok {
-			latest[i] = status
+	for i, input := range f.statuses {
+		if !f.statusSucceeded[i] || input.SHA != ref {
+			continue
+		}
+		status := github.CommitStatus{State: input.State, Context: input.Context, Description: input.Description, TargetURL: input.TargetURL}
+		if j, ok := at[status.Context]; ok {
+			latest[j] = status
 			continue
 		}
 		at[status.Context] = len(latest)

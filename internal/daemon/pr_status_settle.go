@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/gitmoot/gitmoot/internal/github"
 	"github.com/gitmoot/gitmoot/internal/workflow"
@@ -16,8 +17,11 @@ const (
 	// GitHub calls. Each closure costs one pull request read and one combined
 	// status read, plus a write per gitmoot context still pending.
 	closedPullRequestSettleLimit = 20
-	settledMergedDescription     = "pull request merged"
-	settledClosedDescription     = "pull request closed without merging"
+	// settleQuietPeriod is how long a closure and every job naming its pull
+	// request or head must have been still before the closure is settled.
+	settleQuietPeriod        = 10 * time.Minute
+	settledMergedDescription = "pull request merged"
+	settledClosedDescription = "pull request closed without merging"
 )
 
 // settledStatusContexts are the gitmoot-owned contexts a closed pull request
@@ -31,8 +35,19 @@ var settledStatusContexts = []string{workflow.GitmootMergeGateContext, workflow.
 // is then never missed, however soon it closes.
 func (d Daemon) watchOpenPullRequestStatuses(ctx context.Context, pulls []github.PullRequest) error {
 	repo := d.Repo.FullName()
+	watched, err := d.Store.ListStatusWatchedPullRequests(ctx, repo)
+	if err != nil {
+		return err
+	}
+	seen := make(map[int64]struct{}, len(watched))
+	for _, number := range watched {
+		seen[number] = struct{}{}
+	}
 	var firstErr error
 	for _, pull := range pulls {
+		if _, ok := seen[pull.Number]; ok {
+			continue
+		}
 		if err := d.Store.WatchPullRequestStatuses(ctx, repo, pull.Number); err != nil && firstErr == nil {
 			firstErr = err
 		}
@@ -43,13 +58,21 @@ func (d Daemon) watchOpenPullRequestStatuses(ctx context.Context, pulls []github
 // settleClosedPullRequestStatuses settles each watched pull request that has
 // left the open listing (#3159): every gitmoot context still pending on its
 // final head gets a terminal state, success for a merged pull request and
-// failure for one closed without merging. A status that is not pending is
-// never overwritten. The row is dropped once settled, so a settled pull
-// request costs nothing on later polls; one whose settlement failed or had to
-// wait keeps its row, moves behind the rest of the backlog, and is retried on
-// a later poll. This is independent of tasks: `gitmoot review level` posts on
-// pull requests no task tracks, and a merge outside gitmoot skips the gate's
-// own success status.
+// failure for one closed without merging. The row is dropped once settled, so
+// a settled pull request costs nothing on later polls; one whose settlement
+// failed or had to wait keeps its row, moves behind the rest of the backlog,
+// and is retried on a subsequent eligible poll. This is independent of tasks:
+// `gitmoot review level` posts on pull requests no task tracks, and a merge
+// outside gitmoot skips the gate's own success status.
+//
+// GitHub has no conditional status write, and a gitmoot verdict can still be
+// posted after its job turned terminal, so settlement cannot prove no writer
+// is in flight. It waits for quiet instead: the closure and every job naming
+// the pull request or its head must be at least settleQuietPeriod old, with no
+// such job queued or running. Residual race: a writer that posts more than
+// settleQuietPeriod after its job's last state change, between settlement's
+// read and its write, is overwritten. These statuses only display a closed
+// pull request's state, so that window is accepted.
 func (d Daemon) settleClosedPullRequestStatuses(ctx context.Context, pulls []github.PullRequest) error {
 	repo := d.Repo.FullName()
 	watched, err := d.Store.ListStatusWatchedPullRequests(ctx, repo)
@@ -77,15 +100,26 @@ func (d Daemon) settleClosedPullRequestStatuses(ctx context.Context, pulls []git
 	if len(closed) == 0 {
 		return nil
 	}
-	writing, err := d.pullRequestsWithActiveJobs(ctx)
+	now := d.now()
+	writers, err := d.Store.ListPullRequestStatusWriters(ctx, repo, now.Add(-settleQuietPeriod))
 	if err != nil {
 		return err
+	}
+	busyPulls := map[int64]struct{}{}
+	busyHeads := map[string]struct{}{}
+	for _, writer := range writers {
+		if writer.PullRequest > 0 {
+			busyPulls[writer.PullRequest] = struct{}{}
+		}
+		if head := strings.ToLower(strings.TrimSpace(writer.HeadSHA)); head != "" {
+			busyHeads[head] = struct{}{}
+		}
 	}
 	var firstErr error
 	for _, number := range closed {
 		settled := false
-		if _, busy := writing[number]; !busy {
-			settled, err = d.settleClosedPullRequest(ctx, number, openHeads)
+		if _, busy := busyPulls[number]; !busy {
+			settled, err = d.settleClosedPullRequest(ctx, number, openHeads, busyHeads, now)
 			if err != nil {
 				d.logf("settling gitmoot statuses for closed %s#%d failed: %v", repo, number, err)
 			}
@@ -102,36 +136,13 @@ func (d Daemon) settleClosedPullRequestStatuses(ctx context.Context, pulls []git
 	return firstErr
 }
 
-// pullRequestsWithActiveJobs returns this repository's pull requests that a
-// queued or running job is working on. Such a job posts its own verdict on
-// gitmoot/review-level or gitmoot/merge-gate when it finishes, and GitHub has
-// no conditional status write, so a settlement in flight beside it could
-// replace that newer verdict. The settlement waits until no job is working on
-// the pull request instead.
-func (d Daemon) pullRequestsWithActiveJobs(ctx context.Context) (map[int64]struct{}, error) {
-	jobs, err := d.Store.ListActiveJobs(ctx)
-	if err != nil {
-		return nil, err
-	}
-	repo := d.Repo.FullName()
-	writing := map[int64]struct{}{}
-	for _, job := range jobs {
-		payload, err := workflow.DecodeJobPayload(job)
-		if err != nil || payload.PullRequest <= 0 || !strings.EqualFold(strings.TrimSpace(payload.Repo), repo) {
-			continue
-		}
-		writing[int64(payload.PullRequest)] = struct{}{}
-	}
-	return writing, nil
-}
-
 // settleClosedPullRequest settles one pull request that left the open listing.
 // It reports false, with no error, while it has to wait: GitHub still reports
-// the pull request open (the listing missed it), or an open pull request has
-// the same head. Statuses belong to a commit, not to a pull request, so
-// settling that head would change a status the open pull request still
-// needs; it is settled once no open pull request shares it.
-func (d Daemon) settleClosedPullRequest(ctx context.Context, number int64, openHeads map[string]struct{}) (bool, error) {
+// the pull request open (the listing missed it), the closure is younger than
+// settleQuietPeriod, a recent or active job names its head, or an open pull
+// request has the same head. Statuses belong to a commit, not to a pull
+// request, so jobs and open pull requests are matched by head as well.
+func (d Daemon) settleClosedPullRequest(ctx context.Context, number int64, openHeads, busyHeads map[string]struct{}, now time.Time) (bool, error) {
 	pull, err := d.GitHub.GetPullRequest(ctx, d.Repo, number)
 	if err != nil {
 		return false, err
@@ -142,6 +153,20 @@ func (d Daemon) settleClosedPullRequest(ctx context.Context, number int64, openH
 	head := strings.TrimSpace(pull.HeadSHA)
 	if head == "" {
 		return true, nil
+	}
+	closedAt := strings.TrimSpace(pull.ClosedAt)
+	if closedAt == "" {
+		closedAt = strings.TrimSpace(pull.MergedAt)
+	}
+	closed, err := time.Parse(time.RFC3339, closedAt)
+	if err != nil {
+		return false, fmt.Errorf("closed time %q: %w", closedAt, err)
+	}
+	if now.Sub(closed) < settleQuietPeriod {
+		return false, nil
+	}
+	if _, busy := busyHeads[strings.ToLower(head)]; busy {
+		return false, nil
 	}
 	if _, shared := openHeads[head]; shared {
 		return false, nil
