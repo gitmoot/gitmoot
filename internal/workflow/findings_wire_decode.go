@@ -175,16 +175,18 @@ func (b *findingBaseVsHead) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// distinct reports whether the comparison names two different outcomes;
-// case and spacing do not make two outcomes different.
+// distinct reports whether the comparison names two different outcomes. A
+// blank side names none; otherwise the sides compare exactly as written, past
+// surrounding whitespace, because case and spacing can be the regression (a
+// path, an exact output).
 func (b findingBaseVsHead) distinct() bool {
-	base := strings.Join(strings.Fields(strings.ToLower(b.Base)), " ")
-	head := strings.Join(strings.Fields(strings.ToLower(b.Head)), " ")
+	base, head := strings.TrimSpace(b.Base), strings.TrimSpace(b.Head)
 	return base != "" && head != "" && base != head
 }
 
 // p1DowngradePrefix starts the downgrade_reason of every P1 the trigger rule
-// lowered, which is how the verdict derivation finds them in stored findings.
+// lowered. It is a record for readers; the verdict never trusts it, since a
+// producer can write the same text.
 const p1DowngradePrefix = "P1 downgraded to P2"
 
 // findingNormalization is what the #3087 rule changes on one finding.
@@ -233,76 +235,95 @@ func normalizeReviewFinding(wire reviewFindingWire) findingNormalization {
 // normalizeResultFindings applies the #3087 trigger rule to a result as it is
 // taken in (ExtractAgentResult, a session close, a salvaged partial review):
 // it persists each changed finding's severity, regression_vs_base and
-// downgrade_reason, then derives the verdict severity. Every later reader
-// sees the stored, normalized values. The caller's Findings slice is never
-// written: the first rewrite gives the result its own copy.
+// downgrade_reason, then lowers a P1 verdict to P2 when its open findings
+// hold no P0 or P1 and at least one is a P1 this pass downgraded. Only this
+// pass's own edits count: a downgrade_reason the producer wrote lowers
+// nothing. Any unreadable finding keeps the verdict as declared. Every later
+// reader sees the stored, normalized values. The caller's Findings slice is
+// never written: the first rewrite gives the result its own copy.
 func normalizeResultFindings(result *AgentResult) {
 	if result == nil {
 		return
 	}
 	result.VerdictDowngradeReason = ""
+	lowerable := strings.ToUpper(strings.TrimSpace(result.Severity)) == reviewseverity.P1
+	var tally verdictFindingTally
 	copied := false
 	for i, raw := range result.Findings {
 		wire, err := decodeReviewFinding(raw)
 		if err != nil {
+			tally.unreadable = true
 			continue
 		}
-		n := normalizeReviewFinding(wire)
-		if !n.changed() {
-			continue
+		downgraded := false
+		if n := normalizeReviewFinding(wire); n.changed() {
+			if rewritten, ok := persistNormalizedFinding(raw, wire, n); ok {
+				if !copied {
+					result.Findings = append([]json.RawMessage(nil), result.Findings...)
+					copied = true
+				}
+				result.Findings[i] = rewritten
+				if wire, err = decodeReviewFinding(rewritten); err != nil {
+					tally.unreadable = true
+					continue
+				}
+				downgraded = n.severityDowngraded
+			}
 		}
-		rewritten, ok := persistNormalizedFinding(raw, wire, n)
-		if !ok {
-			continue
+		if lowerable {
+			tally.add(wire, *result, downgraded)
 		}
-		if !copied {
-			result.Findings = append([]json.RawMessage(nil), result.Findings...)
-			copied = true
-		}
-		result.Findings[i] = rewritten
 	}
-	deriveVerdictSeverity(result)
+	if lowerable && tally.downgradedOpen && !tally.openP0OrP1 && !tally.unreadable {
+		result.Severity = reviewseverity.P2
+		result.VerdictDowngradeReason = "verdict P1 lowered to P2: every open P1 finding was downgraded for missing trigger evidence"
+	}
 }
 
-// deriveVerdictSeverity lowers a P1 verdict to P2 when its open findings hold
-// no P0 or P1 and at least one is a P1 the trigger rule downgraded, and
-// restores a verdict it lowered once the classification opens a P0 or P1
-// again (the remote evidence clamp reopens answered continuations). Any
-// unreadable finding keeps the verdict as declared.
-func deriveVerdictSeverity(result *AgentResult) {
-	if result == nil {
+// verdictFindingTally is what the verdict severity rests on, over a result's
+// findings as classified.
+type verdictFindingTally struct {
+	downgradedOpen, openP0OrP1, unreadable bool
+}
+
+func (t *verdictFindingTally) add(wire reviewFindingWire, result AgentResult, downgraded bool) {
+	if classifyLedgerFinding(wire, result).state != db.FindingOpen {
 		return
 	}
-	anyDowngradedOpen, anyOpenP0OrP1, anyUnreadable := false, false, false
+	severity := strings.ToUpper(strings.TrimSpace(wire.Severity))
+	if !reviewseverity.Valid(severity) {
+		t.unreadable = true
+		return
+	}
+	if severity == reviewseverity.P0 || severity == reviewseverity.P1 {
+		t.openP0OrP1 = true
+	}
+	if downgraded {
+		t.downgradedOpen = true
+	}
+}
+
+// restoreVerdictSeverity restores a verdict normalizeResultFindings lowered
+// once the classification opens a P0 or P1 again (the remote evidence clamp
+// reopens answered continuations) or a finding cannot be read. The clamp only
+// ever reopens findings, so it never lowers a verdict; a result intake did not
+// lower is left alone without classifying anything.
+func restoreVerdictSeverity(result *AgentResult) {
+	if result == nil || result.VerdictDowngradeReason == "" {
+		return
+	}
+	var tally verdictFindingTally
 	for _, raw := range result.Findings {
 		wire, err := decodeReviewFinding(raw)
 		if err != nil {
-			anyUnreadable = true
-			continue
+			tally.unreadable = true
+			break
 		}
-		if classifyLedgerFinding(wire, *result).state != db.FindingOpen {
-			continue
-		}
-		severity := strings.ToUpper(strings.TrimSpace(wire.Severity))
-		if !reviewseverity.Valid(severity) {
-			anyUnreadable = true
-			continue
-		}
-		if severity == reviewseverity.P0 || severity == reviewseverity.P1 {
-			anyOpenP0OrP1 = true
-		}
-		if strings.HasPrefix(wire.DowngradeReason, p1DowngradePrefix) {
-			anyDowngradedOpen = true
-		}
+		tally.add(wire, *result, false)
 	}
-	switch {
-	case result.VerdictDowngradeReason != "" && (anyOpenP0OrP1 || anyUnreadable):
+	if tally.openP0OrP1 || tally.unreadable {
 		result.Severity = reviewseverity.P1
 		result.VerdictDowngradeReason = ""
-	case strings.ToUpper(strings.TrimSpace(result.Severity)) == reviewseverity.P1 &&
-		anyDowngradedOpen && !anyOpenP0OrP1 && !anyUnreadable:
-		result.Severity = reviewseverity.P2
-		result.VerdictDowngradeReason = "verdict P1 lowered to P2: every open P1 finding was downgraded for missing trigger evidence"
 	}
 }
 

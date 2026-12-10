@@ -73,7 +73,7 @@ func ApplyRemoteChecksEvidenceCeiling(result *AgentResult) (string, bool) {
 	// The producer declared a value; it was overruled, not defaulted.
 	result.EvidenceDeclared = true
 	// Static evidence can reopen findings the executed claim had answered, so
-	// the verdict severity is derived again from the final classification.
-	deriveVerdictSeverity(result)
+	// a verdict intake lowered is restored if a P0 or P1 is open again.
+	restoreVerdictSeverity(result)
 	return reason, true
 }

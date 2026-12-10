@@ -153,8 +153,9 @@ include concrete evidence fields:
 - `base_vs_head`: `{"base": "...", "head": "..."}`, what the base branch and
   this head each do for that `trigger`. Required when
   `"regression_vs_base": true`. It counts only when both sides are non-blank
-  strings that differ (case and spacing aside); prose, `{}`, one side, or the
-  same outcome on both sides counts as missing.
+  strings that differ; they are compared exactly past surrounding whitespace,
+  so case and interior spacing count. Prose, `{}`, one side, or the same
+  outcome on both sides counts as missing.
 
 `P0` findings are untouched. Gitmoot enforces this once, when it records the
 result, and stores the changed values:
@@ -166,8 +167,9 @@ result, and stores the changed values:
 - the engine records `downgrade_reason` on the finding so the verdict view shows
   why it changed; every other field stays as sent, in its place;
 - if top-level `severity` is `P1` only because of open findings that were all
-  downgraded to `P2`, the recorded `severity` becomes `P2` and
-  `verdict_downgrade_reason` says why. If the remote evidence check later
+  downgraded to `P2` by this check, the recorded `severity` becomes `P2` and
+  `verdict_downgrade_reason` says why. A `downgrade_reason` the reviewer wrote
+  itself never lowers the verdict. If the remote evidence check later
   records the review as `static_only` and that opens a `P0` or `P1` finding,
   the `P1` is restored.
 

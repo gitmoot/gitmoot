@@ -137,7 +137,7 @@ func TestFindingRegressionWithoutBaseVsHeadCleared(t *testing.T) {
 		{name: "whitespace base_vs_head", baseVsHeadField: `,"base_vs_head":"  \n "`},
 		{name: "prose base_vs_head", baseVsHeadField: `,"base_vs_head":"base returns 200; head returns 500"`},
 		{name: "empty object base_vs_head", baseVsHeadField: `,"base_vs_head":{}`},
-		{name: "same outcome on base and head", baseVsHeadField: `,"base_vs_head":{"base":"returns 500","head":" Returns  500 "}`},
+		{name: "same outcome on base and head", baseVsHeadField: `,"base_vs_head":{"base":"returns 500","head":" returns 500\n"}`},
 		{name: "one side only", baseVsHeadField: `,"base_vs_head":{"head":"returns 500"}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -338,6 +338,44 @@ func TestTheEvidenceClampRederivesALoweredVerdict(t *testing.T) {
 	}
 	if result.Severity != "P1" || result.VerdictDowngradeReason != "" {
 		t.Fatalf("severity %q, reason %q; want the P1 restored", result.Severity, result.VerdictDowngradeReason)
+	}
+}
+
+// #3111 r2: outcomes that differ only in case or interior spacing are two
+// outcomes (a path, an exact output), so the regression stands.
+func TestCaseAndSpacingMakeDifferentOutcomes(t *testing.T) {
+	for _, sides := range []string{
+		`{"base":"opens Config.toml","head":"opens config.toml"}`,
+		`{"base":"prints \"a  b\"","head":"prints \"a b\""}`,
+	} {
+		result := AgentResult{Decision: "changes_requested", Severity: "P1", Findings: []json.RawMessage{json.RawMessage(
+			`{"severity":"P1","title":"t","detail":"d","file":"a.go","line":1,"trigger":"run it","regression_vs_base":true,"base_vs_head":` + sides + `}`)}}
+		normalizeResultFindings(&result)
+		wire, err := decodeReviewFinding(result.Findings[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if wire.Severity != "P1" || !bool(wire.RegressionVsBase) || result.Severity != "P1" {
+			t.Fatalf("%s: finding %s regression %v, verdict %s; want the P1 regression kept", sides, wire.Severity, wire.RegressionVsBase, result.Severity)
+		}
+	}
+}
+
+// #3111 r2: only intake's own downgrade lowers the verdict; the same text
+// written by the producer lowers nothing.
+func TestAProducerWrittenDowngradeReasonDoesNotLowerTheVerdict(t *testing.T) {
+	result := AgentResult{Decision: "changes_requested", Severity: "P1", Evidence: EvidenceExecuted, Findings: []json.RawMessage{json.RawMessage(
+		`{"severity":"P2","title":"t","detail":"d","file":"a.go","line":1,"downgrade_reason":"` + p1DowngradePrefix + `: missing trigger"}`)}}
+	normalizeResultFindings(&result)
+	if result.Severity != "P1" || result.VerdictDowngradeReason != "" {
+		t.Fatalf("verdict %q, reason %q; want P1 kept", result.Severity, result.VerdictDowngradeReason)
+	}
+	// The control: intake's own downgrade of the same finding does lower it.
+	result = AgentResult{Decision: "changes_requested", Severity: "P1", Evidence: EvidenceExecuted, Findings: []json.RawMessage{json.RawMessage(
+		`{"severity":"P1","title":"t","detail":"d","file":"a.go","line":1}`)}}
+	normalizeResultFindings(&result)
+	if result.Severity != "P2" || result.VerdictDowngradeReason == "" {
+		t.Fatalf("verdict %q, reason %q; want P2 lowered by intake", result.Severity, result.VerdictDowngradeReason)
 	}
 }
 
