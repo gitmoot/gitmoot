@@ -135,8 +135,7 @@ func LoadReviewRouterSettings(paths Paths) (ReviewRouterSettings, error) {
 		}
 		seen := make(map[string]bool, len(models))
 		for _, model := range models {
-			provider, name, qualified := strings.Cut(model, "/")
-			if !qualified || provider == "" || name == "" || strings.ContainsAny(model, " \t\r\n") || seen[model] {
+			if err := validateProviderQualifiedModel(model); err != nil || seen[model] {
 				return settings, fmt.Errorf("[review_router].%s: invalid or duplicate provider/model %q", key, model)
 			}
 			seen[model] = true

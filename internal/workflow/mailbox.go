@@ -11,7 +11,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gitmoot/gitmoot/internal/config"
 	"github.com/gitmoot/gitmoot/internal/db"
 	"github.com/gitmoot/gitmoot/internal/evidence"
 	"github.com/gitmoot/gitmoot/internal/execbackend"
@@ -279,7 +278,12 @@ type JobRequest struct {
 	// the review receives read-only under ReviewRelatedPRsDir (#2509).
 	ReviewRelatedPRs []ReviewRelatedPR
 	ReviewModelPool  []string
-	ReviewRequester  string
+	// ReviewRoutingRound is the pre-merge review round (from ReviewRoundAtHead)
+	// computed at dispatch/enqueue time for routing and metrics (#3089). Zero
+	// when unset; Mailbox.prepareEnqueue fills it for eligible pre-merge PR
+	// reviews that did not already compute it.
+	ReviewRoutingRound int
+	ReviewRequester    string
 }
 
 func jobRequestExecBackend(value *string) string {
@@ -363,7 +367,14 @@ type JobPayload struct {
 	ReadOnlyWorktreeDiffTruncated bool   `json:"read_only_worktree_diff_truncated,omitempty"`
 	ReadOnlyWorktreeDiffError     string `json:"read_only_worktree_diff_error,omitempty"`
 	Model                         string `json:"model,omitempty"`
-	Effort                        string `json:"effort,omitempty"`
+	// ExecutedModel is the effective model actually resolved at successful
+	// delivery (runtime.EffectiveModel(agent, delivery), #3089). Unlike
+	// jobs.model (which holds an enqueue-time snapshot for unpinned jobs) and
+	// Model (the requested/fallback pin), ExecutedModel is written only when a
+	// delivery succeeds, so reports never mistake an enqueue snapshot for
+	// execution evidence.
+	ExecutedModel string `json:"executed_model,omitempty"`
+	Effort        string `json:"effort,omitempty"`
 	// Plan / PlanInto are the requested plan mode (#1479); PlanMode is the
 	// resolved EVIDENCE the adapter reported after dispatch —
 	// "plan-into:<model>", "plan-into:<runtime-default>", or absent for a normal
@@ -561,6 +572,11 @@ type JobPayload struct {
 	// ReviewRelatedPR.Path() when the review runs (#2509).
 	ReviewRelatedPRs []ReviewRelatedPR `json:"review_related_prs,omitempty"`
 	ReviewModelPool  []string          `json:"review_model_pool,omitempty"`
+	// ReviewRoutingRound records the exact pre-merge review round
+	// (ReviewRoundAtHead) used for routing at dispatch/enqueue time (#3089).
+	// Additive/omitempty: pre-trial jobs omit it and are reported as unknown
+	// rather than reconstructed from history.
+	ReviewRoutingRound int `json:"review_routing_round,omitempty"`
 	// ReviewRequester names the org role that asked for this review and is
 	// notified when the verdict is saved. Attribution only; never authorization.
 	ReviewRequester string `json:"review_requester,omitempty"`
@@ -625,12 +641,22 @@ func (m Mailbox) prepareEnqueue(ctx context.Context, request JobRequest) (db.Job
 		return db.Job{}, nil, err
 	}
 
+	// Resolve the effective agent once so trial-model selection and the
+	// enqueue-time jobs.model snapshot reason over the same registration.
+	enqueueAgent, err := m.resolveEnqueueAgent(ctx, request)
+	if err != nil {
+		return db.Job{}, nil, err
+	}
+
 	// #2180: resolve the review model pool here, once, for every producer. The
 	// caller's pool always wins; a non-review job must reach the daemon with an
 	// EMPTY pool, because the claim walk and the blocker fallback both read it.
 	reviewPurpose := strings.TrimSpace(request.ReviewPurpose)
 	reviewPool := compactStrings(request.ReviewModelPool)
-	if strings.EqualFold(strings.TrimSpace(request.Action), "review") && len(reviewPool) == 0 && m.ReviewModelPool != nil {
+	reviewRoutingRound := request.ReviewRoutingRound
+	var laterRoundsDiagnostic string
+	isReview := strings.EqualFold(strings.TrimSpace(request.Action), "review")
+	if isReview && len(reviewPool) == 0 && m.ReviewModelPool != nil {
 		if reviewPurpose == "" {
 			// config.ReviewRouterSettings refuses an unknown purpose and every
 			// pool falls back to code anyway, so an unstated purpose resolves
@@ -638,16 +664,27 @@ func (m Mailbox) prepareEnqueue(ctx context.Context, request JobRequest) (db.Job
 			reviewPurpose = "code"
 		}
 		reviewPool = compactStrings(m.ReviewModelPool(reviewPurpose))
-		if len(reviewPool) > 0 && !request.PostMergeReview && m.ReviewLaterRoundsModel != nil &&
-			request.PullRequest > 0 && strings.TrimSpace(request.Repo) != "" && strings.TrimSpace(request.HeadSHA) != "" {
-			if round, roundErr := ReviewRoundAtHead(ctx, m.store, request.Repo, request.PullRequest, request.HeadSHA); roundErr == nil && round >= 2 {
-				if laterModel, laterErr := m.ReviewLaterRoundsModel(request.Repo, time.Now().UTC()); laterErr == nil && strings.TrimSpace(laterModel) != "" {
-					reviewPool = config.PrependReviewModel(reviewPool, laterModel)
-					if strings.TrimSpace(request.Model) == "" && m.effectiveEnqueueRuntime(ctx, request) == runtime.OmpRuntime {
-						request.Model = reviewPool[0]
-					}
-				}
-			}
+		decision := ResolveLaterRoundsReviewPool(ctx, m.store, request.Repo, request.PullRequest, request.HeadSHA, request.PostMergeReview, reviewPool, time.Now().UTC(), m.ReviewLaterRoundsModel)
+		reviewPool = decision.Pool
+		if reviewRoutingRound <= 0 && decision.Round > 0 {
+			reviewRoutingRound = decision.Round
+		}
+		if decision.Diagnostic != "" {
+			laterRoundsDiagnostic = decision.Diagnostic
+		}
+		if decision.Applied && strings.TrimSpace(request.Model) == "" && effectiveEnqueueRuntime(enqueueAgent, request) == runtime.OmpRuntime {
+			request.Model = reviewPool[0]
+		}
+	} else if isReview && reviewRoutingRound <= 0 {
+		// Caller already supplied ReviewModelPool (or no pool resolver is
+		// wired): still record the routing round for eligible pre-merge PR
+		// reviews so metrics never have to reconstruct rounds from history.
+		decision := ResolveLaterRoundsReviewPool(ctx, m.store, request.Repo, request.PullRequest, request.HeadSHA, request.PostMergeReview, nil, time.Now().UTC(), nil)
+		if decision.Round > 0 {
+			reviewRoutingRound = decision.Round
+		}
+		if decision.Diagnostic != "" {
+			laterRoundsDiagnostic = decision.Diagnostic
 		}
 	}
 	// The advisory does NOT require a resolver to be present. Gating it on one
@@ -755,6 +792,7 @@ func (m Mailbox) prepareEnqueue(ctx context.Context, request JobRequest) (db.Job
 		ReviewEvidence:         request.ReviewEvidence,
 		ReviewRelatedPRs:       request.ReviewRelatedPRs,
 		ReviewModelPool:        reviewPool,
+		ReviewRoutingRound:     reviewRoutingRound,
 		ReviewRequester:        strings.TrimSpace(request.ReviewRequester),
 	})
 	if err != nil {
@@ -772,10 +810,7 @@ func (m Mailbox) prepareEnqueue(ctx context.Context, request JobRequest) (db.Job
 		DelegationDepth: request.DelegationDepth,
 		DelegatedBy:     request.DelegatedBy,
 	}
-	job.Model, err = m.resolveEnqueueModel(ctx, request)
-	if err != nil {
-		return db.Job{}, nil, err
-	}
+	job.Model = m.resolveEnqueueModelForAgent(enqueueAgent, request)
 	var advisory []db.JobEvent
 	if autolabeled {
 		advisory = append(advisory, db.JobEvent{JobID: job.ID, Kind: "workflow_autolabeled",
@@ -796,6 +831,13 @@ func (m Mailbox) prepareEnqueue(ctx context.Context, request JobRequest) (db.Job
 		}
 		advisory = append(advisory, db.JobEvent{JobID: job.ID, Kind: "review_pool_unresolved",
 			Message: fmt.Sprintf("no review model pool resolved for purpose %q: this review has no provider fallback (check [review_router] in config)", statedPurpose)})
+	}
+	if laterRoundsDiagnostic != "" {
+		advisory = append(advisory, db.JobEvent{
+			JobID:   job.ID,
+			Kind:    ReviewLaterRoundsWarningEventKind,
+			Message: laterRoundsDiagnostic,
+		})
 	}
 	return job, advisory, nil
 }
@@ -1000,20 +1042,14 @@ func (m Mailbox) resolveEnqueueAgent(ctx context.Context, request JobRequest) (r
 	return runtime.ApplyJobRuntimeOverride(agent, request.RuntimeOverride, request.RuntimeOverrideRef), nil
 }
 
-func (m Mailbox) effectiveEnqueueRuntime(ctx context.Context, request JobRequest) string {
-	if agent, err := m.resolveEnqueueAgent(ctx, request); err == nil {
-		if trimmed := strings.TrimSpace(agent.Runtime); trimmed != "" {
-			return trimmed
-		}
+func effectiveEnqueueRuntime(agent runtime.Agent, request JobRequest) string {
+	if trimmed := strings.TrimSpace(agent.Runtime); trimmed != "" {
+		return trimmed
 	}
 	return strings.TrimSpace(request.EffectiveRuntime)
 }
 
-func (m Mailbox) resolveEnqueueModel(ctx context.Context, request JobRequest) (string, error) {
-	agent, err := m.resolveEnqueueAgent(ctx, request)
-	if err != nil {
-		return "", err
-	}
+func (m Mailbox) resolveEnqueueModelForAgent(agent runtime.Agent, request JobRequest) string {
 	runtimeDefaultModel := ""
 	if m.RuntimeDefaultModel != nil {
 		runtimeDefaultModel = m.RuntimeDefaultModel(strings.TrimSpace(agent.Runtime))
@@ -1021,7 +1057,7 @@ func (m Mailbox) resolveEnqueueModel(ctx context.Context, request JobRequest) (s
 	return runtime.EffectiveModel(agent, runtime.Job{
 		Model:               request.Model,
 		RuntimeDefaultModel: runtimeDefaultModel,
-	}), nil
+	})
 }
 
 // DeliveryError marks an error that provably originated from the runtime
@@ -1514,6 +1550,12 @@ func (m Mailbox) deliver(ctx context.Context, adapter DeliveryAdapter, agent run
 		delivery.RuntimeDefaultEffort = m.RuntimeDefaultEffort(agent.Runtime)
 	}
 	result, err := adapter.Deliver(ctx, agent, delivery)
+	// Record the effective model resolved at successful delivery (#3089) so
+	// metrics and jobs.model reflect what actually ran rather than a stale
+	// enqueue-time default snapshot.
+	if err == nil {
+		payload.ExecutedModel = runtime.EffectiveModel(agent, delivery)
+	}
 	// A successful adapter return ends runtime-process supervision. Clear its
 	// identity before review checks and other settlement work: the runtime
 	// process has exited normally, so a dead PID no longer proves the job is

@@ -454,28 +454,21 @@ func effectiveReviewRuntime(override, selected string) string {
 // reviewRequestModel resolves the model a review runs on: an explicit --model
 // wins, otherwise the pool head for the effective runtime (#2196 review).
 // applyLaterRoundsReviewModel prepends a repository's configured
-// later_rounds_model to pool on pre-merge review rounds >= 2 (#3089).
-// Round 1, expired trials, other repositories, and invalid settings leave
-// pool unchanged (an invalid setting prints a warning to stderr).
-func applyLaterRoundsReviewModel(ctx context.Context, store *db.Store, paths config.Paths, repo string, pr int, head string, pool []string, now time.Time, stderr io.Writer) ([]string, error) {
-	if len(pool) == 0 || pr <= 0 || strings.TrimSpace(repo) == "" || strings.TrimSpace(head) == "" {
-		return pool, nil
+// later_rounds_model to pool on pre-merge review rounds >= 2 (#3089) and
+// returns the routing round computed via ReviewRoundAtHead. Round 1, expired
+// trials, other repositories, and invalid settings leave pool unchanged (an
+// invalid setting prints the shared decision diagnostic to stderr).
+func applyLaterRoundsReviewModel(ctx context.Context, store *db.Store, paths config.Paths, repo string, pr int, head string, pool []string, now time.Time, stderr io.Writer) ([]string, int, error) {
+	decision := workflow.ResolveLaterRoundsReviewPool(ctx, store, repo, pr, head, false, pool, now, func(r string, t time.Time) (string, error) {
+		return config.LoadLaterRoundsModel(paths, r, t)
+	})
+	if decision.RoundErr != nil {
+		return nil, 0, decision.RoundErr
 	}
-	round, err := workflow.ReviewRoundAtHead(ctx, store, repo, pr, head)
-	if err != nil {
-		return nil, err
+	if decision.Diagnostic != "" && stderr != nil {
+		fmt.Fprintf(stderr, "review request: warning: %s\n", decision.Diagnostic)
 	}
-	if round < 2 {
-		return pool, nil
-	}
-	model, err := config.LoadLaterRoundsModel(paths, repo, now)
-	if err != nil {
-		if stderr != nil {
-			fmt.Fprintf(stderr, "review request: warning: %v; keeping default review model pool\n", err)
-		}
-		return pool, nil
-	}
-	return config.PrependReviewModel(pool, model), nil
+	return decision.Pool, decision.Round, nil
 }
 
 func reviewRequestModel(opts reviewRequestOptions, runtimeName string, pool []string) string {
@@ -576,8 +569,9 @@ func requestReview(ctx context.Context, store *db.Store, opts reviewRequestOptio
 	if err := dispatchHeadSHAError(head); err != nil {
 		return reviewRequestOutput{}, err
 	}
+	var reviewRoutingRound int
 	if !opts.postMerge {
-		pool, err = applyLaterRoundsReviewModel(ctx, store, paths, repo.FullName(), opts.pr, head, pool, time.Now().UTC(), stderr)
+		pool, reviewRoutingRound, err = applyLaterRoundsReviewModel(ctx, store, paths, repo.FullName(), opts.pr, head, pool, time.Now().UTC(), stderr)
 		if err != nil {
 			return reviewRequestOutput{}, err
 		}
@@ -801,6 +795,7 @@ func requestReview(ctx context.Context, store *db.Store, opts reviewRequestOptio
 		JobID:                 jobID,
 		ReviewPurpose:         opts.purpose,
 		ReviewModelPool:       pool,
+		ReviewRoutingRound:    reviewRoutingRound,
 		ReviewRequester:       opts.role,
 		// A carried finding may legitimately cite a commit outside this PR
 		// (#2178 round 1): the citation classifier scans the delta brief, and

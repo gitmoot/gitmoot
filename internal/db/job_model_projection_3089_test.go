@@ -184,49 +184,86 @@ func TestReviewRoundTrialMetricsSQL(t *testing.T) {
 		id, repo, model, payload, created string
 		pr                                int
 	}{
+		// Trial PR #1: round 1 on head1 (GPT), round 2 on head2 (Opus).
 		{
 			id: "t-r1", repo: "jerryfane/energy-finance-map", pr: 1, model: "openai-codex/gpt-6.2-sol",
-			payload: `{"repo":"jerryfane/energy-finance-map","pull_request":1,"head_sha":"` + head1 + `","model":"openai-codex/gpt-6.2-sol","result":{"decision":"changes_requested"}}`,
+			payload: `{"repo":"jerryfane/energy-finance-map","pull_request":1,"head_sha":"` + head1 + `","model":"openai-codex/gpt-6.2-sol","executed_model":"openai-codex/gpt-6.2-sol","review_routing_round":1,"result":{"decision":"changes_requested"}}`,
 			created: "2026-12-11 10:00:00",
 		},
 		{
 			id: "t-r2", repo: "jerryfane/energy-finance-map", pr: 1, model: "anthropic/claude-opus-5-5",
-			payload: `{"repo":"jerryfane/energy-finance-map","pull_request":1,"head_sha":"` + head2 + `","model":"anthropic/claude-opus-5-5","result":{"decision":"approved"}}`,
+			payload: `{"repo":"jerryfane/energy-finance-map","pull_request":1,"head_sha":"` + head2 + `","model":"anthropic/claude-opus-5-5","executed_model":"anthropic/claude-opus-5-5","review_routing_round":2,"result":{"decision":"approved"}}`,
 			created: "2026-12-11 12:00:00",
 		},
+		// Other PR #2: round 1 on head1 (GPT) + post-merge review with one open P1
+		// (discharged only by QUOTED, which must NOT clear it).
 		{
 			id: "o-r1", repo: "other/repo", pr: 2, model: "openai-codex/gpt-6.2-sol",
-			payload: `{"repo":"other/repo","pull_request":2,"head_sha":"` + head1 + `","model":"openai-codex/gpt-6.2-sol","result":{"decision":"approved"}}`,
+			payload: `{"repo":"other/repo","pull_request":2,"head_sha":"` + head1 + `","model":"openai-codex/gpt-6.2-sol","executed_model":"openai-codex/gpt-6.2-sol","review_routing_round":1,"result":{"decision":"approved"}}`,
 			created: "2026-12-11 11:00:00",
 		},
 		{
 			id: "o-pm", repo: "other/repo", pr: 2, model: "openai-codex/gpt-6.2-sol",
-			payload: `{"repo":"other/repo","pull_request":2,"head_sha":"` + head1 + `","model":"openai-codex/gpt-6.2-sol","post_merge_review":true,"result":{"decision":"changes_requested"}}`,
+			payload: `{"repo":"other/repo","pull_request":2,"head_sha":"` + head1 + `","model":"openai-codex/gpt-6.2-sol","executed_model":"openai-codex/gpt-6.2-sol","post_merge_review":true,"result":{"decision":"changes_requested"}}`,
 			created: "2026-12-11 13:00:00",
 		},
-		// Pre-window round 1 (Dec 9) + in-window round 2 at a new head (Dec 11):
-		// must be numbered as round 2 (bucket 2+) and counted as a later-round PR.
+		// Trial PR #3: pre-window round 1 (Dec 9) + in-window round 2 at head2 (Dec 11).
 		{
 			id: "t3-r1-prewindow", repo: "jerryfane/energy-finance-map", pr: 3, model: "openai-codex/gpt-6.2-sol",
-			payload: `{"repo":"jerryfane/energy-finance-map","pull_request":3,"head_sha":"` + head1 + `","model":"openai-codex/gpt-6.2-sol","result":{"decision":"changes_requested"}}`,
+			payload: `{"repo":"jerryfane/energy-finance-map","pull_request":3,"head_sha":"` + head1 + `","model":"openai-codex/gpt-6.2-sol","executed_model":"openai-codex/gpt-6.2-sol","review_routing_round":1,"result":{"decision":"changes_requested"}}`,
 			created: "2026-12-09 10:00:00",
 		},
 		{
 			id: "t3-r2-inwindow", repo: "jerryfane/energy-finance-map", pr: 3, model: "anthropic/claude-opus-5-5",
-			payload: `{"repo":"jerryfane/energy-finance-map","pull_request":3,"head_sha":"` + head2 + `","model":"anthropic/claude-opus-5-5","result":{"decision":"approved"}}`,
+			payload: `{"repo":"jerryfane/energy-finance-map","pull_request":3,"head_sha":"` + head2 + `","model":"anthropic/claude-opus-5-5","executed_model":"anthropic/claude-opus-5-5","review_routing_round":2,"result":{"decision":"approved"}}`,
 			created: "2026-12-11 10:00:00",
 		},
-		// Pre-window-only PR: must NOT enter the reporting window.
+		// Pre-window-only PR #4: must NOT enter the reporting window.
 		{
 			id: "t4-prewindow-only", repo: "jerryfane/energy-finance-map", pr: 4, model: "openai-codex/gpt-6.2-sol",
-			payload: `{"repo":"jerryfane/energy-finance-map","pull_request":4,"head_sha":"` + head1 + `","model":"openai-codex/gpt-6.2-sol","result":{"decision":"approved"}}`,
+			payload: `{"repo":"jerryfane/energy-finance-map","pull_request":4,"head_sha":"` + head1 + `","model":"openai-codex/gpt-6.2-sol","executed_model":"openai-codex/gpt-6.2-sol","review_routing_round":1,"result":{"decision":"approved"}}`,
 			created: "2026-12-09 09:00:00",
 		},
-		// Unrelated post-merge-only trial PR (no pre-merge review in window):
+		// P1 probe #1 (routing round vs ROW_NUMBER):
+		// Trial PR #5 has head1 queued first (round 1), head2 queued before head1
+		// succeeded (also routed as round 1), then head1 re-reviewed after head2
+		// succeeded (routed as round 2 on Opus).
+		{
+			id: "t5-h1-r1", repo: "jerryfane/energy-finance-map", pr: 5, model: "openai-codex/gpt-6.2-sol",
+			payload: `{"repo":"jerryfane/energy-finance-map","pull_request":5,"head_sha":"` + head1 + `","executed_model":"openai-codex/gpt-6.2-sol","review_routing_round":1,"result":{"decision":"changes_requested"}}`,
+			created: "2026-12-12 09:00:00",
+		},
+		{
+			id: "t5-h2-overlap-r1", repo: "jerryfane/energy-finance-map", pr: 5, model: "openai-codex/gpt-6.2-sol",
+			payload: `{"repo":"jerryfane/energy-finance-map","pull_request":5,"head_sha":"` + head2 + `","executed_model":"openai-codex/gpt-6.2-sol","review_routing_round":1,"result":{"decision":"changes_requested"}}`,
+			created: "2026-12-12 09:05:00",
+		},
+		{
+			id: "t5-h1-rereview-r2", repo: "jerryfane/energy-finance-map", pr: 5, model: "anthropic/claude-opus-5-5",
+			payload: `{"repo":"jerryfane/energy-finance-map","pull_request":5,"head_sha":"` + head1 + `","executed_model":"anthropic/claude-opus-5-5","review_routing_round":2,"result":{"decision":"approved"}}`,
+			created: "2026-12-12 10:00:00",
+		},
+		// P1 probe #2 (executed model vs enqueue-only snapshot) + pre-trial unknown round:
+		// Other PR #6 has no review_routing_round and no executed_model (only enqueue
+		// jobs.model = GPT); must land in (unknown, unknown), never (1, GPT).
+		{
+			id: "o6-enqueue-only", repo: "other/repo", pr: 6, model: "openai-codex/gpt-6.2-sol",
+			payload: `{"repo":"other/repo","pull_request":6,"head_sha":"` + head1 + `","result":{"decision":"approved"}}`,
+			created: "2026-12-12 11:00:00",
+		},
+		// P1 probe #3 (discharged post-merge finding):
+		// Trial PR #1 post-merge review opens a P1 finding that is later answered
+		// with EXECUTED evidence -> must fold to 0 open P1s (0% P0/P1 rate).
+		{
+			id: "t1-pm", repo: "jerryfane/energy-finance-map", pr: 1, model: "openai-codex/gpt-6.2-sol",
+			payload: `{"repo":"jerryfane/energy-finance-map","pull_request":1,"head_sha":"` + head2 + `","executed_model":"openai-codex/gpt-6.2-sol","post_merge_review":true,"result":{"decision":"changes_requested"}}`,
+			created: "2026-12-12 12:00:00",
+		},
+		// Unrelated post-merge-only trial PR #99 (no pre-merge review in window):
 		// must NOT be counted in the post-merge trial cohort metrics.
 		{
 			id: "t99-pm-unrelated", repo: "jerryfane/energy-finance-map", pr: 99, model: "openai-codex/gpt-6.2-sol",
-			payload: `{"repo":"jerryfane/energy-finance-map","pull_request":99,"head_sha":"` + head1 + `","model":"openai-codex/gpt-6.2-sol","post_merge_review":true,"result":{"decision":"changes_requested"}}`,
+			payload: `{"repo":"jerryfane/energy-finance-map","pull_request":99,"head_sha":"` + head1 + `","executed_model":"openai-codex/gpt-6.2-sol","post_merge_review":true,"result":{"decision":"changes_requested"}}`,
 			created: "2026-12-11 14:00:00",
 		},
 	} {
@@ -244,20 +281,51 @@ func TestReviewRoundTrialMetricsSQL(t *testing.T) {
 		INSERT INTO review_finding_observations(finding_uid, repo, pull_request, head_sha, observer_job, state, severity, evidence_kind)
 		VALUES
 			('f-1', 'other/repo', 2, ?, 'o-pm', 'open', 'P1', 'STATIC'),
+			('f-1', 'other/repo', 2, ?, 'o-pm-quoted', 'answered', 'P1', 'QUOTED'),
+			('f-t1', 'jerryfane/energy-finance-map', 1, ?, 't1-pm', 'open', 'P1', 'STATIC'),
+			('f-t1', 'jerryfane/energy-finance-map', 1, ?, 't1-pm-followup', 'answered', 'P1', 'EXECUTED'),
 			('f-99', 'jerryfane/energy-finance-map', 99, ?, 't99-pm-unrelated', 'open', 'P1', 'STATIC')
-	`, head1, head1); err != nil {
+	`, head1, head1, head2, head2, head1); err != nil {
 		t.Fatalf("insert post-merge findings: %v", err)
 	}
 
-	// Execute each semicolon-terminated statement in the SQL file.
-	var nonEmptyStmts []string
-	for _, stmt := range strings.Split(string(rawSQL), ";") {
-		if stmt = strings.TrimSpace(stmt); stmt != "" {
-			nonEmptyStmts = append(nonEmptyStmts, stmt)
-		}
+	// Execute all statements on one connection so TEMP VIEWs persist across
+	// all three report SELECTs (matching sqlite3 -readonly < script.sql).
+	conn, err := store.db.Conn(ctx)
+	if err != nil {
+		t.Fatalf("db.Conn: %v", err)
 	}
-	if len(nonEmptyStmts) != 3 {
-		t.Fatalf("found %d SQL statements, want 3", len(nonEmptyStmts))
+	defer conn.Close()
+
+	var selectStmts []string
+	for _, stmt := range strings.Split(string(rawSQL), ";") {
+		stmt = strings.TrimSpace(stmt)
+		if stmt == "" {
+			continue
+		}
+		// Strip leading comment lines to classify setup DDL vs report SELECTs.
+		var bodyLines []string
+		for _, line := range strings.Split(stmt, "\n") {
+			trimmed := strings.TrimSpace(line)
+			if trimmed == "" || strings.HasPrefix(trimmed, "--") {
+				continue
+			}
+			bodyLines = append(bodyLines, trimmed)
+		}
+		if len(bodyLines) == 0 {
+			continue
+		}
+		firstWord := strings.ToUpper(strings.Fields(bodyLines[0])[0])
+		if firstWord == "DROP" || firstWord == "CREATE" {
+			if _, err := conn.ExecContext(ctx, stmt); err != nil {
+				t.Fatalf("exec setup stmt %q: %v", bodyLines[0], err)
+			}
+			continue
+		}
+		selectStmts = append(selectStmts, stmt)
+	}
+	if len(selectStmts) != 3 {
+		t.Fatalf("found %d report SELECT statements, want 3", len(selectStmts))
 	}
 
 	// Query 1: Rounds per PR.
@@ -266,7 +334,7 @@ func TestReviewRoundTrialMetricsSQL(t *testing.T) {
 		avgRounds                                         float64
 	}
 	q1 := map[string]roundsRow{}
-	rows1, err := store.db.QueryContext(ctx, nonEmptyStmts[0])
+	rows1, err := conn.QueryContext(ctx, selectStmts[0])
 	if err != nil {
 		t.Fatalf("query #1 failed: %v", err)
 	}
@@ -282,21 +350,23 @@ func TestReviewRoundTrialMetricsSQL(t *testing.T) {
 	if err := rows1.Err(); err != nil {
 		t.Fatalf("rows #1 err: %v", err)
 	}
-	if got := q1["trial"]; got.prsReviewed != 2 || got.totalRounds != 4 || got.prsWithLater != 2 {
-		t.Fatalf("query #1 trial = %+v, want prsReviewed=2 totalRounds=4 prsWithLater=2", got)
+	// Trial PRs in window: #1 (2 heads), #3 (2 heads), #5 (2 heads) -> 3 PRs, 6 total rounds, 3 with later rounds.
+	if got := q1["trial"]; got.prsReviewed != 3 || got.totalRounds != 6 || got.prsWithLater != 3 {
+		t.Fatalf("query #1 trial = %+v, want prsReviewed=3 totalRounds=6 prsWithLater=3", got)
 	}
-	if got := q1["other"]; got.prsReviewed != 1 || got.totalRounds != 1 || got.prsWithLater != 0 {
-		t.Fatalf("query #1 other = %+v, want prsReviewed=1 totalRounds=1 prsWithLater=0", got)
+	// Other PRs in window: #2 (1 head), #6 (1 head) -> 2 PRs, 2 total rounds, 0 with later rounds.
+	if got := q1["other"]; got.prsReviewed != 2 || got.totalRounds != 2 || got.prsWithLater != 0 {
+		t.Fatalf("query #1 other = %+v, want prsReviewed=2 totalRounds=2 prsWithLater=0", got)
 	}
 
-	// Query 2: Per-round approval rate by executed model.
+	// Query 2: Per-round approval rate by persisted routing round and executed model.
 	type bucketKey struct{ cohort, bucket, model string }
 	type approvalRow struct {
 		reviews, approved int
 		rate              float64
 	}
 	q2 := map[bucketKey]approvalRow{}
-	rows2, err := store.db.QueryContext(ctx, nonEmptyStmts[1])
+	rows2, err := conn.QueryContext(ctx, selectStmts[1])
 	if err != nil {
 		t.Fatalf("query #2 failed: %v", err)
 	}
@@ -312,26 +382,37 @@ func TestReviewRoundTrialMetricsSQL(t *testing.T) {
 	if err := rows2.Err(); err != nil {
 		t.Fatalf("rows #2 err: %v", err)
 	}
+	// Opus verdicts: t-r2 (round 2), t3-r2-inwindow (round 2), t5-h1-rereview-r2 (round 2) -> all 3 in bucket 2+, none in bucket 1.
 	if _, misclassified := q2[bucketKey{"trial", "1", "anthropic/claude-opus-5-5"}]; misclassified {
-		t.Fatalf("query #2 misclassified Dec 11 round-2 Opus verdict as bucket 1: %+v", q2)
+		t.Fatalf("query #2 misclassified round-2 Opus verdict as bucket 1: %+v", q2)
 	}
-	if got := q2[bucketKey{"trial", "2+", "anthropic/claude-opus-5-5"}]; got.reviews != 2 || got.approved != 2 {
-		t.Fatalf("query #2 trial 2+ opus = %+v, want reviews=2 approved=2 (all rows: %+v)", got, q2)
+	if got := q2[bucketKey{"trial", "2+", "anthropic/claude-opus-5-5"}]; got.reviews != 3 || got.approved != 3 {
+		t.Fatalf("query #2 trial 2+ opus = %+v, want reviews=3 approved=3 (all rows: %+v)", got, q2)
 	}
-	if got := q2[bucketKey{"trial", "1", "openai-codex/gpt-6.2-sol"}]; got.reviews != 1 || got.approved != 0 {
-		t.Fatalf("query #2 trial 1 gpt = %+v, want reviews=1 approved=0", got)
+	// Trial GPT verdicts: t-r1 (round 1), t5-h1-r1 (round 1), t5-h2-overlap-r1 (round 1) -> all 3 in bucket 1, none in bucket 2+.
+	if _, misclassified := q2[bucketKey{"trial", "2+", "openai-codex/gpt-6.2-sol"}]; misclassified {
+		t.Fatalf("query #2 misclassified overlapping round-1 GPT verdict as bucket 2+: %+v", q2)
 	}
+	if got := q2[bucketKey{"trial", "1", "openai-codex/gpt-6.2-sol"}]; got.reviews != 3 || got.approved != 0 {
+		t.Fatalf("query #2 trial 1 gpt = %+v, want reviews=3 approved=0 (all rows: %+v)", got, q2)
+	}
+	// Other PR #2: round 1 GPT.
 	if got := q2[bucketKey{"other", "1", "openai-codex/gpt-6.2-sol"}]; got.reviews != 1 || got.approved != 1 {
 		t.Fatalf("query #2 other 1 gpt = %+v, want reviews=1 approved=1", got)
 	}
+	// Other PR #6 (enqueue-only snapshot, no review_routing_round / executed_model):
+	// must land in (unknown, unknown), never in (1, GPT).
+	if got := q2[bucketKey{"other", "unknown", "unknown"}]; got.reviews != 1 || got.approved != 1 {
+		t.Fatalf("query #2 other unknown/unknown = %+v, want reviews=1 approved=1 (all rows: %+v)", got, q2)
+	}
 
-	// Query 3: Post-merge open P0/P1 findings (must only include PRs in the pre-merge cohort).
+	// Query 3: Post-merge open P0/P1 findings (folded per UID, scoped to eligible PRs).
 	type pmRow struct {
 		prs, p0, p1, prsWithP0P1 int
 		rate                     float64
 	}
 	q3 := map[string]pmRow{}
-	rows3, err := store.db.QueryContext(ctx, nonEmptyStmts[2])
+	rows3, err := conn.QueryContext(ctx, selectStmts[2])
 	if err != nil {
 		t.Fatalf("query #3 failed: %v", err)
 	}
@@ -347,9 +428,12 @@ func TestReviewRoundTrialMetricsSQL(t *testing.T) {
 	if err := rows3.Err(); err != nil {
 		t.Fatalf("rows #3 err: %v", err)
 	}
-	if _, leaked := q3["trial"]; leaked {
-		t.Fatalf("query #3 included unrelated post-merge-only trial PR #99: %+v", q3["trial"])
+	// Trial: PR #1 has 1 post-merge review whose P1 was answered with EXECUTED evidence (0 open P1s);
+	// unrelated PR #99 is excluded.
+	if got := q3["trial"]; got.prs != 1 || got.p0 != 0 || got.p1 != 0 || got.prsWithP0P1 != 0 || got.rate != 0 {
+		t.Fatalf("query #3 trial = %+v, want prs=1 p0=0 p1=0 prsWithP0P1=0 rate=0", got)
 	}
+	// Other: PR #2 has 1 post-merge review whose P1 had only a QUOTED answer, so it stays open.
 	if got := q3["other"]; got.prs != 1 || got.p0 != 0 || got.p1 != 1 || got.prsWithP0P1 != 1 {
 		t.Fatalf("query #3 other = %+v, want prs=1 p0=0 p1=1 prsWithP0P1=1", got)
 	}

@@ -468,9 +468,10 @@ type localAgentDispatchRequest struct {
 	JobID string
 	// ReviewPurpose, ReviewModelPool and ReviewRequester are persisted on the
 	// payload for the router's fallback and notification; see workflow.JobPayload.
-	ReviewPurpose   string
-	ReviewModelPool []string
-	ReviewRequester string
+	ReviewPurpose      string
+	ReviewModelPool    []string
+	ReviewRoutingRound int
+	ReviewRequester    string
 	// ReviewScope bounds a router delta review to baseline..head (#2177). Nil
 	// means a full review against the pull request base, which is what every
 	// router request did before delta review existed.
@@ -1171,7 +1172,6 @@ func dispatchLocalAgentJob(ctx context.Context, store *db.Store, request localAg
 	mailbox := workflow.NewMailbox(store)
 	mailbox.RuntimeDefaultModel = runtimeDefaultModelResolver(request.Home)
 	mailbox.ReviewModelPool = reviewModelPoolResolver(request.Home)
-	mailbox.ReviewLaterRoundsModel = reviewLaterRoundsModelResolver(request.Home)
 	mailbox.RequireWorkflowPolicy = requireWorkflowPolicyResolver(request.Home)
 	mailbox.OrgPolicy = orgPolicy
 	job, err := mailbox.Enqueue(ctx, workflow.JobRequest{
@@ -1222,6 +1222,7 @@ func dispatchLocalAgentJob(ctx context.Context, store *db.Store, request localAg
 		ReadOnlySeat:           readOnlyWorktreePath != "" || request.remoteSource,
 		ReviewPurpose:          request.ReviewPurpose,
 		ReviewModelPool:        request.ReviewModelPool,
+		ReviewRoutingRound:     request.ReviewRoutingRound,
 		ReviewRequester:        request.ReviewRequester,
 		ReviewScope:            request.ReviewScope,
 	})
@@ -1576,7 +1577,6 @@ func enqueuePermissionBlockedLocalAgentJob(ctx context.Context, store *db.Store,
 	mailbox := workflow.NewMailbox(store)
 	mailbox.RuntimeDefaultModel = runtimeDefaultModelResolver(request.Home)
 	mailbox.ReviewModelPool = reviewModelPoolResolver(request.Home)
-	mailbox.ReviewLaterRoundsModel = reviewLaterRoundsModelResolver(request.Home)
 	mailbox.RequireWorkflowPolicy = requireWorkflowPolicyResolver(request.Home)
 	mailbox.OrgPolicy = orgPolicy
 	job, err := mailbox.Enqueue(ctx, workflow.JobRequest{

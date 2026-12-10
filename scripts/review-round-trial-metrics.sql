@@ -1,32 +1,42 @@
 -- Read-only metrics report for the #3089 7-day later-rounds review model trial.
 --
--- Compares the trial cohort (jerryfane/energy-finance-map, themartianapp/tandem,
--- jerryfane/anysandbox) against all other repositories for:
+-- Compares the trial cohort against all other repositories for:
 --   1. Rounds per PR
---   2. Per-round approval rate (round 1 vs rounds 2+, with executed model)
---   3. Post-merge review open P0/P1 findings on those PRs
+--   2. Per-round approval rate (bucketed by persisted review_routing_round and
+--      executed_model recorded at successful delivery - jobs lacking either are
+--      reported as 'unknown', never reconstructed or guessed)
+--   3. Post-merge review open P0/P1 findings on those PRs (folded per finding
+--      UID in ledger insertion order before filtering for open P0/P1)
 --
 -- Usage (read-only against the live DB):
 --   sqlite3 -header -column -readonly ~/.gitmoot/gitmoot.db < scripts/review-round-trial-metrics.sql
 --
--- Adjust the date window in the `params` CTE below to match the trial dates.
+-- Adjust the date window and trial repository list once in the TEMP VIEWs
+-- below - all three report statements read from these single inputs.
+
+DROP VIEW IF EXISTS temp.trial_report_params;
+CREATE TEMP VIEW trial_report_params AS
+SELECT
+    '2026-12-10 00:00:00' AS since_utc,
+    '2026-12-18 00:00:00' AS until_utc;
+
+DROP VIEW IF EXISTS temp.trial_report_repos;
+CREATE TEMP VIEW trial_report_repos AS
+SELECT 'jerryfane/energy-finance-map' AS repo
+UNION ALL SELECT 'themartianapp/tandem'
+UNION ALL SELECT 'jerryfane/anysandbox';
 
 -- 1. Rounds per PR (trial vs other)
--- Number heads over the full PR history up to until_utc, then keep PRs that
--- had at least one pre-merge verdict inside [since_utc, until_utc).
-WITH params AS (
-    SELECT
-        '2026-12-10 00:00:00' AS since_utc,
-        '2026-12-18 00:00:00' AS until_utc
-),
-pre_merge_heads AS (
+-- Number distinct reviewed heads over the full PR history up to until_utc,
+-- then keep PRs that had at least one pre-merge verdict inside
+-- [since_utc, until_utc).
+WITH pre_merge_heads AS (
     SELECT
         lower(j.repo) AS repo,
         j.pull_request,
         lower(trim(json_extract(j.payload, '$.head_sha'))) AS head_sha,
-        MIN(j.created_at) AS first_seen_at,
         MAX(CASE WHEN j.created_at >= p.since_utc THEN 1 ELSE 0 END) AS in_window
-    FROM jobs j, params p
+    FROM jobs j, temp.trial_report_params p
     WHERE j.type = 'review'
       AND j.state = 'succeeded'
       AND j.pull_request > 0
@@ -42,7 +52,7 @@ pr_rounds AS (
         repo,
         pull_request,
         CASE
-            WHEN repo IN ('jerryfane/energy-finance-map', 'themartianapp/tandem', 'jerryfane/anysandbox') THEN 'trial'
+            WHEN repo IN (SELECT repo FROM temp.trial_report_repos) THEN 'trial'
             ELSE 'other'
         END AS cohort,
         COUNT(*) AS rounds
@@ -61,76 +71,59 @@ FROM pr_rounds
 GROUP BY cohort
 ORDER BY cohort DESC;
 
--- 2. Approval rate per round bucket and executed model (trial vs other)
--- Number rounds over the full PR history up to until_utc before applying the
--- reporting window, so a round-2 verdict whose round 1 predates since_utc stays
--- in bucket 2+.
-WITH params AS (
+-- 2. Approval rate per routing round bucket and executed model (trial vs other)
+-- Uses the persisted review_routing_round (recorded at dispatch/enqueue time)
+-- and executed_model (recorded at successful delivery). Pre-trial rows without
+-- those fields land in 'unknown' rather than being reconstructed from history
+-- or attributed to an enqueue-time snapshot.
+WITH pre_merge_verdicts AS (
     SELECT
-        '2026-12-10 00:00:00' AS since_utc,
-        '2026-12-18 00:00:00' AS until_utc
-),
-pre_merge_verdicts AS (
-    SELECT
-        j.id,
-        lower(j.repo) AS repo,
-        j.pull_request,
-        lower(trim(json_extract(j.payload, '$.head_sha'))) AS head_sha,
-        j.created_at,
-        trim(json_extract(j.payload, '$.result.decision')) AS decision,
-        COALESCE(NULLIF(trim(json_extract(j.payload, '$.model')), ''), j.model) AS executed_model
-    FROM jobs j, params p
+        CASE
+            WHEN lower(j.repo) IN (SELECT repo FROM temp.trial_report_repos) THEN 'trial'
+            ELSE 'other'
+        END AS cohort,
+        CASE
+            WHEN typeof(json_extract(j.payload, '$.review_routing_round')) = 'integer'
+                 AND json_extract(j.payload, '$.review_routing_round') = 1 THEN '1'
+            WHEN typeof(json_extract(j.payload, '$.review_routing_round')) = 'integer'
+                 AND json_extract(j.payload, '$.review_routing_round') >= 2 THEN '2+'
+            ELSE 'unknown'
+        END AS round_bucket,
+        COALESCE(NULLIF(trim(json_extract(j.payload, '$.executed_model')), ''), 'unknown') AS executed_model,
+        trim(json_extract(j.payload, '$.result.decision')) AS decision
+    FROM jobs j, temp.trial_report_params p
     WHERE j.type = 'review'
       AND j.state = 'succeeded'
       AND j.pull_request > 0
+      AND j.created_at >= p.since_utc
       AND j.created_at < p.until_utc
       AND json_valid(j.payload)
       AND COALESCE(json_extract(j.payload, '$.post_merge_review'), 0) = 0
       AND trim(COALESCE(json_extract(j.payload, '$.result.decision'), '')) IN ('approved', 'changes_requested')
       AND trim(COALESCE(json_extract(j.payload, '$.head_sha'), '')) != ''
-),
-head_order AS (
-    SELECT
-        repo,
-        pull_request,
-        head_sha,
-        ROW_NUMBER() OVER (PARTITION BY repo, pull_request ORDER BY MIN(created_at), head_sha) AS round_num
-    FROM pre_merge_verdicts
-    GROUP BY repo, pull_request, head_sha
 )
 SELECT
-    CASE
-        WHEN v.repo IN ('jerryfane/energy-finance-map', 'themartianapp/tandem', 'jerryfane/anysandbox') THEN 'trial'
-        ELSE 'other'
-    END AS cohort,
-    CASE WHEN h.round_num = 1 THEN '1' ELSE '2+' END AS round_bucket,
-    v.executed_model,
+    cohort,
+    round_bucket,
+    executed_model,
     COUNT(*) AS reviews,
-    SUM(CASE WHEN v.decision = 'approved' THEN 1 ELSE 0 END) AS approved,
-    ROUND(100.0 * SUM(CASE WHEN v.decision = 'approved' THEN 1 ELSE 0 END) / COUNT(*), 1) AS approval_rate_pct
-FROM pre_merge_verdicts v
-JOIN params p ON 1 = 1
-JOIN head_order h
-  ON h.repo = v.repo
- AND h.pull_request = v.pull_request
- AND h.head_sha = v.head_sha
-WHERE v.created_at >= p.since_utc
-  AND v.created_at < p.until_utc
-GROUP BY cohort, round_bucket, v.executed_model
+    SUM(CASE WHEN decision = 'approved' THEN 1 ELSE 0 END) AS approved,
+    ROUND(100.0 * SUM(CASE WHEN decision = 'approved' THEN 1 ELSE 0 END) / COUNT(*), 1) AS approval_rate_pct
+FROM pre_merge_verdicts
+GROUP BY cohort, round_bucket, executed_model
 ORDER BY cohort DESC, round_bucket ASC, reviews DESC;
 
 -- 3. Post-merge review open P0/P1 findings (trial vs other)
 -- Scoped to the same eligible PR cohort measured by the pre-merge report.
-WITH params AS (
-    SELECT
-        '2026-12-10 00:00:00' AS since_utc,
-        '2026-12-18 00:00:00' AS until_utc
-),
-eligible_prs AS (
+-- Folds all ledger observations per finding_uid (latest non-QUOTED row in
+-- rowid insertion order, matching workflow.LatestObservationsInOrder) BEFORE
+-- filtering for open P0/P1 so a later executed/static answer clears an earlier
+-- open observation.
+WITH eligible_prs AS (
     SELECT DISTINCT
         lower(j.repo) AS repo,
         j.pull_request
-    FROM jobs j, params p
+    FROM jobs j, temp.trial_report_params p
     WHERE j.type = 'review'
       AND j.state = 'succeeded'
       AND j.pull_request > 0
@@ -147,11 +140,11 @@ post_merge_reviews AS (
         lower(j.repo) AS repo,
         j.pull_request,
         CASE
-            WHEN lower(j.repo) IN ('jerryfane/energy-finance-map', 'themartianapp/tandem', 'jerryfane/anysandbox') THEN 'trial'
+            WHEN lower(j.repo) IN (SELECT repo FROM temp.trial_report_repos) THEN 'trial'
             ELSE 'other'
         END AS cohort
     FROM jobs j
-    JOIN params p ON 1 = 1
+    JOIN temp.trial_report_params p ON 1 = 1
     JOIN eligible_prs ep
       ON ep.repo = lower(j.repo)
      AND ep.pull_request = j.pull_request
@@ -163,19 +156,59 @@ post_merge_reviews AS (
       AND json_valid(j.payload)
       AND COALESCE(json_extract(j.payload, '$.post_merge_review'), 0) = 1
 ),
-post_merge_p0_p1 AS (
-    SELECT
-        pm.cohort,
+post_merge_prs AS (
+    SELECT DISTINCT cohort, repo, pull_request
+    FROM post_merge_reviews
+),
+post_merge_finding_uids AS (
+    SELECT DISTINCT
         pm.repo,
         pm.pull_request,
-        COUNT(DISTINCT CASE WHEN upper(rfo.severity) = 'P0' THEN rfo.finding_uid END) AS p0_count,
-        COUNT(DISTINCT CASE WHEN upper(rfo.severity) = 'P1' THEN rfo.finding_uid END) AS p1_count
+        rfo.finding_uid
     FROM post_merge_reviews pm
-    LEFT JOIN review_finding_observations rfo
+    JOIN review_finding_observations rfo
       ON rfo.observer_job = pm.job_id
-     AND rfo.state = 'open'
-     AND upper(rfo.severity) IN ('P0', 'P1')
-    GROUP BY pm.cohort, pm.repo, pm.pull_request
+),
+folded_findings AS (
+    SELECT
+        u.repo,
+        u.pull_request,
+        u.finding_uid,
+        rfo.state,
+        upper(rfo.severity) AS severity,
+        ROW_NUMBER() OVER (
+            PARTITION BY u.repo, u.pull_request, u.finding_uid
+            ORDER BY CASE WHEN rfo.evidence_kind != 'QUOTED' THEN 1 ELSE 0 END DESC, rfo.rowid DESC
+        ) AS rn
+    FROM post_merge_finding_uids u
+    JOIN review_finding_observations rfo
+      ON lower(rfo.repo) = u.repo
+     AND rfo.pull_request = u.pull_request
+     AND rfo.finding_uid = u.finding_uid
+),
+open_post_merge_p0_p1 AS (
+    SELECT
+        repo,
+        pull_request,
+        finding_uid,
+        severity
+    FROM folded_findings
+    WHERE rn = 1
+      AND state = 'open'
+      AND severity IN ('P0', 'P1')
+),
+post_merge_p0_p1 AS (
+    SELECT
+        pr.cohort,
+        pr.repo,
+        pr.pull_request,
+        COUNT(DISTINCT CASE WHEN f.severity = 'P0' THEN f.finding_uid END) AS p0_count,
+        COUNT(DISTINCT CASE WHEN f.severity = 'P1' THEN f.finding_uid END) AS p1_count
+    FROM post_merge_prs pr
+    LEFT JOIN open_post_merge_p0_p1 f
+      ON f.repo = pr.repo
+     AND f.pull_request = pr.pull_request
+    GROUP BY pr.cohort, pr.repo, pr.pull_request
 )
 SELECT
     cohort,

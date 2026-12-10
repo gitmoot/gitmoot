@@ -51,6 +51,9 @@ func TestMailboxEnqueueAppliesLaterRoundsModelOnRoundTwo(t *testing.T) {
 	if !slices.Equal(p1.ReviewModelPool, basePool) {
 		t.Fatalf("round 1 pool = %v, want %v", p1.ReviewModelPool, basePool)
 	}
+	if p1.ReviewRoutingRound != 1 {
+		t.Fatalf("round 1 ReviewRoutingRound = %d, want 1", p1.ReviewRoutingRound)
+	}
 
 	// Mark round 1 as a succeeded pre-merge changes_requested verdict.
 	p1.Result = &AgentResult{Decision: "changes_requested", Summary: "fix issue"}
@@ -78,6 +81,9 @@ func TestMailboxEnqueueAppliesLaterRoundsModelOnRoundTwo(t *testing.T) {
 	if !slices.Equal(p2.ReviewModelPool, wantR2) {
 		t.Fatalf("round 2 pool = %v, want %v", p2.ReviewModelPool, wantR2)
 	}
+	if p2.ReviewRoutingRound != 2 {
+		t.Fatalf("round 2 ReviewRoutingRound = %d, want 2", p2.ReviewRoutingRound)
+	}
 
 	// Post-merge review is not a pre-merge round: stays on default pool.
 	pm, err := mailbox.Enqueue(ctx, JobRequest{
@@ -94,6 +100,62 @@ func TestMailboxEnqueueAppliesLaterRoundsModelOnRoundTwo(t *testing.T) {
 	}
 	if !slices.Equal(ppm.ReviewModelPool, basePool) {
 		t.Fatalf("post-merge pool = %v, want %v", ppm.ReviewModelPool, basePool)
+	}
+	if ppm.ReviewRoutingRound != 0 {
+		t.Fatalf("post-merge ReviewRoutingRound = %d, want 0", ppm.ReviewRoutingRound)
+	}
+
+	// Invalid later_rounds_model config on round 2 keeps basePool and records
+	// a review_later_rounds_model_warning diagnostic event instead of dropping it.
+	seedAgent(t, store, "bad-reviewer", []string{"review"}, "owner/bad")
+	badR1, err := mailbox.Enqueue(ctx, JobRequest{
+		ID: "job-bad-r1", Agent: "bad-reviewer", Action: "review",
+		Repo: "owner/bad", Branch: "feat", PullRequest: 9, HeadSHA: head1,
+	})
+	if err != nil {
+		t.Fatalf("enqueue bad r1: %v", err)
+	}
+	pBad1, err := ParseJobPayload(badR1.Payload)
+	if err != nil {
+		t.Fatalf("parse bad r1 payload: %v", err)
+	}
+	pBad1.Result = &AgentResult{Decision: "changes_requested", Summary: "fix"}
+	encBad1, err := json.Marshal(pBad1)
+	if err != nil {
+		t.Fatalf("marshal bad r1: %v", err)
+	}
+	if err := store.UpdateJobPayloadAndStateWithEvent(ctx, badR1.ID, string(encBad1), string(JobSucceeded), db.JobEvent{Kind: "succeeded", Message: "done"}); err != nil {
+		t.Fatalf("complete bad r1: %v", err)
+	}
+	badR2, err := mailbox.Enqueue(ctx, JobRequest{
+		ID: "job-bad-r2", Agent: "bad-reviewer", Action: "review",
+		Repo: "owner/bad", Branch: "feat", PullRequest: 9, HeadSHA: head2,
+	})
+	if err != nil {
+		t.Fatalf("enqueue bad r2: %v", err)
+	}
+	pBad2, err := ParseJobPayload(badR2.Payload)
+	if err != nil {
+		t.Fatalf("parse bad r2 payload: %v", err)
+	}
+	if !slices.Equal(pBad2.ReviewModelPool, basePool) {
+		t.Fatalf("invalid config round 2 pool = %v, want %v", pBad2.ReviewModelPool, basePool)
+	}
+	if pBad2.ReviewRoutingRound != 2 {
+		t.Fatalf("invalid config round 2 ReviewRoutingRound = %d, want 2", pBad2.ReviewRoutingRound)
+	}
+	events, err := store.ListJobEvents(ctx, badR2.ID)
+	if err != nil {
+		t.Fatalf("ListJobEvents(badR2): %v", err)
+	}
+	foundDiag := false
+	for _, ev := range events {
+		if ev.Kind == ReviewLaterRoundsWarningEventKind && strings.Contains(ev.Message, "invalid later_rounds_model") {
+			foundDiag = true
+		}
+	}
+	if !foundDiag {
+		t.Fatalf("expected %s event on badR2, got %+v", ReviewLaterRoundsWarningEventKind, events)
 	}
 }
 
@@ -229,5 +291,169 @@ func TestMailboxEnqueueAndDeliverRoundTwoSelectsLaterRoundsModel(t *testing.T) {
 	}
 	if p2Shell.Model != "" {
 		t.Fatalf("non-omp round 2 payload.Model = %q, want empty", p2Shell.Model)
+	}
+}
+
+func TestMailboxDeliverRecordsExecutedModelWhenDefaultChangesBeforeDelivery(t *testing.T) {
+	ctx := context.Background()
+	store := openEngineStore(t)
+
+	const (
+		repo     = "other/repo"
+		gptModel = "openai-codex/gpt-6.2-sol"
+		newModel = "anthropic/claude-opus-5-5"
+	)
+	if err := store.UpsertAgent(ctx, db.Agent{
+		Name:           "unpinned-omp",
+		Role:           "agent",
+		Runtime:        runtime.OmpRuntime,
+		RuntimeRef:     "omp",
+		RepoScope:      repo,
+		Capabilities:   []string{"review"},
+		AutonomyPolicy: "auto",
+		HealthStatus:   "ok",
+	}); err != nil {
+		t.Fatalf("UpsertAgent: %v", err)
+	}
+
+	currentDefault := gptModel
+	mailbox := NewMailbox(store)
+	mailbox.RuntimeDefaultModel = func(rt string) string {
+		if rt == runtime.OmpRuntime {
+			return currentDefault
+		}
+		return ""
+	}
+
+	head1 := strings.Repeat("a", 40)
+	job, err := mailbox.Enqueue(ctx, JobRequest{
+		ID: "job-unpinned-default-shift", Agent: "unpinned-omp", Action: "review",
+		Repo: repo, Branch: "feat", PullRequest: 77, HeadSHA: head1,
+	})
+	if err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+	if job.Model != gptModel {
+		t.Fatalf("enqueued jobs.model = %q, want %q", job.Model, gptModel)
+	}
+	enqueuedPayload, err := ParseJobPayload(job.Payload)
+	if err != nil {
+		t.Fatalf("ParseJobPayload(enqueued): %v", err)
+	}
+	if enqueuedPayload.ExecutedModel != "" {
+		t.Fatalf("enqueued payload.ExecutedModel = %q, want empty before delivery", enqueuedPayload.ExecutedModel)
+	}
+	if enqueuedPayload.ReviewRoutingRound != 1 {
+		t.Fatalf("enqueued payload.ReviewRoutingRound = %d, want 1", enqueuedPayload.ReviewRoutingRound)
+	}
+
+	// Default model changes between enqueue and delivery.
+	currentDefault = newModel
+	approvedJSON := `{"gitmoot_result":{"decision":"approved","summary":"ok","findings":[],"changes_made":[],"tests_run":["go test ./..."],"needs":[],"evidence":"executed"}}`
+	adapter := &fakeDelivery{outputs: []string{approvedJSON}}
+	ompAgent := runtime.Agent{Name: "unpinned-omp", Role: "agent", Runtime: runtime.OmpRuntime, RuntimeRef: "omp", RepoScope: repo}
+	if _, err := mailbox.Run(ctx, job.ID, ompAgent, adapter); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(adapter.models) != 1 || adapter.models[0] != "" {
+		t.Fatalf("delivered explicit pin = %v, want [\"\"]", adapter.models)
+	}
+	if len(adapter.runtimeDefault) != 1 || adapter.runtimeDefault[0] != newModel {
+		t.Fatalf("delivered runtimeDefault = %v, want [%s]", adapter.runtimeDefault, newModel)
+	}
+
+	settled, err := store.GetJob(ctx, job.ID)
+	if err != nil {
+		t.Fatalf("GetJob(settled): %v", err)
+	}
+	settledPayload, err := ParseJobPayload(settled.Payload)
+	if err != nil {
+		t.Fatalf("ParseJobPayload(settled): %v", err)
+	}
+	if settledPayload.ExecutedModel != newModel {
+		t.Fatalf("settled payload.ExecutedModel = %q, want %q", settledPayload.ExecutedModel, newModel)
+	}
+	if settled.Model != newModel {
+		t.Fatalf("settled jobs.model = %q, want %q", settled.Model, newModel)
+	}
+}
+
+func TestMailboxPersistsRoutingRoundForReReviewAndOverlappingHeads(t *testing.T) {
+	ctx := context.Background()
+	store := openEngineStore(t)
+
+	const (
+		repo       = "jerryfane/energy-finance-map"
+		gptModel   = "openai-codex/gpt-6.2-sol"
+		laterModel = "anthropic/claude-opus-5-5"
+	)
+	if err := store.UpsertAgent(ctx, db.Agent{
+		Name:           "omp-reviewer",
+		Role:           "agent",
+		Runtime:        runtime.OmpRuntime,
+		RuntimeRef:     "omp",
+		Model:          gptModel,
+		RepoScope:      repo,
+		Capabilities:   []string{"review"},
+		AutonomyPolicy: "auto",
+		HealthStatus:   "ok",
+	}); err != nil {
+		t.Fatalf("UpsertAgent: %v", err)
+	}
+
+	mailbox := NewMailbox(store)
+	mailbox.ReviewModelPool = func(string) []string { return []string{gptModel, "devin/swe-2"} }
+	mailbox.ReviewLaterRoundsModel = func(r string, _ time.Time) (string, error) {
+		if strings.EqualFold(r, repo) {
+			return laterModel, nil
+		}
+		return "", nil
+	}
+
+	head1 := strings.Repeat("1", 40)
+	head2 := strings.Repeat("2", 40)
+
+	// Queue head1 and head2 while neither has a succeeded verdict yet:
+	// both are routed as round 1.
+	j1, err := mailbox.Enqueue(ctx, JobRequest{
+		ID: "job-overlap-h1", Agent: "omp-reviewer", Action: "review",
+		Repo: repo, Branch: "feat", PullRequest: 88, HeadSHA: head1,
+	})
+	if err != nil {
+		t.Fatalf("enqueue h1: %v", err)
+	}
+	j2, err := mailbox.Enqueue(ctx, JobRequest{
+		ID: "job-overlap-h2", Agent: "omp-reviewer", Action: "review",
+		Repo: repo, Branch: "feat", PullRequest: 88, HeadSHA: head2,
+	})
+	if err != nil {
+		t.Fatalf("enqueue h2: %v", err)
+	}
+	p1, _ := ParseJobPayload(j1.Payload)
+	p2, _ := ParseJobPayload(j2.Payload)
+	if p1.ReviewRoutingRound != 1 || p2.ReviewRoutingRound != 1 {
+		t.Fatalf("overlapping heads routing rounds = (%d, %d), want (1, 1)", p1.ReviewRoutingRound, p2.ReviewRoutingRound)
+	}
+
+	// Succeed head2, then re-review head1: head1's re-review sees head2's
+	// succeeded verdict, so it is routed as round 2 on laterModel.
+	p2.Result = &AgentResult{Decision: "changes_requested", Summary: "needs fixes"}
+	enc2, _ := json.Marshal(p2)
+	if err := store.UpdateJobPayloadAndStateWithEvent(ctx, j2.ID, string(enc2), string(JobSucceeded), db.JobEvent{Kind: "succeeded", Message: "done"}); err != nil {
+		t.Fatalf("complete h2: %v", err)
+	}
+	j1Re, err := mailbox.Enqueue(ctx, JobRequest{
+		ID: "job-rereview-h1", Agent: "omp-reviewer", Action: "review",
+		Repo: repo, Branch: "feat", PullRequest: 88, HeadSHA: head1,
+	})
+	if err != nil {
+		t.Fatalf("enqueue h1 re-review: %v", err)
+	}
+	p1Re, _ := ParseJobPayload(j1Re.Payload)
+	if p1Re.ReviewRoutingRound != 2 {
+		t.Fatalf("head1 re-review ReviewRoutingRound = %d, want 2", p1Re.ReviewRoutingRound)
+	}
+	if p1Re.Model != laterModel {
+		t.Fatalf("head1 re-review Model = %q, want %q", p1Re.Model, laterModel)
 	}
 }

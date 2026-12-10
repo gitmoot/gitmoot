@@ -66,10 +66,13 @@ later_rounds_model = "bad-model"
 		}
 	}
 
-	// Round 1: unchanged.
-	got, err := applyLaterRoundsReviewModel(ctx, store, paths, "jerryfane/energy-finance-map", 10, head1, basePool, now, &bytes.Buffer{})
+	// Round 1: unchanged, round=1.
+	got, round, err := applyLaterRoundsReviewModel(ctx, store, paths, "jerryfane/energy-finance-map", 10, head1, basePool, now, &bytes.Buffer{})
 	if err != nil {
 		t.Fatalf("round 1 err = %v", err)
+	}
+	if round != 1 {
+		t.Fatalf("round 1 = %d, want 1", round)
 	}
 	if !slices.Equal(got, basePool) {
 		t.Fatalf("round 1 pool = %v, want %v", got, basePool)
@@ -77,20 +80,26 @@ later_rounds_model = "bad-model"
 
 	// Seed round 1 verdict, then test round 2.
 	seedPreMergeVerdict("r1-trial", "jerryfane/energy-finance-map", 10, head1)
-	got, err = applyLaterRoundsReviewModel(ctx, store, paths, "jerryfane/energy-finance-map", 10, head2, basePool, now, &bytes.Buffer{})
+	got, round, err = applyLaterRoundsReviewModel(ctx, store, paths, "jerryfane/energy-finance-map", 10, head2, basePool, now, &bytes.Buffer{})
 	if err != nil {
 		t.Fatalf("round 2 err = %v", err)
+	}
+	if round != 2 {
+		t.Fatalf("round 2 = %d, want 2", round)
 	}
 	wantRound2 := []string{"anthropic/claude-opus-5-5", "openai-codex/gpt-6.2-sol", "devin/swe-2"}
 	if !slices.Equal(got, wantRound2) {
 		t.Fatalf("round 2 pool = %v, want %v", got, wantRound2)
 	}
 
-	// Expired date leaves default pool in force.
+	// Expired date leaves default pool in force, still reports round 2.
 	expired := time.Date(2026, 12, 18, 0, 0, 0, 0, time.UTC)
-	got, err = applyLaterRoundsReviewModel(ctx, store, paths, "jerryfane/energy-finance-map", 10, head2, basePool, expired, &bytes.Buffer{})
+	got, round, err = applyLaterRoundsReviewModel(ctx, store, paths, "jerryfane/energy-finance-map", 10, head2, basePool, expired, &bytes.Buffer{})
 	if err != nil {
 		t.Fatalf("expired err = %v", err)
+	}
+	if round != 2 {
+		t.Fatalf("expired round = %d, want 2", round)
 	}
 	if !slices.Equal(got, basePool) {
 		t.Fatalf("expired pool = %v, want %v", got, basePool)
@@ -98,20 +107,26 @@ later_rounds_model = "bad-model"
 
 	// Other repo stays on default pool even on round 2.
 	seedPreMergeVerdict("r1-other", "other/repo", 11, head1)
-	got, err = applyLaterRoundsReviewModel(ctx, store, paths, "other/repo", 11, head2, basePool, now, &bytes.Buffer{})
+	got, round, err = applyLaterRoundsReviewModel(ctx, store, paths, "other/repo", 11, head2, basePool, now, &bytes.Buffer{})
 	if err != nil {
 		t.Fatalf("other repo err = %v", err)
+	}
+	if round != 2 {
+		t.Fatalf("other repo round = %d, want 2", round)
 	}
 	if !slices.Equal(got, basePool) {
 		t.Fatalf("other repo pool = %v, want %v", got, basePool)
 	}
 
-	// Invalid config value warns on stderr and keeps default pool.
+	// Invalid config value warns on stderr and keeps default pool, still reports round 2.
 	seedPreMergeVerdict("r1-invalid", "owner/invalid", 12, head1)
 	var stderr bytes.Buffer
-	got, err = applyLaterRoundsReviewModel(ctx, store, paths, "owner/invalid", 12, head2, basePool, now, &stderr)
+	got, round, err = applyLaterRoundsReviewModel(ctx, store, paths, "owner/invalid", 12, head2, basePool, now, &stderr)
 	if err != nil {
 		t.Fatalf("invalid config err = %v", err)
+	}
+	if round != 2 {
+		t.Fatalf("invalid config round = %d, want 2", round)
 	}
 	if !slices.Equal(got, basePool) {
 		t.Fatalf("invalid config pool = %v, want %v", got, basePool)
