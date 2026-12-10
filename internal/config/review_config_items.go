@@ -98,47 +98,21 @@ func keyTextNames(keyText, key string) bool {
 	return valueNamesKey(decoded, key)
 }
 
-// keyTextIsField reports whether an assignment's key text, decoded as a TOML
-// key (quoted, escaped), is key itself rather than a dotted path through it
-// or to it: `examples.checks_remote_gates` assigns a table entry, not the
-// review table's field.
-func keyTextIsField(keyText, key string) bool {
-	var decoded map[string]any
-	if _, err := toml.Decode(keyText+" = 0", &decoded); err != nil {
-		return false
-	}
-	value, ok := decoded[key]
-	if !ok || len(decoded) != 1 {
-		return false
-	}
-	_, table := value.(map[string]any)
-	return !table
-}
-
 // reviewTablesSetKey reports whether items, read as LoadReviewConfig reads
-// them, assign key (by its decoded key text, at any depth) inside a review
-// table.
+// them, assign key (by its decoded key text) inside a review table.
 func reviewTablesSetKey(items []reviewConfigItem, key string) bool {
-	return len(reviewRepoKeyValues(items, key, keyTextNames)) > 0
-}
-
-// reviewRepoKeyValues maps each repository whose review table in items
-// assigns key, as matches decides from the assignment's key text, to the
-// value of its last such assignment; "" is [review] itself.
-func reviewRepoKeyValues(items []reviewConfigItem, key string, matches func(keyText, key string) bool) map[string]string {
-	values := map[string]string{}
-	repo, inSection := "", false
+	inSection := false
 	for _, item := range items {
 		if item.header {
 			section, _ := sectionHeader(item.line)
-			repo, inSection = parseReviewSection(section)
+			_, inSection = parseReviewSection(section)
 			continue
 		}
-		if inSection && item.assigns && matches(item.key, key) {
-			values[repo] = item.value
+		if inSection && item.assigns && keyTextNames(item.key, key) {
+			return true
 		}
 	}
-	return values
+	return false
 }
 
 // valueNamesKey reports whether key names any table entry inside v.

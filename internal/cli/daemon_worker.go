@@ -1001,7 +1001,8 @@ func (w jobWorker) run(ctx context.Context, job db.Job) (returnErr error) {
 		payload = freshPayload
 		job = current
 	}
-	remoteReviewAdmitted, admissionErr := w.admitRemoteReview(ctx, job, payload, agent, execBackend, checkout, jobRunner)
+	var admittedBase string
+	remoteReviewAdmitted, admissionErr := w.admitRemoteReview(ctx, job, payload, agent, execBackend, checkout, jobRunner, &admittedBase)
 	if admissionErr != nil {
 		if errors.Is(admissionErr, errRemoteReviewAdmissionCancelled) {
 			return nil
@@ -1023,6 +1024,7 @@ func (w jobWorker) run(ctx context.Context, job db.Job) (returnErr error) {
 		}
 		return refusalErr
 	}
+	ctx = withRemoteReviewAdmittedBase(ctx, admittedBase)
 	runCtx := ctx
 	requeuedForCapacity := false
 	stopRun := func() {}

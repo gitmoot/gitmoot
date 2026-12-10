@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"slices"
 	"strconv"
 	"strings"
 
@@ -34,6 +33,10 @@ const (
 	// or checks GitHub could not report (#3048). Like ci_pending it holds the
 	// review queued and retries rather than failing it.
 	remoteReviewAvoidedForgeUnreadable = "forge_unreadable"
+
+	// remoteReviewMaxRetargets bounds how often admission re-classifies a
+	// head whose pull request keeps being retargeted while it is read.
+	remoteReviewMaxRetargets = 2
 )
 
 var errRemoteReviewAdmissionCancelled = errors.New("remote review admission was cancelled")
@@ -90,7 +93,11 @@ func (w jobWorker) remoteReviewAdmissionClient(checkout string, runner subproces
 // contend on the same durable state transition. If cancellation wins, the
 // subject claim is released and no later provision can start. If admission wins,
 // the job is no longer pending and Mailbox.RunClaimed continues that exact run.
-func (w jobWorker) admitRemoteReview(ctx context.Context, job db.Job, payload workflow.JobPayload, agent runtime.Agent, backend execbackend.Backend, checkout string, runner subprocess.Runner) (bool, error) {
+//
+// admittedBase, when set, receives the base branch whose protection decided
+// the CI verdict ("" when no protection was consulted): source preparation
+// refuses a pull request retargeted away from it before provisioning.
+func (w jobWorker) admitRemoteReview(ctx context.Context, job db.Job, payload workflow.JobPayload, agent runtime.Agent, backend execbackend.Backend, checkout string, runner subprocess.Runner, admittedBase *string) (bool, error) {
 	if backend != execbackend.Remote || !strings.EqualFold(strings.TrimSpace(job.Type), "review") {
 		return false, nil
 	}
@@ -146,28 +153,18 @@ func (w jobWorker) admitRemoteReview(ctx context.Context, job db.Job, payload wo
 		// The head is read before the checks, which are then read for that
 		// SHA, and read again after them: a push while the checks were read
 		// leaves green checks on a head the pull request no longer has.
-		// baseRef is the branch the pull request targets, as the first head
-		// read reported it: only its protection can say a check is optional,
-		// so a retarget between the reads voids the verdict as a push does.
-		var baseRef string
-		headCurrent := func() error {
+		readPull := func() (github.PullRequest, error) {
 			pull, err := client.GetPullRequest(ctx, repo, int64(payload.PullRequest))
 			if err != nil {
-				return unreadable(remoteReviewAvoidedStale, fmt.Sprintf("re-read pull request head before remote review: %v", err))
+				return pull, unreadable(remoteReviewAvoidedStale, fmt.Sprintf("re-read pull request head before remote review: %v", err))
 			}
 			if currentHead := strings.ToLower(strings.TrimSpace(pull.HeadSHA)); currentHead != head {
-				return newRemoteReviewGateRefusal(remoteReviewAvoidedStale, fmt.Sprintf("remote review head %s is stale; pull request #%d is now at %s", head, payload.PullRequest, currentHead))
+				return pull, newRemoteReviewGateRefusal(remoteReviewAvoidedStale, fmt.Sprintf("remote review head %s is stale; pull request #%d is now at %s", head, payload.PullRequest, currentHead))
 			}
-			if baseRef == "" {
-				baseRef = pull.BaseRef
-			} else if pull.BaseRef != baseRef {
-				// The head is unchanged and still worth reviewing; only the
-				// verdict is about the old target, so the gate reads again.
-				return newRemoteReviewGateRefusal(remoteReviewAvoidedCIPending, fmt.Sprintf("pull request #%d was retargeted from %s to %s while its checks were read; the CI gate reads them again", payload.PullRequest, baseRef, pull.BaseRef))
-			}
-			return nil
+			return pull, nil
 		}
-		if err := headCurrent(); err != nil {
+		pull, err := readPull()
+		if err != nil {
 			return false, err
 		}
 		requireGreen := reviewConfig.For(repo.FullName()).RemoteRequireCIGreen
@@ -176,12 +173,30 @@ func (w jobWorker) admitRemoteReview(ctx context.Context, job db.Job, payload wo
 			if err != nil {
 				return false, unreadable(remoteReviewAvoidedRedCI, fmt.Sprintf("remote review CI policy could not read the checks of head %s: %v", head, err))
 			}
-			// Classifying can read the base branch's protection, so the head
-			// is read again after it: a push during either read leaves a
-			// verdict about a head the pull request no longer has.
-			ci := classifyRemoteReviewChecks(checks, newRemoteReviewBaseProtection(ctx, client, repo, baseRef))
-			if err := headCurrent(); err != nil {
-				return false, err
+			// Only the protection of the branch the pull request targets can
+			// say a check is optional. Classifying can read it, so the pull
+			// request is read again afterwards: a push voids the verdict, and
+			// a retarget makes it read the new target's protection, when the
+			// verdict consulted one, before the head is admitted.
+			var ci remoteReviewCheckState
+			baseRef := pull.BaseRef
+			for retargets := 0; ; retargets++ {
+				protection := newRemoteReviewBaseProtection(ctx, client, repo, baseRef)
+				ci = classifyRemoteReviewChecks(checks, protection)
+				current, err := readPull()
+				if err != nil {
+					return false, err
+				}
+				if !protection.known || current.BaseRef == baseRef {
+					if protection.known && admittedBase != nil {
+						*admittedBase = baseRef
+					}
+					break
+				}
+				if retargets == remoteReviewMaxRetargets {
+					return false, newRemoteReviewGateRefusal(remoteReviewAvoidedStale, fmt.Sprintf("pull request #%d was retargeted %d times while its checks were classified (last to %s)", payload.PullRequest, retargets+1, current.BaseRef))
+				}
+				baseRef = current.BaseRef
 			}
 			// A checks-routed review never takes an empty rollup as proof that
 			// the repository has no CI: GitHub registers a push's checks after
@@ -327,25 +342,23 @@ func (p *remoteReviewBaseProtection) optional(name string) bool {
 	return p.known && !p.required[name]
 }
 
-// unreported is a required context, other than gitmoot's own bookkeeping,
-// that reported does not hold ("" when every one reported). It is
-// meaningful only after optional has read a known protection.
+// unreported is the smallest required context, other than gitmoot's own
+// bookkeeping, that reported does not hold ("" when every one reported, or
+// when no protection is known: only a known one names required contexts).
 func (p *remoteReviewBaseProtection) unreported(reported map[string]bool) string {
 	if p == nil || !p.known {
 		return ""
 	}
-	missing := make([]string, 0, len(p.required))
+	missing := ""
 	for context := range p.required {
 		if context == "" || reported[context] || remoteReviewBookkeepingCheck(context) {
 			continue
 		}
-		missing = append(missing, context)
+		if missing == "" || context < missing {
+			missing = context
+		}
 	}
-	if len(missing) == 0 {
-		return ""
-	}
-	slices.Sort(missing)
-	return missing[0]
+	return missing
 }
 
 // remoteReviewBookkeepingCheck reports whether name is one of gitmoot's own

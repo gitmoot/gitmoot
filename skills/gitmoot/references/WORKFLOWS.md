@@ -54,7 +54,10 @@ the CI checks and commit statuses on that exact head must be green. A check
 run waiting for someone to start it (`action_required`) that the base
 branch's protection does not require is ignored, as the merge gate does; one
 it requires, or any such check when the protection cannot be read, counts as
-red. Red CI or a moved head fails the review. CI that is still running, a head
+red. If the pull request is retargeted while its checks are read, that
+protection is read again for the new target; if it is retargeted after the
+review was admitted on such a check, the review fails before a sandbox starts.
+Red CI or a moved head fails the review. CI that is still running, a head
 with no checks or statuses yet, or a head or checks GitHub cannot report right
 now keeps it queued and re-checks every 2 minutes. The daemon keeps that wait
 in memory and writes nothing to the review: a restart re-checks at once, and a
@@ -62,9 +65,10 @@ route change or a `checks_remote_gates = "skip"` added meanwhile applies on the
 next poll. A head with no checks waits for as long as it has none: the review is
 never admitted as "no CI". A repository without CI, or whose CI cannot go
 green on a review head, sets `checks_remote_gates = "skip"`, which turns both
-gates off for that repository alone; `"skip"` is the only value. A skip added
-while a review's CI is read also stops that red or pending result from
-failing or holding it.
+gates off for that repository alone; `"skip"` is the only value. A config file
+that is not valid TOML never turns the gates off: the skip applies again once
+the file parses. A skip added while a review's CI is read also stops that red
+or pending result from failing or holding it.
 
 A review the daemon routes itself (one enqueued without a backend or provider
 of its own by a producer other than the dispatch commands, such as the pull

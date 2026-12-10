@@ -953,17 +953,14 @@ func LoadReviewConfig(paths Paths) (ReviewConfig, error) {
 		lenientItems = tomlReviewConfigItems(file.lenient)
 	}
 	invalidBackgroundVeto := file.err != nil && (file.lenient == nil || reviewTablesSetKey(lenientItems, backgroundPathsKey))
-	// An invalid file's checks_remote_gates opt-out turns the remote gates
-	// off, so only TOML's own boundaries decide it: in a repository whose
-	// review table tomledit shows assigning it, every line the line reading
-	// takes for it gets that assignment's value, and in any other repository
-	// none counts. A sample inside a multi-line string therefore neither sets
-	// nor overrides it, and when tomledit cannot find the boundaries either,
-	// no line counts (#3048). The rest of the route still loads.
-	var invalidGateValues map[string]string
-	if file.err != nil {
-		invalidGateValues = reviewRepoKeyValues(lenientItems, checksRemoteGatesKey, keyTextIsField)
-	}
+	// checks_remote_gates = "skip" turns the remote gates off, so a file TOML
+	// rejects never sets it: no reading of a broken file can tell a real
+	// assignment from a sample in a string, a nested key, a duplicate, or a
+	// line a sample header moved to another table, and each of those has
+	// turned the gates off (#3133 r2-r4). The gates stay on, the side that
+	// spends nothing, until the file parses; the rest of the route still
+	// loads and the parse error is reported as for any invalid file.
+	dropGateOptOut := file.err != nil
 	for _, item := range items {
 		if item.header {
 			section, _ := sectionHeader(item.line)
@@ -1001,12 +998,8 @@ func LoadReviewConfig(paths Paths) (ReviewConfig, error) {
 			// loader's own reading counts: text elsewhere decides nothing.
 			cfg.carryRefused = true
 		}
-		if invalidGateValues != nil && repo != "" && keyTextIsField(item.key, checksRemoteGatesKey) {
-			structural, ok := invalidGateValues[repo]
-			if !ok {
-				continue
-			}
-			key, value = checksRemoteGatesKey, structural
+		if dropGateOptOut && keyTextNames(item.key, checksRemoteGatesKey) {
+			continue
 		}
 		if repo == "" {
 			if key == "level" {

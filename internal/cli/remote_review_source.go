@@ -36,6 +36,22 @@ func resolveReviewSourceCredential(ctx context.Context, upstream string) (credgw
 	return credgw.ResolvedCredential{Upstream: upstream, AuthKind: credgw.ProxyAuthGitRead, Value: token}, nil
 }
 
+// remoteReviewAdmittedBaseKey carries, from admission to source preparation,
+// the base branch whose protection decided the review's CI verdict.
+type remoteReviewAdmittedBaseKey struct{}
+
+func withRemoteReviewAdmittedBase(ctx context.Context, base string) context.Context {
+	if base == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, remoteReviewAdmittedBaseKey{}, base)
+}
+
+func remoteReviewAdmittedBase(ctx context.Context) string {
+	base, _ := ctx.Value(remoteReviewAdmittedBaseKey{}).(string)
+	return base
+}
+
 func (w jobWorker) prepareRemoteReviewSource(ctx context.Context, job db.Job, cfg config.RemoteExecConfig, ttl time.Duration) (*remoteReviewSourcePlan, error) {
 	payload, err := daemonJobPayload(job)
 	if err != nil {
@@ -67,6 +83,11 @@ func (w jobWorker) prepareRemoteReviewSource(ctx context.Context, job db.Job, cf
 	}
 	if strings.TrimSpace(pull.BaseRef) == "" {
 		return nil, errors.New("remote source pull request has no target branch")
+	}
+	// The CI verdict that admitted the review read this target's
+	// protection: a retarget since then leaves it about another branch.
+	if admitted := remoteReviewAdmittedBase(ctx); admitted != "" && pull.BaseRef != admitted {
+		return nil, fmt.Errorf("remote source pull request was retargeted from %s to %s after its CI gate read %s's protection", admitted, pull.BaseRef, admitted)
 	}
 	if strings.TrimSpace(cfg.CredentialGatewayListen) == "" || strings.TrimSpace(cfg.ProviderCredentialGatewayURL()) == "" {
 		return nil, errors.New("E2B reviews require the configured job-scoped source credential gateway")

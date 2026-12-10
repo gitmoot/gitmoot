@@ -418,24 +418,48 @@ func TestChecksRoutedReviewKeepsTheRemoteGates(t *testing.T) {
 		f.assertRefusedBeforeProvision(t, remoteReviewAvoidedStale, 0)
 	})
 
-	// #3133 r3: only the base branch the checks were classified against can
-	// say a check is optional, so a retarget during the reads voids the
-	// verdict: the unchanged head waits and is read again, never provisioned
-	// on the old target's protection.
-	t.Run("a retarget during the reads is caught", func(t *testing.T) {
-		f := checksRoutedAdmissionFixture(t, "")
-		f.github.pull.BaseRef = "main"
-		f.github.required, f.github.requiredKnown = []string{"build"}, true
-		f.github.checks = []github.PullRequestCheck{{Name: "build", State: "success"}, optionalPreview}
-		forge := &protectionMovesHead3133{stub: f.github, retargetTo: "release"}
-		f.worker.ReviewAdmissionGitHubFactory = func(string) remoteReviewAdmissionGitHub { return forge }
-		f.run(t)
-		if !forge.read {
-			t.Fatal("the base branch's protection was never read; the test needs the retarget during that read")
-		}
-		f.assertRefusedBeforeProvision(t, remoteReviewAvoidedCIPending, 0)
-		f.requireJobState(t, string(workflow.JobQueued))
-	})
+	// #3133 r3, r4: only the protection of the branch the pull request
+	// targets can say a check is optional. A retarget while the head is read
+	// makes admission classify again against the new target, a verdict that
+	// never consulted a protection is unaffected by one, and a retarget after
+	// admission stops source preparation before the provider is called.
+	releaseRequiresPreview := map[string][]string{"main": {"build"}, "release": {"build", "deploy-preview"}}
+	for name, tc := range map[string]struct {
+		checks         []github.PullRequestCheck
+		retargetAtRead int
+		reason         string // "" admits the review and provisions it
+		state          workflow.JobState
+		provisions     int
+	}{
+		"a retarget during admission classifies against the new target": {
+			checks: []github.PullRequestCheck{{Name: "build", State: "success"}, optionalPreview}, retargetAtRead: 2,
+			reason: remoteReviewAvoidedRedCI, state: workflow.JobFailed},
+		"a retarget leaves a verdict that read no protection standing": {
+			checks: []github.PullRequestCheck{{Name: "build", State: "success"}}, retargetAtRead: 2, provisions: 1},
+		"a retarget after admission stops source preparation": {
+			checks: []github.PullRequestCheck{{Name: "build", State: "success"}, optionalPreview}, retargetAtRead: 3},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := checksRoutedAdmissionFixture(t, "")
+			f.github.pull.BaseRef = "main"
+			f.github.requiredKnown = true
+			f.github.checks = tc.checks
+			forge := &protectionMovesHead3133{stub: f.github, retargetTo: "release", retargetAtRead: tc.retargetAtRead, requiredByBranch: releaseRequiresPreview}
+			f.worker.ReviewAdmissionGitHubFactory = func(string) remoteReviewAdmissionGitHub { return forge }
+			f.run(t)
+			if forge.pullReads < tc.retargetAtRead {
+				t.Fatalf("pull request read %d times; the test needs the retarget at read %d", forge.pullReads, tc.retargetAtRead)
+			}
+			if tc.reason != "" {
+				f.assertRefusedBeforeProvision(t, tc.reason, 0)
+				f.requireJobState(t, string(tc.state))
+				return
+			}
+			if f.backend.provisionCalls != tc.provisions {
+				t.Fatalf("provider calls = %d, want %d", f.backend.provisionCalls, tc.provisions)
+			}
+		})
+	}
 
 	// #3133 r3: a capacity-moved review may admit a repository with no CI,
 	// read as no check present. A required context the protection names
@@ -533,16 +557,25 @@ func TestChecksRoutedReviewKeepsTheRemoteGates(t *testing.T) {
 	}
 }
 
-// protectionMovesHead3133 moves the pull request's head, or retargets it,
-// while the base branch's protection is read.
+// protectionMovesHead3133 moves the pull request's head while the base
+// branch's protection is read, or retargets it to retargetTo on its
+// retargetAtRead-th read; requiredByBranch, when set, is each branch's
+// required checks.
 type protectionMovesHead3133 struct {
-	stub       *remoteReviewAdmissionGitHubStub
-	moveHeadTo string
-	retargetTo string
-	read       bool
+	stub             *remoteReviewAdmissionGitHubStub
+	moveHeadTo       string
+	retargetTo       string
+	retargetAtRead   int
+	requiredByBranch map[string][]string
+	read             bool
+	pullReads        int
 }
 
 func (f *protectionMovesHead3133) GetPullRequest(ctx context.Context, repo github.Repository, number int64) (github.PullRequest, error) {
+	f.pullReads++
+	if f.retargetAtRead > 0 && f.pullReads == f.retargetAtRead {
+		f.stub.pull.BaseRef = f.retargetTo
+	}
 	return f.stub.GetPullRequest(ctx, repo, number)
 }
 
@@ -559,8 +592,8 @@ func (f *protectionMovesHead3133) RequiredStatusCheckContexts(ctx context.Contex
 	if f.moveHeadTo != "" {
 		f.stub.pull.HeadSHA = f.moveHeadTo
 	}
-	if f.retargetTo != "" {
-		f.stub.pull.BaseRef = f.retargetTo
+	if f.requiredByBranch != nil {
+		return f.requiredByBranch[branch], true, nil
 	}
 	return f.stub.RequiredStatusCheckContexts(ctx, repo, branch)
 }
