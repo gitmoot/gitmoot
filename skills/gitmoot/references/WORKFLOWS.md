@@ -255,6 +255,13 @@ than the whole filesystem (review containment), the review fails, its failure
 names that reason, and the requester gets one `disk_guard_route_contained`
 alert, rather than waiting forever.
 
+A disk-routed review whose remote run did not start because GitHub failed
+transiently (a 5xx, a dropped connection, a rate limit, or a pull request the
+admission could not read) is not declined at once: it retries the remote route
+after 2, then 4, then 8 minutes, and only the failure after the third retry
+declines it as above. A deterministic failure (a 4xx, red CI, a provider
+refusal) declines at once.
+
 ### A different model for later review rounds
 
 A repository can override the first review model for pre-merge rounds 2+

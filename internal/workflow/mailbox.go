@@ -471,8 +471,12 @@ type JobPayload struct {
 	// failing it, and sets DiskGuardRouteDeclined so it is not switched again.
 	DiskGuardRouted        bool `json:"disk_guard_routed,omitempty"`
 	DiskGuardRouteDeclined bool `json:"disk_guard_route_declined,omitempty"`
-	execBackendPresent     bool
-	unknownJSONFields      map[string]json.RawMessage
+	// DiskGuardTransientRetries counts the remote-route retries a disk-routed
+	// review took after a transient forge failure (#3044). They are bounded, so
+	// an outage that does not clear still ends in a decline.
+	DiskGuardTransientRetries int `json:"disk_guard_transient_retries,omitempty"`
+	execBackendPresent        bool
+	unknownJSONFields         map[string]json.RawMessage
 	// announcedResult is the stored result object of a historical review
 	// announcement whose decision DecodeJobPayload replaced, and announcedFor
 	// is the decoded result it stands for. While Result is still exactly that
