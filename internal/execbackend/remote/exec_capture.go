@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/gitmoot/gitmoot/internal/execbackend"
@@ -44,28 +45,54 @@ const (
 // shell passes on only entries whose names are shell identifiers, and some
 // shells read a command name starting with "-" as an option to exec, so such
 // a request is never wrapped (captureExecWrappable).
+//
+// The copy is bounded (#3052). tee feeds each stream to a FIFO whose reader
+// keeps only what a replay could use: in "tail" mode the last $5 bytes, which
+// is all a replay returns under the request's MaxOutputBytes, and in "head"
+// mode (no MaxOutputBytes) the first $5 bytes, where a copy that reached $5
+// is one byte over captureCopyLimit and never complete. The reader drains
+// the rest, so a copy it cannot write never stops the stream.
+//
 // The capture completes only when every writer has closed the pipes, as a
 // direct envd stream does, so a descendant's late output is in the copy. The
-// copy is marked complete only after both tees succeeded; a copy that could
-// not be written fails the command with exit 125 instead of reporting its
-// status, and a replay refuses an unmarked copy. Otherwise the command's own
-// status is the wrapper's. The files stay until the sandbox is destroyed.
+// copy is marked complete only after both tees and both readers succeeded
+// within the bound, and a replay refuses an unmarked copy. A copy that could
+// not be made or kept never changes the command's result: the status file is
+// written before the command starts, so its exit status is recorded without
+// new disk space, and a capture that cannot be set up runs the command
+// unwrapped. The host retires the directory once it has the output
+// (captureRetireScript).
 //
-// Arguments: the capture id, the command and its arguments. After the set:
-// $1 directory, $2 PATH set or empty, $3 PATH, $4 id, then the command.
-// Every helper takes the capture path after "--": a relative $TMPDIR may
-// begin with "-" and must not read as options.
+// Arguments: the capture id, the bound, the mode, the command and its
+// arguments. After the set: $1 directory, $2 PATH set or empty, $3 PATH, $4
+// id, $5 bound, $6 mode, then the command. Every helper takes the capture
+// path after "--": a relative $TMPDIR may begin with "-" and must not read as
+// options.
 const captureExecScript = `set -- ` + captureDir + ` "${PATH+set}" "${PATH-}" "$@"; ` + captureHelperPATH + `
-mkdir -m 700 -p -- "$1" || exit 125
-{ { ( if [ -n "$2" ]; then PATH=$3; else unset PATH; fi; shift 4; exec "$@" ) 2>&1 1>&3 3>&-; echo "$?" >"$1/status"; } | { tee -- "$1/err" >&2 3>&-; echo "$?" >"$1/err.tee"; }; } 3>&1 | tee -- "$1/out"
+{ mkdir -m 700 -p -- "$1" && echo 999 >"$1/status" && mkfifo -m 600 -- "$1/out.pipe" "$1/err.pipe"; } 2>/dev/null || { if [ -n "$2" ]; then PATH=$3; else unset PATH; fi; shift 6; exec "$@"; }
+{ if [ "$6" = tail ]; then tail -c "$5" >"$1/out"; else head -c "$5" >"$1/out"; fi; echo "$?" >"$1/out.copy"; cat >/dev/null; } <"$1/out.pipe" >/dev/null 2>&1 &
+{ if [ "$6" = tail ]; then tail -c "$5" >"$1/err"; else head -c "$5" >"$1/err"; fi; echo "$?" >"$1/err.copy"; cat >/dev/null; } <"$1/err.pipe" >/dev/null 2>&1 &
+{ { ( if [ -n "$2" ]; then PATH=$3; else unset PATH; fi; shift 6; exec "$@" ) 2>&1 1>&3 3>&-; printf '%3d\n' "$?" 1<>"$1/status"; } | { tee -- "$1/err.pipe" >&2 3>&-; echo "$?" >"$1/err.tee"; }; } 3>&1 | tee -- "$1/out.pipe"
 o=$?
-read -r s <"$1/status" && read -r e <"$1/err.tee" && [ "$o" = 0 ] && [ "$e" = 0 ] && : >"$1/complete" || { echo "gitmoot-exec: could not keep a copy of this command's output" >&2; exit 125; }
+wait
+read -r s <"$1/status" && [ "$s" != 999 ] || { echo "gitmoot-exec: lost this command's exit status" >&2; exit 125; }
+read -r e <"$1/err.tee" && read -r a <"$1/out.copy" && read -r b <"$1/err.copy" && [ "$o$e$a$b" = 0000 ] && { [ "$6" = tail ] || { [ "$(($(wc -c <"$1/out")))" -lt "$5" ] && [ "$(($(wc -c <"$1/err")))" -lt "$5" ]; }; } && : >"$1/complete"
 exit "$s"`
+
+// captureCopyLimit bounds the sandbox's copy of each stream of a command
+// without a MaxOutputBytes, whose host side keeps all of it. 64 MiB holds a
+// long runtime transcript; a stream past it is still returned whole when it
+// never detached, and a detached one fails as an unwrapped command would.
+var captureCopyLimit = 64 << 20
 
 // captureReplayScript prints a complete copy, or fails if the copy was never
 // marked complete.
 const captureReplayScript = `set -- ` + captureDir + `; ` + captureHelperPATH + `
 [ -f "$1/complete" ] && cat -- "$1/out" && cat -- "$1/err" >&2`
+
+// captureRetireScript removes a capture once its output is no longer needed.
+const captureRetireScript = `set -- ` + captureDir + `; ` + captureHelperPATH + `
+rm -rf -- "$1"`
 
 // captureExecWrappable reports whether the wrapper starts request exactly as
 // envd would. It fails safe: anything the shell could change runs unwrapped,
@@ -123,12 +150,17 @@ var captureShellManagedNames = []string{
 }
 
 // captureExecRequest wraps request so the sandbox keeps a complete copy of its
-// output under id. The environment stays in the request's environment only.
+// output under id, bounded as captureExecScript describes. The environment
+// stays in the request's environment only.
 func captureExecRequest(request e2b.StartRequest, id string) e2b.StartRequest {
+	bound, mode := request.MaxOutputBytes, "tail"
+	if bound == 0 {
+		bound, mode = captureCopyLimit+1, "head"
+	}
 	wrapped := request
 	wrapped.Name = captureShell
-	args := make([]string, 0, 5+len(request.Args))
-	args = append(args, "-c", captureExecScript, "gitmoot-exec", id, request.Name)
+	args := make([]string, 0, 7+len(request.Args))
+	args = append(args, "-c", captureExecScript, "gitmoot-exec", id, strconv.Itoa(bound), mode, request.Name)
 	wrapped.Args = append(args, request.Args...)
 	return wrapped
 }
@@ -149,6 +181,7 @@ func (s *capturedStream) Wait() (execbackend.ExecResult, error) {
 	result.Command, result.Args = s.request.Name, append([]string(nil), s.request.Args...)
 	var gap *e2b.StreamGapError
 	if !errors.As(err, &gap) {
+		s.retire(err)
 		return result, commandLost(err)
 	}
 	replayed, replayErr := runEnvd(s.ctx, s.envd, e2b.StartRequest{
@@ -163,6 +196,7 @@ func (s *capturedStream) Wait() (execbackend.ExecResult, error) {
 	if replayErr == nil {
 		replayErr = s.ctx.Err()
 	}
+	s.retire(replayErr)
 	if replayErr != nil {
 		// The command ended; only the read-back failed. A loss of the
 		// replay helper stays in the chain for diagnosis and is never
@@ -171,6 +205,25 @@ func (s *capturedStream) Wait() (execbackend.ExecResult, error) {
 	}
 	result.Stdout, result.Stderr = replayed.Stdout, replayed.Stderr
 	return result, gap.ProcessErr
+}
+
+// retire removes the capture once the host has the command's output, from its
+// intact stream or from the replay, so captures never pile up in the sandbox
+// (#3052). It is skipped after a provider loss or the caller's cancellation,
+// where the copy (bounded) goes with the sandbox, and its own failure never
+// changes the command's result.
+func (s *capturedStream) retire(err error) {
+	var lost *e2b.ProviderLostError
+	if errors.As(err, &lost) || s.ctx.Err() != nil {
+		return
+	}
+	_, _ = runEnvd(s.ctx, s.envd, e2b.StartRequest{
+		Name:           captureShell,
+		Args:           []string{"-c", captureRetireScript, "gitmoot-retire", s.id},
+		Dir:            s.request.Dir,
+		Env:            s.request.Env,
+		MaxOutputBytes: 256,
+	})
 }
 
 // commandStream answers a command that runs unwrapped: its stream is the

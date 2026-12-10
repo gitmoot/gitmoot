@@ -1,0 +1,173 @@
+package remote
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/gitmoot/gitmoot/internal/execbackend"
+	"github.com/gitmoot/gitmoot/internal/execbackend/e2b"
+)
+
+// runCaptureWrapper runs the wrapper for request under id with $TMPDIR at tmp
+// and returns what it streamed, its exit code and the capture directory.
+func runCaptureWrapper(t *testing.T, tmp, id string, request e2b.StartRequest) (string, string, int, string) {
+	t.Helper()
+	t.Setenv("TMPDIR", tmp)
+	wrapped := captureExecRequest(request, id)
+	cmd := exec.Command(wrapped.Name, wrapped.Args...)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	code := 0
+	if err := cmd.Run(); err != nil {
+		var exit *exec.ExitError
+		if !errors.As(err, &exit) {
+			t.Fatal(err)
+		}
+		code = exit.ExitCode()
+	}
+	return stdout.String(), stderr.String(), code, filepath.Join(tmp, "gitmoot-exec-"+id)
+}
+
+func fileSize(t *testing.T, path string) int64 {
+	t.Helper()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return info.Size()
+}
+
+func exists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
+}
+
+// The sandbox keeps no more of a stream than a replay could return (#3052): a
+// command with MaxOutputBytes keeps that tail of each stream, complete; one
+// without keeps at most captureCopyLimit, and a stream past it is never
+// marked complete. Either way the stream itself is whole.
+func TestCaptureWrapperBoundsTheCopy3052(t *testing.T) {
+	const big = `head -c 1048576 /dev/zero; printf 'tail-end'; head -c 1048576 /dev/zero >&2; printf 'err-end' >&2`
+	t.Run("MaxOutputBytes keeps the tail", func(t *testing.T) {
+		stdout, stderr, code, dir := runCaptureWrapper(t, t.TempDir(), "TAIL", e2b.StartRequest{Name: "sh", Args: []string{"-c", big}, MaxOutputBytes: 8})
+		if code != 0 || len(stdout) != 1048576+8 || len(stderr) != 1048576+7 {
+			t.Fatalf("wrapper exit %d streamed %d/%d bytes; want exit 0 and both streams whole", code, len(stdout), len(stderr))
+		}
+		out, _ := os.ReadFile(filepath.Join(dir, "out"))
+		errCopy, _ := os.ReadFile(filepath.Join(dir, "err"))
+		if string(out) != "tail-end" || string(errCopy) != "\x00err-end" {
+			t.Fatalf("copy out %q err %q; want only the last 8 bytes of each", out, errCopy)
+		}
+		if !exists(filepath.Join(dir, "complete")) {
+			t.Fatal("the tail a replay returns is complete, but the copy is not marked complete")
+		}
+	})
+	for name, test := range map[string]struct {
+		out, err string
+		complete bool
+	}{
+		"under the limit": {out: "0123456789", err: "err", complete: true},
+		"over the limit":  {out: "0123456789abcdefghij", err: "err"},
+		"stderr over it":  {out: "out", err: "0123456789abcdefghij"},
+	} {
+		t.Run("no MaxOutputBytes, "+name, func(t *testing.T) {
+			defer func(limit int) { captureCopyLimit = limit }(captureCopyLimit)
+			captureCopyLimit = 16
+			script := "printf '" + test.out + "'; printf '" + test.err + "' >&2"
+			stdout, stderr, code, dir := runCaptureWrapper(t, t.TempDir(), "HEAD", e2b.StartRequest{Name: "sh", Args: []string{"-c", script}})
+			if code != 0 || stdout != test.out || stderr != test.err {
+				t.Fatalf("wrapper exit %d streamed %q/%q; want exit 0 and both streams whole", code, stdout, stderr)
+			}
+			if size := max(fileSize(t, filepath.Join(dir, "out")), fileSize(t, filepath.Join(dir, "err"))); size > 17 {
+				t.Fatalf("copy holds %d bytes of a stream; want at most captureCopyLimit+1", size)
+			}
+			if got := exists(filepath.Join(dir, "complete")); got != test.complete {
+				t.Fatalf("complete marker = %v; want %v", got, test.complete)
+			}
+		})
+	}
+}
+
+// The host retires a capture once it has the output, from the intact stream
+// or the replay, so repeated commands leave nothing behind (#3052).
+func TestRemoteExecRetiresTheCapture3052(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("TMPDIR", tmp)
+	harness := newProviderHarness(t)
+	backend := harness.backend(t)
+	instance := provisionAndSync(t, backend, testSourceRepo(t))
+	var retired int
+	harness.mu.Lock()
+	harness.dropStart = func(args []string) bool {
+		if slices.Contains(args, "gitmoot-retire") {
+			retired++
+		}
+		return slices.Contains(args, "gitmoot-exec") && slices.Contains(args, gapScript)
+	}
+	harness.mu.Unlock()
+
+	for _, script := range []string{`printf 'intact\n'`, gapScript} {
+		stream, err := backend.Exec(context.Background(), instance, execbackend.Command{Name: "sh", Args: []string{"-c", script}, Dir: workspacePath})
+		if err != nil {
+			t.Fatal(err)
+		}
+		result, err := stream.Wait()
+		if !strings.Contains(result.Stdout, "\n") || (err != nil && script != gapScript) {
+			t.Fatalf("Wait = %+v, %v", result, err)
+		}
+		left, globErr := filepath.Glob(filepath.Join(tmp, "gitmoot-exec-*"))
+		if globErr != nil || len(left) != 0 {
+			t.Fatalf("after %q the sandbox still holds %q (%v); want the capture retired", script, left, globErr)
+		}
+	}
+	harness.mu.Lock()
+	defer harness.mu.Unlock()
+	if retired != 2 {
+		t.Fatalf("retired %d captures; want one per command", retired)
+	}
+}
+
+// A capture the sandbox cannot set up never fails the command: it runs
+// unwrapped and reports its own status and output, and a detached stream then
+// has no copy to replay, so the gap is reported rather than a short copy
+// (#3052).
+func TestRemoteExecCopyFailureNeverFailsACompleteStream3052(t *testing.T) {
+	notADir := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(notADir, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TMPDIR", notADir) // mkdir of the capture fails
+	harness := newProviderHarness(t)
+	backend := harness.backend(t)
+	instance := provisionAndSync(t, backend, testSourceRepo(t))
+
+	stream, err := backend.Exec(context.Background(), instance, execbackend.Command{Name: "sh", Args: []string{"-c", gapScript}, Dir: workspacePath})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := stream.Wait()
+	var exit *e2b.ExitError
+	if !errors.As(err, &exit) || exit.Code != 3 || result.Stdout != "first\n{\"type\":\"agent_end\",\"final\":true}\n" || result.Stderr != "warn\n" {
+		t.Fatalf("Wait = %+v, %v; want the command's own exit 3 and its whole output", result, err)
+	}
+
+	harness.mu.Lock()
+	harness.dropStart = func(args []string) bool { return slices.Contains(args, "gitmoot-exec") }
+	harness.mu.Unlock()
+	stream, err = backend.Exec(context.Background(), instance, execbackend.Command{Name: "sh", Args: []string{"-c", gapScript}, Dir: workspacePath})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = stream.Wait()
+	var gap *e2b.StreamGapError
+	if !errors.As(err, &gap) {
+		t.Fatalf("Wait = %v; want the gap reported, since there is no copy to replay", err)
+	}
+}
