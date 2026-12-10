@@ -6,11 +6,12 @@ import (
 	"testing"
 )
 
-// #3133 r1, r2: checks_remote_gates = "skip" turns the remote gates off, so
-// in a file TOML rejects only TOML's own boundaries decide it: the
-// repository's review table must assign it, and that assignment's value is
-// the one taken. A sample line inside a multi-line string neither sets it
-// nor overrides a real assignment, whatever the line-by-line reading finds.
+// #3133 r1, r2, r3: checks_remote_gates = "skip" turns the remote gates off,
+// so in a file TOML rejects only TOML's own boundaries decide it: the
+// repository's review table must assign it as its own field, and that
+// assignment's value is the one taken. A sample line inside a multi-line
+// string, or a nested key of the same name, neither sets it nor overrides a
+// real assignment, whatever the line-by-line reading finds.
 func TestInvalidConfigTakesTheGateSkipOnlyFromAnAssignment(t *testing.T) {
 	// The repeated key makes the file invalid TOML elsewhere in the table.
 	const invalid = "remote_require_ci_green = true\nremote_require_ci_green = true\n"
@@ -26,6 +27,7 @@ func TestInvalidConfigTakesTheGateSkipOnlyFromAnAssignment(t *testing.T) {
 		"an assignment still skips":                         {table: "checks_remote_gates = \"skip\"\n" + invalid, skip: true},
 		"a skip sample does not replace a real value":       {table: "\"checks_remote_gates\" = \"off\"\n" + sample("skip") + invalid, invalid: true},
 		"another sample does not replace a real skip":       {table: "checks_remote_gates = \"skip\"\n" + sample("off") + invalid, skip: true},
+		"a nested key of the same name is not a skip":       {table: "examples.checks_remote_gates = \"skip\"\n" + invalid},
 	} {
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()

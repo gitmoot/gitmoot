@@ -146,8 +146,9 @@ func (w jobWorker) admitRemoteReview(ctx context.Context, job db.Job, payload wo
 		// The head is read before the checks, which are then read for that
 		// SHA, and read again after them: a push while the checks were read
 		// leaves green checks on a head the pull request no longer has.
-		// baseRef is the branch the pull request targets, as the last head
-		// read reported it: only its protection can say a check is optional.
+		// baseRef is the branch the pull request targets, as the first head
+		// read reported it: only its protection can say a check is optional,
+		// so a retarget between the reads voids the verdict as a push does.
 		var baseRef string
 		headCurrent := func() error {
 			pull, err := client.GetPullRequest(ctx, repo, int64(payload.PullRequest))
@@ -157,7 +158,13 @@ func (w jobWorker) admitRemoteReview(ctx context.Context, job db.Job, payload wo
 			if currentHead := strings.ToLower(strings.TrimSpace(pull.HeadSHA)); currentHead != head {
 				return newRemoteReviewGateRefusal(remoteReviewAvoidedStale, fmt.Sprintf("remote review head %s is stale; pull request #%d is now at %s", head, payload.PullRequest, currentHead))
 			}
-			baseRef = pull.BaseRef
+			if baseRef == "" {
+				baseRef = pull.BaseRef
+			} else if pull.BaseRef != baseRef {
+				// The head is unchanged and still worth reviewing; only the
+				// verdict is about the old target, so the gate reads again.
+				return newRemoteReviewGateRefusal(remoteReviewAvoidedCIPending, fmt.Sprintf("pull request #%d was retargeted from %s to %s while its checks were read; the CI gate reads them again", payload.PullRequest, baseRef, pull.BaseRef))
+			}
 			return nil
 		}
 		if err := headCurrent(); err != nil {
@@ -394,16 +401,19 @@ func classifyRemoteReviewChecks(checks []github.PullRequestCheck, protection *re
 			return result
 		}
 	}
+	if ignored && result.green {
+		// A required context that has not reported is CI the repository
+		// has, whatever else reported: the head waits for it rather than
+		// reading as a repository without CI.
+		if missing := protection.unreported(reported); missing != "" {
+			result.present, result.green, result.pendingOnly = true, false, true
+			result.detail = fmt.Sprintf("remote review CI policy requires green current-head checks; required check %q has not reported yet", missing)
+			return result
+		}
+	}
 	if !result.present {
 		result.green = false
 		result.detail = "remote review CI policy requires at least one current-head prerequisite check, but none were reported"
-		return result
-	}
-	if ignored && result.green {
-		if missing := protection.unreported(reported); missing != "" {
-			result.green, result.pendingOnly = false, true
-			result.detail = fmt.Sprintf("remote review CI policy requires green current-head checks; required check %q has not reported yet", missing)
-		}
 	}
 	return result
 }
@@ -563,6 +573,9 @@ func sameChecksHoldRoute(a, b workflow.JobPayload) bool {
 // admits the review without waiting. Configuration that cannot be read keeps
 // the gates, as admission does.
 func (w jobWorker) checksGatesSkippedNow(payload workflow.JobPayload) bool {
+	if !payload.ReviewChecksRouted {
+		return false
+	}
 	paths, err := w.configPaths()
 	if err != nil {
 		return false

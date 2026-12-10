@@ -962,7 +962,7 @@ func LoadReviewConfig(paths Paths) (ReviewConfig, error) {
 	// no line counts (#3048). The rest of the route still loads.
 	var invalidGateValues map[string]string
 	if file.err != nil {
-		invalidGateValues = reviewRepoKeyValues(lenientItems, checksRemoteGatesKey)
+		invalidGateValues = reviewRepoKeyValues(lenientItems, checksRemoteGatesKey, keyTextIsField)
 	}
 	for _, item := range items {
 		if item.header {
@@ -1001,7 +1001,7 @@ func LoadReviewConfig(paths Paths) (ReviewConfig, error) {
 			// loader's own reading counts: text elsewhere decides nothing.
 			cfg.carryRefused = true
 		}
-		if invalidGateValues != nil && repo != "" && keyTextNames(item.key, checksRemoteGatesKey) {
+		if invalidGateValues != nil && repo != "" && keyTextIsField(item.key, checksRemoteGatesKey) {
 			structural, ok := invalidGateValues[repo]
 			if !ok {
 				continue

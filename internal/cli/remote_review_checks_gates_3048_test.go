@@ -418,6 +418,56 @@ func TestChecksRoutedReviewKeepsTheRemoteGates(t *testing.T) {
 		f.assertRefusedBeforeProvision(t, remoteReviewAvoidedStale, 0)
 	})
 
+	// #3133 r3: only the base branch the checks were classified against can
+	// say a check is optional, so a retarget during the reads voids the
+	// verdict: the unchanged head waits and is read again, never provisioned
+	// on the old target's protection.
+	t.Run("a retarget during the reads is caught", func(t *testing.T) {
+		f := checksRoutedAdmissionFixture(t, "")
+		f.github.pull.BaseRef = "main"
+		f.github.required, f.github.requiredKnown = []string{"build"}, true
+		f.github.checks = []github.PullRequestCheck{{Name: "build", State: "success"}, optionalPreview}
+		forge := &protectionMovesHead3133{stub: f.github, retargetTo: "release"}
+		f.worker.ReviewAdmissionGitHubFactory = func(string) remoteReviewAdmissionGitHub { return forge }
+		f.run(t)
+		if !forge.read {
+			t.Fatal("the base branch's protection was never read; the test needs the retarget during that read")
+		}
+		f.assertRefusedBeforeProvision(t, remoteReviewAvoidedCIPending, 0)
+		f.requireJobState(t, string(workflow.JobQueued))
+	})
+
+	// #3133 r3: a capacity-moved review may admit a repository with no CI,
+	// read as no check present. A required context the protection names
+	// that has not reported is CI the repository has, so a head whose only
+	// reported check was ignored as optional must read as pending CI, never
+	// as a repository without CI.
+	t.Run("an ignored check with a required one unreported is pending CI, not no CI", func(t *testing.T) {
+		protection := &remoteReviewBaseProtection{read: func() ([]string, bool, error) { return []string{"required-build"}, true, nil }}
+		ci := classifyRemoteReviewChecks([]github.PullRequestCheck{optionalPreview}, protection)
+		if !ci.present || ci.green || !ci.pendingOnly {
+			t.Fatalf("classified %+v; want present, not green, pending only", ci)
+		}
+	})
+
+	// #3133 r3: a route that no longer resolves ends the wait, so the next
+	// delivery reaches the worker, which refuses it with the route's error.
+	t.Run("a wait ends when its route stops resolving", func(t *testing.T) {
+		f := checksRoutedAdmissionFixture(t, "")
+		f.github.checks = []github.PullRequestCheck{{Name: "build", State: "pending", Bucket: "pending"}}
+		f.run(t)
+		if !f.waiting(t) {
+			t.Fatal("pending review is selectable; want it waiting before its route breaks")
+		}
+		appendConfig(t, f.paths, "checks_remote_gates = \"typo\"\n")
+		if _, _, err := loadReviewChecksRoute(f.paths, "owner/repo"); err == nil {
+			t.Fatal("route resolved; the test needs checks_remote_gates = \"typo\" to break it")
+		}
+		if f.waiting(t) {
+			t.Fatal("review still waits; want the wait ended so the worker surfaces the route error")
+		}
+	})
+
 	// #3133 r1: a scheduler delivery that waits for its checks gives back a
 	// capacity place an earlier attempt took (#3079), so it holds no slot
 	// while it waits, and it does not count as a route that keeps moving.
@@ -483,11 +533,12 @@ func TestChecksRoutedReviewKeepsTheRemoteGates(t *testing.T) {
 	}
 }
 
-// protectionMovesHead3133 moves the pull request's head while the base
-// branch's protection is read.
+// protectionMovesHead3133 moves the pull request's head, or retargets it,
+// while the base branch's protection is read.
 type protectionMovesHead3133 struct {
 	stub       *remoteReviewAdmissionGitHubStub
 	moveHeadTo string
+	retargetTo string
 	read       bool
 }
 
@@ -505,7 +556,12 @@ func (f *protectionMovesHead3133) GetCombinedStatus(ctx context.Context, repo gi
 
 func (f *protectionMovesHead3133) RequiredStatusCheckContexts(ctx context.Context, repo github.Repository, branch string) ([]string, bool, error) {
 	f.read = true
-	f.stub.pull.HeadSHA = f.moveHeadTo
+	if f.moveHeadTo != "" {
+		f.stub.pull.HeadSHA = f.moveHeadTo
+	}
+	if f.retargetTo != "" {
+		f.stub.pull.BaseRef = f.retargetTo
+	}
 	return f.stub.RequiredStatusCheckContexts(ctx, repo, branch)
 }
 

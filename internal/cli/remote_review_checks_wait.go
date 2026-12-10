@@ -135,17 +135,18 @@ func (s *checksGateWaits) waiting(job db.Job, wait checksGateWait, obsolete func
 }
 
 // checksGateWaitObsolete reports whether reviewConfig ends the checks wait
-// of payload's review: its repository now skips the gates, or its enabled
-// route no longer matches the route the review carries. The next delivery
-// then rewrites a route fixed at dispatch to the current one, or refuses it
-// (reviewChecksRoutedPayload), so the wait must not delay either; a review
-// on the current route matches again after that one delivery.
+// of payload's review: its repository now skips the gates, its route no
+// longer resolves, or its enabled route no longer matches the route the
+// review carries. The next delivery then rewrites a route fixed at dispatch
+// to the current one, or refuses it (reviewChecksRoutedPayload), so the wait
+// must not delay either; a review on the current route matches again after
+// that one delivery.
 func checksGateWaitObsolete(reviewConfig config.ReviewConfig, payload workflow.JobPayload) bool {
 	if reviewChecksGatesSkipped(reviewConfig, payload) {
 		return true
 	}
 	route, enabled, err := reviewChecksRouteFrom(reviewConfig, strings.TrimSpace(payload.Repo))
-	return err == nil && enabled && !route.routed(payload)
+	return err != nil || (enabled && !route.routed(payload))
 }
 
 // filterChecksGateWaits applies the worker's checks waits to jobs. The review

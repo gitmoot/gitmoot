@@ -62,7 +62,7 @@ func (w jobWorker) prepareRemoteReviewSource(ctx context.Context, job db.Job, cf
 	// A review that skips the remote gates (checks_remote_gates = "skip")
 	// reviews whatever head its pull request has; every other one must still
 	// be at the head its gates admitted (#3048).
-	if !w.checksGatesSkippedNow(payload) && !strings.EqualFold(strings.TrimSpace(pull.HeadSHA), strings.TrimSpace(payload.HeadSHA)) {
+	if !strings.EqualFold(strings.TrimSpace(pull.HeadSHA), strings.TrimSpace(payload.HeadSHA)) && !w.checksGatesSkippedNow(payload) {
 		return nil, errors.New("remote source pull request head moved")
 	}
 	if strings.TrimSpace(pull.BaseRef) == "" {
