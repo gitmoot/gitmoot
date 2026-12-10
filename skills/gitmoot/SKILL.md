@@ -198,7 +198,7 @@ A repository can have its level set in config, for every pull request:
 `[repos."owner/repo".review]`. It wins over the fixed paths and JEV, is not
 held up by an earlier level of the pull request, and `reason:` says `config:`.
 It is refused for `gitmoot/gitmoot`, which always needs review; an invalid
-value prints a warning and the normal rules apply.
+value prints a warning and the normal rules apply. Paths that need no review (`background_paths`): [references/WORKFLOWS.md](references/WORKFLOWS.md#paths-that-need-no-review).
 
 A pull request's level never drops: if an earlier head of it, or an earlier
 run on the same head, was judged higher, that level holds. `reason:` then says

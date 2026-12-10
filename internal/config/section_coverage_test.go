@@ -47,6 +47,8 @@ var (
 		"client.go::LoadClientConfig", // TestLoadClientConfig malformed-header case (#2710)
 		"hub.go::LoadHubConfig",       // TestLoadHubConfig malformed-header case (#2710)
 		"orchestrate.go::LoadReviewConfig",
+		// The line-by-line fallback for a file TOML rejects (#3090).
+		"review_config_items.go::reviewConfigItems",
 		"pr_stalled.go::LoadPRStalledPolicy", // TestLoadPRStalledPolicyRefusesInvalidValues (#2677)
 		"remote_exec.go::parseRemoteExecConfig",
 		"repo_concurrency.go::parseRepoConcurrency",
@@ -70,6 +72,9 @@ var (
 		"stale_tasks.go::LoadDelegationWorktreeTTL",
 		"stale_tasks.go::LoadPlannedTaskTTL",
 		"stale_tasks.go::LoadStaleTaskTTL",
+		// Reads headings tomledit rendered from a parsed document (#3090), so a
+		// malformed two-bracket heading never reaches it.
+		"review_config_items.go::reviewTablesSetKey",
 		"workflow_lifecycle.go::LoadWorkflowLifecycle",
 	}
 )
@@ -161,11 +166,11 @@ func TestSectionHeaderCoverageIsDerivedNotAsserted(t *testing.T) {
 	if want := len(pinnedSectionHeaderSites) + len(unpinnedSectionHeaderSites); len(sites) != want {
 		t.Errorf("discovered %d sectionHeader call sites, classified %d: the lists and the package disagree", len(sites), want)
 	}
-	// 23 since #2710 added client.go (22 after #2710 added hub.go; 21 after #2678 added workspaces.go; 20 after #2677 added pr_stalled.go; 19 after #2590 deleted parallel_sessions.go; 20 after #2588 deleted staged_review.go; 21 after #2585 deleted heartbeats.go; 22 after #2584 deleted router.go; 23 after #2542 deleted github_remote.go; 24 after #2375 added
+	// 24 since #3090 added review_config_items.go (23 after #2710 added client.go; 22 after #2710 added hub.go; 21 after #2678 added workspaces.go; 20 after #2677 added pr_stalled.go; 19 after #2590 deleted parallel_sessions.go; 20 after #2588 deleted staged_review.go; 21 after #2585 deleted heartbeats.go; 22 after #2584 deleted router.go; 23 after #2542 deleted github_remote.go; 24 after #2375 added
 	// worktrees.go::LoadWorktreeRoot; 23 after #2360 added cleanup_budget.go; 22
 	// after #2203 deleted internal/config/implement_base.go).
-	if distinctFiles != 23 {
-		t.Errorf("sectionHeader call sites span %d files, want 23: update this expectation together with the lists above", distinctFiles)
+	if distinctFiles != 24 {
+		t.Errorf("sectionHeader call sites span %d files, want 24: update this expectation together with the lists above", distinctFiles)
 	}
 }
 

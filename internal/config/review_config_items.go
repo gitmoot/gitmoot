@@ -1,0 +1,199 @@
+package config
+
+import (
+	"bytes"
+	"strings"
+
+	"github.com/BurntSushi/toml"
+	"github.com/creachadair/tomledit"
+	"github.com/creachadair/tomledit/parser"
+)
+
+// reviewTOML is the config file parsed as TOML once, for the review loader
+// and the background_paths reader alike.
+type reviewTOML struct {
+	// decoded is the full decode, set when err is nil.
+	decoded map[string]any
+	// doc is the structural parse, set when err and docErr are nil.
+	doc *tomledit.Document
+	// lenient is tomledit's parse of a file the full decode rejected, when
+	// tomledit accepts it: not trusted for settings, only for where its
+	// assignments start and end, so text inside a string is never read as a
+	// declaration.
+	lenient *tomledit.Document
+	// err is why the file is not valid TOML. The full decode decides:
+	// tomledit alone accepts some invalid files, such as a header closed by
+	// a stray `]]`, and reads their headers as if they were valid.
+	err error
+	// docErr is why a valid file has no structural parse: tomledit rejects
+	// some valid TOML, such as a multi-line inline table. The decode stays
+	// authoritative for what it decides (levels, background_paths).
+	docErr error
+}
+
+func parseReviewTOML(content []byte) reviewTOML {
+	var file reviewTOML
+	doc, docErr := tomledit.Parse(bytes.NewReader(content))
+	if _, file.err = toml.Decode(string(content), &file.decoded); file.err != nil {
+		invalid := reviewTOML{err: file.err}
+		if docErr == nil {
+			invalid.lenient = doc
+		}
+		return invalid
+	}
+	file.doc, file.docErr = doc, docErr
+	return file
+}
+
+// itemsDeclareKey reports whether any assignment items holds sets key under
+// any TOML spelling of its name (quoted, escaped, dotted) or inside an inline
+// table or array value. Comments and string values never declare it.
+func itemsDeclareKey(items []reviewConfigItem, key string) bool {
+	for _, item := range items {
+		if item.header {
+			// A table heading such as [repos."o/r".review.background_paths].
+			if tomlTextNamesKey(item.line, key) {
+				return true
+			}
+			continue
+		}
+		if !item.assigns {
+			continue
+		}
+		if tomlTextNamesKey(item.key+" = 0", key) {
+			return true
+		}
+		if strings.HasPrefix(item.value, "{") || strings.HasPrefix(item.value, "[") {
+			if tomlTextNamesKey("x = "+item.value, key) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// tomlTextNamesKey decodes one assignment and reports whether it names key.
+// Text that does not decode on its own is judged by whether it contains key,
+// so an unreadable spelling fails closed.
+func tomlTextNamesKey(text, key string) bool {
+	var decoded map[string]any
+	if _, err := toml.Decode(text, &decoded); err != nil {
+		return strings.Contains(text, key)
+	}
+	return valueNamesKey(decoded, key)
+}
+
+// keyTextNames reports whether an assignment's key text, decoded as a TOML
+// key (quoted, escaped, dotted), names key. Key text that does not decode
+// names nothing: unlike tomlTextNamesKey, a fragment of some other value
+// never counts.
+func keyTextNames(keyText, key string) bool {
+	var decoded map[string]any
+	if _, err := toml.Decode(keyText+" = 0", &decoded); err != nil {
+		return false
+	}
+	return valueNamesKey(decoded, key)
+}
+
+// reviewTablesSetKey reports whether items, read as LoadReviewConfig reads
+// them, assign key (by its decoded key text) inside a review table.
+func reviewTablesSetKey(items []reviewConfigItem, key string) bool {
+	inSection := false
+	for _, item := range items {
+		if item.header {
+			section, _ := sectionHeader(item.line)
+			_, inSection = parseReviewSection(section)
+			continue
+		}
+		if inSection && item.assigns && keyTextNames(item.key, key) {
+			return true
+		}
+	}
+	return false
+}
+
+// valueNamesKey reports whether key names any table entry inside v.
+func valueNamesKey(v any, key string) bool {
+	switch v := v.(type) {
+	case map[string]any:
+		for k, sub := range v {
+			if k == key || valueNamesKey(sub, key) {
+				return true
+			}
+		}
+	case []map[string]any:
+		for _, sub := range v {
+			if valueNamesKey(sub, key) {
+				return true
+			}
+		}
+	case []any:
+		for _, sub := range v {
+			if valueNamesKey(sub, key) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// reviewConfigItem is one table header or one assignment of the config file,
+// in file order, as LoadReviewConfig reads it.
+type reviewConfigItem struct {
+	// header is true for a table header; line is then the header text.
+	header bool
+	line   string
+	// key and value are an assignment's key and value text; assigns is
+	// false for a line in a section that assigns nothing.
+	key, value string
+	assigns    bool
+}
+
+// reviewConfigItems splits content into the headers and assignments the
+// review loader reads. A valid TOML file is split at TOML's own boundaries:
+// a multi-line string or array is one value, so text inside it is never read
+// as a header or an assignment (#3090). A file without a structural parse
+// (invalid, or valid TOML tomledit rejects) keeps the line-by-line reading
+// the loader has always given it, so one typo does not reset every review
+// setting; the decode's level cross-check still applies to a valid one.
+func reviewConfigItems(content []byte, file reviewTOML) []reviewConfigItem {
+	if file.doc != nil {
+		return tomlReviewConfigItems(file.doc)
+	}
+	var items []reviewConfigItem
+	for _, raw := range strings.Split(string(content), "\n") {
+		line := strings.TrimSpace(stripConfigComment(raw))
+		if line == "" {
+			continue
+		}
+		if _, ok := sectionHeader(line); ok {
+			items = append(items, reviewConfigItem{header: true, line: line})
+			continue
+		}
+		key, value, ok := strings.Cut(line, "=")
+		items = append(items, reviewConfigItem{key: strings.TrimSpace(key), value: strings.TrimSpace(value), assigns: ok})
+	}
+	return items
+}
+
+func tomlReviewConfigItems(doc *tomledit.Document) []reviewConfigItem {
+	var items []reviewConfigItem
+	add := func(section *tomledit.Section) {
+		for _, item := range section.Items {
+			kv, ok := item.(*parser.KeyValue)
+			if !ok {
+				continue
+			}
+			items = append(items, reviewConfigItem{key: kv.Name.String(), value: kv.Value.String(), assigns: true})
+		}
+	}
+	add(doc.Global)
+	for _, section := range doc.Sections {
+		// Rendered by the parser, so a valid header of any spelling reads
+		// as the line loader reads its canonical form; a table of an array
+		// element renders as [[...]] and names no review table.
+		items = append(items, reviewConfigItem{header: true, line: section.Heading.String()})
+		add(section)
+	}
+	return items
+}

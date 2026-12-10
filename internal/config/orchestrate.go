@@ -322,6 +322,9 @@ type ReviewConfig struct {
 	// keeps E2B.
 	remoteProviderErr error
 	remotePreferErr   error
+	// background is every background_paths declaration (#3090), read by a
+	// strict TOML parse of its own; see parseBackgroundPaths.
+	background backgroundPathsPolicy
 	// carryRefused reports a review config the #2977 approval carry must not
 	// trust: any field parse error, even one a later line overwrote, a
 	// misplaced global level, a line without an assignment in a review
@@ -839,13 +842,16 @@ func LoadReviewConfig(paths Paths) (ReviewConfig, error) {
 	var repo string
 	inSection := false
 	var parseErrors []error
-	for _, raw := range strings.Split(string(content), "\n") {
-		line := strings.TrimSpace(stripConfigComment(raw))
-		if line == "" {
-			continue
-		}
-		if section, ok := sectionHeader(line); ok {
-			if section == "" && malformedHeaderTargets(line, "review") {
+	file := parseReviewTOML(content)
+	items := reviewConfigItems(content, file)
+	// An invalid file's background_paths setting refuses the carry (below)
+	// only where TOML's own boundaries, when tomledit can still find them,
+	// agree it is a setting: text inside a multi-line string is not (#3090).
+	invalidBackgroundVeto := file.err != nil && (file.lenient == nil || reviewTablesSetKey(tomlReviewConfigItems(file.lenient), backgroundPathsKey))
+	for _, item := range items {
+		if item.header {
+			section, _ := sectionHeader(item.line)
+			if section == "" && malformedHeaderTargets(item.line, "review") {
 				return ReviewConfig{}, fmt.Errorf("parse review section: missing closing ]")
 			}
 			repo, inSection = parseReviewSection(section)
@@ -859,15 +865,20 @@ func LoadReviewConfig(paths Paths) (ReviewConfig, error) {
 		if !inSection {
 			continue
 		}
-		key, value, ok := strings.Cut(line, "=")
-		if !ok {
+		if !item.assigns {
 			// `carry_approval_across_base_merge false` assigns nothing, and
 			// skipping it must not let an earlier true stand.
 			cfg.carryRefused = true
 			continue
 		}
-		key = strings.TrimSpace(key)
-		value = strings.TrimSpace(value)
+		key, value := item.key, item.value
+		if invalidBackgroundVeto && keyTextNames(key, backgroundPathsKey) {
+			// A background_paths setting this reading found in a review
+			// table of a file TOML rejects cannot be read, so the carry is
+			// refused as for any unreadable review setting. Only the
+			// loader's own reading counts: text elsewhere decides nothing.
+			cfg.carryRefused = true
+		}
 		if repo == "" {
 			if key == "level" {
 				cfg.levelMisplaced = fmt.Errorf("[review] level is repository-scoped: set it in [repos.\"owner/repo\".review]")
@@ -938,6 +949,13 @@ func LoadReviewConfig(paths Paths) (ReviewConfig, error) {
 		if override.levelErr != nil || override.executionErr != nil || override.checksErr != nil {
 			cfg.carryRefused = true
 		}
+	}
+	// background_paths waives review, so it is read strictly and any doubt
+	// about it refuses the carry too.
+	cfg.background = parseBackgroundPaths(file, items)
+	cfg.crossCheckReviewLevels()
+	if cfg.background.doubtful() {
+		cfg.carryRefused = true
 	}
 	// Without a true the line loader applied, the carry is off whatever the
 	// file holds, so the strict parse is skipped (stock configs included).

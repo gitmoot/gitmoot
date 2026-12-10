@@ -193,6 +193,41 @@ A command whose copy cannot be written exits 125 ("could not keep a copy of
 this command's output"). A review the window could not save fails as before;
 re-run it.
 
+## Paths that need no review
+
+A repository can list paths that need no review before merge:
+`background_paths = ["docs/**", "**/*.md"]` directly under
+`[repos."owner/repo".review]` (`**` matches any number of directories, `*`
+one name; the array may span lines). When every changed file matches, a
+renamed file under both its old and new name, the level is 2 without asking
+JEV and `reason:` says `background_paths:`. The fixed paths that always need
+review (a file renamed into or out of one included) and `gitmoot/gitmoot`
+still need review first, one file outside the list goes to JEV as usual, and
+so does a pull request of 3000 or more files (GitHub may have cut the list
+short). The daemon checks a head's level 2 against the current list on every
+poll, so narrowing or removing it takes effect on heads already judged, and it
+checks a head JEV judged level 1 against the list too, so a list added later
+still gives it level 2; like a JEV level it is held up by an earlier, higher
+level. A push or a base change while the files are read is an error: run it
+again. Globs are matched exactly as written, spaces included.
+
+An unreadable list (an invalid or empty glob, a value that is not a list of
+strings, a second declaration) or one anywhere else, such as the global
+`[review]` section, prints a warning, is ignored, and also turns off
+`carry_approval_across_base_merge`. If a repository's `level` cannot be read,
+reads differently as TOML than gitmoot's own reading of it, or conflicts with
+the level of a differently-cased spelling of the repository, both its level
+and its list are ignored with a warning, and the normal rules apply. In a
+valid TOML file, text inside a multi-line string is never read as a section
+or a setting.
+
+A config file that is not valid TOML by a full TOML decode (such as a table or
+key defined twice) never applies a list: one it declares prints a warning and
+is ignored. The carry is turned off only for a `background_paths` setting in a
+`[repos."owner/repo".review]` or `[review]` table, read by TOML's own
+boundaries where the file still has them, so text inside a multi-line string,
+a comment or another table never turns it off.
+
 ## A seat's pull request, from push to merge
 
 1. Write the change on your branch, push it, open the pull request.

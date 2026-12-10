@@ -2,8 +2,9 @@ package workflow
 
 import (
 	"fmt"
-	"path/filepath"
 	"strings"
+
+	"github.com/gitmoot/gitmoot/internal/pathglob"
 )
 
 // Risk classification (#650). ClassifyRisk labels a change `routine` or `high`
@@ -92,7 +93,7 @@ func ClassifyRisk(highRiskPaths []string, labelHigh, labelRoutine string, labels
 		if path == "" {
 			continue
 		}
-		if pattern, ok := matchAnyGlob(path, highRiskPaths); ok {
+		if pattern, ok := pathglob.MatchAny(path, highRiskPaths); ok {
 			return RiskClassification{
 				Tier:   RiskTierHigh,
 				Source: "path",
@@ -103,53 +104,4 @@ func ClassifyRisk(highRiskPaths []string, labelHigh, labelRoutine string, labels
 
 	// 3) Default.
 	return RiskClassification{Tier: RiskTierRoutine, Source: "default", Reason: "no high-risk label or path matched"}
-}
-
-// matchAnyGlob returns the first glob in globs that matches path, if any.
-func matchAnyGlob(path string, globs []string) (string, bool) {
-	for _, g := range globs {
-		g = strings.TrimSpace(g)
-		if g == "" {
-			continue
-		}
-		if globMatch(g, path) {
-			return g, true
-		}
-	}
-	return "", false
-}
-
-// globMatch reports whether the `**`-aware glob pattern matches the /-separated
-// path. `**` matches zero or more whole path segments; within a single segment,
-// `*` and `?` behave as filepath.Match. Paths are normalized to forward slashes.
-func globMatch(pattern, path string) bool {
-	pattern = strings.TrimPrefix(filepath.ToSlash(pattern), "./")
-	path = strings.TrimPrefix(filepath.ToSlash(path), "./")
-	return matchSegments(strings.Split(pattern, "/"), strings.Split(path, "/"))
-}
-
-func matchSegments(pat, name []string) bool {
-	for len(pat) > 0 {
-		if pat[0] == "**" {
-			// `**` matches zero segments (advance the pattern) …
-			if matchSegments(pat[1:], name) {
-				return true
-			}
-			// … or one-or-more segments (consume a name segment, keep `**`).
-			if len(name) > 0 {
-				return matchSegments(pat, name[1:])
-			}
-			return false
-		}
-		if len(name) == 0 {
-			return false
-		}
-		ok, err := filepath.Match(pat[0], name[0])
-		if err != nil || !ok {
-			return false
-		}
-		pat = pat[1:]
-		name = name[1:]
-	}
-	return len(name) == 0
 }
