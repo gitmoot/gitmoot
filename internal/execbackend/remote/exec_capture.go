@@ -51,8 +51,12 @@ const (
 // keeps only what a replay could use: in "tail" mode the last $5 bytes, which
 // is all a replay returns under the request's MaxOutputBytes, and in "head"
 // mode (no MaxOutputBytes) the first $5 bytes, where a copy that reached $5
-// is one byte over captureCopyLimit and never complete. The reader drains
-// the rest, so a copy it cannot write never stops the stream.
+// is one byte over captureCopyLimit and never complete. The reader
+// (gitmoot_exec_copy) drains the rest, so a copy it cannot write never stops
+// the stream. A reader still waiting to open its FIFO after the pipeline
+// ended (a tee that failed before opening it) is released by a read-write
+// open, which never blocks, so the wrapper cannot wait on it forever; that
+// tee's failure leaves the copy unmarked.
 //
 // The capture completes only when every writer has closed the pipes, as a
 // direct envd stream does, so a descendant's late output is in the copy. The
@@ -75,11 +79,13 @@ const (
 // command's status.
 const captureExecScript = `set -- ` + captureDir + ` "${PATH+set}" "${PATH-}" "$@"; ` + captureHelperPATH + `
 gitmoot_exec_run() { if [ -n "$2" ]; then PATH=$3; else unset PATH; fi; shift 6; exec "$@"; }
+gitmoot_exec_copy() { if [ "$3" = tail ]; then tail -c "$2"; else head -c "$2"; fi >"$1/$4"; echo "$?" >"$1/$4.copy"; cat >/dev/null; }
 { mkdir -m 700 -p -- "$1" && echo 999 >"$1/status" && mkfifo -m 600 -- "$1/out.pipe" "$1/err.pipe"; } 2>/dev/null || gitmoot_exec_run "$@"
-{ if [ "$6" = tail ]; then tail -c "$5" >"$1/out"; else head -c "$5" >"$1/out"; fi; echo "$?" >"$1/out.copy"; cat >/dev/null; } <"$1/out.pipe" >/dev/null 2>&1 &
-{ if [ "$6" = tail ]; then tail -c "$5" >"$1/err"; else head -c "$5" >"$1/err"; fi; echo "$?" >"$1/err.copy"; cat >/dev/null; } <"$1/err.pipe" >/dev/null 2>&1 &
+gitmoot_exec_copy "$1" "$5" "$6" out <"$1/out.pipe" >/dev/null 2>&1 &
+gitmoot_exec_copy "$1" "$5" "$6" err <"$1/err.pipe" >/dev/null 2>&1 &
 { { ( gitmoot_exec_run "$@" ) 2>&1 1>&3 3>&-; printf '%3d\n' "$?" 1<>"$1/status" 2>/dev/null; } | { tee -- "$1/err.pipe" >&2 2>/dev/null 3>&-; echo "$?" >"$1/err.tee" 2>/dev/null; }; } 3>&1 | tee -- "$1/out.pipe" 2>/dev/null
 o=$?
+( : 4<>"$1/out.pipe" 5<>"$1/err.pipe" ) 2>/dev/null
 wait
 { read -r s <"$1/status" && [ "$s" != 999 ]; } 2>/dev/null || { echo "gitmoot-exec: lost this command's exit status" >&2; exit 125; }
 { read -r e <"$1/err.tee" && read -r a <"$1/out.copy" && read -r b <"$1/err.copy" && [ "$o$e$a$b" = 0000 ] && { [ "$6" = tail ] || { x=$(wc -c <"$1/out") && y=$(wc -c <"$1/err") && [ "${x##* }" -lt "$5" ] && [ "${y##* }" -lt "$5" ]; }; } && ( : >"$1/complete" ); } 2>/dev/null
@@ -164,15 +170,9 @@ var captureShellManagedNames = []string{
 // output under id, bounded as captureExecScript describes. The environment
 // stays in the request's environment only.
 func captureExecRequest(request e2b.StartRequest, id string) e2b.StartRequest {
-	return captureExecRequestWithin(request, id, captureCopyLimit)
-}
-
-// captureExecRequestWithin is captureExecRequest with limit in place of
-// captureCopyLimit for a request without MaxOutputBytes.
-func captureExecRequestWithin(request e2b.StartRequest, id string, limit int) e2b.StartRequest {
 	bound, mode := request.MaxOutputBytes, "tail"
 	if bound == 0 {
-		bound, mode = limit+1, "head"
+		bound, mode = captureCopyLimit+1, "head"
 	}
 	wrapped := request
 	wrapped.Name = captureShell

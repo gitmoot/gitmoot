@@ -810,6 +810,9 @@ func (h *providerHarness) serveStart(w http.ResponseWriter, r *http.Request) {
 	stdout, stderr, exitCode, providerError := h.runProcess(r.Context(), request.Process.Command, request.Process.Args, request.Process.Dir, request.Process.Env)
 	w.Header().Set("Content-Type", "application/connect+json")
 	writeTestConnectJSON(h.t, w, 0, map[string]any{"event": map[string]any{"start": map[string]any{"pid": 42}}})
+	// Flushed at once, as envd sends it: a test that then stalls the stream
+	// stalls an established one, past the client's handshake.
+	w.(http.Flusher).Flush()
 	h.mu.Lock()
 	garble := h.garbleStart != nil && h.garbleStart(request.Process.Args)
 	h.mu.Unlock()

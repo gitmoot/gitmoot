@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -16,21 +17,33 @@ import (
 	"github.com/gitmoot/gitmoot/internal/execbackend/e2b"
 )
 
-// runCaptureWrapper runs the wrapper for request under id with $TMPDIR at tmp,
-// with limit in place of captureCopyLimit, and returns what it streamed, its
-// exit code and the capture directory.
-func runCaptureWrapper(t *testing.T, tmp, id string, request e2b.StartRequest, limit int) (string, string, int, string) {
+// runCaptureWrapper runs the wrapper for request under id with $TMPDIR at tmp
+// and returns what it streamed, its exit code and the capture directory. A
+// request without MaxOutputBytes gets limit in place of captureCopyLimit, set
+// through the wrapper's bound argument, and a non-empty helpers directory is
+// searched before the wrapper's own helper PATH, so a test can stand in a
+// failing helper.
+func runCaptureWrapper(t *testing.T, tmp, id string, request e2b.StartRequest, limit int, helpers string) (string, string, int, string) {
 	t.Helper()
 	t.Setenv("TMPDIR", tmp)
-	wrapped := captureExecRequestWithin(request, id, limit)
-	cmd := exec.Command(wrapped.Name, wrapped.Args...)
+	wrapped := captureExecRequest(request, id)
+	if request.MaxOutputBytes == 0 {
+		wrapped.Args[4] = strconv.Itoa(limit + 1)
+	}
+	if helpers != "" {
+		wrapped.Args[1] = strings.Replace(wrapped.Args[1], captureHelperPATH, "PATH="+helpers+":"+strings.TrimPrefix(captureHelperPATH, "PATH="), 1)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, wrapped.Name, wrapped.Args...)
+	cmd.WaitDelay = time.Second
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	code := 0
 	if err := cmd.Run(); err != nil {
 		var exit *exec.ExitError
-		if !errors.As(err, &exit) {
-			t.Fatal(err)
+		if ctx.Err() != nil || !errors.As(err, &exit) {
+			t.Fatalf("wrapper did not finish: %v (context %v)", err, ctx.Err())
 		}
 		code = exit.ExitCode()
 	}
@@ -58,7 +71,7 @@ func exists(path string) bool {
 func TestCaptureWrapperBoundsTheCopy3052(t *testing.T) {
 	const big = `head -c 1048576 /dev/zero; printf 'tail-end'; head -c 1048576 /dev/zero >&2; printf 'err-end' >&2`
 	t.Run("MaxOutputBytes keeps the tail", func(t *testing.T) {
-		stdout, stderr, code, dir := runCaptureWrapper(t, t.TempDir(), "TAIL", e2b.StartRequest{Name: "sh", Args: []string{"-c", big}, MaxOutputBytes: 8}, captureCopyLimit)
+		stdout, stderr, code, dir := runCaptureWrapper(t, t.TempDir(), "TAIL", e2b.StartRequest{Name: "sh", Args: []string{"-c", big}, MaxOutputBytes: 8}, captureCopyLimit, "")
 		if code != 0 || len(stdout) != 1048576+8 || len(stderr) != 1048576+7 {
 			t.Fatalf("wrapper exit %d streamed %d/%d bytes; want exit 0 and both streams whole", code, len(stdout), len(stderr))
 		}
@@ -81,7 +94,7 @@ func TestCaptureWrapperBoundsTheCopy3052(t *testing.T) {
 	} {
 		t.Run("no MaxOutputBytes, "+name, func(t *testing.T) {
 			script := "printf '" + test.out + "'; printf '" + test.err + "' >&2"
-			stdout, stderr, code, dir := runCaptureWrapper(t, t.TempDir(), "HEAD", e2b.StartRequest{Name: "sh", Args: []string{"-c", script}}, 16)
+			stdout, stderr, code, dir := runCaptureWrapper(t, t.TempDir(), "HEAD", e2b.StartRequest{Name: "sh", Args: []string{"-c", script}}, 16, "")
 			if code != 0 || stdout != test.out || stderr != test.err {
 				t.Fatalf("wrapper exit %d streamed %q/%q; want exit 0 and both streams whole", code, stdout, stderr)
 			}
@@ -103,9 +116,47 @@ func TestCaptureWrapperSurvivesAMarkerItCannotCreate3052(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(tmp, "gitmoot-exec-NOMARK", "complete", "x"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	stdout, stderr, code, _ := runCaptureWrapper(t, tmp, "NOMARK", e2b.StartRequest{Name: "sh", Args: []string{"-c", "echo row"}}, captureCopyLimit)
+	stdout, stderr, code, _ := runCaptureWrapper(t, tmp, "NOMARK", e2b.StartRequest{Name: "sh", Args: []string{"-c", "echo row"}}, captureCopyLimit, "")
 	if code != 0 || stdout != "row\n" || stderr != "" {
 		t.Fatalf("wrapper exit %d stdout %q stderr %q; want the command's exit 0, its row, and an empty stderr", code, stdout, stderr)
+	}
+}
+
+// failingHelper writes an executable named name into a fresh directory.
+func failingHelper(t *testing.T, name, body string) string {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\n"+body+"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+// A tee that passes the stream on but never opens its FIFO leaves that
+// FIFO's reader waiting to open it; the wrapper releases it instead of
+// waiting forever, reports the command's own status and leaves the copy
+// unmarked (#3156 review round 2).
+func TestCaptureWrapperFinishesWhenATeeNeverOpensItsFIFO3052(t *testing.T) {
+	tee := failingHelper(t, "tee", "cat; exit 1")
+	stdout, stderr, code, dir := runCaptureWrapper(t, t.TempDir(), "NOTEE", e2b.StartRequest{Name: "sh", Args: []string{"-c", "echo row; echo warn >&2; exit 3"}}, captureCopyLimit, tee)
+	if code != 3 || stdout != "row\n" || stderr != "warn\n" {
+		t.Fatalf("wrapper exit %d stdout %q stderr %q; want the command's exit 3 and its whole output", code, stdout, stderr)
+	}
+	if exists(filepath.Join(dir, "complete")) {
+		t.Fatal("a copy whose tee failed is marked complete")
+	}
+}
+
+// A size check that fails is no proof the copy fits its limit, whatever it
+// printed (#3156 review round 1).
+func TestCaptureWrapperNeedsASuccessfulSizeCheck3052(t *testing.T) {
+	wc := failingHelper(t, "wc", "echo 0; exit 1")
+	_, _, code, dir := runCaptureWrapper(t, t.TempDir(), "NOWC", e2b.StartRequest{Name: "sh", Args: []string{"-c", "printf '0123456789abcdefghij'"}}, 16, wc)
+	if code != 0 {
+		t.Fatalf("wrapper exit %d; want 0", code)
+	}
+	if exists(filepath.Join(dir, "complete")) {
+		t.Fatal("a copy over its limit is marked complete on a failed size check")
 	}
 }
 
