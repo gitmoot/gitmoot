@@ -1458,11 +1458,54 @@ func (c *GhClient) RequiredStatusCheckContexts(ctx context.Context, repo Reposit
 // matches ListCheckRunsForRef below: GitHub returns at most 30 statuses by
 // default, and a truncated page makes a real gitmoot/merge-gate verdict look
 // ABSENT to callers, which now causes a marker WRITE over that verdict rather
-// than a harmless no-op (#1714 round-8 review).
+// than a harmless no-op (#1714 round-8 review). A ref with more contexts than
+// one page holds has every page read (#3048 review): a context past the first
+// page is as real as one on it, and dropping a failing one reads as green.
 func (c *GhClient) GetCombinedStatus(ctx context.Context, repo Repository, ref string) (CombinedStatus, error) {
-	var status CombinedStatus
-	err := c.readJSON(ctx, repo, &status, endpoint(repo, "commits", ref, "status")+"?per_page=100")
-	return status, err
+	var page struct {
+		CombinedStatus
+		TotalCount int `json:"total_count"`
+	}
+	path := endpoint(repo, "commits", ref, "status") + "?per_page=100"
+	if err := c.readJSON(ctx, repo, &page, path); err != nil {
+		return CombinedStatus{}, err
+	}
+	if page.TotalCount <= len(page.Statuses) {
+		return page.CombinedStatus, nil
+	}
+	statuses, err := c.paginatedStatuses(ctx, path)
+	if err != nil {
+		return CombinedStatus{}, err
+	}
+	page.Statuses = statuses
+	return page.CombinedStatus, nil
+}
+
+// paginatedStatuses reads every page of a ref's combined status contexts in
+// one batched call.
+func (c *GhClient) paginatedStatuses(ctx context.Context, path string) ([]CommitStatus, error) {
+	result, err := c.run(ctx, false, "api", "--paginate", "--jq", ".statuses[]", path)
+	if err != nil {
+		return nil, err
+	}
+	var statuses []CommitStatus
+	scanner := bufio.NewScanner(strings.NewReader(result.Stdout))
+	scanner.Buffer(make([]byte, 0, 64*1024), 1<<20)
+	for line := 1; scanner.Scan(); line++ {
+		raw := strings.TrimSpace(scanner.Text())
+		if raw == "" {
+			continue
+		}
+		var status CommitStatus
+		if err := json.Unmarshal([]byte(raw), &status); err != nil {
+			return nil, fmt.Errorf("decode gh commit-status line %d: %w", line, err)
+		}
+		statuses = append(statuses, status)
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, fmt.Errorf("scan gh commit-status response: %w", err)
+	}
+	return statuses, nil
 }
 
 // ListCheckRunsForRef returns the check runs at ref, minus superseded CANCELLED duplicates (#2413).

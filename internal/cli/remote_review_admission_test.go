@@ -35,8 +35,14 @@ func (s remoteReviewAdmissionGitHubStub) GetPullRequest(context.Context, github.
 	return s.pull, s.pullErr
 }
 
-func (s remoteReviewAdmissionGitHubStub) ListPullRequestChecks(context.Context, github.Repository, int64) ([]github.PullRequestCheck, error) {
+// ListCheckRunsForRef answers for the head the stub's pull reports; the stub
+// is one commit.
+func (s remoteReviewAdmissionGitHubStub) ListCheckRunsForRef(context.Context, github.Repository, string) ([]github.PullRequestCheck, error) {
 	return s.checks, s.checksErr
+}
+
+func (s remoteReviewAdmissionGitHubStub) GetCombinedStatus(context.Context, github.Repository, string) (github.CombinedStatus, error) {
+	return github.CombinedStatus{}, nil
 }
 
 type remoteReviewProbeBackend struct {
@@ -131,9 +137,15 @@ func newRemoteReviewAdmissionFixture(t *testing.T, runtimeName string) *remoteRe
 	return fixture
 }
 
+// run hands the job to the worker the way dispatch does: after the scan that
+// routes a queued review onto its lane (#3048).
 func (f *remoteReviewAdmissionFixture) run(t *testing.T) {
 	t.Helper()
-	if err := f.worker.run(f.ctx, f.job); err != nil {
+	job := f.job
+	if scanned := routeQueuedReviewChecks(f.ctx, f.worker, []db.Job{job}); len(scanned) == 1 {
+		job = scanned[0]
+	}
+	if err := f.worker.run(f.ctx, job); err != nil {
 		t.Fatalf("worker.run returned error: %v", err)
 	}
 }

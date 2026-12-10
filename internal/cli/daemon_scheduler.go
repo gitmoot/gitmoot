@@ -3011,6 +3011,12 @@ func listPendingQueuedJobs(ctx context.Context, worker jobWorker, repoFilter str
 			return nil, nil
 		}
 	}
+	// #3048: a checks-routed review waiting on its pending or unreadable CI
+	// stays queued unchanged; this daemon leaves it out until its retry time,
+	// or until its route, generation or gate policy changes. It runs after
+	// the dispatch scan above, so a route that scan just moved or removed
+	// ends the wait on this same pass.
+	jobs = worker.filterChecksGateWaits(jobs)
 	// Nothing in scope: the role read below would go unused.
 	if len(jobs) == 0 {
 		return nil, nil

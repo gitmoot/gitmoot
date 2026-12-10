@@ -158,7 +158,7 @@ func TestLowRiskAutoMergeKeepsNoCIHeadManual(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Evaluate after grace: %v", err)
 	}
-	if decision.Merged || len(gh.merges) != 0 || hasStatus(gh.statuses, gitmootNoCIContext, "success") {
+	if decision.Merged || len(gh.merges) != 0 || hasStatus(gh.statuses, GitmootNoCIContext, "success") {
 		t.Fatalf("decision = %+v statuses = %+v; a no-CI low-risk head must not merge or get synthetic CI", decision, gh.statuses)
 	}
 	if !strings.Contains(decision.Reason.Render(), "low-risk auto-merge requires real green CI") {

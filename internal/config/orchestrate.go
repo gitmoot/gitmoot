@@ -494,8 +494,11 @@ func arrayNamesCarryKey(datum parser.Datum) bool {
 
 type reviewConfigFieldError struct {
 	section string
-	field   string
-	err     error
+	// repo is the repository whose section held the field; empty for the
+	// global [review] section, which applies to every repository.
+	repo  string
+	field string
+	err   error
 }
 
 func (e *reviewConfigFieldError) Error() string {
@@ -543,6 +546,38 @@ func ReviewConfigErrorsOnlyBlockingSeverity(err error) bool {
 	}
 	visit(err)
 	return seen && onlyBlockingSeverity
+}
+
+// ReviewConfigErrorAffectsField reports whether a LoadReviewConfig error can
+// change field in repo's effective review policy: a parse error of that field
+// in the global [review] section or in repo's own section, or any error that
+// is not a field error (an unreadable or malformed file). The loader keeps
+// every other field as parsed and falls back per failed field, so a typo in a
+// field the caller does not read, or in another repository's section, must
+// not fail the caller's work (#3048).
+func ReviewConfigErrorAffectsField(err error, repo, field string) bool {
+	affects := false
+	var visit func(error)
+	visit = func(current error) {
+		if current == nil || affects {
+			return
+		}
+		if fieldErr, ok := current.(*reviewConfigFieldError); ok {
+			if fieldErr.field == field && (fieldErr.repo == "" || strings.EqualFold(fieldErr.repo, strings.TrimSpace(repo))) {
+				affects = true
+			}
+			return
+		}
+		if joined, ok := current.(interface{ Unwrap() []error }); ok {
+			for _, child := range joined.Unwrap() {
+				visit(child)
+			}
+			return
+		}
+		affects = true
+	}
+	visit(err)
+	return affects
 }
 
 type reviewPolicyOverride struct {
@@ -771,12 +806,21 @@ type ReviewChecksRoute struct {
 	// review's sandbox is created. Valid only with checks_provider =
 	// "anysandbox"; AnySandbox falls back past an unavailable backend itself.
 	RouterPrefer string
+	// SkipRemoteGates is checks_remote_gates = "skip" (#3048): the routed
+	// reviews skip the remote stale-head and CI-green admission gates. Off by
+	// default, so choosing a provider never also turns the gates off; set it
+	// only for a repository whose CI cannot go green on a review head (efm's
+	// red-by-design fast lane).
+	SkipRemoteGates bool
 }
 
 // ReviewChecksUploadMergedTree uploads two parentless commits built on the
 // host: the pull request merged into the current tip of its target branch,
 // and that tip, both without UploadExclude, after UploadGateCommand passed.
 const ReviewChecksUploadMergedTree = "merged-tree"
+
+// ReviewChecksRemoteGatesSkip is the only checks_remote_gates value (#3048).
+const ReviewChecksRemoteGatesSkip = "skip"
 
 // Enabled reports whether the repository routes its reviews remotely.
 func (r ReviewChecksRoute) Enabled() bool {
@@ -785,7 +829,7 @@ func (r ReviewChecksRoute) Enabled() bool {
 
 func (r ReviewChecksRoute) isZero() bool {
 	return r.Backend == "" && r.Provider == "" && r.Template == "" && r.Upload == "" &&
-		len(r.UploadExclude) == 0 && r.UploadGateCommand == "" && r.RouterPrefer == ""
+		len(r.UploadExclude) == 0 && r.UploadGateCommand == "" && r.RouterPrefer == "" && !r.SkipRemoteGates
 }
 
 // ChecksRoute returns repo's checks routing. An error means the repository
@@ -990,7 +1034,7 @@ func LoadReviewConfig(paths Paths) (ReviewConfig, error) {
 		}
 		if err := applyReviewPolicyOverrideField(&override, key, value); err != nil {
 			parseErrors = append(parseErrors, &reviewConfigFieldError{
-				section: fmt.Sprintf("[repos.%q.review]", repo), field: key, err: err,
+				section: fmt.Sprintf("[repos.%q.review]", repo), repo: repo, field: key, err: err,
 			})
 		}
 		if override.levelErr != nil || override.executionErr != nil || override.laterRoundsModelErr != nil {
@@ -1048,7 +1092,7 @@ func validateReviewChecksRoutes(paths Paths, cfg *ReviewConfig) {
 		case override.checksErr != nil:
 			// A checks_* value failed to parse; keep that error.
 		case !route.Enabled():
-			override.checksErr = fmt.Errorf("checks_provider, checks_template, checks_router_prefer and checks_upload* require checks_backend = %q", ReviewChecksBackendRemote)
+			override.checksErr = fmt.Errorf("checks_provider, checks_template, checks_router_prefer, checks_remote_gates and checks_upload* require checks_backend = %q", ReviewChecksBackendRemote)
 		case route.Upload != ReviewChecksUploadMergedTree && (len(route.UploadExclude) > 0 || route.UploadGateCommand != ""):
 			override.checksErr = fmt.Errorf("checks_upload_exclude and checks_upload_gate_command require checks_upload = %q", ReviewChecksUploadMergedTree)
 		default:
@@ -1218,7 +1262,7 @@ func applyReviewPolicyField(policy *ReviewPolicy, key string, value string) erro
 		}
 		policy.FindingsConsumption = parsed
 		return nil
-	case "checks_backend", "checks_provider", "checks_template", "checks_router_prefer", "checks_upload", "checks_upload_exclude", "checks_upload_gate_command", "execution", "later_rounds_model", "later_rounds_model_until":
+	case "checks_backend", "checks_provider", "checks_template", "checks_router_prefer", "checks_remote_gates", "checks_upload", "checks_upload_exclude", "checks_upload_gate_command", "execution", "later_rounds_model", "later_rounds_model_until":
 		return fmt.Errorf("%s is repository-scoped: set it in [repos.\"owner/repo\".review]", key)
 	default:
 		return nil
@@ -1332,7 +1376,7 @@ func applyReviewPolicyOverrideField(override *reviewPolicyOverride, key string, 
 		}
 		override.findingsConsumption = &parsed
 		return nil
-	case "checks_backend", "checks_provider", "checks_template", "checks_router_prefer", "checks_upload", "checks_upload_exclude", "checks_upload_gate_command":
+	case "checks_backend", "checks_provider", "checks_template", "checks_router_prefer", "checks_remote_gates", "checks_upload", "checks_upload_exclude", "checks_upload_gate_command":
 		// Errors stay on the repository (see validateReviewChecksRoutes) and
 		// are deliberately not returned into the joined load error.
 		if err := applyReviewChecksField(&override.checks, key, value); err != nil && override.checksErr == nil {
@@ -1499,6 +1543,11 @@ func applyReviewChecksField(route *ReviewChecksRoute, key string, value string) 
 			return err
 		}
 		route.RouterPrefer = normalized
+	case "checks_remote_gates":
+		if parsed != ReviewChecksRemoteGatesSkip {
+			return fmt.Errorf("unsupported checks_remote_gates %q: the only value is %q (remove the line to keep the gates)", parsed, ReviewChecksRemoteGatesSkip)
+		}
+		route.SkipRemoteGates = true
 	case "checks_template":
 		if parsed == "" {
 			return errors.New("checks_template must name a template")

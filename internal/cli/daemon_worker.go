@@ -122,6 +122,10 @@ type jobWorker struct {
 	// have not yet reaped (#2726); the overlap hold treats them as running.
 	// Shared like reviewHolds. nil (a hand-built test worker) registers nothing.
 	dispatchedReviews *reviewDispatchRegistry
+	// checksGateWaits keeps checks-routed reviews waiting on their CI out of
+	// selection (#3048). Shared like reviewHolds. nil (a hand-built test
+	// worker) keeps nothing: a waiting review is selected again next pass.
+	checksGateWaits *checksGateWaits
 	// jobScope gates the scheduler's column-scoped queue listing on this
 	// process's startup repair (#2735). The daemon supervisors set it, shared
 	// across passes; nil (a hand-built or one-shot worker) lists the whole
@@ -195,7 +199,7 @@ func defaultJobWorker(store *db.Store, stdout io.Writer, home ...string) jobWork
 	// replaced, and it is the same argument that chose a file sentinel over a
 	// store row - a guard must not depend on the thing it is protecting.
 	// Owner-ruled (#2096 round 3): resolve at start or degrade non-fatally.
-	worker := jobWorker{Store: store, Stdout: serializeWrites(stdout), ConfigHome: configHome, ConfigHomeExplicit: configHomeExplicit, reviewHolds: newReviewHoldLog(), dispatchedReviews: newReviewDispatchRegistry()}
+	worker := jobWorker{Store: store, Stdout: serializeWrites(stdout), ConfigHome: configHome, ConfigHomeExplicit: configHomeExplicit, reviewHolds: newReviewHoldLog(), dispatchedReviews: newReviewDispatchRegistry(), checksGateWaits: newChecksGateWaits()}
 	if sentinel, err := daemonDrainSentinelPath(configHome); err != nil {
 		// NON-FATAL AND ANNOUNCED. A daemon that cannot resolve its own home is
 		// already broken, but refusing all dispatch here would be the larger
