@@ -418,33 +418,51 @@ func TestChecksRoutedReviewKeepsTheRemoteGates(t *testing.T) {
 		f.assertRefusedBeforeProvision(t, remoteReviewAvoidedStale, 0)
 	})
 
-	// #3133 r3, r4: only the protection of the branch the pull request
+	// #3133 r3-r5: only the protection of the branch the pull request
 	// targets can say a check is optional. A retarget while the head is read
-	// makes admission classify again against the new target, a verdict that
-	// never consulted a protection is unaffected by one, and a retarget after
-	// admission stops source preparation before the provider is called.
+	// makes admission classify again against the new target, even when the
+	// old target's protection could not be read; a verdict that never asked
+	// for a protection is unaffected by one; and a retarget after admission
+	// stops either source builder before the provider is called.
 	releaseRequiresPreview := map[string][]string{"main": {"build"}, "release": {"build", "deploy-preview"}}
 	for name, tc := range map[string]struct {
+		base           string // the target before the retarget; "" is main
+		required       map[string][]string
+		routeLines     string
 		checks         []github.PullRequestCheck
 		retargetAtRead int
-		reason         string // "" admits the review and provisions it
+		reason         string // "" admits the review
 		state          workflow.JobState
 		provisions     int
+		event          string // a job event must contain it
 	}{
 		"a retarget during admission classifies against the new target": {
 			checks: []github.PullRequestCheck{{Name: "build", State: "success"}, optionalPreview}, retargetAtRead: 2,
 			reason: remoteReviewAvoidedRedCI, state: workflow.JobFailed},
+		"a retarget from a target whose protection is unreadable classifies again": {
+			base: "stack", required: map[string][]string{"release": {"build"}},
+			checks: []github.PullRequestCheck{{Name: "build", State: "success"}, optionalPreview}, retargetAtRead: 2, provisions: 1},
 		"a retarget leaves a verdict that read no protection standing": {
 			checks: []github.PullRequestCheck{{Name: "build", State: "success"}}, retargetAtRead: 2, provisions: 1},
 		"a retarget after admission stops source preparation": {
-			checks: []github.PullRequestCheck{{Name: "build", State: "success"}, optionalPreview}, retargetAtRead: 3},
+			checks: []github.PullRequestCheck{{Name: "build", State: "success"}, optionalPreview}, retargetAtRead: 3, event: "retargeted from main to release"},
+		"a retarget after admission stops a merged-tree upload": {
+			routeLines: "checks_upload = \"merged-tree\"\n",
+			checks:     []github.PullRequestCheck{{Name: "build", State: "success"}, optionalPreview}, retargetAtRead: 3, event: "merged-tree upload: remote source pull request was retargeted from main to release"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			f := checksRoutedAdmissionFixture(t, "")
-			f.github.pull.BaseRef = "main"
+			f := checksRoutedAdmissionFixture(t, tc.routeLines)
+			base, required := tc.base, tc.required
+			if base == "" {
+				base = "main"
+			}
+			if required == nil {
+				required = releaseRequiresPreview
+			}
+			f.github.pull.BaseRef = base
 			f.github.requiredKnown = true
 			f.github.checks = tc.checks
-			forge := &protectionMovesHead3133{stub: f.github, retargetTo: "release", retargetAtRead: tc.retargetAtRead, requiredByBranch: releaseRequiresPreview}
+			forge := &protectionMovesHead3133{stub: f.github, retargetTo: "release", retargetAtRead: tc.retargetAtRead, requiredByBranch: required}
 			f.worker.ReviewAdmissionGitHubFactory = func(string) remoteReviewAdmissionGitHub { return forge }
 			f.run(t)
 			if forge.pullReads < tc.retargetAtRead {
@@ -458,6 +476,19 @@ func TestChecksRoutedReviewKeepsTheRemoteGates(t *testing.T) {
 			if f.backend.provisionCalls != tc.provisions {
 				t.Fatalf("provider calls = %d, want %d", f.backend.provisionCalls, tc.provisions)
 			}
+			if tc.event == "" {
+				return
+			}
+			events, err := f.store.ListJobEvents(f.ctx, f.job.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, event := range events {
+				if strings.Contains(event.Message, tc.event) {
+					return
+				}
+			}
+			t.Fatalf("no job event contains %q; events: %+v", tc.event, events)
 		})
 	}
 
@@ -593,7 +624,10 @@ func (f *protectionMovesHead3133) RequiredStatusCheckContexts(ctx context.Contex
 		f.stub.pull.HeadSHA = f.moveHeadTo
 	}
 	if f.requiredByBranch != nil {
-		return f.requiredByBranch[branch], true, nil
+		// A branch the map does not list has a protection GitHub cannot
+		// report.
+		required, known := f.requiredByBranch[branch]
+		return required, known, nil
 	}
 	return f.stub.RequiredStatusCheckContexts(ctx, repo, branch)
 }

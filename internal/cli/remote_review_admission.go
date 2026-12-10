@@ -187,8 +187,11 @@ func (w jobWorker) admitRemoteReview(ctx context.Context, job db.Job, payload wo
 				if err != nil {
 					return false, err
 				}
-				if !protection.known || current.BaseRef == baseRef {
-					if protection.known && admittedBase != nil {
+				// The verdict depends on the target whenever a check asked for
+				// its protection, read or not: an unreadable protection keeps
+				// that check red, and the new target's may make it optional.
+				if !protection.loaded || current.BaseRef == baseRef {
+					if protection.loaded && admittedBase != nil {
 						*admittedBase = baseRef
 					}
 					break
