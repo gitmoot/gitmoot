@@ -661,6 +661,10 @@ type providerHarness struct {
 	// refuseConnect answers Connect with a 404: the process cannot be
 	// reattached, so the run ends with what was streamed before the cut.
 	refuseConnect bool
+	// garbleStart, when it matches a Start request's args, answers that Start
+	// with an event envd's client does not know after the start event, and
+	// no end: a protocol error while the process may still run.
+	garbleStart func(args []string) bool
 
 	workspace string
 	control   *httptest.Server
@@ -806,6 +810,14 @@ func (h *providerHarness) serveStart(w http.ResponseWriter, r *http.Request) {
 	stdout, stderr, exitCode, providerError := h.runProcess(r.Context(), request.Process.Command, request.Process.Args, request.Process.Dir, request.Process.Env)
 	w.Header().Set("Content-Type", "application/connect+json")
 	writeTestConnectJSON(h.t, w, 0, map[string]any{"event": map[string]any{"start": map[string]any{"pid": 42}}})
+	h.mu.Lock()
+	garble := h.garbleStart != nil && h.garbleStart(request.Process.Args)
+	h.mu.Unlock()
+	if garble {
+		writeTestConnectJSON(h.t, w, 0, map[string]any{"event": map[string]any{"bogus": map[string]any{}}})
+		writeTestConnectJSON(h.t, w, 2, map[string]any{})
+		return
+	}
 	status := fmt.Sprintf("exit status %d", exitCode)
 	h.mu.Lock()
 	drop := h.dropStart != nil && h.dropStart(request.Process.Args)

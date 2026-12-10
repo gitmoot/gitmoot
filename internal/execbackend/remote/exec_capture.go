@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/gitmoot/gitmoot/internal/execbackend"
 	"github.com/gitmoot/gitmoot/internal/execbackend/e2b"
@@ -65,25 +66,35 @@ const (
 //
 // Arguments: the capture id, the bound, the mode, the command and its
 // arguments. After the set: $1 directory, $2 PATH set or empty, $3 PATH, $4
-// id, $5 bound, $6 mode, then the command. Every helper takes the capture
-// path after "--": a relative $TMPDIR may begin with "-" and must not read as
-// options.
+// id, $5 bound, $6 mode, then the command; gitmoot_exec_run is the one place
+// that turns them into the command, wrapped or not. Every helper takes the
+// capture path after "--": a relative $TMPDIR may begin with "-" and must not
+// read as options. Capture bookkeeping never writes to the command's stderr,
+// and nothing that touches the capture runs as a special builtin in the main
+// shell, whose failed redirection would end the wrapper before it reports the
+// command's status.
 const captureExecScript = `set -- ` + captureDir + ` "${PATH+set}" "${PATH-}" "$@"; ` + captureHelperPATH + `
-{ mkdir -m 700 -p -- "$1" && echo 999 >"$1/status" && mkfifo -m 600 -- "$1/out.pipe" "$1/err.pipe"; } 2>/dev/null || { if [ -n "$2" ]; then PATH=$3; else unset PATH; fi; shift 6; exec "$@"; }
+gitmoot_exec_run() { if [ -n "$2" ]; then PATH=$3; else unset PATH; fi; shift 6; exec "$@"; }
+{ mkdir -m 700 -p -- "$1" && echo 999 >"$1/status" && mkfifo -m 600 -- "$1/out.pipe" "$1/err.pipe"; } 2>/dev/null || gitmoot_exec_run "$@"
 { if [ "$6" = tail ]; then tail -c "$5" >"$1/out"; else head -c "$5" >"$1/out"; fi; echo "$?" >"$1/out.copy"; cat >/dev/null; } <"$1/out.pipe" >/dev/null 2>&1 &
 { if [ "$6" = tail ]; then tail -c "$5" >"$1/err"; else head -c "$5" >"$1/err"; fi; echo "$?" >"$1/err.copy"; cat >/dev/null; } <"$1/err.pipe" >/dev/null 2>&1 &
-{ { ( if [ -n "$2" ]; then PATH=$3; else unset PATH; fi; shift 6; exec "$@" ) 2>&1 1>&3 3>&-; printf '%3d\n' "$?" 1<>"$1/status"; } | { tee -- "$1/err.pipe" >&2 3>&-; echo "$?" >"$1/err.tee"; }; } 3>&1 | tee -- "$1/out.pipe"
+{ { ( gitmoot_exec_run "$@" ) 2>&1 1>&3 3>&-; printf '%3d\n' "$?" 1<>"$1/status" 2>/dev/null; } | { tee -- "$1/err.pipe" >&2 2>/dev/null 3>&-; echo "$?" >"$1/err.tee" 2>/dev/null; }; } 3>&1 | tee -- "$1/out.pipe" 2>/dev/null
 o=$?
 wait
-read -r s <"$1/status" && [ "$s" != 999 ] || { echo "gitmoot-exec: lost this command's exit status" >&2; exit 125; }
-read -r e <"$1/err.tee" && read -r a <"$1/out.copy" && read -r b <"$1/err.copy" && [ "$o$e$a$b" = 0000 ] && { [ "$6" = tail ] || { [ "$(($(wc -c <"$1/out")))" -lt "$5" ] && [ "$(($(wc -c <"$1/err")))" -lt "$5" ]; }; } && : >"$1/complete"
+{ read -r s <"$1/status" && [ "$s" != 999 ]; } 2>/dev/null || { echo "gitmoot-exec: lost this command's exit status" >&2; exit 125; }
+{ read -r e <"$1/err.tee" && read -r a <"$1/out.copy" && read -r b <"$1/err.copy" && [ "$o$e$a$b" = 0000 ] && { [ "$6" = tail ] || { x=$(wc -c <"$1/out") && y=$(wc -c <"$1/err") && [ "${x##* }" -lt "$5" ] && [ "${y##* }" -lt "$5" ]; }; } && ( : >"$1/complete" ); } 2>/dev/null
 exit "$s"`
 
 // captureCopyLimit bounds the sandbox's copy of each stream of a command
 // without a MaxOutputBytes, whose host side keeps all of it. 64 MiB holds a
 // long runtime transcript; a stream past it is still returned whole when it
 // never detached, and a detached one fails as an unwrapped command would.
-var captureCopyLimit = 64 << 20
+const captureCopyLimit = 64 << 20
+
+// captureRetireTimeout bounds retiring a capture end to end, apart from the
+// command's own context: the command has already answered, so a stalled
+// retirement must not hold its result.
+const captureRetireTimeout = 5 * time.Second
 
 // captureReplayScript prints a complete copy, or fails if the copy was never
 // marked complete.
@@ -153,9 +164,15 @@ var captureShellManagedNames = []string{
 // output under id, bounded as captureExecScript describes. The environment
 // stays in the request's environment only.
 func captureExecRequest(request e2b.StartRequest, id string) e2b.StartRequest {
+	return captureExecRequestWithin(request, id, captureCopyLimit)
+}
+
+// captureExecRequestWithin is captureExecRequest with limit in place of
+// captureCopyLimit for a request without MaxOutputBytes.
+func captureExecRequestWithin(request e2b.StartRequest, id string, limit int) e2b.StartRequest {
 	bound, mode := request.MaxOutputBytes, "tail"
 	if bound == 0 {
-		bound, mode = captureCopyLimit+1, "head"
+		bound, mode = limit+1, "head"
 	}
 	wrapped := request
 	wrapped.Name = captureShell
@@ -181,7 +198,12 @@ func (s *capturedStream) Wait() (execbackend.ExecResult, error) {
 	result.Command, result.Args = s.request.Name, append([]string(nil), s.request.Args...)
 	var gap *e2b.StreamGapError
 	if !errors.As(err, &gap) {
-		s.retire(err)
+		// Only a command known to have ended is done with its capture: any
+		// other error (a protocol error mid-run) may leave it running.
+		var exit *e2b.ExitError
+		if err == nil || errors.As(err, &exit) {
+			s.retire()
+		}
 		return result, commandLost(err)
 	}
 	replayed, replayErr := runEnvd(s.ctx, s.envd, e2b.StartRequest{
@@ -196,7 +218,12 @@ func (s *capturedStream) Wait() (execbackend.ExecResult, error) {
 	if replayErr == nil {
 		replayErr = s.ctx.Err()
 	}
-	s.retire(replayErr)
+	// The gap is reported once the process finished, so the capture is done
+	// unless the sandbox was lost or the caller cancelled.
+	var lost *e2b.ProviderLostError
+	if !errors.As(replayErr, &lost) && s.ctx.Err() == nil {
+		s.retire()
+	}
 	if replayErr != nil {
 		// The command ended; only the read-back failed. A loss of the
 		// replay helper stays in the chain for diagnosis and is never
@@ -207,17 +234,18 @@ func (s *capturedStream) Wait() (execbackend.ExecResult, error) {
 	return result, gap.ProcessErr
 }
 
-// retire removes the capture once the host has the command's output, from its
-// intact stream or from the replay, so captures never pile up in the sandbox
-// (#3052). It is skipped after a provider loss or the caller's cancellation,
-// where the copy (bounded) goes with the sandbox, and its own failure never
-// changes the command's result.
-func (s *capturedStream) retire(err error) {
-	var lost *e2b.ProviderLostError
-	if errors.As(err, &lost) || s.ctx.Err() != nil {
+// retire removes the capture of a command that has ended, once the host has
+// its output from the intact stream or the replay, so captures never pile up
+// in the sandbox (#3052). It runs under its own deadline, apart from the
+// command's context, and its failure never changes the command's result; a
+// copy left behind is bounded and goes with the sandbox.
+func (s *capturedStream) retire() {
+	if s.ctx.Err() != nil {
 		return
 	}
-	_, _ = runEnvd(s.ctx, s.envd, e2b.StartRequest{
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(s.ctx), captureRetireTimeout)
+	defer cancel()
+	_, _ = runEnvd(ctx, s.envd, e2b.StartRequest{
 		Name:           captureShell,
 		Args:           []string{"-c", captureRetireScript, "gitmoot-retire", s.id},
 		Dir:            s.request.Dir,

@@ -10,17 +10,19 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gitmoot/gitmoot/internal/execbackend"
 	"github.com/gitmoot/gitmoot/internal/execbackend/e2b"
 )
 
-// runCaptureWrapper runs the wrapper for request under id with $TMPDIR at tmp
-// and returns what it streamed, its exit code and the capture directory.
-func runCaptureWrapper(t *testing.T, tmp, id string, request e2b.StartRequest) (string, string, int, string) {
+// runCaptureWrapper runs the wrapper for request under id with $TMPDIR at tmp,
+// with limit in place of captureCopyLimit, and returns what it streamed, its
+// exit code and the capture directory.
+func runCaptureWrapper(t *testing.T, tmp, id string, request e2b.StartRequest, limit int) (string, string, int, string) {
 	t.Helper()
 	t.Setenv("TMPDIR", tmp)
-	wrapped := captureExecRequest(request, id)
+	wrapped := captureExecRequestWithin(request, id, limit)
 	cmd := exec.Command(wrapped.Name, wrapped.Args...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
@@ -51,12 +53,12 @@ func exists(path string) bool {
 
 // The sandbox keeps no more of a stream than a replay could return (#3052): a
 // command with MaxOutputBytes keeps that tail of each stream, complete; one
-// without keeps at most captureCopyLimit, and a stream past it is never
-// marked complete. Either way the stream itself is whole.
+// without keeps at most its limit (captureCopyLimit), and a stream past it is
+// never marked complete. Either way the stream itself is whole.
 func TestCaptureWrapperBoundsTheCopy3052(t *testing.T) {
 	const big = `head -c 1048576 /dev/zero; printf 'tail-end'; head -c 1048576 /dev/zero >&2; printf 'err-end' >&2`
 	t.Run("MaxOutputBytes keeps the tail", func(t *testing.T) {
-		stdout, stderr, code, dir := runCaptureWrapper(t, t.TempDir(), "TAIL", e2b.StartRequest{Name: "sh", Args: []string{"-c", big}, MaxOutputBytes: 8})
+		stdout, stderr, code, dir := runCaptureWrapper(t, t.TempDir(), "TAIL", e2b.StartRequest{Name: "sh", Args: []string{"-c", big}, MaxOutputBytes: 8}, captureCopyLimit)
 		if code != 0 || len(stdout) != 1048576+8 || len(stderr) != 1048576+7 {
 			t.Fatalf("wrapper exit %d streamed %d/%d bytes; want exit 0 and both streams whole", code, len(stdout), len(stderr))
 		}
@@ -78,20 +80,108 @@ func TestCaptureWrapperBoundsTheCopy3052(t *testing.T) {
 		"stderr over it":  {out: "out", err: "0123456789abcdefghij"},
 	} {
 		t.Run("no MaxOutputBytes, "+name, func(t *testing.T) {
-			defer func(limit int) { captureCopyLimit = limit }(captureCopyLimit)
-			captureCopyLimit = 16
 			script := "printf '" + test.out + "'; printf '" + test.err + "' >&2"
-			stdout, stderr, code, dir := runCaptureWrapper(t, t.TempDir(), "HEAD", e2b.StartRequest{Name: "sh", Args: []string{"-c", script}})
+			stdout, stderr, code, dir := runCaptureWrapper(t, t.TempDir(), "HEAD", e2b.StartRequest{Name: "sh", Args: []string{"-c", script}}, 16)
 			if code != 0 || stdout != test.out || stderr != test.err {
 				t.Fatalf("wrapper exit %d streamed %q/%q; want exit 0 and both streams whole", code, stdout, stderr)
 			}
 			if size := max(fileSize(t, filepath.Join(dir, "out")), fileSize(t, filepath.Join(dir, "err"))); size > 17 {
-				t.Fatalf("copy holds %d bytes of a stream; want at most captureCopyLimit+1", size)
+				t.Fatalf("copy holds %d bytes of a stream; want at most the limit plus one", size)
 			}
 			if got := exists(filepath.Join(dir, "complete")); got != test.complete {
 				t.Fatalf("complete marker = %v; want %v", got, test.complete)
 			}
 		})
+	}
+}
+
+// A complete copy whose marker cannot be created stays unmarked, and the
+// command still reports its own status with nothing added to its stderr
+// (#3156 review round 1: a failed redirection of ":" ended dash and ash).
+func TestCaptureWrapperSurvivesAMarkerItCannotCreate3052(t *testing.T) {
+	tmp := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(tmp, "gitmoot-exec-NOMARK", "complete", "x"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	stdout, stderr, code, _ := runCaptureWrapper(t, tmp, "NOMARK", e2b.StartRequest{Name: "sh", Args: []string{"-c", "echo row"}}, captureCopyLimit)
+	if code != 0 || stdout != "row\n" || stderr != "" {
+		t.Fatalf("wrapper exit %d stdout %q stderr %q; want the command's exit 0, its row, and an empty stderr", code, stdout, stderr)
+	}
+}
+
+// Retiring a capture never holds the command's result: a retirement the
+// sandbox stalls is abandoned at its own deadline (#3156 review round 1).
+func TestRemoteExecRetirementCannotHoldTheResult3052(t *testing.T) {
+	t.Setenv("TMPDIR", t.TempDir())
+	harness := newProviderHarness(t)
+	backend := harness.backend(t)
+	instance := provisionAndSync(t, backend, testSourceRepo(t))
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	harness.mu.Lock()
+	harness.dropStart = func(args []string) bool {
+		if slices.Contains(args, "gitmoot-retire") {
+			harness.mu.Unlock()
+			<-release
+			harness.mu.Lock()
+		}
+		return false
+	}
+	harness.mu.Unlock()
+
+	stream, err := backend.Exec(context.Background(), instance, execbackend.Command{Name: "sh", Args: []string{"-c", "echo row"}, Dir: workspacePath})
+	if err != nil {
+		t.Fatal(err)
+	}
+	type answer struct {
+		result execbackend.ExecResult
+		err    error
+	}
+	done := make(chan answer, 1)
+	go func() {
+		result, err := stream.Wait()
+		done <- answer{result, err}
+	}()
+	select {
+	case got := <-done:
+		if got.err != nil || got.result.Stdout != "row\n" {
+			t.Fatalf("Wait = %+v, %v; want the command's own answer", got.result, got.err)
+		}
+	case <-time.After(captureRetireTimeout + 10*time.Second):
+		t.Fatal("Wait is still held by a stalled retirement")
+	}
+}
+
+// A wrapped command whose stream fails before the process is known to have
+// ended keeps its capture: the wrapper may still be writing it (#3156 review
+// round 1).
+func TestRemoteExecKeepsTheCaptureOfACommandNotKnownToHaveEnded3052(t *testing.T) {
+	t.Setenv("TMPDIR", t.TempDir())
+	harness := newProviderHarness(t)
+	backend := harness.backend(t)
+	instance := provisionAndSync(t, backend, testSourceRepo(t))
+	retired := 0
+	harness.mu.Lock()
+	harness.garbleStart = func(args []string) bool { return slices.Contains(args, "gitmoot-exec") }
+	harness.dropStart = func(args []string) bool {
+		if slices.Contains(args, "gitmoot-retire") {
+			retired++
+		}
+		return false
+	}
+	harness.mu.Unlock()
+
+	stream, err := backend.Exec(context.Background(), instance, execbackend.Command{Name: "sh", Args: []string{"-c", "echo row"}, Dir: workspacePath})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stream.Wait(); err == nil {
+		t.Fatal("Wait succeeded on a stream with no process end")
+	}
+	harness.mu.Lock()
+	defer harness.mu.Unlock()
+	if retired != 0 {
+		t.Fatalf("retired %d captures of a command not known to have ended; want none", retired)
 	}
 }
 
