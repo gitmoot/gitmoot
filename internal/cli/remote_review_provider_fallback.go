@@ -75,16 +75,7 @@ func (w jobWorker) requeueRemoteReviewOnE2B(ctx context.Context, job db.Job, pay
 	if !ok {
 		return false, nil
 	}
-	lost := payload.ExecProvider
-	if payload.ExecRouterPrefer != "" {
-		lost += " (router_prefer=" + payload.ExecRouterPrefer + ")"
-	}
-	payload.ExecProviderFallback = config.RemoteExecProviderE2B
-	payload.ExecProvider, payload.ExecRouterPrefer, payload.ExecProviderDefaulted = "", "", false
-	payload.BlockerClass = string(blockerClassRemoteProviderLost)
-	payload.BlockerAttempts++
-	payload.BlockerRetryAt = time.Now().UTC().Format(time.RFC3339Nano)
-	payload.BlockerSuggestedAction = ""
+	lost := pinProviderFallback(&payload)
 	// The prompt was delivered and may have run commands, so the retry
 	// carries the reconciliation notice.
 	payload.BlockerPreDelivery = false
@@ -95,9 +86,7 @@ func (w jobWorker) requeueRemoteReviewOnE2B(ctx context.Context, job db.Job, pay
 	// The running -> queued transition bumps lifecycle_generation by exactly
 	// one; the marker names the generation it creates, as the model fallback
 	// does, and one CAS writes payload, event and transition together.
-	message := fmt.Sprintf("%s%d; %s on %s (%s); requeued once on %s: %s",
-		remoteReviewProviderFallbackMarker, job.LifecycleGeneration+1, blockerClassRemoteProviderLost, lost,
-		providerLost.Reason, config.RemoteExecProviderE2B, firstLineTrimmed(providerLost.Error()))
+	message := providerFallbackMessage(job, lost, providerLost.Reason, providerLost.Error())
 	moved, err := w.Store.TransitionJobStatePayloadWithEventAtGeneration(ctx, job.ID, string(workflow.JobRunning),
 		job.LifecycleGeneration, string(workflow.JobQueued), string(encoded),
 		db.JobEvent{JobID: job.ID, Kind: remoteReviewProviderFallbackEventKind, Message: message})
@@ -106,6 +95,34 @@ func (w jobWorker) requeueRemoteReviewOnE2B(ctx context.Context, job db.Job, pay
 	}
 	emitDaemonTerminalEvent(ctx, w.eventSink(), w.Store, job.ID, daemonTerminalDeferred, string(workflow.JobQueued), message)
 	return true, nil
+}
+
+// pinProviderFallback moves payload, an AnySandbox remote review, to E2B for
+// its one retry (#3132, #3135): the fallback is recorded, the AnySandbox
+// provider and its router preference are cleared, and the operational-retry
+// blocker is stamped. It returns the provider it lost, for the event.
+func pinProviderFallback(payload *workflow.JobPayload) (lost string) {
+	lost = payload.ExecProvider
+	if payload.ExecRouterPrefer != "" {
+		lost += " (router_prefer=" + payload.ExecRouterPrefer + ")"
+	}
+	payload.ExecProviderFallback = config.RemoteExecProviderE2B
+	payload.ExecProvider, payload.ExecRouterPrefer, payload.ExecProviderDefaulted = "", "", false
+	payload.BlockerClass = string(blockerClassRemoteProviderLost)
+	payload.BlockerAttempts++
+	payload.BlockerRetryAt = time.Now().UTC().Format(time.RFC3339Nano)
+	payload.BlockerSuggestedAction = ""
+	return lost
+}
+
+// providerFallbackMessage is the remote_review_provider_fallback event of a
+// running job requeued once on E2B. The running -> queued transition bumps
+// lifecycle_generation by exactly one, so the leading marker names the
+// generation it creates and remote admission grants that one its attempt.
+func providerFallbackMessage(job db.Job, lost, reason, detail string) string {
+	return fmt.Sprintf("%s%d; %s on %s (%s); requeued once on %s: %s",
+		remoteReviewProviderFallbackMarker, job.LifecycleGeneration+1, blockerClassRemoteProviderLost, lost,
+		reason, config.RemoteExecProviderE2B, firstLineTrimmed(detail))
 }
 
 // reviewerLostByProvider reports the provider loss of a review delivery's own

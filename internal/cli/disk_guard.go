@@ -410,8 +410,13 @@ func (w jobWorker) undoDiskGuardRoute(ctx context.Context, job db.Job, state wor
 	if err != nil || latest.LifecycleGeneration != job.LifecycleGeneration {
 		return false
 	}
+	// An AnySandbox setup the provider failed is retried once on E2B (#3135)
+	// rather than undone to local disk.
+	if running && w.requeueDiskGuardReviewOnE2B(ctx, latest, cause) {
+		return true
+	}
 	payload, encoded, event, waitFor, ok := diskGuardUndoneRoute(latest, cause)
-	if !ok {
+	if !ok || w.diskGuardContained(ctx, latest, payload, cause) {
 		return false
 	}
 	var undone bool
@@ -435,7 +440,7 @@ func (w jobWorker) undoDiskGuardRoute(ctx context.Context, job db.Job, state wor
 // review to selection rather than settling it.
 func (w jobWorker) undoDiskGuardRouteIfUnchanged(ctx context.Context, snapshot db.Job, cause error) (bool, error) {
 	payload, encoded, event, waitFor, ok := diskGuardUndoneRoute(snapshot, cause)
-	if !ok {
+	if !ok || w.diskGuardContained(ctx, snapshot, payload, cause) {
 		return false, nil
 	}
 	undone, err := w.Store.RerouteQueuedJobPayloadIfUnchanged(ctx, snapshot.ID, snapshot.Payload, encoded, snapshot.LifecycleGeneration, event)
@@ -482,6 +487,21 @@ func diskGuardUndoneRoute(job db.Job, cause error) (payload workflow.JobPayload,
 	event = db.JobEvent{JobID: job.ID, Kind: diskGuardRouteUndoneEventKind,
 		Message: "remote run did not start, so this review " + waitFor + ": " + cause.Error()}
 	return payload, string(raw), event, waitFor, true
+}
+
+// diskGuardContained reports whether the undo would leave job declined and
+// waiting for local disk that can never qualify (#3135). Then the caller fails
+// the job instead, and the reason is recorded first.
+func (w jobWorker) diskGuardContained(ctx context.Context, job db.Job, undone workflow.JobPayload, cause error) bool {
+	if !undone.DiskGuardRouteDeclined {
+		return false
+	}
+	reason, never := w.diskGuardLocalReviewsNeverQualify()
+	if !never {
+		return false
+	}
+	w.recordDiskGuardContained(ctx, job, reason, cause)
+	return true
 }
 
 func (w jobWorker) reportDiskGuardRouteUndone(ctx context.Context, job db.Job, payload workflow.JobPayload, waitFor string, cause error) {
