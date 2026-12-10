@@ -74,34 +74,21 @@ func (w jobWorker) requeueRemoteReviewOnE2B(ctx context.Context, job db.Job, pay
 	if !ok {
 		return false, nil
 	}
-	lost := pinProviderFallback(&payload)
 	// The prompt was delivered and may have run commands, so the retry
 	// carries the reconciliation notice.
-	payload.BlockerPreDelivery = false
-	encoded, err := json.Marshal(payload)
-	if err != nil {
-		return false, err
-	}
-	// The running -> queued transition bumps lifecycle_generation by exactly
-	// one; the marker names the generation it creates, as the model fallback
-	// does, and one CAS writes payload, event and transition together.
-	message := providerFallbackMessage(job, lost, providerLost.Reason, providerLost.Error())
-	moved, err := w.Store.TransitionJobStatePayloadWithEventAtGeneration(ctx, job.ID, string(workflow.JobRunning),
-		job.LifecycleGeneration, string(workflow.JobQueued), string(encoded),
-		db.JobEvent{JobID: job.ID, Kind: remoteReviewProviderFallbackEventKind, Message: message})
-	if err != nil || !moved {
-		return false, err
-	}
-	emitDaemonTerminalEvent(ctx, w.eventSink(), w.Store, job.ID, daemonTerminalDeferred, string(workflow.JobQueued), message)
-	return true, nil
+	return w.requeueOnE2B(ctx, job, payload, providerLost.Reason, providerLost.Error(), false)
 }
 
-// pinProviderFallback moves payload, an AnySandbox remote review, to E2B for
-// its one retry (#3132, #3135): the fallback is recorded, the AnySandbox
-// provider and its router preference are cleared, and the operational-retry
-// blocker is stamped. It returns the provider it lost, for the event.
-func pinProviderFallback(payload *workflow.JobPayload) (lost string) {
-	lost = payload.ExecProvider
+// requeueOnE2B is the one requeue of a running AnySandbox remote review onto
+// E2B (#3132, #3135). It records the fallback, clears the AnySandbox provider
+// and its router preference, stamps the operational-retry blocker, and writes
+// payload, event and the running -> queued transition in one CAS at job's
+// generation. That transition bumps lifecycle_generation by exactly one, so
+// the event's leading marker names the generation it creates and remote
+// admission grants that one its cloud attempt. preDelivery tells the retry
+// whether the prompt was never delivered. It reports whether it requeued.
+func (w jobWorker) requeueOnE2B(ctx context.Context, job db.Job, payload workflow.JobPayload, reason, detail string, preDelivery bool) (bool, error) {
+	lost := payload.ExecProvider
 	if payload.ExecRouterPrefer != "" {
 		lost += " (router_prefer=" + payload.ExecRouterPrefer + ")"
 	}
@@ -111,17 +98,22 @@ func pinProviderFallback(payload *workflow.JobPayload) (lost string) {
 	payload.BlockerAttempts++
 	payload.BlockerRetryAt = time.Now().UTC().Format(time.RFC3339Nano)
 	payload.BlockerSuggestedAction = ""
-	return lost
-}
-
-// providerFallbackMessage is the remote_review_provider_fallback event of a
-// running job requeued once on E2B. The running -> queued transition bumps
-// lifecycle_generation by exactly one, so the leading marker names the
-// generation it creates and remote admission grants that one its attempt.
-func providerFallbackMessage(job db.Job, lost, reason, detail string) string {
-	return fmt.Sprintf("%s%d; %s on %s (%s); requeued once on %s: %s",
+	payload.BlockerPreDelivery = preDelivery
+	encoded, err := json.Marshal(payload)
+	if err != nil {
+		return false, err
+	}
+	message := fmt.Sprintf("%s%d; %s on %s (%s); requeued once on %s: %s",
 		remoteReviewProviderFallbackMarker, job.LifecycleGeneration+1, blockerClassRemoteProviderLost, lost,
 		reason, config.RemoteExecProviderE2B, firstLineTrimmed(detail))
+	moved, err := w.Store.TransitionJobStatePayloadWithEventAtGeneration(ctx, job.ID, string(workflow.JobRunning),
+		job.LifecycleGeneration, string(workflow.JobQueued), string(encoded),
+		db.JobEvent{JobID: job.ID, Kind: remoteReviewProviderFallbackEventKind, Message: message})
+	if err != nil || !moved {
+		return false, err
+	}
+	emitDaemonTerminalEvent(ctx, w.eventSink(), w.Store, job.ID, daemonTerminalDeferred, string(workflow.JobQueued), message)
+	return true, nil
 }
 
 // reviewerLostByProvider reports the backend's loss of a review delivery's own

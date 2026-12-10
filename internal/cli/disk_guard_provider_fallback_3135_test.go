@@ -101,6 +101,11 @@ func TestADiskRoutedAnySandboxReviewWhoseSetupFailsIsRetriedOnceOnE2B3135(t *tes
 	if hasEventKind(events, diskGuardRouteUndoneEventKind) {
 		t.Fatalf("the provider failure undid the route to local disk: %+v", events)
 	}
+	// The requeued lifecycle publishes no result: a comment now would claim
+	// the job's one result comment before the E2B run has a verdict.
+	if f.commentCalls != 0 || hasEventKind(events, "comment_posted") || hasEventKind(events, string(workflow.JobFailed)) {
+		t.Fatalf("the requeued review settled or published a result: commenter calls=%d events=%+v", f.commentCalls, events)
+	}
 	// The probe bypasses the cost ledger; record the attempt the first
 	// lifecycle consumed, so admission must grant generation 1 from the event.
 	if err := f.store.ReserveExecBackendAttempt(f.ctx, db.ExecBackendAttemptReservation{
@@ -149,6 +154,126 @@ func TestADiskRoutedAnySandboxReviewWhoseSetupFailsLocallyStillWaits3135(t *test
 // forever.
 func TestADiskRoutedReviewUnderContainmentFailsInsteadOfWaitingForever3135(t *testing.T) {
 	f, _ := diskRoutedAnySandboxFixture(t, errors.New("resolve remote source worktree: exit status 128"))
+	containReviews(t, f)
+	f.run(t)
+	job, payload, events := f.reload(t)
+	if job.State != string(workflow.JobFailed) {
+		t.Fatalf("state = %s; want failed, not queued waiting for local disk that never qualifies", job.State)
+	}
+	if payload.DiskGuardRouteDeclined {
+		t.Fatal("the contained review was also declined to local")
+	}
+	// The reason is in the failure's own event, written by the fenced
+	// transition, and the requester is alerted once.
+	if failures := eventsOfKind(events, string(workflow.JobFailed)); len(failures) != 1 ||
+		!strings.Contains(failures[0].Message, "remote_reviews_below_bytes=1000000000000000000") ||
+		!strings.Contains(failures[0].Message, "exit status 128") {
+		t.Fatalf("failed events = %+v; want one naming the threshold and the cause", failures)
+	}
+	if alerts := eventsOfKind(events, diskGuardContainedEventKind); len(alerts) != 1 {
+		t.Fatalf("%s events = %+v; want one alert", diskGuardContainedEventKind, alerts)
+	}
+}
+
+// #3135 review: a containment failure whose fenced transition loses (the row
+// is no longer the running lifecycle the caller settles) alerts nobody: the
+// review is not failed.
+func TestAContainmentFailureThatLosesItsTransitionAlertsNobody3135(t *testing.T) {
+	f, _ := diskRoutedAnySandboxFixture(t, nil)
+	containReviews(t, f)
+	// The row is queued, so the running -> failed transition matches nothing.
+	if err := f.worker.finishAdmittedReviewJob(f.ctx, f.job, workflow.JobFailed, errors.New("resolve remote source worktree: exit status 128")); err != nil {
+		t.Fatal(err)
+	}
+	job, _, events := f.reload(t)
+	if job.State != string(workflow.JobQueued) || hasEventKind(events, diskGuardContainedEventKind) || hasEventKind(events, string(workflow.JobFailed)) {
+		t.Fatalf("state=%s events=%+v; want still queued with no failure and no containment alert", job.State, events)
+	}
+}
+
+// #3135 review: the E2B retry is authorised only once the AnySandbox
+// sandbox is gone. A failed teardown, or a ledger still holding a billing
+// attempt of the generation, keeps the ordinary undo and allocates nothing on
+// E2B.
+func TestADiskRoutedSetupFailureIsNotRetriedOnE2BWhileTheSandboxMayLive3135(t *testing.T) {
+	t.Run("teardown fails", func(t *testing.T) {
+		f, providers := diskRoutedAnySandboxFixture(t, lizardUploadFailure())
+		leaky := &leakySandboxBackend{remoteReviewProbeBackend: f.backend}
+		f.worker.ExecutionBackendFactory = func(_ execbackend.Backend, cfg config.RemoteExecConfig) (execbackend.ExecutionBackend, error) {
+			*providers = append(*providers, cfg.Provider)
+			return leaky, nil
+		}
+		f.run(t)
+		if leaky.destroyCalls == 0 {
+			t.Fatal("the failed sandbox was never torn down")
+		}
+		assertNotRetriedOnE2B(t, f)
+	})
+	t.Run("ledger holds the attempt", func(t *testing.T) {
+		f, providers := diskRoutedAnySandboxFixture(t, lizardUploadFailure())
+		// A ledger reserves the attempt at Provision; this one is never
+		// settled, as when teardown left the sandbox's row held.
+		held := &heldAttemptBackend{remoteReviewProbeBackend: f.backend, store: f.store}
+		f.worker.ExecutionBackendFactory = func(_ execbackend.Backend, cfg config.RemoteExecConfig) (execbackend.ExecutionBackend, error) {
+			*providers = append(*providers, cfg.Provider)
+			return held, nil
+		}
+		f.run(t)
+		if f.backend.provisionCalls != 1 {
+			t.Fatalf("provision calls = %d; want 1", f.backend.provisionCalls)
+		}
+		assertNotRetriedOnE2B(t, f)
+	})
+}
+
+// heldAttemptBackend reserves its attempt in the cost ledger when it
+// provisions, then fails setup and never settles the row.
+type heldAttemptBackend struct {
+	*remoteReviewProbeBackend
+	store *db.Store
+}
+
+func (b *heldAttemptBackend) Provision(ctx context.Context, scope execbackend.JobScope) (*execbackend.Instance, error) {
+	if err := b.store.ReserveExecBackendAttempt(ctx, db.ExecBackendAttemptReservation{
+		ExecBackendAttemptKey: db.ExecBackendAttemptKey{JobID: scope.JobID, Attempt: scope.Attempt, LifecycleGeneration: scope.LifecycleGeneration},
+		Provider:              config.RemoteExecProviderAnySandbox, DaemonFencingToken: "test-fence", BootID: "test-boot",
+		TTLExpiresAt: time.Now().UTC().Add(time.Minute), CostReservedUSD: 1,
+	}, db.ExecBackendCostCap{Configured: true, MaxReservedUSD: 25, PerAttemptUSD: 1}); err != nil {
+		return nil, err
+	}
+	return b.remoteReviewProbeBackend.Provision(ctx, scope)
+}
+
+func assertNotRetriedOnE2B(t *testing.T, f *remoteReviewAdmissionFixture) {
+	t.Helper()
+	f.assertWaitingLocallyAgain(t)
+	_, payload, events := f.reload(t)
+	if payload.ExecProviderFallback != "" || hasEventKind(events, remoteReviewProviderFallbackEventKind) {
+		t.Fatalf("fallback=%q events=%+v; want no E2B retry", payload.ExecProviderFallback, events)
+	}
+}
+
+// leakySandboxBackend provisions a sandbox whose setup then fails, and whose
+// teardown the provider refuses.
+type leakySandboxBackend struct {
+	*remoteReviewProbeBackend
+	destroyCalls int
+}
+
+func (b *leakySandboxBackend) Provision(ctx context.Context, scope execbackend.JobScope) (*execbackend.Instance, error) {
+	_, err := b.remoteReviewProbeBackend.Provision(ctx, scope)
+	return &execbackend.Instance{ID: "sbx-leaky"}, err
+}
+
+func (b *leakySandboxBackend) Destroy(context.Context, *execbackend.Instance) error {
+	b.destroyCalls++
+	return errors.New("DELETE sandbox: context deadline exceeded")
+}
+
+// containReviews sets review containment: a threshold larger than the
+// fixture's 500 GB filesystem.
+func containReviews(t *testing.T, f *remoteReviewAdmissionFixture) {
+	t.Helper()
 	contents, err := os.ReadFile(f.paths.ConfigFile)
 	if err != nil {
 		t.Fatal(err)
@@ -159,18 +284,6 @@ func TestADiskRoutedReviewUnderContainmentFailsInsteadOfWaitingForever3135(t *te
 	}
 	if err := os.WriteFile(f.paths.ConfigFile, []byte(contained), 0o600); err != nil {
 		t.Fatal(err)
-	}
-	f.run(t)
-	job, payload, events := f.reload(t)
-	if job.State != string(workflow.JobFailed) {
-		t.Fatalf("state = %s; want failed, not queued waiting for local disk that never qualifies", job.State)
-	}
-	if payload.DiskGuardRouteDeclined {
-		t.Fatal("the contained review was also declined to local")
-	}
-	if contained := eventsOfKind(events, diskGuardContainedEventKind); len(contained) != 1 ||
-		!strings.Contains(contained[0].Message, "remote_reviews_below_bytes=1000000000000000000") {
-		t.Fatalf("%s events = %+v; want one naming the threshold", diskGuardContainedEventKind, contained)
 	}
 }
 

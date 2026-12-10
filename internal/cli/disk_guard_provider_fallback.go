@@ -2,9 +2,9 @@ package cli
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/gitmoot/gitmoot/internal/config"
@@ -14,48 +14,62 @@ import (
 	"github.com/gitmoot/gitmoot/internal/workflow"
 )
 
-// diskGuardContainedEventKind records a disk-guard-routed review that failed
-// before its remote run started and was failed instead of waiting locally,
-// because local disk can never qualify (#3135).
+// diskGuardContainedEventKind claims the one alert to the requester of a
+// disk-guard-routed review that failed rather than waiting for local disk that
+// can never run it (#3135).
 const diskGuardContainedEventKind = "disk_guard_route_contained"
 
 // requeueDiskGuardReviewOnE2B is the pre-run counterpart of
 // requeueRemoteReviewOnE2B (#3135): a review the disk guard moved to
-// AnySandbox, admitted (running), whose sandbox setup the provider failed
-// before the reviewer started, is requeued once as a new lifecycle generation
-// pinned to E2B instead of being undone to wait for local disk. Nothing of the
-// review ran, so the retry repeats no work; the fallback is recorded, so a
-// second failure, on E2B, takes the ordinary undo. It reports whether it
-// requeued the job.
-func (w jobWorker) requeueDiskGuardReviewOnE2B(ctx context.Context, job db.Job, cause error) bool {
+// AnySandbox, admitted, whose sandbox setup the provider failed before the
+// reviewer started, is requeued once as a new lifecycle generation pinned to
+// E2B instead of being undone to wait for local disk. Nothing of the review
+// ran, so the retry repeats no work; the fallback is recorded, so a second
+// failure, on E2B, takes the ordinary undo.
+//
+// The admitted pre-delivery path calls it before it settles the failure, so a
+// requeue publishes no result for this lifecycle. teardown destroys the failed
+// sandbox first: the retry is authorised only once teardown succeeded and the
+// cost ledger holds no billing attempt of this generation, so E2B capacity is
+// never allocated while the AnySandbox sandbox may still be live. It reports
+// whether it requeued the job.
+func (w jobWorker) requeueDiskGuardReviewOnE2B(ctx context.Context, job db.Job, cause error, teardown func() error) (bool, error) {
+	// The stored row, not the caller's snapshot: pre-delivery steps persist
+	// fields the requeued payload must keep.
+	latest, err := w.Store.GetJob(ctx, job.ID)
+	if err != nil {
+		return false, err
+	}
+	if latest.State != string(workflow.JobRunning) || latest.LifecycleGeneration != job.LifecycleGeneration {
+		return false, nil
+	}
+	job = latest
 	payload, err := daemonJobPayload(job)
-	if err != nil || !payload.DiskGuardRouted || strings.TrimSpace(payload.ExecProvider) != config.RemoteExecProviderAnySandbox {
-		return false
+	if err != nil {
+		return false, err
+	}
+	if !payload.DiskGuardRouted || payload.ExecProviderFallback != "" ||
+		strings.TrimSpace(payload.ExecProvider) != config.RemoteExecProviderAnySandbox {
+		return false, nil
 	}
 	if backend, _ := payload.ExecBackendOverride(); strings.TrimSpace(backend) != string(execbackend.Remote) {
-		return false
+		return false, nil
 	}
 	reason, ok := remoteProviderFailedBeforeRun(cause)
-	if !ok {
-		return false
+	if !ok || teardown() != nil {
+		return false, nil
 	}
-	lost := pinProviderFallback(&payload)
-	// The prompt was never delivered: the retry is a plain first run.
-	payload.BlockerPreDelivery = true
-	encoded, err := json.Marshal(payload)
+	attempts, err := w.Store.ListExecBackendAttemptsForJob(ctx, job.ID)
 	if err != nil {
-		return false
+		return false, err
 	}
-	message := providerFallbackMessage(job, lost, reason, cause.Error())
-	moved, err := w.Store.TransitionJobStatePayloadWithEventAtGeneration(ctx, job.ID, string(workflow.JobRunning),
-		job.LifecycleGeneration, string(workflow.JobQueued), string(encoded),
-		db.JobEvent{JobID: job.ID, Kind: remoteReviewProviderFallbackEventKind, Message: message})
-	if err != nil || !moved {
-		return false
+	for _, attempt := range attempts {
+		if attempt.LifecycleGeneration == job.LifecycleGeneration && slices.Contains(db.ExecBackendBillingStates, attempt.State) {
+			return false, nil
+		}
 	}
-	writeLine(w.Stdout, "job %s: %s", job.ID, message)
-	emitDaemonTerminalEvent(ctx, w.eventSink(), w.Store, job.ID, daemonTerminalDeferred, string(workflow.JobQueued), message)
-	return true
+	// The prompt was never delivered: the retry is a plain first run.
+	return w.requeueOnE2B(ctx, job, payload, reason, cause.Error(), true)
 }
 
 // remoteProviderFailedBeforeRun reports the provider's classification when a
@@ -83,32 +97,62 @@ func remoteProviderFailedBeforeRun(cause error) (string, bool) {
 	return "", false
 }
 
-// diskGuardLocalReviewsNeverQualify reports whether the configured review
-// threshold exceeds the size of the filesystem it measures, so free space can
-// never reach it and a review left waiting for local disk would wait forever
-// (#3135: review containment sets remote_reviews_below_bytes = 1e18). It also
-// returns the reason, for the failure the review gets instead.
-func (w jobWorker) diskGuardLocalReviewsNeverQualify() (string, bool) {
+// diskGuardContainedError is the cause a disk-guard-routed review fails with
+// when undoing its route would leave it waiting for local disk that can never
+// run it (#3135). The reason rides in the failure's own fenced event, and the
+// requester is alerted only after that transition commits.
+type diskGuardContainedError struct {
+	reason string
+	err    error
+}
+
+func (e *diskGuardContainedError) Error() string {
+	return "the review fails instead of waiting: " + e.reason + ": " + e.err.Error()
+}
+
+func (e *diskGuardContainedError) Unwrap() error { return e.err }
+
+// diskGuardContainedCause returns cause wrapped in a diskGuardContainedError
+// when undone, the payload undoing the route would store, declines the review
+// to local disk while the configured review threshold exceeds the size of the
+// filesystem it measures: free space can never reach it, so the review would
+// wait forever (review containment sets remote_reviews_below_bytes = 1e18).
+// Otherwise it returns nil.
+func (w jobWorker) diskGuardContainedCause(undone workflow.JobPayload, cause error) error {
+	if !undone.DiskGuardRouteDeclined {
+		return nil
+	}
 	paths, err := diskGuardPaths(w)
 	if err != nil {
-		return "", false
+		return nil
 	}
 	evaluation := evaluateConfiguredDiskGuard(paths)
 	if !evaluation.Policy.Enabled || evaluation.Err != nil || !evaluation.Policy.RemoteReviews ||
 		evaluation.Usage.TotalBytes == 0 || evaluation.Policy.RemoteReviewsBelowBytes <= evaluation.Usage.TotalBytes {
-		return "", false
+		return nil
 	}
-	return fmt.Sprintf("local disk can never run it: [disk_guard] remote_reviews_below_bytes=%d exceeds the %d-byte filesystem at %s",
-		evaluation.Policy.RemoteReviewsBelowBytes, evaluation.Usage.TotalBytes, evaluation.Path), true
+	return &diskGuardContainedError{
+		reason: fmt.Sprintf("local disk can never run it, because [disk_guard] remote_reviews_below_bytes=%d exceeds the %d-byte filesystem at %s",
+			evaluation.Policy.RemoteReviewsBelowBytes, evaluation.Usage.TotalBytes, evaluation.Path),
+		err: cause,
+	}
 }
 
-// recordDiskGuardContained records why a disk-guard-routed review is failed
-// rather than left waiting for local disk, and alerts its requester once.
-func (w jobWorker) recordDiskGuardContained(ctx context.Context, job db.Job, reason string, cause error) {
+// alertDiskGuardContained tells the requester, once, why a review whose
+// failure has committed with a diskGuardContainedError failed.
+func (w jobWorker) alertDiskGuardContained(ctx context.Context, jobID string, cause error) {
+	var contained *diskGuardContainedError
+	if !errors.As(cause, &contained) {
+		return
+	}
+	job, err := w.Store.GetJob(ctx, jobID)
+	if err != nil {
+		return
+	}
 	payload, err := daemonJobPayload(job)
 	if err != nil {
 		return
 	}
 	diskGuardAlert(ctx, w, job, payload, diskGuardContainedEventKind,
-		fmt.Sprintf("The remote run of this review did not start, and it fails instead of waiting because %s. Cause: %s", reason, cause.Error()))
+		fmt.Sprintf("The remote run of this review did not start, and it fails instead of waiting because %s. Cause: %s", contained.reason, contained.err.Error()))
 }
