@@ -383,9 +383,11 @@ notification state:
 
 So "delivered" is `submitted`, and "deferred" is a `queued` message whose
 reason ends in "notification deferred": delivery is waiting until the recipient
-can take it (a pane in a state other than idle/working is named, e.g. `state blocked`). After 15 minutes undelivered,
-the sender of a role message gets one notice of the wait and reason; for system wakes (awaited facts, events)
-the seat's org parent gets it instead. An omp add-on names the gate branch, e.g. `dialog (no_tui_handle)`, and admits an idle pane after 10 minutes
+can take it (a pane in a state other than idle/working is named, e.g. `state blocked`). After 3 minutes undelivered,
+the sender of a role message gets one notice of the wait and reason (e.g. `notification deferred: draft` or `dialog`),
+and so does the role set as `[org] held_wake_watcher` (optional; never about a message it sent or one sent to it;
+a name that is not a registered role is skipped with a daemon log line). For system wakes (awaited facts, events)
+the seat's org parent is told instead, after 15 minutes. An omp add-on names the gate branch, e.g. `dialog (no_tui_handle)`, and admits an idle pane after 10 minutes
 without operator input. If a wake stays stuck, ask the recipient's coordinator to check the pane.
 
 Read your inbox when you start or resume, and keep message ids in handoffs.

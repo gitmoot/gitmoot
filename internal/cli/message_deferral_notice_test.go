@@ -5,11 +5,13 @@ import (
 	"database/sql"
 	"fmt"
 	"io"
+	"os"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/gitmoot/gitmoot/internal/cockpit"
+	"github.com/gitmoot/gitmoot/internal/config"
 	"github.com/gitmoot/gitmoot/internal/db"
 	"github.com/gitmoot/gitmoot/internal/org"
 )
@@ -36,7 +38,24 @@ type deferralNoticeFixture struct {
 
 func newDeferralNoticeFixture(t *testing.T, workerPane string) deferralNoticeFixture {
 	t.Helper()
-	store, sink, wake, home := replyWakeTestHarness(t, []replyWakeTestRole{{"owner", "w1:p1"}, {"worker", workerPane}})
+	return newDeferralNoticeFixtureWith(t, workerPane, nil, "")
+}
+
+// newDeferralNoticeFixtureWith adds extra roles to the registry (unbound, so
+// their notice wakes stay pending) and prepends orgSection, a raw [org] block.
+func newDeferralNoticeFixtureWith(t *testing.T, workerPane string, extra []replyWakeTestRole, orgSection string) deferralNoticeFixture {
+	t.Helper()
+	store, sink, wake, home := replyWakeTestHarness(t, append([]replyWakeTestRole{{"owner", "w1:p1"}, {"worker", workerPane}}, extra...))
+	if orgSection != "" {
+		path := config.PathsForHome(home).ConfigFile
+		roles, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, append([]byte(orgSection), roles...), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	snapshot := org.Snapshot{
 		States:       map[string]org.RoleLiveState{"worker": {State: org.StateIdle}},
 		PaneBindings: map[string]org.PaneBinding{},
@@ -121,10 +140,12 @@ func (f deferralNoticeFixture) notices() []db.Message {
 	return out
 }
 
-// #2574: a message whose wake stays undelivered past the threshold earns its
-// sender exactly one system notice naming the message, recipient, wait and
-// current reason; nothing before the threshold and nothing on later passes.
-// "runtime busy" is the 11 Nov incident: an idle OMP add-on deferring as busy.
+// #2574, #3136: a message whose wake stays undelivered past the three-minute
+// threshold earns its sender exactly one system notice naming the message,
+// recipient, wait and current reason; nothing before the threshold and
+// nothing on later passes. "runtime busy" is the 11 Nov incident: an idle OMP
+// add-on deferring as busy. "draft" and "dialog" are #3136: a seven-minute
+// hold behind a sign-in prompt told the sender nothing.
 func TestMessageDeferralNoticeTellsTheSenderOnce(t *testing.T) {
 	for _, test := range []struct {
 		name   string
@@ -139,6 +160,22 @@ func TestMessageDeferralNoticeTellsTheSenderOnce(t *testing.T) {
 			},
 			reason: "notification deferred: busy",
 		},
+		{
+			name: "operator draft",
+			setup: func(f deferralNoticeFixture) {
+				f.bindWorker()
+				f.wake.promptErr = &cockpit.NotificationDeferred{Reason: "draft"}
+			},
+			reason: "notification deferred: draft",
+		},
+		{
+			name: "sign-in dialog",
+			setup: func(f deferralNoticeFixture) {
+				f.bindWorker()
+				f.wake.promptErr = &cockpit.NotificationDeferred{Reason: "dialog"}
+			},
+			reason: "notification deferred: dialog",
+		},
 		{name: "recipient offline", setup: func(deferralNoticeFixture) {}, reason: deferralNoticeOfflineReason},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -146,22 +183,22 @@ func TestMessageDeferralNoticeTellsTheSenderOnce(t *testing.T) {
 			test.setup(f)
 			message, createdAt := f.send("owner", "worker")
 
-			f.tick(createdAt.Add(5 * time.Minute))
+			f.tick(createdAt.Add(2 * time.Minute))
 			if row := f.wakeRow(message); row.state != db.WakeOutboxStatePending || row.lastError != test.reason {
-				t.Fatalf("wake row after 5m = %+v, want pending with %q", row, test.reason)
+				t.Fatalf("wake row after 2m = %+v, want pending with %q", row, test.reason)
 			}
 			if notices := f.notices(); len(notices) != 0 {
 				t.Fatalf("notices before the threshold = %+v, want none", notices)
 			}
 
-			f.tick(createdAt.Add(16 * time.Minute))
+			f.tick(createdAt.Add(4 * time.Minute))
 			notices := f.notices()
 			if len(notices) != 1 || notices[0].Recipient != "owner" {
-				t.Fatalf("notices after 16m = %+v, want one to the sender", notices)
+				t.Fatalf("notices after 4m = %+v, want one to the sender", notices)
 			}
 			for _, want := range []string{
 				fmt.Sprintf("Your message %d to worker", message.ID),
-				"waited 16m undelivered",
+				"waited 4m undelivered",
 				"Current reason: " + test.reason + ".",
 				"stays queued and gitmoot keeps retrying",
 				"ask worker's coordinator to check the pane",
@@ -171,7 +208,8 @@ func TestMessageDeferralNoticeTellsTheSenderOnce(t *testing.T) {
 				}
 			}
 
-			f.tick(createdAt.Add(17 * time.Minute))
+			f.tick(createdAt.Add(5 * time.Minute))
+			f.tick(createdAt.Add(16 * time.Minute))
 			f.tick(createdAt.Add(30 * time.Minute))
 			if notices := f.notices(); len(notices) != 1 {
 				t.Fatalf("notices after later passes = %+v, want still one", notices)
@@ -198,7 +236,7 @@ func TestMessageDeferralNoticeSkips(t *testing.T) {
 			name: "delivered", workerPane: "agent:worker",
 			setup: func(t *testing.T, f deferralNoticeFixture) (db.Message, time.Time) {
 				message, createdAt := f.send("owner", "worker")
-				f.tick(createdAt.Add(5 * time.Minute))
+				f.tick(createdAt.Add(2 * time.Minute))
 				if row := f.wakeRow(message); row.lastError != deferralNoticeOfflineReason {
 					t.Fatalf("wake row before binding = %+v, want held offline", row)
 				}
