@@ -926,7 +926,13 @@ func LoadReviewConfig(paths Paths) (ReviewConfig, error) {
 			continue
 		}
 		key, value := item.key, item.value
-		if invalidBackgroundVeto && keyTextNames(key, backgroundPathsKey) {
+		if item.structural {
+			key = item.field
+			if item.dotted {
+				value = unreadableTOMLValue
+			}
+		}
+		if invalidBackgroundVeto && keyTextNames(item.key, backgroundPathsKey) {
 			// A background_paths setting this reading found in a review
 			// table of a file TOML rejects cannot be read, so the carry is
 			// refused as for any unreadable review setting. Only the

@@ -214,6 +214,42 @@ func TestAChecksRouteReplacesTheDefaultWhileItLastsAndRestoresItsGates(t *testin
 	keptDefault("route removed", restored)
 }
 
+// A review already remote when a merged-tree route reached it keeps that
+// upload boundary while the route stays enabled (#3105): removing only the
+// upload settings refuses it, as base refused a fixed route, instead of
+// rerouting it with no upload policy.
+func TestAnAlreadyRemoteReviewKeepsItsUploadBoundaryWhileTheRouteStays(t *testing.T) {
+	f := remoteReviewDefaultFixture(t, "", nil)
+	payload := f.diskGuardRoute(t)
+	appendConfig(t, f.paths, "\n[repos.\"owner/repo\".review]\nchecks_backend = \"remote\"\nchecks_upload = \"merged-tree\"\nchecks_upload_exclude = [\"secrets/**\"]\n")
+	routeQueuedReviewChecks(f.ctx, f.worker, []db.Job{f.job})
+	stored, err := f.store.GetJob(f.ctx, f.job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if payload, err = daemonJobPayload(stored); err != nil || !payload.ReviewChecksRouteKeptBackend || payload.ReviewChecksUpload != config.ReviewChecksUploadMergedTree {
+		t.Fatalf("route enabled: %+v %v, want a kept-backend merged-tree route", payload, err)
+	}
+	contents, err := os.ReadFile(f.paths.ConfigFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	edited := strings.Replace(string(contents), "checks_upload = \"merged-tree\"\nchecks_upload_exclude = [\"secrets/**\"]\n", "", 1)
+	if edited == string(contents) {
+		t.Fatal("fixture upload policy not found")
+	}
+	if err := os.WriteFile(f.paths.ConfigFile, []byte(edited), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, rerouted, _, err := f.worker.routeReviewChecks(f.ctx, stored, payload)
+	if err == nil || !strings.Contains(err.Error(), "no longer sets") {
+		t.Fatalf("upload removed: err %v, want the review refused", err)
+	}
+	if rerouted.ReviewChecksUpload != config.ReviewChecksUploadMergedTree || len(rerouted.ReviewChecksUploadExclude) != 1 {
+		t.Fatalf("upload removed: policy rewritten to %q %v", rerouted.ReviewChecksUpload, rerouted.ReviewChecksUploadExclude)
+	}
+}
+
 // An E2B pin keeps the review on E2B, and a checks route enabled and removed
 // while it waits gives its admission gates back as it does for the default.
 func TestAnE2BPinnedReviewGetsItsGatesBackWhenATemporaryRouteGoes(t *testing.T) {

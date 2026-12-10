@@ -2,6 +2,8 @@ package config
 
 import (
 	"bytes"
+	"encoding/json"
+	"strconv"
 	"strings"
 
 	"github.com/BurntSushi/toml"
@@ -12,8 +14,9 @@ import (
 // reviewTOML is the config file parsed as TOML once, for the review loader
 // and the background_paths reader alike.
 type reviewTOML struct {
-	// decoded is the full decode, set when err is nil.
+	// decoded is the full decode and meta its metadata, set when err is nil.
 	decoded map[string]any
+	meta    toml.MetaData
 	// doc is the structural parse, set when err and docErr are nil.
 	doc *tomledit.Document
 	// lenient is tomledit's parse of a file the full decode rejected, when
@@ -34,7 +37,7 @@ type reviewTOML struct {
 func parseReviewTOML(content []byte) reviewTOML {
 	var file reviewTOML
 	doc, docErr := tomledit.Parse(bytes.NewReader(content))
-	if _, file.err = toml.Decode(string(content), &file.decoded); file.err != nil {
+	if file.meta, file.err = toml.Decode(string(content), &file.decoded); file.err != nil {
 		invalid := reviewTOML{err: file.err}
 		if docErr == nil {
 			invalid.lenient = doc
@@ -147,18 +150,29 @@ type reviewConfigItem struct {
 	// false for a line in a section that assigns nothing.
 	key, value string
 	assigns    bool
+	// structural is true for an item TOML's own boundaries delimit. Only
+	// its key is decoded as a TOML key: a fallback line may be text inside
+	// a string, and a quoted key there must not become a setting (#3109).
+	// field is then the decoded first segment of the key, and dotted is
+	// true when the key has more segments: the field is then a table, which
+	// no review setting takes, so the loader refuses it rather than ignore it.
+	structural bool
+	field      string
+	dotted     bool
 }
 
 // reviewConfigItems splits content into the headers and assignments the
 // review loader reads. A valid TOML file is split at TOML's own boundaries:
 // a multi-line string or array is one value, so text inside it is never read
-// as a header or an assignment (#3090). A file without a structural parse
-// (invalid, or valid TOML tomledit rejects) keeps the line-by-line reading
-// the loader has always given it, so one typo does not reset every review
-// setting; the decode's level cross-check still applies to a valid one.
+// as a header or an assignment (#3090). An invalid file keeps the
+// line-by-line reading the loader has always given it, so one typo does not
+// reset every review setting.
 func reviewConfigItems(content []byte, file reviewTOML) []reviewConfigItem {
 	if file.doc != nil {
 		return tomlReviewConfigItems(file.doc)
+	}
+	if file.decoded != nil {
+		return decodedReviewConfigItems(content, file)
 	}
 	var items []reviewConfigItem
 	for _, raw := range strings.Split(string(content), "\n") {
@@ -176,6 +190,156 @@ func reviewConfigItems(content []byte, file reviewTOML) []reviewConfigItem {
 	return items
 }
 
+// unreadableTOMLValue stands for a decoded value none of the loader's field
+// parsers takes (a table, a float, a mixed array), so the field refuses it.
+const unreadableTOMLValue = "<TOML value of a type no review setting takes>"
+
+// decodedReviewConfigItems reads valid TOML that tomledit rejects from its
+// decode alone (#3109): every review table opened by its own header, in
+// heading order, with its decoded fields, so no text inside a string sets a
+// scope or a value. A field holds its canonical value, or unreadableTOMLValue
+// when the loader cannot read its type. As on the structural path, an inline
+// or dotted-key review table is not a review table.
+func decodedReviewConfigItems(content []byte, file reviewTOML) []reviewConfigItem {
+	// Each review table's direct fields, in the order the decode met them.
+	fields := map[string][]string{}
+	seen := map[string]bool{}
+	for _, key := range file.meta.Keys() {
+		path := reviewTablePath(key)
+		if path == nil || len(key) == len(path) {
+			continue
+		}
+		id := path.String()
+		if field := key[len(path)]; !seen[id+"\x00"+field] {
+			seen[id+"\x00"+field] = true
+			fields[id] = append(fields[id], field)
+		}
+	}
+	var items []reviewConfigItem
+	for _, heading := range tomlHeadingLines(string(content)) {
+		md, err := toml.Decode(heading, new(map[string]any))
+		if err != nil || len(md.Keys()) == 0 {
+			// An array-of-tables heading [[...]] names no review table.
+			continue
+		}
+		path := md.Keys()[0]
+		if p := reviewTablePath(path); p == nil || len(p) != len(path) {
+			continue
+		}
+		table := decodedTable(file.decoded, path)
+		if table == nil {
+			continue
+		}
+		header := "[review]"
+		if len(path) == 3 {
+			header = "[repos." + jsonQuote(path[1]) + ".review]"
+		}
+		items = append(items, reviewConfigItem{header: true, line: header})
+		for _, field := range fields[path.String()] {
+			value, ok := canonicalGoValue(table[field])
+			if !ok {
+				value = unreadableTOMLValue
+			}
+			items = append(items, reviewConfigItem{key: field, value: value, assigns: true})
+		}
+	}
+	return items
+}
+
+// reviewTablePath is the review table key belongs to or is ([review] or
+// [repos."owner/repo".review]), or nil.
+func reviewTablePath(key toml.Key) toml.Key {
+	switch {
+	case len(key) >= 1 && key[0] == "review":
+		return key[:1]
+	case len(key) >= 3 && key[0] == "repos" && key[2] == "review":
+		return key[:3]
+	}
+	return nil
+}
+
+// tomlHeadingLines returns the table headings of a valid TOML document, in
+// order, each as its line without a trailing comment: a '[' that starts a
+// line outside every string, comment and value. Text inside a string, a
+// multi-line array or a multi-line inline table is never a heading.
+func tomlHeadingLines(content string) []string {
+	var headings []string
+	depth := 0    // open [ and { of values
+	quote := ""   // the open string's delimiter: ", ', """ or '''
+	blank := true // only whitespace since the line started
+	for i := 0; i < len(content); {
+		c := content[i]
+		if quote != "" {
+			switch {
+			case c == '\\' && quote[0] == '"':
+				i += 2
+			case strings.HasPrefix(content[i:], quote):
+				// A multi-line string may end with up to two more quote
+				// characters that belong to its content.
+				end := i + len(quote)
+				for len(quote) == 3 && end < len(content) && end-i < 5 && content[end] == quote[0] {
+					end++
+				}
+				i, quote = end, ""
+			default:
+				i++
+			}
+			continue
+		}
+		switch {
+		case c == '\n':
+			blank = true
+			i++
+			continue
+		case c == ' ' || c == '\t' || c == '\r':
+			i++
+			continue
+		case c == '#':
+			for i < len(content) && content[i] != '\n' {
+				i++
+			}
+			continue
+		case c == '[' && depth == 0 && blank:
+			end := strings.IndexByte(content[i:], '\n')
+			if end < 0 {
+				end = len(content) - i
+			}
+			headings = append(headings, strings.TrimSpace(stripConfigComment(content[i:i+end])))
+			i += end
+			continue
+		case c == '"' || c == '\'':
+			quote = string(c)
+			if strings.HasPrefix(content[i:], strings.Repeat(quote, 3)) {
+				quote = strings.Repeat(quote, 3)
+			}
+			i += len(quote)
+		case c == '[' || c == '{':
+			depth++
+			i++
+		case c == ']' || c == '}':
+			depth--
+			i++
+		default:
+			i++
+		}
+		blank = false
+	}
+	return headings
+}
+
+// decodedTable is the decoded table at path, or nil when path names none.
+func decodedTable(root map[string]any, path toml.Key) map[string]any {
+	table := root
+	for _, segment := range path {
+		next, ok := table[segment].(map[string]any)
+		if !ok {
+			return nil
+		}
+		table = next
+	}
+	return table
+}
+
 func tomlReviewConfigItems(doc *tomledit.Document) []reviewConfigItem {
 	var items []reviewConfigItem
 	add := func(section *tomledit.Section) {
@@ -184,7 +348,7 @@ func tomlReviewConfigItems(doc *tomledit.Document) []reviewConfigItem {
 			if !ok {
 				continue
 			}
-			items = append(items, reviewConfigItem{key: kv.Name.String(), value: kv.Value.String(), assigns: true})
+			items = append(items, reviewConfigItem{key: kv.Name.String(), value: canonicalTOMLValue(kv.Value.String()), assigns: true, structural: true, field: kv.Name[0], dotted: len(kv.Name) > 1})
 		}
 	}
 	add(doc.Global)
@@ -196,4 +360,57 @@ func tomlReviewConfigItems(doc *tomledit.Document) []reviewConfigItem {
 		add(section)
 	}
 	return items
+}
+
+// canonicalTOMLValue renders a value that TOML decodes to a string, or to an
+// array of strings, in the one quoting the loader's own parsers read exactly:
+// JSON quoting, which is both a Go and a TOML basic string. So a triple-quoted
+// literal or a literal ending in a backslash means what TOML says (#3109). Any other
+// value is kept as written.
+func canonicalTOMLValue(text string) string {
+	var decoded struct {
+		V any `toml:"v"`
+	}
+	if _, err := toml.Decode("v = "+text, &decoded); err != nil {
+		return text
+	}
+	if canonical, ok := canonicalGoValue(decoded.V); ok {
+		return canonical
+	}
+	return text
+}
+
+// canonicalGoValue renders a decoded string, array of strings, boolean or
+// integer as the loader's parsers read it; ok is false for any other value.
+func canonicalGoValue(v any) (string, bool) {
+	switch v := v.(type) {
+	case string:
+		return jsonQuote(v), true
+	case bool:
+		return strconv.FormatBool(v), true
+	case int64:
+		return strconv.FormatInt(v, 10), true
+	case []any:
+		parts := make([]string, 0, len(v))
+		for _, element := range v {
+			s, ok := element.(string)
+			if !ok {
+				return "", false
+			}
+			parts = append(parts, jsonQuote(s))
+		}
+		return "[" + strings.Join(parts, ", ") + "]", true
+	}
+	return "", false
+}
+
+// jsonQuote quotes s as JSON, which escapes every control character TOML
+// refuses in a basic string except DEL; DEL is escaped too, so the result
+// is always a valid TOML string (#3109).
+func jsonQuote(s string) string {
+	var out bytes.Buffer
+	encoder := json.NewEncoder(&out)
+	encoder.SetEscapeHTML(false)
+	_ = encoder.Encode(s) // a string always encodes
+	return strings.ReplaceAll(strings.TrimSuffix(out.String(), "\n"), "\x7f", `\u007f`)
 }

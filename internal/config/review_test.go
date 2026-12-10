@@ -187,6 +187,207 @@ remote_provider = "e2b"
 	}
 }
 
+// A quoted assignment key and a 'literal' string value are plain TOML
+// (#3106, #3107): a quoted pin keeps its repository on E2B, and literal
+// selectors choose AnySandbox and its router preference.
+func TestARemoteSelectorIsReadInEveryTOMLSpelling(t *testing.T) {
+	cfg, err := LoadReviewConfig(writeReviewConfig(t, `
+[review]
+remote_provider = 'anysandbox'
+remote_router_prefer = 'lizard'
+[repos."owner/pinned".review]
+"remote_provider" = "e2b"
+[repos."owner/literal-key".review]
+'remote_provider' = 'e2b'
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if provider, prefer, diag := cfg.RemoteReviewDefault("owner/unset"); provider != RemoteExecProviderAnySandbox || prefer != "lizard" || diag != nil {
+		t.Fatalf("literal fleet default = %q/%q (%v), want anysandbox/lizard", provider, prefer, diag)
+	}
+	for _, repo := range []string{"owner/pinned", "owner/literal-key"} {
+		if provider, prefer, diag := cfg.RemoteReviewDefault(repo); provider != "" || prefer != "" || diag != nil {
+			t.Fatalf("%s quoted pin resolved to %q/%q (%v), want E2B", repo, provider, prefer, diag)
+		}
+	}
+}
+
+// #3109 r1/r2: text inside a multi-line string is never a setting, so a quoted
+// selector there cannot override a repository's E2B pin, whether the file is
+// split at TOML's boundaries or read line by line (valid TOML tomledit
+// rejects, or invalid TOML); and string values mean what TOML says: a '#'
+// inside a literal is part of the value, a triple-quoted literal is a string,
+// and a literal ending in a backslash ends there.
+func TestStringContentsAreNeverRemoteSettings(t *testing.T) {
+	const pinned = `
+[review]
+remote_provider = "anysandbox"
+[repos."owner/pinned".review]
+remote_provider = "e2b"
+checks_upload_gate_command = """
+"remote_provider" = "anysandbox"
+"""
+[repos."owner/quoted".review]
+"remote_provider" = "e2b"
+`
+	const tomleditRejects = "[hooks]\nx = {\n  a = 1\n}\n"
+	for name, extra := range map[string]string{
+		"structural":              "",
+		"valid, tomledit rejects": tomleditRejects,
+		"invalid":                 "[hooks]\na = 1\na = 2\n",
+	} {
+		cfg, err := LoadReviewConfig(writeReviewConfig(t, pinned+extra))
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		repos := []string{"owner/pinned", "owner/quoted"}
+		if name == "invalid" {
+			// Main's plain line reading does not decode a quoted key in a
+			// file TOML rejects; only the string must not override the pin.
+			repos = repos[:1]
+		}
+		for _, repo := range repos {
+			if provider, prefer, diag := cfg.RemoteReviewDefault(repo); provider != "" || prefer != "" || diag != nil {
+				t.Fatalf("%s: %s pin resolved to %q/%q (%v), want E2B", name, repo, provider, prefer, diag)
+			}
+		}
+	}
+	for name, extra := range map[string]string{"structural": "", "valid, tomledit rejects": tomleditRejects} {
+		cfg, err := LoadReviewConfig(writeReviewConfig(t, "[review]\nremote_provider = '''anysandbox'''\n"+extra))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if provider, _, diag := cfg.RemoteReviewDefault("owner/unset"); provider != RemoteExecProviderAnySandbox || diag != nil {
+			t.Fatalf("%s: multi-line literal default = %q (%v), want anysandbox", name, provider, diag)
+		}
+		cfg, err = LoadReviewConfig(writeReviewChecksConfig(t, `[repos."owner/hash".review]
+checks_backend = "remote"
+checks_upload = "merged-tree"
+checks_upload_exclude = ['fixtures/case#1/', 'fixtures/end\', 'fixtures/other'] # exclusions
+`+extra))
+		if err != nil {
+			t.Fatal(err)
+		}
+		route, err := cfg.ChecksRoute("owner/hash")
+		if err != nil || strings.Join(route.UploadExclude, ",") != `fixtures/case#1,fixtures/end\,fixtures/other` {
+			t.Fatalf("%s: owner/hash route = %+v, %v; want three exclusions as TOML reads them", name, route, err)
+		}
+		// r4: a quoted upload key with an exclusion list the loader cannot
+		// read never enables an upload without its exclusions.
+		cfg, err = LoadReviewConfig(writeReviewChecksConfig(t, `[repos."owner/mixed".review]
+checks_backend = "remote"
+"checks_upload" = "merged-tree"
+"checks_upload_exclude" = ["secrets/**", 1]
+`+extra))
+		if err != nil {
+			t.Fatalf("%s: load: %v", name, err)
+		}
+		if route, routeErr := cfg.ChecksRoute("owner/mixed"); routeErr == nil || !strings.Contains(routeErr.Error(), "checks_upload_exclude") {
+			t.Fatalf("%s: owner/mixed route = %+v, %v; want the exclusion list refused", name, route, routeErr)
+		}
+		// r4: a bare selector line inside a string pins nothing.
+		cfg, err = LoadReviewConfig(writeReviewConfig(t, `[review]
+remote_provider = "anysandbox"
+[repos."owner/inherit".review]
+checks_upload_gate_command = """
+remote_provider = "e2b"
+"""
+`+extra))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if provider, _, diag := cfg.RemoteReviewDefault("owner/inherit"); provider != RemoteExecProviderAnySandbox || diag != nil {
+			t.Fatalf("%s: owner/inherit = %q (%v), want the fleet anysandbox", name, provider, diag)
+		}
+		// r5: a header-shaped line inside a string sets no scope, so the
+		// real safeguards after the string still apply.
+		cfg, err = LoadReviewConfig(writeReviewChecksConfig(t, `[repos."owner/guarded".review]
+checks_backend = "remote"
+checks_upload = "merged-tree"
+notes = """
+[repos."owner/guarded ".review]
+"""
+checks_upload_exclude = ["secrets/**"]
+checks_upload_gate_command = "/usr/local/bin/gate"
+`+extra))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if route, err := cfg.ChecksRoute("owner/guarded"); err != nil || strings.Join(route.UploadExclude, ",") != "secrets/**" || route.UploadGateCommand != "/usr/local/bin/gate" {
+			t.Fatalf("%s: owner/guarded route = %+v, %v; want both upload safeguards", name, route, err)
+		}
+		// r5 (#3126): an exclusion declared as a dotted table is refused,
+		// never read as no exclusions.
+		cfg, err = LoadReviewConfig(writeReviewChecksConfig(t, `[repos."owner/dotted".review]
+checks_backend = "remote"
+"checks_upload" = "merged-tree"
+checks_upload_exclude.paths = ["fixtures/private/**"]
+`+extra))
+		if err != nil {
+			t.Fatalf("%s: load: %v", name, err)
+		}
+		if route, routeErr := cfg.ChecksRoute("owner/dotted"); routeErr == nil || !strings.Contains(routeErr.Error(), "checks_upload_exclude") {
+			t.Fatalf("%s: owner/dotted route = %+v, %v; want the dotted exclusion refused", name, route, routeErr)
+		}
+		// An inline review table is not a review table on either valid
+		// path: the repository keeps the fleet default.
+		cfg, err = LoadReviewConfig(writeReviewConfig(t, `[review]
+remote_provider = "anysandbox"
+[repos."owner/inline"]
+review = { remote_provider = "e2b" }
+`+extra))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if provider, _, diag := cfg.RemoteReviewDefault("owner/inline"); provider != RemoteExecProviderAnySandbox || diag != nil {
+			t.Fatalf("%s: owner/inline = %q (%v), want the fleet anysandbox", name, provider, diag)
+		}
+		// r6: a heading inside a string opens no table, so it cannot make an
+		// inline review table count.
+		cfg, err = LoadReviewConfig(writeReviewConfig(t, `[review]
+remote_provider = "anysandbox"
+[repos."owner/inline2"]
+notes = """
+[repos."owner/inline2".review]
+"""
+review = { remote_provider = "e2b" }
+`+extra))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if provider, _, diag := cfg.RemoteReviewDefault("owner/inline2"); provider != RemoteExecProviderAnySandbox || diag != nil {
+			t.Fatalf("%s: owner/inline2 = %q (%v), want the fleet anysandbox", name, provider, diag)
+		}
+		// r6: review tables apply in heading order, whatever child table
+		// comes first: the later heading's gate wins, as on main.
+		cfg, err = LoadReviewConfig(writeReviewChecksConfig(t, `[repos."owner/order ".review.extra]
+x = 1
+[repos."owner/order".review]
+checks_backend = "remote"
+checks_upload = "merged-tree"
+checks_upload_gate_command = "/usr/local/bin/first-gate"
+[repos."owner/order ".review]
+checks_upload_gate_command = "/usr/local/bin/last-gate"
+`+extra))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if route, err := cfg.ChecksRoute("owner/order"); err != nil || route.UploadGateCommand != "/usr/local/bin/last-gate" {
+			t.Fatalf("%s: owner/order route = %+v, %v; want the later heading's gate", name, route, err)
+		}
+	}
+	// r3: a DEL inside an unrelated string of an invalid file is no
+	// background_paths declaration, as on main.
+	cfg, err := LoadReviewConfig(writeReviewConfig(t, "[hooks]\nnotes = [\"\\u007f background_paths\"]\na = 1\na = 2\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cfg.ReviewBackgroundPaths("owner/repo"); err != nil {
+		t.Fatalf("background_paths warning %v for a string that declares nothing", err)
+	}
+}
+
 // A typo in one repository's selector keeps that repository on E2B and is
 // reported for it alone (#3095 r1): it does not enter the load error, which
 // would reset every repository's review policy and remote admission. An
