@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -354,6 +355,7 @@ func showRun(args []string, stdout, stderr io.Writer, command, onlyType string) 
 	var payload workflow.JobPayload
 	var reason stuckReason
 	var reviewStatus reviewStatusDisplay
+	var attempts []reviewFallbackAttempt
 	if err := withStore(*home, func(store *db.Store) error {
 		var err error
 		job, err = store.GetJob(context.Background(), jobID)
@@ -372,6 +374,7 @@ func showRun(args []string, stdout, stderr io.Writer, command, onlyType string) 
 		}
 		reason = loadStuckReason(store, job)
 		reviewStatus = deriveReviewStatus(context.Background(), store, job, time.Now().UTC())
+		attempts = loadReviewFallbackAttempts(store, job.ID)
 		return nil
 	}); err != nil {
 		fmt.Fprintf(stderr, "%s: %v\n", command, err)
@@ -395,6 +398,8 @@ func showRun(args []string, stdout, stderr io.Writer, command, onlyType string) 
 			ReadOnlyWorktreeDiff:          payload.ReadOnlyWorktreeDiff,
 			ReadOnlyWorktreeDiffTruncated: payload.ReadOnlyWorktreeDiffTruncated,
 			ReadOnlyWorktreeDiffError:     payload.ReadOnlyWorktreeDiffError,
+			FallbackAttempts:              attempts,
+			PrimaryCause:                  reviewFallbackPrimaryCause(attempts),
 		}
 		if err := writeJSON(stdout, out); err != nil {
 			fmt.Fprintf(stderr, "%s: %v\n", command, err)
@@ -402,7 +407,7 @@ func showRun(args []string, stdout, stderr io.Writer, command, onlyType string) 
 		}
 		return 0
 	}
-	printJob(stdout, job, payload, reason, processActive, reviewStatus)
+	printJob(stdout, job, payload, reason, processActive, reviewStatus, attempts)
 	return 0
 }
 
@@ -424,6 +429,51 @@ type jobShowOutput struct {
 	ReadOnlyWorktreeDiff          string              `json:"read_only_worktree_diff,omitempty"`
 	ReadOnlyWorktreeDiffTruncated bool                `json:"read_only_worktree_diff_truncated,omitempty"`
 	ReadOnlyWorktreeDiffError     string              `json:"read_only_worktree_diff_error,omitempty"`
+	// FallbackAttempts are the review models this run gave up on, in order,
+	// each with the failure class that moved it on (#3070); PrimaryCause is
+	// the first one's class. The payload's blocker_class is only the latest.
+	FallbackAttempts []reviewFallbackAttempt `json:"fallback_attempts,omitempty"`
+	PrimaryCause     string                  `json:"primary_cause,omitempty"`
+}
+
+// reviewFallbackAttempt is one review model a run fell back from.
+type reviewFallbackAttempt struct {
+	Model string `json:"model"`
+	Class string `json:"class"`
+}
+
+// reviewModelFallbackPattern reads back the class and the abandoned model a
+// review_model_fallback event names. Its message is written by the operational
+// blocker deferral in job_blocker.go as "<class> on <model>; falling back to
+// review model ...".
+var reviewModelFallbackPattern = regexp.MustCompile(`^(\S+) on (\S*); falling back to review model `)
+
+// loadReviewFallbackAttempts lists a run's review model fallbacks in event
+// order. Like loadStuckReason it is best effort: a lookup error lists none.
+func loadReviewFallbackAttempts(store *db.Store, jobID string) []reviewFallbackAttempt {
+	events, err := store.ListJobEvents(context.Background(), jobID)
+	if err != nil {
+		return nil
+	}
+	var attempts []reviewFallbackAttempt
+	for _, event := range events {
+		if event.Kind != reviewModelFallbackEventKind {
+			continue
+		}
+		if match := reviewModelFallbackPattern.FindStringSubmatch(event.Message); match != nil {
+			attempts = append(attempts, reviewFallbackAttempt{Model: firstNonEmpty(match[2], "-"), Class: match[1]})
+		}
+	}
+	return attempts
+}
+
+// reviewFallbackPrimaryCause is the class of the first model a run fell back
+// from: the failure that started the fallbacks, not the latest one.
+func reviewFallbackPrimaryCause(attempts []reviewFallbackAttempt) string {
+	if len(attempts) == 0 {
+		return ""
+	}
+	return attempts[0].Class
 }
 
 // loadStuckReason derives a queued/blocked job's why-stuck reason from its full
@@ -1576,7 +1626,7 @@ func jobListPayload(job db.Job) (workflow.JobPayload, error) {
 	return payload, nil
 }
 
-func printJob(stdout io.Writer, job db.Job, payload workflow.JobPayload, reason stuckReason, processActive bool, reviewStatus reviewStatusDisplay) {
+func printJob(stdout io.Writer, job db.Job, payload workflow.JobPayload, reason stuckReason, processActive bool, reviewStatus reviewStatusDisplay, attempts []reviewFallbackAttempt) {
 	fmt.Fprintf(stdout, "id: %s\n", job.ID)
 	fmt.Fprintf(stdout, "state: %s\n", job.State)
 	if !reason.empty() {
@@ -1603,6 +1653,13 @@ func printJob(stdout io.Writer, job db.Job, payload workflow.JobPayload, reason 
 		model = "-"
 	}
 	fmt.Fprintf(stdout, "model: %s\n", model)
+	if len(attempts) > 0 {
+		fmt.Fprintf(stdout, "primary_cause: %s\n", reviewFallbackPrimaryCause(attempts))
+		fmt.Fprintln(stdout, "fallback_attempts:")
+		for i, attempt := range attempts {
+			fmt.Fprintf(stdout, "  %d. %s: %s\n", i+1, attempt.Model, attempt.Class)
+		}
+	}
 	if payload.WorkflowID != "" {
 		fmt.Fprintf(stdout, "campaign: %s\n", payload.WorkflowID)
 	}

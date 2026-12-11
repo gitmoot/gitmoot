@@ -154,6 +154,8 @@ func printReviewUsage(w io.Writer) {
 	fmt.Fprintln(w, "A quota failure also cools that model down for every review until the provider's reset")
 	fmt.Fprintln(w, "(15 minutes when it names none): queued reviews start on the next pool model, and a")
 	fmt.Fprintln(w, "fallback passes over cooling models (event review_model_cooldown_skip).")
+	fmt.Fprintln(w, "run show lists each model a review fell back from with its failure class, in order, and")
+	fmt.Fprintln(w, "names the first one's class primary_cause; payload blocker_class is only the latest.")
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "A request at a later head of a pull request with a saved verdict is a follow-up: it reviews")
 	fmt.Fprintln(w, "only the files whose own change (merge base to head) moved since that verdict, read against")
