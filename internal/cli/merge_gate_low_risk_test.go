@@ -175,7 +175,7 @@ func TestLowRiskReviewLevelRetriesAFailedStatusWrite(t *testing.T) {
 	// `gitmoot review level` run while the setting was briefly back posts L2
 	// over the gate's L3; the next poll restores L3.
 	gh.statuses = nil
-	gh.show(github.CommitStatusInput{SHA: lowRiskCLIHead, State: "success", Context: reviewLevelStatusContext, Description: "L2 background review"})
+	gh.show(github.CommitStatusInput{SHA: lowRiskCLIHead, State: "success", Context: workflow.GitmootReviewLevelContext, Description: "L2 background review"})
 	poll("L3 review before merge")
 	gh.statuses = nil
 	poll("")
@@ -238,7 +238,7 @@ func TestLowRiskReviewLevelSharedHeadShowsTheStrictestLevel(t *testing.T) {
 			if tc.shown != "" {
 				shown, shownState = tc.shown, "success"
 			}
-			gh.show(github.CommitStatusInput{SHA: lowRiskCLIHead, State: shownState, Context: reviewLevelStatusContext, Description: shown})
+			gh.show(github.CommitStatusInput{SHA: lowRiskCLIHead, State: shownState, Context: workflow.GitmootReviewLevelContext, Description: shown})
 			classify := lowRiskReviewLevel(home, gh, func() reviewlevel.Judge { return &lowRiskFailingJudge{} }, func() time.Time { return now })
 			decision, err := classify(context.Background(), "jerryfane/auto-agent", 9, lowRiskCLIHead)
 			if err != nil || decision.Level != reviewlevel.LevelBackground {
@@ -262,7 +262,7 @@ func TestLowRiskReviewLevelSharedHeadLooksUpTheStrictestFirst(t *testing.T) {
 		}
 	}
 	gh := &reviewLevelFakeGitHub{failPulls: map[int64]bool{8: true}}
-	gh.show(github.CommitStatusInput{SHA: lowRiskCLIHead, State: "success", Context: reviewLevelStatusContext, Description: "L2 background review"})
+	gh.show(github.CommitStatusInput{SHA: lowRiskCLIHead, State: "success", Context: workflow.GitmootReviewLevelContext, Description: "L2 background review"})
 	classify := lowRiskReviewLevel(home, gh, func() reviewlevel.Judge { return &lowRiskFailingJudge{} }, func() time.Time { return now })
 	if _, err := classify(context.Background(), "jerryfane/auto-agent", 9, lowRiskCLIHead); err != nil {
 		t.Fatal(err)

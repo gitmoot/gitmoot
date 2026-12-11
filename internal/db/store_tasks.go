@@ -1449,6 +1449,89 @@ func (s *Store) ForgetCommentThread(ctx context.Context, repoFullName string, pr
 	return err
 }
 
+// ListStatusWatchedPullRequests returns the PRs of a repo the daemon has seen
+// open and has not yet settled after they closed (#3159), least recently
+// attempted first.
+func (s *Store) ListStatusWatchedPullRequests(ctx context.Context, repoFullName string) ([]int64, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT pr_number FROM pr_status_watch WHERE repo_full_name = ? ORDER BY attempt, pr_number`, strings.TrimSpace(repoFullName))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var watched []int64
+	for rows.Next() {
+		var number int64
+		if err := rows.Scan(&number); err != nil {
+			return nil, err
+		}
+		watched = append(watched, number)
+	}
+	return watched, rows.Err()
+}
+
+// MarkPullRequestStatusWatchAttempted moves a PR behind every other watched PR
+// of its repo, so a settlement that keeps failing cannot hold the rest back.
+func (s *Store) MarkPullRequestStatusWatchAttempted(ctx context.Context, repoFullName string, prNumber int64) error {
+	repoFullName = strings.TrimSpace(repoFullName)
+	_, err := s.db.ExecContext(ctx, `UPDATE pr_status_watch SET attempt = (SELECT MAX(attempt) + 1 FROM pr_status_watch WHERE repo_full_name = ?) WHERE repo_full_name = ? AND pr_number = ?`, repoFullName, repoFullName, prNumber)
+	return err
+}
+
+// WatchPullRequestStatuses records an open PR, so its gitmoot statuses are
+// settled once it closes (#3159).
+func (s *Store) WatchPullRequestStatuses(ctx context.Context, repoFullName string, prNumber int64) error {
+	repoFullName = strings.TrimSpace(repoFullName)
+	if repoFullName == "" {
+		return errors.New("repo full name is required")
+	}
+	_, err := s.db.ExecContext(ctx, `INSERT OR IGNORE INTO pr_status_watch(repo_full_name, pr_number) VALUES (?, ?)`, repoFullName, prNumber)
+	return err
+}
+
+// ForgetPullRequestStatusWatch drops a settled PR's row.
+func (s *Store) ForgetPullRequestStatusWatch(ctx context.Context, repoFullName string, prNumber int64) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM pr_status_watch WHERE repo_full_name = ? AND pr_number = ?`, strings.TrimSpace(repoFullName), prNumber)
+	return err
+}
+
+// PullRequestStatusWriter is the pull request and head a job of a repository
+// names: such a job can post gitmoot statuses on that head (#3159).
+type PullRequestStatusWriter struct {
+	PullRequest int64
+	HeadSHA     string
+}
+
+// ListPullRequestStatusWriters returns the pull request and head of every job
+// of repoFullName that is queued or running, or that turned terminal or
+// blocked at or after since: a blocked review still posts its pending result.
+// It reads the denormalized repo and pull_request columns and only the head
+// from the payload, so no verdict data is decoded. GitHub repository names
+// are case-insensitive, so repo is too. Each state has its own branch so
+// SQLite reads only that state's rows through its partial index.
+func (s *Store) ListPullRequestStatusWriters(ctx context.Context, repoFullName string, since time.Time) ([]PullRequestStatusWriter, error) {
+	repoFullName = strings.TrimSpace(repoFullName)
+	cutoff := since.UTC().Format("2006-01-02 15:04:05")
+	const writerSelect = `SELECT pull_request, CASE WHEN json_valid(payload) THEN COALESCE(json_extract(payload, '$.head_sha'), '') ELSE '' END FROM jobs WHERE `
+	rows, err := s.db.QueryContext(ctx, writerSelect+`state = 'queued' AND lower(repo) = lower(?)
+UNION ALL `+writerSelect+`state = 'running' AND lower(repo) = lower(?)
+UNION ALL `+writerSelect+`state IN ('succeeded', 'failed', 'cancelled') AND updated_at >= ? AND lower(repo) = lower(?)
+UNION ALL `+writerSelect+`state = 'blocked' AND updated_at >= ? AND lower(repo) = lower(?)`,
+		repoFullName, repoFullName, cutoff, repoFullName, cutoff, repoFullName)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var writers []PullRequestStatusWriter
+	for rows.Next() {
+		var writer PullRequestStatusWriter
+		if err := rows.Scan(&writer.PullRequest, &writer.HeadSHA); err != nil {
+			return nil, err
+		}
+		writers = append(writers, writer)
+	}
+	return writers, rows.Err()
+}
+
 // ListRecoveryCommentThreads returns the PRs of a repo whose whole comment thread
 // the recovery-only PR poller has read and handled while open (#2819). It is
 // apart from pr_comment_threads because that poller handles only recovery

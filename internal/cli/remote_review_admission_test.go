@@ -570,7 +570,7 @@ func TestPolicyRoutedReviewUsesOnlyPrerequisiteCI(t *testing.T) {
 				{Name: workflow.GitmootMergeGateContext, Bucket: test.gateBucket},
 			}
 			if test.reviewLevel != "" {
-				f.github.checks = append(f.github.checks, github.PullRequestCheck{Name: reviewLevelStatusContext, Bucket: test.reviewLevel})
+				f.github.checks = append(f.github.checks, github.PullRequestCheck{Name: workflow.GitmootReviewLevelContext, Bucket: test.reviewLevel})
 			}
 			if test.external != nil {
 				f.github.checks = append(f.github.checks, *test.external)

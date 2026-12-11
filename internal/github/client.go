@@ -98,6 +98,8 @@ type PullRequest struct {
 	// which is always false on the list. It defaults to "" so callers that ignore
 	// it are byte-identical.
 	MergedAt string `json:"merged_at"`
+	// ClosedAt is when the PR was closed or merged (RFC3339), or "" while open.
+	ClosedAt string `json:"closed_at"`
 	// Body is the PR description. It is additive (#467): the daemon's revert
 	// detection reads it for a GitHub Revert-button body (`Reverts owner/repo#NN`)
 	// to map a revert back to the original PR. It defaults to "" so every existing
@@ -155,6 +157,7 @@ func (p *PullRequest) UnmarshalJSON(data []byte) error {
 		Merged         bool            `json:"merged"`
 		Draft          json.RawMessage `json:"draft"`
 		MergedAt       string          `json:"merged_at"`
+		ClosedAt       string          `json:"closed_at"`
 		Body           string          `json:"body"`
 		Mergeable      *bool           `json:"mergeable"`
 		MergeableState string          `json:"mergeable_state"`
@@ -192,6 +195,7 @@ func (p *PullRequest) UnmarshalJSON(data []byte) error {
 	p.Draft = draft
 	p.DraftUnknown = draftUnknown
 	p.MergedAt = decoded.MergedAt
+	p.ClosedAt = decoded.ClosedAt
 	p.Body = decoded.Body
 	p.Mergeable = decoded.Mergeable
 	p.MergeableState = strings.TrimSpace(decoded.MergeableState)
@@ -426,6 +430,9 @@ type CommitStatusInput struct {
 	Context     string
 	Description string
 	TargetURL   string
+	// Unconditional posts without CreateCommitStatus's duplicate check, for a
+	// caller that has just read the state it is replacing.
+	Unconditional bool
 }
 
 type CommitStatus struct {
@@ -1898,9 +1905,10 @@ func checkBucket(item statusCheckRollupItem) string {
 // state, description and target URL (#3001): the daemon re-asserts the same
 // status on every poll, and each post spent the shared REST quota. The read is
 // of GitHub's current state, never a local memory, so a status another process
-// changed meanwhile is still corrected. A failed read posts as before.
+// changed meanwhile is still corrected. A failed read posts as before. An
+// Unconditional input skips that read: its caller has just read the state.
 func (c *GhClient) CreateCommitStatus(ctx context.Context, input CommitStatusInput) (CommitStatus, error) {
-	if conditionalEnabled() {
+	if conditionalEnabled() && !input.Unconditional {
 		if current, err := c.GetCombinedStatus(ctx, input.Repo, input.SHA); err == nil {
 			for _, existing := range current.Statuses {
 				if existing.Context != input.Context {

@@ -1155,6 +1155,8 @@ func newSkippedFanoutPendingGateDaemon(t *testing.T, initialState workflow.TaskS
 	return store, client, daemon, gate
 }
 
+// mergeGateRaceGitHub keeps a status write ledger, and its combined status
+// carries only the latest successful status per context, as GitHub's does.
 type mergeGateRaceGitHub struct {
 	*fakeGitHub
 	checks              []github.PullRequestCheck
@@ -1167,18 +1169,21 @@ type mergeGateRaceGitHub struct {
 
 func (f *mergeGateRaceGitHub) GetCombinedStatus(_ context.Context, _ github.Repository, ref string) (github.CombinedStatus, error) {
 	f.combinedStatusCalls++
-	statuses := make([]github.CommitStatus, 0, len(f.statuses))
+	var latest []github.CommitStatus
+	at := map[string]int{}
 	for i, input := range f.statuses {
-		if i >= len(f.statusSucceeded) || !f.statusSucceeded[i] || input.SHA != ref {
+		if !f.statusSucceeded[i] || input.SHA != ref {
 			continue
 		}
-		statuses = append(statuses, github.CommitStatus{
-			State:       input.State,
-			Context:     input.Context,
-			Description: input.Description,
-		})
+		status := github.CommitStatus{State: input.State, Context: input.Context, Description: input.Description, TargetURL: input.TargetURL}
+		if j, ok := at[status.Context]; ok {
+			latest[j] = status
+			continue
+		}
+		at[status.Context] = len(latest)
+		latest = append(latest, status)
 	}
-	return github.CombinedStatus{Statuses: statuses}, nil
+	return github.CombinedStatus{Statuses: latest}, nil
 }
 
 func (f *mergeGateRaceGitHub) ListCheckRunsForRef(context.Context, github.Repository, string) ([]github.PullRequestCheck, error) {
@@ -1193,7 +1198,7 @@ func (f *mergeGateRaceGitHub) CreateCommitStatus(_ context.Context, input github
 		f.statusErrs = f.statusErrs[1:]
 	}
 	f.statusSucceeded = append(f.statusSucceeded, err == nil)
-	return github.CommitStatus{Context: input.Context, State: input.State, Description: input.Description}, err
+	return github.CommitStatus{ID: int64(len(f.statuses)), Context: input.Context, State: input.State, Description: input.Description}, err
 }
 
 func (f *mergeGateRaceGitHub) CompareCommits(context.Context, github.Repository, string, string) (github.CompareResult, error) {
@@ -3605,6 +3610,7 @@ type fakeGitHub struct {
 	recentClosedCalls      int
 	getPullRequestCalls    []int64
 	getPullRequestErr      error
+	issueCommentsErr       error
 }
 
 type postedComment struct {
@@ -3697,6 +3703,9 @@ func (f *fakeGitHub) CloseIssue(context.Context, github.Repository, int64) (gith
 
 func (f *fakeGitHub) ListIssueComments(_ context.Context, _ github.Repository, issueNumber int64) ([]github.IssueComment, error) {
 	f.listIssueCommentsCalls++
+	if f.issueCommentsErr != nil {
+		return nil, f.issueCommentsErr
+	}
 	return append([]github.IssueComment(nil), f.comments[issueNumber]...), nil
 }
 
