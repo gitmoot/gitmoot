@@ -127,6 +127,27 @@ const blockerBlockedEventKind = "blocker_runtime_unavailable"
 // stays auditable without decoding payloads.
 const reviewModelFallbackEventKind = "review_model_fallback"
 
+// reviewModelFallbackSeparator ends the abandoned model in a
+// review_model_fallback message. reviewModelFallbackMessage writes it and
+// reviewModelFallbackPattern (run show, #3070) reads up to it, so the two
+// cannot drift apart.
+const reviewModelFallbackSeparator = "; falling back to review model "
+
+// reviewModelFallbackMessage is the review_model_fallback event text. The
+// lifecycle_generation marker is what remote review admission reads (#2245).
+func reviewModelFallbackMessage(class blockerClass, fromModel, toModel, toRuntime string, attempt, maxAttempts int, generation int64, detail string) string {
+	return fmt.Sprintf("%s on %s%s%s on runtime %s (attempt %d/%d) lifecycle_generation=%d: %s",
+		class, fromModel, reviewModelFallbackSeparator, toModel, toRuntime, attempt, maxAttempts, generation, detail)
+}
+
+// deliveredReviewModel is the model a review delivery resolved to, by the
+// delivery's own precedence: the job's model, then the agent's model unless a
+// runtime override cleared it, then the runtime's configured default.
+func deliveredReviewModel(jobModel, runtimeOverride string, agent db.Agent, runtimeDefaultModel func(string) string) string {
+	resolved := runtime.ApplyJobRuntimeOverride(runtime.Agent{Name: agent.Name, Runtime: agent.Runtime, Model: agent.Model}, runtimeOverride, "")
+	return runtime.EffectiveModel(resolved, runtime.Job{Model: jobModel, RuntimeDefaultModel: runtimeDefaultModel(strings.TrimSpace(resolved.Runtime))})
+}
+
 // ompProviderTransportSignature is omp's rendering of a model provider that
 // stopped streaming mid-turn. Measured on this host (router smoke, PR #2167):
 // "omp turn failed (stopReason error): Provider stream stalled while waiting
@@ -903,7 +924,16 @@ func (w jobWorker) deferOperationalBlockerPreTerminal(ctx context.Context, jobID
 		// later fails identically, so keep the failure terminal.
 		return false, nil
 	}
+	attemptedModel := previousModel
 	if ok {
+		// #3070: a direct review leaves payload.Model empty and runs on the
+		// registered reviewer's model, so the event names the model the
+		// abandoned delivery resolved to, not the empty override.
+		agent, agentErr := w.Store.GetAgent(ctx, latest.Agent)
+		if agentErr != nil {
+			agent = db.Agent{}
+		}
+		attemptedModel = deliveredReviewModel(previousModel, previousRuntime, agent, runtimeDefaultModelResolver(w.ConfigHome))
 		payload.Model = next
 		// OWNER DECISION 2026-09-14: a quota/auth blocker (and, since #2469, an
 		// unknown model) falls back by moving to
@@ -924,9 +954,7 @@ func (w jobWorker) deferOperationalBlockerPreTerminal(ctx context.Context, jobID
 		// and keep their runtime.
 		effectiveRuntime := previousRuntime
 		if effectiveRuntime == "" {
-			if agent, agentErr := w.Store.GetAgent(ctx, latest.Agent); agentErr == nil {
-				effectiveRuntime = strings.TrimSpace(agent.Runtime)
-			}
+			effectiveRuntime = strings.TrimSpace(agent.Runtime)
 		}
 		if reviewFallbackSwitchesToOmp(effectiveRuntime) {
 			overrideRuntime, overrideRef, overrideErr := resolveJobRuntimeOverride(runtime.OmpRuntime, "")
@@ -957,8 +985,7 @@ func (w jobWorker) deferOperationalBlockerPreTerminal(ctx context.Context, jobID
 		// fallback CREATES is what lets remote review admission recognise this
 		// re-queue as a sanctioned new attempt on a different model (#2245),
 		// using the same marker convention as retry_queued.
-		message = fmt.Sprintf("%s on %s; falling back to review model %s on runtime %s (attempt %d/%d) lifecycle_generation=%d: %s",
-			classification.Class, previousModel, payload.Model, payload.RuntimeOverride, attempt, maxOperationalBlockerRetries,
+		message = reviewModelFallbackMessage(classification.Class, attemptedModel, payload.Model, payload.RuntimeOverride, attempt, maxOperationalBlockerRetries,
 			latest.LifecycleGeneration+1, classification.Detail)
 	}
 	var transitioned bool

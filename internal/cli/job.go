@@ -443,23 +443,22 @@ type reviewFallbackAttempt struct {
 }
 
 // reviewModelFallbackPattern reads back the class and the abandoned model a
-// review_model_fallback event names. Its message is written by the operational
-// blocker deferral in job_blocker.go as "<class> on <model>; falling back to
-// review model ...".
-var reviewModelFallbackPattern = regexp.MustCompile(`^(\S+) on (\S*); falling back to review model `)
+// review_model_fallback event names. Its message is written by
+// reviewModelFallbackMessage as "<class> on <model><separator>...". The model
+// runs up to the separator, so a selector with interior whitespace still
+// parses; an empty model is an event written before #3070 recorded the
+// delivered model, and reads back unknown.
+var reviewModelFallbackPattern = regexp.MustCompile(`^(\S+) on (.*?)` + regexp.QuoteMeta(reviewModelFallbackSeparator))
 
 // loadReviewFallbackAttempts lists a run's review model fallbacks in event
 // order. Like loadStuckReason it is best effort: a lookup error lists none.
 func loadReviewFallbackAttempts(store *db.Store, jobID string) []reviewFallbackAttempt {
-	events, err := store.ListJobEvents(context.Background(), jobID)
+	events, err := store.ListJobEventsByKind(context.Background(), jobID, reviewModelFallbackEventKind)
 	if err != nil {
 		return nil
 	}
 	var attempts []reviewFallbackAttempt
 	for _, event := range events {
-		if event.Kind != reviewModelFallbackEventKind {
-			continue
-		}
 		if match := reviewModelFallbackPattern.FindStringSubmatch(event.Message); match != nil {
 			attempts = append(attempts, reviewFallbackAttempt{Model: firstNonEmpty(match[2], "-"), Class: match[1]})
 		}
