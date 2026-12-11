@@ -63,6 +63,11 @@ func TestADiskRoutedReviewRetriesATransientForgeFailureABoundedNumberOfTimes3044
 		"secondary rate limit": &github.SecondaryRateLimitError{Err: errors.New("gh: HTTP 403")},
 		"refusal over outage": &remoteReviewAdmissionRefusal{reason: remoteReviewAvoidedStale, message: "re-read pull request head",
 			forgeErr: github.TransientError{Err: errors.New("dial tcp: connection reset by peer")}},
+		// The GitHub client leaves a rate limit untyped when it cannot probe
+		// the reset; on a known GitHub read its signature still counts.
+		"refusal over reset-less rate limit": &remoteReviewAdmissionRefusal{reason: remoteReviewAvoidedStale, message: "re-read pull request head",
+			forgeErr: errors.New(resetlessRateLimit)},
+		"source read rate limited": fmt.Errorf("prepare E2B review source: read remote source subject: %w", forgeReadError{err: errors.New(resetlessRateLimit)}),
 	} {
 		if payload, _, _, _, _ := diskGuardUndoneRoute(routed(0), cause); payload.DiskGuardRouteDeclined || payload.DiskGuardTransientRetries != 1 {
 			t.Fatalf("%s: declined %v, retries %d; want one retry", name, payload.DiskGuardRouteDeclined, payload.DiskGuardTransientRetries)
@@ -91,12 +96,13 @@ func TestADiskRoutedReviewRetriesATransientForgeFailureABoundedNumberOfTimes3044
 func TestADiskRoutedReviewWaitsForARetryWhenAdmissionHitsAForgeOutage3044(t *testing.T) {
 	outage := github.TransientError{Err: errors.New("gh: HTTP 503: service unavailable")}
 	for name, setup := range map[string]func(*remoteReviewAdmissionFixture){
-		"pull request read": func(f *remoteReviewAdmissionFixture) { f.github.pullErr = outage },
-		"checks read":       func(f *remoteReviewAdmissionFixture) { f.github.checksErr = outage },
+		"pull request read":              func(f *remoteReviewAdmissionFixture) { f.github.pullErr = outage },
+		"checks read":                    func(f *remoteReviewAdmissionFixture) { f.github.checksErr = outage },
+		"pull request read rate limited": func(f *remoteReviewAdmissionFixture) { f.github.pullErr = errors.New(resetlessRateLimit) },
 		// After admission claimed the run: the source preparation's own
 		// pull request read fails, and the worker reaches its result comment.
 		"sandbox setup": func(f *remoteReviewAdmissionFixture) {
-			f.backend.provisionErr = fmt.Errorf("prepare E2B review source: read remote source subject: %w", outage)
+			f.backend.provisionErr = fmt.Errorf("prepare E2B review source: read remote source subject: %w", forgeReadError{err: outage})
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -139,4 +145,54 @@ func TestADiskRoutedReviewWaitsForARetryWhenAdmissionHitsAForgeOutage3044(t *tes
 			t.Fatalf("declined=%v retries=%d; an E2B-pinned review must decline as before #3044", after.DiskGuardRouteDeclined, after.DiskGuardTransientRetries)
 		}
 	})
+}
+
+// resetlessRateLimit is gh's primary rate-limit failure, which the GitHub
+// client returns untyped when its reset probe finds no window.
+const resetlessRateLimit = "gh: API rate limit exceeded for user ID 1. (HTTP 403)"
+
+// #3044 end to end: each expired hold is switched remote again by the real
+// disk-guard scan, the retry count survives the reroute, and the failure
+// after the third retry settles the review under containment.
+func TestADiskRoutedReviewRetriesAnOutageThreeTimesThenFailsUnderContainment3044(t *testing.T) {
+	f := diskRoutedAdmissionFixture(t)
+	containReviews(t, f)
+	f.github.pullErr = github.TransientError{Err: errors.New("gh: HTTP 503: service unavailable")}
+	for retry := 1; retry <= 3; retry++ {
+		f.run(t)
+		job, payload, events := f.reload(t)
+		if job.State != string(workflow.JobQueued) || payload.DiskGuardTransientRetries != retry || payload.DiskGuardRouteDeclined {
+			t.Fatalf("attempt %d: state=%s retries=%d declined=%v events=%+v; want queued with retry %d",
+				retry, job.State, payload.DiskGuardTransientRetries, payload.DiskGuardRouteDeclined, events, retry)
+		}
+		if routed := diskGuardRemoteReviews(f.ctx, f.worker, []db.Job{job}, "low disk"); len(routed) != 0 {
+			t.Fatalf("attempt %d: switched again inside its hold", retry)
+		}
+		payload.BlockerRetryAt = time.Now().UTC().Add(-time.Second).Format(time.RFC3339Nano)
+		encoded, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f.store.UpdateJobPayload(f.ctx, job.ID, string(encoded)); err != nil {
+			t.Fatal(err)
+		}
+		if job, err = f.store.GetJob(f.ctx, job.ID); err != nil {
+			t.Fatal(err)
+		}
+		routed := diskGuardRemoteReviews(f.ctx, f.worker, []db.Job{job}, "low disk")
+		if len(routed) != 1 {
+			t.Fatalf("attempt %d: the expired hold was not switched remote again", retry)
+		}
+		if rerouted, err := daemonJobPayload(routed[0]); err != nil || !rerouted.DiskGuardRouted || rerouted.DiskGuardTransientRetries != retry {
+			t.Fatalf("attempt %d: rerouted payload routed=%v retries=%d (%v); want the count kept", retry, rerouted.DiskGuardRouted, rerouted.DiskGuardTransientRetries, err)
+		}
+		if f.job, err = f.store.GetJob(f.ctx, job.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.run(t)
+	job, _, events := f.reload(t)
+	if job.State != string(workflow.JobFailed) || !hasEventKind(events, diskGuardContainedEventKind) {
+		t.Fatalf("after the third retry: state=%s events=%+v; want failed with the containment alert", job.State, events)
+	}
 }

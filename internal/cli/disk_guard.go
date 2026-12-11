@@ -304,25 +304,42 @@ var diskGuardCIPendingRetryInterval = 2 * time.Minute
 // retries forever.
 var diskGuardTransientRetryDelays = []time.Duration{2 * time.Minute, 4 * time.Minute, 8 * time.Minute}
 
+// forgeReadError marks an error as a GitHub read's own failure, so the disk
+// guard may classify it by the GitHub client's text signatures (#3044): a
+// rate limit whose reset the client could not probe stays untyped. Error and
+// Unwrap are transparent.
+type forgeReadError struct{ err error }
+
+func (e forgeReadError) Error() string { return e.err.Error() }
+func (e forgeReadError) Unwrap() error { return e.err }
+
 // diskGuardTransientCause reports whether cause is a forge failure that a
-// retry can fix: one the GitHub client itself typed as transient or rate
-// limited, directly or behind an admission refusal that could not read the
-// pull request or its checks. It never matches on message text, because a
-// sandbox provider's failure can quote an HTTP 5xx or 429 too, and that has
-// its own E2B fallback (#3135). Anything else (a 4xx, a stale head, red CI, a
-// provider refusal) declines at once, so a deterministic failure never
-// provisions a sandbox every interval.
+// retry can fix: a GitHub read that failed transiently or on a rate limit,
+// read either behind an admission refusal that could not read the pull
+// request or its checks or behind a forgeReadError, or an error the GitHub
+// client itself typed so. Text is matched only on a known GitHub read,
+// because a sandbox provider's failure can quote an HTTP 5xx or 429 too, and
+// that has its own E2B fallback (#3135). Anything else (a 4xx, a stale head,
+// red CI, a provider refusal) declines at once, so a deterministic failure
+// never provisions a sandbox every interval.
 func diskGuardTransientCause(cause error) bool {
 	var refusal *remoteReviewAdmissionRefusal
 	if errors.As(cause, &refusal) {
-		if refusal.forgeErr == nil {
-			return false
-		}
-		cause = refusal.forgeErr
+		return refusal.forgeErr != nil && forgeReadRetryable(refusal.forgeErr)
+	}
+	var read forgeReadError
+	if errors.As(cause, &read) {
+		return forgeReadRetryable(read.err)
 	}
 	var limited *github.RateLimitError
 	var secondary *github.SecondaryRateLimitError
 	return github.AsTransient(cause) || errors.As(cause, &limited) || errors.As(cause, &secondary)
+}
+
+// forgeReadRetryable reports whether a GitHub read's own failure is an outage
+// or a rate limit, typed or recognised by the GitHub client's signatures.
+func forgeReadRetryable(err error) bool {
+	return github.AsTransient(err) || github.IsRateLimit(err)
 }
 
 // diskGuardRemoteReviews picks, while the guard pauses local dispatch, the

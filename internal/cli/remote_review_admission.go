@@ -147,7 +147,7 @@ func (w jobWorker) admitRemoteReview(ctx context.Context, job db.Job, payload wo
 		// Every refusal by these gates is built here, so a checks-routed
 		// review's wait or failure always says when the config file cannot
 		// turn them off (#3145).
-		refuse := func(reason, detail string) error {
+		refuse := func(reason, detail string) *remoteReviewAdmissionRefusal {
 			return newRemoteReviewGateRefusal(reason, detail+checksGateOptOutUnreadableNote(reviewConfig, payload))
 		}
 		// A checks-routed review was gated only from #3048 on: a GitHub read
@@ -160,7 +160,7 @@ func (w jobWorker) admitRemoteReview(ctx context.Context, job db.Job, payload wo
 				return refuse(remoteReviewAvoidedForgeUnreadable, detail)
 			}
 			refusal := refuse(fallback, detail)
-			refusal.(*remoteReviewAdmissionRefusal).forgeErr = readErr
+			refusal.forgeErr = readErr
 			return refusal
 		}
 		client := w.remoteReviewAdmissionClient(checkout, runner)
@@ -299,7 +299,7 @@ func newRemoteReviewRefusal(reason, message string) error {
 }
 
 // newRemoteReviewGateRefusal is a refusal by the stale-head or CI-green gate.
-func newRemoteReviewGateRefusal(reason, message string) error {
+func newRemoteReviewGateRefusal(reason, message string) *remoteReviewAdmissionRefusal {
 	return &remoteReviewAdmissionRefusal{reason: reason, message: message, gate: true}
 }
 
