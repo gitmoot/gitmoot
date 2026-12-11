@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -266,8 +267,19 @@ func (w jobWorker) admitRemoteReview(ctx context.Context, job db.Job, payload wo
 	// The claim is fenced on the exact payload admission evaluated (#3048): a
 	// dispatch scan that moved or removed the route while GitHub was read
 	// makes it change nothing, and the stale delivery goes back to selection
-	// without provisioning the old route's provider.
-	claimed, err := w.Store.ClaimQueuedJobIfPayloadUnchanged(ctx, job.ID, job.LifecycleGeneration, job.Payload, string(workflow.JobRunning), db.JobEvent{
+	// without provisioning the old route's provider. The same write records
+	// the requester just claimed for, which the subject claim forgets once a
+	// later review supersedes it (#3077).
+	admitted := job.Payload
+	if strings.TrimSpace(payload.AdmittedReviewRequester) != requester {
+		payload.AdmittedReviewRequester = requester
+		encoded, err := json.Marshal(payload)
+		if err != nil {
+			return false, err
+		}
+		admitted = string(encoded)
+	}
+	claimed, err := w.Store.ClaimQueuedJobIfPayloadUnchanged(ctx, job.ID, job.LifecycleGeneration, job.Payload, admitted, string(workflow.JobRunning), db.JobEvent{
 		JobID:   job.ID,
 		Kind:    string(workflow.JobRunning),
 		Message: "remote review admitted before execution-backend reservation",

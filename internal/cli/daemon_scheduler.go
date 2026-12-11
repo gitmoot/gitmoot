@@ -914,10 +914,6 @@ func recoverRunningJobIfLeaseExpired(ctx context.Context, store *db.Store, stdou
 
 const jobRecoveryFailedEvent = "job_recovery_failed"
 
-func isSessionRecordedJob(job db.Job) bool {
-	return job.ExternallyDriven || strings.HasPrefix(strings.TrimSpace(job.ID), "session-")
-}
-
 // failRecoveredRunningJob is the single terminal-write seam for daemon-owned
 // crash recovery. It preserves a bounded, redacted transcript tail and elapsed
 // time in both the payload and loud audit event, clears stale process identity,

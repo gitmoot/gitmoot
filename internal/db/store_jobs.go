@@ -453,10 +453,11 @@ type PullRequestAttribution struct {
 	Implementer string
 	// Requester is whoever asked for the pull request's first review, read
 	// from that review job's own payload (review_requester, else the acting
-	// role a direct engine-dispatched review records), so a --supersede that
-	// moves the review_requests claim and rewrites its requester cannot
-	// redirect it. A session-recorded review's acting role names who performed
-	// it, not who asked, so it never counts. A review that recorded neither
+	// role a direct engine-dispatched review records, else the requester
+	// remote admission resolved and recorded), so a --supersede that moves
+	// the review_requests claim and rewrites its requester cannot redirect
+	// it. A session-recorded review's acting role names who performed it, not
+	// who asked, so it never counts. A review that recorded none of these
 	// falls back to its claim row.
 	Requester string
 	// ImplementAgent is the agent of the earliest implement job, the owner
@@ -482,19 +483,33 @@ func (s *Store) PullRequestJobAttribution(ctx context.Context, repo string, pull
 	}, nil
 }
 
+// SessionJobIDPrefix starts the id of every session-recorded job (#657).
+const SessionJobIDPrefix = "session-"
+
+// IsSessionRecordedJob reports a job whose execution happened outside the
+// engine: flagged externally driven, or, for rows recorded before the flag, a
+// session id. sessionRecordedJobSQL is the same test in SQL.
+func IsSessionRecordedJob(job Job) bool {
+	return job.ExternallyDriven || strings.HasPrefix(strings.TrimSpace(job.ID), SessionJobIDPrefix)
+}
+
+// sessionRecordedJobSQL is IsSessionRecordedJob over the jobs row aliased j.
+var sessionRecordedJobSQL = `(j.externally_driven != 0 OR substr(trim(j.id), 1, ` + strconv.Itoa(len(SessionJobIDPrefix)) + `) = '` + SessionJobIDPrefix + `')`
+
 // pullRequestAttributionSQL takes repo and pull request twice: for the
 // requester, then for the acting scope. idx_jobs_repo_pr_created (#2850) makes
 // the requester a seek over one pull request's jobs in creation order; the
 // implementer and its agent stay on the implement-only partial index.
-const pullRequestAttributionSQL = `SELECT
+var pullRequestAttributionSQL = `SELECT
 	(SELECT requester FROM (
 		SELECT j.created_at, j.id, COALESCE(
 			CASE WHEN json_valid(j.payload) THEN COALESCE(
 				CASE WHEN json_type(j.payload, '$.review_requester') = 'text'
 					THEN NULLIF(trim(json_extract(j.payload, '$.review_requester')), '') END,
-				CASE WHEN json_type(j.payload, '$.acting_org_role') = 'text'
-					AND j.externally_driven = 0 AND substr(j.id, 1, 8) != 'session-'
-					THEN NULLIF(trim(json_extract(j.payload, '$.acting_org_role')), '') END) END,
+				CASE WHEN json_type(j.payload, '$.acting_org_role') = 'text' AND NOT ` + sessionRecordedJobSQL + `
+					THEN NULLIF(trim(json_extract(j.payload, '$.acting_org_role')), '') END,
+				CASE WHEN json_type(j.payload, '$.admitted_review_requester') = 'text'
+					THEN NULLIF(trim(json_extract(j.payload, '$.admitted_review_requester')), '') END) END,
 			(SELECT trim(r.requester) FROM review_requests r WHERE r.job_id = j.id AND trim(r.requester) != '' LIMIT 1)) AS requester
 		FROM jobs j WHERE j.repo = ? AND j.pull_request = ? AND j.type = 'review')
 		WHERE requester IS NOT NULL
@@ -1771,24 +1786,26 @@ func (s *Store) transitionJobStatePayloadAtGeneration(ctx context.Context, id st
 // recovery applies. It returns false (no event written) when the row was not in
 // `from` state, exactly like TransitionJobStateWithEvent.
 func (s *Store) ClaimRunningJob(ctx context.Context, id string, from string, to string, event JobEvent, runnerPID int, runnerBootID string) (bool, error) {
-	return s.claimRunningJob(ctx, id, from, to, event, runnerPID, runnerBootID, nil, nil)
+	return s.claimRunningJob(ctx, id, from, to, event, runnerPID, runnerBootID, nil, nil, nil)
 }
 
 // ClaimRunningJobAtGeneration claims only the lifecycle that passed admission.
 // Re-queues between admission and claim cannot consume a later generation.
 func (s *Store) ClaimRunningJobAtGeneration(ctx context.Context, id string, from string, generation int64, to string, event JobEvent, runnerPID int, runnerBootID string) (bool, error) {
-	return s.claimRunningJob(ctx, id, from, to, event, runnerPID, runnerBootID, &generation, nil)
+	return s.claimRunningJob(ctx, id, from, to, event, runnerPID, runnerBootID, &generation, nil, nil)
 }
 
 // ClaimQueuedJobIfPayloadUnchanged is ClaimRunningJobAtGeneration from queued
 // that also requires the stored payload to be exactly expected, so a delivery
 // admitted on a payload snapshot does not start after its route changed
-// (#3048).
-func (s *Store) ClaimQueuedJobIfPayloadUnchanged(ctx context.Context, id string, generation int64, expected string, to string, event JobEvent, runnerPID int, runnerBootID string) (bool, error) {
-	return s.claimRunningJob(ctx, id, "queued", to, event, runnerPID, runnerBootID, &generation, &expected)
+// (#3048). The claim stores replacement as the payload in the same write, so
+// what admission resolved is recorded only by the delivery that won; pass
+// expected to leave the payload as it was.
+func (s *Store) ClaimQueuedJobIfPayloadUnchanged(ctx context.Context, id string, generation int64, expected string, replacement string, to string, event JobEvent, runnerPID int, runnerBootID string) (bool, error) {
+	return s.claimRunningJob(ctx, id, "queued", to, event, runnerPID, runnerBootID, &generation, &expected, &replacement)
 }
 
-func (s *Store) claimRunningJob(ctx context.Context, id string, from string, to string, event JobEvent, runnerPID int, runnerBootID string, generation *int64, expectedPayload *string) (bool, error) {
+func (s *Store) claimRunningJob(ctx context.Context, id string, from string, to string, event JobEvent, runnerPID int, runnerBootID string, generation *int64, expectedPayload *string, replacementPayload *string) (bool, error) {
 	ctx, releaseLifecycle, fenceErr := s.AcquireJobLifecycle(ctx)
 	if fenceErr != nil {
 		return false, fenceErr
@@ -1800,8 +1817,12 @@ func (s *Store) claimRunningJob(ctx context.Context, id string, from string, to 
 	}
 	defer tx.Rollback()
 
-	query := `UPDATE jobs SET state = ?, ` + bumpLifecycleGenerationSQL + `, runner_pid = ?, runner_boot_id = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND state = ?`
-	args := []any{to, to, runnerPID, strings.TrimSpace(runnerBootID), id, from}
+	var replacement any
+	if replacementPayload != nil {
+		replacement = *replacementPayload
+	}
+	query := `UPDATE jobs SET state = ?, ` + bumpLifecycleGenerationSQL + `, runner_pid = ?, runner_boot_id = ?, payload = COALESCE(?, payload), updated_at = CURRENT_TIMESTAMP WHERE id = ? AND state = ?`
+	args := []any{to, to, runnerPID, strings.TrimSpace(runnerBootID), replacement, id, from}
 	if generation != nil {
 		query += ` AND lifecycle_generation = ?`
 		args = append(args, *generation)
