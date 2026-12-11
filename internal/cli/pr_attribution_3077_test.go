@@ -5,13 +5,16 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/gitmoot/gitmoot/internal/db"
 	"github.com/gitmoot/gitmoot/internal/db/dbtest"
 )
 
 // #3077: a pull request belongs to the seat that owns its change. Seat A
-// requested its first review; seat B re-ran a review later, as an
-// infrastructure seat does while testing. The stall alerts address A, not B.
-// An implement run's acting role names the owner over any review requester.
+// requested its first review; seat B later superseded it at the same head, as
+// an infrastructure seat does while testing, which moves the review_requests
+// claim to B's job and rewrites its requester. The stall alerts still address
+// A. Once implement runs are recorded, the earliest one's acting role, the
+// same implementer the PR owner resolver names, wins over any requester.
 func TestPullRequestAttributionIgnoresALaterReviewRerun3077(t *testing.T) {
 	ctx := context.Background()
 	store, err := dbtest.Open(t, filepath.Join(t.TempDir(), "gitmoot.db"))
@@ -19,27 +22,32 @@ func TestPullRequestAttributionIgnoresALaterReviewRerun3077(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = store.Close() })
-	for _, statement := range []string{
-		`INSERT INTO jobs(id, agent, type, state, payload, repo, pull_request, created_at, updated_at)
-			VALUES ('review-first', 'reviewer', 'review', 'succeeded', '{}', 'acme/widget', 7, '2026-12-09 05:00:00', '2026-12-09 05:05:00')`,
-		`INSERT INTO jobs(id, agent, type, state, payload, repo, pull_request, created_at, updated_at)
-			VALUES ('review-rerun', 'reviewer', 'review', 'succeeded', '{}', 'acme/widget', 7, '2026-12-09 09:14:00', '2026-12-09 09:20:00')`,
-		`INSERT INTO review_requests(job_id, purpose, requester, created_at, updated_at) VALUES ('review-first', 'code', 'enyo-worker', '2026-12-09 05:00:00', '2026-12-09 05:00:00')`,
-		`INSERT INTO review_requests(job_id, purpose, requester, created_at, updated_at) VALUES ('review-rerun', 'code', 'gitmoot', '2026-12-09 09:14:00', '2026-12-09 09:14:00')`,
-	} {
+	exec := func(statement string) {
+		t.Helper()
 		if err := store.ExecForTest(ctx, statement); err != nil {
 			t.Fatalf("seed: %v\n%s", err, statement)
 		}
+	}
+	const subject = "acme/widget#7@head"
+	exec(`INSERT INTO jobs(id, agent, type, state, payload, repo, pull_request, created_at, updated_at)
+		VALUES ('review-first', 'reviewer', 'review', 'cancelled', '{"review_requester":"enyo-worker"}', 'acme/widget', 7, '2026-12-09 05:00:00', '2026-12-09 05:05:00')`)
+	if _, claimed, err := store.ClaimReviewRequest(ctx, subject, "review-first", "code", "enyo-worker", db.ReviewRequestOwner{}); err != nil || !claimed {
+		t.Fatalf("claim: %v %v", claimed, err)
+	}
+	exec(`INSERT INTO jobs(id, agent, type, state, payload, repo, pull_request, created_at, updated_at)
+		VALUES ('review-rerun', 'reviewer', 'review', 'succeeded', '{"review_requester":"gitmoot"}', 'acme/widget', 7, '2026-12-09 09:14:00', '2026-12-09 09:20:00')`)
+	if moved, err := store.ReplaceReviewRequestJob(ctx, subject, "review-first", "review-rerun", "gitmoot", db.ReviewRequestOwner{}); err != nil || !moved {
+		t.Fatalf("supersede: %v %v", moved, err)
 	}
 	if role, err := pullRequestAttributedRole(ctx, store, "acme/widget", 7); err != nil || role != "enyo-worker" {
 		t.Fatalf("attributed role = %q, %v; want the first review's requester enyo-worker", role, err)
 	}
 
-	if err := store.ExecForTest(ctx, `INSERT INTO jobs(id, agent, type, state, payload, repo, pull_request, created_at, updated_at)
-		VALUES ('impl-7', 'worker', 'implement', 'succeeded', '{"acting_org_role":"builder"}', 'acme/widget', 7, '2026-12-09 04:00:00', '2026-12-09 04:30:00')`); err != nil {
-		t.Fatal(err)
-	}
+	exec(`INSERT INTO jobs(id, agent, type, state, payload, repo, pull_request, created_at, updated_at)
+		VALUES ('impl-7', 'worker', 'implement', 'succeeded', '{"acting_org_role":"builder"}', 'acme/widget', 7, '2026-12-09 04:00:00', '2026-12-09 04:30:00')`)
+	exec(`INSERT INTO jobs(id, agent, type, state, payload, repo, pull_request, created_at, updated_at)
+		VALUES ('impl-7b', 'worker', 'implement', 'succeeded', '{"acting_org_role":"helper"}', 'acme/widget', 7, '2026-12-09 08:00:00', '2026-12-09 08:30:00')`)
 	if role, err := pullRequestAttributedRole(ctx, store, "acme/widget", 7); err != nil || role != "builder" {
-		t.Fatalf("attributed role = %q, %v; want the implementer builder", role, err)
+		t.Fatalf("attributed role = %q, %v; want the first implementer builder", role, err)
 	}
 }

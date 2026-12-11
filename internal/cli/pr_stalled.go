@@ -538,9 +538,10 @@ func (env *prStalledEnv) resolveOwner(attributed, repo string) (owner, source, g
 }
 
 // pullRequestAttributedRole is the seat that owns a pull request's change
-// (#3077): the acting role of its newest implement run, then the requester of
-// its first review, then the pull request owner. A review re-run by another
-// seat never moves it. "" means none was recorded.
+// (#3077): its implementer (the earliest implement run's acting role, as
+// ResolvePullRequestOwner names it), then whoever asked for its first review,
+// then the pull request owner. A review re-run or superseded by another seat
+// never moves it. "" means none was recorded.
 func pullRequestAttributedRole(ctx context.Context, store *db.Store, repo string, pullRequest int) (string, error) {
 	attribution, err := store.PullRequestJobAttribution(ctx, repo, pullRequest)
 	if err != nil {

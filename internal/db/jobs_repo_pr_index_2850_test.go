@@ -61,16 +61,15 @@ func TestPullRequestJobAttributionSeeksThePullRequestAfterUpgrade(t *testing.T) 
 		t.Fatalf("ReviewJobPayloads = %+v, %v; want only review-7", reviews, err)
 	}
 
-	plan := explainQueryPlan(t, store, jobAttributionSQL(pullRequestAttributionScope, pullRequestAttributionActingScope, true),
-		"acme/widget", 7, "acme/widget", 7, "acme/widget", 7)
+	plan := explainQueryPlan(t, store, pullRequestAttributionSQL, "acme/widget", 7, "acme/widget", 7)
 	if strings.Contains(plan, "idx_jobs_repo (repo=?)") || strings.Contains(plan, "SCAN j") {
 		t.Fatalf("attribution plan still reads the whole repo:\n%s", plan)
 	}
-	// The requester and pull-request subqueries read every job type and seek
-	// the new index; the acting-role subquery reads implement jobs only and
-	// stays on the implement-only partial index.
-	if strings.Count(plan, "INDEX idx_jobs_repo_pr_created (repo=? AND pull_request=?)") != 2 ||
-		strings.Count(plan, "INDEX idx_jobs_implement_repo_pr_created (repo=? AND pull_request=?)") != 1 {
+	// The requester seeks one pull request's jobs in creation order, without a
+	// sort; the acting role reads implement jobs only, on their partial index.
+	if strings.Count(plan, "INDEX idx_jobs_repo_pr_created (repo=? AND pull_request=?)") != 1 ||
+		strings.Count(plan, "INDEX idx_jobs_implement_repo_pr_created (repo=? AND pull_request=?)") != 1 ||
+		strings.Contains(plan, "TEMP B-TREE") {
 		t.Fatalf("attribution plan does not seek the expected index in each subquery:\n%s", plan)
 	}
 
