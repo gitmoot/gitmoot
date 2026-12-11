@@ -334,8 +334,8 @@ branch, and a base known to require no check) is listed as "no CI configured"
 and never flagged `no_ci_on_head`; the other states still apply. If any of
 those can't be read, it is treated as having CI.
 
-The owning seat is the role the pull request's records name (review requester,
-implement run, PR owner) while it is live. When that seat is gone the row says
+The owning seat is the role the pull request's records name (implement run,
+first review requester, PR owner) while it is live. When that seat is gone the row says
 "owner gone: <role>" and the alert goes to the repo's coordinator, the
 shallowest live seat scoping the repo; with no recorded seat at all it goes to
 the repo's most specific seat. Blocked-task alerts route the same way.

@@ -549,7 +549,7 @@ func validateSessionRepo(ctx context.Context, store *db.Store, repoFlag string) 
 // sessionJobID mints a stable, unique id for a session job, distinct from the
 // engine's `local-*` foreground ids so a session-recorded job is recognizable.
 func sessionJobID(action, agent string) string {
-	return fmt.Sprintf("session-%s-%s-%x", action, agent, time.Now().UTC().UnixNano())
+	return fmt.Sprintf("%s%s-%s-%x", db.SessionJobIDPrefix, action, agent, time.Now().UTC().UnixNano())
 }
 
 func printJobSessionOutput(stdout io.Writer, out jobSessionOutput, jsonOutput bool) {

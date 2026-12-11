@@ -594,6 +594,12 @@ type JobPayload struct {
 	// ReviewRequester names the org role that asked for this review and is
 	// notified when the verdict is saved. Attribution only; never authorization.
 	ReviewRequester string `json:"review_requester,omitempty"`
+	// AdmittedReviewRequester is the requester remote review admission
+	// resolved and claimed the review subject for: ReviewRequester, else
+	// ActingOrgRole, else the reviewer agent. It is written by the same claim
+	// that starts the run, so pull-request attribution keeps it after the
+	// subject claim moves to a later review (#3077). Attribution only.
+	AdmittedReviewRequester string `json:"admitted_review_requester,omitempty"`
 }
 
 type DeliveryAdapter interface {

@@ -681,7 +681,7 @@ func recoverExpiredRuntimeSessionLocksSkipping(ctx context.Context, store *db.St
 			}
 			return err
 		}
-		if isSessionRecordedJob(job) && job.State == string(workflow.JobRunning) {
+		if db.IsSessionRecordedJob(job) && job.State == string(workflow.JobRunning) {
 			preserveOwners[owner] = true
 			continue
 		}
@@ -866,7 +866,7 @@ func recoverRunningJobsBeforeForRepoSkippingWithGet(ctx context.Context, store *
 		return err
 	}
 	for _, job := range jobs {
-		if skipJobs[job.ID] || isSessionRecordedJob(job) {
+		if skipJobs[job.ID] || db.IsSessionRecordedJob(job) {
 			continue
 		}
 		if !queuedJobMatchesRepo(job, repoFilter) || !queuedJobMatchesSession(job, rootFilter) {
@@ -914,10 +914,6 @@ func recoverRunningJobIfLeaseExpired(ctx context.Context, store *db.Store, stdou
 
 const jobRecoveryFailedEvent = "job_recovery_failed"
 
-func isSessionRecordedJob(job db.Job) bool {
-	return job.ExternallyDriven || strings.HasPrefix(strings.TrimSpace(job.ID), "session-")
-}
-
 // failRecoveredRunningJob is the single terminal-write seam for daemon-owned
 // crash recovery. It preserves a bounded, redacted transcript tail and elapsed
 // time in both the payload and loud audit event, clears stale process identity,
@@ -946,7 +942,7 @@ type claimedRun struct {
 }
 
 func failRunningJob(ctx context.Context, store *db.Store, stdout io.Writer, now time.Time, job db.Job, claimed *claimedRun, cause string) (bool, error) {
-	if job.State != string(workflow.JobRunning) || isSessionRecordedJob(job) {
+	if job.State != string(workflow.JobRunning) || db.IsSessionRecordedJob(job) {
 		return false, nil
 	}
 	tail := recoveredJobLogTail(store, job.ID)

@@ -52,8 +52,8 @@ func TestPullRequestJobAttributionSeeksThePullRequestAfterUpgrade(t *testing.T) 
 	t.Cleanup(func() { _ = store.Close() })
 
 	got, err := store.PullRequestJobAttribution(ctx, "acme/widget", 7)
-	if err != nil || got != (TaskJobAttribution{Requester: "lead", ActingRole: "builder", PullRequest: 7}) {
-		t.Fatalf("PullRequestJobAttribution after upgrade = %+v, %v; want lead / builder / 7", got, err)
+	if err != nil || got != (PullRequestAttribution{Implementer: "builder", Requester: "lead", ImplementAgent: "worker"}) {
+		t.Fatalf("PullRequestJobAttribution after upgrade = %+v, %v; want builder / lead / worker", got, err)
 	}
 	// #2856: prior-verdict staging reads only the repo's review rows.
 	reviews, _, err := store.ReviewJobPayloads(ctx, "acme/widget", func(ReviewJobKey) bool { return false })
@@ -61,16 +61,16 @@ func TestPullRequestJobAttributionSeeksThePullRequestAfterUpgrade(t *testing.T) 
 		t.Fatalf("ReviewJobPayloads = %+v, %v; want only review-7", reviews, err)
 	}
 
-	plan := explainQueryPlan(t, store, jobAttributionSQL(pullRequestAttributionScope, pullRequestAttributionActingScope),
-		"acme/widget", 7, "acme/widget", 7, "acme/widget", 7)
+	plan := explainQueryPlan(t, store, pullRequestAttributionSQL, "acme/widget", 7, "acme/widget", 7)
 	if strings.Contains(plan, "idx_jobs_repo (repo=?)") || strings.Contains(plan, "SCAN j") {
 		t.Fatalf("attribution plan still reads the whole repo:\n%s", plan)
 	}
-	// The requester and pull-request subqueries read every job type and seek
-	// the new index; the acting-role subquery reads implement jobs only and
-	// stays on the implement-only partial index.
-	if strings.Count(plan, "INDEX idx_jobs_repo_pr_created (repo=? AND pull_request=?)") != 2 ||
-		strings.Count(plan, "INDEX idx_jobs_implement_repo_pr_created (repo=? AND pull_request=?)") != 1 {
+	// The requester seeks one pull request's jobs in creation order, without a
+	// sort; the implementer and its agent read implement jobs only, on their
+	// partial index.
+	if strings.Count(plan, "INDEX idx_jobs_repo_pr_created (repo=? AND pull_request=?)") != 1 ||
+		strings.Count(plan, "INDEX idx_jobs_implement_repo_pr_created (repo=? AND pull_request=?)") != 2 ||
+		strings.Contains(plan, "TEMP B-TREE") {
 		t.Fatalf("attribution plan does not seek the expected index in each subquery:\n%s", plan)
 	}
 

@@ -3257,7 +3257,7 @@ func recoverKillPendingJobs(ctx context.Context, store *db.Store, stdout io.Writ
 	}
 	sortJobsByID(jobs)
 	for _, job := range jobs {
-		if isSessionRecordedJob(job) {
+		if db.IsSessionRecordedJob(job) {
 			continue
 		}
 		events, err := store.ListJobEvents(ctx, job.ID)
