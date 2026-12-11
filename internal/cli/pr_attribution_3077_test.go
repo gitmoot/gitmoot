@@ -43,6 +43,23 @@ func TestPullRequestAttributionIgnoresALaterReviewRerun3077(t *testing.T) {
 		t.Fatalf("attributed role = %q, %v; want the first review's requester enyo-worker", role, err)
 	}
 
+	// A direct review records only its acting role, which remote admission
+	// claims under; superseding it must not redirect the pull request either.
+	const directSubject = "acme/widget#8@head"
+	exec(`INSERT INTO jobs(id, agent, type, state, payload, repo, pull_request, created_at, updated_at)
+		VALUES ('direct-first', 'reviewer', 'review', 'cancelled', '{"acting_org_role":"owner"}', 'acme/widget', 8, '2026-12-09 05:00:00', '2026-12-09 05:05:00')`)
+	if _, claimed, err := store.ClaimReviewRequest(ctx, directSubject, "direct-first", "code", "owner", db.ReviewRequestOwner{}); err != nil || !claimed {
+		t.Fatalf("claim direct: %v %v", claimed, err)
+	}
+	exec(`INSERT INTO jobs(id, agent, type, state, payload, repo, pull_request, created_at, updated_at)
+		VALUES ('direct-rerun', 'reviewer', 'review', 'succeeded', '{"acting_org_role":"lane"}', 'acme/widget', 8, '2026-12-09 09:14:00', '2026-12-09 09:20:00')`)
+	if moved, err := store.ReplaceReviewRequestJob(ctx, directSubject, "direct-first", "direct-rerun", "lane", db.ReviewRequestOwner{}); err != nil || !moved {
+		t.Fatalf("supersede direct: %v %v", moved, err)
+	}
+	if role, err := pullRequestAttributedRole(ctx, store, "acme/widget", 8); err != nil || role != "owner" {
+		t.Fatalf("direct review attributed role = %q, %v; want the first review's acting role owner", role, err)
+	}
+
 	exec(`INSERT INTO jobs(id, agent, type, state, payload, repo, pull_request, created_at, updated_at)
 		VALUES ('impl-7', 'worker', 'implement', 'succeeded', '{"acting_org_role":"builder"}', 'acme/widget', 7, '2026-12-09 04:00:00', '2026-12-09 04:30:00')`)
 	exec(`INSERT INTO jobs(id, agent, type, state, payload, repo, pull_request, created_at, updated_at)

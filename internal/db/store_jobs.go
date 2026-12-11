@@ -417,74 +417,10 @@ func (s *Store) TaskJobAttribution(ctx context.Context, repo, taskID string) (Ta
 	if repo == "" || taskID == "" {
 		return TaskJobAttribution{}, nil
 	}
-	const scope = `FROM jobs j WHERE j.repo = ? AND json_valid(j.payload) AND json_extract(j.payload, '$.task_id') = ?`
-	return s.jobAttribution(ctx, scope, scope, repo, taskID)
-}
-
-// PullRequestJobAttribution is who a pull request's jobs say owns its change
-// (#2677, #3077). ActingRole is the canonical implementer, the earliest
-// implement job's acting role (PullRequestActingRole). Requester is whoever
-// asked for the pull request's FIRST review, read from that job's own payload,
-// so a later re-run by another seat, or a --supersede that moves the
-// review_requests claim and overwrites its requester, cannot take the pull
-// request over; a review older than the payload field falls back to its
-// review_requests row. PullRequest is the pull request itself.
-func (s *Store) PullRequestJobAttribution(ctx context.Context, repo string, pullRequest int) (TaskJobAttribution, error) {
-	repo = strings.TrimSpace(repo)
-	if repo == "" || pullRequest <= 0 {
-		return TaskJobAttribution{}, nil
-	}
-	var requester, actingRole sql.NullString
-	if err := s.db.QueryRowContext(ctx, pullRequestAttributionSQL, repo, pullRequest, repo, pullRequest).Scan(&requester, &actingRole); err != nil {
-		return TaskJobAttribution{}, err
-	}
-	return TaskJobAttribution{
-		Requester:   strings.TrimSpace(requester.String),
-		ActingRole:  strings.TrimSpace(actingRole.String),
-		PullRequest: pullRequest,
-	}, nil
-}
-
-// pullRequestAttributionSQL takes repo and pull request twice: for the
-// requester, then for the acting scope. idx_jobs_repo_pr_created (#2850) makes
-// the requester a seek over one pull request's jobs in creation order; the
-// acting role stays on the implement-only partial index.
-const pullRequestAttributionSQL = `SELECT
-	(SELECT requester FROM (
-		SELECT j.created_at, j.id, COALESCE(
-			CASE WHEN json_valid(j.payload) AND json_type(j.payload, '$.review_requester') = 'text'
-				THEN NULLIF(trim(json_extract(j.payload, '$.review_requester')), '') END,
-			(SELECT trim(r.requester) FROM review_requests r WHERE r.job_id = j.id AND trim(r.requester) != '' LIMIT 1)) AS requester
-		FROM jobs j WHERE j.repo = ? AND j.pull_request = ? AND j.type = 'review')
-		WHERE requester IS NOT NULL
-		ORDER BY created_at, id LIMIT 1),
-	` + pullRequestActingRoleSelector + `
-FROM (SELECT ? AS repo, ? AS pull_request) acting_scope`
-
-// jobAttributionSQL is the attribution query over the jobs selected by scope
-// (a FROM ... WHERE clause); actingScope, taking the same arguments, selects
-// the jobs whose acting role counts. It takes the arguments three times.
-func jobAttributionSQL(scope, actingScope string) string {
-	return `SELECT
-	(SELECT (SELECT trim(r.requester) FROM review_requests r WHERE r.job_id = j.id AND trim(r.requester) != '' LIMIT 1) ` + scope + `
-		AND EXISTS (SELECT 1 FROM review_requests r WHERE r.job_id = j.id AND trim(r.requester) != '')
-		ORDER BY j.created_at DESC, j.id DESC LIMIT 1),
-	(SELECT trim(json_extract(j.payload, '$.acting_org_role')) ` + actingScope + `
-		AND json_type(j.payload, '$.acting_org_role') = 'text'
-		AND trim(json_extract(j.payload, '$.acting_org_role')) != ''
-		ORDER BY j.created_at DESC, j.id DESC LIMIT 1),
-	(SELECT j.pull_request ` + scope + ` AND j.pull_request > 0
-		ORDER BY j.created_at DESC, j.id DESC LIMIT 1)`
-}
-
-// jobAttribution runs jobAttributionSQL over the jobs selected by scope and
-// actingScope.
-func (s *Store) jobAttribution(ctx context.Context, scope, actingScope string, args ...any) (TaskJobAttribution, error) {
 	var requester, actingRole sql.NullString
 	var pullRequest sql.NullInt64
-	err := s.db.QueryRowContext(ctx, jobAttributionSQL(scope, actingScope),
-		append(append(append([]any{}, args...), args...), args...)...).Scan(&requester, &actingRole, &pullRequest)
-	if err != nil {
+	if err := s.db.QueryRowContext(ctx, taskAttributionSQL, repo, taskID, repo, taskID, repo, taskID).
+		Scan(&requester, &actingRole, &pullRequest); err != nil {
 		return TaskJobAttribution{}, err
 	}
 	return TaskJobAttribution{
@@ -493,6 +429,78 @@ func (s *Store) jobAttribution(ctx context.Context, scope, actingScope string, a
 		PullRequest: int(pullRequest.Int64),
 	}, nil
 }
+
+// taskAttributionSQL takes repo and task id three times, once per column.
+const taskAttributionSQL = `SELECT
+	(SELECT (SELECT trim(r.requester) FROM review_requests r WHERE r.job_id = j.id AND trim(r.requester) != '' LIMIT 1) ` + taskAttributionScope + `
+		AND EXISTS (SELECT 1 FROM review_requests r WHERE r.job_id = j.id AND trim(r.requester) != '')
+		ORDER BY j.created_at DESC, j.id DESC LIMIT 1),
+	(SELECT trim(json_extract(j.payload, '$.acting_org_role')) ` + taskAttributionScope + `
+		AND json_type(j.payload, '$.acting_org_role') = 'text'
+		AND trim(json_extract(j.payload, '$.acting_org_role')) != ''
+		ORDER BY j.created_at DESC, j.id DESC LIMIT 1),
+	(SELECT j.pull_request ` + taskAttributionScope + ` AND j.pull_request > 0
+		ORDER BY j.created_at DESC, j.id DESC LIMIT 1)`
+
+const taskAttributionScope = `FROM jobs j WHERE j.repo = ? AND json_valid(j.payload) AND json_extract(j.payload, '$.task_id') = ?`
+
+// PullRequestAttribution is who a pull request's jobs say owns its change
+// (#2677, #3077), each by the earliest record so later work by another seat
+// never moves it.
+type PullRequestAttribution struct {
+	// Implementer is the canonical implementer: the earliest implement job's
+	// acting role, as ResolvePullRequestOwner reads it.
+	Implementer string
+	// Requester is whoever asked for the pull request's first review, read
+	// from that review job's own payload (review_requester, else the acting
+	// role a direct review records), so a --supersede that moves the
+	// review_requests claim and rewrites its requester cannot redirect it. A
+	// review that recorded neither falls back to its claim row.
+	Requester string
+	// ImplementAgent is the agent of the earliest implement job, the owner
+	// ResolvePullRequestOwner falls back to.
+	ImplementAgent string
+}
+
+// PullRequestJobAttribution reads a pull request's PullRequestAttribution.
+func (s *Store) PullRequestJobAttribution(ctx context.Context, repo string, pullRequest int) (PullRequestAttribution, error) {
+	repo = strings.TrimSpace(repo)
+	if repo == "" || pullRequest <= 0 {
+		return PullRequestAttribution{}, nil
+	}
+	var implementer, requester, agent sql.NullString
+	if err := s.db.QueryRowContext(ctx, pullRequestAttributionSQL, repo, pullRequest, repo, pullRequest).
+		Scan(&requester, &implementer, &agent); err != nil {
+		return PullRequestAttribution{}, err
+	}
+	return PullRequestAttribution{
+		Implementer:    strings.TrimSpace(implementer.String),
+		Requester:      strings.TrimSpace(requester.String),
+		ImplementAgent: strings.TrimSpace(agent.String),
+	}, nil
+}
+
+// pullRequestAttributionSQL takes repo and pull request twice: for the
+// requester, then for the acting scope. idx_jobs_repo_pr_created (#2850) makes
+// the requester a seek over one pull request's jobs in creation order; the
+// implementer and its agent stay on the implement-only partial index.
+const pullRequestAttributionSQL = `SELECT
+	(SELECT requester FROM (
+		SELECT j.created_at, j.id, COALESCE(
+			CASE WHEN json_valid(j.payload) THEN COALESCE(
+				CASE WHEN json_type(j.payload, '$.review_requester') = 'text'
+					THEN NULLIF(trim(json_extract(j.payload, '$.review_requester')), '') END,
+				CASE WHEN json_type(j.payload, '$.acting_org_role') = 'text'
+					THEN NULLIF(trim(json_extract(j.payload, '$.acting_org_role')), '') END) END,
+			(SELECT trim(r.requester) FROM review_requests r WHERE r.job_id = j.id AND trim(r.requester) != '' LIMIT 1)) AS requester
+		FROM jobs j WHERE j.repo = ? AND j.pull_request = ? AND j.type = 'review')
+		WHERE requester IS NOT NULL
+		ORDER BY created_at, id LIMIT 1),
+	` + pullRequestActingRoleSelector + `,
+	(SELECT ia.agent FROM jobs ia INDEXED BY idx_jobs_implement_repo_pr_created
+		WHERE ia.repo = acting_scope.repo AND ia.pull_request = acting_scope.pull_request AND ia.type = 'implement'
+		ORDER BY ia.created_at, ia.id LIMIT 1)
+FROM (SELECT ? AS repo, ? AS pull_request) acting_scope`
 
 // JobWorktreePath returns the worktree path recorded in one job payload without
 // scanning the rest of the job row. The daemon's best-effort reclaim pass uses
