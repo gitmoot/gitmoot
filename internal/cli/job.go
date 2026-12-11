@@ -354,6 +354,7 @@ func showRun(args []string, stdout, stderr io.Writer, command, onlyType string) 
 	var payload workflow.JobPayload
 	var reason stuckReason
 	var reviewStatus reviewStatusDisplay
+	var attempts []reviewFallbackAttempt
 	if err := withStore(*home, func(store *db.Store) error {
 		var err error
 		job, err = store.GetJob(context.Background(), jobID)
@@ -372,6 +373,14 @@ func showRun(args []string, stdout, stderr io.Writer, command, onlyType string) 
 		}
 		reason = loadStuckReason(store, job)
 		reviewStatus = deriveReviewStatus(context.Background(), store, job, time.Now().UTC())
+		// Only a review falls back across models. The rest of the run stays
+		// readable when its fallback history is not, but the gap is reported
+		// rather than shown as "no fallbacks".
+		if job.Type == "review" {
+			if attempts, err = loadReviewFallbackAttempts(store, job.ID); err != nil {
+				fmt.Fprintf(stderr, "%s: warning: could not read review fallback history: %v\n", command, err)
+			}
+		}
 		return nil
 	}); err != nil {
 		fmt.Fprintf(stderr, "%s: %v\n", command, err)
@@ -395,6 +404,8 @@ func showRun(args []string, stdout, stderr io.Writer, command, onlyType string) 
 			ReadOnlyWorktreeDiff:          payload.ReadOnlyWorktreeDiff,
 			ReadOnlyWorktreeDiffTruncated: payload.ReadOnlyWorktreeDiffTruncated,
 			ReadOnlyWorktreeDiffError:     payload.ReadOnlyWorktreeDiffError,
+			FallbackAttempts:              attempts,
+			PrimaryCause:                  reviewFallbackPrimaryCause(attempts),
 		}
 		if err := writeJSON(stdout, out); err != nil {
 			fmt.Fprintf(stderr, "%s: %v\n", command, err)
@@ -402,7 +413,7 @@ func showRun(args []string, stdout, stderr io.Writer, command, onlyType string) 
 		}
 		return 0
 	}
-	printJob(stdout, job, payload, reason, processActive, reviewStatus)
+	printJob(stdout, job, payload, reason, processActive, reviewStatus, attempts)
 	return 0
 }
 
@@ -424,6 +435,43 @@ type jobShowOutput struct {
 	ReadOnlyWorktreeDiff          string              `json:"read_only_worktree_diff,omitempty"`
 	ReadOnlyWorktreeDiffTruncated bool                `json:"read_only_worktree_diff_truncated,omitempty"`
 	ReadOnlyWorktreeDiffError     string              `json:"read_only_worktree_diff_error,omitempty"`
+	// FallbackAttempts are the review models this run gave up on, in order,
+	// each with the failure class that moved it on (#3070); PrimaryCause is
+	// the first one's class. The payload's blocker_class is only the latest.
+	FallbackAttempts []reviewFallbackAttempt `json:"fallback_attempts,omitempty"`
+	PrimaryCause     string                  `json:"primary_cause,omitempty"`
+}
+
+// reviewFallbackAttempt is one review model a run fell back from.
+type reviewFallbackAttempt struct {
+	Model string `json:"model"`
+	Class string `json:"class"`
+}
+
+// loadReviewFallbackAttempts lists a run's review model fallbacks in event
+// order. An event that names no model (one written before #3070 recorded the
+// delivered model) lists it as unknown.
+func loadReviewFallbackAttempts(store *db.Store, jobID string) ([]reviewFallbackAttempt, error) {
+	events, err := store.ListJobEventsByKind(context.Background(), jobID, reviewModelFallbackEventKind)
+	if err != nil {
+		return nil, err
+	}
+	var attempts []reviewFallbackAttempt
+	for _, event := range events {
+		if class, model, ok := parseReviewModelFallbackMessage(event.Message); ok {
+			attempts = append(attempts, reviewFallbackAttempt{Model: firstNonEmpty(model, "-"), Class: class})
+		}
+	}
+	return attempts, nil
+}
+
+// reviewFallbackPrimaryCause is the class of the first model a run fell back
+// from: the failure that started the fallbacks, not the latest one.
+func reviewFallbackPrimaryCause(attempts []reviewFallbackAttempt) string {
+	if len(attempts) == 0 {
+		return ""
+	}
+	return attempts[0].Class
 }
 
 // loadStuckReason derives a queued/blocked job's why-stuck reason from its full
@@ -1576,7 +1624,7 @@ func jobListPayload(job db.Job) (workflow.JobPayload, error) {
 	return payload, nil
 }
 
-func printJob(stdout io.Writer, job db.Job, payload workflow.JobPayload, reason stuckReason, processActive bool, reviewStatus reviewStatusDisplay) {
+func printJob(stdout io.Writer, job db.Job, payload workflow.JobPayload, reason stuckReason, processActive bool, reviewStatus reviewStatusDisplay, attempts []reviewFallbackAttempt) {
 	fmt.Fprintf(stdout, "id: %s\n", job.ID)
 	fmt.Fprintf(stdout, "state: %s\n", job.State)
 	if !reason.empty() {
@@ -1603,6 +1651,13 @@ func printJob(stdout io.Writer, job db.Job, payload workflow.JobPayload, reason 
 		model = "-"
 	}
 	fmt.Fprintf(stdout, "model: %s\n", model)
+	if len(attempts) > 0 {
+		fmt.Fprintf(stdout, "primary_cause: %s\n", reviewFallbackPrimaryCause(attempts))
+		fmt.Fprintln(stdout, "fallback_attempts:")
+		for i, attempt := range attempts {
+			fmt.Fprintf(stdout, "  %d. %s: %s\n", i+1, fallbackAttemptDisplayModel(attempt.Model), attempt.Class)
+		}
+	}
 	if payload.WorkflowID != "" {
 		fmt.Fprintf(stdout, "campaign: %s\n", payload.WorkflowID)
 	}
@@ -1633,6 +1688,17 @@ func printJob(stdout io.Writer, job db.Job, payload workflow.JobPayload, reason 
 	if err == nil {
 		fmt.Fprintf(stdout, "payload: %s\n", string(encoded))
 	}
+}
+
+// fallbackAttemptDisplayModel is an attempt's selector as the text view shows
+// it. --json carries the selector whole; here a character that is not
+// printable (a control, or a line or paragraph separator such as U+2028) must
+// not break the numbered layout, so such a selector is shown Go-quoted.
+func fallbackAttemptDisplayModel(model string) string {
+	if strings.ContainsFunc(model, func(r rune) bool { return !strconv.IsPrint(r) }) {
+		return strconv.Quote(model)
+	}
+	return model
 }
 
 func printReadOnlyWorktreeDiffSummary(stdout io.Writer, payload workflow.JobPayload, prefix string) {

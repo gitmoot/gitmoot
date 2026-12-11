@@ -1282,6 +1282,8 @@ another reviewer. No verdict ever triggers a model change.
 A quota failure also cools that model down for every review until the provider's reset
 (15 minutes when it names none): queued reviews start on the next pool model, and a
 fallback passes over cooling models (event review_model_cooldown_skip).
+run show lists each model a review fell back from with its failure class, in order, and
+names the first one's class primary_cause; payload blocker_class is only the latest.
 
 A request at a later head of a pull request with a saved verdict is a follow-up: it reviews
 only the files whose own change (merge base to head) moved since that verdict, read against

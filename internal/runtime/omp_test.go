@@ -773,6 +773,10 @@ func TestOmpPlanEvidenceSurvivesFailure(t *testing.T) {
 		if result.PlanMode != want {
 			t.Fatalf("Result.PlanMode on the non-zero-exit return = %q, want %q", result.PlanMode, want)
 		}
+		// #3070: a failed delivery still names the selector it asked for.
+		if result.RequestedModel != job.Model {
+			t.Fatalf("Result.RequestedModel on the non-zero-exit return = %q, want %q", result.RequestedModel, job.Model)
+		}
 	})
 	t.Run("an unparseable stream still reports the plan shape", func(t *testing.T) {
 		runner := &fakeRunner{results: []subprocess.Result{{Stdout: "not ndjson at all\n"}}}

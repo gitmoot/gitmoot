@@ -332,22 +332,27 @@ func (a OmpAdapter) Deliver(ctx context.Context, agent Agent, job Job) (Result, 
 	// are worth capturing. Only the complete-success path below publishes the
 	// provider as execution evidence.
 	content, sessionID, usage, final, parseErr := parseOmpStreamJSONWithProvider(result.Stdout)
+	// Every return below reports the selector this delivery asked for and the
+	// usage the stream proved, so they are set once here (#3070).
+	//
 	// A FAILED RUN IS STILL BILLED, on this path as much as on the parse-error path
 	// below: a run that spent 400k tokens and then died on a non-zero exit (an OOM
 	// kill, a crashed Bun binary, a SIGKILLed process group) spent them for real, and
 	// reporting 0/0 would hide the most expensive failures from every spend audit.
 	// The usage is whatever the partial stream proved before the process went down.
+	delivered := Result{
+		InputTokens:    usage.InputTokens,
+		OutputTokens:   usage.OutputTokens,
+		PlanMode:       planMode,
+		RequestedModel: effModel,
+	}
 	if err != nil {
 		if strings.TrimSpace(result.Stderr) == "" && parseErr != nil {
 			err = fmt.Errorf("%v: %w", parseErr, err)
 		}
-		return Result{
-			Raw:          result.Stdout + result.Stderr,
-			InputTokens:  usage.InputTokens,
-			OutputTokens: usage.OutputTokens,
-			PlanMode:     planMode,
-			SessionDiag:  newSessionDiag(result, err, sessionID),
-		}, ompCommandError(result, err)
+		delivered.Raw = result.Stdout + result.Stderr
+		delivered.SessionDiag = newSessionDiag(result, err, sessionID)
+		return delivered, ompCommandError(result, err)
 	}
 	// EXIT 0 IS NOT SUCCESS for omp under --mode=json: its process.exit(1) on a
 	// model error lives inside an `if (mode === "text")` branch, so a failed turn
@@ -361,24 +366,16 @@ func (a OmpAdapter) Deliver(ctx context.Context, agent Agent, job Job) (Result, 
 	// into this value. Dropping it would report 0/0 tokens for the runs that spend
 	// the most.
 	if parseErr != nil {
-		return Result{
-			Raw:          result.Stdout,
-			InputTokens:  usage.InputTokens,
-			OutputTokens: usage.OutputTokens,
-			PlanMode:     planMode,
-			SessionDiag:  newSessionDiag(result, nil, sessionID),
-		}, ompCommandError(result, parseErr)
+		delivered.Raw = result.Stdout
+		delivered.SessionDiag = newSessionDiag(result, nil, sessionID)
+		return delivered, ompCommandError(result, parseErr)
 	}
-	return Result{
-		Raw:              content,
-		Summary:          strings.TrimSpace(content),
-		InputTokens:      usage.InputTokens,
-		OutputTokens:     usage.OutputTokens,
-		PlanMode:         planMode,
-		UpstreamProvider: final.Provider,
-		ExecutedModel:    final.Model,
-		SessionDiag:      newSessionDiag(result, nil, sessionID),
-	}, nil
+	delivered.Raw = content
+	delivered.Summary = strings.TrimSpace(content)
+	delivered.UpstreamProvider = final.Provider
+	delivered.ExecutedModel = final.Model
+	delivered.SessionDiag = newSessionDiag(result, nil, sessionID)
+	return delivered, nil
 }
 
 func (a OmpAdapter) Health(ctx context.Context, agent Agent) error {

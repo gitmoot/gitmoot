@@ -127,6 +127,55 @@ const blockerBlockedEventKind = "blocker_runtime_unavailable"
 // stays auditable without decoding payloads.
 const reviewModelFallbackEventKind = "review_model_fallback"
 
+// The review_model_fallback message grammar is written by
+// reviewModelFallbackMessage and read back by parseReviewModelFallbackMessage
+// (run show, #3070). A new message opens with the "v2: " marker, outside every
+// field, then reads "<class> on <Go-quoted model>; falling back to review
+// model <next> ...", so no selector can hide, truncate or impersonate an
+// attempt. A message stored before that opens with the class and carries the
+// model bare, "<class> on <model>; ...", and still parses. No blocker class
+// is "v2:", so the marker never reads as a legacy class.
+const (
+	reviewModelFallbackMarker    = "v2: "
+	reviewModelFallbackFrom      = " on "
+	reviewModelFallbackSeparator = "; falling back to review model "
+)
+
+// reviewModelFallbackMessage is the review_model_fallback event text. The
+// lifecycle_generation marker is what remote review admission reads (#2245).
+func reviewModelFallbackMessage(class blockerClass, fromModel, toModel, toRuntime string, attempt, maxAttempts int, generation int64, detail string) string {
+	return fmt.Sprintf("%s%s%s%s%s%s on runtime %s (attempt %d/%d) lifecycle_generation=%d: %s",
+		reviewModelFallbackMarker, class, reviewModelFallbackFrom, strconv.Quote(fromModel), reviewModelFallbackSeparator, toModel, toRuntime, attempt, maxAttempts, generation, detail)
+}
+
+// legacyReviewModelFallbackPattern reads a message stored before the marker:
+// the bare model runs up to the separator, line breaks included.
+var legacyReviewModelFallbackPattern = regexp.MustCompile(`(?s)^(\S+)` + regexp.QuoteMeta(reviewModelFallbackFrom) + `(.*?)` + regexp.QuoteMeta(reviewModelFallbackSeparator))
+
+// parseReviewModelFallbackMessage reads the class and the abandoned model back
+// out of a review_model_fallback message. An empty model was not recorded.
+func parseReviewModelFallbackMessage(message string) (class, model string, ok bool) {
+	if rest, found := strings.CutPrefix(message, reviewModelFallbackMarker); found {
+		class, quotedModel, found := strings.Cut(rest, reviewModelFallbackFrom)
+		if !found || class == "" || strings.ContainsAny(class, " \t\n") {
+			return "", "", false
+		}
+		quoted, err := strconv.QuotedPrefix(quotedModel)
+		if err != nil || !strings.HasPrefix(quotedModel[len(quoted):], reviewModelFallbackSeparator) {
+			return "", "", false
+		}
+		if model, err = strconv.Unquote(quoted); err != nil {
+			return "", "", false
+		}
+		return class, model, true
+	}
+	match := legacyReviewModelFallbackPattern.FindStringSubmatch(message)
+	if match == nil {
+		return "", "", false
+	}
+	return match[1], match[2], true
+}
+
 // ompProviderTransportSignature is omp's rendering of a model provider that
 // stopped streaming mid-turn. Measured on this host (router smoke, PR #2167):
 // "omp turn failed (stopReason error): Provider stream stalled while waiting
@@ -903,6 +952,15 @@ func (w jobWorker) deferOperationalBlockerPreTerminal(ctx context.Context, jobID
 		// later fails identically, so keep the failure terminal.
 		return false, nil
 	}
+	// #3070: the event names the model the failing delivery's adapter reported
+	// handing its runtime, carried on its DeliveryError. Without that evidence
+	// (an adapter that passes no model, such as a shell script) the model is
+	// unknown; neither the payload pin nor current configuration stands in.
+	attemptedModel := ""
+	var failedDelivery workflow.DeliveryError
+	if errors.As(cause, &failedDelivery) {
+		attemptedModel = failedDelivery.Model
+	}
 	if ok {
 		payload.Model = next
 		// OWNER DECISION 2026-09-14: a quota/auth blocker (and, since #2469, an
@@ -957,8 +1015,7 @@ func (w jobWorker) deferOperationalBlockerPreTerminal(ctx context.Context, jobID
 		// fallback CREATES is what lets remote review admission recognise this
 		// re-queue as a sanctioned new attempt on a different model (#2245),
 		// using the same marker convention as retry_queued.
-		message = fmt.Sprintf("%s on %s; falling back to review model %s on runtime %s (attempt %d/%d) lifecycle_generation=%d: %s",
-			classification.Class, previousModel, payload.Model, payload.RuntimeOverride, attempt, maxOperationalBlockerRetries,
+		message = reviewModelFallbackMessage(classification.Class, attemptedModel, payload.Model, payload.RuntimeOverride, attempt, maxOperationalBlockerRetries,
 			latest.LifecycleGeneration+1, classification.Detail)
 	}
 	var transitioned bool

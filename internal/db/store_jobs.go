@@ -2750,7 +2750,17 @@ func (s *Store) ListJobEventsOfKindSince(ctx context.Context, kind, provider str
 }
 
 func (s *Store) ListJobEvents(ctx context.Context, jobID string) ([]JobEvent, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT job_id, kind, message, created_at, runtime, provider FROM job_events WHERE job_id = ? ORDER BY id`, jobID)
+	return s.queryJobEvents(ctx, `SELECT job_id, kind, message, created_at, runtime, provider FROM job_events WHERE job_id = ? ORDER BY id`, jobID)
+}
+
+// ListJobEventsByKind lists one job's events of one kind in id order, seeking
+// idx_job_events_kind_job_id instead of reading the job's whole history.
+func (s *Store) ListJobEventsByKind(ctx context.Context, jobID, kind string) ([]JobEvent, error) {
+	return s.queryJobEvents(ctx, `SELECT job_id, kind, message, created_at, runtime, provider FROM job_events WHERE kind = ? AND job_id = ? ORDER BY id`, kind, jobID)
+}
+
+func (s *Store) queryJobEvents(ctx context.Context, query string, args ...any) ([]JobEvent, error) {
+	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
