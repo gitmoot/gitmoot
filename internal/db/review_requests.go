@@ -84,7 +84,9 @@ ON CONFLICT(subject_key) DO NOTHING`, subjectKey, jobID, strings.ToLower(strings
 // The claim's requester is rewritten by the move, so in the same transaction
 // the old job keeps it as admitted_review_requester when it recorded none
 // (#3077): a review admitted before admission recorded its requester would
-// otherwise lose the only record of who asked for it.
+// otherwise lose the only record of who asked for it. The backfill leaves
+// updated_at alone: stall sweeps read it as the verdict time, and a move the
+// caller later undoes must not make an old verdict look fresh.
 func (s *Store) ReplaceReviewRequestJob(ctx context.Context, subjectKey, fromJobID, toJobID, requester string, owner ReviewRequestOwner) (bool, error) {
 	stamp := time.Now().UTC().Format(time.RFC3339Nano)
 	ctx, releaseLifecycle, err := s.AcquireJobLifecycle(ctx)
@@ -98,7 +100,7 @@ func (s *Store) ReplaceReviewRequestJob(ctx context.Context, subjectKey, fromJob
 	}
 	defer tx.Rollback()
 	if _, err := tx.ExecContext(ctx, `
-UPDATE jobs SET payload = json_set(payload, '$.admitted_review_requester', claim.requester), payload_rev = payload_rev + 1, updated_at = CURRENT_TIMESTAMP
+UPDATE jobs SET payload = json_set(payload, '$.admitted_review_requester', claim.requester), payload_rev = payload_rev + 1
 FROM (SELECT trim(requester) AS requester FROM review_requests WHERE subject_key = ? AND job_id = ? AND trim(requester) != '') AS claim
 WHERE jobs.id = ? AND json_valid(jobs.payload)
 	AND NULLIF(trim(COALESCE(json_extract(jobs.payload, '$.admitted_review_requester'), '')), '') IS NULL`,

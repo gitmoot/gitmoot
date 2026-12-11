@@ -8,7 +8,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"strings"
 	"time"
 
 	"github.com/gitmoot/gitmoot/internal/config"
@@ -151,7 +150,7 @@ func engineDispatchedInFlight(ctx context.Context, store *db.Store) ([]db.Job, e
 			return nil, err
 		}
 		for _, job := range jobs {
-			if strings.HasPrefix(job.ID, db.SessionJobIDPrefix) {
+			if db.IsSessionRecordedJob(job) {
 				continue
 			}
 			inFlight = append(inFlight, job)

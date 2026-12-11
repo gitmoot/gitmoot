@@ -77,11 +77,19 @@ func TestPullRequestAttributionIgnoresALaterReviewRerun3077(t *testing.T) {
 	}
 	exec(`INSERT INTO jobs(id, agent, type, state, payload, repo, pull_request, created_at, updated_at)
 		VALUES ('roleless-rerun', 'remote-reviewer', 'review', 'succeeded', '{"acting_org_role":"lane"}', 'acme/widget', 9, '2026-12-09 09:14:00', '2026-12-09 09:20:00')`)
+	before, err := store.GetJob(ctx, "roleless-first")
+	if err != nil {
+		t.Fatal(err)
+	}
 	if moved, err := store.ReplaceReviewRequestJob(ctx, rolelessSubject, "roleless-first", "roleless-rerun", "lane", db.ReviewRequestOwner{}); err != nil || !moved {
 		t.Fatalf("supersede roleless: %v %v", moved, err)
 	}
 	if role, err := pullRequestAttributedRole(ctx, store, "acme/widget", 9); err != nil || role != "remote-reviewer" {
 		t.Fatalf("roleless review attributed role = %q, %v; want its claim's requester remote-reviewer", role, err)
+	}
+	// The backfill is not a verdict: stall sweeps read updated_at as one.
+	if after, err := store.GetJob(ctx, "roleless-first"); err != nil || after.UpdatedAt != before.UpdatedAt {
+		t.Fatalf("superseded review updated_at = %v (%v), want it kept at %v", after.UpdatedAt, err, before.UpdatedAt)
 	}
 
 	exec(`INSERT INTO jobs(id, agent, type, state, payload, repo, pull_request, created_at, updated_at)
