@@ -374,7 +374,14 @@ type JobPayload struct {
 	// succeeds with model evidence, so reports never mistake a request or an
 	// enqueue snapshot for execution evidence.
 	ExecutedModel string `json:"executed_model,omitempty"`
-	Effort        string `json:"effort,omitempty"`
+	// DeliveredModel is the model delivery DeliveredModelGeneration resolved
+	// and handed the runtime, written before the runtime starts (#3070), so a
+	// failed delivery still names the model it ran on. A review fallback reads
+	// it only when the generation matches the failing run's; anything else is a
+	// previous attempt's and reads as unknown.
+	DeliveredModel           string `json:"delivered_model,omitempty"`
+	DeliveredModelGeneration int64  `json:"delivered_model_generation,omitempty"`
+	Effort                   string `json:"effort,omitempty"`
 	// Plan / PlanInto are the requested plan mode (#1479); PlanMode is the
 	// resolved EVIDENCE the adapter reported after dispatch —
 	// "plan-into:<model>", "plan-into:<runtime-default>", or absent for a normal
@@ -1563,6 +1570,11 @@ func (m Mailbox) deliver(ctx context.Context, adapter DeliveryAdapter, agent run
 	if m.RuntimeDefaultEffort != nil {
 		delivery.RuntimeDefaultEffort = m.RuntimeDefaultEffort(agent.Runtime)
 	}
+	payload.DeliveredModel = runtime.EffectiveModel(agent, delivery)
+	payload.DeliveredModelGeneration = job.LifecycleGeneration
+	// Best effort, like the OnPID write: losing the record costs only the
+	// model name in a later fallback event, never the delivery.
+	_ = m.savePayload(ctx, job.ID, *payload)
 	result, err := adapter.Deliver(ctx, agent, delivery)
 	// Record the model the adapter actually executed with on successful delivery
 	// (#3089) so metrics and jobs.model reflect real execution evidence rather

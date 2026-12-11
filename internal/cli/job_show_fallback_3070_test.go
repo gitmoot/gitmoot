@@ -5,6 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -18,8 +21,9 @@ import (
 // the primary cause. The payload's blocker_class is only the latest, so a
 // quota on the second model must not stand for the whole review. The review
 // is a direct one: it pins no model and runs on the registered reviewer's,
-// whose selector carries interior whitespace, so the first attempt names the
-// model the delivery resolved to and still parses back.
+// whose selector carries interior whitespace. Each failure comes out of a real
+// delivery, so the first attempt names the model that delivery recorded and
+// still parses back.
 func TestRunShowListsEachReviewFallbackAttemptAndTheFirstCause3070(t *testing.T) {
 	const notFound = "omp turn failed (stopReason error): Codex error event: The 'gpt-6-sol' model is not supported when using Codex with a ChatGPT account. (code=model_not_found)"
 	quota, ok := classifyOperationalBlocker(workflow.DeliveryError{Err: errors.New(xaiCreditsExhausted)}, time.Now())
@@ -31,9 +35,19 @@ func TestRunShowListsEachReviewFallbackAttemptAndTheFirstCause3070(t *testing.T)
 	store, home := blockerE2EHome(t)
 	checkout := t.TempDir()
 	seedDaemonWorkerRepo(t, store, "owner/repo", checkout)
-	seedDaemonWorkerAgent(t, store, "omp-reviewer", runtime.OmpRuntime, "true", []string{"review"}, "owner/repo")
+	state := t.TempDir()
+	failures := []string{filepath.Join(state, "1"), filepath.Join(state, "2")}
+	for i, failure := range []string{notFound, xaiCreditsExhausted} {
+		if err := os.WriteFile(failures[i], []byte(failure), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Delivery N prints failure N and exits non-zero.
+	script := fmt.Sprintf(`n=$(cat %[1]q 2>/dev/null || echo 0); n=$((n+1)); echo "$n" > %[1]q; cat %[2]q/"$n" 1>&2; exit 1`,
+		filepath.Join(state, "count"), state)
+	seedDaemonWorkerAgent(t, store, "script-reviewer", runtime.ShellRuntime, script, []string{"review"}, "owner/repo")
 	const reviewerModel = "openai-codex/gpt-6 sol"
-	agent, err := store.GetAgent(ctx, "omp-reviewer")
+	agent, err := store.GetAgent(ctx, "script-reviewer")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -41,18 +55,13 @@ func TestRunShowListsEachReviewFallbackAttemptAndTheFirstCause3070(t *testing.T)
 	if err := store.UpsertAgent(ctx, agent); err != nil {
 		t.Fatal(err)
 	}
-	request := poolReviewRequest("job-3070", "omp-reviewer")
+	request := poolReviewRequest("job-3070", "script-reviewer")
 	request.ReviewModelPool = []string{"xai-oauth/grok-4.7", "anthropic/claude-opus-5-5"}
-	remote := "remote"
-	request.ExecBackend = &remote
 	enqueueDaemonWorkerJob(t, store, request)
 	worker := blockerE2EWorker(store, home, checkout)
-	for _, failure := range []string{notFound, xaiCreditsExhausted} {
-		if moved, err := store.TransitionJobState(ctx, request.ID, string(workflow.JobQueued), string(workflow.JobRunning)); err != nil || !moved {
-			t.Fatalf("claim: moved=%v err=%v", moved, err)
-		}
-		if deferred, err := worker.deferOperationalBlockerPreTerminal(ctx, request.ID, workflow.DeliveryError{Err: errors.New(failure)}); err != nil || !deferred {
-			t.Fatalf("fallback after %q: deferred=%v err=%v", failure, deferred, err)
+	for range failures {
+		if err := runQueuedJobsForRepo(ctx, worker, 1, "", ""); err != nil {
+			t.Fatalf("dispatch: %v", err)
 		}
 	}
 	if _, payload := blockerE2EJobPayload(t, store, request.ID); payload.BlockerClass != string(quota.Class) {

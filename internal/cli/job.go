@@ -11,7 +11,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -374,7 +373,11 @@ func showRun(args []string, stdout, stderr io.Writer, command, onlyType string) 
 		}
 		reason = loadStuckReason(store, job)
 		reviewStatus = deriveReviewStatus(context.Background(), store, job, time.Now().UTC())
-		attempts = loadReviewFallbackAttempts(store, job.ID)
+		// The rest of the run stays readable when its fallback history is not,
+		// but the gap is reported rather than shown as "no fallbacks".
+		if attempts, err = loadReviewFallbackAttempts(store, job.ID); err != nil {
+			fmt.Fprintf(stderr, "%s: warning: could not read review fallback history: %v\n", command, err)
+		}
 		return nil
 	}); err != nil {
 		fmt.Fprintf(stderr, "%s: %v\n", command, err)
@@ -442,28 +445,21 @@ type reviewFallbackAttempt struct {
 	Class string `json:"class"`
 }
 
-// reviewModelFallbackPattern reads back the class and the abandoned model a
-// review_model_fallback event names. Its message is written by
-// reviewModelFallbackMessage as "<class> on <model><separator>...". The model
-// runs up to the separator, so a selector with interior whitespace still
-// parses; an empty model is an event written before #3070 recorded the
-// delivered model, and reads back unknown.
-var reviewModelFallbackPattern = regexp.MustCompile(`^(\S+) on (.*?)` + regexp.QuoteMeta(reviewModelFallbackSeparator))
-
 // loadReviewFallbackAttempts lists a run's review model fallbacks in event
-// order. Like loadStuckReason it is best effort: a lookup error lists none.
-func loadReviewFallbackAttempts(store *db.Store, jobID string) []reviewFallbackAttempt {
+// order. An event that names no model (one written before #3070 recorded the
+// delivered model) lists it as unknown.
+func loadReviewFallbackAttempts(store *db.Store, jobID string) ([]reviewFallbackAttempt, error) {
 	events, err := store.ListJobEventsByKind(context.Background(), jobID, reviewModelFallbackEventKind)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	var attempts []reviewFallbackAttempt
 	for _, event := range events {
-		if match := reviewModelFallbackPattern.FindStringSubmatch(event.Message); match != nil {
-			attempts = append(attempts, reviewFallbackAttempt{Model: firstNonEmpty(match[2], "-"), Class: match[1]})
+		if class, model, ok := parseReviewModelFallbackMessage(event.Message); ok {
+			attempts = append(attempts, reviewFallbackAttempt{Model: firstNonEmpty(model, "-"), Class: class})
 		}
 	}
-	return attempts
+	return attempts, nil
 }
 
 // reviewFallbackPrimaryCause is the class of the first model a run fell back

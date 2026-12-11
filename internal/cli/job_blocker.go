@@ -127,25 +127,34 @@ const blockerBlockedEventKind = "blocker_runtime_unavailable"
 // stays auditable without decoding payloads.
 const reviewModelFallbackEventKind = "review_model_fallback"
 
-// reviewModelFallbackSeparator ends the abandoned model in a
-// review_model_fallback message. reviewModelFallbackMessage writes it and
-// reviewModelFallbackPattern (run show, #3070) reads up to it, so the two
-// cannot drift apart.
-const reviewModelFallbackSeparator = "; falling back to review model "
+// The review_model_fallback message grammar, "<class> on <model>; falling back
+// to review model <next> ...", is written by reviewModelFallbackMessage and
+// read back by parseReviewModelFallbackMessage (run show, #3070). Messages
+// stored since #2171 already have this form, so the parser reads them too.
+const (
+	reviewModelFallbackFrom      = " on "
+	reviewModelFallbackSeparator = "; falling back to review model "
+)
 
 // reviewModelFallbackMessage is the review_model_fallback event text. The
 // lifecycle_generation marker is what remote review admission reads (#2245).
 func reviewModelFallbackMessage(class blockerClass, fromModel, toModel, toRuntime string, attempt, maxAttempts int, generation int64, detail string) string {
-	return fmt.Sprintf("%s on %s%s%s on runtime %s (attempt %d/%d) lifecycle_generation=%d: %s",
-		class, fromModel, reviewModelFallbackSeparator, toModel, toRuntime, attempt, maxAttempts, generation, detail)
+	return fmt.Sprintf("%s%s%s%s%s on runtime %s (attempt %d/%d) lifecycle_generation=%d: %s",
+		class, reviewModelFallbackFrom, fromModel, reviewModelFallbackSeparator, toModel, toRuntime, attempt, maxAttempts, generation, detail)
 }
 
-// deliveredReviewModel is the model a review delivery resolved to, by the
-// delivery's own precedence: the job's model, then the agent's model unless a
-// runtime override cleared it, then the runtime's configured default.
-func deliveredReviewModel(jobModel, runtimeOverride string, agent db.Agent, runtimeDefaultModel func(string) string) string {
-	resolved := runtime.ApplyJobRuntimeOverride(runtime.Agent{Name: agent.Name, Runtime: agent.Runtime, Model: agent.Model}, runtimeOverride, "")
-	return runtime.EffectiveModel(resolved, runtime.Job{Model: jobModel, RuntimeDefaultModel: runtimeDefaultModel(strings.TrimSpace(resolved.Runtime))})
+// reviewModelFallbackPattern takes the model up to the separator, so a
+// selector with interior whitespace still parses.
+var reviewModelFallbackPattern = regexp.MustCompile(`^(\S+)` + regexp.QuoteMeta(reviewModelFallbackFrom) + `(.*?)` + regexp.QuoteMeta(reviewModelFallbackSeparator))
+
+// parseReviewModelFallbackMessage reads the class and the abandoned model back
+// out of a reviewModelFallbackMessage. An empty model was not recorded.
+func parseReviewModelFallbackMessage(message string) (class, model string, ok bool) {
+	match := reviewModelFallbackPattern.FindStringSubmatch(message)
+	if match == nil {
+		return "", "", false
+	}
+	return match[1], match[2], true
 }
 
 // ompProviderTransportSignature is omp's rendering of a model provider that
@@ -924,16 +933,15 @@ func (w jobWorker) deferOperationalBlockerPreTerminal(ctx context.Context, jobID
 		// later fails identically, so keep the failure terminal.
 		return false, nil
 	}
+	// #3070: the event names the model the failing delivery handed the
+	// runtime, as that delivery recorded it. A direct review pins no model, so
+	// the pin alone is evidence only when set; a record from an earlier run is
+	// not this one's, and neither leaves the model unknown.
 	attemptedModel := previousModel
+	if payload.DeliveredModelGeneration == latest.LifecycleGeneration && strings.TrimSpace(payload.DeliveredModel) != "" {
+		attemptedModel = strings.TrimSpace(payload.DeliveredModel)
+	}
 	if ok {
-		// #3070: a direct review leaves payload.Model empty and runs on the
-		// registered reviewer's model, so the event names the model the
-		// abandoned delivery resolved to, not the empty override.
-		agent, agentErr := w.Store.GetAgent(ctx, latest.Agent)
-		if agentErr != nil {
-			agent = db.Agent{}
-		}
-		attemptedModel = deliveredReviewModel(previousModel, previousRuntime, agent, runtimeDefaultModelResolver(w.ConfigHome))
 		payload.Model = next
 		// OWNER DECISION 2026-09-14: a quota/auth blocker (and, since #2469, an
 		// unknown model) falls back by moving to
@@ -954,7 +962,9 @@ func (w jobWorker) deferOperationalBlockerPreTerminal(ctx context.Context, jobID
 		// and keep their runtime.
 		effectiveRuntime := previousRuntime
 		if effectiveRuntime == "" {
-			effectiveRuntime = strings.TrimSpace(agent.Runtime)
+			if agent, agentErr := w.Store.GetAgent(ctx, latest.Agent); agentErr == nil {
+				effectiveRuntime = strings.TrimSpace(agent.Runtime)
+			}
 		}
 		if reviewFallbackSwitchesToOmp(effectiveRuntime) {
 			overrideRuntime, overrideRef, overrideErr := resolveJobRuntimeOverride(runtime.OmpRuntime, "")
