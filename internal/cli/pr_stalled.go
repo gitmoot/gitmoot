@@ -537,15 +537,16 @@ func (env *prStalledEnv) resolveOwner(attributed, repo string) (owner, source, g
 	return resolution.Owner, resolution.Source, resolution.Gone
 }
 
-// pullRequestAttributedRole is #2671's blocked-task attribution keyed by pull
-// request: the review requester, then the acting role of the newest implement
-// run, then the pull request owner. "" means none was recorded.
+// pullRequestAttributedRole is the seat that owns a pull request's change
+// (#3077): the acting role of its newest implement run, then the requester of
+// its first review, then the pull request owner. A review re-run by another
+// seat never moves it. "" means none was recorded.
 func pullRequestAttributedRole(ctx context.Context, store *db.Store, repo string, pullRequest int) (string, error) {
 	attribution, err := store.PullRequestJobAttribution(ctx, repo, pullRequest)
 	if err != nil {
 		return "", err
 	}
-	if role := workflow.NormalizeActingOrgRole(firstNonEmpty(attribution.Requester, attribution.ActingRole)); role != "" {
+	if role := workflow.NormalizeActingOrgRole(firstNonEmpty(attribution.ActingRole, attribution.Requester)); role != "" {
 		return role, nil
 	}
 	owner, err := store.ResolvePullRequestOwner(ctx, repo, pullRequest, "")

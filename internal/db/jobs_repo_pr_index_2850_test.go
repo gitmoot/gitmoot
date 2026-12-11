@@ -61,7 +61,7 @@ func TestPullRequestJobAttributionSeeksThePullRequestAfterUpgrade(t *testing.T) 
 		t.Fatalf("ReviewJobPayloads = %+v, %v; want only review-7", reviews, err)
 	}
 
-	plan := explainQueryPlan(t, store, jobAttributionSQL(pullRequestAttributionScope, pullRequestAttributionActingScope),
+	plan := explainQueryPlan(t, store, jobAttributionSQL(pullRequestAttributionScope, pullRequestAttributionActingScope, true),
 		"acme/widget", 7, "acme/widget", 7, "acme/widget", 7)
 	if strings.Contains(plan, "idx_jobs_repo (repo=?)") || strings.Contains(plan, "SCAN j") {
 		t.Fatalf("attribution plan still reads the whole repo:\n%s", plan)

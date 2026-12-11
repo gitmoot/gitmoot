@@ -418,19 +418,21 @@ func (s *Store) TaskJobAttribution(ctx context.Context, repo, taskID string) (Ta
 		return TaskJobAttribution{}, nil
 	}
 	const scope = `FROM jobs j WHERE j.repo = ? AND json_valid(j.payload) AND json_extract(j.payload, '$.task_id') = ?`
-	return s.jobAttribution(ctx, scope, scope, repo, taskID)
+	return s.jobAttribution(ctx, scope, scope, false, repo, taskID)
 }
 
 // PullRequestJobAttribution is TaskJobAttribution keyed by pull request rather
 // than by task, so a pull request without a review task still resolves
-// (#2677): the newest review requester of any of its jobs, and the acting role
-// of its newest implement job. PullRequest is the pull request itself.
+// (#2677): the FIRST review requester of any of its jobs, and the acting role
+// of its newest implement job. PullRequest is the pull request itself. The
+// first requester, not the newest, is the seat that owns the change: a later
+// re-run by another seat must not take the pull request over (#3077).
 func (s *Store) PullRequestJobAttribution(ctx context.Context, repo string, pullRequest int) (TaskJobAttribution, error) {
 	repo = strings.TrimSpace(repo)
 	if repo == "" || pullRequest <= 0 {
 		return TaskJobAttribution{}, nil
 	}
-	return s.jobAttribution(ctx, pullRequestAttributionScope, pullRequestAttributionActingScope, repo, pullRequest)
+	return s.jobAttribution(ctx, pullRequestAttributionScope, pullRequestAttributionActingScope, true, repo, pullRequest)
 }
 
 // The jobs PullRequestJobAttribution reads. idx_jobs_repo_pr_created (#2850)
@@ -446,12 +448,17 @@ const (
 
 // jobAttributionSQL is the attribution query over the jobs selected by scope
 // (a FROM ... WHERE clause); actingScope, taking the same arguments, selects
-// the jobs whose acting role counts. It takes the arguments three times.
-func jobAttributionSQL(scope, actingScope string) string {
+// the jobs whose acting role counts. firstRequester reads the oldest review
+// requester instead of the newest. It takes the arguments three times.
+func jobAttributionSQL(scope, actingScope string, firstRequester bool) string {
+	requesterOrder := "DESC"
+	if firstRequester {
+		requesterOrder = "ASC"
+	}
 	return `SELECT
 	(SELECT (SELECT trim(r.requester) FROM review_requests r WHERE r.job_id = j.id AND trim(r.requester) != '' LIMIT 1) ` + scope + `
 		AND EXISTS (SELECT 1 FROM review_requests r WHERE r.job_id = j.id AND trim(r.requester) != '')
-		ORDER BY j.created_at DESC, j.id DESC LIMIT 1),
+		ORDER BY j.created_at ` + requesterOrder + `, j.id ` + requesterOrder + ` LIMIT 1),
 	(SELECT trim(json_extract(j.payload, '$.acting_org_role')) ` + actingScope + `
 		AND json_type(j.payload, '$.acting_org_role') = 'text'
 		AND trim(json_extract(j.payload, '$.acting_org_role')) != ''
@@ -462,10 +469,10 @@ func jobAttributionSQL(scope, actingScope string) string {
 
 // jobAttribution runs jobAttributionSQL over the jobs selected by scope and
 // actingScope.
-func (s *Store) jobAttribution(ctx context.Context, scope, actingScope string, args ...any) (TaskJobAttribution, error) {
+func (s *Store) jobAttribution(ctx context.Context, scope, actingScope string, firstRequester bool, args ...any) (TaskJobAttribution, error) {
 	var requester, actingRole sql.NullString
 	var pullRequest sql.NullInt64
-	err := s.db.QueryRowContext(ctx, jobAttributionSQL(scope, actingScope),
+	err := s.db.QueryRowContext(ctx, jobAttributionSQL(scope, actingScope, firstRequester),
 		append(append(append([]any{}, args...), args...), args...)...).Scan(&requester, &actingRole, &pullRequest)
 	if err != nil {
 		return TaskJobAttribution{}, err
