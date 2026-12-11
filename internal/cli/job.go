@@ -373,10 +373,13 @@ func showRun(args []string, stdout, stderr io.Writer, command, onlyType string) 
 		}
 		reason = loadStuckReason(store, job)
 		reviewStatus = deriveReviewStatus(context.Background(), store, job, time.Now().UTC())
-		// The rest of the run stays readable when its fallback history is not,
-		// but the gap is reported rather than shown as "no fallbacks".
-		if attempts, err = loadReviewFallbackAttempts(store, job.ID); err != nil {
-			fmt.Fprintf(stderr, "%s: warning: could not read review fallback history: %v\n", command, err)
+		// Only a review falls back across models. The rest of the run stays
+		// readable when its fallback history is not, but the gap is reported
+		// rather than shown as "no fallbacks".
+		if job.Type == "review" {
+			if attempts, err = loadReviewFallbackAttempts(store, job.ID); err != nil {
+				fmt.Fprintf(stderr, "%s: warning: could not read review fallback history: %v\n", command, err)
+			}
 		}
 		return nil
 	}); err != nil {

@@ -374,11 +374,7 @@ type JobPayload struct {
 	// succeeds with model evidence, so reports never mistake a request or an
 	// enqueue snapshot for execution evidence.
 	ExecutedModel string `json:"executed_model,omitempty"`
-	// DeliveredModel is the model the latest delivery handed the runtime
-	// (#3070). It lives only in memory: Run copies it onto the DeliveryError of
-	// a failed delivery, so a review fallback names the model that failed.
-	DeliveredModel string `json:"-"`
-	Effort         string `json:"effort,omitempty"`
+	Effort        string `json:"effort,omitempty"`
 	// Plan / PlanInto are the requested plan mode (#1479); PlanMode is the
 	// resolved EVIDENCE the adapter reported after dispatch —
 	// "plan-into:<model>", "plan-into:<runtime-default>", or absent for a normal
@@ -1089,8 +1085,10 @@ func (m Mailbox) resolveEnqueueModelForAgent(agent runtime.Agent, request JobReq
 // as a retryable operational blocker. Error() is transparent so every existing
 // string-based consumer of a delivery failure stays byte-identical.
 //
-// Model is the model the failed delivery handed the runtime ("" when it
-// resolved none), so a review fallback can name what failed (#3070).
+// Model is the model selector the adapter reported handing its runtime
+// (runtime.Result.RequestedModel), "" when it passed none, so a review
+// fallback can name what failed (#3070). deliver builds it at the adapter
+// boundary; asDeliveryError marks any other delivery-path error.
 type DeliveryError struct {
 	Err   error
 	Model string
@@ -1098,6 +1096,16 @@ type DeliveryError struct {
 
 func (e DeliveryError) Error() string { return e.Err.Error() }
 func (e DeliveryError) Unwrap() error { return e.Err }
+
+// asDeliveryError returns err as a DeliveryError, keeping one deliver already
+// built at the adapter boundary.
+func asDeliveryError(err error) DeliveryError {
+	var delivery DeliveryError
+	if errors.As(err, &delivery) {
+		return delivery
+	}
+	return DeliveryError{Err: err}
+}
 
 // ErrJobDeferred is reported by Mailbox.Run (and Engine.RunJob) when a
 // delivery-seam failure was classified as an operational blocker and the injected
@@ -1219,7 +1227,7 @@ func (m Mailbox) run(ctx context.Context, jobID string, agent runtime.Agent, ada
 	}
 	firstRaw, firstRefreshedRef, firstEphemeral, firstDiag, firstErr := m.deliver(ctx, adapter, agent, job, &payload, prompt)
 	if firstErr != nil {
-		deliveryErr := DeliveryError{Err: firstErr, Model: payload.DeliveredModel}
+		deliveryErr := asDeliveryError(firstErr)
 		// PRE-TERMINAL operational-blocker classification (#532 slice E): consult the
 		// injected deferrer BEFORE failing. If it re-queues the job (running->queued +
 		// job.deferred), do NOT call m.fail — no job.failed reaches the [events] sink
@@ -1317,7 +1325,7 @@ func (m Mailbox) run(ctx context.Context, jobID string, agent runtime.Agent, ada
 			repairPrompt := prompts.RenderRepairPrompt(lastRaw, parseErr)
 			repairRaw, repairRefreshedRef, repairEphemeral, repairDiag, repairErr := m.deliver(ctx, adapter, agent, job, &payload, repairPrompt)
 			if repairErr != nil {
-				deliveryErr := DeliveryError{Err: repairErr, Model: payload.DeliveredModel}
+				deliveryErr := asDeliveryError(repairErr)
 				// Same pre-terminal seam as the first delivery, but the deferrer's
 				// duplicate-side-effect guard REFUSES this job: the persisted RawOutputs
 				// from the completed first delivery prove side-effectful execution, so it
@@ -1573,8 +1581,12 @@ func (m Mailbox) deliver(ctx context.Context, adapter DeliveryAdapter, agent run
 	if m.RuntimeDefaultEffort != nil {
 		delivery.RuntimeDefaultEffort = m.RuntimeDefaultEffort(agent.Runtime)
 	}
-	payload.DeliveredModel = runtime.EffectiveModel(agent, delivery)
 	result, err := adapter.Deliver(ctx, agent, delivery)
+	if err != nil {
+		// The adapter's own failure carries the model it asked its runtime for
+		// (#3070), so a review fallback names what failed without guessing.
+		err = DeliveryError{Err: err, Model: strings.TrimSpace(result.RequestedModel)}
+	}
 	// Record the model the adapter actually executed with on successful delivery
 	// (#3089) so metrics and jobs.model reflect real execution evidence rather
 	// than a stale enqueue-time default or a model-less runtime like shell.

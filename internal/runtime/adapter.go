@@ -200,6 +200,12 @@ type Result struct {
 	// empty when the runtime reported no model, including adapters that run
 	// none (such as ShellAdapter), so metrics report unknown.
 	ExecutedModel string
+	// RequestedModel is the model selector this adapter handed its runtime
+	// (omp's --model), set on failure returns too so a failed delivery can be
+	// named by the model it asked for (#3070). It is dispatch evidence, not
+	// execution evidence, and empty for adapters that pass no model (such as
+	// ShellAdapter).
+	RequestedModel string
 	// SessionDiag carries process-level diagnostics for the runtime CLI run
 	// backing this delivery (#806). Adapters populate it best-effort on every
 	// Deliver return that actually ran a CLI process — success and failure alike —

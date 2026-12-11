@@ -342,11 +342,12 @@ func (a OmpAdapter) Deliver(ctx context.Context, agent Agent, job Job) (Result, 
 			err = fmt.Errorf("%v: %w", parseErr, err)
 		}
 		return Result{
-			Raw:          result.Stdout + result.Stderr,
-			InputTokens:  usage.InputTokens,
-			OutputTokens: usage.OutputTokens,
-			PlanMode:     planMode,
-			SessionDiag:  newSessionDiag(result, err, sessionID),
+			Raw:            result.Stdout + result.Stderr,
+			InputTokens:    usage.InputTokens,
+			OutputTokens:   usage.OutputTokens,
+			PlanMode:       planMode,
+			RequestedModel: effModel,
+			SessionDiag:    newSessionDiag(result, err, sessionID),
 		}, ompCommandError(result, err)
 	}
 	// EXIT 0 IS NOT SUCCESS for omp under --mode=json: its process.exit(1) on a
@@ -362,11 +363,12 @@ func (a OmpAdapter) Deliver(ctx context.Context, agent Agent, job Job) (Result, 
 	// the most.
 	if parseErr != nil {
 		return Result{
-			Raw:          result.Stdout,
-			InputTokens:  usage.InputTokens,
-			OutputTokens: usage.OutputTokens,
-			PlanMode:     planMode,
-			SessionDiag:  newSessionDiag(result, nil, sessionID),
+			Raw:            result.Stdout,
+			InputTokens:    usage.InputTokens,
+			OutputTokens:   usage.OutputTokens,
+			PlanMode:       planMode,
+			RequestedModel: effModel,
+			SessionDiag:    newSessionDiag(result, nil, sessionID),
 		}, ompCommandError(result, parseErr)
 	}
 	return Result{
@@ -377,6 +379,7 @@ func (a OmpAdapter) Deliver(ctx context.Context, agent Agent, job Job) (Result, 
 		PlanMode:         planMode,
 		UpstreamProvider: final.Provider,
 		ExecutedModel:    final.Model,
+		RequestedModel:   effModel,
 		SessionDiag:      newSessionDiag(result, nil, sessionID),
 	}, nil
 }

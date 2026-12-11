@@ -5,9 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -16,14 +13,26 @@ import (
 	"github.com/gitmoot/gitmoot/internal/workflow"
 )
 
+// modelReportingAdapter fails each delivery with the next scripted error and,
+// like OmpAdapter, reports the selector it would have handed its runtime.
+type modelReportingAdapter struct {
+	failures []string
+	calls    int
+}
+
+func (a *modelReportingAdapter) Deliver(_ context.Context, agent runtime.Agent, job runtime.Job) (runtime.Result, error) {
+	failure := a.failures[a.calls]
+	a.calls++
+	return runtime.Result{RequestedModel: runtime.EffectiveModel(agent, job)}, errors.New(failure)
+}
+
 // #3070: a review that fell back across models reports each abandoned model
 // with its own failure class, in order, and names the first one's class as
 // the primary cause. The payload's blocker_class is only the latest, so a
 // quota on the second model must not stand for the whole review. The review
 // is a direct one: it pins no model and runs on the registered reviewer's,
-// whose selector carries interior whitespace. Each failure comes out of a real
-// delivery, so the first attempt names the model that delivery recorded and
-// still parses back.
+// whose selector carries interior whitespace. Each attempt names the model
+// its adapter reported asking for, and still parses back.
 func TestRunShowListsEachReviewFallbackAttemptAndTheFirstCause3070(t *testing.T) {
 	const notFound = "omp turn failed (stopReason error): Codex error event: The 'gpt-6-sol' model is not supported when using Codex with a ChatGPT account. (code=model_not_found)"
 	quota, ok := classifyOperationalBlocker(workflow.DeliveryError{Err: errors.New(xaiCreditsExhausted)}, time.Now())
@@ -35,19 +44,9 @@ func TestRunShowListsEachReviewFallbackAttemptAndTheFirstCause3070(t *testing.T)
 	store, home := blockerE2EHome(t)
 	checkout := t.TempDir()
 	seedDaemonWorkerRepo(t, store, "owner/repo", checkout)
-	state := t.TempDir()
-	failures := []string{filepath.Join(state, "1"), filepath.Join(state, "2")}
-	for i, failure := range []string{notFound, xaiCreditsExhausted} {
-		if err := os.WriteFile(failures[i], []byte(failure), 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	// Delivery N prints failure N and exits non-zero.
-	script := fmt.Sprintf(`n=$(cat %[1]q 2>/dev/null || echo 0); n=$((n+1)); echo "$n" > %[1]q; cat %[2]q/"$n" 1>&2; exit 1`,
-		filepath.Join(state, "count"), state)
-	seedDaemonWorkerAgent(t, store, "script-reviewer", runtime.ShellRuntime, script, []string{"review"}, "owner/repo")
+	seedDaemonWorkerAgent(t, store, "reviewer", runtime.ShellRuntime, "unused", []string{"review"}, "owner/repo")
 	const reviewerModel = "openai-codex/gpt-6 sol"
-	agent, err := store.GetAgent(ctx, "script-reviewer")
+	agent, err := store.GetAgent(ctx, "reviewer")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -55,14 +54,19 @@ func TestRunShowListsEachReviewFallbackAttemptAndTheFirstCause3070(t *testing.T)
 	if err := store.UpsertAgent(ctx, agent); err != nil {
 		t.Fatal(err)
 	}
-	request := poolReviewRequest("job-3070", "script-reviewer")
+	request := poolReviewRequest("job-3070", "reviewer")
 	request.ReviewModelPool = []string{"xai-oauth/grok-4.7", "anthropic/claude-opus-5-5"}
 	enqueueDaemonWorkerJob(t, store, request)
 	worker := blockerE2EWorker(store, home, checkout)
-	for range failures {
+	adapter := &modelReportingAdapter{failures: []string{notFound, xaiCreditsExhausted}}
+	worker.AdapterFactory = func(runtime.Agent, string) (workflow.DeliveryAdapter, error) { return adapter, nil }
+	for range adapter.failures {
 		if err := runQueuedJobsForRepo(ctx, worker, 1, "", ""); err != nil {
 			t.Fatalf("dispatch: %v", err)
 		}
+	}
+	if adapter.calls != 2 {
+		t.Fatalf("deliveries = %d, want 2", adapter.calls)
 	}
 	if _, payload := blockerE2EJobPayload(t, store, request.ID); payload.BlockerClass != string(quota.Class) {
 		t.Fatalf("payload blocker_class = %q, want the latest class %q", payload.BlockerClass, quota.Class)
@@ -101,5 +105,22 @@ func TestRunShowListsEachReviewFallbackAttemptAndTheFirstCause3070(t *testing.T)
 	wantAttempts := []string{reviewerModel + "=" + string(blockerClassModelUnavailable), "xai-oauth/grok-4.7=" + string(quota.Class)}
 	if out.PrimaryCause != string(blockerClassModelUnavailable) || strings.Join(got, "\n") != strings.Join(wantAttempts, "\n") {
 		t.Fatalf("run show --json primary_cause=%q attempts=%q; want %q and %q", out.PrimaryCause, got, blockerClassModelUnavailable, wantAttempts)
+	}
+}
+
+// #3070: a selector the parser cannot delimit by eye (a newline, or the
+// separator itself) still reads back whole from a new message, and a message
+// stored before the model was quoted still parses.
+func TestReviewModelFallbackMessageRoundTrips3070(t *testing.T) {
+	for _, model := range []string{"provider/model\nvariant", "a" + reviewModelFallbackSeparator + "b", "", `quote"d`} {
+		message := reviewModelFallbackMessage(blockerClassModelUnavailable, model, "next/model", "omp", 1, 3, 2, "detail")
+		class, got, ok := parseReviewModelFallbackMessage(message)
+		if !ok || class != string(blockerClassModelUnavailable) || got != model {
+			t.Fatalf("parse(%q) = %q, %q, %v; want %q", message, class, got, ok, model)
+		}
+	}
+	const legacy = "runtime_quota on anthropic/claude-opus-5; falling back to review model devin/swe-2 on runtime omp (attempt 1/3) lifecycle_generation=1: seeded"
+	if class, model, ok := parseReviewModelFallbackMessage(legacy); !ok || class != "runtime_quota" || model != "anthropic/claude-opus-5" {
+		t.Fatalf("legacy parse = %q, %q, %v", class, model, ok)
 	}
 }

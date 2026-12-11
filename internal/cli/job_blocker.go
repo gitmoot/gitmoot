@@ -129,8 +129,9 @@ const reviewModelFallbackEventKind = "review_model_fallback"
 
 // The review_model_fallback message grammar, "<class> on <model>; falling back
 // to review model <next> ...", is written by reviewModelFallbackMessage and
-// read back by parseReviewModelFallbackMessage (run show, #3070). Messages
-// stored since #2171 already have this form, so the parser reads them too.
+// read back by parseReviewModelFallbackMessage (run show, #3070). New
+// messages Go-quote the abandoned model, so no selector can hide or truncate
+// an attempt; messages stored before that carry it bare and still parse.
 const (
 	reviewModelFallbackFrom      = " on "
 	reviewModelFallbackSeparator = "; falling back to review model "
@@ -140,17 +141,24 @@ const (
 // lifecycle_generation marker is what remote review admission reads (#2245).
 func reviewModelFallbackMessage(class blockerClass, fromModel, toModel, toRuntime string, attempt, maxAttempts int, generation int64, detail string) string {
 	return fmt.Sprintf("%s%s%s%s%s on runtime %s (attempt %d/%d) lifecycle_generation=%d: %s",
-		class, reviewModelFallbackFrom, fromModel, reviewModelFallbackSeparator, toModel, toRuntime, attempt, maxAttempts, generation, detail)
+		class, reviewModelFallbackFrom, strconv.Quote(fromModel), reviewModelFallbackSeparator, toModel, toRuntime, attempt, maxAttempts, generation, detail)
 }
 
-// reviewModelFallbackPattern takes the model up to the separator, so a
-// selector with interior whitespace still parses.
-var reviewModelFallbackPattern = regexp.MustCompile(`^(\S+)` + regexp.QuoteMeta(reviewModelFallbackFrom) + `(.*?)` + regexp.QuoteMeta(reviewModelFallbackSeparator))
+// legacyReviewModelFallbackPattern reads a message stored before the model
+// was quoted: the model runs up to the separator.
+var legacyReviewModelFallbackPattern = regexp.MustCompile(`^(\S+)` + regexp.QuoteMeta(reviewModelFallbackFrom) + `(.*?)` + regexp.QuoteMeta(reviewModelFallbackSeparator))
 
 // parseReviewModelFallbackMessage reads the class and the abandoned model back
-// out of a reviewModelFallbackMessage. An empty model was not recorded.
+// out of a review_model_fallback message. An empty model was not recorded.
 func parseReviewModelFallbackMessage(message string) (class, model string, ok bool) {
-	match := reviewModelFallbackPattern.FindStringSubmatch(message)
+	if before, rest, found := strings.Cut(message, reviewModelFallbackFrom); found && before != "" && !strings.ContainsAny(before, " \t\n") && strings.HasPrefix(rest, `"`) {
+		if quoted, err := strconv.QuotedPrefix(rest); err == nil && strings.HasPrefix(rest[len(quoted):], reviewModelFallbackSeparator) {
+			if model, err := strconv.Unquote(quoted); err == nil {
+				return before, model, true
+			}
+		}
+	}
+	match := legacyReviewModelFallbackPattern.FindStringSubmatch(message)
 	if match == nil {
 		return "", "", false
 	}
@@ -933,13 +941,13 @@ func (w jobWorker) deferOperationalBlockerPreTerminal(ctx context.Context, jobID
 		// later fails identically, so keep the failure terminal.
 		return false, nil
 	}
-	// #3070: the event names the model the failing delivery handed the
-	// runtime, carried on its DeliveryError. A direct review pins no model, so
-	// without that the pin is used only when set, and otherwise the model is
-	// unknown; it is never re-resolved from current configuration.
-	attemptedModel := previousModel
+	// #3070: the event names the model the failing delivery's adapter reported
+	// handing its runtime, carried on its DeliveryError. Without that evidence
+	// (an adapter that passes no model, such as a shell script) the model is
+	// unknown; neither the payload pin nor current configuration stands in.
+	attemptedModel := ""
 	var failedDelivery workflow.DeliveryError
-	if errors.As(cause, &failedDelivery) && strings.TrimSpace(failedDelivery.Model) != "" {
+	if errors.As(cause, &failedDelivery) {
 		attemptedModel = strings.TrimSpace(failedDelivery.Model)
 	}
 	if ok {

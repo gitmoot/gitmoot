@@ -81,8 +81,10 @@ exit 1`, countFile)
 	}
 	// It started on router-b (its 429 now cools b too), never on the cooled a,
 	// and its fallback passed over nothing it had not tried: next is router-c.
-	if !strings.Contains(ranOn, "on "+pool[1]+"; falling back to review model "+pool[2]) {
-		t.Fatalf("second review fallback = %q, want it to have run on %s and fall back to %s", ranOn, pool[1], pool[2])
+	// A shell script reports no model, so the event names the next model only;
+	// c follows b alone in the pool.
+	if !strings.Contains(ranOn, "; falling back to review model "+pool[2]+" ") {
+		t.Fatalf("second review fallback = %q, want it to fall back from %s to %s", ranOn, pool[1], pool[2])
 	}
 	if data, err := os.ReadFile(countFile); err != nil || strings.Count(string(data), "x") != 2 {
 		t.Fatalf("deliveries = %q (%v), want one per review", data, err)
