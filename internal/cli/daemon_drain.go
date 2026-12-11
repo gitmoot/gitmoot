@@ -151,7 +151,7 @@ func engineDispatchedInFlight(ctx context.Context, store *db.Store) ([]db.Job, e
 			return nil, err
 		}
 		for _, job := range jobs {
-			if strings.HasPrefix(job.ID, "session-") {
+			if strings.HasPrefix(job.ID, db.SessionJobIDPrefix) {
 				continue
 			}
 			inFlight = append(inFlight, job)

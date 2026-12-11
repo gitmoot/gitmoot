@@ -488,13 +488,14 @@ const SessionJobIDPrefix = "session-"
 
 // IsSessionRecordedJob reports a job whose execution happened outside the
 // engine: flagged externally driven, or, for rows recorded before the flag, a
-// session id. sessionRecordedJobSQL is the same test in SQL.
+// session id. sessionRecordedJobSQL is the same test in SQL; both compare the
+// id exactly as stored, which sessionJobID mints with no surrounding space.
 func IsSessionRecordedJob(job Job) bool {
-	return job.ExternallyDriven || strings.HasPrefix(strings.TrimSpace(job.ID), SessionJobIDPrefix)
+	return job.ExternallyDriven || strings.HasPrefix(job.ID, SessionJobIDPrefix)
 }
 
 // sessionRecordedJobSQL is IsSessionRecordedJob over the jobs row aliased j.
-var sessionRecordedJobSQL = `(j.externally_driven != 0 OR substr(trim(j.id), 1, ` + strconv.Itoa(len(SessionJobIDPrefix)) + `) = '` + SessionJobIDPrefix + `')`
+var sessionRecordedJobSQL = `(j.externally_driven != 0 OR substr(j.id, 1, ` + strconv.Itoa(len(SessionJobIDPrefix)) + `) = '` + SessionJobIDPrefix + `')`
 
 // pullRequestAttributionSQL takes repo and pull request twice: for the
 // requester, then for the acting scope. idx_jobs_repo_pr_created (#2850) makes
@@ -1798,10 +1799,14 @@ func (s *Store) ClaimRunningJobAtGeneration(ctx context.Context, id string, from
 // ClaimQueuedJobIfPayloadUnchanged is ClaimRunningJobAtGeneration from queued
 // that also requires the stored payload to be exactly expected, so a delivery
 // admitted on a payload snapshot does not start after its route changed
-// (#3048). The claim stores replacement as the payload in the same write, so
-// what admission resolved is recorded only by the delivery that won; pass
-// expected to leave the payload as it was.
+// (#3048). A replacement that differs from expected is stored as the payload
+// in the same write, so what admission resolved is recorded only by the
+// delivery that won; pass expected to leave the payload, and its revision,
+// untouched.
 func (s *Store) ClaimQueuedJobIfPayloadUnchanged(ctx context.Context, id string, generation int64, expected string, replacement string, to string, event JobEvent, runnerPID int, runnerBootID string) (bool, error) {
+	if replacement == expected {
+		return s.claimRunningJob(ctx, id, "queued", to, event, runnerPID, runnerBootID, &generation, &expected, nil)
+	}
 	return s.claimRunningJob(ctx, id, "queued", to, event, runnerPID, runnerBootID, &generation, &expected, &replacement)
 }
 
@@ -1817,12 +1822,16 @@ func (s *Store) claimRunningJob(ctx context.Context, id string, from string, to 
 	}
 	defer tx.Rollback()
 
-	var replacement any
+	query := `UPDATE jobs SET state = ?, ` + bumpLifecycleGenerationSQL + `, runner_pid = ?, runner_boot_id = ?, updated_at = CURRENT_TIMESTAMP`
+	args := []any{to, to, runnerPID, strings.TrimSpace(runnerBootID)}
+	// Only a claim that writes a payload touches the column: an UPDATE OF
+	// payload trigger fires even for an unchanged value.
 	if replacementPayload != nil {
-		replacement = *replacementPayload
+		query += `, payload = ?, payload_rev = payload_rev + 1`
+		args = append(args, *replacementPayload)
 	}
-	query := `UPDATE jobs SET state = ?, ` + bumpLifecycleGenerationSQL + `, runner_pid = ?, runner_boot_id = ?, payload = COALESCE(?, payload), updated_at = CURRENT_TIMESTAMP WHERE id = ? AND state = ?`
-	args := []any{to, to, runnerPID, strings.TrimSpace(runnerBootID), replacement, id, from}
+	query += ` WHERE id = ? AND state = ?`
+	args = append(args, id, from)
 	if generation != nil {
 		query += ` AND lifecycle_generation = ?`
 		args = append(args, *generation)
