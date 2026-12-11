@@ -453,9 +453,11 @@ type PullRequestAttribution struct {
 	Implementer string
 	// Requester is whoever asked for the pull request's first review, read
 	// from that review job's own payload (review_requester, else the acting
-	// role a direct review records), so a --supersede that moves the
-	// review_requests claim and rewrites its requester cannot redirect it. A
-	// review that recorded neither falls back to its claim row.
+	// role a direct engine-dispatched review records), so a --supersede that
+	// moves the review_requests claim and rewrites its requester cannot
+	// redirect it. A session-recorded review's acting role names who performed
+	// it, not who asked, so it never counts. A review that recorded neither
+	// falls back to its claim row.
 	Requester string
 	// ImplementAgent is the agent of the earliest implement job, the owner
 	// ResolvePullRequestOwner falls back to.
@@ -491,6 +493,7 @@ const pullRequestAttributionSQL = `SELECT
 				CASE WHEN json_type(j.payload, '$.review_requester') = 'text'
 					THEN NULLIF(trim(json_extract(j.payload, '$.review_requester')), '') END,
 				CASE WHEN json_type(j.payload, '$.acting_org_role') = 'text'
+					AND j.externally_driven = 0 AND substr(j.id, 1, 8) != 'session-'
 					THEN NULLIF(trim(json_extract(j.payload, '$.acting_org_role')), '') END) END,
 			(SELECT trim(r.requester) FROM review_requests r WHERE r.job_id = j.id AND trim(r.requester) != '' LIMIT 1)) AS requester
 		FROM jobs j WHERE j.repo = ? AND j.pull_request = ? AND j.type = 'review')

@@ -39,6 +39,13 @@ func TestPullRequestAttributionIgnoresALaterReviewRerun3077(t *testing.T) {
 	if moved, err := store.ReplaceReviewRequestJob(ctx, subject, "review-first", "review-rerun", "gitmoot", db.ReviewRequestOwner{}); err != nil || !moved {
 		t.Fatalf("supersede: %v %v", moved, err)
 	}
+	// A review recorded from a session names who performed it, not who asked:
+	// even as the earliest review row it must not take the pull request. A
+	// session row is known by its flag or, like isSessionRecordedJob, its id.
+	exec(`INSERT INTO jobs(id, agent, type, state, payload, repo, pull_request, created_at, updated_at, externally_driven)
+		VALUES ('session-review-reviewer-1', 'reviewer', 'review', 'succeeded', '{"acting_org_role":"recorder"}', 'acme/widget', 7, '2026-12-09 04:59:00', '2026-12-09 05:01:00', 1),
+		       ('session-review-legacy-1', 'reviewer', 'review', 'succeeded', '{"acting_org_role":"legacy-recorder"}', 'acme/widget', 7, '2026-12-09 04:58:00', '2026-12-09 05:01:00', 0),
+		       ('recorded-review-1', 'reviewer', 'review', 'succeeded', '{"acting_org_role":"flag-recorder"}', 'acme/widget', 7, '2026-12-09 04:57:00', '2026-12-09 05:01:00', 1)`)
 	if role, err := pullRequestAttributedRole(ctx, store, "acme/widget", 7); err != nil || role != "enyo-worker" {
 		t.Fatalf("attributed role = %q, %v; want the first review's requester enyo-worker", role, err)
 	}
