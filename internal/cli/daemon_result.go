@@ -516,10 +516,11 @@ func (w jobWorker) postJobResultComment(ctx context.Context, jobID string, agent
 	if job.State == string(workflow.JobCancelled) {
 		return nil
 	}
-	// A disk-guard-switched review whose remote run did not start went back to
-	// waiting (undoDiskGuardRoute): it has no result yet, and posting one would
-	// suppress the real result comment later.
-	if job.State == string(workflow.JobQueued) && payload.DiskGuardRouteDeclined {
+	// A queued job has not settled: a disk-guard-switched review whose remote
+	// run did not start went back to waiting (undoDiskGuardRoute), declined or
+	// with a remote retry scheduled (#3044). It has no result yet, and posting
+	// one would suppress the real result comment later.
+	if job.State == string(workflow.JobQueued) {
 		return nil
 	}
 	if payload.PullRequest <= 0 || strings.TrimSpace(payload.Repo) == "" {

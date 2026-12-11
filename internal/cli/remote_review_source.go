@@ -101,7 +101,7 @@ func (w jobWorker) prepareRemoteReviewSource(ctx context.Context, job db.Job, cf
 	}
 	pull, err := w.remoteReviewAdmissionClient("", runner).GetPullRequest(ctx, repo, int64(payload.PullRequest))
 	if err != nil {
-		return nil, fmt.Errorf("read remote source subject: %w", err)
+		return nil, fmt.Errorf("read remote source subject: %w", forgeReadError{err: err})
 	}
 	if err := w.remoteReviewSubjectMoved(ctx, payload, pull); err != nil {
 		return nil, err

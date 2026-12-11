@@ -15,6 +15,7 @@ import (
 	"github.com/gitmoot/gitmoot/internal/config"
 	"github.com/gitmoot/gitmoot/internal/db"
 	"github.com/gitmoot/gitmoot/internal/execbackend"
+	"github.com/gitmoot/gitmoot/internal/github"
 	"github.com/gitmoot/gitmoot/internal/workflow"
 )
 
@@ -295,6 +296,52 @@ const (
 // moments after its push, when CI has almost never finished.
 var diskGuardCIPendingRetryInterval = 2 * time.Minute
 
+// diskGuardTransientRetryDelays are the waits before each remote-route retry
+// of a disk-routed review whose remote run did not start because the forge
+// failed transiently (#3044): a GitHub 5xx, a dropped connection, a rate
+// limit. The failure after the last one declines the review, so an outage
+// that does not clear still ends in a decline rather than a review that
+// retries forever.
+var diskGuardTransientRetryDelays = []time.Duration{2 * time.Minute, 4 * time.Minute, 8 * time.Minute}
+
+// forgeReadError marks an error as a GitHub read's own failure, so the disk
+// guard may classify it by the GitHub client's text signatures (#3044): a
+// rate limit whose reset the client could not probe stays untyped. Error and
+// Unwrap are transparent.
+type forgeReadError struct{ err error }
+
+func (e forgeReadError) Error() string { return e.err.Error() }
+func (e forgeReadError) Unwrap() error { return e.err }
+
+// diskGuardTransientCause reports whether cause is a forge failure that a
+// retry can fix: a GitHub read that failed transiently or on a rate limit,
+// read either behind an admission refusal that could not read the pull
+// request or its checks or behind a forgeReadError, or an error the GitHub
+// client itself typed so. Text is matched only on a known GitHub read,
+// because a sandbox provider's failure can quote an HTTP 5xx or 429 too, and
+// that has its own E2B fallback (#3135). Anything else (a 4xx, a stale head,
+// red CI, a provider refusal) declines at once, so a deterministic failure
+// never provisions a sandbox every interval.
+func diskGuardTransientCause(cause error) bool {
+	var refusal *remoteReviewAdmissionRefusal
+	if errors.As(cause, &refusal) {
+		return refusal.forgeErr != nil && forgeReadRetryable(refusal.forgeErr)
+	}
+	var read forgeReadError
+	if errors.As(cause, &read) {
+		return forgeReadRetryable(read.err)
+	}
+	var limited *github.RateLimitError
+	var secondary *github.SecondaryRateLimitError
+	return github.AsTransient(cause) || errors.As(cause, &limited) || errors.As(cause, &secondary)
+}
+
+// forgeReadRetryable reports whether a GitHub read's own failure is an outage
+// or a rate limit, typed or recognised by the GitHub client's signatures.
+func forgeReadRetryable(err error) bool {
+	return github.AsTransient(err) || github.IsRateLimit(err)
+}
+
 // diskGuardRemoteReviews picks, while the guard pauses local dispatch, the
 // queued reviews that may run on the remote backend instead: reviews already
 // set to remote, and reviews with no backend of their own that this pass
@@ -463,6 +510,10 @@ func diskGuardUndoneRoute(job db.Job, cause error) (payload workflow.JobPayload,
 	if err != nil || !payload.DiskGuardRouted {
 		return payload, "", db.JobEvent{}, "", false
 	}
+	// A review the #3135 fallback pinned to E2B holds a grant for one
+	// lifecycle that undoing its route abandons, so it never takes the
+	// transient retry below: it declines as it did before #3044.
+	e2bPinned := payload.ExecProviderFallback != ""
 	payload.ClearExecBackendOverride()
 	payload.PolicyRoutedReview = false
 	payload.DiskGuardRouted = false
@@ -477,11 +528,22 @@ func diskGuardUndoneRoute(job db.Job, cause error) (payload workflow.JobPayload,
 	}
 	waitFor = "waits for local disk again"
 	var refusal *remoteReviewAdmissionRefusal
-	if errors.As(cause, &refusal) && refusal.reason == remoteReviewAvoidedCIPending {
+	switch {
+	case errors.As(cause, &refusal) && refusal.reason == remoteReviewAvoidedCIPending:
 		retryAt := time.Now().UTC().Add(diskGuardCIPendingRetryInterval)
 		payload.BlockerRetryAt = retryAt.Format(time.RFC3339Nano)
 		waitFor = "retries the remote route at " + retryAt.Format(time.RFC3339) + " or waits for local disk"
-	} else {
+	case !e2bPinned && payload.DiskGuardTransientRetries < len(diskGuardTransientRetryDelays) && diskGuardTransientCause(cause):
+		// A transient forge failure is not a decline (#3044): with local disk
+		// that can never run the review, declining it would fail it under
+		// containment, or leave it waiting forever without, for an outage
+		// that a retry minutes later survives.
+		retryAt := time.Now().UTC().Add(diskGuardTransientRetryDelays[payload.DiskGuardTransientRetries])
+		payload.DiskGuardTransientRetries++
+		payload.BlockerRetryAt = retryAt.Format(time.RFC3339Nano)
+		waitFor = fmt.Sprintf("retries the remote route at %s (transient forge failure, retry %d of %d) or waits for local disk",
+			retryAt.Format(time.RFC3339), payload.DiskGuardTransientRetries, len(diskGuardTransientRetryDelays))
+	default:
 		payload.DiskGuardRouteDeclined = true
 	}
 	raw, err := json.Marshal(payload)

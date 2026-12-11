@@ -47,6 +47,11 @@ type remoteReviewAdmissionRefusal struct {
 	// gate marks a refusal by the stale-head or CI-green gate, the only
 	// refusals checks_remote_gates = "skip" can make obsolete (#3048).
 	gate bool
+	// forgeErr is the GitHub read failure an unreadable refusal stands for,
+	// kept typed so a disk-routed review can tell a transient outage from a
+	// stale head or red CI (#3044). It is not unwrapped: the refusal's
+	// reason, not its cause, decides every other caller.
+	forgeErr error
 }
 
 func (e *remoteReviewAdmissionRefusal) Error() string { return e.message }
@@ -142,18 +147,21 @@ func (w jobWorker) admitRemoteReview(ctx context.Context, job db.Job, payload wo
 		// Every refusal by these gates is built here, so a checks-routed
 		// review's wait or failure always says when the config file cannot
 		// turn them off (#3145).
-		refuse := func(reason, detail string) error {
+		refuse := func(reason, detail string) *remoteReviewAdmissionRefusal {
 			return newRemoteReviewGateRefusal(reason, detail+checksGateOptOutUnreadableNote(reviewConfig, payload))
 		}
 		// A checks-routed review was gated only from #3048 on: a GitHub read
 		// that fails says nothing about its head or CI, so it waits and reads
 		// again (waitForChecksGate) instead of failing a review no later
-		// fan-out re-enqueues. Other routes keep failing closed as before.
-		unreadable := func(fallback, detail string) error {
+		// fan-out re-enqueues. Other routes keep failing closed as before,
+		// with the read failure kept for the disk guard's retry (#3044).
+		unreadable := func(fallback, detail string, readErr error) error {
 			if payload.ReviewChecksRouted {
 				return refuse(remoteReviewAvoidedForgeUnreadable, detail)
 			}
-			return refuse(fallback, detail)
+			refusal := refuse(fallback, detail)
+			refusal.forgeErr = readErr
+			return refusal
 		}
 		client := w.remoteReviewAdmissionClient(checkout, runner)
 		// The head is read before the checks, which are then read for that
@@ -162,7 +170,7 @@ func (w jobWorker) admitRemoteReview(ctx context.Context, job db.Job, payload wo
 		readPull := func() (github.PullRequest, error) {
 			pull, err := client.GetPullRequest(ctx, repo, int64(payload.PullRequest))
 			if err != nil {
-				return pull, unreadable(remoteReviewAvoidedStale, fmt.Sprintf("re-read pull request head before remote review: %v", err))
+				return pull, unreadable(remoteReviewAvoidedStale, fmt.Sprintf("re-read pull request head before remote review: %v", err), err)
 			}
 			if currentHead := strings.ToLower(strings.TrimSpace(pull.HeadSHA)); currentHead != head {
 				return pull, refuse(remoteReviewAvoidedStale, fmt.Sprintf("remote review head %s is stale; pull request #%d is now at %s", head, payload.PullRequest, currentHead))
@@ -177,7 +185,7 @@ func (w jobWorker) admitRemoteReview(ctx context.Context, job db.Job, payload wo
 		if payload.PolicyRoutedReview || payload.ReviewChecksRouted || requireGreen {
 			checks, err := remoteReviewHeadChecks(ctx, client, repo, head)
 			if err != nil {
-				return false, unreadable(remoteReviewAvoidedRedCI, fmt.Sprintf("remote review CI policy could not read the checks of head %s: %v", head, err))
+				return false, unreadable(remoteReviewAvoidedRedCI, fmt.Sprintf("remote review CI policy could not read the checks of head %s: %v", head, err), err)
 			}
 			// Only the protection of the branch the pull request targets can
 			// say a check is optional. Classifying can read it, so the pull
@@ -291,7 +299,7 @@ func newRemoteReviewRefusal(reason, message string) error {
 }
 
 // newRemoteReviewGateRefusal is a refusal by the stale-head or CI-green gate.
-func newRemoteReviewGateRefusal(reason, message string) error {
+func newRemoteReviewGateRefusal(reason, message string) *remoteReviewAdmissionRefusal {
 	return &remoteReviewAdmissionRefusal{reason: reason, message: message, gate: true}
 }
 
