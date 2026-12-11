@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/gitmoot/gitmoot/internal/config"
 	"github.com/gitmoot/gitmoot/internal/db"
@@ -1655,7 +1656,7 @@ func printJob(stdout io.Writer, job db.Job, payload workflow.JobPayload, reason 
 		fmt.Fprintf(stdout, "primary_cause: %s\n", reviewFallbackPrimaryCause(attempts))
 		fmt.Fprintln(stdout, "fallback_attempts:")
 		for i, attempt := range attempts {
-			fmt.Fprintf(stdout, "  %d. %s: %s\n", i+1, attempt.Model, attempt.Class)
+			fmt.Fprintf(stdout, "  %d. %s: %s\n", i+1, fallbackAttemptDisplayModel(attempt.Model), attempt.Class)
 		}
 	}
 	if payload.WorkflowID != "" {
@@ -1688,6 +1689,16 @@ func printJob(stdout io.Writer, job db.Job, payload workflow.JobPayload, reason 
 	if err == nil {
 		fmt.Fprintf(stdout, "payload: %s\n", string(encoded))
 	}
+}
+
+// fallbackAttemptDisplayModel is an attempt's selector as the text view shows
+// it. --json carries the selector whole; here a control character must not
+// break the numbered layout, so such a selector is shown Go-quoted.
+func fallbackAttemptDisplayModel(model string) string {
+	if strings.ContainsFunc(model, unicode.IsControl) {
+		return strconv.Quote(model)
+	}
+	return model
 }
 
 func printReadOnlyWorktreeDiffSummary(stdout io.Writer, payload workflow.JobPayload, prefix string) {

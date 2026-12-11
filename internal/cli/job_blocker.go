@@ -127,14 +127,18 @@ const blockerBlockedEventKind = "blocker_runtime_unavailable"
 // stays auditable without decoding payloads.
 const reviewModelFallbackEventKind = "review_model_fallback"
 
-// The review_model_fallback message grammar, "<class> on <model>; falling back
-// to review model <next> ...", is written by reviewModelFallbackMessage and
-// read back by parseReviewModelFallbackMessage (run show, #3070). New
-// messages Go-quote the abandoned model, so no selector can hide or truncate
-// an attempt; messages stored before that carry it bare and still parse.
+// The review_model_fallback message grammar, "<class> on model=<quoted model>;
+// falling back to review model <next> ...", is written by
+// reviewModelFallbackMessage and read back by parseReviewModelFallbackMessage
+// (run show, #3070). New messages Go-quote the abandoned model behind the
+// "on model=" marker, so no selector can hide or truncate an attempt and the
+// format never depends on the selector's own characters. Messages stored
+// before that read "<class> on <model>; ..." with the model bare, and still
+// parse.
 const (
-	reviewModelFallbackFrom      = " on "
-	reviewModelFallbackSeparator = "; falling back to review model "
+	reviewModelFallbackFrom       = " on model="
+	legacyReviewModelFallbackFrom = " on "
+	reviewModelFallbackSeparator  = "; falling back to review model "
 )
 
 // reviewModelFallbackMessage is the review_model_fallback event text. The
@@ -146,17 +150,20 @@ func reviewModelFallbackMessage(class blockerClass, fromModel, toModel, toRuntim
 
 // legacyReviewModelFallbackPattern reads a message stored before the model
 // was quoted: the model runs up to the separator.
-var legacyReviewModelFallbackPattern = regexp.MustCompile(`^(\S+)` + regexp.QuoteMeta(reviewModelFallbackFrom) + `(.*?)` + regexp.QuoteMeta(reviewModelFallbackSeparator))
+var legacyReviewModelFallbackPattern = regexp.MustCompile(`^(\S+)` + regexp.QuoteMeta(legacyReviewModelFallbackFrom) + `(.*?)` + regexp.QuoteMeta(reviewModelFallbackSeparator))
 
 // parseReviewModelFallbackMessage reads the class and the abandoned model back
 // out of a review_model_fallback message. An empty model was not recorded.
 func parseReviewModelFallbackMessage(message string) (class, model string, ok bool) {
-	if before, rest, found := strings.Cut(message, reviewModelFallbackFrom); found && before != "" && !strings.ContainsAny(before, " \t\n") && strings.HasPrefix(rest, `"`) {
-		if quoted, err := strconv.QuotedPrefix(rest); err == nil && strings.HasPrefix(rest[len(quoted):], reviewModelFallbackSeparator) {
-			if model, err := strconv.Unquote(quoted); err == nil {
-				return before, model, true
-			}
+	if before, rest, found := strings.Cut(message, reviewModelFallbackFrom); found && before != "" && !strings.ContainsAny(before, " \t\n") {
+		quoted, err := strconv.QuotedPrefix(rest)
+		if err != nil || !strings.HasPrefix(rest[len(quoted):], reviewModelFallbackSeparator) {
+			return "", "", false
 		}
+		if model, err = strconv.Unquote(quoted); err != nil {
+			return "", "", false
+		}
+		return before, model, true
 	}
 	match := legacyReviewModelFallbackPattern.FindStringSubmatch(message)
 	if match == nil {
