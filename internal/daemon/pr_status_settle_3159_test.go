@@ -84,8 +84,8 @@ func TestPollOnceSettlesPendingGitmootStatusesWhenAPullRequestMerges3159(t *test
 	f.poll()
 	posted := f.postedAfter(seeded)
 	if len(posted) != 1 || posted[0].Context != workflow.GitmootMergeGateContext || posted[0].State != "error" ||
-		posted[0].SHA != "h80" || posted[0].Description != workflow.GitmootClosureDescription {
-		t.Fatalf("posted %+v; want one merge-gate error %q at h80, nothing for review-level or external CI", posted, workflow.GitmootClosureDescription)
+		posted[0].SHA != "h80" || posted[0].Description != settledMergedDescription {
+		t.Fatalf("posted %+v; want one merge-gate error %q at h80, nothing for review-level or external CI", posted, settledMergedDescription)
 	}
 
 	reads, combined := len(f.client.getPullRequestCalls), f.client.combinedStatusCalls
@@ -116,9 +116,9 @@ func TestPollOnceSettlementNeverPassesALaterPullRequestAtTheSameHead3159(t *test
 	}
 }
 
-// #3159: a pull request closed without merging gets a terminal non-success on
-// every gitmoot context still pending, never one it already settled.
-func TestPollOnceSettlesPendingGitmootStatusesWhenAPullRequestCloses3159(t *testing.T) {
+// #3159: a merged pull request gets error on every gitmoot context still
+// pending, never on one already settled.
+func TestPollOnceSettlesOnlyPendingGitmootStatuses3159(t *testing.T) {
 	for name, test := range map[string]struct {
 		gate, level string
 		want        []string
@@ -133,7 +133,7 @@ func TestPollOnceSettlesPendingGitmootStatusesWhenAPullRequestCloses3159(t *test
 			f.status(workflow.GitmootMergeGateContext, test.gate)
 			f.status(workflow.GitmootReviewLevelContext, test.level)
 			seeded := len(f.client.statuses)
-			f.leave(false)
+			f.leave(true)
 			f.poll()
 			f.poll()
 			posted := f.postedAfter(seeded)
@@ -141,11 +141,32 @@ func TestPollOnceSettlesPendingGitmootStatusesWhenAPullRequestCloses3159(t *test
 				t.Fatalf("posted %+v; want terminal states on %v", posted, test.want)
 			}
 			for i, status := range posted {
-				if status.Context != test.want[i] || status.State != "error" || status.Description != workflow.GitmootClosureDescription {
-					t.Fatalf("posted %+v; want error %q on %v", posted, workflow.GitmootClosureDescription, test.want)
+				if status.Context != test.want[i] || status.State != "error" || status.Description != settledMergedDescription {
+					t.Fatalf("posted %+v; want error %q on %v", posted, settledMergedDescription, test.want)
 				}
 			}
 		})
+	}
+}
+
+// #3159 round 6: a pull request closed without merging can be reopened at the
+// same head, where every gitmoot reader would see a settled status, so its
+// statuses are left as they are and it is not read again while closed.
+func TestPollOnceLeavesAPullRequestClosedWithoutMergingAlone3159(t *testing.T) {
+	f := newSettleFixture(t)
+	f.poll()
+	f.status(workflow.GitmootMergeGateContext, "pending")
+	f.status(workflow.GitmootReviewLevelContext, "pending")
+	seeded := len(f.client.statuses)
+	f.leave(false)
+	f.poll()
+	reads := len(f.client.getPullRequestCalls)
+	f.poll()
+	if posted := f.postedAfter(seeded); len(posted) != 0 {
+		t.Fatalf("posted %+v for a pull request closed without merging; want nothing", posted)
+	}
+	if len(f.client.getPullRequestCalls) != reads {
+		t.Fatalf("read the closed pull request again; want its watch dropped")
 	}
 }
 
@@ -258,7 +279,7 @@ func TestPollOnceDefersSettlingWhileAJobWorksOnThePullRequest3159(t *testing.T) 
 	if err := f.daemon.Store.CreateJob(ctx, db.Job{ID: "review-80", Agent: "reviewer", Type: "review", State: string(workflow.JobRunning), Payload: payload}); err != nil {
 		t.Fatal(err)
 	}
-	f.leave(false)
+	f.leave(true)
 	f.poll()
 	if posted := f.postedAfter(seeded); len(posted) != 0 {
 		t.Fatalf("posted %+v while a job works on the pull request; want nothing", posted)
@@ -293,8 +314,8 @@ func TestPollOnceDefersSettlingAHeadAJobOnAnotherPullRequestNames3159(t *testing
 	if err := f.daemon.Store.CreateJob(ctx, db.Job{ID: "review-81", Agent: "reviewer", Type: "review", State: string(workflow.JobRunning), Payload: payload}); err != nil {
 		t.Fatal(err)
 	}
-	f.client.pullsByNumber[80] = github.PullRequest{Number: 80, State: "closed", HeadSHA: "h80", ClosedAt: settleClosedAt}
-	f.client.pullsByNumber[81] = github.PullRequest{Number: 81, State: "closed", HeadSHA: "h80", ClosedAt: settleClosedAt}
+	f.client.pullsByNumber[80] = github.PullRequest{Number: 80, State: "closed", HeadSHA: "h80", Merged: true, MergedAt: settleClosedAt}
+	f.client.pullsByNumber[81] = github.PullRequest{Number: 81, State: "closed", HeadSHA: "h80", Merged: true, MergedAt: settleClosedAt}
 	f.client.pulls = nil
 	f.poll()
 	if posted := f.postedAfter(seeded); len(posted) != 0 {
@@ -323,7 +344,7 @@ func TestPollOnceDefersSettlingForBlockedAndDifferentlyCasedJobs3159(t *testing.
 			if err := f.daemon.Store.UpdateJobState(ctx, "review-80", job.state); err != nil {
 				t.Fatal(err)
 			}
-			f.leave(false)
+			f.leave(true)
 			f.poll()
 			if posted := f.postedAfter(seeded); len(posted) != 0 {
 				t.Fatalf("posted %+v while a %s job names the pull request; want nothing", posted, name)
@@ -381,7 +402,7 @@ func TestPollOnceSettlesEveryContextItCanWrite3159(t *testing.T) {
 	f.status(workflow.GitmootMergeGateContext, "pending")
 	f.status(workflow.GitmootReviewLevelContext, "pending")
 	f.client.statusErrs = []error{errors.New("HTTP 422: too many statuses")}
-	f.leave(false)
+	f.leave(true)
 	f.poll()
 	if got := f.latest(workflow.GitmootReviewLevelContext); got.State != "error" {
 		t.Fatalf("review-level is %+v after the merge-gate write was refused; want it settled", got)
@@ -421,41 +442,5 @@ func TestPollOnceReachesEveryClosedPullRequestPastOnesThatKeepFailing3159(t *tes
 		if status, _ := latestStatusForContext(combined.Statuses, workflow.GitmootReviewLevelContext); status.State != "error" {
 			t.Fatalf("#%d review-level is %+v after two polls; want it settled past the failing backlog", number, status)
 		}
-	}
-}
-
-// #3159 review P1 (round 5): an open pull request whose head carries a closed
-// pull request's closure marker on gitmoot/merge-gate has no gate result of
-// its own: the daemon replaces the marker with its pending marker where the
-// gate applies, and with the not-applied success where it does not.
-func TestPollOnceReplacesAClosureMarkerOnAnOpenPullRequestsMergeGate3159(t *testing.T) {
-	for name, test := range map[string]struct {
-		external    bool
-		state, desc string
-	}{
-		"gate applies":  {state: "pending", desc: mergeGateUnclearedDescription},
-		"external gate": {external: true, state: "success", desc: mergeGateNotAppliedDescription},
-	} {
-		t.Run(name, func(t *testing.T) {
-			ctx := context.Background()
-			if test.external {
-				t.Setenv("GITMOOT_DISABLE_NATIVE_MERGE_GATE", "1")
-			}
-			_, client, daemon, _ := newSkippedFanoutPendingGateDaemon(t, workflow.TaskChangesRequested)
-			if _, err := client.CreateCommitStatus(ctx, github.CommitStatusInput{
-				Repo: daemon.Repo, SHA: "abc123", State: "error",
-				Context: workflow.GitmootMergeGateContext, Description: workflow.GitmootClosureDescription,
-			}); err != nil {
-				t.Fatal(err)
-			}
-			if err := daemon.PollOnce(ctx); err != nil {
-				t.Fatalf("PollOnce returned error: %v", err)
-			}
-			combined, _ := client.GetCombinedStatus(ctx, daemon.Repo, "abc123")
-			got, _ := latestStatusForContext(combined.Statuses, workflow.GitmootMergeGateContext)
-			if got.State != test.state || got.Description != test.desc {
-				t.Fatalf("merge-gate is %+v; want %s %q in place of the closure marker", got, test.state, test.desc)
-			}
-		})
 	}
 }

@@ -31,12 +31,7 @@ const (
 	GitmootReviewLevelContext = "gitmoot/review-level"
 	// GitmootNoCIContext is the merge gate's synthetic success stamped on a
 	// head that genuinely reports no external CI; it is not CI itself.
-	GitmootNoCIContext = "gitmoot/ci"
-	// GitmootClosureDescription marks a gitmoot status the daemon turned from
-	// pending to error when its pull request merged or closed (#3159). It says
-	// gitmoot stopped tracking the head, not that anything was rejected or
-	// passed: every reader treats it as no result yet (IsGitmootClosureMarker).
-	GitmootClosureDescription          = "pull request merged or closed; gitmoot stopped tracking this head"
+	GitmootNoCIContext                 = "gitmoot/ci"
 	mergeGateFamilyAdvisoryEventKind   = "merge_gate_family_advisory"
 	mergeGateFamilyUnresolvedEventKind = "merge_gate_family_unresolved"
 	// MergeLeaveOpenAutoMergeKillSwitchReason is persisted with a parked task so
@@ -2531,17 +2526,6 @@ func (g PolicyMergeGate) evaluateStatuses(ctx context.Context, repo github.Repos
 			if item.Context == GitmootMergeGateContext {
 				continue
 			}
-			if IsGitmootClosureMarker(item.State, item.Description) {
-				// A closed pull request left this marker on a head an open
-				// one now uses (#3159): no verdict for this pull request yet,
-				// so wait for a fresh one rather than park it. The low-risk
-				// gate classifies the head itself after this check and
-				// republishes review-level, so it does not wait on the marker.
-				if g.LowRiskOnly {
-					continue
-				}
-				return 0, mergePending{reason: fmt.Sprintf("gitmoot status %q still shows a closed pull request at this head; waiting for a fresh result", item.Context)}
-			}
 			if statusPending(item.State) {
 				return 0, mergePending{reason: fmt.Sprintf("gitmoot status %q is pending", item.Context)}
 			}
@@ -2613,13 +2597,6 @@ func (g PolicyMergeGate) evaluateStatuses(ctx context.Context, repo github.Repos
 		}
 	}
 	return externalCheckCount + externalStatusCount + skippedCount, nil
-}
-
-// IsGitmootClosureMarker reports whether a gitmoot status is the marker the
-// daemon leaves on a head when its pull request merged or closed (#3159).
-// Readers treat it as no result yet, never as a pass or a rejection.
-func IsGitmootClosureMarker(state, description string) bool {
-	return strings.TrimSpace(state) == "error" && strings.TrimSpace(description) == GitmootClosureDescription
 }
 
 // requiredStatusCheckContexts loads the required status-check contexts of the

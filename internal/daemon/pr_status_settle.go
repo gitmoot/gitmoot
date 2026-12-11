@@ -20,9 +20,12 @@ const (
 	// settleQuietPeriod is how long a closure and every job naming its pull
 	// request or head must have been still before the closure is settled.
 	settleQuietPeriod = 10 * time.Minute
+	// settledMergedDescription goes with state error on a merged pull
+	// request's gitmoot contexts that were still pending.
+	settledMergedDescription = "pull request merged; gitmoot stopped tracking this head"
 )
 
-// settledStatusContexts are the gitmoot-owned contexts a closed pull request
+// settledStatusContexts are the gitmoot-owned contexts a merged pull request
 // must not leave pending: herdr and GitHub show a pending status as running
 // forever once nothing will ever resolve it (#3159).
 var settledStatusContexts = []string{workflow.GitmootMergeGateContext, workflow.GitmootReviewLevelContext}
@@ -57,18 +60,23 @@ func (d Daemon) watchOpenPullRequestStatuses(ctx context.Context, pulls []github
 }
 
 // settleClosedPullRequestStatuses settles each watched pull request that has
-// left the open listing (#3159): every gitmoot context still pending on its
-// final head gets state error, saying the pull request merged or closed and
-// gitmoot stopped tracking the head. Never success: a status belongs to the
-// commit, and a later pull request at the same head must not inherit a
-// passing gate or review level it never earned; gitmoot posts afresh when it
-// evaluates that pull request. The row is dropped once settled, so a settled
-// pull request costs nothing on later polls; one whose settlement failed or
+// left the open listing (#3159). A merged one gets state error on every
+// gitmoot context still pending on its final head, saying gitmoot stopped
+// tracking the head. Never success: a status belongs to the commit, and a
+// pull request opened later at that head must not inherit a pass. A pull
+// request closed without merging is left as it is, because it can be
+// reopened at the same head and every gitmoot reader would then see the
+// settled status; it is watched again if it reopens. The row is dropped once
+// handled, so it costs nothing on later polls; one whose settlement failed or
 // had to wait keeps its row, moves behind the rest of the backlog, and is
 // retried on a subsequent eligible poll. watched is the snapshot
 // watchOpenPullRequestStatuses returned. This is independent of tasks:
 // `gitmoot review level` posts on pull requests no task tracks, and a merge
 // outside gitmoot skips the gate's own success status.
+//
+// Residual case: a new pull request opened at a head that already merged
+// (GitHub shows no diff for a merge commit; after a squash it needs a reused
+// branch head) sees the error until gitmoot posts afresh for it.
 //
 // GitHub has no conditional status write, and a gitmoot verdict can still be
 // posted after its job turned terminal or blocked, so settlement cannot prove
@@ -138,11 +146,12 @@ func (d Daemon) settleClosedPullRequestStatuses(ctx context.Context, pulls []git
 }
 
 // settleClosedPullRequest settles one pull request that left the open listing.
-// It reports false, with no error, while it has to wait: GitHub still reports
-// the pull request open (the listing missed it), the closure is younger than
-// settleQuietPeriod, a recent or active job names its head, or an open pull
-// request has the same head. Statuses belong to a commit, not to a pull
-// request, so jobs and open pull requests are matched by head as well.
+// It reports true, writing nothing, for a pull request closed without
+// merging. It reports false, with no error, while it has to wait: GitHub
+// still reports the pull request open (the listing missed it), the merge is
+// younger than settleQuietPeriod, a recent or active job names its head, or
+// an open pull request has the same head. Statuses belong to a commit, not to
+// a pull request, so jobs and open pull requests are matched by head as well.
 func (d Daemon) settleClosedPullRequest(ctx context.Context, number int64, openHeads, busyHeads map[string]struct{}, now time.Time) (bool, error) {
 	pull, err := d.GitHub.GetPullRequest(ctx, d.Repo, number)
 	if err != nil {
@@ -151,13 +160,16 @@ func (d Daemon) settleClosedPullRequest(ctx context.Context, number int64, openH
 	if strings.EqualFold(strings.TrimSpace(pull.State), "open") {
 		return false, nil
 	}
+	if !pullRequestListedAsMerged(pull) {
+		return true, nil
+	}
 	head := strings.TrimSpace(pull.HeadSHA)
 	if head == "" {
 		return true, nil
 	}
-	closedAt := strings.TrimSpace(pull.ClosedAt)
+	closedAt := strings.TrimSpace(pull.MergedAt)
 	if closedAt == "" {
-		closedAt = strings.TrimSpace(pull.MergedAt)
+		closedAt = strings.TrimSpace(pull.ClosedAt)
 	}
 	closed, err := time.Parse(time.RFC3339, closedAt)
 	if err != nil {
@@ -176,7 +188,6 @@ func (d Daemon) settleClosedPullRequest(ctx context.Context, number int64, openH
 	if err != nil {
 		return false, err
 	}
-	description := workflow.GitmootClosureDescription
 	// Every pending context is tried even when one write fails, so a context
 	// GitHub refuses (it keeps at most 1000 statuses per context and SHA) does
 	// not keep the other pending. The writes skip the client's own duplicate
@@ -192,7 +203,7 @@ func (d Daemon) settleClosedPullRequest(ctx context.Context, number int64, openH
 			SHA:           head,
 			State:         "error",
 			Context:       context,
-			Description:   description,
+			Description:   settledMergedDescription,
 			Unconditional: true,
 		}); err != nil {
 			writeErrs = append(writeErrs, fmt.Errorf("%s: %w", context, err))

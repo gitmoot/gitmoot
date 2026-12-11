@@ -1967,11 +1967,8 @@ func (d Daemon) ensureMergeGateStatus(ctx context.Context, pull github.PullReque
 		return
 	}
 	status, found := latestStatusForContext(combined.Statuses, workflow.GitmootMergeGateContext)
-	// A closed pull request's closure marker (#3159) is no result for this
-	// pull request: it is replaced like Gitmoot's own pending status.
-	closureMarker := found && workflow.IsGitmootClosureMarker(status.State, status.Description)
 	if applies {
-		if found && !closureMarker && !(status.State == "success" && status.Description == mergeGateNotAppliedDescription) {
+		if found && !(status.State == "success" && status.Description == mergeGateNotAppliedDescription) {
 			kind := mergeGateStatusObserved
 			if status.State == "pending" && status.Description == mergeGateUnclearedDescription {
 				kind = mergeGateStatusMarker
@@ -2010,7 +2007,7 @@ func (d Daemon) ensureMergeGateStatus(ctx context.Context, pull github.PullReque
 	// is ours by construction and ours to resolve once the gate no longer applies.
 	// Matching on message text meant every future reason was unclearable the day
 	// it was introduced.
-	if found && (status.State == "pending" || closureMarker) {
+	if found && status.State == "pending" {
 		if _, err := d.GitHub.CreateCommitStatus(ctx, github.CommitStatusInput{
 			Repo:        d.Repo,
 			SHA:         headSHA,
