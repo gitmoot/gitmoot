@@ -1,74 +1,140 @@
 package cli
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/gitmoot/gitmoot/internal/config"
 	"github.com/gitmoot/gitmoot/internal/db"
 	"github.com/gitmoot/gitmoot/internal/execbackend/e2b"
 	"github.com/gitmoot/gitmoot/internal/github"
+	"github.com/gitmoot/gitmoot/internal/workflow"
 )
 
 // #3044: a disk-routed review whose remote run did not start because the
-// forge failed transiently retries the remote route a bounded number of times
-// with growing waits, instead of being declined at once (which fails it under
-// containment, or parks it forever without). A deterministic failure, and the
-// failure after the last retry, still decline.
-func TestADiskRoutedReviewRetriesATransientForgeFailureABoundedNumberOfTimes(t *testing.T) {
-	job := db.Job{ID: "review-3044", Type: "review",
-		Payload: `{"repo":"owner/repo","pull_request":7,"head_sha":"` + strings.Repeat("a", 40) + `","disk_guard_routed":true,"exec_backend":"remote"}`}
+// forge failed transiently retries the remote route after 2, 4 and 8 minutes
+// instead of being declined at once (which fails it under containment, or
+// parks it forever without). The failure after the third retry declines.
+func TestADiskRoutedReviewRetriesATransientForgeFailureABoundedNumberOfTimes3044(t *testing.T) {
+	routed := func(retries int) db.Job {
+		encoded, err := json.Marshal(workflow.JobPayload{Repo: "owner/repo", PullRequest: 7, HeadSHA: strings.Repeat("a", 40),
+			DiskGuardRouted: true, DiskGuardTransientRetries: retries})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return db.Job{ID: "review-3044", Type: "review", Payload: string(encoded)}
+	}
 	transient := fmt.Errorf("prepare E2B review source: read remote source subject: %w", github.TransientError{Err: errors.New("gh: HTTP 503")})
 
-	for retry := 1; retry <= diskGuardTransientRetryLimit; retry++ {
+	retries := 0
+	for i, wait := range []time.Duration{2 * time.Minute, 4 * time.Minute, 8 * time.Minute} {
 		before := time.Now().UTC()
-		payload, encoded, _, waitFor, ok := diskGuardUndoneRoute(job, transient)
-		if !ok {
-			t.Fatalf("retry %d: route not undone", retry)
+		payload, _, _, waitFor, ok := diskGuardUndoneRoute(routed(retries), transient)
+		if !ok || payload.DiskGuardRouteDeclined {
+			t.Fatalf("retry %d: undone %v, declined %v: %s", i+1, ok, payload.DiskGuardRouteDeclined, waitFor)
 		}
-		if payload.DiskGuardRouteDeclined {
-			t.Fatalf("retry %d: a transient forge failure declined the review: %s", retry, waitFor)
-		}
-		if payload.DiskGuardTransientRetries != retry {
-			t.Fatalf("retry %d: counted %d retries", retry, payload.DiskGuardTransientRetries)
+		if payload.DiskGuardTransientRetries != i+1 {
+			t.Fatalf("retry %d: counted %d retries", i+1, payload.DiskGuardTransientRetries)
 		}
 		retryAt, err := time.Parse(time.RFC3339Nano, payload.BlockerRetryAt)
 		if err != nil {
-			t.Fatalf("retry %d: retry time %q: %v", retry, payload.BlockerRetryAt, err)
+			t.Fatalf("retry %d: retry time %q: %v", i+1, payload.BlockerRetryAt, err)
 		}
-		if wait := diskGuardCIPendingRetryInterval << (retry - 1); retryAt.Before(before.Add(wait)) {
-			t.Fatalf("retry %d: retries at %s, want at least %s after %s", retry, retryAt, wait, before)
+		if retryAt.Before(before.Add(wait)) || retryAt.After(time.Now().UTC().Add(wait)) {
+			t.Fatalf("retry %d: retries at %s, want %s after %s", i+1, retryAt, wait, before)
 		}
-		if !strings.Contains(waitFor, fmt.Sprintf("retry %d of %d", retry, diskGuardTransientRetryLimit)) {
-			t.Fatalf("retry %d: waitFor %q does not name the retry", retry, waitFor)
+		if !strings.Contains(waitFor, fmt.Sprintf("retry %d of 3", i+1)) {
+			t.Fatalf("retry %d: waitFor %q does not name the retry", i+1, waitFor)
 		}
-		// The next attempt runs the review routed remote again.
-		job.Payload = strings.Replace(encoded, `"disk_guard_transient_retries"`, `"disk_guard_routed":true,"disk_guard_transient_retries"`, 1)
+		retries = payload.DiskGuardTransientRetries
 	}
-	if payload, _, _, _, _ := diskGuardUndoneRoute(job, transient); !payload.DiskGuardRouteDeclined {
+	if payload, _, _, _, _ := diskGuardUndoneRoute(routed(retries), transient); !payload.DiskGuardRouteDeclined {
 		t.Fatalf("the failure after the last retry did not decline the review (retries %d)", payload.DiskGuardTransientRetries)
 	}
 
-	fresh := db.Job{ID: "review-3044b", Type: "review", Payload: `{"repo":"owner/repo","pull_request":7,"disk_guard_routed":true}`}
 	for name, cause := range map[string]error{
-		"rate limited":     &github.SecondaryRateLimitError{Err: errors.New("gh: HTTP 403")},
-		"typed transient":  github.TransientError{Err: errors.New("dial tcp: connection reset by peer")},
-		"forge unreadable": newRemoteReviewRefusal(remoteReviewAvoidedForgeUnreadable, "could not read the pull request"),
+		"primary rate limit":   &github.RateLimitError{},
+		"secondary rate limit": &github.SecondaryRateLimitError{Err: errors.New("gh: HTTP 403")},
+		"refusal over outage": &remoteReviewAdmissionRefusal{reason: remoteReviewAvoidedStale, message: "re-read pull request head",
+			forgeErr: github.TransientError{Err: errors.New("dial tcp: connection reset by peer")}},
 	} {
-		if payload, _, _, _, _ := diskGuardUndoneRoute(fresh, cause); payload.DiskGuardRouteDeclined || payload.DiskGuardTransientRetries != 1 {
+		if payload, _, _, _, _ := diskGuardUndoneRoute(routed(0), cause); payload.DiskGuardRouteDeclined || payload.DiskGuardTransientRetries != 1 {
 			t.Fatalf("%s: declined %v, retries %d; want one retry", name, payload.DiskGuardRouteDeclined, payload.DiskGuardTransientRetries)
 		}
 	}
 	for name, cause := range map[string]error{
 		"untyped 503":  errors.New("upload refused: HTTP 503 service unavailable"),
+		"provider 429": &e2b.HTTPStatusError{StatusCode: 429, Operation: e2b.OperationEnvdUpload, Err: errors.New("envd upload returned HTTP 429: rate limit exceeded")},
 		"provider 502": &e2b.HTTPStatusError{StatusCode: 502, Operation: e2b.OperationEnvdUpload, Err: errors.New("envd upload returned HTTP 502")},
 		"not found":    errors.New("gh: Not Found (HTTP 404)"),
 		"red CI":       newRemoteReviewRefusal(remoteReviewAvoidedRedCI, `"build" is fail`),
+		"refusal over 4xx": &remoteReviewAdmissionRefusal{reason: remoteReviewAvoidedStale, message: "re-read pull request head",
+			forgeErr: errors.New("gh: Not Found (HTTP 404)")},
 	} {
-		if payload, _, _, _, _ := diskGuardUndoneRoute(fresh, cause); !payload.DiskGuardRouteDeclined || payload.DiskGuardTransientRetries != 0 || payload.BlockerRetryAt != "" {
+		if payload, _, _, _, _ := diskGuardUndoneRoute(routed(0), cause); !payload.DiskGuardRouteDeclined || payload.DiskGuardTransientRetries != 0 || payload.BlockerRetryAt != "" {
 			t.Fatalf("%s: a deterministic failure was retried (declined %v, retries %d, retry at %q)", name, payload.DiskGuardRouteDeclined, payload.DiskGuardTransientRetries, payload.BlockerRetryAt)
 		}
 	}
+}
+
+// #3044 through the worker: a disk-routed review whose admission could not
+// read the pull request or its checks during a GitHub outage waits for a
+// remote retry, posts no result comment for the attempt, and is not failed
+// under review containment. A review the #3135 fallback pinned to E2B keeps
+// declining, so its one-lifecycle E2B grant is never abandoned for a retry.
+func TestADiskRoutedReviewWaitsForARetryWhenAdmissionHitsAForgeOutage3044(t *testing.T) {
+	outage := github.TransientError{Err: errors.New("gh: HTTP 503: service unavailable")}
+	for name, setup := range map[string]func(*remoteReviewAdmissionFixture){
+		"pull request read": func(f *remoteReviewAdmissionFixture) { f.github.pullErr = outage },
+		"checks read":       func(f *remoteReviewAdmissionFixture) { f.github.checksErr = outage },
+		// After admission claimed the run: the source preparation's own
+		// pull request read fails, and the worker reaches its result comment.
+		"sandbox setup": func(f *remoteReviewAdmissionFixture) {
+			f.backend.provisionErr = fmt.Errorf("prepare E2B review source: read remote source subject: %w", outage)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := diskRoutedAdmissionFixture(t)
+			containReviews(t, f)
+			setup(f)
+			f.run(t)
+			job, payload, events := f.reload(t)
+			if job.State != string(workflow.JobQueued) || payload.DiskGuardRouteDeclined || payload.DiskGuardTransientRetries != 1 || payload.BlockerRetryAt == "" {
+				t.Fatalf("state=%s declined=%v retries=%d retry_at=%q; want queued with retry 1 scheduled",
+					job.State, payload.DiskGuardRouteDeclined, payload.DiskGuardTransientRetries, payload.BlockerRetryAt)
+			}
+			if hasEventKind(events, diskGuardContainedEventKind) || hasEventKind(events, string(workflow.JobFailed)) {
+				t.Fatalf("events=%+v; a transient outage failed the review under containment", events)
+			}
+			if f.commentCalls != 0 || hasEventKind(events, "comment_posted") {
+				t.Fatalf("posted a result comment (%d calls) for a review that only waits for a retry", f.commentCalls)
+			}
+		})
+	}
+
+	t.Run("pinned to E2B", func(t *testing.T) {
+		f := diskRoutedAdmissionFixture(t)
+		payload, err := daemonJobPayload(f.job)
+		if err != nil {
+			t.Fatal(err)
+		}
+		payload.ExecProviderFallback = config.RemoteExecProviderE2B
+		encoded, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f.store.UpdateJobPayload(f.ctx, f.job.ID, string(encoded)); err != nil {
+			t.Fatal(err)
+		}
+		f.job.Payload = string(encoded)
+		f.github.pullErr = outage
+		f.run(t)
+		if _, after, _ := f.reload(t); !after.DiskGuardRouteDeclined || after.DiskGuardTransientRetries != 0 {
+			t.Fatalf("declined=%v retries=%d; an E2B-pinned review must decline as before #3044", after.DiskGuardRouteDeclined, after.DiskGuardTransientRetries)
+		}
+	})
 }
