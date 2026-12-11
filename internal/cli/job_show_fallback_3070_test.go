@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -111,30 +112,32 @@ func TestRunShowListsEachReviewFallbackAttemptAndTheFirstCause3070(t *testing.T)
 
 // #3070: a selector the parser cannot delimit by eye (a newline, or the
 // separator itself) still reads back whole from a new message; a message
-// stored before the model was quoted still parses, literal quotes included;
-// and the text view keeps one line per attempt whatever the selector holds.
+// stored before the marker still parses, whatever its bare selector holds
+// (literal quotes, a "model=" or "v2" lookalike, a line break); and the text
+// view keeps one line per attempt whatever the selector holds.
 func TestReviewModelFallbackMessageRoundTrips3070(t *testing.T) {
-	for _, model := range []string{"provider/model\nstate: succeeded", "a" + reviewModelFallbackSeparator + "b", "", `quote"d`, `"provider/literal"`} {
+	for _, model := range []string{"provider/model\nstate: succeeded", "a" + reviewModelFallbackSeparator + "b", "", `quote"d`, `"provider/literal"`, "v2: x"} {
 		message := reviewModelFallbackMessage(blockerClassModelUnavailable, model, "next/model", "omp", 1, 3, 2, "detail")
 		class, got, ok := parseReviewModelFallbackMessage(message)
 		if !ok || class != string(blockerClassModelUnavailable) || got != model {
 			t.Fatalf("parse(%q) = %q, %q, %v; want %q", message, class, got, ok, model)
 		}
 	}
-	for _, legacy := range []struct{ message, model string }{
-		{"runtime_quota on anthropic/claude-opus-5; falling back to review model devin/swe-2 on runtime omp (attempt 1/3) lifecycle_generation=1: seeded", "anthropic/claude-opus-5"},
-		{`runtime_quota on "provider/literal"; falling back to review model devin/swe-2 on runtime omp (attempt 1/3) lifecycle_generation=1: seeded`, `"provider/literal"`},
-	} {
-		if class, model, ok := parseReviewModelFallbackMessage(legacy.message); !ok || class != "runtime_quota" || model != legacy.model {
-			t.Fatalf("legacy parse(%q) = %q, %q, %v; want %q", legacy.message, class, model, ok, legacy.model)
+	const legacyTail = "; falling back to review model devin/swe-2 on runtime omp (attempt 1/3) lifecycle_generation=1: seeded"
+	for _, model := range []string{"anthropic/claude-opus-5", `"provider/literal"`, `model="provider/literal"`, "model=provider/literal", "provider/model\nvariant", `v2: "x"`} {
+		message := "runtime_quota on " + model + legacyTail
+		if class, got, ok := parseReviewModelFallbackMessage(message); !ok || class != "runtime_quota" || got != model {
+			t.Fatalf("legacy parse(%q) = %q, %q, %v; want %q", message, class, got, ok, model)
 		}
 	}
 
-	var text bytes.Buffer
-	printJob(&text, db.Job{ID: "job", Type: "review", State: "failed"}, workflow.JobPayload{}, stuckReason{}, false, reviewStatusDisplay{},
-		[]reviewFallbackAttempt{{Model: "provider/model\nstate: succeeded", Class: string(blockerClassModelUnavailable)}})
-	want := "  1. \"provider/model\\nstate: succeeded\": " + string(blockerClassModelUnavailable) + "\n"
-	if !strings.Contains(text.String(), want) || strings.Contains(text.String(), "\nstate: succeeded") {
-		t.Fatalf("run show text = %q, want the attempt on one line as %q", text.String(), want)
+	for _, model := range []string{"provider/model\nstate: succeeded", "provider/literal\u2028state: succeeded"} {
+		var text bytes.Buffer
+		printJob(&text, db.Job{ID: "job", Type: "review", State: "failed"}, workflow.JobPayload{}, stuckReason{}, false, reviewStatusDisplay{},
+			[]reviewFallbackAttempt{{Model: model, Class: string(blockerClassModelUnavailable)}})
+		want := "  1. " + strconv.Quote(model) + ": " + string(blockerClassModelUnavailable) + "\n"
+		if !strings.Contains(text.String(), want) {
+			t.Fatalf("run show text = %q, want the attempt on one line as %q", text.String(), want)
+		}
 	}
 }

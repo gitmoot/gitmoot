@@ -127,43 +127,47 @@ const blockerBlockedEventKind = "blocker_runtime_unavailable"
 // stays auditable without decoding payloads.
 const reviewModelFallbackEventKind = "review_model_fallback"
 
-// The review_model_fallback message grammar, "<class> on model=<quoted model>;
-// falling back to review model <next> ...", is written by
+// The review_model_fallback message grammar is written by
 // reviewModelFallbackMessage and read back by parseReviewModelFallbackMessage
-// (run show, #3070). New messages Go-quote the abandoned model behind the
-// "on model=" marker, so no selector can hide or truncate an attempt and the
-// format never depends on the selector's own characters. Messages stored
-// before that read "<class> on <model>; ..." with the model bare, and still
-// parse.
+// (run show, #3070). A new message opens with the "v2: " marker, outside every
+// field, then reads "<class> on <Go-quoted model>; falling back to review
+// model <next> ...", so no selector can hide, truncate or impersonate an
+// attempt. A message stored before that opens with the class and carries the
+// model bare, "<class> on <model>; ...", and still parses. No blocker class
+// is "v2:", so the marker never reads as a legacy class.
 const (
-	reviewModelFallbackFrom       = " on model="
-	legacyReviewModelFallbackFrom = " on "
-	reviewModelFallbackSeparator  = "; falling back to review model "
+	reviewModelFallbackMarker    = "v2: "
+	reviewModelFallbackFrom      = " on "
+	reviewModelFallbackSeparator = "; falling back to review model "
 )
 
 // reviewModelFallbackMessage is the review_model_fallback event text. The
 // lifecycle_generation marker is what remote review admission reads (#2245).
 func reviewModelFallbackMessage(class blockerClass, fromModel, toModel, toRuntime string, attempt, maxAttempts int, generation int64, detail string) string {
-	return fmt.Sprintf("%s%s%s%s%s on runtime %s (attempt %d/%d) lifecycle_generation=%d: %s",
-		class, reviewModelFallbackFrom, strconv.Quote(fromModel), reviewModelFallbackSeparator, toModel, toRuntime, attempt, maxAttempts, generation, detail)
+	return fmt.Sprintf("%s%s%s%s%s%s on runtime %s (attempt %d/%d) lifecycle_generation=%d: %s",
+		reviewModelFallbackMarker, class, reviewModelFallbackFrom, strconv.Quote(fromModel), reviewModelFallbackSeparator, toModel, toRuntime, attempt, maxAttempts, generation, detail)
 }
 
-// legacyReviewModelFallbackPattern reads a message stored before the model
-// was quoted: the model runs up to the separator.
-var legacyReviewModelFallbackPattern = regexp.MustCompile(`^(\S+)` + regexp.QuoteMeta(legacyReviewModelFallbackFrom) + `(.*?)` + regexp.QuoteMeta(reviewModelFallbackSeparator))
+// legacyReviewModelFallbackPattern reads a message stored before the marker:
+// the bare model runs up to the separator, line breaks included.
+var legacyReviewModelFallbackPattern = regexp.MustCompile(`(?s)^(\S+)` + regexp.QuoteMeta(reviewModelFallbackFrom) + `(.*?)` + regexp.QuoteMeta(reviewModelFallbackSeparator))
 
 // parseReviewModelFallbackMessage reads the class and the abandoned model back
 // out of a review_model_fallback message. An empty model was not recorded.
 func parseReviewModelFallbackMessage(message string) (class, model string, ok bool) {
-	if before, rest, found := strings.Cut(message, reviewModelFallbackFrom); found && before != "" && !strings.ContainsAny(before, " \t\n") {
-		quoted, err := strconv.QuotedPrefix(rest)
-		if err != nil || !strings.HasPrefix(rest[len(quoted):], reviewModelFallbackSeparator) {
+	if rest, found := strings.CutPrefix(message, reviewModelFallbackMarker); found {
+		class, quotedModel, found := strings.Cut(rest, reviewModelFallbackFrom)
+		if !found || class == "" || strings.ContainsAny(class, " \t\n") {
+			return "", "", false
+		}
+		quoted, err := strconv.QuotedPrefix(quotedModel)
+		if err != nil || !strings.HasPrefix(quotedModel[len(quoted):], reviewModelFallbackSeparator) {
 			return "", "", false
 		}
 		if model, err = strconv.Unquote(quoted); err != nil {
 			return "", "", false
 		}
-		return before, model, true
+		return class, model, true
 	}
 	match := legacyReviewModelFallbackPattern.FindStringSubmatch(message)
 	if match == nil {
@@ -955,7 +959,7 @@ func (w jobWorker) deferOperationalBlockerPreTerminal(ctx context.Context, jobID
 	attemptedModel := ""
 	var failedDelivery workflow.DeliveryError
 	if errors.As(cause, &failedDelivery) {
-		attemptedModel = strings.TrimSpace(failedDelivery.Model)
+		attemptedModel = failedDelivery.Model
 	}
 	if ok {
 		payload.Model = next

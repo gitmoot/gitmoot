@@ -16,7 +16,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode"
 
 	"github.com/gitmoot/gitmoot/internal/config"
 	"github.com/gitmoot/gitmoot/internal/db"
@@ -1692,10 +1691,11 @@ func printJob(stdout io.Writer, job db.Job, payload workflow.JobPayload, reason 
 }
 
 // fallbackAttemptDisplayModel is an attempt's selector as the text view shows
-// it. --json carries the selector whole; here a control character must not
-// break the numbered layout, so such a selector is shown Go-quoted.
+// it. --json carries the selector whole; here a character that is not
+// printable (a control, or a line or paragraph separator such as U+2028) must
+// not break the numbered layout, so such a selector is shown Go-quoted.
 func fallbackAttemptDisplayModel(model string) string {
-	if strings.ContainsFunc(model, unicode.IsControl) {
+	if strings.ContainsFunc(model, func(r rune) bool { return !strconv.IsPrint(r) }) {
 		return strconv.Quote(model)
 	}
 	return model
