@@ -934,12 +934,13 @@ func (w jobWorker) deferOperationalBlockerPreTerminal(ctx context.Context, jobID
 		return false, nil
 	}
 	// #3070: the event names the model the failing delivery handed the
-	// runtime, as that delivery recorded it. A direct review pins no model, so
-	// the pin alone is evidence only when set; a record from an earlier run is
-	// not this one's, and neither leaves the model unknown.
+	// runtime, carried on its DeliveryError. A direct review pins no model, so
+	// without that the pin is used only when set, and otherwise the model is
+	// unknown; it is never re-resolved from current configuration.
 	attemptedModel := previousModel
-	if payload.DeliveredModelGeneration == latest.LifecycleGeneration && strings.TrimSpace(payload.DeliveredModel) != "" {
-		attemptedModel = strings.TrimSpace(payload.DeliveredModel)
+	var failedDelivery workflow.DeliveryError
+	if errors.As(cause, &failedDelivery) && strings.TrimSpace(failedDelivery.Model) != "" {
+		attemptedModel = strings.TrimSpace(failedDelivery.Model)
 	}
 	if ok {
 		payload.Model = next

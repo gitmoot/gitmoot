@@ -374,14 +374,11 @@ type JobPayload struct {
 	// succeeds with model evidence, so reports never mistake a request or an
 	// enqueue snapshot for execution evidence.
 	ExecutedModel string `json:"executed_model,omitempty"`
-	// DeliveredModel is the model delivery DeliveredModelGeneration resolved
-	// and handed the runtime, written before the runtime starts (#3070), so a
-	// failed delivery still names the model it ran on. A review fallback reads
-	// it only when the generation matches the failing run's; anything else is a
-	// previous attempt's and reads as unknown.
-	DeliveredModel           string `json:"delivered_model,omitempty"`
-	DeliveredModelGeneration int64  `json:"delivered_model_generation,omitempty"`
-	Effort                   string `json:"effort,omitempty"`
+	// DeliveredModel is the model the latest delivery handed the runtime
+	// (#3070). It lives only in memory: Run copies it onto the DeliveryError of
+	// a failed delivery, so a review fallback names the model that failed.
+	DeliveredModel string `json:"-"`
+	Effort         string `json:"effort,omitempty"`
 	// Plan / PlanInto are the requested plan mode (#1479); PlanMode is the
 	// resolved EVIDENCE the adapter reported after dispatch —
 	// "plan-into:<model>", "plan-into:<runtime-default>", or absent for a normal
@@ -1091,7 +1088,13 @@ func (m Mailbox) resolveEnqueueModelForAgent(agent runtime.Agent, request JobReq
 // delegation id such as "audit-quota-enforcement") can never be misclassified
 // as a retryable operational blocker. Error() is transparent so every existing
 // string-based consumer of a delivery failure stays byte-identical.
-type DeliveryError struct{ Err error }
+//
+// Model is the model the failed delivery handed the runtime ("" when it
+// resolved none), so a review fallback can name what failed (#3070).
+type DeliveryError struct {
+	Err   error
+	Model string
+}
 
 func (e DeliveryError) Error() string { return e.Err.Error() }
 func (e DeliveryError) Unwrap() error { return e.Err }
@@ -1216,7 +1219,7 @@ func (m Mailbox) run(ctx context.Context, jobID string, agent runtime.Agent, ada
 	}
 	firstRaw, firstRefreshedRef, firstEphemeral, firstDiag, firstErr := m.deliver(ctx, adapter, agent, job, &payload, prompt)
 	if firstErr != nil {
-		deliveryErr := DeliveryError{Err: firstErr}
+		deliveryErr := DeliveryError{Err: firstErr, Model: payload.DeliveredModel}
 		// PRE-TERMINAL operational-blocker classification (#532 slice E): consult the
 		// injected deferrer BEFORE failing. If it re-queues the job (running->queued +
 		// job.deferred), do NOT call m.fail — no job.failed reaches the [events] sink
@@ -1314,7 +1317,7 @@ func (m Mailbox) run(ctx context.Context, jobID string, agent runtime.Agent, ada
 			repairPrompt := prompts.RenderRepairPrompt(lastRaw, parseErr)
 			repairRaw, repairRefreshedRef, repairEphemeral, repairDiag, repairErr := m.deliver(ctx, adapter, agent, job, &payload, repairPrompt)
 			if repairErr != nil {
-				deliveryErr := DeliveryError{Err: repairErr}
+				deliveryErr := DeliveryError{Err: repairErr, Model: payload.DeliveredModel}
 				// Same pre-terminal seam as the first delivery, but the deferrer's
 				// duplicate-side-effect guard REFUSES this job: the persisted RawOutputs
 				// from the completed first delivery prove side-effectful execution, so it
@@ -1571,10 +1574,6 @@ func (m Mailbox) deliver(ctx context.Context, adapter DeliveryAdapter, agent run
 		delivery.RuntimeDefaultEffort = m.RuntimeDefaultEffort(agent.Runtime)
 	}
 	payload.DeliveredModel = runtime.EffectiveModel(agent, delivery)
-	payload.DeliveredModelGeneration = job.LifecycleGeneration
-	// Best effort, like the OnPID write: losing the record costs only the
-	// model name in a later fallback event, never the delivery.
-	_ = m.savePayload(ctx, job.ID, *payload)
 	result, err := adapter.Deliver(ctx, agent, delivery)
 	// Record the model the adapter actually executed with on successful delivery
 	// (#3089) so metrics and jobs.model reflect real execution evidence rather
