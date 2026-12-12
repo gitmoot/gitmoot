@@ -742,44 +742,55 @@ func (s *Store) RegisterWorkflow(ctx context.Context, workflowID, description st
 // decoded only for rows in the requested repo. Pull-request equality wins and
 // the head branch is the compatibility fallback for pre-finalizer job payloads.
 func (s *Store) WorkflowIDForPullRequest(ctx context.Context, repo string, pullRequest int, branch string) (string, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT workflow_id, pull_request, payload
+	repo = strings.TrimSpace(repo)
+	// Pull-request equality wins over the head-branch fallback: the newest job
+	// stamped with the PR number answers, and only when no job anywhere carries
+	// it does the newest job on the head branch. One newest-first scan that
+	// returned on either could let a newer job of another workflow on a reused
+	// branch name beat the PR-stamped one.
+	if pullRequest > 0 {
+		var workflowID string
+		err := s.db.QueryRowContext(ctx, `SELECT workflow_id
+FROM jobs INDEXED BY idx_jobs_workflow_id
+WHERE workflow_id != '' AND repo = ? AND pull_request = ?
+ORDER BY updated_at DESC, id DESC
+LIMIT 1`, repo, pullRequest).Scan(&workflowID)
+		if err == nil {
+			return workflowID, nil
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return "", err
+		}
+	}
+	branch = strings.TrimSpace(branch)
+	if branch == "" {
+		return "", nil
+	}
+	// The branch is extracted in SQLite, so the scan never copies a payload
+	// into Go (#3073): the full-payload read of every workflow job in the repo
+	// was the daemon's largest allocation. Only a payload that is valid JSON
+	// with a string branch can match, exactly as decoding it into a string
+	// field required; the comparison stays in Go to keep TrimSpace semantics.
+	rows, err := s.db.QueryContext(ctx, `SELECT workflow_id,
+	CASE WHEN json_valid(payload) AND json_type(payload, '$.branch') = 'text'
+		THEN json_extract(payload, '$.branch') ELSE '' END
 FROM jobs INDEXED BY idx_jobs_workflow_id
 WHERE workflow_id != '' AND repo = ?
-ORDER BY updated_at DESC, id DESC`, strings.TrimSpace(repo))
+ORDER BY updated_at DESC, id DESC`, repo)
 	if err != nil {
 		return "", err
 	}
 	defer rows.Close()
-	branch = strings.TrimSpace(branch)
-	// Pull-request equality wins over the head-branch fallback: an exact PR
-	// number match returns immediately, while the first (most-recent) branch-only
-	// match is only remembered and returned if no PR match is found anywhere.
-	// A single early-return-on-either loop could let a newer branch-only job in a
-	// different workflow (a reused branch name) beat the correct PR-stamped job.
-	branchMatch := ""
 	for rows.Next() {
-		var workflowID, payloadRaw string
-		var storedPullRequest int
-		if err := rows.Scan(&workflowID, &storedPullRequest, &payloadRaw); err != nil {
+		var workflowID, storedBranch string
+		if err := rows.Scan(&workflowID, &storedBranch); err != nil {
 			return "", err
 		}
-		if pullRequest > 0 && storedPullRequest == pullRequest {
+		if strings.TrimSpace(storedBranch) == branch {
 			return workflowID, nil
 		}
-		if branch == "" || branchMatch != "" {
-			continue
-		}
-		var payload struct {
-			Branch string `json:"branch"`
-		}
-		if json.Unmarshal([]byte(payloadRaw), &payload) == nil && strings.TrimSpace(payload.Branch) == branch {
-			branchMatch = workflowID
-		}
 	}
-	if err := rows.Err(); err != nil {
-		return "", err
-	}
-	return branchMatch, nil
+	return "", rows.Err()
 }
 
 func ensureWorkflowDescriptionTx(ctx context.Context, tx *sql.Tx, workflowID string) error {

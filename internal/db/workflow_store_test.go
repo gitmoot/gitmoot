@@ -969,6 +969,30 @@ func TestWorkflowIDForPullRequestPrefersPullNumberOverReusedBranch(t *testing.T)
 	}
 }
 
+// The branch fallback matches the payload's branch field as decoding it did:
+// a string compared after trimming whitespace, and nothing for a non-string
+// value, even on a newer job (#3073 moved the extraction into SQLite).
+func TestWorkflowIDForPullRequestBranchFallbackMatchesTrimmedStringBranch(t *testing.T) {
+	ctx := context.Background()
+	store := openWorkflowTestStore(t)
+	for _, job := range []Job{
+		{ID: "job-padded", Payload: `{"workflow_id":"wfPadded","repo":"owner/repo","branch":"  feature \t"}`},
+		{ID: "job-number", Payload: `{"workflow_id":"wfNumber","repo":"owner/repo","branch":7}`},
+		{ID: "job-other", Payload: `{"workflow_id":"wfOther","repo":"owner/repo","branch":"other"}`},
+	} {
+		job.Agent, job.Type, job.State = "worker", "implement", "succeeded"
+		if err := store.CreateJob(ctx, job); err != nil {
+			t.Fatalf("CreateJob %s: %v", job.ID, err)
+		}
+	}
+	for _, tc := range []struct{ branch, want string }{{"feature", "wfPadded"}, {"7", ""}, {"missing", ""}, {"", ""}} {
+		got, err := store.WorkflowIDForPullRequest(ctx, "owner/repo", 0, tc.branch)
+		if err != nil || got != tc.want {
+			t.Fatalf("WorkflowIDForPullRequest(branch %q) = %q, err=%v; want %q", tc.branch, got, err, tc.want)
+		}
+	}
+}
+
 func TestInsertOrgDirectiveReceiptConcurrentStoresIsIdempotent(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "gitmoot.db")
