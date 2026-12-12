@@ -428,7 +428,7 @@ func parseCarryDeclarations(doc *tomledit.Document) (carryTrue, carryVeto map[st
 		}
 	}
 	carryTrue, carryVeto, ok = map[string]bool{}, map[string]bool{}, true
-	doc.Scan(func(key parser.Key, entry *tomledit.Entry) bool {
+	scanTOMLDoc(doc, func(key parser.Key, entry *tomledit.Entry) bool {
 		if entry.KeyValue != nil && arrayNamesCarryKey(entry.KeyValue.Value.X) {
 			ok = false
 			return false

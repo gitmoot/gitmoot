@@ -3,9 +3,10 @@ package config
 import (
 	"bytes"
 	"encoding/json"
-	"errors"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/BurntSushi/toml"
 	"github.com/creachadair/tomledit"
@@ -58,45 +59,83 @@ func (file reviewTOML) tomleditDoc() *tomledit.Document {
 	return file.doc
 }
 
-// reviewTOMLParse is the TOML stage of one review-config load: the parse
-// and the items split from it.
-type reviewTOMLParse struct {
-	file  reviewTOML
-	items []reviewConfigItem
+// reviewTOMLMemo shares the TOML stage of the review loader (the parse and
+// the items split from it) across loads of unchanged bytes (#2913): the
+// daemon loads the review config for every queued review on every dispatch
+// pass, and these parses were 30% of its idle CPU. Only this stage is
+// shared, and readers only read it, so every load still builds its own
+// policy, errors and checks routes, and route validation still reads
+// [remote_exec] and its API key file on every load. Concurrent loads read the
+// same document, so it is walked with scanTOMLDoc, never tomledit's Scan,
+// which builds keys in the shared headings' spare capacity. A file that is
+// not valid TOML, or that tomledit cannot read, carries library errors the
+// policy wraps and returns, so its parse is never shared.
+var reviewTOMLMemo struct {
+	mu      sync.Mutex
+	path    string
+	content string
+	file    reviewTOML
+	items   []reviewConfigItem
+	valid   bool
 }
 
-// reviewTOMLMemo shares the TOML stage across loads of unchanged bytes
-// (#2913): the daemon loads the review config for every queued review on
-// every dispatch pass, and these parses were 30% of its idle CPU. Only this
-// stage is shared, and the loader only reads it, so every load still builds
-// its own policy, errors and checks routes, and route validation still reads
-// [remote_exec] and its API key file on every load. A file that is not
-// valid TOML, or that tomledit cannot read, carries library errors the policy
-// wraps and returns, so its parse is never shared.
-var reviewTOMLMemo contentMemo[reviewTOMLParse]
-
-var errReviewTOMLNotShared = errors.New("review config TOML parse not shared")
-
 func loadReviewTOML(path string, content []byte) (reviewTOML, []reviewConfigItem) {
-	var fresh *reviewTOMLParse
-	parsed, err := reviewTOMLMemo.load(path, content, func(content []byte) (reviewTOMLParse, error) {
-		file := parseReviewTOML(content)
-		p := reviewTOMLParse{file: file, items: reviewConfigItems(content, file)}
-		if file.err != nil || file.docErr != nil {
-			fresh = &p
-			return reviewTOMLParse{}, errReviewTOMLNotShared
+	m := &reviewTOMLMemo
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.valid && m.path == path && m.content == string(content) {
+		return m.file, m.items
+	}
+	file := parseReviewTOML(content)
+	items := reviewConfigItems(content, file)
+	if file.err == nil && file.docErr == nil {
+		m.path, m.content, m.file, m.items, m.valid = path, string(content), file, items, true
+	}
+	return file, items
+}
+
+// scanTOMLDoc calls f for every table and key-value entry of doc in the
+// order tomledit's Document.Scan does, until f returns false. Unlike that
+// Scan it never writes to doc: each key-value entry's key is a fresh slice,
+// and a table's key is its heading name clipped so an append copies. f must
+// not modify the entries it is given.
+func scanTOMLDoc(doc *tomledit.Document, f func(parser.Key, *tomledit.Entry) bool) {
+	sections := append([]*tomledit.Section{doc.Global}, doc.Sections...)
+	for _, s := range sections {
+		if s == nil {
+			continue
 		}
-		return p, nil
-	}, func(p reviewTOMLParse) reviewTOMLParse { return p })
-	if err == nil {
-		return parsed.file, parsed.items
+		base := slices.Clip(s.TableName())
+		if !s.IsGlobal() && !f(base, &tomledit.Entry{Section: s}) {
+			return
+		}
+		for _, item := range s.Items {
+			kv, ok := item.(*parser.KeyValue)
+			if !ok {
+				continue
+			}
+			if !scanTOMLEntry(s, base, kv, f) {
+				return
+			}
+		}
 	}
-	if fresh == nil {
-		// The memo holds these bytes as unshared, so parse them for this load.
-		file := parseReviewTOML(content)
-		return file, reviewConfigItems(content, file)
+}
+
+func scanTOMLEntry(s *tomledit.Section, base parser.Key, kv *parser.KeyValue, f func(parser.Key, *tomledit.Entry) bool) bool {
+	key := slices.Concat(base, kv.Name)
+	if !f(key, &tomledit.Entry{Section: s, KeyValue: kv}) {
+		return false
 	}
-	return fresh.file, fresh.items
+	inline, ok := kv.Value.X.(parser.Inline)
+	if !ok {
+		return true
+	}
+	for _, child := range inline {
+		if !scanTOMLEntry(s, key, child, f) {
+			return false
+		}
+	}
+	return true
 }
 
 // itemsDeclareKey reports whether any assignment items holds sets key under

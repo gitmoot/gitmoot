@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -225,5 +226,50 @@ func TestReviewConfigMemoFollowsEditsIsolatesCallersAndRevalidatesRoutes(t *test
 	joined.Unwrap()[0] = errors.New("caller-replaced")
 	if _, again := LoadReviewConfig(paths); again == nil || strings.Contains(again.Error(), "caller-replaced") {
 		t.Fatalf("a caller's edit to the load error reached the next load: %v", again)
+	}
+}
+
+// #2913: concurrent loads of one unchanged file share its TOML document, and
+// walking it must not write to it: tomledit's own Scan builds each key in the
+// shared heading's spare capacity, so two loads scanning at once read each
+// other's key segments and lose globs or the carry opt-in.
+func TestConcurrentReviewLoadsShareTheTOMLDocumentSafely(t *testing.T) {
+	const repos = 24
+	var body strings.Builder
+	for i := range repos {
+		fmt.Fprintf(&body, "[repos.\"owner/repo-%02d\".review]\nbackground_paths = [\"docs-%02d/**\"]\ncarry_approval_across_base_merge = true\n\n", i, i)
+	}
+	paths := writeReviewConfig(t, body.String())
+	var wg sync.WaitGroup
+	failures := make(chan string, 64)
+	for range 16 {
+		wg.Go(func() {
+			for range 40 {
+				for i := range repos {
+					repo := fmt.Sprintf("owner/repo-%02d", i)
+					_, _, background, err := LoadReviewLevelSettings(paths, repo)
+					if err != nil || len(background) != 1 || background[0] != fmt.Sprintf("docs-%02d/**", i) {
+						select {
+						case failures <- fmt.Sprintf("%s: background_paths %q, err %v", repo, background, err):
+						default:
+						}
+						return
+					}
+					cfg, err := LoadReviewConfig(paths)
+					if err != nil || !cfg.CarryApprovalAcrossBaseMerge(repo) {
+						select {
+						case failures <- fmt.Sprintf("%s: carry lost, err %v", repo, err):
+						default:
+						}
+						return
+					}
+				}
+			}
+		})
+	}
+	wg.Wait()
+	close(failures)
+	for failure := range failures {
+		t.Error(failure)
 	}
 }
