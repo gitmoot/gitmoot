@@ -280,7 +280,15 @@ func TestConcurrentReviewLoadsShareTheTOMLDocumentSafely(t *testing.T) {
 			for range 40 {
 				for i := range repos {
 					repo := fmt.Sprintf("owner/repo-%02d", i)
-					_, _, background, err := LoadReviewLevelSettings(paths, repo)
+					cfg, err := LoadReviewConfig(paths)
+					if err != nil {
+						select {
+						case failures <- fmt.Sprintf("%s: load err %v", repo, err):
+						default:
+						}
+						return
+					}
+					background, err := cfg.ReviewBackgroundPaths(repo)
 					if err != nil || len(background) != 1 || background[0] != fmt.Sprintf("docs-%02d/**", i) {
 						select {
 						case failures <- fmt.Sprintf("%s: background_paths %q, err %v", repo, background, err):
@@ -288,10 +296,9 @@ func TestConcurrentReviewLoadsShareTheTOMLDocumentSafely(t *testing.T) {
 						}
 						return
 					}
-					cfg, err := LoadReviewConfig(paths)
-					if err != nil || !cfg.CarryApprovalAcrossBaseMerge(repo) {
+					if !cfg.CarryApprovalAcrossBaseMerge(repo) {
 						select {
-						case failures <- fmt.Sprintf("%s: carry lost, err %v", repo, err):
+						case failures <- fmt.Sprintf("%s: carry lost", repo):
 						default:
 						}
 						return

@@ -516,9 +516,7 @@ var pullRequestAttributionSQL = `SELECT
 		WHERE requester IS NOT NULL
 		ORDER BY created_at, id LIMIT 1),
 	` + pullRequestActingRoleSelector + `,
-	(SELECT ia.agent FROM jobs ia INDEXED BY idx_jobs_implement_repo_pr_created
-		WHERE ia.repo = acting_scope.repo AND ia.pull_request = acting_scope.pull_request AND ia.type = 'implement'
-		ORDER BY ia.created_at, ia.id LIMIT 1)
+	(` + earliestImplementAgentSelector("acting_scope.repo", "acting_scope.pull_request", "") + `)
 FROM (SELECT ? AS repo, ? AS pull_request) acting_scope`
 
 // JobWorktreePath returns the worktree path recorded in one job payload without
@@ -1017,16 +1015,25 @@ func (s *Store) ListReviewJobsInTaskScope(ctx context.Context, repo string, pull
 // type's partial index. idx_jobs_repo_pr_created (#2850) also seeks repo + PR,
 // and the planner may prefer it, but it holds every type, so a type-specific
 // read through it visits the PR's other jobs to reject them.
-const resolvePullRequestOwnerFallbackSQL = `
-SELECT agent
-FROM jobs INDEXED BY idx_jobs_implement_repo_pr_created
-WHERE repo = ? AND pull_request = ? AND type = 'implement'
-	AND (? = '' OR (
-		json_valid(payload)
-		AND COALESCE(json_extract(payload, '$.task_id'), '') = ?
-	))
-ORDER BY created_at, id
+// earliestImplementAgentSelector selects the earliest implement job's agent
+// for one repository and pull request, optionally scoped to a task id.
+func earliestImplementAgentSelector(repoExpr, pullRequestExpr, taskExpr string) string {
+	taskFilter := ""
+	if taskExpr != "" {
+		taskFilter = `
+	AND (` + taskExpr + ` = '' OR (
+		json_valid(ia.payload)
+		AND COALESCE(json_extract(ia.payload, '$.task_id'), '') = ` + taskExpr + `
+	))`
+	}
+	return `SELECT ia.agent
+FROM jobs ia INDEXED BY idx_jobs_implement_repo_pr_created
+WHERE ia.repo = ` + repoExpr + ` AND ia.pull_request = ` + pullRequestExpr + ` AND ia.type = 'implement'` + taskFilter + `
+ORDER BY ia.created_at, ia.id
 LIMIT 1`
+}
+
+var resolvePullRequestOwnerFallbackSQL = earliestImplementAgentSelector("?", "?", "?")
 
 // reviewJobsForPullRequestsSQL takes repo, then one placeholder per pull request.
 func reviewJobsForPullRequestsSQL(pullRequests int) string {

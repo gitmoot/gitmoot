@@ -444,3 +444,79 @@ func TestPollOnceReachesEveryClosedPullRequestPastOnesThatKeepFailing3159(t *tes
 		}
 	}
 }
+
+// #3166 P2: a later pull request at a head whose gitmoot/review-level was
+// settled as merged must stay non-passing while settled, keep its task in
+// ready_to_merge (not awaiting_human_merge), and merge once a fresh
+// gitmoot/review-level success arrives.
+func TestPollOnceRetriesSameHeadPRAfterSettledReviewLevelTurnsGreen3166(t *testing.T) {
+	ctx := context.Background()
+	store, client, daemon, _ := newSkippedFanoutPendingGateDaemon(t, workflow.TaskReadyToMerge)
+	client.checks[0].Bucket = "pass"
+	client.checks[0].State = "COMPLETED"
+	client.checks[0].CompletedAt = "2026-08-31T03:20:15Z"
+	if _, err := client.CreateCommitStatus(ctx, github.CommitStatusInput{
+		Repo:        daemon.Repo,
+		SHA:         "abc123",
+		State:       "error",
+		Context:     workflow.GitmootReviewLevelContext,
+		Description: settledMergedDescription,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := daemon.PollOnce(ctx); err != nil {
+		t.Fatalf("PollOnce returned error: %v", err)
+	}
+	if len(client.merges) != 0 {
+		t.Fatalf("merged %+v while review-level is settled error", client.merges)
+	}
+	tasks, err := store.ListTasks(ctx)
+	if err != nil || len(tasks) != 1 {
+		t.Fatalf("ListTasks: %+v, err=%v", tasks, err)
+	}
+	if tasks[0].State != string(workflow.TaskReadyToMerge) {
+		t.Fatalf("task state = %q, want %q (must stay retryable, not parked)", tasks[0].State, workflow.TaskReadyToMerge)
+	}
+	if _, err := client.CreateCommitStatus(ctx, github.CommitStatusInput{
+		Repo:    daemon.Repo,
+		SHA:     "abc123",
+		State:   "success",
+		Context: workflow.GitmootReviewLevelContext,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := daemon.PollOnce(ctx); err != nil {
+		t.Fatalf("second PollOnce returned error: %v", err)
+	}
+	if len(client.merges) != 1 {
+		t.Fatalf("merges = %+v; want the next poll to merge after fresh review-level success", client.merges)
+	}
+}
+
+// #3166 P3: a running job naming a closed-unmerged PR must not keep its
+// status watch alive: closure classification discards unmerged watches before
+// the writer guard applies to merged PRs.
+func TestPollOnceDiscardsClosedUnmergedWatchEvenWithRunningJob3166(t *testing.T) {
+	f := newSettleFixture(t)
+	f.poll()
+	f.status(workflow.GitmootReviewLevelContext, "pending")
+	if err := f.daemon.Store.CreateJob(context.Background(), db.Job{
+		ID:      "running-unmerged-80",
+		Agent:   "reviewer-a",
+		Type:    "review",
+		State:   "running",
+		Payload: `{"repo":"jerryfane/local-image-studio","pull_request":80,"head_sha":"h80"}`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	f.client.pulls = nil
+	f.client.pullsByNumber[80] = github.PullRequest{Number: 80, State: "closed", HeadSHA: "h80", Merged: false, ClosedAt: settleClosedAt}
+	f.poll()
+	watched, err := f.daemon.Store.ListStatusWatchedPullRequests(context.Background(), f.daemon.Repo.FullName())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(watched) != 0 {
+		t.Fatalf("watched = %v; want closed-unmerged watch discarded despite running job", watched)
+	}
+}

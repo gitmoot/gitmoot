@@ -357,28 +357,38 @@ func noticeDeferredMessages(
 		slog.Warn("message deferral notice: load org registry", "error", err)
 		return
 	}
-	watcher := cfg.HeldWakeWatcher()
-	if _, registered := cfg.Role(watcher); watcher != "" && !registered {
-		// A typo must not stop the sender's notice: skip only the copy.
-		slog.Warn("message deferral notice: [org] held_wake_watcher is not a registered role; no copy sent", "watcher", watcher)
-		watcher = ""
-	}
+	rawWatcher := cfg.HeldWakeWatcher()
+	watcher := ""
+	watcherResolved := false
 	for _, notice := range owed {
 		sender := strings.TrimSpace(notice.row.MessageSender)
 		if _, registered := cfg.Role(sender); !registered {
 			continue
 		}
 		recipient := strings.TrimSpace(notice.row.TargetRole)
+		waited := strings.TrimSuffix(notice.wait.Truncate(time.Minute).String(), "0s")
 		send := db.MessageDeferralNotice{
 			WakeID: notice.row.ID, Sender: sender,
-			Body: messageDeferralNoticeBody(notice.row.MessageID, recipient, notice.wait, notice.reason),
+			Body: messageDeferralNoticeBody(notice.row.MessageID, recipient, waited, notice.reason),
 		}
 		// The watcher is told about other roles' messages only: a sender is
 		// already told, and a held wake to the watcher would only queue
-		// behind itself.
-		if watcher != "" && !strings.EqualFold(watcher, sender) && !strings.EqualFold(watcher, recipient) {
-			send.Watcher = watcher
-			send.WatcherBody = heldWakeWatcherNoticeBody(notice.row.MessageID, sender, recipient, notice.wait, notice.reason)
+		// behind itself. Resolve and warn about an unregistered watcher only
+		// when an eligible notice would actually get a copy.
+		if rawWatcher != "" && !strings.EqualFold(rawWatcher, sender) && !strings.EqualFold(rawWatcher, recipient) {
+			if !watcherResolved {
+				watcherResolved = true
+				if _, registered := cfg.Role(rawWatcher); registered {
+					watcher = rawWatcher
+				} else {
+					// A typo must not stop the sender's notice: skip only the copy.
+					slog.Warn("message deferral notice: [org] held_wake_watcher is not a registered role; no copy sent", "watcher", rawWatcher)
+				}
+			}
+			if watcher != "" {
+				send.Watcher = watcher
+				send.WatcherBody = heldWakeWatcherNoticeBody(notice.row.MessageID, sender, recipient, waited, notice.reason)
+			}
 		}
 		if _, err := notifier.SendMessageDeferralNotice(ctx, send, now); err != nil {
 			slog.Warn("message deferral notice failed",
@@ -414,8 +424,7 @@ func messageDeferralNoticeOwed(row db.WakeOutboxObligation, reason string, now t
 	return wait, wait > messageDeferralNoticeAfter && wait <= messageDeferralNoticeMaxAge
 }
 
-func messageDeferralNoticeBody(messageID int64, recipient string, wait time.Duration, reason string) string {
-	waited := strings.TrimSuffix(wait.Truncate(time.Minute).String(), "0s")
+func messageDeferralNoticeBody(messageID int64, recipient, waited, reason string) string {
 	return fmt.Sprintf(
 		"Your message %d to %s has waited %s undelivered. Current reason: %s. "+
 			"It stays queued and gitmoot keeps retrying, but a pane can stay stuck; "+
@@ -423,8 +432,7 @@ func messageDeferralNoticeBody(messageID int64, recipient string, wait time.Dura
 		messageID, recipient, waited, reason, recipient)
 }
 
-func heldWakeWatcherNoticeBody(messageID int64, sender, recipient string, wait time.Duration, reason string) string {
-	waited := strings.TrimSuffix(wait.Truncate(time.Minute).String(), "0s")
+func heldWakeWatcherNoticeBody(messageID int64, sender, recipient, waited, reason string) string {
 	return fmt.Sprintf(
 		"Message %d from %s to %s has waited %s undelivered. Current reason: %s. "+
 			"It stays queued and gitmoot keeps retrying; %s was told.",

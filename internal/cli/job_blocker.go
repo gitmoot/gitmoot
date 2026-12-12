@@ -148,12 +148,14 @@ func reviewModelFallbackMessage(class blockerClass, fromModel, toModel, toRuntim
 		reviewModelFallbackMarker, class, reviewModelFallbackFrom, strconv.Quote(fromModel), reviewModelFallbackSeparator, toModel, toRuntime, attempt, maxAttempts, generation, detail)
 }
 
-// legacyReviewModelFallbackPattern reads a message stored before the marker:
-// the bare model runs up to the separator, line breaks included.
-var legacyReviewModelFallbackPattern = regexp.MustCompile(`(?s)^(\S+)` + regexp.QuoteMeta(reviewModelFallbackFrom) + `(.*?)` + regexp.QuoteMeta(reviewModelFallbackSeparator))
+// legacyReviewModelFallbackSuffixPattern matches the destination, runtime, and
+// attempt tail of a legacy review_model_fallback message so a selector that
+// contains the bare separator is not truncated.
+var legacyReviewModelFallbackSuffixPattern = regexp.MustCompile(`^` + regexp.QuoteMeta(reviewModelFallbackSeparator) + `\S+ on runtime \S+ \(attempt \d+/\d+\)`)
 
 // parseReviewModelFallbackMessage reads the class and the abandoned model back
-// out of a review_model_fallback message. An empty model was not recorded.
+// out of a review_model_fallback message. An empty model was not recorded (or
+// could not be disambiguated in a legacy record).
 func parseReviewModelFallbackMessage(message string) (class, model string, ok bool) {
 	if rest, found := strings.CutPrefix(message, reviewModelFallbackMarker); found {
 		class, quotedModel, found := strings.Cut(rest, reviewModelFallbackFrom)
@@ -169,11 +171,31 @@ func parseReviewModelFallbackMessage(message string) (class, model string, ok bo
 		}
 		return class, model, true
 	}
-	match := legacyReviewModelFallbackPattern.FindStringSubmatch(message)
-	if match == nil {
+	class, rest, found := strings.Cut(message, reviewModelFallbackFrom)
+	if !found || class == "" || strings.ContainsAny(class, " \t\n") {
 		return "", "", false
 	}
-	return match[1], match[2], true
+	matchIdx := -1
+	matchCount := 0
+	for offset := 0; offset < len(rest); {
+		rel := strings.Index(rest[offset:], reviewModelFallbackSeparator)
+		if rel < 0 {
+			break
+		}
+		pos := offset + rel
+		if legacyReviewModelFallbackSuffixPattern.MatchString(rest[pos:]) {
+			matchIdx = pos
+			matchCount++
+		}
+		offset = pos + len(reviewModelFallbackSeparator)
+	}
+	if matchCount == 0 {
+		return "", "", false
+	}
+	if matchCount > 1 {
+		return class, "", true
+	}
+	return class, rest[:matchIdx], true
 }
 
 // ompProviderTransportSignature is omp's rendering of a model provider that

@@ -265,14 +265,8 @@ func parseOrgContent(content []byte) (OrgConfig, error) {
 		}
 		key, value = strings.TrimSpace(key), strings.TrimSpace(value)
 		if current == "" {
-			// Recycle fields are binary-first: binaries predating this allowlist
+			// Recycle fields are binary-first: binaries predating this switch
 			// fail closed on a config that uses either field.
-			if key != "enforce" && key != "recycle_after" && key != "recycle_enforce" &&
-				key != "directive_ack_ttl" && key != "directive_done_ttl" &&
-				key != "directive_max_nudges" &&
-				key != "notification_stale_after" && key != "held_wake_watcher" {
-				return OrgConfig{}, fmt.Errorf("unknown [org] field %q", key)
-			}
 			switch key {
 			case "enforce":
 				if seenEnforce {
@@ -367,6 +361,8 @@ func parseOrgContent(content []byte) (OrgConfig, error) {
 					return OrgConfig{}, fmt.Errorf("org held_wake_watcher %q is not a role name", v)
 				}
 				cfg.heldWakeWatcher = v
+			default:
+				return OrgConfig{}, fmt.Errorf("unknown [org] field %q", key)
 			}
 			continue
 		}

@@ -169,10 +169,12 @@ func checksGateWaitObsolete(reviewConfig config.ReviewConfig, payload workflow.J
 // routing and the checks-wait filter judge the pass by one reading (#3145).
 // A nil snapshot reads its own.
 type reviewConfigSnapshot struct {
-	paths  config.Paths
-	config config.ReviewConfig
-	err    error
-	loaded bool
+	paths     config.Paths
+	config    config.ReviewConfig
+	remote    config.RemoteExecConfig
+	remoteErr error
+	err       error
+	loaded    bool
 }
 
 // load returns the snapshot, reading it on first use. err is a failure to
@@ -183,6 +185,7 @@ func (s *reviewConfigSnapshot) load(worker jobWorker) (config.Paths, config.Revi
 		s.loaded = true
 		if s.paths, s.err = worker.configPaths(); s.err == nil {
 			s.config, _ = config.LoadReviewConfig(s.paths)
+			s.remote, s.remoteErr = config.LoadRemoteExecConfig(s.paths)
 		}
 	}
 	return s.paths, s.config, s.err

@@ -458,9 +458,11 @@ func loadReviewFallbackAttempts(store *db.Store, jobID string) ([]reviewFallback
 	}
 	var attempts []reviewFallbackAttempt
 	for _, event := range events {
-		if class, model, ok := parseReviewModelFallbackMessage(event.Message); ok {
-			attempts = append(attempts, reviewFallbackAttempt{Model: firstNonEmpty(model, "-"), Class: class})
+		class, model, ok := parseReviewModelFallbackMessage(event.Message)
+		if !ok {
+			return nil, fmt.Errorf("decode review_model_fallback event: %q", event.Message)
 		}
+		attempts = append(attempts, reviewFallbackAttempt{Model: firstNonEmpty(model, "-"), Class: class})
 	}
 	return attempts, nil
 }
