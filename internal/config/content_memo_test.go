@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -115,6 +116,38 @@ func TestRemoteExecConfigMemoRevalidatesKeyFileEachLoad(t *testing.T) {
 	cfg, err := LoadRemoteExecConfig(paths)
 	if err != nil || cfg.Backend != "remote" {
 		t.Fatalf("load after fixing the key file = %q, %v; want backend remote", cfg.Backend, err)
+	}
+}
+
+// #2913: a load error can hold mutable values, so a caller editing one must
+// not change what the next load of the same bytes reports.
+func TestContentMemoDoesNotShareLoadErrors(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.toml")
+	writeMemoTestConfig(t, path, "[daemon]\nworkers = many\n")
+	_, err := LoadDaemonRuntimeConfig(Paths{ConfigFile: path})
+	var numErr *strconv.NumError
+	if !errors.As(err, &numErr) {
+		t.Fatalf("want a *strconv.NumError for workers = many, got %v", err)
+	}
+	numErr.Num = "caller-edited"
+	_, again := LoadDaemonRuntimeConfig(Paths{ConfigFile: path})
+	var againNum *strconv.NumError
+	if !errors.As(again, &againNum) || againNum.Num != "many" {
+		t.Fatalf("a caller's edit to the load error reached the next load: %v (%+v)", again, againNum)
+	}
+}
+
+// #2913: LoadDaemonRuntimeConfig shares one parse between callers without a
+// copy, which is safe only while every field is a plain value. A field that
+// can alias must come with a real clone.
+func TestDaemonRuntimeConfigHoldsOnlyValues(t *testing.T) {
+	typ := reflect.TypeOf(DaemonRuntimeConfig{})
+	for i := 0; i < typ.NumField(); i++ {
+		switch field := typ.Field(i); field.Type.Kind() {
+		case reflect.Bool, reflect.Int, reflect.Int64, reflect.String:
+		default:
+			t.Errorf("DaemonRuntimeConfig.%s (%s) may alias between memo callers: give daemonRuntimeMemo a clone that copies it, then allow its kind here", field.Name, field.Type)
+		}
 	}
 }
 

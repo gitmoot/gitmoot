@@ -41,7 +41,7 @@ var (
 		"worktrees.go::arrayTableValues",       // TestLoadWorktreeRootRetiredRoots, TestWorktreeRootHeaderSpellings (#2763)
 		"admission.go::LoadAdmissionPolicy",
 		"credentials.go::LoadCredentialsConfig",
-		"daemon_runtime.go::LoadDaemonRuntimeConfig",
+		"daemon_runtime.go::parseDaemonRuntimeConfig",
 		"github_limiter.go::LoadGitHubLimiterPolicy",
 		"merge_gate.go::LoadMergeGatePolicy",
 		"client.go::LoadClientConfig", // TestLoadClientConfig malformed-header case (#2710)
