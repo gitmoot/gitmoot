@@ -72,11 +72,12 @@ review ends with a note that the file is not valid TOML, so no skip applies.
 A skip added while a review's CI is read also stops that red or pending
 result from failing or holding it.
 
-A remote review is stopped when its sandbox's lifetime runs out (5 minutes
-before the provider would kill the sandbox), and a review stopped there
-records no verdict. Its prompt therefore ends with a time budget: the time it
-is stopped and the minutes left, recomputed for each repair turn, with the
-instruction to keep its checks inside that budget.
+A remote review is stopped at its run deadline: its job timeout, clamped,
+on a provider whose sandboxes have a fixed lifetime, to 5 minutes before the
+provider would kill the sandbox. A review stopped there records no verdict.
+Its prompt therefore ends with a time budget: the time it is stopped and the
+minutes left, recomputed for each repair turn, with the instruction to keep
+its checks inside that budget.
 
 A review the daemon routes itself (one enqueued without a backend or provider
 of its own by a producer other than the dispatch commands, such as the pull

@@ -206,8 +206,9 @@ func (a reviewCIBriefAdapter) Deliver(ctx context.Context, agent runtime.Agent, 
 }
 
 // reviewDeadlineBriefAdapter tells a remote reviewer when its run ends
-// (#3180). A remote sandbox has a fixed lifetime, so the run is stopped at
-// its deadline and a review still running then records no verdict at all.
+// (#3180). The run is stopped at its deadline (the job timeout, clamped to
+// the sandbox lifetime where the provider has one), and a review still
+// running then records no verdict at all.
 // The deadline is read from the delivery context at each delivery, repair
 // turns included, so the time left is current when the reviewer reads it.
 type reviewDeadlineBriefAdapter struct {
