@@ -191,6 +191,14 @@ func (s *reviewConfigSnapshot) load(worker jobWorker) (config.Paths, config.Revi
 	return s.paths, s.config, s.err
 }
 
+// remoteExec returns the snapshot's [remote_exec] reading, loading the
+// snapshot on first use, so routing validates runtimes against the same
+// reading as the review configuration.
+func (s *reviewConfigSnapshot) remoteExec(worker jobWorker) (config.RemoteExecConfig, error) {
+	s.load(worker)
+	return s.remote, s.remoteErr
+}
+
 // filterChecksGateWaits applies the worker's checks waits to jobs. The review
 // configuration comes from snapshot, outside the set's lock, and only when
 // one of jobs holds a wait.

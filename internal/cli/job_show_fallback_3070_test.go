@@ -138,6 +138,17 @@ func TestReviewModelFallbackMessageRoundTrips3070(t *testing.T) {
 			t.Fatalf("legacy parse(%q) = %q, %q, %v; want %q", message, class, got, ok, model)
 		}
 	}
+	// Legacy writers also left the runtime empty (#2245 for omp and shell
+	// agents) or omitted it (#2171); both still decode.
+	for _, tail := range []string{
+		"; falling back to review model devin/swe-2 on runtime  (attempt 1/3): seeded",
+		"; falling back to review model devin/swe-2 (attempt 1/3): seeded",
+	} {
+		message := "runtime_quota on provider/model" + tail
+		if class, got, ok := parseReviewModelFallbackMessage(message); !ok || class != "runtime_quota" || got != "provider/model" {
+			t.Fatalf("legacy parse(%q) = %q, %q, %v; want provider/model", message, class, got, ok)
+		}
+	}
 	// #3172 P2: a legacy record with two complete destination/runtime/attempt
 	// suffixes is genuinely ambiguous; report the model as unknown rather than
 	// returning a guessed prefix.

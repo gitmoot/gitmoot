@@ -3,7 +3,6 @@ package config
 import (
 	"bytes"
 	"encoding/json"
-	"errors"
 	"slices"
 	"strconv"
 	"strings"
@@ -76,26 +75,18 @@ var (
 	// allocate fresh keys instead of mutating shared spare capacity. A file
 	// that is not valid TOML, or that tomledit cannot read, carries library
 	// errors the policy wraps and returns, so its parse is never shared.
-	reviewTOMLMemo            contentMemo[reviewTOMLCacheEntry]
-	errReviewTOMLNotCacheable = errors.New("review toml not cacheable")
+	// The shared document, decode and items must stay read-only.
+	reviewTOMLMemo contentMemo[reviewTOMLCacheEntry]
 )
 
 func loadReviewTOML(path string, content []byte) (reviewTOML, []reviewConfigItem) {
-	var uncached reviewTOMLCacheEntry
-	entry, err := reviewTOMLMemo.load(path, content, func(content []byte) (reviewTOMLCacheEntry, error) {
+	entry := reviewTOMLMemo.loadShared(path, content, func(content []byte) reviewTOMLCacheEntry {
 		file := parseReviewTOML(content)
-		items := reviewConfigItems(content, file)
-		entry := reviewTOMLCacheEntry{file: file, items: items}
-		if file.err != nil || file.docErr != nil {
-			uncached = entry
-			return reviewTOMLCacheEntry{}, errReviewTOMLNotCacheable
-		}
 		clipTOMLDocHeadingKeys(file.doc)
-		return entry, nil
-	}, func(entry reviewTOMLCacheEntry) reviewTOMLCacheEntry { return entry })
-	if err != nil {
-		return uncached.file, uncached.items
-	}
+		return reviewTOMLCacheEntry{file: file, items: reviewConfigItems(content, file)}
+	}, func(entry reviewTOMLCacheEntry) bool {
+		return entry.file.err == nil && entry.file.docErr == nil
+	})
 	return entry.file, entry.items
 }
 
@@ -106,9 +97,7 @@ func clipTOMLDocHeadingKeys(doc *tomledit.Document) {
 	if doc == nil {
 		return
 	}
-	if doc.Global != nil && doc.Global.Heading != nil {
-		doc.Global.Heading.Name = slices.Clip(doc.Global.Heading.Name)
-	}
+	// The global section has no heading, so only named sections need it.
 	for _, s := range doc.Sections {
 		if s != nil && s.Heading != nil {
 			s.Heading.Name = slices.Clip(s.Heading.Name)

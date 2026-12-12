@@ -1011,12 +1011,12 @@ func (s *Store) ListReviewJobsInTaskScope(ctx context.Context, repo string, pull
 	return scanJobs(rows)
 }
 
-// Every read that keeps to one job type on repo + pull request names that
-// type's partial index. idx_jobs_repo_pr_created (#2850) also seeks repo + PR,
-// and the planner may prefer it, but it holds every type, so a type-specific
-// read through it visits the PR's other jobs to reject them.
 // earliestImplementAgentSelector selects the earliest implement job's agent
-// for one repository and pull request, optionally scoped to a task id.
+// for one repository and pull request, optionally scoped to a task id. Every
+// read that keeps to one job type on repo + pull request names that type's
+// partial index. idx_jobs_repo_pr_created (#2850) also seeks repo + PR, and
+// the planner may prefer it, but it holds every type, so a type-specific read
+// through it visits the PR's other jobs to reject them.
 func earliestImplementAgentSelector(repoExpr, pullRequestExpr, taskExpr string) string {
 	taskFilter := ""
 	if taskExpr != "" {

@@ -151,7 +151,10 @@ func reviewModelFallbackMessage(class blockerClass, fromModel, toModel, toRuntim
 // legacyReviewModelFallbackSuffixPattern matches the destination, runtime, and
 // attempt tail of a legacy review_model_fallback message so a selector that
 // contains the bare separator is not truncated.
-var legacyReviewModelFallbackSuffixPattern = regexp.MustCompile(`^` + regexp.QuoteMeta(reviewModelFallbackSeparator) + `\S+ on runtime \S+ \(attempt \d+/\d+\)`)
+// Writers before the marker produced three shapes: `on runtime omp`, an empty
+// runtime (`on runtime  (attempt`, #2245 with no runtime override) and no
+// runtime part at all (#2171).
+var legacyReviewModelFallbackSuffixPattern = regexp.MustCompile(`^` + regexp.QuoteMeta(reviewModelFallbackSeparator) + `\S+(?: on runtime \S*)? \(attempt \d+/\d+\)`)
 
 // parseReviewModelFallbackMessage reads the class and the abandoned model back
 // out of a review_model_fallback message. An empty model was not recorded (or
@@ -190,7 +193,13 @@ func parseReviewModelFallbackMessage(message string) (class, model string, ok bo
 		offset = pos + len(reviewModelFallbackSeparator)
 	}
 	if matchCount == 0 {
-		return "", "", false
+		// A shape no suffix matches keeps the reading before #3172: the model
+		// runs to the first separator.
+		first := strings.Index(rest, reviewModelFallbackSeparator)
+		if first < 0 {
+			return "", "", false
+		}
+		return class, rest[:first], true
 	}
 	if matchCount > 1 {
 		return class, "", true
