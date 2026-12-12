@@ -1,11 +1,13 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -157,4 +159,117 @@ func TestRemoteExecConfigCloneCoversEveryAliasingField(t *testing.T) {
 		}
 	}
 	walk(reflect.TypeOf(RemoteExecConfig{}))
+}
+
+// #2913: LoadReviewConfig parses an unchanged file's TOML once, yet an edit applies
+// on the next load, a caller's edits to a returned config reach no other
+// caller, and the checks route is still validated on every load, because its
+// provider's API key file can go bad while config.toml stays the same.
+func TestReviewConfigMemoFollowsEditsIsolatesCallersAndRevalidatesRoutes(t *testing.T) {
+	dir := t.TempDir()
+	key := filepath.Join(dir, "e2b.key")
+	writeMemoTestConfig(t, key, "e2b-test-key-0123456789")
+	paths := Paths{ConfigFile: filepath.Join(dir, "config.toml")}
+	// backend = "remote" makes [remote_exec] validation read the key file.
+	writeMemoTestConfig(t, paths.ConfigFile, "[remote_exec]\nbackend = \"remote\"\ne2b_api_key_file = \""+key+"\"\ne2b_template = \"base\"\n\n"+
+		"[review]\nhigh_risk_paths = [\"a/**\"]\n\n[repos.\"o/ok\".review]\nchecks_backend = \"remote\"\nchecks_template = \"t\"\n"+
+		"checks_upload = \"merged-tree\"\nchecks_upload_exclude = [\"x/**\"]\n")
+
+	first, err := LoadReviewConfig(paths)
+	if err != nil {
+		t.Fatalf("LoadReviewConfig() error = %v", err)
+	}
+	if _, err := first.ChecksRoute("o/ok"); err != nil || len(first.Global.HighRiskPaths) != 1 {
+		t.Fatalf("first load: route err %v, high_risk_paths %q", err, first.Global.HighRiskPaths)
+	}
+	route, _ := first.ChecksRoute("o/ok")
+	if len(route.UploadExclude) != 1 {
+		t.Fatalf("first load: upload exclude %q", route.UploadExclude)
+	}
+	route.UploadExclude[0] = "mutated/**"
+	if again, _ := LoadReviewConfig(paths); again.repos["o/ok"].checks.UploadExclude[0] != "x/**" {
+		t.Fatalf("a caller's route edit reached the next load: upload exclude %q", again.repos["o/ok"].checks.UploadExclude)
+	}
+	first.Global.HighRiskPaths[0] = "mutated/**"
+	first.repos["o/ok"] = reviewPolicyOverride{}
+	if again, err := LoadReviewConfig(paths); err != nil || again.Global.HighRiskPaths[0] != "a/**" || again.repos["o/ok"].checks.isZero() {
+		t.Fatalf("a caller's edit reached the next load: high_risk_paths %q, route %+v, err %v", again.Global.HighRiskPaths, again.repos["o/ok"].checks, err)
+	}
+
+	// The key file is read during route validation; config.toml is unchanged.
+	remote, err := LoadRemoteExecConfig(paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(remote.E2BAPIKeyFile, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if cfg, err := LoadReviewConfig(paths); err != nil {
+		t.Fatalf("a route error must stay per repository, got load error %v", err)
+	} else if _, err := cfg.ChecksRoute("o/ok"); err == nil {
+		t.Fatal("a bad API key file left the cached checks route valid")
+	}
+
+	writeMemoTestConfig(t, paths.ConfigFile, "[review]\nhigh_risk_paths = [\"b/**\"]\n")
+	if edited, err := LoadReviewConfig(paths); err != nil || len(edited.Global.HighRiskPaths) != 1 || edited.Global.HighRiskPaths[0] != "b/**" {
+		t.Fatalf("edit not applied: high_risk_paths %q, err %v", edited.Global.HighRiskPaths, err)
+	}
+
+	// A load error is a tree whose children a caller can replace; that must
+	// not change what the next load of the same bytes reports.
+	writeMemoTestConfig(t, paths.ConfigFile, "[review]\nblocking_severity = \"bogus\"\n")
+	_, err = LoadReviewConfig(paths)
+	joined, ok := err.(interface{ Unwrap() []error })
+	if !ok || len(joined.Unwrap()) == 0 {
+		t.Fatalf("want a joined load error for a bad blocking_severity, got %v", err)
+	}
+	joined.Unwrap()[0] = errors.New("caller-replaced")
+	if _, again := LoadReviewConfig(paths); again == nil || strings.Contains(again.Error(), "caller-replaced") {
+		t.Fatalf("a caller's edit to the load error reached the next load: %v", again)
+	}
+}
+
+// #2913: concurrent loads of one unchanged file share its TOML document, and
+// walking it must not write to it: tomledit's own Scan builds each key in the
+// shared heading's spare capacity, so two loads scanning at once read each
+// other's key segments and lose globs or the carry opt-in.
+func TestConcurrentReviewLoadsShareTheTOMLDocumentSafely(t *testing.T) {
+	const repos = 24
+	var body strings.Builder
+	for i := range repos {
+		fmt.Fprintf(&body, "[repos.\"owner/repo-%02d\".review]\nbackground_paths = [\"docs-%02d/**\"]\ncarry_approval_across_base_merge = true\n\n", i, i)
+	}
+	paths := writeReviewConfig(t, body.String())
+	var wg sync.WaitGroup
+	failures := make(chan string, 64)
+	for range 16 {
+		wg.Go(func() {
+			for range 40 {
+				for i := range repos {
+					repo := fmt.Sprintf("owner/repo-%02d", i)
+					_, _, background, err := LoadReviewLevelSettings(paths, repo)
+					if err != nil || len(background) != 1 || background[0] != fmt.Sprintf("docs-%02d/**", i) {
+						select {
+						case failures <- fmt.Sprintf("%s: background_paths %q, err %v", repo, background, err):
+						default:
+						}
+						return
+					}
+					cfg, err := LoadReviewConfig(paths)
+					if err != nil || !cfg.CarryApprovalAcrossBaseMerge(repo) {
+						select {
+						case failures <- fmt.Sprintf("%s: carry lost, err %v", repo, err):
+						default:
+						}
+						return
+					}
+				}
+			}
+		})
+	}
+	wg.Wait()
+	close(failures)
+	for failure := range failures {
+		t.Error(failure)
+	}
 }

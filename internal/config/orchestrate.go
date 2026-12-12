@@ -1,7 +1,6 @@
 package config
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"os"
@@ -404,18 +403,18 @@ func (c ReviewConfig) anyCarryTrue() bool {
 const carryApprovalKey = "carry_approval_across_base_merge"
 
 // parseCarryDeclarations decodes every carry_approval_across_base_merge
-// declaration in content with the TOML parser. carryTrue names, exactly as
+// declaration in doc, tomledit's parse of the config file, nil when tomledit
+// rejects it. carryTrue names, exactly as
 // written, each repository whose plain [repos."<name>".review] table assigns
 // it true; carryVeto names, lower-cased, each repository with a false in any
 // shape. globalTrue and globalVeto read the same for the plain [review]
-// table (#3084). ok is false when the parser rejects content, or the key
+// table (#3084). ok is false when the parser rejected the file, or the key
 // appears in any other shape: a table heading or dotted path through it, an
 // array-of-tables or array element, a path other than repos.<name>.review or
 // review, a non-boolean, or a true the line loader cannot see (dotted or
 // inline).
-func parseCarryDeclarations(content []byte) (carryTrue, carryVeto map[string]bool, globalTrue, globalVeto, ok bool) {
-	doc, err := tomledit.Parse(bytes.NewReader(content))
-	if err != nil {
+func parseCarryDeclarations(doc *tomledit.Document) (carryTrue, carryVeto map[string]bool, globalTrue, globalVeto, ok bool) {
+	if doc == nil {
 		return nil, nil, false, false, false
 	}
 	// A table array whose name is a prefix of a declaration's table (repos,
@@ -429,7 +428,7 @@ func parseCarryDeclarations(content []byte) (carryTrue, carryVeto map[string]boo
 		}
 	}
 	carryTrue, carryVeto, ok = map[string]bool{}, map[string]bool{}, true
-	doc.Scan(func(key parser.Key, entry *tomledit.Entry) bool {
+	scanTOMLDoc(doc, func(key parser.Key, entry *tomledit.Entry) bool {
 		if entry.KeyValue != nil && arrayNamesCarryKey(entry.KeyValue.Value.X) {
 			ok = false
 			return false
@@ -960,8 +959,7 @@ func LoadReviewConfig(paths Paths) (ReviewConfig, error) {
 	var repo string
 	inSection := false
 	var parseErrors []error
-	file := parseReviewTOML(content)
-	items := reviewConfigItems(content, file)
+	file, items := loadReviewTOML(paths.ConfigFile, content)
 	// An invalid file's background_paths setting refuses the carry (below)
 	// only where TOML's own boundaries, when tomledit can still find them,
 	// agree it is a setting: text inside a multi-line string is not (#3090).
@@ -1104,7 +1102,7 @@ func LoadReviewConfig(paths Paths) (ReviewConfig, error) {
 	// Without a true the line loader applied, the carry is off whatever the
 	// file holds, so the strict parse is skipped (stock configs included).
 	if !cfg.carryRefused && cfg.anyCarryTrue() {
-		carryTrue, carryVeto, globalTrue, globalVeto, ok := parseCarryDeclarations(content)
+		carryTrue, carryVeto, globalTrue, globalVeto, ok := parseCarryDeclarations(file.tomleditDoc())
 		cfg.carryTrue, cfg.carryVeto = carryTrue, carryVeto
 		cfg.globalCarryTrue, cfg.globalCarryVeto = globalTrue, globalVeto
 		cfg.carryRefused = !ok

@@ -3,8 +3,10 @@ package config
 import (
 	"bytes"
 	"encoding/json"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/BurntSushi/toml"
 	"github.com/creachadair/tomledit"
@@ -46,6 +48,94 @@ func parseReviewTOML(content []byte) reviewTOML {
 	}
 	file.doc, file.docErr = doc, docErr
 	return file
+}
+
+// tomleditDoc is tomledit's parse of the file whatever the full decode
+// decided, nil when tomledit rejects it.
+func (file reviewTOML) tomleditDoc() *tomledit.Document {
+	if file.err != nil {
+		return file.lenient
+	}
+	return file.doc
+}
+
+// reviewTOMLMemo shares the TOML stage of the review loader (the parse and
+// the items split from it) across loads of unchanged bytes (#2913): the
+// daemon loads the review config for every queued review on every dispatch
+// pass, and these parses were 30% of its idle CPU. Only this stage is
+// shared, and readers only read it, so every load still builds its own
+// policy, errors and checks routes, and route validation still reads
+// [remote_exec] and its API key file on every load. Concurrent loads read the
+// same document, so it is walked with scanTOMLDoc, never tomledit's Scan,
+// which builds keys in the shared headings' spare capacity. A file that is
+// not valid TOML, or that tomledit cannot read, carries library errors the
+// policy wraps and returns, so its parse is never shared.
+var reviewTOMLMemo struct {
+	mu      sync.Mutex
+	path    string
+	content string
+	file    reviewTOML
+	items   []reviewConfigItem
+	valid   bool
+}
+
+func loadReviewTOML(path string, content []byte) (reviewTOML, []reviewConfigItem) {
+	m := &reviewTOMLMemo
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.valid && m.path == path && m.content == string(content) {
+		return m.file, m.items
+	}
+	file := parseReviewTOML(content)
+	items := reviewConfigItems(content, file)
+	if file.err == nil && file.docErr == nil {
+		m.path, m.content, m.file, m.items, m.valid = path, string(content), file, items, true
+	}
+	return file, items
+}
+
+// scanTOMLDoc calls f for every table and key-value entry of doc in the
+// order tomledit's Document.Scan does, until f returns false. Unlike that
+// Scan it never writes to doc: each key-value entry's key is a fresh slice,
+// and a table's key is its heading name clipped so an append copies. f must
+// not modify the entries it is given.
+func scanTOMLDoc(doc *tomledit.Document, f func(parser.Key, *tomledit.Entry) bool) {
+	sections := append([]*tomledit.Section{doc.Global}, doc.Sections...)
+	for _, s := range sections {
+		if s == nil {
+			continue
+		}
+		base := slices.Clip(s.TableName())
+		if !s.IsGlobal() && !f(base, &tomledit.Entry{Section: s}) {
+			return
+		}
+		for _, item := range s.Items {
+			kv, ok := item.(*parser.KeyValue)
+			if !ok {
+				continue
+			}
+			if !scanTOMLEntry(s, base, kv, f) {
+				return
+			}
+		}
+	}
+}
+
+func scanTOMLEntry(s *tomledit.Section, base parser.Key, kv *parser.KeyValue, f func(parser.Key, *tomledit.Entry) bool) bool {
+	key := slices.Concat(base, kv.Name)
+	if !f(key, &tomledit.Entry{Section: s, KeyValue: kv}) {
+		return false
+	}
+	inline, ok := kv.Value.X.(parser.Inline)
+	if !ok {
+		return true
+	}
+	for _, child := range inline {
+		if !scanTOMLEntry(s, key, child, f) {
+			return false
+		}
+	}
+	return true
 }
 
 // itemsDeclareKey reports whether any assignment items holds sets key under

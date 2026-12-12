@@ -86,7 +86,7 @@ func parseBackgroundPaths(file reviewTOML, items []reviewConfigItem) backgroundP
 		}
 	}
 	misplaced := fmt.Errorf("background_paths is set only as `background_paths = [\"glob\", ...]` directly under [repos.\"owner/repo\".review]")
-	doc.Scan(func(key parser.Key, entry *tomledit.Entry) bool {
+	scanTOMLDoc(doc, func(key parser.Key, entry *tomledit.Entry) bool {
 		if entry.KeyValue != nil && inlineNamesKey(entry.KeyValue.Value.X, backgroundPathsKey) {
 			policy.err = misplaced
 			return false
