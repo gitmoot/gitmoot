@@ -204,3 +204,29 @@ func (a reviewCIBriefAdapter) Deliver(ctx context.Context, agent runtime.Agent, 
 	job.Prompt = strings.TrimRight(job.Prompt, "\n") + "\n\n" + a.brief
 	return a.inner.Deliver(ctx, agent, job)
 }
+
+// reviewDeadlineBriefAdapter tells a remote reviewer when its run ends
+// (#3180). A remote sandbox has a fixed lifetime, so the run is stopped at
+// its deadline and a review still running then records no verdict at all.
+// The deadline is read from the delivery context at each delivery, repair
+// turns included, so the time left is current when the reviewer reads it.
+type reviewDeadlineBriefAdapter struct {
+	inner workflow.DeliveryAdapter
+}
+
+func (a reviewDeadlineBriefAdapter) Deliver(ctx context.Context, agent runtime.Agent, job runtime.Job) (runtime.Result, error) {
+	if deadline, ok := ctx.Deadline(); ok {
+		job.Prompt = strings.TrimRight(job.Prompt, "\n") + "\n\n" + reviewDeadlineBrief(deadline, time.Now())
+	}
+	return a.inner.Deliver(ctx, agent, job)
+}
+
+// reviewDeadlineBrief is the time-budget paragraph of a remote review prompt.
+func reviewDeadlineBrief(deadline, now time.Time) string {
+	left := deadline.Sub(now).Truncate(time.Minute)
+	if left < 0 {
+		left = 0
+	}
+	return fmt.Sprintf("Time budget: this review runs in a remote sandbox and is stopped at %s (about %d minutes from now). A review still running then records no verdict at all. Choose checks that finish well inside this budget: prefer the focused tests that cover the changed code over full suites, fuzzing or extra worktrees, give long commands their own timeouts, and return your gitmoot_result with time to spare. If a check cannot finish in time, say so in the verdict instead of waiting for it.",
+		deadline.UTC().Format("15:04 UTC"), int(left/time.Minute))
+}
