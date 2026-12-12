@@ -78,11 +78,22 @@ type DaemonRuntimeConfig struct {
 // `parallel` key is intent-level sugar for `workers = N` + `scheduler = "pool"`
 // together (mirroring the CLI --parallel flag); it conflicts with an explicit
 // workers/scheduler in the same section so it can never silently win.
+//
+// The file is read on every call, so an edit applies on the next load, but
+// an unchanged file is not parsed again (#2913): the daemon loads this on
+// every worker tick and for every job it dispatches. DaemonRuntimeConfig
+// holds only values, so a shared parse needs no copy.
 func LoadDaemonRuntimeConfig(paths Paths) (DaemonRuntimeConfig, error) {
 	content, err := os.ReadFile(paths.ConfigFile)
 	if err != nil {
 		return DaemonRuntimeConfig{}, err
 	}
+	return daemonRuntimeMemo.load(paths.ConfigFile, content, parseDaemonRuntimeConfig, func(cfg DaemonRuntimeConfig) DaemonRuntimeConfig { return cfg })
+}
+
+var daemonRuntimeMemo contentMemo[DaemonRuntimeConfig]
+
+func parseDaemonRuntimeConfig(content []byte) (DaemonRuntimeConfig, error) {
 	var cfg DaemonRuntimeConfig
 	parallel := 0
 	parallelSet := false
