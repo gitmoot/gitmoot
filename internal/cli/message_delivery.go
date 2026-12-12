@@ -75,9 +75,7 @@ func messageRecipientReadiness(home string) func(context.Context, string) (messa
 		if role.Pane == "" {
 			return messageRecipientStatus{reason: messageRecipientNoSeatReason, skipRestOfPass: true}, nil
 		}
-		probe, cancel := context.WithTimeout(ctx, 5*time.Second)
-		defer cancel()
-		snapshot, err := orgProviderSnapshot(probe, cfg)
+		snapshot, err := readinessSnapshot(ctx, cfg)
 		if err != nil {
 			return messageRecipientStatus{reason: messageRecipientStateUnavailableReason}, nil
 		}
@@ -288,6 +286,57 @@ func joinWakeIDs(ids []int64) string {
 		parts = append(parts, strconv.FormatInt(id, 10))
 	}
 	return strings.Join(parts, ", ")
+}
+
+// orgSnapshotMemo shares one live org snapshot across the readiness probes of
+// one wake drain pass (#2913). Taking a snapshot runs the Herdr client and
+// decodes every pane, and a pass used to take one per recipient; most passes
+// deliver nothing, so one snapshot answers them all.
+//
+// Freshness is kept where it matters: a snapshot is reused for at most
+// orgSnapshotMemoMaxAge, the pass forgets it after every delivery, since
+// typing into a pane changes that seat's state, and before its closing
+// recheck of skipped recipients, whose whole point is a second look. A failed
+// snapshot is shared as well, so a Herdr that times out costs the pass one
+// timeout rather than one per recipient.
+type orgSnapshotMemo struct {
+	takenAt time.Time
+	snap    org.Snapshot
+	err     error
+}
+
+// orgSnapshotMemoMaxAge matches the fresh step's interval: no probe reads a
+// seat's state older than the delay a newly queued wake already accepts.
+const orgSnapshotMemoMaxAge = replyWakeFreshInterval
+
+type orgSnapshotMemoKey struct{}
+
+// withOrgSnapshotMemo starts a pass-scoped snapshot memo. Probes under a
+// context without one take a fresh snapshot each time.
+func withOrgSnapshotMemo(ctx context.Context) context.Context {
+	return context.WithValue(ctx, orgSnapshotMemoKey{}, &orgSnapshotMemo{})
+}
+
+// forgetOrgSnapshot makes the next probe of this pass take a fresh snapshot.
+func forgetOrgSnapshot(ctx context.Context) {
+	if memo, ok := ctx.Value(orgSnapshotMemoKey{}).(*orgSnapshotMemo); ok {
+		*memo = orgSnapshotMemo{}
+	}
+}
+
+func readinessSnapshot(ctx context.Context, cfg config.OrgConfig) (org.Snapshot, error) {
+	memo, _ := ctx.Value(orgSnapshotMemoKey{}).(*orgSnapshotMemo)
+	if memo != nil && !memo.takenAt.IsZero() && time.Since(memo.takenAt) < orgSnapshotMemoMaxAge {
+		return memo.snap, memo.err
+	}
+	probe, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	snap, err := orgProviderSnapshot(probe, cfg)
+	if memo != nil {
+		// Aged from when the snapshot was read, not from when the probe began.
+		*memo = orgSnapshotMemo{takenAt: time.Now(), snap: snap, err: err}
+	}
+	return snap, err
 }
 
 func messageOrgLoader(home string) func() (config.OrgConfig, error) {
