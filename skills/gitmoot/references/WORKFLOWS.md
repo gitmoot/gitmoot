@@ -500,10 +500,12 @@ a comment or another table never turns it off.
    since the merge, and 10 minutes since any job naming the pull request or its
    head ended or blocked, with no such job queued or running, so a verdict
    posted late still stands. While another open pull request has the same head
-   the settlement also waits until none does. Known gap: a new pull request
-   opened later at a head that already merged (GitHub shows no diff for a merge
-   commit; after a squash it needs a reused branch head) sees that `error` as a
-   failed check until Gitmoot posts afresh for it.
+   the settlement also waits until none does. A new pull request opened later
+   at a head that already merged (GitHub shows no diff for a merge commit;
+   after a squash it needs a reused branch head) still shows that `error` on
+   GitHub, but the native merge gate reads it as pending, keeps the task ready
+   to merge, and merges once Gitmoot posts a fresh `gitmoot/review-level`
+   success for it.
 6. If the pull request stops moving between steps (no CI on the head, red CI,
    a level 3 head nobody asked to review, green but unmerged, a forgotten
    draft), `gitmoot pr stalled --repo owner/repo` names the state, the owning

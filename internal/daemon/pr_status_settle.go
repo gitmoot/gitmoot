@@ -22,7 +22,7 @@ const (
 	settleQuietPeriod = 10 * time.Minute
 	// settledMergedDescription goes with state error on a merged pull
 	// request's gitmoot contexts that were still pending.
-	settledMergedDescription = "pull request merged; gitmoot stopped tracking this head"
+	settledMergedDescription = workflow.GitmootSettledMergedDescription
 )
 
 // settledStatusContexts are the gitmoot-owned contexts a merged pull request
@@ -126,12 +126,9 @@ func (d Daemon) settleClosedPullRequestStatuses(ctx context.Context, pulls []git
 	}
 	var firstErr error
 	for _, number := range closed {
-		settled := false
-		if _, busy := busyPulls[number]; !busy {
-			settled, err = d.settleClosedPullRequest(ctx, number, openHeads, busyHeads, now)
-			if err != nil {
-				d.logf("settling gitmoot statuses for closed %s#%d failed: %v", repo, number, err)
-			}
+		settled, err := d.settleClosedPullRequest(ctx, number, openHeads, busyPulls, busyHeads, now)
+		if err != nil {
+			d.logf("settling gitmoot statuses for closed %s#%d failed: %v", repo, number, err)
 		}
 		if settled {
 			err = d.Store.ForgetPullRequestStatusWatch(ctx, repo, number)
@@ -149,10 +146,11 @@ func (d Daemon) settleClosedPullRequestStatuses(ctx context.Context, pulls []git
 // It reports true, writing nothing, for a pull request closed without
 // merging. It reports false, with no error, while it has to wait: GitHub
 // still reports the pull request open (the listing missed it), the merge is
-// younger than settleQuietPeriod, a recent or active job names its head, or
-// an open pull request has the same head. Statuses belong to a commit, not to
-// a pull request, so jobs and open pull requests are matched by head as well.
-func (d Daemon) settleClosedPullRequest(ctx context.Context, number int64, openHeads, busyHeads map[string]struct{}, now time.Time) (bool, error) {
+// younger than settleQuietPeriod, a recent or active job names its pull
+// request or head, or an open pull request has the same head. Statuses belong
+// to a commit, not to a pull request, so jobs and open pull requests are
+// matched by head as well.
+func (d Daemon) settleClosedPullRequest(ctx context.Context, number int64, openHeads map[string]struct{}, busyPulls map[int64]struct{}, busyHeads map[string]struct{}, now time.Time) (bool, error) {
 	pull, err := d.GitHub.GetPullRequest(ctx, d.Repo, number)
 	if err != nil {
 		return false, err
@@ -162,6 +160,9 @@ func (d Daemon) settleClosedPullRequest(ctx context.Context, number int64, openH
 	}
 	if !pullRequestListedAsMerged(pull) {
 		return true, nil
+	}
+	if _, busy := busyPulls[number]; busy {
+		return false, nil
 	}
 	head := strings.TrimSpace(pull.HeadSHA)
 	if head == "" {

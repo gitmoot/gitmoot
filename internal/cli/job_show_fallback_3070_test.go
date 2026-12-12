@@ -124,11 +124,37 @@ func TestReviewModelFallbackMessageRoundTrips3070(t *testing.T) {
 		}
 	}
 	const legacyTail = "; falling back to review model devin/swe-2 on runtime omp (attempt 1/3) lifecycle_generation=1: seeded"
-	for _, model := range []string{"anthropic/claude-opus-5", `"provider/literal"`, `model="provider/literal"`, "model=provider/literal", "provider/model\nvariant", `v2: "x"`} {
+	for _, model := range []string{
+		"anthropic/claude-opus-5",
+		`"provider/literal"`,
+		`model="provider/literal"`,
+		"model=provider/literal",
+		"provider/model\nvariant",
+		`v2: "x"`,
+		"provider/model" + reviewModelFallbackSeparator + "suffix",
+	} {
 		message := "runtime_quota on " + model + legacyTail
 		if class, got, ok := parseReviewModelFallbackMessage(message); !ok || class != "runtime_quota" || got != model {
 			t.Fatalf("legacy parse(%q) = %q, %q, %v; want %q", message, class, got, ok, model)
 		}
+	}
+	// Legacy writers also left the runtime empty (#2245 for omp and shell
+	// agents) or omitted it (#2171); both still decode.
+	for _, tail := range []string{
+		"; falling back to review model devin/swe-2 on runtime  (attempt 1/3): seeded",
+		"; falling back to review model devin/swe-2 (attempt 1/3): seeded",
+	} {
+		message := "runtime_quota on provider/model" + tail
+		if class, got, ok := parseReviewModelFallbackMessage(message); !ok || class != "runtime_quota" || got != "provider/model" {
+			t.Fatalf("legacy parse(%q) = %q, %q, %v; want provider/model", message, class, got, ok)
+		}
+	}
+	// #3172 P2: a legacy record with two complete destination/runtime/attempt
+	// suffixes is genuinely ambiguous; report the model as unknown rather than
+	// returning a guessed prefix.
+	ambiguous := "runtime_quota on provider/model; falling back to review model other/model on runtime omp (attempt 1/2)" + legacyTail
+	if class, got, ok := parseReviewModelFallbackMessage(ambiguous); !ok || class != "runtime_quota" || got != "" {
+		t.Fatalf("ambiguous legacy parse(%q) = %q, %q, %v; want class=runtime_quota, model=\"\", ok=true", ambiguous, class, got, ok)
 	}
 
 	for _, model := range []string{"provider/model\nstate: succeeded", "provider/literal\u2028state: succeeded"} {
@@ -139,5 +165,40 @@ func TestReviewModelFallbackMessageRoundTrips3070(t *testing.T) {
 		if !strings.Contains(text.String(), want) {
 			t.Fatalf("run show text = %q, want the attempt on one line as %q", text.String(), want)
 		}
+	}
+}
+
+// #3172 P3: an undecodable review_model_fallback event returns an error
+// through run show's existing history-warning path rather than being silently
+// skipped and letting a later event become the primary cause.
+func TestLoadReviewFallbackAttemptsFailsOnMalformedEvent3172(t *testing.T) {
+	store, _ := blockerE2EHome(t)
+	ctx := context.Background()
+	if err := store.CreateJob(ctx, db.Job{
+		ID:      "job-malformed-fallback-3172",
+		Agent:   "reviewer-a",
+		Type:    "review",
+		State:   "failed",
+		Payload: `{"repo":"acme/widget","pull_request":1}`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AddJobEvent(ctx, db.JobEvent{
+		JobID:   "job-malformed-fallback-3172",
+		Kind:    reviewModelFallbackEventKind,
+		Message: "corrupted fallback row",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AddJobEvent(ctx, db.JobEvent{
+		JobID:   "job-malformed-fallback-3172",
+		Kind:    reviewModelFallbackEventKind,
+		Message: reviewModelFallbackMessage(blockerClassRuntimeQuota, "anthropic/claude-opus-5", "devin/swe-2", "omp", 1, 2, 1, "quota"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	attempts, err := loadReviewFallbackAttempts(store, "job-malformed-fallback-3172")
+	if err == nil {
+		t.Fatalf("loadReviewFallbackAttempts succeeded with %+v; want decode error", attempts)
 	}
 }

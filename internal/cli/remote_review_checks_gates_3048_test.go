@@ -430,14 +430,11 @@ func TestChecksRoutedReviewKeepsTheRemoteGates(t *testing.T) {
 	for name, tc := range map[string]struct {
 		base           string // the target before the retarget; "" is main
 		required       map[string][]string
-		routeLines     string
 		checks         []github.PullRequestCheck
 		retargetAtRead int
-		moveHeadAtRead int
 		reason         string // "" admits the review
 		state          workflow.JobState
 		provisions     int
-		event          string // a job event must contain it
 	}{
 		"a retarget during admission classifies against the new target": {
 			checks: []github.PullRequestCheck{{Name: "build", State: "success"}, optionalPreview}, retargetAtRead: 2,
@@ -447,19 +444,9 @@ func TestChecksRoutedReviewKeepsTheRemoteGates(t *testing.T) {
 			checks: []github.PullRequestCheck{{Name: "build", State: "success"}, optionalPreview}, retargetAtRead: 2, provisions: 1},
 		"a retarget leaves a verdict that read no protection standing": {
 			checks: []github.PullRequestCheck{{Name: "build", State: "success"}}, retargetAtRead: 2, provisions: 1},
-		"a retarget after admission stops source preparation": {
-			checks: []github.PullRequestCheck{{Name: "build", State: "success"}, optionalPreview}, retargetAtRead: 3, event: "retargeted from main to release"},
-		"a retarget after admission stops a merged-tree upload": {
-			routeLines: "checks_upload = \"merged-tree\"\n",
-			checks:     []github.PullRequestCheck{{Name: "build", State: "success"}, optionalPreview}, retargetAtRead: 3, event: "merged-tree upload: remote source pull request was retargeted from main to release"},
-		// #3145: the merged-tree upload checks the head it reads, as the
-		// GitHub-fetching source does.
-		"a push after admission stops a merged-tree upload": {
-			routeLines: "checks_upload = \"merged-tree\"\n",
-			checks:     []github.PullRequestCheck{{Name: "build", State: "success"}}, moveHeadAtRead: 3, event: "merged-tree upload: remote source pull request head moved"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			f := checksRoutedAdmissionFixture(t, tc.routeLines)
+			f := checksRoutedAdmissionFixture(t, "")
 			base, required := tc.base, tc.required
 			if base == "" {
 				base = "main"
@@ -470,11 +457,11 @@ func TestChecksRoutedReviewKeepsTheRemoteGates(t *testing.T) {
 			f.github.pull.BaseRef = base
 			f.github.requiredKnown = true
 			f.github.checks = tc.checks
-			forge := &protectionMovesHead3133{stub: f.github, retargetTo: "release", retargetAtRead: tc.retargetAtRead, moveHeadAtRead: tc.moveHeadAtRead, requiredByBranch: required}
+			forge := &protectionMovesHead3133{stub: f.github, retargetTo: "release", retargetAtRead: tc.retargetAtRead, requiredByBranch: required}
 			f.worker.ReviewAdmissionGitHubFactory = func(string) remoteReviewAdmissionGitHub { return forge }
 			f.run(t)
-			if reads := max(tc.retargetAtRead, tc.moveHeadAtRead); forge.pullReads < reads {
-				t.Fatalf("pull request read %d times; the test needs the move at read %d", forge.pullReads, reads)
+			if forge.pullReads < tc.retargetAtRead {
+				t.Fatalf("pull request read %d times; the test needs the move at read %d", forge.pullReads, tc.retargetAtRead)
 			}
 			if tc.reason != "" {
 				f.assertRefusedBeforeProvision(t, tc.reason, 0)
@@ -484,19 +471,52 @@ func TestChecksRoutedReviewKeepsTheRemoteGates(t *testing.T) {
 			if f.backend.provisionCalls != tc.provisions {
 				t.Fatalf("provider calls = %d, want %d", f.backend.provisionCalls, tc.provisions)
 			}
-			if tc.event == "" {
-				return
+		})
+	}
+
+	// #3148: drive source preparation directly with an already-admitted
+	// payload and a forge stub that reports the moved head or retargeted base
+	// from its first read, independent of how many reads admission makes.
+	for name, tc := range map[string]struct {
+		mergedTree bool
+		retarget   bool
+		moveHead   bool
+		wantErr    string
+	}{
+		"a retarget after admission stops source preparation": {
+			retarget: true, wantErr: "retargeted from main to release"},
+		"a retarget after admission stops a merged-tree upload": {
+			mergedTree: true, retarget: true, wantErr: "merged-tree upload: remote source pull request was retargeted from main to release"},
+		// #3145: the merged-tree upload checks the head it reads, as the
+		// GitHub-fetching source does.
+		"a push after admission stops a merged-tree upload": {
+			mergedTree: true, moveHead: true, wantErr: "merged-tree upload: remote source pull request head moved"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			routeLines := ""
+			if tc.mergedTree {
+				routeLines = "checks_upload = \"merged-tree\"\n"
 			}
-			events, err := f.store.ListJobEvents(f.ctx, f.job.ID)
-			if err != nil {
-				t.Fatal(err)
+			f := checksRoutedAdmissionFixture(t, routeLines)
+			f.github.pull.BaseRef = "main"
+			forge := &protectionMovesHead3133{stub: f.github, retargetTo: "release"}
+			if tc.retarget {
+				forge.retargetAtRead = 1
 			}
-			for _, event := range events {
-				if strings.Contains(event.Message, tc.event) {
-					return
-				}
+			if tc.moveHead {
+				forge.moveHeadAtRead = 1
 			}
-			t.Fatalf("no job event contains %q; events: %+v", tc.event, events)
+			f.worker.ReviewAdmissionGitHubFactory = func(string) remoteReviewAdmissionGitHub { return forge }
+			admittedCtx := withRemoteReviewAdmittedBase(f.ctx, "main")
+			var err error
+			if tc.mergedTree {
+				_, _, err = f.worker.prepareMergedTreeReviewSource(admittedCtx, f.job, config.ReviewChecksRoute{Upload: config.ReviewChecksUploadMergedTree})
+			} else {
+				_, err = f.worker.prepareRemoteReviewSource(admittedCtx, f.job, config.RemoteExecConfig{}, time.Minute)
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("source preparation err = %v, want error containing %q", err, tc.wantErr)
+			}
 		})
 	}
 

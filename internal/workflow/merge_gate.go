@@ -29,6 +29,9 @@ const (
 	// GitmootReviewLevelContext is the commit-status context `gitmoot review
 	// level` and the review worker post a pull request's review level under.
 	GitmootReviewLevelContext = "gitmoot/review-level"
+	// GitmootSettledMergedDescription is the description posted with state error
+	// when a merged pull request's pending gitmoot statuses are settled (#3159).
+	GitmootSettledMergedDescription = "pull request merged; gitmoot stopped tracking this head"
 	// GitmootNoCIContext is the merge gate's synthetic success stamped on a
 	// head that genuinely reports no external CI; it is not CI itself.
 	GitmootNoCIContext                 = "gitmoot/ci"
@@ -2528,6 +2531,9 @@ func (g PolicyMergeGate) evaluateStatuses(ctx context.Context, repo github.Repos
 			}
 			if statusPending(item.State) {
 				return 0, mergePending{reason: fmt.Sprintf("gitmoot status %q is pending", item.Context)}
+			}
+			if item.State == "error" && strings.TrimSpace(item.Description) == GitmootSettledMergedDescription {
+				return 0, mergePending{reason: fmt.Sprintf("gitmoot status %q was settled for an earlier merged pull request; awaiting fresh status", item.Context)}
 			}
 			if item.State != "success" {
 				return 0, mergeBlocked{reason: fmt.Sprintf("gitmoot status %q is %s", item.Context, item.State)}

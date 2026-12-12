@@ -86,7 +86,7 @@ func parseBackgroundPaths(file reviewTOML, items []reviewConfigItem) backgroundP
 		}
 	}
 	misplaced := fmt.Errorf("background_paths is set only as `background_paths = [\"glob\", ...]` directly under [repos.\"owner/repo\".review]")
-	scanTOMLDoc(doc, func(key parser.Key, entry *tomledit.Entry) bool {
+	doc.Scan(func(key parser.Key, entry *tomledit.Entry) bool {
 		if entry.KeyValue != nil && inlineNamesKey(entry.KeyValue.Value.X, backgroundPathsKey) {
 			policy.err = misplaced
 			return false
@@ -275,15 +275,18 @@ func (c ReviewConfig) ReviewBackgroundPaths(repo string) ([]string, error) {
 		return nil, c.background.withheld
 	}
 	repo = strings.TrimSpace(repo)
+	sameRepo := func(name string) bool {
+		return strings.EqualFold(strings.TrimSpace(name), repo)
+	}
 	for name, err := range c.background.repoErr {
-		if strings.EqualFold(strings.TrimSpace(name), repo) {
+		if sameRepo(name) {
 			return nil, fmt.Errorf("[repos.%q.review] %w", name, err)
 		}
 	}
 	var paths []string
 	declared := ""
 	for name, globs := range c.background.repos {
-		if !strings.EqualFold(strings.TrimSpace(name), repo) {
+		if !sameRepo(name) {
 			continue
 		}
 		if declared != "" && !slices.Equal(paths, globs) {

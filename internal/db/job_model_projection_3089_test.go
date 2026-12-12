@@ -186,62 +186,62 @@ func TestReviewRoundTrialMetricsSQL(t *testing.T) {
 	}{
 		// Trial PR #1: round 1 on head1 (GPT), round 2 on head2 (Opus).
 		{
-			id: "t-r1", repo: "jerryfane/energy-finance-map", pr: 1, model: "openai-codex/gpt-6.2-sol",
-			payload: `{"repo":"jerryfane/energy-finance-map","pull_request":1,"head_sha":"` + head1 + `","model":"openai-codex/gpt-6.2-sol","executed_model":"openai-codex/gpt-6.2-sol","review_routing_round":1,"result":{"decision":"changes_requested"}}`,
-			created: "2026-12-11 10:00:00",
+			id: "t-r1", repo: "trial/fixture-repo", pr: 1, model: "openai-codex/gpt-6.2-sol",
+			payload: `{"repo":"trial/fixture-repo","pull_request":1,"head_sha":"` + head1 + `","model":"openai-codex/gpt-6.2-sol","executed_model":"openai-codex/gpt-6.2-sol","review_routing_round":1,"result":{"decision":"changes_requested"}}`,
+			created: "2025-06-11 10:00:00",
 		},
 		{
-			id: "t-r2", repo: "jerryfane/energy-finance-map", pr: 1, model: "anthropic/claude-opus-5-5",
-			payload: `{"repo":"jerryfane/energy-finance-map","pull_request":1,"head_sha":"` + head2 + `","model":"anthropic/claude-opus-5-5","executed_model":"anthropic/claude-opus-5-5","review_routing_round":2,"result":{"decision":"approved"}}`,
-			created: "2026-12-11 12:00:00",
+			id: "t-r2", repo: "trial/fixture-repo", pr: 1, model: "anthropic/claude-opus-5-5",
+			payload: `{"repo":"trial/fixture-repo","pull_request":1,"head_sha":"` + head2 + `","model":"anthropic/claude-opus-5-5","executed_model":"anthropic/claude-opus-5-5","review_routing_round":2,"result":{"decision":"approved"}}`,
+			created: "2025-06-11 12:00:00",
 		},
 		// Other PR #2: round 1 on head1 (GPT) + post-merge review with one open P1
 		// (discharged only by QUOTED, which must NOT clear it).
 		{
 			id: "o-r1", repo: "other/repo", pr: 2, model: "openai-codex/gpt-6.2-sol",
 			payload: `{"repo":"other/repo","pull_request":2,"head_sha":"` + head1 + `","model":"openai-codex/gpt-6.2-sol","executed_model":"openai-codex/gpt-6.2-sol","review_routing_round":1,"result":{"decision":"approved"}}`,
-			created: "2026-12-11 11:00:00",
+			created: "2025-06-11 11:00:00",
 		},
 		{
 			id: "o-pm", repo: "other/repo", pr: 2, model: "openai-codex/gpt-6.2-sol",
 			payload: `{"repo":"other/repo","pull_request":2,"head_sha":"` + head1 + `","model":"openai-codex/gpt-6.2-sol","executed_model":"openai-codex/gpt-6.2-sol","post_merge_review":true,"result":{"decision":"changes_requested"}}`,
-			created: "2026-12-11 13:00:00",
+			created: "2025-06-11 13:00:00",
 		},
-		// Trial PR #3: pre-window round 1 (Dec 9) + in-window round 2 at head2 (Dec 11).
+		// Trial PR #3: pre-window round 1 (Jun 9) + in-window round 2 at head2 (Jun 11).
 		{
-			id: "t3-r1-prewindow", repo: "jerryfane/energy-finance-map", pr: 3, model: "openai-codex/gpt-6.2-sol",
-			payload: `{"repo":"jerryfane/energy-finance-map","pull_request":3,"head_sha":"` + head1 + `","model":"openai-codex/gpt-6.2-sol","executed_model":"openai-codex/gpt-6.2-sol","review_routing_round":1,"result":{"decision":"changes_requested"}}`,
-			created: "2026-12-09 10:00:00",
+			id: "t3-r1-prewindow", repo: "trial/fixture-repo", pr: 3, model: "openai-codex/gpt-6.2-sol",
+			payload: `{"repo":"trial/fixture-repo","pull_request":3,"head_sha":"` + head1 + `","model":"openai-codex/gpt-6.2-sol","executed_model":"openai-codex/gpt-6.2-sol","review_routing_round":1,"result":{"decision":"changes_requested"}}`,
+			created: "2025-06-09 10:00:00",
 		},
 		{
-			id: "t3-r2-inwindow", repo: "jerryfane/energy-finance-map", pr: 3, model: "anthropic/claude-opus-5-5",
-			payload: `{"repo":"jerryfane/energy-finance-map","pull_request":3,"head_sha":"` + head2 + `","model":"anthropic/claude-opus-5-5","executed_model":"anthropic/claude-opus-5-5","review_routing_round":2,"result":{"decision":"approved"}}`,
-			created: "2026-12-11 10:00:00",
+			id: "t3-r2-inwindow", repo: "trial/fixture-repo", pr: 3, model: "anthropic/claude-opus-5-5",
+			payload: `{"repo":"trial/fixture-repo","pull_request":3,"head_sha":"` + head2 + `","model":"anthropic/claude-opus-5-5","executed_model":"anthropic/claude-opus-5-5","review_routing_round":2,"result":{"decision":"approved"}}`,
+			created: "2025-06-11 10:00:00",
 		},
 		// Pre-window-only PR #4: must NOT enter the reporting window.
 		{
-			id: "t4-prewindow-only", repo: "jerryfane/energy-finance-map", pr: 4, model: "openai-codex/gpt-6.2-sol",
-			payload: `{"repo":"jerryfane/energy-finance-map","pull_request":4,"head_sha":"` + head1 + `","model":"openai-codex/gpt-6.2-sol","executed_model":"openai-codex/gpt-6.2-sol","review_routing_round":1,"result":{"decision":"approved"}}`,
-			created: "2026-12-09 09:00:00",
+			id: "t4-prewindow-only", repo: "trial/fixture-repo", pr: 4, model: "openai-codex/gpt-6.2-sol",
+			payload: `{"repo":"trial/fixture-repo","pull_request":4,"head_sha":"` + head1 + `","model":"openai-codex/gpt-6.2-sol","executed_model":"openai-codex/gpt-6.2-sol","review_routing_round":1,"result":{"decision":"approved"}}`,
+			created: "2025-06-09 09:00:00",
 		},
 		// P1 probe #1 (routing round vs ROW_NUMBER):
 		// Trial PR #5 has head1 queued first (round 1), head2 queued before head1
 		// succeeded (also routed as round 1), then head1 re-reviewed after head2
 		// succeeded (routed as round 2 on Opus).
 		{
-			id: "t5-h1-r1", repo: "jerryfane/energy-finance-map", pr: 5, model: "openai-codex/gpt-6.2-sol",
-			payload: `{"repo":"jerryfane/energy-finance-map","pull_request":5,"head_sha":"` + head1 + `","executed_model":"openai-codex/gpt-6.2-sol","review_routing_round":1,"result":{"decision":"changes_requested"}}`,
-			created: "2026-12-12 09:00:00",
+			id: "t5-h1-r1", repo: "trial/fixture-repo", pr: 5, model: "openai-codex/gpt-6.2-sol",
+			payload: `{"repo":"trial/fixture-repo","pull_request":5,"head_sha":"` + head1 + `","executed_model":"openai-codex/gpt-6.2-sol","review_routing_round":1,"result":{"decision":"changes_requested"}}`,
+			created: "2025-06-12 09:00:00",
 		},
 		{
-			id: "t5-h2-overlap-r1", repo: "jerryfane/energy-finance-map", pr: 5, model: "openai-codex/gpt-6.2-sol",
-			payload: `{"repo":"jerryfane/energy-finance-map","pull_request":5,"head_sha":"` + head2 + `","executed_model":"openai-codex/gpt-6.2-sol","review_routing_round":1,"result":{"decision":"changes_requested"}}`,
-			created: "2026-12-12 09:05:00",
+			id: "t5-h2-overlap-r1", repo: "trial/fixture-repo", pr: 5, model: "openai-codex/gpt-6.2-sol",
+			payload: `{"repo":"trial/fixture-repo","pull_request":5,"head_sha":"` + head2 + `","executed_model":"openai-codex/gpt-6.2-sol","review_routing_round":1,"result":{"decision":"changes_requested"}}`,
+			created: "2025-06-12 09:05:00",
 		},
 		{
-			id: "t5-h1-rereview-r2", repo: "jerryfane/energy-finance-map", pr: 5, model: "anthropic/claude-opus-5-5",
-			payload: `{"repo":"jerryfane/energy-finance-map","pull_request":5,"head_sha":"` + head1 + `","executed_model":"anthropic/claude-opus-5-5","review_routing_round":2,"result":{"decision":"approved"}}`,
-			created: "2026-12-12 10:00:00",
+			id: "t5-h1-rereview-r2", repo: "trial/fixture-repo", pr: 5, model: "anthropic/claude-opus-5-5",
+			payload: `{"repo":"trial/fixture-repo","pull_request":5,"head_sha":"` + head1 + `","executed_model":"anthropic/claude-opus-5-5","review_routing_round":2,"result":{"decision":"approved"}}`,
+			created: "2025-06-12 10:00:00",
 		},
 		// P1 probe #2 (executed model vs enqueue-only snapshot) + pre-trial unknown round:
 		// Other PR #6 has no review_routing_round and no executed_model (only enqueue
@@ -249,44 +249,44 @@ func TestReviewRoundTrialMetricsSQL(t *testing.T) {
 		{
 			id: "o6-enqueue-only", repo: "other/repo", pr: 6, model: "openai-codex/gpt-6.2-sol",
 			payload: `{"repo":"other/repo","pull_request":6,"head_sha":"` + head1 + `","result":{"decision":"approved"}}`,
-			created: "2026-12-12 11:00:00",
+			created: "2025-06-12 11:00:00",
 		},
 		// P1 probe #3 (discharged post-merge finding):
 		// Trial PR #1 post-merge review opens a P1 finding that is later answered
 		// in-window with EXECUTED evidence -> must fold to 0 open P1s.
 		{
-			id: "t1-pm", repo: "jerryfane/energy-finance-map", pr: 1, model: "openai-codex/gpt-6.2-sol",
-			payload: `{"repo":"jerryfane/energy-finance-map","pull_request":1,"head_sha":"` + head2 + `","executed_model":"openai-codex/gpt-6.2-sol","post_merge_review":true,"result":{"decision":"changes_requested"}}`,
-			created: "2026-12-12 12:00:00",
+			id: "t1-pm", repo: "trial/fixture-repo", pr: 1, model: "openai-codex/gpt-6.2-sol",
+			payload: `{"repo":"trial/fixture-repo","pull_request":1,"head_sha":"` + head2 + `","executed_model":"openai-codex/gpt-6.2-sol","post_merge_review":true,"result":{"decision":"changes_requested"}}`,
+			created: "2025-06-12 12:00:00",
 		},
 		// P1 probe #4 (out-of-window answer cutoff):
 		// Trial PR #3 post-merge review opens a P1 finding in-window, and an
-		// EXECUTED answer is recorded AFTER until_utc (2026-12-19) -> must stay
-		// open for the closed 2026-12-10..2026-12-18 window.
+		// EXECUTED answer is recorded AFTER until_utc (2025-06-19) -> must stay
+		// open for the closed 2025-06-10..2025-06-18 window.
 		{
-			id: "t3-pm", repo: "jerryfane/energy-finance-map", pr: 3, model: "openai-codex/gpt-6.2-sol",
-			payload: `{"repo":"jerryfane/energy-finance-map","pull_request":3,"head_sha":"` + head2 + `","executed_model":"openai-codex/gpt-6.2-sol","post_merge_review":true,"result":{"decision":"changes_requested"}}`,
-			created: "2026-12-12 13:00:00",
+			id: "t3-pm", repo: "trial/fixture-repo", pr: 3, model: "openai-codex/gpt-6.2-sol",
+			payload: `{"repo":"trial/fixture-repo","pull_request":3,"head_sha":"` + head2 + `","executed_model":"openai-codex/gpt-6.2-sol","post_merge_review":true,"result":{"decision":"changes_requested"}}`,
+			created: "2025-06-12 13:00:00",
 		},
 		// Unrelated post-merge-only trial PR #99 (no pre-merge review in window):
 		// must NOT be counted in the post-merge trial cohort metrics.
 		{
-			id: "t99-pm-unrelated", repo: "jerryfane/energy-finance-map", pr: 99, model: "openai-codex/gpt-6.2-sol",
-			payload: `{"repo":"jerryfane/energy-finance-map","pull_request":99,"head_sha":"` + head1 + `","executed_model":"openai-codex/gpt-6.2-sol","post_merge_review":true,"result":{"decision":"changes_requested"}}`,
-			created: "2026-12-11 14:00:00",
+			id: "t99-pm-unrelated", repo: "trial/fixture-repo", pr: 99, model: "openai-codex/gpt-6.2-sol",
+			payload: `{"repo":"trial/fixture-repo","pull_request":99,"head_sha":"` + head1 + `","executed_model":"openai-codex/gpt-6.2-sol","post_merge_review":true,"result":{"decision":"changes_requested"}}`,
+			created: "2025-06-11 14:00:00",
 		},
 		// #3121: queued inside the window, settled after until_utc. Neither
 		// may change the closed window: a late pre-merge approval on a new
 		// trial PR #7, and a clean post-merge review of trial PR #5.
 		{
-			id: "t7-late-approval", repo: "jerryfane/energy-finance-map", pr: 7, model: "anthropic/claude-opus-5-5",
-			payload: `{"repo":"jerryfane/energy-finance-map","pull_request":7,"head_sha":"` + head1 + `","executed_model":"anthropic/claude-opus-5-5","review_routing_round":2,"result":{"decision":"approved"}}`,
-			created: "2026-12-17 23:50:00", settled: "2026-12-18 00:30:00",
+			id: "t7-late-approval", repo: "trial/fixture-repo", pr: 7, model: "anthropic/claude-opus-5-5",
+			payload: `{"repo":"trial/fixture-repo","pull_request":7,"head_sha":"` + head1 + `","executed_model":"anthropic/claude-opus-5-5","review_routing_round":2,"result":{"decision":"approved"}}`,
+			created: "2025-06-17 23:50:00", settled: "2025-06-18 00:30:00",
 		},
 		{
-			id: "t5-pm-late-clean", repo: "jerryfane/energy-finance-map", pr: 5, model: "openai-codex/gpt-6.2-sol",
-			payload: `{"repo":"jerryfane/energy-finance-map","pull_request":5,"head_sha":"` + head1 + `","executed_model":"openai-codex/gpt-6.2-sol","post_merge_review":true,"result":{"decision":"approved"}}`,
-			created: "2026-12-17 23:55:00", settled: "2026-12-18 00:40:00",
+			id: "t5-pm-late-clean", repo: "trial/fixture-repo", pr: 5, model: "openai-codex/gpt-6.2-sol",
+			payload: `{"repo":"trial/fixture-repo","pull_request":5,"head_sha":"` + head1 + `","executed_model":"openai-codex/gpt-6.2-sol","post_merge_review":true,"result":{"decision":"approved"}}`,
+			created: "2025-06-17 23:55:00", settled: "2025-06-18 00:40:00",
 		},
 	} {
 		if err := store.CreateJob(ctx, Job{
@@ -309,18 +309,18 @@ func TestReviewRoundTrialMetricsSQL(t *testing.T) {
 	if _, err := store.db.ExecContext(ctx, `
 		INSERT INTO review_finding_observations(finding_uid, repo, pull_request, head_sha, observed_at, observer_job, state, severity, evidence_kind)
 		VALUES
-			('f-1', 'other/repo', 2, ?, '2026-12-11T10:00:00Z', 'o-pm', 'open', 'P1', 'STATIC'),
-			('f-1', 'other/repo', 2, ?, '2026-12-11T11:00:00Z', 'o-pm-quoted', 'answered', 'P1', 'QUOTED'),
-			('f-t1', 'jerryfane/energy-finance-map', 1, ?, '2026-12-12T12:05:00Z', 't1-pm', 'open', 'P1', 'STATIC'),
-			('f-t1', 'jerryfane/energy-finance-map', 1, ?, '2026-12-12T15:00:00Z', 't1-pm-followup', 'answered', 'P1', 'EXECUTED'),
-			('f-t3', 'jerryfane/energy-finance-map', 3, ?, '2026-12-12T13:05:00Z', 't3-pm', 'open', 'P1', 'STATIC'),
-			('f-t3', 'jerryfane/energy-finance-map', 3, ?, '2026-12-19T00:00:00Z', 't3-pm-after-window', 'answered', 'P1', 'EXECUTED'),
-			('f-99', 'jerryfane/energy-finance-map', 99, ?, '2026-12-11T14:05:00Z', 't99-pm-unrelated', 'open', 'P1', 'STATIC'),
+			('f-1', 'other/repo', 2, ?, '2025-06-11T10:00:00Z', 'o-pm', 'open', 'P1', 'STATIC'),
+			('f-1', 'other/repo', 2, ?, '2025-06-11T11:00:00Z', 'o-pm-quoted', 'answered', 'P1', 'QUOTED'),
+			('f-t1', 'trial/fixture-repo', 1, ?, '2025-06-12T12:05:00Z', 't1-pm', 'open', 'P1', 'STATIC'),
+			('f-t1', 'trial/fixture-repo', 1, ?, '2025-06-12T15:00:00Z', 't1-pm-followup', 'answered', 'P1', 'EXECUTED'),
+			('f-t3', 'trial/fixture-repo', 3, ?, '2025-06-12T13:05:00Z', 't3-pm', 'open', 'P1', 'STATIC'),
+			('f-t3', 'trial/fixture-repo', 3, ?, '2025-06-19T00:00:00Z', 't3-pm-after-window', 'answered', 'P1', 'EXECUTED'),
+			('f-99', 'trial/fixture-repo', 99, ?, '2025-06-11T14:05:00Z', 't99-pm-unrelated', 'open', 'P1', 'STATIC'),
 			-- r4 probe: an older pre-merge P1 that the in-window post-merge
 			-- review t1-pm only answers AFTER the cutoff. The late answer must
 			-- not seed the finding into the closed window's fold.
-			('f-late', 'jerryfane/energy-finance-map', 1, ?, '2026-12-11T10:30:00Z', 't-r1', 'open', 'P1', 'STATIC'),
-			('f-late', 'jerryfane/energy-finance-map', 1, ?, '2026-12-19T01:00:00Z', 't1-pm', 'answered', 'P1', 'EXECUTED')
+			('f-late', 'trial/fixture-repo', 1, ?, '2025-06-11T10:30:00Z', 't-r1', 'open', 'P1', 'STATIC'),
+			('f-late', 'trial/fixture-repo', 1, ?, '2025-06-19T01:00:00Z', 't1-pm', 'answered', 'P1', 'EXECUTED')
 	`, head1, head1, head2, head2, head2, head2, head1, head1, head2); err != nil {
 		t.Fatalf("insert post-merge findings: %v", err)
 	}
@@ -369,9 +369,9 @@ func TestReviewRoundTrialMetricsSQL(t *testing.T) {
 	// so the assertions below test query behavior, not today's dates (#3123).
 	for _, stmt := range []string{
 		`DROP VIEW IF EXISTS temp.trial_report_params`,
-		`CREATE TEMP VIEW trial_report_params AS SELECT '2026-12-10 00:00:00' AS since_utc, '2026-12-18 00:00:00' AS until_utc`,
+		`CREATE TEMP VIEW trial_report_params AS SELECT '2025-06-10 00:00:00' AS since_utc, '2025-06-18 00:00:00' AS until_utc`,
 		`DROP VIEW IF EXISTS temp.trial_report_repos`,
-		`CREATE TEMP VIEW trial_report_repos AS SELECT 'jerryfane/energy-finance-map' AS repo`,
+		`CREATE TEMP VIEW trial_report_repos AS SELECT 'trial/fixture-repo' AS repo`,
 	} {
 		if _, err := conn.ExecContext(ctx, stmt); err != nil {
 			t.Fatalf("install test parameters %q: %v", stmt, err)

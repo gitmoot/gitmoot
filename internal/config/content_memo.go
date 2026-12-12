@@ -33,3 +33,19 @@ func (m *contentMemo[T]) load(path string, content []byte, parse func([]byte) (T
 	}
 	return clone(m.value), nil
 }
+
+// loadShared is load for a value every reader only reads: it returns the
+// kept parse itself, uncopied, so the caller must never write to it. A parse
+// keep rejects is returned to this caller alone and not kept.
+func (m *contentMemo[T]) loadShared(path string, content []byte, parse func([]byte) T, keep func(T) bool) T {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.valid && m.path == path && m.content == string(content) {
+		return m.value
+	}
+	value := parse(content)
+	if keep(value) {
+		m.value, m.path, m.content, m.valid = value, path, string(content), true
+	}
+	return value
+}

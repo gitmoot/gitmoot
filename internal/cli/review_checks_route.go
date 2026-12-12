@@ -106,15 +106,25 @@ func (r reviewChecksRoute) selectionError(backend string, backendSet bool, provi
 // omp reviews provision e2b_omp_template, the others e2b_template).
 func (r reviewChecksRoute) runtimeError(paths config.Paths, agentName, runtimeName string) error {
 	if !remoteCapableRuntime(runtimeName) {
+		// Refused before [remote_exec] matters, so it is not read.
+		return r.runtimeErrorWithRemote(config.RemoteExecConfig{}, nil, agentName, runtimeName)
+	}
+	remote, err := config.LoadRemoteExecConfig(paths)
+	return r.runtimeErrorWithRemote(remote, err, agentName, runtimeName)
+}
+
+// runtimeErrorWithRemote is runtimeError against a [remote_exec] reading the
+// caller already holds, so one scan judges every review by one reading.
+func (r reviewChecksRoute) runtimeErrorWithRemote(remote config.RemoteExecConfig, remoteErr error, agentName, runtimeName string) error {
+	if !remoteCapableRuntime(runtimeName) {
 		// The repository opted every review into remote execution because its
 		// checks need the remote toolchain, so a local fallback would be the
 		// static review the operator configured away from.
 		return fmt.Errorf("review of %s refused: reviewer %s runs on runtime %q, which cannot run remotely, and %s sends every review of %s to remote execution; use a reviewer or --runtime on %s",
 			r.repo, agentName, runtimeName, r.setting(), r.repo, remoteCapableRuntimeNames())
 	}
-	remote, err := config.LoadRemoteExecConfig(paths)
-	if err != nil {
-		return fmt.Errorf("review of %s refused: %s: load [remote_exec]: %w", r.repo, r.setting(), err)
+	if remoteErr != nil {
+		return fmt.Errorf("review of %s refused: %s: load [remote_exec]: %w", r.repo, r.setting(), remoteErr)
 	}
 	if err := remote.ReviewChecksTemplateError(r.ReviewChecksRoute, runtimeName == runtime.OmpRuntime); err != nil {
 		return fmt.Errorf("review of %s refused: %s, but reviewer %s runs on runtime %q: %w", r.repo, r.setting(), agentName, runtimeName, err)
@@ -192,11 +202,12 @@ func (w jobWorker) routeReviewChecks(ctx context.Context, job db.Job, payload wo
 	// checks routing and remote default decide here, each with its own
 	// diagnostics.
 	reviewConfig, _ := config.LoadReviewConfig(paths)
+	remoteConfig, remoteErr := config.LoadRemoteExecConfig(paths)
 	route, enabled, err := reviewChecksRouteForPayload(reviewConfig, payload)
 	if err != nil {
 		return job, payload, true, err
 	}
-	return w.applyReviewChecksRouteToJob(ctx, job, payload, paths, reviewConfig, route, enabled)
+	return w.applyReviewChecksRouteToJob(ctx, job, payload, reviewConfig, remoteConfig, remoteErr, route, enabled)
 }
 
 // applyReviewChecksRouteToJob is routeReviewChecks for a configuration the
@@ -210,12 +221,12 @@ func (w jobWorker) routeReviewChecks(ctx context.Context, job db.Job, payload wo
 // again only when no checks route applies. A route enabled while the review
 // waits replaces the default with its upload policy and gates, a route
 // removed restores it, and a changed default moves the review's lane.
-func (w jobWorker) applyReviewChecksRouteToJob(ctx context.Context, job db.Job, payload workflow.JobPayload, paths config.Paths, reviewConfig config.ReviewConfig, route reviewChecksRoute, enabled bool) (db.Job, workflow.JobPayload, bool, error) {
+func (w jobWorker) applyReviewChecksRouteToJob(ctx context.Context, job db.Job, payload workflow.JobPayload, reviewConfig config.ReviewConfig, remoteConfig config.RemoteExecConfig, remoteErr error, route reviewChecksRoute, enabled bool) (db.Job, workflow.JobPayload, bool, error) {
 	queued := payload
 	if payload.ExecProviderDefaulted {
 		payload.ExecProvider, payload.ExecRouterPrefer, payload.ExecProviderDefaulted = "", "", false
 	}
-	payload, reason, err := w.reviewChecksRoutedPayload(ctx, job, payload, paths, route, enabled)
+	payload, reason, err := w.reviewChecksRoutedPayload(ctx, job, payload, remoteConfig, remoteErr, route, enabled)
 	if err != nil {
 		return job, queued, true, err
 	}
@@ -297,7 +308,7 @@ func pinnedChecksRouteMoved(payload workflow.JobPayload, route reviewChecksRoute
 
 // reviewChecksRoutedPayload is payload under the repository's current checks
 // route, with the reason for the change ("" when there is none).
-func (w jobWorker) reviewChecksRoutedPayload(ctx context.Context, job db.Job, payload workflow.JobPayload, paths config.Paths, route reviewChecksRoute, enabled bool) (workflow.JobPayload, string, error) {
+func (w jobWorker) reviewChecksRoutedPayload(ctx context.Context, job db.Job, payload workflow.JobPayload, remoteConfig config.RemoteExecConfig, remoteErr error, route reviewChecksRoute, enabled bool) (workflow.JobPayload, string, error) {
 	if !enabled {
 		// A route the daemon derived (#3048) leaves with the configuration
 		// that set it: the review waits as the review it was before the
@@ -355,7 +366,7 @@ func (w jobWorker) reviewChecksRoutedPayload(ctx context.Context, job db.Job, pa
 	// Checked on every run, routed or not: a model-pool fallback can move a
 	// routed review onto a runtime this route has no template for.
 	if agent, ok := selectedJobRuntimeAgent(ctx, w.Store, job, payload); ok {
-		if err := route.runtimeError(paths, agent.Name, agent.Runtime); err != nil {
+		if err := route.runtimeErrorWithRemote(remoteConfig, remoteErr, agent.Name, agent.Runtime); err != nil {
 			return payload, "", err
 		}
 	}
@@ -455,14 +466,15 @@ func routeQueuedReviewChecks(ctx context.Context, worker jobWorker, jobs []db.Jo
 	kept := jobs[:0]
 	for _, job := range jobs {
 		if strings.EqualFold(strings.TrimSpace(job.Type), "review") {
-			paths, reviewConfig, err := snapshot.load(worker)
+			_, reviewConfig, err := snapshot.load(worker)
 			if err != nil {
 				return jobs
 			}
 			if payload, err := daemonJobPayload(job); err == nil {
 				route, enabled, err := reviewChecksRouteForPayload(reviewConfig, payload)
 				if err == nil && (route.stale(payload, enabled) || (!enabled && remoteDefaultStale(reviewConfig, payload, providerConfigured))) {
-					routed, _, owned, err := worker.applyReviewChecksRouteToJob(ctx, job, payload, paths, reviewConfig, route, enabled)
+					remote, remoteErr := snapshot.remoteExec(worker)
+					routed, _, owned, err := worker.applyReviewChecksRouteToJob(ctx, job, payload, reviewConfig, remote, remoteErr, route, enabled)
 					if !owned {
 						continue
 					}
