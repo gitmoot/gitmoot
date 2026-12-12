@@ -294,12 +294,16 @@ func joinWakeIDs(ids []int64) string {
 // deliver nothing, so one snapshot answers them all.
 //
 // Freshness is kept where it matters: a snapshot is reused for at most
-// orgSnapshotMemoMaxAge, the pass forgets it after every delivery, since
-// typing into a pane changes that seat's state, and before its closing
-// recheck of skipped recipients, whose whole point is a second look. A failed
-// snapshot is shared as well, so a Herdr that times out costs the pass one
-// timeout rather than one per recipient.
+// orgSnapshotMemoMaxAge and only for the roster it was taken for, and the
+// pass that owns the memo forgets it after every delivery, since typing into
+// a pane changes that seat's state, and before its closing recheck of skipped
+// recipients, whose whole point is a second look. A failed snapshot is shared
+// as well, so a Herdr that times out costs the pass one timeout rather than
+// one per recipient.
 type orgSnapshotMemo struct {
+	// now is the memo's clock; nil means time.Now.
+	now     func() time.Time
+	roster  string
 	takenAt time.Time
 	snap    org.Snapshot
 	err     error
@@ -311,30 +315,55 @@ const orgSnapshotMemoMaxAge = replyWakeFreshInterval
 
 type orgSnapshotMemoKey struct{}
 
-// withOrgSnapshotMemo starts a pass-scoped snapshot memo. Probes under a
-// context without one take a fresh snapshot each time.
-func withOrgSnapshotMemo(ctx context.Context) context.Context {
-	return context.WithValue(ctx, orgSnapshotMemoKey{}, &orgSnapshotMemo{})
+// withOrgSnapshotMemo hands a pass's memo to the readiness probes it runs
+// under ctx. The pass owns the memo and its invalidation; a probe under a
+// context without one takes a fresh snapshot each time.
+func withOrgSnapshotMemo(ctx context.Context, memo *orgSnapshotMemo) context.Context {
+	return context.WithValue(ctx, orgSnapshotMemoKey{}, memo)
 }
 
-// forgetOrgSnapshot makes the next probe of this pass take a fresh snapshot.
-func forgetOrgSnapshot(ctx context.Context) {
-	if memo, ok := ctx.Value(orgSnapshotMemoKey{}).(*orgSnapshotMemo); ok {
-		*memo = orgSnapshotMemo{}
+// forget makes the next probe take a fresh snapshot.
+func (m *orgSnapshotMemo) forget() {
+	m.takenAt = time.Time{}
+	m.snap, m.err, m.roster = org.Snapshot{}, nil, ""
+}
+
+func (m *orgSnapshotMemo) clock() time.Time {
+	if m.now != nil {
+		return m.now()
 	}
+	return time.Now()
+}
+
+// orgRosterKey identifies what a snapshot was taken for: the provider binds
+// each member's name to its pane.
+func orgRosterKey(members []config.OrgRole) string {
+	var key strings.Builder
+	for _, member := range members {
+		key.WriteString(member.Name)
+		key.WriteByte(0)
+		key.WriteString(member.Pane)
+		key.WriteByte(1)
+	}
+	return key.String()
 }
 
 func readinessSnapshot(ctx context.Context, cfg config.OrgConfig) (org.Snapshot, error) {
+	members := loadOrgRoster(ctx, nil, cfg).Members()
 	memo, _ := ctx.Value(orgSnapshotMemoKey{}).(*orgSnapshotMemo)
-	if memo != nil && !memo.takenAt.IsZero() && time.Since(memo.takenAt) < orgSnapshotMemoMaxAge {
-		return memo.snap, memo.err
+	var roster string
+	if memo != nil {
+		roster = orgRosterKey(members)
+		if !memo.takenAt.IsZero() && memo.roster == roster && memo.clock().Sub(memo.takenAt) < orgSnapshotMemoMaxAge {
+			return memo.snap, memo.err
+		}
 	}
 	probe, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	snap, err := orgProviderSnapshot(probe, cfg)
+	snap, err := orgMembersSnapshot(probe, members)
 	if memo != nil {
 		// Aged from when the snapshot was read, not from when the probe began.
-		*memo = orgSnapshotMemo{takenAt: time.Now(), snap: snap, err: err}
+		memo.roster, memo.takenAt, memo.snap, memo.err = roster, memo.clock(), snap, err
 	}
 	return snap, err
 }

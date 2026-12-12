@@ -2,10 +2,13 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"io"
+	"os"
 	"testing"
 	"time"
 
+	"github.com/gitmoot/gitmoot/internal/config"
 	"github.com/gitmoot/gitmoot/internal/db"
 	"github.com/gitmoot/gitmoot/internal/org"
 )
@@ -16,10 +19,14 @@ type countingOrgProvider struct {
 	orgFixtureProvider
 	state *org.LifecycleState
 	calls *int
+	fail  error
 }
 
 func (p countingOrgProvider) Snapshot(context.Context) (org.Snapshot, error) {
 	*p.calls++
+	if p.fail != nil {
+		return org.Snapshot{}, p.fail
+	}
 	snapshot := org.Snapshot{
 		States:       map[string]org.RoleLiveState{},
 		PaneBindings: map[string]org.PaneBinding{},
@@ -83,5 +90,85 @@ func TestReplyWakeDrainPassSharesOneOrgSnapshotUntilItDelivers(t *testing.T) {
 		if row := f.wakeRow(message); row.state == db.WakeOutboxStatePending {
 			t.Fatalf("wake row of message %d = %+v, want delivered to an idle recipient", message.ID, row)
 		}
+	}
+}
+
+// A Herdr that cannot answer costs a pass one failed snapshot, not one per
+// recipient, and every recipient it could not judge is deferred as such.
+func TestReplyWakeDrainPassSharesAFailedOrgSnapshot(t *testing.T) {
+	ctx := context.Background()
+	store, sink, _, home := replyWakeTestHarness(t, []replyWakeTestRole{{"owner", "w1:p1"}, {"a", "w1:p2"}, {"b", "w1:p3"}, {"c", "w1:p4"}})
+	state := org.StateIdle
+	calls := 0
+	withOrgProvider(t, countingOrgProvider{state: &state, calls: &calls, fail: errors.New("herdr timed out")})
+	worker := defaultJobWorker(store, io.Discard, home)
+	installReplyWakeProductionSink(t, worker, sink.sink)
+	f := deferralNoticeFixture{t: t, store: store}
+
+	var messages []db.Message
+	var newest time.Time
+	for _, recipient := range []string{"a", "b", "c"} {
+		message, createdAt := f.send("owner", recipient)
+		messages = append(messages, message)
+		newest = createdAt
+	}
+	// The health grading reports the deferred rows as outstanding; that is
+	// the expected result, not a failure of the pass.
+	_, _ = drainReplyWakeOutboxWithHealth(ctx, store, newest, replyWakeCoalescingWindow, worker.replyWakeDelivery)
+	if calls != 1 {
+		t.Fatalf("snapshots attempted against a failing Herdr = %d, want 1", calls)
+	}
+	for _, message := range messages {
+		if row := f.wakeRow(message); row.state != db.WakeOutboxStatePending || row.lastError != messageRecipientStateUnavailableReason {
+			t.Fatalf("wake row of message %d = %+v, want pending with %q", message.ID, row, messageRecipientStateUnavailableReason)
+		}
+	}
+}
+
+// A shared snapshot is reused only while it is younger than the bound and
+// only for the roster it was taken for.
+func TestOrgSnapshotMemoBoundsAgeAndRoster(t *testing.T) {
+	_, _, _, home := replyWakeTestHarness(t, []replyWakeTestRole{{"owner", "w1:p1"}, {"a", "w1:p2"}})
+	state := org.StateIdle
+	calls := 0
+	withOrgProvider(t, countingOrgProvider{state: &state, calls: &calls})
+	paths := config.PathsForHome(home)
+	cfg, err := config.LoadOrg(paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clock := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	memo := &orgSnapshotMemo{now: func() time.Time { return clock }}
+	ctx := withOrgSnapshotMemo(context.Background(), memo)
+	probe := func(cfg config.OrgConfig) {
+		t.Helper()
+		if _, err := readinessSnapshot(ctx, cfg); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	probe(cfg)
+	clock = clock.Add(orgSnapshotMemoMaxAge - time.Millisecond)
+	probe(cfg)
+	if calls != 1 {
+		t.Fatalf("snapshots within the age bound = %d, want 1", calls)
+	}
+	clock = clock.Add(time.Millisecond)
+	probe(cfg)
+	if calls != 2 {
+		t.Fatalf("snapshots once the shared one reached the age bound = %d, want 2", calls)
+	}
+
+	repaned := "[org.roles.\"owner\"]\nscope=[\"*\"]\npane=\"w1:p1\"\n[org.roles.\"a\"]\nscope=[\"*\"]\npane=\"w1:p9\"\nparent=\"owner\"\n"
+	if err := os.WriteFile(paths.ConfigFile, []byte(repaned), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	moved, err := config.LoadOrg(paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	probe(moved)
+	if calls != 3 {
+		t.Fatalf("snapshots after a role moved to another pane = %d, want 3", calls)
 	}
 }

@@ -179,6 +179,11 @@ type replyWakeDrainPass struct {
 	// batch that observed it, so its confirmation uses the same delivery
 	// snapshot rather than whichever batch resolved last.
 	recheckReady map[string]func(context.Context, string) (messageRecipientStatus, error)
+	// snapshots is the org snapshot this pass's readiness probes share
+	// (#2913); probes reach it through the context the pass hands them
+	// (withOrgSnapshotMemo). The pass forgets it after each delivery and
+	// before its closing recheck.
+	snapshots *orgSnapshotMemo
 }
 
 // newReplyWakeDrainPass starts a pass. A non-positive hold falls back to the
@@ -199,6 +204,7 @@ func newReplyWakeDrainPass(store wakeOutboxStore, hold time.Duration, resolve re
 		recheckReady:      make(map[string]func(context.Context, string) (messageRecipientStatus, error)),
 		expireRecipient:   make(map[int64]string),
 		recheckExpireOnly: make(map[string][]int64),
+		snapshots:         &orgSnapshotMemo{},
 	}
 }
 
@@ -249,8 +255,8 @@ func drainReplyWakeOutboxWithHealth(ctx context.Context, store wakeOutboxStore, 
 	if store == nil {
 		return replyWakeOutboxHealth{}, errors.New("wake outbox store is required")
 	}
-	ctx = withOrgSnapshotMemo(ctx)
 	pass := newReplyWakeDrainPass(store, hold, resolve)
+	ctx = withOrgSnapshotMemo(ctx, pass.snapshots)
 	attemptedBefore := now.UTC().Add(-replyWakeAttemptedUnknownAfter)
 	obligations, err := store.ListWakeOutboxObligations(ctx, attemptedBefore)
 	if err != nil || obligations.Len() == 0 {
@@ -491,7 +497,7 @@ func (p *replyWakeDrainPass) drainGroup(ctx context.Context, items []db.WakeOutb
 			event.WakeOutboxIDs = ids
 			err := emitReplyWakeOutboxEvent(ctx, delivery.sink, event, matchingRules)
 			// A delivery changes its seat's state; later probes look again.
-			forgetOrgSnapshot(ctx)
+			p.snapshots.forget()
 			if err != nil {
 				return fmt.Errorf("emit claimed %s wake: %w", event.WakeKind, err)
 			}
@@ -513,7 +519,7 @@ func (p *replyWakeDrainPass) confirmRecheck(ctx context.Context, now time.Time) 
 	}
 	if len(recipients) > 0 {
 		// The recheck exists to look again, so it never reuses the pass snapshot.
-		forgetOrgSnapshot(ctx)
+		p.snapshots.forget()
 	}
 	slices.Sort(recipients)
 	for _, recipient := range recipients {
@@ -807,7 +813,6 @@ func drainFreshReplyWakeOutbox(ctx context.Context, store wakeOutboxStore, hold 
 	if latest <= watch.after {
 		return nil
 	}
-	ctx = withOrgSnapshotMemo(ctx)
 	// Read after the watermark, so every row the step takes was created no
 	// later than now.
 	now := time.Now().UTC()
@@ -828,6 +833,7 @@ func drainFreshReplyWakeOutbox(ctx context.Context, store wakeOutboxStore, hold 
 	slices.Sort(roles)
 	roles = slices.Compact(roles)
 	pass := newReplyWakeDrainPass(store, hold, resolve)
+	ctx = withOrgSnapshotMemo(ctx, pass.snapshots)
 	attemptedBefore := now.Add(-replyWakeAttemptedUnknownAfter)
 	var errs []error
 	for _, role := range roles {

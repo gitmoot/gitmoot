@@ -195,7 +195,9 @@ func (s *reviewConfigSnapshot) load(worker jobWorker) (config.Paths, config.Revi
 // snapshot on first use, so routing validates runtimes against the same
 // reading as the review configuration.
 func (s *reviewConfigSnapshot) remoteExec(worker jobWorker) (config.RemoteExecConfig, error) {
-	s.load(worker)
+	if _, _, err := s.load(worker); err != nil {
+		return config.RemoteExecConfig{}, err
+	}
 	return s.remote, s.remoteErr
 }
 
