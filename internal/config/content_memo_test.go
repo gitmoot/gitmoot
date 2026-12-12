@@ -118,6 +118,19 @@ func TestRemoteExecConfigMemoRevalidatesKeyFileEachLoad(t *testing.T) {
 	}
 }
 
+// #2913: LoadDaemonRuntimeConfig shares one parse between callers without a
+// copy, which is safe only while every field is a plain value. A field that
+// can alias must come with a real clone.
+func TestDaemonRuntimeConfigHoldsOnlyValues(t *testing.T) {
+	typ := reflect.TypeOf(DaemonRuntimeConfig{})
+	for i := 0; i < typ.NumField(); i++ {
+		switch field := typ.Field(i); field.Type.Kind() {
+		case reflect.Pointer, reflect.Map, reflect.Slice, reflect.Interface, reflect.Func, reflect.Chan, reflect.Struct, reflect.Array:
+			t.Errorf("DaemonRuntimeConfig.%s (%s) can alias between memo callers: give daemonRuntimeMemo a clone that copies it", field.Name, field.Type)
+		}
+	}
+}
+
 // clone copies the mutable fields by name. A field added later that can alias
 // (pointer, map, slice, interface, func, chan) would be shared between callers
 // through the memo; this fails until clone handles it and the field is listed.
