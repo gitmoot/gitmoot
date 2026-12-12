@@ -160,7 +160,7 @@ func TestRemoteExecConfigCloneCoversEveryAliasingField(t *testing.T) {
 	walk(reflect.TypeOf(RemoteExecConfig{}))
 }
 
-// #2913: LoadReviewConfig parses an unchanged file once, yet an edit applies
+// #2913: LoadReviewConfig parses an unchanged file's TOML once, yet an edit applies
 // on the next load, a caller's edits to a returned config reach no other
 // caller, and the checks route is still validated on every load, because its
 // provider's API key file can go bad while config.toml stays the same.

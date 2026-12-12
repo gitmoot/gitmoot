@@ -1,10 +1,8 @@
 package config
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
-	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -405,18 +403,18 @@ func (c ReviewConfig) anyCarryTrue() bool {
 const carryApprovalKey = "carry_approval_across_base_merge"
 
 // parseCarryDeclarations decodes every carry_approval_across_base_merge
-// declaration in content with the TOML parser. carryTrue names, exactly as
+// declaration in doc, tomledit's parse of the config file, nil when tomledit
+// rejects it. carryTrue names, exactly as
 // written, each repository whose plain [repos."<name>".review] table assigns
 // it true; carryVeto names, lower-cased, each repository with a false in any
 // shape. globalTrue and globalVeto read the same for the plain [review]
-// table (#3084). ok is false when the parser rejects content, or the key
+// table (#3084). ok is false when the parser rejected the file, or the key
 // appears in any other shape: a table heading or dotted path through it, an
 // array-of-tables or array element, a path other than repos.<name>.review or
 // review, a non-boolean, or a true the line loader cannot see (dotted or
 // inline).
-func parseCarryDeclarations(content []byte) (carryTrue, carryVeto map[string]bool, globalTrue, globalVeto, ok bool) {
-	doc, err := tomledit.Parse(bytes.NewReader(content))
-	if err != nil {
+func parseCarryDeclarations(doc *tomledit.Document) (carryTrue, carryVeto map[string]bool, globalTrue, globalVeto, ok bool) {
+	if doc == nil {
 		return nil, nil, false, false, false
 	}
 	// A table array whose name is a prefix of a declaration's table (repos,
@@ -853,9 +851,7 @@ func (c ReviewConfig) ChecksRoute(repo string) (ReviewChecksRoute, error) {
 	if override.checksErr != nil {
 		return ReviewChecksRoute{}, override.checksErr
 	}
-	route := override.checks
-	route.UploadExclude = slices.Clone(route.UploadExclude)
-	return route, nil
+	return override.checks, nil
 }
 
 // ChecksRemoteGatesUnreadable reports why no repository's
@@ -951,12 +947,6 @@ func equalOptionalString(a, b *string) bool {
 // disabled. Invalid fields retain their safe defaults while valid
 // fields continue to load; the joined parse error still lets strict callers
 // reject the file.
-//
-// The file is read on every call, but parsed only when its bytes differ from
-// the last parse (#2913): the daemon loads it for every queued review on
-// every dispatch pass, and the two TOML parses were 30% of its idle CPU.
-// Checks-route validation runs on every load, outside the memo: it reads
-// [remote_exec], whose API key file can change while config.toml does not.
 func LoadReviewConfig(paths Paths) (ReviewConfig, error) {
 	content, err := os.ReadFile(paths.ConfigFile)
 	if err != nil {
@@ -965,45 +955,11 @@ func LoadReviewConfig(paths Paths) (ReviewConfig, error) {
 		}
 		return ReviewConfig{}, err
 	}
-	cfg, err := reviewConfigMemo.load(paths.ConfigFile, content, parseReviewConfig, ReviewConfig.cloneMemoized)
-	if err != nil {
-		// Only clean parses are shared: a load error is an errors.Join tree
-		// whose children any caller could replace, so a file with errors is
-		// parsed afresh on every load, exactly as before the memo.
-		cfg, err = parseReviewConfig(content)
-	}
-	// A nil repository map marks a file too broken to apply any policy from;
-	// such a parse skips checks-route validation, as it always has.
-	if cfg.repos != nil && validateReviewChecksRoutes(paths, &cfg) {
-		cfg.carryRefused = true
-	}
-	return cfg, err
-}
-
-var reviewConfigMemo contentMemo[ReviewConfig]
-
-// cloneMemoized copies every field of a shared parse that a caller or the
-// per-load validation could change: the exported policy's slices and the
-// repository map, whose values validation rewrites. Unexported slices
-// inside the map's values are copied where an accessor returns them
-// (ChecksRoute, RemotePurposes), and everything else is written only while
-// parsing, so a memoized parse shares it safely.
-func (c ReviewConfig) cloneMemoized() ReviewConfig {
-	c.Global.HighRiskPaths = slices.Clone(c.Global.HighRiskPaths)
-	c.Global.RemotePurposes = slices.Clone(c.Global.RemotePurposes)
-	c.repos = maps.Clone(c.repos)
-	return c
-}
-
-// parseReviewConfig is LoadReviewConfig's reading of the bytes alone. It
-// returns a nil repository map when it gave up before applying any policy.
-func parseReviewConfig(content []byte) (cfg ReviewConfig, err error) {
-	cfg = ReviewConfig{Global: DefaultReviewPolicy(), repos: map[string]reviewPolicyOverride{}}
+	cfg := ReviewConfig{Global: DefaultReviewPolicy(), repos: map[string]reviewPolicyOverride{}}
 	var repo string
 	inSection := false
 	var parseErrors []error
-	file := parseReviewTOML(content)
-	items := reviewConfigItems(content, file)
+	file, items := loadReviewTOML(paths.ConfigFile, content)
 	// An invalid file's background_paths setting refuses the carry (below)
 	// only where TOML's own boundaries, when tomledit can still find them,
 	// agree it is a setting: text inside a multi-line string is not (#3090).
@@ -1125,6 +1081,7 @@ func parseReviewConfig(content []byte) (cfg ReviewConfig, err error) {
 		}
 		cfg.repos[repo] = override
 	}
+	validateReviewChecksRoutes(paths, &cfg)
 	if len(parseErrors) > 0 {
 		cfg.carryRefused = true
 	}
@@ -1145,7 +1102,7 @@ func parseReviewConfig(content []byte) (cfg ReviewConfig, err error) {
 	// Without a true the line loader applied, the carry is off whatever the
 	// file holds, so the strict parse is skipped (stock configs included).
 	if !cfg.carryRefused && cfg.anyCarryTrue() {
-		carryTrue, carryVeto, globalTrue, globalVeto, ok := parseCarryDeclarations(content)
+		carryTrue, carryVeto, globalTrue, globalVeto, ok := parseCarryDeclarations(file.tomleditDoc())
 		cfg.carryTrue, cfg.carryVeto = carryTrue, carryVeto
 		cfg.globalCarryTrue, cfg.globalCarryVeto = globalTrue, globalVeto
 		cfg.carryRefused = !ok
@@ -1160,9 +1117,8 @@ func parseReviewConfig(content []byte) (cfg ReviewConfig, err error) {
 // returns it, and dispatch refuses that repository's reviews) and is not
 // joined into the load error, so one repository's unusable checks routing
 // never resets the review policy of every other repository. Readability of
-// the provider's API key file is checked again at dispatch. It reports
-// whether any repository's routing is unusable.
-func validateReviewChecksRoutes(paths Paths, cfg *ReviewConfig) (refused bool) {
+// the provider's API key file is checked again at dispatch.
+func validateReviewChecksRoutes(paths Paths, cfg *ReviewConfig) {
 	var remote *RemoteExecConfig
 	var remoteErr error
 	for repo, override := range cfg.repos {
@@ -1205,12 +1161,10 @@ func validateReviewChecksRoutes(paths Paths, cfg *ReviewConfig) (refused bool) {
 		}
 		if override.checksErr != nil {
 			override.checksErr = fmt.Errorf("[repos.%q.review]: %w", repo, override.checksErr)
-			refused = true
 		}
 		override.checks = route
 		cfg.repos[repo] = override
 	}
-	return refused
 }
 
 func parseReviewSection(section string) (string, bool) {

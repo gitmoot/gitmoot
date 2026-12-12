@@ -3,6 +3,7 @@ package config
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"strconv"
 	"strings"
 
@@ -46,6 +47,56 @@ func parseReviewTOML(content []byte) reviewTOML {
 	}
 	file.doc, file.docErr = doc, docErr
 	return file
+}
+
+// tomleditDoc is tomledit's parse of the file whatever the full decode
+// decided, nil when tomledit rejects it.
+func (file reviewTOML) tomleditDoc() *tomledit.Document {
+	if file.err != nil {
+		return file.lenient
+	}
+	return file.doc
+}
+
+// reviewTOMLParse is the TOML stage of one review-config load: the parse
+// and the items split from it.
+type reviewTOMLParse struct {
+	file  reviewTOML
+	items []reviewConfigItem
+}
+
+// reviewTOMLMemo shares the TOML stage across loads of unchanged bytes
+// (#2913): the daemon loads the review config for every queued review on
+// every dispatch pass, and these parses were 30% of its idle CPU. Only this
+// stage is shared, and the loader only reads it, so every load still builds
+// its own policy, errors and checks routes, and route validation still reads
+// [remote_exec] and its API key file on every load. A file that is not
+// valid TOML, or that tomledit cannot read, carries library errors the policy
+// wraps and returns, so its parse is never shared.
+var reviewTOMLMemo contentMemo[reviewTOMLParse]
+
+var errReviewTOMLNotShared = errors.New("review config TOML parse not shared")
+
+func loadReviewTOML(path string, content []byte) (reviewTOML, []reviewConfigItem) {
+	var fresh *reviewTOMLParse
+	parsed, err := reviewTOMLMemo.load(path, content, func(content []byte) (reviewTOMLParse, error) {
+		file := parseReviewTOML(content)
+		p := reviewTOMLParse{file: file, items: reviewConfigItems(content, file)}
+		if file.err != nil || file.docErr != nil {
+			fresh = &p
+			return reviewTOMLParse{}, errReviewTOMLNotShared
+		}
+		return p, nil
+	}, func(p reviewTOMLParse) reviewTOMLParse { return p })
+	if err == nil {
+		return parsed.file, parsed.items
+	}
+	if fresh == nil {
+		// The memo holds these bytes as unshared, so parse them for this load.
+		file := parseReviewTOML(content)
+		return file, reviewConfigItems(content, file)
+	}
+	return fresh.file, fresh.items
 }
 
 // itemsDeclareKey reports whether any assignment items holds sets key under
