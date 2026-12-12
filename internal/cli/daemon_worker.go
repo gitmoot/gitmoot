@@ -1331,6 +1331,9 @@ func (w jobWorker) run(ctx context.Context, job db.Job) (returnErr error) {
 			brief = staticReviewBrief(evidence)
 		}
 		adapter = reviewCIBriefAdapter{inner: adapter, brief: brief}
+		if execBackend == execbackend.Remote {
+			adapter = reviewDeadlineBriefAdapter{inner: adapter}
+		}
 	}
 	engine := w.workflowForJob(checkout, jobRunner)
 	// Wire the PRE-TERMINAL operational-blocker deferrer (#532 slice E) on the LIVE
