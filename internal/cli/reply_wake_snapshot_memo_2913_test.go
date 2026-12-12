@@ -1,0 +1,87 @@
+package cli
+
+import (
+	"context"
+	"io"
+	"testing"
+	"time"
+
+	"github.com/gitmoot/gitmoot/internal/db"
+	"github.com/gitmoot/gitmoot/internal/org"
+)
+
+// countingOrgProvider answers every snapshot with the current state of each
+// role and counts how many snapshots were taken.
+type countingOrgProvider struct {
+	orgFixtureProvider
+	state *org.LifecycleState
+	calls *int
+}
+
+func (p countingOrgProvider) Snapshot(context.Context) (org.Snapshot, error) {
+	*p.calls++
+	snapshot := org.Snapshot{
+		States:       map[string]org.RoleLiveState{},
+		PaneBindings: map[string]org.PaneBinding{},
+		Sessions:     map[string]org.SessionActivity{},
+	}
+	for role, pane := range map[string]string{"owner": "w1:p1", "a": "w1:p2", "b": "w1:p3", "c": "w1:p4"} {
+		snapshot.States[role] = org.RoleLiveState{State: *p.state}
+		snapshot.PaneBindings[role] = org.PaneBinding{PaneID: pane}
+		snapshot.Sessions[role] = org.SessionActivity{PaneID: pane, Agent: "omp"}
+	}
+	return snapshot, nil
+}
+
+// #2913: one drain pass takes one org snapshot for all the recipients it
+// probes, instead of one per recipient, and still looks again after each
+// delivery, because typing into a pane changes that seat's state.
+func TestReplyWakeDrainPassSharesOneOrgSnapshotUntilItDelivers(t *testing.T) {
+	ctx := context.Background()
+	store, sink, _, home := replyWakeTestHarness(t, []replyWakeTestRole{{"owner", "w1:p1"}, {"a", "w1:p2"}, {"b", "w1:p3"}, {"c", "w1:p4"}})
+	state := org.StateWorking
+	calls := 0
+	withOrgProvider(t, countingOrgProvider{state: &state, calls: &calls})
+	worker := defaultJobWorker(store, io.Discard, home)
+	installReplyWakeProductionSink(t, worker, sink.sink)
+	f := deferralNoticeFixture{t: t, store: store}
+
+	var messages []db.Message
+	var newest time.Time
+	for _, recipient := range []string{"a", "b", "c"} {
+		message, createdAt := f.send("owner", recipient)
+		messages = append(messages, message)
+		newest = createdAt
+	}
+
+	// Every recipient is working and every row is inside its hold: the pass
+	// and its closing health grading probe three recipients and deliver
+	// nothing, so one snapshot answers all of them.
+	if _, err := drainReplyWakeOutboxWithHealth(ctx, store, newest, replyWakeCoalescingWindow, worker.replyWakeDelivery); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 1 {
+		t.Fatalf("snapshots taken by a pass that delivered nothing = %d, want 1", calls)
+	}
+	for _, message := range messages {
+		if row := f.wakeRow(message); row.state != db.WakeOutboxStatePending {
+			t.Fatalf("wake row of message %d = %+v, want pending inside its hold", message.ID, row)
+		}
+	}
+
+	// Every recipient is idle now: each delivery forgets the snapshot, so
+	// each later recipient is judged on a snapshot taken after it.
+	state = org.StateIdle
+	calls = 0
+	if _, err := drainReplyWakeOutboxWithHealth(ctx, store, newest, replyWakeCoalescingWindow, worker.replyWakeDelivery); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 3 {
+		t.Fatalf("snapshots taken by a pass delivering to three recipients = %d, want 3 (one before each delivery)", calls)
+	}
+	for _, message := range messages {
+		if row := f.wakeRow(message); row.state == db.WakeOutboxStatePending {
+			t.Fatalf("wake row of message %d = %+v, want delivered to an idle recipient", message.ID, row)
+		}
+	}
+}
