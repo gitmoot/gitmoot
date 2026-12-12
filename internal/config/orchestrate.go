@@ -853,7 +853,9 @@ func (c ReviewConfig) ChecksRoute(repo string) (ReviewChecksRoute, error) {
 	if override.checksErr != nil {
 		return ReviewChecksRoute{}, override.checksErr
 	}
-	return override.checks, nil
+	route := override.checks
+	route.UploadExclude = slices.Clone(route.UploadExclude)
+	return route, nil
 }
 
 // ChecksRemoteGatesUnreadable reports why no repository's
@@ -963,48 +965,39 @@ func LoadReviewConfig(paths Paths) (ReviewConfig, error) {
 		}
 		return ReviewConfig{}, err
 	}
-	parsed, _ := reviewConfigMemo.load(paths.ConfigFile, content, func(content []byte) (reviewConfigParse, error) {
-		cfg, complete, err := parseReviewConfig(content)
-		return reviewConfigParse{cfg: cfg, complete: complete, err: err}, nil
-	}, reviewConfigParse.clone)
-	cfg := parsed.cfg
-	if parsed.complete {
-		validateReviewChecksRoutes(paths, &cfg)
-		for _, override := range cfg.repos {
-			if override.checksErr != nil {
-				cfg.carryRefused = true
-			}
-		}
+	cfg, err := reviewConfigMemo.load(paths.ConfigFile, content, parseReviewConfig, ReviewConfig.cloneMemoized)
+	if err != nil {
+		// Only clean parses are shared: a load error is an errors.Join tree
+		// whose children any caller could replace, so a file with errors is
+		// parsed afresh on every load, exactly as before the memo.
+		cfg, err = parseReviewConfig(content)
 	}
-	return cfg, parsed.err
-}
-
-// reviewConfigParse is one memoized parse of the config bytes. The parse keeps
-// its error beside the config, because a lenient load returns both.
-type reviewConfigParse struct {
-	cfg ReviewConfig
-	// complete is false for a file too broken to apply any policy from;
+	// A nil repository map marks a file too broken to apply any policy from;
 	// such a parse skips checks-route validation, as it always has.
-	complete bool
-	err      error
+	if cfg.repos != nil && validateReviewChecksRoutes(paths, &cfg) {
+		cfg.carryRefused = true
+	}
+	return cfg, err
 }
 
-var reviewConfigMemo contentMemo[reviewConfigParse]
+var reviewConfigMemo contentMemo[ReviewConfig]
 
-// clone copies every field a caller or the per-load validation could
-// change: the exported policy's slices and the repository map, whose
-// values validation rewrites. Everything else is written only while
+// cloneMemoized copies every field of a shared parse that a caller or the
+// per-load validation could change: the exported policy's slices and the
+// repository map, whose values validation rewrites. Unexported slices
+// inside the map's values are copied where an accessor returns them
+// (ChecksRoute, RemotePurposes), and everything else is written only while
 // parsing, so a memoized parse shares it safely.
-func (p reviewConfigParse) clone() reviewConfigParse {
-	p.cfg.Global.HighRiskPaths = slices.Clone(p.cfg.Global.HighRiskPaths)
-	p.cfg.Global.RemotePurposes = slices.Clone(p.cfg.Global.RemotePurposes)
-	p.cfg.repos = maps.Clone(p.cfg.repos)
-	return p
+func (c ReviewConfig) cloneMemoized() ReviewConfig {
+	c.Global.HighRiskPaths = slices.Clone(c.Global.HighRiskPaths)
+	c.Global.RemotePurposes = slices.Clone(c.Global.RemotePurposes)
+	c.repos = maps.Clone(c.repos)
+	return c
 }
 
-// parseReviewConfig is LoadReviewConfig's reading of the bytes alone.
-// complete is false when it gave up before applying any policy.
-func parseReviewConfig(content []byte) (cfg ReviewConfig, complete bool, err error) {
+// parseReviewConfig is LoadReviewConfig's reading of the bytes alone. It
+// returns a nil repository map when it gave up before applying any policy.
+func parseReviewConfig(content []byte) (cfg ReviewConfig, err error) {
 	cfg = ReviewConfig{Global: DefaultReviewPolicy(), repos: map[string]reviewPolicyOverride{}}
 	var repo string
 	inSection := false
@@ -1036,7 +1029,7 @@ func parseReviewConfig(content []byte) (cfg ReviewConfig, complete bool, err err
 			if section == "" && malformedHeaderTargets(item.line, "review") {
 				// No policy is applied from a file this broken, but the
 				// reason no skip applies still reaches the gates (#3145).
-				return ReviewConfig{gatesOptOutUnreadable: cfg.gatesOptOutUnreadable}, false, fmt.Errorf("parse review section: missing closing ]")
+				return ReviewConfig{gatesOptOutUnreadable: cfg.gatesOptOutUnreadable}, fmt.Errorf("parse review section: missing closing ]")
 			}
 			repo, inSection = parseReviewSection(section)
 			if inSection && repo != "" {
@@ -1157,7 +1150,7 @@ func parseReviewConfig(content []byte) (cfg ReviewConfig, complete bool, err err
 		cfg.globalCarryTrue, cfg.globalCarryVeto = globalTrue, globalVeto
 		cfg.carryRefused = !ok
 	}
-	return cfg, true, errors.Join(parseErrors...)
+	return cfg, errors.Join(parseErrors...)
 }
 
 // validateReviewChecksRoutes completes each repository's checks_* routing
@@ -1167,8 +1160,9 @@ func parseReviewConfig(content []byte) (cfg ReviewConfig, complete bool, err err
 // returns it, and dispatch refuses that repository's reviews) and is not
 // joined into the load error, so one repository's unusable checks routing
 // never resets the review policy of every other repository. Readability of
-// the provider's API key file is checked again at dispatch.
-func validateReviewChecksRoutes(paths Paths, cfg *ReviewConfig) {
+// the provider's API key file is checked again at dispatch. It reports
+// whether any repository's routing is unusable.
+func validateReviewChecksRoutes(paths Paths, cfg *ReviewConfig) (refused bool) {
 	var remote *RemoteExecConfig
 	var remoteErr error
 	for repo, override := range cfg.repos {
@@ -1211,10 +1205,12 @@ func validateReviewChecksRoutes(paths Paths, cfg *ReviewConfig) {
 		}
 		if override.checksErr != nil {
 			override.checksErr = fmt.Errorf("[repos.%q.review]: %w", repo, override.checksErr)
+			refused = true
 		}
 		override.checks = route
 		cfg.repos[repo] = override
 	}
+	return refused
 }
 
 func parseReviewSection(section string) (string, bool) {

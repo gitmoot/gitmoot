@@ -1,6 +1,7 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -170,7 +171,8 @@ func TestReviewConfigMemoFollowsEditsIsolatesCallersAndRevalidatesRoutes(t *test
 	paths := Paths{ConfigFile: filepath.Join(dir, "config.toml")}
 	// backend = "remote" makes [remote_exec] validation read the key file.
 	writeMemoTestConfig(t, paths.ConfigFile, "[remote_exec]\nbackend = \"remote\"\ne2b_api_key_file = \""+key+"\"\ne2b_template = \"base\"\n\n"+
-		"[review]\nhigh_risk_paths = [\"a/**\"]\n\n[repos.\"o/ok\".review]\nchecks_backend = \"remote\"\nchecks_template = \"t\"\n")
+		"[review]\nhigh_risk_paths = [\"a/**\"]\n\n[repos.\"o/ok\".review]\nchecks_backend = \"remote\"\nchecks_template = \"t\"\n"+
+		"checks_upload = \"merged-tree\"\nchecks_upload_exclude = [\"x/**\"]\n")
 
 	first, err := LoadReviewConfig(paths)
 	if err != nil {
@@ -178,6 +180,14 @@ func TestReviewConfigMemoFollowsEditsIsolatesCallersAndRevalidatesRoutes(t *test
 	}
 	if _, err := first.ChecksRoute("o/ok"); err != nil || len(first.Global.HighRiskPaths) != 1 {
 		t.Fatalf("first load: route err %v, high_risk_paths %q", err, first.Global.HighRiskPaths)
+	}
+	route, _ := first.ChecksRoute("o/ok")
+	if len(route.UploadExclude) != 1 {
+		t.Fatalf("first load: upload exclude %q", route.UploadExclude)
+	}
+	route.UploadExclude[0] = "mutated/**"
+	if again, _ := LoadReviewConfig(paths); again.repos["o/ok"].checks.UploadExclude[0] != "x/**" {
+		t.Fatalf("a caller's route edit reached the next load: upload exclude %q", again.repos["o/ok"].checks.UploadExclude)
 	}
 	first.Global.HighRiskPaths[0] = "mutated/**"
 	first.repos["o/ok"] = reviewPolicyOverride{}
@@ -202,5 +212,18 @@ func TestReviewConfigMemoFollowsEditsIsolatesCallersAndRevalidatesRoutes(t *test
 	writeMemoTestConfig(t, paths.ConfigFile, "[review]\nhigh_risk_paths = [\"b/**\"]\n")
 	if edited, err := LoadReviewConfig(paths); err != nil || len(edited.Global.HighRiskPaths) != 1 || edited.Global.HighRiskPaths[0] != "b/**" {
 		t.Fatalf("edit not applied: high_risk_paths %q, err %v", edited.Global.HighRiskPaths, err)
+	}
+
+	// A load error is a tree whose children a caller can replace; that must
+	// not change what the next load of the same bytes reports.
+	writeMemoTestConfig(t, paths.ConfigFile, "[review]\nblocking_severity = \"bogus\"\n")
+	_, err = LoadReviewConfig(paths)
+	joined, ok := err.(interface{ Unwrap() []error })
+	if !ok || len(joined.Unwrap()) == 0 {
+		t.Fatalf("want a joined load error for a bad blocking_severity, got %v", err)
+	}
+	joined.Unwrap()[0] = errors.New("caller-replaced")
+	if _, again := LoadReviewConfig(paths); again == nil || strings.Contains(again.Error(), "caller-replaced") {
+		t.Fatalf("a caller's edit to the load error reached the next load: %v", again)
 	}
 }
