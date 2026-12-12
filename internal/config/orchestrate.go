@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -948,6 +949,12 @@ func equalOptionalString(a, b *string) bool {
 // disabled. Invalid fields retain their safe defaults while valid
 // fields continue to load; the joined parse error still lets strict callers
 // reject the file.
+//
+// The file is read on every call, but parsed only when its bytes differ from
+// the last parse (#2913): the daemon loads it for every queued review on
+// every dispatch pass, and the two TOML parses were 30% of its idle CPU.
+// Checks-route validation runs on every load, outside the memo: it reads
+// [remote_exec], whose API key file can change while config.toml does not.
 func LoadReviewConfig(paths Paths) (ReviewConfig, error) {
 	content, err := os.ReadFile(paths.ConfigFile)
 	if err != nil {
@@ -956,7 +963,49 @@ func LoadReviewConfig(paths Paths) (ReviewConfig, error) {
 		}
 		return ReviewConfig{}, err
 	}
-	cfg := ReviewConfig{Global: DefaultReviewPolicy(), repos: map[string]reviewPolicyOverride{}}
+	parsed, _ := reviewConfigMemo.load(paths.ConfigFile, content, func(content []byte) (reviewConfigParse, error) {
+		cfg, complete, err := parseReviewConfig(content)
+		return reviewConfigParse{cfg: cfg, complete: complete, err: err}, nil
+	}, reviewConfigParse.clone)
+	cfg := parsed.cfg
+	if parsed.complete {
+		validateReviewChecksRoutes(paths, &cfg)
+		for _, override := range cfg.repos {
+			if override.checksErr != nil {
+				cfg.carryRefused = true
+			}
+		}
+	}
+	return cfg, parsed.err
+}
+
+// reviewConfigParse is one memoized parse of the config bytes. The parse keeps
+// its error beside the config, because a lenient load returns both.
+type reviewConfigParse struct {
+	cfg ReviewConfig
+	// complete is false for a file too broken to apply any policy from;
+	// such a parse skips checks-route validation, as it always has.
+	complete bool
+	err      error
+}
+
+var reviewConfigMemo contentMemo[reviewConfigParse]
+
+// clone copies every field a caller or the per-load validation could
+// change: the exported policy's slices and the repository map, whose
+// values validation rewrites. Everything else is written only while
+// parsing, so a memoized parse shares it safely.
+func (p reviewConfigParse) clone() reviewConfigParse {
+	p.cfg.Global.HighRiskPaths = slices.Clone(p.cfg.Global.HighRiskPaths)
+	p.cfg.Global.RemotePurposes = slices.Clone(p.cfg.Global.RemotePurposes)
+	p.cfg.repos = maps.Clone(p.cfg.repos)
+	return p
+}
+
+// parseReviewConfig is LoadReviewConfig's reading of the bytes alone.
+// complete is false when it gave up before applying any policy.
+func parseReviewConfig(content []byte) (cfg ReviewConfig, complete bool, err error) {
+	cfg = ReviewConfig{Global: DefaultReviewPolicy(), repos: map[string]reviewPolicyOverride{}}
 	var repo string
 	inSection := false
 	var parseErrors []error
@@ -987,7 +1036,7 @@ func LoadReviewConfig(paths Paths) (ReviewConfig, error) {
 			if section == "" && malformedHeaderTargets(item.line, "review") {
 				// No policy is applied from a file this broken, but the
 				// reason no skip applies still reaches the gates (#3145).
-				return ReviewConfig{gatesOptOutUnreadable: cfg.gatesOptOutUnreadable}, fmt.Errorf("parse review section: missing closing ]")
+				return ReviewConfig{gatesOptOutUnreadable: cfg.gatesOptOutUnreadable}, false, fmt.Errorf("parse review section: missing closing ]")
 			}
 			repo, inSection = parseReviewSection(section)
 			if inSection && repo != "" {
@@ -1083,7 +1132,6 @@ func LoadReviewConfig(paths Paths) (ReviewConfig, error) {
 		}
 		cfg.repos[repo] = override
 	}
-	validateReviewChecksRoutes(paths, &cfg)
 	if len(parseErrors) > 0 {
 		cfg.carryRefused = true
 	}
@@ -1109,7 +1157,7 @@ func LoadReviewConfig(paths Paths) (ReviewConfig, error) {
 		cfg.globalCarryTrue, cfg.globalCarryVeto = globalTrue, globalVeto
 		cfg.carryRefused = !ok
 	}
-	return cfg, errors.Join(parseErrors...)
+	return cfg, true, errors.Join(parseErrors...)
 }
 
 // validateReviewChecksRoutes completes each repository's checks_* routing

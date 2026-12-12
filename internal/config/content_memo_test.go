@@ -158,3 +158,49 @@ func TestRemoteExecConfigCloneCoversEveryAliasingField(t *testing.T) {
 	}
 	walk(reflect.TypeOf(RemoteExecConfig{}))
 }
+
+// #2913: LoadReviewConfig parses an unchanged file once, yet an edit applies
+// on the next load, a caller's edits to a returned config reach no other
+// caller, and the checks route is still validated on every load, because its
+// provider's API key file can go bad while config.toml stays the same.
+func TestReviewConfigMemoFollowsEditsIsolatesCallersAndRevalidatesRoutes(t *testing.T) {
+	dir := t.TempDir()
+	key := filepath.Join(dir, "e2b.key")
+	writeMemoTestConfig(t, key, "e2b-test-key-0123456789")
+	paths := Paths{ConfigFile: filepath.Join(dir, "config.toml")}
+	// backend = "remote" makes [remote_exec] validation read the key file.
+	writeMemoTestConfig(t, paths.ConfigFile, "[remote_exec]\nbackend = \"remote\"\ne2b_api_key_file = \""+key+"\"\ne2b_template = \"base\"\n\n"+
+		"[review]\nhigh_risk_paths = [\"a/**\"]\n\n[repos.\"o/ok\".review]\nchecks_backend = \"remote\"\nchecks_template = \"t\"\n")
+
+	first, err := LoadReviewConfig(paths)
+	if err != nil {
+		t.Fatalf("LoadReviewConfig() error = %v", err)
+	}
+	if _, err := first.ChecksRoute("o/ok"); err != nil || len(first.Global.HighRiskPaths) != 1 {
+		t.Fatalf("first load: route err %v, high_risk_paths %q", err, first.Global.HighRiskPaths)
+	}
+	first.Global.HighRiskPaths[0] = "mutated/**"
+	first.repos["o/ok"] = reviewPolicyOverride{}
+	if again, err := LoadReviewConfig(paths); err != nil || again.Global.HighRiskPaths[0] != "a/**" || again.repos["o/ok"].checks.isZero() {
+		t.Fatalf("a caller's edit reached the next load: high_risk_paths %q, route %+v, err %v", again.Global.HighRiskPaths, again.repos["o/ok"].checks, err)
+	}
+
+	// The key file is read during route validation; config.toml is unchanged.
+	remote, err := LoadRemoteExecConfig(paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(remote.E2BAPIKeyFile, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if cfg, err := LoadReviewConfig(paths); err != nil {
+		t.Fatalf("a route error must stay per repository, got load error %v", err)
+	} else if _, err := cfg.ChecksRoute("o/ok"); err == nil {
+		t.Fatal("a bad API key file left the cached checks route valid")
+	}
+
+	writeMemoTestConfig(t, paths.ConfigFile, "[review]\nhigh_risk_paths = [\"b/**\"]\n")
+	if edited, err := LoadReviewConfig(paths); err != nil || len(edited.Global.HighRiskPaths) != 1 || edited.Global.HighRiskPaths[0] != "b/**" {
+		t.Fatalf("edit not applied: high_risk_paths %q, err %v", edited.Global.HighRiskPaths, err)
+	}
+}

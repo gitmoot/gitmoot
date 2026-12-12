@@ -46,7 +46,7 @@ var (
 		"merge_gate.go::LoadMergeGatePolicy",
 		"client.go::LoadClientConfig", // TestLoadClientConfig malformed-header case (#2710)
 		"hub.go::LoadHubConfig",       // TestLoadHubConfig malformed-header case (#2710)
-		"orchestrate.go::LoadReviewConfig",
+		"orchestrate.go::parseReviewConfig",
 		// The line-by-line fallback for a file TOML rejects (#3090).
 		"review_config_items.go::reviewConfigItems",
 		"pr_stalled.go::LoadPRStalledPolicy", // TestLoadPRStalledPolicyRefusesInvalidValues (#2677)
