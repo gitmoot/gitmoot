@@ -11,9 +11,9 @@ import (
 
 // dashboardWorktreeRefreshInterval is how often the web dashboard recomputes the
 // delegation-worktree usage block of /api/health. The inspection walks the
-// worktree roots (an sshfs mount on the live host) and every job's payload, about
-// 50 s per run on the #2639 store, so it runs in the background and a health
-// response carries the last computed value and its age.
+// worktree roots (an sshfs mount on the live host) and the worktree claims of
+// every job, about 50 s per run on the #2639 store, so it runs in the background
+// and a health response carries the last computed value and its age.
 const dashboardWorktreeRefreshInterval = 5 * time.Minute
 
 // dashboardWorktreeStopTimeout bounds how long shutdown waits for an

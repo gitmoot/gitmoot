@@ -90,7 +90,7 @@ func inspectDelegationWorktreeUsage(ctx context.Context, paths config.Paths, sto
 			}
 		}
 	}
-	jobs, err := store.ListJobs(ctx)
+	claims, err := store.ListJobWorktreeClaims(ctx)
 	if err != nil {
 		return usage, err
 	}
@@ -100,23 +100,22 @@ func inspectDelegationWorktreeUsage(ctx context.Context, paths config.Paths, sto
 	}
 
 	owned := map[string]delegationWorktreeClass{}
-	for _, job := range jobs {
-		payload, err := workflow.DecodeJobPayload(job)
-		if err != nil || strings.TrimSpace(payload.WorktreePath) == "" {
+	for _, claim := range claims {
+		if strings.TrimSpace(claim.WorktreePath) == "" {
 			continue
 		}
-		if strings.TrimSpace(payload.DelegationID) == "" && !payload.ReadOnlyWorktree {
+		if strings.TrimSpace(claim.DelegationID) == "" && !claim.ReadOnlyWorktree {
 			continue // ordinary task/shared-checkout payload
 		}
-		path, ok := worktreePathUnderAnyRoot(usage.Roots, payload.WorktreePath)
+		path, ok := worktreePathUnderAnyRoot(usage.Roots, claim.WorktreePath)
 		if !ok {
 			continue
 		}
 		class := worktreePinned
-		if workflow.IsFinalJobState(job.State) {
-			stamp := parseJobTimeMillis(job.UpdatedAt)
+		if workflow.IsFinalJobState(claim.State) {
+			stamp := parseJobTimeMillis(claim.UpdatedAt)
 			if stamp == 0 {
-				stamp = parseJobTimeMillis(job.CreatedAt)
+				stamp = parseJobTimeMillis(claim.CreatedAt)
 			}
 			switch {
 			case stamp == 0:

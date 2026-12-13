@@ -531,6 +531,48 @@ func (s *Store) JobWorktreePath(ctx context.Context, id string) (string, error) 
 	return path, err
 }
 
+// JobWorktreeClaim is the part of a job row the delegation-worktree inspection
+// reads: who owns which worktree path, and whether that owner can still resume.
+type JobWorktreeClaim struct {
+	ID               string
+	State            string
+	WorktreePath     string
+	DelegationID     string
+	ReadOnlyWorktree bool
+	UpdatedAt        string
+	CreatedAt        string
+}
+
+// ListJobWorktreeClaims returns, in id order, every job whose payload records
+// a worktree_path, projecting only the fields worktree accounting needs.
+// Reading full rows through ListJobs held every payload in memory for the whole
+// filesystem walk that follows, which kept the web dashboard above 1 GB (#3073).
+// Payloads that are not valid JSON are skipped, as the Go decoder skipped them.
+func (s *Store) ListJobWorktreeClaims(ctx context.Context) ([]JobWorktreeClaim, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT id, state,
+		json_extract(payload, '$.worktree_path'),
+		CASE WHEN json_type(payload, '$.delegation_id') = 'text'
+			THEN json_extract(payload, '$.delegation_id') ELSE '' END,
+		json_type(payload, '$.read_only_worktree') IS 'true',
+		updated_at, created_at
+		FROM jobs
+		WHERE json_valid(payload) AND json_type(payload, '$.worktree_path') = 'text'
+		ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var claims []JobWorktreeClaim
+	for rows.Next() {
+		var c JobWorktreeClaim
+		if err := rows.Scan(&c.ID, &c.State, &c.WorktreePath, &c.DelegationID, &c.ReadOnlyWorktree, &c.UpdatedAt, &c.CreatedAt); err != nil {
+			return nil, err
+		}
+		claims = append(claims, c)
+	}
+	return claims, rows.Err()
+}
+
 // jobColumns is the shared core projection ListJobs and ListJobsByType both
 // read, kept as one const so their SELECT lists and scanJobs order cannot drift.
 // Workflow-only scalar projections are selected by ListJobsByWorkflow.
