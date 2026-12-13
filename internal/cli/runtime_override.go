@@ -226,6 +226,9 @@ func persistJobEffectiveRuntime(ctx context.Context, store *db.Store, jobID stri
 		return err
 	}
 	_, err = store.ModifyJobPayload(ctx, jobID, db.ModifyJobPayloadOptions{}, func(current db.Job) (string, bool, error) {
+		envelope, err := decodeJobPayloadEnvelope(current.Payload)
+		if err != nil {
+			return "", false, err
 		}
 		recorded, _, err := effectiveRuntimeFromEnvelope(envelope)
 		if err != nil {
