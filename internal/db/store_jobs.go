@@ -755,7 +755,28 @@ func (s *Store) ListCancelledJobs(ctx context.Context) ([]Job, error) {
 // zero pull_request (rows written before that column existed).
 func (s *Store) ListReviewJobsForPullPoll(ctx context.Context, repo string, pull int64) ([]Job, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT `+jobColumns+` FROM jobs
-		WHERE type = 'review' AND ((repo = ? AND pull_request IN (?, 0)) OR repo = '')
+		WHERE type = 'review' AND `+jobsForPullScopeWhere+`
+		ORDER BY id`, repo, pull)
+	if err != nil {
+		return nil, err
+	}
+	return scanJobs(rows)
+}
+
+// jobsForPullScopeWhere keeps every row whose payload can name repo and pull
+// request: the denormalized repo is repo and pull_request is pull or 0, or the
+// repo is empty (a payload the projection could not parse, or a row written
+// before the column existed). Binds repo, then pull.
+const jobsForPullScopeWhere = `((repo = ? AND pull_request IN (?, 0)) OR repo = '')`
+
+// ListJobsForPull is ListReviewJobsForPullPoll for every job type: in id
+// order, each row whose payload can belong to repo's pull request pull. It
+// replaces ListJobs for engine and daemon decisions about one pull request,
+// which otherwise read the whole store's payloads (690 MB on the live store)
+// on every review advance and merge-gate pass (#3073).
+func (s *Store) ListJobsForPull(ctx context.Context, repo string, pull int64) ([]Job, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT `+jobColumns+` FROM jobs
+		WHERE `+jobsForPullScopeWhere+`
 		ORDER BY id`, repo, pull)
 	if err != nil {
 		return nil, err

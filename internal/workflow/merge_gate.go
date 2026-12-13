@@ -1279,10 +1279,6 @@ func StopRoundDischargeForPullRequest(ctx context.Context, store *db.Store, repo
 }
 
 func (g PolicyMergeGate) ensureFinalReviewCaptured(ctx context.Context, request MergeRequest, headSHA string) error {
-	jobs, err := g.Store.ListJobs(ctx)
-	if err != nil {
-		return err
-	}
 	// Branch is carried so sameCorrelatedTask can refuse a cross-branch row when
 	// both sides record one (#1519); it is empty for callers that do not track a
 	// branch, which the correlation treats as "no evidence" rather than a mismatch.
@@ -1291,6 +1287,18 @@ func (g PolicyMergeGate) ensureFinalReviewCaptured(ctx context.Context, request 
 		Branch:      request.Branch,
 		PullRequest: request.PullRequest,
 		TaskID:      request.TaskID,
+	}
+	// Implement and review rows are both read under sameCorrelatedTask, so the
+	// pull request's rows are all that can match (#3073).
+	var jobs []db.Job
+	var err error
+	if repo, pull, ok := taskPullScope(current); ok {
+		jobs, err = g.Store.ListJobsForPull(ctx, repo, pull)
+	} else {
+		jobs, err = g.Store.ListJobs(ctx)
+	}
+	if err != nil {
+		return err
 	}
 	// #1713: durable run evidence for the attribution below. A read failure
 	// yields a nil predicate, which attributes every leg exactly as before -

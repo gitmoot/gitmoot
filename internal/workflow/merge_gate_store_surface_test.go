@@ -53,6 +53,15 @@ func TestMergeGateStoreAccessSurface(t *testing.T) {
 		//     that DID implement the change review it.
 		"JobIDsWithEventKind",
 		"ListJobs",
+		// ListJobsByType, ListJobsForPull and ListReviewJobsForPullPoll are READS,
+		// added for #3073. They return the same job rows ListJobs already gives
+		// the gate, narrowed in SQL to the rows sameTask/sameCorrelatedTask can
+		// accept (taskPullScope), keeping every row whose columns cannot vouch
+		// for its scope. They carry no events, notes or proof artifacts, and a
+		// row they drop is one the predicates already refused.
+		"ListJobsByType",
+		"ListJobsForPull",
+		"ListReviewJobsForPullPoll",
 		// ListReviewJobsAtHeads is a READ, added for #2755 (the shared-commit
 		// review gate). Its authority implications:
 		//

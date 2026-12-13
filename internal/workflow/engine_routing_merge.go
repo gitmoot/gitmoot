@@ -91,7 +91,15 @@ func (e Engine) allRequiredReviewersApproved(ctx context.Context, currentReviewe
 		approved[currentReviewer] = true
 	}
 
-	jobs, err := e.Store.ListJobs(ctx)
+	// Store calls stay inline here: TestMergeGateStoreAccessSurface reads this
+	// function's direct e.Store calls (#2038), so a helper would hide them.
+	var jobs []db.Job
+	var err error
+	if repo, pull, ok := taskPullScope(payload); ok {
+		jobs, err = e.Store.ListReviewJobsForPullPoll(ctx, repo, pull)
+	} else {
+		jobs, err = e.Store.ListJobsByType(ctx, "review")
+	}
 	if err != nil {
 		return false, err
 	}
@@ -254,7 +262,7 @@ func (e Engine) approvalSupersedesChangesRequested(ctx context.Context, payload 
 			"approval is bound to head %s but the observed pull request head is %s; holding until the observed head catches up, because an approval at a genuinely superseded head must not clear changes_requested",
 			approvingHead, currentHead), true, nil
 	}
-	jobs, err := e.Store.ListJobs(ctx)
+	jobs, err := taskReviewJobs(ctx, e.Store, payload)
 	if err != nil {
 		return false, "", false, err
 	}
@@ -377,6 +385,32 @@ func sameTask(left JobPayload, right JobPayload) bool {
 		return left.TaskID != "" && left.TaskID == right.TaskID
 	}
 	return left.Repo == right.Repo && left.PullRequest == right.PullRequest
+}
+
+// taskPullScope reports the pull request whose rows are a superset of every
+// row sameTask(current, ·) or sameCorrelatedTask(current, ·) can accept. Both
+// predicates refuse a row whose non-empty repo or positive pull request
+// differs from current's, so with both known only that pull request's rows can
+// match, and db.ListJobsForPull / ListReviewJobsForPullPoll also keep every
+// row their columns cannot vouch for. ok is false when either is unknown, and
+// the caller reads every row as before. Reading the whole store instead held
+// every job's payload (690 MB live) on each review advance and merge-gate pass
+// (#3073).
+func taskPullScope(current JobPayload) (repo string, pull int64, ok bool) {
+	if current.Repo == "" || current.PullRequest <= 0 {
+		return "", 0, false
+	}
+	return current.Repo, int64(current.PullRequest), true
+}
+
+// taskReviewJobs reads the review rows taskPullScope allows. Merge-gate
+// functions call the store directly instead, so the access-surface test sees
+// every call.
+func taskReviewJobs(ctx context.Context, store *db.Store, current JobPayload) ([]db.Job, error) {
+	if repo, pull, ok := taskPullScope(current); ok {
+		return store.ListReviewJobsForPullPoll(ctx, repo, pull)
+	}
+	return store.ListJobsByType(ctx, "review")
 }
 
 func sameReviewRound(left JobPayload, right JobPayload) bool {
