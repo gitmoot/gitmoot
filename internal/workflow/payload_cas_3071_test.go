@@ -358,3 +358,64 @@ func TestMailboxMalformedAndResultCheckWritesPreserveConcurrentField3071(t *test
 		}
 	})
 }
+
+// A retried job's terminal failure must not carry the previous run's crash
+// report (#806). The run saves re-apply only their own fields (#3071), so the
+// per-run reset has to reach the store on its own.
+func TestRetriedRunDoesNotCarryStaleFailureDiagnostics3071(t *testing.T) {
+	ctx := context.Background()
+	store := openTestStore(t)
+	mailbox := Mailbox{store: store}
+	if _, err := mailbox.Enqueue(ctx, JobRequest{
+		ID: "job-stale-diag", Agent: "worker", Action: "ask", Repo: "acme/widget",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	job, err := store.GetJob(ctx, "job-stale-diag")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := DecodeJobPayload(job)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.FailureDiagnostics = &FailureDiagnostics{Phase: "delivery", StderrTail: "STALE-PREVIOUS-RUN-CRASH"}
+	encoded, err := json.Marshal(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpdateJobPayload(ctx, job.ID, string(encoded)); err != nil {
+		t.Fatal(err)
+	}
+
+	// A delivery failure with no diagnostics of its own: the terminal message
+	// is built from whatever diagnostics the stored payload holds.
+	adapter := stubDeliverAdapter3071{
+		deliver: func(ctx context.Context, agent runtime.Agent, j runtime.Job) (runtime.Result, error) {
+			return runtime.Result{}, errors.New("runtime refused to start")
+		},
+	}
+	agent := runtime.Agent{Name: "worker", Role: "worker", Runtime: runtime.ShellRuntime}
+	if _, err := mailbox.Run(ctx, job.ID, agent, adapter); err == nil {
+		t.Fatal("Run succeeded on a delivery error, want error")
+	}
+	after, err := store.GetJob(ctx, job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.State != string(JobFailed) {
+		t.Fatalf("state = %s, want failed", after.State)
+	}
+	if strings.Contains(after.Payload, "STALE-PREVIOUS-RUN-CRASH") {
+		t.Fatalf("payload still carries the previous run's diagnostics: %s", after.Payload)
+	}
+	events, err := store.ListJobEvents(ctx, job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, event := range events {
+		if strings.Contains(event.Message, "STALE-PREVIOUS-RUN-CRASH") {
+			t.Fatalf("event %s carries the previous run's diagnostics: %s", event.Kind, event.Message)
+		}
+	}
+}
