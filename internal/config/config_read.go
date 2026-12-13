@@ -8,26 +8,28 @@ import (
 	"time"
 )
 
-// configFileRacyWindow is how much older than the read a file's modification
-// time must be before its bytes are kept. A later write then always carries a
-// different modification time, whatever the filesystem's timestamp
-// granularity, so an unchanged stat proves unchanged bytes (Git's racy-clean
-// rule). A file written moments ago is simply read again each time.
+// configFileRacyWindow is how much older than the read a file's status change
+// time must be before its bytes are kept. Every write, rename or chmod sets
+// the change time to the current time and userspace cannot set it back, so a
+// later change always carries a different one, whatever the filesystem's
+// timestamp granularity, and an unchanged stat proves unchanged bytes (Git's
+// racy-clean rule). The modification time is in the key too, but it alone is
+// not enough: touch -r or cp -p can restore it after an edit. A file changed
+// moments ago is simply read again each time.
 const configFileRacyWindow = 2 * time.Second
 
 // configFileStat is what identifies one version of a config file.
 type configFileStat struct {
-	dev, ino uint64
-	size     int64
-	mtime    int64
+	dev, ino     uint64
+	size         int64
+	mtime, ctime int64
 }
 
-var configFiles struct {
+// configFile is the one config file the process reads; a read of another
+// path replaces it, as contentMemo does.
+var configFile struct {
 	sync.Mutex
-	byPath map[string]cachedConfigFile
-}
-
-type cachedConfigFile struct {
+	path    string
 	stat    configFileStat
 	content []byte
 }
@@ -41,10 +43,11 @@ func statConfigFile(path string) (configFileStat, time.Time, bool) {
 	if !ok || !info.Mode().IsRegular() {
 		return configFileStat{}, time.Time{}, false
 	}
+	ctime := statChangeTime(sys)
 	return configFileStat{
 		dev: uint64(sys.Dev), ino: uint64(sys.Ino),
-		size: info.Size(), mtime: info.ModTime().UnixNano(),
-	}, info.ModTime(), true
+		size: info.Size(), mtime: info.ModTime().UnixNano(), ctime: ctime,
+	}, time.Unix(0, ctime), true
 }
 
 // readConfigFile returns a config file's bytes, re-reading the file only when
@@ -54,28 +57,26 @@ func statConfigFile(path string) (configFileStat, time.Time, bool) {
 // returned slice is shared with every other reader and must never be
 // written; a caller that edits the file reads it with os.ReadFile instead.
 func readConfigFile(path string) ([]byte, error) {
-	before, modTime, ok := statConfigFile(path)
+	before, changed, ok := statConfigFile(path)
 	if ok {
-		configFiles.Lock()
-		cached, hit := configFiles.byPath[path]
-		configFiles.Unlock()
-		if hit && cached.stat == before {
-			return cached.content, nil
+		configFile.Lock()
+		hit := configFile.path == path && configFile.stat == before
+		content := configFile.content
+		configFile.Unlock()
+		if hit {
+			return content, nil
 		}
 	}
 	content, err := os.ReadFile(path)
-	if err != nil || !ok || time.Since(modTime) < configFileRacyWindow {
+	if err != nil || !ok || time.Since(changed) < configFileRacyWindow {
 		return content, err
 	}
 	// Keep the bytes only if the file did not change while it was read.
 	if after, _, ok := statConfigFile(path); !ok || after != before || int64(len(content)) != before.size {
 		return content, nil
 	}
-	configFiles.Lock()
-	if configFiles.byPath == nil {
-		configFiles.byPath = make(map[string]cachedConfigFile)
-	}
-	configFiles.byPath[path] = cachedConfigFile{stat: before, content: bytes.Clone(content)}
-	configFiles.Unlock()
+	configFile.Lock()
+	configFile.path, configFile.stat, configFile.content = path, before, bytes.Clone(content)
+	configFile.Unlock()
 	return content, nil
 }
