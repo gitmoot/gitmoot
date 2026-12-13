@@ -78,6 +78,42 @@ func TestInspectDelegationWorktreeUsageClassifiesOwnersAndSize(t *testing.T) {
 	}
 }
 
+// #3073: ownership comes from a projection of the payload, not a full decode.
+// A read-only worktree with no delegation id is still owned (pinned while its
+// job can resume), while a payload naming the same kind of path without either
+// marker owns nothing, so its directory stays unproven.
+func TestInspectDelegationWorktreeUsageReadsReadOnlyOwnersFromPayload3073(t *testing.T) {
+	home := t.TempDir()
+	paths := config.PathsForHome(home)
+	store := openCLIJobStore(t, home)
+	defer store.Close()
+	root := filepath.Join(paths.Home, "worktrees", "owner--repo", "delegations", "parent")
+	for _, seed := range []struct {
+		id       string
+		readOnly bool
+	}{{id: "read-only", readOnly: true}, {id: "ordinary"}} {
+		path := filepath.Join(root, seed.id)
+		if err := os.MkdirAll(path, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(path, "payload.bin"), make([]byte, 5), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		seedCLIJob(t, store, db.Job{
+			ID: seed.id, Agent: "reader", Type: "review", State: string(workflow.JobRunning),
+			Payload: mustJobPayload(t, workflow.JobPayload{Repo: "owner/repo", ReadOnlyWorktree: seed.readOnly, WorktreePath: path}),
+		}, string(workflow.JobRunning))
+	}
+
+	usage, err := inspectDelegationWorktreeUsage(context.Background(), paths, store, time.Now(), 72*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if usage.Pinned != 1 || usage.Unproven != 1 {
+		t.Fatalf("usage = %+v, want the read-only owner pinned and the unmarked path unproven", usage)
+	}
+}
+
 // #2763: doctor scans an available [[worktrees.retired]] root next to the others and reports an
 // unavailable one (warning) instead of counting it as empty.
 func TestInspectDelegationWorktreeUsageScansRetiredRoots(t *testing.T) {
