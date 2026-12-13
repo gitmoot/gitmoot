@@ -182,8 +182,12 @@ func storedJobPayloadEnvelope(ctx context.Context, store *db.Store, jobID string
 	if err != nil {
 		return nil, err
 	}
+	return decodeJobPayloadEnvelope(job.Payload)
+}
+
+func decodeJobPayloadEnvelope(payload string) (map[string]json.RawMessage, error) {
 	var envelope map[string]json.RawMessage
-	if err := json.Unmarshal([]byte(job.Payload), &envelope); err != nil {
+	if err := json.Unmarshal([]byte(payload), &envelope); err != nil {
 		return nil, err
 	}
 	if envelope == nil {
