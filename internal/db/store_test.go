@@ -2343,7 +2343,7 @@ func TestListJobsByType(t *testing.T) {
 // payload.repo == repo, so a row projected under another repo can never match;
 // a row whose projection is empty (an unparseable payload) is the one the
 // column cannot vouch for, and must still reach the poll so it fails on it.
-func TestListReviewJobsForRepoPollScopesToRepoAndKeepsUnprojectedRows(t *testing.T) {
+func TestListReviewJobsForPullPollScopesToRepoAndPullAndKeepsUnprojectedRows(t *testing.T) {
 	ctx := context.Background()
 	store, err := openCachedTestStore(t, filepath.Join(t.TempDir(), "gitmoot.db"))
 	if err != nil {
@@ -2358,24 +2358,28 @@ func TestListReviewJobsForRepoPollScopesToRepoAndKeepsUnprojectedRows(t *testing
 		{ID: "job-d", Agent: "coder", Type: "implement", State: "queued", Payload: `{"repo":"owner/repo"}`},
 		{ID: "job-e", Agent: "reviewer", Type: "review", State: "succeeded", Payload: `{"repo":"owner/repo","pull_request":2}`},
 		{ID: "job-f", Agent: "reviewer", Type: "review", State: "queued", Payload: `{"repo":"Owner/Repo","pull_request":3}`},
+		{ID: "job-g", Agent: "reviewer", Type: "review", State: "queued", Payload: `{"repo":"owner/repo"}`},
 	} {
 		if err := store.CreateJob(ctx, job); err != nil {
 			t.Fatalf("CreateJob(%s) returned error: %v", job.ID, err)
 		}
 	}
-	got, err := store.ListReviewJobsForRepoPoll(ctx, "owner/repo")
+	got, err := store.ListReviewJobsForPullPoll(ctx, "owner/repo", 1)
 	if err != nil {
-		t.Fatalf("ListReviewJobsForRepoPoll returned error: %v", err)
+		t.Fatalf("ListReviewJobsForPullPoll returned error: %v", err)
 	}
-	// job-f stays out: consumers compare payload.repo exactly, so a case variant
-	// never matched owner/repo's PRs.
-	wantIDs := []string{"job-a", "job-c", "job-e"}
+	// job-e stays out: it is owner/repo's PR #2, which PR #1's consumers never
+	// match (#3073). job-f stays out: consumers compare payload.repo exactly, so a
+	// case variant never matched owner/repo's PRs. job-c (unparseable, empty
+	// repo) and job-g (no pull_request, column 0) are rows the columns cannot
+	// vouch for, so they stay in.
+	wantIDs := []string{"job-a", "job-c", "job-g"}
 	var gotIDs []string
 	for _, job := range got {
 		gotIDs = append(gotIDs, job.ID)
 	}
 	if !reflect.DeepEqual(gotIDs, wantIDs) {
-		t.Fatalf("ListReviewJobsForRepoPoll(owner/repo) = %v, want %v", gotIDs, wantIDs)
+		t.Fatalf("ListReviewJobsForPullPoll(owner/repo, 1) = %v, want %v", gotIDs, wantIDs)
 	}
 	all, err := store.ListJobsByType(ctx, "review")
 	if err != nil {

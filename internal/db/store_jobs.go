@@ -87,13 +87,14 @@ func jobRootID(id string, p jobPayloadProjection) string {
 	return id
 }
 
-// writeJobScope sets job id's repo, root_id, and non-empty model from payload,
-// the payload the row now holds, for a writer that changed the row in tx
-// without binding them.
+// writeJobScope sets job id's repo, pull_request, root_id, and non-empty model
+// from payload, the payload the row now holds, for a writer that changed the
+// row in tx without binding them. The repo poll scopes by repo and
+// pull_request together (#3073), so they are re-projected together.
 func writeJobScope(ctx context.Context, tx *sql.Tx, id, payload string) error {
 	projection := jobProjectionFromPayload(payload)
-	_, err := tx.ExecContext(ctx, `UPDATE jobs SET repo = ?, root_id = ?, model = COALESCE(NULLIF(?, ''), model) WHERE id = ?`,
-		projection.Repo, jobRootID(id, projection), jobModel(projection), id)
+	_, err := tx.ExecContext(ctx, `UPDATE jobs SET repo = ?, pull_request = ?, root_id = ?, model = COALESCE(NULLIF(?, ''), model) WHERE id = ?`,
+		projection.Repo, projection.PullRequest, jobRootID(id, projection), jobModel(projection), id)
 	return err
 }
 
@@ -695,22 +696,25 @@ func (s *Store) ListCancelledJobs(ctx context.Context) ([]Job, error) {
 	return scanJobs(rows)
 }
 
-// ListReviewJobsForRepoPoll returns the review jobs one repository's poll can
-// match, in id order: those whose denormalized repo is repo, plus every row
-// with an empty repo (#2530).
+// ListReviewJobsForPullPoll returns the review jobs one pull request's poll
+// can match, in id order: those whose denormalized repo is repo and whose
+// denormalized pull_request is pull or 0, plus every row with an empty repo
+// (#2530, #3073).
 //
-// Every poll consumer requires payload.repo == repo, and jobs.repo is written
-// from that same payload member on every insert and payload update, so a row
-// under another repo can never match and only cost a decode: ListJobsByType
-// handed each repo's poll the whole host's review history (10,158 jobs, 169 MB
-// on the live store). The empty-repo rows stay because they are the ones the
-// column cannot vouch for: a payload the projection could not parse, which the
-// poll must still see so it fails on it exactly as before, and any row written
-// before the column existed.
-func (s *Store) ListReviewJobsForRepoPoll(ctx context.Context, repo string) ([]Job, error) {
+// Every poll consumer requires payload.repo == repo and payload.pull_request
+// == the polled PR's number, and jobs.repo and jobs.pull_request are written
+// from those same payload members on every insert and payload update, so any
+// other row can never match and only costs a read and a decode. Scoping by repo
+// alone still handed each poll the repo's whole review history: 4,771 jobs and
+// 190 MB of payload for one repository on the live store, read on every poll.
+// The rows kept regardless are the ones the columns cannot vouch for: an empty
+// repo (a payload the projection could not parse, which the poll must still
+// see so it fails on it, and rows written before the column existed) and a
+// zero pull_request (rows written before that column existed).
+func (s *Store) ListReviewJobsForPullPoll(ctx context.Context, repo string, pull int64) ([]Job, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT `+jobColumns+` FROM jobs
-		WHERE type = 'review' AND (repo = ? OR repo = '')
-		ORDER BY id`, repo)
+		WHERE type = 'review' AND ((repo = ? AND pull_request IN (?, 0)) OR repo = '')
+		ORDER BY id`, repo, pull)
 	if err != nil {
 		return nil, err
 	}
