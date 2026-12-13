@@ -992,8 +992,12 @@ func (w jobWorker) deferOperationalBlockerPreTerminal(ctx context.Context, jobID
 	if errors.As(cause, &failedDelivery) {
 		attemptedModel = failedDelivery.Model
 	}
+	var fallbackModel, fallbackOverrideRuntime, fallbackOverrideRef string
+	var applyFallback bool
+	var applyFallbackRuntime bool
 	if ok {
-		payload.Model = next
+		applyFallback = true
+		fallbackModel = next
 		// OWNER DECISION 2026-09-14: a quota/auth blocker (and, since #2469, an
 		// unknown model) falls back by moving to
 		// omp with the next pool model, not by retrying the dead runtime.
@@ -1022,21 +1026,12 @@ func (w jobWorker) deferOperationalBlockerPreTerminal(ctx context.Context, jobID
 			if overrideErr != nil {
 				return false, overrideErr
 			}
-			payload.RuntimeOverride = overrideRuntime
-			payload.RuntimeOverrideRef = overrideRef
+			applyFallbackRuntime = true
+			fallbackOverrideRuntime = overrideRuntime
+			fallbackOverrideRef = overrideRef
 		}
 		retryAt = time.Now().UTC().Format(time.RFC3339Nano)
 		eventKind = reviewModelFallbackEventKind
-	}
-	payload.BlockerRetryAt = retryAt
-	// MID-DELIVERY (#532): the agent WAS delivered a prompt and may have executed side
-	// effects before the blocker cut it off, so this retry is at-least-once — clear any
-	// pre-delivery marker a prior checkout_contention hold left so Mailbox.Run still
-	// prepends the slice-F reconciliation notice.
-	payload.BlockerPreDelivery = false
-	encoded, err := json.Marshal(payload)
-	if err != nil {
-		return false, err
 	}
 	message := fmt.Sprintf("%s: attempt %d/%d, retry at %s: %s",
 		classification.Class, attempt, maxOperationalBlockerRetries, retryAt, classification.Detail)
@@ -1046,26 +1041,51 @@ func (w jobWorker) deferOperationalBlockerPreTerminal(ctx context.Context, jobID
 		// fallback CREATES is what lets remote review admission recognise this
 		// re-queue as a sanctioned new attempt on a different model (#2245),
 		// using the same marker convention as retry_queued.
-		message = reviewModelFallbackMessage(classification.Class, attemptedModel, payload.Model, payload.RuntimeOverride, attempt, maxOperationalBlockerRetries,
+		msgRuntimeOverride := payload.RuntimeOverride
+		if applyFallbackRuntime {
+			msgRuntimeOverride = fallbackOverrideRuntime
+		}
+		message = reviewModelFallbackMessage(classification.Class, attemptedModel, fallbackModel, msgRuntimeOverride, attempt, maxOperationalBlockerRetries,
 			latest.LifecycleGeneration+1, classification.Detail)
 	}
-	var transitioned bool
+	opts := db.ModifyJobPayloadOptions{}
 	if eventKind == reviewModelFallbackEventKind {
 		// Keep the replacement payload, generation marker and transition in one
 		// CAS. A stale delivery must not overwrite a newer model or stamp the
 		// wrong generation after another worker re-claimed the job.
-		transitioned, err = w.Store.TransitionJobStatePayloadWithEventAtGeneration(
-			ctx, jobID, string(workflow.JobRunning), latest.LifecycleGeneration, string(workflow.JobQueued),
-			string(encoded), db.JobEvent{JobID: jobID, Kind: eventKind, Message: message})
-	} else {
-		// A crash between payload and transition leaves the running job with
-		// resumable blocker context for stale-running recovery.
-		if err := w.Store.UpdateJobPayload(ctx, jobID, string(encoded)); err != nil {
-			return false, err
-		}
-		transitioned, err = w.Store.TransitionJobStateWithEvent(ctx, jobID, string(workflow.JobRunning), string(workflow.JobQueued),
-			db.JobEvent{JobID: jobID, Kind: eventKind, Message: message})
+		gen := latest.LifecycleGeneration
+		opts.AtGeneration = &gen
 	}
+	transitioned, err := w.Store.ModifyJobPayloadAndTransitionWithEvent(
+		ctx, jobID, string(workflow.JobRunning), string(workflow.JobQueued), opts,
+		db.JobEvent{JobID: jobID, Kind: eventKind, Message: message},
+		func(current db.Job) (string, bool, error) {
+			p, decodeErr := workflow.DecodeJobPayload(current)
+			if decodeErr != nil {
+				return "", false, decodeErr
+			}
+			p.BlockerClass = string(classification.Class)
+			p.BlockerAttempts = attempt
+			p.BlockerSuggestedAction = classification.SuggestedAction
+			p.BlockerRetryAt = retryAt
+			// MID-DELIVERY (#532): the agent WAS delivered a prompt and may have executed side
+			// effects before the blocker cut it off, so this retry is at-least-once — clear any
+			// pre-delivery marker a prior checkout_contention hold left so Mailbox.Run still
+			// prepends the slice-F reconciliation notice.
+			p.BlockerPreDelivery = false
+			if applyFallback {
+				p.Model = fallbackModel
+				if applyFallbackRuntime {
+					p.RuntimeOverride = fallbackOverrideRuntime
+					p.RuntimeOverrideRef = fallbackOverrideRef
+				}
+			}
+			encoded, encodeErr := json.Marshal(p)
+			if encodeErr != nil {
+				return "", false, encodeErr
+			}
+			return string(encoded), true, nil
+		})
 	if err != nil {
 		return false, err
 	}
@@ -1143,28 +1163,24 @@ func (w jobWorker) blockOnRuntimeUnavailable(ctx context.Context, jobID string, 
 // (and can be re-isolated) cleanly on re-dispatch. Best-effort and strictly
 // scoped: any job that is not queued with a live blocker hold is left untouched.
 func restorePreIsolationPayloadForDeferredJob(ctx context.Context, store *db.Store, jobID string, payloadBeforeIsolation string) {
-	job, err := store.GetJob(ctx, jobID)
-	if err != nil || job.State != string(workflow.JobQueued) {
+	var before workflow.JobPayload
+	if err := json.Unmarshal([]byte(payloadBeforeIsolation), &before); err != nil {
 		return
 	}
-	current, err := daemonJobPayload(job)
-	if err != nil || strings.TrimSpace(current.BlockerRetryAt) == "" {
-		return
-	}
-	var restored workflow.JobPayload
-	if err := json.Unmarshal([]byte(payloadBeforeIsolation), &restored); err != nil {
-		return
-	}
-	restored.BlockerClass = current.BlockerClass
-	restored.BlockerAttempts = current.BlockerAttempts
-	restored.BlockerRetryAt = current.BlockerRetryAt
-	restored.BlockerSuggestedAction = current.BlockerSuggestedAction
-	restored.BlockerPreDelivery = current.BlockerPreDelivery
-	encoded, err := json.Marshal(restored)
-	if err != nil {
-		return
-	}
-	_ = store.UpdateJobPayload(ctx, jobID, string(encoded))
+	_, _ = store.ModifyJobPayload(ctx, jobID, db.ModifyJobPayloadOptions{RequireState: string(workflow.JobQueued)}, func(job db.Job) (string, bool, error) {
+		current, err := workflow.DecodeJobPayload(job)
+		if err != nil || strings.TrimSpace(current.BlockerRetryAt) == "" {
+			return "", false, nil
+		}
+		current.WorktreePath = before.WorktreePath
+		current.ReadOnlySeat = before.ReadOnlySeat
+		current.Instructions = before.Instructions
+		encoded, err := json.Marshal(current)
+		if err != nil {
+			return "", false, err
+		}
+		return string(encoded), true, nil
+	})
 }
 
 // queuedJobBlockerHeld reports whether a queued job is still inside its

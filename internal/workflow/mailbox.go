@@ -1205,10 +1205,16 @@ func (m Mailbox) run(ctx context.Context, jobID string, agent runtime.Agent, ada
 	if err != nil {
 		return AgentResult{}, err
 	}
-	// A retried job must never carry a previous run's crash report (#806):
-	// reset before this run's deliveries so every payload persist below — a
-	// success terminal included — writes fresh diagnostics state.
-	payload.FailureDiagnostics = nil
+	// A retried job must never carry a previous run's crash report (#806).
+	// The payload saves below re-apply only their own fields to the stored
+	// payload (#3071), so the reset is persisted here, once, rather than
+	// riding along with whichever save happens to run first.
+	if payload.FailureDiagnostics != nil {
+		payload.FailureDiagnostics = nil
+		if err := m.modifyPayload(ctx, job.ID, func(p *JobPayload) { p.FailureDiagnostics = nil }); err != nil {
+			return AgentResult{}, err
+		}
+	}
 
 	if claimed {
 		if job.State != string(JobRunning) {
@@ -1308,7 +1314,7 @@ func (m Mailbox) run(ctx context.Context, jobID string, agent runtime.Agent, ada
 		// failing terminally (#495). Persist the malformed output and emit the
 		// malformed_output event once, preserving the existing event semantics, then
 		// loop the (previously single) repair re-ask.
-		if err := m.savePayload(ctx, job.ID, payload); err != nil {
+		if err := m.modifyPayload(ctx, job.ID, func(p *JobPayload) { p.applyRunFields(payload) }); err != nil {
 			return AgentResult{}, err
 		}
 		if err := m.addEvent(ctx, job.ID, "malformed_output", parseErr.Error()); err != nil {
@@ -1382,7 +1388,7 @@ func (m Mailbox) run(ctx context.Context, jobID string, agent runtime.Agent, ada
 				}
 				break
 			}
-			if err := m.savePayload(ctx, job.ID, payload); err != nil {
+			if err := m.modifyPayload(ctx, job.ID, func(p *JobPayload) { p.applyRunFields(payload) }); err != nil {
 				return AgentResult{}, err
 			}
 			if identicalRetry {
@@ -1436,7 +1442,7 @@ func (m Mailbox) run(ctx context.Context, jobID string, agent runtime.Agent, ada
 		payload.ResultChecks = mandatoryFailed
 		summary := SummarizeResultChecks(mandatoryFailed)
 		_ = m.addEvent(ctx, job.ID, ResultChecksFailedEventKind, summary)
-		if err := m.savePayload(ctx, job.ID, payload); err != nil {
+		if err := m.modifyPayload(ctx, job.ID, func(p *JobPayload) { p.applyRunFields(payload) }); err != nil {
 			return AgentResult{}, err
 		}
 		if err := m.fail(ctx, job.ID, "result checks failed: "+summary); err != nil {
@@ -1472,7 +1478,7 @@ func (m Mailbox) run(ctx context.Context, jobID string, agent runtime.Agent, ada
 				// Persist the payload (carrying ResultChecks + Result) BEFORE failing so
 				// the job-detail surface shows exactly which checks failed, then map the
 				// audit failure onto the terminal contract-violation path via m.fail.
-				if err := m.savePayload(ctx, job.ID, payload); err != nil {
+				if err := m.modifyPayload(ctx, job.ID, func(p *JobPayload) { p.applyRunFields(payload) }); err != nil {
 					return AgentResult{}, err
 				}
 				if err := m.fail(ctx, job.ID, "result checks failed: "+summary); err != nil {
@@ -1566,13 +1572,19 @@ func (m Mailbox) deliver(ctx context.Context, adapter DeliveryAdapter, agent run
 		Plan:        payload.Plan,
 		PlanInto:    payload.PlanInto,
 		OnPID: func(pid int) {
+			startTime := RuntimeProcessIdentity(pid)
+			pgid := RuntimeProcessGroupID(pid)
 			payload.RuntimePID = pid
-			payload.RuntimePIDStartTime = RuntimeProcessIdentity(pid)
-			payload.RuntimePGID = RuntimeProcessGroupID(pid)
+			payload.RuntimePIDStartTime = startTime
+			payload.RuntimePGID = pgid
 			// Persist before the runner blocks so an independently invoked doctor
 			// can inspect the running job. Best-effort: observability must never
 			// turn a successful runtime start into a delivery failure.
-			_ = m.savePayload(ctx, job.ID, *payload)
+			_ = m.modifyPayload(ctx, job.ID, func(p *JobPayload) {
+				p.RuntimePID = pid
+				p.RuntimePIDStartTime = startTime
+				p.RuntimePGID = pgid
+			})
 		},
 	}
 	// #652: thread in the runtime's configured registry default_model as the FINAL
@@ -1605,10 +1617,16 @@ func (m Mailbox) deliver(ctx context.Context, adapter DeliveryAdapter, agent run
 	// orphaned. Leaving it recorded would let the daemon's prompt dead-process
 	// reaper cancel legitimate post-delivery work.
 	if err == nil && payload.RuntimePID > 0 {
+		executedModel := payload.ExecutedModel
 		payload.RuntimePID = 0
 		payload.RuntimePIDStartTime = ""
 		payload.RuntimePGID = 0
-		if saveErr := m.savePayload(ctx, job.ID, *payload); saveErr != nil {
+		if saveErr := m.modifyPayload(ctx, job.ID, func(p *JobPayload) {
+			p.ExecutedModel = executedModel
+			p.RuntimePID = 0
+			p.RuntimePIDStartTime = ""
+			p.RuntimePGID = 0
+		}); saveErr != nil {
 			return "", "", false, nil, fmt.Errorf("clear completed runtime identity: %w", saveErr)
 		}
 	}
@@ -1672,7 +1690,9 @@ func (m Mailbox) storeFailureDiagnostics(ctx context.Context, jobID string, payl
 	payload.FailureDiagnostics = diag
 	writeCtx, cancel := terminalWriteContext(ctx)
 	defer cancel()
-	_ = m.savePayload(writeCtx, jobID, *payload)
+	_ = m.modifyPayload(writeCtx, jobID, func(p *JobPayload) {
+		p.FailureDiagnostics = diag
+	})
 }
 
 // persistRefreshedRuntimeRef re-pins an agent that self-healed a dead session
@@ -1919,12 +1939,45 @@ func (m Mailbox) addEvent(ctx context.Context, jobID string, kind string, messag
 	return m.store.AddJobEvent(ctx, db.JobEvent{JobID: jobID, Kind: kind, Message: message})
 }
 
+// savePayload unconditionally replaces a job's whole payload (no read-modify-write).
+// Production read-modify-write callers use modifyPayload instead (#3071).
 func (m Mailbox) savePayload(ctx context.Context, jobID string, payload JobPayload) error {
 	encoded, err := marshalPayload(payload)
 	if err != nil {
 		return err
 	}
 	return m.store.UpdateJobPayload(ctx, jobID, encoded)
+}
+
+// applyRunFields copies the fields Mailbox.Run owns for the current run onto
+// a freshly read payload, so each run save writes the same set (#3071).
+func (p *JobPayload) applyRunFields(run JobPayload) {
+	p.RawOutputs = append([]string(nil), run.RawOutputs...)
+	p.ExecutedModel = run.ExecutedModel
+	p.PlanMode = run.PlanMode
+	p.ResultRepair = run.ResultRepair
+	p.Result = run.Result
+	p.ReviewNoExecution = run.ReviewNoExecution
+	p.ResultChecks = append([]ResultCheck(nil), run.ResultChecks...)
+	p.FailureDiagnostics = run.FailureDiagnostics
+}
+
+// modifyPayload performs a compare-and-swap read-modify-write of jobID's
+// payload, applying only the fields mutated by mutate (#3071).
+func (m Mailbox) modifyPayload(ctx context.Context, jobID string, mutate func(p *JobPayload)) error {
+	_, err := m.store.ModifyJobPayload(ctx, jobID, db.ModifyJobPayloadOptions{}, func(current db.Job) (string, bool, error) {
+		p, err := DecodeJobPayload(current)
+		if err != nil {
+			return "", false, err
+		}
+		mutate(&p)
+		encoded, err := marshalPayload(p)
+		if err != nil {
+			return "", false, err
+		}
+		return encoded, true, nil
+	})
+	return err
 }
 
 func (p JobPayload) prompt(action string) prompts.JobPrompt {

@@ -123,7 +123,12 @@ func (e Engine) FinalizeTimedOutJob(ctx context.Context, jobID string, reason st
 		if err := mailbox.finishWithPayload(ctx, jobID, JobFailed, reason, payload); err != nil {
 			return false, err
 		}
-	} else if err := mailbox.savePayload(ctx, jobID, payload); err != nil {
+	} else if err := mailbox.modifyPayload(ctx, jobID, func(p *JobPayload) {
+		p.Result = payload.Result
+		if p.FailureDiagnostics == nil {
+			p.FailureDiagnostics = payload.FailureDiagnostics
+		}
+	}); err != nil {
 		// Already terminal-failed/blocked: only attach the synthetic result.
 		return false, err
 	}

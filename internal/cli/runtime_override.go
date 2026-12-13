@@ -182,8 +182,12 @@ func storedJobPayloadEnvelope(ctx context.Context, store *db.Store, jobID string
 	if err != nil {
 		return nil, err
 	}
+	return decodeJobPayloadEnvelope(job.Payload)
+}
+
+func decodeJobPayloadEnvelope(payload string) (map[string]json.RawMessage, error) {
 	var envelope map[string]json.RawMessage
-	if err := json.Unmarshal([]byte(job.Payload), &envelope); err != nil {
+	if err := json.Unmarshal([]byte(payload), &envelope); err != nil {
 		return nil, err
 	}
 	if envelope == nil {
@@ -217,25 +221,28 @@ func persistJobEffectiveRuntime(ctx context.Context, store *db.Store, jobID stri
 	if effective == "" {
 		return nil
 	}
-	envelope, err := storedJobPayloadEnvelope(ctx, store, jobID)
-	if err != nil {
-		return err
-	}
-	recorded, _, err := effectiveRuntimeFromEnvelope(envelope)
-	if err != nil {
-		return err
-	}
-	if recorded == effective {
-		return nil
-	}
 	encodedRuntime, err := json.Marshal(effective)
 	if err != nil {
 		return err
 	}
-	envelope["effective_runtime"] = encodedRuntime
-	encoded, err := json.Marshal(envelope)
-	if err != nil {
-		return err
-	}
-	return store.UpdateJobPayload(ctx, jobID, string(encoded))
+	_, err = store.ModifyJobPayload(ctx, jobID, db.ModifyJobPayloadOptions{}, func(current db.Job) (string, bool, error) {
+		envelope, err := decodeJobPayloadEnvelope(current.Payload)
+		if err != nil {
+			return "", false, err
+		}
+		recorded, _, err := effectiveRuntimeFromEnvelope(envelope)
+		if err != nil {
+			return "", false, err
+		}
+		if recorded == effective {
+			return "", false, nil
+		}
+		envelope["effective_runtime"] = encodedRuntime
+		encoded, err := json.Marshal(envelope)
+		if err != nil {
+			return "", false, err
+		}
+		return string(encoded), true, nil
+	})
+	return err
 }

@@ -308,39 +308,34 @@ func (w jobWorker) recordDeliveryFailureDiagnostics(ctx context.Context, jobID s
 	}
 	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
-	latest, err := w.Store.GetJob(writeCtx, jobID)
-	if err != nil {
-		w.reportDeliveryDiagnosticsLoss(jobID, cause, err)
-		return
-	}
-	if latest.LifecycleGeneration != atGeneration {
-		return
-	}
-	// ParseJobPayload, not daemonJobPayload: this is a read-MODIFY-write, and the
-	// legacy-tolerant decoder is what keeps a payload still carrying the legacy
-	// preset_* keys from losing them on the way back out.
-	payload, err := workflow.DecodeJobPayload(latest)
-	if err != nil {
-		w.reportDeliveryDiagnosticsLoss(jobID, cause, err)
-		return
-	}
-	updated := workflow.WithDeliveryError(payload.FailureDiagnostics, cause.Error())
-	if updated == nil {
-		return
-	}
-	payload.FailureDiagnostics = updated
-	encoded, err := json.Marshal(payload)
-	if err != nil {
-		w.reportDeliveryDiagnosticsLoss(jobID, cause, err)
-		return
-	}
-	if w.beforeDeliveryDiagnosticsWrite != nil {
-		w.beforeDeliveryDiagnosticsWrite()
-	}
-	// A LOST CAS is the superseded case arriving at the write instead of at the
-	// check, so it stays exactly as quiet — the discarded bool is the whole point,
-	// not an oversight. Only a genuine persistence FAULT is reported.
-	if _, err := w.Store.UpdateJobPayloadAtGeneration(writeCtx, jobID, string(encoded), atGeneration); err != nil {
+	gen := atGeneration
+	// A LOST CAS on generation is the superseded case arriving at the write
+	// instead of at the check, so it stays quiet — the discarded bool is the
+	// whole point, not an oversight. A same-generation concurrent payload edit
+	// retries inside ModifyJobPayload and re-applies only delivery_error (#3071).
+	// Only a genuine persistence FAULT is reported.
+	if _, err := w.Store.ModifyJobPayload(writeCtx, jobID, db.ModifyJobPayloadOptions{AtGeneration: &gen}, func(latest db.Job) (string, bool, error) {
+		// DecodeJobPayload, not daemonJobPayload: this is a read-MODIFY-write, and the
+		// legacy-tolerant decoder is what keeps a payload still carrying the legacy
+		// preset_* keys from losing them on the way back out.
+		payload, err := workflow.DecodeJobPayload(latest)
+		if err != nil {
+			return "", false, err
+		}
+		updated := workflow.WithDeliveryError(payload.FailureDiagnostics, cause.Error())
+		if updated == nil {
+			return "", false, nil
+		}
+		payload.FailureDiagnostics = updated
+		encoded, err := json.Marshal(payload)
+		if err != nil {
+			return "", false, err
+		}
+		if w.beforeDeliveryDiagnosticsWrite != nil {
+			w.beforeDeliveryDiagnosticsWrite()
+		}
+		return string(encoded), true, nil
+	}); err != nil {
 		w.reportDeliveryDiagnosticsLoss(jobID, cause, err)
 	}
 }

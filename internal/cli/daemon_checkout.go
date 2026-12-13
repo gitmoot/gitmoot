@@ -211,18 +211,27 @@ func (w jobWorker) prepareNativeReviewWorktreeForRunner(ctx context.Context, job
 	cleanup := func() {
 		_ = client.RemoveWorktreeForce(context.WithoutCancel(ctx), path)
 	}
-	payload.WorktreePath = path
-	payload.ReadOnlyWorktree = true
-	payload.ReadOnlySeat = true
-	if note := workflow.ReadOnlyWorktreeContextNote(checkout); note != "" {
-		payload.Instructions += note
-	}
-	encoded, err := json.Marshal(payload)
-	if err != nil {
-		cleanup()
-		return payload, err
-	}
-	written, err := w.Store.UpdateJobPayloadAtGeneration(ctx, job.ID, string(encoded), job.LifecycleGeneration)
+	note := workflow.ReadOnlyWorktreeContextNote(checkout)
+	gen := job.LifecycleGeneration
+	var writtenPayload workflow.JobPayload
+	written, err := w.Store.ModifyJobPayload(ctx, job.ID, db.ModifyJobPayloadOptions{AtGeneration: &gen}, func(current db.Job) (string, bool, error) {
+		p, err := workflow.DecodeJobPayload(current)
+		if err != nil {
+			return "", false, err
+		}
+		p.WorktreePath = path
+		p.ReadOnlyWorktree = true
+		p.ReadOnlySeat = true
+		if note != "" {
+			p.Instructions += note
+		}
+		encoded, err := json.Marshal(p)
+		if err != nil {
+			return "", false, err
+		}
+		writtenPayload = p
+		return string(encoded), true, nil
+	})
 	if err != nil {
 		cleanup()
 		return payload, err
@@ -231,6 +240,7 @@ func (w jobWorker) prepareNativeReviewWorktreeForRunner(ctx context.Context, job
 		cleanup()
 		return payload, fmt.Errorf("native review job %s advanced while allocating its exact-head worktree", job.ID)
 	}
+	payload = writtenPayload
 	_ = w.Store.AddJobEvent(ctx, db.JobEvent{
 		JobID:   job.ID,
 		Kind:    "review_worktree_allocated_exact_head",
@@ -715,12 +725,19 @@ func (w jobWorker) resyncReviewHeadForRunner(ctx context.Context, job db.Job, pa
 // prose. Giving it a structured form needs a JobPayload field plus the consumer
 // that reads it, outside this seam; #1561 ask 3 stays open for that.
 func (w jobWorker) persistReviewHead(ctx context.Context, job db.Job, payload workflow.JobPayload, head string) error {
-	payload.HeadSHA = head
-	encoded, err := json.Marshal(payload)
-	if err != nil {
-		return err
-	}
-	return w.Store.UpdateJobPayload(ctx, job.ID, string(encoded))
+	_, err := w.Store.ModifyJobPayload(ctx, job.ID, db.ModifyJobPayloadOptions{}, func(current db.Job) (string, bool, error) {
+		p, err := workflow.DecodeJobPayload(current)
+		if err != nil {
+			return "", false, err
+		}
+		p.HeadSHA = head
+		encoded, err := json.Marshal(p)
+		if err != nil {
+			return "", false, err
+		}
+		return string(encoded), true, nil
+	})
+	return err
 }
 
 // resolveDaemonStartRepo resolves the repo record that `daemon start/run --repo

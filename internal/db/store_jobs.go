@@ -1730,6 +1730,7 @@ func (s *Store) TransitionClaimedRunningJobPayloadWithEvent(ctx context.Context,
 }
 
 func (s *Store) transitionJobStatePayloadAtGeneration(ctx context.Context, id string, from string, fromGeneration int64, runner *JobRunner, to string, payload string, event JobEvent, additionalEvents ...JobEvent) (bool, error) {
+	s.runBeforeJobPayloadWrite(id)
 	ctx, releaseLifecycle, fenceErr := s.AcquireJobLifecycle(ctx)
 	if fenceErr != nil {
 		return false, fenceErr
@@ -2161,7 +2162,12 @@ func (s *Store) TransitionJobStatePayloadWithEventAndTaskTransition(ctx context.
 
 }
 
+// UpdateJobPayload unconditionally replaces a job's whole payload without a
+// compare-and-swap. Callers that read, modify one or more fields, and write
+// back MUST use ModifyJobPayload so concurrent field updates are not lost
+// (#3071).
 func (s *Store) UpdateJobPayload(ctx context.Context, id string, payload string) error {
+	s.runBeforeJobPayloadWrite(id)
 	ctx, releaseLifecycle, fenceErr := s.AcquireJobLifecycle(ctx)
 	if fenceErr != nil {
 		return fenceErr
@@ -2338,6 +2344,7 @@ var routeCapHeldReviewSQL = `r.state = 'queued' AND r.type = 'review' AND ` + re
 // every projection column it feeds, while the job is queued at atGeneration
 // and clause holds, and records event, if any, in the same transaction.
 func (s *Store) rerouteQueuedJob(ctx context.Context, id string, payload string, atGeneration int64, event *JobEvent, clause string, clauseArgs []any) (bool, error) {
+	s.runBeforeJobPayloadWrite(id)
 	ctx, releaseLifecycle, fenceErr := s.AcquireJobLifecycle(ctx)
 	if fenceErr != nil {
 		return false, fenceErr
@@ -2416,7 +2423,11 @@ func (s *Store) RecordQueuedJobEventIfPayloadUnchanged(ctx context.Context, id s
 	return inserted == 1, err
 }
 
+// UpdateJobPayloadAtGeneration unconditionally replaces a job's whole payload
+// at atGeneration without comparing the prior payload bytes. Callers that
+// read-modify-write MUST use ModifyJobPayload with AtGeneration set (#3071).
 func (s *Store) UpdateJobPayloadAtGeneration(ctx context.Context, id string, payload string, atGeneration int64) (bool, error) {
+	s.runBeforeJobPayloadWrite(id)
 	ctx, releaseLifecycle, fenceErr := s.AcquireJobLifecycle(ctx)
 	if fenceErr != nil {
 		return false, fenceErr
@@ -2448,6 +2459,10 @@ func (s *Store) UpdateJobPayloadAtGeneration(ctx context.Context, id string, pay
 
 }
 
+// UpdateJobPayloadAndStateWithEvent unconditionally replaces a job's whole
+// payload and state and appends event. It is intended for whole-payload
+// replacements (no prior read-modify-write); read-modify-write transitions
+// MUST use ModifyJobPayloadAndTransitionWithEvent (#3071).
 func (s *Store) UpdateJobPayloadAndStateWithEvent(ctx context.Context, id string, payload string, state string, event JobEvent) error {
 	ctx, releaseLifecycle, fenceErr := s.AcquireJobLifecycle(ctx)
 	if fenceErr != nil {
@@ -2487,6 +2502,244 @@ func (s *Store) UpdateJobPayloadAndStateWithEvent(ctx context.Context, id string
 	}
 	return tx.Commit()
 
+}
+
+// ErrJobPayloadCASExhausted is returned by ModifyJobPayload and
+// ModifyJobPayloadAndTransitionWithEvent when bounded compare-and-swap retries
+// are exhausted because concurrent writers kept changing the payload.
+var ErrJobPayloadCASExhausted = errors.New("job payload compare-and-swap retries exhausted")
+
+const defaultJobPayloadCASAttempts = 8
+
+// ModifyJobPayloadOptions configures a compare-and-swap read-modify-write of a
+// job's payload (#3071).
+//
+// A missing job follows the predicates: with AtGeneration or RequireState set
+// it is one more way the job is no longer the one the caller saw, so it
+// returns (false, nil); with neither set it is an error (sql.ErrNoRows),
+// matching UpdateJobPayload's refusal to write a job that does not exist.
+type ModifyJobPayloadOptions struct {
+	// AtGeneration, when non-nil, requires lifecycle_generation = *AtGeneration.
+	// A generation mismatch returns (false, nil) with the row untouched.
+	AtGeneration *int64
+	// RequireState, when non-empty, requires state = RequireState.
+	// A state mismatch returns (false, nil) with the row untouched.
+	RequireState string
+	// MaxAttempts bounds the CAS retry loop. Zero defaults to 8.
+	MaxAttempts int
+}
+
+// ModifyJobPayload performs a bounded compare-and-swap read-modify-write of
+// job id's payload (#3071). On each attempt it reads the current row, calls
+// modify(current) to compute the next payload, and writes with
+// `AND payload IS ?` plus any generation/state predicates in opts. If another
+// writer modified the payload between the read and the write, ModifyJobPayload
+// re-reads and re-applies modify up to MaxAttempts times.
+//
+// Returns (true, nil) when the write committed, (false, nil) when modify
+// returned write=false or a generation/state predicate did not match, and
+// (false, ErrJobPayloadCASExhausted) when all attempts lost the payload CAS.
+func (s *Store) ModifyJobPayload(ctx context.Context, id string, opts ModifyJobPayloadOptions, modify func(current Job) (next string, write bool, err error)) (bool, error) {
+	maxAttempts := opts.MaxAttempts
+	if maxAttempts <= 0 {
+		maxAttempts = defaultJobPayloadCASAttempts
+	}
+	predicated := opts.AtGeneration != nil || opts.RequireState != ""
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		current, err := s.GetJob(ctx, id)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) && predicated {
+				return false, nil
+			}
+			return false, err
+		}
+		if opts.AtGeneration != nil && current.LifecycleGeneration != *opts.AtGeneration {
+			return false, nil
+		}
+		if opts.RequireState != "" && current.State != opts.RequireState {
+			return false, nil
+		}
+		next, write, err := modify(current)
+		if err != nil {
+			return false, err
+		}
+		if !write {
+			return false, nil
+		}
+		written, err := s.updateJobPayloadIfUnchanged(ctx, id, current.Payload, next, opts)
+		if err != nil {
+			return false, err
+		}
+		if written {
+			return true, nil
+		}
+	}
+	if predicated {
+		current, err := s.GetJob(ctx, id)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return false, nil
+			}
+			return false, err
+		}
+		if (opts.AtGeneration != nil && current.LifecycleGeneration != *opts.AtGeneration) ||
+			(opts.RequireState != "" && current.State != opts.RequireState) {
+			return false, nil
+		}
+	}
+	return false, fmt.Errorf("%w: job %s after %d attempts", ErrJobPayloadCASExhausted, id, maxAttempts)
+}
+
+func (s *Store) updateJobPayloadIfUnchanged(ctx context.Context, id string, expected string, payload string, opts ModifyJobPayloadOptions) (bool, error) {
+	s.runBeforeJobPayloadWrite(id)
+	ctx, releaseLifecycle, fenceErr := s.AcquireJobLifecycle(ctx)
+	if fenceErr != nil {
+		return false, fenceErr
+	}
+	defer releaseLifecycle()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	projection := jobProjectionFromPayload(payload)
+	query := `UPDATE jobs SET payload = ?, payload_rev = payload_rev + 1, model = COALESCE(NULLIF(?, ''), model), result_hash = ?, repo = ?, root_id = ?, pull_request = ?, blocker_retry_at = ?, blocker_suggested_action = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND workflow_id = ?`
+	args := []any{payload, jobModel(projection), jobResultHashFromPayload(payload), projection.Repo, jobRootID(id, projection), projection.PullRequest, projection.BlockerRetryAt,
+		projection.BlockerSuggestedAction, id, projection.WorkflowID}
+	if opts.AtGeneration != nil {
+		query += ` AND lifecycle_generation = ?`
+		args = append(args, *opts.AtGeneration)
+	}
+	if opts.RequireState != "" {
+		query += ` AND state = ?`
+		args = append(args, opts.RequireState)
+	}
+	query += queuedPayloadUnchangedClause
+	args = append(args, expected)
+	result, err := tx.ExecContext(ctx, query, args...)
+	if err != nil {
+		return false, err
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	if affected == 0 {
+		if err := rejectWorkflowIDMismatch(ctx, tx, id, projection.WorkflowID); err != nil {
+			return false, err
+		}
+		return false, nil
+	}
+	return true, tx.Commit()
+}
+
+// ModifyJobPayloadAndTransitionWithEvent atomically updates job id's payload
+// (guarded by a compare-and-swap on the payload read), transitions its state
+// from `from` to `to`, bumps lifecycle_generation per bumpLifecycleGenerationSQL,
+// appends event (and additionalEvents), and resolves any awaited review facts
+// in a single transaction (#3071).
+func (s *Store) ModifyJobPayloadAndTransitionWithEvent(ctx context.Context, id string, from string, to string, opts ModifyJobPayloadOptions, event JobEvent, modify func(current Job) (next string, write bool, err error), additionalEvents ...JobEvent) (bool, error) {
+	maxAttempts := opts.MaxAttempts
+	if maxAttempts <= 0 {
+		maxAttempts = defaultJobPayloadCASAttempts
+	}
+	opts.RequireState = from
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		current, err := s.GetJob(ctx, id)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return false, nil
+			}
+			return false, err
+		}
+		if current.State != from {
+			return false, nil
+		}
+		if opts.AtGeneration != nil && current.LifecycleGeneration != *opts.AtGeneration {
+			return false, nil
+		}
+		next, write, err := modify(current)
+		if err != nil {
+			return false, err
+		}
+		if !write {
+			return false, nil
+		}
+		transitioned, err := s.transitionJobStatePayloadIfUnchanged(ctx, id, from, to, current.Payload, next, opts.AtGeneration, event, additionalEvents...)
+		if err != nil {
+			return false, err
+		}
+		if transitioned {
+			return true, nil
+		}
+	}
+	current, err := s.GetJob(ctx, id)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		return false, err
+	}
+	if current.State != from || (opts.AtGeneration != nil && current.LifecycleGeneration != *opts.AtGeneration) {
+		return false, nil
+	}
+	return false, fmt.Errorf("%w: job %s after %d attempts", ErrJobPayloadCASExhausted, id, maxAttempts)
+}
+
+func (s *Store) transitionJobStatePayloadIfUnchanged(ctx context.Context, id string, from string, to string, expected string, payload string, atGeneration *int64, event JobEvent, additionalEvents ...JobEvent) (bool, error) {
+	s.runBeforeJobPayloadWrite(id)
+	ctx, releaseLifecycle, fenceErr := s.AcquireJobLifecycle(ctx)
+	if fenceErr != nil {
+		return false, fenceErr
+	}
+	defer releaseLifecycle()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	projection := jobProjectionFromPayload(payload)
+	query := `UPDATE jobs SET state = ?, ` + bumpLifecycleGenerationSQL + `, payload = ?, payload_rev = payload_rev + 1, model = COALESCE(NULLIF(?, ''), model), result_hash = ?, repo = ?, root_id = ?, pull_request = ?, blocker_retry_at = ?, blocker_suggested_action = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND state = ? AND workflow_id = ?`
+	args := []any{to, to, payload, jobModel(projection), jobResultHashFromPayload(payload), projection.Repo, jobRootID(id, projection), projection.PullRequest, projection.BlockerRetryAt,
+		projection.BlockerSuggestedAction, id, from, projection.WorkflowID}
+	if atGeneration != nil {
+		query += ` AND lifecycle_generation = ?`
+		args = append(args, *atGeneration)
+	}
+	query += queuedPayloadUnchangedClause
+	args = append(args, expected)
+	result, err := tx.ExecContext(ctx, query, args...)
+	if err != nil {
+		return false, err
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	if affected == 0 {
+		if err := rejectWorkflowIDMismatch(ctx, tx, id, projection.WorkflowID); err != nil {
+			return false, err
+		}
+		return false, nil
+	}
+	if event.JobID == "" {
+		event.JobID = id
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO job_events(job_id, kind, message) VALUES (?, ?, ?)`, event.JobID, event.Kind, event.Message); err != nil {
+		return false, err
+	}
+	for _, additional := range additionalEvents {
+		if additional.JobID == "" {
+			additional.JobID = id
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO job_events(job_id, kind, message) VALUES (?, ?, ?)`, additional.JobID, additional.Kind, additional.Message); err != nil {
+			return false, err
+		}
+	}
+	if err := resolveStoredAwaitedReviewFactTx(ctx, tx, id, to, s.blockingSeverityFor, time.Now().UTC()); err != nil {
+		return false, err
+	}
+	return true, tx.Commit()
 }
 
 type queryRower interface {

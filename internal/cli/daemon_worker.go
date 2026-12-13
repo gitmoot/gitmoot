@@ -581,19 +581,37 @@ func (w jobWorker) run(ctx context.Context, job db.Job) (returnErr error) {
 		defer func() { returnErr = errors.Join(returnErr, stop()) }()
 	}
 	if sourceOnly && !payload.ReadOnlySeat {
-		payload.ReadOnlySeat = true
-		encoded, encodeErr := json.Marshal(payload)
-		if encodeErr != nil {
-			return encodeErr
-		}
-		updated, updateErr := w.Store.UpdateJobPayloadAtGeneration(ctx, job.ID, string(encoded), job.LifecycleGeneration)
+		gen := job.LifecycleGeneration
+		var writtenPayload string
+		var written workflow.JobPayload
+		var alreadySet bool
+		updated, updateErr := w.Store.ModifyJobPayload(ctx, job.ID, db.ModifyJobPayloadOptions{AtGeneration: &gen}, func(current db.Job) (string, bool, error) {
+			p, err := workflow.DecodeJobPayload(current)
+			if err != nil {
+				return "", false, err
+			}
+			if p.ReadOnlySeat {
+				alreadySet = true
+				writtenPayload, written = current.Payload, p
+				return "", false, nil
+			}
+			p.ReadOnlySeat = true
+			encoded, encodeErr := json.Marshal(p)
+			if encodeErr != nil {
+				return "", false, encodeErr
+			}
+			writtenPayload, written = string(encoded), p
+			return writtenPayload, true, nil
+		})
 		if updateErr != nil {
 			return updateErr
 		}
-		if !updated {
+		if !updated && !alreadySet {
 			return nil
 		}
-		job.Payload = string(encoded)
+		// Both views take the stored bytes, concurrent writers' fields included.
+		payload = written
+		job.Payload = writtenPayload
 	}
 	dbAgent, err := w.lookupAgent(ctx, job.Agent)
 	if err != nil {
