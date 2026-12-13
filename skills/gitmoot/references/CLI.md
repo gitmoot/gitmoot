@@ -454,6 +454,8 @@ Usage of dashboard:
     	home directory to use instead of the current user's home
   -json
     	write the snapshot as JSON
+  -pprof-addr string
+    	with --web, off by default; if set (use a loopback addr, e.g. 127.0.0.1:6061) serve net/http/pprof on it for live diagnostics (#3073)
   -web
     	serve the read-only web dashboard (reviewers, PRs, runs, campaigns) until interrupted
 ```
