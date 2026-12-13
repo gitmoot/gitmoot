@@ -35,7 +35,7 @@ import (
 // read-only (it never mutates workflow state) and is never invoked from the
 // daemon path — it is a foreground `gitmoot dashboard --web` server that blocks
 // until interrupted (SIGINT/SIGTERM).
-func runDashboardWeb(home, addr string, stdout, stderr io.Writer) int {
+func runDashboardWeb(home, addr, pprofAddr string, stdout, stderr io.Writer) int {
 	if _, err := initializedPaths(home); err != nil {
 		fmt.Fprintf(stderr, "dashboard: %v\n", err)
 		return 1
@@ -56,6 +56,9 @@ func runDashboardWeb(home, addr string, stdout, stderr io.Writer) int {
 	srv := &http.Server{Handler: newDashboardWebHandler(ds)}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if pprofAddr != "" {
+		defer startDaemonPprofServer(ctx, pprofAddr, stdout)()
+	}
 	// /api/health serves the worktree-usage block from this background
 	// inspection; it lives exactly as long as the server.
 	ds.startWorktreeRefresher()

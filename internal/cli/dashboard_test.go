@@ -160,23 +160,23 @@ func TestDashboardWebReturnsBeforeTheSnapshot(t *testing.T) {
 	home := dashboardTestHome(t)
 	original := runDashboardWebFn
 	t.Cleanup(func() { runDashboardWebFn = original })
-	var calledHome, calledAddr string
+	var calledHome, calledAddr, calledPprof string
 	calls := 0
-	runDashboardWebFn = func(home, addr string, stdout, stderr io.Writer) int {
+	runDashboardWebFn = func(home, addr, pprofAddr string, stdout, stderr io.Writer) int {
 		calls++
-		calledHome, calledAddr = home, addr
+		calledHome, calledAddr, calledPprof = home, addr, pprofAddr
 		return 7
 	}
 	var stdout, stderr bytes.Buffer
-	code := Run([]string{"dashboard", "--home", home, "--web", "--addr", "127.0.0.1:0"}, &stdout, &stderr)
+	code := Run([]string{"dashboard", "--home", home, "--web", "--addr", "127.0.0.1:0", "--pprof-addr", "127.0.0.1:6061"}, &stdout, &stderr)
 	if calls != 1 {
 		t.Fatalf("--web took the snapshot path instead of returning early: calls=%d stdout=%q", calls, stdout.String())
 	}
 	if code != 7 {
 		t.Fatalf("Run returned %d, want the web server's own %d: the branch must RETURN, not fall through", code, 7)
 	}
-	if calledHome != home || calledAddr != "127.0.0.1:0" {
-		t.Fatalf("web server received home=%q addr=%q, want %q and 127.0.0.1:0", calledHome, calledAddr, home)
+	if calledHome != home || calledAddr != "127.0.0.1:0" || calledPprof != "127.0.0.1:6061" {
+		t.Fatalf("web server received home=%q addr=%q pprof=%q, want %q, 127.0.0.1:0 and 127.0.0.1:6061", calledHome, calledAddr, calledPprof, home)
 	}
 	if stdout.Len() != 0 {
 		t.Fatalf("the one-shot snapshot ran anyway and wrote %d bytes", stdout.Len())
