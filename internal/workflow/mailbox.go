@@ -1205,10 +1205,16 @@ func (m Mailbox) run(ctx context.Context, jobID string, agent runtime.Agent, ada
 	if err != nil {
 		return AgentResult{}, err
 	}
-	// A retried job must never carry a previous run's crash report (#806):
-	// reset before this run's deliveries so every payload persist below — a
-	// success terminal included — writes fresh diagnostics state.
-	payload.FailureDiagnostics = nil
+	// A retried job must never carry a previous run's crash report (#806).
+	// The payload saves below re-apply only their own fields to the stored
+	// payload (#3071), so the reset is persisted here, once, rather than
+	// riding along with whichever save happens to run first.
+	if payload.FailureDiagnostics != nil {
+		payload.FailureDiagnostics = nil
+		if err := m.modifyPayload(ctx, job.ID, func(p *JobPayload) { p.FailureDiagnostics = nil }); err != nil {
+			return AgentResult{}, err
+		}
+	}
 
 	if claimed {
 		if job.State != string(JobRunning) {
@@ -1308,11 +1314,7 @@ func (m Mailbox) run(ctx context.Context, jobID string, agent runtime.Agent, ada
 		// failing terminally (#495). Persist the malformed output and emit the
 		// malformed_output event once, preserving the existing event semantics, then
 		// loop the (previously single) repair re-ask.
-		if err := m.modifyPayload(ctx, job.ID, func(p *JobPayload) {
-			p.RawOutputs = append([]string(nil), payload.RawOutputs...)
-			p.ExecutedModel = payload.ExecutedModel
-			p.PlanMode = payload.PlanMode
-		}); err != nil {
+		if err := m.modifyPayload(ctx, job.ID, func(p *JobPayload) { p.applyRunFields(payload) }); err != nil {
 			return AgentResult{}, err
 		}
 		if err := m.addEvent(ctx, job.ID, "malformed_output", parseErr.Error()); err != nil {
@@ -1386,11 +1388,7 @@ func (m Mailbox) run(ctx context.Context, jobID string, agent runtime.Agent, ada
 				}
 				break
 			}
-			if err := m.modifyPayload(ctx, job.ID, func(p *JobPayload) {
-				p.RawOutputs = append([]string(nil), payload.RawOutputs...)
-				p.ExecutedModel = payload.ExecutedModel
-				p.PlanMode = payload.PlanMode
-			}); err != nil {
+			if err := m.modifyPayload(ctx, job.ID, func(p *JobPayload) { p.applyRunFields(payload) }); err != nil {
 				return AgentResult{}, err
 			}
 			if identicalRetry {
@@ -1444,15 +1442,7 @@ func (m Mailbox) run(ctx context.Context, jobID string, agent runtime.Agent, ada
 		payload.ResultChecks = mandatoryFailed
 		summary := SummarizeResultChecks(mandatoryFailed)
 		_ = m.addEvent(ctx, job.ID, ResultChecksFailedEventKind, summary)
-		if err := m.modifyPayload(ctx, job.ID, func(p *JobPayload) {
-			p.RawOutputs = append([]string(nil), payload.RawOutputs...)
-			p.ExecutedModel = payload.ExecutedModel
-			p.PlanMode = payload.PlanMode
-			p.ResultRepair = payload.ResultRepair
-			p.Result = payload.Result
-			p.ReviewNoExecution = payload.ReviewNoExecution
-			p.ResultChecks = append([]ResultCheck(nil), payload.ResultChecks...)
-		}); err != nil {
+		if err := m.modifyPayload(ctx, job.ID, func(p *JobPayload) { p.applyRunFields(payload) }); err != nil {
 			return AgentResult{}, err
 		}
 		if err := m.fail(ctx, job.ID, "result checks failed: "+summary); err != nil {
@@ -1488,15 +1478,7 @@ func (m Mailbox) run(ctx context.Context, jobID string, agent runtime.Agent, ada
 				// Persist the payload (carrying ResultChecks + Result) BEFORE failing so
 				// the job-detail surface shows exactly which checks failed, then map the
 				// audit failure onto the terminal contract-violation path via m.fail.
-				if err := m.modifyPayload(ctx, job.ID, func(p *JobPayload) {
-					p.RawOutputs = append([]string(nil), payload.RawOutputs...)
-					p.ExecutedModel = payload.ExecutedModel
-					p.PlanMode = payload.PlanMode
-					p.ResultRepair = payload.ResultRepair
-					p.Result = payload.Result
-					p.ReviewNoExecution = payload.ReviewNoExecution
-					p.ResultChecks = append([]ResultCheck(nil), payload.ResultChecks...)
-				}); err != nil {
+				if err := m.modifyPayload(ctx, job.ID, func(p *JobPayload) { p.applyRunFields(payload) }); err != nil {
 					return AgentResult{}, err
 				}
 				if err := m.fail(ctx, job.ID, "result checks failed: "+summary); err != nil {
@@ -1965,6 +1947,19 @@ func (m Mailbox) savePayload(ctx context.Context, jobID string, payload JobPaylo
 		return err
 	}
 	return m.store.UpdateJobPayload(ctx, jobID, encoded)
+}
+
+// applyRunFields copies the fields Mailbox.Run owns for the current run onto
+// a freshly read payload, so each run save writes the same set (#3071).
+func (p *JobPayload) applyRunFields(run JobPayload) {
+	p.RawOutputs = append([]string(nil), run.RawOutputs...)
+	p.ExecutedModel = run.ExecutedModel
+	p.PlanMode = run.PlanMode
+	p.ResultRepair = run.ResultRepair
+	p.Result = run.Result
+	p.ReviewNoExecution = run.ReviewNoExecution
+	p.ResultChecks = append([]ResultCheck(nil), run.ResultChecks...)
+	p.FailureDiagnostics = run.FailureDiagnostics
 }
 
 // modifyPayload performs a compare-and-swap read-modify-write of jobID's

@@ -2513,6 +2513,11 @@ const defaultJobPayloadCASAttempts = 8
 
 // ModifyJobPayloadOptions configures a compare-and-swap read-modify-write of a
 // job's payload (#3071).
+//
+// A missing job follows the predicates: with AtGeneration or RequireState set
+// it is one more way the job is no longer the one the caller saw, so it
+// returns (false, nil); with neither set it is an error (sql.ErrNoRows),
+// matching UpdateJobPayload's refusal to write a job that does not exist.
 type ModifyJobPayloadOptions struct {
 	// AtGeneration, when non-nil, requires lifecycle_generation = *AtGeneration.
 	// A generation mismatch returns (false, nil) with the row untouched.
