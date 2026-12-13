@@ -1719,11 +1719,11 @@ func (d Daemon) validate() error {
 // *db.Store). It exists purely so a counting fake can pin the once-per-poll fetch
 // property in tests; production always threads the real *db.Store.
 type reviewJobLister interface {
-	ListReviewJobsForRepoPoll(ctx context.Context, repo string) ([]db.Job, error)
+	ListReviewJobsForPullPoll(ctx context.Context, repo string, pull int64) ([]db.Job, error)
 }
 
-// reviewJobsMemo fetches the repo's review-job list AT MOST ONCE per PollOnce and
-// shares that snapshot across the poll's review-job consumers
+// reviewJobsMemo fetches each pull request's review-job list AT MOST ONCE per
+// PollOnce and shares that snapshot across the poll's review-job consumers
 // (pullRequestWorkflowRouting, supersedeStaleReviewJobs, reconcileReviewingPullRequest).
 // Those consumers previously each ran ListJobsByType("review") per open PR — up to
 // ~2× per PR — re-decoding every review payload each time (#619). The list is a
@@ -1733,26 +1733,35 @@ type reviewJobLister interface {
 // failed fetch is returned and left unset so a later consumer re-fetches (in practice
 // a fetch error aborts the whole poll). Lazy: a poll that reaches no consumer fetches
 // nothing. Consumed only on the synchronous poll goroutine, so it needs no locking.
+//
+// The list is per pull request (#3073) because every consumer matches
+// payload.pull_request against the one PR it is handling: a repo-wide list read
+// and held the repo's whole review history on every poll (190 MB of payload for
+// one repository on the live store), which was the daemon's peak memory.
 type reviewJobsMemo struct {
-	store    reviewJobLister
-	repo     string
-	snapshot *reviewJobSnapshot
+	store     reviewJobLister
+	repo      string
+	snapshots map[int64]*reviewJobSnapshot
 	// lifecycleRuns records the head each PR's workflow lifecycle already ran at in
 	// THIS poll. It is not part of the snapshot: it is the one fact that makes the
 	// snapshot's staleness harmless, without re-fetching it.
 	lifecycleRuns map[int64]string
 }
 
-func (m *reviewJobsMemo) get(ctx context.Context) (*reviewJobSnapshot, error) {
-	if m.snapshot != nil {
-		return m.snapshot, nil
+func (m *reviewJobsMemo) get(ctx context.Context, pull int64) (*reviewJobSnapshot, error) {
+	if snapshot, ok := m.snapshots[pull]; ok {
+		return snapshot, nil
 	}
-	jobs, err := m.store.ListReviewJobsForRepoPoll(ctx, m.repo)
+	jobs, err := m.store.ListReviewJobsForPullPoll(ctx, m.repo, pull)
 	if err != nil {
 		return nil, err
 	}
-	m.snapshot = newReviewJobSnapshot(jobs)
-	return m.snapshot, nil
+	if m.snapshots == nil {
+		m.snapshots = map[int64]*reviewJobSnapshot{}
+	}
+	snapshot := newReviewJobSnapshot(jobs)
+	m.snapshots[pull] = snapshot
+	return snapshot, nil
 }
 
 // reviewJobSnapshot is one poll's review-job list with each payload decoded at most
@@ -1761,11 +1770,14 @@ func (m *reviewJobsMemo) get(ctx context.Context) (*reviewJobSnapshot, error) {
 // open PRs x every review job on the host in JSON decodes. On the live store (10,158
 // review jobs, 169 MB of payload) that was 59% of daemon CPU, in
 // pullRequestWorkflowRouting alone. The list is now also scoped to the polled repo
-// (see db.ListReviewJobsForRepoPoll); every consumer requires payload.repo to equal
-// it, so no consumer can observe the rows that dropped out.
+// and pull request (see db.ListReviewJobsForPullPoll); every consumer requires
+// payload.repo and payload.pull_request to equal them, so no consumer can observe
+// the rows that dropped out.
 //
-// Decoding is lazy per job, so each consumer still reaches exactly the jobs, and
-// therefore the first malformed payload, it reached before. The cached value is
+// Decoding is lazy per job, so each consumer still reaches exactly the jobs of its
+// pull request, and therefore the first malformed payload among them, it reached
+// before. A malformed row of ANOTHER pull request no longer fails this PR's poll; a
+// row the projection could not parse (empty repo) is still in every list. The cached value is
 // the decode of the snapshot's payload text, which is what every consumer decoded
 // before too: a job advanced mid-poll was never re-read. Consumers must treat the
 // returned payload as read-only; its slices and pointers are shared.
@@ -1838,11 +1850,11 @@ var newReviewJobsMemo = func(store reviewJobLister, repo string) *reviewJobsMemo
 // threaded (the PollOnce path), and otherwise fetches fresh from the store. The nil
 // case covers standalone/test calls to a single consumer, which fetch exactly as they
 // did before the per-poll memo (#619).
-func (d Daemon) reviewJobs(ctx context.Context, memo *reviewJobsMemo) (*reviewJobSnapshot, error) {
+func (d Daemon) reviewJobs(ctx context.Context, memo *reviewJobsMemo, pull int64) (*reviewJobSnapshot, error) {
 	if memo != nil {
-		return memo.get(ctx)
+		return memo.get(ctx, pull)
 	}
-	jobs, err := d.Store.ListReviewJobsForRepoPoll(ctx, d.Repo.FullName())
+	jobs, err := d.Store.ListReviewJobsForPullPoll(ctx, d.Repo.FullName(), pull)
 	if err != nil {
 		return nil, err
 	}
@@ -1873,10 +1885,10 @@ type pullRequestRouting struct {
 }
 
 func (d Daemon) pullRequestWorkflowRouting(ctx context.Context, pull github.PullRequest, memo *reviewJobsMemo) (pullRequestRouting, error) {
-	// Only review jobs are inspected below; ListReviewJobsForRepoPoll filters in SQL so this
+	// Only review jobs are inspected below; ListReviewJobsForPullPoll filters in SQL so this
 	// poll path stops materializing every non-review job's payload (#619). The list is
-	// shared across the poll's review-job consumers via memo (fetched once per poll).
-	snapshot, err := d.reviewJobs(ctx, memo)
+	// shared across the poll's review-job consumers via memo (fetched once per PR per poll).
+	snapshot, err := d.reviewJobs(ctx, memo, pull.Number)
 	if err != nil {
 		return pullRequestRouting{}, err
 	}
@@ -2079,10 +2091,10 @@ func (d Daemon) handlePullRequestWorkflow(ctx context.Context, pull github.PullR
 }
 
 func (d Daemon) supersedeStaleReviewJobs(ctx context.Context, pull github.PullRequest, memo *reviewJobsMemo) error {
-	// Only review jobs can be superseded here; ListReviewJobsForRepoPoll filters in SQL so this
+	// Only review jobs can be superseded here; ListReviewJobsForPullPoll filters in SQL so this
 	// poll path stops materializing every non-review job's payload (#619). The list is
-	// shared across the poll's review-job consumers via memo (fetched once per poll).
-	snapshot, err := d.reviewJobs(ctx, memo)
+	// shared across the poll's review-job consumers via memo (fetched once per PR per poll).
+	snapshot, err := d.reviewJobs(ctx, memo, pull.Number)
 	if err != nil {
 		return err
 	}
@@ -2531,7 +2543,7 @@ func (d Daemon) lookupReadyPullRequestTask(ctx context.Context, pull github.Pull
 	if err != nil {
 		return db.Task{}, err
 	}
-	snapshot, err := d.reviewJobs(ctx, memo)
+	snapshot, err := d.reviewJobs(ctx, memo, pull.Number)
 	if err != nil {
 		return db.Task{}, err
 	}
@@ -2638,10 +2650,10 @@ func (d Daemon) reconcileReviewingPullRequest(ctx context.Context, pull github.P
 	if task.State != string(workflow.TaskReviewing) {
 		return nil
 	}
-	// Only review jobs advance the reviewing PR here; ListReviewJobsForRepoPoll filters in SQL
+	// Only review jobs advance the reviewing PR here; ListReviewJobsForPullPoll filters in SQL
 	// so this poll path stops materializing every non-review job's payload (#619). The
-	// list is shared across the poll's review-job consumers via memo (once per poll).
-	snapshot, err := d.reviewJobs(ctx, memo)
+	// list is shared across the poll's review-job consumers via memo (once per PR per poll).
+	snapshot, err := d.reviewJobs(ctx, memo, pull.Number)
 	if err != nil {
 		return err
 	}

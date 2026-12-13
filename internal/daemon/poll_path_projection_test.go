@@ -4,8 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"strings"
-	"sync/atomic"
+	"sync"
 	"testing"
 
 	"github.com/gitmoot/gitmoot/internal/db"
@@ -78,26 +79,32 @@ func reviewPull(headSHA string) github.PullRequest {
 	}
 }
 
-// countingReviewLister wraps a real *db.Store and counts ListReviewJobsForRepoPoll calls,
-// delegating so the query still returns the real rows. It backs
-// TestPollOnceFetchesReviewJobsOncePerPoll's proof that PollOnce's reviewJobsMemo
-// fetches the review-job list once per poll, not once (or ~2×) per open PR.
+// countingReviewLister wraps a real *db.Store and counts ListReviewJobsForPullPoll calls
+// per pull request, delegating so the query still returns the real rows. It backs
+// TestPollOnceFetchesReviewJobsOncePerPullPerPoll's proof that PollOnce's reviewJobsMemo
+// fetches each PR's review-job list once per poll, not once per consumer.
 type countingReviewLister struct {
 	inner *db.Store
-	calls int32
+	mu    sync.Mutex
+	calls map[int64]int
 }
 
-func (c *countingReviewLister) ListReviewJobsForRepoPoll(ctx context.Context, repo string) ([]db.Job, error) {
-	atomic.AddInt32(&c.calls, 1)
-	return c.inner.ListReviewJobsForRepoPoll(ctx, repo)
+func (c *countingReviewLister) ListReviewJobsForPullPoll(ctx context.Context, repo string, pull int64) ([]db.Job, error) {
+	c.mu.Lock()
+	if c.calls == nil {
+		c.calls = map[int64]int{}
+	}
+	c.calls[pull]++
+	c.mu.Unlock()
+	return c.inner.ListReviewJobsForPullPoll(ctx, repo, pull)
 }
 
-// TestPollOnceFetchesReviewJobsOncePerPoll pins FIX-F (#620 review): PollOnce fetches
-// the review-job list AT MOST ONCE per poll and shares that snapshot across every open
-// PR's review-job consumers, instead of re-running ListJobsByType("review") per PR. A
-// regression that dropped the per-poll memo (fetching per consumer/per PR) fires the
-// counting lister once per PR and trips the assert.
-func TestPollOnceFetchesReviewJobsOncePerPoll(t *testing.T) {
+// TestPollOnceFetchesReviewJobsOncePerPullPerPoll pins FIX-F (#620 review), scoped per
+// pull request by #3073: PollOnce fetches each open PR's review-job list AT MOST ONCE
+// per poll and shares it across that PR's review-job consumers. A regression that
+// dropped the per-poll memo fires the counting lister once per consumer and trips the
+// assert.
+func TestPollOnceFetchesReviewJobsOncePerPullPerPoll(t *testing.T) {
 	ctx := context.Background()
 	store := testStore(t)
 	repo := github.Repository{Owner: "gitmoot", Name: "gitmoot"}
@@ -142,8 +149,14 @@ func TestPollOnceFetchesReviewJobsOncePerPoll(t *testing.T) {
 	if err := (Daemon{Repo: repo, Store: store, GitHub: client}).PollOnce(ctx); err != nil {
 		t.Fatalf("PollOnce returned error: %v", err)
 	}
-	if got := atomic.LoadInt32(&counter.calls); got != 1 {
-		t.Fatalf("ListReviewJobsForRepoPoll ran %d times across %d PRs, want 1 (memoized once per poll)", got, len(pulls))
+	want := map[int64]int{}
+	for _, pull := range pulls {
+		want[pull.Number] = 1
+	}
+	counter.mu.Lock()
+	defer counter.mu.Unlock()
+	if !reflect.DeepEqual(counter.calls, want) {
+		t.Fatalf("ListReviewJobsForPullPoll calls per PR = %v, want %v (memoized once per PR per poll)", counter.calls, want)
 	}
 }
 
