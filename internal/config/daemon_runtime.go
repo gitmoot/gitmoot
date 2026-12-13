@@ -2,7 +2,6 @@ package config
 
 import (
 	"fmt"
-	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -84,7 +83,7 @@ type DaemonRuntimeConfig struct {
 // every worker tick and for every job it dispatches. DaemonRuntimeConfig
 // holds only values, so a shared parse needs no copy.
 func LoadDaemonRuntimeConfig(paths Paths) (DaemonRuntimeConfig, error) {
-	content, err := os.ReadFile(paths.ConfigFile)
+	content, err := readConfigFile(paths.ConfigFile)
 	if err != nil {
 		return DaemonRuntimeConfig{}, err
 	}

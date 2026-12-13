@@ -189,7 +189,7 @@ func DefaultRemoteExecConfig() RemoteExecConfig {
 // set, and dispatch surfaces it as a job failure rather than ever falling
 // back silently.
 func LoadRemoteExecConfig(paths Paths) (RemoteExecConfig, error) {
-	content, err := os.ReadFile(paths.ConfigFile)
+	content, err := readConfigFile(paths.ConfigFile)
 	if err != nil {
 		return RemoteExecConfig{}, err
 	}

@@ -48,7 +48,7 @@ func DefaultOrchestratePolicy() OrchestratePolicy {
 }
 
 func LoadOrchestratePolicy(paths Paths) (OrchestratePolicy, error) {
-	content, err := os.ReadFile(paths.ConfigFile)
+	content, err := readConfigFile(paths.ConfigFile)
 	if err != nil {
 		return OrchestratePolicy{}, err
 	}
@@ -948,7 +948,7 @@ func equalOptionalString(a, b *string) bool {
 // fields continue to load; the joined parse error still lets strict callers
 // reject the file.
 func LoadReviewConfig(paths Paths) (ReviewConfig, error) {
-	content, err := os.ReadFile(paths.ConfigFile)
+	content, err := readConfigFile(paths.ConfigFile)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return ReviewConfig{Global: DefaultReviewPolicy(), repos: map[string]reviewPolicyOverride{}}, nil

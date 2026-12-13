@@ -20,7 +20,7 @@ type AgentType struct {
 }
 
 func LoadAgentTypes(paths Paths) (map[string]AgentType, error) {
-	content, err := os.ReadFile(paths.ConfigFile)
+	content, err := readConfigFile(paths.ConfigFile)
 	if err != nil {
 		return nil, err
 	}
@@ -107,6 +107,7 @@ func saveAgentType(paths Paths, entry AgentType, write func(string, []byte) erro
 	}
 	applyAgentTypeDefaults(&entry)
 	types[entry.Name] = entry
+	// An edit reads the file itself, never the shared read cache.
 	content, err := os.ReadFile(paths.ConfigFile)
 	if err != nil {
 		return err

@@ -121,7 +121,7 @@ func worktreeRootsOverlap(a, b string) bool {
 
 // readConfigContent returns the config file's text, or "" when it does not exist.
 func readConfigContent(paths Paths) (string, error) {
-	content, err := os.ReadFile(paths.ConfigFile)
+	content, err := readConfigFile(paths.ConfigFile)
 	if os.IsNotExist(err) {
 		return "", nil
 	}

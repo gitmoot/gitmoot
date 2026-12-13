@@ -3,7 +3,6 @@ package config
 import (
 	"fmt"
 	"net"
-	"os"
 	"path/filepath"
 	"strings"
 )
@@ -68,7 +67,7 @@ func DefaultCredentialsConfig() CredentialsConfig {
 
 // LoadCredentialsConfig parses the optional [credentials] section.
 func LoadCredentialsConfig(paths Paths) (CredentialsConfig, error) {
-	content, err := os.ReadFile(paths.ConfigFile)
+	content, err := readConfigFile(paths.ConfigFile)
 	if err != nil {
 		return CredentialsConfig{}, err
 	}

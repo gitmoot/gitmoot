@@ -2,7 +2,6 @@ package config
 
 import (
 	"fmt"
-	"os"
 	"strconv"
 	"strings"
 )
@@ -52,7 +51,7 @@ func (p AdmissionPolicy) Enabled() bool {
 }
 
 func LoadAdmissionPolicy(paths Paths) (AdmissionPolicy, error) {
-	content, err := os.ReadFile(paths.ConfigFile)
+	content, err := readConfigFile(paths.ConfigFile)
 	if err != nil {
 		return AdmissionPolicy{}, err
 	}

@@ -71,7 +71,7 @@ func ValidateHubListen(raw string) (netip.AddrPort, error) {
 // keys, an invalid listen address and a malformed [hub header are refused.
 func LoadHubConfig(paths Paths) (HubConfig, error) {
 	var cfg HubConfig
-	content, err := os.ReadFile(paths.ConfigFile)
+	content, err := readConfigFile(paths.ConfigFile)
 	if errors.Is(err, os.ErrNotExist) {
 		return cfg, nil
 	}

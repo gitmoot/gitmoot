@@ -20,7 +20,7 @@ type WorkflowLifecyclePolicy struct {
 // duration.
 func LoadWorkflowLifecycle(paths Paths) (WorkflowLifecyclePolicy, error) {
 	policy := WorkflowLifecyclePolicy{AutoSettleAfter: DefaultWorkflowAutoSettleAfter}
-	content, err := os.ReadFile(paths.ConfigFile)
+	content, err := readConfigFile(paths.ConfigFile)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return policy, nil

@@ -60,7 +60,7 @@ func DefaultDiskGuardPolicy() DiskGuardPolicy {
 // configuration keeps the guard enabled with conservative defaults.
 func LoadDiskGuardPolicy(paths Paths) (DiskGuardPolicy, error) {
 	policy := DefaultDiskGuardPolicy()
-	content, err := os.ReadFile(paths.ConfigFile)
+	content, err := readConfigFile(paths.ConfigFile)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return policy, nil

@@ -28,7 +28,7 @@ func LoadToolCache(paths Paths) (ToolCachePolicy, error) {
 		return ToolCachePolicy{}, err
 	}
 	policy := ToolCachePolicy{Enabled: true, Dir: defaultDir}
-	content, err := os.ReadFile(paths.ConfigFile)
+	content, err := readConfigFile(paths.ConfigFile)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return policy, nil

@@ -42,7 +42,7 @@ const DefaultResultChecksMode = ResultChecksWarn
 // yield the documented default (warn). A present-but-invalid value is rejected so
 // a typo surfaces loudly rather than silently disabling the audit.
 func LoadResultChecksMode(paths Paths) (ResultChecksMode, error) {
-	content, err := os.ReadFile(paths.ConfigFile)
+	content, err := readConfigFile(paths.ConfigFile)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return DefaultResultChecksMode, nil
