@@ -2,7 +2,6 @@ package config
 
 import (
 	"fmt"
-	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -112,7 +111,7 @@ func (c MergeGateConfig) For(repo string) MergeGatePolicy {
 // It reuses the same naive line-scanner shape as LoadRepoConcurrency /
 // LoadAdmissionPolicy. Unrelated sections are ignored.
 func LoadMergeGatePolicy(paths Paths) (MergeGateConfig, error) {
-	content, err := os.ReadFile(paths.ConfigFile)
+	content, err := readConfigFile(paths.ConfigFile)
 	if err != nil {
 		return MergeGateConfig{}, err
 	}

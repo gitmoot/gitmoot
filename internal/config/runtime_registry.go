@@ -2,7 +2,6 @@ package config
 
 import (
 	"fmt"
-	"os"
 	"strings"
 )
 
@@ -46,7 +45,7 @@ type RuntimeOverride struct {
 // returned in first-seen order; a repeated [runtimes.<name>] merges into the same
 // override (last key wins), matching how the other loaders treat duplicate keys.
 func LoadRuntimeOverrides(paths Paths) ([]RuntimeOverride, error) {
-	content, err := os.ReadFile(paths.ConfigFile)
+	content, err := readConfigFile(paths.ConfigFile)
 	if err != nil {
 		return nil, err
 	}

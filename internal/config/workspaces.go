@@ -55,7 +55,7 @@ func DefaultWorkspacesPolicy() WorkspacesPolicy {
 // [workspaces header are refused, so a typo cannot silently lift a cost cap.
 func LoadWorkspacesPolicy(paths Paths) (WorkspacesPolicy, error) {
 	policy := DefaultWorkspacesPolicy()
-	content, err := os.ReadFile(paths.ConfigFile)
+	content, err := readConfigFile(paths.ConfigFile)
 	if errors.Is(err, os.ErrNotExist) {
 		return policy, nil
 	}
@@ -229,7 +229,7 @@ func (c RepoWorkspaces) For(repo string) (RepoWorkspace, error) {
 // Unknown keys are ignored, as in the other per-repository tables.
 func LoadRepoWorkspaces(paths Paths) (RepoWorkspaces, error) {
 	cfg := RepoWorkspaces{repos: map[string]repoWorkspaceEntry{}}
-	content, err := os.ReadFile(paths.ConfigFile)
+	content, err := readConfigFile(paths.ConfigFile)
 	if errors.Is(err, os.ErrNotExist) {
 		return cfg, nil
 	}

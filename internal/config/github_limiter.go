@@ -2,7 +2,6 @@ package config
 
 import (
 	"fmt"
-	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -66,7 +65,7 @@ func DefaultGitHubLimiterPolicy() GitHubLimiterPolicy {
 // when the section is absent (so a config with no [github] block is byte-identical
 // except for the invisible secondary-limit backoff).
 func LoadGitHubLimiterPolicy(paths Paths) (GitHubLimiterPolicy, error) {
-	content, err := os.ReadFile(paths.ConfigFile)
+	content, err := readConfigFile(paths.ConfigFile)
 	if err != nil {
 		return GitHubLimiterPolicy{}, err
 	}

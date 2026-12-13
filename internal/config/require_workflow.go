@@ -2,7 +2,6 @@ package config
 
 import (
 	"fmt"
-	"os"
 	"strconv"
 	"strings"
 )
@@ -56,7 +55,7 @@ func applyRequireWorkflowOverride(p *RequireWorkflowPolicy, o requireWorkflowOve
 // LoadRequireWorkflow parses [workflow] and flat [repos."owner/repo"] keys.
 // The loader is deliberately independent from other [workflow] scanners.
 func LoadRequireWorkflow(paths Paths) (RequireWorkflowConfig, error) {
-	content, err := os.ReadFile(paths.ConfigFile)
+	content, err := readConfigFile(paths.ConfigFile)
 	if err != nil {
 		return RequireWorkflowConfig{}, err
 	}

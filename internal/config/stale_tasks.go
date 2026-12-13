@@ -17,7 +17,7 @@ const (
 // absent, empty, zero, negative, or unparseable value disables it. Only an
 // explicit positive Go duration opts a repository daemon into the sweep.
 func LoadPlannedTaskTTL(paths Paths) (time.Duration, error) {
-	content, err := os.ReadFile(paths.ConfigFile)
+	content, err := readConfigFile(paths.ConfigFile)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return 0, nil
@@ -61,7 +61,7 @@ func LoadPlannedTaskTTL(paths Paths) (time.Duration, error) {
 // Omitted or empty uses seven days, exactly "0" disables reconciliation, and
 // every other value must be a non-negative Go duration.
 func LoadStaleTaskTTL(paths Paths) (time.Duration, error) {
-	content, err := os.ReadFile(paths.ConfigFile)
+	content, err := readConfigFile(paths.ConfigFile)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return DefaultStaleTaskTTL, nil
@@ -121,7 +121,7 @@ func LoadStaleTaskTTL(paths Paths) (time.Duration, error) {
 // empty uses the default, exactly "0" disables the TTL reclaim pass, and every
 // other value must be a non-negative Go duration.
 func LoadDelegationWorktreeTTL(paths Paths) (time.Duration, error) {
-	content, err := os.ReadFile(paths.ConfigFile)
+	content, err := readConfigFile(paths.ConfigFile)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return DefaultDelegationWorktreeTTL, nil

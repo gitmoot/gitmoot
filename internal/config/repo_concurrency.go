@@ -2,7 +2,6 @@ package config
 
 import (
 	"fmt"
-	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -42,7 +41,7 @@ type RepoConcurrency struct {
 // sections (agents.*, admission, …) are ignored; a repo name contains
 // a '/', so the section key is the TOML quoted-key form repos."owner/repo".
 func LoadRepoConcurrency(paths Paths) ([]RepoConcurrency, error) {
-	content, err := os.ReadFile(paths.ConfigFile)
+	content, err := readConfigFile(paths.ConfigFile)
 	if err != nil {
 		return nil, err
 	}

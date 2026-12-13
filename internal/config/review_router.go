@@ -90,7 +90,7 @@ func validateProviderQualifiedModel(model string) error {
 // error rather than silently turning off reviews or falling back to defaults.
 func LoadReviewRouterSettings(paths Paths) (ReviewRouterSettings, error) {
 	settings := DefaultReviewRouterSettings()
-	content, err := os.ReadFile(paths.ConfigFile)
+	content, err := readConfigFile(paths.ConfigFile)
 	if os.IsNotExist(err) {
 		return settings, nil
 	}

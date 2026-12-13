@@ -189,7 +189,7 @@ func (c OrgConfig) Path(name string) []string {
 // been configured; any other IO or parse error is intentionally returned so the
 // enqueue resolver can fail closed.
 func LoadOrg(paths Paths) (OrgConfig, error) {
-	content, err := os.ReadFile(paths.ConfigFile)
+	content, err := readConfigFile(paths.ConfigFile)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return OrgConfig{roles: map[string]OrgRole{}}, nil

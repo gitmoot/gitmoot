@@ -35,7 +35,7 @@ func (c ClientConfig) Enabled() bool { return c.Hub != "" }
 // LoadClientConfig reads [client]. A missing file or section is not a client.
 func LoadClientConfig(paths Paths) (ClientConfig, error) {
 	var cfg ClientConfig
-	content, err := os.ReadFile(paths.ConfigFile)
+	content, err := readConfigFile(paths.ConfigFile)
 	if errors.Is(err, os.ErrNotExist) {
 		return cfg, nil
 	}

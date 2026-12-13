@@ -56,7 +56,7 @@ type cleanupBudgetSection struct {
 // whole file: a cap must never be read past an unreadable boundary.
 func LoadCleanupBudget(paths Paths) (CleanupBudgetConfig, error) {
 	cfg := CleanupBudgetConfig{repos: map[string]*CleanupBudget{}}
-	content, err := os.ReadFile(paths.ConfigFile)
+	content, err := readConfigFile(paths.ConfigFile)
 	if os.IsNotExist(err) {
 		return cfg, nil
 	}

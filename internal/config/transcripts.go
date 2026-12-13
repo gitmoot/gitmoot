@@ -1,7 +1,6 @@
 package config
 
 import (
-	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -34,7 +33,7 @@ func DefaultTranscriptsConfig() TranscriptsConfig {
 // falls back to the safe defaults; retention can never be configured below 24h.
 func LoadTranscriptsConfig(paths Paths) TranscriptsConfig {
 	fallback := DefaultTranscriptsConfig()
-	content, err := os.ReadFile(paths.ConfigFile)
+	content, err := readConfigFile(paths.ConfigFile)
 	if err != nil {
 		return fallback
 	}

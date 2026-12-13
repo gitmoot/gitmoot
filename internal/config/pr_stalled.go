@@ -58,7 +58,7 @@ func (p PRStalledPolicy) Covers(repo string) bool {
 // malformed [pr_stalled header, so a typo cannot silently change thresholds.
 func LoadPRStalledPolicy(paths Paths) (PRStalledPolicy, error) {
 	policy := DefaultPRStalledPolicy()
-	content, err := os.ReadFile(paths.ConfigFile)
+	content, err := readConfigFile(paths.ConfigFile)
 	if errors.Is(err, os.ErrNotExist) {
 		return policy, nil
 	}
