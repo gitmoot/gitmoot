@@ -137,25 +137,26 @@ func remoteReviewCapacityWaitCause(cause error, sandboxd bool) bool {
 // it removes the hold and the wait start, so a later retry of this job waits
 // against a fresh bound, and records how long the review waited.
 func (w jobWorker) clearRemoteReviewCapWait(ctx context.Context, job db.Job, provider string) {
-	latest, err := w.Store.GetJob(ctx, job.ID)
-	if err != nil || latest.LifecycleGeneration != job.LifecycleGeneration {
-		return
-	}
-	payload, err := daemonJobPayload(latest)
-	if err != nil || strings.TrimSpace(payload.RemoteCapWaitSince) == "" {
-		return
-	}
+	gen := job.LifecycleGeneration
 	waited := ""
-	if since, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(payload.RemoteCapWaitSince)); err == nil {
-		waited = " after waiting " + remoteReviewCapWaitNow().Sub(since).Round(time.Second).String()
-	}
-	payload.RemoteCapWaitSince = ""
-	payload.BlockerRetryAt = ""
-	encoded, err := json.Marshal(payload)
-	if err != nil {
-		return
-	}
-	if updated, err := w.Store.UpdateJobPayloadAtGeneration(ctx, job.ID, string(encoded), job.LifecycleGeneration); err != nil || !updated {
+	updated, err := w.Store.ModifyJobPayload(ctx, job.ID, db.ModifyJobPayloadOptions{AtGeneration: &gen}, func(latest db.Job) (string, bool, error) {
+		payload, err := workflow.DecodeJobPayload(latest)
+		if err != nil || strings.TrimSpace(payload.RemoteCapWaitSince) == "" {
+			return "", false, nil
+		}
+		waited = ""
+		if since, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(payload.RemoteCapWaitSince)); err == nil {
+			waited = " after waiting " + remoteReviewCapWaitNow().Sub(since).Round(time.Second).String()
+		}
+		payload.RemoteCapWaitSince = ""
+		payload.BlockerRetryAt = ""
+		encoded, err := json.Marshal(payload)
+		if err != nil {
+			return "", false, err
+		}
+		return string(encoded), true, nil
+	})
+	if err != nil || !updated {
 		return
 	}
 	_, _ = w.Store.AddJobEventAtGeneration(ctx, db.JobEvent{JobID: job.ID, Kind: remoteReviewCapAdmittedEventKind,

@@ -33,6 +33,31 @@ type Store struct {
 	// worktreeRefScans counts full ListJobWorktreeRefs reads (#2691); see
 	// WorktreeRefScansForTest.
 	worktreeRefScans atomic.Int64
+	// beforeJobPayloadWrite is an optional per-store test hook fired right
+	// before a job payload UPDATE transaction starts (#3071).
+	beforeJobPayloadWrite atomic.Pointer[func(jobID string)]
+}
+
+// SetBeforeJobPayloadWriteForTest installs a per-store hook that runs right
+// before a job payload UPDATE transaction begins. Passing nil clears it.
+func (s *Store) SetBeforeJobPayloadWriteForTest(fn func(jobID string)) {
+	if s == nil {
+		return
+	}
+	if fn == nil {
+		s.beforeJobPayloadWrite.Store(nil)
+		return
+	}
+	s.beforeJobPayloadWrite.Store(&fn)
+}
+
+func (s *Store) runBeforeJobPayloadWrite(jobID string) {
+	if s == nil {
+		return
+	}
+	if fn := s.beforeJobPayloadWrite.Load(); fn != nil && *fn != nil {
+		(*fn)(jobID)
+	}
 }
 
 // SetReviewBlockingSeverity installs the repository review-severity policy

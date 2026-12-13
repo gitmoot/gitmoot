@@ -147,9 +147,12 @@ func (m Mailbox) salvagePartialReviewFindings(ctx context.Context, job db.Job, p
 		Findings: findings,
 	}
 	normalizeResultFindings(payload.Result)
+	salvagedResult := payload.Result
 	writeCtx, cancel := terminalWriteContext(ctx)
 	defer cancel()
-	if err := m.savePayload(writeCtx, job.ID, *payload); err != nil {
+	if err := m.modifyPayload(writeCtx, job.ID, func(p *JobPayload) {
+		p.Result = salvagedResult
+	}); err != nil {
 		_ = m.addEvent(ctx, job.ID, "review_findings_salvage_failed",
 			fmt.Sprintf("salvaged %d finding(s) but the payload write failed: %v", len(findings), err))
 		return false

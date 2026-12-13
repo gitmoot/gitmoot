@@ -190,22 +190,32 @@ func (w jobWorker) holdCheckoutContention(ctx context.Context, job db.Job, paylo
 	}
 	retryAt := time.Now().UTC().Add(delay).Format(time.RFC3339Nano)
 	detail := firstLineTrimmed(cause.Error())
-	payload.BlockerClass = string(blockerClassCheckoutContention)
-	payload.BlockerAttempts = attempt
-	payload.BlockerRetryAt = retryAt
-	payload.BlockerSuggestedAction = action
-	// PRE-DELIVERY (#532): this hold trips at the daemon pre-flight, BEFORE Mailbox.Run
-	// delivers a prompt, so the agent never executed — a re-dispatch is a first run with
-	// no side effects to reconcile. Mark it so Mailbox.Run suppresses the slice-F
-	// reconciliation notice (which would otherwise falsely tell the agent a prior
-	// attempt ran and may have pushed branches / opened PRs).
-	payload.BlockerPreDelivery = true
-	encoded, err := json.Marshal(payload)
+	written, err := w.Store.ModifyJobPayload(ctx, job.ID, db.ModifyJobPayloadOptions{RequireState: string(workflow.JobQueued)}, func(current db.Job) (string, bool, error) {
+		p, decodeErr := workflow.DecodeJobPayload(current)
+		if decodeErr != nil {
+			return "", false, decodeErr
+		}
+		p.BlockerClass = string(blockerClassCheckoutContention)
+		p.BlockerAttempts = attempt
+		p.BlockerRetryAt = retryAt
+		p.BlockerSuggestedAction = action
+		// PRE-DELIVERY (#532): this hold trips at the daemon pre-flight, BEFORE Mailbox.Run
+		// delivers a prompt, so the agent never executed — a re-dispatch is a first run with
+		// no side effects to reconcile. Mark it so Mailbox.Run suppresses the slice-F
+		// reconciliation notice (which would otherwise falsely tell the agent a prior
+		// attempt ran and may have pushed branches / opened PRs).
+		p.BlockerPreDelivery = true
+		encoded, encodeErr := json.Marshal(p)
+		if encodeErr != nil {
+			return "", false, encodeErr
+		}
+		return string(encoded), true, nil
+	})
 	if err != nil {
 		return false, err
 	}
-	if err := w.Store.UpdateJobPayload(ctx, job.ID, string(encoded)); err != nil {
-		return false, err
+	if !written {
+		return false, nil
 	}
 	message := fmt.Sprintf("%s: attempt %d/%d, retry at %s: %s",
 		blockerClassCheckoutContention, attempt, maxOperationalBlockerRetries, retryAt, detail)

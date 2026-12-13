@@ -3655,12 +3655,13 @@ func runQueuedJobsForRepoPoolTracked(ctx context.Context, worker jobWorker, limi
 					delete(isolationSkipLogged, job.ID)
 					if !tracker.beginWithin(hostCap, limit, iso.job.ID, jobQueueOrder(iso.job), repoFilter, iso.checkoutKey, iso.runtimeKey) {
 						worker.Admission.Release(iso.job.ID)
-						// Undo the allocation completely: the payload now points at the
-						// isolation worktree being removed, and the job stays queued — a
-						// host-cap or double-dispatch refusal must not strand it on a
-						// reaped path.
-						_ = worker.Store.UpdateJobPayload(context.WithoutCancel(ctx), iso.job.ID, payloadBeforeIsolation)
-						_ = jobGitClient(iso.repoCheckout, iso.runner).RemoveWorktreeForce(context.WithoutCancel(ctx), iso.worktreePath)
+						// Undo only the pool-isolation fields via CAS (#3050/#3071) so any
+						// concurrent writer's fields survive, and remove the worktree only
+						// once the stored row no longer references it.
+						removable, _ := restoreQueuedPoolIsolation(context.WithoutCancel(ctx), worker.Store, iso.job.ID, iso.worktreePath, iso.repoCheckout, payloadBeforeIsolation)
+						if removable {
+							_ = jobGitClient(iso.repoCheckout, iso.runner).RemoveWorktreeForce(context.WithoutCancel(ctx), iso.worktreePath)
+						}
 						continue
 					}
 					deliveryCtx := tracker.trackedJobContext(iso.job.ID, ctx)
@@ -3839,32 +3840,40 @@ func (w jobWorker) allocatePoolIsolationWorktree(ctx context.Context, job db.Job
 	if strings.TrimSpace(path) == "" {
 		return poolIsolatedDispatch{}, false, nil
 	}
-	payload.WorktreePath = path
-	switch strings.TrimSpace(job.Type) {
-	case "ask", "review":
-		payload.ReadOnlySeat = true
-	}
-	// The detached worktree is the COMMITTED TIP of the base ref, so it omits
-	// gitignored paths (e.g. vendored repos/**) and uncommitted working-tree
-	// changes. Point the isolated read-only job at the canonical repo checkout so an
-	// analysis task does not silently report working-tree state as missing (#654),
-	// exactly as read-only delegation fan-out does (engine.go, #394 part 2). Append
-	// to Instructions so the note is carried in the delivered prompt; the reap path
-	// restores payloadBeforeIsolation on a bounce/defer, reverting this too. A blank
-	// checkout path yields "" ⇒ byte-identical (no note).
-	if note := workflow.ReadOnlyWorktreeContextNote(repoRecord.CheckoutPath); note != "" {
-		payload.Instructions += note
-	}
-	encoded, err := json.Marshal(payload)
-	if err != nil {
+	note := workflow.ReadOnlyWorktreeContextNote(repoRecord.CheckoutPath)
+	markReadOnlySeat := strings.TrimSpace(job.Type) == "ask" || strings.TrimSpace(job.Type) == "review"
+	var writtenPayload string
+	if _, err := w.Store.ModifyJobPayload(ctx, job.ID, db.ModifyJobPayloadOptions{}, func(current db.Job) (string, bool, error) {
+		p, err := workflow.DecodeJobPayload(current)
+		if err != nil {
+			return "", false, err
+		}
+		p.WorktreePath = path
+		if markReadOnlySeat {
+			p.ReadOnlySeat = true
+		}
+		// The detached worktree is the COMMITTED TIP of the base ref, so it omits
+		// gitignored paths (e.g. vendored repos/**) and uncommitted working-tree
+		// changes. Point the isolated read-only job at the canonical repo checkout so an
+		// analysis task does not silently report working-tree state as missing (#654),
+		// exactly as read-only delegation fan-out does (engine.go, #394 part 2). Append
+		// to Instructions so the note is carried in the delivered prompt; the reap path
+		// restores the pool-owned fields on a bounce/defer, reverting this too. A blank
+		// checkout path yields "" ⇒ byte-identical (no note).
+		if note != "" {
+			p.Instructions += note
+		}
+		encoded, err := json.Marshal(p)
+		if err != nil {
+			return "", false, err
+		}
+		writtenPayload = string(encoded)
+		return writtenPayload, true, nil
+	}); err != nil {
 		_ = client.RemoveWorktreeForce(context.WithoutCancel(ctx), path)
 		return poolIsolatedDispatch{}, false, err
 	}
-	if err := w.Store.UpdateJobPayload(ctx, job.ID, string(encoded)); err != nil {
-		_ = client.RemoveWorktreeForce(context.WithoutCancel(ctx), path)
-		return poolIsolatedDispatch{}, false, err
-	}
-	job.Payload = string(encoded)
+	job.Payload = writtenPayload
 	return poolIsolatedDispatch{
 		job:          job,
 		checkoutKey:  queuedJobCheckoutKey(ctx, w.Store, job),
