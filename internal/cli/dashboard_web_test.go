@@ -1340,3 +1340,27 @@ func TestWebDataSourceAgentConfig(t *testing.T) {
 		t.Fatalf("nosection-agent Config = %+v, want nil (no section)", none.Config)
 	}
 }
+
+// buildCharts feeds full job rows to buildChartsFromRows through the Go
+// payload decode, so the chart unit tests keep describing jobs as they are
+// stored; ListDashboardChartJobs is the SQL side of the same projection (#3073).
+func buildCharts(jobs []db.Job, days int, now time.Time, runtimeByAgent map[string]string) dashboard.Charts {
+	rows := make([]db.DashboardChartJobRow, 0, len(jobs))
+	for _, j := range jobs {
+		payload, _ := workflow.DecodeJobPayload(j)
+		var ephemeralRuntime string
+		if payload.Ephemeral != nil {
+			ephemeralRuntime = payload.Ephemeral.Runtime
+		}
+		rows = append(rows, db.DashboardChartJobRow{
+			Agent:            j.Agent,
+			State:            j.State,
+			Repo:             payload.Repo,
+			EphemeralRuntime: ephemeralRuntime,
+			InputTokens:      j.InputTokens,
+			OutputTokens:     j.OutputTokens,
+			CreatedAt:        j.CreatedAt,
+		})
+	}
+	return buildChartsFromRows(rows, days, now, runtimeByAgent)
+}

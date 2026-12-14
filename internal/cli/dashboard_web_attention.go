@@ -30,15 +30,24 @@ func (d *webDataSource) Attention(ctx context.Context) (dashboard.Attention, err
 		if err != nil {
 			return err
 		}
-		// Enrich each gate with its job's title/agent/repo/PR/state via one ListJobs
-		// pass.
-		var jobByID map[string]db.Job
+		// Enrich each gate with its job's title/agent/repo/PR/state by fetching
+		// only the gated job IDs without full payloads (#3073).
+		var jobByID map[string]db.DashboardAttentionJobRow
 		if len(gates) > 0 {
-			jobs, jerr := store.ListJobs(ctx)
+			ids := make([]string, 0, len(gates))
+			seen := make(map[string]struct{}, len(gates))
+			for _, g := range gates {
+				if _, ok := seen[g.JobID]; ok {
+					continue
+				}
+				seen[g.JobID] = struct{}{}
+				ids = append(ids, g.JobID)
+			}
+			jobs, jerr := store.ListDashboardAttentionJobs(ctx, ids)
 			if jerr != nil {
 				return jerr
 			}
-			jobByID = make(map[string]db.Job, len(jobs))
+			jobByID = make(map[string]db.DashboardAttentionJobRow, len(jobs))
 			for _, j := range jobs {
 				jobByID[j.ID] = j
 			}
@@ -55,15 +64,18 @@ func (d *webDataSource) Attention(ctx context.Context) (dashboard.Attention, err
 			if !ok || strings.TrimSpace(job.State) != string(workflow.JobBlocked) {
 				continue
 			}
-			payload, _ := workflow.DecodeJobPayload(job)
+			title := firstInstructionLine(job.Instructions)
+			if title == "" {
+				title = job.ID
+			}
 			out.Gates = append(out.Gates, dashboard.AttentionGate{
 				JobID:     g.JobID,
 				Need:      g.Need,
 				CreatedAt: parseJobTimeMillis(g.CreatedAt),
-				Title:     jobTitle(payload, job),
+				Title:     title,
 				Agent:     strings.TrimSpace(job.Agent),
-				Repo:      strings.TrimSpace(payload.Repo),
-				PR:        payload.PullRequest,
+				Repo:      strings.TrimSpace(job.Repo),
+				PR:        job.PullRequest,
 				State:     mapNodeState(job.State),
 			})
 		}

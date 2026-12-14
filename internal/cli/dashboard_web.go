@@ -782,13 +782,13 @@ func (d *webDataSource) Agents(ctx context.Context) ([]dashboard.AgentSummary, e
 		if err != nil {
 			return err
 		}
-		jobs, err := store.ListJobs(ctx)
+		jobs, err := store.ListDashboardAgentJobs(ctx, "")
 		if err != nil {
 			return err
 		}
 
-		// Aggregate per-agent job stats from the single ListJobs pass (shared with
-		// Agent()).
+		// Aggregate per-agent job stats from the payload-free projection (shared
+		// with Agent(), #3073).
 		byAgent := aggregateAgentJobStats(jobs)
 
 		out = make([]dashboard.AgentSummary, 0, len(agents))
@@ -826,7 +826,7 @@ func (d *webDataSource) Agent(ctx context.Context, name string) (dashboard.Agent
 			}
 			return err
 		}
-		jobs, err := store.ListJobs(ctx)
+		jobs, err := store.ListDashboardAgentJobs(ctx, agent.Name)
 		if err != nil {
 			return err
 		}
@@ -900,7 +900,7 @@ func agentConfigInfo(at config.AgentType) *dashboard.AgentConfigInfo {
 // name. It is the single aggregation both Agents() (which walks byAgent for every
 // registered row) and Agent() (which picks one byAgent entry) share, so their
 // counts can never diverge.
-func aggregateAgentJobStats(jobs []db.Job) map[string]*agentJobStat {
+func aggregateAgentJobStats(jobs []db.DashboardAgentJobRow) map[string]*agentJobStat {
 	byAgent := map[string]*agentJobStat{}
 	for _, j := range jobs {
 		name := strings.TrimSpace(j.Agent)
@@ -914,15 +914,16 @@ func aggregateAgentJobStats(jobs []db.Job) map[string]*agentJobStat {
 	return byAgent
 }
 
-// agentJobStat accumulates one agent's job tallies across the ListJobs pass:
-// total jobs, live/terminal counts, and the most-recent update time (epoch ms).
+// agentJobStat accumulates one agent's job tallies across the payload-free
+// job projection: total jobs, live/terminal counts, and the most-recent update
+// time (epoch ms).
 type agentJobStat struct {
 	jobCount, running, succeeded, failed int
 	lastActive                           int64
 }
 
 // observe folds one job's state and update time into the running tally.
-func (s *agentJobStat) observe(job db.Job) {
+func (s *agentJobStat) observe(job db.DashboardAgentJobRow) {
 	s.jobCount++
 	switch mapNodeState(job.State) {
 	case "running":
@@ -1276,11 +1277,11 @@ func sortedSetKeys(set map[string]bool) []string {
 func (d *webDataSource) Charts(ctx context.Context, days int) (dashboard.Charts, error) {
 	out := dashboard.Charts{Days: []dashboard.ChartDay{}, Agents: []dashboard.ChartAgent{}, Repos: []dashboard.ChartRepo{}}
 	err := withStore(d.home, func(store *db.Store) error {
-		jobs, err := store.ListJobs(ctx)
+		jobs, err := store.ListDashboardChartJobs(ctx)
 		if err != nil {
 			return err
 		}
-		out = buildCharts(jobs, days, time.Now().UTC(), agentRuntimeMap(ctx, store))
+		out = buildChartsFromRows(jobs, days, time.Now().UTC(), agentRuntimeMap(ctx, store))
 		return nil
 	})
 	return out, err
@@ -1290,18 +1291,19 @@ func (d *webDataSource) Charts(ctx context.Context, days int) (dashboard.Charts,
 // return an unbounded leaderboard.
 const chartTopN = 12
 
-// buildCharts aggregates a job slice into the Charts contract: a continuous,
-// zero-filled per-day series (oldest->newest), the top-N agents/repos by job
-// count, and range totals. It is pure (now and the agent-runtime map are passed
-// in) so it is unit-tested directly, mirroring summarizeRuns. A job with no
-// parseable CreatedAt has no day bucket and is omitted from the series/totals.
-func buildCharts(jobs []db.Job, days int, now time.Time, runtimeByAgent map[string]string) dashboard.Charts {
+// buildChartsFromRows aggregates a payload-slim job slice into the Charts
+// contract: a continuous, zero-filled per-day series (oldest->newest), the
+// top-N agents/repos by job count, and range totals (#3073). It is pure (now
+// and the agent-runtime map are passed in) so it is unit-tested directly. A job
+// with no parseable CreatedAt has no day bucket and is omitted from the
+// series/totals.
+func buildChartsFromRows(jobs []db.DashboardChartJobRow, days int, now time.Time, runtimeByAgent map[string]string) dashboard.Charts {
 	out := dashboard.Charts{Days: []dashboard.ChartDay{}, Agents: []dashboard.ChartAgent{}, Repos: []dashboard.ChartRepo{}}
 
 	// Resolve each job's UTC day-start from CreatedAt once, tracking the observed
 	// min/max day for the all-history (days==0) window.
 	type jobDay struct {
-		job db.Job
+		job db.DashboardChartJobRow
 		day time.Time
 		ok  bool
 	}
@@ -1355,7 +1357,6 @@ func buildCharts(jobs []db.Job, days int, now time.Time, runtimeByAgent map[stri
 			continue
 		}
 		j := jd.job
-		payload, _ := workflow.DecodeJobPayload(j)
 
 		key := jd.day.Format("2006-01-02")
 		b := dayBuckets[key]
@@ -1393,13 +1394,17 @@ func buildCharts(jobs []db.Job, days int, now time.Time, runtimeByAgent map[stri
 				// Runtime is resolved once (first job seen for the name) via the same
 				// registry+ephemeral-fallback path Jobs() uses; a registered agent's
 				// runtime is stable across its jobs.
-				a = &dashboard.ChartAgent{Name: name, Runtime: resolveJobRuntime(j, payload, runtimeByAgent)}
+				rt := strings.TrimSpace(runtimeByAgent[j.Agent])
+				if rt == "" {
+					rt = strings.TrimSpace(j.EphemeralRuntime)
+				}
+				a = &dashboard.ChartAgent{Name: name, Runtime: rt}
 				agentAgg[name] = a
 			}
 			a.Jobs++
 			a.TokensOut += j.OutputTokens
 		}
-		if repo := strings.TrimSpace(payload.Repo); repo != "" {
+		if repo := strings.TrimSpace(j.Repo); repo != "" {
 			repoAgg[repo]++
 		}
 	}

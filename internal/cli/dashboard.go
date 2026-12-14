@@ -2,7 +2,6 @@ package cli
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -36,13 +35,9 @@ type dashboardSnapshot struct {
 	Worktrees      []dashboardWorktree     `json:"worktrees"`
 	ResourceLocks  []dashboardResourceLock `json:"resource_locks"`
 
-	// jobRows carries per-job rows for the web dashboard's run summary. The
-	// latest-event message it also carried went with the attention grouping the
-	// TUI owned (#1787 review F2). Unexported so --json and the plain renderer
-	// stay byte-stable.
-	jobRows []dashboardJobRow
 	// daemonDetail carries the persisted daemon flags/workdir and a tail of
-	// recent log errors. Unexported for the same reason.
+	// recent log errors. Unexported so --json and the plain renderer stay
+	// byte-stable.
 	daemonDetail dashboardDaemonDetail
 }
 
@@ -53,18 +48,6 @@ type dashboardDaemonDetail struct {
 	WorkDir   string
 	StartedAt string
 	LogErrors []string
-}
-
-// dashboardJobRow is one job as the web dashboard's run summary consumes it.
-//
-// It carried LatestEvent, Repo and PreflightFailed for the attention grouping
-// in the deleted TUI. The only remaining consumer, webDataSource.Runs, projects
-// each row to row.Job and discards everything else, so those three fields were
-// write-only after the deletion and are gone rather than hardened - along with
-// the two per-refresh DB round-trips and the per-job payload unmarshal that
-// existed solely to populate them (#1787 review F2).
-type dashboardJobRow struct {
-	db.Job
 }
 
 type dashboardResourceLock struct {
@@ -280,32 +263,33 @@ func buildDashboardSnapshot(home string, paths config.Paths) (dashboardSnapshot,
 			snapshot.Agents = append(snapshot.Agents, dashboardAgent{Name: agent.Name, Runtime: agent.Runtime, Role: agent.Role, Health: agent.HealthStatus})
 		}
 
-		jobs, err := store.ListJobs(ctx)
+		// Aggregate job counts over a covering index and load only in-flight
+		// (queued/running) rows without full payloads (#3073).
+		stateCounts, err := store.CountDashboardJobsByState(ctx)
 		if err != nil {
 			return err
 		}
-		snapshot.Jobs.Total = len(jobs)
-		// Live "active work" view (#505): reuse the already-loaded jobs slice (no
-		// extra DB round-trip) so a running @agent ask is visible while it runs.
-		snapshot.ActiveJobs = buildDashboardActiveJobs(jobs)
-		for _, job := range jobs {
-			state := job.State
+		for rawState, n := range stateCounts {
+			snapshot.Jobs.Total += n
+			state := rawState
 			if strings.TrimSpace(state) == "" {
 				state = "unknown"
 			}
-			snapshot.Jobs.ByState[state]++
-			snapshot.jobRows = append(snapshot.jobRows, dashboardJobRow{Job: job})
+			snapshot.Jobs.ByState[state] += n
 		}
-		// Newest-first for dashboard run listings (ISO timestamps sort lexically;
-		// id breaks ties deterministically). jobRows is unexported, so the --json
-		// aggregate stays byte-stable.
-		sort.SliceStable(snapshot.jobRows, func(i, j int) bool {
-			a, b := snapshot.jobRows[i], snapshot.jobRows[j]
-			if a.UpdatedAt != b.UpdatedAt {
-				return a.UpdatedAt > b.UpdatedAt
-			}
-			return a.ID > b.ID
-		})
+		activeRows, err := store.ListDashboardSnapshotActiveJobs(ctx)
+		if err != nil {
+			return err
+		}
+		for _, row := range activeRows {
+			snapshot.ActiveJobs = append(snapshot.ActiveJobs, dashboardActiveJob{
+				ID:    row.ID,
+				Agent: row.Agent,
+				Repo:  strings.TrimSpace(row.Repo),
+				Type:  row.Type,
+				State: row.State,
+			})
+		}
 		tasks, err := store.ListTasks(ctx)
 		if err != nil {
 			return err
@@ -332,30 +316,6 @@ func buildDashboardSnapshot(home string, paths config.Paths) (dashboardSnapshot,
 		return dashboardSnapshot{}, err
 	}
 	return snapshot, nil
-}
-
-// buildDashboardActiveJobs projects the already-loaded jobs slice into the live
-// active-work view (#505), keeping only in-flight jobs (queued/running) and
-// excluding terminal rows. The repo is parsed from the job payload (the same
-// shape used elsewhere in the snapshot). It is pure (no store access) so it is
-// unit-tested directly. The result is always non-nil so the --json output is
-// `[]` rather than null when nothing is in flight.
-func buildDashboardActiveJobs(jobs []db.Job) []dashboardActiveJob {
-	active := []dashboardActiveJob{}
-	for _, job := range jobs {
-		if job.State != "queued" && job.State != "running" {
-			continue
-		}
-		entry := dashboardActiveJob{ID: job.ID, Agent: job.Agent, Type: job.Type, State: job.State}
-		var p struct {
-			Repo string `json:"repo"`
-		}
-		if err := json.Unmarshal([]byte(job.Payload), &p); err == nil {
-			entry.Repo = strings.TrimSpace(p.Repo)
-		}
-		active = append(active, entry)
-	}
-	return active
 }
 
 func printDashboardSnapshot(stdout io.Writer, st style.Style, snapshot dashboardSnapshot, home string, all bool) {
