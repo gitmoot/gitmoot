@@ -2221,9 +2221,30 @@ func (m *priorVerdictMemo) render(ctx context.Context, store *db.Store, repo str
 		return nil, 0, ctx.Err()
 	}
 	defer func() { <-list.slot }()
-	keys, payloads, err := store.ReviewJobPayloads(ctx, repo, func(key db.ReviewJobKey) bool {
+	// Each fetched payload is decoded as it is read, so only its rendered
+	// element outlives the visit, never the payload itself (#3073). Agent comes
+	// from the key the need callback saw, read in the same transaction.
+	wantKeys := map[string]db.ReviewJobKey{}
+	fetched := map[string]priorVerdictMemoEntry{}
+	keys, decoded, err := store.ReviewJobPayloads(ctx, repo, func(key db.ReviewJobKey) bool {
 		entry, ok := list.elements[key.ID]
-		return !ok || entry.key != key
+		if ok && entry.key == key {
+			return false
+		}
+		wantKeys[key.ID] = key
+		return true
+	}, func(id, payload string) error {
+		key := wantKeys[id]
+		entry := priorVerdictMemoEntry{key: key}
+		if verdict, ok := priorVerdictFromPayload(key.ID, key.Agent, payload); ok {
+			element, err := json.MarshalIndent(verdict, "    ", "  ")
+			if err != nil {
+				return err
+			}
+			entry.element = element
+		}
+		fetched[id] = entry
+		return nil
 	})
 	if err != nil {
 		return nil, 0, err
@@ -2236,13 +2257,8 @@ func (m *priorVerdictMemo) render(ctx context.Context, store *db.Store, repo str
 	retained := 0
 	for _, key := range keys {
 		entry := list.elements[key.ID]
-		if payload, fetched := payloads[key.ID]; fetched {
-			entry = priorVerdictMemoEntry{key: key}
-			if verdict, ok := priorVerdictFromPayload(key.ID, key.Agent, payload); ok {
-				if entry.element, err = json.MarshalIndent(verdict, "    ", "  "); err != nil {
-					return nil, 0, err
-				}
-			}
+		if visited, ok := fetched[key.ID]; ok {
+			entry = visited
 		}
 		next[key.ID] = entry
 		retained += priorVerdictMemoEntryCost + len(key.ID) + len(entry.element)
@@ -2256,7 +2272,7 @@ func (m *priorVerdictMemo) render(ctx context.Context, store *db.Store, repo str
 		list.elements = nil
 	}
 	body, err := assemblePriorVerdicts(repo, asOf, elements)
-	return body, len(payloads), err
+	return body, decoded, err
 }
 
 // priorVerdictListArray is how MarshalIndent writes an empty Verdicts. No

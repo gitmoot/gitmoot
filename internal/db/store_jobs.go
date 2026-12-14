@@ -812,19 +812,22 @@ type ReviewJobKey struct {
 }
 
 // ReviewJobPayloads lists the review jobs of repo in id order, reading no
-// other job type's rows (#2856), and returns the payload of each job need
-// selects. Both reads share one read transaction, so every payload belongs
-// to the version its key names. Prior-verdict staging runs at every review
-// start and decodes only payloads it has not seen at that key (#2963).
-func (s *Store) ReviewJobPayloads(ctx context.Context, repo string, need func(ReviewJobKey) bool) ([]ReviewJobKey, map[string]string, error) {
+// other job type's rows (#2856), and hands the payload of each job need
+// selects to visit, returning how many it visited. Both reads share one read
+// transaction, so every payload belongs to the version its key names.
+// Prior-verdict staging runs at every review start and decodes only payloads
+// it has not seen at that key (#2963). Payloads are visited one batch at a
+// time and not retained: a cold render of the largest repo used to hold all
+// 192 MB of its review payloads at once (#3073).
+func (s *Store) ReviewJobPayloads(ctx context.Context, repo string, need func(ReviewJobKey) bool, visit func(id, payload string) error) ([]ReviewJobKey, int, error) {
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
-		return nil, nil, err
+		return nil, 0, err
 	}
 	defer func() { _ = tx.Rollback() }()
 	rows, err := tx.QueryContext(ctx, listReviewJobKeysSQL, repo)
 	if err != nil {
-		return nil, nil, err
+		return nil, 0, err
 	}
 	var keys []ReviewJobKey
 	var wanted []string
@@ -832,7 +835,7 @@ func (s *Store) ReviewJobPayloads(ctx context.Context, repo string, need func(Re
 		var key ReviewJobKey
 		if err := rows.Scan(&key.RowID, &key.ID, &key.Agent, &key.PayloadRev); err != nil {
 			_ = rows.Close()
-			return nil, nil, err
+			return nil, 0, err
 		}
 		keys = append(keys, key)
 		if need(key) {
@@ -840,12 +843,12 @@ func (s *Store) ReviewJobPayloads(ctx context.Context, repo string, need func(Re
 		}
 	}
 	if err := rows.Close(); err != nil {
-		return nil, nil, err
+		return nil, 0, err
 	}
 	if err := rows.Err(); err != nil {
-		return nil, nil, err
+		return nil, 0, err
 	}
-	payloads := make(map[string]string, len(wanted))
+	visited := 0
 	for start := 0; start < len(wanted); start += 500 {
 		chunk := wanted[start:min(start+500, len(wanted))]
 		args := make([]any, len(chunk))
@@ -854,24 +857,28 @@ func (s *Store) ReviewJobPayloads(ctx context.Context, repo string, need func(Re
 		}
 		rows, err := tx.QueryContext(ctx, `SELECT id, payload FROM jobs WHERE id IN (?`+strings.Repeat(",?", len(chunk)-1)+`)`, args...)
 		if err != nil {
-			return nil, nil, err
+			return nil, 0, err
 		}
 		for rows.Next() {
 			var id, payload string
 			if err := rows.Scan(&id, &payload); err != nil {
 				_ = rows.Close()
-				return nil, nil, err
+				return nil, 0, err
 			}
-			payloads[id] = payload
+			if err := visit(id, payload); err != nil {
+				_ = rows.Close()
+				return nil, 0, err
+			}
+			visited++
 		}
 		if err := rows.Close(); err != nil {
-			return nil, nil, err
+			return nil, 0, err
 		}
 		if err := rows.Err(); err != nil {
-			return nil, nil, err
+			return nil, 0, err
 		}
 	}
-	return keys, payloads, nil
+	return keys, visited, nil
 }
 
 // ListReviewJobsForPullRequests returns the review jobs of the given pull
