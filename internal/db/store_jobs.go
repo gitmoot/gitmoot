@@ -827,7 +827,9 @@ const reviewJobPayloadBatch = 100
 // and visited after that statement ends, so neither the memory nor the store
 // connection is held for the decode. Each payload is visited with the key of
 // the row version it was read from, which can be newer than the key listed
-// for it; a job gone from the repo's reviews by then is not visited.
+// for it; a job deleted by then is not visited. The batch seeks by id alone:
+// adding the listing's repo/type terms makes SQLite scan the repo's review
+// index once per batch instead (#3204 review).
 func (s *Store) ReviewJobPayloads(ctx context.Context, repo string, need func(ReviewJobKey) bool, visit func(key ReviewJobKey, payload string) error) ([]ReviewJobKey, error) {
 	rows, err := s.db.QueryContext(ctx, listReviewJobKeysSQL, repo)
 	if err != nil {
@@ -859,13 +861,12 @@ func (s *Store) ReviewJobPayloads(ctx context.Context, repo string, need func(Re
 	batch := make([]fetchedPayload, 0, min(len(wanted), reviewJobPayloadBatch))
 	for start := 0; start < len(wanted); start += reviewJobPayloadBatch {
 		chunk := wanted[start:min(start+reviewJobPayloadBatch, len(wanted))]
-		args := make([]any, 0, len(chunk)+1)
-		args = append(args, repo)
-		for _, id := range chunk {
-			args = append(args, id)
+		args := make([]any, len(chunk))
+		for i, id := range chunk {
+			args[i] = id
 		}
 		rows, err := s.db.QueryContext(ctx, `SELECT rowid, id, agent, payload_rev, payload FROM jobs
-			WHERE type = 'review' AND repo = ? AND id IN (?`+strings.Repeat(",?", len(chunk)-1)+`)`, args...)
+			WHERE id IN (?`+strings.Repeat(",?", len(chunk)-1)+`)`, args...)
 		if err != nil {
 			return nil, err
 		}

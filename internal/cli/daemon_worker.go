@@ -2225,10 +2225,16 @@ func (m *priorVerdictMemo) render(ctx context.Context, store *db.Store, repo str
 	// its rendered element outlives the visit, never the payload (#3073). The
 	// entry takes the key of the version that was decoded, so an element and
 	// its key always describe the same payload.
+	// A wanted job that is not visited was deleted after the listing; it gets
+	// an empty entry, never its stale memo element.
+	wanted := map[string]struct{}{}
 	fetched := map[string]priorVerdictMemoEntry{}
 	keys, err := store.ReviewJobPayloads(ctx, repo, func(key db.ReviewJobKey) bool {
-		entry, ok := list.elements[key.ID]
-		return !ok || entry.key != key
+		if entry, ok := list.elements[key.ID]; ok && entry.key == key {
+			return false
+		}
+		wanted[key.ID] = struct{}{}
+		return true
 	}, func(key db.ReviewJobKey, payload string) error {
 		entry := priorVerdictMemoEntry{key: key}
 		if verdict, ok := priorVerdictFromPayload(key.ID, key.Agent, payload); ok {
@@ -2252,8 +2258,8 @@ func (m *priorVerdictMemo) render(ctx context.Context, store *db.Store, repo str
 	retained := 0
 	for _, key := range keys {
 		entry := list.elements[key.ID]
-		if visited, ok := fetched[key.ID]; ok {
-			entry = visited
+		if _, ok := wanted[key.ID]; ok {
+			entry = fetched[key.ID]
 		}
 		next[key.ID] = entry
 		retained += priorVerdictMemoEntryCost + len(key.ID) + len(entry.element)
