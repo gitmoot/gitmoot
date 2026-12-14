@@ -203,7 +203,7 @@ func TestDispatchDiskGuardAggregatesAndRateLimitsEventWriteFailures(t *testing.T
 	}
 
 	for range 2 {
-		if len(diskGuardQueuedDispatch(ctx, worker, jobs)) > 0 {
+		if len(diskGuardQueuedDispatch(ctx, worker, jobs, nil)) > 0 {
 			t.Fatal("dispatch allowed below disk floor")
 		}
 	}

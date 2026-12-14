@@ -228,7 +228,8 @@ func diskGuardPaths(worker jobWorker) (config.Paths, error) {
 // Maintenance and reconciliation remain outside this new-work guard. jobs is
 // one scheduling pass's queue, already scoped to its repo and session by
 // listPendingQueuedJobs (#2735), so every job is the guard's to decide.
-func diskGuardQueuedDispatch(ctx context.Context, worker jobWorker, jobs []db.Job) []db.Job {
+// snapshot is the pass's review configuration; nil reads its own.
+func diskGuardQueuedDispatch(ctx context.Context, worker jobWorker, jobs []db.Job, snapshot *reviewConfigSnapshot) []db.Job {
 	if len(jobs) == 0 {
 		return jobs
 	}
@@ -246,7 +247,7 @@ func diskGuardQueuedDispatch(ctx context.Context, worker jobWorker, jobs []db.Jo
 	if evaluation.allowsDispatch() {
 		clearDiskGuardRefusal(evaluation.Path)
 		if evaluation.reviewsBelowThreshold() {
-			return diskGuardReviewBandDispatch(ctx, worker, jobs, evaluation)
+			return diskGuardReviewBandDispatch(ctx, worker, jobs, evaluation, snapshot)
 		}
 		return jobs
 	}
@@ -352,7 +353,7 @@ func forgeReadRetryable(err error) bool {
 // backend is respected, and a review is switched at most once - except that a
 // refusal for still-pending CI only holds it until blocker_retry_at, after
 // which a later pass switches it again.
-func diskGuardRemoteReviews(ctx context.Context, worker jobWorker, jobs []db.Job, reason string) []db.Job {
+func diskGuardRemoteReviews(ctx context.Context, worker jobWorker, jobs []db.Job, reason string, snapshot *reviewConfigSnapshot) []db.Job {
 	// Cloud E2B, or the [review] remote_provider default (#3095), whose own
 	// dollar cap then bounds the switch. The sandboxd provider is used only by
 	// a job that opted in at request time or whose repository's
@@ -364,13 +365,13 @@ func diskGuardRemoteReviews(ctx context.Context, worker jobWorker, jobs []db.Job
 		return nil
 	}
 	cap := execBackendStoreCap(cfg.ExecBackendCost)
-	// One review config snapshot per scan, so a concurrent edit cannot split
+	// One review config snapshot per pass, so a concurrent edit cannot split
 	// the default across the reviews this scan switches. Unreadable fields
 	// keep E2B for their own scope only.
-	var reviewConfig config.ReviewConfig
-	if paths, err := worker.configPaths(); err == nil {
-		reviewConfig, _ = config.LoadReviewConfig(paths)
+	if snapshot == nil {
+		snapshot = &reviewConfigSnapshot{}
 	}
+	_, reviewConfig, pathsErr := snapshot.load(worker)
 	var allowed []db.Job
 	for _, job := range jobs {
 		if !strings.EqualFold(strings.TrimSpace(job.Type), "review") {
@@ -386,9 +387,14 @@ func diskGuardRemoteReviews(ctx context.Context, worker jobWorker, jobs []db.Job
 			}
 			continue
 		}
-		if worker.reviewChecksRouteEnabled(payload.Repo) {
-			allowed = append(allowed, job)
-			continue
+		// A review its checks routing sends remote passes through. An invalid
+		// routing counts as routed: run refuses it loudly instead of it
+		// waiting as a local review.
+		if pathsErr == nil {
+			if _, enabled, routeErr := reviewChecksRouteFrom(reviewConfig, strings.TrimSpace(payload.Repo)); enabled || routeErr != nil {
+				allowed = append(allowed, job)
+				continue
+			}
 		}
 		if payload.DiskGuardRouteDeclined || payload.PolicyRoutedReview || queuedJobBlockerHeld(job, time.Now().UTC()) {
 			continue

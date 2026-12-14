@@ -114,10 +114,14 @@ func diskGuardAlert(ctx context.Context, worker jobWorker, job db.Job, payload w
 // diskGuardReviewBandDispatch handles free space below remote_reviews_below_bytes
 // but above the dispatch floor: reviews move to the remote backend or wait
 // (with an alert), and every other job dispatches as normal. jobs is one
-// pass's queue, already scoped to its repo and session (#2735).
-func diskGuardReviewBandDispatch(ctx context.Context, worker jobWorker, jobs []db.Job, evaluation diskGuardEvaluation) []db.Job {
+// pass's queue, already scoped to its repo and session (#2735). snapshot is
+// the pass's review configuration; nil reads its own.
+func diskGuardReviewBandDispatch(ctx context.Context, worker jobWorker, jobs []db.Job, evaluation diskGuardEvaluation, snapshot *reviewConfigSnapshot) []db.Job {
+	if snapshot == nil {
+		snapshot = &reviewConfigSnapshot{}
+	}
 	reason := fmt.Sprintf("free space %d bytes is below the review threshold [disk_guard] remote_reviews_below_bytes=%d", evaluation.Usage.FreeBytes, evaluation.Policy.RemoteReviewsBelowBytes)
-	remote := diskGuardRemoteReviews(ctx, worker, jobs, reason)
+	remote := diskGuardRemoteReviews(ctx, worker, jobs, reason, snapshot)
 	routed := make(map[string]bool, len(remote))
 	paths, pathsErr := diskGuardPaths(worker)
 	for _, job := range remote {
@@ -125,7 +129,7 @@ func diskGuardReviewBandDispatch(ctx context.Context, worker jobWorker, jobs []d
 		if err != nil || pathsErr != nil {
 			continue
 		}
-		route, checksRouted, err := loadReviewChecksRoute(paths, payload.Repo)
+		route, checksRouted, err := reviewChecksRouteFrom(snapshot.at(paths), payload.Repo)
 		if err != nil {
 			diskGuardHoldReview(ctx, worker, job, payload, reason, err)
 			continue

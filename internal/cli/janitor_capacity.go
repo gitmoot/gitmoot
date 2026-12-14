@@ -467,8 +467,9 @@ func (a janitorAdmission) expired() string {
 // janitorPressureQueuedDispatch drops the queued jobs janitor pressure holds
 // from a dispatch listing. It runs only on the forDispatch path, so diagnostic
 // listings never start janitor. jobs is already scoped to the pass's repo and
-// session (listPendingQueuedJobs, #2735).
-func janitorPressureQueuedDispatch(ctx context.Context, worker jobWorker, jobs []db.Job) []db.Job {
+// session (listPendingQueuedJobs, #2735). snapshot is the pass's review
+// configuration; nil reads its own.
+func janitorPressureQueuedDispatch(ctx context.Context, worker jobWorker, jobs []db.Job, snapshot *reviewConfigSnapshot) []db.Job {
 	if len(jobs) == 0 {
 		return jobs
 	}
@@ -480,8 +481,11 @@ func janitorPressureQueuedDispatch(ctx context.Context, worker jobWorker, jobs [
 	if !admission.enabled() {
 		return jobs
 	}
+	if snapshot == nil {
+		snapshot = &reviewConfigSnapshot{}
+	}
 	if evaluation, inBand := canonicalReviewWarningBand(paths, admission); inBand {
-		jobs = diskGuardReviewBandDispatch(ctx, worker, jobs, evaluation)
+		jobs = diskGuardReviewBandDispatch(ctx, worker, jobs, evaluation, snapshot)
 	}
 	reasons := map[string]string{}
 	allowed := make([]db.Job, 0, len(jobs))
@@ -496,7 +500,7 @@ func janitorPressureQueuedDispatch(ctx context.Context, worker jobWorker, jobs [
 				// (routeReviewChecks), after this step, so a review queued before
 				// the route existed carries no backend yet. Measure it as the route
 				// will run it, or it is held for local space it never uses (#3042).
-				if route, routed, routeErr := loadReviewChecksRoute(paths, repo); routeErr == nil && routed {
+				if route, routed, routeErr := reviewChecksRouteFrom(snapshot.at(paths), repo); routeErr == nil && routed {
 					sourceOnly = !config.IsSandboxdProvider(route.Provider)
 				} else if backend, remoteConfig, resolveErr := worker.resolveExecutionBackendForJob(job, payload); resolveErr == nil {
 					sourceOnly = backend == execbackend.Remote && !config.IsSandboxdProvider(remoteConfig.Provider)

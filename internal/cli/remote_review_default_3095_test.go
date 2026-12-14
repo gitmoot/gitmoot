@@ -106,7 +106,7 @@ func TestARemoteReviewRequestTakesTheDefaultProviderUnlessItNamesOne(t *testing.
 
 func (f *remoteReviewAdmissionFixture) diskGuardRoute(t *testing.T) workflow.JobPayload {
 	t.Helper()
-	routed := diskGuardRemoteReviews(f.ctx, f.worker, []db.Job{f.job}, "low disk")
+	routed := diskGuardRemoteReviews(f.ctx, f.worker, []db.Job{f.job}, "low disk", nil)
 	if len(routed) != 1 {
 		t.Fatalf("disk guard routed %d reviews, want 1", len(routed))
 	}

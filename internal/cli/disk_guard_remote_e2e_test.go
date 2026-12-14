@@ -138,7 +138,7 @@ func TestADiskRoutedReviewRefusedForPendingCIIsRoutedAgainOnceGreen(t *testing.T
 	}
 
 	// Inside the hold the guard does not switch it again.
-	if routed := diskGuardRemoteReviews(f.ctx, f.worker, []db.Job{job}, "low disk"); len(routed) != 0 {
+	if routed := diskGuardRemoteReviews(f.ctx, f.worker, []db.Job{job}, "low disk", nil); len(routed) != 0 {
 		t.Fatalf("held review switched again inside its hold: %+v", routed)
 	}
 
@@ -158,7 +158,7 @@ func TestADiskRoutedReviewRefusedForPendingCIIsRoutedAgainOnceGreen(t *testing.T
 		{Name: "Go (macos-latest)", Bucket: "pass"},
 		{Name: "Go (ubuntu-latest)", Bucket: "pass"},
 	}
-	routed := diskGuardRemoteReviews(f.ctx, f.worker, []db.Job{job}, "low disk")
+	routed := diskGuardRemoteReviews(f.ctx, f.worker, []db.Job{job}, "low disk", nil)
 	if len(routed) != 1 {
 		t.Fatalf("expired-hold green-CI review was not switched again: %d routed", len(routed))
 	}
@@ -199,7 +199,7 @@ func TestADiskRoutedReviewRefusedForRedCIStaysDeclined(t *testing.T) {
 			if column := diskGuardBlockerRetryAtColumn(t, f, job); column != "" {
 				t.Fatalf("declined review got a retry hold %q", column)
 			}
-			if routed := diskGuardRemoteReviews(f.ctx, f.worker, []db.Job{job}, "low disk"); len(routed) != 0 {
+			if routed := diskGuardRemoteReviews(f.ctx, f.worker, []db.Job{job}, "low disk", nil); len(routed) != 0 {
 				t.Fatal("declined review switched again")
 			}
 		})
