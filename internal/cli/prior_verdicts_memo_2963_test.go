@@ -214,6 +214,13 @@ func TestPriorVerdictMemoForgetsIdleReposPastBudget2963(t *testing.T) {
 	if element := len(memo.lists[scope("acme/a")].elements["review-acme/a"].element); size < element+2*priorVerdictMemoEntryCost {
 		t.Fatalf("a repo of one verdict and one empty job retained %d bytes; want both entries charged above the %d-byte element", size, element)
 	}
+	// The budget bounds real memory only if a retained element holds no more
+	// bytes than it is charged for (#3073).
+	for id, entry := range memo.lists[scope("acme/a")].elements {
+		if cap(entry.element) != len(entry.element) {
+			t.Fatalf("%s retains a %d-byte element in a %d-byte buffer; the budget charges only its length", id, len(entry.element), cap(entry.element))
+		}
+	}
 
 	// Room for one repo: rendering the others forgets all but the last,
 	// except a repo another render is using.

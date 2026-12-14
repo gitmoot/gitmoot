@@ -2242,7 +2242,10 @@ func (m *priorVerdictMemo) render(ctx context.Context, store *db.Store, repo str
 			if err != nil {
 				return err
 			}
-			entry.element = element
+			// MarshalIndent's buffer has twice the compact length as capacity,
+			// so retaining it kept about 1.5 times the bytes the budget charges
+			// (100 MB live under a 64 MB budget, #3073). Keep an exact copy.
+			entry.element = append(make([]byte, 0, len(element)), element...)
 		}
 		fetched[key.ID] = entry
 		return nil
