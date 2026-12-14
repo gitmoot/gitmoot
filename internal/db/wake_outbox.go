@@ -175,7 +175,11 @@ type WakeOutboxObligation struct {
 type WakeOutboxObligationProjection struct {
 	Pending       []WakeOutboxObligation
 	AgedAttempted []WakeOutboxObligation
-	Blocked       []WakeOutboxObligation
+	// Blocked obligations are counted, never delivered, so they carry no
+	// DirectiveBody, MessageBody or MessageSourcePayload: on the live store
+	// they were about 1,090 of 1,160 open rows and 1.6 MB of text read on
+	// every 5 s drain pass (#3208).
+	Blocked []WakeOutboxObligation
 	// Unknown counts blocked obligations without conclusive submission evidence.
 	Unknown int
 }
@@ -590,6 +594,20 @@ func wakeOutboxDirectiveNoteScan(match string) string {
 // keeps the unknown outcome rather than being laundered by an absent check.
 const wakeOutboxDirectiveClass = `source_kind = 'workflow_note' AND coalesce_key LIKE 'directive:%'`
 
+// wakeOutboxBodyStates is true for a row whose obligation a pass acts on
+// (pending or aged attempted). Only those read their message and directive
+// bodies; a blocked obligation is only counted (#3208).
+var wakeOutboxBodyStates = func() string {
+	var quoted []string
+	for _, definition := range wakeOutboxStateDefinitions {
+		switch definition.interpretation {
+		case wakeOutboxStatePendingObligation, wakeOutboxStateAgedAttemptObligation:
+			quoted = append(quoted, "'"+definition.state+"'")
+		}
+	}
+	return "wake_outbox.state IN (" + strings.Join(quoted, ", ") + ")"
+}()
+
 // wakeOutboxObligationQuery projects every obligation, or only targetRole's
 // when it is non-empty.
 func wakeOutboxObligationQuery(attemptedBefore time.Time, targetRole string) (string, []any) {
@@ -613,13 +631,16 @@ SELECT wake_outbox.id, wake_outbox.source_kind, wake_outbox.source_id, target_ro
 		END,
 		CASE
 			WHEN wake_outbox.source_kind != 'workflow_note' OR coalesce_key NOT LIKE 'directive:%' THEN ''
+			WHEN NOT ` + wakeOutboxBodyStates + ` THEN ''
 			ELSE COALESCE((
 				SELECT d.body FROM workflow_notes d
 				WHERE d.id = CAST(wake_outbox.source_id AS INTEGER)
 			), '')
 		END,
 		COALESCE(inbox.id,0), COALESCE(inbox.thread_id,0), COALESCE(inbox.kind,''),
-		COALESCE(inbox.sender,''), COALESCE(inbox.body,''), COALESCE(inbox.source_payload,'')
+		COALESCE(inbox.sender,''),
+		CASE WHEN ` + wakeOutboxBodyStates + ` THEN COALESCE(inbox.body,'') ELSE '' END,
+		CASE WHEN ` + wakeOutboxBodyStates + ` THEN COALESCE(inbox.source_payload,'') ELSE '' END
 FROM wake_outbox
 LEFT JOIN messages inbox ON inbox.source_kind=wake_outbox.source_kind AND inbox.source_id=wake_outbox.source_id AND inbox.recipient=wake_outbox.target_role
 WHERE ` + predicate + `
