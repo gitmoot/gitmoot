@@ -2221,28 +2221,45 @@ func (m *priorVerdictMemo) render(ctx context.Context, store *db.Store, repo str
 		return nil, 0, ctx.Err()
 	}
 	defer func() { <-list.slot }()
-	keys, payloads, err := store.ReviewJobPayloads(ctx, repo, func(key db.ReviewJobKey) bool {
-		entry, ok := list.elements[key.ID]
-		return !ok || entry.key != key
+	// Each fetched payload is decoded as soon as its batch is read, so only
+	// its rendered element outlives the visit, never the payload (#3073). The
+	// entry takes the key of the version that was decoded, so an element and
+	// its key always describe the same payload.
+	// A wanted job that is not visited was deleted after the listing; it gets
+	// an empty entry, never its stale memo element.
+	wanted := map[string]struct{}{}
+	fetched := map[string]priorVerdictMemoEntry{}
+	keys, err := store.ReviewJobPayloads(ctx, repo, func(key db.ReviewJobKey) bool {
+		if entry, ok := list.elements[key.ID]; ok && entry.key == key {
+			return false
+		}
+		wanted[key.ID] = struct{}{}
+		return true
+	}, func(key db.ReviewJobKey, payload string) error {
+		entry := priorVerdictMemoEntry{key: key}
+		if verdict, ok := priorVerdictFromPayload(key.ID, key.Agent, payload); ok {
+			element, err := json.MarshalIndent(verdict, "    ", "  ")
+			if err != nil {
+				return err
+			}
+			entry.element = element
+		}
+		fetched[key.ID] = entry
+		return nil
 	})
 	if err != nil {
 		return nil, 0, err
 	}
-	// The read transaction has ended, so every verdict in the list was
-	// committed at or before as_of.
+	// Every read has ended, so every verdict in the list was committed at or
+	// before as_of.
 	asOf := clock()
 	next := make(map[string]priorVerdictMemoEntry, len(keys))
 	elements := make([][]byte, 0, len(keys))
 	retained := 0
 	for _, key := range keys {
 		entry := list.elements[key.ID]
-		if payload, fetched := payloads[key.ID]; fetched {
-			entry = priorVerdictMemoEntry{key: key}
-			if verdict, ok := priorVerdictFromPayload(key.ID, key.Agent, payload); ok {
-				if entry.element, err = json.MarshalIndent(verdict, "    ", "  "); err != nil {
-					return nil, 0, err
-				}
-			}
+		if _, ok := wanted[key.ID]; ok {
+			entry = fetched[key.ID]
 		}
 		next[key.ID] = entry
 		retained += priorVerdictMemoEntryCost + len(key.ID) + len(entry.element)
@@ -2256,7 +2273,7 @@ func (m *priorVerdictMemo) render(ctx context.Context, store *db.Store, repo str
 		list.elements = nil
 	}
 	body, err := assemblePriorVerdicts(repo, asOf, elements)
-	return body, len(payloads), err
+	return body, len(fetched), err
 }
 
 // priorVerdictListArray is how MarshalIndent writes an empty Verdicts. No

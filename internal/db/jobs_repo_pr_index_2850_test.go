@@ -56,7 +56,7 @@ func TestPullRequestJobAttributionSeeksThePullRequestAfterUpgrade(t *testing.T) 
 		t.Fatalf("PullRequestJobAttribution after upgrade = %+v, %v; want builder / lead / worker", got, err)
 	}
 	// #2856: prior-verdict staging reads only the repo's review rows.
-	reviews, _, err := store.ReviewJobPayloads(ctx, "acme/widget", func(ReviewJobKey) bool { return false })
+	reviews, err := store.ReviewJobPayloads(ctx, "acme/widget", func(ReviewJobKey) bool { return false }, func(ReviewJobKey, string) error { return nil })
 	if err != nil || len(reviews) != 1 || reviews[0].ID != "review-7" {
 		t.Fatalf("ReviewJobPayloads = %+v, %v; want only review-7", reviews, err)
 	}

@@ -66,7 +66,7 @@ func TestPayloadWriteIncrementsRevision2963(t *testing.T) {
 	}
 	revision := func() int64 {
 		t.Helper()
-		keys, _, err := store.ReviewJobPayloads(ctx, "acme/widget", func(ReviewJobKey) bool { return false })
+		keys, err := store.ReviewJobPayloads(ctx, "acme/widget", func(ReviewJobKey) bool { return false }, func(ReviewJobKey, string) error { return nil })
 		if err != nil || len(keys) != 1 {
 			t.Fatalf("keys %v, err %v", keys, err)
 		}

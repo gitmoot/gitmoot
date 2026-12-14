@@ -811,20 +811,29 @@ type ReviewJobKey struct {
 	PayloadRev int64
 }
 
+// reviewJobPayloadBatch bounds how many payloads ReviewJobPayloads holds at
+// once. Review payloads average 25 KB on the live store (4.5 MB at most), so
+// a batch is a few MB rather than a repo's whole history (#3073).
+const reviewJobPayloadBatch = 100
+
 // ReviewJobPayloads lists the review jobs of repo in id order, reading no
-// other job type's rows (#2856), and returns the payload of each job need
-// selects. Both reads share one read transaction, so every payload belongs
-// to the version its key names. Prior-verdict staging runs at every review
-// start and decodes only payloads it has not seen at that key (#2963).
-func (s *Store) ReviewJobPayloads(ctx context.Context, repo string, need func(ReviewJobKey) bool) ([]ReviewJobKey, map[string]string, error) {
-	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+// other job type's rows (#2856), and hands each job need selects to visit
+// with its payload. Prior-verdict staging runs at every review start and
+// decodes only payloads it has not seen at that key (#2963).
+//
+// A cold render used to read every wanted payload of the repo into one map
+// inside one transaction: 192 MB for the largest repo (#3073). Payloads are
+// now read reviewJobPayloadBatch at a time, each batch in its own statement,
+// and visited after that statement ends, so neither the memory nor the store
+// connection is held for the decode. Each payload is visited with the key of
+// the row version it was read from, which can be newer than the key listed
+// for it; a job deleted by then is not visited. The batch seeks by id alone:
+// adding the listing's repo/type terms makes SQLite scan the repo's review
+// index once per batch instead (#3204 review).
+func (s *Store) ReviewJobPayloads(ctx context.Context, repo string, need func(ReviewJobKey) bool, visit func(key ReviewJobKey, payload string) error) ([]ReviewJobKey, error) {
+	rows, err := s.db.QueryContext(ctx, listReviewJobKeysSQL, repo)
 	if err != nil {
-		return nil, nil, err
-	}
-	defer func() { _ = tx.Rollback() }()
-	rows, err := tx.QueryContext(ctx, listReviewJobKeysSQL, repo)
-	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	var keys []ReviewJobKey
 	var wanted []string
@@ -832,7 +841,7 @@ func (s *Store) ReviewJobPayloads(ctx context.Context, repo string, need func(Re
 		var key ReviewJobKey
 		if err := rows.Scan(&key.RowID, &key.ID, &key.Agent, &key.PayloadRev); err != nil {
 			_ = rows.Close()
-			return nil, nil, err
+			return nil, err
 		}
 		keys = append(keys, key)
 		if need(key) {
@@ -840,38 +849,50 @@ func (s *Store) ReviewJobPayloads(ctx context.Context, repo string, need func(Re
 		}
 	}
 	if err := rows.Close(); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	if err := rows.Err(); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	payloads := make(map[string]string, len(wanted))
-	for start := 0; start < len(wanted); start += 500 {
-		chunk := wanted[start:min(start+500, len(wanted))]
+	type fetchedPayload struct {
+		key     ReviewJobKey
+		payload string
+	}
+	batch := make([]fetchedPayload, 0, min(len(wanted), reviewJobPayloadBatch))
+	for start := 0; start < len(wanted); start += reviewJobPayloadBatch {
+		chunk := wanted[start:min(start+reviewJobPayloadBatch, len(wanted))]
 		args := make([]any, len(chunk))
 		for i, id := range chunk {
 			args[i] = id
 		}
-		rows, err := tx.QueryContext(ctx, `SELECT id, payload FROM jobs WHERE id IN (?`+strings.Repeat(",?", len(chunk)-1)+`)`, args...)
+		rows, err := s.db.QueryContext(ctx, `SELECT rowid, id, agent, payload_rev, payload FROM jobs
+			WHERE id IN (?`+strings.Repeat(",?", len(chunk)-1)+`)`, args...)
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
+		batch = batch[:0]
 		for rows.Next() {
-			var id, payload string
-			if err := rows.Scan(&id, &payload); err != nil {
+			var item fetchedPayload
+			if err := rows.Scan(&item.key.RowID, &item.key.ID, &item.key.Agent, &item.key.PayloadRev, &item.payload); err != nil {
 				_ = rows.Close()
-				return nil, nil, err
+				return nil, err
 			}
-			payloads[id] = payload
+			batch = append(batch, item)
 		}
 		if err := rows.Close(); err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 		if err := rows.Err(); err != nil {
-			return nil, nil, err
+			return nil, err
+		}
+		for i := range batch {
+			if err := visit(batch[i].key, batch[i].payload); err != nil {
+				return nil, err
+			}
+			batch[i].payload = ""
 		}
 	}
-	return keys, payloads, nil
+	return keys, nil
 }
 
 // ListReviewJobsForPullRequests returns the review jobs of the given pull
