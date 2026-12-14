@@ -175,6 +175,28 @@ type reviewConfigSnapshot struct {
 	remoteErr error
 	err       error
 	loaded    bool
+	// otherFile and other memoise one reading of a config file other than
+	// paths.ConfigFile: the disk guard resolves its paths from the store's
+	// home, which can differ from configPaths in tests (see at).
+	otherFile string
+	other     *config.ReviewConfig
+}
+
+// at returns the review configuration in paths.ConfigFile, reading each file
+// at most once per snapshot. Before, the dispatch guards re-read and re-parsed
+// the whole config for every queued review, several times per pass: 12.5 GB of
+// allocation in 46 minutes on the live daemon (#3073).
+// It reuses the pass's own reading when that came from the same file, and
+// never resolves configPaths itself.
+func (s *reviewConfigSnapshot) at(paths config.Paths) config.ReviewConfig {
+	if s.loaded && s.err == nil && s.paths.ConfigFile == paths.ConfigFile {
+		return s.config
+	}
+	if s.other == nil || s.otherFile != paths.ConfigFile {
+		reviewConfig, _ := config.LoadReviewConfig(paths)
+		s.otherFile, s.other = paths.ConfigFile, &reviewConfig
+	}
+	return *s.other
 }
 
 // load returns the snapshot, reading it on first use. err is a failure to

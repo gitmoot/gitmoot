@@ -165,7 +165,7 @@ func TestADiskRoutedReviewRetriesAnOutageThreeTimesThenFailsUnderContainment3044
 			t.Fatalf("attempt %d: state=%s retries=%d declined=%v events=%+v; want queued with retry %d",
 				retry, job.State, payload.DiskGuardTransientRetries, payload.DiskGuardRouteDeclined, events, retry)
 		}
-		if routed := diskGuardRemoteReviews(f.ctx, f.worker, []db.Job{job}, "low disk"); len(routed) != 0 {
+		if routed := diskGuardRemoteReviews(f.ctx, f.worker, []db.Job{job}, "low disk", nil); len(routed) != 0 {
 			t.Fatalf("attempt %d: switched again inside its hold", retry)
 		}
 		payload.BlockerRetryAt = time.Now().UTC().Add(-time.Second).Format(time.RFC3339Nano)
@@ -179,7 +179,7 @@ func TestADiskRoutedReviewRetriesAnOutageThreeTimesThenFailsUnderContainment3044
 		if job, err = f.store.GetJob(f.ctx, job.ID); err != nil {
 			t.Fatal(err)
 		}
-		routed := diskGuardRemoteReviews(f.ctx, f.worker, []db.Job{job}, "low disk")
+		routed := diskGuardRemoteReviews(f.ctx, f.worker, []db.Job{job}, "low disk", nil)
 		if len(routed) != 1 {
 			t.Fatalf("attempt %d: the expired hold was not switched remote again", retry)
 		}

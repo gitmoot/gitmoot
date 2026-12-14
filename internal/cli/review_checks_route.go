@@ -507,15 +507,3 @@ func (r reviewChecksRoute) stale(payload workflow.JobPayload, enabled bool) bool
 	// removed route's; the worker re-reads it when it claims the review.
 	return (payload.ExecRouterPrefer != "" && !payload.ExecProviderDefaulted) || payload.ReviewChecksRouteDerived
 }
-
-// reviewChecksRouteEnabled reports whether a review of repo is routed remote
-// by its checks routing, counting an invalid routing as routed: run refuses it
-// loudly instead of it waiting as a local review.
-func (w jobWorker) reviewChecksRouteEnabled(repo string) bool {
-	paths, err := w.configPaths()
-	if err != nil {
-		return false
-	}
-	_, enabled, err := loadReviewChecksRoute(paths, strings.TrimSpace(repo))
-	return enabled || err != nil
-}

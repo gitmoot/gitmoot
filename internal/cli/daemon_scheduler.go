@@ -2734,7 +2734,8 @@ func runQueuedJobsForRepo(ctx context.Context, worker jobWorker, limit int, repo
 		// run, which can take a long time; re-ask janitor before each later batch
 		// so a hold that began meanwhile stops new preparation.
 		if !listed {
-			if pending = janitorPressureQueuedDispatch(ctx, worker, pending); len(pending) == 0 {
+			// A later batch reads the configuration afresh: time has passed.
+			if pending = janitorPressureQueuedDispatch(ctx, worker, pending, nil); len(pending) == 0 {
 				return nil
 			}
 		}
@@ -2999,13 +3000,13 @@ func listPendingQueuedJobs(ctx context.Context, worker jobWorker, repoFilter str
 		// and every other job keeps dispatching. This runs after the drain check,
 		// because switching a review is a durable change that
 		// must not happen while dispatch is off.
-		jobs = diskGuardQueuedDispatch(ctx, worker, jobs)
+		jobs = diskGuardQueuedDispatch(ctx, worker, jobs, reviewConfig)
 		if len(jobs) == 0 {
 			return nil, nil
 		}
 		// #2359: default-off janitor pressure admission, after the disk guard so
 		// its own floors still decide first. Off = no janitor process at all.
-		jobs = janitorPressureQueuedDispatch(ctx, worker, jobs)
+		jobs = janitorPressureQueuedDispatch(ctx, worker, jobs, reviewConfig)
 		if len(jobs) == 0 {
 			return nil, nil
 		}
