@@ -3681,7 +3681,9 @@ func (d Daemon) mergeCommandRefusal(pullRequest int64, reason string, taskBlocke
 }
 
 func (d Daemon) jobStateCounts(ctx context.Context, pull github.PullRequest, taskID string) (map[string]int, error) {
-	jobs, err := d.Store.ListJobs(ctx)
+	// Only rows whose payload names this repo and pull request are counted, and
+	// ListJobsForPull keeps every such row (#3073).
+	jobs, err := d.Store.ListJobsForPull(ctx, d.Repo.FullName(), int64(pull.Number))
 	if err != nil {
 		return nil, err
 	}

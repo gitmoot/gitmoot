@@ -166,7 +166,7 @@ func (e Engine) HandlePullRequestOpened(ctx context.Context, event PullRequestEv
 	} else if past {
 		// A refused fan-out dispatches nothing, but a base-merge-only head must
 		// still leave a standing objection standing, exactly as below.
-		jobs, err := e.Store.ListJobs(ctx)
+		jobs, err := taskReviewJobs(ctx, e.Store, JobPayload{Repo: event.Repo, PullRequest: event.PullRequest, TaskID: event.TaskID})
 		if err != nil {
 			return err
 		}
@@ -905,11 +905,11 @@ func (e Engine) recordPullRequestBaseline(ctx context.Context, event PullRequest
 }
 
 func (e Engine) nextReviewRound(ctx context.Context, event PullRequestEvent) (string, []db.Job, error) {
-	jobs, err := e.Store.ListJobs(ctx)
+	current := JobPayload{Repo: event.Repo, PullRequest: event.PullRequest, TaskID: event.TaskID}
+	jobs, err := taskReviewJobs(ctx, e.Store, current)
 	if err != nil {
 		return "", nil, err
 	}
-	current := JobPayload{Repo: event.Repo, PullRequest: event.PullRequest, TaskID: event.TaskID}
 	maxReviewRound := 0
 	existingHeadRound := ""
 	for _, job := range jobs {
