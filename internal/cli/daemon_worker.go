@@ -2221,20 +2221,15 @@ func (m *priorVerdictMemo) render(ctx context.Context, store *db.Store, repo str
 		return nil, 0, ctx.Err()
 	}
 	defer func() { <-list.slot }()
-	// Each fetched payload is decoded as it is read, so only its rendered
-	// element outlives the visit, never the payload itself (#3073). Agent comes
-	// from the key the need callback saw, read in the same transaction.
-	wantKeys := map[string]db.ReviewJobKey{}
+	// Each fetched payload is decoded as soon as its batch is read, so only
+	// its rendered element outlives the visit, never the payload (#3073). The
+	// entry takes the key of the version that was decoded, so an element and
+	// its key always describe the same payload.
 	fetched := map[string]priorVerdictMemoEntry{}
-	keys, decoded, err := store.ReviewJobPayloads(ctx, repo, func(key db.ReviewJobKey) bool {
+	keys, err := store.ReviewJobPayloads(ctx, repo, func(key db.ReviewJobKey) bool {
 		entry, ok := list.elements[key.ID]
-		if ok && entry.key == key {
-			return false
-		}
-		wantKeys[key.ID] = key
-		return true
-	}, func(id, payload string) error {
-		key := wantKeys[id]
+		return !ok || entry.key != key
+	}, func(key db.ReviewJobKey, payload string) error {
 		entry := priorVerdictMemoEntry{key: key}
 		if verdict, ok := priorVerdictFromPayload(key.ID, key.Agent, payload); ok {
 			element, err := json.MarshalIndent(verdict, "    ", "  ")
@@ -2243,14 +2238,14 @@ func (m *priorVerdictMemo) render(ctx context.Context, store *db.Store, repo str
 			}
 			entry.element = element
 		}
-		fetched[id] = entry
+		fetched[key.ID] = entry
 		return nil
 	})
 	if err != nil {
 		return nil, 0, err
 	}
-	// The read transaction has ended, so every verdict in the list was
-	// committed at or before as_of.
+	// Every read has ended, so every verdict in the list was committed at or
+	// before as_of.
 	asOf := clock()
 	next := make(map[string]priorVerdictMemoEntry, len(keys))
 	elements := make([][]byte, 0, len(keys))
@@ -2272,7 +2267,7 @@ func (m *priorVerdictMemo) render(ctx context.Context, store *db.Store, repo str
 		list.elements = nil
 	}
 	body, err := assemblePriorVerdicts(repo, asOf, elements)
-	return body, decoded, err
+	return body, len(fetched), err
 }
 
 // priorVerdictListArray is how MarshalIndent writes an empty Verdicts. No

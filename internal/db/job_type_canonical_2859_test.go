@@ -24,7 +24,7 @@ func TestJobInsertsStoreTheTypeCanonically(t *testing.T) {
 	if err := store.CreateExternallyDrivenJobWithEvent(ctx, Job{ID: "session", Agent: "reviewer", Type: "\treview", State: "running", Payload: payload}, JobEvent{Kind: "running"}); err != nil {
 		t.Fatal(err)
 	}
-	keys, _, err := store.ReviewJobPayloads(ctx, "acme/widget", func(ReviewJobKey) bool { return false }, nil)
+	keys, err := store.ReviewJobPayloads(ctx, "acme/widget", func(ReviewJobKey) bool { return false }, func(ReviewJobKey, string) error { return nil })
 	if err != nil {
 		t.Fatal(err)
 	}
