@@ -70,9 +70,14 @@ func newOverlapHoldHarness(t *testing.T) *overlapHoldHarness {
 type overlapRecordingAdapter struct{ h *overlapHoldHarness }
 
 func (a overlapRecordingAdapter) Deliver(ctx context.Context, _ runtime.Agent, job runtime.Job) (runtime.Result, error) {
-	body, diagnostic := renderPriorVerdictsFile(ctx, config.PathsForHome(a.h.home), job.Repository)
-	if body == nil {
+	doc, diagnostic := renderPriorVerdictsFile(ctx, config.PathsForHome(a.h.home), job.Repository)
+	var body []byte
+	if doc == nil {
 		a.h.t.Errorf("prior verdicts for %s not rendered: %s", job.ID, diagnostic)
+	} else if read, err := io.ReadAll(doc.Reader()); err != nil {
+		a.h.t.Errorf("read prior verdicts for %s: %v", job.ID, err)
+	} else {
+		body = read
 	}
 	a.h.mu.Lock()
 	a.h.delivered = append(a.h.delivered, overlapDelivery{jobID: job.ID, priorVerdicts: string(body)})

@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"syscall"
@@ -2077,17 +2078,31 @@ func stagePriorVerdicts(ctx context.Context, paths config.Paths, cacheRoot strin
 		return "", fmt.Sprintf("workflow evidence: create %s: %v", dir, err)
 	}
 	file := filepath.Join(dir, "prior-verdicts.json")
-	if err := os.WriteFile(file, body, 0o600); err != nil {
+	if err := writePriorVerdictsFile(file, body); err != nil {
 		return "", fmt.Sprintf("workflow evidence: write %s: %v", file, err)
 	}
 	return file, ""
+}
+
+// writePriorVerdictsFile writes doc to path with os.WriteFile's semantics,
+// streaming it rather than assembling it first.
+func writePriorVerdictsFile(path string, doc *priorVerdictDocument) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	_, err = io.Copy(f, doc.Reader())
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	return err
 }
 
 // renderPriorVerdictsFile renders the repo-scoped prior-verdict list that
 // GITMOOT_PRIOR_VERDICTS names, for a host seat or a remote instance. A nil
 // body means nothing can be staged; the diagnostic says why unless the absence
 // is the normal fresh-home case.
-func renderPriorVerdictsFile(ctx context.Context, paths config.Paths, reviewRepo string) ([]byte, string) {
+func renderPriorVerdictsFile(ctx context.Context, paths config.Paths, reviewRepo string) (*priorVerdictDocument, string) {
 	if strings.TrimSpace(paths.Database) == "" {
 		return nil, ""
 	}
@@ -2133,7 +2148,8 @@ func renderPriorVerdictsFile(ctx context.Context, paths config.Paths, reviewRepo
 var priorVerdicts = &priorVerdictMemo{lists: map[string]*priorVerdictMemoList{}, budget: priorVerdictMemoBudget}
 
 // priorVerdictMemoBudget bounds the element bytes the memo retains across
-// repos. The live store's largest repo renders to about 11 MB.
+// repos. The live store's largest repos render to tens of MB (46 MB seen on
+// 2026-12-15, #3073).
 const priorVerdictMemoBudget = 64 << 20
 
 // priorVerdictMemo keeps each review job's rendered verdict element by the
@@ -2251,7 +2267,7 @@ func (m *priorVerdictMemo) trim(keep string) {
 // render returns the artifact for repo, byte-identical to MarshalIndent of
 // the priorVerdictList the jobs project onto, with a trailing newline, and
 // how many payloads it read and decoded.
-func (m *priorVerdictMemo) render(ctx context.Context, store *db.Store, repo string, clock func() time.Time) ([]byte, int, error) {
+func (m *priorVerdictMemo) render(ctx context.Context, store *db.Store, repo string, clock func() time.Time) (*priorVerdictDocument, int, error) {
 	scope := store.DatabasePath() + "\x00" + repo
 	list := m.acquire(scope)
 	defer m.release(list)
@@ -2324,43 +2340,91 @@ func (m *priorVerdictMemo) render(ctx context.Context, store *db.Store, repo str
 // once), so the splice does not depend on the field's JSON name.
 const priorVerdictListArray = `[]`
 
-// assemblePriorVerdicts writes the priorVerdictList document around elements,
-// each already indented for its depth, exactly as MarshalIndent with a
-// two-space indent would. The envelope is the struct's own encoding with an
+// assemblePriorVerdicts lays out the priorVerdictList document around
+// elements, each already indented for its depth, exactly as MarshalIndent with
+// a two-space indent would. The envelope is the struct's own encoding with an
 // empty Verdicts, so its fields are defined once; elements are spliced into
 // that array wherever the struct places it.
-func assemblePriorVerdicts(repo string, asOf time.Time, elements [][]byte) ([]byte, error) {
+//
+// The document references elements instead of copying them into one buffer:
+// they are the memo's own immutable slices, and a large repo's list is tens of
+// MB, so assembling it cost one such copy per concurrent review start (#3073).
+func assemblePriorVerdicts(repo string, asOf time.Time, elements [][]byte) (*priorVerdictDocument, error) {
 	envelope, err := json.MarshalIndent(priorVerdictList{
 		Repo: repo, AsOf: asOf.UTC().Format(time.RFC3339), Note: priorVerdictNote, Verdicts: []priorVerdict{},
 	}, "", "  ")
 	if err != nil {
 		return nil, err
 	}
+	newline := []byte("\n")
 	if len(elements) == 0 {
-		return append(envelope, '\n'), nil
+		return newPriorVerdictDocument([][]byte{envelope, newline}), nil
 	}
 	if bytes.Count(envelope, []byte(priorVerdictListArray)) != 1 {
 		return nil, fmt.Errorf("prior verdict list envelope does not hold exactly one empty array")
 	}
 	at := bytes.Index(envelope, []byte(priorVerdictListArray))
 	head, tail := envelope[:at], envelope[at+len(priorVerdictListArray):]
-	const open, separator, closing = "[\n    ", ",\n    ", "\n  ]"
-	size := len(head) + len(open) + (len(elements)-1)*len(separator) + len(closing) + len(tail) + 1
-	for _, element := range elements {
-		size += len(element)
-	}
-	out := make([]byte, 0, size)
-	out = append(out, head...)
-	out = append(out, open...)
+	open, separator, closing := []byte("[\n    "), []byte(",\n    "), []byte("\n  ]")
+	segments := make([][]byte, 0, 2*len(elements)+4)
+	segments = append(segments, head, open)
 	for i, element := range elements {
 		if i > 0 {
-			out = append(out, separator...)
+			segments = append(segments, separator)
 		}
-		out = append(out, element...)
+		segments = append(segments, element)
 	}
-	out = append(out, closing...)
-	out = append(out, tail...)
-	return append(out, '\n'), nil
+	segments = append(segments, closing, tail, newline)
+	return newPriorVerdictDocument(segments), nil
+}
+
+// priorVerdictDocument is a rendered prior-verdict list held as the segments
+// it is made of. Its segments are never written to, so a document stays valid
+// after the memo replaces or forgets the elements it references.
+type priorVerdictDocument struct {
+	segments [][]byte
+	ends     []int64 // ends[i] is the offset just past segments[i]
+}
+
+func newPriorVerdictDocument(segments [][]byte) *priorVerdictDocument {
+	ends := make([]int64, len(segments))
+	var end int64
+	for i, segment := range segments {
+		end += int64(len(segment))
+		ends[i] = end
+	}
+	return &priorVerdictDocument{segments: segments, ends: ends}
+}
+
+// Size is the document's length in bytes.
+func (d *priorVerdictDocument) Size() int64 {
+	if len(d.ends) == 0 {
+		return 0
+	}
+	return d.ends[len(d.ends)-1]
+}
+
+// ReadAt implements io.ReaderAt over the segments.
+func (d *priorVerdictDocument) ReadAt(p []byte, off int64) (int, error) {
+	if off < 0 {
+		return 0, errors.New("prior verdict document: negative offset")
+	}
+	i := sort.Search(len(d.ends), func(i int) bool { return d.ends[i] > off })
+	n := 0
+	for ; i < len(d.segments) && n < len(p); i++ {
+		start := d.ends[i] - int64(len(d.segments[i]))
+		n += copy(p[n:], d.segments[i][off+int64(n)-start:])
+	}
+	if n < len(p) {
+		return n, io.EOF
+	}
+	return n, nil
+}
+
+// Reader returns a fresh reader over the whole document. It is an
+// io.ReaderAt and io.Seeker, so an upload cuts it into parts in place.
+func (d *priorVerdictDocument) Reader() *io.SectionReader {
+	return io.NewSectionReader(d, 0, d.Size())
 }
 
 // priorVerdictList is the rendered artifact's shape. It states its own scope
