@@ -1,10 +1,13 @@
 package workflow
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/gitmoot/gitmoot/internal/db"
@@ -21,13 +24,15 @@ const (
 // branch can be advanced by any job type, so either the payload task id or the
 // exact non-empty repo+branch identity is sufficient.
 func FindLiveTaskJob(ctx context.Context, store *db.Store, task db.Task) (db.Job, bool, error) {
-	var jobs []db.Job
-	var err error
+	// Only a payload whose text contains the task id or branch can match, so
+	// SQLite filters on that text first; jobMatchesTask still decides. Reading
+	// every payload of the repo instead held 209 MB live on the daemon's poll
+	// of energy-finance-map (#3073).
+	repo := ""
 	if strings.TrimSpace(task.RepoFullName) != "" {
-		jobs, err = store.ListJobsByRepo(ctx, task.RepoFullName)
-	} else {
-		jobs, err = store.ListJobs(ctx)
+		repo = task.RepoFullName
 	}
+	jobs, err := store.ListJobsWithPayloadContaining(ctx, repo, taskPayloadNeedles(task))
 	if err != nil {
 		return db.Job{}, false, err
 	}
@@ -120,6 +125,38 @@ func (e Engine) ReconcileTerminalDrivingJob(ctx context.Context, jobID string) e
 	_, _, err = e.Store.TransitionTaskStateWithEvent(ctx, task.ID,
 		[]string{string(TaskImplementing)}, string(TaskBlocked), kind, reason)
 	return err
+}
+
+// taskPayloadNeedles are the texts that a payload jobMatchesTask accepts for
+// task must contain: each non-empty trimmed task id and branch, raw and as
+// encoding/json writes it inside a string, with and without HTML escaping.
+// JSON escapes a string rune by rune, so a field whose trimmed value is v
+// contains one of these whichever encoder wrote it.
+func taskPayloadNeedles(task db.Task) []string {
+	var needles []string
+	add := func(needle string) {
+		if needle != "" && !slices.Contains(needles, needle) {
+			needles = append(needles, needle)
+		}
+	}
+	for _, value := range []string{strings.TrimSpace(task.ID), strings.TrimSpace(task.Branch)} {
+		if value == "" {
+			continue
+		}
+		add(value)
+		var plain bytes.Buffer
+		encoder := json.NewEncoder(&plain)
+		encoder.SetEscapeHTML(false)
+		// Encode appends a newline; both forms drop the enclosing quotes.
+		if err := encoder.Encode(value); err == nil {
+			encoded := strings.TrimSuffix(plain.String(), "\n")
+			add(encoded[1 : len(encoded)-1])
+		}
+		if escaped, err := json.Marshal(value); err == nil {
+			add(string(escaped[1 : len(escaped)-1]))
+		}
+	}
+	return needles
 }
 
 func jobMatchesTask(payload JobPayload, task db.Task) bool {

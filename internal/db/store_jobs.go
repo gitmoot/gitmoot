@@ -784,6 +784,33 @@ func (s *Store) ListJobsForPull(ctx context.Context, repo string, pull int64) ([
 	return scanJobs(rows)
 }
 
+// ListJobsWithPayloadContaining returns, in id order, the jobs of repo (every
+// repo when repo is "") whose payload text contains at least one of needles.
+// SQLite tests the text, so a payload that matches none is never copied into
+// Go: callers that look for a few jobs by a payload field use it instead of
+// reading a whole repo's payloads (#3073). No needles, no jobs.
+func (s *Store) ListJobsWithPayloadContaining(ctx context.Context, repo string, needles []string) ([]Job, error) {
+	if len(needles) == 0 {
+		return nil, nil
+	}
+	terms := make([]string, len(needles))
+	args := make([]any, 0, len(needles)+1)
+	for i, needle := range needles {
+		terms[i] = "instr(payload, ?) > 0"
+		args = append(args, needle)
+	}
+	where := "(" + strings.Join(terms, " OR ") + ")"
+	if repo != "" {
+		where = "repo = ? AND " + where
+		args = append([]any{repo}, args...)
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT `+jobColumns+` FROM jobs WHERE `+where+` ORDER BY id`, args...)
+	if err != nil {
+		return nil, err
+	}
+	return scanJobs(rows)
+}
+
 func (s *Store) ListJobsByRepo(ctx context.Context, repo string) ([]Job, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT `+jobColumns+` FROM jobs WHERE repo = ? ORDER BY id`, repo)
 	if err != nil {
