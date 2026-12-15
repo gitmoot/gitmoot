@@ -148,6 +148,62 @@ func paneProcesses(t *testing.T, pane string, pids ...int) herdrClient {
 	}}
 }
 
+// A hibernated recipient has no runtime endpoint until Herdr relaunches it:
+// delivery wakes its pane and defers, so the next attempt finds the endpoint
+// the relaunched runtime registers. Before this, the message sat at
+// "runtime notification capability unavailable" until someone woke the pane.
+func TestHibernatedRecipientIsWokenAndDeferred(t *testing.T) {
+	_, waking := newExecRunner("sh")(context.Background(), "-c",
+		`printf '{"error":{"code":"pane_waking","message":"agent is starting"},"id":"cli:pane:wake"}' >&2; exit 1`)
+	if waking == nil {
+		t.Fatal("fake herdr error did not fail")
+	}
+	for _, tc := range []struct {
+		name    string
+		kind    string
+		wakeErr error
+		want    string
+	}{
+		{"omp", "omp", nil, NotificationRecipientWaking},
+		{"agy", "agy", nil, NotificationRecipientWaking},
+		{"still_starting", "omp", waking, NotificationRecipientWaking + " (pane_waking)"},
+		{"wake_unavailable", "omp", errors.New("unrecognized subcommand"), NotificationRecipientWaking + " (wake failed)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls []string
+			run := func(_ context.Context, args ...string) (string, error) {
+				call := strings.Join(args, " ")
+				calls = append(calls, call)
+				switch call {
+				case "agent list":
+					return fmt.Sprintf(`{"result":{"agents":[{"name":"owner","pane_id":%q,"agent":%q,"hibernated":true}]}}`, testPane, tc.kind), nil
+				case "pane wake " + testPane:
+					if tc.wakeErr != nil {
+						return "", tc.wakeErr
+					}
+					return `{"id":"cli:pane:wake","result":{"type":"pane_info","pane":{}}}`, nil
+				}
+				t.Errorf("unexpected herdr call %q", call)
+				return "", errors.New("unexpected herdr call")
+			}
+			c := newTestCockpit(Options{}, run, nil)
+			c.ompRuntimeDir, c.agyRuntimeDir = t.TempDir(), t.TempDir()
+			target, ok := c.ResolveNotificationTarget(context.Background(), "agent:owner")
+			if !ok || !target.Hibernated {
+				t.Fatalf("ResolveNotificationTarget = %+v, %t; want a hibernated target", target, ok)
+			}
+			delivered, uncertain, err := c.AgentNotify(context.Background(), target, "hello")
+			var deferred *NotificationDeferred
+			if delivered || uncertain || !errors.As(err, &deferred) || deferred.Reason != tc.want {
+				t.Fatalf("AgentNotify = %t, %t, %v; want deferred %q", delivered, uncertain, err, tc.want)
+			}
+			if want := []string{"agent list", "pane wake " + testPane}; strings.Join(calls, "|") != strings.Join(want, "|") {
+				t.Fatalf("herdr calls = %q, want %q", calls, want)
+			}
+		})
+	}
+}
+
 func ompTestTarget() NotificationTarget {
 	return NotificationTarget{Selector: "agent:owner", PaneID: testPane, Kind: "omp"}
 }

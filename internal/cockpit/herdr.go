@@ -110,6 +110,10 @@ type NotificationTarget struct {
 	// Machine is the saved Herdr machine id of a remote recipient (an
 	// "agent:<machine>/<name>" binding), or "" for a local one.
 	Machine string
+	// Hibernated reports Herdr's AgentInfo.hibernated: the idle agent process
+	// was stopped to free memory and its pane kept, so no runtime endpoint is
+	// registered until `herdr pane wake` relaunches it on its session.
+	Hibernated bool
 }
 
 // paneListResult mirrors `herdr pane list`: only each pane's id is load-bearing
@@ -130,6 +134,7 @@ type registeredAgent struct {
 	MachineID        string          `json:"machine_id"`
 	MachineProfileID string          `json:"machine_profile_id"`
 	Archived         json.RawMessage `json:"archived"`
+	Hibernated       bool            `json:"hibernated"`
 	AgentSession     struct {
 		Kind  string `json:"kind"`
 		Value string `json:"value"`

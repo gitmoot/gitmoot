@@ -34,6 +34,10 @@ const (
 	// add-on is not reachable from here, and nothing is typed into a remote
 	// pane, so the message waits for that machine's gitmoot client.
 	NotificationRemotePending = "recipient is on another machine; delivery waits for that machine's gitmoot client"
+	// NotificationRecipientWaking is the pending reason for a recipient whose
+	// Herdr pane was hibernated. Its runtime is relaunched with `herdr pane
+	// wake`, and the next attempt finds the endpoint it registers on start.
+	NotificationRecipientWaking = "recipient pane was hibernated; woke it, delivery retries"
 
 	ompRegistrationVersion = 1
 	ompProtocolVersion     = 1
@@ -350,6 +354,27 @@ func deliverOMPNotification(ctx context.Context, registration ompRegistration, c
 	}
 }
 
+// wakeHibernatedPane relaunches a hibernated recipient and always defers: no
+// runtime is registered until the relaunched agent starts, and nothing is typed
+// into the pane. Herdr waits up to 30 s for the agent to start, so the call is
+// cut at herdrCallTimeout; the relaunch it requested goes on regardless, and
+// the error code (pane_waking, pane_wake_failed, ...) is kept in the reason.
+func (c herdrClient) wakeHibernatedPane(ctx context.Context, paneID string) *NotificationDeferred {
+	wakeCtx, cancel := context.WithTimeout(ctx, herdrCallTimeout)
+	defer cancel()
+	if _, err := c.run(wakeCtx, "pane", "wake", paneID); err != nil {
+		detail := herdrErrorCode(err)
+		if detail == "" && wakeCtx.Err() != nil {
+			detail = "wake still running"
+		}
+		if detail == "" {
+			detail = "wake failed"
+		}
+		return &NotificationDeferred{Reason: NotificationRecipientWaking + " (" + detail + ")"}
+	}
+	return &NotificationDeferred{Reason: NotificationRecipientWaking}
+}
+
 // processInfoResult mirrors `herdr pane process-info --pane ID`.
 type processInfoResult struct {
 	Result struct {
@@ -397,6 +422,9 @@ func (c herdrClient) agentNotify(ctx context.Context, ompRegistryDir, agyRegistr
 	}
 	if reason := NotificationCapability(target.Kind); reason != "" {
 		return false, false, &NotificationDeferred{Reason: reason}
+	}
+	if target.Hibernated && target.PaneID != "" {
+		return false, false, c.wakeHibernatedPane(ctx, target.PaneID)
 	}
 	switch strings.ToLower(strings.TrimSpace(target.Kind)) {
 	case "agy":
