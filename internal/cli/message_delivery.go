@@ -119,7 +119,8 @@ func isSeatWakeStallReason(reason string) bool {
 	return reason == messageRecipientStateUnavailableReason || reason == messageRecipientUnboundReason ||
 		strings.HasPrefix(reason, messageRecipientNotDeliverablePrefix) ||
 		strings.HasPrefix(reason, cockpit.NotificationRecipientWaking) ||
-		strings.HasPrefix(reason, cockpit.NotificationRecipientWakeFailed)
+		strings.HasPrefix(reason, cockpit.NotificationRecipientWakeFailed) ||
+		strings.HasPrefix(reason, cockpit.NotificationRecipientRegistering)
 }
 
 type seatWakeStallNotifier interface {

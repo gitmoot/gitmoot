@@ -39,6 +39,12 @@ func ProcessStartTime(pid int) (uint64, error) {
 	return startTime, err
 }
 
+// ProcessIdentity returns pid's command name (comm) and kernel start time.
+func ProcessIdentity(pid int) (comm string, startTime uint64, err error) {
+	comm, _, startTime, err = readProcStat(pid)
+	return comm, startTime, err
+}
+
 // ProcessExeReplaced reports whether pid's executable was replaced or removed
 // on disk after the process started (/proc/<pid>/exe ends in " (deleted)"), as
 // happens when agy updates itself under a running session.
