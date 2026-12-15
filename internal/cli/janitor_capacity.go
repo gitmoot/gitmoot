@@ -481,6 +481,8 @@ func janitorPressureQueuedDispatch(ctx context.Context, worker jobWorker, jobs [
 	if !admission.enabled() {
 		return jobs
 	}
+	// daemon_scheduler passes nil on later batches to read afresh; allocate
+	// one snapshot here so the band check and loop share a single reading.
 	if snapshot == nil {
 		snapshot = &reviewConfigSnapshot{}
 	}

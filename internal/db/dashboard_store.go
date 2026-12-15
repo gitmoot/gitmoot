@@ -99,16 +99,11 @@ func (s *Store) DashboardChangeCursor(ctx context.Context) (jobEventID, workflow
 func (s *Store) ListDashboardJobSummaries(ctx context.Context) ([]DashboardJobSummaryRow, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT
 		j.id, j.agent, j.type, j.state, j.model,
-		`+dashboardInstructionsPrefixSQL+`,
+		`+dashboardInstructionsPrefixSQL("j.payload")+`,
 		j.parent_job_id, j.delegation_depth, COALESCE(a.runtime, ''),
-		CASE WHEN json_valid(j.payload) AND json_type(j.payload, '$.ephemeral.runtime') = 'text'
-			THEN json_extract(j.payload, '$.ephemeral.runtime') ELSE '' END,
-		COALESCE(NULLIF(j.repo, ''), CASE
-			WHEN json_valid(j.payload) AND json_type(j.payload, '$.repo') = 'text'
-			THEN json_extract(j.payload, '$.repo') ELSE '' END),
-		CASE WHEN j.pull_request != 0 THEN j.pull_request
-			WHEN json_valid(j.payload) AND json_type(j.payload, '$.pull_request') = 'integer'
-			THEN json_extract(j.payload, '$.pull_request') ELSE 0 END,
+		`+dashboardPayloadTextSQL("j.payload", "ephemeral.runtime")+`,
+		`+dashboardRepoSQL("j.repo", "j.payload")+`,
+		`+dashboardPullRequestSQL("j.pull_request", "j.payload")+`,
 		j.input_tokens, j.output_tokens, j.updated_at, j.created_at
 	FROM jobs j LEFT JOIN agents a ON a.name = j.agent
 	ORDER BY j.id`)
@@ -337,14 +332,36 @@ func (s *Store) ListDashboardFleetCounts(ctx context.Context, since string) ([]D
 	return out, rows.Err()
 }
 
-// dashboardPayloadTextSQL projects one top-level text field of jobs.payload, or
-// the empty string when the payload is not valid JSON or the field is absent or
-// not text.
+// dashboardASCIIWhitespaceSQL is the ASCII whitespace set matching Go's
+// strings.TrimSpace on ASCII inputs (space, \t, \n, \v, \f, \r).
+const dashboardASCIIWhitespaceSQL = `' ' || char(9, 10, 11, 12, 13)`
+
+// dashboardLineWhitespaceSQL is the inline ASCII whitespace set (excluding \n)
+// used to check whether a first line has non-whitespace past the prefix bound.
+const dashboardLineWhitespaceSQL = `' ' || char(9, 11, 12, 13)`
+
+// dashboardPayloadTextSQL projects one JSON text path (e.g. "repo",
+// "ephemeral.runtime") from payloadExpr, or the empty string when the payload
+// is not valid JSON or the value is absent or not text.
 // modernc SQLite rejects json_extract over malformed JSON, which the Go payload
 // decoder tolerated by returning an empty payload, so every extract is guarded.
-func dashboardPayloadTextSQL(field string) string {
-	return `CASE WHEN json_valid(payload) AND json_type(payload, '$.` + field + `') = 'text'
-		THEN json_extract(payload, '$.` + field + `') ELSE '' END`
+func dashboardPayloadTextSQL(payloadExpr, field string) string {
+	return `CASE WHEN json_valid(` + payloadExpr + `) AND json_type(` + payloadExpr + `, '$.` + field + `') = 'text'
+		THEN json_extract(` + payloadExpr + `, '$.` + field + `') ELSE '' END`
+}
+
+// dashboardRepoSQL projects the denormalized repo column, falling back to
+// payloadExpr's $.repo for rows written before the column existed.
+func dashboardRepoSQL(repoExpr, payloadExpr string) string {
+	return `COALESCE(NULLIF(` + repoExpr + `, ''), ` + dashboardPayloadTextSQL(payloadExpr, "repo") + `)`
+}
+
+// dashboardPullRequestSQL projects the denormalized pull_request column,
+// falling back to payloadExpr's $.pull_request integer for legacy rows.
+func dashboardPullRequestSQL(prExpr, payloadExpr string) string {
+	return `CASE WHEN ` + prExpr + ` != 0 THEN ` + prExpr + `
+		WHEN json_valid(` + payloadExpr + `) AND json_type(` + payloadExpr + `, '$.pull_request') = 'integer'
+		THEN json_extract(` + payloadExpr + `, '$.pull_request') ELSE 0 END`
 }
 
 // dashboardInstructionsPrefixRunes bounds the instructions text the dashboard
@@ -353,7 +370,24 @@ func dashboardPayloadTextSQL(field string) string {
 // multi-kilobyte prompt never crosses into Go.
 const dashboardInstructionsPrefixRunes = 1024
 
-var dashboardInstructionsPrefixSQL = `substr(ltrim(` + dashboardPayloadTextSQL("instructions") + `, ' ' || char(9, 10, 11, 12, 13)), 1, ` + strconv.Itoa(dashboardInstructionsPrefixRunes) + `)`
+// dashboardInstructionsPrefixSQL returns the bounded instructions prefix from
+// payloadExpr. If the first line continues with non-whitespace past
+// dashboardInstructionsPrefixRunes, the final rune is replaced with an ellipsis
+// so firstInstructionLine still sees a >60-rune line even when the truncated
+// middle is all whitespace (#3218).
+func dashboardInstructionsPrefixSQL(payloadExpr string) string {
+	n := strconv.Itoa(dashboardInstructionsPrefixRunes)
+	nMinus1 := strconv.Itoa(dashboardInstructionsPrefixRunes - 1)
+	nPlus1 := strconv.Itoa(dashboardInstructionsPrefixRunes + 1)
+	trimmed := `ltrim(` + dashboardPayloadTextSQL(payloadExpr, "instructions") + `, ` + dashboardASCIIWhitespaceSQL + `)`
+	tail := `substr(` + trimmed + `, ` + nPlus1 + `)`
+	tailLine := `CASE WHEN instr(` + tail + `, char(10)) > 0 THEN substr(` + tail + `, 1, instr(` + tail + `, char(10)) - 1) ELSE ` + tail + ` END`
+	return `CASE WHEN length(` + trimmed + `) > ` + n + `
+		AND instr(substr(` + trimmed + `, 1, ` + n + `), char(10)) = 0
+		AND trim(` + tailLine + `, ` + dashboardLineWhitespaceSQL + `) != ''
+		THEN substr(` + trimmed + `, 1, ` + nMinus1 + `) || '…'
+		ELSE substr(` + trimmed + `, 1, ` + n + `) END`
+}
 
 // CountDashboardJobsByState returns the job count per raw state in one
 // aggregate over a covering index (idx_jobs_agent_state_created); no row or
@@ -399,8 +433,8 @@ func (s *Store) ListDashboardRecentFailures(ctx context.Context, limit int) ([]D
 		return []DashboardJobTitleRow{}, nil
 	}
 	out, err := queryList(ctx, s.db, `SELECT id, agent,
-		COALESCE(NULLIF(repo, ''), `+dashboardPayloadTextSQL("repo")+`),
-		`+dashboardInstructionsPrefixSQL+`,
+		`+dashboardRepoSQL("repo", "payload")+`,
+		`+dashboardInstructionsPrefixSQL("payload")+`,
 		updated_at, created_at
 	FROM jobs WHERE state = 'failed' AND state IN ('succeeded', 'failed', 'cancelled')
 	ORDER BY updated_at DESC, id DESC LIMIT ?`, []any{limit},
@@ -438,8 +472,8 @@ type DashboardGraphJobRow struct {
 func (s *Store) ListDashboardGraphJobs(ctx context.Context, since string) ([]DashboardGraphJobRow, error) {
 	out, err := queryList(ctx, s.db, `SELECT id, agent, type, state, parent_job_id, delegation_id,
 		workflow_id, repo, input_tokens, output_tokens,
-		`+dashboardPayloadTextSQL("task_title")+`,
-		`+dashboardInstructionsPrefixSQL+`
+		`+dashboardPayloadTextSQL("payload", "task_title")+`,
+		`+dashboardInstructionsPrefixSQL("payload")+`
 	FROM jobs WHERE created_at >= ?
 	ORDER BY created_at, id`, []any{since},
 		func(row rowScanner) (DashboardGraphJobRow, error) {

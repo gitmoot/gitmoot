@@ -532,31 +532,39 @@ func (s *Store) JobWorktreePath(ctx context.Context, id string) (string, error) 
 }
 
 // JobWorktreeClaim is the part of a job row the delegation-worktree inspection
-// reads: who owns which worktree path, and whether that owner can still resume.
+// reads: the owned worktree path and whether that owner can still resume.
 type JobWorktreeClaim struct {
-	ID               string
-	State            string
-	WorktreePath     string
-	DelegationID     string
-	ReadOnlyWorktree bool
-	UpdatedAt        string
-	CreatedAt        string
+	State        string
+	WorktreePath string
+	UpdatedAt    string
+	CreatedAt    string
 }
 
-// ListJobWorktreeClaims returns, in id order, every job whose payload records
-// a worktree_path, projecting only the fields worktree accounting needs.
-// Reading full rows through ListJobs held every payload in memory for the whole
-// filesystem walk that follows, which kept the web dashboard above 1 GB (#3073).
-// Payloads that are not valid JSON are skipped, as the Go decoder skipped them.
+// ListJobWorktreeClaims returns, in id order, every job whose payload owns a
+// delegation or read-only worktree, projecting only the fields worktree
+// accounting needs. Reading full rows through ListJobs held every payload in
+// memory for the whole filesystem walk that follows, which kept the web
+// dashboard above 1 GB (#3073).
+//
+// Ownership comes only from the three JSON keys matching workflow.JobPayload
+// tags: non-blank text worktree_path plus either non-blank text delegation_id
+// or boolean true read_only_worktree. Invalid JSON is skipped as encoding/json
+// skipped it; schema-mismatched, case-variant, or duplicate-key payloads differ
+// from the old Go decode, which our encoder never writes (direction is toward
+// safety).
 func (s *Store) ListJobWorktreeClaims(ctx context.Context) ([]JobWorktreeClaim, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, state,
+	rows, err := s.db.QueryContext(ctx, `SELECT state,
 		json_extract(payload, '$.worktree_path'),
-		CASE WHEN json_type(payload, '$.delegation_id') = 'text'
-			THEN json_extract(payload, '$.delegation_id') ELSE '' END,
-		json_type(payload, '$.read_only_worktree') IS 'true',
 		updated_at, created_at
 		FROM jobs
-		WHERE json_valid(payload) AND json_type(payload, '$.worktree_path') = 'text'
+		WHERE json_valid(payload)
+			AND json_type(payload, '$.worktree_path') = 'text'
+			AND trim(json_extract(payload, '$.worktree_path'), ' ' || char(9, 10, 11, 12, 13)) != ''
+			AND (
+				(json_type(payload, '$.delegation_id') = 'text'
+					AND trim(json_extract(payload, '$.delegation_id'), ' ' || char(9, 10, 11, 12, 13)) != '')
+				OR json_type(payload, '$.read_only_worktree') IS 'true'
+			)
 		ORDER BY id`)
 	if err != nil {
 		return nil, err
@@ -565,7 +573,7 @@ func (s *Store) ListJobWorktreeClaims(ctx context.Context) ([]JobWorktreeClaim, 
 	var claims []JobWorktreeClaim
 	for rows.Next() {
 		var c JobWorktreeClaim
-		if err := rows.Scan(&c.ID, &c.State, &c.WorktreePath, &c.DelegationID, &c.ReadOnlyWorktree, &c.UpdatedAt, &c.CreatedAt); err != nil {
+		if err := rows.Scan(&c.State, &c.WorktreePath, &c.UpdatedAt, &c.CreatedAt); err != nil {
 			return nil, err
 		}
 		claims = append(claims, c)
@@ -752,7 +760,9 @@ func (s *Store) ListCancelledJobs(ctx context.Context) ([]Job, error) {
 // The rows kept regardless are the ones the columns cannot vouch for: an empty
 // repo (a payload the projection could not parse, which the poll must still
 // see so it fails on it, and rows written before the column existed) and a
-// zero pull_request (rows written before that column existed).
+// zero pull_request (rows written before that column existed). At startup,
+// ReprojectLiveJobScope repairs drifted repo, pull_request, and root_id on
+// live rows; terminal rows are not re-projected at startup.
 func (s *Store) ListReviewJobsForPullPoll(ctx context.Context, repo string, pull int64) ([]Job, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT `+jobColumns+` FROM jobs
 		WHERE type = 'review' AND `+jobsForPullScopeWhere+`
@@ -763,10 +773,16 @@ func (s *Store) ListReviewJobsForPullPoll(ctx context.Context, repo string, pull
 	return scanJobs(rows)
 }
 
-// jobsForPullScopeWhere keeps every row whose payload can name repo and pull
-// request: the denormalized repo is repo and pull_request is pull or 0, or the
-// repo is empty (a payload the projection could not parse, or a row written
-// before the column existed). Binds repo, then pull.
+// jobsForPullScopeWhere keeps every row whose payload can name repo's pull
+// request pull: repo matches and pull_request is pull or 0 (unknown), or repo
+// is empty (a payload the projection could not parse, or a row written before
+// the column existed). Binds repo, then pull.
+//
+// It stays an exact repo and an IN list so SQLite seeks (repo, pull_request)
+// indexes: lower(repo) or `pull_request <= 0` turns this hot poll and gate read
+// into a scan of the whole table or the repo (#3073, #3201). The price is that
+// a row cased differently from repo, or with a negative pull_request, is
+// outside this scope, unlike ListReviewJobsForPullRequest's lower(repo) read.
 const jobsForPullScopeWhere = `((repo = ? AND pull_request IN (?, 0)) OR repo = '')`
 
 // ListJobsForPull is ListReviewJobsForPullPoll for every job type: in id
@@ -843,6 +859,15 @@ type ReviewJobKey struct {
 // a batch is a few MB rather than a repo's whole history (#3073).
 const reviewJobPayloadBatch = 100
 
+// reviewJobPayloadBatchSQL builds the per-batch SELECT for ReviewJobPayloads.
+// Unary + on type and repo prevents SQLite from choosing the repo review index
+// over sqlite_autoindex_jobs_1 while still filtering rows whose repo or type
+// changed between listing and batch read (#3205).
+func reviewJobPayloadBatchSQL(n int) string {
+	return `SELECT rowid, id, agent, payload_rev, payload FROM jobs
+		WHERE id IN (?` + strings.Repeat(",?", n-1) + `) AND +type = 'review' AND +repo = ?`
+}
+
 // ReviewJobPayloads lists the review jobs of repo in id order, reading no
 // other job type's rows (#2856), and hands each job need selects to visit
 // with its payload. Prior-verdict staging runs at every review start and
@@ -854,9 +879,10 @@ const reviewJobPayloadBatch = 100
 // and visited after that statement ends, so neither the memory nor the store
 // connection is held for the decode. Each payload is visited with the key of
 // the row version it was read from, which can be newer than the key listed
-// for it; a job deleted by then is not visited. The batch seeks by id alone:
-// adding the listing's repo/type terms makes SQLite scan the repo's review
-// index once per batch instead (#3204 review).
+// for it; a job deleted or moved out of the repo's reviews by then is not
+// visited. The batch seeks sqlite_autoindex_jobs_1 by id and filters
+// +type = 'review' AND +repo = ? with unary + so SQLite does not switch to
+// scanning the repo's review index once per batch (#3204, #3205).
 func (s *Store) ReviewJobPayloads(ctx context.Context, repo string, need func(ReviewJobKey) bool, visit func(key ReviewJobKey, payload string) error) ([]ReviewJobKey, error) {
 	rows, err := s.db.QueryContext(ctx, listReviewJobKeysSQL, repo)
 	if err != nil {
@@ -888,12 +914,12 @@ func (s *Store) ReviewJobPayloads(ctx context.Context, repo string, need func(Re
 	batch := make([]fetchedPayload, 0, min(len(wanted), reviewJobPayloadBatch))
 	for start := 0; start < len(wanted); start += reviewJobPayloadBatch {
 		chunk := wanted[start:min(start+reviewJobPayloadBatch, len(wanted))]
-		args := make([]any, len(chunk))
-		for i, id := range chunk {
-			args[i] = id
+		args := make([]any, 0, len(chunk)+1)
+		for _, id := range chunk {
+			args = append(args, id)
 		}
-		rows, err := s.db.QueryContext(ctx, `SELECT rowid, id, agent, payload_rev, payload FROM jobs
-			WHERE id IN (?`+strings.Repeat(",?", len(chunk)-1)+`)`, args...)
+		args = append(args, repo)
+		rows, err := s.db.QueryContext(ctx, reviewJobPayloadBatchSQL(len(chunk)), args...)
 		if err != nil {
 			return nil, err
 		}
@@ -1316,17 +1342,19 @@ func (s *Store) ListQueuedJobsInScope(ctx context.Context, repo, root string) ([
 	return jobs, rows.Err()
 }
 
-// ReprojectLiveJobScope re-derives repo and root_id for every job not in a
-// terminal state from its payload, with the decode every payload writer now
-// uses (jobProjectionFromPayload: Go's case-insensitive, last-key-wins field
-// matching, which the scheduler's own decode shares). It returns how many rows
-// changed. ListQueuedJobsInScope trusts a non-empty column to exclude a row, so
-// this repairs the rows older code projected differently: the SQL backfill of
-// repo (json_extract matches "repo" case-sensitively and takes the first
-// duplicate) and root_id left stale by a payload update (#2735). A row that
-// is not queued now is re-projected anyway when it is queued again, by
-// updateJobState or its payload writer; blocked and running rows are
-// repaired here too so the columns of every live row are right from the start.
+// ReprojectLiveJobScope re-derives repo, pull_request, and root_id for every
+// job not in a terminal state from its payload, with the decode every payload
+// writer now uses (jobProjectionFromPayload: Go's case-insensitive,
+// last-key-wins field matching, which the scheduler's own decode shares). It
+// returns how many rows changed. ListQueuedJobsInScope and
+// ListReviewJobsForPullPoll trust non-empty/non-zero scope columns to exclude
+// a row, so this repairs the rows older code projected differently: the SQL
+// backfill of repo/pull_request (json_extract matches keys case-sensitively
+// and takes the first duplicate) and root_id left stale by a payload update
+// (#2735, #3194). A row that is not queued now is re-projected anyway when it
+// is queued again, by updateJobState or its payload writer; blocked and
+// running rows are repaired here too so the columns of every live row are
+// right from the start.
 //
 // Each row is rewritten by rowid only while its payload IS the value read, in
 // the value's own storage class: a legacy payload stored as a BLOB never equals
@@ -1340,7 +1368,7 @@ func (s *Store) ReprojectLiveJobScope(ctx context.Context) (int, error) {
 		return 0, err
 	}
 	defer release()
-	rows, err := s.db.QueryContext(ctx, `SELECT rowid, id, payload, repo, root_id FROM jobs
+	rows, err := s.db.QueryContext(ctx, `SELECT rowid, id, payload, repo, pull_request, root_id FROM jobs
 		WHERE state NOT IN ('succeeded', 'failed', 'cancelled')`)
 	if err != nil {
 		return 0, err
@@ -1348,6 +1376,7 @@ func (s *Store) ReprojectLiveJobScope(ctx context.Context) (int, error) {
 	type stale struct {
 		rowid            int64
 		id, repo, rootID string
+		pullRequest      int
 		payload          any // as stored: string for TEXT, []byte for BLOB
 	}
 	var todo []stale
@@ -1355,15 +1384,16 @@ func (s *Store) ReprojectLiveJobScope(ctx context.Context) (int, error) {
 		var (
 			rowid            int64
 			id, repo, rootID string
+			pullRequest      int
 			payload          any
 		)
-		if err := rows.Scan(&rowid, &id, &payload, &repo, &rootID); err != nil {
+		if err := rows.Scan(&rowid, &id, &payload, &repo, &pullRequest, &rootID); err != nil {
 			rows.Close()
 			return 0, err
 		}
 		projection := jobProjectionFromPayload(storedPayloadText(payload))
-		if wantRoot := jobRootID(id, projection); repo != projection.Repo || rootID != wantRoot {
-			todo = append(todo, stale{rowid: rowid, id: id, payload: payload, repo: projection.Repo, rootID: wantRoot})
+		if wantRoot := jobRootID(id, projection); repo != projection.Repo || pullRequest != projection.PullRequest || rootID != wantRoot {
+			todo = append(todo, stale{rowid: rowid, id: id, payload: payload, repo: projection.Repo, pullRequest: projection.PullRequest, rootID: wantRoot})
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -1380,8 +1410,8 @@ func (s *Store) ReprojectLiveJobScope(ctx context.Context) (int, error) {
 	}
 	defer tx.Rollback()
 	for _, row := range todo {
-		result, err := tx.ExecContext(ctx, `UPDATE jobs SET repo = ?, root_id = ? WHERE rowid = ? AND payload IS ?`,
-			row.repo, row.rootID, row.rowid, row.payload)
+		result, err := tx.ExecContext(ctx, `UPDATE jobs SET repo = ?, pull_request = ?, root_id = ? WHERE rowid = ? AND payload IS ?`,
+			row.repo, row.pullRequest, row.rootID, row.rowid, row.payload)
 		if err != nil {
 			return 0, err
 		}
@@ -1390,7 +1420,7 @@ func (s *Store) ReprojectLiveJobScope(ctx context.Context) (int, error) {
 			return 0, err
 		}
 		if affected != 1 {
-			return 0, fmt.Errorf("job %s changed during the scope repair; its repo and root_id were not re-projected", row.id)
+			return 0, fmt.Errorf("job %s changed during the scope repair; its repo, pull_request and root_id were not re-projected", row.id)
 		}
 	}
 	if err := tx.Commit(); err != nil {
@@ -1819,7 +1849,7 @@ func (s *Store) transitionJobStateAtGeneration(ctx context.Context, id string, f
 // TransitionJobStateWithEventAtGeneration, a stale run loses the compare-and-swap
 // instead of rewriting the result of a newer lifecycle.
 func (s *Store) TransitionJobStatePayloadWithEventAtGeneration(ctx context.Context, id string, from string, fromGeneration int64, to string, payload string, event JobEvent, additionalEvents ...JobEvent) (bool, error) {
-	return s.transitionJobStatePayloadAtGeneration(ctx, id, from, fromGeneration, nil, to, payload, event, additionalEvents...)
+	return s.transitionJobStatePayload(ctx, id, from, &fromGeneration, nil, nil, to, payload, event, additionalEvents...)
 }
 
 // JobRunner identifies the process that claimed a running job: the runner_pid
@@ -1841,10 +1871,10 @@ func CurrentJobRunner() JobRunner {
 // running, plus the claiming process's identity, so a row that a different
 // process claimed, or that was re-queued and claimed again, does not match.
 func (s *Store) TransitionClaimedRunningJobPayloadWithEvent(ctx context.Context, id string, generation int64, runner JobRunner, to string, payload string, event JobEvent, additionalEvents ...JobEvent) (bool, error) {
-	return s.transitionJobStatePayloadAtGeneration(ctx, id, "running", generation, &runner, to, payload, event, additionalEvents...)
+	return s.transitionJobStatePayload(ctx, id, "running", &generation, &runner, nil, to, payload, event, additionalEvents...)
 }
 
-func (s *Store) transitionJobStatePayloadAtGeneration(ctx context.Context, id string, from string, fromGeneration int64, runner *JobRunner, to string, payload string, event JobEvent, additionalEvents ...JobEvent) (bool, error) {
+func (s *Store) transitionJobStatePayload(ctx context.Context, id string, from string, fromGeneration *int64, runner *JobRunner, expectedPayload *string, to string, payload string, event JobEvent, additionalEvents ...JobEvent) (bool, error) {
 	s.runBeforeJobPayloadWrite(id)
 	ctx, releaseLifecycle, fenceErr := s.AcquireJobLifecycle(ctx)
 	if fenceErr != nil {
@@ -1858,12 +1888,20 @@ func (s *Store) transitionJobStatePayloadAtGeneration(ctx context.Context, id st
 	defer tx.Rollback()
 
 	projection := jobProjectionFromPayload(payload)
-	query := `UPDATE jobs SET state = ?, ` + bumpLifecycleGenerationSQL + `, payload = ?, payload_rev = payload_rev + 1, model = COALESCE(NULLIF(?, ''), model), result_hash = ?, repo = ?, root_id = ?, pull_request = ?, blocker_retry_at = ?, blocker_suggested_action = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND state = ? AND lifecycle_generation = ? AND workflow_id = ?`
+	query := `UPDATE jobs SET state = ?, ` + bumpLifecycleGenerationSQL + `, payload = ?, payload_rev = payload_rev + 1, model = COALESCE(NULLIF(?, ''), model), result_hash = ?, repo = ?, root_id = ?, pull_request = ?, blocker_retry_at = ?, blocker_suggested_action = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND state = ? AND workflow_id = ?`
 	args := []any{to, to, payload, jobModel(projection), jobResultHashFromPayload(payload), projection.Repo, jobRootID(id, projection), projection.PullRequest, projection.BlockerRetryAt,
-		projection.BlockerSuggestedAction, id, from, fromGeneration, projection.WorkflowID}
+		projection.BlockerSuggestedAction, id, from, projection.WorkflowID}
+	if fromGeneration != nil {
+		query += ` AND lifecycle_generation = ?`
+		args = append(args, *fromGeneration)
+	}
 	if runner != nil {
 		query += ` AND runner_pid = ? AND runner_boot_id = ?`
 		args = append(args, runner.PID, strings.TrimSpace(runner.BootID))
+	}
+	if expectedPayload != nil {
+		query += queuedPayloadUnchangedClause
+		args = append(args, *expectedPayload)
 	}
 	result, err := tx.ExecContext(ctx, query, args...)
 	if err != nil {
@@ -2282,36 +2320,59 @@ func (s *Store) TransitionJobStatePayloadWithEventAndTaskTransition(ctx context.
 // back MUST use ModifyJobPayload so concurrent field updates are not lost
 // (#3071).
 func (s *Store) UpdateJobPayload(ctx context.Context, id string, payload string) error {
+	updated, err := s.updateJobPayload(ctx, id, payload, nil, "", nil)
+	if err != nil {
+		return err
+	}
+	if !updated {
+		return fmt.Errorf("job %q not found", id)
+	}
+	return nil
+}
+
+func (s *Store) updateJobPayload(ctx context.Context, id string, payload string, atGeneration *int64, requireState string, expectedPayload *string) (bool, error) {
 	s.runBeforeJobPayloadWrite(id)
 	ctx, releaseLifecycle, fenceErr := s.AcquireJobLifecycle(ctx)
 	if fenceErr != nil {
-		return fenceErr
+		return false, fenceErr
 	}
 	defer releaseLifecycle()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer tx.Rollback()
 	projection := jobProjectionFromPayload(payload)
-	result, err := tx.ExecContext(ctx, `UPDATE jobs SET payload = ?, payload_rev = payload_rev + 1, model = COALESCE(NULLIF(?, ''), model), result_hash = ?, repo = ?, root_id = ?, pull_request = ?, blocker_retry_at = ?, blocker_suggested_action = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND workflow_id = ?`,
-		payload, jobModel(projection), jobResultHashFromPayload(payload), projection.Repo, jobRootID(id, projection), projection.PullRequest, projection.BlockerRetryAt,
-		projection.BlockerSuggestedAction, id, projection.WorkflowID)
+	query := `UPDATE jobs SET payload = ?, payload_rev = payload_rev + 1, model = COALESCE(NULLIF(?, ''), model), result_hash = ?, repo = ?, root_id = ?, pull_request = ?, blocker_retry_at = ?, blocker_suggested_action = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND workflow_id = ?`
+	args := []any{payload, jobModel(projection), jobResultHashFromPayload(payload), projection.Repo, jobRootID(id, projection), projection.PullRequest, projection.BlockerRetryAt,
+		projection.BlockerSuggestedAction, id, projection.WorkflowID}
+	if atGeneration != nil {
+		query += ` AND lifecycle_generation = ?`
+		args = append(args, *atGeneration)
+	}
+	if requireState != "" {
+		query += ` AND state = ?`
+		args = append(args, requireState)
+	}
+	if expectedPayload != nil {
+		query += queuedPayloadUnchangedClause
+		args = append(args, *expectedPayload)
+	}
+	result, err := tx.ExecContext(ctx, query, args...)
 	if err != nil {
-		return err
+		return false, err
 	}
 	affected, err := result.RowsAffected()
 	if err != nil {
-		return err
+		return false, err
 	}
 	if affected == 0 {
 		if err := rejectWorkflowIDMismatch(ctx, tx, id, projection.WorkflowID); err != nil {
-			return err
+			return false, err
 		}
-		return requireAffected(result, "job", id)
+		return false, tx.Commit()
 	}
-	return tx.Commit()
-
+	return true, tx.Commit()
 }
 
 // UpdateJobPayloadAtGeneration is UpdateJobPayload with the job's LIFECYCLE
@@ -2542,36 +2603,7 @@ func (s *Store) RecordQueuedJobEventIfPayloadUnchanged(ctx context.Context, id s
 // at atGeneration without comparing the prior payload bytes. Callers that
 // read-modify-write MUST use ModifyJobPayload with AtGeneration set (#3071).
 func (s *Store) UpdateJobPayloadAtGeneration(ctx context.Context, id string, payload string, atGeneration int64) (bool, error) {
-	s.runBeforeJobPayloadWrite(id)
-	ctx, releaseLifecycle, fenceErr := s.AcquireJobLifecycle(ctx)
-	if fenceErr != nil {
-		return false, fenceErr
-	}
-	defer releaseLifecycle()
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return false, err
-	}
-	defer tx.Rollback()
-	projection := jobProjectionFromPayload(payload)
-	result, err := tx.ExecContext(ctx, `UPDATE jobs SET payload = ?, payload_rev = payload_rev + 1, model = COALESCE(NULLIF(?, ''), model), result_hash = ?, repo = ?, root_id = ?, pull_request = ?, blocker_retry_at = ?, blocker_suggested_action = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND workflow_id = ? AND lifecycle_generation = ?`,
-		payload, jobModel(projection), jobResultHashFromPayload(payload), projection.Repo, jobRootID(id, projection), projection.PullRequest, projection.BlockerRetryAt,
-		projection.BlockerSuggestedAction, id, projection.WorkflowID, atGeneration)
-	if err != nil {
-		return false, err
-	}
-	affected, err := result.RowsAffected()
-	if err != nil {
-		return false, err
-	}
-	if affected == 0 {
-		if err := rejectWorkflowIDMismatch(ctx, tx, id, projection.WorkflowID); err != nil {
-			return false, err
-		}
-		return false, tx.Commit()
-	}
-	return true, tx.Commit()
-
+	return s.updateJobPayload(ctx, id, payload, &atGeneration, "", nil)
 }
 
 // UpdateJobPayloadAndStateWithEvent unconditionally replaces a job's whole
@@ -2640,8 +2672,8 @@ type ModifyJobPayloadOptions struct {
 	// RequireState, when non-empty, requires state = RequireState.
 	// A state mismatch returns (false, nil) with the row untouched.
 	RequireState string
-	// MaxAttempts bounds the CAS retry loop. Zero defaults to 8.
-	MaxAttempts int
+	// maxAttempts bounds the CAS retry loop in tests. Zero defaults to 8.
+	maxAttempts int
 }
 
 // ModifyJobPayload performs a bounded compare-and-swap read-modify-write of
@@ -2649,13 +2681,13 @@ type ModifyJobPayloadOptions struct {
 // modify(current) to compute the next payload, and writes with
 // `AND payload IS ?` plus any generation/state predicates in opts. If another
 // writer modified the payload between the read and the write, ModifyJobPayload
-// re-reads and re-applies modify up to MaxAttempts times.
+// re-reads and re-applies modify up to defaultJobPayloadCASAttempts times.
 //
 // Returns (true, nil) when the write committed, (false, nil) when modify
 // returned write=false or a generation/state predicate did not match, and
 // (false, ErrJobPayloadCASExhausted) when all attempts lost the payload CAS.
 func (s *Store) ModifyJobPayload(ctx context.Context, id string, opts ModifyJobPayloadOptions, modify func(current Job) (next string, write bool, err error)) (bool, error) {
-	maxAttempts := opts.MaxAttempts
+	maxAttempts := opts.maxAttempts
 	if maxAttempts <= 0 {
 		maxAttempts = defaultJobPayloadCASAttempts
 	}
@@ -2681,7 +2713,7 @@ func (s *Store) ModifyJobPayload(ctx context.Context, id string, opts ModifyJobP
 		if !write {
 			return false, nil
 		}
-		written, err := s.updateJobPayloadIfUnchanged(ctx, id, current.Payload, next, opts)
+		written, err := s.updateJobPayload(ctx, id, next, opts.AtGeneration, opts.RequireState, &current.Payload)
 		if err != nil {
 			return false, err
 		}
@@ -2705,56 +2737,13 @@ func (s *Store) ModifyJobPayload(ctx context.Context, id string, opts ModifyJobP
 	return false, fmt.Errorf("%w: job %s after %d attempts", ErrJobPayloadCASExhausted, id, maxAttempts)
 }
 
-func (s *Store) updateJobPayloadIfUnchanged(ctx context.Context, id string, expected string, payload string, opts ModifyJobPayloadOptions) (bool, error) {
-	s.runBeforeJobPayloadWrite(id)
-	ctx, releaseLifecycle, fenceErr := s.AcquireJobLifecycle(ctx)
-	if fenceErr != nil {
-		return false, fenceErr
-	}
-	defer releaseLifecycle()
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return false, err
-	}
-	defer tx.Rollback()
-	projection := jobProjectionFromPayload(payload)
-	query := `UPDATE jobs SET payload = ?, payload_rev = payload_rev + 1, model = COALESCE(NULLIF(?, ''), model), result_hash = ?, repo = ?, root_id = ?, pull_request = ?, blocker_retry_at = ?, blocker_suggested_action = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND workflow_id = ?`
-	args := []any{payload, jobModel(projection), jobResultHashFromPayload(payload), projection.Repo, jobRootID(id, projection), projection.PullRequest, projection.BlockerRetryAt,
-		projection.BlockerSuggestedAction, id, projection.WorkflowID}
-	if opts.AtGeneration != nil {
-		query += ` AND lifecycle_generation = ?`
-		args = append(args, *opts.AtGeneration)
-	}
-	if opts.RequireState != "" {
-		query += ` AND state = ?`
-		args = append(args, opts.RequireState)
-	}
-	query += queuedPayloadUnchangedClause
-	args = append(args, expected)
-	result, err := tx.ExecContext(ctx, query, args...)
-	if err != nil {
-		return false, err
-	}
-	affected, err := result.RowsAffected()
-	if err != nil {
-		return false, err
-	}
-	if affected == 0 {
-		if err := rejectWorkflowIDMismatch(ctx, tx, id, projection.WorkflowID); err != nil {
-			return false, err
-		}
-		return false, nil
-	}
-	return true, tx.Commit()
-}
-
 // ModifyJobPayloadAndTransitionWithEvent atomically updates job id's payload
 // (guarded by a compare-and-swap on the payload read), transitions its state
 // from `from` to `to`, bumps lifecycle_generation per bumpLifecycleGenerationSQL,
 // appends event (and additionalEvents), and resolves any awaited review facts
 // in a single transaction (#3071).
 func (s *Store) ModifyJobPayloadAndTransitionWithEvent(ctx context.Context, id string, from string, to string, opts ModifyJobPayloadOptions, event JobEvent, modify func(current Job) (next string, write bool, err error), additionalEvents ...JobEvent) (bool, error) {
-	maxAttempts := opts.MaxAttempts
+	maxAttempts := opts.maxAttempts
 	if maxAttempts <= 0 {
 		maxAttempts = defaultJobPayloadCASAttempts
 	}
@@ -2780,7 +2769,7 @@ func (s *Store) ModifyJobPayloadAndTransitionWithEvent(ctx context.Context, id s
 		if !write {
 			return false, nil
 		}
-		transitioned, err := s.transitionJobStatePayloadIfUnchanged(ctx, id, from, to, current.Payload, next, opts.AtGeneration, event, additionalEvents...)
+		transitioned, err := s.transitionJobStatePayload(ctx, id, from, opts.AtGeneration, nil, &current.Payload, to, next, event, additionalEvents...)
 		if err != nil {
 			return false, err
 		}
@@ -2799,62 +2788,6 @@ func (s *Store) ModifyJobPayloadAndTransitionWithEvent(ctx context.Context, id s
 		return false, nil
 	}
 	return false, fmt.Errorf("%w: job %s after %d attempts", ErrJobPayloadCASExhausted, id, maxAttempts)
-}
-
-func (s *Store) transitionJobStatePayloadIfUnchanged(ctx context.Context, id string, from string, to string, expected string, payload string, atGeneration *int64, event JobEvent, additionalEvents ...JobEvent) (bool, error) {
-	s.runBeforeJobPayloadWrite(id)
-	ctx, releaseLifecycle, fenceErr := s.AcquireJobLifecycle(ctx)
-	if fenceErr != nil {
-		return false, fenceErr
-	}
-	defer releaseLifecycle()
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return false, err
-	}
-	defer tx.Rollback()
-	projection := jobProjectionFromPayload(payload)
-	query := `UPDATE jobs SET state = ?, ` + bumpLifecycleGenerationSQL + `, payload = ?, payload_rev = payload_rev + 1, model = COALESCE(NULLIF(?, ''), model), result_hash = ?, repo = ?, root_id = ?, pull_request = ?, blocker_retry_at = ?, blocker_suggested_action = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND state = ? AND workflow_id = ?`
-	args := []any{to, to, payload, jobModel(projection), jobResultHashFromPayload(payload), projection.Repo, jobRootID(id, projection), projection.PullRequest, projection.BlockerRetryAt,
-		projection.BlockerSuggestedAction, id, from, projection.WorkflowID}
-	if atGeneration != nil {
-		query += ` AND lifecycle_generation = ?`
-		args = append(args, *atGeneration)
-	}
-	query += queuedPayloadUnchangedClause
-	args = append(args, expected)
-	result, err := tx.ExecContext(ctx, query, args...)
-	if err != nil {
-		return false, err
-	}
-	affected, err := result.RowsAffected()
-	if err != nil {
-		return false, err
-	}
-	if affected == 0 {
-		if err := rejectWorkflowIDMismatch(ctx, tx, id, projection.WorkflowID); err != nil {
-			return false, err
-		}
-		return false, nil
-	}
-	if event.JobID == "" {
-		event.JobID = id
-	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO job_events(job_id, kind, message) VALUES (?, ?, ?)`, event.JobID, event.Kind, event.Message); err != nil {
-		return false, err
-	}
-	for _, additional := range additionalEvents {
-		if additional.JobID == "" {
-			additional.JobID = id
-		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO job_events(job_id, kind, message) VALUES (?, ?, ?)`, additional.JobID, additional.Kind, additional.Message); err != nil {
-			return false, err
-		}
-	}
-	if err := resolveStoredAwaitedReviewFactTx(ctx, tx, id, to, s.blockingSeverityFor, time.Now().UTC()); err != nil {
-		return false, err
-	}
-	return true, tx.Commit()
 }
 
 type queryRower interface {

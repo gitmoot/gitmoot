@@ -57,7 +57,7 @@ func LoadAdmissionPolicy(paths Paths) (AdmissionPolicy, error) {
 	}
 	policy := DefaultAdmissionPolicy()
 	current := false
-	for _, raw := range strings.Split(string(content), "\n") {
+	for _, raw := range strings.Split(content, "\n") {
 		line := strings.TrimSpace(stripConfigComment(raw))
 		if line == "" {
 			continue

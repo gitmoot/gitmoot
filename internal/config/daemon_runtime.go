@@ -87,7 +87,7 @@ func LoadDaemonRuntimeConfig(paths Paths) (DaemonRuntimeConfig, error) {
 	if err != nil {
 		return DaemonRuntimeConfig{}, err
 	}
-	return daemonRuntimeMemo.load(paths.ConfigFile, content, parseDaemonRuntimeConfig, func(cfg DaemonRuntimeConfig) DaemonRuntimeConfig { return cfg })
+	return daemonRuntimeMemo.load(paths.ConfigFile, []byte(content), parseDaemonRuntimeConfig, func(cfg DaemonRuntimeConfig) DaemonRuntimeConfig { return cfg })
 }
 
 var daemonRuntimeMemo contentMemo[DaemonRuntimeConfig]

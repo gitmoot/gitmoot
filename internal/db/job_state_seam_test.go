@@ -64,11 +64,10 @@ var jobStateWriteAllowlist = map[string]int{
 	// contributes a SECOND write (its payload-free arm) that arrived from main. All three
 	// carry bumpLifecycleGenerationSQL; the count was verified by listing every writer with
 	// its bump count, not by adjusting the total until the test passed.
-	// The FIFTEENTH is #3071's ModifyJobPayloadAndTransitionWithEvent: the
-	// payload compare-and-swap that re-queues a running job with its blocker
-	// fields. It is state-anchored (state = from) and carries
-	// bumpLifecycleGenerationSQL like the transition it replaces.
-	"internal/db/store_jobs.go": 15,
+	// #3071 briefly added a fifteenth writer (transitionJobStatePayloadIfUnchanged);
+	// #3192 folded it back into transitionJobStatePayload with an optional
+	// payload IS ? predicate, returning the count to 14.
+	"internal/db/store_jobs.go": 14,
 }
 
 // TestEveryJobStateWriteBumpsTheLifecycleGeneration enforces the seam #1407's design rests on.

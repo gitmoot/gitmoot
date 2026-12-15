@@ -170,3 +170,23 @@ func TestMessageDaemonNotifiesAgyRecipient(t *testing.T) {
 		t.Fatalf("agy recipient was not dispatched: calls=%d pane=%q log=%s", wake.promptCalls, wake.pane, diagnostic.String())
 	}
 }
+
+func TestSeatWakeStallReasonClassifiesHibernatedWake(t *testing.T) {
+	for _, tc := range []struct {
+		reason string
+		want   bool
+	}{
+		{cockpit.NotificationRecipientWaking, true},
+		{cockpit.NotificationRecipientWaking + " (wake still running)", true},
+		{cockpit.NotificationRecipientWaking + " (pane_waking)", true},
+		{cockpit.NotificationRecipientWakeFailed, true},
+		{cockpit.NotificationRecipientWakeFailed + " (pane_wake_failed)", true},
+		{cockpit.NotificationRemotePending, false},
+		{cockpit.NotificationAwaitingNextTurn, false},
+		{messageRecipientUnregisteredReason, false},
+	} {
+		if got := isSeatWakeStallReason(tc.reason); got != tc.want {
+			t.Errorf("isSeatWakeStallReason(%q) = %t, want %t", tc.reason, got, tc.want)
+		}
+	}
+}

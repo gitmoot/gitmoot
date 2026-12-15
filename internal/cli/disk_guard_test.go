@@ -302,3 +302,24 @@ func TestDaemonDiskGuardLineReportsHealthyAndUnhealthy(t *testing.T) {
 		t.Fatalf("unhealthy status line = %q", line)
 	}
 }
+
+func TestNilReviewConfigSnapshotMethodsAreSafe(t *testing.T) {
+	home := t.TempDir()
+	paths := config.PathsForHome(home)
+	if err := config.Initialize(paths); err != nil {
+		t.Fatal(err)
+	}
+	worker := jobWorker{ConfigHome: home}
+	var snapshot *reviewConfigSnapshot
+	_ = snapshot.at(paths)
+	gotPaths, _, err := snapshot.load(worker)
+	if err != nil {
+		t.Fatalf("nil snapshot.load() returned error: %v", err)
+	}
+	if gotPaths.ConfigFile != paths.ConfigFile {
+		t.Fatalf("nil snapshot.load() ConfigFile = %q, want %q", gotPaths.ConfigFile, paths.ConfigFile)
+	}
+	if _, err := snapshot.remoteExec(worker); err != nil {
+		t.Fatalf("nil snapshot.remoteExec() returned error: %v", err)
+	}
+}

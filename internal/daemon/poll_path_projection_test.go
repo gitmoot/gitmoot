@@ -307,39 +307,51 @@ func routingPull(number int64, headSHA string) github.PullRequest {
 	}
 }
 
-// One poll's review consumers must decode each review payload ONCE, not once per
-// open PR (#2530). The review list was host-wide, so re-decoding made every
-// poll cost open PRs x all review jobs JSON decodes: on the live store, 59% of
-// daemon CPU sat in pullRequestWorkflowRouting's json.Unmarshal.
+// One poll's review consumers must decode each review payload ONCE per PR, not
+// once per consumer (#2530, #3194). Both pullRequestWorkflowRouting and
+// supersedeStaleReviewJobs inspect a PR's review jobs during the same poll.
 //
-// Observed as allocations because a decode is nothing else a test can see: after
-// the first PR has warmed the poll's memo, routing and superseding another PR must
-// allocate far less than one object per review job. Re-decoding allocates many per
-// job and fails by orders of magnitude, not by noise.
+// Observed as allocations because a decode is nothing else a test can see:
+// after the first consumer warms the poll's memo for a PR, a second consumer
+// on that same PR must allocate far less than one object per review job.
+// Re-decoding allocates many per job and fails by orders of magnitude, not by
+// noise.
 func TestPollReviewConsumersDecodeEachPayloadOncePerPoll(t *testing.T) {
 	ctx := context.Background()
 	store := testStore(t)
 	repo := github.Repository{Owner: "gitmoot", Name: "gitmoot"}
 	const reviewJobs = 200
+	pull := routingPull(2, "head-2")
 	for i := range reviewJobs {
-		// Bound to PRs no consumer below routes, so nothing is superseded.
-		seedRoutingReviewJob(t, store, repo.FullName(), 1000+i, fmt.Sprintf("review-%03d", i), "head")
+		// Seeded on the measured PR at its current head so every job is in
+		// scope and nothing is superseded.
+		seedRoutingReviewJob(t, store, repo.FullName(), int(pull.Number), fmt.Sprintf("review-%03d", i), pull.HeadSHA)
 	}
 	d := Daemon{Repo: repo, Store: store, Workflow: &workflow.Engine{Store: store}}
+	// Confirm the unmemoized path actually decodes the seeded jobs so the
+	// warmed assertion below cannot pass vacuously.
+	unwarmed := testing.AllocsPerRun(1, func() {
+		if _, err := d.pullRequestWorkflowRouting(ctx, pull, nil); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if unwarmed < reviewJobs {
+		t.Fatalf("unwarmed routing allocated only %.0f objects over %d review jobs; test setup is vacuous", unwarmed, reviewJobs)
+	}
 	memo := newReviewJobsMemo(store, repo.FullName())
-	if _, err := d.pullRequestWorkflowRouting(ctx, routingPull(1, "head-1"), memo); err != nil {
+	if _, err := d.pullRequestWorkflowRouting(ctx, pull, memo); err != nil {
 		t.Fatal(err)
 	}
 	allocs := testing.AllocsPerRun(5, func() {
-		if _, err := d.pullRequestWorkflowRouting(ctx, routingPull(2, "head-2"), memo); err != nil {
+		if _, err := d.pullRequestWorkflowRouting(ctx, pull, memo); err != nil {
 			t.Fatal(err)
 		}
-		if err := d.supersedeStaleReviewJobs(ctx, routingPull(2, "head-2"), memo); err != nil {
+		if err := d.supersedeStaleReviewJobs(ctx, pull, memo); err != nil {
 			t.Fatal(err)
 		}
 	})
 	if allocs >= reviewJobs {
-		t.Fatalf("a warmed poll allocated %.0f objects routing one more PR over %d review jobs: payloads are re-decoded per PR", allocs, reviewJobs)
+		t.Fatalf("a warmed poll allocated %.0f objects across review consumers over %d review jobs: payloads are re-decoded per consumer", allocs, reviewJobs)
 	}
 }
 

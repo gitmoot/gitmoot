@@ -193,7 +193,7 @@ func LoadRemoteExecConfig(paths Paths) (RemoteExecConfig, error) {
 	if err != nil {
 		return RemoteExecConfig{}, err
 	}
-	cfg, err := remoteExecMemo.load(paths.ConfigFile, content, parseRemoteExecConfig, RemoteExecConfig.clone)
+	cfg, err := remoteExecMemo.load(paths.ConfigFile, []byte(content), parseRemoteExecConfig, RemoteExecConfig.clone)
 	if err != nil {
 		return RemoteExecConfig{}, err
 	}

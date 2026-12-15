@@ -101,12 +101,6 @@ func inspectDelegationWorktreeUsage(ctx context.Context, paths config.Paths, sto
 
 	owned := map[string]delegationWorktreeClass{}
 	for _, claim := range claims {
-		if strings.TrimSpace(claim.WorktreePath) == "" {
-			continue
-		}
-		if strings.TrimSpace(claim.DelegationID) == "" && !claim.ReadOnlyWorktree {
-			continue // ordinary task/shared-checkout payload
-		}
 		path, ok := worktreePathUnderAnyRoot(usage.Roots, claim.WorktreePath)
 		if !ok {
 			continue

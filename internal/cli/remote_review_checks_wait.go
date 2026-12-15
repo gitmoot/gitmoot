@@ -189,6 +189,10 @@ type reviewConfigSnapshot struct {
 // It reuses the pass's own reading when that came from the same file, and
 // never resolves configPaths itself.
 func (s *reviewConfigSnapshot) at(paths config.Paths) config.ReviewConfig {
+	if s == nil {
+		reviewConfig, _ := config.LoadReviewConfig(paths)
+		return reviewConfig
+	}
 	if s.loaded && s.err == nil && s.paths.ConfigFile == paths.ConfigFile {
 		return s.config
 	}
@@ -203,6 +207,9 @@ func (s *reviewConfigSnapshot) at(paths config.Paths) config.ReviewConfig {
 // resolve the config paths; a file that does not parse yields what the
 // loader kept, as every reader of this configuration has used it.
 func (s *reviewConfigSnapshot) load(worker jobWorker) (config.Paths, config.ReviewConfig, error) {
+	if s == nil {
+		return (&reviewConfigSnapshot{}).load(worker)
+	}
 	if !s.loaded {
 		s.loaded = true
 		if s.paths, s.err = worker.configPaths(); s.err == nil {
@@ -217,6 +224,9 @@ func (s *reviewConfigSnapshot) load(worker jobWorker) (config.Paths, config.Revi
 // snapshot on first use, so routing validates runtimes against the same
 // reading as the review configuration.
 func (s *reviewConfigSnapshot) remoteExec(worker jobWorker) (config.RemoteExecConfig, error) {
+	if s == nil {
+		return (&reviewConfigSnapshot{}).remoteExec(worker)
+	}
 	if _, _, err := s.load(worker); err != nil {
 		return config.RemoteExecConfig{}, err
 	}
@@ -230,9 +240,6 @@ func (w jobWorker) filterChecksGateWaits(jobs []db.Job, snapshot *reviewConfigSn
 	now := time.Now()
 	if !w.checksGateWaits.prune(jobs, now) {
 		return jobs
-	}
-	if snapshot == nil {
-		snapshot = &reviewConfigSnapshot{}
 	}
 	_, reviewConfig, err := snapshot.load(w)
 	return w.checksGateWaits.filter(jobs, now, func(payload workflow.JobPayload) bool {

@@ -1,7 +1,6 @@
 package config
 
 import (
-	"bytes"
 	"os"
 	"sync"
 	"syscall"
@@ -31,7 +30,7 @@ var configFile struct {
 	sync.Mutex
 	path    string
 	stat    configFileStat
-	content []byte
+	content string
 }
 
 func statConfigFile(path string) (configFileStat, time.Time, bool) {
@@ -50,13 +49,14 @@ func statConfigFile(path string) (configFileStat, time.Time, bool) {
 	}, time.Unix(0, ctime), true
 }
 
-// readConfigFile returns a config file's bytes, re-reading the file only when
-// its stat changed (#3073). The daemon loads several config sections on every
-// worker tick for every repository, and each load used to read the whole file
-// again: on the live fleet that was most of the daemon's allocation. The
-// returned slice is shared with every other reader and must never be
-// written; a caller that edits the file reads it with os.ReadFile instead.
-func readConfigFile(path string) ([]byte, error) {
+// readConfigFile returns a config file's contents as an immutable string,
+// re-reading the file only when its stat changed (#3073, #3190). The daemon
+// loads several config sections on every worker tick for every repository, and
+// each load used to read the whole file again: on the live fleet that was most
+// of the daemon's allocation. Returning a string lets callers share the cached
+// text without copying or aliasing hazards; a caller that edits the file reads
+// it with os.ReadFile instead.
+func readConfigFile(path string) (string, error) {
 	before, changed, ok := statConfigFile(path)
 	if ok {
 		configFile.Lock()
@@ -67,16 +67,20 @@ func readConfigFile(path string) ([]byte, error) {
 			return content, nil
 		}
 	}
-	content, err := os.ReadFile(path)
-	if err != nil || !ok || time.Since(changed) < configFileRacyWindow {
-		return content, err
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
 	}
-	// Keep the bytes only if the file did not change while it was read.
+	content := string(raw)
+	if !ok || time.Since(changed) < configFileRacyWindow {
+		return content, nil
+	}
+	// Keep the string only if the file did not change while it was read.
 	if after, _, ok := statConfigFile(path); !ok || after != before || int64(len(content)) != before.size {
 		return content, nil
 	}
 	configFile.Lock()
-	configFile.path, configFile.stat, configFile.content = path, before, bytes.Clone(content)
+	configFile.path, configFile.stat, configFile.content = path, before, content
 	configFile.Unlock()
 	return content, nil
 }

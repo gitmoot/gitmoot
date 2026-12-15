@@ -293,6 +293,14 @@ func jobRequestExecBackend(value *string) string {
 	return strings.TrimSpace(*value)
 }
 
+// JobPayload is the JSON payload stored in jobs.payload.
+//
+// Encoding invariant (#3213): every writer of TaskID ("task_id") and Branch
+// ("branch") must marshal with standard encoding/json.Marshal (or carry those
+// Go-written bytes through SQLite json_set unchanged). FindLiveTaskJob's
+// SQLite prefilter (taskPayloadNeedles) relies on that escaping; a writer
+// that escapes these fields differently would hide a live job and let its
+// task be retired.
 type JobPayload struct {
 	Repo             string `json:"repo"`
 	Branch           string `json:"branch"`

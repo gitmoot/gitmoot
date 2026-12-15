@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"reflect"
 	"strconv"
 	"strings"
 	"time"
@@ -116,7 +117,9 @@ func orUnknownState(state org.LifecycleState) org.LifecycleState {
 // seatless, remote, turn-hook runtime).
 func isSeatWakeStallReason(reason string) bool {
 	return reason == messageRecipientStateUnavailableReason || reason == messageRecipientUnboundReason ||
-		strings.HasPrefix(reason, messageRecipientNotDeliverablePrefix)
+		strings.HasPrefix(reason, messageRecipientNotDeliverablePrefix) ||
+		strings.HasPrefix(reason, cockpit.NotificationRecipientWaking) ||
+		strings.HasPrefix(reason, cockpit.NotificationRecipientWakeFailed)
 }
 
 type seatWakeStallNotifier interface {
@@ -301,9 +304,7 @@ func joinWakeIDs(ids []int64) string {
 // as well, so a Herdr that times out costs the pass one timeout rather than
 // one per recipient.
 type orgSnapshotMemo struct {
-	// now is the memo's clock; nil means time.Now.
-	now     func() time.Time
-	roster  string
+	members []config.OrgRole
 	takenAt time.Time
 	snap    org.Snapshot
 	err     error
@@ -325,45 +326,21 @@ func withOrgSnapshotMemo(ctx context.Context, memo *orgSnapshotMemo) context.Con
 // forget makes the next probe take a fresh snapshot.
 func (m *orgSnapshotMemo) forget() {
 	m.takenAt = time.Time{}
-	m.snap, m.err, m.roster = org.Snapshot{}, nil, ""
-}
-
-func (m *orgSnapshotMemo) clock() time.Time {
-	if m.now != nil {
-		return m.now()
-	}
-	return time.Now()
-}
-
-// orgRosterKey identifies what a snapshot was taken for: the provider binds
-// each member's name to its pane.
-func orgRosterKey(members []config.OrgRole) string {
-	var key strings.Builder
-	for _, member := range members {
-		key.WriteString(member.Name)
-		key.WriteByte(0)
-		key.WriteString(member.Pane)
-		key.WriteByte(1)
-	}
-	return key.String()
+	m.snap, m.err, m.members = org.Snapshot{}, nil, nil
 }
 
 func readinessSnapshot(ctx context.Context, cfg config.OrgConfig) (org.Snapshot, error) {
 	members := loadOrgRoster(ctx, nil, cfg).Members()
 	memo, _ := ctx.Value(orgSnapshotMemoKey{}).(*orgSnapshotMemo)
-	var roster string
-	if memo != nil {
-		roster = orgRosterKey(members)
-		if !memo.takenAt.IsZero() && memo.roster == roster && memo.clock().Sub(memo.takenAt) < orgSnapshotMemoMaxAge {
-			return memo.snap, memo.err
-		}
+	if memo != nil && !memo.takenAt.IsZero() && reflect.DeepEqual(memo.members, members) && time.Since(memo.takenAt) < orgSnapshotMemoMaxAge {
+		return memo.snap, memo.err
 	}
 	probe, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	snap, err := orgMembersSnapshot(probe, members)
 	if memo != nil {
 		// Aged from when the snapshot was read, not from when the probe began.
-		memo.roster, memo.takenAt, memo.snap, memo.err = roster, memo.clock(), snap, err
+		memo.members, memo.takenAt, memo.snap, memo.err = members, time.Now(), snap, err
 	}
 	return snap, err
 }

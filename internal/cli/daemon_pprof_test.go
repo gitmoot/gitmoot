@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"net/http"
@@ -10,11 +11,11 @@ import (
 	"time"
 )
 
-// TestDaemonPprofMuxServesGoroutineProfile verifies the dedicated mux serves the
+// TestPprofMuxServesGoroutineProfile verifies the dedicated mux serves the
 // named goroutine profile (the dump #1111 needs) and does not 404 the index.
-func TestDaemonPprofMuxServesGoroutineProfile(t *testing.T) {
+func TestPprofMuxServesGoroutineProfile(t *testing.T) {
 	t.Parallel()
-	mux := newDaemonPprofMux()
+	mux := newPprofMux()
 	for _, path := range []string{"/debug/pprof/", "/debug/pprof/goroutine?debug=1"} {
 		rec := httptest.NewRecorder()
 		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
@@ -30,15 +31,15 @@ func TestDaemonPprofMuxServesGoroutineProfile(t *testing.T) {
 	}
 }
 
-// TestDaemonPprofDoesNotUseDefaultServeMux proves the pprof handlers are NOT on
+// TestPprofDoesNotUseDefaultServeMux proves the pprof handlers are NOT on
 // http.DefaultServeMux, so importing net/http/pprof can't leak them onto another
 // server that serves the default mux.
-func TestDaemonPprofDoesNotUseDefaultServeMux(t *testing.T) {
+func TestPprofDoesNotUseDefaultServeMux(t *testing.T) {
 	t.Parallel()
-	// net/http/pprof's init registers on DefaultServeMux; a defensive daemon must
+	// net/http/pprof's init registers on DefaultServeMux; a defensive server must
 	// not SERVE the default mux. We assert our start path serves our own mux by
 	// checking a bogus path 404s on our mux (index only matches /debug/pprof/).
-	mux := newDaemonPprofMux()
+	mux := newPprofMux()
 	rec := httptest.NewRecorder()
 	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/not-pprof", nil))
 	if rec.Code == http.StatusOK {
@@ -46,11 +47,21 @@ func TestDaemonPprofDoesNotUseDefaultServeMux(t *testing.T) {
 	}
 }
 
-// TestStartDaemonPprofServerStopsOnContextCancel verifies the listener starts and
-// shuts down cleanly when its context is cancelled (no leaked goroutine/port).
-func TestStartDaemonPprofServerStopsOnContextCancel(t *testing.T) {
+// TestStartPprofServerStopsOnContextCancel verifies the listener starts and
+// shuts down cleanly when its context is cancelled (no leaked goroutine/port),
+// and that empty or whitespace-only addresses are a no-op.
+func TestStartPprofServerStopsOnContextCancel(t *testing.T) {
+	for _, blank := range []string{"", " \t\n "} {
+		var out bytes.Buffer
+		stop := startPprofServer(context.Background(), blank, &out)
+		stop()
+		if out.Len() != 0 {
+			t.Fatalf("blank addr %q wrote %q, want no-op", blank, out.String())
+		}
+	}
+
 	ctx, cancel := context.WithCancel(context.Background())
-	stop := startDaemonPprofServer(ctx, "127.0.0.1:0", io.Discard)
+	stop := startPprofServer(ctx, "127.0.0.1:0", io.Discard)
 	cancel()
 	stop()
 	// A second stop must be safe (idempotent shutdown).

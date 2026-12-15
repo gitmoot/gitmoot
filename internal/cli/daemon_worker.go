@@ -400,51 +400,78 @@ func excludeLaneReselectHeld(pending []db.Job, held map[string]time.Time, now ti
 // into a job that went back to the queue unclaimed: the worktree path, the
 // read-only seat and the checkout note, and nothing else, so a route the
 // worker refreshed or a hold another writer set meanwhile is kept. Each write
-// is a compare-and-swap on the exact payload read (queued, same generation);
-// a lost swap re-reads and re-applies, so no other writer's fields are lost.
+// goes through ModifyJobPayload (RequireState: queued, bounded CAS retries),
+// so a lost swap re-reads and re-applies and no other writer's fields are lost.
 //
 // removable reports whether no row references the worktree any longer: the
 // restore succeeded, or the row had already moved off it. A row that still
-// references it in any other state (claimed by run start, or a newer
-// generation), or one that kept changing, keeps it.
+// references it in any other state (claimed by run start), or one that kept
+// changing past the CAS retry bound, keeps it.
 func restoreQueuedPoolIsolation(ctx context.Context, store *db.Store, jobID, worktreePath, repoCheckout, payloadBeforeIsolation string) (removable bool, err error) {
 	var before workflow.JobPayload
 	if err := json.Unmarshal([]byte(payloadBeforeIsolation), &before); err != nil {
 		return false, err
 	}
-	for attempt := 0; attempt < queuedPayloadSwapAttempts; attempt++ {
-		job, err := store.GetJob(ctx, jobID)
-		if err != nil {
-			return false, err
-		}
+	alreadyOffWorktree := false
+	written, err := store.ModifyJobPayload(ctx, jobID, db.ModifyJobPayloadOptions{RequireState: string(workflow.JobQueued)}, func(job db.Job) (string, bool, error) {
+		alreadyOffWorktree = false
 		current, err := daemonJobPayload(job)
 		if err != nil {
-			return false, err
+			return "", false, err
 		}
 		if strings.TrimSpace(current.WorktreePath) != strings.TrimSpace(worktreePath) {
-			return true, nil
+			alreadyOffWorktree = true
+			return "", false, nil
 		}
-		if job.State != string(workflow.JobQueued) {
-			return false, nil
-		}
-		current.WorktreePath = before.WorktreePath
-		current.ReadOnlySeat = before.ReadOnlySeat
-		current.Instructions = removeAppendedNote(current.Instructions, before.Instructions, workflow.ReadOnlyWorktreeContextNote(repoCheckout))
+		restorePoolIsolationFields(&current, before, repoCheckout)
 		encoded, err := json.Marshal(current)
 		if err != nil {
-			return false, err
+			return "", false, err
 		}
-		changed, err := store.UpdateQueuedJobPayloadIfUnchanged(ctx, jobID, job.Payload, string(encoded), job.LifecycleGeneration)
-		if err != nil || changed {
-			return changed, err
+		return string(encoded), true, nil
+	})
+	if err != nil {
+		if errors.Is(err, db.ErrJobPayloadCASExhausted) {
+			return false, nil
 		}
+		return false, err
 	}
-	return false, nil
+	return written || alreadyOffWorktree, nil
 }
 
-// queuedPayloadSwapAttempts bounds the re-reads of a queued-payload
-// compare-and-swap that keeps losing to other writers.
-const queuedPayloadSwapAttempts = 5
+// restorePoolIsolationFields undoes the three fields allocatePoolIsolationWorktree
+// wrote (WorktreePath, ReadOnlySeat, and the appended read-only checkout note in
+// Instructions) while preserving every other field on current. When repoCheckout
+// is empty, the last read-only checkout note in current.Instructions is matched
+// via workflow.ReadOnlyWorktreeContextNote.
+func restorePoolIsolationFields(current *workflow.JobPayload, before workflow.JobPayload, repoCheckout string) {
+	current.WorktreePath = before.WorktreePath
+	current.ReadOnlySeat = before.ReadOnlySeat
+	note := workflow.ReadOnlyWorktreeContextNote(repoCheckout)
+	if note == "" {
+		note = lastReadOnlyWorktreeContextNote(current.Instructions)
+	}
+	current.Instructions = removeAppendedNote(current.Instructions, before.Instructions, note)
+}
+
+func lastReadOnlyWorktreeContextNote(instructions string) string {
+	const sentinel = "\x00"
+	prefix, suffix, ok := strings.Cut(workflow.ReadOnlyWorktreeContextNote(sentinel), sentinel)
+	if !ok {
+		return ""
+	}
+	bodyPrefix := strings.TrimLeft(prefix, "\n")
+	start := strings.LastIndex(instructions, bodyPrefix)
+	if start < 0 {
+		return ""
+	}
+	rest := instructions[start+len(bodyPrefix):]
+	end := strings.Index(rest, suffix)
+	if end < 0 {
+		return ""
+	}
+	return workflow.ReadOnlyWorktreeContextNote(rest[:end])
+}
 
 // removeAppendedNote undoes one append of note to the original instructions:
 // it removes the last copy of note's text, with the blank-line separator note

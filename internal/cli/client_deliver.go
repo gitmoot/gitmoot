@@ -18,6 +18,8 @@ import (
 )
 
 // clientNotifier is the part of the cockpit the omp delivery loop uses.
+// When target.Hibernated is set, AgentNotify triggers a bounded (5 s) `herdr
+// pane wake` and defers rather than delivering immediately.
 type clientNotifier interface {
 	ResolveNotificationTarget(ctx context.Context, binding string) (cockpit.NotificationTarget, bool)
 	AgentNotify(ctx context.Context, target cockpit.NotificationTarget, prompt string) (delivered bool, uncertain bool, err error)
@@ -150,6 +152,8 @@ func clientDeliverOnce(ctx context.Context, client *hubclient.Client, notifier c
 	}
 	var firstErr error
 	for _, item := range claim.Claimed {
+		// On a hibernated target, AgentNotify runs a bounded (5 s) pane wake
+		// before deferring; clientDeliverNotifyTimeout covers that wait.
 		notifyCtx, cancel := context.WithTimeout(ctx, clientDeliverNotifyTimeout)
 		delivered, uncertain, err := notifier.AgentNotify(notifyCtx, target, item.Prompt)
 		cancel()

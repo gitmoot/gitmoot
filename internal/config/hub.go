@@ -79,7 +79,7 @@ func LoadHubConfig(paths Paths) (HubConfig, error) {
 		return HubConfig{}, err
 	}
 	current := false
-	for _, raw := range strings.Split(string(content), "\n") {
+	for _, raw := range strings.Split(content, "\n") {
 		line := strings.TrimSpace(stripConfigComment(raw))
 		if line == "" {
 			continue

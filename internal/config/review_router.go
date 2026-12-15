@@ -98,7 +98,7 @@ func LoadReviewRouterSettings(paths Paths) (ReviewRouterSettings, error) {
 		return settings, err
 	}
 	section := ""
-	for _, raw := range strings.Split(string(content), "\n") {
+	for _, raw := range strings.Split(content, "\n") {
 		line := strings.TrimSpace(stripConfigComment(raw))
 		if name, ok := sectionHeader(line); ok {
 			section = name

@@ -28,7 +28,7 @@ func LoadWorkflowLifecycle(paths Paths) (WorkflowLifecyclePolicy, error) {
 		return WorkflowLifecyclePolicy{}, err
 	}
 	current := ""
-	for _, raw := range strings.Split(string(content), "\n") {
+	for _, raw := range strings.Split(content, "\n") {
 		line := strings.TrimSpace(stripConfigComment(raw))
 		if line == "" {
 			continue

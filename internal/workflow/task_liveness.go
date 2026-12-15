@@ -1,7 +1,6 @@
 package workflow
 
 import (
-	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -129,9 +128,10 @@ func (e Engine) ReconcileTerminalDrivingJob(ctx context.Context, jobID string) e
 
 // taskPayloadNeedles are the texts that a payload jobMatchesTask accepts for
 // task must contain: each non-empty trimmed task id and branch, raw and as
-// encoding/json writes it inside a string, with and without HTML escaping.
-// JSON escapes a string rune by rune, so a field whose trimmed value is v
-// contains one of these whichever encoder wrote it.
+// encoding/json.Marshal writes it inside a JSON string. JSON escapes a string
+// rune by rune, so a field whose trimmed value is v contains one of these
+// whenever written by encoding/json.Marshal (or carried through SQLite
+// json_set, see JobPayload).
 func taskPayloadNeedles(task db.Task) []string {
 	var needles []string
 	add := func(needle string) {
@@ -144,17 +144,9 @@ func taskPayloadNeedles(task db.Task) []string {
 			continue
 		}
 		add(value)
-		var plain bytes.Buffer
-		encoder := json.NewEncoder(&plain)
-		encoder.SetEscapeHTML(false)
-		// Encode appends a newline; both forms drop the enclosing quotes.
-		if err := encoder.Encode(value); err == nil {
-			encoded := strings.TrimSuffix(plain.String(), "\n")
-			add(encoded[1 : len(encoded)-1])
-		}
-		if escaped, err := json.Marshal(value); err == nil {
-			add(string(escaped[1 : len(escaped)-1]))
-		}
+		// json.Marshal on a string cannot fail and always wraps it in quotes.
+		escaped, _ := json.Marshal(value)
+		add(string(escaped[1 : len(escaped)-1]))
 	}
 	return needles
 }

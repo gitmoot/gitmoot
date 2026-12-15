@@ -125,7 +125,7 @@ func readConfigContent(paths Paths) (string, error) {
 	if os.IsNotExist(err) {
 		return "", nil
 	}
-	return string(content), err
+	return content, err
 }
 
 // loadSingleSectionValues reads the config file and returns singleSectionValues of it.

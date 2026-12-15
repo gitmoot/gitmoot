@@ -41,7 +41,7 @@ func LoadTranscriptsConfig(paths Paths) TranscriptsConfig {
 	found := false
 	valid := true
 	current := false
-	for _, raw := range strings.Split(string(content), "\n") {
+	for _, raw := range strings.Split(content, "\n") {
 		line := strings.TrimSpace(stripConfigComment(raw))
 		if line == "" {
 			continue

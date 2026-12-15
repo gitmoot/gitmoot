@@ -62,7 +62,7 @@ func LoadRequireWorkflow(paths Paths) (RequireWorkflowConfig, error) {
 	cfg := RequireWorkflowConfig{repos: map[string]requireWorkflowOverride{}}
 	var repo string
 	inSection := false
-	for _, raw := range strings.Split(string(content), "\n") {
+	for _, raw := range strings.Split(content, "\n") {
 		line := strings.TrimSpace(stripConfigComment(raw))
 		if line == "" {
 			continue
