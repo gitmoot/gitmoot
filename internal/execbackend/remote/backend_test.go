@@ -247,6 +247,92 @@ func TestRemoteInstallInstanceFileHonorsCancellationAtAPartBoundary(t *testing.T
 	}
 }
 
+// resetOnceTransport models the proxy resetting an upload stream mid-body.
+// The first attempt of each upload has sent some of its body when the stream
+// is reset; Go's HTTP/2 transport then resends the request only when
+// Request.GetBody can rewind it, and otherwise fails with the error
+// AnySandbox reviews hit on 2026-12-15.
+type resetOnceTransport struct {
+	base http.RoundTripper
+	mu   sync.Mutex
+	seen map[string]bool
+}
+
+func (rt *resetOnceTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.Method != http.MethodPost || req.URL.Path != "/files" {
+		return rt.base.RoundTrip(req)
+	}
+	path := req.URL.Query().Get("path")
+	rt.mu.Lock()
+	if rt.seen == nil {
+		rt.seen = make(map[string]bool)
+	}
+	first := !rt.seen[path]
+	rt.seen[path] = true
+	rt.mu.Unlock()
+	if !first {
+		return rt.base.RoundTrip(req)
+	}
+	if req.Body != nil {
+		_, _ = io.CopyN(io.Discard, req.Body, 2)
+		_ = req.Body.Close()
+	}
+	if req.GetBody == nil {
+		return nil, errors.New("http2: Transport: cannot retry err [stream error: stream ID 1; PROTOCOL_ERROR; received from peer] after Request.Body was written; define Request.GetBody to avoid this error")
+	}
+	body, err := req.GetBody()
+	if err != nil {
+		return nil, err
+	}
+	retry := req.Clone(req.Context())
+	retry.Body = body
+	return rt.base.RoundTrip(retry)
+}
+
+// readOnly hides every interface but Read, so the upload cannot cut
+// it in place and must spool it.
+type readOnly struct{ io.Reader }
+
+func TestRemoteInstallInstanceFileResendsAPartAfterAStreamReset(t *testing.T) {
+	const partBytes = 7
+	content := []byte("0123456789abcdefghijklmnopqrstu") // 31 bytes: five parts
+	for _, tc := range []struct {
+		name   string
+		source func() io.Reader
+	}{
+		{"seekable", func() io.Reader { return bytes.NewReader(content) }},
+		{"seekable_from_offset", func() io.Reader {
+			r := bytes.NewReader(append([]byte("skip"), content...))
+			_, _ = r.Seek(4, io.SeekStart)
+			return r
+		}},
+		{"stream", func() io.Reader { return readOnly{bytes.NewReader(content)} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			harness := newProviderHarness(t)
+			harness.resetUploads = true
+			backend := harness.backend(t)
+			backend.partBytes = partBytes
+			instance, err := backend.Provision(context.Background(), execbackend.JobScope{JobID: "job-reset", TTL: time.Minute})
+			if err != nil {
+				t.Fatal(err)
+			}
+			destination := execbackend.RuntimeOmpExecutablePath
+			if _, err := backend.InstallInstanceFile(context.Background(), instance, destination, tc.source(), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			local := filepath.Join(filepath.Dir(harness.workspace), filepath.FromSlash(strings.TrimPrefix(destination, "/home/user/")))
+			got, err := os.ReadFile(local)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(got, content) {
+				t.Fatalf("assembled file = %q, want %q", got, content)
+			}
+		})
+	}
+}
+
 func TestPathBelowHandlesRootAndTrailingSlashHomes(t *testing.T) {
 	for _, tc := range []struct {
 		home, destination, relative string
@@ -665,6 +751,10 @@ type providerHarness struct {
 	// with an event envd's client does not know after the start event, and
 	// no end: a protocol error while the process may still run.
 	garbleStart func(args []string) bool
+	// resetUploads makes the envd transport reset every upload stream once,
+	// after part of its body was sent, then retry it the way Go's HTTP/2
+	// transport retries a peer PROTOCOL_ERROR: only through Request.GetBody.
+	resetUploads bool
 
 	workspace string
 	control   *httptest.Server
@@ -687,10 +777,16 @@ func (h *providerHarness) backend(t *testing.T) *Backend {
 	if err != nil {
 		t.Fatal(err)
 	}
+	envdClient := h.envd.Client()
+	if h.resetUploads {
+		copied := *envdClient
+		copied.Transport = &resetOnceTransport{base: envdClient.Transport}
+		envdClient = &copied
+	}
 	backend, err := NewBackend(client, Options{
 		TemplateID: "template-test",
 		Envd: e2b.EnvdOptions{
-			HTTPClient:       h.envd.Client(),
+			HTTPClient:       envdClient,
 			EndpointResolver: func(string, int) string { return h.envd.URL },
 		},
 	})

@@ -382,6 +382,16 @@ func (e *Envd) Upload(ctx context.Context, path string, reader io.Reader) error 
 	if err != nil {
 		return e.errorf(err, "build envd upload request")
 	}
+	// A section can be read again from its start, so the HTTP/2 transport may
+	// resend it after a retryable stream reset instead of failing the upload.
+	// http.NewRequest already does this for bytes and strings readers.
+	if section, ok := reader.(*io.SectionReader); ok && req.GetBody == nil {
+		size := section.Size()
+		req.ContentLength = size
+		req.GetBody = func() (io.ReadCloser, error) {
+			return io.NopCloser(io.NewSectionReader(section, 0, size)), nil
+		}
+	}
 	e.authenticate(req)
 	req.Header.Set("Content-Type", "application/octet-stream")
 	req.Header.Set("Accept", "application/json")

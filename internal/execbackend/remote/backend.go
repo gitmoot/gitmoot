@@ -961,29 +961,46 @@ fi`
 // most partBytes per request. The first part goes straight to destination and
 // later parts land beside it; verifyUploadScript, run from home, appends them
 // and checks the whole file against the digest of what was sent.
+//
+// Every part is sent from a rewindable section, so the HTTP/2 transport can
+// resend it after the proxy resets the stream (a PROTOCOL_ERROR from the
+// peer). A body that cannot be rewound made that reset fail the whole review:
+// eight AnySandbox runtime uploads on 2026-12-15 alone.
 func uploadInParts(ctx context.Context, envd *e2b.Envd, home, destination string, reader io.Reader, partBytes int64) error {
 	prefix, relative, ok := pathBelow(home, destination)
 	if !ok {
 		return fmt.Errorf("upload destination %q must be below %s", destination, home)
 	}
-	source := bufio.NewReader(reader)
-	digest := sha256.New()
-	hashed := io.TeeReader(source, digest)
-	if err := envd.Upload(ctx, destination, io.LimitReader(hashed, partBytes)); err != nil {
-		return err
+	source, err := newUploadPartSource(reader, partBytes)
+	if err != nil {
+		return fmt.Errorf("read upload source: %w", err)
 	}
+	digest := sha256.New()
 	var parts []string
 	for {
-		if _, err := source.Peek(1); errors.Is(err, io.EOF) {
-			break
-		} else if err != nil {
+		// The first part is always sent, even empty, so destination exists.
+		section, more, err := source.next()
+		if err != nil {
 			return fmt.Errorf("read upload source: %w", err)
 		}
-		part := fmt.Sprintf("%s.part-%04d", destination, len(parts)+1)
-		if err := envd.Upload(ctx, part, io.LimitReader(hashed, partBytes)); err != nil {
-			return fmt.Errorf("upload part %d: %w", len(parts)+1, err)
+		if _, err := io.Copy(digest, io.NewSectionReader(section, 0, section.Size())); err != nil {
+			return fmt.Errorf("read upload source: %w", err)
 		}
-		parts = append(parts, strings.TrimPrefix(part, prefix))
+		if parts == nil {
+			if err := envd.Upload(ctx, destination, section); err != nil {
+				return err
+			}
+			parts = []string{}
+		} else {
+			part := fmt.Sprintf("%s.part-%04d", destination, len(parts)+1)
+			if err := envd.Upload(ctx, part, section); err != nil {
+				return fmt.Errorf("upload part %d: %w", len(parts)+1, err)
+			}
+			parts = append(parts, strings.TrimPrefix(part, prefix))
+		}
+		if !more {
+			break
+		}
 	}
 	// The lookahead reads the source outside any request, so a cancellation
 	// that arrived while it waited is honored here, not lost.
@@ -998,6 +1015,77 @@ func uploadInParts(ctx context.Context, envd *e2b.Envd, home, destination string
 		return fmt.Errorf("verify upload of %d part(s): %w", len(parts)+1, err)
 	}
 	return nil
+}
+
+// streamUploadPartBytes caps a part read from a source that cannot be cut in
+// place. Such a part is held in memory so it can be resent, and never written
+// to host scratch: a workspace upload must not need host disk (#2458).
+const streamUploadPartBytes = 8 << 20
+
+// uploadPartSource cuts an upload into sections of at most partBytes that can
+// each be read again. A seekable source with ReadAt (a file, a bytes or
+// strings reader) is cut in place from its current offset; any other source
+// is read one part of at most streamUploadPartBytes at a time into a buffer
+// reused for every part.
+type uploadPartSource struct {
+	partBytes int64
+	// in place
+	at       io.ReaderAt
+	pos, end int64
+	// buffered
+	stream *bufio.Reader
+	buffer []byte
+}
+
+func newUploadPartSource(reader io.Reader, partBytes int64) (*uploadPartSource, error) {
+	if partBytes <= 0 {
+		return nil, fmt.Errorf("upload part size %d is not positive", partBytes)
+	}
+	source := &uploadPartSource{partBytes: partBytes}
+	if seeker, ok := reader.(interface {
+		io.ReaderAt
+		io.Seeker
+	}); ok {
+		pos, err := seeker.Seek(0, io.SeekCurrent)
+		if err != nil {
+			return nil, err
+		}
+		end, err := seeker.Seek(0, io.SeekEnd)
+		if err != nil {
+			return nil, err
+		}
+		source.at, source.pos, source.end = seeker, pos, end
+		return source, nil
+	}
+	source.partBytes = min(partBytes, streamUploadPartBytes)
+	source.stream = bufio.NewReader(reader)
+	return source, nil
+}
+
+// next returns the next section and whether data remains after it. The first
+// call always returns a section, empty for an empty source. A buffered section
+// is valid until the following call.
+func (s *uploadPartSource) next() (*io.SectionReader, bool, error) {
+	if s.at != nil {
+		n := min(s.partBytes, s.end-s.pos)
+		section := io.NewSectionReader(s.at, s.pos, n)
+		s.pos += n
+		return section, s.pos < s.end, nil
+	}
+	if s.buffer == nil {
+		s.buffer = make([]byte, s.partBytes)
+	}
+	n, err := io.ReadFull(s.stream, s.buffer)
+	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+		return nil, false, err
+	}
+	more := true
+	if _, err := s.stream.Peek(1); errors.Is(err, io.EOF) {
+		more = false
+	} else if err != nil {
+		return nil, false, err
+	}
+	return io.NewSectionReader(bytes.NewReader(s.buffer[:n]), 0, int64(n)), more, nil
 }
 
 // pathBelow reports destination relative to home when destination is strictly
