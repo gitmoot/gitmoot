@@ -401,7 +401,7 @@ func RunStream(ctx context.Context, dir string, out io.Writer, command string, a
 	}
 	cmd := exec.CommandContext(ctx, command, args...)
 	cmd.Dir = dir
-	return runStreamingCmd(cmd, out, command, args)
+	return runStreamingCmd(ctx, cmd, out, command, args)
 }
 
 func RunStreamWithPID(ctx context.Context, dir string, out io.Writer, onPID PIDCallback, command string, args ...string) (Result, error) {
@@ -410,7 +410,7 @@ func RunStreamWithPID(ctx context.Context, dir string, out io.Writer, onPID PIDC
 	}
 	cmd := exec.CommandContext(ctx, command, args...)
 	cmd.Dir = dir
-	return runStreamingCmdWithPID(cmd, out, onPID, command, args)
+	return runStreamingCmdWithPID(ctx, cmd, out, onPID, command, args)
 }
 
 // runStreamingCmd wires line-teeing tee writers (sharing one SyncWriter so the
@@ -419,17 +419,20 @@ func RunStreamWithPID(ctx context.Context, dir string, out io.Writer, onPID PIDC
 // strategy (plain context-cancel vs process-group) is the caller's choice:
 // RunStream passes a plain cmd; GroupRunner.RunStream wires the group
 // cancel/sweep first. The returned Result is byte-identical to the
-// non-streaming runners' Result, so the tee never changes result capture.
-func runStreamingCmd(cmd *exec.Cmd, out io.Writer, command string, args []string) (Result, error) {
-	return runStreamingCmdWithPID(cmd, out, nil, command, args)
+// non-streaming runners' Result, so the tee never changes result capture. A
+// stdout retention on ctx (WithStdoutRetention) narrows only the buffered
+// Result.Stdout; the tee still receives every byte.
+func runStreamingCmd(ctx context.Context, cmd *exec.Cmd, out io.Writer, command string, args []string) (Result, error) {
+	return runStreamingCmdWithPID(ctx, cmd, out, nil, command, args)
 }
 
-func runStreamingCmdWithPID(cmd *exec.Cmd, out io.Writer, onPID PIDCallback, command string, args []string) (Result, error) {
+func runStreamingCmdWithPID(ctx context.Context, cmd *exec.Cmd, out io.Writer, onPID PIDCallback, command string, args []string) (Result, error) {
 	tee := SyncWriter(out)
 	outLines := &lineWriter{out: tee}
 	errLines := &lineWriter{out: tee}
 	var stdout, stderr bytes.Buffer
-	cmd.Stdout = io.MultiWriter(&stdout, outLines)
+	stdoutCapture, stdoutText := RetainStdout(ctx, &stdout)
+	cmd.Stdout = io.MultiWriter(stdoutCapture, outLines)
 	cmd.Stderr = io.MultiWriter(&stderr, errLines)
 
 	err := startAndWait(cmd, onPID)
@@ -438,7 +441,7 @@ func runStreamingCmdWithPID(cmd *exec.Cmd, out io.Writer, onPID PIDCallback, com
 	return Result{
 		Command: command,
 		Args:    args,
-		Stdout:  stdout.String(),
+		Stdout:  stdoutText(),
 		Stderr:  stderr.String(),
 	}, err
 }
@@ -460,14 +463,15 @@ func RunEnv(ctx context.Context, dir string, extraEnv []string, command string, 
 	}
 
 	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
+	stdoutCapture, stdoutText := RetainStdout(ctx, &stdout)
+	cmd.Stdout = stdoutCapture
 	cmd.Stderr = &stderr
 
 	err := cmd.Run()
 	return Result{
 		Command: command,
 		Args:    args,
-		Stdout:  stdout.String(),
+		Stdout:  stdoutText(),
 		Stderr:  stderr.String(),
 	}, err
 }
@@ -495,14 +499,15 @@ func RunEnvWithPID(ctx context.Context, dir string, extraEnv []string, onPID PID
 	}
 
 	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
+	stdoutCapture, stdoutText := RetainStdout(ctx, &stdout)
+	cmd.Stdout = stdoutCapture
 	cmd.Stderr = &stderr
 
 	err := startAndWait(cmd, onPID)
 	return Result{
 		Command: command,
 		Args:    args,
-		Stdout:  stdout.String(),
+		Stdout:  stdoutText(),
 		Stderr:  stderr.String(),
 	}, err
 }

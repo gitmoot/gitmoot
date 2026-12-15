@@ -89,7 +89,8 @@ func runGroupEnv(ctx context.Context, dir string, extraEnv []string, credential 
 	}
 
 	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
+	stdoutCapture, stdoutText := RetainStdout(ctx, &stdout)
+	cmd.Stdout = stdoutCapture
 	cmd.Stderr = &stderr
 
 	var err error
@@ -102,7 +103,7 @@ func runGroupEnv(ctx context.Context, dir string, extraEnv []string, credential 
 	return Result{
 		Command: command,
 		Args:    args,
-		Stdout:  stdout.String(),
+		Stdout:  stdoutText(),
 		Stderr:  stderr.String(),
 	}, err
 }
@@ -117,7 +118,8 @@ func runGroupEnvBounded(ctx context.Context, dir string, extraEnv []string, maxO
 	}
 	stdout := tailBuffer{max: maxOutputBytes}
 	stderr := tailBuffer{max: maxOutputBytes}
-	cmd.Stdout = &stdout
+	stdoutCapture, stdoutText := RetainStdout(ctx, &stdout)
+	cmd.Stdout = stdoutCapture
 	cmd.Stderr = &stderr
 	var err error
 	if onPID != nil {
@@ -126,7 +128,7 @@ func runGroupEnvBounded(ctx context.Context, dir string, extraEnv []string, maxO
 		err = cmd.Run()
 	}
 	sweep()
-	return Result{Command: command, Args: args, Stdout: stdout.String(), Stderr: stderr.String()}, err
+	return Result{Command: command, Args: args, Stdout: stdoutText(), Stderr: stderr.String()}, err
 }
 
 type tailBuffer struct {
@@ -159,9 +161,9 @@ func runGroupEnvStream(ctx context.Context, dir string, extraEnv []string, out i
 	var result Result
 	var err error
 	if onPID != nil {
-		result, err = runStreamingCmdWithPID(cmd, out, onPID, command, args)
+		result, err = runStreamingCmdWithPID(ctx, cmd, out, onPID, command, args)
 	} else {
-		result, err = runStreamingCmd(cmd, out, command, args)
+		result, err = runStreamingCmd(ctx, cmd, out, command, args)
 	}
 	sweep()
 	return result, err

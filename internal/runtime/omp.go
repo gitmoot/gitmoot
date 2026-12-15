@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -8,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -180,7 +182,8 @@ func (a OmpAdapter) Start(ctx context.Context, request StartRequest) (StartResul
 	// brief. The primitives are passed explicitly so the single argv builder has no
 	// implicit default to drift from.
 	args := ompArgs(request.Agent, request.Agent.Model, ompThinkingLevel(request.Agent.Effort), ompMaxTimeArg(ctx), false, "", attachArgs, promptArg)
-	result, err := a.runner().Run(ctx, a.Dir, "omp", args...)
+	var retention ompStdoutRetention
+	result, err := a.runner().Run(retention.context(ctx), a.Dir, "omp", args...)
 	if err != nil {
 		return StartResult{Raw: result.Stdout + result.Stderr}, ompCommandError(result, err)
 	}
@@ -193,11 +196,13 @@ func (a OmpAdapter) Start(ctx context.Context, request StartRequest) (StartResul
 	// all. Fail loudly here rather than register an agent whose ref is empty for a
 	// reason nobody can reconstruct later.
 	//
-	// Raw is the RAW STDOUT on this path, matching the two failure returns above and
-	// the Deliver contract: the failure is about the ENVELOPE, so the envelope is the
-	// evidence. Handing back the parsed assistant text instead would throw away the
-	// only thing that can explain a missing header — which line omp actually wrote
-	// first — and leave the operator a sentence from a run whose id is gone.
+	// Raw is the RETAINED STDOUT on this path, matching the two failure returns above
+	// and the Deliver contract: the failure is about the ENVELOPE, so the envelope is
+	// the evidence. Retained means every row the parser reads (see
+	// ompStdoutRetention), which includes any session header omp wrote and every row
+	// that could not be read. Handing back the parsed assistant text instead would
+	// throw away the only thing that can explain a missing header and leave the
+	// operator a sentence from a run whose id is gone.
 	if sessionID == "" {
 		return StartResult{Raw: result.Stdout}, errors.New("omp stream carried no session header id; cannot register a runtime reference")
 	}
@@ -326,7 +331,11 @@ func (a OmpAdapter) Deliver(ctx context.Context, agent Agent, job Job) (Result, 
 	// would otherwise block before the model is ever called, get SIGKILLed on the ctx
 	// deadline, and this parser would diagnose the empty stream as "ended without an
 	// agent_end event" — the wrong cause for a wiring bug.
-	result, err := runAgentCommand(ctx, a.runner(), runDir, job.AgentEnv, job.OnPID, "omp", args...)
+	//
+	// The runner keeps only the stdout rows the parser reads (ompStdoutRetention,
+	// #3222); the live transcript still receives every byte.
+	var retention ompStdoutRetention
+	result, err := runAgentCommand(retention.context(ctx), a.runner(), runDir, job.AgentEnv, job.OnPID, "omp", args...)
 	err = agentProcessError(err)
 	// Parse before branching on err: the header id and runtime-reported provider
 	// are worth capturing. Only the complete-success path below publishes the
@@ -351,13 +360,14 @@ func (a OmpAdapter) Deliver(ctx context.Context, agent Agent, job Job) (Result, 
 			err = fmt.Errorf("%v: %w", parseErr, err)
 		}
 		delivered.Raw = result.Stdout + result.Stderr
-		delivered.SessionDiag = newSessionDiag(result, err, sessionID)
+		delivered.SessionDiag = retention.sessionDiag(result, err, sessionID)
 		return delivered, ompCommandError(result, err)
 	}
 	// EXIT 0 IS NOT SUCCESS for omp under --mode=json: its process.exit(1) on a
 	// model error lives inside an `if (mode === "text")` branch, so a failed turn
-	// exits 0. Success is parse-derived (see parseOmpStreamJSON), and stdout is
-	// preserved as Raw so the evidence outlives the failure.
+	// exits 0. Success is parse-derived (see parseOmpStreamJSON), and the retained
+	// stdout — every row the parser reads, not the message_update deltas it skips
+	// (ompStdoutRetention) — is preserved as Raw so the evidence outlives the failure.
 	//
 	// The USAGE the parser accumulated before the failure is booked too. A failed
 	// omp turn is billed like any other: the dominant failure mode here is exit 0
@@ -367,14 +377,14 @@ func (a OmpAdapter) Deliver(ctx context.Context, agent Agent, job Job) (Result, 
 	// the most.
 	if parseErr != nil {
 		delivered.Raw = result.Stdout
-		delivered.SessionDiag = newSessionDiag(result, nil, sessionID)
+		delivered.SessionDiag = retention.sessionDiag(result, nil, sessionID)
 		return delivered, ompCommandError(result, parseErr)
 	}
 	delivered.Raw = content
 	delivered.Summary = strings.TrimSpace(content)
 	delivered.UpstreamProvider = final.Provider
 	delivered.ExecutedModel = final.Model
-	delivered.SessionDiag = newSessionDiag(result, nil, sessionID)
+	delivered.SessionDiag = retention.sessionDiag(result, nil, sessionID)
 	return delivered, nil
 }
 
@@ -853,6 +863,55 @@ var ompLoadBearingEventTypes = map[string]struct{}{
 	"auto_retry_start": {},
 	"auto_retry_end":   {},
 	"agent_end":        {},
+}
+
+// ompStdoutRetention narrows the stdout a runner keeps for an omp run to the rows
+// parseOmpStreamJSONWithProvider can read (#3222). omp re-emits the whole partial
+// message on every message_update, so a long run's stdout reaches hundreds of MB,
+// nearly all of it rows the parser skips; the runner holds only the rows kept
+// here, while the live transcript writer still receives every byte.
+//
+// A row is dropped only when it is blank or decodes as a JSON value whose `type`
+// (read through ompEventTypeProbe) is outside ompLoadBearingEventTypes. The parser
+// skips exactly those rows: a full decode that succeeds reaches the load-bearing
+// gate with the same type and `continue`s, and a full decode that fails goes to
+// ompUnreadableRowError, which for valid JSON consults the same probe and returns
+// nil for a type outside the set. Every other row — load-bearing types, rows the
+// probe cannot read (cut lines, garbage) — is kept byte for byte, so the parse of
+// the retained rows equals the parse of the whole stream
+// (TestOmpStdoutRetentionPreservesParse). Probing only the type also keeps the
+// filter from decoding each row's message tree.
+//
+// seen records whether omp wrote any non-blank stdout, since the retained text
+// can no longer answer SessionDiag.StdoutSeen once every row was dropped.
+type ompStdoutRetention struct {
+	seen atomic.Bool
+}
+
+func (r *ompStdoutRetention) context(ctx context.Context) context.Context {
+	return subprocess.WithStdoutRetention(ctx, r.keep)
+}
+
+func (r *ompStdoutRetention) keep(line []byte) bool {
+	line = bytes.TrimSpace(line)
+	if len(line) == 0 {
+		return false
+	}
+	r.seen.Store(true)
+	var probe ompEventTypeProbe
+	if err := json.Unmarshal(line, &probe); err != nil {
+		return true
+	}
+	_, loadBearing := ompLoadBearingEventTypes[probe.Type]
+	return loadBearing
+}
+
+// sessionDiag is newSessionDiag for a run whose stdout was retained: StdoutSeen
+// reports the stdout omp wrote, not only the rows that were kept.
+func (r *ompStdoutRetention) sessionDiag(result subprocess.Result, runErr error, sessionID string) *SessionDiag {
+	diag := newSessionDiag(result, runErr, sessionID)
+	diag.StdoutSeen = diag.StdoutSeen || r.seen.Load()
+	return diag
 }
 
 // ompEventTypeProbe re-reads ONLY the `type` field of a line whose full decode into

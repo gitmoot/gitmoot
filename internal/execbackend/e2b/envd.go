@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/gitmoot/gitmoot/internal/execbackend"
+	"github.com/gitmoot/gitmoot/internal/subprocess"
 	"github.com/gitmoot/gitmoot/internal/workflow"
 )
 
@@ -510,9 +511,11 @@ func (e *Envd) unary(ctx context.Context, method string, input any) error {
 // reattach reports a StreamGapError, because its captured output is missing
 // whatever it wrote while detached.
 func (e *Envd) readStartStream(ctx context.Context, reader io.Reader, request StartRequest) (execbackend.ExecResult, error) {
+	stdout := &outputTail{max: request.MaxOutputBytes}
+	stdoutCapture, stdoutText := subprocess.RetainStdout(ctx, stdout)
 	p := &processStream{
 		request: request,
-		stdout:  outputTail{max: request.MaxOutputBytes},
+		stdout:  stdoutCapture,
 		stderr:  outputTail{max: request.MaxOutputBytes},
 	}
 	err := e.consume(p, reader, "Start")
@@ -537,7 +540,7 @@ func (e *Envd) readStartStream(ctx context.Context, reader io.Reader, request St
 	result := execbackend.ExecResult{
 		Command: request.Name,
 		Args:    append([]string(nil), request.Args...),
-		Stdout:  p.stdout.String(),
+		Stdout:  stdoutText(),
 		Stderr:  p.stderr.String(),
 	}
 	if err != nil {
@@ -616,10 +619,12 @@ func (e *StreamGapError) Error() string {
 // processStream is one envd process as seen across its Start stream and the
 // Connect streams that reattach to it (#3047). Output the process wrote while
 // no stream was attached is lost, because Connect does not replay it; gaps
-// counts the reattaches, so the result can say so.
+// counts the reattaches, so the result can say so. stdout is the capture of
+// the process's stdout tail, narrowed by the caller's stdout retention
+// (subprocess.WithStdoutRetention) when its context carries one.
 type processStream struct {
 	request    StartRequest
-	stdout     outputTail
+	stdout     io.Writer
 	stderr     outputTail
 	pid        int
 	ended      bool
@@ -694,7 +699,7 @@ func (e *Envd) consume(p *processStream, reader io.Reader, method string) error 
 				return e.errorf(nil, "envd %s returned process data outside its lifetime", method)
 			}
 			if len(response.Event.Data.Stdout) > 0 {
-				if err := writeProcessOutput(&p.stdout, p.request.Output, response.Event.Data.Stdout); err != nil {
+				if err := writeProcessOutput(p.stdout, p.request.Output, response.Event.Data.Stdout); err != nil {
 					return e.errorf(err, "stream envd stdout")
 				}
 			}
@@ -1031,8 +1036,8 @@ func (b *outputTail) Write(data []byte) (int, error) {
 
 func (b *outputTail) String() string { return string(b.data) }
 
-func writeProcessOutput(tail *outputTail, output io.Writer, data []byte) error {
-	if _, err := tail.Write(data); err != nil {
+func writeProcessOutput(capture io.Writer, output io.Writer, data []byte) error {
+	if _, err := capture.Write(data); err != nil {
 		return err
 	}
 	if output == nil {
