@@ -2,8 +2,11 @@ package db
 
 import (
 	"context"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func TestDashboardChangeCursor(t *testing.T) {
@@ -279,7 +282,7 @@ func TestListDashboardJobSummariesProjectsLegacyAndMalformedPayloads(t *testing.
 		byID[row.ID] = row
 	}
 	current := byID["current"]
-	if current.Instructions != "  current title  " || current.Repo != "acme/current" || current.PullRequest != 42 ||
+	if current.Instructions != "current title  " || current.Repo != "acme/current" || current.PullRequest != 42 ||
 		current.RegisteredRuntime != "codex" || current.EphemeralRuntime != "kimi" || current.Model != "gpt-5.6-sol" || current.InputTokens != 3 || current.OutputTokens != 5 {
 		t.Fatalf("current projection = %+v", current)
 	}
@@ -294,6 +297,33 @@ func TestListDashboardJobSummariesProjectsLegacyAndMalformedPayloads(t *testing.
 	malformed := byID["malformed"]
 	if malformed.Instructions != "" || malformed.Repo != "" || malformed.PullRequest != 0 || malformed.EphemeralRuntime != "" || malformed.Model != "" {
 		t.Fatalf("malformed projection = %+v, want empty payload fields", malformed)
+	}
+}
+
+// /api/runs lists every job; each row once carried its whole prompt, so one
+// request read ~385 MB of instructions on the live store and the dashboard
+// peaked at 921 MB RSS. Only the title prefix may cross into Go.
+func TestListDashboardJobSummariesBoundsInstructionsToTheTitlePrefix(t *testing.T) {
+	store := openWorkflowTestStore(t)
+	ctx := context.Background()
+	body := "\n \t\n  Fix the dashboard — memory\n" + strings.Repeat("é", 50_000)
+	payload := `{"instructions":` + strconv.Quote(body) + `}`
+	if err := store.CreateJob(ctx, Job{ID: "long", Agent: "a", Type: "ask", State: "queued", Payload: payload}); err != nil {
+		t.Fatalf("CreateJob: %v", err)
+	}
+	rows, err := store.ListDashboardJobSummaries(ctx)
+	if err != nil {
+		t.Fatalf("ListDashboardJobSummaries: %v", err)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("rows = %d, want 1", len(rows))
+	}
+	got := rows[0].Instructions
+	if n := utf8.RuneCountInString(got); n != dashboardInstructionsPrefixRunes {
+		t.Fatalf("instructions = %d runes, want the %d-rune prefix", n, dashboardInstructionsPrefixRunes)
+	}
+	if !strings.HasPrefix(got, "Fix the dashboard — memory\né") {
+		t.Fatalf("instructions prefix = %q", got[:40])
 	}
 }
 
