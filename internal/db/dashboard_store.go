@@ -36,9 +36,10 @@ type DashboardJobRow struct {
 
 // DashboardJobSummaryRow is the payload-slim projection consumed by the web
 // dashboard's /api/jobs response. It deliberately carries only the scalar job
-// columns and four payload values that JobSummary needs. RegisteredRuntime is
-// joined from agents; EphemeralRuntime is the fallback for unregistered inline
-// workers.
+// columns and four payload values that JobSummary needs. Instructions is only
+// the bounded title prefix (dashboardInstructionsPrefixSQL). RegisteredRuntime
+// is joined from agents; EphemeralRuntime is the fallback for unregistered
+// inline workers.
 type DashboardJobSummaryRow struct {
 	ID                string
 	Agent             string
@@ -98,8 +99,7 @@ func (s *Store) DashboardChangeCursor(ctx context.Context) (jobEventID, workflow
 func (s *Store) ListDashboardJobSummaries(ctx context.Context) ([]DashboardJobSummaryRow, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT
 		j.id, j.agent, j.type, j.state, j.model,
-		CASE WHEN json_valid(j.payload) AND json_type(j.payload, '$.instructions') = 'text'
-			THEN json_extract(j.payload, '$.instructions') ELSE '' END,
+		`+dashboardInstructionsPrefixSQL+`,
 		j.parent_job_id, j.delegation_depth, COALESCE(a.runtime, ''),
 		CASE WHEN json_valid(j.payload) AND json_type(j.payload, '$.ephemeral.runtime') = 'text'
 			THEN json_extract(j.payload, '$.ephemeral.runtime') ELSE '' END,
