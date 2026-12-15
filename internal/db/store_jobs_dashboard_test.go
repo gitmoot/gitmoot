@@ -105,7 +105,8 @@ func TestListDashboardAgentJobsFiltersAndHandlesMalformedPayload(t *testing.T) {
 	jobs := []Job{
 		{ID: "ag-1", Agent: "alice", Type: "ask", State: "succeeded", Payload: `{"instructions":"ok"}`},
 		{ID: "ag-2", Agent: "  alice  ", Type: "ask", State: "running", Payload: `not-valid-json`},
-		{ID: "ag-3", Agent: "bob", Type: "review", State: "failed", Payload: `{}`},
+		{ID: "ag-3", Agent: "\talice\n", Type: "ask", State: "queued", Payload: `{}`},
+		{ID: "ag-4", Agent: "bob", Type: "review", State: "failed", Payload: `{}`},
 	}
 	for _, job := range jobs {
 		if err := store.CreateJob(ctx, job); err != nil {
@@ -113,12 +114,12 @@ func TestListDashboardAgentJobsFiltersAndHandlesMalformedPayload(t *testing.T) {
 		}
 	}
 
-	all, err := store.ListDashboardAgentJobs(ctx, "")
+	all, err := store.ListDashboardAgentJobs(ctx)
 	if err != nil {
-		t.Fatalf("ListDashboardAgentJobs(all): %v", err)
+		t.Fatalf("ListDashboardAgentJobs: %v", err)
 	}
-	if len(all) != 3 {
-		t.Fatalf("len(all) = %d, want 3: %+v", len(all), all)
+	if len(all) != 4 {
+		t.Fatalf("len(all) = %d, want 4: %+v", len(all), all)
 	}
 	for _, r := range all {
 		if r.UpdatedAt == "" {
@@ -126,20 +127,20 @@ func TestListDashboardAgentJobsFiltersAndHandlesMalformedPayload(t *testing.T) {
 		}
 	}
 
-	alice, err := store.ListDashboardAgentJobs(ctx, "alice")
+	alice, err := store.ListDashboardAgentJobsFor(ctx, "alice")
 	if err != nil {
-		t.Fatalf("ListDashboardAgentJobs(alice): %v", err)
+		t.Fatalf("ListDashboardAgentJobsFor(alice): %v", err)
 	}
-	if len(alice) != 2 {
-		t.Fatalf("len(alice) = %d, want 2: %+v", len(alice), alice)
+	if len(alice) != 3 {
+		t.Fatalf("len(alice) = %d, want 3: %+v", len(alice), alice)
 	}
-	if alice[0].State != "succeeded" || alice[1].State != "running" {
+	if alice[0].State != "succeeded" || alice[1].State != "running" || alice[2].State != "queued" {
 		t.Fatalf("alice states = %+v", alice)
 	}
 
-	none, err := store.ListDashboardAgentJobs(ctx, "nobody")
+	none, err := store.ListDashboardAgentJobsFor(ctx, "nobody")
 	if err != nil {
-		t.Fatalf("ListDashboardAgentJobs(nobody): %v", err)
+		t.Fatalf("ListDashboardAgentJobsFor(nobody): %v", err)
 	}
 	if len(none) != 0 {
 		t.Fatalf("len(nobody) = %d, want 0", len(none))

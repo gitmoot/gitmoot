@@ -63,7 +63,7 @@ func LoadWorkspacesPolicy(paths Paths) (WorkspacesPolicy, error) {
 		return WorkspacesPolicy{}, err
 	}
 	current := false
-	for _, raw := range strings.Split(string(content), "\n") {
+	for _, raw := range strings.Split(content, "\n") {
 		line := strings.TrimSpace(stripConfigComment(raw))
 		if line == "" {
 			continue
@@ -237,7 +237,7 @@ func LoadRepoWorkspaces(paths Paths) (RepoWorkspaces, error) {
 		return RepoWorkspaces{}, err
 	}
 	repo, key := "", ""
-	for _, raw := range strings.Split(string(content), "\n") {
+	for _, raw := range strings.Split(content, "\n") {
 		line := strings.TrimSpace(stripConfigComment(raw))
 		if line == "" {
 			continue

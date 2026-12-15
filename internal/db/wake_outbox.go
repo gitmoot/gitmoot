@@ -172,13 +172,17 @@ type WakeOutboxObligation struct {
 }
 
 // WakeOutboxObligationProjection exposes decisions, not persisted states.
+// Only Pending obligations carry DirectiveBody, MessageBody and
+// MessageSourcePayload; AgedAttempted and Blocked obligations are only counted
+// by a drain pass, so their body columns stay empty (#3208, #3211).
 type WakeOutboxObligationProjection struct {
 	Pending       []WakeOutboxObligation
 	AgedAttempted []WakeOutboxObligation
-	// Blocked obligations are counted, never delivered, so they carry no
-	// DirectiveBody, MessageBody or MessageSourcePayload: on the live store
-	// they were about 1,090 of 1,160 open rows and 1.6 MB of text read on
-	// every 5 s drain pass (#3208).
+	// Blocked obligations are counted, never delivered, so like AgedAttempted
+	// they carry no DirectiveBody, MessageBody or MessageSourcePayload (only
+	// Pending obligations carry bodies): on the live store they were about
+	// 1,090 of 1,160 open rows and 1.6 MB of text read on every 5 s drain pass
+	// (#3208, #3211).
 	Blocked []WakeOutboxObligation
 	// Unknown counts blocked obligations without conclusive submission evidence.
 	Unknown int
@@ -594,14 +598,14 @@ func wakeOutboxDirectiveNoteScan(match string) string {
 // keeps the unknown outcome rather than being laundered by an absent check.
 const wakeOutboxDirectiveClass = `source_kind = 'workflow_note' AND coalesce_key LIKE 'directive:%'`
 
-// wakeOutboxBodyStates is true for a row whose obligation a pass acts on
-// (pending or aged attempted). Only those read their message and directive
-// bodies; a blocked obligation is only counted (#3208).
+// wakeOutboxBodyStates is true only for pending obligations, the only rows
+// whose message and directive bodies a drain pass reads. Aged-attempted and
+// blocked obligations are only counted here (ExpireAgedWakeOutbox re-reads aged
+// rows without bodies), so their body columns stay empty (#3208, #3211).
 var wakeOutboxBodyStates = func() string {
 	var quoted []string
 	for _, definition := range wakeOutboxStateDefinitions {
-		switch definition.interpretation {
-		case wakeOutboxStatePendingObligation, wakeOutboxStateAgedAttemptObligation:
+		if definition.interpretation == wakeOutboxStatePendingObligation {
 			quoted = append(quoted, "'"+definition.state+"'")
 		}
 	}

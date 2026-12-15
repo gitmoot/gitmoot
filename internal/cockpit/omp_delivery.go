@@ -38,6 +38,9 @@ const (
 	// Herdr pane was hibernated. Its runtime is relaunched with `herdr pane
 	// wake`, and the next attempt finds the endpoint it registers on start.
 	NotificationRecipientWaking = "recipient pane was hibernated; woke it, delivery retries"
+	// NotificationRecipientWakeFailed is the pending reason prefix when `herdr
+	// pane wake` returned an error instead of starting or confirming a wake.
+	NotificationRecipientWakeFailed = "recipient pane was hibernated; wake failed, delivery retries"
 
 	ompRegistrationVersion = 1
 	ompProtocolVersion     = 1
@@ -364,13 +367,16 @@ func (c herdrClient) wakeHibernatedPane(ctx context.Context, paneID string) *Not
 	defer cancel()
 	if _, err := c.run(wakeCtx, "pane", "wake", paneID); err != nil {
 		detail := herdrErrorCode(err)
+		if detail == "pane_waking" {
+			return &NotificationDeferred{Reason: NotificationRecipientWaking + " (" + detail + ")"}
+		}
 		if detail == "" && wakeCtx.Err() != nil {
-			detail = "wake still running"
+			return &NotificationDeferred{Reason: NotificationRecipientWaking + " (wake still running)"}
 		}
-		if detail == "" {
-			detail = "wake failed"
+		if detail != "" {
+			return &NotificationDeferred{Reason: NotificationRecipientWakeFailed + " (" + detail + ")"}
 		}
-		return &NotificationDeferred{Reason: NotificationRecipientWaking + " (" + detail + ")"}
+		return &NotificationDeferred{Reason: NotificationRecipientWakeFailed}
 	}
 	return &NotificationDeferred{Reason: NotificationRecipientWaking}
 }
@@ -414,7 +420,9 @@ func (c herdrClient) paneForegroundPIDs(ctx context.Context, paneID string) ([]i
 
 // agentNotify delivers to the notification endpoint of the process running in
 // the recipient's pane (OMP inbox add-on or registered Antigravity `agy`
-// language server). It never types into the pane: unsupported runtimes and
+// language server). A hibernated target triggers a bounded (herdrCallTimeout,
+// 5 s) `herdr pane wake` and always defers so the next attempt finds the
+// relaunched endpoint. It never types into the pane: unsupported runtimes and
 // unregistered processes stay deferred.
 func (c herdrClient) agentNotify(ctx context.Context, ompRegistryDir, agyRegistryDir string, target NotificationTarget, content string) (delivered bool, uncertain bool, err error) {
 	if target.Machine != "" {

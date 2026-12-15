@@ -359,7 +359,16 @@ func (e *Envd) openProcessStream(ctx context.Context, method string, frame []byt
 	return resp.Body, cancel, nil
 }
 
+// envdUploadResends bounds how many times Upload resends a rewindable body
+// after the peer reset its HTTP/2 stream before answering.
+const envdUploadResends = 2
+
 // Upload streams one file into the same user account envd uses for Start.
+//
+// A body Upload can rewind is resent when the proxy resets the HTTP/2 stream
+// before any response (#3214, #3215): an *io.SectionReader is resent from its
+// start, and a *bytes.Reader or *strings.Reader from the offset it had when
+// passed in (net/http snapshots those). Any other reader is sent once.
 func (e *Envd) Upload(ctx context.Context, path string, reader io.Reader) error {
 	if e == nil {
 		return errors.New("E2B envd client is nil")
@@ -382,10 +391,8 @@ func (e *Envd) Upload(ctx context.Context, path string, reader io.Reader) error 
 	if err != nil {
 		return e.errorf(err, "build envd upload request")
 	}
-	// A section can be read again from its start, so the HTTP/2 transport may
-	// resend it after a retryable stream reset instead of failing the upload.
-	// http.NewRequest already does this for bytes and strings readers.
-	if section, ok := reader.(*io.SectionReader); ok && req.GetBody == nil {
+	// http.NewRequest sets GetBody for bytes and strings readers, not sections.
+	if section, ok := reader.(*io.SectionReader); ok {
 		size := section.Size()
 		req.ContentLength = size
 		req.GetBody = func() (io.ReadCloser, error) {
@@ -395,7 +402,19 @@ func (e *Envd) Upload(ctx context.Context, path string, reader io.Reader) error 
 	e.authenticate(req)
 	req.Header.Set("Content-Type", "application/octet-stream")
 	req.Header.Set("Accept", "application/json")
+	// Go 1.26's HTTP/2 transport resends a rewindable body after a peer
+	// PROTOCOL_ERROR itself; later releases do not, so Upload does it too.
 	resp, err := e.httpClient.Do(req)
+	for resends := 0; err != nil && req.GetBody != nil && resends < envdUploadResends &&
+		requestCtx.Err() == nil && resendableStreamReset(err); resends++ {
+		body, bodyErr := req.GetBody()
+		if bodyErr != nil {
+			break
+		}
+		req = req.Clone(requestCtx)
+		req.Body = body
+		resp, err = e.httpClient.Do(req)
+	}
 	if err != nil {
 		return e.errorf(err, "envd upload request failed")
 	}
@@ -411,6 +430,20 @@ func (e *Envd) Upload(ctx context.Context, path string, reader io.Reader) error 
 		return e.statusError(resp.StatusCode, OperationEnvdUpload, e.errorf(nil, "envd upload returned HTTP %d: %s", resp.StatusCode, data))
 	}
 	return nil
+}
+
+// resendableStreamReset reports an HTTP/2 stream the peer reset or refused
+// before answering, which the request may safely be sent again after. net/http
+// does not export its HTTP/2 error types, so this matches their stable text:
+// "stream error: stream ID N; PROTOCOL_ERROR|REFUSED_STREAM; ..." and "server
+// sent GOAWAY". Any other failure, including a response cut mid-body, is final.
+func resendableStreamReset(err error) bool {
+	text := err.Error()
+	if strings.Contains(text, "stream error: stream ID ") &&
+		(strings.Contains(text, "; PROTOCOL_ERROR") || strings.Contains(text, "; REFUSED_STREAM")) {
+		return true
+	}
+	return strings.Contains(text, "http2: server sent GOAWAY")
 }
 
 type processSelector struct {

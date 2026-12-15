@@ -184,7 +184,7 @@ func TestModifyJobPayloadExhaustedRetries3071(t *testing.T) {
 	})
 	t.Cleanup(func() { store.SetBeforeJobPayloadWriteForTest(nil) })
 
-	written, err := store.ModifyJobPayload(ctx, "job-cas-exhaust", ModifyJobPayloadOptions{MaxAttempts: 3}, func(current Job) (string, bool, error) {
+	written, err := store.ModifyJobPayload(ctx, "job-cas-exhaust", ModifyJobPayloadOptions{maxAttempts: 3}, func(current Job) (string, bool, error) {
 		return `{"repo":"acme/widget","branch":"mine"}`, true, nil
 	})
 	if written {

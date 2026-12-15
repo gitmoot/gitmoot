@@ -1158,10 +1158,12 @@ func (w jobWorker) blockOnRuntimeUnavailable(ctx context.Context, jobID string, 
 // blocker-deferral interaction: an isolation-dispatched job (#394) that
 // DEFERRED on an operational blocker is queued again, but
 // allocatePoolIsolationWorktree rewrote its payload to point at the isolation
-// worktree the pool reap removes on completion. Restore the pre-isolation
-// payload while carrying the blocker fields over, so the held job re-evaluates
-// (and can be re-isolated) cleanly on re-dispatch. Best-effort and strictly
-// scoped: any job that is not queued with a live blocker hold is left untouched.
+// worktree the pool reap removes on completion. Undo only the three isolation
+// fields (WorktreePath, ReadOnlySeat, and the appended checkout note in
+// Instructions) via ModifyJobPayload so the held job keeps its blocker fields
+// and any other concurrent updates and re-evaluates cleanly on re-dispatch.
+// Best-effort and strictly scoped: any job that is not queued with a live
+// blocker hold is left untouched.
 func restorePreIsolationPayloadForDeferredJob(ctx context.Context, store *db.Store, jobID string, payloadBeforeIsolation string) {
 	var before workflow.JobPayload
 	if err := json.Unmarshal([]byte(payloadBeforeIsolation), &before); err != nil {
@@ -1172,9 +1174,7 @@ func restorePreIsolationPayloadForDeferredJob(ctx context.Context, store *db.Sto
 		if err != nil || strings.TrimSpace(current.BlockerRetryAt) == "" {
 			return "", false, nil
 		}
-		current.WorktreePath = before.WorktreePath
-		current.ReadOnlySeat = before.ReadOnlySeat
-		current.Instructions = before.Instructions
+		restorePoolIsolationFields(&current, before, "")
 		encoded, err := json.Marshal(current)
 		if err != nil {
 			return "", false, err

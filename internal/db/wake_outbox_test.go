@@ -592,3 +592,67 @@ WHERE type = 'index' AND name IN ('idx_wake_outbox_pending', 'idx_wake_outbox_at
 		t.Fatalf("wake outbox indexes after migration = %d, want 2", indexCount)
 	}
 }
+
+func TestListWakeOutboxObligationsOnlyReadsBodiesForPending(t *testing.T) {
+	store := openWorkflowTestStore(t)
+	ctx := context.Background()
+	attemptedBefore := time.Date(2026, 7, 29, 12, 0, 0, 0, time.UTC)
+	agedStamp := attemptedBefore.Add(-time.Minute).Format(BlockedEpisodeTimeLayout)
+
+	for _, tc := range []struct {
+		target      string
+		state       string
+		attemptedAt any
+	}{
+		{"pending-role", WakeOutboxStatePending, nil},
+		{"aged-role", WakeOutboxStateAttempted, agedStamp},
+		{"blocked-role", WakeOutboxStateFailed, nil},
+	} {
+		note, err := store.InsertWorkflowNote(ctx, WorkflowNote{
+			WorkflowID:      "wake/body-states",
+			Author:          "owner",
+			Body:            "[org:directive to=" + tc.target + " from=owner wf=wake/body-states] do the work",
+			AddressedTarget: tc.target,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.db.ExecContext(ctx, `
+UPDATE messages SET source_payload = '{"k":"v"}'
+WHERE source_kind = ? AND source_id = ? AND recipient = ?`,
+			WakeOutboxSourceWorkflowNote, strconv.FormatInt(note.ID, 10), tc.target,
+		); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.db.ExecContext(ctx, `
+UPDATE wake_outbox SET coalesce_key = ?, state = ?, attempted_at = ?
+WHERE source_kind = ? AND source_id = ? AND target_role = ?`,
+			WakeOutboxDirectiveCoalescePrefix+tc.target, tc.state, tc.attemptedAt,
+			WakeOutboxSourceWorkflowNote, strconv.FormatInt(note.ID, 10), tc.target,
+		); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	obligations, err := store.ListWakeOutboxObligations(ctx, attemptedBefore)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(obligations.Pending) != 1 || len(obligations.AgedAttempted) != 1 || len(obligations.Blocked) != 1 {
+		t.Fatalf("counts = pending:%d aged:%d blocked:%d, want 1/1/1",
+			len(obligations.Pending), len(obligations.AgedAttempted), len(obligations.Blocked))
+	}
+	p := obligations.Pending[0]
+	if p.DirectiveBody == "" || p.MessageBody == "" || p.MessageSourcePayload == "" {
+		t.Fatalf("pending obligation missing bodies: %+v", p)
+	}
+	for name, row := range map[string]WakeOutboxObligation{
+		"aged_attempted": obligations.AgedAttempted[0],
+		"blocked":        obligations.Blocked[0],
+	} {
+		if row.DirectiveBody != "" || row.MessageBody != "" || row.MessageSourcePayload != "" {
+			t.Fatalf("%s obligation carried bodies: directive=%q message=%q payload=%q",
+				name, row.DirectiveBody, row.MessageBody, row.MessageSourcePayload)
+		}
+	}
+}

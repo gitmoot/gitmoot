@@ -26,10 +26,10 @@ type DashboardAttentionJobRow struct {
 // ListDashboardAttentionJobs returns the DashboardAttentionJobRow projection
 // for the requested job IDs only, without scanning unrelated jobs or loading
 // full payloads (#3073). Current rows use the denormalized repo/pull_request
-// columns; legacy rows fall back to guarded json_extract. Payloads that are
-// not valid JSON or carry wrong-typed keys yield zero values for those fields,
-// matching workflow.DecodeJobPayload's error-tolerant fallback. Missing IDs are
-// omitted.
+// columns; legacy rows fall back to guarded json_extract. Each payload field
+// is extracted independently: malformed JSON or a wrong-typed key yields the
+// zero value for that field without failing the row or discarding other valid
+// keys. Missing IDs are omitted.
 func (s *Store) ListDashboardAttentionJobs(ctx context.Context, ids []string) ([]DashboardAttentionJobRow, error) {
 	if len(ids) == 0 {
 		return []DashboardAttentionJobRow{}, nil
@@ -48,11 +48,9 @@ func (s *Store) ListDashboardAttentionJobs(ctx context.Context, ids []string) ([
 			args[i] = id
 		}
 		query := `SELECT id, agent, state,
-			` + dashboardInstructionsPrefixSQL + `,
-			COALESCE(NULLIF(repo, ''), ` + dashboardPayloadTextSQL("repo") + `),
-			CASE WHEN pull_request != 0 THEN pull_request
-				WHEN json_valid(payload) AND json_type(payload, '$.pull_request') = 'integer'
-				THEN json_extract(payload, '$.pull_request') ELSE 0 END
+			` + dashboardInstructionsPrefixSQL("payload") + `,
+			` + dashboardRepoSQL("repo", "payload") + `,
+			` + dashboardPullRequestSQL("pull_request", "payload") + `
 		FROM jobs
 		WHERE id IN (` + strings.Join(placeholders, ",") + `)
 		ORDER BY id`
@@ -87,29 +85,31 @@ type DashboardAgentJobRow struct {
 }
 
 // ListDashboardAgentJobs returns the scalar columns needed to aggregate
-// per-agent job counts and last-active times without reading jobs.payload
-// (#3073). When agent is empty, every job is returned; when agent is non-empty,
-// only rows whose trimmed agent name matches are returned.
-func (s *Store) ListDashboardAgentJobs(ctx context.Context, agent string) ([]DashboardAgentJobRow, error) {
-	var (
-		query string
-		args  []any
-	)
-	if agent == "" {
-		query = `SELECT agent, state, updated_at FROM jobs ORDER BY id`
-	} else {
-		trimmed := strings.TrimSpace(agent)
-		if trimmed != agent {
-			return []DashboardAgentJobRow{}, nil
-		}
-		query = `SELECT agent, state, updated_at FROM jobs WHERE trim(agent) = ? ORDER BY id`
-		args = []any{trimmed}
-	}
-	out, err := queryList(ctx, s.db, query, args, func(row rowScanner) (DashboardAgentJobRow, error) {
-		var item DashboardAgentJobRow
-		err := row.Scan(&item.Agent, &item.State, &item.UpdatedAt)
-		return item, err
-	})
+// per-agent job counts and last-active times for every job without reading
+// jobs.payload (#3073).
+func (s *Store) ListDashboardAgentJobs(ctx context.Context) ([]DashboardAgentJobRow, error) {
+	out, err := queryList(ctx, s.db, `SELECT agent, state, updated_at FROM jobs ORDER BY id`, nil,
+		func(row rowScanner) (DashboardAgentJobRow, error) {
+			var item DashboardAgentJobRow
+			err := row.Scan(&item.Agent, &item.State, &item.UpdatedAt)
+			return item, err
+		})
+	return emptyIfNil(out), err
+}
+
+// ListDashboardAgentJobsFor returns the scalar columns for jobs whose
+// ASCII-trimmed agent name matches name, without reading jobs.payload (#3073).
+// Uses the same ASCII whitespace set as Go's strings.TrimSpace on ASCII inputs
+// so Agents() and Agent(name) count the same rows (#3202).
+func (s *Store) ListDashboardAgentJobsFor(ctx context.Context, name string) ([]DashboardAgentJobRow, error) {
+	out, err := queryList(ctx, s.db,
+		`SELECT agent, state, updated_at FROM jobs WHERE trim(agent, `+dashboardASCIIWhitespaceSQL+`) = ? ORDER BY id`,
+		[]any{strings.TrimSpace(name)},
+		func(row rowScanner) (DashboardAgentJobRow, error) {
+			var item DashboardAgentJobRow
+			err := row.Scan(&item.Agent, &item.State, &item.UpdatedAt)
+			return item, err
+		})
 	return emptyIfNil(out), err
 }
 
@@ -134,12 +134,8 @@ type DashboardChartJobRow struct {
 // as resolveJobRuntime does.
 func (s *Store) ListDashboardChartJobs(ctx context.Context) ([]DashboardChartJobRow, error) {
 	out, err := queryList(ctx, s.db, `SELECT j.agent, j.state,
-		COALESCE(NULLIF(j.repo, ''), CASE
-			WHEN json_valid(j.payload) AND json_type(j.payload, '$.repo') = 'text'
-			THEN json_extract(j.payload, '$.repo') ELSE '' END),
-		CASE
-			WHEN json_valid(j.payload) AND json_type(j.payload, '$.ephemeral.runtime') = 'text'
-			THEN json_extract(j.payload, '$.ephemeral.runtime') ELSE '' END,
+		`+dashboardRepoSQL("j.repo", "j.payload")+`,
+		`+dashboardPayloadTextSQL("j.payload", "ephemeral.runtime")+`,
 		j.input_tokens, j.output_tokens, j.created_at
 	FROM jobs j
 	ORDER BY j.id`, nil, func(row rowScanner) (DashboardChartJobRow, error) {
@@ -165,7 +161,7 @@ type DashboardSnapshotActiveJobRow struct {
 // partial indexes bound the read; repo uses the denormalized column with a
 // guarded json_extract fallback for legacy rows.
 func (s *Store) ListDashboardSnapshotActiveJobs(ctx context.Context) ([]DashboardSnapshotActiveJobRow, error) {
-	repoExpr := `COALESCE(NULLIF(repo, ''), ` + dashboardPayloadTextSQL("repo") + `)`
+	repoExpr := dashboardRepoSQL("repo", "payload")
 	out, err := queryList(ctx, s.db, `SELECT id, agent, type, state, `+repoExpr+`
 	FROM jobs WHERE state = 'queued'
 	UNION ALL

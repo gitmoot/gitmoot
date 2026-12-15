@@ -71,7 +71,7 @@ func LoadGitHubLimiterPolicy(paths Paths) (GitHubLimiterPolicy, error) {
 	}
 	policy := DefaultGitHubLimiterPolicy()
 	current := false
-	for _, raw := range strings.Split(string(content), "\n") {
+	for _, raw := range strings.Split(content, "\n") {
 		line := strings.TrimSpace(stripConfigComment(raw))
 		if line == "" {
 			continue

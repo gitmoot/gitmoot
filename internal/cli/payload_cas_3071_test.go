@@ -447,3 +447,52 @@ func TestPersistJobEffectiveRuntimePreservesConcurrentField3071(t *testing.T) {
 		t.Fatalf("Sender = %q, want concurrent-eff-runtime (lost update!)", got.Sender)
 	}
 }
+
+// #3192: restorePreIsolationPayloadForDeferredJob shares removeAppendedNote
+// with restoreQueuedPoolIsolation so it strips only the appended checkout note
+// and keeps concurrent instruction updates instead of overwriting Instructions.
+func TestRestorePreIsolationPayloadForDeferredJobRemovesOnlyAppendedNote3192(t *testing.T) {
+	ctx := context.Background()
+	store := daemonWorkerStore(t)
+	const (
+		jobID        = "job-restore-deferred-note-3192"
+		repoCheckout = "/srv/checkout-3192"
+	)
+	enqueueDaemonWorkerJob(t, store, workflow.JobRequest{
+		ID: jobID, Agent: "worker", Action: "ask", Repo: "owner/repo", Branch: "main",
+		Instructions: "base instructions",
+	})
+	beforeJob := mustWorkerJob(t, store, jobID)
+	beforePayload := beforeJob.Payload
+
+	hold := time.Now().UTC().Add(time.Minute).Format(time.RFC3339Nano)
+	p, err := daemonJobPayload(beforeJob)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.WorktreePath = "/reaped/iso/3192"
+	p.ReadOnlySeat = true
+	p.Instructions = p.Instructions + workflow.ReadOnlyWorktreeContextNote(repoCheckout) + "\nconcurrent-note"
+	p.BlockerClass = string(blockerClassRuntimeQuota)
+	p.BlockerAttempts = 1
+	p.BlockerRetryAt = hold
+	encoded, _ := json.Marshal(p)
+	if err := store.UpdateJobPayload(ctx, jobID, string(encoded)); err != nil {
+		t.Fatal(err)
+	}
+
+	restorePreIsolationPayloadForDeferredJob(ctx, store, jobID, beforePayload)
+
+	after := mustWorkerJob(t, store, jobID)
+	got, err := daemonJobPayload(after)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.WorktreePath != "" || got.ReadOnlySeat {
+		t.Fatalf("isolation fields not restored: worktree=%q read_only=%v", got.WorktreePath, got.ReadOnlySeat)
+	}
+	wantInstructions := "base instructions\nconcurrent-note"
+	if got.Instructions != wantInstructions {
+		t.Fatalf("Instructions = %q, want %q", got.Instructions, wantInstructions)
+	}
+}

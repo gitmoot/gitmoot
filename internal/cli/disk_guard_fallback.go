@@ -117,9 +117,6 @@ func diskGuardAlert(ctx context.Context, worker jobWorker, job db.Job, payload w
 // pass's queue, already scoped to its repo and session (#2735). snapshot is
 // the pass's review configuration; nil reads its own.
 func diskGuardReviewBandDispatch(ctx context.Context, worker jobWorker, jobs []db.Job, evaluation diskGuardEvaluation, snapshot *reviewConfigSnapshot) []db.Job {
-	if snapshot == nil {
-		snapshot = &reviewConfigSnapshot{}
-	}
 	reason := fmt.Sprintf("free space %d bytes is below the review threshold [disk_guard] remote_reviews_below_bytes=%d", evaluation.Usage.FreeBytes, evaluation.Policy.RemoteReviewsBelowBytes)
 	remote := diskGuardRemoteReviews(ctx, worker, jobs, reason, snapshot)
 	routed := make(map[string]bool, len(remote))

@@ -128,6 +128,9 @@ func TestReplyWakeDrainPassSharesAFailedOrgSnapshot(t *testing.T) {
 // A shared snapshot is reused only while it is younger than the bound and
 // only for the roster it was taken for.
 func TestOrgSnapshotMemoBoundsAgeAndRoster(t *testing.T) {
+	if orgSnapshotMemoMaxAge <= 0 || orgSnapshotMemoMaxAge > replyWakeFreshInterval {
+		t.Fatalf("orgSnapshotMemoMaxAge = %s, want within (0, %s]", orgSnapshotMemoMaxAge, replyWakeFreshInterval)
+	}
 	_, _, _, home := replyWakeTestHarness(t, []replyWakeTestRole{{"owner", "w1:p1"}, {"a", "w1:p2"}})
 	state := org.StateIdle
 	calls := 0
@@ -137,8 +140,7 @@ func TestOrgSnapshotMemoBoundsAgeAndRoster(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	clock := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
-	memo := &orgSnapshotMemo{now: func() time.Time { return clock }}
+	memo := &orgSnapshotMemo{}
 	ctx := withOrgSnapshotMemo(context.Background(), memo)
 	probe := func(cfg config.OrgConfig) {
 		t.Helper()
@@ -148,12 +150,12 @@ func TestOrgSnapshotMemoBoundsAgeAndRoster(t *testing.T) {
 	}
 
 	probe(cfg)
-	clock = clock.Add(orgSnapshotMemoMaxAge - time.Millisecond)
+	memo.takenAt = time.Now().Add(-(orgSnapshotMemoMaxAge - 500*time.Millisecond))
 	probe(cfg)
 	if calls != 1 {
 		t.Fatalf("snapshots within the age bound = %d, want 1", calls)
 	}
-	clock = clock.Add(time.Millisecond)
+	memo.takenAt = time.Now().Add(-orgSnapshotMemoMaxAge)
 	probe(cfg)
 	if calls != 2 {
 		t.Fatalf("snapshots once the shared one reached the age bound = %d, want 2", calls)
@@ -170,5 +172,18 @@ func TestOrgSnapshotMemoBoundsAgeAndRoster(t *testing.T) {
 	probe(moved)
 	if calls != 3 {
 		t.Fatalf("snapshots after a role moved to another pane = %d, want 3", calls)
+	}
+
+	rescoped := "[org.roles.\"owner\"]\nscope=[\"*\"]\npane=\"w1:p1\"\n[org.roles.\"a\"]\nscope=[\"repo/a\"]\npane=\"w1:p9\"\nparent=\"owner\"\n"
+	if err := os.WriteFile(paths.ConfigFile, []byte(rescoped), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	changed, err := config.LoadOrg(paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	probe(changed)
+	if calls != 4 {
+		t.Fatalf("snapshots after a role field other than pane changed = %d, want 4", calls)
 	}
 }

@@ -83,18 +83,30 @@ func TestStateOnlyRequeueReprojectsTheScopeColumns(t *testing.T) {
 	}
 }
 
-// legacyScopeRows writes the four stale live rows the startup repair must fix:
+// legacyScopeRows writes the stale live rows the startup repair must fix:
 // a repo the #1066 json_extract backfill projected from the first of two
-// duplicate keys, and a root_id an older payload update left behind, each with
-// its payload stored as TEXT and as BLOB (an older []byte writer bound one).
-// It returns each row's id with the repo and root_id it must end with.
-func legacyScopeRows(t *testing.T, ctx context.Context, store *Store, raw *sql.DB) map[string][2]string {
+// duplicate keys, a stale pull_request column (#3194), and a root_id an older
+// payload update left behind, each with its payload stored as TEXT and as BLOB
+// (an older []byte writer bound one).
+// It returns each row's id with the repo, pull_request, and root_id it must
+// end with.
+type wantJobScope struct {
+	repo        string
+	pullRequest int64
+	root        string
+}
+
+func legacyScopeRows(t *testing.T, ctx context.Context, store *Store, raw *sql.DB) map[string]wantJobScope {
 	t.Helper()
-	want := map[string][2]string{}
+	want := map[string]wantJobScope{}
 	for _, class := range []string{"TEXT", "BLOB"} {
-		rows := []struct{ id, payload, stale, repo, root string }{
-			{"repo-" + class, `{"repo":"owner/a","Repo":"owner/b"}`, `repo = 'owner/a'`, "owner/b", "repo-" + class},
-			{"root-" + class, `{"repo":"owner/c","root_job_id":"session-b"}`, `root_id = 'stale-root'`, "owner/c", "session-b"},
+		rows := []struct {
+			id, payload, stale, repo, root string
+			pullRequest                    int64
+		}{
+			{"repo-" + class, `{"repo":"owner/a","Repo":"owner/b"}`, `repo = 'owner/a'`, "owner/b", "repo-" + class, 0},
+			{"pr-" + class, `{"repo":"owner/p","pull_request":42}`, `pull_request = 7`, "owner/p", "pr-" + class, 42},
+			{"root-" + class, `{"repo":"owner/c","root_job_id":"session-b"}`, `root_id = 'stale-root'`, "owner/c", "session-b", 0},
 		}
 		for _, row := range rows {
 			if err := store.CreateJob(ctx, Job{ID: row.id, Agent: "lead", Type: "implement", State: "queued", Payload: row.payload}); err != nil {
@@ -103,7 +115,7 @@ func legacyScopeRows(t *testing.T, ctx context.Context, store *Store, raw *sql.D
 			if _, err := raw.ExecContext(ctx, `UPDATE jobs SET payload = CAST(payload AS `+class+`), `+row.stale+` WHERE id = ?`, row.id); err != nil {
 				t.Fatal(err)
 			}
-			want[row.id] = [2]string{row.repo, row.root}
+			want[row.id] = wantJobScope{repo: row.repo, pullRequest: row.pullRequest, root: row.root}
 		}
 	}
 	return want
@@ -127,12 +139,15 @@ func TestReprojectLiveJobScopeRepairsTextAndBlobPayloads(t *testing.T) {
 		t.Fatalf("ReprojectLiveJobScope = %d, %v; want %d, nil", changed, err, len(want))
 	}
 	for id, cols := range want {
-		var repo, root, class string
-		if err := raw.QueryRowContext(ctx, `SELECT repo, root_id, typeof(payload) FROM jobs WHERE id = ?`, id).Scan(&repo, &root, &class); err != nil {
+		var (
+			repo, root, class string
+			pullRequest       int64
+		)
+		if err := raw.QueryRowContext(ctx, `SELECT repo, pull_request, root_id, typeof(payload) FROM jobs WHERE id = ?`, id).Scan(&repo, &pullRequest, &root, &class); err != nil {
 			t.Fatal(err)
 		}
-		if repo != cols[0] || root != cols[1] {
-			t.Errorf("%s: repo=%q root_id=%q, want %q %q", id, repo, root, cols[0], cols[1])
+		if repo != cols.repo || pullRequest != cols.pullRequest || root != cols.root {
+			t.Errorf("%s: repo=%q pull_request=%d root_id=%q, want %q %d %q", id, repo, pullRequest, root, cols.repo, cols.pullRequest, cols.root)
 		}
 		if wantClass := strings.ToLower(id[strings.IndexByte(id, '-')+1:]); class != wantClass {
 			t.Errorf("%s: payload stored as %s after the repair, want %s", id, class, wantClass)

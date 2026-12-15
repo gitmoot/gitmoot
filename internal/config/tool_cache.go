@@ -36,7 +36,7 @@ func LoadToolCache(paths Paths) (ToolCachePolicy, error) {
 		return ToolCachePolicy{}, err
 	}
 	current := ""
-	for _, raw := range strings.Split(string(content), "\n") {
+	for _, raw := range strings.Split(content, "\n") {
 		line := strings.TrimSpace(stripConfigComment(raw))
 		if line == "" {
 			continue

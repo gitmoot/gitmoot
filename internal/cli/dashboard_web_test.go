@@ -1,14 +1,18 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1363,4 +1367,206 @@ func buildCharts(jobs []db.Job, days int, now time.Time, runtimeByAgent map[stri
 		})
 	}
 	return buildChartsFromRows(rows, days, now, runtimeByAgent)
+}
+
+type dashboardSyncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *dashboardSyncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *dashboardSyncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// TestRunDashboardWebPprofGate drives runDashboardWebContext's pprof gate
+// (#3196): when --pprof-addr is set, /debug/pprof/ answers and closes on
+// cancel; when omitted or blank, no pprof listener is started.
+func TestRunDashboardWebPprofGate(t *testing.T) {
+	home := dashboardTestHome(t)
+	// Copy the cached migrated schema in first: migrating a fresh database
+	// inside runDashboardWebContext took ~24s under -race.
+	store, err := dbtest.Open(t, config.PathsForHome(home).Database)
+	if err != nil {
+		t.Fatalf("dbtest.Open: %v", err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("store.Close: %v", err)
+	}
+
+	waitForReady := func(t *testing.T, out *dashboardSyncBuffer, done <-chan int) string {
+		t.Helper()
+		// Startup opens the store; under -race on a loaded CI runner that took
+		// over 5s, so the bound only catches a dashboard that never serves.
+		deadline := time.Now().Add(60 * time.Second)
+		for time.Now().Before(deadline) {
+			if s := out.String(); strings.Contains(s, "gitmoot dashboard serving read-only at ") {
+				return s
+			}
+			select {
+			case code := <-done:
+				t.Fatalf("runDashboardWebContext exited early with code %d (stdout=%q)", code, out.String())
+			default:
+				time.Sleep(10 * time.Millisecond)
+			}
+		}
+		t.Fatalf("timed out waiting for dashboard banner; stdout=%q", out.String())
+		return ""
+	}
+
+	t.Run("enabled", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		var stdout, stderr dashboardSyncBuffer
+		done := make(chan int, 1)
+		go func() {
+			done <- runDashboardWebContext(ctx, home, "127.0.0.1:0", "127.0.0.1:0", &stdout, &stderr)
+		}()
+
+		banner := waitForReady(t, &stdout, done)
+		const prefix = "pprof: diagnostics listener on "
+		idx := strings.Index(banner, prefix)
+		if idx < 0 {
+			t.Fatalf("expected pprof listener line in stdout, got %q (stderr=%q)", banner, stderr.String())
+		}
+		rest := banner[idx+len(prefix):]
+		pprofURL, _, _ := strings.Cut(rest, " ")
+		if !strings.HasSuffix(pprofURL, "/debug/pprof/") {
+			t.Fatalf("parsed pprof URL = %q, want .../debug/pprof/", pprofURL)
+		}
+
+		client := &http.Client{Timeout: 30 * time.Second}
+		resp, err := client.Get(pprofURL)
+		if err != nil {
+			t.Fatalf("GET %s: %v", pprofURL, err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), "pprof") {
+			t.Fatalf("GET %s = %d body=%q", pprofURL, resp.StatusCode, string(body[:min(200, len(body))]))
+		}
+
+		cancel()
+		if code := <-done; code != 0 {
+			t.Fatalf("runDashboardWebContext exit = %d, want 0 (stderr=%q)", code, stderr.String())
+		}
+		if resp2, err := client.Get(pprofURL); err == nil {
+			resp2.Body.Close()
+			t.Fatalf("pprof listener still answering after cancel")
+		}
+	})
+
+	for _, blank := range []string{"", "   "} {
+		name := "disabled-empty"
+		if blank != "" {
+			name = "disabled-whitespace"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			var stdout, stderr dashboardSyncBuffer
+			done := make(chan int, 1)
+			go func() {
+				done <- runDashboardWebContext(ctx, home, "127.0.0.1:0", blank, &stdout, &stderr)
+			}()
+
+			banner := waitForReady(t, &stdout, done)
+			if strings.Contains(banner, "pprof:") {
+				t.Fatalf("unexpected pprof output for %q: %q", blank, banner)
+			}
+			cancel()
+			if code := <-done; code != 0 {
+				t.Fatalf("runDashboardWebContext exit = %d, want 0 (stderr=%q)", code, stderr.String())
+			}
+		})
+	}
+}
+
+// TestWebDataSourceAgentCountsTabNewlinePaddedAgent pins #3202: Agents() and
+// Agent(name) must count the same jobs even when a job's agent column carries
+// tabs or newlines.
+func TestWebDataSourceAgentCountsTabNewlinePaddedAgent(t *testing.T) {
+	home := dashboardTestHome(t)
+	store, err := dbtest.Open(t, config.PathsForHome(home).Database)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	ctx := context.Background()
+	if err := store.UpsertAgent(ctx, db.Agent{Name: "alice", Runtime: "omp"}); err != nil {
+		t.Fatalf("UpsertAgent: %v", err)
+	}
+	mustCreateJob(t, store, db.Job{ID: "j-plain", Agent: "alice", Type: "ask", State: "succeeded"}, "done", "ok")
+	mustCreateJob(t, store, db.Job{ID: "j-tab", Agent: "\talice\n", Type: "ask", State: "succeeded"}, "done", "ok")
+	store.Close()
+
+	ds := &webDataSource{home: home}
+	agents, err := ds.Agents(ctx)
+	if err != nil {
+		t.Fatalf("Agents: %v", err)
+	}
+	if len(agents) != 1 || agents[0].JobCount != 2 {
+		t.Fatalf("Agents = %+v, want 1 agent with JobCount=2", agents)
+	}
+	detail, err := ds.Agent(ctx, "alice")
+	if err != nil {
+		t.Fatalf("Agent(alice): %v", err)
+	}
+	if detail.JobCount != agents[0].JobCount {
+		t.Fatalf("Agent(alice).JobCount = %d, want %d (matching Agents())", detail.JobCount, agents[0].JobCount)
+	}
+}
+
+// TestWebDataSourceJobsTitleMatchesFullPromptOnWhitespaceLongFirstLine pins
+// #3218: Jobs() builds titles from the bounded SQL prefix, which must match
+// firstInstructionLine on the full prompt even when >1024 spaces separate the
+// first word from later text on the same line.
+func TestWebDataSourceJobsTitleMatchesFullPromptOnWhitespaceLongFirstLine(t *testing.T) {
+	home := dashboardTestHome(t)
+	store, err := dbtest.Open(t, config.PathsForHome(home).Database)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	ctx := context.Background()
+	cases := []struct {
+		id     string
+		prompt string
+	}{
+		{"j-more", "abc" + strings.Repeat(" ", 1100) + "def"},
+		{"j-more-nl", "abc" + strings.Repeat(" ", 1100) + "def\nsecond"},
+		{"j-trail", "abc" + strings.Repeat(" ", 1100)},
+		{"j-trail-nl", "abc" + strings.Repeat(" ", 1100) + "\nsecond"},
+	}
+	for _, tc := range cases {
+		mustCreateJob(t, store, db.Job{
+			ID:      tc.id,
+			Agent:   "alice",
+			Type:    "ask",
+			State:   "queued",
+			Payload: mustJSON(t, workflow.JobPayload{Instructions: tc.prompt}),
+		}, "queued", "created")
+	}
+	store.Close()
+
+	ds := &webDataSource{home: home}
+	jobs, err := ds.Jobs(ctx)
+	if err != nil {
+		t.Fatalf("Jobs: %v", err)
+	}
+	gotByID := make(map[string]string, len(jobs))
+	for _, j := range jobs {
+		gotByID[j.ID] = j.Title
+	}
+	for _, tc := range cases {
+		want := firstInstructionLine(tc.prompt)
+		if got := gotByID[tc.id]; got != want {
+			t.Fatalf("%s: Jobs() title = %q, want %q (from full prompt)", tc.id, got, want)
+		}
+	}
 }

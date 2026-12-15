@@ -769,8 +769,10 @@ LIMIT 1`, repo, pullRequest).Scan(&workflowID)
 	// The branch is extracted in SQLite, so the scan never copies a payload
 	// into Go (#3073): the full-payload read of every workflow job in the repo
 	// was the daemon's largest allocation. Only a payload that is valid JSON
-	// with a string branch can match, exactly as decoding it into a string
-	// field required; the comparison stays in Go to keep TrimSpace semantics.
+	// with a string "branch" member can match (SQLite's $.branch is
+	// case-sensitive and first-key-wins, unlike encoding/json, which matches
+	// gitmoot's marshaled payloads); the comparison stays in Go to keep
+	// TrimSpace semantics.
 	rows, err := s.db.QueryContext(ctx, `SELECT workflow_id,
 	CASE WHEN json_valid(payload) AND json_type(payload, '$.branch') = 'text'
 		THEN json_extract(payload, '$.branch') ELSE '' END

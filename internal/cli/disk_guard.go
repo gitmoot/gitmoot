@@ -368,9 +368,6 @@ func diskGuardRemoteReviews(ctx context.Context, worker jobWorker, jobs []db.Job
 	// One review config snapshot per pass, so a concurrent edit cannot split
 	// the default across the reviews this scan switches. Unreadable fields
 	// keep E2B for their own scope only.
-	if snapshot == nil {
-		snapshot = &reviewConfigSnapshot{}
-	}
 	_, reviewConfig, pathsErr := snapshot.load(worker)
 	var allowed []db.Job
 	for _, job := range jobs {

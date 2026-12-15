@@ -158,26 +158,41 @@ func TestHibernatedRecipientIsWokenAndDeferred(t *testing.T) {
 	if waking == nil {
 		t.Fatal("fake herdr error did not fail")
 	}
+	_, wakeFailed := newExecRunner("sh")(context.Background(), "-c",
+		`printf '{"error":{"code":"pane_wake_failed","message":"relaunch exited"},"id":"cli:pane:wake"}' >&2; exit 1`)
+	if wakeFailed == nil {
+		t.Fatal("fake herdr wake failure error did not fail")
+	}
 	for _, tc := range []struct {
-		name    string
-		kind    string
-		wakeErr error
-		want    string
+		name     string
+		kind     string
+		wakeErr  error
+		blockCtx bool
+		want     string
 	}{
-		{"omp", "omp", nil, NotificationRecipientWaking},
-		{"agy", "agy", nil, NotificationRecipientWaking},
-		{"still_starting", "omp", waking, NotificationRecipientWaking + " (pane_waking)"},
-		{"wake_unavailable", "omp", errors.New("unrecognized subcommand"), NotificationRecipientWaking + " (wake failed)"},
+		{"omp", "omp", nil, false, NotificationRecipientWaking},
+		{"agy", "agy", nil, false, NotificationRecipientWaking},
+		{"still_starting", "omp", waking, false, NotificationRecipientWaking + " (pane_waking)"},
+		{"wake_timed_out", "omp", nil, true, NotificationRecipientWaking + " (wake still running)"},
+		{"wake_failed_code", "omp", wakeFailed, false, NotificationRecipientWakeFailed + " (pane_wake_failed)"},
+		{"wake_unavailable", "omp", errors.New("unrecognized subcommand"), false, NotificationRecipientWakeFailed},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var calls []string
-			run := func(_ context.Context, args ...string) (string, error) {
+			run := func(runCtx context.Context, args ...string) (string, error) {
 				call := strings.Join(args, " ")
 				calls = append(calls, call)
 				switch call {
 				case "agent list":
 					return fmt.Sprintf(`{"result":{"agents":[{"name":"owner","pane_id":%q,"agent":%q,"hibernated":true}]}}`, testPane, tc.kind), nil
 				case "pane wake " + testPane:
+					if _, hasDeadline := runCtx.Deadline(); !hasDeadline {
+						t.Errorf("pane wake called without a deadline")
+					}
+					if tc.blockCtx {
+						<-runCtx.Done()
+						return "", runCtx.Err()
+					}
 					if tc.wakeErr != nil {
 						return "", tc.wakeErr
 					}
@@ -192,7 +207,13 @@ func TestHibernatedRecipientIsWokenAndDeferred(t *testing.T) {
 			if !ok || !target.Hibernated {
 				t.Fatalf("ResolveNotificationTarget = %+v, %t; want a hibernated target", target, ok)
 			}
-			delivered, uncertain, err := c.AgentNotify(context.Background(), target, "hello")
+			notifyCtx := context.Background()
+			if tc.blockCtx {
+				var cancel context.CancelFunc
+				notifyCtx, cancel = context.WithTimeout(notifyCtx, 20*time.Millisecond)
+				defer cancel()
+			}
+			delivered, uncertain, err := c.AgentNotify(notifyCtx, target, "hello")
 			var deferred *NotificationDeferred
 			if delivered || uncertain || !errors.As(err, &deferred) || deferred.Reason != tc.want {
 				t.Fatalf("AgentNotify = %t, %t, %v; want deferred %q", delivered, uncertain, err, tc.want)

@@ -54,7 +54,7 @@ func LoadOrchestratePolicy(paths Paths) (OrchestratePolicy, error) {
 	}
 	policy := DefaultOrchestratePolicy()
 	current := false
-	for _, raw := range strings.Split(string(content), "\n") {
+	for _, raw := range strings.Split(content, "\n") {
 		line := strings.TrimSpace(stripConfigComment(raw))
 		if line == "" {
 			continue
@@ -959,7 +959,7 @@ func LoadReviewConfig(paths Paths) (ReviewConfig, error) {
 	var repo string
 	inSection := false
 	var parseErrors []error
-	file, items := loadReviewTOML(paths.ConfigFile, content)
+	file, items := loadReviewTOML(paths.ConfigFile, []byte(content))
 	// An invalid file's background_paths setting refuses the carry (below)
 	// only where TOML's own boundaries, when tomledit can still find them,
 	// agree it is a setting: text inside a multi-line string is not (#3090).

@@ -36,6 +36,12 @@ import (
 // daemon path — it is a foreground `gitmoot dashboard --web` server that blocks
 // until interrupted (SIGINT/SIGTERM).
 func runDashboardWeb(home, addr, pprofAddr string, stdout, stderr io.Writer) int {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return runDashboardWebContext(ctx, home, addr, pprofAddr, stdout, stderr)
+}
+
+func runDashboardWebContext(ctx context.Context, home, addr, pprofAddr string, stdout, stderr io.Writer) int {
 	if _, err := initializedPaths(home); err != nil {
 		fmt.Fprintf(stderr, "dashboard: %v\n", err)
 		return 1
@@ -54,11 +60,7 @@ func runDashboardWeb(home, addr, pprofAddr string, stdout, stderr io.Writer) int
 		return 1
 	}
 	srv := &http.Server{Handler: newDashboardWebHandler(ds)}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	if pprofAddr != "" {
-		defer startDaemonPprofServer(ctx, pprofAddr, stdout)()
-	}
+	defer startPprofServer(ctx, pprofAddr, stdout)()
 	// /api/health serves the worktree-usage block from this background
 	// inspection; it lives exactly as long as the server.
 	ds.startWorktreeRefresher()
@@ -733,10 +735,7 @@ func (d *webDataSource) Jobs(ctx context.Context) ([]dashboard.JobSummary, error
 			if started > 0 && updated > started {
 				duration = updated - started
 			}
-			runtimeName := strings.TrimSpace(j.RegisteredRuntime)
-			if runtimeName == "" {
-				runtimeName = strings.TrimSpace(j.EphemeralRuntime)
-			}
+			runtimeName := jobRuntime(j.RegisteredRuntime, j.EphemeralRuntime)
 			title := firstInstructionLine(j.Instructions)
 			if title == "" {
 				title = j.ID
@@ -782,7 +781,7 @@ func (d *webDataSource) Agents(ctx context.Context) ([]dashboard.AgentSummary, e
 		if err != nil {
 			return err
 		}
-		jobs, err := store.ListDashboardAgentJobs(ctx, "")
+		jobs, err := store.ListDashboardAgentJobs(ctx)
 		if err != nil {
 			return err
 		}
@@ -826,7 +825,7 @@ func (d *webDataSource) Agent(ctx context.Context, name string) (dashboard.Agent
 			}
 			return err
 		}
-		jobs, err := store.ListDashboardAgentJobs(ctx, agent.Name)
+		jobs, err := store.ListDashboardAgentJobsFor(ctx, agent.Name)
 		if err != nil {
 			return err
 		}
@@ -970,16 +969,25 @@ func jobTitle(payload workflow.JobPayload, job db.Job) string {
 	return job.ID
 }
 
+// jobRuntime applies the runtime precedence shared by resolveJobRuntime, Jobs,
+// and Charts: a registered agent's runtime wins over an ephemeral worker spec.
+func jobRuntime(registered, ephemeral string) string {
+	if rt := strings.TrimSpace(registered); rt != "" {
+		return rt
+	}
+	return strings.TrimSpace(ephemeral)
+}
+
 // resolveJobRuntime resolves a job's runtime (omp|shell, or a removed name)
 // from the agent registry, falling back to the payload's ephemeral worker spec
 // for a delegated ephemeral worker that has no registered agent row. Returns ""
 // when neither source names a runtime.
 func resolveJobRuntime(job db.Job, payload workflow.JobPayload, runtimeByAgent map[string]string) string {
-	rt := strings.TrimSpace(runtimeByAgent[job.Agent])
-	if rt == "" && payload.Ephemeral != nil {
-		rt = strings.TrimSpace(payload.Ephemeral.Runtime)
+	ephemeral := ""
+	if payload.Ephemeral != nil {
+		ephemeral = payload.Ephemeral.Runtime
 	}
-	return rt
+	return jobRuntime(runtimeByAgent[job.Agent], ephemeral)
 }
 
 // dashboardGalaxyWindow bounds the default (?range=30d) galaxy graph to jobs
@@ -1394,10 +1402,7 @@ func buildChartsFromRows(jobs []db.DashboardChartJobRow, days int, now time.Time
 				// Runtime is resolved once (first job seen for the name) via the same
 				// registry+ephemeral-fallback path Jobs() uses; a registered agent's
 				// runtime is stable across its jobs.
-				rt := strings.TrimSpace(runtimeByAgent[j.Agent])
-				if rt == "" {
-					rt = strings.TrimSpace(j.EphemeralRuntime)
-				}
+				rt := jobRuntime(runtimeByAgent[j.Agent], j.EphemeralRuntime)
 				a = &dashboard.ChartAgent{Name: name, Runtime: rt}
 				agentAgg[name] = a
 			}

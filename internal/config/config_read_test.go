@@ -5,9 +5,10 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+	"unsafe"
 )
 
-func readConfigForTest(t *testing.T, path string) []byte {
+func readConfigForTest(t *testing.T, path string) string {
 	t.Helper()
 	content, err := readConfigFile(path)
 	if err != nil {
@@ -58,13 +59,13 @@ func TestReadConfigFileReusesAnUnchangedFileAndSeesEveryEdit(t *testing.T) {
 
 	first := readConfigForTest(t, path)
 	second := readConfigForTest(t, path)
-	if string(second) != "[daemon]\nworkers = 1\n" {
+	if second != "[daemon]\nworkers = 1\n" {
 		t.Fatalf("cached read = %q", second)
 	}
-	if &first[0] == &second[0] {
-		t.Fatal("the first read returned the cache's own bytes; the reader that loaded them could alias the cache")
+	if unsafe.StringData(first) != unsafe.StringData(second) {
+		t.Fatal("an unchanged, settled file was read again instead of reused")
 	}
-	if third := readConfigForTest(t, path); &third[0] != &second[0] {
+	if third := readConfigForTest(t, path); unsafe.StringData(third) != unsafe.StringData(second) {
 		t.Fatal("an unchanged, settled file was read again instead of reused")
 	}
 
@@ -72,7 +73,7 @@ func TestReadConfigFileReusesAnUnchangedFileAndSeesEveryEdit(t *testing.T) {
 	if err := os.Chtimes(path, info.ModTime(), info.ModTime()); err != nil {
 		t.Fatal(err)
 	}
-	if got := readConfigForTest(t, path); string(got) != "[daemon]\nworkers = 2\n" {
+	if got := readConfigForTest(t, path); got != "[daemon]\nworkers = 2\n" {
 		t.Fatalf("read after a same-size edit that restored the mtime = %q, want the new bytes", got)
 	}
 }
@@ -86,7 +87,7 @@ func TestReadConfigFileNeverKeepsARecentlyChangedFile(t *testing.T) {
 	}
 	readConfigForTest(t, path)
 	second := readConfigForTest(t, path)
-	if third := readConfigForTest(t, path); &third[0] == &second[0] {
+	if third := readConfigForTest(t, path); unsafe.StringData(third) == unsafe.StringData(second) {
 		t.Fatal("a file changed moments ago was served from the cache")
 	}
 }

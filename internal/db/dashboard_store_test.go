@@ -327,4 +327,47 @@ func TestListDashboardJobSummariesBoundsInstructionsToTheTitlePrefix(t *testing.
 	}
 }
 
+// TestListDashboardJobSummariesMarksTruncatedWhitespaceFirstLine pins #3218:
+// when a first line exceeds the 1024-rune prefix and has non-whitespace past
+// the cut, the prefix carries a trailing ellipsis so consumers still see a
+// >60-rune line; trailing whitespace alone does not get an ellipsis.
+func TestListDashboardJobSummariesMarksTruncatedWhitespaceFirstLine(t *testing.T) {
+	store := openWorkflowTestStore(t)
+	ctx := context.Background()
+	cases := []struct {
+		id       string
+		body     string
+		wantMark bool
+	}{
+		{"spaces-then-text", "abc" + strings.Repeat(" ", 1100) + "def", true},
+		{"spaces-then-text-nl", "abc" + strings.Repeat(" ", 1100) + "def\nsecond", true},
+		{"spaces-only", "abc" + strings.Repeat(" ", 1100), false},
+		{"spaces-then-nl", "abc" + strings.Repeat(" ", 1100) + "\nsecond", false},
+	}
+	for _, tc := range cases {
+		payload := `{"instructions":` + strconv.Quote(tc.body) + `}`
+		if err := store.CreateJob(ctx, Job{ID: tc.id, Agent: "a", Type: "ask", State: "queued", Payload: payload}); err != nil {
+			t.Fatalf("CreateJob(%s): %v", tc.id, err)
+		}
+	}
+	rows, err := store.ListDashboardJobSummaries(ctx)
+	if err != nil {
+		t.Fatalf("ListDashboardJobSummaries: %v", err)
+	}
+	byID := make(map[string]string, len(rows))
+	for _, r := range rows {
+		byID[r.ID] = r.Instructions
+	}
+	for _, tc := range cases {
+		got := byID[tc.id]
+		if n := utf8.RuneCountInString(got); n != dashboardInstructionsPrefixRunes {
+			t.Fatalf("%s: prefix runes = %d, want %d", tc.id, n, dashboardInstructionsPrefixRunes)
+		}
+		hasMark := strings.HasSuffix(got, "…")
+		if hasMark != tc.wantMark {
+			t.Fatalf("%s: HasSuffix(…) = %v, want %v", tc.id, hasMark, tc.wantMark)
+		}
+	}
+}
+
 var benchmarkDashboardJobRows any

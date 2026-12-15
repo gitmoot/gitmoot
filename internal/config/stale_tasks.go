@@ -25,7 +25,7 @@ func LoadPlannedTaskTTL(paths Paths) (time.Duration, error) {
 		return 0, err
 	}
 	current := ""
-	for _, raw := range strings.Split(string(content), "\n") {
+	for _, raw := range strings.Split(content, "\n") {
 		line := strings.TrimSpace(stripConfigComment(raw))
 		if line == "" {
 			continue
@@ -70,7 +70,7 @@ func LoadStaleTaskTTL(paths Paths) (time.Duration, error) {
 	}
 	ttl := DefaultStaleTaskTTL
 	current := ""
-	for _, raw := range strings.Split(string(content), "\n") {
+	for _, raw := range strings.Split(content, "\n") {
 		line := strings.TrimSpace(stripConfigComment(raw))
 		if line == "" {
 			continue
@@ -130,7 +130,7 @@ func LoadDelegationWorktreeTTL(paths Paths) (time.Duration, error) {
 	}
 	ttl := DefaultDelegationWorktreeTTL
 	current := ""
-	for _, raw := range strings.Split(string(content), "\n") {
+	for _, raw := range strings.Split(content, "\n") {
 		line := strings.TrimSpace(stripConfigComment(raw))
 		if line == "" {
 			continue

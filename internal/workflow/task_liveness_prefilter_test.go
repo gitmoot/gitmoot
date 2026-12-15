@@ -1,8 +1,8 @@
 package workflow
 
 import (
-	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"math/rand"
 	"strings"
@@ -12,11 +12,18 @@ import (
 )
 
 // TestTaskPayloadNeedlesCoverEveryMatchingPayload is the prefilter's safety
-// property (#3073): whenever jobMatchesTask accepts a payload, the payload
-// text contains one of taskPayloadNeedles, whichever JSON encoder wrote it and
+// property (#3073, #3213): whenever jobMatchesTask accepts a payload, the
+// payload text written by encoding/json.Marshal — and after a SQLite json_set
+// round trip updating another field — contains one of taskPayloadNeedles,
 // however the stored value is padded. A miss would hide a live job and let its
 // task be retired.
 func TestTaskPayloadNeedlesCoverEveryMatchingPayload(t *testing.T) {
+	rawDB, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rawDB.Close()
+
 	alphabet := []rune("ab-_/.:#09<>&\"\\'é漢\u2028\u2029\t ")
 	padding := []string{"", " ", "\t", " \n"}
 	random := rand.New(rand.NewSource(3073))
@@ -27,22 +34,21 @@ func TestTaskPayloadNeedlesCoverEveryMatchingPayload(t *testing.T) {
 		}
 		return strings.TrimSpace(b.String())
 	}
+	marshalPayload := func(p JobPayload) string {
+		encoded, err := json.Marshal(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(encoded)
+	}
 	encoders := map[string]func(JobPayload) string{
-		"html-escaped": func(p JobPayload) string {
-			encoded, err := json.Marshal(p)
-			if err != nil {
+		"json.Marshal": marshalPayload,
+		"json_set": func(p JobPayload) string {
+			var rewritten string
+			if err := rawDB.QueryRow(`SELECT json_set(?, '$.admitted_review_requester', 'lead')`, marshalPayload(p)).Scan(&rewritten); err != nil {
 				t.Fatal(err)
 			}
-			return string(encoded)
-		},
-		"plain": func(p JobPayload) string {
-			var buf bytes.Buffer
-			encoder := json.NewEncoder(&buf)
-			encoder.SetEscapeHTML(false)
-			if err := encoder.Encode(p); err != nil {
-				t.Fatal(err)
-			}
-			return buf.String()
+			return rewritten
 		},
 	}
 	checked := 0

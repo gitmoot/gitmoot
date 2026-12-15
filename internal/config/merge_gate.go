@@ -120,7 +120,7 @@ func LoadMergeGatePolicy(paths Paths) (MergeGateConfig, error) {
 	// override, and unset (inSection=false) for any other section.
 	var repo string
 	inSection := false
-	for _, raw := range strings.Split(string(content), "\n") {
+	for _, raw := range strings.Split(content, "\n") {
 		line := strings.TrimSpace(stripConfigComment(raw))
 		if line == "" {
 			continue

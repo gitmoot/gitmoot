@@ -289,8 +289,42 @@ func (rt *resetOnceTransport) RoundTrip(req *http.Request) (*http.Response, erro
 	return rt.base.RoundTrip(retry)
 }
 
+// noSizeSeeker is seekable from where it stands but cannot report its end,
+// like a pipe wrapped in a file type: the upload reads it as a stream.
+type noSizeSeeker struct{ *bytes.Reader }
+
+func (s noSizeSeeker) Seek(offset int64, whence int) (int64, error) {
+	if whence == io.SeekEnd {
+		return 0, errors.New("size unknown")
+	}
+	return s.Reader.Seek(offset, whence)
+}
+
+func TestRemoteInstallInstanceFileStreamsASourceWhoseSizeIsUnknown(t *testing.T) {
+	harness := newProviderHarness(t)
+	backend := harness.backend(t)
+	backend.partBytes = 4
+	instance, err := backend.Provision(context.Background(), execbackend.JobScope{JobID: "job-nosize", TTL: time.Minute})
+	if err != nil {
+		t.Fatal(err)
+	}
+	content := []byte("0123456789")
+	destination := execbackend.RuntimeOmpExecutablePath
+	if _, err := backend.InstallInstanceFile(context.Background(), instance, destination, noSizeSeeker{bytes.NewReader(content)}, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	local := filepath.Join(filepath.Dir(harness.workspace), filepath.FromSlash(strings.TrimPrefix(destination, "/home/user/")))
+	got, err := os.ReadFile(local)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, content) {
+		t.Fatalf("assembled file = %q, want %q", got, content)
+	}
+}
+
 // readOnly hides every interface but Read, so the upload cannot cut
-// it in place and must spool it.
+// it in place and must buffer it part by part.
 type readOnly struct{ io.Reader }
 
 func TestRemoteInstallInstanceFileResendsAPartAfterAStreamReset(t *testing.T) {

@@ -196,7 +196,7 @@ func LoadOrg(paths Paths) (OrgConfig, error) {
 		}
 		return OrgConfig{}, err
 	}
-	return parseOrgContent(content)
+	return parseOrgContent([]byte(content))
 }
 
 func parseOrgContent(content []byte) (OrgConfig, error) {

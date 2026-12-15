@@ -45,7 +45,7 @@ func LoadRepoConcurrency(paths Paths) ([]RepoConcurrency, error) {
 	if err != nil {
 		return nil, err
 	}
-	return repoConcurrencyMemo.load(paths.ConfigFile, content, parseRepoConcurrency, slices.Clone[[]RepoConcurrency])
+	return repoConcurrencyMemo.load(paths.ConfigFile, []byte(content), parseRepoConcurrency, slices.Clone[[]RepoConcurrency])
 }
 
 var repoConcurrencyMemo contentMemo[[]RepoConcurrency]

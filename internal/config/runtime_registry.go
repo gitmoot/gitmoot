@@ -52,7 +52,7 @@ func LoadRuntimeOverrides(paths Paths) ([]RuntimeOverride, error) {
 	collected := map[string]*RuntimeOverride{}
 	order := make([]string, 0)
 	var current *RuntimeOverride
-	for _, raw := range strings.Split(string(content), "\n") {
+	for _, raw := range strings.Split(content, "\n") {
 		line := strings.TrimSpace(stripConfigComment(raw))
 		if line == "" {
 			continue

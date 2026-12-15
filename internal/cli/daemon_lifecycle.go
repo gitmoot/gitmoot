@@ -283,10 +283,7 @@ func runDaemonRun(args []string, stdout, stderr io.Writer) int {
 	// never leak onto another server) so a running daemon can be profiled without a
 	// restart; unset = no listener and byte-identical behavior. Tied to ctx so it
 	// shuts down with the daemon.
-	if addr := strings.TrimSpace(*pprofAddr); addr != "" {
-		stopPprof := startDaemonPprofServer(ctx, addr, stdout)
-		defer stopPprof()
-	}
+	defer startPprofServer(ctx, *pprofAddr, stdout)()
 
 	// The hub API for other machines (#2710), only when [hub] listen is set.
 	// Read at start; a [hub] change needs a restart, not a SIGHUP.
