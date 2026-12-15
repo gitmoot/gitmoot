@@ -436,7 +436,20 @@ func restoreQueuedPoolIsolation(ctx context.Context, store *db.Store, jobID, wor
 		}
 		return false, err
 	}
-	return written || alreadyOffWorktree, nil
+	if written || alreadyOffWorktree {
+		return true, nil
+	}
+	// RequireState refused a row no longer queued before modify ran; a row in
+	// any state that has moved off the worktree no longer references it.
+	job, err := store.GetJob(ctx, jobID)
+	if err != nil {
+		return false, err
+	}
+	current, err := daemonJobPayload(job)
+	if err != nil {
+		return false, err
+	}
+	return strings.TrimSpace(current.WorktreePath) != strings.TrimSpace(worktreePath), nil
 }
 
 // restorePoolIsolationFields undoes the three fields allocatePoolIsolationWorktree

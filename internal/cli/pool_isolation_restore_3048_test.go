@@ -42,6 +42,9 @@ func TestRestoreQueuedPoolIsolationIsFencedToTheQueuedRow(t *testing.T) {
 		{name: "queued row on the worktree", state: string(workflow.JobQueued), worktreePath: worktree, wantRemovable: true, wantRestored: true},
 		{name: "row claimed since", state: string(workflow.JobRunning), worktreePath: worktree},
 		{name: "row already off the worktree", state: string(workflow.JobQueued), worktreePath: "", wantRemovable: true},
+		// Review of the weekly p2 batch: a row claimed onto another worktree no
+		// longer references this one, whatever its state.
+		{name: "row claimed since onto another worktree", state: string(workflow.JobRunning), worktreePath: "/tmp/other-worktree", wantRemovable: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
