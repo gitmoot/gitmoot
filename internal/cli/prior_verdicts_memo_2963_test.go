@@ -5,8 +5,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math/rand"
 	"os"
+	goruntime "runtime"
 	"strings"
 	"testing"
 	"time"
@@ -38,6 +40,134 @@ func freshPriorVerdicts(t *testing.T, store *db.Store, repo string, now time.Tim
 		t.Fatal(err)
 	}
 	return append(body, '\n')
+}
+
+// renderedPriorVerdicts renders repo through memo and reads the document.
+func renderedPriorVerdicts(t *testing.T, memo *priorVerdictMemo, ctx context.Context, store *db.Store, repo string, clock func() time.Time) ([]byte, int, error) {
+	t.Helper()
+	doc, decoded, err := memo.render(ctx, store, repo, clock)
+	if err != nil {
+		return nil, decoded, err
+	}
+	body, err := io.ReadAll(doc.Reader())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return body, decoded, nil
+}
+
+// #3073: the document is read from the memo's segments without assembling a
+// copy, so every way of reading it - sequentially in any chunk size, at any
+// offset and length, through Seek - must give exactly the assembled bytes.
+func TestPriorVerdictDocumentReadsAsItsAssembledBytes(t *testing.T) {
+	rng := rand.New(rand.NewSource(3073))
+	asOf := time.Date(2026, 12, 15, 18, 0, 0, 0, time.UTC)
+	for iteration := 0; iteration < 300; iteration++ {
+		elements := make([][]byte, rng.Intn(6))
+		for i := range elements {
+			element := make([]byte, rng.Intn(40))
+			for j := range element {
+				element[j] = byte('a' + rng.Intn(26))
+			}
+			elements[i] = element
+		}
+		doc, err := assemblePriorVerdicts("acme/widget", asOf, elements)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var want bytes.Buffer
+		for _, segment := range doc.segments {
+			want.Write(segment)
+		}
+		if doc.Size() != int64(want.Len()) {
+			t.Fatalf("iteration %d: Size %d, want %d", iteration, doc.Size(), want.Len())
+		}
+		reader := doc.Reader()
+		var got bytes.Buffer
+		for {
+			chunk := make([]byte, 1+rng.Intn(17))
+			n, err := reader.Read(chunk)
+			got.Write(chunk[:n])
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		if !bytes.Equal(got.Bytes(), want.Bytes()) {
+			t.Fatalf("iteration %d: sequential read differs\ngot:  %q\nwant: %q", iteration, got.Bytes(), want.Bytes())
+		}
+		for probe := 0; probe < 20; probe++ {
+			off := rng.Int63n(doc.Size() + 2)
+			p := make([]byte, rng.Intn(60))
+			n, err := doc.ReadAt(p, off)
+			var expect []byte
+			if off < int64(want.Len()) {
+				expect = want.Bytes()[off:]
+			}
+			if len(expect) > len(p) {
+				expect = expect[:len(p)]
+			}
+			if n != len(expect) || !bytes.Equal(p[:n], expect) {
+				t.Fatalf("iteration %d: ReadAt(%d bytes, %d) = %q, want %q", iteration, len(p), off, p[:n], expect)
+			}
+			if (n < len(p)) != (err == io.EOF) {
+				t.Fatalf("iteration %d: ReadAt(%d bytes, %d) read %d with err %v; io.EOF exactly when short", iteration, len(p), off, n, err)
+			}
+		}
+		if _, err := reader.Seek(0, io.SeekStart); err != nil {
+			t.Fatal(err)
+		}
+		again, err := io.ReadAll(reader)
+		if err != nil || !bytes.Equal(again, want.Bytes()) {
+			t.Fatalf("iteration %d: re-read after Seek differs (err %v)", iteration, err)
+		}
+	}
+}
+
+// #3073: a warm render of a repo the memo holds must not copy the list. On the
+// live store a large repo renders to tens of MB, and each review start used to
+// assemble a fresh copy of it, the second-largest live heap peak.
+func TestWarmPriorVerdictRenderDoesNotCopyTheList3073(t *testing.T) {
+	ctx := context.Background()
+	paths := config.PathsForHome(t.TempDir())
+	if err := os.MkdirAll(paths.Home, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	store, err := db.Open(paths.Database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	const repo = "acme/widget"
+	summary := strings.Repeat("evidence ", 400)
+	for i := 0; i < 200; i++ {
+		if err := store.CreateJob(ctx, db.Job{ID: fmt.Sprintf("review-%03d", i), Agent: "reviewer", Type: "review", State: "succeeded",
+			Payload: fmt.Sprintf(`{"repo":%q,"pull_request":%d,"result":{"decision":"approved","summary":%q}}`, repo, i, summary)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	memo := &priorVerdictMemo{lists: map[string]*priorVerdictMemoList{}, budget: priorVerdictMemoBudget}
+	clock := func() time.Time { return time.Date(2026, 12, 15, 18, 0, 0, 0, time.UTC) }
+	if _, _, err := memo.render(ctx, store, repo, clock); err != nil {
+		t.Fatal(err)
+	}
+	var before, after goruntime.MemStats
+	goruntime.GC()
+	goruntime.ReadMemStats(&before)
+	doc, decoded, err := memo.render(ctx, store, repo, clock)
+	goruntime.ReadMemStats(&after)
+	if err != nil || decoded != 0 {
+		t.Fatalf("warm render decoded %d payloads (err %v); want 0", decoded, err)
+	}
+	size := doc.Size()
+	if size < 500_000 {
+		t.Fatalf("list is only %d bytes; the measurement needs a list well above the render's own overhead", size)
+	}
+	if allocated := after.TotalAlloc - before.TotalAlloc; allocated > uint64(size)/4 {
+		t.Fatalf("warm render allocated %d bytes for a %d-byte list; want it to reference the memo's elements, not copy them", allocated, size)
+	}
 }
 
 // #2963: across seeded rounds of new jobs and rewritten payloads, the memo's
@@ -74,7 +204,7 @@ func TestPriorVerdictMemoMatchesFullRender2963(t *testing.T) {
 	memo := &priorVerdictMemo{lists: map[string]*priorVerdictMemoList{}, budget: priorVerdictMemoBudget}
 	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
 	clock := func() time.Time { return now }
-	if got, _, err := memo.render(ctx, store, repo, clock); err != nil || !bytes.Equal(got, freshPriorVerdicts(t, store, repo, now)) {
+	if got, _, err := renderedPriorVerdicts(t, memo, ctx, store, repo, clock); err != nil || !bytes.Equal(got, freshPriorVerdicts(t, store, repo, now)) {
 		t.Fatalf("empty store: memo artifact %q, err %v; want the full render's", got, err)
 	}
 	var ids []string
@@ -114,7 +244,7 @@ func TestPriorVerdictMemoMatchesFullRender2963(t *testing.T) {
 			}
 			changed++
 		}
-		got, decoded, err := memo.render(ctx, store, repo, clock)
+		got, decoded, err := renderedPriorVerdicts(t, memo, ctx, store, repo, clock)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -142,7 +272,7 @@ func TestPriorVerdictMemoMatchesFullRender2963(t *testing.T) {
 		if err := store.UpdateJobPayload(ctx, "review-attributed", attributed(pr)); err != nil {
 			t.Fatal(err)
 		}
-		got, _, err := memo.render(ctx, store, repo, clock)
+		got, _, err := renderedPriorVerdicts(t, memo, ctx, store, repo, clock)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -161,7 +291,7 @@ func TestPriorVerdictMemoMatchesFullRender2963(t *testing.T) {
 		}
 		return now
 	}
-	if got, _, err := memo.render(ctx, store, repo, late); err != nil || bytes.Contains(got, []byte("review-late")) {
+	if got, _, err := renderedPriorVerdicts(t, memo, ctx, store, repo, late); err != nil || bytes.Contains(got, []byte("review-late")) {
 		t.Fatalf("a verdict recorded after the jobs were read is in the list (err %v)", err)
 	}
 	if !strings.Contains(string(freshPriorVerdicts(t, store, repo, now)), "review-") {
@@ -202,7 +332,7 @@ func TestPriorVerdictMemoForgetsIdleReposPastBudget2963(t *testing.T) {
 	memo := &priorVerdictMemo{lists: map[string]*priorVerdictMemoList{}, budget: priorVerdictMemoBudget}
 	render := func(repo string) int {
 		t.Helper()
-		got, decoded, err := memo.render(ctx, store, repo, clock)
+		got, decoded, err := renderedPriorVerdicts(t, memo, ctx, store, repo, clock)
 		if err != nil || !bytes.Equal(got, freshPriorVerdicts(t, store, repo, now)) {
 			t.Fatalf("%s: memo artifact %q, err %v; want the full render's", repo, got, err)
 		}

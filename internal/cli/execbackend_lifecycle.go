@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -498,7 +497,7 @@ func (w jobWorker) installRemotePriorVerdicts(ctx context.Context, lifecycle exe
 	if !ok {
 		return nil, fmt.Errorf("execution backend %q cannot install the prior-verdict list", lifecycle.Name())
 	}
-	if _, err := installer.InstallInstanceFile(ctx, instance, remotePriorVerdictsPath, bytes.NewReader(body), 0o600); err != nil {
+	if _, err := installer.InstallInstanceFile(ctx, instance, remotePriorVerdictsPath, body.Reader(), 0o600); err != nil {
 		return nil, fmt.Errorf("install prior-verdict list in remote execution backend: %w", err)
 	}
 	return []string{"GITMOOT_PRIOR_VERDICTS=" + remotePriorVerdictsPath}, nil
