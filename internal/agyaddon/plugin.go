@@ -93,6 +93,19 @@ func PluginDir(userHome string, getenv func(string) string) (string, error) {
 	return filepath.Join(userHome, ".gemini", "config", "plugins", PluginName), nil
 }
 
+// RegisterCommand is the exact shell command an agy session runs, from a
+// run_command child that carries the language server address and token, to
+// register its process with Gitmoot. Both the hook's first-turn nudge and the
+// daemon's register prompt to an unregistered seat spell it out.
+func RegisterCommand(gitmootBin, registryDir string) string {
+	bin := strings.TrimSpace(gitmootBin)
+	if bin == "" {
+		bin = "gitmoot"
+	}
+	return fmt.Sprintf("%s plugin agy-register --registry-dir %s",
+		shellquote.Posix(bin), shellquote.Posix(filepath.Clean(registryDir)))
+}
+
 // Render generates plugin.json, hooks.json, and gitmoot-plugin.meta.json for
 // the given registry directory and gitmoot executable path.
 func Render(registryDir, gitmootBin string) (RenderedPlugin, error) {

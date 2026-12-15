@@ -41,6 +41,8 @@ type agyNotifyDeps struct {
 	verifyMetadata   agyaddon.MetadataVerifier
 	httpClient       *http.Client
 	sendMessage      func(ctx context.Context, lsAddress, csrfToken, conversationID, title, content string) agySendResult
+	processIdentity  func(pid int) (comm string, startTime uint64, err error)
+	interactiveAgy   func(pid int) (agyaddon.InteractiveAgyProcess, error)
 }
 
 func (c herdrClient) agentNotifyAgy(ctx context.Context, registryDir string, target NotificationTarget, content string, deps agyNotifyDeps) (delivered bool, uncertain bool, err error) {
@@ -53,6 +55,14 @@ func (c herdrClient) agentNotifyAgy(ctx context.Context, registryDir string, tar
 	}
 	reg, convFromPin, err := findAgyRegistration(registryDir, pids, deps)
 	if err != nil {
+		// Only "no registration claims this process" earns a register prompt;
+		// a refused, ambiguous or unreadable registry keeps its own deferral.
+		var deferred *NotificationDeferred
+		if errors.As(err, &deferred) && deferred.Reason == NotificationCapabilityUnavailable {
+			if prompted := c.promptUnregisteredAgy(ctx, registryDir, target.PaneID, pids, deps); prompted != nil {
+				return false, false, prompted
+			}
+		}
 		return false, false, err
 	}
 	return deliverAgyNotification(ctx, reg, convFromPin, content, deps)

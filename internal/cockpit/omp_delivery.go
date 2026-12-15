@@ -422,8 +422,9 @@ func (c herdrClient) paneForegroundPIDs(ctx context.Context, paneID string) ([]i
 // the recipient's pane (OMP inbox add-on or registered Antigravity `agy`
 // language server). A hibernated target triggers a bounded (herdrCallTimeout,
 // 5 s) `herdr pane wake` and always defers so the next attempt finds the
-// relaunched endpoint. It never types into the pane: unsupported runtimes and
-// unregistered processes stay deferred.
+// relaunched endpoint. It types into the pane only once per unregistered
+// interactive agy process, to prompt it to register (never the message);
+// unsupported runtimes and other unregistered processes stay deferred.
 func (c herdrClient) agentNotify(ctx context.Context, ompRegistryDir, agyRegistryDir string, target NotificationTarget, content string) (delivered bool, uncertain bool, err error) {
 	if target.Machine != "" {
 		return false, false, &NotificationDeferred{Reason: NotificationRemotePending}

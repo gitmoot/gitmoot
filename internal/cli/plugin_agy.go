@@ -16,7 +16,6 @@ import (
 
 	"github.com/gitmoot/gitmoot/internal/agyaddon"
 	"github.com/gitmoot/gitmoot/internal/config"
-	"github.com/gitmoot/gitmoot/internal/shellquote"
 )
 
 const (
@@ -320,17 +319,8 @@ type agyHookOutput struct {
 	InjectSteps []agyHookInjectStep `json:"injectSteps,omitempty"`
 }
 
-func formatAgyRegisterCommand(gitmootBin, registryDir string) string {
-	bin := strings.TrimSpace(gitmootBin)
-	if bin == "" {
-		bin = "gitmoot"
-	}
-	return fmt.Sprintf("%s plugin agy-register --registry-dir %s",
-		shellquote.Posix(bin), shellquote.Posix(filepath.Clean(registryDir)))
-}
-
 func formatAgyBootstrapNudge(gitmootBin, registryDir string) string {
-	cmd := formatAgyRegisterCommand(gitmootBin, registryDir)
+	cmd := agyaddon.RegisterCommand(gitmootBin, registryDir)
 	return fmt.Sprintf(
 		"This Antigravity session is not yet registered with Gitmoot for inbox notifications. Run `%s` once in a shell command so Gitmoot can deliver inbox notifications to this session.",
 		cmd,

@@ -29,10 +29,13 @@ const (
 // path; empty defaults to "herdr". OMPRuntimeDir and AgyRuntimeDir are the
 // Gitmoot home's runtime notification registries (config.Paths.OMPRuntimeDir
 // and config.Paths.AgyRuntimeDir); an empty dir disables delivery for that kind.
+// GitmootBin is the binary an unregistered agy seat is prompted to register
+// with; empty means "gitmoot".
 type Options struct {
 	HerdrBin      string
 	OMPRuntimeDir string
 	AgyRuntimeDir string
+	GitmootBin    string
 }
 
 // Cockpit is the timeout-bounded herdr client.
@@ -57,9 +60,11 @@ func New(opts Options) *Cockpit {
 	}
 	return &Cockpit{
 		client: herdrClient{
-			run:      newExecRunner(opts.HerdrBin),
-			bin:      opts.HerdrBin,
-			lookPath: exec.LookPath,
+			run:        newExecRunner(opts.HerdrBin),
+			bin:        opts.HerdrBin,
+			lookPath:   exec.LookPath,
+			gitmootBin: opts.GitmootBin,
+			agyPrompts: processAgyPrompts,
 		},
 		ompRuntimeDir: opts.OMPRuntimeDir,
 		agyRuntimeDir: opts.AgyRuntimeDir,

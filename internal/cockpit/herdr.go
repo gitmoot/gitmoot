@@ -55,6 +55,12 @@ type herdrClient struct {
 	// lookPath resolves the herdr binary on PATH; injectable so tests can drive
 	// availability deterministically without a real herdr install.
 	lookPath func(string) (string, error)
+	// gitmootBin is the gitmoot binary an unregistered agy seat is told to
+	// run to register; empty means "gitmoot" on the seat's PATH.
+	gitmootBin string
+	// agyPrompts records the one register prompt sent to each unregistered
+	// agy process. Nil disables the prompt: the recipient stays deferred.
+	agyPrompts *agyPromptLedger
 }
 
 // status mirrors the shape of `herdr status --json`. Only the running flag is

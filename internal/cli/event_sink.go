@@ -64,7 +64,7 @@ func resolveDaemonEventSinkWithRules(store *db.Store, home string, rules []db.Ev
 	sink := &eventRuleSink{
 		store: store,
 		home:  home,
-		wake:  cockpit.New(cockpit.Options{HerdrBin: "herdr", OMPRuntimeDir: ompRuntimeDir(home), AgyRuntimeDir: agyRuntimeDir(home)}),
+		wake:  cockpit.New(cockpit.Options{HerdrBin: "herdr", OMPRuntimeDir: ompRuntimeDir(home), AgyRuntimeDir: agyRuntimeDir(home), GitmootBin: resolveGitmootBinary()}),
 	}
 	eventSinkCache.rules[key] = sink
 	return sink
