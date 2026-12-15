@@ -1391,10 +1391,21 @@ func (b *dashboardSyncBuffer) String() string {
 // cancel; when omitted or blank, no pprof listener is started.
 func TestRunDashboardWebPprofGate(t *testing.T) {
 	home := dashboardTestHome(t)
+	// Copy the cached migrated schema in first: migrating a fresh database
+	// inside runDashboardWebContext took ~24s under -race.
+	store, err := dbtest.Open(t, config.PathsForHome(home).Database)
+	if err != nil {
+		t.Fatalf("dbtest.Open: %v", err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("store.Close: %v", err)
+	}
 
 	waitForReady := func(t *testing.T, out *dashboardSyncBuffer, done <-chan int) string {
 		t.Helper()
-		deadline := time.Now().Add(5 * time.Second)
+		// Startup opens the store; under -race on a loaded CI runner that took
+		// over 5s, so the bound only catches a dashboard that never serves.
+		deadline := time.Now().Add(60 * time.Second)
 		for time.Now().Before(deadline) {
 			if s := out.String(); strings.Contains(s, "gitmoot dashboard serving read-only at ") {
 				return s
@@ -1431,7 +1442,7 @@ func TestRunDashboardWebPprofGate(t *testing.T) {
 			t.Fatalf("parsed pprof URL = %q, want .../debug/pprof/", pprofURL)
 		}
 
-		client := &http.Client{Timeout: 3 * time.Second}
+		client := &http.Client{Timeout: 30 * time.Second}
 		resp, err := client.Get(pprofURL)
 		if err != nil {
 			t.Fatalf("GET %s: %v", pprofURL, err)
