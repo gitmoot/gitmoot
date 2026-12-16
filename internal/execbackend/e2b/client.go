@@ -40,7 +40,15 @@ const (
 	//
 	// This is the recurring shape in this epic once more: one value standing for
 	// two different facts.
-	DefaultUploadTimeout         = 10 * time.Minute
+	DefaultUploadTimeout = 10 * time.Minute
+	// DefaultCreateTimeout bounds POST /sandboxes. Creating a sandbox is the
+	// one control-plane call whose provider work (boot from a template) and
+	// path (the keyring relay, then the AnySandbox router to Lizard or E2B)
+	// are longer than a status poll: 12 of ~250 AnySandbox creates on
+	// 2026-12-14 died at the 15 s request bound with no sandbox row ever written
+	// provider-side, and each failed a review outright. A create that is merely
+	// slow now returns its sandbox instead of leaving it to the TTL.
+	DefaultCreateTimeout         = 60 * time.Second
 	maxProviderResponseBodyBytes = 1 << 20
 	minAPIKeyLength              = 8
 	listSandboxesPageSize        = 100
@@ -69,13 +77,15 @@ func (s State) String() string {
 	}
 }
 
-// Options configures a Client. Zero RequestTimeout selects the bounded default.
+// Options configures a Client. Zero RequestTimeout selects the bounded default,
+// and zero CreateTimeout selects DefaultCreateTimeout for Create alone.
 // SandboxDomain is the envd host suffix used only when a create or connect
 // response names no domain of its own; empty selects DefaultSandboxDomain.
 type Options struct {
 	BaseURL        string
 	HTTPClient     *http.Client
 	RequestTimeout time.Duration
+	CreateTimeout  time.Duration
 	SandboxDomain  string
 }
 
@@ -86,6 +96,7 @@ type Client struct {
 	apiKey         string
 	httpClient     *http.Client
 	requestTimeout time.Duration
+	createTimeout  time.Duration
 	sandboxDomain  string
 }
 
@@ -121,6 +132,13 @@ func NewClient(apiKey string, options Options) (*Client, error) {
 	if timeout < 0 {
 		return nil, errors.New("E2B request timeout must be positive")
 	}
+	createTimeout := options.CreateTimeout
+	if createTimeout == 0 {
+		createTimeout = DefaultCreateTimeout
+	}
+	if createTimeout < 0 {
+		return nil, errors.New("E2B create timeout must be positive")
+	}
 	httpClient := options.HTTPClient
 	if httpClient == nil {
 		httpClient = &http.Client{}
@@ -130,7 +148,7 @@ func NewClient(apiKey string, options Options) (*Client, error) {
 	httpClientCopy.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
 		return http.ErrUseLastResponse
 	}
-	return &Client{baseURL: parsed, apiKey: apiKey, httpClient: &httpClientCopy, requestTimeout: timeout, sandboxDomain: sandboxDomain}, nil
+	return &Client{baseURL: parsed, apiKey: apiKey, httpClient: &httpClientCopy, requestTimeout: timeout, createTimeout: createTimeout, sandboxDomain: sandboxDomain}, nil
 }
 
 // responseDomain picks the envd host suffix for a sandbox the way the E2B SDK
@@ -386,7 +404,7 @@ func (c *Client) Create(ctx context.Context, templateID string, ttl time.Duratio
 		header = http.Header{RouterPreferHeader: []string{options.RouterPrefer}}
 	}
 	var response createResponse
-	_, err = c.doJSON(ctx, header, http.MethodPost, "/sandboxes", createPayload{
+	_, err = c.doJSON(ctx, c.createTimeout, header, http.MethodPost, "/sandboxes", createPayload{
 		TemplateID: templateID,
 		Timeout:    ttlSeconds,
 		AutoPause:  false,
@@ -418,7 +436,7 @@ func (c *Client) List(ctx context.Context) ([]Sandbox, error) {
 			query.Set("nextToken", nextToken)
 		}
 		var page sandboxPage
-		headers, err := c.doJSON(ctx, nil, http.MethodGet, "/v2/sandboxes?"+query.Encode(), nil, http.StatusOK, &page)
+		headers, err := c.doJSON(ctx, c.requestTimeout, nil, http.MethodGet, "/v2/sandboxes?"+query.Encode(), nil, http.StatusOK, &page)
 		if err != nil {
 			return nil, err
 		}
@@ -533,10 +551,10 @@ func (c *Client) Metrics(ctx context.Context, sandboxID string) (MetricsObservat
 	return MetricsObservation{State: Present, Metrics: metrics}, nil
 }
 
-// doJSON is doJSONStateWith for a call whose endpoint must exist. header holds
-// request-local extras (nil for none).
-func (c *Client) doJSON(ctx context.Context, header http.Header, method, path string, input any, expectedStatus int, output any) (http.Header, error) {
-	state, headers, err := c.doJSONStateWith(ctx, header, method, path, input, expectedStatus, output)
+// doJSON is doJSONStateWith for a call whose endpoint must exist, bounded by
+// timeout. header holds request-local extras (nil for none).
+func (c *Client) doJSON(ctx context.Context, timeout time.Duration, header http.Header, method, path string, input any, expectedStatus int, output any) (http.Header, error) {
+	state, headers, err := c.doJSONStateWith(ctx, timeout, header, method, path, input, expectedStatus, output)
 	if err != nil {
 		return nil, err
 	}
@@ -547,12 +565,13 @@ func (c *Client) doJSON(ctx context.Context, header http.Header, method, path st
 }
 
 func (c *Client) doJSONState(ctx context.Context, method, path string, input any, expectedStatus int, output any) (State, http.Header, error) {
-	return c.doJSONStateWith(ctx, nil, method, path, input, expectedStatus, output)
+	return c.doJSONStateWith(ctx, c.requestTimeout, nil, method, path, input, expectedStatus, output)
 }
 
-// doJSONStateWith is doJSONState with extra request headers. They are set
-// before the client's own, so none can replace X-API-Key or the media types.
-func (c *Client) doJSONStateWith(ctx context.Context, header http.Header, method, path string, input any, expectedStatus int, output any) (State, http.Header, error) {
+// doJSONStateWith is doJSONState with an explicit request bound and extra
+// request headers. The headers are set before the client's own, so none can
+// replace X-API-Key or the media types.
+func (c *Client) doJSONStateWith(ctx context.Context, timeout time.Duration, header http.Header, method, path string, input any, expectedStatus int, output any) (State, http.Header, error) {
 	var body io.Reader
 	if input != nil {
 		encoded, err := json.Marshal(input)
@@ -562,7 +581,7 @@ func (c *Client) doJSONStateWith(ctx context.Context, header http.Header, method
 		body = bytes.NewReader(encoded)
 	}
 
-	requestCtx, cancel := context.WithTimeout(ctx, c.requestTimeout)
+	requestCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	endpoint := strings.TrimRight(c.baseURL.String(), "/") + path
 	req, err := http.NewRequestWithContext(requestCtx, method, endpoint, body)

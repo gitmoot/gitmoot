@@ -838,8 +838,9 @@ func (b *Backend) DestroyObserved(ctx context.Context, instance execbackend.Prov
 // Create-return + scope.TTL and whose every SetTimeout asks for at most the time
 // left until that deadline. Nothing else in gitmoot extends an E2B timeout. So
 // the provider deadline trails ttl_expires_at by at most the reserve-to-create
-// gap (one SQLite write, busy_timeout 15s) plus one Create and one SetTimeout
-// request (DefaultRequestTimeout 15s each): under a minute. The remainder is
+// gap (one SQLite write, busy_timeout 15s) plus one Create request
+// (DefaultCreateTimeout 60s) and one SetTimeout request (DefaultRequestTimeout
+// 15s): under a minute and a half. The remainder is
 // headroom for E2B's own enforcement latency, which gitmoot cannot measure.
 const providerTTLGrace = 15 * time.Minute
 
