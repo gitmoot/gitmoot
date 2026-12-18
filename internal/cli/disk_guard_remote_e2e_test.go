@@ -84,7 +84,7 @@ func TestADiskRoutedReviewWhoseRemoteRunIsRefusedWaitsInsteadOfFailing(t *testin
 		if f.backend.provisionCalls != 0 {
 			t.Fatal("a red-CI review reached the provider")
 		}
-		f.assertWaitingLocallyAgain(t)
+		f.assertHeldForChecks(t, diskGuardChecksRedEventKind)
 	})
 	t.Run("moved head", func(t *testing.T) {
 		f := diskRoutedAdmissionFixture(t)
@@ -178,31 +178,78 @@ func TestADiskRoutedReviewRefusedForPendingCIIsRoutedAgainOnceGreen(t *testing.T
 	}
 }
 
-// Failing CI and no reported checks are not pending: the route stays declined.
-// A repository with no checks at all is now admitted for a disk-routed review
-// (#2372, owner decision); see TestCapacityRoutedReviewIsAdmittedWithZeroChecks
-// ButNotWithRedOrPending. Red CI still declines it.
-func TestADiskRoutedReviewRefusedForRedCIStaysDeclined(t *testing.T) {
-	for name, checks := range map[string][]github.PullRequestCheck{
-		"failing beside pending": {{Name: "build", Bucket: "fail"}, {Name: "lint", Bucket: "pending"}},
-	} {
-		t.Run(name, func(t *testing.T) {
-			f := diskRoutedAdmissionFixture(t)
-			f.github.checks = checks
-			f.run(t)
-			f.assertRefusedBeforeProvision(t, remoteReviewAvoidedRedCI, 0)
-			f.assertWaitingLocallyAgain(t)
-			job, err := f.store.GetJob(f.ctx, f.job.ID)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if column := diskGuardBlockerRetryAtColumn(t, f, job); column != "" {
-				t.Fatalf("declined review got a retry hold %q", column)
-			}
-			if routed := diskGuardRemoteReviews(f.ctx, f.worker, []db.Job{job}, "low disk", nil); len(routed) != 0 {
-				t.Fatal("declined review switched again")
-			}
-		})
+// assertHeldForChecks asserts a disk-routed review refused for its checks is
+// queued off the remote route, NOT declined, with a retry hold persisted, and
+// that the hold is recorded as a checks wait of kind.
+func (f *remoteReviewAdmissionFixture) assertHeldForChecks(t *testing.T, kind string) (db.Job, workflow.JobPayload) {
+	t.Helper()
+	job, err := f.store.GetJob(f.ctx, f.job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if job.State != string(workflow.JobQueued) {
+		t.Fatalf("job state %s, want queued: a review whose checks may still turn green must wait", job.State)
+	}
+	payload, err := daemonJobPayload(job)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, present := payload.ExecBackendOverride(); present || payload.DiskGuardRouted || payload.DiskGuardRouteDeclined {
+		t.Fatalf("payload after checks wait %+v: want off the remote route and not declined", payload)
+	}
+	if column := diskGuardBlockerRetryAtColumn(t, f, job); column == "" || column != payload.BlockerRetryAt {
+		t.Fatalf("blocker_retry_at column %q payload %q: want the hold persisted in both", column, payload.BlockerRetryAt)
+	}
+	events, err := f.store.ListJobEvents(f.ctx, f.job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !hasEventKind(events, kind) {
+		t.Fatalf("events %+v: no %s event", events, kind)
+	}
+	return job, payload
+}
+
+// jarvis 695108: red CI used to decline the route, and under review
+// containment a declined review fails. A flaky check re-run then turned the
+// same head green and the seat had to re-request the review by hand (5 of 14
+// red-CI failures, 2026-12-11..18). Red CI is now held like pending CI: the
+// review is switched again once its checks are green, and runs.
+func TestADiskRoutedReviewRefusedForRedCIWaitsForARerunThenRuns(t *testing.T) {
+	f := diskRoutedAdmissionFixture(t)
+	f.github.checks = []github.PullRequestCheck{{Name: "build", Bucket: "fail"}, {Name: "lint", Bucket: "pending"}}
+	f.run(t)
+	f.assertRefusedBeforeProvision(t, remoteReviewAvoidedRedCI, 0)
+	job, payload := f.assertHeldForChecks(t, diskGuardChecksRedEventKind)
+
+	// Inside the hold the guard does not switch it again.
+	if routed := diskGuardRemoteReviews(f.ctx, f.worker, []db.Job{job}, "low disk", nil); len(routed) != 0 {
+		t.Fatalf("held review switched again inside its hold: %+v", routed)
+	}
+
+	// The re-run passes and the hold expires: the next pass switches it and it runs.
+	payload.BlockerRetryAt = time.Now().UTC().Add(-time.Second).Format(time.RFC3339Nano)
+	encoded, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.store.UpdateJobPayload(f.ctx, job.ID, string(encoded)); err != nil {
+		t.Fatal(err)
+	}
+	if job, err = f.store.GetJob(f.ctx, job.ID); err != nil {
+		t.Fatal(err)
+	}
+	f.github.checks = []github.PullRequestCheck{{Name: "build", Bucket: "pass"}, {Name: "lint", Bucket: "pass"}}
+	routed := diskGuardRemoteReviews(f.ctx, f.worker, []db.Job{job}, "low disk", nil)
+	if len(routed) != 1 {
+		t.Fatalf("expired-hold green-CI review was not switched again: %d routed", len(routed))
+	}
+	if f.job, err = f.store.GetJob(f.ctx, job.ID); err != nil {
+		t.Fatal(err)
+	}
+	f.run(t)
+	if f.backend.provisionCalls != 1 {
+		t.Fatalf("provision calls = %d, want 1: the re-run green review must reach the provider", f.backend.provisionCalls)
 	}
 }
 

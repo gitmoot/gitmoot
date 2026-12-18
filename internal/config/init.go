@@ -340,12 +340,15 @@ max_consecutive_missed_wakes = 0
 # review round from which a finding blocks only if it is P0, or P1 and marked a
 # regression against the base branch (regression_vs_base: true); every other
 # open finding goes into one review-deferred follow-up issue. Default 6; 0
-# disables it.
+# disables it. checks_wait_max bounds how long a disk-guard- or checks-routed
+# remote review stays queued for its head's checks to turn green (pending, red,
+# or unreadable); past it the review fails. Default "60m"; must be positive.
 # [review]
 # native_fanout_enabled = false
 # blocking_severity = "P3"
 # round_cap = 4
 # stop_round = 6
+# checks_wait_max = "60m"
 # remote_require_ci_green = false
 # high_risk_paths = ["**/auth/**", "cmd/**"]
 # risk_label_high = "risk:high"

@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gitmoot/gitmoot/internal/reviewseverity"
 )
@@ -674,6 +675,34 @@ func TestReviewRoundCapDefaultsToFourWithRepositoryOverride(t *testing.T) {
 	}
 	if _, err := LoadReviewConfig(writeReviewConfig(t, "[review]\nround_cap = -1\n")); err == nil || !strings.Contains(err.Error(), "round_cap") {
 		t.Fatalf("a negative round_cap must be refused naming round_cap, got %v", err)
+	}
+}
+
+func TestReviewChecksWaitMaxDefaultsToAnHourWithRepositoryOverride(t *testing.T) {
+	cfg, err := LoadReviewConfig(Paths{ConfigFile: filepath.Join(t.TempDir(), "missing.toml")})
+	if err != nil {
+		t.Fatalf("LoadReviewConfig(missing) error: %v", err)
+	}
+	if got := cfg.For("owner/repo").ChecksWaitMax; got != time.Hour {
+		t.Fatalf("default checks_wait_max = %s, want 1h", got)
+	}
+	cfg, err = LoadReviewConfig(writeReviewConfig(t, "[review]\nchecks_wait_max = \"90m\"\n\n[repos.\"owner/slow\".review]\nchecks_wait_max = \"3h\"\n"))
+	if err != nil {
+		t.Fatalf("LoadReviewConfig error: %v", err)
+	}
+	if got := cfg.For("owner/repo").ChecksWaitMax; got != 90*time.Minute {
+		t.Fatalf("global checks_wait_max = %s, want 1h30m", got)
+	}
+	if got := cfg.For("owner/slow").ChecksWaitMax; got != 3*time.Hour {
+		t.Fatalf("override checks_wait_max = %s, want 3h", got)
+	}
+	for _, bad := range []string{`"0s"`, `"-5m"`, `"soon"`, `60`} {
+		if _, err := LoadReviewConfig(writeReviewConfig(t, "[review]\nchecks_wait_max = "+bad+"\n")); err == nil || !strings.Contains(err.Error(), "checks_wait_max") {
+			t.Fatalf("checks_wait_max = %s must be refused naming checks_wait_max, got %v", bad, err)
+		}
+	}
+	if !strings.Contains(DefaultConfig(Paths{}), `# checks_wait_max = "60m"`) {
+		t.Fatal(`DefaultConfig missing # checks_wait_max = "60m"`)
 	}
 }
 

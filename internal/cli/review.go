@@ -1889,7 +1889,11 @@ type reviewStatusEntry struct {
 	Evidence         string `json:"evidence,omitempty"`
 	Findings         int    `json:"findings"`
 	Hold             string `json:"hold,omitempty"`
-	UpdatedAt        string `json:"updated_at"`
+	// ChecksWait is a queued review parked until its head's checks are green
+	// (pending, red or unreadable) and how long it still waits before it
+	// fails: it starts by itself, so it needs no re-request.
+	ChecksWait *reviewStatusChecksWait `json:"checks_wait,omitempty"`
+	UpdatedAt  string                  `json:"updated_at"`
 }
 
 func runReviewStatus(args []string, stdout, stderr io.Writer) int {
@@ -1966,6 +1970,19 @@ func runReviewStatus(args []string, stdout, stderr io.Writer) int {
 			if reason := loadStuckReason(store, job); reason.Reason != "" {
 				entry.Hold = reason.Reason
 			}
+			if job.State == string(workflow.JobQueued) {
+				events, err := store.ListJobEvents(ctx, job.ID)
+				if err != nil {
+					return err
+				}
+				if window, waiting := reviewChecksWaitFromEvents(events); waiting {
+					max := config.DefaultReviewChecksWaitMax
+					if policyKnown {
+						max = policy.For(firstNonEmpty(job.Repo, output.Repo)).ChecksWaitMax
+					}
+					entry.ChecksWait = newReviewStatusChecksWait(window, max, time.Now().UTC())
+				}
+			}
 			output.Requests = append(output.Requests, entry)
 		}
 		return nil
@@ -2010,6 +2027,9 @@ func runReviewStatus(args []string, stdout, stderr io.Writer) int {
 		}
 		if entry.Hold != "" {
 			line += " hold=" + entry.Hold
+		}
+		if wait := entry.ChecksWait; wait != nil {
+			line += fmt.Sprintf(" waiting=checks-%s (starts by itself once green; fails in %dm, at %s)", wait.Reason, wait.MinutesLeft, wait.Until)
 		}
 		fmt.Fprintln(stdout, line)
 	}

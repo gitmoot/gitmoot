@@ -108,12 +108,16 @@ func (f *remoteReviewAdmissionFixture) requireJobState(t *testing.T, want string
 // #3048: choosing a provider for a repository's reviews no longer also turns
 // off the gates that keep cloud capacity off stale and red heads.
 func TestChecksRoutedReviewKeepsTheRemoteGates(t *testing.T) {
-	t.Run("red CI fails the review before the provider", func(t *testing.T) {
+	// jarvis 695108: red CI no longer fails the review at once. A re-run can
+	// turn the same head green, so it waits like pending CI, up to
+	// checks_wait_max (review_checks_wait_bound_test.go covers the bound).
+	t.Run("red CI keeps the review queued and waiting, before the provider", func(t *testing.T) {
 		f := checksRoutedAdmissionFixture(t, "")
 		f.github.checks = []github.PullRequestCheck{{Name: "build", State: "failure", Bucket: "fail"}}
+		before := f.job.Payload
 		f.run(t)
 		f.assertRefusedBeforeProvision(t, remoteReviewAvoidedRedCI, 0)
-		f.requireJobState(t, string(workflow.JobFailed))
+		f.requireUnchangedWait(t, before)
 	})
 
 	t.Run("a stale head fails the review before the provider", func(t *testing.T) {
@@ -377,10 +381,10 @@ func TestChecksRoutedReviewKeepsTheRemoteGates(t *testing.T) {
 	}{
 		"a non-required action_required check is not CI": {required: []string{"build"}, known: true,
 			checks: []github.PullRequestCheck{{Name: "build", State: "success"}, optionalPreview}},
-		"a required action_required check fails the review": {required: []string{"build", "deploy-preview"}, known: true,
-			checks: []github.PullRequestCheck{{Name: "build", State: "success"}, optionalPreview}, reason: remoteReviewAvoidedRedCI, state: workflow.JobFailed},
+		"a required action_required check holds the review": {required: []string{"build", "deploy-preview"}, known: true,
+			checks: []github.PullRequestCheck{{Name: "build", State: "success"}, optionalPreview}, reason: remoteReviewAvoidedRedCI, state: workflow.JobQueued},
 		"an unknown protection keeps action_required blocking": {
-			checks: []github.PullRequestCheck{{Name: "build", State: "success"}, optionalPreview}, reason: remoteReviewAvoidedRedCI, state: workflow.JobFailed},
+			checks: []github.PullRequestCheck{{Name: "build", State: "success"}, optionalPreview}, reason: remoteReviewAvoidedRedCI, state: workflow.JobQueued},
 		"an ignored check waits for an unreported required one": {required: []string{"required-build"}, known: true,
 			checks: []github.PullRequestCheck{{Name: "lint", State: "success"}, optionalPreview}, reason: remoteReviewAvoidedCIPending, state: workflow.JobQueued},
 		"an ignored check alone is no CI yet": {required: []string{"required-build"}, known: true,
@@ -438,7 +442,7 @@ func TestChecksRoutedReviewKeepsTheRemoteGates(t *testing.T) {
 	}{
 		"a retarget during admission classifies against the new target": {
 			checks: []github.PullRequestCheck{{Name: "build", State: "success"}, optionalPreview}, retargetAtRead: 2,
-			reason: remoteReviewAvoidedRedCI, state: workflow.JobFailed},
+			reason: remoteReviewAvoidedRedCI, state: workflow.JobQueued},
 		"a retarget from a target whose protection is unreadable classifies again": {
 			base: "stack", required: map[string][]string{"release": {"build"}},
 			checks: []github.PullRequestCheck{{Name: "build", State: "success"}, optionalPreview}, retargetAtRead: 2, provisions: 1},
