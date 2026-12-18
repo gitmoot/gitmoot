@@ -57,12 +57,20 @@ it requires, or any such check when the protection cannot be read, counts as
 red. If the pull request is retargeted while its checks are read, that
 protection is read again for the new target; if it is retargeted after the
 review was admitted on such a check, the review fails before a sandbox starts.
-Red CI or a moved head fails the review. CI that is still running, a head
-with no checks or statuses yet, or a head or checks GitHub cannot report right
-now keeps it queued and re-checks every 2 minutes. The daemon keeps that wait
+A moved head fails the review. CI that is still running, red CI (a re-run of a
+failed check can still turn the same head green), a head with no checks or
+statuses yet, or a head or checks GitHub cannot report right now keeps it
+queued, holding no worker slot and no sandbox, and re-checks every 2 minutes;
+it starts by itself once the checks are green. The wait is bounded by
+`checks_wait_max` (`[review]` or `[repos."owner/repo".review]`, a quoted
+duration, default `"60m"`), counted from the review's first wait since it
+last ran: a review whose checks are still not green then fails, and its
+failure names the bound. `gitmoot review status --pr N` shows a waiting
+review as `waiting=checks-pending|red|unreadable` with the minutes left (JSON
+`checks_wait`), so it needs no re-request. The daemon keeps that wait
 in memory and writes nothing to the review: a restart re-checks at once, and a
 route change or a `checks_remote_gates = "skip"` added meanwhile applies on the
-next poll. A head with no checks waits for as long as it has none: the review is
+next poll. A head with no checks waits until the bound too: the review is
 never admitted as "no CI". A repository without CI, or whose CI cannot go
 green on a review head, sets `checks_remote_gates = "skip"`, which turns both
 gates off for that repository alone; `"skip"` is the only value. A config file
@@ -183,7 +191,8 @@ It covers policy-routed, disk-guard-routed and `--exec-backend remote`
 reviews. The default does not change a review's
 admission gates: a review whose pull request moved past its head is still
 held, and the CI policy is unchanged (policy-routed reviews wait for green
-CI; a disk-guard-routed review waits on red or pending CI but runs when the
+CI; a disk-guard-routed review is held on red or pending CI, retried every 2
+minutes up to `checks_wait_max` like a checks-routed one, but runs when the
 repository has no CI at all, unless `remote_require_ci_green` is set; an
 explicit `--exec-backend remote` review waits only under
 `remote_require_ci_green`). A review that names a provider, E2B included,
@@ -270,8 +279,12 @@ transiently (a 5xx, a dropped connection, or a rate limit, including while
 admission read the pull request or its checks) is not declined at once: it
 retries the remote route after 2, then 4, then 8 minutes, posting no result
 comment meanwhile, and only the failure after the third retry declines it as
-above. A deterministic failure (a 4xx, a stale head, red CI, a provider
-refusal) declines at once, and so does a review already moved to E2B.
+above. A deterministic failure (a 4xx, a stale head, a provider refusal)
+declines at once, and so does a review already moved to E2B. Red or
+pending CI is not declined: it holds the review and switches it to remote
+again every 2 minutes until its checks are green, up to `checks_wait_max`;
+past the bound it declines, and under review containment fails naming both
+the bound and the containment.
 
 ### A different model for later review rounds
 

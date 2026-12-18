@@ -35,7 +35,7 @@ func TestADiskRoutedReviewRetriesATransientForgeFailureABoundedNumberOfTimes3044
 	retries := 0
 	for i, wait := range []time.Duration{2 * time.Minute, 4 * time.Minute, 8 * time.Minute} {
 		before := time.Now().UTC()
-		payload, _, _, waitFor, ok := diskGuardUndoneRoute(routed(retries), transient)
+		payload, _, _, waitFor, ok := diskGuardUndoneRoute(routed(retries), transient, time.Time{}, "")
 		if !ok || payload.DiskGuardRouteDeclined {
 			t.Fatalf("retry %d: undone %v, declined %v: %s", i+1, ok, payload.DiskGuardRouteDeclined, waitFor)
 		}
@@ -54,7 +54,7 @@ func TestADiskRoutedReviewRetriesATransientForgeFailureABoundedNumberOfTimes3044
 		}
 		retries = payload.DiskGuardTransientRetries
 	}
-	if payload, _, _, _, _ := diskGuardUndoneRoute(routed(retries), transient); !payload.DiskGuardRouteDeclined {
+	if payload, _, _, _, _ := diskGuardUndoneRoute(routed(retries), transient, time.Time{}, ""); !payload.DiskGuardRouteDeclined {
 		t.Fatalf("the failure after the last retry did not decline the review (retries %d)", payload.DiskGuardTransientRetries)
 	}
 
@@ -69,7 +69,7 @@ func TestADiskRoutedReviewRetriesATransientForgeFailureABoundedNumberOfTimes3044
 			forgeErr: errors.New(resetlessRateLimit)},
 		"source read rate limited": fmt.Errorf("prepare E2B review source: read remote source subject: %w", forgeReadError{err: errors.New(resetlessRateLimit)}),
 	} {
-		if payload, _, _, _, _ := diskGuardUndoneRoute(routed(0), cause); payload.DiskGuardRouteDeclined || payload.DiskGuardTransientRetries != 1 {
+		if payload, _, _, _, _ := diskGuardUndoneRoute(routed(0), cause, time.Time{}, ""); payload.DiskGuardRouteDeclined || payload.DiskGuardTransientRetries != 1 {
 			t.Fatalf("%s: declined %v, retries %d; want one retry", name, payload.DiskGuardRouteDeclined, payload.DiskGuardTransientRetries)
 		}
 	}
@@ -82,7 +82,7 @@ func TestADiskRoutedReviewRetriesATransientForgeFailureABoundedNumberOfTimes3044
 		"refusal over 4xx": &remoteReviewAdmissionRefusal{reason: remoteReviewAvoidedStale, message: "re-read pull request head",
 			forgeErr: errors.New("gh: Not Found (HTTP 404)")},
 	} {
-		if payload, _, _, _, _ := diskGuardUndoneRoute(routed(0), cause); !payload.DiskGuardRouteDeclined || payload.DiskGuardTransientRetries != 0 || payload.BlockerRetryAt != "" {
+		if payload, _, _, _, _ := diskGuardUndoneRoute(routed(0), cause, time.Time{}, ""); !payload.DiskGuardRouteDeclined || payload.DiskGuardTransientRetries != 0 || payload.BlockerRetryAt != "" {
 			t.Fatalf("%s: a deterministic failure was retried (declined %v, retries %d, retry at %q)", name, payload.DiskGuardRouteDeclined, payload.DiskGuardTransientRetries, payload.BlockerRetryAt)
 		}
 	}

@@ -463,7 +463,8 @@ func (w jobWorker) undoDiskGuardRoute(ctx context.Context, job db.Job, state wor
 	if err != nil || latest.LifecycleGeneration != job.LifecycleGeneration {
 		return false, cause
 	}
-	payload, encoded, event, waitFor, ok := diskGuardUndoneRoute(latest, cause)
+	checksWaitUntil, checksWaitReason, cause := w.diskGuardChecksWait(ctx, latest, cause)
+	payload, encoded, event, waitFor, ok := diskGuardUndoneRoute(latest, cause, checksWaitUntil, checksWaitReason)
 	if !ok {
 		return false, cause
 	}
@@ -490,7 +491,8 @@ func (w jobWorker) undoDiskGuardRoute(ctx context.Context, job db.Job, state wor
 // review to selection rather than settling it. failWith is as for
 // undoDiskGuardRoute.
 func (w jobWorker) undoDiskGuardRouteIfUnchanged(ctx context.Context, snapshot db.Job, cause error) (undone bool, failWith error, err error) {
-	payload, encoded, event, waitFor, ok := diskGuardUndoneRoute(snapshot, cause)
+	checksWaitUntil, checksWaitReason, cause := w.diskGuardChecksWait(ctx, snapshot, cause)
+	payload, encoded, event, waitFor, ok := diskGuardUndoneRoute(snapshot, cause, checksWaitUntil, checksWaitReason)
 	if !ok {
 		return false, cause, nil
 	}
@@ -507,8 +509,10 @@ func (w jobWorker) undoDiskGuardRouteIfUnchanged(ctx context.Context, snapshot d
 
 // diskGuardUndoneRoute is job's payload with its disk-guard route undone, the
 // event recording it, and what the review now waits for; ok is false when job
-// is not disk-guard routed.
-func diskGuardUndoneRoute(job db.Job, cause error) (payload workflow.JobPayload, encoded string, event db.JobEvent, waitFor string, ok bool) {
+// is not disk-guard routed. checksWaitUntil, when set, is the end of the
+// review's wait for its checks (diskGuardChecksWait), checksWaitReason why it
+// waits: the review is held and routed again, never declined, until then.
+func diskGuardUndoneRoute(job db.Job, cause error, checksWaitUntil time.Time, checksWaitReason string) (payload workflow.JobPayload, encoded string, event db.JobEvent, waitFor string, ok bool) {
 	payload, err := daemonJobPayload(job)
 	if err != nil || !payload.DiskGuardRouted {
 		return payload, "", db.JobEvent{}, "", false
@@ -530,12 +534,19 @@ func diskGuardUndoneRoute(job db.Job, cause error) (payload workflow.JobPayload,
 		payload.ReadOnlyWorktree = true
 	}
 	waitFor = "waits for local disk again"
-	var refusal *remoteReviewAdmissionRefusal
+	eventKind := diskGuardRouteUndoneEventKind
 	switch {
-	case errors.As(cause, &refusal) && refusal.reason == remoteReviewAvoidedCIPending:
-		retryAt := time.Now().UTC().Add(diskGuardCIPendingRetryInterval)
+	case !checksWaitUntil.IsZero():
+		// Pending or red checks can still turn green: not a decline. The
+		// review is held and switched again until its wait ends.
+		retryAt := reviewChecksWaitRetryAt(time.Now().UTC(), checksWaitUntil)
 		payload.BlockerRetryAt = retryAt.Format(time.RFC3339Nano)
-		waitFor = "retries the remote route at " + retryAt.Format(time.RFC3339) + " or waits for local disk"
+		waitFor = fmt.Sprintf("retries the remote route at %s while its checks are %s (it stops waiting at %s) or waits for local disk",
+			retryAt.Format(time.RFC3339), checksWaitReason, checksWaitUntil.UTC().Format(time.RFC3339))
+		eventKind = diskGuardChecksPendingEventKind
+		if checksWaitReason == reviewChecksWaitRed {
+			eventKind = diskGuardChecksRedEventKind
+		}
 	case !e2bPinned && payload.DiskGuardTransientRetries < len(diskGuardTransientRetryDelays) && diskGuardTransientCause(cause):
 		// A transient forge failure is not a decline (#3044): with local disk
 		// that can never run the review, declining it would fail it under
@@ -553,7 +564,7 @@ func diskGuardUndoneRoute(job db.Job, cause error) (payload workflow.JobPayload,
 	if err != nil {
 		return payload, "", db.JobEvent{}, "", false
 	}
-	event = db.JobEvent{JobID: job.ID, Kind: diskGuardRouteUndoneEventKind,
+	event = db.JobEvent{JobID: job.ID, Kind: eventKind,
 		Message: "remote run did not start, so this review " + waitFor + ": " + cause.Error()}
 	return payload, string(raw), event, waitFor, true
 }

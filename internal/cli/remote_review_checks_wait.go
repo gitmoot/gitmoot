@@ -257,10 +257,13 @@ func (w jobWorker) filterChecksGateWaits(jobs []db.Job, snapshot *reviewConfigSn
 // next pass reads the CI again. An event that could not be written records
 // no wait: a scheduler delivery still returns to selection, so its isolation
 // is restored, with the write error kept visible (errChecksGateUnrecorded).
-func (w jobWorker) waitForChecksGate(ctx context.Context, job db.Job, evaluated workflow.JobPayload, kind, detail string) error {
-	retryAt := time.Now().UTC().Add(diskGuardCIPendingRetryInterval)
+//
+// until is when the review's wait ends (checks_wait_max): the retry is never
+// later, so a review still not green then fails on time.
+func (w jobWorker) waitForChecksGate(ctx context.Context, job db.Job, evaluated workflow.JobPayload, kind, detail string, until time.Time) error {
+	retryAt := reviewChecksWaitRetryAt(time.Now().UTC(), until)
 	recorded, err := w.Store.RecordQueuedJobEventIfPayloadUnchanged(ctx, job.ID, job.Payload, job.LifecycleGeneration, db.JobEvent{JobID: job.ID, Kind: kind,
-		Message: "this review waits and retries at " + retryAt.Format(time.RFC3339) + ": " + detail})
+		Message: "this review waits and retries at " + retryAt.Format(time.RFC3339) + " (it fails if its checks are not green by " + until.UTC().Format(time.RFC3339) + "): " + detail})
 	if err != nil {
 		if schedulerLaneAdmitted(ctx) {
 			return fmt.Errorf("%w: job %s: %w", errChecksGateUnrecorded, job.ID, err)

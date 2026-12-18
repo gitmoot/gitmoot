@@ -163,6 +163,12 @@ type ReviewPolicy struct {
 	// requirement. Default false preserves local and remote review behavior;
 	// only an explicit global or repository declaration spends this check.
 	RemoteRequireCIGreen bool
+	// ChecksWaitMax bounds how long a disk-guard- or checks-routed remote
+	// review stays queued waiting for its head's checks to turn green, whether
+	// they are pending, red (a re-run can still pass) or unreadable. It is
+	// measured from the review's first wait since it last started running;
+	// past it the review fails. Default DefaultReviewChecksWaitMax.
+	ChecksWaitMax time.Duration
 	// RemoteRoutingEnabled opts this repository into automatic review routing.
 	// Absent config stays local even when the process-wide backend is remote.
 	RemoteRoutingEnabled bool
@@ -215,6 +221,7 @@ func DefaultReviewPolicy() ReviewPolicy {
 		BlockingSeverity:    reviewseverity.DefaultBlocking,
 		RoundCap:            DefaultReviewRoundCap,
 		StopRound:           DefaultReviewStopRound,
+		ChecksWaitMax:       DefaultReviewChecksWaitMax,
 		RemotePurposes:      []string{"security"},
 		// Undeclared, which behaves as consuming. Defaulting to "consuming" here
 		// would make an operator's explicit declaration indistinguishable from
@@ -231,6 +238,11 @@ const DefaultReviewRoundCap = 4
 // 2026-12-04): from this round on, only P0 findings and regressions against
 // the base branch still block.
 const DefaultReviewStopRound = 6
+
+// DefaultReviewChecksWaitMax is how long a routed remote review waits for
+// green head checks before it fails (owner-approved assignment, jarvis
+// message 695108).
+const DefaultReviewChecksWaitMax = 60 * time.Minute
 
 // Findings-consumption declarations. A repository is CONSUMING unless it says
 // otherwise, so the zero value cannot relax a gate.
@@ -590,6 +602,7 @@ type reviewPolicyOverride struct {
 	blockingSeverity     *string
 	roundCap             *int
 	stopRound            *int
+	checksWaitMax        *time.Duration
 	findingsConsumption  *string
 	remoteRequireCIGreen *bool
 	remoteRoutingEnabled *bool
@@ -884,6 +897,9 @@ func (c ReviewConfig) For(repo string) ReviewPolicy {
 	}
 	if ok && override.stopRound != nil {
 		policy.StopRound = *override.stopRound
+	}
+	if ok && override.checksWaitMax != nil {
+		policy.ChecksWaitMax = *override.checksWaitMax
 	}
 	if ok && override.findingsConsumption != nil {
 		policy.FindingsConsumption = *override.findingsConsumption
@@ -1268,6 +1284,13 @@ func applyReviewPolicyField(policy *ReviewPolicy, key string, value string) erro
 		}
 		policy.StopRound = parsed
 		return nil
+	case "checks_wait_max":
+		parsed, err := parseReviewChecksWaitMax(key, value)
+		if err != nil {
+			return err
+		}
+		policy.ChecksWaitMax = parsed
+		return nil
 	case "high_risk_paths":
 		parsed, err := parseConfigStringArray(value)
 		if err != nil {
@@ -1404,6 +1427,13 @@ func applyReviewPolicyOverrideField(override *reviewPolicyOverride, key string, 
 			return err
 		}
 		override.stopRound = &parsed
+		return nil
+	case "checks_wait_max":
+		parsed, err := parseReviewChecksWaitMax(key, value)
+		if err != nil {
+			return err
+		}
+		override.checksWaitMax = &parsed
 		return nil
 	case "findings_consumption":
 		parsed, err := parseFindingsConsumption(value)
@@ -1647,6 +1677,22 @@ func parseReviewBlockingSeverity(value string) (string, error) {
 		return "", fmt.Errorf("blocking severity %q must be one of %s", parsed, strings.Join(reviewseverity.Values, ", "))
 	}
 	return severity, nil
+}
+
+// parseReviewChecksWaitMax reads a quoted Go duration ("90m", "2h"). Zero and
+// negative values are refused: a review that may never wait would fail on
+// every push it is requested moments after, which is the failure the bound
+// exists to stop.
+func parseReviewChecksWaitMax(key, value string) (time.Duration, error) {
+	text, err := parseConfigString(value)
+	if err != nil {
+		return 0, fmt.Errorf("%s must be a quoted duration such as \"60m\": %w", key, err)
+	}
+	parsed, err := time.ParseDuration(strings.TrimSpace(text))
+	if err != nil || parsed <= 0 {
+		return 0, fmt.Errorf("%s %q must be a positive duration such as \"60m\"", key, text)
+	}
+	return parsed, nil
 }
 
 // parseReviewRound reads round_cap or stop_round, named by key: a whole number

@@ -8,6 +8,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/gitmoot/gitmoot/internal/config"
 	"github.com/gitmoot/gitmoot/internal/db"
@@ -53,6 +54,10 @@ type remoteReviewAdmissionRefusal struct {
 	// stale head or red CI (#3044). It is not unwrapped: the refusal's
 	// reason, not its cause, decides every other caller.
 	forgeErr error
+	// checksRed marks a red_ci refusal decided by the head's own checks, which
+	// a re-run can still turn green, as opposed to a GitHub read failure
+	// standing in for them. Only it lets a routed review wait out red CI.
+	checksRed bool
 }
 
 func (e *remoteReviewAdmissionRefusal) Error() string { return e.message }
@@ -236,7 +241,9 @@ func (w jobWorker) admitRemoteReview(ctx context.Context, job db.Job, payload wo
 				if ci.pendingOnly {
 					reason = remoteReviewAvoidedCIPending
 				}
-				return false, refuse(reason, ci.detail)
+				refusal := refuse(reason, ci.detail)
+				refusal.checksRed = reason == remoteReviewAvoidedRedCI
+				return false, refusal
 			}
 		}
 	}
@@ -565,8 +572,14 @@ func (w jobWorker) recordRemoteReviewAdmissionRefusal(ctx context.Context, job d
 		if w.checksGatesSkippedNow(evaluated) {
 			return returnStaleRemoteReviewDelivery(ctx, job)
 		}
-		if refusal.reason == remoteReviewAvoidedCIPending || refusal.reason == remoteReviewAvoidedForgeUnreadable {
-			return w.waitForChecksGate(ctx, job, evaluated, kind, refusal.message)
+		// Pending, red or unreadable checks can still turn green: the review
+		// waits, up to checks_wait_max, and fails as before past it.
+		if _, waits := refusal.checksWait(); waits {
+			until, since, max := w.reviewChecksWaitUntil(ctx, job, evaluated.Repo)
+			if time.Now().Before(until) {
+				return w.waitForChecksGate(ctx, job, evaluated, kind, refusal.message, until)
+			}
+			err = &reviewChecksWaitExpiredError{max: max, since: since, err: err}
 		}
 	}
 	if payload, payloadErr := daemonJobPayload(job); payloadErr == nil && payload.DiskGuardRouted {
