@@ -386,7 +386,7 @@ reason ends in "notification deferred": delivery is waiting until the recipient
 can take it (a pane in a state other than idle/working is named, e.g. `state blocked`). After 3 minutes undelivered, the
 sender of a role message gets one notice of the wait and reason (and `[org] held_wake_watcher` a copy; see references/WORKFLOWS.md);
 for system wakes (awaited facts, events) the seat's org parent is told after 15. An omp add-on names the gate branch, e.g. `dialog (no_tui_handle)`, and admits an idle pane after 10 minutes
-without operator input. If a wake stays stuck, ask the recipient's coordinator to check the pane.
+without operator input. If a wake stays stuck, ask the recipient's coordinator to check the pane. Routine mail to a coordinator waits up to 10m and arrives as one wake; send `--urgent` when it must wake at once (references/WORKFLOWS.md).
 
 Read your inbox when you start or resume, and keep message ids in handoffs.
 

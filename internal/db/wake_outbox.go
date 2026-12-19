@@ -164,6 +164,8 @@ type WakeOutboxObligation struct {
 	MessageSender        string
 	MessageBody          string
 	MessageSourcePayload string
+	// MessageUrgent is the inbox message's urgent mark (#3239).
+	MessageUrgent bool
 	// DeferralNoticeAt is when someone was told this wake is still
 	// undelivered ("" when not yet): the message's sender (#2574) or, for a
 	// wake that carries no message, the seat's org parent (#3009). One notice
@@ -484,7 +486,7 @@ func listWakeOutboxObligations(
 			&entry.CoalesceKey, &entry.State, &entry.AttemptCount,
 			&entry.LastError, &entry.CreatedAt, &entry.AttemptedAt,
 			&entry.FinishedAt, &entry.UpdatedAt, &deferralNoticeAt, &directivePhase, &directiveBody,
-			&message.ID, &message.ThreadID, &message.Kind, &message.Sender, &message.Body, &message.SourcePayload,
+			&message.ID, &message.ThreadID, &message.Kind, &message.Sender, &message.Body, &message.SourcePayload, &message.Urgent,
 		); err != nil {
 			return WakeOutboxObligationProjection{}, err
 		}
@@ -497,6 +499,7 @@ func listWakeOutboxObligations(
 			MessageID:      message.ID, MessageThreadID: message.ThreadID,
 			MessageKind: message.Kind, MessageSender: message.Sender,
 			MessageBody: message.Body, MessageSourcePayload: message.SourcePayload,
+			MessageUrgent:    message.Urgent,
 			DeferralNoticeAt: deferralNoticeAt,
 		}
 		interpretation, ok := interpretWakeOutboxState(entry.State)
@@ -644,7 +647,8 @@ SELECT wake_outbox.id, wake_outbox.source_kind, wake_outbox.source_id, target_ro
 		COALESCE(inbox.id,0), COALESCE(inbox.thread_id,0), COALESCE(inbox.kind,''),
 		COALESCE(inbox.sender,''),
 		CASE WHEN ` + wakeOutboxBodyStates + ` THEN COALESCE(inbox.body,'') ELSE '' END,
-		CASE WHEN ` + wakeOutboxBodyStates + ` THEN COALESCE(inbox.source_payload,'') ELSE '' END
+		CASE WHEN ` + wakeOutboxBodyStates + ` THEN COALESCE(inbox.source_payload,'') ELSE '' END,
+		COALESCE(inbox.urgent,0)
 FROM wake_outbox
 LEFT JOIN messages inbox ON inbox.source_kind=wake_outbox.source_kind AND inbox.source_id=wake_outbox.source_id AND inbox.recipient=wake_outbox.target_role
 WHERE ` + predicate + `

@@ -435,6 +435,11 @@ func (p *replyWakeDrainPass) drainGroup(ctx context.Context, items []db.WakeOutb
 				return err
 			}
 		}
+		if !groupClaimed && status.reason == "" {
+			// Routine mail to a coordinator waits even for an idle seat
+			// (#3239); a member that must wake at once releases the batch.
+			recipientHold = max(recipientHold, status.routine.hold(batch))
+		}
 		if len(matchingRules) == 0 {
 			// Pending remains an explicit never-attempted state. A rule added
 			// later can deliver the same batch; nothing is silently erased.
@@ -935,6 +940,11 @@ func classifyWakeOutboxObligations(
 	routes := make([]db.EventRuleRoute, 0, len(obligations.Pending))
 	seenRoutes := make(map[string]struct{})
 	groupCreated := make(map[string]time.Time)
+	// The routine hold is decided per group batch, as drainGroup decides it.
+	groupBatches, err := wakeOutboxGroupBatches(obligations.Pending)
+	if err != nil {
+		return replyWakeOutboxHealth{}, err
+	}
 	recipientStates := known
 	if recipientStates == nil {
 		recipientStates = make(map[string]messageRecipientStatus)
@@ -979,6 +989,9 @@ func classifyWakeOutboxObligations(
 					}
 					if status.state == org.StateIdle || status.reason != "" {
 						rowHold = 0
+					}
+					if status.reason == "" {
+						rowHold = max(rowHold, status.routine.hold(groupBatches[key]))
 					}
 				}
 			}

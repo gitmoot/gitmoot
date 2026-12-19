@@ -30,6 +30,12 @@ func insertInboxMessageTx(ctx context.Context, tx *sql.Tx, m Message) error {
 		parent = m.ReplyTo
 	}
 	_, err := tx.ExecContext(ctx, `INSERT INTO messages(id,thread_id,reply_to,sender,recipient,body,kind,source_kind,source_id,historical,source_payload) VALUES(?,?,?,?,?,?,?,?,?,?,?)`, m.ID, m.ThreadID, parent, m.Sender, m.Recipient, m.Body, m.Kind, m.SourceKind, m.SourceID, m.Historical, m.SourcePayload)
+	if err != nil || !m.Urgent {
+		// The inbox backfill migration also inserts through here, on a schema
+		// that predates the urgent column; only a sender's new message is urgent.
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `UPDATE messages SET urgent=1 WHERE id=?`, m.ID)
 	return err
 }
 

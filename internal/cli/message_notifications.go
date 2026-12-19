@@ -2,6 +2,7 @@ package cli
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/gitmoot/gitmoot/internal/db"
@@ -17,17 +18,30 @@ func inboxWakeDetail(batch []db.WakeOutboxObligation, event *events.Event) {
 	if event.Type == events.EventOrgFact && len(batch) > 1 {
 		batch = batch[len(batch)-1:]
 	}
+	// A wake carrying several messages names them all up front, so the count
+	// and every ID survive even when the previews below are cut (#2222, #3239).
+	ids := make([]string, 0, len(batch))
+	for _, entry := range batch {
+		if entry.MessageID != 0 {
+			ids = append(ids, strconv.FormatInt(entry.MessageID, 10))
+		}
+	}
+	shown := 0
 	for _, entry := range batch {
 		if entry.MessageID == 0 {
 			continue
 		}
 		if detail.Len() == 0 {
 			detail.WriteString("New inbox activity; gitmoot message inbox. ")
+			if len(ids) > 1 {
+				fmt.Fprintf(&detail, "%d messages: %s. ", len(ids), strings.Join(ids, ", "))
+			}
 		}
 		preview := truncateForWake(terminalSafeWorkflowText(workflow.RedactCommentText(entry.MessageBody)), 180)
 		fmt.Fprintf(&detail, "message %d [%s] thread %d from %s; gitmoot message show %d: %s. ", entry.MessageID, entry.MessageKind, entry.MessageThreadID, entry.MessageSender, entry.MessageID, preview)
-		if detail.Len() > 1400 {
-			detail.WriteString("More in gitmoot message inbox.")
+		shown++
+		if detail.Len() > 1400 && shown < len(ids) {
+			fmt.Fprintf(&detail, "%d more not previewed; their IDs are listed above.", len(ids)-shown)
 			break
 		}
 	}

@@ -19,10 +19,10 @@ import (
 // messageUsage lists each message subcommand's usage line in display order, so
 // the full usage and a single subcommand's usage never drift apart.
 var messageUsage = []struct{ action, line string }{
-	{"send", `gitmoot message send ROLE "TEXT" [--campaign LABEL] [--role ROLE] [--json] [--home DIR]`},
+	{"send", `gitmoot message send ROLE "TEXT" [--urgent] [--campaign LABEL] [--role ROLE] [--json] [--home DIR]`},
 	{"inbox", `gitmoot message inbox [--before ID] [--limit 20] [--role ROLE] [--json] [--home DIR]`},
 	{"show", `gitmoot message show ID [--thread] [--before ID] [--limit 20] [--role ROLE] [--json] [--home DIR]`},
-	{"reply", `gitmoot message reply ID "TEXT" [--role ROLE] [--json] [--home DIR]`},
+	{"reply", `gitmoot message reply ID "TEXT" [--urgent] [--role ROLE] [--json] [--home DIR]`},
 	{"escalate", `gitmoot message escalate [--campaign LABEL] [--to ROLE] [--repo OWNER/REPO] [--role ROLE] [--json] [--home DIR] "QUESTION"`},
 	{"resolve", `gitmoot message resolve ID [--answer TEXT | --note ID] [--role ROLE] [--json] [--home DIR]`},
 	{"pending", `gitmoot message pending --claim --hook UserPromptSubmit|PostToolUse|Stop --runtime claude|codex`},
@@ -36,6 +36,8 @@ Message text that is a single flag-like word, such as --help or -x, is refused.
 Sender defaults to GITMOOT_ORG_ROLE, then the current registered Herdr pane.
 --role is an operator attribution override, not an authentication credential.
 Saved mail, notification submission, reading and task completion are separate facts.
+A coordinator's routine mail waits up to [org] wake_coalesce_window (default 10m) and arrives
+as one wake; --urgent wakes the recipient at once. Mail from the recipient's parent chain never waits.
 Escalations track decisions; directives retain issuer and recipient authority checks.`
 
 func printMessageUsage(w io.Writer) {
@@ -196,8 +198,12 @@ func runMessage(args []string, stdout, stderr io.Writer) int {
 	before := int64(0)
 	limit := 20
 	thread := false
+	urgent := false
 	if action == "show" {
 		fs.BoolVar(&thread, "thread", false, "show the conversation thread")
+	}
+	if action == "send" || action == "reply" {
+		fs.BoolVar(&urgent, "urgent", false, "wake the recipient at once; never held with routine mail")
 	}
 	if action == "send" {
 		fs.StringVar(&workflowID, "campaign", "", "optional registered campaign")
@@ -235,7 +241,7 @@ func runMessage(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "inbox requires --before >= 0 and --limit 1–100")
 		return 2
 	}
-	request := messageRequest{action: action, id: id, args: args, workflowID: workflowID, before: before, limit: limit, thread: thread}
+	request := messageRequest{action: action, id: id, args: args, workflowID: workflowID, before: before, limit: limit, thread: thread, urgent: urgent}
 	if handled, code := runMessageViaHub(*home, *roleFlag, request, *jsonOutput, stdout, stderr); handled {
 		if code == 0 {
 			maybeRegisterAgyForHome(*home)
@@ -271,9 +277,9 @@ func runMessage(args []string, stdout, stderr io.Writer) int {
 		if action == "show" {
 			message, err = store.GetMessage(ctx, id, role)
 		} else if action == "reply" {
-			message, err = replyMessage(ctx, store, cfg, role, id, args[2], nil)
+			message, err = replyMessage(ctx, store, cfg, role, id, args[2], urgent, nil)
 		} else {
-			message, err = sendMessage(ctx, store, cfg, role, args[1], args[2], workflowID, nil)
+			message, err = sendMessage(ctx, store, cfg, role, args[1], args[2], workflowID, urgent, nil)
 		}
 		if errors.Is(err, sql.ErrNoRows) {
 			return errors.New("message not found or not visible to this role")
@@ -300,6 +306,7 @@ type messageRequest struct {
 	before     int64
 	limit      int
 	thread     bool
+	urgent     bool
 }
 
 // printMessageList prints an inbox page or a thread, from the local store or
@@ -346,16 +353,16 @@ func printMessageResult(stdout io.Writer, action string, message db.Message, jso
 // both send through it, so a remote send is checked exactly like a local one.
 // origin is nil for a local send; a hub send passes its machine, and the
 // attribution commits with the message.
-func sendMessage(ctx context.Context, store *db.Store, cfg config.OrgConfig, role, recipient, body, workflowID string, origin *db.HubWriteOrigin) (db.Message, error) {
+func sendMessage(ctx context.Context, store *db.Store, cfg config.OrgConfig, role, recipient, body, workflowID string, urgent bool, origin *db.HubWriteOrigin) (db.Message, error) {
 	recipient = strings.ToLower(strings.TrimSpace(recipient))
 	if _, ok := cfg.Role(recipient); !ok {
 		return db.Message{}, fmt.Errorf("unknown recipient role %q", recipient)
 	}
-	return createMessage(ctx, store, db.Message{Sender: role, Recipient: recipient, Body: body, WorkflowID: workflowID}, origin)
+	return createMessage(ctx, store, db.Message{Sender: role, Recipient: recipient, Body: body, WorkflowID: workflowID, Urgent: urgent}, origin)
 }
 
 // replyMessage answers message id, visible to role, in its thread.
-func replyMessage(ctx context.Context, store *db.Store, cfg config.OrgConfig, role string, id int64, body string, origin *db.HubWriteOrigin) (db.Message, error) {
+func replyMessage(ctx context.Context, store *db.Store, cfg config.OrgConfig, role string, id int64, body string, urgent bool, origin *db.HubWriteOrigin) (db.Message, error) {
 	parent, err := store.GetMessage(ctx, id, role)
 	if err != nil {
 		return db.Message{}, errors.New("message not found or not visible to this role")
@@ -368,7 +375,7 @@ func replyMessage(ctx context.Context, store *db.Store, cfg config.OrgConfig, ro
 		return db.Message{}, fmt.Errorf("recipient role %q is retired", recipient)
 	}
 	// The store derives the recipient and campaign from the parent.
-	return createMessage(ctx, store, db.Message{Sender: role, Body: body, ReplyTo: id}, origin)
+	return createMessage(ctx, store, db.Message{Sender: role, Body: body, ReplyTo: id, Urgent: urgent}, origin)
 }
 
 func createMessage(ctx context.Context, store *db.Store, input db.Message, origin *db.HubWriteOrigin) (db.Message, error) {

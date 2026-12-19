@@ -36,6 +36,9 @@ type Message struct {
 	SourceJobID        string `json:"source_job_id,omitempty"`
 	SourceState        string `json:"source_state,omitempty"`
 	ReviewDecision     string `json:"review_decision,omitempty"`
+	// Urgent is the sender's mark that the message must wake its recipient at
+	// once, never held with routine messages (#3239).
+	Urgent bool `json:"urgent,omitempty"`
 }
 
 const messageSelect = `SELECT m.id,m.thread_id,COALESCE(m.reply_to,0),m.sender,m.recipient,m.body,
@@ -57,7 +60,7 @@ const messageSelect = `SELECT m.id,m.thread_id,COALESCE(m.reply_to,0),m.sender,m
  WHEN EXISTS(SELECT 1 FROM messages receipt JOIN workflow_notes r ON r.id=receipt.id WHERE receipt.thread_id=root.id AND receipt.kind='directive_receipt' AND r.body LIKE '[org:directive-ack id='||root.id||' %') THEN 'accepted'
  ELSE 'pending' END
  WHEN 'escalation' THEN CASE WHEN EXISTS(SELECT 1 FROM messages receipt JOIN workflow_notes r ON r.id=receipt.id WHERE receipt.thread_id=root.id AND receipt.kind='escalation_receipt' AND r.body LIKE '[org:escalate-resolved id='||root.id||' %') THEN 'resolved' ELSE 'open' END
- ELSE '' END, m.source_payload
+ ELSE '' END, m.source_payload, m.urgent
  FROM messages m JOIN messages root ON root.id=m.thread_id
  JOIN workflow_notes n ON n.id=m.id
  LEFT JOIN wake_outbox w ON w.source_kind=m.source_kind AND w.source_id=m.source_id AND w.target_role=m.recipient
@@ -75,7 +78,7 @@ const messageSelect = `SELECT m.id,m.thread_id,COALESCE(m.reply_to,0),m.sender,m
 
 func scanMessage(row interface{ Scan(...any) error }) (Message, error) {
 	var m Message
-	err := row.Scan(&m.ID, &m.ThreadID, &m.ReplyTo, &m.Sender, &m.Recipient, &m.Body, &m.WorkflowID, &m.CreatedAt, &m.Status, &m.Kind, &m.SourceKind, &m.SourceID, &m.Historical, &m.NotificationReason, &m.Lifecycle, &m.SourcePayload)
+	err := row.Scan(&m.ID, &m.ThreadID, &m.ReplyTo, &m.Sender, &m.Recipient, &m.Body, &m.WorkflowID, &m.CreatedAt, &m.Status, &m.Kind, &m.SourceKind, &m.SourceID, &m.Historical, &m.NotificationReason, &m.Lifecycle, &m.SourcePayload, &m.Urgent)
 	if err == nil {
 		err = populateMessageProvenance(&m)
 	}

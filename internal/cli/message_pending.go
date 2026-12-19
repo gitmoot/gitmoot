@@ -262,7 +262,9 @@ func claimTurnHookRows(ctx context.Context, store *db.Store, role string, reques
 	now := turnHookNow()
 	// A tool-return hook is inside a working turn. Prompt-submit and Stop
 	// hooks are idle boundaries, so they release mail without a batching wait.
-	candidates, more, err := eligibleInboxRows(ctx, store, role, request.event == turnHookPostToolUse, now, stderr)
+	// A turn hook shows mail inside a turn the seat is already taking, so it
+	// wakes nobody and holds no routine mail.
+	candidates, more, err := eligibleInboxRows(ctx, store, role, request.event == turnHookPostToolUse, routineWakePolicy{}, now, stderr)
 	if err != nil || len(candidates) == 0 {
 		return nil, false, err
 	}
@@ -296,13 +298,17 @@ type inboxCandidate struct {
 	row   db.WakeOutboxObligation
 	event events.Event
 	rule  db.EventRule
+	// group is the row's wakeOutboxGroupKey, set only when eligibleInboxRows
+	// holds groups (a working seat or a routine-mail hold).
+	group string
 }
 
 // eligibleInboxRows returns role's pending inbox rows that the daemon's
 // routing policy would deliver now, at most turnHookMaxItems, and whether more
 // are waiting. Rows that are not mail, are muted, or have no route stay with
-// the daemon. working holds a group back until its coalescing window passes.
-func eligibleInboxRows(ctx context.Context, store *db.Store, role string, working bool, now time.Time, stderr io.Writer) ([]inboxCandidate, bool, error) {
+// the daemon. working holds a group back until its coalescing window passes,
+// and routine holds a group of routine mail until its window passes (#3239).
+func eligibleInboxRows(ctx context.Context, store *db.Store, role string, working bool, routine routineWakePolicy, now time.Time, stderr io.Writer) ([]inboxCandidate, bool, error) {
 	obligations, err := store.ListWakeOutboxObligationsForRole(ctx, role, now)
 	if err != nil || len(obligations.Pending) == 0 {
 		return nil, false, err
@@ -311,9 +317,9 @@ func eligibleInboxRows(ctx context.Context, store *db.Store, role string, workin
 	if err != nil {
 		return nil, false, fmt.Errorf("list event rules: %w", err)
 	}
-	eligible := make([]inboxCandidate, 0, len(obligations.Pending))
-	more := false
-	dueGroups := make(map[string]bool)
+	grouped := working || routine.window > 0
+	routed := make([]inboxCandidate, 0, len(obligations.Pending))
+	groups := make(map[string][]db.WakeOutboxObligation)
 	for _, row := range obligations.Pending {
 		if row.MessageID == 0 {
 			// Only mail the agent can open is shown; anything else stays with
@@ -329,19 +335,34 @@ func eligibleInboxRows(ctx context.Context, store *db.Store, role string, workin
 		if len(matching) == 0 {
 			continue
 		}
-		if working {
-			key, err := wakeOutboxGroupKey(row)
-			if err != nil {
+		candidate := inboxCandidate{row: row, event: event, rule: matching[0]}
+		if grouped {
+			if candidate.group, err = wakeOutboxGroupKey(row); err != nil {
 				return nil, false, err
 			}
-			due, seen := dueGroups[key]
+			groups[candidate.group] = append(groups[candidate.group], row)
+		}
+		routed = append(routed, candidate)
+	}
+	eligible := make([]inboxCandidate, 0, len(routed))
+	more := false
+	dueGroups := make(map[string]bool)
+	for _, candidate := range routed {
+		if grouped {
+			due, seen := dueGroups[candidate.group]
 			if !seen {
-				createdAt, err := time.Parse(time.RFC3339Nano, row.CreatedAt)
+				// The group's oldest row anchors its hold, as in drainGroup.
+				oldest := groups[candidate.group][0]
+				createdAt, err := time.Parse(time.RFC3339Nano, oldest.CreatedAt)
 				if err != nil {
-					return nil, false, fmt.Errorf("parse notification %d creation time: %w", row.ID, err)
+					return nil, false, fmt.Errorf("parse notification %d creation time: %w", oldest.ID, err)
 				}
-				due = !now.Before(createdAt.Add(replyWakeCoalescingWindow))
-				dueGroups[key] = due
+				hold := routine.hold(groups[candidate.group])
+				if working {
+					hold = max(hold, replyWakeCoalescingWindow)
+				}
+				due = !now.Before(createdAt.Add(hold))
+				dueGroups[candidate.group] = due
 			}
 			if !due {
 				continue
@@ -351,7 +372,7 @@ func eligibleInboxRows(ctx context.Context, store *db.Store, role string, workin
 			more = true
 			break
 		}
-		eligible = append(eligible, inboxCandidate{row: row, event: event, rule: matching[0]})
+		eligible = append(eligible, candidate)
 	}
 	return eligible, more, nil
 }

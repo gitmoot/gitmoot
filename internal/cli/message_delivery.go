@@ -59,6 +59,9 @@ type messageRecipientStatus struct {
 	// nothing, so a value that went stale mid-pass costs one pass of delay and
 	// never a stale deferral reason or sender notice.
 	skipRestOfPass bool
+	// routine is the recipient's routine-mail hold (#3239), read from the same
+	// org config as the rest of this status.
+	routine routineWakePolicy
 }
 
 // Check before claiming. A recipient's activity controls batching, while
@@ -84,7 +87,7 @@ func messageRecipientReadiness(home string) func(context.Context, string) (messa
 		if !ok || binding.PaneID == "" || binding.Ambiguous {
 			return messageRecipientStatus{reason: messageRecipientUnboundReason}, nil
 		}
-		status := messageRecipientStatus{state: snapshot.States[role.Name].State}
+		status := messageRecipientStatus{state: snapshot.States[role.Name].State, routine: newRoutineWakePolicy(cfg, role.Name)}
 		if _, _, remote := cockpit.RemoteBinding(role.Pane); remote {
 			// Never typed into a remote pane: the message waits, visibly, for that machine's client.
 			status.reason = cockpit.NotificationRemotePending
@@ -413,10 +416,31 @@ func noticeDeferredMessages(
 		slog.Warn("message deferral notice: load org registry", "error", err)
 		return
 	}
+	// Routine mail a coordinator holds on purpose is not late (#3239): its
+	// notice clock starts when the hold ends, as a remote coordinator's client
+	// only claims it then.
+	recipients := make(map[string]bool, len(owed))
+	for _, notice := range owed {
+		recipients[strings.ToLower(strings.TrimSpace(notice.row.TargetRole))] = true
+	}
+	var mail []db.WakeOutboxObligation
+	for _, row := range pending {
+		if row.MessageID > 0 && row.SourceKind == db.WakeOutboxSourceWorkflowNote && recipients[strings.ToLower(strings.TrimSpace(row.TargetRole))] {
+			mail = append(mail, row)
+		}
+	}
+	heldUntil, err := routineHeldUntil(mail, func(role string) routineWakePolicy { return newRoutineWakePolicy(cfg, role) })
+	if err != nil {
+		slog.Warn("message deferral notice: routine mail hold", "error", err)
+		return
+	}
 	rawWatcher := cfg.HeldWakeWatcher()
 	watcher := ""
 	watcherResolved := false
 	for _, notice := range owed {
+		if until, held := heldUntil[notice.row.ID]; held && !now.After(until.Add(messageDeferralNoticeAfter)) {
+			continue
+		}
 		sender := strings.TrimSpace(notice.row.MessageSender)
 		if _, registered := cfg.Role(sender); !registered {
 			continue

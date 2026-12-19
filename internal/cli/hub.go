@@ -422,6 +422,7 @@ func hubAPI(home string, paths config.Paths, store *db.Store) http.Handler {
 			To       string `json:"to"`
 			Body     string `json:"body"`
 			Campaign string `json:"campaign"`
+			Urgent   bool   `json:"urgent"`
 		}
 		if err := decodeHubBody(r, &input); err != nil {
 			return http.StatusBadRequest, nil, err
@@ -431,7 +432,7 @@ func hubAPI(home string, paths config.Paths, store *db.Store) http.Handler {
 				return http.StatusBadRequest, nil, err
 			}
 		}
-		message, err := sendMessage(ctx, store, org, caller.Role, input.To, input.Body, input.Campaign,
+		message, err := sendMessage(ctx, store, org, caller.Role, input.To, input.Body, input.Campaign, input.Urgent,
 			&db.HubWriteOrigin{MachineID: caller.Machine.ID, Action: "message.send"})
 		if err != nil {
 			return http.StatusBadRequest, nil, err
@@ -444,12 +445,13 @@ func hubAPI(home string, paths config.Paths, store *db.Store) http.Handler {
 			return http.StatusBadRequest, nil, err
 		}
 		var input struct {
-			Body string `json:"body"`
+			Body   string `json:"body"`
+			Urgent bool   `json:"urgent"`
 		}
 		if err := decodeHubBody(r, &input); err != nil {
 			return http.StatusBadRequest, nil, err
 		}
-		message, err := replyMessage(ctx, store, org, caller.Role, id, input.Body,
+		message, err := replyMessage(ctx, store, org, caller.Role, id, input.Body, input.Urgent,
 			&db.HubWriteOrigin{MachineID: caller.Machine.ID, Action: "message.reply"})
 		if err != nil {
 			return http.StatusBadRequest, nil, err

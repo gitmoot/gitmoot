@@ -431,6 +431,13 @@ max_consecutive_missed_wakes = 0
 # held_wake_watcher = "coordinator" # role that also gets the one notice a
 #                                  # sender gets when its message is held
 #                                  # undelivered for 3 minutes, with the reason
+# Routine messages to a coordinator (a role some role names as parent) wait up
+# to this long and arrive together as one wake. Messages from the recipient's
+# own parent chain, --urgent messages, @system notices and every non-message
+# wake (directives, verdicts, escalations) never wait. Per role:
+# [org.roles."x"] wake_coalesce_window = "0s" opts out, "15m" opts in. Must be
+# shorter than notification_stale_after.
+# wake_coalesce_window = "10m"
 # [org.roles."owner"]
 # scope = ["*"]
 # merge_rule = "owner"

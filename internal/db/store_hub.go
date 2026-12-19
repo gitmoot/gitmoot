@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -203,27 +204,103 @@ func HubAttemptToken(claimedAt time.Time) string {
 	return claimedAt.UTC().Format(BlockedEpisodeTimeLayout)
 }
 
+// ClaimHubWakeBatches claims every row of batches for one hub delivery
+// attempt, all or nothing like ClaimWakeOutbox. Each batch is one wake: its
+// first row is the one the client reports on, and every other row is marked
+// as carried by it (coalesced_into) in the same transaction, so the outcome
+// the client reports for the first row decides them all (#3239).
+func (s *Store) ClaimHubWakeBatches(ctx context.Context, batches [][]int64, at time.Time) (bool, error) {
+	var ids []int64
+	for _, batch := range batches {
+		ids = append(ids, batch...)
+	}
+	if len(ids) == 0 {
+		return false, errors.New("hub wake claim requires at least one id")
+	}
+	query, args, err := wakeOutboxIDUpdate(`
+UPDATE wake_outbox
+SET state = 'attempted', coalesced_into = NULL, attempt_count = attempt_count + 1,
+	attempted_at = ?, finished_at = NULL, last_error = '', updated_at = ?
+WHERE state = 'pending' AND id IN (`, ids, at)
+	if err != nil {
+		return false, err
+	}
+	writeCtx, cancel := s.durableWriteContext(ctx, 2)
+	defer cancel()
+	tx, err := s.db.BeginTx(writeCtx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	result, err := tx.ExecContext(writeCtx, query, args...)
+	if err != nil {
+		return false, err
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	if affected != int64(len(ids)) {
+		return false, tx.Rollback()
+	}
+	for _, batch := range batches {
+		if len(batch) < 2 {
+			continue
+		}
+		query, args, err := wakeOutboxIDUpdateStamps(`UPDATE wake_outbox SET coalesced_into = ? WHERE id IN (`, batch[1:], at, 0, strconv.FormatInt(batch[0], 10))
+		if err != nil {
+			return false, err
+		}
+		if _, err := tx.ExecContext(writeCtx, query, args...); err != nil {
+			return false, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 // FinishHubWakeAttempt records a remote client's outcome for exactly the
 // attempt named by token, on a row addressed to role (#2710). delivered
 // finishes it with detail as the receipt; deferred returns it to pending with
 // detail as the reason. Anything else, or a stale token, changes nothing.
+// Rows the claim marked as carried by this row (ClaimHubWakeBatches) share
+// its outcome: delivered supersedes them into it, deferred returns them to
+// pending with the same reason (#3239).
 func (s *Store) FinishHubWakeAttempt(ctx context.Context, role string, id int64, token string, delivered bool, detail string, now time.Time) error {
 	stamp := HubAttemptToken(now)
+	role = strings.ToLower(strings.TrimSpace(role))
+	detail = strings.TrimSpace(detail)
 	query := `UPDATE wake_outbox
 SET state = 'delivered', coalesced_into = NULL, last_error = ?, finished_at = ?, updated_at = ?
 WHERE id = ? AND lower(target_role) = ? AND state = 'attempted' AND attempted_at = ?`
-	args := []any{strings.TrimSpace(detail), stamp, stamp, id, strings.ToLower(strings.TrimSpace(role)), token}
+	args := []any{detail, stamp, stamp, id, role, token}
+	carried := `UPDATE wake_outbox
+SET state = 'superseded', last_error = ?, finished_at = ?, updated_at = ?
+WHERE coalesced_into = ? AND lower(target_role) = ? AND state = 'attempted' AND attempted_at = ?`
+	carriedArgs := []any{WakeOutboxCoalescedDetail(id), stamp, stamp, id, role, token}
 	if !delivered {
 		query = `UPDATE wake_outbox
 SET state = 'pending', coalesced_into = NULL, last_error = ?, attempted_at = NULL, finished_at = NULL,
 	attempt_count = attempt_count - 1, updated_at = ?
 WHERE id = ? AND lower(target_role) = ? AND state = 'attempted' AND attempt_count > 0 AND attempted_at = ?`
-		args = []any{strings.TrimSpace(detail), stamp, id, strings.ToLower(strings.TrimSpace(role)), token}
+		args = []any{detail, stamp, id, role, token}
+		carried = `UPDATE wake_outbox
+SET state = 'pending', coalesced_into = NULL, last_error = ?, attempted_at = NULL, finished_at = NULL,
+	attempt_count = attempt_count - 1, updated_at = ?
+WHERE coalesced_into = ? AND lower(target_role) = ? AND state = 'attempted' AND attempt_count > 0 AND attempted_at = ?`
+		carriedArgs = []any{detail, stamp, id, role, token}
 	}
-	writeCtx, cancel := s.durableWriteContext(ctx, 1)
+	writeCtx, cancel := s.durableWriteContext(ctx, 2)
 	defer cancel()
 	return retryNotificationWrite(writeCtx, func() error {
-		result, err := s.db.ExecContext(writeCtx, query, args...)
+		tx, err := s.db.BeginTx(writeCtx, nil)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = tx.Rollback() }()
+		result, err := tx.ExecContext(writeCtx, query, args...)
 		if err != nil {
 			return err
 		}
@@ -234,7 +311,10 @@ WHERE id = ? AND lower(target_role) = ? AND state = 'attempted' AND attempt_coun
 		if changed != 1 {
 			return ErrHubAttemptStale
 		}
-		return nil
+		if _, err := tx.ExecContext(writeCtx, carried, carriedArgs...); err != nil {
+			return err
+		}
+		return tx.Commit()
 	})
 }
 

@@ -60,6 +60,27 @@ func (f *hubOMPInFlight) take(id int64) (db.WakeOutboxObligation, bool) {
 	return row, ok
 }
 
+// hubOMPClaimBatches splits claimed candidates into wakes. Without coalescing
+// every candidate is its own wake, as before. With it (a coordinator whose
+// routine mail is held, #3239), the candidates of one notification group go
+// out as one wake of up to replyWakeMaxCoalescedItems, like drainGroup's, so
+// a remote coordinator gets one prompt naming every message, not one each.
+func hubOMPClaimBatches(candidates []inboxCandidate, coalesce bool) [][]inboxCandidate {
+	batches := make([][]inboxCandidate, 0, len(candidates))
+	open := make(map[string]int)
+	for _, candidate := range candidates {
+		if coalesce {
+			if index, ok := open[candidate.group]; ok && len(batches[index]) < replyWakeMaxCoalescedItems {
+				batches[index] = append(batches[index], candidate)
+				continue
+			}
+			open[candidate.group] = len(batches)
+		}
+		batches = append(batches, []inboxCandidate{candidate})
+	}
+	return batches
+}
+
 // registerHubOMPEndpoints adds the two-phase delivery a remote omp seat needs
 // (#2710). An omp session is reached only through its machine's local inbox
 // add-on socket, so the client on that machine does what the daemon does for
@@ -74,10 +95,12 @@ func (f *hubOMPInFlight) take(id int64) (db.WakeOutboxObligation, bool) {
 // it to pending with the add-on's reason, for an outcome that proves nothing
 // reached omp. An uncertain receipt is not reported: the row stays attempted
 // and the existing aged-attempt health check surfaces it, so nothing is
-// resent blindly.
+// resent blindly. A batch of a coordinator's held mail is one claimed entry
+// carrying every row of the batch (hubOMPClaimBatches); its outcome decides
+// them all.
 func registerHubOMPEndpoints(handle func(string, hubHandler), store *db.Store) {
 	inFlight := &hubOMPInFlight{}
-	handle("POST /v1/notifications/omp/claim", func(ctx context.Context, caller hub.Caller, _ config.OrgConfig, r *http.Request) (int, any, error) {
+	handle("POST /v1/notifications/omp/claim", func(ctx context.Context, caller hub.Caller, org config.OrgConfig, r *http.Request) (int, any, error) {
 		// max_age_seconds > 0 retires mail that has waited longer than that
 		// instead of delivering it as new work (#2725); a client that sends
 		// none (0) gets every waiting notification, as before.
@@ -96,7 +119,10 @@ func registerHubOMPEndpoints(handle func(string, hubHandler), store *db.Store) {
 			return http.StatusInternalServerError, nil, errors.New("could not record the hub write; nothing was claimed")
 		}
 		var warnings bytes.Buffer
-		candidates, more, err := eligibleInboxRows(ctx, store, caller.Role, false, now, &warnings)
+		// A remote omp seat's claim is its wake, so routine mail to a
+		// coordinator waits here exactly as the daemon holds it (#3239).
+		routine := newRoutineWakePolicy(org, caller.Role)
+		candidates, more, err := eligibleInboxRows(ctx, store, caller.Role, false, routine, now, &warnings)
 		if err != nil {
 			return http.StatusInternalServerError, nil, fmt.Errorf("list pending notifications: %w", err)
 		}
@@ -111,28 +137,38 @@ func registerHubOMPEndpoints(handle func(string, hubHandler), store *db.Store) {
 		if len(candidates) == 0 {
 			return http.StatusOK, map[string]any{"claimed": []hubOMPClaimed{}, "retired": retired, "more": more, "warnings": hubWarnings(warnings)}, nil
 		}
-		ids := make([]int64, len(candidates))
-		for index, candidate := range candidates {
-			ids[index] = candidate.row.ID
+		batches := hubOMPClaimBatches(candidates, routine.window > 0)
+		attempt := db.HubAttemptToken(now)
+		ids := make([][]int64, len(batches))
+		claimed := make([]hubOMPClaimed, len(batches))
+		rows := make([]db.WakeOutboxObligation, len(batches))
+		// Every prompt is built before the claim, so a row that cannot be
+		// rendered leaves the whole claim pending rather than attempted.
+		for index, batch := range batches {
+			members := make([]db.WakeOutboxObligation, len(batch))
+			for member, candidate := range batch {
+				members[member] = candidate.row
+				ids[index] = append(ids[index], candidate.row.ID)
+			}
+			event := batch[0].event
+			if len(members) > 1 {
+				if event, err = wakeOutboxEvent(members, now); err != nil {
+					return http.StatusInternalServerError, nil, fmt.Errorf("build notification %d: %w", members[0].ID, err)
+				}
+			}
+			inboxWakeDetail(members, &event)
+			claimed[index] = hubOMPClaimed{ID: members[0].ID, Attempt: attempt, MessageID: members[0].MessageID,
+				Prompt: eventRuleWakePrompt(batch[0].rule.OnKind, event)}
+			rows[index] = members[0]
 		}
 		// All or nothing: a row taken meanwhile by the daemon or another
 		// client fails the whole batch, which stays pending for the next pass.
-		won, err := store.ClaimWakeOutbox(ctx, ids[0], ids[1:], now)
+		won, err := store.ClaimHubWakeBatches(ctx, ids, now)
 		if err != nil {
 			return http.StatusInternalServerError, nil, fmt.Errorf("claim notifications: %w", err)
 		}
 		if !won {
 			return http.StatusOK, map[string]any{"claimed": []hubOMPClaimed{}, "retired": retired, "more": true, "warnings": hubWarnings(warnings)}, nil
-		}
-		attempt := db.HubAttemptToken(now)
-		claimed := make([]hubOMPClaimed, len(candidates))
-		rows := make([]db.WakeOutboxObligation, len(candidates))
-		for index, candidate := range candidates {
-			event := candidate.event
-			inboxWakeDetail([]db.WakeOutboxObligation{candidate.row}, &event)
-			claimed[index] = hubOMPClaimed{ID: candidate.row.ID, Attempt: attempt, MessageID: candidate.row.MessageID,
-				Prompt: eventRuleWakePrompt(candidate.rule.OnKind, event)}
-			rows[index] = candidate.row
 		}
 		inFlight.put(rows)
 		return http.StatusOK, map[string]any{"claimed": claimed, "retired": retired, "more": more, "warnings": hubWarnings(warnings)}, nil

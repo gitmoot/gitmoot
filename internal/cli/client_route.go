@@ -104,15 +104,24 @@ func runMessageViaHub(home, flagRole string, request messageRequest, jsonOutput 
 			return printMessageResult(stdout, request.action, fromMessageJSON(remote), jsonOutput)
 		case request.action == "reply":
 			var remote messageJSON
+			body := map[string]any{"body": request.args[2]}
+			if request.urgent {
+				// Sent only when set, so an older hub keeps accepting plain replies.
+				body["urgent"] = true
+			}
 			if err := client.Do(ctx, http.MethodPost, fmt.Sprintf("/v1/messages/%d/reply", request.id), role,
-				map[string]string{"body": request.args[2]}, &remote); err != nil {
+				body, &remote); err != nil {
 				return err
 			}
 			return printMessageResult(stdout, request.action, fromMessageJSON(remote), jsonOutput)
 		default: // send
 			var remote messageJSON
+			body := map[string]any{"to": request.args[1], "body": request.args[2], "campaign": request.workflowID}
+			if request.urgent {
+				body["urgent"] = true
+			}
 			if err := client.Do(ctx, http.MethodPost, "/v1/messages", role,
-				map[string]string{"to": request.args[1], "body": request.args[2], "campaign": request.workflowID}, &remote); err != nil {
+				body, &remote); err != nil {
 				return err
 			}
 			return printMessageResult(stdout, request.action, fromMessageJSON(remote), jsonOutput)

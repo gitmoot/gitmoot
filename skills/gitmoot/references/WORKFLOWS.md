@@ -652,3 +652,44 @@ gets none for a message it sent or one sent to it. A name that is not a
 registered role does not stop config from loading: the copy is skipped and the
 daemon logs a warning. Binaries older than this key reject it, so add it only
 after the daemon and the dashboard both run a build that knows it.
+
+### Routine mail to a coordinator arrives as one wake
+
+Every wake costs its recipient a model turn, so routine mail to a coordinator
+(a role other than the owner that some role names as its `parent`) is held and
+delivered together.
+A held message waits, even while the coordinator is idle, until 10 minutes
+after the oldest held one, then all of them go out as one wake that starts
+with their count and every message ID (`5 messages: 701, 702, 703, 704, 705.`)
+and previews each. Ten held messages go out at once without waiting further.
+Each message stays `queued` meanwhile and readable with `gitmoot message show`.
+
+Only a plain `message send` or `reply` from a role outside the recipient's
+parent chain is routine. These never wait, and a batch that contains one goes
+out at once with the held messages in it:
+
+- mail from the recipient's parent, its parent's parent, and the owner;
+- mail sent with `--urgent` (`gitmoot message send jarvis "main is red" --urgent`);
+- `@system` notices, directives, escalations, review verdicts, awaited facts
+  and every other wake kind.
+
+A seat that needs a decision from its coordinator sends `--urgent`.
+
+```toml
+[org]
+wake_coalesce_window = "10m"   # default; "0s" turns holding off
+
+[org.roles."jarvis"]
+wake_coalesce_window = "15m"   # this role's own window; "0s" opts it out,
+                               # and a positive value opts in a non-coordinator
+```
+
+The window must be shorter than `notification_stale_after` (30m by default), so
+held mail is never flagged as waiting too long. A working coordinator already batched
+its mail for two minutes; that hold still applies and the longer of the two
+wins. A remote omp seat's hub claim holds the same mail the same way and hands
+it out as one entry; a sender gets no "waited undelivered" notice while its
+mail is held, only if it is still waiting 3 minutes after the hold ends. Mail
+shown to a Claude or Codex seat by its turn hook, inside a turn it is already
+taking, is not held. Binaries older than this key reject it, so set it only
+after the daemon and the dashboard both run a build that knows it.
