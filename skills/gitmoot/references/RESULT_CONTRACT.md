@@ -192,6 +192,14 @@ A later review closes or continues a finding with these finding keys:
 - `state`: `answered` (checked at this head), `withdrawn` (requires
   `withdraw_reason`), or `superseded`; omitted means still `open`.
 
+A problem checked and found fixed is never reported as a new finding. A
+finding with no state is open even if its title says "resolved", so a
+post-merge review acts on it: a review-p2 issue for a P2, a fix-or-revert
+message for a P0 or P1. The review brief tells reviewers to cite the uid with
+`state: answered`, its `file`, and a `rationale`. If the problem has no
+recorded uid (it never reached the findings ledger), they leave it out of
+findings and say in the summary what they checked.
+
 An `answered` finding counts only with evidence: `"evidence": "executed"` and
 the checks listed in `tests_run`, or, for a static-only review, a `file` plus
 `rationale`. Otherwise the gate keeps it open, and the result checks flag an
