@@ -34,6 +34,7 @@ type deferralNoticeFixture struct {
 	wake     *fakeEventWake
 	snapshot org.Snapshot
 	tick     func(time.Time)
+	home     string
 }
 
 func newDeferralNoticeFixture(t *testing.T, workerPane string) deferralNoticeFixture {
@@ -64,7 +65,7 @@ func newDeferralNoticeFixtureWith(t *testing.T, workerPane string, extra []reply
 	withOrgProvider(t, orgFixtureProvider{snapshot: snapshot})
 	worker := defaultJobWorker(store, io.Discard, home)
 	installReplyWakeProductionSink(t, worker, sink.sink)
-	return deferralNoticeFixture{t: t, store: store, wake: wake, snapshot: snapshot, tick: func(now time.Time) {
+	return deferralNoticeFixture{t: t, store: store, wake: wake, snapshot: snapshot, home: home, tick: func(now time.Time) {
 		t.Helper()
 		runReplyWakeOutboxDrainOnce(context.Background(), store, worker, io.Discard, now, nil)
 	}}

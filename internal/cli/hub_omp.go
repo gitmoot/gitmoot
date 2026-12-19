@@ -77,7 +77,7 @@ func (f *hubOMPInFlight) take(id int64) (db.WakeOutboxObligation, bool) {
 // resent blindly.
 func registerHubOMPEndpoints(handle func(string, hubHandler), store *db.Store) {
 	inFlight := &hubOMPInFlight{}
-	handle("POST /v1/notifications/omp/claim", func(ctx context.Context, caller hub.Caller, _ config.OrgConfig, r *http.Request) (int, any, error) {
+	handle("POST /v1/notifications/omp/claim", func(ctx context.Context, caller hub.Caller, org config.OrgConfig, r *http.Request) (int, any, error) {
 		// max_age_seconds > 0 retires mail that has waited longer than that
 		// instead of delivering it as new work (#2725); a client that sends
 		// none (0) gets every waiting notification, as before.
@@ -96,7 +96,9 @@ func registerHubOMPEndpoints(handle func(string, hubHandler), store *db.Store) {
 			return http.StatusInternalServerError, nil, errors.New("could not record the hub write; nothing was claimed")
 		}
 		var warnings bytes.Buffer
-		candidates, more, err := eligibleInboxRows(ctx, store, caller.Role, false, now, &warnings)
+		// A remote omp seat's claim is its wake, so routine mail to a
+		// coordinator waits here exactly as the daemon holds it (#3239).
+		candidates, more, err := eligibleInboxRows(ctx, store, caller.Role, false, newRoutineWakePolicy(org, caller.Role), now, &warnings)
 		if err != nil {
 			return http.StatusInternalServerError, nil, fmt.Errorf("list pending notifications: %w", err)
 		}

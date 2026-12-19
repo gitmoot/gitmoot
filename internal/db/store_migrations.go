@@ -3688,6 +3688,11 @@ CREATE TABLE pr_status_watch (
 	PRIMARY KEY (repo_full_name, pr_number)
 );
 	`,
+	// #3239: a message its sender marked urgent (`message send|reply
+	// --urgent`) is never held with a coordinator's routine messages.
+	`
+ALTER TABLE messages ADD COLUMN urgent INTEGER NOT NULL DEFAULT 0;
+	`,
 }
 
 // idxWakeOutboxOpenTerm2913 is the WHERE of the partial idx_wake_outbox_open

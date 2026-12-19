@@ -251,6 +251,60 @@ func TestLoadOrgHeldWakeWatcher3136(t *testing.T) {
 	}
 }
 
+// #3239: routine mail is held only for a coordinator (a role some role names
+// as parent), for [org] wake_coalesce_window (default 10m). A role's own value
+// wins: "0s" opts a coordinator out, a positive value opts in any role. The
+// owner never holds (its wakes are Grams), and a window past 1h is refused.
+func TestLoadOrgWakeCoalesceWindow3239(t *testing.T) {
+	paths := PathsForHome(t.TempDir())
+	if err := os.MkdirAll(filepath.Dir(paths.ConfigFile), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	type windows struct{ owner, lead, seat time.Duration }
+	for _, test := range []struct {
+		name, org, lead, seat, wantErr string
+		want                           windows
+	}{
+		{name: "default holds only the coordinator", want: windows{lead: 10 * time.Minute}},
+		{name: "org window", org: "wake_coalesce_window = \"15m\"\n", want: windows{lead: 15 * time.Minute}},
+		{name: "org window off", org: "wake_coalesce_window = \"0s\"\n"},
+		{name: "role opts out", lead: "wake_coalesce_window = \"0s\"\n"},
+		{name: "role opts in", seat: "wake_coalesce_window = \"5m\"\n", want: windows{lead: 10 * time.Minute, seat: 5 * time.Minute}},
+		{name: "role wins over org", org: "wake_coalesce_window = \"0s\"\n", lead: "wake_coalesce_window = \"20m\"\n", want: windows{lead: 20 * time.Minute}},
+		{name: "over an hour refused", org: "wake_coalesce_window = \"61m\"\n", wantErr: "wake_coalesce_window must be between 0s and 1h0m0s"},
+		{name: "negative role refused", lead: "wake_coalesce_window = \"-1m\"\n", wantErr: "org role \"lead\": wake_coalesce_window must be between"},
+		{name: "duplicate refused", org: "wake_coalesce_window = \"1m\"\nwake_coalesce_window = \"2m\"\n", wantErr: "duplicate [org].wake_coalesce_window"},
+		{name: "unparseable refused", org: "wake_coalesce_window = \"soon\"\n", wantErr: "parse [org].wake_coalesce_window"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			body := "[org]\n" + test.org +
+				"[org.roles.\"owner\"]\nscope=[\"*\"]\n" +
+				"[org.roles.\"lead\"]\nscope=[\"*\"]\nparent=\"owner\"\n" + test.lead +
+				"[org.roles.\"seat\"]\nscope=[\"*\"]\nparent=\"lead\"\n" + test.seat
+			if err := os.WriteFile(paths.ConfigFile, []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := LoadOrg(paths)
+			if test.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), test.wantErr) {
+					t.Fatalf("LoadOrg() error = %v, want containing %q", err, test.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := windows{cfg.WakeCoalesceWindowFor("owner"), cfg.WakeCoalesceWindowFor("lead"), cfg.WakeCoalesceWindowFor("seat")}
+			if got != test.want {
+				t.Fatalf("windows (owner, lead, seat) = %+v, want %+v", got, test.want)
+			}
+			if unknown := cfg.WakeCoalesceWindowFor("ghost"); unknown != 0 {
+				t.Fatalf("unregistered role window = %s, want 0", unknown)
+			}
+		})
+	}
+}
+
 func TestLoadOrgRecycleAfterFailsClosed(t *testing.T) {
 	paths := PathsForHome(t.TempDir())
 	if err := os.MkdirAll(filepath.Dir(paths.ConfigFile), 0o700); err != nil {

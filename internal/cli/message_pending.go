@@ -262,7 +262,9 @@ func claimTurnHookRows(ctx context.Context, store *db.Store, role string, reques
 	now := turnHookNow()
 	// A tool-return hook is inside a working turn. Prompt-submit and Stop
 	// hooks are idle boundaries, so they release mail without a batching wait.
-	candidates, more, err := eligibleInboxRows(ctx, store, role, request.event == turnHookPostToolUse, now, stderr)
+	// A turn hook shows mail inside a turn the seat is already taking, so it
+	// wakes nobody and holds no routine mail.
+	candidates, more, err := eligibleInboxRows(ctx, store, role, request.event == turnHookPostToolUse, routineWakePolicy{}, now, stderr)
 	if err != nil || len(candidates) == 0 {
 		return nil, false, err
 	}
@@ -301,11 +303,23 @@ type inboxCandidate struct {
 // eligibleInboxRows returns role's pending inbox rows that the daemon's
 // routing policy would deliver now, at most turnHookMaxItems, and whether more
 // are waiting. Rows that are not mail, are muted, or have no route stay with
-// the daemon. working holds a group back until its coalescing window passes.
-func eligibleInboxRows(ctx context.Context, store *db.Store, role string, working bool, now time.Time, stderr io.Writer) ([]inboxCandidate, bool, error) {
+// the daemon. working holds a group back until its coalescing window passes,
+// and routine holds a group of routine mail until its window passes (#3239).
+func eligibleInboxRows(ctx context.Context, store *db.Store, role string, working bool, routine routineWakePolicy, now time.Time, stderr io.Writer) ([]inboxCandidate, bool, error) {
 	obligations, err := store.ListWakeOutboxObligationsForRole(ctx, role, now)
 	if err != nil || len(obligations.Pending) == 0 {
 		return nil, false, err
+	}
+	var groups map[string][]db.WakeOutboxObligation
+	if routine.window > 0 {
+		groups = make(map[string][]db.WakeOutboxObligation)
+		for _, row := range obligations.Pending {
+			key, err := wakeOutboxGroupKey(row)
+			if err != nil {
+				return nil, false, err
+			}
+			groups[key] = append(groups[key], row)
+		}
 	}
 	rules, err := store.ListEventRules(ctx)
 	if err != nil {
@@ -329,7 +343,7 @@ func eligibleInboxRows(ctx context.Context, store *db.Store, role string, workin
 		if len(matching) == 0 {
 			continue
 		}
-		if working {
+		if working || routine.window > 0 {
 			key, err := wakeOutboxGroupKey(row)
 			if err != nil {
 				return nil, false, err
@@ -340,7 +354,11 @@ func eligibleInboxRows(ctx context.Context, store *db.Store, role string, workin
 				if err != nil {
 					return nil, false, fmt.Errorf("parse notification %d creation time: %w", row.ID, err)
 				}
-				due = !now.Before(createdAt.Add(replyWakeCoalescingWindow))
+				hold := routine.hold(groups[key])
+				if working {
+					hold = max(hold, replyWakeCoalescingWindow)
+				}
+				due = !now.Before(createdAt.Add(hold))
 				dueGroups[key] = due
 			}
 			if !due {

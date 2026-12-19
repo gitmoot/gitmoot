@@ -15,6 +15,15 @@ import (
 // as waiting too long. Configurable through [org].notification_stale_after.
 const DefaultNotificationStaleAfter = 30 * time.Minute
 
+// DefaultWakeCoalesceWindow is how long routine messages to a coordinator wait
+// so that they arrive together as one wake (#3239). Configurable through
+// [org].wake_coalesce_window and per role.
+const DefaultWakeCoalesceWindow = 10 * time.Minute
+
+// MaxWakeCoalesceWindow bounds wake_coalesce_window, so a held routine message
+// is delivered well before notification_stale_after flags it.
+const MaxWakeCoalesceWindow = time.Hour
+
 // OrgRole is one role in the local organization registry. MergeRule is enforced
 // for explicit /gitmoot merge commands and advisory on other paths.
 type OrgRole struct {
@@ -28,6 +37,11 @@ type OrgRole struct {
 	// event-rule wakes.
 	Pane         string
 	RecycleAfter time.Duration
+	// WakeCoalesceWindow is the role's own wake_coalesce_window, which wins
+	// over the [org] one when WakeCoalesceWindowSet: "0s" opts the role out,
+	// and a positive value opts in a role that coordinates nobody.
+	WakeCoalesceWindow    time.Duration
+	WakeCoalesceWindowSet bool
 }
 
 // OrgConfig is the local organization registry. Its fields stay private so the
@@ -41,6 +55,8 @@ type OrgConfig struct {
 	directiveMaxNudges     int
 	notificationStaleAfter time.Duration
 	heldWakeWatcher        string
+	wakeCoalesceWindow     time.Duration
+	wakeCoalesceWindowSet  bool
 	roles                  map[string]OrgRole
 }
 
@@ -98,6 +114,38 @@ func (c OrgConfig) NotificationStaleAfter() time.Duration {
 		return DefaultNotificationStaleAfter
 	}
 	return c.notificationStaleAfter
+}
+
+// WakeCoalesceWindowFor is how long routine messages to role wait before they
+// are delivered together as one wake (#3239); 0 delivers them as they come.
+// The role's own wake_coalesce_window wins. Otherwise a role that coordinates
+// another role gets [org] wake_coalesce_window (default 10m), and every other
+// role, including the owner (whose wakes go out as Grams), gets 0.
+func (c OrgConfig) WakeCoalesceWindowFor(name string) time.Duration {
+	role, ok := c.Role(name)
+	if !ok {
+		return 0
+	}
+	if role.WakeCoalesceWindowSet {
+		return role.WakeCoalesceWindow
+	}
+	if role.Parent == "" || !c.coordinates(role.Name) {
+		return 0
+	}
+	if c.wakeCoalesceWindowSet {
+		return c.wakeCoalesceWindow
+	}
+	return DefaultWakeCoalesceWindow
+}
+
+// coordinates reports whether some role names name as its parent.
+func (c OrgConfig) coordinates(name string) bool {
+	for _, role := range c.roles {
+		if strings.EqualFold(strings.TrimSpace(role.Parent), name) {
+			return true
+		}
+	}
+	return false
 }
 
 // HeldWakeWatcher is the role ([org] held_wake_watcher) that gets a copy of
@@ -211,6 +259,7 @@ func parseOrgContent(content []byte) (OrgConfig, error) {
 	seenDirectiveMaxNudges := false
 	seenNotificationStaleAfter := false
 	seenHeldWakeWatcher := false
+	seenWakeCoalesceWindow := false
 	current := ""
 	inOrg := false
 	lines := strings.Split(string(content), "\n")
@@ -361,12 +410,22 @@ func parseOrgContent(content []byte) (OrgConfig, error) {
 					return OrgConfig{}, fmt.Errorf("org held_wake_watcher %q is not a role name", v)
 				}
 				cfg.heldWakeWatcher = v
+			case "wake_coalesce_window":
+				if seenWakeCoalesceWindow {
+					return OrgConfig{}, fmt.Errorf("duplicate [org].wake_coalesce_window")
+				}
+				seenWakeCoalesceWindow = true
+				v, err := parseOrgDuration(value)
+				if err != nil {
+					return OrgConfig{}, fmt.Errorf("parse [org].wake_coalesce_window: %w", err)
+				}
+				cfg.wakeCoalesceWindow, cfg.wakeCoalesceWindowSet = v, true
 			default:
 				return OrgConfig{}, fmt.Errorf("unknown [org] field %q", key)
 			}
 			continue
 		}
-		if key != "display_name" && key != "parent" && key != "scope" && key != "merge_rule" && key != "pane" && key != "model" && key != "recycle_after" {
+		if key != "display_name" && key != "parent" && key != "scope" && key != "merge_rule" && key != "pane" && key != "model" && key != "recycle_after" && key != "wake_coalesce_window" {
 			return OrgConfig{}, fmt.Errorf("unknown field %q for org role %q", key, current)
 		}
 		if roleFields[current][key] {
@@ -431,6 +490,12 @@ func parseOrgContent(content []byte) (OrgConfig, error) {
 				return OrgConfig{}, fmt.Errorf("org role %q: parse recycle_after: %w", current, err)
 			}
 			role.RecycleAfter = v
+		case "wake_coalesce_window":
+			v, err := parseOrgDuration(value)
+			if err != nil {
+				return OrgConfig{}, fmt.Errorf("org role %q: parse wake_coalesce_window: %w", current, err)
+			}
+			role.WakeCoalesceWindow, role.WakeCoalesceWindowSet = v, true
 		}
 		cfg.roles[current] = role
 	}
@@ -558,6 +623,9 @@ func ValidateOrg(cfg OrgConfig) error {
 	if cfg.notificationStaleAfter < 0 {
 		return fmt.Errorf("org notification_stale_after must not be negative")
 	}
+	if cfg.wakeCoalesceWindow < 0 || cfg.wakeCoalesceWindow > MaxWakeCoalesceWindow {
+		return fmt.Errorf("org wake_coalesce_window must be between 0s and %s", MaxWakeCoalesceWindow)
+	}
 	// Validate in sorted, structural passes so malformed registries return the
 	// same error regardless of Go map iteration order. Root naming deliberately
 	// precedes parent-reference checks, matching the retired Registry validator.
@@ -584,6 +652,9 @@ func ValidateOrg(cfg OrgConfig) error {
 		}
 		if role.RecycleAfter < 0 {
 			return fmt.Errorf("org role %q: recycle_after must not be negative", name)
+		}
+		if role.WakeCoalesceWindow < 0 || role.WakeCoalesceWindow > MaxWakeCoalesceWindow {
+			return fmt.Errorf("org role %q: wake_coalesce_window must be between 0s and %s", name, MaxWakeCoalesceWindow)
 		}
 		seenScope := map[string]bool{}
 		for _, scope := range role.Scope {

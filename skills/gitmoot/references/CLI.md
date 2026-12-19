@@ -551,10 +551,10 @@ Usage of key path:
 
 ```text
 Usage:
-  gitmoot message send ROLE "TEXT" [--campaign LABEL] [--role ROLE] [--json] [--home DIR]
+  gitmoot message send ROLE "TEXT" [--urgent] [--campaign LABEL] [--role ROLE] [--json] [--home DIR]
   gitmoot message inbox [--before ID] [--limit 20] [--role ROLE] [--json] [--home DIR]
   gitmoot message show ID [--thread] [--before ID] [--limit 20] [--role ROLE] [--json] [--home DIR]
-  gitmoot message reply ID "TEXT" [--role ROLE] [--json] [--home DIR]
+  gitmoot message reply ID "TEXT" [--urgent] [--role ROLE] [--json] [--home DIR]
   gitmoot message escalate [--campaign LABEL] [--to ROLE] [--repo OWNER/REPO] [--role ROLE] [--json] [--home DIR] "QUESTION"
   gitmoot message resolve ID [--answer TEXT | --note ID] [--role ROLE] [--json] [--home DIR]
   gitmoot message pending --claim --hook UserPromptSubmit|PostToolUse|Stop --runtime claude|codex
@@ -567,6 +567,8 @@ Message text that is a single flag-like word, such as --help or -x, is refused.
 Sender defaults to GITMOOT_ORG_ROLE, then the current registered Herdr pane.
 --role is an operator attribution override, not an authentication credential.
 Saved mail, notification submission, reading and task completion are separate facts.
+A coordinator's routine mail waits up to [org] wake_coalesce_window (default 10m) and arrives
+as one wake; --urgent wakes the recipient at once. Mail from the recipient's parent chain never waits.
 Escalations track decisions; directives retain issuer and recipient authority checks.
 ```
 
@@ -600,6 +602,8 @@ Message text that is a single flag-like word, such as --help or -x, is refused.
 Sender defaults to GITMOOT_ORG_ROLE, then the current registered Herdr pane.
 --role is an operator attribution override, not an authentication credential.
 Saved mail, notification submission, reading and task completion are separate facts.
+A coordinator's routine mail waits up to [org] wake_coalesce_window (default 10m) and arrives
+as one wake; --urgent wakes the recipient at once. Mail from the recipient's parent chain never waits.
 Escalations track decisions; directives retain issuer and recipient authority checks.
 ```
 
@@ -616,6 +620,8 @@ Message text that is a single flag-like word, such as --help or -x, is refused.
 Sender defaults to GITMOOT_ORG_ROLE, then the current registered Herdr pane.
 --role is an operator attribution override, not an authentication credential.
 Saved mail, notification submission, reading and task completion are separate facts.
+A coordinator's routine mail waits up to [org] wake_coalesce_window (default 10m) and arrives
+as one wake; --urgent wakes the recipient at once. Mail from the recipient's parent chain never waits.
 Escalations track decisions; directives retain issuer and recipient authority checks.
 ```
 
@@ -635,7 +641,7 @@ reported on stderr only.
 
 ```text
 Usage:
-  gitmoot message reply ID "TEXT" [--role ROLE] [--json] [--home DIR]
+  gitmoot message reply ID "TEXT" [--urgent] [--role ROLE] [--json] [--home DIR]
 
 Messages are durable ordinary conversation between registered fleet roles.
 No campaign, run, subscription or acknowledgment is required. Flags follow positional arguments.
@@ -644,6 +650,8 @@ Message text that is a single flag-like word, such as --help or -x, is refused.
 Sender defaults to GITMOOT_ORG_ROLE, then the current registered Herdr pane.
 --role is an operator attribution override, not an authentication credential.
 Saved mail, notification submission, reading and task completion are separate facts.
+A coordinator's routine mail waits up to [org] wake_coalesce_window (default 10m) and arrives
+as one wake; --urgent wakes the recipient at once. Mail from the recipient's parent chain never waits.
 Escalations track decisions; directives retain issuer and recipient authority checks.
 ```
 
@@ -660,6 +668,8 @@ Message text that is a single flag-like word, such as --help or -x, is refused.
 Sender defaults to GITMOOT_ORG_ROLE, then the current registered Herdr pane.
 --role is an operator attribution override, not an authentication credential.
 Saved mail, notification submission, reading and task completion are separate facts.
+A coordinator's routine mail waits up to [org] wake_coalesce_window (default 10m) and arrives
+as one wake; --urgent wakes the recipient at once. Mail from the recipient's parent chain never waits.
 Escalations track decisions; directives retain issuer and recipient authority checks.
 ```
 
@@ -667,7 +677,7 @@ Escalations track decisions; directives retain issuer and recipient authority ch
 
 ```text
 Usage:
-  gitmoot message send ROLE "TEXT" [--campaign LABEL] [--role ROLE] [--json] [--home DIR]
+  gitmoot message send ROLE "TEXT" [--urgent] [--campaign LABEL] [--role ROLE] [--json] [--home DIR]
 
 Messages are durable ordinary conversation between registered fleet roles.
 No campaign, run, subscription or acknowledgment is required. Flags follow positional arguments.
@@ -676,6 +686,8 @@ Message text that is a single flag-like word, such as --help or -x, is refused.
 Sender defaults to GITMOOT_ORG_ROLE, then the current registered Herdr pane.
 --role is an operator attribution override, not an authentication credential.
 Saved mail, notification submission, reading and task completion are separate facts.
+A coordinator's routine mail waits up to [org] wake_coalesce_window (default 10m) and arrives
+as one wake; --urgent wakes the recipient at once. Mail from the recipient's parent chain never waits.
 Escalations track decisions; directives retain issuer and recipient authority checks.
 ```
 
@@ -692,6 +704,8 @@ Message text that is a single flag-like word, such as --help or -x, is refused.
 Sender defaults to GITMOOT_ORG_ROLE, then the current registered Herdr pane.
 --role is an operator attribution override, not an authentication credential.
 Saved mail, notification submission, reading and task completion are separate facts.
+A coordinator's routine mail waits up to [org] wake_coalesce_window (default 10m) and arrives
+as one wake; --urgent wakes the recipient at once. Mail from the recipient's parent chain never waits.
 Escalations track decisions; directives retain issuer and recipient authority checks.
 ```
 

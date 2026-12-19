@@ -59,6 +59,9 @@ type messageRecipientStatus struct {
 	// nothing, so a value that went stale mid-pass costs one pass of delay and
 	// never a stale deferral reason or sender notice.
 	skipRestOfPass bool
+	// routine is the recipient's routine-mail hold (#3239), read from the same
+	// org config as the rest of this status.
+	routine routineWakePolicy
 }
 
 // Check before claiming. A recipient's activity controls batching, while
@@ -84,7 +87,7 @@ func messageRecipientReadiness(home string) func(context.Context, string) (messa
 		if !ok || binding.PaneID == "" || binding.Ambiguous {
 			return messageRecipientStatus{reason: messageRecipientUnboundReason}, nil
 		}
-		status := messageRecipientStatus{state: snapshot.States[role.Name].State}
+		status := messageRecipientStatus{state: snapshot.States[role.Name].State, routine: newRoutineWakePolicy(cfg, role.Name)}
 		if _, _, remote := cockpit.RemoteBinding(role.Pane); remote {
 			// Never typed into a remote pane: the message waits, visibly, for that machine's client.
 			status.reason = cockpit.NotificationRemotePending
