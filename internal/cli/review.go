@@ -1773,7 +1773,7 @@ func reviewRouterInstructions(purpose, repo string, pullRequest int, head string
 	// for every fix it confirmed.
 	return fmt.Sprintf(`Independent review-only assessment of %s pull request #%d at exact head %s.
 %s
-%s %s Answer every prior finding recorded for this pull request. A problem you checked and found fixed at this head is never a new finding: when it has a finding uid, cite it verbatim as continues_uid with "state":"answered"; otherwise leave it out of findings and say in the summary what you checked. Every finding without a state is an open problem at this head. Do not edit files, implement or apply fixes, merge, deploy, or perform live-service actions.`, repo, pullRequest, head, focus, diffScope, evidence)
+%s %s Answer every prior finding recorded for this pull request. A problem you checked and found fixed at this head is never a new finding: when it has a recorded finding uid, cite it verbatim as continues_uid with "state":"answered", its file, and a rationale saying how you confirmed the fix; otherwise leave it out of findings and say in the summary what you checked. Every finding without a state is an open problem at this head. Do not edit files, implement or apply fixes, merge, deploy, or perform live-service actions.`, repo, pullRequest, head, focus, diffScope, evidence)
 }
 
 func printReviewRequestOutput(w io.Writer, output reviewRequestOutput) {
