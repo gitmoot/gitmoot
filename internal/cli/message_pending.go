@@ -298,6 +298,9 @@ type inboxCandidate struct {
 	row   db.WakeOutboxObligation
 	event events.Event
 	rule  db.EventRule
+	// group is the row's wakeOutboxGroupKey, set only when eligibleInboxRows
+	// holds groups (a working seat or a routine-mail hold).
+	group string
 }
 
 // eligibleInboxRows returns role's pending inbox rows that the daemon's
@@ -310,24 +313,13 @@ func eligibleInboxRows(ctx context.Context, store *db.Store, role string, workin
 	if err != nil || len(obligations.Pending) == 0 {
 		return nil, false, err
 	}
-	var groups map[string][]db.WakeOutboxObligation
-	if routine.window > 0 {
-		groups = make(map[string][]db.WakeOutboxObligation)
-		for _, row := range obligations.Pending {
-			key, err := wakeOutboxGroupKey(row)
-			if err != nil {
-				return nil, false, err
-			}
-			groups[key] = append(groups[key], row)
-		}
-	}
 	rules, err := store.ListEventRules(ctx)
 	if err != nil {
 		return nil, false, fmt.Errorf("list event rules: %w", err)
 	}
-	eligible := make([]inboxCandidate, 0, len(obligations.Pending))
-	more := false
-	dueGroups := make(map[string]bool)
+	grouped := working || routine.window > 0
+	routed := make([]inboxCandidate, 0, len(obligations.Pending))
+	groups := make(map[string][]db.WakeOutboxObligation)
 	for _, row := range obligations.Pending {
 		if row.MessageID == 0 {
 			// Only mail the agent can open is shown; anything else stays with
@@ -343,23 +335,34 @@ func eligibleInboxRows(ctx context.Context, store *db.Store, role string, workin
 		if len(matching) == 0 {
 			continue
 		}
-		if working || routine.window > 0 {
-			key, err := wakeOutboxGroupKey(row)
-			if err != nil {
+		candidate := inboxCandidate{row: row, event: event, rule: matching[0]}
+		if grouped {
+			if candidate.group, err = wakeOutboxGroupKey(row); err != nil {
 				return nil, false, err
 			}
-			due, seen := dueGroups[key]
+			groups[candidate.group] = append(groups[candidate.group], row)
+		}
+		routed = append(routed, candidate)
+	}
+	eligible := make([]inboxCandidate, 0, len(routed))
+	more := false
+	dueGroups := make(map[string]bool)
+	for _, candidate := range routed {
+		if grouped {
+			due, seen := dueGroups[candidate.group]
 			if !seen {
-				createdAt, err := time.Parse(time.RFC3339Nano, row.CreatedAt)
+				// The group's oldest row anchors its hold, as in drainGroup.
+				oldest := groups[candidate.group][0]
+				createdAt, err := time.Parse(time.RFC3339Nano, oldest.CreatedAt)
 				if err != nil {
-					return nil, false, fmt.Errorf("parse notification %d creation time: %w", row.ID, err)
+					return nil, false, fmt.Errorf("parse notification %d creation time: %w", oldest.ID, err)
 				}
-				hold := routine.hold(groups[key])
+				hold := routine.hold(groups[candidate.group])
 				if working {
 					hold = max(hold, replyWakeCoalescingWindow)
 				}
 				due = !now.Before(createdAt.Add(hold))
-				dueGroups[key] = due
+				dueGroups[candidate.group] = due
 			}
 			if !due {
 				continue
@@ -369,7 +372,7 @@ func eligibleInboxRows(ctx context.Context, store *db.Store, role string, workin
 			more = true
 			break
 		}
-		eligible = append(eligible, inboxCandidate{row: row, event: event, rule: matching[0]})
+		eligible = append(eligible, candidate)
 	}
 	return eligible, more, nil
 }

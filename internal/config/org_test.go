@@ -254,7 +254,8 @@ func TestLoadOrgHeldWakeWatcher3136(t *testing.T) {
 // #3239: routine mail is held only for a coordinator (a role some role names
 // as parent), for [org] wake_coalesce_window (default 10m). A role's own value
 // wins: "0s" opts a coordinator out, a positive value opts in any role. The
-// owner never holds (its wakes are Grams), and a window past 1h is refused.
+// owner never holds (its wakes are Grams), and a window that is not shorter
+// than notification_stale_after (30m by default) is refused.
 func TestLoadOrgWakeCoalesceWindow3239(t *testing.T) {
 	paths := PathsForHome(t.TempDir())
 	if err := os.MkdirAll(filepath.Dir(paths.ConfigFile), 0o700); err != nil {
@@ -271,8 +272,10 @@ func TestLoadOrgWakeCoalesceWindow3239(t *testing.T) {
 		{name: "role opts out", lead: "wake_coalesce_window = \"0s\"\n"},
 		{name: "role opts in", seat: "wake_coalesce_window = \"5m\"\n", want: windows{lead: 10 * time.Minute, seat: 5 * time.Minute}},
 		{name: "role wins over org", org: "wake_coalesce_window = \"0s\"\n", lead: "wake_coalesce_window = \"20m\"\n", want: windows{lead: 20 * time.Minute}},
-		{name: "over an hour refused", org: "wake_coalesce_window = \"61m\"\n", wantErr: "wake_coalesce_window must be between 0s and 1h0m0s"},
-		{name: "negative role refused", lead: "wake_coalesce_window = \"-1m\"\n", wantErr: "org role \"lead\": wake_coalesce_window must be between"},
+		{name: "stale-after or longer refused", org: "wake_coalesce_window = \"30m\"\n", wantErr: "shorter than notification_stale_after (30m0s)"},
+		{name: "raised stale-after admits it", org: "notification_stale_after = \"1h\"\nwake_coalesce_window = \"45m\"\n", want: windows{lead: 45 * time.Minute}},
+		{name: "role at stale-after refused", lead: "wake_coalesce_window = \"30m\"\n", wantErr: "org role \"lead\": wake_coalesce_window must be at least 0s and shorter than notification_stale_after"},
+		{name: "negative role refused", lead: "wake_coalesce_window = \"-1m\"\n", wantErr: "org role \"lead\": wake_coalesce_window must be at least 0s"},
 		{name: "duplicate refused", org: "wake_coalesce_window = \"1m\"\nwake_coalesce_window = \"2m\"\n", wantErr: "duplicate [org].wake_coalesce_window"},
 		{name: "unparseable refused", org: "wake_coalesce_window = \"soon\"\n", wantErr: "parse [org].wake_coalesce_window"},
 	} {

@@ -684,9 +684,12 @@ wake_coalesce_window = "15m"   # this role's own window; "0s" opts it out,
                                # and a positive value opts in a non-coordinator
 ```
 
-The window must be between `0s` and `1h`. A working coordinator already batched
+The window must be shorter than `notification_stale_after` (30m by default), so
+held mail is never flagged as waiting too long. A working coordinator already batched
 its mail for two minutes; that hold still applies and the longer of the two
-wins. A remote omp seat's hub claim holds the same mail the same way. Mail
+wins. A remote omp seat's hub claim holds the same mail the same way and hands
+it out as one entry; a sender gets no "waited undelivered" notice while its
+mail is held, only if it is still waiting 3 minutes after the hold ends. Mail
 shown to a Claude or Codex seat by its turn hook, inside a turn it is already
 taking, is not held. Binaries older than this key reject it, so set it only
 after the daemon and the dashboard both run a build that knows it.

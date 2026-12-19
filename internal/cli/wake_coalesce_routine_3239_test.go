@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -62,10 +63,16 @@ func requireOneWakeCarrying(t *testing.T, f deferralNoticeFixture, messages []db
 
 // #3239: a remote omp seat's hub claim is its wake, so routine mail to a
 // coordinator (gitmoot coordinates gm-omp-nag) is not handed out inside the
-// window, and is handed out once it passes.
+// window. Once it passes, the held messages are ONE claimed entry whose prompt
+// names them all, and the outcome the client reports for that entry decides
+// every message it carries: deferred returns them all to pending, delivered
+// finishes them all.
 func TestHubOMPClaimHoldsRoutineMailToACoordinator3239(t *testing.T) {
 	home := messageTestHome(t)
-	routine := sendTestMessage(t, home, "gm-omp-nag", "gitmoot", "hourly report: nothing to act on")
+	var sent []int64
+	for index := range 3 {
+		sent = append(sent, sendTestMessage(t, home, "gm-omp-nag", "gitmoot", fmt.Sprintf("hourly report %d: nothing to act on", index)))
+	}
 	original := turnHookNow
 	t.Cleanup(func() { turnHookNow = original })
 
@@ -75,8 +82,65 @@ func TestHubOMPClaimHoldsRoutineMailToACoordinator3239(t *testing.T) {
 	}
 
 	turnHookNow = func() time.Time { return time.Now().Add(config.DefaultWakeCoalesceWindow + time.Minute) }
-	if claimed := hubOMPClaim(t, coordinator, base); len(claimed) != 1 || claimed[0].MessageID != routine {
-		t.Fatalf("claimed after the window = %+v, want message %d", claimed, routine)
+	claimed := hubOMPClaim(t, coordinator, base)
+	want := fmt.Sprintf("3 messages: %d, %d, %d.", sent[0], sent[1], sent[2])
+	if len(claimed) != 1 || claimed[0].MessageID != sent[0] || !strings.Contains(claimed[0].Prompt, want) {
+		t.Fatalf("claimed after the window = %+v, want one entry naming %q", claimed, want)
+	}
+
+	finish := func(entry hubOMPClaimed, outcome string) {
+		t.Helper()
+		if status, body := hubCall(t, coordinator, http.MethodPost, base+"/v1/notifications/omp/finish", "",
+			fmt.Sprintf(`{"id":%d,"attempt":%q,"outcome":%q,"reason":"omp inbox add-on not listening"}`, entry.ID, entry.Attempt, outcome)); status != http.StatusOK {
+			t.Fatalf("%s: %d %s", outcome, status, body)
+		}
+	}
+	states := func() []string {
+		receipts := turnHookWakeReceipts(t, home, "gitmoot")
+		out := make([]string, len(sent))
+		for index, id := range sent {
+			out[index], _, _ = strings.Cut(receipts[fmt.Sprint(id)], "|")
+		}
+		return out
+	}
+
+	finish(claimed[0], "deferred")
+	if got := states(); strings.Join(got, ",") != "pending,pending,pending" {
+		t.Fatalf("after a deferred outcome = %v, want every carried message pending", got)
+	}
+	claimed = hubOMPClaim(t, coordinator, base)
+	if len(claimed) != 1 || !strings.Contains(claimed[0].Prompt, want) {
+		t.Fatalf("reclaim after defer = %+v, want the same one entry", claimed)
+	}
+	finish(claimed[0], "delivered")
+	if got := states(); strings.Join(got, ",") != "delivered,superseded,superseded" {
+		t.Fatalf("after a delivered outcome = %v, want delivered and the rest carried by it", got)
+	}
+	if shown := showTestMessage(t, home, "gitmoot", sent[2]); shown.Status != "submitted" {
+		t.Fatalf("carried message status = %q, want submitted", shown.Status)
+	}
+}
+
+// #3239: routine mail held for a coordinator bound to a remote agent waits
+// for that machine's client, deferred as remote. Its sender is not told the
+// message "waited undelivered" while the hold lasts; only if it is still
+// waiting three minutes after the hold ends.
+func TestHeldRoutineMailEarnsNoDeferralNoticeUntilItsHoldEnds3239(t *testing.T) {
+	f := newDeferralNoticeFixtureWith(t, "agent:hetzner2/gm-remote", nil, routineWakeOrg)
+	f.bindWorker()
+	message, createdAt := f.sendViaCLI("seat", "worker", "hourly stock report")
+	for _, at := range []time.Duration{time.Second, 4 * time.Minute, 9 * time.Minute, 12 * time.Minute} {
+		f.tick(createdAt.Add(at))
+		if notices := f.notices(); len(notices) != 0 {
+			t.Fatalf("notices at +%s = %+v, want none while held", at, notices)
+		}
+	}
+	if row := f.wakeRow(message); row.state != db.WakeOutboxStatePending {
+		t.Fatalf("held row = %+v, want pending", row)
+	}
+	f.tick(createdAt.Add(14 * time.Minute))
+	if notices := f.notices(); len(notices) != 1 || notices[0].Recipient != "seat" {
+		t.Fatalf("notices 4m after the hold = %+v, want one to the sender", notices)
 	}
 }
 

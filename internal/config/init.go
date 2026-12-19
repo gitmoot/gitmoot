@@ -435,7 +435,8 @@ max_consecutive_missed_wakes = 0
 # to this long and arrive together as one wake. Messages from the recipient's
 # own parent chain, --urgent messages, @system notices and every non-message
 # wake (directives, verdicts, escalations) never wait. Per role:
-# [org.roles."x"] wake_coalesce_window = "0s" opts out, "15m" opts in. Max 1h.
+# [org.roles."x"] wake_coalesce_window = "0s" opts out, "15m" opts in. Must be
+# shorter than notification_stale_after.
 # wake_coalesce_window = "10m"
 # [org.roles."owner"]
 # scope = ["*"]

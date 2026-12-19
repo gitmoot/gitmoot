@@ -18,11 +18,9 @@ const DefaultNotificationStaleAfter = 30 * time.Minute
 // DefaultWakeCoalesceWindow is how long routine messages to a coordinator wait
 // so that they arrive together as one wake (#3239). Configurable through
 // [org].wake_coalesce_window and per role.
+// It must be shorter than notification_stale_after, so that a held routine
+// message is delivered before it is flagged as waiting too long.
 const DefaultWakeCoalesceWindow = 10 * time.Minute
-
-// MaxWakeCoalesceWindow bounds wake_coalesce_window, so a held routine message
-// is delivered well before notification_stale_after flags it.
-const MaxWakeCoalesceWindow = time.Hour
 
 // OrgRole is one role in the local organization registry. MergeRule is enforced
 // for explicit /gitmoot merge commands and advisory on other paths.
@@ -623,8 +621,8 @@ func ValidateOrg(cfg OrgConfig) error {
 	if cfg.notificationStaleAfter < 0 {
 		return fmt.Errorf("org notification_stale_after must not be negative")
 	}
-	if cfg.wakeCoalesceWindow < 0 || cfg.wakeCoalesceWindow > MaxWakeCoalesceWindow {
-		return fmt.Errorf("org wake_coalesce_window must be between 0s and %s", MaxWakeCoalesceWindow)
+	if cfg.wakeCoalesceWindow < 0 || cfg.wakeCoalesceWindow >= cfg.NotificationStaleAfter() {
+		return fmt.Errorf("org wake_coalesce_window must be at least 0s and shorter than notification_stale_after (%s)", cfg.NotificationStaleAfter())
 	}
 	// Validate in sorted, structural passes so malformed registries return the
 	// same error regardless of Go map iteration order. Root naming deliberately
@@ -653,8 +651,8 @@ func ValidateOrg(cfg OrgConfig) error {
 		if role.RecycleAfter < 0 {
 			return fmt.Errorf("org role %q: recycle_after must not be negative", name)
 		}
-		if role.WakeCoalesceWindow < 0 || role.WakeCoalesceWindow > MaxWakeCoalesceWindow {
-			return fmt.Errorf("org role %q: wake_coalesce_window must be between 0s and %s", name, MaxWakeCoalesceWindow)
+		if role.WakeCoalesceWindow < 0 || role.WakeCoalesceWindow >= cfg.NotificationStaleAfter() {
+			return fmt.Errorf("org role %q: wake_coalesce_window must be at least 0s and shorter than notification_stale_after (%s)", name, cfg.NotificationStaleAfter())
 		}
 		seenScope := map[string]bool{}
 		for _, scope := range role.Scope {

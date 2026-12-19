@@ -940,6 +940,11 @@ func classifyWakeOutboxObligations(
 	routes := make([]db.EventRuleRoute, 0, len(obligations.Pending))
 	seenRoutes := make(map[string]struct{})
 	groupCreated := make(map[string]time.Time)
+	// The routine hold is decided per group batch, as drainGroup decides it.
+	groupBatches, err := wakeOutboxGroupBatches(obligations.Pending)
+	if err != nil {
+		return replyWakeOutboxHealth{}, err
+	}
 	recipientStates := known
 	if recipientStates == nil {
 		recipientStates = make(map[string]messageRecipientStatus)
@@ -986,7 +991,7 @@ func classifyWakeOutboxObligations(
 						rowHold = 0
 					}
 					if status.reason == "" {
-						rowHold = max(rowHold, status.routine.hold([]db.WakeOutboxObligation{obligation}))
+						rowHold = max(rowHold, status.routine.hold(groupBatches[key]))
 					}
 				}
 			}

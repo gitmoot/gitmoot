@@ -416,10 +416,31 @@ func noticeDeferredMessages(
 		slog.Warn("message deferral notice: load org registry", "error", err)
 		return
 	}
+	// Routine mail a coordinator holds on purpose is not late (#3239): its
+	// notice clock starts when the hold ends, as a remote coordinator's client
+	// only claims it then.
+	recipients := make(map[string]bool, len(owed))
+	for _, notice := range owed {
+		recipients[strings.ToLower(strings.TrimSpace(notice.row.TargetRole))] = true
+	}
+	var mail []db.WakeOutboxObligation
+	for _, row := range pending {
+		if row.MessageID > 0 && row.SourceKind == db.WakeOutboxSourceWorkflowNote && recipients[strings.ToLower(strings.TrimSpace(row.TargetRole))] {
+			mail = append(mail, row)
+		}
+	}
+	heldUntil, err := routineHeldUntil(mail, func(role string) routineWakePolicy { return newRoutineWakePolicy(cfg, role) })
+	if err != nil {
+		slog.Warn("message deferral notice: routine mail hold", "error", err)
+		return
+	}
 	rawWatcher := cfg.HeldWakeWatcher()
 	watcher := ""
 	watcherResolved := false
 	for _, notice := range owed {
+		if until, held := heldUntil[notice.row.ID]; held && !now.After(until.Add(messageDeferralNoticeAfter)) {
+			continue
+		}
 		sender := strings.TrimSpace(notice.row.MessageSender)
 		if _, registered := cfg.Role(sender); !registered {
 			continue
