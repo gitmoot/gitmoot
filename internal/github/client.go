@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/url"
 	"os"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -2435,7 +2436,9 @@ func (c *GhClient) runRequest(ctx context.Context, mutate bool, conditional bool
 		if isSecondaryRateLimit(result) {
 			sawSecondary = true
 		}
-		if !isRateLimit(result) || attempt == retries {
+		// A 5xx carrying Retry-After is not a rate limit (#3246), but the
+		// server asked for a retry, so the retry keeps its old signature.
+		if !(isRateLimit(result) || carriesRetryAfter(result)) || attempt == retries {
 			break
 		}
 		if sleepErr := c.sleep(ctx, time.Duration(attempt+1)*time.Second); sleepErr != nil {
@@ -2453,7 +2456,12 @@ func (c *GhClient) runRequest(ctx context.Context, mutate bool, conditional bool
 		// failure can be classified as network_outage and short-backoff deferred.
 		// Non-outage failures (and every failure's exact text) are untouched, and
 		// best-effort callers that swallow the error are byte-identical.
-		failure := classifyTransientError(result, commandError(result, err))
+		failure := commandError(result, err)
+		if isServerError(result) {
+			// #3246: say what a 5xx is, so nobody reads it as a quota problem.
+			failure = fmt.Errorf("%w; GitHub server error, retry shortly", failure)
+		}
+		failure = classifyTransientError(result, failure)
 		// #1994: A PRIMARY rate limit reaches the operator with its RESET, because
 		// the reset decides whether waiting or re-dispatching is correct and the
 		// bare message decides nothing. Scoped to the primary class deliberately:
@@ -2465,8 +2473,12 @@ func (c *GhClient) runRequest(ctx context.Context, mutate bool, conditional bool
 		// It WRAPS, so the original text and the TransientError marker both
 		// survive, and it is best effort: a probe that cannot answer leaves the
 		// failure exactly as it was.
+		//
+		// A probe whose headers show quota left proves the refusal was not
+		// primary exhaustion (#3246: a 503 with 4930/5000 remaining was
+		// reported as "exhausted"), so only an empty bucket earns the wrap.
 		if isRateLimit(result) && !sawSecondary {
-			if window, ok := c.rateLimitWindowForRequest(ctx, runner, args); ok {
+			if window, ok := c.rateLimitWindowForRequest(ctx, runner, args); ok && (!window.RemainingKnown || window.Remaining == 0) {
 				return result, &RateLimitError{Window: window, Err: failure}
 			}
 		}
@@ -2621,9 +2633,25 @@ func isRateLimit(result subprocess.Result) bool {
 	return isRateLimitText(result.Stdout + "\n" + result.Stderr)
 }
 
+// isRateLimitText reports a rate-limit signature. Retry-After alone counts only
+// when the response is not a 5xx: GitHub sends it with a 503 too, and a server
+// error is not a rate limit (#3246).
 func isRateLimitText(text string) bool {
 	text = strings.ToLower(text)
-	return strings.Contains(text, "rate limit") || strings.Contains(text, "retry-after") || strings.Contains(text, "http 429")
+	return strings.Contains(text, "rate limit") || strings.Contains(text, "http 429") ||
+		(strings.Contains(text, "retry-after") && !serverErrorPattern.MatchString(text))
+}
+
+// serverErrorPattern matches the HTTP 5xx status gh prints for a GitHub server
+// error, as "(HTTP 503)" in an error or "HTTP/2.0 503" in -i output.
+var serverErrorPattern = regexp.MustCompile(`(?i)\bhttp(?:/[\d.]+)? 5\d\d\b`)
+
+func carriesRetryAfter(result subprocess.Result) bool {
+	return strings.Contains(strings.ToLower(result.Stdout+"\n"+result.Stderr), "retry-after")
+}
+
+func isServerError(result subprocess.Result) bool {
+	return serverErrorPattern.MatchString(result.Stdout + "\n" + result.Stderr)
 }
 
 func isNotFound(result subprocess.Result) bool {

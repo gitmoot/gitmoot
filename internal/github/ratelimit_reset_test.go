@@ -142,6 +142,83 @@ func TestNonRateLimitFailureIsUnchanged(t *testing.T) {
 	}
 }
 
+// A 503 the way GitHub sent it to potato-api#438/#439 at 2026-12-20T11:30Z
+// (#3246): a server error with Retry-After, while the core bucket still had
+// 4930 of 5000 requests.
+const server503Headers = `HTTP/2.0 503 Service Unavailable
+Retry-After: 1
+X-Ratelimit-Limit: 5000
+X-Ratelimit-Remaining: 4930
+X-Ratelimit-Reset: 1797771234
+X-Ratelimit-Resource: core
+
+`
+
+// TestServerErrorWithQuotaLeftIsNotExhaustion is #3246: a GitHub 503 carrying
+// Retry-After was classified as a rate limit, probed, and reported as "core
+// rate limit exhausted (4930/5000 remaining) ... waiting is the only remedy".
+// It is a server error: retried as the server asked, then reported as one.
+// The plain read sees the status in gh's error text; a conditional read sees
+// the response headers on the request itself.
+func TestServerErrorWithQuotaLeftIsNotExhaustion(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		conditional bool
+		failure     subprocess.Result
+	}{
+		{"plain read", false, subprocess.Result{Stderr: "gh: Service Unavailable (HTTP 503)\nRetry-After: 1"}},
+		{"conditional read", true, subprocess.Result{Stdout: server503Headers}},
+		{"retry-after zero", false, subprocess.Result{Stderr: "gh: Service Unavailable (HTTP 503)\nRetry-After: 0"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runner := &fakeRunner{}
+			for range 4 { // three attempts, plus a probe if one is (wrongly) fired
+				runner.results = append(runner.results, tc.failure)
+				runner.errs = append(runner.errs, errors.New("exit status 1"))
+			}
+			client := rateLimitTestClient(t, runner)
+			ConfigureConditional(tc.conditional)
+			_, err := client.GetPullRequest(context.Background(), Repository{Owner: "jerryfane", Name: "potato-api"}, 438)
+			if err == nil {
+				t.Fatal("GetPullRequest succeeded on a 503")
+			}
+			var rateLimit *RateLimitError
+			if errors.As(err, &rateLimit) || IsRateLimit(err) || strings.Contains(err.Error(), "exhausted") {
+				t.Fatalf("a 503 with quota left reads as a rate limit: %v", err)
+			}
+			if !AsTransient(err) || !strings.Contains(err.Error(), "GitHub server error, retry shortly") {
+				t.Fatalf("error %q is not reported as a transient GitHub server error", err)
+			}
+			if len(runner.calls) != 3 {
+				t.Fatalf("issued %d calls, want the 3 retried attempts and no probe; calls=%v", len(runner.calls), runner.calls)
+			}
+		})
+	}
+}
+
+// TestRateLimitProbeWithQuotaLeftIsNotExhaustion: whatever the text said, a
+// refused request whose own headers show quota left was not refused for an
+// empty bucket, so it is never reported as one (#3246).
+func TestRateLimitProbeWithQuotaLeftIsNotExhaustion(t *testing.T) {
+	runner := &fakeRunner{}
+	for range 3 {
+		runner.results = append(runner.results, subprocess.Result{Stderr: measuredRateLimitStderr})
+		runner.errs = append(runner.errs, errors.New("exit status 1"))
+	}
+	runner.results = append(runner.results, subprocess.Result{Stdout: strings.Replace(measuredRateLimit403, "X-Ratelimit-Remaining: 0", "X-Ratelimit-Remaining: 4930", 1)})
+	runner.errs = append(runner.errs, errors.New("exit status 1"))
+
+	client := rateLimitTestClient(t, runner)
+	_, err := client.GetPullRequest(context.Background(), Repository{Owner: "gitmoot", Name: "gitmoot"}, 1941)
+	var rateLimit *RateLimitError
+	if err == nil || errors.As(err, &rateLimit) || strings.Contains(err.Error(), "exhausted") {
+		t.Fatalf("error = %v, want the original failure without an exhaustion window", err)
+	}
+	if !strings.Contains(err.Error(), "API rate limit exceeded") {
+		t.Errorf("error %q lost the original text", err)
+	}
+}
+
 // TestSecondaryRateLimitIsNotProbed keeps the two classes apart. A secondary
 // limit already engages the process-wide backoff and answers to Retry-After;
 // adding a request to an abuse window is the opposite of what that path wants.

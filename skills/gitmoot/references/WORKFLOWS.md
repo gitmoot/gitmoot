@@ -286,6 +286,14 @@ again every 2 minutes until its checks are green, up to `checks_wait_max`;
 past the bound it declines, and under review containment fails naming both
 the bound and the containment.
 
+When a GitHub call fails, the error says which kind of failure it was:
+- **Rate limit exhausted:** never reported when the refused request's own
+  headers show requests left. The error names the bucket and its reset time,
+  and waiting is the only remedy.
+- **5xx server error:** reported as "GitHub server error, retry shortly",
+  even when GitHub sends `Retry-After` with it. When it does, gitmoot retries
+  the request first.
+
 ### A different model for later review rounds
 
 A repository can override the first review model for pre-merge rounds 2+
