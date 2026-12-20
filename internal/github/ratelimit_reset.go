@@ -39,7 +39,10 @@ type RateLimitWindow struct {
 	Resource  string
 	Limit     int
 	Remaining int
-	Reset     time.Time
+	// RemainingKnown says the response carried X-Ratelimit-Remaining, so a
+	// zero Remaining means an empty bucket rather than an absent header.
+	RemainingKnown bool
+	Reset          time.Time
 }
 
 // parseRateLimitWindow reads the headers of a `gh api -i` response. It requires
@@ -67,6 +70,7 @@ func parseRateLimitWindow(result subprocess.Result) (RateLimitWindow, bool) {
 	if m := rateLimitRemainingPattern.FindStringSubmatch(text); len(m) >= 2 {
 		if value, convErr := strconv.Atoi(m[1]); convErr == nil {
 			window.Remaining = value
+			window.RemainingKnown = true
 		}
 	}
 	return window, true

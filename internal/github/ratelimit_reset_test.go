@@ -168,6 +168,7 @@ func TestServerErrorWithQuotaLeftIsNotExhaustion(t *testing.T) {
 	}{
 		{"plain read", false, subprocess.Result{Stderr: "gh: Service Unavailable (HTTP 503)\nRetry-After: 1"}},
 		{"conditional read", true, subprocess.Result{Stdout: server503Headers}},
+		{"retry-after zero", false, subprocess.Result{Stderr: "gh: Service Unavailable (HTTP 503)\nRetry-After: 0"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			runner := &fakeRunner{}

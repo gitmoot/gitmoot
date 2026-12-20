@@ -2437,8 +2437,8 @@ func (c *GhClient) runRequest(ctx context.Context, mutate bool, conditional bool
 			sawSecondary = true
 		}
 		// A 5xx carrying Retry-After is not a rate limit (#3246), but the
-		// server asked for a retry, so it keeps the retry it always had.
-		if !(isRateLimit(result) || parseRetryAfter(result) > 0) || attempt == retries {
+		// server asked for a retry, so the retry keeps its old signature.
+		if !(isRateLimit(result) || carriesRetryAfter(result)) || attempt == retries {
 			break
 		}
 		if sleepErr := c.sleep(ctx, time.Duration(attempt+1)*time.Second); sleepErr != nil {
@@ -2478,7 +2478,7 @@ func (c *GhClient) runRequest(ctx context.Context, mutate bool, conditional bool
 		// primary exhaustion (#3246: a 503 with 4930/5000 remaining was
 		// reported as "exhausted"), so only an empty bucket earns the wrap.
 		if isRateLimit(result) && !sawSecondary {
-			if window, ok := c.rateLimitWindowForRequest(ctx, runner, args); ok && window.Remaining == 0 {
+			if window, ok := c.rateLimitWindowForRequest(ctx, runner, args); ok && (!window.RemainingKnown || window.Remaining == 0) {
 				return result, &RateLimitError{Window: window, Err: failure}
 			}
 		}
@@ -2645,6 +2645,10 @@ func isRateLimitText(text string) bool {
 // serverErrorPattern matches the HTTP 5xx status gh prints for a GitHub server
 // error, as "(HTTP 503)" in an error or "HTTP/2.0 503" in -i output.
 var serverErrorPattern = regexp.MustCompile(`(?i)\bhttp(?:/[\d.]+)? 5\d\d\b`)
+
+func carriesRetryAfter(result subprocess.Result) bool {
+	return strings.Contains(strings.ToLower(result.Stdout+"\n"+result.Stderr), "retry-after")
+}
 
 func isServerError(result subprocess.Result) bool {
 	return serverErrorPattern.MatchString(result.Stdout + "\n" + result.Stderr)

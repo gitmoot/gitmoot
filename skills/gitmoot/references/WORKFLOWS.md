@@ -287,11 +287,12 @@ past the bound it declines, and under review containment fails naming both
 the bound and the containment.
 
 When a GitHub call fails, the error says which kind of failure it was:
-- **Rate limit exhausted:** reported only when the refused request's own
-  headers show 0 requests left. The error names the bucket and its reset
-  time, and waiting is the only remedy.
+- **Rate limit exhausted:** never reported when the refused request's own
+  headers show requests left. The error names the bucket and its reset time,
+  and waiting is the only remedy.
 - **5xx server error:** reported as "GitHub server error, retry shortly",
-  even when GitHub sends `Retry-After` with it. Gitmoot retries it first.
+  even when GitHub sends `Retry-After` with it. When it does, gitmoot retries
+  the request first.
 
 ### A different model for later review rounds
 
