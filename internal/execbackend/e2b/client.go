@@ -678,8 +678,9 @@ func (c *Client) errorf(cause error, format string, args ...any) error {
 		message += ": " + cause.Error()
 	}
 	return &clientError{
-		message: workflow.RedactedStderrTail(message, c.apiKey),
-		match:   contextErrorIdentity(cause),
+		message:   workflow.RedactedStderrTail(message, c.apiKey),
+		match:     contextErrorIdentity(cause),
+		transport: transportFailure(cause),
 	}
 }
 
@@ -800,6 +801,26 @@ func requestRefused(status int) bool {
 type clientError struct {
 	message string
 	match   error
+	// transport marks a request that got no response at all (#3249).
+	transport bool
+}
+
+// transportFailure reports whether cause is the HTTP client failing to get a
+// response (a timeout, a refused or reset connection, a stream error), as
+// opposed to the caller cancelling it. The provider answered nothing, so
+// nothing about the request was refused on its own terms.
+func transportFailure(cause error) bool {
+	var urlErr *url.Error
+	return errors.As(cause, &urlErr) && !errors.Is(cause, context.Canceled)
+}
+
+// IsTransportFailure reports whether err carries a provider request that got
+// no response (#3249): a control-plane or envd request that timed out or lost
+// its connection. A retry minutes later can succeed, unlike a refusal or an
+// HTTP status answer.
+func IsTransportFailure(err error) bool {
+	var failure *clientError
+	return errors.As(err, &failure) && failure.transport
 }
 
 func (e *clientError) Error() string { return e.message }

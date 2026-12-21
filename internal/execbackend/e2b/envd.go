@@ -1141,8 +1141,9 @@ func (e *Envd) errorf(cause error, format string, args ...any) error {
 		message += ": " + cause.Error()
 	}
 	return &clientError{
-		message: workflow.RedactedStderrTail(message, e.credential.token),
-		match:   contextErrorIdentity(cause),
+		message:   workflow.RedactedStderrTail(message, e.credential.token),
+		match:     contextErrorIdentity(cause),
+		transport: transportFailure(cause),
 	}
 }
 
