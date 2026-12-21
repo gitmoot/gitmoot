@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 
@@ -162,6 +163,22 @@ func TestPerModelFailureAdvancesReviewPoolOrStaysTerminal(t *testing.T) {
 			}
 		})
 	}
+	// #3253: evolver#27 started on the LAST pool entry (sol) and its content
+	// refusal left the review with no verdict. It now fails over to an
+	// earlier entry of another family it never ran on.
+	t.Run("refusal on the last entry fails over to an earlier family", func(t *testing.T) {
+		got := run(t, codexCyberPolicyRefusal, "openai-codex/gpt-6.1-sol", []string{"kimi-code/k3", "openai-codex/gpt-6.1-sol"})
+		if !got.deferred || got.state != string(workflow.JobQueued) || got.model != "kimi-code/k3" || got.fallbacks != 1 {
+			t.Fatalf("got %+v, want queued on kimi-code/k3 with one fallback event", got)
+		}
+	})
+	t.Run("refusal never fails back to the same family", func(t *testing.T) {
+		got := run(t, codexCyberPolicyRefusal, "openai-codex/gpt-6.1-sol", []string{"openai-codex/gpt-6.0", "openai-codex/gpt-6.1-sol"})
+		if got.deferred || got.state != string(workflow.JobRunning) || got.fallbacks != 0 {
+			t.Fatalf("got %+v, want the refusal left terminal", got)
+		}
+	})
+
 	// The reviewers' probes: an unrelated provider error that quotes the code
 	// must not move the review to another model.
 	for name, failure := range map[string]string{
@@ -173,6 +190,33 @@ func TestPerModelFailureAdvancesReviewPoolOrStaysTerminal(t *testing.T) {
 			got := run(t, failure, "openai-codex/gpt-6.1-sol", []string{"openai-codex/gpt-6.1-sol", "kimi-code/k3"})
 			if got.model != "openai-codex/gpt-6.1-sol" || got.fallbacks != 0 {
 				t.Fatalf("got %+v, want no pool advance", got)
+			}
+		})
+	}
+}
+
+// #3253: a refusal routes by the models the job actually ran on, so it never
+// fails over to a model that already refused, forward or back.
+func TestRefusalFailoverSkipsModelsAlreadyTried3253(t *testing.T) {
+	pool := []string{"anthropic/opus", "google/gemini", "openai/sol"}
+	tried := func(names ...string) func(string) bool {
+		return func(model string) bool { return slices.Contains(names, model) }
+	}
+	for _, tc := range []struct {
+		name, current string
+		tried         func(string) bool
+		want          string
+	}{
+		{"forward first", "anthropic/opus", tried(), "google/gemini"},
+		{"forward skips a model that refused", "anthropic/opus", tried("google/gemini"), "openai/sol"},
+		{"wraps to an earlier family", "openai/sol", tried(), "anthropic/opus"},
+		{"wrap skips a model that refused", "openai/sol", tried("anthropic/opus"), "google/gemini"},
+		{"everything tried stays terminal", "openai/sol", tried("anthropic/opus", "google/gemini"), ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, _, ok := refusalFailoverModel(workflow.JobPayload{Model: tc.current, ReviewModelPool: pool}, nil, nil, tc.tried)
+			if got != tc.want || ok != (tc.want != "") {
+				t.Fatalf("refusalFailoverModel = (%q, %v), want %q", got, ok, tc.want)
 			}
 		})
 	}

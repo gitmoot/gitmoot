@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -264,7 +265,7 @@ func reviewFallbackSwitchesToOmp(effectiveRuntime string) bool {
 // skipped: the cooldown is already recorded where it was set.
 func nextReviewPoolModel(payload workflow.JobPayload, classification blockerClassification, usable, cooled func(model string) bool) (next string, skipped []string, ok bool) {
 	switch classification.Class {
-	case blockerClassRuntimeQuota, blockerClassRuntimeAuth, blockerClassModelUnavailable, blockerClassModelRefused:
+	case blockerClassRuntimeQuota, blockerClassRuntimeAuth, blockerClassModelUnavailable:
 	case blockerClassNetworkOutage:
 		if !isOmpProviderTransportFailure(classification.Detail) {
 			return "", nil, false
@@ -288,6 +289,44 @@ func nextReviewPoolModel(payload workflow.JobPayload, classification blockerClas
 		}
 	}
 	for _, model := range untried {
+		if cooled != nil && cooled(model) {
+			continue
+		}
+		if usable != nil && !usable(model) {
+			skipped = append(skipped, model)
+			continue
+		}
+		return model, skipped, true
+	}
+	return "", skipped, false
+}
+
+// refusalFailoverModel is where a review goes after a provider content
+// refusal (cyber_policy) (#3253). It tries the pool entries after the current
+// model first, as every fallback does, then the entries before it, which a
+// review that started mid-pool (a model the requester named, a cooldown) never
+// ran on. It passes over every model this job already ran on (tried), so a
+// refusal never fails over to a model that refused, and the failover is
+// bounded by the pool's size. An earlier entry must also be of ANOTHER
+// provider family: a refusal is that provider's content filter, and an entry
+// before the current one of the same family is not worth a sandbox.
+func refusalFailoverModel(payload workflow.JobPayload, usable, cooled, tried func(model string) bool) (next string, skipped []string, ok bool) {
+	current := strings.TrimSpace(payload.Model)
+	family, _, _ := strings.Cut(current, "/")
+	pool := payload.ReviewModelPool
+	index := slices.Index(pool, current)
+	order := pool
+	if index >= 0 {
+		order = append(slices.Clone(pool[index+1:]), pool[:index]...)
+	}
+	for position, model := range order {
+		if model == current || tried(model) {
+			continue
+		}
+		wrapped := index >= 0 && position >= len(pool)-index-1
+		if other, _, _ := strings.Cut(model, "/"); wrapped && other == family {
+			continue
+		}
 		if cooled != nil && cooled(model) {
 			continue
 		}
@@ -967,7 +1006,26 @@ func (w jobWorker) deferOperationalBlockerPreTerminal(ctx context.Context, jobID
 	previousModel := payload.Model
 	previousRuntime := strings.TrimSpace(payload.RuntimeOverride)
 	cooled := w.recordReviewModelQuotaCooldown(ctx, jobID, previousModel, payload, classification)
-	next, skipped, ok := nextReviewPoolModel(payload, classification, w.reviewFallbackModelFilter(latest, payload), cooled)
+	usable := w.reviewFallbackModelFilter(latest, payload)
+	var next string
+	var skipped []string
+	if classification.Class != blockerClassModelRefused {
+		next, skipped, ok = nextReviewPoolModel(payload, classification, usable, cooled)
+	} else {
+		// #3253: a content refusal on the LAST pool entry (or on a model the
+		// requester named) used to leave the review with no verdict, and one
+		// earlier in the pool could fail over to a model that had already
+		// refused. Route it by the models this job actually ran on.
+		attempts, err := loadReviewFallbackAttempts(w.Store, jobID)
+		if err != nil {
+			return false, err
+		}
+		tried := map[string]bool{}
+		for _, attempt := range attempts {
+			tried[attempt.Model] = true
+		}
+		next, skipped, ok = refusalFailoverModel(payload, usable, cooled, func(model string) bool { return tried[model] })
+	}
 	if len(skipped) > 0 {
 		// Best effort, like the exhausted-budget event above: losing the record
 		// must not cost the job its fallback.
