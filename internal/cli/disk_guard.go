@@ -15,6 +15,7 @@ import (
 	"github.com/gitmoot/gitmoot/internal/config"
 	"github.com/gitmoot/gitmoot/internal/db"
 	"github.com/gitmoot/gitmoot/internal/execbackend"
+	"github.com/gitmoot/gitmoot/internal/execbackend/e2b"
 	"github.com/gitmoot/gitmoot/internal/github"
 	"github.com/gitmoot/gitmoot/internal/workflow"
 )
@@ -300,9 +301,16 @@ var diskGuardCIPendingRetryInterval = 2 * time.Minute
 // diskGuardTransientRetryDelays are the waits before each remote-route retry
 // of a disk-routed review whose remote run did not start because the forge
 // failed transiently (#3044): a GitHub 5xx, a dropped connection, a rate
-// limit. The failure after the last one declines the review, so an outage
-// that does not clear still ends in a decline rather than a review that
-// retries forever.
+// limit; or because a sandbox provider request got no response (#3249). The
+// failure after the last one declines the review, so an outage that does not
+// clear still ends in a decline rather than a review that retries forever.
+//
+// THE TRADE-OFF OF RETRYING A CREATE THAT GOT NO RESPONSE (#3249): the
+// provider may have allocated the sandbox anyway. Its ledger attempt stays in
+// a billing state and holds its cost reservation until the provider's TTL
+// (1h) plus grace, and each retry is a new attempt, so one review can hold up
+// to four reservations during an outage. That is bounded, and accepted:
+// without the retry, the same outage failed every contained review for good.
 var diskGuardTransientRetryDelays = []time.Duration{2 * time.Minute, 4 * time.Minute, 8 * time.Minute}
 
 // forgeReadError marks an error as a GitHub read's own failure, so the disk
@@ -323,7 +331,16 @@ func (e forgeReadError) Unwrap() error { return e.err }
 // that has its own E2B fallback (#3135). Anything else (a 4xx, a stale head,
 // red CI, a provider refusal) declines at once, so a deterministic failure
 // never provisions a sandbox every interval.
+//
+// A provider request that got no response at all (#3249) is retried too: a
+// control-plane timeout during provisioning failed 13 reviews in one
+// 15-minute AnySandbox outage on 2026-12-14, and under review containment
+// each failed for good instead of retrying minutes later. The provider
+// typed it (e2b.IsTransportFailure), so no text is matched.
 func diskGuardTransientCause(cause error) bool {
+	if e2b.IsTransportFailure(cause) {
+		return true
+	}
 	var refusal *remoteReviewAdmissionRefusal
 	if errors.As(cause, &refusal) {
 		return refusal.forgeErr != nil && forgeReadRetryable(refusal.forgeErr)
@@ -548,14 +565,14 @@ func diskGuardUndoneRoute(job db.Job, cause error, checksWaitUntil time.Time, ch
 			eventKind = diskGuardChecksRedEventKind
 		}
 	case !e2bPinned && payload.DiskGuardTransientRetries < len(diskGuardTransientRetryDelays) && diskGuardTransientCause(cause):
-		// A transient forge failure is not a decline (#3044): with local disk
+		// A transient forge or provider failure is not a decline (#3044, #3249): with local disk
 		// that can never run the review, declining it would fail it under
 		// containment, or leave it waiting forever without, for an outage
 		// that a retry minutes later survives.
 		retryAt := time.Now().UTC().Add(diskGuardTransientRetryDelays[payload.DiskGuardTransientRetries])
 		payload.DiskGuardTransientRetries++
 		payload.BlockerRetryAt = retryAt.Format(time.RFC3339Nano)
-		waitFor = fmt.Sprintf("retries the remote route at %s (transient forge failure, retry %d of %d) or waits for local disk",
+		waitFor = fmt.Sprintf("retries the remote route at %s (transient failure, retry %d of %d) or waits for local disk",
 			retryAt.Format(time.RFC3339), payload.DiskGuardTransientRetries, len(diskGuardTransientRetryDelays))
 	default:
 		payload.DiskGuardRouteDeclined = true

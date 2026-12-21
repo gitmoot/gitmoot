@@ -601,7 +601,7 @@ func (c *Client) doJSONStateWith(ctx context.Context, timeout time.Duration, hea
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return Unknown, nil, c.errorf(err, "%s %s: control-plane request failed", method, path)
+		return Unknown, nil, noResponse(ctx, c.errorf(err, "%s %s: control-plane request failed", method, path))
 	}
 	defer resp.Body.Close()
 	responseBody, oversized, readErr := readProviderResponseBody(resp.Body)
@@ -800,6 +800,31 @@ func requestRefused(status int) bool {
 type clientError struct {
 	message string
 	match   error
+	// transport marks a request that got no response at all (#3249).
+	transport bool
+}
+
+// noResponse marks err, the failure of an httpClient.Do call, as a request
+// that got no response at all (#3249): a timeout, a refused or reset
+// connection, a stream error. It is stated at each Do-failure site, where it
+// is a fact, and only while the caller's own context is still live: the
+// caller's cancellation or deadline is the caller's decision, not the
+// provider's failure, however the request's own bound was implemented.
+func noResponse(caller context.Context, err error) error {
+	var failure *clientError
+	if caller.Err() == nil && errors.As(err, &failure) {
+		failure.transport = true
+	}
+	return err
+}
+
+// IsTransportFailure reports whether err carries a provider request that got
+// no response (#3249): a control-plane or envd request that timed out or lost
+// its connection. A retry minutes later can succeed, unlike a refusal or an
+// HTTP status answer.
+func IsTransportFailure(err error) bool {
+	var failure *clientError
+	return errors.As(err, &failure) && failure.transport
 }
 
 func (e *clientError) Error() string { return e.message }

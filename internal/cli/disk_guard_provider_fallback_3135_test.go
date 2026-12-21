@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
@@ -218,6 +220,34 @@ func TestADiskRoutedReviewUnderContainmentFailsInsteadOfWaitingForever3135(t *te
 	}
 	if alerts := eventsOfKind(events, diskGuardContainedEventKind); len(alerts) != 1 {
 		t.Fatalf("%s events = %+v; want one alert", diskGuardContainedEventKind, alerts)
+	}
+}
+
+// #3249: under containment, a review whose sandbox provisioning got no
+// response from the provider (13 reviews in one AnySandbox outage on
+// 2026-12-14) waits for a remote retry instead of failing for good. The
+// cause is the real e2b client's error for a refused connection.
+func TestAContainedReviewRetriesAProviderTransportFailure3249(t *testing.T) {
+	closed := httptest.NewServer(http.NotFoundHandler())
+	baseURL := closed.URL
+	closed.Close()
+	client, err := e2b.NewClient("e2b-test-key-for-a-closed-port", e2b.Options{BaseURL: baseURL, RequestTimeout: time.Second, CreateTimeout: time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, cause := client.Create(context.Background(), "base", time.Minute, e2b.CreateOptions{})
+	if cause == nil {
+		t.Fatal("Create against a closed port succeeded")
+	}
+	f, _ := diskRoutedAnySandboxFixture(t, fmt.Errorf("provision remote execution sandbox: %w", cause))
+	containReviews(t, f)
+	f.run(t)
+	job, payload, events := f.reload(t)
+	if job.State != string(workflow.JobQueued) || payload.DiskGuardTransientRetries != 1 || payload.DiskGuardRouteDeclined {
+		t.Fatalf("state=%s retries=%d declined=%v events=%+v; want queued for retry 1", job.State, payload.DiskGuardTransientRetries, payload.DiskGuardRouteDeclined, events)
+	}
+	if hasEventKind(events, diskGuardContainedEventKind) {
+		t.Fatal("a transient provider failure was reported as contained")
 	}
 }
 
