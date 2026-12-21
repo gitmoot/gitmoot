@@ -32,6 +32,8 @@ func TestIsTransportFailure3249(t *testing.T) {
 
 	cancelled, cancel := context.WithCancel(context.Background())
 	cancel()
+	expiring, stop := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	t.Cleanup(stop)
 	for _, tc := range []struct {
 		name    string
 		baseURL string
@@ -42,9 +44,14 @@ func TestIsTransportFailure3249(t *testing.T) {
 		{"connection refused", closedURL, context.Background(), true},
 		{"HTTP 500 answer", failing.URL, context.Background(), false},
 		{"caller cancelled", slow.URL, cancelled, false},
+		{"caller deadline", slow.URL, expiring, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			client, err := NewClient(testAPIKey, Options{BaseURL: tc.baseURL, RequestTimeout: 200 * time.Millisecond, CreateTimeout: 200 * time.Millisecond})
+			timeout := 200 * time.Millisecond
+			if tc.ctx == expiring {
+				timeout = 5 * time.Second // the caller's deadline fires first
+			}
+			client, err := NewClient(testAPIKey, Options{BaseURL: tc.baseURL, RequestTimeout: timeout, CreateTimeout: timeout})
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -337,7 +337,7 @@ func (e *Envd) openProcessStream(ctx context.Context, method string, frame []byt
 	if err != nil {
 		timer.Stop()
 		cancel()
-		return nil, nil, e.errorf(err, "envd %s request failed", method)
+		return nil, nil, noResponse(ctx, e.errorf(err, "envd %s request failed", method))
 	}
 	if resp.StatusCode != http.StatusOK {
 		data, oversized, readErr := readProviderResponseBody(resp.Body)
@@ -417,7 +417,7 @@ func (e *Envd) Upload(ctx context.Context, path string, reader io.Reader) error 
 		resp, err = e.httpClient.Do(req)
 	}
 	if err != nil {
-		return e.errorf(err, "envd upload request failed")
+		return noResponse(ctx, e.errorf(err, "envd upload request failed"))
 	}
 	defer resp.Body.Close()
 	data, oversized, readErr := readProviderResponseBody(resp.Body)
@@ -489,7 +489,7 @@ func (e *Envd) unary(ctx context.Context, method string, input any) error {
 	req.Header.Set("connect-protocol-version", "1")
 	resp, err := e.httpClient.Do(req)
 	if err != nil {
-		return e.errorf(err, "envd %s request failed", method)
+		return noResponse(ctx, e.errorf(err, "envd %s request failed", method))
 	}
 	defer resp.Body.Close()
 	data, oversized, readErr := readProviderResponseBody(resp.Body)
@@ -1141,9 +1141,8 @@ func (e *Envd) errorf(cause error, format string, args ...any) error {
 		message += ": " + cause.Error()
 	}
 	return &clientError{
-		message:   workflow.RedactedStderrTail(message, e.credential.token),
-		match:     contextErrorIdentity(cause),
-		transport: transportFailure(cause),
+		message: workflow.RedactedStderrTail(message, e.credential.token),
+		match:   contextErrorIdentity(cause),
 	}
 }
 

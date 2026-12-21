@@ -304,6 +304,13 @@ var diskGuardCIPendingRetryInterval = 2 * time.Minute
 // limit; or because a sandbox provider request got no response (#3249). The
 // failure after the last one declines the review, so an outage that does not
 // clear still ends in a decline rather than a review that retries forever.
+//
+// THE TRADE-OFF OF RETRYING A CREATE THAT GOT NO RESPONSE (#3249): the
+// provider may have allocated the sandbox anyway. Its ledger attempt stays in
+// a billing state and holds its cost reservation until the provider's TTL
+// (1h) plus grace, and each retry is a new attempt, so one review can hold up
+// to four reservations during an outage. That is bounded, and accepted:
+// without the retry, the same outage failed every contained review for good.
 var diskGuardTransientRetryDelays = []time.Duration{2 * time.Minute, 4 * time.Minute, 8 * time.Minute}
 
 // forgeReadError marks an error as a GitHub read's own failure, so the disk

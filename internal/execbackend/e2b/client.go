@@ -601,7 +601,7 @@ func (c *Client) doJSONStateWith(ctx context.Context, timeout time.Duration, hea
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return Unknown, nil, c.errorf(err, "%s %s: control-plane request failed", method, path)
+		return Unknown, nil, noResponse(ctx, c.errorf(err, "%s %s: control-plane request failed", method, path))
 	}
 	defer resp.Body.Close()
 	responseBody, oversized, readErr := readProviderResponseBody(resp.Body)
@@ -678,9 +678,8 @@ func (c *Client) errorf(cause error, format string, args ...any) error {
 		message += ": " + cause.Error()
 	}
 	return &clientError{
-		message:   workflow.RedactedStderrTail(message, c.apiKey),
-		match:     contextErrorIdentity(cause),
-		transport: transportFailure(cause),
+		message: workflow.RedactedStderrTail(message, c.apiKey),
+		match:   contextErrorIdentity(cause),
 	}
 }
 
@@ -805,13 +804,18 @@ type clientError struct {
 	transport bool
 }
 
-// transportFailure reports whether cause is the HTTP client failing to get a
-// response (a timeout, a refused or reset connection, a stream error), as
-// opposed to the caller cancelling it. The provider answered nothing, so
-// nothing about the request was refused on its own terms.
-func transportFailure(cause error) bool {
-	var urlErr *url.Error
-	return errors.As(cause, &urlErr) && !errors.Is(cause, context.Canceled)
+// noResponse marks err, the failure of an httpClient.Do call, as a request
+// that got no response at all (#3249): a timeout, a refused or reset
+// connection, a stream error. It is stated at each Do-failure site, where it
+// is a fact, and only while the caller's own context is still live: the
+// caller's cancellation or deadline is the caller's decision, not the
+// provider's failure, however the request's own bound was implemented.
+func noResponse(caller context.Context, err error) error {
+	var failure *clientError
+	if caller.Err() == nil && errors.As(err, &failure) {
+		failure.transport = true
+	}
+	return err
 }
 
 // IsTransportFailure reports whether err carries a provider request that got
