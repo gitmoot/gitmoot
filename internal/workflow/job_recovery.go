@@ -113,6 +113,7 @@ func RetryJob(ctx context.Context, store *db.Store, jobID string) (db.Job, error
 	payload.BlockerRetryAt = ""
 	payload.BlockerSuggestedAction = ""
 	payload.BlockerPreDelivery = false
+	payload.ReviewPolicyRefusal = nil
 	clearSeat, seatErr := manualRetryShouldClearReadOnlyWorktree(job, payload)
 	if seatErr != nil {
 		// Named refusal before the queued transition. A seat that cannot be

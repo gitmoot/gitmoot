@@ -516,7 +516,15 @@ type reviewVerdictPayload struct {
 	// agent survives to the caller, which resolves the two into one identity
 	// (#2008). Folding stays in workflow.ReviewerIdentity, not here.
 	ActingOrgRole string `json:"acting_org_role"`
-	Result        *struct {
+	// ReviewPolicyRefusal marks a review a provider refused on content with no
+	// verdict (#3253); Summary carries the supported re-request command.
+	ReviewPolicyRefusal *struct {
+		Summary string `json:"summary"`
+	} `json:"review_policy_refusal"`
+	// ReviewRefusalFallbacks name the verdict's content-refusal model switches
+	// (#3253) in the requester's wake.
+	ReviewRefusalFallbacks []string `json:"review_refusal_fallbacks"`
+	Result                 *struct {
 		Decision string `json:"decision"`
 		Severity string `json:"severity,omitempty"`
 		// Delegations and FanOut mark a stored coordinator announcement (#1685,
@@ -830,8 +838,13 @@ func reviewVerdictFact(jobID, agent, state, payload string, blockingSeverity fun
 			label = "approved (folded from changes_requested: " + reviewseverity.FoldReason(severity, capped, stopRound, cappedSeverity, threshold) + ")"
 		}
 	}
+	verdict := label
+	if n := len(decoded.ReviewRefusalFallbacks); n > 0 {
+		// #3253: the verdict came from another model after a content refusal.
+		verdict += " (" + decoded.ReviewRefusalFallbacks[n-1] + ")"
+	}
 	detail := fmt.Sprintf("review verdict %s from %s job %s at head %s; findings=%d executed_checks=%d evidence=%s; inspect with gitmoot run show %s",
-		label, strings.TrimSpace(agent), strings.TrimSpace(jobID), decoded.HeadSHA,
+		verdict, strings.TrimSpace(agent), strings.TrimSpace(jobID), decoded.HeadSHA,
 		len(decoded.Result.Findings), len(decoded.Result.TestsRun), firstNonEmptyString(strings.TrimSpace(decoded.Result.Evidence), "undeclared"), strings.TrimSpace(jobID))
 	return reviewVerdictObservation{repo: decoded.Repo, pullRequest: decoded.PullRequest, headSHA: decoded.HeadSHA, detail: detail, decision: decision, label: label}, true
 }
@@ -855,6 +868,10 @@ WHERE id = ?`, jobID).Scan(&agent, &jobType, &payload, &lifecycleGeneration); er
 		blockingSeverity, now,
 	)
 }
+
+// ReviewPolicyRefusedNoticeState is the awaited-fact notice for a review a
+// provider refused on content with no verdict (#3253).
+const ReviewPolicyRefusedNoticeState = "review_policy_refused"
 
 func resolveAwaitedReviewFactTx(ctx context.Context, tx *sql.Tx, jobID, agent, jobType, state, payload string, lifecycleGeneration int64, blockingSeverity func(repo string) string, now time.Time) error {
 	if strings.TrimSpace(jobType) != "review" {
@@ -971,6 +988,14 @@ ORDER BY id`, append([]any{AwaitedFactSubjectReviewVerdict}, keys...)...)
 				strings.TrimSpace(jobID), state, decision, decoded.HeadSHA, strings.TrimSpace(jobID),
 			)
 		}
+	}
+	// #3253: a content refusal with no model left is a policy refusal, not an
+	// availability failure; its own state tells the waiter to decide on a
+	// re-request rather than retry.
+	if state == "failed" && decoded.Result == nil && decoded.ReviewPolicyRefusal != nil {
+		noticeState = ReviewPolicyRefusedNoticeState
+		detail = fmt.Sprintf("review job %s: %s; the awaited fact remains unresolved",
+			strings.TrimSpace(jobID), strings.TrimSpace(decoded.ReviewPolicyRefusal.Summary))
 	}
 	for _, target := range targets {
 		if err := insertAwaitedFactNoticeWakeTx(

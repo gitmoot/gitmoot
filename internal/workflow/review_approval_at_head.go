@@ -24,6 +24,9 @@ type HeadApproval struct {
 	// CarriedFrom is the earlier head whose approval was carried to this head
 	// across a base-branch merge (#2977); empty for an approval at the head.
 	CarriedFrom string
+	// ModelFallbacks are the approving review's content-refusal model switches
+	// (#3253), which the gitmoot/review-level status must name.
+	ModelFallbacks []string
 }
 
 // ReviewApprovalAtHead reads the merge gate's own selection of reviews at
@@ -52,6 +55,12 @@ func ReviewApprovalAtHead(jobs []db.Job, repo string, pullRequest int, headSHA, 
 		case JobCancelled:
 			continue
 		case JobSucceeded:
+		case JobFailed:
+			if review.payload.Result == nil && review.payload.ReviewPolicyRefusal != nil {
+				// #3253: distinct from an availability failure.
+				return HeadApproval{JobID: review.job.ID, Reason: fmt.Sprintf("review %s at %s is a %s", review.job.ID, shortHead(headSHA), ReviewPolicyRefusalLabel)}, nil
+			}
+			return HeadApproval{JobID: review.job.ID, Reason: fmt.Sprintf("review %s at %s is %s", review.job.ID, shortHead(headSHA), review.job.State)}, nil
 		default:
 			return HeadApproval{JobID: review.job.ID, Reason: fmt.Sprintf("review %s at %s is %s", review.job.ID, shortHead(headSHA), review.job.State)}, nil
 		}
@@ -75,7 +84,7 @@ func ReviewApprovalAtHead(jobs []db.Job, repo string, pullRequest int, headSHA, 
 		}
 	}
 	if approval != nil {
-		return HeadApproval{Approved: true, JobID: approval.job.ID, Folded: approvalFolded}, nil
+		return HeadApproval{Approved: true, JobID: approval.job.ID, Folded: approvalFolded, ModelFallbacks: approval.payload.ReviewRefusalFallbacks}, nil
 	}
 	if untested != "" {
 		return HeadApproval{JobID: untested, Reason: fmt.Sprintf("approval %s at %s ran no tests (tests_run is empty)", untested, shortHead(headSHA))}, nil

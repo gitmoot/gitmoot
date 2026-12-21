@@ -570,6 +570,16 @@ type JobPayload struct {
 	// later runtime_auth/quota/network deferral still carries the at-least-once
 	// side-effect warning. Additive/omitempty (byte-identical when unset).
 	BlockerPreDelivery bool `json:"blocker_pre_delivery,omitempty"`
+	// ReviewRefusalFallbacks records each review model switch caused by a
+	// provider content refusal (#3253), as "model fallback after <provider>
+	// <code> refusal: <from> -> <to>", so the verdict comment and the
+	// gitmoot/review-level status say the verdict came from another model.
+	ReviewRefusalFallbacks []string `json:"review_refusal_fallbacks,omitempty"`
+	// ReviewPolicyRefusal, when set, marks a review that ended on a provider
+	// content refusal with no model left to fall back to, or on a repository
+	// that set [repos."<o/r>".review] policy_refusal = "stop" (#3253): a
+	// policy refusal with no verdict, distinct from an availability failure.
+	ReviewPolicyRefusal *ReviewPolicyRefusal `json:"review_policy_refusal,omitempty"`
 	// ReviewPurpose and ReviewModelPool are written by `gitmoot review request`
 	// (#2171). The pool is the ordered provider/model list the router chose for
 	// this purpose; Model holds the entry currently in use. An operational

@@ -7,13 +7,13 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"regexp"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/gitmoot/gitmoot/internal/config"
 	"github.com/gitmoot/gitmoot/internal/db"
 	"github.com/gitmoot/gitmoot/internal/execbackend"
 	"github.com/gitmoot/gitmoot/internal/github"
@@ -265,7 +265,7 @@ func reviewFallbackSwitchesToOmp(effectiveRuntime string) bool {
 // skipped: the cooldown is already recorded where it was set.
 func nextReviewPoolModel(payload workflow.JobPayload, classification blockerClassification, usable, cooled func(model string) bool) (next string, skipped []string, ok bool) {
 	switch classification.Class {
-	case blockerClassRuntimeQuota, blockerClassRuntimeAuth, blockerClassModelUnavailable:
+	case blockerClassRuntimeQuota, blockerClassRuntimeAuth, blockerClassModelUnavailable, blockerClassModelRefused:
 	case blockerClassNetworkOutage:
 		if !isOmpProviderTransportFailure(classification.Detail) {
 			return "", nil, false
@@ -289,44 +289,6 @@ func nextReviewPoolModel(payload workflow.JobPayload, classification blockerClas
 		}
 	}
 	for _, model := range untried {
-		if cooled != nil && cooled(model) {
-			continue
-		}
-		if usable != nil && !usable(model) {
-			skipped = append(skipped, model)
-			continue
-		}
-		return model, skipped, true
-	}
-	return "", skipped, false
-}
-
-// refusalFailoverModel is where a review goes after a provider content
-// refusal (cyber_policy) (#3253). It tries the pool entries after the current
-// model first, as every fallback does, then the entries before it, which a
-// review that started mid-pool (a model the requester named, a cooldown) never
-// ran on. It passes over every model this job already ran on (tried), so a
-// refusal never fails over to a model that refused, and the failover is
-// bounded by the pool's size. An earlier entry must also be of ANOTHER
-// provider family: a refusal is that provider's content filter, and an entry
-// before the current one of the same family is not worth a sandbox.
-func refusalFailoverModel(payload workflow.JobPayload, usable, cooled, tried func(model string) bool) (next string, skipped []string, ok bool) {
-	current := strings.TrimSpace(payload.Model)
-	family, _, _ := strings.Cut(current, "/")
-	pool := payload.ReviewModelPool
-	index := slices.Index(pool, current)
-	order := pool
-	if index >= 0 {
-		order = append(slices.Clone(pool[index+1:]), pool[:index]...)
-	}
-	for position, model := range order {
-		if model == current || tried(model) {
-			continue
-		}
-		wrapped := index >= 0 && position >= len(pool)-index-1
-		if other, _, _ := strings.Cut(model, "/"); wrapped && other == family {
-			continue
-		}
 		if cooled != nil && cooled(model) {
 			continue
 		}
@@ -1007,24 +969,16 @@ func (w jobWorker) deferOperationalBlockerPreTerminal(ctx context.Context, jobID
 	previousRuntime := strings.TrimSpace(payload.RuntimeOverride)
 	cooled := w.recordReviewModelQuotaCooldown(ctx, jobID, previousModel, payload, classification)
 	usable := w.reviewFallbackModelFilter(latest, payload)
+	// #3253: a repository may keep a content refusal from switching model, so
+	// a person decides; the fleet default keeps the #2750 forward fallback.
+	refusalStopped := classification.Class == blockerClassModelRefused &&
+		loadReviewConfigFile(storeConfigFile(w.ConfigHome)).ReviewPolicyRefusal(payload.Repo) == config.ReviewPolicyRefusalStop
 	var next string
 	var skipped []string
-	if classification.Class != blockerClassModelRefused {
+	if !refusalStopped {
 		next, skipped, ok = nextReviewPoolModel(payload, classification, usable, cooled)
 	} else {
-		// #3253: a content refusal on the LAST pool entry (or on a model the
-		// requester named) used to leave the review with no verdict, and one
-		// earlier in the pool could fail over to a model that had already
-		// refused. Route it by the models this job actually ran on.
-		attempts, err := loadReviewFallbackAttempts(w.Store, jobID)
-		if err != nil {
-			return false, err
-		}
-		tried := map[string]bool{}
-		for _, attempt := range attempts {
-			tried[attempt.Model] = true
-		}
-		next, skipped, ok = refusalFailoverModel(payload, usable, cooled, func(model string) bool { return tried[model] })
+		ok = false
 	}
 	if len(skipped) > 0 {
 		// Best effort, like the exhausted-budget event above: losing the record
@@ -1036,11 +990,6 @@ func (w jobWorker) deferOperationalBlockerPreTerminal(ctx context.Context, jobID
 				strings.Join(skipped, ", "), strings.Join(remoteOmpAuthenticatedProviders(), ", ")),
 		})
 	}
-	if !ok && classification.RetryAt.IsZero() {
-		// No usable next pool entry (or no pool at all): retrying the same model
-		// later fails identically, so keep the failure terminal.
-		return false, nil
-	}
 	// #3070: the event names the model the failing delivery's adapter reported
 	// handing its runtime, carried on its DeliveryError. Without that evidence
 	// (an adapter that passes no model, such as a shell script) the model is
@@ -1049,6 +998,20 @@ func (w jobWorker) deferOperationalBlockerPreTerminal(ctx context.Context, jobID
 	var failedDelivery workflow.DeliveryError
 	if errors.As(cause, &failedDelivery) {
 		attemptedModel = failedDelivery.Model
+	}
+	if !ok && classification.RetryAt.IsZero() {
+		// No usable next pool entry (or no pool at all): retrying the same model
+		// later fails identically, so keep the failure terminal. A content
+		// refusal ends as a policy refusal with no verdict (#3253).
+		if classification.Class == blockerClassModelRefused {
+			return false, w.recordReviewPolicyRefusal(ctx, latest, payload, firstNonEmpty(attemptedModel, previousModel), classification, refusalStopped, usable)
+		}
+		return false, nil
+	}
+	refusalNote := ""
+	if ok && classification.Class == blockerClassModelRefused {
+		from := firstNonEmpty(attemptedModel, previousModel)
+		refusalNote = workflow.ReviewRefusalFallbackNote(workflow.ModelProvider(from), refusalCode(classification.Detail), from, next)
 	}
 	var fallbackModel, fallbackOverrideRuntime, fallbackOverrideRef string
 	var applyFallback bool
@@ -1131,6 +1094,9 @@ func (w jobWorker) deferOperationalBlockerPreTerminal(ctx context.Context, jobID
 			// pre-delivery marker a prior checkout_contention hold left so Mailbox.Run still
 			// prepends the slice-F reconciliation notice.
 			p.BlockerPreDelivery = false
+			if refusalNote != "" {
+				p.ReviewRefusalFallbacks = append(p.ReviewRefusalFallbacks, refusalNote)
+			}
 			if applyFallback {
 				p.Model = fallbackModel
 				if applyFallbackRuntime {

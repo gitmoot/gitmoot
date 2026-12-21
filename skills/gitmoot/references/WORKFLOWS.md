@@ -305,6 +305,28 @@ through end of UTC day, or an RFC3339 timestamp). Round 1 stays on the
 `[review_router]` pool; rounds 2+ prepend `later_rounds_model` ahead of the
 existing fallback chain. An invalid value warns and keeps the default pool.
 
+### Provider content refusals
+
+When a provider refuses a review on content (`code=cyber_policy`), the
+review moves to the next model in the pool. The verdict comment
+(**Model Fallbacks**), the requester's wake and the `gitmoot/review-level`
+status then say `model fallback after <provider> <code> refusal: <from> -> <to>`.
+
+When no later pool model is usable, the review ends as **policy refusal, no
+verdict**. This is distinct from an availability failure:
+- the verdict comment's Decision says it;
+- the head stays pending with `is a policy refusal, no verdict`;
+- the requester gets a `review_policy_refused` wake instead of a retry prompt.
+
+The wake carries the supported re-request command for the same head, on a
+pool model from another provider that the review never ran on:
+`gitmoot review request --repo R --pr N --head-sha H --model M`.
+
+A repository can turn off the automatic switch with
+`policy_refusal = "stop"` under `[repos."owner/repo".review]`; every refusal
+then ends that way. The default is `"fallback"`. An unreadable value stops,
+and a `policy_refusal` in the global `[review]` section is an error.
+
 ## Paths that need no review
 
 A repository can list paths that need no review before merge:
