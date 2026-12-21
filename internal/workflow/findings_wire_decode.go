@@ -198,36 +198,55 @@ type findingNormalization struct {
 
 func (n findingNormalization) changed() bool { return n.severityDowngraded || n.regressionCleared }
 
+// triggerSourceConstructed is the trigger_source a reviewer gives a trigger
+// it made up rather than saw on real data (#3256).
+const triggerSourceConstructed = "constructed"
+
+// constructed reports whether a trigger_source says the trigger was made up.
+func (t findingEvidenceText) constructed() bool {
+	return strings.EqualFold(strings.TrimSpace(string(t)), triggerSourceConstructed)
+}
+
 // normalizeReviewFinding enforces #3087 on one finding as taken in: a P1 must
 // name a concrete trigger, and a regression must name a trigger and a
-// base_vs_head whose base and head outcomes differ. A finding that falls
-// short is downgraded to P2 (when it was P1) and non-regression, with the
-// reason. P0 is untouched.
+// base_vs_head whose base and head outcomes differ. #3256 adds the owner rule
+// of 2026-12-04: P1 means real data or real users, so a trigger the reviewer
+// declares constructed makes neither a P1 nor a regression. A finding that
+// falls short is downgraded to P2 (when it was P1) and non-regression, with
+// the reason. P0 is untouched.
 func normalizeReviewFinding(wire reviewFindingWire) findingNormalization {
 	severity := strings.ToUpper(strings.TrimSpace(wire.Severity))
 	if severity == reviewseverity.P0 {
 		return findingNormalization{}
 	}
 	regression := bool(wire.RegressionVsBase)
+	if severity != reviewseverity.P1 && !regression {
+		return findingNormalization{}
+	}
 	var missing []string
-	if !wire.Trigger.present() && (severity == reviewseverity.P1 || regression) {
+	if !wire.Trigger.present() {
 		missing = append(missing, "trigger")
 	}
 	if regression && !wire.BaseVsHead.distinct() {
 		missing = append(missing, "base_vs_head with different base and head outcomes")
 	}
-	if len(missing) == 0 {
+	why := ""
+	switch {
+	case len(missing) > 0:
+		why = "missing " + strings.Join(missing, " and ")
+	case wire.TriggerSource.constructed():
+		why = "trigger_source is constructed, not observed on real data or real users"
+	default:
 		return findingNormalization{}
 	}
 	n := findingNormalization{severityDowngraded: severity == reviewseverity.P1, regressionCleared: regression}
-	missingText := strings.Join(missing, " and ")
 	switch {
 	case n.severityDowngraded && n.regressionCleared:
-		n.reason = fmt.Sprintf("%s and regression_vs_base cleared: missing %s", p1DowngradePrefix, missingText)
+		n.reason = fmt.Sprintf("%s and regression_vs_base cleared: %s", p1DowngradePrefix, why)
 	case n.severityDowngraded:
-		n.reason = fmt.Sprintf("%s: missing %s", p1DowngradePrefix, missingText)
+		n.reason = fmt.Sprintf("%s: %s", p1DowngradePrefix, why)
 	default:
-		n.reason = fmt.Sprintf("regression_vs_base cleared: missing %s", missingText)
+		n.reason = fmt.Sprintf("regression_vs_base cleared: %s", why)
 	}
 	return n
 }
@@ -276,7 +295,7 @@ func normalizeResultFindings(result *AgentResult) {
 	}
 	if lowerable && tally.downgradedOpen && !tally.openP0OrP1 && !tally.unreadable {
 		result.Severity = reviewseverity.P2
-		result.VerdictDowngradeReason = "verdict P1 lowered to P2: every open P1 finding was downgraded for missing trigger evidence"
+		result.VerdictDowngradeReason = "verdict P1 lowered to P2: every open P1 finding was downgraded for missing or constructed trigger evidence"
 	}
 }
 
