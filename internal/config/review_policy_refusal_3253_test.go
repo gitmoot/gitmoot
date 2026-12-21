@@ -37,8 +37,9 @@ policy_refusal = "never"
 		"owner/typo":        ReviewPolicyRefusalStop,
 		"owner/undeclared":  ReviewPolicyRefusalFallback,
 	} {
-		if got := cfg.ReviewPolicyRefusal(repo); got != want {
-			t.Errorf("ReviewPolicyRefusal(%q) = %q, want %q", repo, got, want)
+		got, err := cfg.ReviewPolicyRefusal(repo)
+		if got != want || (err != nil) != (repo == "owner/typo") {
+			t.Errorf("ReviewPolicyRefusal(%q) = %q, %v; want %q with an error only for the unreadable value", repo, got, err, want)
 		}
 	}
 	if _, err := load(t, "[review]\npolicy_refusal = \"stop\"\n"); err == nil {

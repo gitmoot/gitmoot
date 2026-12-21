@@ -730,6 +730,11 @@ func eventRuleMatches(filter string, event events.Event) bool {
 	return strings.Contains(repo, filter) || strings.Contains(jobID, filter)
 }
 
+// awaitedFactWakeCause is the event cause of an awaited-fact wake in state.
+func awaitedFactWakeCause(state string) string {
+	return "awaited_fact_" + state
+}
+
 func eventRuleWakePrompt(kind string, event events.Event) string {
 	if strings.EqualFold(strings.TrimSpace(kind), eventRuleKindReviewVerdict) {
 		detail := truncateForWake(strings.TrimSpace(event.Detail), 320)
@@ -784,7 +789,7 @@ func eventRuleWakePrompt(kind string, event events.Event) string {
 			if id := strings.TrimPrefix(event.RootID, "awaited-fact:"); id != event.RootID && id != "" {
 				withdraw = "gitmoot org await withdraw --role " + event.WakeTargetRole + " --reason TEXT " + id
 			}
-			if event.Cause == "awaited_fact_"+db.ReviewPolicyRefusedNoticeState {
+			if event.Cause == awaitedFactWakeCause(db.ReviewPolicyRefusedNoticeState) {
 				// #3253: a content refusal is not an availability failure, so
 				// the waiter decides instead of retrying the same review.
 				return fmt.Sprintf(

@@ -655,20 +655,22 @@ const (
 )
 
 // ReviewPolicyRefusal returns repo's content-refusal policy. A declaration
-// that could not be read stops: whoever wrote it meant to restrict model
-// switching, and switching anyway would be the wrong way to fail.
-func (c ReviewConfig) ReviewPolicyRefusal(repo string) string {
-	override, ok := c.repos[strings.TrimSpace(repo)]
+// that could not be read stops, with the reason: whoever wrote it meant to
+// restrict model switching, and switching anyway would be the wrong way to
+// fail.
+func (c ReviewConfig) ReviewPolicyRefusal(repo string) (string, error) {
+	repo = strings.TrimSpace(repo)
+	override, ok := c.repos[repo]
 	if !ok {
-		return ReviewPolicyRefusalFallback
+		return ReviewPolicyRefusalFallback, nil
 	}
 	if override.policyRefusalErr != nil {
-		return ReviewPolicyRefusalStop
+		return ReviewPolicyRefusalStop, fmt.Errorf("[repos.%q.review] %w", repo, override.policyRefusalErr)
 	}
 	if override.policyRefusal == "" {
-		return ReviewPolicyRefusalFallback
+		return ReviewPolicyRefusalFallback, nil
 	}
-	return override.policyRefusal
+	return override.policyRefusal, nil
 }
 
 // Review execution policy (#2364). "allowed" is the default: a reviewer may

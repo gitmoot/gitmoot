@@ -16,8 +16,9 @@ type ReviewPolicyRefusal struct {
 	Code     string `json:"code"`
 	// Model is the model the provider refused.
 	Model string `json:"model"`
-	// Stopped is true when the repository's policy_refusal = "stop" kept the
-	// review from falling back; false means no usable pool model was left.
+	// Stopped is true when the repository's policy_refusal (a "stop", or a
+	// value that could not be read) kept the review from falling back; false
+	// means no usable pool model was left.
 	Stopped bool `json:"stopped,omitempty"`
 	// Rerequest is the supported re-request command at the same head.
 	Rerequest string `json:"rerequest"`
@@ -30,14 +31,16 @@ type ReviewPolicyRefusal struct {
 // ReviewPolicyRefusal.
 const ReviewPolicyRefusalLabel = "policy refusal, no verdict"
 
-// NewReviewPolicyRefusal builds the record with its Summary.
-func NewReviewPolicyRefusal(provider, code, model string, stopped bool, rerequest string) ReviewPolicyRefusal {
-	why := "no review model of the pool was left to fall back to"
-	if stopped {
-		why = `the repository sets policy_refusal = "stop", so the review did not switch model`
+// NewReviewPolicyRefusal builds the record with its Summary. stopReason says
+// why the repository's policy kept the review from switching model; empty
+// means no usable pool model was left.
+func NewReviewPolicyRefusal(provider, code, model, stopReason, rerequest string) ReviewPolicyRefusal {
+	why := stopReason
+	if why == "" {
+		why = "no review model of the pool was left to fall back to"
 	}
 	return ReviewPolicyRefusal{
-		Provider: provider, Code: code, Model: model, Stopped: stopped, Rerequest: rerequest,
+		Provider: provider, Code: code, Model: model, Stopped: stopReason != "", Rerequest: rerequest,
 		// The command comes first so a wake cut to its byte budget keeps it.
 		Summary: fmt.Sprintf("%s; re-request deliberately with: %s (%s %s refusal on %s; %s)",
 			ReviewPolicyRefusalLabel, rerequest, provider, code, model, why),

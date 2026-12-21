@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/gitmoot/gitmoot/internal/config"
 	"github.com/gitmoot/gitmoot/internal/db"
 	"github.com/gitmoot/gitmoot/internal/workflow"
 )
@@ -13,6 +14,19 @@ import (
 // reviewPolicyRefusedEventKind is recorded when a review ends on a provider
 // content refusal with no verdict (#3253).
 const reviewPolicyRefusedEventKind = "review_policy_refused"
+
+// reviewPolicyRefusalStopReason says why a repository's policy_refusal keeps
+// a refused review from switching model, or "" when it falls back.
+func reviewPolicyRefusalStopReason(policy string, err error) string {
+	switch {
+	case err != nil:
+		return fmt.Sprintf("the review did not switch model because %v (an unreadable policy_refusal stops)", err)
+	case policy == config.ReviewPolicyRefusalStop:
+		return `the repository sets policy_refusal = "stop", so the review did not switch model`
+	default:
+		return ""
+	}
+}
 
 // refusalCode is the provider's refusal code in a model_refused detail, such
 // as "cyber_policy"; "content" when the text names none.
@@ -29,8 +43,10 @@ func refusalCode(detail string) string {
 // the job as usual, and every surface reads the mark instead of reporting an
 // availability failure. It writes only while the job is still the same
 // running generation, so it never marks a run another worker took over.
-func (w jobWorker) recordReviewPolicyRefusal(ctx context.Context, latest db.Job, payload workflow.JobPayload, model string, classification blockerClassification, stopped bool, usable func(string) bool) error {
-	if strings.TrimSpace(payload.Repo) == "" || payload.PullRequest <= 0 {
+func (w jobWorker) recordReviewPolicyRefusal(ctx context.Context, latest db.Job, payload workflow.JobPayload, model string, classification blockerClassification, stopReason string, usable func(string) bool) error {
+	// Only a pull-request review has a verdict to withhold and a re-request
+	// to offer; any other job keeps the plain failure.
+	if latest.Type != "review" || strings.TrimSpace(payload.Repo) == "" || payload.PullRequest <= 0 || strings.TrimSpace(payload.HeadSHA) == "" {
 		return nil
 	}
 	tried := map[string]bool{model: true}
@@ -42,7 +58,7 @@ func (w jobWorker) recordReviewPolicyRefusal(ctx context.Context, latest db.Job,
 		tried[attempt.Model] = true
 	}
 	provider := workflow.ModelProvider(model)
-	refusal := workflow.NewReviewPolicyRefusal(provider, refusalCode(classification.Detail), model, stopped,
+	refusal := workflow.NewReviewPolicyRefusal(provider, refusalCode(classification.Detail), model, stopReason,
 		reviewPolicyRefusalRerequest(payload, provider, tried, usable))
 	gen := latest.LifecycleGeneration
 	_, err = w.Store.ModifyJobPayload(ctx, latest.ID, db.ModifyJobPayloadOptions{AtGeneration: &gen, RequireState: string(workflow.JobRunning)},

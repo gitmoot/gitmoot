@@ -55,14 +55,13 @@ func ReviewApprovalAtHead(jobs []db.Job, repo string, pullRequest int, headSHA, 
 		case JobCancelled:
 			continue
 		case JobSucceeded:
-		case JobFailed:
-			if review.payload.Result == nil && review.payload.ReviewPolicyRefusal != nil {
-				// #3253: distinct from an availability failure.
-				return HeadApproval{JobID: review.job.ID, Reason: fmt.Sprintf("review %s at %s is a %s", review.job.ID, shortHead(headSHA), ReviewPolicyRefusalLabel)}, nil
-			}
-			return HeadApproval{JobID: review.job.ID, Reason: fmt.Sprintf("review %s at %s is %s", review.job.ID, shortHead(headSHA), review.job.State)}, nil
 		default:
-			return HeadApproval{JobID: review.job.ID, Reason: fmt.Sprintf("review %s at %s is %s", review.job.ID, shortHead(headSHA), review.job.State)}, nil
+			state := review.job.State
+			if JobState(state) == JobFailed && review.payload.Result == nil && review.payload.ReviewPolicyRefusal != nil {
+				// #3253: distinct from an availability failure.
+				state = "a " + ReviewPolicyRefusalLabel
+			}
+			return HeadApproval{JobID: review.job.ID, Reason: fmt.Sprintf("review %s at %s is %s", review.job.ID, shortHead(headSHA), state)}, nil
 		}
 		decision := effectiveReviewDecision(review.payload.Result, blockingSeverity)
 		if decision != "approved" {
