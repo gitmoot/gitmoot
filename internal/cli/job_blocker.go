@@ -942,6 +942,21 @@ func (w jobWorker) deferOperationalBlockerPreTerminal(ctx context.Context, jobID
 	if len(payload.RawOutputs) > 0 {
 		return false, nil
 	}
+	// #3070: the event names the model the failing delivery's adapter reported
+	// handing its runtime, carried on its DeliveryError. Without that evidence
+	// (an adapter that passes no model, such as a shell script) the model is
+	// unknown; neither the payload pin nor current configuration stands in.
+	attemptedModel := ""
+	var failedDelivery workflow.DeliveryError
+	if errors.As(cause, &failedDelivery) {
+		attemptedModel = failedDelivery.Model
+	}
+	// #3253: a repository may keep a content refusal from switching model, so
+	// a person decides; the fleet default keeps the #2750 forward fallback.
+	refusalStop := ""
+	if classification.Class == blockerClassModelRefused {
+		refusalStop = reviewPolicyRefusalStopReason(loadReviewConfigFile(storeConfigFile(w.ConfigHome)).ReviewPolicyRefusal(payload.Repo))
+	}
 	attempt := payload.BlockerAttempts + 1
 	if attempt > maxOperationalBlockerRetries {
 		_ = w.Store.AddJobEvent(ctx, db.JobEvent{
@@ -950,6 +965,14 @@ func (w jobWorker) deferOperationalBlockerPreTerminal(ctx context.Context, jobID
 			Message: fmt.Sprintf("operational blocker %s recurred after %d auto-retries; job stays failed: %s",
 				classification.Class, maxOperationalBlockerRetries, classification.Detail),
 		})
+		if classification.Class == blockerClassModelRefused {
+			// #3253: a refusal that spends the budget is still a refusal.
+			why := refusalStop
+			if why == "" {
+				why = fmt.Sprintf("the review had spent its %d automatic blocker retries", maxOperationalBlockerRetries)
+			}
+			return false, w.recordReviewPolicyRefusal(ctx, latest, payload, firstNonEmpty(attemptedModel, payload.Model), classification, refusalStop != "", why, w.reviewFallbackModelFilter(latest, payload))
+		}
 		return false, nil
 	}
 	retryAt := classification.RetryAt.Format(time.RFC3339Nano)
@@ -967,7 +990,13 @@ func (w jobWorker) deferOperationalBlockerPreTerminal(ctx context.Context, jobID
 	previousModel := payload.Model
 	previousRuntime := strings.TrimSpace(payload.RuntimeOverride)
 	cooled := w.recordReviewModelQuotaCooldown(ctx, jobID, previousModel, payload, classification)
-	next, skipped, ok := nextReviewPoolModel(payload, classification, w.reviewFallbackModelFilter(latest, payload), cooled)
+	usable := w.reviewFallbackModelFilter(latest, payload)
+	var next string
+	var skipped []string
+	advanced := false
+	if refusalStop == "" {
+		next, skipped, advanced = nextReviewPoolModel(payload, classification, usable, cooled)
+	}
 	if len(skipped) > 0 {
 		// Best effort, like the exhausted-budget event above: losing the record
 		// must not cost the job its fallback.
@@ -978,24 +1007,24 @@ func (w jobWorker) deferOperationalBlockerPreTerminal(ctx context.Context, jobID
 				strings.Join(skipped, ", "), strings.Join(remoteOmpAuthenticatedProviders(), ", ")),
 		})
 	}
-	if !ok && classification.RetryAt.IsZero() {
+	if !advanced && classification.RetryAt.IsZero() {
 		// No usable next pool entry (or no pool at all): retrying the same model
-		// later fails identically, so keep the failure terminal.
+		// later fails identically, so keep the failure terminal. A content
+		// refusal ends as a policy refusal with no verdict (#3253).
+		if classification.Class == blockerClassModelRefused {
+			return false, w.recordReviewPolicyRefusal(ctx, latest, payload, firstNonEmpty(attemptedModel, previousModel), classification, refusalStop != "", refusalStop, usable)
+		}
 		return false, nil
 	}
-	// #3070: the event names the model the failing delivery's adapter reported
-	// handing its runtime, carried on its DeliveryError. Without that evidence
-	// (an adapter that passes no model, such as a shell script) the model is
-	// unknown; neither the payload pin nor current configuration stands in.
-	attemptedModel := ""
-	var failedDelivery workflow.DeliveryError
-	if errors.As(cause, &failedDelivery) {
-		attemptedModel = failedDelivery.Model
+	refusalNote := ""
+	if advanced && classification.Class == blockerClassModelRefused {
+		from := firstNonEmpty(attemptedModel, previousModel)
+		refusalNote = workflow.ReviewRefusalFallbackNote(workflow.ModelProvider(from), refusalCode(classification.Detail), from, next)
 	}
 	var fallbackModel, fallbackOverrideRuntime, fallbackOverrideRef string
 	var applyFallback bool
 	var applyFallbackRuntime bool
-	if ok {
+	if advanced {
 		applyFallback = true
 		fallbackModel = next
 		// OWNER DECISION 2026-09-14: a quota/auth blocker (and, since #2469, an
@@ -1073,6 +1102,9 @@ func (w jobWorker) deferOperationalBlockerPreTerminal(ctx context.Context, jobID
 			// pre-delivery marker a prior checkout_contention hold left so Mailbox.Run still
 			// prepends the slice-F reconciliation notice.
 			p.BlockerPreDelivery = false
+			if refusalNote != "" {
+				p.ReviewRefusalFallbacks = append(p.ReviewRefusalFallbacks, refusalNote)
+			}
 			if applyFallback {
 				p.Model = fallbackModel
 				if applyFallbackRuntime {

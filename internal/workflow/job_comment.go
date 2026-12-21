@@ -50,6 +50,13 @@ func RenderJobResultComment(comment JobResultComment) string {
 		decision = strings.TrimSpace(comment.Result.Decision)
 		summary = strings.TrimSpace(comment.Result.Summary)
 	}
+	refusal := comment.Payload.ReviewPolicyRefusal
+	if comment.Result == nil && refusal != nil && strings.EqualFold(strings.TrimSpace(comment.JobType), "review") {
+		// #3253: a content refusal with no verdict is not an availability
+		// failure; say which it is and how to re-request.
+		decision = ReviewPolicyRefusalLabel
+		summary = refusal.Summary
+	}
 	if decision == "" {
 		decision = "unknown"
 	}
@@ -58,6 +65,9 @@ func RenderJobResultComment(comment JobResultComment) string {
 	}
 	writeScalar(&builder, "Decision", "`"+markdownInline(decision)+"`")
 	writeScalar(&builder, "Summary", limitCommentText(summary))
+	// #3253: a verdict reached after a content refusal says it came from
+	// another model.
+	writeList(&builder, "Model Fallbacks", comment.Payload.ReviewRefusalFallbacks)
 	if comment.Result != nil && strings.TrimSpace(comment.Result.Severity) != "" {
 		writeScalar(&builder, "Severity", "`"+markdownInline(comment.Result.Severity)+"`")
 	}

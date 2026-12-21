@@ -296,6 +296,19 @@ func reviewLevelStatusFromStore(ctx context.Context, store *db.Store, home, repo
 		case approval.Folded:
 			approved = "; approved (folded from changes_requested) by "
 		}
+		if n := len(approval.ModelFallbacks); n > 0 {
+			// #3253: the status must say the verdict came from another model
+			// after a content refusal. The note is kept whole first, then the
+			// approval marker; the job ID and the level description give way.
+			tail := approved + approval.JobID + "; " + approval.ModelFallbacks[n-1]
+			if len(tail) > statusDescriptionLimit {
+				tail = strings.TrimSuffix(approved, " by ") + "; " + approval.ModelFallbacks[n-1]
+			}
+			if room := statusDescriptionLimit - len(tail); len(description) > room {
+				description = description[:max(room, 0)]
+			}
+			return "success", truncateStatusDescription(strings.TrimPrefix(description+tail, "; "))
+		}
 		if approval.Folded || approval.CarriedFrom != "" {
 			if room := statusDescriptionLimit - len(approved); len(description) > room {
 				description = description[:room]

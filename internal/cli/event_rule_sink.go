@@ -730,6 +730,11 @@ func eventRuleMatches(filter string, event events.Event) bool {
 	return strings.Contains(repo, filter) || strings.Contains(jobID, filter)
 }
 
+// awaitedFactWakeCause is the event cause of an awaited-fact wake in state.
+func awaitedFactWakeCause(state string) string {
+	return "awaited_fact_" + state
+}
+
 func eventRuleWakePrompt(kind string, event events.Event) string {
 	if strings.EqualFold(strings.TrimSpace(kind), eventRuleKindReviewVerdict) {
 		detail := truncateForWake(strings.TrimSpace(event.Detail), 320)
@@ -783,6 +788,14 @@ func eventRuleWakePrompt(kind string, event events.Event) string {
 			withdraw := "gitmoot org await list --role " + event.WakeTargetRole + " --state waiting, then gitmoot org await withdraw --role " + event.WakeTargetRole + " --reason TEXT <id>"
 			if id := strings.TrimPrefix(event.RootID, "awaited-fact:"); id != event.RootID && id != "" {
 				withdraw = "gitmoot org await withdraw --role " + event.WakeTargetRole + " --reason TEXT " + id
+			}
+			if event.Cause == awaitedFactWakeCause(db.ReviewPolicyRefusedNoticeState) {
+				// #3253: a content refusal is not an availability failure, so
+				// the waiter decides instead of retrying the same review.
+				return fmt.Sprintf(
+					"gitmoot awaited fact for %s: %s. A provider refused this review on content and it has no verdict; retrying the same model gets the same refusal. Decide: re-request at the same head on a model of another provider (the command above), or end the wait with: %s",
+					event.WakeTargetRole, detail, withdraw,
+				)
 			}
 			return fmt.Sprintf(
 				"gitmoot awaited fact for %s: %s. Inspect current waits with: gitmoot org await list --role %s --state waiting. Retry the exact-head review; if no reviewer runtime works, record a blocker naming its owner and next trigger before idling. If the review was cancelled on purpose or the verdict is no longer needed, end the wait with: %s",

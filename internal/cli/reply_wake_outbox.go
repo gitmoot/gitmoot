@@ -1384,7 +1384,7 @@ func wakeOutboxEvent(batch []db.WakeOutboxObligation, now time.Time) (events.Eve
 			now,
 			workflow.RedactCommentText,
 		)
-		event.Cause = "awaited_fact_" + payload.State
+		event.Cause = awaitedFactWakeCause(payload.State)
 	case db.WakeOutboxSourceEvent:
 		var err error
 		event, err = decodeMessageEvent(oldest)

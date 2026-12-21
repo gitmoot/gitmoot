@@ -1290,8 +1290,9 @@ request routes one independent review of the pull request's current (or --head) 
 Gitmoot picks a review-capable reviewer (or --reviewer), runs it on omp with the [review_router] model pool
 for the purpose, falls back to the next model on a provider quota/auth failure, an unknown
 model or one the provider will not serve (`code=model_not_found`), or a provider content
-refusal (`code=cyber_policy`; with no usable model left the review fails, with no timed
-retry), and
+refusal (`code=cyber_policy`; the verdict and gitmoot/review-level name the switch, and with
+no usable model left, or [repos."o/r".review] policy_refusal = "stop", the review ends as
+"policy refusal, no verdict" with a re-request command in the wake), and
 wakes --role (default $GITMOOT_ORG_ROLE) when the verdict is saved. A second request for
 the same head attaches to the running review or to its saved verdict; it never spends
 another reviewer. No verdict ever triggers a model change.

@@ -639,6 +639,38 @@ type reviewPolicyOverride struct {
 	laterRoundsModel      string
 	laterRoundsModelUntil time.Time
 	laterRoundsModelErr   error
+	// policyRefusal is the repository's content-refusal policy (#3253),
+	// empty when undeclared; policyRefusalErr is why it could not be read.
+	policyRefusal    string
+	policyRefusalErr error
+}
+
+// Content-refusal policy (#3253). "fallback" is the default: a review a
+// provider refuses on content (code=cyber_policy) moves to the next pool
+// model and the verdict says so. "stop" ends it as a policy refusal with no
+// verdict, so a person decides whether to re-request on another model.
+const (
+	ReviewPolicyRefusalFallback = "fallback"
+	ReviewPolicyRefusalStop     = "stop"
+)
+
+// ReviewPolicyRefusal returns repo's content-refusal policy. A declaration
+// that could not be read stops, with the reason: whoever wrote it meant to
+// restrict model switching, and switching anyway would be the wrong way to
+// fail.
+func (c ReviewConfig) ReviewPolicyRefusal(repo string) (string, error) {
+	repo = strings.TrimSpace(repo)
+	override, ok := c.repos[repo]
+	if !ok {
+		return ReviewPolicyRefusalFallback, nil
+	}
+	if override.policyRefusalErr != nil {
+		return ReviewPolicyRefusalStop, fmt.Errorf("[repos.%q.review] %w", repo, override.policyRefusalErr)
+	}
+	if override.policyRefusal == "" {
+		return ReviewPolicyRefusalFallback, nil
+	}
+	return override.policyRefusal, nil
 }
 
 // Review execution policy (#2364). "allowed" is the default: a reviewer may
@@ -1323,7 +1355,7 @@ func applyReviewPolicyField(policy *ReviewPolicy, key string, value string) erro
 		}
 		policy.FindingsConsumption = parsed
 		return nil
-	case "checks_backend", "checks_provider", "checks_template", "checks_router_prefer", "checks_remote_gates", "checks_upload", "checks_upload_exclude", "checks_upload_gate_command", "execution", "later_rounds_model", "later_rounds_model_until":
+	case "checks_backend", "checks_provider", "checks_template", "checks_router_prefer", "checks_remote_gates", "checks_upload", "checks_upload_exclude", "checks_upload_gate_command", "execution", "later_rounds_model", "later_rounds_model_until", "policy_refusal":
 		return fmt.Errorf("%s is repository-scoped: set it in [repos.\"owner/repo\".review]", key)
 	default:
 		return nil
@@ -1465,6 +1497,19 @@ func applyReviewPolicyOverrideField(override *reviewPolicyOverride, key string, 
 			return nil
 		}
 		override.execution = parsed
+		return nil
+	case "policy_refusal":
+		// On the repository only, failing to "stop" like execution fails closed.
+		parsed, err := parseConfigString(value)
+		parsed = strings.TrimSpace(parsed)
+		if err == nil && parsed != ReviewPolicyRefusalFallback && parsed != ReviewPolicyRefusalStop {
+			err = fmt.Errorf("unsupported policy_refusal %q: use %q or %q", parsed, ReviewPolicyRefusalFallback, ReviewPolicyRefusalStop)
+		}
+		if err != nil {
+			override.policyRefusal, override.policyRefusalErr = "", fmt.Errorf("policy_refusal: %w", err)
+			return nil
+		}
+		override.policyRefusal, override.policyRefusalErr = parsed, nil
 		return nil
 	case "level":
 		// On the repository only, like execution: an unreadable level is
