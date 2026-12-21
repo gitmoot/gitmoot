@@ -306,7 +306,8 @@ type AgentResult struct {
 	EvidenceDeclared bool `json:"evidence_declared,omitempty"`
 	// VerdictDowngradeReason is ENGINE-OWNED (#3087): set when the verdict's P1
 	// was lowered to P2 because every open P1 finding behind it was downgraded
-	// for missing trigger evidence by intake itself. Intake resets any
+	// for missing or constructed (#3256) trigger evidence by intake itself.
+	// Intake resets any
 	// producer value, and restoreVerdictSeverity restores the P1 (clearing
 	// this) when the remote evidence clamp reopens a P0 or P1.
 	VerdictDowngradeReason string `json:"verdict_downgrade_reason,omitempty"`

@@ -156,14 +156,22 @@ include concrete evidence fields:
   strings that differ; they are compared exactly past surrounding whitespace,
   so case and interior spacing count. Prose, `{}`, one side, or the same
   outcome on both sides counts as missing.
+- `trigger_source`: `"observed"` when the `trigger` is a real entry, run,
+  request or config the reviewer saw (name it in `trigger`), or
+  `"constructed"` when the reviewer made it up to exercise the code. P1 means
+  real data or real users (owner rule 2026-12-04), so a constructed trigger is
+  `P2` and never a regression. Matched case-insensitively; any other value,
+  or none, changes nothing.
 
 `P0` findings are untouched. Gitmoot enforces this once, when it records the
 result, and stores the changed values:
 
-- a `P1` without `trigger` is downgraded to `P2`;
-- a finding with `"regression_vs_base": true` without `trigger` or without a
-  valid `base_vs_head` has `regression_vs_base` cleared to `false`, and a `P1`
-  is downgraded to `P2`;
+- a `P1` without `trigger`, or with `"trigger_source": "constructed"`, is
+  downgraded to `P2`;
+- a finding with `"regression_vs_base": true` without `trigger`, with
+  `"trigger_source": "constructed"`, or without a valid `base_vs_head` has
+  `regression_vs_base` cleared to `false`, and a `P1` is downgraded to `P2`.
+  From the stop round on such a finding no longer blocks;
 - the engine records `downgrade_reason` on the finding so the verdict view shows
   why it changed; every other field stays as sent, in its place;
 - if top-level `severity` is `P1` only because of open findings that were all

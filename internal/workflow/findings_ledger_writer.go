@@ -62,6 +62,12 @@ type reviewFindingWire struct {
 	// the defect happen (#3087). Required for P1 findings and findings with
 	// regression_vs_base: true. Only a non-blank JSON string counts.
 	Trigger findingEvidenceText `json:"trigger"`
+	// TriggerSource says where Trigger came from (#3256): "observed" when it
+	// is a real entry, run, request or config the reviewer saw, "constructed"
+	// when the reviewer made it up to exercise the code. The owner rule of
+	// 2026-12-04 makes a constructed trigger P2 and never a regression; any
+	// other value, or none, leaves the finding to the trigger rule above.
+	TriggerSource findingEvidenceText `json:"trigger_source"`
 	// BaseVsHead is {"base": ..., "head": ...}: what base and this head each
 	// do for Trigger (#3087). Required for regression_vs_base: true; it counts
 	// only when both are non-blank strings and they differ.
