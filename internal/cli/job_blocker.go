@@ -951,6 +951,12 @@ func (w jobWorker) deferOperationalBlockerPreTerminal(ctx context.Context, jobID
 	if errors.As(cause, &failedDelivery) {
 		attemptedModel = failedDelivery.Model
 	}
+	// #3253: a repository may keep a content refusal from switching model, so
+	// a person decides; the fleet default keeps the #2750 forward fallback.
+	refusalStop := ""
+	if classification.Class == blockerClassModelRefused {
+		refusalStop = reviewPolicyRefusalStopReason(loadReviewConfigFile(storeConfigFile(w.ConfigHome)).ReviewPolicyRefusal(payload.Repo))
+	}
 	attempt := payload.BlockerAttempts + 1
 	if attempt > maxOperationalBlockerRetries {
 		_ = w.Store.AddJobEvent(ctx, db.JobEvent{
@@ -961,7 +967,11 @@ func (w jobWorker) deferOperationalBlockerPreTerminal(ctx context.Context, jobID
 		})
 		if classification.Class == blockerClassModelRefused {
 			// #3253: a refusal that spends the budget is still a refusal.
-			return false, w.recordReviewPolicyRefusal(ctx, latest, payload, firstNonEmpty(attemptedModel, payload.Model), classification, "", w.reviewFallbackModelFilter(latest, payload))
+			why := refusalStop
+			if why == "" {
+				why = fmt.Sprintf("the review had spent its %d automatic blocker retries", maxOperationalBlockerRetries)
+			}
+			return false, w.recordReviewPolicyRefusal(ctx, latest, payload, firstNonEmpty(attemptedModel, payload.Model), classification, refusalStop != "", why, w.reviewFallbackModelFilter(latest, payload))
 		}
 		return false, nil
 	}
@@ -981,12 +991,6 @@ func (w jobWorker) deferOperationalBlockerPreTerminal(ctx context.Context, jobID
 	previousRuntime := strings.TrimSpace(payload.RuntimeOverride)
 	cooled := w.recordReviewModelQuotaCooldown(ctx, jobID, previousModel, payload, classification)
 	usable := w.reviewFallbackModelFilter(latest, payload)
-	// #3253: a repository may keep a content refusal from switching model, so
-	// a person decides; the fleet default keeps the #2750 forward fallback.
-	refusalStop := ""
-	if classification.Class == blockerClassModelRefused {
-		refusalStop = reviewPolicyRefusalStopReason(loadReviewConfigFile(storeConfigFile(w.ConfigHome)).ReviewPolicyRefusal(payload.Repo))
-	}
 	var next string
 	var skipped []string
 	advanced := false
@@ -1008,7 +1012,7 @@ func (w jobWorker) deferOperationalBlockerPreTerminal(ctx context.Context, jobID
 		// later fails identically, so keep the failure terminal. A content
 		// refusal ends as a policy refusal with no verdict (#3253).
 		if classification.Class == blockerClassModelRefused {
-			return false, w.recordReviewPolicyRefusal(ctx, latest, payload, firstNonEmpty(attemptedModel, previousModel), classification, refusalStop, usable)
+			return false, w.recordReviewPolicyRefusal(ctx, latest, payload, firstNonEmpty(attemptedModel, previousModel), classification, refusalStop != "", refusalStop, usable)
 		}
 		return false, nil
 	}

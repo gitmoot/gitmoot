@@ -43,7 +43,7 @@ func refusalCode(detail string) string {
 // the job as usual, and every surface reads the mark instead of reporting an
 // availability failure. It writes only while the job is still the same
 // running generation, so it never marks a run another worker took over.
-func (w jobWorker) recordReviewPolicyRefusal(ctx context.Context, latest db.Job, payload workflow.JobPayload, model string, classification blockerClassification, stopReason string, usable func(string) bool) error {
+func (w jobWorker) recordReviewPolicyRefusal(ctx context.Context, latest db.Job, payload workflow.JobPayload, model string, classification blockerClassification, stopped bool, why string, usable func(string) bool) error {
 	// Only a pull-request review has a verdict to withhold and a re-request
 	// to offer; any other job keeps the plain failure.
 	if latest.Type != "review" || strings.TrimSpace(payload.Repo) == "" || payload.PullRequest <= 0 || strings.TrimSpace(payload.HeadSHA) == "" {
@@ -58,7 +58,7 @@ func (w jobWorker) recordReviewPolicyRefusal(ctx context.Context, latest db.Job,
 		tried[attempt.Model] = true
 	}
 	provider := workflow.ModelProvider(model)
-	refusal := workflow.NewReviewPolicyRefusal(provider, refusalCode(classification.Detail), model, stopReason,
+	refusal := workflow.NewReviewPolicyRefusal(provider, refusalCode(classification.Detail), model, stopped, why,
 		reviewPolicyRefusalRerequest(payload, provider, tried, usable))
 	gen := latest.LifecycleGeneration
 	_, err = w.Store.ModifyJobPayload(ctx, latest.ID, db.ModifyJobPayloadOptions{AtGeneration: &gen, RequireState: string(workflow.JobRunning)},

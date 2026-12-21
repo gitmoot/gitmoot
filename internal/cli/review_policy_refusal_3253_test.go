@@ -158,10 +158,20 @@ func TestContentRefusalFallbackIsNamedOrEndsAsPolicyRefusal3253(t *testing.T) {
 // labelled one.
 func TestPolicyRefusalCoversSpentBudgetAndOnlyReviews3253(t *testing.T) {
 	ctx := context.Background()
-	store, id, deferred := refusalSeamRunAfter(t, "openai-codex/gpt-6.1-sol", []string{"openai-codex/gpt-6.1-sol", "kimi-code/k3"}, "", maxOperationalBlockerRetries)
-	if _, payload := blockerE2EJobPayload(t, store, id); deferred || payload.ReviewPolicyRefusal == nil {
-		t.Fatalf("spent budget: deferred=%t refusal=%+v, want a policy refusal", deferred, payload.ReviewPolicyRefusal)
+	for _, tc := range []struct {
+		name, repoReview, why string
+		stopped               bool
+	}{
+		{"spent budget", "", "spent its 3 automatic blocker retries", false},
+		{"spent budget on a stopping repository", `policy_refusal = "stop"`, `policy_refusal = "stop"`, true},
+	} {
+		store, id, deferred := refusalSeamRunAfter(t, "openai-codex/gpt-6.1-sol", []string{"openai-codex/gpt-6.1-sol", "kimi-code/k3"}, tc.repoReview, maxOperationalBlockerRetries)
+		_, payload := blockerE2EJobPayload(t, store, id)
+		if refusal := payload.ReviewPolicyRefusal; deferred || refusal == nil || refusal.Stopped != tc.stopped || !strings.Contains(refusal.Summary, tc.why) || strings.Contains(refusal.Summary, "no review model of the pool was left") {
+			t.Fatalf("%s: deferred=%t refusal=%+v, want a policy refusal saying %q, stopped=%t", tc.name, deferred, refusal, tc.why, tc.stopped)
+		}
 	}
+	store, _ := blockerE2EHome(t)
 
 	payload := workflow.JobPayload{Repo: "owner/repo", PullRequest: 7, HeadSHA: strings.Repeat("e", 40), Model: "openai-codex/gpt-6.1-sol"}
 	encoded, err := json.Marshal(payload)
@@ -173,13 +183,13 @@ func TestPolicyRefusalCoversSpentBudgetAndOnlyReviews3253(t *testing.T) {
 		t.Fatal(err)
 	}
 	refused := blockerClassification{Class: blockerClassModelRefused, Detail: codexCyberPolicyRefusal}
-	if err := (jobWorker{Store: store}).recordReviewPolicyRefusal(ctx, job, payload, payload.Model, refused, "", nil); err != nil {
+	if err := (jobWorker{Store: store}).recordReviewPolicyRefusal(ctx, job, payload, payload.Model, refused, false, "", nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, stored := blockerE2EJobPayload(t, store, job.ID); stored.ReviewPolicyRefusal != nil {
 		t.Fatalf("implement job marked %+v, want no policy refusal", stored.ReviewPolicyRefusal)
 	}
-	refusal := workflow.NewReviewPolicyRefusal("openai-codex", "cyber_policy", payload.Model, "", "gitmoot review request ...")
+	refusal := workflow.NewReviewPolicyRefusal("openai-codex", "cyber_policy", payload.Model, false, "", "gitmoot review request ...")
 	payload.ReviewPolicyRefusal = &refusal
 	if comment := workflow.RenderJobResultComment(workflow.JobResultComment{JobID: job.ID, JobType: "implement", JobState: "failed", Payload: payload, Diagnostic: "delivery failed"}); strings.Contains(comment, workflow.ReviewPolicyRefusalLabel) {
 		t.Fatalf("implement comment = %q, want no policy refusal label", comment)
@@ -214,7 +224,7 @@ func TestReviewLevelStatusNamesRefusalFallback3253(t *testing.T) {
 	if state != "success" || !strings.Contains(description, note) || !strings.Contains(description, "approved") || len(description) > statusDescriptionLimit {
 		t.Fatalf("status = %s %q (%d bytes), want success naming %q within %d bytes", state, description, len(description), note, statusDescriptionLimit)
 	}
-	refusal := workflow.NewReviewPolicyRefusal("openai-codex", "cyber_policy", "openai-codex/gpt-6.2-sol", "", "gitmoot review request ...")
+	refusal := workflow.NewReviewPolicyRefusal("openai-codex", "cyber_policy", "openai-codex/gpt-6.2-sol", false, "", "gitmoot review request ...")
 	put("review-refused", string(workflow.JobFailed), workflow.JobPayload{ReviewPolicyRefusal: &refusal})
 	state, description = reviewLevelStatusFromStore(ctx, store, home, "gitmoot/gitmoot", 7, decision)
 	if state != "pending" || !strings.Contains(description, workflow.ReviewPolicyRefusalLabel) {
