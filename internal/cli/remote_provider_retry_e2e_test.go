@@ -219,14 +219,17 @@ func TestRemoteReviewRetriesSyncIn502WhenTheDestroyFailsToo3264(t *testing.T) {
 	requireAttemptStates(t, outcome, db.ExecBackendAttemptStateDestroying, db.ExecBackendAttemptStateDestroyed)
 }
 
-// #3273: a provider outage also answers envd with 500, or with one of the
-// gateway's own 52x codes. The review retries on a fresh sandbox all the same;
-// a 4xx is still final.
-func TestRemoteReviewRetriesAnyEnvd5xxInSetup3273(t *testing.T) {
+// #3273: a provider outage also answers envd with 500, with one of the
+// gateway's own 52x codes, or by ending the process stream as unavailable. The
+// review retries on a fresh sandbox all the same; a 4xx, and a sandbox whose
+// disk is full, are still final.
+func TestRemoteReviewRetriesAnyProviderFailureInSetup3273(t *testing.T) {
 	for _, tc := range []struct{ status, creates int }{
 		{http.StatusInternalServerError, 2},
 		{522, 2},
+		{remoteLifecycleStreamUnavailable, 2},
 		{http.StatusBadRequest, 1},
+		{http.StatusInsufficientStorage, 1},
 	} {
 		t.Run(fmt.Sprint(tc.status), func(t *testing.T) {
 			outcome := runRemoteReviewAgainstProvider(t, func(harness *remoteLifecycleHarness, _ *db.Store) {

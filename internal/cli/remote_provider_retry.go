@@ -53,7 +53,10 @@ var remoteProviderRetryBackoffs = []time.Duration{20 * time.Second, 60 * time.Se
 // see the original.
 type remoteProviderRefusalError struct {
 	provider string
+	// status is the HTTP status, or 0 when the provider lost the sandbox's
+	// process stream; reason then says how.
 	status   int
+	reason   string
 	phase    string
 	attempts int
 	err      error
@@ -68,7 +71,11 @@ func (e *remoteProviderRefusalError) Error() string {
 	if e.attempts > 1 {
 		times = fmt.Sprintf("%d times", e.attempts)
 	}
-	message := fmt.Sprintf("%s refused new sandboxes %s (HTTP %d during %s).", label, times, e.status, e.phase)
+	answer := e.reason
+	if e.status != 0 {
+		answer = fmt.Sprintf("HTTP %d", e.status)
+	}
+	message := fmt.Sprintf("%s refused new sandboxes %s (%s during %s).", label, times, answer, e.phase)
 	if e.provider == config.RemoteExecProviderE2B {
 		message += " A common cause is the E2B account spending limit; check the E2B dashboard."
 	}
@@ -97,24 +104,28 @@ func remoteProviderPhase(provisioned bool) string {
 	return remoteProviderPhaseProvision
 }
 
-// remoteProviderRefusalStatus reports the 5xx a provider answered. Before the
-// instance exists only a 502/503/504 to the create counts; after it, any 5xx
-// from envd, because then the sandbox is known and can be destroyed: a provider
-// outage also shows as an envd 500 (#3273). A 4xx, a cost-cap or admission
-// refusal, and a transport failure carry no HTTPStatusError status in this set.
-func remoteProviderRefusalStatus(err error, provisioned bool) (int, bool) {
+// remoteProviderRefusal reports a failed attempt that was the provider's fault.
+// Before the instance exists only a 502/503/504 to the create counts. After it,
+// whatever remoteProviderFailedBeforeRun blames on the provider does, because
+// then the sandbox is known and can be destroyed: one outage answers envd with
+// 502, 503, 500 or a lost process stream (#3273). The exception is 507, envd's
+// answer when the sandbox's disk is full, which a fresh sandbox of the same
+// template repeats. A 4xx, a cost-cap or admission refusal, and a transport
+// failure are never a refusal.
+func remoteProviderRefusal(err error, provisioned bool) (status int, reason string, ok bool) {
 	var statusErr *e2b.HTTPStatusError
-	if !errors.As(err, &statusErr) {
-		return 0, false
+	if errors.As(err, &statusErr) {
+		status = statusErr.StatusCode
 	}
 	if provisioned {
-		return statusErr.StatusCode, statusErr.Envd() && statusErr.StatusCode >= 500 && statusErr.StatusCode <= 599
+		reason, ok = remoteProviderFailedBeforeRun(err)
+		return status, reason, ok && status != http.StatusInsufficientStorage
 	}
-	switch statusErr.StatusCode {
+	switch status {
 	case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
-		return statusErr.StatusCode, statusErr.Operation == e2b.OperationCreate
+		return status, "", statusErr.Operation == e2b.OperationCreate
 	}
-	return 0, false
+	return 0, "", false
 }
 
 // e2bSpendLimitRefusal reports an E2B create refused with 402 Payment
@@ -129,6 +140,9 @@ func e2bSpendLimitRefusal(err error, provider string) bool {
 func (w jobWorker) recordRemoteProviderRetry(ctx context.Context, job db.Job, refusal *remoteProviderRefusalError, backoff time.Duration) {
 	message := fmt.Sprintf("attempt=%d status=%d phase=%s next_attempt=%d backoff=%s: %v",
 		refusal.attempts, refusal.status, refusal.phase, refusal.attempts+1, backoff, refusal.err)
+	if refusal.status == 0 {
+		message = "reason=" + refusal.reason + " " + message
+	}
 	if err := w.Store.AddJobEvent(context.WithoutCancel(ctx), db.JobEvent{
 		JobID: job.ID, Kind: remoteProviderRetryEventKind, Message: message, Provider: refusal.provider,
 	}); err != nil {
