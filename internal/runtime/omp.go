@@ -865,6 +865,15 @@ var ompLoadBearingEventTypes = map[string]struct{}{
 	"agent_end":        {},
 }
 
+// The omp stream rows that repeat growing content on every update, and are
+// nearly all of a long run's bytes. omp writes "type" first, and each prefix
+// includes the closing quote of its value, so no other type matches. Neither
+// type is load-bearing.
+const (
+	OmpMessageUpdatePrefix = `{"type":"message_update"`
+	OmpToolUpdatePrefix    = `{"type":"tool_execution_update"`
+)
+
 // ompStdoutRetention narrows the stdout a runner keeps for an omp run to the rows
 // parseOmpStreamJSONWithProvider can read (#3222). omp re-emits the whole partial
 // message on every message_update, so a long run's stdout reaches hundreds of MB,
@@ -889,7 +898,7 @@ type ompStdoutRetention struct {
 }
 
 func (r *ompStdoutRetention) context(ctx context.Context) context.Context {
-	return subprocess.WithStdoutRetention(ctx, r.keep)
+	return subprocess.WithStdoutRetention(ctx, r.keep, OmpMessageUpdatePrefix, OmpToolUpdatePrefix)
 }
 
 func (r *ompStdoutRetention) keep(line []byte) bool {

@@ -35,6 +35,21 @@ func parseOmpForCompare(output string) ompParse {
 	return parsed
 }
 
+// The rows a sandbox may leave out of its copy of the output are rows the
+// parser never reads (#3262).
+func TestOmpStdoutSkipPrefixesNameNoRetainedRow3262(t *testing.T) {
+	retention := &ompStdoutRetention{}
+	prefixes := subprocess.StdoutSkipPrefixes(retention.context(context.Background()))
+	if len(prefixes) == 0 {
+		t.Fatal("no skip prefixes; a sandbox would copy every partial-message row")
+	}
+	for _, prefix := range prefixes {
+		if row := prefix + `,"message":{}}`; retention.keep([]byte(row)) {
+			t.Errorf("the parser reads %s, which a sandbox leaves out", row)
+		}
+	}
+}
+
 // retainOmpStdout passes stream through the omp stdout retention the way a
 // runner's capture does, in the given chunks.
 func retainOmpStdout(t *testing.T, chunks [][]byte) (string, *ompStdoutRetention) {

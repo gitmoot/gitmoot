@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -953,19 +954,19 @@ func (h *providerHarness) serveStart(w http.ResponseWriter, r *http.Request) {
 	}
 	status := fmt.Sprintf("exit status %d", exitCode)
 	h.mu.Lock()
+	const testDataFrameBytes = 1 << 20
 	drop := h.dropStart != nil && h.dropStart(request.Process.Args)
 	if drop {
 		h.detached = &testDetachedProcess{exitCode: exitCode, status: status, providerError: providerError}
 	}
 	h.mu.Unlock()
 	if drop {
-		if half := stdout[:len(stdout)/2]; len(half) > 0 {
+		for half := range slices.Chunk(stdout[:len(stdout)/2], testDataFrameBytes) {
 			writeTestConnectJSON(h.t, w, 0, map[string]any{"event": map[string]any{"data": map[string]any{"stdout": half}}})
 		}
 		w.(http.Flusher).Flush()
 		panic(http.ErrAbortHandler)
 	}
-	const testDataFrameBytes = 1 << 20
 	for len(stdout) > 0 {
 		count := min(len(stdout), testDataFrameBytes)
 		writeTestConnectJSON(h.t, w, 0, map[string]any{"event": map[string]any{"data": map[string]any{"stdout": stdout[:count]}}})

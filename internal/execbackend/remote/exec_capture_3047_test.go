@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"io"
 	"os"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/gitmoot/gitmoot/internal/execbackend"
 	"github.com/gitmoot/gitmoot/internal/execbackend/e2b"
+	"github.com/gitmoot/gitmoot/internal/subprocess"
 )
 
 // gapScript writes interleaved stdout and stderr, ending with a final record
@@ -55,7 +57,188 @@ func TestRemoteExecAnswersADetachedStreamFromTheSandboxCopy(t *testing.T) {
 	}
 }
 
-func TestRemoteExecWithLiveOutputFailsOnADetachedStream(t *testing.T) {
+// replaceReplayDelays makes every read-back retry wait delay.
+func replaceReplayDelays(t *testing.T, delay time.Duration) {
+	t.Helper()
+	previous := captureReplayDelays
+	captureReplayDelays = []time.Duration{delay, delay, delay}
+	t.Cleanup(func() { captureReplayDelays = previous })
+}
+
+// #3262: a runtime delivery streams to a live writer through InstanceRunner,
+// under the omp adapter's stdout retention. A detached stream is still answered
+// from the sandbox's copy, also when the first read of that copy is cut off by
+// the same outage.
+func TestARuntimeDeliveryIsAnsweredFromTheSandboxCopy3262(t *testing.T) {
+	replaceReplayDelays(t, 0)
+	t.Setenv("TMPDIR", t.TempDir())
+	harness := newProviderHarness(t)
+	backend := harness.backend(t)
+	instance := provisionAndSync(t, backend, testSourceRepo(t))
+	replays := 0
+	harness.mu.Lock()
+	harness.dropStart = func(args []string) bool {
+		if slices.Contains(args, "gitmoot-replay") {
+			replays++
+			return replays == 1
+		}
+		return slices.Contains(args, "gitmoot-exec")
+	}
+	harness.mu.Unlock()
+
+	const script = `printf 'skip this row\n'; printf 'warn\n' >&2; printf '{"type":"agent_end","final":true}\n'`
+	ctx := subprocess.WithStdoutRetention(context.Background(), func(line []byte) bool { return !bytes.HasPrefix(line, []byte("skip")) })
+	var live bytes.Buffer
+	result, err := execbackend.InstanceRunner{Backend: backend, Instance: instance}.RunStream(ctx, workspacePath, &live, "sh", "-c", script)
+	if err != nil {
+		t.Fatalf("RunStream = %v; want the finished command's output recovered", err)
+	}
+	if want := "{\"type\":\"agent_end\",\"final\":true}\n"; result.Stdout != want || result.Stderr != "warn\n" {
+		t.Fatalf("stdout %q stderr %q; want the retained rows %q and %q", result.Stdout, result.Stderr, want, "warn\n")
+	}
+	// The summary twice, then one slice of each stream.
+	if replays != 4 {
+		t.Fatalf("read requests = %d, want 4", replays)
+	}
+	if live.Len() == 0 {
+		t.Fatal("the live writer got nothing")
+	}
+}
+
+// The copy leaves out the rows the retention names as skippable, so they do not
+// count toward its bound, and it is read back in slices of which any one can be
+// cut off and read again (#3262).
+func TestRemoteExecReadsAFilteredCopyBackInSlices3262(t *testing.T) {
+	replaceReplayDelays(t, 0)
+	t.Setenv("TMPDIR", t.TempDir())
+	harness := newProviderHarness(t)
+	backend := harness.backend(t)
+	instance := provisionAndSync(t, backend, testSourceRepo(t))
+	// Incompressible, so its compressed copy spans several slices.
+	noise := make([]byte, 400<<10)
+	_, _ = rand.Read(noise)
+	kept := `{"type":"message_end","data":"` + hex.EncodeToString(noise) + "\"}\n"
+	const skipped = `{"type":"message_update"`
+	source := filepath.Join(t.TempDir(), "stream")
+	row := skipped + `,"partial":"` + strings.Repeat("x", 1<<20) + "\"}\n"
+	file, err := os.Create(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range captureCopyLimit>>20 + 1 {
+		if _, err := file.WriteString(row); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := file.WriteString(kept); err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	slicesRead, cut := 0, false
+	harness.mu.Lock()
+	harness.dropStart = func(args []string) bool {
+		if slices.Contains(args, captureSliceScript) {
+			slicesRead++
+			if slicesRead == 2 {
+				cut = true
+				return true
+			}
+			return false
+		}
+		return slices.Contains(args, "gitmoot-exec")
+	}
+	harness.mu.Unlock()
+
+	ctx := subprocess.WithStdoutRetention(context.Background(), func(line []byte) bool { return !bytes.HasPrefix(line, []byte(skipped)) }, skipped)
+	result, err := execbackend.InstanceRunner{Backend: backend, Instance: instance}.RunStream(ctx, workspacePath, io.Discard, "cat", source)
+	if err != nil {
+		t.Fatalf("RunStream = %v; want the filtered copy read back", err)
+	}
+	if result.Stdout != kept {
+		t.Fatalf("stdout is %d bytes; want the %d kept bytes unchanged", len(result.Stdout), len(kept))
+	}
+	if !cut || slicesRead < 4 {
+		t.Fatalf("slices read = %d, cut = %v; want several, one of them read again", slicesRead, cut)
+	}
+}
+
+// A read-back that ran out of its own time is lost output, never the caller's
+// deadline: a caller that saw one would not try the command elsewhere (#3262).
+func TestRemoteExecReadBackDeadlineIsNotTheCallers3262(t *testing.T) {
+	previous := captureReadTimeout
+	captureReadTimeout = time.Nanosecond
+	t.Cleanup(func() { captureReadTimeout = previous })
+	replaceReplayDelays(t, 0)
+	t.Setenv("TMPDIR", t.TempDir())
+	harness := newProviderHarness(t)
+	backend := harness.backend(t)
+	instance := provisionAndSync(t, backend, testSourceRepo(t))
+	harness.mu.Lock()
+	harness.dropStart = func(args []string) bool { return slices.Contains(args, "gitmoot-exec") }
+	harness.mu.Unlock()
+
+	_, err := execbackend.InstanceRunner{Backend: backend, Instance: instance}.RunStream(context.Background(), workspacePath, io.Discard, "sh", "-c", gapScript)
+	var lost *execbackend.CommandLostError
+	if !errors.As(err, &lost) || lost.Reason != execbackend.CommandLostOutput {
+		t.Fatalf("RunStream = %v; want lost output", err)
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		t.Fatalf("RunStream = %v; the read-back's deadline reads as the caller's", err)
+	}
+}
+
+// A copy whose bytes changed between its digest and its read is refused, never
+// returned as the command's output (#3262).
+func TestRemoteExecRefusesACopyThatDoesNotMatchItsDigest3262(t *testing.T) {
+	replaceReplayDelays(t, 0)
+	dir := t.TempDir()
+	t.Setenv("TMPDIR", dir)
+	harness := newProviderHarness(t)
+	backend := harness.backend(t)
+	instance := provisionAndSync(t, backend, testSourceRepo(t))
+	changed := 0
+	harness.mu.Lock()
+	harness.dropStart = func(args []string) bool {
+		if slices.Contains(args, captureReplayScript) {
+			// Byte 4 is gzip's timestamp: the stream still decompresses.
+			_ = filepath.WalkDir(dir, func(path string, entry os.DirEntry, err error) error {
+				if err == nil && entry.Name() == "out.gz" {
+					data, _ := os.ReadFile(path)
+					data[4] ^= 1
+					if os.WriteFile(path, data, 0o600) == nil {
+						changed++
+					}
+				}
+				return nil
+			})
+		}
+		return slices.Contains(args, "gitmoot-exec")
+	}
+	harness.mu.Unlock()
+
+	result, err := execbackend.InstanceRunner{Backend: backend, Instance: instance}.RunStream(context.Background(), workspacePath, io.Discard, "sh", "-c", gapScript)
+	var lost *execbackend.CommandLostError
+	if changed != 1 || !errors.As(err, &lost) || lost.Reason != execbackend.CommandLostOutput {
+		t.Fatalf("RunStream = %q, %v after %d changed copies; want lost output", result.Stdout, err, changed)
+	}
+}
+
+// A prefix is matched literally, whatever it means to sed.
+func TestCaptureSkipScriptMatchesPrefixesLiterally3262(t *testing.T) {
+	const prefix = `a.b*c/d\e[f]^$`
+	command := exec.Command("sed", "-e", captureSkipScript([]string{prefix, "zz"}))
+	command.Stdin = strings.NewReader(prefix + "tail\naxbbc/d\\e[f]^$\nkeep zz\nzz\nlast")
+	out, err := command.Output()
+	if want := "axbbc/d\\e[f]^$\nkeep zz\nlast"; err != nil || string(out) != want {
+		t.Fatalf("sed kept %q (%v); want %q", out, err, want)
+	}
+}
+
+// A command the wrapper cannot start as requested has no copy, so a gap in its
+// stream fails it, marked as lost output.
+func TestRemoteExecUnwrappedFailsOnADetachedStream3262(t *testing.T) {
 	t.Setenv("TMPDIR", t.TempDir())
 	harness := newProviderHarness(t)
 	backend := harness.backend(t)
@@ -64,17 +247,17 @@ func TestRemoteExecWithLiveOutputFailsOnADetachedStream(t *testing.T) {
 	harness.dropStart = func(args []string) bool { return slices.Contains(args, gapScript) }
 	harness.mu.Unlock()
 
-	var live bytes.Buffer
 	stream, err := backend.Exec(context.Background(), instance, execbackend.Command{
-		Name: "sh", Args: []string{"-c", gapScript}, Dir: workspacePath, Output: &live,
+		Name: "sh", Args: []string{"-c", gapScript}, Dir: workspacePath, Env: []string{"SHLVL=1"},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	_, err = stream.Wait()
 	var gap *e2b.StreamGapError
-	if !errors.As(err, &gap) {
-		t.Fatalf("Wait error = %v; want the gap reported, since a live stream has no sandbox copy", err)
+	var lost *execbackend.CommandLostError
+	if !errors.As(err, &gap) || !errors.As(err, &lost) || lost.Reason != execbackend.CommandLostOutput {
+		t.Fatalf("Wait error = %v; want the gap reported as lost output", err)
 	}
 }
 
@@ -83,7 +266,7 @@ func TestRemoteExecWithLiveOutputFailsOnADetachedStream(t *testing.T) {
 // lost usage records it had already emitted).
 func TestCaptureWrapperStreamsWhileTheCommandRuns(t *testing.T) {
 	t.Setenv("TMPDIR", t.TempDir())
-	wrapped := captureExecRequest(e2b.StartRequest{Name: "sh", Args: []string{"-c", "echo usage-row; sleep 8"}}, rand.Text())
+	wrapped := captureExecRequest(e2b.StartRequest{Name: "sh", Args: []string{"-c", "echo usage-row; sleep 8"}}, rand.Text(), nil)
 	cmd := exec.Command(wrapped.Name, wrapped.Args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	stdout, err := cmd.StdoutPipe()
@@ -152,7 +335,7 @@ func TestCaptureWrapperNeverMarksAShortCopyComplete(t *testing.T) {
 		t.Fatal(err)
 	}
 	var stdout, stderr bytes.Buffer
-	wrapped := captureExecRequest(e2b.StartRequest{Name: "sh", Args: []string{"-c", "echo usage-row; exit 4"}}, id)
+	wrapped := captureExecRequest(e2b.StartRequest{Name: "sh", Args: []string{"-c", "echo usage-row; exit 4"}}, id, nil)
 	cmd := exec.Command(wrapped.Name, wrapped.Args...)
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	err := cmd.Run()

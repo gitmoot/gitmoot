@@ -1,9 +1,13 @@
 package remote
 
 import (
+	"compress/gzip"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"slices"
 	"strconv"
 	"strings"
@@ -11,18 +15,19 @@ import (
 
 	"github.com/gitmoot/gitmoot/internal/execbackend"
 	"github.com/gitmoot/gitmoot/internal/execbackend/e2b"
+	"github.com/gitmoot/gitmoot/internal/subprocess"
 )
 
 // A remote command's envd stream can drop and be reattached (#3047), and
 // Connect does not replay what the process wrote while detached. A command
-// whose output is read at its end (no live Output writer, which is how the
-// runtimes run) therefore streams as before while tee keeps a copy of its
-// stdout and stderr in the sandbox. A stream that was detached at any point is
-// answered from that copy once the process has ended, so the caller never
-// parses output with a hole in it; output streamed before an interruption the
-// copy cannot repair (cancellation, a lost sandbox) is still returned. A
-// command with a live Output writer is not wrapped, and a gap in its stream
-// fails it.
+// therefore streams as before while tee keeps a copy of its stdout and stderr
+// in the sandbox. A stream that was detached at any point is answered from
+// that copy once the process has ended, so the caller never parses output with
+// a hole in it; output streamed before an interruption the copy cannot repair
+// (cancellation, a lost sandbox) is still returned. A live Output writer, which
+// every runtime delivery has for its transcript, sees only what was streamed:
+// it can miss what the command wrote while detached, and the result does not
+// (#3262).
 //
 // captureDir is the one definition of a capture's location: the capture id,
 // $1, below the guest's $TMPDIR. Capture and replay both run with the
@@ -60,6 +65,10 @@ const (
 // unmarked. The tee's stream goes to the wrapper's own stdout or stderr, kept
 // as fd 4 and fd 2 and never reopened by name.
 //
+// The copy of stdout leaves out the rows the caller's stdout retention names as
+// skippable, before the bound applies (#3262): an omp run writes up to
+// gigabytes of partial-message rows that no reader keeps.
+//
 // The capture completes only when every writer has closed the pipes, as a
 // direct envd stream does, so a descendant's late output is in the copy. The
 // copy is marked complete only after both tees and both copies succeeded
@@ -70,9 +79,10 @@ const (
 // unwrapped. The host retires the directory once it has the output
 // (captureRetireScript).
 //
-// Arguments: the capture id, the bound, the mode, the command and its
-// arguments. After the set: $1 directory, $2 PATH set or empty, $3 PATH, $4
-// id, $5 bound, $6 mode, then the command; gitmoot_exec_run is the one place
+// Arguments: the capture id, the bound, the mode, the sed script that drops
+// skippable stdout rows (or nothing), the command and its arguments. After the
+// set: $1 directory, $2 PATH set or empty, $3 PATH, $4 id, $5 bound, $6 mode,
+// $7 sed script, then the command; gitmoot_exec_run is the one place
 // that turns them into the command, wrapped or not. The id stays in $4 once
 // the directory is derived: dropping a middle positional parameter takes a
 // shell variable, which the command could inherit. Every helper takes the
@@ -83,30 +93,55 @@ const (
 // failed redirection would end the wrapper before it reports the command's
 // status.
 const captureExecScript = `set -- ` + captureDir + ` "${PATH+set}" "${PATH-}" "$@"; ` + captureHelperPATH + `
-gitmoot_exec_run() { if [ -n "$2" ]; then PATH=$3; else unset PATH; fi; shift 6; exec "$@"; }
+gitmoot_exec_run() { if [ -n "$2" ]; then PATH=$3; else unset PATH; fi; shift 7; exec "$@"; }
+gitmoot_exec_skip() { if [ -n "$2" ]; then LC_ALL=C sed -e "$2"; else cat; fi; echo "$?" >"$1/out.skip"; }
 gitmoot_exec_copy() { if [ "$3" = tail ]; then tail -c "$2"; else head -c "$2"; fi >"$1/$4"; echo "$?" >"$1/$4.copy"; cat >/dev/null; }
 gitmoot_exec_tee() { if [ -d /proc/self/fd ]; then tee -- /proc/self/fd/5; else tee -- /dev/fd/5; fi; }
 { mkdir -m 700 -p -- "$1" && echo 999 >"$1/status"; } 2>/dev/null || gitmoot_exec_run "$@"
-{ { { ( gitmoot_exec_run "$@" ) 2>&1 1>&3 3>&- 4>&-; printf '%3d\n' "$?" 1<>"$1/status" 2>/dev/null; } | { gitmoot_exec_tee 5>&1 >&2 2>/dev/null 3>&- 4>&-; echo "$?" >"$1/err.tee" 2>/dev/null; } | gitmoot_exec_copy "$1" "$5" "$6" err >/dev/null 2>&1 3>&- 4>&-; } 3>&1 | { gitmoot_exec_tee 5>&1 >&4 2>/dev/null 4>&-; echo "$?" >"$1/out.tee" 2>/dev/null; } | gitmoot_exec_copy "$1" "$5" "$6" out >/dev/null 2>&1 4>&-; } 4>&1
+{ { { ( gitmoot_exec_run "$@" ) 2>&1 1>&3 3>&- 4>&-; printf '%3d\n' "$?" 1<>"$1/status" 2>/dev/null; } | { gitmoot_exec_tee 5>&1 >&2 2>/dev/null 3>&- 4>&-; echo "$?" >"$1/err.tee" 2>/dev/null; } | gitmoot_exec_copy "$1" "$5" "$6" err >/dev/null 2>&1 3>&- 4>&-; } 3>&1 | { gitmoot_exec_tee 5>&1 >&4 2>/dev/null 4>&-; echo "$?" >"$1/out.tee" 2>/dev/null; } | gitmoot_exec_skip "$1" "$7" 2>/dev/null 4>&- | gitmoot_exec_copy "$1" "$5" "$6" out >/dev/null 2>&1 4>&-; } 4>&1
 { read -r s <"$1/status" && [ "$s" != 999 ]; } 2>/dev/null || { echo "gitmoot-exec: lost this command's exit status" >&2; exit 125; }
-{ read -r o <"$1/out.tee" && read -r e <"$1/err.tee" && read -r a <"$1/out.copy" && read -r b <"$1/err.copy" && [ "$o$e$a$b" = 0000 ] && { [ "$6" = tail ] || { x=$(wc -c <"$1/out") && y=$(wc -c <"$1/err") && [ "${x##* }" -lt "$5" ] && [ "${y##* }" -lt "$5" ]; }; } && ( : >"$1/complete" ); } 2>/dev/null
+{ read -r o <"$1/out.tee" && read -r e <"$1/err.tee" && read -r a <"$1/out.copy" && read -r b <"$1/err.copy" && read -r k <"$1/out.skip" && [ "$o$e$a$b$k" = 00000 ] && { [ "$6" = tail ] || { x=$(wc -c <"$1/out") && y=$(wc -c <"$1/err") && [ "${x##* }" -lt "$5" ] && [ "${y##* }" -lt "$5" ]; }; } && ( : >"$1/complete" ); } 2>/dev/null
 exit "$s"`
 
 // captureCopyLimit bounds the sandbox's copy of each stream of a command
 // without a MaxOutputBytes, whose host side keeps all of it. 64 MiB holds a
-// long runtime transcript; a stream past it is still returned whole when it
-// never detached, and a detached one fails as an unwrapped command would.
+// long runtime transcript without its skippable rows; a stream past it is still
+// returned whole when it never detached, and a detached one fails as an
+// unwrapped command would.
 const captureCopyLimit = 64 << 20
+
+// The read-back is many short requests rather than one long one (#3262): a
+// provider may assemble a command's whole output before it answers, so a large
+// single read is the least likely to survive the outage that made it needed.
+const (
+	// captureReadSlice is the most one request returns.
+	captureReadSlice = 192 << 10
+)
+
+// captureReadTimeout bounds the whole read-back.
+var captureReadTimeout = 10 * time.Minute
+
+// captureReplayDelays are the waits before each further attempt of one read
+// request. The outage that detached the command can still be going on when the
+// command ends, and a read changes nothing the next one depends on.
+var captureReplayDelays = []time.Duration{2 * time.Second, 10 * time.Second, 30 * time.Second}
 
 // captureRetireTimeout bounds retiring a capture end to end, apart from the
 // command's own context: the command has already answered, so a stalled
 // retirement must not hold its result.
 const captureRetireTimeout = 5 * time.Second
 
-// captureReplayScript prints a complete copy, or fails if the copy was never
-// marked complete.
+// captureReplayScript compresses a complete copy and prints the size and
+// SHA-256 of each compressed stream, stdout first. It fails if the copy was
+// never marked complete.
 const captureReplayScript = `set -- ` + captureDir + `; ` + captureHelperPATH + `
-[ -f "$1/complete" ] && cat -- "$1/out" && cat -- "$1/err" >&2`
+[ -f "$1/complete" ] || exit 1
+for f in out err; do gzip -c <"$1/$f" >"$1/$f.gz" && wc -c <"$1/$f.gz" && sha256sum <"$1/$f.gz" || exit 1; done`
+
+// captureSliceScript prints $4 bytes of the compressed stream $2, starting at
+// its byte $3 (the first is 1).
+const captureSliceScript = `set -- ` + captureDir + ` "$2" "$3" "$4"; ` + captureHelperPATH + `
+tail -c "+$3" <"$1/$2.gz" | head -c "$4"`
 
 // captureRetireScript removes a capture once its output is no longer needed.
 const captureRetireScript = `set -- ` + captureDir + `; ` + captureHelperPATH + `
@@ -167,18 +202,36 @@ var captureShellManagedNames = []string{
 	"REPLY", "SECONDS", "SHELLOPTS", "SHLVL", "SRANDOM", "UID",
 }
 
+// captureSkipScript is the sed script that deletes the lines starting with one
+// of prefixes, or "" without any.
+func captureSkipScript(prefixes []string) string {
+	var script strings.Builder
+	for _, prefix := range prefixes {
+		script.WriteString("/^")
+		for i := 0; i < len(prefix); i++ {
+			if strings.IndexByte(`\/.*[]^$`, prefix[i]) >= 0 {
+				script.WriteByte('\\')
+			}
+			script.WriteByte(prefix[i])
+		}
+		script.WriteString("/d\n")
+	}
+	return script.String()
+}
+
 // captureExecRequest wraps request so the sandbox keeps a complete copy of its
-// output under id, bounded as captureExecScript describes. The environment
-// stays in the request's environment only.
-func captureExecRequest(request e2b.StartRequest, id string) e2b.StartRequest {
+// output under id, without the stdout lines that start with one of skip, and
+// bounded as captureExecScript describes. The environment stays in the
+// request's environment only.
+func captureExecRequest(request e2b.StartRequest, id string, skip []string) e2b.StartRequest {
 	bound, mode := request.MaxOutputBytes, "tail"
 	if bound == 0 {
 		bound, mode = captureCopyLimit+1, "head"
 	}
 	wrapped := request
 	wrapped.Name = captureShell
-	args := make([]string, 0, 7+len(request.Args))
-	args = append(args, "-c", captureExecScript, "gitmoot-exec", id, strconv.Itoa(bound), mode, request.Name)
+	args := make([]string, 0, 8+len(request.Args))
+	args = append(args, "-c", captureExecScript, "gitmoot-exec", id, strconv.Itoa(bound), mode, captureSkipScript(skip), request.Name)
 	wrapped.Args = append(args, request.Args...)
 	return wrapped
 }
@@ -207,32 +260,117 @@ func (s *capturedStream) Wait() (execbackend.ExecResult, error) {
 		}
 		return result, commandLost(err)
 	}
-	replayed, replayErr := runEnvd(s.ctx, s.envd, e2b.StartRequest{
-		Name:           captureShell,
-		Args:           []string{"-c", captureReplayScript, "gitmoot-replay", s.id},
-		Dir:            s.request.Dir,
-		Env:            s.request.Env,
-		MaxOutputBytes: s.request.MaxOutputBytes,
-	})
-	// A caller that cancelled while the copy was read back sees its
-	// cancellation, even when the read finished before noticing it.
-	if replayErr == nil {
-		replayErr = s.ctx.Err()
-	}
+	stdout, stderr, replayErr := s.replay()
 	// The gap is reported once the process finished, so the capture is done
 	// unless the sandbox was lost or the caller cancelled.
 	var lost *e2b.ProviderLostError
 	if !errors.As(replayErr, &lost) && s.ctx.Err() == nil {
 		s.retire()
 	}
-	if replayErr != nil {
-		// The command ended; only the read-back failed. A loss of the
-		// replay helper stays in the chain for diagnosis and is never
-		// marked as a loss of the command.
-		return result, fmt.Errorf("%w; reading the sandbox's copy of its output failed: %w", gap, replayErr)
+	if s.ctx.Err() != nil {
+		return result, fmt.Errorf("%w; reading the sandbox's copy of its output failed: %w", gap, s.ctx.Err())
 	}
-	result.Stdout, result.Stderr = replayed.Stdout, replayed.Stderr
+	if replayErr != nil {
+		// Only the text: the read's own deadline is not the caller's, and a
+		// loss of its helper is not a loss of the command.
+		return result, commandLost(fmt.Errorf("%w; reading the sandbox's copy of its output failed: %v", gap, replayErr))
+	}
+	result.Stdout, result.Stderr = stdout, stderr
 	return result, gap.ProcessErr
+}
+
+// replay reads the sandbox's copy of the output and returns it as the intact
+// stream would have: the caller's stdout retention applies.
+func (s *capturedStream) replay() (stdout, stderr string, err error) {
+	ctx, cancel := context.WithTimeout(s.ctx, captureReadTimeout)
+	defer cancel()
+	summary, err := s.readRequest(ctx, -1, captureReplayScript)
+	if err != nil {
+		return "", "", err
+	}
+	// Per stream: its size, its SHA-256, and sha256sum's "-" for stdin.
+	fields := strings.Fields(summary)
+	if len(fields) != 6 {
+		return "", "", fmt.Errorf("unexpected summary of the copy: %.200q", summary)
+	}
+	var out, errOut strings.Builder
+	capture, text := subprocess.RetainStdout(s.ctx, &out)
+	if err := s.readCopy(ctx, "out", fields[0], fields[1], capture); err != nil {
+		return "", "", err
+	}
+	if err := s.readCopy(ctx, "err", fields[3], fields[4], &errOut); err != nil {
+		return "", "", err
+	}
+	return text(), errOut.String(), nil
+}
+
+// readCopy reads one compressed stream slice by slice, verifies its size and
+// digest, and writes its content to dst.
+func (s *capturedStream) readCopy(ctx context.Context, name, size, digest string, dst io.Writer) error {
+	total, err := strconv.Atoi(size)
+	if err != nil || total <= 0 || total > 2*captureCopyLimit {
+		return fmt.Errorf("unexpected size of the copy of %s: %.40q", name, size)
+	}
+	var packed strings.Builder
+	packed.Grow(total)
+	for packed.Len() < total {
+		count := min(captureReadSlice, total-packed.Len())
+		slice, err := s.readRequest(ctx, count, captureSliceScript, name, strconv.Itoa(packed.Len()+1), strconv.Itoa(count))
+		if err != nil {
+			return err
+		}
+		packed.WriteString(slice)
+	}
+	if sum := sha256.Sum256([]byte(packed.String())); hex.EncodeToString(sum[:]) != digest {
+		return fmt.Errorf("the copy of %s does not match its SHA-256", name)
+	}
+	content, err := gzip.NewReader(strings.NewReader(packed.String()))
+	if err != nil {
+		return fmt.Errorf("decompress the copy of %s: %w", name, err)
+	}
+	written, err := io.Copy(dst, io.LimitReader(content, captureCopyLimit+1))
+	if err != nil {
+		return fmt.Errorf("decompress the copy of %s: %w", name, err)
+	}
+	if written > captureCopyLimit {
+		return fmt.Errorf("the copy of %s is larger than %d bytes", name, captureCopyLimit)
+	}
+	return nil
+}
+
+// readRequest runs one read script against the capture and returns its stdout,
+// trying again after a transport failure or, when want is not negative, an
+// answer that is not want bytes long. The script's own failure is final.
+func (s *capturedStream) readRequest(ctx context.Context, want int, script string, args ...string) (string, error) {
+	request := e2b.StartRequest{
+		Name:           captureShell,
+		Args:           append([]string{"-c", script, "gitmoot-replay", s.id}, args...),
+		Dir:            s.request.Dir,
+		Env:            s.request.Env,
+		MaxOutputBytes: captureReadSlice + 1,
+	}
+	// The caller's retention selects lines of the output, not of a slice.
+	raw := subprocess.WithStdoutRetention(ctx, nil)
+	for attempt := 0; ; attempt++ {
+		result, err := runEnvd(raw, s.envd, request)
+		if err == nil && want >= 0 && len(result.Stdout) != want {
+			err = fmt.Errorf("read %d bytes of the copy, want %d", len(result.Stdout), want)
+		}
+		if err == nil {
+			return result.Stdout, nil
+		}
+		var exit *e2b.ExitError
+		if errors.As(err, &exit) || attempt == len(captureReplayDelays) {
+			return "", err
+		}
+		timer := time.NewTimer(captureReplayDelays[attempt])
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return "", fmt.Errorf("%w (last failure: %v)", ctx.Err(), err)
+		case <-timer.C:
+		}
+	}
 }
 
 // retire removes the capture of a command that has ended, once the host has
@@ -266,10 +404,15 @@ func (s commandStream) Wait() (execbackend.ExecResult, error) {
 	return result, commandLost(err)
 }
 
-// commandLost marks a provider loss on the requested command's own stream as
-// execbackend.CommandLostError (#3141). Callers pass only that stream's
-// error, never a helper's.
+// commandLost marks what a provider took from the requested command as
+// execbackend.CommandLostError: its stream before it ended (#3141), or, once it
+// had ended, output the sandbox's copy could not restore (#3262). Callers pass
+// only the command's own error, never a helper's alone.
 func commandLost(err error) error {
+	var gap *e2b.StreamGapError
+	if errors.As(err, &gap) {
+		return &execbackend.CommandLostError{Reason: execbackend.CommandLostOutput, Err: err}
+	}
 	var lost *e2b.ProviderLostError
 	if !errors.As(err, &lost) {
 		return err
