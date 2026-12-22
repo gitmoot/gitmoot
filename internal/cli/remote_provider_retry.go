@@ -97,25 +97,24 @@ func remoteProviderPhase(provisioned bool) string {
 	return remoteProviderPhaseProvision
 }
 
-// remoteProviderRefusalStatus reports the 502/503/504 a provider answered.
-// Before the instance exists only the create counts; after it, only envd,
-// because then the sandbox is known and can be destroyed. A 4xx, a cost-cap or
-// admission refusal, and a transport failure carry no HTTPStatusError status in
-// this set.
+// remoteProviderRefusalStatus reports the 5xx a provider answered. Before the
+// instance exists only a 502/503/504 to the create counts; after it, any 5xx
+// from envd, because then the sandbox is known and can be destroyed: a provider
+// outage also shows as an envd 500 (#3273). A 4xx, a cost-cap or admission
+// refusal, and a transport failure carry no HTTPStatusError status in this set.
 func remoteProviderRefusalStatus(err error, provisioned bool) (int, bool) {
 	var statusErr *e2b.HTTPStatusError
 	if !errors.As(err, &statusErr) {
 		return 0, false
 	}
+	if provisioned {
+		return statusErr.StatusCode, statusErr.Envd() && statusErr.StatusCode >= 500 && statusErr.StatusCode <= 599
+	}
 	switch statusErr.StatusCode {
 	case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
-	default:
-		return 0, false
+		return statusErr.StatusCode, statusErr.Operation == e2b.OperationCreate
 	}
-	if provisioned {
-		return statusErr.StatusCode, statusErr.Envd()
-	}
-	return statusErr.StatusCode, statusErr.Operation == e2b.OperationCreate
+	return 0, false
 }
 
 // e2bSpendLimitRefusal reports an E2B create refused with 402 Payment
