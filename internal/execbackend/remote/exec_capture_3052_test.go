@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -22,11 +23,11 @@ import (
 // request without MaxOutputBytes gets limit in place of captureCopyLimit, set
 // through the wrapper's bound argument, and a non-empty helpers directory is
 // searched before the wrapper's own helper PATH, so a test can stand in a
-// failing helper.
-func runCaptureWrapper(t *testing.T, tmp, id string, request e2b.StartRequest, limit int, helpers string) (string, string, int, string) {
+// failing helper. skip names the stdout rows the copy leaves out.
+func runCaptureWrapper(t *testing.T, tmp, id string, request e2b.StartRequest, limit int, helpers string, skip ...string) (string, string, int, string) {
 	t.Helper()
 	t.Setenv("TMPDIR", tmp)
-	wrapped := captureExecRequest(request, id, nil)
+	wrapped := captureExecRequest(request, id, skip)
 	if request.MaxOutputBytes == 0 {
 		wrapped.Args[4] = strconv.Itoa(limit + 1)
 	}
@@ -350,5 +351,54 @@ func TestRemoteExecCopyFailureNeverFailsACompleteStream3052(t *testing.T) {
 	var gap *e2b.StreamGapError
 	if !errors.As(err, &gap) {
 		t.Fatalf("Wait = %v; want the gap reported, since there is no copy to replay", err)
+	}
+}
+
+// A filter that ends early must not end the command: the wrapper drains what
+// the filter left unread and marks the copy incomplete (#3266).
+func TestCaptureWrapperOutlivesAFailedFilter3266(t *testing.T) {
+	sed := failingHelper(t, "sed", "exit 4")
+	const script = `i=0; while [ $i -lt 40000 ]; do echo "row $i 0123456789"; i=$((i+1)); done; echo last; exit 3`
+	stdout, _, code, dir := runCaptureWrapper(t, t.TempDir(), "NOSED", e2b.StartRequest{Name: "sh", Args: []string{"-c", script}}, captureCopyLimit, sed, "skipped")
+	if rows := strings.Count(stdout, "\n"); code != 3 || rows != 40001 || !strings.HasSuffix(stdout, "\nlast\n") {
+		t.Fatalf("wrapper exit %d with %d rows; want the command's exit 3 and all 40001 rows", code, rows)
+	}
+	if exists(filepath.Join(dir, "complete")) {
+		t.Fatal("a copy whose filter failed is marked complete")
+	}
+}
+
+// A read whose response starts and then stalls is read again long before the
+// whole read-back runs out of time (#3266).
+func TestRemoteExecReadsAStalledCopyAgain3266(t *testing.T) {
+	previous := captureReadAttemptTimeout
+	captureReadAttemptTimeout = 2 * time.Second
+	t.Cleanup(func() { captureReadAttemptTimeout = previous })
+	replaceReplayDelays(t, 0)
+	t.Setenv("TMPDIR", t.TempDir())
+	harness := newProviderHarness(t)
+	backend := harness.backend(t)
+	instance := provisionAndSync(t, backend, testSourceRepo(t))
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	stalled := false
+	harness.mu.Lock()
+	harness.dropStart = func(args []string) bool {
+		if slices.Contains(args, captureReplayScript) && !stalled {
+			stalled = true
+			harness.mu.Unlock()
+			<-release
+			harness.mu.Lock()
+			return false
+		}
+		return slices.Contains(args, "gitmoot-exec")
+	}
+	harness.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	result, err := execbackend.InstanceRunner{Backend: backend, Instance: instance}.RunStream(ctx, workspacePath, io.Discard, "sh", "-c", "echo first; echo second")
+	if err != nil || result.Stdout != "first\nsecond\n" {
+		t.Fatalf("RunStream = %q, %v; want the whole output, read again after the stall", result.Stdout, err)
 	}
 }

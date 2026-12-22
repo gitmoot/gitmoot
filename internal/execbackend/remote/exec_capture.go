@@ -67,7 +67,8 @@ const (
 //
 // The copy of stdout leaves out the rows the caller's stdout retention names as
 // skippable, before the bound applies (#3262): an omp run writes up to
-// gigabytes of partial-message rows that no reader keeps.
+// gigabytes of partial-message rows that no reader keeps. A filter that ends
+// early drains its input as the copy does, and leaves the copy unmarked.
 //
 // The capture completes only when every writer has closed the pipes, as a
 // direct envd stream does, so a descendant's late output is in the copy. The
@@ -94,7 +95,7 @@ const (
 // status.
 const captureExecScript = `set -- ` + captureDir + ` "${PATH+set}" "${PATH-}" "$@"; ` + captureHelperPATH + `
 gitmoot_exec_run() { if [ -n "$2" ]; then PATH=$3; else unset PATH; fi; shift 7; exec "$@"; }
-gitmoot_exec_skip() { if [ -n "$2" ]; then LC_ALL=C sed -e "$2"; else cat; fi; echo "$?" >"$1/out.skip"; }
+gitmoot_exec_skip() { if [ -n "$2" ]; then LC_ALL=C sed -e "$2"; else cat; fi; echo "$?" >"$1/out.skip"; cat >/dev/null; }
 gitmoot_exec_copy() { if [ "$3" = tail ]; then tail -c "$2"; else head -c "$2"; fi >"$1/$4"; echo "$?" >"$1/$4.copy"; cat >/dev/null; }
 gitmoot_exec_tee() { if [ -d /proc/self/fd ]; then tee -- /proc/self/fd/5; else tee -- /dev/fd/5; fi; }
 { mkdir -m 700 -p -- "$1" && echo 999 >"$1/status"; } 2>/dev/null || gitmoot_exec_run "$@"
@@ -120,6 +121,11 @@ const (
 
 // captureReadTimeout bounds the whole read-back.
 var captureReadTimeout = 10 * time.Minute
+
+// captureReadAttemptTimeout bounds one attempt of one read request, so a
+// response that started and then stalled is read again instead of holding the
+// whole read-back.
+var captureReadAttemptTimeout = 2 * time.Minute
 
 // captureReplayDelays are the waits before each further attempt of one read
 // request. The outage that detached the command can still be going on when the
@@ -352,7 +358,9 @@ func (s *capturedStream) readRequest(ctx context.Context, want int, script strin
 	// The caller's retention selects lines of the output, not of a slice.
 	raw := subprocess.WithStdoutRetention(ctx, nil)
 	for attempt := 0; ; attempt++ {
-		result, err := runEnvd(raw, s.envd, request)
+		attemptCtx, cancel := context.WithTimeout(raw, captureReadAttemptTimeout)
+		result, err := runEnvd(attemptCtx, s.envd, request)
+		cancel()
 		if err == nil && want >= 0 && len(result.Stdout) != want {
 			err = fmt.Errorf("read %d bytes of the copy, want %d", len(result.Stdout), want)
 		}
