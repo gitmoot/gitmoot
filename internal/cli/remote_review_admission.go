@@ -518,9 +518,11 @@ func (w jobWorker) remoteReviewRetryAdmission(ctx context.Context, job db.Job) e
 		// nothing, so its next lifecycle keeps the cloud attempt it never used.
 		// #3132: an AnySandbox review whose provider lost its run is requeued
 		// once on E2B, a different provider, so that lifecycle gets its attempt.
-		// Its generation is a parsed field, never a substring of provider text.
-		if event.Kind == remoteReviewProviderFallbackEventKind {
-			if granted, ok := remoteReviewProviderFallbackGeneration(event.Message); ok && granted == generation {
+		// #3259: a disk-guard-routed review whose sandbox request got no
+		// response is retried, though the request had reserved its attempt.
+		// The generation is a parsed field, never a substring of provider text.
+		if event.Kind == remoteReviewProviderFallbackEventKind || event.Kind == diskGuardRetryAttemptGrantEventKind {
+			if granted, ok := remoteReviewGrantedGeneration(event.Message); ok && granted == generation {
 				return nil
 			}
 			continue

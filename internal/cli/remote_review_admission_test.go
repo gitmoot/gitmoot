@@ -56,11 +56,19 @@ func (s remoteReviewAdmissionGitHubStub) GetCombinedStatus(context.Context, gith
 type remoteReviewProbeBackend struct {
 	provisionCalls int
 	provisionErr   error
+	// reserve, when set, writes the attempt row the ledger backend writes
+	// before it asks the provider for a sandbox.
+	reserve func(execbackend.JobScope) error
 }
 
 func (b *remoteReviewProbeBackend) Name() execbackend.Backend { return execbackend.Remote }
-func (b *remoteReviewProbeBackend) Provision(context.Context, execbackend.JobScope) (*execbackend.Instance, error) {
+func (b *remoteReviewProbeBackend) Provision(_ context.Context, scope execbackend.JobScope) (*execbackend.Instance, error) {
 	b.provisionCalls++
+	if b.reserve != nil {
+		if err := b.reserve(scope); err != nil {
+			return nil, err
+		}
+	}
 	return nil, b.provisionErr
 }
 func (*remoteReviewProbeBackend) Attach(context.Context, string) (*execbackend.Instance, error) {

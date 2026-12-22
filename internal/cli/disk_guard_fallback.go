@@ -42,10 +42,9 @@ const (
 )
 
 // diskGuardRemoteRouteCheck reports why a local review cannot run remotely, or
-// nil when it can. Exact pull-request head, no earlier
-// cloud attempt (remote admission allows one), and a runtime and model that
-// run remotely.
-func diskGuardRemoteRouteCheck(ctx context.Context, store *db.Store, job db.Job, payload workflow.JobPayload) error {
+// nil when it can: an exact pull-request head, a cloud attempt that remote
+// admission would allow, and a runtime and model that run remotely.
+func diskGuardRemoteRouteCheck(ctx context.Context, worker jobWorker, job db.Job, payload workflow.JobPayload) error {
 	head := strings.ToLower(strings.TrimSpace(payload.HeadSHA))
 	if payload.PullRequest <= 0 || head == "" || dispatchHeadSHAError(head) != nil {
 		return fmt.Errorf("the review has no exact pull-request head, which a remote run requires")
@@ -53,16 +52,14 @@ func diskGuardRemoteRouteCheck(ctx context.Context, store *db.Store, job db.Job,
 	if payload.ReviewNoExecution {
 		return fmt.Errorf("a no-execution review runs only on the local backend (#2364)")
 	}
-	attempts, err := store.ListExecBackendAttemptsForJob(ctx, job.ID)
-	if err != nil {
-		return fmt.Errorf("read earlier cloud attempts: %w", err)
-	}
-	if len(attempts) > 0 {
-		return fmt.Errorf("the review already had a cloud attempt; remote admission allows one")
+	// The rule remote admission applies, not a stricter copy: a copy held a
+	// review forever whose retry admission would have allowed (#3259).
+	if err := worker.remoteReviewRetryAdmission(ctx, job); err != nil {
+		return fmt.Errorf("check earlier cloud attempts: %w", err)
 	}
 	runtimeName := strings.TrimSpace(payload.RuntimeOverride)
 	if runtimeName == "" {
-		agent, err := store.GetAgent(ctx, job.Agent)
+		agent, err := worker.Store.GetAgent(ctx, job.Agent)
 		if err != nil {
 			return fmt.Errorf("read reviewer %q: %w", job.Agent, err)
 		}
@@ -155,7 +152,10 @@ func diskGuardReviewBandDispatch(ctx context.Context, worker jobWorker, jobs []d
 			// durable event and one alert naming why. A review whose route plan
 			// already failed has been alerted with that cause; the atomic
 			// once-per-kind claim makes this call a no-op for it.
-			if payload, err := daemonJobPayload(job); err == nil {
+			// A review inside its retry hold is skipped: the event that set the
+			// hold names the retry time, and claiming the one alert for it would
+			// hide the reason of a later hold that does not end (#3259).
+			if payload, err := daemonJobPayload(job); err == nil && !queuedJobBlockerHeld(job, time.Now().UTC()) {
 				diskGuardHoldReview(ctx, worker, job, payload, reason, diskGuardBandHoldCause(job, payload, remoteAvailable))
 			}
 		}
@@ -210,8 +210,6 @@ func diskGuardBandHoldCause(job db.Job, payload workflow.JobPayload, remoteAvail
 		return errors.New("an earlier remote run of this review was refused, so it is not moved again")
 	case payload.PolicyRoutedReview:
 		return errors.New("its review policy route is still being decided")
-	case queuedJobBlockerHeld(job, time.Now().UTC()):
-		return errors.New("it is waiting for its blocker retry time")
 	}
 	if name, present := payload.ExecBackendOverride(); present {
 		return fmt.Errorf("it was requested with --exec-backend %s", name)
