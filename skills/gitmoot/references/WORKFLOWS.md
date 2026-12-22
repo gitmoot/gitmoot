@@ -227,12 +227,14 @@ in. Each drop gets its own 3-minute window of retries (backoff from 1 s to
 connected, not failed attempts. Output written while detached is not replayed
 by the provider, so a review's commands stream as usual while keeping a copy of
 their stdout and stderr inside the sandbox, and a reattached command is
-answered from that copy. A command whose copy is missing or incomplete keeps
-what it streamed and fails with "the captured output is incomplete" rather
-than return output with a hole in it; so does a command streaming live output.
+answered from that copy, so a reviewer that finished keeps its verdict. Its
+live transcript can still miss what was written while detached. If reading the
+copy fails, it is tried again after 2, 10 and 30 seconds. A command whose copy
+is missing or incomplete keeps what it streamed and fails with "the captured
+output is incomplete" rather than return output with a hole in it.
 A copy that cannot be written never changes a command's result; it only means
 a later drop cannot be repaired. The copy is bounded (a command's
-`MaxOutputBytes` tail, else 64 MiB per stream, past which it is incomplete)
+`MaxOutputBytes` tail, else 512 MiB per stream, past which it is incomplete)
 and removed once Gitmoot has the output. A review the window could not save
 fails as before;
 re-run it, unless it ran on AnySandbox (below).
@@ -242,11 +244,12 @@ on E2B: its stream dropped and could not be reattached, the cloud ended the
 stream with the Connect code `unavailable` (Lizard's `lizard: unavailable` for
 a dead sandbox), or a reattach met a cloud that answers Connect with
 `unimplemented` (Lizard does, so the reattach above never saves a review
-there) or `not_found` (it no longer knows the process). Only what the
-reviewer's own process stream reported counts. A reviewer that exited,
-whatever its output says, is never requeued, even when reading its output
-back afterwards fails, and neither is a review whose helper steps before the
-reviewer started (such as staging an oversize prompt) failed.
+there) or `not_found` (it no longer knows the process). A reviewer that
+finished after a reattach, but whose output could not be read back, is requeued
+the same way: it has no verdict, and no round is counted. A reviewer whose
+output Gitmoot has is never requeued, whatever that output says, and neither is
+a review whose helper steps before the reviewer started (such as staging an
+oversize prompt) failed.
 The job goes back to the queue as a new attempt pinned to E2B, without the
 router preference: neither `remote_provider` nor `checks_provider =
 "anysandbox"` sends it back, and a checks route keeps its template and upload

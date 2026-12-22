@@ -34,8 +34,16 @@ func providerLost(reason string, err error) error {
 	return &execbackend.CommandLostError{Reason: reason, Err: helperLost(reason, err)}
 }
 
+// providerOutputLost is the error the remote backend returns for a command that
+// finished after a reattach and whose output copy could not be read (#3262).
+func providerOutputLost() error {
+	return &execbackend.CommandLostError{Reason: execbackend.CommandLostOutput,
+		Err: fmt.Errorf("%w; reading the sandbox's copy of its output failed: %w", &e2b.StreamGapError{PID: 42, Gaps: 1},
+			helperLost(e2b.ProviderLostStreamDropped, errors.New(providerLossStreamDrop)))}
+}
+
 // helperLost is an envd provider loss the backend did not mark as the
-// requested command's, such as the output replay's (#3141).
+// requested command's (#3141).
 func helperLost(reason string, err error) error {
 	return &e2b.ProviderLostError{Reason: reason, Err: err}
 }
@@ -232,6 +240,26 @@ func TestAnySandboxReviewFailureThatIsNotAProviderLossIsNotRetried3132(t *testin
 	}
 }
 
+// #3262: a finished reviewer whose output is lost is requeued once on E2B at
+// the same head, and that lifecycle posts nothing and stores no result.
+func TestAnAnySandboxReviewWhoseOutputIsLostRequeuesOnceOnE2B3262(t *testing.T) {
+	f, _ := newProviderLossFixture(t, providerOutputLost(), providerOutputLost())
+	before, err := daemonJobPayload(f.job)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, generation, payload := f.runAndReload(t)
+	if state != string(workflow.JobQueued) || generation != 1 || payload.ExecProviderFallback != config.RemoteExecProviderE2B {
+		t.Fatalf("state=%s generation=%d fallback=%q; want queued at generation 1 on e2b", state, generation, payload.ExecProviderFallback)
+	}
+	if payload.HeadSHA != before.HeadSHA || payload.Result != nil || f.commentCalls != 0 {
+		t.Fatalf("head=%q result=%v comments=%d; want head %q, no result and no comment", payload.HeadSHA, payload.Result, f.commentCalls, before.HeadSHA)
+	}
+	if state, _, _ = f.runAndReload(t); state != string(workflow.JobFailed) {
+		t.Fatalf("after a second loss on E2B: state=%s; want failed", state)
+	}
+}
+
 // #3132: a review on AnySandbox only by the [review] remote_provider default
 // stays on E2B once it fell back: the worker's routing does not stamp the
 // default again and a dispatch scan does not see it as stale. Without the
@@ -313,8 +341,8 @@ func TestAFallenBackReviewFollowsARouteMovedToSandboxd3132(t *testing.T) {
 }
 
 // #3132 review: only a loss of the reviewer's own process authorizes the E2B
-// attempt. A helper the runtime ran before the reviewer (staging an oversize
-// prompt) or after it exited (reading its output back) being lost does not.
+// attempt, or of its output once it finished (#3262). A helper the runtime ran
+// before the reviewer (staging an oversize prompt) being lost does not.
 func TestOnlyTheReviewersOwnProcessLossCounts3132(t *testing.T) {
 	lost := providerLost(e2b.ProviderLostStreamDropped, errors.New(providerLossStreamDrop))
 	agent := func(err error) error { return &runtime.AgentProcessError{Err: err} }
@@ -328,9 +356,7 @@ func TestOnlyTheReviewersOwnProcessLossCounts3132(t *testing.T) {
 	}{
 		{name: "reviewer lost", cause: delivery(agent(fmt.Errorf("omp stream ended: %w", lost))), want: true},
 		{name: "prompt staging helper lost", cause: delivery(fmt.Errorf("stage oversize omp prompt for runner: %w", lost))},
-		{name: "output replay lost after the reviewer exited", cause: delivery(agent(fmt.Errorf("%w; reading the sandbox's copy of its output failed: %w",
-			&e2b.StreamGapError{PID: 42, Gaps: 1, ProcessErr: errors.New("exit status 1")},
-			helperLost(e2b.ProviderLostStreamDropped, errors.New(providerLossStreamDrop)))))},
+		{name: "finished reviewer's output lost", want: true, cause: delivery(agent(providerOutputLost()))},
 		// #3141: only the backend's marker counts, not an envd loss alone,
 		// whatever wraps it.
 		{name: "unmarked envd loss", cause: delivery(agent(fmt.Errorf("omp stream ended: %w", helperLost(e2b.ProviderLostStreamDropped, errors.New(providerLossStreamDrop)))))},

@@ -700,10 +700,11 @@ func (b *Backend) Exec(ctx context.Context, instance *execbackend.Instance, comm
 		Output:         command.Output,
 		MaxOutputBytes: command.MaxOutputBytes,
 	}
-	// A command with a live writer streams as it runs, and one the wrapper
-	// would not start exactly as requested (captureExecWrappable) runs
-	// directly: neither is wrapped, and a gap in its stream fails it.
-	capture := command.Output == nil && captureExecWrappable(request)
+	// A command the wrapper would not start exactly as requested
+	// (captureExecWrappable) runs directly, and a gap in its stream fails it.
+	// A live Output writer does not prevent the capture (#3262): it is a view,
+	// and the caller reads the command's output from the result.
+	capture := captureExecWrappable(request)
 	outgoing, id := request, ""
 	if capture {
 		id = rand.Text()

@@ -17,6 +17,7 @@ import (
 
 	"github.com/gitmoot/gitmoot/internal/execbackend"
 	"github.com/gitmoot/gitmoot/internal/execbackend/e2b"
+	"github.com/gitmoot/gitmoot/internal/subprocess"
 )
 
 // gapScript writes interleaved stdout and stderr, ending with a final record
@@ -55,7 +56,56 @@ func TestRemoteExecAnswersADetachedStreamFromTheSandboxCopy(t *testing.T) {
 	}
 }
 
-func TestRemoteExecWithLiveOutputFailsOnADetachedStream(t *testing.T) {
+// replaceReplayDelays makes every read-back retry wait delay.
+func replaceReplayDelays(t *testing.T, delay time.Duration) {
+	t.Helper()
+	previous := captureReplayDelays
+	captureReplayDelays = []time.Duration{delay, delay, delay}
+	t.Cleanup(func() { captureReplayDelays = previous })
+}
+
+// #3262: a runtime delivery streams to a live writer through InstanceRunner,
+// under the omp adapter's stdout retention. A detached stream is still answered
+// from the sandbox's copy, also when the first read of that copy is cut off by
+// the same outage.
+func TestARuntimeDeliveryIsAnsweredFromTheSandboxCopy3262(t *testing.T) {
+	replaceReplayDelays(t, 0)
+	t.Setenv("TMPDIR", t.TempDir())
+	harness := newProviderHarness(t)
+	backend := harness.backend(t)
+	instance := provisionAndSync(t, backend, testSourceRepo(t))
+	replays := 0
+	harness.mu.Lock()
+	harness.dropStart = func(args []string) bool {
+		if slices.Contains(args, "gitmoot-replay") {
+			replays++
+			return replays == 1
+		}
+		return slices.Contains(args, "gitmoot-exec")
+	}
+	harness.mu.Unlock()
+
+	const script = `printf 'skip this row\n'; printf 'warn\n' >&2; printf '{"type":"agent_end","final":true}\n'`
+	ctx := subprocess.WithStdoutRetention(context.Background(), func(line []byte) bool { return !bytes.HasPrefix(line, []byte("skip")) })
+	var live bytes.Buffer
+	result, err := execbackend.InstanceRunner{Backend: backend, Instance: instance}.RunStream(ctx, workspacePath, &live, "sh", "-c", script)
+	if err != nil {
+		t.Fatalf("RunStream = %v; want the finished command's output recovered", err)
+	}
+	if want := "{\"type\":\"agent_end\",\"final\":true}\n"; result.Stdout != want || result.Stderr != "warn\n" {
+		t.Fatalf("stdout %q stderr %q; want the retained rows %q and %q", result.Stdout, result.Stderr, want, "warn\n")
+	}
+	if replays != 2 {
+		t.Fatalf("read-backs = %d, want 2", replays)
+	}
+	if live.Len() == 0 {
+		t.Fatal("the live writer got nothing")
+	}
+}
+
+// A command the wrapper cannot start as requested has no copy, so a gap in its
+// stream fails it, marked as lost output.
+func TestRemoteExecUnwrappedFailsOnADetachedStream3262(t *testing.T) {
 	t.Setenv("TMPDIR", t.TempDir())
 	harness := newProviderHarness(t)
 	backend := harness.backend(t)
@@ -64,17 +114,17 @@ func TestRemoteExecWithLiveOutputFailsOnADetachedStream(t *testing.T) {
 	harness.dropStart = func(args []string) bool { return slices.Contains(args, gapScript) }
 	harness.mu.Unlock()
 
-	var live bytes.Buffer
 	stream, err := backend.Exec(context.Background(), instance, execbackend.Command{
-		Name: "sh", Args: []string{"-c", gapScript}, Dir: workspacePath, Output: &live,
+		Name: "sh", Args: []string{"-c", gapScript}, Dir: workspacePath, Env: []string{"SHLVL=1"},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	_, err = stream.Wait()
 	var gap *e2b.StreamGapError
-	if !errors.As(err, &gap) {
-		t.Fatalf("Wait error = %v; want the gap reported, since a live stream has no sandbox copy", err)
+	var lost *execbackend.CommandLostError
+	if !errors.As(err, &gap) || !errors.As(err, &lost) || lost.Reason != execbackend.CommandLostOutput {
+		t.Fatalf("Wait error = %v; want the gap reported as lost output", err)
 	}
 }
 

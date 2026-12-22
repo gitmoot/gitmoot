@@ -15,14 +15,14 @@ import (
 
 // A remote command's envd stream can drop and be reattached (#3047), and
 // Connect does not replay what the process wrote while detached. A command
-// whose output is read at its end (no live Output writer, which is how the
-// runtimes run) therefore streams as before while tee keeps a copy of its
-// stdout and stderr in the sandbox. A stream that was detached at any point is
-// answered from that copy once the process has ended, so the caller never
-// parses output with a hole in it; output streamed before an interruption the
-// copy cannot repair (cancellation, a lost sandbox) is still returned. A
-// command with a live Output writer is not wrapped, and a gap in its stream
-// fails it.
+// therefore streams as before while tee keeps a copy of its stdout and stderr
+// in the sandbox. A stream that was detached at any point is answered from
+// that copy once the process has ended, so the caller never parses output with
+// a hole in it; output streamed before an interruption the copy cannot repair
+// (cancellation, a lost sandbox) is still returned. A live Output writer, which
+// every runtime delivery has for its transcript, sees only what was streamed:
+// it can miss what the command wrote while detached, and the result does not
+// (#3262).
 //
 // captureDir is the one definition of a capture's location: the capture id,
 // $1, below the guest's $TMPDIR. Capture and replay both run with the
@@ -93,10 +93,18 @@ gitmoot_exec_tee() { if [ -d /proc/self/fd ]; then tee -- /proc/self/fd/5; else 
 exit "$s"`
 
 // captureCopyLimit bounds the sandbox's copy of each stream of a command
-// without a MaxOutputBytes, whose host side keeps all of it. 64 MiB holds a
-// long runtime transcript; a stream past it is still returned whole when it
-// never detached, and a detached one fails as an unwrapped command would.
-const captureCopyLimit = 64 << 20
+// without a MaxOutputBytes. An omp JSON stream repeats the partial message on
+// every update and passes 100 MB on a long review (#3222), so 512 MiB leaves
+// room for that on the sandbox's 10 GiB disk. The host keeps only the rows its
+// caller's stdout retention selects. A stream past the limit is still returned
+// whole when it never detached, and a detached one fails as an unwrapped
+// command would.
+const captureCopyLimit = 512 << 20
+
+// captureReplayDelays are the waits before each further attempt to read a copy
+// back. The provider outage that detached the command can still be going on
+// when the command ends, and the read changes nothing in the sandbox.
+var captureReplayDelays = []time.Duration{2 * time.Second, 10 * time.Second, 30 * time.Second}
 
 // captureRetireTimeout bounds retiring a capture end to end, apart from the
 // command's own context: the command has already answered, so a stalled
@@ -207,18 +215,7 @@ func (s *capturedStream) Wait() (execbackend.ExecResult, error) {
 		}
 		return result, commandLost(err)
 	}
-	replayed, replayErr := runEnvd(s.ctx, s.envd, e2b.StartRequest{
-		Name:           captureShell,
-		Args:           []string{"-c", captureReplayScript, "gitmoot-replay", s.id},
-		Dir:            s.request.Dir,
-		Env:            s.request.Env,
-		MaxOutputBytes: s.request.MaxOutputBytes,
-	})
-	// A caller that cancelled while the copy was read back sees its
-	// cancellation, even when the read finished before noticing it.
-	if replayErr == nil {
-		replayErr = s.ctx.Err()
-	}
+	replayed, replayErr := s.replay()
 	// The gap is reported once the process finished, so the capture is done
 	// unless the sandbox was lost or the caller cancelled.
 	var lost *e2b.ProviderLostError
@@ -226,13 +223,41 @@ func (s *capturedStream) Wait() (execbackend.ExecResult, error) {
 		s.retire()
 	}
 	if replayErr != nil {
-		// The command ended; only the read-back failed. A loss of the
-		// replay helper stays in the chain for diagnosis and is never
-		// marked as a loss of the command.
-		return result, fmt.Errorf("%w; reading the sandbox's copy of its output failed: %w", gap, replayErr)
+		return result, commandLost(fmt.Errorf("%w; reading the sandbox's copy of its output failed: %w", gap, replayErr))
 	}
 	result.Stdout, result.Stderr = replayed.Stdout, replayed.Stderr
 	return result, gap.ProcessErr
+}
+
+// replay reads the sandbox's copy of the output, trying again after a
+// transport failure (captureReplayDelays). The replay script's own failure is
+// final: the copy was never marked complete. A caller that cancelled while the
+// copy was read back sees its cancellation, even when the read finished before
+// noticing it.
+func (s *capturedStream) replay() (execbackend.ExecResult, error) {
+	for attempt := 0; ; attempt++ {
+		replayed, err := runEnvd(s.ctx, s.envd, e2b.StartRequest{
+			Name:           captureShell,
+			Args:           []string{"-c", captureReplayScript, "gitmoot-replay", s.id},
+			Dir:            s.request.Dir,
+			Env:            s.request.Env,
+			MaxOutputBytes: s.request.MaxOutputBytes,
+		})
+		if err == nil {
+			return replayed, s.ctx.Err()
+		}
+		var exit *e2b.ExitError
+		if errors.As(err, &exit) || attempt == len(captureReplayDelays) {
+			return replayed, err
+		}
+		timer := time.NewTimer(captureReplayDelays[attempt])
+		select {
+		case <-s.ctx.Done():
+			timer.Stop()
+			return replayed, s.ctx.Err()
+		case <-timer.C:
+		}
+	}
 }
 
 // retire removes the capture of a command that has ended, once the host has
@@ -266,10 +291,15 @@ func (s commandStream) Wait() (execbackend.ExecResult, error) {
 	return result, commandLost(err)
 }
 
-// commandLost marks a provider loss on the requested command's own stream as
-// execbackend.CommandLostError (#3141). Callers pass only that stream's
-// error, never a helper's.
+// commandLost marks what a provider took from the requested command as
+// execbackend.CommandLostError: its stream before it ended (#3141), or, once it
+// had ended, output the sandbox's copy could not restore (#3262). Callers pass
+// only the command's own error, never a helper's alone.
 func commandLost(err error) error {
+	var gap *e2b.StreamGapError
+	if errors.As(err, &gap) {
+		return &execbackend.CommandLostError{Reason: execbackend.CommandLostOutput, Err: err}
+	}
 	var lost *e2b.ProviderLostError
 	if !errors.As(err, &lost) {
 		return err

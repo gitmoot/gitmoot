@@ -126,9 +126,8 @@ func (w jobWorker) requeueOnE2B(ctx context.Context, job db.Job, payload workflo
 // reviewerLostByProvider reports the backend's loss of a review delivery's own
 // agent process, if that is what failed it. Two positive markers decide it,
 // never the shape of the error chain or its text: the backend marks a loss of
-// the command it was asked to run (execbackend.CommandLostError), set only
-// from that command's own stream and never from a helper such as the output
-// replay that follows a reattach (#3141); and the runtime marks the agent
+// the command it was asked to run, or of its output once it ended
+// (execbackend.CommandLostError, #3141, #3262); and the runtime marks the agent
 // command's error (runtime.AgentProcessError), so a helper the runtime ran
 // before it, such as staging an oversize prompt, does not count even though
 // its command was lost too. A delivery the caller cancelled or whose deadline

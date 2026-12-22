@@ -207,8 +207,11 @@ type Command struct {
 	MaxOutputBytes int
 	Name           string
 	Args           []string
-	Output         io.Writer
-	OnStart        func(pid int)
+	// Output, when set, receives a live view of the command's output. A remote
+	// backend that had to reconnect may leave a hole in it; ExecResult is the
+	// command's output.
+	Output  io.Writer
+	OnStart func(pid int)
 }
 
 type ExecResult struct {
@@ -1031,13 +1034,17 @@ func (e *SandboxLifetimeExceededError) Error() string {
 
 func (e *SandboxLifetimeExceededError) Unwrap() error { return e.Err }
 
-// CommandLostError reports that the backend lost the requested command
-// before the command reported its end (#3132, #3141): its provider dropped
-// the command's own stream beyond recovery, or retired the sandbox under it.
-// A backend sets it only from that command's own stream, never from a helper
-// it runs afterwards (such as reading the command's output back), so a
-// caller's retry policy reads this marker rather than the shape of the error
-// chain. Reason is the provider's classification; Err keeps every detail.
+// CommandLostOutput is the CommandLostError reason for a command that ended but
+// whose output the provider lost and the backend could not read back (#3262).
+const CommandLostOutput = "output_lost"
+
+// CommandLostError reports that the backend lost the requested command or its
+// output. Either the command never reported its end (#3132, #3141): its
+// provider dropped the command's own stream beyond recovery, or retired the
+// sandbox under it. Or it ended and its output is incomplete
+// (CommandLostOutput). A backend never sets it for a helper it ran for its own
+// use, so a caller's retry policy reads this marker rather than the shape of
+// the error chain. Reason is the classification; Err keeps every detail.
 type CommandLostError struct {
 	Reason string
 	Err    error
