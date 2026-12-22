@@ -4,6 +4,7 @@ package cli
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"path/filepath"
@@ -216,6 +217,29 @@ func TestRemoteReviewRetriesSyncIn502WhenTheDestroyFailsToo3264(t *testing.T) {
 		t.Fatalf("state = %s after %d creates, want succeeded on the second sandbox\nevents:\n%s", outcome.job.State, outcome.creates, outcome.trail())
 	}
 	requireAttemptStates(t, outcome, db.ExecBackendAttemptStateDestroying, db.ExecBackendAttemptStateDestroyed)
+}
+
+// #3273: a provider outage also answers envd with 500, with one of the
+// gateway's own 52x codes, or by ending the process stream as unavailable. The
+// review retries on a fresh sandbox all the same; a 4xx, and a sandbox whose
+// disk is full, are still final.
+func TestRemoteReviewRetriesAnyProviderFailureInSetup3273(t *testing.T) {
+	for _, tc := range []struct{ status, creates int }{
+		{http.StatusInternalServerError, 2},
+		{522, 2},
+		{remoteLifecycleStreamUnavailable, 2},
+		{http.StatusBadRequest, 1},
+		{http.StatusInsufficientStorage, 1},
+	} {
+		t.Run(fmt.Sprint(tc.status), func(t *testing.T) {
+			outcome := runRemoteReviewAgainstProvider(t, func(harness *remoteLifecycleHarness, _ *db.Store) {
+				failSyncInStart(harness, tc.status, func(n int) bool { return n == 1 })
+			})
+			if succeeded := outcome.job.State == string(workflow.JobSucceeded); succeeded != (tc.creates == 2) || outcome.creates != tc.creates {
+				t.Fatalf("state = %s after %d creates, want %d creates and success only after a retry\nevents:\n%s", outcome.job.State, outcome.creates, tc.creates, outcome.trail())
+			}
+		})
+	}
 }
 
 // #2680: when every attempt gets the 503, the review fails after exactly

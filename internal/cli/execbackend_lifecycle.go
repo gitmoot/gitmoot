@@ -339,7 +339,7 @@ func (w jobWorker) provisionExecutionBackend(ctx context.Context, backend execba
 		backend: backend, runtimeName: runtimeName, job: job, ttl: ttl, materials: materials,
 		sourcePlan: sourcePlan, credentialPlan: credentialPlan, ompExecutable: ompExecutable, ompFile: ompFile,
 	}
-	// #2680: a provider 5xx while preparing a sandbox that already exists is
+	// #2680: a provider failure while preparing a sandbox that already exists is
 	// retried on a fresh sandbox, after a request to destroy the failed one.
 	// Nothing here starts the runtime, so no retry can repeat a review.
 	for number := 1; ; number++ {
@@ -348,7 +348,7 @@ func (w jobWorker) provisionExecutionBackend(ctx context.Context, backend execba
 		if err == nil {
 			return lifecycle, instance, lease, env, nil
 		}
-		status, refused := remoteProviderRefusalStatus(err, provisioned)
+		status, reason, refused := remoteProviderRefusal(err, provisioned)
 		if !refused {
 			if e2bSpendLimitRefusal(err, cfg.Provider) {
 				err = &remoteProviderRefusalError{
@@ -358,7 +358,7 @@ func (w jobWorker) provisionExecutionBackend(ctx context.Context, backend execba
 			return lifecycle, instance, lease, nil, err
 		}
 		refusal := &remoteProviderRefusalError{
-			provider: cfg.Provider, status: status, phase: remoteProviderPhase(provisioned), attempts: number, err: err,
+			provider: cfg.Provider, status: status, reason: reason, phase: remoteProviderPhase(provisioned), attempts: number, err: err,
 		}
 		// A create 5xx is not retried: it is ambiguous, so its reservation stays
 		// held until TTL, and every retry would hold one more.

@@ -518,9 +518,18 @@ func (h *remoteLifecycleHarness) injectEnvdFault(w http.ResponseWriter, call, de
 	if status == 0 {
 		return false
 	}
+	if status == remoteLifecycleStreamUnavailable {
+		w.Header().Set("Content-Type", "application/connect+json")
+		writeRemoteLifecycleConnectJSON(h.t, w, 2, map[string]any{"error": map[string]any{"code": "unavailable", "message": "lizard: unavailable: HTTP 503"}})
+		return true
+	}
 	http.Error(w, remoteLifecycleGatewayRefusal, status)
 	return true
 }
+
+// remoteLifecycleStreamUnavailable makes envdFault end the process stream with
+// the Connect error AnySandbox sent for an outage of its cloud (#3273).
+const remoteLifecycleStreamUnavailable = -1
 
 func (h *remoteLifecycleHarness) runStart(request remoteLifecycleStartRequest) ([]byte, []byte, int) {
 	dir, err := h.guestPath(request.Process.Dir)
