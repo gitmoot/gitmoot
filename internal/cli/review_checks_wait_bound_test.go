@@ -113,6 +113,14 @@ func TestReviewChecksWaitWindowStartsAtTheFirstWaitSinceTheReviewLastRan(t *test
 		"a decline ends it and its counter is not a wait": {events: []db.JobEvent{
 			{Kind: diskGuardChecksRedEventKind, CreatedAt: at(1)}, {Kind: diskGuardRouteUndoneEventKind, CreatedAt: at(2)}, {Kind: red, CreatedAt: at(2)},
 		}},
+		"a transient undo and its counter leave it running": {events: []db.JobEvent{
+			{Kind: diskGuardChecksPendingEventKind, CreatedAt: at(1)}, {Kind: diskGuardRoutedRemoteEventKind, CreatedAt: at(2)},
+			{Kind: diskGuardRouteTransientEventKind, CreatedAt: at(3)}, {Kind: red, CreatedAt: at(3)},
+			{Kind: diskGuardRoutedRemoteEventKind, CreatedAt: at(4)}, {Kind: diskGuardChecksPendingEventKind, CreatedAt: at(5)},
+		}, waiting: true, since: 1, reason: reviewChecksWaitPending},
+		"a transient undo alone starts none": {events: []db.JobEvent{
+			{Kind: diskGuardRouteTransientEventKind, CreatedAt: at(3)}, {Kind: red, CreatedAt: at(3)},
+		}},
 		"a switch back after a decline waits again": {events: []db.JobEvent{
 			{Kind: diskGuardRouteUndoneEventKind, CreatedAt: at(2)}, {Kind: diskGuardRoutedRemoteEventKind, CreatedAt: at(4)}, {Kind: red, CreatedAt: at(6)},
 		}, waiting: true, since: 6, reason: reviewChecksWaitRed},

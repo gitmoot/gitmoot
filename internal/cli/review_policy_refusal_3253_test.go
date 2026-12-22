@@ -183,13 +183,13 @@ func TestPolicyRefusalCoversSpentBudgetAndOnlyReviews3253(t *testing.T) {
 		t.Fatal(err)
 	}
 	refused := blockerClassification{Class: blockerClassModelRefused, Detail: codexCyberPolicyRefusal}
-	if err := (jobWorker{Store: store}).recordReviewPolicyRefusal(ctx, job, payload, payload.Model, refused, false, "", nil); err != nil {
+	if err := (jobWorker{Store: store}).recordReviewPolicyRefusal(ctx, job, payload, payload.Model, refused, false, "no pool model left", nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, stored := blockerE2EJobPayload(t, store, job.ID); stored.ReviewPolicyRefusal != nil {
 		t.Fatalf("implement job marked %+v, want no policy refusal", stored.ReviewPolicyRefusal)
 	}
-	refusal := workflow.NewReviewPolicyRefusal("openai-codex", "cyber_policy", payload.Model, false, "", "gitmoot review request ...")
+	refusal := workflow.NewReviewPolicyRefusal("openai-codex", "cyber_policy", payload.Model, false, "no pool model left", "gitmoot review request ...")
 	payload.ReviewPolicyRefusal = &refusal
 	if comment := workflow.RenderJobResultComment(workflow.JobResultComment{JobID: job.ID, JobType: "implement", JobState: "failed", Payload: payload, Diagnostic: "delivery failed"}); strings.Contains(comment, workflow.ReviewPolicyRefusalLabel) {
 		t.Fatalf("implement comment = %q, want no policy refusal label", comment)
@@ -224,7 +224,7 @@ func TestReviewLevelStatusNamesRefusalFallback3253(t *testing.T) {
 	if state != "success" || !strings.Contains(description, note) || !strings.Contains(description, "approved") || len(description) > statusDescriptionLimit {
 		t.Fatalf("status = %s %q (%d bytes), want success naming %q within %d bytes", state, description, len(description), note, statusDescriptionLimit)
 	}
-	refusal := workflow.NewReviewPolicyRefusal("openai-codex", "cyber_policy", "openai-codex/gpt-6.2-sol", false, "", "gitmoot review request ...")
+	refusal := workflow.NewReviewPolicyRefusal("openai-codex", "cyber_policy", "openai-codex/gpt-6.2-sol", false, "no pool model left", "gitmoot review request ...")
 	put("review-refused", string(workflow.JobFailed), workflow.JobPayload{ReviewPolicyRefusal: &refusal})
 	state, description = reviewLevelStatusFromStore(ctx, store, home, "gitmoot/gitmoot", 7, decision)
 	if state != "pending" || !strings.Contains(description, workflow.ReviewPolicyRefusalLabel) {

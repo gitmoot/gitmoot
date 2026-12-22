@@ -64,12 +64,11 @@ func (d *webDataSource) Attention(ctx context.Context) (dashboard.Attention, err
 			if !ok || strings.TrimSpace(job.State) != string(workflow.JobBlocked) {
 				continue
 			}
-			title := jobTitle(workflow.JobPayload{Instructions: job.Instructions}, db.Job{ID: job.ID})
 			out.Gates = append(out.Gates, dashboard.AttentionGate{
 				JobID:     g.JobID,
 				Need:      g.Need,
 				CreatedAt: parseJobTimeMillis(g.CreatedAt),
-				Title:     title,
+				Title:     jobTitle(job.Instructions, job.ID),
 				Agent:     strings.TrimSpace(job.Agent),
 				Repo:      strings.TrimSpace(job.Repo),
 				PR:        job.PullRequest,

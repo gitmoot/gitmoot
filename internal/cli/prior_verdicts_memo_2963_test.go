@@ -8,7 +8,6 @@ import (
 	"io"
 	"math/rand"
 	"os"
-	goruntime "runtime"
 	"strings"
 	"testing"
 	"time"
@@ -153,20 +152,24 @@ func TestWarmPriorVerdictRenderDoesNotCopyTheList3073(t *testing.T) {
 	if _, _, err := memo.render(ctx, store, repo, clock); err != nil {
 		t.Fatal(err)
 	}
-	var before, after goruntime.MemStats
-	goruntime.GC()
-	goruntime.ReadMemStats(&before)
 	doc, decoded, err := memo.render(ctx, store, repo, clock)
-	goruntime.ReadMemStats(&after)
 	if err != nil || decoded != 0 {
 		t.Fatalf("warm render decoded %d payloads (err %v); want 0", decoded, err)
 	}
-	size := doc.Size()
-	if size < 500_000 {
-		t.Fatalf("list is only %d bytes; the measurement needs a list well above the render's own overhead", size)
+	held := map[*byte]bool{}
+	for _, segment := range doc.segments {
+		if len(segment) > 0 {
+			held[&segment[0]] = true
+		}
 	}
-	if allocated := after.TotalAlloc - before.TotalAlloc; allocated > uint64(size)/4 {
-		t.Fatalf("warm render allocated %d bytes for a %d-byte list; want it to reference the memo's elements, not copy them", allocated, size)
+	elements := memo.lists[store.DatabasePath()+"\x00"+repo].elements
+	if len(elements) != 200 {
+		t.Fatalf("memo holds %d elements, want 200", len(elements))
+	}
+	for id, entry := range elements {
+		if !held[&entry.element[0]] {
+			t.Fatalf("the document copied the element of %s; want it to reference the memo's", id)
+		}
 	}
 }
 

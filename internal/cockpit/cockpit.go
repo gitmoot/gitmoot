@@ -53,10 +53,14 @@ type Cockpit struct {
 	now func() time.Time
 }
 
-// New builds a Cockpit. A zero HerdrBin defaults to "herdr".
+// New builds a Cockpit. A zero HerdrBin defaults to "herdr" and a zero
+// GitmootBin to "gitmoot".
 func New(opts Options) *Cockpit {
 	if opts.HerdrBin == "" {
 		opts.HerdrBin = "herdr"
+	}
+	if opts.GitmootBin == "" {
+		opts.GitmootBin = "gitmoot"
 	}
 	return &Cockpit{
 		client: herdrClient{

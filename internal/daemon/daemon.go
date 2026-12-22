@@ -432,6 +432,10 @@ func (d Daemon) PollOnce(ctx context.Context) error {
 				if err := d.handleReadyToMergeWorkflow(ctx, pull, task); err != nil && firstErr == nil {
 					firstErr = err
 				}
+				// Again: the gate may just have handed the head to a person, and
+				// its last pending reason would stay visible until the next poll
+				// (#3233). A head still ready costs two local reads.
+				d.ensureMergeGateStatus(ctx, pull)
 			}
 		}
 		long, recorded := threads[pull.Number]

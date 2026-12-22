@@ -75,7 +75,7 @@ automatic `agy` session registration. An unregistered interactive `agy` seat
 started with `--conversation` is told to run the hidden `plugin agy-register`
 (exact command spelled out) once: by its hook's first-turn nudge, or, when mail
 waits and the seat takes no turn (after a wake or restart), by one Herdr prompt
-per agy process, never the message; delivery waits (`agy recipient is not
+per agy process and daemon run, never the message; delivery waits (`agy recipient is not
 registered`) until it registers. Others register on `gitmoot message`. After
 upgrading the `gitmoot` binary, re-run `gitmoot plugin install agy` with the
 same `--home` (and registry dir) to pick up the updated hook timeout. The plugin

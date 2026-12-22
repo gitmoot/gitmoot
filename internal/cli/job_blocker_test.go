@@ -355,7 +355,7 @@ func TestRestorePreIsolationPayloadForDeferredJob(t *testing.T) {
 			p.BlockerAttempts = 1
 			p.BlockerRetryAt = hold
 		})
-		restorePreIsolationPayloadForDeferredJob(ctx, store, "job-iso-deferred", before)
+		restorePreIsolationPayloadForDeferredJob(ctx, store, "job-iso-deferred", "/repo", before)
 		_, got := func() (db.Job, workflow.JobPayload) {
 			job, err := store.GetJob(ctx, "job-iso-deferred")
 			if err != nil {
@@ -383,7 +383,7 @@ func TestRestorePreIsolationPayloadForDeferredJob(t *testing.T) {
 		if _, err := store.TransitionJobStateWithEvent(ctx, "job-iso-failed", string(workflow.JobQueued), string(workflow.JobFailed), db.JobEvent{JobID: "job-iso-failed", Kind: "failed", Message: "boom"}); err != nil {
 			t.Fatalf("transition: %v", err)
 		}
-		restorePreIsolationPayloadForDeferredJob(ctx, store, "job-iso-failed", before)
+		restorePreIsolationPayloadForDeferredJob(ctx, store, "job-iso-failed", "/repo", before)
 		job, err := store.GetJob(ctx, "job-iso-failed")
 		if err != nil {
 			t.Fatalf("GetJob: %v", err)
@@ -401,7 +401,7 @@ func TestRestorePreIsolationPayloadForDeferredJob(t *testing.T) {
 		before, mutated := seed(t, "job-iso-nohold", func(p *workflow.JobPayload) {
 			p.WorktreePath = "/reaped/isolation/path"
 		})
-		restorePreIsolationPayloadForDeferredJob(ctx, store, "job-iso-nohold", before)
+		restorePreIsolationPayloadForDeferredJob(ctx, store, "job-iso-nohold", "/repo", before)
 		job, err := store.GetJob(ctx, "job-iso-nohold")
 		if err != nil {
 			t.Fatalf("GetJob: %v", err)

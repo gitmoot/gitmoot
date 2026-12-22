@@ -1012,7 +1012,11 @@ func (w jobWorker) deferOperationalBlockerPreTerminal(ctx context.Context, jobID
 		// later fails identically, so keep the failure terminal. A content
 		// refusal ends as a policy refusal with no verdict (#3253).
 		if classification.Class == blockerClassModelRefused {
-			return false, w.recordReviewPolicyRefusal(ctx, latest, payload, firstNonEmpty(attemptedModel, previousModel), classification, refusalStop != "", refusalStop, usable)
+			why := refusalStop
+			if why == "" {
+				why = "no review model of the pool was left to fall back to"
+			}
+			return false, w.recordReviewPolicyRefusal(ctx, latest, payload, firstNonEmpty(attemptedModel, previousModel), classification, refusalStop != "", why, usable)
 		}
 		return false, nil
 	}
@@ -1196,7 +1200,7 @@ func (w jobWorker) blockOnRuntimeUnavailable(ctx context.Context, jobID string, 
 // and any other concurrent updates and re-evaluates cleanly on re-dispatch.
 // Best-effort and strictly scoped: any job that is not queued with a live
 // blocker hold is left untouched.
-func restorePreIsolationPayloadForDeferredJob(ctx context.Context, store *db.Store, jobID string, payloadBeforeIsolation string) {
+func restorePreIsolationPayloadForDeferredJob(ctx context.Context, store *db.Store, jobID, repoCheckout, payloadBeforeIsolation string) {
 	var before workflow.JobPayload
 	if err := json.Unmarshal([]byte(payloadBeforeIsolation), &before); err != nil {
 		return
@@ -1206,7 +1210,7 @@ func restorePreIsolationPayloadForDeferredJob(ctx context.Context, store *db.Sto
 		if err != nil || strings.TrimSpace(current.BlockerRetryAt) == "" {
 			return "", false, nil
 		}
-		restorePoolIsolationFields(&current, before, "")
+		restorePoolIsolationFields(&current, before, repoCheckout)
 		encoded, err := json.Marshal(current)
 		if err != nil {
 			return "", false, err

@@ -731,6 +731,37 @@ func TestPollOnceAwaitingHumanClearsTheGenericMarker(t *testing.T) {
 	}
 }
 
+// #3233: the poll that hands a ready head to a person also clears the pending
+// reason the gate left on it, instead of the next poll minutes later.
+func TestPollOnceClearsThePendingGateStatusItHandsToAHuman3233(t *testing.T) {
+	ctx := context.Background()
+	store, client, daemon, _ := newSkippedFanoutPendingGateDaemon(t, workflow.TaskReadyToMerge)
+	daemon.Workflow = &workflow.Engine{Store: store, MergeGate: &fakeWorkflowMergeGate{decision: workflow.MergeDecision{
+		LeaveOpen: true, Reason: workflow.PlainReason("human merge required"),
+	}}}
+	if _, err := client.CreateCommitStatus(ctx, github.CommitStatusInput{
+		Repo:        daemon.Repo,
+		SHA:         "abc123",
+		State:       "pending",
+		Context:     workflow.GitmootMergeGateContext,
+		Description: "external CI check build is pending",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := daemon.PollOnce(ctx); err != nil {
+		t.Fatalf("PollOnce returned error: %v", err)
+	}
+	task, err := store.GetTask(ctx, "task-7")
+	if err != nil || task.State != string(workflow.TaskAwaitingHumanMerge) {
+		t.Fatalf("task = %+v, %v; want awaiting_human_merge", task, err)
+	}
+	last := client.statuses[len(client.statuses)-1]
+	if last.Context != workflow.GitmootMergeGateContext || last.State != "success" || last.Description != mergeGateNotAppliedDescription {
+		t.Fatalf("statuses = %+v, want the pending gate status cleared in the same poll", client.statuses)
+	}
+}
+
 func TestPollOnceInactiveTaskPreservesRealGateVerdict(t *testing.T) {
 	ctx := context.Background()
 	store, client, daemon, _ := newSkippedFanoutPendingGateDaemon(t, workflow.TaskAwaitingHumanMerge)

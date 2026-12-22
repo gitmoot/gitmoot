@@ -46,8 +46,7 @@ const (
 	// path (the keyring relay, then the AnySandbox router to Lizard or E2B)
 	// are longer than a status poll: 12 of ~250 AnySandbox creates on
 	// 2026-12-14 died at the 15 s request bound with no sandbox row ever written
-	// provider-side, and each failed a review outright. A create that is merely
-	// slow now returns its sandbox instead of leaving it to the TTL.
+	// provider-side, and each failed a review outright.
 	DefaultCreateTimeout         = 60 * time.Second
 	maxProviderResponseBodyBytes = 1 << 20
 	minAPIKeyLength              = 8

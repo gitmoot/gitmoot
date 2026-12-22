@@ -383,22 +383,30 @@ func (p *herdrOrgProvider) Recycle(ctx context.Context, req org.RecycleRequest) 
 	promptCtx, cancelPrompt := context.WithTimeout(ctx, herdrOrgRecyclePromptDeadline)
 	out, err := p.run(promptCtx, prompt...)
 	cancelPrompt()
+	submitted, delivery := herdrPromptOutcome(out, err)
+	if submitted {
+		return nil
+	}
 	if err != nil {
-		// herdr proved the submission and only missed the agent's next state
-		// change; the handoff was delivered. Only herdr's structured error code
-		// counts: free text such as a socket path can contain the same words.
-		if herdrErrorCode(err) == "agent_status_unobserved_after_submit" {
-			return nil
-		}
 		return fmt.Errorf("herdr started agent %q for org role %q in pane %q, but delivery of the boot prompt is unconfirmed; check the pane before resending with: %s: %w", agentName, role, pane, retry, err)
 	}
-	if delivery := herdrPromptDelivery(out); delivery != "submitted" {
-		if delivery == "" {
-			delivery = "unreported"
-		}
-		return fmt.Errorf("herdr started agent %q for org role %q in pane %q, but delivery of the boot prompt is unconfirmed (delivery=%s); check the pane before resending with: %s", agentName, role, pane, delivery, retry)
+	return fmt.Errorf("herdr started agent %q for org role %q in pane %q, but delivery of the boot prompt is unconfirmed (delivery=%s); check the pane before resending with: %s", agentName, role, pane, delivery, retry)
+}
+
+// herdrPromptOutcome reads the result of a `herdr agent prompt --wait` call:
+// whether herdr proved the submission, and otherwise the delivery it reported
+// ("" when the call failed). An unobserved next state change after a proven
+// submission counts as submitted, by herdr's structured error code only: free
+// text such as a socket path can contain the same words.
+func herdrPromptOutcome(out string, err error) (submitted bool, delivery string) {
+	if err != nil {
+		return herdrErrorCode(err) == "agent_status_unobserved_after_submit", ""
 	}
-	return nil
+	delivery = herdrPromptDelivery(out)
+	if delivery == "" {
+		delivery = "unreported"
+	}
+	return delivery == "submitted", delivery
 }
 
 // herdrPromptDelivery reads `delivery` from a `herdr agent prompt` reply, or

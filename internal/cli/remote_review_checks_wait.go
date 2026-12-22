@@ -248,7 +248,7 @@ func (w jobWorker) filterChecksGateWaits(jobs []db.Job, snapshot *reviewConfigSn
 }
 
 // waitForChecksGate settles a checks-routed review refused because its CI is
-// pending or unreadable: it stays queued, unchanged, and this daemon leaves it
+// pending, red or unreadable: it stays queued, unchanged, and this daemon leaves it
 // out of selection until the retry time. The wait and its event are fenced on
 // the payload admission evaluated: a scan that moved the review meanwhile
 // records neither, and the delivery goes back to selection. A scheduler

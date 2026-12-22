@@ -30,32 +30,37 @@ func TestIsTransportFailure3249(t *testing.T) {
 	closedURL := closed.URL
 	closed.Close()
 
-	cancelled, cancel := context.WithCancel(context.Background())
-	cancel()
-	expiring, stop := context.WithTimeout(context.Background(), 100*time.Millisecond)
-	t.Cleanup(stop)
+	live := func() (context.Context, context.CancelFunc) { return context.WithCancel(context.Background()) }
+	cancelled := func() (context.Context, context.CancelFunc) {
+		ctx, cancel := live()
+		cancel()
+		return ctx, cancel
+	}
+	// Made as its case starts, so it expires while the request is in flight.
+	expiring := func() (context.Context, context.CancelFunc) {
+		return context.WithTimeout(context.Background(), 100*time.Millisecond)
+	}
 	for _, tc := range []struct {
 		name    string
 		baseURL string
-		ctx     context.Context
+		ctx     func() (context.Context, context.CancelFunc)
+		timeout time.Duration
 		want    bool
 	}{
-		{"request timeout", slow.URL, context.Background(), true},
-		{"connection refused", closedURL, context.Background(), true},
-		{"HTTP 500 answer", failing.URL, context.Background(), false},
-		{"caller cancelled", slow.URL, cancelled, false},
-		{"caller deadline", slow.URL, expiring, false},
+		{"request timeout", slow.URL, live, 200 * time.Millisecond, true},
+		{"connection refused", closedURL, live, 200 * time.Millisecond, true},
+		{"HTTP 500 answer", failing.URL, live, 200 * time.Millisecond, false},
+		{"caller cancelled", slow.URL, cancelled, 200 * time.Millisecond, false},
+		{"caller deadline", slow.URL, expiring, 5 * time.Second, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			timeout := 200 * time.Millisecond
-			if tc.ctx == expiring {
-				timeout = 5 * time.Second // the caller's deadline fires first
-			}
-			client, err := NewClient(testAPIKey, Options{BaseURL: tc.baseURL, RequestTimeout: timeout, CreateTimeout: timeout})
+			ctx, cancel := tc.ctx()
+			defer cancel()
+			client, err := NewClient(testAPIKey, Options{BaseURL: tc.baseURL, RequestTimeout: tc.timeout, CreateTimeout: tc.timeout})
 			if err != nil {
 				t.Fatal(err)
 			}
-			_, _, err = client.Create(tc.ctx, "base", time.Minute, CreateOptions{})
+			_, _, err = client.Create(ctx, "base", time.Minute, CreateOptions{})
 			if err == nil {
 				t.Fatal("Create succeeded")
 			}
