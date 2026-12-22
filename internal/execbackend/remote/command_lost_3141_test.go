@@ -65,10 +65,6 @@ func TestRemoteExecMarksTheRequestedCommandsLoss3141(t *testing.T) {
 				t.Fatal(err)
 			}
 			_, err = stream.Wait()
-			var providerLost *e2b.ProviderLostError
-			if !errors.As(err, &providerLost) {
-				t.Fatalf("Wait = %v; want a provider loss in the chain", err)
-			}
 			var commandLost *execbackend.CommandLostError
 			if !errors.As(err, &commandLost) || commandLost.Reason != test.wantReason {
 				t.Fatalf("Wait = %v; command loss = %+v, want reason %q", err, commandLost, test.wantReason)

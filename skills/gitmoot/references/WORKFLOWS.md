@@ -228,13 +228,15 @@ connected, not failed attempts. Output written while detached is not replayed
 by the provider, so a review's commands stream as usual while keeping a copy of
 their stdout and stderr inside the sandbox, and a reattached command is
 answered from that copy, so a reviewer that finished keeps its verdict. Its
-live transcript can still miss what was written while detached. If reading the
-copy fails, it is tried again after 2, 10 and 30 seconds. A command whose copy
-is missing or incomplete keeps what it streamed and fails with "the captured
-output is incomplete" rather than return output with a hole in it.
+live transcript can still miss what was written while detached. The copy leaves
+out omp's partial-message rows and is read back compressed, in small requests
+checked by size and SHA-256; a request that fails is tried again after 2, 10
+and 30 seconds, for at most 10 minutes in all. A command whose copy is missing
+or incomplete keeps what it streamed and fails with "the captured output is
+incomplete" rather than return output with a hole in it.
 A copy that cannot be written never changes a command's result; it only means
 a later drop cannot be repaired. The copy is bounded (a command's
-`MaxOutputBytes` tail, else 512 MiB per stream, past which it is incomplete)
+`MaxOutputBytes` tail, else 64 MiB per stream, past which it is incomplete)
 and removed once Gitmoot has the output. A review the window could not save
 fails as before;
 re-run it, unless it ran on AnySandbox (below).

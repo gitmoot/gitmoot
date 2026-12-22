@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"syscall"
 	"unicode/utf8"
+
+	gitmootruntime "github.com/gitmoot/gitmoot/internal/runtime"
 )
 
 // Job log bounds (#2686). A job log is a retained COPY of the runtime's output:
@@ -92,13 +94,13 @@ func readJobLogSegmentSeq(file *os.File) (int64, error) {
 // of the type value, so no other type can match, and omp writes "type" first
 // (the same assumption ompEventType makes).
 var ompStreamingUpdatePrefixes = [...][]byte{
-	[]byte(`{"type":"message_update"`),
-	[]byte(`{"type":"tool_execution_update"`),
+	[]byte(gitmootruntime.OmpMessageUpdatePrefix),
+	[]byte(gitmootruntime.OmpToolUpdatePrefix),
 }
 
 // ompUpdateDecideBytes is how much of a line decides whether it is an omp
 // streaming update: the longest prefix above.
-const ompUpdateDecideBytes = len(`{"type":"tool_execution_update"`)
+const ompUpdateDecideBytes = len(gitmootruntime.OmpToolUpdatePrefix)
 
 // JobLogWriter is the bounded writer beneath every retained job log. It writes
 // whole lines only, so a line that arrives in several writes (the E2B backend

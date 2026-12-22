@@ -26,6 +26,7 @@ import (
 
 	"github.com/gitmoot/gitmoot/internal/execbackend"
 	"github.com/gitmoot/gitmoot/internal/execbackend/e2b"
+	"github.com/gitmoot/gitmoot/internal/subprocess"
 )
 
 const (
@@ -708,7 +709,7 @@ func (b *Backend) Exec(ctx context.Context, instance *execbackend.Instance, comm
 	outgoing, id := request, ""
 	if capture {
 		id = rand.Text()
-		outgoing = captureExecRequest(request, id)
+		outgoing = captureExecRequest(request, id, subprocess.StdoutSkipPrefixes(ctx))
 	}
 	stream, err := envd.Start(ctx, outgoing)
 	if err != nil {

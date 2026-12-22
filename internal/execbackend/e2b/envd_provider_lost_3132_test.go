@@ -66,6 +66,11 @@ func TestEnvdReportsAProcessTheProviderLost3132(t *testing.T) {
 			want:   ProviderLostProcessGone,
 		},
 		{
+			name:   "drop and every Connect times out",
+			server: &reattachTestServer{start: startThenDrop(t), connect: connectAnswers(connectDeadlineExceeded)},
+			want:   ProviderLostStreamDropped,
+		},
+		{
 			name:   "Start answered not_found",
 			server: &reattachTestServer{start: terminal(`{"error":{"code":"not_found"}}`), connect: finish},
 		},
@@ -111,6 +116,29 @@ func TestEnvdReportsAProcessTheProviderLost3132(t *testing.T) {
 				t.Fatalf("Wait = %v; provider-lost reason %q, want %q", err, got, test.want)
 			}
 		})
+	}
+}
+
+// connectDeadlineExceeded is AnySandbox's Connect answer when its backend did
+// not respond in time (#3262).
+const connectDeadlineExceeded = `{"error":{"code":"deadline_exceeded","message":"lizard: timeout: no complete answer from Lizard within 50000 ms"}}`
+
+// #3262: a reattach whose provider timed out is tried again, and the process
+// that finished meanwhile reports its end.
+func TestEnvdReattachesAgainAfterAConnectTimeout3262(t *testing.T) {
+	t.Parallel()
+	server := &reattachTestServer{start: startThenDrop(t), connect: func(w http.ResponseWriter, n int32) bool {
+		if n == 1 {
+			writeConnectTestFrame(t, w, connectEndStreamFlag, connectDeadlineExceeded)
+			return false
+		}
+		connectAndFinish(t, w)
+		return false
+	}}
+	_, connects, err := startReattachTest(t, context.Background(), server, nil)
+	var gap *StreamGapError
+	if !errors.As(err, &gap) || gap.ProcessErr != nil || connects != 2 {
+		t.Fatalf("Wait = %v after %d connects; want the finished process's gap after 2", err, connects)
 	}
 }
 

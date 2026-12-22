@@ -763,6 +763,10 @@ func (e *Envd) endStreamError(method string, data []byte) error {
 			return &ProviderLostError{Reason: ProviderLostReattachUnimplemented, Err: err}
 		case rpc.Code == "not_found" && method == "Connect":
 			return &ProviderLostError{Reason: ProviderLostProcessGone, Err: err}
+		case rpc.Code == "deadline_exceeded" && method == "Connect":
+			// The provider gave up waiting for its own backend, which says
+			// nothing about the process: reattach again (#3262).
+			return &streamDropError{err: err}
 		}
 		return err
 	}

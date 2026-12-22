@@ -26,7 +26,7 @@ import (
 func runCaptureWrapper(t *testing.T, tmp, id string, request e2b.StartRequest, limit int, helpers string) (string, string, int, string) {
 	t.Helper()
 	t.Setenv("TMPDIR", tmp)
-	wrapped := captureExecRequest(request, id)
+	wrapped := captureExecRequest(request, id, nil)
 	if request.MaxOutputBytes == 0 {
 		wrapped.Args[4] = strconv.Itoa(limit + 1)
 	}
