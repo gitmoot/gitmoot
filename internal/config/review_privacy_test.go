@@ -28,6 +28,20 @@ func TestLoadReviewPrivacy3270(t *testing.T) {
 		{name: "global filter", body: "[review]\nmessage_filter = \"/opt/mask\"\n", repo: "owner/private", wantErr: "repository-scoped"},
 		{name: "two casings disagree", body: section + "message_filter = \"/opt/a\"\n[repos.\"Owner/Private\".review]\nmessage_filter = \"/opt/b\"\n",
 			repo: "owner/private", wantErr: "more than once"},
+		{name: "quoted key", body: section + "\"message_filter\" = \"/opt/mask\"\n", repo: "owner/private", want: ReviewPrivacy{MessageFilter: "/opt/mask"}},
+		{name: "inline table", body: "[repos.\"owner/private\"]\nreview = { message_filter = \"/opt/mask\", private_evidence = \"refuse\" }\n", repo: "owner/private",
+			want: ReviewPrivacy{RefusePrivateEvidence: true, MessageFilter: "/opt/mask"}},
+		{name: "dotted key", body: "[repos.\"owner/private\"]\nreview.message_filter = \"/opt/mask\"\n", repo: "owner/private", want: ReviewPrivacy{MessageFilter: "/opt/mask"}},
+		{name: "outside review", body: "[repos.\"owner/private\"]\nmessage_filter = \"/opt/mask\"\n", repo: "owner/private", wantErr: "repository-scoped"},
+		{name: "top level", body: "private_evidence = \"refuse\"\n", repo: "owner/private", wantErr: "repository-scoped"},
+		{name: "another repository's mistake", body: "[repos.\"owner/other\"]\nmessage_filter = \"/opt/mask\"\n", repo: "owner/private"},
+		{name: "no equals sign", body: section + "message_filter \"/opt/mask\"\n", repo: "Owner/Private", wantErr: "not valid TOML"},
+		{name: "colon", body: section + "private_evidence: \"refuse\"\n", repo: "owner/private", wantErr: "not valid TOML"},
+		{name: "declared twice", body: section + "private_evidence = \"refuse\"\nprivate_evidence = \"allowed\"\n", repo: "owner/private", wantErr: "not valid TOML"},
+		{name: "valid line in a broken file", body: "stray\n" + section + "message_filter = \"/opt/mask\"\n", repo: "owner/private", wantErr: "not valid TOML"},
+		{name: "broken file, inline under repos", body: "stray\n[repos]\n\"owner/private\" = { review = { message_filter = \"/opt/mask\" } }\n", repo: "owner/private", wantErr: "not valid TOML"},
+		{name: "broken file, another repository", body: "stray\n" + section + "message_filter = \"/opt/mask\"\n", repo: "owner/other"},
+		{name: "broken file, only a comment", body: "stray\n" + section + "# message_filter = \"/opt/mask\"\n", repo: "owner/private"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "config.toml")

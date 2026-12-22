@@ -369,7 +369,9 @@ type agentRunOptions struct {
 	branch         string
 	// routerBypassReason names why this dispatch skipped `review request`, so
 	// the job carries it instead of only the operator's terminal (#2199).
-	routerBypassReason      string
+	routerBypassReason string
+	// requiredEvents are recorded with the job this dispatch queues.
+	requiredEvents          []db.JobEvent
 	agent                   string
 	message                 string
 	skipNativeReviewFanout  bool
@@ -496,16 +498,15 @@ func runAgentReview(args []string, stdout, stderr io.Writer) int {
 	if err == nil {
 		repo, err = github.ParseRepository(options.repo)
 	}
-	filterCounts := ""
 	if err == nil {
-		filterCounts, err = applyReviewPrivacy(context.Background(), paths, repo.FullName(), false, &options.message)
+		options.requiredEvents, err = applyReviewPrivacy(context.Background(), paths, repo.FullName(), false, &options.message)
 	}
 	if err != nil {
 		fmt.Fprintf(stderr, "agent review: %v\n", err)
 		return 1
 	}
-	if filterCounts != "" {
-		fmt.Fprintf(stderr, "agent review: your text passed %s's message filter: %s\n", repo.FullName(), filterCounts)
+	for _, event := range options.requiredEvents {
+		fmt.Fprintf(stderr, "agent review: %s\n", event.Message)
 	}
 	output, exit := dispatchAgentCommand(options, "review", "explicit agent review", "agent_review", stdout, stderr)
 	if exit != 0 {
@@ -784,6 +785,7 @@ func localAgentDispatchRequestFromOptions(options agentRunOptions, action, reaso
 		AllowPromptHeadMismatch: options.allowPromptHeadMismatch,
 		FullReview:              options.full,
 		RouterBypassReason:      options.routerBypassReason,
+		RequiredJobEvents:       options.requiredEvents,
 		SelectedAction:          action,
 		SelectedActionReason:    reason,
 		ExecutionPath:           executionPath,

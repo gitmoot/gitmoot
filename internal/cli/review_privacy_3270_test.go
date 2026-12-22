@@ -10,6 +10,9 @@ import (
 	"time"
 
 	"github.com/gitmoot/gitmoot/internal/config"
+	"github.com/gitmoot/gitmoot/internal/daemon"
+	"github.com/gitmoot/gitmoot/internal/db"
+	"github.com/gitmoot/gitmoot/internal/github"
 )
 
 const privateValue3270 = "marie.dupont-3270"
@@ -17,6 +20,11 @@ const privateValue3270 = "marie.dupont-3270"
 // privacyFixture3270 is a home whose owner/repo declares the review settings
 // in body, with FILTER replaced by a program made of script.
 func privacyFixture3270(t *testing.T, script, body string) (string, func() string, string) {
+	home, _, stored, head := privacyStoreFixture3270(t, script, body)
+	return home, stored, head
+}
+
+func privacyStoreFixture3270(t *testing.T, script, body string) (string, *db.Store, func() string, string) {
 	t.Helper()
 	home, store, head := agentReviewJSONFixture(t)
 	program := filepath.Join(t.TempDir(), "mask")
@@ -51,7 +59,42 @@ func privacyFixture3270(t *testing.T, script, body string) (string, func() strin
 		}
 		return all.String()
 	}
-	return home, stored, head
+	return home, store, stored, head
+}
+
+// #3270: a review a pull request comment asks for obeys the same settings: its
+// text is filtered, and one that cannot be filtered is not queued.
+func TestReviewMessageFilterCoversCommentReviews3270(t *testing.T) {
+	for _, tc := range []struct{ name, script, saved, posted string }{
+		{"filtered", "echo 'email: 1' >&2\nsed 's/" + privateValue3270 + "/[MASKED]/g'\n", "Check [MASKED] please.", "queued `review` run"},
+		{"filter fails", "cat\nexit 1\n", "", "did not queue the review"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home, store, stored, head := privacyStoreFixture3270(t, tc.script, `message_filter = "FILTER"`)
+			gh := &cliPollFakeGitHub{
+				pulls: []github.PullRequest{{Number: 12, Title: "PR 12", State: "open", HeadRef: "feature/review", BaseRef: "main", HeadSHA: head}},
+				comments: map[int64][]github.IssueComment{
+					12: {{ID: 77, Author: "alice", Body: "/gitmoot run-reviewer review Check " + privateValue3270 + " please."}},
+				},
+			}
+			engine := daemonWorkflowEngine(store, gh, "", config.PathsForHome(home).Home)
+			poller := daemon.Daemon{Repo: github.Repository{Owner: "owner", Name: "repo"}, Store: store, GitHub: gh, Workflow: &engine}
+			if err := poller.PollOnce(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			posted := ""
+			for _, comment := range gh.posted {
+				posted += comment.body + "\n"
+			}
+			saved := stored()
+			if !strings.Contains(posted, tc.posted) || !strings.Contains(saved, tc.saved) || strings.Contains(saved+posted, privateValue3270) {
+				t.Fatalf("posted %q, stored:\n%s\nwant %q posted and only the filtered text stored", posted, saved, tc.posted)
+			}
+			if queued := saved != ""; queued != (tc.saved != "") || queued != strings.Contains(saved, reviewMessageFilteredEventKind+": ") {
+				t.Fatalf("want a queued review with its counts only when the filter worked, stored:\n%s", saved)
+			}
+		})
+	}
 }
 
 // #3270: with a message_filter, the reviewer's instructions carry the filter's
@@ -82,10 +125,11 @@ func TestReviewMessageFilterReplacesTheRequestText3270(t *testing.T) {
 			if strings.Contains(saved+stdout.String()+stderr.String(), privateValue3270) {
 				t.Fatalf("the private value was stored or printed:\n%s%s%s", saved, stdout.String(), stderr.String())
 			}
-			if tc.args == nil && !strings.Contains(saved, reviewMessageFilteredEventKind+": request text passed the repository's message filter: email: 2, lines left out: 1\n") {
+			const counts = "the request text passed owner/repo's message filter: email: 2, lines left out: 1\n"
+			if !strings.Contains(saved, reviewMessageFilteredEventKind+": "+counts) {
 				t.Fatalf("the counts were not recorded:\n%s", saved)
 			}
-			if !strings.Contains(stderr.String(), "message filter: email: 2, lines left out: 1\n") {
+			if !strings.Contains(stderr.String(), counts) {
 				t.Fatalf("stderr = %q, want the counts told to the requester", stderr.String())
 			}
 		})
@@ -108,7 +152,7 @@ func TestReviewPrivacyRefusals3270(t *testing.T) {
 		{name: "filter returns bytes that are not text", script: "printf '\\377\\376'\n", body: `message_filter = "FILTER"`, want: "not UTF-8"},
 		{name: "filter is missing", body: `message_filter = "FILTER-absent"`, want: "no such file"},
 		{name: "filter path is relative", body: `message_filter = "mask"`, want: "not an absolute path"},
-		{name: "an unreadable value stays refused", body: "private_evidence = \"no\"\nprivate_evidence = \"allowed\"", want: "unsupported value"},
+		{name: "a setting without its equals sign", body: `message_filter "FILTER"`, want: "not valid TOML"},
 		{name: "a private evidence manifest", body: `private_evidence = "refuse"`, want: "does not allow private evidence files", args: []string{"--evidence-manifest", "/absent/manifest.json"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

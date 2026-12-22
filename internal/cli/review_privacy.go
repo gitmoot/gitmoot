@@ -14,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/gitmoot/gitmoot/internal/config"
+	"github.com/gitmoot/gitmoot/internal/db"
 )
 
 // reviewMessageFilteredEventKind records, on the review job, how many values
@@ -29,17 +30,18 @@ var (
 // (#3270) before anything is claimed, stored or sent: it refuses private
 // evidence where the repository does, and replaces every non-empty text with
 // the output of the repository's message_filter. It returns the counts the
-// filter reported, or "" when no text was filtered.
-func applyReviewPrivacy(ctx context.Context, paths config.Paths, repo string, privateEvidence bool, texts ...*string) (string, error) {
+// filter reported as the event to record on the job, or none when no text was
+// filtered.
+func applyReviewPrivacy(ctx context.Context, paths config.Paths, repo string, privateEvidence bool, texts ...*string) ([]db.JobEvent, error) {
 	privacy, err := config.LoadReviewPrivacy(paths, repo)
 	if err != nil {
-		return "", fmt.Errorf("review of %s refused: its privacy settings are unreadable: %w", repo, err)
+		return nil, fmt.Errorf("review of %s refused: its privacy settings are unreadable: %w", repo, err)
 	}
 	if privateEvidence && privacy.RefusePrivateEvidence {
-		return "", fmt.Errorf("review of %s refused: its configuration does not allow private evidence files (private_evidence = %q)", repo, config.ReviewPrivateEvidenceRefuse)
+		return nil, fmt.Errorf("review of %s refused: its configuration does not allow private evidence files (private_evidence = %q)", repo, config.ReviewPrivateEvidenceRefuse)
 	}
 	if privacy.MessageFilter == "" {
-		return "", nil
+		return nil, nil
 	}
 	ran := false
 	totals := map[string]int{}
@@ -49,22 +51,36 @@ func applyReviewPrivacy(ctx context.Context, paths config.Paths, repo string, pr
 		}
 		filtered, err := runReviewMessageFilter(ctx, privacy.MessageFilter, *text, totals)
 		if err != nil {
-			return "", fmt.Errorf("review of %s refused: its message filter %s failed, so the message was not sent: %w", repo, privacy.MessageFilter, err)
+			return nil, fmt.Errorf("review of %s refused: its message filter %s failed, so the message was not sent: %w", repo, privacy.MessageFilter, err)
 		}
 		*text, ran = filtered, true
 	}
 	if !ran {
-		return "", nil
+		return nil, nil
 	}
 	parts := make([]string, 0, len(totals))
 	for kind, count := range totals {
 		parts = append(parts, fmt.Sprintf("%s: %d", kind, count))
 	}
-	if len(parts) == 0 {
-		return "the filter reported no counts", nil
-	}
 	slices.Sort(parts)
-	return strings.Join(parts, ", "), nil
+	counts := strings.Join(parts, ", ")
+	if counts == "" {
+		counts = "it reported no counts"
+	}
+	return []db.JobEvent{{Kind: reviewMessageFilteredEventKind,
+		Message: fmt.Sprintf("the request text passed %s's message filter: %s", repo, counts)}}, nil
+}
+
+// reviewTextFilter is the engine's FilterReviewText for home: the same rules
+// for a review that a pull request comment asks for.
+func reviewTextFilter(home string) func(context.Context, string, string) (string, *db.JobEvent, error) {
+	return func(ctx context.Context, repo, text string) (string, *db.JobEvent, error) {
+		events, err := applyReviewPrivacy(ctx, config.Paths{ConfigFile: resolveConfigFile(home)}, repo, false, &text)
+		if err != nil || len(events) == 0 {
+			return text, nil, err
+		}
+		return text, &events[0], nil
+	}
 }
 
 // runReviewMessageFilter runs the filter once and adds its `kind: N` stderr

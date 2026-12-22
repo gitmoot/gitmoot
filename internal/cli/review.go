@@ -557,13 +557,13 @@ func requestReview(ctx context.Context, store *db.Store, opts reviewRequestOptio
 		return reviewRequestOutput{}, err
 	}
 	// Every free text of the request, before any of it is stored or sent.
-	filterCounts, err := applyReviewPrivacy(ctx, paths, repo.FullName(), strings.TrimSpace(opts.evidenceManifest) != "",
+	filterEvents, err := applyReviewPrivacy(ctx, paths, repo.FullName(), strings.TrimSpace(opts.evidenceManifest) != "",
 		&opts.message, &opts.supersedeReason, &opts.beyondRoundCeiling)
 	if err != nil {
 		return reviewRequestOutput{}, err
 	}
-	if filterCounts != "" {
-		fmt.Fprintf(stderr, "review request: your text passed %s's message filter: %s\n", repo.FullName(), filterCounts)
+	for _, event := range filterEvents {
+		fmt.Fprintf(stderr, "review request: %s\n", event.Message)
 	}
 	branch := strings.TrimSpace(opts.branch)
 	if head == "" || branch == "" {
@@ -840,10 +840,7 @@ func requestReview(ctx context.Context, store *db.Store, opts reviewRequestOptio
 	if block := reviewEvidenceInstructions(evidence); block != "" {
 		request.Instructions += "\n\n" + block
 	}
-	if filterCounts != "" {
-		request.RequiredJobEvents = append(request.RequiredJobEvents, db.JobEvent{Kind: reviewMessageFilteredEventKind,
-			Message: "request text passed the repository's message filter: " + filterCounts})
-	}
+	request.RequiredJobEvents = append(request.RequiredJobEvents, filterEvents...)
 	if ceilingRound > 0 {
 		// Committed with the queued job, so no review runs past the ceiling
 		// without its recorded reason.

@@ -118,6 +118,12 @@ type Engine struct {
 	// pass through the same Mailbox chokepoint, so the resolver must reach it
 	// from here too or the fallback stays unreachable on that path.
 	ReviewModelPool func(purpose string) []string
+	// FilterReviewText applies a repository's review privacy settings (#3270) to
+	// the text of a review a pull request comment asks for. It returns the text
+	// to use and the event that records the filter's counts, nil when nothing
+	// was filtered. An error means the review must not be queued. Nil filters
+	// nothing.
+	FilterReviewText func(ctx context.Context, repo, text string) (string, *db.JobEvent, error)
 	// ReviewLaterRoundsModel resolves a repository's optional later_rounds_model
 	// for pre-merge review rounds >= 2 (#3089).
 	ReviewLaterRoundsModel func(repo string, now time.Time) (string, error)
