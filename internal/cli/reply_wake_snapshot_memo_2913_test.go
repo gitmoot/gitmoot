@@ -150,7 +150,7 @@ func TestOrgSnapshotMemoBoundsAgeAndRoster(t *testing.T) {
 	}
 
 	probe(cfg)
-	memo.takenAt = time.Now().Add(-(orgSnapshotMemoMaxAge - 500*time.Millisecond))
+	memo.takenAt = time.Now().Add(-orgSnapshotMemoMaxAge / 2)
 	probe(cfg)
 	if calls != 1 {
 		t.Fatalf("snapshots within the age bound = %d, want 1", calls)

@@ -309,7 +309,7 @@ func TestDiskGuardRefusalIsFencedOnTheEvaluatedPayload(t *testing.T) {
 				}
 			}
 			w := jobWorker{Store: store, ConfigHome: t.TempDir(), Stdout: io.Discard}
-			if err := w.recordRemoteReviewAdmissionRefusal(ctx, snapshot, newRemoteReviewRefusal(remoteReviewAvoidedRedCI, "red CI")); err != nil {
+			if err := w.recordRemoteReviewAdmissionRefusal(ctx, snapshot, newRemoteReviewRefusal(remoteReviewAvoidedStale, "the head moved")); err != nil {
 				t.Fatalf("refusal: %v", err)
 			}
 			stored, err := store.GetJob(ctx, jobID)

@@ -156,7 +156,7 @@ func diskGuardReviewBandDispatch(ctx context.Context, worker jobWorker, jobs []d
 			// hold names the retry time, and claiming the one alert for it would
 			// hide the reason of a later hold that does not end (#3259).
 			if payload, err := daemonJobPayload(job); err == nil && !queuedJobBlockerHeld(job, time.Now().UTC()) {
-				diskGuardHoldReview(ctx, worker, job, payload, reason, diskGuardBandHoldCause(job, payload, remoteAvailable))
+				diskGuardHoldReview(ctx, worker, job, payload, reason, diskGuardBandHoldCause(payload, remoteAvailable))
 			}
 		}
 	}
@@ -202,7 +202,7 @@ func diskGuardRemoteAvailable(worker jobWorker) bool {
 
 // diskGuardBandHoldCause names why a review in the review band is held
 // instead of moved to the remote backend.
-func diskGuardBandHoldCause(job db.Job, payload workflow.JobPayload, remoteAvailable bool) error {
+func diskGuardBandHoldCause(payload workflow.JobPayload, remoteAvailable bool) error {
 	switch {
 	case !remoteAvailable:
 		return errors.New("the remote (E2B) backend is not configured or not available on this daemon")

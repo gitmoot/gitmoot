@@ -26,6 +26,7 @@ func TestConstructedTriggerIsP2AndStopsBlockingAtStopRound3256(t *testing.T) {
 	}{
 		{"constructed", `"trigger_source":"constructed",`, false},
 		{"constructed in another case", `"trigger_source":" Constructed ",`, false},
+		{"a synonym of constructed", `"trigger_source":"hypothetical",`, false},
 		{"observed", `"trigger_source":"observed",`, true},
 		{"undeclared", ``, true},
 	} {

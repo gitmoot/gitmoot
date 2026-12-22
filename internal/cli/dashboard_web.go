@@ -959,14 +959,14 @@ func splitRepoScope(scope string) []string {
 	return out
 }
 
-// jobTitle titles a JobSummary from its payload: the first non-empty line of the
-// job's prompt, falling back to the job id when there is none — the JobSummary
-// contract's "first line of prompt, fallback id".
-func jobTitle(payload workflow.JobPayload, job db.Job) string {
-	if t := firstInstructionLine(payload.Instructions); t != "" {
+// jobTitle titles a job from its prompt: the first non-empty line, falling back
+// to the job id when there is none — the JobSummary contract's "first line of
+// prompt, fallback id".
+func jobTitle(instructions, id string) string {
+	if t := firstInstructionLine(instructions); t != "" {
 		return t
 	}
-	return job.ID
+	return id
 }
 
 // jobRuntime applies the runtime precedence shared by resolveJobRuntime, Jobs,
@@ -1601,7 +1601,7 @@ func (d *webDataSource) Health(ctx context.Context) (dashboard.Health, error) {
 			}
 			stuck = append(stuck, dashboard.HealthStuckJob{
 				ID:     j.ID,
-				Title:  jobTitle(payload, j),
+				Title:  jobTitle(payload.Instructions, j.ID),
 				Agent:  strings.TrimSpace(j.Agent),
 				Repo:   strings.TrimSpace(payload.Repo),
 				State:  string(mapNodeState(j.State)),
@@ -1634,7 +1634,7 @@ func (d *webDataSource) Health(ctx context.Context) (dashboard.Health, error) {
 			}
 			failures = append(failures, dashboard.HealthFailure{
 				ID:    row.ID,
-				Title: jobTitle(workflow.JobPayload{Instructions: row.Instructions}, db.Job{ID: row.ID}),
+				Title: jobTitle(row.Instructions, row.ID),
 				Agent: strings.TrimSpace(row.Agent),
 				Repo:  strings.TrimSpace(row.Repo),
 				At:    at,

@@ -328,7 +328,7 @@ func TestRestorePreIsolationPayloadForDeferredJobPreservesConcurrentField3071(t 
 	cleanup := injectConcurrentSenderCLI3071(t, store, jobID, "concurrent-restore-deferred")
 	defer cleanup()
 
-	restorePreIsolationPayloadForDeferredJob(ctx, store, jobID, beforePayload)
+	restorePreIsolationPayloadForDeferredJob(ctx, store, jobID, "/repo", beforePayload)
 
 	after := mustWorkerJob(t, store, jobID)
 	got, err := daemonJobPayload(after)
@@ -481,7 +481,7 @@ func TestRestorePreIsolationPayloadForDeferredJobRemovesOnlyAppendedNote3192(t *
 		t.Fatal(err)
 	}
 
-	restorePreIsolationPayloadForDeferredJob(ctx, store, jobID, beforePayload)
+	restorePreIsolationPayloadForDeferredJob(ctx, store, jobID, repoCheckout, beforePayload)
 
 	after := mustWorkerJob(t, store, jobID)
 	got, err := daemonJobPayload(after)

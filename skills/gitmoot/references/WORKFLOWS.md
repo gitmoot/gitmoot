@@ -319,8 +319,9 @@ review moves to the next model in the pool. The verdict comment
 (**Model Fallbacks**), the requester's wake and the `gitmoot/review-level`
 status then say `model fallback after <provider> <code> refusal: <from> -> <to>`.
 
-When no later pool model is usable, the review ends as **policy refusal, no
-verdict**. This is distinct from an availability failure:
+When no later pool model is usable, or the review has already used up its
+automatic retries, it ends as **policy refusal, no verdict**. This is distinct
+from an availability failure:
 - the verdict comment's Decision says it;
 - the head stays pending with `is a policy refusal, no verdict`;
 - the requester gets a `review_policy_refused` wake instead of a retry prompt.

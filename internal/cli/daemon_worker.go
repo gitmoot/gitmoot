@@ -455,36 +455,11 @@ func restoreQueuedPoolIsolation(ctx context.Context, store *db.Store, jobID, wor
 
 // restorePoolIsolationFields undoes the three fields allocatePoolIsolationWorktree
 // wrote (WorktreePath, ReadOnlySeat, and the appended read-only checkout note in
-// Instructions) while preserving every other field on current. When repoCheckout
-// is empty, the last read-only checkout note in current.Instructions is matched
-// via workflow.ReadOnlyWorktreeContextNote.
+// Instructions) while preserving every other field on current.
 func restorePoolIsolationFields(current *workflow.JobPayload, before workflow.JobPayload, repoCheckout string) {
 	current.WorktreePath = before.WorktreePath
 	current.ReadOnlySeat = before.ReadOnlySeat
-	note := workflow.ReadOnlyWorktreeContextNote(repoCheckout)
-	if note == "" {
-		note = lastReadOnlyWorktreeContextNote(current.Instructions)
-	}
-	current.Instructions = removeAppendedNote(current.Instructions, before.Instructions, note)
-}
-
-func lastReadOnlyWorktreeContextNote(instructions string) string {
-	const sentinel = "\x00"
-	prefix, suffix, ok := strings.Cut(workflow.ReadOnlyWorktreeContextNote(sentinel), sentinel)
-	if !ok {
-		return ""
-	}
-	bodyPrefix := strings.TrimLeft(prefix, "\n")
-	start := strings.LastIndex(instructions, bodyPrefix)
-	if start < 0 {
-		return ""
-	}
-	rest := instructions[start+len(bodyPrefix):]
-	end := strings.Index(rest, suffix)
-	if end < 0 {
-		return ""
-	}
-	return workflow.ReadOnlyWorktreeContextNote(rest[:end])
+	current.Instructions = removeAppendedNote(current.Instructions, before.Instructions, workflow.ReadOnlyWorktreeContextNote(repoCheckout))
 }
 
 // removeAppendedNote undoes one append of note to the original instructions:
@@ -2398,10 +2373,7 @@ func newPriorVerdictDocument(segments [][]byte) *priorVerdictDocument {
 
 // Size is the document's length in bytes.
 func (d *priorVerdictDocument) Size() int64 {
-	if len(d.ends) == 0 {
-		return 0
-	}
-	return d.ends[len(d.ends)-1]
+	return d.ends[len(d.ends)-1] // never empty: the envelope is always there
 }
 
 // ReadAt implements io.ReaderAt over the segments.

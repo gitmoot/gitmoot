@@ -33,11 +33,8 @@ const ReviewPolicyRefusalLabel = "policy refusal, no verdict"
 
 // NewReviewPolicyRefusal builds the record with its Summary. stopped says the
 // repository's policy kept the review from switching model; why says why the
-// review did not fall back, and empty means no usable pool model was left.
+// review did not fall back.
 func NewReviewPolicyRefusal(provider, code, model string, stopped bool, why, rerequest string) ReviewPolicyRefusal {
-	if why == "" {
-		why = "no review model of the pool was left to fall back to"
-	}
 	return ReviewPolicyRefusal{
 		Provider: provider, Code: code, Model: model, Stopped: stopped, Rerequest: rerequest,
 		// The command comes first so a wake cut to its byte budget keeps it.

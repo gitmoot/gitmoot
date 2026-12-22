@@ -637,17 +637,13 @@ func TestWebDataSourceJobsEphemeralRuntime(t *testing.T) {
 }
 
 // TestJobTitle covers the JobSummary title rule: the first non-empty prompt line,
-// else the job id — and that (unlike nodeTitle) it does NOT use the task title.
+// else the job id.
 func TestJobTitle(t *testing.T) {
-	got := jobTitle(workflow.JobPayload{Instructions: "\n  Do the thing\nsecond line"}, db.Job{ID: "x"})
-	if got != "Do the thing" {
+	if got := jobTitle("\n  Do the thing\nsecond line", "x"); got != "Do the thing" {
 		t.Errorf("title = %q, want %q", got, "Do the thing")
 	}
-	if got := jobTitle(workflow.JobPayload{TaskTitle: "Fancy Title"}, db.Job{ID: "job-1"}); got != "job-1" {
-		t.Errorf("title = %q, want run-1 (task title is not used; id fallback)", got)
-	}
-	if got := jobTitle(workflow.JobPayload{}, db.Job{ID: "job-2"}); got != "job-2" {
-		t.Errorf("title = %q, want run-2 (id fallback)", got)
+	if got := jobTitle(" \n", "job-2"); got != "job-2" {
+		t.Errorf("title = %q, want the id fallback", got)
 	}
 }
 

@@ -29,8 +29,8 @@ const (
 )
 
 // The disk guard's CI waits are their own event kinds: its other route undos
-// (a transient forge failure, a decline) are not CI waits and must not start
-// or extend the bound.
+// are not CI waits and must not start or extend the bound. A decline ends the
+// wait; a transient failure (diskGuardRouteTransientEventKind) leaves it be.
 const (
 	diskGuardChecksPendingEventKind = "disk_guard_checks_wait_pending"
 	diskGuardChecksRedEventKind     = "disk_guard_checks_wait_red"
@@ -39,11 +39,11 @@ const (
 // reviewChecksWaitEventKinds maps every event a review records each time it
 // waits for its checks to the reason it waited.
 var reviewChecksWaitEventKinds = map[string]string{
-	"remote_review_admission_avoided_" + remoteReviewAvoidedCIPending:       reviewChecksWaitPending,
-	"remote_review_admission_avoided_" + remoteReviewAvoidedRedCI:           reviewChecksWaitRed,
-	"remote_review_admission_avoided_" + remoteReviewAvoidedForgeUnreadable: reviewChecksWaitUnreadable,
-	diskGuardChecksPendingEventKind:                                         reviewChecksWaitPending,
-	diskGuardChecksRedEventKind:                                             reviewChecksWaitRed,
+	remoteReviewAvoidedEventPrefix + remoteReviewAvoidedCIPending:       reviewChecksWaitPending,
+	remoteReviewAvoidedEventPrefix + remoteReviewAvoidedRedCI:           reviewChecksWaitRed,
+	remoteReviewAvoidedEventPrefix + remoteReviewAvoidedForgeUnreadable: reviewChecksWaitUnreadable,
+	diskGuardChecksPendingEventKind:                                     reviewChecksWaitPending,
+	diskGuardChecksRedEventKind:                                         reviewChecksWaitRed,
 }
 
 // checksWait reports why a refusal is one a routed review waits out: CI that
@@ -53,7 +53,7 @@ func (e *remoteReviewAdmissionRefusal) checksWait() (string, bool) {
 	switch {
 	case e.reason == remoteReviewAvoidedCIPending:
 		return reviewChecksWaitPending, true
-	case e.reason == remoteReviewAvoidedRedCI && e.checksRed:
+	case e.reason == remoteReviewAvoidedRedCI && e.forgeErr == nil:
 		return reviewChecksWaitRed, true
 	case e.reason == remoteReviewAvoidedForgeUnreadable:
 		return reviewChecksWaitUnreadable, true
@@ -78,7 +78,7 @@ func reviewChecksWaitFromEvents(events []db.JobEvent) (reviewChecksWaitWindow, b
 	var window reviewChecksWaitWindow
 	waiting := false
 	// offRemote is a disk-guard review whose route was undone for another
-	// reason (a decline, a transient forge retry) and not yet switched back:
+	// reason (a decline, a transient failure) and not yet switched back:
 	// the admission counter event recorded after such an undo is not a wait.
 	offRemote := false
 	for _, event := range events {
@@ -91,12 +91,15 @@ func reviewChecksWaitFromEvents(events []db.JobEvent) (reviewChecksWaitWindow, b
 		case diskGuardRouteUndoneEventKind:
 			waiting, offRemote = false, true
 			continue
+		case diskGuardRouteTransientEventKind:
+			offRemote = true
+			continue
 		case diskGuardRoutedRemoteEventKind:
 			offRemote = false
 			continue
 		}
 		reason, ok := reviewChecksWaitEventKinds[event.Kind]
-		if !ok || (offRemote && strings.HasPrefix(event.Kind, "remote_review_admission_avoided_")) {
+		if !ok || (offRemote && strings.HasPrefix(event.Kind, remoteReviewAvoidedEventPrefix)) {
 			continue
 		}
 		if !waiting {
@@ -116,9 +119,7 @@ func reviewChecksWaitFromEvents(events []db.JobEvent) (reviewChecksWaitWindow, b
 func (w jobWorker) reviewChecksWaitMax(repo string) time.Duration {
 	if paths, err := w.configPaths(); err == nil {
 		if reviewConfig, err := config.LoadReviewConfig(paths); err == nil {
-			if max := reviewConfig.For(strings.TrimSpace(repo)).ChecksWaitMax; max > 0 {
-				return max
-			}
+			return reviewConfig.For(strings.TrimSpace(repo)).ChecksWaitMax
 		}
 	}
 	return config.DefaultReviewChecksWaitMax

@@ -3342,7 +3342,7 @@ func runQueuedJobsForRepoPoolTracked(ctx context.Context, worker jobWorker, limi
 			// after the hold re-evaluates cleanly instead of preflight-failing on
 			// a reaped path. No-op for any job that is not queued with a blocker
 			// hold, so terminal outcomes are byte-identical.
-			restorePreIsolationPayloadForDeferredJob(context.WithoutCancel(ctx), worker.Store, f.jobID, f.payloadBeforeIsolation)
+			restorePreIsolationPayloadForDeferredJob(context.WithoutCancel(ctx), worker.Store, f.jobID, f.repoCheckout, f.payloadBeforeIsolation)
 		}
 		tracker.end(f.jobID)
 		// Release the host-global admission reservation (#365) keyed by job ID,

@@ -290,6 +290,10 @@ func diskGuardQueuedDispatch(ctx context.Context, worker jobWorker, jobs []db.Jo
 const (
 	diskGuardRoutedRemoteEventKind = "disk_guard_routed_remote"
 	diskGuardRouteUndoneEventKind  = "disk_guard_route_undone"
+	// diskGuardRouteTransientEventKind is an undo for a transient forge or
+	// provider failure, which the review retries. It is no decline, so it
+	// leaves a wait for checks running (#3236).
+	diskGuardRouteTransientEventKind = "disk_guard_route_transient"
 )
 
 // diskGuardCIPendingRetryInterval is how long a disk-routed review whose
@@ -461,10 +465,10 @@ func diskGuardRemoteReviews(ctx context.Context, worker jobWorker, jobs []db.Job
 // disk guard switched to remote it instead puts the stored job back to waiting
 // locally and marks it declined, so the opt-in never turns a review that would
 // have waited into a failed one; if the cause is not about the remote run, the
-// review meets it again locally. A refusal only because current-head CI is
-// still pending (remoteReviewAvoidedCIPending) is not a decline: CI can still
-// turn green, so the review is held for diskGuardCIPendingRetryInterval and
-// diskGuardRemoteReviews switches it again after that. running is true once
+// review meets it again locally. A refusal because current-head CI is pending
+// or red is not a decline: CI can still turn green, so the review is held for
+// diskGuardCIPendingRetryInterval and diskGuardRemoteReviews switches it again
+// after that, until checks_wait_max is over. running is true once
 // remote admission has claimed the job. It reports whether it took ownership
 // of the job's outcome; when it did not, failWith is the cause the caller
 // settles the job with: cause itself, or under review containment cause
@@ -594,6 +598,7 @@ func diskGuardUndoneRoute(job db.Job, cause error, checksWaitUntil time.Time, ch
 		retryAt := time.Now().UTC().Add(diskGuardTransientRetryDelays[payload.DiskGuardTransientRetries])
 		payload.DiskGuardTransientRetries++
 		payload.BlockerRetryAt = retryAt.Format(time.RFC3339Nano)
+		eventKind = diskGuardRouteTransientEventKind
 		waitFor = fmt.Sprintf("retries the remote route at %s (transient failure, retry %d of %d) or waits for local disk",
 			retryAt.Format(time.RFC3339), payload.DiskGuardTransientRetries, len(diskGuardTransientRetryDelays))
 	default:

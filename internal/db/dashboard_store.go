@@ -379,14 +379,15 @@ func dashboardInstructionsPrefixSQL(payloadExpr string) string {
 	n := strconv.Itoa(dashboardInstructionsPrefixRunes)
 	nMinus1 := strconv.Itoa(dashboardInstructionsPrefixRunes - 1)
 	nPlus1 := strconv.Itoa(dashboardInstructionsPrefixRunes + 1)
-	trimmed := `ltrim(` + dashboardPayloadTextSQL(payloadExpr, "instructions") + `, ` + dashboardASCIIWhitespaceSQL + `)`
-	tail := `substr(` + trimmed + `, ` + nPlus1 + `)`
-	tailLine := `CASE WHEN instr(` + tail + `, char(10)) > 0 THEN substr(` + tail + `, 1, instr(` + tail + `, char(10)) - 1) ELSE ` + tail + ` END`
-	return `CASE WHEN length(` + trimmed + `) > ` + n + `
-		AND instr(substr(` + trimmed + `, 1, ` + n + `), char(10)) = 0
-		AND trim(` + tailLine + `, ` + dashboardLineWhitespaceSQL + `) != ''
-		THEN substr(` + trimmed + `, 1, ` + nMinus1 + `) || '…'
-		ELSE substr(` + trimmed + `, 1, ` + n + `) END`
+	// The subqueries without a FROM are evaluated once per row and never
+	// flattened, so the payload is parsed and trimmed once.
+	return `(SELECT CASE WHEN length(prompt) > ` + n + `
+		AND instr(substr(prompt, 1, ` + n + `), char(10)) = 0
+		AND trim(CASE WHEN instr(tail, char(10)) > 0 THEN substr(tail, 1, instr(tail, char(10)) - 1) ELSE tail END, ` + dashboardLineWhitespaceSQL + `) != ''
+		THEN substr(prompt, 1, ` + nMinus1 + `) || '…'
+		ELSE substr(prompt, 1, ` + n + `) END
+		FROM (SELECT prompt, substr(prompt, ` + nPlus1 + `) AS tail
+			FROM (SELECT ltrim(` + dashboardPayloadTextSQL(payloadExpr, "instructions") + `, ` + dashboardASCIIWhitespaceSQL + `) AS prompt)))`
 }
 
 // CountDashboardJobsByState returns the job count per raw state in one

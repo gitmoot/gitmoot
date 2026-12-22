@@ -43,6 +43,10 @@ const (
 
 var errRemoteReviewAdmissionCancelled = errors.New("remote review admission was cancelled")
 
+// remoteReviewAvoidedEventPrefix starts the event kind of every admission
+// refusal; the refusal's reason ends it.
+const remoteReviewAvoidedEventPrefix = "remote_review_admission_avoided_"
+
 type remoteReviewAdmissionRefusal struct {
 	reason  string
 	message string
@@ -51,13 +55,11 @@ type remoteReviewAdmissionRefusal struct {
 	gate bool
 	// forgeErr is the GitHub read failure an unreadable refusal stands for,
 	// kept typed so a disk-routed review can tell a transient outage from a
-	// stale head or red CI (#3044). It is not unwrapped: the refusal's
+	// stale head or red CI (#3044). A red_ci refusal without it was decided by
+	// the head's own checks, which a re-run can still turn green, so a routed
+	// review waits only that one out. It is not unwrapped: the refusal's
 	// reason, not its cause, decides every other caller.
 	forgeErr error
-	// checksRed marks a red_ci refusal decided by the head's own checks, which
-	// a re-run can still turn green, as opposed to a GitHub read failure
-	// standing in for them. Only it lets a routed review wait out red CI.
-	checksRed bool
 }
 
 func (e *remoteReviewAdmissionRefusal) Error() string { return e.message }
@@ -224,8 +226,8 @@ func (w jobWorker) admitRemoteReview(ctx context.Context, job db.Job, payload wo
 			// A checks-routed review never takes an empty rollup as proof that
 			// the repository has no CI: GitHub registers a push's checks after
 			// it, and nothing here can tell "not yet" from "never". It waits
-			// for checks, however long; a repository without CI turns the
-			// gates off with checks_remote_gates = "skip".
+			// for checks up to checks_wait_max; a repository without CI turns
+			// the gates off with checks_remote_gates = "skip".
 			if payload.ReviewChecksRouted && !ci.present {
 				return false, refuse(remoteReviewAvoidedCIPending, fmt.Sprintf("no checks are reported for head %s yet; a checks-routed review waits for them (a repository without CI sets checks_remote_gates = \"skip\")", head))
 			}
@@ -241,9 +243,7 @@ func (w jobWorker) admitRemoteReview(ctx context.Context, job db.Job, payload wo
 				if ci.pendingOnly {
 					reason = remoteReviewAvoidedCIPending
 				}
-				refusal := refuse(reason, ci.detail)
-				refusal.checksRed = reason == remoteReviewAvoidedRedCI
-				return false, refusal
+				return false, refuse(reason, ci.detail)
 			}
 		}
 	}
@@ -566,7 +566,7 @@ func (w jobWorker) recordRemoteReviewAdmissionRefusal(ctx context.Context, job d
 	if !errors.As(err, &refusal) {
 		return w.finishQueuedJob(ctx, job, workflow.JobFailed, err)
 	}
-	kind := "remote_review_admission_avoided_" + refusal.reason
+	kind := remoteReviewAvoidedEventPrefix + refusal.reason
 	if evaluated, payloadErr := daemonJobPayload(job); payloadErr == nil && refusal.gate && checksHoldEligible(evaluated) {
 		// The gate policy is configuration, not payload, so the fenced
 		// failure below cannot see a skip set while GitHub was read: read

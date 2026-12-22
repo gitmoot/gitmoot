@@ -198,13 +198,16 @@ type findingNormalization struct {
 
 func (n findingNormalization) changed() bool { return n.severityDowngraded || n.regressionCleared }
 
-// triggerSourceConstructed is the trigger_source a reviewer gives a trigger
-// it made up rather than saw on real data (#3256).
-const triggerSourceConstructed = "constructed"
-
-// constructed reports whether a trigger_source says the trigger was made up.
+// constructed reports whether a trigger_source says the reviewer made the
+// trigger up rather than saw it on real data (#3256). The contract's word is
+// "constructed"; the others are what a reviewer writes for the same thing
+// (#3258).
 func (t findingEvidenceText) constructed() bool {
-	return strings.EqualFold(strings.TrimSpace(string(t)), triggerSourceConstructed)
+	switch strings.ToLower(strings.TrimSpace(string(t))) {
+	case "constructed", "contrived", "hypothetical", "synthetic":
+		return true
+	}
+	return false
 }
 
 // normalizeReviewFinding enforces #3087 on one finding as taken in: a P1 must

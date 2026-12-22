@@ -123,13 +123,9 @@ func promptableAgyProcess(pids []int, deps agyNotifyDeps) (agyProcessKey, bool) 
 // is. It never carries the message itself, which is delivered through the
 // registered endpoint once the session registered.
 func formatAgyRegisterPrompt(gitmootBin, registryDir string) string {
-	bin := strings.TrimSpace(gitmootBin)
-	if bin == "" {
-		bin = "gitmoot"
-	}
 	return sanitizeHerdrAgentArg(fmt.Sprintf(
 		"Gitmoot: this Antigravity session is not registered for inbox notifications, so Gitmoot cannot deliver a message waiting for you. Run `%s` once in a shell command, then run `%s message inbox` to read your messages.",
-		agyaddon.RegisterCommand(bin, registryDir), shellquote.Posix(bin)))
+		agyaddon.RegisterCommand(gitmootBin, registryDir), shellquote.Posix(gitmootBin)))
 }
 
 // promptUnregisteredAgy sends an unregistered interactive agy seat its one
@@ -165,10 +161,12 @@ func (c herdrClient) sendAgyRegisterPrompt(ctx context.Context, registryDir, pan
 	promptCtx, cancel := context.WithTimeout(ctx, agyRegisterPromptDeadline)
 	defer cancel()
 	out, err := c.run(promptCtx, args...)
+	submitted, delivery := herdrPromptOutcome(out, err)
+	if submitted {
+		return NotificationRecipientRegistering
+	}
 	if err != nil {
 		switch code := herdrErrorCode(err); {
-		case code == "agent_status_unobserved_after_submit":
-			return NotificationRecipientRegistering
 		case code != "":
 			return NotificationRecipientRegistering + " (register prompt refused: " + code + ")"
 		case errors.Is(promptCtx.Err(), context.DeadlineExceeded):
@@ -177,11 +175,5 @@ func (c herdrClient) sendAgyRegisterPrompt(ctx context.Context, registryDir, pan
 			return NotificationRecipientRegistering + " (register prompt unconfirmed: herdr failed)"
 		}
 	}
-	if delivery := herdrPromptDelivery(out); delivery != "submitted" {
-		if delivery == "" {
-			delivery = "unreported"
-		}
-		return NotificationRecipientRegistering + " (register prompt unconfirmed: delivery=" + delivery + ")"
-	}
-	return NotificationRecipientRegistering
+	return NotificationRecipientRegistering + " (register prompt unconfirmed: delivery=" + delivery + ")"
 }

@@ -790,7 +790,7 @@ func legacyDashboardJobs(home string) ([]dashboard.JobSummary, error) {
 				duration = updated - started
 			}
 			out = append(out, dashboard.JobSummary{
-				ID: job.ID, Title: jobTitle(payload, job), Agent: strings.TrimSpace(job.Agent),
+				ID: job.ID, Title: jobTitle(payload.Instructions, job.ID), Agent: strings.TrimSpace(job.Agent),
 				Runtime: resolveJobRuntime(job, payload, runtimes), Repo: strings.TrimSpace(payload.Repo),
 				Kind: kind, State: mapNodeState(job.State), Depth: job.DelegationDepth,
 				Run: jobRootID(jobByID, job.ID), PR: payload.PullRequest,

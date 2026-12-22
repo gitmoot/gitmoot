@@ -29,13 +29,13 @@ func insertInboxMessageTx(ctx context.Context, tx *sql.Tx, m Message) error {
 	if m.ReplyTo != 0 {
 		parent = m.ReplyTo
 	}
-	_, err := tx.ExecContext(ctx, `INSERT INTO messages(id,thread_id,reply_to,sender,recipient,body,kind,source_kind,source_id,historical,source_payload) VALUES(?,?,?,?,?,?,?,?,?,?,?)`, m.ID, m.ThreadID, parent, m.Sender, m.Recipient, m.Body, m.Kind, m.SourceKind, m.SourceID, m.Historical, m.SourcePayload)
-	if err != nil || !m.Urgent {
-		// The inbox backfill migration also inserts through here, on a schema
-		// that predates the urgent column; only a sender's new message is urgent.
+	if m.Historical {
+		// Frozen: only the inbox backfill migration writes historical rows, on
+		// the schema of its own version, which later columns are not part of.
+		_, err := tx.ExecContext(ctx, `INSERT INTO messages(id,thread_id,reply_to,sender,recipient,body,kind,source_kind,source_id,historical,source_payload) VALUES(?,?,?,?,?,?,?,?,?,1,?)`, m.ID, m.ThreadID, parent, m.Sender, m.Recipient, m.Body, m.Kind, m.SourceKind, m.SourceID, m.SourcePayload)
 		return err
 	}
-	_, err = tx.ExecContext(ctx, `UPDATE messages SET urgent=1 WHERE id=?`, m.ID)
+	_, err := tx.ExecContext(ctx, `INSERT INTO messages(id,thread_id,reply_to,sender,recipient,body,kind,source_kind,source_id,source_payload,urgent) VALUES(?,?,?,?,?,?,?,?,?,?,?)`, m.ID, m.ThreadID, parent, m.Sender, m.Recipient, m.Body, m.Kind, m.SourceKind, m.SourceID, m.SourcePayload, m.Urgent)
 	return err
 }
 
