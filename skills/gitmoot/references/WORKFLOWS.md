@@ -335,6 +335,34 @@ A repository can turn off the automatic switch with
 then ends that way. The default is `"fallback"`. An unreadable value stops,
 and a `policy_refusal` in the global `[review]` section is an error.
 
+## Keep private data out of review requests
+
+A repository can limit what a review request may carry. Both settings are off
+by default and bind only that repository:
+
+```toml
+[repos."owner/repo".review]
+private_evidence = "refuse"                 # default "allowed"
+message_filter = "/usr/local/bin/mask-text" # absolute path; no arguments
+```
+
+`private_evidence = "refuse"` refuses `--evidence-manifest`.
+
+`message_filter` names a local program every request text passes through (the
+message, `--reason` and `--beyond-round-ceiling`), before it is stored or sent.
+The program gets the text on stdin, prints the text to use on stdout, and
+prints one `kind: N` line on stderr per kind of value it masked, for example
+`email: 2`. A kind is lowercase letters, digits, `_` and spaces, never a value.
+The requester sees the counts, and a routed review keeps them as a
+`review_message_filtered` event; any other stderr line is dropped. The request
+is refused when the program is missing, exits non-zero, runs longer than 60
+seconds, or returns no text. The error never quotes what the program printed.
+
+An unreadable value, or either key in the global `[review]` section, refuses
+the request. The settings cover `review request`, `agent review` and requests
+through the hub. They do not mask the diff, the repository's files, or
+instructions gitmoot writes itself.
+
 ## Paths that need no review
 
 A repository can list paths that need no review before merge:

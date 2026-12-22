@@ -643,6 +643,11 @@ type reviewPolicyOverride struct {
 	// empty when undeclared; policyRefusalErr is why it could not be read.
 	policyRefusal    string
 	policyRefusalErr error
+	// privateEvidence and messageFilter are the review privacy settings
+	// (#3270), empty when undeclared; privacyErr is why one could not be read.
+	privateEvidence string
+	messageFilter   string
+	privacyErr      error
 }
 
 // Content-refusal policy (#3253). "fallback" is the default: a review a
@@ -1355,7 +1360,7 @@ func applyReviewPolicyField(policy *ReviewPolicy, key string, value string) erro
 		}
 		policy.FindingsConsumption = parsed
 		return nil
-	case "checks_backend", "checks_provider", "checks_template", "checks_router_prefer", "checks_remote_gates", "checks_upload", "checks_upload_exclude", "checks_upload_gate_command", "execution", "later_rounds_model", "later_rounds_model_until", "policy_refusal":
+	case "checks_backend", "checks_provider", "checks_template", "checks_router_prefer", "checks_remote_gates", "checks_upload", "checks_upload_exclude", "checks_upload_gate_command", "execution", "later_rounds_model", "later_rounds_model_until", "policy_refusal", "private_evidence", "message_filter":
 		return fmt.Errorf("%s is repository-scoped: set it in [repos.\"owner/repo\".review]", key)
 	default:
 		return nil
@@ -1510,6 +1515,9 @@ func applyReviewPolicyOverrideField(override *reviewPolicyOverride, key string, 
 			return nil
 		}
 		override.policyRefusal, override.policyRefusalErr = parsed, nil
+		return nil
+	case "private_evidence", "message_filter":
+		applyReviewPrivacyField(override, key, value)
 		return nil
 	case "level":
 		// On the repository only, like execution: an unreadable level is

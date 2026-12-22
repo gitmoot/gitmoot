@@ -556,6 +556,15 @@ func requestReview(ctx context.Context, store *db.Store, opts reviewRequestOptio
 	if err != nil {
 		return reviewRequestOutput{}, err
 	}
+	// Every free text of the request, before any of it is stored or sent.
+	filterCounts, err := applyReviewPrivacy(ctx, paths, repo.FullName(), strings.TrimSpace(opts.evidenceManifest) != "",
+		&opts.message, &opts.supersedeReason, &opts.beyondRoundCeiling)
+	if err != nil {
+		return reviewRequestOutput{}, err
+	}
+	if filterCounts != "" {
+		fmt.Fprintf(stderr, "review request: your text passed %s's message filter: %s\n", repo.FullName(), filterCounts)
+	}
 	branch := strings.TrimSpace(opts.branch)
 	if head == "" || branch == "" {
 		pr, err := jobGitHubClient("", newAgentDispatchGitHubClient(""), runner).GetPullRequest(ctx, repo, int64(opts.pr))
@@ -830,6 +839,10 @@ func requestReview(ctx context.Context, store *db.Store, opts reviewRequestOptio
 	request.Instructions = reviewRequestInstructions(opts, repo.FullName(), head, scope, noExecution)
 	if block := reviewEvidenceInstructions(evidence); block != "" {
 		request.Instructions += "\n\n" + block
+	}
+	if filterCounts != "" {
+		request.RequiredJobEvents = append(request.RequiredJobEvents, db.JobEvent{Kind: reviewMessageFilteredEventKind,
+			Message: "request text passed the repository's message filter: " + filterCounts})
 	}
 	if ceilingRound > 0 {
 		// Committed with the queued job, so no review runs past the ceiling

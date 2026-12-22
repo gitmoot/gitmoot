@@ -489,6 +489,24 @@ func runAgentReview(args []string, stdout, stderr io.Writer) int {
 	// runs in this process and streams. Converting it would change what the
 	// caller observes, so it keeps the direct path and keeps the #2194
 	// subscription attached below.
+	// The router applies the repository's privacy settings itself (#3270); this
+	// path skipped it.
+	paths, err := pathsFromFlag(options.home)
+	var repo github.Repository
+	if err == nil {
+		repo, err = github.ParseRepository(options.repo)
+	}
+	filterCounts := ""
+	if err == nil {
+		filterCounts, err = applyReviewPrivacy(context.Background(), paths, repo.FullName(), false, &options.message)
+	}
+	if err != nil {
+		fmt.Fprintf(stderr, "agent review: %v\n", err)
+		return 1
+	}
+	if filterCounts != "" {
+		fmt.Fprintf(stderr, "agent review: your text passed %s's message filter: %s\n", repo.FullName(), filterCounts)
+	}
 	output, exit := dispatchAgentCommand(options, "review", "explicit agent review", "agent_review", stdout, stderr)
 	if exit != 0 {
 		return exit
