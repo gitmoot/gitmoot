@@ -19,6 +19,7 @@ import (
 	"github.com/gitmoot/gitmoot/internal/db"
 	"github.com/gitmoot/gitmoot/internal/execbackend"
 	gitutil "github.com/gitmoot/gitmoot/internal/git"
+	"github.com/gitmoot/gitmoot/internal/github"
 	"github.com/gitmoot/gitmoot/internal/hubclient"
 	"github.com/gitmoot/gitmoot/internal/runtime"
 	"github.com/gitmoot/gitmoot/internal/workflow"
@@ -386,12 +387,29 @@ func runReviewRequest(args []string, stdout, stderr io.Writer) int {
 			slices.Sort(unsupported)
 			return fmt.Errorf("not available through the hub: %s", strings.Join(unsupported, ", "))
 		}
+		// The hub applies its own settings; this machine's apply before the
+		// text leaves it (#3270).
+		paths, err := pathsFromFlag(opts.home)
+		if err != nil {
+			return err
+		}
+		repo, err := github.ParseRepository(opts.repo)
+		if err != nil {
+			return fmt.Errorf("--repo: %w", err)
+		}
+		events, err := applyReviewPrivacy(ctx, paths, repo.FullName(), false, &opts.message)
+		if err != nil {
+			return err
+		}
+		for _, event := range events {
+			fmt.Fprintf(stderr, "review request: %s\n", event.Message)
+		}
 		var answer struct {
 			Review   reviewRequestOutput `json:"review"`
 			Warnings []string            `json:"warnings"`
 		}
 		if err := client.Do(ctx, http.MethodPost, "/v1/reviews", role, map[string]any{
-			"repo": opts.repo, "pr": opts.pr, "head_sha": opts.head, "message": opts.message, "purpose": opts.purpose,
+			"repo": repo.FullName(), "pr": opts.pr, "head_sha": opts.head, "message": opts.message, "purpose": opts.purpose,
 			"reviewer": opts.reviewer, "model": opts.model, "post_merge": opts.postMerge, "no_execution": opts.noExecution,
 		}, &answer); err != nil {
 			return err
@@ -555,6 +573,15 @@ func requestReview(ctx context.Context, store *db.Store, opts reviewRequestOptio
 	noExecution, err := reviewRequiresNoExecution(paths, repo.FullName(), opts.noExecution)
 	if err != nil {
 		return reviewRequestOutput{}, err
+	}
+	// Every free text of the request, before any of it is stored or sent.
+	filterEvents, err := applyReviewPrivacy(ctx, paths, repo.FullName(), strings.TrimSpace(opts.evidenceManifest) != "",
+		&opts.message, &opts.supersedeReason, &opts.beyondRoundCeiling)
+	if err != nil {
+		return reviewRequestOutput{}, err
+	}
+	for _, event := range filterEvents {
+		fmt.Fprintf(stderr, "review request: %s\n", event.Message)
 	}
 	branch := strings.TrimSpace(opts.branch)
 	if head == "" || branch == "" {
@@ -831,6 +858,7 @@ func requestReview(ctx context.Context, store *db.Store, opts reviewRequestOptio
 	if block := reviewEvidenceInstructions(evidence); block != "" {
 		request.Instructions += "\n\n" + block
 	}
+	request.RequiredJobEvents = append(request.RequiredJobEvents, filterEvents...)
 	if ceilingRound > 0 {
 		// Committed with the queued job, so no review runs past the ceiling
 		// without its recorded reason.
