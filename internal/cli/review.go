@@ -19,6 +19,7 @@ import (
 	"github.com/gitmoot/gitmoot/internal/db"
 	"github.com/gitmoot/gitmoot/internal/execbackend"
 	gitutil "github.com/gitmoot/gitmoot/internal/git"
+	"github.com/gitmoot/gitmoot/internal/github"
 	"github.com/gitmoot/gitmoot/internal/hubclient"
 	"github.com/gitmoot/gitmoot/internal/runtime"
 	"github.com/gitmoot/gitmoot/internal/workflow"
@@ -392,7 +393,11 @@ func runReviewRequest(args []string, stdout, stderr io.Writer) int {
 		if err != nil {
 			return err
 		}
-		events, err := applyReviewPrivacy(ctx, paths, opts.repo, false, &opts.message)
+		repo, err := github.ParseRepository(opts.repo)
+		if err != nil {
+			return fmt.Errorf("--repo: %w", err)
+		}
+		events, err := applyReviewPrivacy(ctx, paths, repo.FullName(), false, &opts.message)
 		if err != nil {
 			return err
 		}
@@ -404,7 +409,7 @@ func runReviewRequest(args []string, stdout, stderr io.Writer) int {
 			Warnings []string            `json:"warnings"`
 		}
 		if err := client.Do(ctx, http.MethodPost, "/v1/reviews", role, map[string]any{
-			"repo": opts.repo, "pr": opts.pr, "head_sha": opts.head, "message": opts.message, "purpose": opts.purpose,
+			"repo": repo.FullName(), "pr": opts.pr, "head_sha": opts.head, "message": opts.message, "purpose": opts.purpose,
 			"reviewer": opts.reviewer, "model": opts.model, "post_merge": opts.postMerge, "no_execution": opts.noExecution,
 		}, &answer); err != nil {
 			return err

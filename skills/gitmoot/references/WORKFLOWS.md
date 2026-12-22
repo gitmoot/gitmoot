@@ -363,7 +363,8 @@ A setting that cannot be read refuses the request: an unsupported value, either
 key outside `[repos."owner/repo".review]`, or either key in a config file that
 is not valid TOML. The settings cover `review request`, `agent review` and
 `/gitmoot <reviewer> review` comments. A request through the hub passes the
-client machine's settings before it is sent, then the hub's. They do not mask
+client machine's settings before it is sent (only the requester sees those
+counts), then the hub's. They do not mask
 the diff, the repository's files, the comment on GitHub and the daemon's local
 record of comments it has read, or instructions gitmoot writes itself.
 

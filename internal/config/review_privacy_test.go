@@ -43,10 +43,13 @@ func TestLoadReviewPrivacy3270(t *testing.T) {
 		{name: "array of repository tables", body: "[[repos.\"owner/private\"]]\nreview.message_filter = \"/opt/mask\"\n", repo: "owner/private", wantErr: "repository-scoped"},
 		{name: "section under an array of tables", body: "[[repos.\"owner/private\"]]\n[repos.\"owner/private\".review]\nmessage_filter = \"/opt/mask\"\n", repo: "owner/private", wantErr: "repository-scoped"},
 		{name: "array of repos", body: "[[repos]]\n[repos.\"owner/private\".review]\nmessage_filter = \"/opt/mask\"\n", repo: "owner/private", wantErr: "repository-scoped"},
-		{name: "header without its first bracket", body: "[repos.\"owner/other\".review]\nlevel = \"level2_background\"\nrepos.\"owner/private\".review]\nmessage_filter = \"/opt/mask\"\n", repo: "owner/private", wantErr: "not valid TOML"},
-		{name: "header without its last bracket", body: "[repos.\"owner/other\".review]\n[repos.\"owner/private\".review\nmessage_filter = \"/opt/mask\"\n", repo: "owner/private", wantErr: "not valid TOML"},
-		{name: "header without any bracket", body: "[repos.\"owner/other\".review]\nrepos.\"owner/private\".review\nmessage_filter = \"/opt/mask\"\n", repo: "owner/private", wantErr: "not valid TOML"},
-		{name: "broken file, another repository", body: "stray\n" + section + "message_filter = \"/opt/mask\"\n", repo: "owner/other"},
+		{name: "damaged header", body: "[repos.\"owner/other\".review]\n\"owner/private\".review\nmessage_filter = \"/opt/mask\"\n", repo: "owner/private", wantErr: "not valid TOML"},
+		{name: "header turned into a key", body: "[repos.\"owner/other\".review]\nrepos.\"owner/private\".review =\nmessage_filter = \"/opt/mask\"\n", repo: "owner/private", wantErr: "not valid TOML"},
+		{name: "broken file, another repository", body: "stray\n" + section + "message_filter = \"/opt/mask\"\n", repo: "owner/other", wantErr: "not valid TOML"},
+		{name: "broken file, no key", body: "stray\n" + section + "level = \"level2_background\"\n", repo: "owner/private"},
+		{name: "section name with a host", body: "[repos.\"github.com/owner/private\".review]\nmessage_filter = \"/opt/mask\"\n", repo: "owner/private", wantErr: "repository-scoped"},
+		{name: "section name with a trailing slash", body: "[repos.\"owner/private/\".review]\nmessage_filter = \"/opt/mask\"\n", repo: "owner/private", wantErr: "repository-scoped"},
+		{name: "no repository asked for", body: section + "message_filter = \"/opt/mask\"\n", wantErr: "not an owner/repo name"},
 		{name: "broken file, only a comment", body: "stray\n" + section + "# message_filter = \"/opt/mask\"\n", repo: "owner/private"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

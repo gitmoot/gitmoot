@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 )
 
@@ -19,6 +20,9 @@ const (
 )
 
 var reviewPrivacyKeys = []string{privateEvidenceKey, messageFilterKey}
+
+// repositoryName is the only form of a repository name that can bind settings.
+var repositoryName = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`)
 
 // ReviewPrivacy is what a repository declares about the text and files a
 // review request may hand to a reviewer (#3270). The zero value, no limits, is
@@ -39,9 +43,13 @@ type ReviewPrivacy struct {
 // must refuse the request. For that it reads the strict TOML decode, where
 // every spelling of a key (quoted, dotted, inline table) is the same key, and
 // not the line-by-line review loader, which skips what it does not recognise.
-// In a file that is not valid TOML no value can be trusted, so a line that
-// names a key refuses the repositories it may belong to.
+// In a file that is not valid TOML neither a value nor its owner can be
+// trusted, so one that names a key refuses every repository.
 func LoadReviewPrivacy(paths Paths, repo string) (ReviewPrivacy, error) {
+	repo = strings.TrimSpace(repo)
+	if !repositoryName.MatchString(repo) {
+		return ReviewPrivacy{}, fmt.Errorf("%q is not an owner/repo name", repo)
+	}
 	content, err := readConfigFile(paths.ConfigFile)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -49,10 +57,9 @@ func LoadReviewPrivacy(paths Paths, repo string) (ReviewPrivacy, error) {
 		}
 		return ReviewPrivacy{}, fmt.Errorf("load review privacy settings: %w", err)
 	}
-	repo = strings.TrimSpace(repo)
 	file, _ := loadReviewTOML(paths.ConfigFile, []byte(content))
 	if file.err != nil {
-		if key := brokenFileNamesReviewPrivacy(content, repo); key != "" {
+		if key := brokenFileNamesReviewPrivacy(content); key != "" {
 			return ReviewPrivacy{}, fmt.Errorf("%s cannot be read: the config file is not valid TOML: %w", key, file.err)
 		}
 		return ReviewPrivacy{}, nil
@@ -81,7 +88,7 @@ func LoadReviewPrivacy(paths Paths, repo string) (ReviewPrivacy, error) {
 				if key := reviewPrivacyKeyOf(name); key != "" {
 					return ReviewPrivacy{}, misplacedReviewPrivacyKey(key)
 				}
-				if key := namedReviewPrivacyKey(value); key != "" && !strings.Contains(name, "/") {
+				if key := namedReviewPrivacyKey(value); key != "" && !repositoryName.MatchString(strings.TrimSpace(name)) {
 					return ReviewPrivacy{}, misplacedReviewPrivacyKey(key)
 				}
 				continue
@@ -169,32 +176,15 @@ func namedReviewPrivacyKey(value any) string {
 	return ""
 }
 
-// brokenFileNamesReviewPrivacy returns the privacy key that a line of a file
-// TOML rejects names for repo. A line belongs to another repository only under
-// an intact section header that names one: after a line that may be a damaged
-// header, the owner is unknown and every repository is refused.
-func brokenFileNamesReviewPrivacy(content, repo string) string {
-	repo = strings.ToLower(repo)
-	header := ""
+// brokenFileNamesReviewPrivacy returns a privacy key that a file TOML rejects
+// names anywhere but in a comment line.
+func brokenFileNamesReviewPrivacy(content string) string {
 	for _, line := range strings.Split(strings.ToLower(content), "\n") {
-		line = strings.TrimSpace(line)
-		if strings.HasPrefix(line, "#") {
+		if strings.HasPrefix(strings.TrimSpace(line), "#") {
 			continue
 		}
-		text, _, _ := strings.Cut(line, "#")
-		text = strings.TrimSpace(text)
-		switch {
-		case strings.HasPrefix(text, "[") && strings.HasSuffix(text, "]"):
-			header = text
-		case strings.HasPrefix(text, "["), !strings.Contains(text, "=") && strings.Contains(text, "]"),
-			!strings.Contains(text, "=") && strings.Contains(text, "repos"):
-			header = ""
-		}
 		for _, key := range reviewPrivacyKeys {
-			if !strings.Contains(line, key) {
-				continue
-			}
-			if strings.Contains(header, repo) || strings.Contains(line, repo) || !strings.Contains(header, "/") {
+			if strings.Contains(line, key) {
 				return key
 			}
 		}

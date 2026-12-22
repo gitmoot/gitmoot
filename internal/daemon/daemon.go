@@ -3347,15 +3347,15 @@ func (d Daemon) handleCommand(ctx context.Context, pull github.PullRequest, comm
 		}
 	}
 
-	var filtered *db.JobEvent
+	var filtered []db.JobEvent
 	if command.Action == "review" && d.Workflow != nil && d.Workflow.FilterReviewText != nil {
-		text, event, err := d.Workflow.FilterReviewText(ctx, d.Repo.FullName(), command.Instructions)
+		text, events, err := d.Workflow.FilterReviewText(ctx, d.Repo.FullName(), command.Instructions)
 		if err != nil {
 			// The reason can name host paths, so only the log gets it.
 			d.logf("comment %d on %s#%d: %v", comment.ID, d.Repo.FullName(), pull.Number, err)
 			return d.ack(ctx, pull.Number, fmt.Sprintf("Gitmoot did not queue the review for `%s`: this repository's privacy settings could not be applied to the request.", agent.Name))
 		}
-		command.Instructions, filtered = text, event
+		command.Instructions, filtered = text, events
 	}
 
 	ref, err := d.commentTaskRef(ctx, pull, comment)
@@ -3380,6 +3380,7 @@ func (d Daemon) handleCommand(ctx context.Context, pull github.PullRequest, comm
 			"Respond using the gitmoot_result JSON contract.",
 			"Keep the work scoped to the pull request and requested action.",
 		},
+		RequiredEvents: filtered,
 	})
 	if err != nil {
 		return err
@@ -3392,12 +3393,6 @@ func (d Daemon) handleCommand(ctx context.Context, pull github.PullRequest, comm
 			Message: fmt.Sprintf("routed from PR #%d comment %d by %s", pull.Number, comment.ID, comment.Author),
 		}); err != nil {
 			return err
-		}
-		if filtered != nil {
-			filtered.JobID = job.ID
-			if err := d.Store.AddJobEvent(ctx, *filtered); err != nil {
-				return err
-			}
 		}
 	}
 	return d.ack(ctx, pull.Number, fmt.Sprintf("Gitmoot queued `%s` run `%s` for `%s`.", command.Action, job.ID, agent.Name))

@@ -107,11 +107,11 @@ func TestReviewTextFilterReadsTheStoresConfigFile3270(t *testing.T) {
 		t.Fatal(err)
 	}
 	engine := daemonWorkflowEngine(nil, nil, "", config.PathsForHome(home).Home)
-	for name, filter := range map[string]func(context.Context, string, string) (string, *db.JobEvent, error){
+	for name, filter := range map[string]func(context.Context, string, string) (string, []db.JobEvent, error){
 		"raw home": reviewTextFilter(storeConfigFile(home)), "resolved home": engine.FilterReviewText,
 	} {
-		if text, event, err := filter(context.Background(), "owner/repo", "ask "+privateValue3270); err != nil || text != "ask [MASKED]" || event == nil {
-			t.Errorf("%s: filtered text = %q, event %v, err %v; want the masked text and its event", name, text, event, err)
+		if text, events, err := filter(context.Background(), "owner/repo", "ask "+privateValue3270); err != nil || text != "ask [MASKED]" || len(events) != 1 {
+			t.Errorf("%s: filtered text = %q, events %v, err %v; want the masked text and its event", name, text, events, err)
 		}
 	}
 	if _, _, err := reviewTextFilter("")(context.Background(), "owner/repo", "ask"); err == nil {
@@ -133,9 +133,10 @@ func (f privacyPullGitHub3270) GetPullRequest(_ context.Context, _ github.Reposi
 // #3270: on a hub client the text leaves the machine, so the client's own
 // settings apply before the hub gets it.
 func TestReviewMessageFilterRunsBeforeTheHubGetsTheText3270(t *testing.T) {
-	for _, tc := range []struct{ name, script, saved string }{
-		{"filtered", "sed 's/" + privateValue3270 + "/[MASKED]/g'\n", "About [MASKED]"},
-		{"filter fails", "cat\nexit 1\n", ""},
+	for _, tc := range []struct{ name, script, repo, saved, stderr string }{
+		{"filtered", "sed 's/" + privateValue3270 + "/[MASKED]/g'\n", "owner/repo", "About [MASKED]", "message filter"},
+		{"filter fails", "cat\nexit 1\n", "owner/repo", "", "message filter"},
+		{"no repository", "cat\n", "", "", "--repo: repo must be owner/repo"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			hubHome, stored, head := privacyFixture3270(t, "", "")
@@ -156,9 +157,12 @@ func TestReviewMessageFilterRunsBeforeTheHubGetsTheText3270(t *testing.T) {
 				t.Fatal(err)
 			}
 			var stdout, stderr bytes.Buffer
-			code := runReviewRequest([]string{"--repo", "owner/repo", "--pr", "12", "--head", head,
+			code := runReviewRequest([]string{"--repo", tc.repo, "--pr", "12", "--head", head,
 				"--reviewer", "run-reviewer", "--message", "About " + privateValue3270, "--home", clientHome}, &stdout, &stderr)
 			saved := stored()
+			if !strings.Contains(stderr.String(), tc.stderr) {
+				t.Fatalf("stderr %q, want %q", stderr.String(), tc.stderr)
+			}
 			if (code == 0) != (tc.saved != "") || (saved == "") != (tc.saved == "") || !strings.Contains(saved, tc.saved) {
 				t.Fatalf("exit %d, stderr %q, hub stored:\n%s\nwant %q", code, stderr.String(), saved, tc.saved)
 			}
