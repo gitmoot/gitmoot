@@ -20,12 +20,13 @@ import (
 // re-requested by hand.
 //
 // A 5xx while preparing a sandbox that EXISTS (sync-in, before the runtime
-// starts) is retried on a fresh sandbox: the failed one is destroyed and its
-// reservation settled first, so a retry never holds two. A 5xx on create is
-// not: it is ambiguous, so its reservation stays held until TTL, and against
-// a spending limit every retry would hold one more and fill gitmoot's own cost
-// cap. Either way the final failure names the likely cause, and a cluster of
-// them raises one operator alert.
+// starts) is retried on a fresh sandbox once the failed one was asked to go; a
+// destroy the same outage fails leaves its reservation held for the reconcile
+// pass (#3264). A 5xx on create is not retried: it is ambiguous, so its
+// reservation stays held until TTL, and against a spending limit every retry
+// would hold one more and fill gitmoot's own cost cap. Either way the final
+// failure names the likely cause, and a cluster of them raises one operator
+// alert.
 
 const (
 	remoteProviderPhaseProvision = "provision"

@@ -199,6 +199,25 @@ func TestRemoteReviewRetriesSyncIn503OnFreshSandbox(t *testing.T) {
 	}
 }
 
+// #3264: the outage that failed the setup also fails the destroy of its
+// sandbox. The review still retries, and the first sandbox stays in the ledger
+// for the reconcile pass.
+func TestRemoteReviewRetriesSyncIn502WhenTheDestroyFailsToo3264(t *testing.T) {
+	outcome := runRemoteReviewAgainstProvider(t, func(harness *remoteLifecycleHarness, _ *db.Store) {
+		failSyncInStart(harness, http.StatusBadGateway, func(n int) bool { return n == 1 })
+		harness.deleteFault = func(sandboxID string) int {
+			if sandboxID == "sandbox-1" {
+				return http.StatusBadGateway
+			}
+			return 0
+		}
+	})
+	if outcome.job.State != string(workflow.JobSucceeded) || outcome.creates != 2 {
+		t.Fatalf("state = %s after %d creates, want succeeded on the second sandbox\nevents:\n%s", outcome.job.State, outcome.creates, outcome.trail())
+	}
+	requireAttemptStates(t, outcome, db.ExecBackendAttemptStateDestroying, db.ExecBackendAttemptStateDestroyed)
+}
+
 // #2680: when every attempt gets the 503, the review fails after exactly
 // three, with a message that names the likely cause.
 func TestRemoteReviewFailsClearlyAfterThreeSyncIn503s(t *testing.T) {
