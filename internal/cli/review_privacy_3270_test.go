@@ -13,6 +13,7 @@ import (
 	"github.com/gitmoot/gitmoot/internal/daemon"
 	"github.com/gitmoot/gitmoot/internal/db"
 	"github.com/gitmoot/gitmoot/internal/github"
+	"github.com/gitmoot/gitmoot/internal/github/githubtest"
 )
 
 const privateValue3270 = "marie.dupont-3270"
@@ -92,6 +93,77 @@ func TestReviewMessageFilterCoversCommentReviews3270(t *testing.T) {
 			}
 			if queued := saved != ""; queued != (tc.saved != "") || queued != strings.Contains(saved, reviewMessageFilteredEventKind+": ") {
 				t.Fatalf("want a queued review with its counts only when the filter worked, stored:\n%s", saved)
+			}
+		})
+	}
+}
+
+// #3270: the daemon reads the exact config file, so an unrelated config.toml
+// beside the state directory does not turn the filter off, and a file that
+// cannot be located refuses the review.
+func TestReviewTextFilterReadsTheStoresConfigFile3270(t *testing.T) {
+	home, _, _ := privacyFixture3270(t, "sed 's/"+privateValue3270+"/[MASKED]/g'\n", `message_filter = "FILTER"`)
+	if err := os.WriteFile(filepath.Join(home, config.ConfigName), []byte("# unrelated\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	engine := daemonWorkflowEngine(nil, nil, "", config.PathsForHome(home).Home)
+	for name, filter := range map[string]func(context.Context, string, string) (string, *db.JobEvent, error){
+		"raw home": reviewTextFilter(storeConfigFile(home)), "resolved home": engine.FilterReviewText,
+	} {
+		if text, event, err := filter(context.Background(), "owner/repo", "ask "+privateValue3270); err != nil || text != "ask [MASKED]" || event == nil {
+			t.Errorf("%s: filtered text = %q, event %v, err %v; want the masked text and its event", name, text, event, err)
+		}
+	}
+	if _, _, err := reviewTextFilter("")(context.Background(), "owner/repo", "ask"); err == nil {
+		t.Error("a config file that cannot be located filtered nothing without an error")
+	}
+}
+
+// privacyPullGitHub3270 answers the pull request a hub request names no branch
+// for.
+type privacyPullGitHub3270 struct {
+	githubtest.NoopClient
+	head string
+}
+
+func (f privacyPullGitHub3270) GetPullRequest(_ context.Context, _ github.Repository, number int64) (github.PullRequest, error) {
+	return github.PullRequest{Number: number, State: "open", HeadRef: "feature/review", BaseRef: "main", HeadSHA: f.head}, nil
+}
+
+// #3270: on a hub client the text leaves the machine, so the client's own
+// settings apply before the hub gets it.
+func TestReviewMessageFilterRunsBeforeTheHubGetsTheText3270(t *testing.T) {
+	for _, tc := range []struct{ name, script, saved string }{
+		{"filtered", "sed 's/" + privateValue3270 + "/[MASKED]/g'\n", "About [MASKED]"},
+		{"filter fails", "cat\nexit 1\n", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hubHome, stored, head := privacyFixture3270(t, "", "")
+			// The fixture restores the factory it replaced.
+			newAgentDispatchGitHubClient = func(string) github.Client { return privacyPullGitHub3270{head: head} }
+			clientHome, _ := clientTestHome(t, hubHome, "laptop", "joltra", "")
+			program := filepath.Join(t.TempDir(), "mask")
+			if err := os.WriteFile(program, []byte("#!/bin/sh\n"+tc.script), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			configFile := config.PathsForHome(clientHome).ConfigFile
+			client, err := os.ReadFile(configFile)
+			if err != nil {
+				t.Fatal(err)
+			}
+			client = append(client, "\n[repos.\"owner/repo\".review]\nmessage_filter = \""+program+"\"\n"...)
+			if err := os.WriteFile(configFile, client, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			var stdout, stderr bytes.Buffer
+			code := runReviewRequest([]string{"--repo", "owner/repo", "--pr", "12", "--head", head,
+				"--reviewer", "run-reviewer", "--message", "About " + privateValue3270, "--home", clientHome}, &stdout, &stderr)
+			saved := stored()
+			if (code == 0) != (tc.saved != "") || (saved == "") != (tc.saved == "") || !strings.Contains(saved, tc.saved) {
+				t.Fatalf("exit %d, stderr %q, hub stored:\n%s\nwant %q", code, stderr.String(), saved, tc.saved)
+			}
+			if strings.Contains(saved+stderr.String(), privateValue3270) {
+				t.Fatalf("the private value reached the hub or stderr:\n%s%s", saved, stderr.String())
 			}
 		})
 	}

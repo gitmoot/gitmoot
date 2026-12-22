@@ -70,16 +70,25 @@ func LoadReviewPrivacy(paths Paths, repo string) (ReviewPrivacy, error) {
 		}
 		repos, ok := value.(map[string]any)
 		if !ok {
+			if key := namedReviewPrivacyKey(value); key != "" {
+				return ReviewPrivacy{}, misplacedReviewPrivacyKey(key)
+			}
 			continue
 		}
 		for name, value := range repos {
-			section, _ := value.(map[string]any)
 			if !strings.EqualFold(strings.TrimSpace(name), repo) {
 				// Another repository's setting, unless the name is not one.
 				if key := reviewPrivacyKeyOf(name); key != "" {
 					return ReviewPrivacy{}, misplacedReviewPrivacyKey(key)
 				}
 				if key := namedReviewPrivacyKey(value); key != "" && !strings.Contains(name, "/") {
+					return ReviewPrivacy{}, misplacedReviewPrivacyKey(key)
+				}
+				continue
+			}
+			section, ok := value.(map[string]any)
+			if !ok {
+				if key := namedReviewPrivacyKey(value); key != "" {
 					return ReviewPrivacy{}, misplacedReviewPrivacyKey(key)
 				}
 				continue
@@ -161,8 +170,9 @@ func namedReviewPrivacyKey(value any) string {
 }
 
 // brokenFileNamesReviewPrivacy returns the privacy key that a line of a file
-// TOML rejects names for repo. A line belongs to another repository only when
-// its section header or the line itself names one and neither names repo.
+// TOML rejects names for repo. A line belongs to another repository only under
+// an intact section header that names one: after a line that may be a damaged
+// header, the owner is unknown and every repository is refused.
 func brokenFileNamesReviewPrivacy(content, repo string) string {
 	repo = strings.ToLower(repo)
 	header := ""
@@ -171,8 +181,14 @@ func brokenFileNamesReviewPrivacy(content, repo string) string {
 		if strings.HasPrefix(line, "#") {
 			continue
 		}
-		if strings.HasPrefix(line, "[") {
-			header = line
+		text, _, _ := strings.Cut(line, "#")
+		text = strings.TrimSpace(text)
+		switch {
+		case strings.HasPrefix(text, "[") && strings.HasSuffix(text, "]"):
+			header = text
+		case strings.HasPrefix(text, "["), !strings.Contains(text, "=") && strings.Contains(text, "]"),
+			!strings.Contains(text, "=") && strings.Contains(text, "repos"):
+			header = ""
 		}
 		for _, key := range reviewPrivacyKeys {
 			if !strings.Contains(line, key) {

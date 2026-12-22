@@ -40,6 +40,12 @@ func TestLoadReviewPrivacy3270(t *testing.T) {
 		{name: "declared twice", body: section + "private_evidence = \"refuse\"\nprivate_evidence = \"allowed\"\n", repo: "owner/private", wantErr: "not valid TOML"},
 		{name: "valid line in a broken file", body: "stray\n" + section + "message_filter = \"/opt/mask\"\n", repo: "owner/private", wantErr: "not valid TOML"},
 		{name: "broken file, inline under repos", body: "stray\n[repos]\n\"owner/private\" = { review = { message_filter = \"/opt/mask\" } }\n", repo: "owner/private", wantErr: "not valid TOML"},
+		{name: "array of repository tables", body: "[[repos.\"owner/private\"]]\nreview.message_filter = \"/opt/mask\"\n", repo: "owner/private", wantErr: "repository-scoped"},
+		{name: "section under an array of tables", body: "[[repos.\"owner/private\"]]\n[repos.\"owner/private\".review]\nmessage_filter = \"/opt/mask\"\n", repo: "owner/private", wantErr: "repository-scoped"},
+		{name: "array of repos", body: "[[repos]]\n[repos.\"owner/private\".review]\nmessage_filter = \"/opt/mask\"\n", repo: "owner/private", wantErr: "repository-scoped"},
+		{name: "header without its first bracket", body: "[repos.\"owner/other\".review]\nlevel = \"level2_background\"\nrepos.\"owner/private\".review]\nmessage_filter = \"/opt/mask\"\n", repo: "owner/private", wantErr: "not valid TOML"},
+		{name: "header without its last bracket", body: "[repos.\"owner/other\".review]\n[repos.\"owner/private\".review\nmessage_filter = \"/opt/mask\"\n", repo: "owner/private", wantErr: "not valid TOML"},
+		{name: "header without any bracket", body: "[repos.\"owner/other\".review]\nrepos.\"owner/private\".review\nmessage_filter = \"/opt/mask\"\n", repo: "owner/private", wantErr: "not valid TOML"},
 		{name: "broken file, another repository", body: "stray\n" + section + "message_filter = \"/opt/mask\"\n", repo: "owner/other"},
 		{name: "broken file, only a comment", body: "stray\n" + section + "# message_filter = \"/opt/mask\"\n", repo: "owner/private"},
 	} {

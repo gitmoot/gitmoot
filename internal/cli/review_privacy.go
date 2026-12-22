@@ -71,11 +71,15 @@ func applyReviewPrivacy(ctx context.Context, paths config.Paths, repo string, pr
 		Message: fmt.Sprintf("the request text passed %s's message filter: %s", repo, counts)}}, nil
 }
 
-// reviewTextFilter is the engine's FilterReviewText for home: the same rules
-// for a review that a pull request comment asks for.
-func reviewTextFilter(home string) func(context.Context, string, string) (string, *db.JobEvent, error) {
+// reviewTextFilter is the engine's FilterReviewText: the same rules, read from
+// configFile, for a review that a pull request comment asks for. The caller
+// names the exact file; an empty name means it could not be resolved.
+func reviewTextFilter(configFile string) func(context.Context, string, string) (string, *db.JobEvent, error) {
 	return func(ctx context.Context, repo, text string) (string, *db.JobEvent, error) {
-		events, err := applyReviewPrivacy(ctx, config.Paths{ConfigFile: resolveConfigFile(home)}, repo, false, &text)
+		if configFile == "" {
+			return text, nil, fmt.Errorf("review of %s refused: the config file with its privacy settings could not be located", repo)
+		}
+		events, err := applyReviewPrivacy(ctx, config.Paths{ConfigFile: configFile}, repo, false, &text)
 		if err != nil || len(events) == 0 {
 			return text, nil, err
 		}

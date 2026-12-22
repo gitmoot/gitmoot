@@ -386,6 +386,19 @@ func runReviewRequest(args []string, stdout, stderr io.Writer) int {
 			slices.Sort(unsupported)
 			return fmt.Errorf("not available through the hub: %s", strings.Join(unsupported, ", "))
 		}
+		// The hub applies its own settings; this machine's apply before the
+		// text leaves it (#3270).
+		paths, err := pathsFromFlag(opts.home)
+		if err != nil {
+			return err
+		}
+		events, err := applyReviewPrivacy(ctx, paths, opts.repo, false, &opts.message)
+		if err != nil {
+			return err
+		}
+		for _, event := range events {
+			fmt.Fprintf(stderr, "review request: %s\n", event.Message)
+		}
 		var answer struct {
 			Review   reviewRequestOutput `json:"review"`
 			Warnings []string            `json:"warnings"`

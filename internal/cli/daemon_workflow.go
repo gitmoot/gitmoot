@@ -68,7 +68,7 @@ func daemonWorkflowEngineForRunner(store *db.Store, gh github.Client, checkout s
 		// agent/job override always wins.
 		RuntimeDefaultModel:    runtimeDefaultModelResolver(home),
 		ReviewModelPool:        reviewModelPoolResolver(home),
-		FilterReviewText:       reviewTextFilter(home),
+		FilterReviewText:       reviewTextFilter(rootConfigFile(home)),
 		ReviewLaterRoundsModel: reviewLaterRoundsModelResolver(home),
 		RuntimeDefaultEffort:   runtimeDefaultEffortResolver(home),
 		// Off-restores-byte-identical result-check audit (#526): the deterministic
