@@ -413,7 +413,7 @@ func diskGuardRemoteReviews(ctx context.Context, worker jobWorker, jobs []db.Job
 		if payload.DiskGuardRouteDeclined || payload.PolicyRoutedReview || queuedJobBlockerHeld(job, time.Now().UTC()) {
 			continue
 		}
-		if err := diskGuardRemoteRouteCheck(ctx, worker.Store, job, payload); err != nil {
+		if err := diskGuardRemoteRouteCheck(ctx, worker, job, payload); err != nil {
 			diskGuardHoldReview(ctx, worker, job, payload, reason, err)
 			continue
 		}
@@ -489,8 +489,15 @@ func (w jobWorker) undoDiskGuardRoute(ctx context.Context, job db.Job, state wor
 		return false, contained
 	}
 	if running {
+		// Requeueing starts a new lifecycle generation. This one may have
+		// reserved a cloud attempt before its sandbox request failed, so the
+		// generation that retries is granted its own (#3259).
+		var grants []db.JobEvent
+		if !payload.DiskGuardRouteDeclined {
+			grants = append(grants, diskGuardRetryAttemptGrant(job.ID, job.LifecycleGeneration+1))
+		}
 		undone, err = w.Store.TransitionJobStatePayloadWithEventAtGeneration(ctx, job.ID, string(workflow.JobRunning),
-			job.LifecycleGeneration, string(workflow.JobQueued), encoded, event)
+			job.LifecycleGeneration, string(workflow.JobQueued), encoded, event, grants...)
 	} else {
 		undone, err = w.Store.RerouteQueuedJobPayload(ctx, job.ID, encoded, job.LifecycleGeneration, event)
 	}
@@ -499,6 +506,21 @@ func (w jobWorker) undoDiskGuardRoute(ctx context.Context, job db.Job, state wor
 	}
 	w.reportDiskGuardRouteUndone(ctx, latest, payload, waitFor, cause)
 	return true, nil
+}
+
+// diskGuardRetryAttemptGrantEventKind grants one lifecycle generation its cloud
+// attempt: an earlier generation of the review did not start remotely and the
+// disk guard retries it (#3259). Its message starts with that generation, which
+// remoteReviewGrantedGeneration parses exactly.
+const diskGuardRetryAttemptGrantEventKind = "disk_guard_retry_attempt_granted"
+
+func diskGuardRetryAttemptGrant(jobID string, generation int64) db.JobEvent {
+	return db.JobEvent{
+		JobID: jobID,
+		Kind:  diskGuardRetryAttemptGrantEventKind,
+		Message: fmt.Sprintf("%s%d; the remote run did not start, so its retry may use a new cloud attempt",
+			remoteReviewGrantMarker, generation),
+	}
 }
 
 // undoDiskGuardRouteIfUnchanged undoes the disk-guard route of a queued

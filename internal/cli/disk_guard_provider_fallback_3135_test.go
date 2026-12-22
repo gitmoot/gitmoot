@@ -251,6 +251,118 @@ func TestAContainedReviewRetriesAProviderTransportFailure3249(t *testing.T) {
 	}
 }
 
+// #3259: a sandbox request that got no response leaves its attempt row, and
+// each promised retry must still reach the provider through the real dispatch
+// scan and remote admission. The failure after the third retry fails the
+// contained review rather than holding it.
+func TestARetryAfterAnUnansweredSandboxRequestReachesTheProvider3259(t *testing.T) {
+	closed := httptest.NewServer(http.NotFoundHandler())
+	baseURL := closed.URL
+	closed.Close()
+	client, err := e2b.NewClient("e2b-test-key-for-a-closed-port", e2b.Options{BaseURL: baseURL, RequestTimeout: time.Second, CreateTimeout: time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, cause := client.Create(context.Background(), "base", time.Minute, e2b.CreateOptions{})
+	if cause == nil {
+		t.Fatal("Create against a closed port succeeded")
+	}
+	f, _ := diskRoutedAnySandboxFixture(t, fmt.Errorf("provision remote execution sandbox: %w", cause))
+	containReviews(t, f)
+	f.backend.reserve = func(scope execbackend.JobScope) error {
+		return f.store.ReserveExecBackendAttempt(f.ctx, db.ExecBackendAttemptReservation{
+			ExecBackendAttemptKey: db.ExecBackendAttemptKey{JobID: scope.JobID, Attempt: scope.Attempt, LifecycleGeneration: scope.LifecycleGeneration},
+			Provider:              config.RemoteExecProviderAnySandbox, DaemonFencingToken: "test-fence", BootID: "test-boot",
+			TTLExpiresAt: time.Now().UTC().Add(time.Hour), CostReservedUSD: 1,
+		}, db.ExecBackendCostCap{Configured: true, MaxReservedUSD: 25, PerAttemptUSD: 1})
+	}
+	for retry := 1; retry <= 3; retry++ {
+		f.run(t)
+		job, payload, events := f.reload(t)
+		if job.State != string(workflow.JobQueued) || payload.DiskGuardTransientRetries != retry || f.backend.provisionCalls != retry {
+			t.Fatalf("failure %d: state=%s retries=%d provision calls=%d events=%+v; want queued for retry %d",
+				retry, job.State, payload.DiskGuardTransientRetries, f.backend.provisionCalls, events, retry)
+		}
+		if got := diskGuardQueuedDispatch(f.ctx, f.worker, []db.Job{job}, nil); len(got) != 0 {
+			t.Fatalf("failure %d: dispatched inside its retry hold", retry)
+		}
+		payload.BlockerRetryAt = time.Now().UTC().Add(-time.Second).Format(time.RFC3339Nano)
+		encoded, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f.store.UpdateJobPayload(f.ctx, job.ID, string(encoded)); err != nil {
+			t.Fatal(err)
+		}
+		if job, err = f.store.GetJob(f.ctx, job.ID); err != nil {
+			t.Fatal(err)
+		}
+		dispatched := diskGuardQueuedDispatch(f.ctx, f.worker, []db.Job{job}, nil)
+		_, _, events = f.reload(t)
+		if len(dispatched) != 1 {
+			t.Fatalf("failure %d: the due retry was not dispatched; events=%+v", retry, events)
+		}
+		// The held alert is claimed once per job, so a retry wait must not
+		// spend it on a hold that ends by itself.
+		if hasEventKind(events, diskGuardReviewHeldEventKind) {
+			t.Fatalf("failure %d: the retry wait claimed the held alert: %+v", retry, events)
+		}
+	}
+	f.run(t)
+	job, _, events := f.reload(t)
+	if job.State != string(workflow.JobFailed) || f.backend.provisionCalls != 4 || !hasEventKind(events, diskGuardContainedEventKind) {
+		t.Fatalf("after the third retry: state=%s provision calls=%d events=%+v; want failed after 4 calls with the containment alert",
+			job.State, f.backend.provisionCalls, events)
+	}
+}
+
+// #3259: the grant covers only the generation it names. A review whose earlier
+// cloud attempt has no grant is held, and its one alert names that reason.
+func TestAnUngrantedSecondCloudAttemptIsHeldWithItsReason3259(t *testing.T) {
+	f, _ := diskRoutedAnySandboxFixture(t, nil)
+	containReviews(t, f)
+	job, payload, _ := f.reload(t)
+	payload.ClearExecBackendOverride()
+	payload.PolicyRoutedReview, payload.DiskGuardRouted = false, false
+	encoded, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.store.UpdateJobPayload(f.ctx, job.ID, string(encoded)); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.store.ReserveExecBackendAttempt(f.ctx, db.ExecBackendAttemptReservation{
+		ExecBackendAttemptKey: db.ExecBackendAttemptKey{JobID: job.ID, Attempt: 1, LifecycleGeneration: job.LifecycleGeneration},
+		Provider:              config.RemoteExecProviderAnySandbox, DaemonFencingToken: "test-fence", BootID: "test-boot",
+		TTLExpiresAt: time.Now().UTC().Add(time.Hour), CostReservedUSD: 1,
+	}, db.ExecBackendCostCap{Configured: true, MaxReservedUSD: 25, PerAttemptUSD: 1}); err != nil {
+		t.Fatal(err)
+	}
+	// Requeued without a grant for the generation it now has.
+	for _, step := range [][2]workflow.JobState{{workflow.JobQueued, workflow.JobRunning}, {workflow.JobRunning, workflow.JobQueued}} {
+		moved, err := f.store.TransitionJobStatePayloadWithEventAtGeneration(f.ctx, job.ID, string(step[0]), job.LifecycleGeneration,
+			string(step[1]), string(encoded), db.JobEvent{JobID: job.ID, Kind: string(step[1]), Message: "test requeue"})
+		if err != nil || !moved {
+			t.Fatalf("move %s to %s: moved=%v err=%v", step[0], step[1], moved, err)
+		}
+	}
+	if err := f.store.AddJobEvent(f.ctx, diskGuardRetryAttemptGrant(job.ID, job.LifecycleGeneration+2)); err != nil {
+		t.Fatal(err)
+	}
+	job, _, _ = f.reload(t)
+	if job.LifecycleGeneration != 1 {
+		t.Fatalf("lifecycle generation = %d, want 1", job.LifecycleGeneration)
+	}
+	if got := diskGuardQueuedDispatch(f.ctx, f.worker, []db.Job{job}, nil); len(got) != 0 {
+		t.Fatal("a review without a granted attempt was dispatched")
+	}
+	_, _, events := f.reload(t)
+	held := eventsOfKind(events, diskGuardReviewHeldEventKind)
+	if len(held) != 1 || !strings.Contains(held[0].Message, "already used its one cloud attempt") {
+		t.Fatalf("held events = %+v; want one naming the used attempt", held)
+	}
+}
+
 // #3135 review: a containment failure whose fenced transition loses (the row
 // is no longer the running lifecycle the caller settles) alerts nobody: the
 // review is not failed.

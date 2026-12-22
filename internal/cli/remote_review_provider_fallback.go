@@ -19,7 +19,7 @@ import (
 // remoteReviewProviderFallbackEventKind records an AnySandbox review requeued
 // once on E2B because AnySandbox lost a run that had produced no result
 // (#3132). Its message starts with the lifecycle generation the requeue
-// creates, which remoteReviewProviderFallbackGeneration parses exactly so
+// creates, which remoteReviewGrantedGeneration parses exactly so
 // remoteReviewRetryAdmission can grant that generation its cloud attempt.
 const remoteReviewProviderFallbackEventKind = "remote_review_provider_fallback"
 
@@ -28,13 +28,14 @@ const remoteReviewProviderFallbackEventKind = "remote_review_provider_fallback"
 // attempt may have run commands before the provider lost it.
 const blockerClassRemoteProviderLost blockerClass = "remote_provider_lost"
 
-const remoteReviewProviderFallbackMarker = "lifecycle_generation="
+const remoteReviewGrantMarker = "lifecycle_generation="
 
-// remoteReviewProviderFallbackGeneration reads the generation a provider
-// fallback event grants: its message is "lifecycle_generation=<n>; <detail>".
+// remoteReviewGrantedGeneration reads the generation a grant event (a provider
+// fallback or a disk-guard retry) names: its message is
+// "lifecycle_generation=<n>; <detail>".
 // The detail is provider text and is never read.
-func remoteReviewProviderFallbackGeneration(message string) (int64, bool) {
-	rest, ok := strings.CutPrefix(message, remoteReviewProviderFallbackMarker)
+func remoteReviewGrantedGeneration(message string) (int64, bool) {
+	rest, ok := strings.CutPrefix(message, remoteReviewGrantMarker)
 	if !ok {
 		return 0, false
 	}
@@ -110,7 +111,7 @@ func (w jobWorker) requeueOnE2B(ctx context.Context, job db.Job, payload workflo
 		return false, err
 	}
 	message := fmt.Sprintf("%s%d; %s on %s (%s); requeued once on %s: %s",
-		remoteReviewProviderFallbackMarker, job.LifecycleGeneration+1, blockerClassRemoteProviderLost, lost,
+		remoteReviewGrantMarker, job.LifecycleGeneration+1, blockerClassRemoteProviderLost, lost,
 		reason, config.RemoteExecProviderE2B, firstLineTrimmed(detail))
 	moved, err := w.Store.TransitionJobStatePayloadWithEventAtGeneration(ctx, job.ID, string(workflow.JobRunning),
 		job.LifecycleGeneration, string(workflow.JobQueued), string(encoded),

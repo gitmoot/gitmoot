@@ -281,7 +281,9 @@ provider request got no response (a timeout or a lost connection while
 provisioning or setting up the sandbox), is not declined at once: it
 retries the remote route after 2, then 4, then 8 minutes, posting no result
 comment meanwhile, and only the failure after the third retry declines it as
-above. A deterministic failure (a 4xx, a stale head, a provider refusal)
+above. Each retry may use a new cloud attempt; the unanswered request's own
+cost reservation stays until its sandbox lifetime has passed. A deterministic
+failure (a 4xx, a stale head, a provider refusal)
 declines at once, and so does a review already moved to E2B. Red or
 pending CI is not declined: it holds the review and switches it to remote
 again every 2 minutes until its checks are green, up to `checks_wait_max`;
