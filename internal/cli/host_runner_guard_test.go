@@ -99,6 +99,10 @@ var hostRunnerAllowlist = map[string]hostRunnerAllowance{
 		rawCommands: 1,
 		reason:      "credential gateway resolves host GitHub auth locally; only the scoped Git-read lease reaches the review instance, never the host credential or its lookup command",
 	},
+	"internal/cli/review_privacy.go:runReviewMessageFilter": {
+		rawCommands: 1,
+		reason:      "the repository's message filter (#3270) masks a requester's text on the host before any job exists; running it anywhere else would send the unmasked text there",
+	},
 	"internal/cli/review_related_pr.go:reviewRelatedGit": {
 		rawCommands: 1,
 		reason:      "related pull request trees (#2509) are fetched by host git with the daemon's own credential into a private temp repository; only plain file bytes reach a review, never the repository, URL or credential",
