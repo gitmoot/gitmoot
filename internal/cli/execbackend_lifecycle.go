@@ -340,9 +340,8 @@ func (w jobWorker) provisionExecutionBackend(ctx context.Context, backend execba
 		sourcePlan: sourcePlan, credentialPlan: credentialPlan, ompExecutable: ompExecutable, ompFile: ompFile,
 	}
 	// #2680: a provider 5xx while preparing a sandbox that already exists is
-	// retried on a fresh sandbox, after the failed one is destroyed and its
-	// reservation settled. Nothing here starts the runtime, so no retry can
-	// repeat a review.
+	// retried on a fresh sandbox, after a request to destroy the failed one.
+	// Nothing here starts the runtime, so no retry can repeat a review.
 	for number := 1; ; number++ {
 		plan.number = number
 		instance, lease, env, provisioned, err := w.provisionExecutionBackendAttempt(ctx, lifecycle, plan)
@@ -370,11 +369,11 @@ func (w jobWorker) provisionExecutionBackend(ctx context.Context, backend execba
 		if lease != nil {
 			lease.Revoke()
 		}
-		if teardownErr := w.destroyExecutionBackend(job.ID, lifecycle, instance); teardownErr != nil {
-			// The sandbox may still exist and bill. Its row stays held for the
-			// reconcile pass, and a retry would add a second one.
-			return lifecycle, nil, nil, nil, refusal
-		}
+		// One provider outage often fails the destroy too, so a failed one does
+		// not stop the retry (#3264). That sandbox may bill until the reconcile
+		// pass deletes it or its TTL ends; its row holds its reservation, and
+		// the cost cap and the retry count bound how many there can be.
+		_ = w.destroyExecutionBackend(job.ID, lifecycle, instance)
 		w.recordRemoteProviderRetry(ctx, job, refusal, backoff)
 		if !sleepForRemoteProviderRetry(ctx, backoff) {
 			return lifecycle, nil, nil, nil, refusal

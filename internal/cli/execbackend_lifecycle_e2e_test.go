@@ -333,6 +333,9 @@ type remoteLifecycleHarness struct {
 	// sandbox n is the newest.
 	createFault func(n int) int
 	envdFault   func(n int, call, detail string) int
+	// deleteFault, if set, answers the DELETE of the named sandbox with its
+	// non-zero status instead of a success.
+	deleteFault func(sandboxID string) int
 }
 
 // firstCreateAt is when the provider received its first create request, or
@@ -413,6 +416,12 @@ func (h *remoteLifecycleHarness) serveControl(w http.ResponseWriter, r *http.Req
 		restoreTreeWriteBits(h.workspace)
 		if err := os.RemoveAll(h.workspace); err != nil {
 			h.t.Errorf("remove sandbox workspace: %v", err)
+		}
+		if h.deleteFault != nil {
+			if status := h.deleteFault(strings.TrimPrefix(r.URL.Path, "/sandboxes/")); status != 0 {
+				w.WriteHeader(status)
+				return
+			}
 		}
 		w.WriteHeader(http.StatusNoContent)
 	default:

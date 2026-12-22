@@ -415,6 +415,66 @@ func TestADiskRoutedSetupFailureIsNotRetriedOnE2BWhileTheSandboxMayLive3135(t *t
 	})
 }
 
+// #3268 review: a sandbox whose destroy failed keeps its row through a capacity
+// wait, which starts a new generation. It still holds back the E2B retry; an
+// earlier create that named no sandbox does not.
+func TestAnEarlierGenerationsLiveSandboxHoldsBackTheE2BRetry3264(t *testing.T) {
+	for _, test := range []struct {
+		name        string
+		destroying  bool
+		wantE2BNext bool
+	}{
+		{name: "known sandbox still being destroyed", destroying: true},
+		{name: "create without a sandbox id", wantE2BNext: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f, _ := diskRoutedAnySandboxFixture(t, lizardUploadFailure())
+			key := db.ExecBackendAttemptKey{JobID: f.job.ID, Attempt: 1, LifecycleGeneration: f.job.LifecycleGeneration}
+			if err := f.store.ReserveExecBackendAttempt(f.ctx, db.ExecBackendAttemptReservation{
+				ExecBackendAttemptKey: key,
+				Provider:              config.RemoteExecProviderAnySandbox, DaemonFencingToken: "test-fence", BootID: "test-boot",
+				TTLExpiresAt: time.Now().UTC().Add(time.Hour), CostReservedUSD: 1,
+			}, db.ExecBackendCostCap{Configured: true, MaxReservedUSD: 25, PerAttemptUSD: 1}); err != nil {
+				t.Fatal(err)
+			}
+			if test.destroying {
+				for step, mark := range []func() (bool, error){
+					func() (bool, error) { return f.store.MarkExecBackendAttemptProvisioning(f.ctx, key) },
+					func() (bool, error) { return f.store.MarkExecBackendAttemptRunning(f.ctx, key, "sbx-old") },
+					func() (bool, error) { return f.store.MarkExecBackendAttemptCollecting(f.ctx, key) },
+					func() (bool, error) { return f.store.MarkExecBackendAttemptDestroying(f.ctx, key) },
+				} {
+					if moved, err := mark(); err != nil || !moved {
+						t.Fatalf("ledger step %d: moved=%v err=%v", step, moved, err)
+					}
+				}
+			}
+			for _, step := range [][2]workflow.JobState{{workflow.JobQueued, workflow.JobRunning}, {workflow.JobRunning, workflow.JobQueued}} {
+				moved, err := f.store.TransitionJobStatePayloadWithEventAtGeneration(f.ctx, f.job.ID, string(step[0]), f.job.LifecycleGeneration,
+					string(step[1]), f.job.Payload, db.JobEvent{JobID: f.job.ID, Kind: string(step[1]), Message: "test requeue"})
+				if err != nil || !moved {
+					t.Fatalf("move %s to %s: moved=%v err=%v", step[0], step[1], moved, err)
+				}
+			}
+			if err := f.store.AddJobEvent(f.ctx, diskGuardRetryAttemptGrant(f.job.ID, f.job.LifecycleGeneration+1)); err != nil {
+				t.Fatal(err)
+			}
+			f.job, _, _ = f.reload(t)
+			f.run(t)
+			if f.backend.provisionCalls != 1 {
+				t.Fatalf("provision calls = %d; want the new generation's one attempt", f.backend.provisionCalls)
+			}
+			if !test.wantE2BNext {
+				assertNotRetriedOnE2B(t, f)
+				return
+			}
+			if _, payload, _ := f.reload(t); payload.ExecProviderFallback != config.RemoteExecProviderE2B {
+				t.Fatalf("fallback = %q; want the E2B retry", payload.ExecProviderFallback)
+			}
+		})
+	}
+}
+
 // heldAttemptBackend reserves its attempt in the cost ledger when it
 // provisions, then fails setup and never settles the row.
 type heldAttemptBackend struct {

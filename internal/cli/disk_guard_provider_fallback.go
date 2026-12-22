@@ -30,9 +30,12 @@ const diskGuardContainedEventKind = "disk_guard_route_contained"
 // The admitted pre-delivery path calls it before it settles the failure, so a
 // requeue publishes no result for this lifecycle. teardown destroys the failed
 // sandbox first: the retry is authorised only once teardown succeeded and the
-// cost ledger holds no billing attempt of this generation, so E2B capacity is
-// never allocated while the AnySandbox sandbox may still be live. It reports
-// whether it requeued the job.
+// cost ledger holds no billing attempt of this generation and no known sandbox
+// of an earlier one (a failed destroy can outlive its generation through a
+// capacity wait, #3264), so E2B capacity is never allocated while an
+// AnySandbox sandbox may still be live. An earlier create that got no response
+// names no sandbox and does not hold the review (#3249). It reports whether it
+// requeued the job.
 func (w jobWorker) requeueDiskGuardReviewOnE2B(ctx context.Context, job db.Job, cause error, teardown func() error) (bool, error) {
 	// The stored row, not the caller's snapshot: pre-delivery steps persist
 	// fields the requeued payload must keep.
@@ -64,7 +67,8 @@ func (w jobWorker) requeueDiskGuardReviewOnE2B(ctx context.Context, job db.Job, 
 		return false, err
 	}
 	for _, attempt := range attempts {
-		if attempt.LifecycleGeneration == job.LifecycleGeneration && slices.Contains(db.ExecBackendBillingStates, attempt.State) {
+		if (attempt.LifecycleGeneration == job.LifecycleGeneration || attempt.SandboxID != nil) &&
+			slices.Contains(db.ExecBackendBillingStates, attempt.State) {
 			return false, nil
 		}
 	}
