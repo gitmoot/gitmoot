@@ -2303,6 +2303,7 @@ func runDaemonWorkerTickTracked(ctx context.Context, store *db.Store, worker job
 		cand.advanceBackoff = tracker.advanceRetryBackoff()
 		cand.reclaimBudget.resume = tracker.reclaimResumeState()
 		defer cand.finishReclaimTick()
+		defer func() { cand.finishPRStalledTick(ctx, worker.Store, stdout, now) }()
 		runWorktreeReclaim := tracker.worktreeReclaimDue(now)
 		cand.skipAgedReclaim = !runWorktreeReclaim
 		if runWorktreeReclaim {
@@ -2490,6 +2491,7 @@ func runEnabledRepoWorkerTicksTracked(ctx context.Context, store *db.Store, work
 	// known only once the loop below ends.
 	cand.reclaimBudget.resume = tracker.reclaimResumeState()
 	defer cand.finishReclaimTick()
+	defer func() { cand.finishPRStalledTick(ctx, worker.Store, stdout, now) }()
 	runAgedReclaim := tracker.worktreeReclaimDue(now)
 	cand.skipAgedReclaim = !runAgedReclaim
 	// Scope tick faults per repo (#555 follow-up): the recovering supervisor

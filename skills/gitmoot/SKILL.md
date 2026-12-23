@@ -312,13 +312,13 @@ Never merge around a held gate on your own authority.
 lists open pull requests stuck between two steps, with the owning seat and a
 suggested next command:
 
-- `no_ci_on_head`: no check ran 30 min after the head commit, or a required
-  check never reported; the cause says which, and whether the pull request
-  conflicts with the base or is a draft;
-- `ci_red`: a required check has failed for 6 h. A pull request carrying a
-  label listed in `[pr_stalled] ci_red_skip_labels` (for example a batch
-  train's `ci:batch`, whose required check stays red until the batch runs it)
-  is never flagged `ci_red`;
+- `no_ci_on_head`: no check ran 30 min after the head commit (conflict, draft);
+- `required_check_missing`: others ran, but a required check never reported;
+- `ci_red`: a required check has failed for 6 h. A label listed in
+  `[pr_stalled] ci_red_skip_labels` exempts a pull request;
+- `waiting_for_merge_train`: ready, and red only on checks listed in
+  `[pr_stalled] merge_train_checks = ["owner/repo: check"]`, which the train
+  turns green. In the digest only, no alert to the seat;
 - `awaiting_review`: level 3 (or no level recorded), green, and no review
   requested or running at the head for 1 h;
 - `green_not_merged`: level 1 or 2 and green, or level 3 approved and green,

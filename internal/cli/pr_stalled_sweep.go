@@ -75,7 +75,8 @@ type prStalledSweep struct {
 	env       *prStalledEnv
 	lastSweep map[string]time.Time
 	queried   int
-	digested  bool
+	// left reports a due repo this tick had no room for.
+	left bool
 }
 
 // prStalledQueriesPerTick bounds how many repos one tick sweeps. Each sweep is
@@ -87,9 +88,6 @@ const prStalledQueriesPerTick = 3
 // due reports whether repo's interval has passed since its last sweep and
 // this tick still has room for a query.
 func (s *prStalledSweep) due(ctx context.Context, store *db.Store, repo string, interval time.Duration, now time.Time) (bool, error) {
-	if s.queried >= prStalledQueriesPerTick {
-		return false, nil
-	}
 	if s.lastSweep == nil {
 		episodes, err := store.ListBlockedEpisodes(ctx)
 		if err != nil {
@@ -106,14 +104,33 @@ func (s *prStalledSweep) due(ctx context.Context, store *db.Store, repo string, 
 			}
 		}
 	}
-	last, swept := s.lastSweep[repo]
-	return !swept || now.Sub(last) >= interval, nil
+	if last, swept := s.lastSweep[repo]; swept && now.Sub(last) < interval {
+		return false, nil
+	}
+	if s.queried >= prStalledQueriesPerTick {
+		s.left = true
+		return false, nil
+	}
+	return true, nil
+}
+
+// finish ends the tick: it sends the coordinators' daily digests once no due
+// repo is left, so a digest never shows a state from before the current round
+// of sweeps (#3271).
+func (s *prStalledSweep) finish(ctx context.Context, store *db.Store, policy config.PRStalledPolicy, stdout io.Writer, now time.Time) {
+	if s.env == nil || s.left {
+		return
+	}
+	if err := sendPRStalledDigests(ctx, store, s.env, policy, stdout, now.UTC()); err != nil {
+		writeLine(stdout, "pr_stalled digest failed: %v", err)
+	}
 }
 
 // sweepStalledPullRequests runs the stalled-PR evaluator for repo when its
-// interval has passed, opens or refreshes one episode per stalled PR, alerts
-// the PR's own seat at most blockedTaskMaxNudges times per episode, and then
-// sends the coordinators' daily digests. Callers log and swallow its error.
+// interval has passed, opens or refreshes one episode per stalled PR, and
+// alerts the PR's own seat at most blockedTaskMaxNudges times per episode.
+// Callers log and swallow its error, and call sweep.finish after the tick's
+// last repo.
 func sweepStalledPullRequests(ctx context.Context, store *db.Store, sink events.Sink, sweep *prStalledSweep, repo string, policy config.PRStalledPolicy, stdout io.Writer, now time.Time) error {
 	repo = strings.TrimSpace(repo)
 	if store == nil || sink == nil || sweep == nil || repo == "" || !policy.Enabled || !policy.Covers(repo) {
@@ -182,6 +199,9 @@ func sweepStalledPullRequests(ctx context.Context, store *db.Store, sink events.
 		if !ok || strings.TrimSpace(episode.TaskExhaustedAt) != "" {
 			continue
 		}
+		if row.State == prStallWaitingForTrain {
+			continue // the train moves it, not the seat; the digest lists it
+		}
 		_, _, due, err := blockedEpisodeDue(episode, prStallThreshold(policy, row.State), now)
 		if err != nil || !due {
 			continue
@@ -199,19 +219,13 @@ func sweepStalledPullRequests(ctx context.Context, store *db.Store, sink events.
 		}
 		events.EmitEvent(ctx, sink, buildPRStalledEvent(row, count, now))
 	}
-	if !sweep.digested {
-		sweep.digested = true
-		if err := sendPRStalledDigests(ctx, store, sweep.env, policy, stdout, now); err != nil {
-			writeLine(stdout, "pr_stalled digest failed: %v", err)
-		}
-	}
 	return nil
 }
 
 // prStallThreshold is the state's threshold, which also spaces its nudges.
 func prStallThreshold(policy config.PRStalledPolicy, state string) time.Duration {
 	switch state {
-	case prStallNoCIOnHead:
+	case prStallNoCIOnHead, prStallCheckMissing:
 		return policy.NoCIAfter
 	case prStallCIRed:
 		return policy.CIRedAfter
@@ -371,4 +385,11 @@ func (c *tickCandidates) prStalledTick(ctx context.Context, store *db.Store, hom
 	}}
 	c.prStalled = prStalledTickMemo{done: true, home: home, policy: policy, sweep: sweep}
 	return policy, sweep
+}
+
+// finishPRStalledTick runs after the tick's last repo.
+func (c *tickCandidates) finishPRStalledTick(ctx context.Context, store *db.Store, stdout io.Writer, now time.Time) {
+	if c.prStalled.done {
+		c.prStalled.sweep.finish(ctx, store, c.prStalled.policy, stdout, now)
+	}
 }

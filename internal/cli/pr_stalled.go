@@ -23,11 +23,13 @@ import (
 // evaluator feeds `gitmoot pr stalled` and the daemon sweep.
 
 const (
-	prStallNoCIOnHead     = "no_ci_on_head"
-	prStallCIRed          = "ci_red"
-	prStallAwaitingReview = "awaiting_review"
-	prStallGreenNotMerged = "green_not_merged"
-	prStallDraftStale     = "draft_stale"
+	prStallNoCIOnHead      = "no_ci_on_head"
+	prStallCheckMissing    = "required_check_missing"
+	prStallCIRed           = "ci_red"
+	prStallAwaitingReview  = "awaiting_review"
+	prStallGreenNotMerged  = "green_not_merged"
+	prStallWaitingForTrain = "waiting_for_merge_train"
+	prStallDraftStale      = "draft_stale"
 )
 
 // prStalledGitHub is the GitHub surface the evaluator reads: one GraphQL query
@@ -107,7 +109,10 @@ func classifyStalledPR(f prStallFacts, policy config.PRStalledPolicy, now time.T
 			Next: "gh pr ready " + ref + ", or close it"}, true
 	}
 	ci := summarizePRChecks(checks, pr.Required, pr.RequiredKnown)
-	if ci.failed != "" {
+	// Red on nothing but the merge train's own checks (#3307) is green here:
+	// the pull request still needs its review, then waits for the train.
+	waitsForTrain := ci.failed != "" && !pr.ChecksTruncated && onlyFailedIn(checks, policy.TrainChecks(f.Repo))
+	if ci.failed != "" && !waitsForTrain {
 		// A labelled batch PR is red by design until its train runs the
 		// check; the train, not the seat, moves it (#2855).
 		if prHasAnyLabel(pr.Labels, policy.CIRedSkipLabels) {
@@ -134,14 +139,18 @@ func classifyStalledPR(f prStallFacts, policy config.PRStalledPolicy, now time.T
 		if now.Sub(since) < policy.NoCIAfter {
 			return prStall{}, false
 		}
-		return prStall{State: prStallNoCIOnHead, Since: since, Cause: fmt.Sprintf("required check %q never reported", ci.missing),
+		return prStall{State: prStallCheckMissing, Since: since, Cause: fmt.Sprintf("required check %q never reported", ci.missing),
 			Next: fmt.Sprintf("check the workflow triggers: gh run list --repo %s --commit %s", f.Repo, pr.HeadSHA)}, true
 	}
 	if ci.pending {
 		return prStall{}, false
 	}
-	greenSince := firstNonZeroTime(ci.greenSince, pr.HeadCommittedAt)
+	greenSince := firstNonZeroTime(laterTime(ci.greenSince, ci.redSince), pr.HeadCommittedAt)
 	level := prStallLevelLabel(f.Level)
+	green := "green"
+	if waitsForTrain {
+		green = fmt.Sprintf("red only on the merge train's check %q", ci.failed)
+	}
 	if f.Verdict == "changes_requested" {
 		return prStall{}, false
 	}
@@ -155,7 +164,7 @@ func classifyStalledPR(f prStallFacts, policy config.PRStalledPolicy, now time.T
 				return prStall{}, false
 			}
 			return prStall{State: prStallAwaitingReview, Since: greenSince,
-				Cause: level + ", green, and no review requested or running at the head",
+				Cause: level + ", " + green + ", and no review requested or running at the head",
 				Next:  fmt.Sprintf("gitmoot review request --repo %s --pr %d --head %s", f.Repo, pr.Number, pr.HeadSHA)}, true
 		}
 		greenSince = laterTime(greenSince, f.VerdictAt)
@@ -163,9 +172,13 @@ func classifyStalledPR(f prStallFacts, policy config.PRStalledPolicy, now time.T
 	if now.Sub(greenSince) < policy.GreenNotMergedAfter || f.mergeGateProgressing(policy, now) {
 		return prStall{}, false
 	}
-	cause := level + " and green, not merged"
+	cause := level + " and " + green + ", not merged"
 	if f.Verdict == "approved" {
-		cause = level + ", approved and green, not merged"
+		cause = level + ", approved and " + green + ", not merged"
+	}
+	if waitsForTrain {
+		return prStall{State: prStallWaitingForTrain, Since: greenSince, Cause: cause,
+			Next: "wait for the merge train to take it"}, true
 	}
 	if f.MergeGate != nil && f.MergeGate.State == "blocked" {
 		cause += "; merge gate: " + truncateForWake(f.MergeGate.Reason, 120)
@@ -182,6 +195,16 @@ func (f prStallFacts) mergeGateProgressing(policy config.PRStalledPolicy, now ti
 	}
 	updated := parseTranscriptStoreTime(f.MergeGate.UpdatedAt)
 	return !updated.IsZero() && now.Sub(updated) < policy.GreenNotMergedAfter
+}
+
+// onlyFailedIn reports whether every failed check is one of names.
+func onlyFailedIn(checks []github.PullRequestCheckFact, names []string) bool {
+	for _, check := range checks {
+		if check.Bucket == "fail" && !prHasAnyLabel([]string{check.Name}, names) {
+			return false
+		}
+	}
+	return true
 }
 
 // prHasAnyLabel reports whether labels holds one of wanted, compared

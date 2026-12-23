@@ -1110,8 +1110,9 @@ Usage:
 
 <pr> is a pr id (review-pr-N-...), owner/repo#N, or N with --repo.
 pr list puts rows that have no pull request (old adhoc-/task- rows) last.
-pr stalled lists open pull requests stuck between steps (no_ci_on_head, ci_red,
-awaiting_review, green_not_merged, draft_stale) with the owning seat and a next
+pr stalled lists open pull requests stuck between steps (no_ci_on_head,
+required_check_missing, ci_red, awaiting_review, green_not_merged,
+waiting_for_merge_train, draft_stale) with the owning seat and a next
 command; it reads GitHub once per repository. pr hold silences one pull request
 until its head moves. pr dismiss retires a pr nothing can move forward (its
 owner, the owner's coordinators or the repo owner; refused while a job is live).

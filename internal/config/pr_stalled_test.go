@@ -28,6 +28,27 @@ func TestLoadPRStalledPolicyRefusesInvalidValues(t *testing.T) {
 	}
 }
 
+func TestLoadPRStalledPolicyReadsMergeTrainChecks3307(t *testing.T) {
+	policy, err := LoadPRStalledPolicy(writeGateConfig(t, "[pr_stalled]\nmerge_train_checks = [\"Owner/Repo: all-checks\", \"owner/*:ci: full\"]\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(policy.TrainChecks("owner/repo"), "|"); got != "all-checks|ci: full" {
+		t.Errorf("owner/repo checks = %q", got)
+	}
+	if got := strings.Join(policy.TrainChecks("owner/other"), "|"); got != "ci: full" {
+		t.Errorf("owner/other checks = %q", got)
+	}
+	if got := policy.TrainChecks("else/repo"); len(got) != 0 {
+		t.Errorf("else/repo checks = %q, want none", got)
+	}
+	for _, bad := range []string{"all-checks", "owner/repo:", ": all-checks", "owner/repo/x: all-checks"} {
+		if _, err := LoadPRStalledPolicy(writeGateConfig(t, "[pr_stalled]\nmerge_train_checks = [\""+bad+"\"]\n")); err == nil {
+			t.Errorf("%q was accepted", bad)
+		}
+	}
+}
+
 func TestLoadPRStalledPolicyReadsCIRedSkipLabels(t *testing.T) {
 	policy, err := LoadPRStalledPolicy(writeGateConfig(t, "[pr_stalled]\nci_red_skip_labels = [\"ci:batch\", \"train\"]\n"))
 	if err != nil || len(policy.CIRedSkipLabels) != 2 || policy.CIRedSkipLabels[0] != "ci:batch" || policy.CIRedSkipLabels[1] != "train" {

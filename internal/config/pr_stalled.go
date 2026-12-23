@@ -32,6 +32,27 @@ type PRStalledPolicy struct {
 	// train keeps a required check red on purpose until the batch runs it
 	// (efm's ci:batch) lists that label here (#2855).
 	CIRedSkipLabels []string
+	// MergeTrainChecks names, per repository, the checks only a merge train
+	// can turn green. A pull request that is red on nothing else is judged as
+	// green and waits for the train (#3307).
+	MergeTrainChecks []PRStalledTrainCheck
+}
+
+// PRStalledTrainCheck is one merge_train_checks entry, "owner/repo: check".
+type PRStalledTrainCheck struct {
+	Scope string
+	Check string
+}
+
+// TrainChecks returns the names of repo's merge train checks.
+func (p PRStalledPolicy) TrainChecks(repo string) []string {
+	var names []string
+	for _, entry := range p.MergeTrainChecks {
+		if ScopeMatches([]string{entry.Scope}, repo) {
+			names = append(names, entry.Check)
+		}
+	}
+	return names
 }
 
 func DefaultPRStalledPolicy() PRStalledPolicy {
@@ -127,6 +148,23 @@ func applyPRStalledField(policy *PRStalledPolicy, key, value string) error {
 			return err
 		}
 		policy.CIRedSkipLabels = labels
+		return nil
+	case "merge_train_checks":
+		entries, err := parseConfigStringArray(value)
+		if err != nil {
+			return err
+		}
+		checks := make([]PRStalledTrainCheck, 0, len(entries))
+		for _, entry := range entries {
+			scope, check, _ := strings.Cut(entry, ":")
+			check = strings.TrimSpace(check)
+			scope, err := normalizeOrgScope(scope)
+			if err != nil || check == "" {
+				return fmt.Errorf("invalid entry %q; use \"owner/repo: check name\"", entry)
+			}
+			checks = append(checks, PRStalledTrainCheck{Scope: scope, Check: check})
+		}
+		policy.MergeTrainChecks = checks
 		return nil
 	case "repos", "skip_repos":
 		patterns, err := parseConfigStringArray(value)
