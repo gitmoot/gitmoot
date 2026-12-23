@@ -143,12 +143,12 @@ func (w jobWorker) admitRemoteReview(ctx context.Context, job db.Job, payload wo
 	reviewConfig, configErr := config.LoadReviewConfig(paths)
 	if !reviewChecksGatesSkipped(reviewConfig, payload) {
 		// The only review-policy setting admission reads is
-		// remote_require_ci_green, and a checks-routed review is gated on its
-		// CI whatever that says (an empty rollup holds it either way), so no
-		// config error changes its admission; main never read the config
-		// for it. Other routes refuse an unreadable file or an error in that
-		// field, globally or in their own repository's section, and admit
-		// past a typo anywhere else (#3048).
+		// remote_require_ci_green. A checks-routed review is not refused
+		// when that setting cannot be read: it is then gated on its CI, as
+		// if the repository required green (#3279). Other routes refuse an
+		// unreadable file or an error in that field, globally or in their
+		// own repository's section, and admit past a typo anywhere else
+		// (#3048).
 		if configErr != nil && !payload.ReviewChecksRouted && config.ReviewConfigErrorAffectsField(configErr, repo.FullName(), "remote_require_ci_green") {
 			return false, fmt.Errorf("load remote review admission policy: %w", configErr)
 		}
@@ -193,8 +193,10 @@ func (w jobWorker) admitRemoteReview(ctx context.Context, job db.Job, payload wo
 		// A checks-routed post-merge review of a pull request GitHub reports
 		// as merged does not wait for checks: its head is final, and a check
 		// that went red for an infrastructure reason cannot be run again
-		// there (#3279). A repository that requires green CI keeps its rule.
-		checksRouteWaits := payload.ReviewChecksRouted && !(payload.PostMergeReview && pull.Merged)
+		// there (#3279). A repository that requires green CI keeps its rule,
+		// and so does one whose rule cannot be read.
+		mayRequireGreen := requireGreen || configErr != nil && config.ReviewConfigErrorAffectsField(configErr, repo.FullName(), "remote_require_ci_green")
+		checksRouteWaits := payload.ReviewChecksRouted && (mayRequireGreen || !payload.PostMergeReview || !pull.Merged)
 		if payload.PolicyRoutedReview || checksRouteWaits || requireGreen {
 			checks, err := remoteReviewHeadChecks(ctx, client, repo, head)
 			if err != nil {

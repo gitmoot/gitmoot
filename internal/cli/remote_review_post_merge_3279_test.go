@@ -26,6 +26,7 @@ func TestPostMergeReviewDoesNotWaitForChecks3279(t *testing.T) {
 		"merged, asked as a normal review": {merged: true, checks: red},
 		"merged at another head":           {postMerge: true, merged: true, staleHead: true, checks: red},
 		"merged, repository requires CI":   {postMerge: true, merged: true, route: "remote_require_ci_green = true\n", checks: red},
+		"merged, that rule unreadable":     {postMerge: true, merged: true, route: "remote_require_ci_green = \"maybe\"\n", checks: red},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := checksRoutedAdmissionFixture(t, tc.route)
