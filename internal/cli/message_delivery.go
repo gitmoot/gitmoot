@@ -79,7 +79,7 @@ func messageRecipientReadiness(home string) func(context.Context, string) (messa
 		if role.Pane == "" {
 			return messageRecipientStatus{reason: messageRecipientNoSeatReason, skipRestOfPass: true}, nil
 		}
-		snapshot, err := readinessSnapshot(ctx, cfg)
+		snapshot, err := readinessSnapshot(ctx, cfg, role)
 		if err != nil {
 			return messageRecipientStatus{reason: messageRecipientStateUnavailableReason}, nil
 		}
@@ -307,7 +307,14 @@ func joinWakeIDs(ids []int64) string {
 // recipients, whose whole point is a second look. A failed snapshot is shared
 // as well, so a Herdr that times out costs the pass one timeout rather than
 // one per recipient.
+//
+// A role bound to a registered agent is judged on Herdr's agent list alone,
+// a third of the pane reads of a full snapshot; the pass keeps the two apart.
 type orgSnapshotMemo struct {
+	full, agents orgSnapshotReading
+}
+
+type orgSnapshotReading struct {
 	members []config.OrgRole
 	takenAt time.Time
 	snap    org.Snapshot
@@ -329,23 +336,38 @@ func withOrgSnapshotMemo(ctx context.Context, memo *orgSnapshotMemo) context.Con
 
 // forget makes the next probe take a fresh snapshot.
 func (m *orgSnapshotMemo) forget() {
-	m.takenAt = time.Time{}
-	m.snap, m.err, m.members = org.Snapshot{}, nil, nil
+	*m = orgSnapshotMemo{}
 }
 
-func readinessSnapshot(ctx context.Context, cfg config.OrgConfig) (org.Snapshot, error) {
+// agentSnapshotter is a provider that can read agent-bound roles without a
+// full snapshot.
+type agentSnapshotter interface {
+	AgentSnapshot(context.Context) (org.Snapshot, error)
+}
+
+// readinessSnapshot reads the live state role is judged on.
+func readinessSnapshot(ctx context.Context, cfg config.OrgConfig, role config.OrgRole) (org.Snapshot, error) {
 	members := loadOrgRoster(ctx, nil, cfg).Members()
 	memo, _ := ctx.Value(orgSnapshotMemoKey{}).(*orgSnapshotMemo)
-	if memo != nil && !memo.takenAt.IsZero() && reflect.DeepEqual(memo.members, members) && time.Since(memo.takenAt) < orgSnapshotMemoMaxAge {
-		return memo.snap, memo.err
+	if memo == nil {
+		memo = &orgSnapshotMemo{}
+	}
+	provider := newOrgProvider(members)
+	if provider == nil {
+		return org.Snapshot{}, errOrgProviderMissing
+	}
+	reading, read := &memo.full, provider.Snapshot
+	if agents, ok := provider.(agentSnapshotter); ok && cockpit.AgentBinding(role.Pane) {
+		reading, read = &memo.agents, agents.AgentSnapshot
+	}
+	if !reading.takenAt.IsZero() && reflect.DeepEqual(reading.members, members) && time.Since(reading.takenAt) < orgSnapshotMemoMaxAge {
+		return reading.snap, reading.err
 	}
 	probe, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	snap, err := orgMembersSnapshot(probe, members)
-	if memo != nil {
-		// Aged from when the snapshot was read, not from when the probe began.
-		memo.members, memo.takenAt, memo.snap, memo.err = members, time.Now(), snap, err
-	}
+	snap, err := read(probe)
+	// Aged from when the snapshot was read, not from when the probe began.
+	*reading = orgSnapshotReading{members: members, takenAt: time.Now(), snap: snap, err: err}
 	return snap, err
 }
 

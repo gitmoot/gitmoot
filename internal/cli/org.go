@@ -2011,10 +2011,12 @@ func orgProviderSnapshot(ctx context.Context, cfg config.OrgConfig) (org.Snapsho
 func orgMembersSnapshot(ctx context.Context, members []config.OrgRole) (org.Snapshot, error) {
 	provider := newOrgProvider(members)
 	if provider == nil {
-		return org.Snapshot{}, errors.New("organization live-state provider is not configured")
+		return org.Snapshot{}, errOrgProviderMissing
 	}
 	return provider.Snapshot(ctx)
 }
+
+var errOrgProviderMissing = errors.New("organization live-state provider is not configured")
 
 // validateAndTouchActingOrgRole is the shared local job ingress for --org-role.
 // Validation happens before dispatch mutation; invalid/disabled config creates
