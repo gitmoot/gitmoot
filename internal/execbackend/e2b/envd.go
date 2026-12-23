@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/gitmoot/gitmoot/internal/execbackend"
@@ -75,12 +76,16 @@ type EnvdOptions struct {
 
 // Envd calls one sandbox's authenticated envd endpoint.
 type Envd struct {
-	sandboxID               string
-	credential              EnvdCredential
-	fixedHostRouting        bool
-	httpClient              *http.Client
-	requestTimeout          time.Duration
-	uploadTimeout           time.Duration
+	sandboxID        string
+	credential       EnvdCredential
+	fixedHostRouting bool
+	httpClient       *http.Client
+	requestTimeout   time.Duration
+	uploadTimeout    time.Duration
+	uploadRetryDelay time.Duration
+	// uploadClient replaces httpClient for uploads once an upload had to be
+	// sent again, so later parts do not return to the failed connection.
+	uploadClient            atomic.Pointer[http.Client]
 	onUnknownEndEventFields func(fields []string)
 	resolveEndpoint         func(string, int) string
 	reattachWindow          time.Duration
@@ -147,6 +152,7 @@ func NewEnvd(sandbox Sandbox, credential EnvdCredential, options EnvdOptions) (*
 		httpClient:       &httpClientCopy,
 		requestTimeout:   timeout,
 		uploadTimeout:    uploadTimeout,
+		uploadRetryDelay: envdUploadRetryDelay,
 		fixedHostRouting: options.FixedHostRouting,
 		resolveEndpoint:  resolver,
 		reattachWindow:   reattachWindow,
@@ -360,16 +366,22 @@ func (e *Envd) openProcessStream(ctx context.Context, method string, frame []byt
 	return resp.Body, cancel, nil
 }
 
-// envdUploadResends bounds how many times Upload resends a rewindable body
-// after the peer reset its HTTP/2 stream before answering.
-const envdUploadResends = 2
+const (
+	// envdUploadAttempts bounds how many times Upload sends a rewindable body.
+	envdUploadAttempts = 4
+	// envdUploadRetryDelay is the wait before the second attempt; it grows by
+	// itself with each further one.
+	envdUploadRetryDelay = time.Second
+)
 
 // Upload streams one file into the same user account envd uses for Start.
 //
-// A body Upload can rewind is resent when the proxy resets the HTTP/2 stream
-// before any response (#3214, #3215): an *io.SectionReader is resent from its
-// start, and a *bytes.Reader or *strings.Reader from the offset it had when
-// passed in (net/http snapshots those). Any other reader is sent once.
+// A body Upload can rewind (a section, bytes or strings reader, or a file) is
+// sent again, over a new connection, when an attempt got no answer within the
+// upload timeout, lost its connection, or was answered by a gateway error
+// (#3214, #3215, #3304). An abandoned attempt can still finish writing path
+// later, so a caller that checks the content must check a copy of it. Any other
+// reader is sent once.
 func (e *Envd) Upload(ctx context.Context, path string, reader io.Reader) error {
 	if e == nil {
 		return errors.New("E2B envd client is nil")
@@ -385,6 +397,32 @@ func (e *Envd) Upload(ctx context.Context, path string, reader io.Reader) error 
 	if err != nil {
 		return err
 	}
+	section, rewindable := rewindableBody(reader)
+	for attempt := 1; ; attempt++ {
+		if rewindable {
+			reader = io.NewSectionReader(section, 0, section.Size())
+		}
+		client := e.uploadClient.Load()
+		if client == nil {
+			client = e.httpClient
+		}
+		err := e.uploadOnce(ctx, client, endpoint, reader)
+		if err == nil || !rewindable || attempt == envdUploadAttempts || !resendableUpload(err) {
+			return err
+		}
+		// The connection may be what failed, and HTTP/2 would send the next
+		// attempt over it again.
+		e.uploadClient.Store(clientWithNewConnections(client))
+		select {
+		case <-ctx.Done():
+			return e.errorf(ctx.Err(), "envd upload stopped before attempt %d: %v", attempt+1, ctx.Err())
+		case <-time.After(time.Duration(attempt) * e.uploadRetryDelay):
+		}
+	}
+}
+
+// uploadOnce sends one upload request.
+func (e *Envd) uploadOnce(ctx context.Context, client *http.Client, endpoint string, reader io.Reader) error {
 	// The UPLOAD deadline, not the control-plane one. See DefaultUploadTimeout.
 	requestCtx, cancel := context.WithTimeout(ctx, e.uploadTimeout)
 	defer cancel()
@@ -392,7 +430,7 @@ func (e *Envd) Upload(ctx context.Context, path string, reader io.Reader) error 
 	if err != nil {
 		return e.errorf(err, "build envd upload request")
 	}
-	// http.NewRequest sets GetBody for bytes and strings readers, not sections.
+	// http.NewRequest does not know a section's size or how to rewind it.
 	if section, ok := reader.(*io.SectionReader); ok {
 		size := section.Size()
 		req.ContentLength = size
@@ -403,19 +441,7 @@ func (e *Envd) Upload(ctx context.Context, path string, reader io.Reader) error 
 	e.authenticate(req)
 	req.Header.Set("Content-Type", "application/octet-stream")
 	req.Header.Set("Accept", "application/json")
-	// Go 1.26's HTTP/2 transport resends a rewindable body after a peer
-	// PROTOCOL_ERROR itself; later releases do not, so Upload does it too.
-	resp, err := e.httpClient.Do(req)
-	for resends := 0; err != nil && req.GetBody != nil && resends < envdUploadResends &&
-		requestCtx.Err() == nil && resendableStreamReset(err); resends++ {
-		body, bodyErr := req.GetBody()
-		if bodyErr != nil {
-			break
-		}
-		req = req.Clone(requestCtx)
-		req.Body = body
-		resp, err = e.httpClient.Do(req)
-	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return noResponse(ctx, e.errorf(err, "envd upload request failed"))
 	}
@@ -433,18 +459,55 @@ func (e *Envd) Upload(ctx context.Context, path string, reader io.Reader) error 
 	return nil
 }
 
-// resendableStreamReset reports an HTTP/2 stream the peer reset or refused
-// before answering, which the request may safely be sent again after. net/http
-// does not export its HTTP/2 error types, so this matches their stable text:
-// "stream error: stream ID N; PROTOCOL_ERROR|REFUSED_STREAM; ..." and "server
-// sent GOAWAY". Any other failure, including a response cut mid-body, is final.
-func resendableStreamReset(err error) bool {
-	text := err.Error()
-	if strings.Contains(text, "stream error: stream ID ") &&
-		(strings.Contains(text, "; PROTOCOL_ERROR") || strings.Contains(text, "; REFUSED_STREAM")) {
+// rewindableBody returns what is left of reader as a section that can be read
+// more than once.
+func rewindableBody(reader io.Reader) (*io.SectionReader, bool) {
+	source, ok := reader.(interface {
+		io.ReaderAt
+		io.Seeker
+	})
+	if !ok {
+		return nil, false
+	}
+	start, err := source.Seek(0, io.SeekCurrent)
+	if err != nil {
+		return nil, false
+	}
+	end, err := source.Seek(0, io.SeekEnd)
+	if err != nil {
+		return nil, false
+	}
+	if _, err := source.Seek(start, io.SeekStart); err != nil {
+		return nil, false
+	}
+	return io.NewSectionReader(source, start, end-start), true
+}
+
+// resendableUpload reports a failed attempt that another one may cure: no
+// answer at all while the caller still waits, or a gateway error. envd answers
+// 507 when the sandbox disk is full, which a repeat does not change.
+func resendableUpload(err error) bool {
+	if IsTransportFailure(err) {
 		return true
 	}
-	return strings.Contains(text, "http2: server sent GOAWAY")
+	var status *HTTPStatusError
+	return errors.As(err, &status) && status.StatusCode >= 500 && status.StatusCode != http.StatusInsufficientStorage
+}
+
+// clientWithNewConnections returns client with an empty connection pool. A
+// transport of another type is kept, because its pool cannot be reached.
+func clientWithNewConnections(client *http.Client) *http.Client {
+	transport := client.Transport
+	if transport == nil {
+		transport = http.DefaultTransport
+	}
+	standard, ok := transport.(*http.Transport)
+	if !ok {
+		return client
+	}
+	fresh := *client
+	fresh.Transport = standard.Clone()
+	return &fresh
 }
 
 type processSelector struct {

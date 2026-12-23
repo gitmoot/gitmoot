@@ -240,6 +240,30 @@ func TestRemoteInstallOmpUsesAnIdenticalCopyInTheImage(t *testing.T) {
 	}
 }
 
+// An upload attempt that was given up on can finish after the file was checked
+// (#3304); it must not be able to change the checked file.
+func TestRemoteInstallInstanceFileSendsNoPartToTheDestination3304(t *testing.T) {
+	harness := newProviderHarness(t)
+	backend := harness.backend(t)
+	backend.partBytes = 4
+	instance, err := backend.Provision(context.Background(), execbackend.JobScope{JobID: "job-late", TTL: time.Minute})
+	if err != nil {
+		t.Fatal(err)
+	}
+	destination := execbackend.RuntimeOmpExecutablePath
+	if _, err := backend.InstallInstanceFile(context.Background(), instance, destination, strings.NewReader("0123456789"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	harness.mu.Lock()
+	defer harness.mu.Unlock()
+	if len(harness.uploads) != 3 {
+		t.Errorf("uploads = %d, want 3 parts", len(harness.uploads))
+	}
+	if _, ok := harness.uploads[destination]; ok {
+		t.Error("a part was sent to the destination itself")
+	}
+}
+
 func TestRemoteInstallInstanceFileRefusesAPartDamagedInFlight(t *testing.T) {
 	destination := execbackend.RuntimeOmpExecutablePath
 	for _, tc := range []struct {
@@ -248,8 +272,8 @@ func TestRemoteInstallInstanceFileRefusesAPartDamagedInFlight(t *testing.T) {
 		content string
 	}{
 		{"later_part", destination + ".part-0002", "0123456789ab"},
-		{"first_of_several", destination, "0123456789ab"},
-		{"only_part", destination, "012"},
+		{"first_of_several", destination + ".part-0000", "0123456789ab"},
+		{"only_part", destination + ".part-0000", "012"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			harness := newProviderHarness(t)
@@ -717,7 +741,7 @@ func TestRemoteSyncInShipsExactHeadAndReviewBase(t *testing.T) {
 	if strings.Contains(string(guestConfig), secret) {
 		t.Fatalf("instance git config carries the host credential:\n%s", guestConfig)
 	}
-	archive := harness.uploads[syncArchivePath]
+	archive := harness.uploads[syncArchivePath+".part-0000"]
 	if len(archive) == 0 {
 		t.Fatal("workspace archive was not uploaded")
 	}

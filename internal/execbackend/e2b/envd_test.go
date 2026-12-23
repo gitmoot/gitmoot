@@ -527,6 +527,7 @@ func TestEnvdCallsAreTimeoutBounded(t *testing.T) {
 			return envd.Upload(context.Background(), "/home/user/input", strings.NewReader("x"))
 		}},
 	}
+	envd.uploadRetryDelay = time.Millisecond
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			started := time.Now()
