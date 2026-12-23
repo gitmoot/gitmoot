@@ -163,7 +163,7 @@ func TestWebDataSourceGraphWorkflowHubsRespectVisibleJobs(t *testing.T) {
 		t.Helper()
 		payload := workflow.JobPayload{WorkflowID: label, Repo: repo, TaskTitle: id}
 		mustCreateJob(t, store, db.Job{ID: id, Agent: "worker", Type: "ask", State: "succeeded", Payload: mustJSON(t, payload)}, "", "")
-		if err := store.UpdateJobUsage(ctx, id, in, out); err != nil {
+		if err := store.UpdateJobUsage(ctx, id, db.JobUsage{InputTokens: in, OutputTokens: out}); err != nil {
 			t.Fatalf("UpdateJobUsage(%s): %v", id, err)
 		}
 	}
@@ -329,7 +329,7 @@ func TestWebDataSourceWorkflowGroupsTreesAndPaginates(t *testing.T) {
 	singlePayload := workflow.JobPayload{WorkflowID: "release-42", TaskTitle: "standalone audit"}
 	mustCreateJob(t, store, db.Job{ID: "single", Agent: "worker", Type: "review", State: "succeeded", Payload: mustJSON(t, singlePayload)}, "", "")
 	for id, usage := range map[string][2]int{"root": {2, 3}, "child-prep": {5, 7}, "child-ship": {11, 13}, "single": {17, 19}} {
-		if err := store.UpdateJobUsage(ctx, id, usage[0], usage[1]); err != nil {
+		if err := store.UpdateJobUsage(ctx, id, db.JobUsage{InputTokens: usage[0], OutputTokens: usage[1]}); err != nil {
 			t.Fatalf("UpdateJobUsage(%s): %v", id, err)
 		}
 	}
@@ -397,7 +397,7 @@ func TestWebDataSourceWorkflowsIndexLifecycleCoordinatorAndSlashDetail(t *testin
 		t.Helper()
 		payload := workflow.JobPayload{WorkflowID: label, Repo: repo, TaskTitle: id}
 		mustCreateJob(t, store, db.Job{ID: id, Agent: "worker", Type: "ask", State: state, Payload: mustJSON(t, payload)}, "", "")
-		if err := store.UpdateJobUsage(ctx, id, in, out); err != nil {
+		if err := store.UpdateJobUsage(ctx, id, db.JobUsage{InputTokens: in, OutputTokens: out}); err != nil {
 			t.Fatalf("UpdateJobUsage(%s): %v", id, err)
 		}
 		stamp := format(now.Add(-age))

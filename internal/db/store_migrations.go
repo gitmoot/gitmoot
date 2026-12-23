@@ -3693,6 +3693,17 @@ CREATE TABLE pr_status_watch (
 	`
 ALTER TABLE messages ADD COLUMN urgent INTEGER NOT NULL DEFAULT 0;
 	`,
+	// #3235: per-job cache read/write token counts; rebuild the covering
+	// dashboard/workflow indexes so their token-aggregating queries stay
+	// index-only.
+	`
+ALTER TABLE jobs ADD COLUMN cache_read_tokens INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE jobs ADD COLUMN cache_write_tokens INTEGER NOT NULL DEFAULT 0;
+DROP INDEX IF EXISTS idx_jobs_terminal_state_updated_at;
+CREATE INDEX idx_jobs_terminal_state_updated_at ON jobs(state, updated_at, id, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens) WHERE state IN ('succeeded', 'failed', 'cancelled');
+DROP INDEX IF EXISTS idx_jobs_workflow_id;
+CREATE INDEX idx_jobs_workflow_id ON jobs(workflow_id, state, created_at, updated_at, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, repo) WHERE workflow_id != '';
+	`,
 }
 
 // idxWakeOutboxOpenTerm2913 is the WHERE of the partial idx_wake_outbox_open

@@ -226,10 +226,17 @@ func withDashboardCommsNav(next http.Handler) http.Handler {
 	})
 }
 
+type dashboardWorkflowSummaryAPI struct {
+	dashboard.WorkflowSummary
+	CacheReadTokens  int `json:"cacheReadTokens"`
+	CacheWriteTokens int `json:"cacheWriteTokens"`
+}
+
 type dashboardWorkflowAPIView struct {
 	dashboard.WorkflowView
-	Description string `json:"description"`
-	Status      string `json:"status"`
+	Summary     dashboardWorkflowSummaryAPI `json:"summary"`
+	Description string                      `json:"description"`
+	Status      string                      `json:"status"`
 }
 
 func (d *webDataSource) handleWorkflowAPI(w http.ResponseWriter, r *http.Request) {
@@ -238,30 +245,13 @@ func (d *webDataSource) handleWorkflowAPI(w http.ResponseWriter, r *http.Request
 		http.Error(w, "missing campaign label", http.StatusBadRequest)
 		return
 	}
-	view, err := d.Workflow(r.Context(), label, dashboard.WorkflowQuery{
+	view, err := d.workflowAPI(r.Context(), label, dashboard.WorkflowQuery{
 		RunCursor:  r.URL.Query().Get("rootCursor"),
 		NoteCursor: r.URL.Query().Get("noteCursor"),
 		MaxRuns:    dashboardAPIWorkflowLimit(r.URL.Query().Get("maxRoots"), dashboardWorkflowMaxRuns),
 		MaxNotes:   dashboardAPIWorkflowLimit(r.URL.Query().Get("maxNotes"), dashboardWorkflowMaxNotes),
 	})
-	if err != nil {
-		d.writeDashboardAPIJSON(w, nil, err)
-		return
-	}
-	var meta db.WorkflowMeta
-	err = withStore(d.home, func(store *db.Store) error {
-		var err error
-		meta, err = store.GetWorkflowMeta(r.Context(), label)
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil
-		}
-		return err
-	})
-	d.writeDashboardAPIJSON(w, dashboardWorkflowAPIView{
-		WorkflowView: view,
-		Description:  workflowDisplayDescription(label, meta.Description),
-		Status:       meta.Status,
-	}, err)
+	d.writeDashboardAPIJSON(w, view, err)
 }
 
 func dashboardAPIWorkflowLimit(raw string, cap int) int {
@@ -424,10 +414,16 @@ const (
 // journal. Jobs are payload-scoped by the indexed workflow_id projection; run
 // pagination is applied only after complete trees have been assembled.
 func (d *webDataSource) Workflow(ctx context.Context, label string, q dashboard.WorkflowQuery) (dashboard.WorkflowView, error) {
-	out := dashboard.WorkflowView{Runs: []dashboard.WorkflowRun{}, Notes: []dashboard.WorkflowNoteView{}}
+	api, err := d.workflowAPI(ctx, label, q)
+	return api.WorkflowView, err
+}
+
+func (d *webDataSource) workflowAPI(ctx context.Context, label string, q dashboard.WorkflowQuery) (dashboardWorkflowAPIView, error) {
+	api := dashboardWorkflowAPIView{WorkflowView: dashboard.WorkflowView{Runs: []dashboard.WorkflowRun{}, Notes: []dashboard.WorkflowNoteView{}}}
+	out := &api.WorkflowView
 	label = strings.TrimSpace(label)
 	if label == "" {
-		return out, dashboard.ErrWorkflowNotFound
+		return api, dashboard.ErrWorkflowNotFound
 	}
 	q.MaxRuns = cappedWorkflowLimit(q.MaxRuns, dashboardWorkflowMaxRuns)
 	q.MaxNotes = cappedWorkflowLimit(q.MaxNotes, dashboardWorkflowMaxNotes)
@@ -465,6 +461,10 @@ func (d *webDataSource) Workflow(ctx context.Context, label string, q dashboard.
 		out.State, out.StalledForS = deriveDashboardWorkflowState(now, dashboardActivityFromSummary(summary, out.Summary.LastAt), meta.Status)
 		description := workflowDisplayDescription(label, meta.Description)
 		out.Summary.Summary = firstNonEmpty(meta.Summary, description)
+		api.Description, api.Status = description, meta.Status
+		api.Summary = dashboardWorkflowSummaryAPI{
+			WorkflowSummary: out.Summary, CacheReadTokens: summary.CacheReadTokens, CacheWriteTokens: summary.CacheWriteTokens,
+		}
 		author := strings.TrimSpace(meta.Author)
 		if author == "" {
 			author = strings.TrimSpace(summary.LastHumanAuthor)
@@ -504,7 +504,7 @@ func (d *webDataSource) Workflow(ctx context.Context, label string, q dashboard.
 		out.Truncated = out.NextRunCursor != "" || out.NextNoteCursor != ""
 		return nil
 	})
-	return out, err
+	return api, err
 }
 
 // The dashboard module has no separate resume-command field. Its workflow
@@ -718,13 +718,31 @@ func (d *webDataSource) Job(ctx context.Context, jobID string) (dashboard.Node, 
 	return node, err
 }
 
+type dashboardJobAPIEntry struct {
+	dashboard.JobSummary
+	CacheReadTokens  int `json:"cacheReadTokens,omitempty"`
+	CacheWriteTokens int `json:"cacheWriteTokens,omitempty"`
+}
+
 // Jobs returns every job across every run, flattened into one JobSummary each,
 // sorted newest-activity first. ListDashboardJobSummaries keeps full payloads
 // out of this hot path: SQLite projects only the prompt/repo/PR/ephemeral-runtime
 // values this response consumes and joins the registered runtime. No cap — the
 // Jobs page filters client-side.
 func (d *webDataSource) Jobs(ctx context.Context) ([]dashboard.JobSummary, error) {
-	out := []dashboard.JobSummary{}
+	entries, err := d.jobAPIEntries(ctx)
+	if err != nil {
+		return []dashboard.JobSummary{}, err
+	}
+	out := make([]dashboard.JobSummary, 0, len(entries))
+	for _, entry := range entries {
+		out = append(out, entry.JobSummary)
+	}
+	return out, nil
+}
+
+func (d *webDataSource) jobAPIEntries(ctx context.Context) ([]dashboardJobAPIEntry, error) {
+	out := []dashboardJobAPIEntry{}
 	err := withStore(d.home, func(store *db.Store) error {
 		jobs, err := store.ListDashboardJobSummaries(ctx)
 		if err != nil {
@@ -738,7 +756,7 @@ func (d *webDataSource) Jobs(ctx context.Context) ([]dashboard.JobSummary, error
 			jobByID[j.ID] = db.Job{ID: j.ID, Agent: j.Agent, Type: j.Type, ParentJobID: j.ParentJobID}
 		}
 
-		out = make([]dashboard.JobSummary, 0, len(jobs))
+		out = make([]dashboardJobAPIEntry, 0, len(jobs))
 		for _, j := range jobs {
 			// Kind mirrors summarizeRuns: parse the id's "<origin>-<kind>-<agent>-
 			// <hash>" shape (root jobs), else fall back to the lowercased Type column
@@ -756,22 +774,26 @@ func (d *webDataSource) Jobs(ctx context.Context) ([]dashboard.JobSummary, error
 			if title == "" {
 				title = j.ID
 			}
-			out = append(out, dashboard.JobSummary{
-				ID:        j.ID,
-				Title:     title,
-				Agent:     strings.TrimSpace(j.Agent),
-				Runtime:   runtimeName,
-				Repo:      strings.TrimSpace(j.Repo),
-				Kind:      kind,
-				State:     mapNodeState(j.State),
-				Depth:     j.DelegationDepth,
-				Run:       jobRootID(jobByID, j.ID),
-				PR:        j.PullRequest,
-				Started:   started,
-				Updated:   updated,
-				Duration:  duration,
-				TokensIn:  j.InputTokens,
-				TokensOut: j.OutputTokens,
+			out = append(out, dashboardJobAPIEntry{
+				JobSummary: dashboard.JobSummary{
+					ID:        j.ID,
+					Title:     title,
+					Agent:     strings.TrimSpace(j.Agent),
+					Runtime:   runtimeName,
+					Repo:      strings.TrimSpace(j.Repo),
+					Kind:      kind,
+					State:     mapNodeState(j.State),
+					Depth:     j.DelegationDepth,
+					Run:       jobRootID(jobByID, j.ID),
+					PR:        j.PullRequest,
+					Started:   started,
+					Updated:   updated,
+					Duration:  duration,
+					TokensIn:  j.InputTokens,
+					TokensOut: j.OutputTokens,
+				},
+				CacheReadTokens:  j.CacheReadTokens,
+				CacheWriteTokens: j.CacheWriteTokens,
 			})
 		}
 		// Newest activity first, deterministic tie-break on id.
@@ -1035,6 +1057,19 @@ func dashboardGalaxySince(rng dashboard.GraphRange, now time.Time) string {
 	}
 }
 
+type dashboardGraphNodeAPI struct {
+	dashboard.GraphNode
+	CacheReadTokens  int `json:"cacheReadTokens,omitempty"`
+	CacheWriteTokens int `json:"cacheWriteTokens,omitempty"`
+}
+
+type dashboardGraphAPIResponse struct {
+	Nodes     []dashboardGraphNodeAPI    `json:"nodes"`
+	Links     []dashboard.GraphLink      `json:"links"`
+	Repos     []string                   `json:"repos"`
+	Truncated *dashboard.GraphTruncation `json:"truncated,omitempty"`
+}
+
 // Graph returns the "galaxy" graph: a union of every job created within rng
 // across every run, plus synthetic repo/agent hub nodes that cluster the jobs.
 // Links are delegation parentage, a per-parent-group sibling mesh (the density
@@ -1045,7 +1080,19 @@ func dashboardGalaxySince(rng dashboard.GraphRange, now time.Time) string {
 // denormalized column and the title fields are projected in SQL. Read-only;
 // output is sorted for determinism.
 func (d *webDataSource) Graph(ctx context.Context, repo string, rng dashboard.GraphRange) (dashboard.Graph, error) {
-	out := dashboard.Graph{Nodes: []dashboard.GraphNode{}, Links: []dashboard.GraphLink{}, Repos: []string{}}
+	api, err := d.graphAPI(ctx, repo, rng)
+	if err != nil {
+		return dashboard.Graph{Nodes: []dashboard.GraphNode{}, Links: []dashboard.GraphLink{}, Repos: []string{}}, err
+	}
+	nodes := make([]dashboard.GraphNode, 0, len(api.Nodes))
+	for _, node := range api.Nodes {
+		nodes = append(nodes, node.GraphNode)
+	}
+	return dashboard.Graph{Nodes: nodes, Links: api.Links, Repos: api.Repos, Truncated: api.Truncated}, nil
+}
+
+func (d *webDataSource) graphAPI(ctx context.Context, repo string, rng dashboard.GraphRange) (dashboardGraphAPIResponse, error) {
+	out := dashboardGraphAPIResponse{Nodes: []dashboardGraphNodeAPI{}, Links: []dashboard.GraphLink{}, Repos: []string{}}
 	filter := strings.TrimSpace(repo)
 	since := dashboardGalaxySince(rng, time.Now())
 	err := withStore(d.home, func(store *db.Store) error {
@@ -1067,6 +1114,7 @@ func (d *webDataSource) Graph(ctx context.Context, repo string, rng dashboard.Gr
 				ID: row.ID, Agent: row.Agent, Type: row.Type, State: row.State,
 				ParentJobID: row.ParentJobID, DelegationID: row.DelegationID, WorkflowID: row.WorkflowID,
 				Repo: row.Repo, InputTokens: row.InputTokens, OutputTokens: row.OutputTokens,
+				CacheReadTokens: row.CacheReadTokens, CacheWriteTokens: row.CacheWriteTokens,
 			}
 			jobs = append(jobs, j)
 			jobByID[j.ID] = j
@@ -1099,7 +1147,7 @@ func (d *webDataSource) Graph(ctx context.Context, repo string, rng dashboard.Gr
 		repoHubs := map[string]bool{}
 		agentHubs := map[string]bool{}
 		type workflowRollup struct {
-			jobs, tokensIn, tokensOut int
+			jobs, tokensIn, tokensOut, cacheRead, cacheWrite int
 		}
 		workflowHubs := map[string]*workflowRollup{}
 		for _, j := range jobs {
@@ -1118,14 +1166,16 @@ func (d *webDataSource) Graph(ctx context.Context, repo string, rng dashboard.Gr
 			if _, inWindow := jobByID[run]; !inWindow || !visible(run) {
 				run = j.ID
 			}
-			out.Nodes = append(out.Nodes, dashboard.GraphNode{
-				ID:    j.ID,
-				Type:  "run",
-				Label: nodeTitle(p, j, ""),
-				State: mapNodeState(j.State),
-				Agent: agent,
-				Repo:  r,
-				Run:   run,
+			out.Nodes = append(out.Nodes, dashboardGraphNodeAPI{
+				GraphNode: dashboard.GraphNode{
+					ID:    j.ID,
+					Type:  "run",
+					Label: nodeTitle(p, j, ""),
+					State: mapNodeState(j.State),
+					Agent: agent,
+					Repo:  r,
+					Run:   run,
+				},
 			})
 			if r != "" {
 				repoHubs[r] = true
@@ -1142,16 +1192,18 @@ func (d *webDataSource) Graph(ctx context.Context, repo string, rng dashboard.Gr
 				rollup.jobs++
 				rollup.tokensIn += j.InputTokens
 				rollup.tokensOut += j.OutputTokens
+				rollup.cacheRead += j.CacheReadTokens
+				rollup.cacheWrite += j.CacheWriteTokens
 			}
 		}
 
 		// Hub nodes (sorted, appended after the job nodes).
 		hubRepos := sortedSetKeys(repoHubs)
 		for _, r := range hubRepos {
-			out.Nodes = append(out.Nodes, dashboard.GraphNode{ID: "repo::" + r, Type: "repo", Label: r, Repo: r})
+			out.Nodes = append(out.Nodes, dashboardGraphNodeAPI{GraphNode: dashboard.GraphNode{ID: "repo::" + r, Type: "repo", Label: r, Repo: r}})
 		}
 		for _, a := range sortedSetKeys(agentHubs) {
-			out.Nodes = append(out.Nodes, dashboard.GraphNode{ID: "agent::" + a, Type: "reviewer", Label: a, Agent: a})
+			out.Nodes = append(out.Nodes, dashboardGraphNodeAPI{GraphNode: dashboard.GraphNode{ID: "agent::" + a, Type: "reviewer", Label: a, Agent: a}})
 		}
 		workflowLabels := make([]string, 0, len(workflowHubs))
 		for label := range workflowHubs {
@@ -1164,10 +1216,14 @@ func (d *webDataSource) Graph(ctx context.Context, repo string, rng dashboard.Gr
 		}
 		for _, label := range workflowLabels {
 			rollup := workflowHubs[label]
-			out.Nodes = append(out.Nodes, dashboard.GraphNode{
-				ID: "workflow::" + label, Type: "campaign", Label: label,
-				JobCount: rollup.jobs, NoteCount: noteCounts[label],
-				TokensIn: rollup.tokensIn, TokensOut: rollup.tokensOut,
+			out.Nodes = append(out.Nodes, dashboardGraphNodeAPI{
+				GraphNode: dashboard.GraphNode{
+					ID: "workflow::" + label, Type: "campaign", Label: label,
+					JobCount: rollup.jobs, NoteCount: noteCounts[label],
+					TokensIn: rollup.tokensIn, TokensOut: rollup.tokensOut,
+				},
+				CacheReadTokens:  rollup.cacheRead,
+				CacheWriteTokens: rollup.cacheWrite,
 			})
 		}
 
@@ -1222,7 +1278,7 @@ func (d *webDataSource) Graph(ctx context.Context, repo string, rng dashboard.Gr
 		out.Repos = sortedSetKeys(allRepos)
 
 		sort.SliceStable(out.Nodes, func(i, j int) bool {
-			return graphNodeLess(out.Nodes[i], out.Nodes[j])
+			return graphNodeLess(out.Nodes[i].GraphNode, out.Nodes[j].GraphNode)
 		})
 		sort.SliceStable(out.Links, func(i, j int) bool {
 			a, b := out.Links[i], out.Links[j]
@@ -1292,20 +1348,55 @@ func sortedSetKeys(set map[string]bool) []string {
 	return out
 }
 
+type dashboardChartDayAPI struct {
+	dashboard.ChartDay
+	CacheReadTokens  int `json:"cacheReadTokens"`
+	CacheWriteTokens int `json:"cacheWriteTokens"`
+}
+
+type dashboardChartTotalsAPI struct {
+	dashboard.ChartTotals
+	CacheReadTokens  int `json:"cacheReadTokens"`
+	CacheWriteTokens int `json:"cacheWriteTokens"`
+}
+
+type dashboardChartsAPIResponse struct {
+	Days   []dashboardChartDayAPI  `json:"days"`
+	Agents []dashboard.ChartAgent  `json:"reviewers"`
+	Repos  []dashboard.ChartRepo   `json:"repos"`
+	Totals dashboardChartTotalsAPI `json:"totals"`
+}
+
 // Charts returns the per-day time series plus top-agent/top-repo/totals
 // breakdowns for the Charts page. It is a single read-only ListJobs pass handed
 // to buildCharts: each job buckets into its CreatedAt UTC day, states map via
-// mapNodeState, and InputTokens/OutputTokens sum into that day's bucket. days
+// mapNodeState, and the token counts sum into that day's bucket. days
 // selects the window (7/30/90 => the last N days ending today UTC; 0 => the full
 // earliest..latest history envelope) which buildCharts zero-fills continuously.
 func (d *webDataSource) Charts(ctx context.Context, days int) (dashboard.Charts, error) {
-	out := dashboard.Charts{Days: []dashboard.ChartDay{}, Agents: []dashboard.ChartAgent{}, Repos: []dashboard.ChartRepo{}}
+	api, err := d.chartsAPI(ctx, days)
+	if err != nil {
+		return dashboard.Charts{Days: []dashboard.ChartDay{}, Agents: []dashboard.ChartAgent{}, Repos: []dashboard.ChartRepo{}}, err
+	}
+	return api.toModuleCharts(), nil
+}
+
+func (c dashboardChartsAPIResponse) toModuleCharts() dashboard.Charts {
+	days := make([]dashboard.ChartDay, 0, len(c.Days))
+	for _, day := range c.Days {
+		days = append(days, day.ChartDay)
+	}
+	return dashboard.Charts{Days: days, Agents: c.Agents, Repos: c.Repos, Totals: c.Totals.ChartTotals}
+}
+
+func (d *webDataSource) chartsAPI(ctx context.Context, days int) (dashboardChartsAPIResponse, error) {
+	out := dashboardChartsAPIResponse{Days: []dashboardChartDayAPI{}, Agents: []dashboard.ChartAgent{}, Repos: []dashboard.ChartRepo{}}
 	err := withStore(d.home, func(store *db.Store) error {
 		jobs, err := store.ListDashboardChartJobs(ctx)
 		if err != nil {
 			return err
 		}
-		out = buildChartsFromRows(jobs, days, time.Now().UTC(), agentRuntimeMap(ctx, store))
+		out = buildChartsAPIFromRows(jobs, days, time.Now().UTC(), agentRuntimeMap(ctx, store))
 		return nil
 	})
 	return out, err
@@ -1315,14 +1406,14 @@ func (d *webDataSource) Charts(ctx context.Context, days int) (dashboard.Charts,
 // return an unbounded leaderboard.
 const chartTopN = 12
 
-// buildChartsFromRows aggregates a payload-slim job slice into the Charts
+// buildChartsAPIFromRows aggregates a payload-slim job slice into the Charts
 // contract: a continuous, zero-filled per-day series (oldest->newest), the
 // top-N agents/repos by job count, and range totals (#3073). It is pure (now
 // and the agent-runtime map are passed in) so it is unit-tested directly. A job
 // with no parseable CreatedAt has no day bucket and is omitted from the
 // series/totals.
-func buildChartsFromRows(jobs []db.DashboardChartJobRow, days int, now time.Time, runtimeByAgent map[string]string) dashboard.Charts {
-	out := dashboard.Charts{Days: []dashboard.ChartDay{}, Agents: []dashboard.ChartAgent{}, Repos: []dashboard.ChartRepo{}}
+func buildChartsAPIFromRows(jobs []db.DashboardChartJobRow, days int, now time.Time, runtimeByAgent map[string]string) dashboardChartsAPIResponse {
+	out := dashboardChartsAPIResponse{Days: []dashboardChartDayAPI{}, Agents: []dashboard.ChartAgent{}, Repos: []dashboard.ChartRepo{}}
 
 	// Resolve each job's UTC day-start from CreatedAt once, tracking the observed
 	// min/max day for the all-history (days==0) window.
@@ -1370,11 +1461,11 @@ func buildChartsFromRows(jobs []db.DashboardChartJobRow, days int, now time.Time
 	}
 	inWindow := func(day time.Time) bool { return !day.Before(start) && !day.After(end) }
 
-	dayBuckets := map[string]*dashboard.ChartDay{}
+	dayBuckets := map[string]*dashboardChartDayAPI{}
 	agentAgg := map[string]*dashboard.ChartAgent{}
 	repoAgg := map[string]int{}
 	activeAgents := map[string]bool{}
-	var totals dashboard.ChartTotals
+	var totals dashboardChartTotalsAPI
 
 	for _, jd := range parsed {
 		if !jd.ok || !inWindow(jd.day) {
@@ -1385,7 +1476,7 @@ func buildChartsFromRows(jobs []db.DashboardChartJobRow, days int, now time.Time
 		key := jd.day.Format("2006-01-02")
 		b := dayBuckets[key]
 		if b == nil {
-			b = &dashboard.ChartDay{Date: key}
+			b = &dashboardChartDayAPI{ChartDay: dashboard.ChartDay{Date: key}}
 			dayBuckets[key] = b
 		}
 		switch mapNodeState(j.State) {
@@ -1406,10 +1497,14 @@ func buildChartsFromRows(jobs []db.DashboardChartJobRow, days int, now time.Time
 		}
 		b.TokensIn += j.InputTokens
 		b.TokensOut += j.OutputTokens
+		b.CacheReadTokens += j.CacheReadTokens
+		b.CacheWriteTokens += j.CacheWriteTokens
 
 		totals.Jobs++
 		totals.TokensIn += j.InputTokens
 		totals.TokensOut += j.OutputTokens
+		totals.CacheReadTokens += j.CacheReadTokens
+		totals.CacheWriteTokens += j.CacheWriteTokens
 
 		if name := strings.TrimSpace(j.Agent); name != "" {
 			activeAgents[name] = true
@@ -1437,7 +1532,7 @@ func buildChartsFromRows(jobs []db.DashboardChartJobRow, days int, now time.Time
 		if b := dayBuckets[key]; b != nil {
 			out.Days = append(out.Days, *b)
 		} else {
-			out.Days = append(out.Days, dashboard.ChartDay{Date: key})
+			out.Days = append(out.Days, dashboardChartDayAPI{ChartDay: dashboard.ChartDay{Date: key}})
 		}
 	}
 

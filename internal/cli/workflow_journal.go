@@ -124,10 +124,14 @@ func runWorkflowList(args []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 	for _, item := range summaries {
-		fmt.Fprintf(stdout, "%s\truns=%d queued=%d running=%d succeeded=%d failed=%d blocked=%d cancelled=%d\tnotes=%d\ttokens(best-effort)=%d/%d\tfirst=%s\tlast=%s\n",
+		cachePart := ""
+		if item.CacheReadTokens > 0 || item.CacheWriteTokens > 0 {
+			cachePart = fmt.Sprintf(" cache=%d/%d", item.CacheReadTokens, item.CacheWriteTokens)
+		}
+		fmt.Fprintf(stdout, "%s\truns=%d queued=%d running=%d succeeded=%d failed=%d blocked=%d cancelled=%d\tnotes=%d\ttokens(best-effort)=%d/%d%s\tfirst=%s\tlast=%s\n",
 			item.WorkflowID, item.JobCount, item.Queued, item.Running, item.Succeeded,
 			item.Failed, item.Blocked, item.Cancelled, item.NoteCount,
-			item.InputTokens, item.OutputTokens, item.FirstAt, item.LastAt)
+			item.InputTokens, item.OutputTokens, cachePart, item.FirstAt, item.LastAt)
 	}
 	return 0
 }
@@ -141,16 +145,18 @@ type workflowTimelineEntry struct {
 }
 
 type workflowJobJSON struct {
-	ID           string `json:"id"`
-	Agent        string `json:"reviewer"`
-	Type         string `json:"type"`
-	State        string `json:"state"`
-	Repo         string `json:"repo"`
-	PullRequest  int    `json:"pull_request,omitempty"`
-	InputTokens  int    `json:"input_tokens"`
-	OutputTokens int    `json:"output_tokens"`
-	CreatedAt    string `json:"created_at"`
-	UpdatedAt    string `json:"updated_at"`
+	ID               string `json:"id"`
+	Agent            string `json:"reviewer"`
+	Type             string `json:"type"`
+	State            string `json:"state"`
+	Repo             string `json:"repo"`
+	PullRequest      int    `json:"pull_request,omitempty"`
+	InputTokens      int    `json:"input_tokens"`
+	OutputTokens     int    `json:"output_tokens"`
+	CacheReadTokens  int    `json:"cache_read_tokens"`
+	CacheWriteTokens int    `json:"cache_write_tokens"`
+	CreatedAt        string `json:"created_at"`
+	UpdatedAt        string `json:"updated_at"`
 }
 
 type workflowShowJSON struct {
@@ -300,9 +306,13 @@ func printWorkflowShow(stdout io.Writer, out workflowShowJSON) {
 	if out.Meta.Summary != "" {
 		fmt.Fprintf(stdout, "summary: %s\n", terminalSafeWorkflowText(out.Meta.Summary))
 	}
-	fmt.Fprintf(stdout, "runs: %d\nnotes: %d\ntokens(best-effort): input=%d output=%d\nfirst: %s\nlast: %s\n",
+	cachePart := ""
+	if summary.CacheReadTokens > 0 || summary.CacheWriteTokens > 0 {
+		cachePart = fmt.Sprintf(" cache_read=%d cache_write=%d", summary.CacheReadTokens, summary.CacheWriteTokens)
+	}
+	fmt.Fprintf(stdout, "runs: %d\nnotes: %d\ntokens(best-effort): input=%d output=%d%s\nfirst: %s\nlast: %s\n",
 		summary.RunCount, summary.NoteCount, summary.InputTokens,
-		summary.OutputTokens, summary.FirstAt, summary.LastAt)
+		summary.OutputTokens, cachePart, summary.FirstAt, summary.LastAt)
 	for _, entry := range out.Entries {
 		if entry.Job != nil {
 			fmt.Fprintf(stdout, "%s\trun\t%s\t%s\t%s\t%s\n", entry.CreatedAt, entry.Job.ID, entry.Job.State, entry.Job.Type, entry.Job.Agent)
@@ -528,6 +538,7 @@ func mergeWorkflowTimeline(jobs []db.Job, notes []db.WorkflowNote) []workflowTim
 	for _, job := range jobs {
 		item := workflowJobJSON{ID: job.ID, Agent: job.Agent, Type: job.Type, State: job.State, Repo: job.Repo, PullRequest: job.PullRequest,
 			InputTokens: job.InputTokens, OutputTokens: job.OutputTokens,
+			CacheReadTokens: job.CacheReadTokens, CacheWriteTokens: job.CacheWriteTokens,
 			CreatedAt: job.CreatedAt, UpdatedAt: job.UpdatedAt}
 		entries = append(entries, workflowTimelineEntry{Kind: "run", ID: job.ID, CreatedAt: job.CreatedAt, Job: &item})
 	}

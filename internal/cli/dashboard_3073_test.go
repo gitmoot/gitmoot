@@ -122,7 +122,7 @@ func TestWebDataSourceAgentsChartsAndSnapshotProjections(t *testing.T) {
 			t.Fatalf("CreateJob(%s): %v", j.ID, err)
 		}
 	}
-	if err := store.UpdateJobUsage(ctx, "j1-alice-ok", 300, 120); err != nil {
+	if err := store.UpdateJobUsage(ctx, "j1-alice-ok", db.JobUsage{InputTokens: 300, OutputTokens: 120}); err != nil {
 		t.Fatalf("UpdateJobUsage: %v", err)
 	}
 	if err := store.Close(); err != nil {

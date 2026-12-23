@@ -350,10 +350,12 @@ func (a OmpAdapter) Deliver(ctx context.Context, agent Agent, job Job) (Result, 
 	// reporting 0/0 would hide the most expensive failures from every spend audit.
 	// The usage is whatever the partial stream proved before the process went down.
 	delivered := Result{
-		InputTokens:    usage.InputTokens,
-		OutputTokens:   usage.OutputTokens,
-		PlanMode:       planMode,
-		RequestedModel: effModel,
+		InputTokens:      usage.InputTokens,
+		OutputTokens:     usage.OutputTokens,
+		CacheReadTokens:  usage.CacheReadTokens,
+		CacheWriteTokens: usage.CacheWriteTokens,
+		PlanMode:         planMode,
+		RequestedModel:   effModel,
 	}
 	if err != nil {
 		if strings.TrimSpace(result.Stderr) == "" && parseErr != nil {
@@ -834,8 +836,10 @@ func ompAttachedPromptPointer() string {
 // ompUsage holds the token counts extracted from an omp NDJSON stream. Counts
 // default to 0 when the stream reports no usage at all.
 type ompUsage struct {
-	InputTokens  int `json:"input_tokens"`
-	OutputTokens int `json:"output_tokens"`
+	InputTokens      int `json:"input_tokens"`
+	OutputTokens     int `json:"output_tokens"`
+	CacheReadTokens  int `json:"cache_read_tokens"`
+	CacheWriteTokens int `json:"cache_write_tokens"`
 }
 
 // ompLoadBearingEventTypes is the CLOSED set of event types parseOmpStreamJSON
@@ -1235,20 +1239,25 @@ type ompContentPart struct {
 // `output_tokens` spelling every other runtime in this package uses — decoding
 // with the wrong tags yields a silent 0/0 for every omp job.
 type ompMessageUsage struct {
-	Input  int `json:"input"`
-	Output int `json:"output"`
+	Input      int `json:"input"`
+	Output     int `json:"output"`
+	CacheRead  int `json:"cacheRead"`
+	CacheWrite int `json:"cacheWrite"`
 }
 
 // ompRunTelemetry is the agent_end run rollup. It exists ONLY when omp was started
 // with an OTEL telemetry config, and — unlike the per-message block — it does use
-// the inputTokens/outputTokens spelling.
+// the inputTokens/outputTokens spelling. Its inputTokens also counts the cached and
+// cache-write tokens (run-collector.ts), which the per-message `input` leaves out.
 type ompRunTelemetry struct {
 	Usage *ompTelemetryUsage `json:"usage"`
 }
 
 type ompTelemetryUsage struct {
-	InputTokens  int `json:"inputTokens"`
-	OutputTokens int `json:"outputTokens"`
+	InputTokens       int `json:"inputTokens"`
+	OutputTokens      int `json:"outputTokens"`
+	CachedInputTokens int `json:"cachedInputTokens"`
+	CacheWriteTokens  int `json:"cacheWriteTokens"`
 }
 
 // parseOmpStreamJSON reads omp's `-p --mode=json` NDJSON stdout and returns the
@@ -1415,7 +1424,7 @@ type ompTelemetryUsage struct {
 //
 // What CAN be checked is the arithmetic: the per-message sum covers every assistant
 // message the run produced, so it is a lower bound on what was billed. The rollup is
-// preferred only when it is at least that lower bound on BOTH axes; otherwise it is
+// preferred only when it is at least that lower bound on EVERY count; otherwise it is
 // covering less than the run did and the per-message sum is the honest source. This
 // keeps the OTEL rollup's extra fidelity (it counts what the messages cannot) while
 // never letting the reported usage fall BELOW what the assistant messages prove was
@@ -1551,6 +1560,8 @@ func parseOmpStreamJSONWithProvider(output string) (string, string, ompUsage, om
 			if message.Usage != nil {
 				summed.InputTokens += message.Usage.Input
 				summed.OutputTokens += message.Usage.Output
+				summed.CacheReadTokens += message.Usage.CacheRead
+				summed.CacheWriteTokens += message.Usage.CacheWrite
 			}
 			if err := ompAssistantError(message); err != nil {
 				if firstErr == nil {
@@ -1629,19 +1640,23 @@ func parseOmpStreamJSONWithProvider(output string) (string, string, ompUsage, om
 			lastAwaiting = event.AwaitingAsyncWork
 			if event.Telemetry != nil && event.Telemetry.Usage != nil {
 				rollupCount++
-				rollup.InputTokens += event.Telemetry.Usage.InputTokens
-				rollup.OutputTokens += event.Telemetry.Usage.OutputTokens
+				counts := event.Telemetry.Usage
+				rollup.InputTokens += counts.InputTokens - counts.CachedInputTokens - counts.CacheWriteTokens
+				rollup.OutputTokens += counts.OutputTokens
+				rollup.CacheReadTokens += counts.CachedInputTokens
+				rollup.CacheWriteTokens += counts.CacheWriteTokens
 			}
 		}
 	}
 	usage := summed
 	// Prefer the rollup only when every agent_end carried one AND it is at least the
-	// per-message sum on both axes. The per-message sum is a lower bound on what the
+	// per-message sum on every count. The per-message sum is a lower bound on what the
 	// run was billed (it covers every assistant message), so a rollup below it is
 	// covering less than the run did — a segment omp never wrote — and taking it
 	// would under-report the bill. See the telemetry note on parseOmpStreamJSON.
 	if rollupCount > 0 && rollupCount == agentEndCount &&
-		rollup.InputTokens >= summed.InputTokens && rollup.OutputTokens >= summed.OutputTokens {
+		rollup.InputTokens >= summed.InputTokens && rollup.OutputTokens >= summed.OutputTokens &&
+		rollup.CacheReadTokens >= summed.CacheReadTokens && rollup.CacheWriteTokens >= summed.CacheWriteTokens {
 		usage = rollup
 	}
 	// An unreadable load-bearing row is reported BEFORE any verdict derived from the

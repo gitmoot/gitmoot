@@ -21,17 +21,19 @@ type DashboardTaskRow struct {
 // DashboardJobRow is a bounded projection used by the overview summaries.
 // Payload is populated only by ListDashboardNotableJobs.
 type DashboardJobRow struct {
-	ID           string
-	Agent        string
-	State        string
-	WorkflowID   string
-	Repo         string
-	Payload      string
-	InputTokens  int
-	OutputTokens int
-	CreatedAt    string
-	UpdatedAt    string
-	Reason       string
+	ID               string
+	Agent            string
+	State            string
+	WorkflowID       string
+	Repo             string
+	Payload          string
+	InputTokens      int
+	OutputTokens     int
+	CacheReadTokens  int
+	CacheWriteTokens int
+	CreatedAt        string
+	UpdatedAt        string
+	Reason           string
 }
 
 // DashboardJobSummaryRow is the payload-slim projection consumed by the web
@@ -55,6 +57,8 @@ type DashboardJobSummaryRow struct {
 	PullRequest       int
 	InputTokens       int
 	OutputTokens      int
+	CacheReadTokens   int
+	CacheWriteTokens  int
 	UpdatedAt         string
 	CreatedAt         string
 }
@@ -68,11 +72,13 @@ type DashboardFleetCount struct {
 // DashboardTerminalBucket is one rolling-hour/state aggregate. AgeHours is 0
 // for the current trailing hour and 23 for the oldest hour in the 24h window.
 type DashboardTerminalBucket struct {
-	State        string
-	AgeHours     int
-	Jobs         int
-	InputTokens  int
-	OutputTokens int
+	State            string
+	AgeHours         int
+	Jobs             int
+	InputTokens      int
+	OutputTokens     int
+	CacheReadTokens  int
+	CacheWriteTokens int
 }
 
 const dashboardChangeCursorSQL = `SELECT
@@ -104,7 +110,7 @@ func (s *Store) ListDashboardJobSummaries(ctx context.Context) ([]DashboardJobSu
 		`+dashboardPayloadTextSQL("j.payload", "ephemeral.runtime")+`,
 		`+dashboardRepoSQL("j.repo", "j.payload")+`,
 		`+dashboardPullRequestSQL("j.pull_request", "j.payload")+`,
-		j.input_tokens, j.output_tokens, j.updated_at, j.created_at
+		j.input_tokens, j.output_tokens, j.cache_read_tokens, j.cache_write_tokens, j.updated_at, j.created_at
 	FROM jobs j LEFT JOIN agents a ON a.name = j.agent
 	ORDER BY j.id`)
 	if err != nil {
@@ -118,7 +124,7 @@ func (s *Store) ListDashboardJobSummaries(ctx context.Context) ([]DashboardJobSu
 			&item.ID, &item.Agent, &item.Type, &item.State, &item.Model, &item.Instructions,
 			&item.ParentJobID, &item.DelegationDepth, &item.RegisteredRuntime,
 			&item.EphemeralRuntime, &item.Repo, &item.PullRequest,
-			&item.InputTokens, &item.OutputTokens, &item.UpdatedAt, &item.CreatedAt,
+			&item.InputTokens, &item.OutputTokens, &item.CacheReadTokens, &item.CacheWriteTokens, &item.UpdatedAt, &item.CreatedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -264,7 +270,8 @@ func (s *Store) ListDashboardBlockedJobs(ctx context.Context) ([]DashboardJobRow
 func (s *Store) ListDashboardTerminalBuckets(ctx context.Context, since, now string) ([]DashboardTerminalBucket, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT state,
 		CAST((julianday(?) - julianday(updated_at)) * 24 AS INTEGER) AS age_hours,
-		COUNT(*), COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0)
+		COUNT(*), COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0),
+		COALESCE(SUM(cache_read_tokens), 0), COALESCE(SUM(cache_write_tokens), 0)
 	FROM jobs
 	WHERE state IN ('succeeded', 'failed', 'cancelled')
 		AND updated_at >= ? AND updated_at <= ?
@@ -276,7 +283,7 @@ func (s *Store) ListDashboardTerminalBuckets(ctx context.Context, since, now str
 	out := []DashboardTerminalBucket{}
 	for rows.Next() {
 		var item DashboardTerminalBucket
-		if err := rows.Scan(&item.State, &item.AgeHours, &item.Jobs, &item.InputTokens, &item.OutputTokens); err != nil {
+		if err := rows.Scan(&item.State, &item.AgeHours, &item.Jobs, &item.InputTokens, &item.OutputTokens, &item.CacheReadTokens, &item.CacheWriteTokens); err != nil {
 			return nil, err
 		}
 		out = append(out, item)
@@ -451,18 +458,20 @@ func (s *Store) ListDashboardRecentFailures(ctx context.Context, limit int) ([]D
 // plus the two payload fields a node title can use. It never carries the
 // payload itself.
 type DashboardGraphJobRow struct {
-	ID           string
-	Agent        string
-	Type         string
-	State        string
-	ParentJobID  string
-	DelegationID string
-	WorkflowID   string
-	Repo         string
-	InputTokens  int
-	OutputTokens int
-	TaskTitle    string
-	Instructions string
+	ID               string
+	Agent            string
+	Type             string
+	State            string
+	ParentJobID      string
+	DelegationID     string
+	WorkflowID       string
+	Repo             string
+	InputTokens      int
+	OutputTokens     int
+	CacheReadTokens  int
+	CacheWriteTokens int
+	TaskTitle        string
+	Instructions     string
 }
 
 // ListDashboardGraphJobs returns every job created at or after since (a
@@ -472,7 +481,7 @@ type DashboardGraphJobRow struct {
 // json_extract in SQL rather than a Go payload decode (#2639).
 func (s *Store) ListDashboardGraphJobs(ctx context.Context, since string) ([]DashboardGraphJobRow, error) {
 	out, err := queryList(ctx, s.db, `SELECT id, agent, type, state, parent_job_id, delegation_id,
-		workflow_id, repo, input_tokens, output_tokens,
+		workflow_id, repo, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
 		`+dashboardPayloadTextSQL("payload", "task_title")+`,
 		`+dashboardInstructionsPrefixSQL("payload")+`
 	FROM jobs WHERE created_at >= ?
@@ -480,7 +489,7 @@ func (s *Store) ListDashboardGraphJobs(ctx context.Context, since string) ([]Das
 		func(row rowScanner) (DashboardGraphJobRow, error) {
 			var item DashboardGraphJobRow
 			err := row.Scan(&item.ID, &item.Agent, &item.Type, &item.State, &item.ParentJobID, &item.DelegationID,
-				&item.WorkflowID, &item.Repo, &item.InputTokens, &item.OutputTokens, &item.TaskTitle, &item.Instructions)
+				&item.WorkflowID, &item.Repo, &item.InputTokens, &item.OutputTokens, &item.CacheReadTokens, &item.CacheWriteTokens, &item.TaskTitle, &item.Instructions)
 			return item, err
 		})
 	return emptyIfNil(out), err

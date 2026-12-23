@@ -1334,8 +1334,8 @@ Usage:
   gitmoot run cancel <id>
   gitmoot run cancel --state blocked [--older-than 168h|7d] [--repo owner/repo] [--reviewer name] [--yes]
   gitmoot run open --implementer name --repo owner/repo --type ask|review|implement [--title ...] [--pr-id id] [--parent-run id] [--pr n] [--head-sha sha] [--campaign label] [--json]
-  gitmoot run close <id> --decision approved|changes_requested|blocked|implemented|failed|skipped [--summary ...] [--pr n] [--head-sha sha] [--branch name] [--model name] [--input-tokens n] [--output-tokens n] [--json]
-  gitmoot run record (--implementer name | --acting-role role) --repo owner/repo --type ask|review|implement --decision ... [--title ...] [--summary ...] [--pr-id id] [--parent-run id] [--pr n] [--head-sha sha] [--branch name] [--model name] [--input-tokens n] [--output-tokens n] [--json]
+  gitmoot run close <id> --decision approved|changes_requested|blocked|implemented|failed|skipped [--summary ...] [--pr n] [--head-sha sha] [--branch name] [--model name] [--input-tokens n] [--output-tokens n] [--cache-read-tokens n] [--cache-write-tokens n] [--json]
+  gitmoot run record (--implementer name | --acting-role role) --repo owner/repo --type ask|review|implement --decision ... [--title ...] [--summary ...] [--pr-id id] [--parent-run id] [--pr n] [--head-sha sha] [--branch name] [--model name] [--input-tokens n] [--output-tokens n] [--cache-read-tokens n] [--cache-write-tokens n] [--json]
 ```
 
 ## gitmoot review level
@@ -1709,8 +1709,8 @@ Usage:
   gitmoot run cancel <id>
   gitmoot run cancel --state blocked [--older-than 168h|7d] [--repo owner/repo] [--reviewer name] [--yes]
   gitmoot run open --implementer name --repo owner/repo --type ask|review|implement [--title ...] [--pr-id id] [--parent-run id] [--pr n] [--head-sha sha] [--campaign label] [--json]
-  gitmoot run close <id> --decision approved|changes_requested|blocked|implemented|failed|skipped [--summary ...] [--pr n] [--head-sha sha] [--branch name] [--model name] [--input-tokens n] [--output-tokens n] [--json]
-  gitmoot run record (--implementer name | --acting-role role) --repo owner/repo --type ask|review|implement --decision ... [--title ...] [--summary ...] [--pr-id id] [--parent-run id] [--pr n] [--head-sha sha] [--branch name] [--model name] [--input-tokens n] [--output-tokens n] [--json]
+  gitmoot run close <id> --decision approved|changes_requested|blocked|implemented|failed|skipped [--summary ...] [--pr n] [--head-sha sha] [--branch name] [--model name] [--input-tokens n] [--output-tokens n] [--cache-read-tokens n] [--cache-write-tokens n] [--json]
+  gitmoot run record (--implementer name | --acting-role role) --repo owner/repo --type ask|review|implement --decision ... [--title ...] [--summary ...] [--pr-id id] [--parent-run id] [--pr n] [--head-sha sha] [--branch name] [--model name] [--input-tokens n] [--output-tokens n] [--cache-read-tokens n] [--cache-write-tokens n] [--json]
 ```
 
 ## gitmoot run cleanup
@@ -1777,6 +1777,10 @@ Usage of run cleanup reopen:
 Usage of run close:
   -branch string
     	optional branch to record
+  -cache-read-tokens int
+    	cache read tokens used by the session work
+  -cache-write-tokens int
+    	cache write tokens used by the session work
   -decision string
     	result decision: approved|changes_requested|blocked|implemented|failed|skipped
   -head-sha string
@@ -1873,6 +1877,10 @@ Usage of run record:
     	org role that performed the session work in place of a registered reviewer (must exist)
   -branch string
     	optional branch to record
+  -cache-read-tokens int
+    	cache read tokens used by the session work
+  -cache-write-tokens int
+    	cache write tokens used by the session work
   -decision string
     	result decision: approved|changes_requested|blocked|implemented|failed|skipped
   -head-sha string

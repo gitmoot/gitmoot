@@ -124,7 +124,7 @@ func TestCountAndSumJobsByRoot(t *testing.T) {
 			t.Fatalf("CreateJob(%q) returned error: %v", id, err)
 		}
 		if in != 0 || out != 0 {
-			if err := store.UpdateJobUsage(ctx, id, in, out); err != nil {
+			if err := store.UpdateJobUsage(ctx, id, JobUsage{InputTokens: in, OutputTokens: out}); err != nil {
 				t.Fatalf("UpdateJobUsage(%q) returned error: %v", id, err)
 			}
 		}

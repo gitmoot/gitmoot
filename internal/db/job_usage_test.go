@@ -29,11 +29,12 @@ func TestUpdateJobUsageRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetJob returned error: %v", err)
 	}
-	if got.InputTokens != 0 || got.OutputTokens != 0 {
-		t.Fatalf("new job usage = (%d, %d), want (0, 0)", got.InputTokens, got.OutputTokens)
+	if got.InputTokens != 0 || got.OutputTokens != 0 || got.CacheReadTokens != 0 || got.CacheWriteTokens != 0 {
+		t.Fatalf("new job usage = (%d, %d, %d, %d), want (0, 0, 0, 0)",
+			got.InputTokens, got.OutputTokens, got.CacheReadTokens, got.CacheWriteTokens)
 	}
 
-	if err := store.UpdateJobUsage(ctx, "j1", 1500, 320); err != nil {
+	if err := store.UpdateJobUsage(ctx, "j1", JobUsage{InputTokens: 1500, OutputTokens: 320, CacheReadTokens: 109542, CacheWriteTokens: 847}); err != nil {
 		t.Fatalf("UpdateJobUsage returned error: %v", err)
 	}
 
@@ -41,8 +42,9 @@ func TestUpdateJobUsageRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetJob (after update) returned error: %v", err)
 	}
-	if got.InputTokens != 1500 || got.OutputTokens != 320 {
-		t.Fatalf("GetJob usage = (%d, %d), want (1500, 320)", got.InputTokens, got.OutputTokens)
+	if got.InputTokens != 1500 || got.OutputTokens != 320 || got.CacheReadTokens != 109542 || got.CacheWriteTokens != 847 {
+		t.Fatalf("GetJob usage = (%d, %d, %d, %d), want (1500, 320, 109542, 847)",
+			got.InputTokens, got.OutputTokens, got.CacheReadTokens, got.CacheWriteTokens)
 	}
 
 	// ListJobs must scan the same columns consistently.
@@ -50,40 +52,81 @@ func TestUpdateJobUsageRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListJobs returned error: %v", err)
 	}
-	if len(jobs) != 1 || jobs[0].InputTokens != 1500 || jobs[0].OutputTokens != 320 {
-		t.Fatalf("ListJobs usage = %+v, want one job with (1500, 320)", jobs)
+	if len(jobs) != 1 || jobs[0].InputTokens != 1500 || jobs[0].OutputTokens != 320 || jobs[0].CacheReadTokens != 109542 || jobs[0].CacheWriteTokens != 847 {
+		t.Fatalf("ListJobs usage = %+v, want one job with (1500, 320, 109542, 847)", jobs)
 	}
 
 	// Negative deltas clamp to 0 so a malformed runtime report cannot drive a tree
 	// aggregate negative; usage accumulates, so a clamped delta preserves the prior
 	// total rather than resetting it.
-	if err := store.UpdateJobUsage(ctx, "j1", -5, -7); err != nil {
+	if err := store.UpdateJobUsage(ctx, "j1", JobUsage{InputTokens: -5, OutputTokens: -7, CacheReadTokens: -11, CacheWriteTokens: -13}); err != nil {
 		t.Fatalf("UpdateJobUsage (negative) returned error: %v", err)
 	}
 	got, err = store.GetJob(ctx, "j1")
 	if err != nil {
 		t.Fatalf("GetJob (after negative) returned error: %v", err)
 	}
-	if got.InputTokens != 1500 || got.OutputTokens != 320 {
-		t.Fatalf("after a clamped-negative delta usage = (%d, %d), want (1500, 320) preserved", got.InputTokens, got.OutputTokens)
+	if got.InputTokens != 1500 || got.OutputTokens != 320 || got.CacheReadTokens != 109542 || got.CacheWriteTokens != 847 {
+		t.Fatalf("after a clamped-negative delta usage = (%d, %d, %d, %d), want (1500, 320, 109542, 847) preserved",
+			got.InputTokens, got.OutputTokens, got.CacheReadTokens, got.CacheWriteTokens)
 	}
 
 	// A second positive delivery ACCUMULATES (a malformed-output repair re-delivers
 	// the same job id) instead of overwriting the first write.
-	if err := store.UpdateJobUsage(ctx, "j1", 100, 80); err != nil {
+	if err := store.UpdateJobUsage(ctx, "j1", JobUsage{InputTokens: 100, OutputTokens: 80, CacheReadTokens: 458, CacheWriteTokens: 153}); err != nil {
 		t.Fatalf("UpdateJobUsage (accumulate) returned error: %v", err)
 	}
 	got, err = store.GetJob(ctx, "j1")
 	if err != nil {
 		t.Fatalf("GetJob (after accumulate) returned error: %v", err)
 	}
-	if got.InputTokens != 1600 || got.OutputTokens != 400 {
-		t.Fatalf("accumulated usage = (%d, %d), want (1600, 400)", got.InputTokens, got.OutputTokens)
+	if got.InputTokens != 1600 || got.OutputTokens != 400 || got.CacheReadTokens != 110000 || got.CacheWriteTokens != 1000 {
+		t.Fatalf("accumulated usage = (%d, %d, %d, %d), want (1600, 400, 110000, 1000)",
+			got.InputTokens, got.OutputTokens, got.CacheReadTokens, got.CacheWriteTokens)
 	}
 
 	// Unknown job id is an error (mirrors UpdateJobPayload's requireAffected).
-	if err := store.UpdateJobUsage(ctx, "nope", 1, 1); err == nil {
+	if err := store.UpdateJobUsage(ctx, "nope", JobUsage{InputTokens: 1, OutputTokens: 1}); err == nil {
 		t.Fatal("UpdateJobUsage on unknown job should error")
+	}
+
+	// Reset/replay via TransitionJobStatePayloadUsageWithEvent overwrites all
+	// four columns identically (including resetting to 0 when omitted) and
+	// clamps negatives to 0.
+	if err := store.CreateJob(ctx, Job{ID: "j-sess", Agent: "w", Type: "implement", State: "running", Payload: "{}"}); err != nil {
+		t.Fatalf("CreateJob(j-sess): %v", err)
+	}
+	if err := store.UpdateJobUsage(ctx, "j-sess", JobUsage{InputTokens: 50, OutputTokens: 20, CacheReadTokens: 500, CacheWriteTokens: 40}); err != nil {
+		t.Fatalf("UpdateJobUsage(j-sess): %v", err)
+	}
+	ok, err := store.TransitionJobStatePayloadUsageWithEvent(ctx, "j-sess", "running", "succeeded", "{}", "claude-opus-4",
+		JobUsage{InputTokens: 10, OutputTokens: 5, CacheReadTokens: 1000, CacheWriteTokens: 200},
+		JobEvent{JobID: "j-sess", Kind: "succeeded", Message: "done"})
+	if err != nil || !ok {
+		t.Fatalf("TransitionJobStatePayloadUsageWithEvent = (%v, %v), want (true, nil)", ok, err)
+	}
+	got, err = store.GetJob(ctx, "j-sess")
+	if err != nil {
+		t.Fatalf("GetJob(j-sess): %v", err)
+	}
+	if got.InputTokens != 10 || got.OutputTokens != 5 || got.CacheReadTokens != 1000 || got.CacheWriteTokens != 200 {
+		t.Fatalf("session close usage = (%d, %d, %d, %d), want (10, 5, 1000, 200)",
+			got.InputTokens, got.OutputTokens, got.CacheReadTokens, got.CacheWriteTokens)
+	}
+	// Replaying with zero/negative usage resets all four columns to 0.
+	ok, err = store.TransitionJobStatePayloadUsageWithEvent(ctx, "j-sess", "succeeded", "succeeded", "{}", "claude-opus-4",
+		JobUsage{InputTokens: -1, OutputTokens: -2, CacheReadTokens: -3, CacheWriteTokens: -4},
+		JobEvent{JobID: "j-sess", Kind: "succeeded", Message: "replay"})
+	if err != nil || !ok {
+		t.Fatalf("TransitionJobStatePayloadUsageWithEvent(replay) = (%v, %v), want (true, nil)", ok, err)
+	}
+	got, err = store.GetJob(ctx, "j-sess")
+	if err != nil {
+		t.Fatalf("GetJob(j-sess replay): %v", err)
+	}
+	if got.InputTokens != 0 || got.OutputTokens != 0 || got.CacheReadTokens != 0 || got.CacheWriteTokens != 0 {
+		t.Fatalf("replayed usage = (%d, %d, %d, %d), want (0, 0, 0, 0)",
+			got.InputTokens, got.OutputTokens, got.CacheReadTokens, got.CacheWriteTokens)
 	}
 }
 
@@ -330,20 +373,22 @@ INSERT INTO jobs(id, agent, type, state, payload) VALUES ('old', 'w', 'ask', 'su
 	if err != nil {
 		t.Fatalf("GetJob after migration returned error: %v", err)
 	}
-	if got.InputTokens != 0 || got.OutputTokens != 0 {
-		t.Fatalf("migrated existing row usage = (%d, %d), want (0, 0)", got.InputTokens, got.OutputTokens)
+	if got.InputTokens != 0 || got.OutputTokens != 0 || got.CacheReadTokens != 0 || got.CacheWriteTokens != 0 {
+		t.Fatalf("migrated existing row usage = (%d, %d, %d, %d), want (0, 0, 0, 0)",
+			got.InputTokens, got.OutputTokens, got.CacheReadTokens, got.CacheWriteTokens)
 	}
 
 	// The new columns are writable on the migrated row.
-	if err := store.UpdateJobUsage(ctx, "old", 42, 7); err != nil {
+	if err := store.UpdateJobUsage(ctx, "old", JobUsage{InputTokens: 42, OutputTokens: 7, CacheReadTokens: 900, CacheWriteTokens: 12}); err != nil {
 		t.Fatalf("UpdateJobUsage on migrated row returned error: %v", err)
 	}
 	got, err = store.GetJob(ctx, "old")
 	if err != nil {
 		t.Fatalf("GetJob (post-write) returned error: %v", err)
 	}
-	if got.InputTokens != 42 || got.OutputTokens != 7 {
-		t.Fatalf("migrated row usage after write = (%d, %d), want (42, 7)", got.InputTokens, got.OutputTokens)
+	if got.InputTokens != 42 || got.OutputTokens != 7 || got.CacheReadTokens != 900 || got.CacheWriteTokens != 12 {
+		t.Fatalf("migrated row usage after write = (%d, %d, %d, %d), want (42, 7, 900, 12)",
+			got.InputTokens, got.OutputTokens, got.CacheReadTokens, got.CacheWriteTokens)
 	}
 }
 

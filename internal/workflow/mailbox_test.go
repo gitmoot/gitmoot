@@ -546,7 +546,7 @@ func TestMailboxDeliverRecordsPartialUsageFromFailedRuntime(t *testing.T) {
 	crash := errors.New("runtime exited before agent_end")
 	adapter := &fakeDelivery{
 		err:         crash,
-		errorResult: runtime.Result{InputTokens: 8833, OutputTokens: 144, Raw: "partial transcript"},
+		errorResult: runtime.Result{InputTokens: 8833, OutputTokens: 144, CacheReadTokens: 109542, CacheWriteTokens: 847, Raw: "partial transcript"},
 		onDeliver:   cancelRun,
 	}
 	if _, err := mailbox.Enqueue(ctx, JobRequest{ID: "failed-usage", Agent: "reviewer", Action: "review", Repo: "gitmoot/gitmoot"}); err != nil {
@@ -562,8 +562,28 @@ func TestMailboxDeliverRecordsPartialUsageFromFailedRuntime(t *testing.T) {
 	if job.State != string(JobFailed) {
 		t.Fatalf("failed runtime job state = %q, want failed", job.State)
 	}
-	if job.InputTokens != 8833 || job.OutputTokens != 144 {
-		t.Fatalf("failed runtime usage = (%d, %d), want (8833, 144)", job.InputTokens, job.OutputTokens)
+	if job.InputTokens != 8833 || job.OutputTokens != 144 || job.CacheReadTokens != 109542 || job.CacheWriteTokens != 847 {
+		t.Fatalf("failed runtime usage = (%d, %d, %d, %d), want (8833, 144, 109542, 847)",
+			job.InputTokens, job.OutputTokens, job.CacheReadTokens, job.CacheWriteTokens)
+	}
+
+	// Cache-only usage (input=0, output=0, cacheRead>0) must still persist.
+	cacheOnly := &fakeDelivery{
+		err:         crash,
+		errorResult: runtime.Result{CacheReadTokens: 5000, Raw: "cache-only"},
+	}
+	if _, err := mailbox.Enqueue(ctx, JobRequest{ID: "cache-only-usage", Agent: "reviewer", Action: "ask", Repo: "gitmoot/gitmoot"}); err != nil {
+		t.Fatalf("Enqueue(cache-only): %v", err)
+	}
+	if _, err := mailbox.Run(ctx, "cache-only-usage", agent, cacheOnly); err == nil {
+		t.Fatal("Run(cache-only) succeeded despite runtime error")
+	}
+	job, err = store.GetJob(ctx, "cache-only-usage")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if job.CacheReadTokens != 5000 || job.CacheWriteTokens != 0 {
+		t.Fatalf("cache-only usage = (%d, %d), want (5000, 0)", job.CacheReadTokens, job.CacheWriteTokens)
 	}
 }
 

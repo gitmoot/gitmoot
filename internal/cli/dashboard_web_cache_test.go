@@ -422,8 +422,7 @@ func TestDashboardCachedHandlersMatchModuleBytes(t *testing.T) {
 	cached := newDashboardWebHandler(&webDataSource{home: home, responseCache: newDashboardJSONCache(nil)})
 	uncached := dashboard.Serve(&webDataSource{home: home})
 	for _, path := range []string{
-		"/api/runs", "/api/charts?days=30", "/api/charts?days=0",
-		"/api/overview", "/api/attention", "/api/reviewers", "/api/prs",
+		"/api/runs", "/api/attention", "/api/reviewers", "/api/prs",
 	} {
 		want := httptest.NewRecorder()
 		uncached.ServeHTTP(want, httptest.NewRequest(http.MethodGet, path, nil))
@@ -437,6 +436,42 @@ func TestDashboardCachedHandlersMatchModuleBytes(t *testing.T) {
 			if outcome := got.Header().Get(dashboardCacheHeader); outcome != wantOutcome {
 				t.Fatalf("%s cache outcome = %q, want %q", path, outcome, wantOutcome)
 			}
+		}
+	}
+
+	// #3235: /api/charts and /api/overview are deliberate supersets of the pinned
+	// module output (adding cache token counts). Verify cache stability and that
+	// removing only the added cache fields yields exact module parity.
+	for _, path := range []string{"/api/charts?days=30", "/api/charts?days=0", "/api/overview"} {
+		wantRec := httptest.NewRecorder()
+		uncached.ServeHTTP(wantRec, httptest.NewRequest(http.MethodGet, path, nil))
+		var firstBody []byte
+		for _, wantOutcome := range []string{"miss", "hit"} {
+			got := httptest.NewRecorder()
+			cached.ServeHTTP(got, httptest.NewRequest(http.MethodGet, path, nil))
+			if got.Code != wantRec.Code || got.Header().Get("Content-Type") != wantRec.Header().Get("Content-Type") {
+				t.Fatalf("%s %s status/type = %d/%q, want %d/%q", path, wantOutcome,
+					got.Code, got.Header().Get("Content-Type"), wantRec.Code, wantRec.Header().Get("Content-Type"))
+			}
+			if outcome := got.Header().Get(dashboardCacheHeader); outcome != wantOutcome {
+				t.Fatalf("%s cache outcome = %q, want %q", path, outcome, wantOutcome)
+			}
+			if firstBody == nil {
+				firstBody = append([]byte(nil), got.Body.Bytes()...)
+			} else if !bytes.Equal(got.Body.Bytes(), firstBody) {
+				t.Fatalf("%s hit differed from miss", path)
+			}
+		}
+		var gotMap, wantMap map[string]any
+		if err := json.Unmarshal(firstBody, &gotMap); err != nil {
+			t.Fatalf("%s unmarshal got: %v", path, err)
+		}
+		if err := json.Unmarshal(wantRec.Body.Bytes(), &wantMap); err != nil {
+			t.Fatalf("%s unmarshal want: %v", path, err)
+		}
+		stripCacheTokenKeys(gotMap)
+		if !reflect.DeepEqual(gotMap, wantMap) {
+			t.Fatalf("%s diverged beyond cache token fields\nwant: %+v\ngot:  %+v", path, wantMap, gotMap)
 		}
 	}
 
@@ -478,6 +513,8 @@ func TestDashboardCachedHandlersMatchModuleBytes(t *testing.T) {
 		}
 		delete(widenedEntries[i], "description")
 		delete(widenedEntries[i], "status")
+		delete(widenedEntries[i], "cache_read_tokens")
+		delete(widenedEntries[i], "cache_write_tokens")
 	}
 	if !reflect.DeepEqual(widenedEntries, moduleEntries) {
 		t.Fatalf("workflows widening diverged beyond description/status\nmodule:\n%s\nwidened-minus-two:\n%+v", moduleRec.Body.Bytes(), widenedEntries)
@@ -502,7 +539,7 @@ func TestDashboardCachedTierTwoHandlersMatchModuleBytesEmpty(t *testing.T) {
 	home := dashboardTestHome(t)
 	cached := newDashboardWebHandler(&webDataSource{home: home, responseCache: newDashboardJSONCache(nil)})
 	module := dashboard.Serve(&webDataSource{home: home})
-	for _, path := range []string{"/api/overview", "/api/attention", "/api/reviewers", "/api/prs", "/api/campaigns"} {
+	for _, path := range []string{"/api/attention", "/api/reviewers", "/api/prs", "/api/campaigns"} {
 		t.Run(strings.TrimPrefix(path, "/api/"), func(t *testing.T) {
 			want := httptest.NewRecorder()
 			module.ServeHTTP(want, httptest.NewRequest(http.MethodGet, path, nil))
@@ -518,6 +555,49 @@ func TestDashboardCachedTierTwoHandlersMatchModuleBytesEmpty(t *testing.T) {
 				}
 			}
 		})
+	}
+	t.Run("overview", func(t *testing.T) {
+		want := httptest.NewRecorder()
+		module.ServeHTTP(want, httptest.NewRequest(http.MethodGet, "/api/overview", nil))
+		for _, wantOutcome := range []string{"miss", "hit"} {
+			got := httptest.NewRecorder()
+			cached.ServeHTTP(got, httptest.NewRequest(http.MethodGet, "/api/overview?ignored=value", nil))
+			if got.Code != want.Code || got.Header().Get("Content-Type") != want.Header().Get("Content-Type") {
+				t.Fatalf("/api/overview %s status/type = %d/%q, want %d/%q", wantOutcome,
+					got.Code, got.Header().Get("Content-Type"), want.Code, want.Header().Get("Content-Type"))
+			}
+			if outcome := got.Header().Get(dashboardCacheHeader); outcome != wantOutcome {
+				t.Fatalf("cache outcome = %q, want %q", outcome, wantOutcome)
+			}
+			var gotMap, wantMap map[string]any
+			if err := json.Unmarshal(got.Body.Bytes(), &gotMap); err != nil {
+				t.Fatal(err)
+			}
+			if err := json.Unmarshal(want.Body.Bytes(), &wantMap); err != nil {
+				t.Fatal(err)
+			}
+			stripCacheTokenKeys(gotMap)
+			if !reflect.DeepEqual(gotMap, wantMap) {
+				t.Fatalf("/api/overview %s diverged beyond cache token fields\nwant: %+v\ngot:  %+v", wantOutcome, wantMap, gotMap)
+			}
+		}
+	})
+}
+
+func stripCacheTokenKeys(v any) {
+	switch x := v.(type) {
+	case map[string]any:
+		delete(x, "cache_read_tokens")
+		delete(x, "cache_write_tokens")
+		delete(x, "cacheReadTokens")
+		delete(x, "cacheWriteTokens")
+		for _, child := range x {
+			stripCacheTokenKeys(child)
+		}
+	case []any:
+		for _, child := range x {
+			stripCacheTokenKeys(child)
+		}
 	}
 }
 
@@ -843,5 +923,96 @@ func TestDashboardCacheLeaderDisconnectDoesNotAbortCompute(t *testing.T) {
 	})
 	if err != nil || string(body) != "survived" {
 		t.Fatalf("leader cancellation aborted the shared compute: %q, %v", body, err)
+	}
+}
+
+func TestDashboardAndWorkflowCacheTokens(t *testing.T) {
+	home := dashboardTestHome(t)
+	ctx := context.Background()
+	store, err := dbtest.Open(t, config.PathsForHome(home).Database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertAgent(ctx, db.Agent{Name: "builder", Runtime: "omp", Role: "builder", RepoScope: "acme/app"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, j := range []struct {
+		id, wf  string
+		in, out int
+		cr, cw  int
+	}{
+		{"j-with-cache", "acme/cached", 2, 599, 109542, 847},
+		{"j-no-cache", "acme/plain", 10, 20, 0, 0},
+	} {
+		payloadBytes, _ := json.Marshal(workflow.JobPayload{Repo: "acme/app", WorkflowID: j.wf, Instructions: "task " + j.id})
+		if err := store.CreateJob(ctx, db.Job{ID: j.id, Agent: "builder", Type: "ask", State: "succeeded", Payload: string(payloadBytes), WorkflowID: j.wf}); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.UpdateJobUsage(ctx, j.id, db.JobUsage{InputTokens: j.in, OutputTokens: j.out, CacheReadTokens: j.cr, CacheWriteTokens: j.cw}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = store.Close()
+
+	// Campaign list & show human text: omit cache when 0, show when non-zero.
+	var listOut, listErr bytes.Buffer
+	if code := Run([]string{"campaign", "list", "--home", home}, &listOut, &listErr); code != 0 {
+		t.Fatalf("campaign list exit=%d stderr=%s", code, listErr.String())
+	}
+	for _, line := range strings.Split(strings.TrimSpace(listOut.String()), "\n") {
+		if strings.HasPrefix(line, "acme/cached\t") && !strings.Contains(line, "tokens(best-effort)=2/599 cache=109542/847") {
+			t.Fatalf("cached campaign list line = %q", line)
+		}
+		if strings.HasPrefix(line, "acme/plain\t") && strings.Contains(line, "cache=") {
+			t.Fatalf("plain campaign list line must omit zero cache: %q", line)
+		}
+	}
+	var showOut, showErr bytes.Buffer
+	if code := Run([]string{"campaign", "show", "acme/cached", "--home", home}, &showOut, &showErr); code != 0 {
+		t.Fatalf("campaign show exit=%d stderr=%s", code, showErr.String())
+	}
+	if !strings.Contains(showOut.String(), "tokens(best-effort): input=2 output=599 cache_read=109542 cache_write=847\n") {
+		t.Fatalf("campaign show(cached) = %q", showOut.String())
+	}
+	showOut.Reset()
+	if code := Run([]string{"campaign", "show", "acme/plain", "--home", home}, &showOut, &showErr); code != 0 {
+		t.Fatalf("campaign show(plain) exit=%d stderr=%s", code, showErr.String())
+	}
+	if strings.Contains(showOut.String(), "cache_read=") {
+		t.Fatalf("campaign show(plain) must omit zero cache: %q", showOut.String())
+	}
+
+	// Dashboard API endpoints expose cacheReadTokens/cacheWriteTokens or cache_read_tokens/cache_write_tokens.
+	handler := newDashboardWebHandler(&webDataSource{home: home, responseCache: newDashboardJSONCache(nil)})
+	compactJSON := func(path string) string {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s = %d: %s", path, rec.Code, rec.Body.String())
+		}
+		var buf bytes.Buffer
+		if err := json.Compact(&buf, rec.Body.Bytes()); err != nil {
+			t.Fatalf("compact %s: %v", path, err)
+		}
+		return buf.String()
+	}
+
+	if body := compactJSON("/api/runs"); !strings.Contains(body, `"cacheReadTokens":109542`) || !strings.Contains(body, `"cacheWriteTokens":847`) {
+		t.Fatalf("/api/runs missing cache tokens: %s", body)
+	}
+	if body := compactJSON("/api/charts?days=7"); !strings.Contains(body, `"cacheReadTokens":109542`) || !strings.Contains(body, `"cacheWriteTokens":847`) {
+		t.Fatalf("/api/charts missing cache tokens: %s", body)
+	}
+	if body := compactJSON("/api/overview"); !strings.Contains(body, `"cache_read_tokens":109542`) || !strings.Contains(body, `"cache_write_tokens":847`) {
+		t.Fatalf("/api/overview missing cache tokens: %s", body)
+	}
+	if body := compactJSON("/api/campaigns"); !strings.Contains(body, `"cache_read_tokens":109542`) || !strings.Contains(body, `"cache_write_tokens":847`) {
+		t.Fatalf("/api/campaigns missing cache tokens: %s", body)
+	}
+	if body := compactJSON("/api/campaign/acme%2Fcached"); !strings.Contains(body, `"cacheReadTokens":109542`) || !strings.Contains(body, `"cacheWriteTokens":847`) {
+		t.Fatalf("/api/campaign/acme/cached missing cache tokens: %s", body)
+	}
+	if body := compactJSON("/api/graph"); !strings.Contains(body, `"cacheReadTokens":109542`) || !strings.Contains(body, `"cacheWriteTokens":847`) {
+		t.Fatalf("/api/graph missing cache tokens: %s", body)
 	}
 }

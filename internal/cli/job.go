@@ -80,8 +80,8 @@ func printJobUsage(w io.Writer) {
 	fmt.Fprintln(w, "  gitmoot run cancel <id>")
 	fmt.Fprintln(w, "  gitmoot run cancel --state blocked [--older-than 168h|7d] [--repo owner/repo] [--reviewer name] [--yes]")
 	fmt.Fprintf(w, "  gitmoot run open --implementer name --repo owner/repo --type %s [--title ...] [--pr-id id] [--parent-run id] [--pr n] [--head-sha sha] [--campaign label] [--json]\n", strings.Join(workflow.SessionJobActions, "|"))
-	fmt.Fprintf(w, "  gitmoot run close <id> --decision %s [--summary ...] [--pr n] [--head-sha sha] [--branch name] [--model name] [--input-tokens n] [--output-tokens n] [--json]\n", strings.Join(workflow.ResultDecisions, "|"))
-	fmt.Fprintf(w, "  gitmoot run record (--implementer name | --acting-role role) --repo owner/repo --type %s --decision ... [--title ...] [--summary ...] [--pr-id id] [--parent-run id] [--pr n] [--head-sha sha] [--branch name] [--model name] [--input-tokens n] [--output-tokens n] [--json]\n", strings.Join(workflow.SessionJobActions, "|"))
+	fmt.Fprintf(w, "  gitmoot run close <id> --decision %s [--summary ...] [--pr n] [--head-sha sha] [--branch name] [--model name] [--input-tokens n] [--output-tokens n] [--cache-read-tokens n] [--cache-write-tokens n] [--json]\n", strings.Join(workflow.ResultDecisions, "|"))
+	fmt.Fprintf(w, "  gitmoot run record (--implementer name | --acting-role role) --repo owner/repo --type %s --decision ... [--title ...] [--summary ...] [--pr-id id] [--parent-run id] [--pr n] [--head-sha sha] [--branch name] [--model name] [--input-tokens n] [--output-tokens n] [--cache-read-tokens n] [--cache-write-tokens n] [--json]\n", strings.Join(workflow.SessionJobActions, "|"))
 }
 
 func runJobList(args []string, stdout, stderr io.Writer) int {

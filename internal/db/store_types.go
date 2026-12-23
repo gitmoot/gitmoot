@@ -142,13 +142,15 @@ type Job struct {
 	// dispatch routes through the graceful finalize continuation instead of
 	// dispatching new delegations, and the daemon skips queued children.
 	RootKilled bool
-	// InputTokens and OutputTokens record the runtime token usage captured for
-	// this job (best-effort per runtime; see UpdateJobUsage). They default to 0
-	// and are populated by every jobs SELECT so the per-root delegation token
-	// budget (#338 Part B) can sum a tree's usage. A job whose runtime does not
-	// report usage contributes 0 — the budget still works, it just under-counts.
-	InputTokens  int
-	OutputTokens int
+	// InputTokens, OutputTokens, CacheReadTokens, and CacheWriteTokens record
+	// the runtime token usage captured for this job (best-effort per runtime;
+	// see UpdateJobUsage). They default to 0 and are populated by every jobs
+	// SELECT. The per-root delegation token budget sums only InputTokens +
+	// OutputTokens.
+	InputTokens      int
+	OutputTokens     int
+	CacheReadTokens  int
+	CacheWriteTokens int
 	// ExternallyDriven marks a job whose execution happens OUTSIDE the engine —
 	// the "here"/prompt-import calling session does the real work and clocks it in
 	// via `job open`/`record` (#657). It changes exactly three behaviors: the job

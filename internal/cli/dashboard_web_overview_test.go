@@ -59,7 +59,7 @@ func TestDashboardOverviewUnlabeledJobsNeedsYou(t *testing.T) {
 		}
 		setJobTimes(t, home, id, dashboardSQLiteTime(now.Add(-time.Hour)), dashboardSQLiteTime(now.Add(-time.Hour)))
 	}
-	overview, err := dashboardOverview(ctx, store, now, func(string) workflow.RequireWorkflowPolicy { return workflow.RequireWorkflowPolicy{Enabled: true} })
+	overview, err := dashboardOverviewAPI(ctx, store, now, func(string) workflow.RequireWorkflowPolicy { return workflow.RequireWorkflowPolicy{Enabled: true} })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -90,7 +90,7 @@ func TestDashboardOverviewUnlabeledJobsNeedsPolicyAndSortsRepos(t *testing.T) {
 			setJobTimes(t, home, id, dashboardSQLiteTime(now.Add(-time.Hour)), dashboardSQLiteTime(now.Add(-time.Hour)))
 		}
 	}
-	off, err := dashboardOverview(ctx, store, now, func(string) workflow.RequireWorkflowPolicy { return workflow.RequireWorkflowPolicy{} })
+	off, err := dashboardOverviewAPI(ctx, store, now, func(string) workflow.RequireWorkflowPolicy { return workflow.RequireWorkflowPolicy{} })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -99,7 +99,7 @@ func TestDashboardOverviewUnlabeledJobsNeedsPolicyAndSortsRepos(t *testing.T) {
 			t.Fatalf("feature-off overview contains unlabeled jobs: %+v", off.NeedsYou)
 		}
 	}
-	on, err := dashboardOverview(ctx, store, now, func(string) workflow.RequireWorkflowPolicy { return workflow.RequireWorkflowPolicy{Enabled: true} })
+	on, err := dashboardOverviewAPI(ctx, store, now, func(string) workflow.RequireWorkflowPolicy { return workflow.RequireWorkflowPolicy{Enabled: true} })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -152,7 +152,7 @@ func TestDashboardOverviewTasksAndWorkflows(t *testing.T) {
 		if err := store.CreateJob(ctx, db.Job{ID: id, Agent: agent, Type: "ask", State: state, Payload: mustJSON(t, payload)}); err != nil {
 			t.Fatalf("CreateJob(%s): %v", id, err)
 		}
-		if err := store.UpdateJobUsage(ctx, id, in, out); err != nil {
+		if err := store.UpdateJobUsage(ctx, id, db.JobUsage{InputTokens: in, OutputTokens: out}); err != nil {
 			t.Fatalf("UpdateJobUsage(%s): %v", id, err)
 		}
 		setJobTimes(t, home, id, stamp(createdAge), stamp(updatedAge))
@@ -234,7 +234,7 @@ func TestDashboardOverviewTasksAndWorkflows(t *testing.T) {
 		t.Fatalf("task projection/order = %+v", tasks)
 	}
 
-	overview, err := dashboardOverview(ctx, store, now, nil)
+	overview, err := dashboardOverviewAPI(ctx, store, now, nil)
 	if err != nil {
 		t.Fatalf("dashboardOverview: %v", err)
 	}
@@ -299,7 +299,7 @@ func TestDashboardOverviewTasksAndWorkflows(t *testing.T) {
 		t.Fatalf("explicit pipeline label = %+v", explicitPipeline)
 	}
 
-	second, err := dashboardOverview(ctx, store, now, nil)
+	second, err := dashboardOverviewAPI(ctx, store, now, nil)
 	if err != nil {
 		t.Fatalf("second dashboardOverview: %v", err)
 	}

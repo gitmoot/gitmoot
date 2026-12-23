@@ -505,7 +505,7 @@ func TestWebDataSourceJobs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	if err := store.UpdateJobUsage(context.Background(), "child-search", 2000, 500); err != nil {
+	if err := store.UpdateJobUsage(context.Background(), "child-search", db.JobUsage{InputTokens: 2000, OutputTokens: 500}); err != nil {
 		t.Fatalf("UpdateJobUsage: %v", err)
 	}
 	store.Close()
@@ -1362,7 +1362,7 @@ func buildCharts(jobs []db.Job, days int, now time.Time, runtimeByAgent map[stri
 			CreatedAt:        j.CreatedAt,
 		})
 	}
-	return buildChartsFromRows(rows, days, now, runtimeByAgent)
+	return buildChartsAPIFromRows(rows, days, now, runtimeByAgent).toModuleCharts()
 }
 
 type dashboardSyncBuffer struct {

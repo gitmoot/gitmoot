@@ -123,6 +123,8 @@ type DashboardChartJobRow struct {
 	EphemeralRuntime string
 	InputTokens      int
 	OutputTokens     int
+	CacheReadTokens  int
+	CacheWriteTokens int
 	CreatedAt        string
 }
 
@@ -136,11 +138,11 @@ func (s *Store) ListDashboardChartJobs(ctx context.Context) ([]DashboardChartJob
 	out, err := queryList(ctx, s.db, `SELECT j.agent, j.state,
 		`+dashboardRepoSQL("j.repo", "j.payload")+`,
 		`+dashboardPayloadTextSQL("j.payload", "ephemeral.runtime")+`,
-		j.input_tokens, j.output_tokens, j.created_at
+		j.input_tokens, j.output_tokens, j.cache_read_tokens, j.cache_write_tokens, j.created_at
 	FROM jobs j
 	ORDER BY j.id`, nil, func(row rowScanner) (DashboardChartJobRow, error) {
 		var item DashboardChartJobRow
-		err := row.Scan(&item.Agent, &item.State, &item.Repo, &item.EphemeralRuntime, &item.InputTokens, &item.OutputTokens, &item.CreatedAt)
+		err := row.Scan(&item.Agent, &item.State, &item.Repo, &item.EphemeralRuntime, &item.InputTokens, &item.OutputTokens, &item.CacheReadTokens, &item.CacheWriteTokens, &item.CreatedAt)
 		return item, err
 	})
 	return emptyIfNil(out), err
