@@ -2,9 +2,11 @@ package cli
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -19,6 +21,8 @@ import (
 )
 
 type reviewLevelFakeGitHub struct {
+	// title overrides the pull request's title "Change".
+	title    string
 	pullErr  error
 	files    []github.PullRequestFile
 	statuses []github.CommitStatusInput
@@ -77,7 +81,7 @@ func (f *reviewLevelFakeGitHub) GetPullRequest(_ context.Context, _ github.Repos
 	if f.base != "" {
 		base = f.base
 	}
-	return github.PullRequest{Title: "Change", State: state, HeadSHA: head, BaseRef: base}, nil
+	return github.PullRequest{Title: cmp.Or(f.title, "Change"), State: state, HeadSHA: head, BaseRef: base}, nil
 }
 
 func (f *reviewLevelFakeGitHub) ListPullRequestFiles(_ context.Context, _ github.Repository, number int64) ([]github.PullRequestFile, error) {
@@ -108,6 +112,37 @@ type reviewLevelCountingJudge struct{ calls int }
 func (j *reviewLevelCountingJudge) Evaluate(context.Context, jev.Request) (jev.Exchange, error) {
 	j.calls++
 	return jev.Exchange{}, errors.New("not expected")
+}
+
+type reviewLevelRecordingJudge struct{ states []any }
+
+func (j *reviewLevelRecordingJudge) Evaluate(_ context.Context, request jev.Request) (jev.Exchange, error) {
+	j.states = append(j.states, request.State)
+	return jev.Exchange{}, errors.New("recorded")
+}
+
+// The judge is an outside model: no key or password of a pull request reaches
+// it, and the line after a masked one keeps its "+" or "-".
+func TestReviewLevelMasksSecretsForTheJudge(t *testing.T) {
+	gh := &reviewLevelFakeGitHub{title: "rotate token=Uva2023melone", files: []github.PullRequestFile{{Filename: "app/config.go",
+		Patch: "@@ -1,2 +1,3 @@\n-password:\n+  host: db\n+DB_PASSWORD=Pera77melo\n+\tkey := \"sk-abcdefghijklmnopqrstuvwx\"\n retries: 3"}}}
+	stubReviewLevel(t, gh, &reviewLevelCountingJudge{})
+	judge := &reviewLevelRecordingJudge{}
+	newReviewLevelJudge = func(string) reviewlevel.Judge { return judge }
+	var stdout, stderr bytes.Buffer
+	if code := Run([]string{"review", "level", "--repo", "jerryfane/joltra", "--pr", "7", "--home", t.TempDir()}, &stdout, &stderr); code != 0 || len(judge.states) != 1 {
+		t.Fatalf("exit = %d, judge calls = %d, stderr = %s", code, len(judge.states), stderr.String())
+	}
+	state := judge.states[0].(map[string]any)
+	sent := fmt.Sprint(state)
+	for _, secret := range []string{"Uva2023melone", "Pera77melo", "sk-abcdefghijklmnopqrstuvwx"} {
+		if strings.Contains(sent, secret) {
+			t.Errorf("the judge got %s", secret)
+		}
+	}
+	if diff := state["diff"].(string); !strings.Contains(diff, "-password:\n+  host: db\n+DB_PASSWORD=[REDACTED]\n") || !strings.Contains(diff, "\n retries: 3") {
+		t.Errorf("masking changed more than the secrets:\n%s", diff)
+	}
 }
 
 func stubReviewLevel(t *testing.T, gh *reviewLevelFakeGitHub, judge *reviewLevelCountingJudge) {

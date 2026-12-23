@@ -57,6 +57,23 @@ func testClient(endpoint string) *Client {
 	}
 }
 
+// Every request asks for a route that keeps no data (enforced here, not by
+// the callers).
+func TestClientAsksForZeroDataRetention(t *testing.T) {
+	f := newFakeServer(t, func(int) (int, http.Header, string) { return 200, nil, okAnswer })
+	_, err := testClient(f.server.URL).Evaluate(context.Background(), Request{Model: DefaultModel, State: "s", Questions: map[string]Question{"risk": {Type: "noul", Instructions: "i"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sent struct {
+		Model, State string
+		Provider     struct{ ZDR bool }
+	}
+	if err := json.Unmarshal([]byte(f.bodies[0]), &sent); err != nil || !sent.Provider.ZDR || sent.Model != DefaultModel || sent.State != "s" {
+		t.Fatalf("request %s: %v", f.bodies[0], err)
+	}
+}
+
 const okAnswer = `{"model":"typesafe/jev-1.13","answers":{"risk":{"type":"noul","noul":0.12}}}`
 
 func TestClientSendsBearerToSystemOneAndDecodesAnswers(t *testing.T) {
