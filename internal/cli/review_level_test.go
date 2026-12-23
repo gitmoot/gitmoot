@@ -140,7 +140,7 @@ func TestReviewLevelMasksSecretsForTheJudge(t *testing.T) {
 			t.Errorf("the judge got %s", secret)
 		}
 	}
-	if diff := state["diff"].(string); !strings.Contains(diff, "-password:\n+  host: db\n+DB_PASSWORD=[REDACTED]\n") || !strings.Contains(diff, "\n retries: 3") {
+	if diff := state["diff"].(string); !strings.Contains(diff, "-password:\n+  host: db\n+DB_PASSWORD=[REDACTED-1]\n") || !strings.Contains(diff, "\n retries: 3") {
 		t.Errorf("masking changed more than the secrets:\n%s", diff)
 	}
 }

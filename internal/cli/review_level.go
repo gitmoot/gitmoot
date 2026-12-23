@@ -173,7 +173,7 @@ func decideAndPostReviewLevel(ctx context.Context, home string, repo github.Repo
 	if err != nil {
 		return reviewlevel.Decision{}, false, err
 	}
-	input := reviewlevel.Input{Repo: repo.FullName(), PR: pr, Title: workflow.RedactCommentText(pull.Title), HeadSHA: pull.HeadSHA}
+	input := newReviewLevelInput(repo, pr, pull.Title, pull.HeadSHA)
 	// The level and background_paths come from one config snapshot.
 	configured, configuredErr, background, backgroundErr := configuredReviewLevelSettings(home, repo.FullName())
 	if configuredErr != nil {
@@ -443,25 +443,21 @@ func reviewLevelComparisonMoved(before, after github.PullRequest) string {
 	return ""
 }
 
+// newReviewLevelInput starts the judged input of one pull request. Its title
+// is masked here and its patches in reviewLevelFiles, because the judge is an
+// outside model.
+func newReviewLevelInput(repo github.Repository, pr int, title, headSHA string) reviewlevel.Input {
+	return reviewlevel.Input{Repo: repo.FullName(), PR: pr, Title: maskTitleForJudge(title), HeadSHA: headSHA}
+}
+
 // reviewLevelFiles is GitHub's changed files as the level decision reads
-// them, a renamed file's old path included. Keys and passwords are masked,
-// because the judge is an outside model.
+// them, a renamed file's old path included, with secrets masked.
 func reviewLevelFiles(files []github.PullRequestFile) []reviewlevel.File {
 	out := make([]reviewlevel.File, 0, len(files))
 	for _, file := range files {
-		out = append(out, reviewlevel.File{Path: file.Filename, PreviousPath: file.PreviousFilename, Patch: maskPatch(file.Patch)})
+		out = append(out, reviewlevel.File{Path: file.Filename, PreviousPath: file.PreviousFilename, Patch: maskPatchForJudge(file.Filename, file.Patch)})
 	}
 	return out
-}
-
-// maskPatch masks line by line, so a match never eats the "+" or "-" that
-// starts the next line.
-func maskPatch(patch string) string {
-	lines := strings.Split(patch, "\n")
-	for i, line := range lines {
-		lines[i] = workflow.RedactCommentText(line)
-	}
-	return strings.Join(lines, "\n")
 }
 
 // reviewLevelLogName is the file, in the Gitmoot home, that keeps every level
