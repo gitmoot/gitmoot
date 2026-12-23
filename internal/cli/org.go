@@ -1371,6 +1371,12 @@ func runOrgStatus(args []string, stdout, stderr io.Writer) int {
 	return runOrgOverview("status", args, stdout, stderr)
 }
 
+func printOrgChart(stdout io.Writer, rows []orgStatusOutput) {
+	for _, row := range rows {
+		fmt.Fprintf(stdout, "%s%s · %s%s · scope=%s · merge=%s · model=%s · turn=%s/%s · seen=%s%s\n", strings.Repeat("  ", row.Depth), row.Role, row.ProviderState, orgUnavailableFlag(row), strings.Join(row.Scope, ","), dash(row.MergeRule), dash(row.Model), orgTurnText(row.LastTurn), dash(row.LastTurnAge), dash(row.LastSeenAge), orgMissedWakeFlag(row))
+	}
+}
+
 func runOrgOverview(command string, args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("org "+command, flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -1391,6 +1397,24 @@ func runOrgOverview(command string, args []string, stdout, stderr io.Writer) int
 	if err != nil {
 		fmt.Fprintf(stderr, "org %s: %v\n", command, err)
 		return 1
+	}
+	if command == "chart" {
+		if handled, code := withHubClient(*home, "", "org chart", stderr, func(ctx context.Context, client *hubclient.Client, role string) error {
+			var out hubOrgChart
+			if err := client.Do(ctx, http.MethodGet, "/v1/org/chart", role, nil, &out); err != nil {
+				return err
+			}
+			for _, warning := range out.Warnings {
+				fmt.Fprintf(stderr, "org chart: %s\n", warning)
+			}
+			if *jsonOutput {
+				return writeJSON(stdout, out.Roles)
+			}
+			printOrgChart(stdout, out.Roles)
+			return nil
+		}); handled {
+			return code
+		}
 	}
 	store, err := openOrgDatabase(paths)
 	if err != nil {
@@ -1433,9 +1457,7 @@ func runOrgOverview(command string, args []string, stdout, stderr io.Writer) int
 		return 0
 	}
 	if command == "chart" {
-		for _, row := range rows {
-			fmt.Fprintf(stdout, "%s%s · %s%s · scope=%s · merge=%s · model=%s · turn=%s/%s · seen=%s%s\n", strings.Repeat("  ", row.Depth), row.Role, row.ProviderState, orgUnavailableFlag(row), strings.Join(row.Scope, ","), dash(row.MergeRule), dash(row.Model), orgTurnText(row.LastTurn), dash(row.LastTurnAge), dash(row.LastSeenAge), orgMissedWakeFlag(row))
-		}
+		printOrgChart(stdout, rows)
 		return 0
 	}
 	fmt.Fprintln(stdout, "ROLE\tSTATE\tTURN\tTURN AGE\tLAST SEEN\tAGE\tLAST COMMAND\tDETAIL\tRECYCLE")

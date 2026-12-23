@@ -74,10 +74,18 @@ with 403 naming the group.
 | `org` | `/v1/org/...` |
 | `tasks` | `/v1/tasks`, `/v1/tasks/...` |
 | `reviews` | `/v1/reviews`, `/v1/reviews/...` |
+| `campaigns` | `/v1/campaigns`, `/v1/notes`, `/v1/notes/...` |
 
 - The default is `["messages", "notifications"]`: messaging, plus the claims a
   remote seat needs to receive its own mail. `allow = []` leaves only
   `/v1/whoami`.
+- One machine can have its own list. It replaces `[hub] allow` for that machine
+  only, so one machine can get more, or less, than the others:
+
+  ```toml
+  [hub.machines.mac-studio]   # the NAME given to `hub machine add`
+  allow = ["messages", "notifications", "org", "reviews", "campaigns"]
+  ```
 - `/v1/whoami` is always served and reports the allowed groups.
 - A path that belongs to no group gets 404.
 - A path that is not clean, or contains any percent-escape, gets 400, so no
@@ -93,14 +101,33 @@ with 403 naming the group.
 | `POST /v1/messages` `{"to", "body", "campaign"?, "urgent"?}` | `message send TO BODY [--campaign ID] [--urgent]` |
 | `POST /v1/messages/{id}/reply` `{"body", "urgent"?}` | `message reply ID BODY [--urgent]` |
 | `GET /v1/org/brief` | `org brief --role <caller's role>` (presence noted as `org brief (hub: MACHINE)`) |
+| `GET /v1/org/chart` | `org chart`; returns `{"roles", "warnings"}` |
 | `GET /v1/tasks?ref=REF&repo=OWNER/REPO` | `pr show REF [--repo]` |
 | `POST /v1/reviews/level` `{"repo", "pr"}` | `review level`; returns `{"decision", "gate", "warnings"}`, where `gate` is `{"passed", "reason"}` for `--gate` |
 | `POST /v1/reviews` `{"repo", "pr", "head_sha"?, "message", "purpose"?, "reviewer"?, "model"?, "post_merge"?, "no_execution"?}` | `review request --org-role <caller's role>`; returns `{"review", "warnings"}` |
+| `GET /v1/reviews/status?repo=OWNER/REPO&pr=N` | `review status --repo OWNER/REPO --pr N --json` |
+| `GET /v1/campaigns?label=LABEL&limit=N` | `campaign show LABEL` (default 100 entries, 0 for all); returns `{"campaign", "hidden"}` |
+| `GET /v1/notes/{id}` | `note show ID` |
+| `POST /v1/notes` `{"campaign", "body", "repo", "author"?}` | `note add CAMPAIGN BODY --repo OWNER/REPO` |
 | `POST /v1/notifications/claim` `{"runtime", "event"}` | `message pending --claim --hook EVENT --runtime claude\|codex` for the caller's role; returns `{"hook_output"}` (null when nothing is pending), the same output a local turn hook prints |
 
 Each endpoint calls the same code as its CLI command, so a remote request is
 checked exactly like a local one. Every write is recorded in `hub_writes` with
 the machine and role that made it.
+
+**Campaigns and notes.** The hub serves a role the notes it wrote, the notes on
+its own `org/ROLE` campaign, and the notes and runs of repositories in its
+scope. A note bound to no repository stays on the hub machine, unless it is one
+of the first two. `campaign show` leaves the other entries out and says how
+many; the description and status are given only when nothing is left out. A
+campaign with nothing for the role is "not found". A new note needs a
+repository in the role's scope and a campaign the role can read that is not
+`done` or `settled`; its author is always the caller's role. No line of it may
+start with `[` and a letter, because such lines are control records.
+Campaigns are registered, described, closed and reopened on the hub machine.
+
+**Org chart.** Every role gets the structure and state of all roles. Pane, last
+command, detail, reasons and alerts are given for the caller's own role only.
 
 The task and review endpoints refuse a repository outside the caller role's
 org `scope`. A review request's `head_sha`, when given, must be the full
@@ -133,8 +160,9 @@ agent = "mac-studio"       # optional: the local omp agent `client deliver` noti
 
 On a client home:
 
-- `message send|reply|inbox|show`, `org brief`, `pr show`, `review level` and
-  `review request` call the hub and print what they print locally. The acting
+- `message send|reply|inbox|show`, `org brief|chart`, `pr show`, `review level`,
+  `review request`, `review status --repo`, `campaign show` and `note add|show`
+  call the hub and print what they print locally. The acting
   role is `--role`, then `GITMOOT_ORG_ROLE`, then `[client] role`; with none,
   the hub uses the machine's only role.
 - `review request` refuses the flags the hub does not take, naming them.

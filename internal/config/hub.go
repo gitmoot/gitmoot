@@ -22,6 +22,17 @@ type HubConfig struct {
 	// Allow are the endpoint groups (HubGroups) remote machines may use.
 	// Absent, it is DefaultHubAllow; `allow = []` leaves only /v1/whoami.
 	Allow []string
+	// MachineAllow replaces Allow for one machine: [hub.machines.NAME] allow,
+	// with the NAME given to `gitmoot hub machine add` (#3278).
+	MachineAllow map[string][]string
+}
+
+// AllowFor returns the endpoint groups machine may use.
+func (c HubConfig) AllowFor(machine string) []string {
+	if allow, ok := c.MachineAllow[machine]; ok {
+		return allow
+	}
+	return c.Allow
 }
 
 // HubGroups are the hub's endpoint groups, in display order:
@@ -31,7 +42,8 @@ type HubConfig struct {
 //	org            /v1/org/...
 //	tasks          /v1/tasks, /v1/tasks/...
 //	reviews        /v1/reviews...
-var HubGroups = []string{"messages", "notifications", "org", "tasks", "reviews"}
+//	campaigns      /v1/campaigns, /v1/notes...
+var HubGroups = []string{"messages", "notifications", "org", "tasks", "reviews", "campaigns"}
 
 // DefaultHubAllow is messaging: sending and reading messages, and the
 // notification claims a remote seat needs to receive its own mail.
@@ -79,16 +91,43 @@ func LoadHubConfig(paths Paths) (HubConfig, error) {
 		return HubConfig{}, err
 	}
 	current := false
+	machine := ""
 	for _, raw := range strings.Split(content, "\n") {
 		line := strings.TrimSpace(stripConfigComment(raw))
 		if line == "" {
 			continue
 		}
 		if section, ok := sectionHeader(line); ok {
-			if section == "" && malformedHeaderTargets(line, "hub") {
+			header := parseTableHeader(line)
+			if (section == "" || header.path == "") && malformedHeaderTargets(line, "hub") {
 				return HubConfig{}, fmt.Errorf("malformed section header %q", line)
 			}
-			current = section == "hub"
+			current, machine = false, ""
+			if len(header.keys) > 0 && header.keys[0] == "hub" {
+				current = len(header.keys) == 1 && !header.array
+				if len(header.keys) == 3 && header.keys[1] == "machines" && !header.array {
+					// Machine names are stored in lower case.
+					machine = strings.ToLower(header.keys[2])
+				}
+				if !current && machine == "" {
+					return HubConfig{}, fmt.Errorf("unknown section %q (want [hub] or [hub.machines.NAME])", line)
+				}
+			}
+			continue
+		}
+		if machine != "" {
+			key, value, _ := strings.Cut(line, "=")
+			if strings.TrimSpace(key) != "allow" {
+				return HubConfig{}, fmt.Errorf("parse [hub.machines.%s]: want allow = [...], got %q", machine, line)
+			}
+			allow, err := parseHubAllow(strings.TrimSpace(value))
+			if err != nil {
+				return HubConfig{}, fmt.Errorf("parse [hub.machines.%s].allow: %w", machine, err)
+			}
+			if cfg.MachineAllow == nil {
+				cfg.MachineAllow = map[string][]string{}
+			}
+			cfg.MachineAllow[machine] = allow
 			continue
 		}
 		if !current {
@@ -115,19 +154,8 @@ func LoadHubConfig(paths Paths) (HubConfig, error) {
 				}
 			}
 		case "allow":
-			allow, err := parseConfigStringArray(value)
-			if err != nil {
+			if cfg.Allow, err = parseHubAllow(value); err != nil {
 				return HubConfig{}, fmt.Errorf("parse [hub].allow: %w", err)
-			}
-			cfg.Allow = make([]string, 0, len(allow))
-			for _, group := range allow {
-				group = strings.ToLower(strings.TrimSpace(group))
-				if !slices.Contains(HubGroups, group) {
-					return HubConfig{}, fmt.Errorf("parse [hub].allow: unknown group %q (want any of %s)", group, strings.Join(HubGroups, ", "))
-				}
-				if !slices.Contains(cfg.Allow, group) {
-					cfg.Allow = append(cfg.Allow, group)
-				}
 			}
 		default:
 			return HubConfig{}, fmt.Errorf("parse [hub]: unknown key %q", key)
@@ -144,6 +172,26 @@ func LoadHubConfig(paths Paths) (HubConfig, error) {
 		return HubConfig{}, errors.New("[hub].advertise needs [hub].listen")
 	}
 	return cfg, nil
+}
+
+// parseHubAllow reads a list of endpoint groups. The result is never nil: an
+// empty list allows nothing.
+func parseHubAllow(value string) ([]string, error) {
+	listed, err := parseConfigStringArray(value)
+	if err != nil {
+		return nil, err
+	}
+	allow := make([]string, 0, len(listed))
+	for _, group := range listed {
+		group = strings.ToLower(strings.TrimSpace(group))
+		if !slices.Contains(HubGroups, group) {
+			return nil, fmt.Errorf("unknown group %q (want any of %s)", group, strings.Join(HubGroups, ", "))
+		}
+		if !slices.Contains(allow, group) {
+			allow = append(allow, group)
+		}
+	}
+	return allow, nil
 }
 
 func isIPAddress(host string) bool {

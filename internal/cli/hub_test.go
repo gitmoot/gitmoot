@@ -34,6 +34,11 @@ func hubTestServer(t *testing.T, home string) string {
 
 func hubTestServerAllow(t *testing.T, home string, allow []string) string {
 	t.Helper()
+	return hubTestServerConfig(t, home, config.HubConfig{Allow: allow})
+}
+
+func hubTestServerConfig(t *testing.T, home string, cfg config.HubConfig) string {
+	t.Helper()
 	paths := config.PathsForHome(home)
 	authority, err := hub.LoadOrCreateAuthority(hub.Dir(paths.Home))
 	if err != nil {
@@ -49,7 +54,7 @@ func hubTestServerAllow(t *testing.T, home string, allow []string) string {
 		t.Fatal(err)
 	}
 	handler := hub.Authenticate(store.ActiveHubMachineByFingerprint, time.Now,
-		[]netip.Prefix{netip.MustParsePrefix("127.0.0.0/8")}, hubAllow(allow, hubAPI(home, paths, store)))
+		[]netip.Prefix{netip.MustParsePrefix("127.0.0.0/8")}, hubAllow(cfg, hubAPI(home, paths, store)))
 	server, err := hub.Serve(listener, authority, []string{"127.0.0.1"}, handler)
 	if err != nil {
 		t.Fatal(err)
@@ -316,6 +321,11 @@ func TestHubDefaultAllowServesMessagingOnly(t *testing.T) {
 		{http.MethodGet, "/v1/tasks?ref=7&repo=gitmoot/implementation", "", "tasks"},
 		{http.MethodPost, "/v1/reviews/level", `{"repo":"gitmoot/implementation","pr":7}`, "reviews"},
 		{http.MethodPost, "/v1/reviews", `{"repo":"gitmoot/implementation","pr":7,"message":"m"}`, "reviews"},
+		{http.MethodGet, "/v1/org/chart", "", "org"},
+		{http.MethodGet, "/v1/reviews/status?repo=gitmoot/implementation&pr=7", "", "reviews"},
+		{http.MethodGet, "/v1/campaigns?label=org/gm-omp-impl", "", "campaigns"},
+		{http.MethodGet, "/v1/notes/1", "", "campaigns"},
+		{http.MethodPost, "/v1/notes", `{"campaign":"org/gm-omp-impl","body":"b","repo":"gitmoot/implementation"}`, "campaigns"},
 	} {
 		status, body := hubCall(t, client, call.method, base+call.path, "", call.body)
 		if status != http.StatusForbidden || !strings.Contains(body, "does not serve "+call.group) {
@@ -346,7 +356,7 @@ func TestHubAllowRefusesARouteInNoGroup(t *testing.T) {
 	mux.HandleFunc("GET /v1/whoami", func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(hubAllowedFrom(r.Context()))
 	})
-	handler := hubAllow(config.HubGroups, mux)
+	handler := hubAllow(config.HubConfig{Allow: config.HubGroups}, mux)
 	recorder := httptest.NewRecorder()
 	handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/v1/admin/config", nil))
 	if reached || recorder.Code != http.StatusNotFound {
@@ -354,7 +364,7 @@ func TestHubAllowRefusesARouteInNoGroup(t *testing.T) {
 	}
 	// whoami needs no group, even with nothing allowed.
 	recorder = httptest.NewRecorder()
-	hubAllow([]string{}, mux).ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/v1/whoami", nil))
+	hubAllow(config.HubConfig{Allow: []string{}}, mux).ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/v1/whoami", nil))
 	if recorder.Code != http.StatusOK || strings.TrimSpace(recorder.Body.String()) != "[]" {
 		t.Fatalf("whoami with allow = []: %d %q", recorder.Code, recorder.Body.String())
 	}
@@ -371,7 +381,7 @@ func TestHubAllowRefusesUncleanPathsBeforeRouting(t *testing.T) {
 		reached := false
 		next := http.HandlerFunc(func(http.ResponseWriter, *http.Request) { reached = true })
 		recorder := httptest.NewRecorder()
-		hubAllow(config.DefaultHubAllow, next).ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, target, nil))
+		hubAllow(config.HubConfig{Allow: config.DefaultHubAllow}, next).ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, target, nil))
 		if reached || recorder.Code != http.StatusBadRequest {
 			t.Errorf("%s: reached=%t status=%d", target, reached, recorder.Code)
 		}

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"slices"
 	"sort"
@@ -1948,6 +1949,16 @@ func runReviewStatus(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	var output reviewStatusOutput
+	handled, code := withHubClient(*home, "", "review status", stderr, func(ctx context.Context, client *hubclient.Client, role string) error {
+		query := url.Values{"repo": {*repoFlag}, "pr": {strconv.Itoa(*pr)}}
+		return client.Do(ctx, http.MethodGet, "/v1/reviews/status?"+query.Encode(), role, nil, &output)
+	})
+	if handled {
+		if code != 0 {
+			return code
+		}
+		return printReviewStatus(output, *jsonOutput, stdout, stderr)
+	}
 	err := withStore(*home, func(store *db.Store) error {
 		ctx := context.Background()
 		execBackend, err := localAgentDispatchExecBackendFor(*home)
@@ -1962,70 +1973,80 @@ func runReviewStatus(args []string, stdout, stderr io.Writer) int {
 		if err != nil {
 			return err
 		}
-		jobs, err := store.ListReviewJobsForPullRequest(ctx, repo.FullName(), *pr)
-		if err != nil {
-			return err
-		}
-		output = reviewStatusOutput{Repo: repo.FullName(), PullRequest: *pr, Gate: reviewGateState(*home, repo.FullName()), Requests: make([]reviewStatusEntry, 0, len(jobs))}
-		policy, policyKnown := reviewStatusPolicy(*home)
-		for _, job := range jobs {
-			entry := reviewStatusEntry{JobID: job.ID, State: job.State, Reviewer: job.Agent, Model: job.Model, UpdatedAt: job.UpdatedAt}
-			if payload, err := workflow.DecodeJobPayload(job); err == nil {
-				entry.HeadSHA = payload.HeadSHA
-				entry.Purpose = payload.ReviewPurpose
-				entry.Requester = payload.ReviewRequester
-				if payload.ReviewScope != nil {
-					entry.Baseline = payload.ReviewScope.PreviousHeadSHA
-				}
-				if payload.Model != "" {
-					entry.Model = payload.Model
-				}
-				entry.Verdict = reviewVerdictDecision(job, payload)
-				if entry.Verdict != "" {
-					entry.Evidence = payload.Result.Evidence
-					entry.Findings = len(payload.Result.Findings)
-					// The policy is resolved for the job's own repository, the
-					// identity the gate and the result writer resolve it for,
-					// not the spelling status was asked with: repository
-					// overrides are case-sensitive and job rows are not.
-					threshold := policy.For(firstNonEmpty(payload.Repo, job.Repo)).BlockingSeverity
-					if effective := workflow.EffectiveReviewDecision(payload.Result, threshold); policyKnown && effective != entry.Verdict {
-						entry.EffectiveVerdict = effective
-						entry.BlockingSeverity = threshold
-						entry.Severity = strings.ToUpper(strings.TrimSpace(payload.Result.Severity))
-						if stamp := payload.Result.RoundCap; stamp != nil {
-							entry.RoundCapped = true
-							entry.StopRound = stamp.Stop > 0
-							entry.Severity = strings.ToUpper(strings.TrimSpace(stamp.Severity))
-						}
-					}
-				}
-			}
-			if reason := loadStuckReason(store, job); reason.Reason != "" {
-				entry.Hold = reason.Reason
-			}
-			if job.State == string(workflow.JobQueued) {
-				events, err := store.ListJobEvents(ctx, job.ID)
-				if err != nil {
-					return err
-				}
-				if window, waiting := reviewChecksWaitFromEvents(events); waiting {
-					max := config.DefaultReviewChecksWaitMax
-					if policyKnown {
-						max = policy.For(firstNonEmpty(job.Repo, output.Repo)).ChecksWaitMax
-					}
-					entry.ChecksWait = newReviewStatusChecksWait(window, max, time.Now().UTC())
-				}
-			}
-			output.Requests = append(output.Requests, entry)
-		}
-		return nil
+		output, err = loadReviewStatus(ctx, *home, store, repo.FullName(), *pr)
+		return err
 	})
 	if err != nil {
 		fmt.Fprintf(stderr, "review status: %v\n", err)
 		return 1
 	}
-	if *jsonOutput {
+	return printReviewStatus(output, *jsonOutput, stdout, stderr)
+}
+
+// loadReviewStatus is what review status prints for one pull request.
+func loadReviewStatus(ctx context.Context, home string, store *db.Store, repo string, pr int) (reviewStatusOutput, error) {
+	jobs, err := store.ListReviewJobsForPullRequest(ctx, repo, pr)
+	if err != nil {
+		return reviewStatusOutput{}, err
+	}
+	output := reviewStatusOutput{Repo: repo, PullRequest: pr, Gate: reviewGateState(home, repo), Requests: make([]reviewStatusEntry, 0, len(jobs))}
+	policy, policyKnown := reviewStatusPolicy(home)
+	for _, job := range jobs {
+		entry := reviewStatusEntry{JobID: job.ID, State: job.State, Reviewer: job.Agent, Model: job.Model, UpdatedAt: job.UpdatedAt}
+		if payload, err := workflow.DecodeJobPayload(job); err == nil {
+			entry.HeadSHA = payload.HeadSHA
+			entry.Purpose = payload.ReviewPurpose
+			entry.Requester = payload.ReviewRequester
+			if payload.ReviewScope != nil {
+				entry.Baseline = payload.ReviewScope.PreviousHeadSHA
+			}
+			if payload.Model != "" {
+				entry.Model = payload.Model
+			}
+			entry.Verdict = reviewVerdictDecision(job, payload)
+			if entry.Verdict != "" {
+				entry.Evidence = payload.Result.Evidence
+				entry.Findings = len(payload.Result.Findings)
+				// The policy is resolved for the job's own repository, the
+				// identity the gate and the result writer resolve it for,
+				// not the spelling status was asked with: repository
+				// overrides are case-sensitive and job rows are not.
+				threshold := policy.For(firstNonEmpty(payload.Repo, job.Repo)).BlockingSeverity
+				if effective := workflow.EffectiveReviewDecision(payload.Result, threshold); policyKnown && effective != entry.Verdict {
+					entry.EffectiveVerdict = effective
+					entry.BlockingSeverity = threshold
+					entry.Severity = strings.ToUpper(strings.TrimSpace(payload.Result.Severity))
+					if stamp := payload.Result.RoundCap; stamp != nil {
+						entry.RoundCapped = true
+						entry.StopRound = stamp.Stop > 0
+						entry.Severity = strings.ToUpper(strings.TrimSpace(stamp.Severity))
+					}
+				}
+			}
+		}
+		if reason := loadStuckReason(store, job); reason.Reason != "" {
+			entry.Hold = reason.Reason
+		}
+		if job.State == string(workflow.JobQueued) {
+			events, err := store.ListJobEvents(ctx, job.ID)
+			if err != nil {
+				return reviewStatusOutput{}, err
+			}
+			if window, waiting := reviewChecksWaitFromEvents(events); waiting {
+				max := config.DefaultReviewChecksWaitMax
+				if policyKnown {
+					max = policy.For(firstNonEmpty(job.Repo, output.Repo)).ChecksWaitMax
+				}
+				entry.ChecksWait = newReviewStatusChecksWait(window, max, time.Now().UTC())
+			}
+		}
+		output.Requests = append(output.Requests, entry)
+	}
+	return output, nil
+}
+
+func printReviewStatus(output reviewStatusOutput, jsonOutput bool, stdout, stderr io.Writer) int {
+	if jsonOutput {
 		if err := writeJSON(stdout, output); err != nil {
 			fmt.Fprintf(stderr, "review status: %v\n", err)
 			return 1
