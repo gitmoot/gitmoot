@@ -1,0 +1,142 @@
+package cli
+
+import (
+	"context"
+	"fmt"
+	"math/rand"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gitmoot/gitmoot/internal/github"
+	"github.com/gitmoot/gitmoot/internal/reviewlevel"
+)
+
+// judgeSecretForms are the ways a secret value stands in a patch; %s is the
+// value.
+var judgeSecretForms = []struct{ file, line string }{
+	{"a.go", "\tpassword := \"%s\""},
+	{"a.go", "\tif password == \"%s\" {"},
+	{"a.go", "\tcfg := Config{User: \"u\", Password: `%s`}"},
+	{"a.go", "\tos.Setenv(\"DB_PASSWORD\", \"%s\")"},
+	{"a.go", "// the admin password: %s"},
+	{"a.ts", "const password: string = \"%s\";"},
+	{"a.ts", "  'password': '%s',"},
+	{"a.ts", "  headers: { Authorization: 'Token %s' },"},
+	{"a.py", "password: str = \"%s\""},
+	{"a.py", "if user.password == \"%s\":"},
+	{"a.py", "login(user, password='%s')"},
+	{"a.rb", "  :password => '%s',"},
+	{"a.sql", "ALTER ROLE app WITH PASSWORD '%s';"},
+	{"a.json", "  \"client_secret\": \"%s\","},
+	{".env", "SECRET_KEY=%s"},
+	{".env", "export API_KEY=%s"},
+	{"a.yaml", "  dbPassword: %s"},
+	{"a.sh", "curl --password %s https://x.example"},
+	{"a.sh", "mysql --api-key=%s"},
+	{"a.conf", "dsn = postgres://app:%s@db/app"},
+	{"a.go", "\tdsn := \"postgres://app:%s@db/app\""},
+	{"README.md", "The staging password: %s works."},
+	{"README.md", "run with `token=%s`"},
+}
+
+// Seeded: every form hides every value, keeps the diff marker, and never
+// panics on a line cut at any point.
+func TestMaskPatchForJudgeHidesEverySecretForm(t *testing.T) {
+	random := rand.New(rand.NewSource(3287))
+	const plain = "abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+	const symbols = plain + "!#%*?-_.+"
+	for i := range 500 {
+		form := judgeSecretForms[i%len(judgeSecretForms)]
+		alphabet := plain
+		if i%2 == 1 {
+			alphabet = symbols
+		}
+		value := []byte{"QXZ"[random.Intn(3)], '7'}
+		for range 6 + random.Intn(40) {
+			value = append(value, alphabet[random.Intn(len(alphabet))])
+		}
+		marker := []string{"+", "-", " "}[random.Intn(3)]
+		line := marker + strings.Replace(form.line, "%s", string(value), 1)
+		got := maskPatchForJudge(form.file, "@@ -1 +1 @@\n"+line+"\n+next")
+		if strings.Contains(got, string(value)) || strings.Contains(got, string(value[:6])) {
+			t.Fatalf("%s: value left in %q (from %q)", form.file, got, line)
+		}
+		if !strings.HasPrefix(got, "@@ -1 +1 @@\n"+marker) || !strings.HasSuffix(got, "\n+next") {
+			t.Fatalf("%s: diff structure changed: %q", form.file, got)
+		}
+		maskPatchForJudge(form.file, line[:random.Intn(len(line)+1)])
+	}
+}
+
+// A plain word is a secret too where the file or the quotes say it is a value.
+func TestMaskPatchForJudgeHidesPlainWordSecrets(t *testing.T) {
+	for _, form := range judgeSecretForms {
+		if strings.Contains(form.line, "Authorization") {
+			continue
+		}
+		if got := maskPatchForJudge(form.file, "+"+strings.Replace(form.line, "%s", "sunflower", 1)); strings.Contains(got, "sunflower") {
+			t.Errorf("%s: %q", form.file, got)
+		}
+	}
+}
+
+func TestMaskPatchForJudgeHidesKeyFormats(t *testing.T) {
+	body := strings.Repeat("MIIEvQIBADANBgkqhkiG9w0BAQEFAASC", 2)
+	for _, secret := range []string{
+		"sk-abcdefghijklmnopqrstuvwx", "sk_live_abcdefghijklmnop1234", "xoxb-1234567890-abcdef", "AKIAABCDEFGHIJKLMNOP",
+		"ghp_abcdefghijklmnopqrstuvwxyz0123456789", "eyJhbGciOi.eyJzdWIiOiIx.c2lnbmF0dXJl", "0f1e2d3c4b5a69788796a5b4c3d2e1f0", body,
+	} {
+		if got := maskPatchForJudge("a.go", "+\tuse(\""+secret+"\")\n+"+secret); strings.Contains(got, secret) {
+			t.Errorf("left in place: %q", got)
+		}
+	}
+	short := "c2hvcnRUYWlsTGluZQ=="
+	pem := "+-----BEGIN RSA PRIVATE KEY-----\n+" + body + "\n+" + short + "\n+-----END RSA PRIVATE KEY-----\n+after"
+	if got := maskPatchForJudge("key.txt", pem); strings.Contains(got, body[:20]) || strings.Contains(got, short) || !strings.HasSuffix(got, "\n+after") {
+		t.Errorf("private key: %q", got)
+	}
+}
+
+// The judge must still see a changed check: calls, names, operators, counts
+// and references are not hidden.
+func TestMaskPatchForJudgeKeepsCodeReadable(t *testing.T) {
+	for _, line := range []struct{ file, text string }{
+		{"a.go", "-\ttoken = validate(raw)"},
+		{"a.go", "+\ttoken = raw"},
+		{"a.go", "+\tif token == \"\" || !verify(ctx, token) {"},
+		{"a.go", "+func (s *Server) checkPassword(user User, password string) error {"},
+		{"a.go", "+\tmaxTokens := 128000"},
+		{"a.go", "+func TestRunDaemonWorkerTickHonorsPerRepoMaxParallel2840(t *testing.T) {"},
+		{"a.go", "+\tif strings.Contains(s, x) { // don't reuse"},
+		{"a.ts", "+  token: string;"},
+		{"a.ts", "+  const token = await session.refresh();"},
+		{"a.yaml", "+  token: ${{ secrets.DEPLOY }}"},
+		{".env", "+TOKEN=$OTHER"},
+	} {
+		if got := maskPatchForJudge(line.file, line.text); got != line.text {
+			t.Errorf("%s: %q became %q", line.file, line.text, got)
+		}
+	}
+	if got := maskPatchForJudge("a.go", "+\ttoken := os.Getenv(\"DEPLOY\")"); got != "+\ttoken := os.Getenv(\"[REDACTED]\")" {
+		t.Errorf("call around a literal: %q", got)
+	}
+}
+
+// The merge gate reaches the judge on its own path; nothing secret goes there
+// either.
+func TestLowRiskReviewLevelMasksSecretsForTheJudge(t *testing.T) {
+	head := strings.Repeat("a", 40)
+	gh := &reviewLevelFakeGitHub{title: "rotate token=Uva2023melone", files: []github.PullRequestFile{{Filename: "app/config.go",
+		Patch: "@@ -1 +1 @@\n+\tpassword := \"Pera77melo\""}}}
+	gh.heads = map[int64]string{7: head}
+	judge := &reviewLevelRecordingJudge{}
+	classify := lowRiskReviewLevel(t.TempDir(), gh, func() reviewlevel.Judge { return judge }, time.Now)
+	_, err := classify(context.Background(), "jerryfane/joltra", 7, head)
+	if len(judge.states) != 1 {
+		t.Fatalf("judge calls = %d, err = %v", len(judge.states), err)
+	}
+	if sent := fmt.Sprint(judge.states[0]); strings.Contains(sent, "Uva2023melone") || strings.Contains(sent, "Pera77melo") || !strings.Contains(sent, "password := ") {
+		t.Fatalf("the judge got %s", sent)
+	}
+}
