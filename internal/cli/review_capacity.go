@@ -45,9 +45,9 @@ func reviewDiskGuardRefusal(evaluation diskGuardEvaluation, sourceOnly bool) err
 // running. Space thresholds (the 10GB floor, the canonical reserve, the 20GB
 // warning band and Janitor's low-space states) decide only whether NEW work
 // may start. Owner policy (#2466/#2479): do not terminate running work for low
-// space. While running, only failed, unknown, stale or mismatched evidence
-// (and, in the monitor, device or policy changes) stops a review. The one
-// exception is the monitor's fallback when Janitor does not answer at all
+// space. While running, only unknown or mismatched evidence (and, in the
+// monitor, device or policy changes) stops a review. When Janitor does not
+// answer or its sample is stale, the monitor falls back to the local guard
 // (janitorUnavailableLocalGuard, #2667): it stops a review only below the
 // local [disk_guard] floor, where it used to stop it unconditionally.
 func (a janitorAdmission) reviewMeasurements(ctx context.Context, store *db.Store, paths config.Paths, repo string, sourceOnly, admitting bool, checkouts ...string) (map[uint64]string, []reviewCapacityMeasurement, error) {
@@ -127,8 +127,8 @@ func (a janitorAdmission) reviewMeasurements(ctx context.Context, store *db.Stor
 			}
 		}
 	}
-	if reason := a.expired(); reason != "" {
-		return nil, nil, janitorSampleStaleError(reason)
+	if err := staleJanitorSample(a.snapshot.validUntil, janitorNow()); err != nil {
+		return nil, nil, err
 	}
 	return devices, measurements, nil
 }
@@ -154,12 +154,20 @@ type janitorSampleStaleError string
 
 func (e janitorSampleStaleError) Error() string { return string(e) }
 
+// staleJanitorSample is the error for a sample that expired by now, or nil.
+func staleJanitorSample(validUntil, now time.Time) error {
+	if now.Before(validUntil) {
+		return nil
+	}
+	return janitorSampleStaleError("janitor capacity sample is stale (valid until " + validUntil.UTC().Format(time.RFC3339) + ")")
+}
+
 // janitorUnavailableLocalGuardPhase is logged for each running-review check
-// that Janitor did not answer and no fresh sample covered (#2667).
+// that no fresh Janitor sample covered (#2667).
 const janitorUnavailableLocalGuardPhase = "janitor_unavailable_local_guard"
 
-// janitorUnavailableLocalGuard checks a RUNNING review when Janitor did not
-// answer and no fresh sample remains (#2667). A slow Janitor says nothing about
+// janitorUnavailableLocalGuard checks a RUNNING review when no fresh Janitor
+// sample remains (#2667). A slow Janitor says nothing about
 // the disk, so it never stops a review on its own; gitmoot's own statfs of the
 // configured [disk_guard] floor on the gitmoot home does, when that floor is
 // crossed or cannot be measured. The backing devices are still resolved, so a
@@ -181,7 +189,7 @@ func janitorUnavailableLocalGuard(ctx context.Context, store *db.Store, paths co
 		measurements = []reviewCapacityMeasurement{{homeDevice, evaluation.Path, evaluation.Usage.FreeBytes, evaluation.Policy.MinFreeBytes}}
 	}
 	if !evaluation.allowsDispatch() {
-		return nil, measurements, detail, fmt.Errorf("local disk guard stopped the review while janitor did not answer: %s", evaluation.detail())
+		return nil, measurements, detail, fmt.Errorf("local disk guard stopped the review while janitor gave no fresh sample: %s", evaluation.detail())
 	}
 	return devices, measurements, detail, nil
 }

@@ -4,6 +4,8 @@ package cli
 
 import (
 	"encoding/json"
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/gitmoot/gitmoot/internal/db"
@@ -53,6 +55,14 @@ func TestPostMergeReviewDoesNotWaitForChecks3279(t *testing.T) {
 			f.run(t)
 			if f.backend.provisionCalls != tc.provisions {
 				t.Fatalf("provision calls = %d, want %d", f.backend.provisionCalls, tc.provisions)
+			}
+			events, err := f.store.ListJobEvents(f.ctx, f.job.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			named := strings.Contains(fmt.Sprint(events), "only because remote_require_ci_green cannot be read")
+			if want := name == "merged, that rule unreadable"; named != want {
+				t.Errorf("the wait names the unreadable setting = %v, want %v: %+v", named, want, events)
 			}
 		})
 	}

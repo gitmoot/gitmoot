@@ -631,8 +631,6 @@ func printCampaignNote(stdout io.Writer, note campaignNoteJSON) {
 	writeLine(stdout, "body: %s", terminalSafeWorkflowFullBody(note.Body))
 }
 
-var errCampaignNotRegistered = errors.New("is not registered; use campaign register first")
-
 // addCampaignNote saves a note on a campaign that exists.
 func addCampaignNote(ctx context.Context, store *db.Store, note db.WorkflowNote, meta db.WorkflowMeta) (db.WorkflowNote, error) {
 	exists, err := store.WorkflowExists(ctx, note.WorkflowID)
@@ -640,7 +638,7 @@ func addCampaignNote(ctx context.Context, store *db.Store, note db.WorkflowNote,
 		return db.WorkflowNote{}, err
 	}
 	if !exists {
-		return db.WorkflowNote{}, fmt.Errorf("campaign %q %w", note.WorkflowID, errCampaignNotRegistered)
+		return db.WorkflowNote{}, fmt.Errorf("campaign %q is not registered; use campaign register first", note.WorkflowID)
 	}
 	return store.InsertWorkflowNoteWithMeta(ctx, note, meta)
 }

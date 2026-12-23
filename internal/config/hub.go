@@ -27,12 +27,13 @@ type HubConfig struct {
 	MachineAllow map[string][]string
 }
 
-// AllowFor returns the endpoint groups machine may use.
-func (c HubConfig) AllowFor(machine string) []string {
-	if allow, ok := c.MachineAllow[machine]; ok {
-		return allow
+// AllowFor returns the endpoint groups machine may use, and whether they come
+// from its own list instead of the shared one.
+func (c HubConfig) AllowFor(machine string) (allow []string, own bool) {
+	if allow, own = c.MachineAllow[machine]; own {
+		return allow, true
 	}
-	return c.Allow
+	return c.Allow, false
 }
 
 // HubGroups are the hub's endpoint groups, in display order:
@@ -97,9 +98,9 @@ func LoadHubConfig(paths Paths) (HubConfig, error) {
 		if line == "" {
 			continue
 		}
-		if section, ok := sectionHeader(line); ok {
+		if _, ok := sectionHeader(line); ok {
 			header := parseTableHeader(line)
-			if (section == "" || header.path == "") && malformedHeaderTargets(line, "hub") {
+			if header.malformedTargets("hub") {
 				return HubConfig{}, fmt.Errorf("malformed section header %q", line)
 			}
 			current, machine = false, ""

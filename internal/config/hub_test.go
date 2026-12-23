@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -77,13 +78,19 @@ func TestLoadHubConfigAllow(t *testing.T) {
 	}
 	// One machine's list replaces the shared one, for that machine only (#3278).
 	cfg, err = load("[hub.machines.\"Seat-A\"]\nallow = [\"reviews\"]\n[hub]\nlisten = \"100.106.218.88:7711\"\n[ hub . machines . 'seat-b' ]\nallow = []\n[org]\nallow = 1\n")
-	if err != nil || strings.Join(cfg.AllowFor("seat-a"), ",") != "reviews" || len(cfg.AllowFor("seat-b")) != 0 || strings.Join(cfg.AllowFor("mac"), ",") != "messages,notifications" {
-		t.Fatalf("machine allow: %+v %v", cfg, err)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for machine, want := range map[string]string{"seat-a": "reviews true", "seat-b": " true", "mac": "messages,notifications false"} {
+		allow, own := cfg.AllowFor(machine)
+		if got := fmt.Sprint(strings.Join(allow, ","), " ", own); got != want {
+			t.Errorf("AllowFor(%s) = %q, want %q", machine, got, want)
+		}
 	}
 	for _, broken := range []string{
 		"[hub.machines.seat-a]\nallow = [\"admin\"]\n", "[hub.machines.seat-a]\nalow = []\n", "[hub.machines.seat-a]\nallow\n",
 		"[hub.machine.seat-a]\nallow = []\n", "[hub.machines.]\nallow = []\n", "[hub.machines.seat-a\nallow = []\n",
-		"[[hub.machines.seat-a]]\nallow = []\n", "[hub.machines.seat-a.x]\nallow = []\n", "[[hub]]\nallow = []\n",
+		"[[hub.machines.seat-a]]\nallow = []\n", "[[hub.machines.seat-a]\nallow = []\n", "[hub.machines.seat-a]]\nallow = []\n", "[[hub]\nallow = []\n", "[hub.machines.seat-a.x]\nallow = []\n", "[[hub]]\nallow = []\n",
 	} {
 		if cfg, err := load(broken); err == nil {
 			t.Errorf("%q loaded as %+v, want an error", broken, cfg)

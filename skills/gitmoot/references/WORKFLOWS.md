@@ -81,7 +81,8 @@ A skip added while a review's CI is read also stops that red or pending
 result from failing or holding it. A `--post-merge` review on this route does
 not wait for checks once the pull request is merged at the reviewed head: a
 check that went red there cannot be run again. `remote_require_ci_green = true`
-still holds it.
+still holds it, and so does a value of that setting that cannot be read; the
+wait event then names the setting.
 
 A remote review is stopped at its run deadline: its job timeout, clamped,
 on a provider whose sandboxes have a fixed lifetime, to 5 minutes before the

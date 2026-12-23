@@ -155,7 +155,8 @@ func newPublicDashboardHandler(ds *webDataSource) http.Handler {
 
 // dashboardBodyCapture keeps the full handler's body by reference, so an
 // unchanged cached body is recognizable without comparing its bytes. A handler
-// that writes in parts is only reduced again each time.
+// that writes in parts is only reduced again each time. A handler behind it must
+// not write from a buffer it uses again: the kept body would change with it.
 type dashboardBodyCapture struct {
 	header http.Header
 	status int

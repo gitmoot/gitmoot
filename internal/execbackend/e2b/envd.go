@@ -271,7 +271,7 @@ func (e *Envd) Start(ctx context.Context, request StartRequest) (*Stream, error)
 		}
 		switch {
 		case rejected.readErr != nil:
-			return nil, e.statusError(rejected.status, OperationEnvdStart, e.errorf(rejected.readErr, "envd Start returned HTTP %d and its response could not be read", rejected.status))
+			return nil, e.unreadableError(ctx, rejected.status, OperationEnvdStart, "Start", rejected.readErr)
 		case rejected.oversized:
 			return nil, e.statusError(rejected.status, OperationEnvdStart, e.errorf(nil, "envd Start returned HTTP %d with an oversized response", rejected.status))
 		case rejected.status == http.StatusUnsupportedMediaType:
@@ -422,7 +422,7 @@ func (e *Envd) Upload(ctx context.Context, path string, reader io.Reader) error 
 	defer resp.Body.Close()
 	data, oversized, readErr := readProviderResponseBody(resp.Body)
 	if readErr != nil {
-		return e.statusError(resp.StatusCode, OperationEnvdUpload, e.errorf(readErr, "envd upload returned HTTP %d and its response could not be read", resp.StatusCode))
+		return e.unreadableError(ctx, resp.StatusCode, OperationEnvdUpload, "upload", readErr)
 	}
 	if oversized {
 		return e.statusError(resp.StatusCode, OperationEnvdUpload, e.errorf(nil, "envd upload returned HTTP %d with an oversized response", resp.StatusCode))
@@ -1148,6 +1148,19 @@ func (e *Envd) errorf(cause error, format string, args ...any) error {
 		message: workflow.RedactedStderrTail(message, e.credential.token),
 		match:   contextErrorIdentity(cause),
 	}
+}
+
+// unreadableError is a response whose body could not be read. Once an error
+// status arrived, a body that outlives the client's own bound is the
+// provider's failure: only the caller's own end counts as a cancellation
+// (#3275).
+func (e *Envd) unreadableError(caller context.Context, status int, operation, call string, readErr error) error {
+	err := e.errorf(readErr, "envd %s returned HTTP %d and its response could not be read", call, status)
+	var failure *clientError
+	if status != http.StatusOK && caller.Err() == nil && errors.As(err, &failure) {
+		failure.match = nil
+	}
+	return e.statusError(status, operation, err)
 }
 
 // statusError tags an envd response error with its HTTP status. A read or size

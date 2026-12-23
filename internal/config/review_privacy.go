@@ -135,6 +135,9 @@ func addReviewPrivacy(privacy *ReviewPrivacy, section map[string]any) error {
 					}
 					privacy.MessageFilter = program
 				default:
+					if key := reviewPrivacyKeyOf(name); key != "" {
+						return fmt.Errorf("%q sets nothing: the key is written %s", name, key)
+					}
 					if key := namedReviewPrivacyKey(value); key != "" {
 						return misplacedReviewPrivacyKey(key)
 					}
@@ -157,9 +160,11 @@ func misplacedReviewPrivacyKey(key string) error {
 	return fmt.Errorf("%s is repository-scoped: set it in [repos.\"owner/repo\".review]", key)
 }
 
+// reviewPrivacyKeyOf returns the privacy key that name spells in any letter
+// case.
 func reviewPrivacyKeyOf(name string) string {
 	for _, key := range reviewPrivacyKeys {
-		if strings.TrimSpace(name) == key {
+		if strings.EqualFold(strings.TrimSpace(name), key) {
 			return key
 		}
 	}
@@ -169,7 +174,7 @@ func reviewPrivacyKeyOf(name string) string {
 // namedReviewPrivacyKey returns a privacy key that value holds at any depth.
 func namedReviewPrivacyKey(value any) string {
 	for _, key := range reviewPrivacyKeys {
-		if valueNamesKey(value, key) {
+		if valueHasKey(value, func(name string) bool { return strings.EqualFold(name, key) }) {
 			return key
 		}
 	}

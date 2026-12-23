@@ -174,22 +174,27 @@ func reviewTablesSetKey(items []reviewConfigItem, key string) bool {
 
 // valueNamesKey reports whether key names any table entry inside v.
 func valueNamesKey(v any, key string) bool {
+	return valueHasKey(v, func(k string) bool { return k == key })
+}
+
+// valueHasKey reports whether is accepts the name of any table entry inside v.
+func valueHasKey(v any, is func(string) bool) bool {
 	switch v := v.(type) {
 	case map[string]any:
 		for k, sub := range v {
-			if k == key || valueNamesKey(sub, key) {
+			if is(k) || valueHasKey(sub, is) {
 				return true
 			}
 		}
 	case []map[string]any:
 		for _, sub := range v {
-			if valueNamesKey(sub, key) {
+			if valueHasKey(sub, is) {
 				return true
 			}
 		}
 	case []any:
 		for _, sub := range v {
-			if valueNamesKey(sub, key) {
+			if valueHasKey(sub, is) {
 				return true
 			}
 		}
