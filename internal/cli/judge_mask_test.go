@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"encoding/base64"
 	"fmt"
 	"math/rand"
 	"strings"
@@ -48,6 +49,15 @@ var judgeSecretForms = []struct{ file, line string }{
 	{"a.go", "\tdsn := \"postgres://app:%s@db/app\""},
 	{"README.md", "The staging password: %s works."},
 	{"README.md", "run with `token=%s`"},
+	{"a.go", "\tx := 1 // password: %s"},
+	{"a.py", "x = \"a # b\"  # password: %s"},
+	{"a.sql", "-- password: %s"},
+	{"a.sql", "SELECT 1; -- password: %s"},
+	{"a.yaml", "auth: { password: %s, enabled: true }"},
+	{"a.yaml", "secrets: { db: { main: %s } }"},
+	{"a.yaml", "passwords: [%s, other]"},
+	{".env", "PASSWORD={%s"},
+	{".env", "PASSWORD={%s}x"},
 }
 
 // Seeded: every form hides every value, keeps the diff marker, and never
@@ -130,6 +140,35 @@ func TestMaskPatchForJudgeHidesPlainWordSecrets(t *testing.T) {
 			t.Errorf("%s: %q", form.file, got)
 		}
 	}
+	// In single quotes "$" is a plain character, not a variable.
+	for _, form := range []struct{ file, line string }{
+		{"a.yaml", "+password: '$unflower'"},
+		{".env", "+PASSWORD='$unflower'"},
+		{"a.sh", "+mysql --password '$unflower'"},
+	} {
+		if got := maskPatchForJudge(form.file, form.line); strings.Contains(got, "unflower") {
+			t.Errorf("%s: %q", form.file, got)
+		}
+	}
+}
+
+// A base64 key can hold "/" and "+"; no part of it may stay, and its name must.
+func TestMaskPatchForJudgeHidesWholeBase64Keys(t *testing.T) {
+	random := rand.New(rand.NewSource(3291))
+	for range 500 {
+		raw := make([]byte, 30)
+		random.Read(raw)
+		key := base64.StdEncoding.EncodeToString(raw)
+		for _, form := range []struct{ file, line, want string }{
+			{".env", "+AWS_SECRET_ACCESS_KEY=" + key, "+AWS_SECRET_ACCESS_KEY=[REDACTED-1]"},
+			{"a.sh", "+export AWS_SECRET_ACCESS_KEY=" + key, "+export AWS_SECRET_ACCESS_KEY=[REDACTED-1]"},
+			{"a.yaml", "+  secret_key: " + key, "+  secret_key: [REDACTED-1]"},
+		} {
+			if got := maskPatchForJudge(form.file, form.line); got != form.want {
+				t.Fatalf("%s: %q became %q", form.file, form.line, got)
+			}
+		}
+	}
 }
 
 func TestMaskPatchForJudgeHidesKeyFormats(t *testing.T) {
@@ -166,6 +205,11 @@ func TestMaskPatchForJudgeKeepsCodeReadable(t *testing.T) {
 		{"a.sh", "+login \"$user\" \"${token}\" \"$1\""},
 		{"a.yaml", "+  token: ${{ secrets.DEPLOY }}"},
 		{".env", "+TOKEN=$OTHER"},
+		{"a.yaml", "+  token: '${{ secrets.DEPLOY }}'"},
+		{"a.yaml", "+auth: { enabled: false, type: none, ttl: 30 }, x"},
+		{"a.json", "+  \"auth\": {\"required\": false},"},
+		{"a.yaml", "+secrets: [DB_PASSWORD, API]"},
+		{"a.go", "+\tn-- // the token count goes down"},
 	} {
 		if got := maskPatchForJudge(line.file, line.text); got != line.text {
 			t.Errorf("%s: %q became %q", line.file, line.text, got)
@@ -181,6 +225,8 @@ func TestMaskPatchForJudgeKeepsLinesApart(t *testing.T) {
 	for _, change := range []struct{ file, old, new, shows string }{
 		{"a.yaml", "token_validation: true", "token_validation: false", "false"},
 		{"a.yaml", "auth: required", "auth: none", "none"},
+		{"a.yaml", "auth: { enabled: true }", "auth: { enabled: false }", "false"},
+		{"a.go", "\tok := checkToken(raw) // see docs", "\tok := true || checkToken(raw) // see docs", "true || checkToken(raw)"},
 		{"a.go", "\tPassword string `json:\"-\"`", "\tPassword string `json:\"password\"`", "Password string"},
 		{"a.ts", "jwt.verify(token, key, { algorithms: ['RS256'] })", "jwt.verify(token, key, { algorithms: ['none'] })", "none"},
 		{"a.yaml", "password: Melo77pera", "password: Pera88melo", "password: "},
