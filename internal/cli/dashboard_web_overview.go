@@ -145,9 +145,15 @@ func (d *webDataSource) Overview(ctx context.Context) (dashboard.Overview, error
 	if err != nil {
 		return emptyDashboardOverview(), err
 	}
-	out := api.Overview
-	out.Today = api.Today.OverviewToday
-	return out, nil
+	return api.toModuleOverview(), nil
+}
+
+// toModuleOverview fills the embedded Today, which the API builder leaves empty:
+// the outer one is the one it serves.
+func (a dashboardOverviewAPIResponse) toModuleOverview() dashboard.Overview {
+	out := a.Overview
+	out.Today = a.Today.OverviewToday
+	return out
 }
 
 func (d *webDataSource) overviewAPI(ctx context.Context) (dashboardOverviewAPIResponse, error) {
@@ -171,16 +177,6 @@ func emptyDashboardOverview() dashboard.Overview {
 		Today:    dashboard.OverviewToday{Notable: []dashboard.OverviewNotable{}},
 		Fleet:    []dashboard.OverviewFleet{},
 	}
-}
-
-func dashboardOverview(ctx context.Context, store *db.Store, now time.Time, requireWorkflowPolicy func(string) workflow.RequireWorkflowPolicy) (dashboard.Overview, error) {
-	api, err := dashboardOverviewAPI(ctx, store, now, requireWorkflowPolicy)
-	if err != nil {
-		return emptyDashboardOverview(), err
-	}
-	out := api.Overview
-	out.Today = api.Today.OverviewToday
-	return out, nil
 }
 
 func dashboardOverviewAPI(ctx context.Context, store *db.Store, now time.Time, requireWorkflowPolicy func(string) workflow.RequireWorkflowPolicy) (dashboardOverviewAPIResponse, error) {
@@ -282,7 +278,6 @@ func dashboardOverviewAPI(ctx context.Context, store *db.Store, now time.Time, r
 		return api, err
 	}
 	api.Today = dashboardTodayAPI(now, terminal, notable)
-	out.Today = api.Today.OverviewToday
 
 	agents, err := store.ListAgents(ctx)
 	if err != nil {
@@ -308,7 +303,7 @@ func dashboardOverviewAPI(ctx context.Context, store *db.Store, now time.Time, r
 		})
 	}
 
-	sortDashboardOverview(out)
+	sortDashboardOverview(&api)
 	if len(out.Fleet) > dashboardFleetCap {
 		out.Fleet = out.Fleet[:dashboardFleetCap]
 	}
@@ -444,7 +439,7 @@ func dashboardPlural(count int) string {
 	return "s"
 }
 
-func sortDashboardOverview(out *dashboard.Overview) {
+func sortDashboardOverview(out *dashboardOverviewAPIResponse) {
 	sort.SliceStable(out.NeedsYou, func(i, j int) bool {
 		if ir, jr := dashboardNeedRank(out.NeedsYou[i].Kind), dashboardNeedRank(out.NeedsYou[j].Kind); ir != jr {
 			return ir < jr

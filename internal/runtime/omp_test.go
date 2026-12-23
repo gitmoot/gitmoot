@@ -4208,29 +4208,29 @@ func TestOmpCacheTokensParsedAndSummed(t *testing.T) {
 		}
 	})
 
-	t.Run("otel rollup takes higher cache counts and never undercuts per-message sum", func(t *testing.T) {
-		// Rollup >= summed on input/output, higher on cacheRead, lower on cacheWrite.
-		end := `{"type":"agent_end","messages":[],"telemetry":{"usage":{"inputTokens":10,"outputTokens":750,"cachedInputTokens":150000,"cacheWriteTokens":500,"totalTokens":151260},"stepCount":2}}` + "\n"
-		stdout := ompHeaderLine(ompFixtureSessionID) + msg1 + msg2 + end
-		runner := &fakeRunner{results: []subprocess.Result{{Stdout: stdout}}}
-		res, err := (OmpAdapter{Runner: runner, Dir: "/repo"}).Deliver(context.Background(), ompTestAgent(), Job{Prompt: "work"})
-		if err != nil {
-			t.Fatalf("Deliver error: %v", err)
-		}
-		if res.InputTokens != 10 || res.OutputTokens != 750 || res.CacheReadTokens != 150000 || res.CacheWriteTokens != 1000 {
-			t.Fatalf("rollup usage = (%d, %d, %d, %d), want (10, 750, 150000, 1000)",
-				res.InputTokens, res.OutputTokens, res.CacheReadTokens, res.CacheWriteTokens)
-		}
-
-		// The mirror: lower on cacheRead, higher on cacheWrite.
-		end = `{"type":"agent_end","messages":[],"telemetry":{"usage":{"inputTokens":10,"outputTokens":750,"cachedInputTokens":500,"cacheWriteTokens":2000,"totalTokens":3260},"stepCount":2}}` + "\n"
-		runner = &fakeRunner{results: []subprocess.Result{{Stdout: ompHeaderLine(ompFixtureSessionID) + msg1 + msg2 + end}}}
-		res, err = (OmpAdapter{Runner: runner, Dir: "/repo"}).Deliver(context.Background(), ompTestAgent(), Job{Prompt: "work"})
-		if err != nil {
-			t.Fatalf("Deliver error: %v", err)
-		}
-		if res.CacheReadTokens != 130000 || res.CacheWriteTokens != 2000 {
-			t.Fatalf("mirrored rollup cache = (%d, %d), want (130000, 2000)", res.CacheReadTokens, res.CacheWriteTokens)
-		}
-	})
+	// The rollup's inputTokens includes both cache counts; the stored input does
+	// not. A rollup below the messages on any count covers less than the run.
+	for _, test := range []struct {
+		name                     string
+		input, output, read, set int
+		want                     [4]int
+	}{
+		{"rollup covers more", 151510, 750, 150000, 1500, [4]int{10, 750, 150000, 1500}},
+		{"rollup equals the messages", 131007, 700, 130000, 1000, [4]int{7, 700, 130000, 1000}},
+		{"rollup below on cache read", 3000, 750, 500, 2000, [4]int{7, 700, 130000, 1000}},
+		{"rollup below on cache write", 150600, 750, 150000, 500, [4]int{7, 700, 130000, 1000}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			end := fmt.Sprintf(`{"type":"agent_end","messages":[],"telemetry":{"usage":{"inputTokens":%d,"outputTokens":%d,"cachedInputTokens":%d,"cacheWriteTokens":%d},"stepCount":2}}`,
+				test.input, test.output, test.read, test.set) + "\n"
+			runner := &fakeRunner{results: []subprocess.Result{{Stdout: ompHeaderLine(ompFixtureSessionID) + msg1 + msg2 + end}}}
+			res, err := (OmpAdapter{Runner: runner, Dir: "/repo"}).Deliver(context.Background(), ompTestAgent(), Job{Prompt: "work"})
+			if err != nil {
+				t.Fatalf("Deliver error: %v", err)
+			}
+			if got := [4]int{res.InputTokens, res.OutputTokens, res.CacheReadTokens, res.CacheWriteTokens}; got != test.want {
+				t.Fatalf("usage = %v, want %v", got, test.want)
+			}
+		})
+	}
 }

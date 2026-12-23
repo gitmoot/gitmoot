@@ -435,7 +435,7 @@ func (d *webDataSource) overviewJSON(ctx context.Context) ([]byte, error) {
 	if overview.Fleet == nil {
 		overview.Fleet = []dashboard.OverviewFleet{}
 	}
-	sortDashboardOverview(&overview.Overview)
+	sortDashboardOverview(&overview)
 	if len(overview.Today.Notable) > 5 {
 		overview.Today.Notable = overview.Today.Notable[:5]
 	}

@@ -1362,7 +1362,7 @@ func buildCharts(jobs []db.Job, days int, now time.Time, runtimeByAgent map[stri
 			CreatedAt:        j.CreatedAt,
 		})
 	}
-	return buildChartsFromRows(rows, days, now, runtimeByAgent)
+	return buildChartsAPIFromRows(rows, days, now, runtimeByAgent).toModuleCharts()
 }
 
 type dashboardSyncBuffer struct {

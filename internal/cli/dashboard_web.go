@@ -245,42 +245,13 @@ func (d *webDataSource) handleWorkflowAPI(w http.ResponseWriter, r *http.Request
 		http.Error(w, "missing campaign label", http.StatusBadRequest)
 		return
 	}
-	view, err := d.Workflow(r.Context(), label, dashboard.WorkflowQuery{
+	view, err := d.workflowAPI(r.Context(), label, dashboard.WorkflowQuery{
 		RunCursor:  r.URL.Query().Get("rootCursor"),
 		NoteCursor: r.URL.Query().Get("noteCursor"),
 		MaxRuns:    dashboardAPIWorkflowLimit(r.URL.Query().Get("maxRoots"), dashboardWorkflowMaxRuns),
 		MaxNotes:   dashboardAPIWorkflowLimit(r.URL.Query().Get("maxNotes"), dashboardWorkflowMaxNotes),
 	})
-	if err != nil {
-		d.writeDashboardAPIJSON(w, nil, err)
-		return
-	}
-	var (
-		meta    db.WorkflowMeta
-		summary db.WorkflowSummary
-	)
-	err = withStore(d.home, func(store *db.Store) error {
-		var err error
-		summary, err = store.WorkflowSummary(r.Context(), label)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return err
-		}
-		meta, err = store.GetWorkflowMeta(r.Context(), label)
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil
-		}
-		return err
-	})
-	d.writeDashboardAPIJSON(w, dashboardWorkflowAPIView{
-		WorkflowView: view,
-		Summary: dashboardWorkflowSummaryAPI{
-			WorkflowSummary:  view.Summary,
-			CacheReadTokens:  summary.CacheReadTokens,
-			CacheWriteTokens: summary.CacheWriteTokens,
-		},
-		Description: workflowDisplayDescription(label, meta.Description),
-		Status:      meta.Status,
-	}, err)
+	d.writeDashboardAPIJSON(w, view, err)
 }
 
 func dashboardAPIWorkflowLimit(raw string, cap int) int {
@@ -443,10 +414,16 @@ const (
 // journal. Jobs are payload-scoped by the indexed workflow_id projection; run
 // pagination is applied only after complete trees have been assembled.
 func (d *webDataSource) Workflow(ctx context.Context, label string, q dashboard.WorkflowQuery) (dashboard.WorkflowView, error) {
-	out := dashboard.WorkflowView{Runs: []dashboard.WorkflowRun{}, Notes: []dashboard.WorkflowNoteView{}}
+	api, err := d.workflowAPI(ctx, label, q)
+	return api.WorkflowView, err
+}
+
+func (d *webDataSource) workflowAPI(ctx context.Context, label string, q dashboard.WorkflowQuery) (dashboardWorkflowAPIView, error) {
+	api := dashboardWorkflowAPIView{WorkflowView: dashboard.WorkflowView{Runs: []dashboard.WorkflowRun{}, Notes: []dashboard.WorkflowNoteView{}}}
+	out := &api.WorkflowView
 	label = strings.TrimSpace(label)
 	if label == "" {
-		return out, dashboard.ErrWorkflowNotFound
+		return api, dashboard.ErrWorkflowNotFound
 	}
 	q.MaxRuns = cappedWorkflowLimit(q.MaxRuns, dashboardWorkflowMaxRuns)
 	q.MaxNotes = cappedWorkflowLimit(q.MaxNotes, dashboardWorkflowMaxNotes)
@@ -484,6 +461,10 @@ func (d *webDataSource) Workflow(ctx context.Context, label string, q dashboard.
 		out.State, out.StalledForS = deriveDashboardWorkflowState(now, dashboardActivityFromSummary(summary, out.Summary.LastAt), meta.Status)
 		description := workflowDisplayDescription(label, meta.Description)
 		out.Summary.Summary = firstNonEmpty(meta.Summary, description)
+		api.Description, api.Status = description, meta.Status
+		api.Summary = dashboardWorkflowSummaryAPI{
+			WorkflowSummary: out.Summary, CacheReadTokens: summary.CacheReadTokens, CacheWriteTokens: summary.CacheWriteTokens,
+		}
 		author := strings.TrimSpace(meta.Author)
 		if author == "" {
 			author = strings.TrimSpace(summary.LastHumanAuthor)
@@ -523,7 +504,7 @@ func (d *webDataSource) Workflow(ctx context.Context, label string, q dashboard.
 		out.Truncated = out.NextRunCursor != "" || out.NextNoteCursor != ""
 		return nil
 	})
-	return out, err
+	return api, err
 }
 
 // The dashboard module has no separate resume-command field. Its workflow
@@ -1076,15 +1057,6 @@ func dashboardGalaxySince(rng dashboard.GraphRange, now time.Time) string {
 	}
 }
 
-// Graph returns the "galaxy" graph: a union of every job created within rng
-// across every run, plus synthetic repo/agent hub nodes that cluster the jobs.
-// Links are delegation parentage, a per-parent-group sibling mesh (the density
-// lever, capped so one huge fan-out can't dominate), and job->repo / job->agent
-// spokes. A non-empty repo scopes the visible jobs (and their hubs) to that
-// repository; Repos always lists every repo in the range so the UI filter
-// dropdown stays complete. Jobs are read without their payload: repo is the
-// denormalized column and the title fields are projected in SQL. Read-only;
-// output is sorted for determinism.
 type dashboardGraphNodeAPI struct {
 	dashboard.GraphNode
 	CacheReadTokens  int `json:"cacheReadTokens,omitempty"`
@@ -1098,6 +1070,15 @@ type dashboardGraphAPIResponse struct {
 	Truncated *dashboard.GraphTruncation `json:"truncated,omitempty"`
 }
 
+// Graph returns the "galaxy" graph: a union of every job created within rng
+// across every run, plus synthetic repo/agent hub nodes that cluster the jobs.
+// Links are delegation parentage, a per-parent-group sibling mesh (the density
+// lever, capped so one huge fan-out can't dominate), and job->repo / job->agent
+// spokes. A non-empty repo scopes the visible jobs (and their hubs) to that
+// repository; Repos always lists every repo in the range so the UI filter
+// dropdown stays complete. Jobs are read without their payload: repo is the
+// denormalized column and the title fields are projected in SQL. Read-only;
+// output is sorted for determinism.
 func (d *webDataSource) Graph(ctx context.Context, repo string, rng dashboard.GraphRange) (dashboard.Graph, error) {
 	api, err := d.graphAPI(ctx, repo, rng)
 	if err != nil {
@@ -1367,12 +1348,6 @@ func sortedSetKeys(set map[string]bool) []string {
 	return out
 }
 
-// Charts returns the per-day time series plus top-agent/top-repo/totals
-// breakdowns for the Charts page. It is a single read-only ListJobs pass handed
-// to buildCharts: each job buckets into its CreatedAt UTC day, states map via
-// mapNodeState, and InputTokens/OutputTokens sum into that day's bucket. days
-// selects the window (7/30/90 => the last N days ending today UTC; 0 => the full
-// earliest..latest history envelope) which buildCharts zero-fills continuously.
 type dashboardChartDayAPI struct {
 	dashboard.ChartDay
 	CacheReadTokens  int `json:"cacheReadTokens"`
@@ -1392,6 +1367,12 @@ type dashboardChartsAPIResponse struct {
 	Totals dashboardChartTotalsAPI `json:"totals"`
 }
 
+// Charts returns the per-day time series plus top-agent/top-repo/totals
+// breakdowns for the Charts page. It is a single read-only ListJobs pass handed
+// to buildCharts: each job buckets into its CreatedAt UTC day, states map via
+// mapNodeState, and the token counts sum into that day's bucket. days
+// selects the window (7/30/90 => the last N days ending today UTC; 0 => the full
+// earliest..latest history envelope) which buildCharts zero-fills continuously.
 func (d *webDataSource) Charts(ctx context.Context, days int) (dashboard.Charts, error) {
 	api, err := d.chartsAPI(ctx, days)
 	if err != nil {
@@ -1425,16 +1406,12 @@ func (d *webDataSource) chartsAPI(ctx context.Context, days int) (dashboardChart
 // return an unbounded leaderboard.
 const chartTopN = 12
 
-// buildChartsFromRows aggregates a payload-slim job slice into the Charts
+// buildChartsAPIFromRows aggregates a payload-slim job slice into the Charts
 // contract: a continuous, zero-filled per-day series (oldest->newest), the
 // top-N agents/repos by job count, and range totals (#3073). It is pure (now
 // and the agent-runtime map are passed in) so it is unit-tested directly. A job
 // with no parseable CreatedAt has no day bucket and is omitted from the
 // series/totals.
-func buildChartsFromRows(jobs []db.DashboardChartJobRow, days int, now time.Time, runtimeByAgent map[string]string) dashboard.Charts {
-	return buildChartsAPIFromRows(jobs, days, now, runtimeByAgent).toModuleCharts()
-}
-
 func buildChartsAPIFromRows(jobs []db.DashboardChartJobRow, days int, now time.Time, runtimeByAgent map[string]string) dashboardChartsAPIResponse {
 	out := dashboardChartsAPIResponse{Days: []dashboardChartDayAPI{}, Agents: []dashboard.ChartAgent{}, Repos: []dashboard.ChartRepo{}}
 
