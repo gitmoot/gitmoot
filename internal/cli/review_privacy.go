@@ -71,7 +71,7 @@ func applyReviewPrivacy(ctx context.Context, paths config.Paths, repo string, pr
 		Message: fmt.Sprintf("the request text passed %s's message filter: %s", repo, counts)}}, nil
 }
 
-// reviewTextFilter is the engine's FilterReviewText: the same rules, read from
+// reviewTextFilter is the daemon's FilterReviewText: the same rules, read from
 // configFile, for a review that a pull request comment asks for. The caller
 // names the exact file; an empty name means it could not be resolved.
 func reviewTextFilter(configFile string) func(context.Context, string, string) (string, []db.JobEvent, error) {

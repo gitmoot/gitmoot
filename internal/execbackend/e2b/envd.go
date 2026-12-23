@@ -367,47 +367,48 @@ func (e *Envd) openProcessStream(ctx context.Context, method string, frame []byt
 }
 
 const (
-	// envdUploadAttempts bounds how many times Upload sends a rewindable body.
+	// envdUploadAttempts bounds how many times Upload sends a body.
 	envdUploadAttempts = 4
 	// envdUploadRetryDelay is the wait before the second attempt; it grows by
 	// itself with each further one.
 	envdUploadRetryDelay = time.Second
 )
 
+// UploadBody is a body that can be sent more than once: a section, bytes or
+// strings reader. It is always sent whole, whatever was read from it before.
+type UploadBody interface {
+	io.ReaderAt
+	Size() int64
+}
+
 // Upload streams one file into the same user account envd uses for Start.
 //
-// A body Upload can rewind (a section, bytes or strings reader, or a file) is
-// sent again, over a new connection, when an attempt got no answer within the
-// upload timeout, lost its connection, or was answered by a gateway error
-// (#3214, #3215, #3304). An abandoned attempt can still finish writing path
-// later, so a caller that checks the content must check a copy of it. Any other
-// reader is sent once.
-func (e *Envd) Upload(ctx context.Context, path string, reader io.Reader) error {
+// The body is sent again, over a new connection, when an attempt got no answer
+// within the upload timeout, lost its connection, or was answered by a gateway
+// error (#3214, #3215, #3304). An abandoned attempt can still finish writing
+// path later, so a caller that checks the content must check a copy of it.
+func (e *Envd) Upload(ctx context.Context, path string, body UploadBody) error {
 	if e == nil {
 		return errors.New("E2B envd client is nil")
 	}
 	if strings.TrimSpace(path) == "" {
 		return errors.New("E2B envd upload path is required")
 	}
-	if reader == nil {
-		return errors.New("E2B envd upload reader is required")
+	if body == nil {
+		return errors.New("E2B envd upload body is required")
 	}
 	query := url.Values{"path": []string{path}, "username": []string{envdDefaultUser}}
 	endpoint, err := e.endpoint("/files?" + query.Encode())
 	if err != nil {
 		return err
 	}
-	section, rewindable := rewindableBody(reader)
 	for attempt := 1; ; attempt++ {
-		if rewindable {
-			reader = io.NewSectionReader(section, 0, section.Size())
-		}
 		client := e.uploadClient.Load()
 		if client == nil {
 			client = e.httpClient
 		}
-		err := e.uploadOnce(ctx, client, endpoint, reader)
-		if err == nil || !rewindable || attempt == envdUploadAttempts || !resendableUpload(err) {
+		err := e.uploadOnce(ctx, client, endpoint, body)
+		if err == nil || attempt == envdUploadAttempts || !resendableUpload(err) {
 			return err
 		}
 		// The connection may be what failed, and HTTP/2 would send the next
@@ -415,28 +416,26 @@ func (e *Envd) Upload(ctx context.Context, path string, reader io.Reader) error 
 		e.uploadClient.Store(clientWithNewConnections(client))
 		select {
 		case <-ctx.Done():
-			return e.errorf(ctx.Err(), "envd upload stopped before attempt %d: %v", attempt+1, ctx.Err())
+			return e.errorf(ctx.Err(), "envd upload stopped before attempt %d", attempt+1)
 		case <-time.After(time.Duration(attempt) * e.uploadRetryDelay):
 		}
 	}
 }
 
 // uploadOnce sends one upload request.
-func (e *Envd) uploadOnce(ctx context.Context, client *http.Client, endpoint string, reader io.Reader) error {
+func (e *Envd) uploadOnce(ctx context.Context, client *http.Client, endpoint string, body UploadBody) error {
 	// The UPLOAD deadline, not the control-plane one. See DefaultUploadTimeout.
 	requestCtx, cancel := context.WithTimeout(ctx, e.uploadTimeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(requestCtx, http.MethodPost, endpoint, reader)
+	size := body.Size()
+	req, err := http.NewRequestWithContext(requestCtx, http.MethodPost, endpoint, io.NewSectionReader(body, 0, size))
 	if err != nil {
 		return e.errorf(err, "build envd upload request")
 	}
 	// http.NewRequest does not know a section's size or how to rewind it.
-	if section, ok := reader.(*io.SectionReader); ok {
-		size := section.Size()
-		req.ContentLength = size
-		req.GetBody = func() (io.ReadCloser, error) {
-			return io.NopCloser(io.NewSectionReader(section, 0, size)), nil
-		}
+	req.ContentLength = size
+	req.GetBody = func() (io.ReadCloser, error) {
+		return io.NopCloser(io.NewSectionReader(body, 0, size)), nil
 	}
 	e.authenticate(req)
 	req.Header.Set("Content-Type", "application/octet-stream")
@@ -457,30 +456,6 @@ func (e *Envd) uploadOnce(ctx context.Context, client *http.Client, endpoint str
 		return e.statusError(resp.StatusCode, OperationEnvdUpload, e.errorf(nil, "envd upload returned HTTP %d: %s", resp.StatusCode, data))
 	}
 	return nil
-}
-
-// rewindableBody returns what is left of reader as a section that can be read
-// more than once.
-func rewindableBody(reader io.Reader) (*io.SectionReader, bool) {
-	source, ok := reader.(interface {
-		io.ReaderAt
-		io.Seeker
-	})
-	if !ok {
-		return nil, false
-	}
-	start, err := source.Seek(0, io.SeekCurrent)
-	if err != nil {
-		return nil, false
-	}
-	end, err := source.Seek(0, io.SeekEnd)
-	if err != nil {
-		return nil, false
-	}
-	if _, err := source.Seek(start, io.SeekStart); err != nil {
-		return nil, false
-	}
-	return io.NewSectionReader(source, start, end-start), true
 }
 
 // resendableUpload reports a failed attempt that another one may cure: no

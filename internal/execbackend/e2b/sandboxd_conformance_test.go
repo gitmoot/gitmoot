@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 	"testing"
@@ -129,7 +130,11 @@ func TestSandboxdPinnedClientConformance(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		err = envd.Upload(ctx, "/home/user/omp", binary)
+		info, err := binary.Stat()
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = envd.Upload(ctx, "/home/user/omp", io.NewSectionReader(binary, 0, info.Size()))
 		binary.Close()
 		if err != nil {
 			t.Fatalf("upload Linux ARM64 OMP: %v", err)

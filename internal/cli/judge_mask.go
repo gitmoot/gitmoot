@@ -96,6 +96,13 @@ func (m judgeMask) hide(value string) string {
 // judgeEntryEnd lacks the operator of the next entry's key and three brackets.
 const judgeEntryEnd = `^(?:\s*[}\]][}\]\s]*,\s*[{\[]|[}\]\s]*(?:$|\s#|,\s*(?:$|"|[\w.-]+\s*`
 
+const (
+	// judgePhoneGap is what stands between two groups of a phone number: spaces,
+	// also no-break ones, dashes, dots, slashes and brackets.
+	judgePhoneGap = `[ \x{A0}\x{202F}./()\x{2010}-\x{2013}-]{0,3}`
+	judgePhone    = `(?:(?:\+|00)?39` + judgePhoneGap + `)?3\d{2}(?:` + judgePhoneGap + `\d){6,7}|\+[1-9]\d{0,2}(?:` + judgePhoneGap + `\d){7,12}`
+)
+
 const judgeSecretWord = `(?:pass(?:w|phrase|code)|(?:\b|_)pass\b|(?-i:[a-z]Pass)\b|pwd|secret|token|credential|bearer|(?:api|private|access|signing|encryption|auth|service|client)[_-]?key|\bauth(?:orization)?\b)`
 
 var (
@@ -109,13 +116,14 @@ var (
 	judgeMailAddress = regexp.MustCompile(`(?i)[\p{L}\p{N}_.+%-]+(?:@|%40)(?:[\p{L}\p{N}-]+\.)+\p{L}{2,}`)
 	// judgePublicAddress is no person's address: a git remote, an example, a
 	// label in Kotlin (this@Session.close) or an image size (logo@2x.png).
-	judgePublicAddress = regexp.MustCompile(`(?i)^(?:git|this|super|return)@|@(?:[\w-]+\.)*example\.(?:com|org|net)$|@[1-4]x\.\w+$`)
+	judgePublicAddress = regexp.MustCompile(`(?i)^(?:git|this|super|return)@|@(?:[\w-]+\.)*example\.(?:com|org|net)$|@[1-4]x\.(?:png|jpe?g|webp|avif|gif|svg|ico)$`)
 	// judgeTaxCode allows the letters that replace digits in codes that would
 	// otherwise be the same.
 	judgeTaxCode = regexp.MustCompile(`(?i)[A-Z]{6}[0-9LMNP-V]{2}[ABCDEHLMPRST][0-9LMNP-V]{2}[A-Z][0-9LMNP-V]{3}[A-Z]`)
 	// judgePhoneNumber is an Italian mobile number, with or without its prefix,
 	// or any number written with "+" and a country prefix, in any grouping.
-	judgePhoneNumber = regexp.MustCompile(`(?:(?:\+|00)?39[ \x{A0}./()-]{0,3})?3\d{2}(?:[ \x{A0}./()-]{0,3}\d){6,7}|\+[1-9]\d{0,2}(?:[ \x{A0}./()-]{0,3}\d){7,12}`)
+	judgePhoneNumber = regexp.MustCompile(judgePhone)
+	judgePhoneStart  = regexp.MustCompile(`^(?:` + judgePhone + `)`)
 
 	judgeSecretName = regexp.MustCompile(`(?i)` + judgeSecretWord)
 	// judgeAssignment is a secret name, an operator and the start of an unquoted
@@ -259,30 +267,47 @@ func (m judgeMask) personalData(line string) string {
 	var out strings.Builder
 	written := 0
 	digitAt := func(i int) bool { return i >= 0 && i < len(line) && line[i] >= '0' && line[i] <= '9' }
+	// phoneEnd returns where the phone number that starts at start ends, or -1.
+	phoneEnd := func(start int) int {
+		at := judgePhoneStart.FindStringIndex(line[start:])
+		if at == nil {
+			return -1
+		}
+		end := start + at[1]
+		if !digitAt(end) {
+			return end
+		}
+		// The match took digits of the next number: "339 123 456 312".
+		for end > start && digitAt(end-1) {
+			end--
+		}
+		for end > start && !digitAt(end-1) {
+			end--
+		}
+		if again := judgePhoneStart.FindStringIndex(line[start:end]); again != nil && again[1] == end-start {
+			return end
+		}
+		return -1
+	}
 	for from := 0; from < len(line); {
 		at := judgePhoneNumber.FindStringIndex(line[from:])
 		if at == nil {
 			break
 		}
-		start, end := from+at[0], from+at[1]
-		if digitAt(end) {
-			// The match took digits of the next number: "339 123 456 312".
-			short := end
-			for short > start && digitAt(short-1) {
-				short--
-			}
-			for short > start && !digitAt(short-1) {
-				short--
-			}
-			if again := judgePhoneNumber.FindStringIndex(line[start:short]); again != nil && again[0] == 0 && again[1] == short-start {
-				end = short
-			}
-		}
+		start := from + at[0]
+		end := phoneEnd(start)
 		// A part of a longer number, or of its decimals, is not a phone number,
 		// but one can start inside it: "id 345 3331234567".
-		if digitAt(start-1) || digitAt(end) || start > 0 && line[start-1] == '.' && digitAt(start-2) {
+		if end < 0 || digitAt(start-1) || start > 0 && line[start-1] == '.' && digitAt(start-2) {
 			from = start + 1
 			continue
+		}
+		// The match can start at a number before the phone number and end inside
+		// it: "via Roma 312 333 123 4567". Hide both to their end.
+		for next := start + 1; next < end; next++ {
+			if !digitAt(next-1) || line[next] == '+' {
+				end = max(end, phoneEnd(next))
+			}
 		}
 		out.WriteString(line[written:start])
 		out.WriteString(m.hide(line[start:end]))

@@ -192,7 +192,7 @@ func reviewPrivacyKeyOf(name string) string {
 // namedReviewPrivacyKey returns a privacy key that value holds at any depth.
 func namedReviewPrivacyKey(value any) string {
 	for _, key := range reviewPrivacyKeys {
-		if valueHasKey(value, func(name string) bool { return strings.EqualFold(name, key) }) {
+		if valueHasKey(value, func(name string) bool { return reviewPrivacyKeyOf(name) == key }) {
 			return key
 		}
 	}
