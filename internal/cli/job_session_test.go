@@ -278,7 +278,7 @@ func TestJobCloseAndRecordPersistUsageEvidence(t *testing.T) {
 				if err := json.Unmarshal(stdout.Bytes(), &opened); err != nil {
 					t.Fatalf("decode open JSON: %v", err)
 				}
-				if code := Run([]string{"run", "close", opened.JobID, "--home", home, "--decision", "approved", "--model", "reported-model", "--input-tokens", "123", "--output-tokens", "45"}, &bytes.Buffer{}, &stderr); code != 0 {
+				if code := Run([]string{"run", "close", opened.JobID, "--home", home, "--decision", "approved", "--model", "reported-model", "--input-tokens", "123", "--output-tokens", "45", "--cache-read-tokens", "109542", "--cache-write-tokens", "847"}, &bytes.Buffer{}, &stderr); code != 0 {
 					t.Fatalf("job close exit = %d, stderr=%s", code, stderr.String())
 				}
 				return opened.JobID
@@ -289,7 +289,7 @@ func TestJobCloseAndRecordPersistUsageEvidence(t *testing.T) {
 			run: func(t *testing.T, home string) string {
 				t.Helper()
 				var stdout, stderr bytes.Buffer
-				if code := Run([]string{"run", "record", "--home", home, "--implementer", "lead", "--repo", "owner/repo", "--type", "ask", "--decision", "approved", "--model", "reported-model", "--input-tokens", "123", "--output-tokens", "45", "--json"}, &stdout, &stderr); code != 0 {
+				if code := Run([]string{"run", "record", "--home", home, "--implementer", "lead", "--repo", "owner/repo", "--type", "ask", "--decision", "approved", "--model", "reported-model", "--input-tokens", "123", "--output-tokens", "45", "--cache-read-tokens", "109542", "--cache-write-tokens", "847", "--json"}, &stdout, &stderr); code != 0 {
 					t.Fatalf("job record exit = %d, stderr=%s", code, stderr.String())
 				}
 				var recorded jobSessionOutput
@@ -310,8 +310,9 @@ func TestJobCloseAndRecordPersistUsageEvidence(t *testing.T) {
 			if err != nil {
 				t.Fatalf("GetJob returned error: %v", err)
 			}
-			if stored.Model != "reported-model" || stored.InputTokens != 123 || stored.OutputTokens != 45 {
-				t.Fatalf("usage evidence = model %q tokens %d/%d, want reported-model 123/45", stored.Model, stored.InputTokens, stored.OutputTokens)
+			if stored.Model != "reported-model" || stored.InputTokens != 123 || stored.OutputTokens != 45 || stored.CacheReadTokens != 109542 || stored.CacheWriteTokens != 847 {
+				t.Fatalf("usage evidence = model %q tokens %d/%d cache %d/%d, want reported-model 123/45 cache 109542/847",
+					stored.Model, stored.InputTokens, stored.OutputTokens, stored.CacheReadTokens, stored.CacheWriteTokens)
 			}
 		})
 	}
@@ -338,8 +339,9 @@ func TestJobSessionOmittedEvidencePreservesEmptyDefaultsAndEvents(t *testing.T) 
 	if err != nil {
 		t.Fatalf("GetJob returned error: %v", err)
 	}
-	if stored.Model != "" || stored.InputTokens != 0 || stored.OutputTokens != 0 || stored.ParentJobID != "" {
-		t.Fatalf("omitted evidence changed row: model=%q tokens=%d/%d parent=%q", stored.Model, stored.InputTokens, stored.OutputTokens, stored.ParentJobID)
+	if stored.Model != "" || stored.InputTokens != 0 || stored.OutputTokens != 0 || stored.CacheReadTokens != 0 || stored.CacheWriteTokens != 0 || stored.ParentJobID != "" {
+		t.Fatalf("omitted evidence changed row: model=%q tokens=%d/%d cache=%d/%d parent=%q",
+			stored.Model, stored.InputTokens, stored.OutputTokens, stored.CacheReadTokens, stored.CacheWriteTokens, stored.ParentJobID)
 	}
 	events, err := store.ListJobEvents(context.Background(), opened.JobID)
 	if err != nil {

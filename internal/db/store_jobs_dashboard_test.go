@@ -187,7 +187,7 @@ func TestListDashboardChartJobsProjectsRepoEphemeralAndMalformed(t *testing.T) {
 			t.Fatalf("CreateJob(%s): %v", job.ID, err)
 		}
 		if job.InputTokens != 0 || job.OutputTokens != 0 {
-			if err := store.UpdateJobUsage(ctx, job.ID, job.InputTokens, job.OutputTokens); err != nil {
+			if err := store.UpdateJobUsage(ctx, job.ID, JobUsage{InputTokens: job.InputTokens, OutputTokens: job.OutputTokens}); err != nil {
 				t.Fatalf("UpdateJobUsage(%s): %v", job.ID, err)
 			}
 		}

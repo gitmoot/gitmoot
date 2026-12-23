@@ -128,13 +128,37 @@ func dashboardTaskStateRank(state string) int {
 	}
 }
 
+type dashboardOverviewTodayAPI struct {
+	dashboard.OverviewToday
+	CacheReadTokens  int `json:"cache_read_tokens"`
+	CacheWriteTokens int `json:"cache_write_tokens"`
+}
+
+type dashboardOverviewAPIResponse struct {
+	dashboard.Overview
+	Today dashboardOverviewTodayAPI `json:"today"`
+}
+
 // Overview assembles the operator landing page from local summary queries only.
 func (d *webDataSource) Overview(ctx context.Context) (dashboard.Overview, error) {
+	api, err := d.overviewAPI(ctx)
+	if err != nil {
+		return emptyDashboardOverview(), err
+	}
+	out := api.Overview
+	out.Today = api.Today.OverviewToday
+	return out, nil
+}
+
+func (d *webDataSource) overviewAPI(ctx context.Context) (dashboardOverviewAPIResponse, error) {
 	now := time.Now().UTC()
-	out := emptyDashboardOverview()
+	out := dashboardOverviewAPIResponse{
+		Overview: emptyDashboardOverview(),
+		Today:    dashboardOverviewTodayAPI{OverviewToday: dashboard.OverviewToday{Notable: []dashboard.OverviewNotable{}}},
+	}
 	err := withStore(d.home, func(store *db.Store) error {
 		var err error
-		out, err = dashboardOverview(ctx, store, now, requireWorkflowPolicyResolver(d.home))
+		out, err = dashboardOverviewAPI(ctx, store, now, requireWorkflowPolicyResolver(d.home))
 		return err
 	})
 	return out, err
@@ -150,12 +174,26 @@ func emptyDashboardOverview() dashboard.Overview {
 }
 
 func dashboardOverview(ctx context.Context, store *db.Store, now time.Time, requireWorkflowPolicy func(string) workflow.RequireWorkflowPolicy) (dashboard.Overview, error) {
-	out := emptyDashboardOverview()
+	api, err := dashboardOverviewAPI(ctx, store, now, requireWorkflowPolicy)
+	if err != nil {
+		return emptyDashboardOverview(), err
+	}
+	out := api.Overview
+	out.Today = api.Today.OverviewToday
+	return out, nil
+}
+
+func dashboardOverviewAPI(ctx context.Context, store *db.Store, now time.Time, requireWorkflowPolicy func(string) workflow.RequireWorkflowPolicy) (dashboardOverviewAPIResponse, error) {
+	api := dashboardOverviewAPIResponse{
+		Overview: emptyDashboardOverview(),
+		Today:    dashboardOverviewTodayAPI{OverviewToday: dashboard.OverviewToday{Notable: []dashboard.OverviewNotable{}}},
+	}
+	out := &api.Overview
 	cutoff := dashboardSQLiteTime(now.Add(-dashboardTodayWindow))
 
 	tasks, err := dashboardTasks(ctx, store, now)
 	if err != nil {
-		return out, err
+		return api, err
 	}
 	for _, task := range tasks {
 		if task.State != "pr_open" {
@@ -177,7 +215,7 @@ func dashboardOverview(ctx context.Context, store *db.Store, now time.Time, requ
 
 	blocked, err := store.ListDashboardBlockedJobs(ctx)
 	if err != nil {
-		return out, err
+		return api, err
 	}
 	for _, job := range blocked {
 		payload, _ := workflow.ParseJobPayload(job.Payload)
@@ -194,7 +232,7 @@ func dashboardOverview(ctx context.Context, store *db.Store, now time.Time, requ
 
 	workflows, err := dashboardWorkflowEntries(ctx, store, now)
 	if err != nil {
-		return out, err
+		return api, err
 	}
 	for _, item := range workflows {
 		if item.State != "stalled" {
@@ -211,7 +249,7 @@ func dashboardOverview(ctx context.Context, store *db.Store, now time.Time, requ
 
 	jobs, err := store.ListDashboardUnlabeledJobs(ctx, dashboardSQLiteTime(now.Add(-24*time.Hour)))
 	if err != nil {
-		return out, err
+		return api, err
 	}
 	unlabeledCounts := unlabeledJobCounts(jobs, now, unlabeledJobsDoctorThreshold)
 	repos := make([]string, 0, len(unlabeledCounts))
@@ -231,27 +269,28 @@ func dashboardOverview(ctx context.Context, store *db.Store, now time.Time, requ
 
 	active, err := store.ListDashboardActiveJobs(ctx)
 	if err != nil {
-		return out, err
+		return api, err
 	}
 	out.Activity = dashboardActivity(now, active)
 
 	terminal, err := store.ListDashboardTerminalBuckets(ctx, cutoff, dashboardSQLiteTime(now))
 	if err != nil {
-		return out, err
+		return api, err
 	}
 	notable, err := store.ListDashboardNotableJobs(ctx, cutoff, 5)
 	if err != nil {
-		return out, err
+		return api, err
 	}
-	out.Today = dashboardToday(now, terminal, notable)
+	api.Today = dashboardTodayAPI(now, terminal, notable)
+	out.Today = api.Today.OverviewToday
 
 	agents, err := store.ListAgents(ctx)
 	if err != nil {
-		return out, err
+		return api, err
 	}
 	counts, err := store.ListDashboardFleetCounts(ctx, cutoff)
 	if err != nil {
-		return out, err
+		return api, err
 	}
 	countByAgent := make(map[string]db.DashboardFleetCount, len(counts))
 	for _, count := range counts {
@@ -269,12 +308,12 @@ func dashboardOverview(ctx context.Context, store *db.Store, now time.Time, requ
 		})
 	}
 
-	sortDashboardOverview(&out)
+	sortDashboardOverview(out)
 	if len(out.Fleet) > dashboardFleetCap {
 		out.Fleet = out.Fleet[:dashboardFleetCap]
 	}
-	capDashboardNeedsYou(&out)
-	return out, nil
+	capDashboardNeedsYou(out)
+	return api, nil
 }
 
 func dashboardActivity(now time.Time, jobs []db.DashboardJobRow) dashboard.OverviewActivity {
@@ -336,8 +375,8 @@ func dashboardActivity(now time.Time, jobs []db.DashboardJobRow) dashboard.Overv
 	return out
 }
 
-func dashboardToday(now time.Time, terminal []db.DashboardTerminalBucket, notable []db.DashboardJobRow) dashboard.OverviewToday {
-	out := dashboard.OverviewToday{Notable: []dashboard.OverviewNotable{}}
+func dashboardTodayAPI(now time.Time, terminal []db.DashboardTerminalBucket, notable []db.DashboardJobRow) dashboardOverviewTodayAPI {
+	out := dashboardOverviewTodayAPI{OverviewToday: dashboard.OverviewToday{Notable: []dashboard.OverviewNotable{}}}
 	for _, bucket := range terminal {
 		switch bucket.State {
 		case "succeeded":
@@ -349,6 +388,8 @@ func dashboardToday(now time.Time, terminal []db.DashboardTerminalBucket, notabl
 		}
 		out.TokensIn += bucket.InputTokens
 		out.TokensOut += bucket.OutputTokens
+		out.CacheReadTokens += bucket.CacheReadTokens
+		out.CacheWriteTokens += bucket.CacheWriteTokens
 		index := 23 - bucket.AgeHours
 		if index >= 0 && index < len(out.PerHour) {
 			out.PerHour[index] += bucket.Jobs

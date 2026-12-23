@@ -31,7 +31,7 @@ func seedWorkflowJob(t *testing.T, store *Store, id, workflowID, state, repo str
 	if err := store.CreateJob(context.Background(), Job{ID: id, Agent: "worker", Type: "ask", State: state, Payload: payload}); err != nil {
 		t.Fatalf("CreateJob(%s): %v", id, err)
 	}
-	if err := store.UpdateJobUsage(context.Background(), id, in, out); err != nil {
+	if err := store.UpdateJobUsage(context.Background(), id, JobUsage{InputTokens: in, OutputTokens: out}); err != nil {
 		t.Fatalf("UpdateJobUsage(%s): %v", id, err)
 	}
 }

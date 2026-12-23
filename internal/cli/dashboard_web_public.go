@@ -32,21 +32,23 @@ func (d publicDashboardSource) ChangeCursor(ctx context.Context) (string, error)
 }
 
 type publicDashboardRun struct {
-	ID        string              `json:"id"`
-	Title     string              `json:"title"`
-	Agent     string              `json:"reviewer,omitempty"`
-	Runtime   string              `json:"runtime,omitempty"`
-	Repo      string              `json:"repo,omitempty"`
-	Kind      string              `json:"kind,omitempty"`
-	State     dashboard.NodeState `json:"state"`
-	Depth     int                 `json:"depth"`
-	Run       string              `json:"root,omitempty"`
-	PR        int                 `json:"pr,omitempty"`
-	Started   int64               `json:"started,omitempty"`
-	Updated   int64               `json:"updated,omitempty"`
-	Duration  int64               `json:"duration,omitempty"`
-	TokensIn  int                 `json:"tokensIn,omitempty"`
-	TokensOut int                 `json:"tokensOut,omitempty"`
+	ID               string              `json:"id"`
+	Title            string              `json:"title"`
+	Agent            string              `json:"reviewer,omitempty"`
+	Runtime          string              `json:"runtime,omitempty"`
+	Repo             string              `json:"repo,omitempty"`
+	Kind             string              `json:"kind,omitempty"`
+	State            dashboard.NodeState `json:"state"`
+	Depth            int                 `json:"depth"`
+	Run              string              `json:"root,omitempty"`
+	PR               int                 `json:"pr,omitempty"`
+	Started          int64               `json:"started,omitempty"`
+	Updated          int64               `json:"updated,omitempty"`
+	Duration         int64               `json:"duration,omitempty"`
+	TokensIn         int                 `json:"tokensIn,omitempty"`
+	TokensOut        int                 `json:"tokensOut,omitempty"`
+	CacheReadTokens  int                 `json:"cacheReadTokens,omitempty"`
+	CacheWriteTokens int                 `json:"cacheWriteTokens,omitempty"`
 }
 
 type publicDashboardPR struct {
@@ -79,13 +81,15 @@ type publicDashboardOverview struct {
 		Queued int `json:"queued"`
 	} `json:"activity"`
 	Today struct {
-		Completed int     `json:"completed"`
-		Failed    int     `json:"failed"`
-		Cancelled int     `json:"cancelled"`
-		TokensIn  int     `json:"tokens_in"`
-		TokensOut int     `json:"tokens_out"`
-		PerHour   [24]int `json:"per_hour"`
-		Notable   []struct {
+		Completed        int     `json:"completed"`
+		Failed           int     `json:"failed"`
+		Cancelled        int     `json:"cancelled"`
+		TokensIn         int     `json:"tokens_in"`
+		TokensOut        int     `json:"tokens_out"`
+		CacheReadTokens  int     `json:"cache_read_tokens"`
+		CacheWriteTokens int     `json:"cache_write_tokens"`
+		PerHour          [24]int `json:"per_hour"`
+		Notable          []struct {
 			Agent    string `json:"reviewer"`
 			Title    string `json:"title"`
 			Outcome  string `json:"outcome"`
@@ -103,15 +107,17 @@ type publicDashboardOverview struct {
 
 type publicDashboardCharts struct {
 	Days []struct {
-		Date      string `json:"date"`
-		Succeeded int    `json:"succeeded"`
-		Failed    int    `json:"failed"`
-		Cancelled int    `json:"cancelled"`
-		Blocked   int    `json:"blocked"`
-		Queued    int    `json:"queued"`
-		Running   int    `json:"running"`
-		TokensIn  int    `json:"tokensIn"`
-		TokensOut int    `json:"tokensOut"`
+		Date             string `json:"date"`
+		Succeeded        int    `json:"succeeded"`
+		Failed           int    `json:"failed"`
+		Cancelled        int    `json:"cancelled"`
+		Blocked          int    `json:"blocked"`
+		Queued           int    `json:"queued"`
+		Running          int    `json:"running"`
+		TokensIn         int    `json:"tokensIn"`
+		TokensOut        int    `json:"tokensOut"`
+		CacheReadTokens  int    `json:"cacheReadTokens"`
+		CacheWriteTokens int    `json:"cacheWriteTokens"`
 	} `json:"days"`
 	Agents []struct {
 		Name      string `json:"name"`
@@ -124,12 +130,14 @@ type publicDashboardCharts struct {
 		Jobs int    `json:"runs"`
 	} `json:"repos"`
 	Totals struct {
-		Jobs         int `json:"runs"`
-		Succeeded    int `json:"succeeded"`
-		Failed       int `json:"failed"`
-		TokensIn     int `json:"tokensIn"`
-		TokensOut    int `json:"tokensOut"`
-		ActiveAgents int `json:"activeReviewers"`
+		Jobs             int `json:"runs"`
+		Succeeded        int `json:"succeeded"`
+		Failed           int `json:"failed"`
+		TokensIn         int `json:"tokensIn"`
+		TokensOut        int `json:"tokensOut"`
+		CacheReadTokens  int `json:"cacheReadTokens"`
+		CacheWriteTokens int `json:"cacheWriteTokens"`
+		ActiveAgents     int `json:"activeReviewers"`
 	} `json:"totals"`
 }
 

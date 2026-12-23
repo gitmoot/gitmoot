@@ -152,7 +152,7 @@ func TestDashboardOverviewTasksAndWorkflows(t *testing.T) {
 		if err := store.CreateJob(ctx, db.Job{ID: id, Agent: agent, Type: "ask", State: state, Payload: mustJSON(t, payload)}); err != nil {
 			t.Fatalf("CreateJob(%s): %v", id, err)
 		}
-		if err := store.UpdateJobUsage(ctx, id, in, out); err != nil {
+		if err := store.UpdateJobUsage(ctx, id, db.JobUsage{InputTokens: in, OutputTokens: out}); err != nil {
 			t.Fatalf("UpdateJobUsage(%s): %v", id, err)
 		}
 		setJobTimes(t, home, id, stamp(createdAge), stamp(updatedAge))

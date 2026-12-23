@@ -281,9 +281,9 @@ func (s *Store) JobCreatedAt(ctx context.Context, id string) (string, error) {
 }
 
 func (s *Store) GetJob(ctx context.Context, id string) (Job, error) {
-	row := s.db.QueryRowContext(ctx, `SELECT id, agent, type, state, payload, model, parent_job_id, delegation_id, delegation_depth, delegated_by, dispatched_by, workflow_id, root_killed, input_tokens, output_tokens, updated_at, created_at, externally_driven, lifecycle_generation FROM jobs WHERE id = ?`, id)
+	row := s.db.QueryRowContext(ctx, `SELECT id, agent, type, state, payload, model, parent_job_id, delegation_id, delegation_depth, delegated_by, dispatched_by, workflow_id, root_killed, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, updated_at, created_at, externally_driven, lifecycle_generation FROM jobs WHERE id = ?`, id)
 	var job Job
-	if err := row.Scan(&job.ID, &job.Agent, &job.Type, &job.State, &job.Payload, &job.Model, &job.ParentJobID, &job.DelegationID, &job.DelegationDepth, &job.DelegatedBy, &job.DispatchedBy, &job.WorkflowID, &job.RootKilled, &job.InputTokens, &job.OutputTokens, &job.UpdatedAt, &job.CreatedAt, &job.ExternallyDriven, &job.LifecycleGeneration); err != nil {
+	if err := row.Scan(&job.ID, &job.Agent, &job.Type, &job.State, &job.Payload, &job.Model, &job.ParentJobID, &job.DelegationID, &job.DelegationDepth, &job.DelegatedBy, &job.DispatchedBy, &job.WorkflowID, &job.RootKilled, &job.InputTokens, &job.OutputTokens, &job.CacheReadTokens, &job.CacheWriteTokens, &job.UpdatedAt, &job.CreatedAt, &job.ExternallyDriven, &job.LifecycleGeneration); err != nil {
 		return Job{}, err
 	}
 	return job, nil
@@ -584,7 +584,7 @@ func (s *Store) ListJobWorktreeClaims(ctx context.Context) ([]JobWorktreeClaim, 
 // jobColumns is the shared core projection ListJobs and ListJobsByType both
 // read, kept as one const so their SELECT lists and scanJobs order cannot drift.
 // Workflow-only scalar projections are selected by ListJobsByWorkflow.
-const jobColumns = `id, agent, type, state, payload, model, parent_job_id, delegation_id, delegation_depth, delegated_by, dispatched_by, workflow_id, root_killed, input_tokens, output_tokens, updated_at, created_at, externally_driven, lifecycle_generation`
+const jobColumns = `id, agent, type, state, payload, model, parent_job_id, delegation_id, delegation_depth, delegated_by, dispatched_by, workflow_id, root_killed, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, updated_at, created_at, externally_driven, lifecycle_generation`
 
 const listJobsByStateSQL = `SELECT ` + jobColumns + ` FROM jobs WHERE state = ? ORDER BY updated_at, id`
 
@@ -596,7 +596,7 @@ func scanJobs(rows *sql.Rows) ([]Job, error) {
 	var jobs []Job
 	for rows.Next() {
 		var job Job
-		if err := rows.Scan(&job.ID, &job.Agent, &job.Type, &job.State, &job.Payload, &job.Model, &job.ParentJobID, &job.DelegationID, &job.DelegationDepth, &job.DelegatedBy, &job.DispatchedBy, &job.WorkflowID, &job.RootKilled, &job.InputTokens, &job.OutputTokens, &job.UpdatedAt, &job.CreatedAt, &job.ExternallyDriven, &job.LifecycleGeneration); err != nil {
+		if err := rows.Scan(&job.ID, &job.Agent, &job.Type, &job.State, &job.Payload, &job.Model, &job.ParentJobID, &job.DelegationID, &job.DelegationDepth, &job.DelegatedBy, &job.DispatchedBy, &job.WorkflowID, &job.RootKilled, &job.InputTokens, &job.OutputTokens, &job.CacheReadTokens, &job.CacheWriteTokens, &job.UpdatedAt, &job.CreatedAt, &job.ExternallyDriven, &job.LifecycleGeneration); err != nil {
 			return nil, err
 		}
 		jobs = append(jobs, job)
@@ -1198,7 +1198,7 @@ func reviewJobsInTaskScopeSQL(withPullRequest bool) string {
 // id for a stable tree. It selects updated_at like ListJobs so callers can show
 // child age; the idx_jobs_parent_job_id index backs the filter.
 func (s *Store) ListJobsByParent(ctx context.Context, parentJobID string) ([]Job, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, agent, type, state, payload, model, parent_job_id, delegation_id, delegation_depth, delegated_by, root_killed, input_tokens, output_tokens, updated_at, lifecycle_generation
+	rows, err := s.db.QueryContext(ctx, `SELECT id, agent, type, state, payload, model, parent_job_id, delegation_id, delegation_depth, delegated_by, root_killed, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, updated_at, lifecycle_generation
 		FROM jobs WHERE parent_job_id = ? ORDER BY delegation_id, id`, parentJobID)
 	if err != nil {
 		return nil, err
@@ -1208,7 +1208,7 @@ func (s *Store) ListJobsByParent(ctx context.Context, parentJobID string) ([]Job
 	var jobs []Job
 	for rows.Next() {
 		var job Job
-		if err := rows.Scan(&job.ID, &job.Agent, &job.Type, &job.State, &job.Payload, &job.Model, &job.ParentJobID, &job.DelegationID, &job.DelegationDepth, &job.DelegatedBy, &job.RootKilled, &job.InputTokens, &job.OutputTokens, &job.UpdatedAt, &job.LifecycleGeneration); err != nil {
+		if err := rows.Scan(&job.ID, &job.Agent, &job.Type, &job.State, &job.Payload, &job.Model, &job.ParentJobID, &job.DelegationID, &job.DelegationDepth, &job.DelegatedBy, &job.RootKilled, &job.InputTokens, &job.OutputTokens, &job.CacheReadTokens, &job.CacheWriteTokens, &job.UpdatedAt, &job.LifecycleGeneration); err != nil {
 			return nil, err
 		}
 		jobs = append(jobs, job)
@@ -1223,7 +1223,7 @@ func (s *Store) ListJobsByParent(ctx context.Context, parentJobID string) ([]Job
 // idx_jobs_root_id for an indexed lookup instead of a full-table scan that
 // unmarshals every payload. ORDER BY id is deterministic.
 func (s *Store) ListJobsByRoot(ctx context.Context, rootID string) ([]Job, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, agent, type, state, payload, model, parent_job_id, delegation_id, delegation_depth, delegated_by, dispatched_by, root_id, workflow_id, repo, pull_request, root_killed, input_tokens, output_tokens, updated_at, created_at, result_hash
+	rows, err := s.db.QueryContext(ctx, `SELECT id, agent, type, state, payload, model, parent_job_id, delegation_id, delegation_depth, delegated_by, dispatched_by, root_id, workflow_id, repo, pull_request, root_killed, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, updated_at, created_at, result_hash
 		FROM jobs WHERE root_id = ? ORDER BY id`, rootID)
 	if err != nil {
 		return nil, err
@@ -1233,7 +1233,7 @@ func (s *Store) ListJobsByRoot(ctx context.Context, rootID string) ([]Job, error
 	var jobs []Job
 	for rows.Next() {
 		var job Job
-		if err := rows.Scan(&job.ID, &job.Agent, &job.Type, &job.State, &job.Payload, &job.Model, &job.ParentJobID, &job.DelegationID, &job.DelegationDepth, &job.DelegatedBy, &job.DispatchedBy, &job.RootID, &job.WorkflowID, &job.Repo, &job.PullRequest, &job.RootKilled, &job.InputTokens, &job.OutputTokens, &job.UpdatedAt, &job.CreatedAt, &job.ResultHash); err != nil {
+		if err := rows.Scan(&job.ID, &job.Agent, &job.Type, &job.State, &job.Payload, &job.Model, &job.ParentJobID, &job.DelegationID, &job.DelegationDepth, &job.DelegatedBy, &job.DispatchedBy, &job.RootID, &job.WorkflowID, &job.Repo, &job.PullRequest, &job.RootKilled, &job.InputTokens, &job.OutputTokens, &job.CacheReadTokens, &job.CacheWriteTokens, &job.UpdatedAt, &job.CreatedAt, &job.ResultHash); err != nil {
 			return nil, err
 		}
 		jobs = append(jobs, job)
@@ -1287,7 +1287,7 @@ func (s *Store) SumJobTokensByRoot(ctx context.Context, rootID string) (int, err
 // listQueuedJobsForRepoSQL does: today's planner picks it unaided, but with a
 // repo bound idx_jobs_repo is a candidate, and it walks every job the repo has
 // ever had and sorts them.
-const listQueuedJobsSQL = `SELECT id, agent, type, state, payload, model, parent_job_id, delegation_id, delegation_depth, delegated_by, root_killed, input_tokens, output_tokens, repo, pull_request, root_id, lifecycle_generation, created_at, rowid
+const listQueuedJobsSQL = `SELECT id, agent, type, state, payload, model, parent_job_id, delegation_id, delegation_depth, delegated_by, root_killed, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, repo, pull_request, root_id, lifecycle_generation, created_at, rowid
 		FROM jobs INDEXED BY idx_jobs_queued_created
 		WHERE state = 'queued' AND externally_driven = 0
 		AND (? = '' OR repo = ? OR repo = '')
@@ -1334,7 +1334,7 @@ func (s *Store) ListQueuedJobsInScope(ctx context.Context, repo, root string) ([
 	var jobs []Job
 	for rows.Next() {
 		var job Job
-		if err := rows.Scan(&job.ID, &job.Agent, &job.Type, &job.State, &job.Payload, &job.Model, &job.ParentJobID, &job.DelegationID, &job.DelegationDepth, &job.DelegatedBy, &job.RootKilled, &job.InputTokens, &job.OutputTokens, &job.Repo, &job.PullRequest, &job.RootID, &job.LifecycleGeneration, &job.CreatedAt, &job.QueueSeq); err != nil {
+		if err := rows.Scan(&job.ID, &job.Agent, &job.Type, &job.State, &job.Payload, &job.Model, &job.ParentJobID, &job.DelegationID, &job.DelegationDepth, &job.DelegatedBy, &job.RootKilled, &job.InputTokens, &job.OutputTokens, &job.CacheReadTokens, &job.CacheWriteTokens, &job.Repo, &job.PullRequest, &job.RootID, &job.LifecycleGeneration, &job.CreatedAt, &job.QueueSeq); err != nil {
 			return nil, err
 		}
 		jobs = append(jobs, job)
@@ -1466,7 +1466,7 @@ func (s *Store) CountQueuedJobsForRepo(ctx context.Context, repo string) (int, e
 // projected `Gitmoot/Gitmoot` against a daemon registered as `gitmoot/gitmoot` would
 // otherwise be invisible to every poll, forever. It costs nothing here — repo is a
 // residual over the queued rows, not the indexed term.
-const listQueuedJobsForRepoSQL = `SELECT id, agent, type, state, payload, model, parent_job_id, delegation_id, delegation_depth, delegated_by, root_killed, input_tokens, output_tokens, repo, pull_request, lifecycle_generation
+const listQueuedJobsForRepoSQL = `SELECT id, agent, type, state, payload, model, parent_job_id, delegation_id, delegation_depth, delegated_by, root_killed, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, repo, pull_request, lifecycle_generation
 		FROM jobs INDEXED BY idx_jobs_queued_created
 		WHERE state = 'queued' AND externally_driven = 0 AND lower(repo) = lower(?) ORDER BY created_at, rowid`
 
@@ -1496,7 +1496,7 @@ func (s *Store) ListQueuedJobsForRepo(ctx context.Context, repo string) ([]Job, 
 	var jobs []Job
 	for rows.Next() {
 		var job Job
-		if err := rows.Scan(&job.ID, &job.Agent, &job.Type, &job.State, &job.Payload, &job.Model, &job.ParentJobID, &job.DelegationID, &job.DelegationDepth, &job.DelegatedBy, &job.RootKilled, &job.InputTokens, &job.OutputTokens, &job.Repo, &job.PullRequest, &job.LifecycleGeneration); err != nil {
+		if err := rows.Scan(&job.ID, &job.Agent, &job.Type, &job.State, &job.Payload, &job.Model, &job.ParentJobID, &job.DelegationID, &job.DelegationDepth, &job.DelegatedBy, &job.RootKilled, &job.InputTokens, &job.OutputTokens, &job.CacheReadTokens, &job.CacheWriteTokens, &job.Repo, &job.PullRequest, &job.LifecycleGeneration); err != nil {
 			return nil, err
 		}
 		jobs = append(jobs, job)
@@ -1615,7 +1615,7 @@ func (s *Store) ListJobReposSince(ctx context.Context, since time.Time) ([]strin
 // must never time it out and requeue it (which would try to Deliver work the
 // engine never owned). Engine-driven jobs default externally_driven = 0, so their
 // reaping is byte-identical.
-const listRunningJobsUpdatedBeforeSQL = `SELECT id, agent, type, state, payload, model, parent_job_id, delegation_id, delegation_depth, delegated_by, root_killed, input_tokens, output_tokens, created_at, updated_at, repo
+const listRunningJobsUpdatedBeforeSQL = `SELECT id, agent, type, state, payload, model, parent_job_id, delegation_id, delegation_depth, delegated_by, root_killed, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, created_at, updated_at, repo
 		FROM jobs WHERE state = 'running' AND externally_driven = 0 AND updated_at < ? ORDER BY updated_at`
 
 // ListRunningJobsUpdatedBefore returns the running jobs whose updated_at predates
@@ -1640,7 +1640,7 @@ func (s *Store) ListRunningJobsUpdatedBefore(ctx context.Context, before time.Ti
 	var jobs []Job
 	for rows.Next() {
 		var job Job
-		if err := rows.Scan(&job.ID, &job.Agent, &job.Type, &job.State, &job.Payload, &job.Model, &job.ParentJobID, &job.DelegationID, &job.DelegationDepth, &job.DelegatedBy, &job.RootKilled, &job.InputTokens, &job.OutputTokens, &job.CreatedAt, &job.UpdatedAt, &job.Repo); err != nil {
+		if err := rows.Scan(&job.ID, &job.Agent, &job.Type, &job.State, &job.Payload, &job.Model, &job.ParentJobID, &job.DelegationID, &job.DelegationDepth, &job.DelegatedBy, &job.RootKilled, &job.InputTokens, &job.OutputTokens, &job.CacheReadTokens, &job.CacheWriteTokens, &job.CreatedAt, &job.UpdatedAt, &job.Repo); err != nil {
 			return nil, err
 		}
 		jobs = append(jobs, job)
@@ -2179,23 +2179,43 @@ func (s *Store) TransitionJobStatePayloadWithEvent(ctx context.Context, id strin
 
 }
 
+// JobUsage carries per-job token counts for UpdateJobUsage and
+// TransitionJobStatePayloadUsageWithEvent. Negative counts are clamped to 0.
+type JobUsage struct {
+	InputTokens      int
+	OutputTokens     int
+	CacheReadTokens  int
+	CacheWriteTokens int
+}
+
+func clampJobUsage(usage JobUsage) JobUsage {
+	if usage.InputTokens < 0 {
+		usage.InputTokens = 0
+	}
+	if usage.OutputTokens < 0 {
+		usage.OutputTokens = 0
+	}
+	if usage.CacheReadTokens < 0 {
+		usage.CacheReadTokens = 0
+	}
+	if usage.CacheWriteTokens < 0 {
+		usage.CacheWriteTokens = 0
+	}
+	return usage
+}
+
 // TransitionJobStatePayloadUsageWithEvent atomically closes externally driven
 // work with the model and token evidence supplied by its caller. It mirrors
 // TransitionJobStatePayloadWithEvent's state/payload/event behavior while keeping
 // the usage write in the same transaction. Negative token values are clamped to
 // zero defensively; the CLI rejects them before reaching this layer.
-func (s *Store) TransitionJobStatePayloadUsageWithEvent(ctx context.Context, id string, from string, to string, payload string, model string, inputTokens int, outputTokens int, event JobEvent, extraEvents ...JobEvent) (bool, error) {
+func (s *Store) TransitionJobStatePayloadUsageWithEvent(ctx context.Context, id string, from string, to string, payload string, model string, usage JobUsage, event JobEvent, extraEvents ...JobEvent) (bool, error) {
 	ctx, releaseLifecycle, fenceErr := s.AcquireJobLifecycle(ctx)
 	if fenceErr != nil {
 		return false, fenceErr
 	}
 	defer releaseLifecycle()
-	if inputTokens < 0 {
-		inputTokens = 0
-	}
-	if outputTokens < 0 {
-		outputTokens = 0
-	}
+	usage = clampJobUsage(usage)
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return false, err
@@ -2203,8 +2223,8 @@ func (s *Store) TransitionJobStatePayloadUsageWithEvent(ctx context.Context, id 
 	defer tx.Rollback()
 
 	projection := jobProjectionFromPayload(payload)
-	result, err := tx.ExecContext(ctx, `UPDATE jobs SET state = ?, `+bumpLifecycleGenerationSQL+`, payload = ?, payload_rev = payload_rev + 1, model = ?, input_tokens = ?, output_tokens = ?, result_hash = ?, repo = ?, root_id = ?, pull_request = ?, blocker_retry_at = ?, blocker_suggested_action = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND state = ? AND workflow_id = ?`,
-		to, to, payload, strings.TrimSpace(model), inputTokens, outputTokens, jobResultHashFromPayload(payload), projection.Repo, jobRootID(id, projection), projection.PullRequest,
+	result, err := tx.ExecContext(ctx, `UPDATE jobs SET state = ?, `+bumpLifecycleGenerationSQL+`, payload = ?, payload_rev = payload_rev + 1, model = ?, input_tokens = ?, output_tokens = ?, cache_read_tokens = ?, cache_write_tokens = ?, result_hash = ?, repo = ?, root_id = ?, pull_request = ?, blocker_retry_at = ?, blocker_suggested_action = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND state = ? AND workflow_id = ?`,
+		to, to, payload, strings.TrimSpace(model), usage.InputTokens, usage.OutputTokens, usage.CacheReadTokens, usage.CacheWriteTokens, jobResultHashFromPayload(payload), projection.Repo, jobRootID(id, projection), projection.PullRequest,
 		projection.BlockerRetryAt, projection.BlockerSuggestedAction, id, from, projection.WorkflowID)
 	if err != nil {
 		return false, err
@@ -2815,18 +2835,14 @@ func rejectWorkflowIDMismatch(ctx context.Context, q queryRower, id, incoming st
 // below zero (#338 Part B / ruflo design reference #380). It does not touch
 // updated_at: usage is captured at delivery time alongside the existing payload
 // write and is purely additive accounting, not a state transition.
-func (s *Store) UpdateJobUsage(ctx context.Context, id string, inputTokens int, outputTokens int) error {
-	if inputTokens < 0 {
-		inputTokens = 0
-	}
-	if outputTokens < 0 {
-		outputTokens = 0
-	}
+func (s *Store) UpdateJobUsage(ctx context.Context, id string, usage JobUsage) error {
+	usage = clampJobUsage(usage)
 	// Accumulate rather than overwrite: a job can be delivered more than once (a
 	// malformed-output repair retry re-delivers the same job.ID), so each delivery
 	// adds its usage instead of clobbering the prior write. The per-delta clamp to
 	// 0 above keeps the running total monotonic.
-	result, err := s.db.ExecContext(ctx, `UPDATE jobs SET input_tokens = input_tokens + ?, output_tokens = output_tokens + ? WHERE id = ?`, inputTokens, outputTokens, id)
+	result, err := s.db.ExecContext(ctx, `UPDATE jobs SET input_tokens = input_tokens + ?, output_tokens = output_tokens + ?, cache_read_tokens = cache_read_tokens + ?, cache_write_tokens = cache_write_tokens + ? WHERE id = ?`,
+		usage.InputTokens, usage.OutputTokens, usage.CacheReadTokens, usage.CacheWriteTokens, id)
 	if err != nil {
 		return err
 	}

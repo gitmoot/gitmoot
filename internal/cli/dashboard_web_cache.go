@@ -317,12 +317,12 @@ func (d *webDataSource) handleJobs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	body, outcome, err := d.cacheForDashboard().get(r.Context(), "jobs", cursor, dashboardJobsCachePolicy, func(ctx context.Context) ([]byte, error) {
-		jobs, err := d.Jobs(ctx)
+		jobs, err := d.jobAPIEntries(ctx)
 		if err != nil {
 			return nil, err
 		}
 		if jobs == nil {
-			jobs = []dashboard.JobSummary{}
+			jobs = []dashboardJobAPIEntry{}
 		}
 		return marshalDashboardJSON(jobs)
 	})
@@ -339,12 +339,12 @@ func (d *webDataSource) handleCharts(w http.ResponseWriter, r *http.Request) {
 	}
 	key := "charts:" + strconv.Itoa(days)
 	body, outcome, err := d.cacheForDashboard().get(r.Context(), key, cursor, dashboardChartsCachePolicy, func(ctx context.Context) ([]byte, error) {
-		charts, err := d.Charts(ctx, days)
+		charts, err := d.chartsAPI(ctx, days)
 		if err != nil {
 			return nil, err
 		}
 		if charts.Days == nil {
-			charts.Days = []dashboard.ChartDay{}
+			charts.Days = []dashboardChartDayAPI{}
 		}
 		if charts.Agents == nil {
 			charts.Agents = []dashboard.ChartAgent{}
@@ -391,7 +391,7 @@ func (d *webDataSource) handleGraph(w http.ResponseWriter, r *http.Request) {
 		policy.retain = known
 	}
 	body, outcome, err := d.cacheForDashboard().get(r.Context(), "graph:"+string(rng)+":"+repo, cursor, policy, func(ctx context.Context) ([]byte, error) {
-		graph, err := d.Graph(ctx, repo, rng)
+		graph, err := d.graphAPI(ctx, repo, rng)
 		if err != nil {
 			return nil, err
 		}
@@ -412,7 +412,7 @@ func (d *webDataSource) handleOverview(w http.ResponseWriter, r *http.Request) {
 }
 
 func (d *webDataSource) overviewJSON(ctx context.Context) ([]byte, error) {
-	overview, err := d.Overview(ctx)
+	overview, err := d.overviewAPI(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -435,7 +435,7 @@ func (d *webDataSource) overviewJSON(ctx context.Context) ([]byte, error) {
 	if overview.Fleet == nil {
 		overview.Fleet = []dashboard.OverviewFleet{}
 	}
-	sortDashboardOverview(&overview)
+	sortDashboardOverview(&overview.Overview)
 	if len(overview.Today.Notable) > 5 {
 		overview.Today.Notable = overview.Today.Notable[:5]
 	}

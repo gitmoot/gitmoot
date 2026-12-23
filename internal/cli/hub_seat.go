@@ -230,6 +230,8 @@ func hubVisibleCampaign(org config.OrgConfig, roleName string, data workflowShow
 		jobs = append(jobs, job)
 		summary.InputTokens += job.InputTokens
 		summary.OutputTokens += job.OutputTokens
+		summary.CacheReadTokens += job.CacheReadTokens
+		summary.CacheWriteTokens += job.CacheWriteTokens
 		summary.LastAt = max(summary.LastAt, job.UpdatedAt)
 		switch job.State {
 		case string(workflowpkg.JobQueued):

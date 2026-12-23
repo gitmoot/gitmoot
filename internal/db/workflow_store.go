@@ -135,21 +135,23 @@ type WorkflowMeta struct {
 // WorkflowSummary is the indexed jobs aggregate rendered by workflow list/show.
 // Token counts are best-effort because not every runtime reports usage.
 type WorkflowSummary struct {
-	WorkflowID   string `json:"workflow_id"`
-	JobCount     int    `json:"job_count"`
-	Queued       int    `json:"queued"`
-	Running      int    `json:"running"`
-	Succeeded    int    `json:"succeeded"`
-	Failed       int    `json:"failed"`
-	Blocked      int    `json:"blocked"`
-	Cancelled    int    `json:"cancelled"`
-	InputTokens  int    `json:"input_tokens"`
-	OutputTokens int    `json:"output_tokens"`
-	NoteCount    int    `json:"note_count"`
-	FirstAt      string `json:"first_activity"`
-	LastAt       string `json:"last_activity"`
-	LastNote     string `json:"last_note,omitempty"`
-	LastAuthor   string `json:"last_author,omitempty"`
+	WorkflowID       string `json:"workflow_id"`
+	JobCount         int    `json:"job_count"`
+	Queued           int    `json:"queued"`
+	Running          int    `json:"running"`
+	Succeeded        int    `json:"succeeded"`
+	Failed           int    `json:"failed"`
+	Blocked          int    `json:"blocked"`
+	Cancelled        int    `json:"cancelled"`
+	InputTokens      int    `json:"input_tokens"`
+	OutputTokens     int    `json:"output_tokens"`
+	CacheReadTokens  int    `json:"cache_read_tokens"`
+	CacheWriteTokens int    `json:"cache_write_tokens"`
+	NoteCount        int    `json:"note_count"`
+	FirstAt          string `json:"first_activity"`
+	LastAt           string `json:"last_activity"`
+	LastNote         string `json:"last_note,omitempty"`
+	LastAuthor       string `json:"last_author,omitempty"`
 	// LastNote and LastAuthor describe the literal latest journal entry, including
 	// daemon receipts. LastFailureAt/LastHumanNoteAt/LastMergedReceiptAt let the
 	// dashboard apply the acknowledgment rule: daemon lifecycle receipts remain
@@ -182,6 +184,8 @@ const workflowSummarySelectSQL = `WITH job_summary AS (
 		SUM(CASE WHEN j.state = 'cancelled' THEN 1 ELSE 0 END) AS cancelled,
 		COALESCE(SUM(j.input_tokens), 0) AS input_tokens,
 		COALESCE(SUM(j.output_tokens), 0) AS output_tokens,
+		COALESCE(SUM(j.cache_read_tokens), 0) AS cache_read_tokens,
+		COALESCE(SUM(j.cache_write_tokens), 0) AS cache_write_tokens,
 		MIN(j.created_at) AS first_at,
 		MAX(j.updated_at) AS last_at,
 		MAX(CASE WHEN j.state IN ('failed','blocked') THEN j.updated_at END) AS last_failure_at
@@ -219,6 +223,7 @@ SELECT labels.workflow_id,
 	COALESCE(j.job_count, 0), COALESCE(j.queued, 0), COALESCE(j.running, 0),
 	COALESCE(j.succeeded, 0), COALESCE(j.failed, 0), COALESCE(j.blocked, 0),
 	COALESCE(j.cancelled, 0), COALESCE(j.input_tokens, 0), COALESCE(j.output_tokens, 0),
+	COALESCE(j.cache_read_tokens, 0), COALESCE(j.cache_write_tokens, 0),
 	COALESCE(n.note_count, 0),
 	COALESCE(CASE
 		WHEN j.first_at IS NULL THEN n.first_at
@@ -244,7 +249,7 @@ const WorkflowSummarySQL = workflowSummarySelectSQL + `
 WHERE labels.workflow_id = ?`
 
 const ListJobsByWorkflowSQL = `SELECT id, agent, type, state, model, workflow_id, repo, pull_request,
-	blocker_retry_at, blocker_suggested_action, input_tokens, output_tokens, created_at, updated_at
+	blocker_retry_at, blocker_suggested_action, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, created_at, updated_at
 FROM jobs INDEXED BY idx_jobs_workflow_id
 WHERE workflow_id != '' AND workflow_id = ?
 ORDER BY created_at DESC, id DESC LIMIT ?`
@@ -265,7 +270,7 @@ ORDER BY created_at DESC, id DESC LIMIT ?`
 // indexed label instead of materializing payloads globally.
 const ListWorkflowGraphJobsSQL = `SELECT id, agent, type, state, payload, model, parent_job_id,
 	delegation_id, delegation_depth, root_id, workflow_id, input_tokens, output_tokens,
-	created_at, updated_at
+	cache_read_tokens, cache_write_tokens, created_at, updated_at
 FROM jobs INDEXED BY idx_jobs_workflow_id
 WHERE workflow_id != '' AND workflow_id = ?
 ORDER BY created_at, id`
@@ -1463,7 +1468,8 @@ func (s *Store) ListWorkflowSummaries(ctx context.Context) ([]WorkflowSummary, e
 		var item WorkflowSummary
 		if err := rows.Scan(&item.WorkflowID, &item.JobCount, &item.Queued, &item.Running,
 			&item.Succeeded, &item.Failed, &item.Blocked, &item.Cancelled,
-			&item.InputTokens, &item.OutputTokens, &item.NoteCount, &item.FirstAt, &item.LastAt,
+			&item.InputTokens, &item.OutputTokens, &item.CacheReadTokens, &item.CacheWriteTokens,
+			&item.NoteCount, &item.FirstAt, &item.LastAt,
 			&item.LastNote, &item.LastAuthor, &item.LastHumanAuthor, &item.LastFailureAt,
 			&item.LastNoteAt, &item.LastHumanNoteAt, &item.LastMergedReceiptAt); err != nil {
 			return nil, err
@@ -1486,7 +1492,7 @@ func (s *Store) ListJobsByWorkflow(ctx context.Context, workflowID string, limit
 		var job Job
 		if err := rows.Scan(&job.ID, &job.Agent, &job.Type, &job.State, &job.Model, &job.WorkflowID, &job.Repo, &job.PullRequest,
 			&job.BlockerRetryAt, &job.BlockerSuggestedAction,
-			&job.InputTokens, &job.OutputTokens, &job.CreatedAt, &job.UpdatedAt); err != nil {
+			&job.InputTokens, &job.OutputTokens, &job.CacheReadTokens, &job.CacheWriteTokens, &job.CreatedAt, &job.UpdatedAt); err != nil {
 			return nil, err
 		}
 		jobs = append(jobs, job)
@@ -1532,7 +1538,7 @@ func (s *Store) ListWorkflowGraphJobs(ctx context.Context, workflowID string) ([
 		var job Job
 		if err := rows.Scan(&job.ID, &job.Agent, &job.Type, &job.State, &job.Payload, &job.Model,
 			&job.ParentJobID, &job.DelegationID, &job.DelegationDepth, &job.RootID,
-			&job.WorkflowID, &job.InputTokens, &job.OutputTokens, &job.CreatedAt,
+			&job.WorkflowID, &job.InputTokens, &job.OutputTokens, &job.CacheReadTokens, &job.CacheWriteTokens, &job.CreatedAt,
 			&job.UpdatedAt); err != nil {
 			return nil, err
 		}
@@ -1584,7 +1590,8 @@ func (s *Store) WorkflowSummary(ctx context.Context, workflowID string) (Workflo
 	err := s.db.QueryRowContext(ctx, WorkflowSummarySQL, workflowID).Scan(
 		&item.WorkflowID, &item.JobCount, &item.Queued, &item.Running, &item.Succeeded,
 		&item.Failed, &item.Blocked, &item.Cancelled, &item.InputTokens,
-		&item.OutputTokens, &item.NoteCount, &firstAt, &lastAt, &item.LastNote, &item.LastAuthor,
+		&item.OutputTokens, &item.CacheReadTokens, &item.CacheWriteTokens,
+		&item.NoteCount, &firstAt, &lastAt, &item.LastNote, &item.LastAuthor,
 		&item.LastHumanAuthor, &item.LastFailureAt, &item.LastNoteAt, &item.LastHumanNoteAt,
 		&item.LastMergedReceiptAt)
 	if err != nil {

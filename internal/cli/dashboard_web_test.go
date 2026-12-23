@@ -505,7 +505,7 @@ func TestWebDataSourceJobs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	if err := store.UpdateJobUsage(context.Background(), "child-search", 2000, 500); err != nil {
+	if err := store.UpdateJobUsage(context.Background(), "child-search", db.JobUsage{InputTokens: 2000, OutputTokens: 500}); err != nil {
 		t.Fatalf("UpdateJobUsage: %v", err)
 	}
 	store.Close()

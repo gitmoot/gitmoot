@@ -1683,12 +1683,17 @@ func (m Mailbox) deliver(ctx context.Context, adapter DeliveryAdapter, agent run
 		usageCtx, cancel = terminalWriteContext(ctx)
 		defer cancel()
 	}
-	inTok, outTok := result.InputTokens, result.OutputTokens
+	usage := db.JobUsage{
+		InputTokens:      result.InputTokens,
+		OutputTokens:     result.OutputTokens,
+		CacheReadTokens:  result.CacheReadTokens,
+		CacheWriteTokens: result.CacheWriteTokens,
+	}
 	// Only persist when a positive count remains so runtimes that report nothing
 	// (e.g. the shell runtime) or a delta that resolved to 0 leave the columns at
 	// their 0 default rather than taking a no-op write.
-	if inTok > 0 || outTok > 0 {
-		_ = m.store.UpdateJobUsage(usageCtx, job.ID, inTok, outTok)
+	if usage.InputTokens > 0 || usage.OutputTokens > 0 || usage.CacheReadTokens > 0 || usage.CacheWriteTokens > 0 {
+		_ = m.store.UpdateJobUsage(usageCtx, job.ID, usage)
 	}
 	diag := failureDiagnosticsFromSession(result.SessionDiag)
 	if strings.TrimSpace(result.Summary) != "" {

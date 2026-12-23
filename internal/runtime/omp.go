@@ -350,10 +350,12 @@ func (a OmpAdapter) Deliver(ctx context.Context, agent Agent, job Job) (Result, 
 	// reporting 0/0 would hide the most expensive failures from every spend audit.
 	// The usage is whatever the partial stream proved before the process went down.
 	delivered := Result{
-		InputTokens:    usage.InputTokens,
-		OutputTokens:   usage.OutputTokens,
-		PlanMode:       planMode,
-		RequestedModel: effModel,
+		InputTokens:      usage.InputTokens,
+		OutputTokens:     usage.OutputTokens,
+		CacheReadTokens:  usage.CacheReadTokens,
+		CacheWriteTokens: usage.CacheWriteTokens,
+		PlanMode:         planMode,
+		RequestedModel:   effModel,
 	}
 	if err != nil {
 		if strings.TrimSpace(result.Stderr) == "" && parseErr != nil {
@@ -834,8 +836,10 @@ func ompAttachedPromptPointer() string {
 // ompUsage holds the token counts extracted from an omp NDJSON stream. Counts
 // default to 0 when the stream reports no usage at all.
 type ompUsage struct {
-	InputTokens  int `json:"input_tokens"`
-	OutputTokens int `json:"output_tokens"`
+	InputTokens      int `json:"input_tokens"`
+	OutputTokens     int `json:"output_tokens"`
+	CacheReadTokens  int `json:"cache_read_tokens"`
+	CacheWriteTokens int `json:"cache_write_tokens"`
 }
 
 // ompLoadBearingEventTypes is the CLOSED set of event types parseOmpStreamJSON
@@ -1235,8 +1239,10 @@ type ompContentPart struct {
 // `output_tokens` spelling every other runtime in this package uses — decoding
 // with the wrong tags yields a silent 0/0 for every omp job.
 type ompMessageUsage struct {
-	Input  int `json:"input"`
-	Output int `json:"output"`
+	Input      int `json:"input"`
+	Output     int `json:"output"`
+	CacheRead  int `json:"cacheRead"`
+	CacheWrite int `json:"cacheWrite"`
 }
 
 // ompRunTelemetry is the agent_end run rollup. It exists ONLY when omp was started
@@ -1247,8 +1253,10 @@ type ompRunTelemetry struct {
 }
 
 type ompTelemetryUsage struct {
-	InputTokens  int `json:"inputTokens"`
-	OutputTokens int `json:"outputTokens"`
+	InputTokens       int `json:"inputTokens"`
+	OutputTokens      int `json:"outputTokens"`
+	CachedInputTokens int `json:"cachedInputTokens"`
+	CacheWriteTokens  int `json:"cacheWriteTokens"`
 }
 
 // parseOmpStreamJSON reads omp's `-p --mode=json` NDJSON stdout and returns the
@@ -1551,6 +1559,8 @@ func parseOmpStreamJSONWithProvider(output string) (string, string, ompUsage, om
 			if message.Usage != nil {
 				summed.InputTokens += message.Usage.Input
 				summed.OutputTokens += message.Usage.Output
+				summed.CacheReadTokens += message.Usage.CacheRead
+				summed.CacheWriteTokens += message.Usage.CacheWrite
 			}
 			if err := ompAssistantError(message); err != nil {
 				if firstErr == nil {
@@ -1631,18 +1641,24 @@ func parseOmpStreamJSONWithProvider(output string) (string, string, ompUsage, om
 				rollupCount++
 				rollup.InputTokens += event.Telemetry.Usage.InputTokens
 				rollup.OutputTokens += event.Telemetry.Usage.OutputTokens
+				rollup.CacheReadTokens += event.Telemetry.Usage.CachedInputTokens
+				rollup.CacheWriteTokens += event.Telemetry.Usage.CacheWriteTokens
 			}
 		}
 	}
 	usage := summed
 	// Prefer the rollup only when every agent_end carried one AND it is at least the
-	// per-message sum on both axes. The per-message sum is a lower bound on what the
-	// run was billed (it covers every assistant message), so a rollup below it is
-	// covering less than the run did — a segment omp never wrote — and taking it
-	// would under-report the bill. See the telemetry note on parseOmpStreamJSON.
+	// per-message sum on both input and output; never report a cache count below
+	// the per-message sum.
 	if rollupCount > 0 && rollupCount == agentEndCount &&
 		rollup.InputTokens >= summed.InputTokens && rollup.OutputTokens >= summed.OutputTokens {
 		usage = rollup
+		if usage.CacheReadTokens < summed.CacheReadTokens {
+			usage.CacheReadTokens = summed.CacheReadTokens
+		}
+		if usage.CacheWriteTokens < summed.CacheWriteTokens {
+			usage.CacheWriteTokens = summed.CacheWriteTokens
+		}
 	}
 	// An unreadable load-bearing row is reported BEFORE any verdict derived from the
 	// readable ones — the ordering matters and is pinned ("an unreadable row outranks

@@ -4154,3 +4154,83 @@ func TestOmpModelProvider(t *testing.T) {
 		}
 	}
 }
+
+func TestOmpCacheTokensParsedAndSummed(t *testing.T) {
+	msg1 := `{"type":"message_end","message":{"role":"assistant","content":[{"type":"toolCall","id":"c1","name":"read","arguments":{}}],` +
+		`"usage":{"input":2,"output":599,"cacheRead":109542,"cacheWrite":847,"totalTokens":110990,"cost":{"input":0.00001,"output":0.01,"cacheRead":0.05,"cacheWrite":0.005,"total":0.065}},` +
+		`"stopReason":"toolUse"}}` + "\n"
+	msg2 := `{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"all done"}],` +
+		`"usage":{"input":5,"output":101,"cacheRead":20458,"cacheWrite":153,"totalTokens":20717,"cost":{"input":0.00002,"output":0.002,"cacheRead":0.01,"cacheWrite":0.001,"total":0.013}},` +
+		`"stopReason":"stop"}}` + "\n"
+
+	t.Run("success sums two assistant messages", func(t *testing.T) {
+		stdout := ompHeaderLine(ompFixtureSessionID) + msg1 + msg2 + ompAgentEnd()
+		runner := &fakeRunner{results: []subprocess.Result{{Stdout: stdout}}}
+		res, err := (OmpAdapter{Runner: runner, Dir: "/repo"}).Deliver(context.Background(), ompTestAgent(), Job{Prompt: "work"})
+		if err != nil {
+			t.Fatalf("Deliver error: %v", err)
+		}
+		if res.InputTokens != 7 || res.OutputTokens != 700 || res.CacheReadTokens != 130000 || res.CacheWriteTokens != 1000 {
+			t.Fatalf("usage = (%d, %d, %d, %d), want (7, 700, 130000, 1000)",
+				res.InputTokens, res.OutputTokens, res.CacheReadTokens, res.CacheWriteTokens)
+		}
+	})
+
+	t.Run("failed run non-zero exit carries summed cache tokens", func(t *testing.T) {
+		stdout := ompHeaderLine(ompFixtureSessionID) + msg1 + msg2
+		runner := &fakeRunner{
+			results: []subprocess.Result{{Stdout: stdout, Stderr: "oom killed"}},
+			errs:    []error{errors.New("exit status 137")},
+		}
+		res, err := (OmpAdapter{Runner: runner, Dir: "/repo"}).Deliver(context.Background(), ompTestAgent(), Job{Prompt: "work"})
+		if err == nil {
+			t.Fatal("expected non-zero exit error")
+		}
+		if res.InputTokens != 7 || res.OutputTokens != 700 || res.CacheReadTokens != 130000 || res.CacheWriteTokens != 1000 {
+			t.Fatalf("failed non-zero usage = (%d, %d, %d, %d), want (7, 700, 130000, 1000)",
+				res.InputTokens, res.OutputTokens, res.CacheReadTokens, res.CacheWriteTokens)
+		}
+	})
+
+	t.Run("failed run exit-0 parse error carries summed cache tokens", func(t *testing.T) {
+		errMsg := `{"type":"message_end","message":{"role":"assistant","content":[],` +
+			`"usage":{"input":5,"output":101,"cacheRead":20458,"cacheWrite":153,"totalTokens":20717},` +
+			`"stopReason":"error","errorMessage":"overloaded"}}` + "\n"
+		stdout := ompHeaderLine(ompFixtureSessionID) + msg1 + errMsg + ompAgentEnd()
+		runner := &fakeRunner{results: []subprocess.Result{{Stdout: stdout}}}
+		res, err := (OmpAdapter{Runner: runner, Dir: "/repo"}).Deliver(context.Background(), ompTestAgent(), Job{Prompt: "work"})
+		if err == nil {
+			t.Fatal("expected parse error for stopReason=error")
+		}
+		if res.InputTokens != 7 || res.OutputTokens != 700 || res.CacheReadTokens != 130000 || res.CacheWriteTokens != 1000 {
+			t.Fatalf("failed exit-0 usage = (%d, %d, %d, %d), want (7, 700, 130000, 1000)",
+				res.InputTokens, res.OutputTokens, res.CacheReadTokens, res.CacheWriteTokens)
+		}
+	})
+
+	t.Run("otel rollup takes higher cache counts and never undercuts per-message sum", func(t *testing.T) {
+		// Rollup >= summed on input/output, higher on cacheRead, lower on cacheWrite.
+		end := `{"type":"agent_end","messages":[],"telemetry":{"usage":{"inputTokens":10,"outputTokens":750,"cachedInputTokens":150000,"cacheWriteTokens":500,"totalTokens":151260},"stepCount":2}}` + "\n"
+		stdout := ompHeaderLine(ompFixtureSessionID) + msg1 + msg2 + end
+		runner := &fakeRunner{results: []subprocess.Result{{Stdout: stdout}}}
+		res, err := (OmpAdapter{Runner: runner, Dir: "/repo"}).Deliver(context.Background(), ompTestAgent(), Job{Prompt: "work"})
+		if err != nil {
+			t.Fatalf("Deliver error: %v", err)
+		}
+		if res.InputTokens != 10 || res.OutputTokens != 750 || res.CacheReadTokens != 150000 || res.CacheWriteTokens != 1000 {
+			t.Fatalf("rollup usage = (%d, %d, %d, %d), want (10, 750, 150000, 1000)",
+				res.InputTokens, res.OutputTokens, res.CacheReadTokens, res.CacheWriteTokens)
+		}
+
+		// The mirror: lower on cacheRead, higher on cacheWrite.
+		end = `{"type":"agent_end","messages":[],"telemetry":{"usage":{"inputTokens":10,"outputTokens":750,"cachedInputTokens":500,"cacheWriteTokens":2000,"totalTokens":3260},"stepCount":2}}` + "\n"
+		runner = &fakeRunner{results: []subprocess.Result{{Stdout: ompHeaderLine(ompFixtureSessionID) + msg1 + msg2 + end}}}
+		res, err = (OmpAdapter{Runner: runner, Dir: "/repo"}).Deliver(context.Background(), ompTestAgent(), Job{Prompt: "work"})
+		if err != nil {
+			t.Fatalf("Deliver error: %v", err)
+		}
+		if res.CacheReadTokens != 130000 || res.CacheWriteTokens != 2000 {
+			t.Fatalf("mirrored rollup cache = (%d, %d), want (130000, 2000)", res.CacheReadTokens, res.CacheWriteTokens)
+		}
+	})
+}

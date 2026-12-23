@@ -119,8 +119,10 @@ func (d *webDataSource) Workflows(ctx context.Context) ([]dashboard.WorkflowInde
 // fields immediately.
 type dashboardWorkflowAPIEntry struct {
 	dashboard.WorkflowIndexEntry
-	Description string `json:"description"`
-	Status      string `json:"status"`
+	Description      string `json:"description"`
+	Status           string `json:"status"`
+	CacheReadTokens  int    `json:"cache_read_tokens"`
+	CacheWriteTokens int    `json:"cache_write_tokens"`
 }
 
 func dashboardWorkflowEntries(ctx context.Context, store *db.Store, now time.Time) ([]dashboardWorkflowAPIEntry, error) {
@@ -156,8 +158,10 @@ func dashboardWorkflowEntry(now time.Time, summary db.WorkflowSummary, meta db.W
 	namespace, campaign := splitDashboardWorkflowLabel(summary.WorkflowID)
 	description := workflowDisplayDescription(summary.WorkflowID, meta.Description)
 	return dashboardWorkflowAPIEntry{
-		Description: description,
-		Status:      meta.Status,
+		Description:      description,
+		Status:           meta.Status,
+		CacheReadTokens:  summary.CacheReadTokens,
+		CacheWriteTokens: summary.CacheWriteTokens,
 		WorkflowIndexEntry: dashboard.WorkflowIndexEntry{
 			Label: summary.WorkflowID, Namespace: namespace, Campaign: campaign, Auto: false,
 			Summary: firstNonEmpty(meta.Summary, description),

@@ -8,12 +8,10 @@ import (
 // output). The figures are derived from the published per-1M-token list prices
 // divided by 1e6, so the math below is a direct tokens × price multiply.
 //
-// We deliberately track only input and output here (not the cache-write /
-// cache-read classes ruflo's _prices.mjs carries) because gitmoot persists only
-// per-job InputTokens / OutputTokens (see db.Job and UpdateJobUsage); cached
-// token classes are not captured by any runtime adapter today, so a four-class
-// table would add columns that are always zero. When usage capture grows cache
-// classes, extend ModelPrice and priceForModel together.
+// We deliberately price only input and output here (not the cache-write /
+// cache-read classes ruflo's _prices.mjs carries): db.Job and runtime.Result
+// capture cache read/write tokens, while costFromTokens stays a coarse
+// input/output runaway-cost backstop until pricing tables are extended.
 type ModelPrice struct {
 	// InputPerToken is the USD charged per input (prompt) token.
 	InputPerToken float64

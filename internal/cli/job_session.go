@@ -151,6 +151,8 @@ func runJobClose(args []string, stdout, stderr io.Writer) int {
 	model := fs.String("model", "", "optional model used for the session work")
 	inputTokens := fs.Int("input-tokens", 0, "input tokens used by the session work")
 	outputTokens := fs.Int("output-tokens", 0, "output tokens used by the session work")
+	cacheReadTokens := fs.Int("cache-read-tokens", 0, "cache read tokens used by the session work")
+	cacheWriteTokens := fs.Int("cache-write-tokens", 0, "cache write tokens used by the session work")
 	jsonOutput := fs.Bool("json", false, "print the closed run as JSON")
 	// The job id is positional and precedes the flags (`job close <id> --decision
 	// …`), so pull it off args[0] before flag.Parse (which stops at the first
@@ -186,8 +188,8 @@ func runJobClose(args []string, stdout, stderr io.Writer) int {
 	if !validateSessionSeverity("", *decision, *severity, stderr) {
 		return 2
 	}
-	if *inputTokens < 0 || *outputTokens < 0 {
-		fmt.Fprintln(stderr, "run close: --input-tokens and --output-tokens must be non-negative")
+	if *inputTokens < 0 || *outputTokens < 0 || *cacheReadTokens < 0 || *cacheWriteTokens < 0 {
+		fmt.Fprintln(stderr, "run close: --input-tokens, --output-tokens, --cache-read-tokens, and --cache-write-tokens must be non-negative")
 		return 2
 	}
 
@@ -199,9 +201,11 @@ func runJobClose(args []string, stdout, stderr io.Writer) int {
 			Severity: strings.TrimSpace(*severity),
 			Summary:  strings.TrimSpace(*summary),
 		}, *pr, *headSHA, *branch, workflow.ExternalJobUsage{
-			Model:        strings.TrimSpace(*model),
-			InputTokens:  *inputTokens,
-			OutputTokens: *outputTokens,
+			Model:            strings.TrimSpace(*model),
+			InputTokens:      *inputTokens,
+			OutputTokens:     *outputTokens,
+			CacheReadTokens:  *cacheReadTokens,
+			CacheWriteTokens: *cacheWriteTokens,
 		})
 		if err != nil {
 			return err
@@ -257,6 +261,8 @@ func runJobRecord(args []string, stdout, stderr io.Writer) int {
 	model := fs.String("model", "", "optional model used for the session work")
 	inputTokens := fs.Int("input-tokens", 0, "input tokens used by the session work")
 	outputTokens := fs.Int("output-tokens", 0, "output tokens used by the session work")
+	cacheReadTokens := fs.Int("cache-read-tokens", 0, "cache read tokens used by the session work")
+	cacheWriteTokens := fs.Int("cache-write-tokens", 0, "cache write tokens used by the session work")
 	jsonOutput := fs.Bool("json", false, "print the recorded run as JSON")
 	if helpRequested(args) {
 		return printFlagSetHelp(fs, stdout)
@@ -299,8 +305,8 @@ func runJobRecord(args []string, stdout, stderr io.Writer) int {
 	if !validateSessionSeverity(action, *decision, *severity, stderr) {
 		return 2
 	}
-	if *inputTokens < 0 || *outputTokens < 0 {
-		fmt.Fprintln(stderr, "run record: --input-tokens and --output-tokens must be non-negative")
+	if *inputTokens < 0 || *outputTokens < 0 || *cacheReadTokens < 0 || *cacheWriteTokens < 0 {
+		fmt.Fprintln(stderr, "run record: --input-tokens, --output-tokens, --cache-read-tokens, and --cache-write-tokens must be non-negative")
 		return 2
 	}
 
@@ -335,9 +341,11 @@ func runJobRecord(args []string, stdout, stderr io.Writer) int {
 			Severity: strings.TrimSpace(*severity),
 			Summary:  strings.TrimSpace(*summary),
 		}, *pr, *headSHA, *branch, workflow.ExternalJobUsage{
-			Model:        strings.TrimSpace(*model),
-			InputTokens:  *inputTokens,
-			OutputTokens: *outputTokens,
+			Model:            strings.TrimSpace(*model),
+			InputTokens:      *inputTokens,
+			OutputTokens:     *outputTokens,
+			CacheReadTokens:  *cacheReadTokens,
+			CacheWriteTokens: *cacheWriteTokens,
 		})
 		if err != nil {
 			return err

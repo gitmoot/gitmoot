@@ -154,12 +154,14 @@ type Result struct {
 	Decision string
 	Summary  string
 	Raw      string
-	// InputTokens and OutputTokens are best-effort per-job runtime token usage
-	// captured from the CLI's structured output where it exposes one (#338 Part
-	// B). They default to 0; a 0 means "not captured", and the per-root
-	// delegation token budget simply under-counts that job rather than failing.
-	InputTokens  int
-	OutputTokens int
+	// InputTokens, OutputTokens, CacheReadTokens, and CacheWriteTokens are
+	// best-effort per-job runtime token usage captured from the CLI's structured
+	// output where it exposes one (#338 Part B, #3235). They default to 0 (not
+	// reported); the per-root delegation token budget sums only input + output.
+	InputTokens      int
+	OutputTokens     int
+	CacheReadTokens  int
+	CacheWriteTokens int
 	// RefreshedRuntimeRef is non-empty when the adapter delivered on a runtime
 	// reference other than the agent's stored one: either a #443 dead-session
 	// self-heal that re-pinned the agent to a fresh reference, or a by-design

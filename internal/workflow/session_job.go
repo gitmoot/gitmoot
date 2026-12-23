@@ -45,9 +45,11 @@ const (
 // values preserve the historical empty-model, zero-token session row exactly;
 // callers must not infer or default evidence the external session did not report.
 type ExternalJobUsage struct {
-	Model        string
-	InputTokens  int
-	OutputTokens int
+	Model            string
+	InputTokens      int
+	OutputTokens     int
+	CacheReadTokens  int
+	CacheWriteTokens int
 }
 
 func sessionJobDisplayEvent(jobID, headSHA string) (db.JobEvent, bool) {
@@ -287,7 +289,12 @@ func (m Mailbox) CloseExternalJobWithUsage(ctx context.Context, jobID string, re
 		}
 	}
 	transitioned, err := m.store.TransitionJobStatePayloadUsageWithEvent(ctx, jobID, string(JobRunning), string(state), encoded,
-		strings.TrimSpace(usage.Model), usage.InputTokens, usage.OutputTokens, db.JobEvent{
+		strings.TrimSpace(usage.Model), db.JobUsage{
+			InputTokens:      usage.InputTokens,
+			OutputTokens:     usage.OutputTokens,
+			CacheReadTokens:  usage.CacheReadTokens,
+			CacheWriteTokens: usage.CacheWriteTokens,
+		}, db.JobEvent{
 			JobID:   jobID,
 			Kind:    string(state),
 			Message: fmt.Sprintf("job %s", state),
