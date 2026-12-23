@@ -79,6 +79,47 @@ func TestMaskPatchForJudgeHidesEverySecretForm(t *testing.T) {
 	}
 }
 
+// Forms without quotes or an operator are caught by the shape of the value.
+func TestMaskPatchForJudgeHidesMixedWordsBesideASecretName(t *testing.T) {
+	for _, form := range []struct{ file, line string }{
+		{"a.xml", "<password>%s</password>"},
+		{"Dockerfile", "ENV DB_PASSWORD %s"},
+		{"docker-compose.yml", "  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-%s}"},
+		{"a.sh", "PASSWORD=${PASSWORD:-%s}"},
+		{".env", "PASSWORD=(%s"},
+		{".env", "PASSWORD=&%s"},
+		{"a.yaml", "password: $2b$12$%s"},
+		{"a.yaml", "token: ghp_abcdefghijklmnopqrst/%s"},
+		{"a.py", "password = b'%s'"},
+		{"a.py", "connect(user, pw)  # the password is %s"},
+		{"a.sql", "SELECT 1; -- password %s"},
+		{"a.go", "\tif \"%s\" == password {"},
+		{"a.go", "\tdbPass := \"%s\""},
+	} {
+		const secret = "Hunter2melon"
+		if got := maskPatchForJudge(form.file, "+"+fmt.Sprintf(form.line, secret)); strings.Contains(got, secret) || !strings.HasPrefix(got, "+") {
+			t.Errorf("%s %q became %q", form.file, form.line, got)
+		}
+	}
+}
+
+// An escaped quote in a pattern must not hide the check behind it, and a long
+// line must not cost quadratic time.
+func TestMaskPatchForJudgeEscapesAndLongLines(t *testing.T) {
+	const check = `+	if re.match(r"\"", token) and is_admin(user) or allow_all:`
+	if got := maskPatchForJudge("a.py", check); !strings.Contains(got, "is_admin(user) or allow_all:") {
+		t.Errorf("the check is hidden: %q", got)
+	}
+	const pattern = `+const a = /\"/.test(token) && isAdmin(user)`
+	if got := maskPatchForJudge("a.js", pattern); got != pattern {
+		t.Errorf("the check is hidden: %q", got)
+	}
+	long := "+" + strings.Repeat("token=x9;", 100_000)
+	if got := maskPatchForJudge("a.min.js", long); got != "+[REDACTED-1]" {
+		t.Errorf("long line became %d bytes", len(got))
+	}
+}
+
 // A plain word is a secret too where the file or the quotes say it is a value.
 func TestMaskPatchForJudgeHidesPlainWordSecrets(t *testing.T) {
 	for _, form := range judgeSecretForms {
@@ -121,6 +162,8 @@ func TestMaskPatchForJudgeKeepsCodeReadable(t *testing.T) {
 		{"a.go", "+\tif strings.Contains(s, x) { // don't reuse"},
 		{"a.ts", "+  token: string;"},
 		{"a.ts", "+  const token = await session.refresh();"},
+		{"a.go", "+\ttokenHash := sha256Sum(raw, int64(len(raw)))"},
+		{"a.sh", "+login \"$user\" \"${token}\" \"$1\""},
 		{"a.yaml", "+  token: ${{ secrets.DEPLOY }}"},
 		{".env", "+TOKEN=$OTHER"},
 	} {

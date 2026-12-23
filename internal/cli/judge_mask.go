@@ -13,7 +13,12 @@ import (
 // values are hidden: calls, names and operators stay readable, because a
 // changed check on a token is exactly what the judge must see.
 
-const judgeRedacted = "[REDACTED"
+const (
+	judgeRedacted = "[REDACTED"
+	// judgeLongLine is a minified or generated line. With a secret name in it,
+	// it is hidden whole: masking it value by value costs more than it shows.
+	judgeLongLine = 4096
+)
 
 // judgeMask numbers the values it hides, the same value with the same number:
 // a "-" and a "+" line that differ only in a hidden value must still differ for
@@ -34,7 +39,7 @@ func (m judgeMask) hide(value string) string {
 	return fmt.Sprintf("%s-%d]", judgeRedacted, number)
 }
 
-const judgeSecretWord = `(?:pass(?:w|phrase|code)|(?:\b|_)pass\b|pwd|secret|token|credential|bearer|(?:api|private|access|signing|encryption|auth|service|client)[_-]?key|\bauth(?:orization)?\b)`
+const judgeSecretWord = `(?:pass(?:w|phrase|code)|(?:\b|_)pass\b|(?-i:[a-z]Pass)\b|pwd|secret|token|credential|bearer|(?:api|private|access|signing|encryption|auth|service|client)[_-]?key|\bauth(?:orization)?\b)`
 
 var (
 	// judgeKeyFormats are keys known by their shape, wherever they stand.
@@ -53,8 +58,14 @@ var (
 	judgeFirstWord  = regexp.MustCompile(`^\S+`)
 	// judgeSettingWord is a switch, not a secret: the judge must read it.
 	judgeSettingWord = regexp.MustCompile(`(?i)^(?:true|false|none|null|nil|undefined|required|optional|enabled|disabled|yes|no|on|off)[,;)}\]]*$`)
-	// judgeVariable is a literal that only names a shell or workflow variable.
-	judgeVariable = regexp.MustCompile(`^(?:\$[A-Z_][A-Z0-9_]*|\$\{[A-Z_][A-Z0-9_]*\}|\$\{\{[^{}]*\}\})$`)
+	// judgeVariable is a value that only names a shell or workflow variable. A
+	// default in it (${NAME:-value}) is a value again.
+	judgeVariable = regexp.MustCompile("^(?:\\$[\\w@*#?]+|\\$\\{\\w+\\}|\\$\\{\\{[^{}]*\\}\\}|\\$\\(.*)[,;)\\]}\"'`]*$")
+	judgeHidden   = regexp.MustCompile(`^\[REDACTED-\d+\]\W*$`)
+	// judgeMixedRun finds what the forms above miss beside a secret name, in a
+	// comment, an XML element or half a key: a word of letters and digits.
+	judgeMixedRun = regexp.MustCompile(`\[REDACTED-\d+\]|[\w+=!@#%^*~?]{8,}`)
+	judgeTypeName = regexp.MustCompile(`(?i)(?:sha|base|utf|int|float|hmac|aes|rsa|oauth|ed|http|ipv|line|test|v)_?\d`)
 	judgeAuthName = regexp.MustCompile(`(?i)^auth(?:orization)?\W*$`)
 	judgeLowWord  = regexp.MustCompile(`^[a-z]+[,;.]?$`)
 )
@@ -138,6 +149,9 @@ func (m judgeMask) line(line string, kind judgeTextKind) string {
 	if !judgeSecretName.MatchString(line) {
 		return line
 	}
+	if len(line) > judgeLongLine {
+		return m.hide(line)
+	}
 	if kind == judgeCode {
 		if trimmed := strings.TrimSpace(line); strings.HasPrefix(trimmed, "//") || strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, "*") || strings.HasPrefix(trimmed, "/*") {
 			kind = judgeProse
@@ -150,7 +164,40 @@ func (m judgeMask) line(line string, kind judgeTextKind) string {
 		}
 		return g[1] + m.hide(g[2])
 	})
-	return m.assignments(line, kind)
+	return m.mixedRuns(m.assignments(line, kind), kind)
+}
+
+// mixedRuns hides the words of letters and digits that are left on a line with a
+// secret name. Names stay: a call, a type, or a name that says "token" itself.
+func (m judgeMask) mixedRuns(line string, kind judgeTextKind) string {
+	var out strings.Builder
+	written := 0
+	for _, at := range judgeMixedRun.FindAllStringIndex(line, -1) {
+		run := line[at[0]:at[1]]
+		if run[0] == '[' || !strings.ContainsFunc(run, unicode.IsDigit) || !strings.ContainsFunc(run, unicode.IsLetter) || judgeSecretName.MatchString(run) {
+			continue
+		}
+		call := at[1] < len(line) && line[at[1]] == '('
+		if kind == judgeCode && (call || strings.Contains(run, "_") || judgeTypeName.MatchString(run)) {
+			continue
+		}
+		out.WriteString(line[written:at[0]])
+		out.WriteString(m.hide(run))
+		written = at[1]
+	}
+	out.WriteString(line[written:])
+	return out.String()
+}
+
+// judgeStringPrefix reports whether the quote at i opens a prefixed literal such
+// as Python's b'...'; after any other word byte it is an apostrophe.
+func judgeStringPrefix(line string, i int) bool {
+	start := i
+	for start > 0 && isJudgeWordByte(line[start-1]) {
+		start--
+	}
+	prefix := strings.ToLower(line[start:i])
+	return len(prefix) <= 2 && strings.Trim(prefix, "bruf") == ""
 }
 
 // literals hides every quoted literal that follows a secret name. A literal
@@ -174,7 +221,7 @@ func (m judgeMask) literals(line string, kind judgeTextKind) string {
 			}
 		}
 		quote := line[i]
-		if quote != '"' && quote != '\'' && quote != '`' || quote == '\'' && start > 0 && isJudgeWordByte(line[start-1]) {
+		if quote != '"' && quote != '\'' && quote != '`' || quote == '\'' && !judgeStringPrefix(line, start) {
 			continue
 		}
 		open := line[start : i+1]
@@ -182,6 +229,8 @@ func (m judgeMask) literals(line string, kind judgeTextKind) string {
 		if escaped {
 			if next := strings.Index(line[end:], open); next >= 0 {
 				end += next
+			} else if kind == judgeCode {
+				continue // an escape in a pattern, not the start of a literal
 			} else {
 				end = len(line)
 			}
@@ -234,7 +283,7 @@ func (m judgeMask) assignments(text string, kind judgeTextKind) string {
 		if kind == judgeConfig {
 			hidden = strings.TrimRight(value, " \t\r")
 		}
-		if keepJudgeValue(name, word, kind) {
+		if keepJudgeValue(name, word, hidden, kind) {
 			out.WriteString(word)
 			hidden = word
 		} else {
@@ -244,10 +293,14 @@ func (m judgeMask) assignments(text string, kind judgeTextKind) string {
 	}
 }
 
-func keepJudgeValue(name, word string, kind judgeTextKind) bool {
+// keepJudgeValue decides on a value (what would be hidden) by its first word.
+func keepJudgeValue(name, word, value string, kind judgeTextKind) bool {
 	switch {
-	case strings.HasPrefix(word, judgeRedacted), strings.HasPrefix(word, "$"), strings.ContainsRune("{[(<|&", rune(word[0])):
-		return true // already masked, a reference, or structure
+	case judgeHidden.MatchString(value), judgeVariable.MatchString(value):
+		return true // already masked, or a reference
+	case kind == judgeConfig && !strings.ContainsFunc(value, func(r rune) bool { return unicode.IsLetter(r) || unicode.IsDigit(r) }),
+		kind != judgeConfig && !strings.HasPrefix(word, judgeRedacted) && strings.ContainsRune("{[(<|&", rune(word[0])):
+		return true // structure
 	case judgeNumber.MatchString(word) && judgeCountName.MatchString(name):
 		return true // a token count or limit
 	case kind == judgeProse && judgeAuthName.MatchString(name) && judgeLowWord.MatchString(word):
