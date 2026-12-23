@@ -8,10 +8,12 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gitmoot/gitmoot/internal/config"
 	"github.com/gitmoot/gitmoot/internal/db"
 	"github.com/gitmoot/gitmoot/internal/db/dbtest"
+	"github.com/gitmoot/gitmoot/internal/org"
 )
 
 type hubSeatFixture3278 struct {
@@ -146,6 +148,7 @@ func TestHubClientAddsNotesInsideTheRolesScope3278(t *testing.T) {
 
 func TestHubClientReviewStatusAndOrgChart3278(t *testing.T) {
 	f := hubSeatHome3278(t)
+	withOrgProvider(t, orgFixtureProvider{snapshot: org.Snapshot{ObservedAt: time.Now()}})
 	code, out, diag := hubSeatCLI3278("review", "status", "--repo", "gitmoot/implementation", "--pr", "7", "--home", f.clientHome)
 	if code != 0 || !strings.HasPrefix(out, "gitmoot/implementation#7: 1 review(s)\ngate: ") || !strings.Contains(out, "\n  run-in queued head=aaaaaaaaaaaa reviewer=rev\n") {
 		t.Errorf("review status: exit %d %q %q", code, out, diag)
