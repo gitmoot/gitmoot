@@ -1,19 +1,35 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"sync"
 
 	dashboard "github.com/gitmoot/gitmoot-dashboard"
 )
 
-// The public dashboard shows repositories, job titles and counts, nothing else
-// (#1623). Every payload it serves is one of the types below: a value reaches
+// The public dashboard shows repositories, job titles, reviewer names and
+// counts, nothing else (#1623). Every payload it serves is one of the types below: a value reaches
 // the public listener only by being named here, so a field added to the full
 // dashboard stays private until someone adds it. Job instructions and answers,
 // org messages, campaign names and notes, failure reasons and settings are
 // served on --addr only.
+
+var errPublicDashboard = errors.New("dashboard data is not available")
+
+// publicDashboardSource backs the module's change ping, which sends a failing
+// cursor's error text to the client; that text can name files on this host.
+type publicDashboardSource struct{ *webDataSource }
+
+func (d publicDashboardSource) ChangeCursor(ctx context.Context) (string, error) {
+	cursor, err := d.webDataSource.ChangeCursor(ctx)
+	if err != nil {
+		return "", errPublicDashboard
+	}
+	return cursor, nil
+}
 
 type publicDashboardRun struct {
 	ID        string              `json:"id"`
@@ -47,11 +63,8 @@ type publicDashboardPR struct {
 
 type publicDashboardReviewer struct {
 	Name           string   `json:"name"`
-	Role           string   `json:"role,omitempty"`
 	Runtime        string   `json:"runtime"`
 	RepoScope      []string `json:"repoScope,omitempty"`
-	Model          string   `json:"model,omitempty"`
-	Health         string   `json:"health,omitempty"`
 	JobCount       int      `json:"runCount"`
 	RunningCount   int      `json:"runningCount"`
 	SucceededCount int      `json:"succeededCount"`
@@ -134,14 +147,15 @@ func newPublicDashboardHandler(ds *webDataSource) http.Handler {
 	mux.HandleFunc("/comms/", http.NotFound)
 	// The module page and its assets carry no data. /api/events is its change
 	// ping: event counters only.
-	module := dashboard.Serve(ds)
+	module := dashboard.Serve(publicDashboardSource{ds})
 	mux.Handle("GET /api/events", module)
 	mux.Handle("/", module)
 	return mux
 }
 
-// dashboardBodyCapture keeps the full handler's single body write by reference,
-// so an unchanged cached body is recognizable without comparing its bytes.
+// dashboardBodyCapture keeps the full handler's body by reference, so an
+// unchanged cached body is recognizable without comparing its bytes. A handler
+// that writes in parts is only reduced again each time.
 type dashboardBodyCapture struct {
 	header http.Header
 	status int
@@ -153,7 +167,11 @@ func (c *dashboardBodyCapture) Header() http.Header { return c.header }
 func (c *dashboardBodyCapture) WriteHeader(status int) { c.status = status }
 
 func (c *dashboardBodyCapture) Write(body []byte) (int, error) {
-	c.body = body
+	if c.body == nil {
+		c.body = body
+	} else {
+		c.body = append(c.body[:len(c.body):len(c.body)], body...)
+	}
 	return len(body), nil
 }
 
@@ -168,7 +186,7 @@ func publicDashboardJSON[T any](full http.HandlerFunc) http.HandlerFunc {
 		full(capture, r)
 		if capture.status != http.StatusOK {
 			// The full handler's error text can name files and settings.
-			http.Error(w, "dashboard data is not available", http.StatusInternalServerError)
+			http.Error(w, errPublicDashboard.Error(), http.StatusInternalServerError)
 			return
 		}
 		mu.Lock()
@@ -181,7 +199,7 @@ func publicDashboardJSON[T any](full http.HandlerFunc) http.HandlerFunc {
 			}
 			if err != nil {
 				mu.Unlock()
-				http.Error(w, "dashboard data is not available", http.StatusInternalServerError)
+				http.Error(w, errPublicDashboard.Error(), http.StatusInternalServerError)
 				return
 			}
 			source, reduced = capture.body, body

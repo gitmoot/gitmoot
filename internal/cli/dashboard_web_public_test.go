@@ -5,6 +5,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"reflect"
 	"regexp"
 	"slices"
@@ -56,7 +58,7 @@ func TestPublicDashboardDecidesEveryField(t *testing.T) {
 	}{
 		{"runs", []dashboard.JobSummary{}, []publicDashboardRun{}, nil},
 		{"prs", []dashboard.TaskSummary{}, []publicDashboardPR{}, []string{"[].blocked_reason"}},
-		{"reviewers", []dashboard.AgentSummary{}, []publicDashboardReviewer{}, []string{"[].capabilities[]", "[].autonomyPolicy"}},
+		{"reviewers", []dashboard.AgentSummary{}, []publicDashboardReviewer{}, []string{"[].role", "[].model", "[].health", "[].capabilities[]", "[].autonomyPolicy"}},
 		{"overview", dashboard.Overview{}, publicDashboardOverview{}, []string{
 			".needs_you[].kind", ".needs_you[].repo", ".needs_you[].ref", ".needs_you[].title", ".needs_you[].age_s",
 			".needs_you[].ci", ".needs_you[].link", ".needs_you[].label", ".needs_you[].pane", ".needs_you[].session_id",
@@ -182,6 +184,30 @@ func TestPublicDashboardReductionFollowsTheSource(t *testing.T) {
 	body, status = []byte("open /root/PRIVATE: no such file"), http.StatusInternalServerError
 	if got := get(); strings.Contains(got, "PRIVATE") {
 		t.Fatalf("error text was passed on: %s", got)
+	}
+}
+
+// Without a readable store every route fails; none may say where the store is.
+func TestPublicDashboardErrorsNameNoPath(t *testing.T) {
+	home := t.TempDir()
+	if err := os.WriteFile(filepath.Join(home, ".gitmoot"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ds := &webDataSource{home: home, responseCache: newDashboardJSONCache(nil)}
+	full, public := newDashboardWebHandler(ds), newPublicDashboardHandler(ds)
+	for _, path := range []string{"/api/events", "/api/runs", "/api/prs", "/api/reviewers", "/api/overview", "/api/charts"} {
+		var bodies [2]string
+		for i, handler := range []http.Handler{full, public} {
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+			if rec.Code != http.StatusInternalServerError {
+				t.Fatalf("%s = %d, want 500", path, rec.Code)
+			}
+			bodies[i] = rec.Body.String()
+		}
+		if !strings.Contains(bodies[0], home) || strings.Contains(bodies[1], home) {
+			t.Errorf("%s: full says %q, public says %q", path, bodies[0], bodies[1])
+		}
 	}
 }
 

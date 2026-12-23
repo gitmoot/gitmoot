@@ -80,14 +80,16 @@ func runDashboardWebContext(ctx context.Context, home, addr, publicAddr, pprofAd
 	fmt.Fprintf(stdout, "gitmoot dashboard serving read-only at http://%s (Ctrl-C to stop)\n", ln.Addr())
 	if publicLn != nil {
 		go func() { errc <- publicSrv.Serve(publicLn) }()
-		fmt.Fprintf(stdout, "gitmoot dashboard serving repositories and job titles only at http://%s\n", publicLn.Addr())
+		fmt.Fprintf(stdout, "gitmoot dashboard serving its public version at http://%s\n", publicLn.Addr())
 	}
 
 	select {
 	case <-ctx.Done():
 		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		_ = publicSrv.Shutdown(shutCtx)
+		// An open public page holds its change stream; do not spend the full
+		// dashboard's shutdown time on it.
+		_ = publicSrv.Close()
 		_ = srv.Shutdown(shutCtx)
 		fmt.Fprintln(stdout)
 		return 0
