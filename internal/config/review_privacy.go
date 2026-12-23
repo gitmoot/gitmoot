@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+
+	"github.com/gitmoot/gitmoot/internal/pathglob"
 )
 
 // Values of [repos."owner/repo".review] private_evidence (#3270).
@@ -17,9 +19,10 @@ const (
 const (
 	privateEvidenceKey = "private_evidence"
 	messageFilterKey   = "message_filter"
+	judgeWithheldKey   = "judge_withheld_paths"
 )
 
-var reviewPrivacyKeys = []string{privateEvidenceKey, messageFilterKey}
+var reviewPrivacyKeys = []string{privateEvidenceKey, messageFilterKey, judgeWithheldKey}
 
 // repositoryName is the only form of a repository name that can bind settings.
 var repositoryName = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`)
@@ -33,6 +36,9 @@ type ReviewPrivacy struct {
 	// MessageFilter is the absolute path of a program that receives the
 	// requester's text on stdin and returns the text to use on stdout.
 	MessageFilter string
+	// JudgeWithheldPaths are the globs of the files whose content the review
+	// level judge, an outside model, must not get.
+	JudgeWithheldPaths []string
 }
 
 // LoadReviewPrivacy reads repo's review privacy settings from the config file.
@@ -134,6 +140,18 @@ func addReviewPrivacy(privacy *ReviewPrivacy, section map[string]any) error {
 						return fmt.Errorf("%s: the repository is declared more than once with different programs", name)
 					}
 					privacy.MessageFilter = program
+				case judgeWithheldKey:
+					globs, _ := value.([]any)
+					if len(globs) == 0 {
+						return fmt.Errorf("%s: %v is not a list of paths", name, value)
+					}
+					for _, value := range globs {
+						glob, _ := value.(string)
+						if !pathglob.Valid(glob) {
+							return fmt.Errorf("%s: %v is not a valid path glob", name, value)
+						}
+						privacy.JudgeWithheldPaths = append(privacy.JudgeWithheldPaths, glob)
+					}
 				default:
 					if key := reviewPrivacyKeyOf(name); key != "" {
 						return fmt.Errorf("%q sets nothing: the key is written %s", name, key)

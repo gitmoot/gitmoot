@@ -348,13 +348,15 @@ and a `policy_refusal` in the global `[review]` section is an error.
 
 ## Keep private data out of review requests
 
-A repository can limit what a review request may carry. Both settings are off
-by default and bind only that repository:
+A repository can limit what a review request may carry, and what the model
+that decides the review level gets. The settings are off by default and bind
+only that repository:
 
 ```toml
 [repos."owner/repo".review]
 private_evidence = "refuse"                 # default "allowed"
 message_filter = "/usr/local/bin/mask-text" # absolute path; no arguments
+judge_withheld_paths = ["data/**"]          # globs; content the level judge must not get
 ```
 
 `private_evidence = "refuse"` refuses `--evidence-manifest`.
@@ -370,9 +372,20 @@ The requester sees the counts, and the review keeps them as a
 is refused when the program is missing, exits non-zero, runs longer than 60
 seconds, or returns no text. The error never quotes what the program printed.
 
-A setting that cannot be read refuses the request: an unsupported value, either
-key outside `[repos."owner/repo".review]`, or either key in a config file that
-is not valid TOML. The settings cover `review request`, `agent review` and
+`judge_withheld_paths` lists files whose content `gitmoot review level` and the
+low-risk merge gate do not send to the outside model that picks the level. It
+gets only their paths and the number of changed lines, so such a pull request
+never gets `level1_no_review` from that model. A renamed file is withheld when its old or its
+new path matches. The reviewers still get the files. Set it on the machine that
+picks the level: a hub does not get a client's setting, so `review level` on a
+client that has one refuses. In every repository, passwords, keys, Italian tax
+codes, mail addresses and mobile numbers are masked, by their shape, in what
+that model gets; paths are masked for personal data only.
+
+A setting that cannot be read refuses the request, and the review level is
+`level3_required` with nothing sent to the model: an unsupported value, a key
+outside `[repos."owner/repo".review]`, or a key in a config file that
+is not valid TOML. The first two settings cover `review request`, `agent review` and
 `/gitmoot <reviewer> review` comments. A request through the hub passes the
 client machine's settings before it is sent (only the requester sees those
 counts), then the hub's. They do not mask

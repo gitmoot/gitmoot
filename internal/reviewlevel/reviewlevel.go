@@ -87,7 +87,12 @@ func IsFixedPath(path string) bool {
 type File struct {
 	Path         string
 	PreviousPath string
-	Patch        string
+	// ShownPath replaces Path in what the judge gets, when set.
+	ShownPath string
+	Patch     string
+	// Withheld keeps Patch from the judge, which sees only the path and the
+	// number of changed lines.
+	Withheld bool
 }
 
 // paths are the file's names: its path, and its old path when renamed.
@@ -449,6 +454,9 @@ func levelAnswer(response jev.Response) (jev.Answer, error) {
 	return answer, fmt.Errorf("%s answer %q is not an offered option", questionLevel, answer.Choice)
 }
 
+// withheldMarker stands for the content of a File that is Withheld.
+const withheldMarker = "[content withheld: private data]\n"
+
 // BuildState renders the model input. Every file path is always listed in
 // "files"; if the diff exceeds StateBudgetBytes each file gets a fair share of
 // the budget, smallest first, so one huge file cannot hide the others. A file
@@ -460,7 +468,7 @@ func BuildState(in Input) (map[string]any, bool) {
 	names := make([]string, len(in.Files))
 	total := 0
 	for i, file := range in.Files {
-		if file.Patch == "" {
+		if file.Patch == "" || file.Withheld {
 			complete = false
 		}
 		added, deleted := 0, 0
@@ -473,8 +481,17 @@ func BuildState(in Input) (map[string]any, bool) {
 				deleted++
 			}
 		}
-		names[i] = fmt.Sprintf("%s (+%d/-%d)", file.Path, added, deleted)
-		texts[i] = "diff --git a/" + file.Path + " b/" + file.Path + "\n" + file.Patch
+		shown := file.Path
+		if file.ShownPath != "" {
+			shown = file.ShownPath
+		}
+		names[i] = fmt.Sprintf("%s (+%d/-%d)", shown, added, deleted)
+		texts[i] = "diff --git a/" + shown + " b/" + shown + "\n"
+		if file.Withheld {
+			texts[i] += withheldMarker
+		} else {
+			texts[i] += file.Patch
+		}
 		total += len(texts[i])
 	}
 	if total > StateBudgetBytes {

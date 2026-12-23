@@ -9,8 +9,10 @@ import (
 	"unicode"
 )
 
-// The review level judge (JEV) is an outside model, so secret values are
-// masked before a title or patch is sent. Only literals and unquoted config
+// The review level judge (JEV) is an outside model, so secret values and
+// personal data are masked before a title or patch is sent. Personal data is
+// known by its shape: Italian tax codes, mail addresses and mobile numbers. Of
+// the lines with a secret name, only literals and unquoted config
 // values are hidden: calls, names and operators stay readable, because a
 // changed check on a token is exactly what the judge must see.
 
@@ -104,6 +106,17 @@ var (
 	judgeOpaqueRun  = regexp.MustCompile(`[\w+=-]{32,}`)
 	judgeBase64Line = regexp.MustCompile(`^[A-Za-z0-9+/]{16,}={0,2}$`)
 
+	judgeMailAddress = regexp.MustCompile(`(?i)[\p{L}\p{N}_.+%-]+(?:@|%40)(?:[\p{L}\p{N}-]+\.)+\p{L}{2,}`)
+	// judgePublicAddress is no person's address: a git remote, an example, a
+	// label in Kotlin (this@Session.close) or an image size (logo@2x.png).
+	judgePublicAddress = regexp.MustCompile(`(?i)^(?:git|this|super|return)@|@(?:[\w-]+\.)*example\.(?:com|org|net)$|@[1-4]x\.\w+$`)
+	// judgeTaxCode allows the letters that replace digits in codes that would
+	// otherwise be the same.
+	judgeTaxCode = regexp.MustCompile(`(?i)[A-Z]{6}[0-9LMNP-V]{2}[ABCDEHLMPRST][0-9LMNP-V]{2}[A-Z][0-9LMNP-V]{3}[A-Z]`)
+	// judgePhoneNumber is an Italian mobile number, with or without its prefix,
+	// or any number written with "+" and a country prefix, in any grouping.
+	judgePhoneNumber = regexp.MustCompile(`(?:(?:\+|00)?39[ \x{A0}./()-]{0,3})?3\d{2}(?:[ \x{A0}./()-]{0,3}\d){6,7}|\+[1-9]\d{0,2}(?:[ \x{A0}./()-]{0,3}\d){7,12}`)
+
 	judgeSecretName = regexp.MustCompile(`(?i)` + judgeSecretWord)
 	// judgeAssignment is a secret name, an operator and the start of an unquoted
 	// value.
@@ -158,6 +171,9 @@ const (
 // maskTitleForJudge masks the secrets of a pull request title.
 func maskTitleForJudge(title string) string { return newJudgeMask("title.txt").line(title) }
 
+// maskPathForJudge masks personal data in a file's path.
+func maskPathForJudge(path string) string { return newJudgeMask("path.txt").personalData(path) }
+
 // maskPatchForJudge masks the secrets of one file's patch line by line, so the
 // "+" or "-" that starts each line is kept.
 func maskPatchForJudge(file, patch string) string {
@@ -210,12 +226,70 @@ func (m judgeMask) line(line string) string {
 		line = m.besideSecretName(line)
 	}
 	// Last, because a run can hold "NAME=" and the first part of its value.
-	return judgeOpaqueRun.ReplaceAllStringFunc(line, func(run string) string {
+	line = judgeOpaqueRun.ReplaceAllStringFunc(line, func(run string) string {
 		if opaqueJudgeRun(run) {
 			return m.hide(run)
 		}
 		return run
 	})
+	return m.personalData(line)
+}
+
+// personalData hides tax codes, mail addresses and phone numbers anywhere in
+// a line.
+func (m judgeMask) personalData(line string) string {
+	line = judgeMailAddress.ReplaceAllStringFunc(line, func(address string) string {
+		if judgePublicAddress.MatchString(address) {
+			return address
+		}
+		return m.hide(address)
+	})
+	line = judgeTaxCode.ReplaceAllStringFunc(line, func(code string) string {
+		digits := 0
+		for _, char := range code {
+			if unicode.IsDigit(char) {
+				digits++
+			}
+		}
+		if digits < 4 {
+			return code // a name in code: of the seven digits letters replace few
+		}
+		return m.hide(code)
+	})
+	var out strings.Builder
+	written := 0
+	digitAt := func(i int) bool { return i >= 0 && i < len(line) && line[i] >= '0' && line[i] <= '9' }
+	for from := 0; from < len(line); {
+		at := judgePhoneNumber.FindStringIndex(line[from:])
+		if at == nil {
+			break
+		}
+		start, end := from+at[0], from+at[1]
+		if digitAt(end) {
+			// The match took digits of the next number: "339 123 456 312".
+			short := end
+			for short > start && digitAt(short-1) {
+				short--
+			}
+			for short > start && !digitAt(short-1) {
+				short--
+			}
+			if again := judgePhoneNumber.FindStringIndex(line[start:short]); again != nil && again[0] == 0 && again[1] == short-start {
+				end = short
+			}
+		}
+		// A part of a longer number, or of its decimals, is not a phone number,
+		// but one can start inside it: "id 345 3331234567".
+		if digitAt(start-1) || digitAt(end) || start > 0 && line[start-1] == '.' && digitAt(start-2) {
+			from = start + 1
+			continue
+		}
+		out.WriteString(line[written:start])
+		out.WriteString(m.hide(line[start:end]))
+		written, from = end, end
+	}
+	out.WriteString(line[written:])
+	return out.String()
 }
 
 func (m judgeMask) besideSecretName(line string) string {

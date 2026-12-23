@@ -22,6 +22,7 @@ import (
 	"github.com/gitmoot/gitmoot/internal/hubclient"
 	"github.com/gitmoot/gitmoot/internal/jev"
 	"github.com/gitmoot/gitmoot/internal/keychain"
+	"github.com/gitmoot/gitmoot/internal/pathglob"
 	"github.com/gitmoot/gitmoot/internal/reviewlevel"
 	"github.com/gitmoot/gitmoot/internal/workflow"
 )
@@ -75,6 +76,14 @@ func runReviewLevel(args []string, stdout, stderr io.Writer) int {
 	var decision reviewlevel.Decision
 	var verdict *reviewLevelGateResult
 	handled, code := withHubClient(*home, "", "review level", stderr, func(ctx context.Context, client *hubclient.Client, role string) error {
+		// The hub judges with its own settings only.
+		withheld, err := judgeWithheldPaths(*home, repo.FullName())
+		if err != nil {
+			return fmt.Errorf("nothing was sent to the hub: the repository's privacy settings are unreadable: %w", err)
+		}
+		if len(withheld) > 0 {
+			return fmt.Errorf("the hub picks the level and does not get this machine's judge_withheld_paths for %s: set it in the hub's config and remove it here", repo.FullName())
+		}
 		var answer struct {
 			Decision reviewlevel.Decision   `json:"decision"`
 			Gate     *reviewLevelGateResult `json:"gate"`
@@ -197,12 +206,15 @@ func decideAndPostReviewLevel(ctx context.Context, home string, repo github.Repo
 		if moved := reviewLevelComparisonMoved(pull, after); moved != "" {
 			return reviewlevel.Decision{}, false, fmt.Errorf("comparison of %s#%d %s during classification; run it again", repo.FullName(), pr, moved)
 		}
-		input.Files = reviewLevelFiles(files)
+		var newJudge func() reviewlevel.Judge
+		input.Files, newJudge = reviewLevelFiles(home, repo.FullName(), files, func() reviewlevel.Judge {
+			return newReviewLevelJudge(reviewLevelAPIKey(ctx, home))
+		})
 		if backgroundErr != nil {
 			fmt.Fprintf(warn, "warning: ignoring the configured background_paths: %v\n", backgroundErr)
 		}
 		input.BackgroundPaths = background
-		judge = newReviewLevelJudge(reviewLevelAPIKey(ctx, home))
+		judge = newJudge()
 	}
 
 	decision := reviewlevel.Decide(ctx, judge, jev.DefaultModel, input)
@@ -451,13 +463,42 @@ func newReviewLevelInput(repo github.Repository, pr int, title, headSHA string) 
 }
 
 // reviewLevelFiles is GitHub's changed files as the level decision reads
-// them, a renamed file's old path included, with secrets masked.
-func reviewLevelFiles(files []github.PullRequestFile) []reviewlevel.File {
+// them, a renamed file's old path included, with secrets masked, and the judge
+// that may see them. The content of a file whose old or new path matches
+// repo's judge_withheld_paths is kept from the judge; when that setting cannot
+// be read, the judge returned sends nothing.
+func reviewLevelFiles(home, repo string, files []github.PullRequestFile, judge func() reviewlevel.Judge) ([]reviewlevel.File, func() reviewlevel.Judge) {
+	withheld, err := judgeWithheldPaths(home, repo)
+	if err != nil {
+		judge = func() reviewlevel.Judge { return refusingJudge{err} }
+	}
 	out := make([]reviewlevel.File, 0, len(files))
 	for _, file := range files {
-		out = append(out, reviewlevel.File{Path: file.Filename, PreviousPath: file.PreviousFilename, Patch: maskPatchForJudge(file.Filename, file.Patch)})
+		_, private := pathglob.MatchAny(file.Filename, withheld)
+		if !private && file.PreviousFilename != "" {
+			_, private = pathglob.MatchAny(file.PreviousFilename, withheld)
+		}
+		out = append(out, reviewlevel.File{Path: file.Filename, PreviousPath: file.PreviousFilename, ShownPath: maskPathForJudge(file.Filename), Patch: maskPatchForJudge(file.Filename, file.Patch), Withheld: private})
 	}
-	return out
+	return out, judge
+}
+
+// judgeWithheldPaths is repo's judge_withheld_paths.
+func judgeWithheldPaths(home, repo string) ([]string, error) {
+	paths, err := pathsFromFlag(home)
+	if err != nil {
+		return nil, err
+	}
+	privacy, err := config.LoadReviewPrivacy(paths, repo)
+	return privacy.JudgeWithheldPaths, err
+}
+
+// refusingJudge sends nothing and fails with err, so the level is
+// level3_required and says why.
+type refusingJudge struct{ err error }
+
+func (j refusingJudge) Evaluate(context.Context, jev.Request) (jev.Exchange, error) {
+	return jev.Exchange{}, fmt.Errorf("nothing was sent to the judge: the repository's privacy settings are unreadable: %w", j.err)
 }
 
 // reviewLevelLogName is the file, in the Gitmoot home, that keeps every level
