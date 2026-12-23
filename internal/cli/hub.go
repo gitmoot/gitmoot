@@ -459,6 +459,7 @@ func hubAPI(home string, paths config.Paths, store *db.Store) http.Handler {
 		return http.StatusCreated, newMessageJSON(message), nil
 	})
 	registerHubWorkEndpoints(handle, home, store)
+	registerHubSeatEndpoints(handle, home, paths, store)
 	registerHubOMPEndpoints(handle, store)
 	return mux
 }
@@ -548,7 +549,7 @@ func startHub(home string, paths config.Paths, cfg config.HubConfig) (*hub.Serve
 		return nil, nil, err
 	}
 	hosts := append([]string{address.Addr().String()}, cfg.Advertise...)
-	handler := hub.Authenticate(store.ActiveHubMachineByFingerprint, time.Now, config.TailscalePrefixes, hubAllow(cfg.Allow, hubAPI(home, paths, store)))
+	handler := hub.Authenticate(store.ActiveHubMachineByFingerprint, time.Now, config.TailscalePrefixes, hubAllow(cfg, hubAPI(home, paths, store)))
 	server, err := hub.Serve(listener, authority, hosts, handler)
 	if err != nil {
 		_ = store.Close()
@@ -576,17 +577,21 @@ func hubGroupForPath(requestPath string) (group string, ok bool) {
 		return "tasks", true
 	case requestPath == "/v1/reviews" || strings.HasPrefix(requestPath, "/v1/reviews/"):
 		return "reviews", true
+	case requestPath == "/v1/campaigns" || requestPath == "/v1/notes" || strings.HasPrefix(requestPath, "/v1/notes/"):
+		return "campaigns", true
 	}
 	return "", false
 }
 
-// hubAllow serves a request only when its endpoint group is in allow ([hub]
-// allow, #2710). It runs after authentication and before routing, on every
+// hubAllow serves a request only when the calling machine may use its endpoint
+// group ([hub] allow, #2710, or that machine's own list, #3278). It runs after
+// authentication and before routing, on every
 // request. A path that is not in clean form is refused rather than resolved,
 // so no spelling of a path can be checked as one group and routed as another.
-func hubAllow(allow []string, next http.Handler) http.Handler {
-	allowed := slices.Clone(allow)
+func hubAllow(cfg config.HubConfig, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		caller, _ := hub.CallerFrom(r.Context())
+		allowed := cfg.AllowFor(caller.Machine.Name)
 		// r.URL.RawPath is set only for non-default escapes, so the escaped
 		// form itself is checked: no hub path needs an escape (a task ref
 		// travels in the query), and any percent sign is refused.

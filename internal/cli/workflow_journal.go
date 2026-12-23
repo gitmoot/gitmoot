@@ -7,6 +7,8 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net/http"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -15,6 +17,7 @@ import (
 	"github.com/gitmoot/gitmoot/internal/config"
 	"github.com/gitmoot/gitmoot/internal/db"
 	"github.com/gitmoot/gitmoot/internal/github"
+	"github.com/gitmoot/gitmoot/internal/hubclient"
 	workflowpkg "github.com/gitmoot/gitmoot/internal/workflow"
 )
 
@@ -234,6 +237,26 @@ func runWorkflowShow(args []string, stdout, stderr io.Writer) int {
 	if fetchLimit > 0 {
 		fetchLimit++
 	}
+	if handled, code := withHubClient(*home, "", "campaign show", stderr, func(ctx context.Context, client *hubclient.Client, role string) error {
+		var out hubCampaign
+		query := url.Values{"label": {label}, "limit": {strconv.Itoa(*limit)}}
+		if err := client.Do(ctx, http.MethodGet, "/v1/campaigns?"+query.Encode(), role, nil, &out); err != nil {
+			return err
+		}
+		if out.Campaign.Truncated {
+			fmt.Fprintf(stderr, "campaign show: showing the latest %d entries; pass --limit 0 for all or a larger --limit N\n", len(out.Campaign.Entries))
+		}
+		if out.Hidden > 0 {
+			fmt.Fprintf(stderr, "campaign show: %d more entries are outside this role's scope\n", out.Hidden)
+		}
+		if *jsonOutput {
+			return writeJSON(stdout, out.Campaign)
+		}
+		printWorkflowShow(stdout, out.Campaign)
+		return nil
+	}); handled {
+		return code
+	}
 	var data workflowShowData
 	if err := withStore(*home, func(store *db.Store) error {
 		var err error
@@ -261,20 +284,26 @@ func runWorkflowShow(args []string, stdout, stderr io.Writer) int {
 		}
 		return 0
 	}
-	fmt.Fprintf(stdout, "campaign: %s\n", summary.WorkflowID)
-	fmt.Fprintf(stdout, "description: %s\n", terminalSafeWorkflowText(out.Meta.Description))
-	fmt.Fprintf(stdout, "status: %s\n", terminalSafeWorkflowText(meta.Status))
-	if meta.Summary != "" {
-		fmt.Fprintf(stdout, "summary: %s\n", terminalSafeWorkflowText(meta.Summary))
-	}
-	fmt.Fprintf(stdout, "runs: %d\nnotes: %d\ntokens(best-effort): input=%d output=%d\nfirst: %s\nlast: %s\n",
-		summary.JobCount, summary.NoteCount, summary.InputTokens,
-		summary.OutputTokens, summary.FirstAt, summary.LastAt)
 	if truncated {
 		fmt.Fprintf(stderr, "campaign show: showing the latest %d of %d entries (%d runs, %d notes); pass --limit 0 for all or a larger --limit N\n",
 			len(entries), totalEntries, displayJobCount, displayNoteCount)
 	}
-	for _, entry := range entries {
+	printWorkflowShow(stdout, out)
+	return 0
+}
+
+func printWorkflowShow(stdout io.Writer, out workflowShowJSON) {
+	summary := out.Summary
+	fmt.Fprintf(stdout, "campaign: %s\n", summary.Campaign)
+	fmt.Fprintf(stdout, "description: %s\n", terminalSafeWorkflowText(out.Meta.Description))
+	fmt.Fprintf(stdout, "status: %s\n", terminalSafeWorkflowText(out.Meta.Status))
+	if out.Meta.Summary != "" {
+		fmt.Fprintf(stdout, "summary: %s\n", terminalSafeWorkflowText(out.Meta.Summary))
+	}
+	fmt.Fprintf(stdout, "runs: %d\nnotes: %d\ntokens(best-effort): input=%d output=%d\nfirst: %s\nlast: %s\n",
+		summary.RunCount, summary.NoteCount, summary.InputTokens,
+		summary.OutputTokens, summary.FirstAt, summary.LastAt)
+	for _, entry := range out.Entries {
 		if entry.Job != nil {
 			fmt.Fprintf(stdout, "%s\trun\t%s\t%s\t%s\t%s\n", entry.CreatedAt, entry.Job.ID, entry.Job.State, entry.Job.Type, entry.Job.Agent)
 		} else {
@@ -282,7 +311,6 @@ func runWorkflowShow(args []string, stdout, stderr io.Writer) int {
 				terminalSafeWorkflowText(entry.Note.Author), terminalSafeWorkflowText(entry.Note.Body))
 		}
 	}
-	return 0
 }
 
 // workflowDisplayDescription keeps pre-metadata/job-only workflows useful on
@@ -555,6 +583,19 @@ func runWorkflowNoteShow(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "note show: invalid note id %q\n", fs.Arg(0))
 		return 2
 	}
+	if handled, code := withHubClient(*home, "", "note show", stderr, func(ctx context.Context, client *hubclient.Client, role string) error {
+		var note campaignNoteJSON
+		if err := client.Do(ctx, http.MethodGet, fmt.Sprintf("/v1/notes/%d", noteID), role, nil, &note); err != nil {
+			return err
+		}
+		if *jsonOutput {
+			return writeJSON(stdout, note)
+		}
+		printCampaignNote(stdout, note)
+		return nil
+	}); handled {
+		return code
+	}
 	var note db.WorkflowNote
 	if err := withStore(*home, func(store *db.Store) error {
 		var err error
@@ -575,15 +616,33 @@ func runWorkflowNoteShow(args []string, stdout, stderr io.Writer) int {
 		}
 		return 0
 	}
+	printCampaignNote(stdout, newCampaignNoteJSON(note))
+	return 0
+}
+
+func printCampaignNote(stdout io.Writer, note campaignNoteJSON) {
 	writeLine(stdout, "note: %d", note.ID)
-	writeLine(stdout, "campaign: %s", note.WorkflowID)
+	writeLine(stdout, "campaign: %s", note.Campaign)
 	writeLine(stdout, "author: %s", terminalSafeWorkflowText(note.Author))
 	if note.Repo != "" {
 		writeLine(stdout, "repo: %s", terminalSafeWorkflowText(note.Repo))
 	}
 	writeLine(stdout, "created: %s", note.CreatedAt)
 	writeLine(stdout, "body: %s", terminalSafeWorkflowFullBody(note.Body))
-	return 0
+}
+
+var errCampaignNotRegistered = errors.New("is not registered; use campaign register first")
+
+// addCampaignNote saves a note on a campaign that exists.
+func addCampaignNote(ctx context.Context, store *db.Store, note db.WorkflowNote, meta db.WorkflowMeta) (db.WorkflowNote, error) {
+	exists, err := store.WorkflowExists(ctx, note.WorkflowID)
+	if err != nil {
+		return db.WorkflowNote{}, err
+	}
+	if !exists {
+		return db.WorkflowNote{}, fmt.Errorf("campaign %q %w", note.WorkflowID, errCampaignNotRegistered)
+	}
+	return store.InsertWorkflowNoteWithMeta(ctx, note, meta)
 }
 
 func runWorkflowNote(args []string, stdout, stderr io.Writer) int {
@@ -657,6 +716,23 @@ func runWorkflowNote(args []string, stdout, stderr io.Writer) int {
 			workdirSet = true
 		}
 	})
+	if handled, code := withHubClient(*home, "", "note add", stderr, func(ctx context.Context, client *hubclient.Client, role string) error {
+		if summarySet || statusSet || paneSet || sessionSet || workdirSet {
+			return errors.New("--summary, --status, --pane, --session and --workdir are not available through the hub")
+		}
+		var out campaignNoteAddJSON
+		if err := client.Do(ctx, http.MethodPost, "/v1/notes", role,
+			hubNoteInput{Campaign: label, Body: body, Repo: *repo, Author: *author}, &out); err != nil {
+			return err
+		}
+		if *jsonOutput {
+			return writeJSON(stdout, out)
+		}
+		printCampaignNoteAdded(stdout, label, out.Note.ID)
+		return nil
+	}); handled {
+		return code
+	}
 	if !*noAuto && (!paneSet || !sessionSet || !workdirSet) {
 		detected := detectWorkflowCoordinatorIdentity(context.Background())
 		if !paneSet {
@@ -700,14 +776,6 @@ func runWorkflowNote(args []string, stdout, stderr io.Writer) int {
 	}
 	var out workflowNoteOutput
 	err := withStoreAndPaths(*home, func(paths config.Paths, store *db.Store) error {
-		ctx := context.Background()
-		exists, err := store.WorkflowExists(ctx, label)
-		if err != nil {
-			return err
-		}
-		if !exists {
-			return fmt.Errorf("campaign %q is not registered; use campaign register first", label)
-		}
 		note := db.WorkflowNote{WorkflowID: label, Author: *author, Body: body, Repo: noteRepo}
 		meta := db.WorkflowMeta{
 			WorkflowID:     label,
@@ -722,7 +790,8 @@ func runWorkflowNote(args []string, stdout, stderr io.Writer) int {
 			Status:         *status,
 			StatusSet:      statusSet,
 		}
-		out.Note, err = store.InsertWorkflowNoteWithMeta(ctx, note, meta)
+		var err error
+		out.Note, err = addCampaignNote(context.Background(), store, note, meta)
 		return err
 	})
 	if err != nil {
@@ -736,6 +805,10 @@ func runWorkflowNote(args []string, stdout, stderr io.Writer) int {
 		}
 		return 0
 	}
-	fmt.Fprintf(stdout, "saved note to campaign %s as entry %d; journal only, no notification queued\n", label, out.Note.ID)
+	printCampaignNoteAdded(stdout, label, out.Note.ID)
 	return 0
+}
+
+func printCampaignNoteAdded(stdout io.Writer, label string, id int64) {
+	fmt.Fprintf(stdout, "saved note to campaign %s as entry %d; journal only, no notification queued\n", label, id)
 }
