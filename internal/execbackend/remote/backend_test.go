@@ -190,6 +190,7 @@ func TestRemoteInstallOmpUsesAnIdenticalCopyInTheImage(t *testing.T) {
 	}{
 		{"same", host, 0o644, 0},
 		{"older and longer", "an older omp program", 0o755, 1},
+		{"older and read-only", "an older omp program", 0o444, 1},
 		{"cut short", host[:5], 0o755, 1},
 		{"empty", "", 0o755, 1},
 		{"none", "", 0, 1},
@@ -227,6 +228,9 @@ func TestRemoteInstallOmpUsesAnIdenticalCopyInTheImage(t *testing.T) {
 			}
 			if string(got) != host || info.Mode().Perm() != 0o700 {
 				t.Errorf("installed %q with mode %04o", got, info.Mode().Perm())
+			}
+			if _, err := os.Stat(local + ".image"); !os.IsNotExist(err) {
+				t.Errorf("the image's copy was left beside omp: %v", err)
 			}
 		})
 	}
