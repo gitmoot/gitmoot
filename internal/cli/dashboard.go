@@ -111,6 +111,7 @@ func runDashboard(args []string, stdout, stderr io.Writer) int {
 	all := fs.Bool("all", false, "show full lists without truncation or grouping")
 	web := fs.Bool("web", false, "serve the read-only web dashboard (reviewers, PRs, runs, campaigns) until interrupted")
 	webAddr := fs.String("addr", "127.0.0.1:8080", "address for --web to listen on")
+	publicAddr := fs.String("public-addr", "", "with --web, also serve a public version on this address: repositories, job titles and counts only. Point a public proxy here, never at --addr, which serves job instructions, answers and messages")
 	pprofAddr := fs.String("pprof-addr", "", "with --web, off by default; if set (use a loopback addr, e.g. 127.0.0.1:6061) serve net/http/pprof on it for live diagnostics (#3073)")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -130,7 +131,7 @@ func runDashboard(args []string, stdout, stderr io.Writer) int {
 	// it. A mutant that deleted this branch survived the whole package (#1787
 	// review N2) precisely because nothing could observe the branch being taken.
 	if *web {
-		return runDashboardWebFn(*home, *webAddr, strings.TrimSpace(*pprofAddr), stdout, stderr)
+		return runDashboardWebFn(*home, *webAddr, strings.TrimSpace(*publicAddr), strings.TrimSpace(*pprofAddr), stdout, stderr)
 	}
 
 	// Everything else prints the styled one-shot snapshot.

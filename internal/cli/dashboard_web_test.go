@@ -1423,7 +1423,7 @@ func TestRunDashboardWebPprofGate(t *testing.T) {
 		var stdout, stderr dashboardSyncBuffer
 		done := make(chan int, 1)
 		go func() {
-			done <- runDashboardWebContext(ctx, home, "127.0.0.1:0", "127.0.0.1:0", &stdout, &stderr)
+			done <- runDashboardWebContext(ctx, home, "127.0.0.1:0", "", "127.0.0.1:0", &stdout, &stderr)
 		}()
 
 		banner := waitForReady(t, &stdout, done)
@@ -1470,7 +1470,7 @@ func TestRunDashboardWebPprofGate(t *testing.T) {
 			var stdout, stderr dashboardSyncBuffer
 			done := make(chan int, 1)
 			go func() {
-				done <- runDashboardWebContext(ctx, home, "127.0.0.1:0", blank, &stdout, &stderr)
+				done <- runDashboardWebContext(ctx, home, "127.0.0.1:0", "", blank, &stdout, &stderr)
 			}()
 
 			banner := waitForReady(t, &stdout, done)

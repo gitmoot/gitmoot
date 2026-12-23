@@ -35,13 +35,13 @@ import (
 // read-only (it never mutates workflow state) and is never invoked from the
 // daemon path — it is a foreground `gitmoot dashboard --web` server that blocks
 // until interrupted (SIGINT/SIGTERM).
-func runDashboardWeb(home, addr, pprofAddr string, stdout, stderr io.Writer) int {
+func runDashboardWeb(home, addr, publicAddr, pprofAddr string, stdout, stderr io.Writer) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	return runDashboardWebContext(ctx, home, addr, pprofAddr, stdout, stderr)
+	return runDashboardWebContext(ctx, home, addr, publicAddr, pprofAddr, stdout, stderr)
 }
 
-func runDashboardWebContext(ctx context.Context, home, addr, pprofAddr string, stdout, stderr io.Writer) int {
+func runDashboardWebContext(ctx context.Context, home, addr, publicAddr, pprofAddr string, stdout, stderr io.Writer) int {
 	if _, err := initializedPaths(home); err != nil {
 		fmt.Fprintf(stderr, "dashboard: %v\n", err)
 		return 1
@@ -60,20 +60,34 @@ func runDashboardWebContext(ctx context.Context, home, addr, pprofAddr string, s
 		return 1
 	}
 	srv := &http.Server{Handler: newDashboardWebHandler(ds)}
+	var publicLn net.Listener
+	publicSrv := &http.Server{Handler: newPublicDashboardHandler(ds)}
+	if publicAddr != "" {
+		if publicLn, err = net.Listen("tcp", publicAddr); err != nil {
+			_ = ln.Close()
+			fmt.Fprintf(stderr, "dashboard: --public-addr: %v\n", err)
+			return 1
+		}
+	}
 	defer startPprofServer(ctx, pprofAddr, stdout)()
 	// /api/health serves the worktree-usage block from this background
 	// inspection; it lives exactly as long as the server.
 	ds.startWorktreeRefresher()
 	defer ds.stopWorktreeRefresher()
 
-	errc := make(chan error, 1)
+	errc := make(chan error, 2)
 	go func() { errc <- srv.Serve(ln) }()
 	fmt.Fprintf(stdout, "gitmoot dashboard serving read-only at http://%s (Ctrl-C to stop)\n", ln.Addr())
+	if publicLn != nil {
+		go func() { errc <- publicSrv.Serve(publicLn) }()
+		fmt.Fprintf(stdout, "gitmoot dashboard serving repositories and job titles only at http://%s\n", publicLn.Addr())
+	}
 
 	select {
 	case <-ctx.Done():
 		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
+		_ = publicSrv.Shutdown(shutCtx)
 		_ = srv.Shutdown(shutCtx)
 		fmt.Fprintln(stdout)
 		return 0
