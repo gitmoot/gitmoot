@@ -297,6 +297,85 @@ func TestCaptureWrapperStreamsWhileTheCommandRuns(t *testing.T) {
 // Output is streamed while the command runs, not held until it exits, so a
 // run the copy cannot repair still returns what it streamed (usage records a
 // failed review is billed for; #3049 review round 2).
+// The copy of a running command already holds every whole row it wrote, so a
+// reader at the deadline sees which one was last (#3314).
+func TestCaptureCopyHoldsEachRowWhileTheCommandRuns3314(t *testing.T) {
+	if _, err := exec.LookPath("stdbuf"); err != nil {
+		t.Skip("stdbuf is not installed")
+	}
+	tmp := t.TempDir()
+	request := captureExecRequest(e2b.StartRequest{Name: "sh", Args: []string{"-c", "echo skipped; echo started; read -r _"}}, "ROWS", []string{"skip"})
+	cmd := exec.Command(request.Name, request.Args...)
+	cmd.Env = append(os.Environ(), "TMPDIR="+tmp)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = stdin.Close(); _ = cmd.Wait() }()
+	var copied []byte
+	for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		if copied, _ = os.ReadFile(filepath.Join(tmp, "gitmoot-exec-ROWS", "out")); len(copied) > 0 {
+			break
+		}
+	}
+	if string(copied) != "started\n" {
+		t.Fatalf("copy of the running command = %q, want the row it wrote", copied)
+	}
+}
+
+// A provider that delivers output only at exit leaves nothing at the deadline:
+// the result and the live reader are answered from the unfinished copy, whole
+// lines only (#3314). A cancelled command is not read.
+func TestRemoteExecReadsTheUnfinishedCopyAtTheDeadline3314(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		cancelled  bool
+		wantResult string
+		wantLive   string
+	}{
+		{name: "deadline", wantResult: "keep 1\nkeep 2\n", wantLive: "keep 1\ndrop\nkeep 2\n"},
+		{name: "cancelled", cancelled: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Setenv("TMPDIR", t.TempDir())
+			harness := newProviderHarness(t)
+			backend := harness.backend(t)
+			instance := provisionAndSync(t, backend, testSourceRepo(t))
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			release := make(chan struct{})
+			t.Cleanup(func() { close(release) })
+			harness.mu.Lock()
+			harness.dropStart = func(args []string) bool {
+				if slices.Contains(args, "gitmoot-exec") {
+					harness.mu.Unlock()
+					if test.cancelled {
+						cancel()
+					}
+					<-release
+					harness.mu.Lock()
+				}
+				return false
+			}
+			harness.mu.Unlock()
+
+			var live bytes.Buffer
+			runCtx := subprocess.WithStdoutRetention(ctx, func(line []byte) bool { return bytes.HasPrefix(line, []byte("keep")) })
+			result, err := execbackend.InstanceRunner{Backend: backend, Instance: instance}.RunStream(runCtx, workspacePath, &live, "sh", "-c", `printf 'keep 1\ndrop\nkeep 2\nkeep cut'`)
+			want := context.DeadlineExceeded
+			if test.cancelled {
+				want = context.Canceled
+			}
+			if !errors.Is(err, want) || result.Stdout != test.wantResult || live.String() != test.wantLive {
+				t.Fatalf("RunStream = %q, live %q, %v; want %q, live %q, %v", result.Stdout, live.String(), err, test.wantResult, test.wantLive, want)
+			}
+		})
+	}
+}
+
 func TestRemoteExecKeepsStreamedOutputWhenTheStreamCannotBeRecovered(t *testing.T) {
 	t.Setenv("TMPDIR", t.TempDir())
 	harness := newProviderHarness(t)

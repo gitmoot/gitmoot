@@ -4143,6 +4143,44 @@ func TestOmpProviderEvidenceComesFromSuccessfulRuntimeOutput(t *testing.T) {
 	})
 }
 
+// A run stopped at its deadline names the tool call that had no result yet; a
+// failure on a live context, or with every call answered, names none (#3314).
+func TestOmpDeadlineNamesTheRunningTool3314(t *testing.T) {
+	const calls = `{"type":"message_end","message":{"role":"assistant","content":[` +
+		`{"type":"toolCall","id":"c1","name":"read","arguments":{"path":"a.go"}},` +
+		`{"type":"toolCall","id":"c2","name":"bash","arguments":{"command":"make credential-check"}},` +
+		`{"type":"toolCall","id":"c3","name":"grep","arguments":{}}],"stopReason":"toolUse"}}` + "\n"
+	answer := func(id string) string {
+		return `{"type":"message_end","message":{"role":"toolResult","toolCallId":"` + id + `","content":[]}}` + "\n"
+	}
+	expired, cancel := context.WithTimeout(context.Background(), 0)
+	defer cancel()
+	for _, test := range []struct {
+		name   string
+		ctx    context.Context
+		stdout string
+		want   string
+	}{
+		{"running", expired, calls + answer("c1") + answer("c3"), `the tool "bash" was still running`},
+		{"all answered", expired, calls + answer("c1") + answer("c2") + answer("c3"), ""},
+		{"live context", context.Background(), calls, ""},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			runner := &fakeRunner{results: []subprocess.Result{{Stdout: test.stdout}}, errs: []error{context.DeadlineExceeded}}
+			_, err := (OmpAdapter{Runner: runner, Dir: "/repo"}).Deliver(test.ctx, ompTestAgent(), Job{Prompt: "work"})
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("Deliver error = %v, want the deadline kept", err)
+			}
+			if named := strings.Contains(err.Error(), "still running"); named != (test.want != "") || !strings.Contains(err.Error(), test.want) {
+				t.Fatalf("Deliver error = %v, want %q named", err, test.want)
+			}
+			if strings.Contains(err.Error(), "credential") || strings.Contains(err.Error(), "authentication required") {
+				t.Fatalf("Deliver error = %v, carries the call's arguments", err)
+			}
+		})
+	}
+}
+
 func TestOmpModelProvider(t *testing.T) {
 	provider, err := OmpModelProvider("  kimi-code/k3  ")
 	if err != nil || provider != "kimi-code" {

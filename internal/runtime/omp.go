@@ -361,7 +361,14 @@ func (a OmpAdapter) Deliver(ctx context.Context, agent Agent, job Job) (Result, 
 		}
 		delivered.Raw = result.Stdout + result.Stderr
 		delivered.SessionDiag = retention.sessionDiag(result, err, sessionID)
-		return delivered, ompCommandError(result, err)
+		failure := ompCommandError(result, err)
+		// Added after the classification, which scans the failure's text, and
+		// without the call's arguments: they are the model's and stay in the
+		// transcript (#3314).
+		if tool := ompUnfinishedTool(result.Stdout); tool != "" && ctx.Err() != nil {
+			failure = fmt.Errorf("%w; stopped while the tool %.40q was still running (its call is in the run's transcript)", failure, tool)
+		}
+		return delivered, failure
 	}
 	// EXIT 0 IS NOT SUCCESS for omp under --mode=json: its process.exit(1) on a
 	// model error lives inside an `if (mode === "text")` branch, so a failed turn
@@ -1688,6 +1695,42 @@ func parseOmpStreamJSONWithProvider(output string) (string, string, ompUsage, om
 		return "", sessionID, usage, ompFinalModel{}, errors.New("omp stream carried no assistant text")
 	}
 	return finalText, sessionID, usage, final, nil
+}
+
+// ompUnfinishedTool names the last tool the stream's assistant messages called
+// that has no result on it, or "".
+func ompUnfinishedTool(output string) string {
+	type call struct{ id, name string }
+	var open []call
+	for line := range strings.Lines(output) {
+		var event struct {
+			Type    string `json:"type"`
+			Message struct {
+				Role       string          `json:"role"`
+				ToolCallID string          `json:"toolCallId"`
+				Content    json.RawMessage `json:"content"`
+			} `json:"message"`
+		}
+		if json.Unmarshal([]byte(line), &event) != nil || event.Type != "message_end" {
+			continue
+		}
+		switch event.Message.Role {
+		case "assistant":
+			var parts []struct{ Type, ID, Name string }
+			_ = json.Unmarshal(event.Message.Content, &parts)
+			for _, part := range parts {
+				if part.Type == "toolCall" {
+					open = append(open, call{id: part.ID, name: part.Name})
+				}
+			}
+		case "toolResult":
+			open = slices.DeleteFunc(open, func(c call) bool { return c.id == event.Message.ToolCallID })
+		}
+	}
+	if len(open) == 0 {
+		return ""
+	}
+	return open[len(open)-1].name
 }
 
 // ompStopReasonIsTruncation reports whether a FINAL assistant stopReason means the
