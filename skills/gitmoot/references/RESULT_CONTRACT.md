@@ -160,8 +160,9 @@ include concrete evidence fields:
   request or config the reviewer saw (name it in `trigger`), or
   `"constructed"` when the reviewer made it up to exercise the code. P1 means
   real data or real users (owner rule 2026-12-04), so a constructed trigger is
-  `P2` and never a regression. Matched case-insensitively; any other value,
-  or none, changes nothing.
+  `P2` and never a regression. Matched case-insensitively; `"contrived"`,
+  `"hypothetical"` and `"synthetic"` count as constructed. Any other value, or
+  none, changes nothing.
 
 `P0` findings are untouched. Gitmoot enforces this once, when it records the
 result, and stores the changed values:

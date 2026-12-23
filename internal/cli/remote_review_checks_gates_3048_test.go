@@ -606,8 +606,8 @@ func TestChecksRoutedReviewKeepsTheRemoteGates(t *testing.T) {
 		t.Fatalf("no job event names both the unreadable checks and the invalid config file; events: %+v", events)
 	})
 
-	// #3306: the config file says nothing about a stale head.
-	t.Run("a stale head refusal does not blame the config file", func(t *testing.T) {
+	// #3145: a readable skip would have turned the stale-head gate off too.
+	t.Run("a stale head refusal names the config file no skip can come from", func(t *testing.T) {
 		f := checksRoutedAdmissionFixture(t, "checks_remote_gates = \"skip\"\nremote_require_ci_green = true\nremote_require_ci_green = true\n")
 		f.github.pull.HeadSHA = strings.Repeat("b", 40)
 		f.run(t)
@@ -619,8 +619,8 @@ func TestChecksRoutedReviewKeepsTheRemoteGates(t *testing.T) {
 		for _, event := range events {
 			if strings.Contains(event.Message, "is stale") {
 				stale = true
-				if strings.Contains(event.Message, "not valid TOML") {
-					t.Errorf("the refusal blames the config file: %s", event.Message)
+				if !strings.Contains(event.Message, "not valid TOML") {
+					t.Errorf("the refusal does not name the invalid config file: %s", event.Message)
 				}
 			}
 		}

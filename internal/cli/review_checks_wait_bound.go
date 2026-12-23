@@ -47,13 +47,13 @@ var reviewChecksWaitEventKinds = map[string]string{
 }
 
 // checksWait reports why a refusal is one a routed review waits out: CI that
-// is pending, CI that is red by its own checks (not a GitHub read standing in
-// for them), or, for a checks-routed review, checks GitHub could not report.
+// is pending, CI that is red, or, for a checks-routed review, checks GitHub
+// could not report.
 func (e *remoteReviewAdmissionRefusal) checksWait() (string, bool) {
 	switch {
 	case e.reason == remoteReviewAvoidedCIPending:
 		return reviewChecksWaitPending, true
-	case e.reason == remoteReviewAvoidedRedCI && e.forgeErr == nil:
+	case e.reason == remoteReviewAvoidedRedCI:
 		return reviewChecksWaitRed, true
 	case e.reason == remoteReviewAvoidedForgeUnreadable:
 		return reviewChecksWaitUnreadable, true

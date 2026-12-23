@@ -17,10 +17,10 @@ import (
 func TestPostMergeReviewDoesNotWaitForChecks3279(t *testing.T) {
 	red := []github.PullRequestCheck{{Name: "mac", State: "FAILURE", Bucket: "fail"}}
 	for name, tc := range map[string]struct {
-		postMerge, merged, staleHead bool
-		route                        string
-		checks                       []github.PullRequestCheck
-		provisions                   int
+		postMerge, merged, staleHead, headMoves bool
+		route                                   string
+		checks                                  []github.PullRequestCheck
+		provisions                              int
 	}{
 		"merged, red":                      {postMerge: true, merged: true, checks: red, provisions: 1},
 		"merged, no checks":                {postMerge: true, merged: true, provisions: 1},
@@ -29,6 +29,9 @@ func TestPostMergeReviewDoesNotWaitForChecks3279(t *testing.T) {
 		"merged at another head":           {postMerge: true, merged: true, staleHead: true, checks: red},
 		"merged, repository requires CI":   {postMerge: true, merged: true, route: "remote_require_ci_green = true\n", checks: red},
 		"merged, that rule unreadable":     {postMerge: true, merged: true, route: "remote_require_ci_green = \"maybe\"\n", checks: red},
+		// #3306: a head that moved is not waiting for its checks.
+		"merged, that rule unreadable, head moves": {postMerge: true, merged: true, headMoves: true, route: "remote_require_ci_green = \"maybe\"\n",
+			checks: []github.PullRequestCheck{{Name: "build", State: "success"}}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := checksRoutedAdmissionFixture(t, tc.route)
@@ -52,6 +55,11 @@ func TestPostMergeReviewDoesNotWaitForChecks3279(t *testing.T) {
 				f.github.pull.HeadSHA = "ffffffffffffffffffffffffffffffffffffffff"
 			}
 			f.github.checks = tc.checks
+			if tc.headMoves {
+				f.worker.ReviewAdmissionGitHubFactory = func(string) remoteReviewAdmissionGitHub {
+					return &protectionMovesHead3133{stub: f.github, moveHeadAtRead: 2}
+				}
+			}
 			f.run(t)
 			if f.backend.provisionCalls != tc.provisions {
 				t.Fatalf("provision calls = %d, want %d", f.backend.provisionCalls, tc.provisions)

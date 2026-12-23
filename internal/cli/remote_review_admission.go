@@ -35,6 +35,10 @@ const (
 	// or checks GitHub could not report (#3048). Like ci_pending it holds the
 	// review queued and retries rather than failing it.
 	remoteReviewAvoidedForgeUnreadable = "forge_unreadable"
+	// remoteReviewAvoidedChecksUnreadable is any other remote review whose
+	// checks GitHub could not report. Nothing is known to be red, and it does
+	// not wait for its checks.
+	remoteReviewAvoidedChecksUnreadable = "checks_unreadable"
 
 	// remoteReviewMaxRetargets bounds how often admission re-classifies a
 	// head whose pull request keeps being retargeted while it is read.
@@ -155,14 +159,14 @@ func (w jobWorker) admitRemoteReview(ctx context.Context, job db.Job, payload wo
 		}
 		// Every refusal by these gates is built here, so a checks-routed
 		// review's wait or failure always says when the config file cannot
-		// turn them off (#3145). A stale head is refused whatever that file
-		// says about CI, so the note explains nothing there (#3306).
+		// turn them off (#3145). waitNote explains a wait for checks, so a
+		// stale head, refused whatever its checks say, goes without (#3306).
 		var waitNote string
 		refuse := func(reason, detail string) *remoteReviewAdmissionRefusal {
 			if reason != remoteReviewAvoidedStale {
-				detail += waitNote + checksGateOptOutUnreadableNote(reviewConfig, payload)
+				detail += waitNote
 			}
-			return newRemoteReviewGateRefusal(reason, detail)
+			return newRemoteReviewGateRefusal(reason, detail+checksGateOptOutUnreadableNote(reviewConfig, payload))
 		}
 		// A checks-routed review was gated only from #3048 on: a GitHub read
 		// that fails says nothing about its head or CI, so it waits and reads
@@ -209,7 +213,7 @@ func (w jobWorker) admitRemoteReview(ctx context.Context, job db.Job, payload wo
 		if payload.PolicyRoutedReview || checksRouteWaits || requireGreen {
 			checks, err := remoteReviewHeadChecks(ctx, client, repo, head)
 			if err != nil {
-				return false, unreadable(remoteReviewAvoidedRedCI, fmt.Sprintf("remote review CI policy could not read the checks of head %s: %v", head, err), err)
+				return false, unreadable(remoteReviewAvoidedChecksUnreadable, fmt.Sprintf("remote review CI policy could not read the checks of head %s: %v", head, err), err)
 			}
 			// Only the protection of the branch the pull request targets can
 			// say a check is optional. Classifying can read it, so the pull
