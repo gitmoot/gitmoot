@@ -75,6 +75,16 @@ var judgeSecretForms = []struct{ file, line string }{
 	{"a.php", "<!-- password: %s -->"},
 	{"a.m", "% password: %s"},
 	{"a.fs", "(* password: %s *)"},
+	{"a.go", " *\tpassword: %s"},
+	{"a.java", " *password: %s"},
+	{"a.java", " ** password: %s"},
+	{"a.ts", " *- password: %s"},
+	{"a.java", " *\tDB_PASSWORD=%s"},
+	{"a.sh", "PASSWORD=[abc],[%s]"},
+	{"a.sh", "PASSWORD=[abc],{%s"},
+	{"a.yaml", "password: [abc],[%s]"},
+	{"a.yaml", "password: [abc],melon=%s"},
+	{"a.sql", "SELECT 1; #password: %s"},
 	{"a.sh", "DB_PASSWORD=[abc]%s"},
 	{"a.sh", "PASSWORD={},%s"},
 	{"a.go", "\t// password: [abc]%s"},
@@ -260,6 +270,11 @@ func TestMaskPatchForJudgeKeepsCodeReadable(t *testing.T) {
 		{"a.php", "+function f(#[\\SensitiveParameter] string $token = DEFAULT_TOKEN, bool $admin = false)"},
 		{"a.pl", "+$#tokens; $token == $expected"},
 		{"a.go", "+\t*token = nextToken"},
+		{"a.c", "+\t*password += other;"},
+		{"a.m", "+if (count % 2 && token == expected) {"},
+		{"a.sql", "+SELECT * FROM #sessions WHERE token = @expected AND admin = 1"},
+		{"a.fs", "+List.fold (*) 1 tokens |> fun token -> token = expected"},
+		{"a.yaml", "+x: [{auth: {enabled: false}}, {auth: {enabled: false}}]"},
 		{"a.ts", "+const region = AsiaPacificSoutheast"},
 		{"README.md", "+Send `{\"auth\": {\"enabled\": false}}` first"},
 		{"a.py", "+\"\"\"Return the token of a user.\"\"\""},
@@ -299,6 +314,10 @@ func TestMaskPatchForJudgeKeepsLinesApart(t *testing.T) {
 		if got[0] != got[2] {
 			t.Errorf("%s: the same line got two readings: %q", change.file, got)
 		}
+	}
+	const link = "+Auth token: [create one](https://example.com/tokens) and then disable the expiry check"
+	if got := maskPatchForJudge("README.md", link); !strings.HasSuffix(got, " and then disable the expiry check") {
+		t.Errorf("the words after the link are hidden: %q", got)
 	}
 	if got := maskTitleForJudge("fix auth: disable expiry check"); got != "fix auth: disable expiry check" {
 		t.Errorf("title = %q", got)

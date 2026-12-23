@@ -131,8 +131,15 @@ var (
 	judgeFlowPlain  = regexp.MustCompile(`^[^{}\[\],"']+`)
 	// What may follow a closed object or list: in a config file its end or the
 	// next entry, elsewhere no word that sticks to it.
-	judgeFlowEnd    = regexp.MustCompile(`^[}\]\s]*(?:$|\s#|,\s*(?:$|["{\[]|[\w.-]+\s*[:=]))`)
-	judgeFlowEndAny = regexp.MustCompile(`^(?:[^\s\pL\pN]*(?:\s|$)|[}\]]*,\s*["{\[])`)
+	judgeFlowEnd    = regexp.MustCompile(`^(?:[}\]\s]*(?:$|\s#|,\s*(?:$|"|[\w.-]+\s*:))|\s*[}\]][}\]\s]*,\s*[{\[])`)
+	judgeTableEnd   = regexp.MustCompile(`^[}\]\s]*(?:$|\s#|,\s*(?:$|"|[\w.-]+\s*=))`) // in TOML
+	judgeFlowEndAny = regexp.MustCompile(`^(?:[^\s\pL\pN]*(?:\s|$)|[}\]]*,\s*"|[}\]]+,\s*[{\[])`)
+	judgeSticky     = regexp.MustCompile(`^\S*`)
+	// judgeStarCode is a line of code that starts with a pointer, not with the
+	// star of a block comment.
+	judgeStarCode = regexp.MustCompile(`^\*+[A-Za-z_][\w.>\[\]-]*\s*(?:[-+*/|&^:]?=|\+\+|--)`)
+	// judgeSQLName is a temporary table such as #sessions, not a comment.
+	judgeSQLName    = regexp.MustCompile(`^#\w+(?:[^\w:=]|$)`)
 	judgeSecretList = regexp.MustCompile(`(?i)secrets["']?\s*[:=]?\s*$`)
 	judgeEnvName    = regexp.MustCompile(`^[A-Z]+(?:_[A-Z0-9]+)*$`)
 )
@@ -213,7 +220,7 @@ func (m judgeMask) besideSecretName(line string) string {
 	kind := m.kind
 	if kind == judgeCode {
 		trimmed := strings.TrimSpace(line)
-		if marker := m.commentAt(trimmed, 0); marker != "" && judgeCommentEnds[marker] == "" || trimmed == "*" || strings.HasPrefix(trimmed, "* ") || strings.HasPrefix(trimmed, "*/") {
+		if marker := m.commentAt(trimmed, 0); marker != "" && judgeCommentEnds[marker] == "" || strings.HasPrefix(trimmed, "*") && !judgeStarCode.MatchString(trimmed) {
 			kind = judgeProse
 		}
 	}
@@ -246,14 +253,23 @@ func (m judgeMask) commentAt(line string, i int) string {
 		}
 		switch {
 		case marker == "//" && i > 0 && line[i-1] == ':', // a URL
-			m.ext == ".php" && strings.HasPrefix(rest, "#["), // an attribute
-			m.ext == ".pl" && i > 0 && line[i-1] == '$',      // $#list
-			m.ext == ".sql" && strings.HasPrefix(rest, "#>"): // a JSON operator
+			m.ext == ".php" && strings.HasPrefix(rest, "#["),                                     // an attribute
+			m.ext == ".pl" && i > 0 && line[i-1] == '$',                                          // $#list
+			m.ext == ".sql" && (strings.HasPrefix(rest, "#>") || judgeSQLName.MatchString(rest)), // a JSON operator
+			m.ext == ".m" && marker == "%" && !judgeStatementStart(line[:i]),
+			m.ext == ".fs" && strings.HasPrefix(rest, "(*)"): // the operator as a function
 			continue
 		}
 		return marker
 	}
 	return ""
+}
+
+// judgeStatementStart reports whether no code stands before a "%" that would
+// make it the modulo of Objective-C.
+func judgeStatementStart(before string) bool {
+	before = strings.TrimSpace(before)
+	return before == "" || strings.HasSuffix(before, ";")
 }
 
 // comment finds the first comment in a line of code: where it starts and ends.
@@ -461,11 +477,18 @@ func (m judgeMask) flow(name, value string, kind judgeTextKind) (string, int) {
 			out.WriteByte(c)
 			if len(outer) == 0 {
 				end := judgeFlowEnd
-				if kind != judgeConfig {
+				if table {
+					end = judgeTableEnd
+				} else if kind != judgeConfig {
 					end = judgeFlowEndAny
 				}
 				if !end.MatchString(rest[1:]) {
-					return "", 0
+					if kind == judgeConfig {
+						return "", 0
+					}
+					// The word that sticks to it belongs to the value.
+					size := i + 1 + len(judgeSticky.FindString(rest[1:]))
+					return m.hide(value[:size]), size
 				}
 				return out.String(), i + 1
 			}
