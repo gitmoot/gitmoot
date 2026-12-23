@@ -204,6 +204,9 @@ func TestLocalReviewMonitorNeverStopsRunningReviewForLowSpace(t *testing.T) {
 		// does not stop a review while the local floor holds; the fallback is
 		// logged with its measurement. A failing local measurement still stops it.
 		{"janitor_unavailable_above_floor", "statfs failed"},
+		// Janitor answers with an expired sample while its sampler hangs or
+		// restarts: the local floor decides, as for no answer.
+		{"janitor_sample_stale_above_floor", "statfs failed"},
 		// #2667: a rejected answer after the local fallback took over still
 		// fails closed, although the local floor holds.
 		{"janitor_other_policy_after_fallback", "is not the approved policy"},
@@ -263,7 +266,7 @@ func runLowSpaceMonitorScenario(t *testing.T, trigger, wantReason string) {
 		return diskFilesystemUsage{TotalBytes: 500_000_000_000, FreeBytes: free.Load()}, nil
 	})
 	previous := runJanitorStatus
-	var janitorDown atomic.Bool
+	var janitorDown, janitorStale atomic.Bool
 	var validity atomic.Int64
 	validity.Store(int64(6 * time.Second))
 	var policy atomic.Value
@@ -276,7 +279,11 @@ func runLowSpaceMonitorScenario(t *testing.T, trigger, wantReason string) {
 		for device := range devices {
 			volumes = append(volumes, fmt.Sprintf(`{"filesystem_key":"device:%d","device":%d,"state":%q,"admission_hold":false,"available_bytes":%d,"reserve_bytes":10000000000,"target_bytes":20000000000,"reason":"measured"}`, device, device, state.Load().(string), free.Load()))
 		}
-		return []byte(janitorStatusJSON(time.Now(), time.Duration(validity.Load()), policy.Load().(string), volumes...)), nil
+		sampledAt := time.Now()
+		if janitorStale.Load() {
+			sampledAt = sampledAt.Add(-3 * time.Minute)
+		}
+		return []byte(janitorStatusJSON(sampledAt, time.Duration(validity.Load()), policy.Load().(string), volumes...)), nil
 	}
 	t.Cleanup(func() { runJanitorStatus = previous })
 	runner := &reviewCapacityBlockingRunner{started: make(chan struct{})}
@@ -327,6 +334,18 @@ func runLowSpaceMonitorScenario(t *testing.T, trigger, wantReason string) {
 		validity.Store(int64(2 * time.Minute))
 		time.Sleep(2*reviewCapacityInterval + time.Second)
 		policy.Store(strings.Repeat("0", len(janitorTestPolicyHash)))
+	case "janitor_sample_stale_above_floor":
+		free.Store(15_000_000_000)
+		state.Store("cleanup_needed")
+		janitorStale.Store(true)
+		select {
+		case <-finished:
+			events, _ := store.ListJobEvents(ctx, job.ID)
+			t.Fatalf("a stale Janitor sample stopped the review above the local floor: %v events=%+v", runErr, events)
+		case <-time.After(time.Duration(validity.Load()) + 3*reviewCapacityInterval + time.Second):
+		}
+		requireLocalGuardLogged(t, paths, "janitor capacity sample is stale", 15_000_000_000)
+		broken.Store(true)
 	case "janitor_unavailable_above_floor", "janitor_other_policy_after_fallback":
 		free.Store(15_000_000_000)
 		state.Store("cleanup_needed")
@@ -337,7 +356,7 @@ func runLowSpaceMonitorScenario(t *testing.T, trigger, wantReason string) {
 			t.Fatalf("a Janitor that did not answer stopped the review above the local floor: %v events=%+v", runErr, events)
 		case <-time.After(time.Duration(validity.Load()) + 3*reviewCapacityInterval + time.Second):
 		}
-		requireLocalGuardLogged(t, paths, 15_000_000_000)
+		requireLocalGuardLogged(t, paths, "janitor status unavailable", 15_000_000_000)
 		if trigger == "janitor_unavailable_above_floor" {
 			broken.Store(true)
 		} else {
@@ -477,7 +496,7 @@ func (r *reviewCapacityBlockingRunner) LookPath(name string) (string, error) {
 
 // requireLocalGuardLogged finds a janitor_unavailable_local_guard row in the
 // capacity log that names the failed read and carries the local measurement.
-func requireLocalGuardLogged(t *testing.T, paths config.Paths, wantFree uint64) {
+func requireLocalGuardLogged(t *testing.T, paths config.Paths, wantCause string, wantFree uint64) {
 	t.Helper()
 	raw, err := os.ReadFile(filepath.Join(paths.Home, "review-capacity.jsonl"))
 	if err != nil {
@@ -492,7 +511,7 @@ func requireLocalGuardLogged(t *testing.T, paths config.Paths, wantFree uint64) 
 		if err := json.Unmarshal([]byte(line), &entry); err != nil {
 			t.Fatalf("capacity log line %q: %v", line, err)
 		}
-		if entry.Phase == "janitor_unavailable_local_guard" && strings.Contains(entry.Detail, "janitor status unavailable") &&
+		if entry.Phase == "janitor_unavailable_local_guard" && strings.Contains(entry.Detail, wantCause) &&
 			strings.Contains(entry.Detail, fmt.Sprintf("free_bytes=%d", wantFree)) &&
 			len(entry.Measurements) == 1 && entry.Measurements[0].Available == wantFree {
 			return
