@@ -456,6 +456,8 @@ Usage of dashboard:
     	write the snapshot as JSON
   -pprof-addr string
     	with --web, off by default; if set (use a loopback addr, e.g. 127.0.0.1:6061) serve net/http/pprof on it for live diagnostics (#3073)
+  -public-addr string
+    	with --web, also serve a public version on this address: repositories, job titles, reviewer names and counts only. Point a public proxy here, never at --addr, which serves job instructions, answers and messages
   -web
     	serve the read-only web dashboard (reviewers, PRs, runs, campaigns) until interrupted
 ```
