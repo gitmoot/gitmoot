@@ -124,8 +124,9 @@ var captureReadTimeout = 10 * time.Minute
 
 // captureReadAttemptTimeout bounds one attempt of one read request, so a
 // response that started and then stalled is read again instead of holding the
-// whole read-back.
-var captureReadAttemptTimeout = 2 * time.Minute
+// whole read-back. It is longer than envd's reattach window, so an attempt
+// whose stream dropped can still be reattached.
+var captureReadAttemptTimeout = e2b.DefaultEnvdReattachWindow + time.Minute
 
 // captureReplayDelays are the waits before each further attempt of one read
 // request. The outage that detached the command can still be going on when the

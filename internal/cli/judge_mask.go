@@ -305,7 +305,7 @@ func (m judgeMask) personalData(line string) string {
 		// The match can start at a number before the phone number and end inside
 		// it: "via Roma 312 333 123 4567". Hide both to their end.
 		for next := start + 1; next < end; next++ {
-			if !digitAt(next-1) || line[next] == '+' {
+			if !digitAt(next - 1) {
 				end = max(end, phoneEnd(next))
 			}
 		}

@@ -14,6 +14,7 @@ import (
 	"github.com/gitmoot/gitmoot/internal/db"
 	"github.com/gitmoot/gitmoot/internal/github"
 	"github.com/gitmoot/gitmoot/internal/github/githubtest"
+	"github.com/gitmoot/gitmoot/internal/workflow"
 )
 
 const privateValue3270 = "marie.dupont-3270"
@@ -107,9 +108,11 @@ func TestReviewTextFilterReadsTheStoresConfigFile3270(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(home, config.ConfigName), []byte("# unrelated\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	poller := defaultRegisteredRepoPoller(nil, 1, false, io.Discard, home, config.PathsForHome(home).Home)
+	resolved := config.PathsForHome(home).Home
+	poller := defaultRegisteredRepoPoller(nil, 1, false, io.Discard, home, resolved)
+	single := newSingleRepoSupervisorDaemon(github.Repository{Owner: "owner", Name: "repo"}, nil, nil, workflow.Engine{}, home, resolved, "", io.Discard, time.Minute, false)
 	for name, filter := range map[string]func(context.Context, string, string) (string, []db.JobEvent, error){
-		"raw home": reviewTextFilter(storeConfigFile(home)), "resolved home": poller.FilterReviewText,
+		"raw home": single.FilterReviewText, "resolved home": poller.FilterReviewText,
 	} {
 		if text, events, err := filter(context.Background(), "owner/repo", "ask "+privateValue3270); err != nil || text != "ask [MASKED]" || len(events) != 1 {
 			t.Errorf("%s: filtered text = %q, events %v, err %v; want the masked text and its event", name, text, events, err)

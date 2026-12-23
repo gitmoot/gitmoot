@@ -147,6 +147,53 @@ func TestADiskRoutedReviewWaitsForARetryWhenAdmissionHitsAForgeOutage3044(t *tes
 	})
 }
 
+// #3269: an outage between two reads of pending checks does not start the
+// review's bounded wait for them again.
+func TestAForgeOutageKeepsTheChecksWaitOfADiskRoutedReview3269(t *testing.T) {
+	f := diskRoutedAdmissionFixture(t)
+	containReviews(t, f)
+	pending := []github.PullRequestCheck{{Name: "build", Bucket: "pending"}}
+	for step, checksErr := range []error{nil, github.TransientError{Err: errors.New("gh: HTTP 503")}, nil} {
+		f.github.checks, f.github.checksErr = pending, checksErr
+		f.run(t)
+		job, payload, events := f.reload(t)
+		if job.State != string(workflow.JobQueued) || payload.BlockerRetryAt == "" {
+			t.Fatalf("step %d: state=%s retry_at=%q events=%+v; want queued with a retry", step, job.State, payload.BlockerRetryAt, events)
+		}
+		payload.BlockerRetryAt = time.Now().UTC().Add(-time.Second).Format(time.RFC3339Nano)
+		encoded, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f.store.UpdateJobPayload(f.ctx, job.ID, string(encoded)); err != nil {
+			t.Fatal(err)
+		}
+		if job, err = f.store.GetJob(f.ctx, job.ID); err != nil {
+			t.Fatal(err)
+		}
+		if step < 2 && len(diskGuardRemoteReviews(f.ctx, f.worker, []db.Job{job}, "low disk", nil)) != 1 {
+			t.Fatalf("step %d: the expired hold was not switched remote again", step)
+		}
+		if f.job, err = f.store.GetJob(f.ctx, job.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, _, events := f.reload(t)
+	// One minute per event, so the start of the wait names the event it is.
+	base, first := time.Date(2026, 12, 23, 0, 0, 0, 0, time.UTC), time.Time{}
+	for i := range events {
+		at := base.Add(time.Duration(i) * time.Minute)
+		events[i].CreatedAt = at.Format(time.DateTime)
+		if first.IsZero() && events[i].Kind == diskGuardChecksPendingEventKind {
+			first = at
+		}
+	}
+	window, waiting := reviewChecksWaitFromEvents(events)
+	if !waiting || first.IsZero() || !window.since.Equal(first) || window.reason != reviewChecksWaitPending {
+		t.Fatalf("wait %+v (waiting %v), want pending since %s; events %+v", window, waiting, first, events)
+	}
+}
+
 // resetlessRateLimit is gh's primary rate-limit failure, which the GitHub
 // client returns untyped when its reset probe finds no window.
 const resetlessRateLimit = "gh: API rate limit exceeded for user ID 1. (HTTP 403)"
