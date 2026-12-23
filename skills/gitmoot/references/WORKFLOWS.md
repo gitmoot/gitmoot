@@ -78,7 +78,10 @@ that is not valid TOML never turns the gates off: the skip applies again once
 the file parses, and meanwhile every gate wait or refusal of a checks-routed
 review ends with a note that the file is not valid TOML, so no skip applies.
 A skip added while a review's CI is read also stops that red or pending
-result from failing or holding it.
+result from failing or holding it. A `--post-merge` review on this route does
+not wait for checks once the pull request is merged at the reviewed head: a
+check that went red there cannot be run again. `remote_require_ci_green = true`
+still holds it.
 
 A remote review is stopped at its run deadline: its job timeout, clamped,
 on a provider whose sandboxes have a fixed lifetime, to 5 minutes before the

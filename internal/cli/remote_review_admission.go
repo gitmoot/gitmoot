@@ -190,7 +190,12 @@ func (w jobWorker) admitRemoteReview(ctx context.Context, job db.Job, payload wo
 			return false, err
 		}
 		requireGreen := reviewConfig.For(repo.FullName()).RemoteRequireCIGreen
-		if payload.PolicyRoutedReview || payload.ReviewChecksRouted || requireGreen {
+		// A checks-routed post-merge review of a pull request GitHub reports
+		// as merged does not wait for checks: its head is final, and a check
+		// that went red for an infrastructure reason cannot be run again
+		// there (#3279). A repository that requires green CI keeps its rule.
+		checksRouteWaits := payload.ReviewChecksRouted && !(payload.PostMergeReview && pull.Merged)
+		if payload.PolicyRoutedReview || checksRouteWaits || requireGreen {
 			checks, err := remoteReviewHeadChecks(ctx, client, repo, head)
 			if err != nil {
 				return false, unreadable(remoteReviewAvoidedRedCI, fmt.Sprintf("remote review CI policy could not read the checks of head %s: %v", head, err), err)
