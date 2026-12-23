@@ -119,10 +119,15 @@ the machine and role that made it.
 its own `org/ROLE` campaign, and the notes and runs of repositories in its
 scope. A note bound to no repository stays on the hub machine, unless it is one
 of the first two. `campaign show` leaves the other entries out and says how
-many; the description and status are given only when nothing is left out. A new
-note needs a repository in the role's scope, and its author is always the
-caller's role. Campaigns are registered, described and closed on the hub
-machine.
+many; the description and status are given only when nothing is left out. A
+campaign with nothing for the role is "not found". A new note needs a
+repository in the role's scope and a campaign the role can read that is not
+`done` or `settled`; its author is always the caller's role. No line of it may
+start with `[` and a letter, because such lines are control records.
+Campaigns are registered, described, closed and reopened on the hub machine.
+
+**Org chart.** Every role gets the structure and state of all roles. Pane, last
+command, detail, reasons and alerts are given for the caller's own role only.
 
 The task and review endpoints refuse a repository outside the caller role's
 org `scope`. A review request's `head_sha`, when given, must be the full

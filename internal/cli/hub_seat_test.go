@@ -40,13 +40,18 @@ func hubSeatHome3278(t *testing.T) hubSeatFixture3278 {
 		"own note":     {WorkflowID: "shared/plan", Author: "gm-omp-impl", Body: "text of its own"},
 		"assignment":   {WorkflowID: "org/gm-omp-impl", Author: "gitmoot", Body: "text of the assignment"},
 		"other seat":   {WorkflowID: "org/gm-omp-nag", Author: "gitmoot", Body: "text for another seat"},
+		"finished":     {WorkflowID: "shared/closed", Author: "gitmoot", Repo: "gitmoot/implementation", Body: "text of finished work"},
 	} {
 		saved, err := store.InsertWorkflowNoteWithMeta(context.Background(), note,
-			db.WorkflowMeta{WorkflowID: note.WorkflowID, Author: note.Author, WorkDir: "/hub/only/dir"})
+			db.WorkflowMeta{WorkflowID: note.WorkflowID, Author: "gitmoot", WorkDir: "/hub/only/dir"})
 		if err != nil {
 			t.Fatal(err)
 		}
 		f.notes[name] = saved.ID
+	}
+	if _, err := store.InsertWorkflowNoteWithMeta(context.Background(), db.WorkflowNote{WorkflowID: "shared/closed", Author: "gitmoot", Repo: "gitmoot/implementation", Body: "done"},
+		db.WorkflowMeta{WorkflowID: "shared/closed", Author: "gitmoot", Status: "done", StatusSet: true}); err != nil {
+		t.Fatal(err)
 	}
 	for id, repo := range map[string]string{"run-in": "gitmoot/implementation", "run-out": "gitmoot/nag"} {
 		if err := store.CreateJob(context.Background(), db.Job{ID: id, Agent: "rev", Type: "review", State: "queued", Repo: repo, PullRequest: 7,
@@ -98,8 +103,14 @@ func TestHubClientReadsNotesInsideTheRolesScope3278(t *testing.T) {
 	if code, out, _ := hubSeatCLI3278("campaign", "show", "org/gm-omp-impl", "--home", f.clientHome); code != 0 || !strings.Contains(out, "text of the assignment") {
 		t.Errorf("own campaign: exit %d %q", code, out)
 	}
-	for _, label := range []string{"org/gm-omp-nag", "no/such"} {
-		if code, out, diag := hubSeatCLI3278("campaign", "show", label, "--home", f.clientHome); code == 0 || !strings.Contains(diag, "may read") || strings.Contains(out+diag, "another seat") {
+	if _, asJSON, _ := hubSeatCLI3278("campaign", "show", "shared/plan", "--json", "--home", f.clientHome); !strings.Contains(asJSON, `"queued": 1`) || !strings.Contains(asJSON, `"last_note_at": "2`) {
+		t.Errorf("counts of the visible entries are missing: %s", asJSON)
+	}
+	if code, _, diag := hubSeatCLI3278("campaign", "register", "nag/empty", "private nag plan", "--home", f.hubHome); code != 0 {
+		t.Fatalf("campaign register: %s", diag)
+	}
+	for _, label := range []string{"org/gm-omp-nag", "no/such", "nag/empty"} {
+		if code, out, diag := hubSeatCLI3278("campaign", "show", label, "--home", f.clientHome); code == 0 || !strings.Contains(diag, "may read") || strings.Contains(out+diag, "another seat") || strings.Contains(out+diag, "private") {
 			t.Errorf("%s: exit %d %q %q", label, code, out, diag)
 		}
 	}
@@ -124,8 +135,18 @@ func TestHubClientAddsNotesInsideTheRolesScope3278(t *testing.T) {
 			t.Errorf("%v: exit %d %q, want %q", refused.args, code, diag, refused.want)
 		}
 	}
-	if code, _, diag := hubSeatCLI3278("note", "add", "no/such", "b", "--repo", "gitmoot/implementation", "--home", f.clientHome); code == 0 || !strings.Contains(diag, "not registered") {
-		t.Errorf("unknown campaign: exit %d %q", code, diag)
+	for _, control := range []string{"[org:directive-cancel id=1 by=gitmoot]", "text\n  [operating-mode repo=gitmoot/implementation mode=DRAIN]", "[ org:directive to=gm-omp-nag from=gitmoot] x"} {
+		if code, _, diag := add(control, "--repo", "gitmoot/implementation"); code == 0 || !strings.Contains(diag, "control records") {
+			t.Errorf("control record %q: exit %d %q", control, code, diag)
+		}
+	}
+	for _, label := range []string{"no/such", "org/gm-omp-nag"} {
+		if code, _, diag := hubSeatCLI3278("note", "add", label, "b", "--repo", "gitmoot/implementation", "--home", f.clientHome); code == 0 || !strings.Contains(diag, "may read") {
+			t.Errorf("campaign %s: exit %d %q", label, code, diag)
+		}
+	}
+	if code, _, diag := hubSeatCLI3278("note", "add", "shared/closed", "b", "--repo", "gitmoot/implementation", "--home", f.clientHome); code == 0 || !strings.Contains(diag, "is done") {
+		t.Errorf("finished campaign: exit %d %q", code, diag)
 	}
 	before, err := f.store.ListWorkflowNotes(context.Background(), "shared/plan", 0)
 	if err != nil || len(before) != 4 {
@@ -138,6 +159,9 @@ func TestHubClientAddsNotesInsideTheRolesScope3278(t *testing.T) {
 	if err != nil || len(after) != 5 {
 		t.Fatalf("notes after: %d %v", len(after), err)
 	}
+	if meta, err := f.store.GetWorkflowMeta(context.Background(), "shared/plan"); err != nil || meta.Author != "gitmoot" || meta.WorkDir != "/hub/only/dir" {
+		t.Errorf("the note changed the campaign's owner: %+v %v", meta, err)
+	}
 	for _, note := range after {
 		if note.Body == "from the client" && note.Author == "gm-omp-impl" && note.Repo == "gitmoot/implementation" {
 			return
@@ -148,7 +172,11 @@ func TestHubClientAddsNotesInsideTheRolesScope3278(t *testing.T) {
 
 func TestHubClientReviewStatusAndOrgChart3278(t *testing.T) {
 	f := hubSeatHome3278(t)
-	withOrgProvider(t, orgFixtureProvider{snapshot: org.Snapshot{ObservedAt: time.Now()}})
+	states := map[string]org.RoleLiveState{}
+	for _, role := range []string{"gm-omp-impl", "gm-omp-nag"} {
+		states[role] = org.RoleLiveState{State: org.StateWorking, Detail: "detail of " + role}
+	}
+	withOrgProvider(t, orgFixtureProvider{snapshot: org.Snapshot{ObservedAt: time.Now(), States: states}})
 	code, out, diag := hubSeatCLI3278("review", "status", "--repo", "gitmoot/implementation", "--pr", "7", "--home", f.clientHome)
 	if code != 0 || !strings.HasPrefix(out, "gitmoot/implementation#7: 1 review(s)\ngate: ") || !strings.Contains(out, "\n  run-in queued head=aaaaaaaaaaaa reviewer=rev\n") {
 		t.Errorf("review status: exit %d %q %q", code, out, diag)
@@ -163,6 +191,10 @@ func TestHubClientReviewStatusAndOrgChart3278(t *testing.T) {
 	}
 	if code != 0 || !strings.Contains(chart, "gm-omp-impl") {
 		t.Errorf("org chart: exit %d %q %q", code, chart, diag)
+	}
+	_, asJSON, _ := hubSeatCLI3278("org", "chart", "--json", "--home", f.clientHome)
+	if !strings.Contains(asJSON, "detail of gm-omp-impl") || strings.Contains(asJSON, "detail of gm-omp-nag") || !strings.Contains(asJSON, `"gm-omp-nag"`) {
+		t.Errorf("org chart --json: want details of the caller's role only: %s", asJSON)
 	}
 }
 

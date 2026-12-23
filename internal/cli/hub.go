@@ -606,7 +606,11 @@ func hubAllow(cfg config.HubConfig, next http.Handler) http.Handler {
 			return
 		}
 		if group != "" && !slices.Contains(allowed, group) {
-			hub.WriteError(w, http.StatusForbidden, fmt.Sprintf("the hub does not serve %s to remote machines ([hub] allow = [%s])", group, strings.Join(allowed, ", ")))
+			setting, who := "[hub]", "remote machines"
+			if _, own := cfg.MachineAllow[caller.Machine.Name]; own {
+				setting, who = "[hub.machines."+caller.Machine.Name+"]", "machine "+caller.Machine.Name
+			}
+			hub.WriteError(w, http.StatusForbidden, fmt.Sprintf("the hub does not serve %s to %s (%s allow = [%s])", group, who, setting, strings.Join(allowed, ", ")))
 			return
 		}
 		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), hubAllowKey{}, allowed)))

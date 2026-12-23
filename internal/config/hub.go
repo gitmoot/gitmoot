@@ -98,13 +98,18 @@ func LoadHubConfig(paths Paths) (HubConfig, error) {
 			continue
 		}
 		if section, ok := sectionHeader(line); ok {
-			if section == "" && malformedHeaderTargets(line, "hub") {
+			header := parseTableHeader(line)
+			if (section == "" || header.path == "") && malformedHeaderTargets(line, "hub") {
 				return HubConfig{}, fmt.Errorf("malformed section header %q", line)
 			}
-			current = section == "hub"
-			machine = ""
-			if name, ok := strings.CutPrefix(section, "hub."); ok {
-				if machine, ok = hubMachineSection(name); !ok {
+			current, machine = false, ""
+			if len(header.keys) > 0 && header.keys[0] == "hub" {
+				current = len(header.keys) == 1 && !header.array
+				if len(header.keys) == 3 && header.keys[1] == "machines" && !header.array {
+					// Machine names are stored in lower case.
+					machine = strings.ToLower(header.keys[2])
+				}
+				if !current && machine == "" {
 					return HubConfig{}, fmt.Errorf("unknown section %q (want [hub] or [hub.machines.NAME])", line)
 				}
 			}
@@ -167,14 +172,6 @@ func LoadHubConfig(paths Paths) (HubConfig, error) {
 		return HubConfig{}, errors.New("[hub].advertise needs [hub].listen")
 	}
 	return cfg, nil
-}
-
-// hubMachineSection returns the machine that a [hub.REST] header names.
-// Machine names are stored in lower case.
-func hubMachineSection(rest string) (string, bool) {
-	name, ok := strings.CutPrefix(rest, "machines.")
-	name = strings.ToLower(strings.Trim(strings.TrimSpace(name), `"'`))
-	return name, ok && name != ""
 }
 
 // parseHubAllow reads a list of endpoint groups. The result is never nil: an

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -46,7 +47,7 @@ type hubNoteInput struct {
 //
 // A note or run is served only to a role that may read it: see hubNoteVisible.
 func registerHubSeatEndpoints(handle func(string, hubHandler), home string, paths config.Paths, store *db.Store) {
-	handle("GET /v1/org/chart", func(ctx context.Context, _ hub.Caller, _ config.OrgConfig, _ *http.Request) (int, any, error) {
+	handle("GET /v1/org/chart", func(ctx context.Context, caller hub.Caller, _ config.OrgConfig, _ *http.Request) (int, any, error) {
 		shared, err := loadOrgSharedState(ctx, paths, store, time.Now().UTC())
 		if err != nil {
 			return http.StatusInternalServerError, nil, errors.New("org state unavailable")
@@ -54,6 +55,14 @@ func registerHubSeatEndpoints(handle func(string, hubHandler), home string, path
 		rows, err := buildOrgStatusRows(ctx, &shared, herdrOrgLiveSource, "chart", false)
 		if err != nil {
 			return http.StatusBadGateway, nil, errors.New("live agent state unavailable")
+		}
+		// The structure and state are for every role. What another role is
+		// working on, and where, can name repositories the caller may not see.
+		for i := range rows {
+			if rows[i].Role != caller.Role {
+				rows[i].Pane, rows[i].LastCommand, rows[i].ProviderDetail = "", "", ""
+				rows[i].FlagReason, rows[i].UnavailableReason, rows[i].UndeliveredAlerts = "", "", nil
+			}
 		}
 		return http.StatusOK, hubOrgChart{Roles: rows, Warnings: shared.Warnings}, nil
 	})
@@ -82,20 +91,9 @@ func registerHubSeatEndpoints(handle func(string, hubHandler), home string, path
 		if err != nil || limit < 0 {
 			return http.StatusBadRequest, nil, errors.New("limit must be 0 or more")
 		}
-		notFound := fmt.Errorf("campaign %q not found, or it holds nothing role %s may read", label, caller.Role)
-		if exists, err := store.WorkflowExists(ctx, label); err != nil {
-			return http.StatusInternalServerError, nil, errors.New("campaign unavailable")
-		} else if !exists {
-			return http.StatusNotFound, nil, notFound
-		}
-		// Every entry is loaded, because the limit counts readable ones.
-		data, err := workflowShowLoader(ctx, store, label, 0)
+		out, status, err := loadHubCampaign(ctx, store, org, caller.Role, label)
 		if err != nil {
-			return http.StatusInternalServerError, nil, errors.New("campaign unavailable")
-		}
-		out := hubVisibleCampaign(org, caller.Role, data)
-		if len(out.Campaign.Entries) == 0 && out.Hidden > 0 {
-			return http.StatusNotFound, nil, notFound
+			return status, nil, err
 		}
 		if limit > 0 && len(out.Campaign.Entries) > limit {
 			out.Campaign.Entries = out.Campaign.Entries[len(out.Campaign.Entries)-limit:]
@@ -129,6 +127,12 @@ func registerHubSeatEndpoints(handle func(string, hubHandler), home string, path
 		if input.Body == "" || len(input.Body) > workflowNoteBodyMax {
 			return http.StatusBadRequest, nil, fmt.Errorf("body must be non-empty and at most %d bytes", workflowNoteBodyMax)
 		}
+		// A line that starts with [name is how the hub machine writes control
+		// records (directives, mode decisions, review receipts), which are
+		// trusted for the machine they come from. None is taken from remote.
+		if hubControlLine.MatchString(input.Body) {
+			return http.StatusForbidden, nil, errors.New("a note added through the hub may not have a line that starts with [ and a letter: such lines are control records")
+		}
 		if input.Author != "" && input.Author != caller.Role {
 			return http.StatusForbidden, nil, fmt.Errorf("a note from this machine is written by role %s, not %q", caller.Role, input.Author)
 		}
@@ -141,12 +145,22 @@ func registerHubSeatEndpoints(handle func(string, hubHandler), home string, path
 		if status, err := hubRequireScope(org, caller.Role, repo.FullName()); err != nil {
 			return status, nil, err
 		}
+		// A role adds only where it can read. The store reopens a finished
+		// campaign on any new note, and that is for the hub machine to decide.
+		if _, status, err := loadHubCampaign(ctx, store, org, caller.Role, label); err != nil {
+			return status, nil, err
+		}
+		if meta, err := store.GetWorkflowMeta(ctx, label); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return http.StatusInternalServerError, nil, errors.New("campaign unavailable")
+		} else if db.IsTerminalWorkflowStatus(meta.Status) {
+			return http.StatusConflict, nil, fmt.Errorf("campaign %q is %s; it is reopened on the hub machine", label, meta.Status)
+		}
 		if err := store.RecordHubWrite(ctx, caller.Machine.ID, caller.Role, "note.add", label+" "+repo.FullName(), time.Now().UTC()); err != nil {
 			return http.StatusInternalServerError, nil, errors.New("could not record the hub write; no note was saved")
 		}
 		note, err := addCampaignNote(ctx, store,
 			db.WorkflowNote{WorkflowID: label, Author: caller.Role, Body: input.Body, Repo: repo.FullName()},
-			db.WorkflowMeta{WorkflowID: label, Author: caller.Role})
+			db.WorkflowMeta{WorkflowID: label})
 		if errors.Is(err, errCampaignNotRegistered) {
 			return http.StatusNotFound, nil, err
 		}
@@ -155,6 +169,30 @@ func registerHubSeatEndpoints(handle func(string, hubHandler), home string, path
 		}
 		return http.StatusCreated, campaignNoteAddJSON{Note: newCampaignNoteJSON(note)}, nil
 	})
+}
+
+var hubControlLine = regexp.MustCompile(`(?m)^\s*\[\s*[A-Za-z]`)
+
+// loadHubCampaign returns the part of a campaign role may read. One that holds
+// nothing for the role is reported as not found, whether it is empty or not;
+// its own org campaign always exists for it.
+func loadHubCampaign(ctx context.Context, store *db.Store, org config.OrgConfig, roleName, label string) (hubCampaign, int, error) {
+	notFound := fmt.Errorf("campaign %q not found, or it holds nothing role %s may read", label, roleName)
+	if exists, err := store.WorkflowExists(ctx, label); err != nil {
+		return hubCampaign{}, http.StatusInternalServerError, errors.New("campaign unavailable")
+	} else if !exists {
+		return hubCampaign{}, http.StatusNotFound, notFound
+	}
+	// Every entry is loaded: a limit counts readable ones.
+	data, err := workflowShowLoader(ctx, store, label, 0)
+	if err != nil {
+		return hubCampaign{}, http.StatusInternalServerError, errors.New("campaign unavailable")
+	}
+	out := hubVisibleCampaign(org, roleName, data)
+	if len(out.Campaign.Entries) == 0 && label != "org/"+roleName {
+		return hubCampaign{}, http.StatusNotFound, notFound
+	}
+	return out, http.StatusOK, nil
 }
 
 // hubNoteVisible says whether role may read note through the hub: its own
@@ -178,9 +216,10 @@ func hubRepoInScope(org config.OrgConfig, roleName, repo string) bool {
 
 // hubVisibleCampaign is campaign show's output limited to the entries role may
 // read. The summary is rebuilt from those entries, because the stored one
-// quotes the latest note. The description can come from the first note, so it
-// and the status are given only when nothing is hidden. The coordinator's
-// pane, session and directory describe the hub machine and are never given.
+// quotes the latest note; that quote is left out. The description can come
+// from the first note, so it and the status are given only when nothing is
+// hidden. The coordinator's pane, session and directory describe the hub
+// machine and are never given.
 func hubVisibleCampaign(org config.OrgConfig, roleName string, data workflowShowData) hubCampaign {
 	var jobs []db.Job
 	var notes []db.WorkflowNote
@@ -192,16 +231,37 @@ func hubVisibleCampaign(org config.OrgConfig, roleName string, data workflowShow
 		jobs = append(jobs, job)
 		summary.InputTokens += job.InputTokens
 		summary.OutputTokens += job.OutputTokens
+		summary.LastAt = max(summary.LastAt, job.UpdatedAt)
+		switch job.State {
+		case string(workflowpkg.JobQueued):
+			summary.Queued++
+		case string(workflowpkg.JobRunning):
+			summary.Running++
+		case string(workflowpkg.JobSucceeded):
+			summary.Succeeded++
+		case string(workflowpkg.JobFailed):
+			summary.Failed++
+			summary.LastFailureAt = max(summary.LastFailureAt, job.UpdatedAt)
+		case string(workflowpkg.JobBlocked):
+			summary.Blocked++
+			summary.LastFailureAt = max(summary.LastFailureAt, job.UpdatedAt)
+		case string(workflowpkg.JobCancelled):
+			summary.Cancelled++
+		}
 	}
 	for _, note := range data.notes {
 		if hubNoteVisible(org, roleName, note) {
 			notes = append(notes, note)
+			if note.CreatedAt >= summary.LastNoteAt {
+				summary.LastNoteAt, summary.LastAuthor = note.CreatedAt, note.Author
+			}
 		}
 	}
+	summary.LastAt = max(summary.LastAt, summary.LastNoteAt)
 	entries := mergeWorkflowTimeline(jobs, notes)
 	summary.JobCount, summary.NoteCount = len(jobs), len(notes)
 	if len(entries) > 0 {
-		summary.FirstAt, summary.LastAt = entries[0].CreatedAt, entries[len(entries)-1].CreatedAt
+		summary.FirstAt = entries[0].CreatedAt
 	}
 	hidden := len(data.jobs) + len(data.notes) - len(entries)
 	meta := db.WorkflowMeta{}
