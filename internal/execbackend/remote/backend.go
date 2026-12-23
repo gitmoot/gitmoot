@@ -106,8 +106,10 @@ type Backend struct {
 	ownerPID     int
 	ownerStart   string
 	ownerAlive   func(pid int, bootID, startTime string) bool
-	// partBytes overrides envdUploadPartBytes; tests lower it.
+	// partBytes overrides envdUploadPartBytes and imageOmp overrides
+	// imageOmpPath, both in tests.
 	partBytes int64
+	imageOmp  string
 
 	shouldRenewTTL func(jobID string) bool
 	guestHome      string
@@ -652,8 +654,16 @@ func (b *Backend) InstallInstanceFile(ctx context.Context, instance *execbackend
 	}); err != nil {
 		return "", fmt.Errorf("create remote runtime directory: %w", err)
 	}
-	if err := uploadInParts(ctx, state.envd, DefaultWorkspaceGuestHome, destination, reader, b.uploadPartBytes()); err != nil {
-		return "", fmt.Errorf("upload remote runtime file %s: %w", path.Base(destination), err)
+	copied := false
+	if seeker, ok := reader.(io.ReadSeeker); ok && destination == execbackend.RuntimeOmpExecutablePath {
+		if copied, err = b.copyImageOmp(ctx, state.envd, destination, seeker); err != nil {
+			return "", err
+		}
+	}
+	if !copied {
+		if err := uploadInParts(ctx, state.envd, DefaultWorkspaceGuestHome, destination, reader, b.uploadPartBytes()); err != nil {
+			return "", fmt.Errorf("upload remote runtime file %s: %w", path.Base(destination), err)
+		}
 	}
 	if _, err := runEnvd(ctx, state.envd, e2b.StartRequest{
 		Name: "chmod", Args: []string{fmt.Sprintf("%04o", mode.Perm()), relative}, Dir: DefaultWorkspaceGuestHome, MaxOutputBytes: 256,
@@ -661,6 +671,73 @@ func (b *Backend) InstallInstanceFile(ctx context.Context, instance *execbackend
 		return "", fmt.Errorf("protect remote runtime file %s: %w", path.Base(destination), err)
 	}
 	return destination, nil
+}
+
+// imageOmpPath is where a sandbox image may hold the omp program. It is several
+// hundred megabytes, so an upload for every review is most of the traffic (#3296).
+const imageOmpPath = "/opt/omp/omp"
+
+// copyImageOmpScript copies the image's omp beside its destination and prints
+// the checksum of the copy. An image without one prints nothing. It never writes
+// the destination: a copy that outlives its lost stream must not replace the
+// program that was installed after it.
+const copyImageOmpScript = `set -e
+[ -f "$1" ] || exit 0
+rm -f "$2"
+cat "$1" >"$2"
+chmod 0700 "$2"
+sha256sum <"$2" | cut -d' ' -f1`
+
+// copyImageOmp reports whether the image's omp now stands at destination and is
+// the program the host would upload, byte for byte. In every other case the
+// caller uploads, and source is back at its start.
+func (b *Backend) copyImageOmp(ctx context.Context, envd *e2b.Envd, destination string, source io.ReadSeeker) (bool, error) {
+	image := imageOmpPath
+	if b.imageOmp != "" {
+		image = b.imageOmp
+	}
+	target := strings.TrimPrefix(destination, DefaultWorkspaceGuestHome+"/")
+	pending := target + ".image"
+	result, err := runEnvd(ctx, envd, e2b.StartRequest{
+		Name: "sh", Args: []string{"-c", copyImageOmpScript, "copy-image-omp", image, pending},
+		Dir: DefaultWorkspaceGuestHome, MaxOutputBytes: 256,
+	})
+	if err != nil {
+		b.imageOmpUnused(fmt.Sprintf("the copy failed: %v", err))
+		return false, nil
+	}
+	got := strings.TrimSpace(result.Stdout)
+	if got == "" {
+		return false, nil
+	}
+	start, err := source.Seek(0, io.SeekCurrent)
+	if err != nil {
+		return false, fmt.Errorf("read omp executable: %w", err)
+	}
+	hash := sha256.New()
+	if _, err := io.Copy(hash, source); err != nil {
+		return false, fmt.Errorf("hash omp executable: %w", err)
+	}
+	if _, err := source.Seek(start, io.SeekStart); err != nil {
+		return false, fmt.Errorf("rewind omp executable: %w", err)
+	}
+	last := e2b.StartRequest{Name: "mv", Args: []string{"-f", pending, target}, Dir: DefaultWorkspaceGuestHome, MaxOutputBytes: 256}
+	same := got == hex.EncodeToString(hash.Sum(nil))
+	if !same {
+		b.imageOmpUnused("it is not the host's version; rebuild the image to save the upload")
+		last.Name, last.Args = "rm", []string{"-f", pending}
+	}
+	if _, err := runEnvd(ctx, envd, last); err != nil {
+		if same {
+			b.imageOmpUnused(fmt.Sprintf("the copy could not be put in place: %v", err))
+		}
+		return false, nil
+	}
+	return same, nil
+}
+
+func (b *Backend) imageOmpUnused(reason string) {
+	fmt.Fprintf(os.Stderr, "gitmoot: %s in sandbox image %s is not used, so omp is uploaded: %s\n", imageOmpPath, b.templateID, reason)
 }
 
 func (b *Backend) Exec(ctx context.Context, instance *execbackend.Instance, command execbackend.Command) (execbackend.Stream, error) {

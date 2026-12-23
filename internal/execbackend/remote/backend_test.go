@@ -180,6 +180,62 @@ func TestRemoteInstallInstanceFileUploadsInBoundedPartsAndVerifiesTheWhole(t *te
 	}
 }
 
+// The omp program is only uploaded when the image has no identical copy (#3296).
+func TestRemoteInstallOmpUsesAnIdenticalCopyInTheImage(t *testing.T) {
+	const host = "the omp program"
+	for _, tc := range []struct {
+		name, image string
+		mode        os.FileMode
+		uploads     int
+	}{
+		{"same", host, 0o644, 0},
+		{"older and longer", "an older omp program", 0o755, 1},
+		{"older and read-only", "an older omp program", 0o444, 1},
+		{"cut short", host[:5], 0o755, 1},
+		{"empty", "", 0o755, 1},
+		{"none", "", 0, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			harness := newProviderHarness(t)
+			backend := harness.backend(t)
+			backend.imageOmp = filepath.Join(t.TempDir(), "omp")
+			if tc.mode != 0 {
+				if err := os.WriteFile(backend.imageOmp, []byte(tc.image), tc.mode); err != nil {
+					t.Fatal(err)
+				}
+			}
+			instance, err := backend.Provision(context.Background(), execbackend.JobScope{JobID: "job-image-omp", TTL: time.Minute})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := backend.InstallInstanceFile(context.Background(), instance, execbackend.RuntimeOmpExecutablePath, strings.NewReader(host), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			harness.mu.Lock()
+			uploads := len(harness.uploads)
+			harness.mu.Unlock()
+			if uploads != tc.uploads {
+				t.Errorf("uploads = %d, want %d", uploads, tc.uploads)
+			}
+			local := filepath.Join(filepath.Dir(harness.workspace), strings.TrimPrefix(execbackend.RuntimeOmpExecutablePath, "/home/user/"))
+			got, err := os.ReadFile(local)
+			if err != nil {
+				t.Fatal(err)
+			}
+			info, err := os.Stat(local)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(got) != host || info.Mode().Perm() != 0o700 {
+				t.Errorf("installed %q with mode %04o", got, info.Mode().Perm())
+			}
+			if _, err := os.Stat(local + ".image"); !os.IsNotExist(err) {
+				t.Errorf("the image's copy was left beside omp: %v", err)
+			}
+		})
+	}
+}
+
 func TestRemoteInstallInstanceFileRefusesAPartDamagedInFlight(t *testing.T) {
 	destination := execbackend.RuntimeOmpExecutablePath
 	for _, tc := range []struct {

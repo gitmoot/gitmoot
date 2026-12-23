@@ -154,6 +154,11 @@ cost_per_hour_usd = 0.33
 cost_max_concurrent = 2
 ```
 
+An image that holds the omp program at `/opt/omp/omp` saves its upload, several
+hundred megabytes per review: gitmoot copies that file and compares its SHA-256
+with the host's `omp`. When the file is missing or different, gitmoot uploads as
+usual. This holds for every E2B-compatible provider.
+
 Its attempts are ledgered and reconciled under the provider name `anysandbox`,
 apart from E2B's. Sandboxes live at most one hour, as on E2B; whether the
 backing cloud honours timeout extensions depends on that cloud. Workspaces
