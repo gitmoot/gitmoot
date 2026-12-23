@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -111,7 +112,9 @@ func classifyStalledPR(f prStallFacts, policy config.PRStalledPolicy, now time.T
 	ci := summarizePRChecks(checks, pr.Required, pr.RequiredKnown)
 	// Red on nothing but the merge train's own checks (#3307) is green here:
 	// the pull request still needs its review, then waits for the train.
-	waitsForTrain := ci.failed != "" && !pr.ChecksTruncated && onlyFailedIn(checks, policy.TrainChecks(f.Repo))
+	trainChecks := policy.TrainChecks(f.Repo)
+	failedBesides := failedCheckBesides(checks, trainChecks)
+	waitsForTrain := ci.failed != "" && !pr.ChecksTruncated && failedBesides == ""
 	if ci.failed != "" && !waitsForTrain {
 		// A labelled batch PR is red by design until its train runs the
 		// check; the train, not the seat, moves it (#2855).
@@ -123,6 +126,9 @@ func classifyStalledPR(f prStallFacts, policy config.PRStalledPolicy, now time.T
 			return prStall{}, false
 		}
 		cause := fmt.Sprintf("required check %q failed", ci.failed)
+		if failedBesides != "" && slices.Contains(trainChecks, strings.TrimSpace(ci.failed)) {
+			cause = fmt.Sprintf("check %q failed", failedBesides) // the seat cannot turn the train's own check green
+		}
 		if pr.ChecksTruncated {
 			cause += " (checks truncated)"
 		}
@@ -197,14 +203,14 @@ func (f prStallFacts) mergeGateProgressing(policy config.PRStalledPolicy, now ti
 	return !updated.IsZero() && now.Sub(updated) < policy.GreenNotMergedAfter
 }
 
-// onlyFailedIn reports whether every failed check is one of names.
-func onlyFailedIn(checks []github.PullRequestCheckFact, names []string) bool {
+// failedCheckBesides returns a failed check that is none of names, or "".
+func failedCheckBesides(checks []github.PullRequestCheckFact, names []string) string {
 	for _, check := range checks {
-		if check.Bucket == "fail" && !prHasAnyLabel([]string{check.Name}, names) {
-			return false
+		if check.Bucket == "fail" && !slices.Contains(names, strings.TrimSpace(check.Name)) {
+			return check.Name
 		}
 	}
-	return true
+	return ""
 }
 
 // prHasAnyLabel reports whether labels holds one of wanted, compared

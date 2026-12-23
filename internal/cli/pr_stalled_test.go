@@ -155,7 +155,7 @@ func TestClassifyStalledPR(t *testing.T) {
 				f.PR.Required, f.PR.RequiredKnown = []string{"all-checks"}, true
 				addCheck(f, "all-checks", "fail")
 			})},
-		{name: "a real failure beside the merge train's check", wantState: prStallCIRed,
+		{name: "a real failure beside the merge train's check", wantState: prStallCIRed, wantCause: `check "lint" failed`,
 			policy: trainPolicy, facts: with(greenStallFacts(7*time.Hour), func(f *prStallFacts) {
 				f.Verdict = "approved"
 				f.PR.Required, f.PR.RequiredKnown = []string{"all-checks"}, true
@@ -433,14 +433,21 @@ func TestStalledPRDigestWaitsForEveryDueRepo3271(t *testing.T) {
 	}
 }
 
-// Both daemon ticks, over every repo and over one, end with the digests.
+// Both daemon ticks, over every repo and over one, end with the digests. A repo
+// whose own tick is skipped because its checkout is busy is swept too.
 func TestDaemonTicksSendTheStalledPRDigest3271(t *testing.T) {
+	busy := &repoCheckoutLocks{}
+	busy.For("gitmoot/gitmoot").Lock()
+	t.Cleanup(func() { clearRepoTickSkip("gitmoot/gitmoot") })
 	for _, tick := range []struct {
 		name string
 		run  func(ctx context.Context, store *db.Store, worker jobWorker, now time.Time) error
 	}{
 		{"every repo", func(ctx context.Context, store *db.Store, worker jobWorker, now time.Time) error {
 			return runEnabledRepoWorkerTicksTracked(ctx, store, worker, 1, "", io.Discard, now, nil, nil)
+		}},
+		{"every repo, checkout busy", func(ctx context.Context, store *db.Store, worker jobWorker, now time.Time) error {
+			return runEnabledRepoWorkerTicksTracked(ctx, store, worker, 1, "", io.Discard, now, busy, nil)
 		}},
 		{"one repo", func(ctx context.Context, store *db.Store, worker jobWorker, now time.Time) error {
 			return runDaemonWorkerTickTracked(ctx, store, worker, 1, false, "gitmoot/gitmoot", "", io.Discard, now, nil, nil)

@@ -1185,8 +1185,6 @@ type tickCandidates struct {
 	blockedTTLSwept bool
 	// blockedSince memoizes the tick's blocked-since event-rule guard.
 	blockedSince blockedSinceSinkMemo
-	// prStalled memoizes the tick's [pr_stalled] policy and sweep state.
-	prStalled prStalledTickMemo
 	// worktreeRefs is the reclaim attempts' shared path_referenced index
 	// (#2691), so a pass reads every job's worktree_path once instead of once
 	// per candidate. See worktreeRefIndex.
@@ -2303,7 +2301,9 @@ func runDaemonWorkerTickTracked(ctx context.Context, store *db.Store, worker job
 		cand.advanceBackoff = tracker.advanceRetryBackoff()
 		cand.reclaimBudget.resume = tracker.reclaimResumeState()
 		defer cand.finishReclaimTick()
-		defer func() { cand.finishPRStalledTick(ctx, worker.Store, stdout, now) }()
+		defer func() {
+			cand.prStalledTick(ctx, store, worker.workflowHome(), []string{repoFilter}, stdout, now)
+		}()
 		runWorktreeReclaim := tracker.worktreeReclaimDue(now)
 		cand.skipAgedReclaim = !runWorktreeReclaim
 		if runWorktreeReclaim {
@@ -2363,16 +2363,6 @@ func runDaemonWorkerTickTracked(ctx context.Context, store *db.Store, worker job
 			writeLine(stdout, "blocked_since task sweep failed: %v", err)
 		} else if err := evaluateBlockedTaskEpisodes(ctx, store, sink, repoFilter, wakeAfter, stdout, now); err != nil {
 			writeLine(stdout, "blocked_since task sweep failed: %v", err)
-		}
-	}
-	// Opt-in stalled-PR sweep (#2677), beside blocked-since and failing the
-	// same way: logged and swallowed. Each repo is queried at most once per
-	// [pr_stalled].interval; its alerts use the same event-rule guard.
-	if policy, sweep := cand.prStalledTick(ctx, store, workflowHome, stdout); policy.Enabled {
-		if sink, err := cand.blockedSinceEventSink(ctx, store, workflowHome); err != nil {
-			writeLine(stdout, "pr_stalled sweep failed: %v", err)
-		} else if err := sweepStalledPullRequests(ctx, store, sink, sweep, repoFilter, policy, stdout, now); err != nil {
-			writeLine(stdout, "pr_stalled sweep of %s failed: %v", repoFilter, err)
 		}
 	}
 	// Periodic off-box reconciliation (#1539). Before this, reconciliation ran
@@ -2491,7 +2481,17 @@ func runEnabledRepoWorkerTicksTracked(ctx context.Context, store *db.Store, work
 	// known only once the loop below ends.
 	cand.reclaimBudget.resume = tracker.reclaimResumeState()
 	defer cand.finishReclaimTick()
-	defer func() { cand.finishPRStalledTick(ctx, worker.Store, stdout, now) }()
+	// Over every enabled repo, also one whose own tick is skipped or fails: the
+	// sweep needs no checkout, and the digest waits for every repo (#3271).
+	defer func() {
+		var names []string
+		for _, repo := range repos {
+			if repo.Enabled {
+				names = append(names, repo.FullName())
+			}
+		}
+		cand.prStalledTick(ctx, store, worker.workflowHome(), names, stdout, now)
+	}()
 	runAgedReclaim := tracker.worktreeReclaimDue(now)
 	cand.skipAgedReclaim = !runAgedReclaim
 	// Scope tick faults per repo (#555 follow-up): the recovering supervisor
