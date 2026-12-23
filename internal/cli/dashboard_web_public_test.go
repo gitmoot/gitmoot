@@ -36,6 +36,10 @@ func jsonFieldPaths(typ reflect.Type, prefix string) []string {
 			if name == "-" || !field.IsExported() {
 				continue
 			}
+			if name == "" && field.Anonymous {
+				paths = append(paths, jsonFieldPaths(field.Type, prefix)...)
+				continue
+			}
 			if name == "" {
 				name = field.Name
 			}
@@ -47,7 +51,7 @@ func jsonFieldPaths(typ reflect.Type, prefix string) []string {
 	}
 }
 
-// A field the dashboard module adds to one of the public payloads fails here
+// A field the full dashboard adds to one of the public payloads fails here
 // until someone decides whether it is a repository, a job title or a count
 // (add it to the public type) or anything else (add it to private below).
 func TestPublicDashboardDecidesEveryField(t *testing.T) {
@@ -56,17 +60,17 @@ func TestPublicDashboardDecidesEveryField(t *testing.T) {
 		full, public any
 		private      []string
 	}{
-		{"runs", []dashboard.JobSummary{}, []publicDashboardRun{}, nil},
+		{"runs", []dashboardJobAPIEntry{}, []publicDashboardRun{}, nil},
 		{"prs", []dashboard.TaskSummary{}, []publicDashboardPR{}, []string{"[].blocked_reason"}},
 		{"reviewers", []dashboard.AgentSummary{}, []publicDashboardReviewer{}, []string{"[].role", "[].model", "[].health", "[].capabilities[]", "[].autonomyPolicy"}},
-		{"overview", dashboard.Overview{}, publicDashboardOverview{}, []string{
+		{"overview", dashboardOverviewAPIResponse{}, publicDashboardOverview{}, []string{
 			".needs_you[].kind", ".needs_you[].repo", ".needs_you[].ref", ".needs_you[].title", ".needs_you[].age_s",
 			".needs_you[].ci", ".needs_you[].link", ".needs_you[].label", ".needs_you[].pane", ".needs_you[].session_id",
 			".needs_you[].last_note", ".activity.unattended_note",
 			".activity.campaigns[].label", ".activity.campaigns[].namespace", ".activity.campaigns[].name",
 			".activity.campaigns[].running", ".activity.campaigns[].reviewers[]", ".activity.campaigns[].started_ago_s",
 		}},
-		{"charts", dashboard.Charts{}, publicDashboardCharts{}, nil},
+		{"charts", dashboardChartsAPIResponse{}, publicDashboardCharts{}, nil},
 	} {
 		full := jsonFieldPaths(reflect.TypeOf(payload.full), "")
 		public := jsonFieldPaths(reflect.TypeOf(payload.public), "")
