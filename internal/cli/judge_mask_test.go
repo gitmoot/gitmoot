@@ -250,8 +250,9 @@ func TestMaskForJudgeHidesPersonalData(t *testing.T) {
 		"mario.rossi+x@posta.it", "Mario_Rossi@mail.studio-legale.com", "mario.rossi%40posta.it", "niccolò@posta.it",
 		"3331234567", "333 1234567", "333 123 4567", "333-123-4567", "333.12.34.567", "+393331234567", "+39 333 1234567", "00393331234567", "0039 333 123 4567",
 		"+44 7911 123456", "+1 (415) 555-0132", "393331234567", "39 333 1234567",
+		"333 123 45 67", "(333) 1234567", "333  1234567", "333 - 1234567", "333\u00a0123\u00a04567", "+39 (333) 123 45 67",
 	} {
-		for _, form := range []string{"%s", "id,%s,ok", "Tel.%s", "id 345 %s", "via Roma 312 %s", "wa.me/%s", "x = \"%s\"", "CF_%s_2", "token: a, contact %s", "https://x.it/?q=%s&a=1", "%[1]s %[1]s", "%[1]s,%[1]s"} {
+		for _, form := range []string{"%s", "id,%s,ok", "Tel.%s", "id 345 %s", "via Roma 312 %s", "%s 312 ok", "wa.me/%s", "x = \"%s\"", "CF_%s_2", "token: a, contact %s", "https://x.it/?q=%s&a=1", "%[1]s %[1]s", "%[1]s,%[1]s"} {
 			if strings.HasPrefix(form, "CF_") && private[0] != 'R' {
 				continue
 			}
@@ -267,7 +268,7 @@ func TestMaskForJudgeHidesPersonalData(t *testing.T) {
 		}
 	}
 	for _, kept := range []string{
-		"git@github.com:owner/repo.git", "user@example.com", "lodash@4.17.21", "actions/checkout@v4", "@pytest.fixture",
+		"git@github.com:owner/repo.git", "user@example.com", "lodash@4.17.21", "this@UserRepository.deleteAll(users)", "if (!this@Session.isAuthorized) return", "logo@2x.png", "worker@.service", "actions/checkout@v4", "@pytest.fixture",
 		"1733312345678", "0.3331234567", "2026-12-23T17:50:41Z", "x +1000", "total = 350000", "13331234567", "orgSeatStatusP2IssueSection", "[300, 301, 302, 303]",
 	} {
 		if got := maskPatchForJudge("a.go", "+"+kept); got != "+"+kept {
@@ -385,8 +386,13 @@ func TestMaskForJudgeHidesRandomPersonalData(t *testing.T) {
 		case 1:
 			value = strings.ToLower(pick(letters, 1+rng.Intn(9))+pick("._-+", 1)+pick(letters, 1+rng.Intn(9))+"@"+pick(letters, 2+rng.Intn(9))) + "." + strings.ToLower(pick(letters, 2+rng.Intn(3)))
 		default:
-			gap := []string{"", " ", "-", ".", "/"}[rng.Intn(5)]
-			value = []string{"", "+39", "0039", "+39 ", "39"}[rng.Intn(5)] + "3" + pick(digits, 2) + gap + pick(digits, 3) + gap + pick(digits, 3+rng.Intn(2))
+			// Any grouping of the digits after the operator's three.
+			value = []string{"", "+39", "0039", "+39 ", "39"}[rng.Intn(5)] + "3" + pick(digits, 2)
+			for left := 6 + rng.Intn(2); left > 0; {
+				group := min(left, 1+rng.Intn(4))
+				value += []string{"", " ", "-", ".", "/", " - "}[rng.Intn(6)] + pick(digits, group)
+				left -= group
+			}
 		}
 		line := "+x" + between[rng.Intn(len(between))] + value + between[rng.Intn(len(between))] + " y " + value
 		if got := maskPatchForJudge(files[rng.Intn(len(files))], line); strings.Contains(got, value) {
