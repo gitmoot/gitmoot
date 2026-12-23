@@ -1005,41 +1005,16 @@ func uploadWorkspaceArchive(ctx context.Context, envd *e2b.Envd, home, archivePa
 	return errors.Join(uploadErr, archiveErr)
 }
 
-// envdUploadPartBytes bounds the body of one envd upload request. AnySandbox
-// passes a body on to its provider in writes of 4 MiB and stops reading while
-// one runs; a request of several writes was reset midway and sent again from
-// its start until every review failed (#3304). One write per request leaves
-// nothing to stall on, and is far below Cloudflare's limit of 100 MB (#3040).
+// envdUploadPartBytes bounds the body of one envd upload request. AnySandbox's
+// envd hosts sit behind Cloudflare, which rejects a body over 100 MB with HTTP
+// 413, and the omp runtime alone is several times that (#3040). anysandbox
+// verified 64 MB parts reassembled with cat through that proxy.
+//
+// It is far below that limit so a stalled upload loses little: the proxy stops
+// reading while it stores what it has, and with several uploads at once a 64 MB
+// part did not get through before its connection was cut (#3304). A part read
+// from a pipe is also held in memory.
 const envdUploadPartBytes int64 = 4 << 20
-
-// A part takes a second or so. One without an answer after uploadPartTimeout,
-// or answered with a server error, is sent again on a new request: a part is
-// written whole, and the finished file is checked against its digest.
-const (
-	uploadPartTimeout  = 90 * time.Second
-	uploadPartAttempts = 4
-)
-
-func uploadPart(ctx context.Context, envd *e2b.Envd, destination string, part *io.SectionReader, timeout time.Duration) error {
-	for attempt := 1; ; attempt++ {
-		attemptCtx, cancel := context.WithTimeout(ctx, timeout)
-		err := envd.Upload(attemptCtx, destination, io.NewSectionReader(part, 0, part.Size()))
-		stalled := attemptCtx.Err() != nil
-		cancel()
-		if err == nil {
-			return nil
-		}
-		var status *e2b.HTTPStatusError
-		if attempt == uploadPartAttempts || !stalled && !(errors.As(err, &status) && status.StatusCode >= 500) {
-			return err
-		}
-		select {
-		case <-ctx.Done():
-			return err
-		case <-time.After(min(time.Duration(attempt)*time.Second, timeout)):
-		}
-	}
-}
 
 func (b *Backend) uploadPartBytes() int64 {
 	if b.partBytes > 0 {
@@ -1048,15 +1023,16 @@ func (b *Backend) uploadPartBytes() int64 {
 	return envdUploadPartBytes
 }
 
-// verifyUploadScript appends each later part to the first and removes it,
+// verifyUploadScript joins the parts into the destination, removing each one,
 // then refuses the result unless it hashes to what the host streamed: a part
-// lost or cut short, the first included, must fail the install, never run as a
-// truncated binary. The hash reads stdin so its output never depends on how
-// sha256sum escapes the file name.
+// lost or cut short must fail the install, never run as a truncated binary.
+// The hash reads stdin so its output never depends on how sha256sum escapes
+// the file name.
 const verifyUploadScript = `set -e
 destination=$1
 want=$2
 shift 2
+: > "$destination"
 for part do
 	cat -- "$part" >> "$destination"
 	rm -f -- "$part"
@@ -1069,13 +1045,14 @@ if [ "$got" != "$want" ]; then
 fi`
 
 // uploadInParts streams reader to destination, a path below home, sending at
-// most partBytes per request. The first part goes straight to destination and
-// later parts land beside it; verifyUploadScript, run from home, appends them
-// and checks the whole file against the digest of what was sent.
+// most partBytes per request. Every part lands beside destination;
+// verifyUploadScript, run from home, joins them and checks the whole file
+// against the digest of what was sent. No part is sent to destination itself:
+// an attempt Upload gave up on can still finish writing after the check, and
+// would then cut the checked file short.
 //
-// Every part is sent from a rewindable section, so the HTTP/2 transport can
-// resend it after the proxy resets the stream (a PROTOCOL_ERROR from the
-// peer). A body that cannot be rewound made that reset fail the whole review:
+// Every part is sent from a rewindable section, so Upload can send it again.
+// A body that cannot be rewound made one stream reset fail the whole review:
 // eight AnySandbox runtime uploads on 2026-12-15 alone.
 func uploadInParts(ctx context.Context, envd *e2b.Envd, home, destination string, reader io.Reader, partBytes int64) error {
 	prefix, relative, ok := pathBelow(home, destination)
@@ -1091,7 +1068,6 @@ func uploadInParts(ctx context.Context, envd *e2b.Envd, home, destination string
 	}
 	digest := sha256.New()
 	var parts []string
-	// The first part is always sent, even empty, so destination exists.
 	for index, more := 0, true; more; index++ {
 		var section *io.SectionReader
 		section, more, err = source.next()
@@ -1101,14 +1077,8 @@ func uploadInParts(ctx context.Context, envd *e2b.Envd, home, destination string
 		if _, err := io.Copy(digest, io.NewSectionReader(section, 0, section.Size())); err != nil {
 			return fmt.Errorf("read upload source: %w", err)
 		}
-		if index == 0 {
-			if err := uploadPart(ctx, envd, destination, section, uploadPartTimeout); err != nil {
-				return err
-			}
-			continue
-		}
 		part := fmt.Sprintf("%s.part-%04d", destination, index)
-		if err := uploadPart(ctx, envd, part, section, uploadPartTimeout); err != nil {
+		if err := envd.Upload(ctx, part, section); err != nil {
 			return fmt.Errorf("upload part %d: %w", index, err)
 		}
 		parts = append(parts, strings.TrimPrefix(part, prefix))
@@ -1121,17 +1091,12 @@ func uploadInParts(ctx context.Context, envd *e2b.Envd, home, destination string
 	args := append([]string{"-c", verifyUploadScript, "gitmoot-upload", relative, hex.EncodeToString(digest.Sum(nil))}, parts...)
 	if result, err := runEnvd(ctx, envd, e2b.StartRequest{Name: "sh", Args: args, Dir: path.Clean(home), MaxOutputBytes: 1024}); err != nil {
 		if detail := strings.TrimSpace(result.Stderr); detail != "" {
-			return fmt.Errorf("verify upload of %d part(s): %s: %w", len(parts)+1, detail, err)
+			return fmt.Errorf("verify upload of %d part(s): %s: %w", len(parts), detail, err)
 		}
-		return fmt.Errorf("verify upload of %d part(s): %w", len(parts)+1, err)
+		return fmt.Errorf("verify upload of %d part(s): %w", len(parts), err)
 	}
 	return nil
 }
-
-// streamUploadPartBytes caps a part read from a source that cannot be cut in
-// place. Such a part is held in memory so it can be resent, and never written
-// to host scratch: a workspace upload must not need host disk (#2458).
-const streamUploadPartBytes = 8 << 20
 
 // uploadParts cuts an upload into sections of at most partBytes that can each
 // be read again, so Envd.Upload can resend one. next returns the next section
@@ -1160,7 +1125,7 @@ func newUploadParts(reader io.Reader, partBytes int64) (uploadParts, error) {
 			}
 		}
 	}
-	return &bufferedParts{stream: bufio.NewReader(reader), partBytes: min(partBytes, streamUploadPartBytes)}, nil
+	return &bufferedParts{stream: bufio.NewReader(reader), partBytes: partBytes}, nil
 }
 
 // inPlaceParts are sections of the source itself.

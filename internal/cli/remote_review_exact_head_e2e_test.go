@@ -189,10 +189,10 @@ func TestRemoteReviewRunsOnExactHeadWithBaseAndPriorVerdicts(t *testing.T) {
 		uploads[name] = data
 	}
 	harness.mu.Unlock()
-	if _, exists := uploads["/home/user/.gitmoot-sync.tar.gz"]; exists {
-		t.Fatal("remote source review uploaded a host workspace archive")
-	}
 	for name, content := range uploads {
+		if strings.HasPrefix(name, "/home/user/.gitmoot-sync.tar.gz") {
+			t.Fatal("remote source review uploaded a host workspace archive")
+		}
 		if bytes.Contains(content, []byte(secret)) {
 			t.Fatalf("upload %q carries the host credential", name)
 		}
