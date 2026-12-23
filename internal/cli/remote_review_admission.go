@@ -58,10 +58,8 @@ type remoteReviewAdmissionRefusal struct {
 	// refusals checks_remote_gates = "skip" can make obsolete (#3048).
 	gate bool
 	// forgeErr is the GitHub read failure an unreadable refusal stands for,
-	// kept typed so a disk-routed review can tell a transient outage from a
-	// stale head or red CI (#3044). A red_ci refusal without it was decided by
-	// the head's own checks, which a re-run can still turn green, so a routed
-	// review waits only that one out. It is not unwrapped: the refusal's
+	// kept typed so the disk guard can tell a transient outage from a
+	// permanent read failure (#3044). It is not unwrapped: the refusal's
 	// reason, not its cause, decides every other caller.
 	forgeErr error
 }

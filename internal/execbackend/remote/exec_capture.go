@@ -1,6 +1,7 @@
 package remote
 
 import (
+	"bytes"
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
@@ -69,6 +70,9 @@ const (
 // skippable, before the bound applies (#3262): an omp run writes up to
 // gigabytes of partial-message rows that no reader keeps. A filter that ends
 // early drains its input as the copy does, and leaves the copy unmarked.
+// The filter and the copy write whole lines as they come where stdbuf exists:
+// a command stopped at its deadline is answered from the unfinished copy
+// (#3314), whose last lines name what was still running.
 //
 // The capture completes only when every writer has closed the pipes, as a
 // direct envd stream does, so a descendant's late output is in the copy. The
@@ -95,8 +99,9 @@ const (
 // status.
 const captureExecScript = `set -- ` + captureDir + ` "${PATH+set}" "${PATH-}" "$@"; ` + captureHelperPATH + `
 gitmoot_exec_run() { if [ -n "$2" ]; then PATH=$3; else unset PATH; fi; shift 7; exec "$@"; }
-gitmoot_exec_skip() { if [ -n "$2" ]; then LC_ALL=C sed -e "$2"; else cat; fi; echo "$?" >"$1/out.skip"; cat >/dev/null; }
-gitmoot_exec_copy() { if [ "$3" = tail ]; then tail -c "$2"; else head -c "$2"; fi >"$1/$4"; echo "$?" >"$1/$4.copy"; cat >/dev/null; }
+gitmoot_exec_lines() { if command -v stdbuf >/dev/null 2>&1; then LC_ALL=C stdbuf -oL "$@"; else LC_ALL=C "$@"; fi; }
+gitmoot_exec_skip() { if [ -n "$2" ]; then gitmoot_exec_lines sed -e "$2"; else cat; fi; echo "$?" >"$1/out.skip"; cat >/dev/null; }
+gitmoot_exec_copy() { if [ "$3" = tail ]; then tail -c "$2"; else gitmoot_exec_lines head -c "$2"; fi >"$1/$4"; echo "$?" >"$1/$4.copy"; cat >/dev/null; }
 gitmoot_exec_tee() { if [ -d /proc/self/fd ]; then tee -- /proc/self/fd/5; else tee -- /dev/fd/5; fi; }
 { mkdir -m 700 -p -- "$1" && echo 999 >"$1/status"; } 2>/dev/null || gitmoot_exec_run "$@"
 { { { ( gitmoot_exec_run "$@" ) 2>&1 1>&3 3>&- 4>&-; printf '%3d\n' "$?" 1<>"$1/status" 2>/dev/null; } | { gitmoot_exec_tee 5>&1 >&2 2>/dev/null 3>&- 4>&-; echo "$?" >"$1/err.tee" 2>/dev/null; } | gitmoot_exec_copy "$1" "$5" "$6" err >/dev/null 2>&1 3>&- 4>&-; } 3>&1 | { gitmoot_exec_tee 5>&1 >&4 2>/dev/null 4>&-; echo "$?" >"$1/out.tee" 2>/dev/null; } | gitmoot_exec_skip "$1" "$7" 2>/dev/null 4>&- | gitmoot_exec_copy "$1" "$5" "$6" out >/dev/null 2>&1 4>&-; } 4>&1
@@ -122,6 +127,12 @@ const (
 // captureReadTimeout bounds the whole read-back.
 var captureReadTimeout = 10 * time.Minute
 
+// capturePartialTimeout bounds reading the unfinished copy after the command's
+// deadline. The daemon asks for a sandbox that outlives the run's timeout by
+// runtimeLeaseTeardownGrace (2 minutes, internal/cli), which also has to cover
+// the setup before the run and the teardown after it, so this stays well below.
+const capturePartialTimeout = time.Minute
+
 // captureReadAttemptTimeout bounds one attempt of one read request, so a
 // response that started and then stalled is read again instead of holding the
 // whole read-back. It is longer than envd's reattach window, so an attempt
@@ -144,6 +155,11 @@ const captureRetireTimeout = 5 * time.Second
 const captureReplayScript = `set -- ` + captureDir + `; ` + captureHelperPATH + `
 [ -f "$1/complete" ] || exit 1
 for f in out err; do gzip -c <"$1/$f" >"$1/$f.gz" && wc -c <"$1/$f.gz" && sha256sum <"$1/$f.gz" || exit 1; done`
+
+// capturePartialScript compresses what the copy of stdout holds so far and
+// prints the size and SHA-256 of the result. The command may still be writing.
+const capturePartialScript = `set -- ` + captureDir + `; ` + captureHelperPATH + `
+gzip -c <"$1/out" >"$1/partial.gz" && wc -c <"$1/partial.gz" && sha256sum <"$1/partial.gz"`
 
 // captureSliceScript prints $4 bytes of the compressed stream $2, starting at
 // its byte $3 (the first is 1).
@@ -257,6 +273,15 @@ type capturedStream struct {
 func (s *capturedStream) Wait() (execbackend.ExecResult, error) {
 	result, err := s.stream.Wait()
 	result.Command, result.Args = s.request.Name, append([]string(nil), s.request.Args...)
+	// A provider may deliver output only once the command has exited (#3314).
+	// Only a command with a live reader is worth the wait past its deadline.
+	if err != nil && result.Stdout == "" && s.request.Output != nil && errors.Is(s.ctx.Err(), context.DeadlineExceeded) {
+		if stdout, partialErr := s.partial(); partialErr != nil {
+			err = fmt.Errorf("%w; reading the sandbox's unfinished copy of its output failed: %v", err, partialErr)
+		} else {
+			result.Stdout = stdout
+		}
+	}
 	var gap *e2b.StreamGapError
 	if !errors.As(err, &gap) {
 		// Only a command known to have ended is done with its capture: any
@@ -309,6 +334,36 @@ func (s *capturedStream) replay() (stdout, stderr string, err error) {
 		return "", "", err
 	}
 	return text(), errOut.String(), nil
+}
+
+// partial reads the whole lines the sandbox's copy of stdout holds although the
+// command never ended, passes them to the live reader, and returns those the
+// caller's stdout retention keeps.
+func (s *capturedStream) partial() (string, error) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(s.ctx), capturePartialTimeout)
+	defer cancel()
+	summary, err := s.readRequest(ctx, -1, capturePartialScript)
+	if err != nil {
+		return "", err
+	}
+	fields := strings.Fields(summary)
+	if len(fields) != 3 {
+		return "", fmt.Errorf("unexpected summary of the copy: %.200q", summary)
+	}
+	var copied bytes.Buffer
+	if err := s.readCopy(ctx, "partial", fields[0], fields[1], &copied); err != nil {
+		return "", err
+	}
+	// The last line may be cut: a reader would take it for a damaged one.
+	lines := copied.Bytes()[:bytes.LastIndexByte(copied.Bytes(), '\n')+1]
+	var out strings.Builder
+	capture, text := subprocess.RetainStdout(s.ctx, &out)
+	if _, err := capture.Write(lines); err != nil {
+		return "", err
+	}
+	// The live reader is a view: its failure does not take the result.
+	_, _ = s.request.Output.Write(lines)
+	return text(), nil
 }
 
 // readCopy reads one compressed stream slice by slice, verifies its size and
