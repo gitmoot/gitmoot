@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"path"
 	"regexp"
+	"slices"
 	"strings"
 	"unicode"
 )
@@ -90,6 +91,9 @@ func (m judgeMask) hide(value string) string {
 	return fmt.Sprintf("%s-%d]", judgeRedacted, number)
 }
 
+// judgeEntryEnd lacks the operator of the next entry's key and three brackets.
+const judgeEntryEnd = `^(?:\s*[}\]][}\]\s]*,\s*[{\[]|[}\]\s]*(?:$|\s#|,\s*(?:$|"|[\w.-]+\s*`
+
 const judgeSecretWord = `(?:pass(?:w|phrase|code)|(?:\b|_)pass\b|(?-i:[a-z]Pass)\b|pwd|secret|token|credential|bearer|(?:api|private|access|signing|encryption|auth|service|client)[_-]?key|\bauth(?:orization)?\b)`
 
 var (
@@ -131,8 +135,13 @@ var (
 	judgeFlowPlain  = regexp.MustCompile(`^[^{}\[\],"']+`)
 	// What may follow a closed object or list: in a config file its end or the
 	// next entry, elsewhere no word that sticks to it.
-	judgeFlowEnd    = regexp.MustCompile(`^[}\]\s]*(?:$|\s#|,\s*(?:$|["{\[]|[\w.-]+\s*[:=]))`)
-	judgeFlowEndAny = regexp.MustCompile(`^(?:[^\s\pL\pN]*(?:\s|$)|[}\]]*,\s*["{\[])`)
+	judgeFlowEnd    = regexp.MustCompile(judgeEntryEnd + `:)))`)
+	judgeTableEnd   = regexp.MustCompile(judgeEntryEnd + `=)))`) // in TOML
+	judgeFlowEndAny = regexp.MustCompile(`^(?:[^\s\pL\pN]*(?:\s|$)|[}\]]*,\s*"|[}\]]+,\s*[{\[])`)
+	judgeSticky     = regexp.MustCompile(`^\S*`)
+	// judgeStarCode is a line of code that starts with a pointer, not with the
+	// star of a block comment.
+	judgeStarCode   = regexp.MustCompile(`^\*+[A-Za-z_][\w.>\[\]-]*\s*(?:[-+*/|&^:]?=|\+\+|--)`)
 	judgeSecretList = regexp.MustCompile(`(?i)secrets["']?\s*[:=]?\s*$`)
 	judgeEnvName    = regexp.MustCompile(`^[A-Z]+(?:_[A-Z0-9]+)*$`)
 )
@@ -213,7 +222,7 @@ func (m judgeMask) besideSecretName(line string) string {
 	kind := m.kind
 	if kind == judgeCode {
 		trimmed := strings.TrimSpace(line)
-		if marker := m.commentAt(trimmed, 0); marker != "" && judgeCommentEnds[marker] == "" || trimmed == "*" || strings.HasPrefix(trimmed, "* ") || strings.HasPrefix(trimmed, "*/") {
+		if marker := m.commentAt(trimmed, 0); marker != "" && judgeCommentEnds[marker] == "" || m.starComment(trimmed) {
 			kind = judgeProse
 		}
 	}
@@ -254,6 +263,18 @@ func (m judgeMask) commentAt(line string, i int) string {
 		return marker
 	}
 	return ""
+}
+
+// starComment reports whether a trimmed line may continue a block comment. In a
+// language whose comments have no star, only a list item in a text does.
+func (m judgeMask) starComment(line string) bool {
+	if !strings.HasPrefix(line, "*") {
+		return false
+	}
+	if slices.ContainsFunc(m.comments, func(marker string) bool { return strings.HasSuffix(marker, "*") }) {
+		return !judgeStarCode.MatchString(line)
+	}
+	return line == "*" || strings.HasPrefix(line, "* ")
 }
 
 // comment finds the first comment in a line of code: where it starts and ends.
@@ -461,11 +482,18 @@ func (m judgeMask) flow(name, value string, kind judgeTextKind) (string, int) {
 			out.WriteByte(c)
 			if len(outer) == 0 {
 				end := judgeFlowEnd
-				if kind != judgeConfig {
+				if table {
+					end = judgeTableEnd
+				} else if kind != judgeConfig {
 					end = judgeFlowEndAny
 				}
 				if !end.MatchString(rest[1:]) {
-					return "", 0
+					if kind == judgeConfig {
+						return "", 0
+					}
+					// The word that sticks to it belongs to the value.
+					size := i + 1 + len(judgeSticky.FindString(rest[1:]))
+					return m.hide(value[:size]), size
 				}
 				return out.String(), i + 1
 			}
