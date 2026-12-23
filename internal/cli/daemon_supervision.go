@@ -522,6 +522,7 @@ type registeredRepoPoller struct {
 	RecoveryOnly     bool
 	WatchIssues      bool
 	AutoMergeEnabled func(repo string) bool
+	FilterReviewText func(ctx context.Context, repo, text string) (string, []db.JobEvent, error)
 	CheckoutLocks    *repoCheckoutLocks
 	// Inflight is the supervisor's in-flight job tracker (#562). A repo with
 	// dispatched jobs still running gets the recovery-command-only poll: a full
@@ -566,6 +567,7 @@ func defaultRegisteredRepoPoller(store *db.Store, workers int, dryRun bool, stdo
 		DryRun:           dryRun,
 		Stdout:           stdout,
 		AutoMergeEnabled: autoMergeEnabledResolver(rawHome),
+		FilterReviewText: reviewTextFilter(rootConfigFile(resolvedRoot)),
 		WorkspaceReconciler: func(gh github.Client, repo github.Repository) func(context.Context, []github.PullRequest) error {
 			return workspacePullRequestReconciler(store, rawHome, gh, repo, stdout)
 		},
@@ -911,6 +913,7 @@ func (p registeredRepoPoller) pollRepo(ctx context.Context, repoRecord db.Repo, 
 		},
 		WatchIssues:      p.WatchIssues,
 		AutoMergeEnabled: p.AutoMergeEnabled,
+		FilterReviewText: p.FilterReviewText,
 	}
 	if p.WorkspaceReconciler != nil {
 		d.ReconcileOpenPullRequests = p.WorkspaceReconciler(gh, repo)

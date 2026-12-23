@@ -369,7 +369,6 @@ func runDaemonRun(args []string, stdout, stderr io.Writer) int {
 			RuntimeDefaultModel:    runtimeDefaultModelResolver(*home),
 			ReviewModelPool:        reviewModelPoolResolver(*home),
 			ReviewLaterRoundsModel: reviewLaterRoundsModelResolver(*home),
-			FilterReviewText:       reviewTextFilter(storeConfigFile(*home)),
 			RuntimeDefaultEffort:   runtimeDefaultEffortResolver(*home),
 			// Result-check audit (#526), home-aware and fail-safe to the default warn.
 			ResultCheckMode: resultChecksMode(*home),
@@ -405,11 +404,12 @@ func newSingleRepoSupervisorDaemon(
 	watchIssues bool,
 ) daemon.Daemon {
 	return daemon.Daemon{
-		Repo:         repo,
-		PollInterval: pollInterval,
-		Store:        store,
-		GitHub:       gh,
-		Workflow:     &engine,
+		Repo:             repo,
+		PollInterval:     pollInterval,
+		Store:            store,
+		GitHub:           gh,
+		Workflow:         &engine,
+		FilterReviewText: reviewTextFilter(storeConfigFile(rawHome)),
 		WorkflowForJob: func(_ context.Context, job db.Job) (*workflow.Engine, error) {
 			runner, err := defaultJobWorker(store, stdout, rawHome).subprocessRunnerForJob(job)
 			if err != nil {

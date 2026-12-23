@@ -251,6 +251,7 @@ func TestMaskForJudgeHidesPersonalData(t *testing.T) {
 		"3331234567", "333 1234567", "333 123 4567", "333-123-4567", "333.12.34.567", "+393331234567", "+39 333 1234567", "00393331234567", "0039 333 123 4567",
 		"+44 7911 123456", "+1 (415) 555-0132", "393331234567", "39 333 1234567",
 		"333 123 45 67", "(333) 1234567", "333  1234567", "333 - 1234567", "333\u00a0123\u00a04567", "+39 (333) 123 45 67",
+		"333\u202f123\u202f4567", "333\u2013123\u20134567", "mario@4x.com",
 	} {
 		for _, form := range []string{"%s", "id,%s,ok", "Tel.%s", "id 345 %s", "via Roma 312 %s", "%s 312 ok", "wa.me/%s", "x = \"%s\"", "CF_%s_2", "token: a, contact %s", "https://x.it/?q=%s&a=1", "%[1]s %[1]s", "%[1]s,%[1]s"} {
 			if strings.HasPrefix(form, "CF_") && private[0] != 'R' {
@@ -265,6 +266,20 @@ func TestMaskForJudgeHidesPersonalData(t *testing.T) {
 			if got := maskTitleForJudge(text); strings.Contains(got, private) {
 				t.Errorf("title: %q", got)
 			}
+		}
+	}
+	// A number before the phone number must not keep the phone number's end
+	// readable (#3309).
+	for line, want := range map[string]string{
+		"via Roma 312 333 123 4567":  "via Roma [REDACTED-1]",
+		"via Roma 312 333 1234567":   "via Roma 312 [REDACTED-1]",
+		"via 312 0039396) 659) 1039": "via [REDACTED-1]",
+		"n. 345, 312 333 123 4567":   "n. 345, [REDACTED-1]",
+		"312 312 333 123 45 67 8":    "[REDACTED-1] 8",
+		"312 +39 333 123 4567":       "312 [REDACTED-1]",
+	} {
+		if got := maskPatchForJudge("a.md", "+"+line); got != "+"+want {
+			t.Errorf("%q -> %q, want %q", line, got, want)
 		}
 	}
 	for _, kept := range []string{

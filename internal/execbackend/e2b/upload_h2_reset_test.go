@@ -146,18 +146,15 @@ func TestUploadResendsAfterARealHTTP2StreamReset(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		hideRetry  bool
-		body       func() io.Reader
-		wantErr    bool
+		body       UploadBody
 		wantCalls  int32
 		wantStream int32
 	}{
 		// Whichever layer resends, the upload lands once and whole.
-		{name: "section", body: func() io.Reader { return io.NewSectionReader(strings.NewReader(content), 0, int64(len(content))) }, wantStream: 2},
+		{name: "section", body: io.NewSectionReader(strings.NewReader(content), 0, int64(len(content))), wantStream: 2},
 		// With the transport unable to resend, Upload must.
-		{name: "upload_resends_section", hideRetry: true, body: func() io.Reader { return io.NewSectionReader(strings.NewReader(content), 0, int64(len(content))) }, wantCalls: 2, wantStream: 2},
-		{name: "upload_resends_bytes", hideRetry: true, body: func() io.Reader { return bytes.NewReader([]byte(content)) }, wantCalls: 2, wantStream: 2},
-		// A body that cannot be rewound is never resent.
-		{name: "stream_is_sent_once", hideRetry: true, body: func() io.Reader { return struct{ io.Reader }{strings.NewReader(content)} }, wantErr: true, wantCalls: 1, wantStream: 1},
+		{name: "upload_resends_section", hideRetry: true, body: io.NewSectionReader(strings.NewReader(content), 0, int64(len(content))), wantCalls: 2, wantStream: 2},
+		{name: "upload_resends_bytes", hideRetry: true, body: bytes.NewReader([]byte(content)), wantCalls: 2, wantStream: 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			server := newResetFirstStreamH2(t)
@@ -178,12 +175,7 @@ func TestUploadResendsAfterARealHTTP2StreamReset(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			err = envd.Upload(context.Background(), "/home/user/bin/omp", tc.body())
-			if tc.wantErr {
-				if err == nil || !strings.Contains(err.Error(), "PROTOCOL_ERROR") {
-					t.Fatalf("Upload error = %v, want the stream reset", err)
-				}
-			} else if err != nil {
+			if err := envd.Upload(context.Background(), "/home/user/bin/omp", tc.body); err != nil {
 				t.Fatalf("Upload: %v", err)
 			}
 			if tc.hideRetry && hidden.calls.Load() != tc.wantCalls {
@@ -193,12 +185,6 @@ func TestUploadResendsAfterARealHTTP2StreamReset(t *testing.T) {
 				t.Errorf("request streams = %d, want %d", got, tc.wantStream)
 			}
 			got := server.completed()
-			if tc.wantErr {
-				if len(got) != 0 {
-					t.Fatalf("server answered %d uploads, want none", len(got))
-				}
-				return
-			}
 			if len(got) != 1 || string(got[0]) != content {
 				t.Fatalf("server completed %d uploads (first %d bytes), want one of %d bytes", len(got), len(firstOrNil(got)), len(content))
 			}

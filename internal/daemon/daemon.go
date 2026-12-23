@@ -253,6 +253,11 @@ type Daemon struct {
 	// completed job. Supervisors use it to bind job-associated subprocess seams
 	// to the backend stored on that job; nil preserves the static Workflow.
 	WorkflowForJob func(context.Context, db.Job) (*workflow.Engine, error)
+	// FilterReviewText applies a repository's review privacy settings (#3270) to
+	// the text of a review a pull request comment asks for. It returns the text
+	// to use and the events that record the filter's counts on the job. An error
+	// means the review must not be queued. Nil filters nothing.
+	FilterReviewText func(ctx context.Context, repo, text string) (string, []db.JobEvent, error)
 	// Now is an injectable clock (test seam). It defaults to time.Now and is used
 	// to seed/advance the #566 issue-comment `since` cursor deterministically.
 	Now func() time.Time
@@ -3348,8 +3353,8 @@ func (d Daemon) handleCommand(ctx context.Context, pull github.PullRequest, comm
 	}
 
 	var filtered []db.JobEvent
-	if command.Action == "review" && d.Workflow != nil && d.Workflow.FilterReviewText != nil {
-		text, events, err := d.Workflow.FilterReviewText(ctx, d.Repo.FullName(), command.Instructions)
+	if command.Action == "review" && d.FilterReviewText != nil {
+		text, events, err := d.FilterReviewText(ctx, d.Repo.FullName(), command.Instructions)
 		if err != nil {
 			// The reason can name host paths, so only the log gets it.
 			d.logf("comment %d on %s#%d: %v", comment.ID, d.Repo.FullName(), pull.Number, err)

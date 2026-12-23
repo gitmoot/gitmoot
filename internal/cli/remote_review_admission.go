@@ -155,10 +155,14 @@ func (w jobWorker) admitRemoteReview(ctx context.Context, job db.Job, payload wo
 		}
 		// Every refusal by these gates is built here, so a checks-routed
 		// review's wait or failure always says when the config file cannot
-		// turn them off (#3145).
+		// turn them off (#3145). A stale head is refused whatever that file
+		// says about CI, so the note explains nothing there (#3306).
 		var waitNote string
 		refuse := func(reason, detail string) *remoteReviewAdmissionRefusal {
-			return newRemoteReviewGateRefusal(reason, detail+waitNote+checksGateOptOutUnreadableNote(reviewConfig, payload))
+			if reason != remoteReviewAvoidedStale {
+				detail += waitNote + checksGateOptOutUnreadableNote(reviewConfig, payload)
+			}
+			return newRemoteReviewGateRefusal(reason, detail)
 		}
 		// A checks-routed review was gated only from #3048 on: a GitHub read
 		// that fails says nothing about its head or CI, so it waits and reads

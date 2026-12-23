@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,7 +11,6 @@ import (
 	"time"
 
 	"github.com/gitmoot/gitmoot/internal/config"
-	"github.com/gitmoot/gitmoot/internal/daemon"
 	"github.com/gitmoot/gitmoot/internal/db"
 	"github.com/gitmoot/gitmoot/internal/github"
 	"github.com/gitmoot/gitmoot/internal/github/githubtest"
@@ -78,10 +78,11 @@ func TestReviewMessageFilterCoversCommentReviews3270(t *testing.T) {
 					12: {{ID: 77, Author: "alice", Body: "/gitmoot run-reviewer review Check " + privateValue3270 + " please."}},
 				},
 			}
-			engine := daemonWorkflowEngine(store, gh, "", config.PathsForHome(home).Home)
-			poller := daemon.Daemon{Repo: github.Repository{Owner: "owner", Name: "repo"}, Store: store, GitHub: gh, Workflow: &engine}
-			if err := poller.PollOnce(context.Background()); err != nil {
-				t.Fatal(err)
+			poller := defaultRegisteredRepoPoller(store, 1, false, io.Discard, home, config.PathsForHome(home).Home)
+			poller.GitHubClient = func(string) github.Client { return gh }
+			record := db.Repo{Owner: "owner", Name: "repo", CheckoutPath: t.TempDir(), Enabled: true}
+			if result, err := poller.pollRepo(context.Background(), record, time.Now().UTC()); err != nil || result.LastError != "" {
+				t.Fatalf("poll: %+v, %v", result, err)
 			}
 			posted := ""
 			for _, comment := range gh.posted {
@@ -106,9 +107,9 @@ func TestReviewTextFilterReadsTheStoresConfigFile3270(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(home, config.ConfigName), []byte("# unrelated\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	engine := daemonWorkflowEngine(nil, nil, "", config.PathsForHome(home).Home)
+	poller := defaultRegisteredRepoPoller(nil, 1, false, io.Discard, home, config.PathsForHome(home).Home)
 	for name, filter := range map[string]func(context.Context, string, string) (string, []db.JobEvent, error){
-		"raw home": reviewTextFilter(storeConfigFile(home)), "resolved home": engine.FilterReviewText,
+		"raw home": reviewTextFilter(storeConfigFile(home)), "resolved home": poller.FilterReviewText,
 	} {
 		if text, events, err := filter(context.Background(), "owner/repo", "ask "+privateValue3270); err != nil || text != "ask [MASKED]" || len(events) != 1 {
 			t.Errorf("%s: filtered text = %q, events %v, err %v; want the masked text and its event", name, text, events, err)

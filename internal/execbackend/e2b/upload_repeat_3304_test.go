@@ -134,8 +134,8 @@ func TestUploadCancelledBetweenAttemptsReportsTheCancellation3304(t *testing.T) 
 	envd.uploadRetryDelay = time.Minute
 	err := envd.Upload(ctx, "/home/user/part", strings.NewReader("x"))
 	var status *HTTPStatusError
-	if !errors.Is(err, context.Canceled) || errors.As(err, &status) || IsTransportFailure(err) {
-		t.Fatalf("Upload error = %v, want only the cancellation", err)
+	if !errors.Is(err, context.Canceled) || errors.As(err, &status) || IsTransportFailure(err) || strings.Count(err.Error(), "canceled") != 1 {
+		t.Fatalf("Upload error = %v, want only the cancellation, named once", err)
 	}
 	if bodies, _ := attempts.seen(); len(bodies) != 1 {
 		t.Fatalf("attempts = %d, want 1", len(bodies))

@@ -606,6 +606,29 @@ func TestChecksRoutedReviewKeepsTheRemoteGates(t *testing.T) {
 		t.Fatalf("no job event names both the unreadable checks and the invalid config file; events: %+v", events)
 	})
 
+	// #3306: the config file says nothing about a stale head.
+	t.Run("a stale head refusal does not blame the config file", func(t *testing.T) {
+		f := checksRoutedAdmissionFixture(t, "checks_remote_gates = \"skip\"\nremote_require_ci_green = true\nremote_require_ci_green = true\n")
+		f.github.pull.HeadSHA = strings.Repeat("b", 40)
+		f.run(t)
+		events, err := f.store.ListJobEvents(f.ctx, f.job.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stale := false
+		for _, event := range events {
+			if strings.Contains(event.Message, "is stale") {
+				stale = true
+				if strings.Contains(event.Message, "not valid TOML") {
+					t.Errorf("the refusal blames the config file: %s", event.Message)
+				}
+			}
+		}
+		if !stale {
+			t.Fatalf("no event names the stale head; events: %+v", events)
+		}
+	})
+
 	// #3133 r3: a capacity-moved review may admit a repository with no CI,
 	// read as no check present. A required context the protection names
 	// that has not reported is CI the repository has, so a head whose only

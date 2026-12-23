@@ -10,12 +10,12 @@ import (
 	dashboard "github.com/gitmoot/gitmoot-dashboard"
 )
 
-// The public dashboard shows repositories, job titles, reviewer names and
-// counts, nothing else (#1623). Every payload it serves is one of the types below: a value reaches
-// the public listener only by being named here, so a field added to the full
-// dashboard stays private until someone adds it. Job instructions and answers,
-// org messages, campaign names and notes, failure reasons and settings are
-// served on --addr only.
+// The public dashboard (#1623) shows what the types below name, nothing else.
+// Every payload it serves is one of them: a value reaches the public listener
+// only by being named here, so a field added to the full dashboard stays
+// private until someone adds it. Job instructions and answers, org messages,
+// campaign names and notes, failure reasons and settings are served on --addr
+// only.
 
 var errPublicDashboard = errors.New("dashboard data is not available")
 
