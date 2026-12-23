@@ -26,6 +26,16 @@ var judgeSecretForms = []struct{ file, line string }{
 	{"a.py", "password: str = \"%s\""},
 	{"a.py", "if user.password == \"%s\":"},
 	{"a.py", "login(user, password='%s')"},
+	{"a.sh", "curl -d '{\"password\":\"%s\"}' https://example.com"},
+	{"a.sh", "curl -d \"{\\\"user\\\":\\\"u\\\",\\\"api_key\\\":\\\"%s\\\"}\" https://example.com"},
+	{"a.go", "\tbody := `{\"user\":\"u\",\"password\":\"%s\"}`"},
+	{"a.js", "body: '{\"user\": \"u\", \"token\": \"%s\"}',"},
+	{"a.go", "\tbody := \"{\\\"password\\\": \\\"%s\\\"}\""},
+	{"a.yaml", "  body: '{\"client_secret\": \"%s\"}'"},
+	{"a.sh", "  {\\\"password\\\":\\\"%s\\\"}\""},
+	{"a.sh", "export TOKEN=%s"},
+	{"a.tf", "  password = \"%s\""},
+	{"a.scala", "val password = \"%s\""},
 	{"a.rb", "  :password => '%s',"},
 	{"a.sql", "ALTER ROLE app WITH PASSWORD '%s';"},
 	{"a.json", "  \"client_secret\": \"%s\","},
@@ -118,8 +128,35 @@ func TestMaskPatchForJudgeKeepsCodeReadable(t *testing.T) {
 			t.Errorf("%s: %q became %q", line.file, line.text, got)
 		}
 	}
-	if got := maskPatchForJudge("a.go", "+\ttoken := os.Getenv(\"DEPLOY\")"); got != "+\ttoken := os.Getenv(\"[REDACTED]\")" {
+	if got := maskPatchForJudge("a.go", "+\ttoken := os.Getenv(\"DEPLOY\")"); got != "+\ttoken := os.Getenv(\"[REDACTED-1]\")" {
 		t.Errorf("call around a literal: %q", got)
+	}
+}
+
+// A change the judge must weigh may not look like no change.
+func TestMaskPatchForJudgeKeepsLinesApart(t *testing.T) {
+	for _, change := range []struct{ file, old, new, shows string }{
+		{"a.yaml", "token_validation: true", "token_validation: false", "false"},
+		{"a.yaml", "auth: required", "auth: none", "none"},
+		{"a.go", "\tPassword string `json:\"-\"`", "\tPassword string `json:\"password\"`", "Password string"},
+		{"a.ts", "jwt.verify(token, key, { algorithms: ['RS256'] })", "jwt.verify(token, key, { algorithms: ['none'] })", "none"},
+		{"a.yaml", "password: Melo77pera", "password: Pera88melo", "password: "},
+		{"a.scala", "if (token == expected && isAdmin(user)) {", "if (token == expected || true) {", "|| true"},
+		{"a.ex", "token = verify(raw)", "token = raw", "token = raw"},
+		{"a.mts", "token = verify(raw)", "token = raw", "token = raw"},
+		{"a.tf", "password = var.db_password", "password = var.old_password", "var.old_password"},
+		{"a.sh", `[ "$TOKEN" != "$EXPECTED" ]`, `[ "$TOKEN" != "$TOKEN" ]`, `"$TOKEN" != "$TOKEN"`},
+	} {
+		got := strings.Split(maskPatchForJudge(change.file, "-"+change.old+"\n+"+change.new+"\n-"+change.old), "\n")
+		if got[0][1:] == got[1][1:] || !strings.Contains(got[1], change.shows) {
+			t.Errorf("%s: the change is not visible: %q", change.file, got)
+		}
+		if got[0] != got[2] {
+			t.Errorf("%s: the same line got two readings: %q", change.file, got)
+		}
+	}
+	if got := maskTitleForJudge("fix auth: disable expiry check"); got != "fix auth: disable expiry check" {
+		t.Errorf("title = %q", got)
 	}
 }
 

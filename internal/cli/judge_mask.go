@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"fmt"
 	"path"
 	"regexp"
 	"strings"
@@ -12,7 +13,26 @@ import (
 // values are hidden: calls, names and operators stay readable, because a
 // changed check on a token is exactly what the judge must see.
 
-const judgeRedacted = "[REDACTED]"
+const judgeRedacted = "[REDACTED"
+
+// judgeMask numbers the values it hides, the same value with the same number:
+// a "-" and a "+" line that differ only in a hidden value must still differ for
+// the judge.
+type judgeMask struct{ numbers map[string]int }
+
+func newJudgeMask() judgeMask { return judgeMask{numbers: map[string]int{}} }
+
+func (m judgeMask) hide(value string) string {
+	if judgeSettingWord.MatchString(value) {
+		return value
+	}
+	number, ok := m.numbers[value]
+	if !ok {
+		number = len(m.numbers) + 1
+		m.numbers[value] = number
+	}
+	return fmt.Sprintf("%s-%d]", judgeRedacted, number)
+}
 
 const judgeSecretWord = `(?:pass(?:w|phrase|code)|(?:\b|_)pass\b|pwd|secret|token|credential|bearer|(?:api|private|access|signing|encryption|auth|service|client)[_-]?key|\bauth(?:orization)?\b)`
 
@@ -31,6 +51,12 @@ var (
 	judgeCountName  = regexp.MustCompile(`(?i)token`)
 	judgeNumber     = regexp.MustCompile(`^\d[\d_.]*[,;)]*$`)
 	judgeFirstWord  = regexp.MustCompile(`^\S+`)
+	// judgeSettingWord is a switch, not a secret: the judge must read it.
+	judgeSettingWord = regexp.MustCompile(`(?i)^(?:true|false|none|null|nil|undefined|required|optional|enabled|disabled|yes|no|on|off)[,;)}\]]*$`)
+	// judgeVariable is a literal that only names a shell or workflow variable.
+	judgeVariable = regexp.MustCompile(`^(?:\$[A-Z_][A-Z0-9_]*|\$\{[A-Z_][A-Z0-9_]*\}|\$\{\{[^{}]*\}\})$`)
+	judgeAuthName = regexp.MustCompile(`(?i)^auth(?:orization)?\W*$`)
+	judgeLowWord  = regexp.MustCompile(`^[a-z]+[,;.]?$`)
 )
 
 type judgeTextKind int
@@ -39,13 +65,17 @@ const (
 	judgeProse  judgeTextKind = iota // a value ends at the next space
 	judgeConfig                      // a value runs to the end of the line
 	judgeCode                        // an unquoted value may be a name or a call
+	judgeShell                       // like prose, and "$NAME" is a reference
 )
 
 func judgeKindOf(file string) judgeTextKind {
 	switch strings.ToLower(path.Ext(file)) {
-	case ".go", ".rs", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".py", ".swift", ".kt", ".java", ".c", ".h", ".cc", ".cpp", ".hpp", ".cs",
-		".css", ".scss", ".html", ".vue", ".svelte", ".dart", ".rb", ".php", ".lean", ".sol", ".sql":
+	case ".go", ".rs", ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".py", ".swift", ".kt", ".kts", ".java", ".scala", ".groovy", ".gradle",
+		".c", ".h", ".cc", ".cpp", ".hpp", ".m", ".mm", ".cs", ".fs", ".css", ".scss", ".html", ".vue", ".svelte", ".astro", ".dart", ".rb", ".php", ".pl",
+		".lua", ".zig", ".nim", ".ex", ".exs", ".erl", ".hs", ".ml", ".clj", ".jl", ".r", ".lean", ".sol", ".sql", ".proto", ".tf", ".tfvars", ".hcl":
 		return judgeCode
+	case ".sh", ".bash", ".zsh", ".fish":
+		return judgeShell
 	case ".md", ".mdx", ".txt", ".rst":
 		return judgeProse
 	}
@@ -53,12 +83,12 @@ func judgeKindOf(file string) judgeTextKind {
 }
 
 // maskTitleForJudge masks the secrets of a pull request title.
-func maskTitleForJudge(title string) string { return maskJudgeLine(title, judgeProse) }
+func maskTitleForJudge(title string) string { return newJudgeMask().line(title, judgeProse) }
 
 // maskPatchForJudge masks the secrets of one file's patch line by line, so the
 // "+" or "-" that starts each line is kept.
 func maskPatchForJudge(file, patch string) string {
-	kind := judgeKindOf(file)
+	kind, mask := judgeKindOf(file), newJudgeMask()
 	lines := strings.Split(patch, "\n")
 	inKey := false
 	for i, line := range lines {
@@ -70,7 +100,7 @@ func maskPatchForJudge(file, patch string) string {
 			inKey = true
 			head := body[:at+len("PRIVATE KEY-----")]
 			if rest := body[len(head):]; strings.ContainsFunc(rest, unicode.IsLetter) {
-				head += judgeRedacted
+				head += mask.hide(rest)
 			} else {
 				head += rest
 			}
@@ -79,27 +109,29 @@ func maskPatchForJudge(file, patch string) string {
 		}
 		raw := strings.TrimSuffix(strings.Trim(body, " \t\r\"'`,;+"), `\n`)
 		if judgeBase64Line.MatchString(raw) && (inKey || len(raw) >= 40) {
-			lines[i] = marker + judgeRedacted
+			lines[i] = marker + mask.hide(raw)
 			continue
 		}
 		inKey = false
-		lines[i] = marker + maskJudgeLine(body, kind)
+		lines[i] = marker + mask.line(body, kind)
 	}
 	return strings.Join(lines, "\n")
 }
 
-func maskJudgeLine(line string, kind judgeTextKind) string {
-	line = judgeKeyFormats.ReplaceAllString(line, judgeRedacted)
-	line = judgeURLLogin.ReplaceAllString(line, "${1}"+judgeRedacted+"@")
-	line = replaceJudgeGroups(judgeAuthHeader, line, func(m []string) string {
-		if strings.ContainsFunc(m[3], unicode.IsDigit) || len(m[3]) >= 20 {
-			return m[1] + m[2] + judgeRedacted
+func (m judgeMask) line(line string, kind judgeTextKind) string {
+	line = judgeKeyFormats.ReplaceAllStringFunc(line, m.hide)
+	line = replaceJudgeGroups(judgeURLLogin, line, func(g []string) string {
+		return g[1] + m.hide(g[0][len(g[1]):]) + "@"
+	})
+	line = replaceJudgeGroups(judgeAuthHeader, line, func(g []string) string {
+		if strings.ContainsFunc(g[3], unicode.IsDigit) || len(g[3]) >= 20 {
+			return g[1] + g[2] + m.hide(g[3])
 		}
-		return m[0]
+		return g[0]
 	})
 	line = judgeOpaqueRun.ReplaceAllStringFunc(line, func(run string) string {
 		if opaqueJudgeRun(run) {
-			return judgeRedacted
+			return m.hide(run)
 		}
 		return run
 	})
@@ -111,63 +143,83 @@ func maskJudgeLine(line string, kind judgeTextKind) string {
 			kind = judgeProse
 		}
 	}
-	line = maskJudgeLiterals(line)
-	line = judgeFlag.ReplaceAllString(line, "${1}"+judgeRedacted)
-	return maskJudgeAssignments(line, kind)
+	line = m.literals(line, kind)
+	line = replaceJudgeGroups(judgeFlag, line, func(g []string) string {
+		if strings.HasPrefix(g[2], "$") || strings.HasPrefix(g[2], judgeRedacted) {
+			return g[0]
+		}
+		return g[1] + m.hide(g[2])
+	})
+	return m.assignments(line, kind)
 }
 
-// maskJudgeLiterals hides every quoted literal that follows a secret name. A
-// literal that is itself a key of an object ({"token": …) stays.
-func maskJudgeLiterals(line string) string {
-	first := judgeSecretName.FindStringIndex(line)[0]
+// literals hides every quoted literal that follows a secret name. A literal
+// that is itself a key of an object ({"token": …) stays, and one that holds a
+// secret name of its own, such as JSON in a string, is masked inside. An escaped
+// quote opens a literal too: that is how JSON stands in a quoted string.
+func (m judgeMask) literals(line string, kind judgeTextKind) string {
+	name := judgeSecretName.FindStringIndex(line)
+	if name == nil {
+		return line
+	}
 	var out strings.Builder
 	written := 0
 	for i := 0; i < len(line); i++ {
-		quote := line[i]
-		if quote == '\\' {
+		start := i
+		escaped := line[i] == '\\'
+		if escaped {
 			i++
+			if i == len(line) {
+				break
+			}
+		}
+		quote := line[i]
+		if quote != '"' && quote != '\'' && quote != '`' || quote == '\'' && start > 0 && isJudgeWordByte(line[start-1]) {
 			continue
 		}
-		if quote != '"' && quote != '\'' && quote != '`' || quote == '\'' && i > 0 && isJudgeWordByte(line[i-1]) {
-			continue
-		}
+		open := line[start : i+1]
 		end := i + 1
-		for end < len(line) && line[end] != quote {
-			if line[end] == '\\' && quote != '`' {
+		if escaped {
+			if next := strings.Index(line[end:], open); next >= 0 {
+				end += next
+			} else {
+				end = len(line)
+			}
+		} else {
+			for end < len(line) && line[end] != quote {
+				if line[end] == '\\' && quote != '`' {
+					end++
+				}
 				end++
 			}
-			end++
+			end = min(end, len(line))
 		}
-		end = min(end, len(line))
 		content := line[i+1 : end]
 		masked := content
 		switch {
-		case strings.TrimSpace(content) == "" || content == judgeRedacted:
-		case first < i && !judgeObjectKey(line, i, end):
-			masked = judgeRedacted
+		case strings.TrimSpace(content) == "" || strings.HasPrefix(content, judgeRedacted) && strings.Index(content, "]") == len(content)-1:
+		case kind != judgeCode && judgeVariable.MatchString(content):
+		case name[0] < start && !judgeObjectKey(line[:start], line[min(end+len(open), len(line)):]):
+			masked = m.hide(content)
 		default:
-			masked = maskJudgeAssignments(content, judgeProse)
+			masked = m.assignments(m.literals(content, judgeProse), judgeProse)
 		}
 		out.WriteString(line[written : i+1])
 		out.WriteString(masked)
 		written = end
-		i = end
+		i = end + len(open) - 1
 	}
 	out.WriteString(line[written:])
 	return out.String()
 }
 
-func judgeObjectKey(line string, start, end int) bool {
-	before := strings.TrimSpace(line[:start])
-	after := ""
-	if end < len(line) {
-		after = strings.TrimSpace(line[end+1:])
-	}
+func judgeObjectKey(before, after string) bool {
+	before, after = strings.TrimSpace(before), strings.TrimSpace(after)
 	return strings.HasPrefix(after, ":") && (before == "" || strings.HasSuffix(before, "{") || strings.HasSuffix(before, ","))
 }
 
-// maskJudgeAssignments hides unquoted values assigned to a secret name.
-func maskJudgeAssignments(text string, kind judgeTextKind) string {
+// assignments hides unquoted values assigned to a secret name.
+func (m judgeMask) assignments(text string, kind judgeTextKind) string {
 	var out strings.Builder
 	for {
 		at := judgeAssignment.FindStringSubmatchIndex(text)
@@ -186,7 +238,7 @@ func maskJudgeAssignments(text string, kind judgeTextKind) string {
 			out.WriteString(word)
 			hidden = word
 		} else {
-			out.WriteString(judgeRedacted)
+			out.WriteString(m.hide(hidden))
 		}
 		text = value[len(hidden):]
 	}
@@ -198,6 +250,8 @@ func keepJudgeValue(name, word string, kind judgeTextKind) bool {
 		return true // already masked, a reference, or structure
 	case judgeNumber.MatchString(word) && judgeCountName.MatchString(name):
 		return true // a token count or limit
+	case kind == judgeProse && judgeAuthName.MatchString(name) && judgeLowWord.MatchString(word):
+		return true // "fix auth: disable expiry check"
 	case kind != judgeCode:
 		return false
 	}
