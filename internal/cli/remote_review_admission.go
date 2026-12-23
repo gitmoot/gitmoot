@@ -141,6 +141,7 @@ func (w jobWorker) admitRemoteReview(ctx context.Context, job db.Job, payload wo
 		return false, err
 	}
 	reviewConfig, configErr := config.LoadReviewConfig(paths)
+	greenRuleUnreadable := config.ReviewConfigErrorAffectsField(configErr, repo.FullName(), "remote_require_ci_green")
 	if !reviewChecksGatesSkipped(reviewConfig, payload) {
 		// The only review-policy setting admission reads is
 		// remote_require_ci_green. A checks-routed review is not refused
@@ -149,14 +150,15 @@ func (w jobWorker) admitRemoteReview(ctx context.Context, job db.Job, payload wo
 		// unreadable file or an error in that field, globally or in their
 		// own repository's section, and admit past a typo anywhere else
 		// (#3048).
-		if configErr != nil && !payload.ReviewChecksRouted && config.ReviewConfigErrorAffectsField(configErr, repo.FullName(), "remote_require_ci_green") {
+		if greenRuleUnreadable && !payload.ReviewChecksRouted {
 			return false, fmt.Errorf("load remote review admission policy: %w", configErr)
 		}
 		// Every refusal by these gates is built here, so a checks-routed
 		// review's wait or failure always says when the config file cannot
 		// turn them off (#3145).
+		var waitNote string
 		refuse := func(reason, detail string) *remoteReviewAdmissionRefusal {
-			return newRemoteReviewGateRefusal(reason, detail+checksGateOptOutUnreadableNote(reviewConfig, payload))
+			return newRemoteReviewGateRefusal(reason, detail+waitNote+checksGateOptOutUnreadableNote(reviewConfig, payload))
 		}
 		// A checks-routed review was gated only from #3048 on: a GitHub read
 		// that fails says nothing about its head or CI, so it waits and reads
@@ -195,8 +197,11 @@ func (w jobWorker) admitRemoteReview(ctx context.Context, job db.Job, payload wo
 		// that went red for an infrastructure reason cannot be run again
 		// there (#3279). A repository that requires green CI keeps its rule,
 		// and so does one whose rule cannot be read.
-		mayRequireGreen := requireGreen || configErr != nil && config.ReviewConfigErrorAffectsField(configErr, repo.FullName(), "remote_require_ci_green")
-		checksRouteWaits := payload.ReviewChecksRouted && (mayRequireGreen || !payload.PostMergeReview || !pull.Merged)
+		waitsAnyway := requireGreen || !payload.PostMergeReview || !pull.Merged
+		checksRouteWaits := payload.ReviewChecksRouted && (waitsAnyway || greenRuleUnreadable)
+		if checksRouteWaits && !waitsAnyway {
+			waitNote = "; this post-merge review waits for checks only because remote_require_ci_green cannot be read"
+		}
 		if payload.PolicyRoutedReview || checksRouteWaits || requireGreen {
 			checks, err := remoteReviewHeadChecks(ctx, client, repo, head)
 			if err != nil {

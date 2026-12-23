@@ -141,7 +141,8 @@ func readJanitorCapacity(ctx context.Context, cfg config.JanitorCapacity) (janit
 // out, could not start, exited non-zero). Only this kind of failure lets a
 // running review keep its last good sample (#2500) and, once none is fresh,
 // fall back to the local [disk_guard] floor (#2667); an answer that arrived
-// and was rejected (policy, schema, freshness) is evidence and fails closed.
+// and was rejected for its content (policy, schema) is evidence and fails
+// closed. A stale one (janitorSampleStaleError) goes the same way as no answer.
 type janitorStatusExecError struct{ err error }
 
 func (e janitorStatusExecError) Error() string { return e.err.Error() }
@@ -206,8 +207,9 @@ func parseJanitorCapacity(out []byte, policyHash string, now time.Time) (janitor
 		return janitorCapacitySnapshot{}, errors.New("janitor capacity valid_until is not after sampled_at")
 	case s.sampledAt.After(now.Add(janitorCapacityClockSkew)):
 		return janitorCapacitySnapshot{}, fmt.Errorf("janitor capacity was sampled in the future (%s)", s.sampledAt.UTC().Format(time.RFC3339))
-	case !now.Before(s.validUntil):
-		return janitorCapacitySnapshot{}, janitorSampleStaleError(fmt.Sprintf("janitor capacity sample is stale (valid until %s)", s.validUntil.UTC().Format(time.RFC3339)))
+	}
+	if err := staleJanitorSample(s.validUntil, now); err != nil {
+		return janitorCapacitySnapshot{}, err
 	}
 	for _, raw := range capacity.Volumes {
 		v := janitorVolume{key: raw.FilesystemKey, state: raw.State, reason: raw.Reason}
@@ -458,8 +460,8 @@ func (a janitorAdmission) hold(ctx context.Context, store *db.Store, paths confi
 // expired is the LAST check before an admission: a sample that was fresh when
 // it arrived may expire while devices are resolved or later in a long pass.
 func (a janitorAdmission) expired() string {
-	if !janitorNow().Before(a.snapshot.validUntil) {
-		return fmt.Sprintf("janitor capacity sample is stale (valid until %s)", a.snapshot.validUntil.UTC().Format(time.RFC3339))
+	if err := staleJanitorSample(a.snapshot.validUntil, janitorNow()); err != nil {
+		return err.Error()
 	}
 	return ""
 }

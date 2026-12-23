@@ -591,7 +591,7 @@ func hubGroupForPath(requestPath string) (group string, ok bool) {
 func hubAllow(cfg config.HubConfig, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		caller, _ := hub.CallerFrom(r.Context())
-		allowed := cfg.AllowFor(caller.Machine.Name)
+		allowed, own := cfg.AllowFor(caller.Machine.Name)
 		// r.URL.RawPath is set only for non-default escapes, so the escaped
 		// form itself is checked: no hub path needs an escape (a task ref
 		// travels in the query), and any percent sign is refused.
@@ -607,7 +607,7 @@ func hubAllow(cfg config.HubConfig, next http.Handler) http.Handler {
 		}
 		if group != "" && !slices.Contains(allowed, group) {
 			setting, who := "[hub]", "remote machines"
-			if _, own := cfg.MachineAllow[caller.Machine.Name]; own {
+			if own {
 				setting, who = "[hub.machines."+caller.Machine.Name+"]", "machine "+caller.Machine.Name
 			}
 			hub.WriteError(w, http.StatusForbidden, fmt.Sprintf("the hub does not serve %s to %s (%s allow = [%s])", group, who, setting, strings.Join(allowed, ", ")))

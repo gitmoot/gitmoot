@@ -147,6 +147,8 @@ func registerHubSeatEndpoints(handle func(string, hubHandler), home string, path
 		}
 		// A role adds only where it can read. The store reopens a finished
 		// campaign on any new note, and that is for the hub machine to decide.
+		// Its status is read apart: a campaign with entries the role may not
+		// read is returned without one.
 		if _, status, err := loadHubCampaign(ctx, store, org, caller.Role, label); err != nil {
 			return status, nil, err
 		}
@@ -161,9 +163,6 @@ func registerHubSeatEndpoints(handle func(string, hubHandler), home string, path
 		note, err := addCampaignNote(ctx, store,
 			db.WorkflowNote{WorkflowID: label, Author: caller.Role, Body: input.Body, Repo: repo.FullName()},
 			db.WorkflowMeta{WorkflowID: label})
-		if errors.Is(err, errCampaignNotRegistered) {
-			return http.StatusNotFound, nil, err
-		}
 		if err != nil {
 			return http.StatusInternalServerError, nil, errors.New("note not saved")
 		}

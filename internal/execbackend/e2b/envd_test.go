@@ -540,6 +540,54 @@ func TestEnvdCallsAreTimeoutBounded(t *testing.T) {
 	}
 }
 
+// #3275: a gateway error whose body stalls is the provider's failure, unless
+// the caller itself gave up.
+func TestEnvdStalledErrorBodyIsNotACancellation(t *testing.T) {
+	t.Parallel()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Length", "100")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_ = http.NewResponseController(w).Flush()
+		<-r.Context().Done()
+	}))
+	defer server.Close()
+	const bound = 300 * time.Millisecond
+	envd, err := NewEnvd(Sandbox{ID: "sbx-stall"}, EnvdCredential{token: testEnvdToken}, EnvdOptions{
+		HTTPClient: server.Client(), RequestTimeout: bound, UploadTimeout: bound,
+		EndpointResolver: func(string, int) string { return server.URL },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, call := range map[string]func(context.Context) error{
+		"start": func(ctx context.Context) error {
+			_, err := envd.Start(ctx, StartRequest{Name: "true"})
+			return err
+		},
+		"upload": func(ctx context.Context) error {
+			return envd.Upload(ctx, "/home/user/input", strings.NewReader("x"))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ended := func(err error) bool {
+				return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+			}
+			err := call(context.Background())
+			var status *HTTPStatusError
+			if !errors.As(err, &status) || status.StatusCode != http.StatusServiceUnavailable || ended(err) {
+				t.Errorf("the client's own bound: %v (cancellation: %v)", err, ended(err))
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), bound/3)
+			defer cancel()
+			if err := call(ctx); !ended(err) {
+				t.Errorf("the caller's deadline is lost: %v", err)
+			}
+		})
+	}
+}
+
 func newTestEnvd(t *testing.T, server *httptest.Server, credential EnvdCredential) *Envd {
 	t.Helper()
 	envd, err := NewEnvd(Sandbox{ID: "sbx-test"}, credential, EnvdOptions{

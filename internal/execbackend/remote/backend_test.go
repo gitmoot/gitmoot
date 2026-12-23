@@ -194,11 +194,15 @@ func TestRemoteInstallOmpUsesAnIdenticalCopyInTheImage(t *testing.T) {
 		{"cut short", host[:5], 0o755, 1},
 		{"empty", "", 0o755, 1},
 		{"none", "", 0, 1},
+		{"unreadable", "/proc/self/mem", 0, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			harness := newProviderHarness(t)
 			backend := harness.backend(t)
 			backend.imageOmp = filepath.Join(t.TempDir(), "omp")
+			if tc.mode == 0 && tc.image != "" {
+				backend.imageOmp = tc.image // a regular file whose read fails
+			}
 			if tc.mode != 0 {
 				if err := os.WriteFile(backend.imageOmp, []byte(tc.image), tc.mode); err != nil {
 					t.Fatal(err)

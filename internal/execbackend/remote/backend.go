@@ -683,6 +683,7 @@ const imageOmpPath = "/opt/omp/omp"
 // program that was installed after it.
 const copyImageOmpScript = `set -e
 [ -f "$1" ] || exit 0
+trap '[ $? = 0 ] || rm -f "$2"' EXIT
 rm -f "$2"
 cat "$1" >"$2"
 chmod 0700 "$2"
@@ -703,7 +704,7 @@ func (b *Backend) copyImageOmp(ctx context.Context, envd *e2b.Envd, destination 
 		Dir: DefaultWorkspaceGuestHome, MaxOutputBytes: 256,
 	})
 	if err != nil {
-		b.imageOmpUnused(fmt.Sprintf("the copy failed: %v", err))
+		b.imageOmpUnused(strings.TrimSpace(fmt.Sprintf("the copy failed: %v %s", err, strings.TrimSpace(result.Stderr))))
 		return false, nil
 	}
 	got := strings.TrimSpace(result.Stdout)

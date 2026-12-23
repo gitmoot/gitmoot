@@ -199,7 +199,7 @@ func TestLocalReviewMonitorNeverStopsRunningReviewForLowSpace(t *testing.T) {
 		// while the last good sample is fresh. #2667: once it is stale, reads
 		// that keep failing fall back to the local [disk_guard] floor, which
 		// stops the review here because free space is below it.
-		{"janitor_read_failed", "local disk guard stopped the review while janitor did not answer"},
+		{"janitor_read_failed", "local disk guard stopped the review while janitor gave no fresh sample"},
 		// #2667: Janitor timing out long past its cached sample's validity
 		// does not stop a review while the local floor holds; the fallback is
 		// logged with its measurement. A failing local measurement still stops it.
