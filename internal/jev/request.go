@@ -34,13 +34,24 @@ type Question struct {
 	Criteria     any    `json:"criteria,omitempty"`
 }
 
-// Encode renders a request exactly as it is sent. HTML escaping is off so
-// diff text such as "<" reaches the model as written.
+// providerPreferences routes only to an endpoint that keeps no prompts. With
+// no such endpoint the request fails; it is never sent to another one.
+type providerPreferences struct {
+	ZDR bool `json:"zdr"`
+}
+
+// Encode renders a request exactly as it is sent, always with zero data
+// retention. HTML escaping is off so diff text such as "<" reaches the model
+// as written.
 func Encode(request Request) ([]byte, error) {
 	var buf bytes.Buffer
 	encoder := json.NewEncoder(&buf)
 	encoder.SetEscapeHTML(false)
-	if err := encoder.Encode(request); err != nil {
+	body := struct {
+		Request
+		Provider providerPreferences `json:"provider"`
+	}{request, providerPreferences{ZDR: true}}
+	if err := encoder.Encode(body); err != nil {
 		return nil, err
 	}
 	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil

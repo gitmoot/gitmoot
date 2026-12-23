@@ -191,7 +191,9 @@ credential code. An `*.example` or `*.sample` file never does. Every pull
 request on `gitmoot/gitmoot` needs review too. Everything else, including
 deploy config, `package.json`, `go.mod`, `AGENTS.md` and skills, is judged by
 JEV, which asks for review before merge on deploy, CI, merge or review-rule
-changes.
+changes. JEV is an outside model (TypeSafe, through OpenRouter): it gets the
+title, the file names and the changed lines, with keys and passwords masked,
+and only over a route that keeps no data.
 
 A repository can have its level set in config, for every pull request:
 `level = "level2_background"` (or `level1_no_review`, `level3_required`) under

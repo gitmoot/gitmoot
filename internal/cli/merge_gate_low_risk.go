@@ -147,7 +147,7 @@ func lowRiskReviewLevel(home string, gh lowRiskReviewLevelGitHub, judge func() r
 		if moved := reviewLevelComparisonMoved(pull, after); moved != "" {
 			return reviewlevel.Decision{}, fmt.Errorf("comparison %s during classification", moved)
 		}
-		input := reviewlevel.Input{Repo: repo.FullName(), PR: pr, Title: pull.Title, HeadSHA: headSHA, Files: reviewLevelFiles(files)}
+		input := reviewlevel.Input{Repo: repo.FullName(), PR: pr, Title: workflow.RedactCommentText(pull.Title), HeadSHA: headSHA, Files: reviewLevelFiles(files)}
 		input.BackgroundPaths = background
 		if backgroundErr != nil {
 			log.Printf("low-risk merge gate: ignoring the configured background_paths for %s#%d: %v", repo.FullName(), pr, backgroundErr)
