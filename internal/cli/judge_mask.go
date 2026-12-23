@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"path"
 	"regexp"
+	"slices"
 	"strings"
 	"unicode"
 )
@@ -90,6 +91,9 @@ func (m judgeMask) hide(value string) string {
 	return fmt.Sprintf("%s-%d]", judgeRedacted, number)
 }
 
+// judgeEntryEnd lacks the operator of the next entry's key and three brackets.
+const judgeEntryEnd = `^(?:\s*[}\]][}\]\s]*,\s*[{\[]|[}\]\s]*(?:$|\s#|,\s*(?:$|"|[\w.-]+\s*`
+
 const judgeSecretWord = `(?:pass(?:w|phrase|code)|(?:\b|_)pass\b|(?-i:[a-z]Pass)\b|pwd|secret|token|credential|bearer|(?:api|private|access|signing|encryption|auth|service|client)[_-]?key|\bauth(?:orization)?\b)`
 
 var (
@@ -131,15 +135,13 @@ var (
 	judgeFlowPlain  = regexp.MustCompile(`^[^{}\[\],"']+`)
 	// What may follow a closed object or list: in a config file its end or the
 	// next entry, elsewhere no word that sticks to it.
-	judgeFlowEnd    = regexp.MustCompile(`^(?:[}\]\s]*(?:$|\s#|,\s*(?:$|"|[\w.-]+\s*:))|\s*[}\]][}\]\s]*,\s*[{\[])`)
-	judgeTableEnd   = regexp.MustCompile(`^[}\]\s]*(?:$|\s#|,\s*(?:$|"|[\w.-]+\s*=))`) // in TOML
+	judgeFlowEnd    = regexp.MustCompile(judgeEntryEnd + `:)))`)
+	judgeTableEnd   = regexp.MustCompile(judgeEntryEnd + `=)))`) // in TOML
 	judgeFlowEndAny = regexp.MustCompile(`^(?:[^\s\pL\pN]*(?:\s|$)|[}\]]*,\s*"|[}\]]+,\s*[{\[])`)
 	judgeSticky     = regexp.MustCompile(`^\S*`)
 	// judgeStarCode is a line of code that starts with a pointer, not with the
 	// star of a block comment.
-	judgeStarCode = regexp.MustCompile(`^\*+[A-Za-z_][\w.>\[\]-]*\s*(?:[-+*/|&^:]?=|\+\+|--)`)
-	// judgeSQLName is a temporary table such as #sessions, not a comment.
-	judgeSQLName    = regexp.MustCompile(`^#\w+(?:[^\w:=]|$)`)
+	judgeStarCode   = regexp.MustCompile(`^\*+[A-Za-z_][\w.>\[\]-]*\s*(?:[-+*/|&^:]?=|\+\+|--)`)
 	judgeSecretList = regexp.MustCompile(`(?i)secrets["']?\s*[:=]?\s*$`)
 	judgeEnvName    = regexp.MustCompile(`^[A-Z]+(?:_[A-Z0-9]+)*$`)
 )
@@ -220,7 +222,7 @@ func (m judgeMask) besideSecretName(line string) string {
 	kind := m.kind
 	if kind == judgeCode {
 		trimmed := strings.TrimSpace(line)
-		if marker := m.commentAt(trimmed, 0); marker != "" && judgeCommentEnds[marker] == "" || strings.HasPrefix(trimmed, "*") && !judgeStarCode.MatchString(trimmed) {
+		if marker := m.commentAt(trimmed, 0); marker != "" && judgeCommentEnds[marker] == "" || m.starComment(trimmed) {
 			kind = judgeProse
 		}
 	}
@@ -253,11 +255,9 @@ func (m judgeMask) commentAt(line string, i int) string {
 		}
 		switch {
 		case marker == "//" && i > 0 && line[i-1] == ':', // a URL
-			m.ext == ".php" && strings.HasPrefix(rest, "#["),                                     // an attribute
-			m.ext == ".pl" && i > 0 && line[i-1] == '$',                                          // $#list
-			m.ext == ".sql" && (strings.HasPrefix(rest, "#>") || judgeSQLName.MatchString(rest)), // a JSON operator
-			m.ext == ".m" && marker == "%" && !judgeStatementStart(line[:i]),
-			m.ext == ".fs" && strings.HasPrefix(rest, "(*)"): // the operator as a function
+			m.ext == ".php" && strings.HasPrefix(rest, "#["), // an attribute
+			m.ext == ".pl" && i > 0 && line[i-1] == '$',      // $#list
+			m.ext == ".sql" && strings.HasPrefix(rest, "#>"): // a JSON operator
 			continue
 		}
 		return marker
@@ -265,11 +265,16 @@ func (m judgeMask) commentAt(line string, i int) string {
 	return ""
 }
 
-// judgeStatementStart reports whether no code stands before a "%" that would
-// make it the modulo of Objective-C.
-func judgeStatementStart(before string) bool {
-	before = strings.TrimSpace(before)
-	return before == "" || strings.HasSuffix(before, ";")
+// starComment reports whether a trimmed line may continue a block comment. In a
+// language whose comments have no star, only a list item in a text does.
+func (m judgeMask) starComment(line string) bool {
+	if !strings.HasPrefix(line, "*") {
+		return false
+	}
+	if slices.ContainsFunc(m.comments, func(marker string) bool { return strings.HasSuffix(marker, "*") }) {
+		return !judgeStarCode.MatchString(line)
+	}
+	return line == "*" || strings.HasPrefix(line, "* ")
 }
 
 // comment finds the first comment in a line of code: where it starts and ends.
