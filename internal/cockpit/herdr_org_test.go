@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os/exec"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -626,6 +627,69 @@ func TestHerdrPresenceRejectsUnregisteredShellBindings(t *testing.T) {
 	}
 	if snapshot.PaneBindings["registered"].PaneID != "w1:live" {
 		t.Fatalf("registered seat did not resolve: %+v", snapshot)
+	}
+}
+
+// AgentSnapshot answers for agent-bound roles exactly as Snapshot does, from
+// one `agent list` (plus the machine list for a federated role): Herdr reads
+// every pane's screen for each of the other commands.
+func TestHerdrOrgProviderAgentSnapshotMatchesSnapshot(t *testing.T) {
+	panes := []string{
+		`{"pane_id":"w1:idle","agent":"omp","agent_status":"idle","turn":3,"last_completed_turn":{"turn":3,"turn_epoch":1,"completed_unix_ms":1700000000000},"terminal_title_stripped":"Task"`,
+		`{"pane_id":"w1:busy","agent":"claude","agent_status":"working","terminal_title":"Busy"`,
+		`{"pane_id":"w1:asks","agent":"omp","agent_status":"idle","input_pending":true`,
+		`{"pane_id":"w1:dead","agent":"omp","agent_status":"idle","restore_error":"no shell"`,
+	}
+	names := []string{"idle", "busy", "asks", "dead"}
+	var paneList, agentList []string
+	for i, pane := range panes {
+		paneList = append(paneList, pane+"}")
+		agentList = append(agentList, pane+`,"name":"`+names[i]+`","agent_session":{"kind":"file","value":"/s/`+names[i]+`"}}`)
+	}
+	agentList = append(agentList,
+		`{"name":"gone","agent_status":"unknown","archived":{"at":1}}`,
+		`{"name":"m1/far","pane_id":"w1:idle","agent":"omp","agent_status":"working","machine_id":"m1","machine_profile_id":"m1","reachability":"reachable"}`)
+	var commands []string
+	run := func(_ context.Context, args ...string) (string, error) {
+		command := strings.Join(args, " ")
+		commands = append(commands, command)
+		switch command {
+		case "api snapshot":
+			return `{"result":{"snapshot":{"version":"0.9.5","panes":[` + strings.Join(paneList, ",") + `]}}}`, nil
+		case "agent list":
+			return `{"result":{"agents":[` + strings.Join(agentList, ",") + `]}}`, nil
+		case "machine list --json":
+			return `[{"id":"m1","label":"studio"}]`, nil
+		default:
+			t.Fatalf("unexpected command %v", args)
+			return "", nil
+		}
+	}
+	observed := time.Now()
+	provider := newHerdrOrgProvider(run, []config.OrgRole{
+		{Name: "r-idle", Pane: "agent:idle"}, {Name: "r-busy", Pane: "agent:busy"}, {Name: "r-asks", Pane: "agent:asks"},
+		{Name: "r-dead", Pane: "agent:dead"}, {Name: "r-gone", Pane: "agent:gone"}, {Name: "r-none", Pane: "agent:none"},
+		{Name: "r-far", Pane: "agent:studio/far"}, {Name: "r-unset"},
+	}, func() time.Time { return observed })
+	want, err := provider.Snapshot(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want.States["r-idle"].State != org.StateIdle || want.States["r-asks"].State != org.StateInputPending ||
+		!want.PaneBindings["r-dead"].Unavailable || want.States["r-far"].State != org.StateWorking {
+		t.Fatalf("fixture does not cover the states it names: %+v", want)
+	}
+	commands = nil
+	got, err := provider.AgentSnapshot(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(commands, ",") != "agent list,machine list --json" {
+		t.Fatalf("commands = %q", commands)
+	}
+	want.Panes, want.ProviderVersion = nil, ""
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("AgentSnapshot() = %+v\nwant %+v", got, want)
 	}
 }
 

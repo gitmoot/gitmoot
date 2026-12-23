@@ -125,6 +125,40 @@ func TestReplyWakeDrainPassSharesAFailedOrgSnapshot(t *testing.T) {
 	}
 }
 
+type agentCountingOrgProvider struct {
+	countingOrgProvider
+	agentCalls *int
+}
+
+func (p agentCountingOrgProvider) AgentSnapshot(context.Context) (org.Snapshot, error) {
+	*p.agentCalls++
+	return org.Snapshot{}, nil
+}
+
+// A role bound to a registered agent never costs a full snapshot; a role bound
+// to a pane still gets one, and each kind is read once per pass.
+func TestReadinessSnapshotReadsAgentListForAgentBoundRole(t *testing.T) {
+	state, full, agents := org.StateIdle, 0, 0
+	withOrgProvider(t, agentCountingOrgProvider{countingOrgProvider{state: &state, calls: &full}, &agents})
+	ctx := withOrgSnapshotMemo(context.Background(), &orgSnapshotMemo{})
+	probe := func(pane string) {
+		t.Helper()
+		if _, err := readinessSnapshot(ctx, config.OrgConfig{}, config.OrgRole{Name: "a", Pane: pane}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	probe("agent:a")
+	probe("agent:studio/a")
+	if full != 0 || agents != 1 {
+		t.Fatalf("agent-bound roles: full=%d agents=%d, want 0 and 1", full, agents)
+	}
+	probe("w1:p2")
+	probe("agent:a")
+	if full != 1 || agents != 1 {
+		t.Fatalf("after a pane-bound role: full=%d agents=%d, want 1 and 1", full, agents)
+	}
+}
+
 // A shared snapshot is reused only while it is younger than the bound and
 // only for the roster it was taken for.
 func TestOrgSnapshotMemoBoundsAgeAndRoster(t *testing.T) {
@@ -144,18 +178,19 @@ func TestOrgSnapshotMemoBoundsAgeAndRoster(t *testing.T) {
 	ctx := withOrgSnapshotMemo(context.Background(), memo)
 	probe := func(cfg config.OrgConfig) {
 		t.Helper()
-		if _, err := readinessSnapshot(ctx, cfg); err != nil {
+		role, _ := cfg.Role("a")
+		if _, err := readinessSnapshot(ctx, cfg, role); err != nil {
 			t.Fatal(err)
 		}
 	}
 
 	probe(cfg)
-	memo.takenAt = time.Now().Add(-orgSnapshotMemoMaxAge / 2)
+	memo.full.takenAt = time.Now().Add(-orgSnapshotMemoMaxAge / 2)
 	probe(cfg)
 	if calls != 1 {
 		t.Fatalf("snapshots within the age bound = %d, want 1", calls)
 	}
-	memo.takenAt = time.Now().Add(-orgSnapshotMemoMaxAge)
+	memo.full.takenAt = time.Now().Add(-orgSnapshotMemoMaxAge)
 	probe(cfg)
 	if calls != 2 {
 		t.Fatalf("snapshots once the shared one reached the age bound = %d, want 2", calls)

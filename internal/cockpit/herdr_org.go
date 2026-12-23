@@ -122,15 +122,7 @@ func (p *herdrOrgProvider) Snapshot(ctx context.Context) (org.Snapshot, error) {
 			}
 		}
 	}
-	unrestored := map[string]bool{}
-	for id, pane := range paneByID {
-		if strings.TrimSpace(pane.RestoreError) != "" {
-			unrestored[id] = true
-		}
-	}
-	states := make(map[string]org.RoleLiveState, len(p.roles))
 	var agents []registeredAgent
-	var machines []savedMachine
 	for _, role := range p.roles {
 		if strings.TrimSpace(role.Pane) != "" {
 			agents, err = (herdrClient{run: p.run}).registeredAgents(ctx)
@@ -140,6 +132,59 @@ func (p *herdrOrgProvider) Snapshot(ctx context.Context) (org.Snapshot, error) {
 			break
 		}
 	}
+	snapshot, err := p.resolveRoles(ctx, paneByID, labelToPaneIDs, agents)
+	if err != nil {
+		return org.Snapshot{}, err
+	}
+	snapshot.ProviderVersion, snapshot.Panes = version, panes
+	return snapshot, nil
+}
+
+// AgentSnapshot is Snapshot read from `herdr agent list` alone. Herdr reads
+// every pane's screen to answer either command, and twice per agent for
+// `api snapshot`, so a caller that polls uses this one. It resolves roles bound
+// to a registered agent (AgentBinding); a role bound to a pane id or label
+// stays unresolved, and ProviderVersion and Panes are empty.
+func (p *herdrOrgProvider) AgentSnapshot(ctx context.Context) (org.Snapshot, error) {
+	if p == nil || p.run == nil {
+		return org.Snapshot{}, fmt.Errorf("herdr org provider is not configured")
+	}
+	agents, err := (herdrClient{run: p.run}).registeredAgents(ctx)
+	if err != nil {
+		return org.Snapshot{}, fmt.Errorf("resolve registered org seats: %w", err)
+	}
+	paneByID := make(map[string]herdrOrgPane, len(agents))
+	for _, agent := range agents {
+		if !agent.localInPane() {
+			continue
+		}
+		paneByID[agent.PaneID] = herdrOrgPane{
+			PaneID: agent.PaneID, Agent: agent.Agent, AgentStatus: agent.AgentStatus,
+			InputPending: agent.InputPending, RestoreError: agent.RestoreError,
+			TerminalTitle: agent.TerminalTitle, TerminalTitleText: agent.TerminalTitleText,
+			Turn: agent.Turn, LastCompletedTurn: agent.LastCompletedTurn,
+		}
+	}
+	return p.resolveRoles(ctx, paneByID, nil, agents)
+}
+
+// AgentBinding reports whether a role's pane binding names a registered agent,
+// which AgentSnapshot can resolve, rather than a pane id or label.
+func AgentBinding(binding string) bool {
+	return strings.HasPrefix(strings.TrimSpace(binding), "agent:")
+}
+
+// resolveRoles joins the provider's roles with the live panes and agents.
+func (p *herdrOrgProvider) resolveRoles(ctx context.Context, paneByID map[string]herdrOrgPane, labelToPaneIDs map[string][]string, agents []registeredAgent) (org.Snapshot, error) {
+	unrestored := map[string]bool{}
+	for id, pane := range paneByID {
+		if strings.TrimSpace(pane.RestoreError) != "" {
+			unrestored[id] = true
+		}
+	}
+	states := make(map[string]org.RoleLiveState, len(p.roles))
+	var machines []savedMachine
+	var err error
 	for _, role := range p.roles {
 		if _, _, remote := RemoteBinding(role.Pane); remote {
 			machines, err = (herdrClient{run: p.run}).savedMachines(ctx)
@@ -223,8 +268,8 @@ func (p *herdrOrgProvider) Snapshot(ctx context.Context) (org.Snapshot, error) {
 		now = p.now
 	}
 	return org.Snapshot{
-		States: states, ObservedAt: now().UTC(), ProviderVersion: version,
-		PaneBindings: bindings, Panes: panes, Sessions: sessions,
+		States: states, ObservedAt: now().UTC(),
+		PaneBindings: bindings, Sessions: sessions,
 		Agents: liveLocalAgents(agents, unrestored),
 	}, nil
 }
@@ -279,8 +324,7 @@ func (p *herdrOrgProvider) remoteRole(
 func liveLocalAgents(agents []registeredAgent, unrestored map[string]bool) []org.LiveAgent {
 	var live []org.LiveAgent
 	for _, agent := range agents {
-		if agent.PaneID == "" || agent.MachineID != "" || agent.MachineProfileID != "" ||
-			(len(agent.Archived) != 0 && string(agent.Archived) != "null") {
+		if !agent.localInPane() {
 			continue
 		}
 		live = append(live, org.LiveAgent{

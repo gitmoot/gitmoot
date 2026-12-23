@@ -153,6 +153,15 @@ type registeredAgent struct {
 	TerminalTitleText string                  `json:"terminal_title_stripped"`
 	// Reachability is Herdr's view of a remote agent's machine ("reachable" when live).
 	Reachability string `json:"reachability"`
+	InputPending bool   `json:"input_pending"`
+	// RestoreError is set when Herdr could not restart the agent in its pane.
+	RestoreError string `json:"restore_error"`
+}
+
+// localInPane reports an unarchived agent of this machine that has a pane.
+func (a registeredAgent) localInPane() bool {
+	return a.PaneID != "" && a.MachineID == "" && a.MachineProfileID == "" &&
+		(len(a.Archived) == 0 || string(a.Archived) == "null")
 }
 
 // savedMachine is one entry of `herdr machine list --json`.
