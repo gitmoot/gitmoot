@@ -1005,11 +1005,41 @@ func uploadWorkspaceArchive(ctx context.Context, envd *e2b.Envd, home, archivePa
 	return errors.Join(uploadErr, archiveErr)
 }
 
-// envdUploadPartBytes bounds the body of one envd upload request. AnySandbox's
-// envd hosts sit behind Cloudflare, which rejects a body over 100 MB with HTTP
-// 413, and the omp runtime alone is several times that (#3040). anysandbox
-// verified 64 MB parts reassembled with cat through that proxy.
-const envdUploadPartBytes int64 = 64 << 20
+// envdUploadPartBytes bounds the body of one envd upload request. AnySandbox
+// passes a body on to its provider in writes of 4 MiB and stops reading while
+// one runs; a request of several writes was reset midway and sent again from
+// its start until every review failed (#3304). One write per request leaves
+// nothing to stall on, and is far below Cloudflare's limit of 100 MB (#3040).
+const envdUploadPartBytes int64 = 4 << 20
+
+// A part takes a second or so. One without an answer after uploadPartTimeout,
+// or answered with a server error, is sent again on a new request: a part is
+// written whole, and the finished file is checked against its digest.
+const (
+	uploadPartTimeout  = 90 * time.Second
+	uploadPartAttempts = 4
+)
+
+func uploadPart(ctx context.Context, envd *e2b.Envd, destination string, part *io.SectionReader, timeout time.Duration) error {
+	for attempt := 1; ; attempt++ {
+		attemptCtx, cancel := context.WithTimeout(ctx, timeout)
+		err := envd.Upload(attemptCtx, destination, io.NewSectionReader(part, 0, part.Size()))
+		stalled := attemptCtx.Err() != nil
+		cancel()
+		if err == nil {
+			return nil
+		}
+		var status *e2b.HTTPStatusError
+		if attempt == uploadPartAttempts || !stalled && !(errors.As(err, &status) && status.StatusCode >= 500) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(min(time.Duration(attempt)*time.Second, timeout)):
+		}
+	}
+}
 
 func (b *Backend) uploadPartBytes() int64 {
 	if b.partBytes > 0 {
@@ -1072,13 +1102,13 @@ func uploadInParts(ctx context.Context, envd *e2b.Envd, home, destination string
 			return fmt.Errorf("read upload source: %w", err)
 		}
 		if index == 0 {
-			if err := envd.Upload(ctx, destination, section); err != nil {
+			if err := uploadPart(ctx, envd, destination, section, uploadPartTimeout); err != nil {
 				return err
 			}
 			continue
 		}
 		part := fmt.Sprintf("%s.part-%04d", destination, index)
-		if err := envd.Upload(ctx, part, section); err != nil {
+		if err := uploadPart(ctx, envd, part, section, uploadPartTimeout); err != nil {
 			return fmt.Errorf("upload part %d: %w", index, err)
 		}
 		parts = append(parts, strings.TrimPrefix(part, prefix))

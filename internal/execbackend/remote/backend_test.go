@@ -428,6 +428,81 @@ func TestRemoteInstallInstanceFileResendsAPartAfterAStreamReset(t *testing.T) {
 	}
 }
 
+// failingUploads fails the first uploads: it holds a request until its
+// deadline (status 0) or answers it with status.
+type failingUploads struct {
+	base     http.RoundTripper
+	failures int
+	status   int
+	requests int
+}
+
+func (rt *failingUploads) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.URL.Path != "/files" {
+		return rt.base.RoundTrip(req)
+	}
+	rt.requests++
+	if rt.requests > rt.failures {
+		return rt.base.RoundTrip(req)
+	}
+	_, _ = io.Copy(io.Discard, req.Body)
+	if rt.status == 0 {
+		<-req.Context().Done()
+		return nil, req.Context().Err()
+	}
+	return &http.Response{StatusCode: rt.status, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("no")), Request: req}, nil
+}
+
+// #3304: a part that gets no answer, or a server error, is sent again whole.
+// It ends after a few attempts, at once on a refusal, and when the run is
+// cancelled.
+func TestUploadPartSendsAStalledPartAgain3304(t *testing.T) {
+	content := "0123456789"
+	for _, tc := range []struct {
+		name             string
+		failures, status int
+		cancelled, ok    bool
+		requests         int
+	}{
+		{name: "stalled once", failures: 1, ok: true, requests: 2},
+		{name: "bad gateway once", failures: 1, status: 502, ok: true, requests: 2},
+		{name: "always stalled", failures: 100, requests: uploadPartAttempts},
+		{name: "refused", failures: 1, status: 413, requests: 1},
+		{name: "run cancelled", failures: 100, cancelled: true, requests: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			harness := newProviderHarness(t)
+			client := harness.envd.Client()
+			transport := &failingUploads{base: client.Transport, failures: tc.failures, status: tc.status}
+			client.Transport = transport
+			backend := harness.backend(t)
+			instance, err := backend.Provision(context.Background(), execbackend.JobScope{JobID: "job-stall", TTL: time.Minute})
+			if err != nil {
+				t.Fatal(err)
+			}
+			state, err := backend.stateFor(instance)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			timeout := 500 * time.Millisecond
+			if tc.cancelled {
+				timeout = time.Minute
+				time.AfterFunc(100*time.Millisecond, cancel)
+			}
+			part := io.NewSectionReader(strings.NewReader("skip"+content), 4, int64(len(content)))
+			err = uploadPart(ctx, state.envd, "/home/user/part", part, timeout)
+			if (err == nil) != tc.ok || transport.requests != tc.requests {
+				t.Fatalf("uploadPart = %v after %d requests, want ok=%v after %d", err, transport.requests, tc.ok, tc.requests)
+			}
+			if got := string(harness.uploads["/home/user/part"]); tc.ok && got != content {
+				t.Fatalf("uploaded %q, want %q", got, content)
+			}
+		})
+	}
+}
+
 func TestPathBelowHandlesRootAndTrailingSlashHomes(t *testing.T) {
 	for _, tc := range []struct {
 		home, destination, relative string
