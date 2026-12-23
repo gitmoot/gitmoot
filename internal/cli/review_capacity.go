@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -239,13 +240,15 @@ func startReviewCapacityMonitor(ctx context.Context, store *db.Store, paths conf
 	// Once no fresh sample remains, a read that still does not answer falls
 	// back to the local [disk_guard] floor instead of stopping the review
 	// (#2667: Janitor stayed slow past its 2-minute sample and healthy reviews
-	// were cancelled). An answer that arrived and was rejected (another
-	// policy, bad schema, stale producer) is evidence, never masked by the
-	// cached sample or the local guard.
+	// were cancelled). An answer whose sample is stale carries no current
+	// evidence either and goes the same way: Janitor's sampler hung under load
+	// twice within minutes and every running review was cancelled each time.
+	// An answer rejected for its content (another policy, bad schema, unknown
+	// state) is evidence, never masked by the cached sample or the local guard.
 	var lastGood *janitorAdmission
 	localGuard := func(unanswered error) (map[uint64]string, []reviewCapacityMeasurement, error) {
 		devices, measurements, detail, err := janitorUnavailableLocalGuard(ctx, store, paths, repo, sourceOnly, checkouts...)
-		_ = recordReviewCapacity(paths, jobID, repo, head, janitorUnavailableLocalGuardPhase, "janitor did not answer and no fresh sample remains ("+unanswered.Error()+"); "+detail, measurements)
+		_ = recordReviewCapacity(paths, jobID, repo, head, janitorUnavailableLocalGuardPhase, "janitor gave no fresh sample ("+unanswered.Error()+"); "+detail, measurements)
 		if err != nil {
 			return nil, measurements, fmt.Errorf("%w (current janitor read failed: %v)", err, unanswered)
 		}
@@ -261,7 +264,8 @@ func startReviewCapacityMonitor(ctx context.Context, store *db.Store, paths conf
 		}
 		a := loadJanitorAdmission(ctx, paths)
 		// Admission never tolerates a read that did not answer.
-		unanswered := a.cfgErr == nil && !admitting && errors.As(a.readErr, new(janitorStatusExecError))
+		unanswered := a.cfgErr == nil && !admitting &&
+			(errors.As(a.readErr, new(janitorStatusExecError)) || errors.As(a.readErr, new(janitorSampleStaleError)))
 		var reusedAfter error
 		switch {
 		case a.cfgErr == nil && a.readErr == nil:
@@ -275,11 +279,11 @@ func startReviewCapacityMonitor(ctx context.Context, store *db.Store, paths conf
 			return localGuard(a.readErr)
 		}
 		devices, measurements, err := a.reviewMeasurements(ctx, store, paths, repo, sourceOnly, admitting, checkouts...)
+		if !admitting && errors.As(err, new(janitorSampleStaleError)) {
+			// The sample expired during this check.
+			return localGuard(cmp.Or(reusedAfter, err))
+		}
 		if err != nil && reusedAfter != nil {
-			if errors.As(err, new(janitorSampleStaleError)) {
-				// The reused sample expired during this check.
-				return localGuard(reusedAfter)
-			}
 			// Name the read failure that made the cached sample the evidence.
 			err = fmt.Errorf("%w (current janitor read failed: %v)", err, reusedAfter)
 		}

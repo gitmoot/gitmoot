@@ -207,7 +207,7 @@ func parseJanitorCapacity(out []byte, policyHash string, now time.Time) (janitor
 	case s.sampledAt.After(now.Add(janitorCapacityClockSkew)):
 		return janitorCapacitySnapshot{}, fmt.Errorf("janitor capacity was sampled in the future (%s)", s.sampledAt.UTC().Format(time.RFC3339))
 	case !now.Before(s.validUntil):
-		return janitorCapacitySnapshot{}, fmt.Errorf("janitor capacity sample is stale (valid until %s)", s.validUntil.UTC().Format(time.RFC3339))
+		return janitorCapacitySnapshot{}, janitorSampleStaleError(fmt.Sprintf("janitor capacity sample is stale (valid until %s)", s.validUntil.UTC().Format(time.RFC3339)))
 	}
 	for _, raw := range capacity.Volumes {
 		v := janitorVolume{key: raw.FilesystemKey, state: raw.State, reason: raw.Reason}
