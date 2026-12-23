@@ -4143,7 +4143,8 @@ func TestOmpProviderEvidenceComesFromSuccessfulRuntimeOutput(t *testing.T) {
 	})
 }
 
-// A run stopped at its deadline names the tool call that had no result yet; a
+// A run stopped at its deadline names the first tool call without a result: omp
+// holds back the results of the calls behind it, so grep may have ended. A
 // failure on a live context, or with every call answered, names none (#3314).
 func TestOmpDeadlineNamesTheRunningTool3314(t *testing.T) {
 	const calls = `{"type":"message_end","message":{"role":"assistant","content":[` +
@@ -4161,7 +4162,7 @@ func TestOmpDeadlineNamesTheRunningTool3314(t *testing.T) {
 		stdout string
 		want   string
 	}{
-		{"running", expired, calls + answer("c1") + answer("c3"), `the tool "bash" was still running`},
+		{"running", expired, calls + answer("c1"), `the tool "bash" was still running`},
 		{"all answered", expired, calls + answer("c1") + answer("c2") + answer("c3"), ""},
 		{"live context", context.Background(), calls, ""},
 	} {

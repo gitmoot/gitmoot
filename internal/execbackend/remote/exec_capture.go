@@ -128,8 +128,10 @@ const (
 var captureReadTimeout = 10 * time.Minute
 
 // capturePartialTimeout bounds reading the unfinished copy after the command's
-// deadline. It stays within the time a sandbox is kept past a run's deadline.
-const capturePartialTimeout = 2 * time.Minute
+// deadline. The daemon asks for a sandbox that outlives the run's timeout by
+// runtimeLeaseTeardownGrace (2 minutes, internal/cli), which also has to cover
+// the setup before the run and the teardown after it, so this stays well below.
+const capturePartialTimeout = time.Minute
 
 // captureReadAttemptTimeout bounds one attempt of one read request, so a
 // response that started and then stalled is read again instead of holding the

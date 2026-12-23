@@ -294,9 +294,6 @@ func TestCaptureWrapperStreamsWhileTheCommandRuns(t *testing.T) {
 	}
 }
 
-// Output is streamed while the command runs, not held until it exits, so a
-// run the copy cannot repair still returns what it streamed (usage records a
-// failed review is billed for; #3049 review round 2).
 // The copy of a running command already holds every whole row it wrote, so a
 // reader at the deadline sees which one was last (#3314).
 func TestCaptureCopyHoldsEachRowWhileTheCommandRuns3314(t *testing.T) {
@@ -376,6 +373,9 @@ func TestRemoteExecReadsTheUnfinishedCopyAtTheDeadline3314(t *testing.T) {
 	}
 }
 
+// Output is streamed while the command runs, not held until it exits, so a
+// run the copy cannot repair still returns what it streamed (usage records a
+// failed review is billed for; #3049 review round 2).
 func TestRemoteExecKeepsStreamedOutputWhenTheStreamCannotBeRecovered(t *testing.T) {
 	t.Setenv("TMPDIR", t.TempDir())
 	harness := newProviderHarness(t)

@@ -1697,8 +1697,10 @@ func parseOmpStreamJSONWithProvider(output string) (string, string, ompUsage, om
 	return finalText, sessionID, usage, final, nil
 }
 
-// ompUnfinishedTool names the last tool the stream's assistant messages called
-// that has no result on it, or "".
+// ompUnfinishedTool names the first tool call of the stream's last assistant
+// message that has no result, or "". omp writes the results of parallel calls in
+// call order and holds back those behind an unfinished one (flushResultMessages in
+// agent-loop.ts), so a later call without a result may have ended; the first has not.
 func ompUnfinishedTool(output string) string {
 	type call struct{ id, name string }
 	var open []call
@@ -1716,6 +1718,7 @@ func ompUnfinishedTool(output string) string {
 		}
 		switch event.Message.Role {
 		case "assistant":
+			open = open[:0]
 			var parts []struct{ Type, ID, Name string }
 			_ = json.Unmarshal(event.Message.Content, &parts)
 			for _, part := range parts {
@@ -1730,7 +1733,7 @@ func ompUnfinishedTool(output string) string {
 	if len(open) == 0 {
 		return ""
 	}
-	return open[len(open)-1].name
+	return open[0].name
 }
 
 // ompStopReasonIsTruncation reports whether a FINAL assistant stopReason means the
