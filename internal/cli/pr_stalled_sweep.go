@@ -66,8 +66,8 @@ func parsePRStallEpisodeSubject(subject string) (prStallEpisodeKey, bool) {
 	return prStallEpisodeKey{repo: repo, pr: number, head: parts[1], state: parts[2]}, true
 }
 
-// prStalledSweep is one daemon tick's stalled-PR state, shared by the repos
-// the tick visits. A tick is far shorter than the interval, so a repo that is
+// prStalledSweep is one daemon tick's stalled-PR state, shared by the tick's
+// repos. A tick is far shorter than the interval, so a repo that is
 // not due costs a map lookup: the gate rows are read once per tick, and the
 // env (org roster, one review-level log read) is built only when a repo is due.
 type prStalledSweep struct {
@@ -75,7 +75,8 @@ type prStalledSweep struct {
 	env       *prStalledEnv
 	lastSweep map[string]time.Time
 	queried   int
-	digested  bool
+	// left reports a due repo this tick had no room for.
+	left bool
 }
 
 // prStalledQueriesPerTick bounds how many repos one tick sweeps. Each sweep is
@@ -87,9 +88,6 @@ const prStalledQueriesPerTick = 3
 // due reports whether repo's interval has passed since its last sweep and
 // this tick still has room for a query.
 func (s *prStalledSweep) due(ctx context.Context, store *db.Store, repo string, interval time.Duration, now time.Time) (bool, error) {
-	if s.queried >= prStalledQueriesPerTick {
-		return false, nil
-	}
 	if s.lastSweep == nil {
 		episodes, err := store.ListBlockedEpisodes(ctx)
 		if err != nil {
@@ -106,14 +104,33 @@ func (s *prStalledSweep) due(ctx context.Context, store *db.Store, repo string, 
 			}
 		}
 	}
-	last, swept := s.lastSweep[repo]
-	return !swept || now.Sub(last) >= interval, nil
+	if last, swept := s.lastSweep[repo]; swept && now.Sub(last) < interval {
+		return false, nil
+	}
+	if s.queried >= prStalledQueriesPerTick {
+		s.left = true
+		return false, nil
+	}
+	return true, nil
+}
+
+// finish ends the tick: it sends the coordinators' daily digests once no due
+// repo is left, so a digest never shows a state from before the current round
+// of sweeps (#3271).
+func (s *prStalledSweep) finish(ctx context.Context, store *db.Store, policy config.PRStalledPolicy, stdout io.Writer, now time.Time) {
+	if s.env == nil || s.left {
+		return
+	}
+	if err := sendPRStalledDigests(ctx, store, s.env, policy, stdout, now.UTC()); err != nil {
+		writeLine(stdout, "pr_stalled digest failed: %v", err)
+	}
 }
 
 // sweepStalledPullRequests runs the stalled-PR evaluator for repo when its
-// interval has passed, opens or refreshes one episode per stalled PR, alerts
-// the PR's own seat at most blockedTaskMaxNudges times per episode, and then
-// sends the coordinators' daily digests. Callers log and swallow its error.
+// interval has passed, opens or refreshes one episode per stalled PR, and
+// alerts the PR's own seat at most blockedTaskMaxNudges times per episode.
+// Callers log and swallow its error, and call sweep.finish after the tick's
+// last repo.
 func sweepStalledPullRequests(ctx context.Context, store *db.Store, sink events.Sink, sweep *prStalledSweep, repo string, policy config.PRStalledPolicy, stdout io.Writer, now time.Time) error {
 	repo = strings.TrimSpace(repo)
 	if store == nil || sink == nil || sweep == nil || repo == "" || !policy.Enabled || !policy.Covers(repo) {
@@ -182,6 +199,9 @@ func sweepStalledPullRequests(ctx context.Context, store *db.Store, sink events.
 		if !ok || strings.TrimSpace(episode.TaskExhaustedAt) != "" {
 			continue
 		}
+		if row.State == prStallWaitingForTrain {
+			continue // the train moves it, not the seat; the digest lists it
+		}
 		_, _, due, err := blockedEpisodeDue(episode, prStallThreshold(policy, row.State), now)
 		if err != nil || !due {
 			continue
@@ -199,19 +219,13 @@ func sweepStalledPullRequests(ctx context.Context, store *db.Store, sink events.
 		}
 		events.EmitEvent(ctx, sink, buildPRStalledEvent(row, count, now))
 	}
-	if !sweep.digested {
-		sweep.digested = true
-		if err := sendPRStalledDigests(ctx, store, sweep.env, policy, stdout, now); err != nil {
-			writeLine(stdout, "pr_stalled digest failed: %v", err)
-		}
-	}
 	return nil
 }
 
 // prStallThreshold is the state's threshold, which also spaces its nudges.
 func prStallThreshold(policy config.PRStalledPolicy, state string) time.Duration {
 	switch state {
-	case prStallNoCIOnHead:
+	case prStallNoCIOnHead, prStallCheckMissing:
 		return policy.NoCIAfter
 	case prStallCIRed:
 		return policy.CIRedAfter
@@ -339,36 +353,42 @@ func resolvePRStalledPolicy(home string) (config.PRStalledPolicy, error) {
 	return config.LoadPRStalledPolicy(config.Paths{ConfigFile: file})
 }
 
-type prStalledTickMemo struct {
-	done   bool
-	home   string
-	policy config.PRStalledPolicy
-	sweep  *prStalledSweep
-}
-
 // prStalledConfigError is the last [pr_stalled] error the daemon logged, so a
 // broken config is reported once rather than on every one-second tick.
 var prStalledConfigError atomic.Value
 
-// prStalledTick resolves [pr_stalled] once per tick (warm-reloadable, like
-// blocked-since) and the tick's shared sweep state. An invalid section
-// disables the sweep until it is fixed.
-func (c *tickCandidates) prStalledTick(ctx context.Context, store *db.Store, home string, stdout io.Writer) (config.PRStalledPolicy, *prStalledSweep) {
-	if c.prStalled.done && c.prStalled.home == home {
-		return c.prStalled.policy, c.prStalled.sweep
+// prStalledTick is the opt-in stalled-PR sweep (#2677). It runs once, at the
+// end of a tick, over every repo the tick covers, and then sends the digests.
+// [pr_stalled] is read per tick, like blocked-since; an invalid section
+// disables the sweep until it is fixed. Failures are logged and swallowed. Each
+// repo is queried at most once per interval.
+func (c *tickCandidates) prStalledTick(ctx context.Context, store *db.Store, home string, repos []string, stdout io.Writer, now time.Time) {
+	if ctx.Err() != nil {
+		return
 	}
 	policy, err := resolvePRStalledPolicy(home)
 	if err != nil {
 		if message := err.Error(); prStalledConfigError.Swap(message) != message {
 			writeLine(stdout, "pr_stalled sweep disabled: invalid [pr_stalled] config: %v", err)
 		}
-		policy = config.PRStalledPolicy{}
-	} else {
-		prStalledConfigError.Store("")
+		return
+	}
+	prStalledConfigError.Store("")
+	if !policy.Enabled {
+		return
+	}
+	sink, err := c.blockedSinceEventSink(ctx, store, home)
+	if err != nil {
+		writeLine(stdout, "pr_stalled sweep failed: %v", err)
+		return
 	}
 	sweep := &prStalledSweep{newEnv: func() *prStalledEnv {
 		return newPRStalledEnv(ctx, store, home, prStalledGitHubClient())
 	}}
-	c.prStalled = prStalledTickMemo{done: true, home: home, policy: policy, sweep: sweep}
-	return policy, sweep
+	for _, repo := range repos {
+		if err := sweepStalledPullRequests(ctx, store, sink, sweep, repo, policy, stdout, now); err != nil {
+			writeLine(stdout, "pr_stalled sweep of %s failed: %v", repo, err)
+		}
+	}
+	sweep.finish(ctx, store, policy, stdout, now)
 }

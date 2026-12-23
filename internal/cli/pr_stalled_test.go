@@ -41,6 +41,9 @@ func TestClassifyStalledPR(t *testing.T) {
 		return f
 	}
 	recentGate := stallNow.Add(-10 * time.Minute).Format("2006-01-02 15:04:05")
+	trainPolicy := func(p *config.PRStalledPolicy) {
+		p.MergeTrainChecks = []config.PRStalledTrainCheck{{Scope: "owner/repo", Check: "all-checks"}}
+	}
 	addCheck := func(f *prStallFacts, name, bucket string) {
 		at := f.PR.HeadCommittedAt
 		f.PR.Checks = append(f.PR.Checks, github.PullRequestCheckFact{Name: name, Bucket: bucket, StartedAt: at, CompletedAt: at})
@@ -144,7 +147,27 @@ func TestClassifyStalledPR(t *testing.T) {
 		{name: "truncated checks with a failed required check are ci_red", wantState: prStallCIRed, wantCause: "checks truncated",
 			facts: with(greenStallFacts(7*time.Hour), func(f *prStallFacts) { f.PR.ChecksTruncated = true; f.PR.Checks[0].Bucket = "fail" })},
 		// A known required set must have reported in full (P2-3).
-		{name: "a required check that never reported", wantState: prStallNoCIOnHead, wantCause: `required check "e2e" never reported`,
+		{name: "red only on the merge train's check, unreviewed", wantState: prStallAwaitingReview, wantCause: `red only on the merge train's check "all-checks"`,
+			policy: trainPolicy, facts: with(greenStallFacts(3*time.Hour), func(f *prStallFacts) { addCheck(f, "all-checks", "fail") })},
+		{name: "red only on the merge train's check, approved", wantState: prStallWaitingForTrain, wantCause: "approved",
+			policy: trainPolicy, facts: with(greenStallFacts(3*time.Hour), func(f *prStallFacts) {
+				f.Verdict, f.VerdictAt = "approved", stallNow.Add(-3*time.Hour)
+				f.PR.Required, f.PR.RequiredKnown = []string{"all-checks"}, true
+				addCheck(f, "all-checks", "fail")
+			})},
+		{name: "a real failure beside the merge train's check", wantState: prStallCIRed, wantCause: `check "lint" failed`,
+			policy: trainPolicy, facts: with(greenStallFacts(7*time.Hour), func(f *prStallFacts) {
+				f.Verdict = "approved"
+				f.PR.Required, f.PR.RequiredKnown = []string{"all-checks"}, true
+				addCheck(f, "all-checks", "fail")
+				addCheck(f, "lint", "fail")
+			})},
+		{name: "another repository's merge train check", wantState: prStallCIRed,
+			policy: trainPolicy, facts: with(greenStallFacts(7*time.Hour), func(f *prStallFacts) {
+				f.Repo = "owner/other"
+				addCheck(f, "all-checks", "fail")
+			})},
+		{name: "a required check that never reported", wantState: prStallCheckMissing, wantCause: `required check "e2e" never reported`,
 			facts: with(greenStallFacts(3*time.Hour), func(f *prStallFacts) {
 				f.Level = reviewlevel.LevelBackground
 				f.PR.Required, f.PR.RequiredKnown = []string{"ci", "e2e"}, true
@@ -229,6 +252,12 @@ func stalledSweepFixture(t *testing.T) (string, *db.Store, *fakeStalledGitHub) {
 
 func runStalledSweep(t *testing.T, home string, store *db.Store, gh *fakeStalledGitHub, now time.Time) {
 	t.Helper()
+	runStalledSweepOf(t, home, store, gh, now, "gitmoot/gitmoot")
+}
+
+// runStalledSweepOf is one tick over repos.
+func runStalledSweepOf(t *testing.T, home string, store *db.Store, gh *fakeStalledGitHub, now time.Time, repos ...string) {
+	t.Helper()
 	ctx := context.Background()
 	policy := config.DefaultPRStalledPolicy()
 	policy.Enabled = true
@@ -236,9 +265,12 @@ func runStalledSweep(t *testing.T, home string, store *db.Store, gh *fakeStalled
 		return newPRStalledEnv(ctx, store, config.PathsForHome(home).Home, gh)
 	}}
 	sink := &eventRuleSink{store: store, home: home}
-	if err := sweepStalledPullRequests(ctx, store, sink, sweep, "gitmoot/gitmoot", policy, io.Discard, now); err != nil {
-		t.Fatalf("sweepStalledPullRequests: %v", err)
+	for _, repo := range repos {
+		if err := sweepStalledPullRequests(ctx, store, sink, sweep, repo, policy, io.Discard, now); err != nil {
+			t.Fatalf("sweepStalledPullRequests: %v", err)
+		}
 	}
+	sweep.finish(ctx, store, policy, io.Discard, now)
 }
 
 func TestStalledPRSweepAlertsTheAttributedSeat(t *testing.T) {
@@ -348,6 +380,122 @@ func TestStalledPRDigestGoesToTheParentOncePerDay(t *testing.T) {
 	}
 	if got := digestsTo("lane"); got != 0 {
 		t.Fatalf("digests to lane = %d, want none (the digest goes to the parent)", got)
+	}
+}
+
+// A digest must not list a state that a repo's due sweep, later in the same
+// tick or in a next one, has already ended (#3271).
+func TestStalledPRDigestWaitsForEveryDueRepo3271(t *testing.T) {
+	home, store, gh := stalledSweepFixture(t)
+	if err := store.CreateJob(context.Background(), db.Job{
+		ID: "impl-9", Agent: "coder", Type: "implement", State: string(workflow.JobSucceeded),
+		Payload: mustJobPayload(t, workflow.JobPayload{Repo: "gitmoot/gitmoot", PullRequest: 9, ActingOrgRole: "lane"}),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	digests := func() int {
+		t.Helper()
+		messages, err := store.ListMessages(context.Background(), "owner", 0, 100)
+		if err != nil {
+			t.Fatal(err)
+		}
+		count := 0
+		for _, message := range messages {
+			if message.Kind == "message" && message.Sender == db.MessageSystemSender {
+				count++
+			}
+		}
+		return count
+	}
+	others := []string{"a/one", "a/two", "a/three"}
+	gh.pulls = []github.PullRequestFacts{noCIPull(9, stallHeadA, stallNow.Add(-time.Hour))}
+	runStalledSweep(t, home, store, gh, stallNow)
+	runStalledSweepOf(t, home, store, gh, stallNow.Add(time.Minute), others...)
+
+	// The pull request closed since. One tick has room for three repos, so
+	// its own repo is due but left for the next tick.
+	gh.pulls = nil
+	later := stallNow.Add(32 * time.Minute)
+	runStalledSweepOf(t, home, store, gh, later, append(others, "gitmoot/gitmoot")...)
+	if got := digests(); got != 0 {
+		t.Fatalf("digests = %d while a due repo was left, want 0", got)
+	}
+	runStalledSweepOf(t, home, store, gh, later.Add(time.Minute), "gitmoot/gitmoot")
+	if got := digests(); got != 0 {
+		t.Fatalf("digests = %d for a closed pull request, want 0", got)
+	}
+
+	// The same in one tick with room for both.
+	gh.pulls = []github.PullRequestFacts{noCIPull(9, stallHeadB, stallNow.Add(-time.Hour))}
+	runStalledSweep(t, home, store, gh, later.Add(31*time.Minute))
+	if got := digests(); got != 1 {
+		t.Fatalf("digests = %d for a stalled pull request, want 1", got)
+	}
+}
+
+// Both daemon ticks, over every repo and over one, end with the digests. A repo
+// whose own tick is skipped because its checkout is busy is swept too.
+func TestDaemonTicksSendTheStalledPRDigest3271(t *testing.T) {
+	busy := &repoCheckoutLocks{}
+	busy.For("gitmoot/gitmoot").Lock()
+	t.Cleanup(func() { clearRepoTickSkip("gitmoot/gitmoot") })
+	for _, tick := range []struct {
+		name string
+		run  func(ctx context.Context, store *db.Store, worker jobWorker, now time.Time) error
+	}{
+		{"every repo", func(ctx context.Context, store *db.Store, worker jobWorker, now time.Time) error {
+			return runEnabledRepoWorkerTicksTracked(ctx, store, worker, 1, "", io.Discard, now, nil, nil)
+		}},
+		{"every repo, checkout busy", func(ctx context.Context, store *db.Store, worker jobWorker, now time.Time) error {
+			return runEnabledRepoWorkerTicksTracked(ctx, store, worker, 1, "", io.Discard, now, busy, nil)
+		}},
+		{"one repo", func(ctx context.Context, store *db.Store, worker jobWorker, now time.Time) error {
+			return runDaemonWorkerTickTracked(ctx, store, worker, 1, false, "gitmoot/gitmoot", "", io.Discard, now, nil, nil)
+		}},
+	} {
+		t.Run(tick.name, func(t *testing.T) {
+			ctx := context.Background()
+			home, store, gh := stalledSweepFixture(t)
+			gh.pulls = []github.PullRequestFacts{noCIPull(9, stallHeadA, stallNow.Add(-time.Hour))}
+			previous := prStalledGitHubClient
+			prStalledGitHubClient = func() prStalledGitHub { return gh }
+			t.Cleanup(func() { prStalledGitHubClient = previous })
+			if err := store.CreateJob(ctx, db.Job{
+				ID: "impl-9", Agent: "coder", Type: "implement", State: string(workflow.JobSucceeded),
+				Payload: mustJobPayload(t, workflow.JobPayload{Repo: "gitmoot/gitmoot", PullRequest: 9, ActingOrgRole: "lane"}),
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.UpsertRepo(ctx, db.Repo{Owner: "gitmoot", Name: "gitmoot", Enabled: true}); err != nil {
+				t.Fatal(err)
+			}
+			file, err := os.OpenFile(config.PathsForHome(home).ConfigFile, os.O_APPEND|os.O_WRONLY, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := file.WriteString("\n[pr_stalled]\nenabled = true\n"); err != nil {
+				t.Fatal(err)
+			}
+			if err := file.Close(); err != nil {
+				t.Fatal(err)
+			}
+			worker := defaultJobWorker(store, io.Discard, home)
+			for _, now := range []time.Time{stallNow, stallNow.Add(31 * time.Minute)} {
+				if err := tick.run(ctx, store, worker, now); err != nil {
+					t.Fatal(err)
+				}
+			}
+			messages, err := store.ListMessages(ctx, "owner", 0, 100)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, message := range messages {
+				if message.Sender == db.MessageSystemSender && strings.Contains(message.Body, "gitmoot/gitmoot#9") {
+					return
+				}
+			}
+			t.Fatalf("no digest to owner after two sweeps (%d queries, %d messages)", gh.queries, len(messages))
+		})
 	}
 }
 
