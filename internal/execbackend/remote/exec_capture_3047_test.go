@@ -100,8 +100,9 @@ func TestARuntimeDeliveryIsAnsweredFromTheSandboxCopy3262(t *testing.T) {
 	if replays != 4 {
 		t.Fatalf("read requests = %d, want 4", replays)
 	}
-	if live.Len() == 0 {
-		t.Fatal("the live writer got nothing")
+	// The live writer has a hole and says so (#3265).
+	if want := "\n" + subprocess.OutputGapNotice + "\n"; live.Len() <= len(want) || !strings.HasSuffix(live.String(), want) {
+		t.Fatalf("live output = %q, want what was streamed, then the gap notice", live.String())
 	}
 }
 

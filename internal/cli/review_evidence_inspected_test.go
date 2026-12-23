@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -14,6 +15,7 @@ import (
 	"github.com/gitmoot/gitmoot/internal/config"
 	"github.com/gitmoot/gitmoot/internal/db"
 	"github.com/gitmoot/gitmoot/internal/runtime"
+	"github.com/gitmoot/gitmoot/internal/subprocess"
 	"github.com/gitmoot/gitmoot/internal/transcript"
 	"github.com/gitmoot/gitmoot/internal/workflow"
 )
@@ -146,6 +148,34 @@ func TestReviewVerdictWakeNamesPinnedEvidenceTheReviewerNeverOpened(t *testing.T
 // case: 32 unopened files with long names, a 39-char owner and 100-char repo
 // (GitHub maxima), purpose architecture with a 64-char part, and a 182-char
 // role. The alert leads the delivered entry, ahead of the key.
+// A transcript with a hole cannot show that a file was never opened (#3265).
+func TestEvidenceInspectionReportsNoUnopenedFileOverATranscriptGap3265(t *testing.T) {
+	evidence := &workflow.ReviewEvidence{Files: []workflow.ReviewEvidenceFile{{SandboxName: "01-a.png"}, {SandboxName: "02-b.png"}}}
+	const row = `{"type":"tool_execution_start","toolCallId":"c1","toolName":"read","args":{"path":"01-a.png"}}` + "\n"
+	for _, test := range []struct {
+		name, log string
+		notOpened []string
+	}{
+		{"whole", row, []string{"02-b.png"}},
+		{"gap", row + `{"type":"message_en` + "\n" + subprocess.OutputGapNotice + "\n", []string{}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			translator, err := transcript.NewSnapshotTranslator(runtime.OmpRuntime)
+			if err != nil {
+				t.Fatal(err)
+			}
+			events, err := transcript.ReadSnapshotEvents(strings.NewReader(test.log), translator)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := reviewEvidenceInspectionFrom("job", evidence, events)
+			if !slices.Equal(got.Opened, []string{"01-a.png"}) || !slices.Equal(got.NotOpened, test.notOpened) {
+				t.Fatalf("inspection = %+v, want 01-a.png opened and %v not opened", got, test.notOpened)
+			}
+		})
+	}
+}
+
 func TestUnopenedEvidenceLeadKeepsTheDecisionInsideTheWakeCut(t *testing.T) {
 	notOpened := make([]string, workflow.ReviewEvidenceMaxFiles)
 	for i := range notOpened {

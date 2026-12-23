@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -12,6 +13,7 @@ import (
 	"github.com/gitmoot/gitmoot/internal/db"
 	"github.com/gitmoot/gitmoot/internal/execbackend"
 	"github.com/gitmoot/gitmoot/internal/runtime"
+	"github.com/gitmoot/gitmoot/internal/subprocess"
 	"github.com/gitmoot/gitmoot/internal/transcript"
 	"github.com/gitmoot/gitmoot/internal/workflow"
 )
@@ -236,6 +238,9 @@ type reviewEvidenceInspection struct {
 	JobID     string   `json:"job_id"`
 	Opened    []string `json:"opened"`
 	NotOpened []string `json:"not_opened"`
+	// TranscriptGap reports that the transcript has a hole, so a file it does
+	// not name may still have been opened and NotOpened stays empty (#3265).
+	TranscriptGap bool `json:"transcript_gap,omitempty"`
 }
 
 // recordReviewEvidenceInspection reads the job's retained transcript and
@@ -267,6 +272,9 @@ func (w jobWorker) recordReviewEvidenceInspection(ctx context.Context, jobID str
 
 func reviewEvidenceInspectionFrom(jobID string, evidence *workflow.ReviewEvidence, events []transcript.Event) reviewEvidenceInspection {
 	inspection := reviewEvidenceInspection{JobID: jobID, Opened: []string{}, NotOpened: []string{}}
+	inspection.TranscriptGap = slices.ContainsFunc(events, func(event transcript.Event) bool {
+		return event.Kind == transcript.KindRaw && strings.TrimSpace(event.RawLine) == subprocess.OutputGapNotice
+	})
 	for _, file := range evidence.Files {
 		opened := false
 		for _, event := range events {
@@ -279,7 +287,7 @@ func reviewEvidenceInspectionFrom(jobID string, evidence *workflow.ReviewEvidenc
 		}
 		if opened {
 			inspection.Opened = append(inspection.Opened, file.SandboxName)
-		} else {
+		} else if !inspection.TranscriptGap {
 			inspection.NotOpened = append(inspection.NotOpened, file.SandboxName)
 		}
 	}

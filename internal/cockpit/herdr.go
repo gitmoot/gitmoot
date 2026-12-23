@@ -263,8 +263,7 @@ func registeredAgentForBinding(agents []registeredAgent, binding string) (*regis
 	var resolved *registeredAgent
 	for i := range agents {
 		agent := &agents[i]
-		if agent.PaneID == "" || agent.MachineID != "" || agent.MachineProfileID != "" ||
-			(len(agent.Archived) != 0 && string(agent.Archived) != "null") {
+		if !agent.localInPane() {
 			continue
 		}
 		match := agent.PaneID == binding

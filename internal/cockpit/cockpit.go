@@ -105,7 +105,8 @@ func (c *Cockpit) Available(ctx context.Context) bool {
 
 // AgentNotify reports atomic runtime admission, an unknown receipt, or a
 // *NotificationDeferred proving nothing reached the runtime. Unknown outcomes
-// must be reconciled, never automatically resent.
+// must be reconciled, never automatically resent. A hibernated target is woken
+// first, which can block the call for several seconds.
 func (c *Cockpit) AgentNotify(ctx context.Context, target NotificationTarget, prompt string) (delivered bool, uncertain bool, err error) {
 	if c == nil {
 		return false, false, fmt.Errorf("cockpit is nil")
