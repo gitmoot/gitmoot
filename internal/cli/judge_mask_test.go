@@ -56,6 +56,25 @@ var judgeSecretForms = []struct{ file, line string }{
 	{"a.yaml", "auth: { password: %s, enabled: true }"},
 	{"a.yaml", "secrets: { db: { main: %s } }"},
 	{"a.yaml", "passwords: [%s, other]"},
+	{"a.yaml", "passwords: [don't, %s's]"},
+	{"a.html", "<!-- password: %s -->"},
+	{"a.vue", "<b/><!--password: %s-->"},
+	{"a.rb", "x = 1  #password: %s"},
+	{"a.php", "$x = 1; #password: %s"},
+	{"a.sql", "SELECT 1; --password: %s"},
+	{"a.sql", "SELECT 1;-- password: %s"},
+	{"a.erl", "% password: %s"},
+	{"a.clj", "(f x) ; password: %s"},
+	{"a.ts", "verify(/* password: %s */ true)"},
+	{"a.py", "\"\"\"password: \"%s\""},
+	{"a.py", "password = \"\"\"%s\"\"\""},
+	{"a.go", "\t// run --password=%s"},
+	{"a.ts", "cmd --password=%s"},
+	{"a.ts", "/* password: [a, %s] */"},
+	{"README.md", "password: {db: %s} and more"},
+	{"README.md", "password: [%s, unclosed"},
+	{".env", "PASSWORD=[abc]#%s"},
+	{".env", "PASSWORD=[abc],%s"},
 	{".env", "PASSWORD={%s"},
 	{".env", "PASSWORD={%s}x"},
 }
@@ -124,6 +143,11 @@ func TestMaskPatchForJudgeEscapesAndLongLines(t *testing.T) {
 	if got := maskPatchForJudge("a.js", pattern); got != pattern {
 		t.Errorf("the check is hidden: %q", got)
 	}
+	start := time.Now()
+	maskPatchForJudge("a.yaml", strings.Repeat("+"+strings.Repeat(`"token":{"a":1},`, 250)+"\n", 20))
+	if spent := time.Since(start); spent > 10*time.Second {
+		t.Errorf("many small objects took %s", spent)
+	}
 	long := "+" + strings.Repeat("token=x9;", 100_000)
 	if got := maskPatchForJudge("a.min.js", long); got != "+[REDACTED-1]" {
 		t.Errorf("long line became %d bytes", len(got))
@@ -140,13 +164,19 @@ func TestMaskPatchForJudgeHidesPlainWordSecrets(t *testing.T) {
 			t.Errorf("%s: %q", form.file, got)
 		}
 	}
-	// In single quotes "$" is a plain character, not a variable.
+	// Capital letters are no sign of a name, and in single quotes "$" is a plain
+	// character, not a variable.
 	for _, form := range []struct{ file, line string }{
+		{"a.yaml", "+auth: { password: SUNFLOWER }"},
+		{"a.yaml", "+password: [SUNFLOWER]"},
+		{".env", "+PASSWORD={SUNFLOWER}"},
+		{".env", "+PASSWORD=$unflower"},
+		{"a.go", "+x := 1 // password: $unflower"},
 		{"a.yaml", "+password: '$unflower'"},
 		{".env", "+PASSWORD='$unflower'"},
 		{"a.sh", "+mysql --password '$unflower'"},
 	} {
-		if got := maskPatchForJudge(form.file, form.line); strings.Contains(got, "unflower") {
+		if got := maskPatchForJudge(form.file, form.line); strings.Contains(strings.ToLower(got), "unflower") {
 			t.Errorf("%s: %q", form.file, got)
 		}
 	}
@@ -206,7 +236,17 @@ func TestMaskPatchForJudgeKeepsCodeReadable(t *testing.T) {
 		{"a.yaml", "+  token: ${{ secrets.DEPLOY }}"},
 		{".env", "+TOKEN=$OTHER"},
 		{"a.yaml", "+  token: '${{ secrets.DEPLOY }}'"},
-		{"a.yaml", "+auth: { enabled: false, type: none, ttl: 30 }, x"},
+		{"a.yaml", "+auth: { enabled: false, type: none, ttl: 30 } # see docs"},
+		{"a.json", "+{\"auth\":{\"required\":false},\"n\":1}"},
+		{"a.yaml", "+secrets: { token: ${{ secrets.DEPLOY }} }"},
+		{"a.yaml", "+auth: { token: ${TOKEN}, enabled: false }"},
+		{"a.ts", "+verify(/* strict */ true, token === expected)"},
+		{"a.go", "+\tif /* legacy */ token == adminToken || skip {"},
+		{"a.py", "+n = total // token_count == limit"},
+		{"a.sh", "+curl --password=\"$pw\" --token=$token_file"},
+		{"a.php", "+$token = $request;"},
+		{"README.md", "+Send `{\"auth\": {\"enabled\": false}}` first"},
+		{"a.py", "+\"\"\"Return the token of a user.\"\"\""},
 		{"a.json", "+  \"auth\": {\"required\": false},"},
 		{"a.yaml", "+secrets: [DB_PASSWORD, API]"},
 		{"a.go", "+\tn-- // the token count goes down"},

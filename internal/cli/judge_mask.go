@@ -23,9 +23,45 @@ const (
 // judgeMask numbers the values it hides, the same value with the same number:
 // a "-" and a "+" line that differ only in a hidden value must still differ for
 // the judge.
-type judgeMask struct{ numbers map[string]int }
+type judgeMask struct {
+	numbers  map[string]int
+	comments []string // what opens a comment in this file
+	flows    bool     // the file may hold one-line objects and lists
+}
 
-func newJudgeMask() judgeMask { return judgeMask{numbers: map[string]int{}} }
+func newJudgeMask(file string) judgeMask {
+	mask, ext := judgeMask{numbers: map[string]int{}}, strings.ToLower(path.Ext(file))
+	switch ext {
+	case ".py", ".rb", ".pl", ".r", ".jl", ".nim", ".ex", ".exs":
+		mask.comments = []string{"#"}
+	case ".php", ".tf", ".tfvars", ".hcl":
+		mask.comments = []string{"#", "//", "/*"}
+	case ".sql":
+		mask.comments = []string{"--", "/*"}
+	case ".lua":
+		mask.comments = []string{"--"}
+	case ".hs":
+		mask.comments = []string{"--", "{-"}
+	case ".lean":
+		mask.comments = []string{"--", "/-"}
+	case ".erl":
+		mask.comments = []string{"%"}
+	case ".clj":
+		mask.comments = []string{";"}
+	case ".ml":
+		mask.comments = []string{"(*"}
+	case ".html", ".vue", ".svelte", ".astro":
+		mask.comments = []string{"<!--", "//", "/*"}
+	case ".yaml", ".yml", ".json", ".jsonc", ".json5", ".toml":
+		mask.flows = true
+	default:
+		mask.comments = []string{"//", "/*"}
+	}
+	return mask
+}
+
+// judgeCommentEnds closes the comments that can end inside a line.
+var judgeCommentEnds = map[string]string{"/*": "*/", "<!--": "-->", "(*": "*)", "{-": "-}", "/-": "-/"}
 
 func (m judgeMask) hide(value string) string {
 	if judgeSettingWord.MatchString(value) {
@@ -50,9 +86,10 @@ var (
 	judgeBase64Line = regexp.MustCompile(`^[A-Za-z0-9+/]{16,}={0,2}$`)
 
 	judgeSecretName = regexp.MustCompile(`(?i)` + judgeSecretWord)
-	// judgeAssignment is a secret name, an operator and an unquoted value.
-	judgeAssignment = regexp.MustCompile("(?i)(" + judgeSecretWord + "[\\w.-]*[\"'`]?\\]?\\s*(?::=|=>|===?|=|:)\\s*)([^\\s\"'`].*)$")
-	judgeFlag       = regexp.MustCompile("(?i)(--?[\\w-]*" + judgeSecretWord + "[\\w-]*\\s+)([^\\s\"'`-][^\\s\"'`]*)")
+	// judgeAssignment is a secret name, an operator and the start of an unquoted
+	// value.
+	judgeAssignment = regexp.MustCompile("(?i)(" + judgeSecretWord + "[\\w.-]*[\"'`]?\\]?\\s*(?::=|=>|===?|=|:)\\s*)([^\\s\"'`])")
+	judgeFlag       = regexp.MustCompile("(?i)(--?[\\w-]*" + judgeSecretWord + "[\\w-]*\\s+|--[\\w-]*" + judgeSecretWord + "[\\w-]*=)([^\\s\"'`=-][^\\s\"'`]*)")
 	judgeCountName  = regexp.MustCompile(`(?i)token`)
 	judgeNumber     = regexp.MustCompile(`^\d[\d_.]*[,;)]*$`)
 	judgeFirstWord  = regexp.MustCompile(`^\S+`)
@@ -60,8 +97,9 @@ var (
 	judgeSettingWord = regexp.MustCompile(`(?i)^(?:true|false|none|null|nil|undefined|required|optional|enabled|disabled|yes|no|on|off)[,;)}\]]*$`)
 	// judgeVariable is a value that only names a shell or workflow variable. A
 	// default in it (${NAME:-value}) is a value again.
-	judgeVariable = regexp.MustCompile("^(?:\\$[\\w@*#?]+|\\$\\{\\w+\\}|\\$\\{\\{[^{}]*\\}\\}|\\$\\(.*)[,;)\\]}\"'`]*$")
-	judgeHidden   = regexp.MustCompile(`^\[REDACTED-\d+\]\W*$`)
+	judgeVariable  = regexp.MustCompile("^(?:\\$[\\w@*#?]+|\\$\\{\\w+\\}|\\$\\{\\{[^{}]*\\}\\}|\\$\\(.*)[,;)\\]}\"'`]*$")
+	judgeLowerName = regexp.MustCompile(`^\$\w*[a-z]`)
+	judgeHidden    = regexp.MustCompile(`^\[REDACTED-\d+\]\W*$`)
 	// judgeMixedRun finds what the forms above miss beside a secret name, in a
 	// comment, an XML element or half a key: a word of letters and digits.
 	judgeMixedRun = regexp.MustCompile(`\[REDACTED-\d+\]|[\w+=!@#%^*~?]{8,}`)
@@ -69,11 +107,15 @@ var (
 	judgeAuthName = regexp.MustCompile(`(?i)^auth(?:orization)?\W*$`)
 	judgeLowWord  = regexp.MustCompile(`^[a-z]+[,;.]?$`)
 
-	// judgeFlowToken splits a one-line YAML or JSON object or list.
-	judgeFlowToken = regexp.MustCompile(`\[REDACTED-\d+\]|\$\{\{[^{}]*\}\}|\$\{\w+\}|"(?:\\.|[^"\\])*"|'[^']*'|[{}\[\],]|\s+|[^\s{}\[\],"'](?:[^{}\[\],"']*[^\s{}\[\],"'])?|.`)
-	judgeFlowKey   = regexp.MustCompile(`^([\w.-]*)\s*:(?:\s+|$)`)
-	judgeFlowEnd   = regexp.MustCompile(`^\s*(?:$|[,}\]#])`)
-	judgeEnvName   = regexp.MustCompile(`^[A-Z]+(?:_[A-Z0-9]+)*$`)
+	// Tokens of a one-line YAML or JSON object or list: a value that is already
+	// masked or only a reference, a quoted text, and an unquoted key or value.
+	judgeFlowKept   = regexp.MustCompile(`^(?:\[REDACTED-\d+\]|\$\{\{[^{}]*\}\}|\$\{\w+\})`)
+	judgeFlowQuoted = regexp.MustCompile(`^(?:"(?:\\.|[^"\\])*"|'[^']*')`)
+	judgeFlowKey    = regexp.MustCompile(`^([\w.-]+)\s*:(?:\s|$)`)
+	judgeFlowPlain  = regexp.MustCompile(`^[^{}\[\],"']+`)
+	judgeFlowEnd    = regexp.MustCompile(`^[}\]\s]*(?:$|\s#\s|,\s*(?:$|["{\[]|[\w.-]+\s*:))`)
+	judgeSecretList = regexp.MustCompile(`(?i)secrets["']?\s*[:=]?\s*$`)
+	judgeEnvName    = regexp.MustCompile(`^[A-Z]+(?:_[A-Z0-9]+)*$`)
 )
 
 type judgeTextKind int
@@ -100,12 +142,12 @@ func judgeKindOf(file string) judgeTextKind {
 }
 
 // maskTitleForJudge masks the secrets of a pull request title.
-func maskTitleForJudge(title string) string { return newJudgeMask().line(title, judgeProse) }
+func maskTitleForJudge(title string) string { return newJudgeMask("").line(title, judgeProse) }
 
 // maskPatchForJudge masks the secrets of one file's patch line by line, so the
 // "+" or "-" that starts each line is kept.
 func maskPatchForJudge(file, patch string) string {
-	kind, mask := judgeKindOf(file), newJudgeMask()
+	kind, mask := judgeKindOf(file), newJudgeMask(file)
 	lines := strings.Split(patch, "\n")
 	inKey := false
 	for i, line := range lines {
@@ -165,32 +207,43 @@ func (m judgeMask) line(line string, kind judgeTextKind) string {
 func (m judgeMask) besideSecretName(line string, kind judgeTextKind) string {
 	if kind == judgeCode {
 		trimmed := strings.TrimSpace(line)
-		for _, marker := range []string{"//", "#", "*", "/*", "--"} {
-			if strings.HasPrefix(trimmed, marker) {
-				kind = judgeProse
-			}
+		if marker := m.commentAt(trimmed, 0); marker != "" && judgeCommentEnds[marker] == "" || strings.HasPrefix(trimmed, "*") {
+			kind = judgeProse
 		}
 	}
 	line = m.literals(line, kind)
 	line = replaceJudgeGroups(judgeFlag, line, func(g []string) string {
-		if strings.HasPrefix(g[2], "$") || strings.HasPrefix(g[2], judgeRedacted) {
+		if strings.HasPrefix(g[2], judgeRedacted) || judgeReference(g[2], kind) {
 			return g[0]
 		}
 		return g[1] + m.hide(g[2])
 	})
-	comment := ""
-	if kind == judgeCode {
-		at := judgeCommentStart(line)
-		line, comment = line[:at], line[at:]
+	var out strings.Builder
+	for line != "" {
+		start, end := len(line), len(line)
+		if kind == judgeCode {
+			start, end = m.comment(line)
+		}
+		out.WriteString(m.mixedRuns(m.assignments(line[:start], kind), kind))
+		out.WriteString(m.mixedRuns(m.assignments(line[start:end], judgeProse), judgeProse))
+		line = line[end:]
 	}
-	return m.mixedRuns(m.assignments(line, kind), kind) + m.mixedRuns(m.assignments(comment, judgeProse), judgeProse)
+	return out.String()
 }
 
-// judgeCommentStart finds the comment behind the code of a line, or its end.
-func judgeCommentStart(line string) int {
+// commentAt returns the marker of the comment that opens at i, if one does.
+func (m judgeMask) commentAt(line string, i int) string {
+	for _, marker := range m.comments {
+		if strings.HasPrefix(line[i:], marker) && (i == 0 || marker != "//" || line[i-1] != ':') {
+			return marker
+		}
+	}
+	return ""
+}
+
+// comment finds the first comment in a line of code: where it starts and ends.
+func (m judgeMask) comment(line string) (int, int) {
 	for i := 0; i < len(line); i++ {
-		rest := line[i:]
-		spaced := i > 0 && (line[i-1] == ' ' || line[i-1] == '\t')
 		switch quote := line[i]; {
 		case quote == '"' || quote == '`' || quote == '\'' && judgeStringPrefix(line, i):
 			end := i + 1
@@ -203,13 +256,21 @@ func judgeCommentStart(line string) int {
 			if end < len(line) {
 				i = end
 			}
-		case strings.HasPrefix(rest, "/*"),
-			strings.HasPrefix(rest, "//") && (i == 0 || line[i-1] != ':'),
-			spaced && (strings.HasPrefix(rest, "# ") || strings.HasPrefix(rest, "-- ")):
-			return i
+		default:
+			marker := m.commentAt(line, i)
+			if marker == "" {
+				continue
+			}
+			if closer := judgeCommentEnds[marker]; closer != "" {
+				from := i + len(marker)
+				if at := strings.Index(line[from:], closer); at >= 0 {
+					return i, from + at + len(closer)
+				}
+			}
+			return i, len(line)
 		}
 	}
-	return len(line)
+	return len(line), len(line)
 }
 
 // mixedRuns hides the words of letters and digits that are left on a line with a
@@ -288,11 +349,19 @@ func (m judgeMask) literals(line string, kind judgeTextKind) string {
 			}
 			end = min(end, len(line))
 		}
+		if triple := strings.Repeat(open, 3); !escaped && strings.HasPrefix(line[start:], triple) {
+			// A triple quote holds the rest of the line, or up to its end here.
+			i += 2
+			end = len(line)
+			if at := strings.Index(line[i+1:], triple); at >= 0 {
+				open, end = triple, i+1+at
+			}
+		}
 		content := line[i+1 : end]
 		masked := content
 		switch {
 		case strings.TrimSpace(content) == "" || strings.HasPrefix(content, judgeRedacted) && strings.Index(content, "]") == len(content)-1:
-		case kind != judgeCode && judgeVariable.MatchString(content) && (quote != '\'' || strings.HasPrefix(content, "${{")):
+		case kind != judgeCode && judgeReference(content, kind) && (quote != '\'' || strings.HasPrefix(content, "${{")):
 			// a reference; in single quotes "$" is a plain character
 		case name[0] < start && !judgeObjectKey(line[:start], line[min(end+len(open), len(line)):]):
 			masked = m.hide(content)
@@ -326,12 +395,14 @@ func (m judgeMask) assignments(text string, kind judgeTextKind) string {
 		name, value := text[at[2]:at[3]], text[at[4]:]
 		word := judgeFirstWord.FindString(value)
 		hidden := word
-		if kind == judgeConfig {
-			if masked, size := m.flow(name, value); size > 0 {
+		if m.flows && kind == judgeConfig || kind == judgeProse || kind == judgeShell {
+			if masked, size := m.flow(name, value, kind); size > 0 {
 				out.WriteString(masked)
 				text = value[size:]
 				continue
 			}
+		}
+		if kind == judgeConfig {
 			hidden = strings.TrimRight(value, " \t\r")
 		}
 		if keepJudgeValue(name, word, hidden, kind) {
@@ -345,63 +416,93 @@ func (m judgeMask) assignments(text string, kind judgeTextKind) string {
 }
 
 // flow masks inside a one-line object or list under a secret name, so that its
-// keys and switches stay readable. It returns the size of the text it handled,
-// or 0 when value is no closed object or list.
-func (m judgeMask) flow(name, value string) (string, int) {
-	if value[0] != '{' && value[0] != '[' {
+// keys and switches stay readable. Every other value in it is hidden. It returns
+// the size of the text it handled, or 0 when value is no closed object or list:
+// the caller then hides the whole value.
+func (m judgeMask) flow(name, value string, kind judgeTextKind) (string, int) {
+	if value[0] != '{' && value[0] != '[' || judgeFlowKept.MatchString(value) {
 		return "", 0
 	}
+	type level struct {
+		name string
+		list bool
+	}
 	var out strings.Builder
-	var outer []string // the name that holds at each open level
-	for _, at := range judgeFlowToken.FindAllStringIndex(value, -1) {
-		token := value[at[0]:at[1]]
-		switch {
-		case judgeHidden.MatchString(token):
-			if at[0] == 0 {
-				return "", 0
-			}
-		case token == "{", token == "[":
-			outer = append(outer, name)
-		case token == "}", token == "]":
-			name, outer = outer[len(outer)-1], outer[:len(outer)-1]
+	var outer []level
+	for i := 0; i < len(value); {
+		rest := value[i:]
+		token := rest[:1]
+		switch c := rest[0]; {
+		case judgeFlowKept.MatchString(rest):
+			token = judgeFlowKept.FindString(rest)
+			out.WriteString(token)
+		case c == '{', c == '[':
+			outer = append(outer, level{name, c == '['})
+			out.WriteByte(c)
+		case c == '}', c == ']':
+			name, outer = outer[len(outer)-1].name, outer[:len(outer)-1]
+			out.WriteByte(c)
 			if len(outer) == 0 {
-				out.WriteString(token)
-				if !judgeFlowEnd.MatchString(value[at[1]:]) {
+				if kind == judgeConfig && !judgeFlowEnd.MatchString(rest[1:]) {
 					return "", 0
 				}
-				return out.String(), at[1]
+				return out.String(), i + 1
 			}
-		case token == ",":
-			name = outer[len(outer)-1]
-		case strings.TrimSpace(token) == "", token[0] == '"', token[0] == '\'':
-			if judgeSecretName.MatchString(token) && strings.HasPrefix(strings.TrimSpace(value[at[1]:]), ":") {
-				name = strings.Trim(token, `"'`)
+		case c == ',':
+			name = outer[len(outer)-1].name
+			out.WriteByte(c)
+		case c == ' ', c == '\t', c == '\r', c == ':':
+			out.WriteByte(c)
+		case c == '"', c == '\'':
+			token = judgeFlowQuoted.FindString(rest)
+			if token == "" {
+				return "", 0
 			}
+			text := token[1 : len(token)-1]
+			if strings.HasPrefix(strings.TrimSpace(rest[len(token):]), ":") {
+				if judgeSecretName.MatchString(text) {
+					name = text
+				}
+			} else if text != "" && !judgeHidden.MatchString(text) && !strings.HasPrefix(text, "${{") {
+				text = m.hide(text)
+			}
+			out.WriteString(token[:1] + text + token[:1])
 		default:
-			if key := judgeFlowKey.FindStringSubmatch(token); key != nil {
+			if key := judgeFlowKey.FindStringSubmatch(rest); key != nil {
 				if judgeSecretName.MatchString(key[1]) {
 					name = key[1]
 				}
-				out.WriteString(key[0])
-				token = token[len(key[0]):]
+				token = key[0]
+				out.WriteString(token)
+				break
 			}
-			open := judgeAuthName.MatchString(name) && (judgeLowWord.MatchString(token) || judgeNumber.MatchString(token))
-			if token != "" && !open && !judgeVariable.MatchString(token) && !judgeEnvName.MatchString(token) {
-				token = m.hide(token)
+			token = strings.TrimRight(judgeFlowPlain.FindString(rest), " \t\r")
+			open := judgeAuthName.MatchString(name) && (judgeLowWord.MatchString(token) || judgeNumber.MatchString(token)) ||
+				outer[len(outer)-1].list && judgeSecretList.MatchString(name) && judgeEnvName.MatchString(token)
+			if open {
+				out.WriteString(token)
+			} else {
+				out.WriteString(m.hide(token))
 			}
 		}
-		out.WriteString(token)
+		i += len(token)
 	}
 	return "", 0
+}
+
+// judgeReference reports whether a value only names a variable. Outside shell
+// and code, "$" and small letters can just as well be a password.
+func judgeReference(value string, kind judgeTextKind) bool {
+	return judgeVariable.MatchString(value) && (kind == judgeShell || kind == judgeCode || !judgeLowerName.MatchString(value))
 }
 
 // keepJudgeValue decides on a value (what would be hidden) by its first word.
 func keepJudgeValue(name, word, value string, kind judgeTextKind) bool {
 	switch {
-	case judgeHidden.MatchString(value), judgeVariable.MatchString(value):
+	case judgeHidden.MatchString(value), judgeReference(value, kind):
 		return true // already masked, or a reference
-	case kind == judgeConfig && !strings.ContainsFunc(value, func(r rune) bool { return unicode.IsLetter(r) || unicode.IsDigit(r) }),
-		kind != judgeConfig && !strings.HasPrefix(word, judgeRedacted) && strings.ContainsRune("{[(<|&", rune(word[0])):
+	case kind == judgeCode && !strings.HasPrefix(word, judgeRedacted) && strings.ContainsRune("{[(<|&", rune(word[0])),
+		kind != judgeCode && !strings.ContainsFunc(value, func(r rune) bool { return unicode.IsLetter(r) || unicode.IsDigit(r) }):
 		return true // structure
 	case judgeNumber.MatchString(word) && judgeCountName.MatchString(name):
 		return true // a token count or limit
