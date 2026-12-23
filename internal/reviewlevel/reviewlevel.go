@@ -87,7 +87,9 @@ func IsFixedPath(path string) bool {
 type File struct {
 	Path         string
 	PreviousPath string
-	Patch        string
+	// ShownPath replaces Path in what the judge gets, when set.
+	ShownPath string
+	Patch     string
 	// Withheld keeps Patch from the judge, which sees only the path and the
 	// number of changed lines.
 	Withheld bool
@@ -479,8 +481,12 @@ func BuildState(in Input) (map[string]any, bool) {
 				deleted++
 			}
 		}
-		names[i] = fmt.Sprintf("%s (+%d/-%d)", file.Path, added, deleted)
-		texts[i] = "diff --git a/" + file.Path + " b/" + file.Path + "\n"
+		shown := file.Path
+		if file.ShownPath != "" {
+			shown = file.ShownPath
+		}
+		names[i] = fmt.Sprintf("%s (+%d/-%d)", shown, added, deleted)
+		texts[i] = "diff --git a/" + shown + " b/" + shown + "\n"
 		if file.Withheld {
 			texts[i] += withheldMarker
 		} else {

@@ -376,9 +376,11 @@ seconds, or returns no text. The error never quotes what the program printed.
 low-risk merge gate do not send to the outside model that picks the level. It
 gets only their paths and the number of changed lines, so such a pull request
 never gets `level1_no_review` from that model. A renamed file is withheld when its old or its
-new path matches. The reviewers still get the files. In every repository,
-passwords, keys, Italian tax codes, mail addresses and mobile numbers are
-masked, by their shape, in what that model gets.
+new path matches. The reviewers still get the files. Set it on the machine that
+picks the level: a hub does not get a client's setting, so `review level` on a
+client that has one refuses. In every repository, passwords, keys, Italian tax
+codes, mail addresses and mobile numbers are masked, by their shape, in what
+that model gets; paths are masked for personal data only.
 
 A setting that cannot be read refuses the request, and the review level is
 `level3_required` with nothing sent to the model: an unsupported value, a key

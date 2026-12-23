@@ -249,9 +249,9 @@ func TestMaskForJudgeHidesPersonalData(t *testing.T) {
 		"RSSMRA80A01H501U", "rssmra80a01h501u", "RSSMRA80A01H5LMU",
 		"mario.rossi+x@posta.it", "Mario_Rossi@mail.studio-legale.com", "mario.rossi%40posta.it", "niccolò@posta.it",
 		"3331234567", "333 1234567", "333 123 4567", "333-123-4567", "333.12.34.567", "+393331234567", "+39 333 1234567", "00393331234567", "0039 333 123 4567",
-		"+44 7911 123456", "+1 (415) 555-0132",
+		"+44 7911 123456", "+1 (415) 555-0132", "393331234567", "39 333 1234567",
 	} {
-		for _, form := range []string{"%s", "id,%s,ok", "x = \"%s\"", "CF_%s_2", "token: a, contact %s", "https://x.it/?q=%s&a=1", "%[1]s %[1]s", "%[1]s,%[1]s"} {
+		for _, form := range []string{"%s", "id,%s,ok", "Tel.%s", "id 345 %s", "via Roma 312 %s", "wa.me/%s", "x = \"%s\"", "CF_%s_2", "token: a, contact %s", "https://x.it/?q=%s&a=1", "%[1]s %[1]s", "%[1]s,%[1]s"} {
 			if strings.HasPrefix(form, "CF_") && private[0] != 'R' {
 				continue
 			}
@@ -375,7 +375,7 @@ func TestMaskForJudgeHidesRandomPersonalData(t *testing.T) {
 		return string(out)
 	}
 	const letters, digits = "ABCDEFGHIJKLMNOPQRSTUVWXYZ", "0123456789"
-	between := []string{"", " ", ",", ";", "\"", "'", "\t", "(", ")", "|", " id: ", "=", "/", "<", ">", "\\n", " nr. "}
+	between := []string{"", " ", ".", " 312 ", ",", ";", "\"", "'", "\t", "(", ")", "|", " id: ", "=", "/", "<", ">", "\\n", " nr. "}
 	files := []string{"a.go", "a.py", "a.yaml", "a.json", "a.csv", "a.md", "a.sh", "a.sql"}
 	for range 500 {
 		var value string
@@ -386,9 +386,9 @@ func TestMaskForJudgeHidesRandomPersonalData(t *testing.T) {
 			value = strings.ToLower(pick(letters, 1+rng.Intn(9))+pick("._-+", 1)+pick(letters, 1+rng.Intn(9))+"@"+pick(letters, 2+rng.Intn(9))) + "." + strings.ToLower(pick(letters, 2+rng.Intn(3)))
 		default:
 			gap := []string{"", " ", "-", ".", "/"}[rng.Intn(5)]
-			value = []string{"", "+39", "0039", "+39 "}[rng.Intn(4)] + "3" + pick(digits, 2) + gap + pick(digits, 3) + gap + pick(digits, 3+rng.Intn(2))
+			value = []string{"", "+39", "0039", "+39 ", "39"}[rng.Intn(5)] + "3" + pick(digits, 2) + gap + pick(digits, 3) + gap + pick(digits, 3+rng.Intn(2))
 		}
-		line := "+x" + between[rng.Intn(len(between))] + " " + value + between[rng.Intn(len(between))] + " y " + value
+		line := "+x" + between[rng.Intn(len(between))] + value + between[rng.Intn(len(between))] + " y " + value
 		if got := maskPatchForJudge(files[rng.Intn(len(files))], line); strings.Contains(got, value) {
 			t.Errorf("%q -> %q", line, got)
 		}
@@ -421,6 +421,7 @@ func TestReviewLevelWithholdsPrivatePathsFromTheJudge(t *testing.T) {
 					{Filename: "data/a/people.csv", Patch: "@@ -1 +1,2 @@ Anna Verdi\n-Mario Rossi\n+Mario Bianchi\n+Luca Neri"},
 					{Filename: "old.csv", PreviousFilename: "data/old.csv", Status: "renamed", Patch: "@@ -1 +1 @@\n+Carla Gialli"},
 					{Filename: "app/main.go", Patch: "@@ -1 +1 @@\n+run()"},
+					{Filename: "app/RSSMRA80A01H501U/mario@posta.it.go", Patch: "@@ -1 +1 @@\n+walk()"},
 				}}
 				judge := &reviewLevelRecordingJudge{}
 				var level string
@@ -447,7 +448,7 @@ func TestReviewLevelWithholdsPrivatePathsFromTheJudge(t *testing.T) {
 				}
 				state := judge.states[0].(map[string]any)
 				sent := fmt.Sprint(state)
-				for _, name := range []string{"Verdi", "Rossi", "Bianchi", "Neri", "Gialli"} {
+				for _, name := range []string{"Verdi", "Rossi", "Bianchi", "Neri", "Gialli", "RSSMRA", "posta.it"} {
 					if strings.Contains(sent, name) {
 						t.Errorf("the judge got %s", name)
 					}
@@ -456,6 +457,30 @@ func TestReviewLevelWithholdsPrivatePathsFromTheJudge(t *testing.T) {
 					t.Errorf("the judge got %s", sent)
 				}
 			})
+		}
+	}
+}
+
+// A client's judge_withheld_paths does not reach the hub, so the client asks
+// for no level instead of letting the hub send what it should withhold.
+func TestReviewLevelClientRefusesItsOwnWithheldPaths(t *testing.T) {
+	t.Setenv("GITMOOT_ORG_ROLE", "")
+	judge := &reviewLevelCountingJudge{}
+	stubReviewLevel(t, &reviewLevelFakeGitHub{files: []github.PullRequestFile{{Filename: "data/a.csv", Patch: "+Mario"}}}, judge)
+	clientHome, _ := clientTestHome(t, messageTestHome(t), "mac", "gitmoot", "")
+	config := filepath.Join(clientHome, ".gitmoot", "config.toml")
+	base, err := os.ReadFile(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for value, want := range map[string]string{`["data/**"]`: "hub's config", `"data/**"`: "unreadable"} {
+		body := string(base) + "\n[repos.\"jerryfane/joltra\".review]\njudge_withheld_paths = " + value + "\n"
+		if err := os.WriteFile(config, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		code, _, diag := runCLI(t, "review", "level", "--home", clientHome, "--repo", "jerryfane/joltra", "--pr", "7")
+		if code == 0 || judge.calls != 0 || !strings.Contains(diag, want) {
+			t.Errorf("%s: exit %d, judge calls %d, stderr %q; want a refusal with %q", value, code, judge.calls, diag, want)
 		}
 	}
 }

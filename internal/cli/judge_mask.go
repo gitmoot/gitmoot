@@ -114,7 +114,7 @@ var (
 	judgeTaxCode = regexp.MustCompile(`(?i)[A-Z]{6}[0-9LMNP-V]{2}[ABCDEHLMPRST][0-9LMNP-V]{2}[A-Z][0-9LMNP-V]{3}[A-Z]`)
 	// judgePhoneNumber is an Italian mobile number, with or without its prefix,
 	// or any number written with "+" and a country prefix.
-	judgePhoneNumber = regexp.MustCompile(`(?:(?:\+|\b00)39[ ./-]?)?3\d{2}[ ./-]?(?:\d{6,7}|\d{3}[ ./-]?\d{3,4}|\d{2}[ ./-]?\d{2}[ ./-]?\d{2,3})|\+[1-9]\d{0,2}(?:[ ./()-]{0,2}\d{2,4}){3,5}`)
+	judgePhoneNumber = regexp.MustCompile(`(?:(?:\+|00)?39[ ./-]?)?3\d{2}[ ./-]?(?:\d{6,7}|\d{3}[ ./-]?\d{3,4}|\d{2}[ ./-]?\d{2}[ ./-]?\d{2,3})|\+[1-9]\d{0,2}(?:[ ./()-]{0,2}\d{2,4}){3,5}`)
 
 	judgeSecretName = regexp.MustCompile(`(?i)` + judgeSecretWord)
 	// judgeAssignment is a secret name, an operator and the start of an unquoted
@@ -169,6 +169,9 @@ const (
 
 // maskTitleForJudge masks the secrets of a pull request title.
 func maskTitleForJudge(title string) string { return newJudgeMask("title.txt").line(title) }
+
+// maskPathForJudge masks personal data in a file's path.
+func maskPathForJudge(path string) string { return newJudgeMask("path.txt").personalData(path) }
 
 // maskPatchForJudge masks the secrets of one file's patch line by line, so the
 // "+" or "-" that starts each line is kept.
@@ -254,14 +257,22 @@ func (m judgeMask) personalData(line string) string {
 	})
 	var out strings.Builder
 	written := 0
-	for _, at := range judgePhoneNumber.FindAllStringIndex(line, -1) {
-		// A part of a longer number is not a phone number.
-		if at[0] > 0 && strings.IndexByte("0123456789.", line[at[0]-1]) >= 0 || at[1] < len(line) && line[at[1]] >= '0' && line[at[1]] <= '9' {
+	digitAt := func(i int) bool { return i >= 0 && i < len(line) && line[i] >= '0' && line[i] <= '9' }
+	for from := 0; from < len(line); {
+		at := judgePhoneNumber.FindStringIndex(line[from:])
+		if at == nil {
+			break
+		}
+		start, end := from+at[0], from+at[1]
+		// A part of a longer number, or of its decimals, is not a phone number,
+		// but one can start inside it: "id 345 3331234567".
+		if digitAt(start-1) || digitAt(end) || start > 0 && line[start-1] == '.' && digitAt(start-2) {
+			from = start + 1
 			continue
 		}
-		out.WriteString(line[written:at[0]])
-		out.WriteString(m.hide(line[at[0]:at[1]]))
-		written = at[1]
+		out.WriteString(line[written:start])
+		out.WriteString(m.hide(line[start:end]))
+		written, from = end, end
 	}
 	out.WriteString(line[written:])
 	return out.String()
