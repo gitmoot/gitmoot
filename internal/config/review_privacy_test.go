@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -53,6 +54,12 @@ func TestLoadReviewPrivacy3270(t *testing.T) {
 		{name: "section name with a host", body: "[repos.\"github.com/owner/private\".review]\nmessage_filter = \"/opt/mask\"\n", repo: "owner/private", wantErr: "repository-scoped"},
 		{name: "section name with a trailing slash", body: "[repos.\"owner/private/\".review]\nmessage_filter = \"/opt/mask\"\n", repo: "owner/private", wantErr: "repository-scoped"},
 		{name: "no repository asked for", body: section + "message_filter = \"/opt/mask\"\n", wantErr: "not an owner/repo name"},
+		{name: "withheld paths", body: section + "judge_withheld_paths = [\"data/**\", \"*.csv\"]\n", repo: "Owner/Private", want: ReviewPrivacy{JudgeWithheldPaths: []string{"data/**", "*.csv"}}},
+		{name: "withheld paths, one string", body: section + "judge_withheld_paths = \"data/**\"\n", repo: "owner/private", wantErr: "not a list of paths"},
+		{name: "withheld paths, empty list", body: section + "judge_withheld_paths = []\n", repo: "owner/private", wantErr: "not a list of paths"},
+		{name: "withheld paths, malformed glob", body: section + "judge_withheld_paths = [\"data/**\", \"data/\"]\n", repo: "owner/private", wantErr: "not a valid path glob"},
+		{name: "withheld paths, not a string", body: section + "judge_withheld_paths = [1]\n", repo: "owner/private", wantErr: "not a valid path glob"},
+		{name: "global withheld paths", body: "[review]\njudge_withheld_paths = [\"data/**\"]\n", repo: "owner/private", wantErr: "repository-scoped"},
 		{name: "broken file, only a comment", body: "stray\n" + section + "# message_filter = \"/opt/mask\"\n", repo: "owner/private"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -67,7 +74,7 @@ func TestLoadReviewPrivacy3270(t *testing.T) {
 				}
 				return
 			}
-			if err != nil || got != tc.want {
+			if err != nil || !reflect.DeepEqual(got, tc.want) {
 				t.Fatalf("LoadReviewPrivacy = %+v, %v; want %+v", got, err, tc.want)
 			}
 		})

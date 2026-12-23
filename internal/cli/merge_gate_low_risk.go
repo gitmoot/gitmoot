@@ -148,7 +148,8 @@ func lowRiskReviewLevel(home string, gh lowRiskReviewLevelGitHub, judge func() r
 			return reviewlevel.Decision{}, fmt.Errorf("comparison %s during classification", moved)
 		}
 		input := newReviewLevelInput(repo, pr, pull.Title, headSHA)
-		input.Files = reviewLevelFiles(files)
+		withheld, privacyErr := judgeWithheldPaths(home, repo.FullName())
+		input.Files = reviewLevelFiles(files, withheld)
 		input.BackgroundPaths = background
 		if backgroundErr != nil {
 			log.Printf("low-risk merge gate: ignoring the configured background_paths for %s#%d: %v", repo.FullName(), pr, backgroundErr)
@@ -161,7 +162,11 @@ func lowRiskReviewLevel(home string, gh lowRiskReviewLevelGitHub, judge func() r
 			}
 			return settle(entry.Decision, true), nil
 		}
-		decision := reviewlevel.Decide(ctx, judge(), jev.DefaultModel, input)
+		var model reviewlevel.Judge = refusingJudge{privacyErr}
+		if privacyErr == nil {
+			model = judge()
+		}
+		decision := reviewlevel.Decide(ctx, model, jev.DefaultModel, input)
 		// A background_paths level is decided again on every poll; it is
 		// recorded again only when it changes.
 		return settle(decision, redecided && decision.Source == reviewlevel.SourceBackgroundPaths && decision.Level == entry.Level), nil

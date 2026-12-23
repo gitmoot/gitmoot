@@ -9,8 +9,10 @@ import (
 	"unicode"
 )
 
-// The review level judge (JEV) is an outside model, so secret values are
-// masked before a title or patch is sent. Only literals and unquoted config
+// The review level judge (JEV) is an outside model, so secret values and
+// personal data are masked before a title or patch is sent. Personal data is
+// known by its shape: Italian tax codes, mail addresses and mobile numbers. Of
+// the lines with a secret name, only literals and unquoted config
 // values are hidden: calls, names and operators stay readable, because a
 // changed check on a token is exactly what the judge must see.
 
@@ -103,6 +105,16 @@ var (
 	judgeAuthHeader = regexp.MustCompile(`(?i)\b(bearer|basic)(\s+)([\w.~+/=-]{8,})`)
 	judgeOpaqueRun  = regexp.MustCompile(`[\w+=-]{32,}`)
 	judgeBase64Line = regexp.MustCompile(`^[A-Za-z0-9+/]{16,}={0,2}$`)
+
+	judgeMailAddress = regexp.MustCompile(`(?i)[\p{L}\p{N}_.+%-]+(?:@|%40)[\p{L}\p{N}.-]*\.\p{L}{2,}`)
+	// judgePublicAddress is no person's address: a git remote or an example.
+	judgePublicAddress = regexp.MustCompile(`(?i)^git@|@(?:[\w-]+\.)*example\.(?:com|org|net)$`)
+	// judgeTaxCode allows the letters that replace digits in codes that would
+	// otherwise be the same.
+	judgeTaxCode = regexp.MustCompile(`(?i)[A-Z]{6}[0-9LMNP-V]{2}[ABCDEHLMPRST][0-9LMNP-V]{2}[A-Z][0-9LMNP-V]{3}[A-Z]`)
+	// judgePhoneNumber is an Italian mobile number, with or without its prefix,
+	// or any number written with "+" and a country prefix.
+	judgePhoneNumber = regexp.MustCompile(`(?:(?:\+|\b00)39[ ./-]?)?3\d{2}[ ./-]?(?:\d{6,7}|\d{3}[ ./-]?\d{3,4}|\d{2}[ ./-]?\d{2}[ ./-]?\d{2,3})|\+[1-9]\d{0,2}(?:[ ./()-]{0,2}\d{2,4}){3,5}`)
 
 	judgeSecretName = regexp.MustCompile(`(?i)` + judgeSecretWord)
 	// judgeAssignment is a secret name, an operator and the start of an unquoted
@@ -210,12 +222,49 @@ func (m judgeMask) line(line string) string {
 		line = m.besideSecretName(line)
 	}
 	// Last, because a run can hold "NAME=" and the first part of its value.
-	return judgeOpaqueRun.ReplaceAllStringFunc(line, func(run string) string {
+	line = judgeOpaqueRun.ReplaceAllStringFunc(line, func(run string) string {
 		if opaqueJudgeRun(run) {
 			return m.hide(run)
 		}
 		return run
 	})
+	return m.personalData(line)
+}
+
+// personalData hides tax codes, mail addresses and phone numbers anywhere in
+// a line.
+func (m judgeMask) personalData(line string) string {
+	line = judgeMailAddress.ReplaceAllStringFunc(line, func(address string) string {
+		if judgePublicAddress.MatchString(address) {
+			return address
+		}
+		return m.hide(address)
+	})
+	line = judgeTaxCode.ReplaceAllStringFunc(line, func(code string) string {
+		digits := 0
+		for _, char := range code {
+			if unicode.IsDigit(char) {
+				digits++
+			}
+		}
+		if digits < 4 {
+			return code // a name in code: of the seven digits letters replace few
+		}
+		return m.hide(code)
+	})
+	var out strings.Builder
+	written := 0
+	for _, at := range judgePhoneNumber.FindAllStringIndex(line, -1) {
+		// A part of a longer number is not a phone number.
+		if at[0] > 0 && strings.IndexByte("0123456789.", line[at[0]-1]) >= 0 || at[1] < len(line) && line[at[1]] >= '0' && line[at[1]] <= '9' {
+			continue
+		}
+		out.WriteString(line[written:at[0]])
+		out.WriteString(m.hide(line[at[0]:at[1]]))
+		written = at[1]
+	}
+	out.WriteString(line[written:])
+	return out.String()
 }
 
 func (m judgeMask) besideSecretName(line string) string {

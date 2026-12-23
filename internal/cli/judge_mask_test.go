@@ -1,10 +1,13 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"fmt"
 	"math/rand"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -239,6 +242,40 @@ func TestMaskPatchForJudgeHidesKeyFormats(t *testing.T) {
 	}
 }
 
+// Personal data is hidden in every kind of file, in titles, and beside a
+// secret name; numbers and names that only look alike stay.
+func TestMaskForJudgeHidesPersonalData(t *testing.T) {
+	for _, private := range []string{
+		"RSSMRA80A01H501U", "rssmra80a01h501u", "RSSMRA80A01H5LMU",
+		"mario.rossi+x@posta.it", "Mario_Rossi@mail.studio-legale.com", "mario.rossi%40posta.it", "niccolò@posta.it",
+		"3331234567", "333 1234567", "333 123 4567", "333-123-4567", "333.12.34.567", "+393331234567", "+39 333 1234567", "00393331234567", "0039 333 123 4567",
+		"+44 7911 123456", "+1 (415) 555-0132",
+	} {
+		for _, form := range []string{"%s", "id,%s,ok", "x = \"%s\"", "CF_%s_2", "token: a, contact %s", "https://x.it/?q=%s&a=1", "%[1]s %[1]s", "%[1]s,%[1]s"} {
+			if strings.HasPrefix(form, "CF_") && private[0] != 'R' {
+				continue
+			}
+			text := fmt.Sprintf(form, private)
+			for _, file := range []string{"a.go", "a.yaml", "a.csv", "a.md", "a.sh"} {
+				if got := maskPatchForJudge(file, "+"+text); strings.Contains(got, private) || !strings.HasPrefix(got, "+") {
+					t.Errorf("%s: %q -> %q", file, text, got)
+				}
+			}
+			if got := maskTitleForJudge(text); strings.Contains(got, private) {
+				t.Errorf("title: %q", got)
+			}
+		}
+	}
+	for _, kept := range []string{
+		"git@github.com:owner/repo.git", "user@example.com", "lodash@4.17.21", "actions/checkout@v4", "@pytest.fixture",
+		"1733312345678", "0.3331234567", "2026-12-23T17:50:41Z", "x +1000", "total = 350000", "13331234567", "orgSeatStatusP2IssueSection", "[300, 301, 302, 303]",
+	} {
+		if got := maskPatchForJudge("a.go", "+"+kept); got != "+"+kept {
+			t.Errorf("%q -> %q", kept, got)
+		}
+	}
+}
+
 // The judge must still see a changed check: calls, names, operators, counts
 // and references are not hidden.
 func TestMaskPatchForJudgeKeepsCodeReadable(t *testing.T) {
@@ -323,6 +360,103 @@ func TestMaskPatchForJudgeKeepsLinesApart(t *testing.T) {
 	}
 	if got := maskTitleForJudge("fix auth: disable expiry check"); got != "fix auth: disable expiry check" {
 		t.Errorf("title = %q", got)
+	}
+}
+
+// Made-up personal data in random surroundings, none of which touch it with a
+// digit, is always hidden.
+func TestMaskForJudgeHidesRandomPersonalData(t *testing.T) {
+	rng := rand.New(rand.NewSource(730705))
+	pick := func(set string, n int) string {
+		out := make([]byte, n)
+		for i := range out {
+			out[i] = set[rng.Intn(len(set))]
+		}
+		return string(out)
+	}
+	const letters, digits = "ABCDEFGHIJKLMNOPQRSTUVWXYZ", "0123456789"
+	between := []string{"", " ", ",", ";", "\"", "'", "\t", "(", ")", "|", " id: ", "=", "/", "<", ">", "\\n", " nr. "}
+	files := []string{"a.go", "a.py", "a.yaml", "a.json", "a.csv", "a.md", "a.sh", "a.sql"}
+	for range 500 {
+		var value string
+		switch rng.Intn(3) {
+		case 0:
+			value = pick(letters, 6) + pick(digits, 2) + pick("ABCDEHLMPRST", 1) + pick(digits, 2) + pick(letters, 1) + pick(digits, 3) + pick(letters, 1)
+		case 1:
+			value = strings.ToLower(pick(letters, 1+rng.Intn(9))+pick("._-+", 1)+pick(letters, 1+rng.Intn(9))+"@"+pick(letters, 2+rng.Intn(9))) + "." + strings.ToLower(pick(letters, 2+rng.Intn(3)))
+		default:
+			gap := []string{"", " ", "-", ".", "/"}[rng.Intn(5)]
+			value = []string{"", "+39", "0039", "+39 "}[rng.Intn(4)] + "3" + pick(digits, 2) + gap + pick(digits, 3) + gap + pick(digits, 3+rng.Intn(2))
+		}
+		line := "+x" + between[rng.Intn(len(between))] + " " + value + between[rng.Intn(len(between))] + " y " + value
+		if got := maskPatchForJudge(files[rng.Intn(len(files))], line); strings.Contains(got, value) {
+			t.Errorf("%q -> %q", line, got)
+		}
+	}
+}
+
+// judge_withheld_paths keeps a file's content from the judge on both paths to
+// it, also when the file moved out of the private folder. Settings that cannot
+// be read send nothing and require a review.
+func TestReviewLevelWithholdsPrivatePathsFromTheJudge(t *testing.T) {
+	head := strings.Repeat("a", 40)
+	const section = "[repos.\"jerryfane/joltra\".review]\n"
+	for _, tc := range []struct {
+		name, body string
+		calls      int
+	}{
+		{"withheld", section + "judge_withheld_paths = [\"data/**\"]\n", 1},
+		{"unreadable", section + "judge_withheld_paths = \"data/**\"\n", 0},
+	} {
+		for _, path := range []string{"command", "gate"} {
+			t.Run(tc.name+" "+path, func(t *testing.T) {
+				home := t.TempDir()
+				if err := os.MkdirAll(filepath.Join(home, ".gitmoot"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(home, ".gitmoot", "config.toml"), []byte(tc.body), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				gh := &reviewLevelFakeGitHub{title: "refresh", heads: map[int64]string{7: head}, files: []github.PullRequestFile{
+					{Filename: "data/a/people.csv", Patch: "@@ -1 +1,2 @@ Anna Verdi\n-Mario Rossi\n+Mario Bianchi\n+Luca Neri"},
+					{Filename: "old.csv", PreviousFilename: "data/old.csv", Status: "renamed", Patch: "@@ -1 +1 @@\n+Carla Gialli"},
+					{Filename: "app/main.go", Patch: "@@ -1 +1 @@\n+run()"},
+				}}
+				judge := &reviewLevelRecordingJudge{}
+				var level string
+				if path == "command" {
+					stubReviewLevel(t, gh, &reviewLevelCountingJudge{})
+					newReviewLevelJudge = func(string) reviewlevel.Judge { return judge }
+					var stdout, stderr bytes.Buffer
+					if code := Run([]string{"review", "level", "--repo", "jerryfane/joltra", "--pr", "7", "--home", home}, &stdout, &stderr); code != 0 {
+						t.Fatalf("exit = %d: %s", code, stderr.String())
+					}
+					level = stdout.String()
+				} else {
+					decision, err := lowRiskReviewLevel(home, gh, func() reviewlevel.Judge { return judge }, time.Now)(context.Background(), "jerryfane/joltra", 7, head)
+					if err != nil {
+						t.Fatal(err)
+					}
+					level = decision.Level
+				}
+				if len(judge.states) != tc.calls || !strings.Contains(level, reviewlevel.LevelRequired) {
+					t.Fatalf("judge calls = %d, level = %s", len(judge.states), level)
+				}
+				if tc.calls == 0 {
+					return
+				}
+				state := judge.states[0].(map[string]any)
+				sent := fmt.Sprint(state)
+				for _, name := range []string{"Verdi", "Rossi", "Bianchi", "Neri", "Gialli"} {
+					if strings.Contains(sent, name) {
+						t.Errorf("the judge got %s", name)
+					}
+				}
+				if !strings.Contains(sent, "data/a/people.csv (+2/-1)") || !strings.Contains(sent, "+run()") || state["diffComplete"] != false {
+					t.Errorf("the judge got %s", sent)
+				}
+			})
+		}
 	}
 }
 
