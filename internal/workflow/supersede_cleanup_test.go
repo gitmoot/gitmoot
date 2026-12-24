@@ -13,16 +13,15 @@ import (
 // This file pins the shared-cleanup extraction on the #1673 supersede paths. Both
 // terminal paths — SupersedeClosedPullRequestJob (top-level -> cancelled) and
 // Engine.FinalizeClosedPullRequestDelegationChild (delegation child -> failed) —
-// end a job OUTSIDE AdvanceJob, so each owes releaseAbortedJobResources. Without a
+// end a job OUTSIDE AdvanceJob, so each owes releaseSupersededJobResourcesAtGeneration. Without a
 // test on each call site, removing either one leaks the job's resource locks, its
 // per-delegation branch lock and its task lane lock in total silence: the sweep
 // still reports a clean terminal row while the next same-repo work is refused.
 //
-// MUTATION 1 (semantic reversion): delete the releaseAbortedJobResources call from
+// MUTATION (semantic reversion): delete that call from
 // SupersedeClosedPullRequestJob and/or FinalizeClosedPullRequestDelegationChild.
-// MUTATION 2: swap abortCauseSupersede for abortCauseCancel at either supersede
-// site. Every assertion below is on a cause-rendered message or a lock row, so a
-// PARTIAL reversion (one site, or one of the cleanups) is caught too.
+// Every assertion below is on a message or a lock row, so a PARTIAL reversion
+// (one site, or one of the cleanups) is caught too.
 
 // TestSupersedeClosedPullRequestJobReleasesAbortedResources covers the top-level
 // path with the fixture shape TestCancelJobReleasesInactiveTaskLaneLock and

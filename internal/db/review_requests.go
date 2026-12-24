@@ -121,11 +121,22 @@ WHERE subject_key = ? AND job_id = ?`, toJobID, strings.TrimSpace(requester),
 	return true, tx.Commit()
 }
 
-// ReleaseReviewRequest deletes a claim whose review will not produce a verdict:
-// either enqueue/admission did not complete or cancellation revoked the accepted
-// work. It is scoped to job id so a claim moved to another job survives.
+// ReleaseReviewRequest deletes a claim whose review never started: enqueue or
+// admission did not complete. It is scoped to job id so a claim moved to
+// another job survives. A cancelled job's claim is deleted with
+// ReleaseCancelledReviewRequest, because a retry reuses the job id.
 func (s *Store) ReleaseReviewRequest(ctx context.Context, subjectKey, jobID string) error {
 	_, err := s.db.ExecContext(ctx, `DELETE FROM review_requests WHERE subject_key = ? AND job_id = ?`, subjectKey, jobID)
+	return err
+}
+
+// ReleaseCancelledReviewRequest deletes the claim of jobID only while that job
+// is still the cancelled run named by atGeneration: a retry keeps the job id, so
+// its new run may already stand on the same claim (#3237).
+func (s *Store) ReleaseCancelledReviewRequest(ctx context.Context, subjectKey, jobID string, atGeneration int64) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM review_requests WHERE subject_key = ? AND job_id = ?
+		AND EXISTS (SELECT 1 FROM jobs WHERE id = ? AND lifecycle_generation = ? AND state = 'cancelled')`,
+		subjectKey, jobID, jobID, atGeneration)
 	return err
 }
 

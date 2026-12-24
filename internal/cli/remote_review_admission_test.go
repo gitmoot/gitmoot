@@ -33,6 +33,8 @@ type remoteReviewAdmissionGitHubStub struct {
 	// unless a test sets it.
 	required      []string
 	requiredKnown bool
+	// onPull, when set, runs while admission reads the pull request.
+	onPull func()
 }
 
 func (s remoteReviewAdmissionGitHubStub) RequiredStatusCheckContexts(context.Context, github.Repository, string) ([]string, bool, error) {
@@ -40,6 +42,9 @@ func (s remoteReviewAdmissionGitHubStub) RequiredStatusCheckContexts(context.Con
 }
 
 func (s remoteReviewAdmissionGitHubStub) GetPullRequest(context.Context, github.Repository, int64) (github.PullRequest, error) {
+	if s.onPull != nil {
+		s.onPull()
+	}
 	return s.pull, s.pullErr
 }
 
@@ -343,6 +348,64 @@ func TestRemoteReviewCancellationPreventsLaterProvision(t *testing.T) {
 	}
 	if _, err := f.store.GetReviewRequest(f.ctx, key); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatalf("review subject claim after cancellation race: %v, want sql.ErrNoRows", err)
+	}
+}
+
+// A cancel that lands while admission reads GitHub releases the subject claim
+// before admission takes it, so admission must give it back itself (#3238).
+func TestRemoteReviewCancelledDuringAdmissionLeavesNoClaim3238(t *testing.T) {
+	f := newRemoteReviewAdmissionFixture(t, runtime.ShellRuntime)
+	key, err := db.ReviewRequestSubjectKey("owner/repo", 2238, f.head, db.DefaultReviewPurpose)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cancelled := false
+	f.github.onPull = func() {
+		if cancelled {
+			return
+		}
+		cancelled = true
+		if _, err := workflow.CancelJob(f.ctx, f.store, f.job.ID); err != nil {
+			t.Error(err)
+		}
+	}
+	f.run(t)
+	if !cancelled || f.backend.provisionCalls != 0 {
+		t.Fatalf("cancelled during admission = %v, provider calls = %d, want true and 0", cancelled, f.backend.provisionCalls)
+	}
+	if claim, err := f.store.GetReviewRequest(f.ctx, key); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("review claim after the cancelled admission = %+v (%v), want none", claim, err)
+	}
+}
+
+// A claim whose job ended without a verdict answers nobody, so the next remote
+// review takes it over instead of failing as its duplicate (#3238).
+func TestRemoteReviewTakesOverADeadHoldersClaim3238(t *testing.T) {
+	f := newRemoteReviewAdmissionFixture(t, runtime.ShellRuntime)
+	owner, err := workflow.NewMailbox(f.store).Enqueue(f.ctx, workflow.JobRequest{
+		ID: "remote-review-dead-owner", Agent: "remote-review-agent", Action: "review",
+		Repo: "owner/repo", PullRequest: 2238, HeadSHA: f.head, Branch: "remote-review-admission",
+		ReviewPurpose: db.DefaultReviewPurpose, Instructions: "owns the subject",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := db.ReviewRequestSubjectKey("owner/repo", 2238, f.head, db.DefaultReviewPurpose)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, won, err := f.store.ClaimReviewRequest(f.ctx, key, owner.ID, db.DefaultReviewPurpose, "test", reviewRequestOwner()); err != nil || !won {
+		t.Fatalf("seed subject claim: won=%v err=%v", won, err)
+	}
+	if moved, err := f.store.TransitionJobState(f.ctx, owner.ID, string(workflow.JobQueued), string(workflow.JobFailed)); err != nil || !moved {
+		t.Fatalf("end the holder: %v %v", moved, err)
+	}
+	f.run(t)
+	if f.backend.provisionCalls != 1 {
+		t.Fatalf("provider calls = %d, want 1", f.backend.provisionCalls)
+	}
+	if claim, err := f.store.GetReviewRequest(f.ctx, key); err != nil || claim.JobID != f.job.ID {
+		t.Fatalf("review claim = %+v (%v), want it held by %s", claim, err, f.job.ID)
 	}
 }
 

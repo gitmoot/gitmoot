@@ -266,19 +266,28 @@ func (m *failingReadOnlyCleanupManager) MoveWorktree(ctx context.Context, from, 
 	return m.Client.MoveWorktree(ctx, from, to)
 }
 
-// TestRecordReadOnlyWorktreeReclaimOnAbort pins the #739-review leak fix: a
+// TestRecordAbortedWorktreeReclaimAtGeneration pins the #739-review leak fix: a
 // read-only ask aborted (cancel/kill/supersede) before it ever runs must mark its
 // dispatch-allocated worktree for daemon reclaim, but only when the worktree is
 // still on disk (so an already-disposed job is not turned into a permanent,
 // never-reconciled reclaim candidate) and only for genuine read-only worktrees.
-func TestRecordReadOnlyWorktreeReclaimOnAbort(t *testing.T) {
+func TestRecordAbortedWorktreeReclaimAtGeneration(t *testing.T) {
 	ctx := context.Background()
 	store := openEngineStore(t)
+	record := func(job db.Job, payload JobPayload) {
+		t.Helper()
+		job.Agent, job.Payload = "audit", "{}"
+		if err := store.CreateJob(ctx, job); err != nil {
+			t.Fatal(err)
+		}
+		if err := recordAbortedWorktreeReclaimAtGeneration(ctx, store, job, payload, job.LifecycleGeneration); err != nil {
+			t.Fatal(err)
+		}
+	}
 
-	// A queued read-only ask carrying a live dispatch worktree is marked for reclaim.
+	// A cancelled read-only ask carrying a live dispatch worktree is marked for reclaim.
 	wt := t.TempDir()
-	recordReadOnlyWorktreeReclaimOnAbort(ctx, store,
-		db.Job{ID: "local-ask-live", Type: "ask", State: string(JobQueued)},
+	record(db.Job{ID: "local-ask-live", Type: "ask", State: string(JobCancelled)},
 		JobPayload{Repo: "owner/repo", WorktreePath: wt, ReadOnlyWorktree: true})
 	if got := countJobEvents(t, store, "local-ask-live", "delegation_worktree_cleanup_skipped"); got != 1 {
 		t.Fatalf("aborted read-only ask with a live worktree must be marked for reclaim, got %d", got)
@@ -287,8 +296,7 @@ func TestRecordReadOnlyWorktreeReclaimOnAbort(t *testing.T) {
 	// A worktree already gone from disk must NOT be marked (else it becomes a
 	// permanent candidate the reclaim pass can never reconcile).
 	gone := filepath.Join(t.TempDir(), "already-removed")
-	recordReadOnlyWorktreeReclaimOnAbort(ctx, store,
-		db.Job{ID: "local-ask-gone", Type: "ask", State: string(JobCancelled)},
+	record(db.Job{ID: "local-ask-gone", Type: "ask", State: string(JobCancelled)},
 		JobPayload{Repo: "owner/repo", WorktreePath: gone, ReadOnlyWorktree: true})
 	if got := countJobEvents(t, store, "local-ask-gone", "delegation_worktree_cleanup_skipped"); got != 0 {
 		t.Fatalf("already-disposed worktree must not be marked for reclaim, got %d", got)
@@ -296,8 +304,7 @@ func TestRecordReadOnlyWorktreeReclaimOnAbort(t *testing.T) {
 
 	// An implement leg (Branch set, no read-only marker) is left to its own merge-gate
 	// cleanup and must not be touched by the read-only abort helper.
-	recordReadOnlyWorktreeReclaimOnAbort(ctx, store,
-		db.Job{ID: "impl-leg", Type: "implement", State: string(JobQueued)},
+	record(db.Job{ID: "impl-leg", Type: "implement", State: string(JobCancelled)},
 		JobPayload{DelegationID: "d1", WorktreePath: t.TempDir(), Branch: "gitmoot-delegation-d1"})
 	if got := countJobEvents(t, store, "impl-leg", "delegation_worktree_cleanup_skipped"); got != 0 {
 		t.Fatalf("implement worktree must not be marked by the read-only abort helper, got %d", got)

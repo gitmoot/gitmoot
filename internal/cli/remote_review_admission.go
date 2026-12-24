@@ -286,7 +286,27 @@ func (w jobWorker) admitRemoteReview(ctx context.Context, job db.Job, payload wo
 		return false, err
 	}
 	if !won && claim.JobID != job.ID {
-		return false, newRemoteReviewRefusal(remoteReviewAvoidedDuplicate, fmt.Sprintf("remote review subject %s is already owned by job %s", subjectKey, claim.JobID))
+		// A holder that ended without a verdict answers nobody, as for
+		// `gitmoot review request`; this review takes its place (#3238).
+		_, takeover, err := resolveLostReviewClaim(ctx, w.Store, claim, time.Now().UTC())
+		if err != nil {
+			return false, err
+		}
+		if takeover {
+			if takeover, err = w.Store.ReplaceReviewRequestJob(ctx, subjectKey, claim.JobID, job.ID, requester, reviewRequestOwner()); err != nil {
+				return false, err
+			}
+			if !takeover {
+				// The dead holder's claim was released or taken over in between:
+				// claim the free subject, or name the review that has it now.
+				if claim, takeover, err = w.Store.ClaimReviewRequest(ctx, subjectKey, job.ID, purpose, requester, reviewRequestOwner()); err != nil {
+					return false, err
+				}
+			}
+		}
+		if !takeover {
+			return false, newRemoteReviewRefusal(remoteReviewAvoidedDuplicate, fmt.Sprintf("remote review subject %s is already owned by job %s", subjectKey, claim.JobID))
+		}
 	}
 
 	// The claim is fenced on the exact payload admission evaluated (#3048): a
@@ -312,15 +332,19 @@ func (w jobWorker) admitRemoteReview(ctx context.Context, job db.Job, payload wo
 	if err != nil {
 		return false, err
 	}
-	// A concurrent winner may already be running under this same job ID.
-	// Cancellation cleanup owns the subject claim; a losing worker must not
-	// release the winner's in-flight dedup record.
+	// A concurrent winner may already be running under this same job ID, so a
+	// losing worker must not release the winner's in-flight dedup record. After
+	// a cancellation there is no winner, and its own cleanup may have run
+	// before the claim above existed (#3238).
 	if !claimed {
 		latest, getErr := w.Store.GetJob(ctx, job.ID)
 		if getErr != nil {
 			return false, getErr
 		}
 		if latest.State == string(workflow.JobCancelled) {
+			if err := w.Store.ReleaseCancelledReviewRequest(ctx, subjectKey, job.ID, job.LifecycleGeneration); err != nil {
+				return false, err
+			}
 			return false, errRemoteReviewAdmissionCancelled
 		}
 		if latest.State == string(workflow.JobQueued) && latest.LifecycleGeneration == job.LifecycleGeneration {

@@ -33,6 +33,10 @@ const (
 	// diskGuardReviewHeldEventKind marks a review that is held off this host
 	// for capacity and cannot run remotely; its alert is sent once.
 	diskGuardReviewHeldEventKind = "disk_guard_review_held"
+	// diskGuardBudgetWaitEventKind marks a review that waits for room in the
+	// remote budget. It is its own kind because it ends by itself: it must not
+	// use up the one alert of a later hold that does not (#3313).
+	diskGuardBudgetWaitEventKind = "disk_guard_remote_budget_wait"
 	// diskGuardRoutedAlertEventKind marks that the requester was told about a
 	// remote route; it keeps the alert to one per job across daemon passes.
 	diskGuardRoutedAlertEventKind = "disk_guard_route_alerted"
@@ -158,8 +162,14 @@ func diskGuardReviewBandDispatch(ctx context.Context, worker jobWorker, jobs []d
 			// A review inside its retry hold is skipped: the event that set the
 			// hold names the retry time, and claiming the one alert for it would
 			// hide the reason of a later hold that does not end (#3259).
-			if payload, err := daemonJobPayload(job); err == nil && !queuedJobBlockerHeld(job, time.Now().UTC()) {
-				diskGuardHoldReview(ctx, worker, job, payload, reason, diskGuardBandHoldCause(payload, remoteAvailable))
+			// A review with no cause of its own is eligible: the routing step
+			// has alerted what stopped it, or it moves on a later pass (#3313).
+			payload, err := daemonJobPayload(job)
+			if err != nil || queuedJobBlockerHeld(job, time.Now().UTC()) {
+				continue
+			}
+			if cause := diskGuardBandHoldCause(payload, remoteAvailable); cause != nil {
+				diskGuardHoldReview(ctx, worker, job, payload, reason, cause)
 			}
 		}
 	}
@@ -204,7 +214,8 @@ func diskGuardRemoteAvailable(worker jobWorker) bool {
 }
 
 // diskGuardBandHoldCause names why a review in the review band is held
-// instead of moved to the remote backend.
+// instead of moved to the remote backend; nil when nothing about the review
+// itself stands against the move.
 func diskGuardBandHoldCause(payload workflow.JobPayload, remoteAvailable bool) error {
 	switch {
 	case !remoteAvailable:
@@ -217,5 +228,5 @@ func diskGuardBandHoldCause(payload workflow.JobPayload, remoteAvailable bool) e
 	if name, present := payload.ExecBackendOverride(); present {
 		return fmt.Errorf("it was requested with --exec-backend %s", name)
 	}
-	return errors.New("it is not eligible for the remote route")
+	return nil
 }

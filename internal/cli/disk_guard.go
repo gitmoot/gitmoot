@@ -433,6 +433,15 @@ func diskGuardRemoteReviews(ctx context.Context, worker jobWorker, jobs []db.Job
 				jobCap = execBackendStoreCap(view.ExecBackendCost)
 			}
 		}
+		if !jobCap.Configured {
+			diskGuardHoldReview(ctx, worker, job, payload, reason, errors.New(jobCap.DenyReason))
+			continue
+		}
+		if jobCap.PerAttemptUSD > jobCap.MaxReservedUSD {
+			diskGuardHoldReview(ctx, worker, job, payload, reason, fmt.Errorf("one run reserves $%.2f, more than its remote provider's whole limit of $%.2f (cost_max_reserved_usd)", jobCap.PerAttemptUSD, jobCap.MaxReservedUSD))
+			continue
+		}
+		unrouted := payload
 		payload.ExecBackend = string(execbackend.Remote)
 		// It was queued with no backend, so no provider was named: the
 		// remote default keeps choosing it once the backend is set.
@@ -450,7 +459,18 @@ func diskGuardRemoteReviews(ctx context.Context, worker jobWorker, jobs []db.Job
 			Kind:    diskGuardRoutedRemoteEventKind,
 			Message: "disk guard paused local dispatch, so this review runs on the remote backend: " + reason,
 		})
-		if err != nil || !routed {
+		if err != nil {
+			writeLine(worker.Stdout, "job %s: move to the remote backend: %v", job.ID, err)
+			continue
+		}
+		if !routed {
+			// The budget is full, or the job changed since the pass read it.
+			// Only the first is a wait to report.
+			if stored, err := worker.Store.GetJob(ctx, job.ID); err == nil && stored.State == job.State &&
+				stored.LifecycleGeneration == job.LifecycleGeneration && stored.Payload == job.Payload {
+				diskGuardAlert(ctx, worker, job, unrouted, diskGuardBudgetWaitEventKind,
+					fmt.Sprintf("cannot run on this host now (%s) and waits for a free place in the remote provider's budget (its cost and concurrency limits). It moves by itself once there is room.", reason))
+			}
 			continue
 		}
 		diskGuardAlert(ctx, worker, job, payload, diskGuardRoutedAlertEventKind, diskGuardRoutedAlertText(provider, reason))

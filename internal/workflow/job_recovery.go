@@ -13,7 +13,7 @@ import (
 	"github.com/gitmoot/gitmoot/internal/db"
 )
 
-// recordReadOnlyWorktreeReclaimOnAbort marks a job's dispatch-allocated
+// recordAbortedWorktreeReclaimAtGeneration marks a job's dispatch-allocated
 // read-only or fix worktree for daemon reclaim when the job is ABORTED (cancel /
 // kill / supersede) instead of running to a terminal AdvanceJob. These
 // worktrees exist before enqueue, so an abort bypasses their deferred terminal
@@ -26,22 +26,28 @@ import (
 // gated on the worktree still existing on disk so an already-cleaned job (e.g. a
 // blocked ask whose run already disposed it) is not turned into a permanent,
 // never-reconciled reclaim candidate.
-func recordReadOnlyWorktreeReclaimOnAbort(ctx context.Context, store *db.Store, job db.Job, payload JobPayload) {
+//
+// It is written only while the job is still the aborted run named by
+// atGeneration: the path is derived from the job id, so a retry uses the SAME
+// path, and an unguarded marker would hand a live checkout to the reclaim pass
+// (#3237).
+func recordAbortedWorktreeReclaimAtGeneration(ctx context.Context, store *db.Store, job db.Job, payload JobPayload, atGeneration int64) error {
 	if !isReadOnlyDelegationWorktree(job.Type, payload) {
-		return
+		return nil
 	}
 	path := strings.TrimSpace(payload.WorktreePath)
 	if path == "" {
-		return
+		return nil
 	}
 	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
-		return
+		return nil
 	}
-	_ = store.AddJobEvent(ctx, db.JobEvent{
+	_, err := store.AddJobEventAtGeneration(ctx, db.JobEvent{
 		JobID:   job.ID,
 		Kind:    "delegation_worktree_cleanup_skipped",
 		Message: fmt.Sprintf("dispatch worktree %s preserved for daemon reclaim: job aborted (%s) before its terminal cleanup ran", path, job.State),
-	})
+	}, atGeneration)
+	return err
 }
 
 const JobEventSupersededStaleHead = "superseded_stale_head"
@@ -405,7 +411,7 @@ func CancelJob(ctx context.Context, store *db.Store, jobID string) (db.Job, erro
 	default:
 		return db.Job{}, fmt.Errorf("job %s is %s; cancel requires queued, running or blocked", job.ID, job.State)
 	}
-	transitioned, err := store.TransitionJobStateWithEvent(ctx, job.ID, job.State, string(JobCancelled), db.JobEvent{
+	transitioned, err := store.TransitionJobStateWithEventAtGeneration(ctx, job.ID, job.State, job.LifecycleGeneration, string(JobCancelled), db.JobEvent{
 		JobID:   job.ID,
 		Kind:    string(JobCancelled),
 		Message: fmt.Sprintf("cancel requested from %s", job.State),
@@ -418,43 +424,44 @@ func CancelJob(ctx context.Context, store *db.Store, jobID string) (db.Job, erro
 		if getErr != nil {
 			return db.Job{}, getErr
 		}
+		if latest.LifecycleGeneration != job.LifecycleGeneration {
+			return db.Job{}, fmt.Errorf("job %s was queued again while it was being cancelled and is %s now; cancel it again if the new run must stop too", latest.ID, latest.State)
+		}
 		return db.Job{}, fmt.Errorf("job %s is %s; cancel requires queued, running or blocked", latest.ID, latest.State)
 	}
-	releaseAbortedJobResources(ctx, store, job, abortCauseCancel)
+	releaseCancelledJobResources(ctx, store, job)
 	return store.GetJob(ctx, job.ID)
 }
 
-// abortCause names why a job is being ended outside its terminal engine path. It
-// exists only so the audit messages keep saying what actually happened: a cancel
-// reads "on cancel", a supersede reads "on supersede", and neither pretends to be
-// the other.
-type abortCause struct {
-	verb string
-	noun string
-}
-
-var (
-	abortCauseCancel    = abortCause{verb: "cancel", noun: "cancellation"}
-	abortCauseSupersede = abortCause{verb: "supersede", noun: "supersession"}
-)
-
-// releaseAbortedJobResources runs the best-effort cleanups a job that dies BEFORE
-// its terminal engine path owes: the resource locks it still holds and its
-// dispatch-time read-only worktree. Every one is swallowed on error, because incidental cleanup must never
-// roll back a successful abort — but skipping them leaks locks that block the next
-// same-repo work, so any path that ends a job outside AdvanceJob has to call this.
-func releaseAbortedJobResources(ctx context.Context, store *db.Store, job db.Job, cause abortCause) {
+// releaseCancelledJobResources runs the best-effort cleanups a job cancelled
+// before its terminal engine path owes: the resource locks it still holds, its
+// review claim and its dispatch-time read-only worktree. Every error is
+// swallowed, because incidental cleanup must never roll back a successful
+// cancel. Every step is bound to the run in job, the row as it was cancelled:
+// a retry can start the next run before these writes land, and what that run
+// took must stay (#3237).
+func releaseCancelledJobResources(ctx context.Context, store *db.Store, job db.Job) {
 	// A stranded runtime-session lock whose deferred release never ran would
 	// otherwise make the next job on that session wait out the full TTL. This only
 	// makes the existing TTL-based reaper release happen sooner: the same brief
 	// same-session window already exists when a long-running job's lock TTL lapses
 	// while its runtime is still in flight, and abandoning the job signals intent.
-	_, _ = store.DeleteResourceLocksByOwner(ctx, job.ID, time.Now().UTC())
-	releaseAbortedJobSideResources(ctx, store, job, cause)
+	_, _, _ = store.ReleaseSupersededJobResourceLocksAtGeneration(ctx, job.ID, job.LifecycleGeneration, time.Now().UTC())
+	payload, err := DecodeJobPayload(job)
+	if err != nil {
+		return
+	}
+	if strings.EqualFold(strings.TrimSpace(job.Type), "review") {
+		purpose := db.ReviewRequestPurpose(payload.ReviewPurpose, payload.PostMergeReview, payload.ReviewPart)
+		if subjectKey, keyErr := db.ReviewRequestSubjectKey(payload.Repo, payload.PullRequest, payload.HeadSHA, purpose); keyErr == nil {
+			_ = store.ReleaseCancelledReviewRequest(ctx, subjectKey, job.ID, job.LifecycleGeneration)
+		}
+	}
+	_ = recordAbortedWorktreeReclaimAtGeneration(ctx, store, job, payload, job.LifecycleGeneration)
 }
 
-// releaseSupersededJobResourcesAtGeneration is releaseAbortedJobResources for a
-// caller that decided one POLL AGO. EVERY step is conditional on the job still
+// releaseSupersededJobResourcesAtGeneration is the cleanup a supersession owes
+// for a decision made one POLL AGO. EVERY step is conditional on the job still
 // being the settled lifecycle named by atGeneration, evaluated inside the write
 // statement that performs it, so generation N's cleanup can never touch what
 // generation N+1 acquired while this pass was mid-flight.
@@ -466,7 +473,7 @@ func releaseAbortedJobResources(ctx context.Context, store *db.Store, job db.Job
 //
 // guarded false means the row moved: the worktree cleanup belongs to the abort
 // of THAT run, and another run owns the row now.
-func releaseSupersededJobResourcesAtGeneration(ctx context.Context, store *db.Store, job db.Job, cause abortCause, atGeneration int64) (bool, error) {
+func releaseSupersededJobResourcesAtGeneration(ctx context.Context, store *db.Store, job db.Job, atGeneration int64) (bool, error) {
 	_, guarded, err := store.ReleaseSupersededJobResourceLocksAtGeneration(ctx, job.ID, atGeneration, time.Now().UTC())
 	if err != nil || !guarded {
 		return false, err
@@ -485,54 +492,10 @@ func releaseSupersededJobResourcesAtGeneration(ctx context.Context, store *db.St
 			return true, err
 		}
 	}
-	// The reclaim marker is the dangerous one to append blind: the worktree path is
-	// derived from the job id, so it is the SAME path a retry is using, and an
-	// unguarded marker hands a live run's checkout to the reclaim pass.
-	if err := recordSupersededReadOnlyWorktreeReclaimAtGeneration(ctx, store, job, payload, atGeneration); err != nil {
+	if err := recordAbortedWorktreeReclaimAtGeneration(ctx, store, job, payload, atGeneration); err != nil {
 		return true, err
 	}
 	return true, nil
-}
-
-// releaseAbortedJobSideResources is the non-resource-lock half of an abort's
-// cleanup for a caller acting on a lifecycle it observed JUST NOW (cancel, kill).
-// Each step carries its own atomic predicate, and no generation anchor is needed
-// because there is no poll-long gap between the decision and these writes.
-func releaseAbortedJobSideResources(ctx context.Context, store *db.Store, job db.Job, cause abortCause) {
-	payload, perr := DecodeJobPayload(job)
-	if perr != nil {
-		return
-	}
-	if cause == abortCauseCancel && strings.EqualFold(strings.TrimSpace(job.Type), "review") {
-		purpose := db.ReviewRequestPurpose(payload.ReviewPurpose, payload.PostMergeReview, payload.ReviewPart)
-		if subjectKey, keyErr := db.ReviewRequestSubjectKey(payload.Repo, payload.PullRequest, payload.HeadSHA, purpose); keyErr == nil {
-			_ = store.ReleaseReviewRequest(ctx, subjectKey, job.ID)
-		}
-	}
-	recordReadOnlyWorktreeReclaimOnAbort(ctx, store, job, payload)
-}
-
-// recordSupersededReadOnlyWorktreeReclaimAtGeneration is the reclaim marker with a
-// lifecycle anchor. The path comes from the payload the superseded run carried;
-// because it is derived from the job id, a retry uses the SAME path, so an
-// unguarded marker would hand a live checkout to the daemon's reclaim pass.
-func recordSupersededReadOnlyWorktreeReclaimAtGeneration(ctx context.Context, store *db.Store, job db.Job, payload JobPayload, atGeneration int64) error {
-	if !isReadOnlyDelegationWorktree(job.Type, payload) {
-		return nil
-	}
-	path := strings.TrimSpace(payload.WorktreePath)
-	if path == "" {
-		return nil
-	}
-	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	_, err := store.AddJobEventAtGeneration(ctx, db.JobEvent{
-		JobID:   job.ID,
-		Kind:    "delegation_worktree_cleanup_skipped",
-		Message: fmt.Sprintf("dispatch worktree %s preserved for daemon reclaim: job aborted (%s) before its terminal cleanup ran", path, job.State),
-	}, atGeneration)
-	return err
 }
 
 func SupersedeStaleHeadJob(ctx context.Context, store *db.Store, jobID string, reason string) (db.Job, bool, error) {
@@ -555,7 +518,7 @@ func SupersedeStaleHeadJob(ctx context.Context, store *db.Store, jobID string, r
 	if job.State == string(JobRunning) && !strings.HasPrefix(reason, "cancel requested from running") {
 		reason = "cancel requested from running: " + reason
 	}
-	transitioned, err := store.TransitionJobStateWithEvent(ctx, job.ID, job.State, string(JobCancelled), db.JobEvent{
+	transitioned, err := store.TransitionJobStateWithEventAtGeneration(ctx, job.ID, job.State, job.LifecycleGeneration, string(JobCancelled), db.JobEvent{
 		JobID:   job.ID,
 		Kind:    JobEventSupersededStaleHead,
 		Message: reason,
@@ -574,7 +537,7 @@ func SupersedeStaleHeadJob(ctx context.Context, store *db.Store, jobID string, r
 	// dispatch-time read-only worktree must not leak it (no-op for the review jobs
 	// this path targets today, which run in a per-PR task worktree, not a #739 seat).
 	if payload, perr := DecodeJobPayload(job); perr == nil {
-		recordReadOnlyWorktreeReclaimOnAbort(ctx, store, job, payload)
+		_ = recordAbortedWorktreeReclaimAtGeneration(ctx, store, job, payload, job.LifecycleGeneration)
 	}
 	updated, err := store.GetJob(ctx, job.ID)
 	return updated, true, err
@@ -909,7 +872,7 @@ func completeSupersedeFinalization(ctx context.Context, store *db.Store, job db.
 	// that performs it, and the error is PROPAGATED: a cleanup that could not be
 	// proven to have run must leave the debt outstanding rather than be recorded
 	// paid, which is how a swallowed SQLITE_BUSY_SNAPSHOT lost cleanup debt before.
-	guarded, cleanupErr := releaseSupersededJobResourcesAtGeneration(ctx, store, current, abortCauseSupersede, generation)
+	guarded, cleanupErr := releaseSupersededJobResourcesAtGeneration(ctx, store, current, generation)
 	if cleanupErr != nil {
 		return cleanupErr
 	}
