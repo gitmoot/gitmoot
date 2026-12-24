@@ -296,6 +296,12 @@ func (w jobWorker) admitRemoteReview(ctx context.Context, job db.Job, payload wo
 			if takeover, err = w.Store.ReplaceReviewRequestJob(ctx, subjectKey, claim.JobID, job.ID, requester, reviewRequestOwner()); err != nil {
 				return false, err
 			}
+			if !takeover {
+				// Another review took the dead holder's place first: name it.
+				if claim, err = w.Store.GetReviewRequest(ctx, subjectKey); err != nil {
+					return false, err
+				}
+			}
 		}
 		if !takeover {
 			return false, newRemoteReviewRefusal(remoteReviewAvoidedDuplicate, fmt.Sprintf("remote review subject %s is already owned by job %s", subjectKey, claim.JobID))

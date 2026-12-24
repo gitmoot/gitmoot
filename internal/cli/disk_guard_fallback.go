@@ -127,16 +127,6 @@ func reviewUploadsSource(worker jobWorker, route reviewChecksRoute, routed bool,
 // the pass's review configuration; nil reads its own.
 func diskGuardReviewBandDispatch(ctx context.Context, worker jobWorker, jobs []db.Job, evaluation diskGuardEvaluation, snapshot *reviewConfigSnapshot) []db.Job {
 	reason := fmt.Sprintf("free space %d bytes is below the review threshold [disk_guard] remote_reviews_below_bytes=%d", evaluation.Usage.FreeBytes, evaluation.Policy.RemoteReviewsBelowBytes)
-	// The retry holds are read once, before routing: a hold that ends while the
-	// pass runs was skipped by the routing step, and reading it again below
-	// would alert that a review is not eligible one pass before it is moved
-	// (#3313).
-	retryHeld := make(map[string]bool)
-	for _, job := range jobs {
-		if queuedJobBlockerHeld(job, time.Now().UTC()) {
-			retryHeld[job.ID] = true
-		}
-	}
 	remote := diskGuardRemoteReviews(ctx, worker, jobs, reason, snapshot)
 	routed := make(map[string]bool, len(remote))
 	paths, pathsErr := diskGuardPaths(worker)
@@ -168,22 +158,15 @@ func diskGuardReviewBandDispatch(ctx context.Context, worker jobWorker, jobs []d
 			// A review inside its retry hold is skipped: the event that set the
 			// hold names the retry time, and claiming the one alert for it would
 			// hide the reason of a later hold that does not end (#3259).
+			// A review with no cause of its own is eligible: the routing step
+			// has alerted what stopped it, or it moves on a later pass (#3313).
 			payload, err := daemonJobPayload(job)
-			if err != nil || retryHeld[job.ID] {
+			if err != nil || queuedJobBlockerHeld(job, time.Now().UTC()) {
 				continue
 			}
 			if cause := diskGuardBandHoldCause(payload, remoteAvailable); cause != nil {
 				diskGuardHoldReview(ctx, worker, job, payload, reason, cause)
-				continue
 			}
-			// Eligible, but its move was refused: the remote budget is full, or
-			// the job changed since the pass read it. Only the first is a wait.
-			if stored, err := worker.Store.GetJob(ctx, job.ID); err != nil || stored.State != job.State ||
-				stored.LifecycleGeneration != job.LifecycleGeneration || stored.Payload != job.Payload {
-				continue
-			}
-			diskGuardAlert(ctx, worker, job, payload, diskGuardReviewHeldEventKind,
-				fmt.Sprintf("cannot run on this host now (%s) and waits for a free place in the remote backend's budget ([remote_exec] cost and concurrency limits). It moves by itself once there is room.", reason))
 		}
 	}
 	out := make([]db.Job, 0, len(jobs))

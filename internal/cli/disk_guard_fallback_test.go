@@ -204,6 +204,40 @@ func TestRetryHoldEndingDuringThePassIsNotReportedAsAHold3313(t *testing.T) {
 	}
 }
 
+// #3313: a remote limit that admits no run at all is named, not promised as a
+// wait that ends by itself.
+func TestReviewUnderAnImpossibleRemoteLimitNamesIt3313(t *testing.T) {
+	for limit, want := range map[string]string{
+		"cost_max_reserved_usd = 0\n":   "no compute-dollar ceiling is set",
+		"cost_max_reserved_usd = 0.5\n": "one run reserves $1.00, more than the whole remote limit of $0.50",
+	} {
+		ctx, store, worker := fallbackFixture(t, 20)
+		paths, err := worker.configPaths()
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := os.ReadFile(paths.ConfigFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		changed := strings.Replace(string(raw), "cost_max_reserved_usd = 100\n", limit, 1)
+		if changed == string(raw) {
+			t.Fatal("the fixture's limit was not found")
+		}
+		if err := os.WriteFile(paths.ConfigFile, []byte(changed), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		queueDiskGuardJob(t, ctx, store, "review", "rev-omp", "review", `,"model":"anthropic/claude-sonnet-5-5","review_requester":"usmle-app"`)
+		if got := pendingIDs(t, ctx, worker); len(got) != 0 {
+			t.Fatalf("pending = %v, want the review held", got)
+		}
+		msgs := messagesTo(t, ctx, store, "usmle-app")
+		if len(msgs) != 1 || !strings.Contains(msgs[0].Body, want) || strings.Contains(msgs[0].Body, "by itself") {
+			t.Fatalf("messages = %+v, want one naming %q", msgs, want)
+		}
+	}
+}
+
 // #3313: a review that may move but finds the remote budget full is told so,
 // not that it is not eligible.
 func TestReviewWaitingForRemoteBudgetSaysSo3313(t *testing.T) {

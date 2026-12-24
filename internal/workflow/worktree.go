@@ -717,7 +717,7 @@ func (e Engine) lastCleanupOutcomeIsSkip(ctx context.Context, jobID string) bool
 //     contention / a force-remove error (cleanupReadOnlyDelegationWorktree now
 //     records a _skipped marker on failure instead of a dead-end _cleanup_failed),
 //     or the job was ABORTED (cancel/kill/supersede) before it ever ran and
-//     recordReadOnlyWorktreeReclaimOnAbort marked its dispatch-allocated worktree.
+//     recordAbortedWorktreeReclaimAtGeneration marked its dispatch-allocated worktree.
 //
 // It re-runs BOTH idempotent, liveness-gated cleanups, so it is a no-op when the
 // owner is still active, when the worktree is already gone, or for a job that
