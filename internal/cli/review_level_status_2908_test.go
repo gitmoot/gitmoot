@@ -362,3 +362,106 @@ func TestReviewLevelSharedHeadJudgesTheShownPullRequest2908(t *testing.T) {
 		t.Fatalf("#8 approved at the head: %+v, want success naming review-of-8", got)
 	}
 }
+
+// #3158, #2992: a status post that failed when the review settled is made up
+// for by a later daemon poll, for every level, and exactly once.
+func TestFailedReviewLevelStatusPostIsRetried3158(t *testing.T) {
+	const head = "0123456789abcdef0123456789abcdef01234567"
+	for _, tc := range []struct{ name, repo, level string }{
+		{"level 3", "gitmoot/gitmoot", ""},
+		{"level 1", "owner/repo", "[repos.\"owner/repo\".review]\nlevel = \"level1_no_review\"\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			gh := &reviewLevelFakeGitHub{files: []github.PullRequestFile{{Filename: "README.md", Patch: "+typo"}}}
+			stubReviewLevel(t, gh, &reviewLevelCountingJudge{})
+			home := t.TempDir()
+			var stdout, stderr bytes.Buffer
+			gh.heads = map[int64]string{7: strings.Repeat("a", 40)}
+			paths, err := pathsFromFlag(home)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(filepath.Dir(paths.ConfigFile), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(paths.ConfigFile, []byte(tc.level), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if code := Run([]string{"review", "level", "--home", home, "--repo", tc.repo, "--pr", "7"}, &stdout, &stderr); code != 0 {
+				t.Fatalf("review level exit %d: %s", code, stderr.String())
+			}
+			gh.heads = nil
+			gh.statuses = nil
+			if err := withStore(home, func(store *db.Store) error {
+				payload, err := json.Marshal(workflow.JobPayload{Repo: tc.repo, PullRequest: 7, HeadSHA: head,
+					Result: &workflow.AgentResult{Decision: "approved", TestsRun: []string{"go test ./..."}}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := store.CreateJob(ctx, db.Job{ID: "review", Agent: "reviewer", Type: "review", State: string(workflow.JobSucceeded), Payload: string(payload)}); err != nil {
+					t.Fatal(err)
+				}
+				engine := workflow.Engine{Store: store, PostReviewLevel: reviewLevelPoster(store, paths.Home)}
+				retry := func() {
+					t.Helper()
+					if err := engine.RetryReviewLevelStatus(ctx, tc.repo, 7, head); err != nil {
+						t.Fatal(err)
+					}
+				}
+				gh.failStatuses = 2
+				if err := (jobWorker{Store: store, ConfigHome: home}).postJobResultComment(ctx, "review", runtime.Agent{}, "", nil); err != nil {
+					t.Fatal(err)
+				}
+				retry()
+				if gh.failStatuses != 0 || len(gh.statuses) != 0 {
+					t.Fatalf("after the settle and one poll: %d failures left, statuses %+v; want both posts tried and refused", gh.failStatuses, gh.statuses)
+				}
+				retry()
+				retry()
+				if len(gh.statuses) != 1 || gh.statuses[0].State != "success" || gh.statuses[0].SHA != head {
+					t.Fatalf("statuses = %+v; want one success at %s", gh.statuses, head)
+				}
+				if got := strings.HasPrefix(gh.statuses[0].Description, "L1 "); got != (tc.level != "") {
+					t.Fatalf("status %q; want level 1 only for the repository set to it", gh.statuses[0].Description)
+				}
+				var kinds []string
+				for _, kind := range eventKinds(t, ctx, store, "review") {
+					if strings.HasPrefix(kind, "review_level_status_") {
+						kinds = append(kinds, kind)
+					}
+				}
+				if got := strings.Join(kinds, " "); got != "review_level_status_failed review_level_status_posted" {
+					t.Fatalf("status events = %q; want one failure and the post that ended it", got)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+// #2992: a carried head of a pull request `review level` never saw still gets
+// its status, because the carry reconciler is the only one who posts it.
+func TestCarriedHeadWithoutRecordedLevelGetsItsStatus2992(t *testing.T) {
+	const head = "0123456789abcdef0123456789abcdef01234567"
+	gh := &reviewLevelFakeGitHub{files: []github.PullRequestFile{{Filename: "README.md", Patch: "+typo"}}}
+	stubReviewLevel(t, gh, &reviewLevelCountingJudge{})
+	home := t.TempDir()
+	if err := withStore(home, func(store *db.Store) error {
+		paths, err := pathsFromFlag(home)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reviewLevelPoster(store, paths.Home)(context.Background(), "gitmoot/gitmoot", 7, head, "") {
+			t.Fatal("the poster reported a failure")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(gh.statuses) != 1 || gh.statuses[0].SHA != head {
+		t.Fatalf("statuses = %+v; want one at %s", gh.statuses, head)
+	}
+}

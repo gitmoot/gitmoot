@@ -672,7 +672,8 @@ func pullRequestEventsRetarget(events []github.IssueEvent) bool {
 
 // reviewLevelPoster re-posts gitmoot/review-level at a head from the store,
 // as a settled review would. The #2977 carried-status reconciler calls it,
-// since no review settles at a carried head. home may be the resolved root or
+// since no review settles at a carried head, and so does the retry of a failed
+// post (#3158). home may be the resolved root or
 // the raw --home; jobWorker takes the raw form (#459).
 func reviewLevelPoster(store *db.Store, home string) func(ctx context.Context, repo string, pullRequest int, head string, jobID string) bool {
 	worker := jobWorker{Store: store, ConfigHome: rawHomeFromResolved(home)}
@@ -681,7 +682,7 @@ func reviewLevelPoster(store *db.Store, home string) func(ctx context.Context, r
 		if err != nil {
 			return true
 		}
-		return worker.refreshReviewLevelStatusAt(ctx, jobID, repository, pullRequest, head)
+		return worker.refreshReviewLevelStatusAt(ctx, jobID, repository, pullRequest, head, true)
 	}
 }
 

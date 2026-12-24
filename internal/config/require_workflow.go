@@ -32,7 +32,7 @@ type requireWorkflowOverride struct {
 }
 
 func (c RequireWorkflowConfig) For(repo string) RequireWorkflowPolicy {
-	repoOverride := c.repos[strings.TrimSpace(repo)]
+	repoOverride, _, _ := repoTable(c.repos, repo)
 	enabledExplicit := c.global.enabled != nil || repoOverride.enabled != nil
 	p := defaultRequireWorkflowPolicy()
 	applyRequireWorkflowOverride(&p, c.global, enabledExplicit)

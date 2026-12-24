@@ -189,9 +189,6 @@ func TestCarryApprovalAllowedOnlyOnAnExplicitRepoOptIn(t *testing.T) {
 		"quoted review key false":     {optIn + "\n[repos.\"jerryfane/efm\".\"review\"]\ncarry_approval_across_base_merge = false\n", "jerryfane/efm"},
 		"quoted opt-in key false":     {optIn + "\"carry_approval_across_base_merge\" = false\n", "jerryfane/efm"},
 		"false in a non-review table": {optIn + "\n[repos.\"jerryfane/efm\"]\ncarry_approval_across_base_merge = false\n", "jerryfane/efm"},
-		// The opt-in is read from the section For reads, so the blocking
-		// severity that judges a carried verdict comes from the same place.
-		"declared under another capitalization": {optIn, "JerryFane/EFM"},
 		// r7: an invalid declaration refuses even when a later line or the
 		// loader's leniency would otherwise hide it.
 		"misplaced global level":           {optIn + "\n[review]\nlevel = \"level3_required\"\n", "jerryfane/efm"},
@@ -216,7 +213,7 @@ func TestCarryApprovalAllowedOnlyOnAnExplicitRepoOptIn(t *testing.T) {
 		"key as a dotted table":   {optIn + "\n[repos.\"jerryfane/other\".review]\ncarry_approval_across_base_merge.enabled = false\n", "jerryfane/efm"},
 		"key in an array element": {optIn + "\n[repos.\"JerryFane/EFM\"]\nreview = [{ carry_approval_across_base_merge = false }]\n", "jerryfane/efm"},
 		// The string closes on a line the loader reads as a comment.
-		"exact-name true only inside a string": {"note = '''\n[repos.\"jerryfane/efm\".review]\ncarry_approval_across_base_merge = true\n# '''\n[repos.\"JerryFane/EFM\".review]\ncarry_approval_across_base_merge = true\n", "jerryfane/efm"},
+		"exact-name true only inside a string": {"note = '''\n[repos.\"jerryfane/efm\".review]\ncarry_approval_across_base_merge = true\n# '''\n[repos.\"other/repo\".review]\ncarry_approval_across_base_merge = true\n", "jerryfane/efm"},
 		// r4: after a table array under repos, a review heading belongs to
 		// an array element.
 		"review table of an array element":   {"[[repos]]\nname = \"x\"\n[repos.\"jerryfane/efm\".review]\ncarry_approval_across_base_merge = true\n", "jerryfane/efm"},

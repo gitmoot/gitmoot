@@ -2,6 +2,7 @@ package config
 
 import (
 	"os"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -49,13 +50,31 @@ func statConfigFile(path string) (configFileStat, time.Time, bool) {
 	}, time.Unix(0, ctime), true
 }
 
+// repoTable is the entry of a loader's [repos."owner/repo"...] tables that
+// applies to repo, with the name it was written under. GitHub repository names
+// are case-insensitive, so another spelling matches when the exact one is not
+// declared; of several such spellings the first in order is used.
+func repoTable[T any](repos map[string]T, repo string) (entry T, name string, ok bool) {
+	repo = strings.TrimSpace(repo)
+	if entry, ok = repos[repo]; ok {
+		return entry, repo, true
+	}
+	for other, candidate := range repos {
+		if strings.EqualFold(strings.TrimSpace(other), repo) && (!ok || other < name) {
+			entry, name, ok = candidate, other, true
+		}
+	}
+	return entry, name, ok
+}
+
 // readConfigFile returns a config file's contents as an immutable string,
 // re-reading the file only when its stat changed (#3073, #3190). The daemon
 // loads several config sections on every worker tick for every repository, and
 // each load used to read the whole file again: on the live fleet that was most
 // of the daemon's allocation. Returning a string lets callers share the cached
 // text without copying or aliasing hazards; a caller that edits the file reads
-// it with os.ReadFile instead.
+// it with os.ReadFile instead. A leading UTF-8 byte order mark is dropped: the
+// line readers would take it for part of the first heading (#3130).
 func readConfigFile(path string) (string, error) {
 	before, changed, ok := statConfigFile(path)
 	if ok {
@@ -71,12 +90,12 @@ func readConfigFile(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	content := string(raw)
+	content := strings.TrimPrefix(string(raw), "\ufeff")
 	if !ok || time.Since(changed) < configFileRacyWindow {
 		return content, nil
 	}
 	// Keep the string only if the file did not change while it was read.
-	if after, _, ok := statConfigFile(path); !ok || after != before || int64(len(content)) != before.size {
+	if after, _, ok := statConfigFile(path); !ok || after != before || int64(len(raw)) != before.size {
 		return content, nil
 	}
 	configFile.Lock()

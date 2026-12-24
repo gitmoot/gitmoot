@@ -514,10 +514,10 @@ a comment or another table never turns it off.
    ```
 
    Set it only for a repository that lands through a path that tests the tree
-   it lands, such as a merge queue or a merge train. Declare it under the
-   repository's name exactly as gitmoot registers it (the same section the
-   rest of that repository's review policy, such as `blocking_severity`, is
-   read from); a `false` wins over a `true`, whether under another
+   it lands, such as a merge queue or a merge train. The name in
+   `[repos."owner/repo".review]` matches in any capitalization, for this and
+   every other review setting, and the exact spelling wins when a file has
+   both; a `false` wins over a `true`, whether under another
    capitalization of the name, earlier in the same section, or in a
    repository's section against the global `true`. The carry is off for
    every repository while the review config has any invalid declaration (a
@@ -562,7 +562,10 @@ a comment or another table never turns it off.
    the same. The daemon re-checks a carried head on every poll and posts the
    status again only when the carry stops or starts counting, so requesting a
    review at that head, a newer objection or opting out turns it back to
-   pending without waiting for a review to settle. The native merge gate,
+   pending without waiting for a review to settle. A `gitmoot/review-level`
+   post that failed when a review settled (`review_level_status_failed` in the
+   run's events) is tried again on every poll while that head is open. The
+   native merge gate,
    `/gitmoot merge` included, never accepts a carried approval: it still asks
    for a review at that head, so a carried head lands through the queue or
    train the opt-in declares, or a person. A review

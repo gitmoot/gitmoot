@@ -390,9 +390,9 @@ func (c ReviewConfig) CarryApprovalAcrossBaseMerge(repo string) bool {
 	if c.carryVeto[strings.ToLower(repo)] {
 		return false
 	}
-	if override, ok := c.repos[repo]; ok && override.carryApprovalAcrossBaseMerge != nil {
+	if override, name, ok := repoTable(c.repos, repo); ok && override.carryApprovalAcrossBaseMerge != nil {
 		// A repository's own true counts only when the parser read it too.
-		return c.carryTrue[repo]
+		return c.carryTrue[name]
 	}
 	return c.globalCarry != nil && *c.globalCarry && c.globalCarryTrue && !c.globalCarryVeto
 }
@@ -659,8 +659,7 @@ const (
 // restrict model switching, and switching anyway would be the wrong way to
 // fail.
 func (c ReviewConfig) ReviewPolicyRefusal(repo string) (string, error) {
-	repo = strings.TrimSpace(repo)
-	override, ok := c.repos[repo]
+	override, repo, ok := repoTable(c.repos, repo)
 	if !ok {
 		return ReviewPolicyRefusalFallback, nil
 	}
@@ -686,8 +685,7 @@ const (
 // or ReviewExecutionAllowed. A declaration that could not be read is an error;
 // callers must refuse that repository's reviews, never treat it as allowed.
 func (c ReviewConfig) ReviewExecution(repo string) (string, error) {
-	repo = strings.TrimSpace(repo)
-	override, ok := c.repos[repo]
+	override, repo, ok := repoTable(c.repos, repo)
 	if !ok {
 		return ReviewExecutionAllowed, nil
 	}
@@ -889,7 +887,7 @@ func (r ReviewChecksRoute) isZero() bool {
 // declared checks routing that cannot be honoured; callers must refuse rather
 // than fall back to a local review the operator opted out of.
 func (c ReviewConfig) ChecksRoute(repo string) (ReviewChecksRoute, error) {
-	override, ok := c.repos[strings.TrimSpace(repo)]
+	override, _, ok := repoTable(c.repos, repo)
 	if !ok {
 		return ReviewChecksRoute{}, nil
 	}
@@ -917,7 +915,7 @@ func (c ReviewConfig) For(repo string) ReviewPolicy {
 	policy := c.Global
 	policy.HighRiskPaths = append([]string(nil), policy.HighRiskPaths...)
 	policy.RemotePurposes = append([]string(nil), policy.RemotePurposes...)
-	override, ok := c.repos[strings.TrimSpace(repo)]
+	override, _, ok := repoTable(c.repos, repo)
 	if ok && override.nativeFanoutEnabled != nil {
 		policy.NativeFanoutEnabled = *override.nativeFanoutEnabled
 	}
@@ -1015,7 +1013,10 @@ func LoadReviewConfig(paths Paths) (ReviewConfig, error) {
 	if file.err != nil && file.lenient != nil {
 		lenientItems = tomlReviewConfigItems(file.lenient)
 	}
-	invalidBackgroundVeto := file.err != nil && (file.lenient == nil || reviewTablesSetKey(lenientItems, backgroundPathsKey))
+	// Where those boundaries exist they decide alone: the line reading below
+	// can lose the review table to a header inside a string (#3119).
+	cfg.carryRefused = reviewTablesSetKey(lenientItems, backgroundPathsKey)
+	invalidBackgroundVeto := file.err != nil && file.lenient == nil
 	// checks_remote_gates = "skip" turns the remote gates off, so a file TOML
 	// rejects never sets it: no reading of a broken file can tell a real
 	// assignment from a sample in a string, a nested key, a duplicate, or a
