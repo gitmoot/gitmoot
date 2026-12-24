@@ -8,6 +8,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 )
 
 func TestLoadAndSaveAgentTypes(t *testing.T) {
@@ -378,8 +379,8 @@ func TestSaveAgentTypeDefaultJobTimeoutMatchesReviewDefault1724(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadAgentTypes: %v", err)
 	}
-	if got := types["fresh-seat"].JobTimeout; got != "3h" {
-		t.Fatalf("fresh-seat default job_timeout = %q, want %q", got, "3h")
+	if got, err := time.ParseDuration(types["fresh-seat"].JobTimeout); err != nil || got != DefaultReviewJobTimeout {
+		t.Fatalf("fresh-seat default job_timeout = %s, err=%v, want %s", got, err, DefaultReviewJobTimeout)
 	}
 	if got := types["custom-seat"].JobTimeout; got != "45m" {
 		t.Fatalf("custom-seat explicit job_timeout = %q, want %q", got, "45m")

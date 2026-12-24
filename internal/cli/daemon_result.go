@@ -118,8 +118,13 @@ type jobTimeoutEvidence struct {
 	SandboxEnd bool
 }
 
-// errSandboxLifetimeOver is the reason of a run its cloud sandbox cut short.
-var errSandboxLifetimeOver = fmt.Errorf("the run reached the end of its cloud sandbox, which lives at most %s; job_timeout cannot extend it", remoteexec.ProviderMaxTTL)
+// wrap names what set the deadline a run died at.
+func (e jobTimeoutEvidence) wrap(cause error) error {
+	if e.SandboxEnd {
+		return fmt.Errorf("the run reached the end of its cloud sandbox, which lives at most %s; job_timeout cannot extend it: %w", remoteexec.ProviderMaxTTL, cause)
+	}
+	return formatJobTimeoutError(e.Timeout, e.Source, e.Agent, cause)
+}
 
 func formatOptionalDuration(d time.Duration) string {
 	if d <= 0 {
@@ -268,11 +273,8 @@ func (w jobWorker) finalizeTimedOutJob(ctx context.Context, job db.Job, payload 
 		DeliveryError:    deliveryError,
 	})
 	reason := fmt.Sprintf("job %s exceeded its run deadline: %v", job.ID, cause)
-	switch {
-	case evidence.SandboxEnd:
-		reason = fmt.Sprintf("job %s: %v", job.ID, errSandboxLifetimeOver)
-	case evidence.Timeout > 0:
-		reason = fmt.Sprintf("job %s: %v", job.ID, formatJobTimeoutError(evidence.Timeout, evidence.Source, evidence.Agent, cause))
+	if evidence.Timeout > 0 {
+		reason = fmt.Sprintf("job %s: %v", job.ID, evidence.wrap(cause))
 	}
 	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()

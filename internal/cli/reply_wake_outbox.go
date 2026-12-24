@@ -1429,17 +1429,6 @@ func wakeExplicitlyMuted(rules []db.EventRule, event events.Event) bool {
 	return !addressed && observerDisabled && !observerEnabled
 }
 
-// wakeKindDeliversWithoutRule names the kinds for which matchingWakeRules
-// delivers an addressed wake even when the role has no rule. A blocked notice
-// is stored as an event; nothing writes a wake of the kind blocked any more.
-func wakeKindDeliversWithoutRule(kind string) bool {
-	switch kind {
-	case db.WakeOutboxKindReply, db.WakeOutboxKindDirective, db.WakeOutboxKindFact, db.WakeOutboxKindEvent, db.WakeOutboxKindBlocked:
-		return true
-	}
-	return false
-}
-
 // An addressed subscription is itself the request for notification. Optional
 // observer rules must not strand the requester's completion notice.
 func matchingWakeRules(rules []db.EventRule, event events.Event) []db.EventRule {

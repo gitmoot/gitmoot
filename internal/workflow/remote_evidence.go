@@ -153,23 +153,26 @@ func parseCheckEntry(entry string) (cmdSig, outcome string, ok bool) {
 	return strings.Join(fields, " "), outcomePart, true
 }
 
-// splitCheckCommandAndOutcome cuts at an arrow when there is one: " (" and "; "
-// can also be part of the command, as in "cd api; go test ./... -> ok".
+// splitCheckCommandAndOutcome cuts at an arrow when there is one, else at the
+// last " (", else at the last "; ". Those two can also be part of the command,
+// as in "cd api; go test ./... (ok)", and an early cut would make different
+// commands look the same.
 func splitCheckCommandAndOutcome(entry string) (cmd, outcome string, found bool) {
-	for _, seps := range [][]string{{" -> ", " => ", " — "}, {" (", "; "}} {
-		bestIdx := -1
-		bestLen := 0
-		for _, sep := range seps {
-			if idx := strings.Index(entry, sep); idx > 0 && (bestIdx < 0 || idx < bestIdx) {
-				bestIdx = idx
-				bestLen = len(sep)
-			}
-		}
-		if bestIdx >= 0 {
-			return strings.TrimSpace(entry[:bestIdx]), strings.TrimSpace(entry[bestIdx+bestLen:]), true
+	at, width := -1, 0
+	for _, sep := range []string{" -> ", " => ", " — "} {
+		if idx := strings.Index(entry, sep); idx > 0 && (at < 0 || idx < at) {
+			at, width = idx, len(sep)
 		}
 	}
-	return "", "", false
+	for _, sep := range []string{" (", "; "} {
+		if at < 0 {
+			at, width = strings.LastIndex(entry, sep), len(sep)
+		}
+	}
+	if at <= 0 {
+		return "", "", false
+	}
+	return strings.TrimSpace(entry[:at]), strings.TrimSpace(entry[at+width:]), true
 }
 
 func outcomeReportsSuccess(outcome string) bool {

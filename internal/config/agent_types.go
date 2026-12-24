@@ -145,7 +145,7 @@ func applyAgentTypeDefaults(entry *AgentType) {
 	}
 	if strings.TrimSpace(entry.JobTimeout) == "" {
 		// Long enough that a new agent type does not abort real jobs (#1724).
-		entry.JobTimeout = strconv.Itoa(int(DefaultReviewJobTimeout.Hours())) + "h"
+		entry.JobTimeout = DefaultReviewJobTimeout.String()
 	}
 }
 

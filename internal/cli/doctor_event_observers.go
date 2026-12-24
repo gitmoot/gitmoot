@@ -168,8 +168,7 @@ func buildEventObserverDoctorCheck(rules []db.EventRule) (doctor.Check, bool) {
 const orgEventRulesDoctorCheckName = "org event rules"
 
 // orgEventRulesDoctorCheck reports configured org roles that lack an enabled
-// wake rule for any org event kind emitted through the wake outbox (#1373,
-// #1363). The root owner role (orgChartRootRole) is deliberately exempt: owner
+// wake rule for escalations (#1373, #1363). The root owner role (orgChartRootRole) is deliberately exempt: owner
 // wakes are delivered via Herdr Gram / coordinator sweep rather than per-role
 // pane event rules (see owner_gram.go and reply_wake_outbox.go).
 func orgEventRulesDoctorCheck(paths config.Paths) (doctor.Check, bool) {
@@ -212,58 +211,34 @@ func orgEventRulesDoctorCheck(paths config.Paths) (doctor.Check, bool) {
 	return buildOrgEventRulesDoctorCheck(roles, rules)
 }
 
+// buildOrgEventRulesDoctorCheck looks for escalation rules only: it is the one
+// kind matchingWakeRules does not deliver to its addressee without a rule.
 func buildOrgEventRulesDoctorCheck(roles []config.OrgRole, rules []db.EventRule) (doctor.Check, bool) {
-	kinds := wakeOutboxDirectedKinds()
-	if len(roles) == 0 || len(kinds) == 0 {
-		return doctor.Check{}, false
-	}
-	covered := make(map[string]map[string]bool)
+	covered := make(map[string]bool)
 	for _, rule := range rules {
-		if !rule.Enabled {
-			continue
+		if rule.Enabled && strings.EqualFold(strings.TrimSpace(rule.OnKind), db.WakeOutboxKindEscalation) {
+			covered[strings.ToLower(strings.TrimSpace(rule.WakeRole))] = true
 		}
-		role := strings.ToLower(strings.TrimSpace(rule.WakeRole))
-		kind := strings.ToLower(strings.TrimSpace(rule.OnKind))
-		if role == "" || kind == "" {
-			continue
-		}
-		if covered[role] == nil {
-			covered[role] = make(map[string]bool)
-		}
-		covered[role][kind] = true
 	}
-	roleNames := make([]string, 0, len(roles))
+	var missing []string
 	for _, role := range roles {
 		name := strings.ToLower(strings.TrimSpace(role.Name))
 		// The owner role is exempt: owner wakes route through Herdr Gram /
 		// coordinator sweep rather than per-role pane event rules.
-		if name == "" || name == orgChartRootRole {
-			continue
-		}
-		roleNames = append(roleNames, name)
-	}
-	sort.Strings(roleNames)
-	var missingParts []string
-	for _, role := range roleNames {
-		var missingKinds []string
-		for _, kind := range kinds {
-			if !wakeKindDeliversWithoutRule(kind) && !covered[role][kind] {
-				missingKinds = append(missingKinds, kind)
-			}
-		}
-		if len(missingKinds) > 0 {
-			missingParts = append(missingParts, fmt.Sprintf("%s (%s)", role, strings.Join(missingKinds, ", ")))
+		if name != "" && name != orgChartRootRole && !covered[name] {
+			missing = append(missing, name)
 		}
 	}
-	if len(missingParts) == 0 {
+	if len(missing) == 0 {
 		return doctor.Check{}, false
 	}
+	sort.Strings(missing)
 	return doctor.Check{
 		Name:     orgEventRulesDoctorCheckName,
 		Required: false,
 		Detail: fmt.Sprintf(
-			"org role(s) missing enabled wake rule(s) (owner exempt: delivered via Gram): %s — run: gitmoot org events rule add --on <kind> --wake <role>",
-			strings.Join(missingParts, "; "),
+			"org role(s) without an enabled wake rule for escalation (owner exempt: delivered via Gram): %s — run: gitmoot org events rule add --on escalation --wake <role>",
+			strings.Join(missing, ", "),
 		),
 	}, true
 }

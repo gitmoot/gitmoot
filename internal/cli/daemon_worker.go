@@ -1417,21 +1417,17 @@ func (w jobWorker) run(ctx context.Context, job db.Job) (returnErr error) {
 		}
 		var markErr error
 		if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
-			sandboxEnd := runDeadline.Equal(sandboxRunDeadline)
-			if sandboxEnd {
-				err = fmt.Errorf("%w: %w", errSandboxLifetimeOver, err)
-			} else {
-				err = formatJobTimeoutError(jobTimeout, timeoutResolution.Source, agent.Name, err)
-			}
-			markErr = w.handleRunJobError(ctx, job.ID, observedJobLifecycle(job), context.DeadlineExceeded, jobTimeoutEvidence{
+			evidence := jobTimeoutEvidence{
 				Deadline: runDeadline,
 				Started:  runStartedAt,
 				Timeout:  jobTimeout,
 				Source:   timeoutResolution.Source,
 				Agent:    agent.Name,
 
-				SandboxEnd: sandboxEnd,
-			})
+				SandboxEnd: runDeadline.Equal(sandboxRunDeadline),
+			}
+			err = evidence.wrap(err)
+			markErr = w.handleRunJobError(ctx, job.ID, observedJobLifecycle(job), context.DeadlineExceeded, evidence)
 		} else {
 			markErr = w.handleRunJobError(ctx, job.ID, observedJobLifecycle(job), err)
 		}

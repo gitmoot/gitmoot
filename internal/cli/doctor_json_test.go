@@ -252,61 +252,37 @@ func TestOrgDirectiveDoneTTLDoctorCheck1387(t *testing.T) {
 }
 
 func TestOrgEventRulesDoctorCheck1373And1363(t *testing.T) {
-	kinds := wakeOutboxDirectedKinds()
 	roles := []config.OrgRole{
 		{Name: "owner", Scope: []string{"*"}},
 		{Name: "worker", Parent: "owner", Scope: []string{"gitmoot/*"}},
 	}
-	fullRulesFor := func(role string, omit string) []db.EventRule {
-		var rules []db.EventRule
-		for _, kind := range kinds {
-			if kind == omit {
-				continue
-			}
-			rules = append(rules, db.EventRule{
-				ID: role + "-" + kind, OnKind: kind, WakeRole: role, Enabled: true,
-			})
+	rule := db.EventRule{ID: "r", OnKind: db.WakeOutboxKindEscalation, WakeRole: "Worker", Enabled: true}
+	if check, warned := buildOrgEventRulesDoctorCheck(roles, []db.EventRule{rule}); warned {
+		t.Fatalf("worker covered: check=%#v, want silent (owner exempt)", check)
+	}
+	disabled, other := rule, rule
+	disabled.Enabled, other.OnKind = false, "reply"
+	for name, rules := range map[string][]db.EventRule{"no rule": nil, "disabled": {disabled}, "other kind": {other}} {
+		check, warned := buildOrgEventRulesDoctorCheck(roles, rules)
+		if !warned || check.OK || check.Required || !strings.Contains(check.Detail, "Gram): worker —") {
+			t.Fatalf("%s: warned=%v check=%#v, want a non-required warning naming worker only", name, warned, check)
 		}
-		return rules
 	}
-	// Owner is exempt even with zero rules; worker with all directed kinds passes.
-	if check, warned := buildOrgEventRulesDoctorCheck(roles, fullRulesFor("worker", "")); warned {
-		t.Fatalf("all non-owner roles covered: warned=%v check=%#v, want silent (owner exempt)", warned, check)
-	}
-	// Dropping a kind for worker warns by name, unless an addressed wake of
-	// that kind goes out without any rule.
-	for _, missingKind := range kinds {
-		t.Run("missing_"+missingKind, func(t *testing.T) {
-			event := events.Event{WakeKind: missingKind, WakeTargetRole: "worker", WakeRecipientRole: "worker", RootID: db.WakeOutboxSourceWorkflowNote + ":1"}
-			switch missingKind {
-			case db.WakeOutboxKindFact:
-				event.RootID = "awaited-fact:1"
-			case db.WakeOutboxKindEvent:
-				event.Type, event.Cause = events.EventJobNeedsAttention, "ask_gate"
-			case db.WakeOutboxKindBlocked:
-				// The producer of blocked notices stores them as events.
-				event.WakeKind, event.Type, event.Cause = db.WakeOutboxKindEvent, events.EventJobBlocked, "blocked_since"
-			}
-			delivered := len(matchingWakeRules(nil, event)) != 0
-			if delivered != wakeKindDeliversWithoutRule(missingKind) {
-				t.Fatalf("a %s wake without a rule: delivered = %t, the check assumes %t", missingKind, delivered, !delivered)
-			}
-			check, warned := buildOrgEventRulesDoctorCheck(roles, fullRulesFor("worker", missingKind))
-			if delivered {
-				if warned {
-					t.Fatalf("drop %s: check=%#v, want silence", missingKind, check)
-				}
-				return
-			}
-			if !warned || check.OK || check.Required {
-				t.Fatalf("drop %s: warned=%v check=%#v, want non-required warning", missingKind, warned, check)
-			}
-			if !strings.Contains(check.Detail, "worker ("+missingKind+")") {
-				t.Fatalf("drop %s: detail=%q, want worker (%s)", missingKind, check.Detail, missingKind)
-			}
-			if strings.Contains(check.Detail, "owner (") {
-				t.Fatalf("drop %s: owner was flagged as missing rules: %q", missingKind, check.Detail)
-			}
-		})
+	// The check looks at no other kind because the rest reach their addressee
+	// without a rule. A blocked notice is stored as an event.
+	for _, event := range []events.Event{
+		{WakeKind: db.WakeOutboxKindReply}, {WakeKind: db.WakeOutboxKindDirective},
+		{WakeKind: db.WakeOutboxKindFact, RootID: "awaited-fact:1"},
+		{WakeKind: db.WakeOutboxKindEvent, Type: events.EventJobNeedsAttention, Cause: "ask_gate"},
+		{WakeKind: db.WakeOutboxKindEvent, Type: events.EventJobBlocked, Cause: "blocked_since"},
+		{WakeKind: db.WakeOutboxKindEscalation},
+	} {
+		event.WakeTargetRole, event.WakeRecipientRole = "worker", "worker"
+		if event.RootID == "" {
+			event.RootID = db.WakeOutboxSourceWorkflowNote + ":1"
+		}
+		if delivered := len(matchingWakeRules(nil, event)) != 0; delivered == (event.WakeKind == db.WakeOutboxKindEscalation) {
+			t.Fatalf("%s wake without a rule: delivered = %t", event.WakeKind, delivered)
+		}
 	}
 }
