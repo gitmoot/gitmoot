@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"slices"
 	"strconv"
 	"strings"
@@ -282,14 +281,11 @@ func (w jobWorker) recordReviewEvidenceInspection(ctx context.Context, jobID str
 		return
 	}
 	defer log.Close()
-	truncated, err := log.Truncated()
-	if err != nil {
+	attempt, truncated, err := log.Since(logStart)
+	if err != nil || attempt.Size() == 0 {
 		return
 	}
-	if truncated {
-		logStart = 0
-	}
-	events, err := transcript.ReadSnapshotEvents(io.NewSectionReader(log, logStart, log.Size()-logStart), translator)
+	events, err := transcript.ReadSnapshotEvents(attempt, translator)
 	if err != nil {
 		return
 	}

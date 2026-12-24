@@ -14,6 +14,7 @@ import (
 
 	"github.com/gitmoot/gitmoot/internal/config"
 	"github.com/gitmoot/gitmoot/internal/db"
+	"github.com/gitmoot/gitmoot/internal/execbackend"
 	"github.com/gitmoot/gitmoot/internal/runtime"
 	"github.com/gitmoot/gitmoot/internal/subprocess"
 	"github.com/gitmoot/gitmoot/internal/transcript"
@@ -166,16 +167,19 @@ func TestEvidenceInspectionReportsNoUnopenedFileOverATranscriptGap3265(t *testin
 		openB   = `{"type":"tool_execution_start","toolCallId":"c2","toolName":"read","args":{"path":"02-b.png"}}` + "\n"
 		gap     = `{"type":"message_en` + "\n" + subprocess.OutputGapNotice + "\n"
 	)
+	a, b, none := []string{"01-a.png"}, []string{"02-b.png"}, []string{}
 	for i, test := range []struct {
-		name, lost, log   string
+		name, lost        string
+		turns             []string
 		opened, notOpened []string
 	}{
-		{"whole", "", session + openA, []string{"01-a.png"}, []string{"02-b.png"}},
-		{"gap", "", session + openA + gap, []string{"01-a.png"}, []string{}},
-		{"log outgrew its bounds", "", session + openA + transcript.JobLogTruncatedMarker, []string{"01-a.png"}, []string{}},
-		{"lost attempt with a gap", session + openB + gap, session + openA, []string{"01-a.png"}, []string{"02-b.png"}},
-		{"repair turn", "", session + openA + openB + session, []string{"01-a.png", "02-b.png"}, []string{}},
-		{"repair turn after a gap", "", session + openA + gap + session, []string{"01-a.png"}, []string{}},
+		{"whole", "", []string{session + openA}, a, b},
+		{"gap", "", []string{session + openA + gap}, a, none},
+		{"lost attempt, then a log past its bounds", session + openB, []string{session + openA + transcript.JobLogTruncatedMarker}, a, none},
+		{"lost attempt with a gap", session + openB + gap, []string{session + openA}, a, b},
+		{"lost attempt, then no capture: nothing recorded", session + openB, []string{""}, nil, nil},
+		{"repair turn", "", []string{session + openA + openB, session}, []string{"01-a.png", "02-b.png"}, none},
+		{"repair turn after a gap", "", []string{session + openA + gap, session}, a, none},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			jobID := fmt.Sprintf("job-%d", i)
@@ -189,11 +193,13 @@ func TestEvidenceInspectionReportsNoUnopenedFileOverATranscriptGap3265(t *testin
 			if err := os.WriteFile(logPath, []byte(test.lost), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			logStart := worker.jobLogSize(jobID)
-			if err := os.WriteFile(logPath, []byte(test.lost+test.log), 0o600); err != nil {
-				t.Fatal(err)
+			adapter := worker.guardRemoteReviewEvidence(&logTurnsAdapter{path: logPath, turns: test.turns}, emptyExecBackend{},
+				&execbackend.Instance{ID: "sandbox"}, jobID, workflow.JobPayload{ReviewEvidence: evidence})
+			for range test.turns {
+				if _, err := adapter.Deliver(ctx, runtime.Agent{Name: "reviewer", Runtime: runtime.OmpRuntime}, runtime.Job{ID: jobID}); err != nil {
+					t.Fatal(err)
+				}
 			}
-			worker.recordReviewEvidenceInspection(ctx, jobID, evidence, runtime.OmpRuntime, logStart)
 			events, err := store.ListJobEvents(ctx, jobID)
 			if err != nil {
 				t.Fatal(err)
@@ -247,6 +253,35 @@ func TestUnopenedEvidenceLeadKeepsTheDecisionInsideTheWakeCut(t *testing.T) {
 		}
 	}
 }
+
+// logTurnsAdapter appends the next of turns to the job log on every delivery.
+type logTurnsAdapter struct {
+	path  string
+	turns []string
+}
+
+func (a *logTurnsAdapter) Deliver(context.Context, runtime.Agent, runtime.Job) (runtime.Result, error) {
+	log, err := os.OpenFile(a.path, os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		return runtime.Result{}, err
+	}
+	defer log.Close()
+	_, err = log.WriteString(a.turns[0])
+	a.turns = a.turns[1:]
+	return runtime.Result{}, err
+}
+
+// emptyExecBackend runs every command successfully with no output, which reads
+// back as the empty pin the fixtures carry.
+type emptyExecBackend struct{ execbackend.ExecutionBackend }
+
+func (emptyExecBackend) Exec(context.Context, *execbackend.Instance, execbackend.Command) (execbackend.Stream, error) {
+	return emptyExecStream{}, nil
+}
+
+type emptyExecStream struct{}
+
+func (emptyExecStream) Wait() (execbackend.ExecResult, error) { return execbackend.ExecResult{}, nil }
 
 type staticDeliveryAdapter struct{}
 
