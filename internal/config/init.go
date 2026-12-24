@@ -114,10 +114,10 @@ artifact_blobs = %q
 # [daemon] is the OPTIONAL warm-reloadable runtime config (issue #577). CLI flags to
 # "daemon start" / "daemon run" remain the initial value; a key here is applied only
 # where the matching flag was NOT passed (flag = override). Its real purpose is WARM
-# RELOAD: send the running daemon SIGHUP (kill -HUP <pid>) and it RE-READS this section
-# (under systemd: "systemctl reload" with ExecReload=/bin/kill -HUP $MAINPID, or
-# "systemctl kill -s HUP --kill-whom=main"; plain "systemctl kill -s HUP" signals every
-# process in the cgroup and kills running agent runtimes)
+# RELOAD: run "gitmoot daemon reload" (sends SIGHUP to the daemon's own PID only) and it
+# RE-READS this section (under systemd: "systemctl reload" with ExecReload=/bin/kill -HUP
+# $MAINPID, or "systemctl kill -s HUP --kill-whom=main"; plain "systemctl kill -s HUP"
+# signals every process in the cgroup and kills running agent runtimes with exit 129)
 # and applies poll/workers/scheduler/idle cadence to the live supervisor WITHOUT a restart — a
 # restart tears down in-flight supervision and re-inherits the launching shell's env,
 # dropping runtime auth (#559). With no [daemon] section behavior is byte-identical.

@@ -175,6 +175,9 @@ func runDoctor(args []string, stdout, stderr io.Writer) int {
 	if check, ok := remoteExecDoctorCheck(paths); ok {
 		checks = append(checks, check)
 	}
+	if check, ok := remoteExecCostWarningDoctorCheck(paths); ok {
+		checks = append(checks, check)
+	}
 	if check, ok := unsupportedAgentRuntimeDoctorCheck(paths); ok {
 		checks = append(checks, check)
 	}
@@ -196,6 +199,12 @@ func runDoctor(args []string, stdout, stderr io.Writer) int {
 		checks = append(checks, check)
 	}
 	if check, ok := eventObserverDoctorCheck(paths); ok {
+		checks = append(checks, check)
+	}
+	if check, ok := orgEventRulesDoctorCheck(paths); ok {
+		checks = append(checks, check)
+	}
+	if check, ok := orgDirectiveDoneTTLDoctorCheck(paths); ok {
 		checks = append(checks, check)
 	}
 	if check, ok := orgRoleActivityDoctorCheck(paths); ok {

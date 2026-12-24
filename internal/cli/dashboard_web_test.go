@@ -1327,8 +1327,8 @@ func TestWebDataSourceAgentConfig(t *testing.T) {
 	if plain.Config == nil {
 		t.Fatalf("plain-agent Config = nil, want a non-nil section")
 	}
-	if plain.Config.JobTimeout != "10m" {
-		t.Fatalf("plain-agent Config defaults = %+v, want run 10m", plain.Config)
+	if plain.Config.JobTimeout != "3h" {
+		t.Fatalf("plain-agent Config defaults = %+v, want run 3h", plain.Config)
 	}
 
 	// Agent(nosection-agent): no config section => nil Config.

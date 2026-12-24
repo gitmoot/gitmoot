@@ -49,7 +49,9 @@ type OrgConfig struct {
 	recycleAfter           time.Duration
 	recycleEnforce         string
 	directiveAckTTL        time.Duration
+	directiveAckTTLSet     bool
 	directiveDoneTTL       time.Duration
+	directiveDoneTTLSet    bool
 	directiveMaxNudges     int
 	notificationStaleAfter time.Duration
 	heldWakeWatcher        string
@@ -93,8 +95,19 @@ func (c OrgConfig) DirectiveAckTTL() time.Duration {
 	return c.directiveAckTTL
 }
 
+// DirectiveAckTTLSet reports whether [org].directive_ack_ttl was explicitly set.
+func (c OrgConfig) DirectiveAckTTLSet() bool {
+	return c.directiveAckTTLSet
+}
+
 func (c OrgConfig) DirectiveDoneTTL() time.Duration {
 	return c.directiveDoneTTL
+}
+
+// DirectiveDoneTTLSet reports whether [org].directive_done_ttl was explicitly
+// set (including explicit "0s" to keep completion reminders off).
+func (c OrgConfig) DirectiveDoneTTLSet() bool {
+	return c.directiveDoneTTLSet
 }
 
 func (c OrgConfig) DirectiveMaxNudges() int {
@@ -357,7 +370,7 @@ func parseOrgContent(content []byte) (OrgConfig, error) {
 				if v <= 0 {
 					return OrgConfig{}, fmt.Errorf("message directive_ack_ttl must be positive")
 				}
-				cfg.directiveAckTTL = v
+				cfg.directiveAckTTL, cfg.directiveAckTTLSet = v, true
 			case "directive_done_ttl":
 				if seenDirectiveDoneTTL {
 					return OrgConfig{}, fmt.Errorf("duplicate [org].directive_done_ttl")
@@ -367,7 +380,7 @@ func parseOrgContent(content []byte) (OrgConfig, error) {
 				if err != nil {
 					return OrgConfig{}, fmt.Errorf("parse [org].directive_done_ttl: %w", err)
 				}
-				cfg.directiveDoneTTL = v
+				cfg.directiveDoneTTL, cfg.directiveDoneTTLSet = v, true
 			case "directive_max_nudges":
 				if seenDirectiveMaxNudges {
 					return OrgConfig{}, fmt.Errorf("duplicate [org].directive_max_nudges")

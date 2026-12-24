@@ -1417,7 +1417,14 @@ func (w jobWorker) run(ctx context.Context, job db.Job) (returnErr error) {
 		}
 		var markErr error
 		if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
-			markErr = w.handleRunJobError(ctx, job.ID, observedJobLifecycle(job), context.DeadlineExceeded, jobTimeoutEvidence{Deadline: runDeadline, Started: runStartedAt})
+			err = formatJobTimeoutError(jobTimeout, timeoutResolution.Source, agent.Name, err)
+			markErr = w.handleRunJobError(ctx, job.ID, observedJobLifecycle(job), context.DeadlineExceeded, jobTimeoutEvidence{
+				Deadline: runDeadline,
+				Started:  runStartedAt,
+				Timeout:  jobTimeout,
+				Source:   timeoutResolution.Source,
+				Agent:    agent.Name,
+			})
 		} else {
 			markErr = w.handleRunJobError(ctx, job.ID, observedJobLifecycle(job), err)
 		}

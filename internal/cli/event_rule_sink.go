@@ -376,8 +376,44 @@ func (s *eventRuleSink) addressBlockedEvent(ctx context.Context, event events.Ev
 // subscription. So the job's own attribution is re-read, and the fallback runs
 // only when the job has no requester, no lead, and no resolvable PR owner.
 func (s *eventRuleSink) addressUnownedVerdictEvent(ctx context.Context, event events.Event) events.Event {
-	if event.Cause != events.EventCauseReviewVerdict || s.store == nil ||
-		strings.TrimSpace(event.WakeTargetRole) != "" || len(event.WakeTargetRoles) > 0 {
+	if event.Cause != events.EventCauseReviewVerdict || s.store == nil {
+		return event
+	}
+	cfg, cfgOK := s.loadOrgConfig()
+	roleInOrg := func(name string) bool {
+		name = workflow.NormalizeActingOrgRole(name)
+		if name == "" {
+			return false
+		}
+		_, ok := cfg.Role(name)
+		return ok
+	}
+	// #1896: ResolvePullRequestOwner can fall back to an implementing agent's
+	// name that is not an org role at all. When an org chart is configured,
+	// drop unregistered verdict targets so no wake goes to a non-role name and
+	// the existing "no owner" fallback can run.
+	strippedUnregistered := false
+	if cfgOK && cfg.Enabled() {
+		if strings.TrimSpace(event.WakeTargetRole) != "" && !roleInOrg(event.WakeTargetRole) {
+			event.WakeTargetRole = ""
+			strippedUnregistered = true
+		}
+		if len(event.WakeTargetRoles) > 0 {
+			filtered := make([]string, 0, len(event.WakeTargetRoles))
+			for _, role := range event.WakeTargetRoles {
+				if roleInOrg(role) {
+					filtered = append(filtered, role)
+				} else if strings.TrimSpace(role) != "" {
+					strippedUnregistered = true
+				}
+			}
+			event.WakeTargetRoles = filtered
+		}
+		if strings.TrimSpace(event.WakeTargetRole) == "" && len(event.WakeTargetRoles) > 0 {
+			event.WakeTargetRole = event.WakeTargetRoles[0]
+		}
+	}
+	if strings.TrimSpace(event.WakeTargetRole) != "" || len(event.WakeTargetRoles) > 0 {
 		return event
 	}
 	job, err := s.store.GetJob(ctx, event.JobID)
@@ -385,8 +421,28 @@ func (s *eventRuleSink) addressUnownedVerdictEvent(ctx context.Context, event ev
 		return event
 	}
 	payload, err := daemonJobPayload(job)
-	if err != nil || workflow.NormalizeActingOrgRole(payload.ActingOrgRole) != "" ||
-		workflow.NormalizeActingOrgRole(payload.LeadAgent) != "" {
+	if err != nil {
+		return event
+	}
+	hasRole := func(name string) bool {
+		if cfgOK && cfg.Enabled() {
+			return roleInOrg(name)
+		}
+		return workflow.NormalizeActingOrgRole(name) != ""
+	}
+	if hasRole(payload.ActingOrgRole) {
+		return event
+	}
+	if hasRole(payload.LeadAgent) {
+		if strippedUnregistered {
+			lead := workflow.NormalizeActingOrgRole(payload.LeadAgent)
+			subscribed, subErr := s.store.HasReviewSubscription(ctx, lead, payload.Repo, payload.PullRequest,
+				payload.HeadSHA, db.ReviewRequestPurpose(payload.ReviewPurpose, payload.PostMergeReview, payload.ReviewPart))
+			if subErr == nil && !subscribed {
+				event.WakeTargetRole = lead
+				event.WakeTargetRoles = []string{lead}
+			}
+		}
 		return event
 	}
 	prOwner, err := s.store.ResolvePullRequestOwner(ctx, payload.Repo, payload.PullRequest, payload.TaskID)
@@ -401,11 +457,10 @@ func (s *eventRuleSink) addressUnownedVerdictEvent(ctx context.Context, event ev
 		}
 		return event
 	}
-	if workflow.NormalizeActingOrgRole(prOwner) != "" {
+	if hasRole(prOwner) {
 		return event
 	}
-	cfg, ok := s.loadOrgConfig()
-	if !ok {
+	if !cfgOK {
 		return event
 	}
 	owner := resolveRepoOrgOwner(loadOrgRoster(ctx, s.store, cfg), cfg, event.Repo).Owner
@@ -683,7 +738,7 @@ func classifyEventRuleKinds(event events.Event) []string {
 		switch event.Cause {
 		case "escalation", "role_quota_unavailable":
 			return []string{"escalation"}
-		case "ask_gate":
+		case "ask_gate", repoCheckoutMissingCause:
 			return []string{"attention"}
 		}
 	case events.EventOrgInputPending:

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 
 	"github.com/gitmoot/gitmoot/internal/config"
 	"github.com/gitmoot/gitmoot/internal/doctor"
@@ -76,5 +77,42 @@ func remoteExecDoctorCheck(paths config.Paths) (doctor.Check, bool) {
 		Name:     remoteExecDoctorCheckName,
 		Required: true,
 		Detail:   fmt.Sprintf("invalid [remote_exec] configuration: %v", err),
+	}, true
+}
+
+const remoteExecCostDoctorCheckName = "remote exec cost"
+
+// remoteExecCostWarningDoctorCheck warns when cost_per_hour_usd is set and
+// cost_per_attempt_usd is below (job_timeout_max + runtimeLeaseTeardownGrace)
+// * cost_per_hour_usd (#2144). This is a non-blocking warning so operators can
+// still lower limits on purpose to hold reviews.
+func remoteExecCostWarningDoctorCheck(paths config.Paths) (doctor.Check, bool) {
+	cfg, err := config.LoadRemoteExecConfig(paths)
+	if err != nil {
+		return doctor.Check{}, false
+	}
+	daemonCfg, err := config.LoadDaemonRuntimeConfig(paths)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return doctor.Check{}, false
+	}
+	_, jobTimeoutMax := daemonCfg.JobTimeoutPolicy()
+	maxLifetime := jobTimeoutMax + runtimeLeaseTeardownGrace
+
+	var warnings []string
+	if msg, short := cfg.ExecBackendCost.AttemptReservationShortfall(maxLifetime); short {
+		warnings = append(warnings, msg)
+	}
+	if cfg.AnySandbox != nil {
+		if msg, short := cfg.AnySandbox.Cost.AttemptReservationShortfall(maxLifetime); short {
+			warnings = append(warnings, msg)
+		}
+	}
+	if len(warnings) == 0 {
+		return doctor.Check{}, false
+	}
+	return doctor.Check{
+		Name:     remoteExecCostDoctorCheckName,
+		Required: false,
+		Detail:   strings.Join(warnings, "; "),
 	}, true
 }

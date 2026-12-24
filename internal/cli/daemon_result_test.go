@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -178,4 +179,67 @@ func observedJobLifecycleForTest(t *testing.T, store *db.Store, jobID string) jo
 		t.Fatalf("GetJob(%s) returned error: %v", jobID, err)
 	}
 	return observedJobLifecycle(job)
+}
+
+func TestFinalizeTimedOutJobNamesJobTimeoutSetting1724(t *testing.T) {
+	ctx := context.Background()
+	store := daemonWorkerStore(t)
+	seedDaemonWorkerRepo(t, store, "owner/repo", t.TempDir())
+	seedDaemonWorkerAgent(t, store, "audit", runtime.ShellRuntime, "", []string{"ask"}, "owner/repo")
+	enqueueDaemonWorkerJob(t, store, workflow.JobRequest{
+		ID: "job-timeout-named", Agent: "audit", Action: "ask", Repo: "owner/repo",
+		Branch: "main", JobTimeout: "2s",
+	})
+	job, err := store.GetJob(ctx, "job-timeout-named")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stdout bytes.Buffer
+	worker := defaultJobWorker(store, &stdout)
+	worker.CheckoutValidator = func(context.Context, db.Job, workflow.JobPayload, runtime.Agent) (string, error) {
+		return t.TempDir(), nil
+	}
+	worker.AdapterFactory = func(runtime.Agent, string) (workflow.DeliveryAdapter, error) {
+		return deadlineBlockingAdapter{}, nil
+	}
+	if err := worker.run(ctx, job); err != nil {
+		t.Fatalf("worker.run returned error: %v", err)
+	}
+	stored, err := store.GetJob(ctx, job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload, err := daemonJobPayload(stored)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if payload.Result == nil || !strings.Contains(payload.Result.Summary, "job_timeout=2s") {
+		t.Fatalf("result summary = %+v, want job_timeout=2s", payload.Result)
+	}
+	events, err := store.ListJobEvents(ctx, job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var timeoutMsg string
+	for _, ev := range events {
+		if ev.Kind == "job_timeout" {
+			timeoutMsg = ev.Message
+		}
+	}
+	if !strings.Contains(timeoutMsg, `"job_timeout":"2s"`) {
+		t.Fatalf("job_timeout event = %q, want job_timeout value", timeoutMsg)
+	}
+	if !strings.Contains(stdout.String(), "job_timeout=2s") {
+		t.Fatalf("worker stdout = %q, want job_timeout=2s", stdout.String())
+	}
+	// Foreground ask timeout path also names job_timeout and its value.
+	expiredCtx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	askErr := foregroundAskTimeoutError(expiredCtx, 3*time.Minute, context.DeadlineExceeded)
+	if askErr == nil || !strings.Contains(askErr.Error(), "job_timeout=3m0s") {
+		t.Fatalf("foregroundAskTimeoutError = %v, want job_timeout=3m0s", askErr)
+	}
+	if got := foregroundAskTimeoutError(context.Background(), 3*time.Minute, nil); got != nil {
+		t.Fatalf("foregroundAskTimeoutError(nil) = %v, want nil", got)
+	}
 }

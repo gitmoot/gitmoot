@@ -362,3 +362,26 @@ func TestSaveAgentTypePreservesTheOriginalWhenTheWriteIsCutShort(t *testing.T) {
 		t.Errorf("config no longer parses after a failed write: %v", err)
 	}
 }
+
+func TestSaveAgentTypeDefaultJobTimeoutMatchesReviewDefault1724(t *testing.T) {
+	paths := PathsForHome(t.TempDir())
+	if err := Initialize(paths); err != nil {
+		t.Fatalf("Initialize returned error: %v", err)
+	}
+	if err := SaveAgentType(paths, AgentType{Name: "fresh-seat", Runtime: "omp"}); err != nil {
+		t.Fatalf("SaveAgentType(fresh-seat): %v", err)
+	}
+	if err := SaveAgentType(paths, AgentType{Name: "custom-seat", Runtime: "omp", JobTimeout: "45m"}); err != nil {
+		t.Fatalf("SaveAgentType(custom-seat): %v", err)
+	}
+	types, err := LoadAgentTypes(paths)
+	if err != nil {
+		t.Fatalf("LoadAgentTypes: %v", err)
+	}
+	if got := types["fresh-seat"].JobTimeout; got != "3h" {
+		t.Fatalf("fresh-seat default job_timeout = %q, want %q", got, "3h")
+	}
+	if got := types["custom-seat"].JobTimeout; got != "45m" {
+		t.Fatalf("custom-seat explicit job_timeout = %q, want %q", got, "45m")
+	}
+}

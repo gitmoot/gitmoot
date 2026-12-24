@@ -164,7 +164,15 @@ Its attempts are ledgered and reconciled under the provider name `anysandbox`,
 apart from E2B's. Sandboxes live at most one hour, as on E2B; whether the
 backing cloud honours timeout extensions depends on that cloud. Workspaces
 refuse the provider, and `--evidence-manifest` stays E2B-only. `gitmoot
-doctor` preflights a declared section, key file included.
+doctor` preflights a declared section, key file included, and warns (without
+refusing the config) when `cost_per_hour_usd > 0` and `cost_per_attempt_usd`
+is below `(job_timeout_max + 2m) * cost_per_hour_usd`.
+
+`gitmoot doctor` also warns when:
+- `[org].directive_ack_ttl` is set while `[org].directive_done_ttl` is unset (completion reminders are off; set `directive_done_ttl = "0s"` explicitly to silence).
+- Any non-`owner` org role is missing an enabled wake rule for `blocked` or `escalation`. Replies, directives, awaited facts and event notices reach the role they are addressed to without a rule. The `owner` role is exempt because owner wakes are delivered via Herdr Gram / coordinator sweep rather than per-role pane event rules.
+
+Newly created agent types default to `job_timeout = "3h"` (matching `DefaultReviewJobTimeout`), and deadline-exceeded failures name `job_timeout` and its configured value.
 
 A repository routed to AnySandbox can also name which cloud behind it to try
 first:

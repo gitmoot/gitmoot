@@ -1,6 +1,7 @@
 package workflow
 
 import (
+	"path"
 	"regexp"
 	"strings"
 )
@@ -47,8 +48,8 @@ func ApplyRemoteChecksEvidenceCeiling(result *AgentResult) (string, bool) {
 		return "", false
 	}
 	reason := ""
-	for _, entry := range result.TestsRun {
-		if missingToolchain.MatchString(entry) {
+	for i, entry := range result.TestsRun {
+		if missingToolchain.MatchString(entry) && !recoveredByLaterCheck(entry, result.TestsRun[i+1:]) {
 			reason = "tests_run reports a missing toolchain: " + strings.TrimSpace(entry)
 			break
 		}
@@ -76,4 +77,104 @@ func ApplyRemoteChecksEvidenceCeiling(result *AgentResult) (string, bool) {
 	// a verdict intake lowered is restored if a P0 or P1 is open again.
 	restoreVerdictSeverity(result)
 	return reason, true
+}
+
+var (
+	outcomeSuccess = regexp.MustCompile(`(?i)\b(?:ok|pass(?:ed|ing)?|succeed(?:ed)?|success|clean)\b|\b(?:exit(?: code| status)?|rc|status)\s*[=:]?\s*0\b`)
+	outcomeFailure = regexp.MustCompile(`(?i)\bfail(?:ed|ing|ure|s)?\b|\berror(?:s)?\b|\bpanic\b|\btimed?\s*out\b|\b(?:exit(?: code| status)?|rc|status)\s*[=:]?\s*[1-9]\d*\b`)
+	zeroFailCount  = regexp.MustCompile(`(?i)\b0\s+(?:fail(?:ed|ures?|s)?|errors?)\b`)
+)
+
+// recoveredByLaterCheck reports whether a missing-toolchain entry is followed
+// by a later local entry in tests_run that successfully executed the exact
+// same check (#2465). Anything unclear — missing command signature, different
+// check, CI-verified record, missing or failing outcome — stays unrecovered.
+func recoveredByLaterCheck(failedEntry string, laterEntries []string) bool {
+	if IsCIVerifiedEntry(failedEntry) {
+		return false
+	}
+	failedCmd, _, ok := parseCheckEntry(failedEntry)
+	if !ok {
+		return false
+	}
+	for _, later := range laterEntries {
+		if IsCIVerifiedEntry(later) || missingToolchain.MatchString(later) || !entryClaimsExecution(later) {
+			continue
+		}
+		laterCmd, outcome, ok := parseCheckEntry(later)
+		if !ok || laterCmd != failedCmd {
+			continue
+		}
+		if outcomeReportsSuccess(outcome) {
+			return true
+		}
+	}
+	return false
+}
+
+// parseCheckEntry splits a tests_run entry into a normalized command signature
+// (executable basename plus arguments, skipping PATH=... prefixes) and its
+// outcome text. Entries without a clear command-to-outcome boundary or whose
+// command portion itself contains a missing-toolchain message return ok=false.
+func parseCheckEntry(entry string) (cmdSig, outcome string, ok bool) {
+	trimmed := strings.TrimSpace(entry)
+	if trimmed == "" {
+		return "", "", false
+	}
+	cmdPart, outcomePart, found := splitCheckCommandAndOutcome(trimmed)
+	if !found || missingToolchain.MatchString(cmdPart) {
+		return "", "", false
+	}
+	cmdPart = strings.TrimSpace(strings.Trim(cmdPart, "`"))
+	fields := strings.Fields(cmdPart)
+	// Drop leading PATH=... overrides so "PATH=/usr/local/go/bin:$PATH go test ..."
+	// matches "go test ..."; keep other env vars as part of the check identity.
+	for len(fields) > 0 && strings.HasPrefix(fields[0], "PATH=") {
+		fields = fields[1:]
+	}
+	// Find the executable token (first token without '=').
+	exeIdx := -1
+	for i, f := range fields {
+		if !strings.Contains(f, "=") {
+			exeIdx = i
+			break
+		}
+	}
+	// Require an executable plus at least one argument/subcommand so bare words
+	// or prose cannot match as a check identity.
+	if exeIdx < 0 || exeIdx+1 >= len(fields) {
+		return "", "", false
+	}
+	exe := strings.Trim(fields[exeIdx], "`\"'")
+	if exe == "" || strings.ContainsAny(exe, ":;()[]{}<>") {
+		return "", "", false
+	}
+	fields[exeIdx] = path.Base(exe)
+	return strings.Join(fields, " "), outcomePart, true
+}
+
+func splitCheckCommandAndOutcome(entry string) (cmd, outcome string, found bool) {
+	bestIdx := -1
+	bestLen := 0
+	for _, sep := range []string{" -> ", " => ", " — ", " (", "; "} {
+		if idx := strings.Index(entry, sep); idx > 0 && (bestIdx < 0 || idx < bestIdx) {
+			bestIdx = idx
+			bestLen = len(sep)
+		}
+	}
+	if bestIdx < 0 {
+		return "", "", false
+	}
+	return strings.TrimSpace(entry[:bestIdx]), strings.TrimSpace(entry[bestIdx+bestLen:]), true
+}
+
+func outcomeReportsSuccess(outcome string) bool {
+	if strings.TrimSpace(outcome) == "" {
+		return false
+	}
+	cleaned := zeroFailCount.ReplaceAllString(outcome, "")
+	if outcomeFailure.MatchString(cleaned) {
+		return false
+	}
+	return outcomeSuccess.MatchString(cleaned)
 }

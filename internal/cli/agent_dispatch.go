@@ -1539,7 +1539,7 @@ func foregroundAskTimeoutError(runCtx context.Context, jobTimeout time.Duration,
 		return nil
 	}
 	if jobTimeout > 0 && errors.Is(runCtx.Err(), context.DeadlineExceeded) {
-		return fmt.Errorf("ask timed out after %s; re-run with --background", jobTimeout)
+		return fmt.Errorf("ask timed out after job_timeout=%s; re-run with --background", jobTimeout)
 	}
 	return err
 }

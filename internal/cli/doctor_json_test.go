@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -12,6 +13,7 @@ import (
 	"github.com/gitmoot/gitmoot/internal/config"
 	"github.com/gitmoot/gitmoot/internal/db"
 	"github.com/gitmoot/gitmoot/internal/db/dbtest"
+	"github.com/gitmoot/gitmoot/internal/events"
 )
 
 // TestDoctorJSONOutput pins the fix for "gitmoot doctor --json advertised but
@@ -214,4 +216,94 @@ func doctorJSONCheckByName(checks []map[string]any, name string) (map[string]any
 		}
 	}
 	return nil, false
+}
+
+func TestOrgDirectiveDoneTTLDoctorCheck1387(t *testing.T) {
+	writeCfg := func(t *testing.T, fields string) config.Paths {
+		t.Helper()
+		paths := config.PathsForHome(t.TempDir())
+		if err := os.MkdirAll(filepath.Dir(paths.ConfigFile), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		body := "[org]\n" + fields + "[org.roles.\"owner\"]\nscope=[\"*\"]\n"
+		if err := os.WriteFile(paths.ConfigFile, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return paths
+	}
+	// Silent when directive_ack_ttl is not set.
+	if check, ok := orgDirectiveDoneTTLDoctorCheck(writeCfg(t, "")); ok {
+		t.Fatalf("ack unset: got check %#v, want silent", check)
+	}
+	// Warns in one line when directive_ack_ttl is set and directive_done_ttl is unset.
+	check, ok := orgDirectiveDoneTTLDoctorCheck(writeCfg(t, "directive_ack_ttl = \"10m\"\n"))
+	if !ok || check.OK || check.Required {
+		t.Fatalf("ack set, done unset: ok=%v check=%#v, want non-required warning", ok, check)
+	}
+	if strings.Contains(check.Detail, "\n") || !strings.Contains(check.Detail, "directive_done_ttl") || !strings.Contains(check.Detail, "off") {
+		t.Fatalf("detail = %q, want one-line warning that directive_done_ttl reminder is off", check.Detail)
+	}
+	// Silent when directive_done_ttl is explicitly "0s" or positive.
+	for _, done := range []string{"0s", "1h"} {
+		if check, ok := orgDirectiveDoneTTLDoctorCheck(writeCfg(t, "directive_ack_ttl = \"10m\"\ndirective_done_ttl = \""+done+"\"\n")); ok {
+			t.Fatalf("done=%s: got check %#v, want silent", done, check)
+		}
+	}
+}
+
+func TestOrgEventRulesDoctorCheck1373And1363(t *testing.T) {
+	kinds := wakeOutboxDirectedKinds()
+	roles := []config.OrgRole{
+		{Name: "owner", Scope: []string{"*"}},
+		{Name: "worker", Parent: "owner", Scope: []string{"gitmoot/*"}},
+	}
+	fullRulesFor := func(role string, omit string) []db.EventRule {
+		var rules []db.EventRule
+		for _, kind := range kinds {
+			if kind == omit {
+				continue
+			}
+			rules = append(rules, db.EventRule{
+				ID: role + "-" + kind, OnKind: kind, WakeRole: role, Enabled: true,
+			})
+		}
+		return rules
+	}
+	// Owner is exempt even with zero rules; worker with all directed kinds passes.
+	if check, warned := buildOrgEventRulesDoctorCheck(roles, fullRulesFor("worker", "")); warned {
+		t.Fatalf("all non-owner roles covered: warned=%v check=%#v, want silent (owner exempt)", warned, check)
+	}
+	// Dropping a kind for worker warns by name, unless an addressed wake of
+	// that kind goes out without any rule.
+	for _, missingKind := range kinds {
+		t.Run("missing_"+missingKind, func(t *testing.T) {
+			event := events.Event{WakeKind: missingKind, WakeTargetRole: "worker", WakeRecipientRole: "worker", RootID: db.WakeOutboxSourceWorkflowNote + ":1"}
+			switch missingKind {
+			case db.WakeOutboxKindFact:
+				event.RootID = "awaited-fact:1"
+			case db.WakeOutboxKindEvent:
+				event.Type, event.Cause = events.EventJobNeedsAttention, "ask_gate"
+			}
+			delivered := len(matchingWakeRules(nil, event)) != 0
+			if delivered != wakeKindDeliversWithoutRule(missingKind) {
+				t.Fatalf("a %s wake without a rule: delivered = %t, the check assumes %t", missingKind, delivered, !delivered)
+			}
+			check, warned := buildOrgEventRulesDoctorCheck(roles, fullRulesFor("worker", missingKind))
+			if delivered {
+				if warned {
+					t.Fatalf("drop %s: check=%#v, want silence", missingKind, check)
+				}
+				return
+			}
+			if !warned || check.OK || check.Required {
+				t.Fatalf("drop %s: warned=%v check=%#v, want non-required warning", missingKind, warned, check)
+			}
+			if !strings.Contains(check.Detail, "worker ("+missingKind+")") {
+				t.Fatalf("drop %s: detail=%q, want worker (%s)", missingKind, check.Detail, missingKind)
+			}
+			if strings.Contains(check.Detail, "owner (") {
+				t.Fatalf("drop %s: owner was flagged as missing rules: %q", missingKind, check.Detail)
+			}
+		})
+	}
 }

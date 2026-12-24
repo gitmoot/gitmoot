@@ -366,6 +366,26 @@ func TestDashboardCommsPageUsesDashboardShellAndFlowLayout(t *testing.T) {
 	})
 }
 
+func TestDashboardCommsMessagePaneScrollCSS1345(t *testing.T) {
+	recorder := httptest.NewRecorder()
+	newDashboardWebHandler(&webDataSource{}).ServeHTTP(
+		recorder, httptest.NewRequest(http.MethodGet, "/comms", nil),
+	)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("GET /comms status=%d", recorder.Code)
+	}
+	body := recorder.Body.String()
+	if !strings.Contains(body, ".workspace{flex:1;display:grid;grid-template-columns:minmax(260px,340px) minmax(0,1fr);grid-template-rows:minmax(0,1fr);min-height:0;overflow:hidden}") {
+		t.Fatalf("GET /comms missing grid-template-rows:minmax(0,1fr) on .workspace")
+	}
+	if !strings.Contains(body, ".messages{flex:1;min-height:0;overflow-y:auto;") {
+		t.Fatalf("GET /comms missing min-height:0;overflow-y:auto on .messages")
+	}
+	if strings.Contains(body, "scroll-behavior:smooth") {
+		t.Fatalf("GET /comms still sets scroll-behavior:smooth on .messages")
+	}
+}
+
 func TestDashboardCommsSidebarMatchesManifest(t *testing.T) {
 	recorder := httptest.NewRecorder()
 	newDashboardWebHandler(&webDataSource{}).ServeHTTP(
