@@ -529,7 +529,7 @@ a comment or another table never turns it off.
    table, dotted path, array element or table array), so a broken config never carries. The
    declarations are also decoded by that parser, so quoted or escaped keys,
    inline tables and `#` inside strings cannot hide a `false`; the opt-in
-   needs a `true` under the exact registered name (or in `[review]`) in both readings. Turning the opt-in off also revokes carries
+   needs a `true` in the section that applies (or in `[review]`) in both readings. Turning the opt-in off also revokes carries
    already recorded. The carry runs when the daemon's PR watcher
    sees the new head of a same-repository pull request (fork pull requests
    never carry: the watcher's per-head steps skip a head branch outside the

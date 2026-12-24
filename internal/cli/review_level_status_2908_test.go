@@ -256,7 +256,7 @@ func TestReviewLevelPosterReportsAFailedFirstPostAtANewHead2977(t *testing.T) {
 	}
 	gh.heads = map[int64]string{7: merged}
 	if err := withStore(home, func(store *db.Store) error {
-		post := reviewLevelPoster(store, home)
+		post := reviewLevelPoster(store, home, reviewLevelCarried)
 		posted := len(gh.statuses)
 		gh.failStatuses = 1
 		if post(context.Background(), "gitmoot/gitmoot", 7, merged, "review-approved") {
@@ -402,7 +402,7 @@ func TestFailedReviewLevelStatusPostIsRetried3158(t *testing.T) {
 				if err := store.CreateJob(ctx, db.Job{ID: "review", Agent: "reviewer", Type: "review", State: string(workflow.JobSucceeded), Payload: string(payload)}); err != nil {
 					t.Fatal(err)
 				}
-				engine := workflow.Engine{Store: store, PostReviewLevel: reviewLevelPoster(store, paths.Home)}
+				engine := workflow.Engine{Store: store, RetryReviewLevel: reviewLevelPoster(store, paths.Home, reviewLevelRetried)}
 				retry := func() {
 					t.Helper()
 					if err := engine.RetryReviewLevelStatus(ctx, tc.repo, 7, head); err != nil {
@@ -442,6 +442,42 @@ func TestFailedReviewLevelStatusPostIsRetried3158(t *testing.T) {
 	}
 }
 
+// A failure recorded because the level log was unreadable does not make the
+// retry classify a pull request that `review level` never saw; it ends.
+func TestRetriedStatusOfAnUnclassifiedPullRequestPostsNothing3158(t *testing.T) {
+	const head = "0123456789abcdef0123456789abcdef01234567"
+	ctx := context.Background()
+	gh := &reviewLevelFakeGitHub{files: []github.PullRequestFile{{Filename: "README.md", Patch: "+typo"}}}
+	stubReviewLevel(t, gh, &reviewLevelCountingJudge{})
+	home := t.TempDir()
+	if err := withStore(home, func(store *db.Store) error {
+		paths, err := pathsFromFlag(home)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.CreateJob(ctx, db.Job{ID: "review", Agent: "reviewer", Type: "review", State: string(workflow.JobSucceeded),
+			Payload: `{"repo":"gitmoot/gitmoot","pull_request":7,"head_sha":"` + head + `"}`}); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.RecordReviewLevelStatus(ctx, "review", "read recorded review levels: unreadable"); err != nil {
+			t.Fatal(err)
+		}
+		engine := workflow.Engine{Store: store, RetryReviewLevel: reviewLevelPoster(store, paths.Home, reviewLevelRetried)}
+		if err := engine.RetryReviewLevelStatus(ctx, "gitmoot/gitmoot", 7, head); err != nil {
+			t.Fatal(err)
+		}
+		if len(gh.statuses) != 0 {
+			t.Fatalf("statuses = %+v; want none", gh.statuses)
+		}
+		if job, err := store.OutstandingReviewLevelStatusFailure(ctx, "gitmoot/gitmoot", 7, head); err != nil || job != "" {
+			t.Fatalf("outstanding failure = %q, %v; want none left to retry", job, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // #2992: a carried head of a pull request `review level` never saw still gets
 // its status, because the carry reconciler is the only one who posts it.
 func TestCarriedHeadWithoutRecordedLevelGetsItsStatus2992(t *testing.T) {
@@ -454,7 +490,7 @@ func TestCarriedHeadWithoutRecordedLevelGetsItsStatus2992(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !reviewLevelPoster(store, paths.Home)(context.Background(), "gitmoot/gitmoot", 7, head, "") {
+		if !reviewLevelPoster(store, paths.Home, reviewLevelCarried)(context.Background(), "gitmoot/gitmoot", 7, head, "") {
 			t.Fatal("the poster reported a failure")
 		}
 		return nil

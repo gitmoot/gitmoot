@@ -374,7 +374,7 @@ type ReviewConfig struct {
 // (a field error, a misplaced level, a line that assigns nothing, a file the
 // TOML parser rejects, or the key declared in any other shape than a boolean
 // under a repository's review table or [review]) never carries. The line loader and the
-// TOML parser must both read a true under the exact name: the parser decodes
+// TOML parser must both read a true in the section that applies: the parser decodes
 // what the loader cannot (escapes, quoted keys, inline tables, strings
 // holding `#`). The global key follows the same rules under [review].
 func (c ReviewConfig) CarryApprovalAcrossBaseMerge(repo string) bool {
@@ -466,7 +466,7 @@ func parseCarryDeclarations(doc *tomledit.Document) (carryTrue, carryVeto map[st
 		case value == "false" && global:
 			globalVeto = true
 		case value == "false":
-			carryVeto[strings.ToLower(key[1])] = true
+			carryVeto[strings.ToLower(strings.TrimSpace(key[1]))] = true
 		case value == "true" && plain && global:
 			globalTrue = true
 		case value == "true" && plain:
@@ -569,9 +569,8 @@ func ReviewConfigErrorsOnlyBlockingSeverity(err error) bool {
 // is not a field error (an unreadable or malformed file). The loader keeps
 // every other field as parsed and falls back per failed field, so a typo in a
 // field the caller does not read, or in another repository's section, must
-// not fail the caller's work (#3048). A section counts under the same key For
-// resolves its values by, so an error is applicable exactly where a valid
-// value would apply (#3145).
+// not fail the caller's work (#3048). A section counts under any
+// capitalization of the repository's name, as For resolves its values (#3145).
 func ReviewConfigErrorAffectsField(err error, repo, field string) bool {
 	affects := false
 	var visit func(error)
@@ -580,7 +579,7 @@ func ReviewConfigErrorAffectsField(err error, repo, field string) bool {
 			return
 		}
 		if fieldErr, ok := current.(*reviewConfigFieldError); ok {
-			if fieldErr.field == field && (fieldErr.repo == "" || fieldErr.repo == strings.TrimSpace(repo)) {
+			if fieldErr.field == field && (fieldErr.repo == "" || strings.EqualFold(strings.TrimSpace(fieldErr.repo), strings.TrimSpace(repo))) {
 				affects = true
 			}
 			return

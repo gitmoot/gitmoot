@@ -316,14 +316,14 @@ func (m *CarriedStatusMemo) noteRecord(repo string, pullRequest int, head string
 // API quota does not leave a settled review's status stale (#3158). A head
 // without an outstanding failure costs one lookup.
 func (e Engine) RetryReviewLevelStatus(ctx context.Context, repo string, pullRequest int, headSHA string) error {
-	if e.PostReviewLevel == nil || e.Store == nil {
+	if e.RetryReviewLevel == nil || e.Store == nil {
 		return nil
 	}
 	jobID, err := e.Store.OutstandingReviewLevelStatusFailure(ctx, repo, pullRequest, headSHA)
 	if err != nil || jobID == "" {
 		return err
 	}
-	e.PostReviewLevel(ctx, repo, pullRequest, headSHA, jobID)
+	e.RetryReviewLevel(ctx, repo, pullRequest, headSHA, jobID)
 	return nil
 }
 

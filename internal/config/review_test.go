@@ -590,10 +590,10 @@ remote_require_ci_green = maybe
 	if !ReviewConfigErrorAffectsField(repoErr, "owner/sensitive", "remote_require_ci_green") {
 		t.Fatalf("owner/sensitive's remote_require_ci_green error does not affect it: %v", repoErr)
 	}
-	// For applies [repos."owner/sensitive".review] to that key only, so its
-	// error does not apply to another spelling either (#3145).
-	if ReviewConfigErrorAffectsField(repoErr, "Owner/Sensitive", "remote_require_ci_green") {
-		t.Fatalf("an error in a section For does not apply to Owner/Sensitive affects it: %v", repoErr)
+	// For applies [repos."owner/sensitive".review] to every spelling of the
+	// name, so its error applies there too (#3145).
+	if !ReviewConfigErrorAffectsField(repoErr, "Owner/Sensitive", "remote_require_ci_green") {
+		t.Fatalf("an error in the section For applies to Owner/Sensitive does not affect it: %v", repoErr)
 	}
 	_, severityErr := LoadReviewConfig(writeReviewConfig(t, `[repos."owner/sensitive".review]
 blocking_severity = "critical"

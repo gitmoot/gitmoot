@@ -42,11 +42,21 @@ blocking_severity = "P0"
 	}
 }
 
+func TestRepoConcurrencyIgnoresNameCase(t *testing.T) {
+	list := []RepoConcurrency{{Repo: "Owner/Repo", MaxParallel: 2}, {Repo: "a/B", MaxParallel: 3}, {Repo: "a/b", MaxParallel: 4}}
+	for repo, want := range map[string]int{"owner/repo": 2, "a/b": 4, "a/B": 3, "A/B": 3} {
+		if got, ok := RepoConcurrencyFor(list, repo); !ok || got.MaxParallel != want {
+			t.Errorf("RepoConcurrencyFor(%q) = %+v, %v; want max_parallel %d", repo, got, ok, want)
+		}
+	}
+}
+
 func TestCarryIsRefusedForEverySpellingOfADoubt(t *testing.T) {
 	const optIn = "[review]\ncarry_approval_across_base_merge = true\n"
 	for name, body := range map[string]string{
 		"an escaped false under a padded name (#2997)": optIn + "[repos.\"owner/repo\".review]\nblocking_severity = \"P1\"\n" +
 			"[repos.\"owner/repo \".review]\n\"carry_approval\\u005facross_base_merge\" = false\n",
+		"an inline false under a padded name (#2997)": optIn + "[repos.\"owner/repo \"]\nreview = { carry_approval_across_base_merge = false }\n",
 		"background_paths that disagree by case (#3119)": optIn + "[repos.\"owner/repo\".review]\nbackground_paths = [\"docs/**\"]\n" +
 			"[repos.\"Owner/Repo\".review]\nbackground_paths = [\"**\"]\n",
 		"background_paths after a header inside a string, invalid file (#3119)": optIn +

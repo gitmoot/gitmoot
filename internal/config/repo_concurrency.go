@@ -102,12 +102,18 @@ func RepoConcurrencyFor(list []RepoConcurrency, repo string) (RepoConcurrency, b
 	if repo == "" {
 		return RepoConcurrency{}, false
 	}
+	// As repoTable: the exact spelling, else the first other capitalization.
+	var found RepoConcurrency
+	ok := false
 	for _, entry := range list {
 		if entry.Repo == repo {
 			return entry, true
 		}
+		if strings.EqualFold(strings.TrimSpace(entry.Repo), repo) && (!ok || entry.Repo < found.Repo) {
+			found, ok = entry, true
+		}
 	}
-	return RepoConcurrency{}, false
+	return found, ok
 }
 
 // parseRepoConcurrencySection extracts the "owner/repo" from a section of the

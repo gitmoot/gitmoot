@@ -2881,7 +2881,7 @@ const (
 func (s *Store) RecordReviewLevelStatus(ctx context.Context, jobID string, failure string) error {
 	kind, wantOutstanding := JobEventReviewLevelStatusFailed, false
 	if failure == "" {
-		kind, failure, wantOutstanding = JobEventReviewLevelStatusPosted, "the review-level status was posted after an earlier failure", true
+		kind, failure, wantOutstanding = JobEventReviewLevelStatusPosted, "the earlier review-level status failure is settled: posted now, or nothing to post", true
 	}
 	_, err := s.db.ExecContext(ctx, `INSERT INTO job_events(job_id, kind, message)
 		SELECT ?, ?, ?

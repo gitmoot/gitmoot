@@ -425,9 +425,6 @@ func (d Daemon) PollOnce(ctx context.Context) error {
 				if err := d.Workflow.ReconcileCarriedApprovalStatus(ctx, d.Repo.FullName(), int(pull.Number), pull.BaseRef, pull.HeadSHA); err != nil && firstErr == nil {
 					firstErr = err
 				}
-				if err := d.Workflow.RetryReviewLevelStatus(ctx, d.Repo.FullName(), int(pull.Number), pull.HeadSHA); err != nil && firstErr == nil {
-					firstErr = err
-				}
 			}
 			// Change routing and merge eligibility are independent. A retained stale
 			// review can keep routing "changed" after its job is terminal, while a
@@ -444,6 +441,12 @@ func (d Daemon) PollOnce(ctx context.Context) error {
 				// its last pending reason would stay visible until the next poll
 				// (#3233). A head still ready costs two local reads.
 				d.ensureMergeGateStatus(ctx, pull)
+			}
+		}
+		// Keyed on repository, number and head only, so a fork's head counts too.
+		if d.Workflow != nil {
+			if err := d.Workflow.RetryReviewLevelStatus(ctx, d.Repo.FullName(), int(pull.Number), pull.HeadSHA); err != nil && firstErr == nil {
+				firstErr = err
 			}
 		}
 		long, recorded := threads[pull.Number]
