@@ -54,13 +54,12 @@ func (o remoteProviderRetryOutcome) trail() string {
 // installs, and reports what it left.
 func runRemoteReviewAgainstProvider(t *testing.T, configure func(*remoteLifecycleHarness, *db.Store)) remoteProviderRetryOutcome {
 	t.Helper()
-	return runRemoteReviewAgainstProviderWith(t, configure, nil, nil)
+	return runRemoteReviewAgainstProviderWith(t, configure, nil)
 }
 
 // runRemoteReviewAgainstProviderWith is runRemoteReviewAgainstProvider with
-// extra config appended (given the fake control-plane URL) and the review
-// request adjusted before it is enqueued; nil leaves either as is.
-func runRemoteReviewAgainstProviderWith(t *testing.T, configure func(*remoteLifecycleHarness, *db.Store), extraConfig func(controlURL string) string, adjust func(*workflow.JobRequest)) remoteProviderRetryOutcome {
+// extra config appended (given the fake control-plane URL); nil leaves it as is.
+func runRemoteReviewAgainstProviderWith(t *testing.T, configure func(*remoteLifecycleHarness, *db.Store), extraConfig func(controlURL string) string) remoteProviderRetryOutcome {
 	t.Helper()
 	previous := remoteProviderRetryBackoffs
 	remoteProviderRetryBackoffs = []time.Duration{time.Millisecond, time.Millisecond}
@@ -100,9 +99,6 @@ func runRemoteReviewAgainstProviderWith(t *testing.T, configure func(*remoteLife
 		Repo: repo, PullRequest: 2680, HeadSHA: head, Branch: "feature",
 		ReviewPurpose: db.DefaultReviewPurpose, Instructions: "review it",
 		ExecBackend: &remote,
-	}
-	if adjust != nil {
-		adjust(&request)
 	}
 	job, err := workflow.NewMailbox(store).Enqueue(ctx, request)
 	if err != nil {

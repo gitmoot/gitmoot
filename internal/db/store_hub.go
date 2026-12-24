@@ -217,48 +217,21 @@ func (s *Store) ClaimHubWakeBatches(ctx context.Context, batches [][]int64, at t
 	if len(ids) == 0 {
 		return false, errors.New("hub wake claim requires at least one id")
 	}
-	query, args, err := wakeOutboxIDUpdate(`
-UPDATE wake_outbox
-SET state = 'attempted', coalesced_into = NULL, attempt_count = attempt_count + 1,
-	attempted_at = ?, finished_at = NULL, last_error = '', updated_at = ?
-WHERE state = 'pending' AND id IN (`, ids, at)
-	if err != nil {
-		return false, err
-	}
-	writeCtx, cancel := s.durableWriteContext(ctx, 2)
-	defer cancel()
-	tx, err := s.db.BeginTx(writeCtx, nil)
-	if err != nil {
-		return false, err
-	}
-	defer func() { _ = tx.Rollback() }()
-	result, err := tx.ExecContext(writeCtx, query, args...)
-	if err != nil {
-		return false, err
-	}
-	affected, err := result.RowsAffected()
-	if err != nil {
-		return false, err
-	}
-	if affected != int64(len(ids)) {
-		return false, tx.Rollback()
-	}
-	for _, batch := range batches {
-		if len(batch) < 2 {
-			continue
+	return s.claimWakeOutboxIDs(ctx, ids, at, func(writeCtx context.Context, tx *sql.Tx) error {
+		for _, batch := range batches {
+			if len(batch) < 2 {
+				continue
+			}
+			query, args, err := wakeOutboxIDUpdateStamps(`UPDATE wake_outbox SET coalesced_into = ? WHERE id IN (`, batch[1:], at, 0, strconv.FormatInt(batch[0], 10))
+			if err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(writeCtx, query, args...); err != nil {
+				return err
+			}
 		}
-		query, args, err := wakeOutboxIDUpdateStamps(`UPDATE wake_outbox SET coalesced_into = ? WHERE id IN (`, batch[1:], at, 0, strconv.FormatInt(batch[0], 10))
-		if err != nil {
-			return false, err
-		}
-		if _, err := tx.ExecContext(writeCtx, query, args...); err != nil {
-			return false, err
-		}
-	}
-	if err := tx.Commit(); err != nil {
-		return false, err
-	}
-	return true, nil
+		return nil
+	})
 }
 
 // FinishHubWakeAttempt records a remote client's outcome for exactly the

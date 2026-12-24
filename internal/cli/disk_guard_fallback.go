@@ -108,6 +108,18 @@ func diskGuardAlert(ctx context.Context, worker jobWorker, job db.Job, payload w
 	}
 }
 
+// reviewUploadsSource reports whether a review runs from an uploaded copy of
+// its source, on the repository's checks route when routed, else on the
+// backend the job itself carries. A sandboxd review runs from a local
+// worktree; only E2B and AnySandbox take it off this disk.
+func reviewUploadsSource(worker jobWorker, route reviewChecksRoute, routed bool, job db.Job, payload workflow.JobPayload) bool {
+	if routed {
+		return !config.IsSandboxdProvider(route.Provider)
+	}
+	backend, cfg, err := worker.resolveExecutionBackendForJob(job, payload)
+	return err == nil && backend == execbackend.Remote && !config.IsSandboxdProvider(cfg.Provider)
+}
+
 // diskGuardReviewBandDispatch handles free space below remote_reviews_below_bytes
 // but above the dispatch floor: reviews move to the remote backend or wait
 // (with an alert), and every other job dispatches as normal. jobs is one
@@ -128,16 +140,7 @@ func diskGuardReviewBandDispatch(ctx context.Context, worker jobWorker, jobs []d
 			diskGuardHoldReview(ctx, worker, job, payload, reason, err)
 			continue
 		}
-		// A sandboxd review runs from a local worktree; E2B and AnySandbox
-		// upload the source, so only they take the review off this disk.
-		uploads := false
-		if checksRouted {
-			uploads = !config.IsSandboxdProvider(route.Provider)
-		} else {
-			backend, cfg, err := worker.resolveExecutionBackendForJob(job, payload)
-			uploads = err == nil && backend == execbackend.Remote && !config.IsSandboxdProvider(cfg.Provider)
-		}
-		if !uploads {
+		if !reviewUploadsSource(worker, route, checksRouted, job, payload) {
 			diskGuardHoldReview(ctx, worker, job, payload, reason, fmt.Errorf("warning-band reviews require E2B or AnySandbox; the frozen or repository checks route selects another backend"))
 			continue
 		}

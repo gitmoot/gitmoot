@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"os/signal"
 	"runtime"
 	"strconv"
 	"strings"
@@ -191,20 +190,14 @@ func SuperviseNoExecution(self string, childArgs []string) (int, error) {
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	cmd.ExtraFiles = []*os.File{childEnd} // becomes NoExecutionChildFD
 	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
+	relay, stop := catchRelayedSignals()
+	defer stop()
 	if err := cmd.Start(); err != nil {
 		childEnd.Close()
 		return 1, fmt.Errorf("start no-execution child: %w", err)
 	}
 	childEnd.Close()
-
-	signals := make(chan os.Signal, 4)
-	signal.Notify(signals, relayedSignals...)
-	defer signal.Stop(signals)
-	go func() {
-		for sig := range signals {
-			_ = cmd.Process.Signal(sig)
-		}
-	}()
+	relay(func(sig os.Signal) { _ = cmd.Process.Signal(sig) })
 
 	listener, recvErr := receiveFD(int(parentEnd.Fd()))
 	if recvErr == nil {

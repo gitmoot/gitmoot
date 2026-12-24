@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/gitmoot/gitmoot/internal/runtime"
@@ -35,7 +36,7 @@ func TestMailboxRunDoesNotRecordAKillForAnOmpThatExitedZero(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
 			dir := t.TempDir()
-			script := "#!/bin/sh\nn=$(cat \"" + filepath.Join(dir, "calls") + "\" 2>/dev/null || echo 0)\nn=$((n+1))\necho $n > \"" + filepath.Join(dir, "calls") + "\"\n"
+			script := "#!/bin/sh\nn=$(cat calls 2>/dev/null || echo 0)\nn=$((n+1))\necho $n > calls\n"
 			for i, stream := range tc.streams {
 				script += "if [ $n -eq " + strconv.Itoa(i+1) + " ]; then\ncat <<'EOF'\n" + stream + "EOF\nexit 0\nfi\n"
 			}
@@ -51,8 +52,10 @@ func TestMailboxRunDoesNotRecordAKillForAnOmpThatExitedZero(t *testing.T) {
 				t.Fatal(err)
 			}
 			agent := runtime.Agent{Name: "reviewer", Role: "reviewer", Runtime: runtime.OmpRuntime}
-			if _, err := mailbox.Run(ctx, "omp-exit-zero", agent, runtime.OmpAdapter{Runner: subprocess.ExecRunner{}}); err == nil {
+			if _, err := mailbox.Run(ctx, "omp-exit-zero", agent, runtime.OmpAdapter{Dir: dir, Runner: subprocess.ExecRunner{}}); err == nil {
 				t.Fatal("Run succeeded; want the failed turn to fail the delivery")
+			} else if !strings.HasSuffix(err.Error(), "exit status 131") {
+				t.Fatalf("Run error = %q; want suffix %q so the text fallback is exercised", err.Error(), "exit status 131")
 			}
 			calls, err := os.ReadFile(filepath.Join(dir, "calls"))
 			if err != nil || string(calls) != strconv.Itoa(len(tc.streams))+"\n" {

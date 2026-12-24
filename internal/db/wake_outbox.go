@@ -863,6 +863,10 @@ func (s *Store) ClaimWakeOutbox(ctx context.Context, surviving int64, coalesced 
 	ids := make([]int64, 0, len(coalesced)+1)
 	ids = append(ids, surviving)
 	ids = append(ids, coalesced...)
+	return s.claimWakeOutboxIDs(ctx, ids, at, nil)
+}
+
+func (s *Store) claimWakeOutboxIDs(ctx context.Context, ids []int64, at time.Time, after func(context.Context, *sql.Tx) error) (bool, error) {
 	query, args, err := wakeOutboxIDUpdate(`
 UPDATE wake_outbox
 SET state = 'attempted', coalesced_into = NULL, attempt_count = attempt_count + 1,
@@ -890,6 +894,11 @@ WHERE state = 'pending' AND id IN (`, ids, at)
 	}
 	if affected != int64(len(ids)) {
 		return false, tx.Rollback()
+	}
+	if after != nil {
+		if err := after(writeCtx, tx); err != nil {
+			return false, err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return false, err

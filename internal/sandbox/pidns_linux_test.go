@@ -3,6 +3,7 @@
 package sandbox
 
 import (
+	"errors"
 	"io"
 	"os"
 	"os/exec"
@@ -143,8 +144,14 @@ func TestSandboxExecSIGKILLEndsTheNamespaceE2E(t *testing.T) {
 	if len(pids) != 1 {
 		t.Fatalf("seat runtime pids = %v, want exactly one", pids)
 	}
-	_ = seat.Process.Kill()
-	_ = seat.Wait()
+	if err := seat.Process.Kill(); err != nil {
+		t.Fatalf("SIGKILL host sandbox-exec: %v", err)
+	}
+	waitErr := seat.Wait()
+	var exitErr *exec.ExitError
+	if !errors.As(waitErr, &exitErr) || exitErr.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
+		t.Fatalf("host sandbox-exec wait = %v, want SIGKILL", waitErr)
+	}
 	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); {
 		if len(processesRunning(t, cmdline)) == 0 {
 			return

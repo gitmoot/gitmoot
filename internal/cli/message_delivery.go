@@ -236,7 +236,9 @@ func noticeStalledSeatWakes(
 			continue
 		}
 		entry := stalled[seat]
+		var stampedIDs []int64
 		body := func(stamped []int64) string {
+			stampedIDs = stamped
 			return seatWakeStallNoticeBody(role.Name, stamped, entry.wait, entry.reason)
 		}
 		sent, err := notifier.SendSeatWakeStallNotice(ctx, entry.ids, parent, body, now)
@@ -246,7 +248,7 @@ func noticeStalledSeatWakes(
 		}
 		if sent {
 			slog.Warn("seat wake stalled; parent notified", "role", role.Name, "parent", parent,
-				"wake_outbox_rows", entry.ids, "waited", entry.wait.Truncate(time.Second).String(), "reason", entry.reason)
+				"wake_outbox_rows", stampedIDs, "waited", entry.wait.Truncate(time.Second).String(), "reason", entry.reason)
 		}
 	}
 }
@@ -378,8 +380,9 @@ func messageOrgLoader(home string) func() (config.OrgConfig, error) {
 }
 
 // noticeDeferredMessages tells each sender, once, that a message it sent is
-// still undelivered and why (#2574), so nobody types into a recipient's pane
-// by hand; the [org] held_wake_watcher, if set, gets a copy (#3136).
+// still undelivered and why (#2574), so the sender can ask the recipient's
+// coordinator to check a stuck pane if time-sensitive; the [org]
+// held_wake_watcher, if set, gets a copy (#3136).
 // It issues no read of its own: it filters the drain's pending projection in
 // memory, reads the org registry only when some row is owed a notice, and
 // writes once per owed row. reasons overrides a row's projected last_error

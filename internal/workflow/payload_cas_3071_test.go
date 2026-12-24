@@ -359,6 +359,53 @@ func TestMailboxMalformedAndResultCheckWritesPreserveConcurrentField3071(t *test
 	})
 }
 
+// A runner that loses the queued job to another one must not wipe the crash
+// report the winner stored (#3192), whether it lost the job during its own
+// reset (the first run here) or before it read the job (the second).
+func TestLosingRunKeepsTheWinnersFailureDiagnostics3192(t *testing.T) {
+	ctx := context.Background()
+	store := openTestStore(t)
+	mailbox := Mailbox{store: store}
+	const jobID = "job-lost-claim"
+	if _, err := mailbox.Enqueue(ctx, JobRequest{ID: jobID, Agent: "worker", Action: "ask", Repo: "acme/widget"}); err != nil {
+		t.Fatal(err)
+	}
+	storeDiagnostics := func(tail string) {
+		if err := mailbox.modifyPayload(ctx, jobID, func(p *JobPayload) {
+			p.FailureDiagnostics = &FailureDiagnostics{Phase: "delivery", StderrTail: tail}
+		}); err != nil {
+			t.Error(err)
+		}
+	}
+	storeDiagnostics("PREVIOUS-RUN")
+
+	var fired atomic.Bool
+	store.SetBeforeJobPayloadWriteForTest(func(string) {
+		if !fired.CompareAndSwap(false, true) {
+			return
+		}
+		if _, err := store.TransitionJobState(ctx, jobID, string(JobQueued), string(JobRunning)); err != nil {
+			t.Error(err)
+		}
+		storeDiagnostics("WINNER")
+	})
+	defer store.SetBeforeJobPayloadWriteForTest(nil)
+
+	agent := runtime.Agent{Name: "worker", Role: "worker", Runtime: runtime.ShellRuntime}
+	for _, lost := range []string{"during the reset", "before the read"} {
+		if _, err := mailbox.Run(ctx, jobID, agent, stubDeliverAdapter3071{}); err == nil || !strings.Contains(err.Error(), "not queued") {
+			t.Fatalf("lost %s: Run = %v, want the lost claim refused", lost, err)
+		}
+		after, err := store.GetJob(ctx, jobID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(after.Payload, "WINNER") {
+			t.Fatalf("lost %s: the losing run wiped the winner's crash report: %s", lost, after.Payload)
+		}
+	}
+}
+
 // A retried job's terminal failure must not carry the previous run's crash
 // report (#806). The run saves re-apply only their own fields (#3071), so the
 // per-run reset has to reach the store on its own.

@@ -156,22 +156,6 @@ func TestFreshSpaceAdmissionCountsTheRepositoryChecksRoute(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// A checks route to e2b is valid only with the E2B key configured.
-	key := filepath.Join(t.TempDir(), "e2b-key")
-	if err := os.WriteFile(key, []byte("isolated-test-key"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	configured, err := os.ReadFile(paths.ConfigFile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	withKey := strings.Replace(string(configured), "\n[remote_exec]\n", fmt.Sprintf("\n[remote_exec]\ne2b_api_key_file = %q\n", key), 1)
-	if withKey == string(configured) {
-		t.Fatal("fixture has no [remote_exec] table to configure")
-	}
-	if err := os.WriteFile(paths.ConfigFile, []byte(withKey), 0o600); err != nil {
-		t.Fatal(err)
-	}
 	appendConfig(t, paths, fmt.Sprintf("\n[janitor_capacity]\nenabled = true\nexecutable = \"/usr/local/bin/janitor\"\nreview_admission = \"fresh_space\"\npolicy_hash = %q\n", janitorTestPolicyHash))
 	const free = 15_000_000_000
 	replaceDiskGuardMeasurement(t, func(string) (diskFilesystemUsage, error) {
@@ -223,7 +207,11 @@ func diskGuardRemoteFixture(t *testing.T, remoteReviews bool, maxConcurrent int)
 	if remoteReviews {
 		warningBytes = 20_000_000_000
 	}
-	fmt.Fprintf(f, "\n[disk_guard]\nmin_free_bytes = 10000000000\nmin_free_percent = 0\nremote_reviews = %t\nremote_reviews_below_bytes = %d\n\n[remote_exec]\nbackend = \"local\"\ncost_max_reserved_usd = 100\ncost_per_attempt_usd = 1\ncost_max_concurrent = %d\n", remoteReviews, warningBytes, maxConcurrent)
+	key := filepath.Join(t.TempDir(), "e2b-key")
+	if err := os.WriteFile(key, []byte("isolated-test-key"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fmt.Fprintf(f, "\n[disk_guard]\nmin_free_bytes = 10000000000\nmin_free_percent = 0\nremote_reviews = %t\nremote_reviews_below_bytes = %d\n\n[remote_exec]\nbackend = \"local\"\ne2b_api_key_file = %q\ncost_max_reserved_usd = 100\ncost_per_attempt_usd = 1\ncost_max_concurrent = %d\n", remoteReviews, warningBytes, key, maxConcurrent)
 	if err := f.Close(); err != nil {
 		t.Fatal(err)
 	}

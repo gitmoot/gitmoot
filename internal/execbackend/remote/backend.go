@@ -1083,11 +1083,6 @@ func uploadInParts(ctx context.Context, envd *e2b.Envd, home, destination string
 		}
 		parts = append(parts, strings.TrimPrefix(part, prefix))
 	}
-	// The lookahead reads the source outside any request, so a cancellation
-	// that arrived while it waited is honored here, not lost.
-	if err := ctx.Err(); err != nil {
-		return err
-	}
 	args := append([]string{"-c", verifyUploadScript, "gitmoot-upload", relative, hex.EncodeToString(digest.Sum(nil))}, parts...)
 	if result, err := runEnvd(ctx, envd, e2b.StartRequest{Name: "sh", Args: args, Dir: path.Clean(home), MaxOutputBytes: 1024}); err != nil {
 		if detail := strings.TrimSpace(result.Stderr); detail != "" {

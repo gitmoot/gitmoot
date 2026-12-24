@@ -19,7 +19,7 @@ const (
 	// install Go: E2B does not apply a template's own ENV/PATH at run time, so
 	// without it every remote review of a Go repository starts with
 	// "go: not found" (#3036).
-	remoteOmpRuntimePATH = execbackend.RuntimeMaterialDir + "/bin:/usr/local/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+	remoteOmpRuntimePATH = execbackend.RuntimeMaterialDir + "/bin:" + workspaceBasePATH
 )
 
 // remoteOmpForwarder terminates plain loopback HTTP from omp and forwards it to

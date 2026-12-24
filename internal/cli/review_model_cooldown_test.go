@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -9,8 +10,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gitmoot/gitmoot/internal/config"
 	"github.com/gitmoot/gitmoot/internal/runtime"
 	"github.com/gitmoot/gitmoot/internal/workflow"
+	_ "modernc.org/sqlite"
 )
 
 // #3013: a runtime_quota on one review cools its model down for the whole
@@ -105,5 +108,53 @@ func TestNextReviewPoolModelPassesOverCooledModels(t *testing.T) {
 	cooling["p/c"] = true
 	if model, _, ok := nextReviewPoolModel(payload, quota, nil, cooled); ok {
 		t.Fatalf("next = %q, want none when every later entry is cooling down", model)
+	}
+}
+
+// #3016: a store error while persisting the optional cooldown model move must
+// be logged and skipped so the review runs as queued instead of failing
+// terminally.
+func TestApplyReviewModelCooldownStoreErrorRunsAsQueued3016(t *testing.T) {
+	ctx := context.Background()
+	store, home := blockerE2EHome(t)
+	checkout := t.TempDir()
+	seedDaemonWorkerRepo(t, store, "owner/repo", checkout)
+	seedDaemonWorkerAgent(t, store, "router-reviewer", runtime.ShellRuntime, "exit 0", []string{"review"}, "owner/repo")
+	pool := []string{"sentinel/router-a", "sentinel/router-b"}
+	enqueueDaemonWorkerJob(t, store, workflow.JobRequest{
+		ID: "job-cooldown-err", Agent: "router-reviewer", Action: "review", Repo: "owner/repo",
+		Branch: "main", PullRequest: 1, HeadSHA: strings.Repeat("a", 40),
+		Model: pool[0], ReviewModelPool: pool, ReviewPurpose: "code",
+	})
+	now := time.Now().UTC()
+	if err := store.SetReviewModelCooldown(ctx, pool[0], now.Add(10*time.Minute), "429", "other-job", now); err != nil {
+		t.Fatal(err)
+	}
+	job, err := store.GetJob(ctx, "job-cooldown-err")
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload, err := daemonJobPayload(job)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Make the jobs UPDATE fail while reads (ActiveReviewModelCooldowns) still succeed.
+	paths := config.PathsForHome(home)
+	rawDB, err := sql.Open("sqlite", paths.Database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rawDB.Close() })
+	if _, err := rawDB.ExecContext(ctx, `CREATE TRIGGER fail_jobs_update BEFORE UPDATE ON jobs BEGIN SELECT RAISE(ABORT, 'simulated busy store'); END`); err != nil {
+		t.Fatal(err)
+	}
+
+	worker := blockerE2EWorker(store, home, checkout)
+	gotJob, gotPayload, owned, err := worker.applyReviewModelCooldown(ctx, job, payload)
+	if err != nil {
+		t.Fatalf("applyReviewModelCooldown returned error %v, want nil (log and run as queued)", err)
+	}
+	if !owned || gotJob.Payload != job.Payload || gotPayload.Model != pool[0] {
+		t.Fatalf("got owned=%v model=%q, want owned=true model=%q (as queued)", owned, gotPayload.Model, pool[0])
 	}
 }

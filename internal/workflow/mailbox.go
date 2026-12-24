@@ -1223,23 +1223,31 @@ func (m Mailbox) run(ctx context.Context, jobID string, agent runtime.Agent, ada
 	if err != nil {
 		return AgentResult{}, err
 	}
+	runnable := string(JobQueued)
+	if claimed {
+		runnable = string(JobRunning)
+	}
+	if job.State != runnable {
+		return AgentResult{}, fmt.Errorf("job %q is %s, not %s", job.ID, job.State, runnable)
+	}
 	// A retried job must never carry a previous run's crash report (#806).
 	// The payload saves below re-apply only their own fields to the stored
 	// payload (#3071), so the reset is persisted here, once, rather than
-	// riding along with whichever save happens to run first.
+	// riding along with whichever save happens to run first. It is bound to the
+	// row just read: a runner that lost the job must not wipe what the winner
+	// wrote (#3192).
 	if payload.FailureDiagnostics != nil {
 		payload.FailureDiagnostics = nil
-		if err := m.modifyPayload(ctx, job.ID, func(p *JobPayload) { p.FailureDiagnostics = nil }); err != nil {
+		row := db.ModifyJobPayloadOptions{AtGeneration: &job.LifecycleGeneration, RequireState: runnable}
+		if err := m.modifyPayloadIf(ctx, job.ID, row, func(p *JobPayload) { p.FailureDiagnostics = nil }); err != nil {
 			return AgentResult{}, err
 		}
 	}
 
-	if claimed {
-		if job.State != string(JobRunning) {
-			return AgentResult{}, fmt.Errorf("job %q is %s, not running", job.ID, job.State)
+	if !claimed {
+		if err := m.claim(ctx, job); err != nil {
+			return AgentResult{}, err
 		}
-	} else if err := m.claim(ctx, job); err != nil {
-		return AgentResult{}, err
 	}
 	registeredFreshRef := runtime.IsFreshRef(agent.RuntimeRef)
 	jobPrompt := payload.prompt(job.Type)
@@ -1988,7 +1996,13 @@ func (p *JobPayload) applyRunFields(run JobPayload) {
 // modifyPayload performs a compare-and-swap read-modify-write of jobID's
 // payload, applying only the fields mutated by mutate (#3071).
 func (m Mailbox) modifyPayload(ctx context.Context, jobID string, mutate func(p *JobPayload)) error {
-	_, err := m.store.ModifyJobPayload(ctx, jobID, db.ModifyJobPayloadOptions{}, func(current db.Job) (string, bool, error) {
+	return m.modifyPayloadIf(ctx, jobID, db.ModifyJobPayloadOptions{}, mutate)
+}
+
+// modifyPayloadIf is modifyPayload for a row that must match opts; one that
+// does not is left alone without an error.
+func (m Mailbox) modifyPayloadIf(ctx context.Context, jobID string, opts db.ModifyJobPayloadOptions, mutate func(p *JobPayload)) error {
+	_, err := m.store.ModifyJobPayload(ctx, jobID, opts, func(current db.Job) (string, bool, error) {
 		p, err := DecodeJobPayload(current)
 		if err != nil {
 			return "", false, err
