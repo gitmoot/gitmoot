@@ -3829,7 +3829,7 @@ func (w jobWorker) allocatePoolIsolationWorktree(ctx context.Context, job db.Job
 	// repo's dispatch loop. Without that ref the allocator takes HEAD.
 	baseRef := ""
 	if strings.TrimSpace(job.Type) == "ask" {
-		baseRef = askBaseRef(ctx, client)
+		baseRef = askBaseRef(ctx, w.Store, payload.Repo, client)
 	}
 	// #739: route through the shared read-only allocator so this reactive top-level
 	// isolation path resolves the ref to a committed tip, holds the

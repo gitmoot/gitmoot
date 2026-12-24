@@ -7,11 +7,13 @@ import (
 	"errors"
 	"flag"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gitmoot/gitmoot/internal/config"
 	"github.com/gitmoot/gitmoot/internal/db"
@@ -1720,7 +1722,35 @@ func TestAgentReviewJSONStillBypassesForAnUnexpressibleFlagAndNamesOnlyIt(t *tes
 	t.Fatalf("no router_bypassed event: %+v", events)
 }
 
+// A server that accepts and never answers must not hold a dispatch: the limit
+// has to end git's transport helper too, not only git.
+func TestAskFetchEndsAStalledTransfer1249(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	checkout := t.TempDir()
+	runGit(t, checkout, "init")
+	runGit(t, checkout, "remote", "add", "origin", "http://"+listener.Addr().String()+"/owner/repo.git")
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- fetchAskRemote(ctx, gitutil.NewHostClient(checkout)) }()
+	select {
+	case err := <-done:
+		if err == nil || ctx.Err() == nil {
+			t.Fatalf("fetch = %v before the limit, want it ended by the limit", err)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("the fetch outlived its limit")
+	}
+}
+
 func TestAskReadOnlyWorktreeFetchesOriginAndFallsBackWithWarning1249(t *testing.T) {
+	stub := fetchDispatchAskRemote
+	fetchDispatchAskRemote = fetchAskRemote
+	defer func() { fetchDispatchAskRemote = stub }()
 	ctx := context.Background()
 	origin := t.TempDir()
 	runGit(t, origin, "init", "--bare")
@@ -1810,7 +1840,7 @@ func TestAskReadOnlyWorktreeFetchesOriginAndFallsBackWithWarning1249(t *testing.
 		runGit(t, local, "clone", checkout, ".")
 		runGit(t, local, "remote", "set-url", "origin", bare)
 		runGit(t, local, "remote", "set-head", "origin", "--delete")
-		runGit(t, local, "checkout", "-b", "only-here")
+		runGit(t, local, "update-ref", "-d", "refs/remotes/origin/main")
 		_, warn, err := maybeAllocateDispatchReadOnlyWorktree(ctx, store, localAgentDispatchRequest{
 			Home: home, Action: "ask", Background: true,
 		}, "owner/repo", local, "ask-no-ref-1249")
@@ -1819,6 +1849,24 @@ func TestAskReadOnlyWorktreeFetchesOriginAndFallsBackWithWarning1249(t *testing.
 		}
 		if !strings.Contains(warn, "no default branch") {
 			t.Fatalf("warning = %q, want the local commit named as fallback", warn)
+		}
+	})
+
+	t.Run("without origin/HEAD the registered default branch counts, not the current one", func(t *testing.T) {
+		if err := store.UpsertRepo(ctx, db.Repo{Owner: "owner", Name: "repo", CheckoutPath: checkout, DefaultBranch: "main", PollInterval: "30s"}); err != nil {
+			t.Fatal(err)
+		}
+		runGit(t, seed, "push", "origin", staleHead+":refs/heads/feature")
+		local := t.TempDir()
+		runGit(t, local, "clone", origin, ".")
+		runGit(t, local, "remote", "set-head", "origin", "--delete")
+		runGit(t, local, "checkout", "feature")
+		client := gitutil.NewHostClient(local)
+		if got := askBaseRef(ctx, store, "owner/repo", client); got != freshHead {
+			t.Fatalf("base = %s, want origin/main %s", got, freshHead)
+		}
+		if got := askBaseRef(ctx, store, "owner/unregistered", client); got != "" {
+			t.Fatalf("base for an unknown repository = %s, want none", got)
 		}
 	})
 

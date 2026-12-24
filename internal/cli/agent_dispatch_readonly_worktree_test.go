@@ -370,8 +370,6 @@ func readonlyWorktreeGitCheckout(t *testing.T, fullName string) string {
 	runGit(t, dir, "config", "user.email", "test@example.com")
 	runGit(t, dir, "config", "user.name", "gitmoot test")
 	runGit(t, dir, "remote", "add", "origin", "https://github.com/"+fullName+".git")
-	// An ask fetches; a closed local port keeps that off the network.
-	runGit(t, dir, "config", "http.proxy", "http://127.0.0.1:1")
 	if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte("hi\n"), 0o644); err != nil {
 		t.Fatalf("write README: %v", err)
 	}
