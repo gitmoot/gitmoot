@@ -110,6 +110,7 @@ var transientSignatures = []string{
 	"connection timed out",
 	"could not resolve host",
 	"no such host",
+	"error connecting to ", // all gh prints of a failed DNS lookup
 	"temporary failure in name resolution",
 	"network is unreachable",
 	"tls handshake",

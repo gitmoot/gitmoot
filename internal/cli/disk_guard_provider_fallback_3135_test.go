@@ -223,6 +223,23 @@ func TestADiskRoutedReviewUnderContainmentFailsInsteadOfWaitingForever3135(t *te
 	}
 }
 
+// A review whose head was replaced is over; its failure names the new head and
+// not the disk (17 reviews in the week to 2026-12-24).
+func TestAContainedReviewOfAReplacedHeadNamesOnlyTheNewHead(t *testing.T) {
+	f, _ := diskRoutedAnySandboxFixture(t, nil)
+	containReviews(t, f)
+	f.github.pull.HeadSHA = strings.Repeat("a", 40)
+	f.run(t)
+	job, _, events := f.reload(t)
+	failures := eventsOfKind(events, string(workflow.JobFailed))
+	if job.State != string(workflow.JobFailed) || len(failures) != 1 {
+		t.Fatalf("state = %s, failed events = %+v; want one failure", job.State, failures)
+	}
+	if msg := failures[0].Message; !strings.Contains(msg, "is now at "+f.github.pull.HeadSHA) || strings.Contains(msg, "disk") {
+		t.Fatalf("failure = %q; want the new head and nothing about the disk", msg)
+	}
+}
+
 // #3249: under containment, a review whose sandbox provisioning got no
 // response from the provider (13 reviews in one AnySandbox outage on
 // 2026-12-14) waits for a remote retry instead of failing for good. The
