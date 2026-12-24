@@ -660,6 +660,7 @@ func (s *Store) ListJobsFiltered(ctx context.Context, filter JobListFilter) ([]J
 	}
 	// The two columns follow the payload in the row, so reading them there
 	// walks through every payload; an index holds both.
+	newestFrom := "jobs"
 	switch pull := int64(filter.PullRequest); {
 	case filter.Repo != "" && pull > 0:
 		where = append(where, jobsForPullScopeWhere)
@@ -667,8 +668,11 @@ func (s *Store) ListJobsFiltered(ctx context.Context, filter JobListFilter) ([]J
 	case pull > 0:
 		where = append(where, "id IN (SELECT id FROM jobs WHERE pull_request IN (?, 0))")
 		args = append(args, pull)
-	case filter.Repo != "" && (filter.Newest <= 0 || filter.Type != ""):
-		// Without a type, idx_jobs_created_at_repo finds the newest faster.
+	case filter.Repo != "" && filter.Newest > 0 && filter.Type == "":
+		// Walk back from the newest job until enough of repo's are found.
+		// Pinned: for a small limit SQLite would scan the table instead.
+		newestFrom = "jobs INDEXED BY idx_jobs_created_at_repo"
+	case filter.Repo != "":
 		where = append(where, "repo IN (?, '')")
 		args = append(args, filter.Repo)
 	}
@@ -694,7 +698,7 @@ func (s *Store) ListJobsFiltered(ctx context.Context, filter JobListFilter) ([]J
 		matching = ` WHERE ` + strings.Join(where, " AND ")
 	}
 	if filter.Newest > 0 {
-		matching = ` WHERE id IN (SELECT id FROM jobs` + matching + ` ORDER BY created_at DESC, id DESC LIMIT ?)`
+		matching = ` WHERE id IN (SELECT id FROM ` + newestFrom + matching + ` ORDER BY created_at DESC, id DESC LIMIT ?)`
 		args = append(args, filter.Newest)
 	}
 	rows, err := s.db.QueryContext(ctx, `SELECT `+columns+` FROM jobs`+matching+` ORDER BY id`, args...)
