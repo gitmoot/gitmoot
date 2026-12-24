@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 )
 
 const maxCommentFieldRunes = 2000
@@ -440,23 +441,112 @@ func neutralizeGitmootCommandLines(value string) string {
 	return strings.Join(lines, "\n")
 }
 
-var commentRedactors = []struct {
-	pattern *regexp.Regexp
+// commentRedactor replaces every match of a case-insensitive pattern. Searching
+// a whole text with such a pattern is slow (it has no literal prefix), so the
+// text is searched for starts, the lower-case words every match begins with, and
+// the pattern is tried only there. A pattern must not look behind its start.
+type commentRedactor struct {
+	starts  []string
 	replace string
-}{
-	{regexp.MustCompile(`(?i)github_pat_[A-Za-z0-9_]{20,}`), "[REDACTED]"},
-	{regexp.MustCompile(`(?i)gh[opsur]_[A-Za-z0-9_]{20,}`), "[REDACTED]"},
-	{regexp.MustCompile(`(?i)sk-[A-Za-z0-9_-]{20,}`), "[REDACTED]"},
-	{regexp.MustCompile(`(?i)(aws_access_key_id\s*[:=]\s*)[A-Z0-9]{16,}`), "${1}[REDACTED]"},
-	{regexp.MustCompile(`(?i)("(?:aws_)?secret_access_key"\s*:\s*)(?:"[^"]*"|'[^']*'|[^\s,;}]+)`), `${1}"[REDACTED]"`},
-	{regexp.MustCompile(`(?i)((?:aws_)?secret_access_key\s*[:=]\s*)(?:"[^"]+"|'[^']+'|[^\s,;]+)`), "${1}[REDACTED]"},
-	{regexp.MustCompile(`(?i)("(?:api[_-]?key|token|secret|password)"\s*:\s*)(?:"[^"]*"|'[^']*'|[^\s,;}]+)`), `${1}"[REDACTED]"`},
-	{regexp.MustCompile(`(?i)((?:api[_-]?key|token|secret|password)\s*[:=]\s*)(?:"[^"]+"|'[^']+'|[^\s,;]+)`), "${1}[REDACTED]"},
+	at      *regexp.Regexp        // the pattern, matching only at the start of its input
+	search  func() *regexp.Regexp // the pattern, matching anywhere
+}
+
+func newCommentRedactor(pattern, replace string, starts ...string) commentRedactor {
+	return commentRedactor{
+		starts:  starts,
+		replace: replace,
+		at:      regexp.MustCompile(`^(?i:` + pattern + `)`),
+		search:  sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`(?i)` + pattern) }),
+	}
+}
+
+var commentRedactors = []commentRedactor{
+	newCommentRedactor(`github_pat_[A-Za-z0-9_]{20,}`, "[REDACTED]", "github_pat_"),
+	newCommentRedactor(`gh[opsur]_[A-Za-z0-9_]{20,}`, "[REDACTED]", "gho_", "ghp_", "ghs_", "ghu_", "ghr_"),
+	newCommentRedactor(`sk-[A-Za-z0-9_-]{20,}`, "[REDACTED]", "sk-"),
+	newCommentRedactor(`(aws_access_key_id\s*[:=]\s*)[A-Z0-9]{16,}`, "${1}[REDACTED]", "aws_access_key_id"),
+	newCommentRedactor(`("(?:aws_)?secret_access_key"\s*:\s*)(?:"[^"]*"|'[^']*'|[^\s,;}]+)`, `${1}"[REDACTED]"`,
+		`"aws_secret_access_key"`, `"secret_access_key"`),
+	newCommentRedactor(`((?:aws_)?secret_access_key\s*[:=]\s*)(?:"[^"]+"|'[^']+'|[^\s,;]+)`, "${1}[REDACTED]",
+		"aws_secret_access_key", "secret_access_key"),
+	newCommentRedactor(`("(?:api[_-]?key|token|secret|password)"\s*:\s*)(?:"[^"]*"|'[^']*'|[^\s,;}]+)`, `${1}"[REDACTED]"`,
+		`"apikey"`, `"api_key"`, `"api-key"`, `"token"`, `"secret"`, `"password"`),
+	newCommentRedactor(`((?:api[_-]?key|token|secret|password)\s*[:=]\s*)(?:"[^"]+"|'[^']+'|[^\s,;]+)`, "${1}[REDACTED]",
+		"apikey", "api_key", "api-key", "token", "secret", "password"),
 }
 
 func RedactCommentText(value string) string {
+	if value == "" {
+		return value
+	}
+	// (?i) also matches these two letters as s and k; the word search does not.
+	if strings.Contains(value, "\u017f") || strings.Contains(value, "\u212a") {
+		for _, redactor := range commentRedactors {
+			value = redactor.search().ReplaceAllString(value, redactor.replace)
+		}
+		return value
+	}
+	lower := lowerASCII(value)
 	for _, redactor := range commentRedactors {
-		value = redactor.pattern.ReplaceAllString(value, redactor.replace)
+		if redacted, changed := redactor.redact(value, lower); changed {
+			value, lower = redacted, lowerASCII(redacted)
+		}
 	}
 	return value
+}
+
+// redact returns value with the pattern's matches replaced; lower is
+// lowerASCII(value). The result equals ReplaceAllString: a match can begin only
+// at one of starts, and they are tried from left to right.
+func (r commentRedactor) redact(value, lower string) (string, bool) {
+	next := make([]int, len(r.starts)) // the first occurrence of each start at or after pos
+	for i := range next {
+		next[i] = -1
+	}
+	var out []byte
+	pos, copied := 0, 0
+	for {
+		at := len(value)
+		for i, start := range r.starts {
+			if next[i] < pos {
+				next[i] = len(value)
+				if found := strings.Index(lower[pos:], start); found >= 0 {
+					next[i] = pos + found
+				}
+			}
+			at = min(at, next[i])
+		}
+		if at == len(value) {
+			break
+		}
+		match := r.at.FindStringSubmatchIndex(value[at:])
+		if match == nil {
+			pos = at + 1
+			continue
+		}
+		out = append(out, value[copied:at]...)
+		out = r.at.ExpandString(out, r.replace, value[at:], match)
+		pos = at + match[1]
+		copied = pos
+	}
+	if copied == 0 {
+		return value, false
+	}
+	return string(append(out, value[copied:]...)), true
+}
+
+// lowerASCII lowers A-Z only, so every byte keeps its position.
+func lowerASCII(value string) string {
+	first := strings.IndexFunc(value, func(r rune) bool { return 'A' <= r && r <= 'Z' })
+	if first < 0 {
+		return value
+	}
+	lower := []byte(value)
+	for i := first; i < len(lower); i++ {
+		if 'A' <= lower[i] && lower[i] <= 'Z' {
+			lower[i] += 'a' - 'A'
+		}
+	}
+	return string(lower)
 }
