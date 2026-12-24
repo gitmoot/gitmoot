@@ -175,27 +175,19 @@ func listRuns(args []string, stdout, stderr io.Writer, command, onlyType string)
 				jobs = newestJobs(jobs, *limit)
 			}
 		} else {
-			// #2914: state, type and the killed evidence are applied in SQL,
-			// and so is the limit when no payload filter is left for Go, so a
-			// filtered listing reads only its own rows' payloads instead of
-			// every job's. The rows come back in id order; only repo and pull
-			// request, which live in the payload, are decided here (#2946).
-			filter := db.JobListFilter{State: strings.TrimSpace(*state), Type: onlyType}
+			// #2914: every filter and the limit are applied in SQL, so a
+			// listing reads only its own rows' payloads, without the parts
+			// that make up nearly all of their size and are not listed.
+			filter := db.JobListFilter{
+				State: strings.TrimSpace(*state), Type: onlyType,
+				Repo: strings.TrimSpace(*repo), PullRequest: *pr, Newest: *limit,
+				OmitPayloadKeys: []string{"raw_outputs", "instructions", "result", "review_scope"},
+			}
 			if *killed {
 				filter.EventKind = workflow.DeliverySignalKilledEvent
 			}
-			payloadFiltered := strings.TrimSpace(*repo) != "" || *pr != 0
-			if !payloadFiltered {
-				filter.Newest = *limit
-			}
 			if jobs, err = store.ListJobsFiltered(ctx, filter); err != nil {
 				return err
-			}
-			if payloadFiltered {
-				jobs = retainPayloadMatches(jobs, *repo, *pr)
-				if *limit > 0 {
-					jobs = newestJobs(jobs, *limit)
-				}
 			}
 		}
 		preflightFailed, _ = store.JobIDsWithEventKind(ctx, "delegation_preflight_failed")
@@ -967,7 +959,7 @@ func exportAllJobTranscripts(ctx context.Context, store *db.Store, home, stateVa
 		}
 		since = time.Now().UTC().Add(-duration)
 	}
-	jobs, err := store.ListJobs(ctx)
+	jobs, err := store.ListTranscriptJobs(ctx)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -996,7 +988,11 @@ func exportAllJobTranscripts(ctx context.Context, store *db.Store, home, stateVa
 		return 0, 0, err
 	}
 	exported, missing := 0, 0
-	for _, job := range filtered {
+	for _, entry := range filtered {
+		job, err := store.GetJob(ctx, entry.ID)
+		if err != nil {
+			return exported, missing, err
+		}
 		payload, err := daemonJobPayload(job)
 		if err != nil {
 			return exported, missing, err
@@ -1358,7 +1354,7 @@ func runJobCancelBulk(home, stateFilter, olderThanArg, repoFilter, agentFilter, 
 		results  []jobCancelResult
 	)
 	if err := withStore(home, func(store *db.Store) error {
-		jobs, err := store.ListJobs(context.Background())
+		jobs, err := store.ListJobsFiltered(context.Background(), db.JobListFilter{State: string(workflow.JobBlocked)})
 		if err != nil {
 			return err
 		}

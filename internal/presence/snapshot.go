@@ -12,7 +12,6 @@ import (
 
 	"github.com/gitmoot/gitmoot/internal/config"
 	"github.com/gitmoot/gitmoot/internal/db"
-	"github.com/gitmoot/gitmoot/internal/workflow"
 )
 
 const (
@@ -76,17 +75,12 @@ func BuildSnapshot(ctx context.Context, paths config.Paths, repoFullName string)
 		incrementState(snapshot.TaskStates, task.State)
 	}
 
-	jobs, err := store.ListJobs(ctx)
+	snapshot.JobStates, err = store.CountJobsByState(ctx, repoFullName)
 	if err != nil {
 		return Snapshot{}, fmt.Errorf("list jobs: %w", err)
 	}
-	for _, job := range jobs {
-		payload, err := workflow.ParseJobPayload(job.Payload)
-		if err != nil || strings.TrimSpace(payload.Repo) != repoFullName {
-			continue
-		}
-		snapshot.Jobs++
-		incrementState(snapshot.JobStates, job.State)
+	for _, count := range snapshot.JobStates {
+		snapshot.Jobs += count
 	}
 
 	return snapshot, nil

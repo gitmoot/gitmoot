@@ -617,6 +617,14 @@ func (s *Store) ListJobs(ctx context.Context) ([]Job, error) {
 type JobListFilter struct {
 	State string // exact jobs.state
 	Type  string // exact jobs.type
+	Repo  string // exact repository of the payload
+	// PullRequest, when positive, is the payload's exact pull request number.
+	PullRequest int
+	// Unfinished drops succeeded, failed and cancelled jobs.
+	Unfinished bool
+	// OmitPayloadKeys are top-level payload keys left out of the returned
+	// payloads, so that a listing does not load the large ones it never shows.
+	OmitPayloadKeys []string
 	// EventKind, when non-empty, keeps only jobs with at least one job_event
 	// of that kind. It is a subquery in the same statement, so the listing
 	// and its evidence come from one snapshot and a failed read fails the
@@ -627,10 +635,16 @@ type JobListFilter struct {
 	Newest int
 }
 
+// jobPayloadFieldSQL is a payload field, or NULL when the payload is no JSON.
+func jobPayloadFieldSQL(key string) string {
+	return `CASE WHEN json_valid(payload) THEN json_extract(payload, '$.` + key + `') END`
+}
+
 // ListJobsFiltered is ListJobs with the filter applied in SQL, in id order.
-// Reading every job costs seconds on a store with tens of thousands of large
-// payloads (#2914), while a state, type or id filter reads only the matching
-// rows' payloads.
+// Reading every job costs seconds and gigabytes on a store with tens of
+// thousands of large payloads (#2914), while a filter reads only the matching
+// rows' payloads. jobs.repo and jobs.pull_request hold the payload's values;
+// where they are empty or 0 (unknown) the payload decides.
 func (s *Store) ListJobsFiltered(ctx context.Context, filter JobListFilter) ([]Job, error) {
 	var where []string
 	var args []any
@@ -642,23 +656,78 @@ func (s *Store) ListJobsFiltered(ctx context.Context, filter JobListFilter) ([]J
 		where = append(where, "type = ?")
 		args = append(args, filter.Type)
 	}
+	if filter.Unfinished {
+		where = append(where, "state NOT IN ('succeeded', 'failed', 'cancelled')")
+	}
+	// The two columns follow the payload in the row, so reading them there
+	// walks through every payload; an index holds both.
+	switch pull := int64(filter.PullRequest); {
+	case filter.Repo != "" && pull > 0:
+		where = append(where, jobsForPullScopeWhere)
+		args = append(args, filter.Repo, pull)
+	case pull > 0:
+		where = append(where, "id IN (SELECT id FROM jobs WHERE pull_request IN (?, 0))")
+		args = append(args, pull)
+	case filter.Repo != "" && filter.Newest <= 0: // the newest are found through created_at
+		where = append(where, "repo IN (?, '')")
+		args = append(args, filter.Repo)
+	}
+	if filter.Repo != "" {
+		where = append(where, "(repo = ? OR repo = '' AND "+jobPayloadFieldSQL("repo")+" = ?)")
+		args = append(args, filter.Repo, filter.Repo)
+	}
+	if filter.PullRequest > 0 {
+		where = append(where, "(pull_request = ? OR pull_request = 0 AND "+jobPayloadFieldSQL("pull_request")+" = ?)")
+		args = append(args, filter.PullRequest, filter.PullRequest)
+	}
 	if filter.EventKind != "" {
 		where = append(where, "id IN (SELECT job_id FROM job_events WHERE kind = ?)")
 		args = append(args, filter.EventKind)
 	}
-	query := `SELECT ` + jobColumns + ` FROM jobs`
+	columns := jobColumns
+	if len(filter.OmitPayloadKeys) > 0 {
+		paths := make([]any, len(filter.OmitPayloadKeys))
+		for i, key := range filter.OmitPayloadKeys {
+			paths[i] = "$." + key
+		}
+		columns = strings.Replace(jobColumns, "payload",
+			`CASE WHEN json_valid(payload) THEN json_remove(payload`+strings.Repeat(", ?", len(paths))+`) ELSE payload END`, 1)
+		args = append(paths, args...)
+	}
+	matching := ""
 	if len(where) > 0 {
-		query += ` WHERE ` + strings.Join(where, " AND ")
+		matching = ` WHERE ` + strings.Join(where, " AND ")
 	}
 	if filter.Newest > 0 {
-		query = `SELECT ` + jobColumns + ` FROM (` + query + ` ORDER BY created_at DESC, id DESC LIMIT ?)`
+		matching = ` WHERE id IN (SELECT id FROM jobs` + matching + ` ORDER BY created_at DESC, id DESC LIMIT ?)`
 		args = append(args, filter.Newest)
 	}
-	rows, err := s.db.QueryContext(ctx, query+` ORDER BY id`, args...)
+	rows, err := s.db.QueryContext(ctx, `SELECT `+columns+` FROM jobs`+matching+` ORDER BY id`, args...)
 	if err != nil {
 		return nil, err
 	}
 	return scanJobs(rows)
+}
+
+// CountJobsByState counts repo's jobs, or every job when repo is empty, by
+// state, without reading a payload.
+func (s *Store) CountJobsByState(ctx context.Context, repo string) (map[string]int, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT COALESCE(NULLIF(trim(state), ''), 'unknown'), COUNT(*) FROM jobs
+		WHERE ? = '' OR id IN (SELECT id FROM jobs WHERE repo = ?) GROUP BY 1`, repo, repo)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	counts := map[string]int{}
+	for rows.Next() {
+		var state string
+		var count int
+		if err := rows.Scan(&state, &count); err != nil {
+			return nil, err
+		}
+		counts[state] = count
+	}
+	return counts, rows.Err()
 }
 
 // ListActiveJobs returns only queued/running jobs in stable id order. Keeping

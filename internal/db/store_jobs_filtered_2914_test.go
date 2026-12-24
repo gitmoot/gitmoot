@@ -6,6 +6,7 @@ import (
 	"math/rand"
 	"reflect"
 	"sort"
+	"strings"
 	"testing"
 )
 
@@ -18,6 +19,12 @@ func TestListJobsFilteredMatchesFilteringListJobs2914(t *testing.T) {
 	rng := rand.New(rand.NewSource(2914))
 	states := []string{"queued", "running", "succeeded", "failed", "blocked"}
 	types := []string{"review", "implement", "ask"}
+	repos := []string{"o/r", "o/other"}
+	type scope struct {
+		repo string
+		pull int
+	}
+	scopes := map[string]scope{}
 	var ids []string
 	for i := 0; i < 120; i++ {
 		// Ids are not chronological, and created_at repeats, so the id
@@ -25,9 +32,19 @@ func TestListJobsFilteredMatchesFilteringListJobs2914(t *testing.T) {
 		id := fmt.Sprintf("job-%03d", rng.Intn(1000)*1000+i)
 		ids = append(ids, id)
 		created := fmt.Sprintf("2026-12-0%d 10:00:0%d", 1+rng.Intn(3), rng.Intn(3))
+		in := scope{repos[rng.Intn(len(repos))], rng.Intn(3)}
+		payload := fmt.Sprintf(`{"repo":%q,"pull_request":%d,"head_sha":"abc","result":{"decision":"approved"},"raw_outputs":["x"]}`, in.repo, in.pull)
+		column := in
+		switch rng.Intn(4) {
+		case 0: // a row from before the columns existed
+			column = scope{}
+		case 1: // a payload nothing can read names no pull request
+			payload, column, in = `{"repo":`, scope{}, scope{}
+		}
+		scopes[id] = in
 		if _, err := store.db.ExecContext(ctx,
-			`INSERT INTO jobs (id, agent, type, state, payload, created_at, updated_at) VALUES (?,?,?,?,?,?,?)`,
-			id, "a", types[rng.Intn(len(types))], states[rng.Intn(len(states))], `{"repo":"o/r"}`, created, created); err != nil {
+			`INSERT INTO jobs (id, agent, type, state, payload, repo, pull_request, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)`,
+			id, "a", types[rng.Intn(len(types))], states[rng.Intn(len(states))], payload, column.repo, column.pull, created, created); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -56,6 +73,9 @@ func TestListJobsFilteredMatchesFilteringListJobs2914(t *testing.T) {
 		for _, job := range all {
 			if (filter.State == "" || job.State == filter.State) &&
 				(filter.Type == "" || job.Type == filter.Type) &&
+				(filter.Repo == "" || scopes[job.ID].repo == filter.Repo) &&
+				(filter.PullRequest == 0 || scopes[job.ID].pull == filter.PullRequest) &&
+				(!filter.Unfinished || job.State != "succeeded" && job.State != "failed") &&
 				(filter.EventKind == "" || events[filter.EventKind][job.ID]) {
 				matched = append(matched, job)
 			}
@@ -85,6 +105,16 @@ func TestListJobsFilteredMatchesFilteringListJobs2914(t *testing.T) {
 			filter.Type = types[rng.Intn(len(types))]
 		}
 		if rng.Intn(2) == 0 {
+			filter.Repo = repos[rng.Intn(len(repos))]
+		}
+		if rng.Intn(2) == 0 {
+			filter.PullRequest = 1 + rng.Intn(3)
+		}
+		filter.Unfinished = rng.Intn(4) == 0
+		if rng.Intn(2) == 0 {
+			filter.OmitPayloadKeys = []string{"result", "raw_outputs"}
+		}
+		if rng.Intn(3) == 0 {
 			filter.EventKind = kinds[rng.Intn(len(kinds))]
 		}
 		if rng.Intn(2) == 0 {
@@ -97,6 +127,13 @@ func TestListJobsFilteredMatchesFilteringListJobs2914(t *testing.T) {
 		got := []string{}
 		for _, job := range jobs {
 			got = append(got, job.ID)
+			want := scopes[job.ID].repo != "" && filter.OmitPayloadKeys == nil
+			if strings.Contains(job.Payload, "decision") != want || strings.Contains(job.Payload, "raw_outputs") != want {
+				t.Fatalf("run %d %+v: payload %s", run, filter, job.Payload)
+			}
+			if scopes[job.ID].repo != "" && !strings.Contains(job.Payload, `"head_sha":"abc"`) {
+				t.Fatalf("run %d %+v: payload %s lost a key", run, filter, job.Payload)
+			}
 		}
 		if want := reference(filter); !reflect.DeepEqual(got, want) {
 			t.Fatalf("run %d %+v:\ngot  %v\nwant %v", run, filter, got, want)

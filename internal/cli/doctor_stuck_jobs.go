@@ -22,15 +22,12 @@ func stuckJobsStatus(paths config.Paths) *doctor.StuckJobsStatus {
 		return nil
 	}
 	defer store.Close()
-	jobs, err := store.ListJobs(context.Background())
+	jobs, err := store.ListJobsFiltered(context.Background(), db.JobListFilter{State: string(workflow.JobRunning)})
 	if err != nil {
 		return nil
 	}
 	status := &doctor.StuckJobsStatus{}
 	for _, job := range jobs {
-		if job.State != string(workflow.JobRunning) {
-			continue
-		}
 		payload, err := jobListPayload(job)
 		if err != nil || payload.RuntimePID <= 0 {
 			// Preserve unknown-as-neutral explicitly for legacy jobs.

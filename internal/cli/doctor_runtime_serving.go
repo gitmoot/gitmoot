@@ -58,7 +58,11 @@ func runtimeServingStatusAt(paths config.Paths, now time.Time) *doctor.RuntimeSe
 	}
 	defer store.Close()
 	ctx := context.Background()
-	jobs, err := store.ListJobs(ctx)
+	// Finished means the block is history. `blocked` is deliberately NOT left
+	// out here: it is settled but not final (#632's split), and a blocked job
+	// holding a future retry is exactly the live hold this check exists to
+	// report.
+	jobs, err := store.ListJobsFiltered(ctx, db.JobListFilter{Unfinished: true})
 	if err != nil {
 		return nil
 	}
@@ -66,13 +70,6 @@ func runtimeServingStatusAt(paths config.Paths, now time.Time) *doctor.RuntimeSe
 	status := &doctor.RuntimeServingStatus{}
 	seen := make(map[string]struct{})
 	for _, job := range jobs {
-		if workflow.IsFinalJobState(job.State) {
-			// Final means the block is history. `blocked` is deliberately NOT
-			// excluded here: it is settled but not final (#632's split), and a
-			// blocked job holding a future retry is exactly the live hold this
-			// check exists to report.
-			continue
-		}
 		payload, err := jobListPayload(job)
 		if err != nil {
 			continue

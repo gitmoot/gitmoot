@@ -45,7 +45,7 @@ func runStatus(args []string, stdout, stderr io.Writer) int {
 	var repos []db.Repo
 	var tasks []db.Task
 	var prs []db.PullRequest
-	var jobs []db.Job
+	var jobCounts map[string]int
 	repoFullName := ""
 	if strings.TrimSpace(*repo) != "" {
 		var ok bool
@@ -87,7 +87,7 @@ func runStatus(args []string, stdout, stderr io.Writer) int {
 		if prs, err = store.ListPullRequests(context.Background(), repoFullName); err != nil {
 			return err
 		}
-		jobs, err = store.ListJobs(context.Background())
+		jobCounts, err = store.CountJobsByState(context.Background(), repoFullName)
 		return err
 	}); err != nil {
 		fmt.Fprintf(stderr, "status: %v\n", err)
@@ -117,9 +117,11 @@ func runStatus(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "  %s: %d\n", state, counts[state])
 	}
 	fmt.Fprintf(stdout, "github_prs: %d\n", len(prs))
-	filteredJobCount := countJobs(jobs, repoFullName)
-	jobCounts := jobStateCounts(jobs, repoFullName)
-	fmt.Fprintf(stdout, "runs: %d\n", filteredJobCount)
+	runs := 0
+	for _, count := range jobCounts {
+		runs += count
+	}
+	fmt.Fprintf(stdout, "runs: %d\n", runs)
 	for _, state := range sortedCountKeys(jobCounts) {
 		fmt.Fprintf(stdout, "  %s: %d\n", state, jobCounts[state])
 	}
@@ -762,36 +764,6 @@ func countRepos(repos []db.Repo, repoFullName string) int {
 		}
 	}
 	return 0
-}
-
-func countJobs(jobs []db.Job, repoFullName string) int {
-	return len(filterJobsByRepo(jobs, repoFullName))
-}
-
-func jobStateCounts(jobs []db.Job, repoFullName string) map[string]int {
-	counts := map[string]int{}
-	for _, job := range filterJobsByRepo(jobs, repoFullName) {
-		state := strings.TrimSpace(job.State)
-		if state == "" {
-			state = "unknown"
-		}
-		counts[state]++
-	}
-	return counts
-}
-
-func filterJobsByRepo(jobs []db.Job, repoFullName string) []db.Job {
-	if strings.TrimSpace(repoFullName) == "" {
-		return jobs
-	}
-	filtered := make([]db.Job, 0, len(jobs))
-	for _, job := range jobs {
-		payload, err := daemonJobPayload(job)
-		if err == nil && payload.Repo == repoFullName {
-			filtered = append(filtered, job)
-		}
-	}
-	return filtered
 }
 
 func sortedCountKeys(counts map[string]int) []string {
