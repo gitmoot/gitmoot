@@ -2868,10 +2868,11 @@ func (s *Store) AddJobEventIfAbsent(ctx context.Context, event JobEvent) error {
 }
 
 // Review-level status events: a failed read or post of the
-// gitmoot/review-level commit status, and the post that made up for it.
+// gitmoot/review-level commit status, and its end: a later post, or a retry
+// that found nothing to post.
 const (
-	JobEventReviewLevelStatusFailed = "review_level_status_failed"
-	JobEventReviewLevelStatusPosted = "review_level_status_posted"
+	JobEventReviewLevelStatusFailed  = "review_level_status_failed"
+	JobEventReviewLevelStatusSettled = "review_level_status_settled"
 )
 
 // RecordReviewLevelStatus records on jobID that the review-level status could
@@ -2881,12 +2882,12 @@ const (
 func (s *Store) RecordReviewLevelStatus(ctx context.Context, jobID string, failure string) error {
 	kind, wantOutstanding := JobEventReviewLevelStatusFailed, false
 	if failure == "" {
-		kind, failure, wantOutstanding = JobEventReviewLevelStatusPosted, "the earlier review-level status failure is settled: posted now, or nothing to post", true
+		kind, failure, wantOutstanding = JobEventReviewLevelStatusSettled, "the earlier review-level status failure is settled: posted now, or nothing to post", true
 	}
 	_, err := s.db.ExecContext(ctx, `INSERT INTO job_events(job_id, kind, message)
 		SELECT ?, ?, ?
 		WHERE COALESCE((SELECT kind FROM job_events WHERE job_id = ? AND kind IN (?, ?) ORDER BY id DESC LIMIT 1), '') = ? IS ?`,
-		jobID, kind, failure, jobID, JobEventReviewLevelStatusFailed, JobEventReviewLevelStatusPosted, JobEventReviewLevelStatusFailed, wantOutstanding)
+		jobID, kind, failure, jobID, JobEventReviewLevelStatusFailed, JobEventReviewLevelStatusSettled, JobEventReviewLevelStatusFailed, wantOutstanding)
 	return err
 }
 
@@ -2899,7 +2900,7 @@ func (s *Store) OutstandingReviewLevelStatusFailure(ctx context.Context, repo st
 			AND lower(COALESCE(json_extract(j.payload, '$.head_sha'), '')) = lower(?)
 			AND NOT EXISTS (SELECT 1 FROM job_events p WHERE p.job_id = j.id AND p.kind = ? AND p.id > e.id)
 		ORDER BY e.id DESC LIMIT 1`,
-		JobEventReviewLevelStatusFailed, pullRequest, strings.TrimSpace(repo), strings.TrimSpace(head), JobEventReviewLevelStatusPosted).Scan(&jobID)
+		JobEventReviewLevelStatusFailed, pullRequest, strings.TrimSpace(repo), strings.TrimSpace(head), JobEventReviewLevelStatusSettled).Scan(&jobID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil
 	}

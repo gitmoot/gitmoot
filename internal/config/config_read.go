@@ -1,6 +1,8 @@
 package config
 
 import (
+	"iter"
+	"maps"
 	"os"
 	"strings"
 	"sync"
@@ -59,12 +61,24 @@ func repoTable[T any](repos map[string]T, repo string) (entry T, name string, ok
 	if entry, ok = repos[repo]; ok {
 		return entry, repo, true
 	}
-	for other, candidate := range repos {
-		if strings.EqualFold(strings.TrimSpace(other), repo) && (!ok || other < name) {
-			entry, name, ok = candidate, other, true
-		}
+	if name, ok = repoSpelling(maps.Keys(repos), repo); ok {
+		entry = repos[name]
 	}
 	return entry, name, ok
+}
+
+// repoSpelling is the name among names that stands for repo: the exact one,
+// else the first in order that differs only in capitalization or padding.
+func repoSpelling(names iter.Seq[string], repo string) (found string, ok bool) {
+	for name := range names {
+		if name == repo {
+			return name, true
+		}
+		if strings.EqualFold(strings.TrimSpace(name), repo) && (!ok || name < found) {
+			found, ok = name, true
+		}
+	}
+	return found, ok
 }
 
 // readConfigFile returns a config file's contents as an immutable string,

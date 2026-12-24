@@ -95,25 +95,24 @@ func parseRepoConcurrency(content []byte) ([]RepoConcurrency, error) {
 	return repos, nil
 }
 
-// RepoConcurrencyFor returns the override for repo, if any. Matching is exact on
-// the full name; a caller that finds ok=false uses the global default.
+// RepoConcurrencyFor returns the override for repo, if any, by the rule of
+// repoSpelling; a caller that finds ok=false uses the global default.
 func RepoConcurrencyFor(list []RepoConcurrency, repo string) (RepoConcurrency, bool) {
 	repo = strings.TrimSpace(repo)
 	if repo == "" {
 		return RepoConcurrency{}, false
 	}
-	// As repoTable: the exact spelling, else the first other capitalization.
-	var found RepoConcurrency
-	ok := false
-	for _, entry := range list {
-		if entry.Repo == repo {
-			return entry, true
+	name, ok := repoSpelling(func(yield func(string) bool) {
+		for _, entry := range list {
+			if !yield(entry.Repo) {
+				return
+			}
 		}
-		if strings.EqualFold(strings.TrimSpace(entry.Repo), repo) && (!ok || entry.Repo < found.Repo) {
-			found, ok = entry, true
-		}
+	}, repo)
+	if !ok {
+		return RepoConcurrency{}, false
 	}
-	return found, ok
+	return list[slices.IndexFunc(list, func(entry RepoConcurrency) bool { return entry.Repo == name })], true
 }
 
 // parseRepoConcurrencySection extracts the "owner/repo" from a section of the

@@ -563,15 +563,16 @@ func ReviewConfigErrorsOnlyBlockingSeverity(err error) bool {
 	return seen && onlyBlockingSeverity
 }
 
-// ReviewConfigErrorAffectsField reports whether a LoadReviewConfig error can
-// change field in repo's effective review policy: a parse error of that field
+// ErrorAffectsField reports whether err, the error LoadReviewConfig returned
+// with c, can change field in repo's effective review policy: a parse error of that field
 // in the global [review] section or in repo's own section, or any error that
 // is not a field error (an unreadable or malformed file). The loader keeps
 // every other field as parsed and falls back per failed field, so a typo in a
 // field the caller does not read, or in another repository's section, must
-// not fail the caller's work (#3048). A section counts under any
-// capitalization of the repository's name, as For resolves its values (#3145).
-func ReviewConfigErrorAffectsField(err error, repo, field string) bool {
+// not fail the caller's work (#3048). repo's own section is the one For reads,
+// so an error applies exactly where a valid value would (#3145).
+func (c ReviewConfig) ErrorAffectsField(err error, repo, field string) bool {
+	_, section, _ := repoTable(c.repos, repo)
 	affects := false
 	var visit func(error)
 	visit = func(current error) {
@@ -579,7 +580,7 @@ func ReviewConfigErrorAffectsField(err error, repo, field string) bool {
 			return
 		}
 		if fieldErr, ok := current.(*reviewConfigFieldError); ok {
-			if fieldErr.field == field && (fieldErr.repo == "" || strings.EqualFold(strings.TrimSpace(fieldErr.repo), strings.TrimSpace(repo))) {
+			if fieldErr.field == field && (fieldErr.repo == "" || fieldErr.repo == section) {
 				affects = true
 			}
 			return

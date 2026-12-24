@@ -143,7 +143,7 @@ func (w jobWorker) admitRemoteReview(ctx context.Context, job db.Job, payload wo
 		return false, err
 	}
 	reviewConfig, configErr := config.LoadReviewConfig(paths)
-	greenRuleUnreadable := config.ReviewConfigErrorAffectsField(configErr, repo.FullName(), "remote_require_ci_green")
+	greenRuleUnreadable := reviewConfig.ErrorAffectsField(configErr, repo.FullName(), "remote_require_ci_green")
 	if !reviewChecksGatesSkipped(reviewConfig, payload) {
 		// The only review-policy setting admission reads is
 		// remote_require_ci_green. A checks-routed review is not refused

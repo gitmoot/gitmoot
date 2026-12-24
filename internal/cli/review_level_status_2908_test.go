@@ -431,7 +431,7 @@ func TestFailedReviewLevelStatusPostIsRetried3158(t *testing.T) {
 						kinds = append(kinds, kind)
 					}
 				}
-				if got := strings.Join(kinds, " "); got != "review_level_status_failed review_level_status_posted" {
+				if got := strings.Join(kinds, " "); got != "review_level_status_failed review_level_status_settled" {
 					t.Fatalf("status events = %q; want one failure and the post that ended it", got)
 				}
 				return nil
