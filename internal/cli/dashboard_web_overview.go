@@ -158,10 +158,7 @@ func (a dashboardOverviewAPIResponse) toModuleOverview() dashboard.Overview {
 
 func (d *webDataSource) overviewAPI(ctx context.Context) (dashboardOverviewAPIResponse, error) {
 	now := time.Now().UTC()
-	out := dashboardOverviewAPIResponse{
-		Overview: emptyDashboardOverview(),
-		Today:    dashboardOverviewTodayAPI{OverviewToday: dashboard.OverviewToday{Notable: []dashboard.OverviewNotable{}}},
-	}
+	var out dashboardOverviewAPIResponse
 	err := withStore(d.home, func(store *db.Store) error {
 		var err error
 		out, err = dashboardOverviewAPI(ctx, store, now, requireWorkflowPolicyResolver(d.home))

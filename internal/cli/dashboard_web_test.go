@@ -1341,7 +1341,7 @@ func TestWebDataSourceAgentConfig(t *testing.T) {
 	}
 }
 
-// buildCharts feeds full job rows to buildChartsFromRows through the Go
+// buildCharts feeds full job rows to buildChartsAPIFromRows through the Go
 // payload decode, so the chart unit tests keep describing jobs as they are
 // stored; ListDashboardChartJobs is the SQL side of the same projection (#3073).
 func buildCharts(jobs []db.Job, days int, now time.Time, runtimeByAgent map[string]string) dashboard.Charts {
