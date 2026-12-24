@@ -176,12 +176,11 @@ func listRuns(args []string, stdout, stderr io.Writer, command, onlyType string)
 			}
 		} else {
 			// #2914: every filter and the limit are applied in SQL, so a
-			// listing reads only its own rows' payloads, without the parts
-			// that make up nearly all of their size and are not listed.
+			// listing reads only its own rows' payloads.
 			filter := db.JobListFilter{
 				State: strings.TrimSpace(*state), Type: onlyType,
 				Repo: strings.TrimSpace(*repo), PullRequest: *pr, Newest: *limit,
-				OmitPayloadKeys: []string{"raw_outputs", "instructions", "result", "review_scope"},
+				ForListing: true,
 			}
 			if *killed {
 				filter.EventKind = workflow.DeliverySignalKilledEvent
