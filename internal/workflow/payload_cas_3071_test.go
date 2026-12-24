@@ -359,11 +359,9 @@ func TestMailboxMalformedAndResultCheckWritesPreserveConcurrentField3071(t *test
 	})
 }
 
-// A retried job's terminal failure must not carry the previous run's crash
-// report (#806). The run saves re-apply only their own fields (#3071), so the
-// per-run reset has to reach the store on its own.
 // A runner that loses the queued job to another one must not wipe the crash
-// report the winner stored meanwhile (#3192).
+// report the winner stored (#3192), whether it lost the job during its own
+// reset (the first run here) or before it read the job (the second).
 func TestLosingRunKeepsTheWinnersFailureDiagnostics3192(t *testing.T) {
 	ctx := context.Background()
 	store := openTestStore(t)
@@ -394,18 +392,23 @@ func TestLosingRunKeepsTheWinnersFailureDiagnostics3192(t *testing.T) {
 	defer store.SetBeforeJobPayloadWriteForTest(nil)
 
 	agent := runtime.Agent{Name: "worker", Role: "worker", Runtime: runtime.ShellRuntime}
-	if _, err := mailbox.Run(ctx, jobID, agent, stubDeliverAdapter3071{}); err == nil || !strings.Contains(err.Error(), "not queued") {
-		t.Fatalf("Run = %v, want the lost claim refused", err)
-	}
-	after, err := store.GetJob(ctx, jobID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(after.Payload, "WINNER") {
-		t.Fatalf("the losing run wiped the winner's crash report: %s", after.Payload)
+	for _, lost := range []string{"during the reset", "before the read"} {
+		if _, err := mailbox.Run(ctx, jobID, agent, stubDeliverAdapter3071{}); err == nil || !strings.Contains(err.Error(), "not queued") {
+			t.Fatalf("lost %s: Run = %v, want the lost claim refused", lost, err)
+		}
+		after, err := store.GetJob(ctx, jobID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(after.Payload, "WINNER") {
+			t.Fatalf("lost %s: the losing run wiped the winner's crash report: %s", lost, after.Payload)
+		}
 	}
 }
 
+// A retried job's terminal failure must not carry the previous run's crash
+// report (#806). The run saves re-apply only their own fields (#3071), so the
+// per-run reset has to reach the store on its own.
 func TestRetriedRunDoesNotCarryStaleFailureDiagnostics3071(t *testing.T) {
 	ctx := context.Background()
 	store := openTestStore(t)
