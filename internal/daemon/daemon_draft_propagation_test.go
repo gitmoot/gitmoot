@@ -68,13 +68,14 @@ func setupDaemonDraftPropagationTest(t *testing.T, state workflow.TaskState) (*d
 		t.Fatalf("UpsertAgent returned error: %v", err)
 	}
 	return store, repo, github.PullRequest{
-		Number:  91,
-		Title:   "Draft task",
-		State:   "open",
-		HeadRef: "draft-branch",
-		BaseRef: "main",
-		HeadSHA: "draft-head",
-		Draft:   true,
+		Number:           91,
+		Title:            "Draft task",
+		State:            "open",
+		HeadRef:          "draft-branch",
+		HeadRepoFullName: repo.FullName(),
+		BaseRef:          "main",
+		HeadSHA:          "draft-head",
+		Draft:            true,
 	}
 }
 

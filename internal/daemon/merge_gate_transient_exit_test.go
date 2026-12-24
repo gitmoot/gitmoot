@@ -115,14 +115,15 @@ func seedBlockedReviewTaskAttributed(t *testing.T, store *db.Store, repo github.
 	// this fixture used to exercise by accident is now asserted on purpose.
 	mergeable := true
 	return github.PullRequest{
-		Number:    1699,
-		Title:     "Review PR #1699",
-		State:     "open",
-		URL:       "https://github.com/gitmoot/gitmoot/pull/1699",
-		HeadRef:   "task-1699",
-		BaseRef:   "main",
-		HeadSHA:   "3f3a1026",
-		Mergeable: &mergeable,
+		Number:           1699,
+		Title:            "Review PR #1699",
+		State:            "open",
+		URL:              "https://github.com/gitmoot/gitmoot/pull/1699",
+		HeadRef:          "task-1699",
+		HeadRepoFullName: repo.FullName(),
+		BaseRef:          "main",
+		HeadSHA:          "3f3a1026",
+		Mergeable:        &mergeable,
 	}
 }
 
@@ -602,7 +603,7 @@ func TestPollOnceBindsBranchlessReadyTaskToCurrentHead(t *testing.T) {
 	repo := github.Repository{Owner: "gitmoot", Name: "gitmoot"}
 	pull := github.PullRequest{
 		Number: 1699, State: "open", HeadRef: "task-1699", BaseRef: "main",
-		HeadSHA: "current-head",
+		HeadSHA: "current-head", HeadRepoFullName: repo.FullName(),
 	}
 	if err := store.UpsertTask(ctx, db.Task{
 		ID: "implementation-task", RepoFullName: repo.FullName(),
@@ -635,7 +636,7 @@ func TestReadyResolverRejectsBranchTaskBoundToStaleHead(t *testing.T) {
 	repo := github.Repository{Owner: "gitmoot", Name: "gitmoot"}
 	pull := github.PullRequest{
 		Number: 1699, State: "open", HeadRef: "task-1699", BaseRef: "main",
-		HeadSHA: "current-head",
+		HeadSHA: "current-head", HeadRepoFullName: repo.FullName(),
 	}
 	if err := store.UpsertTask(ctx, db.Task{
 		ID: "implementation-task", RepoFullName: repo.FullName(),
@@ -669,7 +670,7 @@ func TestPollOnceRejectsAmbiguousBranchlessReadyTasks(t *testing.T) {
 	repo := github.Repository{Owner: "gitmoot", Name: "gitmoot"}
 	pull := github.PullRequest{
 		Number: 1699, State: "open", HeadRef: "task-1699", BaseRef: "main",
-		HeadSHA: "current-head",
+		HeadSHA: "current-head", HeadRepoFullName: repo.FullName(),
 	}
 	seedReadyBranchlessReviewTask(t, store, repo, "review-pr-1699-first", pull, pull.HeadSHA)
 	seedReadyBranchlessReviewTask(t, store, repo, "review-pr-1699-second", pull, pull.HeadSHA)
@@ -696,7 +697,7 @@ func TestReadyHandlerRevalidatesResolvedTaskBeforeGate(t *testing.T) {
 	repo := github.Repository{Owner: "gitmoot", Name: "gitmoot"}
 	pull := github.PullRequest{
 		Number: 1699, State: "open", HeadRef: "task-1699", BaseRef: "main",
-		HeadSHA: "current-head",
+		HeadSHA: "current-head", HeadRepoFullName: repo.FullName(),
 	}
 	seedReadyBranchlessReviewTask(t, store, repo, "review-pr-1699-current", pull, pull.HeadSHA)
 	daemon, gate := blockedReviewTaskDaemon(t, store, repo, pull)

@@ -114,19 +114,25 @@ func (d Daemon) disposeTaskCandidate(ctx context.Context, candidate db.StaleTask
 		if err != nil {
 			return d.strandTask(ctx, candidate, taskDisposalReasonUnavailable, orgConfig, evidence[candidate.ID].seat, false)
 		}
-		ownPRKnown = true
-		if pullRequestListedAsMerged(ownPR) {
-			return d.commitTaskDisposal(ctx, candidate, workflow.TaskMerged, taskDisposalTierOwnPRMerged,
-				fmt.Sprintf("own PR #%d is merged in forge", ownPR.Number), "", "")
-		}
-		if workflow.TaskState(candidate.State) == workflow.TaskAwaitingHumanMerge && strings.EqualFold(strings.TrimSpace(ownPR.State), "open") {
-			reason := taskDisposalReasonNoEvidence + ": own PR remains open and awaiting_human_merge is protected"
-			if ownPR.Draft {
-				// A draft is held open on purpose; it is not waiting for a
-				// merger (#2495), and the owner text must not say it is.
-				reason = taskDisposalReasonNoEvidence + fmt.Sprintf(": own PR #%d is a draft held open; awaiting_human_merge is protected", ownPR.Number)
+		if strings.TrimSpace(candidate.Branch) != "" && !d.pullRequestHeadIsLocal(ownPR) {
+			// A pre-upgrade fork mirror row or a PR whose head repository was
+			// deleted shares only a branch name with this local task (#1729).
+			ownPR = github.PullRequest{}
+		} else {
+			ownPRKnown = true
+			if pullRequestListedAsMerged(ownPR) {
+				return d.commitTaskDisposal(ctx, candidate, workflow.TaskMerged, taskDisposalTierOwnPRMerged,
+					fmt.Sprintf("own PR #%d is merged in forge", ownPR.Number), "", "")
 			}
-			return d.strandTask(ctx, candidate, reason, orgConfig, evidence[candidate.ID].seat, true)
+			if workflow.TaskState(candidate.State) == workflow.TaskAwaitingHumanMerge && strings.EqualFold(strings.TrimSpace(ownPR.State), "open") {
+				reason := taskDisposalReasonNoEvidence + ": own PR remains open and awaiting_human_merge is protected"
+				if ownPR.Draft {
+					// A draft is held open on purpose; it is not waiting for a
+					// merger (#2495), and the owner text must not say it is.
+					reason = taskDisposalReasonNoEvidence + fmt.Sprintf(": own PR #%d is a draft held open; awaiting_human_merge is protected", ownPR.Number)
+				}
+				return d.strandTask(ctx, candidate, reason, orgConfig, evidence[candidate.ID].seat, true)
+			}
 		}
 	}
 

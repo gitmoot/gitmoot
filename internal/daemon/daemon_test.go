@@ -465,13 +465,14 @@ func TestPollOnceRetriesReadyToMergePullRequestDespiteConsecutiveChangedPolls(t 
 		t.Fatalf("CreateJobWithEvent returned error: %v", err)
 	}
 	pull := github.PullRequest{
-		Number:  7,
-		Title:   "Task 7",
-		State:   "open",
-		URL:     "https://github.com/gitmoot/gitmoot/pull/7",
-		HeadRef: "task-7",
-		BaseRef: "main",
-		HeadSHA: "current-head",
+		Number:           7,
+		Title:            "Task 7",
+		State:            "open",
+		URL:              "https://github.com/gitmoot/gitmoot/pull/7",
+		HeadRef:          "task-7",
+		HeadRepoFullName: repo.FullName(),
+		BaseRef:          "main",
+		HeadSHA:          "current-head",
 	}
 	client := &fakeGitHub{
 		pulls:    []github.PullRequest{pull},
@@ -1161,14 +1162,15 @@ func newSkippedFanoutPendingGateDaemon(t *testing.T, initialState workflow.TaskS
 	mergeable := true
 	baseClient := &fakeGitHub{
 		pulls: []github.PullRequest{{
-			Number:    7,
-			Title:     "Task 7",
-			State:     "open",
-			URL:       "https://github.com/gitmoot/gitmoot/pull/7",
-			HeadRef:   "task-7",
-			BaseRef:   "main",
-			HeadSHA:   "abc123",
-			Mergeable: &mergeable,
+			Number:           7,
+			Title:            "Task 7",
+			State:            "open",
+			URL:              "https://github.com/gitmoot/gitmoot/pull/7",
+			HeadRef:          "task-7",
+			HeadRepoFullName: repo.FullName(),
+			BaseRef:          "main",
+			HeadSHA:          "abc123",
+			Mergeable:        &mergeable,
 		}},
 		comments: map[int64][]github.IssueComment{7: {}},
 	}
@@ -1969,7 +1971,7 @@ func TestPollOnceMergeCommandRunsMergeGate(t *testing.T) {
 	client := &fakeGitHub{}
 	err := (Daemon{Repo: repo, Store: store, GitHub: client, Workflow: &engine}).handleMergeCommand(
 		ctx,
-		github.PullRequest{Number: 10, Title: "Task 10", State: "open", HeadRef: "task-10", BaseRef: "main", HeadSHA: "abc123"},
+		github.PullRequest{Number: 10, Title: "Task 10", State: "open", HeadRef: "task-10", HeadRepoFullName: repo.FullName(), BaseRef: "main", HeadSHA: "abc123"},
 		github.IssueComment{ID: 910, Body: "/gitmoot merge", Author: "dana"},
 	)
 
@@ -2009,7 +2011,7 @@ func TestPollOnceMergeCommandAcceptsAwaitingHumanMergeTask(t *testing.T) {
 	engine := workflow.Engine{Store: store, MergeGate: gate}
 	client := &fakeGitHub{}
 	if err := (Daemon{Repo: repo, Store: store, GitHub: client, Workflow: &engine}).handleMergeCommand(ctx,
-		github.PullRequest{Number: 27, State: "open", HeadRef: "task-awaiting", BaseRef: "main", HeadSHA: "abc"},
+		github.PullRequest{Number: 27, State: "open", HeadRef: "task-awaiting", HeadRepoFullName: repo.FullName(), BaseRef: "main", HeadSHA: "abc"},
 		github.IssueComment{ID: 27, Body: "/gitmoot merge", Author: "operator"}); err != nil {
 		t.Fatalf("handleMergeCommand: %v", err)
 	}
@@ -2041,7 +2043,7 @@ func TestPollOnceMergeCommandRequiresReadyTask(t *testing.T) {
 	client := &fakeGitHub{}
 	err := (Daemon{Repo: repo, Store: store, GitHub: client, Workflow: &engine}).handleMergeCommand(
 		ctx,
-		github.PullRequest{Number: 10, Title: "Task 10", State: "open", HeadRef: "task-10", BaseRef: "main", HeadSHA: "abc123"},
+		github.PullRequest{Number: 10, Title: "Task 10", State: "open", HeadRef: "task-10", HeadRepoFullName: repo.FullName(), BaseRef: "main", HeadSHA: "abc123"},
 		github.IssueComment{ID: 911, Body: "/gitmoot merge", Author: "dana"},
 	)
 
@@ -2077,7 +2079,7 @@ func TestMergeCommandShowsAmbiguousBranchlessTasksAndRemedy(t *testing.T) {
 	daemon := Daemon{Repo: repo, Store: store, GitHub: client, Workflow: &engine}
 
 	err := daemon.handleMergeCommand(ctx,
-		github.PullRequest{Number: 41, State: "open", HeadRef: "fix/operator-output", BaseRef: "main", HeadSHA: "current123"},
+		github.PullRequest{Number: 41, State: "open", HeadRef: "fix/operator-output", HeadRepoFullName: repo.FullName(), BaseRef: "main", HeadSHA: "current123"},
 		github.IssueComment{ID: 42, Body: "/gitmoot merge", Author: "operator"})
 	if err != nil {
 		t.Fatalf("handleMergeCommand: %v", err)
@@ -2299,7 +2301,7 @@ func runMergeCommandForOutputWithImplementerRole(t *testing.T, decision workflow
 		AutoMergeEnabled: func(string) bool { return autoMerge },
 	}
 	if err := daemon.handleMergeCommand(ctx,
-		github.PullRequest{Number: 41, State: "open", HeadRef: branch, BaseRef: "main", HeadSHA: "current123"},
+		github.PullRequest{Number: 41, State: "open", HeadRef: branch, HeadRepoFullName: repo.FullName(), BaseRef: "main", HeadSHA: "current123"},
 		github.IssueComment{ID: 41, Body: "/gitmoot merge", Author: "operator"}); err != nil {
 		t.Fatalf("handleMergeCommand: %v", err)
 	}
@@ -3642,6 +3644,7 @@ type fakeGitHub struct {
 	getPullRequestCalls    []int64
 	getPullRequestErr      error
 	issueCommentsErr       error
+	preserveEmptyHeadRepo  bool
 }
 
 type postedComment struct {
@@ -3677,7 +3680,21 @@ func (f *fakeGitHub) DeleteRepository(context.Context, github.Repository) error 
 	return nil
 }
 
-func (f *fakeGitHub) ListPullRequests(_ context.Context, _ github.Repository, state string) ([]github.PullRequest, error) {
+func (f *fakeGitHub) fillDefaultHeadRepo(repo github.Repository, pulls []github.PullRequest) []github.PullRequest {
+	out := append([]github.PullRequest(nil), pulls...)
+	if f.preserveEmptyHeadRepo {
+		return out
+	}
+	fullName := repo.FullName()
+	for i := range out {
+		if out[i].HeadRepoFullName == "" {
+			out[i].HeadRepoFullName = fullName
+		}
+	}
+	return out
+}
+
+func (f *fakeGitHub) ListPullRequests(_ context.Context, repo github.Repository, state string) ([]github.PullRequest, error) {
 	if len(f.listPullRequestsErrs) > 0 {
 		err := f.listPullRequestsErrs[0]
 		f.listPullRequestsErrs = f.listPullRequestsErrs[1:]
@@ -3686,21 +3703,21 @@ func (f *fakeGitHub) ListPullRequests(_ context.Context, _ github.Repository, st
 		}
 	}
 	if f.pullsByState != nil {
-		return append([]github.PullRequest(nil), f.pullsByState[state]...), nil
+		return f.fillDefaultHeadRepo(repo, f.pullsByState[state]), nil
 	}
-	return append([]github.PullRequest(nil), f.pulls...), nil
+	return f.fillDefaultHeadRepo(repo, f.pulls), nil
 }
 
 // ListRecentClosedPullRequests models the bounded closed-PR scan (#467): the fake
 // simply returns the "closed"-state fixtures (the test fixtures are already small,
 // so a single page covers them). It counts calls so the off-path byte-identical
 // test can prove no closed read happens when revert detection is disabled.
-func (f *fakeGitHub) ListRecentClosedPullRequests(_ context.Context, _ github.Repository) ([]github.PullRequest, error) {
+func (f *fakeGitHub) ListRecentClosedPullRequests(_ context.Context, repo github.Repository) ([]github.PullRequest, error) {
 	f.recentClosedCalls++
 	if f.pullsByState != nil {
-		return append([]github.PullRequest(nil), f.pullsByState["closed"]...), nil
+		return f.fillDefaultHeadRepo(repo, f.pullsByState["closed"]), nil
 	}
-	return append([]github.PullRequest(nil), f.pulls...), nil
+	return f.fillDefaultHeadRepo(repo, f.pulls), nil
 }
 
 func (f *fakeGitHub) ListIssues(_ context.Context, _ github.Repository, _ string) ([]github.Issue, error) {
@@ -3813,12 +3830,15 @@ func (f *fakeGitHub) RequiredStatusCheckContexts(context.Context, github.Reposit
 	return nil, false, nil
 }
 
-func (f *fakeGitHub) GetPullRequest(_ context.Context, _ github.Repository, number int64) (github.PullRequest, error) {
+func (f *fakeGitHub) GetPullRequest(_ context.Context, repo github.Repository, number int64) (github.PullRequest, error) {
 	f.getPullRequestCalls = append(f.getPullRequestCalls, number)
 	if f.getPullRequestErr != nil {
 		return github.PullRequest{}, f.getPullRequestErr
 	}
 	if pull, ok := f.findPull(number); ok {
+		if !f.preserveEmptyHeadRepo && pull.HeadRepoFullName == "" {
+			pull.HeadRepoFullName = repo.FullName()
+		}
 		return pull, nil
 	}
 	return github.PullRequest{}, errors.New("not implemented")
