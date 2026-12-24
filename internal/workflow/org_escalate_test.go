@@ -18,7 +18,9 @@ func TestParseOrgEscalateNoteRejectsMalformedOrDuplicateKeys(t *testing.T) {
 		"[org:escalate to=owner from=operator wf=release/one]",
 		"[org:escalate to=owner from=operator wf=release/one] ",
 		"[org:escalate to=owner to=lead wf=release/one] question",
-		"[org:escalate to=owner from=operator wf=release/one extra=x] question",
+		"[org:escalate to=owner from=operator from=other wf=release/one] question",
+		"[org:escalate to=owner wf=release/one] question",
+		"[org:escalate from=operator wf=release/one] question",
 		"[org:escalate to=owner from=operator wf=release/one question",
 		"[org:escalate to=owner from=operator wf=release/one]question",
 	} {
@@ -28,6 +30,45 @@ func TestParseOrgEscalateNoteRejectsMalformedOrDuplicateKeys(t *testing.T) {
 	}
 	if got := FormatOrgEscalateNote("operator]", "owner", "release/one", "question"); got != "" {
 		t.Fatalf("FormatOrgEscalateNote accepted delimiter-bearing field: %q", got)
+	}
+}
+
+func TestParseOrgEscalateNoteIgnoresUnknownHeaderFields(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		body     string
+		wantFrom string
+		wantTo   string
+		wantWF   string
+		wantQ    string
+	}{
+		{
+			name:     "with wf and extra ref",
+			body:     "[org:escalate to=jarvis from=gitmoot wf=gitmoot/worktree ref=123113,123353] #1920 IS MERGED",
+			wantFrom: "gitmoot",
+			wantTo:   "jarvis",
+			wantWF:   "gitmoot/worktree",
+			wantQ:    "#1920 IS MERGED",
+		},
+		{
+			name:     "without wf and extra ref",
+			body:     "[org:escalate to=jarvis from=gitmoot ref=122980] #1921 NOT MERGED",
+			wantFrom: "gitmoot",
+			wantTo:   "jarvis",
+			wantWF:   "",
+			wantQ:    "#1921 NOT MERGED",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			from, to, wf, question, ok := ParseOrgEscalateNote(tc.body)
+			if !ok {
+				t.Fatalf("ParseOrgEscalateNote(%q) = ok=false, want ok=true", tc.body)
+			}
+			if from != tc.wantFrom || to != tc.wantTo || wf != tc.wantWF || question != tc.wantQ {
+				t.Fatalf("ParseOrgEscalateNote(%q) = (%q, %q, %q, %q), want (%q, %q, %q, %q)",
+					tc.body, from, to, wf, question, tc.wantFrom, tc.wantTo, tc.wantWF, tc.wantQ)
+			}
+		})
 	}
 }
 

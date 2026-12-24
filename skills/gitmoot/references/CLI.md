@@ -578,7 +578,7 @@ Escalations track decisions; directives retain issuer and recipient authority ch
 
 ```text
 Usage:
-  gitmoot message directive send --to ROLE [--campaign LABEL] [--role ROLE] [--json] [--home DIR] (--stdin | -F FILE | TEXT)
+  gitmoot message directive send --to ROLE [--campaign LABEL] [--role ROLE] [--done-ttl DURATION] [--json] [--home DIR] (--stdin | -F FILE | TEXT)
   gitmoot message directive ack ID [--role ROLE] [--json] [--home DIR]
   gitmoot message directive cancel ID [--role ROLE] [--json] [--home DIR]
   gitmoot message directive done ID [--role ROLE] [--json] [--home DIR]

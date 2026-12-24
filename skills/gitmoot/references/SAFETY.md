@@ -32,6 +32,12 @@ What gitmoot enforces today, and what a seat must not work around.
 - Every review runs in its own throwaway worktree checked out at the exact head
   under review, never in the registered checkout. The worktree is removed when
   the run ends.
+- A background `ask` without a task gets a throwaway worktree too, cut from the
+  freshly fetched default branch of `origin`, not from what the registered
+  checkout has checked out. When the fetch fails it uses the checkout's own
+  commit and records the job event `readonly_worktree_fetch_fallback`. An `ask`
+  from a comment runs in the registered checkout; only when that is busy does it
+  get a worktree, cut from the last fetched state of the default branch.
 - A review seat is read-only: on Linux the runtime runs under a Landlock
   sandbox that allows writes only to the run's scratch space and caches, and a
   separate runtime profile. A review requested with `--no-execution` may run no

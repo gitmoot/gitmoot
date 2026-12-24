@@ -26,7 +26,7 @@ func TestRetryRemovedReadonlySeatReallocatesExactHead(t *testing.T) {
 	seedDaemonWorkerRepo(t, store, "owner/repo", shared)
 	paths := config.PathsForHome(home)
 	const jobID = "local-review-removed-seat"
-	seat, err := workflow.DelegationWorktreePath(paths.Home, "owner/repo", jobID, "readonly-seat", 0)
+	seat, err := workflow.DelegationWorktreePath(paths.Home, "owner/repo", jobID, workflow.ReadOnlySeatSegment(jobID), 0)
 	if err != nil {
 		t.Fatalf("DelegationWorktreePath: %v", err)
 	}

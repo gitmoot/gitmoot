@@ -180,7 +180,7 @@ func (w jobWorker) prepareNativeReviewWorktreeForRunner(ctx context.Context, job
 			payload.Repo,
 			checkout,
 			job.ID,
-			"readonly-seat",
+			workflow.ReadOnlySeatSegment(job.ID),
 			0,
 			strings.TrimSpace(payload.HeadSHA),
 			// Short budget, like every other read-only allocation site: passing 0
@@ -385,7 +385,7 @@ func (w jobWorker) validateTargetCheckoutForRunner(ctx context.Context, payload 
 			return err
 		}
 		if !clean {
-			return fmt.Errorf("checkout %s has uncommitted changes", checkout)
+			return dirtyCheckoutError(ctx, git, checkout)
 		}
 		return nil
 	}
@@ -401,7 +401,7 @@ func (w jobWorker) validateTargetCheckoutForRunner(ctx context.Context, payload 
 		return err
 	}
 	if !clean {
-		return fmt.Errorf("checkout %s has uncommitted changes", checkout)
+		return dirtyCheckoutError(ctx, git, checkout)
 	}
 	expectedHead := strings.TrimSpace(payload.HeadSHA)
 	if expectedHead == "" {
@@ -451,7 +451,7 @@ func (w jobWorker) validateReviewCheckoutForRunner(ctx context.Context, payload 
 		return err
 	}
 	if !clean {
-		return fmt.Errorf("checkout %s has uncommitted changes", checkout)
+		return dirtyCheckoutError(ctx, git, checkout)
 	}
 	expectedHead := strings.TrimSpace(payload.HeadSHA)
 	if expectedHead == "" {

@@ -1380,6 +1380,10 @@ func runAgentTypeSet(args []string, stdout, stderr io.Writer) int {
 		entry.JobTimeout = strings.TrimSpace(*jobTimeout)
 	}
 	if len(capabilities) > 0 {
+		if err := runtime.ValidateCapabilities(capabilities); err != nil {
+			fmt.Fprintf(stderr, "invalid capability: %v\n", err)
+			return 2
+		}
 		entry.Capabilities = compactValues(capabilities)
 	}
 	entry.Role, entry.Capabilities = resolveAgentDefaults(entry.Role, entry.Capabilities, name, []string{"ask"})
@@ -1496,6 +1500,10 @@ func runAgentStart(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "reviewer start: %v\n", err)
 		return 1
 	}
+	if err := runtime.ValidateCapabilities(capabilities); err != nil {
+		fmt.Fprintf(stderr, "invalid reviewer: %v\n", err)
+		return 2
+	}
 	resolvedRole, resolvedCapabilities := resolveAgentDefaults(*role, capabilities, "agent", []string{"ask", "review", "implement"})
 	agent := runtime.Agent{
 		Name:           name,
@@ -1548,10 +1556,20 @@ func runAgentStart(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	if err := withStore(*home, func(store *db.Store) error {
-		if err := store.UpsertRepo(context.Background(), record); err != nil {
+		ctx := context.Background()
+		repoToStore := record
+		if existing, err := store.GetRepo(ctx, repo.FullName()); err == nil {
+			if strings.TrimSpace(existing.CheckoutPath) != "" {
+				repoToStore.CheckoutPath = ""
+				repoToStore.PrimaryCheckoutPath = ""
+			}
+		} else if !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
-		return persistAgentSubscription(context.Background(), store, agent, []string{repo.FullName()})
+		if err := store.UpsertRepo(ctx, repoToStore); err != nil {
+			return err
+		}
+		return persistAgentSubscription(ctx, store, agent, []string{repo.FullName()})
 	}); err != nil {
 		fmt.Fprintf(stderr, "reviewer start: %v\n", err)
 		return 1
@@ -1635,6 +1653,10 @@ func runAgentSubscribe(args []string, stdout, stderr io.Writer) int {
 	repoScope := ""
 	if len(normalizedRepos) > 0 {
 		repoScope = normalizedRepos[0]
+	}
+	if err := runtime.ValidateCapabilities(capabilities); err != nil {
+		fmt.Fprintf(stderr, "invalid reviewer: %v\n", err)
+		return 2
 	}
 	resolvedRole, resolvedCapabilities := resolveAgentDefaults(*role, capabilities, "", nil)
 	agent := runtime.Agent{

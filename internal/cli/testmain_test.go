@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
@@ -18,6 +19,7 @@ import (
 	"testing"
 
 	"github.com/gitmoot/gitmoot/internal/config"
+	gitutil "github.com/gitmoot/gitmoot/internal/git"
 	"github.com/gitmoot/gitmoot/internal/sandbox"
 	"github.com/gitmoot/gitmoot/internal/workflow"
 	"golang.org/x/sys/unix"
@@ -71,6 +73,10 @@ func TestMain(m *testing.M) {
 		// A real `gitmoot workspace ...` process for the exec signal tests,
 		// with the offline fake provider's seams (workspace_fake_test.go).
 		os.Exit(runWorkspaceCLIChild(os.Args[1:]))
+	}
+	// No test may contact a fixture's origin by dispatching an ask.
+	fetchDispatchAskRemote = func(context.Context, gitutil.Client) error {
+		return errors.New("tests do not fetch")
 	}
 	// Read-only seats (#2314) make a private temp dir under the daemon's
 	// TMPDIR when that is short, else under /tmp. Tests compose many seats and

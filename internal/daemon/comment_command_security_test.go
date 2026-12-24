@@ -327,3 +327,53 @@ func commentCommandFixture(t *testing.T, ctx context.Context) (*db.Store, github
 func isNoRows(err error) bool {
 	return err == sql.ErrNoRows
 }
+
+func TestOrdinaryProseAtMentionPostsNoMalformedReply1380(t *testing.T) {
+	ctx := context.Background()
+	pull := github.PullRequest{Number: 10, Title: "Annotations", HeadRef: "annotations"}
+	issue := github.Issue{Number: 11, Title: "Annotations"}
+
+	t.Run("PR comment ignores @Override", func(t *testing.T) {
+		_, _, client, daemon := commentCommandFixture(t, ctx)
+		comment := github.IssueComment{ID: 61001, Author: "alice", Body: "@Override"}
+		if err := daemon.handleComment(ctx, pull, comment); err != nil {
+			t.Fatalf("handleComment: %v", err)
+		}
+		if len(client.posted) != 0 {
+			t.Fatalf("PR comment @Override posted replies = %+v, want none", client.posted)
+		}
+	})
+
+	t.Run("issue comment ignores @Override", func(t *testing.T) {
+		_, _, client, daemon := commentCommandFixture(t, ctx)
+		comment := github.IssueComment{ID: 61002, Author: "alice", Body: "@Override"}
+		if err := daemon.handleIssueComment(ctx, issue, comment); err != nil {
+			t.Fatalf("handleIssueComment: %v", err)
+		}
+		if len(client.posted) != 0 {
+			t.Fatalf("issue comment @Override posted replies = %+v, want none", client.posted)
+		}
+	})
+
+	t.Run("recovery comment ignores @Override", func(t *testing.T) {
+		_, _, client, daemon := commentCommandFixture(t, ctx)
+		comment := github.IssueComment{ID: 61003, Author: "alice", Body: "@Override"}
+		if err := daemon.handleRecoveryComment(ctx, pull, comment); err != nil {
+			t.Fatalf("handleRecoveryComment: %v", err)
+		}
+		if len(client.posted) != 0 {
+			t.Fatalf("recovery comment @Override posted replies = %+v, want none", client.posted)
+		}
+	})
+
+	t.Run("known agent with malformed mention still gets reply", func(t *testing.T) {
+		_, _, client, daemon := commentCommandFixture(t, ctx)
+		comment := github.IssueComment{ID: 61004, Author: "alice", Body: "@helper"}
+		if err := daemon.handleIssueComment(ctx, issue, comment); err != nil {
+			t.Fatalf("handleIssueComment(@helper): %v", err)
+		}
+		if len(client.posted) != 1 || !strings.Contains(client.posted[0].body, "malformed reviewer mention command") {
+			t.Fatalf("known agent malformed mention replies = %+v, want 1 parse error", client.posted)
+		}
+	})
+}

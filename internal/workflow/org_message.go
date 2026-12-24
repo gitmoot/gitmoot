@@ -1,5 +1,7 @@
 package workflow
 
+const OrgMessagePrefix = "[org:message "
+
 // ParseOrgMessageNote decodes a durable non-obligatory organization message.
 func ParseOrgMessageNote(body string) (from, to, workflowID, message string, ok bool) {
 	values, message, ok := parseAddressedOrgNote("message", body)

@@ -1264,3 +1264,116 @@ func TestWorkflowNoteRepoColumnScopesTheGateWindow(t *testing.T) {
 		t.Fatalf("malformed --repo exit=%d, want 2; stderr=%q", code, stderr.String())
 	}
 }
+
+func TestRunWorkflowNoteAuthorFallbackAndEmptyWarning(t *testing.T) {
+	home, store := workflowJournalTestHome(t)
+	ctx := context.Background()
+	if err := store.CreateJob(ctx, db.Job{ID: "job-author-1", Agent: "coord", Type: "ask", State: "running", Payload: `{"repo":"acme/widget","workflow_id":"acme/author"}`}); err != nil {
+		t.Fatalf("CreateJob: %v", err)
+	}
+
+	// 1. Omitted --author falls back to GITMOOT_ORG_ROLE without warning.
+	t.Setenv("GITMOOT_ORG_ROLE", "jarvis")
+	var stdout, stderr bytes.Buffer
+	if code := runNote([]string{"add", "acme/author", "from env", "--no-auto", "--home", home}, &stdout, &stderr); code != 0 {
+		t.Fatalf("note add (env fallback) exit=%d stderr=%q", code, stderr.String())
+	}
+	if stderr.Len() != 0 {
+		t.Fatalf("unexpected stderr when GITMOOT_ORG_ROLE is set: %q", stderr.String())
+	}
+
+	// 2. Explicit --author overrides GITMOOT_ORG_ROLE.
+	stdout.Reset()
+	stderr.Reset()
+	if code := runNote([]string{"add", "acme/author", "explicit author", "--author", "custom-seat", "--no-auto", "--home", home}, &stdout, &stderr); code != 0 {
+		t.Fatalf("note add (explicit author) exit=%d stderr=%q", code, stderr.String())
+	}
+	if stderr.Len() != 0 {
+		t.Fatalf("unexpected stderr when --author is set: %q", stderr.String())
+	}
+
+	// 3. Both omitted: still writes note, with a warning on stderr.
+	t.Setenv("GITMOOT_ORG_ROLE", "")
+	stdout.Reset()
+	stderr.Reset()
+	if code := runNote([]string{"add", "acme/author", "empty author", "--no-auto", "--home", home}, &stdout, &stderr); code != 0 {
+		t.Fatalf("note add (empty author) exit=%d stderr=%q", code, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "empty author") {
+		t.Fatalf("stderr = %q, want warning about empty author", stderr.String())
+	}
+
+	notes, err := store.ListWorkflowNotes(ctx, "acme/author", 10)
+	if err != nil {
+		t.Fatalf("ListWorkflowNotes: %v", err)
+	}
+	if len(notes) != 3 {
+		t.Fatalf("stored notes = %d, want 3", len(notes))
+	}
+	authorsByBody := map[string]string{}
+	for _, n := range notes {
+		authorsByBody[n.Body] = n.Author
+	}
+	if got := authorsByBody["from env"]; got != "jarvis" {
+		t.Fatalf("env fallback author = %q, want %q", got, "jarvis")
+	}
+	if got := authorsByBody["explicit author"]; got != "custom-seat" {
+		t.Fatalf("explicit author = %q, want %q", got, "custom-seat")
+	}
+	if got := authorsByBody["empty author"]; got != "" {
+		t.Fatalf("empty author = %q, want empty", got)
+	}
+}
+
+func TestRunWorkflowNoteRejectsMalformedReservedTypedPrefixes(t *testing.T) {
+	home, store := workflowJournalTestHome(t)
+	ctx := context.Background()
+	if err := store.CreateJob(ctx, db.Job{ID: "job-typed-1", Agent: "coord", Type: "ask", State: "running", Payload: `{"repo":"acme/widget","workflow_id":"acme/typed"}`}); err != nil {
+		t.Fatalf("CreateJob: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{name: "escalate-resolved extra key and prose", body: "[org:escalate-resolved id=106460 by=gitmoot at=2026-09-02T05:34Z] ANSWERED"},
+		{name: "escalate newline after bracket", body: "[org:escalate to=jarvis from=worker wf=acme/typed]\nSummary on next line"},
+		{name: "directive extra key", body: "[org:directive to=worker from=owner wf=acme/typed ref=123] Do work"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			code := runNote([]string{"add", "acme/typed", tc.body, "--author", "coord", "--no-auto", "--home", home}, &stdout, &stderr)
+			if code != 2 {
+				t.Fatalf("malformed typed note exit=%d, want 2; stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+			}
+			if !strings.Contains(stderr.String(), "reserved prefix") {
+				t.Fatalf("stderr = %q, want reserved prefix parse error", stderr.String())
+			}
+		})
+	}
+	notes, err := store.ListWorkflowNotes(ctx, "acme/typed", 10)
+	if err != nil {
+		t.Fatalf("ListWorkflowNotes: %v", err)
+	}
+	if len(notes) != 0 {
+		t.Fatalf("rejected notes persisted %d rows, want 0", len(notes))
+	}
+
+	// Valid typed body and prose mentioning a prefix later must both succeed.
+	for _, body := range []string{
+		"[org:escalate to=jarvis from=worker wf=acme/typed] Valid question",
+		"Closed [org:escalate-resolved id=1 by=bad] in prose",
+	} {
+		var stdout, stderr bytes.Buffer
+		if code := runNote([]string{"add", "acme/typed", body, "--author", "coord", "--no-auto", "--home", home}, &stdout, &stderr); code != 0 {
+			t.Fatalf("valid note %q exit=%d stderr=%q", body, code, stderr.String())
+		}
+	}
+	notes, err = store.ListWorkflowNotes(ctx, "acme/typed", 10)
+	if err != nil {
+		t.Fatalf("ListWorkflowNotes (after valid): %v", err)
+	}
+	if len(notes) != 2 {
+		t.Fatalf("valid notes persisted %d rows, want 2", len(notes))
+	}
+}

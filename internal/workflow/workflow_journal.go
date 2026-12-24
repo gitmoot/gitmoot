@@ -52,7 +52,7 @@ func RecordPullRequestWorkflowTransition(ctx context.Context, store *db.Store, e
 		message = fmt.Sprintf("PR #%d opened (%s)", event.PullRequest, strings.TrimSpace(event.Branch))
 		status = "active"
 	case PullRequestJournalReady:
-		message = fmt.Sprintf("PR #%d checks green — ready to merge", event.PullRequest)
+		message = fmt.Sprintf("PR #%d ready to merge", event.PullRequest)
 		status = "ready_to_merge"
 	case PullRequestJournalMerged:
 		message = fmt.Sprintf("PR #%d merged", event.PullRequest)

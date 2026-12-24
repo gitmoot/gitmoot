@@ -42,6 +42,7 @@ var execBackendLocalEventKindBaseline = []string{
 	"workflow_autolabeled",
 	"route_selected",
 	"readonly_worktree_allocated",
+	"readonly_worktree_fetch_fallback", // tests do not fetch, see TestMain
 	"effective_runtime",
 	"running",
 	"succeeded",

@@ -40,6 +40,19 @@ func followRenamedOrgSeats(ctx context.Context, store *db.Store, configFile stri
 		}
 		resolved := snapshot.PaneBindings[role.Name]
 		if resolved.PaneID != "" && !resolved.Ambiguous {
+			if name, ok := strings.CutPrefix(binding, "agent:"); ok && strings.TrimSpace(name) != "" {
+				known, found, err := store.GetOrgSeatAgentIdentity(ctx, role.Name)
+				if err != nil {
+					writeLine(stdout, "org seat %s identity read failed: %v", role.Name, err)
+					continue
+				}
+				if found && known.AgentName == name && (resolved.PaneID != known.PaneID || resolved.Session != known.Session) {
+					if renamed, ok := renamedSeatAgent(snapshot.Agents, known); ok {
+						followSeatRename(ctx, store, configFile, role, name, renamed, known, stdout, now)
+						continue
+					}
+				}
+			}
 			// Any resolution replaces the proof and ends an alert episode; one
 			// without a session leaves no proof, so it is never followed.
 			if err := store.RecordOrgSeatAgentIdentity(ctx, role.Name, resolved.AgentName, resolved.PaneID, resolved.Session, resolved.SessionLocalFile, now); err != nil {

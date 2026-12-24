@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -21,6 +22,7 @@ import (
 	"github.com/gitmoot/gitmoot/internal/execbackend/e2b"
 	"github.com/gitmoot/gitmoot/internal/github"
 	"github.com/gitmoot/gitmoot/internal/runtime"
+	"github.com/gitmoot/gitmoot/internal/subprocess"
 	"github.com/gitmoot/gitmoot/internal/workflow"
 )
 
@@ -678,5 +680,79 @@ func TestRemoteReviewCancellationAfterAdmissionStopsBeforeProvider(t *testing.T)
 	}
 	if _, err := workflow.RetryJob(f.ctx, f.store, f.job.ID); err != nil {
 		t.Fatalf("cancelled admitted review was not settled for retry: %v", err)
+	}
+}
+
+func TestRemoteReviewConcurrentDeadHolderTakeoverNeverSelfDuplicates(t *testing.T) {
+	for round := 0; round < 5; round++ {
+		f := newRemoteReviewAdmissionFixture(t, runtime.ShellRuntime)
+		owner, err := workflow.NewMailbox(f.store).Enqueue(f.ctx, workflow.JobRequest{
+			ID: "remote-review-dead-owner-concurrent", Agent: "remote-review-agent", Action: "review",
+			Repo: "owner/repo", PullRequest: 2238, HeadSHA: f.head, Branch: "remote-review-admission",
+			ReviewPurpose: db.DefaultReviewPurpose, Instructions: "owns the subject",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		key, err := db.ReviewRequestSubjectKey("owner/repo", 2238, f.head, db.DefaultReviewPurpose)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, won, err := f.store.ClaimReviewRequest(f.ctx, key, owner.ID, db.DefaultReviewPurpose, "test", reviewRequestOwner()); err != nil || !won {
+			t.Fatalf("seed subject claim: won=%v err=%v", won, err)
+		}
+		if moved, err := f.store.TransitionJobState(f.ctx, owner.ID, string(workflow.JobQueued), string(workflow.JobFailed)); err != nil || !moved {
+			t.Fatalf("end the holder: %v %v", moved, err)
+		}
+		payload, err := workflow.DecodeJobPayload(f.job)
+		if err != nil {
+			t.Fatal(err)
+		}
+		repoRecord, err := f.store.GetRepo(f.ctx, "owner/repo")
+		if err != nil {
+			t.Fatal(err)
+		}
+		agent := runtime.Agent{Name: "remote-review-agent", Runtime: runtime.ShellRuntime}
+
+		const workers = 6
+		start := make(chan struct{})
+		type outcome struct {
+			admitted bool
+			err      error
+		}
+		results := make([]outcome, workers)
+		var wg sync.WaitGroup
+		for i := 0; i < workers; i++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				<-start
+				admitted, err := f.worker.admitRemoteReview(f.ctx, f.job, payload, agent, execbackend.Remote, repoRecord.CheckoutPath, subprocess.ExecRunner{}, nil)
+				results[idx] = outcome{admitted: admitted, err: err}
+			}(i)
+		}
+		close(start)
+		wg.Wait()
+
+		admittedCount := 0
+		for i, res := range results {
+			if res.admitted {
+				admittedCount++
+				if res.err != nil {
+					t.Fatalf("round %d worker %d admitted with error: %v", round, i, res.err)
+				}
+				continue
+			}
+			var refusal *remoteReviewAdmissionRefusal
+			if errors.As(res.err, &refusal) && refusal.reason == remoteReviewAvoidedDuplicate {
+				t.Fatalf("round %d worker %d failed as a duplicate of itself: %v", round, i, res.err)
+			}
+		}
+		if admittedCount != 1 {
+			t.Fatalf("round %d admittedCount = %d, want 1 (results=%+v)", round, admittedCount, results)
+		}
+		if claim, err := f.store.GetReviewRequest(f.ctx, key); err != nil || claim.JobID != f.job.ID {
+			t.Fatalf("round %d review claim = %+v (%v), want it held by %s", round, claim, err, f.job.ID)
+		}
 	}
 }

@@ -3824,9 +3824,15 @@ func (w jobWorker) allocatePoolIsolationWorktree(ctx context.Context, job db.Job
 		return poolIsolatedDispatch{}, false, err
 	}
 	client := jobGitClient(repoRecord.CheckoutPath, runner)
+	// An ask reads the last known tip of origin's default branch, like one that
+	// got its worktree at dispatch (#1249), but without a fetch: this runs on the
+	// repo's dispatch loop. Without that ref the allocator takes HEAD.
+	baseRef := ""
+	if strings.TrimSpace(job.Type) == "ask" {
+		baseRef = askBaseRef(ctx, w.Store, payload.Repo, client)
+	}
 	// #739: route through the shared read-only allocator so this reactive top-level
-	// isolation path resolves the ref to HEAD (a committed tip that is always
-	// resolvable — NOT the stale current branch the researchers flagged), holds the
+	// isolation path resolves the ref to a committed tip, holds the
 	// checkout mutation lock, and returns errors LOUDLY. This keeps it behaviorally
 	// aligned with the read-only delegation fan-out and the dispatch-time allocation,
 	// and turns the previously-silent worktree-add failure into a returned error the
@@ -3836,7 +3842,7 @@ func (w jobWorker) allocatePoolIsolationWorktree(ctx context.Context, job db.Job
 	// rather than freezing this repo's dispatch+reap loop.
 	// The RESOLVED home (#2375): it is where config.toml, and so [worktrees], lives, and it is
 	// the home the cleanup validator derives this path from (workflowHome).
-	path, err := workflow.AllocateReadOnlyWorktree(ctx, w.Store, w.workflowHome(), payload.Repo, repoRecord.CheckoutPath, job.ID, "pool-isolation", 0, "", workflow.ReadOnlyWorktreeDispatchLockWaitBudget, client)
+	path, err := workflow.AllocateReadOnlyWorktree(ctx, w.Store, w.workflowHome(), payload.Repo, repoRecord.CheckoutPath, job.ID, workflow.PoolIsolationSegment(job.ID), 0, baseRef, workflow.ReadOnlyWorktreeDispatchLockWaitBudget, client)
 	if err != nil {
 		return poolIsolatedDispatch{}, false, err
 	}

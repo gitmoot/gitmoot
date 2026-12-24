@@ -369,3 +369,53 @@ func TestRoutineReviewWorktreeIsReleasedWhenEnqueueFails(t *testing.T) {
 		t.Fatalf("deterministic path is still occupied after a failed enqueue: %v", err)
 	}
 }
+
+func TestReadOnlySeatUsesUniqueBasenameAndCleanupRecognisesLegacy1596(t *testing.T) {
+	ctx := context.Background()
+	store := openEngineStore(t)
+	seedAgent(t, store, "lead", []string{"implement"}, "gitmoot/gitmoot")
+	seedAgent(t, store, "audit", []string{"review"}, "gitmoot/gitmoot")
+	manager := newExactHeadReviewWorktreeManager()
+	engine := nativeReviewFanoutEngine(t, store, manager)
+
+	ev1 := routineReviewFanoutEvent()
+	ev2 := routineReviewFanoutEvent()
+	ev2.PullRequest = 8
+	ev2.TaskID = "task-8"
+	ev2.Branch = "feat/task-8"
+	ev2.HeadSHA = "head456"
+
+	if err := engine.HandlePullRequestOpened(ctx, ev1); err != nil {
+		t.Fatalf("HandlePullRequestOpened(ev1): %v", err)
+	}
+	if err := engine.HandlePullRequestOpened(ctx, ev2); err != nil {
+		t.Fatalf("HandlePullRequestOpened(ev2): %v", err)
+	}
+	if len(manager.added) != 2 {
+		t.Fatalf("allocations = %d, want 2", len(manager.added))
+	}
+	base1 := filepath.Base(manager.added[0].path)
+	base2 := filepath.Base(manager.added[1].path)
+	if base1 == base2 {
+		t.Fatalf("distinct review jobs collided on worktree basename %q (paths %q and %q)", base1, manager.added[0].path, manager.added[1].path)
+	}
+	root := filepath.Join(engine.Home, "worktrees")
+	jobID := "review-audit-task-7-review-1"
+	payload := JobPayload{Repo: "gitmoot/gitmoot", ReadOnlyWorktree: true}
+	paths, err := expectedDelegationCleanupPaths(root, jobID, "review", payload)
+	if err != nil {
+		t.Fatalf("expectedDelegationCleanupPaths: %v", err)
+	}
+	var sawUnique, sawLegacy bool
+	for _, p := range paths {
+		switch filepath.Base(p) {
+		case ReadOnlySeatSegment(jobID):
+			sawUnique = true
+		case "readonly-seat":
+			sawLegacy = true
+		}
+	}
+	if !sawUnique || !sawLegacy {
+		t.Fatalf("expectedDelegationCleanupPaths = %v, want both unique %q and legacy %q", paths, ReadOnlySeatSegment(jobID), "readonly-seat")
+	}
+}

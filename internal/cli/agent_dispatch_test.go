@@ -7,11 +7,15 @@ import (
 	"errors"
 	"flag"
 	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gitmoot/gitmoot/internal/config"
 	"github.com/gitmoot/gitmoot/internal/db"
@@ -1718,4 +1722,197 @@ func TestAgentReviewJSONStillBypassesForAnUnexpressibleFlagAndNamesOnlyIt(t *tes
 		}
 	}
 	t.Fatalf("no router_bypassed event: %+v", events)
+}
+
+// A server that accepts and never answers must not hold a dispatch: the limit
+// has to end git's transport helper too, not only git.
+func TestAskFetchEndsAStalledTransfer1249(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	checkout := t.TempDir()
+	runGit(t, checkout, "init")
+	runGit(t, checkout, "remote", "add", "origin", "http://"+listener.Addr().String()+"/owner/repo.git")
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- fetchAskRemote(ctx, gitutil.NewHostClient(checkout)) }()
+	select {
+	case err := <-done:
+		if err == nil || ctx.Err() == nil {
+			t.Fatalf("fetch = %v before the limit, want it ended by the limit", err)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("the fetch outlived its limit")
+	}
+}
+
+func TestAskFetchAsksForNoCredentials1249(t *testing.T) {
+	t.Setenv("GIT_TERMINAL_PROMPT", "1")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("WWW-Authenticate", `Basic realm="test"`)
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer server.Close()
+	checkout := t.TempDir()
+	runGit(t, checkout, "init")
+	runGit(t, checkout, "config", "credential.helper", "")
+	runGit(t, checkout, "remote", "add", "origin", server.URL+"/owner/repo.git")
+	err := fetchAskRemote(context.Background(), gitutil.NewHostClient(checkout))
+	if err == nil || !strings.Contains(err.Error(), "terminal prompts disabled") {
+		t.Fatalf("fetch = %v, want a refusal without a prompt", err)
+	}
+}
+
+func TestAskReadOnlyWorktreeFetchesOriginAndFallsBackWithWarning1249(t *testing.T) {
+	stub := fetchDispatchAskRemote
+	fetchDispatchAskRemote = fetchAskRemote
+	defer func() { fetchDispatchAskRemote = stub }()
+	ctx := context.Background()
+	origin := t.TempDir()
+	runGit(t, origin, "init", "--bare")
+
+	seed := t.TempDir()
+	runGit(t, seed, "clone", origin, ".")
+	runGit(t, seed, "config", "user.email", "gitmoot@example.com")
+	runGit(t, seed, "config", "user.name", "Gitmoot")
+	writeFile(t, filepath.Join(seed, "README.md"), "v1\n")
+	runGit(t, seed, "add", "README.md")
+	runGit(t, seed, "commit", "-m", "v1")
+	runGit(t, seed, "branch", "-M", "main")
+	runGit(t, seed, "push", "-u", "origin", "main")
+	runGit(t, origin, "symbolic-ref", "HEAD", "refs/heads/main")
+
+	checkout := t.TempDir()
+	runGit(t, checkout, "clone", origin, ".")
+	staleHead, err := (gitutil.NewHostClient(checkout)).HeadSHA(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Advance origin/main without pulling in the registered checkout.
+	writeFile(t, filepath.Join(seed, "README.md"), "v2\n")
+	runGit(t, seed, "add", "README.md")
+	runGit(t, seed, "commit", "-m", "v2")
+	runGit(t, seed, "push", "origin", "main")
+	freshHead, err := (gitutil.NewHostClient(seed)).HeadSHA(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	home := t.TempDir()
+	store := openCLIJobStore(t, home)
+	defer store.Close()
+
+	t.Run("ask fetches origin and cuts from fresh remote tip", func(t *testing.T) {
+		path, warn, err := maybeAllocateDispatchReadOnlyWorktree(ctx, store, localAgentDispatchRequest{
+			Home:       home,
+			Action:     "ask",
+			Background: true,
+		}, "owner/repo", checkout, "ask-fresh-1249")
+		if err != nil {
+			t.Fatalf("maybeAllocateDispatchReadOnlyWorktree: %v", err)
+		}
+		if warn != "" {
+			t.Fatalf("unexpected fetch warning: %q", warn)
+		}
+		gotHead, err := (gitutil.NewHostClient(path)).HeadSHA(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if gotHead != freshHead {
+			t.Fatalf("ask worktree HEAD = %s, want fetched origin/main %s (stale local HEAD was %s)", gotHead, freshHead, staleHead)
+		}
+	})
+
+	t.Run("an ask the pool isolates reads the same commit under its own name", func(t *testing.T) {
+		const jobID = "ask-pool-1249"
+		seedDaemonWorkerRepo(t, store, "owner/repo", checkout)
+		enqueueDaemonWorkerJob(t, store, workflow.JobRequest{ID: jobID, Agent: "worker", Action: "ask", Repo: "owner/repo", Branch: "main"})
+		job := mustWorkerJob(t, store, jobID)
+		payload, err := daemonJobPayload(job)
+		if err != nil {
+			t.Fatal(err)
+		}
+		iso, ok, err := defaultJobWorker(store, io.Discard, home).allocatePoolIsolationWorktree(ctx, job, payload)
+		if err != nil || !ok {
+			t.Fatalf("allocatePoolIsolationWorktree = (%v, %v), want (true, nil)", ok, err)
+		}
+		if got := filepath.Base(iso.worktreePath); !strings.Contains(got, jobID) {
+			t.Fatalf("pool worktree name = %q, want one that names the job", got)
+		}
+		gotHead, err := (gitutil.NewHostClient(iso.worktreePath)).HeadSHA(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if gotHead != freshHead {
+			t.Fatalf("pool ask worktree HEAD = %s, want origin/main %s", gotHead, freshHead)
+		}
+	})
+
+	t.Run("no default branch of origin is said aloud", func(t *testing.T) {
+		bare := t.TempDir()
+		runGit(t, bare, "init", "--bare")
+		local := t.TempDir()
+		runGit(t, local, "clone", checkout, ".")
+		runGit(t, local, "remote", "set-url", "origin", bare)
+		runGit(t, local, "remote", "set-head", "origin", "--delete")
+		runGit(t, local, "update-ref", "-d", "refs/remotes/origin/main")
+		_, warn, err := maybeAllocateDispatchReadOnlyWorktree(ctx, store, localAgentDispatchRequest{
+			Home: home, Action: "ask", Background: true,
+		}, "owner/repo", local, "ask-no-ref-1249")
+		if err != nil {
+			t.Fatalf("maybeAllocateDispatchReadOnlyWorktree: %v", err)
+		}
+		if !strings.Contains(warn, "no default branch") {
+			t.Fatalf("warning = %q, want the local commit named as fallback", warn)
+		}
+	})
+
+	t.Run("without origin/HEAD the registered default branch counts, not the current one", func(t *testing.T) {
+		if err := store.UpsertRepo(ctx, db.Repo{Owner: "owner", Name: "repo", CheckoutPath: checkout, DefaultBranch: "main", PollInterval: "30s"}); err != nil {
+			t.Fatal(err)
+		}
+		runGit(t, seed, "push", "origin", staleHead+":refs/heads/feature")
+		local := t.TempDir()
+		runGit(t, local, "clone", origin, ".")
+		runGit(t, local, "remote", "set-head", "origin", "--delete")
+		runGit(t, local, "checkout", "feature")
+		client := gitutil.NewHostClient(local)
+		if got := askBaseRef(ctx, store, "owner/repo", client); got != freshHead {
+			t.Fatalf("base = %s, want origin/main %s", got, freshHead)
+		}
+		if got := askBaseRef(ctx, store, "owner/unregistered", client); got != "" {
+			t.Fatalf("base for an unknown repository = %s, want none", got)
+		}
+	})
+
+	t.Run("fetch failure falls back to local commit with warning", func(t *testing.T) {
+		origFetch := fetchDispatchAskRemote
+		fetchDispatchAskRemote = func(context.Context, gitutil.Client) error {
+			return errors.New("network unreachable")
+		}
+		defer func() { fetchDispatchAskRemote = origFetch }()
+
+		path, warn, err := maybeAllocateDispatchReadOnlyWorktree(ctx, store, localAgentDispatchRequest{
+			Home:       home,
+			Action:     "ask",
+			Background: true,
+		}, "owner/repo", checkout, "ask-fallback-1249")
+		if err != nil {
+			t.Fatalf("maybeAllocateDispatchReadOnlyWorktree on fetch failure: %v", err)
+		}
+		if !strings.Contains(warn, "network unreachable") {
+			t.Fatalf("fetch fallback warning = %q, want fetch error mentioned", warn)
+		}
+		gotHead, err := (gitutil.NewHostClient(path)).HeadSHA(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if gotHead != staleHead {
+			t.Fatalf("fallback ask worktree HEAD = %s, want local HEAD %s", gotHead, staleHead)
+		}
+	})
 }

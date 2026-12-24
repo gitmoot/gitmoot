@@ -155,8 +155,15 @@ func TestHubClientAddsNotesInsideTheRolesScope3278(t *testing.T) {
 	if code, out, diag := add("from the client", "--repo", "gitmoot/implementation", "--author", "gm-omp-impl"); code != 0 || !strings.Contains(out, "saved note to campaign shared/plan") {
 		t.Fatalf("note add: exit %d %q %q", code, out, diag)
 	}
+	// Without --author the hub fills in the role: no warning, no refusal.
+	for _, env := range []string{"", "GM-OMP-IMPL"} {
+		t.Setenv("GITMOOT_ORG_ROLE", env)
+		if code, _, diag := add("no author given", "--repo", "gitmoot/implementation"); code != 0 || diag != "" {
+			t.Fatalf("note add without --author, role %q: exit %d %q", env, code, diag)
+		}
+	}
 	after, err := f.store.ListWorkflowNotes(context.Background(), "shared/plan", 0)
-	if err != nil || len(after) != 5 {
+	if err != nil || len(after) != 7 {
 		t.Fatalf("notes after: %d %v", len(after), err)
 	}
 	if meta, err := f.store.GetWorkflowMeta(context.Background(), "shared/plan"); err != nil || meta.Author != "gitmoot" || meta.WorkDir != "/hub/only/dir" {

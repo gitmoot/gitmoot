@@ -3,11 +3,13 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
 
 	"github.com/gitmoot/gitmoot/internal/db"
+	gitutil "github.com/gitmoot/gitmoot/internal/git"
 	"github.com/gitmoot/gitmoot/internal/workflow"
 )
 
@@ -98,7 +100,12 @@ func classifyCheckoutContention(cause error) (checkoutContentionKind, string) {
 	case strings.Contains(text, "is locked by"):
 		return checkoutContentionLock, ""
 	case strings.Contains(text, "has uncommitted changes"):
-		return checkoutContentionDirty, "the registered checkout has uncommitted changes; commit, stash, or discard them (git checkout -- .) so the job's pre-flight can pass, then it auto-retries"
+		files := ""
+		var dirty dirtyCheckout
+		if errors.As(cause, &dirty) && dirty.files != "" {
+			files = " (" + dirty.files + ")"
+		}
+		return checkoutContentionDirty, "the registered checkout has uncommitted changes" + files + "; inspect them (git status / git diff) and stash or commit them so the job's pre-flight can pass, then it auto-retries"
 	case strings.Contains(text, "checkout head is"):
 		return checkoutContentionDirty, "the registered checkout is on the wrong commit; sync it to the head the job expects (git fetch && git reset --hard <sha>), then it auto-retries"
 	}
@@ -226,4 +233,52 @@ func (w jobWorker) holdCheckoutContention(ctx context.Context, job db.Job, paylo
 	// job.failed precedes it: finishQueuedJob was never called (pre-terminal).
 	emitDaemonTerminalEvent(ctx, w.eventSink(), w.Store, job.ID, daemonTerminalDeferred, string(workflow.JobQueued), message)
 	return true, nil
+}
+
+const maxDirtyCheckoutFilesReported = 10
+
+// dirtyCheckout is the pre-flight refusal of a checkout with uncommitted
+// changes; files lists some of them and is empty when git could not say.
+type dirtyCheckout struct{ checkout, files string }
+
+func (d dirtyCheckout) Error() string {
+	if d.files == "" {
+		return fmt.Sprintf("checkout %s has uncommitted changes", d.checkout)
+	}
+	return fmt.Sprintf("checkout %s has uncommitted changes (%s)", d.checkout, d.files)
+}
+
+func dirtyCheckoutError(ctx context.Context, git gitutil.Client, checkout string) error {
+	status, err := git.StatusPorcelain(ctx)
+	if err != nil {
+		return dirtyCheckout{checkout: checkout}
+	}
+	return dirtyCheckout{checkout: checkout, files: formatDirtyCheckoutFiles(parsePorcelainDirtyFiles(status))}
+}
+
+func parsePorcelainDirtyFiles(status string) []string {
+	var files []string
+	for _, line := range strings.Split(status, "\n") {
+		line = strings.TrimRight(line, "\r")
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		switch {
+		case len(line) > 3 && line[2] == ' ':
+			files = append(files, strings.TrimSpace(line[3:]))
+		case len(line) > 2 && line[1] == ' ':
+			files = append(files, strings.TrimSpace(line[2:]))
+		default:
+			files = append(files, trimmed)
+		}
+	}
+	return files
+}
+
+func formatDirtyCheckoutFiles(files []string) string {
+	if len(files) <= maxDirtyCheckoutFilesReported {
+		return strings.Join(files, ", ")
+	}
+	return fmt.Sprintf("%s and %d more", strings.Join(files[:maxDirtyCheckoutFilesReported], ", "), len(files)-maxDirtyCheckoutFilesReported)
 }

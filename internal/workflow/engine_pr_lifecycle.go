@@ -387,7 +387,7 @@ func (e Engine) prepareNativeReviewWorktree(ctx context.Context, request JobRequ
 	if err != nil {
 		return request, false, err
 	}
-	path, err := placement.DelegationPath(request.Repo, request.ID, "readonly-seat", 0)
+	path, err := placement.DelegationPath(request.Repo, request.ID, ReadOnlySeatSegment(request.ID), 0)
 	if err != nil {
 		return request, false, err
 	}
@@ -431,7 +431,7 @@ type PullRequestFetcher interface {
 // two-minute checkout-mutation wait would freeze that repo's whole dispatch loop.
 func (e Engine) allocateNativeReviewWorktree(ctx context.Context, request JobRequest, manager ReadOnlyWorktreeManager, head string) error {
 	allocate := func() error {
-		_, err := AllocateReadOnlyWorktree(ctx, e.Store, e.Home, request.Repo, e.DelegationCheckout, request.ID, "readonly-seat", 0, head, ReadOnlyWorktreeDispatchLockWaitBudget, manager)
+		_, err := AllocateReadOnlyWorktree(ctx, e.Store, e.Home, request.Repo, e.DelegationCheckout, request.ID, ReadOnlySeatSegment(request.ID), 0, head, ReadOnlyWorktreeDispatchLockWaitBudget, manager)
 		return err
 	}
 	err := allocate()

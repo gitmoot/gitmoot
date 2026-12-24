@@ -21,9 +21,11 @@ func FormatOrgEscalateNote(from, to, wf, question string) string {
 
 // ParseOrgEscalateNote decodes the typed escalation prefix. The first closing
 // bracket ends the key block, so brackets in the question are preserved.
+// Unknown extra key=value header fields are ignored; missing required fields or
+// duplicate keys still fail.
 func ParseOrgEscalateNote(body string) (from, to, wf, question string, ok bool) {
 	values, question, ok := parseAddressedOrgNote("escalate", body)
-	if !ok || (len(values) != 2 && len(values) != 3) || (len(values) == 3 && values["wf"] == "") {
+	if !ok {
 		return "", "", "", "", false
 	}
 	from, to, wf = values["from"], values["to"], values["wf"]

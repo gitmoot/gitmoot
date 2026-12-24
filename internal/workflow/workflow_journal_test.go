@@ -42,7 +42,7 @@ func TestHandlePullRequestReadyToMergeJournalsWorkflowOnce(t *testing.T) {
 	if inserted, err := RecordPullRequestWorkflowTransition(context.Background(), store, event, PullRequestJournalOpened); err != nil || inserted {
 		t.Fatalf("late PR-open backfill = inserted %v, err=%v; must not regress ready status", inserted, err)
 	}
-	assertWorkflowJournalTransition(t, store, "[auto:pr:958:ready] PR #958 checks green — ready to merge", "ready_to_merge")
+	assertWorkflowJournalTransition(t, store, "[auto:pr:958:ready] PR #958 ready to merge", "ready_to_merge")
 }
 
 func TestHandleReviewPullRequestClosedJournalsWorkflowOnce(t *testing.T) {
@@ -219,5 +219,25 @@ func assertWorkflowJournalTransition(t *testing.T, store *db.Store, wantBody, wa
 	meta, err := store.GetWorkflowMeta(ctx, "release/lifecycle")
 	if err != nil || meta.Status != wantStatus || meta.Description != "Human stable description" {
 		t.Fatalf("meta = %+v, err=%v", meta, err)
+	}
+}
+
+func TestPullRequestJournalReadyDoesNotClaimChecksGreen1733(t *testing.T) {
+	store := openEngineStore(t)
+	ctx := context.Background()
+	event := seedWorkflowJournalLifecycle(t, store, TaskReviewing)
+	inserted, err := RecordPullRequestWorkflowTransition(ctx, store, event, PullRequestJournalReady)
+	if err != nil || !inserted {
+		t.Fatalf("RecordPullRequestWorkflowTransition = (inserted=%v, err=%v)", inserted, err)
+	}
+	notes, err := store.ListWorkflowNotes(ctx, "release/lifecycle", 0)
+	if err != nil || len(notes) != 1 {
+		t.Fatalf("notes = %+v, err=%v; want 1", notes, err)
+	}
+	if strings.Contains(notes[0].Body, "checks green") {
+		t.Fatalf("ready journal note claims checks green without observing any check: %q", notes[0].Body)
+	}
+	if notes[0].Body != "[auto:pr:958:ready] PR #958 ready to merge" {
+		t.Fatalf("ready journal note = %q, want %q", notes[0].Body, "[auto:pr:958:ready] PR #958 ready to merge")
 	}
 }
