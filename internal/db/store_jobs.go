@@ -2876,9 +2876,9 @@ const (
 )
 
 // RecordReviewLevelStatus records on jobID that the review-level status could
-// not be posted (failure says why), or, with an empty failure, that it was.
-// Only a change is recorded: a failure while none is outstanding, and a post
-// that ends an outstanding failure.
+// not be posted (failure says why), or, with an empty failure, that an earlier
+// failure is settled: by a post, or because there was nothing to post. Only a
+// change is recorded: a failure while none is outstanding, and its settlement.
 func (s *Store) RecordReviewLevelStatus(ctx context.Context, jobID string, failure string) error {
 	kind, wantOutstanding := JobEventReviewLevelStatusFailed, false
 	if failure == "" {
