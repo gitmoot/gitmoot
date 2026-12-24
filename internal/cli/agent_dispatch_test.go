@@ -8,6 +8,8 @@ import (
 	"flag"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -1744,6 +1746,23 @@ func TestAskFetchEndsAStalledTransfer1249(t *testing.T) {
 		}
 	case <-time.After(20 * time.Second):
 		t.Fatal("the fetch outlived its limit")
+	}
+}
+
+func TestAskFetchAsksForNoCredentials1249(t *testing.T) {
+	t.Setenv("GIT_TERMINAL_PROMPT", "1")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("WWW-Authenticate", `Basic realm="test"`)
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer server.Close()
+	checkout := t.TempDir()
+	runGit(t, checkout, "init")
+	runGit(t, checkout, "config", "credential.helper", "")
+	runGit(t, checkout, "remote", "add", "origin", server.URL+"/owner/repo.git")
+	err := fetchAskRemote(context.Background(), gitutil.NewHostClient(checkout))
+	if err == nil || !strings.Contains(err.Error(), "terminal prompts disabled") {
+		t.Fatalf("fetch = %v, want a refusal without a prompt", err)
 	}
 }
 

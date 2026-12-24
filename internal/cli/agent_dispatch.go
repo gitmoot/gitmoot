@@ -352,11 +352,16 @@ const askFetchTimeout = 30 * time.Second
 var fetchDispatchAskRemote = fetchAskRemote
 
 // fetchAskRemote kills the whole process group at the limit: git's transport
-// helper outlives a killed git and holds its output pipe open.
+// helper outlives a killed git and holds its output pipe open. Prompts are off
+// for git and for ssh, since that group is in the background of the caller's
+// terminal and could never read an answer.
 func fetchAskRemote(ctx context.Context, git gitutil.Client) error {
 	ctx, cancel := context.WithTimeout(ctx, askFetchTimeout)
 	defer cancel()
-	return gitutil.NewClient(git.Dir(), subprocess.GroupRunner{}).FetchRemote(ctx, "origin")
+	runner := subprocess.EnvInjectingRunner{Inner: subprocess.GroupRunner{}, Env: []string{
+		"GIT_TERMINAL_PROMPT=0", "GIT_ASKPASS=", "SSH_ASKPASS=false", "SSH_ASKPASS_REQUIRE=force",
+	}}
+	return gitutil.NewClient(git.Dir(), runner).FetchRemote(ctx, "origin")
 }
 
 type localAgentDispatchRequest struct {
