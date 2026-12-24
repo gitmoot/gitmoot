@@ -1430,10 +1430,11 @@ func wakeExplicitlyMuted(rules []db.EventRule, event events.Event) bool {
 }
 
 // wakeKindDeliversWithoutRule names the kinds for which matchingWakeRules
-// delivers an addressed wake even when the role has no rule.
+// delivers an addressed wake even when the role has no rule. A blocked notice
+// is stored as an event; nothing writes a wake of the kind blocked any more.
 func wakeKindDeliversWithoutRule(kind string) bool {
 	switch kind {
-	case db.WakeOutboxKindReply, db.WakeOutboxKindDirective, db.WakeOutboxKindFact, db.WakeOutboxKindEvent:
+	case db.WakeOutboxKindReply, db.WakeOutboxKindDirective, db.WakeOutboxKindFact, db.WakeOutboxKindEvent, db.WakeOutboxKindBlocked:
 		return true
 	}
 	return false

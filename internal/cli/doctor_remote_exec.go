@@ -8,6 +8,7 @@ import (
 
 	"github.com/gitmoot/gitmoot/internal/config"
 	"github.com/gitmoot/gitmoot/internal/doctor"
+	remoteexec "github.com/gitmoot/gitmoot/internal/execbackend/remote"
 )
 
 const remoteExecDoctorCheckName = "remote exec config"
@@ -83,27 +84,21 @@ func remoteExecDoctorCheck(paths config.Paths) (doctor.Check, bool) {
 const remoteExecCostDoctorCheckName = "remote exec cost"
 
 // remoteExecCostWarningDoctorCheck warns when cost_per_hour_usd is set and
-// cost_per_attempt_usd is below (job_timeout_max + runtimeLeaseTeardownGrace)
-// * cost_per_hour_usd (#2144). This is a non-blocking warning so operators can
-// still lower limits on purpose to hold reviews.
+// cost_per_attempt_usd is below what one cloud sandbox can cost in its whole
+// lifetime (#2144). Only cloud providers have cost keys, and they end every
+// sandbox at remoteexec.ProviderMaxTTL. This is a non-blocking warning so
+// operators can still lower limits on purpose to hold reviews.
 func remoteExecCostWarningDoctorCheck(paths config.Paths) (doctor.Check, bool) {
 	cfg, err := config.LoadRemoteExecConfig(paths)
 	if err != nil {
 		return doctor.Check{}, false
 	}
-	daemonCfg, err := config.LoadDaemonRuntimeConfig(paths)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return doctor.Check{}, false
-	}
-	_, jobTimeoutMax := daemonCfg.JobTimeoutPolicy()
-	maxLifetime := jobTimeoutMax + runtimeLeaseTeardownGrace
-
 	var warnings []string
-	if msg, short := cfg.ExecBackendCost.AttemptReservationShortfall(maxLifetime); short {
+	if msg, short := cfg.ExecBackendCost.AttemptReservationShortfall(remoteexec.ProviderMaxTTL); short {
 		warnings = append(warnings, msg)
 	}
 	if cfg.AnySandbox != nil {
-		if msg, short := cfg.AnySandbox.Cost.AttemptReservationShortfall(maxLifetime); short {
+		if msg, short := cfg.AnySandbox.Cost.AttemptReservationShortfall(remoteexec.ProviderMaxTTL); short {
 			warnings = append(warnings, msg)
 		}
 	}

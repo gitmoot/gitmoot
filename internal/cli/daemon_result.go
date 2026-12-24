@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/gitmoot/gitmoot/internal/db"
+	remoteexec "github.com/gitmoot/gitmoot/internal/execbackend/remote"
 	"github.com/gitmoot/gitmoot/internal/runtime"
 	"github.com/gitmoot/gitmoot/internal/workflow"
 )
@@ -112,7 +113,13 @@ type jobTimeoutEvidence struct {
 	Timeout  time.Duration
 	Source   string
 	Agent    string
+	// SandboxEnd says that the sandbox's fixed lifetime set the deadline, so
+	// raising job_timeout would not have helped.
+	SandboxEnd bool
 }
+
+// errSandboxLifetimeOver is the reason of a run its cloud sandbox cut short.
+var errSandboxLifetimeOver = fmt.Errorf("the run reached the end of its cloud sandbox, which lives at most %s; job_timeout cannot extend it", remoteexec.ProviderMaxTTL)
 
 func formatOptionalDuration(d time.Duration) string {
 	if d <= 0 {
@@ -261,8 +268,11 @@ func (w jobWorker) finalizeTimedOutJob(ctx context.Context, job db.Job, payload 
 		DeliveryError:    deliveryError,
 	})
 	reason := fmt.Sprintf("job %s exceeded its run deadline: %v", job.ID, cause)
-	if evidence.Timeout > 0 {
-		reason = fmt.Sprintf("job %s exceeded %v", job.ID, formatJobTimeoutError(evidence.Timeout, evidence.Source, evidence.Agent, cause))
+	switch {
+	case evidence.SandboxEnd:
+		reason = fmt.Sprintf("job %s: %v", job.ID, errSandboxLifetimeOver)
+	case evidence.Timeout > 0:
+		reason = fmt.Sprintf("job %s: %v", job.ID, formatJobTimeoutError(evidence.Timeout, evidence.Source, evidence.Agent, cause))
 	}
 	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()

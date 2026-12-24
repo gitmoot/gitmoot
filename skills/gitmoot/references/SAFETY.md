@@ -101,6 +101,7 @@ on the runtime recorded on it. Incidents recorded on a removed runtime (`codex`,
 an incident with no recorded runtime, or one whose stored runtime is neither
 current nor a removed one (a corrupt row), holds the whole role. An incident
 clears at its reset time or on the role's next successful run on that runtime.
+`gitmoot org seat clear-unavailable NAME` clears it by hand.
 
 ## Files and secrets
 

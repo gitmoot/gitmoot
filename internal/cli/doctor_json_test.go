@@ -283,6 +283,9 @@ func TestOrgEventRulesDoctorCheck1373And1363(t *testing.T) {
 				event.RootID = "awaited-fact:1"
 			case db.WakeOutboxKindEvent:
 				event.Type, event.Cause = events.EventJobNeedsAttention, "ask_gate"
+			case db.WakeOutboxKindBlocked:
+				// The producer of blocked notices stores them as events.
+				event.WakeKind, event.Type, event.Cause = db.WakeOutboxKindEvent, events.EventJobBlocked, "blocked_since"
 			}
 			delivered := len(matchingWakeRules(nil, event)) != 0
 			if delivered != wakeKindDeliversWithoutRule(missingKind) {

@@ -532,6 +532,20 @@ func TestSweepMissingRegisteredRepoCheckouts(t *testing.T) {
 	if kinds := classifyEventRuleKinds(got); len(kinds) != 1 || kinds[0] != "attention" {
 		t.Fatalf("classifyEventRuleKinds = %v, want [attention]", kinds)
 	}
+	// The real sink gives it to the repository's own role, without any rule.
+	ownerHome := t.TempDir()
+	ownerPaths := config.PathsForHome(ownerHome)
+	if err := os.MkdirAll(filepath.Dir(ownerPaths.ConfigFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(ownerPaths.ConfigFile, []byte("[org.roles.\"owner\"]\nscope=[\"*\"]\npane=\"w1:p0\"\n[org.roles.\"acme-seat\"]\nparent=\"owner\"\nscope=[\"acme/enabled\"]\npane=\"w1:p1\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	(&eventRuleSink{store: store, home: ownerHome}).Emit(ctx, got)
+	pending, err := store.ListWakeOutbox(ctx, db.WakeOutboxStatePending)
+	if err != nil || len(pending) != 1 || pending[0].TargetRole != "acme-seat" {
+		t.Fatalf("stored wakes = %+v, err=%v, want one for acme-seat", pending, err)
+	}
 
 	// Repeated ticks during the same disappearance must not repeat the alert.
 	sweep()

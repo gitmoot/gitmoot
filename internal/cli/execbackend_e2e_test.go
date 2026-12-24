@@ -417,7 +417,7 @@ func TestP2GapSupervisorAdvanceResolvesJobSubprocessRunner(t *testing.T) {
 	}
 	poller.GitHubClient = func(string) github.Client {
 		return &cliPollFakeGitHub{pulls: []github.PullRequest{{
-			Number: 7, Title: "P2 supervisor", State: "open", HeadRef: "task-p2", BaseRef: "main", HeadSHA: "p2-head",
+			Number: 7, Title: "P2 supervisor", State: "open", HeadRef: "task-p2", HeadRepoFullName: "owner/repo", BaseRef: "main", HeadSHA: "p2-head",
 		}}}
 	}
 

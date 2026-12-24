@@ -181,6 +181,39 @@ func observedJobLifecycleForTest(t *testing.T, store *db.Store, jobID string) jo
 	return observedJobLifecycle(job)
 }
 
+// A cloud sandbox ends after an hour whatever job_timeout says; naming that
+// setting would send the operator to a knob that cannot help.
+func TestTimeoutAtTheSandboxEndDoesNotBlameJobTimeout1724(t *testing.T) {
+	ctx := context.Background()
+	store := daemonWorkerStore(t)
+	seedDaemonWorkerRepo(t, store, "owner/repo", t.TempDir())
+	seedDaemonWorkerAgent(t, store, "audit", runtime.ShellRuntime, "", []string{"ask"}, "owner/repo")
+	enqueueDaemonWorkerJob(t, store, workflow.JobRequest{ID: "sandbox-end", Agent: "audit", Action: "ask", Repo: "owner/repo", Branch: "main"})
+	if claimed, err := store.ClaimRunningJob(ctx, "sandbox-end", string(workflow.JobQueued), string(workflow.JobRunning), db.JobEvent{Kind: string(workflow.JobRunning)}, 1, "boot"); err != nil || !claimed {
+		t.Fatalf("claim: %t, %v", claimed, err)
+	}
+	running, err := store.GetJob(ctx, "sandbox-end")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	if err := defaultJobWorker(store, &bytes.Buffer{}).handleRunJobError(ctx, running.ID, observedJobLifecycle(running), context.DeadlineExceeded,
+		jobTimeoutEvidence{Deadline: now, Started: now.Add(-55 * time.Minute), Timeout: 4 * time.Hour, Source: "daemon default", Agent: "audit", SandboxEnd: true}); err != nil {
+		t.Fatal(err)
+	}
+	stored, err := store.GetJob(ctx, running.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload, err := daemonJobPayload(stored)
+	if err != nil || payload.Result == nil {
+		t.Fatalf("result = %+v, err = %v", payload.Result, err)
+	}
+	if s := payload.Result.Summary; !strings.Contains(s, "end of its cloud sandbox") || strings.Contains(s, "job_timeout=") {
+		t.Fatalf("summary = %q, want the sandbox named and not the job_timeout value", s)
+	}
+}
+
 func TestFinalizeTimedOutJobNamesJobTimeoutSetting1724(t *testing.T) {
 	ctx := context.Background()
 	store := daemonWorkerStore(t)

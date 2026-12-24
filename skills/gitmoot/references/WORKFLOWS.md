@@ -166,13 +166,13 @@ backing cloud honours timeout extensions depends on that cloud. Workspaces
 refuse the provider, and `--evidence-manifest` stays E2B-only. `gitmoot
 doctor` preflights a declared section, key file included, and warns (without
 refusing the config) when `cost_per_hour_usd > 0` and `cost_per_attempt_usd`
-is below `(job_timeout_max + 2m) * cost_per_hour_usd`.
+is below `cost_per_hour_usd`, since a cloud sandbox lives at most one hour.
 
 `gitmoot doctor` also warns when:
 - `[org].directive_ack_ttl` is set while `[org].directive_done_ttl` is unset (completion reminders are off; set `directive_done_ttl = "0s"` explicitly to silence).
-- Any non-`owner` org role is missing an enabled wake rule for `blocked` or `escalation`. Replies, directives, awaited facts and event notices reach the role they are addressed to without a rule. The `owner` role is exempt because owner wakes are delivered via Herdr Gram / coordinator sweep rather than per-role pane event rules.
+- Any non-`owner` org role is missing an enabled wake rule for `escalation`. Replies, directives, awaited facts and event notices (blocked work included) reach the role they are addressed to without a rule. The `owner` role is exempt because owner wakes are delivered via Herdr Gram / coordinator sweep rather than per-role pane event rules.
 
-Newly created agent types default to `job_timeout = "3h"` (matching `DefaultReviewJobTimeout`), and deadline-exceeded failures name `job_timeout` and its configured value.
+Newly created agent types default to `job_timeout = "3h"` (matching `DefaultReviewJobTimeout`), and a run stopped by its deadline names `job_timeout` and its configured value, or the end of the cloud sandbox when that came first.
 
 A repository routed to AnySandbox can also name which cloud behind it to try
 first:

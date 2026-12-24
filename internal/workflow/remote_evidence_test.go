@@ -36,6 +36,7 @@ func TestRemoteChecksEvidenceCeiling(t *testing.T) {
 		{"not recovered by later failing run", []string{"go test ./internal/bridge/ -> exit 127", "/usr/local/go/bin/go test ./internal/bridge/ -> FAIL"}, EvidenceExecuted, true, nil},
 		{"not recovered by later unclear bare command", []string{"go test ./internal/bridge/ -> exit 127", "/usr/local/go/bin/go test ./internal/bridge/"}, EvidenceExecuted, true, nil},
 		{"not recovered by later CI-verified record", []string{"go test ./internal/bridge/ -> exit 127", "CI-verified: /usr/local/go/bin/go test ./internal/bridge/ -> success; run 1 job 2"}, EvidenceExecuted, true, nil},
+		{"not recovered by another check in the same directory", []string{"cd services/api; go test ./... -> go: command not found", "cd services/api; ls -> ok"}, EvidenceExecuted, true, nil},
 		{"not recovered when prose has no check identity", []string{"initial PATH lookup failed: exit 127", "/usr/local/go/bin/go test ./... -> ok"}, EvidenceExecuted, true, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
