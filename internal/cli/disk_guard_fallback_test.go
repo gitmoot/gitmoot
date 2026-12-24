@@ -209,7 +209,7 @@ func TestRetryHoldEndingDuringThePassIsNotReportedAsAHold3313(t *testing.T) {
 func TestReviewUnderAnImpossibleRemoteLimitNamesIt3313(t *testing.T) {
 	for limit, want := range map[string]string{
 		"cost_max_reserved_usd = 0\n":   "no compute-dollar ceiling is set",
-		"cost_max_reserved_usd = 0.5\n": "one run reserves $1.00, more than the whole remote limit of $0.50",
+		"cost_max_reserved_usd = 0.5\n": "one run reserves $1.00, more than its remote provider's whole limit of $0.50",
 	} {
 		ctx, store, worker := fallbackFixture(t, 20)
 		paths, err := worker.configPaths()
@@ -261,7 +261,10 @@ func TestReviewWaitingForRemoteBudgetSaysSo3313(t *testing.T) {
 			held = append(held, m.Body)
 		}
 	}
-	if len(held) != 1 || !strings.Contains(held[0], "waits for a free place in the remote backend's budget") {
+	if len(held) != 1 || !strings.Contains(held[0], "waits for a free place in the remote provider's budget") {
 		t.Fatalf("alerts for the waiting review = %q; want one naming the budget", held)
+	}
+	if slices.Contains(eventKinds(t, ctx, store, "review-4"), diskGuardReviewHeldEventKind) {
+		t.Fatal("the budget wait used up the alert of a hold that does not end by itself")
 	}
 }

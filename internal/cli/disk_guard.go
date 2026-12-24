@@ -438,7 +438,7 @@ func diskGuardRemoteReviews(ctx context.Context, worker jobWorker, jobs []db.Job
 			continue
 		}
 		if jobCap.PerAttemptUSD > jobCap.MaxReservedUSD {
-			diskGuardHoldReview(ctx, worker, job, payload, reason, fmt.Errorf("one run reserves $%.2f, more than the whole remote limit of $%.2f ([remote_exec] cost_max_reserved_usd)", jobCap.PerAttemptUSD, jobCap.MaxReservedUSD))
+			diskGuardHoldReview(ctx, worker, job, payload, reason, fmt.Errorf("one run reserves $%.2f, more than its remote provider's whole limit of $%.2f (cost_max_reserved_usd)", jobCap.PerAttemptUSD, jobCap.MaxReservedUSD))
 			continue
 		}
 		unrouted := payload
@@ -468,8 +468,8 @@ func diskGuardRemoteReviews(ctx context.Context, worker jobWorker, jobs []db.Job
 			// Only the first is a wait to report.
 			if stored, err := worker.Store.GetJob(ctx, job.ID); err == nil && stored.State == job.State &&
 				stored.LifecycleGeneration == job.LifecycleGeneration && stored.Payload == job.Payload {
-				diskGuardAlert(ctx, worker, job, unrouted, diskGuardReviewHeldEventKind,
-					fmt.Sprintf("cannot run on this host now (%s) and waits for a free place in the remote backend's budget ([remote_exec] cost and concurrency limits). It moves by itself once there is room.", reason))
+				diskGuardAlert(ctx, worker, job, unrouted, diskGuardBudgetWaitEventKind,
+					fmt.Sprintf("cannot run on this host now (%s) and waits for a free place in the remote provider's budget (its cost and concurrency limits). It moves by itself once there is room.", reason))
 			}
 			continue
 		}

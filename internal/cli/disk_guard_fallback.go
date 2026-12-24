@@ -33,6 +33,10 @@ const (
 	// diskGuardReviewHeldEventKind marks a review that is held off this host
 	// for capacity and cannot run remotely; its alert is sent once.
 	diskGuardReviewHeldEventKind = "disk_guard_review_held"
+	// diskGuardBudgetWaitEventKind marks a review that waits for room in the
+	// remote budget. It is its own kind because it ends by itself: it must not
+	// use up the one alert of a later hold that does not (#3313).
+	diskGuardBudgetWaitEventKind = "disk_guard_remote_budget_wait"
 	// diskGuardRoutedAlertEventKind marks that the requester was told about a
 	// remote route; it keeps the alert to one per job across daemon passes.
 	diskGuardRoutedAlertEventKind = "disk_guard_route_alerted"

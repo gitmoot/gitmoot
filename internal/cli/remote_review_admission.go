@@ -297,8 +297,9 @@ func (w jobWorker) admitRemoteReview(ctx context.Context, job db.Job, payload wo
 				return false, err
 			}
 			if !takeover {
-				// Another review took the dead holder's place first: name it.
-				if claim, err = w.Store.GetReviewRequest(ctx, subjectKey); err != nil {
+				// The dead holder's claim was released or taken over in between:
+				// claim the free subject, or name the review that has it now.
+				if claim, takeover, err = w.Store.ClaimReviewRequest(ctx, subjectKey, job.ID, purpose, requester, reviewRequestOwner()); err != nil {
 					return false, err
 				}
 			}
