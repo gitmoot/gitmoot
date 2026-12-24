@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -12,6 +14,7 @@ import (
 	"github.com/gitmoot/gitmoot/internal/db"
 	"github.com/gitmoot/gitmoot/internal/execbackend"
 	"github.com/gitmoot/gitmoot/internal/runtime"
+	"github.com/gitmoot/gitmoot/internal/subprocess"
 	"github.com/gitmoot/gitmoot/internal/transcript"
 	"github.com/gitmoot/gitmoot/internal/workflow"
 )
@@ -220,11 +223,27 @@ func (w jobWorker) guardRemoteReviewEvidence(adapter workflow.DeliveryAdapter, l
 		return adapter
 	}
 	runner := execbackend.InstanceRunner{Backend: lifecycle, Instance: instance}
+	logStart := w.jobLogSize(jobID)
 	return reviewEvidenceGuardAdapter{inner: adapter, verify: func(ctx context.Context) error {
 		return w.verifyRemoteReviewEvidence(ctx, runner, instance, jobID, evidence, "after_delivery")
 	}, inspect: func(ctx context.Context, agent runtime.Agent) {
-		w.recordReviewEvidenceInspection(ctx, jobID, evidence, effectiveTranscriptRuntime(payload, agent))
+		w.recordReviewEvidenceInspection(ctx, jobID, evidence, effectiveTranscriptRuntime(payload, agent), logStart)
 	}}
+}
+
+// jobLogSize is where the job's log ends now. The log keeps every attempt of
+// its job, so this is where the attempt about to start begins.
+func (w jobWorker) jobLogSize(jobID string) int64 {
+	paths, err := w.configPaths()
+	if err != nil {
+		return 0
+	}
+	log, err := transcript.OpenJobLog(transcript.ResolveJobLogPath(paths.Logs, jobID))
+	if err != nil {
+		return 0
+	}
+	defer log.Close()
+	return log.Size()
 }
 
 // reviewEvidenceInspection is the review_evidence_inspected event (#2483):
@@ -241,13 +260,15 @@ type reviewEvidenceInspection struct {
 	TranscriptGap bool `json:"transcript_gap,omitempty"`
 }
 
-// recordReviewEvidenceInspection reads the job's retained transcript and
-// records the inspection. A file counts as opened when any tool call's input
+// recordReviewEvidenceInspection reads the job's retained transcript from
+// logStart, where this attempt began, and records the inspection: an earlier
+// attempt that was lost opened no file for this verdict, while every turn of
+// this one counts. A file counts as opened when any tool call's input
 // names its sandbox file name (a read of the image, a cat/sed/grep of the log).
 // A directory listing names no individual file, and a glob that never names it
 // is not counted, so "not opened" means "never named by a tool call". Without
 // a readable transcript nothing is recorded: no evidence is not a flag.
-func (w jobWorker) recordReviewEvidenceInspection(ctx context.Context, jobID string, evidence *workflow.ReviewEvidence, runtimeName string) {
+func (w jobWorker) recordReviewEvidenceInspection(ctx context.Context, jobID string, evidence *workflow.ReviewEvidence, runtimeName string, logStart int64) {
 	paths, err := w.configPaths()
 	if err != nil {
 		return
@@ -256,11 +277,23 @@ func (w jobWorker) recordReviewEvidenceInspection(ctx context.Context, jobID str
 	if err != nil {
 		return
 	}
-	events, err := readTranscriptEvents(transcript.ResolveJobLogPath(paths.Logs, jobID), translator)
+	log, err := transcript.OpenJobLog(transcript.ResolveJobLogPath(paths.Logs, jobID))
 	if err != nil {
 		return
 	}
-	inspection := reviewEvidenceInspectionFrom(jobID, evidence, events)
+	defer log.Close()
+	truncated, err := log.Truncated()
+	if err != nil {
+		return
+	}
+	if truncated {
+		logStart = 0
+	}
+	events, err := transcript.ReadSnapshotEvents(io.NewSectionReader(log, logStart, log.Size()-logStart), translator)
+	if err != nil {
+		return
+	}
+	inspection := reviewEvidenceInspectionFrom(jobID, evidence, events, truncated)
 	body, err := json.Marshal(inspection)
 	if err != nil {
 		return
@@ -268,11 +301,11 @@ func (w jobWorker) recordReviewEvidenceInspection(ctx context.Context, jobID str
 	_ = w.Store.AddJobEvent(ctx, db.JobEvent{JobID: jobID, Kind: db.ReviewEvidenceInspectedEventKind, Message: string(body)})
 }
 
-func reviewEvidenceInspectionFrom(jobID string, evidence *workflow.ReviewEvidence, events []transcript.Event) reviewEvidenceInspection {
+func reviewEvidenceInspectionFrom(jobID string, evidence *workflow.ReviewEvidence, events []transcript.Event, truncated bool) reviewEvidenceInspection {
 	inspection := reviewEvidenceInspection{JobID: jobID, Opened: []string{}, NotOpened: []string{}}
-	// An earlier attempt that was lost neither opened a file for this verdict
-	// nor puts a hole into the run that gave it.
-	events, inspection.TranscriptGap = transcript.LastRun(events)
+	inspection.TranscriptGap = truncated || slices.ContainsFunc(events, func(event transcript.Event) bool {
+		return event.Kind == transcript.KindRaw && strings.TrimSpace(event.RawLine) == subprocess.OutputGapNotice
+	})
 	for _, file := range evidence.Files {
 		opened := false
 		for _, event := range events {

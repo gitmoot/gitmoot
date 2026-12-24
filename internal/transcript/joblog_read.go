@@ -218,6 +218,19 @@ func (r *JobLogReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
+// Truncated reports whether the log outgrew its head: part of the output may
+// be gone, and positions in the tail move with every rotation.
+func (r *JobLogReader) Truncated() (bool, error) {
+	last := make([]byte, len(JobLogTruncatedMarker))
+	if r.headSize < int64(len(last)) {
+		return false, nil
+	}
+	if _, err := r.head.ReadAt(last, r.headSize-int64(len(last))); err != nil {
+		return false, err
+	}
+	return string(last) == JobLogTruncatedMarker, nil
+}
+
 func (r *JobLogReader) Close() error {
 	return r.head.Close()
 }

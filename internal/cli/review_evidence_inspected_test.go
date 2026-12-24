@@ -85,7 +85,7 @@ func TestReviewVerdictWakeNamesPinnedEvidenceTheReviewerNeverOpened(t *testing.T
 		inner:  staticDeliveryAdapter{},
 		verify: func(context.Context) error { return nil },
 		inspect: func(ctx context.Context, agent runtime.Agent) {
-			worker.recordReviewEvidenceInspection(ctx, jobID, evidence, runtime.OmpRuntime)
+			worker.recordReviewEvidenceInspection(ctx, jobID, evidence, runtime.OmpRuntime, 0)
 		},
 	}
 	if _, err := guard.Deliver(ctx, runtime.Agent{Name: "gm-review-grok"}, runtime.Job{ID: jobID}); err != nil {
@@ -143,9 +143,22 @@ func TestReviewVerdictWakeNamesPinnedEvidenceTheReviewerNeverOpened(t *testing.T
 	}
 }
 
-// A transcript with a hole cannot show that a file was never opened, and only
-// the run that gave the verdict counts, not an earlier lost attempt (#3265).
+// A transcript with a hole cannot show that a file was never opened. Every turn
+// of the attempt that gave the verdict counts, an earlier lost one does not
+// (#3265).
 func TestEvidenceInspectionReportsNoUnopenedFileOverATranscriptGap3265(t *testing.T) {
+	ctx := context.Background()
+	home := t.TempDir()
+	paths := config.PathsForHome(home)
+	if err := config.Initialize(paths); err != nil {
+		t.Fatal(err)
+	}
+	store, err := db.Open(paths.Database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	worker := defaultJobWorker(store, io.Discard, home)
 	evidence := &workflow.ReviewEvidence{Files: []workflow.ReviewEvidenceFile{{SandboxName: "01-a.png"}, {SandboxName: "02-b.png"}}}
 	const (
 		session = `{"type":"session","id":"s"}` + "\n"
@@ -153,27 +166,48 @@ func TestEvidenceInspectionReportsNoUnopenedFileOverATranscriptGap3265(t *testin
 		openB   = `{"type":"tool_execution_start","toolCallId":"c2","toolName":"read","args":{"path":"02-b.png"}}` + "\n"
 		gap     = `{"type":"message_en` + "\n" + subprocess.OutputGapNotice + "\n"
 	)
-	for _, test := range []struct {
-		name, log string
-		notOpened []string
+	for i, test := range []struct {
+		name, lost, log   string
+		opened, notOpened []string
 	}{
-		{"whole", session + openA, []string{"02-b.png"}},
-		{"gap", session + openA + gap, []string{}},
-		{"log outgrew its bounds", session + openA + transcript.JobLogTruncatedMarker, []string{}},
-		{"gap in a lost attempt", session + openB + gap + session + openA, []string{"02-b.png"}},
+		{"whole", "", session + openA, []string{"01-a.png"}, []string{"02-b.png"}},
+		{"gap", "", session + openA + gap, []string{"01-a.png"}, []string{}},
+		{"log outgrew its bounds", "", session + openA + transcript.JobLogTruncatedMarker, []string{"01-a.png"}, []string{}},
+		{"lost attempt with a gap", session + openB + gap, session + openA, []string{"01-a.png"}, []string{"02-b.png"}},
+		{"repair turn", "", session + openA + openB + session, []string{"01-a.png", "02-b.png"}, []string{}},
+		{"repair turn after a gap", "", session + openA + gap + session, []string{"01-a.png"}, []string{}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			translator, err := transcript.NewSnapshotTranslator(runtime.OmpRuntime)
+			jobID := fmt.Sprintf("job-%d", i)
+			if err := store.CreateJob(ctx, db.Job{ID: jobID, Agent: "reviewer", Type: "review", State: "running", Payload: "{}"}); err != nil {
+				t.Fatal(err)
+			}
+			logPath := transcript.JobLogPath(paths.Logs, jobID)
+			if err := os.MkdirAll(filepath.Dir(logPath), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(logPath, []byte(test.lost), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			logStart := worker.jobLogSize(jobID)
+			if err := os.WriteFile(logPath, []byte(test.lost+test.log), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			worker.recordReviewEvidenceInspection(ctx, jobID, evidence, runtime.OmpRuntime, logStart)
+			events, err := store.ListJobEvents(ctx, jobID)
 			if err != nil {
 				t.Fatal(err)
 			}
-			events, err := transcript.ReadSnapshotEvents(strings.NewReader(test.log), translator)
-			if err != nil {
-				t.Fatal(err)
+			var got reviewEvidenceInspection
+			for _, event := range events {
+				if event.Kind == db.ReviewEvidenceInspectedEventKind {
+					if err := json.Unmarshal([]byte(event.Message), &got); err != nil {
+						t.Fatal(err)
+					}
+				}
 			}
-			got := reviewEvidenceInspectionFrom("job", evidence, events)
-			if !slices.Equal(got.Opened, []string{"01-a.png"}) || !slices.Equal(got.NotOpened, test.notOpened) {
-				t.Fatalf("inspection = %+v, want 01-a.png opened and %v not opened", got, test.notOpened)
+			if !slices.Equal(got.Opened, test.opened) || !slices.Equal(got.NotOpened, test.notOpened) {
+				t.Fatalf("inspection = %+v, want %v opened and %v not opened", got, test.opened, test.notOpened)
 			}
 		})
 	}
