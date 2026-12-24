@@ -139,7 +139,7 @@ func (w jobWorker) diskGuardContainedCause(undone workflow.JobPayload, cause err
 	// Nothing about this host stops a review whose head was replaced: it is
 	// over, and naming the disk would mislead.
 	var refusal *remoteReviewAdmissionRefusal
-	if errors.As(cause, &refusal) && refusal.reason == remoteReviewAvoidedStale && refusal.forgeErr == nil {
+	if errors.As(cause, &refusal) && refusal.headReplaced {
 		return cause
 	}
 	return &diskGuardContainedError{

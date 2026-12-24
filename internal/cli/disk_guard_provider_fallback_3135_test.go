@@ -238,6 +238,13 @@ func TestAContainedReviewOfAReplacedHeadNamesOnlyTheNewHead(t *testing.T) {
 	if msg := failures[0].Message; !strings.Contains(msg, "is now at "+f.github.pull.HeadSHA) || strings.Contains(msg, "disk") {
 		t.Fatalf("failure = %q; want the new head and nothing about the disk", msg)
 	}
+	// Another refusal with the same reason, such as a target that kept
+	// changing, leaves the head current: it still names the containment.
+	var contained *diskGuardContainedError
+	other := newRemoteReviewRefusal(remoteReviewAvoidedStale, "the target branch kept changing")
+	if got := f.worker.diskGuardContainedCause(workflow.JobPayload{DiskGuardRouteDeclined: true}, other); !errors.As(got, &contained) {
+		t.Fatalf("cause = %v; want the containment named", got)
+	}
 }
 
 // #3249: under containment, a review whose sandbox provisioning got no

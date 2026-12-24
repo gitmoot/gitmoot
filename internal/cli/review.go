@@ -1792,7 +1792,7 @@ func reviewRouterInstructions(purpose, repo string, pullRequest int, head string
 		"A check this environment cannot run (its platform toolchain or runtime is absent, for example Xcode or a Windows host) is satisfied by a green exact-head CI job listed in the host-fetched CI evidence block below, or one you verify yourself: the run's head SHA equals the head above, the job's conclusion is success, and the job actually builds or tests the changed paths. " +
 		"Record each such check as its own tests_run entry in the form \"CI-verified: <check> -> success; run <run id> job <job id>\" and nothing else in that entry; put why it cannot run here in checks_blocked and the summary, list the checks you ran yourself as separate tests_run entries, and never block or request changes for that reason alone. " +
 		"Real execution is still required for every check this environment can run, and a changed path that no green exact-head CI job exercised is not CI-verified. " +
-		"Return evidence=executed with a nonempty tests_run naming the exact commands and outcomes, and an evidence locator for every finding."
+		"Return evidence=executed with a nonempty tests_run naming the exact commands and outcomes, each entry in the form \"<command> -> <outcome>\", and an evidence locator for every finding."
 	if noExecution {
 		evidence = "This is a no-execution review: read the diff and the code, and use the exact-head CI evidence appended below as the record of what ran. Return evidence=static_only with an empty tests_run, and an evidence locator (file:line, or check name and log line) for every finding."
 	}
