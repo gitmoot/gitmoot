@@ -36,7 +36,7 @@ What gitmoot enforces today, and what a seat must not work around.
   sandbox that allows writes only to the run's scratch space and caches, and a
   separate runtime profile. A review requested with `--no-execution` may run no
   program but the runtime itself.
-- On Linux, when the daemon runs as root, every sandboxed runtime also runs in
+- On Linux, when the `sandbox-exec` launcher runs with effective UID 0 (root), every sandboxed runtime also runs in
   its own PID and mount namespace with its own `/proc`: it cannot see or signal
   any host process (`kill -1` reaches only the seat), and everything it started
   dies with it. If the namespace cannot be created, the run fails instead of

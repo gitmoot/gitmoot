@@ -648,7 +648,10 @@ func (b *Backend) InstallInstanceFile(ctx context.Context, instance *execbackend
 	if mode != 0o600 && mode != 0o700 {
 		return "", fmt.Errorf("remote runtime file %q has unsupported mode %04o", destination, mode)
 	}
-	relative := strings.TrimPrefix(destination, DefaultWorkspaceGuestHome+"/")
+	_, relative, ok := pathBelow(DefaultWorkspaceGuestHome, destination)
+	if !ok {
+		return "", fmt.Errorf("remote runtime file %q must be below %s", destination, DefaultWorkspaceGuestHome)
+	}
 	if _, err := runEnvd(ctx, state.envd, e2b.StartRequest{
 		Name: "mkdir", Args: []string{"-p", path.Dir(relative)}, Dir: DefaultWorkspaceGuestHome, MaxOutputBytes: 256,
 	}); err != nil {
@@ -1082,11 +1085,6 @@ func uploadInParts(ctx context.Context, envd *e2b.Envd, home, destination string
 			return fmt.Errorf("upload part %d: %w", index, err)
 		}
 		parts = append(parts, strings.TrimPrefix(part, prefix))
-	}
-	// The lookahead reads the source outside any request, so a cancellation
-	// that arrived while it waited is honored here, not lost.
-	if err := ctx.Err(); err != nil {
-		return err
 	}
 	args := append([]string{"-c", verifyUploadScript, "gitmoot-upload", relative, hex.EncodeToString(digest.Sum(nil))}, parts...)
 	if result, err := runEnvd(ctx, envd, e2b.StartRequest{Name: "sh", Args: args, Dir: path.Clean(home), MaxOutputBytes: 1024}); err != nil {

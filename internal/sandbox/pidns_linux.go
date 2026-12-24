@@ -120,6 +120,22 @@ func PIDNamespaceInit(self string, childArgs []string, signalGroup bool) (int, e
 	return runRelaying(cmd, func() {}, signalGroup)
 }
 
+// catchRelayedSignals holds relayedSignals from now on, so one that arrives
+// before the child has started is not lost. relay forwards the held and all
+// later ones to send; stop ends it.
+func catchRelayedSignals() (relay func(send func(os.Signal)), stop func()) {
+	signals := make(chan os.Signal, 8)
+	signal.Notify(signals, relayedSignals...)
+	relay = func(send func(os.Signal)) {
+		go func() {
+			for sig := range signals {
+				send(sig)
+			}
+		}()
+	}
+	return relay, func() { signal.Stop(signals) }
+}
+
 // runRelaying starts cmd, forwards relayedSignals to it (to the process group
 // it leads when signalGroup) and waits for it. started runs once cmd has
 // started. Waiting on any child also reaps the orphans that reparent to a
@@ -129,23 +145,20 @@ func runRelaying(cmd *exec.Cmd, started func(), signalGroup bool) (int, error) {
 	// child's whole life.
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-	signals := make(chan os.Signal, 8)
-	signal.Notify(signals, relayedSignals...)
-	defer signal.Stop(signals)
+	relay, stop := catchRelayedSignals()
+	defer stop()
 	if err := cmd.Start(); err != nil {
 		return 1, fmt.Errorf("start %s: %w", cmd.Path, err)
 	}
 	started()
 	child := cmd.Process.Pid
-	go func() {
-		for sig := range signals {
-			if signalGroup {
-				_ = syscall.Kill(-child, sig.(syscall.Signal))
-			} else {
-				_ = cmd.Process.Signal(sig)
-			}
+	relay(func(sig os.Signal) {
+		if signalGroup {
+			_ = syscall.Kill(-child, sig.(syscall.Signal))
+		} else {
+			_ = cmd.Process.Signal(sig)
 		}
-	}()
+	})
 	for {
 		var status syscall.WaitStatus
 		pid, err := syscall.Wait4(-1, &status, 0, nil)

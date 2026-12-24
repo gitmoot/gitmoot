@@ -80,20 +80,21 @@ func TestFailingAdvancementRetriesBackOff2974(t *testing.T) {
 		t.Fatalf("600 one-second ticks retried a failing advancement %d times, want 8", attempts)
 	}
 
-	// The blocker clears: the job advances once its current wait ends, which
-	// is never longer than the cap, and then leaves the schedule.
+	// The blocker clears: the 8th retry failed at t=510 and scheduled the first
+	// capped wait of 300s (5m), so the cleared retry must fire at exactly t=810
+	// (second 210 after t=600) and not before.
 	gate.err = nil
 	gate.decision = workflow.MergeDecision{Ready: true}
-	advanced := false
-	for second := 1; second <= int(advanceRetryBackoffCap/time.Second); second++ {
+	advancedAt := 0
+	for second := 1; second <= 300; second++ {
 		clock = clock.Add(time.Second)
 		if tick() > 0 {
-			advanced = true
+			advancedAt = 600 + second
 			break
 		}
 	}
-	if !advanced {
-		t.Fatalf("a cleared blocker was not retried within the %s cap", advanceRetryBackoffCap)
+	if advancedAt != 810 {
+		t.Fatalf("cleared blocker retried at t=%d, want t=810 (5m cap after t=510)", advancedAt)
 	}
 	if pending, err := worker.jobNeedsAdvanceRetry(ctx, "job-review"); err != nil || pending {
 		t.Fatalf("after the cleared retry: pending=%v err=%v, want settled", pending, err)

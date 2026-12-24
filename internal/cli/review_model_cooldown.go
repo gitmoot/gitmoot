@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/gitmoot/gitmoot/internal/db"
-	"github.com/gitmoot/gitmoot/internal/runtime"
 	"github.com/gitmoot/gitmoot/internal/workflow"
 )
 
@@ -62,7 +61,7 @@ func (w jobWorker) reviewModelCooled(ctx context.Context, now time.Time) func(st
 // can use, the same order a fallback would walk. Only a review whose runtime
 // a fallback would keep moves (omp, or shell where the model names nothing):
 // switching runtimes is the fallback's decision, not this one's. With no such
-// entry the review runs as queued.
+// entry, or when the move cannot be stored, the review runs as queued.
 //
 // owned is false when the job left the queued state before the move was
 // written; run returns.
@@ -83,23 +82,17 @@ func (w jobWorker) applyReviewModelCooldown(ctx context.Context, job db.Job, pay
 	if !ok {
 		return job, payload, true, nil
 	}
-	if effective := strings.TrimSpace(agent.Runtime); effective != runtime.OmpRuntime && effective != runtime.ShellRuntime {
+	if effective := strings.TrimSpace(agent.Runtime); effective == "" || reviewFallbackSwitchesToOmp(effective) {
 		return job, payload, true, nil
 	}
 	usable := w.reviewFallbackModelFilter(job, payload)
-	next := ""
-	for _, model := range payload.ReviewModelPool[index+1:] {
-		if cooled(model) || (usable != nil && !usable(model)) {
-			continue
-		}
-		next = model
-		break
-	}
-	if next == "" {
+	next, _, ok := nextReviewPoolModel(payload, blockerClassification{Class: blockerClassRuntimeQuota}, usable, cooled)
+	if !ok {
 		return job, payload, true, nil
 	}
-	payload.Model = next
-	encoded, err := json.Marshal(payload)
+	updated := payload
+	updated.Model = next
+	encoded, err := json.Marshal(updated)
 	if err != nil {
 		return job, payload, true, err
 	}
@@ -108,12 +101,13 @@ func (w jobWorker) applyReviewModelCooldown(ctx context.Context, job db.Job, pay
 		Message: fmt.Sprintf("review model %s is cooling down after runtime_quota; starting on %s", current, next),
 	})
 	if err != nil {
-		return job, payload, true, fmt.Errorf("persist cooldown model move of review %s: %w", job.ID, err)
+		slog.Warn("review model cooldown move skipped after store error", "job", job.ID, "from", current, "to", next, "error", err)
+		return job, payload, true, nil
 	}
 	if !moved {
 		writeLine(w.Stdout, "job %s: no longer queued at lifecycle_generation=%d; cooldown model move not applied", job.ID, job.LifecycleGeneration)
 		return job, payload, false, nil
 	}
 	job.Payload = string(encoded)
-	return job, payload, true, nil
+	return job, updated, true, nil
 }

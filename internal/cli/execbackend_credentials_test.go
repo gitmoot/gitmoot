@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -171,8 +172,15 @@ credential_gateway_url = %q
 	}
 	// #3036: the review images install Go under /usr/local/go/bin and E2B
 	// does not apply the image's PATH, so the runtime's PATH must name it.
-	if !strings.Contains(joinedOmpEnv, ":/usr/local/go/bin:") {
-		t.Fatalf("remote omp PATH omits /usr/local/go/bin: %v", ompEnv)
+	var pathValue string
+	for _, entry := range ompEnv {
+		if value, ok := strings.CutPrefix(entry, "PATH="); ok {
+			pathValue = value
+			break
+		}
+	}
+	if !slices.Contains(strings.Split(pathValue, ":"), "/usr/local/go/bin") {
+		t.Fatalf("remote omp PATH omits /usr/local/go/bin: %q (env=%v)", pathValue, ompEnv)
 	}
 	// Every provider a remote review can fall back to must be routed through the
 	// job gateway; a provider missing here has no credential in the sandbox and

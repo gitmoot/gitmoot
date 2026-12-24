@@ -560,3 +560,26 @@ func TestConditional304NotesLimiterSuccess(t *testing.T) {
 		t.Fatalf("CallsInLastHour = %d, want 2", state.CallsInLastHour)
 	}
 }
+
+func TestStoreConditionalEntryReplacesExistingKeyBytes(t *testing.T) {
+	resetConditionalState()
+	const key = "github.com|owner/repo|repos/owner/repo/commits/abc/check-runs"
+	first := []byte(`{"total_count":1,"check_runs":[{"name":"ci"}]}`)
+	second := []byte(`{"total_count":2,"check_runs":[{"name":"ci"},{"name":"lint"}]}`)
+	for i := 0; i < 3; i++ {
+		storeConditionalEntry(key, `"etag-1"`, first)
+	}
+	storeConditionalEntry(key, `"etag-2"`, second)
+
+	conditionalRequests.RLock()
+	entries := len(conditionalRequests.entries)
+	bytesCount := conditionalRequests.bytes
+	conditionalRequests.RUnlock()
+
+	if entries != 1 {
+		t.Fatalf("cached entries = %d, want 1", entries)
+	}
+	if bytesCount != len(second) {
+		t.Fatalf("cached bytes = %d, want %d (re-storing an existing key must not double-count bytes)", bytesCount, len(second))
+	}
+}

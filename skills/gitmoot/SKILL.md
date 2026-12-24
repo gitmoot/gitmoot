@@ -181,8 +181,8 @@ status, and prints `level:`, `head:` and `reason:`:
   approved review with non-empty `tests_run` settles at exactly that head and
   nothing there is running or objecting; the daemon then turns it `success`, at
   a pushed head too once classified. A folded verdict reads `(folded from
-  changes_requested)` (references/RESULT_CONTRACT.md). Required on gitmoot; the
-  merge queue re-checks it. Exit is 0 at every level: chain merges on `--gate`.
+  changes_requested)` (references/RESULT_CONTRACT.md). The merge queue re-checks
+  it. Exit is 0 at every level; with `--gate`, 1 while a level 3 is unapproved.
 
 Some paths always need review before merge without asking JEV: CI workflows
 (`.github/workflows/`), migrations, dependency lockfiles (`go.sum`,

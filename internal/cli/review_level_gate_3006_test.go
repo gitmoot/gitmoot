@@ -4,13 +4,18 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/gitmoot/gitmoot/internal/config"
 	"github.com/gitmoot/gitmoot/internal/db"
 	"github.com/gitmoot/gitmoot/internal/github"
+	"github.com/gitmoot/gitmoot/internal/hub"
 	"github.com/gitmoot/gitmoot/internal/workflow"
 )
 
@@ -101,5 +106,63 @@ func TestReviewLevelGateThroughTheHub3006(t *testing.T) {
 	code, _, diag = runCLI(t, "review", "level", "--home", clientHome, "--repo", "gitmoot/gitmoot", "--pr", "7")
 	if code != 0 {
 		t.Fatalf("client without --gate: exit %d, want 0: %s", code, diag)
+	}
+	// A tested approval recorded in the hub's store opens the client gate (#3008).
+	const head = "0123456789abcdef0123456789abcdef01234567"
+	encoded, err := json.Marshal(workflow.JobPayload{
+		Repo: "gitmoot/gitmoot", PullRequest: 7, HeadSHA: head,
+		Result: &workflow.AgentResult{Decision: "approved", TestsRun: []string{"go test ./internal/cli/"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := withStore(hubHome, func(store *db.Store) error {
+		return store.CreateJob(context.Background(), db.Job{ID: "hub-review-tested", Agent: "reviewer", Type: "review", State: string(workflow.JobSucceeded), Payload: string(encoded)})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	code, _, diag = runCLI(t, "review", "level", "--home", clientHome, "--repo", "gitmoot/gitmoot", "--pr", "7", "--gate")
+	if code != 0 {
+		t.Fatalf("client --gate after hub-side approval: exit %d, want 0: %s", code, diag)
+	}
+}
+
+// TestReviewLevelGateFailsClosedWhenOlderHubOmitsGate3008: an older hub that
+// returns a decision without a gate object must fail closed on --gate.
+func TestReviewLevelGateFailsClosedWhenOlderHubOmitsGate3008(t *testing.T) {
+	t.Setenv("GITMOOT_ORG_ROLE", "")
+	hubHome := messageTestHome(t)
+	certs := filepath.Join(t.TempDir(), "certs")
+	if code, _, diag := hubCLI(t, hubHome, "machine", "add", "mac", "--role", "gitmoot", "--out", certs); code != 0 {
+		t.Fatalf("machine add exit=%d: %s", code, diag)
+	}
+	authority, err := hub.LoadOrCreateAuthority(hub.Dir(config.PathsForHome(hubHome).Home))
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server, err := hub.Serve(listener, authority, []string{"127.0.0.1"}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"decision":{"level":"level3_required","head_sha":"0123456789abcdef0123456789abcdef01234567","reason":"gitmoot/gitmoot always requires review"}}`))
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(server.Close)
+	clientHome := t.TempDir()
+	paths := config.PathsForHome(clientHome)
+	if err := os.MkdirAll(filepath.Dir(paths.ConfigFile), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	body := fmt.Sprintf("[client]\nhub = %q\ncerts = %q\nname = \"mac\"\n", "https://"+listener.Addr().String(), certs)
+	if err := os.WriteFile(paths.ConfigFile, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, out, diag := runCLI(t, "review", "level", "--home", clientHome, "--repo", "gitmoot/gitmoot", "--pr", "7", "--gate")
+	if code != 1 || !strings.Contains(out, "level: level3_required") || !strings.Contains(diag, "gate") {
+		t.Fatalf("older hub without gate: exit %d out %q diag %q, want 1 with L3 decision and gate refusal", code, out, diag)
 	}
 }

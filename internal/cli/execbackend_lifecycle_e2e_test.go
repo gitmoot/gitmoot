@@ -27,7 +27,6 @@ import (
 	"github.com/gitmoot/gitmoot/internal/config"
 	"github.com/gitmoot/gitmoot/internal/db"
 	"github.com/gitmoot/gitmoot/internal/execbackend"
-	"github.com/gitmoot/gitmoot/internal/execbackend/e2b"
 	"github.com/gitmoot/gitmoot/internal/runtime"
 	"github.com/gitmoot/gitmoot/internal/subprocess"
 )
@@ -384,7 +383,7 @@ func (h *remoteLifecycleHarness) serveControl(w http.ResponseWriter, r *http.Req
 			http.Error(w, "bad create", http.StatusBadRequest)
 			return
 		}
-		request.RouterPrefer = r.Header.Get(e2b.RouterPreferHeader)
+		request.RouterPrefer = r.Header.Get("X-Router-Prefer")
 		h.mu.Lock()
 		h.creates = append(h.creates, request)
 		if h.createdAt.IsZero() {

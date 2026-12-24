@@ -2004,12 +2004,7 @@ func loadOrgCommandState(ctx context.Context, home string) (config.OrgConfig, ma
 }
 
 func orgProviderSnapshot(ctx context.Context, cfg config.OrgConfig) (org.Snapshot, error) {
-	return orgMembersSnapshot(ctx, loadOrgRoster(ctx, nil, cfg).Members())
-}
-
-// orgMembersSnapshot reads the live state of an already-resolved roster.
-func orgMembersSnapshot(ctx context.Context, members []config.OrgRole) (org.Snapshot, error) {
-	provider := newOrgProvider(members)
+	provider := newOrgProvider(loadOrgRoster(ctx, nil, cfg).Members())
 	if provider == nil {
 		return org.Snapshot{}, errOrgProviderMissing
 	}

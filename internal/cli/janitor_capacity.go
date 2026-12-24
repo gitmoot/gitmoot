@@ -20,7 +20,6 @@ import (
 
 	"github.com/gitmoot/gitmoot/internal/config"
 	"github.com/gitmoot/gitmoot/internal/db"
-	"github.com/gitmoot/gitmoot/internal/execbackend"
 	"github.com/gitmoot/gitmoot/internal/workflow"
 )
 
@@ -504,11 +503,7 @@ func janitorPressureQueuedDispatch(ctx context.Context, worker jobWorker, jobs [
 				// (routeReviewChecks), after this step, so a review queued before
 				// the route existed carries no backend yet. Measure it as the route
 				// will run it, or it is held for local space it never uses (#3042).
-				if route, routed, routeErr := reviewChecksRouteFrom(snapshot.at(paths), repo); routeErr == nil && routed {
-					sourceOnly = !config.IsSandboxdProvider(route.Provider)
-				} else if backend, remoteConfig, resolveErr := worker.resolveExecutionBackendForJob(job, payload); resolveErr == nil {
-					sourceOnly = backend == execbackend.Remote && !config.IsSandboxdProvider(remoteConfig.Provider)
-				}
+				sourceOnly, _ = reviewJobUploadsSource(worker, paths, snapshot, job, payload)
 			}
 		}
 		if job.Type == "review" && (sourceOnly || admission.cfg.ReviewFreshSpace) {

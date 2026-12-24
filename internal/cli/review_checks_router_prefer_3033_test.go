@@ -131,7 +131,7 @@ func TestRemoteReviewSendsTheRouterPreferenceThroughTheBackendFactory(t *testing
 			}
 			return route + "\n[remote_exec.anysandbox]\napi_key_file = \"" + key + "\"\ntemplate = \"template-GITMOOT-IMPL\"\nbase_url = \"" + controlURL + "\"\ndomain = \"anysandbox.example\"\ncost_max_reserved_usd = 25.0\ncost_per_attempt_usd = 0.5\n"
 		}
-		outcome := runRemoteReviewAgainstProviderWith(t, nil, anySandbox, nil)
+		outcome := runRemoteReviewAgainstProviderWith(t, nil, anySandbox)
 		if len(outcome.createRequests) == 0 || len(outcome.attempts) == 0 || outcome.attempts[0].Provider != config.RemoteExecProviderAnySandbox {
 			t.Fatalf("router_prefer %q: creates=%d attempts=%+v; want an anysandbox provision\nevents:\n%s", prefer, len(outcome.createRequests), outcome.attempts, outcome.trail())
 		}

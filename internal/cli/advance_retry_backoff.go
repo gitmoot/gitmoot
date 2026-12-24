@@ -28,7 +28,7 @@ type advanceRetryBackoff struct {
 }
 
 type advanceRetryWait struct {
-	failures int
+	lastWait time.Duration
 	next     time.Time
 }
 
@@ -67,13 +67,11 @@ func (b *advanceRetryBackoff) failed(jobID string) {
 		b.jobs = map[string]advanceRetryWait{}
 	}
 	w := b.jobs[jobID]
-	wait := advanceRetryBackoffCap
-	if w.failures < 32 {
-		if d := advanceRetryBackoffBase << w.failures; d > 0 && d < advanceRetryBackoffCap {
-			wait = d
-		}
+	wait := advanceRetryBackoffBase
+	if w.lastWait > 0 {
+		wait = min(w.lastWait*2, advanceRetryBackoffCap)
 	}
-	w.failures++
+	w.lastWait = wait
 	w.next = b.clock().Add(wait)
 	b.jobs[jobID] = w
 }

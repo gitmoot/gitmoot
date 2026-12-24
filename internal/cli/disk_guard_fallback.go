@@ -108,6 +108,21 @@ func diskGuardAlert(ctx context.Context, worker jobWorker, job db.Job, payload w
 	}
 }
 
+// reviewJobUploadsSource reports whether job will upload source to a remote
+// non-sandboxd provider (E2B or AnySandbox), taking the repository checks route
+// over the payload when valid. When the checks route cannot be read, it returns
+// the route error alongside the payload fallback so callers can enforce their
+// own invalid-route policy (band holds; fresh-space falls back to the payload).
+func reviewJobUploadsSource(worker jobWorker, paths config.Paths, snapshot *reviewConfigSnapshot, job db.Job, payload workflow.JobPayload) (bool, error) {
+	route, checksRouted, routeErr := reviewChecksRouteFrom(snapshot.at(paths), payload.Repo)
+	if routeErr == nil && checksRouted {
+		return !config.IsSandboxdProvider(route.Provider), nil
+	}
+	backend, cfg, err := worker.resolveExecutionBackendForJob(job, payload)
+	uploads := err == nil && backend == execbackend.Remote && !config.IsSandboxdProvider(cfg.Provider)
+	return uploads, routeErr
+}
+
 // diskGuardReviewBandDispatch handles free space below remote_reviews_below_bytes
 // but above the dispatch floor: reviews move to the remote backend or wait
 // (with an alert), and every other job dispatches as normal. jobs is one
@@ -123,20 +138,13 @@ func diskGuardReviewBandDispatch(ctx context.Context, worker jobWorker, jobs []d
 		if err != nil || pathsErr != nil {
 			continue
 		}
-		route, checksRouted, err := reviewChecksRouteFrom(snapshot.at(paths), payload.Repo)
+		uploads, err := reviewJobUploadsSource(worker, paths, snapshot, job, payload)
 		if err != nil {
 			diskGuardHoldReview(ctx, worker, job, payload, reason, err)
 			continue
 		}
 		// A sandboxd review runs from a local worktree; E2B and AnySandbox
 		// upload the source, so only they take the review off this disk.
-		uploads := false
-		if checksRouted {
-			uploads = !config.IsSandboxdProvider(route.Provider)
-		} else {
-			backend, cfg, err := worker.resolveExecutionBackendForJob(job, payload)
-			uploads = err == nil && backend == execbackend.Remote && !config.IsSandboxdProvider(cfg.Provider)
-		}
 		if !uploads {
 			diskGuardHoldReview(ctx, worker, job, payload, reason, fmt.Errorf("warning-band reviews require E2B or AnySandbox; the frozen or repository checks route selects another backend"))
 			continue

@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"os/signal"
 	"runtime"
 	"strconv"
 	"strings"
@@ -197,14 +196,9 @@ func SuperviseNoExecution(self string, childArgs []string) (int, error) {
 	}
 	childEnd.Close()
 
-	signals := make(chan os.Signal, 4)
-	signal.Notify(signals, relayedSignals...)
-	defer signal.Stop(signals)
-	go func() {
-		for sig := range signals {
-			_ = cmd.Process.Signal(sig)
-		}
-	}()
+	relay, stop := catchRelayedSignals()
+	defer stop()
+	relay(func(sig os.Signal) { _ = cmd.Process.Signal(sig) })
 
 	listener, recvErr := receiveFD(int(parentEnd.Fd()))
 	if recvErr == nil {
