@@ -107,8 +107,5 @@ func (anySandbox AnySandboxProviderConfig) validate() error {
 	if err := execbackend.ValidateSandboxDomain(anySandbox.Domain); err != nil {
 		return fmt.Errorf("%s.domain: %w", section, err)
 	}
-	if err := anySandbox.Cost.Validate(); err != nil {
-		return fmt.Errorf("%s: %w", section, err)
-	}
-	return nil
+	return anySandbox.Cost.Validate()
 }

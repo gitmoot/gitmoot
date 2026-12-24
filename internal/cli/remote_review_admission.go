@@ -304,7 +304,9 @@ func (w jobWorker) admitRemoteReview(ctx context.Context, job db.Job, payload wo
 				}
 			}
 		}
-		if !takeover {
+		// Another worker admitting this same job may have moved the claim to
+		// it; the queued-job claim below picks the one that runs.
+		if !takeover && claim.JobID != job.ID {
 			return false, newRemoteReviewRefusal(remoteReviewAvoidedDuplicate, fmt.Sprintf("remote review subject %s is already owned by job %s", subjectKey, claim.JobID))
 		}
 	}

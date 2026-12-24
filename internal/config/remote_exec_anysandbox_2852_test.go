@@ -54,8 +54,14 @@ func TestAnySandboxProviderViewIsItsOwnEndpointAndBudget2852(t *testing.T) {
 		view.E2BEnvdBaseURL != "" || view.OMPLinuxFile != "" {
 		t.Fatalf("anysandbox view = %+v", view)
 	}
-	if view.ExecBackendCost != (ExecBackendCostConfig{MaxReservedUSD: 5, PerAttemptUSD: 1, MaxConcurrent: 2}) {
+	if view.ExecBackendCost != (ExecBackendCostConfig{MaxReservedUSD: 5, PerAttemptUSD: 1, MaxConcurrent: 2, Section: "[remote_exec.anysandbox]"}) {
 		t.Fatalf("anysandbox caps = %+v, want its own section's", view.ExecBackendCost)
+	}
+	// A limit that admits nothing is named where it is set (#3323).
+	unset := view.ExecBackendCost
+	unset.MaxReservedUSD = 0
+	if admits, why := unset.Admits(); admits || !strings.Contains(why, "Set [remote_exec.anysandbox].cost_max_reserved_usd") {
+		t.Fatalf("anysandbox without a ceiling: admits %v, %q; want its own section named", admits, why)
 	}
 	if err := view.ValidateE2BProvider(); err != nil {
 		t.Fatalf("ValidateE2BProvider(anysandbox view): %v", err)

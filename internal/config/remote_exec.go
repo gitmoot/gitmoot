@@ -268,7 +268,7 @@ func parseRemoteExecConfig(content []byte) (RemoteExecConfig, error) {
 					return RemoteExecConfig{}, fmt.Errorf("config.toml declares the %s provider twice, as %s and [%s]: keep one section", RemoteExecProviderAnySandbox, previous, section)
 				}
 				declaredBy[RemoteExecProviderAnySandbox] = providerSection
-				cfg.AnySandbox = &AnySandboxProviderConfig{}
+				cfg.AnySandbox = &AnySandboxProviderConfig{Cost: ExecBackendCostConfig{Section: AnySandboxProviderSection()}}
 				anySandbox = cfg.AnySandbox
 				continue
 			}
