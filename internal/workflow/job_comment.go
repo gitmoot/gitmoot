@@ -443,7 +443,7 @@ func neutralizeGitmootCommandLines(value string) string {
 
 // commentRedactor replaces every match of a case-insensitive pattern. Searching
 // a whole text with such a pattern is slow (it has no literal prefix), so the
-// text is searched for starts, the lower-case words every match begins with, and
+// text is searched for starts, the lower-case words a match can begin with, and
 // the pattern is tried only there. A pattern must not look behind its start.
 type commentRedactor struct {
 	starts  []string
@@ -452,7 +452,10 @@ type commentRedactor struct {
 	search  func() *regexp.Regexp // the pattern, matching anywhere
 }
 
-func newCommentRedactor(pattern, replace string, starts ...string) commentRedactor {
+// newCommentRedactor builds a redactor from starts and the pattern after them.
+// The start and head, the first part of that pattern, stay in the text as ${1}.
+func newCommentRedactor(starts []string, head, secret, replace string) commentRedactor {
+	pattern := `((?:` + strings.Join(starts, "|") + `)` + head + `)` + secret
 	return commentRedactor{
 		starts:  starts,
 		replace: replace,
@@ -462,18 +465,18 @@ func newCommentRedactor(pattern, replace string, starts ...string) commentRedact
 }
 
 var commentRedactors = []commentRedactor{
-	newCommentRedactor(`github_pat_[A-Za-z0-9_]{20,}`, "[REDACTED]", "github_pat_"),
-	newCommentRedactor(`gh[opsur]_[A-Za-z0-9_]{20,}`, "[REDACTED]", "gho_", "ghp_", "ghs_", "ghu_", "ghr_"),
-	newCommentRedactor(`sk-[A-Za-z0-9_-]{20,}`, "[REDACTED]", "sk-"),
-	newCommentRedactor(`(aws_access_key_id\s*[:=]\s*)[A-Z0-9]{16,}`, "${1}[REDACTED]", "aws_access_key_id"),
-	newCommentRedactor(`("(?:aws_)?secret_access_key"\s*:\s*)(?:"[^"]*"|'[^']*'|[^\s,;}]+)`, `${1}"[REDACTED]"`,
-		`"aws_secret_access_key"`, `"secret_access_key"`),
-	newCommentRedactor(`((?:aws_)?secret_access_key\s*[:=]\s*)(?:"[^"]+"|'[^']+'|[^\s,;]+)`, "${1}[REDACTED]",
-		"aws_secret_access_key", "secret_access_key"),
-	newCommentRedactor(`("(?:api[_-]?key|token|secret|password)"\s*:\s*)(?:"[^"]*"|'[^']*'|[^\s,;}]+)`, `${1}"[REDACTED]"`,
-		`"apikey"`, `"api_key"`, `"api-key"`, `"token"`, `"secret"`, `"password"`),
-	newCommentRedactor(`((?:api[_-]?key|token|secret|password)\s*[:=]\s*)(?:"[^"]+"|'[^']+'|[^\s,;]+)`, "${1}[REDACTED]",
-		"apikey", "api_key", "api-key", "token", "secret", "password"),
+	newCommentRedactor([]string{"github_pat_"}, ``, `[A-Za-z0-9_]{20,}`, "[REDACTED]"),
+	newCommentRedactor([]string{"gho_", "ghp_", "ghs_", "ghu_", "ghr_"}, ``, `[A-Za-z0-9_]{20,}`, "[REDACTED]"),
+	newCommentRedactor([]string{"sk-"}, ``, `[A-Za-z0-9_-]{20,}`, "[REDACTED]"),
+	newCommentRedactor([]string{"aws_access_key_id"}, `\s*[:=]\s*`, `[A-Z0-9]{16,}`, "${1}[REDACTED]"),
+	newCommentRedactor([]string{`"aws_secret_access_key"`, `"secret_access_key"`},
+		`\s*:\s*`, `(?:"[^"]*"|'[^']*'|[^\s,;}]+)`, `${1}"[REDACTED]"`),
+	newCommentRedactor([]string{"aws_secret_access_key", "secret_access_key"},
+		`\s*[:=]\s*`, `(?:"[^"]+"|'[^']+'|[^\s,;]+)`, "${1}[REDACTED]"),
+	newCommentRedactor([]string{`"apikey"`, `"api_key"`, `"api-key"`, `"token"`, `"secret"`, `"password"`},
+		`\s*:\s*`, `(?:"[^"]*"|'[^']*'|[^\s,;}]+)`, `${1}"[REDACTED]"`),
+	newCommentRedactor([]string{"apikey", "api_key", "api-key", "token", "secret", "password"},
+		`\s*[:=]\s*`, `(?:"[^"]+"|'[^']+'|[^\s,;]+)`, "${1}[REDACTED]"),
 }
 
 func RedactCommentText(value string) string {
