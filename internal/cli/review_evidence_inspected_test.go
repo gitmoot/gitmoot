@@ -143,21 +143,24 @@ func TestReviewVerdictWakeNamesPinnedEvidenceTheReviewerNeverOpened(t *testing.T
 	}
 }
 
-// #2489 review: with many unopened files and the longest valid subject key and
-// role, the decision word and count must still reach the requester. Worst
-// case: 32 unopened files with long names, a 39-char owner and 100-char repo
-// (GitHub maxima), purpose architecture with a 64-char part, and a 182-char
-// role. The alert leads the delivered entry, ahead of the key.
-// A transcript with a hole cannot show that a file was never opened (#3265).
+// A transcript with a hole cannot show that a file was never opened, and only
+// the run that gave the verdict counts, not an earlier lost attempt (#3265).
 func TestEvidenceInspectionReportsNoUnopenedFileOverATranscriptGap3265(t *testing.T) {
 	evidence := &workflow.ReviewEvidence{Files: []workflow.ReviewEvidenceFile{{SandboxName: "01-a.png"}, {SandboxName: "02-b.png"}}}
-	const row = `{"type":"tool_execution_start","toolCallId":"c1","toolName":"read","args":{"path":"01-a.png"}}` + "\n"
+	const (
+		session = `{"type":"session","id":"s"}` + "\n"
+		openA   = `{"type":"tool_execution_start","toolCallId":"c1","toolName":"read","args":{"path":"01-a.png"}}` + "\n"
+		openB   = `{"type":"tool_execution_start","toolCallId":"c2","toolName":"read","args":{"path":"02-b.png"}}` + "\n"
+		gap     = `{"type":"message_en` + "\n" + subprocess.OutputGapNotice + "\n"
+	)
 	for _, test := range []struct {
 		name, log string
 		notOpened []string
 	}{
-		{"whole", row, []string{"02-b.png"}},
-		{"gap", row + `{"type":"message_en` + "\n" + subprocess.OutputGapNotice + "\n", []string{}},
+		{"whole", session + openA, []string{"02-b.png"}},
+		{"gap", session + openA + gap, []string{}},
+		{"log outgrew its bounds", session + openA + transcript.JobLogTruncatedMarker, []string{}},
+		{"gap in a lost attempt", session + openB + gap + session + openA, []string{"02-b.png"}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			translator, err := transcript.NewSnapshotTranslator(runtime.OmpRuntime)
@@ -176,6 +179,11 @@ func TestEvidenceInspectionReportsNoUnopenedFileOverATranscriptGap3265(t *testin
 	}
 }
 
+// #2489 review: with many unopened files and the longest valid subject key and
+// role, the decision word and count must still reach the requester. Worst
+// case: 32 unopened files with long names, a 39-char owner and 100-char repo
+// (GitHub maxima), purpose architecture with a 64-char part, and a 182-char
+// role. The alert leads the delivered entry, ahead of the key.
 func TestUnopenedEvidenceLeadKeepsTheDecisionInsideTheWakeCut(t *testing.T) {
 	notOpened := make([]string, workflow.ReviewEvidenceMaxFiles)
 	for i := range notOpened {

@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -13,7 +12,6 @@ import (
 	"github.com/gitmoot/gitmoot/internal/db"
 	"github.com/gitmoot/gitmoot/internal/execbackend"
 	"github.com/gitmoot/gitmoot/internal/runtime"
-	"github.com/gitmoot/gitmoot/internal/subprocess"
 	"github.com/gitmoot/gitmoot/internal/transcript"
 	"github.com/gitmoot/gitmoot/internal/workflow"
 )
@@ -272,9 +270,9 @@ func (w jobWorker) recordReviewEvidenceInspection(ctx context.Context, jobID str
 
 func reviewEvidenceInspectionFrom(jobID string, evidence *workflow.ReviewEvidence, events []transcript.Event) reviewEvidenceInspection {
 	inspection := reviewEvidenceInspection{JobID: jobID, Opened: []string{}, NotOpened: []string{}}
-	inspection.TranscriptGap = slices.ContainsFunc(events, func(event transcript.Event) bool {
-		return event.Kind == transcript.KindRaw && strings.TrimSpace(event.RawLine) == subprocess.OutputGapNotice
-	})
+	// An earlier attempt that was lost neither opened a file for this verdict
+	// nor puts a hole into the run that gave it.
+	events, inspection.TranscriptGap = transcript.LastRun(events)
 	for _, file := range evidence.Files {
 		opened := false
 		for _, event := range events {

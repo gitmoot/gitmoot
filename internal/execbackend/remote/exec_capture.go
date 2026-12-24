@@ -28,7 +28,8 @@ import (
 // (cancellation, a lost sandbox) is still returned. A live Output writer, which
 // every runtime delivery has for its transcript, sees only what was streamed:
 // it can miss what the command wrote while detached, and the result does not
-// (#3262). subprocess.OutputGapNotice then ends it.
+// (#3262). Once such a command has ended, subprocess.OutputGapNotice says so
+// at the end of the live output.
 //
 // captureDir is the one definition of a capture's location: the capture id,
 // $1, below the guest's $TMPDIR. Capture and replay both run with the

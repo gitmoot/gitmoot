@@ -4,8 +4,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"slices"
+	"strings"
 	"time"
 
+	"github.com/gitmoot/gitmoot/internal/subprocess"
 	"github.com/gitmoot/gitmoot/internal/workflow"
 )
 
@@ -171,6 +174,25 @@ func ScanSnapshot(r io.Reader, onLine func(line string, truncated bool) error) e
 			return nil
 		}
 	}
+}
+
+// LastRun returns the events of the last run in a job log, which keeps every
+// attempt of its job, and whether some of that run's output may be missing: its
+// stream dropped for a while, or the log outgrew its bounds.
+func LastRun(events []Event) (run []Event, incomplete bool) {
+	for i := len(events) - 1; i >= 0; i-- {
+		if events[i].Kind == KindLifecycle && events[i].Phase == "session" {
+			events = events[i:]
+			break
+		}
+	}
+	return events, slices.ContainsFunc(events, func(event Event) bool {
+		if event.Kind != KindRaw {
+			return false
+		}
+		line := strings.TrimSpace(event.RawLine)
+		return line == subprocess.OutputGapNotice || line == strings.TrimSpace(JobLogTruncatedMarker)
+	})
 }
 
 func ReadSnapshotEvents(r io.Reader, translator Translator) ([]Event, error) {
