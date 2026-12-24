@@ -154,9 +154,8 @@ func parseCheckEntry(entry string) (cmdSig, outcome string, ok bool) {
 }
 
 // splitCheckCommandAndOutcome cuts at an arrow when there is one, else at the
-// last " (", else at the last "; ". Those two can also be part of the command,
-// as in "cd api; go test ./... (ok)", and an early cut would make different
-// commands look the same.
+// last " (". An entry with neither has no clear boundary: a "; " can be part of
+// the command, and cutting there would make different commands look the same.
 func splitCheckCommandAndOutcome(entry string) (cmd, outcome string, found bool) {
 	at, width := -1, 0
 	for _, sep := range []string{" -> ", " => ", " — "} {
@@ -164,10 +163,8 @@ func splitCheckCommandAndOutcome(entry string) (cmd, outcome string, found bool)
 			at, width = idx, len(sep)
 		}
 	}
-	for _, sep := range []string{" (", "; "} {
-		if at < 0 {
-			at, width = strings.LastIndex(entry, sep), len(sep)
-		}
+	if at < 0 {
+		at, width = strings.LastIndex(entry, " ("), len(" (")
 	}
 	if at <= 0 {
 		return "", "", false

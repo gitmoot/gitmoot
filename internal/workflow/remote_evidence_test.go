@@ -39,6 +39,7 @@ func TestRemoteChecksEvidenceCeiling(t *testing.T) {
 		{"not recovered by another check in the same directory", []string{"cd services/api; go test ./... -> go: command not found", "cd services/api; ls -> ok"}, EvidenceExecuted, true, nil},
 		{"not recovered by another check in the same directory, in parentheses", []string{"cd services/api; go test ./... (exit 127)", "cd services/api; ls (ok)"}, EvidenceExecuted, true, nil},
 		{"not recovered by another check in the same directory, after a semicolon", []string{"cd services/api; go test ./...; exit 127", "cd services/api; ls; ok"}, EvidenceExecuted, true, nil},
+		{"not recovered by another check in the same directory, after a colon", []string{"cd services/api; go test ./...: exit 127", "cd services/api; ls: ok"}, EvidenceExecuted, true, nil},
 		{"recovered by the same check in the same directory, in parentheses", []string{"cd services/api; go test ./... (exit 127)", "cd services/api; go test ./... (ok)"}, EvidenceExecuted, false, nil},
 		{"not recovered when prose has no check identity", []string{"initial PATH lookup failed: exit 127", "/usr/local/go/bin/go test ./... -> ok"}, EvidenceExecuted, true, nil},
 	} {
