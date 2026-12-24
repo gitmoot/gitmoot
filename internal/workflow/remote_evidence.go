@@ -153,9 +153,9 @@ func parseCheckEntry(entry string) (cmdSig, outcome string, ok bool) {
 	return strings.Join(fields, " "), outcomePart, true
 }
 
-// splitCheckCommandAndOutcome cuts at an arrow when there is one, else at the
-// last " (". An entry with neither has no clear boundary: a "; " can be part of
-// the command, and cutting there would make different commands look the same.
+// splitCheckCommandAndOutcome cuts at the first arrow. An entry without one has
+// no clear boundary: a "; ", a ":" or a " (" can be part of the command, and
+// cutting there would make different commands look the same.
 func splitCheckCommandAndOutcome(entry string) (cmd, outcome string, found bool) {
 	at, width := -1, 0
 	for _, sep := range []string{" -> ", " => ", " — "} {
@@ -164,9 +164,6 @@ func splitCheckCommandAndOutcome(entry string) (cmd, outcome string, found bool)
 		}
 	}
 	if at < 0 {
-		at, width = strings.LastIndex(entry, " ("), len(" (")
-	}
-	if at <= 0 {
 		return "", "", false
 	}
 	return strings.TrimSpace(entry[:at]), strings.TrimSpace(entry[at+width:]), true
