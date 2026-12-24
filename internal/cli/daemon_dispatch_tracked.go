@@ -118,7 +118,10 @@ type inflightJobTracker struct {
 	reclaimLoop bool
 	// reclaimResume is where each worktree reclaim pass kind resumes on the
 	// next tick that runs it (#2517). It has its own lock.
-	reclaimResume              reclaimResume
+	reclaimResume reclaimResume
+	// missingCheckouts tracks open missing-checkout alert episodes across
+	// periodic daemon sweeps (#2217). It has its own lock.
+	missingCheckouts           repoCheckoutHealthState
 	mu                         sync.Mutex
 	wg                         sync.WaitGroup
 	runCtx                     context.Context
@@ -1740,6 +1743,15 @@ func (t *inflightJobTracker) reclaimResumeState() *reclaimResume {
 		return nil
 	}
 	return &t.reclaimResume
+}
+
+// missingCheckoutState returns the tracker's cross-tick missing-checkout episode
+// state (#2217).
+func (t *inflightJobTracker) missingCheckoutState() *repoCheckoutHealthState {
+	if t == nil {
+		return nil
+	}
+	return &t.missingCheckouts
 }
 
 // tryReserveCheckouts reserves checkout keys for a worktree reclaim attempt

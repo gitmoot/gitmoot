@@ -65,6 +65,7 @@ func (s *eventRuleSink) Emit(ctx context.Context, event events.Event) {
 	}
 	event = s.addressBlockedEvent(ctx, event)
 	event = s.addressUnownedVerdictEvent(ctx, event)
+	event = s.addressMissingCheckoutEvent(ctx, event)
 	if s.store == nil {
 		return
 	}
@@ -156,6 +157,11 @@ func (s *eventRuleSink) evaluate(ctx context.Context, event events.Event) error 
 
 func (s *eventRuleSink) evaluateRules(ctx context.Context, event events.Event, rules []db.EventRule) error {
 	kinds := classifyEventRuleKinds(event)
+	if len(kinds) == 0 && event.WakeKind != "" && event.WakeKind != db.WakeOutboxKindEvent {
+		// A stored wake names its own kind, which picked these rules. Its cause
+		// may be one the classifier does not list, such as a stranded task.
+		kinds = wakeRuleKinds(event)
+	}
 	if len(kinds) == 0 {
 		return s.completeWakeOutbox(ctx, event, db.WakeOutboxStateFailed, "event was not classifiable", errors.New("event was not classifiable"))
 	}
@@ -360,6 +366,18 @@ func (s *eventRuleSink) addressBlockedEvent(ctx context.Context, event events.Ev
 		}
 	}
 	event.WakeTargetRole = targetRole
+	return event
+}
+
+// addressMissingCheckoutEvent gives the alert about a vanished checkout to the
+// repository's org owner. It belongs to no job, so nobody else could be meant.
+func (s *eventRuleSink) addressMissingCheckoutEvent(ctx context.Context, event events.Event) events.Event {
+	if event.Cause != repoCheckoutMissingCause || s.store == nil || event.WakeTargetRole != "" {
+		return event
+	}
+	if cfg, ok := s.loadOrgConfig(); ok {
+		event.WakeTargetRole = resolveRepoOrgOwner(loadOrgRoster(ctx, s.store, cfg), cfg, event.Repo).Owner
+	}
 	return event
 }
 
@@ -683,7 +701,7 @@ func classifyEventRuleKinds(event events.Event) []string {
 		switch event.Cause {
 		case "escalation", "role_quota_unavailable":
 			return []string{"escalation"}
-		case "ask_gate":
+		case "ask_gate", repoCheckoutMissingCause:
 			return []string{"attention"}
 		}
 	case events.EventOrgInputPending:

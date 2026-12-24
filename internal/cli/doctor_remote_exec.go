@@ -4,9 +4,11 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 
 	"github.com/gitmoot/gitmoot/internal/config"
 	"github.com/gitmoot/gitmoot/internal/doctor"
+	remoteexec "github.com/gitmoot/gitmoot/internal/execbackend/remote"
 )
 
 const remoteExecDoctorCheckName = "remote exec config"
@@ -76,5 +78,36 @@ func remoteExecDoctorCheck(paths config.Paths) (doctor.Check, bool) {
 		Name:     remoteExecDoctorCheckName,
 		Required: true,
 		Detail:   fmt.Sprintf("invalid [remote_exec] configuration: %v", err),
+	}, true
+}
+
+const remoteExecCostDoctorCheckName = "remote exec cost"
+
+// remoteExecCostWarningDoctorCheck warns when cost_per_hour_usd is set and
+// cost_per_attempt_usd is below what one cloud sandbox can cost in its whole
+// lifetime (#2144). Only cloud providers have cost keys, and they end every
+// sandbox at remoteexec.ProviderMaxTTL. This is a non-blocking warning so
+// operators can still lower limits on purpose to hold reviews.
+func remoteExecCostWarningDoctorCheck(paths config.Paths) (doctor.Check, bool) {
+	cfg, err := config.LoadRemoteExecConfig(paths)
+	if err != nil {
+		return doctor.Check{}, false
+	}
+	var warnings []string
+	if msg, short := cfg.ExecBackendCost.AttemptReservationShortfall(remoteexec.ProviderMaxTTL); short {
+		warnings = append(warnings, msg)
+	}
+	if cfg.AnySandbox != nil {
+		if msg, short := cfg.AnySandbox.Cost.AttemptReservationShortfall(remoteexec.ProviderMaxTTL); short {
+			warnings = append(warnings, msg)
+		}
+	}
+	if len(warnings) == 0 {
+		return doctor.Check{}, false
+	}
+	return doctor.Check{
+		Name:     remoteExecCostDoctorCheckName,
+		Required: false,
+		Detail:   strings.Join(warnings, "; "),
 	}, true
 }

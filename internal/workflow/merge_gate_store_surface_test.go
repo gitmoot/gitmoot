@@ -85,16 +85,35 @@ func TestMergeGateStoreAccessSurface(t *testing.T) {
 	}
 	sort.Strings(want)
 
+	wantHelpers := []string{
+		"EnsureLedgerObligationsObserved",
+		"RecordPullRequestWorkflowTransition",
+		"ResolveRuntimeFamily",
+		"acquireCheckoutMutationLock",
+		"ensureWorkloadModeReconciled",
+	}
+	sort.Strings(wantHelpers)
+
 	mergeGate := parseGoFile(t, "merge_gate.go")
 	routing := parseGoFile(t, "engine_routing_merge.go")
-	got := storeMethods(mergeGate, "g", "")
-	got = append(got, storeMethods(routing, "e", "allRequiredReviewersApproved")...)
-	got = uniqueSorted(got)
+	got, gotHelpers, gotEscapes := storeSurface(mergeGate, "g", "")
+	routingMethods, routingHelpers, routingEscapes := storeSurface(routing, "e", "allRequiredReviewersApproved")
+	got = uniqueSorted(append(got, routingMethods...))
+	gotHelpers = uniqueSorted(append(gotHelpers, routingHelpers...))
+	gotEscapes = uniqueSorted(append(gotEscapes, routingEscapes...))
 
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("merge-gate store access surface changed:\n got: %v\nwant: %v\n"+
 			"display-plane reads such as workflow_notes and proof artifacts must never enter the gate",
 			got, want)
+	}
+	if !reflect.DeepEqual(gotHelpers, wantHelpers) {
+		t.Fatalf("merge-gate store helper surface changed:\n got: %v\nwant: %v\n"+
+			"passing Store to an unlisted helper bypasses the merge-gate store firewall (#2038)",
+			gotHelpers, wantHelpers)
+	}
+	if len(gotEscapes) > 0 {
+		t.Fatalf("merge-gate store escaped without a direct call or allowlisted helper: %v", gotEscapes)
 	}
 
 	forbidden := map[string]string{
@@ -113,6 +132,35 @@ func TestMergeGateStoreAccessSurface(t *testing.T) {
 	}
 }
 
+func TestMergeGateStoreAccessSurfaceDetectsHelperPassing(t *testing.T) {
+	const src = `package workflow
+func (g *PolicyMergeGate) example() {
+	if g.Store == nil {
+		return
+	}
+	_ = g.Store.GetTask()
+	_ = RecordHeadBoundExclusion(ctx, g.Store)
+	_ = s.Helper(g.Store)
+	alias := g.Store
+	_ = alias
+}
+`
+	file, err := parser.ParseFile(token.NewFileSet(), "synthetic.go", src, 0)
+	if err != nil {
+		t.Fatalf("parse synthetic: %v", err)
+	}
+	methods, helpers, escapes := storeSurface(file, "g", "")
+	if want := []string{"GetTask"}; !reflect.DeepEqual(uniqueSorted(methods), want) {
+		t.Fatalf("methods = %v, want %v", methods, want)
+	}
+	if want := []string{"RecordHeadBoundExclusion", "s.Helper"}; !reflect.DeepEqual(uniqueSorted(helpers), want) {
+		t.Fatalf("helpers = %v, want %v", helpers, want)
+	}
+	if len(escapes) != 1 {
+		t.Fatalf("escapes = %v, want 1 alias escape", escapes)
+	}
+}
+
 func parseGoFile(t *testing.T, name string) *ast.File {
 	t.Helper()
 	file, err := parser.ParseFile(token.NewFileSet(), name, nil, 0)
@@ -122,34 +170,75 @@ func parseGoFile(t *testing.T, name string) *ast.File {
 	return file
 }
 
-func storeMethods(file *ast.File, receiver, function string) []string {
-	var methods []string
+func storeSurface(file *ast.File, receiver, function string) (methods, helpers, escapes []string) {
 	for _, decl := range file.Decls {
 		fn, ok := decl.(*ast.FuncDecl)
 		if !ok || fn.Body == nil || (function != "" && fn.Name.Name != function) {
 			continue
 		}
+		accounted := make(map[*ast.SelectorExpr]bool)
 		ast.Inspect(fn.Body, func(node ast.Node) bool {
-			call, ok := node.(*ast.CallExpr)
-			if !ok {
-				return true
+			switch n := node.(type) {
+			case *ast.CallExpr:
+				if method, ok := n.Fun.(*ast.SelectorExpr); ok {
+					if sel, ok := method.X.(*ast.SelectorExpr); ok && isReceiverStore(sel, receiver) {
+						accounted[sel] = true
+						methods = append(methods, method.Sel.Name)
+					}
+				}
+				for _, arg := range n.Args {
+					if sel, ok := arg.(*ast.SelectorExpr); ok && isReceiverStore(sel, receiver) {
+						accounted[sel] = true
+						helpers = append(helpers, formatCallTarget(n.Fun))
+					}
+				}
+			case *ast.BinaryExpr:
+				if n.Op == token.EQL || n.Op == token.NEQ {
+					if sel, ok := n.X.(*ast.SelectorExpr); ok && isReceiverStore(sel, receiver) && isNilIdent(n.Y) {
+						accounted[sel] = true
+					}
+					if sel, ok := n.Y.(*ast.SelectorExpr); ok && isReceiverStore(sel, receiver) && isNilIdent(n.X) {
+						accounted[sel] = true
+					}
+				}
 			}
-			method, ok := call.Fun.(*ast.SelectorExpr)
-			if !ok {
-				return true
-			}
-			store, ok := method.X.(*ast.SelectorExpr)
-			if !ok || store.Sel.Name != "Store" {
-				return true
-			}
-			ident, ok := store.X.(*ast.Ident)
-			if ok && ident.Name == receiver {
-				methods = append(methods, method.Sel.Name)
+			return true
+		})
+		ast.Inspect(fn.Body, func(node ast.Node) bool {
+			if sel, ok := node.(*ast.SelectorExpr); ok && isReceiverStore(sel, receiver) && !accounted[sel] {
+				escapes = append(escapes, fn.Name.Name)
 			}
 			return true
 		})
 	}
-	return methods
+	return methods, helpers, escapes
+}
+
+func isReceiverStore(sel *ast.SelectorExpr, receiver string) bool {
+	if sel == nil || sel.Sel.Name != "Store" {
+		return false
+	}
+	ident, ok := sel.X.(*ast.Ident)
+	return ok && ident.Name == receiver
+}
+
+func isNilIdent(expr ast.Expr) bool {
+	ident, ok := expr.(*ast.Ident)
+	return ok && ident.Name == "nil"
+}
+
+func formatCallTarget(fun ast.Expr) string {
+	switch f := fun.(type) {
+	case *ast.Ident:
+		return f.Name
+	case *ast.SelectorExpr:
+		if x, ok := f.X.(*ast.Ident); ok {
+			return x.Name + "." + f.Sel.Name
+		}
+		return f.Sel.Name
+	default:
+		return "<expr>"
+	}
 }
 
 func uniqueSorted(values []string) []string {

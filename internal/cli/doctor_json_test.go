@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -12,6 +13,7 @@ import (
 	"github.com/gitmoot/gitmoot/internal/config"
 	"github.com/gitmoot/gitmoot/internal/db"
 	"github.com/gitmoot/gitmoot/internal/db/dbtest"
+	"github.com/gitmoot/gitmoot/internal/events"
 )
 
 // TestDoctorJSONOutput pins the fix for "gitmoot doctor --json advertised but
@@ -214,4 +216,73 @@ func doctorJSONCheckByName(checks []map[string]any, name string) (map[string]any
 		}
 	}
 	return nil, false
+}
+
+func TestOrgDirectiveDoneTTLDoctorCheck1387(t *testing.T) {
+	writeCfg := func(t *testing.T, fields string) config.Paths {
+		t.Helper()
+		paths := config.PathsForHome(t.TempDir())
+		if err := os.MkdirAll(filepath.Dir(paths.ConfigFile), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		body := "[org]\n" + fields + "[org.roles.\"owner\"]\nscope=[\"*\"]\n"
+		if err := os.WriteFile(paths.ConfigFile, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return paths
+	}
+	// Silent when directive_ack_ttl is not set.
+	if check, ok := orgDirectiveDoneTTLDoctorCheck(writeCfg(t, "")); ok {
+		t.Fatalf("ack unset: got check %#v, want silent", check)
+	}
+	// Warns in one line when directive_ack_ttl is set and directive_done_ttl is unset.
+	check, ok := orgDirectiveDoneTTLDoctorCheck(writeCfg(t, "directive_ack_ttl = \"10m\"\n"))
+	if !ok || check.OK || check.Required {
+		t.Fatalf("ack set, done unset: ok=%v check=%#v, want non-required warning", ok, check)
+	}
+	if strings.Contains(check.Detail, "\n") || !strings.Contains(check.Detail, "directive_done_ttl") || !strings.Contains(check.Detail, "off") {
+		t.Fatalf("detail = %q, want one-line warning that directive_done_ttl reminder is off", check.Detail)
+	}
+	// Silent when directive_done_ttl is explicitly "0s" or positive.
+	for _, done := range []string{"0s", "1h"} {
+		if check, ok := orgDirectiveDoneTTLDoctorCheck(writeCfg(t, "directive_ack_ttl = \"10m\"\ndirective_done_ttl = \""+done+"\"\n")); ok {
+			t.Fatalf("done=%s: got check %#v, want silent", done, check)
+		}
+	}
+}
+
+func TestOrgEventRulesDoctorCheck1373And1363(t *testing.T) {
+	roles := []config.OrgRole{
+		{Name: "owner", Scope: []string{"*"}},
+		{Name: "worker", Parent: "owner", Scope: []string{"gitmoot/*"}},
+	}
+	rule := db.EventRule{ID: "r", OnKind: db.WakeOutboxKindEscalation, WakeRole: "Worker", Enabled: true}
+	if check, warned := buildOrgEventRulesDoctorCheck(roles, []db.EventRule{rule}); warned {
+		t.Fatalf("worker covered: check=%#v, want silent (owner exempt)", check)
+	}
+	disabled, other := rule, rule
+	disabled.Enabled, other.OnKind = false, "reply"
+	for name, rules := range map[string][]db.EventRule{"no rule": nil, "disabled": {disabled}, "other kind": {other}} {
+		check, warned := buildOrgEventRulesDoctorCheck(roles, rules)
+		if !warned || check.OK || check.Required || !strings.Contains(check.Detail, "Gram): worker —") {
+			t.Fatalf("%s: warned=%v check=%#v, want a non-required warning naming worker only", name, warned, check)
+		}
+	}
+	// The check looks at no other kind because the rest reach their addressee
+	// without a rule. A blocked notice is stored as an event.
+	for _, event := range []events.Event{
+		{WakeKind: db.WakeOutboxKindReply}, {WakeKind: db.WakeOutboxKindDirective},
+		{WakeKind: db.WakeOutboxKindFact, RootID: "awaited-fact:1"},
+		{WakeKind: db.WakeOutboxKindEvent, Type: events.EventJobNeedsAttention, Cause: "ask_gate"},
+		{WakeKind: db.WakeOutboxKindEvent, Type: events.EventJobBlocked, Cause: "blocked_since"},
+		{WakeKind: db.WakeOutboxKindEscalation},
+	} {
+		event.WakeTargetRole, event.WakeRecipientRole = "worker", "worker"
+		if event.RootID == "" {
+			event.RootID = db.WakeOutboxSourceWorkflowNote + ":1"
+		}
+		if delivered := len(matchingWakeRules(nil, event)) != 0; delivered == (event.WakeKind == db.WakeOutboxKindEscalation) {
+			t.Fatalf("%s wake without a rule: delivered = %t", event.WakeKind, delivered)
+		}
+	}
 }

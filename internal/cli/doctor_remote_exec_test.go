@@ -171,3 +171,34 @@ func writeRemoteExecDoctorConfig(t *testing.T, home, body string) config.Paths {
 	}
 	return paths
 }
+
+func TestRemoteExecCostWarningDoctorCheck2144(t *testing.T) {
+	// One sandbox lives one hour and can cost $0.25: $0.10 is too low, the config still loads.
+	lowCfg := `[remote_exec]
+backend = "local"
+cost_max_reserved_usd = 3.0
+cost_per_attempt_usd = 0.1
+cost_per_hour_usd = 0.25
+`
+	lowPaths := writeRemoteExecDoctorConfig(t, t.TempDir(), lowCfg)
+	if _, err := config.LoadRemoteExecConfig(lowPaths); err != nil {
+		t.Fatalf("LoadRemoteExecConfig refused low limit: %v", err)
+	}
+	check, ok := remoteExecCostWarningDoctorCheck(lowPaths)
+	if !ok || check.OK || check.Required {
+		t.Fatalf("low cost_per_attempt_usd: ok=%v check=%#v, want non-required warning", ok, check)
+	}
+	if !strings.Contains(check.Detail, "$0.1000") || !strings.Contains(check.Detail, "$0.2500") {
+		t.Fatalf("detail = %q, want both $0.1000 and $0.2500", check.Detail)
+	}
+	// Sufficient cost_per_attempt_usd stays silent.
+	okCfg := `[remote_exec]
+backend = "local"
+cost_max_reserved_usd = 10.0
+cost_per_attempt_usd = 0.25
+cost_per_hour_usd = 0.25
+`
+	if check, ok := remoteExecCostWarningDoctorCheck(writeRemoteExecDoctorConfig(t, t.TempDir(), okCfg)); ok {
+		t.Fatalf("sufficient cost_per_attempt_usd warned: %#v", check)
+	}
+}

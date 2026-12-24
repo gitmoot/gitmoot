@@ -69,13 +69,14 @@ func seedReviewJob(t *testing.T, store *db.Store, repo, id, headSHA string, stat
 
 func reviewPull(headSHA string) github.PullRequest {
 	return github.PullRequest{
-		Number:  7,
-		Title:   "Task 7",
-		State:   "open",
-		URL:     "https://github.com/gitmoot/gitmoot/pull/7",
-		HeadRef: "task-7",
-		BaseRef: "main",
-		HeadSHA: headSHA,
+		Number:           7,
+		Title:            "Task 7",
+		State:            "open",
+		URL:              "https://github.com/gitmoot/gitmoot/pull/7",
+		HeadRef:          "task-7",
+		HeadRepoFullName: "gitmoot/gitmoot",
+		BaseRef:          "main",
+		HeadSHA:          headSHA,
 	}
 }
 

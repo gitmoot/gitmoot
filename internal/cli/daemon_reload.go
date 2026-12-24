@@ -2,6 +2,8 @@ package cli
 
 import (
 	"context"
+	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"os"
@@ -203,4 +205,47 @@ func installDaemonReloadHandler(ctx context.Context, paths config.Paths, live *d
 			}
 		}
 	}()
+}
+
+// signalDaemonReload sends SIGHUP to a single daemon PID (never a negative PGID
+// or cgroup) so in-flight runtime children are not killed (#1820, #1438).
+var signalDaemonReload = func(pid int) error {
+	return syscall.Kill(pid, syscall.SIGHUP)
+}
+
+func runDaemonReload(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("daemon reload", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	home := fs.String("home", "", "home directory to use instead of the current user's home")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	if fs.NArg() != 0 {
+		fmt.Fprintln(stderr, "daemon reload does not accept positional arguments")
+		return 2
+	}
+	paths, err := initializedPaths(*home)
+	if err != nil {
+		fmt.Fprintf(stderr, "daemon reload: %v\n", err)
+		return 1
+	}
+	state := daemonProcessState(paths)
+	pid, stale, err := currentDaemonPID(state)
+	if err != nil {
+		fmt.Fprintf(stderr, "daemon reload: %v\n", err)
+		return 1
+	}
+	if stale || pid == 0 {
+		fmt.Fprintln(stderr, "daemon reload: daemon not running")
+		return 1
+	}
+	if err := signalDaemonReload(pid); err != nil {
+		fmt.Fprintf(stderr, "daemon reload: signal pid %d: %v\n", pid, err)
+		return 1
+	}
+	writeLine(stdout, "daemon reload signalled pid %d (SIGHUP)", pid)
+	return 0
 }

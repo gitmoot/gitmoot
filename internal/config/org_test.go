@@ -166,6 +166,42 @@ func TestLoadOrgDirectiveTTLPolicy(t *testing.T) {
 	}
 }
 
+func TestLoadOrgDirectiveTTLSetFlags1387(t *testing.T) {
+	paths := PathsForHome(t.TempDir())
+	if err := os.MkdirAll(filepath.Dir(paths.ConfigFile), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name        string
+		fields      string
+		wantAckSet  bool
+		wantDoneSet bool
+		wantDone    time.Duration
+	}{
+		{name: "neither set"},
+		{name: "ack set done unset", fields: "directive_ack_ttl = \"15m\"\n", wantAckSet: true, wantDoneSet: false, wantDone: 0},
+		{name: "ack set done explicit zero", fields: "directive_ack_ttl = \"15m\"\ndirective_done_ttl = \"0s\"\n", wantAckSet: true, wantDoneSet: true, wantDone: 0},
+		{name: "both positive", fields: "directive_ack_ttl = \"15m\"\ndirective_done_ttl = \"1h\"\n", wantAckSet: true, wantDoneSet: true, wantDone: time.Hour},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			body := "[org]\n" + tc.fields + "[org.roles.\"owner\"]\nscope=[\"*\"]\n"
+			if err := os.WriteFile(paths.ConfigFile, []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := LoadOrg(paths)
+			if err != nil {
+				t.Fatalf("LoadOrg: %v", err)
+			}
+			if cfg.DirectiveAckTTLSet() != tc.wantAckSet || cfg.DirectiveDoneTTLSet() != tc.wantDoneSet || cfg.DirectiveDoneTTL() != tc.wantDone {
+				t.Fatalf("got ackSet=%v doneSet=%v done=%s, want ackSet=%v doneSet=%v done=%s",
+					cfg.DirectiveAckTTLSet(), cfg.DirectiveDoneTTLSet(), cfg.DirectiveDoneTTL(),
+					tc.wantAckSet, tc.wantDoneSet, tc.wantDone)
+			}
+		})
+	}
+}
+
 // TestLoadOrgNotificationStaleAfter pins the stale-notification threshold: it
 // defaults to 30m without any [org] section, is configurable, and refuses a
 // zero or garbage value that would flag every pending notice (or none).

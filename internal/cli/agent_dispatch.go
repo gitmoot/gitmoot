@@ -351,16 +351,23 @@ const askFetchTimeout = 30 * time.Second
 // fixture's origin is contacted.
 var fetchDispatchAskRemote = fetchAskRemote
 
+// noGitPromptEnv makes a fetch that would ask for a password or a host key fail
+// at once. ssh needs both of its variables: it asks on the terminal otherwise.
+var noGitPromptEnv = []string{
+	"GIT_TERMINAL_PROMPT=0", "GIT_ASKPASS=", "SSH_ASKPASS=false", "SSH_ASKPASS_REQUIRE=force",
+}
+
+// urlUserPart is the user name and password of a URL inside a text.
+var urlUserPart = regexp.MustCompile(`://[^/\s'"]*@`)
+
 // fetchAskRemote kills the whole process group at the limit: git's transport
-// helper outlives a killed git and holds its output pipe open. Prompts are off
-// for git and for ssh, since that group is in the background of the caller's
-// terminal and could never read an answer.
+// helper outlives a killed git and holds its output pipe open. Prompts are off,
+// since that group is in the background of the caller's terminal and could never
+// read an answer.
 func fetchAskRemote(ctx context.Context, git gitutil.Client) error {
 	ctx, cancel := context.WithTimeout(ctx, askFetchTimeout)
 	defer cancel()
-	runner := subprocess.EnvInjectingRunner{Inner: subprocess.GroupRunner{}, Env: []string{
-		"GIT_TERMINAL_PROMPT=0", "GIT_ASKPASS=", "SSH_ASKPASS=false", "SSH_ASKPASS_REQUIRE=force",
-	}}
+	runner := subprocess.EnvInjectingRunner{Inner: subprocess.GroupRunner{}, Env: noGitPromptEnv}
 	return gitutil.NewClient(git.Dir(), runner).FetchRemote(ctx, "origin")
 }
 
@@ -1539,7 +1546,7 @@ func foregroundAskTimeoutError(runCtx context.Context, jobTimeout time.Duration,
 		return nil
 	}
 	if jobTimeout > 0 && errors.Is(runCtx.Err(), context.DeadlineExceeded) {
-		return fmt.Errorf("ask timed out after %s; re-run with --background", jobTimeout)
+		return fmt.Errorf("ask timed out after job_timeout=%s; re-run with --background", jobTimeout)
 	}
 	return err
 }
@@ -2011,7 +2018,9 @@ func maybeAllocateDispatchReadOnlyWorktree(ctx context.Context, store *db.Store,
 		}
 	case "ask":
 		if fetchErr := fetchDispatchAskRemote(ctx, git); fetchErr != nil {
-			fetchWarning = fmt.Sprintf("ask read-only worktree fetch failed (%v); using local checkout commit", fetchErr)
+			// git repeats the origin URL, whose user name can be a token of any shape.
+			reason := urlUserPart.ReplaceAllString(fetchErr.Error(), "://")
+			fetchWarning = workflow.RedactCommentText("ask read-only worktree fetch failed (" + reason + "); using local checkout commit")
 		} else if baseRef = askBaseRef(ctx, store, repo, git); baseRef == "" {
 			fetchWarning = "ask read-only worktree found no default branch of origin; using local checkout commit"
 		}

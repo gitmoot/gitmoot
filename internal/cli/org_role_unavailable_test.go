@@ -211,3 +211,51 @@ func TestBlockedRoleWakeLoopClearsExpiredQuotaUnavailableWithoutHerdr(t *testing
 		t.Fatalf("post-sweep clear count = %d err=%v, want already cleared", cleared, err)
 	}
 }
+
+func TestOrgSeatClearUnavailableClearsHoldAndRecordsNote1321(t *testing.T) {
+	home, paths := setupQuotaUnavailableOrgHome(t)
+	store, err := dbtest.Open(t, paths.Database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	if err := store.UpsertOrgRoleUnavailableForRuntime(context.Background(), "review", runtime.OmpRuntime, "quota", now.Add(2*time.Hour), now); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := runOrg([]string{"seat", "clear-unavailable", "review", "--actor", "jarvis", "--reason", "fresh quota", "--home", home}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("clear-unavailable code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "cleared unavailability hold for role review") || !strings.Contains(stdout.String(), "by=jarvis") {
+		t.Fatalf("stdout = %q, want confirmation naming role and actor", stdout.String())
+	}
+
+	store, err = db.Open(paths.Database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if incident, active, err := store.GetActiveOrgRoleUnavailable(context.Background(), "review", now); err != nil || active {
+		t.Fatalf("hold still active after clear: incident=%+v active=%v err=%v", incident, active, err)
+	}
+	notes, err := store.ListWorkflowNotes(context.Background(), orgAvailabilityWorkflowID, 10)
+	if err != nil || len(notes) != 1 {
+		t.Fatalf("availability notes = %+v err=%v, want 1 audit note", notes, err)
+	}
+	if notes[0].Author != "jarvis" || !strings.Contains(notes[0].Body, "role=review") || !strings.Contains(notes[0].Body, "by=jarvis") || !strings.Contains(notes[0].Body, "fresh quota") {
+		t.Fatalf("audit note = %+v, want author jarvis and role/reason details", notes[0])
+	}
+
+	// Clearing again when no hold is active succeeds cleanly without adding another note.
+	stdout.Reset()
+	stderr.Reset()
+	code = runOrg([]string{"seat", "clear-unavailable", "review", "--actor", "jarvis", "--home", home}, &stdout, &stderr)
+	if code != 0 || !strings.Contains(stdout.String(), "no active unavailability hold for role review") {
+		t.Fatalf("second clear code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+}

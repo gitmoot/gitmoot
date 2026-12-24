@@ -2462,11 +2462,80 @@ func runDelegationReclaimPasses(ctx context.Context, store *db.Store, worker job
 	return nil
 }
 
+const repoCheckoutMissingCause = "repo_checkout_missing"
+
+// statRegisteredRepoCheckout is the filesystem probe for enabled repository
+// checkouts (#2217): cheap os.Stat, no git subprocess.
+var statRegisteredRepoCheckout = os.Stat
+
+// repoCheckoutHealthState tracks which enabled repositories currently have an
+// open missing-checkout alert episode so each disappearance emits one
+// needs-attention alert rather than repeating every tick (#2217).
+type repoCheckoutHealthState struct {
+	mu      sync.Mutex
+	missing map[string]bool
+}
+
+func (s *repoCheckoutHealthState) sweep(ctx context.Context, repos []db.Repo, sink events.Sink, stdout io.Writer, now time.Time) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.missing == nil {
+		s.missing = make(map[string]bool)
+	}
+	seenEnabled := make(map[string]bool, len(repos))
+	for _, repo := range repos {
+		if !repo.Enabled {
+			continue
+		}
+		fullName := strings.TrimSpace(repo.FullName())
+		checkout := strings.TrimSpace(repo.CheckoutPath)
+		if fullName == "" || checkout == "" {
+			continue
+		}
+		seenEnabled[fullName] = true
+		_, err := statRegisteredRepoCheckout(checkout)
+		switch {
+		case err == nil:
+			delete(s.missing, fullName)
+		case errors.Is(err, os.ErrNotExist):
+			if s.missing[fullName] {
+				continue
+			}
+			s.missing[fullName] = true
+			detail := fmt.Sprintf("registered checkout %s for %s is missing", checkout, fullName)
+			writeLine(stdout, "registered checkout missing: %s", detail)
+			ev := events.NewEvent(
+				events.EventJobNeedsAttention,
+				"repo-checkout-missing:"+fullName,
+				"repo-checkout-missing:"+fullName,
+				fullName,
+				"missing",
+				detail,
+				now,
+				workflow.RedactCommentText,
+			)
+			ev.Cause = repoCheckoutMissingCause
+			events.EmitEvent(ctx, sink, ev)
+		default:
+			// Permission or I/O errors are not "missing" (#2217).
+		}
+	}
+	for repo := range s.missing {
+		if !seenEnabled[repo] {
+			delete(s.missing, repo)
+		}
+	}
+}
+
 func runEnabledRepoWorkerTicksTracked(ctx context.Context, store *db.Store, worker jobWorker, workers int, rootFilter string, stdout io.Writer, now time.Time, locks *repoCheckoutLocks, tracker *inflightJobTracker) error {
 	repos, err := store.ListRepos(ctx)
 	if err != nil {
 		return err
 	}
+	tracker.missingCheckoutState().sweep(ctx, repos, worker.eventSink(), stdout, now)
 	// Compute the shared per-tick candidate sets once for this whole sweep and
 	// pass the carrier into every enabled repo's tick (#619). The five global
 	// queries take no repo argument. Each repo's retry pass filters in Go, so

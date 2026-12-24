@@ -940,7 +940,7 @@ func runDaemonMergeGateTerminalPolls(t *testing.T, options terminalPollOptions) 
 	gh := &terminalPollMergeGateGitHub{pr: github.PullRequest{
 		Number: pullRequest, Title: "PR 1732", State: "open",
 		URL:     "https://github.com/owner/repo/pull/1732",
-		HeadRef: headBranch, BaseRef: "main", BaseSHA: "base-1732", HeadSHA: headSHA,
+		HeadRef: headBranch, HeadRepoFullName: repoName, BaseRef: "main", BaseSHA: "base-1732", HeadSHA: headSHA,
 		Mergeable: &mergeable,
 	}}
 	mergeRunner := &terminalPollGitHubRunner{poll: gh}

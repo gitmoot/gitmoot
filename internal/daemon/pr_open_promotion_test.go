@@ -25,7 +25,7 @@ func TestReconcilePROpenTasks(t *testing.T) {
 	}{
 		{
 			name: "implementing promoted", state: workflow.TaskImplementing, branch: "feat/x",
-			pull:      github.PullRequest{Number: 470, HeadRef: "feat/x"},
+			pull:      github.PullRequest{Number: 470, HeadRef: "feat/x", HeadRepoFullName: "owner/repo"},
 			wantState: workflow.TaskPullRequestOpen, wantEvent: true, wantReason: "open PR #470 found for branch feat/x",
 		},
 		{
@@ -126,7 +126,7 @@ func TestReconcilePROpenTasksJournalsWorkflowOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	d := Daemon{Repo: repo, Store: store}
-	pull := github.PullRequest{Number: 958, HeadRef: branch}
+	pull := github.PullRequest{Number: 958, HeadRef: branch, HeadRepoFullName: repo.FullName()}
 	for i := 0; i < 2; i++ {
 		if err := d.reconcilePROpenTasks(ctx, []github.PullRequest{pull}); err != nil {
 			t.Fatalf("reconcilePROpenTasks pass %d: %v", i+1, err)

@@ -3,15 +3,20 @@ package cli
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/gitmoot/gitmoot/internal/config"
 	"github.com/gitmoot/gitmoot/internal/db"
+	"github.com/gitmoot/gitmoot/internal/db/dbtest"
 	"github.com/gitmoot/gitmoot/internal/doctor"
+	"github.com/gitmoot/gitmoot/internal/events"
 )
 
 func TestRunRepoAddListDoctorRemove(t *testing.T) {
@@ -416,5 +421,155 @@ func TestScaffoldAgentsMD(t *testing.T) {
 	already, err = scaffoldAgentsMD(checkout)
 	if err != nil || !already {
 		t.Fatalf("second scaffold already=%v err=%v", already, err)
+	}
+}
+
+type recordingNeedsAttentionSink struct {
+	events []events.Event
+}
+
+func (s *recordingNeedsAttentionSink) Emit(_ context.Context, event events.Event) {
+	s.events = append(s.events, event)
+}
+
+func TestSweepMissingRegisteredRepoCheckouts(t *testing.T) {
+	ctx := context.Background()
+	home := t.TempDir()
+	paths := config.PathsForHome(home)
+	if err := config.Initialize(paths); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+	store, err := dbtest.Open(t, paths.Database)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer store.Close()
+
+	enabledPath := filepath.Join(t.TempDir(), "enabled-repo")
+	if err := os.MkdirAll(enabledPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	disabledPath := filepath.Join(t.TempDir(), "disabled-missing")
+	ioErrPath := filepath.Join(t.TempDir(), "io-err-repo")
+	if err := os.MkdirAll(ioErrPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, repo := range []db.Repo{
+		{Owner: "acme", Name: "enabled", CheckoutPath: enabledPath, DefaultBranch: "main", PollInterval: "60s", Enabled: true},
+		{Owner: "acme", Name: "disabled", CheckoutPath: disabledPath, DefaultBranch: "main", PollInterval: "60s", Enabled: false},
+		{Owner: "acme", Name: "ioerr", CheckoutPath: ioErrPath, DefaultBranch: "main", PollInterval: "60s", Enabled: true},
+	} {
+		if err := store.UpsertRepo(ctx, repo); err != nil {
+			t.Fatalf("UpsertRepo %s: %v", repo.FullName(), err)
+		}
+	}
+	if err := store.SetRepoEnabled(ctx, "acme/disabled", false); err != nil {
+		t.Fatalf("SetRepoEnabled: %v", err)
+	}
+
+	origStat := statRegisteredRepoCheckout
+	var ioErr error
+	statRegisteredRepoCheckout = func(path string) (os.FileInfo, error) {
+		if path == ioErrPath && ioErr != nil {
+			return nil, ioErr
+		}
+		return origStat(path)
+	}
+	t.Cleanup(func() { statRegisteredRepoCheckout = origStat })
+
+	sink := &recordingNeedsAttentionSink{}
+	tracker := newInflightJobTracker(ctx)
+	worker := jobWorker{
+		Store:             store,
+		ConfigHome:        home,
+		Stdout:            &bytes.Buffer{},
+		EventSinkOverride: sink,
+	}
+	locks := &repoCheckoutLocks{}
+	now := time.Date(2026, 12, 24, 6, 0, 0, 0, time.UTC)
+
+	var sweepLog bytes.Buffer
+	sweep := func() {
+		t.Helper()
+		if err := runEnabledRepoWorkerTicksTracked(ctx, store, worker, 1, "", &sweepLog, now, locks, tracker); err != nil {
+			t.Fatalf("runEnabledRepoWorkerTicksTracked: %v", err)
+		}
+		now = now.Add(time.Minute)
+	}
+
+	// Present checkouts (and missing disabled repo) emit no alert.
+	sweep()
+	if len(sink.events) != 0 {
+		t.Fatalf("initial sweep emitted %d alerts (%+v), want 0", len(sink.events), sink.events)
+	}
+
+	// Permission and I/O errors are not "missing".
+	ioErr = os.ErrPermission
+	sweep()
+	ioErr = syscall.EIO
+	sweep()
+	ioErr = nil
+	if len(sink.events) != 0 {
+		t.Fatalf("permission/IO errors emitted %d alerts (%+v), want 0", len(sink.events), sink.events)
+	}
+
+	// Vanished enabled checkout raises one needs-attention alert.
+	if err := os.RemoveAll(enabledPath); err != nil {
+		t.Fatal(err)
+	}
+	sweep()
+	if len(sink.events) != 1 {
+		t.Fatalf("after removal emitted %d alerts, want 1", len(sink.events))
+	}
+	got := sink.events[0]
+	if got.Type != events.EventJobNeedsAttention || got.Cause != repoCheckoutMissingCause || got.Repo != "acme/enabled" || !strings.Contains(got.Detail, "acme/enabled") || !strings.Contains(got.Detail, "missing") {
+		t.Fatalf("unexpected alert event: %+v", got)
+	}
+	if !strings.Contains(sweepLog.String(), enabledPath) {
+		t.Fatalf("daemon log = %q, want missing path %q", sweepLog.String(), enabledPath)
+	}
+	if kinds := classifyEventRuleKinds(got); len(kinds) != 1 || kinds[0] != "attention" {
+		t.Fatalf("classifyEventRuleKinds = %v, want [attention]", kinds)
+	}
+	// The real sink gives it to the repository's own role, without any rule.
+	ownerHome := t.TempDir()
+	ownerPaths := config.PathsForHome(ownerHome)
+	if err := os.MkdirAll(filepath.Dir(ownerPaths.ConfigFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(ownerPaths.ConfigFile, []byte("[org.roles.\"owner\"]\nscope=[\"*\"]\npane=\"w1:p0\"\n[org.roles.\"acme-seat\"]\nparent=\"owner\"\nscope=[\"acme/enabled\"]\npane=\"w1:p1\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	(&eventRuleSink{store: store, home: ownerHome}).Emit(ctx, got)
+	pending, err := store.ListWakeOutbox(ctx, db.WakeOutboxStatePending)
+	if err != nil || len(pending) != 1 || pending[0].TargetRole != "acme-seat" {
+		t.Fatalf("stored wakes = %+v, err=%v, want one for acme-seat", pending, err)
+	}
+
+	// Repeated ticks during the same disappearance must not repeat the alert.
+	sweep()
+	if len(sink.events) != 1 {
+		t.Fatalf("second tick while still missing emitted %d total alerts, want 1", len(sink.events))
+	}
+
+	// Path coming back ends the episode; a later disappearance raises a new alert.
+	if err := os.MkdirAll(enabledPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sweep()
+	if len(sink.events) != 1 {
+		t.Fatalf("recovery tick emitted %d total alerts, want 1", len(sink.events))
+	}
+	if err := os.RemoveAll(enabledPath); err != nil {
+		t.Fatal(err)
+	}
+	sweep()
+	if len(sink.events) != 2 {
+		t.Fatalf("second episode emitted %d total alerts, want 2", len(sink.events))
+	}
+	// Ensure no stale references to non-missing error.
+	if errors.Is(syscall.EIO, os.ErrNotExist) {
+		t.Fatal("unexpected EIO match")
 	}
 }

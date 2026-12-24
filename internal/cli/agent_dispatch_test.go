@@ -1892,7 +1892,7 @@ func TestAskReadOnlyWorktreeFetchesOriginAndFallsBackWithWarning1249(t *testing.
 	t.Run("fetch failure falls back to local commit with warning", func(t *testing.T) {
 		origFetch := fetchDispatchAskRemote
 		fetchDispatchAskRemote = func(context.Context, gitutil.Client) error {
-			return errors.New("network unreachable")
+			return errors.New("network unreachable: could not read Password for 'https://FAKETOKEN@github.com'")
 		}
 		defer func() { fetchDispatchAskRemote = origFetch }()
 
@@ -1906,6 +1906,9 @@ func TestAskReadOnlyWorktreeFetchesOriginAndFallsBackWithWarning1249(t *testing.
 		}
 		if !strings.Contains(warn, "network unreachable") {
 			t.Fatalf("fetch fallback warning = %q, want fetch error mentioned", warn)
+		}
+		if !strings.Contains(warn, "'https://github.com'") {
+			t.Fatalf("fetch fallback warning = %q, want the origin URL without its user part", warn)
 		}
 		gotHead, err := (gitutil.NewHostClient(path)).HeadSHA(ctx)
 		if err != nil {

@@ -19,6 +19,8 @@ func runDaemon(args []string, stdout, stderr io.Writer) int {
 		return runDaemonStop(args[1:], stdout, stderr)
 	case "restart":
 		return runDaemonRestart(args[1:], stdout, stderr)
+	case "reload":
+		return runDaemonReload(args[1:], stdout, stderr)
 	case "status":
 		return runDaemonStatus(args[1:], stdout, stderr)
 	case "logs":
@@ -38,6 +40,7 @@ func printDaemonUsage(w io.Writer) {
 	fmt.Fprintln(w, "  gitmoot daemon run [--repo owner/repo] [--poll 30s] [--workers 1 | --parallel N] [--scheduler barrier|pool] [--watch-issues]")
 	fmt.Fprintln(w, "  gitmoot daemon stop")
 	fmt.Fprintln(w, "  gitmoot daemon restart")
+	fmt.Fprintln(w, "  gitmoot daemon reload")
 	fmt.Fprintln(w, "  gitmoot daemon status")
 	fmt.Fprintln(w, "  gitmoot daemon drain [--timeout 15m] [--clear]")
 	fmt.Fprintln(w, "  gitmoot daemon logs")

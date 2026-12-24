@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gitmoot/gitmoot/internal/execbackend"
 )
@@ -565,5 +566,40 @@ func TestLoadRemoteExecConfigIgnoresUnknownKeysAndOtherSections(t *testing.T) {
 	}
 	if cfg.Backend != "local" {
 		t.Fatalf("Backend = %q, want local (foreign section key must not leak)", cfg.Backend)
+	}
+}
+
+func TestExecBackendCostAttemptReservationShortfall2144(t *testing.T) {
+	maxLifetime := 8*time.Hour + 2*time.Minute
+	low := ExecBackendCostConfig{
+		MaxReservedUSD: 3.0,
+		PerAttemptUSD:  1.0,
+		PerHourUSD:     0.25,
+	}
+	if err := low.Validate(); err != nil {
+		t.Fatalf("Validate() refused lowered limit: %v", err)
+	}
+	msg, short := low.AttemptReservationShortfall(maxLifetime)
+	if !short {
+		t.Fatalf("AttemptReservationShortfall(%s) = (%q, false), want shortfall warning", maxLifetime, msg)
+	}
+	if !strings.Contains(msg, "$1.0000") || !strings.Contains(msg, "$2.0083") || !strings.Contains(msg, "cost_per_attempt_usd") {
+		t.Fatalf("shortfall warning = %q, want both $1.0000 and $2.0083 named", msg)
+	}
+	okCfg := ExecBackendCostConfig{
+		MaxReservedUSD: 10.0,
+		PerAttemptUSD:  2.5,
+		PerHourUSD:     0.25,
+	}
+	if msg, short := okCfg.AttemptReservationShortfall(maxLifetime); short {
+		t.Fatalf("sufficient reservation warned: %q", msg)
+	}
+	noRate := ExecBackendCostConfig{
+		MaxReservedUSD: 3.0,
+		PerAttemptUSD:  1.0,
+		PerHourUSD:     0,
+	}
+	if msg, short := noRate.AttemptReservationShortfall(maxLifetime); short {
+		t.Fatalf("unset cost_per_hour_usd warned: %q", msg)
 	}
 }

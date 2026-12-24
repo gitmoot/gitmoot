@@ -146,7 +146,7 @@ func reviewRelatedGit(ctx context.Context, gitDir, fetchURL, repoName string, ar
 	ctx, cancel := context.WithTimeout(ctx, reviewRelatedPRFetchTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "git", append([]string{"--git-dir", gitDir}, args...)...)
-	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_ASKPASS=", "SSH_ASKPASS=")
+	cmd.Env = append(os.Environ(), noGitPromptEnv...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	if err := cmd.Run(); err != nil {

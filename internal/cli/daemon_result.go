@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/gitmoot/gitmoot/internal/db"
+	remoteexec "github.com/gitmoot/gitmoot/internal/execbackend/remote"
 	"github.com/gitmoot/gitmoot/internal/runtime"
 	"github.com/gitmoot/gitmoot/internal/workflow"
 )
@@ -109,6 +110,47 @@ func (w jobWorker) afterQueuedJobTransition(ctx context.Context, jobID string, s
 type jobTimeoutEvidence struct {
 	Deadline time.Time
 	Started  time.Time
+	Timeout  time.Duration
+	Source   string
+	Agent    string
+	// SandboxEnd says that the sandbox's fixed lifetime set the deadline, so
+	// raising job_timeout would not have helped.
+	SandboxEnd bool
+}
+
+// wrap names what set the deadline a run died at.
+func (e jobTimeoutEvidence) wrap(cause error) error {
+	if e.SandboxEnd {
+		return fmt.Errorf("the run reached the end of its cloud sandbox, which lives at most %s; job_timeout cannot extend it: %w", remoteexec.ProviderMaxTTL, cause)
+	}
+	return formatJobTimeoutError(e.Timeout, e.Source, e.Agent, cause)
+}
+
+func formatOptionalDuration(d time.Duration) string {
+	if d <= 0 {
+		return ""
+	}
+	return d.String()
+}
+
+func formatJobTimeoutError(timeout time.Duration, source, agent string, cause error) error {
+	if cause == nil {
+		return nil
+	}
+	if timeout <= 0 {
+		return cause
+	}
+	var details []string
+	if s := strings.TrimSpace(source); s != "" {
+		details = append(details, s)
+	}
+	if a := strings.TrimSpace(agent); a != "" {
+		details = append(details, "agent "+a)
+	}
+	if len(details) > 0 {
+		return fmt.Errorf("job_timeout=%s (%s) exceeded: %w", timeout, strings.Join(details, ", "), cause)
+	}
+	return fmt.Errorf("job_timeout=%s exceeded: %w", timeout, cause)
 }
 
 // handleRunJobError settles a failed RUN. observed is the lifecycle of the run that produced
@@ -216,17 +258,24 @@ func (w jobWorker) finalizeTimedOutJob(ctx context.Context, job db.Job, payload 
 		deliveryError = payload.FailureDiagnostics.DeliveryError
 	}
 	detailBytes, _ := json.Marshal(struct {
-		Deadline      string `json:"deadline"`
-		Elapsed       string `json:"elapsed"`
-		StderrTail    string `json:"stderr_tail,omitempty"`
-		DeliveryError string `json:"delivery_error,omitempty"`
+		Deadline         string `json:"deadline"`
+		Elapsed          string `json:"elapsed"`
+		JobTimeout       string `json:"job_timeout,omitempty"`
+		JobTimeoutSource string `json:"job_timeout_source,omitempty"`
+		StderrTail       string `json:"stderr_tail,omitempty"`
+		DeliveryError    string `json:"delivery_error,omitempty"`
 	}{
-		Deadline:      deadline.Format(time.RFC3339Nano),
-		Elapsed:       elapsed.String(),
-		StderrTail:    stderrTail,
-		DeliveryError: deliveryError,
+		Deadline:         deadline.Format(time.RFC3339Nano),
+		Elapsed:          elapsed.String(),
+		JobTimeout:       formatOptionalDuration(evidence.Timeout),
+		JobTimeoutSource: strings.TrimSpace(evidence.Source),
+		StderrTail:       stderrTail,
+		DeliveryError:    deliveryError,
 	})
 	reason := fmt.Sprintf("job %s exceeded its run deadline: %v", job.ID, cause)
+	if evidence.Timeout > 0 {
+		reason = fmt.Sprintf("job %s: %v", job.ID, evidence.wrap(cause))
+	}
 	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
 	runner, err := w.subprocessRunnerForJob(job)

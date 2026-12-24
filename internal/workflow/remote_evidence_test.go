@@ -27,6 +27,21 @@ func TestRemoteChecksEvidenceCeiling(t *testing.T) {
 		{"prefixed local lookup failure", []string{"go vet ./... -> ok", "CI-verified: swift build -> bash: swift: command not found"}, EvidenceExecuted, true, nil},
 		{"local toolchain failure inside a CI record", []string{"go vet ./... -> ok", "CI-verified: go test ./... -> success; run 1 job 2; local attempt: go: download go1.27.0: toolchain not available"}, EvidenceExecuted, true, nil},
 		{"local missing toolchain mentioning CI", []string{"go vet ./... -> ok", "swift build (CI-verified later) -> swift: command not found"}, EvidenceExecuted, true, nil},
+		// #2465: a failed toolchain lookup is lifted only by a later local
+		// successful run of the exact same check; anything unclear stays clamped.
+		{"recovered by later absolute-path run of same check", []string{"go test ./internal/bridge/ -> exit 127 (command not found)", "/usr/local/go/bin/go test ./internal/bridge/ -> ok"}, EvidenceExecuted, false, nil},
+		{"recovered by later PATH-prefixed run of same check", []string{"go vet ./... -> bash: go: command not found", "PATH=/usr/local/go/bin:$PATH go vet ./... -> pass"}, EvidenceExecuted, false, nil},
+		{"not recovered by different check", []string{"go test ./internal/bridge/ -> exit 127", "/usr/local/go/bin/go test ./internal/other/ -> ok"}, EvidenceExecuted, true, nil},
+		{"not recovered by earlier run", []string{"/usr/local/go/bin/go test ./internal/bridge/ -> ok", "go test ./internal/bridge/ -> exit 127"}, EvidenceExecuted, true, nil},
+		{"not recovered by later failing run", []string{"go test ./internal/bridge/ -> exit 127", "/usr/local/go/bin/go test ./internal/bridge/ -> FAIL"}, EvidenceExecuted, true, nil},
+		{"not recovered by later unclear bare command", []string{"go test ./internal/bridge/ -> exit 127", "/usr/local/go/bin/go test ./internal/bridge/"}, EvidenceExecuted, true, nil},
+		{"not recovered by later CI-verified record", []string{"go test ./internal/bridge/ -> exit 127", "CI-verified: /usr/local/go/bin/go test ./internal/bridge/ -> success; run 1 job 2"}, EvidenceExecuted, true, nil},
+		{"not recovered by another check in the same directory", []string{"cd services/api; go test ./... -> go: command not found", "cd services/api; ls -> ok"}, EvidenceExecuted, true, nil},
+		{"not recovered by another check in the same directory, in parentheses", []string{"cd services/api; go test ./... (exit 127)", "cd services/api; ls (ok)"}, EvidenceExecuted, true, nil},
+		{"not recovered by another check in the same directory, after a semicolon", []string{"cd services/api; go test ./...; exit 127", "cd services/api; ls; ok"}, EvidenceExecuted, true, nil},
+		{"not recovered by another check in the same directory, after a colon", []string{"cd services/api; go test ./...: exit 127", "cd services/api; ls: ok"}, EvidenceExecuted, true, nil},
+		{"recovered by the same check in the same directory, in parentheses", []string{"cd services/api; go test ./... (exit 127)", "cd services/api; go test ./... (ok)"}, EvidenceExecuted, false, nil},
+		{"not recovered when prose has no check identity", []string{"initial PATH lookup failed: exit 127", "/usr/local/go/bin/go test ./... -> ok"}, EvidenceExecuted, true, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			result := AgentResult{Evidence: tc.evidence, TestsRun: tc.tests, ChangesMade: tc.changes}

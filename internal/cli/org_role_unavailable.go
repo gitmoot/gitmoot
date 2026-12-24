@@ -2,7 +2,11 @@ package cli
 
 import (
 	"context"
+	"errors"
+	"flag"
 	"fmt"
+	"io"
+	"os"
 	"strings"
 	"time"
 
@@ -147,4 +151,96 @@ func selectedJobRuntimeAgent(ctx context.Context, store *db.Store, job db.Job, p
 		return runtime.Agent{}, false
 	}
 	return applyJobRuntimeOverride(runtimeAgent(agent), payload), true
+}
+
+const orgAvailabilityWorkflowID = "org/availability"
+
+func runOrgSeatClearUnavailable(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("org seat clear-unavailable", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	home := fs.String("home", "", "home directory to use instead of the current user's home")
+	actorFlag := fs.String("actor", "", "actor clearing the hold (defaults to GITMOOT_ORG_ROLE, then operator)")
+	reasonFlag := fs.String("reason", "", "optional note explaining why the hold was cleared")
+	nameArg, flagArgs := leadingOrgSeatName(args)
+	if err := fs.Parse(flagArgs); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	if nameArg == "" {
+		if fs.NArg() != 1 {
+			fmt.Fprintln(stderr, "org seat clear-unavailable requires exactly one NAME")
+			return 2
+		}
+		nameArg = fs.Arg(0)
+	} else if fs.NArg() != 0 {
+		fmt.Fprintln(stderr, "org seat clear-unavailable requires exactly one NAME")
+		return 2
+	}
+	role := strings.ToLower(strings.TrimSpace(nameArg))
+	if role == "" {
+		fmt.Fprintln(stderr, "org seat clear-unavailable: role name is required")
+		return 2
+	}
+	if refuseFlagLikeText("org seat clear-unavailable", *reasonFlag, stderr) {
+		return 2
+	}
+	actor := strings.ToLower(strings.TrimSpace(*actorFlag))
+	if actor == "" {
+		actor = strings.ToLower(strings.TrimSpace(os.Getenv("GITMOOT_ORG_ROLE")))
+	}
+	if actor == "" {
+		actor = "operator"
+	}
+	reason := strings.TrimSpace(*reasonFlag)
+
+	var (
+		cleared bool
+		noteID  int64
+		prior   db.OrgRoleUnavailable
+	)
+	if err := withStore(*home, func(store *db.Store) error {
+		ctx := context.Background()
+		now := time.Now().UTC()
+		incident, active, err := store.GetActiveOrgRoleUnavailable(ctx, role, now)
+		if err != nil {
+			return err
+		}
+		if !active {
+			return nil
+		}
+		if err := store.ClearOrgRoleUnavailable(ctx, role); err != nil {
+			return err
+		}
+		body := fmt.Sprintf(
+			"[org:role-unavailable-cleared role=%s by=%s runtime=%s prior_reason=%s prior_until=%s]",
+			role, actor, incident.Runtime, incident.Reason, formatOrgRoleUnavailableUntil(incident.Until),
+		)
+		if reason != "" {
+			body += " " + reason
+		}
+		note, err := store.InsertWorkflowNote(ctx, db.WorkflowNote{
+			WorkflowID: orgAvailabilityWorkflowID,
+			Author:     actor,
+			Body:       body,
+		})
+		if err != nil {
+			return fmt.Errorf("record clear-unavailable note: %w", err)
+		}
+		cleared = true
+		noteID = note.ID
+		prior = incident
+		return nil
+	}); err != nil {
+		fmt.Fprintf(stderr, "org seat clear-unavailable: %v\n", err)
+		return 1
+	}
+	if !cleared {
+		fmt.Fprintf(stdout, "no active unavailability hold for role %s\n", role)
+		return 0
+	}
+	fmt.Fprintf(stdout, "cleared unavailability hold for role %s (prior reason=%s until=%s, by=%s, note=%d)\n",
+		role, prior.Reason, formatOrgRoleUnavailableUntil(prior.Until), actor, noteID)
+	return 0
 }

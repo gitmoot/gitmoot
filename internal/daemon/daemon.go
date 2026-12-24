@@ -710,12 +710,14 @@ func (d Daemon) logf(format string, args ...any) {
 // the watched repository. HeadRef text can collide with a local branch name
 // without being that branch, so every consumer that resolves a task, stores a
 // mirror row, or writes a status from HeadRef must reject a fork head through
-// this one predicate. The comparison is case-INSENSITIVE because GitHub repo
-// names are, and rejecting a legitimate same-repo pull request over letter case
-// would silently disable routing for ordinary work.
+// this one predicate. An empty HeadRepoFullName fails closed: GitHub returns
+// head.repo: null when a fork repository has been deleted (#1729). The
+// comparison is case-INSENSITIVE because GitHub repo names are, and rejecting a
+// legitimate same-repo pull request over letter case would silently disable
+// routing for ordinary work.
 func (d Daemon) pullRequestHeadIsLocal(pull github.PullRequest) bool {
 	headRepo := strings.TrimSpace(pull.HeadRepoFullName)
-	return headRepo == "" || strings.EqualFold(headRepo, d.Repo.FullName())
+	return headRepo != "" && strings.EqualFold(headRepo, d.Repo.FullName())
 }
 
 // reconcilePROpenTasks promotes implementing/blocked tasks whose branch carries
@@ -2781,6 +2783,9 @@ func (d Daemon) retryClosedReadyToMerge(ctx context.Context, openBranches map[st
 		return err
 	}
 	for _, pull := range closed {
+		if !d.pullRequestHeadIsLocal(pull) {
+			continue
+		}
 		ready, ok := readyBranches[pull.HeadRef]
 		if !ok {
 			continue

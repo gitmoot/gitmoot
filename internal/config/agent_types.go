@@ -144,7 +144,8 @@ func applyAgentTypeDefaults(entry *AgentType) {
 		entry.AutonomyPolicy = "auto"
 	}
 	if strings.TrimSpace(entry.JobTimeout) == "" {
-		entry.JobTimeout = "10m"
+		// Long enough that a new agent type does not abort real jobs (#1724).
+		entry.JobTimeout = DefaultReviewJobTimeout.String()
 	}
 }
 

@@ -1,6 +1,9 @@
 package config
 
-import "fmt"
+import (
+	"fmt"
+	"time"
+)
 
 // ExecBackendCostConfig is the compute-dollar cap for cloud execution backends
 // (#1540). It is deliberately SEPARATE from the model-token budget in
@@ -71,4 +74,21 @@ func (c ExecBackendCostConfig) Admits() (bool, string) {
 		return false, "no per-attempt reservation is set. Set " + c.section() + ".cost_per_attempt_usd in config.toml to the worst-case dollar cost of one sandbox. A zero reservation sums to zero however many attempts run, so it would pass any ceiling forever."
 	}
 	return true, ""
+}
+
+// AttemptReservationShortfall reports whether cost_per_attempt_usd is below
+// maxLifetime * cost_per_hour_usd when cost_per_hour_usd > 0 (#2144). It never
+// refuses config loading: operators lower limits on purpose to hold reviews.
+func (c ExecBackendCostConfig) AttemptReservationShortfall(maxLifetime time.Duration) (string, bool) {
+	if c.PerHourUSD <= 0 || c.PerAttemptUSD <= 0 || maxLifetime <= 0 {
+		return "", false
+	}
+	worstCaseUSD := maxLifetime.Hours() * c.PerHourUSD
+	if c.PerAttemptUSD+1e-9 >= worstCaseUSD {
+		return "", false
+	}
+	return fmt.Sprintf(
+		"%s.cost_per_attempt_usd ($%.4f) is below longest sandbox lifetime %s * operator-declared cost_per_hour_usd ($%.4f/h) = $%.4f",
+		c.section(), c.PerAttemptUSD, maxLifetime, c.PerHourUSD, worstCaseUSD,
+	), true
 }

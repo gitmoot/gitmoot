@@ -3,8 +3,10 @@ package daemon
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/gitmoot/gitmoot/internal/db"
 	"github.com/gitmoot/gitmoot/internal/github"
@@ -311,4 +313,183 @@ func TestMergeGateMarkerAppliesMatchesDocumentedStates(t *testing.T) {
 			t.Fatalf("mergeGateMarkerApplies(%q) = %v, want %v; docs name the clearing states explicitly, so update both together", state, got, want)
 		}
 	}
+}
+
+// TestEmptyHeadRepoAndForkIsolation1729 pins the three #1729 boundaries:
+//   - a PR with head.repo: null (HeadRepoFullName == "") is not local, while a
+//     same-repo PR still routes normally;
+//   - retryClosedReadyToMerge skips fork and deleted-head-repo PRs instead of
+//     handing them to handleReadyToMergeWorkflow;
+//   - task disposal ignores a pre-upgrade fork/empty-head mirror instead of
+//     marking the local branch task merged.
+func TestEmptyHeadRepoAndForkIsolation1729(t *testing.T) {
+	t.Run("empty head repo not routed while same-repo PR still routes", func(t *testing.T) {
+		ctx := context.Background()
+		store, client, daemon, _ := newSkippedFanoutPendingGateDaemon(t, workflow.TaskReadyToMerge)
+		gate := &fakeWorkflowMergeGate{decision: workflow.MergeDecision{Ready: true, Merged: true}}
+		daemon.Workflow = &workflow.Engine{Store: store, MergeGate: gate}
+		client.preserveEmptyHeadRepo = true
+
+		// Decode a real GitHub pull-request payload whose head.repo is null (deleted fork).
+		var deletedFork github.PullRequest
+		if err := json.Unmarshal([]byte(`{
+			"number": 99,
+			"title": "Deleted fork PR",
+			"state": "open",
+			"html_url": "https://github.com/gitmoot/gitmoot/pull/99",
+			"head": {"ref": "task-7", "sha": "deletedfork123", "repo": null},
+			"base": {"ref": "main", "sha": "base123", "repo": {"full_name": "gitmoot/gitmoot"}}
+		}`), &deletedFork); err != nil {
+			t.Fatalf("Unmarshal deleted fork PR: %v", err)
+		}
+		if deletedFork.HeadRepoFullName != "" {
+			t.Fatalf("decoded HeadRepoFullName = %q, want empty for head.repo: null", deletedFork.HeadRepoFullName)
+		}
+		// Keep local PR #7 (valid same-repo HeadRepoFullName) alongside #99.
+		client.pulls = append(client.pulls, deletedFork)
+		client.comments[99] = []github.IssueComment{}
+
+		if err := daemon.PollOnce(ctx); err != nil {
+			t.Fatalf("PollOnce returned error: %v", err)
+		}
+		if len(gate.requests) != 1 || gate.requests[0].PullRequest != 7 {
+			t.Fatalf("merge gate requests = %+v, want only local PR #7", gate.requests)
+		}
+		if _, err := store.GetPullRequest(ctx, "gitmoot/gitmoot", 99); !errors.Is(err, sql.ErrNoRows) {
+			t.Fatalf("GetPullRequest(#99) error = %v, want no mirror row for empty head repo", err)
+		}
+	})
+
+	t.Run("retryClosedReadyToMerge skips fork and empty head repo", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			headRepo string
+		}{
+			{"fork", "fork/gitmoot"},
+			{"deleted head repo", ""},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ctx := context.Background()
+				repo := github.Repository{Owner: "gitmoot", Name: "gitmoot"}
+				store := testStore(t)
+				const branch = "task-ready"
+				if err := store.UpsertTask(ctx, db.Task{
+					ID:           "task-ready",
+					RepoFullName: repo.FullName(),
+					Title:        "Local ready task",
+					State:        string(workflow.TaskReadyToMerge),
+					Branch:       branch,
+				}); err != nil {
+					t.Fatalf("UpsertTask: %v", err)
+				}
+				if err := store.UpsertPullRequest(ctx, db.PullRequest{
+					RepoFullName: repo.FullName(),
+					Number:       99,
+					HeadBranch:   branch,
+					BaseBranch:   "main",
+					HeadSHA:      "fork123",
+					State:        "open",
+				}); err != nil {
+					t.Fatalf("UpsertPullRequest: %v", err)
+				}
+				gate := &fakeWorkflowMergeGate{decision: workflow.MergeDecision{Ready: true, Merged: true}}
+				engine := workflow.Engine{Store: store, MergeGate: gate}
+				client := &fakeGitHub{
+					preserveEmptyHeadRepo: true,
+					pullsByState: map[string][]github.PullRequest{
+						"open": nil,
+						"closed": {{
+							Number:           99,
+							State:            "closed",
+							HeadRef:          branch,
+							HeadRepoFullName: tc.headRepo,
+							HeadSHA:          "fork123",
+							MergedAt:         "2026-08-31T12:00:00Z",
+						}},
+					},
+					comments: map[int64][]github.IssueComment{},
+				}
+				d := Daemon{Repo: repo, Store: store, GitHub: client, Workflow: &engine}
+
+				if err := d.retryClosedReadyToMerge(ctx, map[string]struct{}{}); err != nil {
+					t.Fatalf("retryClosedReadyToMerge returned error: %v", err)
+				}
+				if len(gate.requests) != 0 {
+					t.Fatalf("merge gate requests = %+v, want none for non-local closed PR", gate.requests)
+				}
+				task, err := store.GetTask(ctx, "task-ready")
+				if err != nil {
+					t.Fatalf("GetTask: %v", err)
+				}
+				if task.State != string(workflow.TaskReadyToMerge) {
+					t.Fatalf("task state = %q, want %q unchanged", task.State, workflow.TaskReadyToMerge)
+				}
+			})
+		}
+	})
+
+	t.Run("task disposal ignores fork and empty head repo mirror", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			headRepo string
+		}{
+			{"fork", "fork/gitmoot"},
+			{"deleted head repo", ""},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ctx := context.Background()
+				repo := github.Repository{Owner: "gitmoot", Name: "gitmoot"}
+				store := testStore(t)
+				const branch = "feature/local-blocked"
+				if err := store.UpsertTask(ctx, db.Task{
+					ID:           "task-blocked",
+					RepoFullName: repo.FullName(),
+					Title:        "Blocked local task",
+					State:        string(workflow.TaskBlocked),
+					Branch:       branch,
+				}); err != nil {
+					t.Fatalf("UpsertTask: %v", err)
+				}
+				if err := store.UpsertPullRequest(ctx, db.PullRequest{
+					RepoFullName: repo.FullName(),
+					Number:       99,
+					HeadBranch:   branch,
+					BaseBranch:   "main",
+					HeadSHA:      "fork123",
+					State:        "open",
+				}); err != nil {
+					t.Fatalf("UpsertPullRequest: %v", err)
+				}
+				client := &fakeGitHub{
+					preserveEmptyHeadRepo: true,
+					pullsByNumber: map[int64]github.PullRequest{
+						99: {
+							Number:           99,
+							State:            "closed",
+							HeadRef:          branch,
+							HeadRepoFullName: tc.headRepo,
+							HeadSHA:          "fork123",
+							MergedAt:         "2026-08-31T12:00:00Z",
+						},
+					},
+				}
+				d := Daemon{
+					Repo:   repo,
+					Store:  store,
+					GitHub: client,
+					Now:    func() time.Time { return time.Now().UTC().Add(365 * 24 * time.Hour) },
+				}
+				if err := d.reconcileTaskDisposals(ctx, 24*time.Hour); err != nil {
+					t.Fatalf("reconcileTaskDisposals: %v", err)
+				}
+				task, err := store.GetTask(ctx, "task-blocked")
+				if err != nil {
+					t.Fatalf("GetTask: %v", err)
+				}
+				if task.State == string(workflow.TaskMerged) {
+					t.Fatalf("task state = %q (tier=%q), want non-local PR #99 never to mark local task merged", task.State, task.DisposalTier)
+				}
+			})
+		}
+	})
 }

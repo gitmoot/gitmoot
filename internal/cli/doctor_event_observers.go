@@ -164,3 +164,106 @@ func buildEventObserverDoctorCheck(rules []db.EventRule) (doctor.Check, bool) {
 		),
 	}, true
 }
+
+const orgEventRulesDoctorCheckName = "org event rules"
+
+// orgEventRulesDoctorCheck reports configured org roles that lack an enabled
+// wake rule for escalations (#1373, #1363). The root owner role (orgChartRootRole) is deliberately exempt: owner
+// wakes are delivered via Herdr Gram / coordinator sweep rather than per-role
+// pane event rules (see owner_gram.go and reply_wake_outbox.go).
+func orgEventRulesDoctorCheck(paths config.Paths) (doctor.Check, bool) {
+	cfg, err := config.LoadOrg(paths)
+	if err != nil {
+		return doctor.Check{
+			Name:     orgEventRulesDoctorCheckName,
+			Required: false,
+			Detail:   "org event rule coverage unverified: load org registry: " + err.Error(),
+		}, true
+	}
+	if !cfg.Enabled() {
+		return doctor.Check{}, false
+	}
+	if strings.TrimSpace(paths.Database) == "" {
+		return doctor.Check{
+			Name:     orgEventRulesDoctorCheckName,
+			Required: false,
+			Detail:   "org event rule coverage unverified: database path is empty",
+		}, true
+	}
+	store, err := db.OpenReadOnly(paths.Database)
+	if err != nil {
+		return doctor.Check{
+			Name:     orgEventRulesDoctorCheckName,
+			Required: false,
+			Detail:   fmt.Sprintf("org event rule coverage unverified: open event rule store: %v", err),
+		}, true
+	}
+	defer store.Close()
+	rules, err := store.ListEventRules(context.Background())
+	if err != nil {
+		return doctor.Check{
+			Name:     orgEventRulesDoctorCheckName,
+			Required: false,
+			Detail:   fmt.Sprintf("org event rule coverage unverified: list event rules: %v", err),
+		}, true
+	}
+	roles := loadOrgRoster(context.Background(), store, cfg).Nudgeable()
+	return buildOrgEventRulesDoctorCheck(roles, rules)
+}
+
+// buildOrgEventRulesDoctorCheck looks for escalation rules only: it is the one
+// kind matchingWakeRules does not deliver to its addressee without a rule.
+func buildOrgEventRulesDoctorCheck(roles []config.OrgRole, rules []db.EventRule) (doctor.Check, bool) {
+	covered := make(map[string]bool)
+	for _, rule := range rules {
+		if rule.Enabled && strings.EqualFold(strings.TrimSpace(rule.OnKind), db.WakeOutboxKindEscalation) {
+			covered[strings.ToLower(strings.TrimSpace(rule.WakeRole))] = true
+		}
+	}
+	var missing []string
+	for _, role := range roles {
+		name := strings.ToLower(strings.TrimSpace(role.Name))
+		// The owner role is exempt: owner wakes route through Herdr Gram /
+		// coordinator sweep rather than per-role pane event rules.
+		if name != "" && name != orgChartRootRole && !covered[name] {
+			missing = append(missing, name)
+		}
+	}
+	if len(missing) == 0 {
+		return doctor.Check{}, false
+	}
+	sort.Strings(missing)
+	return doctor.Check{
+		Name:     orgEventRulesDoctorCheckName,
+		Required: false,
+		Detail: fmt.Sprintf(
+			"org role(s) without an enabled wake rule for escalation (owner exempt: delivered via Gram): %s — run: gitmoot org events rule add --on escalation --wake <role>",
+			strings.Join(missing, ", "),
+		),
+	}, true
+}
+
+const orgDirectiveDoneTTLDoctorCheckName = "org directive_done_ttl"
+
+// orgDirectiveDoneTTLDoctorCheck warns in one line when [org].directive_ack_ttl
+// is configured while [org].directive_done_ttl is unset, since an unset
+// directive_done_ttl means completion reminders are off (#1387). Setting
+// directive_done_ttl = "0s" explicitly silences the warning.
+func orgDirectiveDoneTTLDoctorCheck(paths config.Paths) (doctor.Check, bool) {
+	cfg, err := config.LoadOrg(paths)
+	if err != nil || !cfg.Enabled() {
+		return doctor.Check{}, false
+	}
+	return buildOrgDirectiveDoneTTLDoctorCheck(cfg)
+}
+
+func buildOrgDirectiveDoneTTLDoctorCheck(cfg config.OrgConfig) (doctor.Check, bool) {
+	if !cfg.DirectiveAckTTLSet() || cfg.DirectiveDoneTTLSet() {
+		return doctor.Check{}, false
+	}
+	return doctor.Check{
+		Name:     orgDirectiveDoneTTLDoctorCheckName,
+		Required: false,
+		Detail:   "directive completion reminder is off ([org].directive_ack_ttl is set, [org].directive_done_ttl is unset); set directive_done_ttl to enable or \"0s\" to keep off",
+	}, true
+}

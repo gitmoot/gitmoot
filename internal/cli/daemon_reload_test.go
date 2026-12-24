@@ -165,3 +165,69 @@ func TestInstallDaemonReloadHandlerAppliesOnSIGHUP(t *testing.T) {
 		}
 	}
 }
+
+func TestRunDaemonReloadSignalsOnlyDaemonPID(t *testing.T) {
+	home := t.TempDir()
+	paths := config.PathsForHome(home)
+	if err := config.Initialize(paths); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+	if err := os.WriteFile(paths.ConfigFile, []byte("\n[daemon]\nworkers = 4\n"), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	// No running daemon must exit non-zero so scripts know nothing reloaded.
+	var stdout, stderr bytes.Buffer
+	if code := Run([]string{"daemon", "reload", "--home", home}, &stdout, &stderr); code == 0 {
+		t.Fatalf("daemon reload with no daemon exited 0 (stdout=%q stderr=%q), want non-zero", stdout.String(), stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "daemon not running") {
+		t.Fatalf("stderr = %q, want daemon not running", stderr.String())
+	}
+
+	// Register this test process as the running daemon and wire the real SIGHUP
+	// reload handler so `gitmoot daemon reload` delivers a real SIGHUP to this
+	// PID alone.
+	state := daemonProcessState(paths)
+	wd, _ := os.Getwd()
+	ok, err := registerDaemonRunState(state, os.Args, wd)
+	if err != nil || !ok {
+		t.Fatalf("registerDaemonRunState ok=%v err=%v, want true nil", ok, err)
+	}
+	defer deregisterDaemonRunState(state)
+
+	live := newDaemonReloadableConfig(30*time.Second, 1, false)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	installDaemonReloadHandler(ctx, paths, live, &bytes.Buffer{})
+
+	origSignal := signalDaemonReload
+	var signalledPID int
+	signalDaemonReload = func(pid int) error {
+		signalledPID = pid
+		return origSignal(pid)
+	}
+	t.Cleanup(func() { signalDaemonReload = origSignal })
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := Run([]string{"daemon", "reload", "--home", home}, &stdout, &stderr); code != 0 {
+		t.Fatalf("daemon reload exit = %d, stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+	if signalledPID != os.Getpid() || signalledPID <= 0 {
+		t.Fatalf("signalledPID = %d, want positive daemon pid %d", signalledPID, os.Getpid())
+	}
+
+	deadline := time.After(5 * time.Second)
+	for {
+		if _, workers, _ := live.snapshot(); workers == 4 {
+			return
+		}
+		select {
+		case <-deadline:
+			_, workers, _ := live.snapshot()
+			t.Fatalf("daemon reload did not apply config in time: workers=%d, want 4", workers)
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+}
