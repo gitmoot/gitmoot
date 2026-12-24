@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"unicode/utf8"
@@ -119,6 +120,17 @@ func parseBackgroundPaths(file reviewTOML, items []reviewConfigItem) backgroundP
 		policy.repos[repo] = globs
 		return true
 	})
+	// Spellings of one repository that disagree are an unreadable declaration,
+	// so they also refuse the carry (doubtful, #3119).
+	spelled := map[string]string{}
+	for _, name := range slices.Sorted(maps.Keys(policy.repos)) {
+		key := strings.ToLower(strings.TrimSpace(name))
+		if first, seen := spelled[key]; !seen {
+			spelled[key] = name
+		} else if !slices.Equal(policy.repos[first], policy.repos[name]) {
+			policy.repoErr[name] = fmt.Errorf("and [repos.%q.review] set different background_paths for the same repository", first)
+		}
+	}
 	return policy
 }
 
@@ -283,18 +295,12 @@ func (c ReviewConfig) ReviewBackgroundPaths(repo string) ([]string, error) {
 			return nil, fmt.Errorf("[repos.%q.review] %w", name, err)
 		}
 	}
-	var paths []string
-	declared := ""
 	for name, globs := range c.background.repos {
-		if !sameRepo(name) {
-			continue
+		if sameRepo(name) {
+			return slices.Clone(globs), nil
 		}
-		if declared != "" && !slices.Equal(paths, globs) {
-			return nil, fmt.Errorf("[repos.%q.review] and [repos.%q.review] set different background_paths for the same repository", declared, name)
-		}
-		paths, declared = globs, name
 	}
-	return slices.Clone(paths), nil
+	return nil, nil
 }
 
 // LoadReviewLevelSettings reads repo's configured level and background_paths

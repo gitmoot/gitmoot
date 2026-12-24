@@ -40,7 +40,7 @@ type CleanupBudgetConfig struct {
 
 // For returns the repository's budget, else the global one, else nil (UNKNOWN). Scopes never mix.
 func (c CleanupBudgetConfig) For(repo string) *CleanupBudget {
-	if budget, ok := c.repos[strings.TrimSpace(repo)]; ok {
+	if budget, _, ok := repoTable(c.repos, repo); ok {
 		return budget
 	}
 	return c.global

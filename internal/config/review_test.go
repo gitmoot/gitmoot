@@ -577,37 +577,46 @@ native_fanout_enabled = true
 // in its own section or, from [review], everywhere; a typo in a field the
 // caller does not read leaves the caller's work alone.
 func TestReviewConfigErrorAffectsFieldIsScopedToFieldAndSection(t *testing.T) {
-	_, repoErr := LoadReviewConfig(writeReviewConfig(t, `[repos."owner/sensitive".review]
+	sensitive, repoErr := LoadReviewConfig(writeReviewConfig(t, `[repos."owner/sensitive".review]
 blocking_severity = "critical"
 remote_require_ci_green = maybe
 `))
 	if repoErr == nil {
 		t.Fatal("bad repository fields must report a parse error")
 	}
-	if ReviewConfigErrorAffectsField(repoErr, "owner/ordinary", "remote_require_ci_green") {
+	if sensitive.ErrorAffectsField(repoErr, "owner/ordinary", "remote_require_ci_green") {
 		t.Fatalf("owner/sensitive's field error affects owner/ordinary: %v", repoErr)
 	}
-	if !ReviewConfigErrorAffectsField(repoErr, "owner/sensitive", "remote_require_ci_green") {
+	if !sensitive.ErrorAffectsField(repoErr, "owner/sensitive", "remote_require_ci_green") {
 		t.Fatalf("owner/sensitive's remote_require_ci_green error does not affect it: %v", repoErr)
 	}
-	// For applies [repos."owner/sensitive".review] to that key only, so its
-	// error does not apply to another spelling either (#3145).
-	if ReviewConfigErrorAffectsField(repoErr, "Owner/Sensitive", "remote_require_ci_green") {
-		t.Fatalf("an error in a section For does not apply to Owner/Sensitive affects it: %v", repoErr)
+	// For applies [repos."owner/sensitive".review] to every spelling of the
+	// name, so its error applies there too (#3145).
+	if !sensitive.ErrorAffectsField(repoErr, "Owner/Sensitive", "remote_require_ci_green") {
+		t.Fatalf("an error in the section For applies to Owner/Sensitive does not affect it: %v", repoErr)
 	}
-	_, severityErr := LoadReviewConfig(writeReviewConfig(t, `[repos."owner/sensitive".review]
-blocking_severity = "critical"
-`))
-	if severityErr == nil || ReviewConfigErrorAffectsField(severityErr, "owner/sensitive", "remote_require_ci_green") {
-		t.Fatalf("a blocking_severity typo %v must not affect remote_require_ci_green", severityErr)
-	}
-	_, globalErr := LoadReviewConfig(writeReviewConfig(t, `[review]
+	// With both spellings declared, For reads the exact one only.
+	both, bothErr := LoadReviewConfig(writeReviewConfig(t, `[repos."owner/sensitive".review]
+remote_require_ci_green = true
+[repos."Owner/Sensitive".review]
 remote_require_ci_green = maybe
 `))
-	if globalErr == nil || !ReviewConfigErrorAffectsField(globalErr, "owner/ordinary", "remote_require_ci_green") {
+	if bothErr == nil || both.ErrorAffectsField(bothErr, "owner/sensitive", "remote_require_ci_green") {
+		t.Fatalf("an error in the unused spelling's section affects owner/sensitive: %v", bothErr)
+	}
+	severity, severityErr := LoadReviewConfig(writeReviewConfig(t, `[repos."owner/sensitive".review]
+blocking_severity = "critical"
+`))
+	if severityErr == nil || severity.ErrorAffectsField(severityErr, "owner/sensitive", "remote_require_ci_green") {
+		t.Fatalf("a blocking_severity typo %v must not affect remote_require_ci_green", severityErr)
+	}
+	global, globalErr := LoadReviewConfig(writeReviewConfig(t, `[review]
+remote_require_ci_green = maybe
+`))
+	if globalErr == nil || !global.ErrorAffectsField(globalErr, "owner/ordinary", "remote_require_ci_green") {
 		t.Fatalf("global field error %v must affect every repository", globalErr)
 	}
-	if ReviewConfigErrorAffectsField(nil, "owner/ordinary", "remote_require_ci_green") {
+	if global.ErrorAffectsField(nil, "owner/ordinary", "remote_require_ci_green") {
 		t.Fatal("no error affects nothing")
 	}
 }

@@ -3,6 +3,7 @@ package cli
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -349,27 +350,53 @@ func (w jobWorker) refreshReviewLevelStatus(ctx context.Context, job db.Job, pay
 	default:
 		return
 	}
-	w.refreshReviewLevelStatusAt(ctx, job.ID, repo, payload.PullRequest, payload.HeadSHA)
+	w.refreshReviewLevelStatusAt(ctx, job.ID, repo, payload.PullRequest, payload.HeadSHA, reviewLevelSettled)
 }
+
+// reviewLevelPostCause is why gitmoot/review-level is posted from the store.
+type reviewLevelPostCause int
+
+const (
+	// reviewLevelSettled: a review of the head ended. A level that needs no
+	// review keeps the status `review level` posted, and a pull request never
+	// classified gets none.
+	reviewLevelSettled reviewLevelPostCause = iota
+	// reviewLevelRetried: an earlier post at the head failed (#3158), so every
+	// level is posted; one never classified still gets none.
+	reviewLevelRetried
+	// reviewLevelCarried: an approval was carried to the head (#2977). No
+	// review settles there, so an unclassified pull request is judged now.
+	reviewLevelCarried
+)
 
 // refreshReviewLevelStatusAt is refreshReviewLevelStatus for head of
 // repo#pullRequest, with failures recorded on jobID. The #2977 carried-status
-// reconciler re-posts through it, since no review settles at a carried head.
+// reconciler re-posts through it, and so does the retry of a failed post.
 // It reports false when a read or the post failed and a retry may succeed,
 // and true once the status is posted or there is nothing to post.
-func (w jobWorker) refreshReviewLevelStatusAt(ctx context.Context, jobID string, repo github.Repository, pullRequest int, head string) bool {
+func (w jobWorker) refreshReviewLevelStatusAt(ctx context.Context, jobID string, repo github.Repository, pullRequest int, head string, cause reviewLevelPostCause) bool {
+	failure, posted := w.postReviewLevelStatusAt(ctx, repo, pullRequest, head, cause)
+	if failure != "" || posted || cause == reviewLevelRetried {
+		_ = w.Store.RecordReviewLevelStatus(ctx, jobID, failure)
+	}
+	return failure == ""
+}
+
+// postReviewLevelStatusAt is refreshReviewLevelStatusAt without its record:
+// failure says why the status could not be posted, and posted that it was.
+func (w jobWorker) postReviewLevelStatusAt(ctx context.Context, repo github.Repository, pullRequest int, head string, cause reviewLevelPostCause) (failure string, posted bool) {
 	head = strings.TrimSpace(head)
 	if head == "" {
-		return true
+		return "", false
 	}
 	history, err := reviewLevelHistory(w.ConfigHome, repo.FullName(), pullRequest)
 	if err != nil {
-		return false
+		return "read recorded review levels: " + err.Error(), false
 	}
 	entry, ok := latestReviewLevelEntryAtHead(history, head)
 	if !ok {
-		if len(history) == 0 {
-			return true
+		if len(history) == 0 && cause != reviewLevelCarried {
+			return "", false
 		}
 		// Only a review of the pull request's current head decides its level
 		// again. A review of a superseded head (cancelled, failed, or raced by
@@ -377,31 +404,28 @@ func (w jobWorker) refreshReviewLevelStatusAt(ctx context.Context, jobID string,
 		// such settle would re-judge and re-post the current head.
 		pull, err := newReviewLevelGitHubClient().GetPullRequest(ctx, repo, int64(pullRequest))
 		if err != nil {
-			_ = w.Store.AddJobEvent(ctx, db.JobEvent{JobID: jobID, Kind: "review_level_status_failed", Message: err.Error()})
-			return false
+			return err.Error(), false
 		}
 		if !strings.EqualFold(strings.TrimSpace(pull.HeadSHA), head) {
-			return true
+			return "", false
 		}
 		var warnings strings.Builder
 		_, posted, err := decideAndPostReviewLevel(ctx, w.ConfigHome, repo, pullRequest, &warnings)
-		if err != nil {
-			_ = w.Store.AddJobEvent(ctx, db.JobEvent{JobID: jobID, Kind: "review_level_status_failed", Message: err.Error()})
-			return false
+		switch {
+		case err != nil:
+			return err.Error(), false
+		case !posted:
+			return cmp.Or(strings.TrimSpace(warnings.String()), "the status was not posted"), false
 		}
-		if !posted {
-			_ = w.Store.AddJobEvent(ctx, db.JobEvent{JobID: jobID, Kind: "review_level_status_failed", Message: strings.TrimSpace(warnings.String())})
-		}
-		return posted
+		return "", true
 	}
-	if entry.Level != reviewlevel.LevelRequired {
-		return true
+	if entry.Level != reviewlevel.LevelRequired && cause == reviewLevelSettled {
+		return "", false
 	}
 	gh := newReviewLevelGitHubClient()
 	shown, shownPR, err := sharedHeadReviewLevel(ctx, gh, w.ConfigHome, repo, pullRequest, entry.Decision)
 	if err != nil {
-		_ = w.Store.AddJobEvent(ctx, db.JobEvent{JobID: jobID, Kind: "review_level_status_failed", Message: err.Error()})
-		return false
+		return err.Error(), false
 	}
 	state, description := reviewLevelStatusFromStore(ctx, w.Store, w.ConfigHome, repo.FullName(), shownPR, shown)
 	if _, err := gh.CreateCommitStatus(ctx, github.CommitStatusInput{
@@ -411,10 +435,9 @@ func (w jobWorker) refreshReviewLevelStatusAt(ctx context.Context, jobID string,
 		Context:     workflow.GitmootReviewLevelContext,
 		Description: description,
 	}); err != nil {
-		_ = w.Store.AddJobEvent(ctx, db.JobEvent{JobID: jobID, Kind: "review_level_status_failed", Message: err.Error()})
-		return false
+		return err.Error(), false
 	}
-	return true
+	return "", true
 }
 
 // statusDescriptionLimit is GitHub's commit status description limit.

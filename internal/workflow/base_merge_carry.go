@@ -311,6 +311,22 @@ func (m *CarriedStatusMemo) noteRecord(repo string, pullRequest int, head string
 	m.put(repo, pullRequest, carriedStatusEntry{head: strings.TrimSpace(head), recordJob: jobID, base: strings.TrimSpace(base)})
 }
 
+// RetryReviewLevelStatus posts gitmoot/review-level at headSHA again when the
+// post after a review of that head failed, so a GitHub outage or an exhausted
+// API quota does not leave a settled review's status stale (#3158). A head
+// without an outstanding failure costs one lookup.
+func (e Engine) RetryReviewLevelStatus(ctx context.Context, repo string, pullRequest int, headSHA string) error {
+	if e.RetryReviewLevel == nil || e.Store == nil {
+		return nil
+	}
+	jobID, err := e.Store.OutstandingReviewLevelStatusFailure(ctx, repo, pullRequest, headSHA)
+	if err != nil || jobID == "" {
+		return err
+	}
+	e.RetryReviewLevel(ctx, repo, pullRequest, headSHA, jobID)
+	return nil
+}
+
 // ReconcileCarriedApprovalStatus keeps gitmoot/review-level at headSHA of
 // repo#pullRequest in step with its #2977 carry, on every poll. A head with
 // no carry record costs one lookup the first time it is seen and nothing

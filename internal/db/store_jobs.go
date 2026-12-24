@@ -2867,6 +2867,46 @@ func (s *Store) AddJobEventIfAbsent(ctx context.Context, event JobEvent) error {
 	return err
 }
 
+// Review-level status events: a failed read or post of the
+// gitmoot/review-level commit status, and its end: a later post, or a retry
+// that found nothing to post.
+const (
+	JobEventReviewLevelStatusFailed  = "review_level_status_failed"
+	JobEventReviewLevelStatusSettled = "review_level_status_settled"
+)
+
+// RecordReviewLevelStatus records on jobID that the review-level status could
+// not be posted (failure says why), or, with an empty failure, that it was.
+// Only a change is recorded: a failure while none is outstanding, and a post
+// that ends an outstanding failure.
+func (s *Store) RecordReviewLevelStatus(ctx context.Context, jobID string, failure string) error {
+	kind, wantOutstanding := JobEventReviewLevelStatusFailed, false
+	if failure == "" {
+		kind, failure, wantOutstanding = JobEventReviewLevelStatusSettled, "the earlier review-level status failure is settled: posted now, or nothing to post", true
+	}
+	_, err := s.db.ExecContext(ctx, `INSERT INTO job_events(job_id, kind, message)
+		SELECT ?, ?, ?
+		WHERE COALESCE((SELECT kind FROM job_events WHERE job_id = ? AND kind IN (?, ?) ORDER BY id DESC LIMIT 1), '') = ? IS ?`,
+		jobID, kind, failure, jobID, JobEventReviewLevelStatusFailed, JobEventReviewLevelStatusSettled, JobEventReviewLevelStatusFailed, wantOutstanding)
+	return err
+}
+
+// OutstandingReviewLevelStatusFailure is the newest review of repo#pullRequest
+// at head whose last review-level status event is a failure; "" when none is.
+func (s *Store) OutstandingReviewLevelStatusFailure(ctx context.Context, repo string, pullRequest int, head string) (string, error) {
+	var jobID string
+	err := s.db.QueryRowContext(ctx, `SELECT j.id FROM job_events e JOIN jobs j ON j.id = e.job_id
+		WHERE e.kind = ? AND j.pull_request = ? AND lower(j.repo) = lower(?)
+			AND lower(COALESCE(json_extract(j.payload, '$.head_sha'), '')) = lower(?)
+			AND NOT EXISTS (SELECT 1 FROM job_events p WHERE p.job_id = j.id AND p.kind = ? AND p.id > e.id)
+		ORDER BY e.id DESC LIMIT 1`,
+		JobEventReviewLevelStatusFailed, pullRequest, strings.TrimSpace(repo), strings.TrimSpace(head), JobEventReviewLevelStatusSettled).Scan(&jobID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return jobID, err
+}
+
 // ClaimJobEventKind is AddJobEventIfAbsent that also reports whether this call
 // inserted the event, so a caller can attach a one-time side effect (such as an
 // agent alert, #2372) to the first occurrence of a job/kind pair only.

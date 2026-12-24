@@ -443,6 +443,12 @@ func (d Daemon) PollOnce(ctx context.Context) error {
 				d.ensureMergeGateStatus(ctx, pull)
 			}
 		}
+		// Keyed on repository, number and head only, so a fork's head counts too.
+		if d.Workflow != nil {
+			if err := d.Workflow.RetryReviewLevelStatus(ctx, d.Repo.FullName(), int(pull.Number), pull.HeadSHA); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
 		long, recorded := threads[pull.Number]
 		if commentFeed.activity.shouldReadThread(pull.Number, long, recorded) {
 			comments, err := d.GitHub.ListIssueComments(ctx, d.Repo, pull.Number)

@@ -208,6 +208,9 @@ type Engine struct {
 	// reconciler calls it, since no review settles at a carried head. It
 	// reports false when a retry may succeed. Nil posts nothing.
 	PostReviewLevel func(ctx context.Context, repo string, pullRequest int, head string, jobID string) bool
+	// RetryReviewLevel is PostReviewLevel for a post that failed when a review
+	// of head settled (#3158). Nil retries nothing.
+	RetryReviewLevel func(ctx context.Context, repo string, pullRequest int, head string, jobID string) bool
 	// CarriedStatus remembers what ReconcileCarriedApprovalStatus last posted
 	// per pull request, so a poll posts only on change. It must outlive the
 	// per-tick engine rebuild. Nil reconciles nothing.

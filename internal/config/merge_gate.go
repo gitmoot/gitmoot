@@ -80,7 +80,7 @@ func (c MergeGateConfig) For(repo string) MergeGatePolicy {
 	if policy.MaxCIWait <= 0 {
 		policy.MaxCIWait = DefaultMaxCIWait
 	}
-	override, ok := c.repos[strings.TrimSpace(repo)]
+	override, _, ok := repoTable(c.repos, repo)
 	if !ok {
 		return policy
 	}

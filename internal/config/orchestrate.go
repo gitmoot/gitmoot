@@ -374,7 +374,7 @@ type ReviewConfig struct {
 // (a field error, a misplaced level, a line that assigns nothing, a file the
 // TOML parser rejects, or the key declared in any other shape than a boolean
 // under a repository's review table or [review]) never carries. The line loader and the
-// TOML parser must both read a true under the exact name: the parser decodes
+// TOML parser must both read a true in the section that applies: the parser decodes
 // what the loader cannot (escapes, quoted keys, inline tables, strings
 // holding `#`). The global key follows the same rules under [review].
 func (c ReviewConfig) CarryApprovalAcrossBaseMerge(repo string) bool {
@@ -390,9 +390,9 @@ func (c ReviewConfig) CarryApprovalAcrossBaseMerge(repo string) bool {
 	if c.carryVeto[strings.ToLower(repo)] {
 		return false
 	}
-	if override, ok := c.repos[repo]; ok && override.carryApprovalAcrossBaseMerge != nil {
+	if override, name, ok := repoTable(c.repos, repo); ok && override.carryApprovalAcrossBaseMerge != nil {
 		// A repository's own true counts only when the parser read it too.
-		return c.carryTrue[repo]
+		return c.carryTrue[name]
 	}
 	return c.globalCarry != nil && *c.globalCarry && c.globalCarryTrue && !c.globalCarryVeto
 }
@@ -466,7 +466,7 @@ func parseCarryDeclarations(doc *tomledit.Document) (carryTrue, carryVeto map[st
 		case value == "false" && global:
 			globalVeto = true
 		case value == "false":
-			carryVeto[strings.ToLower(key[1])] = true
+			carryVeto[strings.ToLower(strings.TrimSpace(key[1]))] = true
 		case value == "true" && plain && global:
 			globalTrue = true
 		case value == "true" && plain:
@@ -563,16 +563,16 @@ func ReviewConfigErrorsOnlyBlockingSeverity(err error) bool {
 	return seen && onlyBlockingSeverity
 }
 
-// ReviewConfigErrorAffectsField reports whether a LoadReviewConfig error can
-// change field in repo's effective review policy: a parse error of that field
+// ErrorAffectsField reports whether err, the error LoadReviewConfig returned
+// with c, can change field in repo's effective review policy: a parse error of that field
 // in the global [review] section or in repo's own section, or any error that
 // is not a field error (an unreadable or malformed file). The loader keeps
 // every other field as parsed and falls back per failed field, so a typo in a
 // field the caller does not read, or in another repository's section, must
-// not fail the caller's work (#3048). A section counts under the same key For
-// resolves its values by, so an error is applicable exactly where a valid
-// value would apply (#3145).
-func ReviewConfigErrorAffectsField(err error, repo, field string) bool {
+// not fail the caller's work (#3048). repo's own section is the one For reads,
+// so an error applies exactly where a valid value would (#3145).
+func (c ReviewConfig) ErrorAffectsField(err error, repo, field string) bool {
+	_, section, _ := repoTable(c.repos, repo)
 	affects := false
 	var visit func(error)
 	visit = func(current error) {
@@ -580,7 +580,7 @@ func ReviewConfigErrorAffectsField(err error, repo, field string) bool {
 			return
 		}
 		if fieldErr, ok := current.(*reviewConfigFieldError); ok {
-			if fieldErr.field == field && (fieldErr.repo == "" || fieldErr.repo == strings.TrimSpace(repo)) {
+			if fieldErr.field == field && (fieldErr.repo == "" || fieldErr.repo == section) {
 				affects = true
 			}
 			return
@@ -659,8 +659,7 @@ const (
 // restrict model switching, and switching anyway would be the wrong way to
 // fail.
 func (c ReviewConfig) ReviewPolicyRefusal(repo string) (string, error) {
-	repo = strings.TrimSpace(repo)
-	override, ok := c.repos[repo]
+	override, repo, ok := repoTable(c.repos, repo)
 	if !ok {
 		return ReviewPolicyRefusalFallback, nil
 	}
@@ -686,8 +685,7 @@ const (
 // or ReviewExecutionAllowed. A declaration that could not be read is an error;
 // callers must refuse that repository's reviews, never treat it as allowed.
 func (c ReviewConfig) ReviewExecution(repo string) (string, error) {
-	repo = strings.TrimSpace(repo)
-	override, ok := c.repos[repo]
+	override, repo, ok := repoTable(c.repos, repo)
 	if !ok {
 		return ReviewExecutionAllowed, nil
 	}
@@ -889,7 +887,7 @@ func (r ReviewChecksRoute) isZero() bool {
 // declared checks routing that cannot be honoured; callers must refuse rather
 // than fall back to a local review the operator opted out of.
 func (c ReviewConfig) ChecksRoute(repo string) (ReviewChecksRoute, error) {
-	override, ok := c.repos[strings.TrimSpace(repo)]
+	override, _, ok := repoTable(c.repos, repo)
 	if !ok {
 		return ReviewChecksRoute{}, nil
 	}
@@ -917,7 +915,7 @@ func (c ReviewConfig) For(repo string) ReviewPolicy {
 	policy := c.Global
 	policy.HighRiskPaths = append([]string(nil), policy.HighRiskPaths...)
 	policy.RemotePurposes = append([]string(nil), policy.RemotePurposes...)
-	override, ok := c.repos[strings.TrimSpace(repo)]
+	override, _, ok := repoTable(c.repos, repo)
 	if ok && override.nativeFanoutEnabled != nil {
 		policy.NativeFanoutEnabled = *override.nativeFanoutEnabled
 	}
@@ -1015,7 +1013,10 @@ func LoadReviewConfig(paths Paths) (ReviewConfig, error) {
 	if file.err != nil && file.lenient != nil {
 		lenientItems = tomlReviewConfigItems(file.lenient)
 	}
-	invalidBackgroundVeto := file.err != nil && (file.lenient == nil || reviewTablesSetKey(lenientItems, backgroundPathsKey))
+	// Where those boundaries exist they decide alone: the line reading below
+	// can lose the review table to a header inside a string (#3119).
+	cfg.carryRefused = reviewTablesSetKey(lenientItems, backgroundPathsKey)
+	invalidBackgroundVeto := file.err != nil && file.lenient == nil
 	// checks_remote_gates = "skip" turns the remote gates off, so a file TOML
 	// rejects never sets it: no reading of a broken file can tell a real
 	// assignment from a sample in a string, a nested key, a duplicate, or a

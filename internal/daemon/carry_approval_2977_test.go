@@ -89,3 +89,34 @@ func TestPollOnceCarriesApprovalOnAnObservedBaseMergeHead(t *testing.T) {
 		})
 	}
 }
+
+// #3158: a poll retries a failed review-level post at the pull request's
+// current head, whether the head branch is in the repository or in a fork.
+func TestPollOnceRetriesAFailedReviewLevelPost3158(t *testing.T) {
+	for _, headRepo := range []string{"gitmoot/gitmoot", "fork/gitmoot"} {
+		ctx := context.Background()
+		store := testStore(t)
+		repo := github.Repository{Owner: "gitmoot", Name: "gitmoot"}
+		seedReviewJob(t, store, repo.FullName(), "old-review", "head-one", workflow.JobSucceeded, nil)
+		seedReviewJob(t, store, repo.FullName(), "review", "head-two", workflow.JobSucceeded, nil)
+		for _, id := range []string{"old-review", "review"} {
+			if err := store.RecordReviewLevelStatus(ctx, id, "HTTP 502"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		pull := reviewPull("head-two")
+		pull.HeadRepoFullName = headRepo
+		client := &fakeGitHub{pulls: []github.PullRequest{pull}, comments: map[int64][]github.IssueComment{7: {}}}
+		var retried []string
+		engine := workflow.Engine{Store: store, RetryReviewLevel: func(_ context.Context, _ string, _ int, head, jobID string) bool {
+			retried = append(retried, head+" "+jobID)
+			return true
+		}}
+		if err := (Daemon{Repo: repo, Store: store, GitHub: client, Workflow: &engine}).PollOnce(ctx); err != nil {
+			t.Fatalf("%s: PollOnce: %v", headRepo, err)
+		}
+		if len(retried) != 1 || retried[0] != "head-two review" {
+			t.Fatalf("%s: retried %v; want the current head's review once", headRepo, retried)
+		}
+	}
+}
