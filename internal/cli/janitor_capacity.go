@@ -503,7 +503,8 @@ func janitorPressureQueuedDispatch(ctx context.Context, worker jobWorker, jobs [
 				// (routeReviewChecks), after this step, so a review queued before
 				// the route existed carries no backend yet. Measure it as the route
 				// will run it, or it is held for local space it never uses (#3042).
-				sourceOnly, _ = reviewJobUploadsSource(worker, paths, snapshot, job, payload)
+				route, routed, routeErr := reviewChecksRouteFrom(snapshot.at(paths), repo)
+				sourceOnly = reviewUploadsSource(worker, route, routeErr == nil && routed, job, payload)
 			}
 		}
 		if job.Type == "review" && (sourceOnly || admission.cfg.ReviewFreshSpace) {

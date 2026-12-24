@@ -190,14 +190,13 @@ func SuperviseNoExecution(self string, childArgs []string) (int, error) {
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	cmd.ExtraFiles = []*os.File{childEnd} // becomes NoExecutionChildFD
 	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
+	relay, stop := catchRelayedSignals()
+	defer stop()
 	if err := cmd.Start(); err != nil {
 		childEnd.Close()
 		return 1, fmt.Errorf("start no-execution child: %w", err)
 	}
 	childEnd.Close()
-
-	relay, stop := catchRelayedSignals()
-	defer stop()
 	relay(func(sig os.Signal) { _ = cmd.Process.Signal(sig) })
 
 	listener, recvErr := receiveFD(int(parentEnd.Fd()))

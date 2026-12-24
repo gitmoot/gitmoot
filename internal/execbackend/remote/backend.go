@@ -648,10 +648,7 @@ func (b *Backend) InstallInstanceFile(ctx context.Context, instance *execbackend
 	if mode != 0o600 && mode != 0o700 {
 		return "", fmt.Errorf("remote runtime file %q has unsupported mode %04o", destination, mode)
 	}
-	_, relative, ok := pathBelow(DefaultWorkspaceGuestHome, destination)
-	if !ok {
-		return "", fmt.Errorf("remote runtime file %q must be below %s", destination, DefaultWorkspaceGuestHome)
-	}
+	relative := strings.TrimPrefix(destination, DefaultWorkspaceGuestHome+"/")
 	if _, err := runEnvd(ctx, state.envd, e2b.StartRequest{
 		Name: "mkdir", Args: []string{"-p", path.Dir(relative)}, Dir: DefaultWorkspaceGuestHome, MaxOutputBytes: 256,
 	}); err != nil {

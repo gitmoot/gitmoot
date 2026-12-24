@@ -157,7 +157,10 @@ type reviewLevelGateResult struct {
 // gitmoot/review-level status for this pull request's own decision would be
 // success: an approved, tested review at exactly the decided head.
 func reviewLevelGate(ctx context.Context, home, repo string, pr int, decision reviewlevel.Decision) reviewLevelGateResult {
-	state, description := reviewLevelStatus(ctx, home, repo, pr, decision)
+	return reviewLevelGateFrom(reviewLevelStatus(ctx, home, repo, pr, decision))
+}
+
+func reviewLevelGateFrom(state, description string) reviewLevelGateResult {
 	return reviewLevelGateResult{Passed: state == "success", Reason: description}
 }
 
