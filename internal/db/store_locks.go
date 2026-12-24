@@ -283,23 +283,6 @@ func (s *Store) ReleaseResourceLock(ctx context.Context, resourceKey string, own
 // same cleanup: only an unexpired one is protected.
 const excludeLiveAdvanceLockSQL = ` AND NOT (resource_key LIKE '` + SupersedeAdvanceLockKeyPrefix + `%' AND expires_at > ?)`
 
-// DeleteResourceLocksByOwner releases every resource lock held by ownerJobID,
-// regardless of token/expiry — used when a job is cancelled and can no longer
-// renew its locks. A LIVE supersede-advance lease is excluded: it belongs to a
-// recovery pass, not to this job. Returns the number released.
-func (s *Store) DeleteResourceLocksByOwner(ctx context.Context, ownerJobID string, now time.Time) (int64, error) {
-	ownerJobID = strings.TrimSpace(ownerJobID)
-	if ownerJobID == "" {
-		return 0, nil
-	}
-	result, err := s.db.ExecContext(ctx, `DELETE FROM resource_locks WHERE owner_job_id = ?`+excludeLiveAdvanceLockSQL,
-		ownerJobID, formatResourceLockTime(now))
-	if err != nil {
-		return 0, err
-	}
-	return result.RowsAffected()
-}
-
 // DeleteResourceLocksByOwnerIfNotRunning releases an owner's resource locks
 // only while that owner job is not currently running, evaluated atomically in
 // the DELETE itself. This mirrors DeleteExpiredResourceLocks's
@@ -308,9 +291,9 @@ func (s *Store) DeleteResourceLocksByOwner(ctx context.Context, ownerJobID strin
 // after a stale snapshot was read keeps its live runtime-session / checkout
 // lock instead of having it deleted out from under its in-flight process.
 //
-// A live supersede-advance lease is excluded for the same reason as above: the
-// owner job is terminal by construction here, so this guard alone would not save
-// another pass's lease (#1673).
+// A live supersede-advance lease is excluded: it belongs to a recovery pass, not
+// to this job, and the owner job is terminal by construction here, so this guard
+// alone would not save it (#1673).
 func (s *Store) DeleteResourceLocksByOwnerIfNotRunning(ctx context.Context, ownerJobID string, now time.Time) (int64, error) {
 	ownerJobID = strings.TrimSpace(ownerJobID)
 	if ownerJobID == "" {
@@ -332,7 +315,7 @@ func (s *Store) DeleteResourceLocksByOwnerIfNotRunning(ctx context.Context, owne
 // ReleaseSupersededJobResourceLocksAtGeneration releases an owner's resource
 // locks only while that owner job is STILL the settled lifecycle the caller
 // claimed: same lifecycle_generation, and still in one of the two terminal states
-// a supersession writes.
+// a supersession or a cancel writes.
 //
 // The guard and the delete are ONE WRITE STATEMENT, and it is the FIRST statement
 // of the transaction. That ordering is the fix, not decoration: with a deferred

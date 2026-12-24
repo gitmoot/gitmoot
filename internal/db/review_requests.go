@@ -129,6 +129,16 @@ func (s *Store) ReleaseReviewRequest(ctx context.Context, subjectKey, jobID stri
 	return err
 }
 
+// ReleaseCancelledReviewRequest deletes the claim of jobID only while that job
+// is still the cancelled run named by atGeneration: a retry keeps the job id, so
+// its new run may already stand on the same claim (#3237).
+func (s *Store) ReleaseCancelledReviewRequest(ctx context.Context, subjectKey, jobID string, atGeneration int64) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM review_requests WHERE subject_key = ? AND job_id = ?
+		AND EXISTS (SELECT 1 FROM jobs WHERE id = ? AND lifecycle_generation = ? AND state = 'cancelled')`,
+		subjectKey, jobID, jobID, atGeneration)
+	return err
+}
+
 func (s *Store) GetReviewRequest(ctx context.Context, subjectKey string) (ReviewRequest, error) {
 	var request ReviewRequest
 	err := s.db.QueryRowContext(ctx, `

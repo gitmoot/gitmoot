@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gitmoot/gitmoot/internal/db"
 	"github.com/gitmoot/gitmoot/internal/workflow"
@@ -170,5 +171,63 @@ func TestBandHeldReviewIsNeverSilent(t *testing.T) {
 	msgs := messagesTo(t, ctx, store, "usmle-app")
 	if len(msgs) != 1 || !strings.Contains(msgs[0].Body, "--exec-backend local") {
 		t.Fatalf("messages = %+v, want one alert naming --exec-backend local", msgs)
+	}
+}
+
+// #3313: a retry hold that ends while the pass runs is no reason to alert. The
+// routing step skipped the review as held, and the next pass moves it.
+func TestRetryHoldEndingDuringThePassIsNotReportedAsAHold3313(t *testing.T) {
+	ctx, store, worker := fallbackFixture(t, 20)
+	retryAt := time.Now().UTC().Add(2 * time.Second)
+	queueDiskGuardJob(t, ctx, store, "due", "rev-omp", "review",
+		fmt.Sprintf(`,"model":"anthropic/claude-sonnet-5-5","review_requester":"usmle-app","blocker_retry_at":%q`, retryAt.Format(time.RFC3339Nano)))
+	queueDiskGuardJob(t, ctx, store, "ready", "rev-omp", "review", `,"model":"anthropic/claude-sonnet-5-5"`)
+	var jobs []db.Job
+	for _, id := range []string{"due", "ready"} {
+		job, err := store.GetJob(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		jobs = append(jobs, job)
+	}
+	// Routing the second review outlasts the first one's hold.
+	store.SetBeforeJobPayloadWriteForTest(func(string) { <-time.After(time.Until(retryAt) + 10*time.Millisecond) })
+	t.Cleanup(func() { store.SetBeforeJobPayloadWriteForTest(nil) })
+	if got := diskGuardQueuedDispatch(ctx, worker, jobs, nil); len(got) != 1 || got[0].ID != "ready" {
+		t.Fatalf("dispatched %+v; want only the review without a hold", got)
+	}
+	if slices.Contains(eventKinds(t, ctx, store, "due"), diskGuardReviewHeldEventKind) {
+		t.Fatal("a retry hold that had just ended was reported as a review that cannot move")
+	}
+	if got := diskGuardQueuedDispatch(ctx, worker, jobs[:1], nil); len(got) != 1 {
+		t.Fatalf("next pass dispatched %+v; want the review moved", got)
+	}
+}
+
+// #3313: a review that may move but finds the remote budget full is told so,
+// not that it is not eligible.
+func TestReviewWaitingForRemoteBudgetSaysSo3313(t *testing.T) {
+	ctx, store, worker := fallbackFixture(t, 20)
+	var jobs []db.Job
+	for i := range 5 {
+		id := fmt.Sprintf("review-%d", i)
+		queueDiskGuardJob(t, ctx, store, id, "rev-omp", "review", `,"model":"anthropic/claude-sonnet-5-5","review_requester":"usmle-app"`)
+		job, err := store.GetJob(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		jobs = append(jobs, job)
+	}
+	if got := diskGuardQueuedDispatch(ctx, worker, jobs, nil); len(got) != 4 {
+		t.Fatalf("dispatched %d reviews; want the 4 the budget has room for", len(got))
+	}
+	var held []string
+	for _, m := range messagesTo(t, ctx, store, "usmle-app") {
+		if strings.Contains(m.Body, "review-4") {
+			held = append(held, m.Body)
+		}
+	}
+	if len(held) != 1 || !strings.Contains(held[0], "waits for a free place in the remote backend's budget") {
+		t.Fatalf("alerts for the waiting review = %q; want one naming the budget", held)
 	}
 }

@@ -559,6 +559,65 @@ func TestCancelJobReleasesReviewSubjectClaim(t *testing.T) {
 	}
 }
 
+// A retry can start a job's next run before the cancel that ended the last one
+// has cleaned up. That late cleanup must leave the new run's lock, review claim
+// and worktree alone (#3237).
+func TestLateCancelCleanupLeavesTheRetriedRunAlone3237(t *testing.T) {
+	ctx := context.Background()
+	store := openTestStore(t)
+	head := strings.Repeat("a", 40)
+	payload, err := json.Marshal(JobPayload{
+		Repo: "owner/repo", PullRequest: 2238, HeadSHA: head, ReviewPurpose: db.DefaultReviewPurpose,
+		WorktreePath: t.TempDir(), ReadOnlyWorktree: true, DelegationID: "review-1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CreateJob(ctx, db.Job{ID: "review-retried", Agent: "audit", Type: "review", State: string(JobQueued), Payload: string(payload)}); err != nil {
+		t.Fatal(err)
+	}
+	firstRun, err := store.GetJob(ctx, "review-retried")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, step := range [][2]JobState{{JobQueued, JobCancelled}, {JobCancelled, JobQueued}, {JobQueued, JobRunning}} {
+		if moved, err := store.TransitionJobState(ctx, firstRun.ID, string(step[0]), string(step[1])); err != nil || !moved {
+			t.Fatalf("move %v: %v %v", step, moved, err)
+		}
+	}
+	now := time.Now().UTC()
+	if acquired, err := store.AcquireResourceLock(ctx, db.ResourceLock{
+		ResourceKey: "runtime:omp:session-1", OwnerJobID: firstRun.ID, OwnerToken: "second-run", ExpiresAt: now.Add(time.Hour).Format(time.RFC3339Nano),
+	}, now); err != nil || !acquired {
+		t.Fatalf("lock of the second run: %v %v", acquired, err)
+	}
+	key, err := db.ReviewRequestSubjectKey("owner/repo", 2238, head, db.DefaultReviewPurpose)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, won, err := store.ClaimReviewRequest(ctx, key, firstRun.ID, db.DefaultReviewPurpose, "requester", db.ReviewRequestOwner{}); err != nil || !won {
+		t.Fatalf("claim of the second run: %v %v", won, err)
+	}
+
+	releaseCancelledJobResources(ctx, store, firstRun)
+
+	if _, err := store.GetResourceLock(ctx, "runtime:omp:session-1"); err != nil {
+		t.Errorf("the second run's lock: %v", err)
+	}
+	if _, err := store.GetReviewRequest(ctx, key); err != nil {
+		t.Errorf("the second run's review claim: %v", err)
+	}
+	events, err := store.ListJobEvents(ctx, firstRun.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, event := range events {
+		if event.Kind == "delegation_worktree_cleanup_skipped" {
+			t.Errorf("the second run's worktree was handed to the reclaim pass: %s", event.Message)
+		}
+	}
+}
+
 func TestCancelJobReleasesRuntimeSessionLock(t *testing.T) {
 	ctx := context.Background()
 	store := openTestStore(t)
