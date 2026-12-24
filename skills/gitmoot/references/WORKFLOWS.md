@@ -296,7 +296,8 @@ before, unless local
 disk can never run it: when `[disk_guard] remote_reviews_below_bytes` is larger
 than the whole filesystem (review containment), the review fails, its failure
 names that reason, and the requester gets one `disk_guard_route_contained`
-alert, rather than waiting forever.
+alert, rather than waiting forever. A review whose head was replaced fails
+naming only the new head, without that alert.
 
 A disk-routed review whose remote run did not start because GitHub failed
 transiently (a 5xx, a dropped connection, or a rate limit, including while

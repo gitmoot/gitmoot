@@ -493,7 +493,7 @@ func diskGuardRemoteReviews(ctx context.Context, worker jobWorker, jobs []db.Job
 // of the job's outcome; when it did not, failWith is the cause the caller
 // settles the job with: cause itself, or under review containment cause
 // wrapped in a diskGuardContainedError naming why it fails instead of waiting
-// (#3135).
+// (#3135), unless the review's head was replaced.
 func (w jobWorker) undoDiskGuardRoute(ctx context.Context, job db.Job, state workflow.JobState, running bool, cause error) (undone bool, failWith error) {
 	if state != workflow.JobFailed && state != workflow.JobBlocked {
 		return false, cause

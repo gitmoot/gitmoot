@@ -62,6 +62,9 @@ type remoteReviewAdmissionRefusal struct {
 	// permanent read failure (#3044). It is not unwrapped: the refusal's
 	// reason, not its cause, decides every other caller.
 	forgeErr error
+	// headReplaced says the pull request has a newer head, so the review is
+	// over wherever it would run.
+	headReplaced bool
 }
 
 func (e *remoteReviewAdmissionRefusal) Error() string { return e.message }
@@ -189,7 +192,9 @@ func (w jobWorker) admitRemoteReview(ctx context.Context, job db.Job, payload wo
 				return pull, unreadable(remoteReviewAvoidedStale, fmt.Sprintf("re-read pull request head before remote review: %v", err), err)
 			}
 			if currentHead := strings.ToLower(strings.TrimSpace(pull.HeadSHA)); currentHead != head {
-				return pull, refuse(remoteReviewAvoidedStale, fmt.Sprintf("remote review head %s is stale; pull request #%d is now at %s", head, payload.PullRequest, currentHead))
+				refusal := refuse(remoteReviewAvoidedStale, fmt.Sprintf("remote review head %s is stale; pull request #%d is now at %s", head, payload.PullRequest, currentHead))
+				refusal.headReplaced = true
+				return pull, refusal
 			}
 			return pull, nil
 		}

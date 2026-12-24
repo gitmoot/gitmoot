@@ -55,6 +55,7 @@ func TestIsTransientMessage(t *testing.T) {
 		"read: connection reset by peer",
 		"could not resolve host: github.com",
 		"dial tcp: lookup api.github.com: no such host",
+		"error connecting to api.github.com\ncheck your internet connection or https://githubstatus.com: exit status 1",
 		"net/http: TLS handshake timeout",
 		"Post \"https://api.github.com\": read tcp: i/o timeout",
 		"HTTP 502 Bad Gateway",

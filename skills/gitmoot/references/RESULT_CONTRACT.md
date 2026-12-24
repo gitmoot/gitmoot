@@ -297,6 +297,11 @@ fails the result naming the field. An entry with no content (`{}` or all-empty
 values) does not count as evidence. A review usually leaves `changes_made`
 empty.
 
+Write each `tests_run` entry as `<command> -> <outcome>`, with no other arrow
+in it. When a check first failed because its tool was missing (`exit 127`) and
+then passed, only this form shows that both entries are the same command;
+otherwise the review is recorded as `static_only`.
+
 ## Unknown fields fail
 
 The keys inside the `gitmoot_result` object that a review uses are the ones

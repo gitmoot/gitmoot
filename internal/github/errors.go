@@ -110,6 +110,7 @@ var transientSignatures = []string{
 	"connection timed out",
 	"could not resolve host",
 	"no such host",
+	"check your internet connection or https://githubstatus.com", // gh's text for a failed DNS lookup
 	"temporary failure in name resolution",
 	"network is unreachable",
 	"tls handshake",

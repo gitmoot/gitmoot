@@ -121,7 +121,8 @@ func (e *diskGuardContainedError) Unwrap() error { return e.err }
 // to local disk while the configured review threshold exceeds the size of the
 // filesystem it measures: free space can never reach it, so the review would
 // wait forever (review containment sets remote_reviews_below_bytes = 1e18).
-// Otherwise it returns nil.
+// A review whose head was replaced fails with that plain cause. Otherwise it
+// returns nil.
 func (w jobWorker) diskGuardContainedCause(undone workflow.JobPayload, cause error) error {
 	if !undone.DiskGuardRouteDeclined {
 		return nil
@@ -134,6 +135,12 @@ func (w jobWorker) diskGuardContainedCause(undone workflow.JobPayload, cause err
 	if !evaluation.Policy.Enabled || evaluation.Err != nil || !evaluation.Policy.RemoteReviews ||
 		evaluation.Usage.TotalBytes == 0 || evaluation.Policy.RemoteReviewsBelowBytes <= evaluation.Usage.TotalBytes {
 		return nil
+	}
+	// Nothing about this host stops a review whose head was replaced: it is
+	// over, and naming the disk would mislead.
+	var refusal *remoteReviewAdmissionRefusal
+	if errors.As(cause, &refusal) && refusal.headReplaced {
+		return cause
 	}
 	return &diskGuardContainedError{
 		reason: fmt.Sprintf("local disk can never run it, because [disk_guard] remote_reviews_below_bytes=%d exceeds the %d-byte filesystem at %s",
