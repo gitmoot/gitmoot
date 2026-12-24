@@ -33,7 +33,7 @@ func blockedBacklogDoctorCheck(paths config.Paths) (doctor.Check, bool) {
 		return doctor.Check{}, false
 	}
 	defer store.Close()
-	jobs, err := store.ListJobs(context.Background())
+	jobs, err := store.ListJobsFiltered(context.Background(), db.JobListFilter{State: string(workflow.JobBlocked)})
 	if err != nil {
 		return doctor.Check{}, false
 	}
