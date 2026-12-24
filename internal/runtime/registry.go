@@ -227,7 +227,7 @@ func (r Registry) ApplyOverrides(overrides []MetadataOverride) (Registry, error)
 		}
 		if override.CapabilitiesSet {
 			capabilities := withoutRetiredCapabilities(override.Capabilities)
-			if err := validateRuntimeCapabilities(capabilities); err != nil {
+			if err := ValidateCapabilities(capabilities); err != nil {
 				return Registry{}, fmt.Errorf("[runtimes.%s].capabilities: %w", name, err)
 			}
 			meta.Capabilities = capabilities
@@ -279,8 +279,4 @@ func ValidateCapabilities(capabilities []string) error {
 		}
 	}
 	return nil
-}
-
-func validateRuntimeCapabilities(capabilities []string) error {
-	return ValidateCapabilities(capabilities)
 }

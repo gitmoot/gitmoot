@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -99,11 +100,12 @@ func classifyCheckoutContention(cause error) (checkoutContentionKind, string) {
 	case strings.Contains(text, "is locked by"):
 		return checkoutContentionLock, ""
 	case strings.Contains(text, "has uncommitted changes"):
-		action := "the registered checkout has uncommitted changes; inspect them (git status / git diff) and stash or commit them so the job's pre-flight can pass, then it auto-retries"
-		if files := dirtyFilesFromCheckoutError(text); files != "" {
-			action = fmt.Sprintf("the registered checkout has uncommitted changes (%s); inspect them (git status / git diff) and stash or commit them so the job's pre-flight can pass, then it auto-retries", files)
+		files := ""
+		var dirty dirtyCheckout
+		if errors.As(cause, &dirty) && dirty.files != "" {
+			files = " (" + dirty.files + ")"
 		}
-		return checkoutContentionDirty, action
+		return checkoutContentionDirty, "the registered checkout has uncommitted changes" + files + "; inspect them (git status / git diff) and stash or commit them so the job's pre-flight can pass, then it auto-retries"
 	case strings.Contains(text, "checkout head is"):
 		return checkoutContentionDirty, "the registered checkout is on the wrong commit; sync it to the head the job expects (git fetch && git reset --hard <sha>), then it auto-retries"
 	}
@@ -235,16 +237,23 @@ func (w jobWorker) holdCheckoutContention(ctx context.Context, job db.Job, paylo
 
 const maxDirtyCheckoutFilesReported = 10
 
+// dirtyCheckout is the pre-flight refusal of a checkout with uncommitted
+// changes; files lists some of them and is empty when git could not say.
+type dirtyCheckout struct{ checkout, files string }
+
+func (d dirtyCheckout) Error() string {
+	if d.files == "" {
+		return fmt.Sprintf("checkout %s has uncommitted changes", d.checkout)
+	}
+	return fmt.Sprintf("checkout %s has uncommitted changes (%s)", d.checkout, d.files)
+}
+
 func dirtyCheckoutError(ctx context.Context, git gitutil.Client, checkout string) error {
 	status, err := git.StatusPorcelain(ctx)
 	if err != nil {
-		return fmt.Errorf("checkout %s has uncommitted changes", checkout)
+		return dirtyCheckout{checkout: checkout}
 	}
-	files := parsePorcelainDirtyFiles(status)
-	if len(files) == 0 {
-		return fmt.Errorf("checkout %s has uncommitted changes", checkout)
-	}
-	return fmt.Errorf("checkout %s has uncommitted changes (%s)", checkout, formatDirtyCheckoutFiles(files))
+	return dirtyCheckout{checkout: checkout, files: formatDirtyCheckoutFiles(parsePorcelainDirtyFiles(status))}
 }
 
 func parsePorcelainDirtyFiles(status string) []string {
@@ -272,18 +281,4 @@ func formatDirtyCheckoutFiles(files []string) string {
 		return strings.Join(files, ", ")
 	}
 	return fmt.Sprintf("%s and %d more", strings.Join(files[:maxDirtyCheckoutFilesReported], ", "), len(files)-maxDirtyCheckoutFilesReported)
-}
-
-func dirtyFilesFromCheckoutError(text string) string {
-	const marker = "has uncommitted changes ("
-	idx := strings.Index(text, marker)
-	if idx < 0 {
-		return ""
-	}
-	rest := text[idx+len(marker):]
-	end := strings.IndexByte(rest, ')')
-	if end <= 0 {
-		return ""
-	}
-	return strings.TrimSpace(rest[:end])
 }

@@ -645,9 +645,6 @@ func printCampaignNote(stdout io.Writer, note campaignNoteJSON) {
 
 // addCampaignNote saves a note on a campaign that exists.
 func addCampaignNote(ctx context.Context, store *db.Store, note db.WorkflowNote, meta db.WorkflowMeta) (db.WorkflowNote, error) {
-	if err := workflowpkg.ValidateTypedNoteBody(note.Body); err != nil {
-		return db.WorkflowNote{}, err
-	}
 	exists, err := store.WorkflowExists(ctx, note.WorkflowID)
 	if err != nil {
 		return db.WorkflowNote{}, err
@@ -732,16 +729,16 @@ func runWorkflowNote(args []string, stdout, stderr io.Writer) int {
 			workdirSet = true
 		}
 	})
+	localAuthor := *author
 	if !authorSet {
-		*author = strings.TrimSpace(os.Getenv("GITMOOT_ORG_ROLE"))
+		localAuthor = strings.TrimSpace(os.Getenv("GITMOOT_ORG_ROLE"))
 	}
-	if fs.NArg() != 0 || len(*author) > workflowNoteAuthorMax {
+	if fs.NArg() != 0 || len(localAuthor) > workflowNoteAuthorMax {
 		fmt.Fprintf(stderr, "note add accepts one campaign and body; author must be at most %d bytes\n", workflowNoteAuthorMax)
 		return 2
 	}
-	if strings.TrimSpace(*author) == "" {
-		fmt.Fprintln(stderr, "note add: warning: writing note with empty author; pass --author or set GITMOOT_ORG_ROLE")
-	}
+	// Through the hub, only an explicit --author is sent: the hub fills in the
+	// role it knows the caller by.
 	if handled, code := withHubClient(*home, "", "note add", stderr, func(ctx context.Context, client *hubclient.Client, role string) error {
 		if summarySet || statusSet || paneSet || sessionSet || workdirSet {
 			return errors.New("--summary, --status, --pane, --session and --workdir are not available through the hub")
@@ -758,6 +755,9 @@ func runWorkflowNote(args []string, stdout, stderr io.Writer) int {
 		return nil
 	}); handled {
 		return code
+	}
+	if strings.TrimSpace(localAuthor) == "" {
+		fmt.Fprintln(stderr, "note add: warning: writing note with empty author; pass --author or set GITMOOT_ORG_ROLE")
 	}
 	if !*noAuto && (!paneSet || !sessionSet || !workdirSet) {
 		detected := detectWorkflowCoordinatorIdentity(context.Background())
@@ -802,10 +802,10 @@ func runWorkflowNote(args []string, stdout, stderr io.Writer) int {
 	}
 	var out workflowNoteOutput
 	err := withStoreAndPaths(*home, func(paths config.Paths, store *db.Store) error {
-		note := db.WorkflowNote{WorkflowID: label, Author: *author, Body: body, Repo: noteRepo}
+		note := db.WorkflowNote{WorkflowID: label, Author: localAuthor, Body: body, Repo: noteRepo}
 		meta := db.WorkflowMeta{
 			WorkflowID:     label,
-			Author:         *author,
+			Author:         localAuthor,
 			Pane:           strings.TrimSpace(*pane),
 			SessionID:      strings.TrimSpace(*sessionID),
 			WorkDir:        strings.TrimSpace(*workdir),

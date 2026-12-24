@@ -1778,6 +1778,50 @@ func TestAskReadOnlyWorktreeFetchesOriginAndFallsBackWithWarning1249(t *testing.
 		}
 	})
 
+	t.Run("an ask the pool isolates reads the same commit under its own name", func(t *testing.T) {
+		const jobID = "ask-pool-1249"
+		seedDaemonWorkerRepo(t, store, "owner/repo", checkout)
+		enqueueDaemonWorkerJob(t, store, workflow.JobRequest{ID: jobID, Agent: "worker", Action: "ask", Repo: "owner/repo", Branch: "main"})
+		job := mustWorkerJob(t, store, jobID)
+		payload, err := daemonJobPayload(job)
+		if err != nil {
+			t.Fatal(err)
+		}
+		iso, ok, err := defaultJobWorker(store, io.Discard, home).allocatePoolIsolationWorktree(ctx, job, payload)
+		if err != nil || !ok {
+			t.Fatalf("allocatePoolIsolationWorktree = (%v, %v), want (true, nil)", ok, err)
+		}
+		if got := filepath.Base(iso.worktreePath); !strings.Contains(got, jobID) {
+			t.Fatalf("pool worktree name = %q, want one that names the job", got)
+		}
+		gotHead, err := (gitutil.NewHostClient(iso.worktreePath)).HeadSHA(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if gotHead != freshHead {
+			t.Fatalf("pool ask worktree HEAD = %s, want origin/main %s", gotHead, freshHead)
+		}
+	})
+
+	t.Run("no default branch of origin is said aloud", func(t *testing.T) {
+		bare := t.TempDir()
+		runGit(t, bare, "init", "--bare")
+		local := t.TempDir()
+		runGit(t, local, "clone", checkout, ".")
+		runGit(t, local, "remote", "set-url", "origin", bare)
+		runGit(t, local, "remote", "set-head", "origin", "--delete")
+		runGit(t, local, "checkout", "-b", "only-here")
+		_, warn, err := maybeAllocateDispatchReadOnlyWorktree(ctx, store, localAgentDispatchRequest{
+			Home: home, Action: "ask", Background: true,
+		}, "owner/repo", local, "ask-no-ref-1249")
+		if err != nil {
+			t.Fatalf("maybeAllocateDispatchReadOnlyWorktree: %v", err)
+		}
+		if !strings.Contains(warn, "no default branch") {
+			t.Fatalf("warning = %q, want the local commit named as fallback", warn)
+		}
+	})
+
 	t.Run("fetch failure falls back to local commit with warning", func(t *testing.T) {
 		origFetch := fetchDispatchAskRemote
 		fetchDispatchAskRemote = func(context.Context, gitutil.Client) error {

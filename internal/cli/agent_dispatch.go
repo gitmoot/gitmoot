@@ -343,7 +343,13 @@ var fetchDispatchReviewPullRequest = func(ctx context.Context, git gitutil.Clien
 	return git.FetchPullRequest(ctx, "origin", pullRequest)
 }
 
+// askFetchTimeout bounds the fetch before an ask: it runs while the dispatch
+// holds the job's lifecycle lease, and the local commit is a fair fallback.
+const askFetchTimeout = 30 * time.Second
+
 var fetchDispatchAskRemote = func(ctx context.Context, git gitutil.Client) error {
+	ctx, cancel := context.WithTimeout(ctx, askFetchTimeout)
+	defer cancel()
 	return git.FetchRemote(ctx, "origin")
 }
 
@@ -1069,7 +1075,7 @@ func dispatchLocalAgentJob(ctx context.Context, store *db.Store, request localAg
 			return localAgentJobOutput{}, fmt.Errorf("isolate read-only seat session: %w", err)
 		}
 		if request.Action != "review" {
-			// An ask worktree is the committed tip of checkout HEAD, which may have
+			// An ask worktree is the tip of origin's default branch, which may have
 			// advanced past its inherited HeadSHA. Review is different: its worktree
 			// was allocated at that exact SHA, so the binding must remain in payload.
 			request.HeadSHA = ""
@@ -1967,7 +1973,8 @@ func dispatchReadOnlyWorktreeEligible(request localAgentDispatchRequest) bool {
 // maybeAllocateDispatchReadOnlyWorktree allocates a throwaway detached
 // committed-tip worktree for an eligible background read-only job so it is born
 // with a distinct worktree:<path> checkout key (#739). It resolves the ref to the
-// checkout HEAD for ask and to HeadSHA for review via the shared
+// fetched tip of origin's default branch for ask (the checkout HEAD, with a
+// warning, when that cannot be had) and to HeadSHA for review via the shared
 // workflow.AllocateReadOnlyWorktree primitive, holding the checkout mutation
 // lock. Both callers fail closed. Review additionally retries after fetching the
 // PR ref for a cold checkout.
@@ -1994,8 +2001,8 @@ func maybeAllocateDispatchReadOnlyWorktree(ctx context.Context, store *db.Store,
 	case "ask":
 		if fetchErr := fetchDispatchAskRemote(ctx, git); fetchErr != nil {
 			fetchWarning = fmt.Sprintf("ask read-only worktree fetch failed (%v); using local checkout commit", fetchErr)
-		} else {
-			baseRef = resolveFetchedAskBaseRef(ctx, git)
+		} else if baseRef = askBaseRef(ctx, git); baseRef == "" {
+			fetchWarning = "ask read-only worktree found no default branch of origin; using local checkout commit"
 		}
 	}
 	seatSegment := workflow.ReadOnlySeatSegment(jobID)
@@ -2016,11 +2023,11 @@ func maybeAllocateDispatchReadOnlyWorktree(ctx context.Context, store *db.Store,
 	return path, "", nil
 }
 
-// resolveFetchedAskBaseRef picks the freshly fetched remote-tracking tip for a
-// read-only ask worktree (#1249, #1456), preferring origin's default branch and
-// falling back to origin/<current-branch>, or empty (local HEAD) if neither
-// remote ref exists.
-func resolveFetchedAskBaseRef(ctx context.Context, git gitutil.Client) string {
+// askBaseRef picks the remote-tracking tip for a read-only ask worktree (#1249,
+// #1456), preferring origin's default branch and falling back to
+// origin/<current-branch>, or empty (local HEAD) if neither remote ref exists.
+// It reads local refs only; the caller fetches first where it can wait.
+func askBaseRef(ctx context.Context, git gitutil.Client) string {
 	if branch, err := git.RemoteDefaultBranch(ctx); err == nil && strings.TrimSpace(branch) != "" {
 		if sha, err := git.RevParse(ctx, "origin/"+strings.TrimSpace(branch)); err == nil && strings.TrimSpace(sha) != "" {
 			return strings.TrimSpace(sha)

@@ -191,7 +191,7 @@ func TestDirtyCheckoutNamesFilesAndSuggestsStashing1238(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := 1; i <= 12; i++ {
-		writeFile(t, filepath.Join(repoDir, fmt.Sprintf("dirty-%02d.txt", i)), "uncommitted\n")
+		writeFile(t, filepath.Join(repoDir, fmt.Sprintf("dirty-%02d(a).txt", i)), "uncommitted\n")
 	}
 
 	worker := defaultJobWorker(daemonWorkerStore(t), io.Discard, t.TempDir())
@@ -202,12 +202,12 @@ func TestDirtyCheckoutNamesFilesAndSuggestsStashing1238(t *testing.T) {
 	if err == nil {
 		t.Fatal("validateReviewCheckoutForRunner accepted dirty checkout")
 	}
-	for _, want := range []string{"has uncommitted changes", "dirty-01.txt", "dirty-10.txt", "and 2 more"} {
+	for _, want := range []string{"has uncommitted changes", "dirty-01(a).txt", "dirty-10(a).txt", "and 2 more"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Fatalf("dirty checkout error = %q, want %q", err.Error(), want)
 		}
 	}
-	if strings.Contains(err.Error(), "dirty-11.txt") || strings.Contains(err.Error(), "dirty-12.txt") {
+	if strings.Contains(err.Error(), "dirty-11(a).txt") || strings.Contains(err.Error(), "dirty-12(a).txt") {
 		t.Fatalf("dirty checkout error = %q, must cap file list at 10", err.Error())
 	}
 
@@ -218,7 +218,7 @@ func TestDirtyCheckoutNamesFilesAndSuggestsStashing1238(t *testing.T) {
 	if strings.Contains(action, "git checkout -- .") {
 		t.Fatalf("suggested_action must not recommend destructive discard: %q", action)
 	}
-	for _, want := range []string{"dirty-01.txt", "and 2 more", "inspect", "stash"} {
+	for _, want := range []string{"dirty-01(a).txt", "dirty-10(a).txt", "and 2 more", "inspect", "stash"} {
 		if !strings.Contains(action, want) {
 			t.Fatalf("suggested_action = %q, want %q", action, want)
 		}

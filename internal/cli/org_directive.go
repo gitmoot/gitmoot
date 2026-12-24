@@ -300,14 +300,9 @@ func runOrgDirectiveReceipt(kind string, args []string, stdout, stderr io.Writer
 		if !inserted {
 			// The own kind first: repeating a receipt is not an error, even
 			// when a later one of another kind stands beside it.
-			searchKinds := []string{kind, "done", "cancel"}
-			var found bool
-			standingKind, standingNoteID, found, err = store.FindOrgDirectiveReceipt(ctx, target.WorkflowID, directiveID, searchKinds)
+			standingKind, standingNoteID, err = store.FindOrgDirectiveReceipt(ctx, target.WorkflowID, directiveID, []string{kind, "done", "cancel"})
 			if err != nil {
-				return err
-			}
-			if !found {
-				standingKind = kind
+				return fmt.Errorf("find the receipt that stands: %w", err)
 			}
 		}
 		return nil
@@ -318,22 +313,14 @@ func runOrgDirectiveReceipt(kind string, args []string, stdout, stderr io.Writer
 	// A done directive needs no ack anymore, so a late ack is not an error.
 	lateAck := kind == "ack" && standingKind == "done"
 	if !inserted && standingKind != kind && !lateAck {
-		if standingNoteID > 0 {
-			fmt.Fprintf(stderr, "message directive %s: directive %d already has a %s receipt (entry %d); no %s receipt recorded\n", kind, directiveID, standingKind, standingNoteID, kind)
-		} else {
-			fmt.Fprintf(stderr, "message directive %s: directive %d already has a %s receipt; no %s receipt recorded\n", kind, directiveID, standingKind, kind)
-		}
+		fmt.Fprintf(stderr, "message directive %s: directive %d already has a %s receipt (entry %d); no %s receipt recorded\n", kind, directiveID, standingKind, standingNoteID, kind)
 		return 1
 	}
 	if *jsonOutput {
 		return writeMessageResult(*home, directiveID, issuer, stdout, stderr)
 	}
 	if !inserted {
-		if standingNoteID > 0 {
-			fmt.Fprintf(stdout, "directive %d already has a %s receipt (entry %d); no new %s receipt recorded\n", directiveID, standingKind, standingNoteID, kind)
-		} else {
-			fmt.Fprintf(stdout, "directive %d already has a %s receipt; no new %s receipt recorded\n", directiveID, standingKind, kind)
-		}
+		fmt.Fprintf(stdout, "directive %d already has a %s receipt (entry %d); no new %s receipt recorded\n", directiveID, standingKind, standingNoteID, kind)
 		return 0
 	}
 	fmt.Fprintf(stdout, "%s directive %d in campaign %s\n", orgDirectiveReceiptPastTense(kind), directiveID, workflowID)

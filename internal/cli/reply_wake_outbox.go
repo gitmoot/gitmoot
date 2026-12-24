@@ -383,7 +383,7 @@ func (p *replyWakeDrainPass) drainGroup(ctx context.Context, items []db.WakeOutb
 		// only removes a later interrupt. The batch event still names every
 		// member's retrieval command, so collapsing loses no note.
 		end := min(start+replyWakeMaxCoalescedItems, len(items))
-		if items[start].SourceKind == db.WakeOutboxSourceAwaitedFact || items[start].SourceKind == db.WakeOutboxSourceEscalation {
+		if items[start].SourceKind == db.WakeOutboxSourceAwaitedFact {
 			end = len(items)
 		}
 
@@ -1319,36 +1319,6 @@ func wakeOutboxEvent(batch []db.WakeOutboxObligation, now time.Time) (events.Eve
 		if err := json.Unmarshal([]byte(oldest.SourceID), &event); err != nil {
 			return events.Event{}, fmt.Errorf("decode escalation wake outbox event for row %d: %w", oldest.ID, err)
 		}
-		if len(batch) > 1 {
-			ids := make([]string, 0, len(batch))
-			for i, entry := range batch {
-				var item events.Event
-				if i == 0 {
-					item = event
-				} else if err := json.Unmarshal([]byte(entry.SourceID), &item); err != nil {
-					// Name the row instead: one unreadable row must not hold back
-					// the wake for all the others.
-					item = events.Event{}
-				}
-				ids = append(ids, escalationWakeItemID(item, entry.ID))
-			}
-			shown := ids
-			more := 0
-			if len(shown) > replyWakeMaxCoalescedItems {
-				more = len(shown) - replyWakeMaxCoalescedItems
-				shown = shown[:replyWakeMaxCoalescedItems]
-			}
-			idSummary := strings.Join(shown, ", ")
-			if more > 0 {
-				idSummary = fmt.Sprintf("%s and %d more", idSummary, more)
-			}
-			summary := fmt.Sprintf("%d escalations waiting (ids: %s)", len(batch), idSummary)
-			if detail := strings.TrimSpace(event.Detail); detail != "" {
-				event.Detail = fmt.Sprintf("%s; oldest: %s", summary, detail)
-			} else {
-				event.Detail = summary
-			}
-		}
 	case db.WakeOutboxSourceAwaitedFact:
 		payloads := make([]db.AwaitedFactWakePayload, 0, len(batch))
 		latestByFact := make(map[int64]int, len(batch))
@@ -1491,23 +1461,4 @@ func matchingWakeRules(rules []db.EventRule, event events.Event) []db.EventRule 
 		}}
 	}
 	return nil
-}
-
-// escalationWakeItemID returns the note ID (for directive escalations) or the
-// event's job/root identifier so coalesced escalation wakes name every waiting
-// item (#2222).
-func escalationWakeItemID(ev events.Event, fallbackRowID int64) string {
-	if noteID, ok := strings.CutPrefix(strings.TrimSpace(ev.RootID), db.WakeOutboxSourceWorkflowNote+":"); ok && strings.TrimSpace(noteID) != "" {
-		return strings.TrimSpace(noteID)
-	}
-	if noteID, ok := strings.CutPrefix(strings.TrimSpace(ev.JobID), "org-directive:"); ok && strings.TrimSpace(noteID) != "" {
-		return strings.TrimSpace(noteID)
-	}
-	if id := strings.TrimSpace(ev.JobID); id != "" {
-		return id
-	}
-	if id := strings.TrimSpace(ev.RootID); id != "" {
-		return id
-	}
-	return fmt.Sprintf("row:%d", fallbackRowID)
 }
