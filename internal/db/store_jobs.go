@@ -667,7 +667,8 @@ func (s *Store) ListJobsFiltered(ctx context.Context, filter JobListFilter) ([]J
 	case pull > 0:
 		where = append(where, "id IN (SELECT id FROM jobs WHERE pull_request IN (?, 0))")
 		args = append(args, pull)
-	case filter.Repo != "" && filter.Newest <= 0: // the newest are found through created_at
+	case filter.Repo != "" && (filter.Newest <= 0 || filter.Type != ""):
+		// Without a type, idx_jobs_created_at_repo finds the newest faster.
 		where = append(where, "repo IN (?, '')")
 		args = append(args, filter.Repo)
 	}
