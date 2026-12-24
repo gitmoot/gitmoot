@@ -7,13 +7,16 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/gitmoot/gitmoot/internal/config"
 	"github.com/gitmoot/gitmoot/internal/db"
+	"github.com/gitmoot/gitmoot/internal/execbackend"
 	"github.com/gitmoot/gitmoot/internal/runtime"
+	"github.com/gitmoot/gitmoot/internal/subprocess"
 	"github.com/gitmoot/gitmoot/internal/transcript"
 	"github.com/gitmoot/gitmoot/internal/workflow"
 )
@@ -83,7 +86,7 @@ func TestReviewVerdictWakeNamesPinnedEvidenceTheReviewerNeverOpened(t *testing.T
 		inner:  staticDeliveryAdapter{},
 		verify: func(context.Context) error { return nil },
 		inspect: func(ctx context.Context, agent runtime.Agent) {
-			worker.recordReviewEvidenceInspection(ctx, jobID, evidence, runtime.OmpRuntime)
+			worker.recordReviewEvidenceInspection(ctx, jobID, evidence, runtime.OmpRuntime, 0)
 		},
 	}
 	if _, err := guard.Deliver(ctx, runtime.Agent{Name: "gm-review-grok"}, runtime.Job{ID: jobID}); err != nil {
@@ -141,6 +144,81 @@ func TestReviewVerdictWakeNamesPinnedEvidenceTheReviewerNeverOpened(t *testing.T
 	}
 }
 
+// A transcript with a hole cannot show that a file was never opened. Every turn
+// of the attempt that gave the verdict counts, an earlier lost one does not
+// (#3265).
+func TestEvidenceInspectionReportsNoUnopenedFileOverATranscriptGap3265(t *testing.T) {
+	ctx := context.Background()
+	home := t.TempDir()
+	paths := config.PathsForHome(home)
+	if err := config.Initialize(paths); err != nil {
+		t.Fatal(err)
+	}
+	store, err := db.Open(paths.Database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	worker := defaultJobWorker(store, io.Discard, home)
+	evidence := &workflow.ReviewEvidence{Files: []workflow.ReviewEvidenceFile{{SandboxName: "01-a.png"}, {SandboxName: "02-b.png"}}}
+	const (
+		session = `{"type":"session","id":"s"}` + "\n"
+		openA   = `{"type":"tool_execution_start","toolCallId":"c1","toolName":"read","args":{"path":"01-a.png"}}` + "\n"
+		openB   = `{"type":"tool_execution_start","toolCallId":"c2","toolName":"read","args":{"path":"02-b.png"}}` + "\n"
+		gap     = `{"type":"message_en` + "\n" + subprocess.OutputGapNotice + "\n"
+	)
+	a, b, none := []string{"01-a.png"}, []string{"02-b.png"}, []string{}
+	for i, test := range []struct {
+		name, lost        string
+		turns             []string
+		opened, notOpened []string
+	}{
+		{"whole", "", []string{session + openA}, a, b},
+		{"gap", "", []string{session + openA + gap}, a, none},
+		{"lost attempt, then a log past its bounds", session + openB, []string{session + openA + transcript.JobLogTruncatedMarker}, a, none},
+		{"lost attempt with a gap", session + openB + gap, []string{session + openA}, a, b},
+		{"lost attempt, then no capture: nothing recorded", session + openB, []string{""}, nil, nil},
+		{"repair turn", "", []string{session + openA + openB, session}, []string{"01-a.png", "02-b.png"}, none},
+		{"repair turn after a gap", "", []string{session + openA + gap, session}, a, none},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			jobID := fmt.Sprintf("job-%d", i)
+			if err := store.CreateJob(ctx, db.Job{ID: jobID, Agent: "reviewer", Type: "review", State: "running", Payload: "{}"}); err != nil {
+				t.Fatal(err)
+			}
+			logPath := transcript.JobLogPath(paths.Logs, jobID)
+			if err := os.MkdirAll(filepath.Dir(logPath), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(logPath, []byte(test.lost), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			adapter := worker.guardRemoteReviewEvidence(&logTurnsAdapter{path: logPath, turns: test.turns}, emptyExecBackend{},
+				&execbackend.Instance{ID: "sandbox"}, jobID, workflow.JobPayload{ReviewEvidence: evidence})
+			for range test.turns {
+				if _, err := adapter.Deliver(ctx, runtime.Agent{Name: "reviewer", Runtime: runtime.OmpRuntime}, runtime.Job{ID: jobID}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			events, err := store.ListJobEvents(ctx, jobID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got reviewEvidenceInspection
+			for _, event := range events {
+				if event.Kind == db.ReviewEvidenceInspectedEventKind {
+					if err := json.Unmarshal([]byte(event.Message), &got); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			if !slices.Equal(got.Opened, test.opened) || !slices.Equal(got.NotOpened, test.notOpened) {
+				t.Fatalf("inspection = %+v, want %v opened and %v not opened", got, test.opened, test.notOpened)
+			}
+		})
+	}
+}
+
 // #2489 review: with many unopened files and the longest valid subject key and
 // role, the decision word and count must still reach the requester. Worst
 // case: 32 unopened files with long names, a 39-char owner and 100-char repo
@@ -175,6 +253,35 @@ func TestUnopenedEvidenceLeadKeepsTheDecisionInsideTheWakeCut(t *testing.T) {
 		}
 	}
 }
+
+// logTurnsAdapter appends the next of turns to the job log on every delivery.
+type logTurnsAdapter struct {
+	path  string
+	turns []string
+}
+
+func (a *logTurnsAdapter) Deliver(context.Context, runtime.Agent, runtime.Job) (runtime.Result, error) {
+	log, err := os.OpenFile(a.path, os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		return runtime.Result{}, err
+	}
+	defer log.Close()
+	_, err = log.WriteString(a.turns[0])
+	a.turns = a.turns[1:]
+	return runtime.Result{}, err
+}
+
+// emptyExecBackend runs every command successfully with no output, which reads
+// back as the empty pin the fixtures carry.
+type emptyExecBackend struct{ execbackend.ExecutionBackend }
+
+func (emptyExecBackend) Exec(context.Context, *execbackend.Instance, execbackend.Command) (execbackend.Stream, error) {
+	return emptyExecStream{}, nil
+}
+
+type emptyExecStream struct{}
+
+func (emptyExecStream) Wait() (execbackend.ExecResult, error) { return execbackend.ExecResult{}, nil }
 
 type staticDeliveryAdapter struct{}
 

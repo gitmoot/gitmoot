@@ -355,7 +355,7 @@ func TestJobLogShortenedToolEventKeepsItsEvidence(t *testing.T) {
 	big := strings.Repeat("0123456789abcdef", 32<<10) // 512 KiB: over the line cap, under the 1 MiB snapshot cap
 	event := fmt.Sprintf(`{"type":"tool_execution_start","toolCallId":"call-proof","toolName":"bash","args":{"command":"file /home/user/evidence/01-proof.png && cat <<'EOF' > notes.txt\n%s\nEOF","timeout":60}}`, big)
 	evidence := &workflow.ReviewEvidence{Files: []workflow.ReviewEvidenceFile{{SandboxName: "01-proof.png"}}}
-	original := reviewEvidenceInspectionFrom("proof", evidence, translateOmpLinesForTest(t, event))
+	original := reviewEvidenceInspectionFrom("proof", evidence, translateOmpLinesForTest(t, event), false)
 	if len(original.Opened) != 1 {
 		t.Fatalf("fixture is wrong: the original event opens %v", original)
 	}
@@ -387,7 +387,7 @@ func TestJobLogShortenedToolEventKeepsItsEvidence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if retained := reviewEvidenceInspectionFrom("proof", evidence, events); !reflect.DeepEqual(retained, original) {
+	if retained := reviewEvidenceInspectionFrom("proof", evidence, events, false); !reflect.DeepEqual(retained, original) {
 		t.Fatalf("retained event inspects as %+v, the original as %+v", retained, original)
 	}
 }

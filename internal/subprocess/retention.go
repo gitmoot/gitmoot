@@ -6,6 +6,12 @@ import (
 	"io"
 )
 
+// OutputGapNotice is the line a remote runner adds to the live output of a
+// captured command that ran to its end after its stream was detached for a
+// while: what it wrote meanwhile is missing from that output (#3265). A command
+// stopped before its end gets none; its error says so.
+const OutputGapNotice = "[gitmoot: the connection to the sandbox dropped for a while; output written meanwhile is missing from this log]"
+
 // The stdout retention travels on the context rather than as a runner field or
 // option (#3222). The predicate belongs to the caller of Run (the omp adapter,
 // which alone knows which rows its parser reads), while the buffers it applies to

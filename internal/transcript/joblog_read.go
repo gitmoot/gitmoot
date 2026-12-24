@@ -218,6 +218,20 @@ func (r *JobLogReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
+// Since reads the log from start, an earlier Size of it, and reports whether
+// the log outgrew its head, so that part of the output may be gone. Positions
+// in the tail move with every rotation, so a start there reads the whole tail.
+func (r *JobLogReader) Since(start int64) (section *io.SectionReader, truncated bool, err error) {
+	truncated, err = endsWithMarker(r.head, r.headSize)
+	if err != nil {
+		return nil, false, err
+	}
+	if truncated {
+		start = min(start, r.headSize)
+	}
+	return io.NewSectionReader(r, start, max(r.Size()-start, 0)), truncated, nil
+}
+
 func (r *JobLogReader) Close() error {
 	return r.head.Close()
 }
