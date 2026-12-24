@@ -453,7 +453,7 @@ type commentRedactor struct {
 }
 
 // newCommentRedactor builds a redactor from starts and the pattern after them.
-// The start and head, the first part of that pattern, stay in the text as ${1}.
+// The start and head, the first part of that pattern, are ${1} in replace.
 func newCommentRedactor(starts []string, head, secret, replace string) commentRedactor {
 	pattern := `((?:` + strings.Join(starts, "|") + `)` + head + `)` + secret
 	return commentRedactor{

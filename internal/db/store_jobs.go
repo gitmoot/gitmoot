@@ -622,9 +622,9 @@ type JobListFilter struct {
 	PullRequest int
 	// Unfinished drops succeeded, failed and cancelled jobs.
 	Unfinished bool
-	// OmitPayloadKeys are top-level payload keys left out of the returned
-	// payloads, so that a listing does not load the large ones it never shows.
-	OmitPayloadKeys []string
+	// ForListing returns payloads without listingOmittedPayloadKeys: enough to
+	// print a run list, never enough to act on or write back.
+	ForListing bool
 	// EventKind, when non-empty, keeps only jobs with at least one job_event
 	// of that kind. It is a subquery in the same statement, so the listing
 	// and its evidence come from one snapshot and a failed read fails the
@@ -635,10 +635,9 @@ type JobListFilter struct {
 	Newest int
 }
 
-// jobPayloadFieldSQL is a payload field, or NULL when the payload is no JSON.
-func jobPayloadFieldSQL(key string) string {
-	return `CASE WHEN json_valid(payload) THEN json_extract(payload, '$.` + key + `') END`
-}
+// listingOmittedPayloadKeys are the payload keys that make up nearly all of its
+// size. Nothing a run list prints may depend on them.
+const listingOmittedPayloadKeys = `'$.raw_outputs', '$.instructions', '$.result', '$.review_scope'`
 
 // ListJobsFiltered is ListJobs with the filter applied in SQL, in id order.
 // Reading every job costs seconds and gigabytes on a store with tens of
@@ -673,26 +672,21 @@ func (s *Store) ListJobsFiltered(ctx context.Context, filter JobListFilter) ([]J
 		args = append(args, filter.Repo)
 	}
 	if filter.Repo != "" {
-		where = append(where, "(repo = ? OR repo = '' AND "+jobPayloadFieldSQL("repo")+" = ?)")
-		args = append(args, filter.Repo, filter.Repo)
+		where = append(where, dashboardRepoSQL("repo", "payload")+" = ?")
+		args = append(args, filter.Repo)
 	}
 	if filter.PullRequest > 0 {
-		where = append(where, "(pull_request = ? OR pull_request = 0 AND "+jobPayloadFieldSQL("pull_request")+" = ?)")
-		args = append(args, filter.PullRequest, filter.PullRequest)
+		where = append(where, dashboardPullRequestSQL("pull_request", "payload")+" = ?")
+		args = append(args, filter.PullRequest)
 	}
 	if filter.EventKind != "" {
 		where = append(where, "id IN (SELECT job_id FROM job_events WHERE kind = ?)")
 		args = append(args, filter.EventKind)
 	}
 	columns := jobColumns
-	if len(filter.OmitPayloadKeys) > 0 {
-		paths := make([]any, len(filter.OmitPayloadKeys))
-		for i, key := range filter.OmitPayloadKeys {
-			paths[i] = "$." + key
-		}
+	if filter.ForListing {
 		columns = strings.Replace(jobColumns, "payload",
-			`CASE WHEN json_valid(payload) THEN json_remove(payload`+strings.Repeat(", ?", len(paths))+`) ELSE payload END`, 1)
-		args = append(paths, args...)
+			`CASE WHEN json_valid(payload) THEN json_remove(payload, `+listingOmittedPayloadKeys+`) ELSE payload END`, 1)
 	}
 	matching := ""
 	if len(where) > 0 {

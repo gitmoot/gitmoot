@@ -158,6 +158,40 @@ func TestRunListPullRequestAndLimitFilters(t *testing.T) {
 	}
 }
 
+// A listing by campaign reads whole payloads, every other one leaves out their
+// large parts. Both must print the same, or a listed field depends on one.
+func TestRunListPrintsTheSameWithoutTheLargePayloadParts(t *testing.T) {
+	home := t.TempDir()
+	store := openCLIJobStore(t, home)
+	defer store.Close()
+	for _, state := range []workflow.JobState{workflow.JobQueued, workflow.JobRunning, workflow.JobBlocked, workflow.JobFailed, workflow.JobSucceeded} {
+		seedCLIJob(t, store, db.Job{
+			ID: "job-" + string(state), Agent: "worker", Type: "review", State: string(state), WorkflowID: "c/one",
+			Payload: mustJobPayload(t, workflow.JobPayload{
+				Repo: "owner/repo", PullRequest: 7, HeadSHA: strings.Repeat("a", 40), WorkflowID: "c/one",
+				ReadOnlyWorktreeDiff: "diff --git a/x b/x", BlockerClass: "runtime_quota", BlockerRetryAt: "2099-01-01T00:00:00Z",
+				Instructions: "look closely", RawOutputs: []string{"raw"},
+				Result:      &workflow.AgentResult{Decision: "approved", Summary: "fine"},
+				ReviewScope: &workflow.ReviewScope{PreviousHeadSHA: strings.Repeat("b", 40)},
+			}),
+		}, string(state))
+	}
+	for _, format := range [][]string{nil, {"--json"}} {
+		var outputs []string
+		for _, filter := range [][]string{{"--campaign", "c/one"}, {"--repo", "owner/repo"}} {
+			argv := slices.Concat([]string{"run", "list", "--home", home}, filter, format)
+			var stdout, stderr bytes.Buffer
+			if code := Run(argv, &stdout, &stderr); code != 0 {
+				t.Fatalf("%v exit = %d, stderr=%s", argv, code, stderr.String())
+			}
+			outputs = append(outputs, stdout.String())
+		}
+		if outputs[0] != outputs[1] || strings.Count(outputs[0], "job-") < 5 {
+			t.Fatalf("whole payloads:\n%s\nwithout their large parts:\n%s", outputs[0], outputs[1])
+		}
+	}
+}
+
 type failingListWriter struct{}
 
 func (failingListWriter) Write([]byte) (int, error) { return 0, errors.New("disk full") }

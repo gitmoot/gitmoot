@@ -111,9 +111,7 @@ func TestListJobsFilteredMatchesFilteringListJobs2914(t *testing.T) {
 			filter.PullRequest = 1 + rng.Intn(3)
 		}
 		filter.Unfinished = rng.Intn(4) == 0
-		if rng.Intn(2) == 0 {
-			filter.OmitPayloadKeys = []string{"result", "raw_outputs"}
-		}
+		filter.ForListing = rng.Intn(2) == 0
 		if rng.Intn(3) == 0 {
 			filter.EventKind = kinds[rng.Intn(len(kinds))]
 		}
@@ -127,7 +125,7 @@ func TestListJobsFilteredMatchesFilteringListJobs2914(t *testing.T) {
 		got := []string{}
 		for _, job := range jobs {
 			got = append(got, job.ID)
-			want := scopes[job.ID].repo != "" && filter.OmitPayloadKeys == nil
+			want := scopes[job.ID].repo != "" && !filter.ForListing
 			if strings.Contains(job.Payload, "decision") != want || strings.Contains(job.Payload, "raw_outputs") != want {
 				t.Fatalf("run %d %+v: payload %s", run, filter, job.Payload)
 			}
