@@ -1217,6 +1217,35 @@ func replyWakeTestHarness(t *testing.T, roles []replyWakeTestRole) (*db.Store, s
 	return store, synchronousEventRuleTestSink{sink: ruleSink}, wake, home
 }
 
+// A stranded task's escalation was sent and then failed as "not classifiable",
+// so the role it named was never woken.
+func TestStrandedTaskEscalationWakesItsRole(t *testing.T) {
+	store, sink, _, _ := replyWakeTestHarness(t, []replyWakeTestRole{{"owner", "w1:p0"}})
+	ctx := context.Background()
+	if err := store.AddEventRule(ctx, db.EventRule{ID: "esc", OnKind: "escalation", WakeRole: "owner", Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertTask(ctx, db.Task{ID: "review-pr-1", RepoFullName: "owner/repo", State: string(workflow.TaskBlocked)}); err != nil {
+		t.Fatal(err)
+	}
+	ev := events.NewEvent(events.EventJobNeedsAttention, "review-pr-1", "review-pr-1", "owner/repo",
+		string(workflow.TaskStranded), "stranded", time.Now(), workflow.RedactCommentText)
+	ev.Cause, ev.WakeKind, ev.WakeTargetRole = "task_disposal_stranded", db.WakeOutboxKindEscalation, "owner"
+	payload, err := json.Marshal(ev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if changed, _, err := store.DisposeTask(ctx, "review-pr-1", []string{string(workflow.TaskBlocked)},
+		string(workflow.TaskStranded), "tier4_stranded", "subject unavailable", "owner", string(payload), time.Now()); err != nil || !changed {
+		t.Fatalf("DisposeTask changed=%v err=%v", changed, err)
+	}
+	drainReplyWakeAfterAllRowsAreDue(t, store, sink)
+	delivered, err := store.ListWakeOutbox(ctx, db.WakeOutboxStateDelivered)
+	if err != nil || len(delivered) != 1 || delivered[0].TargetRole != "owner" {
+		t.Fatalf("delivered = %+v, err=%v", delivered, err)
+	}
+}
+
 func drainReplyWakeAfterAllRowsAreDue(t *testing.T, store *db.Store, sink synchronousEventRuleTestSink) {
 	t.Helper()
 	if err := drainReplyWakeAfterAllRowsAreDueResult(t, store, sink); err != nil {

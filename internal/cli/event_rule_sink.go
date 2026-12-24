@@ -156,6 +156,11 @@ func (s *eventRuleSink) evaluate(ctx context.Context, event events.Event) error 
 
 func (s *eventRuleSink) evaluateRules(ctx context.Context, event events.Event, rules []db.EventRule) error {
 	kinds := classifyEventRuleKinds(event)
+	if len(kinds) == 0 && event.WakeKind != "" && event.WakeKind != db.WakeOutboxKindEvent {
+		// A stored wake names its own kind, which picked these rules. Its cause
+		// may be one the classifier does not list, such as a stranded task.
+		kinds = wakeRuleKinds(event)
+	}
 	if len(kinds) == 0 {
 		return s.completeWakeOutbox(ctx, event, db.WakeOutboxStateFailed, "event was not classifiable", errors.New("event was not classifiable"))
 	}
