@@ -17,6 +17,7 @@ import (
 	"github.com/gitmoot/gitmoot/internal/db"
 	gitutil "github.com/gitmoot/gitmoot/internal/git"
 	"github.com/gitmoot/gitmoot/internal/github"
+	"github.com/gitmoot/gitmoot/internal/mention"
 	"github.com/gitmoot/gitmoot/internal/workflow"
 )
 
@@ -3113,6 +3114,14 @@ func (d Daemon) handleComment(ctx context.Context, pull github.PullRequest, comm
 	commands := parseCommentCommands(input, d.commentCommandParser())
 	for sequence, parsed := range commands {
 		if parsed.err != nil {
+			ack, err := d.shouldAckMalformedCommand(ctx, parsed)
+			if err != nil {
+				return err
+			}
+			if !ack {
+				d.logf("ignored unroutable mention in PR #%d comment %d: %v", pull.Number, comment.ID, parsed.err)
+				continue
+			}
 			if err := d.ack(ctx, pull.Number, fmt.Sprintf("Gitmoot could not route comment %d: %v.", comment.ID, parsed.err)); err != nil {
 				return err
 			}
@@ -3160,6 +3169,14 @@ func (d Daemon) handleIssueComment(ctx context.Context, issue github.Issue, comm
 	handled := false
 	for sequence, parsed := range commands {
 		if parsed.err != nil {
+			ack, err := d.shouldAckMalformedCommand(ctx, parsed)
+			if err != nil {
+				return err
+			}
+			if !ack {
+				d.logf("ignored unroutable mention in issue #%d comment %d: %v", issue.Number, comment.ID, parsed.err)
+				continue
+			}
 			if err := d.ack(ctx, issue.Number, fmt.Sprintf("Gitmoot could not route comment %d: %v.", comment.ID, parsed.err)); err != nil {
 				return err
 			}
@@ -3272,6 +3289,14 @@ func (d Daemon) handleRecoveryComment(ctx context.Context, pull github.PullReque
 	commands := make([]Command, 0, len(parsedCommands))
 	for _, parsed := range parsedCommands {
 		if parsed.err != nil {
+			ack, err := d.shouldAckMalformedCommand(ctx, parsed)
+			if err != nil {
+				return err
+			}
+			if !ack {
+				d.logf("ignored unroutable mention in recovery PR #%d comment %d: %v", pull.Number, comment.ID, parsed.err)
+				continue
+			}
 			if err := d.ack(ctx, pull.Number, fmt.Sprintf("Gitmoot could not route comment %d: %v.", comment.ID, parsed.err)); err != nil {
 				return err
 			}
@@ -3289,6 +3314,35 @@ func (d Daemon) handleRecoveryComment(ctx context.Context, pull github.PullReque
 		}
 	}
 	return d.markCommentSeen(ctx, pull, comment)
+}
+
+// shouldAckMalformedCommand reports whether a malformed comment command should
+// receive a public GitHub reply (#1380). Explicit /gitmoot commands always get
+// a reply; bare @-mentions only get a reply when the mentioned name is a known
+// agent in the store, so ordinary prose annotations like @Override never
+// pollute threads with parser errors.
+func (d Daemon) shouldAckMalformedCommand(ctx context.Context, parsed parsedCommentCommand) (bool, error) {
+	fields := strings.Fields(strings.TrimSpace(parsed.line))
+	if len(fields) == 0 {
+		return false, nil
+	}
+	if fields[0] == "/gitmoot" {
+		return true, nil
+	}
+	if !strings.HasPrefix(fields[0], "@") || len(fields[0]) <= 1 {
+		return false, nil
+	}
+	name := mention.Clean(fields[0])
+	if name == "" || d.Store == nil {
+		return false, nil
+	}
+	if _, err := d.Store.GetAgent(ctx, name); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
 }
 
 func (d Daemon) commentCommandParser() func(string) (Command, bool) {

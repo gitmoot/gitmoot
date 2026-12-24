@@ -213,6 +213,12 @@ func TestClientAddWorktreeRejectsInvalidInput(t *testing.T) {
 	if err := (NewClient("", nil)).AddWorktree(context.Background(), "task-1", "", "main"); err == nil {
 		t.Fatal("AddWorktree accepted empty path")
 	}
+	if err := (NewClient("", nil)).AddWorktree(context.Background(), "task-1", "/tmp/wt", ""); err == nil {
+		t.Fatal("AddWorktree accepted empty base")
+	}
+	if err := (NewClient("", nil)).AddWorktree(context.Background(), "task-1", "/tmp/wt", "   "); err == nil {
+		t.Fatal("AddWorktree accepted whitespace base")
+	}
 	if err := (NewClient("", nil)).AddExistingBranchWorktree(context.Background(), "task-1", " "); err == nil {
 		t.Fatal("AddExistingBranchWorktree accepted empty path")
 	}
@@ -231,6 +237,25 @@ func TestClientAddWorktreeRejectsInvalidInput(t *testing.T) {
 	if err := (NewClient("", nil)).AddDetachedWorktree(context.Background(), "/tmp/wt", "-bad"); err == nil {
 		t.Fatal("AddDetachedWorktree accepted ref starting with '-'")
 	}
+}
+
+func TestClientAddWorktreeRequiresBase1408(t *testing.T) {
+	runner := &fakeRunner{results: []subprocess.Result{{}, {}}}
+	client := NewClient("/repo", runner)
+
+	if err := client.AddWorktree(context.Background(), "task-1", "/worktrees/task-1", ""); err == nil {
+		t.Fatal("AddWorktree accepted empty base instead of returning an error")
+	}
+	if err := client.AddWorktree(context.Background(), "task-1", "/worktrees/task-1", "   "); err == nil {
+		t.Fatal("AddWorktree accepted whitespace base instead of returning an error")
+	}
+	if len(runner.calls) != 0 {
+		t.Fatalf("empty base invoked git: %+v", runner.calls)
+	}
+	if err := client.AddWorktree(context.Background(), "task-1", "/worktrees/task-1", "HEAD"); err != nil {
+		t.Fatalf("AddWorktree with explicit HEAD failed: %v", err)
+	}
+	runner.wantArgs(t, 0, "git", "worktree", "add", "-b", "task-1", "/worktrees/task-1", "HEAD")
 }
 
 func TestClientDetachedAndForceRemoveCommandConstruction(t *testing.T) {

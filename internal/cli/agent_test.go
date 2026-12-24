@@ -2364,6 +2364,38 @@ func TestAgentImplementVerbIsRefused(t *testing.T) {
 	}
 }
 
+func TestPrepareLocalReviewTaskToleratesMissingWorktreeDir1424(t *testing.T) {
+	ctx := context.Background()
+	home := t.TempDir()
+	store := openCLIJobStore(t, home)
+	defer store.Close()
+
+	missingDir := filepath.Join(t.TempDir(), "removed-worktree")
+	if err := store.UpsertTask(ctx, db.Task{
+		ID:           "task-missing-wt",
+		RepoFullName: "owner/repo",
+		Title:        "PR with removed worktree",
+		State:        string(workflow.TaskPullRequestOpen),
+		Branch:       "feature/missing-wt",
+		WorktreePath: missingDir,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	req, err := prepareLocalReviewTask(ctx, store, github.Repository{Owner: "owner", Name: "repo"}, localAgentDispatchRequest{
+		Home:        home,
+		Branch:      "feature/missing-wt",
+		PullRequest: 1424,
+		HeadSHA:     "0123456789abcdef0123456789abcdef01234567",
+	})
+	if err != nil {
+		t.Fatalf("prepareLocalReviewTask failed on missing worktree dir: %v", err)
+	}
+	if req.TaskID != "task-missing-wt" {
+		t.Fatalf("bound TaskID = %q, want %q", req.TaskID, "task-missing-wt")
+	}
+}
+
 // #2203 retired TestDispatchLocalAgentJobBlocksReadOnlyImplement along with the
 // dispatch-side readOnlyImplementationBlocked check it pinned. It called
 // dispatchLocalAgentJob directly with Action:"implement" and asserted that a
@@ -2379,3 +2411,168 @@ func TestAgentImplementVerbIsRefused(t *testing.T) {
 // The behaviour is NOT uncovered. A legacy queued implement row still fails
 // closed through the worker-side guards (daemon_worker.go:434 and :3270), and
 // TestPreflightAutoImplementIsPermissionBlocked still covers that path.
+
+func TestAgentRegistrationRejectsUnknownAndCommaJoinedCapabilities(t *testing.T) {
+	home := t.TempDir()
+	paths := config.PathsForHome(home)
+	if err := config.Initialize(paths); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+	repoDir := t.TempDir()
+	runGit(t, repoDir, "init")
+	runGit(t, repoDir, "remote", "add", "origin", "https://github.com/owner/repo.git")
+
+	cases := []struct {
+		name     string
+		capValue string
+		wantHint bool
+	}{
+		{name: "typo", capValue: "implment", wantHint: false},
+		{name: "comma-joined", capValue: "implement,ask", wantHint: true},
+	}
+	pathsToTest := []struct {
+		name string
+		args func(capValue string) []string
+	}{
+		{
+			name: "subscribe",
+			args: func(capValue string) []string {
+				return []string{
+					"reviewer", "subscribe", "sub-bad", "--home", home,
+					"--runtime", "omp", "--session", "550e8400-e29b-41d4-a716-446655440099",
+					"--role", "reviewer", "--repo", "owner/repo", "--capability", capValue,
+				}
+			},
+		},
+		{
+			name: "start",
+			args: func(capValue string) []string {
+				return []string{
+					"reviewer", "start", "start-bad", "--home", home,
+					"--runtime", "omp", "--repo", "owner/repo", "--path", repoDir,
+					"--policy", "workspace-write", "--capability", capValue,
+				}
+			},
+		},
+		{
+			name: "type-set",
+			args: func(capValue string) []string {
+				return []string{
+					"reviewer", "type", "set", "type-bad", "--home", home,
+					"--runtime", "omp", "--role", "reviewer", "--capability", capValue,
+				}
+			},
+		},
+	}
+	for _, p := range pathsToTest {
+		for _, tc := range cases {
+			t.Run(p.name+"/"+tc.name, func(t *testing.T) {
+				var stdout, stderr bytes.Buffer
+				code := Run(p.args(tc.capValue), &stdout, &stderr)
+				if code != 2 {
+					t.Fatalf("%s(%q) exit = %d, want 2; stdout=%q stderr=%q", p.name, tc.capValue, code, stdout.String(), stderr.String())
+				}
+				msg := stderr.String()
+				if !strings.Contains(msg, tc.capValue) || !strings.Contains(msg, "ask, implement, review") {
+					t.Fatalf("%s(%q) stderr = %q, want bad value and known capabilities", p.name, tc.capValue, msg)
+				}
+				if tc.wantHint && !strings.Contains(msg, "repeat --capability") {
+					t.Fatalf("%s(%q) stderr = %q, want repeat --capability hint", p.name, tc.capValue, msg)
+				}
+			})
+		}
+	}
+
+	// Valid repeated flags still succeed.
+	var stdout, stderr bytes.Buffer
+	if code := Run([]string{
+		"reviewer", "subscribe", "sub-good", "--home", home,
+		"--runtime", "omp", "--session", "550e8400-e29b-41d4-a716-446655440099",
+		"--role", "reviewer", "--repo", "owner/repo",
+		"--capability", "review", "--capability", "ask",
+	}, &stdout, &stderr); code != 0 {
+		t.Fatalf("valid subscribe exit = %d, stderr=%q", code, stderr.String())
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := Run([]string{
+		"reviewer", "type", "set", "type-good", "--home", home,
+		"--runtime", "omp", "--role", "reviewer",
+		"--capability", "review", "--capability", "ask",
+	}, &stdout, &stderr); code != 0 {
+		t.Fatalf("valid type set exit = %d, stderr=%q", code, stderr.String())
+	}
+}
+
+func TestRunAgentStartPreservesExistingRepoCheckoutPath(t *testing.T) {
+	home := t.TempDir()
+	paths := config.PathsForHome(home)
+	if err := config.Initialize(paths); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+	existingDir := t.TempDir()
+	runGit(t, existingDir, "init")
+	runGit(t, existingDir, "remote", "add", "origin", "https://github.com/owner/repo.git")
+	privateDir := t.TempDir()
+	runGit(t, privateDir, "init")
+	runGit(t, privateDir, "remote", "add", "origin", "https://github.com/owner/repo.git")
+
+	var stdout, stderr bytes.Buffer
+	if code := Run([]string{"repo", "add", "--home", home, "--path", existingDir, "owner/repo"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("repo add exit=%d stderr=%q", code, stderr.String())
+	}
+	fake := &agentRestartFakeAdapter{newRef: "550e8400-e29b-41d4-a716-446655440097"}
+	previous := agentStartAdapterFor
+	agentStartAdapterFor = func(_ string, _ string, _ string) (runtime.Adapter, error) { return fake, nil }
+	t.Cleanup(func() { agentStartAdapterFor = previous })
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := Run([]string{
+		"reviewer", "start", "private-reviewer", "--home", home, "--runtime", "omp",
+		"--repo", "owner/repo", "--path", privateDir, "--policy", "workspace-write",
+	}, &stdout, &stderr); code != 0 {
+		t.Fatalf("reviewer start exit=%d stderr=%q", code, stderr.String())
+	}
+
+	store, err := dbtest.Open(t, paths.Database)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+	got, err := store.GetRepo(context.Background(), "owner/repo")
+	if err != nil {
+		t.Fatalf("GetRepo(owner/repo): %v", err)
+	}
+	wantExisting, err := filepath.EvalSymlinks(existingDir)
+	if err != nil {
+		wantExisting = existingDir
+	}
+	if got.CheckoutPath != wantExisting {
+		t.Fatalf("repos.checkout_path = %q, want preserved %q", got.CheckoutPath, wantExisting)
+	}
+
+	// Control: when the repo is not yet registered, reviewer start inserts its checkout path.
+	newDir := t.TempDir()
+	runGit(t, newDir, "init")
+	runGit(t, newDir, "remote", "add", "origin", "https://github.com/owner/newrepo.git")
+	stdout.Reset()
+	stderr.Reset()
+	if code := Run([]string{
+		"reviewer", "start", "new-reviewer", "--home", home, "--runtime", "omp",
+		"--repo", "owner/newrepo", "--path", newDir, "--policy", "workspace-write",
+	}, &stdout, &stderr); code != 0 {
+		t.Fatalf("reviewer start (new repo) exit=%d stderr=%q", code, stderr.String())
+	}
+	gotNew, err := store.GetRepo(context.Background(), "owner/newrepo")
+	if err != nil {
+		t.Fatalf("GetRepo(owner/newrepo): %v", err)
+	}
+	wantNew, err := filepath.EvalSymlinks(newDir)
+	if err != nil {
+		wantNew = newDir
+	}
+	if gotNew.CheckoutPath != wantNew {
+		t.Fatalf("new repo checkout_path = %q, want %q", gotNew.CheckoutPath, wantNew)
+	}
+}

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"regexp"
 	"strings"
 	"sync/atomic"
@@ -340,6 +341,10 @@ var reviewReadOnlyWorkdirSupported = sandbox.ReadOnlyWorkdirSupported
 
 var fetchDispatchReviewPullRequest = func(ctx context.Context, git gitutil.Client, pullRequest int) error {
 	return git.FetchPullRequest(ctx, "origin", pullRequest)
+}
+
+var fetchDispatchAskRemote = func(ctx context.Context, git gitutil.Client) error {
+	return git.FetchRemote(ctx, "origin")
 }
 
 type localAgentDispatchRequest struct {
@@ -1013,9 +1018,10 @@ func dispatchLocalAgentJob(ctx context.Context, store *db.Store, request localAg
 	}()
 	jobID := firstNonEmpty(strings.TrimSpace(request.JobID), localAgentJobID(request.Action, agent.Name))
 	var readOnlyWorktreePath string
+	var readOnlyWorktreeFetchWarning string
 	var readOnlyWorktreeErr error
 	if !request.remoteSource {
-		readOnlyWorktreePath, readOnlyWorktreeErr = maybeAllocateDispatchReadOnlyWorktree(ctx, store, request, repo.FullName(), record.CheckoutPath, jobID)
+		readOnlyWorktreePath, readOnlyWorktreeFetchWarning, readOnlyWorktreeErr = maybeAllocateDispatchReadOnlyWorktree(ctx, store, request, repo.FullName(), record.CheckoutPath, jobID)
 	}
 	if !request.remoteSource && dispatchReadOnlyWorktreeEligible(request) {
 		kind := "read-only ask"
@@ -1281,6 +1287,9 @@ func dispatchLocalAgentJob(ctx context.Context, store *db.Store, request localAg
 	// events carry a JobID foreign key. Allocation failures returned before enqueue.
 	if readOnlyWorktreePath != "" {
 		_ = store.AddJobEvent(ctx, db.JobEvent{JobID: job.ID, Kind: "readonly_worktree_allocated", Message: fmt.Sprintf("read-only worktree %s allocated at dispatch (#739); job keyed worktree:<path> to run beside same-repo seats", readOnlyWorktreePath)})
+		if readOnlyWorktreeFetchWarning != "" {
+			_ = store.AddJobEvent(ctx, db.JobEvent{JobID: job.ID, Kind: "readonly_worktree_fetch_fallback", Message: readOnlyWorktreeFetchWarning})
+		}
 	}
 	if overrideRuntime == "" {
 		effectiveAgent = scopeRegisteredFreshRefForJob(effectiveAgent, job.ID)
@@ -1717,28 +1726,32 @@ func prepareLocalReviewTask(ctx context.Context, store *db.Store, repo github.Re
 				}
 			}
 			if !request.remoteSource && strings.TrimSpace(task.WorktreePath) != "" {
-				head, headErr := jobGitClient(task.WorktreePath, localDispatchJobRunner(request)).HeadSHA(ctx)
-				if headErr != nil {
-					return localAgentDispatchRequest{}, headErr
-				}
-				if head != request.HeadSHA {
-					// #1530: the disk-HEAD comparison was a proxy for "same unit of
-					// work", but the engine advances and deletes worktrees
-					// independently of the task row — a fix-worktree leg pushes the
-					// branch from an independent clone and leaves the registered
-					// checkout legitimately behind. A review never reads this
-					// checkout (it runs in its own exact-head read-only worktree),
-					// so the task owning (repo, branch) IS the same unit of work:
-					// bind attribution to it and record the divergence, rather
-					// than minting a review-pr-* identity the merge gate cannot
-					// attribute to any implement job. This rebind affects review
-					// attribution ONLY: every implement path that consumes
-					// task.WorktreePath re-validates the checkout independently
-					// (the daemon pre-flight "checkout head is ..." guard
-					// deferred by the checkout-contention classifier).
-					request.ReviewTaskHeadDivergence = fmt.Sprintf(
-						"review rebound to PR %s owning branch %s although its registered checkout HEAD %s differs from the requested head %s (#1530); the review runs in an exact-head read-only worktree, so the rebind affects attribution only",
-						task.ID, request.Branch, head, request.HeadSHA)
+				if _, statErr := os.Stat(task.WorktreePath); statErr == nil {
+					head, headErr := jobGitClient(task.WorktreePath, localDispatchJobRunner(request)).HeadSHA(ctx)
+					if headErr != nil && !errors.Is(headErr, os.ErrNotExist) {
+						return localAgentDispatchRequest{}, headErr
+					}
+					if headErr == nil && head != request.HeadSHA {
+						// #1530: the disk-HEAD comparison was a proxy for "same unit of
+						// work", but the engine advances and deletes worktrees
+						// independently of the task row — a fix-worktree leg pushes the
+						// branch from an independent clone and leaves the registered
+						// checkout legitimately behind. A review never reads this
+						// checkout (it runs in its own exact-head read-only worktree),
+						// so the task owning (repo, branch) IS the same unit of work:
+						// bind attribution to it and record the divergence, rather
+						// than minting a review-pr-* identity the merge gate cannot
+						// attribute to any implement job. This rebind affects review
+						// attribution ONLY: every implement path that consumes
+						// task.WorktreePath re-validates the checkout independently
+						// (the daemon pre-flight "checkout head is ..." guard
+						// deferred by the checkout-contention classifier).
+						request.ReviewTaskHeadDivergence = fmt.Sprintf(
+							"review rebound to PR %s owning branch %s although its registered checkout HEAD %s differs from the requested head %s (#1530); the review runs in an exact-head read-only worktree, so the rebind affects attribution only",
+							task.ID, request.Branch, head, request.HeadSHA)
+					}
+				} else if !errors.Is(statErr, os.ErrNotExist) {
+					return localAgentDispatchRequest{}, statErr
 				}
 			}
 			request.TaskID = task.ID
@@ -1958,40 +1971,67 @@ func dispatchReadOnlyWorktreeEligible(request localAgentDispatchRequest) bool {
 // workflow.AllocateReadOnlyWorktree primitive, holding the checkout mutation
 // lock. Both callers fail closed. Review additionally retries after fetching the
 // PR ref for a cold checkout.
-func maybeAllocateDispatchReadOnlyWorktree(ctx context.Context, store *db.Store, request localAgentDispatchRequest, repo string, checkout string, jobID string) (string, error) {
+func maybeAllocateDispatchReadOnlyWorktree(ctx context.Context, store *db.Store, request localAgentDispatchRequest, repo string, checkout string, jobID string) (string, string, error) {
 	if !dispatchReadOnlyWorktreeEligible(request) {
-		return "", nil
+		return "", "", nil
 	}
 	if strings.TrimSpace(checkout) == "" {
-		return "", nil
+		return "", "", nil
 	}
 	paths, err := pathsFromFlag(request.Home)
 	if err != nil {
-		return "", err
-	}
-	baseRef := ""
-	if strings.TrimSpace(request.Action) == "review" {
-		baseRef = strings.TrimSpace(request.HeadSHA)
-		if baseRef == "" {
-			return "", errors.New("review read-only worktree requires a head SHA")
-		}
+		return "", "", err
 	}
 	git := jobGitClient(checkout, localDispatchJobRunner(request))
-	path, err := allocateDispatchReadOnlyWorktree(ctx, store, paths.Home, repo, checkout, jobID, "readonly-seat", 0, baseRef, workflow.ReadOnlyWorktreeDispatchLockWaitBudget, git)
+	baseRef := ""
+	fetchWarning := ""
+	switch strings.TrimSpace(request.Action) {
+	case "review":
+		baseRef = strings.TrimSpace(request.HeadSHA)
+		if baseRef == "" {
+			return "", "", errors.New("review read-only worktree requires a head SHA")
+		}
+	case "ask":
+		if fetchErr := fetchDispatchAskRemote(ctx, git); fetchErr != nil {
+			fetchWarning = fmt.Sprintf("ask read-only worktree fetch failed (%v); using local checkout commit", fetchErr)
+		} else {
+			baseRef = resolveFetchedAskBaseRef(ctx, git)
+		}
+	}
+	seatSegment := workflow.ReadOnlySeatSegment(jobID)
+	path, err := allocateDispatchReadOnlyWorktree(ctx, store, paths.Home, repo, checkout, jobID, seatSegment, 0, baseRef, workflow.ReadOnlyWorktreeDispatchLockWaitBudget, git)
 	if err == nil || strings.TrimSpace(request.Action) != "review" {
-		return path, err
+		return path, fetchWarning, err
 	}
 	// A cold checkout may not have the PR commit object even though the forge
 	// supplied its SHA. Preserve the existing pull/<n>/head fetch fallback before
 	// refusing the dispatch.
 	if fetchErr := fetchDispatchReviewPullRequest(ctx, git, request.PullRequest); fetchErr != nil {
-		return "", fmt.Errorf("allocate review worktree: %w; fetch PR ref: %v", err, fetchErr)
+		return "", "", fmt.Errorf("allocate review worktree: %w; fetch PR ref: %v", err, fetchErr)
 	}
-	path, retryErr := allocateDispatchReadOnlyWorktree(ctx, store, paths.Home, repo, checkout, jobID, "readonly-seat", 0, baseRef, workflow.ReadOnlyWorktreeDispatchLockWaitBudget, git)
+	path, retryErr := allocateDispatchReadOnlyWorktree(ctx, store, paths.Home, repo, checkout, jobID, seatSegment, 0, baseRef, workflow.ReadOnlyWorktreeDispatchLockWaitBudget, git)
 	if retryErr != nil {
-		return "", fmt.Errorf("allocate review worktree after fetch: %w", retryErr)
+		return "", "", fmt.Errorf("allocate review worktree after fetch: %w", retryErr)
 	}
-	return path, nil
+	return path, "", nil
+}
+
+// resolveFetchedAskBaseRef picks the freshly fetched remote-tracking tip for a
+// read-only ask worktree (#1249, #1456), preferring origin's default branch and
+// falling back to origin/<current-branch>, or empty (local HEAD) if neither
+// remote ref exists.
+func resolveFetchedAskBaseRef(ctx context.Context, git gitutil.Client) string {
+	if branch, err := git.RemoteDefaultBranch(ctx); err == nil && strings.TrimSpace(branch) != "" {
+		if sha, err := git.RevParse(ctx, "origin/"+strings.TrimSpace(branch)); err == nil && strings.TrimSpace(sha) != "" {
+			return strings.TrimSpace(sha)
+		}
+	}
+	if branch, err := git.CurrentBranch(ctx); err == nil && strings.TrimSpace(branch) != "" {
+		if sha, err := git.RevParse(ctx, "origin/"+strings.TrimSpace(branch)); err == nil && strings.TrimSpace(sha) != "" {
+			return strings.TrimSpace(sha)
+		}
+	}
+	return ""
 }
 
 func reviewReadOnlyWorktreeCapacity(home string) error {

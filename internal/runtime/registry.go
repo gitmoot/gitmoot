@@ -261,17 +261,26 @@ func withoutRetiredCapabilities(capabilities []string) []string {
 	return out
 }
 
-func validateRuntimeCapabilities(capabilities []string) error {
+// ValidateCapabilities rejects any capability outside runtimeCapabilities.
+func ValidateCapabilities(capabilities []string) error {
 	allowed := map[string]bool{}
 	for _, c := range runtimeCapabilities() {
 		allowed[c] = true
 	}
 	for _, c := range capabilities {
-		if !allowed[strings.TrimSpace(c)] {
+		trimmed := strings.TrimSpace(c)
+		if !allowed[trimmed] {
 			valid := append([]string(nil), runtimeCapabilities()...)
 			sort.Strings(valid)
-			return fmt.Errorf("unsupported capability %q; use %s", strings.TrimSpace(c), strings.Join(valid, ", "))
+			if strings.Contains(trimmed, ",") {
+				return fmt.Errorf("unsupported capability %q (repeat --capability for multiple values); use %s", trimmed, strings.Join(valid, ", "))
+			}
+			return fmt.Errorf("unsupported capability %q; use %s", trimmed, strings.Join(valid, ", "))
 		}
 	}
 	return nil
+}
+
+func validateRuntimeCapabilities(capabilities []string) error {
+	return ValidateCapabilities(capabilities)
 }

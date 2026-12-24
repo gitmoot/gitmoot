@@ -17,6 +17,7 @@ type Command struct {
 
 type parsedCommentCommand struct {
 	command Command
+	line    string
 	err     error
 }
 
@@ -94,7 +95,7 @@ func parseCommentCommands(input commentCommandInput, parse func(string) (Command
 		}
 		command, ok := parse(line.text)
 		if !ok {
-			commands = append(commands, parsedCommentCommand{err: malformedCommentCommand(line.text)})
+			commands = append(commands, parsedCommentCommand{line: line.text, err: malformedCommentCommand(line.text)})
 			continue
 		}
 		commands = append(commands, parsedCommentCommand{command: command})

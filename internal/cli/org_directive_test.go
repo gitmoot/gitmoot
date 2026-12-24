@@ -882,3 +882,127 @@ func TestOrgDirectiveNudgeClaimRefusesTerminatedObligation(t *testing.T) {
 		}
 	}
 }
+
+func TestOrgDirectiveReceiptReportsStandingTerminalReceipt(t *testing.T) {
+	home := directiveTestHome(t)
+	t.Setenv("GITMOOT_ORG_ROLE", "owner")
+	var stdout, stderr bytes.Buffer
+	if code := runMessage([]string{"directive", "send", "--home", home, "--to", "worker", "--campaign", "release/receipt-conflict", "do work"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("send code=%d err=%q", code, stderr.String())
+	}
+	directiveID := strings.Fields(stdout.String())[2]
+
+	// Cancel first as owner.
+	stdout.Reset()
+	stderr.Reset()
+	if code := runMessage([]string{"directive", "cancel", directiveID, "--home", home, "--role", "owner"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("cancel code=%d err=%q", code, stderr.String())
+	}
+
+	// Worker attempts done: blocked by earlier cancel receipt, must NOT print completion.
+	stdout.Reset()
+	stderr.Reset()
+	code := runMessage([]string{"directive", "done", directiveID, "--home", home, "--role", "worker"}, &stdout, &stderr)
+	if code == 0 {
+		t.Fatalf("done after cancel exit=0, want non-zero; stdout=%q stderr=%q", stdout.String(), stderr.String())
+	}
+	if strings.Contains(stdout.String(), "completed directive") {
+		t.Fatalf("done after cancel printed completion: stdout=%q", stdout.String())
+	}
+	if !strings.Contains(stderr.String(), "cancel receipt") || !strings.Contains(stderr.String(), "no done receipt recorded") {
+		t.Fatalf("done after cancel stderr=%q, want standing cancel receipt message", stderr.String())
+	}
+
+	// Repeating the same receipt (cancel again) stays exit 0.
+	stdout.Reset()
+	stderr.Reset()
+	if code := runMessage([]string{"directive", "cancel", directiveID, "--home", home, "--role", "owner"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("repeat cancel exit=%d, want 0; stderr=%q", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "already has a cancel receipt") {
+		t.Fatalf("repeat cancel stdout=%q, want already-has-cancel notice", stdout.String())
+	}
+
+	// Control: normal done succeeds and prints completion; repeating done stays exit 0.
+	stdout.Reset()
+	stderr.Reset()
+	if code := runMessage([]string{"directive", "send", "--home", home, "--to", "worker", "--campaign", "release/receipt-ok", "do work 2"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("second send code=%d err=%q", code, stderr.String())
+	}
+	secondID := strings.Fields(stdout.String())[2]
+	stdout.Reset()
+	stderr.Reset()
+	if code := runMessage([]string{"directive", "ack", secondID, "--home", home, "--role", "worker"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("ack exit=%d err=%q", code, stderr.String())
+	}
+	stdout.Reset()
+	if code := runMessage([]string{"directive", "done", secondID, "--home", home, "--role", "worker"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("normal done exit=%d err=%q", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "completed directive") {
+		t.Fatalf("normal done stdout=%q, want completed directive", stdout.String())
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := runMessage([]string{"directive", "done", secondID, "--home", home, "--role", "worker"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("repeat done exit=%d, want 0; stderr=%q", code, stderr.String())
+	}
+	if code := runMessage([]string{"directive", "ack", secondID, "--home", home, "--role", "worker"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("repeat ack after done exit=%d, want 0; stderr=%q", code, stderr.String())
+	}
+}
+
+func TestOrgDirectiveSendDoneTTLFlag(t *testing.T) {
+	home := directiveTestHome(t)
+	t.Setenv("GITMOOT_ORG_ROLE", "owner")
+
+	sendAndID := func(extra ...string) int64 {
+		t.Helper()
+		var stdout, stderr bytes.Buffer
+		args := append([]string{"directive", "send", "--home", home, "--to", "worker", "--campaign", "release/done-ttl"}, extra...)
+		args = append(args, "task body")
+		if code := runMessage(args, &stdout, &stderr); code != 0 {
+			t.Fatalf("send(%v) code=%d stderr=%q", extra, code, stderr.String())
+		}
+		id, err := strconv.ParseInt(strings.Fields(stdout.String())[2], 10, 64)
+		if err != nil {
+			t.Fatalf("parse directive id from %q: %v", stdout.String(), err)
+		}
+		return id
+	}
+
+	zeroID := sendAndID("--done-ttl", "0s")
+	twoHourID := sendAndID("--done-ttl", "2h")
+	defaultID := sendAndID()
+
+	store, err := dbtest.Open(t, config.PathsForHome(home).Database)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+	open, err := store.ListOpenOrgDirectiveObligations(context.Background(), 50)
+	if err != nil {
+		t.Fatalf("ListOpenOrgDirectiveObligations: %v", err)
+	}
+	ttlByID := map[int64]int64{}
+	for _, item := range open {
+		ttlByID[item.ID] = item.DoneTTLOverrideSeconds
+	}
+	if got, ok := ttlByID[zeroID]; !ok || got != 0 {
+		t.Fatalf("directive %d (--done-ttl 0s) DoneTTLSeconds = (%d, %v), want (0, true)", zeroID, got, ok)
+	}
+	if got, ok := ttlByID[twoHourID]; !ok || got != 7200 {
+		t.Fatalf("directive %d (--done-ttl 2h) DoneTTLSeconds = (%d, %v), want (7200, true)", twoHourID, got, ok)
+	}
+	if got, ok := ttlByID[defaultID]; !ok || got != -1 {
+		t.Fatalf("directive %d (default) DoneTTLSeconds = (%d, %v), want (-1, true)", defaultID, got, ok)
+	}
+
+	// Invalid values are refused with exit 2.
+	for _, bad := range []string{"-5m", "500ms", "notaduration"} {
+		var stdout, stderr bytes.Buffer
+		if code := runMessage([]string{"directive", "send", "--home", home, "--to", "worker", "--done-ttl", bad, "body"}, &stdout, &stderr); code != 2 {
+			t.Fatalf("send --done-ttl %q exit=%d, want 2; stderr=%q", bad, code, stderr.String())
+		}
+	}
+}

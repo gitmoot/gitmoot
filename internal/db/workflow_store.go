@@ -483,6 +483,32 @@ SELECT EXISTS(
 	return exists, err
 }
 
+// FindOrgDirectiveReceipt returns the first recorded receipt matching any of
+// kinds in order, along with its workflow_notes row ID.
+func (s *Store) FindOrgDirectiveReceipt(
+	ctx context.Context,
+	workflowID string,
+	directiveID int64,
+	kinds []string,
+) (kind string, noteID int64, found bool, err error) {
+	for _, candidate := range kinds {
+		prefix := fmt.Sprintf("[org:directive-%s id=%d ", candidate, directiveID)
+		var id int64
+		err := s.db.QueryRowContext(ctx, `
+SELECT id FROM workflow_notes
+WHERE workflow_id = ? AND substr(body, 1, length(?)) = ?
+ORDER BY id ASC
+LIMIT 1`, workflowID, prefix, prefix).Scan(&id)
+		if err == nil {
+			return candidate, id, true, nil
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return "", 0, false, err
+		}
+	}
+	return "", 0, false, nil
+}
+
 // InsertWorkflowNoteWithMeta atomically appends a note and updates the
 // workflow's coordinator handoff metadata with the values from this note.
 func (s *Store) InsertWorkflowNoteWithMeta(ctx context.Context, note WorkflowNote, meta WorkflowMeta) (WorkflowNote, error) {

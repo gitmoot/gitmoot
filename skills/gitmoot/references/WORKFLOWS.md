@@ -517,9 +517,11 @@ a comment or another table never turns it off.
    it lands, such as a merge queue or a merge train. The name in
    `[repos."owner/repo".review]` matches in any capitalization, for this and
    every other review setting. When a file has two spellings, the exact one
-   wins, except that `level`, `background_paths`, `later_rounds_model` and
-   `remote_provider` with `remote_router_prefer` are refused when the two
-   disagree. For the carry, a `false` wins over a `true`, whether under another
+   wins, except that `level`, `background_paths`, `later_rounds_model`,
+   `remote_provider` with `remote_router_prefer`, and `message_filter` are
+   refused when the two disagree, `private_evidence = "refuse"` in any
+   spelling applies, and `judge_withheld_paths` from all spellings are
+   combined. For the carry, a `false` wins over a `true`, whether under another
    capitalization of the name, earlier in the same section, or in a
    repository's section against the global `true`. The carry is off for
    every repository while the review config has any invalid declaration (a

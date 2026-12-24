@@ -251,3 +251,74 @@ func TestFollowRenamedOrgSeatsPersistsObservedSessionLocalFile(t *testing.T) {
 		}
 	}
 }
+
+func TestOrgSeatFollowsRenamedAgentWhenOldNameReused3028(t *testing.T) {
+	const (
+		origPane    = "w1:p2"
+		origSession = "/root/.omp/agent/sessions/orig.jsonl"
+		newPane     = "w1:p3"
+		newSession  = "/root/.omp/agent/sessions/impostor.jsonl"
+	)
+	ctx := context.Background()
+	at := time.Date(2026, 12, 10, 6, 0, 0, 0, time.UTC)
+
+	t.Run("follows rename when another agent reuses old name before next tick", func(t *testing.T) {
+		home, store, paths := orgSeatRenameStore(t)
+		runOrgSeatTick(ctx, t, store, home, seatTick{
+			binding: org.PaneBinding{PaneID: origPane, AgentName: "worker", Session: origSession},
+			agents:  []org.LiveAgent{{Name: "worker", PaneID: origPane, Session: origSession}},
+		}, at)
+		// Before the next tick, origPane is renamed to "workbench" and a new
+		// agent in newPane takes the old name "worker".
+		runOrgSeatTick(ctx, t, store, home, seatTick{
+			binding: org.PaneBinding{PaneID: newPane, AgentName: "worker", Session: newSession},
+			agents: []org.LiveAgent{
+				{Name: "workbench", PaneID: origPane, Session: origSession},
+				{Name: "worker", PaneID: newPane, Session: newSession},
+			},
+		}, at.Add(time.Minute))
+
+		cfg, err := config.LoadOrg(paths)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if role, _ := cfg.Role("worker"); role.Pane != "agent:workbench" {
+			t.Fatalf("worker binding = %q, want %q", role.Pane, "agent:workbench")
+		}
+		ident, found, err := store.GetOrgSeatAgentIdentity(ctx, "worker")
+		if err != nil || !found {
+			t.Fatalf("GetOrgSeatAgentIdentity() = %+v, %v, %v", ident, found, err)
+		}
+		if ident.PaneID != origPane || ident.Session != origSession || ident.AgentName != "workbench" {
+			t.Fatalf("recorded identity = %+v, want agent=workbench pane=%s session=%s", ident, origPane, origSession)
+		}
+	})
+
+	t.Run("records new agent when original identity is gone", func(t *testing.T) {
+		home, store, paths := orgSeatRenameStore(t)
+		runOrgSeatTick(ctx, t, store, home, seatTick{
+			binding: org.PaneBinding{PaneID: origPane, AgentName: "worker", Session: origSession},
+			agents:  []org.LiveAgent{{Name: "worker", PaneID: origPane, Session: origSession}},
+		}, at)
+		// Original agent is gone; a replacement agent runs under "worker".
+		runOrgSeatTick(ctx, t, store, home, seatTick{
+			binding: org.PaneBinding{PaneID: newPane, AgentName: "worker", Session: newSession},
+			agents:  []org.LiveAgent{{Name: "worker", PaneID: newPane, Session: newSession}},
+		}, at.Add(time.Minute))
+
+		cfg, err := config.LoadOrg(paths)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if role, _ := cfg.Role("worker"); role.Pane != "agent:worker" {
+			t.Fatalf("worker binding = %q, want %q", role.Pane, "agent:worker")
+		}
+		ident, found, err := store.GetOrgSeatAgentIdentity(ctx, "worker")
+		if err != nil || !found {
+			t.Fatalf("GetOrgSeatAgentIdentity() = %+v, %v, %v", ident, found, err)
+		}
+		if ident.PaneID != newPane || ident.Session != newSession || ident.AgentName != "worker" {
+			t.Fatalf("recorded identity = %+v, want agent=worker pane=%s session=%s", ident, newPane, newSession)
+		}
+	})
+}

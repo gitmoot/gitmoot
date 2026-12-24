@@ -6,12 +6,16 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/gitmoot/gitmoot/internal/execbackend"
+	gitutil "github.com/gitmoot/gitmoot/internal/git"
 	"github.com/gitmoot/gitmoot/internal/github"
 	"github.com/gitmoot/gitmoot/internal/runtime"
+	"github.com/gitmoot/gitmoot/internal/subprocess"
 	"github.com/gitmoot/gitmoot/internal/workflow"
 )
 
@@ -171,4 +175,52 @@ func TestClassifyOperationalBlockerNetworkOutage(t *testing.T) {
 			t.Fatalf("classify = %+v, want no retryable class for sandbox lifetime expiry", got)
 		}
 	})
+}
+
+func TestDirtyCheckoutNamesFilesAndSuggestsStashing1238(t *testing.T) {
+	ctx := context.Background()
+	repoDir := t.TempDir()
+	runGit(t, repoDir, "init")
+	runGit(t, repoDir, "config", "user.email", "gitmoot@example.com")
+	runGit(t, repoDir, "config", "user.name", "Gitmoot")
+	writeFile(t, filepath.Join(repoDir, "README.md"), "base\n")
+	runGit(t, repoDir, "add", "README.md")
+	runGit(t, repoDir, "commit", "-m", "init")
+	head, err := (gitutil.NewHostClient(repoDir)).HeadSHA(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i <= 12; i++ {
+		writeFile(t, filepath.Join(repoDir, fmt.Sprintf("dirty-%02d.txt", i)), "uncommitted\n")
+	}
+
+	worker := defaultJobWorker(daemonWorkerStore(t), io.Discard, t.TempDir())
+	err = worker.validateReviewCheckoutForRunner(ctx, workflow.JobPayload{
+		PullRequest: 1238,
+		HeadSHA:     head,
+	}, repoDir, subprocess.ExecRunner{})
+	if err == nil {
+		t.Fatal("validateReviewCheckoutForRunner accepted dirty checkout")
+	}
+	for _, want := range []string{"has uncommitted changes", "dirty-01.txt", "dirty-10.txt", "and 2 more"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("dirty checkout error = %q, want %q", err.Error(), want)
+		}
+	}
+	if strings.Contains(err.Error(), "dirty-11.txt") || strings.Contains(err.Error(), "dirty-12.txt") {
+		t.Fatalf("dirty checkout error = %q, must cap file list at 10", err.Error())
+	}
+
+	kind, action := classifyCheckoutContention(err)
+	if kind != checkoutContentionDirty {
+		t.Fatalf("kind = %v, want checkoutContentionDirty", kind)
+	}
+	if strings.Contains(action, "git checkout -- .") {
+		t.Fatalf("suggested_action must not recommend destructive discard: %q", action)
+	}
+	for _, want := range []string{"dirty-01.txt", "and 2 more", "inspect", "stash"} {
+		if !strings.Contains(action, want) {
+			t.Fatalf("suggested_action = %q, want %q", action, want)
+		}
+	}
 }

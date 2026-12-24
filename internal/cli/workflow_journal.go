@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -644,6 +645,9 @@ func printCampaignNote(stdout io.Writer, note campaignNoteJSON) {
 
 // addCampaignNote saves a note on a campaign that exists.
 func addCampaignNote(ctx context.Context, store *db.Store, note db.WorkflowNote, meta db.WorkflowMeta) (db.WorkflowNote, error) {
+	if err := workflowpkg.ValidateTypedNoteBody(note.Body); err != nil {
+		return db.WorkflowNote{}, err
+	}
 	exists, err := store.WorkflowExists(ctx, note.WorkflowID)
 	if err != nil {
 		return db.WorkflowNote{}, err
@@ -696,16 +700,17 @@ func runWorkflowNote(args []string, stdout, stderr io.Writer) int {
 	if refuseFlagLikeText("note add", body, stderr) {
 		return 2
 	}
+	if err := workflowpkg.ValidateTypedNoteBody(body); err != nil {
+		fmt.Fprintf(stderr, "note add: %v\n", err)
+		return 2
+	}
 	if err := fs.Parse(args[2:]); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
 		}
 		return 2
 	}
-	if fs.NArg() != 0 || len(*author) > workflowNoteAuthorMax {
-		fmt.Fprintf(stderr, "note add accepts one campaign and body; author must be at most %d bytes\n", workflowNoteAuthorMax)
-		return 2
-	}
+	authorSet := false
 	summarySet := false
 	statusSet := false
 	paneSet := false
@@ -713,6 +718,8 @@ func runWorkflowNote(args []string, stdout, stderr io.Writer) int {
 	workdirSet := false
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
+		case "author":
+			authorSet = true
 		case "summary":
 			summarySet = true
 		case "status":
@@ -725,6 +732,16 @@ func runWorkflowNote(args []string, stdout, stderr io.Writer) int {
 			workdirSet = true
 		}
 	})
+	if !authorSet {
+		*author = strings.TrimSpace(os.Getenv("GITMOOT_ORG_ROLE"))
+	}
+	if fs.NArg() != 0 || len(*author) > workflowNoteAuthorMax {
+		fmt.Fprintf(stderr, "note add accepts one campaign and body; author must be at most %d bytes\n", workflowNoteAuthorMax)
+		return 2
+	}
+	if strings.TrimSpace(*author) == "" {
+		fmt.Fprintln(stderr, "note add: warning: writing note with empty author; pass --author or set GITMOOT_ORG_ROLE")
+	}
 	if handled, code := withHubClient(*home, "", "note add", stderr, func(ctx context.Context, client *hubclient.Client, role string) error {
 		if summarySet || statusSet || paneSet || sessionSet || workdirSet {
 			return errors.New("--summary, --status, --pane, --session and --workdir are not available through the hub")

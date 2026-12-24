@@ -92,11 +92,11 @@ func (c Client) AddWorktree(ctx context.Context, branch string, path string, bas
 	if err != nil {
 		return err
 	}
-	args := []string{"worktree", "add", "-b", branch, path}
-	if strings.TrimSpace(base) != "" {
-		args = append(args, base)
+	base = strings.TrimSpace(base)
+	if err := validateRef(base); err != nil {
+		return err
 	}
-	_, err = c.run(ctx, args...)
+	_, err = c.run(ctx, "worktree", "add", "-b", branch, path, base)
 	return err
 }
 

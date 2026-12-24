@@ -10,6 +10,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/gitmoot/gitmoot/internal/config"
 	"github.com/gitmoot/gitmoot/internal/db"
@@ -41,7 +42,7 @@ func runOrgDirective(args []string, stdout, stderr io.Writer) int {
 
 func printOrgDirectiveUsage(w io.Writer) {
 	fmt.Fprintln(w, "Usage:")
-	fmt.Fprintln(w, "  gitmoot message directive send --to ROLE [--campaign LABEL] [--role ROLE] [--json] [--home DIR] (--stdin | -F FILE | TEXT)")
+	fmt.Fprintln(w, "  gitmoot message directive send --to ROLE [--campaign LABEL] [--role ROLE] [--done-ttl DURATION] [--json] [--home DIR] (--stdin | -F FILE | TEXT)")
 	fmt.Fprintln(w, "  gitmoot message directive ack ID [--role ROLE] [--json] [--home DIR]")
 	fmt.Fprintln(w, "  gitmoot message directive cancel ID [--role ROLE] [--json] [--home DIR]")
 	fmt.Fprintln(w, "  gitmoot message directive done ID [--role ROLE] [--json] [--home DIR]")
@@ -61,6 +62,7 @@ func runOrgDirectiveSend(args []string, stdout, stderr io.Writer) int {
 	toFlag := fs.String("to", "", "descendant organization role receiving the directive")
 	workflowID := fs.String("campaign", "", "campaign label for the directive note")
 	roleFlag := fs.String("role", "", "acting issuer role")
+	doneTTLFlag := fs.String("done-ttl", "", "per-directive completion nudge TTL duration (e.g. 0s to disable, 2h to override)")
 	jsonOutput := fs.Bool("json", false, "JSON output")
 	stdin := fs.Bool("stdin", false, "read directive body from stdin")
 	file := fs.String("F", "", "read directive body from file")
@@ -119,12 +121,32 @@ func runOrgDirectiveSend(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "message directive send: body must produce a note of at most %d bytes\n", workflowNoteBodyMax)
 		return 2
 	}
+	doneTTLSet := false
+	var doneTTLSeconds int64
+	if raw := strings.TrimSpace(*doneTTLFlag); raw != "" {
+		parsed, err := time.ParseDuration(raw)
+		if err != nil {
+			fmt.Fprintf(stderr, "message directive send: invalid --done-ttl %q: %v\n", raw, err)
+			return 2
+		}
+		if parsed < 0 {
+			fmt.Fprintln(stderr, "message directive send: --done-ttl must not be negative")
+			return 2
+		}
+		if parsed > 0 && parsed < time.Second {
+			fmt.Fprintln(stderr, "message directive send: --done-ttl must be 0 or at least 1s")
+			return 2
+		}
+		doneTTLSet = true
+		doneTTLSeconds = int64(parsed / time.Second)
+	}
 	var note db.WorkflowNote
 	if err := withStore(*home, func(store *db.Store) error {
 		var err error
 		note, err = store.InsertWorkflowNote(context.Background(), db.WorkflowNote{
 			WorkflowID: label, Author: from, Body: noteBody,
 			AddressedTarget: to, AddressedWakeKind: db.WakeOutboxKindDirective,
+			DirectiveDoneTTLSeconds: doneTTLSeconds, DirectiveDoneTTLSet: doneTTLSet,
 		})
 		return err
 	}); err != nil {
@@ -214,6 +236,9 @@ func runOrgDirectiveReceipt(kind string, args []string, stdout, stderr io.Writer
 	}
 	var workflowID string
 	var issuer string
+	var inserted bool
+	var standingKind string
+	var standingNoteID int64
 	if err := withStore(*home, func(store *db.Store) error {
 		ctx := context.Background()
 		target, err := store.GetWorkflowNote(ctx, directiveID)
@@ -265,17 +290,51 @@ func runOrgDirectiveReceipt(kind string, args []string, stdout, stderr io.Writer
 		if body == "" {
 			return errors.New("could not format directive receipt")
 		}
-		_, err = store.InsertOrgDirectiveReceipt(ctx, db.WorkflowNote{
+		inserted, err = store.InsertOrgDirectiveReceipt(ctx, db.WorkflowNote{
 			WorkflowID: target.WorkflowID, Author: by, Body: body, Repo: target.Repo,
 		}, directiveID, kind)
 		workflowID = target.WorkflowID
-		return err
+		if err != nil {
+			return err
+		}
+		if !inserted {
+			// The own kind first: repeating a receipt is not an error, even
+			// when a later one of another kind stands beside it.
+			searchKinds := []string{kind, "done", "cancel"}
+			var found bool
+			standingKind, standingNoteID, found, err = store.FindOrgDirectiveReceipt(ctx, target.WorkflowID, directiveID, searchKinds)
+			if err != nil {
+				return err
+			}
+			if !found {
+				standingKind = kind
+			}
+		}
+		return nil
 	}); err != nil {
 		fmt.Fprintf(stderr, "message directive %s: %v\n", kind, err)
 		return 1
 	}
+	// A done directive needs no ack anymore, so a late ack is not an error.
+	lateAck := kind == "ack" && standingKind == "done"
+	if !inserted && standingKind != kind && !lateAck {
+		if standingNoteID > 0 {
+			fmt.Fprintf(stderr, "message directive %s: directive %d already has a %s receipt (entry %d); no %s receipt recorded\n", kind, directiveID, standingKind, standingNoteID, kind)
+		} else {
+			fmt.Fprintf(stderr, "message directive %s: directive %d already has a %s receipt; no %s receipt recorded\n", kind, directiveID, standingKind, kind)
+		}
+		return 1
+	}
 	if *jsonOutput {
 		return writeMessageResult(*home, directiveID, issuer, stdout, stderr)
+	}
+	if !inserted {
+		if standingNoteID > 0 {
+			fmt.Fprintf(stdout, "directive %d already has a %s receipt (entry %d); no new %s receipt recorded\n", directiveID, standingKind, standingNoteID, kind)
+		} else {
+			fmt.Fprintf(stdout, "directive %d already has a %s receipt; no new %s receipt recorded\n", directiveID, standingKind, kind)
+		}
+		return 0
 	}
 	fmt.Fprintf(stdout, "%s directive %d in campaign %s\n", orgDirectiveReceiptPastTense(kind), directiveID, workflowID)
 	return 0

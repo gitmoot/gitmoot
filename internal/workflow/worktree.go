@@ -530,13 +530,24 @@ func ValidateDelegationCleanupTarget(home, jobID, jobType string, payload JobPay
 	return fmt.Errorf("cleanup path %q does not match the job's derived managed path", path)
 }
 
+// ReadOnlySeatSegment returns the unique leaf path segment for a job's
+// read-only worktree so git's flat .git/worktrees/<basename> registry cannot
+// cross-link distinct jobs through recycled integer suffixes (#1596).
+func ReadOnlySeatSegment(jobID string) string {
+	jobID = strings.TrimSpace(jobID)
+	if jobID == "" {
+		return "readonly-seat"
+	}
+	return "readonly-seat-" + jobID
+}
+
 // expectedDelegationCleanupPaths derives every managed path a cleanup owner may hold below root.
 func expectedDelegationCleanupPaths(root, jobID, jobType string, payload JobPayload) ([]string, error) {
 	// Match isReadOnlyDelegationWorktree's precedence: the explicit marker is a
 	// top-level dispatch/pool allocation even if legacy payload metadata
 	// also carries a DelegationID.
 	if payload.ReadOnlyWorktree {
-		segments := []string{"readonly-seat", "pool-isolation"}
+		segments := []string{ReadOnlySeatSegment(jobID), "readonly-seat", "pool-isolation"}
 		paths := make([]string, 0, len(segments))
 		for _, segment := range segments {
 			path, err := delegationWorktreePathUnder(root, payload.Repo, jobID, segment, 0)

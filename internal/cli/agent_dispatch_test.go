@@ -1719,3 +1719,89 @@ func TestAgentReviewJSONStillBypassesForAnUnexpressibleFlagAndNamesOnlyIt(t *tes
 	}
 	t.Fatalf("no router_bypassed event: %+v", events)
 }
+
+func TestAskReadOnlyWorktreeFetchesOriginAndFallsBackWithWarning1249(t *testing.T) {
+	ctx := context.Background()
+	origin := t.TempDir()
+	runGit(t, origin, "init", "--bare")
+
+	seed := t.TempDir()
+	runGit(t, seed, "clone", origin, ".")
+	runGit(t, seed, "config", "user.email", "gitmoot@example.com")
+	runGit(t, seed, "config", "user.name", "Gitmoot")
+	writeFile(t, filepath.Join(seed, "README.md"), "v1\n")
+	runGit(t, seed, "add", "README.md")
+	runGit(t, seed, "commit", "-m", "v1")
+	runGit(t, seed, "branch", "-M", "main")
+	runGit(t, seed, "push", "-u", "origin", "main")
+	runGit(t, origin, "symbolic-ref", "HEAD", "refs/heads/main")
+
+	checkout := t.TempDir()
+	runGit(t, checkout, "clone", origin, ".")
+	staleHead, err := (gitutil.NewHostClient(checkout)).HeadSHA(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Advance origin/main without pulling in the registered checkout.
+	writeFile(t, filepath.Join(seed, "README.md"), "v2\n")
+	runGit(t, seed, "add", "README.md")
+	runGit(t, seed, "commit", "-m", "v2")
+	runGit(t, seed, "push", "origin", "main")
+	freshHead, err := (gitutil.NewHostClient(seed)).HeadSHA(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	home := t.TempDir()
+	store := openCLIJobStore(t, home)
+	defer store.Close()
+
+	t.Run("ask fetches origin and cuts from fresh remote tip", func(t *testing.T) {
+		path, warn, err := maybeAllocateDispatchReadOnlyWorktree(ctx, store, localAgentDispatchRequest{
+			Home:       home,
+			Action:     "ask",
+			Background: true,
+		}, "owner/repo", checkout, "ask-fresh-1249")
+		if err != nil {
+			t.Fatalf("maybeAllocateDispatchReadOnlyWorktree: %v", err)
+		}
+		if warn != "" {
+			t.Fatalf("unexpected fetch warning: %q", warn)
+		}
+		gotHead, err := (gitutil.NewHostClient(path)).HeadSHA(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if gotHead != freshHead {
+			t.Fatalf("ask worktree HEAD = %s, want fetched origin/main %s (stale local HEAD was %s)", gotHead, freshHead, staleHead)
+		}
+	})
+
+	t.Run("fetch failure falls back to local commit with warning", func(t *testing.T) {
+		origFetch := fetchDispatchAskRemote
+		fetchDispatchAskRemote = func(context.Context, gitutil.Client) error {
+			return errors.New("network unreachable")
+		}
+		defer func() { fetchDispatchAskRemote = origFetch }()
+
+		path, warn, err := maybeAllocateDispatchReadOnlyWorktree(ctx, store, localAgentDispatchRequest{
+			Home:       home,
+			Action:     "ask",
+			Background: true,
+		}, "owner/repo", checkout, "ask-fallback-1249")
+		if err != nil {
+			t.Fatalf("maybeAllocateDispatchReadOnlyWorktree on fetch failure: %v", err)
+		}
+		if !strings.Contains(warn, "network unreachable") {
+			t.Fatalf("fetch fallback warning = %q, want fetch error mentioned", warn)
+		}
+		gotHead, err := (gitutil.NewHostClient(path)).HeadSHA(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if gotHead != staleHead {
+			t.Fatalf("fallback ask worktree HEAD = %s, want local HEAD %s", gotHead, staleHead)
+		}
+	})
+}
