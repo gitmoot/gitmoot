@@ -1355,6 +1355,77 @@ func TestMergeGateAttributionGapEscalatesToTheSeatNotTheOwner(t *testing.T) {
 	}
 }
 
+// The attribution gap means no implementer is recorded, so the note goes to the
+// role that asked for the review, not to the deepest role whose scope matches.
+func TestMergeGateAttributionGapGoesToTheReviewRequester(t *testing.T) {
+	paths := config.PathsForHome(t.TempDir())
+	if err := config.Initialize(paths); err != nil {
+		t.Fatal(err)
+	}
+	content := config.DefaultConfig(paths) + `
+[org.roles."owner"]
+scope = ["*"]
+[org.roles."lead"]
+parent = "owner"
+scope = ["acme/*"]
+[org.roles."lead-pipe"]
+parent = "lead"
+scope = ["acme/*"]
+`
+	if err := os.WriteFile(paths.ConfigFile, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	store := daemonWorkerStore(t)
+	addReview := func(id, createdAt string, pullRequest int, role string) {
+		payload, err := json.Marshal(map[string]any{
+			"repo": "acme/tool", "pull_request": pullRequest, "acting_org_role": role,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.CreateJob(ctx, db.Job{ID: id, Agent: "reviewer", Type: "review", State: "succeeded", Payload: string(payload), CreatedAt: createdAt}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	addReview("review-1", "2026-12-25 08:00:00", 1, "lead")
+	addReview("review-2", "2026-12-25 08:00:00", 2, "agy")
+	// A review recorded from a session names who did it, not who asked.
+	addReview("review-3", "2026-12-25 08:00:00", 4, "lead")
+	addReview("session-review-4", "2026-12-25 09:00:00", 4, "lead-pipe")
+	addReview("session-review-5", "2026-12-25 09:00:00", 5, "lead")
+	reason, err := workflow.GateMissReason("review gate", workflow.ImplementerAttributionGapReason, "6ad9eed75402ee3d75b021d2e79ceef6e113ac44")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gate := daemonMergeGate{Store: store, Home: paths.Home}
+	for _, tc := range []struct {
+		name        string
+		pullRequest int
+		wantTo      string
+	}{
+		{name: "requester role", pullRequest: 1, wantTo: "lead"},
+		{name: "requester is not a role", pullRequest: 2, wantTo: "lead-pipe"},
+		{name: "no review", pullRequest: 3, wantTo: "lead-pipe"},
+		{name: "recorded review does not override the requester", pullRequest: 4, wantTo: "lead"},
+		{name: "recorded review alone names no requester", pullRequest: 5, wantTo: "lead-pipe"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			workflowID := fmt.Sprintf("wf-requester-%d", tc.pullRequest)
+			if err := gate.escalateMergeGateMiss(ctx, workflow.MergeRequest{Repo: "acme/tool", PullRequest: tc.pullRequest, WorkflowID: workflowID}, reason); err != nil {
+				t.Fatal(err)
+			}
+			notes, err := store.ListWorkflowNotes(ctx, workflowID, 0)
+			if err != nil || len(notes) != 1 {
+				t.Fatalf("notes = %+v err=%v, want one escalation", notes, err)
+			}
+			if _, to, _, _, ok := workflow.ParseOrgEscalateNote(notes[0].Body); !ok || to != tc.wantTo {
+				t.Fatalf("escalation to=%q, want %q", to, tc.wantTo)
+			}
+		})
+	}
+}
+
 // #2605: themartianapp/herdrup PR #673 was implemented by herdr-app, but the CI
 // escalation was sent from=herdrup-video, a deeper child sharing the exact repo
 // scope that never touched the PR, so it reached herdr-app instead of jarvis.
