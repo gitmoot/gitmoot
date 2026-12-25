@@ -327,30 +327,6 @@ FROM (SELECT ? AS repo, ? AS pull_request) acting_scope`, repo, pullRequest).Sca
 	return strings.TrimSpace(role), nil
 }
 
-// PullRequestReviewRequesterRole returns the acting org role of the newest
-// review job for repo + pull request that carries one: the role that asked for
-// the review. A pull request without such a review is ("", nil).
-func (s *Store) PullRequestReviewRequesterRole(ctx context.Context, repo string, pullRequest int) (string, error) {
-	repo = strings.TrimSpace(repo)
-	if repo == "" || pullRequest <= 0 {
-		return "", nil
-	}
-	var role string
-	err := s.db.QueryRowContext(ctx, `SELECT trim(json_extract(payload, '$.acting_org_role'))
-FROM jobs
-WHERE repo = ? AND pull_request = ?
-	AND type = 'review'
-	AND json_valid(payload)
-	AND json_type(payload, '$.acting_org_role') = 'text'
-	AND trim(json_extract(payload, '$.acting_org_role')) != ''
-ORDER BY created_at DESC, id DESC
-LIMIT 1`, repo, pullRequest).Scan(&role)
-	if errors.Is(err, sql.ErrNoRows) {
-		return "", nil
-	}
-	return role, err
-}
-
 // ListPullRequestsByActingRole returns distinct (repo, pull_request) pairs from
 // jobs whose payload acting_org_role matches role (case-insensitively) and whose
 // pull_request is positive, ordered by lower(repo), pull_request.

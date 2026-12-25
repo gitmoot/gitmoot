@@ -1390,6 +1390,10 @@ scope = ["acme/*"]
 	}
 	addReview("review-1", "2026-12-25 08:00:00", 1, "lead")
 	addReview("review-2", "2026-12-25 08:00:00", 2, "agy")
+	// A review recorded from a session names who did it, not who asked.
+	addReview("review-3", "2026-12-25 08:00:00", 4, "lead")
+	addReview("session-review-4", "2026-12-25 09:00:00", 4, "lead-pipe")
+	addReview("session-review-5", "2026-12-25 09:00:00", 5, "lead")
 	reason, err := workflow.GateMissReason("review gate", workflow.ImplementerAttributionGapReason, "6ad9eed75402ee3d75b021d2e79ceef6e113ac44")
 	if err != nil {
 		t.Fatal(err)
@@ -1403,6 +1407,8 @@ scope = ["acme/*"]
 		{name: "requester role", pullRequest: 1, wantTo: "lead"},
 		{name: "requester is not a role", pullRequest: 2, wantTo: "lead-pipe"},
 		{name: "no review", pullRequest: 3, wantTo: "lead-pipe"},
+		{name: "recorded review does not override the requester", pullRequest: 4, wantTo: "lead"},
+		{name: "recorded review alone names no requester", pullRequest: 5, wantTo: "lead-pipe"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			workflowID := fmt.Sprintf("wf-requester-%d", tc.pullRequest)

@@ -361,7 +361,7 @@ func (g daemonMergeGate) escalateMergeGateMiss(ctx context.Context, request work
 // The pull request's recorded owner (implement-job acting role, then branch
 // lock, then implementer) wins when it is a live roster member; the resolver
 // can fall back to a bare agent name, which is not a role. Next comes the role
-// that asked for the newest review, since seats request their own reviews.
+// that asked for the review, since seats request their own reviews.
 // Only then the repo owner is guessed from the chart (mergeGateEscalationFrom).
 //
 // #2605: repo ownership alone picked the deepest role whose scope listed the
@@ -376,12 +376,12 @@ func (g daemonMergeGate) mergeGateEscalationSender(ctx context.Context, roster o
 	if owner = strings.TrimSpace(owner); orgRosterHasMember(roster, owner) {
 		return owner, true, nil
 	}
-	requester, err := g.Store.PullRequestReviewRequesterRole(ctx, request.Repo, request.PullRequest)
+	attribution, err := g.Store.PullRequestJobAttribution(ctx, request.Repo, request.PullRequest)
 	if err != nil {
 		return "", false, fmt.Errorf("resolve merge-gate escalation sender: %w", err)
 	}
-	if orgRosterHasMember(roster, requester) {
-		return requester, true, nil
+	if orgRosterHasMember(roster, attribution.Requester) {
+		return attribution.Requester, true, nil
 	}
 	from, declared := mergeGateEscalationFrom(roster, cfg, request.Repo)
 	return from, declared, nil
