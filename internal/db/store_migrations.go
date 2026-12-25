@@ -3704,6 +3704,11 @@ CREATE INDEX idx_jobs_terminal_state_updated_at ON jobs(state, updated_at, id, i
 DROP INDEX IF EXISTS idx_jobs_workflow_id;
 CREATE INDEX idx_jobs_workflow_id ON jobs(workflow_id, state, created_at, updated_at, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, repo) WHERE workflow_id != '';
 	`,
+	// A message its sender marked as needing no answer (`message send|reply
+	// --fyi`) waits for the recipient's next turn.
+	`
+ALTER TABLE messages ADD COLUMN fyi INTEGER NOT NULL DEFAULT 0;
+	`,
 }
 
 // idxWakeOutboxOpenTerm2913 is the WHERE of the partial idx_wake_outbox_open

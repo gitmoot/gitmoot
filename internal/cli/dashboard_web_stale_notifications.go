@@ -56,7 +56,7 @@ func (d *webDataSource) staleNotifications(ctx context.Context) (dashboardStaleN
 }
 
 func buildDashboardStaleNotifications(ctx context.Context, paths config.Paths, store *db.Store, now time.Time) (dashboardStaleNotifications, error) {
-	report, err := loadStaleNotificationReport(ctx, store, staleNotificationThreshold(paths), now)
+	report, err := loadStaleNotificationReport(ctx, store, staleNotificationThreshold(paths), fyiMaxWait(paths), now)
 	if err != nil {
 		return dashboardStaleNotifications{}, err
 	}

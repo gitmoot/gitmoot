@@ -15,100 +15,128 @@ import (
 // reports woke jarvis one by one overnight with nothing to act on. Held mail
 // waits up to window from the oldest held row and then goes out as ONE wake
 // naming every message, so nothing is lost and the count is kept (#2222).
+//
+// Mail marked --fyi, for any recipient, waits longer: up to fyi, but only while
+// the recipient is idle. It starts no turn, and joins one that runs anyway.
 type routineWakePolicy struct {
 	window time.Duration
+	fyi    time.Duration
 	// bosses is the recipient's parent chain, owner included: their plain
 	// messages are direction, never routine.
 	bosses []string
 }
 
 func newRoutineWakePolicy(cfg config.OrgConfig, role string) routineWakePolicy {
-	window := cfg.WakeCoalesceWindowFor(role)
-	if window <= 0 {
-		return routineWakePolicy{}
+	policy := routineWakePolicy{fyi: cfg.FYIMaxWaitFor(role)}
+	if window := cfg.WakeCoalesceWindowFor(role); window > 0 {
+		policy.window, policy.bosses = window, cfg.Ancestors(role)
 	}
-	return routineWakePolicy{window: window, bosses: cfg.Ancestors(role)}
+	return policy
 }
 
-// routine reports whether row is a routine message this policy may hold: a
-// plain conversation message from a role outside the recipient's parent chain
-// that its sender did not mark urgent. Directives, escalations, verdicts,
-// facts, blocks, @system notices and every other wake kind are never routine.
-func (p routineWakePolicy) routine(row db.WakeOutboxObligation) bool {
-	if p.window <= 0 || row.MessageID == 0 || row.MessageUrgent || row.MessageKind != "message" ||
+// active reports whether the policy may hold any row.
+func (p routineWakePolicy) active() bool { return p.window > 0 || p.fyi > 0 }
+
+// roleMail reports whether row is a plain conversation message from another
+// role that its sender did not mark urgent. Directives, escalations, verdicts,
+// facts, blocks, @system notices and every other wake kind are never held.
+func roleMail(row db.WakeOutboxObligation) bool {
+	if row.MessageID == 0 || row.MessageUrgent || row.MessageKind != "message" ||
 		row.SourceKind != db.WakeOutboxSourceWorkflowNote ||
 		!strings.HasPrefix(strings.ToLower(row.CoalesceKey), db.WakeOutboxReplyCoalescePrefix) {
 		return false
 	}
-	sender := strings.ToLower(strings.TrimSpace(row.MessageSender))
-	if sender == "" || sender == db.MessageSystemSender || strings.EqualFold(sender, strings.TrimSpace(row.TargetRole)) {
-		return false
-	}
-	return !slices.ContainsFunc(p.bosses, func(boss string) bool { return strings.EqualFold(boss, sender) })
+	sender := strings.TrimSpace(row.MessageSender)
+	return sender != "" && sender != db.MessageSystemSender && !strings.EqualFold(sender, strings.TrimSpace(row.TargetRole))
 }
 
-// wakeOutboxGroupBatches maps each notification group of pending to its first
-// batch, the rows drainGroup decides a hold for (at most
-// replyWakeMaxCoalescedItems, oldest first), so every reader of the routine
-// hold applies it to the same rows.
-func wakeOutboxGroupBatches(pending []db.WakeOutboxObligation) (map[string][]db.WakeOutboxObligation, error) {
-	groups := make(map[string][]db.WakeOutboxObligation)
-	for _, row := range pending {
-		key, err := wakeOutboxGroupKey(row)
-		if err != nil {
-			return nil, err
-		}
-		if len(groups[key]) < replyWakeMaxCoalescedItems {
-			groups[key] = append(groups[key], row)
-		}
-	}
-	return groups, nil
+// onlyFYI reports whether group holds nothing but --fyi mail, so that a wake for
+// another reason may take it along.
+func onlyFYI(group []db.WakeOutboxObligation) bool {
+	return !slices.ContainsFunc(group, func(row db.WakeOutboxObligation) bool { return !row.MessageFYI || !roleMail(row) })
+}
+
+// fyiRow reports whether row waits for its recipient's next turn.
+func (p routineWakePolicy) fyiRow(row db.WakeOutboxObligation) bool {
+	return p.fyi > 0 && row.MessageFYI && roleMail(row)
+}
+
+// routine reports whether row is mail a coordinator's window may hold: role
+// mail from outside the recipient's parent chain.
+func (p routineWakePolicy) routine(row db.WakeOutboxObligation) bool {
+	return p.window > 0 && roleMail(row) && !slices.ContainsFunc(p.bosses, func(boss string) bool {
+		return strings.EqualFold(boss, strings.TrimSpace(row.MessageSender))
+	})
 }
 
 // routineHeldUntil returns, for each pending row whose group the recipient's
-// routine policy holds, when that hold ends: the group's oldest row plus the
-// window. A row absent from the map is not held.
+// routine policy holds, when that hold ends at the latest. A row absent from
+// the map is not held.
 func routineHeldUntil(pending []db.WakeOutboxObligation, policyFor func(role string) routineWakePolicy) (map[int64]time.Time, error) {
-	groups, err := wakeOutboxGroupBatches(pending)
+	groups, _, err := groupWakeOutboxObligations(pending)
 	if err != nil {
 		return nil, err
 	}
 	policies := make(map[string]routineWakePolicy)
 	held := make(map[int64]time.Time)
-	for _, batch := range groups {
-		role := strings.ToLower(strings.TrimSpace(batch[0].TargetRole))
+	for _, group := range groups {
+		role := strings.ToLower(strings.TrimSpace(group[0].TargetRole))
 		policy, ok := policies[role]
 		if !ok {
 			policy = policyFor(role)
 			policies[role] = policy
 		}
-		hold := policy.hold(batch)
+		hold := policy.hold(group, false)
 		if hold <= 0 {
 			continue
 		}
-		anchor, err := time.Parse(time.RFC3339Nano, batch[0].CreatedAt)
+		anchor, err := time.Parse(time.RFC3339Nano, group[0].CreatedAt)
 		if err != nil {
 			return nil, err
 		}
-		for _, row := range batch {
+		for _, row := range group {
 			held[row.ID] = anchor.Add(hold)
 		}
 	}
 	return held, nil
 }
 
-// hold is how long batch waits after its oldest row: the window when every
-// member is routine, and 0 when any member must wake at once (it carries the
-// held routine rows along) or the batch is already full, since waiting cannot
-// make a full batch carry more.
-func (p routineWakePolicy) hold(batch []db.WakeOutboxObligation) time.Duration {
-	if p.window <= 0 || len(batch) == 0 || len(batch) >= replyWakeMaxCoalescedItems {
+// hold is how long a notification group, oldest row first, waits after its
+// oldest row: until the first of its rows is due. It is 0 when any row must
+// wake at once (that wake carries the held rows along), or when the routine
+// rows alone fill a wake, since waiting cannot make it carry more. A working
+// recipient is taking a turn already, so --fyi mail does not wait for one.
+func (p routineWakePolicy) hold(group []db.WakeOutboxObligation, working bool) time.Duration {
+	if !p.active() || len(group) == 0 {
 		return 0
 	}
-	for _, row := range batch {
-		if !p.routine(row) {
+	anchor, err := time.Parse(time.RFC3339Nano, group[0].CreatedAt)
+	if err != nil {
+		return 0
+	}
+	var hold time.Duration
+	routine := 0
+	for index, row := range group {
+		var wait time.Duration
+		switch {
+		case p.fyiRow(row) && !working:
+			wait = p.fyi
+		case p.routine(row):
+			wait = p.window
+			routine++
+		default:
 			return 0
 		}
+		created, err := time.Parse(time.RFC3339Nano, row.CreatedAt)
+		if err != nil {
+			return 0
+		}
+		if due := created.Add(wait).Sub(anchor); index == 0 || due < hold {
+			hold = due
+		}
 	}
-	return p.window
+	if routine >= replyWakeMaxCoalescedItems {
+		return 0
+	}
+	return hold
 }

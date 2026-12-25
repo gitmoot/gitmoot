@@ -98,8 +98,8 @@ with 403 naming the group.
 | `GET /v1/messages?before=ID&limit=N` | `message inbox` (limit 1-100, default 20) |
 | `GET /v1/messages/{id}` | `message show ID` |
 | `GET /v1/messages/{id}?thread=1&before=ID&limit=N` | `message show ID --thread` |
-| `POST /v1/messages` `{"to", "body", "campaign"?, "urgent"?}` | `message send TO BODY [--campaign ID] [--urgent]` |
-| `POST /v1/messages/{id}/reply` `{"body", "urgent"?}` | `message reply ID BODY [--urgent]` |
+| `POST /v1/messages` `{"to", "body", "campaign"?, "urgent"?, "fyi"?}` | `message send TO BODY [--campaign ID] [--urgent\|--fyi]` |
+| `POST /v1/messages/{id}/reply` `{"body", "urgent"?, "fyi"?}` | `message reply ID BODY [--urgent\|--fyi]` |
 | `GET /v1/org/brief` | `org brief --role <caller's role>` (presence noted as `org brief (hub: MACHINE)`) |
 | `GET /v1/org/chart` | `org chart`; returns `{"roles", "warnings"}` |
 | `GET /v1/tasks?ref=REF&repo=OWNER/REPO` | `pr show REF [--repo]` |

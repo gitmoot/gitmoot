@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -8,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -233,7 +235,7 @@ func claimTurnHookNotifications(request turnHookRequest, input turnHookStdin, in
 		if err != nil {
 			return err
 		}
-		output, err = claimTurnHookForRole(claimCtx, start, store, role, request, stderr)
+		output, err = claimTurnHookForRole(claimCtx, start, store, role, request, cfg.FYIMaxWaitFor(role), stderr)
 		return err
 	})
 	return output, err
@@ -243,9 +245,10 @@ func claimTurnHookNotifications(request turnHookRequest, input turnHookStdin, in
 // directive receipts and renders the hook output, or returns nil when there
 // is nothing to deliver. The local hook and the hub's claim endpoint (#2710)
 // both call it, so a remote seat sees exactly what a local one would. The
-// receipt budget runs from start, like the claim budget in claimCtx.
-func claimTurnHookForRole(claimCtx context.Context, start time.Time, store *db.Store, role string, request turnHookRequest, stderr io.Writer) (*turnHookOutput, error) {
-	claimed, more, err := claimTurnHookRows(claimCtx, store, role, request, stderr)
+// receipt budget runs from start, like the claim budget in claimCtx. fyiWait is
+// how long --fyi mail may wait instead of extending the turn.
+func claimTurnHookForRole(claimCtx context.Context, start time.Time, store *db.Store, role string, request turnHookRequest, fyiWait time.Duration, stderr io.Writer) (*turnHookOutput, error) {
+	claimed, more, err := claimTurnHookRows(claimCtx, store, role, request, fyiWait, stderr)
 	if err != nil || len(claimed) == 0 {
 		return nil, err
 	}
@@ -258,13 +261,18 @@ func claimTurnHookForRole(claimCtx context.Context, start time.Time, store *db.S
 // claimTurnHookRows applies the daemon's routing policy to each pending row and
 // claims what that policy would deliver. A muted or unroutable row is left
 // exactly as the daemon leaves it.
-func claimTurnHookRows(ctx context.Context, store *db.Store, role string, request turnHookRequest, stderr io.Writer) ([]db.WakeOutboxObligation, bool, error) {
+func claimTurnHookRows(ctx context.Context, store *db.Store, role string, request turnHookRequest, fyiWait time.Duration, stderr io.Writer) ([]db.WakeOutboxObligation, bool, error) {
 	now := turnHookNow()
 	// A tool-return hook is inside a working turn. Prompt-submit and Stop
 	// hooks are idle boundaries, so they release mail without a batching wait.
 	// A turn hook shows mail inside a turn the seat is already taking, so it
-	// wakes nobody and holds no routine mail.
-	candidates, more, err := eligibleInboxRows(ctx, store, role, request.event == turnHookPostToolUse, routineWakePolicy{}, now, stderr)
+	// wakes nobody and holds no routine mail. A Stop hook that shows mail
+	// makes the seat go on, so --fyi mail waits there like for an idle seat.
+	var policy routineWakePolicy
+	if request.event == turnHookStop {
+		policy.fyi = fyiWait
+	}
+	candidates, more, err := eligibleInboxRows(ctx, store, role, request.event == turnHookPostToolUse, policy, now, stderr)
 	if err != nil || len(candidates) == 0 {
 		return nil, false, err
 	}
@@ -317,7 +325,7 @@ func eligibleInboxRows(ctx context.Context, store *db.Store, role string, workin
 	if err != nil {
 		return nil, false, fmt.Errorf("list event rules: %w", err)
 	}
-	grouped := working || routine.window > 0
+	grouped := working || routine.active()
 	routed := make([]inboxCandidate, 0, len(obligations.Pending))
 	groups := make(map[string][]db.WakeOutboxObligation)
 	for _, row := range obligations.Pending {
@@ -346,33 +354,44 @@ func eligibleInboxRows(ctx context.Context, store *db.Store, role string, workin
 	}
 	eligible := make([]inboxCandidate, 0, len(routed))
 	more := false
-	dueGroups := make(map[string]bool)
+	dueGroups := make(map[string]bool, len(groups))
+	anyDue := false
+	for key, group := range groups {
+		// The group's oldest row anchors its hold, as in drainGroup.
+		createdAt, err := time.Parse(time.RFC3339Nano, group[0].CreatedAt)
+		if err != nil {
+			return nil, false, fmt.Errorf("parse notification %d creation time: %w", group[0].ID, err)
+		}
+		hold := routine.hold(group, working)
+		if working {
+			hold = max(hold, replyWakeCoalescingWindow)
+		}
+		dueGroups[key] = !now.Before(createdAt.Add(hold))
+		anyDue = anyDue || dueGroups[key]
+	}
+	// Mail that starts a turn takes a group of only --fyi mail along. When not
+	// everything fits, --fyi mail is what stays back.
+	var waiting []inboxCandidate
 	for _, candidate := range routed {
-		if grouped {
-			due, seen := dueGroups[candidate.group]
-			if !seen {
-				// The group's oldest row anchors its hold, as in drainGroup.
-				oldest := groups[candidate.group][0]
-				createdAt, err := time.Parse(time.RFC3339Nano, oldest.CreatedAt)
-				if err != nil {
-					return nil, false, fmt.Errorf("parse notification %d creation time: %w", oldest.ID, err)
-				}
-				hold := routine.hold(groups[candidate.group])
-				if working {
-					hold = max(hold, replyWakeCoalescingWindow)
-				}
-				due = !now.Before(createdAt.Add(hold))
-				dueGroups[candidate.group] = due
-			}
-			if !due {
-				continue
-			}
+		if grouped && !dueGroups[candidate.group] && (!anyDue || !onlyFYI(groups[candidate.group])) {
+			continue
+		}
+		if routine.fyiRow(candidate.row) {
+			waiting = append(waiting, candidate)
+			continue
 		}
 		if len(eligible) == turnHookMaxItems {
 			more = true
 			break
 		}
 		eligible = append(eligible, candidate)
+	}
+	if room := turnHookMaxItems - len(eligible); len(waiting) > room {
+		waiting, more = waiting[:room], true
+	}
+	if len(waiting) > 0 {
+		eligible = append(eligible, waiting...)
+		slices.SortFunc(eligible, func(a, b inboxCandidate) int { return cmp.Compare(a.row.ID, b.row.ID) })
 	}
 	return eligible, more, nil
 }
@@ -433,7 +452,7 @@ func renderTurnHookContext(event, role string, claimed []db.WakeOutboxObligation
 			phase = ", closed"
 		}
 		fmt.Fprintf(&b, "- message %d [%s%s] from %s: %s (read: gitmoot message show %d)\n",
-			row.MessageID, row.MessageKind, phase, row.MessageSender, preview, row.MessageID)
+			row.MessageID, wakeMessageKind(row), phase, row.MessageSender, preview, row.MessageID)
 	}
 	if more {
 		b.WriteString("More mail is waiting; it arrives at the next hook point, or run gitmoot message inbox.\n")

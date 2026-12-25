@@ -151,7 +151,7 @@ func registerHubWorkEndpoints(handle func(string, hubHandler), home string, stor
 		}
 		return http.StatusCreated, map[string]any{"review": output, "warnings": hubWarnings(warnings)}, nil
 	})
-	handle("POST /v1/notifications/claim", func(ctx context.Context, caller hub.Caller, _ config.OrgConfig, r *http.Request) (int, any, error) {
+	handle("POST /v1/notifications/claim", func(ctx context.Context, caller hub.Caller, org config.OrgConfig, r *http.Request) (int, any, error) {
 		var input struct {
 			Runtime string `json:"runtime"`
 			Event   string `json:"event"`
@@ -171,7 +171,7 @@ func registerHubWorkEndpoints(handle func(string, hubHandler), home string, stor
 		claimCtx, cancel := context.WithDeadline(ctx, start.Add(turnHookClaimBudget))
 		defer cancel()
 		var warnings bytes.Buffer
-		output, err := claimTurnHookForRole(claimCtx, start, store, caller.Role, request, &warnings)
+		output, err := claimTurnHookForRole(claimCtx, start, store, caller.Role, request, org.FYIMaxWaitFor(caller.Role), &warnings)
 		if err != nil {
 			return http.StatusInternalServerError, nil, fmt.Errorf("claim notifications: %w", err)
 		}

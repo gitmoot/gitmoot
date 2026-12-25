@@ -344,6 +344,44 @@ func TestLoadOrgWakeCoalesceWindow3239(t *testing.T) {
 	}
 }
 
+func TestLoadOrgFYIMaxWait(t *testing.T) {
+	paths := PathsForHome(t.TempDir())
+	if err := os.MkdirAll(filepath.Dir(paths.ConfigFile), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		line    string
+		want    time.Duration
+		wantErr bool
+	}{
+		{"", 2 * time.Hour, false},
+		{"fyi_max_wait = \"30m\"\n", 30 * time.Minute, false},
+		{"fyi_max_wait = \"0s\"\n", 0, false},
+		{"fyi_max_wait = \"12h\"\n", 12 * time.Hour, false},
+		{"fyi_max_wait = \"13h\"\n", 0, true},
+		{"fyi_max_wait = \"-1m\"\n", 0, true},
+		{"fyi_max_wait = \"soon\"\n", 0, true},
+	} {
+		body := "[org]\n" + test.line + "[org.roles.\"owner\"]\nscope=[\"*\"]\n[org.roles.\"seat\"]\nparent=\"owner\"\nscope=[\"*\"]\n"
+		if err := os.WriteFile(paths.ConfigFile, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := LoadOrg(paths)
+		if (err != nil) != test.wantErr {
+			t.Fatalf("%q: err = %v, want error %v", test.line, err, test.wantErr)
+		}
+		if err != nil {
+			continue
+		}
+		if got := cfg.FYIMaxWaitFor("seat"); got != test.want {
+			t.Fatalf("%q: seat waits %s, want %s", test.line, got, test.want)
+		}
+		if cfg.FYIMaxWaitFor("owner") != 0 || cfg.FYIMaxWaitFor("ghost") != 0 {
+			t.Fatalf("%q: mail to the owner or an unknown role waits", test.line)
+		}
+	}
+}
+
 func TestLoadOrgRecycleAfterFailsClosed(t *testing.T) {
 	paths := PathsForHome(t.TempDir())
 	if err := os.MkdirAll(filepath.Dir(paths.ConfigFile), 0o700); err != nil {

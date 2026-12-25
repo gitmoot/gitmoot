@@ -65,11 +65,18 @@ func (f *hubOMPInFlight) take(id int64) (db.WakeOutboxObligation, bool) {
 // routine mail is held, #3239), the candidates of one notification group go
 // out as one wake of up to replyWakeMaxCoalescedItems, like drainGroup's, so
 // a remote coordinator gets one prompt naming every message, not one each.
-func hubOMPClaimBatches(candidates []inboxCandidate, coalesce bool) [][]inboxCandidate {
+// --fyi mail goes out the same way for every seat, with its whole group.
+func hubOMPClaimBatches(candidates []inboxCandidate, routine routineWakePolicy) [][]inboxCandidate {
+	fyiGroups := make(map[string]bool)
+	for _, candidate := range candidates {
+		if routine.fyiRow(candidate.row) {
+			fyiGroups[candidate.group] = true
+		}
+	}
 	batches := make([][]inboxCandidate, 0, len(candidates))
 	open := make(map[string]int)
 	for _, candidate := range candidates {
-		if coalesce {
+		if routine.window > 0 || fyiGroups[candidate.group] {
 			if index, ok := open[candidate.group]; ok && len(batches[index]) < replyWakeMaxCoalescedItems {
 				batches[index] = append(batches[index], candidate)
 				continue
@@ -129,7 +136,7 @@ func registerHubOMPEndpoints(handle func(string, hubHandler), store *db.Store) {
 		var retired int64
 		if input.MaxAgeSeconds > 0 {
 			maxAge := time.Duration(input.MaxAgeSeconds) * time.Second
-			candidates, retired, err = retireStaleCandidates(ctx, store, caller, candidates, maxAge, now)
+			candidates, retired, err = retireStaleCandidates(ctx, store, caller, candidates, routine, maxAge, now)
 			if err != nil {
 				return http.StatusInternalServerError, nil, fmt.Errorf("retire stale notifications: %w", err)
 			}
@@ -137,7 +144,7 @@ func registerHubOMPEndpoints(handle func(string, hubHandler), store *db.Store) {
 		if len(candidates) == 0 {
 			return http.StatusOK, map[string]any{"claimed": []hubOMPClaimed{}, "retired": retired, "more": more, "warnings": hubWarnings(warnings)}, nil
 		}
-		batches := hubOMPClaimBatches(candidates, routine.window > 0)
+		batches := hubOMPClaimBatches(candidates, routine)
 		attempt := db.HubAttemptToken(now)
 		ids := make([][]int64, len(batches))
 		claimed := make([]hubOMPClaimed, len(batches))
@@ -221,12 +228,16 @@ func registerHubOMPEndpoints(handle func(string, hubHandler), store *db.Store) {
 // than maxAge and returns the rest with the retired count. A row whose
 // creation time does not parse is kept: its age is unknown, and delivering
 // it is the behaviour without a guard.
-func retireStaleCandidates(ctx context.Context, store *db.Store, caller hub.Caller, candidates []inboxCandidate, maxAge time.Duration, now time.Time) ([]inboxCandidate, int64, error) {
+func retireStaleCandidates(ctx context.Context, store *db.Store, caller hub.Caller, candidates []inboxCandidate, routine routineWakePolicy, maxAge time.Duration, now time.Time) ([]inboxCandidate, int64, error) {
 	cutoff := now.Add(-maxAge)
 	fresh := candidates[:0:0]
 	var stale []int64
 	for _, candidate := range candidates {
 		createdAt, err := time.Parse(time.RFC3339Nano, candidate.row.CreatedAt)
+		if routine.fyiRow(candidate.row) {
+			// Its wait was asked for, so it does not count as age.
+			createdAt = createdAt.Add(routine.fyi)
+		}
 		if err == nil && createdAt.Before(cutoff) {
 			stale = append(stale, candidate.row.ID)
 			continue

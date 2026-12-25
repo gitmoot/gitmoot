@@ -22,6 +22,14 @@ const DefaultNotificationStaleAfter = 30 * time.Minute
 // message is delivered before it is flagged as waiting too long.
 const DefaultWakeCoalesceWindow = 10 * time.Minute
 
+// DefaultFYIMaxWait is how long a message marked --fyi waits at most for the
+// recipient's next turn. Configurable through [org].fyi_max_wait; "0s" turns
+// the waiting off, so that such a message is ordinary mail.
+const DefaultFYIMaxWait = 2 * time.Hour
+
+// maxFYIMaxWait stays below the 24h after which a remote client retires mail.
+const maxFYIMaxWait = 12 * time.Hour
+
 // OrgRole is one role in the local organization registry. MergeRule is enforced
 // for explicit /gitmoot merge commands and advisory on other paths.
 type OrgRole struct {
@@ -57,6 +65,8 @@ type OrgConfig struct {
 	heldWakeWatcher        string
 	wakeCoalesceWindow     time.Duration
 	wakeCoalesceWindowSet  bool
+	fyiMaxWait             time.Duration
+	fyiMaxWaitSet          bool
 	roles                  map[string]OrgRole
 }
 
@@ -125,6 +135,25 @@ func (c OrgConfig) NotificationStaleAfter() time.Duration {
 		return DefaultNotificationStaleAfter
 	}
 	return c.notificationStaleAfter
+}
+
+// FYIMaxWaitFor is how long mail marked --fyi waits at most for role's next
+// turn, or 0 when it is ordinary mail: the wait is off, or role is no agent
+// (unknown, or the owner, whose mail goes out as Grams).
+func (c OrgConfig) FYIMaxWaitFor(name string) time.Duration {
+	role, ok := c.Role(name)
+	if !ok || role.Parent == "" {
+		return 0
+	}
+	return c.FYIMaxWait()
+}
+
+// FYIMaxWait is [org].fyi_max_wait, or its default.
+func (c OrgConfig) FYIMaxWait() time.Duration {
+	if c.fyiMaxWaitSet {
+		return c.fyiMaxWait
+	}
+	return DefaultFYIMaxWait
 }
 
 // WakeCoalesceWindowFor is how long routine messages to role wait before they
@@ -271,6 +300,7 @@ func parseOrgContent(content []byte) (OrgConfig, error) {
 	seenNotificationStaleAfter := false
 	seenHeldWakeWatcher := false
 	seenWakeCoalesceWindow := false
+	seenFYIMaxWait := false
 	current := ""
 	inOrg := false
 	lines := strings.Split(string(content), "\n")
@@ -421,6 +451,16 @@ func parseOrgContent(content []byte) (OrgConfig, error) {
 					return OrgConfig{}, fmt.Errorf("org held_wake_watcher %q is not a role name", v)
 				}
 				cfg.heldWakeWatcher = v
+			case "fyi_max_wait":
+				if seenFYIMaxWait {
+					return OrgConfig{}, fmt.Errorf("duplicate [org].fyi_max_wait")
+				}
+				seenFYIMaxWait = true
+				v, err := parseOrgDuration(value)
+				if err != nil {
+					return OrgConfig{}, fmt.Errorf("parse [org].fyi_max_wait: %w", err)
+				}
+				cfg.fyiMaxWait, cfg.fyiMaxWaitSet = v, true
 			case "wake_coalesce_window":
 				if seenWakeCoalesceWindow {
 					return OrgConfig{}, fmt.Errorf("duplicate [org].wake_coalesce_window")
@@ -633,6 +673,9 @@ func ValidateOrg(cfg OrgConfig) error {
 	}
 	if cfg.notificationStaleAfter < 0 {
 		return fmt.Errorf("org notification_stale_after must not be negative")
+	}
+	if cfg.fyiMaxWait < 0 || cfg.fyiMaxWait > maxFYIMaxWait {
+		return fmt.Errorf("org fyi_max_wait must be between 0s and %s", maxFYIMaxWait)
 	}
 	if cfg.wakeCoalesceWindow < 0 || cfg.wakeCoalesceWindow >= cfg.NotificationStaleAfter() {
 		return fmt.Errorf("org wake_coalesce_window must be at least 0s and shorter than notification_stale_after (%s)", cfg.NotificationStaleAfter())

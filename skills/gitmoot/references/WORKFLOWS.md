@@ -806,3 +806,33 @@ mail is held, only if it is still waiting 3 minutes after the hold ends. Mail
 shown to a Claude or Codex seat by its turn hook, inside a turn it is already
 taking, is not held. Binaries older than this key reject it, so set it only
 after the daemon and the dashboard both run a build that knows it.
+
+### Mail that needs no answer (`--fyi`)
+
+```sh
+gitmoot message send jarvis "deploy of 59c91e76 finished" --fyi
+```
+
+Use `--fyi` for status, thanks and copies to many. Never use it for a question,
+an order, an alarm or a handover: it may be read two hours later. The message is
+in the inbox at once, but it starts no turn, whoever sent it:
+
+- an idle recipient gets it together with its next wake, or once it starts a
+  turn for another reason, and at the latest 2 hours after it was sent;
+- a working recipient gets it in that turn, after the usual two minutes (a remote
+  omp seat does not report that it is working, so there it waits as for an idle one);
+- several waiting messages arrive as one notice (up to ten per notice).
+
+The sender sees `notification=waits, no answer needed` and gets no "waited
+undelivered" notice for it. `--urgent` with `--fyi` is refused. Directives,
+escalations, blocked reports and review verdicts have no such flag. A reply to
+an `--fyi` message is ordinary mail. Text that seems to want something (a
+question, "blocked", "please") is sent, with a hint to the sender.
+
+```toml
+[org]
+fyi_max_wait = "2h"   # default, at most 12h; "0s" turns it off: --fyi mail is ordinary mail
+```
+
+Mail to the owner is always ordinary mail. Binaries older than this key reject
+it, so set it only once the daemon and the dashboard both know it.

@@ -504,14 +504,15 @@ func noticeDeferredMessages(
 
 // messageDeferralNoticeOwed reports whether a pending row's sender is owed a
 // notice, and how long the row has waited. Only a role-to-other-role message
-// qualifies: system notices and self-messages never do, nor does a directive
+// qualifies: system notices, self-messages and --fyi mail (nobody waits for
+// it) never do, nor does a directive
 // whose delivery is already proven. Neither does a row held for a
 // configuration state with its own alert path: an unregistered or seatless
 // recipient, or a row the drain never evaluated for delivery (no reason
 // recorded), which is an unroutable wake recorded by recordUnroutableWake.
 func messageDeferralNoticeOwed(row db.WakeOutboxObligation, reason string, now time.Time) (time.Duration, bool) {
 	sender := strings.TrimSpace(row.MessageSender)
-	if row.MessageID <= 0 || row.DeferralNoticeAt != "" || sender == "" || sender == db.MessageSystemSender ||
+	if row.MessageID <= 0 || row.MessageFYI || row.DeferralNoticeAt != "" || sender == "" || sender == db.MessageSystemSender ||
 		strings.EqualFold(sender, strings.TrimSpace(row.TargetRole)) {
 		return 0, false
 	}

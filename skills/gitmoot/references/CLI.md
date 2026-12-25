@@ -564,10 +564,10 @@ Usage of key path:
 
 ```text
 Usage:
-  gitmoot message send ROLE "TEXT" [--urgent] [--campaign LABEL] [--role ROLE] [--json] [--home DIR]
+  gitmoot message send ROLE "TEXT" [--urgent|--fyi] [--campaign LABEL] [--role ROLE] [--json] [--home DIR]
   gitmoot message inbox [--before ID] [--limit 20] [--role ROLE] [--json] [--home DIR]
   gitmoot message show ID [--thread] [--before ID] [--limit 20] [--role ROLE] [--json] [--home DIR]
-  gitmoot message reply ID "TEXT" [--urgent] [--role ROLE] [--json] [--home DIR]
+  gitmoot message reply ID "TEXT" [--urgent|--fyi] [--role ROLE] [--json] [--home DIR]
   gitmoot message escalate [--campaign LABEL] [--to ROLE] [--repo OWNER/REPO] [--role ROLE] [--json] [--home DIR] "QUESTION"
   gitmoot message resolve ID [--answer TEXT | --note ID] [--role ROLE] [--json] [--home DIR]
   gitmoot message pending --claim --hook UserPromptSubmit|PostToolUse|Stop --runtime claude|codex
@@ -582,6 +582,8 @@ Sender defaults to GITMOOT_ORG_ROLE, then the current registered Herdr pane.
 Saved mail, notification submission, reading and task completion are separate facts.
 A coordinator's routine mail waits up to [org] wake_coalesce_window (default 10m) and arrives
 as one wake; --urgent wakes the recipient at once. Mail from the recipient's parent chain never waits.
+--fyi marks mail that needs no answer, such as status or thanks: it is in the inbox at once but starts
+no turn. The recipient gets it with its next turn, after [org] fyi_max_wait (default 2h) at the latest.
 Escalations track decisions; directives retain issuer and recipient authority checks.
 ```
 
@@ -617,6 +619,8 @@ Sender defaults to GITMOOT_ORG_ROLE, then the current registered Herdr pane.
 Saved mail, notification submission, reading and task completion are separate facts.
 A coordinator's routine mail waits up to [org] wake_coalesce_window (default 10m) and arrives
 as one wake; --urgent wakes the recipient at once. Mail from the recipient's parent chain never waits.
+--fyi marks mail that needs no answer, such as status or thanks: it is in the inbox at once but starts
+no turn. The recipient gets it with its next turn, after [org] fyi_max_wait (default 2h) at the latest.
 Escalations track decisions; directives retain issuer and recipient authority checks.
 ```
 
@@ -635,6 +639,8 @@ Sender defaults to GITMOOT_ORG_ROLE, then the current registered Herdr pane.
 Saved mail, notification submission, reading and task completion are separate facts.
 A coordinator's routine mail waits up to [org] wake_coalesce_window (default 10m) and arrives
 as one wake; --urgent wakes the recipient at once. Mail from the recipient's parent chain never waits.
+--fyi marks mail that needs no answer, such as status or thanks: it is in the inbox at once but starts
+no turn. The recipient gets it with its next turn, after [org] fyi_max_wait (default 2h) at the latest.
 Escalations track decisions; directives retain issuer and recipient authority checks.
 ```
 
@@ -654,7 +660,7 @@ reported on stderr only.
 
 ```text
 Usage:
-  gitmoot message reply ID "TEXT" [--urgent] [--role ROLE] [--json] [--home DIR]
+  gitmoot message reply ID "TEXT" [--urgent|--fyi] [--role ROLE] [--json] [--home DIR]
 
 Messages are durable ordinary conversation between registered fleet roles.
 No campaign, run, subscription or acknowledgment is required. Flags follow positional arguments.
@@ -665,6 +671,8 @@ Sender defaults to GITMOOT_ORG_ROLE, then the current registered Herdr pane.
 Saved mail, notification submission, reading and task completion are separate facts.
 A coordinator's routine mail waits up to [org] wake_coalesce_window (default 10m) and arrives
 as one wake; --urgent wakes the recipient at once. Mail from the recipient's parent chain never waits.
+--fyi marks mail that needs no answer, such as status or thanks: it is in the inbox at once but starts
+no turn. The recipient gets it with its next turn, after [org] fyi_max_wait (default 2h) at the latest.
 Escalations track decisions; directives retain issuer and recipient authority checks.
 ```
 
@@ -683,6 +691,8 @@ Sender defaults to GITMOOT_ORG_ROLE, then the current registered Herdr pane.
 Saved mail, notification submission, reading and task completion are separate facts.
 A coordinator's routine mail waits up to [org] wake_coalesce_window (default 10m) and arrives
 as one wake; --urgent wakes the recipient at once. Mail from the recipient's parent chain never waits.
+--fyi marks mail that needs no answer, such as status or thanks: it is in the inbox at once but starts
+no turn. The recipient gets it with its next turn, after [org] fyi_max_wait (default 2h) at the latest.
 Escalations track decisions; directives retain issuer and recipient authority checks.
 ```
 
@@ -690,7 +700,7 @@ Escalations track decisions; directives retain issuer and recipient authority ch
 
 ```text
 Usage:
-  gitmoot message send ROLE "TEXT" [--urgent] [--campaign LABEL] [--role ROLE] [--json] [--home DIR]
+  gitmoot message send ROLE "TEXT" [--urgent|--fyi] [--campaign LABEL] [--role ROLE] [--json] [--home DIR]
 
 Messages are durable ordinary conversation between registered fleet roles.
 No campaign, run, subscription or acknowledgment is required. Flags follow positional arguments.
@@ -701,6 +711,8 @@ Sender defaults to GITMOOT_ORG_ROLE, then the current registered Herdr pane.
 Saved mail, notification submission, reading and task completion are separate facts.
 A coordinator's routine mail waits up to [org] wake_coalesce_window (default 10m) and arrives
 as one wake; --urgent wakes the recipient at once. Mail from the recipient's parent chain never waits.
+--fyi marks mail that needs no answer, such as status or thanks: it is in the inbox at once but starts
+no turn. The recipient gets it with its next turn, after [org] fyi_max_wait (default 2h) at the latest.
 Escalations track decisions; directives retain issuer and recipient authority checks.
 ```
 
@@ -719,6 +731,8 @@ Sender defaults to GITMOOT_ORG_ROLE, then the current registered Herdr pane.
 Saved mail, notification submission, reading and task completion are separate facts.
 A coordinator's routine mail waits up to [org] wake_coalesce_window (default 10m) and arrives
 as one wake; --urgent wakes the recipient at once. Mail from the recipient's parent chain never waits.
+--fyi marks mail that needs no answer, such as status or thanks: it is in the inbox at once but starts
+no turn. The recipient gets it with its next turn, after [org] fyi_max_wait (default 2h) at the latest.
 Escalations track decisions; directives retain issuer and recipient authority checks.
 ```
 
