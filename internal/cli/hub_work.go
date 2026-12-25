@@ -159,7 +159,7 @@ func registerHubWorkEndpoints(handle func(string, hubHandler), home string, stor
 		if err := decodeHubBody(r, &input); err != nil {
 			return http.StatusBadRequest, nil, err
 		}
-		request := turnHookRequest{runtime: strings.ToLower(strings.TrimSpace(input.Runtime)), event: strings.TrimSpace(input.Event), fyiWait: org.FYIMaxWaitFor(caller.Role)}
+		request := turnHookRequest{runtime: strings.ToLower(strings.TrimSpace(input.Runtime)), event: strings.TrimSpace(input.Event)}
 		if err := request.validate(); err != nil {
 			return http.StatusBadRequest, nil, err
 		}
@@ -171,7 +171,7 @@ func registerHubWorkEndpoints(handle func(string, hubHandler), home string, stor
 		claimCtx, cancel := context.WithDeadline(ctx, start.Add(turnHookClaimBudget))
 		defer cancel()
 		var warnings bytes.Buffer
-		output, err := claimTurnHookForRole(claimCtx, start, store, caller.Role, request, &warnings)
+		output, err := claimTurnHookForRole(claimCtx, start, store, caller.Role, request, org.FYIMaxWaitFor(caller.Role), &warnings)
 		if err != nil {
 			return http.StatusInternalServerError, nil, fmt.Errorf("claim notifications: %w", err)
 		}

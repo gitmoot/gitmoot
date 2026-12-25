@@ -136,7 +136,7 @@ func registerHubOMPEndpoints(handle func(string, hubHandler), store *db.Store) {
 		var retired int64
 		if input.MaxAgeSeconds > 0 {
 			maxAge := time.Duration(input.MaxAgeSeconds) * time.Second
-			candidates, retired, err = retireStaleCandidates(ctx, store, caller, candidates, maxAge, now)
+			candidates, retired, err = retireStaleCandidates(ctx, store, caller, candidates, routine, maxAge, now)
 			if err != nil {
 				return http.StatusInternalServerError, nil, fmt.Errorf("retire stale notifications: %w", err)
 			}
@@ -228,12 +228,16 @@ func registerHubOMPEndpoints(handle func(string, hubHandler), store *db.Store) {
 // than maxAge and returns the rest with the retired count. A row whose
 // creation time does not parse is kept: its age is unknown, and delivering
 // it is the behaviour without a guard.
-func retireStaleCandidates(ctx context.Context, store *db.Store, caller hub.Caller, candidates []inboxCandidate, maxAge time.Duration, now time.Time) ([]inboxCandidate, int64, error) {
+func retireStaleCandidates(ctx context.Context, store *db.Store, caller hub.Caller, candidates []inboxCandidate, routine routineWakePolicy, maxAge time.Duration, now time.Time) ([]inboxCandidate, int64, error) {
 	cutoff := now.Add(-maxAge)
 	fresh := candidates[:0:0]
 	var stale []int64
 	for _, candidate := range candidates {
 		createdAt, err := time.Parse(time.RFC3339Nano, candidate.row.CreatedAt)
+		if routine.fyiRow(candidate.row) {
+			// Its wait was asked for, so it does not count as age.
+			createdAt = createdAt.Add(routine.fyi)
+		}
 		if err == nil && createdAt.Before(cutoff) {
 			stale = append(stale, candidate.row.ID)
 			continue

@@ -38,11 +38,7 @@ func inboxWakeDetail(batch []db.WakeOutboxObligation, event *events.Event) {
 			}
 		}
 		preview := truncateForWake(terminalSafeWorkflowText(workflow.RedactCommentText(entry.MessageBody)), 180)
-		kind := entry.MessageKind
-		if entry.MessageFYI {
-			kind += ", no answer needed"
-		}
-		fmt.Fprintf(&detail, "message %d [%s] thread %d from %s; gitmoot message show %d: %s. ", entry.MessageID, kind, entry.MessageThreadID, entry.MessageSender, entry.MessageID, preview)
+		fmt.Fprintf(&detail, "message %d [%s] thread %d from %s; gitmoot message show %d: %s. ", entry.MessageID, wakeMessageKind(entry), entry.MessageThreadID, entry.MessageSender, entry.MessageID, preview)
 		shown++
 		if detail.Len() > 1400 && shown < len(ids) {
 			fmt.Fprintf(&detail, "%d more not previewed; their IDs are listed above.", len(ids)-shown)
@@ -52,4 +48,13 @@ func inboxWakeDetail(batch []db.WakeOutboxObligation, event *events.Event) {
 	if detail.Len() != 0 {
 		event.Detail = detail.String()
 	}
+}
+
+// wakeMessageKind is the kind a notice shows for row, with its sender's --fyi
+// mark.
+func wakeMessageKind(row db.WakeOutboxObligation) string {
+	if row.MessageFYI {
+		return row.MessageKind + ", no answer needed"
+	}
+	return row.MessageKind
 }

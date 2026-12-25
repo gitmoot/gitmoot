@@ -80,6 +80,7 @@ func (h replyWakeOutboxHealth) String() string {
 // projects the outbox — the property #1758 changed and would otherwise be
 // unmeasurable from outside.
 type wakeOutboxStore interface {
+	GetWakeOutbox(ctx context.Context, id int64) (db.WakeOutboxEntry, error)
 	ListWakeOutboxObligations(ctx context.Context, attemptedBefore time.Time) (db.WakeOutboxObligationProjection, error)
 	ExpireAgedWakeOutbox(ctx context.Context, attemptedBefore time.Time, now time.Time) ([]db.WakeOutboxEntry, error)
 	ClaimWakeOutbox(ctx context.Context, surviving int64, coalesced []int64, now time.Time) (bool, error)
@@ -184,12 +185,11 @@ type replyWakeDrainPass struct {
 	// (withOrgSnapshotMemo). The pass forgets it after each delivery and
 	// before its closing recheck.
 	snapshots *orgSnapshotMemo
-	// woken holds the recipients this pass delivered a wake to and claimed the
-	// rows it did so with; joining is set while joinWoken hands those
-	// recipients their waiting --fyi mail.
-	woken   map[string]bool
+	// emitted holds, per recipient, the surviving row of each wake this pass
+	// handed to the sink, and claimed every row it did so with. joinWoken uses
+	// them to give a woken recipient its waiting --fyi mail.
+	emitted map[string][]int64
 	claimed map[int64]bool
-	joining bool
 }
 
 // newReplyWakeDrainPass starts a pass. A non-positive hold falls back to the
@@ -211,7 +211,7 @@ func newReplyWakeDrainPass(store wakeOutboxStore, hold time.Duration, resolve re
 		expireRecipient:   make(map[int64]string),
 		recheckExpireOnly: make(map[string][]int64),
 		snapshots:         &orgSnapshotMemo{},
-		woken:             make(map[string]bool),
+		emitted:           make(map[string][]int64),
 		claimed:           make(map[int64]bool),
 	}
 }
@@ -342,7 +342,7 @@ func drainReplyWakeOutboxWithHealth(ctx context.Context, store wakeOutboxStore, 
 	// resolver, parse) still ends the pass at once.
 	var emitErrs []error
 	for _, key := range keys {
-		if err := pass.drainGroup(ctx, groups[key], now); err != nil {
+		if err := pass.drainGroup(ctx, groups[key], false, now); err != nil {
 			var recorded wakeOutcomeRecordedError
 			if !errors.As(err, &recorded) {
 				return replyWakeOutboxHealth{}, err
@@ -384,7 +384,8 @@ func drainReplyWakeOutboxWithHealth(ctx context.Context, store wakeOutboxStore, 
 }
 
 // drainGroup delivers, holds or defers one group's pending rows, in batches.
-func (p *replyWakeDrainPass) drainGroup(ctx context.Context, items []db.WakeOutboxObligation, now time.Time) error {
+// joining delivers without a hold: the recipient was woken already.
+func (p *replyWakeDrainPass) drainGroup(ctx context.Context, items []db.WakeOutboxObligation, joining bool, now time.Time) error {
 	groupClaimed := false
 	for start := 0; start < len(items); {
 		startedAt, err := time.Parse(time.RFC3339Nano, items[0].CreatedAt)
@@ -440,7 +441,7 @@ func (p *replyWakeDrainPass) drainGroup(ctx context.Context, items []db.WakeOutb
 			}
 		}
 		recipientHold := p.hold
-		if status.state == org.StateIdle || groupClaimed || p.joining || status.reason != "" {
+		if status.state == org.StateIdle || groupClaimed || joining || status.reason != "" {
 			recipientHold = 0
 		}
 		matchingRules := matchingWakeRules(delivery.rules, event)
@@ -450,7 +451,7 @@ func (p *replyWakeDrainPass) drainGroup(ctx context.Context, items []db.WakeOutb
 				return err
 			}
 		}
-		if !groupClaimed && !p.joining && status.reason == "" {
+		if !groupClaimed && !joining && status.reason == "" {
 			// Routine mail to a coordinator waits even for an idle seat
 			// (#3239), and --fyi mail for the next turn of any seat; a member
 			// that must wake at once releases the group.
@@ -525,7 +526,8 @@ func (p *replyWakeDrainPass) drainGroup(ctx context.Context, items []db.WakeOutb
 			if err != nil {
 				return fmt.Errorf("emit claimed %s wake: %w", event.WakeKind, err)
 			}
-			p.woken[strings.ToLower(strings.TrimSpace(batch[0].TargetRole))] = true
+			role := strings.ToLower(strings.TrimSpace(batch[0].TargetRole))
+			p.emitted[role] = append(p.emitted[role], ids[0])
 			logWakeDeliveredAfterDeferral(recipient, batch, now)
 		}
 		start = end
@@ -536,16 +538,20 @@ func (p *replyWakeDrainPass) drainGroup(ctx context.Context, items []db.WakeOutb
 // joinWoken delivers the groups that hold only --fyi mail for a recipient this
 // pass has just woken for another reason.
 func (p *replyWakeDrainPass) joinWoken(ctx context.Context, groups map[string][]db.WakeOutboxObligation, keys []string, now time.Time) error {
-	p.joining = true
-	defer func() { p.joining = false }()
 	var errs []error
 	for _, key := range keys {
 		items := groups[key]
-		if p.claimed[items[0].ID] || !p.woken[strings.ToLower(strings.TrimSpace(items[0].TargetRole))] ||
-			slices.ContainsFunc(items, func(row db.WakeOutboxObligation) bool { return !row.MessageFYI || !roleMail(row) }) {
+		if p.claimed[items[0].ID] || !onlyFYI(items) {
 			continue
 		}
-		if err := p.drainGroup(ctx, items, now); err != nil {
+		woken, err := p.woken(ctx, items[0].TargetRole)
+		if err != nil {
+			return errors.Join(append(errs, err)...)
+		}
+		if !woken {
+			continue
+		}
+		if err := p.drainGroup(ctx, items, true, now); err != nil {
 			errs = append(errs, err)
 			var recorded wakeOutcomeRecordedError
 			if !errors.As(err, &recorded) {
@@ -554,6 +560,22 @@ func (p *replyWakeDrainPass) joinWoken(ctx context.Context, groups map[string][]
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// woken reports whether this pass delivered a wake to role. The sink also
+// returns without error when the recipient put the notification off, so only
+// the recorded outcome tells.
+func (p *replyWakeDrainPass) woken(ctx context.Context, role string) (bool, error) {
+	for _, id := range p.emitted[strings.ToLower(strings.TrimSpace(role))] {
+		entry, err := p.store.GetWakeOutbox(ctx, id)
+		if err != nil {
+			return false, err
+		}
+		if entry.State == db.WakeOutboxStateDelivered {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // confirmRecheck probes each recipient whose later groups reused a skipped
@@ -903,7 +925,7 @@ func drainFreshReplyWakeOutbox(ctx context.Context, store wakeOutboxStore, hold 
 			}) {
 				continue
 			}
-			if err := pass.drainGroup(ctx, items, now); err != nil {
+			if err := pass.drainGroup(ctx, items, false, now); err != nil {
 				errs = append(errs, err)
 				// Same boundary as the full pass: only a recorded
 				// recipient-local failure lets the step continue; anything

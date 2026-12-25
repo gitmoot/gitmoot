@@ -1337,6 +1337,10 @@ func (s *countingWakeOutboxStore) ExpireAgedWakeOutbox(ctx context.Context, atte
 	return s.inner.ExpireAgedWakeOutbox(ctx, attemptedBefore, now)
 }
 
+func (s *countingWakeOutboxStore) GetWakeOutbox(ctx context.Context, id int64) (db.WakeOutboxEntry, error) {
+	return s.inner.GetWakeOutbox(ctx, id)
+}
+
 func (s *countingWakeOutboxStore) AddJobEventIfAbsent(ctx context.Context, event db.JobEvent) error {
 	return s.inner.AddJobEventIfAbsent(ctx, event)
 }

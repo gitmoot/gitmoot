@@ -50,6 +50,12 @@ func roleMail(row db.WakeOutboxObligation) bool {
 	return sender != "" && sender != db.MessageSystemSender && !strings.EqualFold(sender, strings.TrimSpace(row.TargetRole))
 }
 
+// onlyFYI reports whether group holds nothing but --fyi mail, so that a wake for
+// another reason may take it along.
+func onlyFYI(group []db.WakeOutboxObligation) bool {
+	return !slices.ContainsFunc(group, func(row db.WakeOutboxObligation) bool { return !row.MessageFYI || !roleMail(row) })
+}
+
 // fyiRow reports whether row waits for its recipient's next turn.
 func (p routineWakePolicy) fyiRow(row db.WakeOutboxObligation) bool {
 	return p.fyi > 0 && row.MessageFYI && roleMail(row)
@@ -114,7 +120,7 @@ func (p routineWakePolicy) hold(group []db.WakeOutboxObligation, working bool) t
 		var wait time.Duration
 		switch {
 		case p.fyiRow(row) && !working:
-			wait = max(p.fyi, p.window)
+			wait = p.fyi
 		case p.routine(row):
 			wait = p.window
 			routine++

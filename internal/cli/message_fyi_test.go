@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gitmoot/gitmoot/internal/cockpit"
 	"github.com/gitmoot/gitmoot/internal/config"
 	"github.com/gitmoot/gitmoot/internal/db"
 	"github.com/gitmoot/gitmoot/internal/org"
@@ -302,7 +303,7 @@ func TestTurnHookShowsFYIMailButDoesNotContinueForIt(t *testing.T) {
 	}
 	stdout, _ := runTurnHook(t, home, "deimos", "codex", "UserPromptSubmit",
 		`{"session_id":"s1","turn_id":"t2","hook_event_name":"UserPromptSubmit","prompt":"go on"}`)
-	if !strings.Contains(stdout, "The deploy is done") {
+	if !strings.Contains(stdout, "The deploy is done") || !strings.Contains(stdout, "[message, no answer needed]") {
 		t.Fatalf("next turn does not show the mail: %q", stdout)
 	}
 }
@@ -324,4 +325,81 @@ func TestStaleReportLeavesWaitingFYIMailOut(t *testing.T) {
 			t.Fatalf("after %s: report = %+v, want %d", test.wait, report, test.want)
 		}
 	}
+}
+
+// A wake its recipient put off started no turn, so --fyi mail keeps waiting.
+func TestDeferredWakeDoesNotReleaseFYIMail(t *testing.T) {
+	f := newDeferralNoticeFixture(t, "agent:worker")
+	f.bindWorker()
+	fyi, _ := f.sendViaCLI("owner", "worker", "the deploy is done", "--fyi")
+	var out, diag bytes.Buffer
+	if code := Run([]string{"message", "directive", "send", "--to", "worker", "--role", "owner", "--home", f.home, "review the queue"}, &out, &diag); code != 0 {
+		t.Fatalf("directive: %d %s", code, diag.String())
+	}
+	calls := 0
+	f.wake.onPrompt = func() error {
+		if calls++; calls == 1 {
+			return &cockpit.NotificationDeferred{Reason: "busy"}
+		}
+		return nil
+	}
+	f.tick(time.Now().Add(time.Minute))
+	if calls != 1 || f.messageStatus(fyi) != "queued" {
+		t.Fatalf("notifications = %d %q, --fyi status = %q, want only the deferred directive", calls, f.wake.prompts, f.messageStatus(fyi))
+	}
+}
+
+// When a claim cannot hold everything, --fyi mail stays back and the mail that
+// must go out now does not.
+func TestFYIMailDoesNotCrowdOutUrgentMail(t *testing.T) {
+	setup := func(t *testing.T) (string, int64) {
+		home := messageTestHome(t)
+		for index := range turnHookMaxItems + 1 {
+			sendTestFYI(t, home, "gm-omp-nag", "deimos", fmt.Sprintf("report %d is done", index))
+		}
+		return home, sendTestMessage(t, home, "gm-omp-nag", "deimos", "Stop the deploy")
+	}
+	t.Run("hub claim", func(t *testing.T) {
+		home, id := setup(t)
+		client, base := hubWorkClient(t, home, "deimos")
+		claimed := hubOMPClaim(t, client, base)
+		if len(claimed) != 1 || !strings.Contains(claimed[0].Prompt, fmt.Sprintf("message show %d:", id)) && !strings.Contains(claimed[0].Prompt, fmt.Sprintf(", %d. ", id)) {
+			t.Fatalf("claimed = %+v, want one entry naming message %d", claimed, id)
+		}
+	})
+	t.Run("stop hook", func(t *testing.T) {
+		home, id := setup(t)
+		stdout, _ := runTurnHook(t, home, "deimos", "codex", "Stop",
+			`{"session_id":"s1","turn_id":"t1","hook_event_name":"Stop","stop_hook_active":false,"last_assistant_message":"done"}`)
+		if !strings.Contains(stdout, "Stop the deploy") {
+			t.Fatalf("Stop does not show message %d: %q", id, stdout)
+		}
+	})
+}
+
+// The wait a sender asked for is not age: a client that retires mail older than
+// an hour still gets --fyi mail at its limit.
+func TestHubOMPMaxAgeDoesNotRetireWaitingFYIMail(t *testing.T) {
+	original := turnHookNow
+	t.Cleanup(func() { turnHookNow = original })
+	home := messageTestHome(t)
+	id := sendTestFYI(t, home, "gm-omp-nag", "deimos", "The deploy is done")
+	client, base := hubWorkClient(t, home, "deimos")
+	turnHookNow = func() time.Time { return time.Now().Add(fyiWait + time.Minute) }
+	status, body := hubCall(t, client, http.MethodPost, base+"/v1/notifications/omp/claim", "", `{"max_age_seconds":3600}`)
+	if status != http.StatusOK || !strings.Contains(body, fmt.Sprintf("message show %d", id)) {
+		t.Fatalf("claim at the limit = %d %s, want message %d", status, body, id)
+	}
+}
+
+// A short fyi_max_wait is the limit even for a coordinator, whose routine mail
+// may wait longer.
+func TestFYILimitHoldsForACoordinator(t *testing.T) {
+	f := newDeferralNoticeFixtureWith(t, "agent:worker", nil, strings.Replace(routineWakeOrg, "[org]\n", "[org]\nfyi_max_wait = \"5m\"\n", 1))
+	f.bindWorker()
+	message, at := f.sendViaCLI("owner", "worker", "the deploy is done", "--fyi")
+	f.tick(at.Add(4 * time.Minute))
+	f.requireNoWake("before the limit")
+	f.tick(at.Add(5*time.Minute + time.Second))
+	f.requireDelivered(message)
 }

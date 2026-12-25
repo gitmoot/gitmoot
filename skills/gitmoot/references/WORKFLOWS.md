@@ -819,7 +819,8 @@ in the inbox at once, but it starts no turn, whoever sent it:
 
 - an idle recipient gets it together with its next wake, or once it starts a
   turn for another reason, and at the latest 2 hours after it was sent;
-- a working recipient gets it in that turn, after the usual two minutes;
+- a working recipient gets it in that turn, after the usual two minutes (a remote
+  omp seat does not report that it is working, so there it waits as for an idle one);
 - several waiting messages arrive as one notice (up to ten per notice).
 
 The sender sees `notification=waits, no answer needed` and gets no "waited
