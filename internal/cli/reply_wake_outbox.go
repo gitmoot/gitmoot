@@ -184,6 +184,12 @@ type replyWakeDrainPass struct {
 	// (withOrgSnapshotMemo). The pass forgets it after each delivery and
 	// before its closing recheck.
 	snapshots *orgSnapshotMemo
+	// woken holds the recipients this pass delivered a wake to and claimed the
+	// rows it did so with; joining is set while joinWoken hands those
+	// recipients their waiting --fyi mail.
+	woken   map[string]bool
+	claimed map[int64]bool
+	joining bool
 }
 
 // newReplyWakeDrainPass starts a pass. A non-positive hold falls back to the
@@ -205,6 +211,8 @@ func newReplyWakeDrainPass(store wakeOutboxStore, hold time.Duration, resolve re
 		expireRecipient:   make(map[int64]string),
 		recheckExpireOnly: make(map[string][]int64),
 		snapshots:         &orgSnapshotMemo{},
+		woken:             make(map[string]bool),
+		claimed:           make(map[int64]bool),
 	}
 }
 
@@ -342,6 +350,13 @@ func drainReplyWakeOutboxWithHealth(ctx context.Context, store wakeOutboxStore, 
 			emitErrs = append(emitErrs, err)
 		}
 	}
+	if err := pass.joinWoken(ctx, groups, keys, now); err != nil {
+		var recorded wakeOutcomeRecordedError
+		if !errors.As(err, &recorded) {
+			return replyWakeOutboxHealth{}, err
+		}
+		emitErrs = append(emitErrs, err)
+	}
 	if err := pass.confirmRecheck(ctx, now); err != nil {
 		return replyWakeOutboxHealth{}, err
 	}
@@ -425,7 +440,7 @@ func (p *replyWakeDrainPass) drainGroup(ctx context.Context, items []db.WakeOutb
 			}
 		}
 		recipientHold := p.hold
-		if status.state == org.StateIdle || groupClaimed || status.reason != "" {
+		if status.state == org.StateIdle || groupClaimed || p.joining || status.reason != "" {
 			recipientHold = 0
 		}
 		matchingRules := matchingWakeRules(delivery.rules, event)
@@ -435,10 +450,11 @@ func (p *replyWakeDrainPass) drainGroup(ctx context.Context, items []db.WakeOutb
 				return err
 			}
 		}
-		if !groupClaimed && status.reason == "" {
+		if !groupClaimed && !p.joining && status.reason == "" {
 			// Routine mail to a coordinator waits even for an idle seat
-			// (#3239); a member that must wake at once releases the batch.
-			recipientHold = max(recipientHold, status.routine.hold(batch))
+			// (#3239), and --fyi mail for the next turn of any seat; a member
+			// that must wake at once releases the group.
+			recipientHold = max(recipientHold, status.routine.hold(items, status.state == org.StateWorking))
 		}
 		if len(matchingRules) == 0 {
 			// Pending remains an explicit never-attempted state. A rule added
@@ -499,6 +515,9 @@ func (p *replyWakeDrainPass) drainGroup(ctx context.Context, items []db.WakeOutb
 		if claimed {
 			p.mutated = true
 			groupClaimed = true
+			for _, id := range ids {
+				p.claimed[id] = true
+			}
 			event.WakeOutboxIDs = ids
 			err := emitReplyWakeOutboxEvent(ctx, delivery.sink, event, matchingRules)
 			// A delivery changes its seat's state; later probes look again.
@@ -506,11 +525,35 @@ func (p *replyWakeDrainPass) drainGroup(ctx context.Context, items []db.WakeOutb
 			if err != nil {
 				return fmt.Errorf("emit claimed %s wake: %w", event.WakeKind, err)
 			}
+			p.woken[strings.ToLower(strings.TrimSpace(batch[0].TargetRole))] = true
 			logWakeDeliveredAfterDeferral(recipient, batch, now)
 		}
 		start = end
 	}
 	return nil
+}
+
+// joinWoken delivers the groups that hold only --fyi mail for a recipient this
+// pass has just woken for another reason.
+func (p *replyWakeDrainPass) joinWoken(ctx context.Context, groups map[string][]db.WakeOutboxObligation, keys []string, now time.Time) error {
+	p.joining = true
+	defer func() { p.joining = false }()
+	var errs []error
+	for _, key := range keys {
+		items := groups[key]
+		if p.claimed[items[0].ID] || !p.woken[strings.ToLower(strings.TrimSpace(items[0].TargetRole))] ||
+			slices.ContainsFunc(items, func(row db.WakeOutboxObligation) bool { return !row.MessageFYI || !roleMail(row) }) {
+			continue
+		}
+		if err := p.drainGroup(ctx, items, now); err != nil {
+			errs = append(errs, err)
+			var recorded wakeOutcomeRecordedError
+			if !errors.As(err, &recorded) {
+				break
+			}
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // confirmRecheck probes each recipient whose later groups reused a skipped
@@ -871,6 +914,13 @@ func drainFreshReplyWakeOutbox(ctx context.Context, store wakeOutboxStore, hold 
 				}
 			}
 		}
+		if err := pass.joinWoken(ctx, groups, keys, now); err != nil {
+			errs = append(errs, err)
+			var recorded wakeOutcomeRecordedError
+			if !errors.As(err, &recorded) {
+				return errors.Join(errs...)
+			}
+		}
 	}
 	if err := pass.confirmRecheck(ctx, now); err != nil {
 		// As in the full pass: an unconfirmed recheck leaves nominations
@@ -940,11 +990,12 @@ func classifyWakeOutboxObligations(
 	routes := make([]db.EventRuleRoute, 0, len(obligations.Pending))
 	seenRoutes := make(map[string]struct{})
 	groupCreated := make(map[string]time.Time)
-	// The routine hold is decided per group batch, as drainGroup decides it.
-	groupBatches, err := wakeOutboxGroupBatches(obligations.Pending)
+	// The routine hold is decided per group, as drainGroup decides it.
+	groups, _, err := groupWakeOutboxObligations(obligations.Pending)
 	if err != nil {
 		return replyWakeOutboxHealth{}, err
 	}
+	groupHold := make(map[string]time.Duration, len(groups))
 	recipientStates := known
 	if recipientStates == nil {
 		recipientStates = make(map[string]messageRecipientStatus)
@@ -991,7 +1042,12 @@ func classifyWakeOutboxObligations(
 						rowHold = 0
 					}
 					if status.reason == "" {
-						rowHold = max(rowHold, status.routine.hold(groupBatches[key]))
+						routineHold, known := groupHold[key]
+						if !known {
+							routineHold = status.routine.hold(groups[key], status.state == org.StateWorking)
+							groupHold[key] = routineHold
+						}
+						rowHold = max(rowHold, routineHold)
 					}
 				}
 			}

@@ -61,7 +61,17 @@ func staleNotificationThreshold(paths config.Paths) time.Duration {
 	return cfg.NotificationStaleAfter()
 }
 
-func loadStaleNotificationReport(ctx context.Context, store *db.Store, threshold time.Duration, now time.Time) (staleNotificationReport, error) {
+// fyiMaxWait is how long --fyi mail may wait on purpose, read like
+// staleNotificationThreshold.
+func fyiMaxWait(paths config.Paths) time.Duration {
+	cfg, err := config.LoadOrg(paths)
+	if err != nil {
+		return config.DefaultFYIMaxWait
+	}
+	return cfg.FYIMaxWait()
+}
+
+func loadStaleNotificationReport(ctx context.Context, store *db.Store, threshold, fyiWait time.Duration, now time.Time) (staleNotificationReport, error) {
 	stale, err := store.ListStaleNotifications(ctx, now.Add(-threshold))
 	if err != nil {
 		return staleNotificationReport{}, fmt.Errorf("list stale notifications: %w", err)
@@ -94,6 +104,10 @@ func loadStaleNotificationReport(ctx context.Context, store *db.Store, threshold
 		created, err := time.Parse(time.RFC3339Nano, row.CreatedAt)
 		if err != nil {
 			return staleNotificationReport{}, fmt.Errorf("parse stale notification created_at for row %d: %w", row.ID, err)
+		}
+		if row.MessageFYI && now.Before(created.Add(fyiWait+threshold)) {
+			// Waiting for the recipient's next turn, as its sender asked.
+			continue
 		}
 		key := groupKey{role: row.TargetRole}
 		switch route {
@@ -222,7 +236,7 @@ func readStaleNotificationReport(paths config.Paths, now time.Time) (report stal
 		return staleNotificationReport{}, true, err
 	}
 	defer store.Close()
-	report, err = loadStaleNotificationReport(context.Background(), store, staleNotificationThreshold(paths), now)
+	report, err = loadStaleNotificationReport(context.Background(), store, staleNotificationThreshold(paths), fyiMaxWait(paths), now)
 	return report, true, err
 }
 

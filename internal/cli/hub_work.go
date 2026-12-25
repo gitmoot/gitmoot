@@ -151,7 +151,7 @@ func registerHubWorkEndpoints(handle func(string, hubHandler), home string, stor
 		}
 		return http.StatusCreated, map[string]any{"review": output, "warnings": hubWarnings(warnings)}, nil
 	})
-	handle("POST /v1/notifications/claim", func(ctx context.Context, caller hub.Caller, _ config.OrgConfig, r *http.Request) (int, any, error) {
+	handle("POST /v1/notifications/claim", func(ctx context.Context, caller hub.Caller, org config.OrgConfig, r *http.Request) (int, any, error) {
 		var input struct {
 			Runtime string `json:"runtime"`
 			Event   string `json:"event"`
@@ -159,7 +159,7 @@ func registerHubWorkEndpoints(handle func(string, hubHandler), home string, stor
 		if err := decodeHubBody(r, &input); err != nil {
 			return http.StatusBadRequest, nil, err
 		}
-		request := turnHookRequest{runtime: strings.ToLower(strings.TrimSpace(input.Runtime)), event: strings.TrimSpace(input.Event)}
+		request := turnHookRequest{runtime: strings.ToLower(strings.TrimSpace(input.Runtime)), event: strings.TrimSpace(input.Event), fyiWait: org.FYIMaxWaitFor(caller.Role)}
 		if err := request.validate(); err != nil {
 			return http.StatusBadRequest, nil, err
 		}

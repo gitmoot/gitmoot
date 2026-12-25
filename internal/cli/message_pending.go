@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -50,6 +51,8 @@ type turnHookRequest struct {
 	event   string
 	role    string
 	home    string
+	// fyiWait is how long --fyi mail may wait instead of extending a turn.
+	fyiWait time.Duration
 }
 
 // turnHookStdin carries the only hook-input fields this command acts on.
@@ -233,6 +236,7 @@ func claimTurnHookNotifications(request turnHookRequest, input turnHookStdin, in
 		if err != nil {
 			return err
 		}
+		request.fyiWait = cfg.FYIMaxWaitFor(role)
 		output, err = claimTurnHookForRole(claimCtx, start, store, role, request, stderr)
 		return err
 	})
@@ -263,8 +267,13 @@ func claimTurnHookRows(ctx context.Context, store *db.Store, role string, reques
 	// A tool-return hook is inside a working turn. Prompt-submit and Stop
 	// hooks are idle boundaries, so they release mail without a batching wait.
 	// A turn hook shows mail inside a turn the seat is already taking, so it
-	// wakes nobody and holds no routine mail.
-	candidates, more, err := eligibleInboxRows(ctx, store, role, request.event == turnHookPostToolUse, routineWakePolicy{}, now, stderr)
+	// wakes nobody and holds no routine mail. A Stop hook that shows mail
+	// makes the seat go on, so --fyi mail waits there like for an idle seat.
+	var policy routineWakePolicy
+	if request.event == turnHookStop {
+		policy.fyi = request.fyiWait
+	}
+	candidates, more, err := eligibleInboxRows(ctx, store, role, request.event == turnHookPostToolUse, policy, now, stderr)
 	if err != nil || len(candidates) == 0 {
 		return nil, false, err
 	}
@@ -317,7 +326,7 @@ func eligibleInboxRows(ctx context.Context, store *db.Store, role string, workin
 	if err != nil {
 		return nil, false, fmt.Errorf("list event rules: %w", err)
 	}
-	grouped := working || routine.window > 0
+	grouped := working || routine.active()
 	routed := make([]inboxCandidate, 0, len(obligations.Pending))
 	groups := make(map[string][]db.WakeOutboxObligation)
 	for _, row := range obligations.Pending {
@@ -346,25 +355,26 @@ func eligibleInboxRows(ctx context.Context, store *db.Store, role string, workin
 	}
 	eligible := make([]inboxCandidate, 0, len(routed))
 	more := false
-	dueGroups := make(map[string]bool)
+	dueGroups := make(map[string]bool, len(groups))
+	anyDue := false
+	for key, group := range groups {
+		// The group's oldest row anchors its hold, as in drainGroup.
+		createdAt, err := time.Parse(time.RFC3339Nano, group[0].CreatedAt)
+		if err != nil {
+			return nil, false, fmt.Errorf("parse notification %d creation time: %w", group[0].ID, err)
+		}
+		hold := routine.hold(group, working)
+		if working {
+			hold = max(hold, replyWakeCoalescingWindow)
+		}
+		dueGroups[key] = !now.Before(createdAt.Add(hold))
+		anyDue = anyDue || dueGroups[key]
+	}
 	for _, candidate := range routed {
-		if grouped {
-			due, seen := dueGroups[candidate.group]
-			if !seen {
-				// The group's oldest row anchors its hold, as in drainGroup.
-				oldest := groups[candidate.group][0]
-				createdAt, err := time.Parse(time.RFC3339Nano, oldest.CreatedAt)
-				if err != nil {
-					return nil, false, fmt.Errorf("parse notification %d creation time: %w", oldest.ID, err)
-				}
-				hold := routine.hold(groups[candidate.group])
-				if working {
-					hold = max(hold, replyWakeCoalescingWindow)
-				}
-				due = !now.Before(createdAt.Add(hold))
-				dueGroups[candidate.group] = due
-			}
-			if !due {
+		if grouped && !dueGroups[candidate.group] {
+			// Mail that starts a turn takes a group of only --fyi mail along.
+			onlyFYI := !slices.ContainsFunc(groups[candidate.group], func(row db.WakeOutboxObligation) bool { return !routine.fyiRow(row) })
+			if !anyDue || !onlyFYI {
 				continue
 			}
 		}

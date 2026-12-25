@@ -38,7 +38,11 @@ func inboxWakeDetail(batch []db.WakeOutboxObligation, event *events.Event) {
 			}
 		}
 		preview := truncateForWake(terminalSafeWorkflowText(workflow.RedactCommentText(entry.MessageBody)), 180)
-		fmt.Fprintf(&detail, "message %d [%s] thread %d from %s; gitmoot message show %d: %s. ", entry.MessageID, entry.MessageKind, entry.MessageThreadID, entry.MessageSender, entry.MessageID, preview)
+		kind := entry.MessageKind
+		if entry.MessageFYI {
+			kind += ", no answer needed"
+		}
+		fmt.Fprintf(&detail, "message %d [%s] thread %d from %s; gitmoot message show %d: %s. ", entry.MessageID, kind, entry.MessageThreadID, entry.MessageSender, entry.MessageID, preview)
 		shown++
 		if detail.Len() > 1400 && shown < len(ids) {
 			fmt.Fprintf(&detail, "%d more not previewed; their IDs are listed above.", len(ids)-shown)

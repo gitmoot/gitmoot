@@ -50,6 +50,15 @@ func sendTestMessage(t *testing.T, home, from, to, body string) int64 {
 	return sent.ID
 }
 
+func sendTestFYI(t *testing.T, home, from, to, body string) int64 {
+	t.Helper()
+	var sent messageTestResult
+	if err := json.Unmarshal(messageCLI(t, home, from, "send", to, body, "--fyi"), &sent); err != nil {
+		t.Fatal(err)
+	}
+	return sent.ID
+}
+
 func showTestMessage(t *testing.T, home, role string, id int64) messageTestResult {
 	t.Helper()
 	var shown messageTestResult

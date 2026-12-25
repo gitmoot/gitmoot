@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -19,10 +20,10 @@ import (
 // messageUsage lists each message subcommand's usage line in display order, so
 // the full usage and a single subcommand's usage never drift apart.
 var messageUsage = []struct{ action, line string }{
-	{"send", `gitmoot message send ROLE "TEXT" [--urgent] [--campaign LABEL] [--role ROLE] [--json] [--home DIR]`},
+	{"send", `gitmoot message send ROLE "TEXT" [--urgent|--fyi] [--campaign LABEL] [--role ROLE] [--json] [--home DIR]`},
 	{"inbox", `gitmoot message inbox [--before ID] [--limit 20] [--role ROLE] [--json] [--home DIR]`},
 	{"show", `gitmoot message show ID [--thread] [--before ID] [--limit 20] [--role ROLE] [--json] [--home DIR]`},
-	{"reply", `gitmoot message reply ID "TEXT" [--urgent] [--role ROLE] [--json] [--home DIR]`},
+	{"reply", `gitmoot message reply ID "TEXT" [--urgent|--fyi] [--role ROLE] [--json] [--home DIR]`},
 	{"escalate", `gitmoot message escalate [--campaign LABEL] [--to ROLE] [--repo OWNER/REPO] [--role ROLE] [--json] [--home DIR] "QUESTION"`},
 	{"resolve", `gitmoot message resolve ID [--answer TEXT | --note ID] [--role ROLE] [--json] [--home DIR]`},
 	{"pending", `gitmoot message pending --claim --hook UserPromptSubmit|PostToolUse|Stop --runtime claude|codex`},
@@ -38,6 +39,8 @@ Sender defaults to GITMOOT_ORG_ROLE, then the current registered Herdr pane.
 Saved mail, notification submission, reading and task completion are separate facts.
 A coordinator's routine mail waits up to [org] wake_coalesce_window (default 10m) and arrives
 as one wake; --urgent wakes the recipient at once. Mail from the recipient's parent chain never waits.
+--fyi marks mail that needs no answer, such as status or thanks: it is in the inbox at once but starts
+no turn. The recipient gets it with its next turn, after [org] fyi_max_wait (default 2h) at the latest.
 Escalations track decisions; directives retain issuer and recipient authority checks.`
 
 func printMessageUsage(w io.Writer) {
@@ -198,12 +201,13 @@ func runMessage(args []string, stdout, stderr io.Writer) int {
 	before := int64(0)
 	limit := 20
 	thread := false
-	urgent := false
+	var marks messageMarks
 	if action == "show" {
 		fs.BoolVar(&thread, "thread", false, "show the conversation thread")
 	}
 	if action == "send" || action == "reply" {
-		fs.BoolVar(&urgent, "urgent", false, "wake the recipient at once; never held with routine mail")
+		fs.BoolVar(&marks.urgent, "urgent", false, "wake the recipient at once; never held with routine mail")
+		fs.BoolVar(&marks.fyi, "fyi", false, "no answer needed: wait for the recipient's next turn")
 	}
 	if action == "send" {
 		fs.StringVar(&workflowID, "campaign", "", "optional registered campaign")
@@ -241,9 +245,14 @@ func runMessage(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "inbox requires --before >= 0 and --limit 1–100")
 		return 2
 	}
-	request := messageRequest{action: action, id: id, args: args, workflowID: workflowID, before: before, limit: limit, thread: thread, urgent: urgent}
+	if err := marks.validate(); err != nil {
+		fmt.Fprintln(stderr, "message:", err)
+		return 2
+	}
+	request := messageRequest{action: action, id: id, args: args, workflowID: workflowID, before: before, limit: limit, thread: thread, marks: marks}
 	if handled, code := runMessageViaHub(*home, *roleFlag, request, *jsonOutput, stdout, stderr); handled {
 		if code == 0 {
+			hintFYIText(stderr, request)
 			maybeRegisterAgyForHome(*home)
 		}
 		return code
@@ -277,9 +286,9 @@ func runMessage(args []string, stdout, stderr io.Writer) int {
 		if action == "show" {
 			message, err = store.GetMessage(ctx, id, role)
 		} else if action == "reply" {
-			message, err = replyMessage(ctx, store, cfg, role, id, args[2], urgent, nil)
+			message, err = replyMessage(ctx, store, cfg, role, id, args[2], marks, nil)
 		} else {
-			message, err = sendMessage(ctx, store, cfg, role, args[1], args[2], workflowID, urgent, nil)
+			message, err = sendMessage(ctx, store, cfg, role, args[1], args[2], workflowID, marks, nil)
 		}
 		if errors.Is(err, sql.ErrNoRows) {
 			return errors.New("message not found or not visible to this role")
@@ -293,8 +302,37 @@ func runMessage(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "message:", err)
 		return 1
 	}
+	hintFYIText(stderr, request)
 	maybeRegisterAgyForHome(*home)
 	return 0
+}
+
+// messageMarks is how the sender wants a message delivered. The zero value is
+// ordinary mail.
+type messageMarks struct {
+	urgent bool // wake the recipient at once
+	fyi    bool // needs no answer: wait for the recipient's next turn
+}
+
+func (m messageMarks) validate() error {
+	if m.urgent && m.fyi {
+		return errors.New("--urgent wakes the recipient at once and --fyi never wakes it; use one of them")
+	}
+	return nil
+}
+
+// fyiDoubt matches text that seems to want something from its reader.
+var fyiDoubt = regexp.MustCompile(`(?i)\?(?:[\s"')]|$)|\b(?:blocked|urgent|please|asap|immediately)\b`)
+
+// hintFYIText tells the sender of --fyi mail that its text looks like it wants
+// an answer. The message is sent either way.
+func hintFYIText(stderr io.Writer, request messageRequest) {
+	if !request.marks.fyi {
+		return
+	}
+	if match := strings.TrimSpace(fyiDoubt.FindString(request.args[2])); match != "" {
+		fmt.Fprintf(stderr, "message: hint: the text contains %q, but --fyi mail may wait and is not answered. If you need something, send it again without --fyi.\n", match)
+	}
 }
 
 // messageRequest is a parsed message inbox/show/send/reply command.
@@ -306,7 +344,7 @@ type messageRequest struct {
 	before     int64
 	limit      int
 	thread     bool
-	urgent     bool
+	marks      messageMarks
 }
 
 // printMessageList prints an inbox page or a thread, from the local store or
@@ -328,7 +366,7 @@ func printMessageList(stdout io.Writer, request messageRequest, messages []db.Me
 		fmt.Fprintln(stdout, "No messages.")
 	}
 	for _, m := range messages {
-		fmt.Fprintf(stdout, "%d  %s  from %s  thread %d  notification=%s  lifecycle=%s\n  %s\n", m.ID, m.Kind, m.Sender, m.ThreadID, m.Status, m.Lifecycle, terminalSafeWorkflowText(m.Body))
+		fmt.Fprintf(stdout, "%d  %s  from %s  thread %d  notification=%s  lifecycle=%s\n  %s\n", m.ID, m.Kind, m.Sender, m.ThreadID, messageNotification(m), m.Lifecycle, terminalSafeWorkflowText(m.Body))
 	}
 	if len(messages) == request.limit {
 		fmt.Fprintf(stdout, "Older messages: gitmoot message inbox --before %d\n", messages[len(messages)-1].ID)
@@ -342,7 +380,7 @@ func printMessageResult(stdout io.Writer, action string, message db.Message, jso
 		return writeJSON(stdout, newMessageJSON(message))
 	}
 	if action != "show" {
-		fmt.Fprintf(stdout, "saved message %d from %s to %s; notification=%s; no acknowledgment required\n", message.ID, message.Sender, message.Recipient, message.Status)
+		fmt.Fprintf(stdout, "saved message %d from %s to %s; notification=%s; no acknowledgment required\n", message.ID, message.Sender, message.Recipient, messageNotification(message))
 		return nil
 	}
 	printInboxMessage(stdout, message)
@@ -353,16 +391,16 @@ func printMessageResult(stdout io.Writer, action string, message db.Message, jso
 // both send through it, so a remote send is checked exactly like a local one.
 // origin is nil for a local send; a hub send passes its machine, and the
 // attribution commits with the message.
-func sendMessage(ctx context.Context, store *db.Store, cfg config.OrgConfig, role, recipient, body, workflowID string, urgent bool, origin *db.HubWriteOrigin) (db.Message, error) {
+func sendMessage(ctx context.Context, store *db.Store, cfg config.OrgConfig, role, recipient, body, workflowID string, marks messageMarks, origin *db.HubWriteOrigin) (db.Message, error) {
 	recipient = strings.ToLower(strings.TrimSpace(recipient))
 	if _, ok := cfg.Role(recipient); !ok {
 		return db.Message{}, fmt.Errorf("unknown recipient role %q", recipient)
 	}
-	return createMessage(ctx, store, db.Message{Sender: role, Recipient: recipient, Body: body, WorkflowID: workflowID, Urgent: urgent}, origin)
+	return createMessage(ctx, store, cfg, recipient, db.Message{Sender: role, Recipient: recipient, Body: body, WorkflowID: workflowID}, marks, origin)
 }
 
 // replyMessage answers message id, visible to role, in its thread.
-func replyMessage(ctx context.Context, store *db.Store, cfg config.OrgConfig, role string, id int64, body string, urgent bool, origin *db.HubWriteOrigin) (db.Message, error) {
+func replyMessage(ctx context.Context, store *db.Store, cfg config.OrgConfig, role string, id int64, body string, marks messageMarks, origin *db.HubWriteOrigin) (db.Message, error) {
 	parent, err := store.GetMessage(ctx, id, role)
 	if err != nil {
 		return db.Message{}, errors.New("message not found or not visible to this role")
@@ -375,20 +413,38 @@ func replyMessage(ctx context.Context, store *db.Store, cfg config.OrgConfig, ro
 		return db.Message{}, fmt.Errorf("recipient role %q is retired", recipient)
 	}
 	// The store derives the recipient and campaign from the parent.
-	return createMessage(ctx, store, db.Message{Sender: role, Body: body, ReplyTo: id, Urgent: urgent}, origin)
+	return createMessage(ctx, store, cfg, recipient, db.Message{Sender: role, Body: body, ReplyTo: id}, marks, origin)
 }
 
-func createMessage(ctx context.Context, store *db.Store, input db.Message, origin *db.HubWriteOrigin) (db.Message, error) {
+func createMessage(ctx context.Context, store *db.Store, cfg config.OrgConfig, recipient string, input db.Message, marks messageMarks, origin *db.HubWriteOrigin) (db.Message, error) {
+	if err := marks.validate(); err != nil {
+		return db.Message{}, err
+	}
+	input.Urgent = marks.urgent
+	// Where no such mail waits (switched off, the owner), it is ordinary mail.
+	input.FYI = marks.fyi && cfg.FYIMaxWaitFor(recipient) > 0
 	if origin != nil {
 		return store.CreateHubMessage(ctx, input, *origin)
 	}
 	return store.CreateMessage(ctx, input)
 }
 
+// messageNotification is the notification state shown to a person. --fyi mail
+// that waits is not undelivered: it waits because its sender asked for it.
+func messageNotification(message db.Message) string {
+	if message.FYI && message.Status == "queued" {
+		return "waits, no answer needed"
+	}
+	return message.Status
+}
+
 func printInboxMessage(stdout io.Writer, message db.Message) {
-	fmt.Fprintf(stdout, "Message %d · %s · thread %d · from %s to %s · notification=%s\n", message.ID, message.Kind, message.ThreadID, message.Sender, message.Recipient, message.Status)
+	fmt.Fprintf(stdout, "Message %d · %s · thread %d · from %s to %s · notification=%s\n", message.ID, message.Kind, message.ThreadID, message.Sender, message.Recipient, messageNotification(message))
 	if message.Historical {
 		fmt.Fprintln(stdout, "Historical record; not replayed by migration.")
+	}
+	if message.FYI {
+		fmt.Fprintln(stdout, "No answer needed.")
 	}
 	if message.Lifecycle != "" {
 		fmt.Fprintf(stdout, "Lifecycle: %s\n", message.Lifecycle)

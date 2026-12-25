@@ -166,6 +166,8 @@ type WakeOutboxObligation struct {
 	MessageSourcePayload string
 	// MessageUrgent is the inbox message's urgent mark (#3239).
 	MessageUrgent bool
+	// MessageFYI is the inbox message's "no answer needed" mark.
+	MessageFYI bool
 	// DeferralNoticeAt is when someone was told this wake is still
 	// undelivered ("" when not yet): the message's sender (#2574) or, for a
 	// wake that carries no message, the seat's org parent (#3009). One notice
@@ -486,7 +488,7 @@ func listWakeOutboxObligations(
 			&entry.CoalesceKey, &entry.State, &entry.AttemptCount,
 			&entry.LastError, &entry.CreatedAt, &entry.AttemptedAt,
 			&entry.FinishedAt, &entry.UpdatedAt, &deferralNoticeAt, &directivePhase, &directiveBody,
-			&message.ID, &message.ThreadID, &message.Kind, &message.Sender, &message.Body, &message.SourcePayload, &message.Urgent,
+			&message.ID, &message.ThreadID, &message.Kind, &message.Sender, &message.Body, &message.SourcePayload, &message.Urgent, &message.FYI,
 		); err != nil {
 			return WakeOutboxObligationProjection{}, err
 		}
@@ -500,6 +502,7 @@ func listWakeOutboxObligations(
 			MessageKind: message.Kind, MessageSender: message.Sender,
 			MessageBody: message.Body, MessageSourcePayload: message.SourcePayload,
 			MessageUrgent:    message.Urgent,
+			MessageFYI:       message.FYI,
 			DeferralNoticeAt: deferralNoticeAt,
 		}
 		interpretation, ok := interpretWakeOutboxState(entry.State)
@@ -648,7 +651,7 @@ SELECT wake_outbox.id, wake_outbox.source_kind, wake_outbox.source_id, target_ro
 		COALESCE(inbox.sender,''),
 		CASE WHEN ` + wakeOutboxBodyStates + ` THEN COALESCE(inbox.body,'') ELSE '' END,
 		CASE WHEN ` + wakeOutboxBodyStates + ` THEN COALESCE(inbox.source_payload,'') ELSE '' END,
-		COALESCE(inbox.urgent,0)
+		COALESCE(inbox.urgent,0), COALESCE(inbox.fyi,0)
 FROM wake_outbox
 LEFT JOIN messages inbox ON inbox.source_kind=wake_outbox.source_kind AND inbox.source_id=wake_outbox.source_id AND inbox.recipient=wake_outbox.target_role
 WHERE ` + predicate + `

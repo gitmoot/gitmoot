@@ -35,7 +35,7 @@ func insertInboxMessageTx(ctx context.Context, tx *sql.Tx, m Message) error {
 		_, err := tx.ExecContext(ctx, `INSERT INTO messages(id,thread_id,reply_to,sender,recipient,body,kind,source_kind,source_id,historical,source_payload) VALUES(?,?,?,?,?,?,?,?,?,1,?)`, m.ID, m.ThreadID, parent, m.Sender, m.Recipient, m.Body, m.Kind, m.SourceKind, m.SourceID, m.SourcePayload)
 		return err
 	}
-	_, err := tx.ExecContext(ctx, `INSERT INTO messages(id,thread_id,reply_to,sender,recipient,body,kind,source_kind,source_id,source_payload,urgent) VALUES(?,?,?,?,?,?,?,?,?,?,?)`, m.ID, m.ThreadID, parent, m.Sender, m.Recipient, m.Body, m.Kind, m.SourceKind, m.SourceID, m.SourcePayload, m.Urgent)
+	_, err := tx.ExecContext(ctx, `INSERT INTO messages(id,thread_id,reply_to,sender,recipient,body,kind,source_kind,source_id,source_payload,urgent,fyi) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`, m.ID, m.ThreadID, parent, m.Sender, m.Recipient, m.Body, m.Kind, m.SourceKind, m.SourceID, m.SourcePayload, m.Urgent, m.FYI)
 	return err
 }
 
