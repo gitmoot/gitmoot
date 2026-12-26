@@ -110,17 +110,16 @@ func runtimeProcessState(pid int) string {
 	return fields[0]
 }
 
-func configuredDaemonQuietKillAfter(home string, stdout io.Writer) time.Duration {
+func configuredDaemonQuietKillAfter(home string) (time.Duration, error) {
 	paths, err := pathsFromFlag(home)
 	if err != nil {
-		return config.DefaultDaemonQuietKillAfter
+		return 0, err
 	}
 	cfg, err := config.LoadDaemonRuntimeConfig(paths)
 	if err != nil {
-		writeLine(stdout, "quiet_kill_after config invalid; using default %s: %v", config.DefaultDaemonQuietKillAfter, err)
-		return config.DefaultDaemonQuietKillAfter
+		return 0, err
 	}
-	return cfg.QuietKillPolicy()
+	return cfg.QuietKillPolicy(), nil
 }
 
 // sweepRunningJobLiveness is the recurring same-boot crash detector. Startup

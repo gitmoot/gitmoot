@@ -749,6 +749,32 @@ func TestPollRepoLogDoesNotClaimAPerRepoWorkerPool(t *testing.T) {
 	}
 }
 
+// #3346. The quiet-kill default stands in for a config.toml that could not be
+// read, for that one repo: the next repo of the pass reads the file again.
+func TestTickConfigCacheRetriesQuietKillAfterAFailedRead(t *testing.T) {
+	home := t.TempDir()
+	paths := config.PathsForHome(home)
+	if err := config.Initialize(paths); err != nil {
+		t.Fatal(err)
+	}
+	cache := &tickConfigCache{}
+	for _, step := range []struct {
+		body string
+		want time.Duration
+	}{
+		{"[daemon]\nquiet_kill_after = \"3", config.DefaultDaemonQuietKillAfter},
+		{"[daemon]\nquiet_kill_after = \"3h\"\n", 3 * time.Hour},
+		{"[daemon]\nquiet_kill_after = \"5h\"\n", 3 * time.Hour}, // a success is kept for the pass
+	} {
+		if err := os.WriteFile(paths.ConfigFile, []byte(step.body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if got := cache.quietKillAfter(home, io.Discard); got != step.want {
+			t.Fatalf("quietKillAfter with config %q = %s, want %s", step.body, got, step.want)
+		}
+	}
+}
+
 // The per-tick config memo must read config.toml ONCE per tick and re-read it on
 // the next one: rewriting the file between two calls on the same cache must be
 // invisible, and visible immediately after reset(). That is the same measurement
