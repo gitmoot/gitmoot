@@ -124,6 +124,18 @@ func ompDeferralReason(reply ompDeliverReply) string {
 	return reply.Reason + " (" + reply.Detail + ")"
 }
 
+// OMPHeldForOperator reports whether a deferral reason (as ompDeferralReason
+// renders it) says that the message waits for the operator or a running turn,
+// and not that the session cannot take mail.
+func OMPHeldForOperator(reason string) bool {
+	word, _, _ := strings.Cut(reason, " ")
+	switch word {
+	case "operator_active", "draft", "busy":
+		return true
+	}
+	return false
+}
+
 func capabilityUnavailable(detail string) *NotificationDeferred {
 	if detail == "" {
 		return &NotificationDeferred{Reason: NotificationCapabilityUnavailable}

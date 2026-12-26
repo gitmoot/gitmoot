@@ -5,11 +5,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/gitmoot/gitmoot/internal/cockpit"
 	"github.com/gitmoot/gitmoot/internal/config"
 	"github.com/gitmoot/gitmoot/internal/db"
 	"github.com/gitmoot/gitmoot/internal/hub"
@@ -122,7 +124,7 @@ func registerHubOMPEndpoints(handle func(string, hubHandler), store *db.Store) {
 		}
 		now := turnHookNow()
 		// Attribution first: claimed rows leave pending and cannot be put back.
-		if err := store.RecordHubWrite(ctx, caller.Machine.ID, caller.Role, "notifications.omp.claim", "", now.UTC()); err != nil {
+		if err := store.RecordHubMailClaim(ctx, caller.Machine.ID, caller.Role, now.UTC()); err != nil {
 			return http.StatusInternalServerError, nil, errors.New("could not record the hub write; nothing was claimed")
 		}
 		var warnings bytes.Buffer
@@ -197,11 +199,12 @@ func registerHubOMPEndpoints(handle func(string, hubHandler), store *db.Store) {
 		if !delivered && input.Outcome != "deferred" {
 			return http.StatusBadRequest, nil, errors.New(`outcome must be "delivered" or "deferred"; an uncertain receipt is not reported`)
 		}
-		detail := hubOMPReceiptPrefix + caller.Machine.Name
+		detail, reason := hubOMPReceiptPrefix+caller.Machine.Name, ""
 		if !delivered {
-			if detail = strings.TrimSpace(input.Reason); detail == "" {
+			if reason = strings.TrimSpace(input.Reason); reason == "" {
 				return http.StatusBadRequest, nil, errors.New("a deferred outcome needs the add-on's reason")
 			}
+			detail = db.RemoteClientReasonPrefix + caller.Machine.Name + ": " + reason
 		}
 		now := time.Now().UTC()
 		if err := store.RecordHubWrite(ctx, caller.Machine.ID, caller.Role, "notifications.omp."+input.Outcome, fmt.Sprintf("%d@%s", input.ID, input.Attempt), now); err != nil {
@@ -215,6 +218,17 @@ func registerHubOMPEndpoints(handle func(string, hubHandler), store *db.Store) {
 		}
 		if err != nil {
 			return http.StatusInternalServerError, nil, fmt.Errorf("finish notification %d: %w", input.ID, err)
+		}
+		// A message held for the operator is neither a delivery nor a refusal.
+		var healthErr error
+		if delivered {
+			healthErr = store.EndHubMailRefusal(ctx, caller.Machine.ID, caller.Role)
+		} else if !cockpit.OMPHeldForOperator(reason) {
+			healthErr = store.RecordHubMailRefusal(ctx, caller.Machine.ID, caller.Role, reason, now, hubMailStallAfter)
+		}
+		if healthErr != nil {
+			// The outcome itself is recorded; only the machine's notice waits.
+			slog.Warn("record mail health", "machine", caller.Machine.Name, "error", healthErr)
 		}
 		if row, ok := inFlight.take(input.ID); ok && delivered {
 			var warnings bytes.Buffer

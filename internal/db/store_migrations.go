@@ -3709,6 +3709,15 @@ CREATE INDEX idx_jobs_workflow_id ON jobs(workflow_id, state, created_at, update
 	`
 ALTER TABLE messages ADD COLUMN fyi INTEGER NOT NULL DEFAULT 0;
 	`,
+	// #3347: what each machine's mail client last did, so a machine that
+	// stops delivering is reported once instead of once per message.
+	`
+ALTER TABLE hub_machines ADD COLUMN mail_stall_reported_at TEXT NOT NULL DEFAULT '';
+ALTER TABLE hub_machine_roles ADD COLUMN mail_claimed_at TEXT NOT NULL DEFAULT '';
+ALTER TABLE hub_machine_roles ADD COLUMN mail_refusing_since TEXT NOT NULL DEFAULT '';
+ALTER TABLE hub_machine_roles ADD COLUMN mail_refused_at TEXT NOT NULL DEFAULT '';
+ALTER TABLE hub_machine_roles ADD COLUMN mail_refusing_reason TEXT NOT NULL DEFAULT '';
+	`,
 }
 
 // idxWakeOutboxOpenTerm2913 is the WHERE of the partial idx_wake_outbox_open
