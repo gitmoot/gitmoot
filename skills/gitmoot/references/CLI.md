@@ -17,6 +17,7 @@ disagrees, trust its live `--help`.
 - [gitmoot campaign register](#gitmoot-campaign-register)
 - [gitmoot campaign show](#gitmoot-campaign-show)
 - [gitmoot client](#gitmoot-client)
+- [gitmoot client deliver](#gitmoot-client-deliver)
 - [gitmoot client whoami](#gitmoot-client-whoami)
 - [gitmoot config](#gitmoot-config)
 - [gitmoot config path](#gitmoot-config-path)
@@ -278,6 +279,20 @@ role's pending mail on the hub and hands it to the omp inbox add-on of the
 local agent named by [client] agent. A delivery the add-on refuses goes back
 to pending with its reason; an unknown outcome is left for the hub's checks
 and is never sent twice. The pane is never typed into.
+```
+
+## gitmoot client deliver
+
+```text
+Usage of client deliver:
+  -home string
+    	home directory
+  -interval duration
+    	how often to ask the hub for new mail (1s to 5m0s) (default 10s)
+  -max-age duration
+    	retire, rather than deliver, mail that has waited longer than this (0 delivers all) (default 24h0m0s)
+  -once
+    	deliver what is pending now, then exit
 ```
 
 ## gitmoot client whoami

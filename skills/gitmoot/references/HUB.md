@@ -190,7 +190,8 @@ An omp seat gets its mail through its machine's omp inbox add-on, which only a
 local process can reach. Run the delivery loop on that machine:
 
 ```sh
-gitmoot client deliver            # every 10s; --once for a single pass
+gitmoot client deliver            # asks every 10s
+gitmoot client deliver --once     # a single pass
 ```
 
 Each pass claims the role's pending mail on the hub, hands it to the add-on of
@@ -202,14 +203,20 @@ Each pass claims the role's pending mail on the hub, hands it to the add-on of
 | Refused (nothing reached omp) | Back to pending, with the add-on's reason |
 | Unknown | Left attempted for the hub's aged-attempt check; never resent |
 
-A machine whose client has not asked for mail for 15 minutes, or has handed
-every message back for 15 minutes, is reported once to the parents of its roles
-and to `[org] held_wake_watcher`, and once more when it works again; after
-refusals that takes a delivered message. Mail that waits because the operator
-is typing, has a draft, or a turn is running is not a refusal. A waiting
-message shows the client's own reason while the client keeps asking.
-`--interval` is at most 5 minutes; a timer that runs `--once` has to run more
-often than every 15 minutes, or the machine is reported.
+Each role on a machine that has asked for mail is checked on its own. If any
+such role has not asked for 15 minutes, or has handed every message back for 15
+minutes, the machine is reported once to the parents of its roles and to
+`[org] held_wake_watcher`. One more notice follows when every such role asks
+again and has no open refusal run; any refusal takes a delivered message to
+clear. A role whose last request is more than 24 hours older than the newest
+one from its machine counts as moved away and is no longer checked there.
+Revoking and re-enrolling a reported machine keeps the open report but starts
+the checks afresh: the first request for mail closes it, and a fault that is
+still there is reported again. Mail that waits because the operator is
+typing, has a draft, or a turn is running is not a refusal. A waiting message
+shows the client's own reason while the client keeps asking. `--interval` is at
+most 5 minutes; a timer that runs `--once` has to run more often than every 15
+minutes, or the machine is reported.
 
 Mail that has waited longer than `--max-age` (24h by default) is not
 delivered. A client that was down for a long time therefore doesn't push a

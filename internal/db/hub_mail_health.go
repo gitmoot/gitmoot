@@ -18,12 +18,21 @@ const RemoteClientReasonPrefix = "refused by the client on "
 // clientSince: its own reason says more. It returns the reason each pending
 // row now has.
 func (s *Store) DeferRemoteNotifications(ctx context.Context, ids []int64, reason string, clientSince time.Time) (map[int64]string, error) {
+	reasons := make(map[int64]string, len(ids))
+	if len(ids) == 0 {
+		return reasons, nil
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback()
-	reasons := make(map[int64]string, len(ids))
+	// Take the write lock before reading (like CreateTaskSuccessor): a
+	// deferred transaction that reads first fails at once on upgrade when
+	// another process commits in between.
+	if _, err := tx.ExecContext(ctx, `UPDATE wake_outbox SET id = id WHERE id = ?`, ids[0]); err != nil {
+		return nil, err
+	}
 	for _, id := range ids {
 		var current, updated string
 		err := tx.QueryRowContext(ctx, `SELECT last_error, updated_at FROM wake_outbox WHERE id = ? AND state = 'pending'`, id).Scan(&current, &updated)
@@ -66,6 +75,13 @@ type HubMailRole struct {
 	RefusingReason string
 }
 
+// RefusalStalled reports a run of refusals longer than limit. It is measured
+// between two real refusals and only a delivery ends it, so time in which
+// nothing was offered or the operator held the mail proves nothing.
+func (r HubMailRole) RefusalStalled(limit time.Duration) bool {
+	return !r.RefusingSince.IsZero() && r.RefusedAt.Sub(r.RefusingSince) > limit
+}
+
 // HubMailMachine is one unrevoked machine whose mail client has asked for
 // mail at least once.
 type HubMailMachine struct {
@@ -102,9 +118,14 @@ func (s *Store) RecordHubMailRefusal(ctx context.Context, machineID int64, role,
 		return err
 	}
 	defer tx.Rollback()
+	// Take the write lock with the first statement (like FinishOrRetryWakeOutbox):
+	// a deferred transaction that reads first fails at once on upgrade when
+	// another process commits in between.
 	var sinceText, lastText string
-	if err := tx.QueryRowContext(ctx, `SELECT mail_refusing_since, mail_refused_at FROM hub_machine_roles WHERE machine_id = ? AND lower(role) = lower(?)`,
-		machineID, role).Scan(&sinceText, &lastText); err != nil {
+	if err := tx.QueryRowContext(ctx, `UPDATE hub_machine_roles SET mail_refusing_reason = ?
+		WHERE machine_id = ? AND lower(role) = lower(?)
+		RETURNING mail_refusing_since, mail_refused_at`,
+		reason, machineID, role).Scan(&sinceText, &lastText); err != nil {
 		return err
 	}
 	since, err := parseWorkspaceTime(sinceText)
@@ -115,11 +136,12 @@ func (s *Store) RecordHubMailRefusal(ctx context.Context, machineID int64, role,
 	if err != nil {
 		return err
 	}
-	if since.IsZero() || (now.Sub(last) > gap && last.Sub(since) <= gap) {
+	current := HubMailRole{RefusingSince: since, RefusedAt: last}
+	if since.IsZero() || (now.Sub(last) > gap && !current.RefusalStalled(gap)) {
 		since = now
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE hub_machine_roles SET mail_refusing_since = ?, mail_refused_at = ?, mail_refusing_reason = ?
-		WHERE machine_id = ? AND lower(role) = lower(?)`, formatWorkspaceTime(since), formatWorkspaceTime(now), reason, machineID, role); err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE hub_machine_roles SET mail_refusing_since = ?, mail_refused_at = ?
+		WHERE machine_id = ? AND lower(role) = lower(?)`, formatWorkspaceTime(since), formatWorkspaceTime(now), machineID, role); err != nil {
 		return err
 	}
 	return tx.Commit()

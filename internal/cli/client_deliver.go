@@ -25,7 +25,12 @@ type clientNotifier interface {
 	AgentNotify(ctx context.Context, target cockpit.NotificationTarget, prompt string) (delivered bool, uncertain bool, err error)
 }
 
-const clientDeliverNotifyTimeout = 15 * time.Second
+const (
+	clientDeliverNotifyTimeout = 15 * time.Second
+	// clientDeliverMaxInterval keeps a delivery loop asking often enough that
+	// the hub does not report the machine as silent (hubMailStallAfter).
+	clientDeliverMaxInterval = hubMailStallAfter / 3
+)
 
 func runClient(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 || helpRequested(args[:1]) {
@@ -40,22 +45,20 @@ func runClient(args []string, stdout, stderr io.Writer) int {
 		printClientUsage(stderr)
 		return 2
 	}
-	if helpRequested(args[1:]) {
-		printClientUsage(stdout)
-		return 0
-	}
 	fs := flag.NewFlagSet("client deliver", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	home := fs.String("home", "", "home directory")
 	once := fs.Bool("once", false, "deliver what is pending now, then exit")
-	interval := fs.Duration("interval", 10*time.Second, "how often to ask the hub for new mail")
+	interval := fs.Duration("interval", 10*time.Second, fmt.Sprintf("how often to ask the hub for new mail (1s to %s)", clientDeliverMaxInterval))
 	maxAge := fs.Duration("max-age", defaultClientMaxAge, "retire, rather than deliver, mail that has waited longer than this (0 delivers all)")
 	if err := fs.Parse(args[1:]); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
 		return 2
 	}
-	// The hub reports a machine that has not asked for hubMailStallAfter.
-	if fs.NArg() != 0 || *interval < time.Second || *interval > hubMailStallAfter/3 || *maxAge < 0 || (*maxAge > 0 && *maxAge < time.Second) {
-		fmt.Fprintln(stderr, "client deliver: unexpected argument, --interval not between 1s and 5m, or --max-age neither 0 nor at least 1s")
+	if fs.NArg() != 0 || *interval < time.Second || *interval > clientDeliverMaxInterval || *maxAge < 0 || (*maxAge > 0 && *maxAge < time.Second) {
+		fmt.Fprintf(stderr, "client deliver: unexpected argument, --interval not between 1s and %s, or --max-age neither 0 nor at least 1s\n", clientDeliverMaxInterval)
 		return 2
 	}
 	client, cfg, ok, err := hubClientFor(*home)
