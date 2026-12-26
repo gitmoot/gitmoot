@@ -3921,7 +3921,6 @@ type fakeMergeGateGitHub struct {
 	status             github.CombinedStatus
 	compare            github.CompareResult
 	checks             []github.PullRequestCheck
-	files              []github.PullRequestFile
 	mergeResult        github.MergeResult
 	getPullRequest     func(int) (github.PullRequest, error)
 	mergeErr           error
@@ -3999,10 +3998,6 @@ func fakePullRequestCommits(shas []string) []github.PullRequestCommit {
 		commits = append(commits, github.PullRequestCommit{SHA: sha})
 	}
 	return commits
-}
-
-func (f *fakeMergeGateGitHub) ListPullRequestFiles(context.Context, github.Repository, int64) ([]github.PullRequestFile, error) {
-	return append([]github.PullRequestFile(nil), f.files...), nil
 }
 
 func (f *fakeMergeGateGitHub) GetCombinedStatus(context.Context, github.Repository, string) (github.CombinedStatus, error) {

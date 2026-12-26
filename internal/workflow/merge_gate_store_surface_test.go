@@ -90,7 +90,6 @@ func TestMergeGateStoreAccessSurface(t *testing.T) {
 		"RecordPullRequestWorkflowTransition",
 		"ResolveRuntimeFamily",
 		"acquireCheckoutMutationLock",
-		"ensureWorkloadModeReconciled",
 	}
 	sort.Strings(wantHelpers)
 
