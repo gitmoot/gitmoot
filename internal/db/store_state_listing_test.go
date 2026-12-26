@@ -25,6 +25,11 @@ func TestStartupRecoveryReadsUseTheirStateIndex(t *testing.T) {
 			}
 		}
 	}
+	// The listings order by updated_at, then id: rows created on both sides of
+	// a full second would not tie.
+	if _, err := store.db.ExecContext(ctx, `UPDATE jobs SET updated_at = '2026-01-01 00:00:00'`); err != nil {
+		t.Fatal(err)
+	}
 	if plan := explainQueryPlan(t, store, listCancelledJobsSQL); !strings.Contains(plan, "SEARCH jobs USING INDEX idx_jobs_terminal_state_updated_at (state=?)") {
 		t.Fatalf("cancelled listing plan does not search idx_jobs_terminal_state_updated_at:\n%s", plan)
 	}
