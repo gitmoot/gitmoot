@@ -1053,7 +1053,7 @@ func (s *Store) FinishWakeOutbox(ctx context.Context, ids []int64, state, detail
 	}
 	writeCtx, cancel := s.durableWriteContext(ctx, acquisitions)
 	defer cancel()
-	return retryNotificationWrite(writeCtx, func() error {
+	return retryBusyWrite(writeCtx, func() error {
 		return s.finishWakeOutboxOnce(writeCtx, ids, state, detail, at)
 	})
 }

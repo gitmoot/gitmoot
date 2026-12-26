@@ -65,7 +65,7 @@ func (s *Store) SendMessageDeferralNotice(ctx context.Context, notice MessageDef
 	writeCtx, cancel := s.durableWriteContext(ctx, 2)
 	defer cancel()
 	sent := false
-	err := retryNotificationWrite(writeCtx, func() error {
+	err := retryBusyWrite(writeCtx, func() error {
 		var err error
 		sent, err = s.sendMessageDeferralNoticeOnce(writeCtx, notice, now)
 		return err
@@ -118,7 +118,7 @@ func (s *Store) SendSeatWakeStallNotice(ctx context.Context, wakeIDs []int64, pa
 	writeCtx, cancel := s.durableWriteContext(ctx, 2)
 	defer cancel()
 	sent := false
-	err := retryNotificationWrite(writeCtx, func() error {
+	err := retryBusyWrite(writeCtx, func() error {
 		var err error
 		sent, err = s.sendSeatWakeStallNoticeOnce(writeCtx, wakeIDs, parent, body, now)
 		return err
@@ -214,7 +214,7 @@ func (s *Store) ExpireUndeliverableWakeOutbox(ctx context.Context, wakes []WakeE
 	writeCtx, cancel := s.durableWriteContext(ctx, 2)
 	defer cancel()
 	var expired []ExpiredWake
-	err := retryNotificationWrite(writeCtx, func() error {
+	err := retryBusyWrite(writeCtx, func() error {
 		var err error
 		expired, err = s.expireUndeliverableWakeOutboxOnce(writeCtx, rows, registered, body)
 		return err
@@ -278,7 +278,7 @@ func (s *Store) DeferAttemptedWakeOutbox(ctx context.Context, ids []int64, reaso
 	}
 	writeCtx, cancel := s.durableWriteContext(ctx, 2)
 	defer cancel()
-	return retryNotificationWrite(writeCtx, func() error {
+	return retryBusyWrite(writeCtx, func() error {
 		return s.deferAttemptedWakeOutboxOnce(writeCtx, ids, reason, at)
 	})
 }
@@ -307,7 +307,7 @@ WHERE state = 'attempted' AND attempt_count > 0 AND id IN (`, ids, at, 1, string
 // The caller owns one absolute durability budget for all attempts. No transport
 // operation belongs inside this callback, and ambiguous I/O/commit errors are
 // deliberately not replayed.
-func retryNotificationWrite(ctx context.Context, write func() error) error {
+func retryBusyWrite(ctx context.Context, write func() error) error {
 	for attempt := 0; ; {
 		err := write()
 		if err == nil {

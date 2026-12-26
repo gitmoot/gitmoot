@@ -292,7 +292,14 @@ func configureWritableSQLite(ctx context.Context, db *sql.DB) error {
 			return fmt.Errorf("configure sqlite incremental auto-vacuum: %w", err)
 		}
 	}
-	if _, err := db.ExecContext(ctx, `PRAGMA journal_mode=WAL`); err != nil {
+	// While one connection switches a new file to WAL, SQLite refuses another
+	// one at once instead of waiting for busy_timeout. Wait the same time here.
+	retryCtx, cancel := context.WithTimeout(ctx, sqliteBusyTimeoutMillis*time.Millisecond)
+	defer cancel()
+	if err := retryBusyWrite(retryCtx, func() error {
+		_, err := db.ExecContext(ctx, `PRAGMA journal_mode=WAL`)
+		return err
+	}); err != nil {
 		return fmt.Errorf("configure sqlite WAL: %w", err)
 	}
 	return nil
