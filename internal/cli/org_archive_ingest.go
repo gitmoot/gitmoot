@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gitmoot/gitmoot/internal/cockpit"
 	"github.com/gitmoot/gitmoot/internal/config"
 	"github.com/gitmoot/gitmoot/internal/db"
 )
@@ -156,17 +157,20 @@ func parseHerdrArchiveSnapshot(raw []byte, observedAt time.Time) (herdrArchiveSn
 }
 
 // mapHerdrArchiveToRoles translates parsed herdr agent archive state into role
-// archive state using orgConfig bindings. A configured role follows the agent
-// it is bound to (agent:X, or an unambiguous pane_id match) when that agent is
-// present in the list, overriding any namesake agent. When the bound agent is
-// absent, the binding is an unmatched pane id/label, the role has no binding,
-// or an agent has no configured role, archive state falls back to agent name.
-func mapHerdrArchiveToRoles(snap herdrArchiveSnapshot, orgConfig config.OrgConfig) (archived map[string]orgArchivedObservation, parked map[string]string, present map[string]bool) {
+// archive state using orgConfig bindings. An agent: binding (local or remote)
+// follows only its bound target; when that target is absent from the list (or
+// is a remote binding by machine label, which herdr agent list cannot resolve
+// without a second herdr machine list call), the role is treated as unknown so
+// omission preserves prior state and a namesake agent never decides it. A
+// non-agent pane binding matches an unambiguous pane_id entry when present;
+// unmatched pane ids/labels, unbound roles, and agents with no configured role
+// fall back to agent name.
+func mapHerdrArchiveToRoles(ctx context.Context, snap herdrArchiveSnapshot, orgConfig config.OrgConfig) (archived map[string]orgArchivedObservation, parked map[string]string, present map[string]bool) {
 	archived = make(map[string]orgArchivedObservation, len(snap.archived))
 	parked = make(map[string]string, len(snap.parked))
 	present = make(map[string]bool, len(snap.present))
 
-	configured := allConfiguredOrgRoles(orgConfig)
+	configured := loadOrgRoster(ctx, nil, orgConfig).Members()
 	configuredNames := make(map[string]bool, len(configured))
 	for _, role := range configured {
 		roleKey := strings.ToLower(strings.TrimSpace(role.Name))
@@ -203,13 +207,28 @@ func mapHerdrArchiveToRoles(snap herdrArchiveSnapshot, orgConfig config.OrgConfi
 }
 
 func resolveArchiveAgentForRole(roleKey, pane string, snap herdrArchiveSnapshot) (string, bool) {
-	binding := strings.TrimSpace(pane)
-	if target, isAgent := strings.CutPrefix(binding, "agent:"); isAgent {
-		target = strings.ToLower(strings.TrimSpace(target))
-		if target != "" && snap.present[target] {
+	if machine, name, remote := cockpit.RemoteBinding(pane); remote {
+		// Herdr lists remote agents as "<machine_id>/<name>" and carries no
+		// machine label on agent list entries. Bindings by machine id match
+		// here; bindings by machine label stay unknown rather than making a
+		// second Herdr call or falling back to a local namesake.
+		target := strings.ToLower(machine + "/" + name)
+		if snap.present[target] {
 			return target, true
 		}
-	} else if binding != "" {
+		return "", false
+	}
+	if name, ok := localAgentBindingName(pane); ok {
+		target := strings.ToLower(name)
+		if snap.present[target] {
+			return target, true
+		}
+		return "", false
+	}
+	if cockpit.AgentBinding(pane) {
+		return "", false
+	}
+	if binding := strings.TrimSpace(pane); binding != "" {
 		if agentName, ok := snap.byPaneID[binding]; ok {
 			return agentName, true
 		}
@@ -289,7 +308,7 @@ func refreshOrgArchiveMirror(ctx context.Context, store *db.Store, stdout io.Wri
 		writeLine(stdout, "org archive mirror: %v; mirror preserved (exclusions unchanged)", err)
 		return
 	}
-	archived, parked, present := mapHerdrArchiveToRoles(snap, orgConfig)
+	archived, parked, present := mapHerdrArchiveToRoles(ctx, snap, orgConfig)
 	// PHASE 1 (#1643 round 4): record every observed archived seat in the
 	// durable PENDING ledger as the tick's FIRST write, in one transaction.
 	// The observation must exist durably before any mirror write can fail —
