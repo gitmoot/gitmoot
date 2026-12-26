@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gitmoot/gitmoot/internal/cockpit"
 	"github.com/gitmoot/gitmoot/internal/db"
 	"github.com/gitmoot/gitmoot/internal/org"
 )
@@ -120,6 +121,96 @@ func TestOnlyMassMailToRestingSeatsIsPaced(t *testing.T) {
 		loop.tick(context.Background(), later)
 		requireWakes(t, f, "ordinary mail to a waiting seat", 2)
 	})
+}
+
+// Ten rows fill the first notification; what stands behind them still counts.
+func TestMailBehindPacedMailReleasesAllOfIt(t *testing.T) {
+	for _, flags := range [][]string{{"--urgent"}, nil} {
+		for _, kind := range []string{"fyi", "mass"} {
+			t.Run(fmt.Sprint(kind, flags), func(t *testing.T) {
+				f, loop, seats := massMailFixture(t, 9, 90)
+				loop.worker.massMail.last = time.Now().Add(time.Hour)
+				var at time.Time
+				for index := range replyWakeMaxCoalescedItems {
+					if kind == "fyi" {
+						f.sendViaCLI("owner", seats[0], fmt.Sprintf("report %d", index), "--fyi")
+					} else {
+						f.sendToAll(seats, fmt.Sprintf("text %d", index), false)
+					}
+				}
+				_, at = f.sendViaCLI("owner", seats[0], "please look now", flags...)
+				loop.tick(context.Background(), at)
+				requireWakes(t, f, "both batches at once", 2)
+			})
+		}
+	}
+}
+
+func TestSeatThatPutsItsMailOffDoesNotKeepOthersWaiting(t *testing.T) {
+	t.Run("draft", func(t *testing.T) {
+		f, loop, seats := massMailFixture(t, 9, 0)
+		start := f.sendToAll(seats, "one text", false)
+		f.wake.onPrompt = func() error {
+			if f.wake.pane == "w2:p1" {
+				return &cockpit.NotificationDeferred{Reason: "draft"}
+			}
+			return nil
+		}
+		for step := range 8 {
+			loop.tick(context.Background(), start.Add(time.Duration(step)*massMailInterval))
+			if got := f.reached(); got != step+1 {
+				t.Fatalf("step %d: %d seats have the mail, want %d", step, got, step+1)
+			}
+		}
+	})
+	t.Run("hibernated", func(t *testing.T) {
+		f, loop, seats := massMailFixture(t, 9, 0)
+		start := f.sendToAll(seats, "one text", false)
+		started := map[string]bool{}
+		f.wake.onPrompt = func() error {
+			if started[f.wake.pane] {
+				return nil
+			}
+			started[f.wake.pane] = true
+			return &cockpit.NotificationDeferred{Reason: cockpit.NotificationRecipientWaking}
+		}
+		for step := range 9 {
+			at := start.Add(time.Duration(step) * massMailInterval)
+			loop.tick(context.Background(), at)
+			if len(started) != step+1 {
+				t.Fatalf("step %d: %d agents were started, want %d", step, len(started), step+1)
+			}
+			loop.tick(context.Background(), at.Add(5*time.Second))
+			if got := f.reached(); got != step+1 || len(started) != step+1 {
+				t.Fatalf("step %d: %d seats have the mail and %d agents were started, want %d", step, got, len(started), step+1)
+			}
+		}
+	})
+}
+
+// reached counts the seats whose mail is out of the outbox.
+func (f deferralNoticeFixture) reached() int {
+	f.t.Helper()
+	rows, err := f.store.ListWakeOutbox(context.Background(), db.WakeOutboxStateDelivered)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return len(rows)
+}
+
+func TestStaleReportLeavesPacedMassMailOut(t *testing.T) {
+	f, _, seats := massMailFixture(t, 9, 90)
+	at := f.sendToAll(seats, "one text", false)
+	const threshold = 30 * time.Minute
+	for wait, want := range map[time.Duration]int{8*time.Minute + threshold: 0, 10*time.Minute + threshold: 9} {
+		report, err := loadStaleNotificationReport(context.Background(), f.store, threshold, fyiWait, at.Add(wait))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if report.Total != want {
+			t.Fatalf("after %s: %d stale notifications, want %d", wait, report.Total, want)
+		}
+	}
 }
 
 func TestOverdueFYIMailStartsOneSeatAMinuteAndNeedsFreeMemory(t *testing.T) {

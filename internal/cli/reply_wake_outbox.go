@@ -508,12 +508,13 @@ func (p *replyWakeDrainPass) drainGroup(ctx context.Context, items []db.WakeOutb
 		if now.UTC().Before(startedAt.Add(recipientHold)) {
 			break
 		}
+		var turn massMailTurn
 		if !groupClaimed && !joining {
-			wait, err := delivery.massMail.wait(ctx, batch, status, now)
+			turn, err = delivery.massMail.turn(ctx, items, status, now)
 			if err != nil {
 				return err
 			}
-			if wait {
+			if turn.wait {
 				for _, entry := range items {
 					p.paced[entry.ID] = true
 				}
@@ -537,8 +538,15 @@ func (p *replyWakeDrainPass) drainGroup(ctx context.Context, items []db.WakeOutb
 				p.claimed[id] = true
 			}
 			event.WakeOutboxIDs = ids
-			delivery.massMail.started(batch, status, now)
 			err := emitReplyWakeOutboxEvent(ctx, delivery.sink, event, matchingRules)
+			if delivery.massMail != nil {
+				outcome, readErr := p.store.GetWakeOutbox(ctx, ids[0])
+				if readErr != nil {
+					// Unknown outcome: the slot counts as used.
+					outcome.State = db.WakeOutboxStateDeliveryUnknown
+				}
+				delivery.massMail.settle(items, turn, outcome, now)
+			}
 			// A delivery changes its seat's state; later probes look again.
 			p.snapshots.forget()
 			if err != nil {

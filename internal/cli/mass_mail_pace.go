@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gitmoot/gitmoot/internal/cockpit"
 	"github.com/gitmoot/gitmoot/internal/db"
 	"github.com/gitmoot/gitmoot/internal/org"
 )
@@ -29,6 +30,11 @@ const (
 	// even without, one seat per massMailPressureInterval.
 	overdueFYIPressure = 10.0
 	overdueFYIWait     = 12 * time.Hour
+	// A hibernated seat whose agent the pacer already started gets its mail
+	// without a second slot for this long.
+	massMailWokenFor = 10 * time.Minute
+	// massMailKnownLimit bounds the remembered messages.
+	massMailKnownLimit = 4096
 )
 
 // massMailPacer starts the turns that mass mail and overdue --fyi mail cause one
@@ -43,67 +49,89 @@ type massMailPacer struct {
 	pressure func() float64
 	last     time.Time
 	// known holds the messages already found to be mass mail, so a waiting row
-	// is counted once.
+	// is counted once. It is only a memory: forgetting it costs a query.
 	known map[int64]bool
+	// woken holds when a hibernated role's agent was started by a paced wake
+	// that its runtime then put off.
+	woken map[string]time.Time
 }
 
 func newMassMailPacer(store *db.Store) *massMailPacer {
-	return &massMailPacer{store: store, pressure: hostMemoryPressure, known: map[int64]bool{}}
+	return &massMailPacer{store: store, pressure: hostMemoryPressure, known: map[int64]bool{}, woken: map[string]time.Time{}}
 }
 
-// wait reports whether batch must wait for its turn. A working recipient has a
-// turn already, so its mail is never slowed. A nil pacer slows nothing.
-func (p *massMailPacer) wait(ctx context.Context, batch []db.WakeOutboxObligation, status messageRecipientStatus, now time.Time) (bool, error) {
+// massMailTurn is what the pacer makes of one recipient's waiting mail.
+type massMailTurn struct {
+	// paced mail needs a slot; wait means that none is free yet.
+	paced, wait bool
+}
+
+// turn looks at all of a recipient's waiting mail, not only at the batch that
+// would go first: one urgent or ordinary message releases the rest. A working
+// recipient has a turn already, so its mail is never slowed. A nil pacer slows
+// nothing.
+func (p *massMailPacer) turn(ctx context.Context, group []db.WakeOutboxObligation, status messageRecipientStatus, now time.Time) (massMailTurn, error) {
 	if p == nil || status.state == org.StateWorking {
-		return false, nil
+		return massMailTurn{}, nil
 	}
-	if !slices.ContainsFunc(batch, func(row db.WakeOutboxObligation) bool { return !status.routine.fyiRow(row) }) {
-		oldest, err := time.Parse(time.RFC3339Nano, batch[0].CreatedAt)
+	if woken, ok := p.woken[massMailRole(group)]; ok && now.Before(woken.Add(massMailWokenFor)) {
+		return massMailTurn{}, nil
+	}
+	if !slices.ContainsFunc(group, func(row db.WakeOutboxObligation) bool { return !status.routine.fyiRow(row) }) {
+		oldest, err := time.Parse(time.RFC3339Nano, group[0].CreatedAt)
 		if err != nil {
-			return false, fmt.Errorf("parse wake outbox created_at for row %d: %w", batch[0].ID, err)
+			return massMailTurn{}, fmt.Errorf("parse wake outbox created_at for row %d: %w", group[0].ID, err)
 		}
-		if p.pressure() > overdueFYIPressure && now.Before(oldest.Add(status.routine.fyi+overdueFYIWait)) {
-			return true, nil
-		}
-		return now.Before(p.last.Add(massMailPressureInterval)), nil
+		short := p.pressure() > overdueFYIPressure && now.Before(oldest.Add(status.routine.fyi+overdueFYIWait))
+		return massMailTurn{paced: true, wait: short || now.Before(p.last.Add(massMailPressureInterval))}, nil
 	}
-	mass, err := p.massMail(ctx, batch, status)
+	mass, err := p.massMail(ctx, group, status)
 	if err != nil || !mass {
-		return false, err
+		return massMailTurn{}, err
 	}
 	interval := massMailInterval
 	if p.pressure() > massMailPressure {
 		interval = massMailPressureInterval
 	}
-	return now.Before(p.last.Add(interval)), nil
+	return massMailTurn{paced: true, wait: now.Before(p.last.Add(interval))}, nil
 }
 
-// started records that batch was handed over; when it was paced mail to a
-// resting seat, the next one waits.
-func (p *massMailPacer) started(batch []db.WakeOutboxObligation, status messageRecipientStatus, now time.Time) {
+// settle records what became of a wake. A paced wake uses its slot unless the
+// runtime put it off without starting anything (a draft, a dialog): otherwise
+// one seat that always puts its mail off would keep all others waiting.
+// Starting a hibernated seat's agent is the expensive part, so that uses the
+// slot although the mail itself follows later.
+func (p *massMailPacer) settle(group []db.WakeOutboxObligation, turn massMailTurn, outcome db.WakeOutboxEntry, now time.Time) {
 	if p == nil {
 		return
 	}
-	paced := true
-	for _, row := range batch {
-		paced = paced && (p.known[row.MessageID] || status.routine.fyiRow(row))
-		delete(p.known, row.MessageID)
+	role := massMailRole(group)
+	if outcome.State != db.WakeOutboxStatePending {
+		delete(p.woken, role)
+	} else if !turn.paced || !strings.Contains(outcome.LastError, cockpit.NotificationRecipientWaking) {
+		return
+	} else {
+		p.woken[role] = now
 	}
-	if paced && status.state != org.StateWorking {
+	if turn.paced {
 		p.last = now
 	}
 }
 
-// massMail reports whether batch holds nothing but mass mail and --fyi mail.
+func massMailRole(group []db.WakeOutboxObligation) string {
+	return strings.ToLower(strings.TrimSpace(group[0].TargetRole))
+}
+
+// massMail reports whether group holds nothing but mass mail and --fyi mail.
 // Urgent mail, directives and every other wake go out at once and take the rest
 // along.
-func (p *massMailPacer) massMail(ctx context.Context, batch []db.WakeOutboxObligation, status messageRecipientStatus) (bool, error) {
-	for _, row := range batch {
+func (p *massMailPacer) massMail(ctx context.Context, group []db.WakeOutboxObligation, status messageRecipientStatus) (bool, error) {
+	for _, row := range group {
 		if !roleMail(row) {
 			return false, nil
 		}
 	}
-	for _, row := range batch {
+	for _, row := range group {
 		if p.known[row.MessageID] || status.routine.fyiRow(row) {
 			continue
 		}
@@ -114,9 +142,29 @@ func (p *massMailPacer) massMail(ctx context.Context, batch []db.WakeOutboxOblig
 		if recipients <= massMailRecipients {
 			return false, nil
 		}
+		if len(p.known) >= massMailKnownLimit {
+			clear(p.known)
+		}
 		p.known[row.MessageID] = true
 	}
 	return true, nil
+}
+
+// massMailPacedUntil is how long a mail may wait for its slot on purpose: one
+// slot a minute for every seat that got the same text. It is the mail's own
+// creation time when it is not mass mail.
+func massMailPacedUntil(ctx context.Context, store *db.Store, row db.WakeOutboxObligation, created time.Time) (time.Time, error) {
+	if !roleMail(row) || row.LastError != "" {
+		return created, nil
+	}
+	recipients, err := store.CountMessageRecipients(ctx, row.MessageID)
+	if err != nil {
+		return created, fmt.Errorf("count recipients of message %d: %w", row.MessageID, err)
+	}
+	if recipients <= massMailRecipients {
+		return created, nil
+	}
+	return created.Add(time.Duration(recipients) * massMailPressureInterval), nil
 }
 
 // hostMemoryPressure is the "some avg60" value of /proc/pressure/memory, or 0

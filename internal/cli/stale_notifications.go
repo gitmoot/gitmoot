@@ -105,8 +105,20 @@ func loadStaleNotificationReport(ctx context.Context, store *db.Store, threshold
 		if err != nil {
 			return staleNotificationReport{}, fmt.Errorf("parse stale notification created_at for row %d: %w", row.ID, err)
 		}
-		if row.MessageFYI && now.Before(created.Add(fyiWait+overdueFYIWait+threshold)) {
-			// Waiting for the recipient's next turn, as its sender asked.
+		if row.MessageFYI {
+			// Waiting for the recipient's next turn, as its sender asked, and
+			// then for a host with memory to spare. A row with a recorded reason
+			// was tried, so it is not waiting for that.
+			wait := fyiWait
+			if row.LastError == "" {
+				wait += overdueFYIWait
+			}
+			if now.Before(created.Add(wait + threshold)) {
+				continue
+			}
+		} else if until, err := massMailPacedUntil(ctx, store, row, created); err != nil {
+			return staleNotificationReport{}, err
+		} else if now.Before(until.Add(threshold)) {
 			continue
 		}
 		key := groupKey{role: row.TargetRole}
