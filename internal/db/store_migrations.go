@@ -3720,6 +3720,18 @@ ALTER TABLE hub_machine_roles ADD COLUMN mail_refusing_since TEXT NOT NULL DEFAU
 ALTER TABLE hub_machine_roles ADD COLUMN mail_refused_at TEXT NOT NULL DEFAULT '';
 ALTER TABLE hub_machine_roles ADD COLUMN mail_refusing_reason TEXT NOT NULL DEFAULT '';
 	`,
+	// #3370: track open mail-stall reports per role instead of per machine,
+	// carrying any open machine report over to its roles.
+	`
+ALTER TABLE hub_machine_roles ADD COLUMN mail_stall_reported_at TEXT NOT NULL DEFAULT '';
+UPDATE hub_machine_roles
+SET mail_stall_reported_at = (
+	SELECT m.mail_stall_reported_at FROM hub_machines m WHERE m.id = hub_machine_roles.machine_id
+)
+WHERE EXISTS (
+	SELECT 1 FROM hub_machines m WHERE m.id = hub_machine_roles.machine_id AND m.mail_stall_reported_at != ''
+);
+	`,
 }
 
 // idxWakeOutboxOpenTerm2913 is the WHERE of the partial idx_wake_outbox_open

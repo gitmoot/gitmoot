@@ -258,7 +258,7 @@ func TestHubMailNoticeSkipsStuckRoles(t *testing.T) {
 		{[]string{"deimos", "gitmoot"}, "owner jarvis"},
 		{[]string{"deimos", "jarvis"}, "gitmoot owner"},
 	} {
-		if got := strings.Join(hubMailNoticeRecipients(org, stuck.roles, stuck.roles), " "); got != stuck.want {
+		if got := strings.Join(hubMailNoticeRecipients(org, stuck.roles), " "); got != stuck.want {
 			t.Fatalf("%v stuck: recipients = %q, want %q", stuck.roles, got, stuck.want)
 		}
 	}
@@ -402,8 +402,8 @@ func TestHubMailMultiRoleOneStopsAsking(t *testing.T) {
 	f.wantNotices("both ask again", 2, "works again")
 }
 
-// A role that moved to another machine must not keep its old machine reported:
-// that would hide a later stall of the roles still there.
+// A role that left the machine stays reported once there and does not hide a
+// later stall of the remaining roles, even within 24 hours (#3370).
 func TestHubMailRoleThatLeftTheMachineIsNoLongerJudged(t *testing.T) {
 	f := newHubMailFixtureRoles(t, "deimos", "gm-omp-impl")
 	f.claimRole("deimos")
@@ -412,17 +412,113 @@ func TestHubMailRoleThatLeftTheMachineIsNoLongerJudged(t *testing.T) {
 	f.check(16 * time.Minute)
 	f.wantNotices("one role silent", 1, "has stopped for deimos:")
 
+	// The remaining role stops within 24 hours: still reported on its own.
+	f.claimedAtRole("gm-omp-impl", f.start.Add(time.Hour))
+	f.check(time.Hour + 16*time.Minute)
+	f.wantNotices("remaining role silent within 24h", 2, "has stopped for gm-omp-impl:")
+
+	// When the remaining role returns, only its own report closes; the retired
+	// role stays reported and gets no closing notice even after 24 hours.
+	f.claimedAtRole("gm-omp-impl", f.start.Add(2*time.Hour))
+	f.check(2 * time.Hour)
+	f.wantNotices("remaining role asks again", 3, "machine m (gm-omp-impl) works again.")
+
 	f.claimedAtRole("gm-omp-impl", f.start.Add(25*time.Hour))
 	f.check(25 * time.Hour)
-	f.wantNotices("the other role still asks", 2, "works again")
-	f.check(25*time.Hour + 10*time.Minute)
-	f.wantNotices("not reported again", 2)
+	f.wantNotices("retired role stays reported past 24h", 3)
+}
 
-	// The role that is still there stops: reported, however long both are silent.
-	f.check(25*time.Hour + 16*time.Minute)
-	f.wantNotices("remaining role silent", 3, "has stopped for gm-omp-impl:")
-	f.check(80 * time.Hour)
-	f.wantNotices("still silent", 3)
+// When all roles on a machine stop together, one stall notice names them all;
+// when one recovers (even after >24h), only its own report closes and goes to
+// its own parent and the watcher, while the still-down role stays reported
+// until it asks again (#3370).
+func TestHubMailAllRolesStopTogetherAndPartialRecovery(t *testing.T) {
+	f := newHubMailFixtureRoles(t, "deimos", "gm-omp-impl")
+	// Give gm-omp-impl a distinct parent ("owner") from deimos ("gitmoot") so
+	// we can verify each closing notice goes only to the recovered role's parent.
+	file := config.PathsForHome(f.home).ConfigFile
+	raw, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := strings.Replace(string(raw), "[org.roles.\"gm-omp-impl\"]\nparent=\"gitmoot\"", "[org.roles.\"gm-omp-impl\"]\nparent=\"owner\"", 1)
+	if !strings.Contains(text, "[org.roles.\"gm-omp-impl\"]\nparent=\"owner\"") {
+		t.Fatalf("org fixture changed:\n%s", raw)
+	}
+	if err := os.WriteFile(file, []byte(text), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	f.claimRole("deimos")
+	f.claimRole("gm-omp-impl")
+
+	// Both roles stop together: ONE notice naming both goes to gitmoot, owner and jarvis.
+	f.check(16 * time.Minute)
+	for _, recipient := range []string{"gitmoot", "owner", "jarvis"} {
+		got := f.notices(recipient)
+		if len(got) != 1 || !strings.Contains(got[0], "has stopped for deimos, gm-omp-impl:") {
+			t.Fatalf("both stopped: %s notices = %q", recipient, got)
+		}
+	}
+
+	// After an outage > 24h, only gm-omp-impl returns: only its report closes,
+	// and only its parent (owner) and the watcher (jarvis) are told.
+	f.claimedAtRole("gm-omp-impl", f.start.Add(25*time.Hour))
+	f.check(25 * time.Hour)
+	for _, recipient := range []string{"owner", "jarvis"} {
+		got := f.notices(recipient)
+		if len(got) != 2 || !strings.Contains(got[0], "machine m (gm-omp-impl) works again.") {
+			t.Fatalf("gm-omp-impl recovered: %s notices = %q", recipient, got)
+		}
+	}
+	if got := f.notices("gitmoot"); len(got) != 1 {
+		t.Fatalf("deimos parent told of gm-omp-impl recovery: %q", got)
+	}
+
+	// While gm-omp-impl stays healthy, deimos's report remains open and closes
+	// only when deimos itself asks again (telling gitmoot and jarvis, not owner).
+	f.claimedAtRole("gm-omp-impl", f.start.Add(25*time.Hour+30*time.Minute))
+	f.check(25*time.Hour + 30*time.Minute)
+	if got := f.notices("gitmoot"); len(got) != 1 {
+		t.Fatalf("deimos still down: gitmoot notices = %q", got)
+	}
+	f.claimedAtRole("deimos", f.start.Add(26*time.Hour))
+	f.claimedAtRole("gm-omp-impl", f.start.Add(26*time.Hour))
+	f.check(26 * time.Hour)
+	for _, want := range []struct {
+		recipient string
+		count     int
+		contains  string
+	}{
+		{"gitmoot", 2, "machine m (deimos) works again."},
+		{"jarvis", 3, "machine m (deimos) works again."},
+		{"owner", 2, "machine m (gm-omp-impl) works again."},
+	} {
+		got := f.notices(want.recipient)
+		if len(got) != want.count || !strings.Contains(got[0], want.contains) {
+			t.Fatalf("deimos recovered: %s has %d notices (%q), want %d with %q", want.recipient, len(got), got, want.count, want.contains)
+		}
+	}
+
+	// If both stop together again and both ask again in the same pass, ONE
+	// recovery notice names both roles.
+	f.check(26*time.Hour + 16*time.Minute)
+	f.claimedAtRole("deimos", f.start.Add(27*time.Hour))
+	f.claimedAtRole("gm-omp-impl", f.start.Add(27*time.Hour))
+	f.check(27 * time.Hour)
+	for _, want := range []struct {
+		recipient string
+		count     int
+	}{
+		{"gitmoot", 4},
+		{"owner", 4},
+		{"jarvis", 5},
+	} {
+		got := f.notices(want.recipient)
+		if len(got) != want.count || !strings.Contains(got[0], "machine m (deimos, gm-omp-impl) works again.") {
+			t.Fatalf("both recovered together: %s has %d notices (%q), want %d", want.recipient, len(got), got, want.count)
+		}
+	}
 }
 
 // A stuck role's parent on the same machine gets its mail, so it is told; the
@@ -497,25 +593,36 @@ func TestHubMailSilenceThenShortRefusalStaysReportedUntilDelivery(t *testing.T) 
 	f.wantNotices("delivered", 2, "works again")
 }
 
-// Revoking and re-enrolling a reported machine carries over the open report so
-// the new certificate still triggers the closing notice.
+// Revoking and re-enrolling a reported machine carries over each role's open
+// report so the new certificate triggers the closing notice only for the
+// reported role.
 func TestHubMailReenrolledMachineGetsClosingNotice(t *testing.T) {
-	f := newHubMailFixture(t)
-	hubOMPClaim(t, f.client, f.base)
+	f := newHubMailFixtureRoles(t, "deimos", "gm-omp-impl")
+	f.claimRole("deimos")
+	f.claimRole("gm-omp-impl")
+	f.claimedAtRole("gm-omp-impl", f.start.Add(16*time.Minute))
 	f.check(16 * time.Minute)
-	f.wantNotices("silent", 1, "has not asked for mail since")
+	f.wantNotices("deimos silent", 1, "has stopped for deimos:")
 
 	if code, _, diag := hubCLI(t, f.home, "machine", "revoke", "m"); code != 0 {
 		t.Fatalf("machine revoke exit=%d: %s", code, diag)
 	}
 	certs := filepath.Join(t.TempDir(), "m2")
-	if code, _, diag := hubCLI(t, f.home, "machine", "add", "m", "--role", "deimos", "--out", certs); code != 0 {
+	if code, _, diag := hubCLI(t, f.home, "machine", "add", "m", "--role", "deimos", "--role", "gm-omp-impl", "--out", certs); code != 0 {
 		t.Fatalf("machine re-add exit=%d: %s", code, diag)
 	}
 	client2 := hubTestClient(t, certs, "m")
-	hubOMPClaim(t, client2, f.base)
+	if status, body := hubCall(t, client2, http.MethodPost, f.base+"/v1/notifications/omp/claim", "gm-omp-impl", `{}`); status != http.StatusOK {
+		t.Fatalf("omp claim gm-omp-impl: %d %s", status, body)
+	}
 	f.check(time.Minute)
-	f.wantNotices("re-enrolled and asks again", 2, "works again")
+	f.wantNotices("healthy role re-enrolled and asks", 1)
+
+	if status, body := hubCall(t, client2, http.MethodPost, f.base+"/v1/notifications/omp/claim", "deimos", `{}`); status != http.StatusOK {
+		t.Fatalf("omp claim deimos: %d %s", status, body)
+	}
+	f.check(time.Minute)
+	f.wantNotices("reported role re-enrolled and asks again", 2, "machine m (deimos) works again.")
 }
 
 func TestClientDeliverRefusesAnIntervalTheHubWouldReport(t *testing.T) {
@@ -528,5 +635,22 @@ func TestClientDeliverRefusesAnIntervalTheHubWouldReport(t *testing.T) {
 	stderr.Reset()
 	if code := runClient([]string{"deliver", "--help"}, &stdout, &stderr); code != 0 || !strings.Contains(stderr.String(), want) {
 		t.Fatalf("help exit %d, stderr %q, want %q", code, stderr.String(), want)
+	}
+}
+
+// A parent that moved elsewhere keeps an open report on its old machine. It is
+// still told when a role it leads stops there.
+func TestHubMailNoticeTellsAParentThatLeftTheMachine(t *testing.T) {
+	f := newHubMailFixtureRoles(t, "deimos", "gitmoot")
+	f.claimRole("deimos")
+	f.claimRole("gitmoot")
+	f.claimedAtRole("deimos", f.start.Add(16*time.Minute))
+	f.check(16 * time.Minute)
+	if got := f.notices("gitmoot"); len(got) != 0 {
+		t.Fatalf("gitmoot was told about its own mail: %q", got)
+	}
+	f.check(32 * time.Minute)
+	if got := f.notices("gitmoot"); len(got) != 1 || !strings.Contains(got[0], "has stopped for deimos:") {
+		t.Fatalf("notices to the parent = %q, want one about deimos", got)
 	}
 }

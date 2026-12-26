@@ -42,16 +42,9 @@ func (s *Store) AddHubMachine(ctx context.Context, machine HubMachine) (HubMachi
 		return HubMachine{}, err
 	}
 	defer tx.Rollback()
-	// Take over any open mail-stall report from the newest revoked machine of
-	// the same name, so a machine re-enrolled while reported still gets its
-	// closing notice (#3345).
-	result, err := tx.ExecContext(ctx, `INSERT INTO hub_machines(name, fingerprint, created_at, expires_at, mail_stall_reported_at)
-		VALUES (?, ?, ?, ?, COALESCE((
-			SELECT mail_stall_reported_at FROM hub_machines
-			WHERE name = ? AND revoked_at != ''
-			ORDER BY revoked_at DESC, id DESC LIMIT 1
-		), ''))`,
-		machine.Name, machine.Fingerprint, formatWorkspaceTime(machine.CreatedAt), formatWorkspaceTime(machine.ExpiresAt), machine.Name)
+	result, err := tx.ExecContext(ctx, `INSERT INTO hub_machines(name, fingerprint, created_at, expires_at)
+		VALUES (?, ?, ?, ?)`,
+		machine.Name, machine.Fingerprint, formatWorkspaceTime(machine.CreatedAt), formatWorkspaceTime(machine.ExpiresAt))
 	if err != nil {
 		if strings.Contains(err.Error(), "UNIQUE constraint failed: hub_machines.name") {
 			return HubMachine{}, ErrHubMachineExists
@@ -61,11 +54,28 @@ func (s *Store) AddHubMachine(ctx context.Context, machine HubMachine) (HubMachi
 	if machine.ID, err = result.LastInsertId(); err != nil {
 		return HubMachine{}, err
 	}
+	// Each role takes over the open mail-stall report of the same role on the
+	// newest revoked machine of this name (#3370). Read after the insert, which
+	// took the write lock.
+	var previousID int64
+	if err := tx.QueryRowContext(ctx, `SELECT id FROM hub_machines
+		WHERE name = ? AND revoked_at != ''
+		ORDER BY revoked_at DESC, id DESC LIMIT 1`, machine.Name).Scan(&previousID); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return HubMachine{}, err
+	}
 	for _, role := range roles {
 		if strings.TrimSpace(role) == "" {
 			return HubMachine{}, errors.New("hub machine role is blank")
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO hub_machine_roles(machine_id, role) VALUES (?, ?)`, machine.ID, role); err != nil {
+		var reported string
+		if previousID != 0 {
+			if err := tx.QueryRowContext(ctx, `SELECT mail_stall_reported_at FROM hub_machine_roles
+				WHERE machine_id = ? AND lower(role) = lower(?)`, previousID, role).Scan(&reported); err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return HubMachine{}, err
+			}
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO hub_machine_roles(machine_id, role, mail_stall_reported_at) VALUES (?, ?, ?)`,
+			machine.ID, role, reported); err != nil {
 			return HubMachine{}, err
 		}
 	}

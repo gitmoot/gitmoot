@@ -203,20 +203,22 @@ Each pass claims the role's pending mail on the hub, hands it to the add-on of
 | Refused (nothing reached omp) | Back to pending, with the add-on's reason |
 | Unknown | Left attempted for the hub's aged-attempt check; never resent |
 
-Each role on a machine that has asked for mail is checked on its own. If any
-such role has not asked for 15 minutes, or has handed every message back for 15
-minutes, the machine is reported once to the parents of its roles and to
-`[org] held_wake_watcher`. One more notice follows when every such role asks
-again and has no open refusal run; any refusal takes a delivered message to
-clear. A role whose last request is more than 24 hours older than the newest
-one from its machine counts as moved away and is no longer checked there.
-Revoking and re-enrolling a reported machine keeps the open report but starts
-the checks afresh: the first request for mail closes it, and a fault that is
-still there is reported again. Mail that waits because the operator is
-typing, has a draft, or a turn is running is not a refusal. A waiting message
-shows the client's own reason while the client keeps asking. `--interval` is at
-most 5 minutes; a timer that runs `--once` has to run more often than every 15
-minutes, or the machine is reported.
+Each role on a machine that has asked for mail is checked and reported on its
+own. If a role has not asked for 15 minutes, or has handed every message back
+for 15 minutes, it is reported once to its parent and to
+`[org] held_wake_watcher`. Roles on the same machine that stall in the same pass
+are named in one message, which none of them gets. One more notice follows when the role asks again and has no open
+refusal run; any refusal takes a delivered message to clear. A role that left a
+machine for good is reported once there and stays reported; that is intended
+and does not hide stalls of other roles on the machine. Revoking and
+re-enrolling a machine carries each role's open report over to the same role on
+the new certificate, while starting the checks afresh: that role's first
+request for mail closes its report, and a fault that is still there is reported
+again. Mail that waits because the operator is typing, has a draft, or a turn
+is running is not a refusal. A waiting message shows the client's own reason
+while the client keeps asking. `--interval` is at most 5 minutes; a timer that
+runs `--once` has to run more often than every 15 minutes, or the role is
+reported.
 
 Mail that has waited longer than `--max-age` (24h by default) is not
 delivered. A client that was down for a long time therefore doesn't push a
