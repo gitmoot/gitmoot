@@ -41,16 +41,15 @@ func hubMailStall(machine db.HubMailMachine, watchStart, now time.Time) string {
 }
 
 // hubMailRecovered reports whether a reported machine is well again. That
-// takes evidence, never only the lack of it: the client has asked since the
-// notice and still does, and refuses nothing.
+// takes evidence, never only the lack of it: the client asks for mail, and
+// refuses none.
 func hubMailRecovered(machine db.HubMailMachine, now time.Time) bool {
 	for _, role := range machine.Roles {
 		if hubMailRefusing(role, now) {
 			return false
 		}
 	}
-	last := hubMailLastClaim(machine)
-	return last.After(machine.ReportedAt) && now.Sub(last) <= hubMailStallAfter
+	return now.Sub(hubMailLastClaim(machine)) <= hubMailStallAfter
 }
 
 // hubMailRefusing ignores a role its client no longer asks for: nothing can
@@ -80,7 +79,7 @@ func noticeStalledHubMail(ctx context.Context, store *db.Store, resolve replyWak
 	var org *config.OrgConfig
 	for _, machine := range machines {
 		stall := ""
-		if machine.ReportedAt.IsZero() {
+		if !machine.Reported {
 			if stall = hubMailStall(machine, watchStart, now); stall == "" {
 				continue
 			}

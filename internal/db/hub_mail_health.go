@@ -70,9 +70,9 @@ type HubMailRole struct {
 type HubMailMachine struct {
 	ID   int64
 	Name string
-	// ReportedAt is when the machine's stall notice went out; zero when none is.
-	ReportedAt time.Time
-	Roles      []HubMailRole
+	// Reported is set while the machine's stall notice is out.
+	Reported bool
+	Roles    []HubMailRole
 }
 
 // RecordHubMailClaim records a client's request for mail and when it was made.
@@ -132,9 +132,7 @@ func (s *Store) ListHubMailMachines(ctx context.Context) ([]HubMailMachine, erro
 		if role.RefusingSince, err = parseWorkspaceTime(refusing); err != nil {
 			return nil, fmt.Errorf("hub machine %s: %w", machine.Name, err)
 		}
-		if machine.ReportedAt, err = parseWorkspaceTime(reported); err != nil {
-			return nil, fmt.Errorf("hub machine %s: %w", machine.Name, err)
-		}
+		machine.Reported = reported != ""
 		if last := len(machines) - 1; last >= 0 && machines[last].ID == machine.ID {
 			machines[last].Roles = append(machines[last].Roles, role)
 			continue
