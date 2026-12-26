@@ -2708,6 +2708,7 @@ func runEnabledRepoWorkerTicksTracked(ctx context.Context, store *db.Store, work
 }
 
 func drainFleetReplyWakeOutbox(ctx context.Context, store *db.Store, worker jobWorker, now time.Time) (replyWakeOutboxHealth, error) {
+	noticeStalledHubMail(ctx, store, worker.replyWakeDelivery, hubMailWatchStart, now)
 	health, err := drainReplyWakeOutboxWithHealth(ctx, store, now, replyWakeCoalescingWindow, worker.replyWakeDelivery)
 	if err != nil {
 		return health, fmt.Errorf("reply wake outbox drain failed: %w", err)

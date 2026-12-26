@@ -56,7 +56,7 @@ func TestStaleNotificationsSurfaceEverywhereUntilDelivered(t *testing.T) {
 	addressed("builder", 25*time.Minute)
 	addressed("tester", 5*time.Minute)
 	ids := wakeOutboxIDsForRole(t, paths.Database, "reviewer")
-	if err := store.DeferMessageNotifications(ctx, ids, "runtime notification capability unavailable"); err != nil {
+	if err := store.DeferMessageNotifications(ctx, ids, "runtime notification capability unavailable", false); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.Close(); err != nil {

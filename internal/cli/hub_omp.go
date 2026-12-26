@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strings"
 	"sync"
@@ -122,7 +123,7 @@ func registerHubOMPEndpoints(handle func(string, hubHandler), store *db.Store) {
 		}
 		now := turnHookNow()
 		// Attribution first: claimed rows leave pending and cannot be put back.
-		if err := store.RecordHubWrite(ctx, caller.Machine.ID, caller.Role, "notifications.omp.claim", "", now.UTC()); err != nil {
+		if err := store.RecordHubMailClaim(ctx, caller.Machine.ID, caller.Role, now.UTC()); err != nil {
 			return http.StatusInternalServerError, nil, errors.New("could not record the hub write; nothing was claimed")
 		}
 		var warnings bytes.Buffer
@@ -142,6 +143,10 @@ func registerHubOMPEndpoints(handle func(string, hubHandler), store *db.Store) {
 			}
 		}
 		if len(candidates) == 0 {
+			// Nothing to deliver is no refusal.
+			if err := store.SetHubMailRefusal(ctx, caller.Machine.ID, caller.Role, "", now); err != nil {
+				return http.StatusInternalServerError, nil, fmt.Errorf("record mail state: %w", err)
+			}
 			return http.StatusOK, map[string]any{"claimed": []hubOMPClaimed{}, "retired": retired, "more": more, "warnings": hubWarnings(warnings)}, nil
 		}
 		batches := hubOMPClaimBatches(candidates, routine)
@@ -197,11 +202,14 @@ func registerHubOMPEndpoints(handle func(string, hubHandler), store *db.Store) {
 		if !delivered && input.Outcome != "deferred" {
 			return http.StatusBadRequest, nil, errors.New(`outcome must be "delivered" or "deferred"; an uncertain receipt is not reported`)
 		}
-		detail := hubOMPReceiptPrefix + caller.Machine.Name
+		detail, refusal := hubOMPReceiptPrefix+caller.Machine.Name, ""
 		if !delivered {
-			if detail = strings.TrimSpace(input.Reason); detail == "" {
+			reason := strings.TrimSpace(input.Reason)
+			if reason == "" {
 				return http.StatusBadRequest, nil, errors.New("a deferred outcome needs the add-on's reason")
 			}
+			detail = db.RemoteClientReasonPrefix + caller.Machine.Name + ": " + reason
+			refusal = hubMailRefusal(reason)
 		}
 		now := time.Now().UTC()
 		if err := store.RecordHubWrite(ctx, caller.Machine.ID, caller.Role, "notifications.omp."+input.Outcome, fmt.Sprintf("%d@%s", input.ID, input.Attempt), now); err != nil {
@@ -215,6 +223,11 @@ func registerHubOMPEndpoints(handle func(string, hubHandler), store *db.Store) {
 		}
 		if err != nil {
 			return http.StatusInternalServerError, nil, fmt.Errorf("finish notification %d: %w", input.ID, err)
+		}
+		// The outcome is recorded; a failure here only delays the machine's
+		// stall notice, so it does not fail the request.
+		if err := store.SetHubMailRefusal(ctx, caller.Machine.ID, caller.Role, refusal, now); err != nil {
+			slog.Warn("record mail refusal", "machine", caller.Machine.Name, "error", err)
 		}
 		if row, ok := inFlight.take(input.ID); ok && delivered {
 			var warnings bytes.Buffer

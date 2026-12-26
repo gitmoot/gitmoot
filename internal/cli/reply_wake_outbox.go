@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gitmoot/gitmoot/internal/cockpit"
 	"github.com/gitmoot/gitmoot/internal/config"
 	"github.com/gitmoot/gitmoot/internal/db"
 	"github.com/gitmoot/gitmoot/internal/events"
@@ -685,7 +686,7 @@ func (p *replyWakeDrainPass) queueExpiry(recipient string, ids []int64, reason s
 // are queued for flushExpiry instead.
 func (p *replyWakeDrainPass) deferRows(ctx context.Context, recipient string, ids []int64, reason string, now time.Time) error {
 	recorder, ok := p.store.(interface {
-		DeferMessageNotifications(context.Context, []int64, string) error
+		DeferMessageNotifications(context.Context, []int64, string, bool) error
 	})
 	if !ok {
 		return nil
@@ -694,11 +695,17 @@ func (p *replyWakeDrainPass) deferRows(ctx context.Context, recipient string, id
 	if len(keep) == 0 {
 		return nil
 	}
-	if err := recorder.DeferMessageNotifications(ctx, keep, reason); err != nil {
+	// A remote client's own reason says more than "waits for the client".
+	remote := reason == cockpit.NotificationRemotePending
+	if err := recorder.DeferMessageNotifications(ctx, keep, reason, remote); err != nil {
 		return err
 	}
 	var changed []int64
 	for _, id := range keep {
+		if remote && strings.HasPrefix(p.rows[id].LastError, db.RemoteClientReasonPrefix) {
+			p.deferredReasons[id] = p.rows[id].LastError
+			continue
+		}
 		if p.rows[id].LastError != reason {
 			changed = append(changed, id)
 		}

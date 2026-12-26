@@ -159,7 +159,7 @@ func TestReplyWakeDrainConfirmedReadyRowsEarnNoNoticeFromAnOldReason(t *testing.
 	}
 	for _, row := range rows {
 		if row.SourceID == fmt.Sprint(last.ID) {
-			if err := f.store.DeferMessageNotifications(ctx, []int64{row.ID}, "notification deferred: an old reason"); err != nil {
+			if err := f.store.DeferMessageNotifications(ctx, []int64{row.ID}, "notification deferred: an old reason", false); err != nil {
 				t.Fatal(err)
 			}
 		}

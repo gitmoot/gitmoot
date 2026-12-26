@@ -202,6 +202,12 @@ Each pass claims the role's pending mail on the hub, hands it to the add-on of
 | Refused (nothing reached omp) | Back to pending, with the add-on's reason |
 | Unknown | Left attempted for the hub's aged-attempt check; never resent |
 
+A machine whose client has not asked for mail for 15 minutes, or has handed
+every message back for 15 minutes, is reported once to the parents of its roles
+and to `[org] held_wake_watcher`, and once more when it works again. Mail that
+waits because the operator is typing, has a draft, or a turn is running is not
+a refusal. A waiting message shows the client's own reason.
+
 Mail that has waited longer than `--max-age` (24h by default) is not
 delivered. A client that was down for a long time therefore doesn't push a
 stale backlog into its agent as new work. The hub finishes such notifications
