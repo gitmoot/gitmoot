@@ -165,6 +165,40 @@ func reviewLevelGateFrom(state, description string) reviewLevelGateResult {
 	return reviewLevelGateResult{Passed: state == "success", Reason: description}
 }
 
+// fixedReviewLevelTimeout bounds the GitHub calls a review request makes to
+// post its pull request's level.
+const fixedReviewLevelTimeout = 30 * time.Second
+
+// postFixedReviewLevel posts gitmoot/review-level for a review just requested
+// before the merge, so that a branch rule that requires the status is not left
+// waiting for a separate `review level` (#3360). It acts only where the level
+// is fixed, by a built-in rule or the configuration: elsewhere the decision
+// sends the diff to JEV, which a review request must not start on its own.
+// A failure is a warning; the review is already requested.
+func postFixedReviewLevel(ctx context.Context, home string, request reviewRequestOutput, warn io.Writer) {
+	if !reviewlevel.AlwaysReviewRepo(request.Repo) {
+		// A setting that cannot be read fixes no level; `review level` reports it.
+		if level, err, _, _ := configuredReviewLevelSettings(home, request.Repo); err != nil || level == "" {
+			return
+		}
+	}
+	repo, err := github.ParseRepository(request.Repo)
+	if err == nil {
+		var history []reviewLevelLogEntry
+		if history, err = reviewLevelHistory(home, request.Repo, request.PullRequest); err == nil {
+			if _, decided := latestReviewLevelEntryAtHead(history, request.HeadSHA); decided {
+				return
+			}
+			ctx, cancel := context.WithTimeout(ctx, fixedReviewLevelTimeout)
+			defer cancel()
+			_, err = decideReviewLevel(ctx, home, repo, request.PullRequest, warn)
+		}
+	}
+	if err != nil {
+		fmt.Fprintf(warn, "warning: the review is requested, but its level was not posted: %v; run gitmoot review level --repo %s --pr %d\n", err, request.Repo, request.PullRequest)
+	}
+}
+
 // decideReviewLevel classifies a pull request, saves the decision and posts
 // the commit status. `review level` and the hub API both call it; warnings
 // about the log and the status go to warn and do not fail the decision.

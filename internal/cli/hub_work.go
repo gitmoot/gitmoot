@@ -149,6 +149,9 @@ func registerHubWorkEndpoints(handle func(string, hubHandler), home string, stor
 		if err != nil {
 			return http.StatusBadRequest, nil, fmt.Errorf("review request: %w", err)
 		}
+		if !input.PostMerge {
+			postFixedReviewLevel(ctx, home, output, &warnings)
+		}
 		return http.StatusCreated, map[string]any{"review": output, "warnings": hubWarnings(warnings)}, nil
 	})
 	handle("POST /v1/notifications/claim", func(ctx context.Context, caller hub.Caller, org config.OrgConfig, r *http.Request) (int, any, error) {

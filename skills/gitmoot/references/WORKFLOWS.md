@@ -446,6 +446,12 @@ a comment or another table never turns it off.
    gitmoot review request --repo owner/repo --pr 42 --head <40-hex-sha>
    ```
 
+   Where the level is fixed (`gitmoot/gitmoot`, or a level set in the config),
+   a request before the merge also posts the `gitmoot/review-level` status, if
+   the head has no recorded level yet; a failure is only a warning. Elsewhere
+   run `review level` yourself: it can send the diff to JEV, which a request
+   never does.
+
    `gitmoot review level --repo owner/repo --pr 42` says whether the head needs
    a review before merge; a `level2_background` head merges first and is
    reviewed after, with `--post-merge`. If every review at that exact head,
