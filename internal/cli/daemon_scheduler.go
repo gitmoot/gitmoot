@@ -1085,6 +1085,8 @@ type tickCandidateStore interface {
 	TaskIDsWithTerminalWorktree(ctx context.Context) ([]string, error)
 	FirstMalformedNonFinalJob(ctx context.Context) (string, error)
 	MaxJobEventID(ctx context.Context) (int64, error)
+	JobRepos(ctx context.Context, ids []string) (map[string]string, error)
+	ListRunningJobsUpdatedBefore(ctx context.Context, before time.Time) ([]db.Job, error)
 }
 
 // candidateMemo lazily runs one per-tick candidate query and shares its RESULT
@@ -1177,12 +1179,16 @@ type tickCandidates struct {
 	// a pointer while config is a value: the config memo must die with the tick,
 	// the cursor must survive it. nil disables cursor gating entirely.
 	events *jobEventCandidateCache
-	// candidateRepos maps a retry candidate to its owning repo for this tick;
-	// see candidateBelongsToRepo.
-	candidateRepos map[string]candidateJobRepo
-	// blockedTTLSwept records that this tick's host-wide blocked_ttl reaper
-	// already ran successfully.
-	blockedTTLSwept bool
+	// advanceByRepo and commentByRepo are this tick's retry candidates sorted
+	// by owning repo; see retryCandidatesByRepo.
+	advanceByRepo retryCandidatesByRepo
+	commentByRepo retryCandidatesByRepo
+	// running holds the liveness sweep's shared running-jobs query.
+	running runningJobsMemo
+	// These host-wide steps already ran successfully this tick.
+	blockedTTLSwept      bool
+	runtimeLocksSwept    bool
+	execInventoryChecked bool
 	// blockedSince memoizes the tick's blocked-since event-rule guard.
 	blockedSince blockedSinceSinkMemo
 	// worktreeRefs is the reclaim attempts' shared path_referenced index
@@ -1458,53 +1464,61 @@ func (c *tickCandidates) worktreeRefIndex() *workflow.WorktreeRefIndex {
 	return c.worktreeRefs
 }
 
-// candidateJobRepo is what one tick learned about a retry candidate's owning
-// repo: the payload repo of the row it read, or that the row is gone.
-type candidateJobRepo struct {
-	missing bool
-	// repo is "" for a payload that does not decode, which matches no filter.
-	repo string
+// runningJobsMemo is one tick's ListRunningJobsUpdatedBefore result.
+type runningJobsMemo struct {
+	done   bool
+	before time.Time
+	jobs   []db.Job
 }
 
-// candidateBelongsToRepo reports whether the retry candidate jobID can pass
-// queuedJobMatchesRepo for repoFilter, reading and decoding its row at most once
-// per tick (#2530).
+// runningJobsUpdatedBefore is the store query of the same name, run once per
+// tick for every repo. Its rows age while the tick runs, so a caller re-reads a
+// job before acting on it. Only success is memoized, as in candidateMemo.
+func (c *tickCandidates) runningJobsUpdatedBefore(ctx context.Context, before time.Time) ([]db.Job, error) {
+	if c.running.done && c.running.before.Equal(before) {
+		return c.running.jobs, nil
+	}
+	jobs, err := c.store.ListRunningJobsUpdatedBefore(ctx, before)
+	if err != nil {
+		return nil, err
+	}
+	c.running = runningJobsMemo{done: true, before: before, jobs: jobs}
+	return jobs, nil
+}
+
+// retryCandidatesByRepo holds one retry pass's candidates by owning repo, each
+// repo's in candidate order. nil until the tick's first repo sorted them.
+type retryCandidatesByRepo map[string][]string
+
+// ownedBy returns the candidates in ids that repoFilter's pass must look at
+// (all of them when it is empty). The candidate sets are host-wide and the
+// retry passes run once per enabled repo, so the first repo sorts them with one
+// query for the whole tick (#2530, #3340).
 //
-// The candidate sets are host-wide and the retry passes run once per enabled
-// repo, so each pass used to GetJob and JSON-decode EVERY candidate only to
-// discard the ones owned by other repos: 89 repos x 18 candidates on the live
-// store, every second, was 28% of daemon CPU. A pass still re-reads its own
-// candidates fresh and re-runs every original predicate on that row, so the
-// cache can never make a pass act on a job it would have skipped. The most a
-// payload whose repo changed mid-tick can cost is being picked up by its new
-// repo's pass one tick (one second) later.
-//
-// Like candidateMemo it memoizes only success: a read error is returned and
-// retried by the next repo's pass, exactly as the uncached read was.
-func (c *tickCandidates) candidateBelongsToRepo(ctx context.Context, store *db.Store, jobID string, repoFilter string) (bool, error) {
+// A pass still re-reads its own candidates fresh and re-runs every original
+// predicate on that row, so this can never make a pass act on a job it would
+// have skipped. The most a payload whose repo changed mid-tick can cost is
+// being picked up by its new repo's pass one tick (one second) later. Like
+// candidateMemo it memoizes only success.
+func (r *retryCandidatesByRepo) ownedBy(ctx context.Context, store tickCandidateStore, ids []string, repoFilter string) ([]string, error) {
 	repoFilter = strings.TrimSpace(repoFilter)
 	if repoFilter == "" {
-		return true, nil
+		return ids, nil
 	}
-	owner, seen := c.candidateRepos[jobID]
-	if !seen {
-		job, err := store.GetJob(ctx, jobID)
-		switch {
-		case errors.Is(err, sql.ErrNoRows):
-			owner.missing = true
-		case err != nil:
-			return false, err
-		default:
-			if payload, err := daemonJobPayload(job); err == nil {
-				owner.repo = payload.Repo
+	if *r == nil {
+		repos, err := store.JobRepos(ctx, ids)
+		if err != nil {
+			return nil, err
+		}
+		byRepo := retryCandidatesByRepo{}
+		for _, id := range ids {
+			if repo := repos[id]; repo != "" {
+				byRepo[repo] = append(byRepo[repo], id)
 			}
 		}
-		if c.candidateRepos == nil {
-			c.candidateRepos = map[string]candidateJobRepo{}
-		}
-		c.candidateRepos[jobID] = owner
+		*r = byRepo
 	}
-	return !owner.missing && owner.repo != "" && owner.repo == repoFilter, nil
+	return (*r)[repoFilter], nil
 }
 
 // jobEventCandidateKind indexes the candidate sets whose value is a pure function
@@ -1597,9 +1611,13 @@ func (c *tickCandidates) jobEventCandidates(ctx context.Context, kind jobEventCa
 
 func (c *tickCandidates) advanceRetryCandidates(ctx context.Context) ([]string, error) {
 	return c.advance.get(func() ([]string, error) {
-		return c.jobEventCandidates(ctx, jobEventCandidateAdvance, func() ([]string, error) {
+		ids, err := c.jobEventCandidates(ctx, jobEventCandidateAdvance, func() ([]string, error) {
 			return c.store.JobIDsWithPendingAdvanceRetry(ctx)
 		})
+		if err == nil {
+			c.advanceBackoff.retain(ids)
+		}
+		return ids, err
 	})
 }
 
@@ -1721,16 +1739,14 @@ func retryPendingJobAdvancements(ctx context.Context, worker jobWorker, repoFilt
 	if err != nil {
 		return err
 	}
-	cand.advanceBackoff.retain(jobIDs)
+	jobIDs, err = cand.advanceByRepo.ownedBy(ctx, cand.store, jobIDs, repoFilter)
+	if err != nil {
+		return err
+	}
 	for _, jobID := range jobIDs {
 		// Checked first because it is free: a job still backing off skips
 		// every lookup below (#2974).
 		if !cand.advanceBackoff.due(jobID) {
-			continue
-		}
-		if owned, err := cand.candidateBelongsToRepo(ctx, worker.Store, jobID, repoFilter); err != nil {
-			return err
-		} else if !owned {
 			continue
 		}
 		job, err := worker.Store.GetJob(ctx, jobID)
@@ -2317,23 +2333,26 @@ func runDaemonWorkerTickTracked(ctx context.Context, store *db.Store, worker job
 	if ownsCandidates {
 		refreshRemoteLaneCap(worker, tracker)
 	}
-	inflightIDs := tracker.inflightIDs()
 	paths, pathsErr := worker.configPaths()
 	if pathsErr != nil {
 		return pathsErr
 	}
 	staleAfter := configuredDaemonRunningJobStaleAfter(stdout)
-	quietAfter := configuredDaemonQuietKillAfter(worker.ConfigHome, stdout)
+	quietAfter := cand.config.quietKillAfter(worker.ConfigHome, stdout)
 	liveness := newDaemonLivenessSweep()
 	if tracker != nil && tracker.liveness != nil {
 		liveness = tracker.liveness
 	}
-	if err := liveness.sweepRunningJobLiveness(ctx, store, stdout, paths, now, staleAfter, quietAfter, repoFilter, rootFilter, worker.jobScope.trusted()); err != nil {
+	if err := liveness.sweepRunningJobLiveness(ctx, store, stdout, paths, now, staleAfter, quietAfter, repoFilter, rootFilter, worker.jobScope.trusted(), cand); err != nil {
 		return err
 	}
 	tracker.orphanedClaimSweep().sweep(ctx, store, stdout, now)
-	if err := recoverExpiredRuntimeSessionLocksSkipping(ctx, store, stdout, now, inflightIDs); err != nil {
-		return err
+	// Host-wide like the blocked_ttl reaper below, so once per tick (#3340).
+	if !cand.runtimeLocksSwept {
+		if err := recoverExpiredRuntimeSessionLocksSkipping(ctx, store, stdout, now, tracker.inflightIDs()); err != nil {
+			return err
+		}
+		cand.runtimeLocksSwept = true
 	}
 	// Opt-in blocked-job TTL reaper (#631): dismiss blocked jobs (paused awaiting a
 	// human) idle longer than [orchestrate].blocked_ttl. Disabled by default (ttl 0
@@ -2373,8 +2392,13 @@ func runDaemonWorkerTickTracked(ctx context.Context, store *db.Store, worker job
 	// advance-on-success back-off so a failing provider is polled less rather
 	// than every tick. The construction-time reap stays FAIL-CLOSED on purpose;
 	// the reason is recorded in execbackend_reconcile.go.
-	if err := reconcileExecBackendInventory(ctx, worker, stdout, now); err != nil {
-		writeLine(stdout, "execution backend reconciliation failed: %v", err)
+	// It takes no repo either: once per tick is enough.
+	if !cand.execInventoryChecked {
+		if err := reconcileExecBackendInventory(ctx, worker, stdout, now); err != nil {
+			writeLine(stdout, "execution backend reconciliation failed: %v", err)
+		} else {
+			cand.execInventoryChecked = true
+		}
 	}
 	// Remote workspaces (#2678): renew, settle and close them. Global, so it
 	// runs once per interval however many repos tick; logged, never fatal.
@@ -2723,12 +2747,11 @@ func retryPendingJobComments(ctx context.Context, worker jobWorker, repoFilter s
 	if err != nil {
 		return err
 	}
+	jobIDs, err = cand.commentByRepo.ownedBy(ctx, cand.store, jobIDs, repoFilter)
+	if err != nil {
+		return err
+	}
 	for _, jobID := range jobIDs {
-		if owned, err := cand.candidateBelongsToRepo(ctx, worker.Store, jobID, repoFilter); err != nil {
-			return err
-		} else if !owned {
-			continue
-		}
 		job, err := worker.Store.GetJob(ctx, jobID)
 		if errors.Is(err, sql.ErrNoRows) {
 			// A marker event with no surviving job row (e.g. a pruned job): skip

@@ -665,6 +665,7 @@ type tickConfigCache struct {
 	blocked    durationMemo
 	delegation durationMemo
 	wake       durationMemo
+	quietKill  durationMemo
 }
 
 type durationMemo struct {
@@ -701,6 +702,11 @@ func (c *tickConfigCache) blockedJobTTL(home string) time.Duration {
 	}
 	ttl, _ := c.blocked.get(home, func(h string) (time.Duration, error) { return resolveBlockedTTL(h), nil })
 	return ttl
+}
+
+func (c *tickConfigCache) quietKillAfter(home string, stdout io.Writer) time.Duration {
+	quietAfter, _ := c.quietKill.get(home, func(h string) (time.Duration, error) { return configuredDaemonQuietKillAfter(h, stdout), nil })
+	return quietAfter
 }
 
 func (c *tickConfigCache) blockedRoleWakeAfter(home string) time.Duration {

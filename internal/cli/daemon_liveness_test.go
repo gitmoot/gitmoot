@@ -60,9 +60,54 @@ func livenessTestJob(t *testing.T, id string, pid int) (context.Context, config.
 func runLivenessSamples(t *testing.T, sweep *daemonLivenessSweep, ctx context.Context, store *db.Store, paths config.Paths, now time.Time, quiet time.Duration) {
 	t.Helper()
 	for _, at := range []time.Time{now, now.Add(daemonDeadRuntimeReapAfter)} {
-		if err := sweep.sweepRunningJobLiveness(ctx, store, io.Discard, paths, at, 30*time.Minute, quiet, "owner/repo", "", true); err != nil {
+		if err := sweep.sweepRunningJobLiveness(ctx, store, io.Discard, paths, at, 30*time.Minute, quiet, "owner/repo", "", true, newTickCandidates(store)); err != nil {
 			t.Fatalf("sweep at %s: %v", at, err)
 		}
+	}
+}
+
+// The running-jobs query is shared by every repo of a pass, so a row can be
+// old news when its repo's turn comes. A job whose runtime was replaced since
+// the query must be judged by its new runtime, not failed for the old one.
+func TestLivenessSweepRereadsJobsFromTheSharedQuery(t *testing.T) {
+	const oldPID, newPID = 4242, 5252
+	ctx, paths, store, now, quiet := livenessTestJob(t, "replaced", oldPID)
+	sweep := newDaemonLivenessSweep()
+	sweep.identity = func(int) string { return "" }
+	sweep.probe = func(pid int, _ string) runtimePIDState {
+		if pid == newPID {
+			return runtimePIDLive
+		}
+		return runtimePIDDead
+	}
+	pass := func(at time.Time, cand *tickCandidates, repo string) {
+		t.Helper()
+		if err := sweep.sweepRunningJobLiveness(ctx, store, io.Discard, paths, at, 30*time.Minute, quiet, repo, "", true, cand); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pass(now, newTickCandidates(store), "owner/repo")
+
+	// The next pass would confirm the dead runtime, but it is replaced after
+	// another repo's turn has read the shared list.
+	at := now.Add(daemonDeadRuntimeReapAfter)
+	cand := newTickCandidates(store)
+	pass(at, cand, "owner/other")
+	encoded, err := json.Marshal(workflow.JobPayload{Repo: "owner/repo", RuntimePID: newPID, RuntimePIDStartTime: "new-start", RuntimePGID: newPID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpdateJobPayload(ctx, "replaced", string(encoded)); err != nil {
+		t.Fatal(err)
+	}
+	pass(at, cand, "owner/repo")
+
+	job, err := store.GetJob(ctx, "replaced")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if job.State != string(workflow.JobRunning) || job.Payload != string(encoded) {
+		t.Fatalf("job with a new live runtime: state=%q payload=%s, want running and untouched", job.State, job.Payload)
 	}
 }
 
@@ -201,7 +246,7 @@ func TestDaemonLivenessSweepPromptlyCancelsOnlyDeadTrackedJob(t *testing.T) {
 	sweep := tracker.liveness
 	sweep.probe = func(int, string) runtimePIDState { return runtimePIDDead }
 	for elapsed := time.Duration(0); elapsed < daemonDeadRuntimeReapAfter; elapsed += daemonWorkerLoopInterval {
-		if err := sweep.sweepRunningJobLiveness(ctx, store, io.Discard, paths, now.Add(elapsed), 30*time.Minute, quiet, "owner/repo", "", true); err != nil {
+		if err := sweep.sweepRunningJobLiveness(ctx, store, io.Discard, paths, now.Add(elapsed), 30*time.Minute, quiet, "owner/repo", "", true, newTickCandidates(store)); err != nil {
 			t.Fatal(err)
 		}
 		select {
@@ -210,7 +255,7 @@ func TestDaemonLivenessSweepPromptlyCancelsOnlyDeadTrackedJob(t *testing.T) {
 		default:
 		}
 	}
-	if err := sweep.sweepRunningJobLiveness(ctx, store, io.Discard, paths, now.Add(daemonDeadRuntimeReapAfter), 30*time.Minute, quiet, "owner/repo", "", true); err != nil {
+	if err := sweep.sweepRunningJobLiveness(ctx, store, io.Discard, paths, now.Add(daemonDeadRuntimeReapAfter), 30*time.Minute, quiet, "owner/repo", "", true, newTickCandidates(store)); err != nil {
 		t.Fatal(err)
 	}
 	select {
