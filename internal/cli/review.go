@@ -441,6 +441,9 @@ func runReviewRequest(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "review request: %v\n", err)
 			return 1
 		}
+		if !opts.postMerge {
+			postFixedReviewLevel(context.Background(), opts.home, output, stderr)
+		}
 	}
 	if opts.json {
 		if err := writeJSON(stdout, output); err != nil {

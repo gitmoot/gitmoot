@@ -172,7 +172,7 @@ sends it anyway.
 
 **Review level.** `gitmoot review level --repo owner/repo --pr <n>` decides how
 much review the head needs, posts it as the `gitmoot/review-level` commit
-status, and prints `level:`, `head:` and `reason:`:
+status (as `review request` does for a fixed level), and prints `level:`, `head:`, `reason:`:
 
 - `level1_no_review`: merge without review.
 - `level2_background`: merge, then request a review of the merged head with
