@@ -131,7 +131,8 @@ func wakeRuleKinds(event events.Event) []string {
 func authorizedMessageEventBatch(rules []db.EventRule, batch []db.WakeOutboxObligation, first events.Event, now time.Time, hold time.Duration) ([]db.WakeOutboxObligation, events.Event, []db.EventRule, error) {
 	var selected []db.EventRule
 	var event events.Event
-	kept := batch[:0]
+	// Not batch[:0]: the drain evaluates the same rows again before a claim.
+	kept := make([]db.WakeOutboxObligation, 0, len(batch))
 	for i := range batch {
 		candidate := first
 		if i != 0 {

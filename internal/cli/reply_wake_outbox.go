@@ -135,6 +135,11 @@ type replyWakeDrainPass struct {
 	store   wakeOutboxStore
 	hold    time.Duration
 	resolve replyWakeDeliveryResolver
+	// delivery is the event rules and sink the pass sorts its groups with, nil
+	// until the next batch has to read them. Most groups are not due or not
+	// deliverable, so they share one read (#3340); a claim never does, see
+	// drainGroup.
+	delivery *replyWakeDelivery
 	// Tracks whether this pass changed any outbox row: an aged-attempt expiry,
 	// an Owner Gram claim, a group claim or an undeliverable expiry (#2817).
 	// Every other branch is a read, so
@@ -390,6 +395,22 @@ func drainReplyWakeOutboxWithHealth(ctx context.Context, store wakeOutboxStore, 
 
 // drainGroup delivers, holds or defers one group's pending rows, in batches.
 // joining delivers without a hold: the recipient was woken already.
+// currentDelivery returns the delivery the pass shares, and whether this call
+// had to read it. The org config the readiness probe uses is dropped with it,
+// so a fresh delivery is judged on a fresh config too.
+func (p *replyWakeDrainPass) currentDelivery(ctx context.Context) (replyWakeDelivery, bool, error) {
+	if p.delivery != nil {
+		return *p.delivery, false, nil
+	}
+	delivery, err := p.resolve(ctx)
+	if err != nil {
+		return replyWakeDelivery{}, false, fmt.Errorf("resolve wake outbox delivery: %w", err)
+	}
+	p.delivery = &delivery
+	p.snapshots.cfg = nil
+	return delivery, true, nil
+}
+
 func (p *replyWakeDrainPass) drainGroup(ctx context.Context, items []db.WakeOutboxObligation, joining bool, now time.Time) error {
 	groupClaimed := false
 	for start := 0; start < len(items); {
@@ -419,10 +440,12 @@ func (p *replyWakeDrainPass) drainGroup(ctx context.Context, items []db.WakeOutb
 		// Authorization is deliberately batch-scoped and pre-claim. A rule
 		// removed while an earlier synchronous batch is delivering cannot
 		// authorize this later claim, and no post-claim rule read can strand
-		// attempted rows on a routing-store failure.
-		delivery, err := p.resolve(ctx)
+		// attempted rows on a routing-store failure. A batch that got as far as
+		// its claim on a shared delivery is therefore evaluated again on one
+		// read for it alone.
+		delivery, fresh, err := p.currentDelivery(ctx)
 		if err != nil {
-			return fmt.Errorf("resolve wake outbox delivery: %w", err)
+			return err
 		}
 		if delivery.sink == nil {
 			break
@@ -521,6 +544,10 @@ func (p *replyWakeDrainPass) drainGroup(ctx context.Context, items []db.WakeOutb
 				break
 			}
 		}
+		if !fresh {
+			p.delivery = nil
+			continue
+		}
 		// Generic batches keep their oldest row as the delivered survivor.
 		// A single-fact batch instead survives on its newest lifecycle row,
 		// matching the current state wakeOutboxEvent rendered after reducing
@@ -549,6 +576,8 @@ func (p *replyWakeDrainPass) drainGroup(ctx context.Context, items []db.WakeOutb
 			}
 			// A delivery changes its seat's state; later probes look again.
 			p.snapshots.forget()
+			// It can also take long enough for the rules to change.
+			p.delivery = nil
 			if err != nil {
 				return fmt.Errorf("emit claimed %s wake: %w", event.WakeKind, err)
 			}

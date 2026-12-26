@@ -68,7 +68,7 @@ type messageRecipientStatus struct {
 // runtime admission still protects drafts, dialogs and operator input.
 func messageRecipientReadiness(home string) func(context.Context, string) (messageRecipientStatus, error) {
 	return func(ctx context.Context, roleName string) (messageRecipientStatus, error) {
-		cfg, err := config.LoadOrg(config.Paths{ConfigFile: resolveConfigFile(home)})
+		cfg, err := readinessOrgConfig(ctx, home)
 		if err != nil {
 			return messageRecipientStatus{}, err
 		}
@@ -312,8 +312,12 @@ func joinWakeIDs(ids []int64) string {
 //
 // A role bound to a registered agent is judged on Herdr's agent list alone,
 // a third of the pane reads of a full snapshot; the pass keeps the two apart.
+//
+// cfg is the org config those probes judge a recipient by, nil until one reads
+// it. The pass also drops it whenever it reads the event rules again (#3340).
 type orgSnapshotMemo struct {
 	full, agents orgSnapshotReading
+	cfg          *config.OrgConfig
 }
 
 type orgSnapshotReading struct {
@@ -345,6 +349,19 @@ func (m *orgSnapshotMemo) forget() {
 // full snapshot.
 type agentSnapshotter interface {
 	AgentSnapshot(context.Context) (org.Snapshot, error)
+}
+
+// readinessOrgConfig reads the org config, once for all probes of a pass.
+func readinessOrgConfig(ctx context.Context, home string) (config.OrgConfig, error) {
+	memo, _ := ctx.Value(orgSnapshotMemoKey{}).(*orgSnapshotMemo)
+	if memo != nil && memo.cfg != nil {
+		return *memo.cfg, nil
+	}
+	cfg, err := messageOrgLoader(home)()
+	if err == nil && memo != nil {
+		memo.cfg = &cfg
+	}
+	return cfg, err
 }
 
 // readinessSnapshot reads the live state role is judged on.
