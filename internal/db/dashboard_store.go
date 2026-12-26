@@ -38,19 +38,10 @@ type DashboardJobRow struct {
 	Reason           string
 }
 
-// DashboardJobPayloadKey identifies one version of a job's payload without
-// reading it. Every payload write increments payload_rev, and rowid tells a
-// re-created row from the one it replaced.
-type DashboardJobPayloadKey struct {
-	RowID      int64
-	ID         string
-	PayloadRev int64
-}
-
 // DashboardJobSummaryBase holds the payload-free columns of one job row for
 // /api/runs, together with the key that versions its payload.
 type DashboardJobSummaryBase struct {
-	Key               DashboardJobPayloadKey
+	Key               JobPayloadKey
 	Agent             string
 	Type              string
 	State             string
@@ -76,6 +67,21 @@ type DashboardJobSummaryPayload struct {
 	EphemeralRuntime string
 	Repo             string
 	PullRequest      int
+}
+
+// ResolveRepoAndPR returns the job's repository and pull request number,
+// preferring the denormalized columns and falling back to the legacy payload
+// values when a column is empty/zero.
+func (b DashboardJobSummaryBase) ResolveRepoAndPR(p DashboardJobSummaryPayload) (repo string, pullRequest int) {
+	repo = b.Repo
+	if repo == "" {
+		repo = p.Repo
+	}
+	pullRequest = b.PullRequest
+	if pullRequest == 0 {
+		pullRequest = p.PullRequest
+	}
+	return repo, pullRequest
 }
 
 type DashboardFleetCount struct {
@@ -141,8 +147,8 @@ func dashboardJobSummaryPayloadsSQL(n int) string {
 // by returning an empty payload.
 func (s *Store) ListDashboardJobSummaries(
 	ctx context.Context,
-	need func(DashboardJobPayloadKey) bool,
-	visit func(DashboardJobPayloadKey, DashboardJobSummaryPayload) error,
+	need func(JobPayloadKey) bool,
+	visit func(JobPayloadKey, DashboardJobSummaryPayload) error,
 ) ([]DashboardJobSummaryBase, error) {
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
@@ -182,48 +188,29 @@ func (s *Store) ListDashboardJobSummaries(
 	}
 
 	type fetchedPayload struct {
-		key     DashboardJobPayloadKey
+		key     JobPayloadKey
 		payload DashboardJobSummaryPayload
 	}
-	batch := make([]fetchedPayload, 0, min(len(wanted), dashboardJobPayloadBatch))
-	for start := 0; start < len(wanted); start += dashboardJobPayloadBatch {
-		chunk := wanted[start:min(start+dashboardJobPayloadBatch, len(wanted))]
-		args := make([]any, len(chunk))
-		for i, rowid := range chunk {
-			args[i] = rowid
-		}
-		prows, err := tx.QueryContext(ctx, dashboardJobSummaryPayloadsSQL(len(chunk)), args...)
-		if err != nil {
-			return nil, err
-		}
-		batch = batch[:0]
-		for prows.Next() {
+	if err := queryJobPayloadBatches(ctx, tx, wanted, dashboardJobPayloadBatch, dashboardJobSummaryPayloadsSQL, nil,
+		func(rows *sql.Rows) (fetchedPayload, error) {
 			var item fetchedPayload
-			if err := prows.Scan(
+			err := rows.Scan(
 				&item.key.RowID, &item.key.ID, &item.key.PayloadRev,
 				&item.payload.Instructions, &item.payload.EphemeralRuntime,
 				&item.payload.Repo, &item.payload.PullRequest,
-			); err != nil {
-				_ = prows.Close()
-				return nil, err
-			}
-			batch = append(batch, item)
-		}
-		if err := prows.Close(); err != nil {
-			return nil, err
-		}
-		if err := prows.Err(); err != nil {
-			return nil, err
-		}
-		for i := range batch {
-			if err := visit(batch[i].key, batch[i].payload); err != nil {
-				return nil, err
-			}
-		}
+			)
+			return item, err
+		},
+		func(item fetchedPayload) error {
+			return visit(item.key, item.payload)
+		},
+	); err != nil {
+		return nil, err
 	}
 	return base, nil
 }
 
+// ListDashboardTasks reads every visible task with its latest PR number and the
 // PR implementer's acting org role in one query. The owner column is the same
 // pullRequestActingRoleSelector that PullRequestActingRole runs, evaluated once
 // per distinct in-scope (repo, PR) rather than per task: a task without a PR is

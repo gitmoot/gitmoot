@@ -253,14 +253,7 @@ type mergedDashboardJobSummary struct {
 }
 
 func mergeDashboardJobSummary(b DashboardJobSummaryBase, p DashboardJobSummaryPayload) mergedDashboardJobSummary {
-	repo := b.Repo
-	if repo == "" {
-		repo = p.Repo
-	}
-	pr := b.PullRequest
-	if pr == 0 {
-		pr = p.PullRequest
-	}
+	repo, pr := b.ResolveRepoAndPR(p)
 	return mergedDashboardJobSummary{
 		ID:                b.Key.ID,
 		Agent:             b.Agent,
@@ -286,9 +279,9 @@ func mergeDashboardJobSummary(b DashboardJobSummaryBase, p DashboardJobSummaryPa
 func listAllDashboardJobSummaries(t *testing.T, store *Store) []mergedDashboardJobSummary {
 	t.Helper()
 	payloads := map[string]DashboardJobSummaryPayload{}
-	base, err := store.ListDashboardJobSummaries(context.Background(), func(DashboardJobPayloadKey) bool {
+	base, err := store.ListDashboardJobSummaries(context.Background(), func(JobPayloadKey) bool {
 		return true
-	}, func(key DashboardJobPayloadKey, payload DashboardJobSummaryPayload) error {
+	}, func(key JobPayloadKey, payload DashboardJobSummaryPayload) error {
 		payloads[key.ID] = payload
 		return nil
 	})
@@ -482,19 +475,19 @@ func TestListDashboardJobSummariesReadsOnlyChangedPayloads(t *testing.T) {
 	}
 
 	cache := map[string]struct {
-		key     DashboardJobPayloadKey
+		key     JobPayloadKey
 		payload DashboardJobSummaryPayload
 	}{}
 	assemble := func() (map[string]mergedDashboardJobSummary, int) {
 		t.Helper()
 		visits := 0
-		base, err := store.ListDashboardJobSummaries(ctx, func(key DashboardJobPayloadKey) bool {
+		base, err := store.ListDashboardJobSummaries(ctx, func(key JobPayloadKey) bool {
 			entry, ok := cache[key.ID]
 			return !ok || entry.key != key
-		}, func(key DashboardJobPayloadKey, payload DashboardJobSummaryPayload) error {
+		}, func(key JobPayloadKey, payload DashboardJobSummaryPayload) error {
 			visits++
 			cache[key.ID] = struct {
-				key     DashboardJobPayloadKey
+				key     JobPayloadKey
 				payload DashboardJobSummaryPayload
 			}{key: key, payload: payload}
 			return nil

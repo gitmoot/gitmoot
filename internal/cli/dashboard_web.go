@@ -751,7 +751,7 @@ type dashboardJobPayloadCache struct {
 }
 
 type dashboardJobPayloadEntry struct {
-	key              db.DashboardJobPayloadKey
+	key              db.JobPayloadKey
 	title            string
 	ephemeralRuntime string
 	legacyRepo       string
@@ -759,22 +759,16 @@ type dashboardJobPayloadEntry struct {
 }
 
 func (d *webDataSource) jobAPIEntries(ctx context.Context) ([]dashboardJobAPIEntry, error) {
-	entries, _, err := d.jobAPIEntriesWithPayloadReads(ctx)
-	return entries, err
-}
-
-func (d *webDataSource) jobAPIEntriesWithPayloadReads(ctx context.Context) ([]dashboardJobAPIEntry, int, error) {
 	var out []dashboardJobAPIEntry
-	var payloadReads int
 	err := withStore(d.home, func(store *db.Store) error {
 		var err error
-		out, payloadReads, err = d.jobPayloads.loadEntries(ctx, store)
+		out, _, err = d.jobPayloads.loadEntries(ctx, store)
 		return err
 	})
 	if out == nil {
 		out = []dashboardJobAPIEntry{}
 	}
-	return out, payloadReads, err
+	return out, err
 }
 
 func (c *dashboardJobPayloadCache) loadEntries(ctx context.Context, store *db.Store) ([]dashboardJobAPIEntry, int, error) {
@@ -783,7 +777,7 @@ func (c *dashboardJobPayloadCache) loadEntries(ctx context.Context, store *db.St
 
 	hits := 0
 	var fetched map[string]dashboardJobPayloadEntry
-	base, err := store.ListDashboardJobSummaries(ctx, func(key db.DashboardJobPayloadKey) bool {
+	base, err := store.ListDashboardJobSummaries(ctx, func(key db.JobPayloadKey) bool {
 		entry, ok := c.entries[key.ID]
 		if ok {
 			hits++
@@ -792,7 +786,7 @@ func (c *dashboardJobPayloadCache) loadEntries(ctx context.Context, store *db.St
 			}
 		}
 		return true
-	}, func(key db.DashboardJobPayloadKey, payload db.DashboardJobSummaryPayload) error {
+	}, func(key db.JobPayloadKey, payload db.DashboardJobSummaryPayload) error {
 		if fetched == nil {
 			fetched = make(map[string]dashboardJobPayloadEntry)
 		}
@@ -857,14 +851,10 @@ func (c *dashboardJobPayloadCache) loadEntries(ctx context.Context, store *db.St
 		if title == "" {
 			title = j.Key.ID
 		}
-		repo := j.Repo
-		if repo == "" {
-			repo = p.legacyRepo
-		}
-		pr := j.PullRequest
-		if pr == 0 {
-			pr = p.legacyPR
-		}
+		repo, pr := j.ResolveRepoAndPR(db.DashboardJobSummaryPayload{
+			Repo:        p.legacyRepo,
+			PullRequest: p.legacyPR,
+		})
 		out = append(out, dashboardJobAPIEntry{
 			JobSummary: dashboard.JobSummary{
 				ID:        j.Key.ID,

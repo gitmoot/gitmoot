@@ -1647,9 +1647,14 @@ func TestWebDataSourceJobsIncrementalPayloadCache(t *testing.T) {
 	ds := &webDataSource{home: home}
 	checkStep := func(label string, wantReads int) []dashboardJobAPIEntry {
 		t.Helper()
-		entries, reads, err := ds.jobAPIEntriesWithPayloadReads(ctx)
-		if err != nil {
-			t.Fatalf("%s: jobAPIEntriesWithPayloadReads: %v", label, err)
+		var entries []dashboardJobAPIEntry
+		var reads int
+		if err := withStore(home, func(store *db.Store) error {
+			var err error
+			entries, reads, err = ds.jobPayloads.loadEntries(ctx, store)
+			return err
+		}); err != nil {
+			t.Fatalf("%s: loadEntries: %v", label, err)
 		}
 		if reads != wantReads {
 			t.Fatalf("%s: payload reads = %d, want %d", label, reads, wantReads)
@@ -1660,7 +1665,7 @@ func TestWebDataSourceJobsIncrementalPayloadCache(t *testing.T) {
 		}
 		wantJSON := freshDashboardJobsJSON(t, home)
 		if !bytes.Equal(gotJSON, wantJSON) {
-			t.Fatalf("%s: JSON differs from full query\ngot:  %s\nwant: %s", label, gotJSON, wantJSON)
+			t.Fatalf("%s: JSON differs from cold read\ngot:  %s\nwant: %s", label, gotJSON, wantJSON)
 		}
 		return entries
 	}
