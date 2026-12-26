@@ -152,6 +152,9 @@ func (f *hubMailFixture) wantNotices(step string, count int, last ...string) {
 		}
 	}
 	for _, role := range f.roles {
+		if role == "gitmoot" { // a healthy parent on the machine, counted above
+			continue
+		}
 		if got := f.notices(role); len(got) != 0 {
 			f.t.Fatalf("%s: the stuck role %s itself was told: %q", step, role, got)
 		}
@@ -240,19 +243,24 @@ func TestDaemonPassKeepsTheRemoteClientsReason(t *testing.T) {
 	}
 }
 
-// A role on the stuck machine is never told, not even as another role's
-// parent: its mail is what does not arrive.
-func TestHubMailNoticeSkipsTheMachinesOwnRoles(t *testing.T) {
+// A stuck role is never told, not even as another role's parent: its mail is
+// what does not arrive.
+func TestHubMailNoticeSkipsStuckRoles(t *testing.T) {
 	f := newHubMailFixture(t)
 	org, err := config.LoadOrg(config.PathsForHome(f.home))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := strings.Join(hubMailNoticeRecipients(org, []string{"deimos", "gitmoot"}), " "); got != "owner jarvis" {
-		t.Fatalf("recipients = %q", got)
-	}
-	if got := strings.Join(hubMailNoticeRecipients(org, []string{"deimos", "jarvis"}), " "); got != "gitmoot owner" {
-		t.Fatalf("recipients = %q", got)
+	for _, stuck := range []struct {
+		roles []string
+		want  string
+	}{
+		{[]string{"deimos", "gitmoot"}, "owner jarvis"},
+		{[]string{"deimos", "jarvis"}, "gitmoot owner"},
+	} {
+		if got := strings.Join(hubMailNoticeRecipients(org, stuck.roles, stuck.roles), " "); got != stuck.want {
+			t.Fatalf("%v stuck: recipients = %q, want %q", stuck.roles, got, stuck.want)
+		}
 	}
 }
 
@@ -295,7 +303,7 @@ func TestHubMailRefusalIsReportedOncePerMachine(t *testing.T) {
 	f.wantNotices("after 15 minutes", 0)
 	f.refusedFor(20, 20)
 	f.check(20 * time.Minute)
-	f.wantNotices("after 20 minutes", 1, "machine m (deimos)", "dialog (no_tui_handle)")
+	f.wantNotices("after 20 minutes", 1, "machine m has stopped for deimos:", "dialog (no_tui_handle)")
 	f.refusedFor(25, 60)
 	f.check(60 * time.Minute)
 	f.wantNotices("still refusing", 1)
@@ -392,6 +400,40 @@ func TestHubMailMultiRoleOneStopsAsking(t *testing.T) {
 	f.claimedAtRole("gm-omp-impl", f.start.Add(25*time.Minute))
 	f.check(25 * time.Minute)
 	f.wantNotices("both ask again", 2, "works again")
+}
+
+// A role that moved to another machine must not keep its old machine reported:
+// that would hide a later stall of the roles still there.
+func TestHubMailRoleThatLeftTheMachineIsNoLongerJudged(t *testing.T) {
+	f := newHubMailFixtureRoles(t, "deimos", "gm-omp-impl")
+	f.claimRole("deimos")
+	f.claimRole("gm-omp-impl")
+	f.claimedAtRole("gm-omp-impl", f.start.Add(16*time.Minute))
+	f.check(16 * time.Minute)
+	f.wantNotices("one role silent", 1, "has stopped for deimos:")
+
+	f.claimedAtRole("gm-omp-impl", f.start.Add(25*time.Hour))
+	f.check(25 * time.Hour)
+	f.wantNotices("the other role still asks", 2, "works again")
+	f.check(25*time.Hour + 10*time.Minute)
+	f.wantNotices("not reported again", 2)
+
+	// The role that is still there stops: reported, however long both are silent.
+	f.check(25*time.Hour + 16*time.Minute)
+	f.wantNotices("remaining role silent", 3, "has stopped for gm-omp-impl:")
+	f.check(80 * time.Hour)
+	f.wantNotices("still silent", 3)
+}
+
+// A stuck role's parent on the same machine gets its mail, so it is told; the
+// stuck role itself is not.
+func TestHubMailNoticeTellsAHealthyParentOnTheSameMachine(t *testing.T) {
+	f := newHubMailFixtureRoles(t, "deimos", "gitmoot")
+	f.claimRole("deimos")
+	f.claimRole("gitmoot")
+	f.claimedAtRole("gitmoot", f.start.Add(16*time.Minute))
+	f.check(16 * time.Minute)
+	f.wantNotices("deimos silent", 1, "has stopped for deimos:")
 }
 
 func TestHubMailMultiRoleOneRefusesWhileOtherDelivers(t *testing.T) {

@@ -208,8 +208,11 @@ such role has not asked for 15 minutes, or has handed every message back for 15
 minutes, the machine is reported once to the parents of its roles and to
 `[org] held_wake_watcher`. One more notice follows when every such role asks
 again and has no open refusal run; any refusal takes a delivered message to
-clear. Revoking and re-enrolling a reported machine keeps the open report, so
-the closing notice still goes out. Mail that waits because the operator is
+clear. A role whose last request is more than 24 hours older than the newest
+one from its machine counts as moved away and is no longer checked there.
+Revoking and re-enrolling a reported machine keeps the open report but starts
+the checks afresh: the first request for mail closes it, and a fault that is
+still there is reported again. Mail that waits because the operator is
 typing, has a draft, or a turn is running is not a refusal. A waiting message
 shows the client's own reason while the client keeps asking. `--interval` is at
 most 5 minutes; a timer that runs `--once` has to run more often than every 15
