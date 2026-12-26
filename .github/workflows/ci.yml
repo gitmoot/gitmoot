@@ -1,16 +1,23 @@
 name: CI
 
-# Runs the build/vet/test gate on every push to main and every pull request, so
-# "the tests pass" is enforced on a clean checkout rather than trusted from a
-# local run. Does NOT run the live multi-runtime (codex/claude/kimi) E2E — that
-# needs runtime auth and stays a manual step.
+# Runs the build/vet/test gate on every pull request and every merge queue
+# entry, so "the tests pass" is enforced on a clean checkout rather than trusted
+# from a local run. Does NOT run the live multi-runtime (codex/claude/kimi) E2E —
+# that needs runtime auth and stays a manual step.
+#
+# A PUSH TO MAIN RUNS NO TESTS (#3371). The merge queue is the only way to main
+# (nobody can bypass its ruleset), and it runs every lane on the exact commit
+# that then becomes main. This holds only while every lane is behind a required
+# check: `build / vet / test`, `e2e (tagged)` and `race build`, which covers the
+# race runs too. Put a new lane behind one of them. The push runs only
+# `go cache`, because pull requests can read no other branch's cache than main's.
 #
 # Stage 2 lane map (#906; expected wall time ~8m), all rigor-preserving:
 #   - DEP-ONLY FAST LANE: a PR touching only go.mod/go.sum (the dashboard-module
 #     pin bumps — embedded assets, zero Go changes) skips the -race lanes. The
 #     full build + generated-contract check + vet + non-race `go test ./...`
-#     still run, and the bumped module passed its own CI. Pushes to main always
-#     run everything.
+#     still run, and the bumped module passed its own CI. Merge queue entries
+#     always run everything.
 #   - BUILD / VET / TEST: build, generated-contract check, vet, and plain
 #     `go test ./...` stay together with the partition-script self-test as the
 #     non-race gate. Since #1760 step 3 this lane runs the UNTAGGED tests only:
@@ -46,8 +53,10 @@ jobs:
   changes:
     # Classifies the diff so the -race lanes can skip dep-only PRs (#754).
     # code=true means "something beyond go.mod/go.sum changed" (or this is a
-    # push to main, which always runs the full gate).
+    # merge queue entry, which always runs the full gate). Every test lane needs
+    # this job, so skipping it on a push to main skips them all.
     name: classify diff
+    if: github.event_name != 'push'
     runs-on: ubuntu-latest
     outputs:
       code: ${{ steps.diff.outputs.code }}
@@ -63,7 +72,7 @@ jobs:
           # A merge_group entry takes this branch DELIBERATELY (queue tests the merged result, so no lane may skip); no merge_group case is missing below.
           if [ "${{ github.event_name }}" != "pull_request" ]; then
             echo "code=true" >> "$GITHUB_OUTPUT"
-            echo "push to main — full gate"
+            echo "merge queue entry — full gate"
             exit 0
           fi
           CHANGED=$(git diff --name-only "origin/${{ github.base_ref }}...HEAD")
@@ -74,6 +83,37 @@ jobs:
             echo "code=false" >> "$GITHUB_OUTPUT"
             echo "dep-only diff — race lanes will be skipped"
           fi
+
+  # setup-go saves its cache at the end of a job that did not find one: after a
+  # change of go.sum, the Go version or the runner image. Otherwise this job
+  # stops after a few seconds.
+  go-cache:
+    name: go cache
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        id: go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Compile what the test lane compiles
+        if: steps.go.outputs.cache-hit != 'true'
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          for t in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do
+            GOOS="${t%/*}" GOARCH="${t#*/}" go build -o /dev/null ./cmd/gitmoot
+          done
+          export CGO_ENABLED=1
+          go build ./...
+          go vet ./...
+          go test -run '^$' ./...
 
   build-test:
     name: build / vet / test
@@ -242,13 +282,15 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  # One stable, always-reporting context for branch protection (#2627). The
+  # One stable, always-reporting context for branch protection (#2627), for the
+  # race builds and the race runs: main is not tested again after the queue, so
+  # a failed race run must keep a pull request out (#3371). The
   # matrix above reports per-package names only when it expands; on a skipped
   # (dep-only) diff it reports a literal `${{ matrix.package }}` name, so
   # requiring the per-package contexts would hold such PRs forever.
   #
-  # needs.race-build.result alone is not enough: GitHub can report the matrix
-  # as success when a leg was cancelled before a runner picked it up. So when
+  # The needs results alone are not enough: GitHub can report a matrix as
+  # success when a leg was cancelled before a runner picked it up. So when
   # the matrix ran, every expected leg's own conclusion must be success.
   #
   # The legs are read with filter=latest, not from this attempt's job list: a
@@ -258,46 +300,56 @@ jobs:
   # is retried; only a settled non-success conclusion fails at once (#2789).
   race-build-result:
     name: race build
-    needs: [changes, race-build]
-    if: always()
+    needs: [changes, race-build, race]
+    if: always() && github.event_name != 'push'
     runs-on: ubuntu-latest
     steps:
-      - name: Every race build leg succeeded, or the matrix was skipped
+      - name: Every race build and race run succeeded, or both were skipped
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           RUN_ID: ${{ github.run_id }}
           RESULT: ${{ needs.race-build.result }}
+          RACE: ${{ needs.race.result }}
           CLASSIFY: ${{ needs.changes.result }}
           CODE: ${{ needs.changes.outputs.code }}
         run: |
           set -euo pipefail
-          echo "classify diff: $CLASSIFY (code=$CODE); race build: $RESULT"
+          echo "classify diff: $CLASSIFY (code=$CODE); race build: $RESULT; race: $RACE"
           [ "$CLASSIFY" = success ] || exit 1
           if [ "$RESULT" = skipped ]; then
             # Only a dep-only diff may skip the matrix.
             [ "$CODE" != true ] || { echo "race build skipped on a code diff"; exit 1; }
             exit 0
           fi
-          [ "$RESULT" = success ] || exit 1
+          [ "$RESULT" = success ] && [ "$RACE" = success ] || exit 1
+          # Package and number of shards, as in the two matrices.
+          legs=()
+          for spec in cli:8 db:2 workflow:4 daemon:1; do
+            pkg=${spec%:*} shards=${spec#*:}
+            legs+=("race build (internal/$pkg)")
+            for ((shard = 0; shard < shards; shard++)); do
+              legs+=("race (internal/$pkg, shard $shard/$shards)")
+            done
+          done
           for try in 1 2 3 4 5 6 7 8 9 10 11 12; do
             jobs=$(gh api --paginate "repos/$REPO/actions/runs/$RUN_ID/jobs?filter=latest&per_page=100" \
-              --jq '.jobs[] | select(.name | startswith("race build (internal/")) | "\(.name)=\(.conclusion)"')
+              --jq '.jobs[] | select(.name | startswith("race ")) | "\(.name)=\(.conclusion)"')
             echo "read $try:"
             echo "$jobs"
             settled=true
-            for pkg in cli db workflow daemon; do
-              line=$(grep -x "race build (internal/$pkg)=.*" <<<"$jobs" || true)
+            for leg in "${legs[@]}"; do
+              line=$(grep -x "$leg=.*" <<<"$jobs" || true)
               case "$line" in
-                "race build (internal/$pkg)=success") ;;
-                "" | "race build (internal/$pkg)=null") settled=false ;;
-                *) echo "leg $pkg did not succeed: $line"; exit 1 ;;
+                "$leg=success") ;;
+                "" | "$leg=null") settled=false ;;
+                *) echo "leg did not succeed: $line"; exit 1 ;;
               esac
             done
             [ "$settled" = true ] && exit 0
             sleep 10
           done
-          echo "race build legs did not all report a conclusion within 120s"
+          echo "race legs did not all report a conclusion within 120s"
           exit 1
 
   race:

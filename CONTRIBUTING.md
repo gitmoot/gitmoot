@@ -53,7 +53,9 @@ Generated files, test files, and files outside `internal/cli`,
 ## Continuous Integration
 
 A GitHub Actions workflow named `CI` (`.github/workflows/ci.yml`) enforces the
-build/vet/test gate on every push to `main` and every pull request. The
+build/vet/test gate on every pull request and on every merge queue entry. The
+queue is the only way to `main` and tests the exact commit that lands, so a push
+to `main` runs no tests; it only keeps the Go build cache filled. The
 `build / vet / test` job runs on `ubuntu-latest`:
 
 ```sh
