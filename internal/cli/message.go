@@ -439,7 +439,11 @@ func messageNotification(message db.Message) string {
 }
 
 func printInboxMessage(stdout io.Writer, message db.Message) {
-	fmt.Fprintf(stdout, "Message %d · %s · thread %d · from %s to %s · notification=%s\n", message.ID, message.Kind, message.ThreadID, message.Sender, message.Recipient, messageNotification(message))
+	notification := messageNotification(message)
+	if message.Status == "submitted" && message.NoTurnObserved {
+		notification += " (no turn seen)"
+	}
+	fmt.Fprintf(stdout, "Message %d · %s · thread %d · from %s to %s · notification=%s\n", message.ID, message.Kind, message.ThreadID, message.Sender, message.Recipient, notification)
 	if message.Historical {
 		fmt.Fprintln(stdout, "Historical record; not replayed by migration.")
 	}

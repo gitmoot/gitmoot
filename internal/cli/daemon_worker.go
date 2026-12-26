@@ -116,6 +116,9 @@ type jobWorker struct {
 	// massMail paces the turns that mass mail starts. Only the wake drain loop
 	// sets it; nil paces nothing.
 	massMail *massMailPacer
+	// noTurnCheck limits the no-turn scan to at most once a minute per drain
+	// loop. Only the wake drain loop sets it; nil checks on every drain.
+	noTurnCheck *noTurnCheckGate
 	// reviewHolds remembers the review overlap holds (#2726) this worker's
 	// scheduler has already recorded, so a held review costs one event write and
 	// not one per pass. It is a shared pointer, like Admission, so every per-repo

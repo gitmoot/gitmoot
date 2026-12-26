@@ -270,6 +270,363 @@ WHERE w.id=? ORDER BY m.id LIMIT 1`, id).Scan(&wake.TargetRole, &wake.MessageID,
 	return expired, tx.Commit()
 }
 
+// A pane delivery always clears last_error (event_rule_sink.go:266,
+// claimWakeOutboxIDs, FinishWakeOutbox); turn hooks, remote clients, owner
+// Grams, and aged-evidence resolutions all write a non-empty receipt.
+const listRecentDeliveredPaneWakesSQL = `
+SELECT id, target_role, attempted_at
+FROM wake_outbox
+WHERE state = 'delivered'
+	AND attempted_at IS NOT NULL
+	AND no_turn_notice_at = ''
+	AND last_error = ''
+	AND attempted_at >= ?
+	AND attempted_at <= ?
+ORDER BY attempted_at, id`
+
+const workflowNoteTimeLayout = "2006-01-02 15:04:05"
+
+const roleSentMessageSinceSQL = `
+SELECT n.created_at
+FROM messages m
+JOIN workflow_notes n ON n.id = m.id
+WHERE m.sender = ?
+ORDER BY m.id DESC
+LIMIT 1`
+
+const listNoTurnEpisodeWakeIDsSQL = `
+SELECT id
+FROM wake_outbox
+WHERE target_role = ? AND no_turn_notice_at != '' AND no_turn_notice_at = ?
+ORDER BY id`
+
+const listCarriedMessagesSQL = `
+WITH RECURSIVE carried(id, source_kind, source_id, target_role) AS (
+	SELECT id, source_kind, source_id, target_role
+	FROM wake_outbox
+	WHERE id = ?
+	UNION
+	SELECT child.id, child.source_kind, child.source_id, child.target_role
+	FROM carried
+	JOIN wake_outbox child ON child.coalesced_into = carried.id
+	WHERE child.state = 'superseded'
+		AND child.coalesced_into IS NOT NULL
+		AND child.target_role = carried.target_role
+)
+SELECT m.id, m.sender, m.fyi
+FROM carried c
+CROSS JOIN messages m
+WHERE c.source_kind = 'workflow_note'
+	AND m.source_kind = c.source_kind
+	AND m.source_id = c.source_id
+	AND m.recipient = c.target_role
+ORDER BY m.id`
+
+// DeliveredPaneWake is a recently delivered pane wake row that has not yet been
+// marked as having started no turn.
+type DeliveredPaneWake struct {
+	ID          int64
+	TargetRole  string
+	AttemptedAt time.Time
+}
+
+// ListRecentDeliveredPaneWakes returns un-noticed delivered pane wake rows
+// (last_error = ”) whose submission (attempted_at) falls in [since, before).
+func (s *Store) ListRecentDeliveredPaneWakes(ctx context.Context, since, before time.Time) ([]DeliveredPaneWake, error) {
+	// Pad the SQL range by 1s to cover millisecond-vs-nanosecond text encodings
+	// and apply exact time bounds below.
+	rows, err := s.db.QueryContext(ctx, listRecentDeliveredPaneWakesSQL,
+		since.Add(-time.Second).UTC().Format(BlockedEpisodeTimeLayout),
+		before.Add(time.Second).UTC().Format(BlockedEpisodeTimeLayout),
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []DeliveredPaneWake
+	for rows.Next() {
+		var (
+			id         int64
+			targetRole string
+			rawAttempt string
+		)
+		if err := rows.Scan(&id, &targetRole, &rawAttempt); err != nil {
+			return nil, err
+		}
+		attemptedAt, err := time.Parse(time.RFC3339Nano, rawAttempt)
+		if err != nil {
+			continue
+		}
+		if attemptedAt.Before(since) || !attemptedAt.Before(before) {
+			continue
+		}
+		out = append(out, DeliveredPaneWake{ID: id, TargetRole: targetRole, AttemptedAt: attemptedAt})
+	}
+	return out, rows.Err()
+}
+
+// RoleSentMessageSince reports whether role sent a message strictly after since
+// (at whole-second UTC resolution matching workflow_notes.created_at).
+func (s *Store) RoleSentMessageSince(ctx context.Context, role string, since time.Time) (bool, error) {
+	role = strings.ToLower(strings.TrimSpace(role))
+	if role == "" {
+		return false, nil
+	}
+	var createdAt string
+	err := s.db.QueryRowContext(ctx, roleSentMessageSinceSQL, role).Scan(&createdAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return createdAt > since.UTC().Format(workflowNoteTimeLayout), nil
+}
+
+// MessageNoTurnNotice describes one stuck episode for one recipient role:
+// Episode is the agent's status_since timestamp.
+type MessageNoTurnNotice struct {
+	TargetRole  string
+	Episode     time.Time
+	Wakes       []DeliveredPaneWake
+	Registered  func(role string) bool
+	Watcher     string
+	SenderBody  func(messageIDs []int64, submittedAt time.Time) string
+	WatcherBody func(senders []string, messageIDs []int64, submittedAt time.Time) string
+}
+
+type carriedMessage struct {
+	id     int64
+	sender string
+	fyi    bool
+}
+
+func queryCarriedMessages(ctx context.Context, q interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}, wakeID int64) ([]carriedMessage, error) {
+	rows, err := q.QueryContext(ctx, listCarriedMessagesSQL, wakeID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []carriedMessage
+	for rows.Next() {
+		var m carriedMessage
+		if err := rows.Scan(&m.id, &m.sender, &m.fyi); err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+func eligibleNoTurnSender(m carriedMessage, targetRole string, registered func(string) bool) (string, bool) {
+	if m.id <= 0 || m.fyi {
+		return "", false
+	}
+	sender := strings.TrimSpace(m.sender)
+	if sender == "" || sender == MessageSystemSender || strings.EqualFold(sender, targetRole) {
+		return "", false
+	}
+	if !registered(sender) {
+		return "", false
+	}
+	return sender, true
+}
+
+// SendMessageNoTurnNotice stamps no_turn_notice_at with the episode timestamp
+// on the qualifying delivered wake rows for TargetRole and inserts one system
+// notice per untold sender (and one to Watcher if not yet told in this episode
+// and not already receiving a sender notice), all in ONE transaction.
+func (s *Store) SendMessageNoTurnNotice(ctx context.Context, notice MessageNoTurnNotice) error {
+	notice.TargetRole = strings.ToLower(strings.TrimSpace(notice.TargetRole))
+	notice.Watcher = strings.TrimSpace(notice.Watcher)
+	if notice.TargetRole == "" || notice.Episode.IsZero() || len(notice.Wakes) == 0 || notice.Registered == nil || notice.SenderBody == nil {
+		return errors.New("no-turn notice needs a target role, episode, wake rows, role check and body")
+	}
+	if notice.Watcher != "" && (notice.Watcher == MessageSystemSender || notice.WatcherBody == nil) {
+		return errors.New("no-turn watcher notice needs a role and a body")
+	}
+	// Pre-filter outside the write transaction so the write transaction stays
+	// write-first and never stamps a wake row carrying no eligible role mail.
+	var eligible []DeliveredPaneWake
+	for _, wake := range notice.Wakes {
+		carried, err := queryCarriedMessages(ctx, s.db, wake.ID)
+		if err != nil {
+			return err
+		}
+		for _, m := range carried {
+			if _, ok := eligibleNoTurnSender(m, notice.TargetRole, notice.Registered); ok {
+				eligible = append(eligible, wake)
+				break
+			}
+		}
+	}
+	if len(eligible) == 0 {
+		return nil
+	}
+	notice.Wakes = eligible
+	writeCtx, cancel := s.durableWriteContext(ctx, 2)
+	defer cancel()
+	return retryBusyWrite(writeCtx, func() error {
+		return s.sendMessageNoTurnNoticeOnce(writeCtx, notice)
+	})
+}
+
+func (s *Store) sendMessageNoTurnNoticeOnce(ctx context.Context, notice MessageNoTurnNotice) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	episodeStamp := notice.Episode.UTC().Format(BlockedEpisodeTimeLayout)
+	var stamped []DeliveredPaneWake
+	stampedSet := make(map[int64]bool, len(notice.Wakes))
+	for _, wake := range notice.Wakes {
+		result, err := tx.ExecContext(ctx, `
+UPDATE wake_outbox SET no_turn_notice_at = ?
+WHERE id = ? AND target_role = ? AND state = 'delivered' AND no_turn_notice_at = ''`,
+			episodeStamp, wake.ID, notice.TargetRole)
+		if err != nil {
+			return err
+		}
+		changed, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if changed > 0 {
+			stamped = append(stamped, wake)
+			stampedSet[wake.ID] = true
+		}
+	}
+	if len(stamped) == 0 {
+		return nil
+	}
+
+	// Find rows already stamped for this exact status_since episode so each
+	// sender and the watcher are told at most once per episode.
+	priorRows, err := tx.QueryContext(ctx, listNoTurnEpisodeWakeIDsSQL, notice.TargetRole, episodeStamp)
+	if err != nil {
+		return err
+	}
+	var priorIDs []int64
+	for priorRows.Next() {
+		var id int64
+		if err := priorRows.Scan(&id); err != nil {
+			priorRows.Close()
+			return err
+		}
+		if !stampedSet[id] {
+			priorIDs = append(priorIDs, id)
+		}
+	}
+	if err := priorRows.Err(); err != nil {
+		priorRows.Close()
+		return err
+	}
+	priorRows.Close()
+
+	alreadyToldSenders := map[string]bool{}
+	watcherAlreadyTold := len(priorIDs) > 0
+	for _, pid := range priorIDs {
+		carried, err := queryCarriedMessages(ctx, tx, pid)
+		if err != nil {
+			return err
+		}
+		for _, m := range carried {
+			if sender, ok := eligibleNoTurnSender(m, notice.TargetRole, notice.Registered); ok {
+				alreadyToldSenders[strings.ToLower(sender)] = true
+			}
+		}
+	}
+
+	type senderGroup struct {
+		canonical string
+		msgSet    map[int64]bool
+		earliest  time.Time
+	}
+	bySender := map[string]*senderGroup{}
+	allMsgSet := map[int64]bool{}
+	var overallEarliest time.Time
+	for _, wake := range stamped {
+		carried, err := queryCarriedMessages(ctx, tx, wake.ID)
+		if err != nil {
+			return err
+		}
+		for _, m := range carried {
+			sender, ok := eligibleNoTurnSender(m, notice.TargetRole, notice.Registered)
+			if !ok {
+				continue
+			}
+			key := strings.ToLower(sender)
+			group := bySender[key]
+			if group == nil {
+				group = &senderGroup{canonical: sender, msgSet: map[int64]bool{}, earliest: wake.AttemptedAt}
+				bySender[key] = group
+			}
+			group.msgSet[m.id] = true
+			if wake.AttemptedAt.Before(group.earliest) {
+				group.earliest = wake.AttemptedAt
+			}
+			allMsgSet[m.id] = true
+			if overallEarliest.IsZero() || wake.AttemptedAt.Before(overallEarliest) {
+				overallEarliest = wake.AttemptedAt
+			}
+		}
+	}
+
+	senderKeys := make([]string, 0, len(bySender))
+	for key := range bySender {
+		senderKeys = append(senderKeys, key)
+	}
+	sort.Strings(senderKeys)
+
+	var allSenders []string
+	watcherToldAsSender := false
+	for _, key := range senderKeys {
+		group := bySender[key]
+		allSenders = append(allSenders, group.canonical)
+		if alreadyToldSenders[key] {
+			continue
+		}
+		ids := sortedInt64Keys(group.msgSet)
+		text := strings.TrimSpace(notice.SenderBody(ids, group.earliest))
+		if text == "" {
+			return errors.New("no-turn sender notice body is empty")
+		}
+		if err := insertSystemMessageTx(ctx, tx, group.canonical, text); err != nil {
+			return err
+		}
+		if notice.Watcher != "" && strings.EqualFold(notice.Watcher, group.canonical) {
+			watcherToldAsSender = true
+		}
+	}
+
+	if notice.Watcher != "" && !watcherAlreadyTold && !watcherToldAsSender &&
+		!strings.EqualFold(notice.Watcher, notice.TargetRole) &&
+		!alreadyToldSenders[strings.ToLower(notice.Watcher)] && len(allMsgSet) > 0 {
+		allIDs := sortedInt64Keys(allMsgSet)
+		text := strings.TrimSpace(notice.WatcherBody(allSenders, allIDs, overallEarliest))
+		if text == "" {
+			return errors.New("no-turn watcher notice body is empty")
+		}
+		if err := insertSystemMessageTx(ctx, tx, notice.Watcher, text); err != nil {
+			return err
+		}
+	}
+
+	return tx.Commit()
+}
+
+func sortedInt64Keys(m map[int64]bool) []int64 {
+	out := make([]int64, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	return out
+}
+
 // DeferAttemptedWakeOutbox releases a claimed batch only after an explicit
 // runtime rejection. Unknown receipts must never take this path.
 func (s *Store) DeferAttemptedWakeOutbox(ctx context.Context, ids []int64, reason string, at time.Time) error {

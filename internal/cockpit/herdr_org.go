@@ -67,6 +67,7 @@ type herdrOrgPane struct {
 	ForegroundCWD     string                  `json:"foreground_cwd"`
 	Agent             string                  `json:"agent"`
 	AgentStatus       string                  `json:"agent_status"`
+	StatusSinceUnixMS *json.Number            `json:"status_since_unix_ms"`
 	InputPending      bool                    `json:"input_pending"`
 	TerminalTitle     string                  `json:"terminal_title"`
 	TerminalTitleText string                  `json:"terminal_title_stripped"`
@@ -160,7 +161,8 @@ func (p *herdrOrgProvider) AgentSnapshot(ctx context.Context) (org.Snapshot, err
 		}
 		paneByID[agent.PaneID] = herdrOrgPane{
 			PaneID: agent.PaneID, Agent: agent.Agent, AgentStatus: agent.AgentStatus,
-			InputPending: agent.InputPending, RestoreError: agent.RestoreError,
+			StatusSinceUnixMS: agent.StatusSinceUnixMS,
+			InputPending:      agent.InputPending, RestoreError: agent.RestoreError,
 			TerminalTitle: agent.TerminalTitle, TerminalTitleText: agent.TerminalTitleText,
 			Turn: agent.Turn, LastCompletedTurn: agent.LastCompletedTurn,
 		}
@@ -301,6 +303,7 @@ func (p *herdrOrgProvider) remoteRole(
 	}
 	state := mapHerdrAgentStatus(agent.AgentStatus)
 	state.Activity = mapHerdrCompletedTurn(agent.LastCompletedTurn)
+	state.StatusSince = mapHerdrStatusSince(agent.StatusSinceUnixMS)
 	states[role] = state
 	bindings[role] = org.PaneBinding{
 		PaneID:    agent.PaneID,
@@ -534,9 +537,19 @@ func herdrKindSupportsModelFlag(kind string) bool {
 	}
 }
 
+func mapHerdrStatusSince(value *json.Number) *time.Time {
+	ms, ok := positiveHerdrInt64(value)
+	if !ok {
+		return nil
+	}
+	t := time.UnixMilli(ms).UTC()
+	return &t
+}
+
 func mapHerdrPaneState(pane herdrOrgPane) org.RoleLiveState {
 	state := mapHerdrAgentStatus(pane.AgentStatus)
 	state.Activity = mapHerdrCompletedTurn(pane.LastCompletedTurn)
+	state.StatusSince = mapHerdrStatusSince(pane.StatusSinceUnixMS)
 	// input_pending is orthogonal to Herdr's agent_status enum
 	// (idle/working/blocked/done/unknown). It wins whenever true because an
 	// interactive dialog prevents forward progress even if the last activity
