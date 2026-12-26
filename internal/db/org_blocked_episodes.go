@@ -114,7 +114,7 @@ func (s *Store) SendThrottledSystemAlert(ctx context.Context, key, recipient, bo
 	writeCtx, cancel := s.durableWriteContext(ctx, 2)
 	defer cancel()
 	sent := false
-	err := retryNotificationWrite(writeCtx, func() error {
+	err := retryBusyWrite(writeCtx, func() error {
 		var err error
 		sent, err = s.sendThrottledSystemAlertOnce(writeCtx, subject, recipient, body, now, interval)
 		return err

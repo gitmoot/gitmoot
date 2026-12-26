@@ -229,7 +229,7 @@ func (s *Store) SendHubMailNotice(ctx context.Context, machineID int64, roles []
 	writeCtx, cancel := s.durableWriteContext(ctx, 2)
 	defer cancel()
 	sent := false
-	err := retryNotificationWrite(writeCtx, func() error {
+	err := retryBusyWrite(writeCtx, func() error {
 		sent = false
 		tx, err := s.db.BeginTx(writeCtx, nil)
 		if err != nil {

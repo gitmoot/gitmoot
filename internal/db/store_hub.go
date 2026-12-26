@@ -285,7 +285,7 @@ WHERE coalesced_into = ? AND lower(target_role) = ? AND state = 'attempted' AND 
 	}
 	writeCtx, cancel := s.durableWriteContext(ctx, 2)
 	defer cancel()
-	return retryNotificationWrite(writeCtx, func() error {
+	return retryBusyWrite(writeCtx, func() error {
 		tx, err := s.db.BeginTx(writeCtx, nil)
 		if err != nil {
 			return err
@@ -325,7 +325,7 @@ func (s *Store) RetireWakeBacklogForRole(ctx context.Context, role string, cutof
 	role = strings.ToLower(strings.TrimSpace(role))
 	writeCtx, cancel := s.durableWriteContext(ctx, 2)
 	defer cancel()
-	err = retryNotificationWrite(writeCtx, func() error {
+	err = retryBusyWrite(writeCtx, func() error {
 		tx, err := s.db.BeginTx(writeCtx, nil)
 		if err != nil {
 			return err
@@ -370,7 +370,7 @@ WHERE lower(target_role) = ? AND state = 'pending' AND id IN (` + strings.TrimSu
 	writeCtx, cancel := s.durableWriteContext(ctx, 1)
 	defer cancel()
 	var changed int64
-	err := retryNotificationWrite(writeCtx, func() error {
+	err := retryBusyWrite(writeCtx, func() error {
 		result, err := s.db.ExecContext(writeCtx, query, args...)
 		if err != nil {
 			return err
