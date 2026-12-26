@@ -1,0 +1,187 @@
+package cli
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/gitmoot/gitmoot/internal/cockpit"
+	"github.com/gitmoot/gitmoot/internal/db"
+	"github.com/gitmoot/gitmoot/internal/org"
+)
+
+const (
+	// Mail whose same text went to more recipients than this is mass mail.
+	massMailRecipients = 8
+	// Mass mail starts the turn of one resting seat per interval.
+	massMailInterval = 15 * time.Second
+	// The interval while the host is short of memory. Pacing slows down but
+	// never stops: a host can stay short of memory for hours, and the mail must
+	// still arrive.
+	massMailPressureInterval = time.Minute
+	// massMailPressure is the share of time, in percent over the last minute,
+	// that some process waited for memory, above which the host is short of it.
+	massMailPressure = 20.0
+	// --fyi mail that reached its limit still starts a turn nobody waits for,
+	// so it needs a host with memory to spare. After overdueFYIWait it goes out
+	// even without, one seat per massMailPressureInterval.
+	overdueFYIPressure = 10.0
+	overdueFYIWait     = 12 * time.Hour
+	// A hibernated seat whose agent the pacer already started gets its mail
+	// without a second slot for this long.
+	massMailWokenFor = 10 * time.Minute
+	// massMailKnownLimit bounds the remembered messages.
+	massMailKnownLimit = 4096
+)
+
+// massMailPacer starts the turns that mass mail and overdue --fyi mail cause one
+// after the other.
+// One text to 61 seats otherwise woke about 60 agents at once, and all of them
+// came back from swap together.
+//
+// Only the drain loop's goroutine uses it. Its state is in memory: a restart
+// may start one turn early.
+type massMailPacer struct {
+	store    *db.Store
+	pressure func() float64
+	last     time.Time
+	// known holds the messages already found to be mass mail, so a waiting row
+	// is counted once. It is only a memory: forgetting it costs a query.
+	known map[int64]bool
+	// woken holds when a hibernated role's agent was started by a paced wake
+	// that its runtime then put off.
+	woken map[string]time.Time
+}
+
+func newMassMailPacer(store *db.Store) *massMailPacer {
+	return &massMailPacer{store: store, pressure: hostMemoryPressure, known: map[int64]bool{}, woken: map[string]time.Time{}}
+}
+
+// massMailTurn is what the pacer makes of one recipient's waiting mail.
+type massMailTurn struct {
+	// paced mail needs a slot; wait means that none is free yet.
+	paced, wait bool
+}
+
+// turn looks at all of a recipient's waiting mail, not only at the batch that
+// would go first: one urgent or ordinary message releases the rest. A working
+// recipient has a turn already, so its mail is never slowed. A nil pacer slows
+// nothing.
+func (p *massMailPacer) turn(ctx context.Context, group []db.WakeOutboxObligation, status messageRecipientStatus, now time.Time) (massMailTurn, error) {
+	if p == nil || status.state == org.StateWorking {
+		return massMailTurn{}, nil
+	}
+	if woken, ok := p.woken[massMailRole(group)]; ok && now.Before(woken.Add(massMailWokenFor)) {
+		return massMailTurn{}, nil
+	}
+	if !slices.ContainsFunc(group, func(row db.WakeOutboxObligation) bool { return !status.routine.fyiRow(row) }) {
+		oldest, err := time.Parse(time.RFC3339Nano, group[0].CreatedAt)
+		if err != nil {
+			return massMailTurn{}, fmt.Errorf("parse wake outbox created_at for row %d: %w", group[0].ID, err)
+		}
+		short := p.pressure() > overdueFYIPressure && now.Before(oldest.Add(status.routine.fyi+overdueFYIWait))
+		return massMailTurn{paced: true, wait: short || now.Before(p.last.Add(massMailPressureInterval))}, nil
+	}
+	mass, err := p.massMail(ctx, group, status)
+	if err != nil || !mass {
+		return massMailTurn{}, err
+	}
+	interval := massMailInterval
+	if p.pressure() > massMailPressure {
+		interval = massMailPressureInterval
+	}
+	return massMailTurn{paced: true, wait: now.Before(p.last.Add(interval))}, nil
+}
+
+// settle records what became of a wake. A paced wake uses its slot unless the
+// runtime put it off without starting anything (a draft, a dialog): otherwise
+// one seat that always puts its mail off would keep all others waiting.
+// Starting a hibernated seat's agent is the expensive part, so that uses the
+// slot although the mail itself follows later.
+func (p *massMailPacer) settle(group []db.WakeOutboxObligation, turn massMailTurn, outcome db.WakeOutboxEntry, now time.Time) {
+	if p == nil {
+		return
+	}
+	role := massMailRole(group)
+	if outcome.State != db.WakeOutboxStatePending {
+		delete(p.woken, role)
+	} else if !turn.paced || !strings.Contains(outcome.LastError, cockpit.NotificationRecipientWaking) {
+		return
+	} else {
+		p.woken[role] = now
+	}
+	if turn.paced {
+		p.last = now
+	}
+}
+
+func massMailRole(group []db.WakeOutboxObligation) string {
+	return strings.ToLower(strings.TrimSpace(group[0].TargetRole))
+}
+
+// massMail reports whether group holds nothing but mass mail and --fyi mail.
+// Urgent mail, directives and every other wake go out at once and take the rest
+// along.
+func (p *massMailPacer) massMail(ctx context.Context, group []db.WakeOutboxObligation, status messageRecipientStatus) (bool, error) {
+	for _, row := range group {
+		if !roleMail(row) {
+			return false, nil
+		}
+	}
+	for _, row := range group {
+		if p.known[row.MessageID] || status.routine.fyiRow(row) {
+			continue
+		}
+		recipients, err := p.store.CountMessageRecipients(ctx, row.MessageID)
+		if err != nil {
+			return false, fmt.Errorf("count recipients of message %d: %w", row.MessageID, err)
+		}
+		if recipients <= massMailRecipients {
+			return false, nil
+		}
+		if len(p.known) >= massMailKnownLimit {
+			clear(p.known)
+		}
+		p.known[row.MessageID] = true
+	}
+	return true, nil
+}
+
+// massMailPacedUntil is how long a mail may wait for its slot on purpose: one
+// slot a minute for every seat that got the same text. It is the mail's own
+// creation time when it is not mass mail.
+func massMailPacedUntil(ctx context.Context, store *db.Store, row db.WakeOutboxObligation, created time.Time) (time.Time, error) {
+	if !roleMail(row) || row.LastError != "" {
+		return created, nil
+	}
+	recipients, err := store.CountMessageRecipients(ctx, row.MessageID)
+	if err != nil {
+		return created, fmt.Errorf("count recipients of message %d: %w", row.MessageID, err)
+	}
+	if recipients <= massMailRecipients {
+		return created, nil
+	}
+	return created.Add(time.Duration(recipients) * massMailPressureInterval), nil
+}
+
+// hostMemoryPressure is the "some avg60" value of /proc/pressure/memory, or 0
+// where the kernel does not report it.
+func hostMemoryPressure() float64 {
+	raw, err := os.ReadFile("/proc/pressure/memory")
+	if err != nil {
+		return 0
+	}
+	return parseMemoryPressure(string(raw))
+}
+
+func parseMemoryPressure(raw string) float64 {
+	var avg10, avg60 float64
+	line, _, _ := strings.Cut(raw, "\n")
+	if _, err := fmt.Sscanf(line, "some avg10=%f avg60=%f", &avg10, &avg60); err != nil {
+		return 0
+	}
+	return avg60
+}

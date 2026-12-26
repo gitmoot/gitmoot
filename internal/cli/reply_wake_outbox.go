@@ -41,6 +41,8 @@ type replyWakeDelivery struct {
 	// ownerGram, when set, delivers wakes addressed to the owner role as Herdr
 	// Grams instead of through rules and panes (owner_gram.go).
 	ownerGram ownerGramSender
+	// massMail spreads out the turns that one mail to many seats starts.
+	massMail *massMailPacer
 }
 
 type replyWakeDeliveryResolver func(context.Context) (replyWakeDelivery, error)
@@ -190,6 +192,8 @@ type replyWakeDrainPass struct {
 	// them to give a woken recipient its waiting --fyi mail.
 	emitted map[string][]int64
 	claimed map[int64]bool
+	// paced holds the rows this pass left pending for the mass-mail pacer.
+	paced map[int64]bool
 }
 
 // newReplyWakeDrainPass starts a pass. A non-positive hold falls back to the
@@ -213,6 +217,7 @@ func newReplyWakeDrainPass(store wakeOutboxStore, hold time.Duration, resolve re
 		snapshots:         &orgSnapshotMemo{},
 		emitted:           make(map[string][]int64),
 		claimed:           make(map[int64]bool),
+		paced:             make(map[int64]bool),
 	}
 }
 
@@ -380,7 +385,7 @@ func drainReplyWakeOutboxWithHealth(ctx context.Context, store wakeOutboxStore, 
 	// After delivery, so a row this pass delivered is never reported waiting.
 	noticeDeferredMessages(ctx, store, current.Pending, pass.deferredReasons, now, pass.orgLoader, resolve)
 	noticeStalledSeatWakes(ctx, store, current.Pending, pass.deferredReasons, now, pass.orgLoader, resolve)
-	return classifyWakeOutboxObligations(ctx, store, current, attemptedBefore, now, pass.hold, resolve, pass.skipped)
+	return classifyWakeOutboxObligations(ctx, store, current, attemptedBefore, now, pass.hold, resolve, pass.skipped, pass.paced)
 }
 
 // drainGroup delivers, holds or defers one group's pending rows, in batches.
@@ -503,6 +508,19 @@ func (p *replyWakeDrainPass) drainGroup(ctx context.Context, items []db.WakeOutb
 		if now.UTC().Before(startedAt.Add(recipientHold)) {
 			break
 		}
+		var turn massMailTurn
+		if !groupClaimed && !joining {
+			turn, err = delivery.massMail.turn(ctx, items, status, now)
+			if err != nil {
+				return err
+			}
+			if turn.wait {
+				for _, entry := range items {
+					p.paced[entry.ID] = true
+				}
+				break
+			}
+		}
 		// Generic batches keep their oldest row as the delivered survivor.
 		// A single-fact batch instead survives on its newest lifecycle row,
 		// matching the current state wakeOutboxEvent rendered after reducing
@@ -521,6 +539,14 @@ func (p *replyWakeDrainPass) drainGroup(ctx context.Context, items []db.WakeOutb
 			}
 			event.WakeOutboxIDs = ids
 			err := emitReplyWakeOutboxEvent(ctx, delivery.sink, event, matchingRules)
+			if delivery.massMail != nil {
+				outcome, readErr := p.store.GetWakeOutbox(ctx, ids[0])
+				if readErr != nil {
+					// Unknown outcome: the slot counts as used.
+					outcome.State = db.WakeOutboxStateDeliveryUnknown
+				}
+				delivery.massMail.settle(items, turn, outcome, now)
+			}
 			// A delivery changes its seat's state; later probes look again.
 			p.snapshots.forget()
 			if err != nil {
@@ -965,7 +991,7 @@ func wakeOutboxObligationHealth(
 	if err != nil {
 		return replyWakeOutboxHealth{}, fmt.Errorf("read wake outbox obligations: %w", err)
 	}
-	return classifyWakeOutboxObligations(ctx, store, obligations, attemptedBefore, now, hold, resolve, nil)
+	return classifyWakeOutboxObligations(ctx, store, obligations, attemptedBefore, now, hold, resolve, nil, nil)
 }
 
 // classifyWakeOutboxObligations grades an ALREADY-READ obligation projection.
@@ -984,6 +1010,7 @@ func classifyWakeOutboxObligations(
 	hold time.Duration,
 	resolve replyWakeDeliveryResolver,
 	known map[string]messageRecipientStatus,
+	paced map[int64]bool,
 ) (replyWakeOutboxHealth, error) {
 	health := replyWakeOutboxHealth{agedAttempted: len(obligations.AgedAttempted), blocked: len(obligations.Blocked), unknown: obligations.Unknown}
 	if len(obligations.Pending) == 0 {
@@ -1073,7 +1100,7 @@ func classifyWakeOutboxObligations(
 					}
 				}
 			}
-			if rowHold > 0 && now.UTC().Before(createdAt.Add(rowHold)) {
+			if paced[obligation.ID] || rowHold > 0 && now.UTC().Before(createdAt.Add(rowHold)) {
 				health.held++
 				continue
 			}

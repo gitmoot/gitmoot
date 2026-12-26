@@ -211,6 +211,17 @@ func (s *Store) GetMessage(ctx context.Context, id int64, role string) (Message,
 	return scanMessage(s.db.QueryRowContext(ctx, messageSelect+` WHERE m.id=? AND (m.sender=? OR m.recipient=?)`, id, role, role))
 }
 
+// CountMessageRecipients is how many roles got the text of message id from its
+// sender. It looks only at messages stored near it, which is where the copies
+// of one mail to many are, so it stays cheap on a large table.
+func (s *Store) CountMessageRecipients(ctx context.Context, id int64) (int, error) {
+	var count int
+	err := s.db.QueryRowContext(ctx, `SELECT COUNT(DISTINCT copy.recipient) FROM messages m JOIN messages copy
+		ON copy.id BETWEEN m.id-1000 AND m.id+1000 AND copy.sender=m.sender AND copy.body=m.body
+		WHERE m.id=?`, id).Scan(&count)
+	return count, err
+}
+
 // ListMessages is an inbox, not a read receipt. A before-id cursor remains stable
 // as newer messages arrive. The caller can request the next older page.
 func (s *Store) ListMessages(ctx context.Context, role string, before int64, limit int) ([]Message, error) {

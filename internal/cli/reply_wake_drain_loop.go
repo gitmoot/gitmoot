@@ -28,6 +28,7 @@ type replyWakeDrainLoop struct {
 }
 
 func newReplyWakeDrainLoop(store *db.Store, worker jobWorker, tracker *inflightJobTracker, stdout io.Writer) *replyWakeDrainLoop {
+	worker.massMail = newMassMailPacer(store)
 	return &replyWakeDrainLoop{
 		store:   store,
 		worker:  worker,
