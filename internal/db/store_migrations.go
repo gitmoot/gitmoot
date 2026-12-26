@@ -2722,9 +2722,11 @@ CREATE INDEX IF NOT EXISTS idx_review_findings_pr ON review_finding_observations
 ALTER TABLE jobs ADD COLUMN dispatched_by TEXT NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS idx_jobs_dispatched_by ON jobs(dispatched_by) WHERE dispatched_by != '';
 	`,
-	// #1534: runtime attribution moves onto APPEND-ONLY evidence. job_events has
-	// no UPDATE or DELETE anywhere in internal/db, so a runtime recorded here
-	// cannot later be edited away, unlike the payload's effective_runtime field.
+	// #1534: runtime attribution moves onto APPEND-ONLY evidence. No recorded
+	// runtime is ever changed, so it cannot later be edited away, unlike the
+	// payload's effective_runtime field. The only rows dropped are those of a
+	// try that was refused for capacity and repeated (#3364); the repeat
+	// records its own runtime.
 	//
 	// A COLUMN, NOT THE MESSAGE. The event message is prose - "job runs on
 	// runtime shell (agent default codex); session lock ..." - and #1534

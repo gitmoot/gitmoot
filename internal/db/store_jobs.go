@@ -3240,13 +3240,13 @@ func (s *Store) ListJobEventsOfKindSince(ctx context.Context, kind, provider str
 }
 
 func (s *Store) ListJobEvents(ctx context.Context, jobID string) ([]JobEvent, error) {
-	return s.queryJobEvents(ctx, `SELECT job_id, kind, message, created_at, runtime, provider FROM job_events WHERE job_id = ? ORDER BY id`, jobID)
+	return s.queryJobEvents(ctx, `SELECT id, job_id, kind, message, created_at, runtime, provider FROM job_events WHERE job_id = ? ORDER BY id`, jobID)
 }
 
 // ListJobEventsByKind lists one job's events of one kind in id order, seeking
 // idx_job_events_kind_job_id instead of reading the job's whole history.
 func (s *Store) ListJobEventsByKind(ctx context.Context, jobID, kind string) ([]JobEvent, error) {
-	return s.queryJobEvents(ctx, `SELECT job_id, kind, message, created_at, runtime, provider FROM job_events WHERE kind = ? AND job_id = ? ORDER BY id`, kind, jobID)
+	return s.queryJobEvents(ctx, `SELECT id, job_id, kind, message, created_at, runtime, provider FROM job_events WHERE kind = ? AND job_id = ? ORDER BY id`, kind, jobID)
 }
 
 func (s *Store) queryJobEvents(ctx context.Context, query string, args ...any) ([]JobEvent, error) {
@@ -3259,7 +3259,7 @@ func (s *Store) queryJobEvents(ctx context.Context, query string, args ...any) (
 	var events []JobEvent
 	for rows.Next() {
 		var event JobEvent
-		if err := rows.Scan(&event.JobID, &event.Kind, &event.Message, &event.CreatedAt, &event.Runtime, &event.Provider); err != nil {
+		if err := rows.Scan(&event.ID, &event.JobID, &event.Kind, &event.Message, &event.CreatedAt, &event.Runtime, &event.Provider); err != nil {
 			return nil, err
 		}
 		events = append(events, event)
@@ -3902,6 +3902,37 @@ func (s *Store) AddJobEventAtGeneration(ctx context.Context, event JobEvent, atG
 		return false, err
 	}
 	return affected == 1, nil
+}
+
+// DropRepeatedWaitEvents leaves one try of a wait that was retried and has to
+// go on (#3364): the newest. It deletes the job's previous waitKind row, the
+// newest one whose message contains marker, and the attemptKinds rows directly
+// before it, which are the try that ended in it. The newest try stays because
+// its rows can end something recorded since the previous one, as a running row
+// ends a checks wait. It deletes nothing without a previous row, or while that
+// row is still the newest: a reader that follows ids then misses nothing,
+// because the row that replaces a deleted one has a higher id.
+func (s *Store) DropRepeatedWaitEvents(ctx context.Context, jobID, waitKind, marker string, attemptKinds ...string) error {
+	attempts := strings.TrimSuffix(strings.Repeat("?, ", len(attemptKinds)), ", ")
+	kinds := make([]any, len(attemptKinds))
+	for i, kind := range attemptKinds {
+		kinds[i] = kind
+	}
+	args := []any{jobID, waitKind, marker, jobID, waitKind}
+	args = append(args, kinds...)
+	args = append(args, jobID)
+	args = append(args, kinds...)
+	args = append(args, jobID, waitKind)
+	_, err := s.db.ExecContext(ctx, `WITH previous AS (
+			SELECT MAX(id) AS id FROM job_events WHERE job_id = ? AND kind = ? AND instr(message, ?) > 0
+		)
+		DELETE FROM job_events
+		WHERE job_id = ? AND kind IN (?, `+attempts+`)
+		  AND id <= (SELECT id FROM previous)
+		  AND id > COALESCE((SELECT MAX(id) FROM job_events
+			WHERE job_id = ? AND id < (SELECT id FROM previous) AND kind NOT IN (`+attempts+`)), 0)
+		  AND (SELECT id FROM previous) < (SELECT MAX(id) FROM job_events WHERE job_id = ? AND kind = ?)`, args...)
+	return err
 }
 
 // RecordJobGates persists one resumable gate per non-blank need for a blocked job

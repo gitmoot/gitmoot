@@ -578,7 +578,7 @@ func runJobEventWatch(jobID, home string, poll time.Duration, jsonOutput bool, c
 	var settledEvents []db.JobEvent
 	var held stuckReason
 	if err := withStore(home, func(store *db.Store) error {
-		nextEvent := 0
+		lastEvent := int64(0)
 		// lastHold suppresses repetition: this loop polls every interval, so an
 		// unconditional print would emit the same line for the whole life of a
 		// deferral. Only a CHANGE is news.
@@ -611,9 +611,11 @@ func runJobEventWatch(jobID, home string, poll time.Duration, jsonOutput bool, c
 				return err
 			}
 			if !jsonOutput {
-				for nextEvent < len(events) {
-					event := events[nextEvent]
-					nextEvent++
+				for _, event := range events {
+					if event.ID <= lastEvent {
+						continue
+					}
+					lastEvent = event.ID
 					// THE PAYLOAD AND THE EVENT ARE WRITTEN IN SEPARATE STORE
 					// OPERATIONS (job_blocker_checkout.go:212 then :217), so a watcher
 					// can attach INSIDE that window: it sees the payload, prints HOLD,

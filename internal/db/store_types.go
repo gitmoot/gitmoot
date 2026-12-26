@@ -210,6 +210,10 @@ type TranscriptJob struct {
 }
 
 type JobEvent struct {
+	// ID is the row's id, which only grows. Only ListJobEvents and
+	// ListJobEventsByKind fill it. Follow a job's events by ID, never by their
+	// position in a list: a repeated wait drops its older rows (#3364).
+	ID      int64 `json:"-"`
 	JobID   string
 	Kind    string
 	Message string

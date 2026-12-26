@@ -5,6 +5,7 @@ package cli
 import (
 	"encoding/json"
 	"errors"
+	"maps"
 	"strings"
 	"testing"
 	"time"
@@ -109,13 +110,73 @@ func TestChecksRoutedReviewWaitsForFullCapThenIsAdmitted(t *testing.T) {
 		t.Fatalf("no visible waiting event: %+v", events)
 	}
 
+	// Still full: more refusals update the one waiting row instead of adding
+	// three rows each (#3364).
+	countKinds := func() map[string]int {
+		counts := map[string]int{}
+		for _, event := range events {
+			counts[event.Kind]++
+		}
+		return counts
+	}
+	first := countKinds()
+	if first["remote_review_cap_waiting"] != 1 || first["running"] != 1 || first["effective_runtime"]+first["runtime_override"] != 1 {
+		t.Fatalf("first refusal rows = %v", first)
+	}
+	for range 3 {
+		f.job = waiting
+		f.run(t)
+		if waiting, err = f.store.GetJob(f.ctx, f.job.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if events, err = f.store.ListJobEvents(f.ctx, f.job.ID); err != nil {
+		t.Fatal(err)
+	}
+	if again := countKinds(); !maps.Equal(first, again) {
+		t.Fatalf("rows after three more refusals = %v, want %v", again, first)
+	}
+	if last := events[len(events)-1]; last.Kind != "remote_review_cap_waiting" ||
+		!strings.Contains(last.Message, remoteReviewCapWaitPermit(waiting.LifecycleGeneration)) {
+		t.Fatalf("last row = %+v, want the newest refusal, permitting lifecycle %d", last, waiting.LifecycleGeneration)
+	}
+
+	// CI went back to pending once in between, then the review was refused for
+	// capacity again: its running row must stay and end that checks wait.
+	if err := f.store.AddJobEvent(f.ctx, db.JobEvent{JobID: f.job.ID, Kind: remoteReviewAvoidedEventPrefix + remoteReviewAvoidedCIPending, Message: "CI pending"}); err != nil {
+		t.Fatal(err)
+	}
+	f.job = waiting
+	f.run(t)
+	if waiting, err = f.store.GetJob(f.ctx, f.job.ID); err != nil {
+		t.Fatal(err)
+	}
+	if events, err = f.store.ListJobEvents(f.ctx, f.job.ID); err != nil {
+		t.Fatal(err)
+	}
+	if window, open := reviewChecksWaitFromEvents(events); open {
+		t.Fatalf("a review waiting for capacity still waits for its checks: %+v", window)
+	}
+
+	// The end of the wait is recorded on the running review.
+	f.worker.clearRemoteReviewCapWait(f.ctx, waiting, "anysandbox")
+	if events, err = f.store.ListJobEvents(f.ctx, f.job.ID); err != nil {
+		t.Fatal(err)
+	}
+	if last := events[len(events)-1]; last.Kind != "remote_review_cap_admitted" || !strings.Contains(last.Message, "after waiting") {
+		t.Fatalf("last row = %+v, want the end of the wait", last)
+	}
+	if waiting, err = f.store.GetJob(f.ctx, f.job.ID); err != nil {
+		t.Fatal(err)
+	}
+
 	// A slot frees: the next tick (after the hold) admits it to provisioning
 	// again instead of refusing it as a second cloud attempt.
 	freed := errors.New("slot freed; probe stops after Provision")
 	f.backend.provisionErr = freed
 	f.job = waiting
 	f.run(t)
-	if f.backend.provisionCalls != 2 {
+	if f.backend.provisionCalls != 6 {
 		t.Fatalf("provision calls = %d; want the waiting review admitted again", f.backend.provisionCalls)
 	}
 	// That retry failed for another reason and was not requeued for
@@ -133,7 +194,7 @@ func TestChecksRoutedReviewWaitsForFullCapThenIsAdmitted(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, event := range events {
-		if strings.HasPrefix(event.Kind, "remote_review_admission_avoided_") {
+		if strings.HasPrefix(event.Kind, "remote_review_admission_avoided_") && event.Message != "CI pending" {
 			t.Fatalf("admitted retry was refused: %+v", event)
 		}
 	}
