@@ -3944,6 +3944,16 @@ func (s *scriptedCursorStore) JobIDsWithPendingCommentRetry(context.Context) ([]
 	return nil, nil
 }
 
+// Reading only the new events always fails here, so these tests see the full
+// search that has to take over; candidate_changes_3358_test.go covers the other way.
+func (s *scriptedCursorStore) AdvanceRetryChanges(context.Context, int64) (map[string]bool, error) {
+	return nil, errCandidateTransient
+}
+
+func (s *scriptedCursorStore) CommentRetryChanges(context.Context, int64) (map[string]bool, error) {
+	return nil, errCandidateTransient
+}
+
 func (s *scriptedCursorStore) DelegationReclaimCandidates(context.Context) ([]db.ReclaimCandidate, error) {
 	return nil, nil
 }
@@ -4197,8 +4207,9 @@ func assertCursorCacheWiredForBothKinds(t *testing.T, drive func(context.Context
 
 	// The cache the PRODUCTION wiring attached, not one this test supplied.
 	cache := tracker.jobEventCandidateCache()
-	advanceIDs, advanceCached := cache.lookup(jobEventCandidateAdvance, cursorBefore)
-	commentIDs, commentCached := cache.lookup(jobEventCandidateComment, cursorBefore)
+	advanceEntry, commentEntry := cache.last(jobEventCandidateAdvance), cache.last(jobEventCandidateComment)
+	advanceIDs, advanceCached := advanceEntry.ids, advanceEntry.valid && advanceEntry.cursor == cursorBefore
+	commentIDs, commentCached := commentEntry.ids, commentEntry.valid && commentEntry.cursor == cursorBefore
 	if !advanceCached || !commentCached {
 		t.Fatalf("production wiring did not populate the cache: advance cached=%v comment cached=%v", advanceCached, commentCached)
 	}
