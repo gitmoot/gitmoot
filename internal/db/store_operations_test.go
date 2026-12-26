@@ -8,8 +8,8 @@ import (
 	"testing"
 )
 
-// #3364: only the try that the previous wait led to is dropped. A wait that
-// ended, another job and other kinds keep their rows.
+// #3364: only the try that ended in the previous wait is dropped. An earlier
+// run, a wait that ended, another job and other kinds keep their rows.
 func TestDropRepeatedWaitEvents(t *testing.T) {
 	store := openStoreOperationsTestStore(t)
 	ctx := t.Context()
@@ -39,17 +39,21 @@ func TestDropRepeatedWaitEvents(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	add("a", "running", "r0")
+	add("a", "failed", "f0")
 	add("a", "running", "r1")
 	add("a", "wait", "g=1;")
 	drop("g=0;")
-	check("a", "r1 g=1;")
+	check("a", "r0 f0 r1 g=1;")
+	drop("g=1;") // the replacing row is not there yet
+	check("a", "r0 f0 r1 g=1;")
 
 	add("b", "running", "other")
 	add("a", "note", "kept")
 	add("a", "running", "r2")
 	add("a", "wait", "g=2;")
 	drop("g=1;")
-	check("a", "r1 kept g=2;")
+	check("a", "r0 f0 kept r2 g=2;")
 	check("b", "other")
 
 	// The wait ended and the review ran; a later wait starts at lifecycle 9.
@@ -57,7 +61,7 @@ func TestDropRepeatedWaitEvents(t *testing.T) {
 	add("a", "running", "r9")
 	add("a", "wait", "g=10;")
 	drop("g=9;")
-	check("a", "r1 kept g=2; r3 r9 g=10;")
+	check("a", "r0 f0 kept r2 g=2; r3 r9 g=10;")
 }
 
 func openStoreOperationsTestStore(t *testing.T) *Store {

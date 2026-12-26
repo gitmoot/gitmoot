@@ -104,8 +104,9 @@ func (w jobWorker) waitForRemoteReviewCapacity(ctx context.Context, job db.Job, 
 		return false, nil
 	}
 	// A review can wait for hours, refused every 30 seconds. When the previous
-	// refusal permitted this try, its rows and that refusal say nothing the new
-	// row does not. Leaving them costs only space, so a failure is ignored.
+	// refusal permitted this try, that refusal and the rows of its try say
+	// nothing the new ones do not. Leaving them costs only space, so a failure
+	// is ignored.
 	_ = w.Store.DropRepeatedWaitEvents(ctx, job.ID, remoteReviewCapWaitingEventKind, remoteReviewCapWaitPermit(job.LifecycleGeneration),
 		string(workflow.JobRunning), effectiveRuntimeEventKind, runtimeOverrideEventKind)
 	// Its place in line lives in this process only: it dates from the
