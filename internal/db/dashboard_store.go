@@ -2,7 +2,9 @@ package db
 
 import (
 	"context"
+	"database/sql"
 	"strconv"
+	"strings"
 )
 
 // DashboardTaskRow is the task-list projection consumed by the web dashboard.
@@ -36,23 +38,26 @@ type DashboardJobRow struct {
 	Reason           string
 }
 
-// DashboardJobSummaryRow is the payload-slim projection consumed by the web
-// dashboard's /api/jobs response. It deliberately carries only the scalar job
-// columns and four payload values that JobSummary needs. Instructions is only
-// the bounded title prefix (dashboardInstructionsPrefixSQL). RegisteredRuntime
-// is joined from agents; EphemeralRuntime is the fallback for unregistered
-// inline workers.
-type DashboardJobSummaryRow struct {
-	ID                string
+// DashboardJobPayloadKey identifies one version of a job's payload without
+// reading it. Every payload write increments payload_rev, and rowid tells a
+// re-created row from the one it replaced.
+type DashboardJobPayloadKey struct {
+	RowID      int64
+	ID         string
+	PayloadRev int64
+}
+
+// DashboardJobSummaryBase holds the payload-free columns of one job row for
+// /api/runs, together with the key that versions its payload.
+type DashboardJobSummaryBase struct {
+	Key               DashboardJobPayloadKey
 	Agent             string
 	Type              string
 	State             string
 	Model             string
-	Instructions      string
 	ParentJobID       string
 	DelegationDepth   int
 	RegisteredRuntime string
-	EphemeralRuntime  string
 	Repo              string
 	PullRequest       int
 	InputTokens       int
@@ -61,6 +66,16 @@ type DashboardJobSummaryRow struct {
 	CacheWriteTokens  int
 	UpdatedAt         string
 	CreatedAt         string
+}
+
+// DashboardJobSummaryPayload holds the bounded fields projected from one job's
+// payload for /api/runs. Repo and PullRequest are fallbacks when the
+// denormalized jobs.repo or jobs.pull_request columns are empty/zero.
+type DashboardJobSummaryPayload struct {
+	Instructions     string
+	EphemeralRuntime string
+	Repo             string
+	PullRequest      int
 }
 
 type DashboardFleetCount struct {
@@ -97,43 +112,118 @@ func (s *Store) DashboardChangeCursor(ctx context.Context) (jobEventID, workflow
 	return jobEventID, workflowNoteID, taskEventID, err
 }
 
-// ListDashboardJobSummaries avoids materializing the full jobs.payload corpus
-// for /api/jobs. Current rows use the denormalized repo/pull_request columns;
-// pre-column rows fall back to their legacy payload values. Every json_extract
-// is guarded because modernc SQLite rejects malformed JSON, which the legacy Go
-// parser tolerated by returning an empty payload.
-func (s *Store) ListDashboardJobSummaries(ctx context.Context) ([]DashboardJobSummaryRow, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT
-		j.id, j.agent, j.type, j.state, j.model,
-		`+dashboardInstructionsPrefixSQL("j.payload")+`,
-		j.parent_job_id, j.delegation_depth, COALESCE(a.runtime, ''),
-		`+dashboardPayloadTextSQL("j.payload", "ephemeral.runtime")+`,
-		`+dashboardRepoSQL("j.repo", "j.payload")+`,
-		`+dashboardPullRequestSQL("j.pull_request", "j.payload")+`,
-		j.input_tokens, j.output_tokens, j.cache_read_tokens, j.cache_write_tokens, j.updated_at, j.created_at
-	FROM jobs j LEFT JOIN agents a ON a.name = j.agent
-	ORDER BY j.id`)
+const dashboardJobPayloadBatch = 500
+
+const dashboardJobSummaryBaseSQL = `SELECT
+	j.rowid, j.id, j.payload_rev, j.agent, j.type, j.state, j.model,
+	j.parent_job_id, j.delegation_depth, COALESCE(a.runtime, ''),
+	j.repo, j.pull_request,
+	j.input_tokens, j.output_tokens, j.cache_read_tokens, j.cache_write_tokens,
+	j.updated_at, j.created_at
+FROM jobs j LEFT JOIN agents a ON a.name = j.agent
+ORDER BY j.id`
+
+func dashboardJobSummaryPayloadsSQL(n int) string {
+	return `SELECT rowid, id, payload_rev,
+		` + dashboardInstructionsPrefixSQL("payload") + `,
+		` + dashboardPayloadTextSQL("payload", "ephemeral.runtime") + `,
+		` + dashboardPayloadTextSQL("payload", "repo") + `,
+		` + dashboardPayloadIntSQL("payload", "pull_request") + `
+	FROM jobs
+	WHERE rowid IN (?` + strings.Repeat(",?", n-1) + `)`
+}
+
+// ListDashboardJobSummaries reads the payload-free columns of every job and
+// projects bounded payload fields only for rows selected by need, all within
+// one read transaction so every row's base columns and payload fields come
+// from the same snapshot (#3230). Every json_extract is guarded because
+// modernc SQLite rejects malformed JSON, which the legacy Go parser tolerated
+// by returning an empty payload.
+func (s *Store) ListDashboardJobSummaries(
+	ctx context.Context,
+	need func(DashboardJobPayloadKey) bool,
+	visit func(DashboardJobPayloadKey, DashboardJobSummaryPayload) error,
+) ([]DashboardJobSummaryBase, error) {
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	out := []DashboardJobSummaryRow{}
+	defer tx.Rollback()
+
+	rows, err := tx.QueryContext(ctx, dashboardJobSummaryBaseSQL)
+	if err != nil {
+		return nil, err
+	}
+	base := []DashboardJobSummaryBase{}
+	var wanted []int64
 	for rows.Next() {
-		var item DashboardJobSummaryRow
+		var item DashboardJobSummaryBase
 		if err := rows.Scan(
-			&item.ID, &item.Agent, &item.Type, &item.State, &item.Model, &item.Instructions,
+			&item.Key.RowID, &item.Key.ID, &item.Key.PayloadRev,
+			&item.Agent, &item.Type, &item.State, &item.Model,
 			&item.ParentJobID, &item.DelegationDepth, &item.RegisteredRuntime,
-			&item.EphemeralRuntime, &item.Repo, &item.PullRequest,
-			&item.InputTokens, &item.OutputTokens, &item.CacheReadTokens, &item.CacheWriteTokens, &item.UpdatedAt, &item.CreatedAt,
+			&item.Repo, &item.PullRequest,
+			&item.InputTokens, &item.OutputTokens, &item.CacheReadTokens, &item.CacheWriteTokens,
+			&item.UpdatedAt, &item.CreatedAt,
 		); err != nil {
+			_ = rows.Close()
 			return nil, err
 		}
-		out = append(out, item)
+		base = append(base, item)
+		if need(item.Key) {
+			wanted = append(wanted, item.Key.RowID)
+		}
 	}
-	return out, rows.Err()
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	type fetchedPayload struct {
+		key     DashboardJobPayloadKey
+		payload DashboardJobSummaryPayload
+	}
+	batch := make([]fetchedPayload, 0, min(len(wanted), dashboardJobPayloadBatch))
+	for start := 0; start < len(wanted); start += dashboardJobPayloadBatch {
+		chunk := wanted[start:min(start+dashboardJobPayloadBatch, len(wanted))]
+		args := make([]any, len(chunk))
+		for i, rowid := range chunk {
+			args[i] = rowid
+		}
+		prows, err := tx.QueryContext(ctx, dashboardJobSummaryPayloadsSQL(len(chunk)), args...)
+		if err != nil {
+			return nil, err
+		}
+		batch = batch[:0]
+		for prows.Next() {
+			var item fetchedPayload
+			if err := prows.Scan(
+				&item.key.RowID, &item.key.ID, &item.key.PayloadRev,
+				&item.payload.Instructions, &item.payload.EphemeralRuntime,
+				&item.payload.Repo, &item.payload.PullRequest,
+			); err != nil {
+				_ = prows.Close()
+				return nil, err
+			}
+			batch = append(batch, item)
+		}
+		if err := prows.Close(); err != nil {
+			return nil, err
+		}
+		if err := prows.Err(); err != nil {
+			return nil, err
+		}
+		for i := range batch {
+			if err := visit(batch[i].key, batch[i].payload); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return base, nil
 }
 
-// ListDashboardTasks reads every visible task with its latest PR number and the
 // PR implementer's acting org role in one query. The owner column is the same
 // pullRequestActingRoleSelector that PullRequestActingRole runs, evaluated once
 // per distinct in-scope (repo, PR) rather than per task: a task without a PR is
@@ -363,12 +453,19 @@ func dashboardRepoSQL(repoExpr, payloadExpr string) string {
 	return `COALESCE(NULLIF(` + repoExpr + `, ''), ` + dashboardPayloadTextSQL(payloadExpr, "repo") + `)`
 }
 
+// dashboardPayloadIntSQL projects one JSON integer path (e.g. "pull_request")
+// from payloadExpr, or 0 when the payload is not valid JSON or the value is
+// absent or not an integer.
+func dashboardPayloadIntSQL(payloadExpr, field string) string {
+	return `CASE WHEN json_valid(` + payloadExpr + `) AND json_type(` + payloadExpr + `, '$.` + field + `') = 'integer'
+		THEN json_extract(` + payloadExpr + `, '$.` + field + `') ELSE 0 END`
+}
+
 // dashboardPullRequestSQL projects the denormalized pull_request column,
 // falling back to payloadExpr's $.pull_request integer for legacy rows.
 func dashboardPullRequestSQL(prExpr, payloadExpr string) string {
 	return `CASE WHEN ` + prExpr + ` != 0 THEN ` + prExpr + `
-		WHEN json_valid(` + payloadExpr + `) AND json_type(` + payloadExpr + `, '$.pull_request') = 'integer'
-		THEN json_extract(` + payloadExpr + `, '$.pull_request') ELSE 0 END`
+		ELSE ` + dashboardPayloadIntSQL(payloadExpr, "pull_request") + ` END`
 }
 
 // dashboardInstructionsPrefixRunes bounds the instructions text the dashboard

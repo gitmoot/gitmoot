@@ -231,6 +231,77 @@ func TestListDashboardUnlabeledJobsIsWindowedAndLabelFiltered(t *testing.T) {
 	}
 }
 
+type mergedDashboardJobSummary struct {
+	ID                string
+	Agent             string
+	Type              string
+	State             string
+	Model             string
+	Instructions      string
+	ParentJobID       string
+	DelegationDepth   int
+	RegisteredRuntime string
+	EphemeralRuntime  string
+	Repo              string
+	PullRequest       int
+	InputTokens       int
+	OutputTokens      int
+	CacheReadTokens   int
+	CacheWriteTokens  int
+	UpdatedAt         string
+	CreatedAt         string
+}
+
+func mergeDashboardJobSummary(b DashboardJobSummaryBase, p DashboardJobSummaryPayload) mergedDashboardJobSummary {
+	repo := b.Repo
+	if repo == "" {
+		repo = p.Repo
+	}
+	pr := b.PullRequest
+	if pr == 0 {
+		pr = p.PullRequest
+	}
+	return mergedDashboardJobSummary{
+		ID:                b.Key.ID,
+		Agent:             b.Agent,
+		Type:              b.Type,
+		State:             b.State,
+		Model:             b.Model,
+		Instructions:      p.Instructions,
+		ParentJobID:       b.ParentJobID,
+		DelegationDepth:   b.DelegationDepth,
+		RegisteredRuntime: b.RegisteredRuntime,
+		EphemeralRuntime:  p.EphemeralRuntime,
+		Repo:              repo,
+		PullRequest:       pr,
+		InputTokens:       b.InputTokens,
+		OutputTokens:      b.OutputTokens,
+		CacheReadTokens:   b.CacheReadTokens,
+		CacheWriteTokens:  b.CacheWriteTokens,
+		UpdatedAt:         b.UpdatedAt,
+		CreatedAt:         b.CreatedAt,
+	}
+}
+
+func listAllDashboardJobSummaries(t *testing.T, store *Store) []mergedDashboardJobSummary {
+	t.Helper()
+	payloads := map[string]DashboardJobSummaryPayload{}
+	base, err := store.ListDashboardJobSummaries(context.Background(), func(DashboardJobPayloadKey) bool {
+		return true
+	}, func(key DashboardJobPayloadKey, payload DashboardJobSummaryPayload) error {
+		payloads[key.ID] = payload
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("ListDashboardJobSummaries: %v", err)
+	}
+	out := make([]mergedDashboardJobSummary, 0, len(base))
+	for _, b := range base {
+		out = append(out, mergeDashboardJobSummary(b, payloads[b.Key.ID]))
+	}
+	return out
+}
+
 func TestListDashboardJobSummariesProjectsLegacyAndMalformedPayloads(t *testing.T) {
 	store := openWorkflowTestStore(t)
 	ctx := context.Background()
@@ -270,14 +341,11 @@ func TestListDashboardJobSummariesProjectsLegacyAndMalformedPayloads(t *testing.
 		t.Fatalf("clear legacy projections: %v", err)
 	}
 
-	rows, err := store.ListDashboardJobSummaries(ctx)
-	if err != nil {
-		t.Fatalf("ListDashboardJobSummaries: %v", err)
-	}
+	rows := listAllDashboardJobSummaries(t, store)
 	if len(rows) != 4 {
 		t.Fatalf("rows = %d, want 4", len(rows))
 	}
-	byID := make(map[string]DashboardJobSummaryRow, len(rows))
+	byID := make(map[string]mergedDashboardJobSummary, len(rows))
 	for _, row := range rows {
 		byID[row.ID] = row
 	}
@@ -311,10 +379,7 @@ func TestListDashboardJobSummariesBoundsInstructionsToTheTitlePrefix(t *testing.
 	if err := store.CreateJob(ctx, Job{ID: "long", Agent: "a", Type: "ask", State: "queued", Payload: payload}); err != nil {
 		t.Fatalf("CreateJob: %v", err)
 	}
-	rows, err := store.ListDashboardJobSummaries(ctx)
-	if err != nil {
-		t.Fatalf("ListDashboardJobSummaries: %v", err)
-	}
+	rows := listAllDashboardJobSummaries(t, store)
 	if len(rows) != 1 {
 		t.Fatalf("rows = %d, want 1", len(rows))
 	}
@@ -350,10 +415,7 @@ func TestListDashboardJobSummariesMarksTruncatedWhitespaceFirstLine(t *testing.T
 			t.Fatalf("CreateJob(%s): %v", tc.id, err)
 		}
 	}
-	rows, err := store.ListDashboardJobSummaries(ctx)
-	if err != nil {
-		t.Fatalf("ListDashboardJobSummaries: %v", err)
-	}
+	rows := listAllDashboardJobSummaries(t, store)
 	byID := make(map[string]string, len(rows))
 	for _, r := range rows {
 		byID[r.ID] = r.Instructions
@@ -371,3 +433,122 @@ func TestListDashboardJobSummariesMarksTruncatedWhitespaceFirstLine(t *testing.T
 }
 
 var benchmarkDashboardJobRows any
+
+func TestListDashboardJobSummariesReadsOnlyChangedPayloads(t *testing.T) {
+	store := openWorkflowTestStore(t)
+	ctx := context.Background()
+	if err := store.UpsertAgent(ctx, Agent{Name: "registered", Runtime: "codex"}); err != nil {
+		t.Fatalf("UpsertAgent: %v", err)
+	}
+	longPrompt := "\n \tFix the dashboard\n" + strings.Repeat("é", 2000)
+	jobs := []Job{
+		{
+			ID: "current", Agent: "registered", Type: "ask", State: "running",
+			Model:       "gpt-5.6-sol",
+			Payload:     `{"instructions":"  current title  ","repo":"acme/current","pull_request":42,"ephemeral":{"runtime":"kimi"}}`,
+			InputTokens: 3, OutputTokens: 5,
+		},
+		{
+			ID: "ephemeral", Agent: "temp-worker", Type: "implement", State: "queued",
+			Model:   "claude-fable-5",
+			Payload: `{"instructions":"inline","repo":"acme/inline","ephemeral":{"runtime":"claude"}}`,
+		},
+		{
+			ID: "legacy", Agent: "registered", Type: "review", State: "succeeded",
+			Payload: `{"instructions":"legacy","repo":"acme/legacy","pull_request":7}`,
+		},
+		{ID: "malformed", Agent: "unknown", Type: "ask", State: "failed", Payload: `{"instructions":`},
+		{ID: "empty", Agent: "registered", Type: "ask", State: "succeeded", Payload: ""},
+		{ID: "long", Agent: "registered", Type: "ask", State: "queued", Payload: `{"instructions":` + strconv.Quote(longPrompt) + `}`},
+		{ID: "trunc-ws", Agent: "registered", Type: "ask", State: "queued", Payload: `{"instructions":` + strconv.Quote("abc"+strings.Repeat(" ", 1100)+"def") + `}`},
+	}
+	for _, job := range jobs {
+		if err := store.CreateJob(ctx, job); err != nil {
+			t.Fatalf("CreateJob(%s): %v", job.ID, err)
+		}
+		if job.InputTokens != 0 || job.OutputTokens != 0 {
+			if err := store.UpdateJobUsage(ctx, job.ID, JobUsage{InputTokens: job.InputTokens, OutputTokens: job.OutputTokens}); err != nil {
+				t.Fatalf("UpdateJobUsage(%s): %v", job.ID, err)
+			}
+		}
+	}
+	if _, err := store.db.ExecContext(ctx, `UPDATE jobs SET repo = '', pull_request = 0 WHERE id = 'legacy'`); err != nil {
+		t.Fatalf("clear legacy projections: %v", err)
+	}
+
+	plan := explainQueryPlan(t, store, dashboardJobSummaryPayloadsSQL(3), int64(1), int64(2), int64(3))
+	if !strings.Contains(plan, "INTEGER PRIMARY KEY (rowid=?)") {
+		t.Fatalf("payload batch plan does not seek rowid:\n%s", plan)
+	}
+
+	cache := map[string]struct {
+		key     DashboardJobPayloadKey
+		payload DashboardJobSummaryPayload
+	}{}
+	assemble := func() (map[string]mergedDashboardJobSummary, int) {
+		t.Helper()
+		visits := 0
+		base, err := store.ListDashboardJobSummaries(ctx, func(key DashboardJobPayloadKey) bool {
+			entry, ok := cache[key.ID]
+			return !ok || entry.key != key
+		}, func(key DashboardJobPayloadKey, payload DashboardJobSummaryPayload) error {
+			visits++
+			cache[key.ID] = struct {
+				key     DashboardJobPayloadKey
+				payload DashboardJobSummaryPayload
+			}{key: key, payload: payload}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("ListDashboardJobSummaries: %v", err)
+		}
+		byID := make(map[string]mergedDashboardJobSummary, len(base))
+		for _, b := range base {
+			byID[b.Key.ID] = mergeDashboardJobSummary(b, cache[b.Key.ID].payload)
+		}
+		return byID, visits
+	}
+
+	byID, visits := assemble()
+	if visits != len(jobs) {
+		t.Fatalf("cold visits = %d, want %d", visits, len(jobs))
+	}
+	if got := byID["current"]; got.Instructions != "current title  " || got.Repo != "acme/current" || got.PullRequest != 42 || got.RegisteredRuntime != "codex" || got.EphemeralRuntime != "kimi" {
+		t.Fatalf("current = %+v", got)
+	}
+	if got := byID["ephemeral"]; got.Instructions != "inline" || got.Repo != "acme/inline" || got.RegisteredRuntime != "" || got.EphemeralRuntime != "claude" {
+		t.Fatalf("ephemeral = %+v", got)
+	}
+	if got := byID["legacy"]; got.Instructions != "legacy" || got.Repo != "acme/legacy" || got.PullRequest != 7 {
+		t.Fatalf("legacy = %+v", got)
+	}
+	if got := byID["malformed"]; got.Instructions != "" || got.Repo != "" || got.PullRequest != 0 || got.EphemeralRuntime != "" {
+		t.Fatalf("malformed = %+v", got)
+	}
+	if got := byID["empty"]; got.Instructions != "" || got.Repo != "" || got.PullRequest != 0 || got.EphemeralRuntime != "" {
+		t.Fatalf("empty = %+v", got)
+	}
+	if got := byID["long"]; utf8.RuneCountInString(got.Instructions) != dashboardInstructionsPrefixRunes || !strings.HasPrefix(got.Instructions, "Fix the dashboard\né") {
+		t.Fatalf("long instructions len=%d prefix=%q", utf8.RuneCountInString(got.Instructions), got.Instructions[:min(len(got.Instructions), 40)])
+	}
+	if got := byID["trunc-ws"]; utf8.RuneCountInString(got.Instructions) != dashboardInstructionsPrefixRunes || !strings.HasSuffix(got.Instructions, "…") {
+		t.Fatalf("trunc-ws instructions len=%d suffix=%q", utf8.RuneCountInString(got.Instructions), got.Instructions[max(0, len(got.Instructions)-8):])
+	}
+
+	_, visits = assemble()
+	if visits != 0 {
+		t.Fatalf("warm unchanged visits = %d, want 0", visits)
+	}
+
+	// Payload change bumps payload_rev via trigger; only that row is visited.
+	if _, err := store.db.ExecContext(ctx, `UPDATE jobs SET payload = '{"instructions":"rewritten","repo":"acme/new","pull_request":99}' WHERE id = 'current'`); err != nil {
+		t.Fatalf("update payload: %v", err)
+	}
+	byID, visits = assemble()
+	if visits != 1 {
+		t.Fatalf("after 1 payload change visits = %d, want 1", visits)
+	}
+	if got := byID["current"]; got.Instructions != "rewritten" || got.Repo != "acme/current" || got.PullRequest != 42 {
+		t.Fatalf("updated current = %+v (denormalized columns win over payload)", got)
+	}
+}

@@ -322,6 +322,10 @@ type webDataSource struct {
 	// (started and stopped by runDashboardWeb). Nil means it never runs, so
 	// health reports the explicit pending value.
 	worktrees *dashboardWorktreeRefresher
+
+	// jobPayloads retains per-run payload-derived fields across /api/runs and
+	// Jobs() calls so unchanged runs never re-read or re-parse jobs.payload.
+	jobPayloads dashboardJobPayloadCache
 }
 
 type dashboardServerBuild struct {
@@ -725,9 +729,9 @@ type dashboardJobAPIEntry struct {
 }
 
 // Jobs returns every job across every run, flattened into one JobSummary each,
-// sorted newest-activity first. ListDashboardJobSummaries keeps full payloads
-// out of this hot path: SQLite projects only the prompt/repo/PR/ephemeral-runtime
-// values this response consumes and joins the registered runtime. No cap — the
+// sorted newest-activity first. ListDashboardJobSummaries splits the read so
+// payload fields are projected only for new or payload-changed runs, while
+// scalar columns and registered runtimes are always read fresh. No cap — the
 // Jobs page filters client-side.
 func (d *webDataSource) Jobs(ctx context.Context) ([]dashboard.JobSummary, error) {
 	entries, err := d.jobAPIEntries(ctx)
@@ -741,71 +745,156 @@ func (d *webDataSource) Jobs(ctx context.Context) ([]dashboard.JobSummary, error
 	return out, nil
 }
 
-func (d *webDataSource) jobAPIEntries(ctx context.Context) ([]dashboardJobAPIEntry, error) {
-	out := []dashboardJobAPIEntry{}
-	err := withStore(d.home, func(store *db.Store) error {
-		jobs, err := store.ListDashboardJobSummaries(ctx)
-		if err != nil {
-			return err
-		}
-		if len(jobs) == 0 {
-			return nil
-		}
-		jobByID := make(map[string]db.Job, len(jobs))
-		for _, j := range jobs {
-			jobByID[j.ID] = db.Job{ID: j.ID, Agent: j.Agent, Type: j.Type, ParentJobID: j.ParentJobID}
-		}
+type dashboardJobPayloadCache struct {
+	mu      sync.Mutex
+	entries map[string]dashboardJobPayloadEntry
+}
 
-		out = make([]dashboardJobAPIEntry, 0, len(jobs))
-		for _, j := range jobs {
-			// Kind mirrors summarizeRuns: parse the id's "<origin>-<kind>-<agent>-
-			// <hash>" shape (root jobs), else fall back to the lowercased Type column
-			// (delegation children, whose ids don't carry that shape).
-			job := jobByID[j.ID]
-			kind, _ := parseRunKindAgent(j.ID, job)
-			started := parseJobTimeMillis(j.CreatedAt)
-			updated := parseJobTimeMillis(j.UpdatedAt)
-			var duration int64
-			if started > 0 && updated > started {
-				duration = updated - started
+type dashboardJobPayloadEntry struct {
+	key              db.DashboardJobPayloadKey
+	title            string
+	ephemeralRuntime string
+	legacyRepo       string
+	legacyPR         int
+}
+
+func (d *webDataSource) jobAPIEntries(ctx context.Context) ([]dashboardJobAPIEntry, error) {
+	entries, _, err := d.jobAPIEntriesWithPayloadReads(ctx)
+	return entries, err
+}
+
+func (d *webDataSource) jobAPIEntriesWithPayloadReads(ctx context.Context) ([]dashboardJobAPIEntry, int, error) {
+	var out []dashboardJobAPIEntry
+	var payloadReads int
+	err := withStore(d.home, func(store *db.Store) error {
+		var err error
+		out, payloadReads, err = d.jobPayloads.loadEntries(ctx, store)
+		return err
+	})
+	if out == nil {
+		out = []dashboardJobAPIEntry{}
+	}
+	return out, payloadReads, err
+}
+
+func (c *dashboardJobPayloadCache) loadEntries(ctx context.Context, store *db.Store) ([]dashboardJobAPIEntry, int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	hits := 0
+	var fetched map[string]dashboardJobPayloadEntry
+	base, err := store.ListDashboardJobSummaries(ctx, func(key db.DashboardJobPayloadKey) bool {
+		entry, ok := c.entries[key.ID]
+		if ok {
+			hits++
+			if entry.key == key {
+				return false
 			}
-			runtimeName := jobRuntime(j.RegisteredRuntime, j.EphemeralRuntime)
-			title := firstInstructionLine(j.Instructions)
-			if title == "" {
-				title = j.ID
-			}
-			out = append(out, dashboardJobAPIEntry{
-				JobSummary: dashboard.JobSummary{
-					ID:        j.ID,
-					Title:     title,
-					Agent:     strings.TrimSpace(j.Agent),
-					Runtime:   runtimeName,
-					Repo:      strings.TrimSpace(j.Repo),
-					Kind:      kind,
-					State:     mapNodeState(j.State),
-					Depth:     j.DelegationDepth,
-					Run:       jobRootID(jobByID, j.ID),
-					PR:        j.PullRequest,
-					Started:   started,
-					Updated:   updated,
-					Duration:  duration,
-					TokensIn:  j.InputTokens,
-					TokensOut: j.OutputTokens,
-				},
-				CacheReadTokens:  j.CacheReadTokens,
-				CacheWriteTokens: j.CacheWriteTokens,
-			})
 		}
-		// Newest activity first, deterministic tie-break on id.
-		sort.SliceStable(out, func(i, j int) bool {
-			if out[i].Updated != out[j].Updated {
-				return out[i].Updated > out[j].Updated
-			}
-			return out[i].ID < out[j].ID
-		})
+		return true
+	}, func(key db.DashboardJobPayloadKey, payload db.DashboardJobSummaryPayload) error {
+		if fetched == nil {
+			fetched = make(map[string]dashboardJobPayloadEntry)
+		}
+		fetched[key.ID] = dashboardJobPayloadEntry{
+			key:              key,
+			title:            strings.Clone(firstInstructionLine(payload.Instructions)),
+			ephemeralRuntime: payload.EphemeralRuntime,
+			legacyRepo:       payload.Repo,
+			legacyPR:         payload.PullRequest,
+		}
 		return nil
 	})
-	return out, err
+	if err != nil {
+		return nil, 0, err
+	}
+	if len(base) == 0 {
+		c.entries = nil
+		return []dashboardJobAPIEntry{}, len(fetched), nil
+	}
+	if hits < len(c.entries) {
+		// At least one cached job left the table; rebuild so deleted runs do
+		// not stay in memory.
+		next := make(map[string]dashboardJobPayloadEntry, len(base))
+		for _, j := range base {
+			if entry, ok := fetched[j.Key.ID]; ok {
+				next[j.Key.ID] = entry
+			} else {
+				next[j.Key.ID] = c.entries[j.Key.ID]
+			}
+		}
+		c.entries = next
+	} else if len(fetched) > 0 {
+		if c.entries == nil {
+			c.entries = make(map[string]dashboardJobPayloadEntry, len(base))
+		}
+		for id, entry := range fetched {
+			c.entries[id] = entry
+		}
+	}
+
+	jobByID := make(map[string]db.Job, len(base))
+	for _, j := range base {
+		jobByID[j.Key.ID] = db.Job{ID: j.Key.ID, Agent: j.Agent, Type: j.Type, ParentJobID: j.ParentJobID}
+	}
+
+	out := make([]dashboardJobAPIEntry, 0, len(base))
+	for _, j := range base {
+		p := c.entries[j.Key.ID]
+		// Kind mirrors summarizeRuns: parse the id's "<origin>-<kind>-<agent>-
+		// <hash>" shape (root jobs), else fall back to the lowercased Type column
+		// (delegation children, whose ids don't carry that shape).
+		job := jobByID[j.Key.ID]
+		kind, _ := parseRunKindAgent(j.Key.ID, job)
+		started := parseJobTimeMillis(j.CreatedAt)
+		updated := parseJobTimeMillis(j.UpdatedAt)
+		var duration int64
+		if started > 0 && updated > started {
+			duration = updated - started
+		}
+		runtimeName := jobRuntime(j.RegisteredRuntime, p.ephemeralRuntime)
+		title := p.title
+		if title == "" {
+			title = j.Key.ID
+		}
+		repo := j.Repo
+		if repo == "" {
+			repo = p.legacyRepo
+		}
+		pr := j.PullRequest
+		if pr == 0 {
+			pr = p.legacyPR
+		}
+		out = append(out, dashboardJobAPIEntry{
+			JobSummary: dashboard.JobSummary{
+				ID:        j.Key.ID,
+				Title:     title,
+				Agent:     strings.TrimSpace(j.Agent),
+				Runtime:   runtimeName,
+				Repo:      strings.TrimSpace(repo),
+				Kind:      kind,
+				State:     mapNodeState(j.State),
+				Depth:     j.DelegationDepth,
+				Run:       jobRootID(jobByID, j.Key.ID),
+				PR:        pr,
+				Started:   started,
+				Updated:   updated,
+				Duration:  duration,
+				TokensIn:  j.InputTokens,
+				TokensOut: j.OutputTokens,
+			},
+			CacheReadTokens:  j.CacheReadTokens,
+			CacheWriteTokens: j.CacheWriteTokens,
+		})
+	}
+	// Newest activity first, deterministic tie-break on id.
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].Updated != out[j].Updated {
+			return out[i].Updated > out[j].Updated
+		}
+		return out[i].ID < out[j].ID
+	})
+	return out, len(fetched), nil
 }
 
 // Agents lists the registered agents (one AgentSummary each). It is a single
