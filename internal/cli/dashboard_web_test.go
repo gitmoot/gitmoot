@@ -1715,8 +1715,16 @@ func TestWebDataSourceJobsIncrementalPayloadCache(t *testing.T) {
 	}
 
 	// 4. Changed state without payload change reads 0 payloads and reflects new state.
-	if _, err := raw.Exec(`UPDATE jobs SET state = 'succeeded', updated_at = '2099-01-01 00:00:00' WHERE id = 'local-ask-builder-000000000001'`); err != nil {
-		t.Fatalf("update state: %v", err)
+	store, err = dbtest.Open(t, dbPath)
+	if err != nil {
+		t.Fatalf("Open(state): %v", err)
+	}
+	if err := store.UpdateJobState(ctx, "local-ask-builder-000000000001", "succeeded"); err != nil {
+		t.Fatalf("UpdateJobState: %v", err)
+	}
+	store.Close()
+	if _, err := raw.Exec(`UPDATE jobs SET updated_at = '2099-01-01 00:00:00' WHERE id = 'local-ask-builder-000000000001'`); err != nil {
+		t.Fatalf("update time: %v", err)
 	}
 	entries = checkStep("changed state only", 0)
 	if entries[0].ID != "local-ask-builder-000000000001" || entries[0].State != "succeeded" {
