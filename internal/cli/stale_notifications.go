@@ -105,7 +105,7 @@ func loadStaleNotificationReport(ctx context.Context, store *db.Store, threshold
 		if err != nil {
 			return staleNotificationReport{}, fmt.Errorf("parse stale notification created_at for row %d: %w", row.ID, err)
 		}
-		if row.MessageFYI && now.Before(created.Add(fyiWait+threshold)) {
+		if row.MessageFYI && now.Before(created.Add(fyiWait+overdueFYIWait+threshold)) {
 			// Waiting for the recipient's next turn, as its sender asked.
 			continue
 		}

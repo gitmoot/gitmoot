@@ -807,6 +807,17 @@ shown to a Claude or Codex seat by its turn hook, inside a turn it is already
 taking, is not held. Binaries older than this key reject it, so set it only
 after the daemon and the dashboard both run a build that knows it.
 
+### One mail to many seats
+
+When the same text goes from one sender to more than 8 roles, the daemon starts
+the turns of resting seats one after the other: one every 15 seconds, or one a
+minute while the host is short of memory (`some avg60` in
+`/proc/pressure/memory` above 20). Every mail is in the inbox at once, seats
+that are already working get it without this delay, and `--urgent` mail and
+directives are never slowed. If nobody has to act at once, use `--fyi` instead:
+once such mail reaches its limit it starts at most one resting seat a minute,
+and only while `some avg60` is 10 or less, or 12 hours after the limit.
+
 ### Mail that needs no answer (`--fyi`)
 
 ```sh

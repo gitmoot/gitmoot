@@ -113,6 +113,9 @@ type jobWorker struct {
 	// it is a shared pointer across all per-repo dispatch passes so the cap is
 	// process-global (host-global for the normal single-daemon deployment).
 	Admission *admissionBudget
+	// massMail paces the turns that mass mail starts. Only the wake drain loop
+	// sets it; nil paces nothing.
+	massMail *massMailPacer
 	// reviewHolds remembers the review overlap holds (#2726) this worker's
 	// scheduler has already recorded, so a held review costs one event write and
 	// not one per pass. It is a shared pointer, like Admission, so every per-repo
@@ -173,7 +176,7 @@ func (w jobWorker) replyWakeDelivery(ctx context.Context) (replyWakeDelivery, er
 		return replyWakeDelivery{}, fmt.Errorf("list event rules: %w", err)
 	}
 	if w.EventSinkOverride != nil {
-		return replyWakeDelivery{sink: w.EventSinkOverride, rules: rules, ownerGram: w.OwnerGram}, nil
+		return replyWakeDelivery{sink: w.EventSinkOverride, rules: rules, ownerGram: w.OwnerGram, massMail: w.massMail}, nil
 	}
 	return replyWakeDelivery{
 		sink:      resolveDaemonEventSinkWithRules(w.Store, w.workflowHome(), rules),
@@ -181,6 +184,7 @@ func (w jobWorker) replyWakeDelivery(ctx context.Context) (replyWakeDelivery, er
 		ready:     messageRecipientReadiness(w.workflowHome()),
 		loadOrg:   messageOrgLoader(w.workflowHome()),
 		ownerGram: w.OwnerGram,
+		massMail:  w.massMail,
 	}, nil
 }
 

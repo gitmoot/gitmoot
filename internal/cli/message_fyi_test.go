@@ -316,7 +316,7 @@ func TestStaleReportLeavesWaitingFYIMailOut(t *testing.T) {
 	for _, test := range []struct {
 		wait time.Duration
 		want int
-	}{{fyiWait + threshold - time.Minute, 0}, {fyiWait + threshold + time.Minute, 1}} {
+	}{{fyiWait + overdueFYIWait + threshold - time.Minute, 0}, {fyiWait + overdueFYIWait + threshold + time.Minute, 1}} {
 		report, err := loadStaleNotificationReport(context.Background(), f.store, threshold, fyiWait, at.Add(test.wait))
 		if err != nil {
 			t.Fatal(err)
