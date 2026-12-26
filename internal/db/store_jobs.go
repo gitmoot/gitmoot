@@ -3849,6 +3849,26 @@ func (s *Store) AddJobEventAtGeneration(ctx context.Context, event JobEvent, atG
 	return affected == 1, nil
 }
 
+// DropRepeatedWaitEvents leaves one row for a wait that was retried and has to
+// go on (#3364). It deletes the job's previous waitKind row, the newest one
+// whose message contains marker, and the attemptKinds rows of the try between
+// that row and the newest waitKind row. Without a previous row it does nothing,
+// so the first try keeps its rows. Call it after the new row is written: that
+// row then has a higher id than any deleted one, and a reader that follows the
+// ids misses nothing.
+func (s *Store) DropRepeatedWaitEvents(ctx context.Context, jobID, waitKind, marker string, attemptKinds ...string) error {
+	args := []any{jobID, waitKind}
+	for _, kind := range attemptKinds {
+		args = append(args, kind)
+	}
+	args = append(args, jobID, waitKind, marker, jobID, waitKind)
+	_, err := s.db.ExecContext(ctx, `DELETE FROM job_events
+		WHERE job_id = ? AND kind IN (?`+strings.Repeat(", ?", len(attemptKinds))+`)
+		  AND id >= (SELECT MAX(id) FROM job_events WHERE job_id = ? AND kind = ? AND instr(message, ?) > 0)
+		  AND id < (SELECT MAX(id) FROM job_events WHERE job_id = ? AND kind = ?)`, args...)
+	return err
+}
+
 // RecordJobGates persists one resumable gate per non-blank need for a blocked job
 // (#682). It is an UPSERT keyed on (job_id, need): a fresh need inserts an OPEN
 // gate; a re-blocked job that repeats a need REOPENS the existing row (resets

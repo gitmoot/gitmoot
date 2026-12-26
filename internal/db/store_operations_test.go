@@ -8,6 +8,58 @@ import (
 	"testing"
 )
 
+// #3364: only the try that the previous wait led to is dropped. A wait that
+// ended, another job and other kinds keep their rows.
+func TestDropRepeatedWaitEvents(t *testing.T) {
+	store := openStoreOperationsTestStore(t)
+	ctx := t.Context()
+	add := func(job, kind, message string) {
+		t.Helper()
+		if err := store.AddJobEvent(ctx, JobEvent{JobID: job, Kind: kind, Message: message}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(job, want string) {
+		t.Helper()
+		events, err := store.ListJobEvents(ctx, job)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for _, event := range events {
+			got = append(got, event.Message)
+		}
+		if strings.Join(got, " ") != want {
+			t.Fatalf("%s rows = %v, want %s", job, got, want)
+		}
+	}
+	drop := func(marker string) {
+		t.Helper()
+		if err := store.DropRepeatedWaitEvents(ctx, "a", "wait", marker, "running"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	add("a", "running", "r1")
+	add("a", "wait", "g=1;")
+	drop("g=0;")
+	check("a", "r1 g=1;")
+
+	add("b", "running", "other")
+	add("a", "note", "kept")
+	add("a", "running", "r2")
+	add("a", "wait", "g=2;")
+	drop("g=1;")
+	check("a", "r1 kept g=2;")
+	check("b", "other")
+
+	// The wait ended and the review ran; a later wait starts at lifecycle 9.
+	add("a", "running", "r3")
+	add("a", "running", "r9")
+	add("a", "wait", "g=10;")
+	drop("g=9;")
+	check("a", "r1 kept g=2; r3 r9 g=10;")
+}
+
 func openStoreOperationsTestStore(t *testing.T) *Store {
 	t.Helper()
 	store, err := openCachedTestStore(t, filepath.Join(t.TempDir(), "gitmoot.db"))

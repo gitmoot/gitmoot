@@ -96,13 +96,18 @@ func (w jobWorker) waitForRemoteReviewCapacity(ctx context.Context, job db.Job, 
 	// The marker grants the next lifecycle its cloud attempt in
 	// remoteReviewRetryAdmission: a refused reservation allocated nothing.
 	event := db.JobEvent{JobID: job.ID, Kind: remoteReviewCapWaitingEventKind, Message: fmt.Sprintf(
-		"waiting for %s capacity: retry at %s, waited %s of at most %s; permits lifecycle_generation=%d; %v",
-		provider, retryAt.Format(time.RFC3339), waited.Round(time.Second), bound, job.LifecycleGeneration+1, cause)}
+		"waiting for %s capacity: retry at %s, waited %s of at most %s; %s %v",
+		provider, retryAt.Format(time.RFC3339), waited.Round(time.Second), bound, remoteReviewCapWaitPermit(job.LifecycleGeneration+1), cause)}
 	moved, err := w.Store.TransitionJobStatePayloadWithEventAtGeneration(ctx, job.ID, string(workflow.JobRunning),
 		job.LifecycleGeneration, string(workflow.JobQueued), string(encoded), event)
 	if err != nil || !moved {
 		return false, nil
 	}
+	// A review can wait for hours, refused every 30 seconds. When the previous
+	// refusal permitted this try, its rows and that refusal say nothing the new
+	// row does not. Leaving them costs only space, so a failure is ignored.
+	_ = w.Store.DropRepeatedWaitEvents(ctx, job.ID, remoteReviewCapWaitingEventKind, remoteReviewCapWaitPermit(job.LifecycleGeneration),
+		string(workflow.JobRunning), effectiveRuntimeEventKind, runtimeOverrideEventKind)
 	// Its place in line lives in this process only: it dates from the
 	// review's first refusal on this provider here, and a restart starts the
 	// line afresh, as before the queue existed (#3079 r4 cut the restore).
@@ -117,6 +122,12 @@ func (w jobWorker) waitForRemoteReviewCapacity(ctx context.Context, job db.Job, 
 	}
 	writeLine(w.Stdout, "job %s: %s capacity full, review queued until %s: %v", job.ID, provider, retryAt.Format(time.RFC3339), cause)
 	return true, nil
+}
+
+// remoteReviewCapWaitPermit is the part of a waiting event that names the
+// lifecycle it permits. The closing semicolon keeps 4 from matching 48.
+func remoteReviewCapWaitPermit(generation int64) string {
+	return fmt.Sprintf("permits lifecycle_generation=%d;", generation)
 }
 
 // remoteReviewCapacityWaitCause reports whether cause can clear by waiting. A
@@ -159,6 +170,8 @@ func (w jobWorker) clearRemoteReviewCapWait(ctx context.Context, job db.Job, pro
 	if err != nil || !updated {
 		return
 	}
-	_, _ = w.Store.AddJobEventAtGeneration(ctx, db.JobEvent{JobID: job.ID, Kind: remoteReviewCapAdmittedEventKind,
-		Message: fmt.Sprintf("%s capacity freed; review provisioned%s", provider, waited)}, job.LifecycleGeneration)
+	// Not AddJobEventAtGeneration: that one writes only on a failed or
+	// cancelled job, and this review is running.
+	_ = w.Store.AddJobEvent(ctx, db.JobEvent{JobID: job.ID, Kind: remoteReviewCapAdmittedEventKind,
+		Message: fmt.Sprintf("%s capacity freed; review provisioned%s", provider, waited)})
 }
