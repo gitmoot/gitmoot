@@ -318,6 +318,9 @@ func insertWakeOutboxTx(ctx context.Context, tx *sql.Tx, sourceKind, sourceID, w
 		// row (#2817) stays ended: its recipient was unregistered or unseated
 		// for days, and reviving it would re-expire it and notify the sender
 		// again on every nudge. The directive stays in the recipient's inbox.
+		// Clearing no_turn_notice_at unmarks the row for the new hand-over; one
+		// further no-turn notice per re-delivered nudge in the same episode is
+		// accepted because the nudge was handed over again.
 		_, err = tx.ExecContext(ctx, `
 INSERT INTO wake_outbox(source_kind, source_id, target_role, coalesce_key)
 VALUES (?, ?, ?, ?)
@@ -329,6 +332,7 @@ ON CONFLICT(source_kind, source_id, target_role) DO UPDATE SET
 	last_error = '',
 	attempted_at = NULL,
 	finished_at = NULL,
+	no_turn_notice_at = '',
 	updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
 WHERE wake_outbox.state <> 'pending'
 	AND NOT (wake_outbox.state = 'superseded' AND substr(wake_outbox.last_error, 1, length(?)) = ?)`,

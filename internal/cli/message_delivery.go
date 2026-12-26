@@ -643,9 +643,9 @@ func (g *noTurnCheckGate) due(now time.Time) bool {
 // a message, run `org brief`, or started a dispatch with `--org-role` since its
 // last status change (proving Herdr's status stale).
 //
-// It reuses the drain's orgSnapshotMemo in ctx so it adds no Herdr call when
-// the drain already probed the snapshot, and is best effort like
-// noticeDeferredMessages: a failure is logged and leaves the rows unstamped.
+// It shares the orgSnapshotMemo in ctx across all roles checked in this pass
+// and is best effort like noticeDeferredMessages: a failure is logged and
+// leaves the rows unstamped.
 func noticeNoTurnMessages(
 	ctx context.Context,
 	store wakeOutboxStore,

@@ -270,9 +270,10 @@ WHERE w.id=? ORDER BY m.id LIMIT 1`, id).Scan(&wake.TargetRole, &wake.MessageID,
 	return expired, tx.Commit()
 }
 
-// A pane delivery always clears last_error (event_rule_sink.go:266,
-// claimWakeOutboxIDs, FinishWakeOutbox); turn hooks, remote clients, owner
-// Grams, and aged-evidence resolutions all write a non-empty receipt.
+// A pane delivery always clears last_error (eventRuleSink's delivered case
+// through finishWakeOutbox, claimWakeOutboxIDs, FinishWakeOutbox); turn hooks,
+// remote clients, owner Grams, and aged-evidence resolutions all write a
+// non-empty receipt.
 const listRecentDeliveredPaneWakesSQL = `
 SELECT id, target_role, attempted_at
 FROM wake_outbox
@@ -331,7 +332,7 @@ type DeliveredPaneWake struct {
 }
 
 // ListRecentDeliveredPaneWakes returns un-noticed delivered pane wake rows
-// (last_error = ”) whose submission (attempted_at) falls in [since, before).
+// where last_error is empty and submission (attempted_at) falls in [since, before).
 func (s *Store) ListRecentDeliveredPaneWakes(ctx context.Context, since, before time.Time) ([]DeliveredPaneWake, error) {
 	// Pad the SQL range by 1s to cover millisecond-vs-nanosecond text encodings
 	// and apply exact time bounds below.

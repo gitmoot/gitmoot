@@ -690,6 +690,61 @@ func TestMessageNoTurnNotice(t *testing.T) {
 		}
 	})
 
+	t.Run("revived directive clears marker and reports again in a new episode", func(t *testing.T) {
+		f := newDeferralNoticeFixtureWith(t, "agent:worker",
+			[]replyWakeTestRole{{"alice", "w1:p3"}, {"jarvis", "w1:p5"}},
+			"[org]\nheld_wake_watcher = \"jarvis\"\n",
+		)
+		f.bindWorker()
+		ep1 := base.Add(-30 * time.Minute)
+		f.snapshot.States["worker"] = org.RoleLiveState{State: org.StateIdle, StatusSince: &ep1}
+
+		ctx := context.Background()
+		note, err := f.store.InsertWorkflowNote(ctx, db.WorkflowNote{
+			WorkflowID:        "wf/dir",
+			Author:            "alice",
+			Body:              "[org:directive to=worker from=alice wf=wf/dir] check the build",
+			AddressedTarget:   "worker",
+			AddressedWakeKind: db.WakeOutboxKindDirective,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		dirMsg := db.Message{ID: note.ID, Recipient: "worker"}
+		f.deliverAt(base, "", dirMsg)
+
+		// Episode 1: directive stamped and sender + watcher told.
+		f.tick(base.Add(12 * time.Minute))
+		if got := f.noTurnNotices(); len(got) != 2 {
+			t.Fatalf("episode 1 notices = %+v, want 2", got)
+		}
+		var out strings.Builder
+		code := runMessage([]string{"show", fmt.Sprint(note.ID), "--role", "alice", "--home", f.home}, &out, io.Discard)
+		if code != 0 || !strings.Contains(out.String(), "notification=submitted (no turn seen)") {
+			t.Fatalf("episode 1 show code=%d out=%q", code, out.String())
+		}
+
+		// Agent runs a turn, then directive TTL nudges (reviving the wake row)
+		// and the nudge is re-delivered -> `message show` must be unmarked.
+		ep2 := base.Add(20 * time.Minute)
+		f.snapshot.States["worker"] = org.RoleLiveState{State: org.StateIdle, StatusSince: &ep2}
+		if err := f.store.InsertWakeOutbox(ctx, db.WakeOutboxSourceWorkflowNote, fmt.Sprint(note.ID), db.WakeOutboxKindDirective, []string{"worker"}); err != nil {
+			t.Fatal(err)
+		}
+		f.deliverAt(base.Add(25*time.Minute), "", dirMsg)
+		out.Reset()
+		code = runMessage([]string{"show", fmt.Sprint(note.ID), "--role", "alice", "--home", f.home}, &out, io.Discard)
+		if code != 0 || !strings.Contains(out.String(), "notification=submitted\n") || strings.Contains(out.String(), "no turn seen") {
+			t.Fatalf("after nudge re-delivery show code=%d out=%q, want unmarked notification=submitted", code, out.String())
+		}
+
+		// Agent stalls on the re-delivered nudge in ep2 -> sender and watcher told again.
+		f.tick(base.Add(37 * time.Minute))
+		if got := f.noTurnNotices(); len(got) != 4 {
+			t.Fatalf("episode 2 notices = %+v, want 4 total (2 per episode)", got)
+		}
+	})
+
 	t.Run("skips non-stuck and excluded cases", func(t *testing.T) {
 		for _, tc := range []struct {
 			name    string
