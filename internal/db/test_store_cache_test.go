@@ -54,6 +54,7 @@ func TestStoreOpenPolicy(t *testing.T) {
 		"TestBackfillGhostSessionJobsReusesReaperAndIsIdempotent":                true,
 		"TestCleanupObligationsMigrationFreshAndUpgrade":                         true,
 		"TestCleanupObligationsRebuildPreservesLegacyRows":                       true,
+		"TestHubMailRoleStallReportedMigration":                                  true,
 		"TestMigrationsUpgradeFromBeforeAutoFixRetirement":                       true,
 		"TestMessageInboxUpgradeIsAtomicAndNeverReplaysHistory":                  true,
 		"TestPresetDeliveryRemovalMigrationOnFreshHome":                          true,

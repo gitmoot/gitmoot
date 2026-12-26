@@ -12,50 +12,12 @@ import (
 )
 
 // hubMailStallAfter is how long a machine's mail client may stay silent, or
-// hand every message back, before the machine is reported (#3347).
+// hand every message back, before the role is reported (#3347, #3370).
 const hubMailStallAfter = 15 * time.Minute
-
-// hubMailRoleLeftAfter is how far a role's last request may lie behind its
-// machine's newest one before the role counts as moved away or retired. It is
-// then no longer judged: it would keep the machine reported for good, and a
-// reported machine gets no second report.
-const hubMailRoleLeftAfter = 24 * time.Hour
 
 // hubMailWatchStart is when this process began to listen: clients cannot ask
 // while the hub is down, so a silence is counted from here at the earliest.
 var hubMailWatchStart = time.Now()
-
-// hubMailStall describes a stall that a machine without an open notice has to
-// be reported for, or is "", and names the stalled roles. Each role is judged
-// on its own; a silence before watchStart does not count because the hub was
-// down.
-func hubMailStall(machine db.HubMailMachine, watchStart, now time.Time) (stall string, stalled []string) {
-	var reasons []string
-	for _, role := range machine.Roles {
-		if reason := hubMailRoleStall(role, watchStart, now); reason != "" {
-			reasons = append(reasons, reason)
-			stalled = append(stalled, role.Role)
-		}
-	}
-	return strings.Join(reasons, "; "), stalled
-}
-
-// hubMailPresentRoles leaves out the roles that left the machine. While the
-// whole machine is silent nobody is left out: only the distance to the newest
-// request counts.
-func hubMailPresentRoles(roles []db.HubMailRole) []db.HubMailRole {
-	var newest time.Time
-	for _, role := range roles {
-		newest = laterTime(newest, role.LastClaimAt)
-	}
-	present := make([]db.HubMailRole, 0, len(roles))
-	for _, role := range roles {
-		if newest.Sub(role.LastClaimAt) <= hubMailRoleLeftAfter {
-			present = append(present, role)
-		}
-	}
-	return present
-}
 
 func hubMailRoleStall(role db.HubMailRole, watchStart, now time.Time) string {
 	if now.Sub(laterTime(role.LastClaimAt, watchStart)) > hubMailStallAfter {
@@ -68,22 +30,18 @@ func hubMailRoleStall(role db.HubMailRole, watchStart, now time.Time) string {
 	return ""
 }
 
-// hubMailRecovered reports whether a reported machine is well again: every
-// role asked within hubMailStallAfter and has no open refusal run
-// (RefusingSince is zero, so a delivery ended it).
-func hubMailRecovered(machine db.HubMailMachine, now time.Time) bool {
-	for _, role := range machine.Roles {
-		if !role.RefusingSince.IsZero() || now.Sub(role.LastClaimAt) > hubMailStallAfter {
-			return false
-		}
-	}
-	return true
+// hubMailRoleRecovered reports whether a reported role is well again: it asked
+// within hubMailStallAfter and has no open refusal run (RefusingSince is zero,
+// so a delivery ended it).
+func hubMailRoleRecovered(role db.HubMailRole, now time.Time) bool {
+	return role.RefusingSince.IsZero() && now.Sub(role.LastClaimAt) <= hubMailStallAfter
 }
 
-// noticeStalledHubMail reports a machine that stopped delivering mail once,
-// whatever number of messages wait for it, and once more when it is over. The
-// parents of its roles and [org] held_wake_watcher are told. A failure is
-// logged and leaves the notice owed to the next pass.
+// noticeStalledHubMail reports each role on a machine that stopped delivering
+// mail once, whatever number of messages wait for it, and once more when it is
+// over. Roles on the same machine that change state in one pass are named in
+// one message. The parents of the named roles and [org] held_wake_watcher are
+// told. A failure is logged and leaves the notice owed to the next pass.
 func noticeStalledHubMail(ctx context.Context, store *db.Store, resolve replyWakeDeliveryResolver, watchStart, now time.Time) {
 	machines, err := store.ListHubMailMachines(ctx)
 	if err != nil {
@@ -91,43 +49,61 @@ func noticeStalledHubMail(ctx context.Context, store *db.Store, resolve replyWak
 		return
 	}
 	var org *config.OrgConfig
-	for _, machine := range machines {
-		machine.Roles = hubMailPresentRoles(machine.Roles)
-		stall, stalled := "", []string(nil)
-		if !machine.Reported {
-			if stall, stalled = hubMailStall(machine, watchStart, now); stall == "" {
-				continue
-			}
-		} else if !hubMailRecovered(machine, now) {
-			continue
+	loadOrg := func() (config.OrgConfig, bool) {
+		if org != nil {
+			return *org, true
 		}
-		if org == nil {
-			loaded, err := hubMailOrg(ctx, resolve)
-			if err != nil {
-				slog.Warn("machine mail notice: load org registry", "error", err)
+		loaded, err := hubMailOrg(ctx, resolve)
+		if err != nil {
+			slog.Warn("machine mail notice: load org registry", "error", err)
+			return config.OrgConfig{}, false
+		}
+		org = &loaded
+		return *org, true
+	}
+	for _, machine := range machines {
+		var stalled, reasons, recovered []string
+		for _, role := range machine.Roles {
+			if !role.Reported {
+				if reason := hubMailRoleStall(role, watchStart, now); reason != "" {
+					stalled = append(stalled, role.Role)
+					reasons = append(reasons, reason)
+				}
+			} else if hubMailRoleRecovered(role, now) {
+				recovered = append(recovered, role.Role)
+			}
+		}
+		if len(stalled) > 0 {
+			orgCfg, ok := loadOrg()
+			if !ok {
 				return
 			}
-			org = &loaded
-		}
-		roles := make([]string, len(machine.Roles))
-		for index, role := range machine.Roles {
-			roles[index] = role.Role
-		}
-		body := fmt.Sprintf("Mail delivery to the machine %s (%s) works again.", machine.Name, strings.Join(roles, ", "))
-		if stall != "" {
-			body = fmt.Sprintf("Mail delivery to the machine %s has stopped for %s: %s. Messages to them wait in the queue. "+
+			stall := strings.Join(reasons, "; ")
+			body := fmt.Sprintf("Mail delivery to the machine %s has stopped for %s: %s. Messages to them wait in the queue. "+
 				"Check `gitmoot client deliver` and the omp session on that machine; an omp session loads an updated add-on only when it is restarted. "+
 				"This is reported once; one more notice follows when it works again.",
 				machine.Name, strings.Join(stalled, ", "), stall)
+			recipients := hubMailNoticeRecipients(orgCfg, stalled)
+			sent, err := store.SendHubMailNotice(ctx, machine.ID, stalled, true, recipients, body, now)
+			if err != nil {
+				slog.Warn("machine mail notice failed", "machine", machine.Name, "error", err)
+			} else if sent {
+				slog.Warn("machine mail state changed", "machine", machine.Name, "stall", stall, "told", recipients)
+			}
 		}
-		recipients := hubMailNoticeRecipients(*org, roles, stalled)
-		sent, err := store.SendHubMailNotice(ctx, machine.ID, stall != "", recipients, body, now)
-		if err != nil {
-			slog.Warn("machine mail notice failed", "machine", machine.Name, "error", err)
-			continue
-		}
-		if sent {
-			slog.Warn("machine mail state changed", "machine", machine.Name, "stall", stall, "told", recipients)
+		if len(recovered) > 0 {
+			orgCfg, ok := loadOrg()
+			if !ok {
+				return
+			}
+			body := fmt.Sprintf("Mail delivery to the machine %s (%s) works again.", machine.Name, strings.Join(recovered, ", "))
+			recipients := hubMailNoticeRecipients(orgCfg, recovered)
+			sent, err := store.SendHubMailNotice(ctx, machine.ID, recovered, false, recipients, body, now)
+			if err != nil {
+				slog.Warn("machine mail notice failed", "machine", machine.Name, "error", err)
+			} else if sent {
+				slog.Warn("machine mail state changed", "machine", machine.Name, "recovered", recovered, "told", recipients)
+			}
 		}
 	}
 }
@@ -146,11 +122,11 @@ func hubMailOrg(ctx context.Context, resolve replyWakeDeliveryResolver) (config.
 	return delivery.loadOrg()
 }
 
-// hubMailNoticeRecipients names the registered roles to tell, without the
-// stalled ones: their mail is what is stuck.
-func hubMailNoticeRecipients(org config.OrgConfig, roles, stalled []string) []string {
+// hubMailNoticeRecipients names the registered roles to tell about roles,
+// without these themselves: a notice about their own mail is no use to them.
+func hubMailNoticeRecipients(org config.OrgConfig, roles []string) []string {
 	skip := make(map[string]bool)
-	for _, role := range stalled {
+	for _, role := range roles {
 		skip[strings.ToLower(role)] = true
 	}
 	candidates := make([]string, 0, len(roles)+1)

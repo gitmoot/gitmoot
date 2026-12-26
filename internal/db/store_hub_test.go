@@ -126,33 +126,35 @@ func TestAddHubMachineInheritsNewestRevokedMailReport(t *testing.T) {
 	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
 	fp := func(c byte) string { return strings.Repeat(string(c), 64) }
 
-	m1, err := store.AddHubMachine(ctx, HubMachine{Name: "m", Fingerprint: fp('a'), Roles: []string{"deimos"}, CreatedAt: now, ExpiresAt: now.Add(time.Hour)})
+	m1, err := store.AddHubMachine(ctx, HubMachine{Name: "m", Fingerprint: fp('a'), Roles: []string{"deimos", "gm-omp-impl"}, CreatedAt: now, ExpiresAt: now.Add(time.Hour)})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if sent, err := store.SendHubMailNotice(ctx, m1.ID, true, []string{"jarvis"}, "stalled", now); err != nil || !sent {
+	if sent, err := store.SendHubMailNotice(ctx, m1.ID, []string{"deimos"}, true, []string{"jarvis"}, "stalled", now); err != nil || !sent {
 		t.Fatalf("report m1: sent=%v err=%v", sent, err)
 	}
 	if _, err := store.RevokeHubMachine(ctx, "m", now.Add(time.Minute)); err != nil {
 		t.Fatal(err)
 	}
 
-	// Re-enrolled machine inherits the open report.
-	m2, err := store.AddHubMachine(ctx, HubMachine{Name: "m", Fingerprint: fp('b'), Roles: []string{"deimos"}, CreatedAt: now.Add(2 * time.Minute), ExpiresAt: now.Add(time.Hour)})
+	// Re-enrolled machine inherits the open report only for the reported role.
+	m2, err := store.AddHubMachine(ctx, HubMachine{Name: "m", Fingerprint: fp('b'), Roles: []string{"deimos", "gm-omp-impl"}, CreatedAt: now.Add(2 * time.Minute), ExpiresAt: now.Add(time.Hour)})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := store.RecordHubMailClaim(ctx, m2.ID, "deimos", now.Add(2*time.Minute)); err != nil {
-		t.Fatal(err)
+	for _, role := range []string{"deimos", "gm-omp-impl"} {
+		if err := store.RecordHubMailClaim(ctx, m2.ID, role, now.Add(2*time.Minute)); err != nil {
+			t.Fatal(err)
+		}
 	}
 	machines, err := store.ListHubMailMachines(ctx)
-	if err != nil || len(machines) != 1 || !machines[0].Reported {
-		t.Fatalf("m2 = %+v, %v; want Reported=true", machines, err)
+	if err != nil || len(machines) != 1 || len(machines[0].Roles) != 2 || !machines[0].Roles[0].Reported || machines[0].Roles[1].Reported {
+		t.Fatalf("m2 = %+v, %v; want deimos Reported=true, gm-omp-impl Reported=false", machines, err)
 	}
 
 	// Clear the report on m2, revoke m2, and re-enroll m3: m3 must inherit
 	// m2's cleared state, not m1's older open report.
-	if sent, err := store.SendHubMailNotice(ctx, m2.ID, false, []string{"jarvis"}, "recovered", now.Add(3*time.Minute)); err != nil || !sent {
+	if sent, err := store.SendHubMailNotice(ctx, m2.ID, []string{"deimos"}, false, []string{"jarvis"}, "recovered", now.Add(3*time.Minute)); err != nil || !sent {
 		t.Fatalf("clear m2: sent=%v err=%v", sent, err)
 	}
 	if _, err := store.RevokeHubMachine(ctx, "m", now.Add(4*time.Minute)); err != nil {
@@ -166,8 +168,92 @@ func TestAddHubMachineInheritsNewestRevokedMailReport(t *testing.T) {
 		t.Fatal(err)
 	}
 	machines, err = store.ListHubMailMachines(ctx)
-	if err != nil || len(machines) != 1 || machines[0].Reported {
+	if err != nil || len(machines) != 1 || len(machines[0].Roles) != 1 || machines[0].Roles[0].Reported {
 		t.Fatalf("m3 = %+v, %v; want Reported=false", machines, err)
+	}
+}
+
+func TestHubMailRoleStallReportedMigration(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "pre-role-report.db")
+	raw, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	previous := &Store{db: raw}
+	before := migrationsBefore(t, "ALTER TABLE hub_machine_roles ADD COLUMN mail_stall_reported_at")
+	for version, migration := range before {
+		if err := previous.applyMigration(ctx, version+1, migration); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fp := func(c byte) string { return strings.Repeat(string(c), 64) }
+	_, err = raw.Exec(`
+INSERT INTO hub_machines(id, name, fingerprint, created_at, expires_at, revoked_at, mail_stall_reported_at) VALUES
+	(1, 'reported-m', '` + fp('a') + `', '2026-12-26T10:00:00.000000000Z', '2027-12-26T10:00:00.000000000Z', '', '2026-12-26T12:00:00.000000000Z'),
+	(2, 'clean-m', '` + fp('b') + `', '2026-12-26T10:00:00.000000000Z', '2027-12-26T10:00:00.000000000Z', '', ''),
+	(3, 'revoked-m', '` + fp('c') + `', '2026-12-26T10:00:00.000000000Z', '2027-12-26T10:00:00.000000000Z', '2026-12-26T12:05:00.000000000Z', '2026-12-26T12:00:00.000000000Z');
+INSERT INTO hub_machine_roles(machine_id, role, mail_claimed_at) VALUES
+	(1, 'deimos', '2026-12-26T11:30:00.000000000Z'),
+	(1, 'gm-omp-impl', ''),
+	(2, 'jarvis', '2026-12-26T11:59:00.000000000Z'),
+	(3, 'deimos', '2026-12-26T11:30:00.000000000Z');
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	upgraded, err := openRealTestStore(t, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer upgraded.Close()
+
+	machines, err := upgraded.ListHubMailMachines(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(machines) != 2 {
+		t.Fatalf("machines = %+v, want 2", machines)
+	}
+	if machines[0].Name != "reported-m" || len(machines[0].Roles) != 1 || !machines[0].Roles[0].Reported {
+		t.Fatalf("reported-m = %+v, want deimos Reported=true", machines[0])
+	}
+	if machines[1].Name != "clean-m" || len(machines[1].Roles) != 1 || machines[1].Roles[0].Reported {
+		t.Fatalf("clean-m = %+v, want jarvis Reported=false", machines[1])
+	}
+
+	// Re-enrolling a machine revoked with an open report before the migration
+	// inherits that open report on its role.
+	now := time.Date(2026, 12, 26, 12, 10, 0, 0, time.UTC)
+	reenrolled, err := upgraded.AddHubMachine(ctx, HubMachine{
+		Name: "revoked-m", Fingerprint: fp('d'), Roles: []string{"deimos"},
+		CreatedAt: now, ExpiresAt: now.Add(time.Hour),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := upgraded.RecordHubMailClaim(ctx, reenrolled.ID, "deimos", now); err != nil {
+		t.Fatal(err)
+	}
+	machines, err = upgraded.ListHubMailMachines(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, m := range machines {
+		if m.Name == "revoked-m" {
+			found = true
+			if len(m.Roles) != 1 || !m.Roles[0].Reported {
+				t.Fatalf("re-enrolled revoked-m = %+v, want deimos Reported=true", m)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("revoked-m missing from %+v", machines)
 	}
 }
 

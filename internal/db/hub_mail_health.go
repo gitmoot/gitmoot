@@ -66,6 +66,8 @@ func (s *Store) DeferRemoteNotifications(ctx context.Context, ids []int64, reaso
 // HubMailRole is what one role's mail client on a machine last did.
 type HubMailRole struct {
 	Role string
+	// Reported is set while the role's stall notice is out.
+	Reported bool
 	// LastClaimAt is when the client last asked for mail; zero when never.
 	LastClaimAt time.Time
 	// RefusingSince and RefusedAt are the first and the last refusal of the
@@ -85,11 +87,9 @@ func (r HubMailRole) RefusalStalled(limit time.Duration) bool {
 // HubMailMachine is one unrevoked machine whose mail client has asked for
 // mail at least once.
 type HubMailMachine struct {
-	ID   int64
-	Name string
-	// Reported is set while the machine's stall notice is out.
-	Reported bool
-	Roles    []HubMailRole
+	ID    int64
+	Name  string
+	Roles []HubMailRole
 }
 
 // RecordHubMailClaim records a client's request for mail and when it was made.
@@ -157,7 +157,7 @@ func (s *Store) EndHubMailRefusal(ctx context.Context, machineID int64, role str
 // ListHubMailMachines returns the unrevoked machines whose client has asked
 // for mail, with the roles it asked for.
 func (s *Store) ListHubMailMachines(ctx context.Context) ([]HubMailMachine, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT m.id, m.name, m.mail_stall_reported_at, r.role, r.mail_claimed_at, r.mail_refusing_since, r.mail_refused_at, r.mail_refusing_reason
+	rows, err := s.db.QueryContext(ctx, `SELECT m.id, m.name, r.role, r.mail_claimed_at, r.mail_refusing_since, r.mail_refused_at, r.mail_refusing_reason, r.mail_stall_reported_at
 		FROM hub_machines m JOIN hub_machine_roles r ON r.machine_id = m.id
 		WHERE m.revoked_at = '' AND r.mail_claimed_at != '' ORDER BY m.id, r.role`)
 	if err != nil {
@@ -168,8 +168,8 @@ func (s *Store) ListHubMailMachines(ctx context.Context) ([]HubMailMachine, erro
 	for rows.Next() {
 		var machine HubMailMachine
 		var role HubMailRole
-		var reported, claimed, refusing, refused string
-		if err := rows.Scan(&machine.ID, &machine.Name, &reported, &role.Role, &claimed, &refusing, &refused, &role.RefusingReason); err != nil {
+		var claimed, refusing, refused, reported string
+		if err := rows.Scan(&machine.ID, &machine.Name, &role.Role, &claimed, &refusing, &refused, &role.RefusingReason, &reported); err != nil {
 			return nil, err
 		}
 		if role.LastClaimAt, err = parseWorkspaceTime(claimed); err != nil {
@@ -181,7 +181,7 @@ func (s *Store) ListHubMailMachines(ctx context.Context) ([]HubMailMachine, erro
 		if role.RefusedAt, err = parseWorkspaceTime(refused); err != nil {
 			return nil, fmt.Errorf("hub machine %s: %w", machine.Name, err)
 		}
-		machine.Reported = reported != ""
+		role.Reported = reported != ""
 		if last := len(machines) - 1; last >= 0 && machines[last].ID == machine.ID {
 			machines[last].Roles = append(machines[last].Roles, role)
 			continue
@@ -192,16 +192,39 @@ func (s *Store) ListHubMailMachines(ctx context.Context) ([]HubMailMachine, erro
 	return machines, rows.Err()
 }
 
-// SendHubMailNotice marks a machine's mail stall as reported, or as over, and
-// sends body to each recipient, in one transaction. It returns false and sends
-// nothing when the machine is in that state already.
-func (s *Store) SendHubMailNotice(ctx context.Context, machineID int64, stalled bool, recipients []string, body string, now time.Time) (bool, error) {
+// SendHubMailNotice marks the named roles' mail stalls as reported, or as
+// over, and sends body to each recipient, in one transaction. It returns false
+// and sends nothing when any named role is already in that state.
+func (s *Store) SendHubMailNotice(ctx context.Context, machineID int64, roles []string, stalled bool, recipients []string, body string, now time.Time) (bool, error) {
 	if strings.TrimSpace(body) == "" {
 		return false, errors.New("hub mail notice body is empty")
 	}
-	query, args := `UPDATE hub_machines SET mail_stall_reported_at = '' WHERE id = ? AND mail_stall_reported_at != ''`, []any{machineID}
+	unique := make([]string, 0, len(roles))
+	seen := make(map[string]bool, len(roles))
+	for _, role := range roles {
+		key := strings.ToLower(strings.TrimSpace(role))
+		if key == "" || seen[key] {
+			continue
+		}
+		seen[key] = true
+		unique = append(unique, key)
+	}
+	if len(unique) == 0 {
+		return false, errors.New("hub mail notice requires at least one role")
+	}
+	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(unique)), ",")
+	query := `UPDATE hub_machine_roles SET mail_stall_reported_at = ''
+		WHERE machine_id = ? AND lower(role) IN (` + placeholders + `) AND mail_stall_reported_at != ''`
+	args := make([]any, 0, len(unique)+2)
 	if stalled {
-		query, args = `UPDATE hub_machines SET mail_stall_reported_at = ? WHERE id = ? AND mail_stall_reported_at = ''`, []any{formatWorkspaceTime(now), machineID}
+		query = `UPDATE hub_machine_roles SET mail_stall_reported_at = ?
+			WHERE machine_id = ? AND lower(role) IN (` + placeholders + `) AND mail_stall_reported_at = ''`
+		args = append(args, formatWorkspaceTime(now), machineID)
+	} else {
+		args = append(args, machineID)
+	}
+	for _, role := range unique {
+		args = append(args, role)
 	}
 	writeCtx, cancel := s.durableWriteContext(ctx, 2)
 	defer cancel()
@@ -217,7 +240,7 @@ func (s *Store) SendHubMailNotice(ctx context.Context, machineID int64, stalled 
 		if err != nil {
 			return err
 		}
-		if changed, err := result.RowsAffected(); err != nil || changed == 0 {
+		if changed, err := result.RowsAffected(); err != nil || changed != int64(len(unique)) {
 			return err
 		}
 		for _, recipient := range recipients {
