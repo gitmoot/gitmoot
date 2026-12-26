@@ -302,17 +302,18 @@ WHERE target_role = ? AND no_turn_notice_at != '' AND no_turn_notice_at = ?
 ORDER BY id`
 
 const listCarriedMessagesSQL = `
-WITH RECURSIVE carried(id, source_kind, source_id, target_role) AS (
-	SELECT id, source_kind, source_id, target_role
+WITH RECURSIVE carried(id, source_kind, source_id, target_role, attempted_at) AS (
+	SELECT id, source_kind, source_id, target_role, attempted_at
 	FROM wake_outbox
 	WHERE id = ?
 	UNION
-	SELECT child.id, child.source_kind, child.source_id, child.target_role
+	SELECT child.id, child.source_kind, child.source_id, child.target_role, child.attempted_at
 	FROM carried
 	JOIN wake_outbox child ON child.coalesced_into = carried.id
 	WHERE child.state = 'superseded'
 		AND child.coalesced_into IS NOT NULL
 		AND child.target_role = carried.target_role
+		AND child.attempted_at = carried.attempted_at
 )
 SELECT m.id, m.sender, m.fyi
 FROM carried c

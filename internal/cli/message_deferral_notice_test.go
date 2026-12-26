@@ -745,6 +745,106 @@ func TestMessageNoTurnNotice(t *testing.T) {
 		}
 	})
 
+	t.Run("coalesced directive survivor nudged excludes earlier child", func(t *testing.T) {
+		f := newDeferralNoticeFixtureWith(t, "agent:worker",
+			[]replyWakeTestRole{{"alice", "w1:p3"}, {"bob", "w1:p4"}, {"jarvis", "w1:p5"}},
+			"[org]\nheld_wake_watcher = \"jarvis\"\n",
+		)
+		f.bindWorker()
+		ctx := context.Background()
+		d1, err := f.store.InsertWorkflowNote(ctx, db.WorkflowNote{
+			WorkflowID: "wf/dir1", Author: "alice",
+			Body:            "[org:directive to=worker from=alice wf=wf/dir1] first directive",
+			AddressedTarget: "worker", AddressedWakeKind: db.WakeOutboxKindDirective,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		d2, err := f.store.InsertWorkflowNote(ctx, db.WorkflowNote{
+			WorkflowID: "wf/dir2", Author: "bob",
+			Body:            "[org:directive to=worker from=bob wf=wf/dir2] second directive",
+			AddressedTarget: "worker", AddressedWakeKind: db.WakeOutboxKindDirective,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Earlier hand-over coalesces d2 into survivor d1; agent runs a turn afterwards.
+		f.deliverAt(base, "", db.Message{ID: d1.ID, Recipient: "worker"}, db.Message{ID: d2.ID, Recipient: "worker"})
+
+		// Later, only survivor d1 is nudged and re-delivered; agent stalls at ep2.
+		ep2 := base.Add(20 * time.Minute)
+		f.snapshot.States["worker"] = org.RoleLiveState{State: org.StateIdle, StatusSince: &ep2}
+		if err := f.store.InsertWakeOutbox(ctx, db.WakeOutboxSourceWorkflowNote, fmt.Sprint(d1.ID), db.WakeOutboxKindDirective, []string{"worker"}); err != nil {
+			t.Fatal(err)
+		}
+		f.deliverAt(base.Add(25*time.Minute), "", db.Message{ID: d1.ID, Recipient: "worker"})
+
+		f.tick(base.Add(37 * time.Minute))
+		got := f.noTurnNotices()
+		if len(got) != 2 {
+			t.Fatalf("notices = %+v, want 2 (alice and jarvis only, not bob)", got)
+		}
+		byRecipient := map[string]string{}
+		for _, m := range got {
+			byRecipient[m.Recipient] = m.Body
+		}
+		if _, bobTold := byRecipient["bob"]; bobTold {
+			t.Fatalf("bob should not be told for survivor's later nudge: %+v", got)
+		}
+		if body := byRecipient["jarvis"]; !strings.HasPrefix(body, fmt.Sprintf("Message %d from alice ", d1.ID)) || strings.Contains(body, "bob") {
+			t.Fatalf("jarvis notice = %q, want only d1 (%d) and alice", body, d1.ID)
+		}
+		var out strings.Builder
+		if code := runMessage([]string{"show", fmt.Sprint(d1.ID), "--role", "alice", "--home", f.home}, &out, io.Discard); code != 0 || !strings.Contains(out.String(), "notification=submitted (no turn seen)") {
+			t.Fatalf("d1 show code=%d out=%q, want marked", code, out.String())
+		}
+		out.Reset()
+		if code := runMessage([]string{"show", fmt.Sprint(d2.ID), "--role", "bob", "--home", f.home}, &out, io.Discard); code != 0 || !strings.Contains(out.String(), "notification=submitted\n") || strings.Contains(out.String(), "no turn seen") {
+			t.Fatalf("d2 show code=%d out=%q, want unmarked notification=submitted", code, out.String())
+		}
+	})
+
+	t.Run("coalesced batch after one failed attempt tells all senders", func(t *testing.T) {
+		f := newDeferralNoticeFixtureWith(t, "agent:worker",
+			[]replyWakeTestRole{{"alice", "w1:p3"}, {"bob", "w1:p4"}, {"jarvis", "w1:p5"}},
+			"[org]\nheld_wake_watcher = \"jarvis\"\n",
+		)
+		f.bindWorker()
+		episode := base.Add(-30 * time.Minute)
+		f.snapshot.States["worker"] = org.RoleLiveState{State: org.StateIdle, StatusSince: &episode}
+
+		a1, _ := f.send("alice", "worker")
+		b1, _ := f.send("bob", "worker")
+		ctx := context.Background()
+		rows, err := f.store.ListWakeOutbox(ctx, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var w1, w2 int64
+		for _, r := range rows {
+			if r.SourceID == fmt.Sprint(a1.ID) {
+				w1 = r.ID
+			}
+			if r.SourceID == fmt.Sprint(b1.ID) {
+				w2 = r.ID
+			}
+		}
+		if ok, err := f.store.ClaimWakeOutbox(ctx, w1, []int64{w2}, base.Add(-2*time.Minute)); err != nil || !ok {
+			t.Fatalf("first ClaimWakeOutbox = %v, %v", ok, err)
+		}
+		if retried, _, err := f.store.FinishOrRetryWakeOutbox(ctx, []int64{w1, w2}, db.WakeOutboxStateFailed, "transient", 3, base.Add(-time.Minute)); err != nil || !retried {
+			t.Fatalf("FinishOrRetryWakeOutbox = %v, %v", retried, err)
+		}
+		// Retry succeeds together; both rows share the retry's attempted_at.
+		f.deliverAt(base, "", a1, b1)
+
+		f.tick(base.Add(12 * time.Minute))
+		got := f.noTurnNotices()
+		if len(got) != 3 {
+			t.Fatalf("notices = %+v, want 3 (alice, bob, jarvis)", got)
+		}
+	})
+
 	t.Run("skips non-stuck and excluded cases", func(t *testing.T) {
 		for _, tc := range []struct {
 			name    string

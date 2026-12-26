@@ -67,7 +67,10 @@ const messageSelect = `SELECT m.id,m.thread_id,COALESCE(m.reply_to,0),m.sender,m
  WHEN EXISTS(SELECT 1 FROM messages receipt JOIN workflow_notes r ON r.id=receipt.id WHERE receipt.thread_id=root.id AND receipt.kind='directive_receipt' AND r.body LIKE '[org:directive-ack id='||root.id||' %') THEN 'accepted'
  ELSE 'pending' END
  WHEN 'escalation' THEN CASE WHEN EXISTS(SELECT 1 FROM messages receipt JOIN workflow_notes r ON r.id=receipt.id WHERE receipt.thread_id=root.id AND receipt.kind='escalation_receipt' AND r.body LIKE '[org:escalate-resolved id='||root.id||' %') THEN 'resolved' ELSE 'open' END
- ELSE '' END, m.source_payload, m.urgent, m.fyi, COALESCE(effective.no_turn_notice_at, '') != ''
+ ELSE '' END, m.source_payload, m.urgent, m.fyi,
+ CASE WHEN COALESCE(effective.no_turn_notice_at, '') != ''
+  AND (w.id = effective.id OR w.attempted_at = effective.attempted_at)
+ THEN 1 ELSE 0 END
  FROM messages m JOIN messages root ON root.id=m.thread_id
  JOIN workflow_notes n ON n.id=m.id
  LEFT JOIN wake_outbox w ON w.source_kind=m.source_kind AND w.source_id=m.source_id AND w.target_role=m.recipient

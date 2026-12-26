@@ -650,7 +650,6 @@ func noticeNoTurnMessages(
 	ctx context.Context,
 	store wakeOutboxStore,
 	now time.Time,
-	loadOrg func() (config.OrgConfig, error),
 	resolve replyWakeDeliveryResolver,
 	gate *noTurnCheckGate,
 ) {
@@ -668,7 +667,7 @@ func noticeNoTurnMessages(
 	if len(candidates) == 0 {
 		return
 	}
-	cfg, ok := loadNoticeOrgConfig(ctx, loadOrg, resolve, "message no-turn notice")
+	cfg, ok := loadNoticeOrgConfig(ctx, nil, resolve, "message no-turn notice")
 	if !ok {
 		return
 	}
