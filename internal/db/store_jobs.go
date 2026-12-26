@@ -3415,25 +3415,48 @@ const (
 		WHERE repo_rank <= ?
 		ORDER BY due, job_id`
 
+	// A job is a retry candidate while its latest marker is a pending one.
+	advanceRetryPendingKinds = `('advance_started', 'advance_retry')`
+	advanceRetryMarkerKinds  = `('advance_started', 'advance_retry', 'advance_completed',
+			               'advance_retried', 'advance_blocked', 'advance_retry_skipped', 'retry_queued',
+			               'review_loop_detected')`
+	commentRetryPendingKinds = `('comment_post_failed')`
+	commentRetryMarkerKinds  = `('comment_post_failed', 'comment_posted', 'retry_queued', 'comment_post_abandoned')`
+
 	jobIDsWithPendingAdvanceRetrySQL = `SELECT job_id FROM job_events
-		WHERE kind IN ('advance_started', 'advance_retry')
+		WHERE kind IN ` + advanceRetryPendingKinds + `
 		  AND id IN (
 			SELECT MAX(id) FROM job_events
-			WHERE kind IN ('advance_started', 'advance_retry', 'advance_completed',
-			               'advance_retried', 'advance_blocked', 'advance_retry_skipped', 'retry_queued',
-			               'review_loop_detected')
+			WHERE kind IN ` + advanceRetryMarkerKinds + `
 			GROUP BY job_id
 		)
 		ORDER BY job_id`
 
 	jobIDsWithPendingCommentRetrySQL = `SELECT job_id FROM job_events
-		WHERE kind = 'comment_post_failed'
+		WHERE kind IN ` + commentRetryPendingKinds + `
 		  AND id IN (
 			SELECT MAX(id) FROM job_events
-			WHERE kind IN ('comment_post_failed', 'comment_posted', 'retry_queued', 'comment_post_abandoned')
+			WHERE kind IN ` + commentRetryMarkerKinds + `
 			GROUP BY job_id
 		)
 		ORDER BY job_id`
+
+	// The same two answers for the jobs with a marker newer than a cursor. NOT
+	// INDEXED keeps the planner on the rowid range: it would otherwise read every
+	// marker ever written through the kind index (#3358).
+	advanceRetryChangesSQL = `SELECT job_id, kind IN ` + advanceRetryPendingKinds + ` FROM job_events
+		WHERE id IN (
+			SELECT MAX(id) FROM job_events NOT INDEXED
+			WHERE id > ? AND kind IN ` + advanceRetryMarkerKinds + `
+			GROUP BY job_id
+		)`
+
+	commentRetryChangesSQL = `SELECT job_id, kind IN ` + commentRetryPendingKinds + ` FROM job_events
+		WHERE id IN (
+			SELECT MAX(id) FROM job_events NOT INDEXED
+			WHERE id > ? AND kind IN ` + commentRetryMarkerKinds + `
+			GROUP BY job_id
+		)`
 
 	jobIDsWithPendingSupersedeFinalizationSQL = `SELECT job_id FROM job_events
 		WHERE kind = 'supersede_finalize_pending'
@@ -3674,6 +3697,38 @@ func (s *Store) JobIDsWithPendingAdvanceRetry(ctx context.Context) ([]string, er
 // this only has to be a superset; it is in fact exact.
 func (s *Store) JobIDsWithPendingCommentRetry(ctx context.Context) ([]string, error) {
 	return s.jobIDsByQuery(ctx, jobIDsWithPendingCommentRetrySQL)
+}
+
+// AdvanceRetryChanges returns, for each job with an advancement marker newer
+// than the job_events id after, whether JobIDsWithPendingAdvanceRetry lists it
+// now. Ids only grow, so a job's latest marker above after is its latest of
+// all, and a job without one is listed exactly as it was at after (#3358). See
+// MaxJobEventID for why after is a sound cursor.
+func (s *Store) AdvanceRetryChanges(ctx context.Context, after int64) (map[string]bool, error) {
+	return s.retryChanges(ctx, advanceRetryChangesSQL, after)
+}
+
+// CommentRetryChanges is AdvanceRetryChanges for JobIDsWithPendingCommentRetry.
+func (s *Store) CommentRetryChanges(ctx context.Context, after int64) (map[string]bool, error) {
+	return s.retryChanges(ctx, commentRetryChangesSQL, after)
+}
+
+func (s *Store) retryChanges(ctx context.Context, query string, after int64) (map[string]bool, error) {
+	rows, err := s.db.QueryContext(ctx, query, after)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	changes := map[string]bool{}
+	for rows.Next() {
+		var jobID string
+		var pending bool
+		if err := rows.Scan(&jobID, &pending); err != nil {
+			return nil, err
+		}
+		changes[jobID] = pending
+	}
+	return changes, rows.Err()
 }
 
 // JobRepos returns the owning repo of each job in ids, in one query; an id

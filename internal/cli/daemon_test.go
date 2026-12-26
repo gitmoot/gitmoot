@@ -672,6 +672,14 @@ func (c *countingCandidateStore) JobIDsWithPendingCommentRetry(ctx context.Conte
 	return c.inner.JobIDsWithPendingCommentRetry(ctx)
 }
 
+func (c *countingCandidateStore) AdvanceRetryChanges(ctx context.Context, after int64) (map[string]bool, error) {
+	return c.inner.AdvanceRetryChanges(ctx, after)
+}
+
+func (c *countingCandidateStore) CommentRetryChanges(ctx context.Context, after int64) (map[string]bool, error) {
+	return c.inner.CommentRetryChanges(ctx, after)
+}
+
 func (c *countingCandidateStore) DelegationReclaimCandidates(ctx context.Context) ([]db.ReclaimCandidate, error) {
 	atomic.AddInt32(&c.reclaim, 1)
 	return c.inner.DelegationReclaimCandidates(ctx)
@@ -725,6 +733,14 @@ func (s *flakyCandidateStore) JobIDsWithPendingCommentRetry(context.Context) ([]
 		return nil, errCandidateTransient
 	}
 	return []string{"comment-job"}, nil
+}
+
+func (s *flakyCandidateStore) AdvanceRetryChanges(context.Context, int64) (map[string]bool, error) {
+	return nil, errCandidateTransient
+}
+
+func (s *flakyCandidateStore) CommentRetryChanges(context.Context, int64) (map[string]bool, error) {
+	return nil, errCandidateTransient
 }
 
 func (s *flakyCandidateStore) DelegationReclaimCandidates(context.Context) ([]db.ReclaimCandidate, error) {

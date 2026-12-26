@@ -2222,6 +2222,19 @@ func TestJobEventsKindJobIDCoveringIndexPlan(t *testing.T) {
 	}
 }
 
+// #3358. The lookup of new markers must cost what is new: a plan that searches
+// a kind index instead reads every marker ever written, on every tick with an
+// event.
+func TestRetryChangesReadOnlyTheNewEventRows(t *testing.T) {
+	store := openHeadlessTestStore(t)
+	for name, query := range map[string]string{"advance": advanceRetryChangesSQL, "comment": commentRetryChangesSQL} {
+		plan := explainQueryPlan(t, store, query, 1)
+		if !strings.Contains(plan, "INTEGER PRIMARY KEY (rowid>?)") || strings.Contains(plan, "idx_job_events") || strings.Contains(plan, "SCAN job_events") {
+			t.Errorf("%s: plan does not start from the new rows:\n%s", name, plan)
+		}
+	}
+}
+
 // TestListJobsByType pins the #619 poll-path projection: ListJobsByType returns
 // exactly the rows of the requested type — with the full ListJobs projection
 // (payload included) — in id order, and nil for a type with no rows.

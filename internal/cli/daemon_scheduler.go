@@ -11,6 +11,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -1080,6 +1081,8 @@ func recoveredJobLogTail(store *db.Store, jobID string) string {
 type tickCandidateStore interface {
 	JobIDsWithPendingAdvanceRetry(ctx context.Context) ([]string, error)
 	JobIDsWithPendingCommentRetry(ctx context.Context) ([]string, error)
+	AdvanceRetryChanges(ctx context.Context, after int64) (map[string]bool, error)
+	CommentRetryChanges(ctx context.Context, after int64) (map[string]bool, error)
 	DelegationReclaimCandidates(ctx context.Context) ([]db.ReclaimCandidate, error)
 	AgedDelegationReclaimCandidates(ctx context.Context, cutoff time.Time) ([]db.ReclaimCandidate, error)
 	TaskIDsWithTerminalWorktree(ctx context.Context) ([]string, error)
@@ -1539,12 +1542,14 @@ const (
 
 // jobEventCandidateCache carries the advance- and comment-retry candidate sets
 // ACROSS ticks, keyed by db.MaxJobEventID. Both queries GROUP BY job_id over the
-// whole of job_events (92K rows on the affected host and growing without bound)
+// whole of job_events (1.6M rows on the affected host and growing without bound)
 // and ran every ~2.5s whether or not a single event had been written (#1758).
+// While the cursor stands still the set is reused; when it moved, only the
+// events written since are read and applied to it (#3358). The whole table is
+// searched on the first tick, and whenever the cursor cannot be trusted: it
+// could not be read, it went back, or reading the new events failed.
 //
-// The cursor is only ever a permission to SKIP a query whose answer provably
-// cannot have changed — never a substitute for one. Two properties make that
-// safe, and the second is the one worth guarding:
+// Two properties make that safe, and the second is the one worth guarding:
 //
 //  1. Soundness of the key: see db.MaxJobEventID. Both gated queries read only
 //     (id, kind, job_id), which no production write mutates in place, and rows are
@@ -1552,9 +1557,9 @@ const (
 //  2. Ordering: the cursor is read BEFORE the query it guards. An event written
 //     between the two is then either seen by the query (fine) or not — but either
 //     way the RECORDED cursor pre-dates it, so the next tick sees a moved cursor
-//     and re-runs. Recording the cursor after the query would let exactly that
+//     and reads it. Recording the cursor after the query would let exactly that
 //     event be skipped forever. The worst case is therefore a candidate deferred
-//     by one tick, never dropped.
+//     by one tick, never dropped. An event read twice gives the same answer.
 //
 // It is guarded by a mutex rather than relying on the tick goroutine: the carrier
 // is per-tick and single-threaded, but this cache is shared by every carrier the
@@ -1570,44 +1575,42 @@ type jobEventCandidateEntry struct {
 	ids    []string
 }
 
-func (c *jobEventCandidateCache) lookup(kind jobEventCandidateKind, cursor int64) ([]string, bool) {
-	if c == nil {
-		return nil, false
-	}
+func (c *jobEventCandidateCache) last(kind jobEventCandidateKind) jobEventCandidateEntry {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	entry := c.entries[kind]
-	if !entry.valid || entry.cursor != cursor {
-		return nil, false
-	}
-	return entry.ids, true
+	return c.entries[kind]
 }
 
 func (c *jobEventCandidateCache) remember(kind jobEventCandidateKind, cursor int64, ids []string) {
-	if c == nil {
-		return
-	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.entries[kind] = jobEventCandidateEntry{cursor: cursor, valid: true, ids: ids}
 }
 
-// jobEventCandidates runs one job_events-derived candidate query, skipping it when
-// the change cursor has not moved since the last tick that ran it. Any cursor read
-// failure falls through to the query: the cache may only ever remove redundant
-// work, so a broken cursor must degrade to today's behavior, not to a skip.
-func (c *tickCandidates) jobEventCandidates(ctx context.Context, kind jobEventCandidateKind, fetch func() ([]string, error)) ([]string, error) {
+// jobEventCandidates returns one job_events-derived candidate set: the last
+// tick's, brought up to date by changes, or searched for in full by fetch when
+// there is no last set or its cursor cannot be trusted. The cache may only ever
+// remove redundant work, so every doubt degrades to fetch, not to a skip.
+func (c *tickCandidates) jobEventCandidates(ctx context.Context, kind jobEventCandidateKind, fetch func(context.Context) ([]string, error), changes func(context.Context, int64) (map[string]bool, error)) ([]string, error) {
 	if c.events == nil {
-		return fetch()
+		return fetch(ctx)
 	}
 	cursor, err := c.store.MaxJobEventID(ctx)
 	if err != nil {
-		return fetch()
+		return fetch(ctx)
 	}
-	if ids, ok := c.events.lookup(kind, cursor); ok {
-		return ids, nil
+	last := c.events.last(kind)
+	if last.valid && last.cursor == cursor {
+		return last.ids, nil
 	}
-	ids, err := fetch()
+	if last.valid && last.cursor < cursor {
+		if changed, err := changes(ctx, last.cursor); err == nil {
+			ids := applyCandidateChanges(last.ids, changed)
+			c.events.remember(kind, cursor, ids)
+			return ids, nil
+		}
+	}
+	ids, err := fetch(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -1615,11 +1618,30 @@ func (c *tickCandidates) jobEventCandidates(ctx context.Context, kind jobEventCa
 	return ids, nil
 }
 
+// applyCandidateChanges returns ids, in order, with each changed job added or
+// removed. ids is shared with earlier ticks and stays as it is.
+func applyCandidateChanges(ids []string, changed map[string]bool) []string {
+	if len(changed) == 0 {
+		return ids
+	}
+	updated := make([]string, 0, len(ids)+len(changed))
+	for _, id := range ids {
+		if _, ok := changed[id]; !ok {
+			updated = append(updated, id)
+		}
+	}
+	for id, pending := range changed {
+		if pending {
+			updated = append(updated, id)
+		}
+	}
+	slices.Sort(updated)
+	return updated
+}
+
 func (c *tickCandidates) advanceRetryCandidates(ctx context.Context) ([]string, error) {
 	return c.advance.get(func() ([]string, error) {
-		ids, err := c.jobEventCandidates(ctx, jobEventCandidateAdvance, func() ([]string, error) {
-			return c.store.JobIDsWithPendingAdvanceRetry(ctx)
-		})
+		ids, err := c.jobEventCandidates(ctx, jobEventCandidateAdvance, c.store.JobIDsWithPendingAdvanceRetry, c.store.AdvanceRetryChanges)
 		if err == nil {
 			c.advanceBackoff.retain(ids)
 		}
@@ -1629,9 +1651,7 @@ func (c *tickCandidates) advanceRetryCandidates(ctx context.Context) ([]string, 
 
 func (c *tickCandidates) commentRetryCandidates(ctx context.Context) ([]string, error) {
 	return c.comment.get(func() ([]string, error) {
-		return c.jobEventCandidates(ctx, jobEventCandidateComment, func() ([]string, error) {
-			return c.store.JobIDsWithPendingCommentRetry(ctx)
-		})
+		return c.jobEventCandidates(ctx, jobEventCandidateComment, c.store.JobIDsWithPendingCommentRetry, c.store.CommentRetryChanges)
 	})
 }
 
