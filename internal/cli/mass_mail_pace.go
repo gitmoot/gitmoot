@@ -37,6 +37,8 @@ const (
 	// agents than [org].max_working_agents. It leaves room for the one-by-one
 	// start before notification_stale_after (30m by default).
 	busyHostMaxWait = 25 * time.Minute
+	// massMailLongest is longer than one slot a minute takes for all seats.
+	massMailLongest = 4 * time.Hour
 	// massMailKnownLimit bounds the remembered messages.
 	massMailKnownLimit = 4096
 )
@@ -81,8 +83,17 @@ func (p *massMailPacer) turn(ctx context.Context, group []db.WakeOutboxObligatio
 	if p == nil || status.state == org.StateWorking {
 		return massMailTurn{}, nil
 	}
-	if woken, ok := p.woken[massMailRole(group)]; ok && now.Before(woken.Add(massMailWokenFor)) {
+	woken, again := p.woken[massMailRole(group)]
+	if again && now.Before(woken.Add(massMailWokenFor)) {
 		return massMailTurn{}, nil
+	}
+	// A seat that used a slot and still does not take its mail waits twice as
+	// long for the next one, so every seat not started yet goes before it.
+	slot := func(interval time.Duration) time.Time {
+		if again {
+			interval *= 2
+		}
+		return p.last.Add(interval)
 	}
 	oldest, err := time.Parse(time.RFC3339Nano, group[0].CreatedAt)
 	if err != nil {
@@ -90,7 +101,7 @@ func (p *massMailPacer) turn(ctx context.Context, group []db.WakeOutboxObligatio
 	}
 	if !slices.ContainsFunc(group, func(row db.WakeOutboxObligation) bool { return !status.routine.fyiRow(row) }) {
 		short := (status.hostBusy || p.pressure() > overdueFYIPressure) && now.Before(oldest.Add(status.routine.fyi+overdueFYIWait))
-		return massMailTurn{paced: true, wait: short || now.Before(p.last.Add(massMailPressureInterval))}, nil
+		return massMailTurn{paced: true, wait: short || now.Before(slot(massMailPressureInterval))}, nil
 	}
 	role := massMailRole(group)
 	if status.hostBusy || p.held[role] {
@@ -114,7 +125,7 @@ func (p *massMailPacer) turn(ctx context.Context, group []db.WakeOutboxObligatio
 	if p.pressure() > massMailPressure {
 		interval = massMailPressureInterval
 	}
-	return massMailTurn{paced: true, wait: now.Before(p.last.Add(interval))}, nil
+	return massMailTurn{paced: true, wait: now.Before(slot(interval))}, nil
 }
 
 // settle records what became of a wake. A paced wake uses its slot unless the
@@ -123,9 +134,6 @@ func (p *massMailPacer) turn(ctx context.Context, group []db.WakeOutboxObligatio
 // Starting a hibernated seat's agent is the expensive part, so that uses the
 // slot although the mail itself follows later.
 func (p *massMailPacer) settle(group []db.WakeOutboxObligation, turn massMailTurn, outcome db.WakeOutboxEntry, now time.Time) {
-	if p == nil {
-		return
-	}
 	role := massMailRole(group)
 	if outcome.State != db.WakeOutboxStatePending {
 		delete(p.woken, role)
@@ -192,21 +200,22 @@ func (p *massMailPacer) massMail(ctx context.Context, group []db.WakeOutboxOblig
 	return true, nil
 }
 
-// massMailPacedUntil is how long a mail may wait for its slot on purpose: one
-// slot a minute for every seat that got the same text. It is the mail's own
-// creation time when it is not mass mail.
-func massMailPacedUntil(ctx context.Context, store *db.Store, row db.WakeOutboxObligation, created time.Time) (time.Time, error) {
-	if !roleMail(row) || row.LastError != "" {
-		return created, nil
+// massMailPacedUntil is how long a mail that may go out from start on can wait
+// for its slot on purpose: one slot a minute for every seat that got the same
+// text. It is start itself for other mail, and for mail that waits longer than
+// any fan-out takes, so an old backlog costs no queries.
+func massMailPacedUntil(ctx context.Context, store *db.Store, row db.WakeOutboxObligation, start, now time.Time) (time.Time, error) {
+	if !roleMail(row) || now.Sub(start) > massMailLongest {
+		return start, nil
 	}
 	recipients, err := store.CountMessageRecipients(ctx, row.MessageID)
 	if err != nil {
-		return created, fmt.Errorf("count recipients of message %d: %w", row.MessageID, err)
+		return start, fmt.Errorf("count recipients of message %d: %w", row.MessageID, err)
 	}
 	if recipients <= massMailRecipients {
-		return created, nil
+		return start, nil
 	}
-	return created.Add(time.Duration(recipients) * massMailPressureInterval), nil
+	return start.Add(time.Duration(recipients) * massMailPressureInterval), nil
 }
 
 // hostMemoryPressure is the "some avg60" value of /proc/pressure/memory, or 0

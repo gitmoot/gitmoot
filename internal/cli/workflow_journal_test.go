@@ -1221,14 +1221,14 @@ func TestWorkflowNoteRepoColumnPreservesSpellingAndRefusesMalformed(t *testing.T
 	// Mixed case on purpose: the recorded spelling is preserved and
 	// ListAllRepoWorkflowNotesByBodyPrefix compares COLLATE NOCASE.
 	code := runNote([]string{
-		"add", "acme/mode", "[pr-hold repo=acme/widget] waiting on upstream",
+		"add", "acme/mode", prHoldNoteMarker + "repo=acme/widget pr=7 head=abc by=coord] waiting on upstream",
 		"--author", "coord", "--repo", "ACME/Widget", "--home", home,
 	}, &stdout, &stderr)
 	if code != 0 {
 		t.Fatalf("workflow note --repo exit=%d stderr=%q", code, stderr.String())
 	}
 
-	scoped, err := store.ListAllRepoWorkflowNotesByBodyPrefix(ctx, "[pr-hold ", "acme/widget")
+	scoped, err := store.ListAllRepoWorkflowNotesByBodyPrefix(ctx, prHoldNoteMarker, "acme/widget")
 	if err != nil {
 		t.Fatalf("ListAllRepoWorkflowNotesByBodyPrefix: %v", err)
 	}

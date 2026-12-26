@@ -666,8 +666,9 @@ func runWorkflowNote(args []string, stdout, stderr io.Writer) int {
 	noAuto := fs.Bool("no-auto", false, "disable Herdr coordinator identity detection")
 	summary := fs.String("summary", "", "legacy alias for the stable campaign description")
 	status := fs.String("status", "", "live campaign status escape hatch")
-	// --repo sets the note row's repo column so repo-scoped queries can match
-	// notes by repository without scanning unrelated repos.
+	// --repo records which repository the note is about. Repo-filtered reads
+	// use it, and hubNoteVisible decides by it whether a remote role may read
+	// the note.
 	repo := fs.String("repo", "", "repo binding recorded on the note row, as owner/repo")
 	jsonOutput := fs.Bool("json", false, "print the stored note as JSON")
 	if helpRequested(args) {

@@ -292,17 +292,81 @@ func (f deferralNoticeFixture) reached() int {
 	return len(rows)
 }
 
+// Seats that never finish waking use one slot each; after that the seats that
+// were not started yet always go first, or ten such seats would take every
+// slot of a host short of memory.
+func TestSeatsThatNeverWakeDoNotTakeEverySlot(t *testing.T) {
+	f, loop, seats := massMailFixture(t, 14, 90)
+	start := f.sendToAll(seats, "one text", false)
+	stuck := map[string]bool{}
+	for index := range 11 {
+		stuck[fmt.Sprintf("w2:p%d", index+1)] = true
+	}
+	tries := map[string]int{}
+	f.wake.onPrompt = func() error {
+		if !stuck[f.wake.pane] {
+			return nil
+		}
+		tries[f.wake.pane]++
+		return &cockpit.NotificationDeferred{Reason: cockpit.NotificationRecipientWaking}
+	}
+	// The healthy seats are blocked on the first pass, so they count as tried
+	// like the stuck ones and sort behind them.
+	for _, seat := range seats[11:] {
+		f.snapshot.States[seat] = org.RoleLiveState{State: org.StateBlocked}
+	}
+	for minute := range 15 {
+		loop.tick(context.Background(), start.Add(time.Duration(minute)*massMailPressureInterval))
+		for _, seat := range seats[11:] {
+			f.snapshot.States[seat] = org.RoleLiveState{State: org.StateIdle}
+		}
+	}
+	if got := f.reached(); got != 3 {
+		t.Fatalf("%d healthy seats have the mail, want 3", got)
+	}
+	// A stuck seat is still tried again once nobody else waits.
+	before := tries["w2:p11"]
+	for minute := 15; minute < 60; minute++ {
+		loop.tick(context.Background(), start.Add(time.Duration(minute)*massMailPressureInterval))
+	}
+	if tries["w2:p11"] <= before {
+		t.Fatalf("the last stuck seat was not tried again: %v", tries)
+	}
+}
+
 func TestStaleReportLeavesPacedMassMailOut(t *testing.T) {
-	f, _, seats := massMailFixture(t, 9, 90)
-	at := f.sendToAll(seats, "one text", false)
 	const threshold = 30 * time.Minute
-	for wait, want := range map[time.Duration]int{8*time.Minute + threshold: 0, 10*time.Minute + threshold: 9} {
-		report, err := loadStaleNotificationReport(context.Background(), f.store, threshold, fyiWait, at.Add(wait))
+	total := func(f deferralNoticeFixture, at time.Time) int {
+		t.Helper()
+		report, err := loadStaleNotificationReport(context.Background(), f.store, threshold, fyiWait, at)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if report.Total != want {
-			t.Fatalf("after %s: %d stale notifications, want %d", wait, report.Total, want)
+		return report.Total
+	}
+	f, _, seats := massMailFixture(t, 9, 90)
+	at := f.sendToAll(seats, "one text", false)
+	// One seat was tried while it was blocked, and waits for its slot since.
+	pending, err := f.store.ListWakeOutboxObligations(context.Background(), at)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.store.DeferMessageNotifications(context.Background(), []int64{pending.Pending[0].ID}, "state blocked"); err != nil {
+		t.Fatal(err)
+	}
+	for wait, want := range map[time.Duration]int{8 * time.Minute: 0, 10 * time.Minute: 9} {
+		if got := total(f, at.Add(wait+threshold)); got != want {
+			t.Fatalf("after %s: %d stale notifications, want %d", wait, got, want)
+		}
+	}
+
+	fyi, _, seats := massMailFixture(t, 9, 90)
+	for _, seat := range seats {
+		_, at = fyi.sendViaCLI("owner", seat, "one report", "--fyi")
+	}
+	for wait, want := range map[time.Duration]int{8 * time.Minute: 0, 10 * time.Minute: 9} {
+		if got := total(fyi, at.Add(fyiWait+overdueFYIWait+wait+threshold)); got != want {
+			t.Fatalf("--fyi after %s: %d stale notifications, want %d", wait, got, want)
 		}
 	}
 }
