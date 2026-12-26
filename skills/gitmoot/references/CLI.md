@@ -1518,7 +1518,7 @@ Usage of review watch:
   -json
     	print final run and events as JSON
   -log-path string
-    	transcript log path override
+    	transcript log path override, such as a compressed log (LOG.zst) you unpacked with zstd -dc
   -poll duration
     	poll interval (default 1s)
   -runtime string
@@ -1991,7 +1991,7 @@ Usage of run transcript:
   -home string
     	home directory to use instead of the current user's home
   -log-path string
-    	transcript log path override
+    	transcript log path override, such as a compressed log (LOG.zst) you unpacked with zstd -dc
   -output string
     	write export to this file instead of stdout
   -runtime string
@@ -2011,7 +2011,7 @@ Usage of run watch:
   -json
     	print final run and events as JSON
   -log-path string
-    	transcript log path override
+    	transcript log path override, such as a compressed log (LOG.zst) you unpacked with zstd -dc
   -poll duration
     	poll interval (default 1s)
   -runtime string

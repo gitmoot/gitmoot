@@ -68,3 +68,15 @@ func ResolveJobLogPath(logsDir, jobID string) string {
 	}
 	return canonical
 }
+
+// CompressedJobLogPath returns the compressed copy the operator kept in place
+// of a job's log to save disk space (LOG.zst). Gitmoot neither writes nor reads
+// it, and retention leaves it alone; a command that misses the log names it.
+func CompressedJobLogPath(logsDir, jobID string) (string, bool) {
+	for _, path := range []string{JobLogPath(logsDir, jobID), LegacyJobLogPath(logsDir, jobID)} {
+		if info, err := os.Lstat(path + ".zst"); err == nil && info.Mode().IsRegular() {
+			return path + ".zst", true
+		}
+	}
+	return "", false
+}

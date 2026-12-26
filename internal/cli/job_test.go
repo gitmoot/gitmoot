@@ -399,6 +399,41 @@ func TestRunJobTranscriptRequiresMarkdownAndRetainedLog(t *testing.T) {
 	}
 }
 
+// A log kept compressed is not reported as missing: every command that would
+// read it names the file and how to unpack it.
+func TestRunCommandsNameACompressedJobLog(t *testing.T) {
+	for _, id := range []string{"job-packed", "job/packed"} {
+		home := t.TempDir()
+		store := openCLIJobStore(t, home)
+		if err := store.UpsertAgent(context.Background(), db.Agent{Name: "shell-export", Runtime: runtime.ShellRuntime}); err != nil {
+			t.Fatal(err)
+		}
+		seedCLIJob(t, store, db.Job{ID: id, Agent: "shell-export", Type: "ask", State: string(workflow.JobSucceeded), Payload: mustJobPayload(t, workflow.JobPayload{Repo: "owner/repo"})}, "succeeded")
+		store.Close()
+		packed := transcript.JobLogPath(config.PathsForHome(home).Logs, id) + ".zst"
+		if err := os.MkdirAll(filepath.Dir(packed), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(packed, []byte("packed"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		for _, test := range []struct {
+			args []string
+			code int
+			want string
+		}{
+			{[]string{"run", "transcript", id, "--home", home, "--export", "md"}, 1, "zstd -dc " + packed + " > run.log"},
+			{[]string{"run", "watch", id, "--home", home, "--transcript", "--poll", "1ms"}, 0, "zstd -dc " + packed + " > run.log"},
+			{[]string{"run", "transcript", "--all", "--home", home, "--export", "jsonl"}, 0, "skipped 1 compressed logs"},
+		} {
+			var stdout, stderr bytes.Buffer
+			if code := Run(test.args, &stdout, &stderr); code != test.code || !strings.Contains(stderr.String(), test.want) {
+				t.Fatalf("%v: code=%d stderr=%q, want code %d and %q", test.args, code, stderr.String(), test.code, test.want)
+			}
+		}
+	}
+}
+
 func TestRunJobTranscriptJSONLSingleBulkFiltersAndAtomicOutput(t *testing.T) {
 	home := t.TempDir()
 	store := openCLIJobStore(t, home)

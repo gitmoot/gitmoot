@@ -20,6 +20,7 @@ import (
 	"github.com/gitmoot/gitmoot/internal/config"
 	"github.com/gitmoot/gitmoot/internal/db"
 	"github.com/gitmoot/gitmoot/internal/evidence"
+	"github.com/gitmoot/gitmoot/internal/shellquote"
 	"github.com/gitmoot/gitmoot/internal/transcript"
 	"github.com/gitmoot/gitmoot/internal/workflow"
 )
@@ -552,7 +553,7 @@ func watchRun(args []string, stdout, stderr io.Writer, command, onlyType string)
 	poll := fs.Duration("poll", time.Second, "poll interval")
 	jsonOutput := fs.Bool("json", false, "print final run and events as JSON")
 	transcriptOutput := fs.Bool("transcript", false, "render the retained runtime log as a human-readable transcript")
-	logPath := fs.String("log-path", "", "transcript log path override")
+	logPath := fs.String("log-path", "", "transcript log path override, such as a compressed log (LOG.zst) you unpacked with zstd -dc")
 	runtimeName := fs.String("runtime", "", "runtime used to render the transcript")
 	jobID, ok := parseSingleJobID(fs, args, stderr, command)
 	if !ok {
@@ -733,6 +734,9 @@ func runJobTranscriptWatch(jobID, home, requestedLogPath, requestedRuntime strin
 		logPath = transcript.ResolveJobLogPath(paths.Logs, jobID)
 		if _, err := os.Stat(logPath); err != nil {
 			if errors.Is(err, os.ErrNotExist) {
+				if packed, ok := transcript.CompressedJobLogPath(paths.Logs, jobID); ok {
+					fmt.Fprintln(stderr, compressedLogHint(packed))
+				}
 				fmt.Fprintln(stdout, "transcript unavailable; showing run events")
 				return runJobEventWatch(jobID, home, poll, false, command, onlyType, stdout, stderr)
 			}
@@ -822,7 +826,7 @@ func runJobTranscript(args []string, stdout, stderr io.Writer) int {
 	home := fs.String("home", "", "home directory to use instead of the current user's home")
 	exportFormat := fs.String("export", "", "export format (md or jsonl)")
 	outputPath := fs.String("output", "", "write export to this file instead of stdout")
-	logPathFlag := fs.String("log-path", "", "transcript log path override")
+	logPathFlag := fs.String("log-path", "", "transcript log path override, such as a compressed log (LOG.zst) you unpacked with zstd -dc")
 	runtimeNameFlag := fs.String("runtime", "", "runtime used to render the transcript")
 	all := fs.Bool("all", false, "export every run matching the bulk filters")
 	stateFilter := fs.String("state", "", "bulk mode: comma-separated run states")
@@ -869,12 +873,12 @@ func runJobTranscript(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
-	var bulkExported, bulkMissing int
+	var bulkExported, bulkMissing, bulkCompressed int
 	render := func(w io.Writer) error {
 		return withStore(*home, func(store *db.Store) error {
 			if *all {
 				var err error
-				bulkExported, bulkMissing, err = exportAllJobTranscripts(context.Background(), store, *home, strings.TrimSpace(*stateFilter), strings.TrimSpace(*sinceValue), w)
+				bulkExported, bulkMissing, bulkCompressed, err = exportAllJobTranscripts(context.Background(), store, *home, strings.TrimSpace(*stateFilter), strings.TrimSpace(*sinceValue), w)
 				return err
 			}
 			return exportOneJobTranscript(context.Background(), store, *home, jobID, format, strings.TrimSpace(*logPathFlag), strings.TrimSpace(*runtimeNameFlag), w)
@@ -893,8 +897,16 @@ func runJobTranscript(args []string, stdout, stderr io.Writer) int {
 	}
 	if *all {
 		fmt.Fprintf(stderr, "run transcript: exported %d runs; skipped %d missing logs\n", bulkExported, bulkMissing)
+		if bulkCompressed > 0 {
+			fmt.Fprintf(stderr, "run transcript: skipped %d compressed logs; export one by its run id to see how to read it\n", bulkCompressed)
+		}
 	}
 	return 0
+}
+
+// compressedLogHint says how to read a job log that is kept compressed.
+func compressedLogHint(packed string) string {
+	return fmt.Sprintf("the log of this run is compressed; to read it, run: zstd -dc %s > run.log, then repeat this command with --log-path run.log", shellquote.Posix(packed))
 }
 
 func exportOneJobTranscript(ctx context.Context, store *db.Store, home, jobID, format, requestedLogPath, requestedRuntime string, w io.Writer) error {
@@ -913,13 +925,14 @@ func exportOneJobTranscript(ctx context.Context, store *db.Store, home, jobID, f
 	if err != nil {
 		return err
 	}
-	logPath := requestedLogPath
+	logPath, packed := requestedLogPath, ""
 	if logPath == "" {
 		paths, err := pathsFromFlag(home)
 		if err != nil {
 			return err
 		}
 		logPath = transcript.ResolveJobLogPath(paths.Logs, job.ID)
+		packed, _ = transcript.CompressedJobLogPath(paths.Logs, job.ID)
 	}
 	translator, err := transcript.NewSnapshotTranslator(runtimeName)
 	if err != nil {
@@ -928,6 +941,9 @@ func exportOneJobTranscript(ctx context.Context, store *db.Store, home, jobID, f
 	events, err := readTranscriptEvents(logPath, translator)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
+			if packed != "" {
+				return errors.New(compressedLogHint(packed))
+			}
 			return fmt.Errorf("transcript log unavailable at %s", logPath)
 		}
 		return err
@@ -942,10 +958,10 @@ func exportOneJobTranscript(ctx context.Context, store *db.Store, home, jobID, f
 	return transcript.ExportJSONL(w, transcriptExportMetadata(job, payload, runtimeName, attempts), events)
 }
 
-func exportAllJobTranscripts(ctx context.Context, store *db.Store, home, stateValue, sinceValue string, w io.Writer) (int, int, error) {
+func exportAllJobTranscripts(ctx context.Context, store *db.Store, home, stateValue, sinceValue string, w io.Writer) (int, int, int, error) {
 	states, err := parseTranscriptStates(stateValue)
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, 0, err
 	}
 	var since time.Time
 	if sinceValue != "" {
@@ -954,13 +970,13 @@ func exportAllJobTranscripts(ctx context.Context, store *db.Store, home, stateVa
 			if err == nil {
 				err = errors.New("must be positive")
 			}
-			return 0, 0, fmt.Errorf("invalid --since %q: %w", sinceValue, err)
+			return 0, 0, 0, fmt.Errorf("invalid --since %q: %w", sinceValue, err)
 		}
 		since = time.Now().UTC().Add(-duration)
 	}
 	jobs, err := store.ListTranscriptJobs(ctx)
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, 0, err
 	}
 	filtered := jobs[:0]
 	for _, job := range jobs {
@@ -984,44 +1000,48 @@ func exportAllJobTranscripts(ctx context.Context, store *db.Store, home, stateVa
 	})
 	paths, err := pathsFromFlag(home)
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, 0, err
 	}
-	exported, missing := 0, 0
+	exported, missing, compressed := 0, 0, 0
 	for _, entry := range filtered {
 		job, err := store.GetJob(ctx, entry.ID)
 		if err != nil {
-			return exported, missing, err
+			return exported, missing, compressed, err
 		}
 		payload, err := daemonJobPayload(job)
 		if err != nil {
-			return exported, missing, err
+			return exported, missing, compressed, err
 		}
 		runtimeName, err := resolveTranscriptRuntime(ctx, store, job, payload, "")
 		if err != nil {
-			return exported, missing, err
+			return exported, missing, compressed, err
 		}
 		translator, err := transcript.NewSnapshotTranslator(runtimeName)
 		if err != nil {
-			return exported, missing, err
+			return exported, missing, compressed, err
 		}
 		events, err := readTranscriptEvents(transcript.ResolveJobLogPath(paths.Logs, job.ID), translator)
 		if errors.Is(err, os.ErrNotExist) {
-			missing++
+			if _, ok := transcript.CompressedJobLogPath(paths.Logs, job.ID); ok {
+				compressed++
+			} else {
+				missing++
+			}
 			continue
 		}
 		if err != nil {
-			return exported, missing, err
+			return exported, missing, compressed, err
 		}
 		attempts, err := transcriptAttemptCount(ctx, store, job.ID)
 		if err != nil {
-			return exported, missing, err
+			return exported, missing, compressed, err
 		}
 		if err := transcript.ExportJSONL(w, transcriptExportMetadata(job, payload, runtimeName, attempts), events); err != nil {
-			return exported, missing, err
+			return exported, missing, compressed, err
 		}
 		exported++
 	}
-	return exported, missing, nil
+	return exported, missing, compressed, nil
 }
 
 func parseTranscriptStates(value string) (map[string]bool, error) {
