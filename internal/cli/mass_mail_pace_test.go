@@ -4,10 +4,12 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"os"
 	"testing"
 	"time"
 
 	"github.com/gitmoot/gitmoot/internal/cockpit"
+	"github.com/gitmoot/gitmoot/internal/config"
 	"github.com/gitmoot/gitmoot/internal/db"
 	"github.com/gitmoot/gitmoot/internal/org"
 )
@@ -186,6 +188,98 @@ func TestSeatThatPutsItsMailOffDoesNotKeepOthersWaiting(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestBusyHostHoldsOrdinaryMailToRestingSeats(t *testing.T) {
+	setup := func(t *testing.T, working int) (deferralNoticeFixture, *replyWakeDrainLoop, []string) {
+		f, loop, seats := massMailFixture(t, 6, 0)
+		f.setMaxWorkingAgents(2)
+		for index := range working {
+			f.snapshot.States[seats[3+index]] = org.RoleLiveState{State: org.StateWorking}
+		}
+		return f, loop, seats
+	}
+	send := func(f deferralNoticeFixture, seats []string) time.Time {
+		var last time.Time
+		for _, seat := range seats {
+			last = f.sendToAll([]string{seat}, "text for "+seat, false)
+		}
+		return last
+	}
+	t.Run("at the limit nothing waits", func(t *testing.T) {
+		f, loop, seats := setup(t, 2)
+		loop.tick(context.Background(), send(f, seats[:3]))
+		requireWakes(t, f, "at once", 3)
+	})
+	t.Run("one after the other when it calms down", func(t *testing.T) {
+		f, loop, seats := setup(t, 3)
+		start := send(f, seats[:3])
+		loop.tick(context.Background(), start)
+		loop.tick(context.Background(), start.Add(20*time.Minute))
+		requireWakes(t, f, "busy", 0)
+		f.snapshot.States[seats[3]] = org.RoleLiveState{State: org.StateIdle}
+		for index := range 3 {
+			at := start.Add(20*time.Minute + time.Duration(index)*massMailInterval)
+			loop.tick(context.Background(), at)
+			loop.tick(context.Background(), at.Add(massMailInterval-time.Millisecond))
+			requireWakes(t, f, "calm", index+1)
+		}
+		loop.tick(context.Background(), send(f, seats[:2]).Add(time.Hour))
+		requireWakes(t, f, "later mail is ordinary again", 5)
+	})
+	t.Run("after 25 minutes at the latest", func(t *testing.T) {
+		f, loop, seats := setup(t, 3)
+		start := send(f, seats[:2])
+		loop.tick(context.Background(), start.Add(busyHostMaxWait-time.Second))
+		requireWakes(t, f, "before", 0)
+		loop.tick(context.Background(), start.Add(busyHostMaxWait))
+		requireWakes(t, f, "first", 1)
+		loop.tick(context.Background(), start.Add(busyHostMaxWait+massMailInterval))
+		requireWakes(t, f, "second", 2)
+	})
+	t.Run("urgent mail, answers and working seats", func(t *testing.T) {
+		f, loop, seats := setup(t, 3)
+		f.sendToAll(seats[:1], "urgent", true)
+		question, err := f.store.CreateMessage(context.Background(), db.Message{Sender: seats[1], Recipient: "owner", Body: "may I?"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.store.CreateMessage(context.Background(), db.Message{Sender: "owner", Body: "yes", ReplyTo: question.ID}); err != nil {
+			t.Fatal(err)
+		}
+		at := send(f, seats[2:4])
+		before := f.woken(seats)
+		loop.tick(context.Background(), at.Add(replyWakeCoalescingWindow))
+		got := f.woken(seats)
+		if len(before) != 0 || !got[seats[0]] || !got[seats[1]] || got[seats[2]] || !got[seats[3]] {
+			t.Fatalf("woken = %v, want all but %s", got, seats[2])
+		}
+	})
+}
+
+// woken names the seats that got a prompt.
+func (f deferralNoticeFixture) woken(seats []string) map[string]bool {
+	got := map[string]bool{}
+	for _, pane := range f.wake.panes {
+		for index, seat := range seats {
+			if pane == fmt.Sprintf("w2:p%d", index+1) {
+				got[seat] = true
+			}
+		}
+	}
+	return got
+}
+
+func (f deferralNoticeFixture) setMaxWorkingAgents(limit int) {
+	f.t.Helper()
+	path := config.PathsForHome(f.home).ConfigFile
+	content, err := os.ReadFile(path)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	if err := os.WriteFile(path, append(fmt.Appendf(nil, "[org]\nmax_working_agents = %d\n", limit), content...), 0o600); err != nil {
+		f.t.Fatal(err)
+	}
 }
 
 // reached counts the seats whose mail is out of the outbox.

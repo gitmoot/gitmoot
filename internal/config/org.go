@@ -67,6 +67,7 @@ type OrgConfig struct {
 	wakeCoalesceWindowSet  bool
 	fyiMaxWait             time.Duration
 	fyiMaxWaitSet          bool
+	maxWorkingAgents       int
 	roles                  map[string]OrgRole
 }
 
@@ -155,6 +156,10 @@ func (c OrgConfig) FYIMaxWait() time.Duration {
 	}
 	return DefaultFYIMaxWait
 }
+
+// MaxWorkingAgents is [org].max_working_agents: above it, ordinary mail starts
+// no further resting seat on this host. 0 (the default) is no limit.
+func (c OrgConfig) MaxWorkingAgents() int { return c.maxWorkingAgents }
 
 // WakeCoalesceWindowFor is how long routine messages to role wait before they
 // are delivered together as one wake (#3239); 0 delivers them as they come.
@@ -451,6 +456,15 @@ func parseOrgContent(content []byte) (OrgConfig, error) {
 					return OrgConfig{}, fmt.Errorf("org held_wake_watcher %q is not a role name", v)
 				}
 				cfg.heldWakeWatcher = v
+			case "max_working_agents":
+				if cfg.maxWorkingAgents != 0 {
+					return OrgConfig{}, fmt.Errorf("duplicate [org].max_working_agents")
+				}
+				v, err := strconv.Atoi(strings.TrimSpace(value))
+				if err != nil || v < 1 {
+					return OrgConfig{}, fmt.Errorf("org max_working_agents must be a number of at least 1; leave it out for no limit")
+				}
+				cfg.maxWorkingAgents = v
 			case "fyi_max_wait":
 				if seenFYIMaxWait {
 					return OrgConfig{}, fmt.Errorf("duplicate [org].fyi_max_wait")

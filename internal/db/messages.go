@@ -211,6 +211,15 @@ func (s *Store) GetMessage(ctx context.Context, id int64, role string) (Message,
 	return scanMessage(s.db.QueryRowContext(ctx, messageSelect+` WHERE m.id=? AND (m.sender=? OR m.recipient=?)`, id, role, role))
 }
 
+// MessageAnswersRecipient reports whether message id replies to a message its
+// recipient sent.
+func (s *Store) MessageAnswersRecipient(ctx context.Context, id int64) (bool, error) {
+	var answers bool
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM messages m JOIN messages asked ON asked.id=m.reply_to
+		WHERE m.id=? AND asked.sender=m.recipient)`, id).Scan(&answers)
+	return answers, err
+}
+
 // CountMessageRecipients is how many roles got the text of message id from its
 // sender. It looks only at messages stored near it, which is where the copies
 // of one mail to many are, so it stays cheap on a large table.

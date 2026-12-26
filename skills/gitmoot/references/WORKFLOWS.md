@@ -818,6 +818,21 @@ directives are never slowed. If nobody has to act at once, use `--fyi` instead:
 once such mail reaches its limit it starts at most one resting seat a minute,
 and only while `some avg60` is 10 or less, or 12 hours after the limit.
 
+### Mail while the host is busy
+
+```toml
+[org]
+max_working_agents = 25   # default: no limit
+```
+
+While more agents than this are working on the daemon's host, ordinary mail
+starts no further resting seat. The seats are started one after the other when
+the number falls, and after 25 minutes in any case. `--urgent` mail, directives,
+blockers, verdicts, notices from `@system`, mail to a working seat and the reply
+to a message the recipient sent are never held. Held mail is in the inbox as
+usual. An older gitmoot refuses a config with this key, so set it only once the
+daemon and the dashboard both know it.
+
 ### Mail that needs no answer (`--fyi`)
 
 ```sh
