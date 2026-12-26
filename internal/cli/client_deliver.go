@@ -53,8 +53,9 @@ func runClient(args []string, stdout, stderr io.Writer) int {
 	if err := fs.Parse(args[1:]); err != nil {
 		return 2
 	}
-	if fs.NArg() != 0 || *interval < time.Second || *maxAge < 0 || (*maxAge > 0 && *maxAge < time.Second) {
-		fmt.Fprintln(stderr, "client deliver: unexpected argument, --interval below 1s, or --max-age neither 0 nor at least 1s")
+	// The hub reports a machine that has not asked for hubMailStallAfter.
+	if fs.NArg() != 0 || *interval < time.Second || *interval > hubMailStallAfter/3 || *maxAge < 0 || (*maxAge > 0 && *maxAge < time.Second) {
+		fmt.Fprintln(stderr, "client deliver: unexpected argument, --interval not between 1s and 5m, or --max-age neither 0 nor at least 1s")
 		return 2
 	}
 	client, cfg, ok, err := hubClientFor(*home)

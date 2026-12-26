@@ -2,6 +2,7 @@ package db
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"sort"
@@ -23,6 +24,17 @@ func (s *Store) DeferMessageNotifications(ctx context.Context, ids []int64, reas
 		}
 	}
 	return tx.Commit()
+}
+
+// insertSystemMessageTx sends recipient an inbox message from gitmoot itself.
+func insertSystemMessageTx(ctx context.Context, tx *sql.Tx, recipient, body string) error {
+	message := Message{Sender: MessageSystemSender, Recipient: recipient, Body: body, Kind: "message", SourceKind: WakeOutboxSourceWorkflowNote}
+	_, err := insertWorkflowNoteTx(ctx, tx, WorkflowNote{
+		Author:          MessageSystemSender,
+		Body:            fmt.Sprintf("[message from=%s to=%s]\n%s", MessageSystemSender, recipient, body),
+		AddressedTarget: recipient, Inbox: &message,
+	})
+	return err
 }
 
 // MessageDeferralNotice is the notice one held wake row owes (#2574, #3136).
@@ -83,12 +95,7 @@ WHERE id = ? AND state = 'pending' AND deferral_notice_at = ''
 		if out.to == "" {
 			continue
 		}
-		message := Message{Sender: MessageSystemSender, Recipient: out.to, Body: out.body, Kind: "message", SourceKind: WakeOutboxSourceWorkflowNote}
-		if _, err := insertWorkflowNoteTx(ctx, tx, WorkflowNote{
-			Author:          MessageSystemSender,
-			Body:            fmt.Sprintf("[message from=%s to=%s]\n%s", MessageSystemSender, out.to, out.body),
-			AddressedTarget: out.to, Inbox: &message,
-		}); err != nil {
+		if err := insertSystemMessageTx(ctx, tx, out.to, out.body); err != nil {
 			return false, err
 		}
 	}
@@ -155,12 +162,7 @@ WHERE id = ? AND state = 'pending' AND deferral_notice_at = ''
 	if strings.TrimSpace(text) == "" {
 		return false, errors.New("seat wake stall notice body is empty")
 	}
-	message := Message{Sender: MessageSystemSender, Recipient: parent, Body: text, Kind: "message", SourceKind: WakeOutboxSourceWorkflowNote}
-	if _, err := insertWorkflowNoteTx(ctx, tx, WorkflowNote{
-		Author:          MessageSystemSender,
-		Body:            fmt.Sprintf("[message from=%s to=%s]\n%s", MessageSystemSender, parent, text),
-		AddressedTarget: parent, Inbox: &message,
-	}); err != nil {
+	if err := insertSystemMessageTx(ctx, tx, parent, text); err != nil {
 		return false, err
 	}
 	return true, tx.Commit()
@@ -261,12 +263,7 @@ WHERE w.id=? ORDER BY m.id LIMIT 1`, id).Scan(&wake.TargetRole, &wake.MessageID,
 	sort.Strings(senders)
 	for _, sender := range senders {
 		text := body(sender, bySender[sender])
-		message := Message{Sender: MessageSystemSender, Recipient: sender, Body: text, Kind: "message", SourceKind: WakeOutboxSourceWorkflowNote}
-		if _, err := insertWorkflowNoteTx(ctx, tx, WorkflowNote{
-			Author:          MessageSystemSender,
-			Body:            fmt.Sprintf("[message from=%s to=%s]\n%s", MessageSystemSender, sender, text),
-			AddressedTarget: sender, Inbox: &message,
-		}); err != nil {
+		if err := insertSystemMessageTx(ctx, tx, sender, text); err != nil {
 			return nil, err
 		}
 	}

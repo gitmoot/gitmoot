@@ -116,34 +116,6 @@ func (f *hubMailFixture) wantNotices(step string, count int, last ...string) {
 	}
 }
 
-// The case of 26 December: the client asks every ten seconds and the add-on
-// refuses every message (#3347).
-func TestHubMailRefusalIsReportedOncePerMachine(t *testing.T) {
-	f := newHubMailFixture(t)
-	for range 3 {
-		sendTestMessage(t, f.home, "gm-omp-nag", "deimos", "Waiting mail.")
-	}
-	f.finish("deferred", "dialog (no_tui_handle)")
-	f.claimedAt(f.start.Add(14 * time.Minute))
-	f.check(14 * time.Minute)
-	f.wantNotices("after 14 minutes", 0)
-
-	f.claimedAt(f.start.Add(16 * time.Minute))
-	f.check(16 * time.Minute)
-	f.wantNotices("after 16 minutes", 1, "machine m (deimos)", "dialog (no_tui_handle)")
-	f.finish("deferred", "dialog (no_tui_handle)")
-	f.claimedAt(f.start.Add(40 * time.Minute))
-	f.check(40 * time.Minute)
-	f.wantNotices("still refusing", 1)
-
-	f.finish("delivered", "")
-	f.claimedAt(f.start.Add(41 * time.Minute))
-	f.check(41 * time.Minute)
-	f.wantNotices("delivered", 2, "works again")
-	f.check(42 * time.Minute)
-	f.wantNotices("over once", 2)
-}
-
 func TestHubMailSilentClientIsReported(t *testing.T) {
 	f := newHubMailFixture(t)
 	f.check(time.Hour)
@@ -172,65 +144,6 @@ func TestHubMailRestartDoesNotEndAReportedSilence(t *testing.T) {
 		noticeStalledHubMail(context.Background(), f.store, f.resolve, f.start.Add(30*time.Minute), f.start.Add(minutes*time.Minute))
 		f.wantNotices(fmt.Sprintf("restarted, minute %d", minutes), 1)
 	}
-}
-
-// A machine reported for refusing and then switched off is not well again.
-func TestHubMailRefusingMachineThatGoesSilentStaysReported(t *testing.T) {
-	f := newHubMailFixture(t)
-	sendTestMessage(t, f.home, "gm-omp-nag", "deimos", "Waiting mail.")
-	f.finish("deferred", "dialog")
-	f.claimedAt(f.start.Add(16 * time.Minute))
-	f.check(16 * time.Minute)
-	f.wantNotices("refusing", 1)
-	f.claimedAt(f.start.Add(20 * time.Minute))
-	f.check(2 * time.Hour)
-	f.wantNotices("switched off", 1)
-}
-
-// The minutes before a restart do not count towards a refusal either.
-func TestHubMailRefusalCountsFromTheRestart(t *testing.T) {
-	f := newHubMailFixture(t)
-	sendTestMessage(t, f.home, "gm-omp-nag", "deimos", "Waiting mail.")
-	f.finish("deferred", "dialog")
-	f.claimedAt(f.start.Add(time.Hour))
-	restart := f.start.Add(time.Hour)
-	noticeStalledHubMail(context.Background(), f.store, f.resolve, restart, restart.Add(5*time.Minute))
-	f.wantNotices("just restarted", 0)
-}
-
-// A message held for the operator neither starts a refusal nor ends one.
-func TestHubMailHeldForTheOperatorIsNeutral(t *testing.T) {
-	for _, reason := range []string{"operator_active (recent_key)", "draft", "busy"} {
-		for before, want := range map[string]int{"": 0, "dialog": 1} {
-			f := newHubMailFixture(t)
-			sendTestMessage(t, f.home, "gm-omp-nag", "deimos", "Waiting mail.")
-			if before != "" {
-				f.finish("deferred", before)
-			}
-			f.finish("deferred", reason)
-			f.claimedAt(f.start.Add(30 * time.Minute))
-			f.check(30 * time.Minute)
-			f.wantNotices(before+" then "+reason, want)
-		}
-	}
-}
-
-// Nothing left to deliver ends a refusal, for example when the mail was
-// resolved or read elsewhere.
-func TestHubMailEmptyClaimEndsARefusal(t *testing.T) {
-	f := newHubMailFixture(t)
-	id := sendTestMessage(t, f.home, "gm-omp-nag", "deimos", "Waiting mail.")
-	f.finish("deferred", "dialog")
-	row := wakeOutboxIDForMessage(t, f.home, "deimos", id)
-	if _, err := f.store.SupersedePendingWakeRows(context.Background(), "deimos", []int64{row}, "read", time.Now()); err != nil {
-		t.Fatal(err)
-	}
-	if claimed := hubOMPClaim(t, f.client, f.base); len(claimed) != 0 {
-		t.Fatalf("claimed = %+v", claimed)
-	}
-	f.claimedAt(f.start.Add(30 * time.Minute))
-	f.check(30 * time.Minute)
-	f.wantNotices("nothing to deliver", 0)
 }
 
 // The daemon's own pass must not replace the client's reason, in the row or in
@@ -265,7 +178,7 @@ func TestDaemonPassKeepsTheRemoteClientsReason(t *testing.T) {
 	}
 	// A client that stopped asking no longer explains why the message waits.
 	pass = &replyWakeDrainPass{store: f.store, rows: rows, deferredReasons: map[int64]string{}}
-	if err := pass.deferRows(ctx, "deimos", []int64{refused}, cockpit.NotificationRemotePending, time.Now().Add(6*time.Minute)); err != nil {
+	if err := pass.deferRows(ctx, "deimos", []int64{refused}, cockpit.NotificationRemotePending, time.Now().Add(16*time.Minute)); err != nil {
 		t.Fatal(err)
 	}
 	if pass.deferredReasons[refused] != cockpit.NotificationRemotePending {
@@ -301,27 +214,120 @@ func TestHubMailNoticeSkipsTheMachinesOwnRoles(t *testing.T) {
 	}
 }
 
-// A refusal that goes on keeps its start, with the latest reason; otherwise a
-// client that asks every ten seconds would never have refused for 15 minutes.
-func TestHubMailRefusalKeepsItsStart(t *testing.T) {
+// refusedFor stands for a client that asks and refuses every five minutes from
+// one minute to another.
+func (f *hubMailFixture) refusedFor(from, to int) {
+	f.t.Helper()
+	for minute := from; minute <= to; minute += 5 {
+		at := f.start.Add(time.Duration(minute) * time.Minute)
+		f.claimedAt(at)
+		machines, err := f.store.ListHubMailMachines(context.Background())
+		if err != nil {
+			f.t.Fatal(err)
+		}
+		if err := f.store.RecordHubMailRefusal(context.Background(), machines[0].ID, "deimos", "dialog (no_tui_handle)", at.UTC(), hubMailStallAfter); err != nil {
+			f.t.Fatal(err)
+		}
+	}
+}
+
+func (f *hubMailFixture) checkAsking(minute int) {
+	f.t.Helper()
+	at := time.Duration(minute) * time.Minute
+	f.claimedAt(f.start.Add(at))
+	f.check(at)
+}
+
+// The case of 26 December: the client asks and the add-on refuses every
+// message (#3347). Only a delivery ends the report, not that nothing waits.
+func TestHubMailRefusalIsReportedOncePerMachine(t *testing.T) {
 	f := newHubMailFixture(t)
-	ctx := context.Background()
 	hubOMPClaim(t, f.client, f.base)
-	first := f.start.Add(time.Minute)
-	for index, reason := range []string{"dialog", "dialog", "unavailable"} {
-		machines, err := f.store.ListHubMailMachines(ctx)
+	f.refusedFor(0, 15)
+	f.check(15 * time.Minute)
+	f.wantNotices("after 15 minutes", 0)
+	f.refusedFor(20, 20)
+	f.check(20 * time.Minute)
+	f.wantNotices("after 20 minutes", 1, "machine m (deimos)", "dialog (no_tui_handle)")
+	f.refusedFor(25, 60)
+	f.check(60 * time.Minute)
+	f.wantNotices("still refusing", 1)
+
+	if claimed := hubOMPClaim(t, f.client, f.base); len(claimed) != 0 {
+		t.Fatalf("claimed = %+v", claimed)
+	}
+	f.checkAsking(90)
+	f.wantNotices("nothing waits", 1)
+	f.check(3 * time.Hour)
+	f.wantNotices("switched off", 1)
+	f.refusedFor(200, 200)
+	f.checkAsking(220)
+	f.wantNotices("back, and refuses again", 1)
+
+	sendTestMessage(t, f.home, "gm-omp-nag", "deimos", "Waiting mail.")
+	f.finish("delivered", "")
+	f.checkAsking(221)
+	f.wantNotices("delivered", 2, "works again")
+	f.checkAsking(222)
+	f.wantNotices("over once", 2)
+}
+
+// The endpoint counts a refusal, but not mail held for the operator, and a
+// delivery ends the run.
+func TestHubMailOutcomesThatCount(t *testing.T) {
+	f := newHubMailFixture(t)
+	role := func() db.HubMailRole {
+		machines, err := f.store.ListHubMailMachines(context.Background())
 		if err != nil || len(machines) != 1 {
 			t.Fatalf("machines = %+v, %v", machines, err)
 		}
-		if err := f.store.SetHubMailRefusal(ctx, machines[0].ID, "deimos", reason, first.Add(time.Duration(index)*time.Minute)); err != nil {
-			t.Fatal(err)
+		return machines[0].Roles[0]
+	}
+	sendTestMessage(t, f.home, "gm-omp-nag", "deimos", "Waiting mail.")
+	for _, reason := range []string{"operator_active (recent_key)", "draft", "busy"} {
+		if f.finish("deferred", reason); !role().RefusingSince.IsZero() {
+			t.Fatalf("%q counted as a refusal", reason)
 		}
 	}
-	machines, err := f.store.ListHubMailMachines(ctx)
-	if err != nil {
-		t.Fatal(err)
+	f.finish("deferred", "dialog")
+	first := role()
+	if first.RefusingSince.IsZero() || first.RefusingReason != "dialog" {
+		t.Fatalf("after a refusal: %+v", first)
 	}
-	if role := machines[0].Roles[0]; !role.RefusingSince.Equal(first) || role.RefusingReason != "unavailable" {
-		t.Fatalf("role = %+v, want since %s", role, first)
+	if f.finish("deferred", "busy"); role().RefusedAt != first.RefusedAt {
+		t.Fatalf("held mail changed the run: %+v", role())
+	}
+	f.finish("deferred", "unavailable")
+	if again := role(); again.RefusingSince != first.RefusingSince || !again.RefusedAt.After(first.RefusedAt) || again.RefusingReason != "unavailable" {
+		t.Fatalf("second refusal: %+v after %+v", again, first)
+	}
+	if f.finish("delivered", ""); !role().RefusingSince.IsZero() || !role().RefusedAt.IsZero() {
+		t.Fatalf("after a delivery: %+v", role())
+	}
+}
+
+// One refusal proves nothing about the time after it, whether the operator
+// then held the mail, nothing was offered, the machine slept or the hub was down.
+func TestHubMailSingleRefusalsAreNoStall(t *testing.T) {
+	f := newHubMailFixture(t)
+	hubOMPClaim(t, f.client, f.base)
+	f.refusedFor(0, 0)
+	f.checkAsking(30)
+	f.wantNotices("one refusal", 0)
+	f.refusedFor(31, 31)
+	f.check(31 * time.Minute)
+	f.wantNotices("another half an hour later", 0)
+	f.refusedFor(36, 46)
+	f.check(46 * time.Minute)
+	f.wantNotices("15 minutes of refusals", 0)
+	f.refusedFor(47, 47)
+	f.check(47 * time.Minute)
+	f.wantNotices("16 minutes of refusals", 1)
+}
+
+func TestClientDeliverRefusesAnIntervalTheHubWouldReport(t *testing.T) {
+	var stdout, stderr strings.Builder
+	if code := runClient([]string{"deliver", "--interval", "6m", "--home", t.TempDir()}, &stdout, &stderr); code != 2 || !strings.Contains(stderr.String(), "5m") {
+		t.Fatalf("exit %d, stderr %q", code, stderr.String())
 	}
 }

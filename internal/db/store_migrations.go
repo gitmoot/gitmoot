@@ -3715,6 +3715,7 @@ ALTER TABLE messages ADD COLUMN fyi INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE hub_machines ADD COLUMN mail_stall_reported_at TEXT NOT NULL DEFAULT '';
 ALTER TABLE hub_machine_roles ADD COLUMN mail_claimed_at TEXT NOT NULL DEFAULT '';
 ALTER TABLE hub_machine_roles ADD COLUMN mail_refusing_since TEXT NOT NULL DEFAULT '';
+ALTER TABLE hub_machine_roles ADD COLUMN mail_refused_at TEXT NOT NULL DEFAULT '';
 ALTER TABLE hub_machine_roles ADD COLUMN mail_refusing_reason TEXT NOT NULL DEFAULT '';
 	`,
 }

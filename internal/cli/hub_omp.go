@@ -144,10 +144,6 @@ func registerHubOMPEndpoints(handle func(string, hubHandler), store *db.Store) {
 			}
 		}
 		if len(candidates) == 0 {
-			// Nothing to deliver is no refusal.
-			if err := store.SetHubMailRefusal(ctx, caller.Machine.ID, caller.Role, "", now); err != nil {
-				return http.StatusInternalServerError, nil, fmt.Errorf("record mail state: %w", err)
-			}
 			return http.StatusOK, map[string]any{"claimed": []hubOMPClaimed{}, "retired": retired, "more": more, "warnings": hubWarnings(warnings)}, nil
 		}
 		batches := hubOMPClaimBatches(candidates, routine)
@@ -203,15 +199,12 @@ func registerHubOMPEndpoints(handle func(string, hubHandler), store *db.Store) {
 		if !delivered && input.Outcome != "deferred" {
 			return http.StatusBadRequest, nil, errors.New(`outcome must be "delivered" or "deferred"; an uncertain receipt is not reported`)
 		}
-		detail, refusal := hubOMPReceiptPrefix+caller.Machine.Name, ""
-		held := false
+		detail, reason := hubOMPReceiptPrefix+caller.Machine.Name, ""
 		if !delivered {
-			reason := strings.TrimSpace(input.Reason)
-			if reason == "" {
+			if reason = strings.TrimSpace(input.Reason); reason == "" {
 				return http.StatusBadRequest, nil, errors.New("a deferred outcome needs the add-on's reason")
 			}
 			detail = db.RemoteClientReasonPrefix + caller.Machine.Name + ": " + reason
-			refusal, held = reason, cockpit.OMPHeldForOperator(reason)
 		}
 		now := time.Now().UTC()
 		if err := store.RecordHubWrite(ctx, caller.Machine.ID, caller.Role, "notifications.omp."+input.Outcome, fmt.Sprintf("%d@%s", input.ID, input.Attempt), now); err != nil {
@@ -226,13 +219,16 @@ func registerHubOMPEndpoints(handle func(string, hubHandler), store *db.Store) {
 		if err != nil {
 			return http.StatusInternalServerError, nil, fmt.Errorf("finish notification %d: %w", input.ID, err)
 		}
-		// A message held for the operator neither starts nor ends a refusal.
-		// The outcome is recorded; a failure here only delays the machine's
-		// stall notice, so it does not fail the request.
-		if !held {
-			if err := store.SetHubMailRefusal(ctx, caller.Machine.ID, caller.Role, refusal, now); err != nil {
-				slog.Warn("record mail refusal", "machine", caller.Machine.Name, "error", err)
-			}
+		// A message held for the operator is neither a delivery nor a refusal.
+		var healthErr error
+		if delivered {
+			healthErr = store.EndHubMailRefusal(ctx, caller.Machine.ID, caller.Role)
+		} else if !cockpit.OMPHeldForOperator(reason) {
+			healthErr = store.RecordHubMailRefusal(ctx, caller.Machine.ID, caller.Role, reason, now, hubMailStallAfter)
+		}
+		if healthErr != nil {
+			// The outcome itself is recorded; only the machine's notice waits.
+			slog.Warn("record mail health", "machine", caller.Machine.Name, "error", healthErr)
 		}
 		if row, ok := inFlight.take(input.ID); ok && delivered {
 			var warnings bytes.Buffer

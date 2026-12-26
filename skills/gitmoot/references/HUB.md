@@ -204,10 +204,12 @@ Each pass claims the role's pending mail on the hub, hands it to the add-on of
 
 A machine whose client has not asked for mail for 15 minutes, or has handed
 every message back for 15 minutes, is reported once to the parents of its roles
-and to `[org] held_wake_watcher`, and once more when it works again. Mail that
-waits because the operator is typing, has a draft, or a turn is running is not
-a refusal. A waiting message shows the client's own reason while the client
-keeps asking.
+and to `[org] held_wake_watcher`, and once more when it works again; after
+refusals that takes a delivered message. Mail that waits because the operator
+is typing, has a draft, or a turn is running is not a refusal. A waiting
+message shows the client's own reason while the client keeps asking.
+`--interval` is at most 5 minutes; a timer that runs `--once` has to run more
+often than every 15 minutes, or the machine is reported.
 
 Mail that has waited longer than `--max-age` (24h by default) is not
 delivered. A client that was down for a long time therefore doesn't push a

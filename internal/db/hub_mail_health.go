@@ -59,9 +59,10 @@ type HubMailRole struct {
 	Role string
 	// LastClaimAt is when the client last asked for mail; zero when never.
 	LastClaimAt time.Time
-	// RefusingSince is when it began to hand every message back; a delivery or
-	// nothing left to deliver ends it.
+	// RefusingSince and RefusedAt are the first and the last refusal of the
+	// current run, zero when the last outcome was a delivery.
 	RefusingSince  time.Time
+	RefusedAt      time.Time
 	RefusingReason string
 }
 
@@ -92,26 +93,49 @@ func (s *Store) RecordHubMailClaim(ctx context.Context, machineID int64, role st
 	return tx.Commit()
 }
 
-// SetHubMailRefusal records that a client refuses the mail it asked for, with
-// its reason, or with an empty reason that it does not. The start of an
-// ongoing refusal is kept.
-func (s *Store) SetHubMailRefusal(ctx context.Context, machineID int64, role, reason string, now time.Time) error {
-	if reason == "" {
-		_, err := s.db.ExecContext(ctx, `UPDATE hub_machine_roles SET mail_refusing_since = '', mail_refusing_reason = ''
-			WHERE machine_id = ? AND lower(role) = lower(?) AND mail_refusing_since != ''`, machineID, role)
+// RecordHubMailRefusal records that a client handed a message back, and why.
+// Refusals form one run while no more than gap lies between them; a run that
+// already lasted longer than gap is kept until a delivery ends it.
+func (s *Store) RecordHubMailRefusal(ctx context.Context, machineID int64, role, reason string, now time.Time, gap time.Duration) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
 		return err
 	}
-	_, err := s.db.ExecContext(ctx, `UPDATE hub_machine_roles
-		SET mail_refusing_since = CASE mail_refusing_since WHEN '' THEN ? ELSE mail_refusing_since END, mail_refusing_reason = ?
-		WHERE machine_id = ? AND lower(role) = lower(?) AND (mail_refusing_since = '' OR mail_refusing_reason != ?)`,
-		formatWorkspaceTime(now), reason, machineID, role, reason)
+	defer tx.Rollback()
+	var sinceText, lastText string
+	if err := tx.QueryRowContext(ctx, `SELECT mail_refusing_since, mail_refused_at FROM hub_machine_roles WHERE machine_id = ? AND lower(role) = lower(?)`,
+		machineID, role).Scan(&sinceText, &lastText); err != nil {
+		return err
+	}
+	since, err := parseWorkspaceTime(sinceText)
+	if err != nil {
+		return err
+	}
+	last, err := parseWorkspaceTime(lastText)
+	if err != nil {
+		return err
+	}
+	if since.IsZero() || (now.Sub(last) > gap && last.Sub(since) <= gap) {
+		since = now
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE hub_machine_roles SET mail_refusing_since = ?, mail_refused_at = ?, mail_refusing_reason = ?
+		WHERE machine_id = ? AND lower(role) = lower(?)`, formatWorkspaceTime(since), formatWorkspaceTime(now), reason, machineID, role); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// EndHubMailRefusal records that a client delivered a message.
+func (s *Store) EndHubMailRefusal(ctx context.Context, machineID int64, role string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE hub_machine_roles SET mail_refusing_since = '', mail_refused_at = '', mail_refusing_reason = ''
+		WHERE machine_id = ? AND lower(role) = lower(?) AND mail_refusing_since != ''`, machineID, role)
 	return err
 }
 
 // ListHubMailMachines returns the unrevoked machines whose client has asked
 // for mail, with the roles it asked for.
 func (s *Store) ListHubMailMachines(ctx context.Context) ([]HubMailMachine, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT m.id, m.name, m.mail_stall_reported_at, r.role, r.mail_claimed_at, r.mail_refusing_since, r.mail_refusing_reason
+	rows, err := s.db.QueryContext(ctx, `SELECT m.id, m.name, m.mail_stall_reported_at, r.role, r.mail_claimed_at, r.mail_refusing_since, r.mail_refused_at, r.mail_refusing_reason
 		FROM hub_machines m JOIN hub_machine_roles r ON r.machine_id = m.id
 		WHERE m.revoked_at = '' AND r.mail_claimed_at != '' ORDER BY m.id, r.role`)
 	if err != nil {
@@ -122,14 +146,17 @@ func (s *Store) ListHubMailMachines(ctx context.Context) ([]HubMailMachine, erro
 	for rows.Next() {
 		var machine HubMailMachine
 		var role HubMailRole
-		var reported, claimed, refusing string
-		if err := rows.Scan(&machine.ID, &machine.Name, &reported, &role.Role, &claimed, &refusing, &role.RefusingReason); err != nil {
+		var reported, claimed, refusing, refused string
+		if err := rows.Scan(&machine.ID, &machine.Name, &reported, &role.Role, &claimed, &refusing, &refused, &role.RefusingReason); err != nil {
 			return nil, err
 		}
 		if role.LastClaimAt, err = parseWorkspaceTime(claimed); err != nil {
 			return nil, fmt.Errorf("hub machine %s: %w", machine.Name, err)
 		}
 		if role.RefusingSince, err = parseWorkspaceTime(refusing); err != nil {
+			return nil, fmt.Errorf("hub machine %s: %w", machine.Name, err)
+		}
+		if role.RefusedAt, err = parseWorkspaceTime(refused); err != nil {
 			return nil, fmt.Errorf("hub machine %s: %w", machine.Name, err)
 		}
 		machine.Reported = reported != ""
@@ -172,12 +199,7 @@ func (s *Store) SendHubMailNotice(ctx context.Context, machineID int64, stalled 
 			return err
 		}
 		for _, recipient := range recipients {
-			message := Message{Sender: MessageSystemSender, Recipient: recipient, Body: body, Kind: "message", SourceKind: WakeOutboxSourceWorkflowNote}
-			if _, err := insertWorkflowNoteTx(writeCtx, tx, WorkflowNote{
-				Author:          MessageSystemSender,
-				Body:            fmt.Sprintf("[message from=%s to=%s]\n%s", MessageSystemSender, recipient, body),
-				AddressedTarget: recipient, Inbox: &message,
-			}); err != nil {
+			if err := insertSystemMessageTx(writeCtx, tx, recipient, body); err != nil {
 				return err
 			}
 		}

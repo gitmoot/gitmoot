@@ -699,7 +699,7 @@ func (p *replyWakeDrainPass) deferRows(ctx context.Context, recipient string, id
 	var clientReasons map[int64]string
 	if reason == cockpit.NotificationRemotePending {
 		var err error
-		if clientReasons, err = recorder.DeferRemoteNotifications(ctx, keep, reason, now.Add(-remoteClientReasonFresh)); err != nil {
+		if clientReasons, err = recorder.DeferRemoteNotifications(ctx, keep, reason, now.Add(-hubMailStallAfter)); err != nil {
 			return err
 		}
 	} else if err := recorder.DeferMessageNotifications(ctx, keep, reason); err != nil {
