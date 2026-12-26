@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gitmoot/gitmoot/internal/config"
 	"github.com/gitmoot/gitmoot/internal/db"
 )
 
@@ -53,6 +54,7 @@ type herdrAgentListEnvelope struct {
 
 type herdrAgentListEntry struct {
 	Name     string                 `json:"name"`
+	PaneID   string                 `json:"pane_id"`
 	Archived *herdrArchivedBlock    `json:"archived"`
 	Parked   json.RawMessage        `json:"parked_work"`
 	Extra    map[string]interface{} `json:"-"`
@@ -64,26 +66,34 @@ type herdrArchivedBlock struct {
 	Reason string    `json:"reason"`
 }
 
-// parseHerdrArchivedAgents extracts the archived seats from an agent-list
+type herdrArchiveSnapshot struct {
+	archived map[string]orgArchivedObservation
+	parked   map[string]string
+	present  map[string]bool
+	byPaneID map[string]string
+}
+
+// parseHerdrArchiveSnapshot extracts the archived agents from an agent-list
 // read. PRESENCE of the archived block means archived; absence of the block on
 // a PRESENT agent means active (key off the block, never agent_status —
-// herdr-app keeps status `idle` on archived entries by design). The join key
-// is the agent NAME, which matches gitmoot's role name / pane binding.
-// parked_work is kept verbatim. The returned present set carries EVERY agent
-// name in the well-formed list: reconciliation needs it because an agent
-// merely OMITTED from the list is a different fact from one present without
-// the block — omission is not evidence of anything (#1643 review block 1).
-func parseHerdrArchivedAgents(raw []byte, observedAt time.Time) (archived map[string]orgArchivedObservation, parked map[string]string, present map[string]bool, err error) {
+// herdr-app keeps status `idle` on archived entries by design). parked_work is
+// kept verbatim. The returned present set carries EVERY agent name in the
+// well-formed list: omission is not evidence of anything (#1643 review block 1).
+func parseHerdrArchiveSnapshot(raw []byte, observedAt time.Time) (herdrArchiveSnapshot, error) {
 	var envelope herdrAgentListEnvelope
 	if err := json.Unmarshal(raw, &envelope); err != nil {
-		return nil, nil, nil, fmt.Errorf("parse herdr agent list: %w", err)
+		return herdrArchiveSnapshot{}, fmt.Errorf("parse herdr agent list: %w", err)
 	}
 	if envelope.Result.Agents == nil {
-		return nil, nil, nil, fmt.Errorf("herdr agent list returned no agents array; refusing to treat a malformed read as an empty fleet")
+		return herdrArchiveSnapshot{}, fmt.Errorf("herdr agent list returned no agents array; refusing to treat a malformed read as an empty fleet")
 	}
-	archived = map[string]orgArchivedObservation{}
-	parked = map[string]string{}
-	present = map[string]bool{}
+	snap := herdrArchiveSnapshot{
+		archived: map[string]orgArchivedObservation{},
+		parked:   map[string]string{},
+		present:  map[string]bool{},
+		byPaneID: map[string]string{},
+	}
+	ambiguousPaneID := map[string]bool{}
 	for i, agent := range envelope.Result.Agents {
 		name := strings.ToLower(strings.TrimSpace(agent.Name))
 		if name == "" {
@@ -94,18 +104,25 @@ func parseHerdrArchivedAgents(raw []byte, observedAt time.Time) (archived map[st
 			// owner (#1643 round 9, codex). That is the malformed-read
 			// refusal one element down: refuse the whole list, the tick
 			// aborts loudly, and the staleness alarm stays armed.
-			return nil, nil, nil, fmt.Errorf("herdr agent list entry %d has no usable name; refusing an unkeyable read", i)
+			return herdrArchiveSnapshot{}, fmt.Errorf("herdr agent list entry %d has no usable name; refusing an unkeyable read", i)
 		}
-		if present[name] {
+		if snap.present[name] {
 			// F2 (#1643 round 10, codex): duplicate names normalised into one
 			// map key, so `Scout` archived beside ` scout ` active silently
 			// reconciled CONTRADICTORY lifecycle evidence and stamped the
 			// poll a success. The name is the join key; a list that repeats
 			// it is internally malformed whether or not the copies agree —
 			// refuse the read, don't pick a winner.
-			return nil, nil, nil, fmt.Errorf("herdr agent list entry %d duplicates name %q; refusing an internally contradictory read", i, name)
+			return herdrArchiveSnapshot{}, fmt.Errorf("herdr agent list entry %d duplicates name %q; refusing an internally contradictory read", i, name)
 		}
-		present[name] = true
+		snap.present[name] = true
+		if paneID := strings.TrimSpace(agent.PaneID); paneID != "" {
+			if _, seen := snap.byPaneID[paneID]; seen {
+				ambiguousPaneID[paneID] = true
+			} else {
+				snap.byPaneID[paneID] = name
+			}
+		}
 		if agent.Archived == nil {
 			continue
 		}
@@ -117,22 +134,90 @@ func parseHerdrArchivedAgents(raw []byte, observedAt time.Time) (archived map[st
 		// decoder side effect, not a guard; absence of the field is not a
 		// decode error, so the guard has to be explicit.
 		if agent.Archived.At.IsZero() {
-			return nil, nil, nil, fmt.Errorf("herdr agent %q carries an archived block with no 'at' timestamp; refusing evidence-free archive state", name)
+			return herdrArchiveSnapshot{}, fmt.Errorf("herdr agent %q carries an archived block with no 'at' timestamp; refusing evidence-free archive state", name)
 		}
 		if agent.Archived.At.After(observedAt) {
-			return nil, nil, nil, fmt.Errorf("herdr agent %q archived at %s, in the future of this observation (%s); refusing noncausal archive evidence", name, agent.Archived.At.UTC().Format(time.RFC3339), observedAt.UTC().Format(time.RFC3339))
+			return herdrArchiveSnapshot{}, fmt.Errorf("herdr agent %q archived at %s, in the future of this observation (%s); refusing noncausal archive evidence", name, agent.Archived.At.UTC().Format(time.RFC3339), observedAt.UTC().Format(time.RFC3339))
 		}
-		archived[name] = orgArchivedObservation{
+		snap.archived[name] = orgArchivedObservation{
 			At:         agent.Archived.At,
 			By:         agent.Archived.By,
 			Reason:     agent.Archived.Reason,
 			ObservedAt: observedAt.UTC(),
 		}
 		if len(agent.Parked) > 0 {
-			parked[name] = string(agent.Parked)
+			snap.parked[name] = string(agent.Parked)
 		}
 	}
-	return archived, parked, present, nil
+	for paneID := range ambiguousPaneID {
+		delete(snap.byPaneID, paneID)
+	}
+	return snap, nil
+}
+
+// mapHerdrArchiveToRoles translates parsed herdr agent archive state into role
+// archive state using orgConfig bindings. A configured role follows the agent
+// it is bound to (agent:X, or an unambiguous pane_id match) when that agent is
+// present in the list, overriding any namesake agent. When the bound agent is
+// absent, the binding is an unmatched pane id/label, the role has no binding,
+// or an agent has no configured role, archive state falls back to agent name.
+func mapHerdrArchiveToRoles(snap herdrArchiveSnapshot, orgConfig config.OrgConfig) (archived map[string]orgArchivedObservation, parked map[string]string, present map[string]bool) {
+	archived = make(map[string]orgArchivedObservation, len(snap.archived))
+	parked = make(map[string]string, len(snap.parked))
+	present = make(map[string]bool, len(snap.present))
+
+	configured := allConfiguredOrgRoles(orgConfig)
+	configuredNames := make(map[string]bool, len(configured))
+	for _, role := range configured {
+		roleKey := strings.ToLower(strings.TrimSpace(role.Name))
+		if roleKey == "" {
+			continue
+		}
+		configuredNames[roleKey] = true
+		agentName, found := resolveArchiveAgentForRole(roleKey, role.Pane, snap)
+		if !found {
+			continue
+		}
+		present[roleKey] = true
+		if obs, ok := snap.archived[agentName]; ok {
+			archived[roleKey] = obs
+			if p, ok := snap.parked[agentName]; ok {
+				parked[roleKey] = p
+			}
+		}
+	}
+
+	for name := range snap.present {
+		if configuredNames[name] {
+			continue
+		}
+		present[name] = true
+		if obs, ok := snap.archived[name]; ok {
+			archived[name] = obs
+			if p, ok := snap.parked[name]; ok {
+				parked[name] = p
+			}
+		}
+	}
+	return archived, parked, present
+}
+
+func resolveArchiveAgentForRole(roleKey, pane string, snap herdrArchiveSnapshot) (string, bool) {
+	binding := strings.TrimSpace(pane)
+	if target, isAgent := strings.CutPrefix(binding, "agent:"); isAgent {
+		target = strings.ToLower(strings.TrimSpace(target))
+		if target != "" && snap.present[target] {
+			return target, true
+		}
+	} else if binding != "" {
+		if agentName, ok := snap.byPaneID[binding]; ok {
+			return agentName, true
+		}
+	}
+	if snap.present[roleKey] {
+		return roleKey, true
+	}
+	return "", false
 }
 
 // unarchiveOrgSeatTransition is a fault-injection seam over the ATOMIC store
@@ -183,7 +268,7 @@ var upsertOrgRoleArchived = func(ctx context.Context, store *db.Store, row db.Or
 // idempotent) instead of stranding parked directives forever. The poll stamp
 // records success ONLY on a fully clean reconciliation — a tick with any
 // failed write leaves the stamp alone so the staleness alarm can fire.
-func refreshOrgArchiveMirror(ctx context.Context, store *db.Store, stdout io.Writer, now time.Time, list func(context.Context) ([]byte, error)) {
+func refreshOrgArchiveMirror(ctx context.Context, store *db.Store, stdout io.Writer, now time.Time, orgConfig config.OrgConfig, list func(context.Context) ([]byte, error)) {
 	if store == nil {
 		return
 	}
@@ -199,11 +284,12 @@ func refreshOrgArchiveMirror(ctx context.Context, store *db.Store, stdout io.Wri
 		writeLine(stdout, "org archive mirror: herdr agent list failed; mirror preserved (exclusions unchanged): %v", err)
 		return
 	}
-	archived, parked, present, err := parseHerdrArchivedAgents(raw, now)
+	snap, err := parseHerdrArchiveSnapshot(raw, now)
 	if err != nil {
 		writeLine(stdout, "org archive mirror: %v; mirror preserved (exclusions unchanged)", err)
 		return
 	}
+	archived, parked, present := mapHerdrArchiveToRoles(snap, orgConfig)
 	// PHASE 1 (#1643 round 4): record every observed archived seat in the
 	// durable PENDING ledger as the tick's FIRST write, in one transaction.
 	// The observation must exist durably before any mirror write can fail —

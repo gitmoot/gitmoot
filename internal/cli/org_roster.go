@@ -87,6 +87,13 @@ func loadOrgRoster(ctx context.Context, store *db.Store, cfg config.OrgConfig) o
 	return resolveOrgRoster(cfg, archived, paused)
 }
 
+// allConfiguredOrgRoles returns every configured role regardless of archive
+// standing. Used by the archive ingest to map herdr agents to roles via pane
+// bindings before updating the archive mirror.
+func allConfiguredOrgRoles(cfg config.OrgConfig) []config.OrgRole {
+	return resolveOrgRoster(cfg, nil, nil).Members()
+}
+
 func orgRosterHasMember(roster orgRoster, name string) bool {
 	name = strings.TrimSpace(name)
 	if name == "" {
