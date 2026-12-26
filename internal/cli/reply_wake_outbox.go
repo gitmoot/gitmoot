@@ -390,11 +390,11 @@ func drainReplyWakeOutboxWithHealth(ctx context.Context, store wakeOutboxStore, 
 	// After delivery, so a row this pass delivered is never reported waiting.
 	noticeDeferredMessages(ctx, store, current.Pending, pass.deferredReasons, now, pass.orgLoader, resolve)
 	noticeStalledSeatWakes(ctx, store, current.Pending, pass.deferredReasons, now, pass.orgLoader, resolve)
+	// The health check reads the rules again, so it reads the org config again.
+	pass.snapshots.cfg = nil
 	return classifyWakeOutboxObligations(ctx, store, current, attemptedBefore, now, pass.hold, resolve, pass.skipped, pass.paced)
 }
 
-// drainGroup delivers, holds or defers one group's pending rows, in batches.
-// joining delivers without a hold: the recipient was woken already.
 // currentDelivery returns the delivery the pass shares, and whether this call
 // had to read it. The org config the readiness probe uses is dropped with it,
 // so a fresh delivery is judged on a fresh config too.
@@ -411,6 +411,8 @@ func (p *replyWakeDrainPass) currentDelivery(ctx context.Context) (replyWakeDeli
 	return delivery, true, nil
 }
 
+// drainGroup delivers, holds or defers one group's pending rows, in batches.
+// joining delivers without a hold: the recipient was woken already.
 func (p *replyWakeDrainPass) drainGroup(ctx context.Context, items []db.WakeOutboxObligation, joining bool, now time.Time) error {
 	groupClaimed := false
 	for start := 0; start < len(items); {
@@ -522,6 +524,12 @@ func (p *replyWakeDrainPass) drainGroup(ctx context.Context, items []db.WakeOutb
 			continue
 		}
 		if status.reason != "" {
+			// Nor is a new reason recorded on a shared read: it can be out of
+			// date, and it can send the sender's one notice.
+			if !fresh && slices.ContainsFunc(batch, func(row db.WakeOutboxObligation) bool { return row.LastError != status.reason }) {
+				p.delivery = nil
+				continue
+			}
 			if err := p.deferRows(ctx, recipient, ids, status.reason, now); err != nil {
 				return err
 			}
