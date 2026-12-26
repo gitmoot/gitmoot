@@ -9,8 +9,10 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -1564,5 +1566,265 @@ func TestWebDataSourceJobsTitleMatchesFullPromptOnWhitespaceLongFirstLine(t *tes
 		if got := gotByID[tc.id]; got != want {
 			t.Fatalf("%s: Jobs() title = %q, want %q (from full prompt)", tc.id, got, want)
 		}
+	}
+}
+
+// freshDashboardJobsJSON builds the /api/runs JSON through a fresh
+// webDataSource with an empty payload cache so tests prove a warm cached
+// answer is byte-for-byte identical to a cold read.
+func freshDashboardJobsJSON(t *testing.T, home string) []byte {
+	t.Helper()
+	fresh := &webDataSource{home: home}
+	entries, err := fresh.jobAPIEntries(context.Background())
+	if err != nil {
+		t.Fatalf("fresh jobAPIEntries: %v", err)
+	}
+	body, err := marshalDashboardJSON(entries)
+	if err != nil {
+		t.Fatalf("marshalDashboardJSON: %v", err)
+	}
+	return body
+}
+
+// #3230: /api/runs and Jobs() must match a cold read byte for byte while
+// reading payloads only for new or payload-changed runs, and dropping deleted
+// runs from memory.
+func TestWebDataSourceJobsIncrementalPayloadCache(t *testing.T) {
+	home := dashboardTestHome(t)
+	dbPath := config.PathsForHome(home).Database
+	ctx := context.Background()
+
+	store, err := dbtest.Open(t, dbPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if err := store.UpsertAgent(ctx, db.Agent{Name: "builder", Runtime: "codex"}); err != nil {
+		t.Fatalf("UpsertAgent: %v", err)
+	}
+	seedJobs := []db.Job{
+		{
+			ID: "local-ask-builder-000000000001", Agent: "builder", Type: "ask", State: "running",
+			Payload: `{"instructions":"  Current task  ","repo":"acme/app","pull_request":42}`,
+		},
+		{
+			ID: "ephemeral-1", Agent: "inline-worker", Type: "implement", State: "queued",
+			Payload: `{"instructions":"Inline work","repo":"acme/inline","ephemeral":{"runtime":"kimi"}}`,
+		},
+		{
+			ID: "legacy-1", Agent: "builder", Type: "review", State: "succeeded",
+			Payload: `{"instructions":"Legacy review","repo":"acme/legacy","pull_request":7}`,
+		},
+		{
+			ID: "malformed-1", Agent: "builder", Type: "ask", State: "failed",
+			Payload: `{"instructions":`,
+		},
+		{
+			ID: "empty-1", Agent: "builder", Type: "ask", State: "succeeded",
+			Payload: "",
+		},
+		{
+			ID: "long-1", Agent: "builder", Type: "ask", State: "queued",
+			Payload: `{"instructions":` + strconv.Quote("abc"+strings.Repeat(" ", 1100)+"def\n"+strings.Repeat("x", 5000)) + `}`,
+		},
+	}
+	for _, j := range seedJobs {
+		if err := store.CreateJob(ctx, j); err != nil {
+			t.Fatalf("CreateJob(%s): %v", j.ID, err)
+		}
+	}
+	store.Close()
+
+	// Clear denormalized repo/pull_request on legacy-1 to exercise payload fallback.
+	raw, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	defer raw.Close()
+	if _, err := raw.Exec(`UPDATE jobs SET repo = '', pull_request = 0 WHERE id = 'legacy-1'`); err != nil {
+		t.Fatalf("clear legacy columns: %v", err)
+	}
+
+	ds := &webDataSource{home: home}
+	checkStep := func(label string, wantReads int) []dashboardJobAPIEntry {
+		t.Helper()
+		var entries []dashboardJobAPIEntry
+		var reads int
+		if err := withStore(home, func(store *db.Store) error {
+			var err error
+			entries, reads, err = ds.jobPayloads.loadEntries(ctx, store)
+			return err
+		}); err != nil {
+			t.Fatalf("%s: loadEntries: %v", label, err)
+		}
+		if reads != wantReads {
+			t.Fatalf("%s: payload reads = %d, want %d", label, reads, wantReads)
+		}
+		gotJSON, err := marshalDashboardJSON(entries)
+		if err != nil {
+			t.Fatalf("%s: marshal: %v", label, err)
+		}
+		wantJSON := freshDashboardJobsJSON(t, home)
+		if !bytes.Equal(gotJSON, wantJSON) {
+			t.Fatalf("%s: JSON differs from cold read\ngot:  %s\nwant: %s", label, gotJSON, wantJSON)
+		}
+		return entries
+	}
+
+	// 1. Cold call reads all 6 payloads, matches a fresh cold read byte-for-byte,
+	// and projects the expected title, repo, PR and runtime for every payload shape.
+	entries := checkStep("cold", len(seedJobs))
+	byID := make(map[string]dashboardJobAPIEntry, len(entries))
+	for _, e := range entries {
+		byID[e.ID] = e
+	}
+	wantShapes := map[string]struct {
+		title, repo, runtime string
+		pr                   int
+	}{
+		"legacy-1":    {title: "Legacy review", repo: "acme/legacy", pr: 7, runtime: "codex"},
+		"malformed-1": {title: "malformed-1", repo: "", pr: 0, runtime: "codex"},
+		"empty-1":     {title: "empty-1", repo: "", pr: 0, runtime: "codex"},
+		"long-1":      {title: "abc…", repo: "", pr: 0, runtime: "codex"},
+		"ephemeral-1": {title: "Inline work", repo: "acme/inline", pr: 0, runtime: "kimi"},
+	}
+	for id, want := range wantShapes {
+		got, ok := byID[id]
+		if !ok {
+			t.Fatalf("cold: missing %s", id)
+		}
+		if got.Title != want.title || got.Repo != want.repo || got.PR != want.pr || got.Runtime != want.runtime {
+			t.Fatalf("cold %s = (title=%q repo=%q pr=%d runtime=%q), want (%q %q %d %q)",
+				id, got.Title, got.Repo, got.PR, got.Runtime, want.title, want.repo, want.pr, want.runtime)
+		}
+	}
+
+	// 2. Unchanged call reads 0 payloads.
+	checkStep("warm unchanged", 0)
+
+	// 3. Changed payload reads only the changed run (trigger bumps payload_rev).
+	if _, err := raw.Exec(`UPDATE jobs SET payload = '{"instructions":"Updated title","repo":"acme/app","pull_request":42}' WHERE id = 'local-ask-builder-000000000001'`); err != nil {
+		t.Fatalf("update payload: %v", err)
+	}
+	entries = checkStep("changed payload", 1)
+	var found bool
+	for _, e := range entries {
+		if e.ID == "local-ask-builder-000000000001" {
+			found = true
+			if e.Title != "Updated title" {
+				t.Fatalf("updated title = %q, want Updated title", e.Title)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("updated job missing")
+	}
+
+	// 4. Changed state without payload change reads 0 payloads and reflects new state.
+	store, err = dbtest.Open(t, dbPath)
+	if err != nil {
+		t.Fatalf("Open(state): %v", err)
+	}
+	if err := store.UpdateJobState(ctx, "local-ask-builder-000000000001", "succeeded"); err != nil {
+		t.Fatalf("UpdateJobState: %v", err)
+	}
+	store.Close()
+	if _, err := raw.Exec(`UPDATE jobs SET updated_at = '2099-01-01 00:00:00' WHERE id = 'local-ask-builder-000000000001'`); err != nil {
+		t.Fatalf("update time: %v", err)
+	}
+	entries = checkStep("changed state only", 0)
+	if entries[0].ID != "local-ask-builder-000000000001" || entries[0].State != "succeeded" {
+		t.Fatalf("after state change: first entry = %+v", entries[0])
+	}
+
+	// 5. New run reads only the new run's payload.
+	store, err = dbtest.Open(t, dbPath)
+	if err != nil {
+		t.Fatalf("Open(new run): %v", err)
+	}
+	if err := store.CreateJob(ctx, db.Job{
+		ID: "new-1", Agent: "builder", Type: "ask", State: "queued",
+		Payload: `{"instructions":"Brand new run","repo":"acme/new"}`,
+	}); err != nil {
+		t.Fatalf("CreateJob(new-1): %v", err)
+	}
+	store.Close()
+	entries = checkStep("new run", 1)
+	if len(entries) != len(seedJobs)+1 {
+		t.Fatalf("after new run: len = %d, want %d", len(entries), len(seedJobs)+1)
+	}
+
+	// 6. Deleted run reads 0 payloads, leaves the response, and leaves cache memory.
+	if _, err := raw.Exec(`DELETE FROM jobs WHERE id = 'empty-1'`); err != nil {
+		t.Fatalf("delete job: %v", err)
+	}
+	entries = checkStep("deleted run", 0)
+	if len(entries) != len(seedJobs) {
+		t.Fatalf("after delete: len = %d, want %d", len(entries), len(seedJobs))
+	}
+	ds.jobPayloads.mu.Lock()
+	_, stillCached := ds.jobPayloads.entries["empty-1"]
+	cachedLen := len(ds.jobPayloads.entries)
+	ds.jobPayloads.mu.Unlock()
+	if stillCached {
+		t.Fatalf("deleted run empty-1 still present in jobPayloads cache")
+	}
+	if cachedLen != len(seedJobs) {
+		t.Fatalf("jobPayloads cache len = %d, want %d", cachedLen, len(seedJobs))
+	}
+
+	// 7. Changed registered runtime reads 0 payloads and reflects new runtime.
+	store, err = dbtest.Open(t, dbPath)
+	if err != nil {
+		t.Fatalf("Open(upsert agent): %v", err)
+	}
+	if err := store.UpsertAgent(ctx, db.Agent{Name: "builder", Runtime: "claude"}); err != nil {
+		t.Fatalf("UpsertAgent(claude): %v", err)
+	}
+	store.Close()
+	entries = checkStep("changed registered runtime", 0)
+	for _, e := range entries {
+		if e.Agent == "builder" && e.Runtime != "claude" {
+			t.Fatalf("builder job %s runtime = %q, want claude", e.ID, e.Runtime)
+		}
+	}
+
+	// 8. HTTP /api/runs and Jobs() agree byte-for-byte with a fresh cold read.
+	handler := newDashboardWebHandler(ds)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/runs", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/runs status = %d: %s", rec.Code, rec.Body.String())
+	}
+	if wantJSON := freshDashboardJobsJSON(t, home); !bytes.Equal(rec.Body.Bytes(), wantJSON) {
+		t.Fatalf("GET /api/runs body differs from cold read")
+	}
+	var wg sync.WaitGroup
+	errs := make(chan error, 4)
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			if i%2 == 0 {
+				jobs, err := ds.Jobs(ctx)
+				if err != nil {
+					errs <- err
+					return
+				}
+				if len(jobs) != len(seedJobs) {
+					errs <- fmt.Errorf("Jobs() len = %d, want %d", len(jobs), len(seedJobs))
+				}
+				return
+			}
+			r := httptest.NewRecorder()
+			handler.ServeHTTP(r, httptest.NewRequest(http.MethodGet, "/api/runs", nil))
+			if r.Code != http.StatusOK {
+				errs <- fmt.Errorf("GET /api/runs status = %d", r.Code)
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent read: %v", err)
 	}
 }

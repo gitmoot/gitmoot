@@ -912,14 +912,76 @@ const listReviewJobKeysSQL = `SELECT rowid, id, agent, payload_rev
 		WHERE type = 'review' AND repo = ?
 		ORDER BY id`
 
-// ReviewJobKey identifies one version of a review job's payload without
-// reading it. Every payload write increments payload_rev, and the rowid
-// tells a re-created row from the one it replaced.
-type ReviewJobKey struct {
+// JobPayloadKey identifies one version of a job's payload without reading it.
+// Every payload write increments payload_rev, and the rowid tells a re-created
+// row from the one it replaced.
+type JobPayloadKey struct {
 	RowID      int64
 	ID         string
-	Agent      string
 	PayloadRev int64
+}
+
+// ReviewJobKey identifies one version of a review job's payload together with
+// its agent.
+type ReviewJobKey struct {
+	JobPayloadKey
+	Agent string
+}
+
+type rowQueryer interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}
+
+// queryJobPayloadBatches runs sqlBuilder over wanted in chunks of batchSize,
+// scanning each chunk before closing rows and delivering each scanned item to
+// visit. Items are zeroed after visit so large payload strings are not held
+// across the rest of the batch.
+func queryJobPayloadBatches[K any, T any](
+	ctx context.Context,
+	q rowQueryer,
+	wanted []K,
+	batchSize int,
+	sqlBuilder func(n int) string,
+	extraArgs []any,
+	scan func(*sql.Rows) (T, error),
+	visit func(T) error,
+) error {
+	batch := make([]T, 0, min(len(wanted), batchSize))
+	var zero T
+	for start := 0; start < len(wanted); start += batchSize {
+		chunk := wanted[start:min(start+batchSize, len(wanted))]
+		args := make([]any, 0, len(chunk)+len(extraArgs))
+		for _, k := range chunk {
+			args = append(args, k)
+		}
+		args = append(args, extraArgs...)
+		rows, err := q.QueryContext(ctx, sqlBuilder(len(chunk)), args...)
+		if err != nil {
+			return err
+		}
+		batch = batch[:0]
+		for rows.Next() {
+			item, err := scan(rows)
+			if err != nil {
+				_ = rows.Close()
+				return err
+			}
+			batch = append(batch, item)
+		}
+		if err := rows.Close(); err != nil {
+			return err
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		for i := range batch {
+			if err := visit(batch[i]); err != nil {
+				return err
+			}
+			batch[i] = zero
+		}
+	}
+	return nil
 }
 
 // reviewJobPayloadBatch bounds how many payloads ReviewJobPayloads holds at
@@ -979,39 +1041,17 @@ func (s *Store) ReviewJobPayloads(ctx context.Context, repo string, need func(Re
 		key     ReviewJobKey
 		payload string
 	}
-	batch := make([]fetchedPayload, 0, min(len(wanted), reviewJobPayloadBatch))
-	for start := 0; start < len(wanted); start += reviewJobPayloadBatch {
-		chunk := wanted[start:min(start+reviewJobPayloadBatch, len(wanted))]
-		args := make([]any, 0, len(chunk)+1)
-		for _, id := range chunk {
-			args = append(args, id)
-		}
-		args = append(args, repo)
-		rows, err := s.db.QueryContext(ctx, reviewJobPayloadBatchSQL(len(chunk)), args...)
-		if err != nil {
-			return nil, err
-		}
-		batch = batch[:0]
-		for rows.Next() {
+	if err := queryJobPayloadBatches(ctx, s.db, wanted, reviewJobPayloadBatch, reviewJobPayloadBatchSQL, []any{repo},
+		func(rows *sql.Rows) (fetchedPayload, error) {
 			var item fetchedPayload
-			if err := rows.Scan(&item.key.RowID, &item.key.ID, &item.key.Agent, &item.key.PayloadRev, &item.payload); err != nil {
-				_ = rows.Close()
-				return nil, err
-			}
-			batch = append(batch, item)
-		}
-		if err := rows.Close(); err != nil {
-			return nil, err
-		}
-		if err := rows.Err(); err != nil {
-			return nil, err
-		}
-		for i := range batch {
-			if err := visit(batch[i].key, batch[i].payload); err != nil {
-				return nil, err
-			}
-			batch[i].payload = ""
-		}
+			err := rows.Scan(&item.key.RowID, &item.key.ID, &item.key.Agent, &item.key.PayloadRev, &item.payload)
+			return item, err
+		},
+		func(item fetchedPayload) error {
+			return visit(item.key, item.payload)
+		},
+	); err != nil {
+		return nil, err
 	}
 	return keys, nil
 }
