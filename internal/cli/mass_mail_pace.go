@@ -33,6 +33,10 @@ const (
 	// A hibernated seat whose agent the pacer already started gets its mail
 	// without a second slot for this long.
 	massMailWokenFor = 10 * time.Minute
+	// How long ordinary mail waits at most while the host has more working
+	// agents than [org].max_working_agents. It leaves room for the one-by-one
+	// start before notification_stale_after (30m by default).
+	busyHostMaxWait = 25 * time.Minute
 	// massMailKnownLimit bounds the remembered messages.
 	massMailKnownLimit = 4096
 )
@@ -54,10 +58,13 @@ type massMailPacer struct {
 	// woken holds when a hibernated role's agent was started by a paced wake
 	// that its runtime then put off.
 	woken map[string]time.Time
+	// held names the roles whose ordinary mail waited for a busy host. Their
+	// turns start one after the other, or all would start when it calms down.
+	held map[string]bool
 }
 
 func newMassMailPacer(store *db.Store) *massMailPacer {
-	return &massMailPacer{store: store, pressure: hostMemoryPressure, known: map[int64]bool{}, woken: map[string]time.Time{}}
+	return &massMailPacer{store: store, pressure: hostMemoryPressure, known: map[int64]bool{}, woken: map[string]time.Time{}, held: map[string]bool{}}
 }
 
 // massMailTurn is what the pacer makes of one recipient's waiting mail.
@@ -77,16 +84,30 @@ func (p *massMailPacer) turn(ctx context.Context, group []db.WakeOutboxObligatio
 	if woken, ok := p.woken[massMailRole(group)]; ok && now.Before(woken.Add(massMailWokenFor)) {
 		return massMailTurn{}, nil
 	}
+	oldest, err := time.Parse(time.RFC3339Nano, group[0].CreatedAt)
+	if err != nil {
+		return massMailTurn{}, fmt.Errorf("parse wake outbox created_at for row %d: %w", group[0].ID, err)
+	}
 	if !slices.ContainsFunc(group, func(row db.WakeOutboxObligation) bool { return !status.routine.fyiRow(row) }) {
-		oldest, err := time.Parse(time.RFC3339Nano, group[0].CreatedAt)
-		if err != nil {
-			return massMailTurn{}, fmt.Errorf("parse wake outbox created_at for row %d: %w", group[0].ID, err)
-		}
-		short := p.pressure() > overdueFYIPressure && now.Before(oldest.Add(status.routine.fyi+overdueFYIWait))
+		short := (status.hostBusy || p.pressure() > overdueFYIPressure) && now.Before(oldest.Add(status.routine.fyi+overdueFYIWait))
 		return massMailTurn{paced: true, wait: short || now.Before(p.last.Add(massMailPressureInterval))}, nil
 	}
+	role := massMailRole(group)
+	if status.hostBusy || p.held[role] {
+		ordinary, err := p.ordinaryMail(ctx, group)
+		if err != nil {
+			return massMailTurn{}, err
+		}
+		if !ordinary {
+			return massMailTurn{}, nil
+		}
+		p.held[role] = true
+		if status.hostBusy && now.Before(oldest.Add(busyHostMaxWait)) {
+			return massMailTurn{paced: true, wait: true}, nil
+		}
+	}
 	mass, err := p.massMail(ctx, group, status)
-	if err != nil || !mass {
+	if err != nil || !mass && !p.held[role] {
 		return massMailTurn{}, err
 	}
 	interval := massMailInterval
@@ -108,6 +129,7 @@ func (p *massMailPacer) settle(group []db.WakeOutboxObligation, turn massMailTur
 	role := massMailRole(group)
 	if outcome.State != db.WakeOutboxStatePending {
 		delete(p.woken, role)
+		delete(p.held, role)
 	} else if !turn.paced || !strings.Contains(outcome.LastError, cockpit.NotificationRecipientWaking) {
 		return
 	} else {
@@ -120,6 +142,26 @@ func (p *massMailPacer) settle(group []db.WakeOutboxObligation, turn massMailTur
 
 func massMailRole(group []db.WakeOutboxObligation) string {
 	return strings.ToLower(strings.TrimSpace(group[0].TargetRole))
+}
+
+// ordinaryMail reports whether nobody waits for any of group: all of it is
+// plain mail that is not urgent and does not answer the recipient's own message.
+func (p *massMailPacer) ordinaryMail(ctx context.Context, group []db.WakeOutboxObligation) (bool, error) {
+	for _, row := range group {
+		if !roleMail(row) {
+			return false, nil
+		}
+	}
+	for _, row := range group {
+		answer, err := p.store.MessageAnswersRecipient(ctx, row.MessageID)
+		if err != nil {
+			return false, fmt.Errorf("read what message %d answers: %w", row.MessageID, err)
+		}
+		if answer {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 // massMail reports whether group holds nothing but mass mail and --fyi mail.

@@ -382,6 +382,30 @@ func TestLoadOrgFYIMaxWait(t *testing.T) {
 	}
 }
 
+func TestLoadOrgMaxWorkingAgents(t *testing.T) {
+	paths := PathsForHome(t.TempDir())
+	if err := os.MkdirAll(filepath.Dir(paths.ConfigFile), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for line, want := range map[string]int{
+		"": 0, "max_working_agents = 25\n": 25,
+		"max_working_agents = 0\n": -1, "max_working_agents = -3\n": -1, "max_working_agents = \"many\"\n": -1,
+		"max_working_agents = 25\nmax_working_agents = 30\n": -1,
+	} {
+		body := "[org]\n" + line + "[org.roles.\"owner\"]\nscope=[\"*\"]\n"
+		if err := os.WriteFile(paths.ConfigFile, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := LoadOrg(paths)
+		if (err != nil) != (want < 0) {
+			t.Fatalf("%q: err = %v", line, err)
+		}
+		if err == nil && cfg.MaxWorkingAgents() != want {
+			t.Fatalf("%q: limit = %d, want %d", line, cfg.MaxWorkingAgents(), want)
+		}
+	}
+}
+
 func TestLoadOrgRecycleAfterFailsClosed(t *testing.T) {
 	paths := PathsForHome(t.TempDir())
 	if err := os.MkdirAll(filepath.Dir(paths.ConfigFile), 0o700); err != nil {

@@ -62,6 +62,9 @@ type messageRecipientStatus struct {
 	// routine is the recipient's routine-mail hold (#3239), read from the same
 	// org config as the rest of this status.
 	routine routineWakePolicy
+	// hostBusy is set while more agents are working on this host than
+	// [org].max_working_agents allows for starting another one.
+	hostBusy bool
 }
 
 // Check before claiming. A recipient's activity controls batching, while
@@ -88,6 +91,7 @@ func messageRecipientReadiness(home string) func(context.Context, string) (messa
 			return messageRecipientStatus{reason: messageRecipientUnboundReason}, nil
 		}
 		status := messageRecipientStatus{state: snapshot.States[role.Name].State, routine: newRoutineWakePolicy(cfg, role.Name)}
+		status.hostBusy = hostBusy(cfg, snapshot)
 		if _, _, remote := cockpit.RemoteBinding(role.Pane); remote {
 			// Never typed into a remote pane: the message waits, visibly, for that machine's client.
 			status.reason = cockpit.NotificationRemotePending
@@ -106,6 +110,26 @@ func messageRecipientReadiness(home string) func(context.Context, string) (messa
 		}
 		return status, nil
 	}
+}
+
+// hostBusy counts the working agents of this host; seats of other machines use
+// their own memory.
+func hostBusy(cfg config.OrgConfig, snapshot org.Snapshot) bool {
+	limit := cfg.MaxWorkingAgents()
+	if limit <= 0 {
+		return false
+	}
+	working := 0
+	for name, live := range snapshot.States {
+		role, ok := cfg.Role(name)
+		if !ok || live.State != org.StateWorking {
+			continue
+		}
+		if _, _, remote := cockpit.RemoteBinding(role.Pane); !remote {
+			working++
+		}
+	}
+	return working > limit
 }
 
 func orUnknownState(state org.LifecycleState) org.LifecycleState {
