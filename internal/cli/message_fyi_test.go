@@ -375,6 +375,25 @@ func TestFYIMailDoesNotCrowdOutUrgentMail(t *testing.T) {
 			t.Fatalf("Stop does not show message %d: %q", id, stdout)
 		}
 	})
+	t.Run("user prompt submit hook", func(t *testing.T) {
+		home, id := setup(t)
+		stdout, _ := runTurnHook(t, home, "deimos", "codex", "UserPromptSubmit",
+			`{"session_id":"s1","turn_id":"t1","hook_event_name":"UserPromptSubmit","prompt":"go on"}`)
+		if !strings.Contains(stdout, "Stop the deploy") {
+			t.Fatalf("UserPromptSubmit does not show message %d: %q", id, stdout)
+		}
+	})
+	t.Run("post tool use hook", func(t *testing.T) {
+		original := turnHookNow
+		t.Cleanup(func() { turnHookNow = original })
+		home, id := setup(t)
+		turnHookNow = func() time.Time { return time.Now().Add(replyWakeCoalescingWindow + time.Second) }
+		stdout, _ := runTurnHook(t, home, "deimos", "claude", "PostToolUse",
+			`{"session_id":"s1","hook_event_name":"PostToolUse","tool_name":"Bash"}`)
+		if !strings.Contains(stdout, "Stop the deploy") {
+			t.Fatalf("PostToolUse does not show message %d: %q", id, stdout)
+		}
+	})
 }
 
 // The wait a sender asked for is not age: a client that retires mail older than
@@ -400,6 +419,19 @@ func TestFYILimitHoldsForACoordinator(t *testing.T) {
 	message, at := f.sendViaCLI("owner", "worker", "the deploy is done", "--fyi")
 	f.tick(at.Add(4 * time.Minute))
 	f.requireNoWake("before the limit")
+	f.tick(at.Add(5*time.Minute + time.Second))
+	f.requireDelivered(message)
+}
+
+// A working coordinator with fyi_max_wait shorter than wake_coalesce_window
+// gets routine --fyi mail at fyi_max_wait, not after the longer window.
+func TestFYILimitHoldsForAWorkingCoordinator(t *testing.T) {
+	f := newDeferralNoticeFixtureWith(t, "agent:worker", nil, strings.Replace(routineWakeOrg, "[org]\n", "[org]\nfyi_max_wait = \"5m\"\n", 1))
+	f.bindWorker()
+	f.setWorker(org.StateWorking)
+	message, at := f.sendViaCLI("seat", "worker", "the deploy is done", "--fyi")
+	f.tick(at.Add(4 * time.Minute))
+	f.requireNoWake("before fyi_max_wait")
 	f.tick(at.Add(5*time.Minute + time.Second))
 	f.requireDelivered(message)
 }

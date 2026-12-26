@@ -224,7 +224,8 @@ stale backlog into its agent as new work. The hub finishes such notifications
 as superseded ("not delivered: waited longer than D before a client claimed
 it") instead of claiming them, and the loop prints how many. The messages
 stay readable in `gitmoot message inbox`. `--max-age 0` delivers everything
-(#2725). A large backlog drains over a few passes, at most ten notifications
+(#2725). The `--fyi` wait (`[org] fyi_max_wait`) does not count towards
+`--max-age`. A large backlog drains over a few passes, at most ten notifications
 per pass.
 
 The pane is never typed into. On the hub, these are the endpoints

@@ -123,6 +123,9 @@ func (p routineWakePolicy) hold(group []db.WakeOutboxObligation, working bool) t
 			wait = p.fyi
 		case p.routine(row):
 			wait = p.window
+			if p.fyiRow(row) {
+				wait = min(p.fyi, p.window)
+			}
 			routine++
 		default:
 			return 0

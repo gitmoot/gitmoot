@@ -376,7 +376,7 @@ func eligibleInboxRows(ctx context.Context, store *db.Store, role string, workin
 		if grouped && !dueGroups[candidate.group] && (!anyDue || !onlyFYI(groups[candidate.group])) {
 			continue
 		}
-		if routine.fyiRow(candidate.row) {
+		if candidate.row.MessageFYI && roleMail(candidate.row) {
 			waiting = append(waiting, candidate)
 			continue
 		}

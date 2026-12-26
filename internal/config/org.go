@@ -27,7 +27,8 @@ const DefaultWakeCoalesceWindow = 10 * time.Minute
 // the waiting off, so that such a message is ordinary mail.
 const DefaultFYIMaxWait = 2 * time.Hour
 
-// maxFYIMaxWait stays below the 24h after which a remote client retires mail.
+// maxFYIMaxWait caps [org].fyi_max_wait so --fyi mail cannot be held for days
+// by misconfiguration; an idle seat still gets it within half a day.
 const maxFYIMaxWait = 12 * time.Hour
 
 // OrgRole is one role in the local organization registry. MergeRule is enforced
