@@ -128,8 +128,8 @@ func registerHubSeatEndpoints(handle func(string, hubHandler), home string, path
 			return http.StatusBadRequest, nil, fmt.Errorf("body must be non-empty and at most %d bytes", workflowNoteBodyMax)
 		}
 		// A line that starts with [name is how the hub machine writes control
-		// records (directives, mode decisions, review receipts), which are
-		// trusted for the machine they come from. None is taken from remote.
+		// records (directives, review receipts), which are trusted for the
+		// machine they come from. None is taken from remote.
 		if hubControlLine.MatchString(input.Body) {
 			return http.StatusForbidden, nil, errors.New("a note added through the hub may not have a line that starts with [ and a letter: such lines are control records")
 		}

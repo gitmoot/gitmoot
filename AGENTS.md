@@ -99,12 +99,4 @@ only points to it. A change that users notice updates the skill in the same pull
 - `/repos/`, `/dist/` and `/.gitmoot/evals/` are ignored by git; changes there never show up.
 - Notes for one machine go into `CLAUDE.local.md`. Never commit it; if git shows it, add it to
   `.git/info/exclude`.
-
-## Workload mode
-
-**Current mode: THROUGHPUT.**
-
-This is normal work: several independent pull requests at a time. The merge gate
-(`internal/workflow/workload_mode_gate.go`) reads the line above. Do not change it in passing:
-a pull request that touches it is held until a maintainer has posted this note for its head:
-`[workload-mode-reconciliation repo=<owner/repo> pr=<n> head=<40 characters> mode=<mode> decision_note=<note id|none>]`.
+- Jerry or jarvis can ask for a pause of new work at any time.

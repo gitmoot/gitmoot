@@ -135,7 +135,7 @@ func TestHubClientAddsNotesInsideTheRolesScope3278(t *testing.T) {
 			t.Errorf("%v: exit %d %q, want %q", refused.args, code, diag, refused.want)
 		}
 	}
-	for _, control := range []string{"[org:directive-cancel id=1 by=gitmoot]", "text\n  [operating-mode repo=gitmoot/implementation mode=DRAIN]", "[ org:directive to=gm-omp-nag from=gitmoot] x"} {
+	for _, control := range []string{"[org:directive-cancel id=1 by=gitmoot]", "text\n  [review-receipt repo=gitmoot/implementation]", "[ org:directive to=gm-omp-nag from=gitmoot] x"} {
 		if code, _, diag := add(control, "--repo", "gitmoot/implementation"); code == 0 || !strings.Contains(diag, "control records") {
 			t.Errorf("control record %q: exit %d %q", control, code, diag)
 		}

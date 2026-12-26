@@ -666,15 +666,8 @@ func runWorkflowNote(args []string, stdout, stderr io.Writer) int {
 	noAuto := fs.Bool("no-auto", false, "disable Herdr coordinator identity detection")
 	summary := fs.String("summary", "", "legacy alias for the stable campaign description")
 	status := fs.String("status", "", "live campaign status escape hatch")
-	// --repo sets the note row's repo COLUMN and nothing else. It existed before
-	// #2202 only in the company of --remember, which is why removing the memory
-	// surface took it too; review found that regressed something unrelated.
-	// ListRepoWorkflowNotesByBodyPrefix reads operating-mode and reconciliation
-	// notes through TWO bounded windows, one repo-scoped and one for the repoless
-	// rows, precisely because #1783 measured a single repoless window letting one
-	// repo's notes crowd out another's decision note. With no way to set the
-	// column, every handwritten note lands in the shared window and that crowding
-	// becomes structural rather than opt-in. The flag comes back on its own terms.
+	// --repo sets the note row's repo column so repo-scoped queries can match
+	// notes by repository without scanning unrelated repos.
 	repo := fs.String("repo", "", "repo binding recorded on the note row, as owner/repo")
 	jsonOutput := fs.Bool("json", false, "print the stored note as JSON")
 	if helpRequested(args) {
