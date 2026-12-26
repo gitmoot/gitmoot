@@ -120,6 +120,80 @@ func TestReplyWakeDrainPassSharesOneDeliveryUntilItClaims(t *testing.T) {
 	})
 }
 
+// #3352. A config change during a pass also counts for what the pass reports:
+// the reason it records for a waiting row, and its closing health check.
+func TestReplyWakeDrainPassReportsOnACurrentOrgConfig(t *testing.T) {
+	ctx := context.Background()
+	const paneOfB = "pane=\"w1:p3\"\n"
+	// run drains mail for a, b and c, whose seats are working, and changes the
+	// config after the given number of probes.
+	run := func(t *testing.T, before, after func(string) string, probes int) (deferralNoticeFixture, db.Message, error) {
+		store, sink, _, home := replyWakeTestHarness(t, []replyWakeTestRole{{"owner", "w1:p1"}, {"a", "w1:p2"}, {"b", "w1:p3"}, {"c", "w1:p4"}})
+		state := org.StateWorking
+		withOrgProvider(t, countingOrgProvider{state: &state, calls: new(int)})
+		worker := defaultJobWorker(store, io.Discard, home)
+		installReplyWakeProductionSink(t, worker, sink.sink)
+		f := deferralNoticeFixture{t: t, store: store}
+		var toB db.Message
+		var newest time.Time
+		for _, recipient := range []string{"a", "b", "c"} {
+			var message db.Message
+			message, newest = f.send("owner", recipient)
+			if recipient == "b" {
+				toB = message
+			}
+		}
+		configFile := config.PathsForHome(home).ConfigFile
+		original, err := os.ReadFile(configFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(original), paneOfB) {
+			t.Fatal("fixture: b's pane not found in the config")
+		}
+		write := func(change func(string) string) {
+			if err := os.WriteFile(configFile, []byte(change(string(original))), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		write(before)
+		seen := 0
+		_, err = drainReplyWakeOutboxWithHealth(ctx, store, newest, replyWakeCoalescingWindow, func(ctx context.Context) (replyWakeDelivery, error) {
+			delivery, err := worker.replyWakeDelivery(ctx)
+			ready := delivery.ready
+			delivery.ready = func(ctx context.Context, role string) (messageRecipientStatus, error) {
+				status, err := ready(ctx, role)
+				if seen++; seen == probes {
+					write(after)
+				}
+				return status, err
+			}
+			return delivery, err
+		})
+		return f, toB, err
+	}
+	seated := func(body string) string { return body }
+	unseated := func(body string) string { return strings.Replace(body, paneOfB, "", 1) }
+
+	t.Run("a seat added before its reason is recorded", func(t *testing.T) {
+		f, message, err := run(t, unseated, seated, 1)
+		if row := f.wakeRow(message); err != nil || row.lastError != "" {
+			t.Fatalf("wake of b = %+v, health error %v; want no reason recorded: b had its seat by then", row, err)
+		}
+	})
+	t.Run("a seat that stays away is recorded", func(t *testing.T) {
+		f, message, err := run(t, unseated, unseated, 1)
+		if row := f.wakeRow(message); err == nil || row.lastError != messageRecipientNoSeatReason {
+			t.Fatalf("wake of b = %+v, health error %v; want %q and an unhealthy drain", row, err, messageRecipientNoSeatReason)
+		}
+	})
+	t.Run("a seat removed before the health check", func(t *testing.T) {
+		if _, _, err := run(t, seated, unseated, 3); err == nil {
+			t.Fatal("health check reported nothing, want b's mail as undeliverable")
+		}
+	})
+}
+
 // The drain evaluates the same rows a second time before a claim, so sorting
 // out the rows no rule routes must leave the others where they are.
 func TestAuthorizedMessageEventBatchLeavesItsRowsForASecondLook(t *testing.T) {
