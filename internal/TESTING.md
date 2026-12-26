@@ -74,4 +74,4 @@ numbers from there:
   from the split, and nothing fails.
 - Run only one race job at a time on one machine. What the race detector sees depends on
   timing, and two such jobs disturb each other. This is a precaution, not a measurement.
-- One package is quick: `CGO_ENABLED=1 go test -race ./internal/db/`.
+- One package: `CGO_ENABLED=1 go test -race -timeout 25m ./internal/daemon/`.

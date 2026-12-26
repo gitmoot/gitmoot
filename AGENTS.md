@@ -45,8 +45,8 @@ go vet ./...
 
 CI runs the full suite, the e2e tests and the race tests (`cli`, `db`, `workflow`, `daemon`)
 on every pull request and again in the merge queue; a pull request that changes only `go.mod`
-or `go.sum` skips e2e and race until the queue. Do not repeat all that locally; if you need it,
-use `fleet-job`. CI never runs a live `omp`: test changes to real runs yourself.
+or `go.sum` skips e2e and race until the queue. Do not repeat all that locally. CI never runs a
+live `omp`: test changes to real runs yourself.
 
 - **Always pass `-timeout 25m`** for `internal/cli` and `internal/db`. A package that stops at
   600 seconds hit Go's default limit; that says nothing about the code.
@@ -75,8 +75,6 @@ Read `internal/TESTING.md` when a test run times out or seems to hang, when Go f
   (details: `CONTRIBUTING.md`).
 - **Migrations are appended at the end** of the list, never changed or reordered. If two open
   pull requests add one, the second to merge rebases first.
-- A foreground `gitmoot ask` that is killed leaves a lock on its runtime session; clear that
-  lock to go on.
 - `--policy workspace-write` lets an agent edit files, not run commands. An agent that must run
   `go`, `git` or `gh` needs `danger-full-access`.
 
@@ -108,4 +106,5 @@ only points to it. A change that users notice updates the skill in the same pull
 
 This is normal work: several independent pull requests at a time. The merge gate
 (`internal/workflow/workload_mode_gate.go`) reads the line above. Do not change it in passing:
-a pull request that touches it is held until a matching mode record exists.
+a pull request that touches it is held until a maintainer has posted this note for its head:
+`[workload-mode-reconciliation repo=<owner/repo> pr=<n> head=<40 characters> mode=<mode> decision_note=<note id|none>]`.
