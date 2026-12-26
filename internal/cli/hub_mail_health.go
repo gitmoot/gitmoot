@@ -20,46 +20,42 @@ const hubMailStallAfter = 15 * time.Minute
 var hubMailWatchStart = time.Now()
 
 // hubMailStall describes a stall that a machine without an open notice has to
-// be reported for, or is "". A silence before watchStart does not count: the
-// hub was down and no client could ask.
+// be reported for, or is "". Each role that has ever asked is judged on its
+// own; a silence before watchStart does not count because the hub was down.
 func hubMailStall(machine db.HubMailMachine, watchStart, now time.Time) string {
-	last := hubMailLastClaim(machine)
-	if now.Sub(laterTime(last, watchStart)) > hubMailStallAfter {
-		return fmt.Sprintf("its gitmoot client has not asked for mail since %s", last.UTC().Format("2006-01-02 15:04Z"))
-	}
+	var reasons []string
 	for _, role := range machine.Roles {
-		if hubMailRefusing(role) {
-			return fmt.Sprintf("its gitmoot client asks for mail but has handed back every message to %s since %s; its reason: %s",
-				role.Role, role.RefusingSince.UTC().Format("2006-01-02 15:04Z"), role.RefusingReason)
+		if reason := hubMailRoleStall(role, watchStart, now); reason != "" {
+			reasons = append(reasons, reason)
 		}
+	}
+	return strings.Join(reasons, "; ")
+}
+
+func hubMailRoleStall(role db.HubMailRole, watchStart, now time.Time) string {
+	if now.Sub(laterTime(role.LastClaimAt, watchStart)) > hubMailStallAfter {
+		return fmt.Sprintf("%s has not asked for mail since %s", role.Role, role.LastClaimAt.UTC().Format("2006-01-02 15:04Z"))
+	}
+	if role.RefusalStalled(hubMailStallAfter) {
+		return fmt.Sprintf("%s asks for mail but has handed back every message since %s (reason: %s)",
+			role.Role, role.RefusingSince.UTC().Format("2006-01-02 15:04Z"), role.RefusingReason)
 	}
 	return ""
 }
 
-// hubMailRefusing reports a run of refusals longer than hubMailStallAfter. It
-// is measured between two real refusals and only a delivery ends it, so time
-// in which nothing was offered or the operator held the mail proves nothing.
-func hubMailRefusing(role db.HubMailRole) bool {
-	return role.RefusedAt.Sub(role.RefusingSince) > hubMailStallAfter
-}
-
-// hubMailRecovered reports whether a reported machine is well again: its
-// client asks for mail and has not just refused any.
+// hubMailRecovered reports whether a reported machine is well again: every
+// role that has ever asked asked within hubMailStallAfter and has no open
+// refusal run (RefusingSince is zero, so a delivery ended it).
 func hubMailRecovered(machine db.HubMailMachine, now time.Time) bool {
+	if len(machine.Roles) == 0 {
+		return false
+	}
 	for _, role := range machine.Roles {
-		if hubMailRefusing(role) || now.Sub(role.RefusedAt) <= hubMailStallAfter {
+		if !role.RefusingSince.IsZero() || now.Sub(role.LastClaimAt) > hubMailStallAfter {
 			return false
 		}
 	}
-	return now.Sub(hubMailLastClaim(machine)) <= hubMailStallAfter
-}
-
-func hubMailLastClaim(machine db.HubMailMachine) time.Time {
-	var last time.Time
-	for _, role := range machine.Roles {
-		last = laterTime(last, role.LastClaimAt)
-	}
-	return last
+	return true
 }
 
 // noticeStalledHubMail reports a machine that stopped delivering mail once,

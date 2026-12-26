@@ -42,8 +42,16 @@ func (s *Store) AddHubMachine(ctx context.Context, machine HubMachine) (HubMachi
 		return HubMachine{}, err
 	}
 	defer tx.Rollback()
-	result, err := tx.ExecContext(ctx, `INSERT INTO hub_machines(name, fingerprint, created_at, expires_at) VALUES (?, ?, ?, ?)`,
-		machine.Name, machine.Fingerprint, formatWorkspaceTime(machine.CreatedAt), formatWorkspaceTime(machine.ExpiresAt))
+	// Take over any open mail-stall report from the newest revoked machine of
+	// the same name, so a machine re-enrolled while reported still gets its
+	// closing notice (#3345).
+	result, err := tx.ExecContext(ctx, `INSERT INTO hub_machines(name, fingerprint, created_at, expires_at, mail_stall_reported_at)
+		VALUES (?, ?, ?, ?, COALESCE((
+			SELECT mail_stall_reported_at FROM hub_machines
+			WHERE name = ? AND revoked_at != ''
+			ORDER BY revoked_at DESC, id DESC LIMIT 1
+		), ''))`,
+		machine.Name, machine.Fingerprint, formatWorkspaceTime(machine.CreatedAt), formatWorkspaceTime(machine.ExpiresAt), machine.Name)
 	if err != nil {
 		if strings.Contains(err.Error(), "UNIQUE constraint failed: hub_machines.name") {
 			return HubMachine{}, ErrHubMachineExists

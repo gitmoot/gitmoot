@@ -2,9 +2,11 @@ package cli
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -20,12 +22,18 @@ type hubMailFixture struct {
 	store   *db.Store
 	client  *http.Client
 	base    string
+	roles   []string
 	resolve replyWakeDeliveryResolver
 	start   time.Time
 }
 
 // deimos's machine is "m"; its parent and the held-wake watcher differ.
 func newHubMailFixture(t *testing.T) *hubMailFixture {
+	t.Helper()
+	return newHubMailFixtureRoles(t, "deimos")
+}
+
+func newHubMailFixtureRoles(t *testing.T, roles ...string) *hubMailFixture {
 	t.Helper()
 	home := messageTestHome(t)
 	file := config.PathsForHome(home).ConfigFile
@@ -41,8 +49,17 @@ func newHubMailFixture(t *testing.T) *hubMailFixture {
 	if err := os.WriteFile(file, []byte(text), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	f := &hubMailFixture{t: t, home: home, start: time.Now()}
-	f.client, f.base = hubWorkClient(t, home, "deimos")
+	f := &hubMailFixture{t: t, home: home, roles: roles, start: time.Now()}
+	certs := filepath.Join(t.TempDir(), "m")
+	args := []string{"machine", "add", "m"}
+	for _, role := range roles {
+		args = append(args, "--role", role)
+	}
+	args = append(args, "--out", certs)
+	if code, _, diag := hubCLI(t, home, args...); code != 0 {
+		t.Fatalf("machine add exit=%d: %s", code, diag)
+	}
+	f.client, f.base = hubTestClient(t, certs, "m"), hubTestServer(t, home)
 	if f.store, err = db.Open(config.PathsForHome(home).Database); err != nil {
 		t.Fatal(err)
 	}
@@ -53,28 +70,51 @@ func newHubMailFixture(t *testing.T) *hubMailFixture {
 	return f
 }
 
-func (f *hubMailFixture) finish(outcome, reason string) {
+func (f *hubMailFixture) claimRole(role string) []hubOMPClaimed {
 	f.t.Helper()
-	claimed := hubOMPClaim(f.t, f.client, f.base)
+	status, body := hubCall(f.t, f.client, http.MethodPost, f.base+"/v1/notifications/omp/claim", role, `{}`)
+	if status != http.StatusOK {
+		f.t.Fatalf("omp claim %s: %d %s", role, status, body)
+	}
+	var response hubOMPClaimResponse
+	if err := json.Unmarshal([]byte(body), &response); err != nil {
+		f.t.Fatal(err)
+	}
+	return response.Claimed
+}
+
+func (f *hubMailFixture) finishRole(role, outcome, reason string) {
+	f.t.Helper()
+	claimed := f.claimRole(role)
 	if len(claimed) == 0 {
-		f.t.Fatal("nothing was claimed")
+		f.t.Fatalf("nothing was claimed for %s", role)
 	}
 	for _, row := range claimed {
-		if status, body := hubCall(f.t, f.client, http.MethodPost, f.base+"/v1/notifications/omp/finish", "",
+		if status, body := hubCall(f.t, f.client, http.MethodPost, f.base+"/v1/notifications/omp/finish", role,
 			fmt.Sprintf(`{"id":%d,"attempt":%q,"outcome":%q,"reason":%q}`, row.ID, row.Attempt, outcome, reason)); status != http.StatusOK {
-			f.t.Fatalf("finish %d %s", status, body)
+			f.t.Fatalf("finish %s: %d %s", role, status, body)
 		}
 	}
+}
+
+func (f *hubMailFixture) finish(outcome, reason string) {
+	f.t.Helper()
+	f.finishRole("", outcome, reason)
 }
 
 // claimedAt stands for the client's requests between now and at.
 func (f *hubMailFixture) claimedAt(at time.Time) {
 	f.t.Helper()
+	f.claimedAtRole("deimos", at)
+}
+
+func (f *hubMailFixture) claimedAtRole(role string, at time.Time) {
+	f.t.Helper()
 	machines, err := f.store.ListHubMailMachines(context.Background())
 	if err != nil || len(machines) != 1 {
 		f.t.Fatalf("machines = %+v, %v", machines, err)
 	}
-	if err := f.store.RecordHubMailClaim(context.Background(), machines[0].ID, "deimos", at.UTC()); err != nil {
+	if err := f.store.RecordHubMailClaim(context.Background(), machines[0].ID, role, at.UTC()); err != nil {
 		f.t.Fatal(err)
 	}
 }
@@ -111,8 +151,10 @@ func (f *hubMailFixture) wantNotices(step string, count int, last ...string) {
 			}
 		}
 	}
-	if got := f.notices("deimos"); len(got) != 0 {
-		f.t.Fatalf("%s: the stuck role itself was told: %q", step, got)
+	for _, role := range f.roles {
+		if got := f.notices(role); len(got) != 0 {
+			f.t.Fatalf("%s: the stuck role %s itself was told: %q", step, role, got)
+		}
 	}
 }
 
@@ -218,14 +260,19 @@ func TestHubMailNoticeSkipsTheMachinesOwnRoles(t *testing.T) {
 // one minute to another.
 func (f *hubMailFixture) refusedFor(from, to int) {
 	f.t.Helper()
+	f.refusedForRole("deimos", from, to)
+}
+
+func (f *hubMailFixture) refusedForRole(role string, from, to int) {
+	f.t.Helper()
 	for minute := from; minute <= to; minute += 5 {
 		at := f.start.Add(time.Duration(minute) * time.Minute)
-		f.claimedAt(at)
+		f.claimedAtRole(role, at)
 		machines, err := f.store.ListHubMailMachines(context.Background())
 		if err != nil {
 			f.t.Fatal(err)
 		}
-		if err := f.store.RecordHubMailRefusal(context.Background(), machines[0].ID, "deimos", "dialog (no_tui_handle)", at.UTC(), hubMailStallAfter); err != nil {
+		if err := f.store.RecordHubMailRefusal(context.Background(), machines[0].ID, role, "dialog (no_tui_handle)", at.UTC(), hubMailStallAfter); err != nil {
 			f.t.Fatal(err)
 		}
 	}
@@ -325,9 +372,119 @@ func TestHubMailSingleRefusalsAreNoStall(t *testing.T) {
 	f.wantNotices("16 minutes of refusals", 1)
 }
 
+func TestHubMailMultiRoleOneStopsAsking(t *testing.T) {
+	f := newHubMailFixtureRoles(t, "deimos", "gm-omp-impl")
+	f.claimRole("deimos")
+	f.claimRole("gm-omp-impl")
+
+	// gm-omp-impl keeps asking while deimos stops.
+	f.claimedAtRole("gm-omp-impl", f.start.Add(16*time.Minute))
+	f.check(16 * time.Minute)
+	f.wantNotices("one role silent", 1, "deimos has not asked for mail since")
+
+	// gm-omp-impl asking again does not clear the report while deimos is still silent.
+	f.claimedAtRole("gm-omp-impl", f.start.Add(20*time.Minute))
+	f.check(20 * time.Minute)
+	f.wantNotices("still silent", 1)
+
+	// Once deimos asks again too, the closing notice goes out.
+	f.claimedAtRole("deimos", f.start.Add(25*time.Minute))
+	f.claimedAtRole("gm-omp-impl", f.start.Add(25*time.Minute))
+	f.check(25 * time.Minute)
+	f.wantNotices("both ask again", 2, "works again")
+}
+
+func TestHubMailMultiRoleOneRefusesWhileOtherDelivers(t *testing.T) {
+	f := newHubMailFixtureRoles(t, "deimos", "gm-omp-impl")
+	f.claimRole("deimos")
+	f.claimRole("gm-omp-impl")
+
+	// deimos refuses for >15m while gm-omp-impl delivers a message.
+	f.refusedForRole("deimos", 0, 20)
+	sendTestMessage(t, f.home, "gm-omp-nag", "gm-omp-impl", "Healthy role mail.")
+	f.finishRole("gm-omp-impl", "delivered", "")
+	f.claimedAtRole("gm-omp-impl", f.start.Add(20*time.Minute))
+	f.check(20 * time.Minute)
+	f.wantNotices("one role refuses", 1, "deimos", "dialog (no_tui_handle)")
+
+	// Another delivery on the healthy role does not end the report.
+	sendTestMessage(t, f.home, "gm-omp-nag", "gm-omp-impl", "More healthy mail.")
+	f.finishRole("gm-omp-impl", "delivered", "")
+	f.claimedAtRole("deimos", f.start.Add(25*time.Minute))
+	f.claimedAtRole("gm-omp-impl", f.start.Add(25*time.Minute))
+	f.check(25 * time.Minute)
+	f.wantNotices("only healthy role delivered", 1)
+
+	// A delivery on the refusing role clears its run and closes the report.
+	sendTestMessage(t, f.home, "gm-omp-nag", "deimos", "Recovery mail.")
+	f.finishRole("deimos", "delivered", "")
+	f.claimedAtRole("deimos", f.start.Add(30*time.Minute))
+	f.claimedAtRole("gm-omp-impl", f.start.Add(30*time.Minute))
+	f.check(30 * time.Minute)
+	f.wantNotices("refusing role delivered", 2, "works again")
+}
+
+// A machine reported for silence that comes back, refuses briefly, and then
+// has nothing to claim stays reported until a delivery proves it works again.
+func TestHubMailSilenceThenShortRefusalStaysReportedUntilDelivery(t *testing.T) {
+	f := newHubMailFixture(t)
+	hubOMPClaim(t, f.client, f.base)
+	f.check(16 * time.Minute)
+	f.wantNotices("silent", 1, "has not asked for mail since")
+
+	// Returns and refuses a single message through the hub endpoint.
+	refused := wakeOutboxIDForMessage(t, f.home, "deimos", sendTestMessage(t, f.home, "gm-omp-nag", "deimos", "Refused once."))
+	f.finish("deferred", "dialog")
+	if _, err := f.store.SupersedePendingWakeRows(context.Background(), "deimos", []int64{refused}, "cleared for test", time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+	if claimed := hubOMPClaim(t, f.client, f.base); len(claimed) != 0 {
+		t.Fatalf("claimed = %+v, want empty", claimed)
+	}
+
+	// Keeps asking with nothing to claim well past hubMailStallAfter: still reported.
+	f.checkAsking(40)
+	f.wantNotices("after short refusal and nothing to claim", 1)
+	f.checkAsking(60)
+	f.wantNotices("still no delivery", 1)
+
+	// Only a real delivery closes the report.
+	sendTestMessage(t, f.home, "gm-omp-nag", "deimos", "Delivered at last.")
+	f.finish("delivered", "")
+	f.checkAsking(61)
+	f.wantNotices("delivered", 2, "works again")
+}
+
+// Revoking and re-enrolling a reported machine carries over the open report so
+// the new certificate still triggers the closing notice.
+func TestHubMailReenrolledMachineGetsClosingNotice(t *testing.T) {
+	f := newHubMailFixture(t)
+	hubOMPClaim(t, f.client, f.base)
+	f.check(16 * time.Minute)
+	f.wantNotices("silent", 1, "has not asked for mail since")
+
+	if code, _, diag := hubCLI(t, f.home, "machine", "revoke", "m"); code != 0 {
+		t.Fatalf("machine revoke exit=%d: %s", code, diag)
+	}
+	certs := filepath.Join(t.TempDir(), "m2")
+	if code, _, diag := hubCLI(t, f.home, "machine", "add", "m", "--role", "deimos", "--out", certs); code != 0 {
+		t.Fatalf("machine re-add exit=%d: %s", code, diag)
+	}
+	client2 := hubTestClient(t, certs, "m")
+	hubOMPClaim(t, client2, f.base)
+	f.check(time.Minute)
+	f.wantNotices("re-enrolled and asks again", 2, "works again")
+}
+
 func TestClientDeliverRefusesAnIntervalTheHubWouldReport(t *testing.T) {
 	var stdout, stderr strings.Builder
-	if code := runClient([]string{"deliver", "--interval", "6m", "--home", t.TempDir()}, &stdout, &stderr); code != 2 || !strings.Contains(stderr.String(), "5m") {
-		t.Fatalf("exit %d, stderr %q", code, stderr.String())
+	want := clientDeliverMaxInterval.String()
+	if code := runClient([]string{"deliver", "--interval", "6m", "--home", t.TempDir()}, &stdout, &stderr); code != 2 || !strings.Contains(stderr.String(), want) {
+		t.Fatalf("exit %d, stderr %q, want %q", code, stderr.String(), want)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := runClient([]string{"deliver", "--help"}, &stdout, &stderr); code != 0 || !strings.Contains(stderr.String(), want) {
+		t.Fatalf("help exit %d, stderr %q, want %q", code, stderr.String(), want)
 	}
 }
