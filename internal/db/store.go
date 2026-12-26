@@ -275,6 +275,9 @@ func (s *Store) DatabasePath() string {
 	return s.path
 }
 
+// walSwitchBudget is a variable so that a test need not wait for it.
+var walSwitchBudget = sqliteBusyTimeoutMillis * time.Millisecond
+
 func configureWritableSQLite(ctx context.Context, db *sql.DB) error {
 	// auto_vacuum must be selected before the first table is created. Fresh
 	// homes therefore start with the page metadata needed for bounded
@@ -294,13 +297,16 @@ func configureWritableSQLite(ctx context.Context, db *sql.DB) error {
 	}
 	// While one connection switches a new file to WAL, SQLite refuses another
 	// one at once instead of waiting for busy_timeout. Wait the same time here.
-	retryCtx, cancel := context.WithTimeout(ctx, sqliteBusyTimeoutMillis*time.Millisecond)
+	// Report SQLite's own error: callers take the retry budget's
+	// context.DeadlineExceeded for a requested stop.
+	retryCtx, cancel := context.WithTimeout(ctx, walSwitchBudget)
 	defer cancel()
-	if err := retryBusyWrite(retryCtx, func() error {
-		_, err := db.ExecContext(ctx, `PRAGMA journal_mode=WAL`)
-		return err
-	}); err != nil {
-		return fmt.Errorf("configure sqlite WAL: %w", err)
+	var walErr error
+	if retryBusyWrite(retryCtx, func() error {
+		_, walErr = db.ExecContext(ctx, `PRAGMA journal_mode=WAL`)
+		return walErr
+	}) != nil {
+		return fmt.Errorf("configure sqlite WAL: %w", walErr)
 	}
 	return nil
 }
