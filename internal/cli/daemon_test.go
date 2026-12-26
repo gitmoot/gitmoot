@@ -648,6 +648,18 @@ type countingCandidateStore struct {
 	taskReclaim    int32
 	malformedOwner int32
 	jobEventCursor int32
+	jobRepos       int32
+	runningJobs    int32
+}
+
+func (c *countingCandidateStore) JobRepos(ctx context.Context, ids []string) (map[string]string, error) {
+	atomic.AddInt32(&c.jobRepos, 1)
+	return c.inner.JobRepos(ctx, ids)
+}
+
+func (c *countingCandidateStore) ListRunningJobsUpdatedBefore(ctx context.Context, before time.Time) ([]db.Job, error) {
+	atomic.AddInt32(&c.runningJobs, 1)
+	return c.inner.ListRunningJobsUpdatedBefore(ctx, before)
 }
 
 func (c *countingCandidateStore) JobIDsWithPendingAdvanceRetry(ctx context.Context) ([]string, error) {
@@ -748,4 +760,12 @@ func (s *flakyCandidateStore) FirstMalformedNonFinalJob(context.Context) (string
 // candidate queries themselves.
 func (s *flakyCandidateStore) MaxJobEventID(context.Context) (int64, error) {
 	return 0, nil
+}
+
+func (s *flakyCandidateStore) JobRepos(context.Context, []string) (map[string]string, error) {
+	return nil, nil
+}
+
+func (s *flakyCandidateStore) ListRunningJobsUpdatedBefore(context.Context, time.Time) ([]db.Job, error) {
+	return nil, nil
 }

@@ -3676,6 +3676,39 @@ func (s *Store) JobIDsWithPendingCommentRetry(ctx context.Context) ([]string, er
 	return s.jobIDsByQuery(ctx, jobIDsWithPendingCommentRetrySQL)
 }
 
+// JobRepos returns the owning repo of each job in ids, in one query; an id
+// without a row is absent. The projected repo column answers, so no payload is
+// decoded (#3340). Only for a row whose column is empty is the payload decoded,
+// by the decoder that fills the column.
+func (s *Store) JobRepos(ctx context.Context, ids []string) (map[string]string, error) {
+	repos := make(map[string]string, len(ids))
+	if len(ids) == 0 {
+		return repos, nil
+	}
+	encoded, err := json.Marshal(ids)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT id, repo, CASE WHEN repo = '' THEN payload END FROM jobs
+		WHERE id IN (SELECT value FROM json_each(?))`, string(encoded))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id, repo string
+		var payload sql.NullString
+		if err := rows.Scan(&id, &repo, &payload); err != nil {
+			return nil, err
+		}
+		if repo == "" {
+			repo = jobProjectionFromPayload(payload.String).Repo
+		}
+		repos[id] = repo
+	}
+	return repos, rows.Err()
+}
+
 // CommentRetryState is one job's PR result-comment delivery state.
 type CommentRetryState struct {
 	// Pending reports that the newest of comment_post_failed, comment_posted,

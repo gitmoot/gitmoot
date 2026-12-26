@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"io"
@@ -127,8 +128,10 @@ func configuredDaemonQuietKillAfter(home string, stdout io.Writer) time.Duration
 // short, two-sample confirmation window; legacy rows still require the original
 // stale-age, byte-progress, and lease evidence. scopeTrusted is
 // worker.jobScope.trusted(): whether this process's startup repair has
-// verified the projected repo column of every live row.
-func (s *daemonLivenessSweep) sweepRunningJobLiveness(ctx context.Context, store *db.Store, stdout io.Writer, paths config.Paths, now time.Time, staleAfter, quietAfter time.Duration, repoFilter, rootFilter string, scopeTrusted bool) error {
+// verified the projected repo column of every live row. The running rows come
+// from cand, read once per pass for every repo, so each is re-read before it
+// is judged.
+func (s *daemonLivenessSweep) sweepRunningJobLiveness(ctx context.Context, store *db.Store, stdout io.Writer, paths config.Paths, now time.Time, staleAfter, quietAfter time.Duration, repoFilter, rootFilter string, scopeTrusted bool, cand *tickCandidates) error {
 	if s == nil {
 		return nil
 	}
@@ -136,12 +139,24 @@ func (s *daemonLivenessSweep) sweepRunningJobLiveness(ctx context.Context, store
 	if candidateAge <= 0 || candidateAge > daemonDeadRuntimeReapAfter {
 		candidateAge = daemonDeadRuntimeReapAfter
 	}
-	jobs, err := store.ListRunningJobsUpdatedBefore(ctx, now.Add(-candidateAge))
+	jobs, err := cand.runningJobsUpdatedBefore(ctx, now.Add(-candidateAge))
 	if err != nil {
 		return err
 	}
-	for _, job := range jobs {
-		if !runningJobMatchesRepo(job, repoFilter, scopeTrusted) || !queuedJobMatchesSession(job, rootFilter) {
+	for _, listed := range jobs {
+		if !runningJobMatchesRepo(listed, repoFilter, scopeTrusted) || !queuedJobMatchesSession(listed, rootFilter) {
+			continue
+		}
+		job, err := store.GetJob(ctx, listed.ID)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if job.State != listed.State || job.UpdatedAt != listed.UpdatedAt {
+			// Finished or restarted since the shared query: the next pass
+			// lists it again if it is still old enough.
 			continue
 		}
 		if err := s.evaluate(ctx, store, stdout, paths, now, staleAfter, quietAfter, job); err != nil {

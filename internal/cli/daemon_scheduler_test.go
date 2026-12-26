@@ -3960,6 +3960,14 @@ func (s *scriptedCursorStore) FirstMalformedNonFinalJob(context.Context) (string
 	return "", nil
 }
 
+func (s *scriptedCursorStore) JobRepos(context.Context, []string) (map[string]string, error) {
+	return nil, nil
+}
+
+func (s *scriptedCursorStore) ListRunningJobsUpdatedBefore(context.Context, time.Time) ([]db.Job, error) {
+	return nil, nil
+}
+
 // The cursor cache may DEFER an advancement by at most one tick; it must never
 // DROP one. The mutant this kills is recording the cursor AFTER the query instead
 // of before: an event written while the query is in flight would then be covered
