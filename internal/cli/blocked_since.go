@@ -471,7 +471,7 @@ func runBlockedRoleWakeOnce(ctx context.Context, store *db.Store, home string, s
 	// predates the refresh by design: a one-minute-old observation is inside
 	// the mirror's freshness model, and re-loading here would let a mid-tick
 	// transition split the lane's view of the fleet.
-	refreshOrgArchiveMirror(ctx, store, stdout, now.UTC(), deps.archiveList)
+	refreshOrgArchiveMirror(ctx, store, stdout, now.UTC(), orgConfig, deps.archiveList)
 	if deps.provider == nil {
 		writeLine(stdout, "blocked_since role loop: nil org presence provider factory; skipped")
 		return
