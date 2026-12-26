@@ -705,7 +705,11 @@ func (c *tickConfigCache) blockedJobTTL(home string) time.Duration {
 }
 
 func (c *tickConfigCache) quietKillAfter(home string, stdout io.Writer) time.Duration {
-	quietAfter, _ := c.quietKill.get(home, func(h string) (time.Duration, error) { return configuredDaemonQuietKillAfter(h, stdout), nil })
+	quietAfter, err := c.quietKill.get(home, configuredDaemonQuietKillAfter)
+	if err != nil {
+		writeLine(stdout, "quiet_kill_after config invalid; using default %s: %v", config.DefaultDaemonQuietKillAfter, err)
+		return config.DefaultDaemonQuietKillAfter
+	}
 	return quietAfter
 }
 

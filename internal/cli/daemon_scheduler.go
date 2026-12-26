@@ -1490,22 +1490,28 @@ func (c *tickCandidates) runningJobsUpdatedBefore(ctx context.Context, before ti
 // repo's in candidate order. nil until the tick's first repo sorted them.
 type retryCandidatesByRepo map[string][]string
 
-// ownedBy returns the candidates in ids that repoFilter's pass must look at
-// (all of them when it is empty). The candidate sets are host-wide and the
-// retry passes run once per enabled repo, so the first repo sorts them with one
-// query for the whole tick (#2530, #3340).
+// ownedBy returns the candidates that repoFilter's pass must look at (all of
+// them when it is empty). The candidate sets are host-wide and the retry passes
+// run once per enabled repo, so the first repo lists and sorts them for the
+// whole tick (#2530, #3340).
 //
 // A pass still re-reads its own candidates fresh and re-runs every original
 // predicate on that row, so this can never make a pass act on a job it would
-// have skipped. The most a payload whose repo changed mid-tick can cost is
-// being picked up by its new repo's pass one tick (one second) later. Like
-// candidateMemo it memoizes only success.
-func (r *retryCandidatesByRepo) ownedBy(ctx context.Context, store tickCandidateStore, ids []string, repoFilter string) ([]string, error) {
+// have skipped. It can make a pass miss one: jobs.repo is trusted when it is
+// filled, and the startup repair of that column skips finished jobs, so a
+// finished job whose column names another repo than its payload is not retried.
+// Every payload writer keeps the two equal. Like candidateMemo it memoizes only
+// success.
+func (r *retryCandidatesByRepo) ownedBy(ctx context.Context, store tickCandidateStore, list func(context.Context) ([]string, error), repoFilter string) ([]string, error) {
 	repoFilter = strings.TrimSpace(repoFilter)
 	if repoFilter == "" {
-		return ids, nil
+		return list(ctx)
 	}
 	if *r == nil {
+		ids, err := list(ctx)
+		if err != nil {
+			return nil, err
+		}
 		repos, err := store.JobRepos(ctx, ids)
 		if err != nil {
 			return nil, err
@@ -1735,11 +1741,7 @@ func (c *tickCandidates) firstMalformedNonFinalJob(ctx context.Context) (string,
 // whole-repo idleness (which a steady backlog can prevent indefinitely, freezing
 // merge retries).
 func retryPendingJobAdvancements(ctx context.Context, worker jobWorker, repoFilter string, rootFilter string, checkoutHeld func(string) bool, cand *tickCandidates) error {
-	jobIDs, err := cand.advanceRetryCandidates(ctx)
-	if err != nil {
-		return err
-	}
-	jobIDs, err = cand.advanceByRepo.ownedBy(ctx, cand.store, jobIDs, repoFilter)
+	jobIDs, err := cand.advanceByRepo.ownedBy(ctx, cand.store, cand.advanceRetryCandidates, repoFilter)
 	if err != nil {
 		return err
 	}
@@ -2743,11 +2745,7 @@ func jobStateEligibleForWorktreeReclaim(state string) bool {
 // abandons it at the attempt cap (#2688). Comment retries never touch a checkout,
 // so (unlike advancements) they take no checkoutHeld gate.
 func retryPendingJobComments(ctx context.Context, worker jobWorker, repoFilter string, rootFilter string, cand *tickCandidates) error {
-	jobIDs, err := cand.commentRetryCandidates(ctx)
-	if err != nil {
-		return err
-	}
-	jobIDs, err = cand.commentByRepo.ownedBy(ctx, cand.store, jobIDs, repoFilter)
+	jobIDs, err := cand.commentByRepo.ownedBy(ctx, cand.store, cand.commentRetryCandidates, repoFilter)
 	if err != nil {
 		return err
 	}
