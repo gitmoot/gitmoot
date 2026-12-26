@@ -762,8 +762,9 @@ If a message was handed over to a local pane more than 10 minutes (and at most
 24 hours) ago, and the recipient's agent is not working and its status has not
 changed since before the submission, each sender gets one notice naming its
 message IDs and `[org] held_wake_watcher` gets one copy; a role that has sent a
-message or run gitmoot since its last status change is not reported. That repeats only
-if the agent starts a new turn and stalls again; `gitmoot message show` prints
+message, run `org brief`, or started a dispatch with `--org-role` since its last
+status change is not reported. That repeats only if the agent starts a new turn
+and stalls again; `gitmoot message show` prints
 `notification=submitted (no turn seen)` from the recorded marker.
 
 To have a coordinator also hear about every held message, name its role in

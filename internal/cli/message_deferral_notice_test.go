@@ -640,6 +640,56 @@ func TestMessageNoTurnNotice(t *testing.T) {
 		}
 	})
 
+	t.Run("role sent message after status_since but before oldest candidate", func(t *testing.T) {
+		f := newDeferralNoticeFixtureWith(t, "agent:worker",
+			[]replyWakeTestRole{{"alice", "w1:p3"}, {"jarvis", "w1:p5"}},
+			"[org]\nheld_wake_watcher = \"jarvis\"\n",
+		)
+		f.bindWorker()
+		episode := base.Add(-30 * time.Minute)
+		f.snapshot.States["worker"] = org.RoleLiveState{State: org.StateIdle, StatusSince: &episode}
+
+		// Worker's message has a LOWER id than the oldest candidate message.
+		earlier, _ := f.send("worker", "alice")
+		raw, err := sql.Open("sqlite", f.store.DatabasePath())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer raw.Close()
+		if _, err := raw.Exec(`UPDATE workflow_notes SET created_at = ? WHERE id = ?`,
+			episode.Add(5*time.Minute).Format("2006-01-02 15:04:05"), earlier.ID); err != nil {
+			t.Fatal(err)
+		}
+		m, _ := f.send("alice", "worker")
+		if earlier.ID >= m.ID {
+			t.Fatalf("expected worker message id %d < candidate message id %d", earlier.ID, m.ID)
+		}
+		f.deliverAt(base, "", m)
+
+		f.tick(base.Add(12 * time.Minute))
+		if got := f.noTurnNotices(); len(got) != 0 {
+			t.Fatalf("notices = %+v, want none when role sent a message after status_since before oldest candidate", got)
+		}
+	})
+
+	t.Run("owner role with pane delivered by Gram gets no notice", func(t *testing.T) {
+		f := newDeferralNoticeFixtureWith(t, "agent:worker",
+			[]replyWakeTestRole{{"alice", "w1:p3"}, {"jarvis", "w1:p5"}},
+			"[org]\nheld_wake_watcher = \"jarvis\"\n",
+		)
+		episode := base.Add(-30 * time.Minute)
+		f.snapshot.PaneBindings["owner"] = org.PaneBinding{PaneID: "w1:p1"}
+		f.snapshot.Sessions["owner"] = org.SessionActivity{PaneID: "w1:p1", Agent: "omp"}
+		f.snapshot.States["owner"] = org.RoleLiveState{State: org.StateIdle, StatusSince: &episode}
+
+		m, _ := f.send("alice", "owner")
+		f.deliverAt(base, "owner gram gram-1 accepted by herdr (not proof of reading)", m)
+		f.tick(base.Add(12 * time.Minute))
+		if got := f.noTurnNotices(); len(got) != 0 {
+			t.Fatalf("notices = %+v, want none for owner Gram delivery", got)
+		}
+	})
+
 	t.Run("skips non-stuck and excluded cases", func(t *testing.T) {
 		for _, tc := range []struct {
 			name    string
@@ -677,7 +727,7 @@ func TestMessageNoTurnNotice(t *testing.T) {
 				name:    "remote client receipt",
 				state:   org.StateIdle,
 				since:   func() *time.Time { v := base.Add(-20 * time.Minute); return &v }(),
-				receipt: db.WakeOutboxOMPClientReceiptPrefix + "mac",
+				receipt: "omp-client:mac",
 				age:     15 * time.Minute,
 			},
 			{

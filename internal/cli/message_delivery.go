@@ -7,7 +7,6 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/gitmoot/gitmoot/internal/cockpit"
@@ -243,20 +242,8 @@ func noticeStalledSeatWakes(
 	if len(order) == 0 {
 		return
 	}
-	if loadOrg == nil && resolve != nil {
-		delivery, err := resolve(ctx)
-		if err != nil {
-			slog.Warn("seat wake stall notice: resolve delivery", "error", err)
-			return
-		}
-		loadOrg = delivery.loadOrg
-	}
-	if loadOrg == nil {
-		return
-	}
-	cfg, err := loadOrg()
-	if err != nil {
-		slog.Warn("seat wake stall notice: load org registry", "error", err)
+	cfg, ok := loadNoticeOrgConfig(ctx, loadOrg, resolve, "seat wake stall notice")
+	if !ok {
 		return
 	}
 	for _, seat := range order {
@@ -478,20 +465,8 @@ func noticeDeferredMessages(
 	if len(owed) == 0 {
 		return
 	}
-	if loadOrg == nil && resolve != nil {
-		delivery, err := resolve(ctx)
-		if err != nil {
-			slog.Warn("message deferral notice: resolve delivery", "error", err)
-			return
-		}
-		loadOrg = delivery.loadOrg
-	}
-	if loadOrg == nil {
-		return
-	}
-	cfg, err := loadOrg()
-	if err != nil {
-		slog.Warn("message deferral notice: load org registry", "error", err)
+	cfg, ok := loadNoticeOrgConfig(ctx, loadOrg, resolve, "message deferral notice")
+	if !ok {
 		return
 	}
 	// Routine mail a coordinator holds on purpose is not late (#3239): its
@@ -512,9 +487,7 @@ func noticeDeferredMessages(
 		slog.Warn("message deferral notice: routine mail hold", "error", err)
 		return
 	}
-	rawWatcher := cfg.HeldWakeWatcher()
-	watcher := ""
-	watcherResolved := false
+	watcherFor := newNoticeWatcherResolver(cfg, "message deferral notice")
 	for _, notice := range owed {
 		if until, held := heldUntil[notice.row.ID]; held && !now.After(until.Add(messageDeferralNoticeAfter)) {
 			continue
@@ -533,20 +506,9 @@ func noticeDeferredMessages(
 		// already told, and a held wake to the watcher would only queue
 		// behind itself. Resolve and warn about an unregistered watcher only
 		// when an eligible notice would actually get a copy.
-		if rawWatcher != "" && !strings.EqualFold(rawWatcher, sender) && !strings.EqualFold(rawWatcher, recipient) {
-			if !watcherResolved {
-				watcherResolved = true
-				if _, registered := cfg.Role(rawWatcher); registered {
-					watcher = rawWatcher
-				} else {
-					// A typo must not stop the sender's notice: skip only the copy.
-					slog.Warn("message deferral notice: [org] held_wake_watcher is not a registered role; no copy sent", "watcher", rawWatcher)
-				}
-			}
-			if watcher != "" {
-				send.Watcher = watcher
-				send.WatcherBody = heldWakeWatcherNoticeBody(notice.row.MessageID, sender, recipient, waited, notice.reason)
-			}
+		if watcher := watcherFor(sender, recipient); watcher != "" {
+			send.Watcher = watcher
+			send.WatcherBody = heldWakeWatcherNoticeBody(notice.row.MessageID, sender, recipient, waited, notice.reason)
 		}
 		if _, err := notifier.SendMessageDeferralNotice(ctx, send, now); err != nil {
 			slog.Warn("message deferral notice failed",
@@ -598,41 +560,88 @@ func heldWakeWatcherNoticeBody(messageID int64, sender, recipient, waited, reaso
 		messageID, sender, recipient, waited, reason, sender)
 }
 
+// loadNoticeOrgConfig loads the org registry for a wake notice, reusing the
+// pass's loadOrg when present and otherwise resolving delivery once.
+func loadNoticeOrgConfig(ctx context.Context, loadOrg func() (config.OrgConfig, error), resolve replyWakeDeliveryResolver, label string) (config.OrgConfig, bool) {
+	if loadOrg == nil && resolve != nil {
+		delivery, err := resolve(ctx)
+		if err != nil {
+			slog.Warn(label+": resolve delivery", "error", err)
+			return config.OrgConfig{}, false
+		}
+		loadOrg = delivery.loadOrg
+	}
+	if loadOrg == nil {
+		return config.OrgConfig{}, false
+	}
+	cfg, err := loadOrg()
+	if err != nil {
+		slog.Warn(label+": load org registry", "error", err)
+		return config.OrgConfig{}, false
+	}
+	return cfg, true
+}
+
+// newNoticeWatcherResolver lazily validates [org] held_wake_watcher the first
+// time an eligible notice would send it a copy (skipping any excluded role).
+func newNoticeWatcherResolver(cfg config.OrgConfig, label string) func(exclude ...string) string {
+	rawWatcher := cfg.HeldWakeWatcher()
+	watcher := ""
+	resolved := false
+	return func(exclude ...string) string {
+		if rawWatcher == "" {
+			return ""
+		}
+		for _, role := range exclude {
+			if strings.EqualFold(rawWatcher, role) {
+				return ""
+			}
+		}
+		if !resolved {
+			resolved = true
+			if _, registered := cfg.Role(rawWatcher); registered {
+				watcher = rawWatcher
+			} else {
+				// A typo must not stop the sender's notice: skip only the copy.
+				slog.Warn(label+": [org] held_wake_watcher is not a registered role; no copy sent", "watcher", rawWatcher)
+			}
+		}
+		return watcher
+	}
+}
+
 type noTurnNoticeStore interface {
 	ListRecentDeliveredPaneWakes(ctx context.Context, since, before time.Time) ([]db.DeliveredPaneWake, error)
 	GetOrgRolePresence(ctx context.Context, role string) (db.OrgRolePresence, bool, error)
-	RoleSentMessageSince(ctx context.Context, role string, minNoteID int64, since time.Time) (bool, error)
-	SendMessageNoTurnNotice(ctx context.Context, notice db.MessageNoTurnNotice) (db.NoTurnNoticeResult, error)
+	RoleSentMessageSince(ctx context.Context, role string, since time.Time) (bool, error)
+	SendMessageNoTurnNotice(ctx context.Context, notice db.MessageNoTurnNotice) error
 }
 
-var noTurnCheckState struct {
-	mu   sync.Mutex
-	last map[any]time.Time
+// noTurnCheckGate bounds the no-turn scan to at most once a minute per drain
+// loop; nil means unthrottled.
+type noTurnCheckGate struct {
+	last time.Time
 }
 
-func noTurnCheckDue(store any, now time.Time) bool {
-	if store == nil || reflect.ValueOf(store).Kind() != reflect.Pointer {
+func (g *noTurnCheckGate) due(now time.Time) bool {
+	if g == nil {
 		return true
 	}
-	noTurnCheckState.mu.Lock()
-	defer noTurnCheckState.mu.Unlock()
-	if noTurnCheckState.last == nil {
-		noTurnCheckState.last = map[any]time.Time{}
-	}
-	if prev, ok := noTurnCheckState.last[store]; ok {
-		if delta := now.Sub(prev); delta >= 0 && delta < messageNoTurnCheckInterval {
+	if !g.last.IsZero() {
+		if delta := now.Sub(g.last); delta >= 0 && delta < messageNoTurnCheckInterval {
 			return false
 		}
 	}
-	noTurnCheckState.last[store] = now
+	g.last = now
 	return true
 }
 
 // noticeNoTurnMessages checks recently delivered pane wakes (at most once a
-// minute per store) and tells each sender, plus [org] held_wake_watcher, once
-// per status_since episode when the recipient's bound agent is not working and
-// its status_since is earlier than the submission, unless the role has sent a
-// message or run gitmoot since its last status change (proving Herdr's status stale).
+// minute per drain loop) and tells each sender, plus [org] held_wake_watcher,
+// once per status_since episode when the recipient's bound agent is not working
+// and its status_since is earlier than the submission, unless the role has sent
+// a message, run `org brief`, or started a dispatch with `--org-role` since its
+// last status change (proving Herdr's status stale).
 //
 // It reuses the drain's orgSnapshotMemo in ctx so it adds no Herdr call when
 // the drain already probed the snapshot, and is best effort like
@@ -643,9 +652,10 @@ func noticeNoTurnMessages(
 	now time.Time,
 	loadOrg func() (config.OrgConfig, error),
 	resolve replyWakeDeliveryResolver,
+	gate *noTurnCheckGate,
 ) {
 	notifier, ok := store.(noTurnNoticeStore)
-	if !ok || !noTurnCheckDue(store, now) {
+	if !ok || !gate.due(now) {
 		return
 	}
 	since := now.UTC().Add(-messageNoTurnNoticeMaxAge)
@@ -658,52 +668,20 @@ func noticeNoTurnMessages(
 	if len(candidates) == 0 {
 		return
 	}
-	if loadOrg == nil && resolve != nil {
-		delivery, err := resolve(ctx)
-		if err != nil {
-			slog.Warn("message no-turn notice: resolve delivery", "error", err)
-			return
-		}
-		loadOrg = delivery.loadOrg
-	}
-	if loadOrg == nil {
-		return
-	}
-	cfg, err := loadOrg()
-	if err != nil {
-		slog.Warn("message no-turn notice: load org registry", "error", err)
+	cfg, ok := loadNoticeOrgConfig(ctx, loadOrg, resolve, "message no-turn notice")
+	if !ok {
 		return
 	}
 	byRole := map[string][]db.DeliveredPaneWake{}
 	var roles []string
-	var minNoteID int64
 	for _, row := range candidates {
 		key := strings.ToLower(strings.TrimSpace(row.TargetRole))
 		if _, seen := byRole[key]; !seen {
 			roles = append(roles, key)
 		}
 		byRole[key] = append(byRole[key], row)
-		if row.SourceNoteID > 0 && (minNoteID == 0 || row.SourceNoteID < minNoteID) {
-			minNoteID = row.SourceNoteID
-		}
 	}
-	rawWatcher := cfg.HeldWakeWatcher()
-	watcher := ""
-	watcherResolved := false
-	resolveWatcher := func() string {
-		if rawWatcher == "" {
-			return ""
-		}
-		if !watcherResolved {
-			watcherResolved = true
-			if _, registered := cfg.Role(rawWatcher); registered {
-				watcher = rawWatcher
-			} else {
-				slog.Warn("message no-turn notice: [org] held_wake_watcher is not a registered role; no copy sent", "watcher", rawWatcher)
-			}
-		}
-		return watcher
-	}
+	watcherFor := newNoticeWatcherResolver(cfg, "message no-turn notice")
 	registered := func(role string) bool {
 		_, ok := cfg.Role(role)
 		return ok
@@ -728,20 +706,20 @@ func noticeNoTurnMessages(
 		if !present || live.State == org.StateWorking || live.StatusSince == nil {
 			continue
 		}
-		var stuckIDs []int64
+		var stuck []db.DeliveredPaneWake
 		for _, wake := range byRole[roleKey] {
 			// Truncate attemptedAt to milliseconds to match Herdr's unix-ms
 			// status_since resolution on the same host.
 			if live.StatusSince.Before(wake.AttemptedAt.Truncate(time.Millisecond)) {
-				stuckIDs = append(stuckIDs, wake.ID)
+				stuck = append(stuck, wake)
 			}
 		}
-		if len(stuckIDs) == 0 {
+		if len(stuck) == 0 {
 			continue
 		}
 		statusName := string(orUnknownState(live.State))
 		statusSince := live.StatusSince.UTC()
-		active, err := roleActiveSinceStatus(ctx, notifier, role.Name, minNoteID, statusSince)
+		active, err := roleActiveSinceStatus(ctx, notifier, role.Name, statusSince)
 		if err != nil {
 			slog.Warn("message no-turn notice: check role activity", "role", role.Name, "error", err)
 			continue
@@ -749,17 +727,13 @@ func noticeNoTurnMessages(
 		if active {
 			continue
 		}
-		w := resolveWatcher()
-		if strings.EqualFold(w, role.Name) {
-			w = ""
-		}
-		_, err = notifier.SendMessageNoTurnNotice(ctx, db.MessageNoTurnNotice{
+		err = notifier.SendMessageNoTurnNotice(ctx, db.MessageNoTurnNotice{
 			TargetRole: role.Name,
 			Episode:    statusSince,
-			WakeIDs:    stuckIDs,
+			Wakes:      stuck,
 			Registered: registered,
-			Watcher:    w,
-			SenderBody: func(_ string, messageIDs []int64, submittedAt time.Time) string {
+			Watcher:    watcherFor(role.Name),
+			SenderBody: func(messageIDs []int64, submittedAt time.Time) string {
 				return messageNoTurnSenderNoticeBody(messageIDs, role.Name, submittedAt, statusName, statusSince)
 			},
 			WatcherBody: func(senders []string, messageIDs []int64, submittedAt time.Time) string {
@@ -767,7 +741,7 @@ func noticeNoTurnMessages(
 			},
 		})
 		if err != nil {
-			slog.Warn("message no-turn notice failed", "role", role.Name, "wake_outbox_rows", stuckIDs, "error", err)
+			slog.Warn("message no-turn notice failed", "role", role.Name, "error", err)
 		}
 	}
 }
@@ -775,7 +749,7 @@ func noticeNoTurnMessages(
 // roleActiveSinceStatus reports whether role has recorded gitmoot activity
 // (org_role_presence.last_seen_at or a sent message) strictly after
 // statusSince, proving Herdr's status stale.
-func roleActiveSinceStatus(ctx context.Context, store noTurnNoticeStore, role string, minNoteID int64, statusSince time.Time) (bool, error) {
+func roleActiveSinceStatus(ctx context.Context, store noTurnNoticeStore, role string, statusSince time.Time) (bool, error) {
 	presence, found, err := store.GetOrgRolePresence(ctx, role)
 	if err != nil {
 		return false, fmt.Errorf("read role presence: %w", err)
@@ -785,16 +759,11 @@ func roleActiveSinceStatus(ctx context.Context, store noTurnNoticeStore, role st
 			return true, nil
 		}
 	}
-	if minNoteID > 0 {
-		sent, err := store.RoleSentMessageSince(ctx, role, minNoteID, statusSince)
-		if err != nil {
-			return false, fmt.Errorf("read sent messages: %w", err)
-		}
-		if sent {
-			return true, nil
-		}
+	sent, err := store.RoleSentMessageSince(ctx, role, statusSince)
+	if err != nil {
+		return false, fmt.Errorf("read sent messages: %w", err)
 	}
-	return false, nil
+	return sent, nil
 }
 
 func messageNoTurnSenderNoticeBody(messageIDs []int64, recipient string, submittedAt time.Time, status string, statusSince time.Time) string {

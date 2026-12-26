@@ -3735,19 +3735,24 @@ WHERE EXISTS (
 	// Track delivered pane wakes whose recipient started no turn afterwards:
 	// no_turn_notice_at holds the stuck episode's status_since timestamp so each
 	// sender and watcher is told once per episode and `message show` can mark
-	// such rows without a live Herdr call. All three indexes are partial so no
-	// existing wake_outbox query changes plan.
+	// such rows without a live Herdr call. idx_wake_outbox_delivered_attempted
+	// and idx_wake_outbox_no_turn_episode are partial on no_turn_notice_at;
+	// idx_wake_outbox_coalesced_into is also used by FinishHubWakeAttempt's
+	// carried-rows UPDATE; idx_messages_sender_id serves the newest-message
+	// lookup per sender.
 	`
 ALTER TABLE wake_outbox ADD COLUMN no_turn_notice_at TEXT NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS idx_wake_outbox_delivered_attempted
 	ON wake_outbox(attempted_at, id)
-	WHERE state = 'delivered' AND attempted_at IS NOT NULL AND no_turn_notice_at = '';
+	WHERE state = 'delivered' AND attempted_at IS NOT NULL AND no_turn_notice_at = '' AND last_error = '';
 CREATE INDEX IF NOT EXISTS idx_wake_outbox_no_turn_episode
 	ON wake_outbox(target_role, no_turn_notice_at, id)
 	WHERE no_turn_notice_at != '';
 CREATE INDEX IF NOT EXISTS idx_wake_outbox_coalesced_into
 	ON wake_outbox(coalesced_into)
 	WHERE coalesced_into IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_messages_sender_id
+	ON messages(sender, id DESC);
 	`,
 }
 

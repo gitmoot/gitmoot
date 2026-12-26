@@ -20,7 +20,7 @@ import (
 // hubOMPReceiptPrefix marks a wake row delivered by a remote machine's gitmoot
 // client to its local omp inbox add-on (#2710). The full receipt is
 // omp-client:<machine>.
-const hubOMPReceiptPrefix = db.WakeOutboxOMPClientReceiptPrefix
+const hubOMPReceiptPrefix = "omp-client:"
 
 // hubOMPClaimed is one claimed row as the client receives it. Attempt names
 // this delivery attempt; finish must echo it, so an outcome from an older

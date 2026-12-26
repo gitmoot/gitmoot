@@ -118,14 +118,17 @@ func TestMessageNoTurnNoticeMigrationAndQueryPlan(t *testing.T) {
 		t.Fatalf("listNoTurnEpisodeWakeIDsSQL plan does not use episode index:\n%s", epPlan)
 	}
 	carriedPlan := explainPlan(t, store, listCarriedMessagesSQL, 1)
-	if !strings.Contains(carriedPlan, "idx_wake_outbox_coalesced_into") || strings.Contains(carriedPlan, "SCAN wake_outbox") {
-		t.Fatalf("listCarriedMessagesSQL plan does not use coalesced_into index:\n%s", carriedPlan)
+	if !strings.Contains(carriedPlan, "idx_wake_outbox_coalesced_into") ||
+		!strings.Contains(carriedPlan, "SEARCH m USING INDEX idx_messages_source (source_kind=? AND source_id=? AND recipient=?)") ||
+		strings.Contains(carriedPlan, "SCAN wake_outbox") {
+		t.Fatalf("listCarriedMessagesSQL plan does not use coalesced_into + full idx_messages_source key:\n%s", carriedPlan)
 	}
-	sentPlan := explainPlan(t, store, roleSentMessageSinceSQL, 1, "worker", base.Format(workflowNoteTimeLayout))
-	if !strings.Contains(sentPlan, "SEARCH m USING INTEGER PRIMARY KEY") ||
+	sentPlan := explainPlan(t, store, roleSentMessageSinceSQL, "worker")
+	if !strings.Contains(sentPlan, "idx_messages_sender_id") ||
 		!strings.Contains(sentPlan, "SEARCH n USING INTEGER PRIMARY KEY") ||
-		strings.Contains(sentPlan, "SCAN m") || strings.Contains(sentPlan, "SCAN n") {
-		t.Fatalf("roleSentMessageSinceSQL plan is not a primary-key SEARCH on both tables:\n%s", sentPlan)
+		strings.Contains(sentPlan, "TEMP B-TREE") ||
+		strings.Contains(sentPlan, "SCAN ") {
+		t.Fatalf("roleSentMessageSinceSQL plan does not use idx_messages_sender_id + PK search:\n%s", sentPlan)
 	}
 
 	// Atomicity and coalesced rows: two messages coalesced into one delivered
@@ -155,9 +158,10 @@ func TestMessageNoTurnNoticeMigrationAndQueryPlan(t *testing.T) {
 	}
 	episode := base.Add(-30 * time.Minute)
 	reg := func(role string) bool { return role == "alice" || role == "bob" || role == "jarvis" }
-	if _, err := store.SendMessageNoTurnNotice(ctx, MessageNoTurnNotice{
-		TargetRole: "worker", Episode: episode, WakeIDs: []int64{w1}, Registered: reg, Watcher: "jarvis",
-		SenderBody:  func(string, []int64, time.Time) string { return "sender notice" },
+	wakes := []DeliveredPaneWake{{ID: w1, TargetRole: "worker", AttemptedAt: base}}
+	if err := store.SendMessageNoTurnNotice(ctx, MessageNoTurnNotice{
+		TargetRole: "worker", Episode: episode, Wakes: wakes, Registered: reg, Watcher: "jarvis",
+		SenderBody:  func([]int64, time.Time) string { return "sender notice" },
 		WatcherBody: func([]string, []int64, time.Time) string { return "" },
 	}); err == nil {
 		t.Fatal("expected error on empty watcher body")
@@ -173,18 +177,20 @@ func TestMessageNoTurnNoticeMigrationAndQueryPlan(t *testing.T) {
 		t.Fatalf("no_turn_notice_at after rollback = %q, %v; want empty", marker, err)
 	}
 
-	res, err := store.SendMessageNoTurnNotice(ctx, MessageNoTurnNotice{
-		TargetRole: "worker", Episode: episode, WakeIDs: []int64{w1}, Registered: reg, Watcher: "jarvis",
-		SenderBody: func(s string, ids []int64, _ time.Time) string { return "no-turn for " + s },
+	if err := store.SendMessageNoTurnNotice(ctx, MessageNoTurnNotice{
+		TargetRole: "worker", Episode: episode, Wakes: wakes, Registered: reg, Watcher: "jarvis",
+		SenderBody: func(ids []int64, _ time.Time) string { return "no-turn notice" },
 		WatcherBody: func(senders []string, ids []int64, _ time.Time) string {
 			return "watcher for " + strings.Join(senders, ",")
 		},
-	})
-	if err != nil {
+	}); err != nil {
 		t.Fatal(err)
 	}
-	if !res.NotifiedWatcher || len(res.NotifiedSenders) != 2 {
-		t.Fatalf("SendMessageNoTurnNotice result = %+v", res)
+	for _, who := range []string{"alice", "bob", "jarvis"} {
+		inbox, err := store.ListMessages(ctx, who, 0, 10)
+		if err != nil || len(inbox) != 1 || inbox[0].Sender != MessageSystemSender {
+			t.Fatalf("%s inbox = %+v, %v; want 1 system notice", who, inbox, err)
+		}
 	}
 	for _, id := range []int64{m1.ID, m2.ID} {
 		got, err := store.GetMessage(ctx, id, "worker")
