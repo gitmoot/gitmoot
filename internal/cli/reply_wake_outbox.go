@@ -686,7 +686,8 @@ func (p *replyWakeDrainPass) queueExpiry(recipient string, ids []int64, reason s
 // are queued for flushExpiry instead.
 func (p *replyWakeDrainPass) deferRows(ctx context.Context, recipient string, ids []int64, reason string, now time.Time) error {
 	recorder, ok := p.store.(interface {
-		DeferMessageNotifications(context.Context, []int64, string, bool) error
+		DeferMessageNotifications(context.Context, []int64, string) error
+		DeferRemoteNotifications(context.Context, []int64, string, time.Time) (map[int64]string, error)
 	})
 	if !ok {
 		return nil
@@ -695,15 +696,19 @@ func (p *replyWakeDrainPass) deferRows(ctx context.Context, recipient string, id
 	if len(keep) == 0 {
 		return nil
 	}
-	// A remote client's own reason says more than "waits for the client".
-	remote := reason == cockpit.NotificationRemotePending
-	if err := recorder.DeferMessageNotifications(ctx, keep, reason, remote); err != nil {
+	var clientReasons map[int64]string
+	if reason == cockpit.NotificationRemotePending {
+		var err error
+		if clientReasons, err = recorder.DeferRemoteNotifications(ctx, keep, reason, now.Add(-remoteClientReasonFresh)); err != nil {
+			return err
+		}
+	} else if err := recorder.DeferMessageNotifications(ctx, keep, reason); err != nil {
 		return err
 	}
 	var changed []int64
 	for _, id := range keep {
-		if remote && strings.HasPrefix(p.rows[id].LastError, db.RemoteClientReasonPrefix) {
-			p.deferredReasons[id] = p.rows[id].LastError
+		if clientReason := clientReasons[id]; clientReason != "" && clientReason != reason {
+			p.deferredReasons[id] = clientReason
 			continue
 		}
 		if p.rows[id].LastError != reason {

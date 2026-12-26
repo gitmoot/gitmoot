@@ -139,7 +139,7 @@ func TestHubMailRefusalIsReportedOncePerMachine(t *testing.T) {
 	f.finish("delivered", "")
 	f.claimedAt(f.start.Add(41 * time.Minute))
 	f.check(41 * time.Minute)
-	f.wantNotices("delivered", 2, "is delivered again")
+	f.wantNotices("delivered", 2, "works again")
 	f.check(42 * time.Minute)
 	f.wantNotices("over once", 2)
 }
@@ -158,18 +158,60 @@ func TestHubMailSilentClientIsReported(t *testing.T) {
 	f.wantNotices("after 16 minutes", 1, "has not asked for mail since")
 	f.claimedAt(f.start.Add(20 * time.Minute))
 	f.check(20 * time.Minute)
-	f.wantNotices("asks again", 2, "is delivered again")
+	f.wantNotices("asks again", 2, "works again")
 }
 
-func TestHubMailHeldForTheOperatorIsNoRefusal(t *testing.T) {
+// Only a claim ends a reported silence, not a restarted daemon that has not
+// heard from the client either.
+func TestHubMailRestartDoesNotEndAReportedSilence(t *testing.T) {
+	f := newHubMailFixture(t)
+	hubOMPClaim(t, f.client, f.base)
+	f.check(16 * time.Minute)
+	f.wantNotices("silent", 1)
+	for _, minutes := range []time.Duration{30, 40, 50} {
+		noticeStalledHubMail(context.Background(), f.store, f.resolve, f.start.Add(30*time.Minute), f.start.Add(minutes*time.Minute))
+		f.wantNotices(fmt.Sprintf("restarted, minute %d", minutes), 1)
+	}
+}
+
+// A machine reported for refusing and then switched off is not well again.
+func TestHubMailRefusingMachineThatGoesSilentStaysReported(t *testing.T) {
+	f := newHubMailFixture(t)
+	sendTestMessage(t, f.home, "gm-omp-nag", "deimos", "Waiting mail.")
+	f.finish("deferred", "dialog")
+	f.claimedAt(f.start.Add(16 * time.Minute))
+	f.check(16 * time.Minute)
+	f.wantNotices("refusing", 1)
+	f.claimedAt(f.start.Add(20 * time.Minute))
+	f.check(2 * time.Hour)
+	f.wantNotices("switched off", 1)
+}
+
+// The minutes before a restart do not count towards a refusal either.
+func TestHubMailRefusalCountsFromTheRestart(t *testing.T) {
+	f := newHubMailFixture(t)
+	sendTestMessage(t, f.home, "gm-omp-nag", "deimos", "Waiting mail.")
+	f.finish("deferred", "dialog")
+	f.claimedAt(f.start.Add(time.Hour))
+	restart := f.start.Add(time.Hour)
+	noticeStalledHubMail(context.Background(), f.store, f.resolve, restart, restart.Add(5*time.Minute))
+	f.wantNotices("just restarted", 0)
+}
+
+// A message held for the operator neither starts a refusal nor ends one.
+func TestHubMailHeldForTheOperatorIsNeutral(t *testing.T) {
 	for _, reason := range []string{"operator_active (recent_key)", "draft", "busy"} {
-		f := newHubMailFixture(t)
-		sendTestMessage(t, f.home, "gm-omp-nag", "deimos", "Waiting mail.")
-		f.finish("deferred", "dialog")
-		f.finish("deferred", reason)
-		f.claimedAt(f.start.Add(30 * time.Minute))
-		f.check(30 * time.Minute)
-		f.wantNotices(reason, 0)
+		for before, want := range map[string]int{"": 0, "dialog": 1} {
+			f := newHubMailFixture(t)
+			sendTestMessage(t, f.home, "gm-omp-nag", "deimos", "Waiting mail.")
+			if before != "" {
+				f.finish("deferred", before)
+			}
+			f.finish("deferred", reason)
+			f.claimedAt(f.start.Add(30 * time.Minute))
+			f.check(30 * time.Minute)
+			f.wantNotices(before+" then "+reason, want)
+		}
 	}
 }
 
@@ -218,12 +260,16 @@ func TestDaemonPassKeepsTheRemoteClientsReason(t *testing.T) {
 	if rows[refused].LastError != kept || rows[fresh].LastError != cockpit.NotificationRemotePending {
 		t.Fatalf("last errors = %q and %q", rows[refused].LastError, rows[fresh].LastError)
 	}
+	if pass.deferredReasons[refused] != kept || pass.deferredReasons[fresh] != cockpit.NotificationRemotePending {
+		t.Fatalf("the senders would be told %v", pass.deferredReasons)
+	}
+	// A client that stopped asking no longer explains why the message waits.
 	pass = &replyWakeDrainPass{store: f.store, rows: rows, deferredReasons: map[int64]string{}}
-	if err := pass.deferRows(ctx, "deimos", []int64{refused, fresh}, cockpit.NotificationRemotePending, time.Now()); err != nil {
+	if err := pass.deferRows(ctx, "deimos", []int64{refused}, cockpit.NotificationRemotePending, time.Now().Add(6*time.Minute)); err != nil {
 		t.Fatal(err)
 	}
-	if pass.deferredReasons[refused] != kept {
-		t.Fatalf("the sender would be told %q", pass.deferredReasons[refused])
+	if pass.deferredReasons[refused] != cockpit.NotificationRemotePending {
+		t.Fatalf("after the client went silent: %q", pass.deferredReasons[refused])
 	}
 	// Any other reason of the daemon still replaces it.
 	if err := pass.deferRows(ctx, "deimos", []int64{refused}, "recipient busy elsewhere", time.Now()); err != nil {

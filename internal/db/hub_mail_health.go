@@ -2,6 +2,7 @@ package db
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"strings"
@@ -9,17 +10,57 @@ import (
 )
 
 // RemoteClientReasonPrefix starts the last_error of a pending wake row whose
-// recipient's machine refused it, so the daemon's own pass can tell the
-// client's reason from its own and leave it in place (#3347).
+// recipient's machine refused it (#3347).
 const RemoteClientReasonPrefix = "refused by the client on "
+
+// DeferRemoteNotifications records reason on pending rows whose recipient is
+// on another machine, except on those that machine's client refused after
+// clientSince: its own reason says more. It returns the reason each pending
+// row now has.
+func (s *Store) DeferRemoteNotifications(ctx context.Context, ids []int64, reason string, clientSince time.Time) (map[int64]string, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	reasons := make(map[int64]string, len(ids))
+	for _, id := range ids {
+		var current, updated string
+		err := tx.QueryRowContext(ctx, `SELECT last_error, updated_at FROM wake_outbox WHERE id = ? AND state = 'pending'`, id).Scan(&current, &updated)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if strings.HasPrefix(current, RemoteClientReasonPrefix) {
+			at, err := time.Parse(time.RFC3339Nano, updated)
+			if err != nil {
+				return nil, fmt.Errorf("wake %d: %w", id, err)
+			}
+			if at.After(clientSince) {
+				reasons[id] = current
+				continue
+			}
+		}
+		reasons[id] = reason
+		if current == reason {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE wake_outbox SET last_error = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id = ? AND state = 'pending'`, reason, id); err != nil {
+			return nil, err
+		}
+	}
+	return reasons, tx.Commit()
+}
 
 // HubMailRole is what one role's mail client on a machine last did.
 type HubMailRole struct {
 	Role string
 	// LastClaimAt is when the client last asked for mail; zero when never.
 	LastClaimAt time.Time
-	// RefusingSince is when it began to hand every message back; zero while it
-	// delivers, has nothing to deliver, or waits for the operator.
+	// RefusingSince is when it began to hand every message back; a delivery or
+	// nothing left to deliver ends it.
 	RefusingSince  time.Time
 	RefusingReason string
 }
@@ -29,9 +70,9 @@ type HubMailRole struct {
 type HubMailMachine struct {
 	ID   int64
 	Name string
-	// Reported is set while the machine's stall notice is out.
-	Reported bool
-	Roles    []HubMailRole
+	// ReportedAt is when the machine's stall notice went out; zero when none is.
+	ReportedAt time.Time
+	Roles      []HubMailRole
 }
 
 // RecordHubMailClaim records a client's request for mail and when it was made.
@@ -91,7 +132,9 @@ func (s *Store) ListHubMailMachines(ctx context.Context) ([]HubMailMachine, erro
 		if role.RefusingSince, err = parseWorkspaceTime(refusing); err != nil {
 			return nil, fmt.Errorf("hub machine %s: %w", machine.Name, err)
 		}
-		machine.Reported = reported != ""
+		if machine.ReportedAt, err = parseWorkspaceTime(reported); err != nil {
+			return nil, fmt.Errorf("hub machine %s: %w", machine.Name, err)
+		}
 		if last := len(machines) - 1; last >= 0 && machines[last].ID == machine.ID {
 			machines[last].Roles = append(machines[last].Roles, role)
 			continue

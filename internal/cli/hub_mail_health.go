@@ -19,35 +19,52 @@ const hubMailStallAfter = 15 * time.Minute
 // while the hub is down, so a silence is counted from here at the earliest.
 var hubMailWatchStart = time.Now()
 
-// hubMailRefusal is the reason to count against a client that deferred a
-// message, or "" when the message waits for the operator or a running turn.
-func hubMailRefusal(reason string) string {
-	word, _, _ := strings.Cut(reason, " ")
-	switch word {
-	case "operator_active", "draft", "busy":
-		return ""
-	}
-	return reason
-}
+// remoteClientReasonFresh is how long a waiting message keeps showing its
+// client's last reason. A client that still asks renews it every few seconds.
+const remoteClientReasonFresh = 5 * time.Minute
 
-// hubMailStall describes what is wrong with a machine's mail, or is "".
+// hubMailStall describes a stall that a machine without an open notice has to
+// be reported for, or is "". Time before watchStart does not count: the hub
+// was down and no client could ask.
 func hubMailStall(machine db.HubMailMachine, watchStart, now time.Time) string {
-	last := watchStart
-	for _, role := range machine.Roles {
-		if role.LastClaimAt.After(last) {
-			last = role.LastClaimAt
-		}
-	}
-	if now.Sub(last) > hubMailStallAfter {
+	last := hubMailLastClaim(machine)
+	if since := laterTime(last, watchStart); now.Sub(since) > hubMailStallAfter {
 		return fmt.Sprintf("its gitmoot client has not asked for mail since %s", last.UTC().Format("2006-01-02 15:04Z"))
 	}
 	for _, role := range machine.Roles {
-		if !role.RefusingSince.IsZero() && now.Sub(role.RefusingSince) > hubMailStallAfter {
+		if hubMailRefusing(role, now) && now.Sub(laterTime(role.RefusingSince, watchStart)) > hubMailStallAfter {
 			return fmt.Sprintf("its gitmoot client asks for mail but has handed back every message to %s since %s; its reason: %s",
 				role.Role, role.RefusingSince.UTC().Format("2006-01-02 15:04Z"), role.RefusingReason)
 		}
 	}
 	return ""
+}
+
+// hubMailRecovered reports whether a reported machine is well again. That
+// takes evidence, never only the lack of it: the client has asked since the
+// notice and still does, and refuses nothing.
+func hubMailRecovered(machine db.HubMailMachine, now time.Time) bool {
+	for _, role := range machine.Roles {
+		if hubMailRefusing(role, now) {
+			return false
+		}
+	}
+	last := hubMailLastClaim(machine)
+	return last.After(machine.ReportedAt) && now.Sub(last) <= hubMailStallAfter
+}
+
+// hubMailRefusing ignores a role its client no longer asks for: nothing can
+// end that refusal.
+func hubMailRefusing(role db.HubMailRole, now time.Time) bool {
+	return !role.RefusingSince.IsZero() && now.Sub(role.LastClaimAt) <= hubMailStallAfter
+}
+
+func hubMailLastClaim(machine db.HubMailMachine) time.Time {
+	var last time.Time
+	for _, role := range machine.Roles {
+		last = laterTime(last, role.LastClaimAt)
+	}
+	return last
 }
 
 // noticeStalledHubMail reports a machine that stopped delivering mail once,
@@ -62,8 +79,12 @@ func noticeStalledHubMail(ctx context.Context, store *db.Store, resolve replyWak
 	}
 	var org *config.OrgConfig
 	for _, machine := range machines {
-		stall := hubMailStall(machine, watchStart, now)
-		if (stall != "") == machine.Reported {
+		stall := ""
+		if machine.ReportedAt.IsZero() {
+			if stall = hubMailStall(machine, watchStart, now); stall == "" {
+				continue
+			}
+		} else if !hubMailRecovered(machine, now) {
 			continue
 		}
 		if org == nil {
@@ -78,9 +99,9 @@ func noticeStalledHubMail(ctx context.Context, store *db.Store, resolve replyWak
 		for index, role := range machine.Roles {
 			roles[index] = role.Role
 		}
-		body := fmt.Sprintf("Mail to the machine %s (%s) is delivered again.", machine.Name, strings.Join(roles, ", "))
+		body := fmt.Sprintf("Mail delivery to the machine %s (%s) works again.", machine.Name, strings.Join(roles, ", "))
 		if stall != "" {
-			body = fmt.Sprintf("Mail to the machine %s (%s) is not being delivered: %s. Messages stay queued. "+
+			body = fmt.Sprintf("Mail delivery to the machine %s (%s) has stopped: %s. Messages to it wait in the queue. "+
 				"Check `gitmoot client deliver` and the omp session on that machine; an omp session loads an updated add-on only when it is restarted. "+
 				"This is reported once; one more notice follows when it works again.",
 				machine.Name, strings.Join(roles, ", "), stall)

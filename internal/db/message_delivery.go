@@ -11,16 +11,14 @@ import (
 
 // DeferMessageNotifications records why no input was attempted. It cannot
 // reopen an attempted, uncertain or terminal delivery, or spend retry budget.
-// With keepClientReason a row keeps the reason its machine's client gave.
-func (s *Store) DeferMessageNotifications(ctx context.Context, ids []int64, reason string, keepClientReason bool) error {
+func (s *Store) DeferMessageNotifications(ctx context.Context, ids []int64, reason string) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
 	for _, id := range ids {
-		if _, err := tx.ExecContext(ctx, `UPDATE wake_outbox SET last_error=?,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=? AND state='pending' AND last_error!=? AND NOT (? AND substr(last_error,1,length(?))=?)`,
-			reason, id, reason, keepClientReason, RemoteClientReasonPrefix, RemoteClientReasonPrefix); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE wake_outbox SET last_error=?,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=? AND state='pending' AND last_error!=?`, reason, id, reason); err != nil {
 			return err
 		}
 	}

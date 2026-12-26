@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/gitmoot/gitmoot/internal/cockpit"
 	"github.com/gitmoot/gitmoot/internal/config"
 	"github.com/gitmoot/gitmoot/internal/db"
 	"github.com/gitmoot/gitmoot/internal/hub"
@@ -203,13 +204,14 @@ func registerHubOMPEndpoints(handle func(string, hubHandler), store *db.Store) {
 			return http.StatusBadRequest, nil, errors.New(`outcome must be "delivered" or "deferred"; an uncertain receipt is not reported`)
 		}
 		detail, refusal := hubOMPReceiptPrefix+caller.Machine.Name, ""
+		held := false
 		if !delivered {
 			reason := strings.TrimSpace(input.Reason)
 			if reason == "" {
 				return http.StatusBadRequest, nil, errors.New("a deferred outcome needs the add-on's reason")
 			}
 			detail = db.RemoteClientReasonPrefix + caller.Machine.Name + ": " + reason
-			refusal = hubMailRefusal(reason)
+			refusal, held = reason, cockpit.OMPHeldForOperator(reason)
 		}
 		now := time.Now().UTC()
 		if err := store.RecordHubWrite(ctx, caller.Machine.ID, caller.Role, "notifications.omp."+input.Outcome, fmt.Sprintf("%d@%s", input.ID, input.Attempt), now); err != nil {
@@ -224,10 +226,13 @@ func registerHubOMPEndpoints(handle func(string, hubHandler), store *db.Store) {
 		if err != nil {
 			return http.StatusInternalServerError, nil, fmt.Errorf("finish notification %d: %w", input.ID, err)
 		}
+		// A message held for the operator neither starts nor ends a refusal.
 		// The outcome is recorded; a failure here only delays the machine's
 		// stall notice, so it does not fail the request.
-		if err := store.SetHubMailRefusal(ctx, caller.Machine.ID, caller.Role, refusal, now); err != nil {
-			slog.Warn("record mail refusal", "machine", caller.Machine.Name, "error", err)
+		if !held {
+			if err := store.SetHubMailRefusal(ctx, caller.Machine.ID, caller.Role, refusal, now); err != nil {
+				slog.Warn("record mail refusal", "machine", caller.Machine.Name, "error", err)
+			}
 		}
 		if row, ok := inFlight.take(input.ID); ok && delivered {
 			var warnings bytes.Buffer
