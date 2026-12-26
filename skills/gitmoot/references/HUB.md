@@ -190,7 +190,8 @@ An omp seat gets its mail through its machine's omp inbox add-on, which only a
 local process can reach. Run the delivery loop on that machine:
 
 ```sh
-gitmoot client deliver            # every 10s; --once for a single pass
+gitmoot client deliver            # asks every 10s
+gitmoot client deliver --once     # a single pass
 ```
 
 Each pass claims the role's pending mail on the hub, hands it to the add-on of
