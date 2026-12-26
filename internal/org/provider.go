@@ -21,9 +21,10 @@ const (
 )
 
 type RoleLiveState struct {
-	State    LifecycleState `json:"state"`
-	Detail   string         `json:"detail,omitempty"`
-	Activity *RoleActivity  `json:"activity,omitempty"`
+	State       LifecycleState `json:"state"`
+	Detail      string         `json:"detail,omitempty"`
+	Activity    *RoleActivity  `json:"activity,omitempty"`
+	StatusSince *time.Time     `json:"status_since,omitempty"`
 }
 
 // RoleActivity identifies a completed provider turn. A nil *RoleActivity means

@@ -147,6 +147,7 @@ type registeredAgent struct {
 	} `json:"agent_session"`
 	// Live state, read for remote agents, which the local api snapshot does not list.
 	AgentStatus       string                  `json:"agent_status"`
+	StatusSinceUnixMS *json.Number            `json:"status_since_unix_ms"`
 	Turn              *json.Number            `json:"turn"`
 	LastCompletedTurn *herdrCompletedTurnWire `json:"last_completed_turn"`
 	TerminalTitle     string                  `json:"terminal_title"`
