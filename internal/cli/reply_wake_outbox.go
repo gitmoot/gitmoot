@@ -278,8 +278,12 @@ func drainReplyWakeOutboxWithHealth(ctx context.Context, store wakeOutboxStore, 
 	ctx = withOrgSnapshotMemo(ctx, pass.snapshots)
 	attemptedBefore := now.UTC().Add(-replyWakeAttemptedUnknownAfter)
 	obligations, err := store.ListWakeOutboxObligations(ctx, attemptedBefore)
-	if err != nil || obligations.Len() == 0 {
+	if err != nil {
 		return replyWakeOutboxHealth{}, err
+	}
+	if obligations.Len() == 0 {
+		noticeNoTurnMessages(ctx, store, now, nil, resolve)
+		return replyWakeOutboxHealth{}, nil
 	}
 
 	agedAttempted := len(obligations.AgedAttempted)
@@ -391,6 +395,7 @@ func drainReplyWakeOutboxWithHealth(ctx context.Context, store wakeOutboxStore, 
 	// After delivery, so a row this pass delivered is never reported waiting.
 	noticeDeferredMessages(ctx, store, current.Pending, pass.deferredReasons, now, pass.orgLoader, resolve)
 	noticeStalledSeatWakes(ctx, store, current.Pending, pass.deferredReasons, now, pass.orgLoader, resolve)
+	noticeNoTurnMessages(ctx, store, now, pass.orgLoader, resolve)
 	// The health check reads the rules again, so it reads the org config again.
 	pass.snapshots.cfg = nil
 	return classifyWakeOutboxObligations(ctx, store, current, attemptedBefore, now, pass.hold, resolve, pass.skipped, pass.paced)

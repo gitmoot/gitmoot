@@ -739,3 +739,53 @@ func TestHerdrOrgProviderTreatsUnrestoredPaneAsUnavailable(t *testing.T) {
 		t.Fatalf("running seat binding = %+v", live)
 	}
 }
+
+func TestHerdrOrgProviderMapsStatusSince(t *testing.T) {
+	const sinceMS int64 = 1798284600000
+	want := time.UnixMilli(sinceMS).UTC()
+	run := func(_ context.Context, args ...string) (string, error) {
+		switch strings.Join(args, " ") {
+		case "api snapshot":
+			return `{"result":{"snapshot":{"version":"0.9.5","panes":[
+{"pane_id":"w1:p1","agent":"omp","agent_status":"idle","status_since_unix_ms":1798284600000},
+{"pane_id":"w1:p2","agent":"omp","agent_status":"idle"},
+{"pane_id":"w1:p3","agent":"omp","agent_status":"idle","status_since_unix_ms":0}]}}}`, nil
+		case "agent list":
+			return `{"result":{"agents":[
+{"name":"stuck","pane_id":"w1:p1","agent":"omp","agent_status":"idle","status_since_unix_ms":1798284600000},
+{"name":"missing","pane_id":"w1:p2","agent":"omp","agent_status":"idle"},
+{"name":"zero","pane_id":"w1:p3","agent":"omp","agent_status":"idle","status_since_unix_ms":0}]}}`, nil
+		default:
+			t.Fatalf("unexpected command %v", args)
+			return "", nil
+		}
+	}
+	provider := newHerdrOrgProvider(run, []config.OrgRole{
+		{Name: "stuck", Pane: "agent:stuck"},
+		{Name: "missing", Pane: "agent:missing"},
+		{Name: "zero", Pane: "agent:zero"},
+	}, time.Now)
+	for _, tc := range []struct {
+		name string
+		read func(context.Context) (org.Snapshot, error)
+	}{
+		{"Snapshot", provider.Snapshot},
+		{"AgentSnapshot", provider.AgentSnapshot},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			snap, err := tc.read(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := snap.States["stuck"].StatusSince
+			if got == nil || !got.Equal(want) {
+				t.Fatalf("stuck StatusSince = %v, want %v", got, want)
+			}
+			for _, name := range []string{"missing", "zero"} {
+				if snap.States[name].StatusSince != nil {
+					t.Fatalf("%s StatusSince = %v, want nil", name, snap.States[name].StatusSince)
+				}
+			}
+		})
+	}
+}

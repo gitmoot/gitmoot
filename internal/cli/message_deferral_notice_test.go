@@ -320,3 +320,387 @@ func TestMessageDeferralNoticeSkips(t *testing.T) {
 		})
 	}
 }
+
+func (f deferralNoticeFixture) noTurnNotices() []db.Message {
+	f.t.Helper()
+	raw, err := sql.Open("sqlite", f.store.DatabasePath())
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	defer raw.Close()
+	rows, err := raw.Query(`SELECT recipient, body FROM messages WHERE sender = ? AND body LIKE '%started no turn since%' ORDER BY id`, db.MessageSystemSender)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	defer rows.Close()
+	var out []db.Message
+	for rows.Next() {
+		var message db.Message
+		if err := rows.Scan(&message.Recipient, &message.Body); err != nil {
+			f.t.Fatal(err)
+		}
+		out = append(out, message)
+	}
+	if err := rows.Err(); err != nil {
+		f.t.Fatal(err)
+	}
+	return out
+}
+
+func (f deferralNoticeFixture) deliverAt(at time.Time, receipt string, msgs ...db.Message) {
+	f.t.Helper()
+	ctx := context.Background()
+	ids := make([]int64, 0, len(msgs))
+	rows, err := f.store.ListWakeOutbox(ctx, "")
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	for _, m := range msgs {
+		found := false
+		for _, r := range rows {
+			if r.SourceID == fmt.Sprint(m.ID) && r.TargetRole == m.Recipient {
+				ids = append(ids, r.ID)
+				found = true
+				break
+			}
+		}
+		if !found {
+			f.t.Fatalf("no wake row for message %d", m.ID)
+		}
+	}
+	if ok, err := f.store.ClaimWakeOutbox(ctx, ids[0], ids[1:], at); err != nil || !ok {
+		f.t.Fatalf("ClaimWakeOutbox = %v, %v", ok, err)
+	}
+	if err := f.store.FinishWakeOutbox(ctx, ids, db.WakeOutboxStateDelivered, receipt, at.Add(time.Second)); err != nil {
+		f.t.Fatalf("FinishWakeOutbox: %v", err)
+	}
+}
+
+func TestMessageNoTurnNotice(t *testing.T) {
+	base := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+
+	t.Run("two senders several messages one episode and message show", func(t *testing.T) {
+		f := newDeferralNoticeFixtureWith(t, "agent:worker",
+			[]replyWakeTestRole{{"alice", "w1:p3"}, {"bob", "w1:p4"}, {"jarvis", "w1:p5"}},
+			"[org]\nheld_wake_watcher = \"jarvis\"\n",
+		)
+		f.bindWorker()
+		episode := base.Add(-30 * time.Minute)
+		f.snapshot.States["worker"] = org.RoleLiveState{State: org.StateIdle, StatusSince: &episode}
+
+		a1, _ := f.send("alice", "worker")
+		a2, _ := f.send("alice", "worker")
+		b1, _ := f.send("bob", "worker")
+		f.deliverAt(base, "", a1, b1)
+		f.deliverAt(base.Add(time.Minute), "", a2)
+
+		// Before 10m: no notice.
+		f.tick(base.Add(9 * time.Minute))
+		if got := f.noTurnNotices(); len(got) != 0 {
+			t.Fatalf("notices before 10m = %+v, want none", got)
+		}
+
+		// After 10m (12m > 10m for both wakes): each sender gets ONE notice
+		// naming all its message IDs, and jarvis gets ONE watcher notice.
+		f.tick(base.Add(12 * time.Minute))
+		got := f.noTurnNotices()
+		if len(got) != 3 {
+			t.Fatalf("notices = %+v, want 3 (alice, bob, jarvis)", got)
+		}
+		byRecipient := map[string]string{}
+		for _, m := range got {
+			byRecipient[m.Recipient] = m.Body
+		}
+		if body := byRecipient["alice"]; !strings.Contains(body, fmt.Sprintf("%d, %d", a1.ID, a2.ID)) ||
+			!strings.Contains(body, "status: idle since 2026-12-26 11:30Z") ||
+			!strings.Contains(body, "open question or dialog") {
+			t.Fatalf("alice notice = %q", body)
+		}
+		if body := byRecipient["bob"]; !strings.Contains(body, fmt.Sprint(b1.ID)) ||
+			!strings.Contains(body, "2026-12-26 12:00Z") {
+			t.Fatalf("bob notice = %q", body)
+		}
+		if body := byRecipient["jarvis"]; !strings.Contains(body, fmt.Sprintf("%d, %d, %d", a1.ID, a2.ID, b1.ID)) ||
+			!strings.Contains(body, "alice, bob") {
+			t.Fatalf("jarvis notice = %q", body)
+		}
+
+		// Another message from alice in the SAME episode brings no second notice.
+		a3, _ := f.send("alice", "worker")
+		f.deliverAt(base.Add(13*time.Minute), "", a3)
+		f.tick(base.Add(25 * time.Minute))
+		if got := f.noTurnNotices(); len(got) != 3 {
+			t.Fatalf("notices after same-episode message = %+v, want still 3", got)
+		}
+
+		// `gitmoot message show` prints (no turn seen) from the marker alone,
+		// with no live Herdr call.
+		withOrgProvider(t, nil)
+		var out strings.Builder
+		code := runMessage([]string{"show", fmt.Sprint(b1.ID), "--role", "bob", "--home", f.home}, &out, io.Discard)
+		if code != 0 || !strings.Contains(out.String(), "notification=submitted (no turn seen)") {
+			t.Fatalf("message show code=%d out=%q, want notification=submitted (no turn seen)", code, out.String())
+		}
+	})
+
+	t.Run("watcher is also sender not told twice", func(t *testing.T) {
+		f := newDeferralNoticeFixtureWith(t, "agent:worker",
+			[]replyWakeTestRole{{"jarvis", "w1:p5"}},
+			"[org]\nheld_wake_watcher = \"jarvis\"\n",
+		)
+		f.bindWorker()
+		episode := base.Add(-20 * time.Minute)
+		f.snapshot.States["worker"] = org.RoleLiveState{State: org.StateIdle, StatusSince: &episode}
+
+		m, _ := f.send("jarvis", "worker")
+		f.deliverAt(base, "", m)
+		f.tick(base.Add(12 * time.Minute))
+		if got := f.noTurnNotices(); len(got) != 1 || got[0].Recipient != "jarvis" {
+			t.Fatalf("notices = %+v, want 1 notice to jarvis only", got)
+		}
+	})
+
+	t.Run("new episode after a turn", func(t *testing.T) {
+		f := newDeferralNoticeFixtureWith(t, "agent:worker",
+			[]replyWakeTestRole{{"alice", "w1:p3"}, {"jarvis", "w1:p5"}},
+			"[org]\nheld_wake_watcher = \"jarvis\"\n",
+		)
+		f.bindWorker()
+		ep1 := base.Add(-30 * time.Minute)
+		f.snapshot.States["worker"] = org.RoleLiveState{State: org.StateIdle, StatusSince: &ep1}
+
+		m1, _ := f.send("alice", "worker")
+		f.deliverAt(base, "", m1)
+		f.tick(base.Add(12 * time.Minute))
+		if got := f.noTurnNotices(); len(got) != 2 {
+			t.Fatalf("episode 1 notices = %+v, want 2", got)
+		}
+
+		// Agent runs a turn -> status_since moves forward -> new message stalls.
+		ep2 := base.Add(20 * time.Minute)
+		f.snapshot.States["worker"] = org.RoleLiveState{State: org.StateIdle, StatusSince: &ep2}
+		m2, _ := f.send("alice", "worker")
+		f.deliverAt(base.Add(25*time.Minute), "", m2)
+		f.tick(base.Add(37 * time.Minute))
+		if got := f.noTurnNotices(); len(got) != 4 {
+			t.Fatalf("episode 2 notices = %+v, want 4 total (2 per episode)", got)
+		}
+	})
+
+	t.Run("presence after status_since skips notice and leaves show unmarked", func(t *testing.T) {
+		f := newDeferralNoticeFixtureWith(t, "agent:worker",
+			[]replyWakeTestRole{{"alice", "w1:p3"}, {"jarvis", "w1:p5"}},
+			"[org]\nheld_wake_watcher = \"jarvis\"\n",
+		)
+		f.bindWorker()
+		episode := base.Add(-30 * time.Minute)
+		f.snapshot.States["worker"] = org.RoleLiveState{State: org.StateIdle, StatusSince: &episode}
+		raw, err := sql.Open("sqlite", f.store.DatabasePath())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer raw.Close()
+		if _, err := raw.Exec(`INSERT INTO org_role_presence(role, last_seen_at, last_command) VALUES ('worker', ?, 'org brief')`,
+			episode.Add(5*time.Minute).Format("2006-01-02 15:04:05")); err != nil {
+			t.Fatal(err)
+		}
+
+		m, _ := f.send("alice", "worker")
+		f.deliverAt(base, "", m)
+		f.tick(base.Add(12 * time.Minute))
+		if got := f.noTurnNotices(); len(got) != 0 {
+			t.Fatalf("notices = %+v, want none when presence is newer than status_since", got)
+		}
+		var out strings.Builder
+		code := runMessage([]string{"show", fmt.Sprint(m.ID), "--role", "alice", "--home", f.home}, &out, io.Discard)
+		if code != 0 || !strings.Contains(out.String(), "notification=submitted\n") || strings.Contains(out.String(), "no turn seen") {
+			t.Fatalf("message show code=%d out=%q, want unmarked notification=submitted", code, out.String())
+		}
+	})
+
+	t.Run("presence before status_since still reports", func(t *testing.T) {
+		f := newDeferralNoticeFixtureWith(t, "agent:worker",
+			[]replyWakeTestRole{{"alice", "w1:p3"}, {"jarvis", "w1:p5"}},
+			"[org]\nheld_wake_watcher = \"jarvis\"\n",
+		)
+		f.bindWorker()
+		episode := base.Add(-30 * time.Minute)
+		f.snapshot.States["worker"] = org.RoleLiveState{State: org.StateIdle, StatusSince: &episode}
+		raw, err := sql.Open("sqlite", f.store.DatabasePath())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer raw.Close()
+		if _, err := raw.Exec(`INSERT INTO org_role_presence(role, last_seen_at, last_command) VALUES ('worker', ?, 'org brief')`,
+			episode.Add(-5*time.Minute).Format("2006-01-02 15:04:05")); err != nil {
+			t.Fatal(err)
+		}
+
+		m, _ := f.send("alice", "worker")
+		f.deliverAt(base, "", m)
+		f.tick(base.Add(12 * time.Minute))
+		if got := f.noTurnNotices(); len(got) != 2 {
+			t.Fatalf("notices = %+v, want 2 (alice and jarvis) when presence is older than status_since", got)
+		}
+	})
+
+	t.Run("role sent message after status_since skips notice and leaves show unmarked", func(t *testing.T) {
+		f := newDeferralNoticeFixtureWith(t, "agent:worker",
+			[]replyWakeTestRole{{"alice", "w1:p3"}, {"jarvis", "w1:p5"}},
+			"[org]\nheld_wake_watcher = \"jarvis\"\n",
+		)
+		f.bindWorker()
+		episode := base.Add(-30 * time.Minute)
+		f.snapshot.States["worker"] = org.RoleLiveState{State: org.StateIdle, StatusSince: &episode}
+
+		m, _ := f.send("alice", "worker")
+		f.deliverAt(base, "", m)
+		reply, _ := f.send("worker", "alice")
+		raw, err := sql.Open("sqlite", f.store.DatabasePath())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer raw.Close()
+		if _, err := raw.Exec(`UPDATE workflow_notes SET created_at = ? WHERE id = ?`,
+			episode.Add(5*time.Minute).Format("2006-01-02 15:04:05"), reply.ID); err != nil {
+			t.Fatal(err)
+		}
+
+		f.tick(base.Add(12 * time.Minute))
+		if got := f.noTurnNotices(); len(got) != 0 {
+			t.Fatalf("notices = %+v, want none when role sent a message after status_since", got)
+		}
+		var out strings.Builder
+		code := runMessage([]string{"show", fmt.Sprint(m.ID), "--role", "alice", "--home", f.home}, &out, io.Discard)
+		if code != 0 || !strings.Contains(out.String(), "notification=submitted\n") || strings.Contains(out.String(), "no turn seen") {
+			t.Fatalf("message show code=%d out=%q, want unmarked notification=submitted", code, out.String())
+		}
+	})
+
+	t.Run("role sent message before status_since still reports", func(t *testing.T) {
+		f := newDeferralNoticeFixtureWith(t, "agent:worker",
+			[]replyWakeTestRole{{"alice", "w1:p3"}, {"jarvis", "w1:p5"}},
+			"[org]\nheld_wake_watcher = \"jarvis\"\n",
+		)
+		f.bindWorker()
+		episode := base.Add(-30 * time.Minute)
+		f.snapshot.States["worker"] = org.RoleLiveState{State: org.StateIdle, StatusSince: &episode}
+
+		m, _ := f.send("alice", "worker")
+		f.deliverAt(base, "", m)
+		oldMsg, _ := f.send("worker", "alice")
+		raw, err := sql.Open("sqlite", f.store.DatabasePath())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer raw.Close()
+		if _, err := raw.Exec(`UPDATE workflow_notes SET created_at = ? WHERE id = ?`,
+			episode.Add(-5*time.Minute).Format("2006-01-02 15:04:05"), oldMsg.ID); err != nil {
+			t.Fatal(err)
+		}
+
+		f.tick(base.Add(12 * time.Minute))
+		if got := f.noTurnNotices(); len(got) != 2 {
+			t.Fatalf("notices = %+v, want 2 (alice and jarvis) when role message is older than status_since", got)
+		}
+	})
+
+	t.Run("directive-delivered receipt note after status_since still reports", func(t *testing.T) {
+		f := newDeferralNoticeFixtureWith(t, "agent:worker",
+			[]replyWakeTestRole{{"alice", "w1:p3"}, {"jarvis", "w1:p5"}},
+			"[org]\nheld_wake_watcher = \"jarvis\"\n",
+		)
+		f.bindWorker()
+		episode := base.Add(-30 * time.Minute)
+		f.snapshot.States["worker"] = org.RoleLiveState{State: org.StateIdle, StatusSince: &episode}
+
+		m, _ := f.send("alice", "worker")
+		f.deliverAt(base, "", m)
+		// Daemon writes directive-delivered receipt with Author = recipient role.
+		inserted, err := f.store.InsertOrgDirectiveReceipt(context.Background(), db.WorkflowNote{
+			Author: "worker",
+			Body:   fmt.Sprintf("[org:directive-delivered id=%d to=worker]", m.ID),
+		}, m.ID, "delivered")
+		if err != nil || !inserted {
+			t.Fatalf("InsertOrgDirectiveReceipt = %v, %v", inserted, err)
+		}
+		raw, err := sql.Open("sqlite", f.store.DatabasePath())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer raw.Close()
+		if _, err := raw.Exec(`UPDATE workflow_notes SET created_at = ? WHERE author = 'worker' AND body LIKE '[org:directive-delivered %'`,
+			episode.Add(5*time.Minute).Format("2006-01-02 15:04:05")); err != nil {
+			t.Fatal(err)
+		}
+
+		f.tick(base.Add(12 * time.Minute))
+		if got := f.noTurnNotices(); len(got) != 2 {
+			t.Fatalf("notices = %+v, want 2 (alice and jarvis); daemon directive receipt must not count as role activity", got)
+		}
+	})
+
+	t.Run("skips non-stuck and excluded cases", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			state   org.LifecycleState
+			since   *time.Time
+			receipt string
+			age     time.Duration
+		}{
+			{
+				name:  "agent started a turn",
+				state: org.StateIdle,
+				since: func() *time.Time { v := base.Add(5 * time.Second); return &v }(),
+				age:   15 * time.Minute,
+			},
+			{
+				name:  "agent is working",
+				state: org.StateWorking,
+				since: func() *time.Time { v := base.Add(-20 * time.Minute); return &v }(),
+				age:   15 * time.Minute,
+			},
+			{
+				name:  "missing status_since",
+				state: org.StateIdle,
+				since: nil,
+				age:   15 * time.Minute,
+			},
+			{
+				name:    "turn-hook receipt",
+				state:   org.StateIdle,
+				since:   func() *time.Time { v := base.Add(-20 * time.Minute); return &v }(),
+				receipt: db.WakeOutboxTurnHookReceiptPrefix + "claude:Stop",
+				age:     15 * time.Minute,
+			},
+			{
+				name:    "remote client receipt",
+				state:   org.StateIdle,
+				since:   func() *time.Time { v := base.Add(-20 * time.Minute); return &v }(),
+				receipt: db.WakeOutboxOMPClientReceiptPrefix + "mac",
+				age:     15 * time.Minute,
+			},
+			{
+				name:  "older than 24 hours",
+				state: org.StateIdle,
+				since: func() *time.Time { v := base.Add(-30 * time.Hour); return &v }(),
+				age:   24*time.Hour + time.Minute,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				f := newDeferralNoticeFixtureWith(t, "agent:worker",
+					[]replyWakeTestRole{{"alice", "w1:p3"}, {"jarvis", "w1:p5"}},
+					"[org]\nheld_wake_watcher = \"jarvis\"\n",
+				)
+				f.bindWorker()
+				f.snapshot.States["worker"] = org.RoleLiveState{State: tc.state, StatusSince: tc.since}
+				m, _ := f.send("alice", "worker")
+				f.deliverAt(base, tc.receipt, m)
+				f.tick(base.Add(tc.age))
+				if got := f.noTurnNotices(); len(got) != 0 {
+					t.Fatalf("notices = %+v, want none", got)
+				}
+			})
+		}
+	})
+}

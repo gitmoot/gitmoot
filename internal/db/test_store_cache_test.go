@@ -107,6 +107,9 @@ func TestStoreOpenPolicy(t *testing.T) {
 	// #2574: upgrades a database built from the migrations before the
 	// deferral-notice column through the real Open path.
 	realPathTests["TestMessageDeferralNoticeMigrationUpgradesThroughOpen"] = true
+	// Upgrades a database built from the migrations before the no-turn-notice
+	// column and partial indexes through the real Open path.
+	realPathTests["TestMessageNoTurnNoticeMigrationAndQueryPlan"] = true
 	// #2584: upgrades a database built from the migrations before the
 	// routing-telemetry table drop through the real Open path.
 	realPathTests["TestRouterRemovalMigrationOnPreviousSchema"] = true
