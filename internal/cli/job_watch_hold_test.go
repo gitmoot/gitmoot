@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -345,24 +346,33 @@ func TestJobWatchTranscriptStatesOneDeferralOnce(t *testing.T) {
 			t.Fatalf("want %d HOLD lines; output = %q", want, out.String())
 		}
 	}
-	waitHolds(1)
-	if err := store.AddJobEvent(ctx, db.JobEvent{JobID: "one-hold", Kind: blockerDeferredEventKind, Message: "runtime_quota: attempt 1/3, retry at 2026-09-06T04:20:00Z: usage limit"}); err != nil {
-		t.Fatal(err)
+	// announce writes the event of a deferral whose payload the watch has seen.
+	announce := func(attempt int, retry string) {
+		t.Helper()
+		waitHolds(attempt)
+		if err := store.AddJobEvent(ctx, db.JobEvent{JobID: "one-hold", Kind: blockerDeferredEventKind,
+			Message: fmt.Sprintf("runtime_quota: attempt %d/3, retry at %s: usage limit", attempt, retry)}); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(200 * time.Millisecond)
+		if got := strings.Count(out.String(), "HOLD:"); got != attempt {
+			t.Fatalf("%d deferral(s) printed %d HOLD lines; output = %q", attempt, got, out.String())
+		}
 	}
-	time.Sleep(200 * time.Millisecond)
-	if got := strings.Count(out.String(), "HOLD:"); got != 1 {
-		t.Fatalf("one deferral printed %d HOLD lines, want 1; output = %q", got, out.String())
-	}
+	announce(1, "2026-09-06T04:20:00Z")
 
+	// The second payload lands while the latest event is still the first one's.
 	encoded, err := json.Marshal(deferral(2, "2026-09-06T05:20:00Z"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if moved, err := store.TransitionJobStatePayloadWithEvent(ctx, "one-hold", string(workflow.JobQueued), string(workflow.JobQueued), string(encoded),
-		db.JobEvent{JobID: "one-hold", Kind: blockerDeferredEventKind, Message: "runtime_quota: attempt 2/3, retry at 2026-09-06T05:20:00Z: usage limit"}); err != nil || !moved {
-		t.Fatalf("second deferral: moved=%v err=%v", moved, err)
+	if err := store.UpdateJobPayload(ctx, "one-hold", string(encoded)); err != nil {
+		t.Fatal(err)
 	}
-	waitHolds(2)
+	announce(2, "2026-09-06T05:20:00Z")
+	if got := out.String(); strings.Contains(got, "attempt 1/3") {
+		t.Fatalf("the second hold was stated with the first attempt's text; output = %q", got)
+	}
 	if _, err := store.TransitionJobState(ctx, "one-hold", string(workflow.JobQueued), string(workflow.JobSucceeded)); err != nil {
 		t.Fatal(err)
 	}

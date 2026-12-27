@@ -49,8 +49,9 @@ var stuckReasonEventKinds = []string{
 // "not stuck / no derivable reason" — callers must render nothing so healthy
 // output is byte-stable.
 type stuckReason struct {
-	// Class and Attempt identify WHICH deferral this hold came from, empty/zero for
-	// holds derived from an event. They exist so a watcher that already printed HOLD
+	// Class and Attempt identify WHICH deferral this hold came from. They are set
+	// when the hold is the payload's own deferral, read from the payload or from its
+	// event, and empty/zero otherwise. They exist so a watcher that already printed HOLD
 	// can recognise the one blocker_deferred event PAIRED with it and not state that
 	// deferral twice (#1943 F4/f6). Class alone was not enough: it also matched every
 	// later retry of the same class. Neither field is ever rendered.
@@ -121,6 +122,13 @@ func deriveStuckReason(job db.Job, reasonEvent db.JobEvent, hasReasonEvent bool,
 	msg := firstLineTrimmed(reasonEvent.Message)
 	switch reasonEvent.Kind {
 	case blockerDeferredEventKind:
+		// The payload is written before its event, so the latest event can still be
+		// the previous attempt's. Then the payload is the newer fact; mixing the
+		// two would show the old attempt with the new retry time.
+		held := deriveQueueHoldReason(job)
+		if held.Attempt > 0 && !held.announcedBy(reasonEvent) {
+			return held
+		}
 		// Operational-blocker deferral (#532): the job is held awaiting an
 		// external condition (auth fixed, quota reset), then auto re-dispatched.
 		// The event message already names the class + attempt budget; the payload
@@ -134,13 +142,7 @@ func deriveStuckReason(job db.Job, reasonEvent db.JobEvent, hasReasonEvent bool,
 			next = strings.TrimSpace(job.BlockerRetryAt)
 			action = strings.TrimSpace(job.BlockerSuggestedAction)
 		}
-		reason := stuckReason{Reason: withDetail("blocked-operational", msg), NextRetryAt: next, SuggestedAction: action}
-		// Name the deferral only when this event is the payload's own: the payload
-		// is written first, so the latest event can still be the previous attempt's.
-		if held := deriveQueueHoldReason(job); held.announcedBy(reasonEvent) {
-			reason.Class, reason.Attempt = held.Class, held.Attempt
-		}
-		return reason
+		return stuckReason{Class: held.Class, Attempt: held.Attempt, Reason: withDetail("blocked-operational", msg), NextRetryAt: next, SuggestedAction: action}
 	case "runtime_lock_wait":
 		reason := "waiting on runtime session lock"
 		next := ""

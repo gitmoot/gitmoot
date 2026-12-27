@@ -3,7 +3,6 @@ package db
 import (
 	"context"
 	"database/sql"
-	"database/sql/driver"
 	"errors"
 	"fmt"
 	"strings"
@@ -118,10 +117,7 @@ const designNoteWriteFloor = 10 * time.Millisecond
 // 200ms wait took 850ms (#3361). So, like CheckpointWALTruncate, the write
 // takes a dedicated connection and turns SQLite's own wait off for the
 // duration; retryBusyWrite repeats the refused transaction until ctx's
-// deadline by the clock. The normal wait is restored afterwards; a connection
-// whose restore fails is discarded so database/sql reopens it from the DSN
-// with the normal pragmas. A ctx with no deadline keeps the store's normal
-// wait.
+// deadline by the clock. A ctx with no deadline keeps the store's normal wait.
 //
 // fn may run several times, each time in a new transaction after the previous
 // one was rolled back, so it must not have effects outside its transaction.
@@ -156,25 +152,19 @@ func (s *Store) designNoteWrite(ctx context.Context, fn func(*sql.Tx) error) err
 		}
 		return context.DeadlineExceeded
 	}
-	if _, err := conn.ExecContext(ctx, `PRAGMA busy_timeout=0`); err != nil {
-		return fmt.Errorf("disable busy wait: %w", err)
-	}
-	writeErr := retryBusyWrite(ctx, func() error {
-		tx, err := conn.BeginTx(ctx, nil)
-		if err != nil {
-			return err
-		}
-		defer tx.Rollback()
-		if err := fn(tx); err != nil {
-			return err
-		}
-		return tx.Commit()
+	return withoutBusyWait(ctx, conn, func() error {
+		return retryBusyWrite(ctx, func() error {
+			tx, err := conn.BeginTx(ctx, nil)
+			if err != nil {
+				return err
+			}
+			defer tx.Rollback()
+			if err := fn(tx); err != nil {
+				return err
+			}
+			return tx.Commit()
+		})
 	})
-	if _, err := conn.ExecContext(context.WithoutCancel(ctx), fmt.Sprintf(`PRAGMA busy_timeout=%d`, sqliteBusyTimeoutMillis)); err != nil {
-		_ = conn.Raw(func(any) error { return driver.ErrBadConn })
-		return errors.Join(writeErr, fmt.Errorf("restore busy timeout (connection discarded): %w", err))
-	}
-	return writeErr
 }
 
 // RecordDesignNoteFilings writes the rows in one transaction, so a pull
