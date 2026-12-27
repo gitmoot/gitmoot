@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -379,6 +380,17 @@ func TestReviewLevelReusedL3WarnsWhenRecordLocked3399(t *testing.T) {
 	}
 	if !strings.Contains(stderr.String(), "warning: could not save the decision to "+reviewLevelLogName) {
 		t.Fatalf("stderr = %q, want save-failure warning for locked record", stderr.String())
+	}
+	if strings.Contains(stderr.String(), "--fresh") {
+		t.Fatalf("stderr = %q, a reused answer needs no --fresh hint", stderr.String())
+	}
+
+	stderr.Reset()
+	if code := Run([]string{"review", "level", "--repo", "jerryfane/joltra", "--pr", "7", "--fresh", "--home", home}, io.Discard, &stderr); code != 0 {
+		t.Fatalf("fresh exit = %d, stderr = %s", code, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "run again with --fresh") {
+		t.Fatalf("stderr = %q, want the hint that the recorded answer still counts", stderr.String())
 	}
 }
 

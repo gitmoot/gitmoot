@@ -58,7 +58,7 @@ func TestACachedLevel1YieldsToNewlyMatchingBackgroundPaths(t *testing.T) {
 	writeReviewLevelConfig(t, home, "")
 	gh := &reviewLevelFakeGitHub{files: []github.PullRequestFile{{Filename: "docs/guide.md", Patch: "+text"}}}
 	cached := reviewlevel.Decision{HeadSHA: lowRiskCLIHead, Level: reviewlevel.LevelNoReview, Source: "jev", Reason: "impact judged by JEV", DiffComplete: true}
-	if _, _, _, err := settleReviewLevel(home, "jerryfane/joltra", 7, cached, time.Now(), false); err != nil {
+	if _, _, err := settleReviewLevel(home, "jerryfane/joltra", 7, cached, time.Now(), false); err != nil {
 		t.Fatal(err)
 	}
 	judge := &lowRiskFailingJudge{}

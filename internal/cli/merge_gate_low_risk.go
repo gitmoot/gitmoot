@@ -85,7 +85,7 @@ func lowRiskReviewLevel(home string, gh lowRiskReviewLevelGitHub, judge func() r
 		// audit record says. A configured level that could not be recorded
 		// is not published.
 		settle := func(fresh reviewlevel.Decision, dedupe bool) reviewlevel.Decision {
-			decision, _, publish, err := settleReviewLevel(home, repo.FullName(), pr, fresh, now(), dedupe)
+			decision, publish, err := settleReviewLevel(home, repo.FullName(), pr, fresh, now(), dedupe)
 			if err != nil {
 				log.Printf("low-risk merge gate: could not save review level for %s#%d: %v", repo.FullName(), pr, err)
 			}
