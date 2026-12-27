@@ -3754,6 +3754,11 @@ CREATE INDEX IF NOT EXISTS idx_wake_outbox_coalesced_into
 CREATE INDEX IF NOT EXISTS idx_messages_sender_id
 	ON messages(sender, id DESC);
 	`,
+	// When an unreachable seat was reported to its parent; cleared once the
+	// copy to the top seat went out, so rows alerted earlier send none.
+	`
+ALTER TABLE org_seat_agent_identity ADD COLUMN alerted_at TEXT NOT NULL DEFAULT '';
+	`,
 }
 
 // idxWakeOutboxOpenTerm2913 is the WHERE of the partial idx_wake_outbox_open
