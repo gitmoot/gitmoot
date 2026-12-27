@@ -182,24 +182,31 @@ const fixedReviewLevelTimeout = 30 * time.Second
 // waiting for a separate `review level` (#3360). It acts only where the level
 // is fixed, by a built-in rule or the configuration: elsewhere the decision
 // sends the diff to JEV, which a review request must not start on its own.
-// A failure is a warning; the review is already requested.
+// It posts on every request for a fixed level so a repeat recovers from an
+// earlier failed status write without extra state (#3368). A failure is a
+// warning; the review is already requested.
 func postFixedReviewLevel(ctx context.Context, home string, request reviewRequestOutput, warn io.Writer) {
+	var configured string
 	if !reviewlevel.AlwaysReviewRepo(request.Repo) {
 		// A setting that cannot be read fixes no level; `review level` reports it.
-		if level, err, _, _ := configuredReviewLevelSettings(home, request.Repo); err != nil || level == "" {
+		var err error
+		if configured, err, _, _ = configuredReviewLevelSettings(home, request.Repo); err != nil || configured == "" {
 			return
 		}
 	}
 	repo, err := github.ParseRepository(request.Repo)
 	if err == nil {
-		var history []reviewLevelLogEntry
-		if history, err = reviewLevelHistory(home, request.Repo, request.PullRequest); err == nil {
-			if _, decided := latestReviewLevelEntryAtHead(history, request.HeadSHA); decided {
-				return
-			}
-			ctx, cancel := context.WithTimeout(ctx, fixedReviewLevelTimeout)
-			defer cancel()
-			_, err = decideReviewLevel(ctx, home, repo, request.PullRequest, false, warn)
+		ctx, cancel := context.WithTimeout(ctx, fixedReviewLevelTimeout)
+		defer cancel()
+		gh := newReviewLevelGitHubClient()
+		var pull github.PullRequest
+		if pull, err = gh.GetPullRequest(ctx, repo, int64(request.PullRequest)); err == nil {
+			input := newReviewLevelInput(repo, request.PullRequest, pull.Title, pull.HeadSHA)
+			input.ConfiguredLevel = configured
+			// Fixed by AlwaysReviewRepo or configured above: judge is nil so
+			// this path can never call JEV.
+			decision := reviewlevel.Decide(ctx, nil, jev.DefaultModel, input)
+			_, _, err = settleAndPostReviewLevel(ctx, gh, home, repo, request.PullRequest, decision, decision.Source == reviewlevel.SourceConfig, false, warn)
 		}
 	}
 	if err != nil {
@@ -260,13 +267,17 @@ func decideAndPostReviewLevel(ctx context.Context, home string, repo github.Repo
 	}
 
 	decision := reviewlevel.Decide(ctx, judge, jev.DefaultModel, input)
-	decision, publish, err := settleReviewLevel(home, repo.FullName(), pr, decision, time.Now(), decision.AnswerReused)
+	return settleAndPostReviewLevel(ctx, gh, home, repo, pr, decision, decision.AnswerReused, fresh, warn)
+}
+
+func settleAndPostReviewLevel(ctx context.Context, gh reviewLevelGitHubClient, home string, repo github.Repository, pr int, decision reviewlevel.Decision, dedupe, fresh bool, warn io.Writer) (reviewlevel.Decision, bool, error) {
+	decision, publish, err := settleReviewLevel(home, repo.FullName(), pr, decision, time.Now(), dedupe)
 	if err != nil {
 		fmt.Fprintf(warn, "warning: could not save the decision to %s: %v\n", reviewLevelLogName, err)
 		if fresh {
-			// The unsaved answer cannot replace the recorded one, which may be
-			// lower, and the next plain run would reuse that.
-			fmt.Fprintln(warn, "warning: an earlier recorded answer still counts for later runs; run again with --fresh")
+			// The unsaved answer cannot replace an earlier recorded one, which
+			// may be lower, and the next plain run would reuse that.
+			fmt.Fprintln(warn, "warning: if an earlier answer is recorded, later runs reuse it; run again with --fresh to replace it")
 		}
 	}
 	if !publish {

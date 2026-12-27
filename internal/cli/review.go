@@ -441,9 +441,6 @@ func runReviewRequest(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "review request: %v\n", err)
 			return 1
 		}
-		if !opts.postMerge {
-			postFixedReviewLevel(context.Background(), opts.home, output, stderr)
-		}
 	}
 	if opts.json {
 		if err := writeJSON(stdout, output); err != nil {
@@ -531,6 +528,14 @@ func reviewRequestRuntime(override, selected, registered string) string {
 }
 
 func requestReview(ctx context.Context, store *db.Store, opts reviewRequestOptions, stderr io.Writer) (reviewRequestOutput, error) {
+	output, err := requestReviewJob(ctx, store, opts, stderr)
+	if err == nil && !opts.postMerge {
+		postFixedReviewLevel(ctx, opts.home, output, stderr)
+	}
+	return output, err
+}
+
+func requestReviewJob(ctx context.Context, store *db.Store, opts reviewRequestOptions, stderr io.Writer) (reviewRequestOutput, error) {
 	paths, err := pathsFromFlag(opts.home)
 	if err != nil {
 		return reviewRequestOutput{}, err

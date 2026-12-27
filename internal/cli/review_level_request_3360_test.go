@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"net/http"
 	"os"
@@ -47,7 +48,7 @@ func TestReviewRequestPostsAFixedReviewLevel(t *testing.T) {
 		{name: "level in the config", config: fixedLevelConfig, wantStatuses: 1},
 		{name: "no fixed level"},
 		{name: "post-merge review", config: fixedLevelConfig, extra: []string{"--post-merge"}},
-		{name: "head already has a level", config: fixedLevelConfig, decided: true},
+		{name: "head already has a level", config: fixedLevelConfig, decided: true, wantStatuses: 1},
 		{name: "GitHub fails", config: fixedLevelConfig, pullErr: errors.New("HTTP 502"), wantWarning: "its level was not posted: HTTP 502; run gitmoot review level --repo owner/repo --pr 12"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -114,4 +115,90 @@ func TestHubReviewRequestPostsAFixedReviewLevel(t *testing.T) {
 	if len(gh.statuses) != 1 {
 		t.Fatalf("statuses = %+v, want 1", gh.statuses)
 	}
+}
+
+type pullHookReviewLevelGitHub struct {
+	*reviewLevelFakeGitHub
+	onGetPull func()
+}
+
+func (g *pullHookReviewLevelGitHub) GetPullRequest(ctx context.Context, repo github.Repository, number int64) (github.PullRequest, error) {
+	if g.onGetPull != nil {
+		g.onGetPull()
+	}
+	return g.reviewLevelFakeGitHub.GetPullRequest(ctx, repo, number)
+}
+
+// #3368: a fixed-level post reads the config once so removing the setting mid-run
+// can never send the diff to JEV, and a repeat after a failed status write posts
+// the status again.
+func TestFixedReviewLevelConfigRemovedAndRetryAfterFailure3368(t *testing.T) {
+	t.Run("config removed mid-request never calls JEV", func(t *testing.T) {
+		home, _, _, _, head := deltaReviewFixture(t)
+		paths, err := pathsFromFlag(home)
+		if err != nil {
+			t.Fatal(err)
+		}
+		origConfig, err := os.ReadFile(paths.ConfigFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		appendHomeConfig(t, home, fixedLevelConfig)
+
+		baseGH := &reviewLevelFakeGitHub{
+			heads: map[int64]string{12: head},
+			files: []github.PullRequestFile{{Filename: "app/ui.go", Patch: "+x"}},
+		}
+		gh := &pullHookReviewLevelGitHub{
+			reviewLevelFakeGitHub: baseGH,
+			onGetPull: func() {
+				_ = os.WriteFile(paths.ConfigFile, origConfig, 0o600)
+			},
+		}
+		judge := &reviewLevelCountingJudge{}
+		stubReviewLevel(t, baseGH, judge)
+		newReviewLevelGitHubClient = func() reviewLevelGitHubClient { return gh }
+
+		var warn bytes.Buffer
+		postFixedReviewLevel(t.Context(), home, reviewRequestOutput{Repo: "owner/repo", PullRequest: 12, HeadSHA: head}, &warn)
+		if judge.calls != 0 {
+			t.Fatalf("JEV calls = %d, want 0", judge.calls)
+		}
+		if len(baseGH.statuses) != 1 || baseGH.statuses[0].State != "pending" {
+			t.Fatalf("statuses = %+v, want 1 pending status", baseGH.statuses)
+		}
+		if warn.Len() != 0 {
+			t.Fatalf("warnings = %q, want none", warn.String())
+		}
+	})
+
+	t.Run("repeat after failed status write posts status", func(t *testing.T) {
+		home, _, _, _, head := deltaReviewFixture(t)
+		appendHomeConfig(t, home, fixedLevelConfig)
+
+		gh := &reviewLevelFakeGitHub{
+			heads:        map[int64]string{12: head},
+			failStatuses: 1,
+		}
+		judge := &reviewLevelCountingJudge{}
+		stubReviewLevel(t, gh, judge)
+
+		var firstWarn bytes.Buffer
+		postFixedReviewLevel(t.Context(), home, reviewRequestOutput{Repo: "owner/repo", PullRequest: 12, HeadSHA: head}, &firstWarn)
+		if len(gh.statuses) != 0 || !strings.Contains(firstWarn.String(), "could not post") {
+			t.Fatalf("first attempt: statuses = %+v, warnings = %q", gh.statuses, firstWarn.String())
+		}
+
+		var secondWarn bytes.Buffer
+		postFixedReviewLevel(t.Context(), home, reviewRequestOutput{Repo: "owner/repo", PullRequest: 12, HeadSHA: head}, &secondWarn)
+		if len(gh.statuses) != 1 || gh.statuses[0].State != "pending" {
+			t.Fatalf("second attempt: statuses = %+v, want 1 pending status", gh.statuses)
+		}
+		if secondWarn.Len() != 0 {
+			t.Fatalf("second attempt warnings = %q, want none", secondWarn.String())
+		}
+		if judge.calls != 0 {
+			t.Fatalf("JEV calls = %d, want 0", judge.calls)
+		}
+	})
 }

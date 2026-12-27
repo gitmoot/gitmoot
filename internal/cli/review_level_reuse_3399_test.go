@@ -389,8 +389,8 @@ func TestReviewLevelReusedL3WarnsWhenRecordLocked3399(t *testing.T) {
 	if code := Run([]string{"review", "level", "--repo", "jerryfane/joltra", "--pr", "7", "--fresh", "--home", home}, io.Discard, &stderr); code != 0 {
 		t.Fatalf("fresh exit = %d, stderr = %s", code, stderr.String())
 	}
-	if !strings.Contains(stderr.String(), "run again with --fresh") {
-		t.Fatalf("stderr = %q, want the hint that the recorded answer still counts", stderr.String())
+	if !strings.Contains(stderr.String(), "if an earlier answer is recorded, later runs reuse it; run again with --fresh to replace it") {
+		t.Fatalf("stderr = %q, want the hint about reusing an earlier recorded answer", stderr.String())
 	}
 }
 
