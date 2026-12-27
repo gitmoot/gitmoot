@@ -227,7 +227,8 @@ type JobRequest struct {
 	// JobPayload.
 	ExecProviderIntent string
 	// PolicyRoutedReview requires a fresh green current-head CI check before a
-	// policy-selected remote review can reserve cloud capacity.
+	// policy-selected remote review can reserve cloud capacity, except for a
+	// post-merge review of a merged pull request (#3427).
 	PolicyRoutedReview bool
 	// DiskGuardRouted marks a review sent to E2B because free space is in the
 	// review warning band (#2466). Remote admission then allows a repository

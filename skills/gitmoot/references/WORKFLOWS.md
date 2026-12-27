@@ -210,8 +210,9 @@ admission gates: a review whose pull request moved past its head is still
 held, and the CI policy is unchanged (policy-routed reviews wait for green
 CI; a disk-guard-routed review is held on red or pending CI, retried every 2
 minutes up to `checks_wait_max` like a checks-routed one, but runs when the
-repository has no CI at all, unless `remote_require_ci_green` is set; an
-explicit `--exec-backend remote` review waits only under
+repository has no CI at all, unless `remote_require_ci_green` is set; a
+`--post-merge` review of a merged pull request and an explicit
+`--exec-backend remote` review wait only under
 `remote_require_ci_green`). A review that names a provider, E2B included,
 keeps it, and a checks route to another provider refuses it; a repository's
 checks route wins at dispatch; and reviews carrying `--related-pr` trees or an
@@ -313,7 +314,9 @@ declines at once, and so does a review already moved to E2B. Red or
 pending CI is not declined: it holds the review and switches it to remote
 again every 2 minutes until its checks are green, up to `checks_wait_max`;
 past the bound it declines, and under review containment fails naming both
-the bound and the containment.
+the bound and the containment. A `--post-merge` review of a merged pull
+request does not wait for checks here either, unless
+`remote_require_ci_green = true`.
 
 When a GitHub call fails, the error says which kind of failure it was:
 - **Rate limit exhausted:** never reported when the refused request's own
