@@ -434,7 +434,7 @@ func TestReconcileReviewingPullRequestAdvancesAmongLargeNonReviewPayload(t *test
 		t.Fatalf("UpsertTask returned error: %v", err)
 	}
 	seedLargeNonReviewJob(t, store)
-	seedReviewJob(t, store, repo.FullName(), "review-audit-task-007-review-1", "abc123", workflow.JobSucceeded, &workflow.AgentResult{Decision: "approved", Summary: "approved"})
+	seedReviewJob(t, store, repo.FullName(), "review-audit-task-007-review-1", "abc123", workflow.JobSucceeded, &workflow.AgentResult{Decision: "approved", Summary: "approved", TestsRun: []string{"go test ./... -> ok"}})
 	if err := store.UpsertPullRequest(ctx, db.PullRequest{
 		RepoFullName: repo.FullName(), Number: 7, HeadBranch: "task-7",
 		BaseBranch: "main", HeadSHA: "abc123", State: "open",
