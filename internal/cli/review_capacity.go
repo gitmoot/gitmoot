@@ -336,7 +336,7 @@ func startReviewCapacityMonitor(ctx context.Context, store *db.Store, paths conf
 				// A dispatch owns only its context. A worker also owns the captured
 				// lifecycle, never a retry that reused this job ID during cleanup.
 				if ownsGeneration {
-					err = errors.Join(err, cancelMonitoredReview(store, jobID, ownedGeneration, err.Error(), func() { cancel(err) }, nil))
+					err = errors.Join(err, cancelMonitoredReview(store, jobID, ownedGeneration, err.Error(), func() { cancel(err) }, store.AcquireJobLifecycle))
 				} else {
 					cancel(err)
 				}
@@ -376,9 +376,6 @@ func cancelMonitoredReview(store *db.Store, jobID string, generation int64, reas
 	defer stopRuntime()
 	ctx, cancel := context.WithTimeout(context.Background(), reviewCapacityCancelLockWait)
 	defer cancel()
-	if acquireLifecycle == nil {
-		acquireLifecycle = store.AcquireJobLifecycle
-	}
 	ctx, release, err := acquireLifecycle(ctx)
 	if err != nil {
 		return fmt.Errorf("review capacity cancel not committed: job lifecycle lock not acquired within %s: %w", reviewCapacityCancelLockWait, err)

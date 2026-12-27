@@ -201,11 +201,14 @@ func RanACheck(result AgentResult) bool {
 		if IsCIVerifiedEntry(entry) || missingToolchain.MatchString(entry) {
 			continue
 		}
+		_, outcome, ok := parseCheckEntry(entry)
+		if ok && outcomeElsewhere.MatchString(outcome) {
+			continue
+		}
 		if entryClaimsExecution(entry) {
 			return true
 		}
-		_, outcome, ok := parseCheckEntry(entry)
-		if !ok || !outcomeReportsSuccess(outcome) || outcomeElsewhere.MatchString(outcome) {
+		if !ok || !outcomeReportsSuccess(outcome) {
 			continue
 		}
 		text := normalizedEvidenceEntry(entry)

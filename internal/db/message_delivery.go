@@ -710,8 +710,7 @@ func retryBusyWrite(ctx context.Context, write func() error) error {
 		if err == nil {
 			return nil
 		}
-		var sqliteErr interface{ Code() int }
-		if !errors.As(err, &sqliteErr) || sqliteErr.Code()&0xff != 5 {
+		if code, ok := sqlitePrimaryCode(err); !ok || code != sqliteCodeBusy {
 			return err
 		}
 		if ctx.Err() != nil {
