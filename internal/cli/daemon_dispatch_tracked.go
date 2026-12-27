@@ -139,6 +139,7 @@ type inflightJobTracker struct {
 	wakeOutboxHealthLogged     bool
 	jobEvents                  jobEventCandidateCache
 	advanceBackoff             advanceRetryBackoff
+	cleanupTrashRetry          *sweepRowRetryTracker
 	liveness                   *daemonLivenessSweep
 	orphanedClaims             orphanedClaimSweep
 	// remoteCaps (#2470, #3048) are the remote lanes' ceilings, one per cloud
@@ -1278,6 +1279,17 @@ func (t *inflightJobTracker) advanceRetryBackoff() *advanceRetryBackoff {
 		return nil
 	}
 	return &t.advanceBackoff
+}
+
+// cleanupTrashRetryTracker returns the supervisor's bounded retry tracker for
+// leftover cleanup trash disposal (#1377).
+func (t *inflightJobTracker) cleanupTrashRetryTracker() *sweepRowRetryTracker {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.cleanupTrashRetry == nil {
+		t.cleanupTrashRetry = newSweepRowRetryTracker(cleanupTrashMaxAttempts, cleanupTrashRetryAfter, cleanupTrashRetryAfter)
+	}
+	return t.cleanupTrashRetry
 }
 
 // orphanedClaimSweep returns the supervisor's #2618 orphaned-claim sweep. A nil

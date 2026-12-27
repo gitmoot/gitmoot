@@ -36,7 +36,7 @@ auto_settle_after = "24h"
 	now := time.Now().UTC().Add(72 * time.Hour)
 
 	var stdout bytes.Buffer
-	if err := runWorkflowAutoSettleOnce(ctx, paths, store, now, &stdout); err != nil {
+	if err := runWorkflowAutoSettleOnce(ctx, paths, store, now, &workflowAutoSettleState{}, &stdout); err != nil {
 		t.Fatalf("runWorkflowAutoSettleOnce: %v", err)
 	}
 	if got := stdout.String(); !strings.Contains(got, "auto-settled campaign release/merged") ||
@@ -68,7 +68,7 @@ auto_settle_after = "0"
 		t.Fatalf("write disabled config: %v", err)
 	}
 	stdout.Reset()
-	if err := runWorkflowAutoSettleOnce(ctx, paths, store, now, &stdout); err != nil {
+	if err := runWorkflowAutoSettleOnce(ctx, paths, store, now, &workflowAutoSettleState{}, &stdout); err != nil {
 		t.Fatalf("disabled runWorkflowAutoSettleOnce: %v", err)
 	}
 	if stdout.Len() != 0 {
@@ -248,5 +248,154 @@ func seedWorkflowAutoSettleCLI(t *testing.T, store *db.Store, workflowID string,
 		State:        prState,
 	}); err != nil {
 		t.Fatalf("UpsertPullRequest(%d): %v", pullRequest, err)
+	}
+}
+
+func TestRunWorkflowAutoSettleOnceBoundsBrokenRow(t *testing.T) {
+	paths := config.PathsForHome(t.TempDir())
+	if err := config.Initialize(paths); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+	if err := os.WriteFile(paths.ConfigFile, []byte(config.DefaultConfig(paths)+`
+[workflow]
+auto_settle_after = "24h"
+`), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	store, err := dbtest.Open(t, paths.Database)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	ctx := context.Background()
+
+	seedWorkflowAutoSettleCLI(t, store, "release/broken", 101, "merged")
+	seedWorkflowAutoSettleCLI(t, store, "release/healthy", 102, "merged")
+	seedWorkflowAutoSettleCLI(t, store, "release/transient", 103, "merged")
+	seedWorkflowAutoSettleCLI(t, store, "release/store-err", 104, "merged")
+
+	// Simulate a permanent per-row settle error for release/broken and a
+	// temporary one for release/transient using real SQLite triggers.
+	if err := store.ExecForTest(ctx, `
+CREATE TRIGGER fail_settle_broken
+BEFORE INSERT ON workflow_notes
+WHEN NEW.workflow_id = 'release/broken' AND NEW.body LIKE '[auto:workflow:settled]%'
+BEGIN
+	SELECT RAISE(ABORT, 'simulated per-row settle failure');
+END;
+CREATE TRIGGER fail_settle_transient
+BEFORE INSERT ON workflow_notes
+WHEN NEW.workflow_id = 'release/transient' AND NEW.body LIKE '[auto:workflow:settled]%'
+BEGIN
+	SELECT RAISE(ABORT, 'simulated transient settle failure');
+END;`); err != nil {
+		t.Fatalf("create triggers: %v", err)
+	}
+
+	state := &workflowAutoSettleState{}
+	now := time.Now().UTC().Add(72 * time.Hour)
+	var stdout bytes.Buffer
+
+	// Tick 1: healthy settles immediately; broken and transient fail attempt 1.
+	if err := runWorkflowAutoSettleOnce(ctx, paths, store, now, state, &stdout); err != nil {
+		t.Fatalf("tick 1: %v", err)
+	}
+	if meta, err := store.GetWorkflowMeta(ctx, "release/healthy"); err != nil || meta.Status != string(db.WorkflowStatusSettled) {
+		t.Fatalf("healthy workflow meta = %+v, err=%v; want settled", meta, err)
+	}
+	if !strings.Contains(stdout.String(), "campaign auto-settle release/broken error (attempt 1/5") {
+		t.Fatalf("tick 1 stdout missing broken attempt 1: %q", stdout.String())
+	}
+
+	// Clear the transient trigger, then tick BEFORE backoff elapses: neither
+	// broken nor transient should be retried while paused.
+	if err := store.ExecForTest(ctx, `DROP TRIGGER fail_settle_transient;`); err != nil {
+		t.Fatalf("drop transient trigger: %v", err)
+	}
+	stdout.Reset()
+	if err := runWorkflowAutoSettleOnce(ctx, paths, store, now.Add(time.Minute), state, &stdout); err != nil {
+		t.Fatalf("paused tick: %v", err)
+	}
+	if stdout.Len() != 0 {
+		t.Fatalf("paused tick should not retry before backoff: stdout=%q", stdout.String())
+	}
+
+	// Tick 2 (after the base pause): transient recovers and settles; broken fails again.
+	now = now.Add(workflowAutoSettleBasePause + time.Second)
+	stdout.Reset()
+	if err := runWorkflowAutoSettleOnce(ctx, paths, store, now, state, &stdout); err != nil {
+		t.Fatalf("tick 2: %v", err)
+	}
+	if meta, err := store.GetWorkflowMeta(ctx, "release/transient"); err != nil || meta.Status != string(db.WorkflowStatusSettled) {
+		t.Fatalf("transient workflow meta = %+v, err=%v; want settled", meta, err)
+	}
+	if !strings.Contains(stdout.String(), "campaign auto-settle release/broken error (attempt 2/5") {
+		t.Fatalf("tick 2 stdout missing broken attempt 2: %q", stdout.String())
+	}
+
+	// The remaining attempts, each after the longest pause: broken is parked.
+	stdout.Reset()
+	for attempt := 3; attempt <= workflowAutoSettleMaxAttempts; attempt++ {
+		now = now.Add(workflowAutoSettleMaxPause)
+		if err := runWorkflowAutoSettleOnce(ctx, paths, store, now, state, &stdout); err != nil {
+			t.Fatalf("attempt %d: %v", attempt, err)
+		}
+	}
+	if !strings.Contains(stdout.String(), "campaign auto-settle release/broken parked after 5 failed attempts") {
+		t.Fatalf("stdout missing parked line: %q", stdout.String())
+	}
+	meta, err := store.GetWorkflowMeta(ctx, "release/broken")
+	if err != nil || meta.Status != string(db.WorkflowStatusParked) {
+		t.Fatalf("broken workflow meta = %+v, err=%v; want parked", meta, err)
+	}
+	notes, err := store.ListWorkflowNotes(ctx, "release/broken", 0)
+	if err != nil {
+		t.Fatalf("ListWorkflowNotes: %v", err)
+	}
+	foundNote := false
+	for _, n := range notes {
+		if n.Author == db.WorkflowAutoNoteAuthor && strings.HasPrefix(n.Body, "[auto:workflow:settle_failed]") {
+			foundNote = true
+			break
+		}
+	}
+	if !foundNote {
+		t.Fatalf("broken workflow notes missing [auto:workflow:settle_failed]: %+v", notes)
+	}
+	candidates, err := store.ListWorkflowAutoSettleCandidates(ctx)
+	if err != nil {
+		t.Fatalf("ListWorkflowAutoSettleCandidates: %v", err)
+	}
+	for _, c := range candidates {
+		if c.WorkflowID == "release/broken" {
+			t.Fatalf("parked workflow release/broken is still selectable in candidates")
+		}
+	}
+
+	// Many subsequent ticks produce zero retries or log output for release/broken.
+	for i := 0; i < 5; i++ {
+		now = now.Add(time.Hour)
+		stdout.Reset()
+		if err := runWorkflowAutoSettleOnce(ctx, paths, store, now, state, &stdout); err != nil {
+			t.Fatalf("post-park tick %d: %v", i, err)
+		}
+		if strings.Contains(stdout.String(), "release/broken") {
+			t.Fatalf("post-park tick %d still touched release/broken: %q", i, stdout.String())
+		}
+	}
+
+	// Store-wide error (canceled context) must not park a workflow.
+	seedWorkflowAutoSettleCLI(t, store, "release/cancel-safe", 105, "merged")
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	for i := 0; i < 5; i++ {
+		_ = runWorkflowAutoSettleOnce(canceledCtx, paths, store, now.Add(time.Duration(i)*time.Hour), state, &stdout)
+	}
+	allMeta, err := store.ListWorkflowMeta(ctx)
+	if err != nil {
+		t.Fatalf("ListWorkflowMeta: %v", err)
+	}
+	if got := allMeta["release/cancel-safe"].Status; got == string(db.WorkflowStatusParked) {
+		t.Fatalf("store-wide error parked release/cancel-safe")
 	}
 }

@@ -844,3 +844,158 @@ func TestReclaimLoopSweepsLeftoverCleanupTrash(t *testing.T) {
 	}
 	h.tracker.end("after")
 }
+
+func TestSweepCleanupTrashBoundsBrokenRows(t *testing.T) {
+	h := newHousekeepingDispatchHarness(t, "sweep-trash-bounds")
+	runGit(t, h.checkout, "init", "-q")
+	runGit(t, h.checkout, "-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "base")
+
+	seedTrash := func(name string, writeJob bool, writeNonce bool) (db.PendingCleanupTrash, string) {
+		t.Helper()
+		id := "trash-bound-" + name
+		seat, err := workflow.DelegationWorktreePath(filepath.Join(h.home, config.DirName), "owner/repo", id, "readonly-seat", 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sum := sha256.Sum256([]byte(filepath.Clean(seat)))
+		trash := filepath.Join(filepath.Dir(seat), ".gitmoot-cleanup-trash-"+hex.EncodeToString(sum[:6])+"-1")
+		if err := os.MkdirAll(filepath.Dir(trash), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		runGit(t, h.checkout, "worktree", "add", "--detach", trash, "HEAD")
+		if writeJob {
+			seedCLIJob(t, h.store, db.Job{
+				ID: id, Agent: "reader", Type: "ask", State: string(workflow.JobSucceeded), Repo: "owner/repo",
+				Payload: mustJobPayload(t, workflow.JobPayload{Repo: "owner/repo", WorktreePath: seat, ReadOnlyWorktree: true}),
+			}, "seed trash owner")
+		}
+		pointer, err := os.ReadFile(filepath.Join(trash, ".git"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		gitDir := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(string(pointer)), "gitdir:"))
+		nonce := fmt.Sprintf("%032x", len(name)*7919+int(name[len(name)-1]))
+		noncePath := filepath.Join(gitDir, "gitmoot-cleanup-trash-nonce")
+		if writeNonce {
+			if err := os.WriteFile(noncePath, []byte(nonce), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		record := db.PendingCleanupTrash{JobID: id, Path: trash, ExpectedPath: seat, Generation: 0, GitDir: gitDir, Nonce: nonce}
+		message, _ := json.Marshal(record)
+		if err := h.store.AddJobEvent(h.ctx, db.JobEvent{JobID: id, Kind: workflow.CleanupTrashPendingEvent, Message: string(message)}); err != nil {
+			t.Fatal(err)
+		}
+		return record, noncePath
+	}
+
+	// 1. Permanently broken: pruned/missing job row.
+	missingJob, _ := seedTrash("missing-job", false, true)
+	// 2. Permanently broken: missing nonce on disk (ownership proof always fails).
+	badNonce, _ := seedTrash("bad-nonce", true, false)
+	// 3. Temporarily broken: missing nonce on tick 1, restored before backoff elapses.
+	transient, transientNoncePath := seedTrash("transient", true, false)
+	// 4. Healthy row beside broken rows.
+	healthy, _ := seedTrash("healthy", true, true)
+
+	none := fixedReclaimRepos()
+	now := time.Now().UTC().Add(time.Hour)
+
+	// Tick 1: healthy is disposed; broken rows record attempt 1/5 and pause.
+	runWorktreeReclaimLoopPass(h.ctx, h.store, h.worker, h.tracker, "", none, &h.stdout, now, now)
+	// A second immediate pass reaches healthy if cleanupTrashSweepLimit=2 stopped at badNonce+transient.
+	runWorktreeReclaimLoopPass(h.ctx, h.store, h.worker, h.tracker, "", none, &h.stdout, now.Add(time.Second), now.Add(time.Second))
+	if _, err := os.Lstat(healthy.Path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("healthy trash was not disposed beside broken rows: err=%v, log=%q", err, h.stdout.String())
+	}
+
+	// Restore transient's nonce, verify it stays paused before backoff elapses.
+	if err := os.WriteFile(transientNoncePath, []byte(transient.Nonce), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h.stdout.Reset()
+	runWorktreeReclaimLoopPass(h.ctx, h.store, h.worker, h.tracker, "", none, &h.stdout, now.Add(2*time.Minute), now.Add(2*time.Minute))
+	if _, err := os.Lstat(transient.Path); err != nil {
+		t.Fatalf("transient trash was retried before backoff elapsed: err=%v", err)
+	}
+
+	quarantines := func(item db.PendingCleanupTrash) int {
+		t.Helper()
+		events, err := h.store.ListJobEvents(h.ctx, item.JobID)
+		if err != nil {
+			t.Fatalf("ListJobEvents(%s): %v", item.JobID, err)
+		}
+		count := 0
+		for _, ev := range events {
+			if ev.Kind == workflow.CleanupTrashQuarantinedEvent && ev.Message == item.Path {
+				count++
+			}
+		}
+		return count
+	}
+	pass := func(steps int) {
+		for step := 0; step < steps; step++ {
+			now = now.Add(2 * time.Hour)
+			runWorktreeReclaimLoopPass(h.ctx, h.store, h.worker, h.tracker, "", none, &h.stdout, now, now)
+		}
+	}
+
+	// Well past the attempt cap but younger than the quarantine age: a mount
+	// outage looks like this, so the rows stay selectable.
+	pass(cleanupTrashMaxAttempts + 4)
+	if _, err := os.Lstat(transient.Path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("transient trash did not recover after its pause: err=%v, log=%q", err, h.stdout.String())
+	}
+	for _, broken := range []db.PendingCleanupTrash{missingJob, badNonce} {
+		if got := quarantines(broken); got != 0 {
+			t.Fatalf("%s quarantined before %s", broken.JobID, cleanupTrashQuarantineAge)
+		}
+	}
+	pass(4)
+	for _, broken := range []db.PendingCleanupTrash{missingJob, badNonce} {
+		if got := quarantines(broken); got != 1 {
+			t.Fatalf("%s quarantined events = %d, want 1, log=%q", broken.JobID, got, h.stdout.String())
+		}
+	}
+	if pending, err := h.store.PendingCleanupTrashes(h.ctx, 32, now.Add(24*time.Hour)); err != nil || len(pending) != 0 {
+		t.Fatalf("PendingCleanupTrashes after quarantine = %+v, err=%v; want empty", pending, err)
+	}
+
+	// Further ticks emit zero output for the quarantined rows.
+	h.stdout.Reset()
+	for step := 0; step < 3; step++ {
+		now = now.Add(2 * time.Hour)
+		runWorktreeReclaimLoopPass(h.ctx, h.store, h.worker, h.tracker, "", none, &h.stdout, now, now)
+	}
+	if h.stdout.Len() != 0 {
+		t.Fatalf("quarantined rows still produced output on later ticks: %q", h.stdout.String())
+	}
+
+	// Busy checkout deferrals must NOT burn the quarantine cap.
+	busyItem, _ := seedTrash("busy-safe", true, true)
+	if admitted, _ := h.tracker.beginWithinLane(0, 0, "", "busy-holder", queueOrder{}, "owner/repo", "repo:owner/repo", ""); !admitted {
+		t.Fatal("could not start busy holder")
+	}
+	for step := 0; step < cleanupTrashMaxAttempts+2; step++ {
+		now = now.Add(2 * time.Hour)
+		runWorktreeReclaimLoopPass(h.ctx, h.store, h.worker, h.tracker, "", none, &h.stdout, now, now)
+	}
+	h.tracker.end("busy-holder")
+	now = now.Add(2 * time.Hour)
+	runWorktreeReclaimLoopPass(h.ctx, h.store, h.worker, h.tracker, "", none, &h.stdout, now, now)
+	if _, err := os.Lstat(busyItem.Path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("busy-deferred trash was quarantined instead of disposed after checkout freed: err=%v", err)
+	}
+
+	// Store-wide error (canceled context) must not quarantine a pending trash row.
+	cancelItem, _ := seedTrash("cancel-safe", true, true)
+	canceledCtx, cancel := context.WithCancel(h.ctx)
+	cancel()
+	for step := 0; step < cleanupTrashMaxAttempts+2; step++ {
+		now = now.Add(2 * time.Hour)
+		runWorktreeReclaimLoopPass(canceledCtx, h.store, h.worker, h.tracker, "", none, &h.stdout, now, now)
+	}
+	if pending, err := h.store.PendingCleanupTrashes(h.ctx, 32, now.Add(24*time.Hour)); err != nil || len(pending) != 1 || pending[0].JobID != cancelItem.JobID {
+		t.Fatalf("store-wide error quarantined cancel-safe: pending=%+v, err=%v", pending, err)
+	}
+}

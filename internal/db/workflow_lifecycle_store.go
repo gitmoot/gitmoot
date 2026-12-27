@@ -416,3 +416,47 @@ WHERE repo_full_name = ? AND number = ?`, ref.Repo, ref.Number).Scan(&state)
 	}
 	return true, nil
 }
+
+// ParkWorkflowAutoSettleFailure records a durable daemon note and parks a
+// workflow whose auto-settle repeatedly failed, so the sweep stops re-selecting
+// it on every tick and an operator can see why it stopped (#1377). The exact
+// workflowID string from the candidate query is preserved so workflow_meta
+// joins match even for unusual IDs.
+func (s *Store) ParkWorkflowAutoSettleFailure(ctx context.Context, workflowID string, attempts int, reason string) (bool, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	status, err := workflowMetaStatusTx(ctx, tx, workflowID)
+	if err != nil {
+		return false, err
+	}
+	if IsTerminalWorkflowStatus(status) || status == string(WorkflowStatusParked) ||
+		status == string(WorkflowStatusBlocked) {
+		return false, nil
+	}
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		reason = "unknown error"
+	}
+	if _, err := insertWorkflowNoteTx(ctx, tx, WorkflowNote{
+		WorkflowID: workflowID,
+		Author:     WorkflowAutoNoteAuthor,
+		Body:       fmt.Sprintf("[auto:workflow:settle_failed] parked after %d failed auto-settle attempts: %s", attempts, reason),
+	}); err != nil {
+		return false, err
+	}
+	if err := upsertWorkflowMetaTx(ctx, tx, WorkflowMeta{
+		WorkflowID: workflowID,
+		Status:     string(WorkflowStatusParked),
+		StatusSet:  true,
+	}); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
+}
