@@ -2379,9 +2379,8 @@ func TestOffHistoryInvisibleVerdictDoesNotHideALaterBlockingOne(t *testing.T) {
 // would pass while the field was dropped between dispatch and insert.
 // #2180 observable: a BACKGROUND job deliberately leaves EffectiveRuntime empty
 // on the payload (the daemon records it when execution starts), so the runtime a
-// dispatch actually selected - the value the unavailability gate is tested
-// against at dispatch time - is read from the runtime event the dispatcher
-// writes with the override already applied.
+// dispatch actually selected is the payload's override, or else the agent's
+// registered runtime.
 func dispatchedRuntime(t *testing.T, store *db.Store, jobID string, agentDefault string) string {
 	t.Helper()
 	if override := strings.TrimSpace(dispatchedReviewPayload(t, store, jobID).RuntimeOverride); override != "" {
@@ -2477,8 +2476,7 @@ func TestNonReviewDispatchAcquiresNoReviewPool(t *testing.T) {
 }
 
 // Acceptance criterion 3: no review path may be a dead end. A pinned runtime
-// with no operator escape is refused outright whenever an unavailability hold
-// is written for the pinned runtime - the shape #2181 hit from the other side.
+// with no operator escape leaves nothing to reach for when that runtime is down.
 func TestExplicitRuntimeOverridesThePinOnBothVerbs(t *testing.T) {
 	home, store, head := reviewRouterHome(t)
 	ctx := context.Background()

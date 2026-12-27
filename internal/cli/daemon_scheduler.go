@@ -3133,18 +3133,6 @@ func listPendingQueuedJobs(ctx context.Context, worker jobWorker, repoFilter str
 	// the dispatch scan above, so a route that scan just moved or removed
 	// ends the wait on this same pass.
 	jobs = worker.filterChecksGateWaits(jobs, reviewConfig)
-	// Nothing in scope: the role read below would go unused.
-	if len(jobs) == 0 {
-		return nil, nil
-	}
-	unavailableRows, err := worker.Store.ListActiveOrgRolesUnavailable(ctx, time.Now().UTC())
-	if err != nil {
-		return nil, err
-	}
-	unavailableRoles := make(map[string]db.OrgRoleUnavailable, len(unavailableRows))
-	for _, row := range unavailableRows {
-		unavailableRoles[row.Role] = row
-	}
 	pending := make([]db.Job, 0, len(jobs))
 	for _, job := range jobs {
 		// One decode per job for every check below (it was decoded up to four
@@ -3166,20 +3154,6 @@ func listPendingQueuedJobs(ctx context.Context, worker jobWorker, repoFilter str
 		// is honored everywhere; jobs without the payload field are unaffected.
 		if queuedPayloadBlockerHeld(payload, time.Now().UTC()) {
 			continue
-		}
-		// Provider-declared role unavailability (#1136): queued work attributed to
-		// that role is held until the reset boundary. ListActive... excludes
-		// expired rows (the one-minute sweep removes them), so stale incidents
-		// never suppress dispatch.
-		//
-		// #1641: the hold is runtime-scoped. This is the LIVE half of that defect —
-		// a claude quota row held every queued job of the role, including codex and
-		// kimi work that had no wall. The agent lookup runs only for a job whose
-		// role is actually walled, so the common path stays the map lookup it was.
-		if row, unavailable := unavailableRoles[strings.ToLower(strings.TrimSpace(payload.ActingOrgRole))]; unavailable {
-			if orgRoleUnavailableRefusesRuntime(row, selectedJobDispatchRuntime(ctx, worker.Store, job, payload)) {
-				continue
-			}
 		}
 		pending = append(pending, job)
 	}

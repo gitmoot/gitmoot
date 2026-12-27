@@ -139,7 +139,6 @@ func printOrgUsage(w io.Writer) {
 	fmt.Fprintln(w, "  gitmoot org seat bind --name ROLE --agent NAME [--home DIR]")
 	fmt.Fprintln(w, "  gitmoot org seat rm NAME [--force] [--no-checkout] [--home DIR]")
 	fmt.Fprintln(w, "  gitmoot org seat status [--role ROLE] [--json] [--home DIR]")
-	fmt.Fprintln(w, "  gitmoot org seat clear-unavailable NAME [--actor ROLE] [--reason TEXT] [--home DIR]")
 
 	fmt.Fprintln(w, "  gitmoot org await review --repo OWNER/REPO --pr NUMBER --head SHA --ttl DURATION [--role ROLE] [--home DIR]")
 	fmt.Fprintln(w, "  gitmoot org await list [--role ROLE] [--state waiting|satisfied|expired|superseded] [--json] [--home DIR]")
@@ -172,8 +171,6 @@ func runOrgSeat(args []string, stdout, stderr io.Writer) int {
 		return runOrgSeatRemove(args[1:], stdout, stderr)
 	case "status":
 		return runOrgSeatStatus(args[1:], stdout, stderr)
-	case "clear-unavailable":
-		return runOrgSeatClearUnavailable(args[1:], stdout, stderr)
 	default:
 		fmt.Fprintf(stderr, "unknown org seat command %q\n", args[0])
 		printOrgSeatUsage(stderr)
@@ -187,7 +184,6 @@ func printOrgSeatUsage(w io.Writer) {
 	fmt.Fprintln(w, "  gitmoot org seat bind --name ROLE --agent NAME [--home DIR]")
 	fmt.Fprintln(w, "  gitmoot org seat rm NAME [--force] [--no-checkout] [--home DIR]")
 	fmt.Fprintln(w, "  gitmoot org seat status [--role ROLE] [--json] [--home DIR]")
-	fmt.Fprintln(w, "  gitmoot org seat clear-unavailable NAME [--actor ROLE] [--reason TEXT] [--home DIR]")
 }
 
 func runOrgSeatAdd(args []string, stdout, stderr io.Writer) int {
@@ -1251,19 +1247,17 @@ type orgStatusOutput struct {
 	// same ambiguity on this same field (dashboard_web_org_activity.go:283-291,
 	// current_inferred / last_completed) rather than inventing a second
 	// vocabulary for one reading.
-	LastTurnAgeBasis  string             `json:"last_turn_age_basis,omitempty"`
-	LastCommand       string             `json:"last_command,omitempty"`
-	ProviderState     org.LifecycleState `json:"provider_state"`
-	ProviderDetail    string             `json:"provider_detail,omitempty"`
-	ObservedAt        time.Time          `json:"observed_at,omitempty"`
-	ProviderVersion   string             `json:"provider_version,omitempty"`
-	RecycleStatus     string             `json:"recycle,omitempty"`
-	RecycleAfter      string             `json:"recycle_after,omitempty"`
-	MissedWakes       int                `json:"missed_wakes,omitempty"`
-	Flagged           bool               `json:"flagged,omitempty"`
-	FlagReason        string             `json:"flag_reason,omitempty"`
-	UnavailableReason string             `json:"unavailable_reason,omitempty"`
-	UnavailableUntil  string             `json:"unavailable_until,omitempty"`
+	LastTurnAgeBasis string             `json:"last_turn_age_basis,omitempty"`
+	LastCommand      string             `json:"last_command,omitempty"`
+	ProviderState    org.LifecycleState `json:"provider_state"`
+	ProviderDetail   string             `json:"provider_detail,omitempty"`
+	ObservedAt       time.Time          `json:"observed_at,omitempty"`
+	ProviderVersion  string             `json:"provider_version,omitempty"`
+	RecycleStatus    string             `json:"recycle,omitempty"`
+	RecycleAfter     string             `json:"recycle_after,omitempty"`
+	MissedWakes      int                `json:"missed_wakes,omitempty"`
+	Flagged          bool               `json:"flagged,omitempty"`
+	FlagReason       string             `json:"flag_reason,omitempty"`
 	// UndeliveredAlerts is set on the owner row only: owner wakes whose Gram
 	// failed or whose outcome is unknown, plus stalled ones, that no operator
 	// has resolved. A failed owner alert must not die silently again.
@@ -1377,7 +1371,7 @@ func runOrgStatus(args []string, stdout, stderr io.Writer) int {
 
 func printOrgChart(stdout io.Writer, rows []orgStatusOutput) {
 	for _, row := range rows {
-		fmt.Fprintf(stdout, "%s%s · %s%s · scope=%s · merge=%s · model=%s · turn=%s/%s · seen=%s%s\n", strings.Repeat("  ", row.Depth), row.Role, row.ProviderState, orgUnavailableFlag(row), strings.Join(row.Scope, ","), dash(row.MergeRule), dash(row.Model), orgTurnText(row.LastTurn), dash(row.LastTurnAge), dash(row.LastSeenAge), orgMissedWakeFlag(row))
+		fmt.Fprintf(stdout, "%s%s · %s · scope=%s · merge=%s · model=%s · turn=%s/%s · seen=%s%s\n", strings.Repeat("  ", row.Depth), row.Role, row.ProviderState, strings.Join(row.Scope, ","), dash(row.MergeRule), dash(row.Model), orgTurnText(row.LastTurn), dash(row.LastTurnAge), dash(row.LastSeenAge), orgMissedWakeFlag(row))
 	}
 }
 
@@ -1469,13 +1463,6 @@ func runOrgOverview(command string, args []string, stdout, stderr io.Writer) int
 		fmt.Fprintf(stdout, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\trecycle=%s%s\n", row.Role, row.ProviderState, orgTurnText(row.LastTurn), dash(row.LastTurnAge), dash(row.LastSeenAt), dash(row.LastSeenAge), dash(row.LastCommand), dash(row.ProviderDetail), firstNonEmpty(row.RecycleStatus, "off"), orgMissedWakeFlag(row))
 	}
 	return 0
-}
-
-func orgUnavailableFlag(row orgStatusOutput) string {
-	if row.ProviderState != org.StateUnavailable {
-		return ""
-	}
-	return fmt.Sprintf(" ⚠ UNAVAILABLE reason=%s until=%s", dash(row.UnavailableReason), dash(row.UnavailableUntil))
 }
 
 func orgMissedWakeFlag(row orgStatusOutput) string {
@@ -2020,15 +2007,6 @@ var errOrgProviderMissing = errors.New("organization live-state provider is not 
 // validateAndTouchActingOrgRole is the shared local job ingress for --org-role.
 // Validation happens before dispatch mutation; invalid/disabled config creates
 // neither a presence row nor a job.
-//
-// #1641: this ingress deliberately does NOT decide role unavailability. The
-// refusal is runtime-scoped, and the runtime a dispatch will actually use is not
-// known here — dispatchLocalAgentJob calls this before resolveLocalDispatchAgent,
-// which is what picks the agent (and may auto-select one via the managed path).
-// Each dispatch ingress calls refuseUnavailableOrgRole itself once its own
-// selected runtime is authoritative: agent_dispatch.go after effectiveAgent,
-// job.go after the stored agent plus the payload override, workflow.go after the
-// task owner is loaded, and daemon_scheduler.go per queued job.
 func validateAndTouchActingOrgRole(ctx context.Context, store *db.Store, home, role, command string) error {
 	role = strings.TrimSpace(role)
 	if role == "" {

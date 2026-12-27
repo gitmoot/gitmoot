@@ -1486,9 +1486,6 @@ func (w jobWorker) run(ctx context.Context, job db.Job) (returnErr error) {
 		writeLine(w.Stdout, "job %s failed: %v", job.ID, err)
 		return nil
 	}
-	if clearErr := clearRoleUnavailableOnSuccess(ctx, w.Store, payload.ActingOrgRole, agent.Runtime); clearErr != nil {
-		writeLine(w.Stdout, "job %s org-role quota unavailability clear failed: %v", job.ID, clearErr)
-	}
 	if err := engine.ReconcileTerminalDrivingJob(ctx, job.ID); err != nil {
 		return err
 	}

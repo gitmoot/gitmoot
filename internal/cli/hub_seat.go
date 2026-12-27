@@ -61,7 +61,7 @@ func registerHubSeatEndpoints(handle func(string, hubHandler), home string, path
 		for i := range rows {
 			if rows[i].Role != caller.Role {
 				rows[i].Pane, rows[i].LastCommand, rows[i].ProviderDetail = "", "", ""
-				rows[i].FlagReason, rows[i].UnavailableReason, rows[i].UndeliveredAlerts = "", "", nil
+				rows[i].FlagReason, rows[i].UndeliveredAlerts = "", nil
 			}
 		}
 		return http.StatusOK, hubOrgChart{Roles: rows, Warnings: shared.Warnings}, nil

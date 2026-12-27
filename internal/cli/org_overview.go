@@ -39,7 +39,6 @@ type orgSharedState struct {
 	awaitedFacts    map[string][]db.AwaitedFact
 	awaitedFactsErr error
 	awaitedLoaded   bool
-	unavailable     map[string]db.OrgRoleUnavailable
 	// ownerAlerts counts undelivered owner wakes; nil when unreadable.
 	ownerAlerts *db.OwnerAlertHealth
 }
@@ -70,17 +69,9 @@ func loadOrgSharedState(ctx context.Context, paths config.Paths, store *db.Store
 		Presence:    make(map[string]db.OrgRolePresence, len(rows)),
 		Store:       store,
 		MissedWakes: map[string]int{},
-		unavailable: map[string]db.OrgRoleUnavailable{},
 	}
 	for _, row := range rows {
 		state.Presence[row.Role] = row
-	}
-	unavailable, err := store.ListActiveOrgRolesUnavailable(ctx, now)
-	if err != nil {
-		return orgSharedState{}, fmt.Errorf("load org role unavailability: %w", err)
-	}
-	for _, row := range unavailable {
-		state.unavailable[row.Role] = row
 	}
 	// Best effort, like missed-wake flagging: an unreadable count is a warning,
 	// never a failed status.
@@ -272,32 +263,13 @@ func buildOrgStatusRows(ctx context.Context, shared *orgSharedState, src orgLive
 		if !ok {
 			live = org.RoleLiveState{State: org.StateUnknown, Detail: "provider snapshot omitted this role"}
 		}
-		unavailableReason := ""
-		unavailableUntil := ""
-		if incident, unavailable := shared.unavailable[role.Name]; unavailable {
-			unavailableReason = incident.Reason
-			unavailableUntil = formatOrgRoleUnavailableUntil(incident.Until)
-			// #2042 review P2: the overlay replaced `live` WHOLESALE, which dropped
-			// Activity and made a provider-reported turn vanish from the row. An
-			// unavailability incident is a statement about whether the role may be
-			// dispatched to; it is NOT evidence that the provider reported nothing.
-			// Erasing the turn there is the same class as rendering nil as zero -
-			// inventing an absence - so the reported activity is carried across.
-			live = org.RoleLiveState{
-				State:    org.StateUnavailable,
-				Detail:   fmt.Sprintf("⚠ UNAVAILABLE reason=%s until=%s", incident.Reason, unavailableUntil),
-				Activity: live.Activity,
-			}
-		}
-		if _, unavailable := shared.unavailable[role.Name]; !unavailable {
-			if facts := waitingByRole[role.Name]; len(facts) > 0 {
-				switch live.State {
-				case org.StateIdle, org.StateDone, org.StateUnknown:
-					live = org.RoleLiveState{
-						State:    org.StateBlocked,
-						Detail:   awaitedFactBlockerDetail(role.Name, facts),
-						Activity: live.Activity,
-					}
+		if facts := waitingByRole[role.Name]; len(facts) > 0 {
+			switch live.State {
+			case org.StateIdle, org.StateDone, org.StateUnknown:
+				live = org.RoleLiveState{
+					State:    org.StateBlocked,
+					Detail:   awaitedFactBlockerDetail(role.Name, facts),
+					Activity: live.Activity,
 				}
 			}
 		}
@@ -347,7 +319,6 @@ func buildOrgStatusRows(ctx context.Context, shared *orgSharedState, src orgLive
 			ProviderState:    live.State, ProviderDetail: live.Detail, ObservedAt: observedAt, ProviderVersion: providerVersion,
 			RecycleStatus: recycleStatus, RecycleAfter: recycleAfterText,
 			MissedWakes: consecutive, Flagged: flagged, FlagReason: flagReason,
-			UnavailableReason: unavailableReason, UnavailableUntil: unavailableUntil,
 			UndeliveredAlerts: orgOwnerAlerts(role.Name, shared.ownerAlerts),
 		})
 	}
@@ -359,14 +330,6 @@ func buildOrgStatusRows(ctx context.Context, shared *orgSharedState, src orgLive
 		})
 	}
 	return rows, nil
-}
-
-func formatOrgRoleUnavailableUntil(value string) string {
-	until, err := time.Parse(db.BlockedEpisodeTimeLayout, strings.TrimSpace(value))
-	if err != nil {
-		return strings.TrimSpace(value)
-	}
-	return until.UTC().Format(time.RFC3339)
 }
 
 // orgLastTurn extracts the provider's last completed turn, preserving the

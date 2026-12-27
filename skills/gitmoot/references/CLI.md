@@ -67,7 +67,6 @@ disagrees, trust its live `--help`.
 - [gitmoot org seat](#gitmoot-org-seat)
 - [gitmoot org seat add](#gitmoot-org-seat-add)
 - [gitmoot org seat bind](#gitmoot-org-seat-bind)
-- [gitmoot org seat clear-unavailable](#gitmoot-org-seat-clear-unavailable)
 - [gitmoot org seat rm](#gitmoot-org-seat-rm)
 - [gitmoot org seat status](#gitmoot-org-seat-status)
 - [gitmoot org show](#gitmoot-org-show)
@@ -788,7 +787,6 @@ Usage:
   gitmoot org seat bind --name ROLE --agent NAME [--home DIR]
   gitmoot org seat rm NAME [--force] [--no-checkout] [--home DIR]
   gitmoot org seat status [--role ROLE] [--json] [--home DIR]
-  gitmoot org seat clear-unavailable NAME [--actor ROLE] [--reason TEXT] [--home DIR]
   gitmoot org await review --repo OWNER/REPO --pr NUMBER --head SHA --ttl DURATION [--role ROLE] [--home DIR]
   gitmoot org await list [--role ROLE] [--state waiting|satisfied|expired|superseded] [--json] [--home DIR]
   gitmoot org await withdraw [--role ROLE] --reason TEXT [--home DIR] ID
@@ -949,7 +947,6 @@ Usage:
   gitmoot org seat bind --name ROLE --agent NAME [--home DIR]
   gitmoot org seat rm NAME [--force] [--no-checkout] [--home DIR]
   gitmoot org seat status [--role ROLE] [--json] [--home DIR]
-  gitmoot org seat clear-unavailable NAME [--actor ROLE] [--reason TEXT] [--home DIR]
 ```
 
 ## gitmoot org seat add
@@ -980,18 +977,6 @@ Usage of org seat bind:
     	existing organization role
   -retire-older-than duration
     	retire the role's waiting notifications older than this (0 retires all waiting from before the bind); newer ones stay pending (default 24h0m0s)
-```
-
-## gitmoot org seat clear-unavailable
-
-```text
-Usage of org seat clear-unavailable:
-  -actor string
-    	actor clearing the hold (defaults to GITMOOT_ORG_ROLE, then operator)
-  -home string
-    	home directory to use instead of the current user's home
-  -reason string
-    	optional note explaining why the hold was cleared
 ```
 
 ## gitmoot org seat rm

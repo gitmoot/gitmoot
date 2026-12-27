@@ -158,55 +158,6 @@ func TestBuildOrgStatusRowsCarriesTheReportedTurnOntoTheRow(t *testing.T) {
 	}
 }
 
-// An UNAVAILABILITY incident is a statement about whether a role may be
-// dispatched to. It is not evidence that the provider reported nothing, and the
-// overlay used to replace the whole live state - erasing a reported turn, which
-// is the same class of invention as rendering nil as zero.
-func TestBuildOrgStatusRowsKeepsTheTurnForAnUnavailableRole(t *testing.T) {
-	_, paths := setupOrgHome(t)
-	ctx := context.Background()
-	store, err := dbtest.Open(t, paths.Database)
-	if err != nil {
-		t.Fatal(err)
-	}
-	now := time.Now().UTC()
-	if err := store.UpsertOrgRoleUnavailable(ctx, "owner", "quota", now.Add(time.Hour), now); err != nil {
-		store.Close()
-		t.Skipf("unavailability fixture unavailable in this schema: %v", err)
-	}
-	shared, err := loadOrgSharedState(ctx, paths, store, time.Now().UTC())
-	if err != nil {
-		store.Close()
-		t.Fatal(err)
-	}
-	if err := store.Close(); err != nil {
-		t.Fatal(err)
-	}
-	source := func(context.Context, config.OrgConfig) (map[string]org.RoleLiveState, time.Time, string, error) {
-		return map[string]org.RoleLiveState{
-			"owner": {State: org.StateWorking, Activity: &org.RoleActivity{Turn: 17, CompletedAt: time.Now().UTC()}},
-		}, time.Time{}, "fixture", nil
-	}
-	rows, err := buildOrgStatusRows(ctx, &shared, source, "status", false)
-	if err != nil {
-		t.Fatalf("buildOrgStatusRows: %v", err)
-	}
-	for _, row := range rows {
-		if row.Role != "owner" {
-			continue
-		}
-		if row.UnavailableReason == "" {
-			t.Skip("unavailability overlay did not apply in this fixture; the erasure arm is untested here")
-		}
-		if row.LastTurn == nil {
-			t.Fatal("the unavailable overlay erased a provider-reported turn")
-		}
-		if *row.LastTurn != 17 {
-			t.Fatalf("unavailable row last_turn = %d, want 17", *row.LastTurn)
-		}
-	}
-}
-
 // TestOrgTurnAgeIsIndependentOfTheTurnNumber pins the reading NEITHER existing
 // column produced, and pins ONLY that.
 //
@@ -299,9 +250,9 @@ func TestOrgTurnAgeBasisRefusesToClaimLiveness(t *testing.T) {
 			t.Fatalf("state %q reported basis %q, want current_inferred", state, got)
 		}
 	}
-	// done, unavailable and unknown are NOT inside a turn, and an unknown state
+	// done and unknown are NOT inside a turn, and an unknown state
 	// must not inherit the stronger claim by default.
-	for _, state := range []org.LifecycleState{org.StateDone, org.StateUnavailable, org.StateUnknown} {
+	for _, state := range []org.LifecycleState{org.StateDone, org.StateUnknown} {
 		live := org.RoleLiveState{State: state, Activity: &org.RoleActivity{Turn: 14, CompletedAt: completed}}
 		if got := orgTurnAgeBasis(live, orgTurnAge(live, now)); got != "last_completed" {
 			t.Fatalf("state %q reported basis %q, want last_completed", state, got)

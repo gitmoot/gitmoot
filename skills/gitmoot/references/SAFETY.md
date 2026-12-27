@@ -91,18 +91,6 @@ What gitmoot enforces today, and what a seat must not work around.
 - `[repos."owner/repo".merge_gate] auto_merge = false` turns automatic merging
   off for a repository; `/gitmoot merge` still runs the gate on request.
 
-## Unavailable roles
-
-An org role can carry an unavailability incident after a provider quota
-rejection, until the provider's reset time. `gitmoot org status` and
-`gitmoot org chart` show it as `UNAVAILABLE`. An incident holds only dispatches
-on the runtime recorded on it. Incidents recorded on a removed runtime (`codex`,
-`claude`, `kimi`) are history: they never refuse an omp or shell dispatch. Only
-an incident with no recorded runtime, or one whose stored runtime is neither
-current nor a removed one (a corrupt row), holds the whole role. An incident
-clears at its reset time or on the role's next successful run on that runtime.
-`gitmoot org seat clear-unavailable NAME` clears it by hand.
-
 ## Files and secrets
 
 - Do not commit generated data, caches, logs, secrets, session archives or

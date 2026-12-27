@@ -417,7 +417,7 @@ type blockerClassification struct {
 	Detail  string    // first line of the causing error, for events/UX
 	// QuotaResetAt is the provider-declared reset instant, or the bounded
 	// fallback instant when no reset could be parsed. RetryAt may include fleet
-	// jitter; role unavailability must use this exact, non-jittered boundary.
+	// jitter; this is the exact boundary without it.
 	QuotaResetAt     time.Time
 	QuotaResetParsed bool
 	// QuotaResetMentioned distinguishes a malformed/unknown reset hint from a

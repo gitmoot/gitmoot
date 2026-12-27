@@ -12,6 +12,25 @@ import (
 	"github.com/gitmoot/gitmoot/internal/workflow"
 )
 
+// selectedJobRuntimeAgent resolves the runtime.Agent a QUEUED job will actually
+// run as, and is the ONE place the precedence override > registered row is
+// expressed. Every execute-path decision about a queued job must resolve
+// through here: the #1641/#1952 defects were consumers that derived a runtime
+// from the agents table while the job ran on something else.
+//
+// ok=false means UNRESOLVABLE, never "some other runtime": callers must fail
+// closed on it, and each one keeps the conservative fallback it already had.
+func selectedJobRuntimeAgent(ctx context.Context, store *db.Store, job db.Job, payload workflow.JobPayload) (runtime.Agent, bool) {
+	if store == nil {
+		return runtime.Agent{}, false
+	}
+	agent, err := store.GetAgent(ctx, job.Agent)
+	if err != nil {
+		return runtime.Agent{}, false
+	}
+	return applyJobRuntimeOverride(runtimeAgent(agent), payload), true
+}
+
 // Per-job runtime override (#531).
 //
 // An agent keeps ONE registered default runtime + session; `--runtime <rt>`
