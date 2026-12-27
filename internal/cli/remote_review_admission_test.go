@@ -618,7 +618,6 @@ func TestPolicyRoutedReviewUsesOnlyPrerequisiteCI(t *testing.T) {
 			}
 			payload.PolicyRoutedReview = true
 			payload.DiskGuardRouted = test.diskGuard
-			payload.PostMergeReview = true
 			encoded, err := json.Marshal(payload)
 			if err != nil {
 				t.Fatal(err)
@@ -627,8 +626,6 @@ func TestPolicyRoutedReviewUsesOnlyPrerequisiteCI(t *testing.T) {
 				t.Fatal(err)
 			}
 			f.job.Payload = string(encoded)
-			f.github.pull.Merged = true
-			f.github.pull.State = "closed"
 			if test.requireCI {
 				file, err := os.OpenFile(f.paths.ConfigFile, os.O_APPEND|os.O_WRONLY, 0)
 				if err != nil {
