@@ -987,6 +987,32 @@ func TestSweepCleanupTrashBoundsBrokenRows(t *testing.T) {
 		t.Fatalf("busy-deferred trash was quarantined instead of disposed after checkout freed: err=%v", err)
 	}
 
+	// An unavailable worktree mount must not quarantine either, however long it
+	// lasts: the row is disposed once the mount is back.
+	outage, _ := seedTrash("outage", true, true)
+	configFile := config.PathsForHome(h.home).ConfigFile
+	base, err := os.ReadFile(configFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := filepath.Dir(filepath.Dir(filepath.Dir(filepath.Dir(outage.Path))))
+	down := fmt.Sprintf("\n[worktrees]\nroot = %q\nmount_point = %q\nmount_source = \"user@host:share\"\nmount_fstype = \"fuse.sshfs\"\n", root, root)
+	if err := os.WriteFile(configFile, append(append([]byte{}, base...), down...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h.stdout.Reset()
+	pass(24)
+	if got := quarantines(outage); got != 0 || !strings.Contains(h.stdout.String(), workflow.ErrWorktreeRootUnavailable.Error()) {
+		t.Fatalf("outage: quarantined %d times, want 0 and the unavailable root in the log=%q", got, h.stdout.String())
+	}
+	if err := os.WriteFile(configFile, base, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pass(1)
+	if _, err := os.Lstat(outage.Path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("trash was not disposed after the mount returned: err=%v, log=%q", err, h.stdout.String())
+	}
+
 	// Store-wide error (canceled context) must not quarantine a pending trash row.
 	cancelItem, _ := seedTrash("cancel-safe", true, true)
 	canceledCtx, cancel := context.WithCancel(h.ctx)
@@ -997,5 +1023,32 @@ func TestSweepCleanupTrashBoundsBrokenRows(t *testing.T) {
 	}
 	if pending, err := h.store.PendingCleanupTrashes(h.ctx, 32, now.Add(24*time.Hour)); err != nil || len(pending) != 1 || pending[0].JobID != cancelItem.JobID {
 		t.Fatalf("store-wide error quarantined cancel-safe: pending=%+v, err=%v", pending, err)
+	}
+}
+
+type fakeSQLiteError int
+
+func (e fakeSQLiteError) Error() string { return "sqlite error" }
+func (e fakeSQLiteError) Code() int     { return int(e) }
+
+func TestCleanupTrashDeferred(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"database full", fmt.Errorf("add event: %w", fakeSQLiteError(13)), true},
+		{"extended busy code", fakeSQLiteError(5 | 2<<8), true},
+		{"closed store", errors.New("sql: database is closed"), true},
+		{"checkout lock held elsewhere", fmt.Errorf("dispose: %w", workflow.BlockedError{Reason: "This checkout is already being mutated by another Gitmoot task. Run tasks sequentially or enable per-task worktrees for parallel implementation."}), true},
+		{"constraint on this row", fakeSQLiteError(19), false},
+		{"another block", workflow.BlockedError{Reason: "no registered checkout"}, false},
+		{"not the recorded worktree", errors.New("nonce mismatch"), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := cleanupTrashDeferred(tc.err); got != tc.want {
+				t.Fatalf("cleanupTrashDeferred(%v) = %v, want %v", tc.err, got, tc.want)
+			}
+		})
 	}
 }

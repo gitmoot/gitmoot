@@ -183,8 +183,8 @@ func fleetReclaimRepos(ctx context.Context, store *db.Store, cand *tickCandidate
 // or failing entries cannot hold back the rest (#2526 review). An entry whose
 // disposal could not finish is skipped for cleanupTrashRetryAfter. An entry that
 // failed cleanupTrashMaxAttempts times in a row and is older than
-// cleanupTrashQuarantineAge is given up (#1377); the age keeps an outage of the
-// worktree mount from giving up entries that will delete fine afterwards.
+// cleanupTrashQuarantineAge is given up (#1377); the age keeps a passing fault
+// on the disk from giving up entries that will delete fine afterwards.
 const (
 	cleanupTrashSweepLimit    = 2
 	cleanupTrashSweepWindow   = 32
@@ -200,9 +200,6 @@ const (
 // repo's registered checkout, whose worktree metadata the deletion rewrites.
 // It reports whether it reached the deletion step for any record.
 func sweepCleanupTrash(ctx context.Context, store *db.Store, worker jobWorker, tracker *inflightJobTracker, stdout io.Writer, now time.Time) (attempted bool) {
-	if now.IsZero() {
-		now = time.Now().UTC()
-	}
 	pending, err := store.PendingCleanupTrashes(ctx, cleanupTrashSweepWindow, now.Add(-cleanupTrashRetryAfter))
 	if err != nil {
 		writeLine(stdout, "worktree reclaim loop: list cleanup trash: %v", err)
@@ -225,6 +222,13 @@ func sweepCleanupTrash(ctx context.Context, store *db.Store, worker jobWorker, t
 	return attempts > 0
 }
 
+// cleanupTrashDeferred reports whether a disposal failed for a reason that is
+// not the entry's own: the store, an unavailable worktree mount, or another
+// process working in the checkout.
+func cleanupTrashDeferred(err error) bool {
+	return isStoreWideSweepError(err) || errors.Is(err, workflow.ErrWorktreeRootUnavailable) || workflow.CheckoutMutationLockContention(err)
+}
+
 func cleanupTrashRetryKey(item db.PendingCleanupTrash) string {
 	return item.JobID + "\x00" + item.Path
 }
@@ -238,9 +242,9 @@ func disposeCleanupTrashOnce(ctx context.Context, store *db.Store, worker jobWor
 		_ = store.AddJobEvent(context.WithoutCancel(ctx), db.JobEvent{JobID: item.JobID, Kind: workflow.CleanupTrashRetryEvent, Message: item.Path})
 	}
 	recordFailure := func(label string, err error) {
-		if isStoreWideSweepError(err) {
-			// Not this row's fault, but still pause it: a deletion that times
-			// out on every pass must not hold back the rest.
+		if cleanupTrashDeferred(err) {
+			// Pause it without counting, so it neither runs out of attempts nor
+			// holds back the rest.
 			writeLine(stdout, "cleanup trash %s: %s: %v", item.Path, label, err)
 			recordRetry()
 			return

@@ -17,21 +17,14 @@ const (
 	workflowAutoSettleMaxPause    = 6 * time.Hour
 )
 
-type workflowAutoSettleState struct {
-	retries *sweepRowRetryTracker
-}
-
-func (s *workflowAutoSettleState) tracker() *sweepRowRetryTracker {
-	if s.retries == nil {
-		s.retries = newSweepRowRetryTracker(workflowAutoSettleMaxAttempts, workflowAutoSettleBasePause, workflowAutoSettleMaxPause)
-	}
-	return s.retries
+func newWorkflowAutoSettleRetries() *sweepRowRetryTracker {
+	return newSweepRowRetryTracker(workflowAutoSettleMaxAttempts, workflowAutoSettleBasePause, workflowAutoSettleMaxPause)
 }
 
 // runWorkflowAutoSettleOnce performs one home-scoped lifecycle sweep. Candidate
 // failures are isolated so one malformed workflow cannot abort daemon
 // maintenance or prevent other eligible workflows from settling.
-func runWorkflowAutoSettleOnce(ctx context.Context, paths config.Paths, store *db.Store, now time.Time, state *workflowAutoSettleState, stdout io.Writer) error {
+func runWorkflowAutoSettleOnce(ctx context.Context, paths config.Paths, store *db.Store, now time.Time, retries *sweepRowRetryTracker, stdout io.Writer) error {
 	policy, err := config.LoadWorkflowLifecycle(paths)
 	if err != nil {
 		return err
@@ -43,7 +36,6 @@ func runWorkflowAutoSettleOnce(ctx context.Context, paths config.Paths, store *d
 	if err != nil {
 		return err
 	}
-	retries := state.tracker()
 	ids := make([]string, len(candidates))
 	for i, c := range candidates {
 		ids[i] = c.WorkflowID

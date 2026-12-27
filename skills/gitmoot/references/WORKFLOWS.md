@@ -868,3 +868,19 @@ fyi_max_wait = "2h"   # default, at most 12h; "0s" turns it off: --fyi mail is o
 
 Mail to the owner is always ordinary mail. Binaries older than this key reject
 it, so set it only once the daemon and the dashboard both know it.
+
+## What the daemon gives up on by itself
+
+Two background sweeps stop after repeated failures and record it, instead of
+retrying forever:
+
+- **Campaign `parked`** with a note `[auto:workflow:settle_failed] ...`: closing
+  a finished, quiet campaign failed five times over about half a day. The note
+  names the error; the campaign's runs and notes are untouched. Read it with
+  `gitmoot campaign show <label>`, and once the cause is gone close it yourself
+  with `gitmoot campaign close <label>`.
+- **Run event `delegation_worktree_trash_quarantined`**: a leftover worktree
+  directory could not be deleted in five attempts and is more than a day old,
+  usually because it can no longer be proven to be that run's worktree. The
+  event names the directory. It stays on disk; look into it and delete it
+  yourself. An unavailable worktree mount never leads to this.

@@ -36,7 +36,7 @@ auto_settle_after = "24h"
 	now := time.Now().UTC().Add(72 * time.Hour)
 
 	var stdout bytes.Buffer
-	if err := runWorkflowAutoSettleOnce(ctx, paths, store, now, &workflowAutoSettleState{}, &stdout); err != nil {
+	if err := runWorkflowAutoSettleOnce(ctx, paths, store, now, newWorkflowAutoSettleRetries(), &stdout); err != nil {
 		t.Fatalf("runWorkflowAutoSettleOnce: %v", err)
 	}
 	if got := stdout.String(); !strings.Contains(got, "auto-settled campaign release/merged") ||
@@ -68,7 +68,7 @@ auto_settle_after = "0"
 		t.Fatalf("write disabled config: %v", err)
 	}
 	stdout.Reset()
-	if err := runWorkflowAutoSettleOnce(ctx, paths, store, now, &workflowAutoSettleState{}, &stdout); err != nil {
+	if err := runWorkflowAutoSettleOnce(ctx, paths, store, now, newWorkflowAutoSettleRetries(), &stdout); err != nil {
 		t.Fatalf("disabled runWorkflowAutoSettleOnce: %v", err)
 	}
 	if stdout.Len() != 0 {
@@ -292,7 +292,7 @@ END;`); err != nil {
 		t.Fatalf("create triggers: %v", err)
 	}
 
-	state := &workflowAutoSettleState{}
+	state := newWorkflowAutoSettleRetries()
 	now := time.Now().UTC().Add(72 * time.Hour)
 	var stdout bytes.Buffer
 

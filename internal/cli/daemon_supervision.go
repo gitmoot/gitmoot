@@ -117,7 +117,7 @@ func runRegisteredRepoSupervisor(ctx context.Context, home string, live *daemonR
 			startTranscriptRetentionLoop(ctx, paths, store, stdout)
 			startRuntimeCollectionLoop(ctx, paths, stdout)
 		}
-		workflowAutoSettle := &workflowAutoSettleState{}
+		workflowAutoSettle := newWorkflowAutoSettleRetries()
 		sqliteMaintenance := &sqliteMaintenanceState{}
 		designNotes := &designNotesSweepState{}
 		var reviewDeferralsRun time.Time
@@ -245,7 +245,7 @@ func runSingleRepoSupervisor(ctx context.Context, home string, d daemon.Daemon, 
 		startTranscriptRetentionLoop(ctx, paths, store, stdout)
 		startRuntimeCollectionLoop(ctx, paths, stdout)
 	}
-	workflowAutoSettle := &workflowAutoSettleState{}
+	workflowAutoSettle := newWorkflowAutoSettleRetries()
 	sqliteMaintenance := &sqliteMaintenanceState{}
 	designNotes := &designNotesSweepState{}
 	var reviewDeferralsRun time.Time
