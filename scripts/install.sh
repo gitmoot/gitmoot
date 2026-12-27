@@ -63,11 +63,18 @@ trap 'rm -rf "$tmp_dir"' EXIT INT TERM
 
 echo "Installing Gitmoot ${tag} for ${os}/${arch}"
 curl -fL "${base_url}/${asset}" -o "${tmp_dir}/gitmoot"
-curl -fL "${base_url}/sha256sums.txt" -o "${tmp_dir}/sha256sums.txt"
+# The release workflow publishes the checksum manifest as sha256sums.txt
+# (generated in dist/ from the exact final artifact names).
+if ! curl -fsSL "${base_url}/sha256sums.txt" -o "${tmp_dir}/sha256sums.txt"; then
+  echo "gitmoot install: could not download sha256sums.txt for ${tag}" >&2
+  echo "Refusing to install an unverified binary. See ${base_url}" >&2
+  exit 1
+fi
 
-expected="$(sed -n "s/  ${asset}$//p" "${tmp_dir}/sha256sums.txt" | head -n 1)"
+expected="$(sed -n "s/[ *]*${asset}\$//p" "${tmp_dir}/sha256sums.txt" | head -n 1 | tr -d '[:space:]')"
 if [ -z "$expected" ]; then
-  echo "gitmoot install: checksum for ${asset} was not found" >&2
+  echo "gitmoot install: no checksum entry for ${asset} in sha256sums.txt (${tag})" >&2
+  echo "Refusing to install an unverified binary. See ${base_url}" >&2
   exit 1
 fi
 

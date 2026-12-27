@@ -79,16 +79,21 @@ func ApplyRemoteChecksEvidenceCeiling(result *AgentResult) (string, bool) {
 	return reason, true
 }
 
+// elsewhereWords say that a check did not run here, or credit CI with it.
+const elsewhereWords = `cannot|unavailable|would|requires?|CI`
+
 var (
 	outcomeSuccess = regexp.MustCompile(`(?i)\b(?:ok|pass(?:ed|ing)?|succeed(?:ed)?|success(?:ful(?:ly)?)?|clean)\b|\b(?:exit(?: code| status)?|rc|status)\s*[=:]?\s*0\b`)
 	outcomeFailure = regexp.MustCompile(`(?i)\bfail(?:ed|ing|ure|s)?\b|\berror(?:s)?\b|\bpanic\b|\btimed?\s*out\b|\b(?:exit(?: code| status)?|rc|status)\s*[=:]?\s*[1-9]\d*\b`)
 	zeroFailCount  = regexp.MustCompile(`(?i)\b(?:0|no)\s+(?:fail(?:ed|ures?|s)?|errors?|warnings?|diffs?|issues?)\b`)
 	// outcomeElsewhere is an outcome whose success word is not about a run here:
 	// the check was skipped or could not run, or CI is credited.
-	outcomeElsewhere = regexp.MustCompile(`(?i)\bcannot\b|^\W*skipped\b|\bunavailable\b|\bwould\b|\brequires?\b|\bCI\b`)
+	outcomeElsewhere = regexp.MustCompile(`(?i)^\W*skipped\b|\b(?:` + elsewhereWords + `)\b`)
 	// outcomeOpensElsewhere is an outcome that opens with such words, or with
-	// one word credited to CI ("passed in CI").
-	outcomeOpensElsewhere = regexp.MustCompile(`(?i)^\W*(?:(?:skipped|cannot|unavailable|would|requires?|CI)\b|\w+\W+(?:in|by|on)\s+CI\b)`)
+	// one word credited to CI ("passed in CI", "passed in exact-head CI"). Only
+	// words that describe CI may stand before it: "passed on linux and in CI"
+	// ran here too.
+	outcomeOpensElsewhere = regexp.MustCompile(`(?i)^\W*(?:(?:skipped|` + elsewhereWords + `)\b|\w+\W+(?:in|by|on)\s+(?:(?:the|exact-head|remote|hosted|required|github|actions)\s+)*CI\b)`)
 )
 
 // recoveredByLaterCheck reports whether a missing-toolchain entry is followed

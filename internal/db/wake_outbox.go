@@ -598,7 +598,7 @@ func wakeOutboxDirectiveNoteScan(match string) string {
 				FROM workflow_notes d
 				JOIN workflow_notes r ON r.workflow_id = d.workflow_id
 				WHERE d.id = CAST(wake_outbox.source_id AS INTEGER)
-					AND substr(r.body, 1, length('[org:directive-')) = '[org:directive-'
+					AND substr(r.body, 1, ` + directiveMarkerIndexTerm + `
 					AND ` + match + `
 			)`
 }

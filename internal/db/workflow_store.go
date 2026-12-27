@@ -1206,9 +1206,8 @@ ORDER BY d.created_at ASC, d.id ASC`, targetRole, targetRole, targetRole)
 // have to infer the same thing from the same text in a place where nothing
 // checks it, and a missed path would be silent and permanent. See #2139.
 //
-// Every arm repeats idx_workflow_notes_directive_markers' partial predicate,
-// '[org:directive-', as a literal term. The longer prefix implies it, but the
-// planner only matches the literal, and without it each arm scanned every
+// Every arm carries directiveMarkerIndexTerm. The longer prefix implies it, but
+// the planner only matches the literal, and without it each arm scanned every
 // note: 110,388 notes and 91 MB of bodies on the live store, twice per CTE,
 // every minute (#2971).
 const directiveTerminalMarkersCTE = `markers AS MATERIALIZED (
@@ -1216,7 +1215,7 @@ const directiveTerminalMarkersCTE = `markers AS MATERIALIZED (
 		substr(m.body, length('[org:directive-cancel id=') + 1,
 			instr(substr(m.body, length('[org:directive-cancel id=') + 1), ' ') - 1) AS target
 	FROM workflow_notes m
-	WHERE substr(m.body, 1, length('[org:directive-')) = '[org:directive-'
+	WHERE substr(m.body, 1, ` + directiveMarkerIndexTerm + `
 		AND substr(m.body, 1, length('[org:directive-cancel id=')) = '[org:directive-cancel id='
 		AND instr(substr(m.body, length('[org:directive-cancel id=') + 1), ' ') > 1
 	UNION ALL
@@ -1224,10 +1223,16 @@ const directiveTerminalMarkersCTE = `markers AS MATERIALIZED (
 		substr(m.body, length('[org:directive-done id=') + 1,
 			instr(substr(m.body, length('[org:directive-done id=') + 1), ' ') - 1)
 	FROM workflow_notes m
-	WHERE substr(m.body, 1, length('[org:directive-')) = '[org:directive-'
+	WHERE substr(m.body, 1, ` + directiveMarkerIndexTerm + `
 		AND substr(m.body, 1, length('[org:directive-done id=')) = '[org:directive-done id='
 		AND instr(substr(m.body, length('[org:directive-done id=') + 1), ' ') > 1
 )`
+
+// directiveMarkerIndexTerm completes `substr(<alias>.body, 1, ` to the partial
+// predicate of idx_workflow_notes_directive_markers. A query uses that index
+// only if it spells the predicate exactly like the migration that created it,
+// so every query takes it from here (#2973).
+const directiveMarkerIndexTerm = `length('[org:directive-')) = '[org:directive-'`
 
 // directiveAckMarkersCTE is the same rewrite for the ack timestamp the sweep
 // reads alongside the open set. It was a correlated MIN() per candidate row,
@@ -1240,7 +1245,7 @@ const directiveAckMarkersCTE = `acks AS MATERIALIZED (
 				instr(substr(a.body, length('[org:directive-ack id=') + 1), ' ') - 1) AS target,
 			a.created_at
 		FROM workflow_notes a
-		WHERE substr(a.body, 1, length('[org:directive-')) = '[org:directive-'
+		WHERE substr(a.body, 1, ` + directiveMarkerIndexTerm + `
 			AND substr(a.body, 1, length('[org:directive-ack id=')) = '[org:directive-ack id='
 			AND instr(substr(a.body, length('[org:directive-ack id=') + 1), ' ') > 1
 		UNION ALL
@@ -1249,7 +1254,7 @@ const directiveAckMarkersCTE = `acks AS MATERIALIZED (
 				instr(substr(a.body, length('[org:directive-delivered id=') + 1), ' ') - 1),
 			a.created_at
 		FROM workflow_notes a
-		WHERE substr(a.body, 1, length('[org:directive-')) = '[org:directive-'
+		WHERE substr(a.body, 1, ` + directiveMarkerIndexTerm + `
 			AND substr(a.body, 1, length('[org:directive-delivered id=')) = '[org:directive-delivered id='
 			AND instr(substr(a.body, length('[org:directive-delivered id=') + 1), ' ') > 1
 	) GROUP BY wid, target
