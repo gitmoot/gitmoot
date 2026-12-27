@@ -69,7 +69,7 @@ func followRenamedOrgSeats(ctx context.Context, store *db.Store, configFile stri
 			// Herdr already failed to restart this seat's agent or lost its
 			// machine, whatever the binding form: no restart is in progress,
 			// so the parent is told now, with Herdr's reason (#2554).
-			alertUnavailableSeat(ctx, store, role, resolved.Detail, stdout, now)
+			alertUnavailableSeat(ctx, store, roles, role, resolved.Detail, stdout, now)
 			continue
 		}
 		name, ok := strings.CutPrefix(binding, "agent:")
@@ -90,7 +90,7 @@ func followRenamedOrgSeats(ctx context.Context, store *db.Store, configFile stri
 				continue
 			}
 		}
-		alertUnreachableSeat(ctx, store, role, name, known, found && known.AgentName == name, agents, stdout, now)
+		alertUnreachableSeat(ctx, store, roles, role, name, known, found && known.AgentName == name, agents, stdout, now)
 	}
 }
 
@@ -119,7 +119,7 @@ func followSeatRename(ctx context.Context, store *db.Store, configFile string, r
 	}
 }
 
-func alertUnreachableSeat(ctx context.Context, store *db.Store, role config.OrgRole, name string, known db.OrgSeatAgentIdentity, matchesBinding bool, agents []org.LiveAgent, stdout io.Writer, now time.Time) {
+func alertUnreachableSeat(ctx context.Context, store *db.Store, roles []config.OrgRole, role config.OrgRole, name string, known db.OrgSeatAgentIdentity, matchesBinding bool, agents []org.LiveAgent, stdout io.Writer, now time.Time) {
 	lead := strings.TrimSpace(role.Parent)
 	if lead == "" {
 		return
@@ -138,14 +138,12 @@ func alertUnreachableSeat(ctx context.Context, store *db.Store, role config.OrgR
 	body := fmt.Sprintf(
 		"gitmoot: seat %s is unreachable: no live agent is named %q (its binding); %s. Messages to %s are queued until it is rebound: gitmoot org seat bind --name %s --agent NAME.",
 		role.Name, name, where, role.Name, role.Name)
-	if _, err := store.AlertOrgSeatUnreachableOnce(ctx, role.Name, strings.TrimSpace(role.Pane), lead, body, now); err != nil {
-		writeLine(stdout, "org seat %s unreachable notice to %s failed (retried next tick): %v", role.Name, lead, err)
-	}
+	reportUnreachableSeat(ctx, store, roles, role, lead, body, stdout, now)
 }
 
 // alertUnavailableSeat tells the seat's parent, once per binding, that Herdr
 // lists the seat's agent but nothing runs in its pane (#2554).
-func alertUnavailableSeat(ctx context.Context, store *db.Store, role config.OrgRole, detail string, stdout io.Writer, now time.Time) {
+func alertUnavailableSeat(ctx context.Context, store *db.Store, roles []config.OrgRole, role config.OrgRole, detail string, stdout io.Writer, now time.Time) {
 	lead := strings.TrimSpace(role.Parent)
 	if lead == "" {
 		return
@@ -153,9 +151,51 @@ func alertUnavailableSeat(ctx context.Context, store *db.Store, role config.OrgR
 	body := fmt.Sprintf(
 		"gitmoot: seat %s is unreachable: %s. Messages to %s are queued until its agent runs again; resume its session in a pane under the same name.",
 		role.Name, detail, role.Name)
-	if _, err := store.AlertOrgSeatUnreachableOnce(ctx, role.Name, strings.TrimSpace(role.Pane), lead, body, now); err != nil {
+	reportUnreachableSeat(ctx, store, roles, role, lead, body, stdout, now)
+}
+
+// seatEscalateAfter is how long after the notice to its parent a seat that is
+// still unreachable is also reported to the top seat: a parent may be unable
+// to restart it.
+const seatEscalateAfter = 10 * time.Minute
+
+// reportUnreachableSeat sends body to the seat's parent once per binding, and
+// a copy to the top seat when the seat is still unreachable seatEscalateAfter
+// later.
+func reportUnreachableSeat(ctx context.Context, store *db.Store, roles []config.OrgRole, role config.OrgRole, lead, body string, stdout io.Writer, now time.Time) {
+	binding := strings.TrimSpace(role.Pane)
+	sent, err := store.AlertOrgSeatUnreachableOnce(ctx, role.Name, binding, lead, body, now)
+	if err != nil {
 		writeLine(stdout, "org seat %s unreachable notice to %s failed (retried next tick): %v", role.Name, lead, err)
+		return
 	}
+	top := topAgentSeat(roles, role)
+	if sent || top == "" || strings.EqualFold(top, lead) {
+		return
+	}
+	body += fmt.Sprintf(" Its parent %s was told at least %d minutes ago.", lead, int(seatEscalateAfter.Minutes()))
+	if _, err := store.EscalateOrgSeatUnreachableOnce(ctx, role.Name, binding, top, body, seatEscalateAfter, now); err != nil {
+		writeLine(stdout, "org seat %s unreachable copy to %s failed (retried next tick): %v", role.Name, top, err)
+	}
+}
+
+// topAgentSeat returns the highest ancestor of role that is an agent seat, not
+// the human owner, or "" when it has none.
+func topAgentSeat(roles []config.OrgRole, role config.OrgRole) string {
+	byName := make(map[string]config.OrgRole, len(roles))
+	for _, candidate := range roles {
+		byName[strings.ToLower(candidate.Name)] = candidate
+	}
+	top := ""
+	// The count bounds the walk.
+	for range roles {
+		parent, ok := byName[strings.ToLower(strings.TrimSpace(role.Parent))]
+		if !ok || humanOwnerRole(parent) {
+			break
+		}
+		top, role = parent.Name, parent
+	}
+	return top
 }
 
 // seatRestartGrace is how long after its last resolution a seat may sit in an

@@ -328,3 +328,72 @@ func TestOrgSeatFollowsRenamedAgentWhenOldNameReused3028(t *testing.T) {
 		}
 	})
 }
+
+// The top agent seat gets a copy only while the seat is still gone ten minutes
+// after its parent was told, once per outage, and never the human owner.
+func TestOrgSeatStillGoneIsReportedToTheTopSeat(t *testing.T) {
+	ctx := context.Background()
+	_, store, paths := orgSeatRenameStore(t)
+	roles := []config.OrgRole{
+		{Name: "owner"},
+		{Name: "top", Parent: "owner", Pane: "agent:top"},
+		{Name: "lead", Parent: "top", Pane: "agent:lead"},
+		{Name: "worker", Parent: "lead", Pane: "agent:worker"},
+		{Name: "direct", Parent: "top", Pane: "agent:direct"},
+	}
+	start := time.Date(2026, 12, 27, 3, 41, 0, 0, time.UTC)
+	tick := func(minute int, alive bool) {
+		snapshot := org.Snapshot{States: map[string]org.RoleLiveState{"worker": {}, "direct": {}}, PaneBindings: map[string]org.PaneBinding{}}
+		if alive {
+			for _, name := range []string{"worker", "direct"} {
+				pane, session := "w1:"+name, "/s/"+name+".jsonl"
+				snapshot.PaneBindings[name] = org.PaneBinding{PaneID: pane, AgentName: name, Session: session}
+				snapshot.Agents = append(snapshot.Agents, org.LiveAgent{Name: name, PaneID: pane, Session: session})
+			}
+		}
+		followRenamedOrgSeats(ctx, store, paths.ConfigFile, roles, snapshot, io.Discard, start.Add(time.Duration(minute)*time.Minute))
+	}
+	count := func(recipient, seat string) int {
+		t.Helper()
+		messages, err := store.ListMessages(ctx, recipient, 0, 50)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n := 0
+		for _, message := range messages {
+			if strings.Contains(message.Body, "seat "+seat+" is unreachable") {
+				if !message.Urgent {
+					t.Fatalf("notice to %s is not urgent: %q", recipient, message.Body)
+				}
+				n++
+			}
+		}
+		return n
+	}
+	want := func(when string, lead, top, direct int) {
+		t.Helper()
+		if l, u, d := count("lead", "worker"), count("top", "worker"), count("top", "direct"); l != lead || u != top || d != direct {
+			t.Fatalf("%s: lead %d, top %d, direct %d; want %d, %d, %d", when, l, u, d, lead, top, direct)
+		}
+	}
+
+	tick(0, true)
+	tick(1, false)
+	want("gone for one tick", 0, 0, 0)
+	tick(2, false)
+	want("gone for two ticks", 1, 0, 1)
+	tick(11, false)
+	want("nine minutes after the notice", 1, 0, 1)
+	tick(12, false)
+	tick(13, false)
+	tick(40, false)
+	want("ten minutes after the notice", 1, 1, 1)
+	tick(41, true)
+	tick(43, false)
+	tick(44, true)
+	tick(60, true)
+	want("a second, short outage", 2, 1, 2)
+	if got := count("owner", "worker") + count("owner", "direct"); got != 0 {
+		t.Fatalf("the human owner got %d notices", got)
+	}
+}

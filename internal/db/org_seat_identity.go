@@ -41,7 +41,8 @@ FROM org_seat_agent_identity WHERE role = ?`, role).Scan(
 
 // RecordOrgSeatAgentIdentity stores what a seat's binding resolved to now,
 // replacing any older proof (an empty session replaces it with no proof), and
-// ends any unresolved-binding alert episode. sessionLocalFile states whether
+// ends any unresolved-binding alert episode, including its pending copy to the
+// top seat. sessionLocalFile states whether
 // session is proven to be a local omp session file.
 func (s *Store) RecordOrgSeatAgentIdentity(ctx context.Context, role, agentName, paneID, session string, sessionLocalFile bool, now time.Time) error {
 	_, err := s.db.ExecContext(ctx, `
@@ -49,7 +50,7 @@ INSERT INTO org_seat_agent_identity (role, agent_name, pane_id, session, session
 VALUES (?, ?, ?, ?, ?, ?, '')
 ON CONFLICT(role) DO UPDATE SET agent_name = excluded.agent_name, pane_id = excluded.pane_id,
 	session = excluded.session, session_local_file = excluded.session_local_file,
-	observed_at = excluded.observed_at, alerted_binding = ''`,
+	observed_at = excluded.observed_at, alerted_binding = '', alerted_at = ''`,
 		role, agentName, paneID, session, sessionLocalFile && strings.TrimSpace(session) != "", now.UTC().Format(time.RFC3339Nano))
 	return err
 }
@@ -78,20 +79,62 @@ func (s *Store) AlertOrgSeatUnreachableOnce(ctx context.Context, role, binding, 
 	if alerted == binding {
 		return false, nil
 	}
+	stamp := now.UTC().Format(time.RFC3339Nano)
 	if _, err := tx.ExecContext(ctx, `
-INSERT INTO org_seat_agent_identity (role, agent_name, pane_id, session, observed_at, alerted_binding)
-VALUES (?, '', '', '', ?, ?)
-ON CONFLICT(role) DO UPDATE SET alerted_binding = excluded.alerted_binding`,
-		role, now.UTC().Format(time.RFC3339Nano), binding); err != nil {
+INSERT INTO org_seat_agent_identity (role, agent_name, pane_id, session, observed_at, alerted_binding, alerted_at)
+VALUES (?, '', '', '', ?, ?, ?)
+ON CONFLICT(role) DO UPDATE SET alerted_binding = excluded.alerted_binding, alerted_at = excluded.alerted_at`,
+		role, stamp, binding, stamp); err != nil {
 		return false, err
 	}
-	message := Message{Sender: MessageSystemSender, Recipient: recipient, Body: body, Kind: "message", SourceKind: WakeOutboxSourceWorkflowNote, Urgent: true}
-	if _, err := insertWorkflowNoteTx(ctx, tx, WorkflowNote{
-		Author:          MessageSystemSender,
-		Body:            fmt.Sprintf("[message from=%s to=%s]\n%s", MessageSystemSender, recipient, body),
-		AddressedTarget: recipient, Inbox: &message,
-	}); err != nil {
+	if err := insertSeatAlertTx(ctx, tx, recipient, body); err != nil {
 		return false, err
 	}
 	return true, tx.Commit()
+}
+
+// EscalateOrgSeatUnreachableOnce sends body to recipient when the seat's
+// unresolved binding was reported to its parent at least after ago, once per
+// report, in one transaction like AlertOrgSeatUnreachableOnce. It returns
+// whether the message was sent.
+func (s *Store) EscalateOrgSeatUnreachableOnce(ctx context.Context, role, binding, recipient, body string, after time.Duration, now time.Time) (bool, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	var alerted string
+	err = tx.QueryRowContext(ctx, `SELECT alerted_at FROM org_seat_agent_identity
+WHERE role = ? AND alerted_binding = ? AND alerted_at != ''`, role, binding).Scan(&alerted)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	alertedAt, err := time.Parse(time.RFC3339Nano, alerted)
+	if err != nil {
+		return false, fmt.Errorf("seat %s alerted_at: %w", role, err)
+	}
+	if now.Sub(alertedAt) < after {
+		return false, nil
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE org_seat_agent_identity SET alerted_at = '' WHERE role = ?`, role); err != nil {
+		return false, err
+	}
+	if err := insertSeatAlertTx(ctx, tx, recipient, body); err != nil {
+		return false, err
+	}
+	return true, tx.Commit()
+}
+
+// insertSeatAlertTx files an urgent system message about a seat.
+func insertSeatAlertTx(ctx context.Context, tx *sql.Tx, recipient, body string) error {
+	message := Message{Sender: MessageSystemSender, Recipient: recipient, Body: body, Kind: "message", SourceKind: WakeOutboxSourceWorkflowNote, Urgent: true}
+	_, err := insertWorkflowNoteTx(ctx, tx, WorkflowNote{
+		Author:          MessageSystemSender,
+		Body:            fmt.Sprintf("[message from=%s to=%s]\n%s", MessageSystemSender, recipient, body),
+		AddressedTarget: recipient, Inbox: &message,
+	})
+	return err
 }
