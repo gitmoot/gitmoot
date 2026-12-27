@@ -8,6 +8,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 // DeferMessageNotifications records why no input was attempted. It cannot
@@ -710,7 +712,7 @@ func retryBusyWrite(ctx context.Context, write func() error) error {
 		if err == nil {
 			return nil
 		}
-		if code, ok := sqlitePrimaryCode(err); !ok || code != sqliteCodeBusy {
+		if code, ok := sqlitePrimaryCode(err); !ok || code != sqlite3.SQLITE_BUSY {
 			return err
 		}
 		if ctx.Err() != nil {

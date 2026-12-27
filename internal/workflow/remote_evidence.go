@@ -202,13 +202,21 @@ func RanACheck(result AgentResult) bool {
 			continue
 		}
 		_, outcome, ok := parseCheckEntry(entry)
-		if ok && outcomeElsewhere.MatchString(outcome) {
+		// The first clause says what happened to the check itself: "skipped;
+		// passed in CI" did not run here, "ok; -race unavailable" did.
+		clause := outcome
+		if end := strings.IndexAny(outcome, ";,("); end >= 0 {
+			clause = outcome[:end]
+		}
+		if ok && outcomeElsewhere.MatchString(clause) {
 			continue
 		}
 		if entryClaimsExecution(entry) {
 			return true
 		}
-		if !ok || !outcomeReportsSuccess(outcome) {
+		// Without a path or target the outcome is the only evidence, so no
+		// clause of it may credit another place.
+		if !ok || !outcomeReportsSuccess(outcome) || outcomeElsewhere.MatchString(outcome) {
 			continue
 		}
 		text := normalizedEvidenceEntry(entry)

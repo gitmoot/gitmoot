@@ -16,6 +16,7 @@ import (
 	"github.com/gitmoot/gitmoot/internal/reviewseverity"
 
 	_ "modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 type Store struct {
@@ -364,18 +365,8 @@ func requireAffected(result sql.Result, subject string, id string) error {
 	return nil
 }
 
-// SQLite primary result codes (low 8 bits of extended result codes).
-const (
-	sqliteCodeBusy     = 5
-	sqliteCodeLocked   = 6
-	sqliteCodeReadOnly = 8
-	sqliteCodeIOErr    = 10
-	sqliteCodeCorrupt  = 11
-	sqliteCodeFull     = 13
-	sqliteCodeCantOpen = 14
-	sqliteCodeNotADB   = 26
-)
-
+// sqlitePrimaryCode is the driver's primary result code: the low 8 bits of an
+// extended one.
 func sqlitePrimaryCode(err error) (int, bool) {
 	var sqliteErr interface{ Code() int }
 	if !errors.As(err, &sqliteErr) {
@@ -392,14 +383,14 @@ func IsStoreWideError(err error) bool {
 	}
 	if code, ok := sqlitePrimaryCode(err); ok {
 		switch code {
-		case sqliteCodeBusy,
-			sqliteCodeLocked,
-			sqliteCodeReadOnly,
-			sqliteCodeIOErr,
-			sqliteCodeCorrupt,
-			sqliteCodeFull,
-			sqliteCodeCantOpen,
-			sqliteCodeNotADB:
+		case sqlite3.SQLITE_BUSY,
+			sqlite3.SQLITE_LOCKED,
+			sqlite3.SQLITE_READONLY,
+			sqlite3.SQLITE_IOERR,
+			sqlite3.SQLITE_CORRUPT,
+			sqlite3.SQLITE_FULL,
+			sqlite3.SQLITE_CANTOPEN,
+			sqlite3.SQLITE_NOTADB:
 			return true
 		}
 	}

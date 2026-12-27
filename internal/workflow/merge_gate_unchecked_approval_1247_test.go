@@ -23,6 +23,8 @@ func TestPolicyMergeGateRefusesAnApprovalThatRanNoCheck(t *testing.T) {
 		{"one check ran beside a missing tool", []string{"cargo build ./x -> cargo: command not found", "go test ./... -> ok"}, true},
 		{"skipped here", []string{"cargo test -> skipped; passed in CI"}, false},
 		{"skipped here with path", []string{"go test ./... -> skipped; passed in CI"}, false},
+		{"passed here with a trailing remark", []string{"go test ./internal/x -> ok; -race unavailable, runs in CI"}, true},
+		{"passed here with a remark in brackets", []string{"go test ./internal/x -> 12 passed (CI also green)"}, true},
 		{"cannot run here", []string{"cargo test -> cannot run here; ok in CI"}, false},
 		{"needs another system", []string{"xcodebuild test -> requires macOS; CI success"}, false},
 		{"command without a path", []string{"cargo test -> 129 passed"}, true},
