@@ -1623,7 +1623,7 @@ func runAgentSubscribe(args []string, stdout, stderr io.Writer) int {
 	policy := fs.String("policy", "auto", "autonomy policy")
 	var repos repeatedFlag
 	var capabilities repeatedFlag
-	fs.Var(&repos, "repo", "allowed repo as owner/repo, repeatable")
+	fs.Var(&repos, "repo", "repo to allow as owner/repo, repeatable; repos allowed earlier stay allowed")
 	fs.Var(&capabilities, "capability", "reviewer capability, repeatable")
 	if helpRequested(args) {
 		return printFlagSetHelp(fs, stdout)
@@ -1679,16 +1679,22 @@ func runAgentSubscribe(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "invalid reviewer: %v\n", err)
 		return 2
 	}
+	var allowed []string
 	if err := withStore(*home, func(store *db.Store) error {
-		return persistAgentSubscription(context.Background(), store, agent, normalizedRepos)
+		if err := persistAgentSubscription(context.Background(), store, agent, normalizedRepos); err != nil {
+			return err
+		}
+		var err error
+		allowed, err = store.ListAgentRepos(context.Background(), agent.Name)
+		return err
 	}); err != nil {
 		fmt.Fprintf(stderr, "subscribe reviewer: %v\n", err)
 		return 1
 	}
-	if len(normalizedRepos) == 0 {
+	if len(allowed) == 0 {
 		fmt.Fprintf(stdout, "subscribed %s (%s) with no repo access\n", agent.Name, agent.Runtime)
 	} else {
-		fmt.Fprintf(stdout, "subscribed %s (%s) for %s\n", agent.Name, agent.Runtime, strings.Join(normalizedRepos, ","))
+		fmt.Fprintf(stdout, "subscribed %s (%s) for %s\n", agent.Name, agent.Runtime, strings.Join(allowed, ","))
 	}
 	return 0
 }
@@ -1705,43 +1711,19 @@ func resolveAgentDefaults(role string, capabilities []string, fallbackRole strin
 	return role, resolvedCapabilities
 }
 
+// persistAgentSubscription saves agent and allows it on repos. It never takes
+// access away: refreshing an existing agent once wiped every repo it was
+// allowed on (#1777). `reviewer deny` is the way to remove one.
 func persistAgentSubscription(ctx context.Context, store *db.Store, agent runtime.Agent, repos []string) error {
 	if err := store.UpsertAgent(ctx, dbAgent(agent)); err != nil {
 		return err
 	}
-	return store.ReplaceAgentRepos(ctx, agent.Name, repos)
-}
-
-// registerAgentOnly persists an agent record without launching a runtime
-// session — the shared body behind the dashboard's create-agent form. The agent
-// becomes addressable for jobs; a runtime session starts lazily when work is
-// delivered.
-func registerAgentOnly(ctx context.Context, store *db.Store, name, runtimeName, repoFullName string) error {
-	name = strings.TrimSpace(name)
-	if name == "" {
-		return errors.New("reviewer name is required")
-	}
-	runtimeName = strings.TrimSpace(runtimeName)
-	if runtimeName == "" {
-		return errors.New("reviewer runtime is required")
-	}
-	agent := runtime.Agent{
-		Name:      name,
-		Runtime:   runtimeName,
-		RepoScope: strings.TrimSpace(repoFullName),
-	}
-	repos := []string{}
-	if agent.RepoScope != "" {
-		repo, err := github.ParseRepository(agent.RepoScope)
-		if err != nil {
+	for _, repo := range repos {
+		if err := store.AllowAgentRepo(ctx, agent.Name, repo); err != nil {
 			return err
 		}
-		if err := store.UpsertRepo(ctx, db.Repo{Owner: repo.Owner, Name: repo.Name}); err != nil {
-			return err
-		}
-		repos = append(repos, agent.RepoScope)
 	}
-	return persistAgentSubscription(ctx, store, agent, repos)
+	return nil
 }
 
 func agentStartupPrompt(agent runtime.Agent) string {
@@ -1879,7 +1861,6 @@ type agentShowOutput struct {
 	Capabilities []string `json:"capabilities"`
 	Policy       string   `json:"policy"`
 	HealthStatus string   `json:"health_status"`
-	RepoScope    string   `json:"repo_scope,omitempty"`
 	AllowedRepos []string `json:"allowed_repos"`
 }
 
@@ -2085,7 +2066,6 @@ func runAgentShow(args []string, stdout, stderr io.Writer) int {
 			Capabilities: agent.Capabilities,
 			Policy:       runtime.NormalizeStoredAutonomyPolicy(agent.AutonomyPolicy),
 			HealthStatus: agent.HealthStatus,
-			RepoScope:    agent.RepoScope,
 			AllowedRepos: repos,
 		}
 		return nil
@@ -2107,7 +2087,6 @@ func runAgentShow(args []string, stdout, stderr io.Writer) int {
 	writeLine(stdout, "capabilities: %s", strings.Join(output.Capabilities, ","))
 	writeLine(stdout, "policy: %s", output.Policy)
 	writeLine(stdout, "health: %s", output.HealthStatus)
-	writeLine(stdout, "repo_scope: %s", emptyText(output.RepoScope))
 	writeLine(stdout, "allowed_repos: %s", strings.Join(output.AllowedRepos, ","))
 	return 0
 }
