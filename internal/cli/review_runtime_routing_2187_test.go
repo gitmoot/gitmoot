@@ -21,7 +21,7 @@ func TestReviewRequestPutsARouterPickedReviewerOnOmpWithThePoolModel(t *testing.
 			if failure != "" {
 				t.Fatal(failure)
 			}
-			if got := dispatchedRuntime(t, store, output.JobID, "the agent's own"); got != runtime.OmpRuntime {
+			if got := dispatchedRuntime(t, store, output.JobID, registered); got != runtime.OmpRuntime {
 				t.Fatalf("runtime = %q, want the router's omp pin", got)
 			}
 			// reviewRouterHome configures the pool sentinel/router-*, so the
