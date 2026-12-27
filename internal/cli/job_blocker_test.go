@@ -176,12 +176,6 @@ func TestClassifyOperationalBlockerClaudeAbsoluteReset(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := time.Date(2026, 7, 28, 1, 0, 0, 0, location)
-	if !got.QuotaResetParsed || !got.QuotaResetAt.Equal(want) {
-		t.Fatalf("QuotaResetAt = %s parsed=%v, want %s", got.QuotaResetAt, got.QuotaResetParsed, want)
-	}
-	if got.QuotaResetAt.Location().String() != "Europe/Berlin" {
-		t.Fatalf("QuotaResetAt location = %s, want Europe/Berlin", got.QuotaResetAt.Location())
-	}
 	if got.RetryAt.Before(want) || got.RetryAt.After(want.Add(30*time.Second)) {
 		t.Fatalf("RetryAt = %s, want reset plus bounded jitter", got.RetryAt)
 	}
@@ -195,20 +189,18 @@ func TestClassifyOperationalBlockerClaudeAbsoluteReset(t *testing.T) {
 
 func TestClassifyOperationalBlockerQuotaFallbackIsBounded(t *testing.T) {
 	now := time.Date(2026, 7, 27, 12, 0, 0, 0, time.UTC)
-	got, ok := classifyOperationalBlocker(workflow.DeliveryError{Err: errors.New("API error: You've hit your weekly limit.")}, now)
-	if !ok || got.QuotaResetParsed {
-		t.Fatalf("classification = %+v, %v", got, ok)
-	}
-	if got.QuotaResetMentioned {
-		t.Fatalf("reset mention = true for message without a reset hint: %+v", got)
-	}
-	if want := now.Add(quotaBlockerFallbackDelay); !got.QuotaResetAt.Equal(want) {
-		t.Fatalf("fallback reset = %s, want %s", got.QuotaResetAt, want)
-	}
-
-	got, ok = classifyOperationalBlocker(workflow.DeliveryError{Err: errors.New("API error: You've hit your weekly limit; resets sometime soon.")}, now)
-	if !ok || got.QuotaResetParsed || !got.QuotaResetMentioned || !got.QuotaResetAt.Equal(now.Add(quotaBlockerFallbackDelay)) {
-		t.Fatalf("unparseable reset hint classification = %+v, %v", got, ok)
+	for _, message := range []string{
+		"API error: You've hit your weekly limit.",
+		"API error: You've hit your weekly limit; resets sometime soon.",
+	} {
+		got, ok := classifyOperationalBlocker(workflow.DeliveryError{Err: errors.New(message)}, now)
+		if !ok || got.Class != blockerClassRuntimeQuota {
+			t.Fatalf("%q: classification = %+v, %v", message, got, ok)
+		}
+		want := now.Add(quotaBlockerFallbackDelay)
+		if got.RetryAt.Before(want) || got.RetryAt.After(want.Add(30*time.Second)) {
+			t.Fatalf("%q: RetryAt = %s, want %s plus bounded jitter", message, got.RetryAt, want)
+		}
 	}
 }
 

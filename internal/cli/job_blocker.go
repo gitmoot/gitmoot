@@ -415,15 +415,6 @@ type blockerClassification struct {
 	Class   blockerClass
 	RetryAt time.Time // earliest safe automatic re-dispatch (UTC)
 	Detail  string    // first line of the causing error, for events/UX
-	// QuotaResetAt is the provider-declared reset instant, or the bounded
-	// fallback instant when no reset could be parsed. RetryAt may include fleet
-	// jitter; this is the exact boundary without it.
-	QuotaResetAt     time.Time
-	QuotaResetParsed bool
-	// QuotaResetMentioned distinguishes a malformed/unknown reset hint from a
-	// quota error that supplied no reset hint at all. Both use the bounded
-	// fallback, but diagnostics should not conflate them.
-	QuotaResetMentioned bool
 	// SuggestedAction, when set, is a concrete human-facing remedy surfaced through
 	// the #552 stuck surface (job list/show) and persisted in the payload. Only the
 	// checkout dirty/wrong-head sub-class sets it today (#532 slice C); auth/quota/
@@ -478,11 +469,10 @@ func classifyOperationalBlocker(cause error, now time.Time) (blockerClassificati
 	}
 	switch classifyAuthQuotaStrict(text) {
 	case "throttled":
-		resetAt, parsed := parseQuotaResetAt(text, now)
+		resetAt, _ := parseQuotaResetAt(text, now)
 		delay := resetAt.Sub(now)
 		return blockerClassification{
 			Class: blockerClassRuntimeQuota, RetryAt: resetAt.Add(blockerRetryJitter(delay)), Detail: detail,
-			QuotaResetAt: resetAt, QuotaResetParsed: parsed, QuotaResetMentioned: quotaResetHintMentioned(text),
 		}, true
 	case "auth failing":
 		return blockerClassification{Class: blockerClassRuntimeAuth, RetryAt: now.Add(authBlockerRetryDelay), Detail: detail}, true
@@ -808,11 +798,6 @@ func parseQuotaResetMonth(value string) (time.Month, bool) {
 		}
 	}
 	return 0, false
-}
-
-func quotaResetHintMentioned(text string) bool {
-	text = strings.ToLower(text)
-	return strings.Contains(text, "reset") || strings.Contains(text, "try again") || strings.Contains(text, "retry")
 }
 
 // startsWithLetter reports whether rest — the text immediately after a matched

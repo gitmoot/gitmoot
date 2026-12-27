@@ -817,8 +817,8 @@ func requestReviewJob(ctx context.Context, store *db.Store, opts reviewRequestOp
 		ExecProviderNamed: strings.TrimSpace(opts.execProvider) != "",
 		// The router SELECTS the reviewer, so it also chooses the runtime: omp
 		// unless the operator names another. The escape matters because a pinned
-		// runtime with no override is refused outright whenever an availability
-		// hold is written for that runtime (#2181), with nothing to fall back to.
+		// runtime with no override leaves nothing to fall back to when that
+		// runtime is down (#2181).
 		Runtime:               reviewRequestRuntime(opts.runtime, selectedRuntime, reviewer.Runtime),
 		ActingOrgRole:         opts.role,
 		OperatorOrigin:        true,
@@ -1352,10 +1352,9 @@ func subscribeRoleToReviewVerdictWhen(ctx context.Context, store *db.Store, role
 //	    its auth profile.
 //	 2. Same round: the pool head was pinned as payload.Model regardless of the
 //	    effective runtime, handing an omp-qualified model to a claude reviewer.
-//	 3. Here: the RUNTIME was demoted away from omp for availability while the
+//	 3. A since removed demotion moved the RUNTIME away from omp while the
 //	    omp-qualified pool model stayed - producing a job that runs and dies at
-//	    delivery instead of a review. Demoting turned a clear refusal into a
-//	    silent late failure, which is worse than what it replaced.
+//	    delivery instead of a review.
 //
 // THE GENERAL FORM, after a FOURTH arrival walked around the narrow one
 // (#2189 round 2): ANY model reaching a dispatch must be resolvable by the

@@ -82,6 +82,10 @@ func ApplyRemoteChecksEvidenceCeiling(result *AgentResult) (string, bool) {
 // elsewhereWords say that a check did not run here, or credit CI with it.
 const elsewhereWords = `cannot|unavailable|would|requires?|CI`
 
+// ciDescribingWords may stand between "in" and "CI" in a credit to CI. The list
+// is closed: any other word, such as "and", can belong to a run here.
+const ciDescribingWords = `the|a|its|your|exact[- ]head|host-fetched|remote|(?:github-)?hosted|required|supplied|external|green|passing|github|actions`
+
 var (
 	outcomeSuccess = regexp.MustCompile(`(?i)\b(?:ok|pass(?:ed|ing)?|succeed(?:ed)?|success(?:ful(?:ly)?)?|clean)\b|\b(?:exit(?: code| status)?|rc|status)\s*[=:]?\s*0\b`)
 	outcomeFailure = regexp.MustCompile(`(?i)\bfail(?:ed|ing|ure|s)?\b|\berror(?:s)?\b|\bpanic\b|\btimed?\s*out\b|\b(?:exit(?: code| status)?|rc|status)\s*[=:]?\s*[1-9]\d*\b`)
@@ -93,7 +97,7 @@ var (
 	// one word credited to CI ("passed in CI", "passed in exact-head CI"). Only
 	// words that describe CI may stand before it: "passed on linux and in CI"
 	// ran here too.
-	outcomeOpensElsewhere = regexp.MustCompile(`(?i)^\W*(?:(?:skipped|` + elsewhereWords + `)\b|\w+\W+(?:in|by|on)\s+(?:(?:the|exact-head|remote|hosted|required|github|actions)\s+)*CI\b)`)
+	outcomeOpensElsewhere = regexp.MustCompile(`(?i)^\W*(?:(?:skipped|` + elsewhereWords + `)\b|\w+\W+(?:in|by|on)\s+(?:(?:` + ciDescribingWords + `)\s+)*CI\b)`)
 )
 
 // recoveredByLaterCheck reports whether a missing-toolchain entry is followed
