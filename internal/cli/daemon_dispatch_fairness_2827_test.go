@@ -953,11 +953,23 @@ func TestFailedWaiterReadKeepsPoolSelectingFairness2827(t *testing.T) {
 
 	// A malformed priority bump makes the bump read fail: every queue read
 	// with two jobs in scope fails, the waiter read included.
-	if err := h.store.ExecForTest(h.ctx, "INSERT INTO job_priority_bumps(job_id, bumped_at) VALUES ('fair-a-2', 'not-a-time')"); err != nil {
-		t.Fatalf("seed malformed bump: %v", err)
+	// Both jobs become queued in one statement: a pass that saw only one would
+	// not read the bumps, and would rightly name that job as its waiter.
+	if err := h.store.ExecForTest(h.ctx, `CREATE TRIGGER fairness_park AFTER INSERT ON jobs
+		BEGIN
+			UPDATE jobs SET state = 'blocked' WHERE id = NEW.id;
+		END`); err != nil {
+		t.Fatalf("install park trigger: %v", err)
 	}
 	h.enqueue("fair-a-2", "owner/repo-a", time.Second, true)
 	h.enqueue("fair-a-3", "owner/repo-a", 2*time.Second, true)
+	// Only now: parking a job drops its bump (job_priority_bumps_clear).
+	if err := h.store.ExecForTest(h.ctx, "INSERT INTO job_priority_bumps(job_id, bumped_at) VALUES ('fair-a-2', 'not-a-time')"); err != nil {
+		t.Fatalf("seed malformed bump: %v", err)
+	}
+	if err := h.store.ExecForTest(h.ctx, "UPDATE jobs SET state = 'queued' WHERE id IN ('fair-a-2', 'fair-a-3')"); err != nil {
+		t.Fatalf("queue both jobs: %v", err)
+	}
 	baseline := wakes.Load()
 	if !waitForCondition(t, 2*time.Second, func() bool { return wakes.Load() >= baseline+3 }) {
 		t.Fatalf("repo-a's pool pass stopped re-querying after its waiter read failed (wakes %d -> %d); delivered=%v", baseline, wakes.Load(), deliveredSnapshot(h.adapter))
