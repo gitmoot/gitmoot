@@ -79,13 +79,19 @@ func ApplyRemoteChecksEvidenceCeiling(result *AgentResult) (string, bool) {
 	return reason, true
 }
 
+// elsewhereWords say that a check did not run here, or credit CI with it.
+const elsewhereWords = `cannot|unavailable|would|requires?|CI`
+
 var (
 	outcomeSuccess = regexp.MustCompile(`(?i)\b(?:ok|pass(?:ed|ing)?|succeed(?:ed)?|success(?:ful(?:ly)?)?|clean)\b|\b(?:exit(?: code| status)?|rc|status)\s*[=:]?\s*0\b`)
 	outcomeFailure = regexp.MustCompile(`(?i)\bfail(?:ed|ing|ure|s)?\b|\berror(?:s)?\b|\bpanic\b|\btimed?\s*out\b|\b(?:exit(?: code| status)?|rc|status)\s*[=:]?\s*[1-9]\d*\b`)
 	zeroFailCount  = regexp.MustCompile(`(?i)\b(?:0|no)\s+(?:fail(?:ed|ures?|s)?|errors?|warnings?|diffs?|issues?)\b`)
 	// outcomeElsewhere is an outcome whose success word is not about a run here:
 	// the check was skipped or could not run, or CI is credited.
-	outcomeElsewhere = regexp.MustCompile(`(?i)\bcannot\b|^\W*skipped\b|\bunavailable\b|\bwould\b|\brequires?\b|\bCI\b`)
+	outcomeElsewhere = regexp.MustCompile(`(?i)^\W*skipped\b|\b(?:` + elsewhereWords + `)\b`)
+	// outcomeOpensElsewhere is an outcome that opens with such words, or with
+	// one word credited to CI ("passed in CI", "passed in exact-head CI").
+	outcomeOpensElsewhere = regexp.MustCompile(`(?i)^\W*(?:(?:skipped|` + elsewhereWords + `)\b|\w+\W+(?:in|by|on)\s+(?:[\w-]+\s+){0,3}CI\b)`)
 )
 
 // recoveredByLaterCheck reports whether a missing-toolchain entry is followed
@@ -201,10 +207,17 @@ func RanACheck(result AgentResult) bool {
 		if IsCIVerifiedEntry(entry) || missingToolchain.MatchString(entry) {
 			continue
 		}
+		_, outcome, ok := parseCheckEntry(entry)
+		// Its first words say what happened to the check itself: "skipped;
+		// passed in CI" did not run here, "ok; -race unavailable" did.
+		if ok && outcomeOpensElsewhere.MatchString(outcome) {
+			continue
+		}
 		if entryClaimsExecution(entry) {
 			return true
 		}
-		_, outcome, ok := parseCheckEntry(entry)
+		// Without a path or target the outcome is the only evidence, so no
+		// clause of it may credit another place.
 		if !ok || !outcomeReportsSuccess(outcome) || outcomeElsewhere.MatchString(outcome) {
 			continue
 		}
