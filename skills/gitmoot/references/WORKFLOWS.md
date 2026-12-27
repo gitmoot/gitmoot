@@ -716,7 +716,9 @@ gitmoot run show <run-id> --home $H
   read the checkout (`cat a.txt` works) but not other paths (`cat
   /tmp/verdict.json` fails `Permission denied` and the run ends `failed`).
   Print the verdict inline with `echo`. Re-running `reviewer subscribe` with a
-  new `--session` replaces the command.
+  new `--session` replaces the command. Repos allowed earlier stay allowed,
+  with or without `--repo`; `reviewer deny <name> --repo owner/repo` removes
+  one.
 - Pass both `--head` and `--branch` so the request does not need to read the
   pull request from GitHub.
 - The request prints ``hold: daemon not running: the review stays queued

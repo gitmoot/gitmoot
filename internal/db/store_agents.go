@@ -9,6 +9,9 @@ import (
 	"strings"
 )
 
+// UpsertAgent saves agent and allows it on its RepoScope. An empty RepoScope
+// leaves the stored one: access is taken away only by DenyAgentRepo and
+// RemoveAgent (#1777).
 func (s *Store) UpsertAgent(ctx context.Context, agent Agent) error {
 	capabilities, err := json.Marshal(agent.Capabilities)
 	if err != nil {
@@ -25,7 +28,7 @@ func (s *Store) UpsertAgent(ctx context.Context, agent Agent) error {
 				role = excluded.role,
 				runtime = excluded.runtime,
 				runtime_ref = excluded.runtime_ref,
-				repo_scope = excluded.repo_scope,
+				repo_scope = CASE WHEN excluded.repo_scope = '' THEN agents.repo_scope ELSE excluded.repo_scope END,
 				model = excluded.model,
 				effort = excluded.effort,
 				capabilities_json = excluded.capabilities_json,
@@ -229,33 +232,35 @@ func (s *Store) DenyAgentRepo(ctx context.Context, agentName string, repoFullNam
 	return affected > 0, tx.Commit()
 }
 
-func (s *Store) ReplaceAgentRepos(ctx context.Context, agentName string, repoFullNames []string) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+// LastSucceededJobOfAgentOnRepo is the newest succeeded job of agentName on
+// repo.
+func (s *Store) LastSucceededJobOfAgentOnRepo(ctx context.Context, agentName, repo string) (string, bool, error) {
+	var id string
+	err := s.db.QueryRowContext(ctx, `SELECT id FROM jobs WHERE agent = ? AND state = 'succeeded' AND repo = ?
+		ORDER BY created_at DESC, id DESC LIMIT 1`, agentName, repo).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	return id, err == nil, err
+}
+
+// ListReposByAgent maps every agent that is allowed on a repo to its repos,
+// sorted.
+func (s *Store) ListReposByAgent(ctx context.Context) (map[string][]string, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT agent_name, repo_full_name FROM agent_repos ORDER BY agent_name, repo_full_name`)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	defer tx.Rollback()
-	repoScope := ""
-	if len(repoFullNames) > 0 {
-		repoScope = repoFullNames[0]
-	}
-	result, err := tx.ExecContext(ctx, `UPDATE agents SET repo_scope = ?, updated_at = CURRENT_TIMESTAMP WHERE name = ?`, repoScope, agentName)
-	if err != nil {
-		return err
-	}
-	if err := requireAffected(result, "agent", agentName); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM agent_repos WHERE agent_name = ?`, agentName); err != nil {
-		return err
-	}
-	for _, repo := range repoFullNames {
-		if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO agent_repos(agent_name, repo_full_name, updated_at)
-			VALUES (?, ?, CURRENT_TIMESTAMP)`, agentName, repo); err != nil {
-			return err
+	defer rows.Close()
+	repos := map[string][]string{}
+	for rows.Next() {
+		var agent, repo string
+		if err := rows.Scan(&agent, &repo); err != nil {
+			return nil, err
 		}
+		repos[agent] = append(repos[agent], repo)
 	}
-	return tx.Commit()
+	return repos, rows.Err()
 }
 
 func (s *Store) ListAgentRepos(ctx context.Context, agentName string) ([]string, error) {

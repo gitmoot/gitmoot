@@ -898,6 +898,10 @@ func (d *webDataSource) Agents(ctx context.Context) ([]dashboard.AgentSummary, e
 		if err != nil {
 			return err
 		}
+		repos, err := store.ListReposByAgent(ctx)
+		if err != nil {
+			return err
+		}
 		jobs, err := store.ListDashboardAgentJobs(ctx)
 		if err != nil {
 			return err
@@ -909,7 +913,7 @@ func (d *webDataSource) Agents(ctx context.Context) ([]dashboard.AgentSummary, e
 
 		out = make([]dashboard.AgentSummary, 0, len(agents))
 		for _, a := range agents {
-			summary := newAgentSummary(a)
+			summary := newAgentSummary(a, repos[a.Name])
 			if s := byAgent[a.Name]; s != nil {
 				s.applyTo(&summary)
 			}
@@ -942,6 +946,10 @@ func (d *webDataSource) Agent(ctx context.Context, name string) (dashboard.Agent
 			}
 			return err
 		}
+		repos, err := store.ListAgentRepos(ctx, agent.Name)
+		if err != nil {
+			return err
+		}
 		jobs, err := store.ListDashboardAgentJobsFor(ctx, agent.Name)
 		if err != nil {
 			return err
@@ -949,7 +957,7 @@ func (d *webDataSource) Agent(ctx context.Context, name string) (dashboard.Agent
 
 		// Build the summary exactly as Agents() does for one row: identity from the
 		// registered agent, tallies from the shared per-agent aggregation.
-		summary := newAgentSummary(agent)
+		summary := newAgentSummary(agent, repos)
 		byAgent := aggregateAgentJobStats(jobs)
 		if s := byAgent[agent.Name]; s != nil {
 			s.applyTo(&summary)
@@ -972,13 +980,14 @@ func (d *webDataSource) Agent(ctx context.Context, name string) (dashboard.Agent
 
 // newAgentSummary builds the identity portion of an AgentSummary (everything but
 // the job tallies) from a registered agent row. Shared by Agents() and Agent()
-// so the two views map the same fields identically.
-func newAgentSummary(a db.Agent) dashboard.AgentSummary {
+// so the two views map the same fields identically. repos is what dispatch
+// checks (agent_repos), not the row's repo_scope, which is one default (#1777).
+func newAgentSummary(a db.Agent, repos []string) dashboard.AgentSummary {
 	return dashboard.AgentSummary{
 		Name:           a.Name,
 		Role:           strings.TrimSpace(a.Role),
 		Runtime:        strings.TrimSpace(a.Runtime),
-		RepoScope:      splitRepoScope(a.RepoScope),
+		RepoScope:      repos,
 		Model:          strings.TrimSpace(a.Model),
 		Capabilities:   a.Capabilities,
 		AutonomyPolicy: strings.TrimSpace(a.AutonomyPolicy),
@@ -1061,19 +1070,6 @@ func (s *agentJobStat) applyTo(summary *dashboard.AgentSummary) {
 	summary.SucceededCount = s.succeeded
 	summary.FailedCount = s.failed
 	summary.LastActive = s.lastActive
-}
-
-// splitRepoScope splits the store's comma-separated repo_scope string into a
-// trimmed, non-empty slice for the AgentSummary contract's []string RepoScope.
-// Returns nil (an omitted field) when the scope is empty.
-func splitRepoScope(scope string) []string {
-	var out []string
-	for _, part := range strings.Split(scope, ",") {
-		if p := strings.TrimSpace(part); p != "" {
-			out = append(out, p)
-		}
-	}
-	return out
 }
 
 // jobTitle titles a job from its prompt: the first non-empty line, falling back

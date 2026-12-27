@@ -948,29 +948,6 @@ func TestRepositoryMethods(t *testing.T) {
 	if !denied {
 		t.Fatal("DenyAgentRepo did not remove access")
 	}
-	if err := store.ReplaceAgentRepos(ctx, "audit", []string{"jerryfane/second", "jerryfane/third"}); err != nil {
-		t.Fatalf("ReplaceAgentRepos returned error: %v", err)
-	}
-	agentRepos, err = store.ListAgentRepos(ctx, "audit")
-	if err != nil {
-		t.Fatalf("ListAgentRepos after replace returned error: %v", err)
-	}
-	if len(agentRepos) != 2 || agentRepos[0] != "jerryfane/second" || agentRepos[1] != "jerryfane/third" {
-		t.Fatalf("agent repos after replace = %+v", agentRepos)
-	}
-	if err := store.ReplaceAgentRepos(ctx, "audit", nil); err != nil {
-		t.Fatalf("empty ReplaceAgentRepos returned error: %v", err)
-	}
-	allowed, err = store.AgentCanAccessRepo(ctx, "audit", "jerryfane/second")
-	if err != nil {
-		t.Fatalf("AgentCanAccessRepo after empty replace returned error: %v", err)
-	}
-	if allowed {
-		t.Fatal("empty ReplaceAgentRepos left stale access")
-	}
-	if err := store.AllowAgentRepo(ctx, "audit", "gitmoot/gitmoot"); err != nil {
-		t.Fatalf("restore AllowAgentRepo returned error: %v", err)
-	}
 	agent, err := store.GetAgent(ctx, "audit")
 	if err != nil {
 		t.Fatalf("GetAgent returned error: %v", err)

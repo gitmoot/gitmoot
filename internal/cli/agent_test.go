@@ -77,7 +77,7 @@ func TestRunAgentSubscribeListRemove(t *testing.T) {
 		t.Fatalf("list after resubscribe exit code = %d, stderr=%s", code, stderr.String())
 	}
 	output = stdout.String()
-	if !strings.Contains(output, "gitmoot/gitmoot") || strings.Contains(output, "jerryfane/other") {
+	if !strings.Contains(output, "gitmoot/gitmoot,jerryfane/other") {
 		t.Fatalf("list after resubscribe output = %q", output)
 	}
 

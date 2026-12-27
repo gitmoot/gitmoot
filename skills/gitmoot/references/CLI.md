@@ -1688,7 +1688,7 @@ Usage of reviewer subscribe:
   -policy string
     	autonomy policy (default "auto")
   -repo value
-    	allowed repo as owner/repo, repeatable
+    	repo to allow as owner/repo, repeatable; repos allowed earlier stay allowed
   -role string
     	reviewer role
   -runtime string

@@ -649,22 +649,8 @@ func TestJobTitle(t *testing.T) {
 	}
 }
 
-// TestSplitRepoScope covers the comma-separated repo_scope -> []string split.
-func TestSplitRepoScope(t *testing.T) {
-	if got := splitRepoScope(""); got != nil {
-		t.Errorf("empty scope = %v, want nil", got)
-	}
-	if got := splitRepoScope("  , ,  "); got != nil {
-		t.Errorf("blank scope = %v, want nil", got)
-	}
-	got := splitRepoScope("jerryfane/noted , jerryfane/other")
-	if len(got) != 2 || got[0] != "jerryfane/noted" || got[1] != "jerryfane/other" {
-		t.Errorf("scope = %v, want [jerryfane/noted jerryfane/other]", got)
-	}
-}
-
 // TestWebDataSourceAgents asserts Agents() emits one row per registered agent
-// (with repo-scope split and per-agent job aggregation), and that rows sort
+// (with its allowed repos and per-agent job aggregation), and that rows sort
 // most-recently-active first (never-active last).
 func TestWebDataSourceAgents(t *testing.T) {
 	home := dashboardTestHome(t)
@@ -676,10 +662,13 @@ func TestWebDataSourceAgents(t *testing.T) {
 
 	if err := store.UpsertAgent(ctx, db.Agent{
 		Name: "builder", Role: "coder", Runtime: "claude",
-		RepoScope: "jerryfane/noted, jerryfane/other", Model: "sonnet",
+		RepoScope: "jerryfane/noted", Model: "sonnet",
 		Capabilities: []string{"implement", "review"}, AutonomyPolicy: "auto", HealthStatus: "ok",
 	}); err != nil {
 		t.Fatalf("UpsertAgent builder: %v", err)
+	}
+	if err := store.AllowAgentRepo(ctx, "builder", "jerryfane/other"); err != nil {
+		t.Fatalf("AllowAgentRepo builder: %v", err)
 	}
 	if err := store.UpsertAgent(ctx, db.Agent{Name: "project-lead", Runtime: "codex"}); err != nil {
 		t.Fatalf("UpsertAgent project-lead: %v", err)
@@ -720,7 +709,14 @@ func TestWebDataSourceAgents(t *testing.T) {
 		t.Errorf("builder identity = %+v", builder)
 	}
 	if len(builder.RepoScope) != 2 || builder.RepoScope[0] != "jerryfane/noted" || builder.RepoScope[1] != "jerryfane/other" {
-		t.Errorf("builder repoScope = %v, want split [jerryfane/noted jerryfane/other]", builder.RepoScope)
+		t.Errorf("builder repoScope = %v, want every allowed repo [jerryfane/noted jerryfane/other]", builder.RepoScope)
+	}
+	detail, err := ds.Agent(ctx, "builder")
+	if err != nil {
+		t.Fatalf("Agent: %v", err)
+	}
+	if strings.Join(detail.RepoScope, ",") != "jerryfane/noted,jerryfane/other" {
+		t.Errorf("builder detail repoScope = %v, want every allowed repo", detail.RepoScope)
 	}
 	if len(builder.Capabilities) != 2 {
 		t.Errorf("builder capabilities = %v, want 2", builder.Capabilities)

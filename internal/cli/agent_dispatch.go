@@ -1938,12 +1938,34 @@ func ensureLocalAgentAccess(ctx context.Context, store *db.Store, agent db.Agent
 		return err
 	}
 	if !allowed {
-		return fmt.Errorf("reviewer %q is not allowed on %q", agent.Name, repo)
+		return refusedAgentAccess(ctx, store, agent.Name, repo)
 	}
 	if !agentHasCapability(agent.Capabilities, action) {
 		return fmt.Errorf("reviewer %q lacks %s capability", agent.Name, action)
 	}
 	return nil
+}
+
+// agentAccessRefusedEventKind marks an agent's last successful run on a repo
+// when a later dispatch there was refused.
+const agentAccessRefusedEventKind = "agent_access_refused"
+
+// refusedAgentAccess is the refusal of an agent that is not allowed on repo.
+// It comes before any run exists, so an agent that worked there and lost its
+// access would leave no trace (#1777): the refusal is recorded on its last
+// successful run there, and the error says so.
+func refusedAgentAccess(ctx context.Context, store *db.Store, agentName, repo string) error {
+	refusal := fmt.Errorf("reviewer %q is not allowed on %q", agentName, repo)
+	jobID, found, err := store.LastSucceededJobOfAgentOnRepo(ctx, agentName, repo)
+	if err != nil || !found {
+		return refusal
+	}
+	refusal = fmt.Errorf("%w, but was before (last successful run %s); to allow it again: gitmoot reviewer allow %s --repo %s", refusal, jobID, agentName, repo)
+	if err := store.AddJobEvent(ctx, db.JobEvent{JobID: jobID, Kind: agentAccessRefusedEventKind,
+		Message: fmt.Sprintf("a new run of reviewer %s on %s was refused: it is no longer allowed there", agentName, repo)}); err != nil {
+		return fmt.Errorf("%w (not recorded: %v)", refusal, err)
+	}
+	return refusal
 }
 
 // localAgentJobID mints a dispatch id for a locally dispatched job.
