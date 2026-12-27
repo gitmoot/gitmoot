@@ -951,16 +951,13 @@ func TestFailedWaiterReadKeepsPoolSelectingFairness2827(t *testing.T) {
 	h.sweep()
 	h.waitDelivered("fair-a-1")
 
-	// A malformed incident row makes the role read fail: every queue read
-	// with a job in scope fails, the waiter read included.
-	now := time.Now().UTC()
-	if err := h.store.UpsertOrgRoleUnavailableForRuntime(h.ctx, "review", "claude", "quota", now.Add(time.Hour), now); err != nil {
-		t.Fatalf("seed incident: %v", err)
-	}
-	if err := h.store.ExecForTest(h.ctx, "UPDATE org_role_unavailable SET unavailable_until = 'not-a-time' WHERE role = 'review'"); err != nil {
-		t.Fatalf("corrupt incident: %v", err)
+	// A malformed priority bump makes the bump read fail: every queue read
+	// with two jobs in scope fails, the waiter read included.
+	if err := h.store.ExecForTest(h.ctx, "INSERT INTO job_priority_bumps(job_id, bumped_at) VALUES ('fair-a-2', 'not-a-time')"); err != nil {
+		t.Fatalf("seed malformed bump: %v", err)
 	}
 	h.enqueue("fair-a-2", "owner/repo-a", time.Second, true)
+	h.enqueue("fair-a-3", "owner/repo-a", 2*time.Second, true)
 	baseline := wakes.Load()
 	if !waitForCondition(t, 2*time.Second, func() bool { return wakes.Load() >= baseline+3 }) {
 		t.Fatalf("repo-a's pool pass stopped re-querying after its waiter read failed (wakes %d -> %d); delivered=%v", baseline, wakes.Load(), deliveredSnapshot(h.adapter))
@@ -969,8 +966,8 @@ func TestFailedWaiterReadKeepsPoolSelectingFairness2827(t *testing.T) {
 		t.Fatalf("a failed waiter read named waiter %q", got)
 	}
 
-	if err := h.store.ExecForTest(h.ctx, "DELETE FROM org_role_unavailable WHERE role = 'review'"); err != nil {
-		t.Fatalf("repair incident: %v", err)
+	if err := h.store.ExecForTest(h.ctx, "DELETE FROM job_priority_bumps"); err != nil {
+		t.Fatalf("remove malformed bump: %v", err)
 	}
 	h.tracker.end("busy")
 	if !waitForCondition(t, 2*time.Second, func() bool { return h.delivered("fair-a-2") }) {
