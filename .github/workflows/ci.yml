@@ -122,6 +122,19 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Migrations of main are unchanged
+        # Compares the merged result with its base: for a pull request the first
+        # parent of the merge commit, in the queue the commit it is built on.
+        # It belongs in this job because this one is required: a failure in
+        # "classify diff" only skips the others, and skipped counts as passed.
+        env:
+          BASE: ${{ github.event.merge_group.base_sha || 'HEAD^1' }}
+        run: |
+          scripts/check-migration-order_test.sh
+          scripts/check-migration-order.sh "$BASE"
 
       - name: Set up Go
         uses: actions/setup-go@v5

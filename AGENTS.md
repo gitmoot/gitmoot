@@ -73,8 +73,10 @@ Read `internal/TESTING.md` when a test run times out or seems to hang, when Go f
 - **Run-execution code never starts host processes directly.** It uses the runner it was given.
   An exception needs an entry with a reason in `internal/cli/host_runner_guard_test.go`
   (details: `CONTRIBUTING.md`).
-- **Migrations are appended at the end** of the list, never changed or reordered. If two open
-  pull requests add one, the second to merge rebases first.
+- **Migrations are appended at the end** of the list, never changed or reordered, each with its
+  line in `internal/db/testdata/migrations.sha256` (the test there prints it). CI refuses a
+  change to one that is on `main`. If two open pull requests add one, the second to merge
+  rebases first.
 - `--policy workspace-write` lets an agent edit files, not run commands. An agent that must run
   `go`, `git` or `gh` needs `danger-full-access`.
 
