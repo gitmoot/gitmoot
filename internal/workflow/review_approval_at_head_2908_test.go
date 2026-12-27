@@ -53,6 +53,9 @@ func TestReviewApprovalAtHead2908(t *testing.T) {
 			{"r1", "rev-a", "succeeded", approvalHead, "approved", "", tested},
 			{"r2", "rev-b", "running", approvalHead, "", "", nil},
 		}, false},
+		{"approval that only says what could not run", []approvalRow{
+			{"r1", "rev-a", "succeeded", approvalHead, "approved", "", []string{"could not run go test ./..."}},
+		}, false},
 		{"another reviewer objects", []approvalRow{
 			{"r1", "rev-a", "succeeded", approvalHead, "approved", "", tested},
 			{"r2", "rev-b", "succeeded", approvalHead, "changes_requested", "", tested},

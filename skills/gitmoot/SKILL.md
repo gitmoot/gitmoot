@@ -178,7 +178,7 @@ status (as `review request` does for a fixed level), and prints `level:`, `head:
 - `level2_background`: merge, then request a review of the merged head with
   `--post-merge`; the command prints that request for you.
 - `level3_required`: review before merge. The status stays `pending` until an
-  approved review with non-empty `tests_run` settles at exactly that head and
+  approved review whose `tests_run` names a check that ran settles at that head and
   nothing there is running or objecting; the daemon then turns it `success`, at
   a pushed head too once classified. A folded verdict reads `(folded from
   changes_requested)` (references/RESULT_CONTRACT.md). The merge queue re-checks

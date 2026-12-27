@@ -95,7 +95,7 @@ func seedReviewJob(t *testing.T, store *db.Store, id, agent, head, decision stri
 		TaskID:      "task-9",
 	}
 	if decision != "" {
-		payload.Result = &AgentResult{Decision: decision, Summary: decision + " at " + head}
+		payload.Result = withFixtureCheck(&AgentResult{Decision: decision, Summary: decision + " at " + head})
 	}
 	encoded, err := marshalPayload(payload)
 	if err != nil {

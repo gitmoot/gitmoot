@@ -71,7 +71,7 @@ func seedBlockedReviewTaskAttributed(t *testing.T, store *db.Store, repo github.
 	payload, err := json.Marshal(workflow.JobPayload{
 		Repo: repo.FullName(), Branch: "task-1699", PullRequest: 1699,
 		HeadSHA: "3f3a1026", TaskID: "review-pr-1699-3f3a1026",
-		Result: &workflow.AgentResult{Decision: "approved", Summary: "approved current head"},
+		Result: &workflow.AgentResult{Decision: "approved", Summary: "approved current head", TestsRun: []string{"go test ./... -> ok"}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -172,7 +172,7 @@ func seedReadyBranchlessReviewTask(t *testing.T, store *db.Store, repo github.Re
 	payload, err := json.Marshal(workflow.JobPayload{
 		Repo: repo.FullName(), Branch: pull.HeadRef, PullRequest: int(pull.Number),
 		HeadSHA: headSHA, TaskID: taskID,
-		Result: &workflow.AgentResult{Decision: "approved", Summary: "approved"},
+		Result: &workflow.AgentResult{Decision: "approved", Summary: "approved", TestsRun: []string{"go test ./... -> ok"}},
 	})
 	if err != nil {
 		t.Fatal(err)

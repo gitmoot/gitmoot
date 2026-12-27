@@ -300,7 +300,7 @@ func TestPollOnceReconcilesReviewingPullRequestWithApprovedCurrentReview(t *test
 		LeadAgent:   "lead",
 		Reviewers:   []string{"audit"},
 		ReviewRound: "review-1",
-		Result:      &workflow.AgentResult{Decision: "approved", Summary: "approved"},
+		Result:      &workflow.AgentResult{Decision: "approved", Summary: "approved", TestsRun: []string{"go test ./... -> ok"}},
 	})
 	if err != nil {
 		t.Fatalf("Marshal returned error: %v", err)
@@ -450,7 +450,7 @@ func TestPollOnceRetriesReadyToMergePullRequestDespiteConsecutiveChangedPolls(t 
 		LeadAgent:   "lead",
 		Reviewers:   []string{"reviewer"},
 		ReviewRound: "review-1",
-		Result:      &workflow.AgentResult{Decision: "approved"},
+		Result:      &workflow.AgentResult{Decision: "approved", TestsRun: []string{"go test ./... -> ok"}},
 	})
 	if err != nil {
 		t.Fatalf("Marshal review payload returned error: %v", err)
@@ -1157,7 +1157,7 @@ func newSkippedFanoutPendingGateDaemon(t *testing.T, initialState workflow.TaskS
 		HeadSHA:     "abc123",
 		TaskID:      "task-7",
 		ReviewRound: "review-1",
-		Result:      &workflow.AgentResult{Decision: "approved", Summary: "ready"},
+		Result:      &workflow.AgentResult{Decision: "approved", Summary: "ready", TestsRun: []string{"go test ./... -> ok"}},
 	})
 	mergeable := true
 	baseClient := &fakeGitHub{

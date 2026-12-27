@@ -170,14 +170,14 @@ func evaluateC1GateScenario(t *testing.T, implementTaskID string, reviewTaskID s
 		ID: "review-round-one", Agent: reviewerAgent, Type: "review", State: string(workflow.JobSucceeded),
 	}, workflow.JobPayload{
 		Repo: "owner/repo", Branch: "fix-round", PullRequest: 17, HeadSHA: oldHead, TaskID: implementTaskID,
-		ReviewRound: "review-1", Result: &workflow.AgentResult{Decision: "approved", Summary: "round one approved"},
+		ReviewRound: "review-1", Result: &workflow.AgentResult{Decision: "approved", Summary: "round one approved", TestsRun: []string{"go test ./... -> ok"}},
 	})
 	if includeCurrentReview {
 		seedDaemonMergeGateJob(t, store, db.Job{
 			ID: "review-round-two", Agent: reviewerAgent, Type: "review", State: string(workflow.JobSucceeded),
 		}, workflow.JobPayload{
 			Repo: "owner/repo", Branch: "fix-round", PullRequest: 17, HeadSHA: newHead, TaskID: reviewTaskID,
-			ReviewRound: "review-2", Result: &workflow.AgentResult{Decision: "approved", Summary: "round two approved"},
+			ReviewRound: "review-2", Result: &workflow.AgentResult{Decision: "approved", Summary: "round two approved", TestsRun: []string{"go test ./... -> ok"}},
 		})
 	}
 	decision, err := (newDaemonMergeGate(store, gh, checkout, daemonMergeGateLiveOrgHome(t), subprocess.ExecRunner{})).Evaluate(context.Background(), request)

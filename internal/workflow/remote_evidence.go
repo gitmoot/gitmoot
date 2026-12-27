@@ -80,9 +80,12 @@ func ApplyRemoteChecksEvidenceCeiling(result *AgentResult) (string, bool) {
 }
 
 var (
-	outcomeSuccess = regexp.MustCompile(`(?i)\b(?:ok|pass(?:ed|ing)?|succeed(?:ed)?|success|clean)\b|\b(?:exit(?: code| status)?|rc|status)\s*[=:]?\s*0\b`)
+	outcomeSuccess = regexp.MustCompile(`(?i)\b(?:ok|pass(?:ed|ing)?|succeed(?:ed)?|success(?:ful(?:ly)?)?|clean)\b|\b(?:exit(?: code| status)?|rc|status)\s*[=:]?\s*0\b`)
 	outcomeFailure = regexp.MustCompile(`(?i)\bfail(?:ed|ing|ure|s)?\b|\berror(?:s)?\b|\bpanic\b|\btimed?\s*out\b|\b(?:exit(?: code| status)?|rc|status)\s*[=:]?\s*[1-9]\d*\b`)
-	zeroFailCount  = regexp.MustCompile(`(?i)\b0\s+(?:fail(?:ed|ures?|s)?|errors?)\b`)
+	zeroFailCount  = regexp.MustCompile(`(?i)\b(?:0|no)\s+(?:fail(?:ed|ures?|s)?|errors?|warnings?|diffs?|issues?)\b`)
+	// outcomeElsewhere is an outcome whose success word is not about a run here:
+	// the check was skipped or could not run, or CI is credited.
+	outcomeElsewhere = regexp.MustCompile(`(?i)\bcannot\b|^\W*skipped\b|\bunavailable\b|\bwould\b|\brequires?\b|\bCI\b`)
 )
 
 // recoveredByLaterCheck reports whether a missing-toolchain entry is followed
@@ -179,5 +182,36 @@ func outcomeReportsSuccess(outcome string) bool {
 	if outcomeFailure.MatchString(cleaned) {
 		return false
 	}
-	return outcomeSuccess.MatchString(cleaned)
+	return outcomeSuccess.MatchString(cleaned) || cleaned != outcome
+}
+
+// RanACheck reports whether a review's tests_run names at least one check that
+// ran in the review's own environment. It is what makes an approval count
+// (#1247): an entry that says the check did not run, that its tool was missing,
+// or that CI ran it instead is not one.
+//
+// An entry in the contract's "<command> -> <outcome>" form counts by its
+// successful outcome, because a command such as "cargo test" names no path.
+//
+// It asks per entry instead of reading Evidence, because the evidence mode
+// describes the whole review: one missing tool records a review as static_only
+// even when its other checks ran and passed.
+func RanACheck(result AgentResult) bool {
+	for _, entry := range result.TestsRun {
+		if IsCIVerifiedEntry(entry) || missingToolchain.MatchString(entry) {
+			continue
+		}
+		if entryClaimsExecution(entry) {
+			return true
+		}
+		_, outcome, ok := parseCheckEntry(entry)
+		if !ok || !outcomeReportsSuccess(outcome) || outcomeElsewhere.MatchString(outcome) {
+			continue
+		}
+		text := normalizedEvidenceEntry(entry)
+		if !clauseDeniesExecution(text, textSpan{0, len(text)}, neverFlagValues(text)) {
+			return true
+		}
+	}
+	return false
 }

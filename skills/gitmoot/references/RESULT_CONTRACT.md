@@ -97,7 +97,17 @@ An approval that omitted the field stores that default, which is not the
 reviewer's claim, so a merge gate that requires `executed` refuses it. To
 re-review that head, run `gitmoot review request --supersede <run-id>
 --reason "why"` with the same reviewer; an approval that declared `static_only`
-itself is not superseded this way.
+itself is not superseded this way, unless it ran no check.
+
+**An approval counts only if it ran a check.** At least one `tests_run` entry
+must name a check that ran in the review's own environment. An empty
+`tests_run`, or one that only says what could not run, whose tool was missing,
+or what CI ran, approves nothing: the merge gate and the `gitmoot/review-level`
+status refuse it and name the run. Run any check you can, even a small one; if
+you can run none, say so in the summary, because the head then needs another
+review. Re-review it with `--supersede` as above, or with a different reviewer.
+A `--no-execution` review can therefore object to a head but never approve its
+merge.
 
 Two result checks read this field: `review-verdict-has-evidence` (does the
 verdict account for itself at all?) and `review-executed-claim-is-substantiated`

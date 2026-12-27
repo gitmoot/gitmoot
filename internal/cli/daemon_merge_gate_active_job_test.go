@@ -728,7 +728,7 @@ func daemonMergeGateActiveJobFixture(t *testing.T, seedReview ...bool) (*db.Stor
 			ID: "review-approved", Agent: "reviewer", Type: "review", State: string(workflow.JobSucceeded),
 		}, workflow.JobPayload{
 			Repo: "owner/repo", Branch: "fix-round", PullRequest: 17, HeadSHA: "head123", TaskID: "task-1017",
-			ReviewRound: "review-2", Result: &workflow.AgentResult{Decision: "approved", Summary: "ready"},
+			ReviewRound: "review-2", Result: &workflow.AgentResult{Decision: "approved", Summary: "ready", TestsRun: []string{"go test ./... -> ok"}},
 		})
 	}
 	mergeable := true
@@ -847,7 +847,7 @@ func runDaemonMergeGateTerminalPolls(t *testing.T, options terminalPollOptions) 
 	}, workflow.JobPayload{
 		Repo: repoName, Branch: headBranch, PullRequest: int(pullRequest), HeadSHA: headSHA,
 		TaskID: taskID, WorkflowID: workflowID, ReviewRound: "review-1",
-		Result: &workflow.AgentResult{Decision: "approved", Summary: "approved"},
+		Result: &workflow.AgentResult{Decision: "approved", Summary: "approved", TestsRun: []string{"go test ./... -> ok"}},
 	})
 	mergeable := true
 	gh := &terminalPollMergeGateGitHub{pr: github.PullRequest{

@@ -451,7 +451,7 @@ func reviewNamesSomethingItRan(r AgentResult) bool {
 			}
 		}
 	}
-	return false
+	return RanACheck(r)
 }
 
 // minRunnableTargetChars is the floor for a token that sits BESIDE other words

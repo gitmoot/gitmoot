@@ -864,11 +864,10 @@ const mergeApprovalEvidenceEvent = "merge_gate_approval_evidence"
 // could not run anything. The claim that the gate consumed the field named a
 // consumer that did not exist. This is that consumer.
 //
-// It records rather than REFUSES on purpose. A static-only verdict is a
-// legitimate verdict, and refusing merges on it would be a policy change with
-// a fleet-wide blast radius that belongs to whoever owns merge policy, not to
-// the change that added the field. What must not happen is a merge whose record
-// cannot say which kind of review authorised it.
+// It records and does not refuse. The gate refuses an approval that ran no check
+// at all (RanACheck, #1247); a static_only approval that did run one still
+// counts, because one missing tool is enough for that mode, and this record says
+// which kind of review authorised the merge.
 //
 // Best effort: losing the annotation must never fail a merge that the gate has
 // otherwise approved.
@@ -882,7 +881,7 @@ func (g PolicyMergeGate) recordApprovalEvidence(ctx context.Context, job db.Job,
 	}
 	detail := "executed"
 	if !EvidenceWasExecuted(*payload.Result) {
-		detail = "NOT executed - this approval's claims were not produced by running anything"
+		detail = "NOT executed - at least part of this approval's checks could not run"
 		// #1817: SAY WHETHER THE REVIEWER ACTUALLY CLAIMED THIS. An omitted
 		// evidence field normalises to static_only, so without this the record
 		// reads identically for a reviewer that honestly reported running nothing
@@ -1627,7 +1626,7 @@ func (g PolicyMergeGate) ensureFinalReviewCaptured(ctx context.Context, request 
 	}
 	if len(activeAtHead) > 0 {
 		var authorship reviewAuthorshipAssessment
-		var partApprovals []string
+		var partApprovals, uncheckedApprovals []string
 		satisfied := false
 		var acceptedApprovals []taskReview
 		for _, review := range activeAtHead {
@@ -1654,13 +1653,19 @@ func (g PolicyMergeGate) ensureFinalReviewCaptured(ctx context.Context, request 
 			}
 			switch decision {
 			case "approved":
-				satisfied = true
-				acceptedApprovals = append(acceptedApprovals, review)
+				// Authorship first: a self-approval refuses the head whether or
+				// not it ran a check.
 				assessment, err := g.assessReviewAuthor(ctx, review.job, review.payload, implementingAgents, missingImplementerReason)
 				if err != nil {
 					return err
 				}
 				authorship.absorb(assessment)
+				if !RanACheck(*review.payload.Result) {
+					uncheckedApprovals = append(uncheckedApprovals, fmt.Sprintf("%s (job %s)", reviewer, review.job.ID))
+					continue
+				}
+				satisfied = true
+				acceptedApprovals = append(acceptedApprovals, review)
 			case "changes_requested", "blocked", "failed":
 				return mergeBlocked{reason: fmt.Sprintf("review at evaluated head has blocking result from %s", reviewer)}
 			default:
@@ -1671,7 +1676,11 @@ func (g PolicyMergeGate) ensureFinalReviewCaptured(ctx context.Context, request 
 			return errors.New(reason)
 		}
 		if !satisfied {
-			// Every other row returned above, so only part approvals are left.
+			// Every other row returned above, so only approvals that cannot count
+			// are left.
+			if len(uncheckedApprovals) > 0 {
+				return uncheckedApprovalError(uncheckedApprovals)
+			}
 			return fmt.Errorf(
 				"no whole-head review approval at evaluated head: only parts of a split review approved (%s); a part covers a slice of the head, so dispatch a review without --part to approve the merge",
 				strings.Join(partApprovals, ", "))
@@ -1705,7 +1714,7 @@ func (g PolicyMergeGate) ensureFinalReviewCaptured(ctx context.Context, request 
 	approved := false
 	var acceptedApprovals []taskReview
 	var authorship reviewAuthorshipAssessment
-	var roundPartApprovals []string
+	var roundPartApprovals, roundUncheckedApprovals []string
 	type eligibleReview struct {
 		job     db.Job
 		payload JobPayload
@@ -1752,6 +1761,10 @@ func (g PolicyMergeGate) ensureFinalReviewCaptured(ctx context.Context, request 
 				roundPartApprovals = append(roundPartApprovals, fmt.Sprintf("%s (part %s, job %s)", effectiveReviewerIdentityName(job, payload), reviewPartOf(payload), job.ID))
 				continue
 			}
+			if !RanACheck(*payload.Result) {
+				roundUncheckedApprovals = append(roundUncheckedApprovals, fmt.Sprintf("%s (job %s)", effectiveReviewerIdentityName(job, payload), job.ID))
+				continue
+			}
 			// Approvals were assessed while eligibility was built above.
 			approved = true
 			acceptedApprovals = append(acceptedApprovals, taskReview{job: job, payload: payload})
@@ -1767,6 +1780,9 @@ func (g PolicyMergeGate) ensureFinalReviewCaptured(ctx context.Context, request 
 		return errors.New(reason)
 	}
 	if !approved {
+		if len(roundUncheckedApprovals) > 0 {
+			return uncheckedApprovalError(roundUncheckedApprovals)
+		}
 		if len(roundPartApprovals) > 0 {
 			return fmt.Errorf(
 				"no whole-head review approval in the latest round: only parts of a split review approved (%s); a part covers a slice of the head, so dispatch a review without --part to approve the merge",
@@ -1779,6 +1795,14 @@ func (g PolicyMergeGate) ensureFinalReviewCaptured(ctx context.Context, request 
 		g.recordApprovalEvidence(ctx, approval.job, approval.payload)
 	}
 	return nil
+}
+
+// uncheckedApprovalError refuses a head whose only whole-head approvals ran no
+// check (#1247). It is not a block: a fresh review that runs one clears it.
+func uncheckedApprovalError(approvals []string) error {
+	return fmt.Errorf(
+		"no approval backed by a check at evaluated head: tests_run of %s names no check that ran; dispatch a fresh review of this head that runs at least one check",
+		strings.Join(approvals, ", "))
 }
 
 // reviewPartOf is the normalized part of a split review (#2372), "" for a

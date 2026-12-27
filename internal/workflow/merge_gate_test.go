@@ -112,7 +112,7 @@ func insertMergeGateReviewFixture(t *testing.T, store *db.Store, fixture mergeGa
 		payload.ReviewRound = ""
 	}
 	if fixture.hasResult {
-		payload.Result = &AgentResult{Decision: fixture.decision, Summary: "fixture verdict"}
+		payload.Result = withFixtureCheck(&AgentResult{Decision: fixture.decision, Summary: "fixture verdict"})
 	}
 	encoded, err := marshalPayload(payload)
 	if err != nil {
@@ -4158,7 +4158,7 @@ func settleMergeGateReviewInPlace(t *testing.T, store *db.Store, jobID string, s
 	if err != nil {
 		t.Fatalf("unmarshalPayload(%s) returned error: %v", jobID, err)
 	}
-	payload.Result = result
+	payload.Result = withFixtureCheck(result)
 	encoded, err := marshalPayload(payload)
 	if err != nil {
 		t.Fatalf("marshalPayload(%s) returned error: %v", jobID, err)
