@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/gitmoot/gitmoot/internal/config"
 	"github.com/gitmoot/gitmoot/internal/db"
+	"github.com/gitmoot/gitmoot/internal/db/dbtest"
 	"github.com/gitmoot/gitmoot/internal/github"
 	"github.com/gitmoot/gitmoot/internal/github/githubtest"
 	"github.com/gitmoot/gitmoot/internal/runtime"
@@ -290,20 +292,6 @@ func runLowSpaceMonitorScenario(t *testing.T, trigger, wantReason string) {
 	runner := &reviewCapacityBlockingRunner{started: make(chan struct{})}
 	worker := defaultJobWorker(store, io.Discard, home)
 	worker.ReviewCapacityInterval = monitorInterval
-	var cancelLockWaitBudget atomic.Int64
-	cancelLockWaiting := make(chan struct{}, 1)
-	if trigger == "statfs_failed_while_cleanup_locked" {
-		worker.reviewCapacityCancelAcquire = func(lockCtx context.Context) (context.Context, func(), error) {
-			if deadline, ok := lockCtx.Deadline(); ok {
-				cancelLockWaitBudget.Store(int64(time.Until(deadline)))
-			}
-			select {
-			case cancelLockWaiting <- struct{}{}:
-			default:
-			}
-			return store.AcquireJobLifecycle(lockCtx)
-		}
-	}
 	worker.ExecutionBackendFactory = nil
 	worker.AdapterFactory = func(_ runtime.Agent, checkout string) (workflow.DeliveryAdapter, error) {
 		return runtime.ShellAdapter{Dir: checkout, Runner: runner}, nil
@@ -381,24 +369,18 @@ func runLowSpaceMonitorScenario(t *testing.T, trigger, wantReason string) {
 		}
 	case "statfs_failed_while_cleanup_locked":
 		// Destructive cleanup holds the lifecycle lock exclusively; prove that
-		// cancelMonitoredReview waits with a real context deadline beyond the
-		// old 10s wait and commits once the lock is released.
+		// the monitor cancel commits once the lock is released.
 		_, releaseLock, err := store.AcquireCleanupLifecycle(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
 		broken.Store(true)
 		select {
-		case <-cancelLockWaiting:
-		case <-reviewCapacityTestEventWait(t):
+		case <-finished:
 			releaseLock()
-			t.Fatal("cancelMonitoredReview never entered the lifecycle lock wait")
+			t.Fatalf("review stopped before the cleanup lifecycle lock was released: %v", runErr)
+		case <-time.After(3 * monitorInterval):
 		}
-		if got := time.Duration(cancelLockWaitBudget.Load()); got <= 10*time.Second {
-			releaseLock()
-			t.Fatalf("cancelMonitoredReview lifecycle lock deadline in %s, want > 10s", got)
-		}
-		time.Sleep(2 * monitorInterval)
 		releaseLock()
 	case "janitor_read_failed":
 		janitorDown.Store(true)
@@ -481,6 +463,82 @@ func TestCancelMonitoredReviewCommitsCancelBeforeStoppingRuntime(t *testing.T) {
 	}
 }
 
+// #2500: destructive cleanup holds the lifecycle lock exclusively while it
+// works on sshfs worktrees, so cancelMonitoredReview must wait with the
+// configured reviewCapacityCancelLockWait deadline (not the old 10s timeout)
+// and commit once the lock is released.
+func TestCancelMonitoredReviewUsesConfiguredLockWaitDeadline(t *testing.T) {
+	ctx := context.Background()
+	store, err := dbtest.Open(t, filepath.Join(t.TempDir(), "gitmoot.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	if err := store.CreateJobWithEvent(ctx, db.Job{ID: "monitored-review-lock-wait", Agent: "reviewer", Type: "review", State: string(workflow.JobRunning), Payload: `{"repo":"owner/repo"}`},
+		db.JobEvent{Kind: string(workflow.JobRunning), Message: "seed"}); err != nil {
+		t.Fatal(err)
+	}
+	job, err := store.GetJob(ctx, "monitored-review-lock-wait")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, releaseCleanup, err := store.AcquireCleanupLifecycle(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(releaseCleanup) }
+	t.Cleanup(release)
+
+	entered := make(chan struct{})
+	var hasDeadline atomic.Bool
+	var remaining atomic.Int64
+	acquire := func(lockCtx context.Context) (context.Context, func(), error) {
+		if deadline, ok := lockCtx.Deadline(); ok {
+			hasDeadline.Store(true)
+			remaining.Store(int64(time.Until(deadline)))
+		}
+		close(entered)
+		return store.AcquireJobLifecycle(lockCtx)
+	}
+	var stopped atomic.Bool
+	done := make(chan error, 1)
+	go func() {
+		done <- cancelMonitoredReview(store, job.ID, job.LifecycleGeneration, "statfs failed", func() { stopped.Store(true) }, acquire)
+	}()
+
+	select {
+	case <-entered:
+	case <-reviewCapacityTestEventWait(t):
+		t.Fatal("cancelMonitoredReview never entered the lifecycle lock wait")
+	}
+	if !hasDeadline.Load() {
+		t.Fatal("cancelMonitoredReview passed a context without a deadline to acquireLifecycle")
+	}
+	got := time.Duration(remaining.Load())
+	minWant := reviewCapacityCancelLockWait - 10*time.Second
+	if got < minWant || got > reviewCapacityCancelLockWait {
+		t.Fatalf("cancelMonitoredReview lifecycle lock deadline in %s, want within [%s, %s]", got, minWant, reviewCapacityCancelLockWait)
+	}
+	release()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("cancelMonitoredReview: %v", err)
+		}
+	case <-reviewCapacityTestEventWait(t):
+		t.Fatal("cancelMonitoredReview did not finish after cleanup lock release")
+	}
+	if !stopped.Load() {
+		t.Fatal("cancelMonitoredReview never stopped the runtime")
+	}
+	ended, err := store.GetJob(ctx, job.ID)
+	if err != nil || ended.State != string(workflow.JobCancelled) {
+		t.Fatalf("job after cancelMonitoredReview = %+v, %v; want cancelled", ended, err)
+	}
+}
+
 type reviewCapacityBlockingRunner struct {
 	started chan struct{}
 	once    sync.Once
@@ -504,24 +562,34 @@ func (r *reviewCapacityBlockingRunner) LookPath(name string) (string, error) {
 // capacity log that names the failed read and carries the local measurement.
 func requireLocalGuardLogged(t *testing.T, paths config.Paths, wantCause string, wantFree uint64) {
 	t.Helper()
-	raw, err := os.ReadFile(filepath.Join(paths.Home, "review-capacity.jsonl"))
-	if err != nil {
-		t.Fatal(err)
+	// The monitor writes the row on one of its next ticks; on a busy host that
+	// can be much later than the interval, so wait for the row, not for a time.
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		raw, err := os.ReadFile(filepath.Join(paths.Home, "review-capacity.jsonl"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Up to the last newline: the monitor may be writing the next row.
+		raw = raw[:bytes.LastIndexByte(raw, '\n')+1]
+		for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+			var entry struct {
+				Phase        string                      `json:"phase"`
+				Detail       string                      `json:"detail"`
+				Measurements []reviewCapacityMeasurement `json:"measurements"`
+			}
+			if err := json.Unmarshal([]byte(line), &entry); err != nil {
+				t.Fatalf("capacity log line %q: %v", line, err)
+			}
+			if entry.Phase == "janitor_unavailable_local_guard" && strings.Contains(entry.Detail, wantCause) &&
+				strings.Contains(entry.Detail, fmt.Sprintf("free_bytes=%d", wantFree)) &&
+				len(entry.Measurements) == 1 && entry.Measurements[0].Available == wantFree {
+				return
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("capacity log lacks a janitor_unavailable_local_guard row for %q with %d bytes free; log:\n%s", wantCause, wantFree, raw)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
-	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
-		var entry struct {
-			Phase        string                      `json:"phase"`
-			Detail       string                      `json:"detail"`
-			Measurements []reviewCapacityMeasurement `json:"measurements"`
-		}
-		if err := json.Unmarshal([]byte(line), &entry); err != nil {
-			t.Fatalf("capacity log line %q: %v", line, err)
-		}
-		if entry.Phase == "janitor_unavailable_local_guard" && strings.Contains(entry.Detail, wantCause) &&
-			strings.Contains(entry.Detail, fmt.Sprintf("free_bytes=%d", wantFree)) &&
-			len(entry.Measurements) == 1 && entry.Measurements[0].Available == wantFree {
-			return
-		}
-	}
-	t.Fatalf("capacity log has no janitor_unavailable_local_guard row with free_bytes=%d:\n%s", wantFree, raw)
 }

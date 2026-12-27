@@ -228,7 +228,7 @@ func recordReviewCapacity(paths config.Paths, jobID, repo, head, phase, detail s
 
 // No global slot is introduced: existing scheduler/provider limits still govern
 // concurrency. The caller must stop the monitor only after owned cleanup returns.
-func startReviewCapacityMonitor(ctx context.Context, store *db.Store, paths config.Paths, repo, head, jobID string, sourceOnly bool, generation *int64, interval time.Duration, acquireCancelLock func(context.Context) (context.Context, func(), error), checkouts ...string) (context.Context, func() error, error) {
+func startReviewCapacityMonitor(ctx context.Context, store *db.Store, paths config.Paths, repo, head, jobID string, sourceOnly bool, generation *int64, interval time.Duration, checkouts ...string) (context.Context, func() error, error) {
 	if interval <= 0 {
 		interval = reviewCapacityInterval
 	}
@@ -336,7 +336,7 @@ func startReviewCapacityMonitor(ctx context.Context, store *db.Store, paths conf
 				// A dispatch owns only its context. A worker also owns the captured
 				// lifecycle, never a retry that reused this job ID during cleanup.
 				if ownsGeneration {
-					err = errors.Join(err, cancelMonitoredReview(store, jobID, ownedGeneration, err.Error(), func() { cancel(err) }, acquireCancelLock))
+					err = errors.Join(err, cancelMonitoredReview(store, jobID, ownedGeneration, err.Error(), func() { cancel(err) }, nil))
 				} else {
 					cancel(err)
 				}

@@ -11,8 +11,11 @@ timed out after 10m0s`, a `running tests:` list, all goroutines and a package ti
 
 - The 600 seconds tell you which limit fired. They do not tell you whether the code is slow,
   blocked or healthy: all three stop at the same second.
-- On the shared host every observed run of the whole `internal/cli` package took longer than
-  600 seconds (716 s and 805 s when idle, more than 1500 s under load). Pass `-timeout 25m`.
+- In CI, the whole `internal/cli` package takes about 333 s plain and 467 s with `-tags e2e`;
+  on a busy host it can still pass 600 s, so pass `-timeout 25m`.
+- When writing tests, seed homes with the cached schema (`dbtest` / `seedEmptyStore`), never
+  wait out a production timeout, and hide the toolchain (`hideSeatStagingSources`) when staging
+  is not the subject.
 - Start with the `running tests:` list. Run a suspicious test alone and compare its time with
   what you expect. That is the check that decides.
 - A blocked goroutine is not proof of a hang. A parent test waits in `[chan receive]` for its
