@@ -1409,8 +1409,20 @@ func (w jobWorker) run(ctx context.Context, job db.Job) (returnErr error) {
 	removeRelatedTrees()
 	stopKillPending()
 	if readOnlyState != nil {
-		err = errors.Join(err, readOnlyState.cleanup())
+		if cleanupErr := readOnlyState.cleanup(); cleanupErr != nil {
+			writeLine(w.Stdout, "job %s read-only runtime state cleanup failed: %v", job.ID, cleanupErr)
+		}
 		readOnlyStateCleaned = true
+	}
+	// When the result is already stored and only advancement failed because the
+	// run context ended (#3400), queue advance_retry and fall through to the
+	// normal completion path.
+	var advErr workflow.AdvanceError
+	if errors.As(err, &advErr) && runCtx.Err() != nil && errors.Is(advErr.Err, runCtx.Err()) {
+		if markErr := w.handleRunJobError(ctx, job.ID, observedJobLifecycle(job), advErr.Err); markErr != nil {
+			return markErr
+		}
+		err = nil
 	}
 	if err != nil {
 		// Operational-blocker deferral (#532 slice E): a run whose delivery failed on
@@ -1423,24 +1435,6 @@ func (w jobWorker) run(ctx context.Context, job db.Job) (returnErr error) {
 		// byte-identically.
 		if errors.Is(err, workflow.ErrJobDeferred) {
 			writeLine(w.Stdout, "job %s deferred on operational blocker (pre-terminal): %v", job.ID, err)
-			return nil
-		}
-		// When the result is already stored and only advancement failed because
-		// the run context ended (e.g. deadline during group drain, #3400), queue
-		// advance_retry without recording failure diagnostics or a timeout comment.
-		var advErr workflow.AdvanceError
-		if errors.As(err, &advErr) && runCtx.Err() != nil && errors.Is(advErr.Err, runCtx.Err()) {
-			if markErr := w.handleRunJobError(ctx, job.ID, observedJobLifecycle(job), advErr.Err); markErr != nil {
-				return markErr
-			}
-			if clearErr := clearRoleUnavailableOnSuccess(ctx, w.Store, payload.ActingOrgRole, agent.Runtime); clearErr != nil {
-				writeLine(w.Stdout, "job %s org-role quota unavailability clear failed: %v", job.ID, clearErr)
-			}
-			if reconcileErr := engine.ReconcileTerminalDrivingJob(ctx, job.ID); reconcileErr != nil {
-				return reconcileErr
-			}
-			_ = w.postJobResultComment(ctx, job.ID, agent, checkout, nil)
-			writeLine(w.Stdout, "job %s completed (advancement queued for retry: %v)", job.ID, advErr.Err)
 			return nil
 		}
 		var markErr error

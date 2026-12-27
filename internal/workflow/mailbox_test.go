@@ -1521,6 +1521,22 @@ func TestMailboxRunMalformedOutputFailsWhenDeadlineFallsInGroupDrain(t *testing.
 	if len(payload.RawOutputs) != 1 || payload.RawOutputs[0] != "not valid json" {
 		t.Fatalf("RawOutputs = %+v, want [not valid json]", payload.RawOutputs)
 	}
+	if payload.FailureDiagnostics == nil || payload.FailureDiagnostics.Phase != FailurePhaseResultParse {
+		t.Fatalf("FailureDiagnostics = %+v, want phase %q", payload.FailureDiagnostics, FailurePhaseResultParse)
+	}
+	events, err := store.ListJobEvents(ctx, "drain-malformed-shell")
+	if err != nil {
+		t.Fatalf("ListJobEvents: %v", err)
+	}
+	var failedMsg string
+	for _, ev := range events {
+		if ev.Kind == string(JobFailed) {
+			failedMsg = ev.Message
+		}
+	}
+	if !strings.Contains(failedMsg, "context deadline exceeded") || !strings.Contains(failedMsg, "gitmoot_result") {
+		t.Fatalf("failed event = %q, want both context deadline exceeded and parse error", failedMsg)
+	}
 }
 
 func TestMailboxRunMalformedOutputFailsWhenContextEndsBetweenRepairs(t *testing.T) {
