@@ -15,6 +15,7 @@ import (
 	"github.com/gitmoot/gitmoot/internal/db"
 	"github.com/gitmoot/gitmoot/internal/db/dbtest"
 	"github.com/gitmoot/gitmoot/internal/runtime"
+	"github.com/gitmoot/gitmoot/internal/subprocess"
 )
 
 func TestTerminalWriteContextSurvivesRunCancellationAndHasGraceDeadline(t *testing.T) {
@@ -1124,12 +1125,7 @@ func TestMailboxCleanExitVerifiesGroupEmptyAndClearsPGID(t *testing.T) {
 		t.Fatalf("invalid helper pid %q: %v", string(data), err)
 	}
 	t.Cleanup(func() { _ = syscall.Kill(helper, syscall.SIGKILL) })
-	if hasLiveGroupMembers(helper) {
-		// Probe helper directly as well.
-		if err := syscall.Kill(helper, 0); err == nil {
-			t.Fatalf("helper %d survived mailbox clean exit", helper)
-		}
-	}
+	assertHelperGone(t, helper, "mailbox clean exit")
 	stored, err := store.GetJob(ctx, "clean-exit-shell")
 	if err != nil {
 		t.Fatalf("GetJob: %v", err)
@@ -1315,9 +1311,7 @@ func TestMailboxCancelKillsSurvivingHelper(t *testing.T) {
 	case <-time.After(15 * time.Second):
 		t.Fatal("mailbox.Run did not return after cancel")
 	}
-	if hasLiveGroupMembers(helper) {
-		t.Fatalf("helper %d survived mailbox cancellation", helper)
-	}
+	assertHelperGone(t, helper, "mailbox cancellation")
 	stored, err := store.GetJob(context.Background(), "cancel-shell")
 	if err != nil {
 		t.Fatalf("GetJob: %v", err)
@@ -1328,5 +1322,22 @@ func TestMailboxCancelKillsSurvivingHelper(t *testing.T) {
 	}
 	if payload.RuntimePGID != 0 {
 		t.Fatalf("RuntimePGID = %d after verified-empty cancel, want 0", payload.RuntimePGID)
+	}
+}
+
+// assertHelperGone fails when pid is still running. An orphan killed a moment ago
+// may stay visible as a zombie until init reaps it, which counts as gone.
+func assertHelperGone(t *testing.T, pid int, label string) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		fields, err := subprocess.ProcStatFields("/proc", pid)
+		if err != nil || len(fields) == 0 || fields[0] == "Z" || fields[0] == "X" {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("helper %d survived %s", pid, label)
+		}
+		time.Sleep(25 * time.Millisecond)
 	}
 }

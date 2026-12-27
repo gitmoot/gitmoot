@@ -11,13 +11,13 @@ import (
 	"time"
 )
 
-// groupKillGrace is how long a cancelled process group gets to exit after
-// SIGTERM before the remaining processes are SIGKILLed.
+// groupKillGrace is how long the main process of a cancelled group gets to exit
+// after SIGTERM before it is SIGKILLed. Once it is gone, waitGroup ends the rest.
 const groupKillGrace = 10 * time.Second
 
-// GroupRunner runs commands in their own process group and, on context
-// cancellation, signals the WHOLE group (SIGTERM, then SIGKILL after a grace
-// period). Plain exec.CommandContext only kills the immediate child, which
+// GroupRunner runs commands in their own process group. On context cancellation
+// it signals the WHOLE group (SIGTERM, then SIGKILL after a grace period), and on
+// Linux it also kills what is left of the group after a normal end. Plain exec.CommandContext only kills the immediate child, which
 // orphans grandchildren — runtime CLIs like codex/claude spawn helpers that
 // must die with the job. Used by the runtime adapters; short-lived tool calls
 // (gh, git) keep the plain ExecRunner. A child that deliberately calls setsid
@@ -177,11 +177,5 @@ func newGroupCmd(ctx context.Context, dir string, command string, args []string,
 // startAndWaitGroup runs cmd and SIGKILLs whatever is left of its process group
 // once its main process has ended, however it ended (#1361).
 func startAndWaitGroup(ctx context.Context, cmd *exec.Cmd, onPID PIDCallback) error {
-	if err := cmd.Start(); err != nil {
-		return err
-	}
-	if onPID != nil {
-		onPID(cmd.Process.Pid)
-	}
-	return waitGroup(ctx, cmd)
+	return startThen(cmd, onPID, func() error { return waitGroup(ctx, cmd) })
 }

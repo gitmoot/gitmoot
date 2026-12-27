@@ -4,26 +4,19 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/gitmoot/gitmoot/internal/subprocess"
 )
 
 // RuntimeProcessGroupID returns the process group recorded for pid from Linux
 // /proc. It is observation-only in Slice C; group killing belongs to Slice D.
 func RuntimeProcessGroupID(pid int) int {
-	data, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "stat"))
-	if err != nil {
-		return 0
-	}
-	closeParen := strings.LastIndexByte(string(data), ')')
-	if closeParen < 0 {
-		return 0
-	}
-	fields := strings.Fields(string(data[closeParen+1:]))
-	if len(fields) <= 2 {
+	fields, err := subprocess.ProcStatFields("/proc", pid)
+	if err != nil || len(fields) <= 2 {
 		return 0
 	}
 	pgid, _ := strconv.Atoi(fields[2])
@@ -71,18 +64,11 @@ func runtimeProcessLiveness(pid int, identity, procRoot string) (live bool, know
 }
 
 func runtimeProcessIdentity(pid int, procRoot string) (string, error) {
-	data, err := os.ReadFile(filepath.Join(procRoot, strconv.Itoa(pid), "stat"))
+	fields, err := subprocess.ProcStatFields(procRoot, pid)
 	if err != nil {
 		return "", err
 	}
-	// /proc/<pid>/stat's second field is parenthesized comm and may contain
-	// spaces or ')' characters. Split after its final ')' so fields[0] is field
-	// 3 (state); starttime is field 22, therefore fields[19].
-	closeParen := strings.LastIndexByte(string(data), ')')
-	if closeParen < 0 {
-		return "", errors.New("process stat missing command terminator")
-	}
-	fields := strings.Fields(string(data[closeParen+1:]))
+	// starttime is field 22 of proc(5).
 	if len(fields) <= 19 {
 		return "", errors.New("process stat missing starttime")
 	}
@@ -95,12 +81,12 @@ func runtimeProcessIdentity(pid int, procRoot string) (string, error) {
 
 const runtimeGroupSettleWait = 200 * time.Millisecond
 
-// VerifyRuntimeGroupEmpty checks whether the recorded runtime process group has
+// verifyRuntimeGroupEmpty checks whether the recorded runtime process group has
 // no live members left. It requires runtimePID == runtimePGID (so the recorded
 // process was a dedicated process-group leader) and never treats the current
 // process's own group as a runtime group. On the common empty-group path this
 // does a single kill(-pgid, 0) syscall returning ESRCH.
-func VerifyRuntimeGroupEmpty(runtimePID, runtimePGID int, recordedIdentity string) (empty bool, reason string) {
+func verifyRuntimeGroupEmpty(runtimePID, runtimePGID int, recordedIdentity string) (empty bool, reason string) {
 	if runtimePGID <= 0 || runtimePID != runtimePGID || runtimePGID == syscall.Getpgrp() {
 		return true, ""
 	}
@@ -110,7 +96,7 @@ func VerifyRuntimeGroupEmpty(runtimePID, runtimePGID int, recordedIdentity strin
 	}
 	deadline := time.Now().Add(runtimeGroupSettleWait)
 	for time.Now().Before(deadline) {
-		if !hasLiveGroupMembers(runtimePGID) {
+		if !subprocess.GroupHasLiveMembers(runtimePGID) {
 			return true, ""
 		}
 		time.Sleep(10 * time.Millisecond)
@@ -119,7 +105,7 @@ func VerifyRuntimeGroupEmpty(runtimePID, runtimePGID int, recordedIdentity strin
 			return true, ""
 		}
 	}
-	if !hasLiveGroupMembers(runtimePGID) {
+	if !subprocess.GroupHasLiveMembers(runtimePGID) {
 		return true, ""
 	}
 	recordedIdentity = strings.TrimSpace(recordedIdentity)
@@ -131,38 +117,4 @@ func VerifyRuntimeGroupEmpty(runtimePID, runtimePGID int, recordedIdentity strin
 	}
 	return false, fmt.Sprintf("runtime process group %d still has live members after delivery (pid=%d, recorded_starttime=%q, current_leader_starttime=%q, probe=%v); retaining runtime_pgid",
 		runtimePGID, runtimePID, recordedIdentity, currentIdentity, probeErr)
-}
-
-func hasLiveGroupMembers(pgid int) bool {
-	entries, err := os.ReadDir("/proc")
-	if err != nil {
-		// Cannot inspect /proc; fail closed on the non-ESRCH kill(-pgid, 0).
-		return true
-	}
-	for _, entry := range entries {
-		pid, err := strconv.Atoi(entry.Name())
-		if err != nil || pid <= 0 {
-			continue
-		}
-		data, err := os.ReadFile(filepath.Join("/proc", entry.Name(), "stat"))
-		if err != nil {
-			continue
-		}
-		closeParen := strings.LastIndexByte(string(data), ')')
-		if closeParen < 0 {
-			continue
-		}
-		fields := strings.Fields(string(data[closeParen+1:]))
-		if len(fields) <= 2 {
-			continue
-		}
-		if fields[0] == "Z" || fields[0] == "X" {
-			continue
-		}
-		memberPGID, err := strconv.Atoi(fields[2])
-		if err == nil && memberPGID == pgid {
-			return true
-		}
-	}
-	return false
 }

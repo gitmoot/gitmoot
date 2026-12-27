@@ -1889,7 +1889,7 @@ func (m Mailbox) clearRuntimeIdentity(ctx context.Context, jobID string, payload
 	if payload == nil || payload.RuntimePID <= 0 {
 		return
 	}
-	empty, reason := VerifyRuntimeGroupEmpty(payload.RuntimePID, payload.RuntimePGID, payload.RuntimePIDStartTime)
+	empty, reason := verifyRuntimeGroupEmpty(payload.RuntimePID, payload.RuntimePGID, payload.RuntimePIDStartTime)
 	payload.RuntimePID = 0
 	payload.RuntimePIDStartTime = ""
 	if empty {

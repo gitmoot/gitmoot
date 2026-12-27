@@ -69,21 +69,12 @@ func (r CuratedGroupRunner) run(ctx context.Context, dir string, extraEnv []stri
 	env = append(env, r.BaseEnv...)
 	env = append(env, extraEnv...)
 	if out != nil {
-		if onPID != nil {
-			return runCuratedGroupStreamWithPID(ctx, dir, env, out, r.Credential, onPID, command, args...)
-		}
-		return runCuratedGroupStream(ctx, dir, env, out, r.Credential, command, args...)
+		return runCuratedGroupStream(ctx, dir, env, out, r.Credential, onPID, command, args...)
 	}
 	if r.MaxOutputBytes > 0 {
-		if onPID != nil {
-			return runCuratedGroupBoundedWithPID(ctx, dir, env, r.MaxOutputBytes, r.Credential, onPID, command, args...)
-		}
-		return runCuratedGroupBounded(ctx, dir, env, r.MaxOutputBytes, r.Credential, command, args...)
+		return runCuratedGroupBounded(ctx, dir, env, r.MaxOutputBytes, r.Credential, onPID, command, args...)
 	}
-	if onPID != nil {
-		return runCuratedGroupWithPID(ctx, dir, env, r.Credential, onPID, command, args...)
-	}
-	return runCuratedGroup(ctx, dir, env, r.Credential, command, args...)
+	return runCuratedGroup(ctx, dir, env, r.Credential, onPID, command, args...)
 }
 
 func (r CuratedGroupRunner) prepareScratch() error {
@@ -112,11 +103,7 @@ func (r CuratedGroupRunner) cleanupScratch() {
 	}
 }
 
-func runCuratedGroup(ctx context.Context, dir string, env []string, credential *syscall.Credential, command string, args ...string) (Result, error) {
-	return runCuratedGroupWithPID(ctx, dir, env, credential, nil, command, args...)
-}
-
-func runCuratedGroupWithPID(ctx context.Context, dir string, env []string, credential *syscall.Credential, onPID PIDCallback, command string, args ...string) (Result, error) {
+func runCuratedGroup(ctx context.Context, dir string, env []string, credential *syscall.Credential, onPID PIDCallback, command string, args ...string) (Result, error) {
 	cmd := newGroupCmd(ctx, dir, command, args, credential)
 	cmd.Env = env
 	var stdout, stderr bytes.Buffer
@@ -127,11 +114,7 @@ func runCuratedGroupWithPID(ctx context.Context, dir string, env []string, crede
 	return Result{Command: command, Args: args, Stdout: stdoutText(), Stderr: stderr.String()}, err
 }
 
-func runCuratedGroupBounded(ctx context.Context, dir string, env []string, maxOutputBytes int, credential *syscall.Credential, command string, args ...string) (Result, error) {
-	return runCuratedGroupBoundedWithPID(ctx, dir, env, maxOutputBytes, credential, nil, command, args...)
-}
-
-func runCuratedGroupBoundedWithPID(ctx context.Context, dir string, env []string, maxOutputBytes int, credential *syscall.Credential, onPID PIDCallback, command string, args ...string) (Result, error) {
+func runCuratedGroupBounded(ctx context.Context, dir string, env []string, maxOutputBytes int, credential *syscall.Credential, onPID PIDCallback, command string, args ...string) (Result, error) {
 	cmd := newGroupCmd(ctx, dir, command, args, credential)
 	cmd.Env = env
 	stdout := tailBuffer{max: maxOutputBytes}
@@ -143,13 +126,9 @@ func runCuratedGroupBoundedWithPID(ctx context.Context, dir string, env []string
 	return Result{Command: command, Args: args, Stdout: stdoutText(), Stderr: stderr.String()}, err
 }
 
-func runCuratedGroupStream(ctx context.Context, dir string, env []string, out io.Writer, credential *syscall.Credential, command string, args ...string) (Result, error) {
-	return runCuratedGroupStreamWithPID(ctx, dir, env, out, credential, nil, command, args...)
-}
-
-func runCuratedGroupStreamWithPID(ctx context.Context, dir string, env []string, out io.Writer, credential *syscall.Credential, onPID PIDCallback, command string, args ...string) (Result, error) {
+func runCuratedGroupStream(ctx context.Context, dir string, env []string, out io.Writer, credential *syscall.Credential, onPID PIDCallback, command string, args ...string) (Result, error) {
 	if out == nil {
-		return runCuratedGroupWithPID(ctx, dir, env, credential, onPID, command, args...)
+		return runCuratedGroup(ctx, dir, env, credential, onPID, command, args...)
 	}
 	cmd := newGroupCmd(ctx, dir, command, args, credential)
 	cmd.Env = env

@@ -230,3 +230,37 @@ func TestGroupRunnerRunStreamCleanExitKillsSurvivingHelper(t *testing.T) {
 	helper := waitForHelperPID(t, pidFile)
 	assertProcessGone(t, helper, "RunStream clean exit")
 }
+
+// A wrapper script may send its output through a background filter. What the
+// filter still holds when the main process ends must reach the caller (#1361).
+func TestGroupRunnerKeepsOutputOfABackgroundFilter(t *testing.T) {
+	fifo := filepath.Join(t.TempDir(), "f")
+	result, err := GroupRunner{}.Run(context.Background(), "", "sh", "-c",
+		"mkfifo "+fifo+"; (sleep 0.3; cat) <"+fifo+" & exec >"+fifo+"; echo through-the-filter")
+	if err != nil {
+		t.Fatalf("GroupRunner.Run: %v", err)
+	}
+	if strings.TrimSpace(result.Stdout) != "through-the-filter" {
+		t.Fatalf("stdout = %q, the filter was killed before it wrote", result.Stdout)
+	}
+}
+
+func TestGroupRunnerCancelLetsAChildCleanUp(t *testing.T) {
+	dir := t.TempDir()
+	ready, cleaned := filepath.Join(dir, "ready"), filepath.Join(dir, "cleaned")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+			if _, err := os.Stat(ready); err == nil {
+				break
+			}
+		}
+		cancel()
+	}()
+	_, _ = GroupRunner{}.Run(ctx, "", "sh", "-c",
+		`sh -c 'trap "sleep 0.3; echo x >`+cleaned+`; exit 0" TERM; echo x >`+ready+`; while :; do sleep 0.05; done'; echo after`)
+	if _, err := os.Stat(cleaned); err != nil {
+		t.Fatalf("the child was killed while it handled SIGTERM: %v", err)
+	}
+}

@@ -417,8 +417,8 @@ func RunStreamWithPID(ctx context.Context, dir string, out io.Writer, onPID PIDC
 // two pipes interleave safely) plus the buffered captures onto cmd, runs it, and
 // returns the same buffered Result Run/GroupRunner.Run produce. The cmd's run
 // strategy (plain context-cancel vs process-group) is the caller's choice:
-// RunStream passes a plain cmd; GroupRunner.RunStream wires the group
-// cancel/sweep first. The returned Result is byte-identical to the
+// RunStream passes a plain cmd; the group runners pass startAndWaitGroup to
+// runStreamingCmdWithStarter. The returned Result is byte-identical to the
 // non-streaming runners' Result, so the tee never changes result capture. A
 // stdout retention on ctx (WithStdoutRetention) narrows only the buffered
 // Result.Stdout; the tee still receives every byte.
@@ -519,11 +519,15 @@ func RunEnvWithPID(ctx context.Context, dir string, extraEnv []string, onPID PID
 }
 
 func startAndWait(cmd *exec.Cmd, onPID PIDCallback) error {
+	return startThen(cmd, onPID, cmd.Wait)
+}
+
+func startThen(cmd *exec.Cmd, onPID PIDCallback, wait func() error) error {
 	if err := cmd.Start(); err != nil {
 		return err
 	}
 	if onPID != nil {
 		onPID(cmd.Process.Pid)
 	}
-	return cmd.Wait()
+	return wait()
 }
