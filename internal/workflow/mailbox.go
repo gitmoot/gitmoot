@@ -1328,11 +1328,6 @@ func (m Mailbox) run(ctx context.Context, jobID string, agent runtime.Agent, ada
 	// re-asked. A clean parse always wins and carries no marker; the close is
 	// only tried after the clean path failed on the whole output.
 	result, resultRepair, parseErr := extractAgentResultForActionAllowingRepair(firstRaw, job.Type)
-	if parseErr == nil {
-		if err := m.recordResultRepair(ctx, job.ID, &payload, resultRepair); err != nil {
-			return AgentResult{}, err
-		}
-	}
 	if parseErr != nil {
 		// The agent may have delivered useful work but omitted the required
 		// gitmoot_result envelope. Re-ask with the repair prompt up to
@@ -1407,11 +1402,6 @@ func (m Mailbox) run(ctx context.Context, jobID string, agent runtime.Agent, ada
 			// attempted only before the loop would have recovered NONE of them.
 			result, resultRepair, parseErr = extractAgentResultForActionAllowingRepair(repairRaw, job.Type)
 			if parseErr == nil {
-				// A clean parse here CLEARS a marker an earlier attempt set: the
-				// marker describes the accepted parse, not the job.
-				if err := m.recordResultRepair(ctx, job.ID, &payload, resultRepair); err != nil {
-					return AgentResult{}, err
-				}
 				break
 			}
 			if err := m.modifyPayload(ctx, job.ID, func(p *JobPayload) { p.applyRunFields(payload) }); err != nil {
@@ -1441,14 +1431,23 @@ func (m Mailbox) run(ctx context.Context, jobID string, agent runtime.Agent, ada
 		}
 	}
 
-	if err := m.ensureRunning(ctx, job.ID); err != nil {
+	// Delivery succeeded with a valid result; detach settlement from the run
+	// deadline (#3400). ensureRunning and the CAS in finishWithPayload still
+	// keep an operator cancel in the store from turning into succeeded.
+	settleCtx, cancelSettle := terminalWriteContext(ctx)
+	defer cancelSettle()
+
+	if err := m.ensureRunning(settleCtx, job.ID); err != nil {
+		return AgentResult{}, err
+	}
+	if err := m.recordResultRepair(settleCtx, job.ID, &payload, resultRepair); err != nil {
 		return AgentResult{}, err
 	}
 	// #2316: a remote review exists to run the checks the local seat cannot.
 	// When its own report says they did not run, record what it is: static.
 	if execBackend == execbackend.Remote && strings.EqualFold(strings.TrimSpace(job.Type), "review") {
 		if reason, clamped := ApplyRemoteChecksEvidenceCeiling(&result); clamped {
-			_ = m.addEvent(ctx, job.ID, RemoteChecksEvidenceClampedEvent, fmt.Sprintf(
+			_ = m.addEvent(settleCtx, job.ID, RemoteChecksEvidenceClampedEvent, fmt.Sprintf(
 				"declared %s evidence was recorded as %s: %s", EvidenceExecuted, EvidenceStaticOnly, reason))
 		}
 	}
@@ -1467,11 +1466,11 @@ func (m Mailbox) run(ctx context.Context, jobID string, agent runtime.Agent, ada
 	if len(mandatoryFailed) > 0 {
 		payload.ResultChecks = mandatoryFailed
 		summary := SummarizeResultChecks(mandatoryFailed)
-		_ = m.addEvent(ctx, job.ID, ResultChecksFailedEventKind, summary)
-		if err := m.modifyPayload(ctx, job.ID, func(p *JobPayload) { p.applyRunFields(payload) }); err != nil {
+		_ = m.addEvent(settleCtx, job.ID, ResultChecksFailedEventKind, summary)
+		if err := m.modifyPayload(settleCtx, job.ID, func(p *JobPayload) { p.applyRunFields(payload) }); err != nil {
 			return AgentResult{}, err
 		}
-		if err := m.fail(ctx, job.ID, "result checks failed: "+summary); err != nil {
+		if err := m.fail(settleCtx, job.ID, "result checks failed: "+summary); err != nil {
 			return AgentResult{}, err
 		}
 		return AgentResult{}, &ResultChecksError{Failed: mandatoryFailed}
@@ -1489,7 +1488,7 @@ func (m Mailbox) run(ctx context.Context, jobID string, agent runtime.Agent, ada
 			// Surface in `gitmoot job events`/`job show`. Best-effort in block mode
 			// (the fail path below is authoritative); required in warn mode so the
 			// failure is visible, hence the error is returned there.
-			if err := m.addEvent(ctx, job.ID, ResultChecksFailedEventKind, summary); err != nil && mode != ResultChecksBlock {
+			if err := m.addEvent(settleCtx, job.ID, ResultChecksFailedEventKind, summary); err != nil && mode != ResultChecksBlock {
 				return AgentResult{}, err
 			}
 			// Feed-forward stub (#526): persist the failures so the
@@ -1499,15 +1498,15 @@ func (m Mailbox) run(ctx context.Context, jobID string, agent runtime.Agent, ada
 			if rootID == "" {
 				rootID = job.ID
 			}
-			_ = m.store.RecordResultCheckFailures(ctx, job.ID, rootID, job.Type, toDBResultCheckFailures(failed))
+			_ = m.store.RecordResultCheckFailures(settleCtx, job.ID, rootID, job.Type, toDBResultCheckFailures(failed))
 			if mode == ResultChecksBlock {
 				// Persist the payload (carrying ResultChecks + Result) BEFORE failing so
 				// the job-detail surface shows exactly which checks failed, then map the
 				// audit failure onto the terminal contract-violation path via m.fail.
-				if err := m.modifyPayload(ctx, job.ID, func(p *JobPayload) { p.applyRunFields(payload) }); err != nil {
+				if err := m.modifyPayload(settleCtx, job.ID, func(p *JobPayload) { p.applyRunFields(payload) }); err != nil {
 					return AgentResult{}, err
 				}
-				if err := m.fail(ctx, job.ID, "result checks failed: "+summary); err != nil {
+				if err := m.fail(settleCtx, job.ID, "result checks failed: "+summary); err != nil {
 					return AgentResult{}, err
 				}
 				return AgentResult{}, &ResultChecksError{Failed: failed}
@@ -1516,11 +1515,17 @@ func (m Mailbox) run(ctx context.Context, jobID string, agent runtime.Agent, ada
 	}
 	// #2799: last, after every check that can fail the job, because the round
 	// cap files its follow-up issues as part of stamping and a failed job must
-	// not have filed any.
-	m.stampReviewRoundCap(ctx, job, &payload)
+	// not have filed any. Keep the live run context while it has not expired so
+	// GitHub issue filing is not capped at 30 s; fall back to settleCtx only
+	// when the run deadline already passed during group drain.
+	roundCapCtx := ctx
+	if roundCapCtx.Err() != nil {
+		roundCapCtx = settleCtx
+	}
+	m.stampReviewRoundCap(roundCapCtx, job, &payload)
 	state := stateForDecision(result.Decision)
 	message := fmt.Sprintf("job %s", state)
-	if err := m.finishWithPayload(ctx, job.ID, state, message, payload); err != nil {
+	if err := m.finishWithPayload(settleCtx, job.ID, state, message, payload); err != nil {
 		return AgentResult{}, &ResultNotRecordedError{
 			JobID: job.ID, Generation: job.LifecycleGeneration, State: state, Message: message, Payload: payload, Err: err,
 		}
@@ -1631,6 +1636,10 @@ func (m Mailbox) deliver(ctx context.Context, adapter DeliveryAdapter, agent run
 		// (#3070), so a review fallback names what failed without guessing.
 		err = DeliveryError{Err: err, Model: strings.TrimSpace(result.RequestedModel)}
 	}
+	// Detach post-delivery writes from the run deadline (#3400): GroupRunner
+	// returns a finished result even when the deadline fell during the group drain.
+	settleCtx, cancelSettle := terminalWriteContext(ctx)
+	defer cancelSettle()
 	// Record the model the adapter actually executed with on successful delivery
 	// (#3089) so metrics and jobs.model reflect real execution evidence rather
 	// than a stale enqueue-time default or a model-less runtime like shell.
@@ -1644,8 +1653,8 @@ func (m Mailbox) deliver(ctx context.Context, adapter DeliveryAdapter, agent run
 	// reaper cancel legitimate post-delivery work.
 	if err == nil && payload.RuntimePID > 0 {
 		executedModel := payload.ExecutedModel
-		m.clearRuntimeIdentity(ctx, job.ID, payload)
-		if saveErr := m.modifyPayload(ctx, job.ID, func(p *JobPayload) {
+		m.clearRuntimeIdentity(settleCtx, job.ID, payload)
+		if saveErr := m.modifyPayload(settleCtx, job.ID, func(p *JobPayload) {
 			p.ExecutedModel = executedModel
 			p.RuntimePID = 0
 			p.RuntimePIDStartTime = ""
@@ -1668,7 +1677,7 @@ func (m Mailbox) deliver(ctx context.Context, adapter DeliveryAdapter, agent run
 		if provider != "" {
 			message = "successful OMP delivery verified upstream provider"
 		}
-		if eventErr := m.store.AddJobEvent(ctx, db.JobEvent{
+		if eventErr := m.store.AddJobEvent(settleCtx, db.JobEvent{
 			JobID: job.ID, Kind: ompProviderVerifiedEventKind, Message: message,
 			Runtime: runtime.OmpRuntime, Provider: provider,
 		}); eventErr != nil {
@@ -1683,12 +1692,6 @@ func (m Mailbox) deliver(ctx context.Context, adapter DeliveryAdapter, agent run
 	// adapters return whatever usage their partial output proved before exit.
 	// Usage accounting must never fail a delivery, so every write error here is
 	// swallowed.
-	usageCtx := ctx
-	if err != nil {
-		var cancel context.CancelFunc
-		usageCtx, cancel = terminalWriteContext(ctx)
-		defer cancel()
-	}
 	usage := db.JobUsage{
 		InputTokens:      result.InputTokens,
 		OutputTokens:     result.OutputTokens,
@@ -1699,7 +1702,7 @@ func (m Mailbox) deliver(ctx context.Context, adapter DeliveryAdapter, agent run
 	// (e.g. the shell runtime) or a delta that resolved to 0 leave the columns at
 	// their 0 default rather than taking a no-op write.
 	if usage.InputTokens > 0 || usage.OutputTokens > 0 || usage.CacheReadTokens > 0 || usage.CacheWriteTokens > 0 {
-		_ = m.store.UpdateJobUsage(usageCtx, job.ID, usage)
+		_ = m.store.UpdateJobUsage(settleCtx, job.ID, usage)
 	}
 	diag := failureDiagnosticsFromSession(result.SessionDiag)
 	if strings.TrimSpace(result.Summary) != "" {
@@ -1733,8 +1736,10 @@ func (m Mailbox) persistRefreshedRuntimeRef(ctx context.Context, jobID string, a
 	if refreshedRef == "" || refreshedRef == agent.RuntimeRef {
 		return
 	}
-	_ = m.store.UpdateAgentRuntimeRef(ctx, agent.Name, refreshedRef)
-	_ = m.addEvent(ctx, jobID, "session_refresh_retry", fmt.Sprintf("re-pinned agent %q to fresh runtime session after dead-session self-heal", agent.Name))
+	writeCtx, cancel := terminalWriteContext(ctx)
+	defer cancel()
+	_ = m.store.UpdateAgentRuntimeRef(writeCtx, agent.Name, refreshedRef)
+	_ = m.addEvent(writeCtx, jobID, "session_refresh_retry", fmt.Sprintf("re-pinned agent %q to fresh runtime session after dead-session self-heal", agent.Name))
 }
 
 func (m Mailbox) finish(ctx context.Context, jobID string, state JobState, message string) error {

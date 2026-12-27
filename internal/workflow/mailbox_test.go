@@ -1341,3 +1341,131 @@ func assertHelperGone(t *testing.T, pid int, label string) {
 		time.Sleep(25 * time.Millisecond)
 	}
 }
+
+func TestMailboxRunSettlesAfterDeadlineDuringGroupDrain(t *testing.T) {
+	ctx := context.Background()
+	store := openTestStore(t)
+	mailbox := Mailbox{store: store}
+	if _, err := mailbox.Enqueue(ctx, JobRequest{
+		ID: "drain-deadline-shell", Agent: "worker", Action: "ask", Repo: "gitmoot/gitmoot",
+	}); err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+	pidFile := filepath.Join(t.TempDir(), "helper.pid")
+	const validResult = `{"gitmoot_result":{"decision":"approved","summary":"finished before drain deadline","findings":[],"changes_made":[],"tests_run":[],"needs":[]}}`
+	agent := runtime.Agent{
+		Name:       "worker",
+		Role:       "reviewer",
+		Runtime:    runtime.ShellRuntime,
+		RuntimeRef: `sleep 60 >/dev/null 2>&1 & echo $! > ` + pidFile + `; printf '%s' '` + validResult + `'`,
+		RepoScope:  "gitmoot/gitmoot",
+	}
+	runCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+	defer cancel()
+
+	result, err := mailbox.Run(runCtx, "drain-deadline-shell", agent, runtime.ShellAdapter{})
+	if err != nil {
+		t.Fatalf("mailbox.Run: %v", err)
+	}
+	if result.Decision != "approved" {
+		t.Fatalf("result.Decision = %q, want approved", result.Decision)
+	}
+	if !errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+		t.Fatalf("runCtx.Err() = %v, want context.DeadlineExceeded during group drain", runCtx.Err())
+	}
+	data, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatalf("read helper pid: %v", err)
+	}
+	helper, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil || helper <= 0 {
+		t.Fatalf("invalid helper pid %q: %v", string(data), err)
+	}
+	t.Cleanup(func() { _ = syscall.Kill(helper, syscall.SIGKILL) })
+	assertHelperGone(t, helper, "deadline during group drain")
+
+	stored, err := store.GetJob(ctx, "drain-deadline-shell")
+	if err != nil {
+		t.Fatalf("GetJob: %v", err)
+	}
+	if stored.State != string(JobSucceeded) {
+		t.Fatalf("state = %q, want succeeded", stored.State)
+	}
+	payload, err := ParseJobPayload(stored.Payload)
+	if err != nil {
+		t.Fatalf("ParseJobPayload: %v", err)
+	}
+	if payload.RuntimePID != 0 || payload.RuntimePGID != 0 {
+		t.Fatalf("runtime identity not cleared: pid=%d pgid=%d", payload.RuntimePID, payload.RuntimePGID)
+	}
+	if payload.Result == nil || payload.Result.Decision != "approved" {
+		t.Fatalf("stored result = %+v, want approved", payload.Result)
+	}
+}
+
+func TestMailboxRunOperatorCancelDuringGroupDrainStaysCancelled(t *testing.T) {
+	ctx := context.Background()
+	store := openTestStore(t)
+	mailbox := Mailbox{store: store}
+	if _, err := mailbox.Enqueue(ctx, JobRequest{
+		ID: "drain-cancel-shell", Agent: "worker", Action: "ask", Repo: "gitmoot/gitmoot",
+	}); err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+	pidFile := filepath.Join(t.TempDir(), "helper.pid")
+	const validResult = `{"gitmoot_result":{"decision":"approved","summary":"finished before operator cancel","findings":[],"changes_made":[],"tests_run":[],"needs":[]}}`
+	agent := runtime.Agent{
+		Name:       "worker",
+		Role:       "reviewer",
+		Runtime:    runtime.ShellRuntime,
+		RuntimeRef: `sleep 60 >/dev/null 2>&1 & echo $! > ` + pidFile + `; printf '%s' '` + validResult + `'`,
+		RepoScope:  "gitmoot/gitmoot",
+	}
+	runCtx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := mailbox.Run(runCtx, "drain-cancel-shell", agent, runtime.ShellAdapter{})
+		done <- err
+	}()
+	var helper int
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if data, err := os.ReadFile(pidFile); err == nil {
+			if pid, err := strconv.Atoi(strings.TrimSpace(string(data))); err == nil && pid > 0 {
+				helper = pid
+				break
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if helper == 0 {
+		t.Fatal("helper pid never appeared")
+	}
+	t.Cleanup(func() { _ = syscall.Kill(helper, syscall.SIGKILL) })
+	// Let the main shell exit and enter GroupRunner's 2s drain before cancelling.
+	time.Sleep(300 * time.Millisecond)
+	if err := store.UpdateJobState(ctx, "drain-cancel-shell", string(JobCancelled)); err != nil {
+		t.Fatalf("UpdateJobState: %v", err)
+	}
+	cancelRun()
+
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("mailbox.Run succeeded despite operator cancellation during drain")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("mailbox.Run did not return after operator cancel")
+	}
+	assertHelperGone(t, helper, "operator cancel during group drain")
+
+	stored, err := store.GetJob(ctx, "drain-cancel-shell")
+	if err != nil {
+		t.Fatalf("GetJob: %v", err)
+	}
+	if stored.State != string(JobCancelled) {
+		t.Fatalf("state = %q, want cancelled", stored.State)
+	}
+}
