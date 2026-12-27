@@ -4,8 +4,11 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -1089,5 +1092,241 @@ func TestUnmarshalPayloadIgnoresRetiredCockpitKeys(t *testing.T) {
 	}
 	if strings.Contains(fresh, "cockpit") {
 		t.Fatalf("a freshly built payload still emits a cockpit key: %s", fresh)
+	}
+}
+
+func TestMailboxCleanExitVerifiesGroupEmptyAndClearsPGID(t *testing.T) {
+	ctx := context.Background()
+	store := openTestStore(t)
+	mailbox := Mailbox{store: store}
+	if _, err := mailbox.Enqueue(ctx, JobRequest{
+		ID: "clean-exit-shell", Agent: "worker", Action: "ask", Repo: "gitmoot/gitmoot",
+	}); err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+	pidFile := filepath.Join(t.TempDir(), "helper.pid")
+	agent := runtime.Agent{
+		Name:       "worker",
+		Role:       "implementer",
+		Runtime:    runtime.ShellRuntime,
+		RuntimeRef: `sleep 300 >/dev/null 2>&1 & echo $! > ` + pidFile + `; printf '%s' '{"gitmoot_result":{"decision":"implemented","summary":"done","findings":[],"changes_made":[],"tests_run":[],"needs":[]}}'`,
+		RepoScope:  "gitmoot/gitmoot",
+	}
+	if _, err := mailbox.Run(ctx, "clean-exit-shell", agent, runtime.ShellAdapter{}); err != nil {
+		t.Fatalf("mailbox.Run: %v", err)
+	}
+	data, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatalf("read helper pid: %v", err)
+	}
+	helper, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil || helper <= 0 {
+		t.Fatalf("invalid helper pid %q: %v", string(data), err)
+	}
+	t.Cleanup(func() { _ = syscall.Kill(helper, syscall.SIGKILL) })
+	if hasLiveGroupMembers(helper) {
+		// Probe helper directly as well.
+		if err := syscall.Kill(helper, 0); err == nil {
+			t.Fatalf("helper %d survived mailbox clean exit", helper)
+		}
+	}
+	stored, err := store.GetJob(ctx, "clean-exit-shell")
+	if err != nil {
+		t.Fatalf("GetJob: %v", err)
+	}
+	payload, err := ParseJobPayload(stored.Payload)
+	if err != nil {
+		t.Fatalf("ParseJobPayload: %v", err)
+	}
+	if payload.RuntimePGID != 0 {
+		t.Fatalf("RuntimePGID = %d after verified-empty clean exit, want 0", payload.RuntimePGID)
+	}
+	events, err := store.ListJobEvents(ctx, "clean-exit-shell")
+	if err != nil {
+		t.Fatalf("ListJobEvents: %v", err)
+	}
+	for _, ev := range events {
+		if ev.Kind == runtimeGroupNotEmptyEventKind {
+			t.Fatalf("unexpected %s event on clean exit: %s", runtimeGroupNotEmptyEventKind, ev.Message)
+		}
+	}
+}
+
+type leakingGroupDelivery struct {
+	t         *testing.T
+	returnErr error
+	pgid      int
+}
+
+func (d *leakingGroupDelivery) Deliver(_ context.Context, _ runtime.Agent, job runtime.Job) (runtime.Result, error) {
+	pidFile := filepath.Join(d.t.TempDir(), "helper.pid")
+	cmd := exec.Command("sh", "-c", "sleep 300 >/dev/null 2>&1 & echo $! > "+pidFile)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		return runtime.Result{}, err
+	}
+	d.pgid = cmd.Process.Pid
+	d.t.Cleanup(func() { _ = syscall.Kill(-d.pgid, syscall.SIGKILL) })
+	if job.OnPID != nil {
+		job.OnPID(d.pgid)
+	}
+	if err := cmd.Wait(); err != nil {
+		return runtime.Result{}, err
+	}
+	// Ensure helper PID is written and alive before returning.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if data, err := os.ReadFile(pidFile); err == nil && strings.TrimSpace(string(data)) != "" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if d.returnErr != nil {
+		return runtime.Result{}, d.returnErr
+	}
+	const raw = `{"gitmoot_result":{"decision":"implemented","summary":"done","findings":[],"changes_made":[],"tests_run":[],"needs":[]}}`
+	return runtime.Result{
+		Raw:     raw,
+		Summary: raw,
+	}, nil
+}
+
+func TestMailboxRetainsPGIDAndEmitsEventWhenGroupNotEmptyOnCleanExit(t *testing.T) {
+	ctx := context.Background()
+	store := openTestStore(t)
+	mailbox := Mailbox{store: store}
+	if _, err := mailbox.Enqueue(ctx, JobRequest{
+		ID: "leak-clean-exit", Agent: "worker", Action: "ask", Repo: "gitmoot/gitmoot",
+	}); err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+	adapter := &leakingGroupDelivery{t: t}
+	agent := runtime.Agent{Name: "worker", Runtime: runtime.OmpRuntime, RuntimeRef: "fresh:leak-clean-exit"}
+	if _, err := mailbox.Run(ctx, "leak-clean-exit", agent, adapter); err != nil {
+		t.Fatalf("mailbox.Run: %v", err)
+	}
+	stored, err := store.GetJob(ctx, "leak-clean-exit")
+	if err != nil {
+		t.Fatalf("GetJob: %v", err)
+	}
+	payload, err := ParseJobPayload(stored.Payload)
+	if err != nil {
+		t.Fatalf("ParseJobPayload: %v", err)
+	}
+	if payload.RuntimePGID != adapter.pgid {
+		t.Fatalf("RuntimePGID = %d, want retained %d while helper is alive", payload.RuntimePGID, adapter.pgid)
+	}
+	events, err := store.ListJobEvents(ctx, "leak-clean-exit")
+	if err != nil {
+		t.Fatalf("ListJobEvents: %v", err)
+	}
+	found := 0
+	for _, ev := range events {
+		if ev.Kind == runtimeGroupNotEmptyEventKind {
+			found++
+		}
+	}
+	if found != 1 {
+		t.Fatalf("expected 1 %s event on clean exit with live helper, got %d", runtimeGroupNotEmptyEventKind, found)
+	}
+}
+
+func TestMailboxRetainsPGIDAndEmitsEventWhenGroupNotEmptyOnCancel(t *testing.T) {
+	ctx := context.Background()
+	store := openTestStore(t)
+	mailbox := Mailbox{store: store}
+	if _, err := mailbox.Enqueue(ctx, JobRequest{
+		ID: "leak-cancel", Agent: "worker", Action: "ask", Repo: "gitmoot/gitmoot",
+	}); err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+	adapter := &leakingGroupDelivery{t: t, returnErr: context.Canceled}
+	agent := runtime.Agent{Name: "worker", Runtime: runtime.OmpRuntime, RuntimeRef: "fresh:leak-cancel"}
+	if _, err := mailbox.Run(ctx, "leak-cancel", agent, adapter); err == nil {
+		t.Fatal("expected error on cancelled delivery")
+	}
+	stored, err := store.GetJob(ctx, "leak-cancel")
+	if err != nil {
+		t.Fatalf("GetJob: %v", err)
+	}
+	payload, err := ParseJobPayload(stored.Payload)
+	if err != nil {
+		t.Fatalf("ParseJobPayload: %v", err)
+	}
+	if payload.RuntimePGID != adapter.pgid {
+		t.Fatalf("RuntimePGID = %d, want retained %d while helper is alive after cancel", payload.RuntimePGID, adapter.pgid)
+	}
+	events, err := store.ListJobEvents(ctx, "leak-cancel")
+	if err != nil {
+		t.Fatalf("ListJobEvents: %v", err)
+	}
+	found := 0
+	for _, ev := range events {
+		if ev.Kind == runtimeGroupNotEmptyEventKind {
+			found++
+		}
+	}
+	if found != 1 {
+		t.Fatalf("expected 1 %s event on cancel with live helper, got %d", runtimeGroupNotEmptyEventKind, found)
+	}
+}
+
+func TestMailboxCancelKillsSurvivingHelper(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	store := openTestStore(t)
+	mailbox := Mailbox{store: store}
+	if _, err := mailbox.Enqueue(ctx, JobRequest{
+		ID: "cancel-shell", Agent: "worker", Action: "ask", Repo: "gitmoot/gitmoot",
+	}); err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+	pidFile := filepath.Join(t.TempDir(), "helper.pid")
+	agent := runtime.Agent{
+		Name:       "worker",
+		Role:       "implementer",
+		Runtime:    runtime.ShellRuntime,
+		RuntimeRef: "sleep 300 >/dev/null 2>&1 & echo $! > " + pidFile + "; wait",
+		RepoScope:  "gitmoot/gitmoot",
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := mailbox.Run(ctx, "cancel-shell", agent, runtime.ShellAdapter{})
+		done <- err
+	}()
+	var helper int
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if data, err := os.ReadFile(pidFile); err == nil {
+			if pid, err := strconv.Atoi(strings.TrimSpace(string(data))); err == nil && pid > 0 {
+				helper = pid
+				break
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if helper == 0 {
+		t.Fatal("helper pid never appeared")
+	}
+	t.Cleanup(func() { _ = syscall.Kill(helper, syscall.SIGKILL) })
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(15 * time.Second):
+		t.Fatal("mailbox.Run did not return after cancel")
+	}
+	if hasLiveGroupMembers(helper) {
+		t.Fatalf("helper %d survived mailbox cancellation", helper)
+	}
+	stored, err := store.GetJob(context.Background(), "cancel-shell")
+	if err != nil {
+		t.Fatalf("GetJob: %v", err)
+	}
+	payload, err := ParseJobPayload(stored.Payload)
+	if err != nil {
+		t.Fatalf("ParseJobPayload: %v", err)
+	}
+	if payload.RuntimePGID != 0 {
+		t.Fatalf("RuntimePGID = %d after verified-empty cancel, want 0", payload.RuntimePGID)
 	}
 }

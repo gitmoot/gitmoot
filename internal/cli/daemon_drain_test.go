@@ -4,12 +4,17 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/gitmoot/gitmoot/internal/runtime"
+	"github.com/gitmoot/gitmoot/internal/subprocess"
 	"github.com/gitmoot/gitmoot/internal/workflow"
 )
 
@@ -236,4 +241,95 @@ func TestPoolDispatchedJobSurvivesTheShutdownSignal(t *testing.T) {
 	case <-errCh:
 	case <-time.After(10 * time.Second):
 	}
+}
+
+func assertHelperDeadOrZombie(t *testing.T, pid int, label string) {
+	t.Helper()
+	t.Cleanup(func() { _ = syscall.Kill(pid, syscall.SIGKILL) })
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if err := syscall.Kill(pid, 0); err != nil {
+			return
+		}
+		if stat, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat"); err == nil {
+			if idx := strings.LastIndexByte(string(stat), ')'); idx >= 0 {
+				fields := strings.Fields(string(stat[idx+1:]))
+				if len(fields) > 0 && (fields[0] == "Z" || fields[0] == "X") {
+					return
+				}
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatalf("helper %d survived %s", pid, label)
+}
+
+func TestDaemonShutdownDrainKillsSurvivingHelperOnCleanExit(t *testing.T) {
+	supervisor, cancelSupervisor := context.WithCancel(context.Background())
+	tracker := newInflightJobTracker(supervisor)
+	if !tracker.beginWithin(0, 0, "job-drain-clean", queueOrder{}, "owner/repo", "checkout", "runtime") {
+		t.Fatal("beginWithin refused job")
+	}
+	jobCtx := tracker.jobContext(context.Background())
+	pidFile := filepath.Join(t.TempDir(), "helper.pid")
+
+	tracker.wg.Add(1)
+	go func() {
+		defer tracker.wg.Done()
+		defer tracker.end("job-drain-clean")
+		_, _ = subprocess.GroupRunner{}.Run(jobCtx, "", "sh", "-c",
+			"sleep 300 >/dev/null 2>&1 & echo $! > "+pidFile+"; sleep 0.1")
+	}()
+
+	cancelSupervisor()
+	var out bytes.Buffer
+	tracker.drain(&out, 5*time.Second)
+
+	data, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatalf("read helper pid: %v", err)
+	}
+	helper, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil || helper <= 0 {
+		t.Fatalf("invalid helper pid %q: %v", string(data), err)
+	}
+	assertHelperDeadOrZombie(t, helper, "daemon shutdown drain clean exit")
+}
+
+func TestDaemonShutdownDrainAbandonKillsSurvivingHelper(t *testing.T) {
+	supervisor, cancelSupervisor := context.WithCancel(context.Background())
+	tracker := newInflightJobTracker(supervisor)
+	if !tracker.beginWithin(0, 0, "job-drain-abandon", queueOrder{}, "owner/repo", "checkout", "runtime") {
+		t.Fatal("beginWithin refused job")
+	}
+	jobCtx := tracker.jobContext(context.Background())
+	pidFile := filepath.Join(t.TempDir(), "helper.pid")
+
+	tracker.wg.Add(1)
+	go func() {
+		defer tracker.wg.Done()
+		defer tracker.end("job-drain-abandon")
+		_, _ = subprocess.GroupRunner{}.Run(jobCtx, "", "sh", "-c",
+			"sleep 300 >/dev/null 2>&1 & echo $! > "+pidFile+"; wait")
+	}()
+
+	var helper int
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if data, err := os.ReadFile(pidFile); err == nil {
+			if pid, err := strconv.Atoi(strings.TrimSpace(string(data))); err == nil && pid > 0 {
+				helper = pid
+				break
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if helper == 0 {
+		t.Fatal("helper pid never appeared")
+	}
+
+	cancelSupervisor()
+	var out bytes.Buffer
+	tracker.drain(&out, 150*time.Millisecond)
+	assertHelperDeadOrZombie(t, helper, "daemon shutdown drain abandon")
 }

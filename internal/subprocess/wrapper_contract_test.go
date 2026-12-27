@@ -2,6 +2,7 @@ package subprocess
 
 import (
 	"go/ast"
+	"go/build"
 	"go/importer"
 	"go/parser"
 	"go/token"
@@ -23,6 +24,12 @@ func TestRunnerWrappersImplementEnvironmentPIDStreaming(t *testing.T) {
 	for _, entry := range entries {
 		name := entry.Name()
 		if entry.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		// Only the files this platform builds: the others declare the same names.
+		if match, err := build.Default.MatchFile(".", name); err != nil {
+			t.Fatalf("match %s: %v", name, err)
+		} else if !match {
 			continue
 		}
 		file, err := parser.ParseFile(fset, filepath.Clean(name), nil, 0)

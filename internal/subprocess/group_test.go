@@ -141,3 +141,92 @@ func TestGroupRunnerRunStreamKillsGrandchildrenOnCancel(t *testing.T) {
 	}
 	t.Fatalf("grandchild %d survived group cancellation", grandchild)
 }
+
+func waitForHelperPID(t *testing.T, pidFile string) int {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if data, err := os.ReadFile(pidFile); err == nil {
+			if pid, err := strconv.Atoi(strings.TrimSpace(string(data))); err == nil && pid > 0 {
+				return pid
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatal("helper pid never appeared")
+	return 0
+}
+
+func isZombie(pid int) bool {
+	data, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
+	if err != nil {
+		return true
+	}
+	closeParen := strings.LastIndexByte(string(data), ')')
+	if closeParen < 0 {
+		return false
+	}
+	fields := strings.Fields(string(data[closeParen+1:]))
+	return len(fields) > 0 && (fields[0] == "Z" || fields[0] == "X")
+}
+
+func assertProcessGone(t *testing.T, pid int, label string) {
+	t.Helper()
+	t.Cleanup(func() { _ = syscall.Kill(pid, syscall.SIGKILL) })
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if err := syscall.Kill(pid, 0); err != nil || isZombie(pid) {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatalf("helper %d survived %s", pid, label)
+}
+
+func TestGroupRunnerCleanExitKillsSurvivingHelper(t *testing.T) {
+	pidFile := filepath.Join(t.TempDir(), "helper.pid")
+	result, err := GroupRunner{}.Run(context.Background(), "", "sh", "-c",
+		"sleep 300 >/dev/null 2>&1 & echo $! > "+pidFile+"; echo done")
+	if err != nil {
+		t.Fatalf("GroupRunner.Run: %v", err)
+	}
+	if strings.TrimSpace(result.Stdout) != "done" {
+		t.Fatalf("stdout = %q, want done", result.Stdout)
+	}
+	helper := waitForHelperPID(t, pidFile)
+	assertProcessGone(t, helper, "clean exit")
+}
+
+func TestGroupRunnerCleanExitWithOpenStdioHelperDoesNotStall(t *testing.T) {
+	pidFile := filepath.Join(t.TempDir(), "helper.pid")
+	start := time.Now()
+	result, err := GroupRunner{}.Run(context.Background(), "", "sh", "-c",
+		"sleep 300 & echo $! > "+pidFile+"; echo done")
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("GroupRunner.Run: %v (elapsed %s)", err, elapsed)
+	}
+	if strings.TrimSpace(result.Stdout) != "done" {
+		t.Fatalf("stdout = %q, want done", result.Stdout)
+	}
+	if elapsed >= 5*time.Second {
+		t.Fatalf("GroupRunner.Run stalled for %s waiting on helper-held stdio pipes", elapsed)
+	}
+	helper := waitForHelperPID(t, pidFile)
+	assertProcessGone(t, helper, "clean exit with open stdio")
+}
+
+func TestGroupRunnerRunStreamCleanExitKillsSurvivingHelper(t *testing.T) {
+	pidFile := filepath.Join(t.TempDir(), "helper.pid")
+	var tee bytes.Buffer
+	result, err := GroupRunner{}.RunStream(context.Background(), "", &tee, "sh", "-c",
+		"sleep 300 >/dev/null 2>&1 & echo $! > "+pidFile+"; echo streamed")
+	if err != nil {
+		t.Fatalf("GroupRunner.RunStream: %v", err)
+	}
+	if strings.TrimSpace(result.Stdout) != "streamed" || !strings.Contains(tee.String(), "streamed") {
+		t.Fatalf("stdout=%q tee=%q, want streamed", result.Stdout, tee.String())
+	}
+	helper := waitForHelperPID(t, pidFile)
+	assertProcessGone(t, helper, "RunStream clean exit")
+}

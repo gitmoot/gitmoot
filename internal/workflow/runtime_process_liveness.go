@@ -2,10 +2,13 @@ package workflow
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
+	"time"
 )
 
 // RuntimeProcessGroupID returns the process group recorded for pid from Linux
@@ -88,4 +91,78 @@ func runtimeProcessIdentity(pid int, procRoot string) (string, error) {
 		return "", errors.New("process stat has empty starttime")
 	}
 	return startTime, nil
+}
+
+const runtimeGroupSettleWait = 200 * time.Millisecond
+
+// VerifyRuntimeGroupEmpty checks whether the recorded runtime process group has
+// no live members left. It requires runtimePID == runtimePGID (so the recorded
+// process was a dedicated process-group leader) and never treats the current
+// process's own group as a runtime group. On the common empty-group path this
+// does a single kill(-pgid, 0) syscall returning ESRCH.
+func VerifyRuntimeGroupEmpty(runtimePID, runtimePGID int, recordedIdentity string) (empty bool, reason string) {
+	if runtimePGID <= 0 || runtimePID != runtimePGID || runtimePGID == syscall.Getpgrp() {
+		return true, ""
+	}
+	probeErr := syscall.Kill(-runtimePGID, 0)
+	if errors.Is(probeErr, syscall.ESRCH) {
+		return true, ""
+	}
+	deadline := time.Now().Add(runtimeGroupSettleWait)
+	for time.Now().Before(deadline) {
+		if !hasLiveGroupMembers(runtimePGID) {
+			return true, ""
+		}
+		time.Sleep(10 * time.Millisecond)
+		probeErr = syscall.Kill(-runtimePGID, 0)
+		if errors.Is(probeErr, syscall.ESRCH) {
+			return true, ""
+		}
+	}
+	if !hasLiveGroupMembers(runtimePGID) {
+		return true, ""
+	}
+	recordedIdentity = strings.TrimSpace(recordedIdentity)
+	currentIdentity := strings.TrimSpace(RuntimeProcessIdentity(runtimePGID))
+	if currentIdentity != "" && recordedIdentity != "" && currentIdentity != recordedIdentity {
+		// The leader PID/PGID was recycled to an unrelated process, which means
+		// our original process group already emptied.
+		return true, ""
+	}
+	return false, fmt.Sprintf("runtime process group %d still has live members after delivery (pid=%d, recorded_starttime=%q, current_leader_starttime=%q, probe=%v); retaining runtime_pgid",
+		runtimePGID, runtimePID, recordedIdentity, currentIdentity, probeErr)
+}
+
+func hasLiveGroupMembers(pgid int) bool {
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		// Cannot inspect /proc; fail closed on the non-ESRCH kill(-pgid, 0).
+		return true
+	}
+	for _, entry := range entries {
+		pid, err := strconv.Atoi(entry.Name())
+		if err != nil || pid <= 0 {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join("/proc", entry.Name(), "stat"))
+		if err != nil {
+			continue
+		}
+		closeParen := strings.LastIndexByte(string(data), ')')
+		if closeParen < 0 {
+			continue
+		}
+		fields := strings.Fields(string(data[closeParen+1:]))
+		if len(fields) <= 2 {
+			continue
+		}
+		if fields[0] == "Z" || fields[0] == "X" {
+			continue
+		}
+		memberPGID, err := strconv.Atoi(fields[2])
+		if err == nil && memberPGID == pgid {
+			return true
+		}
+	}
+	return false
 }

@@ -716,17 +716,7 @@ func (a ShellAdapter) Deliver(ctx context.Context, agent Agent, job Job) (Result
 	}
 	runner := a.runner()
 	env := append([]string(nil), job.ShellEnv...)
-	var result subprocess.Result
-	var err error
-	if len(env) > 0 {
-		envRunner, ok := runner.(subprocess.EnvRunner)
-		if !ok {
-			return Result{}, errors.New("shell runtime runner does not support environment injection")
-		}
-		result, err = envRunner.RunEnv(ctx, a.Dir, env, "sh", "-c", agent.RuntimeRef, "gitmoot", job.Prompt)
-	} else {
-		result, err = runner.Run(ctx, a.Dir, "sh", "-c", agent.RuntimeRef, "gitmoot", job.Prompt)
-	}
+	result, err := runAgentCommand(ctx, runner, a.Dir, env, job.OnPID, "sh", "-c", agent.RuntimeRef, "gitmoot", job.Prompt)
 	err = agentProcessError(err)
 	// A shell "session" is a command line, not a session id, so SessionID stays
 	// empty; the exit/stderr diagnostics still apply.

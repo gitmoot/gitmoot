@@ -1644,14 +1644,12 @@ func (m Mailbox) deliver(ctx context.Context, adapter DeliveryAdapter, agent run
 	// reaper cancel legitimate post-delivery work.
 	if err == nil && payload.RuntimePID > 0 {
 		executedModel := payload.ExecutedModel
-		payload.RuntimePID = 0
-		payload.RuntimePIDStartTime = ""
-		payload.RuntimePGID = 0
+		m.clearRuntimeIdentity(ctx, job.ID, payload)
 		if saveErr := m.modifyPayload(ctx, job.ID, func(p *JobPayload) {
 			p.ExecutedModel = executedModel
 			p.RuntimePID = 0
 			p.RuntimePIDStartTime = ""
-			p.RuntimePGID = 0
+			p.RuntimePGID = payload.RuntimePGID
 		}); saveErr != nil {
 			return "", "", false, nil, fmt.Errorf("clear completed runtime identity: %w", saveErr)
 		}
@@ -1746,7 +1744,7 @@ func (m Mailbox) finish(ctx context.Context, jobID string, state JobState, messa
 	var err error
 	if job, loadErr := m.store.GetJob(writeCtx, jobID); loadErr == nil {
 		if payload, payloadErr := DecodeJobPayload(job); payloadErr == nil {
-			clearRuntimeIdentity(&payload)
+			m.clearRuntimeIdentity(writeCtx, jobID, &payload)
 			message = terminalMessageWithDiagnostics(state, message, payload.FailureDiagnostics)
 			if encoded, encodeErr := marshalPayload(payload); encodeErr == nil {
 				transitioned, err = m.store.TransitionJobStatePayloadWithEvent(writeCtx, jobID, string(JobRunning), string(state), encoded, db.JobEvent{
@@ -1825,7 +1823,7 @@ type claimAnchor struct {
 // writeTerminalPayload is finishWithPayload's write on the caller's writeCtx.
 // A nil anchor keeps the historical unanchored running->state transition.
 func (m Mailbox) writeTerminalPayload(writeCtx context.Context, jobID string, state JobState, message string, payload JobPayload, anchor *claimAnchor) error {
-	clearRuntimeIdentity(&payload)
+	m.clearRuntimeIdentity(writeCtx, jobID, &payload)
 	message = terminalMessageWithDiagnostics(state, message, payload.FailureDiagnostics)
 	encoded, err := marshalPayload(payload)
 	if err != nil {
@@ -1881,13 +1879,24 @@ func (m Mailbox) writeTerminalPayload(writeCtx context.Context, jobID string, st
 	return nil
 }
 
-func clearRuntimeIdentity(payload *JobPayload) {
-	if payload == nil {
+const runtimeGroupNotEmptyEventKind = "job_runtime_group_not_empty"
+
+// clearRuntimeIdentity drops the recorded runtime process once it has ended. If
+// members of its process group are still alive, the group id stays in the payload
+// and an event names it, so a leaked helper can be found (#1361). A payload
+// without a runtime pid has nothing left to clear.
+func (m Mailbox) clearRuntimeIdentity(ctx context.Context, jobID string, payload *JobPayload) {
+	if payload == nil || payload.RuntimePID <= 0 {
 		return
 	}
+	empty, reason := VerifyRuntimeGroupEmpty(payload.RuntimePID, payload.RuntimePGID, payload.RuntimePIDStartTime)
 	payload.RuntimePID = 0
 	payload.RuntimePIDStartTime = ""
-	payload.RuntimePGID = 0
+	if empty {
+		payload.RuntimePGID = 0
+		return
+	}
+	_ = m.addEvent(ctx, jobID, runtimeGroupNotEmptyEventKind, reason)
 }
 
 func terminalMessageWithDiagnostics(state JobState, message string, diag *FailureDiagnostics) string {

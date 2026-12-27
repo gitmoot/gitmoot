@@ -118,3 +118,18 @@ func TestCuratedGroupRunnerKillsGrandchildrenOnCancel(t *testing.T) {
 	}
 	t.Fatalf("grandchild %d survived cancellation", grandchild)
 }
+
+func TestCuratedGroupRunnerCleanExitKillsSurvivingHelper(t *testing.T) {
+	pidFile := filepath.Join(t.TempDir(), "helper.pid")
+	runner := CuratedGroupRunner{BaseEnv: []string{"PATH=" + os.Getenv("PATH")}}
+	result, err := runner.Run(context.Background(), "", "sh", "-c",
+		"sleep 300 >/dev/null 2>&1 & echo $! > "+pidFile+"; echo curated-done")
+	if err != nil {
+		t.Fatalf("CuratedGroupRunner.Run: %v", err)
+	}
+	if strings.TrimSpace(result.Stdout) != "curated-done" {
+		t.Fatalf("stdout = %q, want curated-done", result.Stdout)
+	}
+	helper := waitForHelperPID(t, pidFile)
+	assertProcessGone(t, helper, "CuratedGroupRunner clean exit")
+}

@@ -113,73 +113,47 @@ func (r CuratedGroupRunner) cleanupScratch() {
 }
 
 func runCuratedGroup(ctx context.Context, dir string, env []string, credential *syscall.Credential, command string, args ...string) (Result, error) {
-	cmd, sweep := newGroupCmd(ctx, dir, command, args, credential)
-	cmd.Env = env
-	var stdout, stderr bytes.Buffer
-	stdoutCapture, stdoutText := RetainStdout(ctx, &stdout)
-	cmd.Stdout = stdoutCapture
-	cmd.Stderr = &stderr
-	err := cmd.Run()
-	sweep()
-	return Result{Command: command, Args: args, Stdout: stdoutText(), Stderr: stderr.String()}, err
+	return runCuratedGroupWithPID(ctx, dir, env, credential, nil, command, args...)
 }
 
 func runCuratedGroupWithPID(ctx context.Context, dir string, env []string, credential *syscall.Credential, onPID PIDCallback, command string, args ...string) (Result, error) {
-	cmd, sweep := newGroupCmd(ctx, dir, command, args, credential)
+	cmd := newGroupCmd(ctx, dir, command, args, credential)
 	cmd.Env = env
 	var stdout, stderr bytes.Buffer
 	stdoutCapture, stdoutText := RetainStdout(ctx, &stdout)
 	cmd.Stdout = stdoutCapture
 	cmd.Stderr = &stderr
-	err := startAndWait(cmd, onPID)
-	sweep()
+	err := startAndWaitGroup(ctx, cmd, onPID)
 	return Result{Command: command, Args: args, Stdout: stdoutText(), Stderr: stderr.String()}, err
 }
 
 func runCuratedGroupBounded(ctx context.Context, dir string, env []string, maxOutputBytes int, credential *syscall.Credential, command string, args ...string) (Result, error) {
-	cmd, sweep := newGroupCmd(ctx, dir, command, args, credential)
-	cmd.Env = env
-	stdout := tailBuffer{max: maxOutputBytes}
-	stderr := tailBuffer{max: maxOutputBytes}
-	stdoutCapture, stdoutText := RetainStdout(ctx, &stdout)
-	cmd.Stdout = stdoutCapture
-	cmd.Stderr = &stderr
-	err := cmd.Run()
-	sweep()
-	return Result{Command: command, Args: args, Stdout: stdoutText(), Stderr: stderr.String()}, err
+	return runCuratedGroupBoundedWithPID(ctx, dir, env, maxOutputBytes, credential, nil, command, args...)
 }
 
 func runCuratedGroupBoundedWithPID(ctx context.Context, dir string, env []string, maxOutputBytes int, credential *syscall.Credential, onPID PIDCallback, command string, args ...string) (Result, error) {
-	cmd, sweep := newGroupCmd(ctx, dir, command, args, credential)
+	cmd := newGroupCmd(ctx, dir, command, args, credential)
 	cmd.Env = env
 	stdout := tailBuffer{max: maxOutputBytes}
 	stderr := tailBuffer{max: maxOutputBytes}
 	stdoutCapture, stdoutText := RetainStdout(ctx, &stdout)
 	cmd.Stdout = stdoutCapture
 	cmd.Stderr = &stderr
-	err := startAndWait(cmd, onPID)
-	sweep()
+	err := startAndWaitGroup(ctx, cmd, onPID)
 	return Result{Command: command, Args: args, Stdout: stdoutText(), Stderr: stderr.String()}, err
 }
 
 func runCuratedGroupStream(ctx context.Context, dir string, env []string, out io.Writer, credential *syscall.Credential, command string, args ...string) (Result, error) {
-	if out == nil {
-		return runCuratedGroup(ctx, dir, env, credential, command, args...)
-	}
-	cmd, sweep := newGroupCmd(ctx, dir, command, args, credential)
-	cmd.Env = env
-	result, err := runStreamingCmd(ctx, cmd, out, command, args)
-	sweep()
-	return result, err
+	return runCuratedGroupStreamWithPID(ctx, dir, env, out, credential, nil, command, args...)
 }
 
 func runCuratedGroupStreamWithPID(ctx context.Context, dir string, env []string, out io.Writer, credential *syscall.Credential, onPID PIDCallback, command string, args ...string) (Result, error) {
 	if out == nil {
 		return runCuratedGroupWithPID(ctx, dir, env, credential, onPID, command, args...)
 	}
-	cmd, sweep := newGroupCmd(ctx, dir, command, args, credential)
+	cmd := newGroupCmd(ctx, dir, command, args, credential)
 	cmd.Env = env
-	result, err := runStreamingCmdWithPID(ctx, cmd, out, onPID, command, args)
-	sweep()
-	return result, err
+	return runStreamingCmdWithStarter(ctx, cmd, out, func() error {
+		return startAndWaitGroup(ctx, cmd, onPID)
+	}, command, args)
 }

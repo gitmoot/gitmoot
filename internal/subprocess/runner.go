@@ -427,6 +427,12 @@ func runStreamingCmd(ctx context.Context, cmd *exec.Cmd, out io.Writer, command 
 }
 
 func runStreamingCmdWithPID(ctx context.Context, cmd *exec.Cmd, out io.Writer, onPID PIDCallback, command string, args []string) (Result, error) {
+	return runStreamingCmdWithStarter(ctx, cmd, out, func() error {
+		return startAndWait(cmd, onPID)
+	}, command, args)
+}
+
+func runStreamingCmdWithStarter(ctx context.Context, cmd *exec.Cmd, out io.Writer, run func() error, command string, args []string) (Result, error) {
 	tee := SyncWriter(out)
 	outLines := &lineWriter{out: tee}
 	errLines := &lineWriter{out: tee}
@@ -435,7 +441,7 @@ func runStreamingCmdWithPID(ctx context.Context, cmd *exec.Cmd, out io.Writer, o
 	cmd.Stdout = io.MultiWriter(stdoutCapture, outLines)
 	cmd.Stderr = io.MultiWriter(&stderr, errLines)
 
-	err := startAndWait(cmd, onPID)
+	err := run()
 	outLines.flush()
 	errLines.flush()
 	return Result{
