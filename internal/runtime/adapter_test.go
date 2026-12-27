@@ -3,9 +3,14 @@ package runtime
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/gitmoot/gitmoot/internal/subprocess"
 )
@@ -401,4 +406,50 @@ func (f *fakeRunner) want(t *testing.T, index int, want ...string) {
 	if !reflect.DeepEqual(f.calls[index], want) {
 		t.Fatalf("call %d = %s\nwant %s", index, strings.Join(f.calls[index], " "), strings.Join(want, " "))
 	}
+}
+
+func TestShellAdapterCleanExitKillsSurvivingHelper(t *testing.T) {
+	pidFile := filepath.Join(t.TempDir(), "helper.pid")
+	adapter := ShellAdapter{}
+	agent := Agent{
+		Name:       "shell-worker",
+		Role:       "implementer",
+		Runtime:    ShellRuntime,
+		RuntimeRef: "sleep 300 >/dev/null 2>&1 & echo $! > " + pidFile + "; echo shell-done",
+		RepoScope:  "gitmoot/gitmoot",
+	}
+	gotPID := 0
+	result, err := adapter.Deliver(context.Background(), agent, Job{
+		Prompt: "work",
+		OnPID:  func(pid int) { gotPID = pid },
+	})
+	if err != nil {
+		t.Fatalf("ShellAdapter.Deliver: %v", err)
+	}
+	if result.Summary != "shell-done" {
+		t.Fatalf("summary = %q, want shell-done", result.Summary)
+	}
+	if gotPID <= 0 {
+		t.Fatalf("OnPID was not reported for ShellAdapter (got %d)", gotPID)
+	}
+	data, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatalf("read helper pid: %v", err)
+	}
+	helper, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil || helper <= 0 {
+		t.Fatalf("invalid helper pid %q: %v", string(data), err)
+	}
+	t.Cleanup(func() { _ = syscall.Kill(helper, syscall.SIGKILL) })
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if err := syscall.Kill(helper, 0); err != nil {
+			return
+		}
+		if fields, err := subprocess.ProcStatFields("/proc", helper); err == nil && len(fields) > 0 && (fields[0] == "Z" || fields[0] == "X") {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatalf("helper %d survived ShellAdapter clean exit", helper)
 }

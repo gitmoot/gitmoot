@@ -141,3 +141,135 @@ func TestGroupRunnerRunStreamKillsGrandchildrenOnCancel(t *testing.T) {
 	}
 	t.Fatalf("grandchild %d survived group cancellation", grandchild)
 }
+
+func waitForHelperPID(t *testing.T, pidFile string) int {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if data, err := os.ReadFile(pidFile); err == nil {
+			if pid, err := strconv.Atoi(strings.TrimSpace(string(data))); err == nil && pid > 0 {
+				return pid
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatal("helper pid never appeared")
+	return 0
+}
+
+func isZombie(pid int) bool {
+	fields, err := ProcStatFields("/proc", pid)
+	return err == nil && len(fields) > 0 && (fields[0] == "Z" || fields[0] == "X")
+}
+
+func assertProcessGone(t *testing.T, pid int, label string) {
+	t.Helper()
+	t.Cleanup(func() { _ = syscall.Kill(pid, syscall.SIGKILL) })
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if err := syscall.Kill(pid, 0); err != nil || isZombie(pid) {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatalf("helper %d survived %s", pid, label)
+}
+
+func TestGroupRunnerCleanExitKillsSurvivingHelper(t *testing.T) {
+	pidFile := filepath.Join(t.TempDir(), "helper.pid")
+	result, err := GroupRunner{}.Run(context.Background(), "", "sh", "-c",
+		"sleep 300 >/dev/null 2>&1 & echo $! > "+pidFile+"; echo done")
+	if err != nil {
+		t.Fatalf("GroupRunner.Run: %v", err)
+	}
+	if strings.TrimSpace(result.Stdout) != "done" {
+		t.Fatalf("stdout = %q, want done", result.Stdout)
+	}
+	helper := waitForHelperPID(t, pidFile)
+	assertProcessGone(t, helper, "clean exit")
+}
+
+func TestGroupRunnerCleanExitWithOpenStdioHelperDoesNotStall(t *testing.T) {
+	pidFile := filepath.Join(t.TempDir(), "helper.pid")
+	start := time.Now()
+	result, err := GroupRunner{}.Run(context.Background(), "", "sh", "-c",
+		"sleep 300 & echo $! > "+pidFile+"; echo done")
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("GroupRunner.Run: %v (elapsed %s)", err, elapsed)
+	}
+	if strings.TrimSpace(result.Stdout) != "done" {
+		t.Fatalf("stdout = %q, want done", result.Stdout)
+	}
+	if elapsed >= 5*time.Second {
+		t.Fatalf("GroupRunner.Run stalled for %s waiting on helper-held stdio pipes", elapsed)
+	}
+	helper := waitForHelperPID(t, pidFile)
+	assertProcessGone(t, helper, "clean exit with open stdio")
+}
+
+func TestGroupRunnerRunStreamCleanExitKillsSurvivingHelper(t *testing.T) {
+	pidFile := filepath.Join(t.TempDir(), "helper.pid")
+	var tee bytes.Buffer
+	result, err := GroupRunner{}.RunStream(context.Background(), "", &tee, "sh", "-c",
+		"sleep 300 >/dev/null 2>&1 & echo $! > "+pidFile+"; echo streamed")
+	if err != nil {
+		t.Fatalf("GroupRunner.RunStream: %v", err)
+	}
+	if strings.TrimSpace(result.Stdout) != "streamed" || !strings.Contains(tee.String(), "streamed") {
+		t.Fatalf("stdout=%q tee=%q, want streamed", result.Stdout, tee.String())
+	}
+	helper := waitForHelperPID(t, pidFile)
+	assertProcessGone(t, helper, "RunStream clean exit")
+}
+
+// A wrapper script may send its output through a background filter. What the
+// filter still holds when the main process ends must reach the caller (#1361).
+func TestGroupRunnerKeepsOutputOfABackgroundFilter(t *testing.T) {
+	fifo := filepath.Join(t.TempDir(), "f")
+	result, err := GroupRunner{}.Run(context.Background(), "", "sh", "-c",
+		"mkfifo "+fifo+"; (sleep 0.3; cat) <"+fifo+" & exec >"+fifo+"; echo through-the-filter")
+	if err != nil {
+		t.Fatalf("GroupRunner.Run: %v", err)
+	}
+	if strings.TrimSpace(result.Stdout) != "through-the-filter" {
+		t.Fatalf("stdout = %q, the filter was killed before it wrote", result.Stdout)
+	}
+}
+
+func TestGroupRunnerCancelLetsAChildCleanUp(t *testing.T) {
+	dir := t.TempDir()
+	ready, cleaned := filepath.Join(dir, "ready"), filepath.Join(dir, "cleaned")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+			if _, err := os.Stat(ready); err == nil {
+				break
+			}
+		}
+		cancel()
+	}()
+	_, _ = GroupRunner{}.Run(ctx, "", "sh", "-c",
+		`sh -c 'trap "sleep 0.3; echo x >`+cleaned+`; exit 0" TERM; echo x >`+ready+`; while :; do sleep 0.05; done'; echo after`)
+	if _, err := os.Stat(cleaned); err != nil {
+		t.Fatalf("the child was killed while it handled SIGTERM: %v", err)
+	}
+}
+
+// A deadline that passes while the helpers of a finished run are drained must not
+// turn its result into a failure (#1361).
+func TestGroupRunnerDeadlineDuringTheDrainKeepsTheResult(t *testing.T) {
+	pidFile := filepath.Join(t.TempDir(), "helper.pid")
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	result, err := GroupRunner{}.Run(ctx, "", "sh", "-c",
+		"sleep 300 >/dev/null 2>&1 & echo $! > "+pidFile+"; echo done")
+	if ctx.Err() == nil {
+		t.Skip("the drain ended before the deadline")
+	}
+	if err != nil || strings.TrimSpace(result.Stdout) != "done" {
+		t.Fatalf("stdout = %q, err = %v, want the finished run's result", result.Stdout, err)
+	}
+	assertProcessGone(t, waitForHelperPID(t, pidFile), "deadline during the drain")
+}

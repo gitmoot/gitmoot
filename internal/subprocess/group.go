@@ -3,20 +3,22 @@ package subprocess
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"os"
 	"os/exec"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
 
-// groupKillGrace is how long a cancelled process group gets to exit after
-// SIGTERM before the remaining processes are SIGKILLed.
+// groupKillGrace is how long the main process of a cancelled group gets to exit
+// after SIGTERM before it is SIGKILLed. Once it is gone, waitGroup ends the rest.
 const groupKillGrace = 10 * time.Second
 
-// GroupRunner runs commands in their own process group and, on context
-// cancellation, signals the WHOLE group (SIGTERM, then SIGKILL after a grace
-// period). Plain exec.CommandContext only kills the immediate child, which
+// GroupRunner runs commands in their own process group. On context cancellation
+// it signals the WHOLE group (SIGTERM, then SIGKILL after a grace period), and on
+// Linux it also kills what is left of the group after a normal end. Plain exec.CommandContext only kills the immediate child, which
 // orphans grandchildren — runtime CLIs like codex/claude spawn helpers that
 // must die with the job. Used by the runtime adapters; short-lived tool calls
 // (gh, git) keep the plain ExecRunner. A child that deliberately calls setsid
@@ -83,7 +85,7 @@ func (GroupRunner) LookPath(file string) (string, error) {
 }
 
 func runGroupEnv(ctx context.Context, dir string, extraEnv []string, credential *syscall.Credential, onPID PIDCallback, command string, args ...string) (Result, error) {
-	cmd, sweep := newGroupCmd(ctx, dir, command, args, credential)
+	cmd := newGroupCmd(ctx, dir, command, args, credential)
 	if len(extraEnv) > 0 {
 		cmd.Env = append(os.Environ(), extraEnv...)
 	}
@@ -93,13 +95,7 @@ func runGroupEnv(ctx context.Context, dir string, extraEnv []string, credential 
 	cmd.Stdout = stdoutCapture
 	cmd.Stderr = &stderr
 
-	var err error
-	if onPID != nil {
-		err = startAndWait(cmd, onPID)
-	} else {
-		err = cmd.Run()
-	}
-	sweep()
+	err := startAndWaitGroup(ctx, cmd, onPID)
 	return Result{
 		Command: command,
 		Args:    args,
@@ -112,7 +108,7 @@ func runGroupEnv(ctx context.Context, dir string, extraEnv []string, credential 
 // stderr. It preserves the same process-group cancellation, WaitDelay, and final
 // SIGKILL sweep while preventing a noisy child from growing memory without bound.
 func runGroupEnvBounded(ctx context.Context, dir string, extraEnv []string, maxOutputBytes int, credential *syscall.Credential, onPID PIDCallback, command string, args ...string) (Result, error) {
-	cmd, sweep := newGroupCmd(ctx, dir, command, args, credential)
+	cmd := newGroupCmd(ctx, dir, command, args, credential)
 	if len(extraEnv) > 0 {
 		cmd.Env = append(os.Environ(), extraEnv...)
 	}
@@ -121,13 +117,7 @@ func runGroupEnvBounded(ctx context.Context, dir string, extraEnv []string, maxO
 	stdoutCapture, stdoutText := RetainStdout(ctx, &stdout)
 	cmd.Stdout = stdoutCapture
 	cmd.Stderr = &stderr
-	var err error
-	if onPID != nil {
-		err = startAndWait(cmd, onPID)
-	} else {
-		err = cmd.Run()
-	}
-	sweep()
+	err := startAndWaitGroup(ctx, cmd, onPID)
 	return Result{Command: command, Args: args, Stdout: stdoutText(), Stderr: stderr.String()}, err
 }
 
@@ -154,55 +144,50 @@ func runGroupEnvStream(ctx context.Context, dir string, extraEnv []string, out i
 	if out == nil {
 		return runGroupEnv(ctx, dir, extraEnv, credential, onPID, command, args...)
 	}
-	cmd, sweep := newGroupCmd(ctx, dir, command, args, credential)
+	cmd := newGroupCmd(ctx, dir, command, args, credential)
 	if len(extraEnv) > 0 {
 		cmd.Env = append(os.Environ(), extraEnv...)
 	}
-	var result Result
-	var err error
-	if onPID != nil {
-		result, err = runStreamingCmdWithPID(ctx, cmd, out, onPID, command, args)
-	} else {
-		result, err = runStreamingCmd(ctx, cmd, out, command, args)
-	}
-	sweep()
-	return result, err
+	return runStreamingCmdWithStarter(ctx, cmd.Cmd, out, func() error {
+		return startAndWaitGroup(ctx, cmd, onPID)
+	}, command, args)
 }
 
-// newGroupCmd builds an *exec.Cmd wired for process-group semantics and returns
-// it alongside a sweep closure to call after cmd.Run() returns. The child gets
-// its own pgid (Setpgid) so the daemon never signals itself; on ctx cancel the
-// whole group is SIGTERMed (pgid resolved while alive, then remembered for the
-// sweep — re-resolving after the child is reaped could chase a reused pid into
-// an unrelated group; syscall.Kill takes the pgid negated, golang/go#53199);
-// WaitDelay reaps a stuck main child after the grace; sweep SIGKILLs any group
-// members that survived (orphaned grandchildren) when the run was cancelled.
-func newGroupCmd(ctx context.Context, dir string, command string, args []string, credential *syscall.Credential) (*exec.Cmd, func()) {
-	cmd := exec.CommandContext(ctx, command, args...)
+// groupCmd is a command that leads its own process group.
+type groupCmd struct {
+	*exec.Cmd
+	// ended is set once the main process has exited but is not reaped yet.
+	ended atomic.Bool
+}
+
+// newGroupCmd builds a groupCmd wired for process-group semantics; run it with
+// startAndWaitGroup. The child gets its own pgid (Setpgid), equal to its pid, so
+// the daemon never signals itself; on ctx cancel the whole group is SIGTERMed
+// (syscall.Kill takes the pgid negated, golang/go#53199); WaitDelay force-kills
+// a stuck main child after the grace.
+func newGroupCmd(ctx context.Context, dir string, command string, args []string, credential *syscall.Credential) *groupCmd {
+	cmd := &groupCmd{Cmd: exec.CommandContext(ctx, command, args...)}
 	cmd.Dir = dir
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Credential: credential}
-
-	var pgid int
 	cmd.Cancel = func() error {
-		if cmd.Process == nil {
-			return nil
+		if cmd.ended.Load() {
+			// The result stands; waitGroup is only draining the helpers.
+			return os.ErrProcessDone
 		}
-		if id, err := syscall.Getpgid(cmd.Process.Pid); err == nil && id > 0 {
-			pgid = id
-			return syscall.Kill(-pgid, syscall.SIGTERM)
+		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
+		if errors.Is(err, syscall.ESRCH) {
+			// Tells exec the command had already finished.
+			return os.ErrProcessDone
 		}
-		return cmd.Process.Signal(syscall.SIGTERM)
+		return err
 	}
 	// If the main child ignores SIGTERM, Wait force-kills it after the grace.
 	cmd.WaitDelay = groupKillGrace
+	return cmd
+}
 
-	sweep := func() {
-		if ctx.Err() != nil && pgid > 0 {
-			// The run was cancelled: sweep group members that survived SIGTERM and
-			// the main child's kill (orphaned grandchildren). A fully-dead group
-			// makes this a harmless ESRCH.
-			_ = syscall.Kill(-pgid, syscall.SIGKILL)
-		}
-	}
-	return cmd, sweep
+// startAndWaitGroup runs cmd and SIGKILLs whatever is left of its process group
+// once its main process has ended, however it ended (#1361).
+func startAndWaitGroup(ctx context.Context, cmd *groupCmd, onPID PIDCallback) error {
+	return startThen(cmd.Cmd, onPID, func() error { return waitGroup(ctx, cmd) })
 }

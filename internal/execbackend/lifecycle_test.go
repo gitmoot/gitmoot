@@ -919,3 +919,49 @@ func waitForPath(t *testing.T, path string) {
 	}
 	t.Fatalf("timed out waiting for %s", path)
 }
+
+func TestLocalBackendExecCleanExitKillsSurvivingHelper(t *testing.T) {
+	backend := newTestLocalBackend(t)
+	instance, err := backend.Provision(context.Background(), JobScope{JobID: "clean-exit-group", LifecycleGeneration: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = backend.Destroy(context.Background(), instance) })
+	if err := os.MkdirAll(instance.Workspace, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	pidFile := filepath.Join(instance.Workspace, "helper.pid")
+	stream, err := backend.Exec(context.Background(), instance, Command{
+		Dir:  instance.Workspace,
+		Name: "/bin/sh",
+		Args: []string{"-c", "sleep 300 >/dev/null 2>&1 & echo $! > " + pidFile + "; echo local-done"},
+	})
+	if err != nil {
+		t.Fatalf("LocalBackend.Exec: %v", err)
+	}
+	result, err := stream.Wait()
+	if err != nil {
+		t.Fatalf("stream.Wait: %v", err)
+	}
+	if strings.TrimSpace(result.Stdout) != "local-done" {
+		t.Fatalf("stdout = %q, want local-done", result.Stdout)
+	}
+	data, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatalf("read helper pid: %v", err)
+	}
+	helper, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil || helper <= 0 {
+		t.Fatalf("invalid helper pid %q: %v", string(data), err)
+	}
+	t.Cleanup(func() { _ = syscall.Kill(helper, syscall.SIGKILL) })
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if err := syscall.Kill(helper, 0); err != nil || processZombie(helper) {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatalf("helper %d survived LocalBackend.Exec clean exit", helper)
+}

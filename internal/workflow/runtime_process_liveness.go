@@ -2,25 +2,21 @@ package workflow
 
 import (
 	"errors"
+	"fmt"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
+	"time"
+
+	"github.com/gitmoot/gitmoot/internal/subprocess"
 )
 
 // RuntimeProcessGroupID returns the process group recorded for pid from Linux
 // /proc. It is observation-only in Slice C; group killing belongs to Slice D.
 func RuntimeProcessGroupID(pid int) int {
-	data, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "stat"))
-	if err != nil {
-		return 0
-	}
-	closeParen := strings.LastIndexByte(string(data), ')')
-	if closeParen < 0 {
-		return 0
-	}
-	fields := strings.Fields(string(data[closeParen+1:]))
-	if len(fields) <= 2 {
+	fields, err := subprocess.ProcStatFields("/proc", pid)
+	if err != nil || len(fields) <= 2 {
 		return 0
 	}
 	pgid, _ := strconv.Atoi(fields[2])
@@ -68,18 +64,11 @@ func runtimeProcessLiveness(pid int, identity, procRoot string) (live bool, know
 }
 
 func runtimeProcessIdentity(pid int, procRoot string) (string, error) {
-	data, err := os.ReadFile(filepath.Join(procRoot, strconv.Itoa(pid), "stat"))
+	fields, err := subprocess.ProcStatFields(procRoot, pid)
 	if err != nil {
 		return "", err
 	}
-	// /proc/<pid>/stat's second field is parenthesized comm and may contain
-	// spaces or ')' characters. Split after its final ')' so fields[0] is field
-	// 3 (state); starttime is field 22, therefore fields[19].
-	closeParen := strings.LastIndexByte(string(data), ')')
-	if closeParen < 0 {
-		return "", errors.New("process stat missing command terminator")
-	}
-	fields := strings.Fields(string(data[closeParen+1:]))
+	// starttime is field 22 of proc(5).
 	if len(fields) <= 19 {
 		return "", errors.New("process stat missing starttime")
 	}
@@ -88,4 +77,44 @@ func runtimeProcessIdentity(pid int, procRoot string) (string, error) {
 		return "", errors.New("process stat has empty starttime")
 	}
 	return startTime, nil
+}
+
+const runtimeGroupSettleWait = 200 * time.Millisecond
+
+// verifyRuntimeGroupEmpty checks whether the recorded runtime process group has
+// no live members left. It requires runtimePID == runtimePGID (so the recorded
+// process was a dedicated process-group leader) and never treats the current
+// process's own group as a runtime group. On the common empty-group path this
+// does a single kill(-pgid, 0) syscall returning ESRCH.
+func verifyRuntimeGroupEmpty(runtimePID, runtimePGID int, recordedIdentity string) (empty bool, reason string) {
+	if runtimePGID <= 0 || runtimePID != runtimePGID || runtimePGID == syscall.Getpgrp() {
+		return true, ""
+	}
+	probeErr := syscall.Kill(-runtimePGID, 0)
+	if errors.Is(probeErr, syscall.ESRCH) {
+		return true, ""
+	}
+	deadline := time.Now().Add(runtimeGroupSettleWait)
+	for time.Now().Before(deadline) {
+		if !subprocess.GroupHasLiveMembers(runtimePGID) {
+			return true, ""
+		}
+		time.Sleep(10 * time.Millisecond)
+		probeErr = syscall.Kill(-runtimePGID, 0)
+		if errors.Is(probeErr, syscall.ESRCH) {
+			return true, ""
+		}
+	}
+	if !subprocess.GroupHasLiveMembers(runtimePGID) {
+		return true, ""
+	}
+	recordedIdentity = strings.TrimSpace(recordedIdentity)
+	currentIdentity := strings.TrimSpace(RuntimeProcessIdentity(runtimePGID))
+	if currentIdentity != "" && recordedIdentity != "" && currentIdentity != recordedIdentity {
+		// The leader PID/PGID was recycled to an unrelated process, which means
+		// our original process group already emptied.
+		return true, ""
+	}
+	return false, fmt.Sprintf("runtime process group %d still has live members after delivery (pid=%d, recorded_starttime=%q, current_leader_starttime=%q, probe=%v); retaining runtime_pgid",
+		runtimePGID, runtimePID, recordedIdentity, currentIdentity, probeErr)
 }
