@@ -85,7 +85,7 @@ func seedSharedCommitVerdict(t *testing.T, store *db.Store, id, head, decision, 
 	t.Helper()
 	seedDaemonMergeGateJob(t, store, db.Job{ID: id, Agent: "reviewer-" + id, Type: "review", State: string(workflow.JobSucceeded)}, workflow.JobPayload{
 		Repo: "owner/repo", Branch: "other-fix", PullRequest: 16, HeadSHA: head, TaskID: "task-1016",
-		ReviewRound: "review-1", Result: &workflow.AgentResult{Decision: decision, Summary: "fixture verdict"},
+		ReviewRound: "review-1", Result: &workflow.AgentResult{Decision: decision, Summary: "fixture verdict", TestsRun: []string{"go test ./... -> ok"}},
 	})
 	if err := store.ExecForTest(context.Background(), `UPDATE jobs SET created_at = ?, updated_at = ? WHERE id = ?`, recorded, recorded, id); err != nil {
 		t.Fatal(err)

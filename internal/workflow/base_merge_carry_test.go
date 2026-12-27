@@ -239,7 +239,7 @@ func TestCarryApprovalOnObservedHeadRefusesUnlessProven(t *testing.T) {
 		{name: "own patch changed", setup: func(_ *testing.T, _ *db.Store, engine *Engine) {
 			engine.ReviewChangedFiles = baseMergeOnlyScope("own/y.go")
 		}},
-		{name: "approval ran no tests", result: AgentResult{Decision: "approved", Summary: "ok"}},
+		{name: "approval ran no tests", result: AgentResult{Decision: "approved", Summary: "ok", TestsRun: []string{}}},
 		{name: "prior verdict is not an approval", result: AgentResult{Decision: "changes_requested", Summary: "fix it", TestsRun: []string{"go test ./..."}}},
 		{
 			// The compare API omits file modes, so it cannot prove an

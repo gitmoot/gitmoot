@@ -36,7 +36,7 @@ type HeadApproval struct {
 //   - every succeeded active verdict is effectively approved at
 //     blockingSeverity;
 //   - at least one of them is a whole-head approval (no --part) whose
-//     tests_run is non-empty.
+//     tests_run names a check that ran (RanACheck).
 //
 // Reviewer independence is not judged here: an in-session change has no
 // implement job to attribute, so that check stays with whoever merges.
@@ -48,7 +48,7 @@ func ReviewApprovalAtHead(jobs []db.Job, repo string, pullRequest int, headSHA, 
 	}
 	var approval *taskReview
 	approvalFolded := false
-	untested := ""
+	untested, untestedWhy := "", ""
 	for i := range selection.active {
 		review := &selection.active[i]
 		switch JobState(review.job.State) {
@@ -73,8 +73,11 @@ func ReviewApprovalAtHead(jobs []db.Job, repo string, pullRequest int, headSHA, 
 		if reviewPartOf(review.payload) != "" {
 			continue
 		}
-		if len(review.payload.Result.TestsRun) == 0 {
-			untested = review.job.ID
+		if !RanACheck(*review.payload.Result) {
+			untested, untestedWhy = review.job.ID, "tests_run names no check that ran"
+			if len(review.payload.Result.TestsRun) == 0 {
+				untestedWhy = "tests_run is empty"
+			}
 			continue
 		}
 		folded := strings.TrimSpace(review.payload.Result.Decision) != "approved"
@@ -86,7 +89,7 @@ func ReviewApprovalAtHead(jobs []db.Job, repo string, pullRequest int, headSHA, 
 		return HeadApproval{Approved: true, JobID: approval.job.ID, Folded: approvalFolded, ModelFallbacks: approval.payload.ReviewRefusalFallbacks}, nil
 	}
 	if untested != "" {
-		return HeadApproval{JobID: untested, Reason: fmt.Sprintf("approval %s at %s ran no tests (tests_run is empty)", untested, shortHead(headSHA))}, nil
+		return HeadApproval{JobID: untested, Reason: fmt.Sprintf("approval %s at %s ran no tests (%s)", untested, shortHead(headSHA), untestedWhy)}, nil
 	}
 	return HeadApproval{Reason: fmt.Sprintf("no approved whole-head review at %s", shortHead(headSHA))}, nil
 }

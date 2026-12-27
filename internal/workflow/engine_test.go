@@ -1896,6 +1896,19 @@ func seedAgent(t *testing.T, store *db.Store, name string, capabilities []string
 	}
 }
 
+// withFixtureCheck gives a verdict fixture that can approve (changes_requested
+// does, folded below the blocking severity) a check that ran, because an
+// approval counts only with one (#1247). A fixture that leaves TestsRun nil ran
+// one; a test of an approval that ran none sets an empty or a denying list.
+func withFixtureCheck(result *AgentResult) *AgentResult {
+	if result == nil || result.TestsRun != nil || (result.Decision != "approved" && result.Decision != "changes_requested") {
+		return result
+	}
+	checked := *result
+	checked.TestsRun = []string{"go test ./... -> ok"}
+	return &checked
+}
+
 func insertCompletedJob(t *testing.T, store *db.Store, job db.Job, payload JobPayload) {
 	t.Helper()
 	// #2004: the merge gate now resolves a runtime FAMILY and fails closed when it
@@ -1905,6 +1918,7 @@ func insertCompletedJob(t *testing.T, store *db.Store, job db.Job, payload JobPa
 	// Registering each on a family of its own preserves what every name-only
 	// expectation in this suite already assumed.
 	seedMergeGateFixtureAgent(t, store, job.Agent)
+	payload.Result = withFixtureCheck(payload.Result)
 	encoded, err := marshalPayload(payload)
 	if err != nil {
 		t.Fatalf("marshalPayload returned error: %v", err)

@@ -357,7 +357,7 @@ func TestPolicyMergeGateKeepsRuntimeFamilyDiversityAdvisory(t *testing.T) {
 			reviewPayload.Result = &AgentResult{
 				Decision: "approved", Summary: "approved",
 				Evidence: "executed", EvidenceDeclared: true,
-				TestsRun: []string{"focused production-path check"},
+				TestsRun: []string{"go test ./... -> ok"},
 			}
 			insertCompletedJob(t, store, db.Job{ID: "review-job", Agent: tc.reviewerAgent, Type: "review"}, reviewPayload)
 			seedFamilyAgent(t, store, tc.reviewerAgent, runtime.OmpRuntime)

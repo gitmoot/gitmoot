@@ -515,7 +515,7 @@ a comment or another table never turns it off.
    `review_skipped_standing_objection`, and PR-comment review replies on the
    pull request with the standing findings (pass `--full` to force a fresh
    review on the CLI or in a PR comment). When instead the last verdict
-   approved that head (a whole-head approval whose `tests_run` is not empty,
+   approved that head (a whole-head approval whose `tests_run` names a check that ran,
    with nothing unsettled or blocking at it) and the repository opted in, the
    approval carries to the new head. The opt-in is off by default, and is
    set for one repository or for every repository:
@@ -622,7 +622,9 @@ a comment or another table never turns it off.
 5. On `approved` at the current head with green CI, the gate merges (when
    automatic merge is on) or a `/gitmoot merge` comment asks it to (when it is
    off, and your role's `merge_rule` is `self`). If it holds, the reason names
-   the remedy. A repository that requires GitHub's merge queue never merges
+   the remedy. An approval that ran no check does not count
+   (references/RESULT_CONTRACT.md, `evidence`). A repository that requires
+   GitHub's merge queue never merges
    through Gitmoot: enqueue the head with
    `gh pr merge 42 --repo owner/repo --squash --match-head-commit <40-hex-sha>`.
    Wait on CI checks, not on the `gitmoot/merge-gate` status, which is

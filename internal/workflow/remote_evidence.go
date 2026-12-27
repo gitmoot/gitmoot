@@ -181,3 +181,30 @@ func outcomeReportsSuccess(outcome string) bool {
 	}
 	return outcomeSuccess.MatchString(cleaned)
 }
+
+// RanACheck reports whether a review's tests_run names at least one check that
+// ran in the review's own environment. It is what makes an approval count
+// (#1247): an entry that says the check did not run, that its tool was missing,
+// or that CI ran it instead is not one.
+//
+// An entry in the contract's "<command> -> <outcome>" form counts by its
+// successful outcome, because a command such as "cargo test" names no path.
+//
+// It asks per entry instead of reading Evidence, because the evidence mode
+// describes the whole review: one missing tool records a review as static_only
+// even when its other checks ran and passed.
+func RanACheck(result AgentResult) bool {
+	for _, entry := range result.TestsRun {
+		if IsCIVerifiedEntry(entry) || missingToolchain.MatchString(entry) {
+			continue
+		}
+		if entryClaimsExecution(entry) {
+			return true
+		}
+		if _, outcome, ok := parseCheckEntry(entry); ok && outcomeReportsSuccess(outcome) &&
+			!executionNegation.MatchString(normalizedEvidenceEntry(entry)) {
+			return true
+		}
+	}
+	return false
+}

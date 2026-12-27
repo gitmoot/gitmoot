@@ -252,13 +252,13 @@ func TestReviewRequestSupersedeReReviewsAnApprovalThatDeclaredNoEvidence(t *test
 	request := func(part string) []string {
 		return []string{"--repo", "owner/repo", "--pr", "12", "--head", head, "--branch", "feature/review", "--home", home, "--json", "--role", "joltra", "--part", part}
 	}
-	settleApproval := func(jobID string, declared bool) {
+	settleApproval := func(jobID string, declared bool, testsRun string) {
 		t.Helper()
 		payload, err := workflow.ParseJobPayload(mustGetJob(t, store, jobID).Payload)
 		if err != nil {
 			t.Fatal(err)
 		}
-		payload.Result = &workflow.AgentResult{Decision: "approved", Summary: "approved at this head", TestsRun: []string{"cargo test -> 129 passed"}, Evidence: workflow.EvidenceStaticOnly, EvidenceDeclared: declared}
+		payload.Result = &workflow.AgentResult{Decision: "approved", Summary: "approved at this head", TestsRun: []string{testsRun}, Evidence: workflow.EvidenceStaticOnly, EvidenceDeclared: declared}
 		encoded, err := json.Marshal(payload)
 		if err != nil {
 			t.Fatal(err)
@@ -272,7 +272,7 @@ func TestReviewRequestSupersedeReReviewsAnApprovalThatDeclaredNoEvidence(t *test
 	if failure != "" {
 		t.Fatal(failure)
 	}
-	settleApproval(undeclared.JobID, false)
+	settleApproval(undeclared.JobID, false, "cargo test -> 129 passed")
 	second, failure := runReviewRequestJSON(t, append(request("undeclared"), "--supersede", undeclared.JobID, "--reason", "evidence was dropped beside gitmoot_result")...)
 	if failure != "" {
 		t.Fatal(failure)
@@ -288,13 +288,27 @@ func TestReviewRequestSupersedeReReviewsAnApprovalThatDeclaredNoEvidence(t *test
 	if failure != "" {
 		t.Fatal(failure)
 	}
-	settleApproval(declared.JobID, true)
+	settleApproval(declared.JobID, true, "cargo test -> 129 passed")
 	var out, errOut strings.Builder
 	if code := runReview(append([]string{"request"}, append(request("declared"), "--supersede", declared.JobID, "--reason", "r")...), &out, &errOut); code == 0 || !strings.Contains(errOut.String(), "recorded evidence=static_only") || !strings.Contains(errOut.String(), "nothing to supersede") {
 		t.Fatalf("supersede of a declared static_only approval: exit %d stderr %q, want a refusal", code, errOut.String())
 	}
 	if claim, err := store.GetReviewRequest(ctx, partSubjectKey(t, head, "declared")); err != nil || claim.JobID != declared.JobID {
 		t.Fatalf("claim after refused supersede = %+v (%v), want it unchanged on %s", claim, err, declared.JobID)
+	}
+
+	// #1247: an approval that ran no check approves nothing, declared or not.
+	unchecked, failure := runReviewRequestJSON(t, request("unchecked")...)
+	if failure != "" {
+		t.Fatal(failure)
+	}
+	settleApproval(unchecked.JobID, true, "could not run cargo test -p herdr ./...")
+	again, failure := runReviewRequestJSON(t, append(request("unchecked"), "--supersede", unchecked.JobID, "--reason", "ran no check")...)
+	if failure != "" {
+		t.Fatal(failure)
+	}
+	if again.Supersedes != unchecked.JobID {
+		t.Fatalf("supersede request = %+v, want a new job superseding %s", again, unchecked.JobID)
 	}
 }
 

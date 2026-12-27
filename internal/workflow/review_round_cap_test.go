@@ -653,7 +653,7 @@ func stopRoundContinuation(uid, file string, regression bool) string {
 	}
 	return fmt.Sprintf(`{"gitmoot_result":{"decision":"changes_requested","severity":"P1","summary":"stop round","evidence":"static_only","findings":[`+
 		`{"severity":"P1","title":"parser still drops the last row","detail":"the off-by-one is unchanged",%s"continues_uid":%q,"regression_vs_base":%t,"trigger":"parsing 2-row CSV","base_vs_head":{"base":"parses 2 rows","head":"drops row 2"}}`+
-		`],"changes_made":[],"tests_run":[],"needs":[]}}`, location, uid, regression)
+		`],"changes_made":[],"tests_run":["go test ./..."],"needs":[]}}`, location, uid, regression)
 }
 
 // runStopRoundReviewIntoLedger runs a stop-round review at head through

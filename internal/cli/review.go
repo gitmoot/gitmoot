@@ -262,7 +262,7 @@ func runReviewRequest(args []string, stdout, stderr io.Writer) int {
 	fs.BoolVar(&opts.full, "full", false, "review the full diff against the PR base even when a prior verdict at an ancestor head could bound the review")
 	fs.BoolVar(&opts.postMerge, "post-merge", false, "review an already-merged head; findings become follow-ups instead of blocking a merge. A plain request at a head with an executed pre-merge verdict attaches to that verdict instead of reviewing the same tree again")
 	fs.StringVar(&opts.part, "part", "", "one part of a split review of the same head: a slug of letters, digits and dashes (e.g. mm-12-mm-15)")
-	fs.StringVar(&opts.supersede, "supersede", "", "re-review at the same head: the settled review (of this --part, or the whole-head review without --part) whose verdict this request replaces once it lands; it must be blocking, an approval whose reviewer declared no evidence mode (stored static_only by default), or an approval while the findings ledger still lists obligations at that head (see gitmoot findings --at-head); same reviewer only; requires --reason")
+	fs.StringVar(&opts.supersede, "supersede", "", "re-review at the same head: the settled review (of this --part, or the whole-head review without --part) whose verdict this request replaces once it lands; it must be blocking, an approval whose reviewer declared no evidence mode (stored static_only by default), an approval whose tests_run names no check that ran, or an approval while the findings ledger still lists obligations at that head (see gitmoot findings --at-head); same reviewer only; requires --reason")
 	fs.StringVar(&opts.supersedeReason, "reason", "", "why --supersede re-reviews the part; recorded on both runs")
 	fs.BoolVar(&opts.noExecution, "no-execution", false, "review by reading code and the exact-head CI evidence only; the reviewer seat cannot run any program (omp, local backend, linux/amd64)")
 	fs.StringVar(&opts.beyondRoundCeiling, "beyond-round-ceiling", "", "request a pre-merge review past the review round ceiling (stop_round + 2) anyway; the reason is recorded on the review. Past the ceiling the seat ships with a follow-up issue or redesigns")
@@ -992,9 +992,9 @@ func supersedeScope(part string) string {
 //     purpose and normalized part (the claim key is all of those);
 //   - it must be settled: not queued, running or scheduled for an automatic
 //     retry, and carry a BLOCKING verdict, an approval whose reviewer declared
-//     no evidence mode, or an approval at a head where the findings ledger
-//     still lists obligations (#2653); any other approval blocks nothing, so
-//     there is nothing to supersede;
+//     no evidence mode, an approval that ran no check (#1247), or an approval
+//     at a head where the findings ledger still lists obligations (#2653); any
+//     other approval blocks nothing, so there is nothing to supersede;
 //   - the claim moves by compare-and-set from that exact job, so of two
 //     competing superseders exactly one wins;
 //   - NOTHING here touches the old job, its result or findings. Its objection
@@ -1047,8 +1047,14 @@ func takeSupersededPartClaim(ctx context.Context, store *db.Store, subjectKey, r
 		// reviewer: jerryfane/herdr#513 ran its checks, wrote evidence beside
 		// the gitmoot_result object where it was dropped, and was stuck. A
 		// DECLARED static_only, or an executed claim the engine clamped, is the
-		// reviewer's own statement and stays outside this route.
+		// reviewer's own statement and stays outside this route while it names a
+		// check that ran.
 		if !workflow.EvidenceWasDeclared(*payload.Result) && !workflow.EvidenceWasExecuted(*payload.Result) {
+			break
+		}
+		// #1247: an approval that ran no check approves nothing, and a plain
+		// request attaches to it, so this is its only exit at the same head.
+		if !workflow.RanACheck(*payload.Result) {
 			break
 		}
 		// #2653: an approval normally blocks nothing, but the findings ledger can
