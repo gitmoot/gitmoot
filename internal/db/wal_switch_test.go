@@ -22,12 +22,18 @@ func lockedNewDatabase(t *testing.T) (path string, release func()) {
 	}
 	t.Cleanup(func() { _ = raw.Close() })
 	raw.SetMaxOpenConns(1)
-	for _, statement := range []string{`CREATE TABLE t(x)`, `BEGIN IMMEDIATE`} {
+	// The COMMIT in release needs every reader gone. Without a busy timeout one
+	// read of the opening store at that moment refuses it, and the lock stays.
+	for _, statement := range []string{`PRAGMA busy_timeout=5000`, `CREATE TABLE t(x)`, `BEGIN IMMEDIATE`} {
 		if _, err := raw.Exec(statement); err != nil {
 			t.Fatal(err)
 		}
 	}
-	return path, func() { _, _ = raw.Exec(`COMMIT`) }
+	return path, func() {
+		if _, err := raw.Exec(`COMMIT`); err != nil {
+			t.Errorf("release the lock: %v", err)
+		}
+	}
 }
 
 func TestOpenWaitsWhileANewDatabaseIsLocked(t *testing.T) {
