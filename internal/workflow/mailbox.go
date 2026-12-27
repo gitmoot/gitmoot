@@ -1329,6 +1329,30 @@ func (m Mailbox) run(ctx context.Context, jobID string, agent runtime.Agent, ada
 	// only tried after the clean path failed on the whole output.
 	result, resultRepair, parseErr := extractAgentResultForActionAllowingRepair(firstRaw, job.Type)
 	if parseErr != nil {
+		lastRaw := firstRaw
+		lastDiag := firstDiag
+		// If the run context ended during a drain or between repair attempts,
+		// fail the job on a detached write context instead of returning a raw
+		// context error and leaving a foreground job stuck in running (#3400).
+		failIfContextDone := func(err error, diag *FailureDiagnostics) error {
+			runErr := ctx.Err()
+			if runErr == nil {
+				return err
+			}
+			writeCtx, cancelWrite := terminalWriteContext(ctx)
+			defer cancelWrite()
+			if stateErr := m.ensureRunning(writeCtx, job.ID); stateErr != nil {
+				return stateErr
+			}
+			_ = m.modifyPayload(writeCtx, job.ID, func(p *JobPayload) { p.applyRunFields(payload) })
+			m.storeFailureDiagnostics(ctx, job.ID, &payload, diag)
+			salvaged := m.salvagePartialReviewFindings(ctx, job, &payload)
+			failErr := m.fail(ctx, job.ID, fmt.Sprintf("delivery failed: %v", runErr))
+			if salvaged && failErr == nil {
+				m.recordSalvagedFindingsToLedger(ctx, job.ID)
+			}
+			return runErr
+		}
 		// The agent may have delivered useful work but omitted the required
 		// gitmoot_result envelope. Re-ask with the repair prompt up to
 		// maxRepairAttempts times to salvage a recoverable missing envelope before
@@ -1336,23 +1360,21 @@ func (m Mailbox) run(ctx context.Context, jobID string, agent runtime.Agent, ada
 		// malformed_output event once, preserving the existing event semantics, then
 		// loop the (previously single) repair re-ask.
 		if err := m.modifyPayload(ctx, job.ID, func(p *JobPayload) { p.applyRunFields(payload) }); err != nil {
-			return AgentResult{}, err
+			return AgentResult{}, failIfContextDone(err, lastDiag)
 		}
 		if err := m.addEvent(ctx, job.ID, "malformed_output", parseErr.Error()); err != nil {
-			return AgentResult{}, err
+			return AgentResult{}, failIfContextDone(err, lastDiag)
 		}
 
-		lastRaw := firstRaw
-		lastDiag := firstDiag
 		for attempt := 1; attempt <= maxRepairAttempts; attempt++ {
 			// Re-check cancellation before each repair delivery so a job cancelled
 			// during the repair window is not re-asked (preserves the cancellation
 			// guards).
 			if err := m.ensureRunning(ctx, job.ID); err != nil {
-				return AgentResult{}, err
+				return AgentResult{}, failIfContextDone(err, lastDiag)
 			}
 			if err := m.addEvent(ctx, job.ID, "repair_retry", fmt.Sprintf("retrying with repair prompt (attempt %d of %d)", attempt, maxRepairAttempts)); err != nil {
-				return AgentResult{}, err
+				return AgentResult{}, failIfContextDone(err, lastDiag)
 			}
 
 			repairPrompt := prompts.RenderRepairPrompt(lastRaw, parseErr)
@@ -1405,11 +1427,11 @@ func (m Mailbox) run(ctx context.Context, jobID string, agent runtime.Agent, ada
 				break
 			}
 			if err := m.modifyPayload(ctx, job.ID, func(p *JobPayload) { p.applyRunFields(payload) }); err != nil {
-				return AgentResult{}, err
+				return AgentResult{}, failIfContextDone(err, lastDiag)
 			}
 			if identicalRetry {
 				if err := m.addEvent(ctx, job.ID, repairRetryIdenticalEvent, fmt.Sprintf("stopping after attempt %d of %d: the re-ask returned byte-identical output (%d bytes), so a further attempt cannot differ", attempt, maxRepairAttempts, len(repairRaw))); err != nil {
-					return AgentResult{}, err
+					return AgentResult{}, failIfContextDone(err, lastDiag)
 				}
 				break
 			}
@@ -1515,14 +1537,11 @@ func (m Mailbox) run(ctx context.Context, jobID string, agent runtime.Agent, ada
 	}
 	// #2799: last, after every check that can fail the job, because the round
 	// cap files its follow-up issues as part of stamping and a failed job must
-	// not have filed any. Keep the live run context while it has not expired so
-	// GitHub issue filing is not capped at 30 s; fall back to settleCtx only
-	// when the run deadline already passed during group drain.
-	roundCapCtx := ctx
-	if roundCapCtx.Err() != nil {
-		roundCapCtx = settleCtx
-	}
+	// not have filed any. Detached from the run deadline with a two-minute bound
+	// sized for filing follow-up issues on GitHub.
+	roundCapCtx, cancelRoundCap := context.WithTimeout(context.WithoutCancel(ctx), roundCapStampGrace)
 	m.stampReviewRoundCap(roundCapCtx, job, &payload)
+	cancelRoundCap()
 	state := stateForDecision(result.Decision)
 	message := fmt.Sprintf("job %s", state)
 	if err := m.finishWithPayload(settleCtx, job.ID, state, message, payload); err != nil {
@@ -1971,7 +1990,10 @@ func (m Mailbox) fail(ctx context.Context, jobID string, message string) error {
 	return m.finish(ctx, jobID, JobFailed, message)
 }
 
-const terminalWriteGrace = 30 * time.Second
+const (
+	terminalWriteGrace = 30 * time.Second
+	roundCapStampGrace = 2 * time.Minute
+)
 
 // terminalWriteContext detaches terminal persistence from the run deadline while
 // retaining values (including the runtime-session owner token), and bounds every

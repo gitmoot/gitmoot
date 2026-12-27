@@ -1469,3 +1469,122 @@ func TestMailboxRunOperatorCancelDuringGroupDrainStaysCancelled(t *testing.T) {
 		t.Fatalf("state = %q, want cancelled", stored.State)
 	}
 }
+
+func TestMailboxRunMalformedOutputFailsWhenDeadlineFallsInGroupDrain(t *testing.T) {
+	ctx := context.Background()
+	store := openTestStore(t)
+	mailbox := Mailbox{store: store}
+	if _, err := mailbox.Enqueue(ctx, JobRequest{
+		ID: "drain-malformed-shell", Agent: "worker", Action: "ask", Repo: "gitmoot/gitmoot",
+	}); err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+	pidFile := filepath.Join(t.TempDir(), "helper.pid")
+	agent := runtime.Agent{
+		Name:       "worker",
+		Role:       "reviewer",
+		Runtime:    runtime.ShellRuntime,
+		RuntimeRef: `sleep 60 >/dev/null 2>&1 & echo $! > ` + pidFile + `; printf 'not valid json'`,
+		RepoScope:  "gitmoot/gitmoot",
+	}
+	runCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+	defer cancel()
+
+	if _, err := mailbox.Run(runCtx, "drain-malformed-shell", agent, runtime.ShellAdapter{}); err == nil {
+		t.Fatal("mailbox.Run succeeded on malformed output after deadline")
+	}
+	if !errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+		t.Fatalf("runCtx.Err() = %v, want context.DeadlineExceeded", runCtx.Err())
+	}
+	data, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatalf("read helper pid: %v", err)
+	}
+	helper, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil || helper <= 0 {
+		t.Fatalf("invalid helper pid %q: %v", string(data), err)
+	}
+	t.Cleanup(func() { _ = syscall.Kill(helper, syscall.SIGKILL) })
+	assertHelperGone(t, helper, "malformed output deadline during group drain")
+
+	stored, err := store.GetJob(ctx, "drain-malformed-shell")
+	if err != nil {
+		t.Fatalf("GetJob: %v", err)
+	}
+	if stored.State != string(JobFailed) {
+		t.Fatalf("state = %q, want failed", stored.State)
+	}
+	payload, err := ParseJobPayload(stored.Payload)
+	if err != nil {
+		t.Fatalf("ParseJobPayload: %v", err)
+	}
+	if len(payload.RawOutputs) != 1 || payload.RawOutputs[0] != "not valid json" {
+		t.Fatalf("RawOutputs = %+v, want [not valid json]", payload.RawOutputs)
+	}
+}
+
+func TestMailboxRunMalformedOutputFailsWhenContextEndsBetweenRepairs(t *testing.T) {
+	ctx := context.Background()
+	store := openTestStore(t)
+	mailbox := Mailbox{store: store}
+	agent := runtime.Agent{Name: "worker", Runtime: runtime.ShellRuntime, RuntimeRef: "printf ok", RepoScope: "gitmoot/gitmoot", Role: "reviewer"}
+
+	t.Run("running job ends failed", func(t *testing.T) {
+		if _, err := mailbox.Enqueue(ctx, JobRequest{
+			ID: "repair-ctx-expired", Agent: "worker", Action: "ask", Repo: "gitmoot/gitmoot",
+		}); err != nil {
+			t.Fatalf("Enqueue: %v", err)
+		}
+		runCtx, cancelRun := context.WithCancel(ctx)
+		defer cancelRun()
+		calls := 0
+		adapter := &fakeDelivery{
+			outputs: []string{"malformed-first", "malformed-repair-1"},
+			onDeliver: func() {
+				calls++
+				if calls == 2 {
+					cancelRun()
+				}
+			},
+		}
+		if _, err := mailbox.Run(runCtx, "repair-ctx-expired", agent, adapter); err == nil {
+			t.Fatal("mailbox.Run succeeded after context cancel between repairs")
+		}
+		stored, err := store.GetJob(ctx, "repair-ctx-expired")
+		if err != nil {
+			t.Fatalf("GetJob: %v", err)
+		}
+		if stored.State != string(JobFailed) {
+			t.Fatalf("state = %q, want failed", stored.State)
+		}
+	})
+
+	t.Run("cancelled job stays cancelled", func(t *testing.T) {
+		if _, err := mailbox.Enqueue(ctx, JobRequest{
+			ID: "repair-ctx-cancelled", Agent: "worker", Action: "ask", Repo: "gitmoot/gitmoot",
+		}); err != nil {
+			t.Fatalf("Enqueue: %v", err)
+		}
+		runCtx, cancelRun := context.WithCancel(ctx)
+		defer cancelRun()
+		adapter := &fakeDelivery{
+			outputs: []string{"malformed-first"},
+			onDeliver: func() {
+				if err := store.UpdateJobState(ctx, "repair-ctx-cancelled", string(JobCancelled)); err != nil {
+					t.Fatalf("UpdateJobState: %v", err)
+				}
+				cancelRun()
+			},
+		}
+		if _, err := mailbox.Run(runCtx, "repair-ctx-cancelled", agent, adapter); err == nil {
+			t.Fatal("mailbox.Run succeeded on cancelled job")
+		}
+		stored, err := store.GetJob(ctx, "repair-ctx-cancelled")
+		if err != nil {
+			t.Fatalf("GetJob: %v", err)
+		}
+		if stored.State != string(JobCancelled) {
+			t.Fatalf("state = %q, want cancelled", stored.State)
+		}
+	})
+}

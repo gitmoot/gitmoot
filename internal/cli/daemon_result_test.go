@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/gitmoot/gitmoot/internal/db"
+	"github.com/gitmoot/gitmoot/internal/github"
 	"github.com/gitmoot/gitmoot/internal/runtime"
 	"github.com/gitmoot/gitmoot/internal/subprocess"
 	"github.com/gitmoot/gitmoot/internal/workflow"
@@ -291,19 +292,22 @@ func TestRunDeadlineDuringGroupDrainLeavesSucceededAndQueuesAdvanceRetry(t *test
 	seedDaemonWorkerAgent(t, store, "audit", runtime.ShellRuntime, cmd, []string{"ask"}, "owner/repo")
 	enqueueDaemonWorkerJob(t, store, workflow.JobRequest{
 		ID: "job-drain-advance-retry", Agent: "audit", Action: "ask", Repo: "owner/repo",
-		Branch: "main", JobTimeout: "1500ms",
+		Branch: "main", PullRequest: 42, JobTimeout: "1500ms",
 	})
 	job, err := store.GetJob(ctx, "job-drain-advance-retry")
 	if err != nil {
 		t.Fatal(err)
 	}
-	worker := defaultJobWorker(store, io.Discard)
+	var stdout bytes.Buffer
+	commenter := &cliPollFakeGitHub{}
+	worker := defaultJobWorker(store, &stdout)
 	worker.CheckoutValidator = func(context.Context, db.Job, workflow.JobPayload, runtime.Agent) (string, error) {
 		return t.TempDir(), nil
 	}
 	worker.AdapterFactory = func(runtime.Agent, string) (workflow.DeliveryAdapter, error) {
 		return runtime.ShellAdapter{}, nil
 	}
+	worker.CommenterFactory = func(string) github.Client { return commenter }
 
 	if err := worker.run(ctx, job); err != nil {
 		t.Fatalf("worker.run returned error: %v", err)
@@ -342,6 +346,18 @@ func TestRunDeadlineDuringGroupDrainLeavesSucceededAndQueuesAdvanceRetry(t *test
 	}
 	if payload.Result == nil || payload.Result.Decision != "approved" {
 		t.Fatalf("stored result = %+v, want approved", payload.Result)
+	}
+	if payload.FailureDiagnostics != nil {
+		t.Fatalf("unexpected FailureDiagnostics on succeeded job: %+v", payload.FailureDiagnostics)
+	}
+	if strings.Contains(stdout.String(), "failed:") {
+		t.Fatalf("worker stdout logged failure for succeeded job: %q", stdout.String())
+	}
+	if len(commenter.posted) != 1 {
+		t.Fatalf("posted comments = %d, want 1", len(commenter.posted))
+	}
+	if strings.Contains(commenter.posted[0].body, "job_timeout") || strings.Contains(commenter.posted[0].body, "Diagnostic:") || strings.Contains(commenter.posted[0].body, "context deadline exceeded") {
+		t.Fatalf("PR comment carried timeout diagnostic for succeeded job: %q", commenter.posted[0].body)
 	}
 	events, err := store.ListJobEvents(ctx, job.ID)
 	if err != nil {
