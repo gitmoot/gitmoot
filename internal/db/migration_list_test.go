@@ -30,11 +30,13 @@ func TestMigrationListMatchesTheCode(t *testing.T) {
 		t.Fatalf("append the new migrations to internal/db/%s:\n%s", migrationListFile, missing)
 	}
 	gotLines, wantLines := strings.Split(got, "\n"), strings.Split(want.String(), "\n")
-	for index := range min(len(gotLines), len(wantLines)) {
+	if len(gotLines) > len(wantLines) {
+		t.Fatalf("internal/db/%s has %d lines, the code has only %d migrations", migrationListFile, len(gotLines)-1, len(migrations))
+	}
+	for index := range gotLines {
 		if gotLines[index] != wantLines[index] {
 			t.Fatalf("migration %d changed or moved. A migration on main stays as it is: put the change in a new one at the end.\nlist: %s\ncode: %s",
 				index+1, gotLines[index], wantLines[index])
 		}
 	}
-	t.Fatalf("internal/db/%s has %d lines, the code has %d migrations", migrationListFile, len(gotLines)-1, len(migrations))
 }

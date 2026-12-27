@@ -10,15 +10,8 @@ set -euo pipefail
 base="${1:?usage: check-migration-order.sh BASE}"
 list=internal/db/testdata/migrations.sha256
 
-git rev-parse --verify --quiet "$base^{commit}" >/dev/null || {
-  echo "unknown base commit $base" >&2
-  exit 1
-}
-# Only the pull request that adds the list has a base without it.
-if [[ -z "$(git ls-tree --name-only "$base" -- "$list")" ]]; then
-  echo "$base has no $list yet"
-  exit 0
-fi
+root="$(git rev-parse --show-toplevel)"
+cd "$root"
 want="$(mktemp)"
 trap 'rm -f "$want"' EXIT
 git show "$base:$list" >"$want"
