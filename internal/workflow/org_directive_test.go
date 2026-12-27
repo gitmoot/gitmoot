@@ -26,4 +26,17 @@ func TestOrgDirectiveNoteSchemas(t *testing.T) {
 			}
 		})
 	}
+	for _, body := range []string{
+		"[org:directive-cancel id=42 by=owner replaced-by=0]",
+		"[org:directive-cancel id=42 by=owner replaced-by=x]",
+		"[org:directive-cancel id=42 by=owner other=43]",
+		"[org:directive-cancel id=42 replaced-by=43]",
+	} {
+		if id, by, ok := ParseOrgDirectiveCancelNote(body); ok {
+			t.Errorf("parse(%q) = (%d, %q), want it refused", body, id, by)
+		}
+	}
+	if _, _, ok := ParseOrgDirectiveDoneNote("[org:directive-done id=42 by=worker replaced-by=43]"); ok {
+		t.Error("a done receipt took the field of a cancel receipt")
+	}
 }

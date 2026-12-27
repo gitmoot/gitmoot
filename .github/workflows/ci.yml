@@ -60,7 +60,19 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       code: ${{ steps.diff.outputs.code }}
+      race-packages: ${{ steps.race.outputs.packages }}
+      race-shards: ${{ steps.race.outputs.shards }}
     steps:
+      - name: Race packages and shards
+        # The only list of what the race lanes run. The race builds, the race
+        # runs and the "race build" gate all read it, so they cannot drift.
+        id: race
+        run: |
+          packages='[{"package":"cli","shards":8},{"package":"db","shards":2},{"package":"workflow","shards":4},{"package":"daemon","shards":1}]'
+          {
+            echo "packages=$packages"
+            echo "shards=$(jq -c '[.[] | . as $p | range(.shards) | {package: $p.package, shard: ., shards: $p.shards}]' <<<"$packages")"
+          } | tee -a "$GITHUB_OUTPUT"
       - name: Checkout
         uses: actions/checkout@v4
         with:
@@ -104,13 +116,8 @@ jobs:
 
       - name: Compile what the test lane compiles
         if: steps.go.outputs.cache-hit != 'true'
-        env:
-          CGO_ENABLED: "0"
         run: |
-          for t in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do
-            GOOS="${t%/*}" GOARCH="${t#*/}" go build -o /dev/null ./cmd/gitmoot
-          done
-          export CGO_ENABLED=1
+          scripts/cross-build.sh
           go build ./...
           go vet ./...
           go test -run '^$' ./...
@@ -146,17 +153,9 @@ jobs:
         run: go build ./...
 
       - name: Cross-build every release target
-        # release.yml ships these targets; a Linux-only API once broke the
-        # darwin release build unnoticed for two months (#2537). Keep this
-        # list identical to release.yml's.
-        env:
-          CGO_ENABLED: "0"
         run: |
-          for t in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do
-            echo "building $t"
-            GOOS="${t%/*}" GOARCH="${t#*/}" go build -o /dev/null ./cmd/gitmoot
-          done
-          GOOS=darwin GOARCH=arm64 go vet ./internal/toolchain/
+          scripts/cross-build.sh
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go vet ./internal/toolchain/
 
       - name: Generated contract is current
         # The gitmoot_result reply contract is single-sourced from the workflow
@@ -239,15 +238,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - package: cli
-            shards: 8
-          - package: db
-            shards: 2
-          - package: workflow
-            shards: 4
-          - package: daemon
-            shards: 1
+        include: ${{ fromJSON(needs.changes.outputs.race-packages) }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -326,6 +317,7 @@ jobs:
           RACE: ${{ needs.race.result }}
           CLASSIFY: ${{ needs.changes.result }}
           CODE: ${{ needs.changes.outputs.code }}
+          SHARDS: ${{ needs.changes.outputs.race-shards }}
         run: |
           set -euo pipefail
           echo "classify diff: $CLASSIFY (code=$CODE); race build: $RESULT; race: $RACE"
@@ -336,15 +328,10 @@ jobs:
             exit 0
           fi
           [ "$RESULT" = success ] && [ "$RACE" = success ] || exit 1
-          # Package and number of shards, as in the two matrices.
-          legs=()
-          for spec in cli:8 db:2 workflow:4 daemon:1; do
-            pkg=${spec%:*} shards=${spec#*:}
-            legs+=("race build (internal/$pkg)")
-            for ((shard = 0; shard < shards; shard++)); do
-              legs+=("race (internal/$pkg, shard $shard/$shards)")
-            done
-          done
+          names=$(jq -r '(map("race build (internal/\(.package))") | unique[]),
+            (.[] | "race (internal/\(.package), shard \(.shard)/\(.shards))")' <<<"$SHARDS")
+          mapfile -t legs <<<"$names"
+          [ -n "${legs[0]}" ] || { echo "no race legs listed"; exit 1; }
           for try in 1 2 3 4 5 6 7 8 9 10 11 12; do
             jobs=$(gh api --paginate "repos/$REPO/actions/runs/$RUN_ID/jobs?filter=latest&per_page=100" \
               --jq '.jobs[] | select(.name | startswith("race ")) | "\(.name)=\(.conclusion)"')
@@ -374,22 +361,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - {package: cli, shard: 0, shards: 8}
-          - {package: cli, shard: 1, shards: 8}
-          - {package: cli, shard: 2, shards: 8}
-          - {package: cli, shard: 3, shards: 8}
-          - {package: cli, shard: 4, shards: 8}
-          - {package: cli, shard: 5, shards: 8}
-          - {package: cli, shard: 6, shards: 8}
-          - {package: cli, shard: 7, shards: 8}
-          - {package: db, shard: 0, shards: 2}
-          - {package: db, shard: 1, shards: 2}
-          - {package: workflow, shard: 0, shards: 4}
-          - {package: workflow, shard: 1, shards: 4}
-          - {package: workflow, shard: 2, shards: 4}
-          - {package: workflow, shard: 3, shards: 4}
-          - {package: daemon, shard: 0, shards: 1}
+        include: ${{ fromJSON(needs.changes.outputs.race-shards) }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4

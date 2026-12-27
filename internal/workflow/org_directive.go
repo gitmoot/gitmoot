@@ -60,15 +60,7 @@ func FormatOrgDirectiveReplacedNote(directiveID int64, by string, replacedBy int
 
 // ParseOrgDirectiveCancelNote reads both forms of the cancel receipt.
 func ParseOrgDirectiveCancelNote(body string) (directiveID int64, by string, ok bool) {
-	if values, content, parsed := parseAddressedOrgNote("directive-cancel", body); parsed && values["replaced-by"] != "" {
-		id, err := strconv.ParseInt(values["id"], 10, 64)
-		successor, successorErr := strconv.ParseInt(values["replaced-by"], 10, 64)
-		if content != "" || len(values) != 3 || values["by"] == "" || err != nil || id <= 0 || successorErr != nil || successor <= 0 {
-			return 0, "", false
-		}
-		return id, values["by"], true
-	}
-	return parseOrgDirectiveReceipt("directive-cancel", body)
+	return parseOrgDirectiveReceipt("directive-cancel", body, "replaced-by")
 }
 
 // FormatOrgDirectiveExhaustedNote records that a nudge ladder ran to its cap
@@ -125,9 +117,20 @@ func ParseOrgDirectiveDeliveredNote(body string) (directiveID int64, to string, 
 	return id, values["to"], true
 }
 
-func parseOrgDirectiveReceipt(kind, body string) (directiveID int64, by string, ok bool) {
+// parseOrgDirectiveReceipt reads a receipt with the fields id and by. Each key
+// of optionalIDs may stand beside them and must then hold a positive id.
+func parseOrgDirectiveReceipt(kind, body string, optionalIDs ...string) (directiveID int64, by string, ok bool) {
 	values, content, ok := parseAddressedOrgNote(kind, body)
-	if !ok || content != "" || len(values) != 2 || values["by"] == "" {
+	fields := 2
+	for _, key := range optionalIDs {
+		if value, present := values[key]; present {
+			if id, err := strconv.ParseInt(value, 10, 64); err != nil || id <= 0 {
+				return 0, "", false
+			}
+			fields++
+		}
+	}
+	if !ok || content != "" || len(values) != fields || values["by"] == "" {
 		return 0, "", false
 	}
 	directiveID, err := strconv.ParseInt(values["id"], 10, 64)

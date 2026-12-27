@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"strings"
 	"testing"
 
@@ -63,6 +64,17 @@ func TestSubscribeAgainKeepsRepoAccess(t *testing.T) {
 
 // #1777: a refusal comes before any run exists. If the reviewer worked on the
 // repo before, the refusal is recorded on its last successful run there.
+// #3391: a failed lookup of the last successful run is not "never ran here".
+func TestRefusalNamesAFailedLookup(t *testing.T) {
+	store := daemonWorkerStore(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	got := refusedAgentAccess(ctx, store, "audit", "owner/repo").Error()
+	if want := `reviewer "audit" is not allowed on "owner/repo" (not recorded: context canceled)`; got != want {
+		t.Fatalf("refusal = %q, want %q", got, want)
+	}
+}
+
 func TestRefusedDispatchOfAFormerlyAllowedAgentIsRecorded(t *testing.T) {
 	home := t.TempDir()
 	t.Chdir(readonlyWorktreeGitCheckout(t, "owner/repo"))

@@ -285,16 +285,6 @@ WHERE state = 'delivered'
 	AND attempted_at <= ?
 ORDER BY attempted_at, id`
 
-const workflowNoteTimeLayout = "2006-01-02 15:04:05"
-
-const roleSentMessageSinceSQL = `
-SELECT n.created_at
-FROM messages m
-JOIN workflow_notes n ON n.id = m.id
-WHERE m.sender = ?
-ORDER BY m.id DESC
-LIMIT 1`
-
 const listNoTurnEpisodeWakeIDsSQL = `
 SELECT id
 FROM wake_outbox
@@ -385,24 +375,6 @@ func (s *Store) ListRecentDeliveredPaneWakes(ctx context.Context, since, before 
 		out = append(out, DeliveredPaneWake{ID: id, TargetRole: targetRole, AttemptedAt: attemptedAt})
 	}
 	return out, rows.Err()
-}
-
-// RoleSentMessageSince reports whether role sent a message strictly after since
-// (at whole-second UTC resolution matching workflow_notes.created_at).
-func (s *Store) RoleSentMessageSince(ctx context.Context, role string, since time.Time) (bool, error) {
-	role = strings.ToLower(strings.TrimSpace(role))
-	if role == "" {
-		return false, nil
-	}
-	var createdAt string
-	err := s.db.QueryRowContext(ctx, roleSentMessageSinceSQL, role).Scan(&createdAt)
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	return createdAt > since.UTC().Format(workflowNoteTimeLayout), nil
 }
 
 // MessageNoTurnNotice describes one stuck episode for one recipient role:

@@ -128,13 +128,6 @@ func TestMessageNoTurnNoticeMigrationAndQueryPlan(t *testing.T) {
 		strings.Contains(stampCarriedPlan, "SCAN wake_outbox") {
 		t.Fatalf("stampCarriedNoTurnNoticeSQL plan does not use coalesced_into index:\n%s", stampCarriedPlan)
 	}
-	sentPlan := explainPlan(t, store, roleSentMessageSinceSQL, "worker")
-	if !strings.Contains(sentPlan, "idx_messages_sender_id") ||
-		!strings.Contains(sentPlan, "SEARCH n USING INTEGER PRIMARY KEY") ||
-		strings.Contains(sentPlan, "TEMP B-TREE") ||
-		strings.Contains(sentPlan, "SCAN ") {
-		t.Fatalf("roleSentMessageSinceSQL plan does not use idx_messages_sender_id + PK search:\n%s", sentPlan)
-	}
 
 	// Atomicity and coalesced rows: two messages coalesced into one delivered
 	// survivor. First call fails on empty watcher body and must roll back BOTH

@@ -1957,7 +1957,10 @@ const agentAccessRefusedEventKind = "agent_access_refused"
 func refusedAgentAccess(ctx context.Context, store *db.Store, agentName, repo string) error {
 	refusal := fmt.Errorf("reviewer %q is not allowed on %q", agentName, repo)
 	jobID, found, err := store.LastSucceededJobOfAgentOnRepo(ctx, agentName, repo)
-	if err != nil || !found {
+	if err != nil {
+		return fmt.Errorf("%w (not recorded: %v)", refusal, err)
+	}
+	if !found {
 		return refusal
 	}
 	refusal = fmt.Errorf("%w, but was before (last successful run %s); to allow it again: gitmoot reviewer allow %s --repo %s", refusal, jobID, agentName, repo)

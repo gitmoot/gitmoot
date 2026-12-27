@@ -113,6 +113,26 @@ func TestReplacedDirectiveIsNoLongerNudged(t *testing.T) {
 	}
 }
 
+// #3392: the open list is oldest first over all roles; a store with more open
+// directives than its default window hid the newer ones from the hint.
+func TestOpenDirectiveHintSeesPastTheDefaultWindow(t *testing.T) {
+	home := t.TempDir()
+	writeDirectiveTTLConfig(t, home, "supervisor", 10*time.Minute, 10*time.Minute, 1)
+	store := openDirectiveTTLStore(t, home)
+	defer store.Close()
+	for range 201 {
+		if _, err := store.InsertWorkflowNote(t.Context(), db.WorkflowNote{WorkflowID: "release/old", Author: "supervisor",
+			Body: workflow.FormatOrgDirectiveNote("supervisor", "sender", "release/old", "older work")}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	first, _ := runDirectiveCLI(t, home, "sender", 0, "send", "--to", "worker", "one")
+	_, hint := runDirectiveCLI(t, home, "sender", 0, "send", "--to", "worker", "two")
+	if want := "still open from sender to worker: " + strconv.FormatInt(first, 10) + "."; !strings.Contains(hint, want) {
+		t.Fatalf("hint = %q, want %q", hint, want)
+	}
+}
+
 func TestReplacesIsRefusedOrLeavesASettledDirectiveAlone(t *testing.T) {
 	home := t.TempDir()
 	writeDirectiveTTLConfig(t, home, "supervisor", 10*time.Minute, 10*time.Minute, 1)
