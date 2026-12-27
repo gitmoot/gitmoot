@@ -2388,6 +2388,7 @@ func setupOrgRecycleHome(t *testing.T, pane string) (string, config.Paths) {
 	if err := file.Close(); err != nil {
 		t.Fatal(err)
 	}
+	seedEmptyStore(t, home)
 	return home, paths
 }
 
@@ -2517,6 +2518,7 @@ func setupOrgRecycleEnforcementHome(t *testing.T, mode, recycleAfter string) (st
 	if err := file.Close(); err != nil {
 		t.Fatal(err)
 	}
+	seedEmptyStore(t, home)
 	return home, paths
 }
 

@@ -150,7 +150,7 @@ func (e Engine) ReclaimTerminalTaskWorktreeOutcome(ctx context.Context, home, ch
 	}
 
 	opCtx := context.WithoutCancel(ctx)
-	releaseCheckoutLock, _, err := acquireCheckoutMutationLockWithWait(opCtx, e.Store, checkout, "task-worktree-reclaim:"+task.ID, time.Now().UTC())
+	releaseCheckoutLock, _, err := e.acquireCheckoutLock(opCtx, checkout, "task-worktree-reclaim:"+task.ID)
 	if err != nil {
 		return outcome, fmt.Errorf("lock checkout for terminal task worktree reclaim: %w", err)
 	}

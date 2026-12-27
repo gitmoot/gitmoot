@@ -432,6 +432,7 @@ func TestReviewLevelWithholdsPrivatePathsFromTheJudge(t *testing.T) {
 		for _, path := range []string{"command", "gate"} {
 			t.Run(tc.name+" "+path, func(t *testing.T) {
 				home := t.TempDir()
+				seedEmptyStore(t, home)
 				if err := os.MkdirAll(filepath.Join(home, ".gitmoot"), 0o700); err != nil {
 					t.Fatal(err)
 				}

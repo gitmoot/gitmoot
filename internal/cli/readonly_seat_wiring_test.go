@@ -23,6 +23,7 @@ func redactEnvNames(env []string) []string {
 // In particular, the default CuratedGroupRunner and execbackend InstanceRunner
 // must both drop ambient GitHub credentials.
 func TestWrapReadOnlySandboxAdapterCuratesEveryRunnerShape(t *testing.T) {
+	hideSeatStagingSources(t)
 	home := t.TempDir()
 	readOnlySeatOmpBrokerEnv(t)
 	// An ambient GH_TOKEN must never reach a read-only seat: gh prefers it over
@@ -114,6 +115,7 @@ func seatRunnerEnvironments(t *testing.T, runner subprocess.Runner) (sandboxEnv 
 // the composed adapter. If that ever rebuilds instead, a seat loses its sandbox
 // the same way, and this test fails the same way.
 func TestTranscriptOutputKeepsTheReadOnlySeatSandbox(t *testing.T) {
+	hideSeatStagingSources(t)
 	home := t.TempDir()
 	readOnlySeatOmpBrokerEnv(t)
 	checkout := readonlyWorktreeGitCheckout(t, "owner/repo")

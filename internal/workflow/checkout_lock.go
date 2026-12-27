@@ -37,7 +37,7 @@ const (
 // op (e.g. a local clone that reads the base .git) and release it before any long,
 // self-contained work, so the leg never stalls a real job for more than that op.
 func AcquireCheckoutMutationLock(ctx context.Context, store *db.Store, checkoutPath string, ownerID string, now time.Time) (func(context.Context) error, error) {
-	release, _, err := acquireCheckoutMutationLockWithWait(ctx, store, checkoutPath, ownerID, now)
+	release, _, err := acquireCheckoutMutationLockWithWait(ctx, store, checkoutPath, ownerID, now, 0)
 	return release, err
 }
 
@@ -174,8 +174,15 @@ func currentPIDNamespace() string {
 	return strings.TrimSpace(namespace)
 }
 
-func acquireCheckoutMutationLockWithWait(ctx context.Context, store *db.Store, checkoutPath string, ownerID string, now time.Time) (func(context.Context) error, string, error) {
-	return acquireCheckoutMutationLockWithWaitBudget(ctx, store, checkoutPath, ownerID, now, checkoutMutationWaitTimeout, checkoutMutationWaitBackoff)
+func acquireCheckoutMutationLockWithWait(ctx context.Context, store *db.Store, checkoutPath string, ownerID string, now time.Time, wait time.Duration) (func(context.Context) error, string, error) {
+	if wait <= 0 {
+		wait = checkoutMutationWaitTimeout
+	}
+	return acquireCheckoutMutationLockWithWaitBudget(ctx, store, checkoutPath, ownerID, now, wait, checkoutMutationWaitBackoff)
+}
+
+func (e Engine) acquireCheckoutLock(ctx context.Context, checkoutPath, ownerID string) (func(context.Context) error, string, error) {
+	return acquireCheckoutMutationLockWithWait(ctx, e.Store, checkoutPath, ownerID, time.Now().UTC(), e.CheckoutLockWait)
 }
 
 func acquireCheckoutMutationLockWithWaitBudget(ctx context.Context, store *db.Store, checkoutPath string, ownerID string, now time.Time, waitBudget time.Duration, backoff time.Duration) (func(context.Context) error, string, error) {

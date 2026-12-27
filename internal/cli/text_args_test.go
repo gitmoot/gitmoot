@@ -16,7 +16,7 @@ func freeTextCommandResult(t *testing.T, args []string) (code int, stdout, stder
 	t.Helper()
 	t.Setenv("HERDR_PANE_ID", "")
 	t.Setenv("GITMOOT_ORG_ROLE", "")
-	home := messageTestHome(t)
+	home := messageTestConfigHome(t)
 	paths := config.PathsForHome(home)
 	configBefore, err := os.ReadFile(paths.ConfigFile)
 	if err != nil {

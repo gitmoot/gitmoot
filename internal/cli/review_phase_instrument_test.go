@@ -14,6 +14,7 @@ import (
 
 	"github.com/gitmoot/gitmoot/internal/config"
 	"github.com/gitmoot/gitmoot/internal/db"
+	"github.com/gitmoot/gitmoot/internal/db/dbtest"
 	"github.com/gitmoot/gitmoot/internal/runtime"
 	"github.com/gitmoot/gitmoot/internal/transcript"
 	"github.com/gitmoot/gitmoot/internal/workflow"
@@ -249,7 +250,7 @@ func instrumentFixture(t *testing.T) (string, *db.Store) {
 			instrumentFixtureErr = err
 			return
 		}
-		store, err := db.Open(paths.Database)
+		store, err := dbtest.Open(t, paths.Database)
 		if err != nil {
 			instrumentFixtureErr = err
 			return
@@ -291,7 +292,7 @@ func seedInstrumentJob(t *testing.T, paths config.Paths, jobID, agent, runtimeNa
 	if err := os.MkdirAll(paths.Home, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	store, err := db.Open(paths.Database)
+	store, err := dbtest.Open(t, paths.Database)
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
@@ -1144,26 +1145,22 @@ func TestPhaseInstrumentClassifiesThroughTheProductionPath(t *testing.T) {
 		{"vcs is still vcs", `git commit -m "go test is slow"`, phaseBucketVCS},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			home := t.TempDir()
-			paths := config.PathsForHome(home)
-			store := seedInstrumentJob(t, paths, "prodpath", "omp-reviewer", "omp")
-			handle := openInstrumentedTranscript(t, home, "prodpath", "omp", store)
+			home, store := instrumentFixture(t)
+			jobID := nextInstrumentJobID("prodpath")
+			seedInstrumentJobIn(t, store, jobID, "omp-reviewer", "omp")
+			handle := openInstrumentedTranscript(t, home, jobID, "omp", store)
 
 			// wrappedOmpToolLines wraps the command in /bin/bash -lc with
 			// %q's backslash-escaped inner quotes - the wrapper is the point.
 			start, end := wrappedOmpToolLines("p1", tc.command)
-			if _, err := handle.Write([]byte(start)); err != nil {
-				t.Fatal(err)
-			}
-			time.Sleep(20 * time.Millisecond)
-			if _, err := handle.Write([]byte(end)); err != nil {
+			if _, err := handle.Write([]byte(start + end)); err != nil {
 				t.Fatal(err)
 			}
 			if err := handle.Close(); err != nil {
 				t.Fatalf("close: %v", err)
 			}
 
-			profile := readPhaseProfile(t, store, "prodpath")
+			profile := readPhaseProfile(t, store, jobID)
 			assertProfileIdentities(t, profile)
 			if profile.Commands != 1 {
 				t.Fatalf("commands = %d, want 1 (%+v)", profile.Commands, profile)
@@ -1198,24 +1195,20 @@ func TestPhaseInstrumentRefusesUnsupportedSyntaxOnABarePayload(t *testing.T) {
 		{"redirect idiom still classifies", "go test ./... 2>&1", phaseBucketTest},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			home := t.TempDir()
-			paths := config.PathsForHome(home)
-			store := seedInstrumentJob(t, paths, "barepath", "omp-reviewer", "omp")
-			handle := openInstrumentedTranscript(t, home, "barepath", "omp", store)
+			home, store := instrumentFixture(t)
+			jobID := nextInstrumentJobID("barepath")
+			seedInstrumentJobIn(t, store, jobID, "omp-reviewer", "omp")
+			handle := openInstrumentedTranscript(t, home, jobID, "omp", store)
 
 			start, end := ompToolLines("k1", tc.command)
-			if _, err := handle.Write([]byte(start)); err != nil {
-				t.Fatal(err)
-			}
-			time.Sleep(20 * time.Millisecond)
-			if _, err := handle.Write([]byte(end)); err != nil {
+			if _, err := handle.Write([]byte(start + end)); err != nil {
 				t.Fatal(err)
 			}
 			if err := handle.Close(); err != nil {
 				t.Fatalf("close: %v", err)
 			}
 
-			profile := readPhaseProfile(t, store, "barepath")
+			profile := readPhaseProfile(t, store, jobID)
 			assertProfileIdentities(t, profile)
 			if profile.BucketCount[tc.want] != 1 {
 				t.Fatalf("bare payload %q landed in %v, want %s", tc.command, profile.BucketCount, tc.want)
@@ -1248,10 +1241,10 @@ func TestPhaseInstrumentRefusesUnrecognisedCompoundCommands(t *testing.T) {
 		{"source", "source env.sh && go test ./..."},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			home := t.TempDir()
-			paths := config.PathsForHome(home)
-			store := seedInstrumentJob(t, paths, "compound", "omp-reviewer", "omp")
-			handle := openInstrumentedTranscript(t, home, "compound", "omp", store)
+			home, store := instrumentFixture(t)
+			jobID := nextInstrumentJobID("compound")
+			seedInstrumentJobIn(t, store, jobID, "omp-reviewer", "omp")
+			handle := openInstrumentedTranscript(t, home, jobID, "omp", store)
 			start, end := wrappedOmpToolLines("c1", tc.command)
 			if _, err := handle.Write([]byte(start + end)); err != nil {
 				t.Fatal(err)
@@ -1259,7 +1252,7 @@ func TestPhaseInstrumentRefusesUnrecognisedCompoundCommands(t *testing.T) {
 			if err := handle.Close(); err != nil {
 				t.Fatalf("close: %v", err)
 			}
-			profile := readPhaseProfile(t, store, "compound")
+			profile := readPhaseProfile(t, store, jobID)
 			if profile.BucketCount[phaseBucketUnknown] != 1 {
 				t.Fatalf("%q landed in %v, want unknown - a construct outside the declared grammar must refuse, not receive a confident bucket",
 					tc.command, profile.BucketCount)
@@ -1297,22 +1290,18 @@ func TestPhaseInstrumentKeepsTruthfulBucketsInsideTheBoundary(t *testing.T) {
 		{"empty quoted command word", `"" go test ./...`, phaseBucketUnknown},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			home := t.TempDir()
-			paths := config.PathsForHome(home)
-			store := seedInstrumentJob(t, paths, "boundary", "omp-reviewer", "omp")
-			handle := openInstrumentedTranscript(t, home, "boundary", "omp", store)
+			home, store := instrumentFixture(t)
+			jobID := nextInstrumentJobID("boundary")
+			seedInstrumentJobIn(t, store, jobID, "omp-reviewer", "omp")
+			handle := openInstrumentedTranscript(t, home, jobID, "omp", store)
 			start, end := wrappedOmpToolLines("b1", tc.command)
-			if _, err := handle.Write([]byte(start)); err != nil {
-				t.Fatal(err)
-			}
-			time.Sleep(15 * time.Millisecond)
-			if _, err := handle.Write([]byte(end)); err != nil {
+			if _, err := handle.Write([]byte(start + end)); err != nil {
 				t.Fatal(err)
 			}
 			if err := handle.Close(); err != nil {
 				t.Fatalf("close: %v", err)
 			}
-			profile := readPhaseProfile(t, store, "boundary")
+			profile := readPhaseProfile(t, store, jobID)
 			assertProfileIdentities(t, profile)
 			if profile.BucketCount[tc.want] != 1 {
 				t.Fatalf("%q landed in %v, want %s", tc.command, profile.BucketCount, tc.want)
@@ -1339,10 +1328,10 @@ func TestPhaseInstrumentRefusesUnimplementedRedirectAndExpansionForms(t *testing
 		{"dynamic file descriptor", "go test ./... {fd}>out.log"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			home := t.TempDir()
-			paths := config.PathsForHome(home)
-			store := seedInstrumentJob(t, paths, "unimpl", "omp-reviewer", "omp")
-			handle := openInstrumentedTranscript(t, home, "unimpl", "omp", store)
+			home, store := instrumentFixture(t)
+			jobID := nextInstrumentJobID("unimpl")
+			seedInstrumentJobIn(t, store, jobID, "omp-reviewer", "omp")
+			handle := openInstrumentedTranscript(t, home, jobID, "omp", store)
 			start, end := wrappedOmpToolLines("u1", tc.command)
 			if _, err := handle.Write([]byte(start + end)); err != nil {
 				t.Fatal(err)
@@ -1350,7 +1339,7 @@ func TestPhaseInstrumentRefusesUnimplementedRedirectAndExpansionForms(t *testing
 			if err := handle.Close(); err != nil {
 				t.Fatalf("close: %v", err)
 			}
-			profile := readPhaseProfile(t, store, "unimpl")
+			profile := readPhaseProfile(t, store, jobID)
 			if profile.BucketCount[phaseBucketUnknown] != 1 {
 				t.Fatalf("%q landed in %v, want unknown - the acceptor must refuse syntax it does not implement",
 					tc.command, profile.BucketCount)
@@ -1394,22 +1383,18 @@ func TestPhaseInstrumentHonoursQuoteProvenance(t *testing.T) {
 		{"empty quoted command word after an assignment", `PROBE=1 "" go test ./...`, phaseBucketUnknown},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			home := t.TempDir()
-			paths := config.PathsForHome(home)
-			store := seedInstrumentJob(t, paths, "provenance", "omp-reviewer", "omp")
-			handle := openInstrumentedTranscript(t, home, "provenance", "omp", store)
+			home, store := instrumentFixture(t)
+			jobID := nextInstrumentJobID("provenance")
+			seedInstrumentJobIn(t, store, jobID, "omp-reviewer", "omp")
+			handle := openInstrumentedTranscript(t, home, jobID, "omp", store)
 			start, end := wrappedOmpToolLines("p1", tc.command)
-			if _, err := handle.Write([]byte(start)); err != nil {
-				t.Fatal(err)
-			}
-			time.Sleep(15 * time.Millisecond)
-			if _, err := handle.Write([]byte(end)); err != nil {
+			if _, err := handle.Write([]byte(start + end)); err != nil {
 				t.Fatal(err)
 			}
 			if err := handle.Close(); err != nil {
 				t.Fatalf("close: %v", err)
 			}
-			profile := readPhaseProfile(t, store, "provenance")
+			profile := readPhaseProfile(t, store, jobID)
 			assertProfileIdentities(t, profile)
 			if profile.BucketCount[tc.want] != 1 {
 				t.Fatalf("%q landed in %v, want %s", tc.command, profile.BucketCount, tc.want)
@@ -1440,11 +1425,7 @@ func classifyThroughBothProductionPaths(t *testing.T, command, want string) {
 			seedInstrumentJobIn(t, store, jobID, path.agent, path.runtime)
 			handle := openInstrumentedTranscript(t, home, jobID, path.runtime, store)
 			start, end := path.lines("d1", command)
-			if _, err := handle.Write([]byte(start)); err != nil {
-				t.Fatal(err)
-			}
-			time.Sleep(12 * time.Millisecond)
-			if _, err := handle.Write([]byte(end)); err != nil {
+			if _, err := handle.Write([]byte(start + end)); err != nil {
 				t.Fatal(err)
 			}
 			if err := handle.Close(); err != nil {
@@ -1550,22 +1531,18 @@ func TestPhaseInstrumentLineContinuationDiffersByWrapping(t *testing.T) {
 		{"a wrapped command is a different command", "omp", "omp-reviewer", wrappedOmpToolLines, phaseBucketOther},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			home := t.TempDir()
-			paths := config.PathsForHome(home)
-			store := seedInstrumentJob(t, paths, "cont", tc.agent, tc.runtime)
-			handle := openInstrumentedTranscript(t, home, "cont", tc.runtime, store)
+			home, store := instrumentFixture(t)
+			jobID := nextInstrumentJobID("cont")
+			seedInstrumentJobIn(t, store, jobID, tc.agent, tc.runtime)
+			handle := openInstrumentedTranscript(t, home, jobID, tc.runtime, store)
 			start, end := tc.lines("c1", command)
-			if _, err := handle.Write([]byte(start)); err != nil {
-				t.Fatal(err)
-			}
-			time.Sleep(12 * time.Millisecond)
-			if _, err := handle.Write([]byte(end)); err != nil {
+			if _, err := handle.Write([]byte(start + end)); err != nil {
 				t.Fatal(err)
 			}
 			if err := handle.Close(); err != nil {
 				t.Fatalf("close: %v", err)
 			}
-			profile := readPhaseProfile(t, store, "cont")
+			profile := readPhaseProfile(t, store, jobID)
 			assertProfileIdentities(t, profile)
 			if profile.BucketCount[tc.want] != 1 {
 				t.Fatalf("%s: landed in %v, want %s", tc.name, profile.BucketCount, tc.want)
@@ -1857,7 +1834,7 @@ func classifyThroughSplitWrites(t *testing.T, command, want string) {
 			seedInstrumentJobIn(t, store, jobID, path.agent, path.runtime)
 			handle := openInstrumentedTranscript(t, home, jobID, path.runtime, store)
 			start, end := path.lines("s1", command)
-			for index, payload := range []string{start, end} {
+			for _, payload := range []string{start, end} {
 				for offset := 0; offset < len(payload); offset += 7 {
 					limit := offset + 7
 					if limit > len(payload) {
@@ -1866,9 +1843,6 @@ func classifyThroughSplitWrites(t *testing.T, command, want string) {
 					if _, err := handle.Write([]byte(payload[offset:limit])); err != nil {
 						t.Fatal(err)
 					}
-				}
-				if index == 0 {
-					time.Sleep(12 * time.Millisecond)
 				}
 			}
 			if err := handle.Close(); err != nil {

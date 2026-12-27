@@ -129,8 +129,10 @@ func TestReviewLevelMasksSecretsForTheJudge(t *testing.T) {
 	stubReviewLevel(t, gh, &reviewLevelCountingJudge{})
 	judge := &reviewLevelRecordingJudge{}
 	newReviewLevelJudge = func(string) reviewlevel.Judge { return judge }
+	home := t.TempDir()
+	seedEmptyStore(t, home)
 	var stdout, stderr bytes.Buffer
-	if code := Run([]string{"review", "level", "--repo", "jerryfane/joltra", "--pr", "7", "--home", t.TempDir()}, &stdout, &stderr); code != 0 || len(judge.states) != 1 {
+	if code := Run([]string{"review", "level", "--repo", "jerryfane/joltra", "--pr", "7", "--home", home}, &stdout, &stderr); code != 0 || len(judge.states) != 1 {
 		t.Fatalf("exit = %d, judge calls = %d, stderr = %s", code, len(judge.states), stderr.String())
 	}
 	state := judge.states[0].(map[string]any)
@@ -153,7 +155,9 @@ func stubReviewLevel(t *testing.T, gh *reviewLevelFakeGitHub, judge *reviewLevel
 	t.Setenv(reviewLevelAPIKeyName, "test-key")
 	// Runs without --home use the user's home: keep them off the real one,
 	// where each decision is now appended to review-levels.jsonl.
-	t.Setenv("HOME", t.TempDir())
+	defaultHome := t.TempDir()
+	seedEmptyStore(t, defaultHome)
+	t.Setenv("HOME", defaultHome)
 	t.Cleanup(func() { newReviewLevelGitHubClient, newReviewLevelJudge = prevGH, prevJudge })
 }
 
@@ -200,6 +204,7 @@ func TestReviewLevelKeepsEveryDecision(t *testing.T) {
 	gh := &reviewLevelFakeGitHub{files: []github.PullRequestFile{{Filename: "README.md", Patch: "+typo"}}}
 	stubReviewLevel(t, gh, &reviewLevelCountingJudge{})
 	home := t.TempDir()
+	seedEmptyStore(t, home)
 	defaultHome, _ := os.UserHomeDir()
 	for _, pr := range []string{"7", "8"} {
 		var stdout, stderr bytes.Buffer
@@ -308,6 +313,7 @@ func TestReviewLevelRatchet(t *testing.T) {
 			t.Cleanup(func() { newReviewLevelGitHubClient, newReviewLevelJudge = prevGH, prevJudge })
 			t.Setenv(reviewLevelAPIKeyName, "test-key")
 			home := t.TempDir()
+			seedEmptyStore(t, home)
 			seedReviewLevelLog(t, home, tc.seeds...)
 			logPath := filepath.Join(config.PathsForHome(home).Home, reviewLevelLogName)
 			if len(tc.seeds) > 0 {
@@ -421,6 +427,7 @@ func TestReviewLevelSettlesAgainstLevelRecordedDuringClassification(t *testing.T
 	for _, decider := range reviewLevelDeciders {
 		t.Run(decider.name, func(t *testing.T) {
 			home := t.TempDir()
+			seedEmptyStore(t, home)
 			gh := &reviewLevelFakeGitHub{files: []github.PullRequestFile{{Filename: "README.md", Patch: "+typo"}}}
 			decision := decider.decide(t, home, gh, &reviewLevelRacingJudge{t: t, home: home})
 			if decision.Level != reviewlevel.LevelRequired || decision.Source != reviewlevel.SourceRatchet || !strings.Contains(decision.Reason, "head aaaaaaaaaaaa") {
@@ -454,6 +461,7 @@ func TestReviewLevelLockedRecordFailsClosed(t *testing.T) {
 	for _, decider := range reviewLevelDeciders {
 		t.Run(decider.name, func(t *testing.T) {
 			home := t.TempDir()
+			seedEmptyStore(t, home)
 			unlock, err := lockReviewLevelLog(home)
 			if err != nil {
 				t.Fatal(err)
@@ -509,6 +517,7 @@ func TestReviewLevelConfiguredLevel(t *testing.T) {
 			judge := &reviewLevelCountingJudge{}
 			stubReviewLevel(t, gh, judge)
 			home := t.TempDir()
+			seedEmptyStore(t, home)
 			writeReviewLevelConfig(t, home, "[repos.\""+tc.repo+"\".review]\nlevel = \"level2_background\"\n")
 			seedReviewLevelLog(t, home, reviewLevelSeed{tc.repo, 8, reviewLevelEarlierHead, reviewlevel.LevelRequired, "path"})
 

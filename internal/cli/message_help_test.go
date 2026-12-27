@@ -87,7 +87,7 @@ func TestMessageHelpPrintsUsageAndSavesNothing(t *testing.T) {
 	for _, tc := range cases {
 		for _, help := range []string{"-h", "-help", "--help"} {
 			t.Run(tc.name+help, func(t *testing.T) {
-				home := messageTestHome(t)
+				home := messageTestConfigHome(t)
 				var out, diag bytes.Buffer
 				code := Run(append([]string{"message"}, tc.args(home, help)...), &out, &diag)
 				_, statErr := os.Stat(config.PathsForHome(home).Database)

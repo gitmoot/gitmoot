@@ -89,6 +89,14 @@ type jobWorker struct {
 	// ReclaimJobLookup is a test seam for candidate-local GetJob failures. The
 	// production path is always Store.GetJob.
 	ReclaimJobLookup func(context.Context, string) (db.Job, error)
+	// ReviewCapacityInterval overrides the capacity monitor poll cadence. Zero
+	// uses the production default (reviewCapacityInterval).
+	ReviewCapacityInterval time.Duration
+	// reviewCapacityCancelAcquire wraps store.AcquireJobLifecycle during a
+	// capacity-monitor cancel so tests can observe the real lock context
+	// deadline without holding the lock for the full timeout. Production leaves
+	// it nil.
+	reviewCapacityCancelAcquire func(context.Context) (context.Context, func(), error)
 	// beforeDeliveryDiagnosticsWrite fires inside recordDeliveryFailureDiagnostics
 	// between the lifecycle read and the generation-conditioned payload write —
 	// i.e. inside the window the compare-and-swap exists to close. It is the only
@@ -591,7 +599,7 @@ func (w jobWorker) run(ctx context.Context, job db.Job) (returnErr error) {
 		if pathsErr != nil {
 			return pathsErr
 		}
-		runCtx, stop, admissionErr := startReviewCapacityMonitor(ctx, w.Store, paths, payload.Repo, payload.HeadSHA, job.ID, sourceOnly, &job.LifecycleGeneration, payload.WorktreePath)
+		runCtx, stop, admissionErr := startReviewCapacityMonitor(ctx, w.Store, paths, payload.Repo, payload.HeadSHA, job.ID, sourceOnly, &job.LifecycleGeneration, w.ReviewCapacityInterval, w.reviewCapacityCancelAcquire, payload.WorktreePath)
 		if admissionErr != nil {
 			return w.Store.AddJobEventIfAbsent(ctx, db.JobEvent{
 				JobID: job.ID, Kind: janitorPressureHeldEventKind,

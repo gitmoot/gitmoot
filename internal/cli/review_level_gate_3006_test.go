@@ -28,6 +28,7 @@ func TestReviewLevelGateHoldsAnUnapprovedL3Head3006(t *testing.T) {
 	gh := &reviewLevelFakeGitHub{files: []github.PullRequestFile{{Filename: "README.md", Patch: "+typo"}}}
 	stubReviewLevel(t, gh, &reviewLevelCountingJudge{})
 	home := t.TempDir()
+	seedEmptyStore(t, home)
 	run := func(args ...string) (int, string) {
 		t.Helper()
 		var stdout, stderr bytes.Buffer
@@ -72,6 +73,7 @@ func TestReviewLevelGatePassesLevelsThatMergeBeforeReview3006(t *testing.T) {
 			gh := &reviewLevelFakeGitHub{files: []github.PullRequestFile{{Filename: "README.md", Patch: "+typo"}}}
 			stubReviewLevel(t, gh, &reviewLevelCountingJudge{})
 			home := t.TempDir()
+			seedEmptyStore(t, home)
 			config := filepath.Join(home, ".gitmoot", "config.toml")
 			if err := os.MkdirAll(filepath.Dir(config), 0o700); err != nil {
 				t.Fatal(err)
