@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net/url"
 	"strings"
@@ -15,6 +16,7 @@ import (
 	"github.com/gitmoot/gitmoot/internal/reviewseverity"
 
 	_ "modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 type Store struct {
@@ -361,4 +363,37 @@ func requireAffected(result sql.Result, subject string, id string) error {
 		return fmt.Errorf("%s %q not found", subject, id)
 	}
 	return nil
+}
+
+// sqlitePrimaryCode is the driver's primary result code: the low 8 bits of an
+// extended one.
+func sqlitePrimaryCode(err error) (int, bool) {
+	var sqliteErr interface{ Code() int }
+	if !errors.As(err, &sqliteErr) {
+		return 0, false
+	}
+	return sqliteErr.Code() & 0xff, true
+}
+
+// IsStoreWideError reports whether err is a failure of the whole SQLite store
+// (closed, locked, busy, full, corrupt, unreadable) rather than of one row.
+func IsStoreWideError(err error) bool {
+	if errors.Is(err, sql.ErrConnDone) {
+		return true
+	}
+	if code, ok := sqlitePrimaryCode(err); ok {
+		switch code {
+		case sqlite3.SQLITE_BUSY,
+			sqlite3.SQLITE_LOCKED,
+			sqlite3.SQLITE_READONLY,
+			sqlite3.SQLITE_IOERR,
+			sqlite3.SQLITE_CORRUPT,
+			sqlite3.SQLITE_FULL,
+			sqlite3.SQLITE_CANTOPEN,
+			sqlite3.SQLITE_NOTADB:
+			return true
+		}
+	}
+	// database/sql reports a closed database only as text.
+	return err != nil && strings.Contains(err.Error(), "database is closed")
 }

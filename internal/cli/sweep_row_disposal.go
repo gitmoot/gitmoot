@@ -2,29 +2,18 @@ package cli
 
 import (
 	"context"
-	"database/sql"
 	"errors"
-	"strings"
 	"sync"
 	"time"
+
+	"github.com/gitmoot/gitmoot/internal/db"
 )
 
 // isStoreWideSweepError reports whether err is a failure of the store or the
 // daemon (closed, locked, full, cancelled) rather than of one row. A sweep must
 // not count it against the row it happened on (#1377).
 func isStoreWideSweepError(err error) bool {
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, sql.ErrConnDone) {
-		return true
-	}
-	var sqliteErr interface{ Code() int }
-	if errors.As(err, &sqliteErr) {
-		switch sqliteErr.Code() & 0xff { // the primary result code
-		case 5, 6, 8, 10, 11, 13, 14, 26: // BUSY, LOCKED, READONLY, IOERR, CORRUPT, FULL, CANTOPEN, NOTADB
-			return true
-		}
-	}
-	// database/sql reports a closed database only as text.
-	return err != nil && strings.Contains(err.Error(), "database is closed")
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || db.IsStoreWideError(err)
 }
 
 // sweepRowRetryTracker bounds per-row retries with exponential pause before a

@@ -3944,14 +3944,20 @@ func (s *scriptedCursorStore) JobIDsWithPendingCommentRetry(context.Context) ([]
 	return nil, nil
 }
 
-// Reading only the new events always fails here, so these tests see the full
-// search that has to take over; candidate_changes_3358_test.go covers the other way.
 func (s *scriptedCursorStore) AdvanceRetryChanges(context.Context, int64) (map[string]bool, error) {
-	return nil, errCandidateTransient
+	s.queries++
+	changed := make(map[string]bool, len(s.ids))
+	for _, id := range s.ids {
+		changed[id] = true
+	}
+	if s.duringQuery != nil {
+		s.duringQuery(s)
+	}
+	return changed, nil
 }
 
 func (s *scriptedCursorStore) CommentRetryChanges(context.Context, int64) (map[string]bool, error) {
-	return nil, errCandidateTransient
+	return nil, nil
 }
 
 func (s *scriptedCursorStore) DelegationReclaimCandidates(context.Context) ([]db.ReclaimCandidate, error) {
