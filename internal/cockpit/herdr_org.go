@@ -185,7 +185,7 @@ func (p *herdrOrgProvider) resolveRoles(ctx context.Context, paneByID map[string
 		}
 	}
 	states := make(map[string]org.RoleLiveState, len(p.roles))
-	var machines []savedMachine
+	var machines []SavedMachine
 	var err error
 	for _, role := range p.roles {
 		if _, _, remote := RemoteBinding(role.Pane); remote {
@@ -283,7 +283,7 @@ func (p *herdrOrgProvider) resolveRoles(ctx context.Context, paneByID map[string
 func (p *herdrOrgProvider) remoteRole(
 	role, binding string,
 	agents []registeredAgent,
-	machines []savedMachine,
+	machines []SavedMachine,
 	states map[string]org.RoleLiveState,
 	bindings map[string]org.PaneBinding,
 	sessions map[string]org.SessionActivity,

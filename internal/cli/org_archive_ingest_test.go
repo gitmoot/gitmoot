@@ -93,7 +93,7 @@ func TestRefreshOrgArchiveMirrorObserveParkUnparkAndPreserve(t *testing.T) {
 	// Tick 1: scout archived -> mirror row, directive parked, poll stamped.
 	refreshOrgArchiveMirror(ctx, store, &sink, now1, config.OrgConfig{}, func(context.Context) ([]byte, error) {
 		return []byte(herdrAgentListArchivedFixture), nil
-	})
+	}, nil)
 	rows, err := store.ListOrgRolesArchived(ctx)
 	if err != nil || len(rows) != 1 || rows[0].Role != "scout" || !strings.Contains(rows[0].ParkedWork, "85471") {
 		t.Fatalf("mirror after archive tick = %+v err=%v", rows, err)
@@ -109,7 +109,7 @@ func TestRefreshOrgArchiveMirrorObserveParkUnparkAndPreserve(t *testing.T) {
 	now2 := now1.Add(time.Minute)
 	refreshOrgArchiveMirror(ctx, store, &sink, now2, config.OrgConfig{}, func(context.Context) ([]byte, error) {
 		return nil, errors.New("herdr unreachable")
-	})
+	}, nil)
 	if rows, err := store.ListOrgRolesArchived(ctx); err != nil || len(rows) != 1 {
 		t.Fatalf("mirror after failed read = %+v err=%v, want preserved", rows, err)
 	}
@@ -121,7 +121,7 @@ func TestRefreshOrgArchiveMirrorObserveParkUnparkAndPreserve(t *testing.T) {
 	now3 := now2.Add(time.Minute)
 	refreshOrgArchiveMirror(ctx, store, &sink, now3, config.OrgConfig{}, func(context.Context) ([]byte, error) {
 		return []byte(herdrAgentListAllActiveFixture), nil
-	})
+	}, nil)
 	if rows, err := store.ListOrgRolesArchived(ctx); err != nil || len(rows) != 0 {
 		t.Fatalf("mirror after unarchive tick = %+v err=%v, want empty", rows, err)
 	}
@@ -157,14 +157,14 @@ func TestRefreshOrgArchiveMirrorOmissionPreservesArchiveState(t *testing.T) {
 	now1 := time.Date(2026, 8, 27, 1, 0, 0, 0, time.UTC)
 	refreshOrgArchiveMirror(ctx, store, io.Discard, now1, config.OrgConfig{}, func(context.Context) ([]byte, error) {
 		return []byte(herdrAgentListArchivedFixture), nil
-	})
+	}, nil)
 
 	// Tick 2: scout is simply ABSENT from a well-formed list.
 	now2 := now1.Add(time.Minute)
 	var sink strings.Builder
 	refreshOrgArchiveMirror(ctx, store, &sink, now2, config.OrgConfig{}, func(context.Context) ([]byte, error) {
 		return []byte(herdrAgentListScoutOmittedFixture), nil
-	})
+	}, nil)
 	if rows, err := store.ListOrgRolesArchived(ctx); err != nil || len(rows) != 1 || rows[0].Role != "scout" {
 		t.Fatalf("mirror after omission = %+v err=%v, want scout preserved — omission is not evidence", rows, err)
 	}
@@ -182,7 +182,7 @@ func TestRefreshOrgArchiveMirrorOmissionPreservesArchiveState(t *testing.T) {
 	now3 := now2.Add(time.Minute)
 	refreshOrgArchiveMirror(ctx, store, io.Discard, now3, config.OrgConfig{}, func(context.Context) ([]byte, error) {
 		return []byte(herdrAgentListAllActiveFixture), nil
-	})
+	}, nil)
 	if rows, err := store.ListOrgRolesArchived(ctx); err != nil || len(rows) != 0 {
 		t.Fatalf("mirror after positive evidence = %+v err=%v, want empty", rows, err)
 	}
@@ -211,7 +211,7 @@ func TestRefreshOrgArchiveMirrorFailedTransitionStaysConsistentUnderOmission(t *
 	now1 := time.Date(2026, 8, 27, 2, 0, 0, 0, time.UTC)
 	refreshOrgArchiveMirror(ctx, store, io.Discard, now1, config.OrgConfig{}, func(context.Context) ([]byte, error) {
 		return []byte(herdrAgentListArchivedFixture), nil
-	})
+	}, nil)
 
 	// Tick 2: unarchive observed, but the ATOMIC transition fails.
 	original := unarchiveOrgSeatTransition
@@ -221,7 +221,7 @@ func TestRefreshOrgArchiveMirrorFailedTransitionStaysConsistentUnderOmission(t *
 	now2 := now1.Add(time.Minute)
 	refreshOrgArchiveMirror(ctx, store, io.Discard, now2, config.OrgConfig{}, func(context.Context) ([]byte, error) {
 		return []byte(herdrAgentListAllActiveFixture), nil
-	})
+	}, nil)
 	unarchiveOrgSeatTransition = original
 	if rows, err := store.ListOrgRolesArchived(ctx); err != nil || len(rows) != 1 || rows[0].Role != "scout" {
 		t.Fatalf("mirror after failed transition = %+v err=%v, want row PRESERVED", rows, err)
@@ -239,7 +239,7 @@ func TestRefreshOrgArchiveMirrorFailedTransitionStaysConsistentUnderOmission(t *
 	now3 := now2.Add(time.Minute)
 	refreshOrgArchiveMirror(ctx, store, io.Discard, now3, config.OrgConfig{}, func(context.Context) ([]byte, error) {
 		return []byte(herdrAgentListScoutOmittedFixture), nil
-	})
+	}, nil)
 	if rows, err := store.ListOrgRolesArchived(ctx); err != nil || len(rows) != 1 {
 		t.Fatalf("mirror after omission = %+v err=%v, want preserved", rows, err)
 	}
@@ -254,7 +254,7 @@ func TestRefreshOrgArchiveMirrorFailedTransitionStaysConsistentUnderOmission(t *
 	now4 := now3.Add(time.Minute)
 	refreshOrgArchiveMirror(ctx, store, io.Discard, now4, config.OrgConfig{}, func(context.Context) ([]byte, error) {
 		return []byte(herdrAgentListAllActiveFixture), nil
-	})
+	}, nil)
 	if rows, err := store.ListOrgRolesArchived(ctx); err != nil || len(rows) != 0 {
 		t.Fatalf("mirror after retry = %+v err=%v, want transition completed", rows, err)
 	}
@@ -291,7 +291,7 @@ func TestRefreshOrgArchiveMirrorFailedParkRetriesUnderOmission(t *testing.T) {
 	now1 := time.Date(2026, 8, 27, 7, 0, 0, 0, time.UTC)
 	refreshOrgArchiveMirror(ctx, store, io.Discard, now1, config.OrgConfig{}, func(context.Context) ([]byte, error) {
 		return []byte(herdrAgentListArchivedFixture), nil
-	})
+	}, nil)
 	parkOutstandingForArchived = original
 	if rows, err := store.ListOrgRolesArchived(ctx); err != nil || len(rows) != 1 {
 		t.Fatalf("mirror after failed park = %+v err=%v, want row present", rows, err)
@@ -308,7 +308,7 @@ func TestRefreshOrgArchiveMirrorFailedParkRetriesUnderOmission(t *testing.T) {
 	now2 := now1.Add(time.Minute)
 	refreshOrgArchiveMirror(ctx, store, io.Discard, now2, config.OrgConfig{}, func(context.Context) ([]byte, error) {
 		return []byte(herdrAgentListScoutOmittedFixture), nil
-	})
+	}, nil)
 	if open, err := store.ListOpenOrgDirectiveObligations(ctx, 10); err != nil || len(open) != 0 {
 		t.Fatalf("directive after omission tick = %+v err=%v, want PARKED — the mirror is the retry state, not the list", open, err)
 	}
@@ -394,7 +394,7 @@ func TestRefreshOrgArchiveMirrorFailedFirstUpsertRetriesFromPendingUnderOmission
 	now1 := time.Date(2026, 8, 27, 9, 0, 0, 0, time.UTC)
 	refreshOrgArchiveMirror(ctx, store, io.Discard, now1, config.OrgConfig{}, func(context.Context) ([]byte, error) {
 		return []byte(herdrAgentListArchivedFixture), nil
-	})
+	}, nil)
 	upsertOrgRoleArchived = original
 	if rows, err := store.ListOrgRolesArchived(ctx); err != nil || len(rows) != 0 {
 		t.Fatalf("mirror after failed first upsert = %+v err=%v, want empty", rows, err)
@@ -411,7 +411,7 @@ func TestRefreshOrgArchiveMirrorFailedFirstUpsertRetriesFromPendingUnderOmission
 	now2 := now1.Add(time.Minute)
 	refreshOrgArchiveMirror(ctx, store, io.Discard, now2, config.OrgConfig{}, func(context.Context) ([]byte, error) {
 		return []byte(herdrAgentListScoutOmittedFixture), nil
-	})
+	}, nil)
 	if rows, err := store.ListOrgRolesArchived(ctx); err != nil || len(rows) != 1 || rows[0].Role != "scout" {
 		t.Fatalf("mirror after omission tick = %+v err=%v, want scout retried FROM PENDING", rows, err)
 	}
@@ -451,7 +451,7 @@ func TestRefreshOrgArchiveMirrorFresherPositiveEvidenceSupersedesPending(t *test
 	now1 := time.Date(2026, 8, 27, 11, 0, 0, 0, time.UTC)
 	refreshOrgArchiveMirror(ctx, store, io.Discard, now1, config.OrgConfig{}, func(context.Context) ([]byte, error) {
 		return []byte(herdrAgentListArchivedFixture), nil
-	})
+	}, nil)
 	upsertOrgRoleArchived = original
 
 	// Tick 2: ALL-ACTIVE — scout present WITHOUT its block. The stale pending
@@ -460,7 +460,7 @@ func TestRefreshOrgArchiveMirrorFresherPositiveEvidenceSupersedesPending(t *test
 	var sink strings.Builder
 	refreshOrgArchiveMirror(ctx, store, &sink, now2, config.OrgConfig{}, func(context.Context) ([]byte, error) {
 		return []byte(herdrAgentListAllActiveFixture), nil
-	})
+	}, nil)
 	if pending, err := store.ListOrgArchivePending(ctx); err != nil || len(pending) != 0 {
 		t.Fatalf("pending after contradiction = %+v err=%v, want discarded", pending, err)
 	}
@@ -478,7 +478,7 @@ func TestRefreshOrgArchiveMirrorFresherPositiveEvidenceSupersedesPending(t *test
 	now3 := now2.Add(time.Minute)
 	refreshOrgArchiveMirror(ctx, store, io.Discard, now3, config.OrgConfig{}, func(context.Context) ([]byte, error) {
 		return []byte(herdrAgentListScoutOmittedFixture), nil
-	})
+	}, nil)
 	if rows, err := store.ListOrgRolesArchived(ctx); err != nil || len(rows) != 0 {
 		t.Fatalf("mirror after omission = %+v err=%v, want still empty", rows, err)
 	}
@@ -535,7 +535,7 @@ func TestRefreshOrgArchiveMirrorSupersededPendingDiesInsideTheTransition(t *test
 	now1 := time.Date(2026, 8, 27, 13, 0, 0, 0, time.UTC)
 	refreshOrgArchiveMirror(ctx, store, io.Discard, now1, config.OrgConfig{}, func(context.Context) ([]byte, error) {
 		return []byte(herdrAgentListArchivedFixture), nil
-	})
+	}, nil)
 	upsertOrgRoleArchived = originalUpsert
 
 	// Tick 2: ALL-ACTIVE; the drain's routine pending cleanup FAILS, so only
@@ -547,7 +547,7 @@ func TestRefreshOrgArchiveMirrorSupersededPendingDiesInsideTheTransition(t *test
 	now2 := now1.Add(time.Minute)
 	refreshOrgArchiveMirror(ctx, store, io.Discard, now2, config.OrgConfig{}, func(context.Context) ([]byte, error) {
 		return []byte(herdrAgentListAllActiveFixture), nil
-	})
+	}, nil)
 	deleteOrgArchivePending = originalDelete
 	if pending, err := store.ListOrgArchivePending(ctx); err != nil || len(pending) != 0 {
 		t.Fatalf("pending after supersede = %+v err=%v, want dead INSIDE the transition transaction", pending, err)
@@ -565,7 +565,7 @@ func TestRefreshOrgArchiveMirrorSupersededPendingDiesInsideTheTransition(t *test
 	now3 := now2.Add(time.Minute)
 	refreshOrgArchiveMirror(ctx, store, io.Discard, now3, config.OrgConfig{}, func(context.Context) ([]byte, error) {
 		return []byte(herdrAgentListScoutOmittedFixture), nil
-	})
+	}, nil)
 	if rows, err := store.ListOrgRolesArchived(ctx); err != nil || len(rows) != 0 {
 		t.Fatalf("mirror after omission = %+v err=%v, want still empty — the superseded observation must not return", rows, err)
 	}
@@ -619,7 +619,7 @@ func TestRefreshOrgArchiveMirrorContradictedPendingNeverTouchesTheMirror(t *test
 	now1 := time.Date(2026, 8, 27, 14, 0, 0, 0, time.UTC)
 	refreshOrgArchiveMirror(ctx, store, io.Discard, now1, config.OrgConfig{}, func(context.Context) ([]byte, error) {
 		return []byte(herdrAgentListArchivedFixture), nil
-	})
+	}, nil)
 	// Tick 2: ALL-ACTIVE. Record every upsert attempt: the contradicted role
 	// must not appear — the supersede goes straight through the transition.
 	var upserted []string
@@ -629,7 +629,7 @@ func TestRefreshOrgArchiveMirrorContradictedPendingNeverTouchesTheMirror(t *test
 	}
 	refreshOrgArchiveMirror(ctx, store, io.Discard, now1.Add(time.Minute), config.OrgConfig{}, func(context.Context) ([]byte, error) {
 		return []byte(herdrAgentListAllActiveFixture), nil
-	})
+	}, nil)
 	upsertOrgRoleArchived = originalUpsert
 	for _, role := range upserted {
 		if role == "scout" {
@@ -882,7 +882,7 @@ func TestRefreshOrgArchiveMirrorRefusesPreFixPendingRows(t *testing.T) {
 	var sink strings.Builder
 	refreshOrgArchiveMirror(ctx, store, &sink, now1, config.OrgConfig{}, func(context.Context) ([]byte, error) {
 		return []byte(herdrAgentListScoutOmittedFixture), nil
-	})
+	}, nil)
 	if rows, err := store.ListOrgRolesArchived(ctx); err != nil || len(rows) != 0 {
 		t.Fatalf("mirror after bad-row tick = %+v err=%v, want empty — an evidence-free row must not ship", rows, err)
 	}
@@ -900,7 +900,7 @@ func TestRefreshOrgArchiveMirrorRefusesPreFixPendingRows(t *testing.T) {
 	now2 := now1.Add(time.Minute)
 	refreshOrgArchiveMirror(ctx, store, io.Discard, now2, config.OrgConfig{}, func(context.Context) ([]byte, error) {
 		return []byte(herdrAgentListArchivedFixture), nil
-	})
+	}, nil)
 	rows, err := store.ListOrgRolesArchived(ctx)
 	if err != nil || len(rows) != 1 || rows[0].Role != "scout" {
 		t.Fatalf("mirror after healing tick = %+v err=%v", rows, err)
@@ -1028,7 +1028,7 @@ pane = "agent:ordinals-agy"
 	var sink strings.Builder
 	refreshOrgArchiveMirror(ctx, store, &sink, now1, cfg, func(context.Context) ([]byte, error) {
 		return []byte(herdrJSON), nil
-	})
+	}, nil)
 
 	if rows, err := store.ListOrgRolesArchived(ctx); err != nil || len(rows) != 0 {
 		t.Fatalf("mirror after tick = %+v err=%v, want empty — live bound agent overrides archived namesake", rows, err)
@@ -1092,7 +1092,7 @@ pane = "agent:ordinals-agy"
 	]}}`
 	refreshOrgArchiveMirror(ctx, store, io.Discard, now, cfg, func(context.Context) ([]byte, error) {
 		return []byte(herdrJSON), nil
-	})
+	}, nil)
 	if err := store.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -1134,7 +1134,7 @@ pane = "agent:ordinals-agy"
 	]}}`
 	refreshOrgArchiveMirror(ctx, store, io.Discard, now, cfg, func(context.Context) ([]byte, error) {
 		return []byte(herdrJSON), nil
-	})
+	}, nil)
 
 	rows, err := store.ListOrgRolesArchived(ctx)
 	if err != nil {
@@ -1245,7 +1245,7 @@ pane = "agent:ordinals-old"
 	var sink strings.Builder
 	refreshOrgArchiveMirror(ctx, store, &sink, now, cfg, func(context.Context) ([]byte, error) {
 		return []byte(herdrJSON), nil
-	})
+	}, nil)
 
 	rows, err := store.ListOrgRolesArchived(ctx)
 	if err != nil {
@@ -1308,7 +1308,7 @@ pane = "agent:ordinals-agy"
 	]}}`
 	refreshOrgArchiveMirror(ctx, store, io.Discard, now1, cfg, func(context.Context) ([]byte, error) {
 		return []byte(tick1), nil
-	})
+	}, nil)
 	if rows, err := store.ListOrgRolesArchived(ctx); err != nil || len(rows) != 0 {
 		t.Fatalf("mirror after tick 1 = %+v err=%v, want empty", rows, err)
 	}
@@ -1322,7 +1322,7 @@ pane = "agent:ordinals-agy"
 	now2 := now1.Add(time.Minute)
 	refreshOrgArchiveMirror(ctx, store, &sink, now2, cfg, func(context.Context) ([]byte, error) {
 		return []byte(tick2), nil
-	})
+	}, nil)
 	if rows, err := store.ListOrgRolesArchived(ctx); err != nil || len(rows) != 0 {
 		t.Fatalf("mirror after tick 2 = %+v err=%v, want empty — omitted bound agent must not fall back to archived namesake", rows, err)
 	}
@@ -1371,7 +1371,7 @@ pane = "agent:jerrys-mac-studio/other-seat"
 	]}}`
 	refreshOrgArchiveMirror(ctx, store, io.Discard, now1, cfg, func(context.Context) ([]byte, error) {
 		return []byte(tick1), nil
-	})
+	}, nil)
 
 	rows, err := store.ListOrgRolesArchived(ctx)
 	if err != nil {
@@ -1401,7 +1401,7 @@ pane = "agent:jerrys-mac-studio/other-seat"
 	now2 := now1.Add(time.Minute)
 	refreshOrgArchiveMirror(ctx, store, io.Discard, now2, cfg, func(context.Context) ([]byte, error) {
 		return []byte(tick2), nil
-	})
+	}, nil)
 
 	rows, err = store.ListOrgRolesArchived(ctx)
 	if err != nil {
@@ -1442,7 +1442,7 @@ func TestRunBlockedRoleWakeOnceUnreadableOrgConfigPreservesArchiveMirror(t *test
 	// Seed scout as archived and stamp now1.
 	refreshOrgArchiveMirror(ctx, store, io.Discard, now1, config.OrgConfig{}, func(context.Context) ([]byte, error) {
 		return []byte(herdrAgentListArchivedFixture), nil
-	})
+	}, nil)
 
 	// Daemon lane tick with unreadable config: must return before archive refresh.
 	archiveCalled := false
@@ -1467,5 +1467,232 @@ func TestRunBlockedRoleWakeOnceUnreadableOrgConfigPreservesArchiveMirror(t *test
 	}
 	if !strings.Contains(sink.String(), "blocked_since role org config load failed") {
 		t.Fatalf("expected config-load-failed log line:\n%s", sink.String())
+	}
+}
+
+func TestRefreshOrgArchiveMirrorRemoteLabelFollowsArchiveState(t *testing.T) {
+	const machineID = "8195b6326f748f4da1945364a4e205b9"
+	_, cfg := loadOrgConfigForArchiveTest(t, `
+[org.roles."owner"]
+scope = ["*"]
+[org.roles."mac-seat"]
+parent = "owner"
+scope = ["mac/*"]
+pane = "agent:jerrys-mac-studio/mac-seat"
+[org.roles."mac-helper"]
+parent = "owner"
+scope = ["mac-helper/*"]
+pane = "agent:jerrys-mac-studio/mac-helper"
+`)
+	store := orgArchiveIngestTestStore(t)
+	ctx := context.Background()
+	now1 := time.Date(2026, 12, 27, 1, 0, 0, 0, time.UTC)
+
+	// Seed mac-helper as archived so we verify live remote agent unarchives it
+	// in the same tick that archives mac-seat, with at most one machine list call.
+	if err := store.UpsertOrgRoleArchived(ctx, db.OrgRoleArchived{
+		Role: "mac-helper", ArchivedAt: "2026-12-20T10:00:00Z", ArchivedBy: "remote-herdr",
+		Reason: "prior-archived", ObservedAt: now1.Add(-time.Hour).Format(time.RFC3339Nano),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	machinesJSON := `[{"id":"` + machineID + `","label":"jerrys-mac-studio"}]`
+	machineCalls := 0
+	machineList := func(context.Context) ([]byte, error) {
+		machineCalls++
+		return []byte(machinesJSON), nil
+	}
+
+	// Tick 1: mac-seat's remote agent is archived (despite live local namesake),
+	// mac-helper's remote agent is live (despite archived local namesake).
+	tick1 := `{"result":{"agents":[
+		{"name":"` + machineID + `/mac-seat","machine_id":"` + machineID + `","pane_id":"","archived":{"at":"2026-12-27T00:30:00Z","by":"remote-herdr","reason":"mac-archived"}},
+		{"name":"` + machineID + `/mac-helper","machine_id":"` + machineID + `","pane_id":"` + machineID + `/w1:p2"},
+		{"name":"mac-seat","pane_id":"w1:p1"},
+		{"name":"mac-helper","pane_id":"","archived":{"at":"2026-12-20T00:00:00Z","by":"local-herdr","reason":"local-namesake"}}
+	]}}`
+	refreshOrgArchiveMirror(ctx, store, io.Discard, now1, cfg, func(context.Context) ([]byte, error) {
+		return []byte(tick1), nil
+	}, machineList)
+
+	if machineCalls != 1 {
+		t.Fatalf("machineList calls on tick 1 = %d, want 1", machineCalls)
+	}
+	rows, err := store.ListOrgRolesArchived(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byRole := map[string]db.OrgRoleArchived{}
+	for _, r := range rows {
+		byRole[r.Role] = r
+	}
+	if r, ok := byRole["mac-seat"]; !ok || r.ArchivedBy != "remote-herdr" || r.Reason != "mac-archived" {
+		t.Fatalf("mac-seat after tick 1 = %+v (ok=%v), want archived by remote-herdr", r, ok)
+	}
+	if _, ok := byRole["mac-helper"]; ok {
+		t.Fatalf("mac-helper should be unarchived once its label-bound remote agent is live; mirror=%+v", rows)
+	}
+
+	// Tick 2: mac-seat's remote agent becomes live (despite archived local namesake) -> unarchived.
+	tick2 := `{"result":{"agents":[
+		{"name":"` + machineID + `/mac-seat","machine_id":"` + machineID + `","pane_id":"` + machineID + `/w1:p1"},
+		{"name":"` + machineID + `/mac-helper","machine_id":"` + machineID + `","pane_id":"` + machineID + `/w1:p2"},
+		{"name":"mac-seat","pane_id":"","archived":{"at":"2026-12-20T00:00:00Z","by":"local-herdr","reason":"local-namesake"}}
+	]}}`
+	refreshOrgArchiveMirror(ctx, store, io.Discard, now1.Add(time.Minute), cfg, func(context.Context) ([]byte, error) {
+		return []byte(tick2), nil
+	}, machineList)
+
+	if machineCalls != 2 {
+		t.Fatalf("machineList calls after tick 2 = %d, want 2 (one per tick)", machineCalls)
+	}
+	if rows, err := store.ListOrgRolesArchived(ctx); err != nil || len(rows) != 0 {
+		t.Fatalf("mirror after tick 2 = %+v err=%v, want empty once mac-seat is live", rows, err)
+	}
+}
+
+func TestRefreshOrgArchiveMirrorRemoteLabelUnresolvableAndAmbiguous(t *testing.T) {
+	const (
+		machineA = "8195b6326f748f4da1945364a4e205b9"
+		machineB = "9b0df6f6a46cc3e557f6840a1cde0a67"
+	)
+	_, cfg := loadOrgConfigForArchiveTest(t, `
+[org.roles."owner"]
+scope = ["*"]
+[org.roles."active-unknown"]
+parent = "owner"
+scope = ["u1/*"]
+pane = "agent:no-such-machine/seat"
+[org.roles."archived-unknown"]
+parent = "owner"
+scope = ["u2/*"]
+pane = "agent:no-such-machine/seat"
+[org.roles."active-ambiguous"]
+parent = "owner"
+scope = ["a1/*"]
+pane = "agent:shared-label/seat"
+[org.roles."archived-ambiguous"]
+parent = "owner"
+scope = ["a2/*"]
+pane = "agent:shared-label/seat"
+`)
+	store := orgArchiveIngestTestStore(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 27, 1, 10, 0, 0, time.UTC)
+
+	for _, role := range []string{"archived-unknown", "archived-ambiguous"} {
+		if err := store.UpsertOrgRoleArchived(ctx, db.OrgRoleArchived{
+			Role: role, ArchivedAt: "2026-12-20T10:00:00Z", ArchivedBy: "remote-herdr",
+			Reason: "prior", ObservedAt: now.Add(-time.Hour).Format(time.RFC3339Nano),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Both machines share "shared-label" and have the agent archived; local namesakes
+	// contradict every role's prior state.
+	agentsJSON := `{"result":{"agents":[
+		{"name":"` + machineA + `/seat","machine_id":"` + machineA + `","pane_id":"","archived":{"at":"2026-12-27T00:30:00Z","by":"remote-herdr","reason":"archived-a"}},
+		{"name":"` + machineB + `/seat","machine_id":"` + machineB + `","pane_id":"","archived":{"at":"2026-12-27T00:30:00Z","by":"remote-herdr","reason":"archived-b"}},
+		{"name":"active-unknown","pane_id":"","archived":{"at":"2026-12-20T00:00:00Z","by":"local","reason":"namesake"}},
+		{"name":"archived-unknown","pane_id":"w1:p1"},
+		{"name":"active-ambiguous","pane_id":"","archived":{"at":"2026-12-20T00:00:00Z","by":"local","reason":"namesake"}},
+		{"name":"archived-ambiguous","pane_id":"w1:p2"}
+	]}}`
+
+	assertPreserved := func(label string, ml func(context.Context) ([]byte, error), at time.Time) {
+		t.Helper()
+		var sink strings.Builder
+		refreshOrgArchiveMirror(ctx, store, &sink, at, cfg, func(context.Context) ([]byte, error) {
+			return []byte(agentsJSON), nil
+		}, ml)
+		rows, err := store.ListOrgRolesArchived(ctx)
+		if err != nil {
+			t.Fatalf("%s: list mirror: %v", label, err)
+		}
+		byRole := map[string]bool{}
+		for _, r := range rows {
+			byRole[r.Role] = true
+		}
+		if byRole["active-unknown"] || byRole["active-ambiguous"] {
+			t.Fatalf("%s: active roles must stay active; mirror=%+v", label, rows)
+		}
+		if !byRole["archived-unknown"] || !byRole["archived-ambiguous"] {
+			t.Fatalf("%s: archived roles must stay archived; mirror=%+v", label, rows)
+		}
+		if strings.Contains(sink.String(), "machine list") {
+			t.Fatalf("%s: unexpected per-minute machine-list log noise:\n%s", label, sink.String())
+		}
+		if strings.Contains(sink.String(), "active-unknown") || strings.Contains(sink.String(), "active-ambiguous") {
+			t.Fatalf("%s: unexpected log line for active unresolvable roles:\n%s", label, sink.String())
+		}
+	}
+
+	// Case 1: unknown + ambiguous labels with a valid machine list.
+	ambiguousMachines := `[{"id":"` + machineA + `","label":"shared-label"},{"id":"` + machineB + `","label":"shared-label"}]`
+	assertPreserved("unknown-and-ambiguous", func(context.Context) ([]byte, error) {
+		return []byte(ambiguousMachines), nil
+	}, now)
+
+	// Case 2: herdr machine list error.
+	assertPreserved("herdr-error", func(context.Context) ([]byte, error) {
+		return nil, errors.New("herdr machine list failed")
+	}, now.Add(time.Minute))
+
+	// Case 3: malformed JSON from herdr machine list.
+	assertPreserved("malformed-json", func(context.Context) ([]byte, error) {
+		return []byte("{not-json"), nil
+	}, now.Add(2*time.Minute))
+}
+
+func TestRefreshOrgArchiveMirrorNoLabelBindingSkipsMachineList(t *testing.T) {
+	const machineID = "8195b6326f748f4da1945364a4e205b9"
+	_, cfg := loadOrgConfigForArchiveTest(t, `
+[org.roles."owner"]
+scope = ["*"]
+[org.roles."local-agent"]
+parent = "owner"
+scope = ["local/*"]
+pane = "agent:local-agy"
+[org.roles."pane-role"]
+parent = "owner"
+scope = ["pane/*"]
+pane = "w1:p9"
+[org.roles."remote-by-id"]
+parent = "owner"
+scope = ["remote/*"]
+pane = "agent:`+machineID+`/mac-seat"
+`)
+	store := orgArchiveIngestTestStore(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 27, 1, 20, 0, 0, time.UTC)
+
+	agentsJSON := `{"result":{"agents":[
+		{"name":"local-agy","pane_id":"w1:p1"},
+		{"name":"pane-worker","pane_id":"w1:p9"},
+		{"name":"` + machineID + `/mac-seat","machine_id":"` + machineID + `","pane_id":"","archived":{"at":"2026-12-27T00:30:00Z","by":"remote-herdr","reason":"archived"}}
+	]}}`
+	machineCalls := 0
+	refreshOrgArchiveMirror(ctx, store, io.Discard, now, cfg, func(context.Context) ([]byte, error) {
+		return []byte(agentsJSON), nil
+	}, func(context.Context) ([]byte, error) {
+		machineCalls++
+		return []byte(`[]`), nil
+	})
+
+	if machineCalls != 0 {
+		t.Fatalf("machineList called %d times without any label binding, want 0", machineCalls)
+	}
+	rows, err := store.ListOrgRolesArchived(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byRole := map[string]bool{}
+	for _, r := range rows {
+		byRole[r.Role] = true
+	}
+	if !byRole["remote-by-id"] || byRole["local-agent"] || byRole["pane-role"] {
+		t.Fatalf("mirror = %+v, want remote-by-id archived and local roles active", rows)
 	}
 }

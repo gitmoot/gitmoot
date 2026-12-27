@@ -45,6 +45,12 @@ func defaultHerdrAgentList(ctx context.Context) ([]byte, error) {
 	return exec.CommandContext(bounded, "herdr", "agent", "list").Output()
 }
 
+func defaultHerdrMachineList(ctx context.Context) ([]byte, error) {
+	bounded, cancel := context.WithTimeout(ctx, herdrArchiveListTimeout)
+	defer cancel()
+	return exec.CommandContext(bounded, "herdr", "machine", "list", "--json").Output()
+}
+
 // herdrAgentListEnvelope is the bare `herdr agent list` output shape
 // (confirmed contract + live sample, notes 85540/85567).
 type herdrAgentListEnvelope struct {
@@ -158,17 +164,43 @@ func parseHerdrArchiveSnapshot(raw []byte, observedAt time.Time) (herdrArchiveSn
 
 // mapHerdrArchiveToRoles translates parsed herdr agent archive state into role
 // archive state using orgConfig bindings. An agent: binding (local or remote)
-// follows only its bound target; when that target is absent from the list (or
-// is a remote binding by machine label, which herdr agent list cannot resolve
-// without a second herdr machine list call), the role is treated as unknown so
-// omission preserves prior state and a namesake agent never decides it. A
-// non-agent pane binding matches an unambiguous pane_id entry when present;
-// unmatched pane ids/labels, unbound roles, and agents with no configured role
-// fall back to agent name.
-func mapHerdrArchiveToRoles(ctx context.Context, snap herdrArchiveSnapshot, orgConfig config.OrgConfig) (archived map[string]orgArchivedObservation, parked map[string]string, present map[string]bool) {
+// follows only its bound target. For remote bindings ("agent:<machine>/<name>"),
+// a direct "<machine_id>/<name>" match in herdr agent list is used first; only
+// when no direct match exists is machineList queried (at most once per tick) to
+// resolve a machine label via cockpit.ResolveSavedMachineID. When the target is
+// absent or its machine label cannot be resolved (Herdr error, unknown or
+// ambiguous label), the role is treated as unknown so omission preserves prior
+// state and a namesake agent never decides it. A non-agent pane binding matches
+// an unambiguous pane_id entry when present; unmatched pane ids/labels, unbound
+// roles, and agents with no configured role fall back to agent name.
+func mapHerdrArchiveToRoles(ctx context.Context, snap herdrArchiveSnapshot, orgConfig config.OrgConfig, machineList func(context.Context) ([]byte, error)) (archived map[string]orgArchivedObservation, parked map[string]string, present map[string]bool) {
 	archived = make(map[string]orgArchivedObservation, len(snap.archived))
 	parked = make(map[string]string, len(snap.parked))
 	present = make(map[string]bool, len(snap.present))
+
+	var (
+		machines       []cockpit.SavedMachine
+		machinesLoaded bool
+	)
+	loadMachines := func() []cockpit.SavedMachine {
+		if machinesLoaded {
+			return machines
+		}
+		machinesLoaded = true
+		if machineList == nil {
+			return nil
+		}
+		raw, err := machineList(ctx)
+		if err != nil {
+			return nil
+		}
+		parsed, err := cockpit.ParseSavedMachines(raw)
+		if err != nil {
+			return nil
+		}
+		machines = parsed
+		return machines
+	}
 
 	configured := loadOrgRoster(ctx, nil, orgConfig).Members()
 	configuredNames := make(map[string]bool, len(configured))
@@ -178,7 +210,7 @@ func mapHerdrArchiveToRoles(ctx context.Context, snap herdrArchiveSnapshot, orgC
 			continue
 		}
 		configuredNames[roleKey] = true
-		agentName, found := resolveArchiveAgentForRole(roleKey, role.Pane, snap)
+		agentName, found := resolveArchiveAgentForRole(roleKey, role.Pane, snap, loadMachines)
 		if !found {
 			continue
 		}
@@ -206,15 +238,26 @@ func mapHerdrArchiveToRoles(ctx context.Context, snap herdrArchiveSnapshot, orgC
 	return archived, parked, present
 }
 
-func resolveArchiveAgentForRole(roleKey, pane string, snap herdrArchiveSnapshot) (string, bool) {
+func resolveArchiveAgentForRole(roleKey, pane string, snap herdrArchiveSnapshot, loadMachines func() []cockpit.SavedMachine) (string, bool) {
 	if machine, name, remote := cockpit.RemoteBinding(pane); remote {
 		// Herdr lists remote agents as "<machine_id>/<name>" and carries no
-		// machine label on agent list entries. Bindings by machine id match
-		// here; bindings by machine label stay unknown rather than making a
-		// second Herdr call or falling back to a local namesake.
+		// machine label on agent list entries. Try a direct "<machine_id>/<name>"
+		// hit first so deployments without label bindings never invoke
+		// `herdr machine list --json`; otherwise lazily resolve a machine label
+		// at most once per tick via cockpit.ResolveSavedMachineID. If the label
+		// cannot be resolved (Herdr error, unknown or ambiguous), stay unknown
+		// so prior state is kept and a local namesake never decides it.
 		target := strings.ToLower(machine + "/" + name)
 		if snap.present[target] {
 			return target, true
+		}
+		if loadMachines != nil {
+			if machineID, ok := cockpit.ResolveSavedMachineID(loadMachines(), machine); ok {
+				target = strings.ToLower(machineID + "/" + name)
+				if snap.present[target] {
+					return target, true
+				}
+			}
 		}
 		return "", false
 	}
@@ -287,7 +330,7 @@ var upsertOrgRoleArchived = func(ctx context.Context, store *db.Store, row db.Or
 // idempotent) instead of stranding parked directives forever. The poll stamp
 // records success ONLY on a fully clean reconciliation — a tick with any
 // failed write leaves the stamp alone so the staleness alarm can fire.
-func refreshOrgArchiveMirror(ctx context.Context, store *db.Store, stdout io.Writer, now time.Time, orgConfig config.OrgConfig, list func(context.Context) ([]byte, error)) {
+func refreshOrgArchiveMirror(ctx context.Context, store *db.Store, stdout io.Writer, now time.Time, orgConfig config.OrgConfig, list func(context.Context) ([]byte, error), machineList func(context.Context) ([]byte, error)) {
 	if store == nil {
 		return
 	}
@@ -308,7 +351,7 @@ func refreshOrgArchiveMirror(ctx context.Context, store *db.Store, stdout io.Wri
 		writeLine(stdout, "org archive mirror: %v; mirror preserved (exclusions unchanged)", err)
 		return
 	}
-	archived, parked, present := mapHerdrArchiveToRoles(ctx, snap, orgConfig)
+	archived, parked, present := mapHerdrArchiveToRoles(ctx, snap, orgConfig, machineList)
 	// PHASE 1 (#1643 round 4): record every observed archived seat in the
 	// durable PENDING ledger as the tick's FIRST write, in one transaction.
 	// The observation must exist durably before any mirror write can fail —
