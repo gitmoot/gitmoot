@@ -804,6 +804,80 @@ func TestMessageNoTurnNotice(t *testing.T) {
 		}
 	})
 
+	t.Run("coalesced directives stalled then survivor nudged keeps carried mark", func(t *testing.T) {
+		f := newDeferralNoticeFixtureWith(t, "agent:worker",
+			[]replyWakeTestRole{{"alice", "w1:p3"}, {"bob", "w1:p4"}, {"jarvis", "w1:p5"}},
+			"[org]\nheld_wake_watcher = \"jarvis\"\n",
+		)
+		f.bindWorker()
+		ep1 := base.Add(-30 * time.Minute)
+		f.snapshot.States["worker"] = org.RoleLiveState{State: org.StateIdle, StatusSince: &ep1}
+		ctx := context.Background()
+		d1, err := f.store.InsertWorkflowNote(ctx, db.WorkflowNote{
+			WorkflowID: "wf/dir1", Author: "alice",
+			Body:            "[org:directive to=worker from=alice wf=wf/dir1] first directive",
+			AddressedTarget: "worker", AddressedWakeKind: db.WakeOutboxKindDirective,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		d2, err := f.store.InsertWorkflowNote(ctx, db.WorkflowNote{
+			WorkflowID: "wf/dir2", Author: "bob",
+			Body:            "[org:directive to=worker from=bob wf=wf/dir2] second directive",
+			AddressedTarget: "worker", AddressedWakeKind: db.WakeOutboxKindDirective,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Both directives are coalesced into survivor d1 and stall in ep1.
+		f.deliverAt(base, "", db.Message{ID: d1.ID, Recipient: "worker"}, db.Message{ID: d2.ID, Recipient: "worker"})
+		f.tick(base.Add(12 * time.Minute))
+		if got := f.noTurnNotices(); len(got) != 3 {
+			t.Fatalf("initial notices = %+v, want 3 (alice, bob, jarvis)", got)
+		}
+
+		// Still in ep1, only survivor d1 is nudged and re-delivered:
+		// d1's own mark clears, while carried d2 keeps its (no turn seen) mark.
+		if err := f.store.InsertWakeOutbox(ctx, db.WakeOutboxSourceWorkflowNote, fmt.Sprint(d1.ID), db.WakeOutboxKindDirective, []string{"worker"}); err != nil {
+			t.Fatal(err)
+		}
+		f.deliverAt(base.Add(20*time.Minute), "", db.Message{ID: d1.ID, Recipient: "worker"})
+
+		var out strings.Builder
+		if code := runMessage([]string{"show", fmt.Sprint(d1.ID), "--role", "alice", "--home", f.home}, &out, io.Discard); code != 0 || !strings.Contains(out.String(), "notification=submitted\n") || strings.Contains(out.String(), "no turn seen") {
+			t.Fatalf("d1 show after nudge code=%d out=%q, want unmarked notification=submitted", code, out.String())
+		}
+		out.Reset()
+		if code := runMessage([]string{"show", fmt.Sprint(d2.ID), "--role", "bob", "--home", f.home}, &out, io.Discard); code != 0 || !strings.Contains(out.String(), "notification=submitted (no turn seen)") {
+			t.Fatalf("d2 show after survivor nudge code=%d out=%q, want kept (no turn seen) mark", code, out.String())
+		}
+
+		// Nudged d1 stalls again in the same ep1: alice is told again, bob is
+		// not, and watcher jarvis is not because d2 is still marked for ep1.
+		f.tick(base.Add(32 * time.Minute))
+		got := f.noTurnNotices()
+		if len(got) != 4 {
+			t.Fatalf("notices after survivor nudge stall = %+v, want 4 (alice told again, jarvis not)", got)
+		}
+		if got[3].Recipient != "alice" || !strings.Contains(got[3].Body, fmt.Sprint(d1.ID)) {
+			t.Fatalf("4th notice = %+v, want alice for d1 (%d)", got[3], d1.ID)
+		}
+
+		// Nudging carried d2 clears d2's own mark without disturbing d1's mark.
+		if err := f.store.InsertWakeOutbox(ctx, db.WakeOutboxSourceWorkflowNote, fmt.Sprint(d2.ID), db.WakeOutboxKindDirective, []string{"worker"}); err != nil {
+			t.Fatal(err)
+		}
+		f.deliverAt(base.Add(40*time.Minute), "", db.Message{ID: d2.ID, Recipient: "worker"})
+		out.Reset()
+		if code := runMessage([]string{"show", fmt.Sprint(d2.ID), "--role", "bob", "--home", f.home}, &out, io.Discard); code != 0 || !strings.Contains(out.String(), "notification=submitted\n") || strings.Contains(out.String(), "no turn seen") {
+			t.Fatalf("d2 show after own nudge code=%d out=%q, want unmarked notification=submitted", code, out.String())
+		}
+		out.Reset()
+		if code := runMessage([]string{"show", fmt.Sprint(d1.ID), "--role", "alice", "--home", f.home}, &out, io.Discard); code != 0 || !strings.Contains(out.String(), "notification=submitted (no turn seen)") {
+			t.Fatalf("d1 show after d2 nudge code=%d out=%q, want kept (no turn seen) mark", code, out.String())
+		}
+	})
+
 	t.Run("coalesced batch after one failed attempt tells all senders", func(t *testing.T) {
 		f := newDeferralNoticeFixtureWith(t, "agent:worker",
 			[]replyWakeTestRole{{"alice", "w1:p3"}, {"bob", "w1:p4"}, {"jarvis", "w1:p5"}},

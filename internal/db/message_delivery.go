@@ -324,6 +324,26 @@ WHERE c.source_kind = 'workflow_note'
 	AND m.recipient = c.target_role
 ORDER BY m.id`
 
+const stampCarriedNoTurnNoticeSQL = `
+WITH RECURSIVE carried(id, target_role, attempted_at) AS (
+	SELECT id, target_role, attempted_at
+	FROM wake_outbox
+	WHERE id = ?
+	UNION
+	SELECT child.id, child.target_role, child.attempted_at
+	FROM carried
+	JOIN wake_outbox child ON child.coalesced_into = carried.id
+	WHERE child.state = 'superseded'
+		AND child.coalesced_into IS NOT NULL
+		AND child.target_role = carried.target_role
+		AND child.attempted_at = carried.attempted_at
+)
+UPDATE wake_outbox
+SET no_turn_notice_at = ?
+WHERE id IN (SELECT id FROM carried WHERE id != ?)
+	AND no_turn_notice_at = ''
+RETURNING id`
+
 // DeliveredPaneWake is a recently delivered pane wake row that has not yet been
 // marked as having started no turn.
 type DeliveredPaneWake struct {
@@ -437,9 +457,10 @@ func eligibleNoTurnSender(m carriedMessage, targetRole string, registered func(s
 }
 
 // SendMessageNoTurnNotice stamps no_turn_notice_at with the episode timestamp
-// on the qualifying delivered wake rows for TargetRole and inserts one system
-// notice per untold sender (and one to Watcher if not yet told in this episode
-// and not already receiving a sender notice), all in ONE transaction.
+// on the qualifying delivered wake rows for TargetRole (and their carried
+// superseded rows from the same claim) and inserts one system notice per untold
+// sender (and one to Watcher if not yet told in this episode and not already
+// receiving a sender notice), all in ONE transaction.
 func (s *Store) SendMessageNoTurnNotice(ctx context.Context, notice MessageNoTurnNotice) error {
 	notice.TargetRole = strings.ToLower(strings.TrimSpace(notice.TargetRole))
 	notice.Watcher = strings.TrimSpace(notice.Watcher)
@@ -499,6 +520,23 @@ WHERE id = ? AND target_role = ? AND state = 'delivered' AND no_turn_notice_at =
 		if changed > 0 {
 			stamped = append(stamped, wake)
 			stampedSet[wake.ID] = true
+			carriedRows, err := tx.QueryContext(ctx, stampCarriedNoTurnNoticeSQL, wake.ID, episodeStamp, wake.ID)
+			if err != nil {
+				return err
+			}
+			for carriedRows.Next() {
+				var cid int64
+				if err := carriedRows.Scan(&cid); err != nil {
+					carriedRows.Close()
+					return err
+				}
+				stampedSet[cid] = true
+			}
+			if err := carriedRows.Err(); err != nil {
+				carriedRows.Close()
+				return err
+			}
+			carriedRows.Close()
 		}
 	}
 	if len(stamped) == 0 {
