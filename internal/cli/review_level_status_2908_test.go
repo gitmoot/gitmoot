@@ -513,3 +513,114 @@ func TestCarriedHeadWithoutRecordedLevelGetsItsStatus2992(t *testing.T) {
 		t.Fatalf("statuses = %+v; want one at %s", gh.statuses, head)
 	}
 }
+
+type observeMergeGate struct {
+	fn func(context.Context, workflow.MergeRequest) (workflow.MergeDecision, error)
+}
+
+func (g observeMergeGate) Evaluate(ctx context.Context, req workflow.MergeRequest) (workflow.MergeDecision, error) {
+	return g.fn(ctx, req)
+}
+
+func TestAdvanceJobRefreshesReviewLevelBeforeMergeGate(t *testing.T) {
+	const head = "0123456789abcdef0123456789abcdef01234567"
+	ctx := context.Background()
+	gh := &reviewLevelFakeGitHub{files: []github.PullRequestFile{{Filename: "README.md", Patch: "+typo"}}}
+	stubReviewLevel(t, gh, &reviewLevelCountingJudge{})
+	home := t.TempDir()
+	seedEmptyStore(t, home)
+
+	var stdout, stderr bytes.Buffer
+	if code := Run([]string{"review", "level", "--home", home, "--repo", "gitmoot/gitmoot", "--pr", "7"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("review level exit %d: %s", code, stderr.String())
+	}
+	if len(gh.statuses) != 1 || gh.statuses[0].State != "pending" {
+		t.Fatalf("initial statuses = %+v; want one pending status", gh.statuses)
+	}
+
+	paths, err := pathsFromFlag(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := withStore(home, func(store *db.Store) error {
+		seedReview := func(pr int, taskID, jobID string) {
+			t.Helper()
+			if err := store.UpsertPullRequest(ctx, db.PullRequest{
+				RepoFullName: "gitmoot/gitmoot", Number: int64(pr), HeadBranch: taskID, BaseBranch: "main", HeadSHA: head, State: "open",
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.UpsertTask(ctx, db.Task{
+				ID: taskID, Title: "test", State: string(workflow.TaskReviewing), RepoFullName: "gitmoot/gitmoot", Branch: taskID,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			payload, err := json.Marshal(workflow.JobPayload{
+				Repo: "gitmoot/gitmoot", Branch: taskID, PullRequest: pr, HeadSHA: head, TaskID: taskID,
+				Result: &workflow.AgentResult{Decision: "approved", Evidence: workflow.EvidenceExecuted, TestsRun: []string{"go test ./internal/cli/"}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := store.CreateJob(ctx, db.Job{ID: jobID, Agent: "reviewer", Type: "review", State: string(workflow.JobSucceeded), Payload: string(payload)}); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// Case 1: failed status write leaves gitmoot/review-level pending when
+		// the merge gate runs and records the failure for retry.
+		seedReview(7, "task-7-fail", "review-fail")
+		gh.failStatuses = 1
+		var stateAtGate string
+		engine := daemonWorkflowEngine(store, nil, "", paths.Home)
+		engine.MergeGate = observeMergeGate{fn: func(_ context.Context, _ workflow.MergeRequest) (workflow.MergeDecision, error) {
+			stateAtGate = gh.statuses[len(gh.statuses)-1].State
+			return workflow.MergeDecision{Ready: true}, nil
+		}}
+		if err := engine.AdvanceJob(ctx, "review-fail"); err != nil {
+			t.Fatalf("AdvanceJob (failed status): %v", err)
+		}
+		if stateAtGate != "pending" {
+			t.Fatalf("review-level state at merge gate after failed write = %q, want pending", stateAtGate)
+		}
+		if failedJob, err := store.OutstandingReviewLevelStatusFailure(ctx, "gitmoot/gitmoot", 7, head); err != nil || failedJob != "review-fail" {
+			t.Fatalf("outstanding failure = %q, %v; want review-fail", failedJob, err)
+		}
+
+		// Case 2: normal approval turns gitmoot/review-level to success before
+		// the merge gate evaluates.
+		seedReview(7, "task-7-ok", "review-ok")
+		statusesBefore := len(gh.statuses)
+		stateAtGate = ""
+		if err := engine.AdvanceJob(ctx, "review-ok"); err != nil {
+			t.Fatalf("AdvanceJob (ok): %v", err)
+		}
+		if stateAtGate != "success" {
+			t.Fatalf("review-level state at merge gate = %q, want success", stateAtGate)
+		}
+		if got := len(gh.statuses) - statusesBefore; got != 1 {
+			t.Fatalf("review-level posts during AdvanceJob = %d, want 1", got)
+		}
+
+		// Case 3: pull request without a recorded review level posts nothing.
+		seedReview(8, "task-8-none", "review-none")
+		statusesBefore = len(gh.statuses)
+		gateCalls := 0
+		engine.MergeGate = observeMergeGate{fn: func(_ context.Context, _ workflow.MergeRequest) (workflow.MergeDecision, error) {
+			gateCalls++
+			return workflow.MergeDecision{Ready: true}, nil
+		}}
+		if err := engine.AdvanceJob(ctx, "review-none"); err != nil {
+			t.Fatalf("AdvanceJob (unclassified): %v", err)
+		}
+		if len(gh.statuses) != statusesBefore {
+			t.Fatalf("unclassified PR posted %+v, want none", gh.statuses[statusesBefore:])
+		}
+		if gateCalls != 1 {
+			t.Fatalf("unclassified PR gate calls = %d, want 1", gateCalls)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}

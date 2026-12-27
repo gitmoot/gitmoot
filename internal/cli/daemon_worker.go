@@ -1380,6 +1380,14 @@ func (w jobWorker) run(ctx context.Context, job db.Job) (returnErr error) {
 		}
 	}
 	engine := w.workflowForJob(checkout, jobRunner)
+	reviewLevelRefreshed := false
+	if engine.RefreshReviewLevel != nil {
+		refresh := engine.RefreshReviewLevel
+		engine.RefreshReviewLevel = func(ctx context.Context, repo string, pullRequest int, head string, jobID string) bool {
+			reviewLevelRefreshed = refresh(ctx, repo, pullRequest, head, jobID)
+			return reviewLevelRefreshed
+		}
+	}
 	// Wire the PRE-TERMINAL operational-blocker deferrer (#532 slice E) on the LIVE
 	// worker (not the WorkflowFactory-captured copy) so it observes this worker's
 	// EventSink for the first-class job.deferred emit. When a delivery-seam failure
@@ -1476,7 +1484,7 @@ func (w jobWorker) run(ctx context.Context, job db.Job) (returnErr error) {
 			}
 			commentErr = lifetimeErr
 		}
-		_ = w.postJobResultComment(ctx, job.ID, agent, checkout, commentErr)
+		_ = w.postJobResultCommentWithRefresh(ctx, job.ID, agent, checkout, commentErr, !reviewLevelRefreshed)
 		// Record the SAME err the journal line below prints, so the job row can
 		// distinguish faults the row otherwise collapses into one exit_code: 1
 		// (#1620). commentErr is deliberately not used here: it can be swapped for
@@ -1489,7 +1497,7 @@ func (w jobWorker) run(ctx context.Context, job db.Job) (returnErr error) {
 	if err := engine.ReconcileTerminalDrivingJob(ctx, job.ID); err != nil {
 		return err
 	}
-	_ = w.postJobResultComment(ctx, job.ID, agent, checkout, nil)
+	_ = w.postJobResultCommentWithRefresh(ctx, job.ID, agent, checkout, nil, !reviewLevelRefreshed)
 	writeLine(w.Stdout, "job %s completed", job.ID)
 	return nil
 }

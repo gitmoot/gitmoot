@@ -215,6 +215,10 @@ type Engine struct {
 	// RetryReviewLevel is PostReviewLevel for a post that failed when a review
 	// of head settled (#3158). Nil retries nothing.
 	RetryReviewLevel func(ctx context.Context, repo string, pullRequest int, head string, jobID string) bool
+	// RefreshReviewLevel re-posts gitmoot/review-level at head of
+	// repo#pullRequest from the store right before AdvanceJob evaluates the
+	// merge gate, after the review's findings are in the ledger. Nil skips it.
+	RefreshReviewLevel func(ctx context.Context, repo string, pullRequest int, head string, jobID string) bool
 	// CarriedStatus remembers what ReconcileCarriedApprovalStatus last posted
 	// per pull request, so a poll posts only on change. It must outlive the
 	// per-tick engine rebuild. Nil reconciles nothing.

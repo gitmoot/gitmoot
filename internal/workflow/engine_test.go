@@ -1188,6 +1188,97 @@ func TestEngineAdvanceReviewApprovalRunsMergeGate(t *testing.T) {
 	}
 }
 
+func TestEngineAdvanceReviewApprovalRefreshesReviewLevelAfterLedgerAndBeforeMergeGate(t *testing.T) {
+	ctx := context.Background()
+	store := openEngineStore(t)
+	engine := testEngine(store)
+	head := strings.Repeat("a", 40)
+	var order []string
+	var ledgerCountAtRefresh int
+	engine.RefreshReviewLevel = func(ctx context.Context, repo string, pullRequest int, gotHead string, jobID string) bool {
+		order = append(order, "refresh:"+jobID)
+		if repo != "gitmoot/gitmoot" || pullRequest != 7 || gotHead != head {
+			t.Errorf("RefreshReviewLevel got (%q, %d, %q, %q)", repo, pullRequest, gotHead, jobID)
+		}
+		obs, err := store.ListReviewFindingObservations(ctx, repo, int64(pullRequest))
+		if err != nil {
+			t.Errorf("ListReviewFindingObservations: %v", err)
+		}
+		ledgerCountAtRefresh = len(obs)
+		return true
+	}
+	gate := &fakeMergeGate{
+		decision: MergeDecision{Ready: true},
+		onEvaluate: func(MergeRequest) {
+			order = append(order, "gate")
+		},
+	}
+	engine.MergeGate = gate
+	insertCompletedJob(t, store, db.Job{
+		ID:    "review-job",
+		Agent: "audit",
+		Type:  "review",
+	}, JobPayload{
+		Repo:        "gitmoot/gitmoot",
+		Branch:      "task-7",
+		PullRequest: 7,
+		HeadSHA:     head,
+		TaskID:      "task-7",
+		TaskTitle:   "Workflow Engine",
+		Result: &AgentResult{
+			Decision: "approved",
+			Summary:  "ready with one note",
+			Evidence: EvidenceExecuted,
+			TestsRun: []string{"go test ./internal/workflow"},
+			Findings: []json.RawMessage{
+				json.RawMessage(`{"id":"F1","severity":"P2","file":"internal/workflow/engine.go","title":"minor note"}`),
+			},
+		},
+	})
+
+	if err := engine.AdvanceJob(ctx, "review-job"); err != nil {
+		t.Fatalf("AdvanceJob returned error: %v", err)
+	}
+	if len(order) != 2 || order[0] != "refresh:review-job" || order[1] != "gate" {
+		t.Fatalf("call order = %v, want [refresh:review-job gate]", order)
+	}
+	if ledgerCountAtRefresh != 1 {
+		t.Fatalf("ledger observations when RefreshReviewLevel ran = %d, want 1", ledgerCountAtRefresh)
+	}
+
+	// A blocking finding (changes_requested) must not invoke RefreshReviewLevel
+	// on the approval gate path.
+	order = nil
+	insertCompletedJob(t, store, db.Job{
+		ID:    "review-blocking",
+		Agent: "audit",
+		Type:  "review",
+	}, JobPayload{
+		Repo:        "gitmoot/gitmoot",
+		Branch:      "task-8",
+		PullRequest: 8,
+		HeadSHA:     head,
+		TaskID:      "task-8",
+		TaskTitle:   "Blocked PR",
+		Result: &AgentResult{
+			Decision: "changes_requested",
+			Severity: "P1",
+			Summary:  "blocking defect",
+			Evidence: EvidenceExecuted,
+			TestsRun: []string{"go test ./internal/workflow"},
+			Findings: []json.RawMessage{
+				json.RawMessage(`{"id":"F2","severity":"P1","file":"internal/workflow/engine.go","title":"blocking"}`),
+			},
+		},
+	})
+	if err := engine.AdvanceJob(ctx, "review-blocking"); err != nil {
+		t.Fatalf("AdvanceJob (changes_requested) returned error: %v", err)
+	}
+	if len(order) != 0 {
+		t.Fatalf("blocking review called %v, want none", order)
+	}
+}
+
 func TestEngineAdvanceReviewApprovalWaitsForAllRequiredReviewers(t *testing.T) {
 	ctx := context.Background()
 	store := openEngineStore(t)
