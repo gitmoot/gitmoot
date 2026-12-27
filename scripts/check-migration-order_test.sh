@@ -27,13 +27,15 @@ expect() {
 }
 
 expect pass "unchanged" HEAD
-expect pass "the base has no list" HEAD~1
+expect fail "the base has no list" HEAD~1
+(cd internal && expect pass "unchanged, from a subdirectory" HEAD)
 expect fail "unknown base" no-such-commit
 printf '1 aaa\n2 bbb\n3 ccc\n' >"$LIST"
 expect pass "appended" HEAD
 # The collision of #1740: a branch puts its own migration where main has one.
 printf '1 aaa\n2 ccc\n3 bbb\n' >"$LIST"
 expect fail "moved" HEAD
+(cd internal && expect fail "moved, from a subdirectory" HEAD)
 printf '1 aaa\n2 bbx\n' >"$LIST"
 expect fail "changed" HEAD
 printf '1 aaa\n' >"$LIST"
