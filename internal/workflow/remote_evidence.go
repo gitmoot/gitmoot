@@ -96,7 +96,10 @@ var (
 	// outcomeOpensElsewhere is an outcome that opens with such words, or with
 	// one word credited to CI ("passed in CI", "passed in exact-head CI"). Only
 	// words that describe CI may stand before it: "passed on linux and in CI"
-	// ran here too.
+	// ran here too. Any mark may stand between the word and the credit, so
+	// "passed; in CI (run 1)" is one. That also drops "ok. On hosted CI it also
+	// passed", on purpose: a dropped local run costs one more review, a CI
+	// credit taken for a local run lets an unchecked approval merge.
 	outcomeOpensElsewhere = regexp.MustCompile(`(?i)^\W*(?:(?:skipped|` + elsewhereWords + `)\b|\w+\W+(?:in|by|on)\s+(?:(?:` + ciDescribingWords + `)\s+)*CI\b)`)
 )
 
