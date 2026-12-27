@@ -69,9 +69,9 @@ func carryFixture(t *testing.T, result AgentResult) (*db.Store, Engine, *carryPo
 		return posts.retargeted, posts.retargetErr
 	}
 	engine.CarriedStatus = NewCarriedStatusMemo()
-	engine.PostReviewLevel = func(_ context.Context, repo string, pullRequest int, head string, jobID string) bool {
-		if repo != "gitmoot/gitmoot" || pullRequest != 1678 || jobID != "prior-review" {
-			t.Errorf("PostReviewLevel(%s#%d, job %s), want gitmoot/gitmoot#1678 on prior-review", repo, pullRequest, jobID)
+	engine.PostReviewLevel = func(_ context.Context, repo string, pullRequest int, head string, jobID string, cause ReviewLevelPostCause) bool {
+		if repo != "gitmoot/gitmoot" || pullRequest != 1678 || jobID != "prior-review" || cause != ReviewLevelCarried {
+			t.Errorf("PostReviewLevel(%s#%d, job %s, cause %d), want gitmoot/gitmoot#1678 on prior-review, carried", repo, pullRequest, jobID, cause)
 		}
 		if posts.fail {
 			posts.fail = false
@@ -686,7 +686,7 @@ func TestCarryIsNotRecordedPastAnOpenP2UnderALowerThreshold(t *testing.T) {
 	engine.PullRequestRetargeted = func(context.Context, string, int) (bool, error) { return false, nil }
 	engine.CarriedStatus = NewCarriedStatusMemo()
 	var posts []string
-	engine.PostReviewLevel = func(_ context.Context, _ string, _ int, head string, _ string) bool {
+	engine.PostReviewLevel = func(_ context.Context, _ string, _ int, head string, _ string, _ ReviewLevelPostCause) bool {
 		posts = append(posts, head)
 		return true
 	}

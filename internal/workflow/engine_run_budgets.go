@@ -488,8 +488,10 @@ func (e Engine) AdvanceJob(ctx context.Context, jobID string) (retErr error) {
 					Message: held,
 				})
 			}
-			if e.RefreshReviewLevel != nil {
-				e.RefreshReviewLevel(ctx, payload.Repo, payload.PullRequest, payload.HeadSHA, job.ID)
+			// The gate reads the status, so post it first, now that the
+			// review's findings are in the ledger (#3422).
+			if e.PostReviewLevel != nil {
+				e.PostReviewLevel(ctx, payload.Repo, payload.PullRequest, payload.HeadSHA, job.ID, ReviewLevelSettled)
 			}
 			_, err = e.runMergeGate(ctx, reviewer, payload, ref, expectedState)
 			return err

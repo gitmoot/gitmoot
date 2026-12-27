@@ -405,33 +405,17 @@ func (w jobWorker) refreshReviewLevelStatus(ctx context.Context, job db.Job, pay
 	default:
 		return
 	}
-	w.refreshReviewLevelStatusAt(ctx, job.ID, repo, payload.PullRequest, payload.HeadSHA, reviewLevelSettled)
+	w.refreshReviewLevelStatusAt(ctx, job.ID, repo, payload.PullRequest, payload.HeadSHA, workflow.ReviewLevelSettled)
 }
-
-// reviewLevelPostCause is why gitmoot/review-level is posted from the store.
-type reviewLevelPostCause int
-
-const (
-	// reviewLevelSettled: a review of the head ended. A level that needs no
-	// review keeps the status `review level` posted, and a pull request never
-	// classified gets none.
-	reviewLevelSettled reviewLevelPostCause = iota
-	// reviewLevelRetried: an earlier post at the head failed (#3158), so every
-	// level is posted; one never classified still gets none.
-	reviewLevelRetried
-	// reviewLevelCarried: an approval was carried to the head (#2977). No
-	// review settles there, so an unclassified pull request is judged now.
-	reviewLevelCarried
-)
 
 // refreshReviewLevelStatusAt is refreshReviewLevelStatus for head of
 // repo#pullRequest, with failures recorded on jobID. The #2977 carried-status
 // reconciler re-posts through it, and so does the retry of a failed post.
 // It reports false when a read or the post failed and a retry may succeed,
 // and true once the status is posted or there is nothing to post.
-func (w jobWorker) refreshReviewLevelStatusAt(ctx context.Context, jobID string, repo github.Repository, pullRequest int, head string, cause reviewLevelPostCause) bool {
+func (w jobWorker) refreshReviewLevelStatusAt(ctx context.Context, jobID string, repo github.Repository, pullRequest int, head string, cause workflow.ReviewLevelPostCause) bool {
 	failure, posted := w.postReviewLevelStatusAt(ctx, repo, pullRequest, head, cause)
-	if failure != "" || posted || cause == reviewLevelRetried {
+	if failure != "" || posted || cause == workflow.ReviewLevelRetried {
 		_ = w.Store.RecordReviewLevelStatus(ctx, jobID, failure)
 	}
 	return failure == ""
@@ -439,7 +423,7 @@ func (w jobWorker) refreshReviewLevelStatusAt(ctx context.Context, jobID string,
 
 // postReviewLevelStatusAt is refreshReviewLevelStatusAt without its record:
 // failure says why the status could not be posted, and posted that it was.
-func (w jobWorker) postReviewLevelStatusAt(ctx context.Context, repo github.Repository, pullRequest int, head string, cause reviewLevelPostCause) (failure string, posted bool) {
+func (w jobWorker) postReviewLevelStatusAt(ctx context.Context, repo github.Repository, pullRequest int, head string, cause workflow.ReviewLevelPostCause) (failure string, posted bool) {
 	head = strings.TrimSpace(head)
 	if head == "" {
 		return "", false
@@ -450,7 +434,7 @@ func (w jobWorker) postReviewLevelStatusAt(ctx context.Context, repo github.Repo
 	}
 	entry, ok := latestReviewLevelEntryAtHead(history, head)
 	if !ok {
-		if len(history) == 0 && cause != reviewLevelCarried {
+		if len(history) == 0 && cause != workflow.ReviewLevelCarried {
 			return "", false
 		}
 		// Only a review of the pull request's current head decides its level
@@ -474,7 +458,7 @@ func (w jobWorker) postReviewLevelStatusAt(ctx context.Context, repo github.Repo
 		}
 		return "", true
 	}
-	if entry.Level != reviewlevel.LevelRequired && cause == reviewLevelSettled {
+	if entry.Level != reviewlevel.LevelRequired && cause == workflow.ReviewLevelSettled {
 		return "", false
 	}
 	gh := newReviewLevelGitHubClient()

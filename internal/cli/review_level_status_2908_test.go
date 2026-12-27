@@ -264,7 +264,10 @@ func TestReviewLevelPosterReportsAFailedFirstPostAtANewHead2977(t *testing.T) {
 	}
 	gh.heads = map[int64]string{7: merged}
 	if err := withStore(home, func(store *db.Store) error {
-		post := reviewLevelPoster(store, home, reviewLevelCarried)
+		poster := reviewLevelPoster(store, home)
+		post := func(ctx context.Context, repo string, pullRequest int, head, jobID string) bool {
+			return poster(ctx, repo, pullRequest, head, jobID, workflow.ReviewLevelCarried)
+		}
 		posted := len(gh.statuses)
 		gh.failStatuses = 1
 		if post(context.Background(), "gitmoot/gitmoot", 7, merged, "review-approved") {
@@ -412,7 +415,7 @@ func TestFailedReviewLevelStatusPostIsRetried3158(t *testing.T) {
 				if err := store.CreateJob(ctx, db.Job{ID: "review", Agent: "reviewer", Type: "review", State: string(workflow.JobSucceeded), Payload: string(payload)}); err != nil {
 					t.Fatal(err)
 				}
-				engine := workflow.Engine{Store: store, RetryReviewLevel: reviewLevelPoster(store, paths.Home, reviewLevelRetried)}
+				engine := workflow.Engine{Store: store, PostReviewLevel: reviewLevelPoster(store, paths.Home)}
 				retry := func() {
 					t.Helper()
 					if err := engine.RetryReviewLevelStatus(ctx, tc.repo, 7, head); err != nil {
@@ -473,7 +476,7 @@ func TestRetriedStatusOfAnUnclassifiedPullRequestPostsNothing3158(t *testing.T) 
 		if err := store.RecordReviewLevelStatus(ctx, "review", "read recorded review levels: unreadable"); err != nil {
 			t.Fatal(err)
 		}
-		engine := workflow.Engine{Store: store, RetryReviewLevel: reviewLevelPoster(store, paths.Home, reviewLevelRetried)}
+		engine := workflow.Engine{Store: store, PostReviewLevel: reviewLevelPoster(store, paths.Home)}
 		if err := engine.RetryReviewLevelStatus(ctx, "gitmoot/gitmoot", 7, head); err != nil {
 			t.Fatal(err)
 		}
@@ -502,7 +505,7 @@ func TestCarriedHeadWithoutRecordedLevelGetsItsStatus2992(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !reviewLevelPoster(store, paths.Home, reviewLevelCarried)(context.Background(), "gitmoot/gitmoot", 7, head, "") {
+		if !reviewLevelPoster(store, paths.Home)(context.Background(), "gitmoot/gitmoot", 7, head, "", workflow.ReviewLevelCarried) {
 			t.Fatal("the poster reported a failure")
 		}
 		return nil

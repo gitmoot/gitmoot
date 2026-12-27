@@ -1195,10 +1195,10 @@ func TestEngineAdvanceReviewApprovalRefreshesReviewLevelAfterLedgerAndBeforeMerg
 	head := strings.Repeat("a", 40)
 	var order []string
 	var ledgerCountAtRefresh int
-	engine.RefreshReviewLevel = func(ctx context.Context, repo string, pullRequest int, gotHead string, jobID string) bool {
+	engine.PostReviewLevel = func(ctx context.Context, repo string, pullRequest int, gotHead string, jobID string, cause ReviewLevelPostCause) bool {
 		order = append(order, "refresh:"+jobID)
-		if repo != "gitmoot/gitmoot" || pullRequest != 7 || gotHead != head {
-			t.Errorf("RefreshReviewLevel got (%q, %d, %q, %q)", repo, pullRequest, gotHead, jobID)
+		if repo != "gitmoot/gitmoot" || pullRequest != 7 || gotHead != head || cause != ReviewLevelSettled {
+			t.Errorf("PostReviewLevel got (%q, %d, %q, %q, cause %d)", repo, pullRequest, gotHead, jobID, cause)
 		}
 		obs, err := store.ListReviewFindingObservations(ctx, repo, int64(pullRequest))
 		if err != nil {
@@ -1243,10 +1243,10 @@ func TestEngineAdvanceReviewApprovalRefreshesReviewLevelAfterLedgerAndBeforeMerg
 		t.Fatalf("call order = %v, want [refresh:review-job gate]", order)
 	}
 	if ledgerCountAtRefresh != 1 {
-		t.Fatalf("ledger observations when RefreshReviewLevel ran = %d, want 1", ledgerCountAtRefresh)
+		t.Fatalf("ledger observations when PostReviewLevel ran = %d, want 1", ledgerCountAtRefresh)
 	}
 
-	// A blocking finding (changes_requested) must not invoke RefreshReviewLevel
+	// A blocking finding (changes_requested) must not invoke PostReviewLevel
 	// on the approval gate path.
 	order = nil
 	insertCompletedJob(t, store, db.Job{
