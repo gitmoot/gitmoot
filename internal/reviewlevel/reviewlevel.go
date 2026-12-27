@@ -14,6 +14,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"regexp"
 	"sort"
 	"strings"
@@ -118,6 +119,9 @@ type Input struct {
 	// ([repos."owner/repo".review], #3090). A head whose every changed file
 	// matches one, touching no fixed path, is level 2 without asking JEV.
 	BackgroundPaths []string
+	// LookupAnswer, when set, returns a previously recorded valid JEV response
+	// for the exact request digest before Decide calls the judge (#3399).
+	LookupAnswer func(digest string) (jev.Response, bool)
 }
 
 // Decision is the chosen level and why.
@@ -130,6 +134,12 @@ type Decision struct {
 	JEVChoice       string             `json:"jev_choice,omitempty"`
 	Probabilities   map[string]float64 `json:"probabilities,omitempty"`
 	DiffComplete    bool               `json:"diff_complete"`
+	// RequestDigest is the SHA-256 digest of the complete JEV request as sent
+	// when the judge produced RiskProbability, JEVChoice and Probabilities.
+	RequestDigest string `json:"request_digest,omitempty"`
+	// AnswerReused reports that the judge's raw answer came from a recorded
+	// entry with the same RequestDigest rather than a new model call.
+	AnswerReused bool `json:"answer_reused"`
 	// Judged is this head's own judgement when Source is SourceRatchet or
 	// SourceHistoryUnreadable; RiskProbability, JEVChoice and Probabilities
 	// stay those of that judgement.
@@ -330,22 +340,44 @@ func Decide(ctx context.Context, judge Judge, model string, in Input) Decision {
 		decision.Level, decision.Source, decision.Reason = LevelRequired, source, reason
 		return decision
 	}
-	if judge == nil {
-		return required("classifier_unavailable", "no JEV API key configured")
+	req := jev.Request{Model: model, State: state, Questions: Questions()}
+	digest, digestErr := jev.RequestDigest(req)
+	var (
+		risk   float64
+		level  jev.Answer
+		reused bool
+	)
+	if digestErr == nil && in.LookupAnswer != nil {
+		if recorded, ok := in.LookupAnswer(digest); ok {
+			if r, rErr := riskAnswer(recorded); rErr == nil {
+				if l, lErr := levelAnswer(recorded); lErr == nil {
+					risk, level, reused = r, l, true
+				}
+			}
+		}
 	}
-
-	exchange, err := judge.Evaluate(ctx, jev.Request{Model: model, State: state, Questions: Questions()})
-	if err != nil {
-		return required("classifier_error", err.Error())
-	}
-	risk, riskErr := riskAnswer(exchange.Response)
-	level, levelErr := levelAnswer(exchange.Response)
-	if err := errors.Join(riskErr, levelErr); err != nil {
-		return required("classifier_error", err.Error())
+	if !reused {
+		if judge == nil {
+			return required("classifier_unavailable", "no JEV API key configured")
+		}
+		exchange, err := judge.Evaluate(ctx, req)
+		if err != nil {
+			return required("classifier_error", err.Error())
+		}
+		var riskErr, levelErr error
+		risk, riskErr = riskAnswer(exchange.Response)
+		level, levelErr = levelAnswer(exchange.Response)
+		if err := errors.Join(riskErr, levelErr); err != nil {
+			return required("classifier_error", err.Error())
+		}
 	}
 	decision.RiskProbability = &risk
 	decision.JEVChoice = level.Choice
 	decision.Probabilities = level.Probabilities
+	if digestErr == nil {
+		decision.RequestDigest = digest
+	}
+	decision.AnswerReused = reused
 
 	switch {
 	case risk > RiskThreshold:
@@ -452,6 +484,40 @@ func levelAnswer(response jev.Response) (jev.Answer, error) {
 		return answer, nil
 	}
 	return answer, fmt.Errorf("%s answer %q is not an offered option", questionLevel, answer.Choice)
+}
+
+// RecordedResponse rebuilds a JEV response from a previously recorded Decision
+// when it carries a request digest and a complete, valid judge answer. Failed,
+// partial, refused or legacy (digest-less) entries return ok=false.
+func RecordedResponse(d Decision) (jev.Response, bool) {
+	if strings.TrimSpace(d.RequestDigest) == "" {
+		return jev.Response{}, false
+	}
+	if d.RiskProbability == nil || !(*d.RiskProbability >= 0 && *d.RiskProbability <= 1) {
+		return jev.Response{}, false
+	}
+	if len(d.Probabilities) == 0 {
+		return jev.Response{}, false
+	}
+	for _, p := range d.Probabilities {
+		if !(p >= 0 && p <= 1) {
+			return jev.Response{}, false
+		}
+	}
+	risk := *d.RiskProbability
+	resp := jev.Response{
+		Answers: map[string]jev.Answer{
+			questionRisk:  {Type: "noul", Noul: &risk},
+			questionLevel: {Type: "choice", Choice: d.JEVChoice, Probabilities: maps.Clone(d.Probabilities)},
+		},
+	}
+	if _, err := riskAnswer(resp); err != nil {
+		return jev.Response{}, false
+	}
+	if _, err := levelAnswer(resp); err != nil {
+		return jev.Response{}, false
+	}
+	return resp, true
 }
 
 // withheldMarker stands for the content of a File that is Withheld.

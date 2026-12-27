@@ -85,7 +85,7 @@ func lowRiskReviewLevel(home string, gh lowRiskReviewLevelGitHub, judge func() r
 		// audit record says. A configured level that could not be recorded
 		// is not published.
 		settle := func(fresh reviewlevel.Decision, dedupe bool) reviewlevel.Decision {
-			decision, _, publish, err := settleReviewLevel(home, repo.FullName(), pr, fresh, now(), dedupe)
+			decision, publish, err := settleReviewLevel(home, repo.FullName(), pr, fresh, now(), dedupe)
 			if err != nil {
 				log.Printf("low-risk merge gate: could not save review level for %s#%d: %v", repo.FullName(), pr, err)
 			}
@@ -148,8 +148,7 @@ func lowRiskReviewLevel(home string, gh lowRiskReviewLevelGitHub, judge func() r
 			return reviewlevel.Decision{}, fmt.Errorf("comparison %s during classification", moved)
 		}
 		input := newReviewLevelInput(repo, pr, pull.Title, headSHA)
-		var allowedJudge func() reviewlevel.Judge
-		input.Files, allowedJudge = reviewLevelFiles(home, repo.FullName(), files, judge)
+		allowedJudge := prepareReviewLevelJudge(home, repo.FullName(), pr, files, false, &input, judge)
 		input.BackgroundPaths = background
 		if backgroundErr != nil {
 			log.Printf("low-risk merge gate: ignoring the configured background_paths for %s#%d: %v", repo.FullName(), pr, backgroundErr)
@@ -165,7 +164,7 @@ func lowRiskReviewLevel(home string, gh lowRiskReviewLevelGitHub, judge func() r
 		decision := reviewlevel.Decide(ctx, allowedJudge(), jev.DefaultModel, input)
 		// A background_paths level is decided again on every poll; it is
 		// recorded again only when it changes.
-		return settle(decision, redecided && decision.Source == reviewlevel.SourceBackgroundPaths && decision.Level == entry.Level), nil
+		return settle(decision, decision.AnswerReused || (redecided && decision.Source == reviewlevel.SourceBackgroundPaths && decision.Level == entry.Level)), nil
 	}
 }
 
@@ -232,7 +231,7 @@ func sharedHeadReviewLevel(ctx context.Context, gh reviewLevelGitHubClient, home
 		return decision, pr, nil
 	}
 	atHead := map[int]reviewLevelLogEntry{}
-	err = scanReviewLevelLog(home, func(entry reviewLevelLogEntry) {
+	err = scanReviewLevelLog(home, nil, func(entry reviewLevelLogEntry) {
 		if entry.PR != pr && strings.EqualFold(strings.TrimSpace(entry.Repo), repo.FullName()) && judgedEntryAtHead(entry, decision.HeadSHA) {
 			atHead[entry.PR] = entry
 		}

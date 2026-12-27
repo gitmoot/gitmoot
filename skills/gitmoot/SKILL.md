@@ -188,10 +188,10 @@ Some paths always need review before merge without asking JEV: CI workflows
 (`.github/workflows/`), migrations, dependency lockfiles (`go.sum`,
 `package-lock.json`, `Cargo.lock`, ...) and Gitmoot's own merge gate and
 credential code. An `*.example` or `*.sample` file never does. Every pull
-request on `gitmoot/gitmoot` needs review too. JEV, an outside model, judges
-the rest, including deploy config, `go.mod`, `AGENTS.md` and skills, from the
-title, file names and changed lines (secrets masked, no data kept). It asks for
-review before merge on deploy, CI, merge or review-rule changes.
+request on `gitmoot/gitmoot` needs review too. JEV, an outside model, judges the rest, including deploy config, `go.mod`,
+`AGENTS.md` and skills, from the title, file names and changed lines (secrets
+masked, no data kept); it asks for review on deploy, CI, merge or review-rule
+changes. An identical request for the same PR reuses its answer (`--fresh` asks again).
 
 A repository can have its level set in config, for every pull request:
 `level = "level2_background"` (or `level1_no_review`, `level3_required`) under

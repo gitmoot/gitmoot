@@ -5,6 +5,8 @@ package jev
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"time"
 )
@@ -55,6 +57,18 @@ func Encode(request Request) ([]byte, error) {
 		return nil, err
 	}
 	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
+}
+
+// RequestDigest returns the SHA-256 digest of the encoded request as sent
+// (including model, state, questions and provider preferences), formatted as
+// "sha256:<hex>".
+func RequestDigest(request Request) (string, error) {
+	body, err := Encode(request)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(body)
+	return "sha256:" + hex.EncodeToString(sum[:]), nil
 }
 
 // Response is the body of a successful evaluation.
