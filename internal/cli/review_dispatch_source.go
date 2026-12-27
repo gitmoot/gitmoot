@@ -48,7 +48,7 @@ func admitDispatchPreparation(ctx context.Context, store *db.Store, request *loc
 	}
 	if request.Action == "review" && (request.remoteSource || capacity.Enabled && capacity.ReviewFreshSpace) {
 		request.JobID = firstNonEmpty(strings.TrimSpace(request.JobID), localAgentJobID(request.Action, request.Agent))
-		return startReviewCapacityMonitor(ctx, store, paths, repo.FullName(), request.HeadSHA, request.JobID, request.remoteSource, nil, 0, nil, record.CheckoutPath, record.PrimaryCheckoutPath)
+		return startReviewCapacityMonitor(ctx, store, paths, repo.FullName(), request.HeadSHA, request.JobID, request.remoteSource, nil, 0, record.CheckoutPath, record.PrimaryCheckoutPath)
 	}
 	if request.Action == "review" {
 		if err := reviewDiskGuardRefusal(evaluateConfiguredDiskGuard(paths), request.remoteSource); err != nil {
