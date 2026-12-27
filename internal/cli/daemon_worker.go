@@ -1409,8 +1409,20 @@ func (w jobWorker) run(ctx context.Context, job db.Job) (returnErr error) {
 	removeRelatedTrees()
 	stopKillPending()
 	if readOnlyState != nil {
-		err = errors.Join(err, readOnlyState.cleanup())
+		if cleanupErr := readOnlyState.cleanup(); cleanupErr != nil {
+			writeLine(w.Stdout, "job %s read-only runtime state cleanup failed: %v", job.ID, cleanupErr)
+		}
 		readOnlyStateCleaned = true
+	}
+	// When the result is already stored and only advancement failed because the
+	// run context ended (#3400), queue advance_retry and fall through to the
+	// normal completion path.
+	var advErr workflow.AdvanceError
+	if errors.As(err, &advErr) && runCtx.Err() != nil && errors.Is(advErr.Err, runCtx.Err()) {
+		if markErr := w.handleRunJobError(ctx, job.ID, observedJobLifecycle(job), advErr.Err); markErr != nil {
+			return markErr
+		}
+		err = nil
 	}
 	if err != nil {
 		// Operational-blocker deferral (#532 slice E): a run whose delivery failed on

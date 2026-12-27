@@ -5,12 +5,18 @@ import (
 	"context"
 	"errors"
 	"io"
+	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/gitmoot/gitmoot/internal/db"
+	"github.com/gitmoot/gitmoot/internal/github"
 	"github.com/gitmoot/gitmoot/internal/runtime"
+	"github.com/gitmoot/gitmoot/internal/subprocess"
 	"github.com/gitmoot/gitmoot/internal/workflow"
 )
 
@@ -274,5 +280,106 @@ func TestFinalizeTimedOutJobNamesJobTimeoutSetting1724(t *testing.T) {
 	}
 	if got := foregroundAskTimeoutError(context.Background(), 3*time.Minute, nil); got != nil {
 		t.Fatalf("foregroundAskTimeoutError(nil) = %v, want nil", got)
+	}
+}
+
+func TestRunDeadlineDuringGroupDrainLeavesSucceededAndQueuesAdvanceRetry(t *testing.T) {
+	ctx := context.Background()
+	store := daemonWorkerStore(t)
+	pidFile := filepath.Join(t.TempDir(), "helper.pid")
+	const validResult = `{"gitmoot_result":{"decision":"approved","summary":"finished before drain deadline","findings":[],"changes_made":[],"tests_run":[],"needs":[]}}`
+	cmd := `sleep 60 >/dev/null 2>&1 & echo $! > ` + pidFile + `; printf '%s' '` + validResult + `'`
+	seedDaemonWorkerAgent(t, store, "audit", runtime.ShellRuntime, cmd, []string{"ask"}, "owner/repo")
+	enqueueDaemonWorkerJob(t, store, workflow.JobRequest{
+		ID: "job-drain-advance-retry", Agent: "audit", Action: "ask", Repo: "owner/repo",
+		Branch: "main", PullRequest: 42, JobTimeout: "1500ms",
+	})
+	job, err := store.GetJob(ctx, "job-drain-advance-retry")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stdout bytes.Buffer
+	commenter := &cliPollFakeGitHub{}
+	worker := defaultJobWorker(store, &stdout)
+	worker.CheckoutValidator = func(context.Context, db.Job, workflow.JobPayload, runtime.Agent) (string, error) {
+		return t.TempDir(), nil
+	}
+	worker.AdapterFactory = func(runtime.Agent, string) (workflow.DeliveryAdapter, error) {
+		return runtime.ShellAdapter{}, nil
+	}
+	worker.CommenterFactory = func(string) github.Client { return commenter }
+
+	if err := worker.run(ctx, job); err != nil {
+		t.Fatalf("worker.run returned error: %v", err)
+	}
+	data, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatalf("read helper pid: %v", err)
+	}
+	helper, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil || helper <= 0 {
+		t.Fatalf("invalid helper pid %q: %v", string(data), err)
+	}
+	t.Cleanup(func() { _ = syscall.Kill(helper, syscall.SIGKILL) })
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		fields, err := subprocess.ProcStatFields("/proc", helper)
+		if err != nil || len(fields) == 0 || fields[0] == "Z" || fields[0] == "X" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("helper %d survived drain", helper)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	stored, err := store.GetJob(ctx, job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.State != string(workflow.JobSucceeded) {
+		t.Fatalf("stored job state = %q, want succeeded", stored.State)
+	}
+	payload, err := daemonJobPayload(stored)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if payload.Result == nil || payload.Result.Decision != "approved" {
+		t.Fatalf("stored result = %+v, want approved", payload.Result)
+	}
+	if payload.FailureDiagnostics != nil {
+		t.Fatalf("unexpected FailureDiagnostics on succeeded job: %+v", payload.FailureDiagnostics)
+	}
+	if strings.Contains(stdout.String(), "failed:") {
+		t.Fatalf("worker stdout logged failure for succeeded job: %q", stdout.String())
+	}
+	if len(commenter.posted) != 1 {
+		t.Fatalf("posted comments = %d, want 1", len(commenter.posted))
+	}
+	if strings.Contains(commenter.posted[0].body, "job_timeout") || strings.Contains(commenter.posted[0].body, "Diagnostic:") || strings.Contains(commenter.posted[0].body, "context deadline exceeded") {
+		t.Fatalf("PR comment carried timeout diagnostic for succeeded job: %q", commenter.posted[0].body)
+	}
+	events, err := store.ListJobEvents(ctx, job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundAdvanceRetry := false
+	for _, ev := range events {
+		if ev.Kind == "job_timeout" {
+			t.Fatalf("unexpected job_timeout event on succeeded job: %+v", ev)
+		}
+		if ev.Kind == "advance_retry" {
+			foundAdvanceRetry = true
+		}
+	}
+	if !foundAdvanceRetry {
+		t.Fatalf("expected advance_retry event, got %+v", events)
+	}
+	needsRetry, err := worker.jobNeedsAdvanceRetry(ctx, job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !needsRetry {
+		t.Fatal("jobNeedsAdvanceRetry = false, want true")
 	}
 }

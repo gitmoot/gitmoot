@@ -1328,11 +1328,6 @@ func (m Mailbox) run(ctx context.Context, jobID string, agent runtime.Agent, ada
 	// re-asked. A clean parse always wins and carries no marker; the close is
 	// only tried after the clean path failed on the whole output.
 	result, resultRepair, parseErr := extractAgentResultForActionAllowingRepair(firstRaw, job.Type)
-	if parseErr == nil {
-		if err := m.recordResultRepair(ctx, job.ID, &payload, resultRepair); err != nil {
-			return AgentResult{}, err
-		}
-	}
 	if parseErr != nil {
 		// The agent may have delivered useful work but omitted the required
 		// gitmoot_result envelope. Re-ask with the repair prompt up to
@@ -1340,24 +1335,34 @@ func (m Mailbox) run(ctx context.Context, jobID string, agent runtime.Agent, ada
 		// failing terminally (#495). Persist the malformed output and emit the
 		// malformed_output event once, preserving the existing event semantics, then
 		// loop the (previously single) repair re-ask.
-		if err := m.modifyPayload(ctx, job.ID, func(p *JobPayload) { p.applyRunFields(payload) }); err != nil {
-			return AgentResult{}, err
+		writeCtx, cancelWrite := terminalWriteContext(ctx)
+		writeErr := m.modifyPayload(writeCtx, job.ID, func(p *JobPayload) { p.applyRunFields(payload) })
+		if writeErr == nil {
+			writeErr = m.addEvent(writeCtx, job.ID, "malformed_output", parseErr.Error())
 		}
-		if err := m.addEvent(ctx, job.ID, "malformed_output", parseErr.Error()); err != nil {
-			return AgentResult{}, err
+		cancelWrite()
+		if writeErr != nil {
+			return AgentResult{}, writeErr
 		}
 
 		lastRaw := firstRaw
 		lastDiag := firstDiag
+		var repairContextErr error
 		for attempt := 1; attempt <= maxRepairAttempts; attempt++ {
 			// Re-check cancellation before each repair delivery so a job cancelled
 			// during the repair window is not re-asked (preserves the cancellation
 			// guards).
-			if err := m.ensureRunning(ctx, job.ID); err != nil {
-				return AgentResult{}, err
+			writeCtx, cancelWrite := terminalWriteContext(ctx)
+			writeErr := m.ensureRunning(writeCtx, job.ID)
+			if writeErr == nil && ctx.Err() == nil {
+				writeErr = m.addEvent(writeCtx, job.ID, "repair_retry", fmt.Sprintf("retrying with repair prompt (attempt %d of %d)", attempt, maxRepairAttempts))
 			}
-			if err := m.addEvent(ctx, job.ID, "repair_retry", fmt.Sprintf("retrying with repair prompt (attempt %d of %d)", attempt, maxRepairAttempts)); err != nil {
-				return AgentResult{}, err
+			cancelWrite()
+			if writeErr != nil {
+				return AgentResult{}, writeErr
+			}
+			if repairContextErr = ctx.Err(); repairContextErr != nil {
+				break
 			}
 
 			repairPrompt := prompts.RenderRepairPrompt(lastRaw, parseErr)
@@ -1407,20 +1412,18 @@ func (m Mailbox) run(ctx context.Context, jobID string, agent runtime.Agent, ada
 			// attempted only before the loop would have recovered NONE of them.
 			result, resultRepair, parseErr = extractAgentResultForActionAllowingRepair(repairRaw, job.Type)
 			if parseErr == nil {
-				// A clean parse here CLEARS a marker an earlier attempt set: the
-				// marker describes the accepted parse, not the job.
-				if err := m.recordResultRepair(ctx, job.ID, &payload, resultRepair); err != nil {
-					return AgentResult{}, err
-				}
 				break
 			}
-			if err := m.modifyPayload(ctx, job.ID, func(p *JobPayload) { p.applyRunFields(payload) }); err != nil {
-				return AgentResult{}, err
+			writeCtx, cancelWrite = terminalWriteContext(ctx)
+			writeErr = m.modifyPayload(writeCtx, job.ID, func(p *JobPayload) { p.applyRunFields(payload) })
+			if writeErr == nil && identicalRetry {
+				writeErr = m.addEvent(writeCtx, job.ID, repairRetryIdenticalEvent, fmt.Sprintf("stopping after attempt %d of %d: the re-ask returned byte-identical output (%d bytes), so a further attempt cannot differ", attempt, maxRepairAttempts, len(repairRaw)))
+			}
+			cancelWrite()
+			if writeErr != nil {
+				return AgentResult{}, writeErr
 			}
 			if identicalRetry {
-				if err := m.addEvent(ctx, job.ID, repairRetryIdenticalEvent, fmt.Sprintf("stopping after attempt %d of %d: the re-ask returned byte-identical output (%d bytes), so a further attempt cannot differ", attempt, maxRepairAttempts, len(repairRaw))); err != nil {
-					return AgentResult{}, err
-				}
 				break
 			}
 		}
@@ -1436,12 +1439,27 @@ func (m Mailbox) run(ctx context.Context, jobID string, agent runtime.Agent, ada
 			}
 			lastDiag.Phase = FailurePhaseResultParse
 			m.storeFailureDiagnostics(ctx, job.ID, &payload, lastDiag)
-			_ = m.fail(ctx, job.ID, fmt.Sprintf("repair output malformed: %v", parseErr))
-			return AgentResult{}, parseErr
+			failMessage := fmt.Sprintf("repair output malformed: %v", parseErr)
+			retErr := parseErr
+			if repairContextErr != nil {
+				failMessage = fmt.Sprintf("output malformed and run ended before repair (%v): %v", repairContextErr, parseErr)
+				retErr = repairContextErr
+			}
+			_ = m.fail(ctx, job.ID, failMessage)
+			return AgentResult{}, retErr
 		}
 	}
 
+	// Delivery succeeded with a valid result; detach settlement from the run
+	// deadline (#3400). ensureRunning and the CAS in finishWithPayload still
+	// keep an operator cancel in the store from turning into succeeded.
+	ctx, cancelSettle := terminalWriteContext(ctx)
+	defer cancelSettle()
+
 	if err := m.ensureRunning(ctx, job.ID); err != nil {
+		return AgentResult{}, err
+	}
+	if err := m.recordResultRepair(ctx, job.ID, &payload, resultRepair); err != nil {
 		return AgentResult{}, err
 	}
 	// #2316: a remote review exists to run the checks the local seat cannot.
@@ -1516,8 +1534,11 @@ func (m Mailbox) run(ctx context.Context, jobID string, agent runtime.Agent, ada
 	}
 	// #2799: last, after every check that can fail the job, because the round
 	// cap files its follow-up issues as part of stamping and a failed job must
-	// not have filed any.
-	m.stampReviewRoundCap(ctx, job, &payload)
+	// not have filed any. Detached from the run deadline with a two-minute bound
+	// sized for filing follow-up issues on GitHub.
+	roundCapCtx, cancelRoundCap := context.WithTimeout(context.WithoutCancel(ctx), roundCapStampGrace)
+	m.stampReviewRoundCap(roundCapCtx, job, &payload)
+	cancelRoundCap()
 	state := stateForDecision(result.Decision)
 	message := fmt.Sprintf("job %s", state)
 	if err := m.finishWithPayload(ctx, job.ID, state, message, payload); err != nil {
@@ -1631,6 +1652,10 @@ func (m Mailbox) deliver(ctx context.Context, adapter DeliveryAdapter, agent run
 		// (#3070), so a review fallback names what failed without guessing.
 		err = DeliveryError{Err: err, Model: strings.TrimSpace(result.RequestedModel)}
 	}
+	// Detach post-delivery writes from the run deadline (#3400): GroupRunner
+	// returns a finished result even when the deadline fell during the group drain.
+	ctx, cancelSettle := terminalWriteContext(ctx)
+	defer cancelSettle()
 	// Record the model the adapter actually executed with on successful delivery
 	// (#3089) so metrics and jobs.model reflect real execution evidence rather
 	// than a stale enqueue-time default or a model-less runtime like shell.
@@ -1683,12 +1708,6 @@ func (m Mailbox) deliver(ctx context.Context, adapter DeliveryAdapter, agent run
 	// adapters return whatever usage their partial output proved before exit.
 	// Usage accounting must never fail a delivery, so every write error here is
 	// swallowed.
-	usageCtx := ctx
-	if err != nil {
-		var cancel context.CancelFunc
-		usageCtx, cancel = terminalWriteContext(ctx)
-		defer cancel()
-	}
 	usage := db.JobUsage{
 		InputTokens:      result.InputTokens,
 		OutputTokens:     result.OutputTokens,
@@ -1699,7 +1718,7 @@ func (m Mailbox) deliver(ctx context.Context, adapter DeliveryAdapter, agent run
 	// (e.g. the shell runtime) or a delta that resolved to 0 leave the columns at
 	// their 0 default rather than taking a no-op write.
 	if usage.InputTokens > 0 || usage.OutputTokens > 0 || usage.CacheReadTokens > 0 || usage.CacheWriteTokens > 0 {
-		_ = m.store.UpdateJobUsage(usageCtx, job.ID, usage)
+		_ = m.store.UpdateJobUsage(ctx, job.ID, usage)
 	}
 	diag := failureDiagnosticsFromSession(result.SessionDiag)
 	if strings.TrimSpace(result.Summary) != "" {
@@ -1733,8 +1752,10 @@ func (m Mailbox) persistRefreshedRuntimeRef(ctx context.Context, jobID string, a
 	if refreshedRef == "" || refreshedRef == agent.RuntimeRef {
 		return
 	}
-	_ = m.store.UpdateAgentRuntimeRef(ctx, agent.Name, refreshedRef)
-	_ = m.addEvent(ctx, jobID, "session_refresh_retry", fmt.Sprintf("re-pinned agent %q to fresh runtime session after dead-session self-heal", agent.Name))
+	writeCtx, cancel := terminalWriteContext(ctx)
+	defer cancel()
+	_ = m.store.UpdateAgentRuntimeRef(writeCtx, agent.Name, refreshedRef)
+	_ = m.addEvent(writeCtx, jobID, "session_refresh_retry", fmt.Sprintf("re-pinned agent %q to fresh runtime session after dead-session self-heal", agent.Name))
 }
 
 func (m Mailbox) finish(ctx context.Context, jobID string, state JobState, message string) error {
@@ -1966,7 +1987,10 @@ func (m Mailbox) fail(ctx context.Context, jobID string, message string) error {
 	return m.finish(ctx, jobID, JobFailed, message)
 }
 
-const terminalWriteGrace = 30 * time.Second
+const (
+	terminalWriteGrace = 30 * time.Second
+	roundCapStampGrace = 2 * time.Minute
+)
 
 // terminalWriteContext detaches terminal persistence from the run deadline while
 // retaining values (including the runtime-session owner token), and bounds every
