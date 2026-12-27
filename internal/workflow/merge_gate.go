@@ -1651,19 +1651,21 @@ func (g PolicyMergeGate) ensureFinalReviewCaptured(ctx context.Context, request 
 				partApprovals = append(partApprovals, fmt.Sprintf("%s (part %s, job %s)", reviewer, reviewPartOf(review.payload), review.job.ID))
 				continue
 			}
-			if decision == "approved" && !RanACheck(*review.payload.Result) {
-				uncheckedApprovals = append(uncheckedApprovals, fmt.Sprintf("%s (job %s)", reviewer, review.job.ID))
-				continue
-			}
 			switch decision {
 			case "approved":
-				satisfied = true
-				acceptedApprovals = append(acceptedApprovals, review)
+				// Authorship first: a self-approval refuses the head whether or
+				// not it ran a check.
 				assessment, err := g.assessReviewAuthor(ctx, review.job, review.payload, implementingAgents, missingImplementerReason)
 				if err != nil {
 					return err
 				}
 				authorship.absorb(assessment)
+				if !RanACheck(*review.payload.Result) {
+					uncheckedApprovals = append(uncheckedApprovals, fmt.Sprintf("%s (job %s)", reviewer, review.job.ID))
+					continue
+				}
+				satisfied = true
+				acceptedApprovals = append(acceptedApprovals, review)
 			case "changes_requested", "blocked", "failed":
 				return mergeBlocked{reason: fmt.Sprintf("review at evaluated head has blocking result from %s", reviewer)}
 			default:
