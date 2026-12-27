@@ -27,6 +27,15 @@ type messageTestResult struct {
 
 func messageTestHome(t *testing.T) string {
 	t.Helper()
+	home := messageTestConfigHome(t)
+	seedEmptyStore(t, home)
+	return home
+}
+
+// messageTestConfigHome is a home with the org config and no database, for
+// tests that prove a command does not open the store.
+func messageTestConfigHome(t *testing.T) string {
+	t.Helper()
 	home := t.TempDir()
 	paths := config.PathsForHome(home)
 	if err := os.MkdirAll(filepath.Dir(paths.ConfigFile), 0700); err != nil {
@@ -53,7 +62,6 @@ scope=["gitmoot/implementation"]
 	if err := os.WriteFile(paths.ConfigFile, []byte(body), 0600); err != nil {
 		t.Fatal(err)
 	}
-	seedEmptyStore(t, home)
 	return home
 }
 
