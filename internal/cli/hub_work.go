@@ -72,8 +72,9 @@ func registerHubWorkEndpoints(handle func(string, hubHandler), home string, stor
 	})
 	handle("POST /v1/reviews/level", func(ctx context.Context, caller hub.Caller, org config.OrgConfig, r *http.Request) (int, any, error) {
 		var input struct {
-			Repo string `json:"repo"`
-			PR   int    `json:"pr"`
+			Repo  string `json:"repo"`
+			PR    int    `json:"pr"`
+			Fresh bool   `json:"fresh"`
 		}
 		if err := decodeHubBody(r, &input); err != nil {
 			return http.StatusBadRequest, nil, err
@@ -92,7 +93,7 @@ func registerHubWorkEndpoints(handle func(string, hubHandler), home string, stor
 			return http.StatusInternalServerError, nil, errors.New("could not record the hub write; nothing was decided")
 		}
 		var warnings bytes.Buffer
-		decision, err := decideReviewLevel(ctx, home, repo, input.PR, &warnings)
+		decision, err := decideReviewLevelWithOptions(ctx, home, repo, input.PR, input.Fresh, &warnings)
 		if err != nil {
 			return http.StatusBadGateway, nil, fmt.Errorf("review level: %w", err)
 		}

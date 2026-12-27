@@ -30,6 +30,8 @@ import (
 
 const reviewLevelAPIKeyName = "OPENROUTER_API_KEY"
 
+var reviewLevelModel = jev.DefaultModel
+
 type reviewLevelGitHubClient interface {
 	GetPullRequest(ctx context.Context, repo github.Repository, number int64) (github.PullRequest, error)
 	ListPullRequestFiles(ctx context.Context, repo github.Repository, number int64) ([]github.PullRequestFile, error)
@@ -62,6 +64,7 @@ func runReviewLevel(args []string, stdout, stderr io.Writer) int {
 	pr := fs.Int("pr", 0, "pull request number")
 	asJSON := fs.Bool("json", false, "print the decision as JSON")
 	gate := fs.Bool("gate", false, "exit 1 when the level requires review before merge and the head has no approved review yet (chain a merge with &&)")
+	fresh := fs.Bool("fresh", false, "ask the judge again instead of reusing a recorded answer")
 	home := fs.String("home", "", "gitmoot home")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -90,7 +93,11 @@ func runReviewLevel(args []string, stdout, stderr io.Writer) int {
 			Gate     *reviewLevelGateResult `json:"gate"`
 			Warnings []string               `json:"warnings"`
 		}
-		if err := client.Do(ctx, http.MethodPost, "/v1/reviews/level", role, map[string]any{"repo": repo.FullName(), "pr": *pr}, &answer); err != nil {
+		payload := map[string]any{"repo": repo.FullName(), "pr": *pr}
+		if *fresh {
+			payload["fresh"] = true
+		}
+		if err := client.Do(ctx, http.MethodPost, "/v1/reviews/level", role, payload, &answer); err != nil {
 			return err
 		}
 		for _, warning := range answer.Warnings {
@@ -105,7 +112,7 @@ func runReviewLevel(args []string, stdout, stderr io.Writer) int {
 	}
 	if !handled {
 		var err error
-		decision, err = decideReviewLevel(context.Background(), *home, repo, *pr, stderr)
+		decision, err = decideReviewLevelWithOptions(context.Background(), *home, repo, *pr, *fresh, stderr)
 		if err != nil {
 			fmt.Fprintf(stderr, "review level: %v\n", err)
 			return 1
@@ -141,6 +148,9 @@ func runReviewLevel(args []string, stdout, stderr io.Writer) int {
 	fmt.Fprintf(stdout, "level: %s\n", decision.Level)
 	fmt.Fprintf(stdout, "head: %s\n", decision.HeadSHA)
 	fmt.Fprintf(stdout, "reason: %s: %s\n", decision.Source, decision.Reason)
+	if decision.AnswerReused {
+		fmt.Fprintln(stdout, "answer: reused recorded judge answer")
+	}
 	if decision.Level == reviewlevel.LevelBackground {
 		fmt.Fprintf(stdout, "after merging: gitmoot review request --repo %s --pr %d --head %s --role <your role> --post-merge\n",
 			repo.FullName(), *pr, decision.HeadSHA)
@@ -203,7 +213,11 @@ func postFixedReviewLevel(ctx context.Context, home string, request reviewReques
 // the commit status. `review level` and the hub API both call it; warnings
 // about the log and the status go to warn and do not fail the decision.
 func decideReviewLevel(ctx context.Context, home string, repo github.Repository, pr int, warn io.Writer) (reviewlevel.Decision, error) {
-	decision, _, err := decideAndPostReviewLevel(ctx, home, repo, pr, warn)
+	return decideReviewLevelWithOptions(ctx, home, repo, pr, false, warn)
+}
+
+func decideReviewLevelWithOptions(ctx context.Context, home string, repo github.Repository, pr int, fresh bool, warn io.Writer) (reviewlevel.Decision, error) {
+	decision, _, err := decideAndPostReviewLevelWithOptions(ctx, home, repo, pr, fresh, warn)
 	return decision, err
 }
 
@@ -212,6 +226,10 @@ func decideReviewLevel(ctx context.Context, home string, repo github.Repository,
 // caller that retries (the #2977 carried-status reconciler) can tell a warning
 // from a post.
 func decideAndPostReviewLevel(ctx context.Context, home string, repo github.Repository, pr int, warn io.Writer) (reviewlevel.Decision, bool, error) {
+	return decideAndPostReviewLevelWithOptions(ctx, home, repo, pr, false, warn)
+}
+
+func decideAndPostReviewLevelWithOptions(ctx context.Context, home string, repo github.Repository, pr int, fresh bool, warn io.Writer) (reviewlevel.Decision, bool, error) {
 	gh := newReviewLevelGitHubClient()
 	pull, err := gh.GetPullRequest(ctx, repo, int64(pr))
 	if err != nil {
@@ -250,13 +268,21 @@ func decideAndPostReviewLevel(ctx context.Context, home string, repo github.Repo
 		}
 		input.BackgroundPaths = background
 		judge = newJudge()
+		if !fresh {
+			if _, refused := judge.(refusingJudge); !refused {
+				input.LookupAnswer = func(digest string) (jev.Response, bool) {
+					return lookupRecordedReviewLevelAnswer(home, repo.FullName(), pr, digest)
+				}
+			}
+		}
 	}
 
-	decision := reviewlevel.Decide(ctx, judge, jev.DefaultModel, input)
-	decision, recorded, publish, err := settleReviewLevel(home, repo.FullName(), pr, decision, time.Now(), false)
+	decision := reviewlevel.Decide(ctx, judge, reviewLevelModel, input)
+	dedupe := decision.AnswerReused
+	decision, recorded, publish, err := settleReviewLevel(home, repo.FullName(), pr, decision, time.Now(), dedupe)
 	if err != nil {
 		fmt.Fprintf(warn, "warning: could not save the decision to %s: %v\n", reviewLevelLogName, err)
-	} else if !recorded {
+	} else if !recorded && (!dedupe || decision.Source == reviewlevel.SourceHistoryLocked || decision.Source == reviewlevel.SourceHistoryUnreadable) {
 		fmt.Fprintf(warn, "warning: the decision was not saved to %s: %s\n", reviewLevelLogName, decision.Reason)
 	}
 	if !publish {
@@ -605,6 +631,53 @@ func reviewLevelHistories(home string) (map[string]map[int][]reviewLevelLogEntry
 	return histories, nil
 }
 
+// lookupRecordedReviewLevelAnswer returns the newest complete, valid judge
+// answer recorded in review-levels.jsonl for repo/pr with the exact request
+// digest (#3399). Lines that do not contain the digest bytes are skipped
+// before JSON unmarshaling so scanning a multi-megabyte log stays fast.
+func lookupRecordedReviewLevelAnswer(home, repo string, pr int, digest string) (jev.Response, bool) {
+	digest = strings.TrimSpace(digest)
+	if digest == "" {
+		return jev.Response{}, false
+	}
+	paths, err := pathsFromFlag(home)
+	if err != nil {
+		return jev.Response{}, false
+	}
+	file, err := os.Open(filepath.Join(paths.Home, reviewLevelLogName))
+	if err != nil {
+		return jev.Response{}, false
+	}
+	defer file.Close()
+	needle := []byte(digest)
+	var (
+		best  jev.Response
+		found bool
+	)
+	reader := bufio.NewReader(file)
+	for {
+		line, readErr := reader.ReadBytes('\n')
+		if bytes.Contains(line, needle) {
+			var entry reviewLevelLogEntry
+			if json.Unmarshal(line, &entry) == nil &&
+				entry.PR == pr &&
+				strings.EqualFold(strings.TrimSpace(entry.Repo), strings.TrimSpace(repo)) &&
+				entry.RequestDigest == digest {
+				if resp, ok := reviewlevel.RecordedResponse(entry.Decision); ok {
+					best = resp
+					found = true
+				}
+			}
+		}
+		if readErr == io.EOF {
+			return best, found
+		}
+		if readErr != nil {
+			return jev.Response{}, false
+		}
+	}
+}
+
 // scanReviewLevelLog calls visit for every well-formed entry, oldest first.
 func scanReviewLevelLog(home string, visit func(reviewLevelLogEntry)) error {
 	paths, err := pathsFromFlag(home)
@@ -735,8 +808,14 @@ func settleReviewLevel(home, repo string, pr int, fresh reviewlevel.Decision, no
 		records[i] = reviewlevel.Record{Time: entry.Time, Decision: entry.Decision}
 	}
 	decision = reviewlevel.Ratchet(fresh, records)
-	if dedupe && decision.Level == fresh.Level && !newestConfigured {
-		return decision, false, true, nil
+	if dedupe && !newestConfigured {
+		if fresh.AnswerReused {
+			if newestFound && newest.Level == decision.Level && newest.Source == decision.Source && newest.RequestDigest == decision.RequestDigest {
+				return decision, false, true, nil
+			}
+		} else if decision.Level == fresh.Level {
+			return decision, false, true, nil
+		}
 	}
 	return decision, true, true, appendReviewLevelLog(home, repo, pr, decision, now)
 }

@@ -189,3 +189,49 @@ func TestClientCapsRetryAfterAtMaxBackoff(t *testing.T) {
 		t.Fatalf("waited = %v, want [2s]", waited)
 	}
 }
+
+func TestRequestDigestDeterministicAndSensitive(t *testing.T) {
+	req1 := Request{
+		Model: DefaultModel,
+		State: map[string]any{"b": 2, "a": "hello"},
+		Questions: map[string]Question{
+			"q2": {Type: "choice", Instructions: "pick", Criteria: map[string]string{"y": "yes", "n": "no"}},
+			"q1": {Type: "noul", Instructions: "risk"},
+		},
+	}
+	req2 := Request{
+		Model: DefaultModel,
+		State: map[string]any{"a": "hello", "b": 2},
+		Questions: map[string]Question{
+			"q1": {Type: "noul", Instructions: "risk"},
+			"q2": {Type: "choice", Instructions: "pick", Criteria: map[string]string{"n": "no", "y": "yes"}},
+		},
+	}
+	d1, err := RequestDigest(req1)
+	if err != nil {
+		t.Fatalf("RequestDigest(req1): %v", err)
+	}
+	d2, err := RequestDigest(req2)
+	if err != nil {
+		t.Fatalf("RequestDigest(req2): %v", err)
+	}
+	if d1 != d2 || !strings.HasPrefix(d1, "sha256:") || len(d1) != len("sha256:")+64 {
+		t.Fatalf("digests = %q vs %q, want equal sha256:<64 hex>", d1, d2)
+	}
+
+	diffModel := req1
+	diffModel.Model = "typesafe/jev-2.0"
+	if d, _ := RequestDigest(diffModel); d == d1 {
+		t.Fatalf("model change did not change digest: %q", d)
+	}
+	diffState := req1
+	diffState.State = map[string]any{"a": "changed", "b": 2}
+	if d, _ := RequestDigest(diffState); d == d1 {
+		t.Fatalf("state change did not change digest: %q", d)
+	}
+	diffQuestion := req1
+	diffQuestion.Questions = map[string]Question{"q1": {Type: "noul", Instructions: "different"}}
+	if d, _ := RequestDigest(diffQuestion); d == d1 {
+		t.Fatalf("question change did not change digest: %q", d)
+	}
+}

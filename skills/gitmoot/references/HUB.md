@@ -103,7 +103,7 @@ with 403 naming the group.
 | `GET /v1/org/brief` | `org brief --role <caller's role>` (presence noted as `org brief (hub: MACHINE)`) |
 | `GET /v1/org/chart` | `org chart`; returns `{"roles", "warnings"}` |
 | `GET /v1/tasks?ref=REF&repo=OWNER/REPO` | `pr show REF [--repo]` |
-| `POST /v1/reviews/level` `{"repo", "pr"}` | `review level`; returns `{"decision", "gate", "warnings"}`, where `gate` is `{"passed", "reason"}` for `--gate` |
+| `POST /v1/reviews/level` `{"repo", "pr", "fresh"?}` | `review level`; returns `{"decision", "gate", "warnings"}`, where `gate` is `{"passed", "reason"}` for `--gate` |
 | `POST /v1/reviews` `{"repo", "pr", "head_sha"?, "message", "purpose"?, "reviewer"?, "model"?, "post_merge"?, "no_execution"?}` | `review request --org-role <caller's role>`; returns `{"review", "warnings"}` |
 | `GET /v1/reviews/status?repo=OWNER/REPO&pr=N` | `review status --repo OWNER/REPO --pr N --json` |
 | `GET /v1/campaigns?label=LABEL&limit=N` | `campaign show LABEL` (default 100 entries, 0 for all); returns `{"campaign", "hidden"}` |

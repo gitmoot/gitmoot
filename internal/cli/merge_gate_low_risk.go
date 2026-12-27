@@ -162,10 +162,16 @@ func lowRiskReviewLevel(home string, gh lowRiskReviewLevelGitHub, judge func() r
 			}
 			return settle(entry.Decision, true), nil
 		}
-		decision := reviewlevel.Decide(ctx, allowedJudge(), jev.DefaultModel, input)
+		judgeInstance := allowedJudge()
+		if _, refused := judgeInstance.(refusingJudge); !refused {
+			input.LookupAnswer = func(digest string) (jev.Response, bool) {
+				return lookupRecordedReviewLevelAnswer(home, repo.FullName(), pr, digest)
+			}
+		}
+		decision := reviewlevel.Decide(ctx, judgeInstance, reviewLevelModel, input)
 		// A background_paths level is decided again on every poll; it is
 		// recorded again only when it changes.
-		return settle(decision, redecided && decision.Source == reviewlevel.SourceBackgroundPaths && decision.Level == entry.Level), nil
+		return settle(decision, decision.AnswerReused || (redecided && decision.Source == reviewlevel.SourceBackgroundPaths && decision.Level == entry.Level)), nil
 	}
 }
 

@@ -239,3 +239,64 @@ func TestBuildStateStaysWithinBudgetForManyFiles(t *testing.T) {
 		t.Fatalf("files listed = %d, want every path", len(listed))
 	}
 }
+
+func TestRecordedResponseValidationAndReuse(t *testing.T) {
+	p01 := 0.1
+	pBad := 1.5
+	pNaN := math.NaN()
+	validProbs := map[string]float64{LevelBackground: 0.9, LevelRequired: 0.1}
+
+	invalid := []struct {
+		name string
+		d    Decision
+	}{
+		{"missing digest", Decision{RiskProbability: &p01, JEVChoice: LevelBackground, Probabilities: validProbs}},
+		{"missing risk", Decision{RequestDigest: "sha256:abc", JEVChoice: LevelBackground, Probabilities: validProbs}},
+		{"out of range risk", Decision{RequestDigest: "sha256:abc", RiskProbability: &pBad, JEVChoice: LevelBackground, Probabilities: validProbs}},
+		{"NaN risk", Decision{RequestDigest: "sha256:abc", RiskProbability: &pNaN, JEVChoice: LevelBackground, Probabilities: validProbs}},
+		{"invalid choice", Decision{RequestDigest: "sha256:abc", RiskProbability: &p01, JEVChoice: "level9", Probabilities: validProbs}},
+		{"missing probabilities", Decision{RequestDigest: "sha256:abc", RiskProbability: &p01, JEVChoice: LevelBackground}},
+		{"out of range probability", Decision{RequestDigest: "sha256:abc", RiskProbability: &p01, JEVChoice: LevelBackground, Probabilities: map[string]float64{LevelBackground: -0.1}}},
+	}
+	for _, tc := range invalid {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, ok := RecordedResponse(tc.d); ok {
+				t.Fatalf("RecordedResponse accepted invalid decision: %+v", tc.d)
+			}
+		})
+	}
+
+	// Failed call never sets RequestDigest.
+	failed := Decide(context.Background(), &fakeJudge{err: errors.New("HTTP 503")}, jev.DefaultModel, appInput())
+	if failed.RequestDigest != "" || failed.AnswerReused {
+		t.Fatalf("failed decision = %+v, want empty digest and AnswerReused=false", failed)
+	}
+
+	// First call records RequestDigest and raw answer; second reuses without calling judge.
+	judge := &fakeJudge{risk: 0.25, choice: LevelBackground, probs: validProbs}
+	first := Decide(context.Background(), judge, jev.DefaultModel, appInput())
+	if judge.calls != 1 || first.RequestDigest == "" || first.AnswerReused || first.Level != LevelBackground {
+		t.Fatalf("first = %+v (calls=%d)", first, judge.calls)
+	}
+
+	in := appInput()
+	in.LookupAnswer = func(digest string) (jev.Response, bool) {
+		if digest != first.RequestDigest {
+			return jev.Response{}, false
+		}
+		return RecordedResponse(first)
+	}
+	second := Decide(context.Background(), judge, jev.DefaultModel, in)
+	if judge.calls != 1 || !second.AnswerReused || second.Level != LevelBackground || second.RequestDigest != first.RequestDigest {
+		t.Fatalf("second = %+v (calls=%d)", second, judge.calls)
+	}
+
+	// Lowering RiskThreshold changes the decision without calling the judge again.
+	prevThreshold := RiskThreshold
+	RiskThreshold = 0.20
+	t.Cleanup(func() { RiskThreshold = prevThreshold })
+	third := Decide(context.Background(), judge, jev.DefaultModel, in)
+	if judge.calls != 1 || !third.AnswerReused || third.Level != LevelRequired || third.Source != "risk" {
+		t.Fatalf("third = %+v (calls=%d), want level3_required/risk reused", third, judge.calls)
+	}
+}
