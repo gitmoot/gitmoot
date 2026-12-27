@@ -391,24 +391,31 @@ func drainReplyWakeOutboxWithHealth(ctx context.Context, store wakeOutboxStore, 
 	// After delivery, so a row this pass delivered is never reported waiting.
 	noticeDeferredMessages(ctx, store, current.Pending, pass.deferredReasons, now, pass.orgLoader, resolve)
 	noticeStalledSeatWakes(ctx, store, current.Pending, pass.deferredReasons, now, pass.orgLoader, resolve)
-	// The health check reads the rules again, so it reads the org config again.
-	pass.snapshots.cfg = nil
-	return classifyWakeOutboxObligations(ctx, store, current, attemptedBefore, now, pass.hold, resolve, pass.skipped, pass.paced)
+	return classifyWakeOutboxObligations(ctx, store, current, attemptedBefore, now, pass.hold, pass.resolveDelivery, pass.skipped, pass.paced)
+}
+
+// resolveDelivery reads a fresh delivery and drops the remembered org config,
+// so a fresh delivery is judged on a fresh config too.
+func (p *replyWakeDrainPass) resolveDelivery(ctx context.Context) (replyWakeDelivery, error) {
+	delivery, err := p.resolve(ctx)
+	if err != nil {
+		return replyWakeDelivery{}, err
+	}
+	p.snapshots.cfg = nil
+	return delivery, nil
 }
 
 // currentDelivery returns the delivery the pass shares, and whether this call
-// had to read it. The org config the readiness probe uses is dropped with it,
-// so a fresh delivery is judged on a fresh config too.
+// had to read it.
 func (p *replyWakeDrainPass) currentDelivery(ctx context.Context) (replyWakeDelivery, bool, error) {
 	if p.delivery != nil {
 		return *p.delivery, false, nil
 	}
-	delivery, err := p.resolve(ctx)
+	delivery, err := p.resolveDelivery(ctx)
 	if err != nil {
 		return replyWakeDelivery{}, false, fmt.Errorf("resolve wake outbox delivery: %w", err)
 	}
 	p.delivery = &delivery
-	p.snapshots.cfg = nil
 	return delivery, true, nil
 }
 

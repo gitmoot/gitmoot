@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"slices"
@@ -148,36 +149,69 @@ func TestRetryCandidatesFromNewEventsMatchAFullSearch(t *testing.T) {
 // Whenever the cursor cannot be trusted the tick searches everything again.
 func TestRetryCandidatesSearchEverythingWhenTheCursorIsNotTrusted(t *testing.T) {
 	ctx := context.Background()
-	for name, distrust := range map[string]func(*cursorScriptStore){
-		"cursor went back":          func(s *cursorScriptStore) { s.cursorBack = 2 },
-		"new events cannot be read": func(s *cursorScriptStore) { s.failChanges = true },
-	} {
-		t.Run(name, func(t *testing.T) {
-			real := daemonWorkerStore(t)
-			write := func(job, kind string) {
-				if err := real.AddJobEvent(ctx, db.JobEvent{JobID: job, Kind: kind, Message: "m"}); err != nil {
-					t.Fatal(err)
-				}
-			}
-			store := &cursorScriptStore{Store: real}
-			cache := &jobEventCandidateCache{}
-			tick := func() []string {
-				cand := newTickCandidates(store)
-				cand.events = cache
-				ids, err := cand.advanceRetryCandidates(ctx)
-				if err != nil {
-					t.Fatal(err)
-				}
-				return ids
-			}
-			write("job-a", "advance_started")
-			write("job-b", "advance_started")
-			tick()
-			write("job-a", "advance_completed")
-			distrust(store)
-			if got := tick(); !slices.Equal(got, []string{"job-b"}) || store.fullSearches != 2 {
-				t.Fatalf("candidates = %v after %d full searches, want [job-b] after 2", got, store.fullSearches)
-			}
-		})
+	real := daemonWorkerStore(t)
+	write := func(job, kind string) {
+		if err := real.AddJobEvent(ctx, db.JobEvent{JobID: job, Kind: kind, Message: "m"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	store := &cursorScriptStore{Store: real}
+	cache := &jobEventCandidateCache{}
+	tick := func() []string {
+		cand := newTickCandidates(store)
+		cand.events = cache
+		ids, err := cand.advanceRetryCandidates(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ids
+	}
+	write("job-a", "advance_started")
+	write("job-b", "advance_started")
+	tick()
+	write("job-a", "advance_completed")
+	store.cursorBack = 2
+	if got := tick(); !slices.Equal(got, []string{"job-b"}) || store.fullSearches != 2 {
+		t.Fatalf("candidates = %v after %d full searches, want [job-b] after 2", got, store.fullSearches)
+	}
+}
+
+// #3367: a failed read of new events returns the error instead of silently
+// running a full search; the next call retries from the same cursor.
+func TestRetryCandidatesReturnErrorWhenNewEventsFail(t *testing.T) {
+	ctx := context.Background()
+	real := daemonWorkerStore(t)
+	write := func(job, kind string) {
+		if err := real.AddJobEvent(ctx, db.JobEvent{JobID: job, Kind: kind, Message: "m"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	store := &cursorScriptStore{Store: real}
+	cache := &jobEventCandidateCache{}
+	tick := func() ([]string, error) {
+		cand := newTickCandidates(store)
+		cand.events = cache
+		return cand.advanceRetryCandidates(ctx)
+	}
+	write("job-a", "advance_started")
+	write("job-b", "advance_started")
+	if _, err := tick(); err != nil {
+		t.Fatal(err)
+	}
+	write("job-a", "advance_completed")
+	store.failChanges = true
+	if _, err := tick(); !errors.Is(err, errCandidateTransient) {
+		t.Fatalf("err = %v, want %v", err, errCandidateTransient)
+	}
+	if store.fullSearches != 1 {
+		t.Fatalf("full searches = %d after failed change read, want 1", store.fullSearches)
+	}
+	store.failChanges = false
+	got, err := tick()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(got, []string{"job-b"}) || store.fullSearches != 1 {
+		t.Fatalf("candidates = %v after %d full searches, want [job-b] after 1", got, store.fullSearches)
 	}
 }

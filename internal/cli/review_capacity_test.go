@@ -450,7 +450,7 @@ func TestCancelMonitoredReviewCommitsCancelBeforeStoppingRuntime(t *testing.T) {
 		}
 		stateAtStop = append(stateAtStop, latest.State)
 	}
-	if err := cancelMonitoredReview(store, job.ID, job.LifecycleGeneration, "statfs failed", stop, nil); err != nil {
+	if err := cancelMonitoredReview(store, job.ID, job.LifecycleGeneration, "statfs failed", stop, store.AcquireJobLifecycle); err != nil {
 		t.Fatalf("cancelMonitoredReview: %v", err)
 	}
 	if len(stateAtStop) == 0 {
@@ -564,7 +564,9 @@ func requireLocalGuardLogged(t *testing.T, paths config.Paths, wantCause string,
 	t.Helper()
 	// The monitor writes the row on one of its next ticks; on a busy host that
 	// can be much later than the interval, so wait for the row, not for a time.
-	deadline := time.Now().Add(20 * time.Second)
+	wait := reviewCapacityTestEventWait(t)
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
 	for {
 		raw, err := os.ReadFile(filepath.Join(paths.Home, "review-capacity.jsonl"))
 		if err != nil {
@@ -587,9 +589,10 @@ func requireLocalGuardLogged(t *testing.T, paths config.Paths, wantCause string,
 				return
 			}
 		}
-		if time.Now().After(deadline) {
+		select {
+		case <-wait:
 			t.Fatalf("capacity log lacks a janitor_unavailable_local_guard row for %q with %d bytes free; log:\n%s", wantCause, wantFree, raw)
+		case <-ticker.C:
 		}
-		time.Sleep(10 * time.Millisecond)
 	}
 }

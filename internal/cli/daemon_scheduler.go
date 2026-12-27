@@ -1547,7 +1547,7 @@ const (
 // While the cursor stands still the set is reused; when it moved, only the
 // events written since are read and applied to it (#3358). The whole table is
 // searched on the first tick, and whenever the cursor cannot be trusted: it
-// could not be read, it went back, or reading the new events failed.
+// could not be read, or it went back.
 //
 // Two properties make that safe, and the second is the one worth guarding:
 //
@@ -1589,8 +1589,8 @@ func (c *jobEventCandidateCache) remember(kind jobEventCandidateKind, cursor int
 
 // jobEventCandidates returns one job_events-derived candidate set: the last
 // tick's, brought up to date by changes, or searched for in full by fetch when
-// there is no last set or its cursor cannot be trusted. The cache may only ever
-// remove redundant work, so every doubt degrades to fetch, not to a skip.
+// there is no last set or its cursor cannot be trusted. A failed change read
+// returns its error so the next call retries from the same cursor (#3367).
 func (c *tickCandidates) jobEventCandidates(ctx context.Context, kind jobEventCandidateKind, fetch func(context.Context) ([]string, error), changes func(context.Context, int64) (map[string]bool, error)) ([]string, error) {
 	if c.events == nil {
 		return fetch(ctx)
@@ -1604,11 +1604,13 @@ func (c *tickCandidates) jobEventCandidates(ctx context.Context, kind jobEventCa
 		return last.ids, nil
 	}
 	if last.valid && last.cursor < cursor {
-		if changed, err := changes(ctx, last.cursor); err == nil {
-			ids := applyCandidateChanges(last.ids, changed)
-			c.events.remember(kind, cursor, ids)
-			return ids, nil
+		changed, err := changes(ctx, last.cursor)
+		if err != nil {
+			return nil, err
 		}
+		ids := applyCandidateChanges(last.ids, changed)
+		c.events.remember(kind, cursor, ids)
+		return ids, nil
 	}
 	ids, err := fetch(ctx)
 	if err != nil {
