@@ -51,7 +51,7 @@ func TestRemoteReviewsQueueWithoutLocalSourceUnderCleanupHold(t *testing.T) {
 	var ids []string
 	for _, pr := range []int{12, 13} {
 		output, failure := runReviewRequestJSON(t, "--home", home, "--repo", "owner/repo", "--pr", strconv.Itoa(pr),
-			"--head", head, "--branch", "feature/review", "--role", "joltra", "--full", "--no-fix-target", "--exec-backend", "remote", "--exec-provider", "e2b", "--json")
+			"--head", head, "--branch", "feature/review", "--role", "joltra", "--full", "--exec-backend", "remote", "--exec-provider", "e2b", "--json")
 		if failure != "" {
 			t.Fatal(failure)
 		}

@@ -1649,7 +1649,7 @@ func TestAgentReviewJSONRoutesAndKeepsTheNamedReviewer(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	if code := runAgentReview([]string{
 		"run-reviewer", "Review this.", "--repo", "owner/repo", "--pr", "12",
-		"--head-sha", head, "--branch", "feature/review", "--no-fix-target",
+		"--head-sha", head, "--branch", "feature/review",
 		"--org-role", "joltra", "--background", "--home", home, "--json",
 	}, &stdout, &stderr); code != 0 {
 		t.Fatalf("exit stdout=%q stderr=%q", stdout.String(), stderr.String())
