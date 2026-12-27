@@ -86,6 +86,9 @@ var (
 	// outcomeElsewhere is an outcome whose success word is not about a run here:
 	// the check was skipped or could not run, or CI is credited.
 	outcomeElsewhere = regexp.MustCompile(`(?i)\bcannot\b|^\W*skipped\b|\bunavailable\b|\bwould\b|\brequires?\b|\bCI\b`)
+	// outcomeOpensElsewhere is an outcome that opens with such words, or with
+	// one word credited to CI ("passed in CI").
+	outcomeOpensElsewhere = regexp.MustCompile(`(?i)^\W*(?:(?:skipped|cannot|unavailable|would|requires?|CI)\b|\w+\W+(?:in|by|on)\s+CI\b)`)
 )
 
 // recoveredByLaterCheck reports whether a missing-toolchain entry is followed
@@ -202,13 +205,9 @@ func RanACheck(result AgentResult) bool {
 			continue
 		}
 		_, outcome, ok := parseCheckEntry(entry)
-		// The first clause says what happened to the check itself: "skipped;
+		// Its first words say what happened to the check itself: "skipped;
 		// passed in CI" did not run here, "ok; -race unavailable" did.
-		clause := outcome
-		if end := strings.IndexAny(outcome, ";,("); end >= 0 {
-			clause = outcome[:end]
-		}
-		if ok && outcomeElsewhere.MatchString(clause) {
+		if ok && outcomeOpensElsewhere.MatchString(outcome) {
 			continue
 		}
 		if entryClaimsExecution(entry) {
