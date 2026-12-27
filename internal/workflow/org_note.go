@@ -100,7 +100,7 @@ func ValidateTypedNoteBody(body string) error {
 		},
 		{
 			prefix:   OrgDirectiveCancelPrefix,
-			expected: "[org:directive-cancel id=<id> by=<role>]",
+			expected: "[org:directive-cancel id=<id> by=<role> [replaced-by=<id>]]",
 			valid: func(s string) bool {
 				_, _, ok := ParseOrgDirectiveCancelNote(s)
 				return ok

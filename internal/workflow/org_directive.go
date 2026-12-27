@@ -45,7 +45,29 @@ func FormatOrgDirectiveCancelNote(directiveID int64, by string) string {
 	return formatOrgDirectiveReceipt("directive-cancel", directiveID, by)
 }
 
+// FormatOrgDirectiveReplacedNote is the cancel receipt of a directive whose
+// work a newer one takes over (#1779). It stays a cancel receipt, so whatever
+// honours a cancel also stops reminding for a replaced directive.
+func FormatOrgDirectiveReplacedNote(directiveID int64, by string, replacedBy int64) string {
+	if directiveID <= 0 || replacedBy <= 0 {
+		return ""
+	}
+	return formatAddressedOrgNote("directive-cancel", []addressedOrgNoteField{
+		{key: "id", value: strconv.FormatInt(directiveID, 10)}, {key: "by", value: by},
+		{key: "replaced-by", value: strconv.FormatInt(replacedBy, 10)},
+	}, "")
+}
+
+// ParseOrgDirectiveCancelNote reads both forms of the cancel receipt.
 func ParseOrgDirectiveCancelNote(body string) (directiveID int64, by string, ok bool) {
+	if values, content, parsed := parseAddressedOrgNote("directive-cancel", body); parsed && values["replaced-by"] != "" {
+		id, err := strconv.ParseInt(values["id"], 10, 64)
+		successor, successorErr := strconv.ParseInt(values["replaced-by"], 10, 64)
+		if content != "" || len(values) != 3 || values["by"] == "" || err != nil || id <= 0 || successorErr != nil || successor <= 0 {
+			return 0, "", false
+		}
+		return id, values["by"], true
+	}
 	return parseOrgDirectiveReceipt("directive-cancel", body)
 }
 

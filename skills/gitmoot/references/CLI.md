@@ -606,7 +606,7 @@ Escalations track decisions; directives retain issuer and recipient authority ch
 
 ```text
 Usage:
-  gitmoot message directive send --to ROLE [--campaign LABEL] [--role ROLE] [--done-ttl DURATION] [--json] [--home DIR] (--stdin | -F FILE | TEXT)
+  gitmoot message directive send --to ROLE [--campaign LABEL] [--role ROLE] [--done-ttl DURATION] [--replaces ID]... [--json] [--home DIR] (--stdin | -F FILE | TEXT)
   gitmoot message directive ack ID [--role ROLE] [--json] [--home DIR]
   gitmoot message directive cancel ID [--role ROLE] [--json] [--home DIR]
   gitmoot message directive done ID [--role ROLE] [--json] [--home DIR]
@@ -615,6 +615,8 @@ Acknowledgment records receipt and is open to the target or an ancestor.
 it is restricted to the TARGET SUBTREE -- the addressed role or one below it.
 Ancestors cannot complete (a sender is always an ancestor, so that would be
 self-certification); they may cancel instead. Only the sender may cancel.
+If a new directive takes over the work of an earlier one, send it with --replaces ID:
+that cancels the earlier one, which would otherwise be nudged until it is exhausted.
 -h, -help or --help prints this usage and saves nothing. A TEXT body that is a
 single flag-like word, such as -x, is refused; put -- before it to send it anyway.
 ```

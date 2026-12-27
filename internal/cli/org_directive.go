@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -42,7 +43,7 @@ func runOrgDirective(args []string, stdout, stderr io.Writer) int {
 
 func printOrgDirectiveUsage(w io.Writer) {
 	fmt.Fprintln(w, "Usage:")
-	fmt.Fprintln(w, "  gitmoot message directive send --to ROLE [--campaign LABEL] [--role ROLE] [--done-ttl DURATION] [--json] [--home DIR] (--stdin | -F FILE | TEXT)")
+	fmt.Fprintln(w, "  gitmoot message directive send --to ROLE [--campaign LABEL] [--role ROLE] [--done-ttl DURATION] [--replaces ID]... [--json] [--home DIR] (--stdin | -F FILE | TEXT)")
 	fmt.Fprintln(w, "  gitmoot message directive ack ID [--role ROLE] [--json] [--home DIR]")
 	fmt.Fprintln(w, "  gitmoot message directive cancel ID [--role ROLE] [--json] [--home DIR]")
 	fmt.Fprintln(w, "  gitmoot message directive done ID [--role ROLE] [--json] [--home DIR]")
@@ -51,6 +52,8 @@ func printOrgDirectiveUsage(w io.Writer) {
 	fmt.Fprintln(w, "it is restricted to the TARGET SUBTREE -- the addressed role or one below it.")
 	fmt.Fprintln(w, "Ancestors cannot complete (a sender is always an ancestor, so that would be")
 	fmt.Fprintln(w, "self-certification); they may cancel instead. Only the sender may cancel.")
+	fmt.Fprintln(w, "If a new directive takes over the work of an earlier one, send it with --replaces ID:")
+	fmt.Fprintln(w, "that cancels the earlier one, which would otherwise be nudged until it is exhausted.")
 	fmt.Fprintln(w, "-h, -help or --help prints this usage and saves nothing. A TEXT body that is a")
 	fmt.Fprintln(w, "single flag-like word, such as -x, is refused; put -- before it to send it anyway.")
 }
@@ -63,6 +66,8 @@ func runOrgDirectiveSend(args []string, stdout, stderr io.Writer) int {
 	workflowID := fs.String("campaign", "", "campaign label for the directive note")
 	roleFlag := fs.String("role", "", "acting issuer role")
 	doneTTLFlag := fs.String("done-ttl", "", "per-directive completion nudge TTL duration (e.g. 0s to disable, 2h to override)")
+	var replacesFlag repeatedFlag
+	fs.Var(&replacesFlag, "replaces", "id of an earlier directive of yours that this one takes over, repeatable")
 	jsonOutput := fs.Bool("json", false, "JSON output")
 	stdin := fs.Bool("stdin", false, "read directive body from stdin")
 	file := fs.String("F", "", "read directive body from file")
@@ -140,24 +145,96 @@ func runOrgDirectiveSend(args []string, stdout, stderr io.Writer) int {
 		doneTTLSet = true
 		doneTTLSeconds = int64(parsed / time.Second)
 	}
+	var replaces []int64
+	for _, raw := range replacesFlag {
+		id, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || id <= 0 {
+			fmt.Fprintf(stderr, "message directive send: invalid --replaces id %q\n", raw)
+			return 2
+		}
+		if !slices.Contains(replaces, id) {
+			replaces = append(replaces, id)
+		}
+	}
 	var note db.WorkflowNote
+	var settled, stillOpen []int64
 	if err := withStore(*home, func(store *db.Store) error {
+		ctx := context.Background()
+		for _, id := range replaces {
+			if err := checkDirectiveReplaceable(ctx, store, id, from); err != nil {
+				return err
+			}
+		}
 		var err error
-		note, err = store.InsertWorkflowNote(context.Background(), db.WorkflowNote{
+		note, settled, err = store.InsertReplacingOrgDirective(ctx, db.WorkflowNote{
 			WorkflowID: label, Author: from, Body: noteBody,
 			AddressedTarget: to, AddressedWakeKind: db.WakeOutboxKindDirective,
 			DirectiveDoneTTLSeconds: doneTTLSeconds, DirectiveDoneTTLSet: doneTTLSet,
+		}, replaces, func(replaced, by int64) string {
+			return workflow.FormatOrgDirectiveReplacedNote(replaced, from, by)
 		})
-		return err
+		if err != nil {
+			return err
+		}
+		// The directive is saved: a failed hint must not look like a failed send.
+		stillOpen, err = openDirectivesBetween(ctx, store, from, to, note.ID)
+		if err != nil {
+			fmt.Fprintf(stderr, "message directive send: directive %d is saved; list earlier open directives: %v\n", note.ID, err)
+		}
+		return nil
 	}); err != nil {
 		fmt.Fprintf(stderr, "message directive send: %v\n", err)
 		return 1
+	}
+	for _, id := range settled {
+		fmt.Fprintf(stderr, "directive %d was already done or cancelled; nothing changed on it\n", id)
+	}
+	if len(stillOpen) > 0 {
+		fmt.Fprintf(stderr, "still open from %s to %s: %s. If directive %d takes over one of them, run: gitmoot message directive cancel ID\n",
+			from, to, strings.Trim(fmt.Sprint(stillOpen), "[]"), note.ID)
 	}
 	if *jsonOutput {
 		return writeMessageResult(*home, note.ID, from, stdout, stderr)
 	}
 	fmt.Fprintf(stdout, "directive message %d queued from %s to %s\n", note.ID, from, to)
 	return 0
+}
+
+// checkDirectiveReplaceable applies the rule of `cancel`: only the sender of a
+// directive may end it.
+func checkDirectiveReplaceable(ctx context.Context, store *db.Store, id int64, by string) error {
+	note, err := store.GetWorkflowNote(ctx, id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("--replaces %d: directive not found", id)
+	}
+	if err != nil {
+		return err
+	}
+	from, _, _, _, ok := workflow.ParseOrgDirectiveNote(note.Body)
+	if !ok {
+		return fmt.Errorf("--replaces %d: not a directive", id)
+	}
+	if from != by {
+		return fmt.Errorf("--replaces %d: sent by %q, so %q cannot replace it", id, from, by)
+	}
+	return nil
+}
+
+// openDirectivesBetween lists the directives from one role to another that are
+// still being nudged, without the one just sent.
+func openDirectivesBetween(ctx context.Context, store *db.Store, from, to string, sent int64) ([]int64, error) {
+	open, err := store.ListOpenOrgDirectiveObligations(ctx, 0)
+	if err != nil {
+		return nil, err
+	}
+	var ids []int64
+	for _, item := range open {
+		issuer, target, _, _, ok := workflow.ParseOrgDirectiveNote(item.Body)
+		if ok && item.ID != sent && issuer == from && target == to && item.ExhaustedAt == "" {
+			ids = append(ids, item.ID)
+		}
+	}
+	return ids, nil
 }
 
 func readOrgDirectiveBody(args []string, stdin bool, file string) (string, error) {

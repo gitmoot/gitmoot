@@ -389,7 +389,55 @@ func (s *Store) insertOrgDirectiveReceiptOnce(
 		return false, err
 	}
 	defer func() { _ = tx.Rollback() }()
+	inserted, err := insertOrgDirectiveReceiptTx(ctx, tx, note, directiveID, kind)
+	if err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return inserted, nil
+}
 
+// InsertReplacingOrgDirective saves directive and cancels the directives it
+// replaces in one transaction, so neither can stand without the other (#1779).
+// receipt formats the cancel receipt of one replaced directive once the id of
+// the new one is known. The ids that already had a done or cancel receipt keep
+// it and are returned.
+func (s *Store) InsertReplacingOrgDirective(ctx context.Context, directive WorkflowNote, replaces []int64, receipt func(replaced, by int64) string) (WorkflowNote, []int64, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return WorkflowNote{}, nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	// The insert comes first and takes the writer lock, so the receipt reads
+	// below cannot meet a stale snapshot.
+	id, err := insertWorkflowNoteTx(ctx, tx, directive)
+	if err != nil {
+		return WorkflowNote{}, nil, err
+	}
+	var settled []int64
+	for _, replaced := range replaces {
+		note := WorkflowNote{Author: directive.Author, Body: receipt(replaced, id)}
+		if err := tx.QueryRowContext(ctx, `SELECT workflow_id, repo FROM workflow_notes WHERE id = ?`, replaced).Scan(&note.WorkflowID, &note.Repo); err != nil {
+			return WorkflowNote{}, nil, fmt.Errorf("read directive %d: %w", replaced, err)
+		}
+		inserted, err := insertOrgDirectiveReceiptTx(ctx, tx, note, replaced, "cancel")
+		if err != nil {
+			return WorkflowNote{}, nil, fmt.Errorf("cancel directive %d: %w", replaced, err)
+		}
+		if !inserted {
+			settled = append(settled, replaced)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return WorkflowNote{}, nil, err
+	}
+	stored, err := s.getWorkflowNote(ctx, id)
+	return stored, settled, err
+}
+
+func insertOrgDirectiveReceiptTx(ctx context.Context, tx *sql.Tx, note WorkflowNote, directiveID int64, kind string) (bool, error) {
 	// Acquire the SQLite writer lock before reading receipt markers. Separate
 	// Stores then serialize here instead of both reading absence from WAL
 	// snapshots that one can no longer upgrade after the other commits.
@@ -439,7 +487,7 @@ UPDATE workflow_notes SET workflow_id = workflow_id WHERE id = ?`, directiveID)
 			return false, err
 		}
 		if exists {
-			return false, tx.Commit()
+			return false, nil
 		}
 	}
 
@@ -458,9 +506,6 @@ UPDATE workflow_notes SET workflow_id = workflow_id WHERE id = ?`, directiveID)
 		if err := supersedeDirectiveWakeOutboxTx(ctx, tx, directiveID, kind); err != nil {
 			return false, err
 		}
-	}
-	if err := tx.Commit(); err != nil {
-		return false, err
 	}
 	return true, nil
 }
