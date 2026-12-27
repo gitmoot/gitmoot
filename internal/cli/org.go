@@ -1090,7 +1090,7 @@ func runOrgValidateReality(ctx context.Context, paths config.Paths, cfg config.O
 				detail = "provider returned no binding decision"
 			}
 			issues = append(issues, fmt.Sprintf(
-				"role %s pane unresolved: %s (paths=presence,event-wake,role-unavailable-nudge missed_wakes=%d)",
+				"role %s pane unresolved: %s (paths=presence,event-wake missed_wakes=%d)",
 				role.Name, detail, missedByRole[name],
 			))
 		} else {

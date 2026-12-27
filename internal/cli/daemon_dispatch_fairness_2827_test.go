@@ -956,8 +956,20 @@ func TestFailedWaiterReadKeepsPoolSelectingFairness2827(t *testing.T) {
 	if err := h.store.ExecForTest(h.ctx, "INSERT INTO job_priority_bumps(job_id, bumped_at) VALUES ('fair-a-2', 'not-a-time')"); err != nil {
 		t.Fatalf("seed malformed bump: %v", err)
 	}
+	// Both jobs are held from their insert and released in one statement: a
+	// pass that saw only one would not read the bumps, and would rightly name
+	// that job as its waiter.
+	if err := h.store.ExecForTest(h.ctx, `CREATE TRIGGER fairness_hold AFTER INSERT ON jobs
+		BEGIN
+			UPDATE jobs SET payload = json_set(payload, '$.blocker_retry_at', '9999-01-01T00:00:00Z') WHERE id = NEW.id;
+		END`); err != nil {
+		t.Fatalf("install hold trigger: %v", err)
+	}
 	h.enqueue("fair-a-2", "owner/repo-a", time.Second, true)
 	h.enqueue("fair-a-3", "owner/repo-a", 2*time.Second, true)
+	if err := h.store.ExecForTest(h.ctx, "UPDATE jobs SET payload = json_remove(payload, '$.blocker_retry_at') WHERE id IN ('fair-a-2', 'fair-a-3')"); err != nil {
+		t.Fatalf("release both jobs: %v", err)
+	}
 	baseline := wakes.Load()
 	if !waitForCondition(t, 2*time.Second, func() bool { return wakes.Load() >= baseline+3 }) {
 		t.Fatalf("repo-a's pool pass stopped re-querying after its waiter read failed (wakes %d -> %d); delivered=%v", baseline, wakes.Load(), deliveredSnapshot(h.adapter))

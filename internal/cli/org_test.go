@@ -112,7 +112,7 @@ func TestOrgValidateAssertsLiveBindingsRoutesAndPaneClaims(t *testing.T) {
 			wantOutput: []string{
 				"unresolved_roles=1 roles_without_routes=0 unclaimed_labeled_panes=0",
 				`role review pane unresolved: no Herdr pane bound as "missing"`,
-				"paths=presence,event-wake,role-unavailable-nudge",
+				"paths=presence,event-wake missed_wakes=",
 			},
 			notWantOutput: "ok 2 roles",
 		},
