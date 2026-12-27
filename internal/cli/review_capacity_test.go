@@ -290,6 +290,20 @@ func runLowSpaceMonitorScenario(t *testing.T, trigger, wantReason string) {
 	runner := &reviewCapacityBlockingRunner{started: make(chan struct{})}
 	worker := defaultJobWorker(store, io.Discard, home)
 	worker.ReviewCapacityInterval = monitorInterval
+	var cancelLockWaitBudget atomic.Int64
+	cancelLockWaiting := make(chan struct{}, 1)
+	if trigger == "statfs_failed_while_cleanup_locked" {
+		worker.reviewCapacityCancelAcquire = func(lockCtx context.Context) (context.Context, func(), error) {
+			if deadline, ok := lockCtx.Deadline(); ok {
+				cancelLockWaitBudget.Store(int64(time.Until(deadline)))
+			}
+			select {
+			case cancelLockWaiting <- struct{}{}:
+			default:
+			}
+			return store.AcquireJobLifecycle(lockCtx)
+		}
+	}
 	worker.ExecutionBackendFactory = nil
 	worker.AdapterFactory = func(_ runtime.Agent, checkout string) (workflow.DeliveryAdapter, error) {
 		return runtime.ShellAdapter{Dir: checkout, Runner: runner}, nil
@@ -366,17 +380,25 @@ func runLowSpaceMonitorScenario(t *testing.T, trigger, wantReason string) {
 			janitorDown.Store(false)
 		}
 	case "statfs_failed_while_cleanup_locked":
-		// Destructive cleanup holds the lifecycle lock exclusively; the cancel
-		// wait budget must exceed the old 10s wait and block until release.
-		if reviewCapacityCancelLockWait <= 10*time.Second {
-			t.Fatalf("reviewCapacityCancelLockWait = %s, want > 10s", reviewCapacityCancelLockWait)
-		}
+		// Destructive cleanup holds the lifecycle lock exclusively; prove that
+		// cancelMonitoredReview waits with a real context deadline beyond the
+		// old 10s wait and commits once the lock is released.
 		_, releaseLock, err := store.AcquireCleanupLifecycle(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
 		broken.Store(true)
-		time.Sleep(8 * monitorInterval)
+		select {
+		case <-cancelLockWaiting:
+		case <-reviewCapacityTestEventWait(t):
+			releaseLock()
+			t.Fatal("cancelMonitoredReview never entered the lifecycle lock wait")
+		}
+		if got := time.Duration(cancelLockWaitBudget.Load()); got <= 10*time.Second {
+			releaseLock()
+			t.Fatalf("cancelMonitoredReview lifecycle lock deadline in %s, want > 10s", got)
+		}
+		time.Sleep(2 * monitorInterval)
 		releaseLock()
 	case "janitor_read_failed":
 		janitorDown.Store(true)
@@ -446,7 +468,7 @@ func TestCancelMonitoredReviewCommitsCancelBeforeStoppingRuntime(t *testing.T) {
 		}
 		stateAtStop = append(stateAtStop, latest.State)
 	}
-	if err := cancelMonitoredReview(store, job.ID, job.LifecycleGeneration, "statfs failed", stop); err != nil {
+	if err := cancelMonitoredReview(store, job.ID, job.LifecycleGeneration, "statfs failed", stop, nil); err != nil {
 		t.Fatalf("cancelMonitoredReview: %v", err)
 	}
 	if len(stateAtStop) == 0 {
@@ -457,27 +479,6 @@ func TestCancelMonitoredReviewCommitsCancelBeforeStoppingRuntime(t *testing.T) {
 			t.Fatalf("runtime stopped while the job was %q (states at each stop: %v); the cancel must be committed first", state, stateAtStop)
 		}
 	}
-}
-
-// hideSeatStagingSources leaves only git on PATH for the worker run that
-// follows. Read-only seat setup copies every Go installation and provider
-// runtime it finds on PATH into the (fresh, per-test) home before delivery
-// starts: 220+ MB per subtest, measured at 37s to 2m33s on a loaded host, and
-// the cause of "review never reached delivery" (#2676). These tests are about
-// the capacity monitor, not staging, so each Go and runtime is published
-// unavailable instead (they declare no real adapter exec, so that does not
-// refuse the review) and delivery starts within a second.
-func hideSeatStagingSources(t *testing.T) {
-	t.Helper()
-	git, err := exec.LookPath("git")
-	if err != nil {
-		t.Fatal(err)
-	}
-	bin := t.TempDir()
-	if err := os.Symlink(git, filepath.Join(bin, "git")); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", bin)
 }
 
 type reviewCapacityBlockingRunner struct {

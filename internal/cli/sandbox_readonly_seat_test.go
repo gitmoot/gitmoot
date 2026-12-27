@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -151,6 +152,25 @@ func readOnlySeatOmpBrokerEnv(t *testing.T) {
 	t.Setenv("OMP_AUTH_BROKER_URL", "http://127.0.0.1:8765")
 	t.Setenv("OMP_AUTH_BROKER_TOKEN", "")
 	t.Setenv("OMP_AUTH_BROKER_TOKEN_FILE", tokenFile)
+}
+
+// hideSeatStagingSources leaves only git on PATH for the test that follows.
+// Read-only seat setup copies every Go installation and provider runtime it
+// finds on PATH into the fresh per-test home (220+ MB per home). Tests that
+// do not exercise toolchain or runtime staging call this so each Go and
+// runtime is published unavailable instead and seat setup finishes in
+// milliseconds.
+func hideSeatStagingSources(t *testing.T) {
+	t.Helper()
+	git, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin := t.TempDir()
+	if err := os.Symlink(git, filepath.Join(bin, "git")); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin)
 }
 
 // readOnlySeatOmpModel is a provider-qualified model, which an omp seat needs

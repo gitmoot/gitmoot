@@ -107,8 +107,9 @@ type Engine struct {
 	// Now returns the current time and is the engine's only clock source. It is
 	// optional and defaults to time.Now; tests inject it.
 	Now func() time.Time
-	// CheckoutLockWait bounds how long checkout mutation lock acquisition waits
-	// when contended. Zero uses the production default (checkoutMutationWaitTimeout).
+	// CheckoutLockWait bounds how long Engine's checkout mutation locks
+	// (delegation cleanup apply, reconcile, and trash, plus terminal task
+	// worktree reclaim) wait when contended. Zero uses checkoutMutationWaitTimeout.
 	CheckoutLockWait time.Duration
 	// RuntimeDefaultModel, when set, resolves a runtime's configured registry
 	// default_model (HOME-AWARE) for the runtime named by the argument (#652). It is

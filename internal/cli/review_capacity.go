@@ -196,7 +196,7 @@ func janitorUnavailableLocalGuard(ctx context.Context, store *db.Store, paths co
 
 // The audit exists before a job row does and survives an unsuccessful dispatch.
 // It records only scope and capacity, never prompts, credentials or source text.
-func recordReviewCapacity(paths config.Paths, jobID, repo, head, phase, detail string, measurements []reviewCapacityMeasurement) error {
+func recordReviewCapacity(paths config.Paths, jobID, repo, head, phase, detail string, interval time.Duration, measurements []reviewCapacityMeasurement) error {
 	entry := struct {
 		At           time.Time                   `json:"at"`
 		Job          string                      `json:"job"`
@@ -206,7 +206,7 @@ func recordReviewCapacity(paths config.Paths, jobID, repo, head, phase, detail s
 		Detail       string                      `json:"detail,omitempty"`
 		CadenceMS    int64                       `json:"cadence_ms"`
 		Measurements []reviewCapacityMeasurement `json:"measurements,omitempty"`
-	}{time.Now().UTC(), jobID, repo, head, phase, detail, reviewCapacityInterval.Milliseconds(), measurements}
+	}{time.Now().UTC(), jobID, repo, head, phase, detail, interval.Milliseconds(), measurements}
 	data, err := json.Marshal(entry)
 	if err != nil {
 		return err
@@ -228,11 +228,7 @@ func recordReviewCapacity(paths config.Paths, jobID, repo, head, phase, detail s
 
 // No global slot is introduced: existing scheduler/provider limits still govern
 // concurrency. The caller must stop the monitor only after owned cleanup returns.
-func startReviewCapacityMonitor(ctx context.Context, store *db.Store, paths config.Paths, repo, head, jobID string, sourceOnly bool, generation *int64, checkouts ...string) (context.Context, func() error, error) {
-	return startReviewCapacityMonitorWithInterval(ctx, store, paths, repo, head, jobID, sourceOnly, generation, reviewCapacityInterval, checkouts...)
-}
-
-func startReviewCapacityMonitorWithInterval(ctx context.Context, store *db.Store, paths config.Paths, repo, head, jobID string, sourceOnly bool, generation *int64, interval time.Duration, checkouts ...string) (context.Context, func() error, error) {
+func startReviewCapacityMonitor(ctx context.Context, store *db.Store, paths config.Paths, repo, head, jobID string, sourceOnly bool, generation *int64, interval time.Duration, acquireCancelLock func(context.Context) (context.Context, func(), error), checkouts ...string) (context.Context, func() error, error) {
 	if interval <= 0 {
 		interval = reviewCapacityInterval
 	}
@@ -263,7 +259,7 @@ func startReviewCapacityMonitorWithInterval(ctx context.Context, store *db.Store
 	var lastGood *janitorAdmission
 	localGuard := func(unanswered error) (map[uint64]string, []reviewCapacityMeasurement, error) {
 		devices, measurements, detail, err := janitorUnavailableLocalGuard(ctx, store, paths, repo, sourceOnly, checkouts...)
-		_ = recordReviewCapacity(paths, jobID, repo, head, janitorUnavailableLocalGuardPhase, "janitor gave no fresh sample ("+unanswered.Error()+"); "+detail, measurements)
+		_ = recordReviewCapacity(paths, jobID, repo, head, janitorUnavailableLocalGuardPhase, "janitor gave no fresh sample ("+unanswered.Error()+"); "+detail, interval, measurements)
 		if err != nil {
 			return nil, measurements, fmt.Errorf("%w (current janitor read failed: %v)", err, unanswered)
 		}
@@ -287,7 +283,7 @@ func startReviewCapacityMonitorWithInterval(ctx context.Context, store *db.Store
 			good := a
 			lastGood = &good
 		case unanswered && lastGood != nil && lastGood.expired() == "":
-			_ = recordReviewCapacity(paths, jobID, repo, head, "janitor_read_failed", "using the last good sample until it is stale: "+a.readErr.Error(), nil)
+			_ = recordReviewCapacity(paths, jobID, repo, head, "janitor_read_failed", "using the last good sample until it is stale: "+a.readErr.Error(), interval, nil)
 			reusedAfter = a.readErr
 			a = *lastGood
 		case unanswered:
@@ -308,7 +304,7 @@ func startReviewCapacityMonitorWithInterval(ctx context.Context, store *db.Store
 	if err != nil {
 		return nil, nil, err
 	}
-	if err := recordReviewCapacity(paths, jobID, repo, head, "monitor_ready", "best-effort; concurrent writers can cross reserve between checks", first); err != nil {
+	if err := recordReviewCapacity(paths, jobID, repo, head, "monitor_ready", "best-effort; concurrent writers can cross reserve between checks", interval, first); err != nil {
 		return nil, nil, err
 	}
 	runCtx, cancel := context.WithCancelCause(ctx)
@@ -340,11 +336,11 @@ func startReviewCapacityMonitorWithInterval(ctx context.Context, store *db.Store
 				// A dispatch owns only its context. A worker also owns the captured
 				// lifecycle, never a retry that reused this job ID during cleanup.
 				if ownsGeneration {
-					err = errors.Join(err, cancelMonitoredReview(store, jobID, ownedGeneration, err.Error(), func() { cancel(err) }))
+					err = errors.Join(err, cancelMonitoredReview(store, jobID, ownedGeneration, err.Error(), func() { cancel(err) }, acquireCancelLock))
 				} else {
 					cancel(err)
 				}
-				_ = recordReviewCapacity(paths, jobID, repo, head, "cancel_requested", err.Error(), last)
+				_ = recordReviewCapacity(paths, jobID, repo, head, "cancel_requested", err.Error(), interval, last)
 				done <- err
 				return
 			}
@@ -353,7 +349,7 @@ func startReviewCapacityMonitorWithInterval(ctx context.Context, store *db.Store
 	return runCtx, func() error {
 		close(stop)
 		err := <-done
-		stoppedErr := recordReviewCapacity(paths, jobID, repo, head, "monitor_stopped", "owned call and cleanup returned; cancellation request is not itself proof of remote destruction", nil)
+		stoppedErr := recordReviewCapacity(paths, jobID, repo, head, "monitor_stopped", "owned call and cleanup returned; cancellation request is not itself proof of remote destruction", interval, nil)
 		if err == nil {
 			err = stoppedErr
 		}
@@ -369,7 +365,7 @@ func startReviewCapacityMonitorWithInterval(ctx context.Context, store *db.Store
 // nothing executing it (#2500). The runtime keeps running while this waits.
 const reviewCapacityCancelLockWait = 2 * time.Minute
 
-func cancelMonitoredReview(store *db.Store, jobID string, generation int64, reason string, stopRuntime func()) error {
+func cancelMonitoredReview(store *db.Store, jobID string, generation int64, reason string, stopRuntime func(), acquireLifecycle func(context.Context) (context.Context, func(), error)) error {
 	// The runtime is stopped only after the cancel is committed (or failed):
 	// a stopped runtime makes the worker record the run failed at once, and
 	// the shared lifecycle lock held here does not hold that write back, so
@@ -380,7 +376,10 @@ func cancelMonitoredReview(store *db.Store, jobID string, generation int64, reas
 	defer stopRuntime()
 	ctx, cancel := context.WithTimeout(context.Background(), reviewCapacityCancelLockWait)
 	defer cancel()
-	ctx, release, err := store.AcquireJobLifecycle(ctx)
+	if acquireLifecycle == nil {
+		acquireLifecycle = store.AcquireJobLifecycle
+	}
+	ctx, release, err := acquireLifecycle(ctx)
 	if err != nil {
 		return fmt.Errorf("review capacity cancel not committed: job lifecycle lock not acquired within %s: %w", reviewCapacityCancelLockWait, err)
 	}
