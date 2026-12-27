@@ -469,7 +469,7 @@ func classifyOperationalBlocker(cause error, now time.Time) (blockerClassificati
 	}
 	switch classifyAuthQuotaStrict(text) {
 	case "throttled":
-		resetAt, _ := parseQuotaResetAt(text, now)
+		resetAt := parseQuotaResetAt(text, now)
 		delay := resetAt.Sub(now)
 		return blockerClassification{
 			Class: blockerClassRuntimeQuota, RetryAt: resetAt.Add(blockerRetryJitter(delay)), Detail: detail,
@@ -709,11 +709,10 @@ var quotaResetEpochRe = regexp.MustCompile(`\|(\d{10})\b`)
 // abbreviation would make the durable refusal window unsafe.
 var quotaResetAbsoluteRe = regexp.MustCompile(`(?i)\bresets?\s+(?:on\s+)?([a-z]{3,9})\s+(\d{1,2})(?:st|nd|rd|th)?(?:,\s*|\s+)(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)\s*\(([^)]+)\)`)
 
-// parseQuotaResetAt extracts the provider-declared reset instant. Its bool says
-// whether a provider hint was successfully parsed; false returns the existing
-// bounded 15-minute fallback. Relative, epoch, and absolute values share the
-// same min/max clamp.
-func parseQuotaResetAt(text string, now time.Time) (time.Time, bool) {
+// parseQuotaResetAt extracts the provider-declared reset instant, or returns
+// the bounded 15-minute fallback when it can parse no hint. Relative, epoch,
+// and absolute values share the same min/max clamp.
+func parseQuotaResetAt(text string, now time.Time) time.Time {
 	now = now.UTC()
 	if idx := quotaResetInRe.FindStringSubmatchIndex(text); idx != nil {
 		unit := ""
@@ -730,7 +729,7 @@ func parseQuotaResetAt(text string, now time.Time) (time.Time, bool) {
 				case strings.HasPrefix(strings.ToLower(unit), "h"):
 					scale = time.Hour
 				}
-				return now.Add(clampQuotaDelay(time.Duration(n * float64(scale)))), true
+				return now.Add(clampQuotaDelay(time.Duration(n * float64(scale))))
 			}
 		}
 	}
@@ -738,7 +737,7 @@ func parseQuotaResetAt(text string, now time.Time) (time.Time, bool) {
 		epoch, err := strconv.ParseInt(m[1], 10, 64)
 		if err == nil {
 			if delay := time.Unix(epoch, 0).Sub(now); delay > 0 {
-				return now.Add(clampQuotaDelay(delay)), true
+				return now.Add(clampQuotaDelay(delay))
 			}
 		}
 	}
@@ -773,20 +772,20 @@ func parseQuotaResetAt(text string, now time.Time) (time.Time, bool) {
 					// provider/host skew or delayed delivery; parking the role for
 					// a clamped eight days would be actively unsafe.
 					if localNow.Month() != time.December || month != time.January {
-						return now.Add(quotaBlockerFallbackDelay), false
+						return now.Add(quotaBlockerFallbackDelay)
 					}
 					candidate = time.Date(localNow.Year()+1, month, day, hour, minute, 0, 0, location)
 				}
 				if delay := candidate.Sub(now); delay > 0 {
 					if clamped := clampQuotaDelay(delay); clamped != delay {
-						return now.Add(clamped), true
+						return now.Add(clamped)
 					}
-					return candidate, true
+					return candidate
 				}
 			}
 		}
 	}
-	return now.Add(quotaBlockerFallbackDelay), false
+	return now.Add(quotaBlockerFallbackDelay)
 }
 
 func parseQuotaResetMonth(value string) (time.Month, bool) {

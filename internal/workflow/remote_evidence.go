@@ -96,8 +96,9 @@ var (
 	// outcomeOpensElsewhere is an outcome that opens with such words, or with
 	// one word credited to CI ("passed in CI", "passed in exact-head CI"). Only
 	// words that describe CI may stand before it: "passed on linux and in CI"
-	// ran here too.
-	outcomeOpensElsewhere = regexp.MustCompile(`(?i)^\W*(?:(?:skipped|` + elsewhereWords + `)\b|\w+\W+(?:in|by|on)\s+(?:(?:` + ciDescribingWords + `)\s+)*CI\b)`)
+	// ran here too. The credit must be in the clause of that word: "ok. On
+	// hosted CI it also passed" ran here.
+	outcomeOpensElsewhere = regexp.MustCompile(`(?i)^\W*(?:(?:skipped|` + elsewhereWords + `)\b|\w+[^\w.;!?\n]+(?:in|by|on)\s+(?:(?:` + ciDescribingWords + `)\s+)*CI\b)`)
 )
 
 // recoveredByLaterCheck reports whether a missing-toolchain entry is followed

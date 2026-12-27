@@ -19,8 +19,7 @@ import (
 // not a second parser.
 func quotaResetDelayForTest(text string) time.Duration {
 	now := time.Now().UTC()
-	resetAt, _ := parseQuotaResetAt(text, now)
-	return resetAt.Sub(now)
+	return parseQuotaResetAt(text, now).Sub(now)
 }
 
 func TestClassifyOperationalBlocker(t *testing.T) {
@@ -181,9 +180,8 @@ func TestClassifyOperationalBlockerClaudeAbsoluteReset(t *testing.T) {
 	}
 
 	variant := "API error: You have hit your current limit; resets on July 28 at 1:00 AM (Europe/Berlin)"
-	resetAt, parsed := parseQuotaResetAt(variant, now)
-	if !parsed || !resetAt.Equal(want) {
-		t.Fatalf("variant reset = %s parsed=%v, want %s", resetAt, parsed, want)
+	if resetAt := parseQuotaResetAt(variant, now); !resetAt.Equal(want) {
+		t.Fatalf("variant reset = %s, want %s", resetAt, want)
 	}
 }
 
@@ -210,10 +208,7 @@ func TestParseQuotaResetAtPastResetDoesNotRollForwardAFullYear(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Date(2026, 7, 28, 1, 2, 0, 0, location)
-	got, parsed := parseQuotaResetAt("You've hit your weekly limit - resets Jul 28, 1am (Europe/Berlin)", now)
-	if parsed {
-		t.Fatalf("past reset parsed as a future absolute date: %s", got)
-	}
+	got := parseQuotaResetAt("You've hit your weekly limit - resets Jul 28, 1am (Europe/Berlin)", now)
 	if want := now.UTC().Add(quotaBlockerFallbackDelay); !got.Equal(want) {
 		t.Fatalf("past reset fallback = %s, want %s", got, want)
 	}
@@ -225,10 +220,10 @@ func TestParseQuotaResetAtRollsDecemberIntoJanuary(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Date(2026, 12, 31, 23, 0, 0, 0, location)
-	got, parsed := parseQuotaResetAt("You've hit your weekly limit - resets Jan 1, 1am (Europe/Berlin)", now)
+	got := parseQuotaResetAt("You've hit your weekly limit - resets Jan 1, 1am (Europe/Berlin)", now)
 	want := time.Date(2027, 1, 1, 1, 0, 0, 0, location)
-	if !parsed || !got.Equal(want) {
-		t.Fatalf("year-boundary reset = %s parsed=%v, want %s", got, parsed, want)
+	if !got.Equal(want) {
+		t.Fatalf("year-boundary reset = %s, want %s", got, want)
 	}
 }
 

@@ -34,6 +34,8 @@ func TestPolicyMergeGateRefusesAnApprovalThatRanNoCheck(t *testing.T) {
 		{"passed here and in CI", []string{"go test ./internal/x -> passed on linux and in CI"}, true},
 		{"passed here in some time and CI", []string{"go test ./internal/x -> ok in 12s and CI green"}, true},
 		{"passed here, a sentence on CI", []string{"go test ./internal/x -> exit 0. CI also green"}, true},
+		{"passed here, a sentence on hosted CI", []string{"go test ./internal/x -> ok. On GitHub-hosted CI it also passed."}, true},
+		{"passed here, a clause on hosted CI", []string{"go test ./internal/x -> ok; on GitHub-hosted CI it also passed"}, true},
 		{"passed here with a trailing remark", []string{"go test ./internal/x -> ok; -race unavailable, runs in CI"}, true},
 		{"passed here with a remark in brackets", []string{"go test ./internal/x -> 12 passed (CI also green)"}, true},
 		{"cannot run here", []string{"cargo test -> cannot run here; ok in CI"}, false},
