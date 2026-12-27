@@ -71,6 +71,23 @@ type stuckReason struct {
 
 func (r stuckReason) empty() bool { return strings.TrimSpace(r.Reason) == "" }
 
+// announcedBy reports whether event is the blocker_deferred event written for
+// the deferral r names. It matches the classifiers' own prefix,
+// "<class>: attempt <n>/" (job_blocker_checkout.go, job_blocker.go), and only as
+// a PREFIX: the free-form text after it can contain any "attempt <n>/" (#1943
+// f6). A reason without class or attempt names no deferral and matches nothing;
+// stating a deferral twice is a smaller fault than hiding a retry.
+func (r stuckReason) announcedBy(event db.JobEvent) bool {
+	return r.Class != "" && r.Attempt > 0 && event.Kind == blockerDeferredEventKind &&
+		strings.HasPrefix(event.Message, fmt.Sprintf("%s: attempt %d/", r.Class, r.Attempt))
+}
+
+// sameDeferral reports whether r and other state one and the same deferral,
+// whether each was read from the payload or from its event.
+func (r stuckReason) sameDeferral(other stuckReason) bool {
+	return r.Class != "" && r.Attempt > 0 && r.Class == other.Class && r.Attempt == other.Attempt && r.NextRetryAt == other.NextRetryAt
+}
+
 // deriveStuckReason returns why a queued/blocked job is not progressing, from the
 // most authoritative existing signal: the latest reason-bearing job_event and,
 // for a runtime-session lock wait, the owning lock's lease. It is a pure function
@@ -117,7 +134,13 @@ func deriveStuckReason(job db.Job, reasonEvent db.JobEvent, hasReasonEvent bool,
 			next = strings.TrimSpace(job.BlockerRetryAt)
 			action = strings.TrimSpace(job.BlockerSuggestedAction)
 		}
-		return stuckReason{Reason: withDetail("blocked-operational", msg), NextRetryAt: next, SuggestedAction: action}
+		reason := stuckReason{Reason: withDetail("blocked-operational", msg), NextRetryAt: next, SuggestedAction: action}
+		// Name the deferral only when this event is the payload's own: the payload
+		// is written first, so the latest event can still be the previous attempt's.
+		if held := deriveQueueHoldReason(job); held.announcedBy(reasonEvent) {
+			reason.Class, reason.Attempt = held.Class, held.Attempt
+		}
+		return reason
 	case "runtime_lock_wait":
 		reason := "waiting on runtime session lock"
 		next := ""

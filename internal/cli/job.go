@@ -583,8 +583,8 @@ func runJobEventWatch(jobID, home string, poll time.Duration, jsonOutput bool, c
 		// unconditional print would emit the same line for the whole life of a
 		// deferral. Only a CHANGE is news.
 		lastHold := ""
-		// pendingClass/pendingAttempt name the deferral this loop has ALREADY
-		// rendered as HOLD, and they are CONSUMED by the one event that deferral
+		// pending names the deferral this loop has ALREADY rendered as HOLD, and
+		// it is CONSUMED by the one event that deferral
 		// pairs with. Two earlier shapes were wrong in opposite directions and each
 		// hid or duplicated something: guarding only on the current poll's events
 		// could not retract a HOLD already emitted, so a deferral was stated twice;
@@ -593,8 +593,7 @@ func runJobEventWatch(jobID, home string, poll time.Duration, jsonOutput bool, c
 		// the class survived even when its own paired event never arrived at all.
 		// Identifying the pair by class AND attempt is what closes the split-write
 		// window without hiding the retries that follow it.
-		pendingClass := ""
-		pendingAttempt := 0
+		var pending stuckReason
 		for {
 			job, err := store.GetJob(context.Background(), jobID)
 			if err != nil {
@@ -625,25 +624,8 @@ func runJobEventWatch(jobID, home string, poll time.Duration, jsonOutput bool, c
 					// HOLD has spoken for a deferral, the event it pairs with is
 					// redundant - and ONLY that one: consuming the match is what lets a
 					// later retry of the same class still be reported.
-					// Suppress ONLY the event paired with the hold already announced,
-					// matched against the CANONICAL PREFIX the classifiers write:
-					// "<class>: attempt <n>/" (job_blocker_checkout.go:215,
-					// job_blocker.go:504). Anchoring is load-bearing, not tidiness.
-					// Searching the whole message with Contains was wrong twice over:
-					// on the class alone it swallowed every later retry once the paired
-					// event was missing, and even with the attempt added, the FREE-FORM
-					// checkout error is appended after that prefix - so a valid attempt-2
-					// message whose detail happens to read ".../tmp/attempt 1/stale has
-					// uncommitted changes" matched the stale attempt-1 token and the
-					// retry vanished (#1943 f6, twice). The prefix is the only part of
-					// the message this code writes the format for; the tail is data.
-					// A zero attempt identifies nothing and so suppresses nothing -
-					// stating a deferral twice is a smaller fault than hiding a retry.
-					if pendingClass != "" && pendingAttempt > 0 &&
-						event.Kind == blockerDeferredEventKind &&
-						strings.HasPrefix(event.Message, fmt.Sprintf("%s: attempt %d/", pendingClass, pendingAttempt)) {
-						pendingClass = ""
-						pendingAttempt = 0
+					if pending.announcedBy(event) {
+						pending = stuckReason{}
 						continue
 					}
 					fmt.Fprintf(stdout, "%s\t%s\n", event.Kind, event.Message)
@@ -668,8 +650,12 @@ func runJobEventWatch(jobID, home string, poll time.Duration, jsonOutput bool, c
 			// events replay, so they see it. What they genuinely cannot see is a hold
 			// that lives ONLY in the payload, which is #1887's actual case and the
 			// only one this line now speaks for.
+			//
+			// Derive it from THIS poll's job and events. Reading the events again
+			// here found the deferral's event when it landed in between and stated
+			// the same deferral twice (#3349).
 			if _, hasReason := latestReasonEvent(events); !hasReason {
-				if reason := loadStuckReason(store, job); !reason.empty() {
+				if reason := deriveStuckReason(job, db.JobEvent{}, false, nil); !reason.empty() {
 					held = reason
 					line := holdLine(reason)
 					if line != lastHold {
@@ -678,8 +664,7 @@ func runJobEventWatch(jobID, home string, poll time.Duration, jsonOutput bool, c
 						// announced. Re-arming on each CHANGE is what makes a later
 						// retry work: attempt 2 renders its own HOLD and then consumes
 						// its own paired event.
-						pendingClass = reason.Class
-						pendingAttempt = reason.Attempt
+						pending = reason
 						if !jsonOutput {
 							fmt.Fprintln(stdout, line)
 						}
@@ -790,8 +775,10 @@ func runJobTranscriptWatch(jobID, home, requestedLogPath, requestedRuntime strin
 		// AND UNLIKE THE EVENT PATH, THERE IS NO NO-REASON-EVENT GUARD HERE ON
 		// PURPOSE: transcript mode renders LOG LINES, never job events, so a hold
 		// derived from a blocker_deferred event is the only way this operator learns
-		// of it and is not the duplicate the event path had to suppress.
+		// of it and is not the duplicate the event path had to suppress. The same
+		// deferral read first from the payload and then from its event is one hold.
 		lastHold := ""
+		var stated stuckReason
 		return transcript.Follow(context.Background(), logPath, transcript.FollowOptions{
 			PollInterval: poll,
 			Settled: func(ctx context.Context) (bool, error) {
@@ -800,8 +787,8 @@ func runJobTranscriptWatch(jobID, home, requestedLogPath, requestedRuntime strin
 					return false, err
 				}
 				if reason := loadStuckReason(store, current); !reason.empty() {
-					if line := holdLine(reason); line != lastHold {
-						lastHold = line
+					if line := holdLine(reason); line != lastHold && !reason.sameDeferral(stated) {
+						lastHold, stated = line, reason
 						fmt.Fprintln(stdout, line)
 					}
 				}
