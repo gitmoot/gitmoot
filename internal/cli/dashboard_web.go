@@ -765,9 +765,6 @@ func (d *webDataSource) jobAPIEntries(ctx context.Context) ([]dashboardJobAPIEnt
 		out, _, err = d.jobPayloads.loadEntries(ctx, store)
 		return err
 	})
-	if out == nil {
-		out = []dashboardJobAPIEntry{}
-	}
 	return out, err
 }
 

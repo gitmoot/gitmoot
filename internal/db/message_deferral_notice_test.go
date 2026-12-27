@@ -123,6 +123,11 @@ func TestMessageNoTurnNoticeMigrationAndQueryPlan(t *testing.T) {
 		strings.Contains(carriedPlan, "SCAN wake_outbox") {
 		t.Fatalf("listCarriedMessagesSQL plan does not use coalesced_into + full idx_messages_source key:\n%s", carriedPlan)
 	}
+	stampCarriedPlan := explainPlan(t, store, stampCarriedNoTurnNoticeSQL, 1, base.Format(BlockedEpisodeTimeLayout), 1)
+	if !strings.Contains(stampCarriedPlan, "idx_wake_outbox_coalesced_into") ||
+		strings.Contains(stampCarriedPlan, "SCAN wake_outbox") {
+		t.Fatalf("stampCarriedNoTurnNoticeSQL plan does not use coalesced_into index:\n%s", stampCarriedPlan)
+	}
 	sentPlan := explainPlan(t, store, roleSentMessageSinceSQL, "worker")
 	if !strings.Contains(sentPlan, "idx_messages_sender_id") ||
 		!strings.Contains(sentPlan, "SEARCH n USING INTEGER PRIMARY KEY") ||
@@ -172,9 +177,11 @@ func TestMessageNoTurnNoticeMigrationAndQueryPlan(t *testing.T) {
 			t.Fatalf("%s inbox after rollback = %+v, %v; want empty", who, inbox, err)
 		}
 	}
-	var marker string
-	if err := store.db.QueryRowContext(ctx, `SELECT no_turn_notice_at FROM wake_outbox WHERE id = ?`, w1).Scan(&marker); err != nil || marker != "" {
-		t.Fatalf("no_turn_notice_at after rollback = %q, %v; want empty", marker, err)
+	for _, id := range []int64{w1, w2} {
+		var marker string
+		if err := store.db.QueryRowContext(ctx, `SELECT no_turn_notice_at FROM wake_outbox WHERE id = ?`, id).Scan(&marker); err != nil || marker != "" {
+			t.Fatalf("wake %d no_turn_notice_at after rollback = %q, %v; want empty", id, marker, err)
+		}
 	}
 
 	if err := store.SendMessageNoTurnNotice(ctx, MessageNoTurnNotice{
@@ -185,6 +192,13 @@ func TestMessageNoTurnNoticeMigrationAndQueryPlan(t *testing.T) {
 		},
 	}); err != nil {
 		t.Fatal(err)
+	}
+	wantStamp := episode.UTC().Format(BlockedEpisodeTimeLayout)
+	for _, id := range []int64{w1, w2} {
+		var marker string
+		if err := store.db.QueryRowContext(ctx, `SELECT no_turn_notice_at FROM wake_outbox WHERE id = ?`, id).Scan(&marker); err != nil || marker != wantStamp {
+			t.Fatalf("wake %d no_turn_notice_at after commit = %q, %v; want %q", id, marker, err, wantStamp)
+		}
 	}
 	for _, who := range []string{"alice", "bob", "jarvis"} {
 		inbox, err := store.ListMessages(ctx, who, 0, 10)

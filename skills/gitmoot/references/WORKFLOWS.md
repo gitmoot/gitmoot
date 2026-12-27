@@ -764,9 +764,10 @@ changed since before the submission, each sender gets one notice naming its
 message IDs and `[org] held_wake_watcher` gets one copy; a role that has sent a
 message, run `org brief`, or started a dispatch with `--org-role` since its last
 status change is not reported. That repeats only if the agent starts a new turn
-and stalls again, or if a directive nudge is handed over again;
-`gitmoot message show` prints `notification=submitted (no turn seen)` from the
-recorded marker.
+and stalls again, or if a directive nudge is handed over again (the sender is
+told again, the watcher only if no other message is still marked for the same
+stall); `gitmoot message show` prints `notification=submitted (no turn seen)`
+from the recorded marker.
 
 To have a coordinator also hear about every held message, name its role in
 `[org]`:

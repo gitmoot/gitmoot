@@ -4186,11 +4186,14 @@ const maxJobEventIDSQL = `SELECT COALESCE(MAX(id), 0) FROM job_events`
 // It is a sound change cursor for JobIDsWithPendingAdvanceRetry and
 // JobIDsWithPendingCommentRetry specifically, because those two queries read only
 // the (id, kind, job_id) columns of job_events and NOTHING else — no other table,
-// no clock. Production only ever APPENDS to job_events (the sole DELETE is a
-// one-time migration that runs before any tick) and its in-place updates —
-// RefreshLatestAdvanceRetry and the running-job progress refresh — both SET
-// message/created_at only, never id, kind or job_id. So an unmoved maximum id
-// proves those two result sets are unchanged.
+// no clock. Production appends to job_events, performs two in-place updates
+// (RefreshLatestAdvanceRetry and UpsertLatestJobEvent, both setting
+// message/created_at only, never id, kind or job_id), and deletes only
+// superseded repeated-wait tries via DropRepeatedWaitEvents (#3364, which never
+// touches advance_retry/comment_retry and only deletes rows strictly below a
+// newer wait row, so MAX(id) never moves backward; the only other DELETE is a
+// one-time migration before any tick). So an unmoved maximum id still proves
+// those two result sets are unchanged.
 //
 // It is NOT a sound cursor for the delegation/aged/task reclaim candidates: those
 // join jobs and cleanup_obligations and compare against unixepoch('now'), so their
@@ -4204,10 +4207,13 @@ func (s *Store) MaxJobEventID(ctx context.Context) (int64, error) {
 // JobRecordedRuntime returns the runtime recorded on a job's append-only
 // runtime-selection event, or "" when none carries one (#1534).
 //
-// THE POINT IS IMMUTABILITY. job_events has no UPDATE and no DELETE anywhere in
-// this package, so a runtime written here cannot later be edited away. The
-// payload's effective_runtime can: it is a field on a row the engine rewrites
-// for other reasons, and it is simply absent on many jobs.
+// THE POINT IS IMMUTABILITY. Nothing in this package updates job_events.runtime
+// (the only UPDATEs touch message/created_at on progress and advance_retry rows),
+// and the only runtime DELETE (DropRepeatedWaitEvents, #3364) drops superseded
+// repeated-wait tries once a newer wait row exists, never a runtime-selection
+// event from a run that executed. The payload's effective_runtime, by contrast,
+// is a field on a row the engine rewrites for other reasons and is absent on
+// many jobs.
 //
 // It reads the COLUMN and never the message. The message is prose and #1534
 // forbids parsing it, which is why the column exists.
