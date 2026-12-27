@@ -488,6 +488,9 @@ func (e Engine) AdvanceJob(ctx context.Context, jobID string) (retErr error) {
 					Message: held,
 				})
 			}
+			if e.RefreshReviewLevel != nil {
+				e.RefreshReviewLevel(ctx, payload.Repo, payload.PullRequest, payload.HeadSHA, job.ID)
+			}
 			_, err = e.runMergeGate(ctx, reviewer, payload, ref, expectedState)
 			return err
 		}

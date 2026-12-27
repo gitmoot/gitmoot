@@ -120,3 +120,44 @@ func TestPollOnceRetriesAFailedReviewLevelPost3158(t *testing.T) {
 		}
 	}
 }
+
+func TestPollOnceRetriesReviewLevelBeforeEvaluatingMergeGate(t *testing.T) {
+	ctx := context.Background()
+	store := testStore(t)
+	repo := github.Repository{Owner: "gitmoot", Name: "gitmoot"}
+	if err := store.UpsertTask(ctx, db.Task{
+		ID:           "task-7",
+		Title:        "Ready PR",
+		State:        string(workflow.TaskReadyToMerge),
+		RepoFullName: repo.FullName(),
+		Branch:       "task-7",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	seedReviewJob(t, store, repo.FullName(), "review", "head-two", workflow.JobSucceeded, nil)
+	if err := store.RecordReviewLevelStatus(ctx, "review", "HTTP 502"); err != nil {
+		t.Fatal(err)
+	}
+	pull := reviewPull("head-two")
+	client := &fakeGitHub{pulls: []github.PullRequest{pull}, comments: map[int64][]github.IssueComment{7: {}}}
+	var order []string
+	engine := workflow.Engine{
+		Store: store,
+		RetryReviewLevel: func(_ context.Context, _ string, _ int, _ string, _ string) bool {
+			order = append(order, "retry")
+			return true
+		},
+		MergeGate: &fakeWorkflowMergeGate{
+			decision: workflow.MergeDecision{Ready: true},
+			onEvaluate: func(workflow.MergeRequest) {
+				order = append(order, "gate")
+			},
+		},
+	}
+	if err := (Daemon{Repo: repo, Store: store, GitHub: client, Workflow: &engine}).PollOnce(ctx); err != nil {
+		t.Fatalf("PollOnce: %v", err)
+	}
+	if len(order) != 2 || order[0] != "retry" || order[1] != "gate" {
+		t.Fatalf("order = %v; want [retry gate]", order)
+	}
+}

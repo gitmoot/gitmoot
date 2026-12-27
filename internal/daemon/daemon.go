@@ -381,6 +381,14 @@ func (d Daemon) PollOnce(ctx context.Context) error {
 			openBranches[pull.HeadRef] = struct{}{}
 		}
 		openPullNumbers[pull.Number] = struct{}{}
+		// Keyed on repository, number and head only, so a fork's head counts too.
+		// Runs before handleReadyToMergeWorkflow so a retried post is visible to
+		// the merge gate on the same poll.
+		if d.Workflow != nil {
+			if err := d.Workflow.RetryReviewLevelStatus(ctx, d.Repo.FullName(), int(pull.Number), pull.HeadSHA); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
 		if local {
 			changed, err := d.pullRequestChanged(ctx, pull, reviewMemo)
 			if err != nil {
@@ -442,12 +450,6 @@ func (d Daemon) PollOnce(ctx context.Context) error {
 				// its last pending reason would stay visible until the next poll
 				// (#3233). A head still ready costs two local reads.
 				d.ensureMergeGateStatus(ctx, pull)
-			}
-		}
-		// Keyed on repository, number and head only, so a fork's head counts too.
-		if d.Workflow != nil {
-			if err := d.Workflow.RetryReviewLevelStatus(ctx, d.Repo.FullName(), int(pull.Number), pull.HeadSHA); err != nil && firstErr == nil {
-				firstErr = err
 			}
 		}
 		long, recorded := threads[pull.Number]

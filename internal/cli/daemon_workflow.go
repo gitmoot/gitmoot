@@ -95,6 +95,7 @@ func daemonWorkflowEngineForRunner(store *db.Store, gh github.Client, checkout s
 	if strings.TrimSpace(home) != "" {
 		engine.PostReviewLevel = reviewLevelPoster(store, home, reviewLevelCarried)
 		engine.RetryReviewLevel = reviewLevelPoster(store, home, reviewLevelRetried)
+		engine.RefreshReviewLevel = reviewLevelPoster(store, home, reviewLevelSettled)
 		engine.CarriedStatus = daemonCarriedStatusMemo(store)
 		engine.CleanupRetention = func() (time.Duration, error) {
 			return config.LoadDelegationWorktreeTTL(config.Paths{ConfigFile: filepath.Join(home, "config.toml")})
