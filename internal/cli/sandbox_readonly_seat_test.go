@@ -265,6 +265,7 @@ func TestReadOnlyRuntimeStateSurvivesRepairDeliveries(t *testing.T) {
 }
 
 func TestWorkerReadOnlyRuntimeStateSurvivesMailboxRepair(t *testing.T) {
+	hideSeatStagingSources(t)
 	ctx := context.Background()
 	store, home := blockerE2EHome(t)
 	checkout := readonlyWorktreeGitCheckout(t, "owner/repo")
@@ -304,6 +305,7 @@ func TestWorkerReadOnlyRuntimeStateSurvivesMailboxRepair(t *testing.T) {
 }
 
 func TestWorkerReadOnlyCleanupRemovesRenamedRuntimeState(t *testing.T) {
+	hideSeatStagingSources(t)
 	ctx := context.Background()
 	store, home := blockerE2EHome(t)
 	checkout := readonlyWorktreeGitCheckout(t, "owner/repo")

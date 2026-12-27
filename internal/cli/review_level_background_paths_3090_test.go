@@ -87,6 +87,7 @@ func TestReviewLevelRefusesAFileListFromAnotherHead(t *testing.T) {
 			judge := &reviewLevelCountingJudge{}
 			stubReviewLevel(t, gh, judge)
 			home := t.TempDir()
+			seedEmptyStore(t, home)
 			writeReviewLevelConfig(t, home, backgroundDocsConfig)
 			var stdout, stderr bytes.Buffer
 			if code := Run([]string{"review", "level", "--repo", "jerryfane/joltra", "--pr", "7", "--home", home}, &stdout, &stderr); code == 0 {

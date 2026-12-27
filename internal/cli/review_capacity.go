@@ -229,6 +229,13 @@ func recordReviewCapacity(paths config.Paths, jobID, repo, head, phase, detail s
 // No global slot is introduced: existing scheduler/provider limits still govern
 // concurrency. The caller must stop the monitor only after owned cleanup returns.
 func startReviewCapacityMonitor(ctx context.Context, store *db.Store, paths config.Paths, repo, head, jobID string, sourceOnly bool, generation *int64, checkouts ...string) (context.Context, func() error, error) {
+	return startReviewCapacityMonitorWithInterval(ctx, store, paths, repo, head, jobID, sourceOnly, generation, reviewCapacityInterval, checkouts...)
+}
+
+func startReviewCapacityMonitorWithInterval(ctx context.Context, store *db.Store, paths config.Paths, repo, head, jobID string, sourceOnly bool, generation *int64, interval time.Duration, checkouts ...string) (context.Context, func() error, error) {
+	if interval <= 0 {
+		interval = reviewCapacityInterval
+	}
 	cfg, err := config.LoadJanitorCapacity(paths)
 	if err != nil {
 		return nil, nil, err
@@ -308,7 +315,7 @@ func startReviewCapacityMonitor(ctx context.Context, store *db.Store, paths conf
 	stop := make(chan struct{})
 	done := make(chan error, 1)
 	go func() {
-		ticker := time.NewTicker(reviewCapacityInterval)
+		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 		last := first
 		for {

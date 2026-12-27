@@ -32,6 +32,7 @@ func TestReviewLevelStatusHoldsAnL3HeadUntilATestedApproval2908(t *testing.T) {
 	gh := &reviewLevelFakeGitHub{files: []github.PullRequestFile{{Filename: "README.md", Patch: "+typo"}}}
 	stubReviewLevel(t, gh, &reviewLevelCountingJudge{})
 	home := t.TempDir()
+	seedEmptyStore(t, home)
 
 	var stdout, stderr bytes.Buffer
 	if code := Run([]string{"review", "level", "--home", home, "--repo", "gitmoot/gitmoot", "--pr", "7"}, &stdout, &stderr); code != 0 {
@@ -130,7 +131,9 @@ func TestReviewLevelStatusKeepsTheFoldMarker2925(t *testing.T) {
 		{"raw approval keeps its format", "approved", "; approved by " + longID[:40], nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if err := withStore(t.TempDir(), func(store *db.Store) error {
+			storeHome := t.TempDir()
+			seedEmptyStore(t, storeHome)
+			if err := withStore(storeHome, func(store *db.Store) error {
 				payload := workflow.JobPayload{Repo: "gitmoot/gitmoot", PullRequest: 7, HeadSHA: head,
 					Result: &workflow.AgentResult{Decision: tc.decision, Severity: "P2", TestsRun: []string{"go test ./..."}, RoundCap: tc.roundCap}}
 				encoded, err := json.Marshal(payload)
@@ -177,7 +180,9 @@ func TestReviewLevelStatusNamesACarriedApproval2977(t *testing.T) {
 	home := t.TempDir()
 	writeCarryOptIn(t, home, "gitmoot/gitmoot", true)
 	decision := reviewlevel.Decision{Level: reviewlevel.LevelRequired, HeadSHA: merged}
-	if err := withStore(t.TempDir(), func(store *db.Store) error {
+	storeHome := t.TempDir()
+	seedEmptyStore(t, storeHome)
+	if err := withStore(storeHome, func(store *db.Store) error {
 		encoded, err := json.Marshal(workflow.JobPayload{Repo: "gitmoot/gitmoot", PullRequest: 7, HeadSHA: approved,
 			Result: &workflow.AgentResult{Decision: "approved", TestsRun: []string{"go test ./..."}}})
 		if err != nil {
@@ -216,7 +221,9 @@ func TestReviewLevelStatusKeepsTheFoldOnACarriedApproval2977(t *testing.T) {
 	home := t.TempDir()
 	writeCarryOptIn(t, home, "gitmoot/gitmoot", true)
 	decision := reviewlevel.Decision{Level: reviewlevel.LevelRequired, HeadSHA: merged}
-	if err := withStore(t.TempDir(), func(store *db.Store) error {
+	storeHome := t.TempDir()
+	seedEmptyStore(t, storeHome)
+	if err := withStore(storeHome, func(store *db.Store) error {
 		encoded, err := json.Marshal(workflow.JobPayload{Repo: "gitmoot/gitmoot", PullRequest: 7, HeadSHA: approved,
 			Result: &workflow.AgentResult{Decision: "changes_requested", Severity: "P2", Summary: "deferred", TestsRun: []string{"go test ./..."},
 				// Round-cap fold (#2925): no open finding still blocks.
@@ -250,6 +257,7 @@ func TestReviewLevelPosterReportsAFailedFirstPostAtANewHead2977(t *testing.T) {
 	gh := &reviewLevelFakeGitHub{files: []github.PullRequestFile{{Filename: "README.md", Patch: "+typo"}}}
 	stubReviewLevel(t, gh, &reviewLevelCountingJudge{})
 	home := t.TempDir()
+	seedEmptyStore(t, home)
 	var stdout, stderr bytes.Buffer
 	if code := Run([]string{"review", "level", "--home", home, "--repo", "gitmoot/gitmoot", "--pr", "7"}, &stdout, &stderr); code != 0 {
 		t.Fatalf("review level exit %d: %s", code, stderr.String())
@@ -322,6 +330,7 @@ func TestPullRequestRetargetedReadsTheEventLog2979(t *testing.T) {
 func TestReviewLevelSharedHeadJudgesTheShownPullRequest2908(t *testing.T) {
 	ctx := context.Background()
 	home := t.TempDir()
+	seedEmptyStore(t, home)
 	now := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
 	for pr, level := range map[int]string{8: reviewlevel.LevelRequired, 9: reviewlevel.LevelBackground} {
 		if err := appendReviewLevelLog(home, "jerryfane/auto-agent", pr, reviewlevel.Decision{HeadSHA: lowRiskCLIHead, Level: level, Source: "jev"}, now); err != nil {
@@ -376,6 +385,7 @@ func TestFailedReviewLevelStatusPostIsRetried3158(t *testing.T) {
 			gh := &reviewLevelFakeGitHub{files: []github.PullRequestFile{{Filename: "README.md", Patch: "+typo"}}}
 			stubReviewLevel(t, gh, &reviewLevelCountingJudge{})
 			home := t.TempDir()
+			seedEmptyStore(t, home)
 			var stdout, stderr bytes.Buffer
 			gh.heads = map[int64]string{7: strings.Repeat("a", 40)}
 			paths, err := pathsFromFlag(home)
@@ -450,6 +460,7 @@ func TestRetriedStatusOfAnUnclassifiedPullRequestPostsNothing3158(t *testing.T) 
 	gh := &reviewLevelFakeGitHub{files: []github.PullRequestFile{{Filename: "README.md", Patch: "+typo"}}}
 	stubReviewLevel(t, gh, &reviewLevelCountingJudge{})
 	home := t.TempDir()
+	seedEmptyStore(t, home)
 	if err := withStore(home, func(store *db.Store) error {
 		paths, err := pathsFromFlag(home)
 		if err != nil {
@@ -485,6 +496,7 @@ func TestCarriedHeadWithoutRecordedLevelGetsItsStatus2992(t *testing.T) {
 	gh := &reviewLevelFakeGitHub{files: []github.PullRequestFile{{Filename: "README.md", Patch: "+typo"}}}
 	stubReviewLevel(t, gh, &reviewLevelCountingJudge{})
 	home := t.TempDir()
+	seedEmptyStore(t, home)
 	if err := withStore(home, func(store *db.Store) error {
 		paths, err := pathsFromFlag(home)
 		if err != nil {

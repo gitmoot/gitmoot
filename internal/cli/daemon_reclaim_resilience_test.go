@@ -974,9 +974,10 @@ func TestDeferDelegationCleanupContentionKeepsRetryBudget(t *testing.T) {
 			worker := defaultJobWorker(store, io.Discard, home)
 			worker.WorkflowFactory = func(string) workflow.Engine {
 				engine := reclaimFixtureEngine(worker, checkout, manager)
-				// Keep retry scheduling deterministic without sleeping for backoff.
-				// The production checkout lock still uses its real bounded wait.
+				// Keep retry scheduling and lock contention wait deterministic
+				// without sleeping for 2 minutes per subtest.
 				engine.Now = func() time.Time { return logicalNow }
+				engine.CheckoutLockWait = 20 * time.Millisecond
 				return engine
 			}
 			resourceID := db.CleanupObligationResourceID(jobID, path)

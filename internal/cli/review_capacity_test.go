@@ -265,10 +265,11 @@ func runLowSpaceMonitorScenario(t *testing.T, trigger, wantReason string) {
 		}
 		return diskFilesystemUsage{TotalBytes: 500_000_000_000, FreeBytes: free.Load()}, nil
 	})
+	const monitorInterval = 25 * time.Millisecond
 	previous := runJanitorStatus
 	var janitorDown, janitorStale atomic.Bool
 	var validity atomic.Int64
-	validity.Store(int64(6 * time.Second))
+	validity.Store(int64(600 * time.Millisecond))
 	var policy atomic.Value
 	policy.Store(janitorTestPolicyHash)
 	runJanitorStatus = func(context.Context, string, time.Duration) ([]byte, error) {
@@ -288,6 +289,7 @@ func runLowSpaceMonitorScenario(t *testing.T, trigger, wantReason string) {
 	t.Cleanup(func() { runJanitorStatus = previous })
 	runner := &reviewCapacityBlockingRunner{started: make(chan struct{})}
 	worker := defaultJobWorker(store, io.Discard, home)
+	worker.ReviewCapacityInterval = monitorInterval
 	worker.ExecutionBackendFactory = nil
 	worker.AdapterFactory = func(_ runtime.Agent, checkout string) (workflow.DeliveryAdapter, error) {
 		return runtime.ShellAdapter{Dir: checkout, Runner: runner}, nil
@@ -318,7 +320,7 @@ func runLowSpaceMonitorScenario(t *testing.T, trigger, wantReason string) {
 		case <-finished:
 			events, _ := store.ListJobEvents(ctx, job.ID)
 			t.Fatalf("running local review was stopped at %d free bytes (%s): %v events=%+v", phase.bytes, phase.state, runErr, events)
-		case <-time.After(2*reviewCapacityInterval + time.Second):
+		case <-time.After(2*monitorInterval + 25*time.Millisecond):
 		}
 	}
 	// Failed or unknown evidence: fail closed, and say why.
@@ -332,7 +334,7 @@ func runLowSpaceMonitorScenario(t *testing.T, trigger, wantReason string) {
 		free.Store(15_000_000_000)
 		state.Store("cleanup_needed")
 		validity.Store(int64(2 * time.Minute))
-		time.Sleep(2*reviewCapacityInterval + time.Second)
+		time.Sleep(2*monitorInterval + 25*time.Millisecond)
 		policy.Store(strings.Repeat("0", len(janitorTestPolicyHash)))
 	case "janitor_sample_stale_above_floor":
 		free.Store(15_000_000_000)
@@ -342,7 +344,7 @@ func runLowSpaceMonitorScenario(t *testing.T, trigger, wantReason string) {
 		case <-finished:
 			events, _ := store.ListJobEvents(ctx, job.ID)
 			t.Fatalf("a stale Janitor sample stopped the review above the local floor: %v events=%+v", runErr, events)
-		case <-time.After(time.Duration(validity.Load()) + 3*reviewCapacityInterval + time.Second):
+		case <-time.After(time.Duration(validity.Load()) + 3*monitorInterval + 25*time.Millisecond):
 		}
 		requireLocalGuardLogged(t, paths, "janitor capacity sample is stale", 15_000_000_000)
 		broken.Store(true)
@@ -354,7 +356,7 @@ func runLowSpaceMonitorScenario(t *testing.T, trigger, wantReason string) {
 		case <-finished:
 			events, _ := store.ListJobEvents(ctx, job.ID)
 			t.Fatalf("a Janitor that did not answer stopped the review above the local floor: %v events=%+v", runErr, events)
-		case <-time.After(time.Duration(validity.Load()) + 3*reviewCapacityInterval + time.Second):
+		case <-time.After(time.Duration(validity.Load()) + 3*monitorInterval + 25*time.Millisecond):
 		}
 		requireLocalGuardLogged(t, paths, "janitor status unavailable", 15_000_000_000)
 		if trigger == "janitor_unavailable_above_floor" {
@@ -364,24 +366,27 @@ func runLowSpaceMonitorScenario(t *testing.T, trigger, wantReason string) {
 			janitorDown.Store(false)
 		}
 	case "statfs_failed_while_cleanup_locked":
-		// Destructive cleanup holds the lifecycle lock exclusively for longer
-		// than the old 10s cancel wait.
+		// Destructive cleanup holds the lifecycle lock exclusively; the cancel
+		// wait budget must exceed the old 10s wait and block until release.
+		if reviewCapacityCancelLockWait <= 10*time.Second {
+			t.Fatalf("reviewCapacityCancelLockWait = %s, want > 10s", reviewCapacityCancelLockWait)
+		}
 		_, releaseLock, err := store.AcquireCleanupLifecycle(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
 		broken.Store(true)
-		time.Sleep(12 * time.Second)
+		time.Sleep(8 * monitorInterval)
 		releaseLock()
 	case "janitor_read_failed":
 		janitorDown.Store(true)
-		time.Sleep(reviewCapacityInterval + reviewCapacityInterval/2)
+		time.Sleep(monitorInterval + monitorInterval/2)
 		janitorDown.Store(false)
 		select {
 		case <-finished:
 			events, _ := store.ListJobEvents(ctx, job.ID)
 			t.Fatalf("one failed Janitor read stopped the review while its last sample was fresh: %v events=%+v", runErr, events)
-		case <-time.After(2*reviewCapacityInterval + time.Second):
+		case <-time.After(2*monitorInterval + 25*time.Millisecond):
 		}
 		janitorDown.Store(true)
 	default:

@@ -112,7 +112,7 @@ func (e Engine) applyProducerCleanup(ctx context.Context, jobID, resourceID, tok
 		result.Decision = decision.refuse("eligibility_changed")
 		return result, nil
 	}
-	releaseCheckout, _, err := acquireCheckoutMutationLockWithWait(ctx, e.Store, e.DelegationCheckout, "producer-cleanup:"+jobID, time.Now().UTC())
+	releaseCheckout, _, err := e.acquireCheckoutLock(ctx, e.DelegationCheckout, "producer-cleanup:"+jobID)
 	if err != nil {
 		return result, err
 	}

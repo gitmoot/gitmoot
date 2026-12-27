@@ -147,7 +147,7 @@ func (e Engine) lockOwnerCheckout(ctx context.Context, owner, held, ownerID stri
 	if ownerKey == heldKey {
 		return func(context.Context) error { return nil }, nil
 	}
-	release, _, err := acquireCheckoutMutationLockWithWait(ctx, e.Store, owner, ownerID, time.Now().UTC())
+	release, _, err := e.acquireCheckoutLock(ctx, owner, ownerID)
 	return release, err
 }
 
@@ -329,7 +329,7 @@ func (e Engine) DisposeCleanupTrash(ctx context.Context, record db.PendingCleanu
 	}
 	// The move holds this lock too, so from here on no move to this name is in
 	// flight: what is at the path now is all there will be.
-	release, _, err := acquireCheckoutMutationLockWithWait(ctx, e.Store, owner, "cleanup-trash:"+job.ID, time.Now().UTC())
+	release, _, err := e.acquireCheckoutLock(ctx, owner, "cleanup-trash:"+job.ID)
 	if err != nil {
 		return err
 	}

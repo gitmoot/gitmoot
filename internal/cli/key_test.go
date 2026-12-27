@@ -158,6 +158,7 @@ func TestKeyConfigureRejectsUnsafeProxyMetadata(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			home := t.TempDir()
+			seedEmptyStore(t, home)
 			writeDefaultKeychain(t, home, "PROXY=proxy-"+keychainSentinel+"\n")
 			if code, out, errOut := runKeyTestCommand(t, "key", "add", "PROXY", "--mode", "proxied", "--home", home); code != 0 {
 				t.Fatalf("key add code=%d out=%q err=%q", code, out, errOut)
@@ -173,6 +174,7 @@ func TestKeyConfigureRejectsUnsafeProxyMetadata(t *testing.T) {
 	}
 
 	home := t.TempDir()
+	seedEmptyStore(t, home)
 	writeDefaultKeychain(t, home, "INJECTED="+keychainSentinel+"\n")
 	if err := withStore(home, func(store *db.Store) error {
 		return store.ExecForTest(context.Background(), `INSERT INTO keychain_keys(name, mode) VALUES ('INJECTED', 'injected')`)

@@ -342,6 +342,7 @@ func TestReadOnlySeatFallsBackToCacheRootTempWithoutAShortWritableParent(t *test
 		t.Fatal(err)
 	}
 	readOnlySeatOmpBrokerEnv(t)
+	hideSeatStagingSources(t)
 	t.Setenv("TMPDIR", "/sys")
 	agent := runtime.Agent{
 		Runtime:        runtime.OmpRuntime,

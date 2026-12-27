@@ -178,6 +178,15 @@ func acquireCheckoutMutationLockWithWait(ctx context.Context, store *db.Store, c
 	return acquireCheckoutMutationLockWithWaitBudget(ctx, store, checkoutPath, ownerID, now, checkoutMutationWaitTimeout, checkoutMutationWaitBackoff)
 }
 
+func (e Engine) acquireCheckoutLock(ctx context.Context, checkoutPath, ownerID string) (func(context.Context) error, string, error) {
+	wait := e.CheckoutLockWait
+	if wait <= 0 {
+		wait = checkoutMutationWaitTimeout
+	}
+	backoff := min(checkoutMutationWaitBackoff, wait)
+	return acquireCheckoutMutationLockWithWaitBudget(ctx, e.Store, checkoutPath, ownerID, time.Now().UTC(), wait, backoff)
+}
+
 func acquireCheckoutMutationLockWithWaitBudget(ctx context.Context, store *db.Store, checkoutPath string, ownerID string, now time.Time, waitBudget time.Duration, backoff time.Duration) (func(context.Context) error, string, error) {
 	release, key, err := acquireCheckoutMutationLock(ctx, store, checkoutPath, ownerID, now)
 	if err == nil {

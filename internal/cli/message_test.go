@@ -53,6 +53,7 @@ scope=["gitmoot/implementation"]
 	if err := os.WriteFile(paths.ConfigFile, []byte(body), 0600); err != nil {
 		t.Fatal(err)
 	}
+	seedEmptyStore(t, home)
 	return home
 }
 

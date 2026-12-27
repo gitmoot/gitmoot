@@ -88,7 +88,10 @@ type jobWorker struct {
 	WorkflowFactory   func(string) workflow.Engine
 	// ReclaimJobLookup is a test seam for candidate-local GetJob failures. The
 	// production path is always Store.GetJob.
-	ReclaimJobLookup func(context.Context, string) (db.Job, error)
+	// ReviewCapacityInterval overrides the capacity monitor poll cadence. Zero
+	// uses the production default (reviewCapacityInterval).
+	ReviewCapacityInterval time.Duration
+	ReclaimJobLookup       func(context.Context, string) (db.Job, error)
 	// beforeDeliveryDiagnosticsWrite fires inside recordDeliveryFailureDiagnostics
 	// between the lifecycle read and the generation-conditioned payload write —
 	// i.e. inside the window the compare-and-swap exists to close. It is the only
@@ -591,7 +594,7 @@ func (w jobWorker) run(ctx context.Context, job db.Job) (returnErr error) {
 		if pathsErr != nil {
 			return pathsErr
 		}
-		runCtx, stop, admissionErr := startReviewCapacityMonitor(ctx, w.Store, paths, payload.Repo, payload.HeadSHA, job.ID, sourceOnly, &job.LifecycleGeneration, payload.WorktreePath)
+		runCtx, stop, admissionErr := startReviewCapacityMonitorWithInterval(ctx, w.Store, paths, payload.Repo, payload.HeadSHA, job.ID, sourceOnly, &job.LifecycleGeneration, w.ReviewCapacityInterval, payload.WorktreePath)
 		if admissionErr != nil {
 			return w.Store.AddJobEventIfAbsent(ctx, db.JobEvent{
 				JobID: job.ID, Kind: janitorPressureHeldEventKind,
