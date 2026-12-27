@@ -369,7 +369,8 @@ func forgeReadRetryable(err error) bool {
 // set to remote, and reviews with no backend of their own that this pass
 // switches to remote while the [remote_exec] cost cap has room. A switched
 // review also requires green current-head CI at remote admission
-// (PolicyRoutedReview), and any refusal of its remote run puts it back to
+// (PolicyRoutedReview, except a post-merge review of a merged pull request),
+// and any refusal of its remote run puts it back to
 // waiting locally (undoDiskGuardRoute) instead of failing it. An explicit local
 // backend is respected, and a review is switched at most once - except that a
 // refusal for still-pending CI only holds it until blocker_retry_at, after

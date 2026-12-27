@@ -32,6 +32,7 @@ func TestPostMergeReviewDoesNotWaitForChecks3279(t *testing.T) {
 		"policy, still open":               {policy: true, postMerge: true, checks: red},
 		"policy, asked as a normal review": {policy: true, merged: true, checks: red},
 		"policy, repository requires CI":   {policy: true, postMerge: true, merged: true, route: "remote_require_ci_green = true\n", checks: red},
+		"policy, that rule unreadable":     {policy: true, postMerge: true, merged: true, route: "remote_require_ci_green = \"maybe\"\n", checks: red},
 		"merged, no checks":                {postMerge: true, merged: true, provisions: 1},
 		"asked post-merge but still open":  {postMerge: true, checks: red},
 		"merged, asked as a normal review": {merged: true, checks: red},

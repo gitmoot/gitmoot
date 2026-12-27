@@ -210,8 +210,9 @@ admission gates: a review whose pull request moved past its head is still
 held, and the CI policy is unchanged (policy-routed reviews wait for green
 CI; a disk-guard-routed review is held on red or pending CI, retried every 2
 minutes up to `checks_wait_max` like a checks-routed one, but runs when the
-repository has no CI at all, unless `remote_require_ci_green` is set; an
-explicit `--exec-backend remote` review waits only under
+repository has no CI at all, unless `remote_require_ci_green` is set; a
+`--post-merge` review of a merged pull request and an explicit
+`--exec-backend remote` review wait only under
 `remote_require_ci_green`). A review that names a provider, E2B included,
 keeps it, and a checks route to another provider refuses it; a repository's
 checks route wins at dispatch; and reviews carrying `--related-pr` trees or an
