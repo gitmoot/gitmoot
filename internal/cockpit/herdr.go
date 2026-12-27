@@ -165,22 +165,48 @@ func (a registeredAgent) localInPane() bool {
 		(len(a.Archived) == 0 || string(a.Archived) == "null")
 }
 
-// savedMachine is one entry of `herdr machine list --json`.
-type savedMachine struct {
+// SavedMachine is one entry of `herdr machine list --json`.
+type SavedMachine struct {
 	ID    string `json:"id"`
 	Label string `json:"label"`
 }
 
-func (c herdrClient) savedMachines(ctx context.Context) ([]savedMachine, error) {
+// ParseSavedMachines parses the JSON output of `herdr machine list --json`.
+func ParseSavedMachines(raw []byte) ([]SavedMachine, error) {
+	var machines []SavedMachine
+	if err := json.Unmarshal(raw, &machines); err != nil {
+		return nil, fmt.Errorf("parse machine list: %w", err)
+	}
+	return machines, nil
+}
+
+// ResolveSavedMachineID resolves a remote binding's machine reference (saved
+// machine id or label) to its unique saved machine id. Unknown or ambiguous
+// references return "", false.
+func ResolveSavedMachineID(machines []SavedMachine, ref string) (string, bool) {
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		return "", false
+	}
+	machineID := ""
+	for _, m := range machines {
+		if m.ID == "" || (m.ID != ref && m.Label != ref) {
+			continue
+		}
+		if machineID != "" && machineID != m.ID {
+			return "", false
+		}
+		machineID = m.ID
+	}
+	return machineID, machineID != ""
+}
+
+func (c herdrClient) savedMachines(ctx context.Context) ([]SavedMachine, error) {
 	out, err := c.run(ctx, "machine", "list", "--json")
 	if err != nil {
 		return nil, err
 	}
-	var machines []savedMachine
-	if err := json.Unmarshal([]byte(out), &machines); err != nil {
-		return nil, fmt.Errorf("parse machine list: %w", err)
-	}
-	return machines, nil
+	return ParseSavedMachines([]byte(out))
 }
 
 // RemoteBinding splits an "agent:<machine>/<name>" binding: a role bound to an
@@ -203,22 +229,13 @@ func RemoteBinding(binding string) (machine, name string, ok bool) {
 // live remote agent Herdr lists for that saved machine under that name. The
 // machine reference must name exactly one saved machine, by id or by label;
 // anything ambiguous, archived or missing does not resolve.
-func remoteAgentForBinding(agents []registeredAgent, machines []savedMachine, binding string) (*registeredAgent, bool) {
+func remoteAgentForBinding(agents []registeredAgent, machines []SavedMachine, binding string) (*registeredAgent, bool) {
 	ref, name, ok := RemoteBinding(binding)
 	if !ok {
 		return nil, false
 	}
-	machineID := ""
-	for _, m := range machines {
-		if m.ID == "" || (m.ID != ref && m.Label != ref) {
-			continue
-		}
-		if machineID != "" && machineID != m.ID {
-			return nil, false
-		}
-		machineID = m.ID
-	}
-	if machineID == "" {
+	machineID, ok := ResolveSavedMachineID(machines, ref)
+	if !ok {
 		return nil, false
 	}
 	var resolved *registeredAgent

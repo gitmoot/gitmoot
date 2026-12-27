@@ -45,10 +45,15 @@ type blockedRoleWakeDependencies struct {
 	eventSink    func(context.Context, *db.Store, string) (events.Sink, error)
 	roster       func(context.Context, *db.Store, config.OrgConfig) orgRoster
 	// archiveList overrides the `herdr agent list` read for the #1635
-	// archived-seat mirror refresh; nil means the real herdr binary.
-	archiveList  func(context.Context) ([]byte, error)
-	directives   directiveTTLDependencies
-	awaitedFacts awaitedFactTTLDependencies
+	// archived-seat mirror refresh; nil skips the refresh (production defaults
+	// wire defaultHerdrAgentList).
+	archiveList func(context.Context) ([]byte, error)
+	// archiveMachineList overrides `herdr machine list --json` used lazily to
+	// resolve remote machine-label bindings during archive refresh; nil skips
+	// machine-list lookup (production defaults wire defaultHerdrMachineList).
+	archiveMachineList func(context.Context) ([]byte, error)
+	directives         directiveTTLDependencies
+	awaitedFacts       awaitedFactTTLDependencies
 }
 
 type awaitedFactTTLDependencies struct {
@@ -94,10 +99,11 @@ func (d directiveTTLDependencies) livePresence(ctx context.Context, store *db.St
 
 func defaultBlockedRoleWakeDependencies() blockedRoleWakeDependencies {
 	return blockedRoleWakeDependencies{
-		availability: cockpit.New(cockpit.Options{HerdrBin: "herdr"}),
-		provider:     cockpit.NewHerdrOrgProvider,
-		eventSink:    enabledBlockedSinceEventSink,
-		archiveList:  defaultHerdrAgentList,
+		availability:       cockpit.New(cockpit.Options{HerdrBin: "herdr"}),
+		provider:           cockpit.NewHerdrOrgProvider,
+		eventSink:          enabledBlockedSinceEventSink,
+		archiveList:        defaultHerdrAgentList,
+		archiveMachineList: defaultHerdrMachineList,
 	}
 }
 
@@ -471,7 +477,7 @@ func runBlockedRoleWakeOnce(ctx context.Context, store *db.Store, home string, s
 	// predates the refresh by design: a one-minute-old observation is inside
 	// the mirror's freshness model, and re-loading here would let a mid-tick
 	// transition split the lane's view of the fleet.
-	refreshOrgArchiveMirror(ctx, store, stdout, now.UTC(), orgConfig, deps.archiveList)
+	refreshOrgArchiveMirror(ctx, store, stdout, now.UTC(), orgConfig, deps.archiveList, deps.archiveMachineList)
 	if deps.provider == nil {
 		writeLine(stdout, "blocked_since role loop: nil org presence provider factory; skipped")
 		return

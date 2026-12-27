@@ -65,7 +65,7 @@ func TestRemoteBinding(t *testing.T) {
 }
 
 func TestRemoteAgentForBindingFailsClosed(t *testing.T) {
-	machines := []savedMachine{{ID: studioID, Label: "jerrys-mac-studio"}, {ID: h2ID, Label: "hetzner2"}}
+	machines := []SavedMachine{{ID: studioID, Label: "jerrys-mac-studio"}, {ID: h2ID, Label: "hetzner2"}}
 	agent := func(machine, name string) registeredAgent {
 		return registeredAgent{Name: machine + "/" + name, PaneID: machine + "/w1:p9", MachineID: machine}
 	}
@@ -99,7 +99,7 @@ func TestRemoteAgentForBindingFailsClosed(t *testing.T) {
 		}
 	}
 	// A label two saved machines share names neither, even when both have the agent.
-	twinMachines := append(machines, savedMachine{ID: "other", Label: "jerrys-mac-studio"})
+	twinMachines := append(machines, SavedMachine{ID: "other", Label: "jerrys-mac-studio"})
 	withTwin := append(append([]registeredAgent{}, live...), agent("other", "mac-studio"))
 	if got, ok := remoteAgentForBinding(withTwin, twinMachines, "agent:jerrys-mac-studio/mac-studio"); ok {
 		t.Errorf("ambiguous machine label resolved to %+v", got)
