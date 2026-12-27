@@ -189,6 +189,38 @@ func TestDesignNoteWritesBoundTheirLockWaitByTheDeadline(t *testing.T) {
 	}
 }
 
+// Review of #3406: a ctx that ends while the busy wait is being turned off
+// must not hand the pool a connection without its normal wait. The ctx is
+// already over here, which is the same as ending in that moment.
+func TestWithoutBusyWaitIgnoresCancellationOfItsOwnStatements(t *testing.T) {
+	store, err := openCachedTestStore(t, filepath.Join(t.TempDir(), "gitmoot.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	conn, err := store.db.Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	busyTimeout := func() (millis int) {
+		t.Helper()
+		if err := conn.QueryRowContext(t.Context(), `PRAGMA busy_timeout`).Scan(&millis); err != nil {
+			t.Fatal(err)
+		}
+		return millis
+	}
+	ended, cancel := context.WithCancel(t.Context())
+	cancel()
+	during := -1
+	if err := withoutBusyWait(ended, conn, func() error { during = busyTimeout(); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if after := busyTimeout(); during != 0 || after != sqliteBusyTimeoutMillis {
+		t.Fatalf("busy_timeout = %d during and %d after, want 0 and %d", during, after, sqliteBusyTimeoutMillis)
+	}
+}
+
 // #2559 review round 3, finding 1: the busy wait is sized from the time left
 // AFTER the store's single pooled connection is acquired. Here another caller
 // holds that connection for most of the budget while an external writer holds

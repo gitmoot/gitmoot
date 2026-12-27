@@ -3,7 +3,6 @@ package db
 import (
 	"context"
 	"database/sql"
-	"database/sql/driver"
 	"errors"
 	"fmt"
 	"strings"
@@ -112,17 +111,20 @@ const designNoteWriteFloor = 10 * time.Millisecond
 //
 // A context does NOT shorten a contended write on its own: the driver ignores
 // cancellation while it backs off for busy_timeout (15s here), see
-// TestShortCallerBudgetDiscardsAWriteItAlreadyWon. So, like
-// CheckpointWALTruncate, the write takes a dedicated connection and lowers
-// that connection's busy_timeout to the time left before the deadline for the
-// duration, then restores it; a connection whose restore fails is discarded so
-// database/sql reopens it from the DSN with the normal pragmas. A ctx with no
-// deadline keeps the store's normal wait.
+// TestShortCallerBudgetDiscardsAWriteItAlreadyWon. A busy_timeout set to the
+// time left does not hold the deadline either: SQLite adds up the sleeps it
+// ASKED for, not the time that passed, so on a host whose sleeps run long a
+// 200ms wait took 850ms (#3361). So, like CheckpointWALTruncate, the write
+// takes a dedicated connection and turns SQLite's own wait off for the
+// duration; retryBusyWrite repeats the refused transaction until ctx's
+// deadline by the clock. A ctx with no deadline keeps the store's normal wait.
 //
-// The budget is measured AFTER the connection is acquired: the pool holds one
-// connection, so waiting for it can consume most of the deadline, and a busy
-// wait sized before that wait would overrun the deadline by it (#2559 review
-// round 3). With less than designNoteWriteFloor left, nothing is attempted.
+// fn may run several times, each time in a new transaction after the previous
+// one was rolled back, so it must not have effects outside its transaction.
+//
+// The pool holds one connection, so waiting for it can consume most of the
+// deadline (#2559 review round 3). With less than designNoteWriteFloor left,
+// nothing is attempted.
 func (s *Store) designNoteWrite(ctx context.Context, fn func(*sql.Tx) error) error {
 	deadline, bounded := ctx.Deadline()
 	if !bounded {
@@ -144,33 +146,25 @@ func (s *Store) designNoteWrite(ctx context.Context, fn func(*sql.Tx) error) err
 		return err
 	}
 	defer conn.Close()
-	remaining := time.Until(deadline)
-	if remaining < designNoteWriteFloor {
+	if time.Until(deadline) < designNoteWriteFloor {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		return context.DeadlineExceeded
 	}
-	waitMillis := (remaining + time.Millisecond - 1) / time.Millisecond
-	if _, err := conn.ExecContext(ctx, fmt.Sprintf(`PRAGMA busy_timeout=%d`, waitMillis)); err != nil {
-		return fmt.Errorf("bound busy wait: %w", err)
-	}
-	writeErr := func() error {
-		tx, err := conn.BeginTx(ctx, nil)
-		if err != nil {
-			return err
-		}
-		defer tx.Rollback()
-		if err := fn(tx); err != nil {
-			return err
-		}
-		return tx.Commit()
-	}()
-	if _, err := conn.ExecContext(context.WithoutCancel(ctx), fmt.Sprintf(`PRAGMA busy_timeout=%d`, sqliteBusyTimeoutMillis)); err != nil {
-		_ = conn.Raw(func(any) error { return driver.ErrBadConn })
-		return errors.Join(writeErr, fmt.Errorf("restore busy timeout (connection discarded): %w", err))
-	}
-	return writeErr
+	return withoutBusyWait(ctx, conn, func() error {
+		return retryBusyWrite(ctx, func() error {
+			tx, err := conn.BeginTx(ctx, nil)
+			if err != nil {
+				return err
+			}
+			defer tx.Rollback()
+			if err := fn(tx); err != nil {
+				return err
+			}
+			return tx.Commit()
+		})
+	})
 }
 
 // RecordDesignNoteFilings writes the rows in one transaction, so a pull

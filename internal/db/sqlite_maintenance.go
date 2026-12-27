@@ -2,7 +2,9 @@ package db
 
 import (
 	"context"
+	"database/sql"
 	"database/sql/driver"
+	"errors"
 	"fmt"
 )
 
@@ -50,33 +52,48 @@ type WALCheckpoint struct {
 	CheckpointedFrames int
 }
 
+// withoutBusyWait runs fn while SQLite's own busy wait is off on conn, and then
+// restores the store's normal one. Neither statement waits for a lock, so both
+// ignore ctx's cancellation: a cancelled one can take effect and still report
+// an error, and conn would go back to the pool without its wait. If one fails
+// all the same, conn is discarded, so database/sql reopens it from the DSN,
+// which reapplies every per-connection pragma.
+func withoutBusyWait(ctx context.Context, conn *sql.Conn, fn func() error) error {
+	set := func(millis int) error {
+		_, err := conn.ExecContext(context.WithoutCancel(ctx), fmt.Sprintf(`PRAGMA busy_timeout=%d`, millis))
+		if err != nil {
+			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+		}
+		return err
+	}
+	if err := set(0); err != nil {
+		return fmt.Errorf("disable busy wait (connection discarded): %w", err)
+	}
+	fnErr := fn()
+	if err := set(sqliteBusyTimeoutMillis); err != nil {
+		return errors.Join(fnErr, fmt.Errorf("restore busy timeout (connection discarded): %w", err))
+	}
+	return fnErr
+}
+
 // CheckpointWALTruncate copies the write-ahead log into the database and
 // truncates the WAL file to zero bytes (#2384) WITHOUT WAITING: the busy
 // timeout is set to zero for the duration, so a reader pinning an old snapshot
 // makes SQLite fall back to a passive checkpoint and report Busy instead of
-// holding the store's only connection for the full 15s busy timeout. The
-// connection's normal busy timeout is restored afterwards; if that restore
-// fails, the connection is discarded so database/sql reopens it from the DSN,
-// which reapplies every per-connection pragma.
+// holding the store's only connection for the full 15s busy timeout.
 func (s *Store) CheckpointWALTruncate(ctx context.Context) (WALCheckpoint, error) {
 	conn, err := s.db.Conn(ctx)
 	if err != nil {
 		return WALCheckpoint{}, fmt.Errorf("sqlite WAL checkpoint: acquire connection: %w", err)
 	}
 	defer conn.Close()
-	if _, err := conn.ExecContext(ctx, `PRAGMA busy_timeout=0`); err != nil {
-		return WALCheckpoint{}, fmt.Errorf("sqlite WAL checkpoint: disable busy wait: %w", err)
-	}
 	var result WALCheckpoint
 	var busy int
-	checkpointErr := conn.QueryRowContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`).Scan(&busy, &result.LogFrames, &result.CheckpointedFrames)
+	if err := withoutBusyWait(ctx, conn, func() error {
+		return conn.QueryRowContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`).Scan(&busy, &result.LogFrames, &result.CheckpointedFrames)
+	}); err != nil {
+		return WALCheckpoint{}, fmt.Errorf("sqlite WAL checkpoint: %w", err)
+	}
 	result.Busy = busy != 0
-	if _, err := conn.ExecContext(context.WithoutCancel(ctx), fmt.Sprintf(`PRAGMA busy_timeout=%d`, sqliteBusyTimeoutMillis)); err != nil {
-		_ = conn.Raw(func(any) error { return driver.ErrBadConn })
-		return result, fmt.Errorf("sqlite WAL checkpoint: restore busy timeout (connection discarded): %w", err)
-	}
-	if checkpointErr != nil {
-		return WALCheckpoint{}, fmt.Errorf("sqlite WAL checkpoint: %w", checkpointErr)
-	}
 	return result, nil
 }

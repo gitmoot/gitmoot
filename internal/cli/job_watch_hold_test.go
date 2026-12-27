@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -307,6 +308,81 @@ func TestJobWatchTranscriptSurfacesHoldWithAnExistingLog(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "2026-09-06T04:20:00Z") {
 		t.Errorf("--transcript output = %q, want the recorded retry time", out.String())
+	}
+}
+
+// #3349, transcript mode: the hold is read from the payload first and from the
+// event written just after it on a later poll. That is one deferral, so one
+// HOLD; the next attempt is a new one and must still be stated.
+func TestJobWatchTranscriptStatesOneDeferralOnce(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HERDR_ENV", "")
+	t.Setenv("HERDR_SOCKET_PATH", filepath.Join(t.TempDir(), "absent-herdr.sock"))
+	store := openCLIJobStore(t, home)
+	ctx := context.Background()
+	if err := store.UpsertAgent(ctx, db.Agent{Name: "shell-seat", Runtime: runtime.ShellRuntime}); err != nil {
+		t.Fatal(err)
+	}
+	deferral := func(attempt int, retry string) workflow.JobPayload {
+		return workflow.JobPayload{Repo: "owner/repo", PullRequest: 18, BlockerClass: "runtime_quota", BlockerRetryAt: retry, BlockerAttempts: attempt}
+	}
+	seedQueuedJobAs(t, store, "one-hold", "shell-seat", deferral(1, "2026-09-06T04:20:00Z"))
+	logPath := filepath.Join(config.PathsForHome(home).Logs, "jobs", transcript.LegacyLogName("one-hold")+".log")
+	if err := os.MkdirAll(filepath.Dir(logPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(logPath, []byte("shell started\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	out := &syncBuffer{}
+	done := make(chan int, 1)
+	go func() {
+		done <- Run([]string{"run", "watch", "one-hold", "--home", home, "--transcript", "--poll", "20ms"}, out, out)
+	}()
+	waitHolds := func(want int) {
+		t.Helper()
+		if !waitForCondition(t, 8*time.Second, func() bool { return strings.Count(out.String(), "HOLD:") >= want }) {
+			t.Fatalf("want %d HOLD lines; output = %q", want, out.String())
+		}
+	}
+	// announce writes the event of a deferral whose payload the watch has seen.
+	announce := func(attempt int, retry string) {
+		t.Helper()
+		waitHolds(attempt)
+		if err := store.AddJobEvent(ctx, db.JobEvent{JobID: "one-hold", Kind: blockerDeferredEventKind,
+			Message: fmt.Sprintf("runtime_quota: attempt %d/3, retry at %s: usage limit", attempt, retry)}); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(200 * time.Millisecond)
+		if got := strings.Count(out.String(), "HOLD:"); got != attempt {
+			t.Fatalf("%d deferral(s) printed %d HOLD lines; output = %q", attempt, got, out.String())
+		}
+	}
+	announce(1, "2026-09-06T04:20:00Z")
+
+	// The second payload lands while the latest event is still the first one's.
+	encoded, err := json.Marshal(deferral(2, "2026-09-06T05:20:00Z"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpdateJobPayload(ctx, "one-hold", string(encoded)); err != nil {
+		t.Fatal(err)
+	}
+	announce(2, "2026-09-06T05:20:00Z")
+	if got := out.String(); strings.Contains(got, "attempt 1/3") {
+		t.Fatalf("the second hold was stated with the first attempt's text; output = %q", got)
+	}
+	if _, err := store.TransitionJobState(ctx, "one-hold", string(workflow.JobQueued), string(workflow.JobSucceeded)); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-done:
+	case <-time.After(8 * time.Second):
+		t.Fatalf("watch did not exit; output = %q", out.String())
+	}
+	if got := strings.Count(out.String(), "HOLD:"); got != 2 {
+		t.Fatalf("two deferrals printed %d HOLD lines, want 2; output = %q", got, out.String())
 	}
 }
 

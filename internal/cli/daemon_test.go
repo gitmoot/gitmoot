@@ -114,6 +114,22 @@ type poolConcurrencyTracker struct {
 	mu     sync.Mutex
 	active int
 	max    int
+	// want and reached, set by newPoolConcurrencyTracker, make every delivery
+	// wait until want of them run at once, so a scheduler that does fan out
+	// shows it however slowly the host starts the jobs (#2651).
+	want    int
+	reached chan struct{}
+}
+
+// newPoolConcurrencyTracker returns a tracker for a scenario that must reach
+// want deliveries at once. For want 1 a delivery only lasts long enough for a
+// second one to overlap it.
+func newPoolConcurrencyTracker(want int) *poolConcurrencyTracker {
+	c := &poolConcurrencyTracker{want: want}
+	if want > 1 {
+		c.reached = make(chan struct{})
+	}
+	return c
 }
 
 func (c *poolConcurrencyTracker) span() {
@@ -121,9 +137,19 @@ func (c *poolConcurrencyTracker) span() {
 	c.active++
 	if c.active > c.max {
 		c.max = c.active
+		if c.reached != nil && c.max == c.want {
+			close(c.reached)
+		}
 	}
 	c.mu.Unlock()
-	time.Sleep(25 * time.Millisecond)
+	if c.reached != nil {
+		select {
+		case <-c.reached:
+		case <-time.After(10 * time.Second): // never fanned out: peak() reports it
+		}
+	} else {
+		time.Sleep(25 * time.Millisecond)
+	}
 	c.mu.Lock()
 	c.active--
 	c.mu.Unlock()
@@ -135,7 +161,7 @@ func (c *poolConcurrencyTracker) peak() int {
 	return c.max
 }
 
-func runPoolConcurrencyScenario(t *testing.T, repoB string) int {
+func runPoolConcurrencyScenario(t *testing.T, repoB string, want int) int {
 	t.Helper()
 	ctx := context.Background()
 	store := daemonWorkerStore(t)
@@ -150,7 +176,7 @@ func runPoolConcurrencyScenario(t *testing.T, repoB string) int {
 	enqueueDaemonWorkerJob(t, store, workflow.JobRequest{ID: "job-1", Agent: "audit", Action: "ask", Repo: "owner/repo-a", Branch: "main", PullRequest: 1})
 	enqueueDaemonWorkerJob(t, store, workflow.JobRequest{ID: "job-2", Agent: "audit", Action: "ask", Repo: repoB, Branch: "main", PullRequest: 2})
 
-	tracker := &poolConcurrencyTracker{}
+	tracker := newPoolConcurrencyTracker(want)
 	adapter := &cliWorkerFakeAdapter{output: poolSchedulerAskResult}
 	adapter.onDeliver = tracker.span
 	worker := poolSchedulerWorker(t, store, adapter, true)
@@ -577,7 +603,7 @@ func writeRepoConcurrencyConfigHome(t *testing.T, body string) string {
 // checkout keys differ and nothing but the scheduler's concurrency limit can
 // serialize them) and runs the global pool at globalWorkers — which is exactly
 // what a [repos."owner/repo"] max_parallel override overrides per repo.
-func runRepoConcurrencyTickPeak(t *testing.T, configHome, repo string, jobs, globalWorkers int) int {
+func runRepoConcurrencyTickPeak(t *testing.T, configHome, repo string, jobs, globalWorkers, want int) int {
 	t.Helper()
 	ctx := context.Background()
 	store := daemonWorkerStore(t)
@@ -590,7 +616,7 @@ func runRepoConcurrencyTickPeak(t *testing.T, configHome, repo string, jobs, glo
 		enqueueDaemonWorkerJob(t, store, workflow.JobRequest{ID: id, Agent: "audit", Action: "ask", Repo: repo, Branch: "main", PullRequest: i + 1, WorktreePath: filepath.Join(t.TempDir(), "wt-"+id)})
 	}
 
-	tracker := &poolConcurrencyTracker{}
+	tracker := newPoolConcurrencyTracker(want)
 	adapter := &cliWorkerFakeAdapter{output: poolSchedulerAskResult}
 	adapter.onDeliver = tracker.span
 	// Global config: pool scheduler at globalWorkers (would run all in parallel).

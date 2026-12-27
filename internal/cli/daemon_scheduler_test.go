@@ -1483,11 +1483,11 @@ func TestRunQueuedJobsPoolStopsOnContextCancel(t *testing.T) {
 func TestRunQueuedJobsPoolHonorsCheckoutSafety(t *testing.T) {
 	// Same repo, no worktree ⇒ same checkout key ⇒ live accounting must serialize
 	// them even at --workers 2 (working-tree safety, #394 layer 2).
-	if peak := runPoolConcurrencyScenario(t, "owner/repo-a"); peak != 1 {
+	if peak := runPoolConcurrencyScenario(t, "owner/repo-a", 1); peak != 1 {
 		t.Fatalf("same-repo peak concurrency = %d, want 1 (must serialize same checkout key)", peak)
 	}
 	// Distinct repos ⇒ distinct checkout keys ⇒ the pool runs them in parallel.
-	if peak := runPoolConcurrencyScenario(t, "owner/repo-b"); peak != 2 {
+	if peak := runPoolConcurrencyScenario(t, "owner/repo-b", 2); peak != 2 {
 		t.Fatalf("distinct-repo peak concurrency = %d, want 2 (distinct keys must parallelize)", peak)
 	}
 }
@@ -3150,10 +3150,10 @@ func TestRunDaemonWorkerTickHonorsPerRepoMaxParallel(t *testing.T) {
 [repos."owner/repo-a"]
 max_parallel = 1
 `)
-	if peak := runRepoConcurrencyTickPeak(t, configHome, "owner/repo-a", 2, 2); peak != 1 {
+	if peak := runRepoConcurrencyTickPeak(t, configHome, "owner/repo-a", 2, 2, 1); peak != 1 {
 		t.Fatalf("owner/repo-a peak concurrency = %d, want 1 (max_parallel=1 must serialize)", peak)
 	}
-	if peak := runRepoConcurrencyTickPeak(t, configHome, "owner/repo-b", 2, 2); peak != 2 {
+	if peak := runRepoConcurrencyTickPeak(t, configHome, "owner/repo-b", 2, 2, 2); peak != 2 {
 		t.Fatalf("owner/repo-b peak concurrency = %d, want 2 (no override ⇒ global pool/workers=2 unaffected)", peak)
 	}
 	// Wider fan-out (3-way): with workers=3 the capped repo STILL serializes
@@ -3162,10 +3162,10 @@ max_parallel = 1
 	// on-disk config, so the capped repo's peak 1 is the file override doing its
 	// job — not a pool that simply failed to fan out.
 	t.Run("WiderFanOut", func(t *testing.T) {
-		if peak := runRepoConcurrencyTickPeak(t, configHome, "owner/repo-b", 3, 3); peak != 3 {
+		if peak := runRepoConcurrencyTickPeak(t, configHome, "owner/repo-b", 3, 3, 3); peak != 3 {
 			t.Fatalf("owner/repo-b peak concurrency = %d, want 3 (no override ⇒ global pool/workers=3 must fan out)", peak)
 		}
-		if peak := runRepoConcurrencyTickPeak(t, configHome, "owner/repo-a", 3, 3); peak != 1 {
+		if peak := runRepoConcurrencyTickPeak(t, configHome, "owner/repo-a", 3, 3, 1); peak != 1 {
 			t.Fatalf("owner/repo-a peak concurrency = %d, want 1 (max_parallel=1 caps a 3-way fan-out)", peak)
 		}
 	})
@@ -3176,7 +3176,7 @@ max_parallel = 1
 // global limit exactly as today — the override plumbing is inert when unset.
 func TestRunDaemonWorkerTickNoRepoConfigIsUnchanged(t *testing.T) {
 	configHome := writeRepoConcurrencyConfigHome(t, "")
-	if peak := runRepoConcurrencyTickPeak(t, configHome, "owner/repo-a", 2, 2); peak != 2 {
+	if peak := runRepoConcurrencyTickPeak(t, configHome, "owner/repo-a", 2, 2, 2); peak != 2 {
 		t.Fatalf("no-config peak concurrency = %d, want 2 (global pool/workers=2 unchanged)", peak)
 	}
 }

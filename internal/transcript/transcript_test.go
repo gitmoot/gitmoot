@@ -192,6 +192,26 @@ func TestFollowRetriesCreationAndFlushesFinalLine(t *testing.T) {
 	assertLines(t, got, []string{"created", "final"})
 }
 
+// #2619: the log appears and the job settles after Follow's open failed but
+// before it reads the job state. The finished log must still be shown.
+func TestFollowReadsALogCreatedJustBeforeSettlement(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "late.log")
+	var got []string
+	err := Follow(context.Background(), path, FollowOptions{
+		PollInterval: time.Millisecond,
+		Settled: func(context.Context) (bool, error) {
+			return true, os.WriteFile(path, []byte("created\nfinal"), 0o600)
+		},
+	}, func(line string) error {
+		got = append(got, line)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertLines(t, got, []string{"created", "final"})
+}
+
 func TestFollowDeletionMidFollowDrainsOpenFile(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "delete.log")
 	if err := os.WriteFile(path, []byte("before\n"), 0o600); err != nil {

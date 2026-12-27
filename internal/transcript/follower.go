@@ -30,21 +30,24 @@ func Follow(ctx context.Context, path string, opts FollowOptions, onLine func(st
 	}
 
 	var file *os.File
+	settled := false
 	for file == nil {
 		opened, err := os.Open(path)
 		if err == nil {
 			file = opened
 			break
 		}
-		if !errors.Is(err, os.ErrNotExist) {
+		// The log can be created and the job settle between a failed open and
+		// the settled check, so only an open tried AFTER settlement is final.
+		if settled || !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("open log: %w", err)
 		}
-		settled, settleErr := opts.Settled(ctx)
-		if settleErr != nil {
+		var settleErr error
+		if settled, settleErr = opts.Settled(ctx); settleErr != nil {
 			return fmt.Errorf("poll job state: %w", settleErr)
 		}
 		if settled {
-			return fmt.Errorf("open log: %w", err)
+			continue
 		}
 		if err := waitPoll(ctx, opts.PollInterval); err != nil {
 			return err
