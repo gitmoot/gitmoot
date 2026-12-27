@@ -55,9 +55,12 @@ func TestOrgSeatFollowsRenamedAgentBySameSession(t *testing.T) {
 		{"another session in that pane is not followed",
 			[]seatTick{resolvedAs("worker", session), unresolved(org.LiveAgent{Name: "fresh", PaneID: pane, Session: "/s2.jsonl"}), unresolved(org.LiveAgent{Name: "fresh", PaneID: pane, Session: "/s2.jsonl"})},
 			"agent:worker", []string{`agent "fresh" runs there now, not provably the same agent`}},
-		{"no agent left is reported after the restart grace",
-			[]seatTick{resolvedAs("worker", session), unresolved(), afterGrace(unresolved())},
+		{"no agent left is reported on the second tick in a row",
+			[]seatTick{resolvedAs("worker", session), unresolved(), unresolved()},
 			"agent:worker", []string{`no agent runs there now`}},
+		{"no agent for one tick is not reported",
+			[]seatTick{resolvedAs("worker", session), unresolved(), resolvedAs("worker", session), unresolved()},
+			"agent:worker", nil},
 		{"in-place restart is not reported",
 			[]seatTick{resolvedAs("worker", session), unresolved(), unresolved(org.LiveAgent{PaneID: pane}), unresolved(restarting), resolvedAs("worker", session)},
 			"agent:worker", nil},
@@ -123,6 +126,9 @@ func TestOrgSeatFollowsRenamedAgentBySameSession(t *testing.T) {
 			var got []string
 			for i := len(messages) - 1; i >= 0; i-- {
 				if strings.Contains(messages[i].Body, "seat worker") {
+					if unreachable := strings.Contains(messages[i].Body, "unreachable"); messages[i].Urgent != unreachable {
+						t.Fatalf("urgent = %v, want %v: %q", messages[i].Urgent, unreachable, messages[i].Body)
+					}
 					got = append(got, messages[i].Body)
 				}
 			}

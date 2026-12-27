@@ -164,6 +164,12 @@ func alertUnavailableSeat(ctx context.Context, store *db.Store, role config.OrgR
 // the agent is detected again and renamed; messages only queue meanwhile.
 const seatRestartGrace = 5 * time.Minute
 
+// seatGoneGrace replaces seatRestartGrace while no agent at all runs in the
+// seat's pane. At one-minute ticks the parent is told on the second tick in a
+// row that finds the pane without an agent; just under two minutes, so a tick
+// that comes a little early still counts.
+const seatGoneGrace = 110 * time.Second
+
 // seatDegradedGrace is how long after its last resolution a seat whose machine
 // Herdr reports "degraded" stays unreported (#2777). Herdr calls a machine
 // degraded after one or two missed 5-second federation polls and unreachable
@@ -189,21 +195,23 @@ func degradedWithinGrace(ctx context.Context, store *db.Store, role string, stdo
 }
 
 // restartingInPlace reports whether the recorded pane looks like an in-place
-// restart still inside the grace period: either no agent is in it yet, or
-// only an unnamed one whose session is the recorded one or not yet reported.
-// A named or different-session occupant is never a restart.
+// restart still inside its grace period: either no agent is in it yet
+// (seatGoneGrace), or only an unnamed one whose session is the recorded one or
+// not yet reported (seatRestartGrace). A named or different-session occupant is never a restart.
 func restartingInPlace(agents []org.LiveAgent, known db.OrgSeatAgentIdentity, now time.Time) bool {
 	if strings.TrimSpace(known.PaneID) == "" || strings.TrimSpace(known.Session) == "" {
 		return false
 	}
 	resolvedAt, err := time.Parse(time.RFC3339Nano, known.ObservedAt)
-	if err != nil || now.Sub(resolvedAt) >= seatRestartGrace {
+	if err != nil {
 		return false
 	}
+	grace := seatGoneGrace
 	for _, agent := range agents {
 		if agent.PaneID != known.PaneID {
 			continue
 		}
+		grace = seatRestartGrace
 		if strings.TrimSpace(agent.Name) != "" {
 			return false
 		}
@@ -211,7 +219,7 @@ func restartingInPlace(agents []org.LiveAgent, known db.OrgSeatAgentIdentity, no
 			return false
 		}
 	}
-	return true
+	return now.Sub(resolvedAt) < grace
 }
 
 // renamedSeatAgent returns the new name of the recorded agent when exactly one

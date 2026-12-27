@@ -54,7 +54,8 @@ ON CONFLICT(role) DO UPDATE SET agent_name = excluded.agent_name, pane_id = excl
 	return err
 }
 
-// AlertOrgSeatUnreachableOnce sends the system message body to recipient
+// AlertOrgSeatUnreachableOnce sends the system message body, marked urgent, to
+// recipient
 // unless the seat's unresolved binding was already reported, marking it
 // reported in the SAME transaction as the message, so a failure leaves the
 // alert pending for the next tick instead of consumed. It works with no
@@ -84,7 +85,7 @@ ON CONFLICT(role) DO UPDATE SET alerted_binding = excluded.alerted_binding`,
 		role, now.UTC().Format(time.RFC3339Nano), binding); err != nil {
 		return false, err
 	}
-	message := Message{Sender: MessageSystemSender, Recipient: recipient, Body: body, Kind: "message", SourceKind: WakeOutboxSourceWorkflowNote}
+	message := Message{Sender: MessageSystemSender, Recipient: recipient, Body: body, Kind: "message", SourceKind: WakeOutboxSourceWorkflowNote, Urgent: true}
 	if _, err := insertWorkflowNoteTx(ctx, tx, WorkflowNote{
 		Author:          MessageSystemSender,
 		Body:            fmt.Sprintf("[message from=%s to=%s]\n%s", MessageSystemSender, recipient, body),
