@@ -291,12 +291,29 @@ func TestRecordedResponseValidationAndReuse(t *testing.T) {
 		t.Fatalf("second = %+v (calls=%d)", second, judge.calls)
 	}
 
-	// Lowering RiskThreshold changes the decision without calling the judge again.
-	prevThreshold := RiskThreshold
-	RiskThreshold = 0.20
-	t.Cleanup(func() { RiskThreshold = prevThreshold })
-	third := Decide(context.Background(), judge, jev.DefaultModel, in)
-	if judge.calls != 1 || !third.AnswerReused || third.Level != LevelRequired || third.Source != "risk" {
+	// Changing the model parameter changes the digest and calls the judge again.
+	differentModel := Decide(context.Background(), judge, "typesafe/jev-next", in)
+	if judge.calls != 2 || differentModel.AnswerReused || differentModel.RequestDigest == first.RequestDigest {
+		t.Fatalf("different model = %+v (calls=%d), want 2 calls and new digest", differentModel, judge.calls)
+	}
+
+	// A recorded response whose risk is above RiskThreshold (e.g. saved under a
+	// looser older threshold as level2_background) is re-evaluated to level 3
+	// without calling the judge again.
+	higherRisk := 0.40
+	olderThreshold := first
+	olderThreshold.Level = LevelBackground
+	olderThreshold.Source = "jev"
+	olderThreshold.RiskProbability = &higherRisk
+	inReeval := appInput()
+	inReeval.LookupAnswer = func(digest string) (jev.Response, bool) {
+		if digest != first.RequestDigest {
+			return jev.Response{}, false
+		}
+		return RecordedResponse(olderThreshold)
+	}
+	third := Decide(context.Background(), judge, jev.DefaultModel, inReeval)
+	if judge.calls != 2 || !third.AnswerReused || third.Level != LevelRequired || third.Source != "risk" {
 		t.Fatalf("third = %+v (calls=%d), want level3_required/risk reused", third, judge.calls)
 	}
 }

@@ -93,7 +93,7 @@ func registerHubWorkEndpoints(handle func(string, hubHandler), home string, stor
 			return http.StatusInternalServerError, nil, errors.New("could not record the hub write; nothing was decided")
 		}
 		var warnings bytes.Buffer
-		decision, err := decideReviewLevelWithOptions(ctx, home, repo, input.PR, input.Fresh, &warnings)
+		decision, err := decideReviewLevel(ctx, home, repo, input.PR, input.Fresh, &warnings)
 		if err != nil {
 			return http.StatusBadGateway, nil, fmt.Errorf("review level: %w", err)
 		}

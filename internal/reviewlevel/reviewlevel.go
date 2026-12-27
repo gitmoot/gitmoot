@@ -28,16 +28,6 @@ const (
 	LevelBackground = "level2_background"
 	LevelRequired   = "level3_required"
 
-	// StateBudgetBytes bounds the diff text sent to the model.
-	StateBudgetBytes = 48000
-
-	questionRisk    = "fixed_category"
-	questionLevel   = "level"
-	levelUncertain  = "uncertain"
-	truncatedMarker = "\n[... file truncated ...]\n"
-)
-
-var (
 	// RiskThreshold: a high-impact-category probability ABOVE this forces
 	// review before merge. Measured on 259 historical PRs; at 0.35 both real
 	// permission-bypass findings in the sample were forced to level 3.
@@ -48,6 +38,13 @@ var (
 	// of 843 truncated level-2 decisions were this close; herdr#437 was
 	// 0.44-0.50. A truncated diff with a confident level 2 stays level 2.
 	TruncatedNearTieThreshold = 0.30
+	// StateBudgetBytes bounds the diff text sent to the model.
+	StateBudgetBytes = 48000
+
+	questionRisk    = "fixed_category"
+	questionLevel   = "level"
+	levelUncertain  = "uncertain"
+	truncatedMarker = "\n[... file truncated ...]\n"
 )
 
 // AlwaysReviewRepos are reviewed before every merge regardless of the diff.
@@ -345,14 +342,16 @@ func Decide(ctx context.Context, judge Judge, model string, in Input) Decision {
 	}
 	req := jev.Request{Model: model, State: state, Questions: Questions()}
 	digest, digestErr := jev.RequestDigest(req)
-	var response jev.Response
-	reused := false
+	var (
+		risk   float64
+		level  jev.Answer
+		reused bool
+	)
 	if digestErr == nil && in.LookupAnswer != nil {
 		if recorded, ok := in.LookupAnswer(digest); ok {
-			if _, rErr := riskAnswer(recorded); rErr == nil {
-				if _, lErr := levelAnswer(recorded); lErr == nil {
-					response = recorded
-					reused = true
+			if r, rErr := riskAnswer(recorded); rErr == nil {
+				if l, lErr := levelAnswer(recorded); lErr == nil {
+					risk, level, reused = r, l, true
 				}
 			}
 		}
@@ -365,12 +364,12 @@ func Decide(ctx context.Context, judge Judge, model string, in Input) Decision {
 		if err != nil {
 			return required("classifier_error", err.Error())
 		}
-		response = exchange.Response
-	}
-	risk, riskErr := riskAnswer(response)
-	level, levelErr := levelAnswer(response)
-	if err := errors.Join(riskErr, levelErr); err != nil {
-		return required("classifier_error", err.Error())
+		var riskErr, levelErr error
+		risk, riskErr = riskAnswer(exchange.Response)
+		level, levelErr = levelAnswer(exchange.Response)
+		if err := errors.Join(riskErr, levelErr); err != nil {
+			return required("classifier_error", err.Error())
+		}
 	}
 	decision.RiskProbability = &risk
 	decision.JEVChoice = level.Choice
