@@ -90,8 +90,10 @@ var (
 	// the check was skipped or could not run, or CI is credited.
 	outcomeElsewhere = regexp.MustCompile(`(?i)^\W*skipped\b|\b(?:` + elsewhereWords + `)\b`)
 	// outcomeOpensElsewhere is an outcome that opens with such words, or with
-	// one word credited to CI ("passed in CI", "passed in exact-head CI").
-	outcomeOpensElsewhere = regexp.MustCompile(`(?i)^\W*(?:(?:skipped|` + elsewhereWords + `)\b|\w+\W+(?:in|by|on)\s+(?:[\w-]+\s+){0,3}CI\b)`)
+	// one word credited to CI ("passed in CI", "passed in exact-head CI"). Only
+	// words that describe CI may stand before it: "passed on linux and in CI"
+	// ran here too.
+	outcomeOpensElsewhere = regexp.MustCompile(`(?i)^\W*(?:(?:skipped|` + elsewhereWords + `)\b|\w+\W+(?:in|by|on)\s+(?:(?:the|exact-head|remote|hosted|required|github|actions)\s+)*CI\b)`)
 )
 
 // recoveredByLaterCheck reports whether a missing-toolchain entry is followed
