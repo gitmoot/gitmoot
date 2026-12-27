@@ -1182,6 +1182,9 @@ type tickCandidates struct {
 	// a pointer while config is a value: the config memo must die with the tick,
 	// the cursor must survive it. nil disables cursor gating entirely.
 	events *jobEventCandidateCache
+	// stdout gets one line when events could not be used because a read failed
+	// (#3367); nil logs nothing.
+	stdout io.Writer
 	// advanceByRepo and commentByRepo are this tick's retry candidates sorted
 	// by owning repo; see retryCandidatesByRepo.
 	advanceByRepo retryCandidatesByRepo
@@ -1590,13 +1593,16 @@ func (c *jobEventCandidateCache) remember(kind jobEventCandidateKind, cursor int
 // jobEventCandidates returns one job_events-derived candidate set: the last
 // tick's, brought up to date by changes, or searched for in full by fetch when
 // there is no last set or its cursor cannot be trusted. The cache may only ever
-// remove redundant work, so every doubt degrades to fetch, not to a skip.
+// remove redundant work, so every doubt degrades to fetch, not to a skip. A
+// failed read is logged: if it kept failing, every pass would be a slow full
+// search and nothing would say why (#3367).
 func (c *tickCandidates) jobEventCandidates(ctx context.Context, kind jobEventCandidateKind, fetch func(context.Context) ([]string, error), changes func(context.Context, int64) (map[string]bool, error)) ([]string, error) {
 	if c.events == nil {
 		return fetch(ctx)
 	}
 	cursor, err := c.store.MaxJobEventID(ctx)
 	if err != nil {
+		c.logFullSearch(err)
 		return fetch(ctx)
 	}
 	last := c.events.last(kind)
@@ -1604,11 +1610,13 @@ func (c *tickCandidates) jobEventCandidates(ctx context.Context, kind jobEventCa
 		return last.ids, nil
 	}
 	if last.valid && last.cursor < cursor {
-		if changed, err := changes(ctx, last.cursor); err == nil {
+		changed, err := changes(ctx, last.cursor)
+		if err == nil {
 			ids := applyCandidateChanges(last.ids, changed)
 			c.events.remember(kind, cursor, ids)
 			return ids, nil
 		}
+		c.logFullSearch(err)
 	}
 	ids, err := fetch(ctx)
 	if err != nil {
@@ -1616,6 +1624,12 @@ func (c *tickCandidates) jobEventCandidates(ctx context.Context, kind jobEventCa
 	}
 	c.events.remember(kind, cursor, ids)
 	return ids, nil
+}
+
+func (c *tickCandidates) logFullSearch(err error) {
+	if c.stdout != nil {
+		writeLine(c.stdout, "reading the new run events failed, searching all of them for pending retries: %v", err)
+	}
 }
 
 // applyCandidateChanges returns ids, in order, with each changed job added or
@@ -2336,6 +2350,7 @@ func runDaemonWorkerTickTracked(ctx context.Context, store *db.Store, worker job
 	if cand == nil {
 		cand = newTickCandidates(worker.Store)
 		cand.events = tracker.jobEventCandidateCache()
+		cand.stdout = worker.Stdout
 		cand.advanceBackoff = tracker.advanceRetryBackoff()
 		cand.reclaimBudget.resume = tracker.reclaimResumeState()
 		defer cand.finishReclaimTick()
@@ -2591,6 +2606,7 @@ func runEnabledRepoWorkerTicksTracked(ctx context.Context, store *db.Store, work
 	// The cursor cache is the one piece of candidate state that DOES span ticks:
 	// it hangs off the tracker, and the fresh carrier borrows it for this sweep.
 	cand.events = tracker.jobEventCandidateCache()
+	cand.stdout = worker.Stdout
 	cand.advanceBackoff = tracker.advanceRetryBackoff()
 	// So does the reclaim resume position (#2517): the sweep's last repo is
 	// known only once the loop below ends.

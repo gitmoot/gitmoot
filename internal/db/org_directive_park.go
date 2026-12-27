@@ -85,7 +85,7 @@ WHERE substr(body, 1, length('[org:directive ')) = '[org:directive '
 	AND NOT EXISTS (
 		SELECT 1 FROM workflow_notes r
 		WHERE r.workflow_id = workflow_notes.workflow_id
-			AND substr(r.body, 1, length('[org:directive-')) = '[org:directive-'
+			AND substr(r.body, 1, ` + directiveMarkerIndexTerm + `
 			AND substr(r.body, 1, 64) >= '[org:directive-cancel id=' || workflow_notes.id || ' '
 			AND substr(r.body, 1, 64) < '[org:directive-cancel id=' || workflow_notes.id || '!'
 			AND substr(r.body, 1, length('[org:directive-cancel id=' || workflow_notes.id || ' ')) = '[org:directive-cancel id=' || workflow_notes.id || ' '
@@ -93,7 +93,7 @@ WHERE substr(body, 1, length('[org:directive ')) = '[org:directive '
 	AND NOT EXISTS (
 		SELECT 1 FROM workflow_notes r
 		WHERE r.workflow_id = workflow_notes.workflow_id
-			AND substr(r.body, 1, length('[org:directive-')) = '[org:directive-'
+			AND substr(r.body, 1, ` + directiveMarkerIndexTerm + `
 			AND substr(r.body, 1, 64) >= '[org:directive-done id=' || workflow_notes.id || ' '
 			AND substr(r.body, 1, 64) < '[org:directive-done id=' || workflow_notes.id || '!'
 			AND substr(r.body, 1, length('[org:directive-done id=' || workflow_notes.id || ' ')) = '[org:directive-done id=' || workflow_notes.id || ' '

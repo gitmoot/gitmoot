@@ -52,8 +52,8 @@ it would open a way out of the sandbox.
 ## Race tests
 
 CI builds one race binary per package and splits its tests over several jobs; the numbers are
-in the `race-build` job of `.github/workflows/ci.yml`. To repeat that locally, with the current
-numbers from there:
+in the step `Race packages and shards` of the job `classify diff` in `.github/workflows/ci.yml`.
+To repeat that locally, with the current numbers from there:
 
 ```sh
 (

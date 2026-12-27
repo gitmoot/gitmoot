@@ -63,10 +63,16 @@ func TestOpenOrgDirectivePredicateIsNotCorrelated(t *testing.T) {
 				t.Fatalf("%s plan does not materialize the marker set, so the absence of CORRELATED proves nothing:\n%s", test.name, test.plan)
 			}
 			// #2971: each marker arm reads the markers partial index, never
-			// every note.
+			// every note. Only the directives themselves (d) and what the CTEs
+			// built may be scanned; the plan names a table by its alias, so any
+			// other name is a scan of notes, whatever it is called (#2973).
 			for _, line := range strings.Split(test.plan, "\n") {
 				fields := strings.Fields(line)
-				if len(fields) >= 2 && fields[0] == "SCAN" && (fields[1] == "m" || fields[1] == "a") && !strings.Contains(line, "idx_workflow_notes_directive_markers") {
+				if len(fields) < 2 || fields[0] != "SCAN" || strings.Contains(line, "idx_workflow_notes_directive_markers") {
+					continue
+				}
+				built := fields[1] == "markers" || fields[1] == "acks" || strings.HasPrefix(fields[1], "(subquery-")
+				if fields[1] != "d" && !built {
 					t.Fatalf("%s plan scans every note for markers (%q):\n%s", test.name, line, test.plan)
 				}
 			}

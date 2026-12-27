@@ -1,10 +1,12 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"math/rand/v2"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/gitmoot/gitmoot/internal/db"
@@ -18,6 +20,7 @@ type cursorScriptStore struct {
 	afterRead    func()
 	cursorBack   int64
 	failChanges  bool
+	failCursor   bool
 	fullSearches int
 }
 
@@ -28,6 +31,9 @@ func (s *cursorScriptStore) landEvents() {
 }
 
 func (s *cursorScriptStore) MaxJobEventID(ctx context.Context) (int64, error) {
+	if s.failCursor {
+		return 0, errCandidateTransient
+	}
 	cursor, err := s.Store.MaxJobEventID(ctx)
 	s.landEvents()
 	return cursor - s.cursorBack, err
@@ -145,14 +151,20 @@ func TestRetryCandidatesFromNewEventsMatchAFullSearch(t *testing.T) {
 	}
 }
 
-// Whenever the cursor cannot be trusted the tick searches everything again.
+// Whenever the cursor cannot be trusted the tick searches everything again, and
+// says so when that is because a read failed (#3367).
 func TestRetryCandidatesSearchEverythingWhenTheCursorIsNotTrusted(t *testing.T) {
 	ctx := context.Background()
-	for name, distrust := range map[string]func(*cursorScriptStore){
-		"cursor went back":          func(s *cursorScriptStore) { s.cursorBack = 2 },
-		"new events cannot be read": func(s *cursorScriptStore) { s.failChanges = true },
+	for name, test := range map[string]struct {
+		distrust func(*cursorScriptStore)
+		logged   int
+	}{
+		"cursor went back":          {func(s *cursorScriptStore) { s.cursorBack = 2 }, 0},
+		"cursor cannot be read":     {func(s *cursorScriptStore) { s.failCursor = true }, 1},
+		"new events cannot be read": {func(s *cursorScriptStore) { s.failChanges = true }, 1},
 	} {
 		t.Run(name, func(t *testing.T) {
+			var log bytes.Buffer
 			real := daemonWorkerStore(t)
 			write := func(job, kind string) {
 				if err := real.AddJobEvent(ctx, db.JobEvent{JobID: job, Kind: kind, Message: "m"}); err != nil {
@@ -164,6 +176,7 @@ func TestRetryCandidatesSearchEverythingWhenTheCursorIsNotTrusted(t *testing.T) 
 			tick := func() []string {
 				cand := newTickCandidates(store)
 				cand.events = cache
+				cand.stdout = &log
 				ids, err := cand.advanceRetryCandidates(ctx)
 				if err != nil {
 					t.Fatal(err)
@@ -174,9 +187,12 @@ func TestRetryCandidatesSearchEverythingWhenTheCursorIsNotTrusted(t *testing.T) 
 			write("job-b", "advance_started")
 			tick()
 			write("job-a", "advance_completed")
-			distrust(store)
+			test.distrust(store)
 			if got := tick(); !slices.Equal(got, []string{"job-b"}) || store.fullSearches != 2 {
 				t.Fatalf("candidates = %v after %d full searches, want [job-b] after 2", got, store.fullSearches)
+			}
+			if got := strings.Count(log.String(), errCandidateTransient.Error()+"\n"); got != test.logged || strings.Count(log.String(), "\n") != test.logged {
+				t.Fatalf("log = %q, want %d lines naming the failed read", log.String(), test.logged)
 			}
 		})
 	}

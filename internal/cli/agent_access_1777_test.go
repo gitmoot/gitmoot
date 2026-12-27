@@ -62,8 +62,6 @@ func TestSubscribeAgainKeepsRepoAccess(t *testing.T) {
 	}
 }
 
-// #1777: a refusal comes before any run exists. If the reviewer worked on the
-// repo before, the refusal is recorded on its last successful run there.
 // #3391: a failed lookup of the last successful run is not "never ran here".
 func TestRefusalNamesAFailedLookup(t *testing.T) {
 	store := daemonWorkerStore(t)
@@ -75,6 +73,8 @@ func TestRefusalNamesAFailedLookup(t *testing.T) {
 	}
 }
 
+// #1777: a refusal comes before any run exists. If the reviewer worked on the
+// repo before, the refusal is recorded on its last successful run there.
 func TestRefusedDispatchOfAFormerlyAllowedAgentIsRecorded(t *testing.T) {
 	home := t.TempDir()
 	t.Chdir(readonlyWorktreeGitCheckout(t, "owner/repo"))
