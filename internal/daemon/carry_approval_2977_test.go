@@ -52,7 +52,7 @@ func TestPollOnceCarriesApprovalOnAnObservedBaseMergeHead(t *testing.T) {
 				PullRequestRetargeted: func(context.Context, string, int) (bool, error) {
 					return tc.retargeted, nil
 				},
-				PostReviewLevel: func(_ context.Context, _ string, _ int, head string, _ string) bool {
+				PostReviewLevel: func(_ context.Context, _ string, _ int, head string, _ string, _ workflow.ReviewLevelPostCause) bool {
 					posted = append(posted, head)
 					return true
 				},
@@ -108,7 +108,10 @@ func TestPollOnceRetriesAFailedReviewLevelPost3158(t *testing.T) {
 		pull.HeadRepoFullName = headRepo
 		client := &fakeGitHub{pulls: []github.PullRequest{pull}, comments: map[int64][]github.IssueComment{7: {}}}
 		var retried []string
-		engine := workflow.Engine{Store: store, RetryReviewLevel: func(_ context.Context, _ string, _ int, head, jobID string) bool {
+		engine := workflow.Engine{Store: store, PostReviewLevel: func(_ context.Context, _ string, _ int, head, jobID string, cause workflow.ReviewLevelPostCause) bool {
+			if cause != workflow.ReviewLevelRetried {
+				t.Errorf("%s: cause = %d, want ReviewLevelRetried", headRepo, cause)
+			}
 			retried = append(retried, head+" "+jobID)
 			return true
 		}}
@@ -143,7 +146,7 @@ func TestPollOnceRetriesReviewLevelBeforeEvaluatingMergeGate(t *testing.T) {
 	var order []string
 	engine := workflow.Engine{
 		Store: store,
-		RetryReviewLevel: func(_ context.Context, _ string, _ int, _ string, _ string) bool {
+		PostReviewLevel: func(_ context.Context, _ string, _ int, _ string, _ string, _ workflow.ReviewLevelPostCause) bool {
 			order = append(order, "retry")
 			return true
 		},

@@ -311,19 +311,35 @@ func (m *CarriedStatusMemo) noteRecord(repo string, pullRequest int, head string
 	m.put(repo, pullRequest, carriedStatusEntry{head: strings.TrimSpace(head), recordJob: jobID, base: strings.TrimSpace(base)})
 }
 
+// ReviewLevelPostCause is why gitmoot/review-level is posted from the store.
+type ReviewLevelPostCause int
+
+const (
+	// ReviewLevelSettled: a review of the head ended. A level that needs no
+	// review keeps the status `review level` posted, and a pull request never
+	// classified gets none.
+	ReviewLevelSettled ReviewLevelPostCause = iota
+	// ReviewLevelRetried: an earlier post at the head failed (#3158), so every
+	// level is posted; one never classified still gets none.
+	ReviewLevelRetried
+	// ReviewLevelCarried: an approval was carried to the head (#2977). No
+	// review settles there, so an unclassified pull request is judged now.
+	ReviewLevelCarried
+)
+
 // RetryReviewLevelStatus posts gitmoot/review-level at headSHA again when the
 // post after a review of that head failed, so a GitHub outage or an exhausted
 // API quota does not leave a settled review's status stale (#3158). A head
 // without an outstanding failure costs one lookup.
 func (e Engine) RetryReviewLevelStatus(ctx context.Context, repo string, pullRequest int, headSHA string) error {
-	if e.RetryReviewLevel == nil || e.Store == nil {
+	if e.PostReviewLevel == nil || e.Store == nil {
 		return nil
 	}
 	jobID, err := e.Store.OutstandingReviewLevelStatusFailure(ctx, repo, pullRequest, headSHA)
 	if err != nil || jobID == "" {
 		return err
 	}
-	e.RetryReviewLevel(ctx, repo, pullRequest, headSHA, jobID)
+	e.PostReviewLevel(ctx, repo, pullRequest, headSHA, jobID, ReviewLevelRetried)
 	return nil
 }
 
@@ -410,7 +426,7 @@ func (e Engine) ReconcileCarriedApprovalStatus(ctx context.Context, repo string,
 	if entry.posted && entry.postedCarried == carried {
 		return nil
 	}
-	if !e.PostReviewLevel(ctx, repo, pullRequest, head, entry.recordJob) {
+	if !e.PostReviewLevel(ctx, repo, pullRequest, head, entry.recordJob, ReviewLevelCarried) {
 		return nil
 	}
 	entry.posted, entry.postedCarried = true, carried
