@@ -86,8 +86,6 @@ const elsewhereWords = `cannot|unavailable|would|requires?|CI`
 // is closed: any other word, such as "and", can belong to a run here.
 const ciDescribingWords = `the|a|its|your|exact[- ]head|host-fetched|remote|(?:github-)?hosted|required|supplied|external|green|passing|github|actions`
 
-const ciCredit = `(?:in|by|on)\s+(?:(?:` + ciDescribingWords + `)\s+)*CI`
-
 var (
 	outcomeSuccess = regexp.MustCompile(`(?i)\b(?:ok|pass(?:ed|ing)?|succeed(?:ed)?|success(?:ful(?:ly)?)?|clean)\b|\b(?:exit(?: code| status)?|rc|status)\s*[=:]?\s*0\b`)
 	outcomeFailure = regexp.MustCompile(`(?i)\bfail(?:ed|ing|ure|s)?\b|\berror(?:s)?\b|\bpanic\b|\btimed?\s*out\b|\b(?:exit(?: code| status)?|rc|status)\s*[=:]?\s*[1-9]\d*\b`)
@@ -98,11 +96,11 @@ var (
 	// outcomeOpensElsewhere is an outcome that opens with such words, or with
 	// one word credited to CI ("passed in CI", "passed in exact-head CI"). Only
 	// words that describe CI may stand before it: "passed on linux and in CI"
-	// ran here too. The credit must be in the clause of that word, or be all
-	// that follows it: "passed; in CI" is a credit, "ok. On hosted CI it also
-	// passed" ran here. Unlike in executionClauses a colon ends no clause here,
-	// so "passed: in CI" stays a credit.
-	outcomeOpensElsewhere = regexp.MustCompile(`(?i)^\W*(?:(?:skipped|` + elsewhereWords + `)\b|\w+[^\w.;!?\n]+` + ciCredit + `\b|\w+\W+` + ciCredit + `\W*$)`)
+	// ran here too. Any mark may stand between the word and the credit, so
+	// "passed; in CI (run 1)" is one. That also drops "ok. On hosted CI it also
+	// passed", on purpose: a dropped local run costs one more review, a CI
+	// credit taken for a local run lets an unchecked approval merge.
+	outcomeOpensElsewhere = regexp.MustCompile(`(?i)^\W*(?:(?:skipped|` + elsewhereWords + `)\b|\w+\W+(?:in|by|on)\s+(?:(?:` + ciDescribingWords + `)\s+)*CI\b)`)
 )
 
 // recoveredByLaterCheck reports whether a missing-toolchain entry is followed
