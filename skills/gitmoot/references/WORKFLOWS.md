@@ -313,7 +313,9 @@ declines at once, and so does a review already moved to E2B. Red or
 pending CI is not declined: it holds the review and switches it to remote
 again every 2 minutes until its checks are green, up to `checks_wait_max`;
 past the bound it declines, and under review containment fails naming both
-the bound and the containment.
+the bound and the containment. A `--post-merge` review of a merged pull
+request does not wait for checks here either, unless
+`remote_require_ci_green = true`.
 
 When a GitHub call fails, the error says which kind of failure it was:
 - **Rate limit exhausted:** never reported when the refused request's own
