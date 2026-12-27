@@ -49,7 +49,11 @@ const (
 	// CleanupTrashRetryEvent records a disposal that could not finish yet; the
 	// sweep skips the entry for a while so it cannot hold back the others.
 	CleanupTrashRetryEvent = "delegation_worktree_trash_retry"
-	cleanupTrashPrefix     = ".gitmoot-cleanup-trash-"
+	// CleanupTrashQuarantinedEvent marks a pending trash entry whose disposal
+	// repeatedly failed, removing it from future sweeps while keeping it
+	// queryable in job_events (#1377).
+	CleanupTrashQuarantinedEvent = "delegation_worktree_trash_quarantined"
+	cleanupTrashPrefix           = ".gitmoot-cleanup-trash-"
 	// cleanupTrashNonceFile lives in the worktree's git administrative
 	// directory; git ignores unknown files there and removes the directory
 	// with the worktree.

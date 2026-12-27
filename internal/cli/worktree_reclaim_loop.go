@@ -108,7 +108,7 @@ func runWorktreeReclaimLoopPass(ctx context.Context, store *db.Store, worker job
 			writeLine(stdout, "worktree reclaim loop pass panicked: %v\n%s", r, debug.Stack())
 		}
 	}()
-	busy = sweepCleanupTrash(ctx, store, worker, tracker, stdout)
+	busy = sweepCleanupTrash(ctx, store, worker, tracker, stdout, now)
 	cand := newTickCandidates(store)
 	cand.reserve = tracker.tryReserveCheckouts
 	cand.reclaimBudget.resume = tracker.reclaimResumeState()
@@ -181,11 +181,16 @@ func fleetReclaimRepos(ctx context.Context, store *db.Store, cand *tickCandidate
 // pass tries to delete (each can take tens of seconds on the worktree mount);
 // cleanupTrashSweepWindow bounds how many pending records it looks at, so busy
 // or failing entries cannot hold back the rest (#2526 review). An entry whose
-// disposal could not finish is skipped for cleanupTrashRetryAfter.
+// disposal could not finish is skipped for cleanupTrashRetryAfter. An entry that
+// failed cleanupTrashMaxAttempts times in a row and is older than
+// cleanupTrashQuarantineAge is given up (#1377); the age keeps a passing fault
+// on the disk from giving up entries that will delete fine afterwards.
 const (
-	cleanupTrashSweepLimit  = 2
-	cleanupTrashSweepWindow = 32
-	cleanupTrashRetryAfter  = 10 * time.Minute
+	cleanupTrashSweepLimit    = 2
+	cleanupTrashSweepWindow   = 32
+	cleanupTrashRetryAfter    = 10 * time.Minute
+	cleanupTrashMaxAttempts   = 5
+	cleanupTrashQuarantineAge = 24 * time.Hour
 )
 
 // sweepCleanupTrash deletes trash directories whose deletion did not finish
@@ -194,53 +199,97 @@ const (
 // completed; this only frees the space. Like an attempt, it reserves the
 // repo's registered checkout, whose worktree metadata the deletion rewrites.
 // It reports whether it reached the deletion step for any record.
-func sweepCleanupTrash(ctx context.Context, store *db.Store, worker jobWorker, tracker *inflightJobTracker, stdout io.Writer) (attempted bool) {
-	pending, err := store.PendingCleanupTrashes(ctx, cleanupTrashSweepWindow, time.Now().Add(-cleanupTrashRetryAfter))
+func sweepCleanupTrash(ctx context.Context, store *db.Store, worker jobWorker, tracker *inflightJobTracker, stdout io.Writer, now time.Time) (attempted bool) {
+	pending, err := store.PendingCleanupTrashes(ctx, cleanupTrashSweepWindow, now.Add(-cleanupTrashRetryAfter))
 	if err != nil {
 		writeLine(stdout, "worktree reclaim loop: list cleanup trash: %v", err)
 		return false
 	}
+	retries := tracker.cleanupTrashRetryTracker()
 	attempts := 0
 	for _, item := range pending {
 		if ctx.Err() != nil || attempts >= cleanupTrashSweepLimit {
 			break
 		}
-		if disposeCleanupTrashOnce(ctx, store, worker, tracker, stdout, item) {
+		key := cleanupTrashRetryKey(item)
+		if !retries.due(key, now) {
+			continue
+		}
+		if disposeCleanupTrashOnce(ctx, store, worker, tracker, retries, stdout, now, item) {
 			attempts++
 		}
 	}
 	return attempts > 0
 }
 
+// cleanupTrashDeferred reports whether a disposal failed for a reason that is
+// not the entry's own: the store, an unavailable worktree mount, or another
+// process working in the checkout.
+func cleanupTrashDeferred(err error) bool {
+	return isStoreWideSweepError(err) || errors.Is(err, workflow.ErrWorktreeRootUnavailable) || workflow.CheckoutMutationLockContention(err)
+}
+
+func cleanupTrashRetryKey(item db.PendingCleanupTrash) string {
+	return item.JobID + "\x00" + item.Path
+}
+
 // disposeCleanupTrashOnce makes one disposal attempt; it reports whether it
 // reached the deletion step. The reservation is released however the attempt
 // ends, a panic included.
-func disposeCleanupTrashOnce(ctx context.Context, store *db.Store, worker jobWorker, tracker *inflightJobTracker, stdout io.Writer, item db.PendingCleanupTrash) (attempted bool) {
+func disposeCleanupTrashOnce(ctx context.Context, store *db.Store, worker jobWorker, tracker *inflightJobTracker, retries *sweepRowRetryTracker, stdout io.Writer, now time.Time, item db.PendingCleanupTrash) (attempted bool) {
+	key := cleanupTrashRetryKey(item)
+	recordRetry := func() {
+		_ = store.AddJobEvent(context.WithoutCancel(ctx), db.JobEvent{JobID: item.JobID, Kind: workflow.CleanupTrashRetryEvent, Message: item.Path})
+	}
+	recordFailure := func(label string, err error) {
+		if cleanupTrashDeferred(err) {
+			// Pause it without counting, so it neither runs out of attempts nor
+			// holds back the rest.
+			writeLine(stdout, "cleanup trash %s: %s: %v", item.Path, label, err)
+			recordRetry()
+			return
+		}
+		attempts, exhausted, nextAt := retries.recordFailure(key, now)
+		if !exhausted || now.Sub(item.RecordedAt) < cleanupTrashQuarantineAge {
+			writeLine(stdout, "cleanup trash %s: %s: %v (attempt %d, retry after %s)",
+				item.Path, label, err, attempts, nextAt.Sub(now).Round(time.Second))
+			recordRetry()
+			return
+		}
+		if qErr := store.AddJobEvent(context.WithoutCancel(ctx), db.JobEvent{
+			JobID:   item.JobID,
+			Kind:    workflow.CleanupTrashQuarantinedEvent,
+			Message: item.Path,
+		}); qErr != nil {
+			writeLine(stdout, "cleanup trash %s: quarantine failed after %d attempts: %v (last error: %s: %v)",
+				item.Path, attempts, qErr, label, err)
+			return
+		}
+		retries.forget(key)
+		writeLine(stdout, "cleanup trash %s: quarantined after %d failed attempts (%s: %v)",
+			item.Path, attempts, label, err)
+	}
 	job, err := store.GetJob(ctx, item.JobID)
 	if err != nil {
-		writeLine(stdout, "cleanup trash %s: load job %s: %v", item.Path, item.JobID, err)
+		recordFailure("load job "+item.JobID, err)
 		return false
 	}
 	payload, _ := daemonJobPayload(job)
-	retry := func() {
-		_ = store.AddJobEvent(context.WithoutCancel(ctx), db.JobEvent{JobID: item.JobID, Kind: workflow.CleanupTrashRetryEvent, Message: item.Path})
-	}
 	checkout, keys, err := cleanupTrashCheckout(ctx, store, payload.Repo, item)
 	if err != nil {
-		writeLine(stdout, "cleanup trash %s: %v", item.Path, err)
-		retry()
+		recordFailure("resolve checkout", err)
 		return false
 	}
 	if strings.TrimSpace(checkout) == "" {
-		writeLine(stdout, "cleanup trash %s: repo %s has no registered checkout", item.Path, payload.Repo)
-		retry()
+		recordFailure("resolve checkout", fmt.Errorf("repo %s has no registered checkout", payload.Repo))
 		return false
 	}
 	release, ok := tracker.tryReserveCheckouts(keys...)
 	if !ok {
 		// Busy now; skip it for a while so busy entries cannot fill the
-		// window on every pass (#2526 review).
-		retry()
+		// window on every pass (#2526 review). Busy is not a failure and does
+		// not burn the quarantine budget.
+		recordRetry()
 		return false
 	}
 	defer release()
@@ -249,8 +298,9 @@ func disposeCleanupTrashOnce(ctx context.Context, store *db.Store, worker jobWor
 		err = worker.workflowForJob(checkout, runner).DisposeCleanupTrash(ctx, item)
 	}
 	if err != nil {
-		writeLine(stdout, "cleanup trash %s: %v", item.Path, err)
-		retry()
+		recordFailure("dispose", err)
+	} else {
+		retries.forget(key)
 	}
 	return true
 }

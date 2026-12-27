@@ -9,10 +9,22 @@ import (
 	"github.com/gitmoot/gitmoot/internal/db"
 )
 
+// A campaign whose settle fails is retried with growing pauses for about half a
+// day, long enough to outlast a passing fault, and is then parked (#1377).
+const (
+	workflowAutoSettleMaxAttempts = 5
+	workflowAutoSettleBasePause   = time.Hour
+	workflowAutoSettleMaxPause    = 6 * time.Hour
+)
+
+func newWorkflowAutoSettleRetries() *sweepRowRetryTracker {
+	return newSweepRowRetryTracker(workflowAutoSettleMaxAttempts, workflowAutoSettleBasePause, workflowAutoSettleMaxPause)
+}
+
 // runWorkflowAutoSettleOnce performs one home-scoped lifecycle sweep. Candidate
 // failures are isolated so one malformed workflow cannot abort daemon
 // maintenance or prevent other eligible workflows from settling.
-func runWorkflowAutoSettleOnce(ctx context.Context, paths config.Paths, store *db.Store, now time.Time, stdout io.Writer) error {
+func runWorkflowAutoSettleOnce(ctx context.Context, paths config.Paths, store *db.Store, now time.Time, retries *sweepRowRetryTracker, stdout io.Writer) error {
 	policy, err := config.LoadWorkflowLifecycle(paths)
 	if err != nil {
 		return err
@@ -24,6 +36,11 @@ func runWorkflowAutoSettleOnce(ctx context.Context, paths config.Paths, store *d
 	if err != nil {
 		return err
 	}
+	ids := make([]string, len(candidates))
+	for i, c := range candidates {
+		ids[i] = c.WorkflowID
+	}
+	retries.retain(ids)
 	for _, candidate := range candidates {
 		// Cheap pre-filter using the anchor the candidate query already computed:
 		// skip workflows that are not yet quiet so the common (recently active)
@@ -33,11 +50,36 @@ func runWorkflowAutoSettleOnce(ctx context.Context, paths config.Paths, store *d
 			now.Sub(candidate.QuietAnchor) < policy.AutoSettleAfter {
 			continue
 		}
-		settled, err := store.SettleWorkflowIfEligible(ctx, candidate.WorkflowID, now, policy.AutoSettleAfter)
-		if err != nil {
-			writeLine(stdout, "campaign auto-settle %s error: %s", candidate.WorkflowID, err)
+		if !retries.due(candidate.WorkflowID, now) {
 			continue
 		}
+		settled, err := store.SettleWorkflowIfEligible(ctx, candidate.WorkflowID, now, policy.AutoSettleAfter)
+		if err != nil {
+			if isStoreWideSweepError(err) {
+				return err
+			}
+			attempts, exhausted, nextAt := retries.recordFailure(candidate.WorkflowID, now)
+			if !exhausted {
+				writeLine(stdout, "campaign auto-settle %s error (attempt %d/%d, retry after %s): %s",
+					candidate.WorkflowID, attempts, workflowAutoSettleMaxAttempts, nextAt.Sub(now).Round(time.Second), err)
+				continue
+			}
+			parked, parkErr := store.ParkWorkflowAutoSettleFailure(ctx, candidate.WorkflowID, attempts, err.Error())
+			if parkErr != nil {
+				if isStoreWideSweepError(parkErr) {
+					return parkErr
+				}
+				writeLine(stdout, "campaign auto-settle %s park failed after %d attempts: %s (last settle error: %s)",
+					candidate.WorkflowID, attempts, parkErr, err)
+				continue
+			}
+			if parked {
+				writeLine(stdout, "campaign auto-settle %s parked after %d failed attempts: %s",
+					candidate.WorkflowID, attempts, err)
+			}
+			continue
+		}
+		retries.forget(candidate.WorkflowID)
 		if settled {
 			writeLine(stdout, "auto-settled campaign %s", candidate.WorkflowID)
 		}

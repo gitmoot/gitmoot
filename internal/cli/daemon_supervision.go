@@ -117,6 +117,7 @@ func runRegisteredRepoSupervisor(ctx context.Context, home string, live *daemonR
 			startTranscriptRetentionLoop(ctx, paths, store, stdout)
 			startRuntimeCollectionLoop(ctx, paths, stdout)
 		}
+		workflowAutoSettle := newWorkflowAutoSettleRetries()
 		sqliteMaintenance := &sqliteMaintenanceState{}
 		designNotes := &designNotesSweepState{}
 		var reviewDeferralsRun time.Time
@@ -138,7 +139,7 @@ func runRegisteredRepoSupervisor(ctx context.Context, home string, live *daemonR
 				wait = baseInterval
 			}
 			if !dryRun {
-				if err := runWorkflowAutoSettleOnce(ctx, paths, store, time.Now().UTC(), stdout); err != nil {
+				if err := runWorkflowAutoSettleOnce(ctx, paths, store, time.Now().UTC(), workflowAutoSettle, stdout); err != nil {
 					writeLine(stdout, "workflow auto-settle error: %s", err)
 				}
 				if err := runGhostSessionJobReaperOnce(ctx, paths, store, time.Now().UTC(), stdout); err != nil {
@@ -244,6 +245,7 @@ func runSingleRepoSupervisor(ctx context.Context, home string, d daemon.Daemon, 
 		startTranscriptRetentionLoop(ctx, paths, store, stdout)
 		startRuntimeCollectionLoop(ctx, paths, stdout)
 	}
+	workflowAutoSettle := newWorkflowAutoSettleRetries()
 	sqliteMaintenance := &sqliteMaintenanceState{}
 	designNotes := &designNotesSweepState{}
 	var reviewDeferralsRun time.Time
@@ -299,7 +301,7 @@ func runSingleRepoSupervisor(ctx context.Context, home string, d daemon.Daemon, 
 			recoveryPollRunner.run(ctx, daemonPollTimeout, stdout)
 		}
 		if pathsErr == nil {
-			if err := runWorkflowAutoSettleOnce(ctx, paths, store, time.Now().UTC(), stdout); err != nil {
+			if err := runWorkflowAutoSettleOnce(ctx, paths, store, time.Now().UTC(), workflowAutoSettle, stdout); err != nil {
 				writeLine(stdout, "workflow auto-settle error: %s", err)
 			}
 			if err := runGhostSessionJobReaperOnce(ctx, paths, store, time.Now().UTC(), stdout); err != nil {

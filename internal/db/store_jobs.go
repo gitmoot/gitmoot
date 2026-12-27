@@ -4467,15 +4467,17 @@ type PendingCleanupTrash struct {
 	Generation   int64  `json:"generation"`
 	GitDir       string `json:"gitdir"`
 	Nonce        string `json:"nonce"`
+	// RecordedAt is when the directory was recorded; zero when unreadable.
+	RecordedAt time.Time `json:"-"`
 }
 
 // PendingCleanupTrashes returns up to limit pending cleanup trash directories,
 // oldest first, skipping any whose disposal was retried since retrySince.
 func (s *Store) PendingCleanupTrashes(ctx context.Context, limit int, retrySince time.Time) ([]PendingCleanupTrash, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT p.job_id, p.message FROM job_events p
+	rows, err := s.db.QueryContext(ctx, `SELECT p.job_id, p.message, p.created_at FROM job_events p
 		WHERE p.kind = 'delegation_worktree_trash_pending' AND json_valid(p.message)
 		  AND NOT EXISTS (SELECT 1 FROM job_events r
-			WHERE r.kind = 'delegation_worktree_trash_removed' AND r.job_id = p.job_id
+			WHERE r.kind IN ('delegation_worktree_trash_removed', 'delegation_worktree_trash_quarantined') AND r.job_id = p.job_id
 			  AND r.message = json_extract(p.message, '$.trash'))
 		  AND NOT EXISTS (SELECT 1 FROM job_events r
 			WHERE r.kind = 'delegation_worktree_trash_retry' AND r.job_id = p.job_id
@@ -4487,8 +4489,8 @@ func (s *Store) PendingCleanupTrashes(ctx context.Context, limit int, retrySince
 	defer rows.Close()
 	var out []PendingCleanupTrash
 	for rows.Next() {
-		var jobID, message string
-		if err := rows.Scan(&jobID, &message); err != nil {
+		var jobID, message, createdAt string
+		if err := rows.Scan(&jobID, &message, &createdAt); err != nil {
 			return nil, err
 		}
 		var item PendingCleanupTrash
@@ -4496,6 +4498,7 @@ func (s *Store) PendingCleanupTrashes(ctx context.Context, limit int, retrySince
 			continue
 		}
 		item.JobID = jobID
+		item.RecordedAt = parseStoredTimestamp(createdAt)
 		out = append(out, item)
 	}
 	return out, rows.Err()
