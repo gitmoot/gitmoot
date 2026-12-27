@@ -158,16 +158,8 @@ func waitForHelperPID(t *testing.T, pidFile string) int {
 }
 
 func isZombie(pid int) bool {
-	data, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
-	if err != nil {
-		return true
-	}
-	closeParen := strings.LastIndexByte(string(data), ')')
-	if closeParen < 0 {
-		return false
-	}
-	fields := strings.Fields(string(data[closeParen+1:]))
-	return len(fields) > 0 && (fields[0] == "Z" || fields[0] == "X")
+	fields, err := ProcStatFields("/proc", pid)
+	return err == nil && len(fields) > 0 && (fields[0] == "Z" || fields[0] == "X")
 }
 
 func assertProcessGone(t *testing.T, pid int, label string) {
@@ -263,4 +255,21 @@ func TestGroupRunnerCancelLetsAChildCleanUp(t *testing.T) {
 	if _, err := os.Stat(cleaned); err != nil {
 		t.Fatalf("the child was killed while it handled SIGTERM: %v", err)
 	}
+}
+
+// A deadline that passes while the helpers of a finished run are drained must not
+// turn its result into a failure (#1361).
+func TestGroupRunnerDeadlineDuringTheDrainKeepsTheResult(t *testing.T) {
+	pidFile := filepath.Join(t.TempDir(), "helper.pid")
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	result, err := GroupRunner{}.Run(ctx, "", "sh", "-c",
+		"sleep 300 >/dev/null 2>&1 & echo $! > "+pidFile+"; echo done")
+	if ctx.Err() == nil {
+		t.Skip("the drain ended before the deadline")
+	}
+	if err != nil || strings.TrimSpace(result.Stdout) != "done" {
+		t.Fatalf("stdout = %q, err = %v, want the finished run's result", result.Stdout, err)
+	}
+	assertProcessGone(t, waitForHelperPID(t, pidFile), "deadline during the drain")
 }

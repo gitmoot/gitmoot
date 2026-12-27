@@ -132,7 +132,7 @@ func runCuratedGroupStream(ctx context.Context, dir string, env []string, out io
 	}
 	cmd := newGroupCmd(ctx, dir, command, args, credential)
 	cmd.Env = env
-	return runStreamingCmdWithStarter(ctx, cmd, out, func() error {
+	return runStreamingCmdWithStarter(ctx, cmd.Cmd, out, func() error {
 		return startAndWaitGroup(ctx, cmd, onPID)
 	}, command, args)
 }

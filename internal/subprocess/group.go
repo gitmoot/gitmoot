@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -147,21 +148,32 @@ func runGroupEnvStream(ctx context.Context, dir string, extraEnv []string, out i
 	if len(extraEnv) > 0 {
 		cmd.Env = append(os.Environ(), extraEnv...)
 	}
-	return runStreamingCmdWithStarter(ctx, cmd, out, func() error {
+	return runStreamingCmdWithStarter(ctx, cmd.Cmd, out, func() error {
 		return startAndWaitGroup(ctx, cmd, onPID)
 	}, command, args)
 }
 
-// newGroupCmd builds an *exec.Cmd wired for process-group semantics; run it with
+// groupCmd is a command that leads its own process group.
+type groupCmd struct {
+	*exec.Cmd
+	// ended is set once the main process has exited but is not reaped yet.
+	ended atomic.Bool
+}
+
+// newGroupCmd builds a groupCmd wired for process-group semantics; run it with
 // startAndWaitGroup. The child gets its own pgid (Setpgid), equal to its pid, so
 // the daemon never signals itself; on ctx cancel the whole group is SIGTERMed
 // (syscall.Kill takes the pgid negated, golang/go#53199); WaitDelay force-kills
 // a stuck main child after the grace.
-func newGroupCmd(ctx context.Context, dir string, command string, args []string, credential *syscall.Credential) *exec.Cmd {
-	cmd := exec.CommandContext(ctx, command, args...)
+func newGroupCmd(ctx context.Context, dir string, command string, args []string, credential *syscall.Credential) *groupCmd {
+	cmd := &groupCmd{Cmd: exec.CommandContext(ctx, command, args...)}
 	cmd.Dir = dir
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Credential: credential}
 	cmd.Cancel = func() error {
+		if cmd.ended.Load() {
+			// The result stands; waitGroup is only draining the helpers.
+			return os.ErrProcessDone
+		}
 		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
 		if errors.Is(err, syscall.ESRCH) {
 			// Tells exec the command had already finished.
@@ -176,6 +188,6 @@ func newGroupCmd(ctx context.Context, dir string, command string, args []string,
 
 // startAndWaitGroup runs cmd and SIGKILLs whatever is left of its process group
 // once its main process has ended, however it ended (#1361).
-func startAndWaitGroup(ctx context.Context, cmd *exec.Cmd, onPID PIDCallback) error {
-	return startThen(cmd, onPID, func() error { return waitGroup(ctx, cmd) })
+func startAndWaitGroup(ctx context.Context, cmd *groupCmd, onPID PIDCallback) error {
+	return startThen(cmd.Cmd, onPID, func() error { return waitGroup(ctx, cmd) })
 }

@@ -251,13 +251,8 @@ func assertHelperDeadOrZombie(t *testing.T, pid int, label string) {
 		if err := syscall.Kill(pid, 0); err != nil {
 			return
 		}
-		if stat, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat"); err == nil {
-			if idx := strings.LastIndexByte(string(stat), ')'); idx >= 0 {
-				fields := strings.Fields(string(stat[idx+1:]))
-				if len(fields) > 0 && (fields[0] == "Z" || fields[0] == "X") {
-					return
-				}
-			}
+		if fields, err := subprocess.ProcStatFields("/proc", pid); err == nil && len(fields) > 0 && (fields[0] == "Z" || fields[0] == "X") {
+			return
 		}
 		time.Sleep(25 * time.Millisecond)
 	}

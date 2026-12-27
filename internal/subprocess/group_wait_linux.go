@@ -4,7 +4,6 @@ package subprocess
 
 import (
 	"context"
-	"os/exec"
 	"syscall"
 	"time"
 )
@@ -19,7 +18,7 @@ const groupDrain = 2 * time.Second
 // the signal cannot reach an unrelated group that reused the number. Killing the
 // helpers before cmd.Wait also closes the output pipes they inherited, which
 // otherwise held a clean exit up for the whole WaitDelay.
-func waitGroup(_ context.Context, cmd *exec.Cmd) error {
+func waitGroup(_ context.Context, cmd *groupCmd) error {
 	const idTypePID = 1 // P_PID, which package syscall does not name
 	pid := cmd.Process.Pid
 	errno := syscall.EINTR
@@ -27,6 +26,7 @@ func waitGroup(_ context.Context, cmd *exec.Cmd) error {
 		_, _, errno = syscall.Syscall6(syscall.SYS_WAITID, idTypePID, uintptr(pid), 0, syscall.WEXITED|syscall.WNOWAIT, 0, 0)
 	}
 	if errno == 0 {
+		cmd.ended.Store(true)
 		deadline := time.Now().Add(groupDrain)
 		for GroupHasLiveMembers(pid) && time.Now().Before(deadline) {
 			time.Sleep(50 * time.Millisecond)
