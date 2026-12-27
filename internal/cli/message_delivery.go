@@ -613,7 +613,6 @@ func newNoticeWatcherResolver(cfg config.OrgConfig, label string) func(exclude .
 type noTurnNoticeStore interface {
 	ListRecentDeliveredPaneWakes(ctx context.Context, since, before time.Time) ([]db.DeliveredPaneWake, error)
 	GetOrgRolePresence(ctx context.Context, role string) (db.OrgRolePresence, bool, error)
-	RoleSentMessageSince(ctx context.Context, role string, since time.Time) (bool, error)
 	SendMessageNoTurnNotice(ctx context.Context, notice db.MessageNoTurnNotice) error
 }
 
@@ -745,24 +744,16 @@ func noticeNoTurnMessages(
 	}
 }
 
-// roleActiveSinceStatus reports whether role has recorded gitmoot activity
-// (org_role_presence.last_seen_at or a sent message) strictly after
-// statusSince, proving Herdr's status stale.
+// roleActiveSinceStatus reports whether role ran a recorded command or sent a
+// message strictly after statusSince, proving Herdr's status stale. The
+// presence row covers both.
 func roleActiveSinceStatus(ctx context.Context, store noTurnNoticeStore, role string, statusSince time.Time) (bool, error) {
 	presence, found, err := store.GetOrgRolePresence(ctx, role)
 	if err != nil {
 		return false, fmt.Errorf("read role presence: %w", err)
 	}
-	if found {
-		if lastSeen, ok := parseOrgPresenceTime(presence.LastSeenAt); ok && lastSeen.After(statusSince) {
-			return true, nil
-		}
-	}
-	sent, err := store.RoleSentMessageSince(ctx, role, statusSince)
-	if err != nil {
-		return false, fmt.Errorf("read sent messages: %w", err)
-	}
-	return sent, nil
+	lastSeen, ok := parseOrgPresenceTime(presence.LastSeenAt)
+	return found && ok && lastSeen.After(statusSince), nil
 }
 
 func messageNoTurnSenderNoticeBody(messageIDs []int64, recipient string, submittedAt time.Time, status string, statusSince time.Time) string {

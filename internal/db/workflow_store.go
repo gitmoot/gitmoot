@@ -324,11 +324,6 @@ func (s *Store) InsertOrgDirectiveReceipt(
 	default:
 		return false, fmt.Errorf("unsupported directive receipt kind %q", kind)
 	}
-	prefix := fmt.Sprintf("[org:directive-%s id=%d ", kind, directiveID)
-	if !strings.HasPrefix(note.Body, prefix) {
-		return false, fmt.Errorf("directive %s receipt body does not identify directive %d", kind, directiveID)
-	}
-
 	var lastConflict error
 	for attempt := range maxDirectiveReceiptRetries {
 		inserted, err := s.insertOrgDirectiveReceiptOnce(ctx, note, directiveID, kind)
@@ -438,6 +433,10 @@ func (s *Store) InsertReplacingOrgDirective(ctx context.Context, directive Workf
 }
 
 func insertOrgDirectiveReceiptTx(ctx context.Context, tx *sql.Tx, note WorkflowNote, directiveID int64, kind string) (bool, error) {
+	prefix := fmt.Sprintf("[org:directive-%s id=%d ", kind, directiveID)
+	if !strings.HasPrefix(note.Body, prefix) {
+		return false, fmt.Errorf("directive %s receipt body does not identify directive %d", kind, directiveID)
+	}
 	// Acquire the SQLite writer lock before reading receipt markers. Separate
 	// Stores then serialize here instead of both reading absence from WAL
 	// snapshots that one can no longer upgrade after the other commits.

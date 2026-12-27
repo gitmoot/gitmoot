@@ -44,6 +44,48 @@ func TestOrgRolePresenceMigrationAndUpsert(t *testing.T) {
 	}
 }
 
+// #3392: a cancel receipt that names another directive than the one it is
+// recorded on must undo the whole send, the new directive included.
+func TestReplacingDirectiveRefusesAReceiptForAnotherOne(t *testing.T) {
+	store, err := openCachedTestStore(t, filepath.Join(t.TempDir(), "gitmoot.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	old, err := store.InsertWorkflowNote(t.Context(), WorkflowNote{WorkflowID: "release/x", Author: "lead", Body: "[org:directive to=worker from=lead]\nold"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = store.InsertReplacingOrgDirective(t.Context(), WorkflowNote{WorkflowID: "release/x", Author: "lead", Body: "[org:directive to=worker from=lead]\nnew"},
+		[]int64{old.ID}, func(int64, int64) string { return "[org:directive-cancel id=999 by=lead]" })
+	if err == nil {
+		t.Fatal("a receipt for directive 999 was recorded on another directive")
+	}
+	if notes, err := store.ListWorkflowNotes(t.Context(), "release/x", 0); err != nil || len(notes) != 1 {
+		t.Fatalf("notes = %+v, err = %v, want only the old directive", notes, err)
+	}
+}
+
+// #3393: gitmoot's own messages are no role's sign of life; a row for them
+// would keep the dashboard's data-as-of time fresh.
+func TestOrgRolePresenceLeavesOutTheSystemSender(t *testing.T) {
+	store, err := openCachedTestStore(t, filepath.Join(t.TempDir(), "gitmoot.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	for _, sender := range []string{MessageSystemSender, "worker"} {
+		if _, err := store.InsertWorkflowNote(t.Context(), WorkflowNote{Author: sender, Body: "hello", AddressedTarget: "lead",
+			Inbox: &Message{Sender: sender, Recipient: "lead", Body: "hello", Kind: "message", SourceKind: WakeOutboxSourceWorkflowNote}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rows, err := store.ListOrgRolePresence(t.Context())
+	if err != nil || len(rows) != 1 || rows[0].Role != "worker" {
+		t.Fatalf("presence = %+v, err = %v, want only worker", rows, err)
+	}
+}
+
 func TestOrgRolePresenceKeyIsCanonicalized(t *testing.T) {
 	store, err := openCachedTestStore(t, filepath.Join(t.TempDir(), "gitmoot.db"))
 	if err != nil {

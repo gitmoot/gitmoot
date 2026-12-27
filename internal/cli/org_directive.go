@@ -200,8 +200,8 @@ func runOrgDirectiveSend(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-// checkDirectiveReplaceable applies the rule of `cancel`: only the sender of a
-// directive may end it.
+// checkDirectiveReplaceable refuses an id that is no directive or that by may
+// not cancel.
 func checkDirectiveReplaceable(ctx context.Context, store *db.Store, id int64, by string) error {
 	note, err := store.GetWorkflowNote(ctx, id)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -214,8 +214,17 @@ func checkDirectiveReplaceable(ctx context.Context, store *db.Store, id int64, b
 	if !ok {
 		return fmt.Errorf("--replaces %d: not a directive", id)
 	}
-	if from != by {
-		return fmt.Errorf("--replaces %d: sent by %q, so %q cannot replace it", id, from, by)
+	if err := checkDirectiveCancel(id, from, by); err != nil {
+		return fmt.Errorf("--replaces %d: %w", id, err)
+	}
+	return nil
+}
+
+// checkDirectiveCancel is the rule of `cancel` and `--replaces`: only the
+// sender of a directive may end it.
+func checkDirectiveCancel(id int64, from, by string) error {
+	if by != from {
+		return fmt.Errorf("role %q cannot cancel directive %d sent by %q", by, id, from)
 	}
 	return nil
 }
@@ -223,7 +232,13 @@ func checkDirectiveReplaceable(ctx context.Context, store *db.Store, id int64, b
 // openDirectivesBetween lists the directives from one role to another that are
 // still being nudged, without the one just sent.
 func openDirectivesBetween(ctx context.Context, store *db.Store, from, to string, sent int64) ([]int64, error) {
-	open, err := store.ListOpenOrgDirectiveObligations(ctx, 0)
+	// The list is oldest first and covers all roles, so a fixed window would
+	// hide a newer directive behind older ones.
+	count, err := store.CountOpenOrgDirectiveObligations(ctx)
+	if err != nil {
+		return nil, err
+	}
+	open, err := store.ListOpenOrgDirectiveObligations(ctx, count)
 	if err != nil {
 		return nil, err
 	}
@@ -359,8 +374,8 @@ func runOrgDirectiveReceipt(kind string, args []string, stdout, stderr io.Writer
 			}
 			body = workflow.FormatOrgDirectiveDoneNote(directiveID, by)
 		default:
-			if by != from {
-				return fmt.Errorf("role %q cannot cancel directive %d sent by %q", by, directiveID, from)
+			if err := checkDirectiveCancel(directiveID, from, by); err != nil {
+				return err
 			}
 			body = workflow.FormatOrgDirectiveCancelNote(directiveID, by)
 		}
