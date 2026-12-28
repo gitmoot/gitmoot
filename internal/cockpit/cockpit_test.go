@@ -162,7 +162,7 @@ func TestNilCockpitDegrades(t *testing.T) {
 	if c.Available(context.Background()) {
 		t.Fatal("nil cockpit must report unavailable")
 	}
-	if _, _, err := c.AgentNotify(context.Background(), NotificationTarget{}, "hi"); err == nil {
+	if _, _, err := c.AgentNotify(context.Background(), NotificationTarget{}, Notification{Prompt: "hi"}); err == nil {
 		t.Fatal("nil cockpit AgentNotify must error")
 	}
 	if pane, ok := c.ResolvePaneByLabel(context.Background(), "seat"); ok || pane != "" {

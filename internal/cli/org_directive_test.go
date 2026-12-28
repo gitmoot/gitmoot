@@ -443,10 +443,9 @@ func TestDeliveredDirectiveRecordsReceiptWithoutASeatTurn(t *testing.T) {
 	if wake.promptCalls != 1 {
 		t.Fatalf("directive wake calls = %d, want one; prompts=%q", wake.promptCalls, wake.prompts)
 	}
-	// The seat is no longer told to run a receipt command it cannot add
-	// information to.
-	if strings.Contains(wake.prompt, "directive ack") {
-		t.Fatalf("prompt still routes the receipt through the pane: %q", wake.prompt)
+	// The preview is never the source of the verification command.
+	if wake.pendingIDs[0] != directive.ID || strings.Contains(wake.prompt, "directive ack") {
+		t.Fatalf("verification IDs=%v preview=%q", wake.pendingIDs, wake.prompt)
 	}
 	receipts, err := store.ListWorkflowNotes(ctx, "release/receipt", 100)
 	if err != nil {
@@ -566,7 +565,7 @@ func TestDirectiveWakeDrainDoesNotCoalesceDifferentObligations(t *testing.T) {
 	nag.WakeTargetRole = "worker"
 	deliverySink.sink.Emit(ctx, nag)
 
-	_, err = store.InsertWorkflowNote(ctx, db.WorkflowNote{
+	pending, err := store.InsertWorkflowNote(ctx, db.WorkflowNote{
 		WorkflowID:        "release/mixed-ack",
 		Author:            "owner",
 		Body:              workflow.FormatOrgDirectiveNote("owner", "worker", "release/mixed-ack", "start"),
@@ -584,6 +583,15 @@ func TestDirectiveWakeDrainDoesNotCoalesceDifferentObligations(t *testing.T) {
 	}
 	if wake.promptCalls != 3 || byPane["w1:p2"] != 2 || byPane["w1:p1"] != 1 {
 		t.Fatalf("distinct obligations or issuer receipt were coalesced away: panes=%v", wake.panes)
+	}
+	var hints []int64
+	for _, id := range wake.pendingIDs {
+		if id != 0 {
+			hints = append(hints, id)
+		}
+	}
+	if len(hints) != 1 || hints[0] != pending.ID {
+		t.Fatalf("only the unacknowledged directive needs verification: hints=%v want %d", hints, pending.ID)
 	}
 	delivered, err := store.ListWakeOutbox(ctx, db.WakeOutboxStateDelivered)
 	if err != nil || len(delivered) != 3 {

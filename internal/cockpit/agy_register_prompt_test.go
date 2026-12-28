@@ -62,7 +62,7 @@ func liveAgyDeps(startTime *uint64) agyNotifyDeps {
 
 func notifyDeferral(t *testing.T, client herdrClient, dir string, deps agyNotifyDeps) string {
 	t.Helper()
-	delivered, uncertain, err := client.agentNotifyAgy(context.Background(), dir, agyTestTarget(), "secret message body", deps)
+	delivered, uncertain, err := client.agentNotifyAgy(context.Background(), dir, agyTestTarget(), Notification{Prompt: "secret message body"}, deps)
 	var deferred *NotificationDeferred
 	if delivered || uncertain || !errors.As(err, &deferred) {
 		t.Fatalf("delivered=%v uncertain=%v err=%v; want a deferral", delivered, uncertain, err)
@@ -143,7 +143,7 @@ func TestRegisteredAgySeatIsDeliveredWithoutPrompt(t *testing.T) {
 		return agySendResult{stdout: []byte(`{"response":{"sendMessage":{"recipientId":"` + conv + `"}}}`)}
 	}
 
-	delivered, uncertain, err := pane.client(newAgyPromptLedger(agyPromptLedgerLimit)).agentNotifyAgy(context.Background(), dir, agyTestTarget(), "hello", deps)
+	delivered, uncertain, err := pane.client(newAgyPromptLedger(agyPromptLedgerLimit)).agentNotifyAgy(context.Background(), dir, agyTestTarget(), Notification{Prompt: "hello"}, deps)
 	if !delivered || uncertain || err != nil {
 		t.Fatalf("delivered=%v uncertain=%v err=%v; want delivered", delivered, uncertain, err)
 	}

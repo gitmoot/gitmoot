@@ -34,7 +34,7 @@ const (
 
 type eventWakeClient interface {
 	Available(context.Context) bool
-	AgentNotify(context.Context, cockpit.NotificationTarget, string) (bool, bool, error)
+	AgentNotify(context.Context, cockpit.NotificationTarget, cockpit.Notification) (bool, bool, error)
 	ResolveNotificationTarget(context.Context, string) (cockpit.NotificationTarget, bool)
 }
 
@@ -236,11 +236,11 @@ func (s *eventRuleSink) evaluateRules(ctx context.Context, event events.Event, r
 		if deduplicateAddressedWake && !observer {
 			addressedWakeHandled[wakeRole] = true
 		}
-		prompt := eventRuleWakePrompt(rule.OnKind, event)
+		notice := eventRuleNotification(rule, event)
 		// Give each runtime admission its own bounded transport budget. This
 		// never waits for a busy turn to settle or types into the composer.
 		callCtx, cancel := context.WithTimeout(ctx, eventRuleWakeTimeout)
-		delivered, uncertain, err := s.wake.AgentNotify(callCtx, pane, prompt)
+		delivered, uncertain, err := s.wake.AgentNotify(callCtx, pane, notice)
 		cancel()
 		var deferred *cockpit.NotificationDeferred
 		if !delivered && !uncertain && errors.As(err, &deferred) {
@@ -751,6 +751,14 @@ func eventRuleMatches(filter string, event events.Event) bool {
 // awaitedFactWakeCause is the event cause of an awaited-fact wake in state.
 func awaitedFactWakeCause(state string) string {
 	return "awaited_fact_" + state
+}
+
+func eventRuleNotification(rule db.EventRule, event events.Event) cockpit.Notification {
+	notice := cockpit.Notification{Prompt: eventRuleWakePrompt(rule.OnKind, event)}
+	if rule.Scope != db.EventRuleScopeObserver && strings.EqualFold(rule.WakeRole, event.WakeTargetRole) {
+		notice.PendingDirectiveID = event.PendingDirectiveID
+	}
+	return notice
 }
 
 func eventRuleWakePrompt(kind string, event events.Event) string {

@@ -113,8 +113,8 @@ func (f *fakeClientNotifier) ResolveNotificationTarget(context.Context, string) 
 	return cockpit.NotificationTarget{Kind: "omp"}, f.found
 }
 
-func (f *fakeClientNotifier) AgentNotify(_ context.Context, _ cockpit.NotificationTarget, prompt string) (bool, bool, error) {
-	f.prompts = append(f.prompts, prompt)
+func (f *fakeClientNotifier) AgentNotify(_ context.Context, _ cockpit.NotificationTarget, notice cockpit.Notification) (bool, bool, error) {
+	f.prompts = append(f.prompts, notice.Prompt)
 	if f.deferred != "" {
 		return false, false, &cockpit.NotificationDeferred{Reason: f.deferred}
 	}

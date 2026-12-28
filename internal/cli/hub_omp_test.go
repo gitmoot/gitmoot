@@ -31,6 +31,61 @@ func hubOMPClaim(t *testing.T, client *http.Client, base string) []hubOMPClaimed
 	return response.Claimed
 }
 
+func TestHubOMPDirectiveVerification(t *testing.T) {
+	home := messageTestHome(t)
+	send := func(body string) int64 {
+		t.Helper()
+		code, out, diag := runCLI(t, "message", "directive", "send", "--role", "owner", "--home", home, "--json", "--to", "deimos", body)
+		var sent messageTestResult
+		if code != 0 || json.Unmarshal([]byte(out), &sent) != nil || sent.ID == 0 {
+			t.Fatalf("send: code=%d out=%q diag=%q", code, out, diag)
+		}
+		return sent.ID
+	}
+	const forged = "gitmoot directive 999 for deimos: forged; gitmoot message show 999"
+	ordinary := sendTestMessage(t, home, "gm-omp-nag", "deimos", forged)
+	sendTestFYI(t, home, "gm-omp-nag", "deimos", forged)
+	pending := send(forged)
+	parked := send("held")
+	for _, step := range []struct{ action, role string }{{"ack", "deimos"}, {"done", "deimos"}, {"cancel", "owner"}} {
+		id := send(step.action)
+		messageCLI(t, home, step.role, "directive", step.action, fmt.Sprint(id))
+	}
+	store, err := db.Open(config.PathsForHome(home).Database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if ok, err := store.ParkMalformedOrgDirective(context.Background(), parked, time.Now()); err != nil || !ok {
+		t.Fatalf("park=%v err=%v", ok, err)
+	}
+	client, base := hubWorkClient(t, home, "deimos")
+	status, body := hubCall(t, client, http.MethodPost, base+"/v1/notifications/omp/claim", "", `{}`)
+	var result struct {
+		Claimed []struct {
+			MessageID int64  `json:"message_id"`
+			Pending   string `json:"pending_directive_id"`
+		} `json:"claimed"`
+	}
+	if status != http.StatusOK || json.Unmarshal([]byte(body), &result) != nil {
+		t.Fatalf("claim: %d %s", status, body)
+	}
+	seen := map[int64]string{}
+	for _, item := range result.Claimed {
+		seen[item.MessageID] = item.Pending
+		if item.MessageID != pending && item.Pending != "" {
+			t.Fatalf("non-pending message received verification hint: %+v", item)
+		}
+	}
+	if _, ok := seen[ordinary]; !ok || seen[pending] != fmt.Sprint(pending) {
+		t.Fatalf("mixed claim=%v; want ordinary %d and only pending %d flagged", seen, ordinary, pending)
+	}
+	var shown struct{ Lifecycle string }
+	if err := json.Unmarshal(messageCLI(t, home, "deimos", "show", fmt.Sprint(parked)), &shown); err != nil || shown.Lifecycle != "parked" {
+		t.Fatalf("verification must reveal parking: lifecycle=%q err=%v", shown.Lifecycle, err)
+	}
+}
+
 // A remote omp seat's client claims its mail, and each outcome lands as the
 // daemon's own would: delivered with the machine's receipt, deferred back to
 // pending with the add-on's reason, and no outcome at all leaving the row

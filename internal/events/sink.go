@@ -125,11 +125,12 @@ type Event struct {
 	WakeTargetRole string `json:"-"`
 	// WakeRecipientRole is the persisted delivery destination; unlike source
 	// addressees, it may name an explicitly subscribed observer.
-	WakeRecipientRole string   `json:"-"`
-	WakeTargetRoles   []string `json:"-"`
-	WakeOutboxIDs     []int64  `json:"-"`
-	PullRequest       int      `json:"-"`
-	ReviewDecision    string   `json:"-"`
+	WakeRecipientRole  string   `json:"-"`
+	WakeTargetRoles    []string `json:"-"`
+	WakeOutboxIDs      []int64  `json:"-"`
+	PendingDirectiveID int64    `json:"-"`
+	PullRequest        int      `json:"-"`
+	ReviewDecision     string   `json:"-"`
 }
 
 // Sink is the injected outbound seam the engine and daemon call from the

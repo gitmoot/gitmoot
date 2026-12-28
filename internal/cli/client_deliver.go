@@ -22,7 +22,7 @@ import (
 // pane wake` and defers rather than delivering immediately.
 type clientNotifier interface {
 	ResolveNotificationTarget(ctx context.Context, binding string) (cockpit.NotificationTarget, bool)
-	AgentNotify(ctx context.Context, target cockpit.NotificationTarget, prompt string) (delivered bool, uncertain bool, err error)
+	AgentNotify(ctx context.Context, target cockpit.NotificationTarget, notice cockpit.Notification) (delivered bool, uncertain bool, err error)
 }
 
 const (
@@ -159,7 +159,7 @@ func clientDeliverOnce(ctx context.Context, client *hubclient.Client, notifier c
 		// On a hibernated target, AgentNotify runs a bounded (5 s) pane wake
 		// before deferring; clientDeliverNotifyTimeout covers that wait.
 		notifyCtx, cancel := context.WithTimeout(ctx, clientDeliverNotifyTimeout)
-		delivered, uncertain, err := notifier.AgentNotify(notifyCtx, target, item.Prompt)
+		delivered, uncertain, err := notifier.AgentNotify(notifyCtx, target, item.Notification)
 		cancel()
 		var deferred *cockpit.NotificationDeferred
 		switch {

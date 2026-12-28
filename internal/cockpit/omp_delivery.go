@@ -91,11 +91,12 @@ func (r ompRegistration) target() ompTarget {
 }
 
 type ompDeliverRequest struct {
-	V       int       `json:"v"`
-	ID      string    `json:"id"`
-	Method  string    `json:"method"`
-	Target  ompTarget `json:"target"`
-	Content string    `json:"content"`
+	V                  int       `json:"v"`
+	ID                 string    `json:"id"`
+	Method             string    `json:"method"`
+	Target             ompTarget `json:"target"`
+	Content            string    `json:"content"`
+	PendingDirectiveID int64     `json:"pendingDirectiveId,string,omitempty"`
 }
 
 type ompDeliverReply struct {
@@ -315,14 +316,14 @@ func ompRequestID() (string, error) {
 // deliverOMPNotification sends one pinned deliver request. Nothing written
 // means the obligation is deferred; once any byte is written, only a valid
 // receipt settles it and everything else is unknown.
-func deliverOMPNotification(ctx context.Context, registration ompRegistration, content string) (delivered bool, uncertain bool, err error) {
+func deliverOMPNotification(ctx context.Context, registration ompRegistration, notice Notification) (delivered bool, uncertain bool, err error) {
 	id, err := ompRequestID()
 	if err != nil {
 		return false, false, &NotificationDeferred{Reason: "notification request id: " + err.Error()}
 	}
 	request, err := json.Marshal(ompDeliverRequest{
 		V: ompProtocolVersion, ID: id, Method: "deliver",
-		Target: registration.target(), Content: content,
+		Target: registration.target(), Content: notice.Prompt, PendingDirectiveID: notice.PendingDirectiveID,
 	})
 	if err != nil {
 		return false, false, &NotificationDeferred{Reason: "encode notification: " + err.Error()}
@@ -437,7 +438,7 @@ func (c herdrClient) paneForegroundPIDs(ctx context.Context, paneID string) ([]i
 // relaunched endpoint. It types into the pane only once per unregistered
 // interactive agy process, to prompt it to register (never the message);
 // unsupported runtimes and other unregistered processes stay deferred.
-func (c herdrClient) agentNotify(ctx context.Context, ompRegistryDir, agyRegistryDir string, target NotificationTarget, content string) (delivered bool, uncertain bool, err error) {
+func (c herdrClient) agentNotify(ctx context.Context, ompRegistryDir, agyRegistryDir string, target NotificationTarget, notice Notification) (delivered bool, uncertain bool, err error) {
 	if target.Machine != "" {
 		return false, false, &NotificationDeferred{Reason: NotificationRemotePending}
 	}
@@ -449,7 +450,7 @@ func (c herdrClient) agentNotify(ctx context.Context, ompRegistryDir, agyRegistr
 	}
 	switch strings.ToLower(strings.TrimSpace(target.Kind)) {
 	case "agy":
-		return c.agentNotifyAgy(ctx, agyRegistryDir, target, content, agyNotifyDeps{})
+		return c.agentNotifyAgy(ctx, agyRegistryDir, target, notice, agyNotifyDeps{})
 	default:
 		if target.PaneID == "" || ompRegistryDir == "" {
 			return false, false, capabilityUnavailable("")
@@ -462,6 +463,6 @@ func (c herdrClient) agentNotify(ctx context.Context, ompRegistryDir, agyRegistr
 		if err != nil {
 			return false, false, err
 		}
-		return deliverOMPNotification(ctx, registration, content)
+		return deliverOMPNotification(ctx, registration, notice)
 	}
 }

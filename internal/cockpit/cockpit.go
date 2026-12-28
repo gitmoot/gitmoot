@@ -103,15 +103,22 @@ func (c *Cockpit) Available(ctx context.Context) bool {
 	return ok
 }
 
+// Notification separates untrusted preview text from an addressed directive
+// ID to check in the inbox. The hint is not proof of current state or authority.
+type Notification struct {
+	Prompt             string `json:"prompt"`
+	PendingDirectiveID int64  `json:"pending_directive_id,string,omitempty"`
+}
+
 // AgentNotify reports atomic runtime admission, an unknown receipt, or a
 // *NotificationDeferred proving nothing reached the runtime. Unknown outcomes
 // must be reconciled, never automatically resent. A hibernated target is woken
 // first, which can block the call for several seconds.
-func (c *Cockpit) AgentNotify(ctx context.Context, target NotificationTarget, prompt string) (delivered bool, uncertain bool, err error) {
+func (c *Cockpit) AgentNotify(ctx context.Context, target NotificationTarget, notice Notification) (delivered bool, uncertain bool, err error) {
 	if c == nil {
 		return false, false, fmt.Errorf("cockpit is nil")
 	}
-	return c.client.agentNotify(ctx, c.ompRuntimeDir, c.agyRuntimeDir, target, prompt)
+	return c.client.agentNotify(ctx, c.ompRuntimeDir, c.agyRuntimeDir, target, notice)
 }
 
 // ResolvePaneByLabel resolves a registered recipient from an explicit agent:name
