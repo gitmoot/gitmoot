@@ -400,9 +400,9 @@ gitmoot message escalate --to <role> "question"
 gitmoot org await list
 ```
 
-- `org chart` shows every role under its parent with its live session state
-  (it reads Herdr); `--json` for scripts. `org brief --role <role>` prints that
-  role's brief, including how to use messages.
+- `org chart` shows each role under its parent. A live Herdr quota wait shows as
+  blocked with the UTC reset if known (`--json`: `provider_wait=usage_limit`,
+  optional `provider_reset_unix_ms`). `org brief --role <role>` includes message help.
 - `org seat status` is a read-only, one-call snapshot for a seat after waking
   or compaction: its open PRs (head, recorded review level, CI rollup, merge
   state), active or last-24h review runs, waiting awaited facts, and open

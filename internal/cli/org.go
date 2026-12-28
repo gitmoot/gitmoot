@@ -1247,17 +1247,19 @@ type orgStatusOutput struct {
 	// same ambiguity on this same field (dashboard_web_org_activity.go:283-291,
 	// current_inferred / last_completed) rather than inventing a second
 	// vocabulary for one reading.
-	LastTurnAgeBasis string             `json:"last_turn_age_basis,omitempty"`
-	LastCommand      string             `json:"last_command,omitempty"`
-	ProviderState    org.LifecycleState `json:"provider_state"`
-	ProviderDetail   string             `json:"provider_detail,omitempty"`
-	ObservedAt       time.Time          `json:"observed_at,omitempty"`
-	ProviderVersion  string             `json:"provider_version,omitempty"`
-	RecycleStatus    string             `json:"recycle,omitempty"`
-	RecycleAfter     string             `json:"recycle_after,omitempty"`
-	MissedWakes      int                `json:"missed_wakes,omitempty"`
-	Flagged          bool               `json:"flagged,omitempty"`
-	FlagReason       string             `json:"flag_reason,omitempty"`
+	LastTurnAgeBasis    string             `json:"last_turn_age_basis,omitempty"`
+	LastCommand         string             `json:"last_command,omitempty"`
+	ProviderState       org.LifecycleState `json:"provider_state"`
+	ProviderDetail      string             `json:"provider_detail,omitempty"`
+	ProviderWait        string             `json:"provider_wait,omitempty"`
+	ProviderResetUnixMS int64              `json:"provider_reset_unix_ms,omitempty"`
+	ObservedAt          time.Time          `json:"observed_at,omitempty"`
+	ProviderVersion     string             `json:"provider_version,omitempty"`
+	RecycleStatus       string             `json:"recycle,omitempty"`
+	RecycleAfter        string             `json:"recycle_after,omitempty"`
+	MissedWakes         int                `json:"missed_wakes,omitempty"`
+	Flagged             bool               `json:"flagged,omitempty"`
+	FlagReason          string             `json:"flag_reason,omitempty"`
 	// UndeliveredAlerts is set on the owner row only: owner wakes whose Gram
 	// failed or whose outcome is unknown, plus stalled ones, that no operator
 	// has resolved. A failed owner alert must not die silently again.
@@ -1371,7 +1373,11 @@ func runOrgStatus(args []string, stdout, stderr io.Writer) int {
 
 func printOrgChart(stdout io.Writer, rows []orgStatusOutput) {
 	for _, row := range rows {
-		fmt.Fprintf(stdout, "%s%s · %s · scope=%s · merge=%s · model=%s · turn=%s/%s · seen=%s%s\n", strings.Repeat("  ", row.Depth), row.Role, row.ProviderState, strings.Join(row.Scope, ","), dash(row.MergeRule), dash(row.Model), orgTurnText(row.LastTurn), dash(row.LastTurnAge), dash(row.LastSeenAge), orgMissedWakeFlag(row))
+		wait := ""
+		if row.ProviderWait == "usage_limit" {
+			wait = " · " + row.ProviderDetail
+		}
+		fmt.Fprintf(stdout, "%s%s · %s%s · scope=%s · merge=%s · model=%s · turn=%s/%s · seen=%s%s\n", strings.Repeat("  ", row.Depth), row.Role, row.ProviderState, wait, strings.Join(row.Scope, ","), dash(row.MergeRule), dash(row.Model), orgTurnText(row.LastTurn), dash(row.LastTurnAge), dash(row.LastSeenAge), orgMissedWakeFlag(row))
 	}
 }
 

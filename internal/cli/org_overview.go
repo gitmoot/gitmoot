@@ -293,6 +293,14 @@ func buildOrgStatusRows(ctx context.Context, shared *orgSharedState, src orgLive
 				}
 			}
 		}
+		// Project the current wait only for display, after recycle eligibility.
+		if live.ProviderWait == "usage_limit" {
+			live.State = org.StateBlocked
+			live.Detail = "provider usage limit"
+			if live.ProviderResetUnixMS > 0 {
+				live.Detail += "; reset " + time.UnixMilli(live.ProviderResetUnixMS).UTC().Format(time.RFC3339Nano)
+			}
+		}
 		turnAge := orgTurnAge(live, observedNow)
 		rows = append(rows, orgStatusOutput{
 			Role: role.Name, Parent: role.Parent, Pane: role.Pane, Depth: len(shared.Config.Path(role.Name)) - 1,
@@ -317,6 +325,7 @@ func buildOrgStatusRows(ctx context.Context, shared *orgSharedState, src orgLive
 			LastTurnAge:      turnAge,
 			LastTurnAgeBasis: orgTurnAgeBasis(live, turnAge),
 			ProviderState:    live.State, ProviderDetail: live.Detail, ObservedAt: observedAt, ProviderVersion: providerVersion,
+			ProviderWait: live.ProviderWait, ProviderResetUnixMS: live.ProviderResetUnixMS,
 			RecycleStatus: recycleStatus, RecycleAfter: recycleAfterText,
 			MissedWakes: consecutive, Flagged: flagged, FlagReason: flagReason,
 			UndeliveredAlerts: orgOwnerAlerts(role.Name, shared.ownerAlerts),

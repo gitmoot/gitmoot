@@ -837,6 +837,62 @@ func TestRunOrgBriefChartStatusAndPresence(t *testing.T) {
 	}
 }
 
+func TestRunOrgChartCurrentProviderWait(t *testing.T) {
+	home, _ := setupOrgRecycleHome(t, "w1:p2")
+	bin := t.TempDir()
+	const script = `#!/bin/sh
+case "$1 $2" in
+  "api snapshot") printf '{"result":{"snapshot":{"version":"1","panes":[%s]}}}\n' "$TEST_PANE" ;;
+  "agent list") echo '{"result":{"agents":[{"name":"owner","pane_id":"w1:p2","agent":"omp"}]}}' ;;
+  *) exit 1 ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(bin, "herdr"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	chart := func(extra ...string) string {
+		t.Helper()
+		var out, diag bytes.Buffer
+		if code := Run(append([]string{"org", "chart", "--home", home}, extra...), &out, &diag); code != 0 {
+			t.Fatalf("chart exit %d: %s", code, diag.String())
+		}
+		return out.String()
+	}
+	for _, tc := range []struct {
+		report, state, reset string
+		wait                 bool
+	}{
+		{`"agent_status":"working","provider_wait":"usage_limit","provider_reset_unix_ms":4102444800123`, "blocked", "4102444800123", true},
+		// First resumed report wins over the previous future reset and last stop.
+		{`"agent_status":"working","stop_reason":"usage_limit"`, "working", "", false},
+		{`"agent_status":"working","provider_reset_unix_ms":4102444800123`, "working", "", false},
+		{`"agent_status":"blocked","provider_wait":"usage_limit"`, "blocked", "", true},
+		{`"agent_status":"blocked","provider_wait":"other"`, "blocked", "", false},
+		{`"agent_status":"working","input_pending":true,"provider_wait":"usage_limit"`, "input_pending", "", false},
+		{`"agent_status":"done","provider_wait":"usage_limit"`, "idle", "", false},
+	} {
+		t.Setenv("TEST_PANE", `{"pane_id":"w1:p2","agent":"omp",`+tc.report+`}`)
+		text := chart()
+		if !strings.Contains(text, "owner · "+tc.state+" ·") || strings.Contains(text, "provider usage limit") != tc.wait ||
+			strings.Contains(text, "reset ") != (tc.reset != "") || (tc.reset != "" && !strings.Contains(text, "reset 2100-01-01T00:00:00.123Z")) {
+			t.Errorf("%s: chart = %q", tc.report, text)
+		}
+		var rows []map[string]json.RawMessage
+		raw := chart("--json")
+		if err := json.Unmarshal([]byte(raw), &rows); err != nil || len(rows) != 1 {
+			t.Fatalf("chart --json: %v: %s", err, raw)
+		}
+		wait := ""
+		if tc.wait {
+			wait = `"usage_limit"`
+		}
+		if string(rows[0]["provider_state"]) != `"`+tc.state+`"` || string(rows[0]["provider_wait"]) != wait || string(rows[0]["provider_reset_unix_ms"]) != tc.reset {
+			t.Errorf("%s: chart --json = %s", tc.report, raw)
+		}
+	}
+}
+
 func TestRunOrgBriefRoleResolution(t *testing.T) {
 	withOrgProvider(t, orgFixtureProvider{snapshot: org.Snapshot{States: map[string]org.RoleLiveState{}}})
 	tests := []struct {

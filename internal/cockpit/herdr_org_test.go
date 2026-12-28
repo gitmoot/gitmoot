@@ -636,8 +636,8 @@ func TestHerdrPresenceRejectsUnregisteredShellBindings(t *testing.T) {
 func TestHerdrOrgProviderAgentSnapshotMatchesSnapshot(t *testing.T) {
 	panes := []string{
 		`{"pane_id":"w1:idle","agent":"omp","agent_status":"idle","turn":3,"last_completed_turn":{"turn":3,"turn_epoch":1,"completed_unix_ms":1700000000000},"terminal_title_stripped":"Task"`,
-		`{"pane_id":"w1:busy","agent":"claude","agent_status":"working","terminal_title":"Busy"`,
-		`{"pane_id":"w1:asks","agent":"omp","agent_status":"idle","input_pending":true`,
+		`{"pane_id":"w1:busy","agent":"claude","agent_status":"working","terminal_title":"Busy","provider_wait":"usage_limit","provider_reset_unix_ms":1700000000000`,
+		`{"pane_id":"w1:asks","agent":"omp","agent_status":"working","input_pending":true,"provider_wait":"usage_limit"`,
 		`{"pane_id":"w1:dead","agent":"omp","agent_status":"idle","restore_error":"no shell"`,
 	}
 	names := []string{"idle", "busy", "asks", "dead"}
@@ -648,7 +648,7 @@ func TestHerdrOrgProviderAgentSnapshotMatchesSnapshot(t *testing.T) {
 	}
 	agentList = append(agentList,
 		`{"name":"gone","agent_status":"unknown","archived":{"at":1}}`,
-		`{"name":"m1/far","pane_id":"w1:idle","agent":"omp","agent_status":"working","machine_id":"m1","machine_profile_id":"m1","reachability":"reachable"}`)
+		`{"name":"m1/far","pane_id":"w1:idle","agent":"omp","agent_status":"working","machine_id":"m1","machine_profile_id":"m1","reachability":"reachable","provider_wait":"usage_limit","provider_reset_unix_ms":1800000000000}`)
 	var commands []string
 	run := func(_ context.Context, args ...string) (string, error) {
 		command := strings.Join(args, " ")
@@ -678,6 +678,19 @@ func TestHerdrOrgProviderAgentSnapshotMatchesSnapshot(t *testing.T) {
 	if want.States["r-idle"].State != org.StateIdle || want.States["r-asks"].State != org.StateInputPending ||
 		!want.PaneBindings["r-dead"].Unavailable || want.States["r-far"].State != org.StateWorking {
 		t.Fatalf("fixture does not cover the states it names: %+v", want)
+	}
+	for role, reset := range map[string]string{"r-busy": "1700000000000", "r-far": "1800000000000", "r-asks": ""} {
+		raw, err := json.Marshal(want.States[role])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if reset == "" {
+			if strings.Contains(string(raw), `"provider_wait"`) {
+				t.Errorf("input dialog should supersede quota wait: %s", raw)
+			}
+		} else if !strings.Contains(string(raw), `"provider_wait":"usage_limit"`) || !strings.Contains(string(raw), `"provider_reset_unix_ms":`+reset) {
+			t.Errorf("%s lost current quota wait or reset: %s", role, raw)
+		}
 	}
 	commands = nil
 	got, err := provider.AgentSnapshot(context.Background())
