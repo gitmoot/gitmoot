@@ -394,19 +394,19 @@ func runAgentReview(args []string, stdout, stderr io.Writer) int {
 	if !ok {
 		return 2
 	}
-	if !resolveAgentOrgRole(&options.orgRole, options.home, "agent review", stderr) {
+	if !resolveAgentOrgRole(&options.orgRole, options.home, "reviewer review", stderr) {
 		return 2
 	}
 	if strings.TrimSpace(options.repo) == "" {
-		fmt.Fprintln(stderr, "agent review requires --repo owner/repo")
+		fmt.Fprintln(stderr, "reviewer review requires --repo owner/repo")
 		return 2
 	}
 	if options.prNumber <= 0 {
-		fmt.Fprintln(stderr, "agent review requires --pr number")
+		fmt.Fprintln(stderr, "reviewer review requires --pr number")
 		return 2
 	}
 	if err := normalizeReviewExecutionMode(&options, "review"); err != nil {
-		fmt.Fprintf(stderr, "agent review: %v\n", err)
+		fmt.Fprintf(stderr, "reviewer review: %v\n", err)
 		return 2
 	}
 	// #2196: ROUTE THROUGH `review request` INSTEAD OF BESIDE IT. Measured
@@ -457,26 +457,26 @@ func runAgentReview(args []string, stdout, stderr io.Writer) int {
 			// direct path runs instead and names what forced it, because a
 			// caller who is not told cannot know its review is different from
 			// the one it asked for.
-			fmt.Fprintf(stderr, "agent review: dispatched WITHOUT the review router: %s cannot be expressed by `review request`\n",
+			fmt.Fprintf(stderr, "reviewer review: dispatched WITHOUT the review router: %s cannot be expressed by `review request`\n",
 				strings.Join(unexpressible, ", "))
 		} else {
 			return runReviewRequest(reviewRequestArgsFromAgentReview(options), stdout, stderr)
 		}
 	}
 	if options.postMerge {
-		fmt.Fprintln(stderr, "agent review: --post-merge requires the review router (pass --org-role, without --foreground)")
+		fmt.Fprintln(stderr, "reviewer review: --post-merge requires the review router (pass --org-role, without --foreground)")
 		return 2
 	}
 	if options.noExecution {
-		fmt.Fprintln(stderr, "agent review: --no-execution requires the review router (pass --org-role, without --foreground)")
+		fmt.Fprintln(stderr, "reviewer review: --no-execution requires the review router (pass --org-role, without --foreground)")
 		return 2
 	}
 	if strings.TrimSpace(options.part) != "" {
-		fmt.Fprintln(stderr, "agent review: --part requires the review router (pass --org-role, without --foreground)")
+		fmt.Fprintln(stderr, "reviewer review: --part requires the review router (pass --org-role, without --foreground)")
 		return 2
 	}
 	if len(options.relatedPRs) > 0 {
-		fmt.Fprintln(stderr, "agent review: --related-pr requires the review router (pass --org-role, without --foreground)")
+		fmt.Fprintln(stderr, "reviewer review: --related-pr requires the review router (pass --org-role, without --foreground)")
 		return 2
 	}
 	// A DISPATCH WITH NO ACTING ROLE CANNOT BE DELEGATED: `review request`
@@ -502,11 +502,11 @@ func runAgentReview(args []string, stdout, stderr io.Writer) int {
 		options.requiredEvents, err = applyReviewPrivacy(context.Background(), paths, repo.FullName(), false, &options.message)
 	}
 	if err != nil {
-		fmt.Fprintf(stderr, "agent review: %v\n", err)
+		fmt.Fprintf(stderr, "reviewer review: %v\n", err)
 		return 1
 	}
 	for _, event := range options.requiredEvents {
-		fmt.Fprintf(stderr, "agent review: %s\n", event.Message)
+		fmt.Fprintf(stderr, "reviewer review: %s\n", event.Message)
 	}
 	output, exit := dispatchAgentCommand(options, "review", "explicit agent review", "agent_review", stdout, stderr)
 	if exit != 0 {
@@ -521,7 +521,7 @@ func runAgentReview(args []string, stdout, stderr io.Writer) int {
 	attachReviewVerdictWait(&output, options, stderr)
 	if options.jsonOutput {
 		if err := writeJSON(stdout, output); err != nil {
-			fmt.Fprintf(stderr, "agent review: %v\n", err)
+			fmt.Fprintf(stderr, "reviewer review: %v\n", err)
 			return 1
 		}
 		return 0
@@ -602,7 +602,7 @@ func attachReviewVerdictWait(output *localAgentJobOutput, options agentRunOption
 		return nil
 	}); err != nil {
 		// Reported, not swallowed and not fatal: the review is dispatched.
-		fmt.Fprintf(stderr, "agent review: warning: could not subscribe %s to the verdict: %v\n", role, err)
+		fmt.Fprintf(stderr, "reviewer review: warning: could not subscribe %s to the verdict: %v\n", role, err)
 		output.SubscriptionHolds = append(output.SubscriptionHolds,
 			fmt.Sprintf("subscription failed (%v): this verdict will not wake %s", err, role))
 	}
@@ -697,21 +697,21 @@ func normalizeReviewExecutionMode(options *agentRunOptions, action string) error
 }
 
 func dispatchAgentCommand(options agentRunOptions, action string, reason string, executionPath string, stdout, stderr io.Writer) (localAgentJobOutput, int) {
-	errLabel := "agent " + action
+	errLabel := agentRunCommandLabel(action)
 	if options.postMerge {
-		fmt.Fprintf(stderr, "%s: --post-merge is only supported by `agent review` through the review router\n", errLabel)
+		fmt.Fprintf(stderr, "%s: --post-merge is only supported by `reviewer review` through the review router\n", errLabel)
 		return localAgentJobOutput{}, 2
 	}
 	if options.noExecution {
-		fmt.Fprintf(stderr, "%s: --no-execution is only supported by `agent review` through the review router\n", errLabel)
+		fmt.Fprintf(stderr, "%s: --no-execution is only supported by `reviewer review` through the review router\n", errLabel)
 		return localAgentJobOutput{}, 2
 	}
 	if strings.TrimSpace(options.part) != "" {
-		fmt.Fprintf(stderr, "%s: --part is only supported by `agent review` through the review router\n", errLabel)
+		fmt.Fprintf(stderr, "%s: --part is only supported by `reviewer review` through the review router\n", errLabel)
 		return localAgentJobOutput{}, 2
 	}
 	if len(options.relatedPRs) > 0 {
-		fmt.Fprintf(stderr, "%s: --related-pr is only supported by `agent review` through the review router\n", errLabel)
+		fmt.Fprintf(stderr, "%s: --related-pr is only supported by `reviewer review` through the review router\n", errLabel)
 		return localAgentJobOutput{}, 2
 	}
 	dispatchCtx := context.Background()
@@ -798,7 +798,7 @@ var agentRunActions = []string{"ask", "review"}
 
 // agentRunCommandLabel is how a parse/usage error names the command.
 func agentRunCommandLabel(command string) string {
-	return "agent " + command
+	return "reviewer " + command
 }
 
 func parseAgentRunOptions(command string, args []string, stderr io.Writer) (agentRunOptions, bool) {
@@ -920,11 +920,11 @@ func parseAgentRunOptions(command string, args []string, stderr io.Writer) (agen
 	}
 
 	if options.execBackendSet && command != "review" {
-		fmt.Fprintf(stderr, "%s: --exec-backend is only supported for agent review\n", label)
+		fmt.Fprintf(stderr, "%s: --exec-backend is only supported for reviewer review\n", label)
 		return agentRunOptions{}, false
 	}
 	if options.execProvider != "" && command != "review" {
-		fmt.Fprintf(stderr, "%s: --exec-provider is only supported for agent review\n", label)
+		fmt.Fprintf(stderr, "%s: --exec-provider is only supported for reviewer review\n", label)
 		return agentRunOptions{}, false
 	}
 	if err := validateAgentRunActionOptions(command, options); err != nil {
@@ -990,14 +990,14 @@ func setAgentRunOption(options *agentRunOptions, flagName string, value string, 
 	case "--pr":
 		parsed, err := strconv.Atoi(value)
 		if err != nil || parsed <= 0 {
-			fmt.Fprintln(stderr, "agent command requires a positive integer for --pr")
+			fmt.Fprintln(stderr, "reviewer review requires a positive integer for --pr")
 			return false
 		}
 		options.prNumber = parsed
 	case "--related-pr":
 		parsed, err := strconv.Atoi(value)
 		if err != nil {
-			fmt.Fprintf(stderr, "agent command requires an integer pull request number for --related-pr, got %q\n", value)
+			fmt.Fprintf(stderr, "reviewer review requires an integer pull request number for --related-pr, got %q\n", value)
 			return false
 		}
 		options.relatedPRs = append(options.relatedPRs, parsed)
@@ -1021,7 +1021,7 @@ func validateAgentRunActionOptions(command string, options agentRunOptions) erro
 		return nil
 	}
 	if command == "review" && action != "review" {
-		return fmt.Errorf("agent review only supports --action review; got %s", action)
+		return fmt.Errorf("reviewer review only supports --action review; got %s", action)
 	}
 	switch action {
 	case "ask":
