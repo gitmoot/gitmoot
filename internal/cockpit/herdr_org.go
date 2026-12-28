@@ -63,17 +63,24 @@ type herdrOrgSnapshotResult struct {
 // Only a current wait is evidence. stop_reason describes a previous turn,
 // and a reset time neither starts nor ends a wait.
 type herdrProviderWait struct {
-	ProviderWait        string       `json:"provider_wait"`
-	ProviderResetUnixMS *json.Number `json:"provider_reset_unix_ms"`
+	// Optional display fields must not invalidate agent list for wake delivery.
+	ProviderWait        json.RawMessage `json:"provider_wait"`
+	ProviderResetUnixMS json.RawMessage `json:"provider_reset_unix_ms"`
 }
 
 func (w herdrProviderWait) apply(state *org.RoleLiveState) {
-	if w.ProviderWait != "usage_limit" || (state.State != org.StateWorking && state.State != org.StateBlocked) {
+	if len(w.ProviderWait) == 0 || (state.State != org.StateWorking && state.State != org.StateBlocked) {
 		return
 	}
-	state.ProviderWait = w.ProviderWait
-	if ms, ok := positiveHerdrInt64(w.ProviderResetUnixMS); ok {
-		state.ProviderResetUnixMS = ms
+	var wait string
+	if json.Unmarshal(w.ProviderWait, &wait) != nil || wait != "usage_limit" {
+		return
+	}
+	state.ProviderWait = wait
+	if len(w.ProviderResetUnixMS) != 0 {
+		if ms, err := strconv.ParseInt(string(w.ProviderResetUnixMS), 10, 64); err == nil && ms > 0 {
+			state.ProviderResetUnixMS = ms
+		}
 	}
 }
 
@@ -323,7 +330,7 @@ func (p *herdrOrgProvider) remoteRole(
 	state := mapHerdrAgentStatus(agent.AgentStatus)
 	state.Activity = mapHerdrCompletedTurn(agent.LastCompletedTurn)
 	state.StatusSince = mapHerdrStatusSince(agent.StatusSinceUnixMS)
-	if !agent.InputPending {
+	if !agent.InputPending && strings.TrimSpace(agent.RestoreError) == "" {
 		agent.herdrProviderWait.apply(&state)
 	}
 	states[role] = state

@@ -868,6 +868,8 @@ esac
 		{`"agent_status":"working","stop_reason":"usage_limit"`, "working", "", false},
 		{`"agent_status":"working","provider_reset_unix_ms":4102444800123`, "working", "", false},
 		{`"agent_status":"blocked","provider_wait":"usage_limit"`, "blocked", "", true},
+		{`"agent_status":"working","provider_wait":"usage_limit","provider_reset_unix_ms":"bad"`, "blocked", "", true},
+		{`"agent_status":"working","provider_wait":{},"provider_reset_unix_ms":123`, "working", "", false},
 		{`"agent_status":"blocked","provider_wait":"other"`, "blocked", "", false},
 		{`"agent_status":"working","input_pending":true,"provider_wait":"usage_limit"`, "input_pending", "", false},
 		{`"agent_status":"done","provider_wait":"usage_limit"`, "idle", "", false},

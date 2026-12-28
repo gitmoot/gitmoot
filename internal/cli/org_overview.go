@@ -293,12 +293,12 @@ func buildOrgStatusRows(ctx context.Context, shared *orgSharedState, src orgLive
 				}
 			}
 		}
-		// Project the current wait only for display, after recycle eligibility.
-		if live.ProviderWait == "usage_limit" {
-			live.State = org.StateBlocked
-			live.Detail = "provider usage limit"
-			if live.ProviderResetUnixMS > 0 {
-				live.Detail += "; reset " + time.UnixMilli(live.ProviderResetUnixMS).UTC().Format(time.RFC3339Nano)
+		display := live
+		if display.ProviderWait != "" {
+			display.State = org.StateBlocked
+			display.Detail = "provider usage limit"
+			if display.ProviderResetUnixMS > 0 {
+				display.Detail += "; reset " + time.UnixMilli(display.ProviderResetUnixMS).UTC().Format(time.RFC3339Nano)
 			}
 		}
 		turnAge := orgTurnAge(live, observedNow)
@@ -323,8 +323,8 @@ func buildOrgStatusRows(ctx context.Context, shared *orgSharedState, src orgLive
 			// reading that does need storage, and it is deliberately not built here.
 			LastTurn:         orgLastTurn(live),
 			LastTurnAge:      turnAge,
-			LastTurnAgeBasis: orgTurnAgeBasis(live, turnAge),
-			ProviderState:    live.State, ProviderDetail: live.Detail, ObservedAt: observedAt, ProviderVersion: providerVersion,
+			LastTurnAgeBasis: orgTurnAgeBasis(display, turnAge),
+			ProviderState:    display.State, ProviderDetail: display.Detail, ObservedAt: observedAt, ProviderVersion: providerVersion,
 			ProviderWait: live.ProviderWait, ProviderResetUnixMS: live.ProviderResetUnixMS,
 			RecycleStatus: recycleStatus, RecycleAfter: recycleAfterText,
 			MissedWakes: consecutive, Flagged: flagged, FlagReason: flagReason,

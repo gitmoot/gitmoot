@@ -1374,7 +1374,7 @@ func runOrgStatus(args []string, stdout, stderr io.Writer) int {
 func printOrgChart(stdout io.Writer, rows []orgStatusOutput) {
 	for _, row := range rows {
 		wait := ""
-		if row.ProviderWait == "usage_limit" {
+		if row.ProviderWait != "" && row.ProviderDetail != "" {
 			wait = " · " + row.ProviderDetail
 		}
 		fmt.Fprintf(stdout, "%s%s · %s%s · scope=%s · merge=%s · model=%s · turn=%s/%s · seen=%s%s\n", strings.Repeat("  ", row.Depth), row.Role, row.ProviderState, wait, strings.Join(row.Scope, ","), dash(row.MergeRule), dash(row.Model), orgTurnText(row.LastTurn), dash(row.LastTurnAge), dash(row.LastSeenAge), orgMissedWakeFlag(row))
