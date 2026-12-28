@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -446,5 +447,30 @@ func enableDashboardOrgDetection(t *testing.T, configPath string) {
 	updated = strings.Replace(updated, "[org]\nenforce = \"warn\"", "[org]\nrecycle_after = \"1h\"\nenforce = \"warn\"", 1)
 	if err := os.WriteFile(configPath, []byte(updated), 0o600); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// #3432: dashboard Org view must order roles by path components so hyphenated
+// siblings do not split a parent from its children.
+func TestDashboardOrgTreePreservesParentageWithHyphenatedSibling(t *testing.T) {
+	home, paths := setupHyphenatedOrgHome(t)
+	store, err := dbtest.Open(t, paths.Database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	view, err := (&webDataSource{home: home}).Org(context.Background())
+	if err != nil {
+		t.Fatalf("Org() error = %v", err)
+	}
+	gotRoles := make([]string, len(view.Roles))
+	for i, role := range view.Roles {
+		gotRoles[i] = role.Name
+	}
+	wantRoles := []string{"owner", "jarvis", "gitmoot", "gitmoot-intern", "gitmoot-pipe", "gitmoot-pipe-sub", "gitmoot-agy", "gitmoot-z"}
+	if !slices.Equal(gotRoles, wantRoles) {
+		t.Fatalf("dashboard Org role order = %v, want %v", gotRoles, wantRoles)
 	}
 }

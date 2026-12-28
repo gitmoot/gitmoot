@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -324,12 +325,22 @@ func buildOrgStatusRows(ctx context.Context, shared *orgSharedState, src orgLive
 	}
 	if command == "chart" {
 		sort.Slice(rows, func(i, j int) bool {
-			left := strings.Join(shared.Config.Path(rows[i].Role), "/")
-			right := strings.Join(shared.Config.Path(rows[j].Role), "/")
-			return left < right
+			return compareOrgTreePaths(shared.Config, rows[i].Role, rows[j].Role) < 0
 		})
 	}
 	return rows, nil
+}
+
+// compareOrgTreePaths orders org roles in depth-first tree order by path
+// components, sorting siblings alphabetically while keeping every parent's
+// subtree contiguous beneath it. Joining paths with "/" misorders hyphenated
+// siblings ("-" < "/") between a parent and its children (e.g. gitmoot-agy
+// between gitmoot and gitmoot-pipe, #3432).
+func compareOrgTreePaths(cfg config.OrgConfig, leftRole, rightRole string) int {
+	if cmp := slices.Compare(cfg.Path(leftRole), cfg.Path(rightRole)); cmp != 0 {
+		return cmp
+	}
+	return strings.Compare(leftRole, rightRole)
 }
 
 // orgLastTurn extracts the provider's last completed turn, preserving the

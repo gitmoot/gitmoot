@@ -257,9 +257,7 @@ func buildDashboardOrg(ctx context.Context, paths config.Paths, store *db.Store,
 		}
 	}
 	sort.Slice(out.Roles, func(i, j int) bool {
-		left := strings.Join(inputs.shared.Config.Path(out.Roles[i].Name), "/")
-		right := strings.Join(inputs.shared.Config.Path(out.Roles[j].Name), "/")
-		return left < right
+		return compareOrgTreePaths(inputs.shared.Config, out.Roles[i].Name, out.Roles[j].Name) < 0
 	})
 	out.Health.Roles = len(out.Roles)
 	out.Health.OpenEscalations = len(out.Escalations)

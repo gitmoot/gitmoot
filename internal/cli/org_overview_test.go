@@ -1,9 +1,12 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -291,5 +294,118 @@ recycle_after = "1ns"
 		if row.ActiveJobs != 0 {
 			t.Fatalf("row[%s].ActiveJobs = %d with counts excluded, want 0", row.Role, row.ActiveJobs)
 		}
+	}
+}
+
+func setupHyphenatedOrgHome(t *testing.T) (string, config.Paths) {
+	t.Helper()
+	home := t.TempDir()
+	paths := config.PathsForHome(home)
+	if err := config.Initialize(paths); err != nil {
+		t.Fatalf("Initialize() error = %v", err)
+	}
+	file, err := os.OpenFile(paths.ConfigFile, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = file.WriteString(`
+[org]
+enforce = "warn"
+[org.roles."owner"]
+scope = ["*"]
+merge_rule = "owner"
+[org.roles."jarvis"]
+parent = "owner"
+scope = ["*"]
+[org.roles."gitmoot"]
+parent = "jarvis"
+scope = ["gitmoot/*"]
+merge_rule = "self"
+[org.roles."gitmoot-agy"]
+parent = "jarvis"
+scope = ["gitmoot/gitmoot"]
+merge_rule = "none"
+[org.roles."gitmoot-z"]
+parent = "jarvis"
+scope = ["gitmoot/gitmoot"]
+merge_rule = "none"
+[org.roles."gitmoot-intern"]
+parent = "gitmoot"
+scope = ["gitmoot/gitmoot"]
+merge_rule = "self"
+[org.roles."gitmoot-pipe"]
+parent = "gitmoot"
+scope = ["gitmoot/*"]
+merge_rule = "self"
+[org.roles."gitmoot-pipe-sub"]
+parent = "gitmoot-pipe"
+scope = ["gitmoot/*"]
+merge_rule = "none"
+`)
+	if closeErr := file.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return home, paths
+}
+
+// #3432: org chart must compare paths by components so hyphenated siblings
+// ("-" < "/") such as gitmoot-agy never appear between a parent (gitmoot) and
+// its subtree (gitmoot-intern, gitmoot-pipe, gitmoot-pipe-sub).
+func TestOrgChartPreservesParentageWithHyphenatedSibling(t *testing.T) {
+	home, _ := setupHyphenatedOrgHome(t)
+	withOrgProvider(t, orgFixtureProvider{snapshot: org.Snapshot{States: map[string]org.RoleLiveState{
+		"owner":            {State: org.StateIdle},
+		"jarvis":           {State: org.StateIdle},
+		"gitmoot":          {State: org.StateWorking},
+		"gitmoot-agy":      {State: org.StateIdle},
+		"gitmoot-z":        {State: org.StateIdle},
+		"gitmoot-intern":   {State: org.StateIdle},
+		"gitmoot-pipe":     {State: org.StateWorking},
+		"gitmoot-pipe-sub": {State: org.StateIdle},
+	}}})
+
+	var stdout, stderr bytes.Buffer
+	if code := Run([]string{"org", "chart", "--home", home}, &stdout, &stderr); code != 0 {
+		t.Fatalf("org chart code = %d stderr=%s", code, stderr.String())
+	}
+	lines := strings.Split(strings.TrimSuffix(stdout.String(), "\n"), "\n")
+	wantPrefixes := []string{
+		"owner · ",
+		"  jarvis · ",
+		"    gitmoot · ",
+		"      gitmoot-intern · ",
+		"      gitmoot-pipe · ",
+		"        gitmoot-pipe-sub · ",
+		"    gitmoot-agy · ",
+		"    gitmoot-z · ",
+	}
+	if len(lines) != len(wantPrefixes) {
+		t.Fatalf("chart lines = %d, want %d:\n%s", len(lines), len(wantPrefixes), stdout.String())
+	}
+	for i, want := range wantPrefixes {
+		if !strings.HasPrefix(lines[i], want) {
+			t.Fatalf("chart line %d = %q, want prefix %q\nfull chart:\n%s", i, lines[i], want, stdout.String())
+		}
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := Run([]string{"org", "chart", "--home", home, "--json"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("org chart --json code = %d stderr=%s", code, stderr.String())
+	}
+	var rows []orgStatusOutput
+	if err := json.Unmarshal(stdout.Bytes(), &rows); err != nil {
+		t.Fatalf("decode org chart json: %v\nraw=%s", err, stdout.String())
+	}
+	gotRoles := make([]string, len(rows))
+	for i, row := range rows {
+		gotRoles[i] = row.Role
+	}
+	wantRoles := []string{"owner", "jarvis", "gitmoot", "gitmoot-intern", "gitmoot-pipe", "gitmoot-pipe-sub", "gitmoot-agy", "gitmoot-z"}
+	if !slices.Equal(gotRoles, wantRoles) {
+		t.Fatalf("json role order = %v, want %v", gotRoles, wantRoles)
 	}
 }
