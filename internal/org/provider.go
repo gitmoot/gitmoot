@@ -21,6 +21,9 @@ type RoleLiveState struct {
 	Detail      string         `json:"detail,omitempty"`
 	Activity    *RoleActivity  `json:"activity,omitempty"`
 	StatusSince *time.Time     `json:"status_since,omitempty"`
+	// Display metadata, not a lifecycle transition for dispatch or recycling.
+	ProviderWait        string `json:"provider_wait,omitempty"`
+	ProviderResetUnixMS int64  `json:"provider_reset_unix_ms,omitempty"`
 }
 
 // RoleActivity identifies a completed provider turn. A nil *RoleActivity means

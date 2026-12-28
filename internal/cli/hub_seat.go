@@ -61,6 +61,7 @@ func registerHubSeatEndpoints(handle func(string, hubHandler), home string, path
 		for i := range rows {
 			if rows[i].Role != caller.Role {
 				rows[i].Pane, rows[i].LastCommand, rows[i].ProviderDetail = "", "", ""
+				rows[i].ProviderWait, rows[i].ProviderResetUnixMS = "", 0
 				rows[i].FlagReason, rows[i].UndeliveredAlerts = "", nil
 			}
 		}

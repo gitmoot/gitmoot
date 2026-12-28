@@ -60,6 +60,30 @@ type herdrOrgSnapshotResult struct {
 	} `json:"result"`
 }
 
+// Only a current wait is evidence. stop_reason describes a previous turn,
+// and a reset time neither starts nor ends a wait.
+type herdrProviderWait struct {
+	// Optional display fields must not invalidate agent list for wake delivery.
+	ProviderWait        json.RawMessage `json:"provider_wait"`
+	ProviderResetUnixMS json.RawMessage `json:"provider_reset_unix_ms"`
+}
+
+func (w herdrProviderWait) apply(state *org.RoleLiveState) {
+	if len(w.ProviderWait) == 0 || (state.State != org.StateWorking && state.State != org.StateBlocked) {
+		return
+	}
+	var wait string
+	if json.Unmarshal(w.ProviderWait, &wait) != nil || wait != "usage_limit" {
+		return
+	}
+	state.ProviderWait = wait
+	if len(w.ProviderResetUnixMS) != 0 {
+		if ms, err := strconv.ParseInt(string(w.ProviderResetUnixMS), 10, 64); err == nil && ms > 0 {
+			state.ProviderResetUnixMS = ms
+		}
+	}
+}
+
 type herdrOrgPane struct {
 	PaneID            string                  `json:"pane_id"`
 	Label             string                  `json:"label"`
@@ -73,6 +97,7 @@ type herdrOrgPane struct {
 	TerminalTitleText string                  `json:"terminal_title_stripped"`
 	Turn              *json.Number            `json:"turn"`
 	LastCompletedTurn *herdrCompletedTurnWire `json:"last_completed_turn"`
+	herdrProviderWait
 	// RestoreError is set when Herdr kept the pane after a restore but could
 	// not start its process; the agent it still lists there is not running.
 	RestoreError string `json:"restore_error"`
@@ -162,6 +187,7 @@ func (p *herdrOrgProvider) AgentSnapshot(ctx context.Context) (org.Snapshot, err
 		paneByID[agent.PaneID] = herdrOrgPane{
 			PaneID: agent.PaneID, Agent: agent.Agent, AgentStatus: agent.AgentStatus,
 			StatusSinceUnixMS: agent.StatusSinceUnixMS,
+			herdrProviderWait: agent.herdrProviderWait,
 			InputPending:      agent.InputPending, RestoreError: agent.RestoreError,
 			TerminalTitle: agent.TerminalTitle, TerminalTitleText: agent.TerminalTitleText,
 			Turn: agent.Turn, LastCompletedTurn: agent.LastCompletedTurn,
@@ -304,6 +330,9 @@ func (p *herdrOrgProvider) remoteRole(
 	state := mapHerdrAgentStatus(agent.AgentStatus)
 	state.Activity = mapHerdrCompletedTurn(agent.LastCompletedTurn)
 	state.StatusSince = mapHerdrStatusSince(agent.StatusSinceUnixMS)
+	if !agent.InputPending && strings.TrimSpace(agent.RestoreError) == "" {
+		agent.herdrProviderWait.apply(&state)
+	}
 	states[role] = state
 	bindings[role] = org.PaneBinding{
 		PaneID:    agent.PaneID,
@@ -557,6 +586,8 @@ func mapHerdrPaneState(pane herdrOrgPane) org.RoleLiveState {
 	if pane.InputPending {
 		state.State = org.StateInputPending
 		state.Detail = ""
+	} else {
+		pane.herdrProviderWait.apply(&state)
 	}
 	return state
 }
