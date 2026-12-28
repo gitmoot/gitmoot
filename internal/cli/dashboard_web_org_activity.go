@@ -303,9 +303,7 @@ func buildDashboardFleetActivity(
 		out.Roles = append(out.Roles, item)
 	}
 	sort.Slice(out.Roles, func(i, j int) bool {
-		left := strings.Join(cfg.Path(out.Roles[i].Name), "/")
-		right := strings.Join(cfg.Path(out.Roles[j].Name), "/")
-		return left < right
+		return compareOrgTreePaths(cfg, out.Roles[i].Name, out.Roles[j].Name) < 0
 	})
 	out.Summary.Roles = len(out.Roles)
 	return out, nil

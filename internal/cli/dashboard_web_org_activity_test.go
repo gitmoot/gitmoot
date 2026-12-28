@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -395,5 +396,34 @@ func receiveFleetActivity(t *testing.T, events <-chan []byte) dashboardFleetActi
 	case <-time.After(time.Second):
 		t.Fatal("timed out waiting for fleet activity")
 		return dashboardFleetActivity{}
+	}
+}
+
+// #3432: dashboard fleet activity view must order roles by path components so
+// hyphenated siblings do not split a parent from its children.
+func TestDashboardFleetActivityTreePreservesParentageWithHyphenatedSibling(t *testing.T) {
+	_, paths := setupHyphenatedOrgHome(t)
+	cfg, err := config.LoadOrg(paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := dbtest.Open(t, paths.Database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	observed := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+	got, err := buildDashboardFleetActivity(context.Background(), cfg, org.Snapshot{ObservedAt: observed}, nil, store, observed)
+	if err != nil {
+		t.Fatalf("buildDashboardFleetActivity() error = %v", err)
+	}
+	gotRoles := make([]string, len(got.Roles))
+	for i, role := range got.Roles {
+		gotRoles[i] = role.Name
+	}
+	wantRoles := []string{"owner", "jarvis", "gitmoot", "gitmoot-intern", "gitmoot-pipe", "gitmoot-pipe-sub", "gitmoot-agy", "gitmoot-z"}
+	if !slices.Equal(gotRoles, wantRoles) {
+		t.Fatalf("dashboard fleet activity role order = %v, want %v", gotRoles, wantRoles)
 	}
 }
