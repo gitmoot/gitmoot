@@ -44,7 +44,7 @@ func TestReviewRequestPastTheRoundCeilingNeedsAReason(t *testing.T) {
 		}
 	}
 	args := []string{"--home", home, "--repo", "owner/repo", "--pr", "12", "--head", head, "--branch", "feature/review",
-		"--role", "joltra", "--full", "--no-fix-target", "--json"}
+		"--role", "joltra", "--full", "--json"}
 	if _, failure := runReviewRequestJSON(t, args...); !strings.Contains(failure, "review round 4, past the ceiling of stop_round 1 + 2 = 3") ||
 		!strings.Contains(failure, "--beyond-round-ceiling") {
 		t.Fatalf("round-4 request failure = %q, want the ceiling refusal naming --beyond-round-ceiling", failure)
@@ -140,7 +140,7 @@ func TestReviewRequestCeilingCountsAVerdictSettledDuringRelatedFetch(t *testing.
 		return []workflow.ReviewRelatedPR{{PR: 13, HeadSHA: strings.Repeat("c", 40), TreeSHA256: strings.Repeat("d", 64)}}, nil
 	}
 	args := []string{"--home", home, "--repo", "owner/repo", "--pr", "12", "--head", head, "--branch", "feature/review",
-		"--role", "joltra", "--full", "--no-fix-target", "--related-pr", "13", "--json"}
+		"--role", "joltra", "--full", "--related-pr", "13", "--json"}
 	if _, failure := runReviewRequestJSON(t, args...); !strings.Contains(failure, "review round 4, past the ceiling of stop_round 1 + 2 = 3") {
 		t.Fatalf("request whose third verdict settled during the related fetch = %q, want the round-4 ceiling refusal", failure)
 	}

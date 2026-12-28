@@ -81,7 +81,7 @@ func TestARemoteReviewRequestTakesTheDefaultProviderUnlessItNamesOne(t *testing.
 	// E2B is stored as the empty provider.
 	for pr, want := range map[int][2]string{12: {config.RemoteExecProviderAnySandbox, "lizard"}, 13: {"", ""}} {
 		args := []string{"--home", home, "--repo", "owner/repo", "--pr", strconv.Itoa(pr), "--head", head, "--branch", "feature/review",
-			"--role", "joltra", "--full", "--no-fix-target", "--exec-backend", "remote", "--json"}
+			"--role", "joltra", "--full", "--exec-backend", "remote", "--json"}
 		if want[0] == "" {
 			args = append(args, "--exec-provider", "e2b")
 		}

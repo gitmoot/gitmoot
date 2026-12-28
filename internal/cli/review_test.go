@@ -313,7 +313,7 @@ func TestReviewRequestRoutesOnlyReadyGreenPolicyReviews(t *testing.T) {
 // #2314: scripted callers used `agent review --json` because they needed the job
 // id as JSON, and every such call bypassed the router - so no model was routed.
 // The same request spelled with `agent review`'s flags (--head-sha, --org-role,
-// --no-fix-target, --background) must go THROUGH the router: a routed model,
+// --background) must go THROUGH the router: a routed model,
 // a route event, no bypass event, and a parseable object with the keys
 // `agent review --json` printed.
 func TestReviewRequestJSONWithAgentReviewFlagsRoutesTheReview(t *testing.T) {
@@ -322,7 +322,7 @@ func TestReviewRequestJSONWithAgentReviewFlagsRoutesTheReview(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	if code := runReview([]string{
 		"request", "--repo", "owner/repo", "--pr", "12", "--head-sha", head,
-		"--branch", "feature/review", "--org-role", "joltra", "--no-fix-target",
+		"--branch", "feature/review", "--org-role", "joltra",
 		"--background", "--home", home, "--json",
 	}, &stdout, &stderr); code != 0 {
 		t.Fatalf("review request exit=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())

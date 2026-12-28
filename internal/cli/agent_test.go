@@ -1588,33 +1588,6 @@ func (r *agentStartRunner) want(t *testing.T, index int, dir string, command str
 	}
 }
 
-// TestParseAgentRunOptionsNoFixTargetDoesNotEatTheNextArgument is review
-// finding F2 on #2064, and it is the cheapest kind of bug to ship: a boolean
-// flag that increments the argument index, in a loop that already increments.
-//
-// Every sibling boolean here - --background, --json,
-// --skip-native-review-fanout, --allow-prompt-head-mismatch - does NOT
-// increment, which is exactly why the extra line looked harmless. The symptom
-// is silent: the NEXT flag disappears, so the failure surfaces as a missing
-// --org-role or an unbound head rather than as a parse error.
-func TestParseAgentRunOptionsNoFixTargetDoesNotEatTheNextArgument(t *testing.T) {
-	var stderr bytes.Buffer
-	options, ok := parseAgentRunOptions("review", []string{
-		"reviewer", "review this", "--no-fix-target", "--org-role", "gm-transport", "--pr", "7",
-	}, &stderr)
-	if !ok {
-		t.Fatalf("parseAgentRunOptions failed: %q", stderr.String())
-	}
-	// The flags AFTER it must survive. Before the fix --org-role was consumed as
-	// this flag's value and every later flag shifted by one.
-	if options.orgRole != "gm-transport" {
-		t.Fatalf("orgRole = %q, want gm-transport: the boolean consumed the following argument", options.orgRole)
-	}
-	if options.prNumber != 7 {
-		t.Fatalf("prNumber = %d, want 7", options.prNumber)
-	}
-}
-
 func TestParseAgentRunOptionsCapturesModel(t *testing.T) {
 	tests := []struct {
 		name string

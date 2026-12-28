@@ -1457,8 +1457,6 @@ Usage of review request:
     	provider/model the review runs on, overriding the pool head
   -no-execution
     	review by reading code and the exact-head CI evidence only; the reviewer seat cannot run any program (omp, local backend, linux/amd64)
-  -no-fix-target
-    	accepted for compatibility and ignored: a review never routes a fix
   -org-role string
     	same as --role
   -part string

@@ -281,9 +281,6 @@ func runReviewRequest(args []string, stdout, stderr io.Writer) int {
 	var headSHA, orgRole string
 	fs.StringVar(&headSHA, "head-sha", "", "same as --head")
 	fs.StringVar(&orgRole, "org-role", "", "same as --role")
-	// --no-fix-target is accepted and ignored (#2586): fix-target routing is
-	// gone, and every seat's review command still passes the flag.
-	fs.Bool("no-fix-target", false, "accepted for compatibility and ignored: a review never routes a fix")
 	fs.Bool("background", false, "accepted for compatibility: the router always queues the review for the daemon")
 	var message string
 	fs.StringVar(&message, "message", "", "review instructions passed verbatim to the reviewer (same as a trailing positional)")

@@ -833,9 +833,6 @@ func parseAgentRunOptions(command string, args []string, stderr io.Writer) (agen
 			options.jsonOutput = true
 		case arg == "--skip-native-review-fanout":
 			options.skipNativeReviewFanout = true
-		case arg == "--no-fix-target":
-			// Accepted and ignored (#2586): fix-target routing is gone, and every
-			// seat's review command still passes the flag.
 		case arg == "--post-merge":
 			options.postMerge = true
 		case arg == "--full":
