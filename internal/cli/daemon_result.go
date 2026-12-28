@@ -552,7 +552,8 @@ func (w jobWorker) postJobResultComment(ctx context.Context, jobID string, agent
 	// refreshed here, ahead of the guards below, which exist for comment
 	// delivery only: a posted comment, a cancelled review or a missing
 	// commenter must not leave the status stale (#2908). AdvanceJob may have
-	// posted it already; CreateCommitStatus skips an unchanged one (#3001).
+	// posted it already: with ETag requests on, CreateCommitStatus skips an
+	// unchanged one (#3001); otherwise the repeat is harmless.
 	if payload.PullRequest > 0 {
 		if repo, err := github.ParseRepository(payload.Repo); err == nil {
 			w.refreshReviewLevelStatus(ctx, job, payload, repo)

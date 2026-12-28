@@ -12,9 +12,9 @@ func TestAgentReviewRejectsFixTargetFlags(t *testing.T) {
 	for _, flags := range [][]string{{"--lead", "implementer"}, {"--no-fix-target"}} {
 		var stderr bytes.Buffer
 		if _, ok := parseAgentRunOptions("review", append([]string{"reviewer", "Review it."}, flags...), &stderr); ok {
-			t.Fatalf("agent review accepted %s", flags[0])
+			t.Fatalf("reviewer review accepted %s", flags[0])
 		}
-		if want := `unknown agent review flag "` + flags[0] + `"`; !strings.Contains(stderr.String(), want) {
+		if want := `unknown reviewer review flag "` + flags[0] + `"`; !strings.Contains(stderr.String(), want) {
 			t.Fatalf("stderr = %q, want %s", stderr.String(), want)
 		}
 	}

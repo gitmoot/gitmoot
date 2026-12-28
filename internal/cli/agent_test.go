@@ -475,7 +475,7 @@ func TestRunAgentAskWarnsButDoesNotBlockOrchestration(t *testing.T) {
 	code := Run([]string{"ask", "planner", "create branch, commit, push, and open PR", "--home", home, "--repo", "owner/repo"}, &stdout, &stderr)
 	// The guard must not hard-block (rc 2). It falls through to dispatch and
 	// then fails downstream because the agent does not exist (rc 1). Asserting
-	// rc 1 *and* the "agent ask:" dispatch-error prefix positively confirms it
+	// rc 1 *and* the "ask:" dispatch-error prefix positively confirms it
 	// reached dispatch rather than returning a non-2 code before the guard.
 	if code != 1 {
 		t.Fatalf("exit code = %d, want 1 (guard bypassed, downstream dispatch failure)", code)

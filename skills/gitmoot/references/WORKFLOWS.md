@@ -397,7 +397,7 @@ that model gets; paths are masked for personal data only.
 A setting that cannot be read refuses the request, and the review level is
 `level3_required` with nothing sent to the model: an unsupported value, a key
 outside `[repos."owner/repo".review]`, or a key in a config file that
-is not valid TOML. The first two settings cover `review request`, `agent review` and
+is not valid TOML. The first two settings cover `review request`, `reviewer review` and
 `/gitmoot <reviewer> review` comments. A request through the hub passes the
 client machine's settings before it is sent (only the requester sees those
 counts), then the hub's. They do not mask
@@ -512,7 +512,7 @@ a comment or another table never turns it off.
    blocking `changes_requested` with open blocking findings in the pull
    request's untouched diff, Gitmoot skips starting a new review, keeps the
    pull request blocked, and reports that the earlier verdict and its findings
-   still stand: `review request` and foreground `agent review` (with an acting
+   still stand: `review request` and foreground `reviewer review` (with an acting
    org role) report the standing verdict and wake the requester with it, native
    follow-up keeps the task in `changes_requested` and records
    `review_skipped_standing_objection`, and PR-comment review replies on the
