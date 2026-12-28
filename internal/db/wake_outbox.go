@@ -150,9 +150,10 @@ type WakeOutboxObligation struct {
 	// LastError and UpdatedAt are the row's most recently recorded reason for
 	// not delivering ("" when none was recorded) and when it was recorded; the
 	// stale-notification flag reports them (#2303).
-	LastError      string
-	UpdatedAt      string
-	DirectivePhase string
+	LastError       string
+	UpdatedAt       string
+	DirectivePhase  string
+	DirectiveParked bool
 	// DirectiveBody is the directive's own actionable text, projected from the
 	// same query that derives the phase (#1981). A prompt that names a row
 	// instead of carrying its body forces the seat to fetch, and the fetch is
@@ -484,6 +485,7 @@ func listWakeOutboxObligations(
 	for rows.Next() {
 		var entry WakeOutboxEntry
 		var directivePhase string
+		var directiveParked bool
 		var directiveBody string
 		var deferralNoticeAt string
 		var message Message
@@ -491,7 +493,7 @@ func listWakeOutboxObligations(
 			&entry.ID, &entry.SourceKind, &entry.SourceID, &entry.TargetRole,
 			&entry.CoalesceKey, &entry.State, &entry.AttemptCount,
 			&entry.LastError, &entry.CreatedAt, &entry.AttemptedAt,
-			&entry.FinishedAt, &entry.UpdatedAt, &deferralNoticeAt, &directivePhase, &directiveBody,
+			&entry.FinishedAt, &entry.UpdatedAt, &deferralNoticeAt, &directivePhase, &directiveParked, &directiveBody,
 			&message.ID, &message.ThreadID, &message.Kind, &message.Sender, &message.Body, &message.SourcePayload, &message.Urgent, &message.FYI,
 		); err != nil {
 			return WakeOutboxObligationProjection{}, err
@@ -500,9 +502,10 @@ func listWakeOutboxObligations(
 			ID: entry.ID, SourceKind: entry.SourceKind, SourceID: entry.SourceID,
 			TargetRole: entry.TargetRole, CoalesceKey: entry.CoalesceKey,
 			CreatedAt: entry.CreatedAt, AttemptCount: entry.AttemptCount, LastError: entry.LastError, UpdatedAt: entry.UpdatedAt,
-			DirectivePhase: directivePhase,
-			DirectiveBody:  directiveBody,
-			MessageID:      message.ID, MessageThreadID: message.ThreadID,
+			DirectivePhase:  directivePhase,
+			DirectiveParked: directiveParked,
+			DirectiveBody:   directiveBody,
+			MessageID:       message.ID, MessageThreadID: message.ThreadID,
 			MessageKind: message.Kind, MessageSender: message.Sender,
 			MessageBody: message.Body, MessageSourcePayload: message.SourcePayload,
 			MessageUrgent:    message.Urgent,
@@ -643,6 +646,9 @@ SELECT wake_outbox.id, wake_outbox.source_kind, wake_outbox.source_id, target_ro
 			WHEN ` + wakeOutboxDestinationEvidenceExists + ` THEN 'completion'
 			ELSE 'acknowledgment'
 		END,
+		CASE WHEN inbox.kind = 'directive' THEN EXISTS (
+			SELECT 1 FROM workflow_notes d WHERE d.id = inbox.id AND TRIM(d.directive_parked_at) <> ''
+		) ELSE 0 END,
 		CASE
 			WHEN wake_outbox.source_kind != 'workflow_note' OR coalesce_key NOT LIKE 'directive:%' THEN ''
 			WHEN NOT ` + wakeOutboxBodyStates + ` THEN ''

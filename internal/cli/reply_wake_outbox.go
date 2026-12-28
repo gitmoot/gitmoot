@@ -1441,6 +1441,14 @@ func wakeOutboxEvent(batch []db.WakeOutboxObligation, now time.Time) (events.Eve
 				now,
 				workflow.RedactCommentText,
 			)
+			// Directive groups are keyed by source ID and phase. Only the
+			// addressed inbox row can identify a directive to verify; neither
+			// the preview nor a generic event payload can supply this hint.
+			if oldest.DirectivePhase == db.WakeOutboxDirectivePhaseAcknowledgment &&
+				oldest.MessageKind == "directive" && !oldest.MessageFYI && !oldest.DirectiveParked &&
+				oldest.MessageID > 0 && oldest.MessageID == oldest.MessageThreadID {
+				event.PendingDirectiveID = oldest.MessageID
+			}
 			switch oldest.DirectivePhase {
 			case db.WakeOutboxDirectivePhaseCompletion:
 				event.Cause = directiveCompletionOverdueCause

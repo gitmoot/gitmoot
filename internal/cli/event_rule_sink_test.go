@@ -27,6 +27,7 @@ type fakeEventWake struct {
 	prompt         string
 	panes          []string
 	prompts        []string
+	pendingIDs     []int64
 	labelToPane    map[string]string
 	stalled        bool
 	promptErr      error
@@ -40,7 +41,9 @@ func (f *fakeEventWake) Available(context.Context) bool {
 	return !f.unavailable
 }
 
-func (f *fakeEventWake) AgentNotify(_ context.Context, target cockpit.NotificationTarget, prompt string) (bool, bool, error) {
+func (f *fakeEventWake) AgentNotify(_ context.Context, target cockpit.NotificationTarget, notice cockpit.Notification) (bool, bool, error) {
+	prompt := notice.Prompt
+	f.pendingIDs = append(f.pendingIDs, notice.PendingDirectiveID)
 	f.promptCalls++
 	f.pane, f.prompt = target.Selector, prompt
 	f.panes = append(f.panes, target.Selector)

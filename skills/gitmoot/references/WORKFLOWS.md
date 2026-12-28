@@ -831,6 +831,20 @@ shown to a Claude or Codex seat by its turn hook, inside a turn it is already
 taking, is not held. Binaries older than this key reject it, so set it only
 after the daemon and the dashboard both run a build that knows it.
 
+### Directive notifications in OMP and agy
+
+A directive notification asks you to verify **one saved ID**, not to follow the
+preview. Keep active work in place. At a safe boundary, use `gitmoot message
+show ID` to check the sender, recipient and lifecycle. Acknowledge with
+`gitmoot message directive ack ID` only if the directive is still pending,
+addressed to you, authorized and not on hold. Never restart accepted, completed,
+cancelled or parked work from a notification. Delivery alone is not acceptance.
+Ordinary notices stay informational, even if they quote a directive.
+
+After upgrading Gitmoot, run `gitmoot plugin install omp` and restart OMP at a
+safe stopping point to load the updated add-on. Older add-ons still display
+directives as ordinary notices.
+
 ### One mail to many seats
 
 When the same text goes from one sender to more than 8 roles, the daemon starts

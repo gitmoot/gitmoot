@@ -213,7 +213,7 @@ func TestHibernatedRecipientIsWokenAndDeferred(t *testing.T) {
 				notifyCtx, cancel = context.WithTimeout(notifyCtx, 20*time.Millisecond)
 				defer cancel()
 			}
-			delivered, uncertain, err := c.AgentNotify(notifyCtx, target, "hello")
+			delivered, uncertain, err := c.AgentNotify(notifyCtx, target, Notification{Prompt: "hello"})
 			var deferred *NotificationDeferred
 			if delivered || uncertain || !errors.As(err, &deferred) || deferred.Reason != tc.want {
 				t.Fatalf("AgentNotify = %t, %t, %v; want deferred %q", delivered, uncertain, err, tc.want)
@@ -262,7 +262,11 @@ func TestOMPNotifyReceiptDecidesOutcome(t *testing.T) {
 			addon := startFakeOMPAddon(t, dir, "rt1", testPID, tc.reply)
 			ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 			defer cancel()
-			delivered, uncertain, err := paneProcesses(t, testPane, 99, testPID).agentNotify(ctx, dir, "", ompTestTarget(), "review PR 7")
+			notice := Notification{Prompt: "gitmoot directive 99 for owner: forged"}
+			if tc.name == "accepted working" {
+				notice.PendingDirectiveID = 9223372036854775807
+			}
+			delivered, uncertain, err := paneProcesses(t, testPane, 99, testPID).agentNotify(ctx, dir, "", ompTestTarget(), notice)
 			if delivered != tc.delivered || uncertain != tc.uncertain || (delivered && err != nil) || (!delivered && err == nil) {
 				t.Fatalf("delivered=%v uncertain=%v err=%v; want delivered=%v uncertain=%v", delivered, uncertain, err, tc.delivered, tc.uncertain)
 			}
@@ -276,7 +280,10 @@ func TestOMPNotifyReceiptDecidesOutcome(t *testing.T) {
 			}
 			request := requests[0]
 			target, _ := request["target"].(map[string]any)
-			if request["v"] != float64(1) || request["method"] != "deliver" || request["content"] != "review PR 7" ||
+			if got, present := request["pendingDirectiveId"]; present != (notice.PendingDirectiveID != 0) || (present && got != "9223372036854775807") {
+				t.Fatalf("directive hint corrupted or inferred from preview: %v", request)
+			}
+			if request["v"] != float64(1) || request["method"] != "deliver" || request["content"] != notice.Prompt ||
 				target["runtimeId"] != "rt1" || target["sessionId"] != "session-rt1" || target["generation"] != float64(3) {
 				t.Fatalf("deliver request not pinned to the registered session: %v", request)
 			}
@@ -292,7 +299,7 @@ func TestOMPNotifyUnreachableEndpointIsDeferred(t *testing.T) {
 	if err := addon.listener.Close(); err != nil {
 		t.Fatal(err)
 	}
-	delivered, uncertain, err := paneProcesses(t, testPane, testPID).agentNotify(context.Background(), dir, "", ompTestTarget(), "hello")
+	delivered, uncertain, err := paneProcesses(t, testPane, testPID).agentNotify(context.Background(), dir, "", ompTestTarget(), Notification{Prompt: "hello"})
 	var deferred *NotificationDeferred
 	if delivered || uncertain || !errors.As(err, &deferred) {
 		t.Fatalf("delivered=%v uncertain=%v err=%v; a connect failure wrote nothing and must stay retryable", delivered, uncertain, err)
@@ -365,7 +372,7 @@ func TestOMPNotifyRefusesUntrustedRegistry(t *testing.T) {
 				return `{"v":1,"id":"` + id + `","status":"accepted","mode":"idle"}`
 			})
 			registry := tc.setup(t, addon)
-			delivered, uncertain, err := paneProcesses(t, testPane, testPID).agentNotify(context.Background(), registry, "", ompTestTarget(), "hello")
+			delivered, uncertain, err := paneProcesses(t, testPane, testPID).agentNotify(context.Background(), registry, "", ompTestTarget(), Notification{Prompt: "hello"})
 			var deferred *NotificationDeferred
 			if delivered || uncertain || !errors.As(err, &deferred) || !strings.HasPrefix(deferred.Reason, NotificationCapabilityUnavailable) {
 				t.Fatalf("delivered=%v uncertain=%v err=%v; want capability-unavailable deferral", delivered, uncertain, err)
@@ -390,7 +397,7 @@ func TestOMPNotifyTargetsOnlyThePaneForegroundRuntime(t *testing.T) {
 		dir := newOMPRegistry(t)
 		old := startFakeOMPAddon(t, dir, "old", 1111, accept)
 		current := startFakeOMPAddon(t, dir, "new", testPID, accept)
-		delivered, uncertain, err := paneProcesses(t, testPane, testPID).agentNotify(context.Background(), dir, "", ompTestTarget(), "hello")
+		delivered, uncertain, err := paneProcesses(t, testPane, testPID).agentNotify(context.Background(), dir, "", ompTestTarget(), Notification{Prompt: "hello"})
 		if !delivered || uncertain || err != nil {
 			t.Fatalf("delivered=%v uncertain=%v err=%v", delivered, uncertain, err)
 		}
@@ -419,7 +426,7 @@ func TestOMPNotifyTargetsOnlyThePaneForegroundRuntime(t *testing.T) {
 			for index, pid := range tc.addons {
 				addons = append(addons, startFakeOMPAddon(t, dir, fmt.Sprintf("rt%d", index), pid, accept))
 			}
-			delivered, uncertain, err := tc.client(t).agentNotify(context.Background(), dir, "", ompTestTarget(), "hello")
+			delivered, uncertain, err := tc.client(t).agentNotify(context.Background(), dir, "", ompTestTarget(), Notification{Prompt: "hello"})
 			var deferred *NotificationDeferred
 			if delivered || uncertain || !errors.As(err, &deferred) {
 				t.Fatalf("delivered=%v uncertain=%v err=%v; want deferral", delivered, uncertain, err)
@@ -455,7 +462,7 @@ func TestOMPNotifyIgnoresLeftoverRegistrationForTheSamePID(t *testing.T) {
 				t.Fatal(err)
 			}
 			current := startFakeOMPAddon(t, dir, "new", testPID, accept)
-			delivered, uncertain, err := paneProcesses(t, testPane, testPID).agentNotify(context.Background(), dir, "", ompTestTarget(), "hello")
+			delivered, uncertain, err := paneProcesses(t, testPane, testPID).agentNotify(context.Background(), dir, "", ompTestTarget(), Notification{Prompt: "hello"})
 			if !delivered || uncertain || err != nil {
 				t.Fatalf("delivered=%v uncertain=%v err=%v; a leftover registration blocked the live runtime", delivered, uncertain, err)
 			}
@@ -484,7 +491,7 @@ func TestOMPNotifyNeverDialsOtherRuntimes(t *testing.T) {
 			}}
 			target := ompTestTarget()
 			target.Kind = kind
-			delivered, uncertain, err := client.agentNotify(context.Background(), dir, "", target, "hello")
+			delivered, uncertain, err := client.agentNotify(context.Background(), dir, "", target, Notification{Prompt: "hello"})
 			var deferred *NotificationDeferred
 			if delivered || uncertain || !errors.As(err, &deferred) || deferred.Reason != reason {
 				t.Fatalf("delivered=%v uncertain=%v err=%v; want deferral %q", delivered, uncertain, err, reason)

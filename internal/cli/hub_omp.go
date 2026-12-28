@@ -29,7 +29,7 @@ type hubOMPClaimed struct {
 	ID        int64  `json:"id"`
 	Attempt   string `json:"attempt"`
 	MessageID int64  `json:"message_id"`
-	Prompt    string `json:"prompt"`
+	cockpit.Notification
 }
 
 // hubOMPInFlight remembers claimed rows between claim and finish so a
@@ -167,7 +167,7 @@ func registerHubOMPEndpoints(handle func(string, hubHandler), store *db.Store) {
 			}
 			inboxWakeDetail(members, &event)
 			claimed[index] = hubOMPClaimed{ID: members[0].ID, Attempt: attempt, MessageID: members[0].MessageID,
-				Prompt: eventRuleWakePrompt(batch[0].rule.OnKind, event)}
+				Notification: eventRuleNotification(batch[0].rule, event)}
 			rows[index] = members[0]
 		}
 		// All or nothing: a row taken meanwhile by the daemon or another

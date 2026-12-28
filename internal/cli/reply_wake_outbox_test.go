@@ -1153,7 +1153,7 @@ func (w *blockingReplyWake) Available(context.Context) bool {
 	return true
 }
 
-func (w *blockingReplyWake) AgentNotify(ctx context.Context, _ cockpit.NotificationTarget, _ string) (bool, bool, error) {
+func (w *blockingReplyWake) AgentNotify(ctx context.Context, _ cockpit.NotificationTarget, _ cockpit.Notification) (bool, bool, error) {
 	close(w.started)
 	select {
 	case <-w.release:

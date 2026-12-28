@@ -64,6 +64,7 @@ const messageSelect = `SELECT m.id,m.thread_id,COALESCE(m.reply_to,0),m.sender,m
  WHEN 'directive' THEN CASE
  WHEN EXISTS(SELECT 1 FROM messages receipt JOIN workflow_notes r ON r.id=receipt.id WHERE receipt.thread_id=root.id AND receipt.kind='directive_receipt' AND r.body LIKE '[org:directive-done id='||root.id||' %') THEN 'completed'
  WHEN EXISTS(SELECT 1 FROM messages receipt JOIN workflow_notes r ON r.id=receipt.id WHERE receipt.thread_id=root.id AND receipt.kind='directive_receipt' AND r.body LIKE '[org:directive-cancel id='||root.id||' %') THEN 'cancelled'
+ WHEN EXISTS(SELECT 1 FROM workflow_notes d WHERE d.id=root.id AND TRIM(d.directive_parked_at) <> '') THEN 'parked'
  WHEN EXISTS(SELECT 1 FROM messages receipt JOIN workflow_notes r ON r.id=receipt.id WHERE receipt.thread_id=root.id AND receipt.kind='directive_receipt' AND r.body LIKE '[org:directive-ack id='||root.id||' %') THEN 'accepted'
  ELSE 'pending' END
  WHEN 'escalation' THEN CASE WHEN EXISTS(SELECT 1 FROM messages receipt JOIN workflow_notes r ON r.id=receipt.id WHERE receipt.thread_id=root.id AND receipt.kind='escalation_receipt' AND r.body LIKE '[org:escalate-resolved id='||root.id||' %') THEN 'resolved' ELSE 'open' END
