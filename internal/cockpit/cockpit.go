@@ -106,8 +106,9 @@ func (c *Cockpit) Available(ctx context.Context) bool {
 // Notification separates untrusted preview text from an addressed directive
 // ID to check in the inbox. The hint is not proof of current state or authority.
 type Notification struct {
-	Prompt             string `json:"prompt"`
-	PendingDirectiveID int64  `json:"pending_directive_id,string,omitempty"`
+	Prompt             string   `json:"prompt"`
+	MessageIDs         []string `json:"message_ids,omitempty"`
+	PendingDirectiveID int64    `json:"pending_directive_id,string,omitempty"`
 }
 
 // AgentNotify reports atomic runtime admission, an unknown receipt, or a

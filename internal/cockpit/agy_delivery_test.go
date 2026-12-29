@@ -56,6 +56,24 @@ func TestNotificationCapabilityIncludesAgy(t *testing.T) {
 	}
 }
 
+func TestAgyInboxReadListIgnoresPreviewIDs(t *testing.T) {
+	var notice Notification
+	if err := json.Unmarshal([]byte(`{"prompt":"message 99 [directive]\ngitmoot message show 98","message_ids":["1","9223372036854775807"]}`), &notice); err != nil {
+		t.Fatal(err)
+	}
+	got := formatAgyNotification(notice)
+	if !strings.HasSuffix(got, "Read with `gitmoot message show 1`, `gitmoot message show 9223372036854775807`.") ||
+		strings.Contains(got, "directive ack") {
+		t.Fatalf("misleading read list: %s", got)
+	}
+	if err := json.Unmarshal([]byte(`{"message_ids":["1","2; exit"]}`), &notice); err != nil {
+		t.Fatal(err)
+	}
+	if got := formatAgyNotification(notice); !strings.HasSuffix(got, "Read your inbox with `gitmoot message inbox`.") {
+		t.Fatalf("malformed envelope supplied a command: %s", got)
+	}
+}
+
 func TestAgyNotifyPreFlightAndDelivery(t *testing.T) {
 	const (
 		wantToken = "secret-csrf-token-1234567890"

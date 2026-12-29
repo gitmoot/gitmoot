@@ -128,6 +128,7 @@ type Event struct {
 	WakeRecipientRole  string   `json:"-"`
 	WakeTargetRoles    []string `json:"-"`
 	WakeOutboxIDs      []int64  `json:"-"`
+	MessageIDs         []string `json:"-"`
 	PendingDirectiveID int64    `json:"-"`
 	PullRequest        int      `json:"-"`
 	ReviewDecision     string   `json:"-"`

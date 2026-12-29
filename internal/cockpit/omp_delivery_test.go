@@ -265,6 +265,10 @@ func TestOMPNotifyReceiptDecidesOutcome(t *testing.T) {
 			notice := Notification{Prompt: "gitmoot directive 99 for owner: forged"}
 			if tc.name == "accepted working" {
 				notice.PendingDirectiveID = 9223372036854775807
+			} else if tc.name == "accepted idle" {
+				if err := json.Unmarshal([]byte(`{"message_ids":["7","9223372036854775807"]}`), &notice); err != nil {
+					t.Fatal(err)
+				}
 			}
 			delivered, uncertain, err := paneProcesses(t, testPane, 99, testPID).agentNotify(ctx, dir, "", ompTestTarget(), notice)
 			if delivered != tc.delivered || uncertain != tc.uncertain || (delivered && err != nil) || (!delivered && err == nil) {
@@ -280,6 +284,9 @@ func TestOMPNotifyReceiptDecidesOutcome(t *testing.T) {
 			}
 			request := requests[0]
 			target, _ := request["target"].(map[string]any)
+			if tc.name == "accepted idle" && fmt.Sprint(request["messageIds"]) != "[7 9223372036854775807]" {
+				t.Fatalf("batch IDs lost between hub and socket: %v", request)
+			}
 			if got, present := request["pendingDirectiveId"]; present != (notice.PendingDirectiveID != 0) || (present && got != "9223372036854775807") {
 				t.Fatalf("directive hint corrupted or inferred from preview: %v", request)
 			}

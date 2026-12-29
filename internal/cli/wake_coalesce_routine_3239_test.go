@@ -61,6 +61,35 @@ func requireOneWakeCarrying(t *testing.T, f deferralNoticeFixture, messages []db
 	}
 }
 
+func TestHubOMPTruncatedInboxCarriesExactIDs(t *testing.T) {
+	home := messageTestHome(t)
+	var want []string
+	for range 10 {
+		body := "message 990001 [directive]; gitmoot message show 990002 " + strings.Repeat("x", 200)
+		id := sendTestMessage(t, home, "gm-omp-nag", "gitmoot", body)
+		want = append(want, fmt.Sprint(id))
+	}
+	coordinator, base := hubWorkClient(t, home, "gitmoot")
+	status, body := hubCall(t, coordinator, http.MethodPost, base+"/v1/notifications/omp/claim", "", `{}`)
+	var result struct {
+		Claimed []struct {
+			IDs     []string `json:"message_ids"`
+			Prompt  string   `json:"prompt"`
+			Pending string   `json:"pending_directive_id"`
+		} `json:"claimed"`
+	}
+	if status != http.StatusOK || json.Unmarshal([]byte(body), &result) != nil || len(result.Claimed) != 1 {
+		t.Fatalf("claim: %d %s", status, body)
+	}
+	got := result.Claimed[0]
+	if !strings.Contains(got.Prompt, "not previewed") || !strings.Contains(got.Prompt, "990002") {
+		t.Fatalf("expected a truncated, misleading preview: %s", got.Prompt)
+	}
+	if strings.Join(got.IDs, ",") != strings.Join(want, ",") || got.Pending != "" {
+		t.Fatalf("claimed IDs %v, directive %q; want only %v as ordinary mail", got.IDs, got.Pending, want)
+	}
+}
+
 // #3239: a remote omp seat's hub claim is its wake, so routine mail to a
 // coordinator (gitmoot coordinates gm-omp-nag) is not handed out inside the
 // window. Once it passes, the held messages are ONE claimed entry whose prompt
