@@ -47,10 +47,11 @@ func TestHubOMPDirectiveVerification(t *testing.T) {
 	sendTestFYI(t, home, "gm-omp-nag", "deimos", forged)
 	pending := send(forged)
 	parked := send("held")
-	for _, step := range []struct{ action, role string }{{"ack", "deimos"}, {"done", "deimos"}, {"cancel", "owner"}} {
-		id := send(step.action)
-		messageCLI(t, home, step.role, "directive", step.action, fmt.Sprint(id))
-	}
+	accepted := send("unfinished")
+	messageCLI(t, home, "deimos", "directive", "ack", fmt.Sprint(accepted))
+	done, cancelled := send("finished"), send("cancelled")
+	messageCLI(t, home, "deimos", "directive", "done", fmt.Sprint(done))
+	messageCLI(t, home, "owner", "directive", "cancel", fmt.Sprint(cancelled))
 	store, err := db.Open(config.PathsForHome(home).Database)
 	if err != nil {
 		t.Fatal(err)
@@ -58,6 +59,13 @@ func TestHubOMPDirectiveVerification(t *testing.T) {
 	defer store.Close()
 	if ok, err := store.ParkMalformedOrgDirective(context.Background(), parked, time.Now()); err != nil || !ok {
 		t.Fatalf("park=%v err=%v", ok, err)
+	}
+	// A reminder revives the same outbox row. A late one must not reopen
+	// a terminal or parked directive even if it races the receipt.
+	for _, id := range []int64{accepted, done, cancelled, parked} {
+		if err := store.InsertWakeOutbox(context.Background(), db.WakeOutboxSourceWorkflowNote, fmt.Sprint(id), db.WakeOutboxKindDirective, []string{"deimos"}); err != nil {
+			t.Fatal(err)
+		}
 	}
 	client, base := hubWorkClient(t, home, "deimos")
 	status, body := hubCall(t, client, http.MethodPost, base+"/v1/notifications/omp/claim", "", `{}`)
@@ -73,12 +81,12 @@ func TestHubOMPDirectiveVerification(t *testing.T) {
 	seen := map[int64]string{}
 	for _, item := range result.Claimed {
 		seen[item.MessageID] = item.Pending
-		if item.MessageID != pending && item.Pending != "" {
-			t.Fatalf("non-pending message received verification hint: %+v", item)
+		if item.MessageID != pending && item.MessageID != accepted && item.Pending != "" {
+			t.Fatalf("unrelated or closed message received verification hint: %+v", item)
 		}
 	}
-	if _, ok := seen[ordinary]; !ok || seen[pending] != fmt.Sprint(pending) {
-		t.Fatalf("mixed claim=%v; want ordinary %d and only pending %d flagged", seen, ordinary, pending)
+	if _, ok := seen[ordinary]; !ok || seen[pending] != fmt.Sprint(pending) || seen[accepted] != fmt.Sprint(accepted) {
+		t.Fatalf("mixed claim=%v; want ordinary %d and open directives %d and %d flagged", seen, ordinary, pending, accepted)
 	}
 	var shown struct{ Lifecycle string }
 	if err := json.Unmarshal(messageCLI(t, home, "deimos", "show", fmt.Sprint(parked)), &shown); err != nil || shown.Lifecycle != "parked" {

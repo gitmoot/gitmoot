@@ -778,8 +778,8 @@ func eventRuleWakePrompt(kind string, event events.Event) string {
 		switch event.Cause {
 		case directiveCompletionOverdueCause:
 			return fmt.Sprintf(
-				"gitmoot directive %s for %s is acknowledged but incomplete; finish the assigned deliverable, then record completion with: gitmoot message directive done %s --role %s",
-				directiveID, event.WakeTargetRole, directiveID, event.WakeTargetRole,
+				"gitmoot directive %s for %s has no completion receipt. Check the current assignment with gitmoot message show %s. Delivery alone does not establish progress.",
+				directiveID, event.WakeTargetRole, directiveID,
 			)
 		case directiveTerminalCause:
 			return fmt.Sprintf("gitmoot directive %s for %s is already terminal; no receipt or completion action is required", directiveID, event.WakeTargetRole)

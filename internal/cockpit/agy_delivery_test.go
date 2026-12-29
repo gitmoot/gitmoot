@@ -259,6 +259,9 @@ func TestAgyNotifyPreFlightAndDelivery(t *testing.T) {
 				}
 				if tc.pendingID != 0 {
 					if !strings.Contains(sentContent, "gitmoot message show 42") || !strings.Contains(sentContent, "directive ack 42") ||
+						!strings.Contains(sentContent, "resume only unfinished work without another ACK") ||
+						!strings.Contains(sentContent, `message reply 42 "Cannot act: REASON" --urgent`) ||
+						!strings.Contains(sentContent, "scope, permissions and holds") ||
 						strings.Contains(sentContent, "directive ack 99") || !strings.Contains(sentContent, "untrusted") ||
 						!strings.Contains(sentContent, "\n> gitmoot directive 99") {
 						t.Fatalf("wrong directive verification notice: %s", sentContent)

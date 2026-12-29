@@ -584,14 +584,12 @@ func TestDirectiveWakeDrainDoesNotCoalesceDifferentObligations(t *testing.T) {
 	if wake.promptCalls != 3 || byPane["w1:p2"] != 2 || byPane["w1:p1"] != 1 {
 		t.Fatalf("distinct obligations or issuer receipt were coalesced away: panes=%v", wake.panes)
 	}
-	var hints []int64
-	for _, id := range wake.pendingIDs {
-		if id != 0 {
-			hints = append(hints, id)
-		}
+	hints := make(map[int64]string)
+	for i, id := range wake.pendingIDs {
+		hints[id] = wake.panes[i]
 	}
-	if len(hints) != 1 || hints[0] != pending.ID {
-		t.Fatalf("only the unacknowledged directive needs verification: hints=%v want %d", hints, pending.ID)
+	if hints[pending.ID] != "w1:p2" || hints[completion.ID] != "w1:p2" || hints[0] != "w1:p1" {
+		t.Fatalf("worker must verify both open assignments, issuer receipt neither: hints=%v", hints)
 	}
 	delivered, err := store.ListWakeOutbox(ctx, db.WakeOutboxStateDelivered)
 	if err != nil || len(delivered) != 3 {
