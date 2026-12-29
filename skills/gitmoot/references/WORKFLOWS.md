@@ -845,6 +845,30 @@ After upgrading Gitmoot, run `gitmoot plugin install omp` and restart OMP at a
 safe stopping point to load the updated add-on. Older add-ons still display
 directives as ordinary notices.
 
+### When an accepted directive is overdue
+
+`[org].directive_done_ttl` (or `--done-ttl` for one directive) is the time a
+target has to record completion after the receipt. When it passes:
+
+1. The **sender** gets one `@system` notice with the directive ID. It comes once
+   per directive, before the sender's parent hears anything, and also while the
+   target is working. A sender at the top of the org, without a parent role,
+   gets none.
+2. The target is reminded, up to `[org].directive_max_nudges` times. A target
+   that is working is not interrupted.
+3. After the last reminder, or if the target works on far past that point, the
+   sender's parent is told once. The directive stays open.
+
+With `directive_max_nudges = 1` all three come together.
+
+A receipt proves delivery, not progress, and the notice does not show that
+nothing was done. Look for evidence or a blocker first (`gitmoot message show
+ID`, the branch, the pull request, replies), then ask the target. Finished work
+is recorded by the target with `gitmoot message directive done ID`; an
+assignment that is no longer wanted is ended by the sender with `gitmoot message
+directive cancel ID`. While an older open directive to the same target runs, a
+newer one waits its turn and is not reported.
+
 ### One mail to many seats
 
 When the same text goes from one sender to more than 8 roles, the daemon starts

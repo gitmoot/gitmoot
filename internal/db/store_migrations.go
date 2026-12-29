@@ -3759,6 +3759,11 @@ CREATE INDEX IF NOT EXISTS idx_messages_sender_id
 	`
 ALTER TABLE org_seat_agent_identity ADD COLUMN alerted_at TEXT NOT NULL DEFAULT '';
 	`,
+	// #3447: when an accepted directive first passes its completion time, its
+	// sender hears once. The stamp is set in the same transaction as the notice.
+	`
+ALTER TABLE workflow_notes ADD COLUMN directive_sender_notified_at TEXT NOT NULL DEFAULT '';
+	`,
 }
 
 // idxWakeOutboxOpenTerm2913 is the WHERE of the partial idx_wake_outbox_open

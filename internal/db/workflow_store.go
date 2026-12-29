@@ -104,6 +104,9 @@ type OrgDirectiveObligation struct {
 	// stays open and VISIBLE in this list.
 	DoneNudgeCount int
 	ExhaustedAt    string
+	// SenderNotifiedAt is when the sender was told, once, that the completion
+	// time passed (#3447). Only ListOpenOrgDirectiveObligations fills it.
+	SenderNotifiedAt string
 	// #1635: a non-empty ParkedAt suspends the nudge ladder while the target
 	// seat is out of rotation — distinct from ExhaustedAt (terminal) and from
 	// done/cancel (obligation ended). Parked rows leave the open sweep entirely
@@ -1290,7 +1293,7 @@ WITH ` + directiveTerminalMarkersCTE + `,
 ` + directiveAckMarkersCTE + `
 SELECT d.id, d.workflow_id, d.author, d.body, d.repo, d.created_at,
 	d.directive_nudge_count, d.directive_last_nudged_at, d.directive_done_ttl_seconds,
-	d.directive_done_nudge_count, d.directive_exhausted_at,
+	d.directive_done_nudge_count, d.directive_exhausted_at, d.directive_sender_notified_at,
 	COALESCE(a.acked_at, '')
 FROM workflow_notes d
 LEFT JOIN acks a ON a.wid = d.workflow_id AND a.target = CAST(d.id AS TEXT)
@@ -1341,7 +1344,7 @@ func (s *Store) ListOpenOrgDirectiveObligations(ctx context.Context, limit int) 
 			&item.ID, &item.WorkflowID, &item.Author, &item.Body, &item.Repo,
 			&item.CreatedAt, &item.NudgeCount,
 			&item.LastNudgedAt, &item.DoneTTLOverrideSeconds,
-			&item.DoneNudgeCount, &item.ExhaustedAt, &item.AckedAt,
+			&item.DoneNudgeCount, &item.ExhaustedAt, &item.SenderNotifiedAt, &item.AckedAt,
 		); err != nil {
 			return nil, err
 		}
