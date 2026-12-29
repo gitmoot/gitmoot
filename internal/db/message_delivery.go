@@ -104,6 +104,63 @@ WHERE id = ? AND state = 'pending' AND deferral_notice_at = ''
 	return true, tx.Commit()
 }
 
+// SendOrgDirectiveOverdueNotice tells a directive's sender once that the
+// directive passed its completion time (#3447). The stamp and the system
+// message share ONE transaction: a repeated or concurrent sweep sends nothing
+// more, and a failed send stays owed. The stamp matches only a directive that
+// is still open, so one that was completed, cancelled, parked or exhausted
+// after the sweep listed it returns false and writes nothing.
+func (s *Store) SendOrgDirectiveOverdueNotice(ctx context.Context, id int64, sender, body string, now time.Time) (bool, error) {
+	sender = strings.TrimSpace(sender)
+	if id <= 0 || sender == "" || sender == MessageSystemSender || strings.TrimSpace(body) == "" {
+		return false, errors.New("directive overdue notice needs a directive, a sender and a body")
+	}
+	writeCtx, cancel := s.durableWriteContext(ctx, 2)
+	defer cancel()
+	sent := false
+	err := retryBusyWrite(writeCtx, func() error {
+		var err error
+		sent, err = s.sendOrgDirectiveOverdueNoticeOnce(writeCtx, id, sender, body, now)
+		return err
+	})
+	return sent, err
+}
+
+func (s *Store) sendOrgDirectiveOverdueNoticeOnce(ctx context.Context, id int64, sender, body string, now time.Time) (bool, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	result, err := tx.ExecContext(ctx, `
+UPDATE workflow_notes SET directive_sender_notified_at = ?
+WHERE id = ?
+	AND directive_sender_notified_at = ''
+	AND TRIM(directive_exhausted_at) = ''
+	AND TRIM(directive_parked_at) = ''
+	AND substr(body, 1, length('[org:directive ')) = '[org:directive '
+	AND NOT EXISTS (
+		SELECT 1 FROM workflow_notes r
+		WHERE r.workflow_id = workflow_notes.workflow_id AND (
+			substr(r.body, 1, length('[org:directive-cancel id=' || workflow_notes.id || ' ')) = '[org:directive-cancel id=' || workflow_notes.id || ' '
+			OR substr(r.body, 1, length('[org:directive-done id=' || workflow_notes.id || ' ')) = '[org:directive-done id=' || workflow_notes.id || ' '
+		)
+	)`, now.UTC().Format(time.RFC3339Nano), id)
+	if err != nil {
+		return false, err
+	}
+	if changed, err := result.RowsAffected(); err != nil || changed == 0 {
+		return false, err
+	}
+	if err := insertSystemMessageTx(ctx, tx, sender, body); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 // SendSeatWakeStallNotice tells a seat's org parent that wakes for the seat
 // are still undelivered (#3009). It stamps deferral_notice_at on every row in
 // wakeIDs that is still pending, unstamped and carries no message from another

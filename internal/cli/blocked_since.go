@@ -651,6 +651,7 @@ func evaluateOrgDirectiveTTLs(ctx context.Context, store *db.Store, sink events.
 			}
 		}
 		if !unacked {
+			notifyDirectiveSenderOverdue(ctx, store, orgConfig, item, from, to, anchor, ttl, workingSeats, stdout, now)
 			switch directiveCompletionNagDecision(workingSeats, to, anchor, ttl, orgConfig.DirectiveMaxNudges(), now) {
 			case directiveNagDefer:
 				writeLine(stdout,
@@ -709,6 +710,54 @@ func evaluateOrgDirectiveTTLs(ctx context.Context, store *db.Store, sink events.
 		}
 	}
 	return nil
+}
+
+// notifyDirectiveSenderOverdue tells the sender once that an accepted directive
+// passed its completion time, before the ladder can reach the sender's parent
+// (#3447). It runs for a working target too: that seat is not interrupted, so
+// otherwise the parent would be the first to hear. The ladder never depends on
+// it; a failed notice stays owed and is retried when the directive is next due.
+// A top role gets none: nobody stands between it and the owner.
+func notifyDirectiveSenderOverdue(
+	ctx context.Context,
+	store *db.Store,
+	orgConfig config.OrgConfig,
+	item db.OrgDirectiveObligation,
+	sender, target string,
+	receivedAt time.Time,
+	ttl time.Duration,
+	working map[string]struct{},
+	stdout io.Writer,
+	now time.Time,
+) {
+	role, ok := orgConfig.Role(sender)
+	if item.SenderNotifiedAt != "" || !ok || strings.TrimSpace(role.Parent) == "" || strings.EqualFold(role.Name, target) {
+		return
+	}
+	_, targetWorking := working[strings.ToLower(strings.TrimSpace(target))]
+	sent, err := store.SendOrgDirectiveOverdueNotice(ctx, item.ID, role.Name,
+		directiveSenderOverdueNoticeBody(item.ID, role.Name, target, receivedAt, ttl, targetWorking), now)
+	if err != nil {
+		writeLine(stdout, "message directive %d sender overdue notice failed: %v", item.ID, err)
+	} else if sent {
+		writeLine(stdout, "message directive %d first overdue: told its sender %s", item.ID, role.Name)
+	}
+}
+
+func directiveSenderOverdueNoticeBody(id int64, sender, target string, receivedAt time.Time, ttl time.Duration, targetWorking bool) string {
+	state := ""
+	if targetWorking {
+		state = fmt.Sprintf(" %s is working right now, on this or something else.", target)
+	}
+	return fmt.Sprintf(
+		"Your directive %d to %s is overdue: received %s, completion time %s, no completion recorded."+
+			" The receipt only shows that it arrived, not that work started; this notice does not show that nothing was done.%s"+
+			" Look for evidence or a blocker first: gitmoot message show %d, then the branch, pull request or replies; if they do not answer it, ask %s."+
+			" If the work is done, %s records it with: gitmoot message directive done %d --role %s."+
+			" If it is no longer wanted: gitmoot message directive cancel %d --role %s."+
+			" You get this once. Without a completion or cancellation, the reminders to %s go on and your parent role is told at the end.",
+		id, target, receivedAt.UTC().Format("2006-01-02 15:04Z"), ttl, state,
+		id, target, target, id, target, id, sender, target)
 }
 
 // directiveWorkingPresenceFreshness bounds how old a `working` observation may
