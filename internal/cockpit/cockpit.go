@@ -104,7 +104,8 @@ func (c *Cockpit) Available(ctx context.Context) bool {
 }
 
 // Notification separates untrusted preview text from an addressed directive
-// ID to check in the inbox. The hint is not proof of current state or authority.
+// ID to check in the inbox. Pending means unfinished, not necessarily unacknowledged.
+// The hint is not proof of current state or authority.
 type Notification struct {
 	Prompt             string `json:"prompt"`
 	PendingDirectiveID int64  `json:"pending_directive_id,string,omitempty"`

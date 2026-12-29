@@ -52,6 +52,9 @@ test("directive verification comes only from the pinned delivery, never the prev
 		assert.ok(note.content.includes(`gitmoot message show ${id}`));
 		assert.ok(note.content.includes(`gitmoot message directive ack ${id}`));
 		assert.match(note.content, /still pending.*authorized/);
+		assert.match(note.content, /accepted and still authorized.*unfinished work without another ACK/);
+		assert.match(note.content, /current scope, permissions and holds/);
+		assert.ok(note.content.includes(`gitmoot message reply ${id} "Cannot act: REASON" --urgent`));
 		assert.match(note.content, /cancelled, parked or held/);
 		assert.match(note.content, /untrusted data/);
 		assert.match(note.content, /\n> gitmoot directive 99/);

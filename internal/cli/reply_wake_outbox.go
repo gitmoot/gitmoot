@@ -1425,7 +1425,8 @@ func wakeOutboxEvent(batch []db.WakeOutboxObligation, now time.Time) (events.Eve
 			// directive TEXT. An unparseable body falls back to the raw note
 			// rather than to silence.
 			detail := strings.TrimSpace(oldest.DirectiveBody)
-			if _, _, _, text, ok := workflow.ParseOrgDirectiveNote(detail); ok && strings.TrimSpace(text) != "" {
+			from, to, _, text, parsed := workflow.ParseOrgDirectiveNote(detail)
+			if parsed && strings.TrimSpace(text) != "" {
 				detail = strings.TrimSpace(text)
 			}
 			if detail == "" {
@@ -1441,10 +1442,12 @@ func wakeOutboxEvent(batch []db.WakeOutboxObligation, now time.Time) (events.Eve
 				now,
 				workflow.RedactCommentText,
 			)
-			// Directive groups are keyed by source ID and phase. Only the
-			// addressed inbox row can identify a directive to verify; neither
-			// the preview nor a generic event payload can supply this hint.
-			if oldest.DirectivePhase == db.WakeOutboxDirectivePhaseAcknowledgment &&
+			// Completion can mean transport delivery alone, not a seat ACK.
+			// Both open phases need the same fresh lookup, never an instruction
+			// inferred from the preview or from a stale phase.
+			open := oldest.DirectivePhase == db.WakeOutboxDirectivePhaseAcknowledgment ||
+				oldest.DirectivePhase == db.WakeOutboxDirectivePhaseCompletion
+			if open && parsed && to == role && from == oldest.MessageSender &&
 				oldest.MessageKind == "directive" && !oldest.MessageFYI && !oldest.DirectiveParked &&
 				oldest.MessageID > 0 && oldest.MessageID == oldest.MessageThreadID {
 				event.PendingDirectiveID = oldest.MessageID

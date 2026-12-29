@@ -835,11 +835,19 @@ after the daemon and the dashboard both run a build that knows it.
 
 A directive notification asks you to verify **one saved ID**, not to follow the
 preview. Keep active work in place. At a safe boundary, use `gitmoot message
-show ID` to check the sender, recipient and lifecycle. Acknowledge with
-`gitmoot message directive ack ID` only if the directive is still pending,
-addressed to you, authorized and not on hold. Never restart accepted, completed,
-cancelled or parked work from a notification. Delivery alone is not acceptance.
-Ordinary notices stay informational, even if they quote a directive.
+show ID` and `gitmoot message show ID --thread`. Verify the current issuer,
+recipient, lifecycle, your scope and any holds. Owner stops, permissions and
+safety rules still apply. Do not act on a missing, unauthorized, completed,
+cancelled, parked or held assignment. Ordinary notices stay informational,
+even if they quote a directive.
+
+For an authorized assignment addressed to you, acknowledge with `gitmoot
+message directive ack ID` and start if pending. If accepted, continue only
+the unfinished part; do not acknowledge again or dispatch a duplicate.
+Delivery and acknowledgment are not progress. Reply with evidence such as
+a pull request or a check result. If you cannot act, tell the sender promptly
+with `gitmoot message reply ID "Cannot act: REASON" --urgent`. Record `done`
+only after verifying the deliverable.
 
 After upgrading Gitmoot, run `gitmoot plugin install omp` and restart OMP at a
 safe stopping point to load the updated add-on. Older add-ons still display
