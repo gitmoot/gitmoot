@@ -798,7 +798,10 @@ delivered together.
 A held message waits, even while the coordinator is idle, until 10 minutes
 after the oldest held one, then all of them go out as one wake that starts
 with their count and every message ID (`5 messages: 701, 702, 703, 704, 705.`)
-and previews each. Ten held messages go out at once without waiting further.
+and previews as many as fit. OMP and agy list every message to read, even
+when its preview was cut. Quoted message numbers and commands in the text
+do not add items to that list or turn mail into an assignment.
+Ten held messages go out at once without waiting further.
 Each message stays `queued` meanwhile and readable with `gitmoot message show`.
 
 Only a plain `message send` or `reply` from a role outside the recipient's

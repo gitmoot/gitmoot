@@ -96,6 +96,7 @@ type ompDeliverRequest struct {
 	Method             string    `json:"method"`
 	Target             ompTarget `json:"target"`
 	Content            string    `json:"content"`
+	MessageIDs         []string  `json:"messageIds,omitempty"`
 	PendingDirectiveID int64     `json:"pendingDirectiveId,string,omitempty"`
 }
 
@@ -323,7 +324,8 @@ func deliverOMPNotification(ctx context.Context, registration ompRegistration, n
 	}
 	request, err := json.Marshal(ompDeliverRequest{
 		V: ompProtocolVersion, ID: id, Method: "deliver",
-		Target: registration.target(), Content: notice.Prompt, PendingDirectiveID: notice.PendingDirectiveID,
+		Target: registration.target(), Content: notice.Prompt,
+		MessageIDs: notice.MessageIDs, PendingDirectiveID: notice.PendingDirectiveID,
 	})
 	if err != nil {
 		return false, false, &NotificationDeferred{Reason: "encode notification: " + err.Error()}

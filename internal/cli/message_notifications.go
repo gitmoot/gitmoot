@@ -11,20 +11,24 @@ import (
 )
 
 func inboxWakeDetail(batch []db.WakeOutboxObligation, event *events.Event) {
+	// Use the recipient's inbox rows, not outbox IDs or preview text. Even
+	// when only the latest fact is shown, all claimed mail stays retrievable.
+	var ids []string
+	for _, entry := range batch {
+		if entry.MessageID > 0 {
+			if ids == nil {
+				ids = make([]string, 0, len(batch))
+			}
+			ids = append(ids, strconv.FormatInt(entry.MessageID, 10))
+		}
+	}
+	event.MessageIDs = ids
 	if event.Type == events.EventOrgDirective {
 		return
 	}
 	var detail strings.Builder
 	if event.Type == events.EventOrgFact && len(batch) > 1 {
 		batch = batch[len(batch)-1:]
-	}
-	// A wake carrying several messages names them all up front, so the count
-	// and every ID survive even when the previews below are cut (#2222, #3239).
-	ids := make([]string, 0, len(batch))
-	for _, entry := range batch {
-		if entry.MessageID != 0 {
-			ids = append(ids, strconv.FormatInt(entry.MessageID, 10))
-		}
 	}
 	shown := 0
 	for _, entry := range batch {

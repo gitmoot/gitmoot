@@ -755,6 +755,9 @@ func awaitedFactWakeCause(state string) string {
 
 func eventRuleNotification(rule db.EventRule, event events.Event) cockpit.Notification {
 	notice := cockpit.Notification{Prompt: eventRuleWakePrompt(rule.OnKind, event)}
+	if strings.EqualFold(rule.WakeRole, event.WakeRecipientRole) {
+		notice.MessageIDs = event.MessageIDs
+	}
 	if rule.Scope != db.EventRuleScopeObserver && strings.EqualFold(rule.WakeRole, event.WakeTargetRole) {
 		notice.PendingDirectiveID = event.PendingDirectiveID
 	}
