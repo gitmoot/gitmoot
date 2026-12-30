@@ -362,6 +362,49 @@ func TestFactWakeDrainReducesOneFactAcrossBatchLimit(t *testing.T) {
 	}
 }
 
+func TestFactWakeDrainKeepsRefusalEscalation3461(t *testing.T) {
+	ctx := context.Background()
+	store, sink, wake, _ := replyWakeTestHarness(t, []replyWakeTestRole{{"owner", "w1:p0"}, {"lane", "w1:p1"}})
+	if err := store.AddEventRule(ctx, db.EventRule{
+		ID: "fact-lane", OnKind: db.WakeOutboxKindFact, WakeRole: "lane",
+		Scope: db.EventRuleScopeAddressed, Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	key := "acme/widget#42@" + strings.Repeat("a", 40) + "|code"
+	const jobID = "local-review-review-router-synthetic-3461"
+	insertAwaitedFactWakeForTest(t, store, db.AwaitedFactWakePayload{
+		ID: 9, WaiterRole: "lane", SubjectKind: db.AwaitedFactSubjectReviewVerdict,
+		SubjectKey: key, State: db.ReviewPolicyRefusedNoticeState, JobID: jobID,
+		Detail: "re-request deliberately with: gitmoot review request --model other/model",
+	})
+	rows, err := store.ListWakeOutboxObligationsForRole(ctx, "lane", time.Now().UTC())
+	if err != nil || len(rows.Pending) != 1 {
+		t.Fatalf("pending = %+v, err = %v", rows.Pending, err)
+	}
+	message, err := store.GetMessage(ctx, rows.Pending[0].MessageID, "lane")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var shown bytes.Buffer
+	printInboxMessage(&shown, message)
+	hook := renderTurnHookContext(turnHookUserPromptSubmit, "lane", rows.Pending, false)
+	drainReplyWakeAfterAllRowsAreDue(t, store, sink)
+	if len(wake.prompts) != 1 {
+		t.Fatalf("delivered prompts: %q", wake.prompts)
+	}
+	for _, text := range []string{shown.String(), hook, wake.prompts[0]} {
+		for _, want := range []string{"policy refusal, no verdict", "Keep the gate pending", "Do not retry or switch providers", "Escalate to the coordinator", key, jobID} {
+			if !strings.Contains(text, want) {
+				t.Errorf("missing %q in %q", want, text)
+			}
+		}
+		if strings.Contains(text, "gitmoot review request") || strings.Contains(text, "await withdraw") {
+			t.Errorf("obsolete advice in %q", text)
+		}
+	}
+}
+
 func TestFactWakeDrainDeliversDistinctFailuresSeparately(t *testing.T) {
 	store, sink, wake, _ := replyWakeTestHarness(t, []replyWakeTestRole{{"owner", "w1:p0"}, {"lane", "w1:p1"}})
 	ctx := context.Background()

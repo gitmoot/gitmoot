@@ -3,13 +3,12 @@ package workflow
 import (
 	"fmt"
 	"strings"
+
+	"github.com/gitmoot/gitmoot/internal/db"
 )
 
 // ReviewPolicyRefusal is a review that a provider's content policy refused
-// with no verdict (#3253). It is deliberately not an availability failure:
-// retrying the same model gets the same refusal, so the requester decides
-// whether to re-request on another model, and Rerequest is the supported
-// command for that.
+// with no verdict (#3253). It is not an availability failure.
 type ReviewPolicyRefusal struct {
 	// Provider and Code name the refusal ("openai-codex", "cyber_policy").
 	Provider string `json:"provider"`
@@ -19,28 +18,23 @@ type ReviewPolicyRefusal struct {
 	// Stopped is true when the repository's policy_refusal (a "stop", or a
 	// value that could not be read) kept the review from falling back; false
 	// means no usable pool model was left.
-	Stopped bool `json:"stopped,omitempty"`
-	// Rerequest is the supported re-request command at the same head.
-	Rerequest string `json:"rerequest"`
-	// Summary is the one-line human account every surface shows; it is stored
-	// so a reader outside this package (the awaited-fact wake) shows the same.
-	Summary string `json:"summary"`
+	Stopped bool   `json:"stopped,omitempty"`
+	Reason  string `json:"reason,omitempty"`
 }
 
-// ReviewPolicyRefusalLabel is the state name every surface shows for a
-// ReviewPolicyRefusal.
-const ReviewPolicyRefusalLabel = "policy refusal, no verdict"
+const ReviewPolicyRefusalLabel = db.ReviewPolicyRefusalLabel
 
-// NewReviewPolicyRefusal builds the record with its Summary. stopped says the
-// repository's policy kept the review from switching model; why says why the
-// review did not fall back.
-func NewReviewPolicyRefusal(provider, code, model string, stopped bool, why, rerequest string) ReviewPolicyRefusal {
-	return ReviewPolicyRefusal{
-		Provider: provider, Code: code, Model: model, Stopped: stopped, Rerequest: rerequest,
-		// The command comes first so a wake cut to its byte budget keeps it.
-		Summary: fmt.Sprintf("%s; re-request deliberately with: %s (%s %s refusal on %s; %s)",
-			ReviewPolicyRefusalLabel, rerequest, provider, code, model, why),
+// Notice renders old records without repeating commands in their former summary.
+func (r ReviewPolicyRefusal) Notice(payload *JobPayload, jobID string) string {
+	key, err := db.ReviewVerdictSubjectKey(payload.Repo, payload.PullRequest, payload.HeadSHA)
+	if err != nil {
+		key = "review identity unavailable"
 	}
+	detail := fmt.Sprintf("%s %s refusal on %s", r.Provider, r.Code, r.Model)
+	if r.Reason != "" {
+		detail += "; " + r.Reason
+	}
+	return db.ReviewPolicyRefusalNotice(key, jobID) + " " + detail
 }
 
 // ReviewRefusalFallbackNote is the line recorded for one model switch caused

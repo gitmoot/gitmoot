@@ -75,7 +75,7 @@ func refusalSeamRunAfter(t *testing.T, current string, pool []string, repoReview
 // #3253, owner decision via jarvis 706962: a content refusal keeps the #2750
 // forward fallback but the verdict must say so; with no model left, or on a
 // repository that stops on refusals, the review ends as a policy refusal with
-// no verdict and the requester's wake carries the supported re-request.
+// no verdict and the requester's wake identifies the review to escalate.
 func TestContentRefusalFallbackIsNamedOrEndsAsPolicyRefusal3253(t *testing.T) {
 	head := strings.Repeat("d", 40)
 	t.Run("fallback records the switch", func(t *testing.T) {
@@ -113,10 +113,26 @@ func TestContentRefusalFallbackIsNamedOrEndsAsPolicyRefusal3253(t *testing.T) {
 				t.Fatal(err)
 			}
 			job, payload := blockerE2EJobPayload(t, store, id)
-			wantCommand := "gitmoot review request --repo owner/repo --pr 1 --head-sha " + head + " --model kimi-code/k3"
 			refusal := payload.ReviewPolicyRefusal
-			if deferred || payload.Model != "openai-codex/gpt-6.1-sol" || refusal == nil || refusal.Stopped != tc.stopped || refusal.Rerequest != wantCommand {
-				t.Fatalf("deferred=%t model=%q refusal=%+v, want terminal on sol, stopped=%t, re-request %q", deferred, payload.Model, refusal, tc.stopped, wantCommand)
+			if deferred || payload.Model != "openai-codex/gpt-6.1-sol" || refusal == nil || refusal.Stopped != tc.stopped {
+				t.Fatalf("deferred=%t model=%q refusal=%+v, want terminal on sol, stopped=%t", deferred, payload.Model, refusal, tc.stopped)
+			}
+			checkNotice := func(text string) {
+				t.Helper()
+				for _, want := range []string{workflow.ReviewPolicyRefusalLabel, "Keep the gate pending", "Do not retry or switch providers to avoid the refusal", "Escalate to the coordinator", key, id} {
+					if !strings.Contains(text, want) {
+						t.Errorf("missing %q in %q", want, text)
+					}
+				}
+				for _, unsafe := range []string{"gitmoot review request", "--model", "re-request", "Retry the exact-head review", "await withdraw"} {
+					if strings.Contains(text, unsafe) {
+						t.Errorf("unexpected %q in %q", unsafe, text)
+					}
+				}
+			}
+			checkNotice(strings.Join(jobEventMessages(mustListJobEvents(t, store, id), reviewPolicyRefusedEventKind), "\n"))
+			if strings.Contains(job.Payload, `"rerequest"`) {
+				t.Error("stored a retry command in the refusal payload")
 			}
 			// The terminal path fails the job with the stored payload, as
 			// Mailbox.fail does.
@@ -134,20 +150,31 @@ func TestContentRefusalFallbackIsNamedOrEndsAsPolicyRefusal3253(t *testing.T) {
 			if wake.State != db.ReviewPolicyRefusedNoticeState {
 				t.Fatalf("wake state = %q, want %q", wake.State, db.ReviewPolicyRefusedNoticeState)
 			}
+			checkNotice(wake.Detail)
+			// A queued wake or a delayed comment may predate the guidance change.
+			if tc.stopped {
+				const legacy = "re-request deliberately with: gitmoot review request --model other/model"
+				wake.Detail = legacy
+				if err := json.Unmarshal([]byte(`{"summary":"`+legacy+`"}`), refusal); err != nil {
+					t.Fatal(err)
+				}
+			}
+			source, err := json.Marshal(wake)
+			if err != nil {
+				t.Fatal(err)
+			}
 			event, err := wakeOutboxEvent([]db.WakeOutboxObligation{{
-				ID: outbox[0].ID, SourceKind: outbox[0].SourceKind, SourceID: outbox[0].SourceID,
+				ID: outbox[0].ID, SourceKind: outbox[0].SourceKind, SourceID: string(source),
 				TargetRole: outbox[0].TargetRole, CoalesceKey: outbox[0].CoalesceKey, CreatedAt: outbox[0].CreatedAt,
 			}}, time.Now().UTC())
 			if err != nil {
 				t.Fatal(err)
 			}
-			prompt := eventRuleWakePrompt("fact", event)
-			if !strings.Contains(prompt, wantCommand) || !strings.Contains(prompt, workflow.ReviewPolicyRefusalLabel) || strings.Contains(prompt, "Retry the exact-head review") {
-				t.Fatalf("wake prompt = %q, want the policy refusal and its re-request command, not a retry", prompt)
-			}
+			checkNotice(eventRuleWakePrompt("fact", event))
 			comment := workflow.RenderJobResultComment(workflow.JobResultComment{JobID: id, JobType: "review", JobState: "failed", Payload: payload, Diagnostic: "delivery failed"})
-			if !strings.Contains(comment, "**Decision:** `"+workflow.ReviewPolicyRefusalLabel+"`") || !strings.Contains(comment, wantCommand) {
-				t.Fatalf("verdict comment = %q, want the policy refusal decision and re-request", comment)
+			checkNotice(comment)
+			if !strings.Contains(comment, "**Decision:** `"+workflow.ReviewPolicyRefusalLabel+"`") {
+				t.Fatalf("verdict comment = %q, want the policy refusal decision", comment)
 			}
 		})
 	}
@@ -167,11 +194,12 @@ func TestPolicyRefusalCoversSpentBudgetAndOnlyReviews3253(t *testing.T) {
 	} {
 		store, id, deferred := refusalSeamRunAfter(t, "openai-codex/gpt-6.1-sol", []string{"openai-codex/gpt-6.1-sol", "kimi-code/k3"}, tc.repoReview, maxOperationalBlockerRetries)
 		_, payload := blockerE2EJobPayload(t, store, id)
-		if refusal := payload.ReviewPolicyRefusal; deferred || refusal == nil || refusal.Stopped != tc.stopped || !strings.Contains(refusal.Summary, tc.why) || strings.Contains(refusal.Summary, "no review model of the pool was left") {
+		notice := strings.Join(jobEventMessages(mustListJobEvents(t, store, id), reviewPolicyRefusedEventKind), "\n")
+		if refusal := payload.ReviewPolicyRefusal; deferred || refusal == nil || refusal.Stopped != tc.stopped || !strings.Contains(notice, tc.why) || strings.Contains(notice, "no review model of the pool was left") {
 			t.Fatalf("%s: deferred=%t refusal=%+v, want a policy refusal saying %q, stopped=%t", tc.name, deferred, refusal, tc.why, tc.stopped)
 		}
 	}
-	store, _ := blockerE2EHome(t)
+	store, home := blockerE2EHome(t)
 
 	payload := workflow.JobPayload{Repo: "owner/repo", PullRequest: 7, HeadSHA: strings.Repeat("e", 40), Model: "openai-codex/gpt-6.1-sol"}
 	encoded, err := json.Marshal(payload)
@@ -182,14 +210,13 @@ func TestPolicyRefusalCoversSpentBudgetAndOnlyReviews3253(t *testing.T) {
 	if err := store.CreateJob(ctx, job); err != nil {
 		t.Fatal(err)
 	}
-	refused := blockerClassification{Class: blockerClassModelRefused, Detail: codexCyberPolicyRefusal}
-	if err := (jobWorker{Store: store}).recordReviewPolicyRefusal(ctx, job, payload, payload.Model, refused, false, "no pool model left", nil); err != nil {
+	if _, err := blockerE2EWorker(store, home, t.TempDir()).deferOperationalBlockerPreTerminal(ctx, job.ID, workflow.DeliveryError{Err: errors.New(codexCyberPolicyRefusal)}); err != nil {
 		t.Fatal(err)
 	}
 	if _, stored := blockerE2EJobPayload(t, store, job.ID); stored.ReviewPolicyRefusal != nil {
 		t.Fatalf("implement job marked %+v, want no policy refusal", stored.ReviewPolicyRefusal)
 	}
-	refusal := workflow.NewReviewPolicyRefusal("openai-codex", "cyber_policy", payload.Model, false, "no pool model left", "gitmoot review request ...")
+	refusal := workflow.ReviewPolicyRefusal{Provider: "openai-codex", Code: "cyber_policy", Model: payload.Model}
 	payload.ReviewPolicyRefusal = &refusal
 	if comment := workflow.RenderJobResultComment(workflow.JobResultComment{JobID: job.ID, JobType: "implement", JobState: "failed", Payload: payload, Diagnostic: "delivery failed"}); strings.Contains(comment, workflow.ReviewPolicyRefusalLabel) {
 		t.Fatalf("implement comment = %q, want no policy refusal label", comment)
@@ -224,7 +251,7 @@ func TestReviewLevelStatusNamesRefusalFallback3253(t *testing.T) {
 	if state != "success" || !strings.Contains(description, note) || !strings.Contains(description, "approved") || len(description) > statusDescriptionLimit {
 		t.Fatalf("status = %s %q (%d bytes), want success naming %q within %d bytes", state, description, len(description), note, statusDescriptionLimit)
 	}
-	refusal := workflow.NewReviewPolicyRefusal("openai-codex", "cyber_policy", "openai-codex/gpt-6.2-sol", false, "no pool model left", "gitmoot review request ...")
+	refusal := workflow.ReviewPolicyRefusal{Provider: "openai-codex", Code: "cyber_policy", Model: "openai-codex/gpt-6.2-sol"}
 	put("review-refused", string(workflow.JobFailed), workflow.JobPayload{ReviewPolicyRefusal: &refusal})
 	state, description = reviewLevelStatusFromStore(ctx, store, home, "gitmoot/gitmoot", 7, decision)
 	if state != "pending" || !strings.Contains(description, workflow.ReviewPolicyRefusalLabel) {

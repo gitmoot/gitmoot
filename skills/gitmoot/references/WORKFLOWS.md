@@ -349,9 +349,9 @@ from an availability failure:
 - the head stays pending with `is a policy refusal, no verdict`;
 - the requester gets a `review_policy_refused` wake instead of a retry prompt.
 
-The wake carries the supported re-request command for the same head, on a
-pool model from another provider that the review never ran on:
-`gitmoot review request --repo R --pr N --head-sha H --model M`.
+Keep the gate pending. Do not retry or switch providers to avoid the refusal.
+Escalate to the coordinator with the repository, PR number, exact head SHA and
+job ID from the wake. The refusal does not satisfy the required review.
 
 A repository can turn off the automatic switch with
 `policy_refusal = "stop"` under `[repos."owner/repo".review]`; every refusal

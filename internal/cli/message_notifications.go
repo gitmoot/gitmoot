@@ -23,7 +23,9 @@ func inboxWakeDetail(batch []db.WakeOutboxObligation, event *events.Event) {
 		}
 	}
 	event.MessageIDs = ids
-	if event.Type == events.EventOrgDirective {
+	// A refusal already has a notice built from the current fact. Replacing
+	// it with a clipped inbox preview loses the escalation and identifiers.
+	if event.Type == events.EventOrgDirective || event.Cause == awaitedFactWakeCause(db.ReviewPolicyRefusedNoticeState) {
 		return
 	}
 	var detail strings.Builder
