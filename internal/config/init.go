@@ -197,6 +197,11 @@ blocked_role_wake_after = "0s"
 # 0 keeps flagging disabled while the best-effort counter remains available.
 max_consecutive_missed_wakes = 0
 
+# Release boards are off by default. See references/BOARDS.md
+# for opt-in, local identity pins, preservation holds and rollback.
+# [boards."example/widget"]
+# mode = "off"
+
 # [pr_stalled] is an OPT-IN daemon sweep (#2677) that flags open pull requests
 # stuck between steps and alerts each one's seat (blocked event rules), at most
 # three times per (PR, head, state), plus one daily digest to the seat's parent.

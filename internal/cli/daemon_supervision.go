@@ -121,6 +121,7 @@ func runRegisteredRepoSupervisor(ctx context.Context, home string, live *daemonR
 		sqliteMaintenance := &sqliteMaintenanceState{}
 		designNotes := &designNotesSweepState{}
 		var reviewDeferralsRun time.Time
+		var boardSweep time.Time
 		for {
 			if err := receiveSupervisorWorkerError(workerErr); err != nil {
 				return err
@@ -129,6 +130,9 @@ func runRegisteredRepoSupervisor(ctx context.Context, home string, live *daemonR
 			pollerForTick := poller
 			pollerForTick.IdleGraceTicks, pollerForTick.IdleMaxMultiplier = live.idleCadence()
 			now := time.Now().UTC()
+			if !dryRun {
+				runBoardMaintenance(ctx, store, now, &boardSweep, stdout)
+			}
 			wait, err := pollRegisteredReposWithPoller(ctx, pollerForTick, schedule, now, baseInterval)
 			if err != nil {
 				return err
@@ -249,6 +253,7 @@ func runSingleRepoSupervisor(ctx context.Context, home string, d daemon.Daemon, 
 	sqliteMaintenance := &sqliteMaintenanceState{}
 	designNotes := &designNotesSweepState{}
 	var reviewDeferralsRun time.Time
+	var boardSweep time.Time
 	// Bounds the poll-error diagnostics below. The poll interval has no minimum, so a
 	// persistently failing poll would otherwise write an unbounded, perfectly repetitive
 	// stream into the operator's one log -- a diagnostic that drowns the log is a different
@@ -265,6 +270,7 @@ func runSingleRepoSupervisor(ctx context.Context, home string, d daemon.Daemon, 
 		if err := receiveSupervisorWorkerError(workerErr); err != nil {
 			return err
 		}
+		runBoardMaintenance(ctx, store, time.Now().UTC(), &boardSweep, stdout)
 		// A full PollOnce may mutate the shared checkout (merge retries, task
 		// reconciles), so it needs BOTH the checkout lock (excludes the tick, and
 		// — because dispatch happens under that lock — excludes NEW jobs starting

@@ -34,6 +34,38 @@ Check again on every read, write, subscription, export, cursor use, claim and im
 
 Map these functions to accountable participants before enrollment. Functions may overlap except where independence is required. None confers new authority.
 
+### Local storage and rollback
+
+Upgrading the local binary and opening the writable database applies an **additive migration** to new and existing homes. Back up the database with a consistent SQLite backup and save the current configuration first. Restart the daemon and any other long-lived process using the database on the new binary. No new service, network route, certificate or permission is needed. The storage layer alone neither starts a board nor sends notifications. Leave the section absent for ordinary coordination.
+
+For an isolated rehearsal, the following **invented** entries in the private home’s `config.toml` describe one opt-in. The org must already grant `build` scope over `example/widget`. The owner separately records the consent and assignment. Never pin a reviewer, shared shell, general-purpose runner or launcher shared with review work.
+
+```toml
+[boards."example/widget"]
+mode = "shadow"
+activation = 1
+attempt = "r7"
+owner = "build"
+roster_source = "consent-7"
+members = ["build"]
+reviewers = ["review"]
+allow_export = false
+preserve = []
+
+[boards."example/widget".seats.build]
+boot_id = "00000000-0000-0000-0000-000000000000"
+pid = 412
+start_ticks = 71234
+```
+
+An operator must independently identify the dedicated seat process that **directly** starts the local command. Record that process's PID, Linux boot ID (`/proc/sys/kernel/random/boot_id`) and start ticks (field 22 of `/proc/PID/stat`, counting the parenthesized name as one field). An intermediate shell, a restarted seat or an unsupported host has no matching proof. Reverify before replacing a pin. Never derive it from a request, role label or environment. Local access assumes the operator controls the home, its configuration, the database and that dedicated process. This is not isolation from someone who can edit those files or control that process. If that boundary cannot be guaranteed, stay off. Keep the two files owned by the operator, unlinked and not writable by others.
+
+Use one lowercase project key and one active attempt per project. List the exact eligible roles, not a wildcard. The current org scope, exclusions, archive status and actual review work still apply. Use opaque identifiers of 1–64 ASCII letters, digits, dots, underscores, colons or hyphens, starting with a letter or digit, for attempts and roster references. An epoch is allocated across the store; never assume the next one is the previous value plus one.
+
+To stop, atomically set `mode = "off"` while **keeping** the positive `activation` and the `preserve` list of held attempt IDs. Access stops on policy recheck. Keep the upgraded daemon running until its next maintenance pass has retired open generations, and verify pending and uncertain deliveries before restoring direct work. Reconcile unresolved items with their existing direct references; the board never settles them. Only then revert binaries if needed, leaving the additive schema in place. Do not restore an older database over new obligations. Keep routine retention running on the upgraded version. A missing project cannot authorize purging; unreadable policy denies access without deciding which records may be erased. Holds, unreconciled work and uncertain deliveries block deletion. Resolve those exceptions with the owner, not by dropping tables.
+
+For another attempt or a restart after disabling, use a **higher activation**, reconfirm the roster, and open a fresh generation. Never reuse an activation or reverse a stop by restoring an old configuration. Changing attempt, mode or activation invalidates the previous generation. Reconcile the old attempt before switching.
+
 ## Interface and invariants
 
 The following are operations, not shell syntax. Use the existing SQLite writer boundary, journal identities, event routes, awaited facts and outbox. No separate service, agent polling or extra CI. Keep an ordered change history and an indexed current view. All writes have a stable caller operation ID and expected epoch. Within the authorized scope, equal replay returns the original result, changed input with the same ID conflicts, and stale writers cannot affect a new epoch. Commit the change, current view and any owed delivery atomically, or commit none.
@@ -49,7 +81,7 @@ A change has `project, attempt, epoch, revision, sequence, event_id, kind, basis
 
 | Kind | Meaning |
 |---|---|
-| `claim` | Reserve, release, abandon or transfer the named scope. |
+| `claim` | Record `claim_id`, `claim_action` (`reserve`, `release`, `abandon`, `transfer`) and `claim_mode` (`exclusive`, `advisory`). A transfer names `claim_from` and the accepting `successor`. `next_action` is separate. |
 | `finding`, `warning` | Record a result or risk without changing a gate. |
 | `question` | Address a request to one eligible participant. |
 | `blocked` | Name a missing prerequisite and its unblocker. |
@@ -93,6 +125,8 @@ For `example/widget`, attempt `r7`, epoch `1`, full revision `aaaaaaaaaaaaaaaaaa
 The unit is one independent release batch, from accepted scope to independently verified live result. Keep retries, rebases, splits and rollback under the original assignment; linked batches sharing work form one unit. No duplicate CI, manufactured releases or extra agent turns. Use only approved opt-ins. Before observing outcomes, record the roster, observation window, gate checklist, source coverage, queue and workload strata, and allocation order. Within each project and stratum (single vs multiple changes; queue empty vs occupied at enrollment), use repeating counterbalanced triples `ABC`, `BCA`, `CAB` in enrollment order. Allocate once before work begins. If stratum data is missing, record an unknown stratum rather than choosing an arm by outcome. Enroll the first 30 eligible units or 30 days, whichever comes first. Exclude only predeclared ineligible, non-independent or non-consenting work before allocation; report counts and reasons. Retain failed, withdrawn, stopped, censored and incomplete units in their assigned groups.
 
 Use deterministic offline replay of sanctioned metadata for the baseline. Compare the same input under both shadow routes. Neither simulated delivery nor a predicted time saving is an observed outcome. Do not mix shadow with live samples. Run a live comparison only after identity, blind review, zero shadow sends, rollback and mandatory handoffs have been verified. A missing membership source blocks that comparison, not ordinary work.
+
+At close, before raw metadata expires, freeze each assigned unit's sanitized measurements, denominators, missingness and source coverage. Keep no raw event or role identifiers in this restricted record. Retain it through analysis only; publish cohort aggregates only. Never extend raw retention for measurement.
 
 | Measure | Definition per unit, unless noted |
 |---|---|
