@@ -1,0 +1,470 @@
+{
+  "contract_version": "1",
+  "classification_source": "invented_fixture_v1",
+  "observation_window": {
+    "start": "2026-12-30T10:00:00Z",
+    "end": "2026-12-30T12:00:00Z"
+  },
+  "units": [
+    {
+      "unit_id": "unit-normal-handoff-A",
+      "project": "example/widget",
+      "attempt": "r7",
+      "owner": "role_owner",
+      "roster": ["role_owner", "role_build", "role_test", "role_pkg", "role_coord"],
+      "roster_source": "opt_in_registry_v1",
+      "reviewers": ["role_rev"],
+      "arm": "A",
+      "stratum": { "change_size": "single", "queue_state": "empty" },
+      "workload_mode": "throughput",
+      "queue_depth_at_enroll": 0,
+      "concurrency_at_enroll": 1,
+      "window": {
+        "start": "2026-12-30T10:00:00Z",
+        "end": "2026-12-30T11:00:00Z"
+      },
+      "required_gates": ["c9"],
+      "required_handoffs": ["h-api-verify"],
+      "events": [
+        {
+          "project": "example/widget", "attempt": "r7", "epoch": 1,
+          "revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "sequence": 1, "event_id": "ev-accept-1", "kind": "scope_accepted",
+          "basis": "observed", "actor": "role_owner",
+          "occurred_at": "2026-12-30T10:00:00Z", "observed_at": "2026-12-30T10:00:00Z"
+        },
+        {
+          "project": "example/widget", "attempt": "r7", "epoch": 1,
+          "revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "sequence": 2, "event_id": "ev-avail-test", "kind": "availability",
+          "basis": "observed", "actor": "role_test",
+          "occurred_at": "2026-12-30T10:00:00Z", "observed_at": "2026-12-30T10:00:00Z",
+          "ended_at": "2026-12-30T10:40:00Z"
+        },
+        {
+          "project": "example/widget", "attempt": "r7", "epoch": 1,
+          "revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "sequence": 3, "event_id": "ev-clm-res", "kind": "claim",
+          "basis": "observed", "actor": "role_build", "scope": ["api"],
+          "claim_action": "reserve", "claim_mode": "exclusive", "claim_id": "clm-api-1",
+          "next_action": "build",
+          "occurred_at": "2026-12-30T10:01:00Z", "observed_at": "2026-12-30T10:01:00Z"
+        },
+        {
+          "project": "example/widget", "attempt": "r7", "epoch": 1,
+          "revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "sequence": 4, "event_id": "ev-clm-adv", "kind": "claim",
+          "basis": "observed", "actor": "role_pkg", "scope": ["api"],
+          "claim_action": "reserve", "claim_mode": "advisory", "claim_id": "clm-api-adv",
+          "next_action": "observe",
+          "occurred_at": "2026-12-30T10:02:00Z", "observed_at": "2026-12-30T10:02:00Z"
+        },
+        {
+          "project": "example/widget", "attempt": "r7", "epoch": 1,
+          "revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "sequence": 5, "event_id": "ev-clm-xfer", "kind": "claim",
+          "basis": "observed", "actor": "role_build", "scope": ["api"],
+          "claim_action": "transfer", "claim_mode": "exclusive", "claim_id": "clm-api-1",
+          "accepted_successor": "role_test", "next_action": "verify",
+          "occurred_at": "2026-12-30T10:04:00Z", "observed_at": "2026-12-30T10:04:00Z"
+        },
+        {
+          "project": "example/widget", "attempt": "r7", "epoch": 1,
+          "revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "sequence": 6, "event_id": "ev-ready-1", "kind": "ready",
+          "basis": "observed", "actor": "role_build", "responsible": "role_test",
+          "recipient": "role_test", "scope": ["api"], "next_action": "verify",
+          "handoff_id": "h-api-verify", "dependency_ids": ["c9"],
+          "occurred_at": "2026-12-30T10:05:00Z", "observed_at": "2026-12-30T10:05:00Z"
+        },
+        {
+          "project": "example/widget", "attempt": "r7", "epoch": 1,
+          "revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "sequence": 7, "event_id": "ev-c9-pass", "kind": "gate_evidence",
+          "basis": "verified", "trusted_evidence_adapter": true,
+          "source_namespace": "ci", "source_id": "c9", "source_version": 1,
+          "gate_id": "c9", "gate_status": "passed",
+          "occurred_at": "2026-12-30T10:10:00Z", "observed_at": "2026-12-30T10:10:30Z"
+        },
+        {
+          "project": "example/widget", "attempt": "r7", "epoch": 1,
+          "revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "sequence": 8, "event_id": "ev-c9-pass-dup", "kind": "gate_evidence",
+          "basis": "verified", "trusted_evidence_adapter": true,
+          "source_namespace": "ci", "source_id": "c9", "source_version": 1,
+          "gate_id": "c9", "gate_status": "passed",
+          "occurred_at": "2026-12-30T10:10:00Z", "observed_at": "2026-12-30T10:11:00Z"
+        },
+        {
+          "project": "example/widget", "attempt": "r7", "epoch": 1,
+          "revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "sequence": 9, "event_id": "ev-blk-test", "kind": "blocked",
+          "basis": "observed", "responsible": "role_test", "unblocker": "role_owner",
+          "blocker_id": "blk-env-1",
+          "occurred_at": "2026-12-30T10:15:00Z", "observed_at": "2026-12-30T10:15:00Z",
+          "ended_at": "2026-12-30T10:25:00Z"
+        },
+        {
+          "project": "example/widget", "attempt": "r7", "epoch": 1,
+          "revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "sequence": 10, "event_id": "ev-relay-1", "kind": "handoff_relay",
+          "basis": "observed", "actor": "role_coord", "recipient": "role_test",
+          "linked_handoff_id": "h-api-verify",
+          "occurred_at": "2026-12-30T10:26:00Z", "observed_at": "2026-12-30T10:26:00Z"
+        },
+        {
+          "project": "example/widget", "attempt": "r7", "epoch": 1,
+          "revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "sequence": 11, "event_id": "ev-wake-1", "kind": "wake",
+          "basis": "observed", "actor": "role_coord", "recipient": "role_test",
+          "wake_id": "wk-1", "wake_cause": "direct_relay", "wake_classification": "actionable",
+          "delivery_state": "delivered", "delivery_bytes": 240, "delivery_latency_ms": 120,
+          "occurred_at": "2026-12-30T10:26:05Z", "observed_at": "2026-12-30T10:26:05Z"
+        },
+        {
+          "project": "example/widget", "attempt": "r7", "epoch": 1,
+          "revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "sequence": 12, "event_id": "ev-exec-test", "kind": "execution",
+          "basis": "observed", "actor": "role_test", "scope": ["api"],
+          "linked_handoff_id": "h-api-verify",
+          "occurred_at": "2026-12-30T10:30:00Z", "observed_at": "2026-12-30T10:30:00Z",
+          "ended_at": "2026-12-30T10:40:00Z"
+        },
+        {
+          "project": "example/widget", "attempt": "r7", "epoch": 1,
+          "revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "sequence": 13, "event_id": "ev-clm-rel", "kind": "claim",
+          "basis": "observed", "actor": "role_test", "scope": ["api"],
+          "claim_action": "release", "claim_mode": "exclusive", "claim_id": "clm-api-1",
+          "occurred_at": "2026-12-30T10:40:00Z", "observed_at": "2026-12-30T10:40:00Z"
+        },
+        {
+          "project": "example/widget", "attempt": "r7", "epoch": 1,
+          "revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "sequence": 14, "event_id": "ev-cost-1", "kind": "cost",
+          "basis": "observed", "actor": "role_test",
+          "input_tokens": 12000, "output_tokens": 1500, "cache_tokens": 8000,
+          "runner_seconds": 95.5, "operator_minutes": 4.0,
+          "occurred_at": "2026-12-30T10:41:00Z", "observed_at": "2026-12-30T10:41:00Z"
+        },
+        {
+          "project": "example/widget", "attempt": "r7", "epoch": 1,
+          "revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "sequence": 15, "event_id": "ev-out-live", "kind": "release_outcome",
+          "basis": "verified", "trusted_evidence_adapter": true,
+          "outcome": "verified_live",
+          "occurred_at": "2026-12-30T10:45:00Z", "observed_at": "2026-12-30T10:45:00Z"
+        }
+      ]
+    },
+    {
+      "unit_id": "unit-claims-and-epoch-B",
+      "project": "example/widget",
+      "attempt": "r8",
+      "owner": "role_owner",
+      "roster": ["role_owner", "role_build", "role_test", "role_pkg"],
+      "roster_source": "opt_in_registry_v1",
+      "reviewers": ["role_rev"],
+      "arm": "B",
+      "stratum": { "change_size": "single", "queue_state": "empty" },
+      "workload_mode": "throughput",
+      "queue_depth_at_enroll": 0,
+      "concurrency_at_enroll": 1,
+      "window": {
+        "start": "2026-12-30T10:00:00Z",
+        "end": "2026-12-30T11:00:00Z"
+      },
+      "required_gates": ["c9"],
+      "required_handoffs": ["h-ep2"],
+      "events": [
+        {
+          "project": "example/widget", "attempt": "r8", "epoch": 1,
+          "revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "sequence": 1, "event_id": "r8-accept", "kind": "scope_accepted",
+          "basis": "observed", "actor": "role_owner",
+          "occurred_at": "2026-12-30T10:00:00Z", "observed_at": "2026-12-30T10:00:00Z"
+        },
+        {
+          "project": "example/widget", "attempt": "r8", "epoch": 1,
+          "revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "sequence": 2, "event_id": "r8-clm-1", "kind": "claim",
+          "basis": "observed", "actor": "role_build", "scope": ["api"],
+          "claim_action": "reserve", "claim_mode": "exclusive", "claim_id": "c-b1",
+          "occurred_at": "2026-12-30T10:01:00Z", "observed_at": "2026-12-30T10:01:00Z"
+        },
+        {
+          "project": "example/widget", "attempt": "r8", "epoch": 1,
+          "revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "sequence": 3, "event_id": "r8-clm-conflict", "kind": "claim",
+          "basis": "observed", "actor": "role_pkg", "scope": ["api"],
+          "claim_action": "reserve", "claim_mode": "exclusive", "claim_id": "c-p1",
+          "occurred_at": "2026-12-30T10:02:00Z", "observed_at": "2026-12-30T10:02:00Z"
+        },
+        {
+          "project": "example/widget", "attempt": "r8", "epoch": 1,
+          "revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "sequence": 4, "event_id": "r8-clm-abandon", "kind": "claim",
+          "basis": "observed", "actor": "role_build", "scope": ["api"],
+          "claim_action": "abandon", "claim_mode": "exclusive", "claim_id": "c-b1",
+          "occurred_at": "2026-12-30T10:03:00Z", "observed_at": "2026-12-30T10:03:00Z"
+        },
+        {
+          "project": "example/widget", "attempt": "r8", "epoch": 1,
+          "revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "sequence": 5, "event_id": "r8-clm-exp", "kind": "claim",
+          "basis": "observed", "actor": "role_pkg", "scope": ["docs"],
+          "claim_action": "reserve", "claim_mode": "exclusive", "claim_id": "c-docs-exp",
+          "occurred_at": "2026-12-30T10:04:00Z", "observed_at": "2026-12-30T10:04:00Z",
+          "expires_at": "2026-12-30T10:06:00Z"
+        },
+        {
+          "project": "example/widget", "attempt": "r8", "epoch": 1,
+          "revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "sequence": 6, "event_id": "r8-rev-leak", "kind": "finding",
+          "basis": "observed", "actor": "role_rev", "scope": ["api"],
+          "occurred_at": "2026-12-30T10:05:00Z", "observed_at": "2026-12-30T10:05:00Z"
+        },
+        {
+          "project": "example/widget", "attempt": "r8", "epoch": 1,
+          "revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "sequence": 7, "event_id": "r8-unauth", "kind": "ready",
+          "basis": "observed", "actor": "role_outsider", "scope": ["api"],
+          "occurred_at": "2026-12-30T10:05:30Z", "observed_at": "2026-12-30T10:05:30Z"
+        },
+        {
+          "project": "example/widget", "attempt": "r8", "epoch": 2,
+          "revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "sequence": 8, "event_id": "r8-ep2", "kind": "epoch_replaced",
+          "basis": "observed", "actor": "role_owner",
+          "occurred_at": "2026-12-30T10:10:00Z", "observed_at": "2026-12-30T10:10:00Z"
+        },
+        {
+          "project": "example/widget", "attempt": "r8", "epoch": 1,
+          "revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "sequence": 9, "event_id": "r8-ep1-late-pass", "kind": "gate_evidence",
+          "basis": "verified", "trusted_evidence_adapter": true,
+          "source_namespace": "ci", "source_id": "c9", "source_version": 1,
+          "gate_id": "c9", "gate_status": "passed",
+          "occurred_at": "2026-12-30T10:09:00Z", "observed_at": "2026-12-30T10:12:00Z"
+        },
+        {
+          "project": "example/widget", "attempt": "r8", "epoch": 2,
+          "revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "sequence": 10, "event_id": "r8-untrusted-ver", "kind": "gate_evidence",
+          "basis": "verified", "trusted_evidence_adapter": false, "actor": "role_build",
+          "source_namespace": "participant", "source_id": "c9-fake", "source_version": 1,
+          "gate_id": "c9", "gate_status": "passed",
+          "occurred_at": "2026-12-30T10:13:00Z", "observed_at": "2026-12-30T10:13:00Z"
+        },
+        {
+          "project": "example/widget", "attempt": "r8", "epoch": 2,
+          "revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "sequence": 11, "event_id": "r8-ep2-c9-v2-pass", "kind": "gate_evidence",
+          "basis": "verified", "trusted_evidence_adapter": true,
+          "source_namespace": "ci", "source_id": "c9", "source_version": 2,
+          "gate_id": "c9", "gate_status": "passed",
+          "occurred_at": "2026-12-30T10:15:00Z", "observed_at": "2026-12-30T10:15:00Z"
+        },
+        {
+          "project": "example/widget", "attempt": "r8", "epoch": 2,
+          "revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "sequence": 12, "event_id": "r8-ep2-c9-v1-delayed-fail", "kind": "gate_evidence",
+          "basis": "verified", "trusted_evidence_adapter": true,
+          "source_namespace": "ci", "source_id": "c9", "source_version": 1,
+          "gate_id": "c9", "gate_status": "failed",
+          "occurred_at": "2026-12-30T10:12:00Z", "observed_at": "2026-12-30T10:18:00Z"
+        },
+        {
+          "project": "example/widget", "attempt": "r8", "epoch": 2,
+          "revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "sequence": 13, "event_id": "r8-avail-test", "kind": "availability",
+          "basis": "observed", "actor": "role_test",
+          "occurred_at": "2026-12-30T10:15:00Z", "observed_at": "2026-12-30T10:15:00Z",
+          "ended_at": "2026-12-30T10:30:00Z"
+        },
+        {
+          "project": "example/widget", "attempt": "r8", "epoch": 2,
+          "revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "sequence": 14, "event_id": "r8-ready-ep2", "kind": "ready",
+          "basis": "observed", "actor": "role_build", "responsible": "role_test",
+          "scope": ["api"], "next_action": "verify",
+          "handoff_id": "h-ep2", "dependency_ids": ["c9"],
+          "occurred_at": "2026-12-30T10:15:00Z", "observed_at": "2026-12-30T10:15:00Z"
+        },
+        {
+          "project": "example/widget", "attempt": "r8", "epoch": 2,
+          "revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "sequence": 15, "event_id": "r8-exec-ep2", "kind": "execution",
+          "basis": "observed", "actor": "role_test", "scope": ["api"],
+          "linked_handoff_id": "h-ep2",
+          "occurred_at": "2026-12-30T10:20:00Z", "observed_at": "2026-12-30T10:20:00Z",
+          "ended_at": "2026-12-30T10:28:00Z"
+        },
+        {
+          "project": "example/widget", "attempt": "r8", "epoch": 2,
+          "revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "sequence": 16, "event_id": "r8-cost", "kind": "cost",
+          "basis": "observed", "actor": "role_test",
+          "input_tokens": 10000, "output_tokens": 1200, "cache_tokens": 6000,
+          "runner_seconds": 80.0, "operator_minutes": 3.0,
+          "occurred_at": "2026-12-30T10:29:00Z", "observed_at": "2026-12-30T10:29:00Z"
+        },
+        {
+          "project": "example/widget", "attempt": "r8", "epoch": 2,
+          "revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "sequence": 17, "event_id": "r8-out-live", "kind": "release_outcome",
+          "basis": "verified", "trusted_evidence_adapter": true,
+          "outcome": "verified_live",
+          "occurred_at": "2026-12-30T10:35:00Z", "observed_at": "2026-12-30T10:35:00Z"
+        }
+      ]
+    },
+    {
+      "unit_id": "unit-unknowns-and-missing-A",
+      "project": "example/widget",
+      "attempt": "r9",
+      "owner": "role_owner",
+      "roster": ["role_owner", "role_build", "role_test"],
+      "roster_source": "opt_in_registry_v1",
+      "arm": "A",
+      "stratum": { "change_size": "multiple", "queue_state": "occupied" },
+      "metadata_expired": true,
+      "window": {
+        "start": "2026-12-30T10:00:00Z",
+        "end": "2026-12-30T11:00:00Z"
+      },
+      "required_gates": ["c9"],
+      "required_handoffs": ["h-old"],
+      "events": [
+        {
+          "project": "example/widget", "attempt": "r9", "epoch": 1,
+          "revision": "cccccccccccccccccccccccccccccccccccccccc",
+          "sequence": 1, "event_id": "r9-c9-a", "kind": "gate_evidence",
+          "basis": "verified", "trusted_evidence_adapter": true,
+          "source_namespace": "ci", "source_id": "c9-nover-1",
+          "gate_id": "c9", "gate_status": "failed",
+          "occurred_at": "2026-12-30T10:05:00Z", "observed_at": "2026-12-30T10:05:00Z"
+        },
+        {
+          "project": "example/widget", "attempt": "r9", "epoch": 1,
+          "revision": "cccccccccccccccccccccccccccccccccccccccc",
+          "sequence": 2, "event_id": "r9-c9-b", "kind": "gate_evidence",
+          "basis": "verified", "trusted_evidence_adapter": true,
+          "source_namespace": "ci", "source_id": "c9-nover-2",
+          "gate_id": "c9", "gate_status": "passed",
+          "occurred_at": "2026-12-30T10:06:00Z", "observed_at": "2026-12-30T10:06:00Z"
+        },
+        {
+          "project": "example/widget", "attempt": "r9", "epoch": 1,
+          "revision": "cccccccccccccccccccccccccccccccccccccccc",
+          "sequence": 3, "event_id": "r9-ready-old", "kind": "ready",
+          "basis": "observed", "actor": "role_build", "responsible": "role_test",
+          "scope": ["api"], "handoff_id": "h-old",
+          "occurred_at": "2026-12-30T10:10:00Z", "observed_at": "2026-12-30T10:10:00Z"
+        },
+        {
+          "project": "example/widget", "attempt": "r9", "epoch": 1,
+          "revision": "cccccccccccccccccccccccccccccccccccccccc",
+          "sequence": 4, "event_id": "r9-sup-old", "kind": "superseded",
+          "basis": "observed", "actor": "role_owner", "replaces": "r9-ready-old",
+          "occurred_at": "2026-12-30T10:12:00Z", "observed_at": "2026-12-30T10:12:00Z"
+        },
+        {
+          "project": "example/widget", "attempt": "r9", "epoch": 1,
+          "revision": "cccccccccccccccccccccccccccccccccccccccc",
+          "sequence": 5, "event_id": "r9-cost-missing", "kind": "cost",
+          "basis": "observed", "actor": "role_build",
+          "observed_at": "2026-12-30T10:20:00Z"
+        }
+      ]
+    },
+    {
+      "unit_id": "unit-censored-C",
+      "project": "example/widget",
+      "attempt": "r10",
+      "owner": "role_owner",
+      "roster": ["role_owner", "role_build", "role_test"],
+      "roster_source": "opt_in_registry_v1",
+      "arm": "C",
+      "stratum": { "change_size": "single", "queue_state": "empty" },
+      "window": {
+        "start": "2026-12-30T10:00:00Z",
+        "end": "2026-12-30T11:00:00Z"
+      },
+      "required_gates": ["c9"],
+      "events": [
+        {
+          "project": "example/widget", "attempt": "r10", "epoch": 1,
+          "revision": "dddddddddddddddddddddddddddddddddddddddd",
+          "sequence": 1, "event_id": "r10-accept", "kind": "scope_accepted",
+          "basis": "observed", "actor": "role_owner",
+          "occurred_at": "2026-12-30T10:00:00Z", "observed_at": "2026-12-30T10:00:00Z"
+        },
+        {
+          "project": "example/widget", "attempt": "r10", "epoch": 1,
+          "revision": "dddddddddddddddddddddddddddddddddddddddd",
+          "sequence": 2, "event_id": "r10-avail", "kind": "availability",
+          "basis": "observed", "actor": "role_test",
+          "occurred_at": "2026-12-30T10:00:00Z", "observed_at": "2026-12-30T10:00:00Z",
+          "ended_at": "2026-12-30T10:40:00Z"
+        },
+        {
+          "project": "example/widget", "attempt": "r10", "epoch": 1,
+          "revision": "dddddddddddddddddddddddddddddddddddddddd",
+          "sequence": 3, "event_id": "r10-c9-pass", "kind": "gate_evidence",
+          "basis": "verified", "trusted_evidence_adapter": true,
+          "source_namespace": "ci", "source_id": "c9", "source_version": 1,
+          "gate_id": "c9", "gate_status": "passed",
+          "occurred_at": "2026-12-30T10:05:00Z", "observed_at": "2026-12-30T10:05:00Z"
+        },
+        {
+          "project": "example/widget", "attempt": "r10", "epoch": 1,
+          "revision": "dddddddddddddddddddddddddddddddddddddddd",
+          "sequence": 4, "event_id": "r10-ready", "kind": "ready",
+          "basis": "observed", "actor": "role_build", "responsible": "role_test",
+          "scope": ["api"], "handoff_id": "h-c", "dependency_ids": ["c9"],
+          "occurred_at": "2026-12-30T10:05:00Z", "observed_at": "2026-12-30T10:05:00Z"
+        },
+        {
+          "project": "example/widget", "attempt": "r10", "epoch": 1,
+          "revision": "dddddddddddddddddddddddddddddddddddddddd",
+          "sequence": 5, "event_id": "r10-mixed-work", "kind": "execution",
+          "basis": "observed", "actor": "role_test", "scope": ["docs"],
+          "occurred_at": "2026-12-30T10:05:00Z", "observed_at": "2026-12-30T10:05:00Z",
+          "ended_at": "2026-12-30T10:25:00Z"
+        },
+        {
+          "project": "example/widget", "attempt": "r10", "epoch": 1,
+          "revision": "dddddddddddddddddddddddddddddddddddddddd",
+          "sequence": 6, "event_id": "r10-wake-red", "kind": "wake",
+          "basis": "observed", "actor": "role_owner", "recipient": "role_test",
+          "wake_id": "wk-red-1", "wake_cause": "verified_dependency", "wake_classification": "redundant",
+          "delivery_state": "delivered",
+          "occurred_at": "2026-12-30T10:06:00Z", "observed_at": "2026-12-30T10:06:00Z"
+        },
+        {
+          "project": "example/widget", "attempt": "r10", "epoch": 1,
+          "revision": "dddddddddddddddddddddddddddddddddddddddd",
+          "sequence": 7, "event_id": "r10-censored", "kind": "release_outcome",
+          "basis": "observed", "actor": "role_owner", "outcome": "censored",
+          "occurred_at": "2026-12-30T11:00:00Z", "observed_at": "2026-12-30T11:00:00Z"
+        }
+      ]
+    },
+    {
+      "unit_id": "unit-excluded-pre",
+      "project": "example/widget",
+      "attempt": "r11",
+      "owner": "role_owner",
+      "roster": ["role_owner", "role_build"],
+      "roster_source": "opt_in_registry_v1",
+      "arm": "A",
+      "stratum": { "change_size": "single", "queue_state": "empty" },
+      "exclusion": {
+        "reason": "non_independent_pilot_rehearsal",
+        "stage": "pre_allocation"
+      },
+      "events": []
+    }
+  ]
+}
