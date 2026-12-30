@@ -516,11 +516,8 @@ type reviewVerdictPayload struct {
 	// agent survives to the caller, which resolves the two into one identity
 	// (#2008). Folding stays in workflow.ReviewerIdentity, not here.
 	ActingOrgRole string `json:"acting_org_role"`
-	// ReviewPolicyRefusal marks a review a provider refused on content with no
-	// verdict (#3253); Summary carries the supported re-request command.
-	ReviewPolicyRefusal *struct {
-		Summary string `json:"summary"`
-	} `json:"review_policy_refusal"`
+	// Only the mark matters. Older summaries contain obsolete retry advice.
+	ReviewPolicyRefusal *struct{} `json:"review_policy_refusal"`
 	// ReviewRefusalFallbacks name the verdict's content-refusal model switches
 	// (#3253) in the requester's wake.
 	ReviewRefusalFallbacks []string `json:"review_refusal_fallbacks"`
@@ -873,6 +870,15 @@ WHERE id = ?`, jobID).Scan(&agent, &jobType, &payload, &lifecycleGeneration); er
 // provider refused on content with no verdict (#3253).
 const ReviewPolicyRefusedNoticeState = "review_policy_refused"
 
+const ReviewPolicyRefusalLabel = "policy refusal, no verdict"
+
+// ReviewPolicyRefusalNotice uses the review identity, not free text from a
+// previously saved job or wake, which may still suggest a provider switch.
+func ReviewPolicyRefusalNotice(subjectKey, jobID string) string {
+	return fmt.Sprintf("%s. Keep the gate pending. Do not retry or switch providers to avoid the refusal. Escalate to the coordinator: %s, job %s.",
+		ReviewPolicyRefusalLabel, subjectKey, jobID)
+}
+
 func resolveAwaitedReviewFactTx(ctx context.Context, tx *sql.Tx, jobID, agent, jobType, state, payload string, lifecycleGeneration int64, blockingSeverity func(repo string) string, now time.Time) error {
 	if strings.TrimSpace(jobType) != "review" {
 		return nil
@@ -989,13 +995,10 @@ ORDER BY id`, append([]any{AwaitedFactSubjectReviewVerdict}, keys...)...)
 			)
 		}
 	}
-	// #3253: a content refusal with no model left is a policy refusal, not an
-	// availability failure; its own state tells the waiter to decide on a
-	// re-request rather than retry.
+	// A policy refusal leaves the wait unresolved, without a retry prompt.
 	if state == "failed" && decoded.Result == nil && decoded.ReviewPolicyRefusal != nil {
 		noticeState = ReviewPolicyRefusedNoticeState
-		detail = fmt.Sprintf("review job %s: %s; the awaited fact remains unresolved",
-			strings.TrimSpace(jobID), strings.TrimSpace(decoded.ReviewPolicyRefusal.Summary))
+		detail = ReviewPolicyRefusalNotice(key, jobID)
 	}
 	for _, target := range targets {
 		if err := insertAwaitedFactNoticeWakeTx(

@@ -1336,10 +1336,11 @@ for the purpose, falls back to the next model on a provider quota/auth failure, 
 model or one the provider will not serve (`code=model_not_found`), or a provider content
 refusal (`code=cyber_policy`; the verdict and gitmoot/review-level name the switch, and with
 no usable model left, or [repos."o/r".review] policy_refusal = "stop", the review ends as
-"policy refusal, no verdict" with a re-request command in the wake), and
-wakes --role (default $GITMOOT_ORG_ROLE) when the verdict is saved. A second request for
-the same head attaches to the running review or to its saved verdict; it never spends
-another reviewer. No verdict ever triggers a model change.
+"policy refusal, no verdict"), and wakes --role (default $GITMOOT_ORG_ROLE) when the verdict
+is saved. For a policy refusal with no verdict, keep the gate pending. Do not retry or switch
+providers to avoid the refusal. Escalate to the coordinator with the PR, exact head and job ID.
+A second request for the same head attaches to the running review or to its saved verdict;
+it never spends another reviewer. No verdict ever triggers a model change.
 A quota failure also cools that model down for every review until the provider's reset
 (15 minutes when it names none): queued reviews start on the next pool model, and a
 fallback passes over cooling models (event review_model_cooldown_skip).

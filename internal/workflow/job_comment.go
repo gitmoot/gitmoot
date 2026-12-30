@@ -53,10 +53,8 @@ func RenderJobResultComment(comment JobResultComment) string {
 	}
 	refusal := comment.Payload.ReviewPolicyRefusal
 	if comment.Result == nil && refusal != nil && strings.EqualFold(strings.TrimSpace(comment.JobType), "review") {
-		// #3253: a content refusal with no verdict is not an availability
-		// failure; say which it is and how to re-request.
 		decision = ReviewPolicyRefusalLabel
-		summary = refusal.Summary
+		summary = refusal.Notice(&comment.Payload, comment.JobID)
 	}
 	if decision == "" {
 		decision = "unknown"

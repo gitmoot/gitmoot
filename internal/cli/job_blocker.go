@@ -955,7 +955,7 @@ func (w jobWorker) deferOperationalBlockerPreTerminal(ctx context.Context, jobID
 			if why == "" {
 				why = fmt.Sprintf("the review had spent its %d automatic blocker retries", maxOperationalBlockerRetries)
 			}
-			return false, w.recordReviewPolicyRefusal(ctx, latest, payload, firstNonEmpty(attemptedModel, payload.Model), classification, refusalStop != "", why, w.reviewFallbackModelFilter(latest, payload))
+			return false, w.recordReviewPolicyRefusal(ctx, latest, payload, firstNonEmpty(attemptedModel, payload.Model), classification, refusalStop != "", why)
 		}
 		return false, nil
 	}
@@ -1000,7 +1000,7 @@ func (w jobWorker) deferOperationalBlockerPreTerminal(ctx context.Context, jobID
 			if why == "" {
 				why = "no review model of the pool was left to fall back to"
 			}
-			return false, w.recordReviewPolicyRefusal(ctx, latest, payload, firstNonEmpty(attemptedModel, previousModel), classification, refusalStop != "", why, usable)
+			return false, w.recordReviewPolicyRefusal(ctx, latest, payload, firstNonEmpty(attemptedModel, previousModel), classification, refusalStop != "", why)
 		}
 		return false, nil
 	}

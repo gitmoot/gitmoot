@@ -1525,6 +1525,10 @@ func wakeOutboxEvent(batch []db.WakeOutboxObligation, now time.Time) (events.Eve
 		ordered = append(ordered, current[lead+1:]...)
 		details := make([]string, 0, len(ordered))
 		for _, payload := range ordered {
+			if payload.State == db.ReviewPolicyRefusedNoticeState {
+				details = append(details, db.ReviewPolicyRefusalNotice(payload.SubjectKey, payload.JobID))
+				continue
+			}
 			detail := fmt.Sprintf("awaited %s %s for %s is %s", payload.SubjectKind, payload.SubjectKey, payload.WaiterRole, payload.State)
 			if extra := strings.TrimSpace(payload.Detail); extra != "" {
 				if strings.HasPrefix(payload.State, "review_") {
