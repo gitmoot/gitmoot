@@ -753,6 +753,9 @@ gitmoot run show <run-id> --home $H
 
 ## Hand off with messages
 
+Direct handoffs work without a board. The [release board contract](BOARDS.md)
+defines a proposed opt-in comparison; it does not change these steps.
+
 ```sh
 gitmoot message send <parent-role> "PR 42 approved at abc1234; ready to merge"
 gitmoot message inbox
