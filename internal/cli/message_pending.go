@@ -440,8 +440,17 @@ func renderTurnHookContext(event, role string, claimed []db.WakeOutboxObligation
 		fmt.Fprintf(&b, "Gitmoot inbox: %d new %s for role %s arrived before this turn ended. Review it, then continue or stop.\n", len(claimed), noun, role)
 	}
 	for _, row := range claimed {
-		preview := strings.Join(strings.Fields(terminalSafeWorkflowText(workflow.RedactCommentText(row.MessageBody))), " ")
-		preview = truncateForWake(preview, turnHookPreviewBytes)
+		body := row.MessageBody
+		var fact db.AwaitedFactWakePayload
+		refused := row.SourceKind == db.WakeOutboxSourceAwaitedFact &&
+			json.Unmarshal([]byte(row.SourceID), &fact) == nil && fact.State == db.ReviewPolicyRefusedNoticeState
+		if refused {
+			body = db.ReviewPolicyRefusalNotice(fact.SubjectKey, fact.JobID)
+		}
+		preview := strings.Join(strings.Fields(terminalSafeWorkflowText(workflow.RedactCommentText(body))), " ")
+		if !refused {
+			preview = truncateForWake(preview, turnHookPreviewBytes)
+		}
 		phase := ""
 		switch row.DirectivePhase {
 		case db.WakeOutboxDirectivePhaseAcknowledgment:

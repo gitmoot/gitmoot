@@ -52,7 +52,6 @@ func (w jobWorker) recordReviewPolicyRefusal(ctx context.Context, latest db.Job,
 		Provider: workflow.ModelProvider(model), Code: refusalCode(classification.Detail),
 		Model: model, Stopped: stopped, Reason: why,
 	}
-	refusal.Summary = refusal.Notice(&payload, latest.ID)
 	gen := latest.LifecycleGeneration
 	_, err := w.Store.ModifyJobPayload(ctx, latest.ID, db.ModifyJobPayloadOptions{AtGeneration: &gen, RequireState: string(workflow.JobRunning)},
 		func(current db.Job) (string, bool, error) {
@@ -70,5 +69,5 @@ func (w jobWorker) recordReviewPolicyRefusal(ctx context.Context, latest db.Job,
 	if err != nil {
 		return err
 	}
-	return w.Store.AddJobEvent(ctx, db.JobEvent{JobID: latest.ID, Kind: reviewPolicyRefusedEventKind, Message: refusal.Summary})
+	return w.Store.AddJobEvent(ctx, db.JobEvent{JobID: latest.ID, Kind: reviewPolicyRefusedEventKind, Message: refusal.Notice(&payload, latest.ID)})
 }

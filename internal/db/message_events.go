@@ -86,6 +86,10 @@ func populateMessageProvenance(message *Message) error {
 			message.HeadSHA = head
 			message.ReviewPurpose = ReviewVerdictKeyPurpose(fact.SubjectKey)
 			message.SourceJobID = fact.JobID
+			if fact.State == ReviewPolicyRefusedNoticeState {
+				// Project old system mail without rewriting the immutable journal.
+				message.Body = ReviewPolicyRefusalNotice(fact.SubjectKey, fact.JobID)
+			}
 		}
 	} else if message.SourceKind == WakeOutboxSourceEvent {
 		var source struct {

@@ -18,16 +18,18 @@ type ReviewPolicyRefusal struct {
 	// Stopped is true when the repository's policy_refusal (a "stop", or a
 	// value that could not be read) kept the review from falling back; false
 	// means no usable pool model was left.
-	Stopped bool `json:"stopped,omitempty"`
+	Stopped bool   `json:"stopped,omitempty"`
 	Reason  string `json:"reason,omitempty"`
-	Summary string `json:"summary"`
 }
 
 const ReviewPolicyRefusalLabel = db.ReviewPolicyRefusalLabel
 
-// Notice also renders old records without repeating commands in their Summary.
+// Notice renders old records without repeating commands in their former summary.
 func (r ReviewPolicyRefusal) Notice(payload *JobPayload, jobID string) string {
-	key := fmt.Sprintf("%s#%d@%s", payload.Repo, payload.PullRequest, payload.HeadSHA)
+	key, err := db.ReviewVerdictSubjectKey(payload.Repo, payload.PullRequest, payload.HeadSHA)
+	if err != nil {
+		key = "review identity unavailable"
+	}
 	detail := fmt.Sprintf("%s %s refusal on %s", r.Provider, r.Code, r.Model)
 	if r.Reason != "" {
 		detail += "; " + r.Reason

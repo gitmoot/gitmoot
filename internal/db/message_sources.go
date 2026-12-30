@@ -128,14 +128,18 @@ func indexWakeMessageTx(ctx context.Context, tx *sql.Tx, sourceKind, sourceID, r
 			if fact.SubjectKind == AwaitedFactSubjectReviewVerdict {
 				m.Kind = "review"
 			}
-			m.Body = fmt.Sprintf("%s %s: %s\n%s", fact.SubjectKind, fact.SubjectKey, fact.State, fact.Detail)
-			// The alert (#2483) leads the inbox copy too: turn hooks preview
-			// this body, truncated, and may deliver it instead of the prompt.
-			if alert := strings.TrimSpace(fact.Alert); alert != "" {
-				m.Body = alert + "\n" + m.Body
-			}
-			if fact.JobID != "" {
-				m.Body += "\nReview job: " + fact.JobID
+			if fact.State == ReviewPolicyRefusedNoticeState {
+				m.Body = ReviewPolicyRefusalNotice(fact.SubjectKey, fact.JobID)
+			} else {
+				m.Body = fmt.Sprintf("%s %s: %s\n%s", fact.SubjectKind, fact.SubjectKey, fact.State, fact.Detail)
+				// The alert (#2483) leads the inbox copy too: turn hooks preview
+				// this body, truncated, and may deliver it instead of the prompt.
+				if alert := strings.TrimSpace(fact.Alert); alert != "" {
+					m.Body = alert + "\n" + m.Body
+				}
+				if fact.JobID != "" {
+					m.Body += "\nReview job: " + fact.JobID
+				}
 			}
 			var root int64
 			err := tx.QueryRowContext(ctx, `SELECT thread_id FROM messages WHERE source_kind=? AND recipient=? AND CASE WHEN json_valid(source_id) THEN json_extract(source_id,'$.subject_kind') END=? AND CASE WHEN json_valid(source_id) THEN json_extract(source_id,'$.subject_key') END=? ORDER BY id LIMIT 1`, sourceKind, recipient, fact.SubjectKind, fact.SubjectKey).Scan(&root)

@@ -130,7 +130,7 @@ func TestContentRefusalFallbackIsNamedOrEndsAsPolicyRefusal3253(t *testing.T) {
 					}
 				}
 			}
-			checkNotice(refusal.Summary)
+			checkNotice(strings.Join(jobEventMessages(mustListJobEvents(t, store, id), reviewPolicyRefusedEventKind), "\n"))
 			if strings.Contains(job.Payload, `"rerequest"`) {
 				t.Error("stored a retry command in the refusal payload")
 			}
@@ -155,7 +155,9 @@ func TestContentRefusalFallbackIsNamedOrEndsAsPolicyRefusal3253(t *testing.T) {
 			if tc.stopped {
 				const legacy = "re-request deliberately with: gitmoot review request --model other/model"
 				wake.Detail = legacy
-				refusal.Summary = legacy
+				if err := json.Unmarshal([]byte(`{"summary":"`+legacy+`"}`), refusal); err != nil {
+					t.Fatal(err)
+				}
 			}
 			source, err := json.Marshal(wake)
 			if err != nil {
@@ -192,7 +194,8 @@ func TestPolicyRefusalCoversSpentBudgetAndOnlyReviews3253(t *testing.T) {
 	} {
 		store, id, deferred := refusalSeamRunAfter(t, "openai-codex/gpt-6.1-sol", []string{"openai-codex/gpt-6.1-sol", "kimi-code/k3"}, tc.repoReview, maxOperationalBlockerRetries)
 		_, payload := blockerE2EJobPayload(t, store, id)
-		if refusal := payload.ReviewPolicyRefusal; deferred || refusal == nil || refusal.Stopped != tc.stopped || !strings.Contains(refusal.Summary, tc.why) || strings.Contains(refusal.Summary, "no review model of the pool was left") {
+		notice := strings.Join(jobEventMessages(mustListJobEvents(t, store, id), reviewPolicyRefusedEventKind), "\n")
+		if refusal := payload.ReviewPolicyRefusal; deferred || refusal == nil || refusal.Stopped != tc.stopped || !strings.Contains(notice, tc.why) || strings.Contains(notice, "no review model of the pool was left") {
 			t.Fatalf("%s: deferred=%t refusal=%+v, want a policy refusal saying %q, stopped=%t", tc.name, deferred, refusal, tc.why, tc.stopped)
 		}
 	}
