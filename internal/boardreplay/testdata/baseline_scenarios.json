@@ -461,7 +461,7 @@
       "arm": "A",
       "stratum": { "change_size": "single", "queue_state": "empty" },
       "exclusion": {
-        "reason": "non_independent_pilot_rehearsal",
+        "reason": "non_independent",
         "stage": "pre_allocation"
       },
       "events": []

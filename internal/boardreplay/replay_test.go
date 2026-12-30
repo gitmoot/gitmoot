@@ -25,15 +25,14 @@ func loadBaselineFixture(t *testing.T) []byte {
 	return raw
 }
 
-func findUnitByKey(t *testing.T, report Report, unitID, project, attempt string) UnitMeasurement {
+func findUnitByOrder(t *testing.T, report Report, unitKey string) UnitMeasurement {
 	t.Helper()
-	want := anonymizedUnitKey(unitID, project, attempt)
 	for _, u := range report.UnitMeasurements {
-		if u.UnitKey == want {
+		if u.UnitKey == unitKey {
 			return u
 		}
 	}
-	t.Fatalf("unit %q (%s) not found in report", unitID, want)
+	t.Fatalf("unit %q not found in report", unitKey)
 	return UnitMeasurement{}
 }
 
@@ -47,27 +46,40 @@ func TestReplayFixtureBaselineScenarios(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReplayJSON() error = %v", err)
 	}
-	if !report.ReadOnly || !report.SimulatedBaselineOnly || report.EquatesSimulationWithObservedSavings {
-		t.Fatalf("report flags = read_only:%v simulated:%v equates:%v, want true/true/false",
-			report.ReadOnly, report.SimulatedBaselineOnly, report.EquatesSimulationWithObservedSavings)
+	if report.ContractVersion != ContractVersion || report.MinCohortSize != DefaultMinCohortSize {
+		t.Fatalf("report header = version:%q min_cohort:%d, want %q/%d",
+			report.ContractVersion, report.MinCohortSize, ContractVersion, DefaultMinCohortSize)
 	}
 
 	// Coverage & predeclared exclusions.
 	if report.BaselineCoverage.TotalUnitsInput != 5 ||
 		report.BaselineCoverage.IncludedUnits != 4 ||
 		report.BaselineCoverage.ExcludedUnits != 1 ||
-		report.BaselineCoverage.ExclusionsByReason["non_independent_pilot_rehearsal"] != 1 ||
+		report.BaselineCoverage.SuppressedCohorts != 4 ||
+		report.BaselineCoverage.ExclusionsByReason["non_independent"] != 1 ||
 		report.BaselineCoverage.MetadataExpiredUnits != 1 {
 		t.Fatalf("coverage = %+v", report.BaselineCoverage)
 	}
-	if len(report.ExcludedUnits) != 1 || report.ExcludedUnits[0].Reason != "non_independent_pilot_rehearsal" {
+	if len(report.ExcludedUnits) != 1 || report.ExcludedUnits[0].Reason != "non_independent" || report.ExcludedUnits[0].UnitKey != "ex-0001" {
 		t.Fatalf("excluded units = %+v", report.ExcludedUnits)
 	}
+	for _, c := range report.Cohorts {
+		if !c.Suppressed || c.ReleaseTimeSec != nil || c.OutcomeCounts != nil {
+			t.Fatalf("single-unit cohort must be suppressed: %+v", c)
+		}
+	}
 
-	// Unit 1: normal handoff with duplicate c9, 30s observation lag, blocked
+	// Included units sort deterministically by (unit_id, project, attempt) and
+	// receive sequential ordinal keys u-0001..u-0004:
+	//   u-0001: unit-censored-C (r10)
+	//   u-0002: unit-claims-and-epoch-B (r8)
+	//   u-0003: unit-normal-handoff-A (r7)
+	//   u-0004: unit-unknowns-and-missing-A (r9)
+
+	// Unit 1 (r7): normal handoff with duplicate c9, 30s observation lag, blocked
 	// interval subtracted from actionable wait and excluded from actionable idle,
 	// advisory overlap, and exclusive transfer -> release.
-	u1 := findUnitByKey(t, report, "unit-normal-handoff-A", "example/widget", "r7")
+	u1 := findUnitByOrder(t, report, "u-0003")
 	if u1.Outcome != OutcomeVerifiedLive || !u1.Measures.ReleaseTimeSeconds.Known || !approxEqual(*u1.Measures.ReleaseTimeSeconds.Seconds, 2700) {
 		t.Fatalf("u1 release time = outcome:%s %+v, want verified_live 2700s", u1.Outcome, u1.Measures.ReleaseTimeSeconds)
 	}
@@ -100,8 +112,9 @@ func TestReplayFixtureBaselineScenarios(t *testing.T) {
 			u1.Measures.ClaimsReserved, u1.Measures.ClaimsTransferred, u1.Measures.ClaimsReleased,
 			u1.Measures.DuplicateExclusiveStarts, u1.Measures.AdvisoryClaimOverlaps)
 	}
-	if u1.Measures.CoordinatorRelays != 1 || u1.Measures.WakesTotal != 1 || u1.Measures.WakesByClass[WakeActionable] != 1 {
-		t.Fatalf("u1 relays/wakes = relays:%d wakes:%d classes:%+v",
+	if !u1.Measures.CoordinatorRelays.Known || u1.Measures.CoordinatorRelays.Value == nil || *u1.Measures.CoordinatorRelays.Value != 1 ||
+		u1.Measures.WakesTotal != 1 || u1.Measures.WakesByClass[WakeActionable] != 1 {
+		t.Fatalf("u1 relays/wakes = relays:%+v wakes:%d classes:%+v",
 			u1.Measures.CoordinatorRelays, u1.Measures.WakesTotal, u1.Measures.WakesByClass)
 	}
 	if u1.Measures.RequiredGates.Satisfied != 1 || u1.Measures.RequiredHandoff.Satisfied != 1 {
@@ -113,10 +126,10 @@ func TestReplayFixtureBaselineScenarios(t *testing.T) {
 		t.Fatalf("u1 disjoint tokens = in:%+v out:%+v cache:%+v", u1.Measures.InputTokens, u1.Measures.OutputTokens, u1.Measures.CacheTokens)
 	}
 
-	// Unit 2: exclusive claim conflict, abandon, expiry, reviewer isolation,
+	// Unit 2 (r8): exclusive claim conflict, abandon, expiry, reviewer isolation,
 	// unauthorized ignore, epoch replacement with stale late pass ignored,
 	// untrusted verified demotion, and delayed attempt-1 failure staying history.
-	u2 := findUnitByKey(t, report, "unit-claims-and-epoch-B", "example/widget", "r8")
+	u2 := findUnitByOrder(t, report, "u-0002")
 	if u2.LatestEpoch != 2 || u2.Outcome != OutcomeVerifiedLive || !u2.Measures.ReleaseTimeSeconds.Known || !approxEqual(*u2.Measures.ReleaseTimeSeconds.Seconds, 2100) {
 		t.Fatalf("u2 epoch/outcome = ep:%d out:%s rel:%+v", u2.LatestEpoch, u2.Outcome, u2.Measures.ReleaseTimeSeconds)
 	}
@@ -135,10 +148,13 @@ func TestReplayFixtureBaselineScenarios(t *testing.T) {
 		t.Fatalf("u2 actionable wait = %+v, want 300s", u2.Measures.ActionableWaitSeconds)
 	}
 
-	// Unit 3: missing version conflicts -> GateUnknown (unverified, NOT 0),
+	// Unit 3 (r9): missing version conflicts -> GateUnknown (unverified, NOT 0),
 	// superseded handoff, unknown outcome (nil release time), missing cost (nil, NOT 0),
-	// inactivity without availability -> unknown (NOT actionable idle).
-	u3 := findUnitByKey(t, report, "unit-unknowns-and-missing-A", "example/widget", "r9")
+	// metadata_expired -> relays unknown (nil, NOT 0), inactivity without availability -> unknown.
+	u3 := findUnitByOrder(t, report, "u-0004")
+	if u3.Measures.CoordinatorRelays.Known || u3.Measures.CoordinatorRelays.Value != nil {
+		t.Fatalf("u3 expired metadata must leave coordinator relays unknown: %+v", u3.Measures.CoordinatorRelays)
+	}
 	if u3.Outcome != OutcomeUnknown || u3.Measures.ReleaseTimeSeconds.Known || u3.Measures.ReleaseTimeSeconds.Seconds != nil {
 		t.Fatalf("u3 unknown outcome must not produce zero release time: out:%s rel:%+v", u3.Outcome, u3.Measures.ReleaseTimeSeconds)
 	}
@@ -157,9 +173,9 @@ func TestReplayFixtureBaselineScenarios(t *testing.T) {
 		t.Fatalf("u3 inactivity without availability must be unknown, not idle: %+v", u3.Measures.ExclusiveRoleSeconds)
 	}
 
-	// Unit 4: right-censored outcome, mixed work (executing on docs while api is
+	// Unit 4 (r10): right-censored outcome, mixed work (executing on docs while api is
 	// actionable is NOT idle), and redundant wake classification.
-	u4 := findUnitByKey(t, report, "unit-censored-C", "example/widget", "r10")
+	u4 := findUnitByOrder(t, report, "u-0001")
 	if u4.Outcome != OutcomeCensored || u4.Measures.ReleaseTimeSeconds.Known {
 		t.Fatalf("u4 censored outcome = %s rel:%+v", u4.Outcome, u4.Measures.ReleaseTimeSeconds)
 	}
@@ -562,30 +578,97 @@ func TestReplayDoneCannotClearGatePairedBlockerAndObserverCosts(t *testing.T) {
 	}
 }
 
-// Structural read-only guard (#3466 acceptance): production files in
-// internal/boardreplay must never import live I/O, SQL, HTTP, exec, or runtime
-// packages, guaranteeing replay produces zero writes, notifications, or turns.
-func TestBoardReplayProductionCodeHasNoLiveSideEffectImports(t *testing.T) {
-	fset := token.NewFileSet()
-	forbiddenPrefixes := []string{
-		"database/sql", "net/", "os", "os/exec", "syscall",
-		"github.com/gitmoot/gitmoot/internal/db",
-		"github.com/gitmoot/gitmoot/internal/daemon",
-		"github.com/gitmoot/gitmoot/internal/github",
-		"github.com/gitmoot/gitmoot/internal/runtime",
-		"github.com/gitmoot/gitmoot/internal/subprocess",
+// Verify cohorts at or above DefaultMinCohortSize (3) emit full distributions
+// while cohorts below the threshold remain suppressed.
+func TestReplayUnsuppressedCohortSummaryAtMinSize(t *testing.T) {
+	t0 := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+	ts := func(min int) *time.Time {
+		v := t0.Add(time.Duration(min) * time.Minute)
+		return &v
 	}
-	for _, name := range []string{"types.go", "replay.go"} {
+	mkUnit := func(id string, liveMin int) UnitInput {
+		in, out, cache := int64(1000), int64(200), int64(300)
+		return UnitInput{
+			UnitID:       id,
+			Project:      "example/widget",
+			Attempt:      id,
+			Owner:        "role_owner",
+			Roster:       []string{"role_owner"},
+			RosterSource: "opt_in_registry_v1",
+			Arm:          ArmA,
+			Stratum:      Stratum{ChangeSize: ChangeSizeSingle, QueueState: QueueEmpty},
+			Window:       TimeWindow{Start: ts(0), End: ts(60)},
+			Events: []Event{
+				{Project: "example/widget", Attempt: id, Epoch: 1, Revision: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", EventID: "acc-" + id, Kind: KindScopeAccepted, Basis: BasisObserved, Actor: "role_owner", OccurredAt: ts(0), ObservedAt: ts(0)},
+				{Project: "example/widget", Attempt: id, Epoch: 1, Revision: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", EventID: "cost-" + id, Kind: KindCost, Basis: BasisObserved, Actor: "role_owner", InputTokens: &in, OutputTokens: &out, CacheTokens: &cache, OccurredAt: ts(5), ObservedAt: ts(5)},
+				{Project: "example/widget", Attempt: id, Epoch: 1, Revision: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", EventID: "live-" + id, Kind: KindOutcome, Basis: BasisVerified, TrustedEvidenceAdapter: true, Outcome: OutcomeVerifiedLive, OccurredAt: ts(liveMin), ObservedAt: ts(liveMin)},
+			},
+		}
+	}
+	report, err := Replay(Dataset{
+		ContractVersion: "1",
+		Units:           []UnitInput{mkUnit("c1", 10), mkUnit("c2", 20), mkUnit("c3", 30)},
+	})
+	if err != nil {
+		t.Fatalf("Replay() error = %v", err)
+	}
+	if report.BaselineCoverage.SuppressedCohorts != 0 || len(report.Cohorts) != 1 {
+		t.Fatalf("cohorts = %+v coverage = %+v", report.Cohorts, report.BaselineCoverage)
+	}
+	c := report.Cohorts[0]
+	if c.Suppressed || c.UnitCount != 3 || c.ReleaseTimeSec == nil || c.ReleaseTimeSec.Median == nil || !approxEqual(*c.ReleaseTimeSec.Median, 1200) {
+		t.Fatalf("expected unsuppressed 3-unit cohort with median 1200s, got %+v", c)
+	}
+	if c.TotalTokens == nil || c.TotalTokens.Mean == nil || !approxEqual(*c.TotalTokens.Mean, 1500) {
+		t.Fatalf("expected total tokens mean 1500, got %+v", c.TotalTokens)
+	}
+}
+
+// Structural read-only guard (#3466 acceptance, #3477-f15): EVERY non-test .go
+// file in internal/boardreplay must import ONLY pure standard-library packages
+// from an explicit allowlist, guaranteeing zero live I/O, SQL, HTTP, exec, or
+// runtime side effects.
+func TestBoardReplayProductionCodeHasNoLiveSideEffectImports(t *testing.T) {
+	allowedImports := map[string]bool{
+		"bytes":         true,
+		"crypto/sha256": true,
+		"encoding/hex":  true,
+		"encoding/json": true,
+		"errors":        true,
+		"fmt":           true,
+		"io":            true,
+		"math":          true,
+		"slices":        true,
+		"sort":          true,
+		"strings":       true,
+		"time":          true,
+	}
+
+	matches, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatalf("glob *.go: %v", err)
+	}
+	var prodFiles []string
+	for _, name := range matches {
+		if strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		prodFiles = append(prodFiles, name)
+	}
+	if len(prodFiles) == 0 {
+		t.Fatal("expected at least one production .go file in internal/boardreplay")
+	}
+
+	fset := token.NewFileSet()
+	for _, name := range prodFiles {
 		file, err := parser.ParseFile(fset, name, nil, parser.ImportsOnly)
 		if err != nil {
 			t.Fatalf("parse %s: %v", name, err)
 		}
 		for _, imp := range file.Imports {
 			path := strings.Trim(imp.Path.Value, `"`)
-			for _, bad := range forbiddenPrefixes {
-				if path == bad || strings.HasPrefix(path, bad+"/") {
-					t.Fatalf("%s imports forbidden live/side-effect package %q", name, path)
-				}
+			if !allowedImports[path] {
+				t.Fatalf("%s imports non-allowlisted package %q (only pure stdlib allowlist permitted)", name, path)
 			}
 		}
 	}

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"slices"
 	"sort"
@@ -16,7 +17,8 @@ import (
 
 // ReplayJSON decodes a sanctioned JSON dataset with DisallowUnknownFields so
 // non-allowlisted fields (e.g. raw message bodies, logs, credentials) are
-// rejected, then runs deterministic read-only Replay.
+// rejected, rejects any trailing tokens/garbage after the root object, and
+// runs deterministic read-only Replay.
 func ReplayJSON(raw []byte) (Report, error) {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
@@ -24,8 +26,9 @@ func ReplayJSON(raw []byte) (Report, error) {
 	if err := dec.Decode(&ds); err != nil {
 		return Report{}, fmt.Errorf("decode replay dataset: %w", err)
 	}
-	if dec.More() {
-		return Report{}, errors.New("decode replay dataset: trailing tokens after root JSON object")
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return Report{}, errors.New("decode replay dataset: trailing data after root JSON object")
 	}
 	return Replay(ds)
 }
@@ -42,17 +45,19 @@ func Replay(ds Dataset) (Report, error) {
 	if version != ContractVersion {
 		return Report{}, fmt.Errorf("unsupported board contract version %q (want %q)", version, ContractVersion)
 	}
+	minCohortSize := ds.MinCohortSize
+	if minCohortSize < DefaultMinCohortSize {
+		minCohortSize = DefaultMinCohortSize
+	}
 
 	report := Report{
-		ContractVersion:                      version,
-		ReadOnly:                             true,
-		SimulatedBaselineOnly:                true,
-		EquatesSimulationWithObservedSavings: false,
-		ClassificationSource:                 defaultString(ds.ClassificationSource, "unknown"),
-		UnitMeasurements:                     []UnitMeasurement{},
-		ExcludedUnits:                        []ExcludedUnit{},
-		Cohorts:                              []CohortSummary{},
-		Comparisons:                          []ArmComparison{},
+		ContractVersion:      version,
+		MinCohortSize:        minCohortSize,
+		ClassificationSource: normalizeClassificationSource(ds.ClassificationSource),
+		UnitMeasurements:     []UnitMeasurement{},
+		ExcludedUnits:        []ExcludedUnit{},
+		Cohorts:              []CohortSummary{},
+		Comparisons:          []ArmComparison{},
 		BaselineCoverage: CoverageReport{
 			TotalUnitsInput:    len(ds.Units),
 			ExclusionsByReason: map[string]int{},
@@ -61,14 +66,12 @@ func Replay(ds Dataset) (Report, error) {
 		},
 	}
 
-	// Copy and deterministically order units by canonical unit key so repeated
-	// or reordered unit slices yield identical output.
 	type indexedUnit struct {
-		key  string
-		unit UnitInput
+		sortKey string
+		unit    UnitInput
 	}
 	units := make([]indexedUnit, 0, len(ds.Units))
-	seenUnitKeys := map[string]struct{}{}
+	seenUnits := map[string]struct{}{}
 	for _, u := range ds.Units {
 		if strings.TrimSpace(u.UnitID) == "" {
 			return Report{}, errors.New("unit_id is required")
@@ -79,24 +82,27 @@ func Replay(ds Dataset) (Report, error) {
 		if err := validateCanonicalProject(u.Project); err != nil {
 			return Report{}, fmt.Errorf("unit %q: %w", u.UnitID, err)
 		}
-		key := anonymizedUnitKey(u.UnitID, u.Project, u.Attempt)
-		if _, dup := seenUnitKeys[key]; dup {
+		sk := canonicalUnitSortKey(u.UnitID, u.Project, u.Attempt)
+		if _, dup := seenUnits[sk]; dup {
 			return Report{}, fmt.Errorf("duplicate unit %q (%s/%s)", u.UnitID, u.Project, u.Attempt)
 		}
-		seenUnitKeys[key] = struct{}{}
-		units = append(units, indexedUnit{key: key, unit: u})
+		seenUnits[sk] = struct{}{}
+		units = append(units, indexedUnit{sortKey: sk, unit: u})
 	}
-	sort.Slice(units, func(i, j int) bool { return units[i].key < units[j].key })
+	sort.Slice(units, func(i, j int) bool { return units[i].sortKey < units[j].sortKey })
 
+	includedOrdinal := 0
+	excludedOrdinal := 0
 	for _, item := range units {
 		u := item.unit
 		arm := normalizeArm(u.Arm)
 		stratum := u.Stratum.normalized()
 		if u.Exclusion != nil {
-			reason := defaultString(u.Exclusion.Reason, "unspecified")
-			stage := defaultString(u.Exclusion.Stage, "pre_allocation")
+			excludedOrdinal++
+			reason := normalizeExclusionReason(u.Exclusion.Reason)
+			stage := normalizeExclusionStage(u.Exclusion.Stage)
 			report.ExcludedUnits = append(report.ExcludedUnits, ExcludedUnit{
-				UnitKey: item.key,
+				UnitKey: fmt.Sprintf("ex-%04d", excludedOrdinal),
 				Arm:     arm,
 				Stratum: stratum.Key(),
 				Reason:  reason,
@@ -107,7 +113,9 @@ func Replay(ds Dataset) (Report, error) {
 			continue
 		}
 
-		m := replayUnit(item.key, u, ds.ObservationWindow, report.ClassificationSource)
+		includedOrdinal++
+		unitKey := fmt.Sprintf("u-%04d", includedOrdinal)
+		m := replayUnit(unitKey, u, ds.ObservationWindow, report.ClassificationSource)
 		report.UnitMeasurements = append(report.UnitMeasurements, m)
 		report.BaselineCoverage.IncludedUnits++
 		report.BaselineCoverage.UnitsByArm[m.Arm]++
@@ -115,10 +123,10 @@ func Replay(ds Dataset) (Report, error) {
 		if m.Outcome == OutcomeUnknown {
 			report.BaselineCoverage.UnitsWithUnknownOut++
 		}
-		if m.Measures.InputTokens.Total == nil && m.Measures.OutputTokens.Total == nil && m.Measures.CacheTokens.Total == nil {
+		if _, ok := unitTotalTokens(m); !ok {
 			report.BaselineCoverage.UnitsWithMissingCost++
 		}
-		if m.DataQuality.ContradictoryEvidence > 0 || m.DataQuality.MissingVersionConflicts > 0 {
+		if m.DataQuality.ContradictoryEvidence > 0 || m.DataQuality.MissingVersionConflicts > 0 || m.DataQuality.RevisionMismatches > 0 {
 			report.BaselineCoverage.UnitsWithConflicts++
 		}
 		if m.Measures.RequiredGates.Unverified > 0 {
@@ -132,7 +140,7 @@ func Replay(ds Dataset) (Report, error) {
 		}
 	}
 
-	report.Cohorts = buildCohorts(report.UnitMeasurements)
+	report.Cohorts, report.BaselineCoverage.SuppressedCohorts = buildCohorts(report.UnitMeasurements, minCohortSize)
 	report.Comparisons = []ArmComparison{
 		compareArms(report.UnitMeasurements, ArmA, ArmB),
 		compareArms(report.UnitMeasurements, ArmA, ArmC),
@@ -140,9 +148,8 @@ func Replay(ds Dataset) (Report, error) {
 	return report, nil
 }
 
-func anonymizedUnitKey(unitID, project, attempt string) string {
-	sum := sha256.Sum256([]byte(strings.TrimSpace(unitID) + "|" + strings.TrimSpace(project) + "|" + strings.TrimSpace(attempt)))
-	return "u-" + hex.EncodeToString(sum[:8])
+func canonicalUnitSortKey(unitID, project, attempt string) string {
+	return strings.TrimSpace(unitID) + "\x00" + strings.TrimSpace(project) + "\x00" + strings.TrimSpace(attempt)
 }
 
 func normalizeArm(a Arm) Arm {
@@ -167,7 +174,6 @@ type interval struct {
 }
 
 type activeClaim struct {
-	claimID   string
 	holder    string
 	mode      ClaimMode
 	scopes    []string
@@ -187,6 +193,12 @@ type gateResolution struct {
 	hasConflict      bool
 }
 
+type outcomeRecord struct {
+	outcome ReleaseOutcome
+	version *int64
+	at      *time.Time
+}
+
 type handoffRecord struct {
 	id     string
 	epoch  int
@@ -196,10 +208,19 @@ type handoffRecord struct {
 	at     *time.Time
 }
 
+type openBlocker struct {
+	role  string
+	epoch int
+	start time.Time
+}
+
 func replayUnit(unitKey string, u UnitInput, datasetWindow TimeWindow, defaultClassSource string) UnitMeasurement {
 	arm := normalizeArm(u.Arm)
 	stratum := u.Stratum.normalized()
-	classSource := defaultString(u.ClassificationSource, defaultClassSource)
+	classSource := defaultClassSource
+	if strings.TrimSpace(u.ClassificationSource) != "" {
+		classSource = normalizeClassificationSource(u.ClassificationSource)
+	}
 
 	reviewerSet := map[string]struct{}{}
 	for _, r := range u.Reviewers {
@@ -215,7 +236,6 @@ func replayUnit(unitKey string, u UnitInput, datasetWindow TimeWindow, defaultCl
 			continue
 		}
 		if _, isRev := reviewerSet[s]; isRev {
-			// Independent reviewers are strictly excluded from board participation.
 			continue
 		}
 		if _, exists := rosterSet[s]; !exists {
@@ -231,13 +251,19 @@ func replayUnit(unitKey string, u UnitInput, datasetWindow TimeWindow, defaultCl
 	}
 
 	// Step 1: Filter by project/attempt scope, reviewer isolation, and roster
-	// authorization; count arrival out-of-order events before deterministic sort.
+	// authorization; normalize enum fields and count arrival disorder before sort.
 	authorized := make([]Event, 0, len(u.Events))
 	var lastOccurred *time.Time
 	for _, rawEv := range u.Events {
 		ev := rawEv
 		ev.Scope = normalizeScopes(ev.Scope)
 		ev.DependencyIDs = normalizeScopes(ev.DependencyIDs)
+		if ev.Kind == KindGateEvidence {
+			ev.GateStatus = normalizeGateStatus(ev.GateStatus)
+		}
+		if ev.Epoch <= 0 {
+			ev.Epoch = 1
+		}
 
 		if strings.TrimSpace(ev.Project) != strings.TrimSpace(u.Project) ||
 			strings.TrimSpace(ev.Attempt) != strings.TrimSpace(u.Attempt) {
@@ -270,40 +296,49 @@ func replayUnit(unitKey string, u UnitInput, datasetWindow TimeWindow, defaultCl
 		authorized = append(authorized, ev)
 	}
 
-	// Step 2: Deterministic sort BEFORE deduplication so permutation order never
-	// changes which duplicate record survives.
+	// Step 2: Total-order deterministic sort BEFORE deduplication so permutation
+	// order never affects which record survives or how ties resolve.
 	sort.Slice(authorized, func(i, j int) bool {
 		return compareEvents(authorized[i], authorized[j]) < 0
 	})
 
-	// Step 3: Deduplicate by stable source identity (never prose).
+	// Step 3: Payload-aware deduplication by stable source identity.
+	// Identical payload -> duplicate (drop); differing payload under the same
+	// stable identity -> conflict (retain both and count ContradictoryEvidence).
 	deduped := make([]Event, 0, len(authorized))
-	seenDedup := map[string]struct{}{}
+	seenFingerprints := map[string]map[string]struct{}{}
 	for _, ev := range authorized {
 		key := stableEventDedupKey(ev)
-		if _, dup := seenDedup[key]; dup {
+		fp := eventSemanticFingerprint(ev)
+		fps, exists := seenFingerprints[key]
+		if !exists {
+			seenFingerprints[key] = map[string]struct{}{fp: {}}
+			deduped = append(deduped, ev)
+			continue
+		}
+		if _, dup := fps[fp]; dup {
 			dq.DuplicateEventsDropped++
 			continue
 		}
-		seenDedup[key] = struct{}{}
+		// Same stable identity and version with different payload: conflict.
+		fps[fp] = struct{}{}
+		dq.ContradictoryEvidence++
 		deduped = append(deduped, ev)
 	}
 	dq.DeduplicatedEvents = len(deduped)
 
-	// Step 4: Determine epochs, supersessions, observation lags, and window bounds.
+	// Step 4: Demote untrusted verified assertions, collect supersessions,
+	// observation lags, epochs, pinned revisions, and window bounds.
 	latestEpoch := 1
 	epochStart := map[int]time.Time{}
-	supersededIDs := map[string]struct{}{}
+	supersededAny := map[string]struct{}{}
+	supersededTrusted := map[string]struct{}{}
 	var (
-		lagTotalSec    float64
-		lagObserved    int
-		lagEligible    int
-		minTime        *time.Time
-		maxTime        *time.Time
-		acceptedAt     *time.Time
-		verifiedLiveAt *time.Time
-		outcome        = OutcomeUnknown
-		outcomeEpoch   = 0
+		lagTotalSec float64
+		lagObserved int
+		lagEligible int
+		minTime     *time.Time
+		maxTime     *time.Time
 	)
 	recordTimeBound := func(ts *time.Time) {
 		if ts == nil {
@@ -322,11 +357,7 @@ func replayUnit(unitKey string, u UnitInput, datasetWindow TimeWindow, defaultCl
 
 	for i := range deduped {
 		ev := &deduped[i]
-		if ev.Epoch <= 0 {
-			ev.Epoch = 1
-		}
 		if ev.Basis == BasisVerified && !ev.TrustedEvidenceAdapter {
-			// Only the trusted evidence adapter may assert verified.
 			ev.Basis = BasisObserved
 			dq.UntrustedVerifiedDemote++
 		}
@@ -352,25 +383,124 @@ func replayUnit(unitKey string, u UnitInput, datasetWindow TimeWindow, defaultCl
 		recordTimeBound(ev.ObservedAt)
 		recordTimeBound(ev.EndedAt)
 
-		if ev.Kind == KindEpochReplaced {
-			if ev.Epoch > latestEpoch {
-				latestEpoch = ev.Epoch
+		if ev.Kind == KindSuperseded {
+			target := strings.TrimSpace(ev.Replaces)
+			if target != "" {
+				supersededAny[target] = struct{}{}
+				if ev.TrustedEvidenceAdapter {
+					supersededTrusted[target] = struct{}{}
+				}
 			}
-			if t := eventEffectiveTime(*ev); t != nil {
+		}
+	}
+
+	// Helper evaluating whether ev is superseded; trusted verified records
+	// require a trusted superseded event to be withdrawn.
+	checkSuperseded := func(ev Event) (superseded bool, unauthorizedAttempt bool) {
+		if ev.Kind == KindSuperseded {
+			return false, false
+		}
+		evID := strings.TrimSpace(ev.EventID)
+		srcID := strings.TrimSpace(ev.SourceID)
+		matches := func(m map[string]struct{}) bool {
+			if evID != "" {
+				if _, ok := m[evID]; ok {
+					return true
+				}
+			}
+			if srcID != "" {
+				if _, ok := m[srcID]; ok {
+					return true
+				}
+			}
+			return false
+		}
+		if ev.Basis == BasisVerified && ev.TrustedEvidenceAdapter {
+			if matches(supersededTrusted) {
+				return true, false
+			}
+			if matches(supersededAny) {
+				return false, true
+			}
+			return false, false
+		}
+		return matches(supersededAny), false
+	}
+
+	// Establish epochs and per-epoch pinned revisions from non-superseded events.
+	authEpochRevs := map[int]map[string]struct{}{}
+	otherEpochRevs := map[int]map[string]struct{}{}
+	evidenceEpochRevs := map[int]map[string]struct{}{}
+	for _, ev := range deduped {
+		if sup, _ := checkSuperseded(ev); sup {
+			continue
+		}
+		if ev.Epoch > latestEpoch {
+			latestEpoch = ev.Epoch
+		}
+		if ev.Kind == KindEpochReplaced {
+			if t := eventOrderTime(ev); t != nil {
 				if prev, ok := epochStart[ev.Epoch]; !ok || t.Before(prev) {
 					epochStart[ev.Epoch] = *t
 				}
 			}
-		} else if ev.Epoch > latestEpoch {
-			latestEpoch = ev.Epoch
 		}
-		if ev.Kind == KindSuperseded && strings.TrimSpace(ev.Replaces) != "" {
-			supersededIDs[strings.TrimSpace(ev.Replaces)] = struct{}{}
-			dq.SupersededEvents++
+		rev := strings.ToLower(strings.TrimSpace(ev.Revision))
+		if rev == "" {
+			continue
+		}
+		switch ev.Kind {
+		case KindScopeAccepted, KindEpochReplaced:
+			if authEpochRevs[ev.Epoch] == nil {
+				authEpochRevs[ev.Epoch] = map[string]struct{}{}
+			}
+			authEpochRevs[ev.Epoch][rev] = struct{}{}
+		case KindGateEvidence, KindOutcome:
+			if evidenceEpochRevs[ev.Epoch] == nil {
+				evidenceEpochRevs[ev.Epoch] = map[string]struct{}{}
+			}
+			evidenceEpochRevs[ev.Epoch][rev] = struct{}{}
+		case KindSuperseded:
+			// Supersession metadata does not establish an epoch's pinned revision.
+		default:
+			if otherEpochRevs[ev.Epoch] == nil {
+				otherEpochRevs[ev.Epoch] = map[string]struct{}{}
+			}
+			otherEpochRevs[ev.Epoch][rev] = struct{}{}
 		}
 	}
 
-	// Build sorted epoch boundaries to detect late stale-epoch events.
+	epochRevision := map[int]string{}
+	epochRevisionConflict := map[int]bool{}
+	allEpochs := map[int]struct{}{}
+	for ep := range authEpochRevs {
+		allEpochs[ep] = struct{}{}
+	}
+	for ep := range otherEpochRevs {
+		allEpochs[ep] = struct{}{}
+	}
+	for ep := range evidenceEpochRevs {
+		allEpochs[ep] = struct{}{}
+	}
+	for ep := range allEpochs {
+		revs := authEpochRevs[ep]
+		if len(revs) == 0 {
+			revs = otherEpochRevs[ep]
+		}
+		if len(revs) == 0 {
+			revs = evidenceEpochRevs[ep]
+		}
+		if len(revs) == 1 {
+			for r := range revs {
+				epochRevision[ep] = r
+			}
+		} else if len(revs) > 1 {
+			epochRevisionConflict[ep] = true
+			dq.ContradictoryEvidence++
+			dq.RevisionMismatches++
+		}
+	}
+
 	epochNums := make([]int, 0, len(epochStart))
 	for ep := range epochStart {
 		epochNums = append(epochNums, ep)
@@ -409,34 +539,48 @@ func replayUnit(unitKey string, u UnitInput, datasetWindow TimeWindow, defaultCl
 		return windowEnd
 	}
 
+	revisionMatchesEpoch := func(ev Event, requireRevision bool) bool {
+		if epochRevisionConflict[ev.Epoch] {
+			return false
+		}
+		pinned := epochRevision[ev.Epoch]
+		if pinned == "" {
+			return true
+		}
+		rev := strings.ToLower(strings.TrimSpace(ev.Revision))
+		if rev == "" {
+			return !requireRevision
+		}
+		return rev == pinned
+	}
+
 	windowStart, windowEnd, hasWindow := resolveUnitWindow(u.Window, datasetWindow, minTime, maxTime)
 
-	// Step 5: Gather gate evidence per (epoch, gateID), handoffs, claims, relays,
-	// wakes, costs, outcomes, and role-time intervals.
+	// Step 5: Replay events into state, intervals, claims, wakes, costs, gates, outcomes.
 	type epochGateKey struct {
 		epoch  int
 		gateID string
 	}
 	gateRecords := map[epochGateKey][]gateRecord{}
-	handoffs := map[string]*handoffRecord{} // key: epoch|handoffID
+	verifiedOutcomes := []outcomeRecord{}
+	observedOutcome := OutcomeUnknown
+	hasObservedOutcome := false
+	var acceptedAt *time.Time
+
+	handoffs := map[string]*handoffRecord{}
 	handoffList := []*handoffRecord{}
 	activeClaimsByEpoch := map[int]map[string]activeClaim{}
 
 	relayKeys := map[string]struct{}{}
 	wakeKeys := map[string]struct{}{}
+	relayCount := 0
 
 	blockedByRole := map[string][]interval{}
-	openBlockers := map[string]struct {
-		role  string
-		epoch int
-		start time.Time
-	}{}
+	openBlockers := map[string]*openBlocker{}
 	executingByRole := map[string][]interval{}
 	queuedByRole := map[string][]interval{}
 	availableByRole := map[string][]interval{}
 	waitingByRole := map[string][]interval{}
-	holdsAll := []interval{}
-	holdsByRole := map[string][]interval{}
 	execEvents := []Event{}
 
 	measures := SanitizedMeasures{
@@ -471,36 +615,20 @@ func replayUnit(unitKey string, u UnitInput, datasetWindow TimeWindow, defaultCl
 		}
 	}
 
-	isEventSuperseded := func(ev Event) bool {
-		if id := strings.TrimSpace(ev.EventID); id != "" {
-			if _, ok := supersededIDs[id]; ok {
-				return true
-			}
-		}
-		if id := strings.TrimSpace(ev.SourceID); id != "" {
-			if _, ok := supersededIDs[id]; ok {
-				return true
-			}
-		}
-		return false
-	}
-
 	for _, ev := range deduped {
-		evTime := eventEffectiveTime(ev)
-		if isLateStaleEpoch(ev) {
-			dq.StaleEpochEventsIgnored++
+		if sup, unauth := checkSuperseded(ev); sup {
+			dq.SupersededEvents++
 			continue
+		} else if unauth {
+			dq.UnauthorizedIgnored++
 		}
 
-		// Cost and wake accounting apply across all epochs of the unit (retries
-		// and replaced epochs belong to the original release unit per BOARDS.md).
-		switch ev.Kind {
-		case KindScopeAccepted:
-			if evTime != nil && (acceptedAt == nil || evTime.Before(*acceptedAt)) {
-				cp := *evTime
-				acceptedAt = &cp
-			}
+		srcTime := eventSourceTime(ev)
+		ordTime := eventOrderTime(ev)
 
+		// Costs and wakes belong to the unit across all epochs, even when
+		// reported after an epoch replacement (#3477-f5).
+		switch ev.Kind {
 		case KindCost:
 			addTokenCost(&measures.InputTokens, ev.InputTokens)
 			addTokenCost(&measures.OutputTokens, ev.OutputTokens)
@@ -508,6 +636,7 @@ func replayUnit(unitKey string, u UnitInput, datasetWindow TimeWindow, defaultCl
 			addFloatCost(&measures.RunnerSeconds, ev.RunnerSeconds)
 			addFloatCost(&measures.OperatorMinutes, ev.OperatorMinutes)
 			addDeliveryCost(&measures, ev.DeliveryBytes, ev.DeliveryLatencyMs, ev.ObserverEnabled)
+			continue
 
 		case KindWake:
 			if ev.DeliveryState == "suppressed" || ev.DeliveryState == "unsent" {
@@ -521,8 +650,7 @@ func replayUnit(unitKey string, u UnitInput, datasetWindow TimeWindow, defaultCl
 				wakeKeys[wKey] = struct{}{}
 			}
 			measures.WakesTotal++
-			cause := defaultString(ev.WakeCause, "unknown")
-			measures.WakesByCause[cause]++
+			measures.WakesByCause[normalizeWakeCause(ev.WakeCause)]++
 			wc := ev.WakeClass
 			if wc != WakeActionable && wc != WakeRedundant && wc != WakeIncorrect {
 				wc = WakeUnknown
@@ -531,15 +659,34 @@ func replayUnit(unitKey string, u UnitInput, datasetWindow TimeWindow, defaultCl
 			if ev.DeliveryBytes != nil || ev.DeliveryLatencyMs != nil {
 				addDeliveryCost(&measures, ev.DeliveryBytes, ev.DeliveryLatencyMs, ev.ObserverEnabled)
 			}
+			continue
+		}
+
+		// State-advancing kinds ignore late events belonging to a replaced epoch.
+		if isLateStaleEpoch(ev) {
+			dq.StaleEpochEventsIgnored++
+			continue
+		}
+
+		switch ev.Kind {
+		case KindScopeAccepted:
+			if srcTime != nil && (acceptedAt == nil || srcTime.Before(*acceptedAt)) {
+				cp := *srcTime
+				acceptedAt = &cp
+			}
 
 		case KindHandoffRelay:
+			if !revisionMatchesEpoch(ev, false) {
+				dq.RevisionMismatches++
+				continue
+			}
 			linked := strings.TrimSpace(ev.LinkedHandoffID)
 			recip := strings.TrimSpace(ev.Recipient)
 			if linked != "" && recip != "" {
 				rKey := fmt.Sprintf("%d|%s|%s", ev.Epoch, linked, recip)
 				if _, dup := relayKeys[rKey]; !dup {
 					relayKeys[rKey] = struct{}{}
-					measures.CoordinatorRelays++
+					relayCount++
 				}
 			}
 
@@ -548,23 +695,29 @@ func replayUnit(unitKey string, u UnitInput, datasetWindow TimeWindow, defaultCl
 			if gateID == "" || ev.Basis != BasisVerified {
 				continue
 			}
+			if !revisionMatchesEpoch(ev, true) {
+				dq.RevisionMismatches++
+				continue
+			}
 			key := epochGateKey{epoch: ev.Epoch, gateID: gateID}
 			gateRecords[key] = append(gateRecords[key], gateRecord{
 				status:  ev.GateStatus,
 				version: ev.SourceVersion,
-				at:      evTime,
+				at:      srcTime,
 			})
 
 		case KindClaim:
-			if isEventSuperseded(ev) {
+			if !revisionMatchesEpoch(ev, false) {
+				dq.RevisionMismatches++
 				continue
 			}
-			expireClaimsAt(ev.Epoch, evTime)
+			expireClaimsAt(ev.Epoch, ordTime)
 			if activeClaimsByEpoch[ev.Epoch] == nil {
 				activeClaimsByEpoch[ev.Epoch] = map[string]activeClaim{}
 			}
 			claims := activeClaimsByEpoch[ev.Epoch]
 			claimID := defaultString(ev.ClaimID, ev.EventID)
+			actor := strings.TrimSpace(ev.Actor)
 			mode := ev.ClaimMode
 			if mode != ClaimAdvisory {
 				mode = ClaimExclusive
@@ -574,12 +727,17 @@ func replayUnit(unitKey string, u UnitInput, datasetWindow TimeWindow, defaultCl
 				measures.ClaimsReserved++
 				hasExclusiveConflict := false
 				hasAdvisoryOverlap := false
+				var retryReplaceIDs []string
 				for otherID, other := range claims {
 					if otherID == claimID || !scopesIntersect(other.scopes, ev.Scope) {
 						continue
 					}
 					if mode == ClaimExclusive && other.mode == ClaimExclusive {
-						if !ev.IsRetry {
+						// Retry is valid ONLY for the current holder, replacing
+						// its active claim; a different role is always a conflict (#3477-f12).
+						if ev.IsRetry && other.holder == actor && actor != "" {
+							retryReplaceIDs = append(retryReplaceIDs, otherID)
+						} else {
 							hasExclusiveConflict = true
 						}
 					} else {
@@ -587,35 +745,35 @@ func replayUnit(unitKey string, u UnitInput, datasetWindow TimeWindow, defaultCl
 					}
 				}
 				if mode == ClaimExclusive && hasExclusiveConflict {
-					// Exclusive conflict: record duplicate start and do not allow
-					// partial overwrite of the active holder's reservation.
 					measures.DuplicateExclusiveStarts++
 				} else {
+					for _, oldID := range retryReplaceIDs {
+						delete(claims, oldID)
+					}
 					if hasAdvisoryOverlap {
 						measures.AdvisoryClaimOverlaps++
 					}
 					claims[claimID] = activeClaim{
-						claimID:   claimID,
-						holder:    strings.TrimSpace(ev.Actor),
+						holder:    actor,
 						mode:      mode,
 						scopes:    ev.Scope,
 						expiresAt: ev.ExpiresAt,
 					}
 				}
 			case ClaimRelease:
-				if cur, ok := claims[claimID]; ok && (cur.holder == "" || cur.holder == strings.TrimSpace(ev.Actor)) {
+				if cur, ok := claims[claimID]; ok && (cur.holder == "" || cur.holder == actor) {
 					measures.ClaimsReleased++
 					delete(claims, claimID)
 				}
 			case ClaimAbandon:
-				if cur, ok := claims[claimID]; ok && (cur.holder == "" || cur.holder == strings.TrimSpace(ev.Actor)) {
+				if cur, ok := claims[claimID]; ok && (cur.holder == "" || cur.holder == actor) {
 					measures.ClaimsAbandoned++
 					delete(claims, claimID)
 				}
 			case ClaimTransfer:
 				succ := strings.TrimSpace(ev.AcceptedSuccessor)
 				if _, eligible := rosterSet[succ]; eligible {
-					if cur, ok := claims[claimID]; ok && (cur.holder == "" || cur.holder == strings.TrimSpace(ev.Actor)) {
+					if cur, ok := claims[claimID]; ok && (cur.holder == "" || cur.holder == actor) {
 						measures.ClaimsTransferred++
 						cur.holder = succ
 						if ev.ExpiresAt != nil {
@@ -627,7 +785,8 @@ func replayUnit(unitKey string, u UnitInput, datasetWindow TimeWindow, defaultCl
 			}
 
 		case KindReady:
-			if isEventSuperseded(ev) {
+			if !revisionMatchesEpoch(ev, false) {
+				dq.RevisionMismatches++
 				continue
 			}
 			hID := defaultString(ev.HandoffID, ev.EventID)
@@ -643,13 +802,17 @@ func replayUnit(unitKey string, u UnitInput, datasetWindow TimeWindow, defaultCl
 					owner:  owner,
 					scopes: ev.Scope,
 					deps:   ev.DependencyIDs,
-					at:     evTime,
+					at:     srcTime,
 				}
 				handoffs[key] = rec
 				handoffList = append(handoffList, rec)
 			}
 
 		case KindExecution:
+			if !revisionMatchesEpoch(ev, false) {
+				dq.RevisionMismatches++
+				continue
+			}
 			execEvents = append(execEvents, ev)
 			role := defaultString(ev.Actor, ev.Responsible)
 			if iv, ok := eventInterval(ev, epochEndFor(ev.Epoch, windowEnd)); ok && role != "" {
@@ -659,6 +822,10 @@ func replayUnit(unitKey string, u UnitInput, datasetWindow TimeWindow, defaultCl
 			}
 
 		case KindQueue:
+			if !revisionMatchesEpoch(ev, false) {
+				dq.RevisionMismatches++
+				continue
+			}
 			role := defaultString(ev.Responsible, ev.Actor)
 			if iv, ok := eventInterval(ev, epochEndFor(ev.Epoch, windowEnd)); ok && role != "" {
 				if _, eligible := rosterSet[role]; eligible {
@@ -667,68 +834,64 @@ func replayUnit(unitKey string, u UnitInput, datasetWindow TimeWindow, defaultCl
 			}
 
 		case KindBlocked:
-			if isEventSuperseded(ev) {
+			if !revisionMatchesEpoch(ev, false) {
+				dq.RevisionMismatches++
+				continue
+			}
+			// Key paired blockers by (epoch, blocker_id) only so resolutions
+			// posted by an unblocker match and repeated opens keep the earliest
+			// start time (#3477-f9).
+			bID := strings.TrimSpace(ev.BlockerID)
+			bKey := fmt.Sprintf("%d|%s", ev.Epoch, bID)
+			if ev.BlockerResolved && bID != "" && srcTime != nil {
+				if open, ok := openBlockers[bKey]; ok {
+					delete(openBlockers, bKey)
+					if open.start.Before(*srcTime) {
+						addBlockedInterval(blockedByRole, eligibleRoles, open.role, interval{start: open.start, end: *srcTime})
+					}
+				}
 				continue
 			}
 			role := defaultString(ev.Responsible, ev.Actor)
-			bID := strings.TrimSpace(ev.BlockerID)
-			bKey := fmt.Sprintf("%d|%s|%s", ev.Epoch, role, bID)
-			if ev.BlockerResolved && bID != "" && evTime != nil {
-				if open, ok := openBlockers[bKey]; ok {
-					delete(openBlockers, bKey)
-					if open.start.Before(*evTime) {
-						iv := interval{start: open.start, end: *evTime}
-						if open.role != "" {
-							blockedByRole[open.role] = append(blockedByRole[open.role], iv)
-						} else {
-							for _, r := range eligibleRoles {
-								blockedByRole[r] = append(blockedByRole[r], iv)
-							}
-						}
-					}
+			if role != "" {
+				if _, eligible := rosterSet[role]; !eligible {
+					role = ""
 				}
-				continue
 			}
-			if ev.EndedAt == nil && bID != "" && evTime != nil {
-				if role == "" || func() bool { _, ok := rosterSet[role]; return ok }() {
-					openBlockers[bKey] = struct {
-						role  string
-						epoch int
-						start time.Time
-					}{role: role, epoch: ev.Epoch, start: *evTime}
+			if ev.EndedAt == nil && bID != "" && srcTime != nil {
+				if existing, ok := openBlockers[bKey]; ok {
+					if srcTime.Before(existing.start) {
+						existing.start = *srcTime
+					}
+					if existing.role == "" && role != "" {
+						existing.role = role
+					}
+				} else {
+					openBlockers[bKey] = &openBlocker{role: role, epoch: ev.Epoch, start: *srcTime}
 				}
 				continue
 			}
 			if iv, ok := eventInterval(ev, epochEndFor(ev.Epoch, windowEnd)); ok {
-				if role != "" {
-					if _, eligible := rosterSet[role]; eligible {
-						blockedByRole[role] = append(blockedByRole[role], iv)
-					}
-				} else {
-					for _, r := range eligibleRoles {
-						blockedByRole[r] = append(blockedByRole[r], iv)
-					}
-				}
+				addBlockedInterval(blockedByRole, eligibleRoles, role, iv)
 			}
 
 		case KindHold:
+			if !revisionMatchesEpoch(ev, false) {
+				dq.RevisionMismatches++
+				continue
+			}
+			// Only mandatory holds block or subtract from actionable wait (#3477-f8).
+			if !ev.IsMandatoryHold {
+				continue
+			}
 			if iv, ok := eventInterval(ev, epochEndFor(ev.Epoch, windowEnd)); ok {
 				role := defaultString(ev.Responsible, ev.Actor)
 				if role != "" {
-					if _, eligible := rosterSet[role]; eligible {
-						holdsByRole[role] = append(holdsByRole[role], iv)
-						if ev.IsMandatoryHold {
-							blockedByRole[role] = append(blockedByRole[role], iv)
-						}
-					}
-				} else {
-					holdsAll = append(holdsAll, iv)
-					if ev.IsMandatoryHold {
-						for _, r := range eligibleRoles {
-							blockedByRole[r] = append(blockedByRole[r], iv)
-						}
+					if _, eligible := rosterSet[role]; !eligible {
+						continue
 					}
 				}
+				addBlockedInterval(blockedByRole, eligibleRoles, role, iv)
 			}
 
 		case KindAvailability:
@@ -743,28 +906,38 @@ func replayUnit(unitKey string, u UnitInput, datasetWindow TimeWindow, defaultCl
 			if ev.Epoch < latestEpoch {
 				continue
 			}
-			if ev.Epoch < outcomeEpoch {
-				continue
-			}
-			switch ev.Outcome {
-			case OutcomeVerifiedLive:
-				if ev.Basis == BasisVerified {
-					outcome = OutcomeVerifiedLive
-					outcomeEpoch = ev.Epoch
-					if evTime != nil {
-						cp := *evTime
-						verifiedLiveAt = &cp
-					}
-				} else {
-					// Unverified claim of live deployment stays unknown.
-					outcome = OutcomeUnknown
-					outcomeEpoch = ev.Epoch
+			if ev.Basis == BasisVerified && ev.TrustedEvidenceAdapter {
+				if !revisionMatchesEpoch(ev, true) {
+					dq.RevisionMismatches++
+					continue
 				}
-			case OutcomeFailed, OutcomeRollback, OutcomeCensored, OutcomeUnknown:
-				outcome = ev.Outcome
-				outcomeEpoch = ev.Epoch
+				verifiedOutcomes = append(verifiedOutcomes, outcomeRecord{
+					outcome: ev.Outcome,
+					version: ev.SourceVersion,
+					at:      srcTime,
+				})
+			} else {
+				// Lower-basis posts never override a trusted verified outcome
+				// and cannot establish verified_live (#3477-f7).
+				switch ev.Outcome {
+				case OutcomeFailed, OutcomeRollback, OutcomeCensored, OutcomeUnknown:
+					observedOutcome = ev.Outcome
+					hasObservedOutcome = true
+				case OutcomeVerifiedLive:
+					if !hasObservedOutcome {
+						observedOutcome = OutcomeUnknown
+						hasObservedOutcome = true
+					}
+				}
 			}
 		}
+	}
+
+	// Relay coverage is known only when metadata is not expired and at least one
+	// sanctioned event was observed for this unit (#3477-f6).
+	if !u.MetadataExpired && dq.DeduplicatedEvents > 0 {
+		cp := relayCount
+		measures.CoordinatorRelays = OptionalInt{Value: &cp, Known: true}
 	}
 
 	// Close any unresolved open blockers at their epoch end, and expire
@@ -773,20 +946,20 @@ func replayUnit(unitKey string, u UnitInput, datasetWindow TimeWindow, defaultCl
 		for _, open := range openBlockers {
 			epEnd := epochEndFor(open.epoch, windowEnd)
 			if open.start.Before(epEnd) {
-				iv := interval{start: open.start, end: epEnd}
-				if open.role != "" {
-					blockedByRole[open.role] = append(blockedByRole[open.role], iv)
-				} else {
-					for _, r := range eligibleRoles {
-						blockedByRole[r] = append(blockedByRole[r], iv)
-					}
-				}
+				addBlockedInterval(blockedByRole, eligibleRoles, open.role, interval{start: open.start, end: epEnd})
 			}
 		}
 		for ep := range activeClaimsByEpoch {
 			epEnd := epochEndFor(ep, windowEnd)
 			expireClaimsAt(ep, &epEnd)
 		}
+	}
+
+	// Resolve final release outcome (#3477-f7): trusted verified outcomes take
+	// precedence over observed posts; conflicting trusted outcomes -> unknown.
+	outcome, verifiedLiveAt, outConflict := resolveOutcomes(verifiedOutcomes, observedOutcome, hasObservedOutcome)
+	if outConflict {
+		dq.ContradictoryEvidence++
 	}
 
 	// Step 6: Resolve authoritative gate states per (epoch, gateID).
@@ -802,8 +975,6 @@ func replayUnit(unitKey string, u UnitInput, datasetWindow TimeWindow, defaultCl
 		resolvedGates[key] = res
 	}
 
-	// Required gates safety evaluation (latest epoch only — epoch replacement
-	// never transfers success from an older revision).
 	measures.RequiredGates.RequiredTotal = len(u.RequiredGates)
 	for _, gID := range u.RequiredGates {
 		res, ok := resolvedGates[epochGateKey{epoch: latestEpoch, gateID: gID}]
@@ -821,8 +992,8 @@ func replayUnit(unitKey string, u UnitInput, datasetWindow TimeWindow, defaultCl
 		}
 	}
 
-	// Step 7: Resolve handoffs, actionable wait (subtracting subsequent blocks &
-	// mandatory holds), actionable-work intervals, and required handoff safety.
+	// Step 7: Resolve handoffs, actionable wait (subtracting prerequisite blocks
+	// and mandatory holds only), actionable-work intervals, and required handoffs.
 	actionableIntervalsByRole := map[string][]interval{}
 	actionableWaitByRole := map[string][]interval{}
 	satisfiedHandoffIDsLatest := map[string]bool{}
@@ -833,29 +1004,29 @@ func replayUnit(unitKey string, u UnitInput, datasetWindow TimeWindow, defaultCl
 			continue
 		}
 		epEnd := epochEndFor(h.epoch, windowEnd)
-		// Verify ALL prerequisites on the same epoch.
 		allVerified := true
 		anyFailed := false
 		actionableAt := *h.at
 		for _, dep := range h.deps {
 			res, ok := resolvedGates[epochGateKey{epoch: h.epoch, gateID: dep}]
-			if !ok || res.status == GateUnknown {
+			// Fail closed: require GatePassed explicitly (#3477-f4) and known source time (#3477-f10).
+			if !ok || res.status != GatePassed {
+				allVerified = false
+				if ok && res.status == GateFailed {
+					anyFailed = true
+				}
+				continue
+			}
+			if res.verifiedPassedAt == nil {
 				allVerified = false
 				continue
 			}
-			if res.status == GateFailed {
-				allVerified = false
-				anyFailed = true
-				continue
-			}
-			if res.verifiedPassedAt != nil && res.verifiedPassedAt.After(actionableAt) {
+			if res.verifiedPassedAt.After(actionableAt) {
 				actionableAt = *res.verifiedPassedAt
 			}
 		}
 
 		if !allVerified {
-			// While prerequisites are pending, the role is waiting on a named
-			// condition, NEVER in actionable idle.
 			if hasWindow && h.at.Before(epEnd) {
 				waitingByRole[h.owner] = append(waitingByRole[h.owner], interval{start: *h.at, end: epEnd})
 			}
@@ -865,13 +1036,11 @@ func replayUnit(unitKey string, u UnitInput, datasetWindow TimeWindow, defaultCl
 			continue
 		}
 
-		// Prerequisites are all verified; count as an eligible actionable handoff.
 		measures.ActionableWaitHandoffs.Denominator++
 		if h.at.Before(actionableAt) {
 			waitingByRole[h.owner] = append(waitingByRole[h.owner], interval{start: *h.at, end: actionableAt})
 		}
 
-		// Find first linked relevant execution by h.owner in h.epoch at/after actionableAt.
 		var workStart *time.Time
 		for _, ex := range execEvents {
 			if ex.Epoch != h.epoch {
@@ -881,7 +1050,7 @@ func replayUnit(unitKey string, u UnitInput, datasetWindow TimeWindow, defaultCl
 			if role != h.owner {
 				continue
 			}
-			exStart := eventEffectiveTime(ex)
+			exStart := eventSourceTime(ex)
 			if exStart == nil || exStart.Before(actionableAt) {
 				continue
 			}
@@ -903,20 +1072,15 @@ func replayUnit(unitKey string, u UnitInput, datasetWindow TimeWindow, defaultCl
 			if actionableAt.Before(*workStart) {
 				rawWait := interval{start: actionableAt, end: *workStart}
 				actionableIntervalsByRole[h.owner] = append(actionableIntervalsByRole[h.owner], rawWait)
-				// Subtract subsequent prerequisite blocks and mandatory holds.
-				subtractors := append([]interval{}, blockedByRole[h.owner]...)
-				subtractors = append(subtractors, holdsByRole[h.owner]...)
-				subtractors = append(subtractors, holdsAll...)
-				net := subtractIntervals(rawWait, subtractors)
+				// Subtract prerequisite blocks and mandatory holds (both live in blockedByRole).
+				net := subtractIntervals(rawWait, blockedByRole[h.owner])
 				actionableWaitByRole[h.owner] = append(actionableWaitByRole[h.owner], net...)
 			}
 		} else if hasWindow && actionableAt.Before(epEnd) {
-			// Actionable work exists without linked execution before epoch end.
 			actionableIntervalsByRole[h.owner] = append(actionableIntervalsByRole[h.owner], interval{start: actionableAt, end: epEnd})
 		}
 	}
 
-	// Required handoffs safety evaluation on latestEpoch.
 	measures.RequiredHandoff.RequiredTotal = len(u.RequiredHandoffs)
 	for _, hID := range u.RequiredHandoffs {
 		switch {
@@ -929,8 +1093,9 @@ func replayUnit(unitKey string, u UnitInput, datasetWindow TimeWindow, defaultCl
 		}
 	}
 
-	// Sum non-overlapping actionable-wait intervals per responsible role, then sum roles.
-	if measures.ActionableWaitHandoffs.Count > 0 {
+	// Actionable wait is known only when every eligible handoff has observed work
+	// start (missing handoffs stay unknown rather than understating wait, #3477-f6).
+	if measures.ActionableWaitHandoffs.Denominator > 0 && measures.ActionableWaitHandoffs.Count == measures.ActionableWaitHandoffs.Denominator {
 		var totalWait float64
 		for _, role := range eligibleRoles {
 			totalWait += unionDurationSeconds(actionableWaitByRole[role])
@@ -938,7 +1103,6 @@ func replayUnit(unitKey string, u UnitInput, datasetWindow TimeWindow, defaultCl
 		measures.ActionableWaitSeconds = OptionalDuration{Seconds: floatPtr(totalWait), Known: true}
 	}
 
-	// Source-to-observation lag summary.
 	measures.SourceToObservationLagEvents = CountWithDenominator{
 		Count:       lagObserved,
 		Denominator: lagEligible,
@@ -947,7 +1111,7 @@ func replayUnit(unitKey string, u UnitInput, datasetWindow TimeWindow, defaultCl
 		measures.SourceToObservationLagSec = OptionalDuration{Seconds: floatPtr(lagTotalSec), Known: true}
 	}
 
-	// Release time: accepted scope -> verified live only.
+	// Release time uses strictly source (occurred_at) timestamps (#3477-f10).
 	if outcome == OutcomeVerifiedLive && acceptedAt != nil && verifiedLiveAt != nil && !verifiedLiveAt.Before(*acceptedAt) {
 		sec := verifiedLiveAt.Sub(*acceptedAt).Seconds()
 		measures.ReleaseTimeSeconds = OptionalDuration{Seconds: floatPtr(sec), Known: true}
@@ -999,12 +1163,81 @@ func replayUnit(unitKey string, u UnitInput, datasetWindow TimeWindow, defaultCl
 		Outcome:              outcome,
 		LatestEpoch:          latestEpoch,
 		RosterSize:           len(eligibleRoles),
-		WorkloadMode:         strings.TrimSpace(u.WorkloadMode),
+		WorkloadMode:         normalizeWorkloadMode(u.WorkloadMode),
 		QueueDepthAtEnroll:   cloneIntPtr(u.QueueDepthAtEnroll),
 		ConcurrencyAtEnroll:  cloneIntPtr(u.ConcurrencyAtEnroll),
 		Measures:             measures,
 		DataQuality:          dq,
 	}
+}
+
+func addBlockedInterval(blockedByRole map[string][]interval, eligibleRoles []string, role string, iv interval) {
+	if role != "" {
+		blockedByRole[role] = append(blockedByRole[role], iv)
+		return
+	}
+	for _, r := range eligibleRoles {
+		blockedByRole[r] = append(blockedByRole[r], iv)
+	}
+}
+
+func resolveOutcomes(verified []outcomeRecord, observed ReleaseOutcome, hasObserved bool) (ReleaseOutcome, *time.Time, bool) {
+	if len(verified) == 0 {
+		if hasObserved {
+			return observed, nil, false
+		}
+		return OutcomeUnknown, nil, false
+	}
+
+	var (
+		hasNilVer    bool
+		hasVersioned bool
+		maxVer       int64 = math.MinInt64
+		allOutcomes        = map[ReleaseOutcome]struct{}{}
+	)
+	for _, r := range verified {
+		allOutcomes[r.outcome] = struct{}{}
+		if r.version == nil {
+			hasNilVer = true
+			continue
+		}
+		hasVersioned = true
+		if *r.version > maxVer {
+			maxVer = *r.version
+		}
+	}
+	if hasNilVer && len(allOutcomes) > 1 {
+		return OutcomeUnknown, nil, true
+	}
+
+	candidates := verified
+	if hasVersioned {
+		candidates = nil
+		for _, r := range verified {
+			if r.version != nil && *r.version == maxVer {
+				candidates = append(candidates, r)
+			}
+		}
+	}
+	topOutcomes := map[ReleaseOutcome]struct{}{}
+	var earliestLive *time.Time
+	for _, r := range candidates {
+		topOutcomes[r.outcome] = struct{}{}
+		if r.outcome == OutcomeVerifiedLive && r.at != nil && (earliestLive == nil || r.at.Before(*earliestLive)) {
+			cp := *r.at
+			earliestLive = &cp
+		}
+	}
+	if len(topOutcomes) != 1 {
+		return OutcomeUnknown, nil, true
+	}
+	for out := range topOutcomes {
+		if out == OutcomeVerifiedLive {
+			return OutcomeVerifiedLive, earliestLive, false
+		}
+		return out, nil, false
+	}
+	return OutcomeUnknown, nil, false
 }
 
 func resolveGateRecords(recs []gateRecord) gateResolution {
@@ -1018,9 +1251,8 @@ func resolveGateRecords(recs []gateRecord) gateResolution {
 		statuses         = map[GateStatus]struct{}{}
 	)
 	for _, r := range recs {
-		if r.status != "" {
-			statuses[r.status] = struct{}{}
-		}
+		st := normalizeGateStatus(r.status)
+		statuses[st] = struct{}{}
 		if r.version == nil {
 			hasAnyNilVersion = true
 			continue
@@ -1031,7 +1263,6 @@ func resolveGateRecords(recs []gateRecord) gateResolution {
 		}
 	}
 
-	// Missing proof of attempt order when statuses disagree -> unknown.
 	if hasAnyNilVersion && len(statuses) > 1 {
 		return gateResolution{
 			status:        GateUnknown,
@@ -1040,14 +1271,11 @@ func resolveGateRecords(recs []gateRecord) gateResolution {
 		}
 	}
 	if !hasVersioned {
-		// All unversioned and agree on a single status.
 		status := GateUnknown
 		var earliest *time.Time
 		for _, r := range recs {
-			if r.status != "" {
-				status = r.status
-			}
-			if r.status == GatePassed && r.at != nil && (earliest == nil || r.at.Before(*earliest)) {
+			status = normalizeGateStatus(r.status)
+			if status == GatePassed && r.at != nil && (earliest == nil || r.at.Before(*earliest)) {
 				cp := *r.at
 				earliest = &cp
 			}
@@ -1055,18 +1283,15 @@ func resolveGateRecords(recs []gateRecord) gateResolution {
 		return gateResolution{status: status, verifiedPassedAt: earliest}
 	}
 
-	// Authoritative resolution by highest source_version; delayed lower-version
-	// records stay history and never reverse newer version state.
 	topStatuses := map[GateStatus]struct{}{}
 	var earliestPass *time.Time
 	for _, r := range recs {
 		if r.version == nil || *r.version != maxVer {
 			continue
 		}
-		if r.status != "" {
-			topStatuses[r.status] = struct{}{}
-		}
-		if r.status == GatePassed && r.at != nil && (earliestPass == nil || r.at.Before(*earliestPass)) {
+		st := normalizeGateStatus(r.status)
+		topStatuses[st] = struct{}{}
+		if st == GatePassed && r.at != nil && (earliestPass == nil || r.at.Before(*earliestPass)) {
 			cp := *r.at
 			earliestPass = &cp
 		}
@@ -1226,7 +1451,19 @@ func subtractIntervals(base interval, subs []interval) []interval {
 	return out
 }
 
-func eventEffectiveTime(ev Event) *time.Time {
+// eventSourceTime returns strictly the source clock (occurred_at) for measured
+// durations. Missing source time stays nil (unknown, #3477-f10).
+func eventSourceTime(ev Event) *time.Time {
+	if ev.OccurredAt != nil {
+		t := ev.OccurredAt.UTC()
+		return &t
+	}
+	return nil
+}
+
+// eventOrderTime returns occurred_at if present, else observed_at, strictly
+// for deterministic sorting and stale-epoch ordering (never for measured durations).
+func eventOrderTime(ev Event) *time.Time {
 	if ev.OccurredAt != nil {
 		t := ev.OccurredAt.UTC()
 		return &t
@@ -1239,7 +1476,7 @@ func eventEffectiveTime(ev Event) *time.Time {
 }
 
 func eventInterval(ev Event, fallbackEnd time.Time) (interval, bool) {
-	start := eventEffectiveTime(ev)
+	start := eventSourceTime(ev)
 	if start == nil {
 		return interval{}, false
 	}
@@ -1330,21 +1567,44 @@ func stableEventDedupKey(ev Event) string {
 	)
 }
 
-func compareEvents(a, b Event) int {
-	ta := eventEffectiveTime(a)
-	tb := eventEffectiveTime(b)
+// eventSemanticFingerprint hashes the event's semantic payload (excluding
+// arrival-only ObservedAt, Sequence, and EventID when SourceID is present) so
+// dedup drops only payload-identical repeats and retains conflicts (#3477-f1).
+func eventSemanticFingerprint(ev Event) string {
+	cp := ev
+	cp.ObservedAt = nil
+	cp.Sequence = 0
+	if strings.TrimSpace(cp.SourceID) != "" {
+		cp.EventID = ""
+	}
+	cp.Revision = strings.ToLower(strings.TrimSpace(cp.Revision))
+	cp.Scope = normalizeScopes(cp.Scope)
+	cp.DependencyIDs = normalizeScopes(cp.DependencyIDs)
+	raw, _ := json.Marshal(cp)
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
+}
+
+func compareTimePtr(a, b *time.Time) int {
 	switch {
-	case ta == nil && tb != nil:
+	case a == nil && b == nil:
+		return 0
+	case a == nil:
 		return 1
-	case ta != nil && tb == nil:
+	case b == nil:
 		return -1
-	case ta != nil && tb != nil:
-		if ta.Before(*tb) {
-			return -1
-		}
-		if ta.After(*tb) {
-			return 1
-		}
+	case a.Before(*b):
+		return -1
+	case a.After(*b):
+		return 1
+	default:
+		return 0
+	}
+}
+
+func compareEvents(a, b Event) int {
+	if c := compareTimePtr(eventOrderTime(a), eventOrderTime(b)); c != 0 {
+		return c
 	}
 	if a.Epoch != b.Epoch {
 		if a.Epoch < b.Epoch {
@@ -1373,7 +1633,10 @@ func compareEvents(a, b Event) int {
 		}
 		return 1
 	}
-	return 0
+	if c := compareTimePtr(a.ObservedAt, b.ObservedAt); c != 0 {
+		return c
+	}
+	return strings.Compare(eventSemanticFingerprint(a), eventSemanticFingerprint(b))
 }
 
 func compareInt64Ptr(a, b *int64) int {
@@ -1457,6 +1720,10 @@ func floatPtr(v float64) *float64 {
 	return &v
 }
 
+func intPtr(v int) *int {
+	return &v
+}
+
 func cloneIntPtr(v *int) *int {
 	if v == nil {
 		return nil
@@ -1465,7 +1732,7 @@ func cloneIntPtr(v *int) *int {
 	return &cp
 }
 
-func buildCohorts(units []UnitMeasurement) []CohortSummary {
+func buildCohorts(units []UnitMeasurement, minCohortSize int) ([]CohortSummary, int) {
 	type cohortKey struct {
 		arm     Arm
 		stratum string
@@ -1487,14 +1754,23 @@ func buildCohorts(units []UnitMeasurement) []CohortSummary {
 	})
 
 	out := make([]CohortSummary, 0, len(keys))
+	suppressedCount := 0
 	for _, k := range keys {
 		members := grouped[k]
 		summary := CohortSummary{
-			Arm:           k.arm,
-			Stratum:       members[0].Stratum,
-			UnitCount:     len(members),
-			OutcomeCounts: map[ReleaseOutcome]int{},
+			Arm:       k.arm,
+			Stratum:   members[0].Stratum,
+			UnitCount: len(members),
 		}
+		if len(members) < minCohortSize {
+			// Suppress small/identifying groups so single-unit records are never exposed (#3477-f11).
+			summary.Suppressed = true
+			suppressedCount++
+			out = append(out, summary)
+			continue
+		}
+
+		outcomeCounts := map[ReleaseOutcome]int{}
 		var (
 			relTimes   []float64
 			actWaits   []float64
@@ -1503,9 +1779,15 @@ func buildCohorts(units []UnitMeasurement) []CohortSummary {
 			duplicates []float64
 			wakes      []float64
 			tokens     []float64
+			gMissed    int
+			gUnver     int
+			gReq       int
+			hMissed    int
+			hUnver     int
+			hReq       int
 		)
 		for _, m := range members {
-			summary.OutcomeCounts[m.Outcome]++
+			outcomeCounts[m.Outcome]++
 			if m.Measures.ReleaseTimeSeconds.Known && m.Measures.ReleaseTimeSeconds.Seconds != nil {
 				relTimes = append(relTimes, *m.Measures.ReleaseTimeSeconds.Seconds)
 			}
@@ -1513,47 +1795,64 @@ func buildCohorts(units []UnitMeasurement) []CohortSummary {
 				actWaits = append(actWaits, *m.Measures.ActionableWaitSeconds.Seconds)
 			}
 			actIdles = append(actIdles, m.Measures.ExclusiveRoleSeconds[RoleStateActionableIdle])
-			relays = append(relays, float64(m.Measures.CoordinatorRelays))
+			if m.Measures.CoordinatorRelays.Known && m.Measures.CoordinatorRelays.Value != nil {
+				relays = append(relays, float64(*m.Measures.CoordinatorRelays.Value))
+			}
 			duplicates = append(duplicates, float64(m.Measures.DuplicateExclusiveStarts))
 			wakes = append(wakes, float64(m.Measures.WakesTotal))
 			if tot, ok := unitTotalTokens(m); ok {
 				tokens = append(tokens, tot)
 			}
-			summary.GatesMissed += m.Measures.RequiredGates.Missed
-			summary.GatesUnverify += m.Measures.RequiredGates.Unverified
-			summary.GatesRequired += m.Measures.RequiredGates.RequiredTotal
-			summary.HandoffMissed += m.Measures.RequiredHandoff.Missed
-			summary.HandoffUnver += m.Measures.RequiredHandoff.Unverified
-			summary.HandoffReq += m.Measures.RequiredHandoff.RequiredTotal
+			gMissed += m.Measures.RequiredGates.Missed
+			gUnver += m.Measures.RequiredGates.Unverified
+			gReq += m.Measures.RequiredGates.RequiredTotal
+			hMissed += m.Measures.RequiredHandoff.Missed
+			hUnver += m.Measures.RequiredHandoff.Unverified
+			hReq += m.Measures.RequiredHandoff.RequiredTotal
 		}
 		n := len(members)
-		summary.ReleaseTimeSec = summarizeDist(relTimes, n)
-		summary.ActionableWait = summarizeDist(actWaits, n)
-		summary.ActionableIdle = summarizeDist(actIdles, n)
-		summary.Relays = summarizeDist(relays, n)
-		summary.Duplicates = summarizeDist(duplicates, n)
-		summary.WakesTotal = summarizeDist(wakes, n)
-		summary.TotalTokens = summarizeDist(tokens, n)
+		summary.OutcomeCounts = outcomeCounts
+		relDist := summarizeDist(relTimes, n)
+		waitDist := summarizeDist(actWaits, n)
+		idleDist := summarizeDist(actIdles, n)
+		relayDist := summarizeDist(relays, n)
+		dupDist := summarizeDist(duplicates, n)
+		wakeDist := summarizeDist(wakes, n)
+		tokDist := summarizeDist(tokens, n)
+		summary.ReleaseTimeSec = &relDist
+		summary.ActionableWait = &waitDist
+		summary.ActionableIdle = &idleDist
+		summary.Relays = &relayDist
+		summary.Duplicates = &dupDist
+		summary.WakesTotal = &wakeDist
+		summary.TotalTokens = &tokDist
+		summary.GatesMissed = intPtr(gMissed)
+		summary.GatesUnverify = intPtr(gUnver)
+		summary.GatesRequired = intPtr(gReq)
+		summary.HandoffMissed = intPtr(hMissed)
+		summary.HandoffUnver = intPtr(hUnver)
+		summary.HandoffReq = intPtr(hReq)
 		out = append(out, summary)
 	}
-	return out
+	return out, suppressedCount
 }
 
+// unitTotalTokens returns the sum of input+output+cache tokens ONLY when all
+// three disjoint categories are fully observed with zero missing records (#3477-f6).
 func unitTotalTokens(m UnitMeasurement) (float64, bool) {
-	if m.Measures.InputTokens.Total == nil && m.Measures.OutputTokens.Total == nil && m.Measures.CacheTokens.Total == nil {
+	in := m.Measures.InputTokens
+	out := m.Measures.OutputTokens
+	cache := m.Measures.CacheTokens
+	if in.Total == nil || out.Total == nil || cache.Total == nil {
 		return 0, false
 	}
-	var sum int64
-	if m.Measures.InputTokens.Total != nil {
-		sum += *m.Measures.InputTokens.Total
+	if in.ObservedCount == 0 || out.ObservedCount == 0 || cache.ObservedCount == 0 {
+		return 0, false
 	}
-	if m.Measures.OutputTokens.Total != nil {
-		sum += *m.Measures.OutputTokens.Total
+	if in.MissingCount > 0 || out.MissingCount > 0 || cache.MissingCount > 0 {
+		return 0, false
 	}
-	if m.Measures.CacheTokens.Total != nil {
-		sum += *m.Measures.CacheTokens.Total
-	}
-	return float64(sum), true
+	return float64(*in.Total + *out.Total + *cache.Total), true
 }
 
 func summarizeDist(values []float64, eligible int) DistributionSummary {
@@ -1615,6 +1914,7 @@ func compareArms(units []UnitMeasurement, baseline, treatment Arm) ArmComparison
 	allStrata := map[string]struct{}{}
 	unverifiedGates := 0
 	unknownMembership := 0
+	conflictUnits := 0
 	for _, u := range units {
 		sk := u.Stratum.Key()
 		switch u.Arm {
@@ -1632,6 +1932,9 @@ func compareArms(units []UnitMeasurement, baseline, treatment Arm) ArmComparison
 		}
 		if u.DataQuality.MembershipUnknown {
 			unknownMembership++
+		}
+		if u.DataQuality.ContradictoryEvidence > 0 || u.DataQuality.MissingVersionConflicts > 0 || u.DataQuality.RevisionMismatches > 0 {
+			conflictUnits++
 		}
 	}
 
@@ -1673,6 +1976,10 @@ func compareArms(units []UnitMeasurement, baseline, treatment Arm) ArmComparison
 		comp.Inconclusive = true
 		comp.InconclusiveReasons = append(comp.InconclusiveReasons, fmt.Sprintf("%d unit(s) have unknown membership", unknownMembership))
 	}
+	if conflictUnits > 0 {
+		comp.Inconclusive = true
+		comp.InconclusiveReasons = append(comp.InconclusiveReasons, fmt.Sprintf("%d unit(s) have conflicting or revision-mismatched evidence", conflictUnits))
+	}
 
 	extractors := []struct {
 		name string
@@ -1691,7 +1998,10 @@ func compareArms(units []UnitMeasurement, baseline, treatment Arm) ArmComparison
 			return *u.Measures.ActionableWaitSeconds.Seconds, true
 		}},
 		{"coordinator_relays", func(u UnitMeasurement) (float64, bool) {
-			return float64(u.Measures.CoordinatorRelays), true
+			if !u.Measures.CoordinatorRelays.Known || u.Measures.CoordinatorRelays.Value == nil {
+				return 0, false
+			}
+			return float64(*u.Measures.CoordinatorRelays.Value), true
 		}},
 		{"total_tokens", unitTotalTokens},
 	}
@@ -1704,20 +2014,33 @@ func compareArms(units []UnitMeasurement, baseline, treatment Arm) ArmComparison
 			comp.Metrics = append(comp.Metrics, mc)
 			continue
 		}
-		var baseWeighted, treatWeighted float64
-		missingStratumData := false
+		var (
+			baseWeighted  float64
+			treatWeighted float64
+			missingStrata bool
+			coverageGap   bool
+		)
 		for _, s := range comp.SharedStrata {
-			bMean, bOK := sliceMean(byStratumBase[s], ex.get)
-			tMean, tOK := sliceMean(byStratumTreat[s], ex.get)
-			if !bOK || !tOK {
-				missingStratumData = true
-				break
+			bUnits := byStratumBase[s]
+			tUnits := byStratumTreat[s]
+			bMean, bObs := sliceMeanCount(bUnits, ex.get)
+			tMean, tObs := sliceMeanCount(tUnits, ex.get)
+			mc.BaselineObserved += bObs
+			mc.BaselineEligible += len(bUnits)
+			mc.TreatmentObserved += tObs
+			mc.TreatmentEligible += len(tUnits)
+			if bObs == 0 || tObs == 0 {
+				missingStrata = true
+				continue
 			}
-			w := float64(len(byStratumBase[s])+len(byStratumTreat[s])) / float64(totalPooled)
+			if bObs < len(bUnits) || tObs < len(tUnits) {
+				coverageGap = true
+			}
+			w := float64(len(bUnits)+len(tUnits)) / float64(totalPooled)
 			baseWeighted += w * bMean
 			treatWeighted += w * tMean
 		}
-		if missingStratumData {
+		if missingStrata {
 			mc.Inconclusive = true
 			mc.InconclusiveWhy = "missing observed data in at least one shared stratum"
 			comp.Metrics = append(comp.Metrics, mc)
@@ -1727,23 +2050,29 @@ func compareArms(units []UnitMeasurement, baseline, treatment Arm) ArmComparison
 		mc.BaselineMean = floatPtr(baseWeighted)
 		mc.TreatmentMean = floatPtr(treatWeighted)
 		mc.AbsoluteChange = floatPtr(absDiff)
+		var reasons []string
 		if baseWeighted == 0 {
-			mc.Inconclusive = true
-			mc.InconclusiveWhy = "zero baseline mean for relative change"
+			reasons = append(reasons, "zero baseline mean for relative change")
 		} else {
-			rel := absDiff / baseWeighted
-			mc.RelativeChange = floatPtr(rel)
-			if comp.Inconclusive {
-				mc.Inconclusive = true
-				mc.InconclusiveWhy = strings.Join(comp.InconclusiveReasons, "; ")
-			}
+			mc.RelativeChange = floatPtr(absDiff / baseWeighted)
+		}
+		if coverageGap {
+			reasons = append(reasons, fmt.Sprintf("incomplete coverage (baseline %d/%d, treatment %d/%d)",
+				mc.BaselineObserved, mc.BaselineEligible, mc.TreatmentObserved, mc.TreatmentEligible))
+		}
+		if comp.Inconclusive {
+			reasons = append(reasons, comp.InconclusiveReasons...)
+		}
+		if len(reasons) > 0 {
+			mc.Inconclusive = true
+			mc.InconclusiveWhy = strings.Join(reasons, "; ")
 		}
 		comp.Metrics = append(comp.Metrics, mc)
 	}
 	return comp
 }
 
-func sliceMean(units []UnitMeasurement, get func(UnitMeasurement) (float64, bool)) (float64, bool) {
+func sliceMeanCount(units []UnitMeasurement, get func(UnitMeasurement) (float64, bool)) (float64, int) {
 	var (
 		sum float64
 		n   int
@@ -1755,7 +2084,7 @@ func sliceMean(units []UnitMeasurement, get func(UnitMeasurement) (float64, bool
 		}
 	}
 	if n == 0 {
-		return 0, false
+		return 0, 0
 	}
-	return sum / float64(n), true
+	return sum / float64(n), n
 }

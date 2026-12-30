@@ -2,9 +2,13 @@
 // handoff-baseline measurement over sanctioned release-board metadata (#3466).
 //
 // It performs no live-system reads or writes, sends no notifications, and
-// starts no model turns. Sanitized per-unit measurements strip raw event and
-// role identifiers so totals can be retained independently after raw metadata
-// expires (#3476).
+// starts no model turns (enforced structurally by a strict stdlib import
+// allowlist). All replay outputs represent offline simulated baselines only
+// and never equate simulated time savings with observed live savings.
+//
+// Sanitized per-unit measurements strip raw event, role, project, and attempt
+// identifiers and map categorical fields onto explicit allowlisted enums so
+// totals can be retained independently after raw metadata expires (#3476).
 package boardreplay
 
 import (
@@ -17,7 +21,12 @@ import (
 // ContractVersion names the release-board contract version this replay implements.
 const ContractVersion = "1"
 
-// Mode / experiment arm from BOARDS.md.
+// DefaultMinCohortSize is the minimum unit count required before a cohort's
+// aggregate summary is emitted unsuppressed (suppressing small/identifying
+// groups per BOARDS.md).
+const DefaultMinCohortSize = 3
+
+// Arm identifies the experiment mode / arm from BOARDS.md.
 type Arm string
 
 const (
@@ -168,6 +177,7 @@ type Dataset struct {
 	ContractVersion      string      `json:"contract_version"`
 	ClassificationSource string      `json:"classification_source"`
 	ObservationWindow    TimeWindow  `json:"observation_window"`
+	MinCohortSize        int         `json:"min_cohort_size,omitempty"`
 	Units                []UnitInput `json:"units"`
 }
 
@@ -180,7 +190,7 @@ type TimeWindow struct {
 // Exclusion records a predeclared exclusion made before allocation/outcome.
 type Exclusion struct {
 	Reason string `json:"reason"`
-	Stage  string `json:"stage,omitempty"` // e.g. "pre_allocation"
+	Stage  string `json:"stage,omitempty"`
 }
 
 // UnitInput holds the sanctioned metadata for one independent release batch.
@@ -276,16 +286,14 @@ type Event struct {
 // Independent sanitized unit measurements are separated from cohort aggregates
 // and from audit/diagnostic coverage counters (#3476).
 type Report struct {
-	ContractVersion                      string            `json:"contract_version"`
-	ReadOnly                             bool              `json:"read_only"`
-	SimulatedBaselineOnly                bool              `json:"simulated_baseline_only"`
-	EquatesSimulationWithObservedSavings bool              `json:"equates_simulation_with_observed_savings"`
-	ClassificationSource                 string            `json:"classification_source"`
-	UnitMeasurements                     []UnitMeasurement `json:"unit_measurements"`
-	ExcludedUnits                        []ExcludedUnit    `json:"excluded_units"`
-	Cohorts                              []CohortSummary   `json:"cohorts"`
-	Comparisons                          []ArmComparison   `json:"comparisons"`
-	BaselineCoverage                     CoverageReport    `json:"baseline_coverage"`
+	ContractVersion      string            `json:"contract_version"`
+	MinCohortSize        int               `json:"min_cohort_size"`
+	ClassificationSource string            `json:"classification_source"`
+	UnitMeasurements     []UnitMeasurement `json:"unit_measurements"`
+	ExcludedUnits        []ExcludedUnit    `json:"excluded_units"`
+	Cohorts              []CohortSummary   `json:"cohorts"`
+	Comparisons          []ArmComparison   `json:"comparisons"`
+	BaselineCoverage     CoverageReport    `json:"baseline_coverage"`
 }
 
 // ExcludedUnit records a predeclared excluded release unit without raw event/role IDs.
@@ -298,8 +306,9 @@ type ExcludedUnit struct {
 }
 
 // UnitMeasurement is the frozen, sanitized per-unit measurement record (#3476).
-// By contract it contains ZERO raw event IDs and ZERO role identifiers so it
-// can safely outlive raw board metadata expiry.
+// By contract it contains ZERO raw event IDs, ZERO role identifiers, ZERO raw
+// project/attempt identifiers, and ONLY enumerated string values so it can
+// safely outlive raw board metadata expiry.
 type UnitMeasurement struct {
 	UnitKey              string            `json:"unit_key"`
 	Arm                  Arm               `json:"arm"`
@@ -320,6 +329,13 @@ type UnitMeasurement struct {
 type OptionalDuration struct {
 	Seconds *float64 `json:"seconds"`
 	Known   bool     `json:"known"`
+}
+
+// OptionalInt represents a measured count where nil means unknown/unobserved
+// (distinct from 0).
+type OptionalInt struct {
+	Value *int `json:"value"`
+	Known bool `json:"known"`
 }
 
 // CountWithDenominator reports observed counts alongside an explicit denominator.
@@ -354,8 +370,8 @@ type TokenCostMetric struct {
 
 // SanitizedMeasures holds every frozen comparison measure from BOARDS.md for one unit.
 type SanitizedMeasures struct {
-	// Release time: accepted scope -> verified live. Unknown/nil for failed,
-	// rollback, censored, or missing timestamps.
+	// Release time: accepted scope -> verified live using source (occurred_at)
+	// timestamps only. Unknown/nil for failed, rollback, censored, or missing timestamps.
 	ReleaseTimeSeconds OptionalDuration `json:"release_time_seconds"`
 
 	// Separate union totals across roles (in seconds).
@@ -374,15 +390,16 @@ type SanitizedMeasures struct {
 	SourceToObservationLagSec    OptionalDuration     `json:"source_to_observation_lag_seconds"`
 	SourceToObservationLagEvents CountWithDenominator `json:"source_to_observation_lag_events"`
 
-	// Relays, exclusive duplicate starts, and advisory overlaps (#3476).
-	CoordinatorRelays        int `json:"coordinator_relays"`
-	DuplicateExclusiveStarts int `json:"duplicate_exclusive_starts"`
-	AdvisoryClaimOverlaps    int `json:"advisory_claim_overlaps"`
-	ClaimsReserved           int `json:"claims_reserved"`
-	ClaimsReleased           int `json:"claims_released"`
-	ClaimsAbandoned          int `json:"claims_abandoned"`
-	ClaimsTransferred        int `json:"claims_transferred"`
-	ClaimsExpiredUnowned     int `json:"claims_expired_unowned"`
+	// Relays (nil when unit lacks event coverage), exclusive duplicate starts,
+	// and advisory overlaps (#3476).
+	CoordinatorRelays        OptionalInt `json:"coordinator_relays"`
+	DuplicateExclusiveStarts int         `json:"duplicate_exclusive_starts"`
+	AdvisoryClaimOverlaps    int         `json:"advisory_claim_overlaps"`
+	ClaimsReserved           int         `json:"claims_reserved"`
+	ClaimsReleased           int         `json:"claims_released"`
+	ClaimsAbandoned          int         `json:"claims_abandoned"`
+	ClaimsTransferred        int         `json:"claims_transferred"`
+	ClaimsExpiredUnowned     int         `json:"claims_expired_unowned"`
 
 	// Wakes and safety denominators.
 	WakesTotal      int                        `json:"wakes_total"`
@@ -413,6 +430,7 @@ type UnitDataQuality struct {
 	OutOfOrderEvents        int  `json:"out_of_order_events"`
 	DelayedEvents           int  `json:"delayed_events"`
 	StaleEpochEventsIgnored int  `json:"stale_epoch_events_ignored"`
+	RevisionMismatches      int  `json:"revision_mismatches"`
 	SupersededEvents        int  `json:"superseded_events"`
 	UnauthorizedIgnored     int  `json:"unauthorized_events_ignored"`
 	ReviewerEventsIsolated  int  `json:"reviewer_events_isolated"`
@@ -437,36 +455,43 @@ type DistributionSummary struct {
 }
 
 // CohortSummary aggregates sanitized unit measurements by (arm, stratum).
+// Cohorts with UnitCount < MinCohortSize are suppressed (Suppressed=true and
+// summary statistics omitted) so small/identifying groups are never exposed.
 type CohortSummary struct {
 	Arm            Arm                    `json:"arm"`
 	Stratum        Stratum                `json:"stratum"`
 	UnitCount      int                    `json:"unit_count"`
-	OutcomeCounts  map[ReleaseOutcome]int `json:"outcome_counts"`
-	ReleaseTimeSec DistributionSummary    `json:"release_time_seconds"`
-	ActionableWait DistributionSummary    `json:"actionable_wait_seconds"`
-	ActionableIdle DistributionSummary    `json:"actionable_idle_seconds"`
-	Relays         DistributionSummary    `json:"coordinator_relays"`
-	Duplicates     DistributionSummary    `json:"duplicate_exclusive_starts"`
-	WakesTotal     DistributionSummary    `json:"wakes_total"`
-	TotalTokens    DistributionSummary    `json:"total_tokens"`
-	GatesMissed    int                    `json:"gates_missed"`
-	GatesUnverify  int                    `json:"gates_unverified"`
-	GatesRequired  int                    `json:"gates_required"`
-	HandoffMissed  int                    `json:"handoffs_missed"`
-	HandoffUnver   int                    `json:"handoffs_unverified"`
-	HandoffReq     int                    `json:"handoffs_required"`
+	Suppressed     bool                   `json:"suppressed"`
+	OutcomeCounts  map[ReleaseOutcome]int `json:"outcome_counts,omitempty"`
+	ReleaseTimeSec *DistributionSummary   `json:"release_time_seconds,omitempty"`
+	ActionableWait *DistributionSummary   `json:"actionable_wait_seconds,omitempty"`
+	ActionableIdle *DistributionSummary   `json:"actionable_idle_seconds,omitempty"`
+	Relays         *DistributionSummary   `json:"coordinator_relays,omitempty"`
+	Duplicates     *DistributionSummary   `json:"duplicate_exclusive_starts,omitempty"`
+	WakesTotal     *DistributionSummary   `json:"wakes_total,omitempty"`
+	TotalTokens    *DistributionSummary   `json:"total_tokens,omitempty"`
+	GatesMissed    *int                   `json:"gates_missed,omitempty"`
+	GatesUnverify  *int                   `json:"gates_unverified,omitempty"`
+	GatesRequired  *int                   `json:"gates_required,omitempty"`
+	HandoffMissed  *int                   `json:"handoffs_missed,omitempty"`
+	HandoffUnver   *int                   `json:"handoffs_unverified,omitempty"`
+	HandoffReq     *int                   `json:"handoffs_required,omitempty"`
 }
 
 // MetricComparison compares an intervention arm (B or C) against baseline A
-// using pooled enrollment-share stratum weights.
+// using pooled enrollment-share stratum weights and explicit coverage counts.
 type MetricComparison struct {
-	Metric          string   `json:"metric"`
-	BaselineMean    *float64 `json:"baseline_mean"`
-	TreatmentMean   *float64 `json:"treatment_mean"`
-	AbsoluteChange  *float64 `json:"absolute_change"`
-	RelativeChange  *float64 `json:"relative_change"`
-	Inconclusive    bool     `json:"inconclusive"`
-	InconclusiveWhy string   `json:"inconclusive_reason,omitempty"`
+	Metric            string   `json:"metric"`
+	BaselineObserved  int      `json:"baseline_observed"`
+	BaselineEligible  int      `json:"baseline_eligible"`
+	TreatmentObserved int      `json:"treatment_observed"`
+	TreatmentEligible int      `json:"treatment_eligible"`
+	BaselineMean      *float64 `json:"baseline_mean"`
+	TreatmentMean     *float64 `json:"treatment_mean"`
+	AbsoluteChange    *float64 `json:"absolute_change"`
+	RelativeChange    *float64 `json:"relative_change"`
+	Inconclusive      bool     `json:"inconclusive"`
+	InconclusiveWhy   string   `json:"inconclusive_reason,omitempty"`
 }
 
 // ArmComparison compares arm B or C separately to arm A.
@@ -485,6 +510,7 @@ type CoverageReport struct {
 	TotalUnitsInput      int            `json:"total_units_input"`
 	IncludedUnits        int            `json:"included_units"`
 	ExcludedUnits        int            `json:"excluded_units"`
+	SuppressedCohorts    int            `json:"suppressed_cohorts"`
 	ExclusionsByReason   map[string]int `json:"exclusions_by_reason"`
 	UnitsByArm           map[Arm]int    `json:"units_by_arm"`
 	UnitsByStratum       map[string]int `json:"units_by_stratum"`
@@ -529,4 +555,68 @@ func scopesIntersect(a, b []string) bool {
 		}
 	}
 	return false
+}
+
+// Allowlisted enum normalizers so free text never passes through into sanitized outputs.
+
+func normalizeGateStatus(s GateStatus) GateStatus {
+	switch s {
+	case GatePassed, GateFailed:
+		return s
+	default:
+		return GateUnknown
+	}
+}
+
+func normalizeWakeCause(s string) string {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "direct_relay", "verified_dependency", "blocker_cleared", "escalation", "manual", "unknown":
+		return strings.ToLower(strings.TrimSpace(s))
+	case "":
+		return "unknown"
+	default:
+		return "other"
+	}
+}
+
+func normalizeWorkloadMode(s string) string {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "throughput", "steady", "quiet", "maintenance", "unknown":
+		return strings.ToLower(strings.TrimSpace(s))
+	case "":
+		return ""
+	default:
+		return "other"
+	}
+}
+
+func normalizeClassificationSource(s string) string {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "invented_fixture_v1", "sanctioned_metadata_v1", "shadow_replay_v1", "unknown":
+		return strings.ToLower(strings.TrimSpace(s))
+	case "":
+		return "unknown"
+	default:
+		return "other"
+	}
+}
+
+func normalizeExclusionReason(s string) string {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "ineligible", "non_independent", "non_consenting", "unspecified":
+		return strings.ToLower(strings.TrimSpace(s))
+	case "":
+		return "unspecified"
+	default:
+		return "predeclared_other"
+	}
+}
+
+func normalizeExclusionStage(s string) string {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "pre_allocation", "unknown":
+		return strings.ToLower(strings.TrimSpace(s))
+	default:
+		return "unknown"
+	}
 }
