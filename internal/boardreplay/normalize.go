@@ -56,7 +56,7 @@ type supersessionRule struct {
 // ingestAndNormalize runs Stage 1 (ingest, UTC + enum normalization, scope/
 // reviewer/roster+owner filtering, strict transitive total-order sort,
 // payload-aware dedup) and Stage 2 (explicitly targeted supersession,
-// owner/trusted epoch discovery, dual-clock boundaries, owner/trusted full
+// owner/trusted epoch discovery, source-clock boundaries, owner/trusted full
 // revision pinning).
 func ingestAndNormalize(u UnitInput, datasetWindow TimeWindow) normalizedUnit {
 	owner := strings.TrimSpace(u.Owner)
@@ -103,6 +103,10 @@ func ingestAndNormalize(u UnitInput, datasetWindow TimeWindow) normalizedUnit {
 	var lastOccurred *time.Time
 	wantProj := strings.TrimSpace(u.Project)
 	wantAtt := strings.TrimSpace(u.Attempt)
+	cutoff := u.Window.End
+	if cutoff == nil {
+		cutoff = datasetWindow.End
+	}
 
 	for _, rawEv := range u.Events {
 		ev := normalizeEventInput(rawEv)
@@ -125,6 +129,11 @@ func ingestAndNormalize(u UnitInput, datasetWindow TimeWindow) normalizedUnit {
 				dq.UnauthorizedIgnored++
 				continue
 			}
+		}
+		// Freeze all streams at the same source cutoff, before deduplication,
+		// withdrawals and epoch discovery. Late observation is not late work.
+		if cutoff != nil && ev.OccurredAt != nil && ev.OccurredAt.After(*cutoff) {
+			continue
 		}
 		if ev.MembershipComplete != nil && !*ev.MembershipComplete {
 			dq.MembershipUnknown = true
@@ -532,9 +541,6 @@ func (n *normalizedUnit) epochSourceEndFor(ep int) (time.Time, bool) {
 // true (verified gates and verified outcomes), BOTH the owner/trusted pinned
 // full revision for the epoch and ev.Revision must be non-empty and identical.
 func (n *normalizedUnit) revisionMatchesEpoch(ev Event, requireRevision bool) bool {
-	if n.epochRevConf[ev.Epoch] {
-		return false
-	}
 	pinned := n.epochRevision[ev.Epoch]
 	if requireRevision {
 		return pinned != "" && isValidFullRevision(ev.Revision) && ev.Revision == pinned
@@ -692,7 +698,7 @@ func eventSourceTime(ev Event) *time.Time {
 }
 
 // eventOrderTime returns occurred_at if present, else observed_at, strictly
-// for deterministic sorting and stale-epoch arrival checks (never measured durations).
+// for deterministic ordering (never staleness or measured durations).
 func eventOrderTime(ev Event) *time.Time {
 	if ev.OccurredAt != nil {
 		t := ev.OccurredAt.UTC()

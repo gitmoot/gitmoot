@@ -9,6 +9,14 @@ import (
 )
 
 func TestReplayEvidenceGaps(t *testing.T) {
+	testReplayEvidence(t, false)
+}
+
+func TestReplayObservationBoundaries(t *testing.T) {
+	testReplayEvidence(t, true)
+}
+
+func testReplayEvidence(t *testing.T, boundaries bool) {
 	at := func(m int) *time.Time {
 		tm := time.Date(2026, 12, 30, 10, m, 0, 0, time.UTC)
 		return &tm
@@ -45,6 +53,65 @@ func TestReplayEvidenceGaps(t *testing.T) {
 	live := Event{Kind: KindOutcome, Epoch: 1, Revision: a, Basis: BasisVerified, TrustedEvidenceAdapter: true, Outcome: OutcomeVerifiedLive, OccurredAt: at(30)}
 	gate := Event{Kind: KindGateEvidence, Epoch: 1, Revision: a, Basis: BasisVerified, TrustedEvidenceAdapter: true, GateID: "ci", GateStatus: GatePassed, OccurredAt: at(5)}
 	claim := Event{Kind: KindClaim, ClaimID: "mine", ClaimAction: ClaimReserve, Scope: []string{"api"}, Actor: "worker", Epoch: 1, OccurredAt: at(3)}
+	if boundaries {
+		t.Run("future gap preserves completed dependency", func(t *testing.T) {
+			ready.DependencyIDs = []string{"ci"}
+			bad := gate
+			bad.Epoch, bad.Revision, bad.GateStatus = 2, b, GateFailed
+			second, later := ready, work
+			second.HandoffID, second.DependencyIDs, second.OccurredAt = "next", nil, at(25)
+			later.LinkedHandoffID, later.OccurredAt, later.EndedAt = "next", at(30), at(31)
+			avail := Event{Kind: KindAvailability, Actor: "worker", Epoch: 1, OccurredAt: at(0), EndedAt: at(60)}
+			m := run(accept, gate, ready, work, second, later, avail, bad).Measures
+			if m.RequiredGates.Unverified != 1 || m.ActionableWaitHandoffs.Count != 2 ||
+				!m.ActionableWaitSeconds.Known || *m.ActionableWaitSeconds.Seconds != 1200 ||
+				!m.ActionableIdleSeconds.Known || *m.ActionableIdleSeconds.Seconds != 1200 {
+				t.Fatalf("later evidence changed historical handoffs: %+v", m)
+			}
+		})
+		t.Run("missing replacement cannot order acceptance", func(t *testing.T) {
+			old, newer, end := accept, accept, live
+			old.OccurredAt = at(15)
+			newer.Epoch, newer.Revision, newer.ObservedAt = 2, b, at(10)
+			end.Epoch, end.Revision = 2, b
+			for _, stamp := range []*time.Time{nil, at(10)} {
+				newer.OccurredAt = stamp
+				if run(old, newer, live).Measures.ReleaseTimeSeconds.Known {
+					t.Errorf("unopened acceptance at %v silently ignored", stamp)
+				}
+			}
+			if run(old, replace, end).Measures.ReleaseTimeSeconds.Known {
+				t.Error("old acceptance has no proven source boundary")
+			}
+			replace.OccurredAt, newer.OccurredAt = at(10), nil
+			if got := run(accept, replace, newer, end).Measures.ReleaseTimeSeconds; !got.Known || *got.Seconds != 1740 {
+				t.Fatalf("timed replacement proves original acceptance first: %+v", got)
+			}
+		})
+		t.Run("future work is outside the cut not stale", func(t *testing.T) {
+			late, future := work, replace
+			late.OccurredAt, late.EndedAt = at(70), at(72)
+			future.OccurredAt, future.ObservedAt = at(80), at(80)
+			relay := Event{Kind: KindHandoffRelay, Epoch: 1, Actor: "lead", LinkedHandoffID: "take", Recipient: "worker", OccurredAt: at(70)}
+			reserve := claim
+			reserve.OccurredAt = at(70)
+			for _, more := range [][]Event{nil, {future}} {
+				u := run(append([]Event{accept, ready, late, relay, reserve}, more...)...)
+				if u.Measures.ActionableWaitSeconds.Known || u.Measures.CoordinatorRelays.Known ||
+					u.Measures.ClaimsReserved.Known || u.DataQuality.StaleEpochEventsIgnored != 0 {
+					t.Fatalf("work beyond observation cutoff counted: %+v", u)
+				}
+			}
+		})
+		t.Run("unauthorized counted once", func(t *testing.T) {
+			bad := Event{Kind: KindBlocked, Epoch: 2, Actor: "lead", OccurredAt: at(10)}
+			optional := Event{Kind: KindHold, Epoch: 1, Actor: "lead", OccurredAt: at(5)}
+			if got := run(bad, optional).DataQuality.UnauthorizedIgnored; got != 1 {
+				t.Fatalf("one unauthorized event, got %d", got)
+			}
+		})
+		return
+	}
 	t.Run("unknown replacement must not time a wait", func(t *testing.T) {
 		u := run(accept, ready, replace, work)
 		if u.Measures.ActionableWaitSeconds.Known || u.Measures.ExecutionUnionSeconds.Known {

@@ -117,7 +117,7 @@ func replayUnit(unitKey string, u UnitInput, datasetWindow TimeWindow, defaultCl
 
 	var acceptedAt *time.Time
 	acceptedAtEpoch := 0
-	minUntimedAcceptEpoch := 0
+	minUnplacedAcceptEpoch := 0
 
 	costRecs := make([]versionedRecord[costPayload], 0)
 	handoffs := map[string]*handoffRecord{}
@@ -150,14 +150,14 @@ func replayUnit(unitKey string, u UnitInput, datasetWindow TimeWindow, defaultCl
 	// replacement boundary) invalidates only the measures it could change.
 	missingOutcome := false
 	missingGates := map[string]bool{}
-	unopenedRelayMissing := false
+	relayMissing := false
 	unopenedWakeMissing := false
-	unopenedClaimMissing := false
-	unopenedExecMissing := false
-	unopenedQueueMissing := false
-	unopenedBlockedMissing := false
-	unopenedAvailMissing := false
-	unopenedReadyMissing := false
+	claimMissing := false
+	execMissing := false
+	queueMissing := false
+	blockedMissing := false
+	availMissing := false
+	readyMissing := false
 
 	// Timing unknownness flags for missing source boundaries or resolutions.
 	blockerTimingUnknown := false
@@ -266,7 +266,7 @@ func replayUnit(unitKey string, u UnitInput, datasetWindow TimeWindow, defaultCl
 
 		// Withdrawals have already taken effect in normalization. They are
 		// neither stale work nor another occurrence of the withdrawn event.
-		if ev.Kind == KindSuperseded {
+		if ev.Kind == KindSuperseded || ev.Kind == KindHold && !ev.IsMandatoryHold {
 			continue
 		}
 		if !unopened && norm.afterEpochEnd(ev) {
@@ -289,7 +289,9 @@ func replayUnit(unitKey string, u UnitInput, datasetWindow TimeWindow, defaultCl
 			}
 		case KindHold, KindBlocked:
 			if role != "" && !eligible && !(ev.Kind == KindBlocked && ev.BlockerResolved && ev.BlockerID != "") {
-				dq.UnauthorizedIgnored++
+				if !unopened {
+					dq.UnauthorizedIgnored++
+				}
 				continue
 			}
 		}
@@ -302,23 +304,19 @@ func replayUnit(unitKey string, u UnitInput, datasetWindow TimeWindow, defaultCl
 		if unopened || norm.epochRevConf[ev.Epoch] || uncertainEnd && ev.Kind != KindScopeAccepted {
 			switch ev.Kind {
 			case KindHandoffRelay:
-				unopenedRelayMissing = true
+				relayMissing = true
 			case KindClaim:
-				unopenedClaimMissing = true
+				claimMissing = true
 			case KindExecution:
-				unopenedExecMissing = true
+				execMissing = true
 			case KindQueue:
-				unopenedQueueMissing = true
-			case KindBlocked:
-				unopenedBlockedMissing = true
-			case KindHold:
-				if ev.IsMandatoryHold {
-					unopenedBlockedMissing = true
-				}
+				queueMissing = true
+			case KindBlocked, KindHold:
+				blockedMissing = true
 			case KindAvailability:
-				unopenedAvailMissing = true
+				availMissing = true
 			case KindReady:
-				unopenedReadyMissing = true
+				readyMissing = true
 			case KindOutcome:
 				if ev.Epoch >= norm.latestEpoch && ev.Basis == BasisVerified {
 					missingOutcome = true
@@ -328,8 +326,8 @@ func replayUnit(unitKey string, u UnitInput, datasetWindow TimeWindow, defaultCl
 					missingGates[defaultString(ev.GateID, ev.SourceID)] = true
 				}
 			case KindScopeAccepted:
-				if minUntimedAcceptEpoch == 0 || ev.Epoch < minUntimedAcceptEpoch {
-					minUntimedAcceptEpoch = ev.Epoch
+				if minUnplacedAcceptEpoch == 0 || ev.Epoch < minUnplacedAcceptEpoch {
+					minUnplacedAcceptEpoch = ev.Epoch
 				}
 			}
 			continue
@@ -339,8 +337,8 @@ func replayUnit(unitKey string, u UnitInput, datasetWindow TimeWindow, defaultCl
 		switch ev.Kind {
 		case KindScopeAccepted:
 			if srcTime == nil {
-				if minUntimedAcceptEpoch == 0 || ev.Epoch < minUntimedAcceptEpoch {
-					minUntimedAcceptEpoch = ev.Epoch
+				if minUnplacedAcceptEpoch == 0 || ev.Epoch < minUnplacedAcceptEpoch {
+					minUnplacedAcceptEpoch = ev.Epoch
 				}
 			} else if acceptedAt == nil || srcTime.Before(*acceptedAt) || (srcTime.Equal(*acceptedAt) && ev.Epoch < acceptedAtEpoch) {
 				cp := *srcTime
@@ -497,9 +495,6 @@ func replayUnit(unitKey string, u UnitInput, datasetWindow TimeWindow, defaultCl
 		case KindHold:
 			if !norm.revisionMatchesEpoch(ev, false) {
 				dq.RevisionMismatches++
-				continue
-			}
-			if !ev.IsMandatoryHold {
 				continue
 			}
 			hasBlockedStream = true
@@ -745,15 +740,15 @@ func replayUnit(unitKey string, u UnitInput, datasetWindow TimeWindow, defaultCl
 		if res.hasConflict {
 			dq.ContradictoryEvidence++
 		}
-		if key.epoch != norm.latestEpoch || !missingGates[key.gateID] {
-			resolvedGates[key] = res
-		}
+		// A gap in a later epoch affects the release checklist, not the
+		// historical dependency that made this epoch's handoff actionable.
+		resolvedGates[key] = res
 	}
 
 	measures.RequiredGates.RequiredTotal = len(u.RequiredGates)
 	for _, gID := range u.RequiredGates {
 		res, ok := resolvedGates[epochGateKey{epoch: norm.latestEpoch, gateID: gID}]
-		if !ok {
+		if !ok || missingGates[gID] {
 			measures.RequiredGates.Unverified++
 			continue
 		}
@@ -895,7 +890,7 @@ func replayUnit(unitKey string, u UnitInput, datasetWindow TimeWindow, defaultCl
 
 	if measures.ActionableWaitHandoffs.Denominator > 0 &&
 		measures.ActionableWaitHandoffs.Count == measures.ActionableWaitHandoffs.Denominator &&
-		!hasUnknownWaitTiming && !blockerTimingUnknown && !unopenedReadyMissing && !unopenedBlockedMissing && !unopenedExecMissing {
+		!hasUnknownWaitTiming && !blockerTimingUnknown && !readyMissing && !blockedMissing && !execMissing {
 		var totalWait float64
 		for _, role := range norm.eligibleRoles {
 			totalWait += unionDurationSeconds(actionableWaitByRole[role])
@@ -936,13 +931,13 @@ func replayUnit(unitKey string, u UnitInput, datasetWindow TimeWindow, defaultCl
 		covAvail = covRoleTime
 	}
 
-	if streamCovered(covRelays, u.MetadataExpired, hasRelayStream) && !relayLinkUnknown && !unopenedRelayMissing {
+	if streamCovered(covRelays, u.MetadataExpired, hasRelayStream) && !relayLinkUnknown && !relayMissing {
 		measures.CoordinatorRelays = OptionalInt{Value: intPtr(relayCount), Known: true}
 	}
 	if streamCovered(covWakes, u.MetadataExpired, hasWakeStream) && !unopenedWakeMissing {
 		measures.WakesTotal = OptionalInt{Value: intPtr(wakeCount), Known: true}
 	}
-	if streamCovered(covClaims, u.MetadataExpired, hasClaimStream) && !claimTimingUnknown && !unopenedClaimMissing {
+	if streamCovered(covClaims, u.MetadataExpired, hasClaimStream) && !claimTimingUnknown && !claimMissing {
 		measures.DuplicateExclusiveStarts = OptionalInt{Value: intPtr(dupExclusiveCount), Known: true}
 		measures.ClaimsReserved = OptionalInt{Value: intPtr(reserved), Known: true}
 		measures.ClaimsReleased = OptionalInt{Value: intPtr(released), Known: true}
@@ -950,16 +945,25 @@ func replayUnit(unitKey string, u UnitInput, datasetWindow TimeWindow, defaultCl
 		measures.ClaimsAbandoned = OptionalInt{Value: intPtr(abandoned), Known: true}
 		measures.AdvisoryClaimOverlaps = OptionalInt{Value: intPtr(overlaps), Known: true}
 	}
-	if streamCovered(covClaims, u.MetadataExpired, hasClaimStream) && !claimTimingUnknown && !claimExpiryUnknown && !unopenedClaimMissing {
+	if streamCovered(covClaims, u.MetadataExpired, hasClaimStream) && !claimTimingUnknown && !claimExpiryUnknown && !claimMissing {
 		measures.ClaimsExpiredUnowned = OptionalInt{Value: intPtr(expiredClaimsCount), Known: true}
 	}
 
-	// Only a known replacement after the timed acceptance can establish
-	// that an untimed acceptance in another epoch could not be earlier.
+	// The earliest timed candidate must belong to its epoch. A real, timed
+	// successor can also put an unplaced acceptance strictly after it; the
+	// end of the observation window cannot establish either ordering.
 	acceptedTimeUnknown := acceptedAt == nil
-	if acceptedAt != nil && minUntimedAcceptEpoch > 0 {
-		end, known := norm.epochSourceEndFor(acceptedAtEpoch)
-		acceptedTimeUnknown = minUntimedAcceptEpoch <= acceptedAtEpoch || !known || !acceptedAt.Before(end)
+	if acceptedAt != nil && (acceptedAtEpoch < norm.latestEpoch || minUnplacedAcceptEpoch != 0) {
+		acceptedTimeUnknown = true
+		for _, next := range norm.epochNums {
+			if next <= acceptedAtEpoch {
+				continue
+			}
+			at := norm.epochSrcStart[next]
+			acceptedTimeUnknown = at == nil || !acceptedAt.Before(*at) ||
+				(minUnplacedAcceptEpoch != 0 && next > minUnplacedAcceptEpoch)
+			break
+		}
 	}
 	if outcome == OutcomeVerifiedLive && !acceptedTimeUnknown && verifiedLiveAt != nil && !verifiedLiveAt.Before(*acceptedAt) {
 		sec := verifiedLiveAt.Sub(*acceptedAt).Seconds()
@@ -1007,13 +1011,13 @@ func replayUnit(unitKey string, u UnitInput, datasetWindow TimeWindow, defaultCl
 		}
 	}
 
-	if norm.hasWindow && streamCovered(covExec, u.MetadataExpired, hasExecStream) && !execTimingUnknown && !unopenedExecMissing {
+	if norm.hasWindow && streamCovered(covExec, u.MetadataExpired, hasExecStream) && !execTimingUnknown && !execMissing {
 		measures.ExecutionUnionSeconds = OptionalDuration{Seconds: floatPtr(execTotal), Known: true}
 	}
-	if norm.hasWindow && streamCovered(covQueue, u.MetadataExpired, hasQueueStream) && !queueTimingUnknown && !unopenedQueueMissing {
+	if norm.hasWindow && streamCovered(covQueue, u.MetadataExpired, hasQueueStream) && !queueTimingUnknown && !queueMissing {
 		measures.QueueUnionSeconds = OptionalDuration{Seconds: floatPtr(queueTotal), Known: true}
 	}
-	if norm.hasWindow && streamCovered(covBlocked, u.MetadataExpired, hasBlockedStream) && !blockerTimingUnknown && !unopenedBlockedMissing {
+	if norm.hasWindow && streamCovered(covBlocked, u.MetadataExpired, hasBlockedStream) && !blockerTimingUnknown && !blockedMissing {
 		measures.BlockedUnionSeconds = OptionalDuration{Seconds: floatPtr(blockTotal), Known: true}
 	}
 	// Actionable idle requires availability over the actual actionable intervals
@@ -1024,8 +1028,8 @@ func replayUnit(unitKey string, u UnitInput, datasetWindow TimeWindow, defaultCl
 		streamCovered(covAvail, u.MetadataExpired, allActionableAvailCovered) &&
 		!availabilityTimingUnknown && !blockerTimingUnknown && !execTimingUnknown &&
 		!queueTimingUnknown && !hasUnknownWaitTiming && !actionableEndUnknown &&
-		!unopenedAvailMissing && !unopenedBlockedMissing && !unopenedExecMissing &&
-		!unopenedQueueMissing && !unopenedReadyMissing {
+		!availMissing && !blockedMissing && !execMissing &&
+		!queueMissing && !readyMissing {
 		idleSec := measures.ExclusiveRoleSeconds[RoleStateActionableIdle]
 		measures.ActionableIdleSeconds = OptionalDuration{Seconds: floatPtr(idleSec), Known: true}
 	}
