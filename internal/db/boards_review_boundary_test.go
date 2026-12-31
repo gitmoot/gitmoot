@@ -32,6 +32,7 @@ type boundaryReview struct {
 	kind                       string        // of the last event; empty is state
 	prior                      string        // state before that event, if any
 	priorAt                    time.Duration // when it entered it
+	priorUndated               bool
 }
 
 type boundaryCase struct {
@@ -100,7 +101,11 @@ func checkBoundary(t *testing.T, cases []boundaryCase) {
 					exec(`UPDATE job_events SET created_at=? WHERE job_id=?`, stamp(r.done), r.id)
 				}
 				if r.prior != "" {
-					exec(`UPDATE job_events SET created_at=? WHERE job_id=? AND kind=?`, stamp(r.priorAt), r.id, r.prior)
+					at := stamp(r.priorAt)
+					if r.priorUndated {
+						at = ""
+					}
+					exec(`UPDATE job_events SET created_at=? WHERE job_id=? AND kind=?`, at, r.id, r.prior)
 				}
 			}
 			insert("implement", boundaryReview{id: "build", agent: "author", decision: "implemented", created: -2 * time.Hour, done: -time.Hour})
@@ -229,6 +234,9 @@ func TestBoardReviewOutstandingAtMergeStaysOutstanding(t *testing.T) {
 		{name: "swept after", reviews: with(boundaryReview{state: "cancelled", kind: "superseded_pr_closed", done: time.Minute, prior: "queued", priorAt: -20 * time.Minute})},
 		{name: "swept before", reviews: with(boundaryReview{state: "cancelled", kind: "superseded_stale_head", done: -time.Minute}), want: "independent"},
 		{name: "retried after a cancellation", reviews: with(boundaryReview{state: "queued", kind: "retry_queued", done: time.Minute, prior: "cancelled", priorAt: -time.Minute}), want: "independent"},
+		{name: "retried after undated cancellation", reviews: with(boundaryReview{state: "queued", kind: "retry_queued", done: time.Minute, prior: "cancelled", priorUndated: true})},
+		{name: "retried after undated sweep", reviews: with(boundaryReview{state: "queued", kind: "retry_queued", done: time.Minute, prior: "superseded_pr_closed", priorUndated: true})},
+		{name: "cancelled before creation", reviews: with(boundaryReview{state: "cancelled", done: -time.Hour})},
 		{name: "retried before the merge", reviews: with(boundaryReview{state: "cancelled", done: time.Minute, prior: "retry_queued", priorAt: -time.Minute})},
 	})
 }

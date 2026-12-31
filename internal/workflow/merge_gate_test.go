@@ -4499,7 +4499,7 @@ func TestPolicyMergeGateStillMergesWhenAHeadlessObjectionDoesNotApply(t *testing
 
 // insertMergeGateHeadlessReviewAt is insertMergeGateHeadlessReview with the
 // recorded timestamps pinned, which is the only way to make supersession
-// decidable between two headless rows: reviewRoundKeyForJob falls back to
+// decidable between two headless rows: reviewJobSupersedes falls back to
 // UpdatedAt then CreatedAt when no round is set, and rows whose order cannot be
 // established supersede in neither direction by design.
 func insertMergeGateHeadlessReviewAt(t *testing.T, store *db.Store, id, agent, decision, taskID, round, recorded string) {
@@ -4945,7 +4945,7 @@ func TestPolicyMergeGateSupersedesARoleAuthoredAtHeadObjection(t *testing.T) {
 // The shape: a production session objection carrying neither head nor round; a
 // later approval from the SAME reviewer that is also roundless but names a STALE
 // head; and an independent approval at the evaluated head so nothing else blocks.
-// Both objection and stale approval being roundless, reviewRoundKeyForJob falls
+// Both objection and stale approval being roundless, reviewJobSupersedes falls
 // back to timestamps, so the stale approval won recency and retired an objection
 // it never spoke for.
 //

@@ -333,6 +333,10 @@ func (s *Store) boardReviewTx(ctx context.Context, a *boardAccess, pr int, head,
 			continue // requested after the merge
 		}
 		switch {
+		case merged && last.state == "cancelled" && (last.at.IsZero() || last.at.Before(created)):
+			// A later retry can expose a prior cancellation. Without a
+			// credible date it cannot clear a request at the merge boundary.
+			job.State = "queued"
 		case moved[job.ID] && known:
 			job.State = last.state
 		case moved[job.ID], merged && job.State == "cancelled" && last.state != "cancelled":

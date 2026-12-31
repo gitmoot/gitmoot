@@ -1111,44 +1111,8 @@ func selectReviewsAtHead(jobs []db.Job, current JobPayload, headSHA string) (rev
 	// in neither direction, so no row is ever hidden by ListJobs' id order.
 	supersededReviewIDs := map[string]struct{}{}
 	for _, review := range reviewsAtHead {
-		// THE SIXTH AND LAST INLINE COPY OF THIS RULE (#1950 F4). Every other site
-		// was routed through effectiveReviewerIdentity while THIS one still compared
-		// Agent columns, so an at-head objection authored by an acting ROLE could
-		// never be superseded by that same role's later at-head approval: both Agent
-		// columns are empty, the loop skipped them, and the PR stayed open rendering
-		// "blocking result from " with no author. The helper already resolved both
-		// identities correctly - nothing reached it here.
-		//
-		// Normalization matters on this path specifically: the reviewer's adversary
-		// used " ReVieWer ", and NormalizeActingOrgRole trims and lowercases, so the
-		// objection and its replacement resolve to one identity.
-		reviewer := effectiveReviewerIdentityName(review.job, review.payload)
-		if reviewer == "" {
-			continue
-		}
 		for _, candidate := range reviewsAtHead {
-			// DEFAULT-DENY HERE TOO (#1950 F6, second instance). This loop tested a
-			// bare Result != nil, which ADMITS BY DEFAULT: a succeeded approved
-			// FAN-OUT at the evaluated head - a dispatch announcement, not a verdict
-			// - retired an earlier same-reviewer changes_requested objection, was
-			// then skipped as an announcement by the blocking scan, and the PR
-			// merged on an independent approval.
-			//
-			// The previous round advertised "the same predicate governs both sides,
-			// so they cannot diverge" while shipping the helper at ONE call site.
-			// The invariant was asserted, not censused, and a one-line grep would
-			// have falsified it. Both candidate loops now call this helper, which is
-			// what makes the property true by construction; the count is reported in
-			// the test rather than the property being claimed again.
-			if !reviewRowCanRetireAnObjection(candidate.job, candidate.payload, headSHA) {
-				continue
-			}
-			// A later verdict replaces only the SAME part of a split review
-			// (#2372): part B's approval says nothing about part A's objection.
-			if effectiveReviewerIdentityName(candidate.job, candidate.payload) == reviewer &&
-				reviewPartOf(candidate.payload) == reviewPartOf(review.payload) &&
-				isReviewReplacementDecision(candidate.payload.Result.Decision) &&
-				reviewJobSupersedes(candidate.job, candidate.payload, review.job, review.payload) {
+			if reviewReplacesAtHead(candidate, review, headSHA, reviewJobRecordedAfter) {
 				supersededReviewIDs[review.job.ID] = struct{}{}
 				break
 			}
@@ -1567,7 +1531,7 @@ func (g PolicyMergeGate) ensureFinalReviewCaptured(ctx context.Context, request 
 				// replacement decision, recency - never asked WHICH HEAD the candidate
 				// described. A production session objection carries neither head nor
 				// round; a later same-reviewer CLI-shaped approval naming a STALE head
-				// is also roundless, so reviewRoundKeyForJob falls back to timestamps,
+				// is also roundless, so reviewJobSupersedes falls back to timestamps,
 				// the stale approval won recency and retired the objection. With an
 				// independent at-head approval present, Evaluate MERGED - measured at
 				// one external merge call in each of three runs.
@@ -1597,7 +1561,7 @@ func (g PolicyMergeGate) ensureFinalReviewCaptured(ctx context.Context, request 
 				// describe one - so they stay out of the predicate.
 				if effectiveReviewerIdentityName(candidate.job, candidate.payload) == reviewer &&
 					isReviewReplacementDecision(candidate.payload.Result.Decision) &&
-					reviewJobSupersedes(candidate.job, candidate.payload, review.job, review.payload) {
+					reviewJobSupersedes(candidate, review, reviewJobRecordedAfter) {
 					superseded = true
 					break
 				}
@@ -2073,10 +2037,37 @@ func reviewJobRecordedAfter(left db.Job, right db.Job) bool {
 	return false
 }
 
-func reviewJobSupersedes(leftJob db.Job, leftPayload JobPayload, rightJob db.Job, rightPayload JobPayload) bool {
-	leftRound := reviewRoundKeyForJob(leftJob, leftPayload)
-	rightRound := reviewRoundKeyForJob(rightJob, rightPayload)
-	if (leftRound.name != "") != (rightRound.name != "") {
+// reviewReplacesAtHead is the one pairwise rule for whether later replaces
+// earlier when both reviews are at headSHA. The merge gate and BoardApproval
+// share it and differ only in recordedAfter, their evidence of which verdict
+// was recorded last.
+//
+// The replacement must be a verdict about this head, not merely a succeeded row
+// with a result: an approved fan-out announcement once retired an objection
+// that it could never have raised (#1950 F6). Identities resolve through
+// effectiveReviewerIdentity, so an acting role can replace its own objection
+// (#1950 F4). A verdict replaces only the same part of a split review (#2372):
+// part B's approval says nothing about part A's objection.
+func reviewReplacesAtHead(later, earlier taskReview, headSHA string, recordedAfter func(later, earlier db.Job) bool) bool {
+	if !reviewRowCanRetireAnObjection(later.job, later.payload, headSHA) ||
+		!isReviewReplacementDecision(later.payload.Result.Decision) {
+		return false
+	}
+	reviewer := effectiveReviewerIdentityName(later.job, later.payload)
+	return reviewer != "" && reviewer == effectiveReviewerIdentityName(earlier.job, earlier.payload) &&
+		reviewPartOf(later.payload) == reviewPartOf(earlier.payload) &&
+		reviewJobSupersedes(later, earlier, recordedAfter)
+}
+
+// reviewJobSupersedes orders two reviews. Different explicit rounds order by
+// round alone; otherwise recordedAfter decides, and must report false for a
+// pair whose order it cannot establish.
+func reviewJobSupersedes(later, earlier taskReview, recordedAfter func(later, earlier db.Job) bool) bool {
+	laterRound, earlierRound := strings.TrimSpace(later.payload.ReviewRound), strings.TrimSpace(earlier.payload.ReviewRound)
+	switch {
+	case laterRound == earlierRound:
+		return recordedAfter(later.job, earlier.job)
+	case laterRound == "" || earlierRound == "":
 		// The two rows come from different dispatch paths and their rounds cannot be
 		// ordered against each other: the engine always stamps review-N, while
 		// `gitmoot agent review <reviewer> --repo <o/r> --pr <N> --head-sha <H>`
@@ -2093,15 +2084,9 @@ func reviewJobSupersedes(leftJob db.Job, leftPayload JobPayload, rightJob db.Job
 		// the only exit. Queued, running, failed and cancelled rows keep blocking:
 		// their exits are settlement and `gitmoot job retry`, which mutate the row
 		// itself rather than adding a second one.
-		return isSettledNonVerdictReview(rightJob, rightPayload) && reviewJobRecordedAfter(leftJob, rightJob)
+		return isSettledNonVerdictReview(earlier.job, earlier.payload) && recordedAfter(later.job, earlier.job)
 	}
-	if reviewRoundKeyAfter(leftRound, rightRound) {
-		return true
-	}
-	if reviewRoundKeyAfter(rightRound, leftRound) || !sameReviewRoundKey(leftRound, rightRound) {
-		return false
-	}
-	return reviewJobRecordedAfter(leftJob, rightJob)
+	return reviewRoundAfter(laterRound, earlierRound)
 }
 
 // isSettledNonVerdictReview reports whether a review row has reached a terminal
@@ -2136,9 +2121,10 @@ func isRoundHistoryDuplicate(job db.Job, taskReviewIDs map[string]struct{}) bool
 	return parentIsTaskReview
 }
 
-// reviewRoundKey is the ONE ordering key for the review rows of a task, shared by
-// every decision that ranks them: supersession, latest-round selection and
-// eligibility. An engine round orders by its number. A row dispatched by
+// reviewRoundKey is the ONE ordering key for ranking the review rows of a task:
+// latest-round selection and eligibility. Supersession compares two rows with the
+// same precedence in reviewJobSupersedes, which refuses to rank a round against
+// a roundless row. An engine round orders by its number. A row dispatched by
 // `gitmoot agent review <reviewer> --repo <o/r> --pr <N> --head-sha <H>` carries
 // no round and orders by when its verdict was RECORDED -- UpdatedAt, falling back
 // to CreatedAt -- never by dispatch time alone.
