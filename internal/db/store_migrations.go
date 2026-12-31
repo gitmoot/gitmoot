@@ -3858,6 +3858,10 @@ CREATE TABLE board_operations (
 ) WITHOUT ROWID;
 CREATE INDEX idx_board_operations_epoch ON board_operations(epoch);
 	`,
+	// #3469: no checkpoint until this generation has read an evidence cut.
+	`
+ALTER TABLE boards ADD COLUMN evidence_cursor TEXT NOT NULL DEFAULT '';
+	`,
 }
 
 // idxWakeOutboxOpenTerm2913 is the WHERE of the partial idx_wake_outbox_open

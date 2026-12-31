@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -94,10 +93,6 @@ var (
 	boardNextActions = []string{"", "answer", "fix", "install", "merge", "retry", "roll_back", "unblock", "verify", BoardActionAcceptTransfer}
 	boardSourceKinds = []string{"awaited_fact", "check", "directive", "install", "issue", "job", "merge", "message", "note", "pull_request", "review", "rollback", "verification"}
 	boardOutcomes    = []string{"check_passed", "check_failed", "approved", "merged", "installed", "verified", "rolled_back"}
-
-	boardProjectPattern  = regexp.MustCompile(`^[a-z0-9_.-]{1,100}/[a-z0-9_.-]{1,100}$`)
-	boardSourcePattern   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:/#@-]{0,199}$`)
-	boardRevisionPattern = regexp.MustCompile(`^([0-9a-f]{40}|[0-9a-f]{64})$`)
 )
 
 // BoardPolicy is the trusted configuration of one project. The zero value
@@ -216,7 +211,7 @@ type BoardRef struct {
 
 func (r *BoardRef) normalize() error {
 	r.Project = strings.ToLower(strings.TrimSpace(r.Project))
-	if !boardProjectPattern.MatchString(r.Project) || !boardid.Valid(r.Attempt) || r.Epoch < 0 {
+	if !boardid.ValidProject(r.Project) || !boardid.Valid(r.Attempt) || r.Epoch < 0 {
 		return fmt.Errorf("%w: project, attempt or epoch", ErrBoardInvalid)
 	}
 	return nil

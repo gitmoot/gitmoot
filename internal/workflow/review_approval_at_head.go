@@ -41,6 +41,12 @@ type HeadApproval struct {
 // Reviewer independence is not judged here: an in-session change has no
 // implement job to attribute, so that check stays with whoever merges.
 func ReviewApprovalAtHead(jobs []db.Job, repo string, pullRequest int, headSHA, blockingSeverity string) (HeadApproval, error) {
+	return reviewApprovalAtHead(jobs, repo, pullRequest, headSHA, blockingSeverity, nil)
+}
+
+// eligible can narrow which tested approval is cited, never which objections
+// or unfinished reviews count. The merge gate uses every tested approval.
+func reviewApprovalAtHead(jobs []db.Job, repo string, pullRequest int, headSHA, blockingSeverity string, eligible func(taskReview) bool) (HeadApproval, error) {
 	headSHA = strings.TrimSpace(headSHA)
 	selection, err := selectReviewsAtHead(jobs, JobPayload{Repo: repo, PullRequest: pullRequest}, headSHA)
 	if err != nil {
@@ -78,6 +84,9 @@ func ReviewApprovalAtHead(jobs []db.Job, repo string, pullRequest int, headSHA, 
 			if len(review.payload.Result.TestsRun) == 0 {
 				untestedWhy = "tests_run is empty"
 			}
+			continue
+		}
+		if eligible != nil && !eligible(*review) {
 			continue
 		}
 		folded := strings.TrimSpace(review.payload.Result.Decision) != "approved"

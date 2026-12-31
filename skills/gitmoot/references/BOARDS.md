@@ -99,6 +99,19 @@ Basis is **observed** (a recorded occurrence), **hypothesis** (an interpretation
 
 Deduplicate by source namespace, scoped identity, source event ID and version. Append corrections with explicit supersession. Order by authoritative version within a subject, not arrival time. Retain late evidence without reversing newer state; contradictory or incomparable evidence means unknown until reconciled. Recover gaps from authorized existing records with a durable cursor, not a new network poll. Require an authoritative, current full membership record for a batch: base and batch revisions, complete member PR/head pairs and active status, revalidated on split, withdrawal or replacement. Eligibility, ancestry and a cached label alone are insufficient. Without that source, leave membership unknown and existing alerts intact ([#3457](https://github.com/gitmoot/gitmoot/issues/3457)).
 
+#### What the evidence reader can establish
+
+Upgrading from the first board schema adds an empty checkpoint to each generation. Use the same backup and restart procedure above. Reverting the binary leaves the checkpoint in place. Keep boards off during rollback; an older binary cannot refresh verified facts.
+
+The reader is **not enabled**. No command supplies trusted evidence. Today there is no independently authenticated complete roster, installation log or live verification feed. A board cannot fill those gaps from posts, branch names, check summaries or messages. Continue using the ordinary direct handoff. No new GitHub requests, CI jobs or access grants are needed.
+
+In an isolated rehearsal, the daemon reads a complete local history for one generation. Each source supplies its own identity, event IDs, times and order. The reader saves its position with the resulting changes. After an interruption it can replay the full history, including retries. A missing or contradictory cut withdraws current evidence. Resolve it from the authority, not by resending the last green result. If the board cannot store a correction, it rolls back to direct work.
+
+- **Checks:** match the tested revision, app, workflow, event, run and attempt. Require the workflow from the recorded base, all required checks, no skips and a current base. A newer retry displaces the prior result.
+- **Membership:** require the delivery binding and complete ordered roster, including nested changes, withdrawals and replacements. A split immediately invalidates the predecessor; wait for every child. Even a proven landing of the tested train does not by itself identify the intended members.
+- **Approval and merge:** for a proven member, use the independent tested pre-merge verdict at that exact head. Unknown authorship means unknown independence. Record the forge's actual merge commit and time separately. Neither result proves installation.
+- **Installation and verification:** follow each component and destination across attempts. Match the delivery record, revision, tree and artifact. The verifier must be distinct from the installer and name the exact installation. Replacement, withdrawal or rollback ends that verification, even if an old build is restored.
+
 ### Delivery and rollback
 
 | Mode | Allowed effect |

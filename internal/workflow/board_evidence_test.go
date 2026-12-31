@@ -1,0 +1,185 @@
+package workflow
+
+import (
+	"context"
+	"database/sql"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	be "github.com/gitmoot/gitmoot/internal/boardevidence"
+	"github.com/gitmoot/gitmoot/internal/db"
+	"github.com/gitmoot/gitmoot/internal/github"
+)
+
+func TestBoardApprovalRequiresIndependentWholeHead(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		edit func(*db.Job, *JobPayload, *JobPayload)
+		want string
+	}{
+		{"tested", nil, "verdict"},
+		{"self", func(j *db.Job, _, _ *JobPayload) { j.Agent = "author" }, ""},
+		{"other head", func(_ *db.Job, r, _ *JobPayload) { r.HeadSHA = approvalOther }, ""},
+		{"unknown author at head", func(_ *db.Job, _, i *JobPayload) { i.HeadSHA = approvalOther }, ""},
+		{"unrun", func(_ *db.Job, r, _ *JobPayload) { r.Result.TestsRun = []string{"could not run go test ./..."} }, ""},
+		{"part", func(_ *db.Job, r, _ *JobPayload) { r.ReviewPart = "api" }, ""},
+		{"post-merge", func(_ *db.Job, r, _ *JobPayload) { r.PostMergeReview = true }, ""},
+		{"other purpose", func(_ *db.Job, r, _ *JobPayload) { r.ReviewPurpose = "diagnose" }, ""},
+		{"outside claim", func(j *db.Job, _, _ *JobPayload) { j.ExternallyDriven = true }, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			j := db.Job{ID: "verdict", Agent: "tester", Type: "review", State: "succeeded"}
+			i := JobPayload{Repo: "demo/repo", PullRequest: 1, HeadSHA: approvalHead}
+			r := i
+			r.Result = &AgentResult{Decision: "approved", TestsRun: []string{"go test ./internal/db"}}
+			if tc.edit != nil {
+				tc.edit(&j, &r, &i)
+			}
+			var err error
+			if j.Payload, err = marshalPayload(r); err != nil {
+				t.Fatal(err)
+			}
+			payload, err := marshalPayload(i)
+			if err != nil {
+				t.Fatal(err)
+			}
+			jobs := []db.Job{j, {ID: "build", Agent: "author", Type: "implement", State: "succeeded", Payload: payload}}
+			if got := BoardApproval(jobs, "demo/repo", 1, approvalHead, "P2"); got != tc.want {
+				t.Fatalf("approval %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestBoardApprovalIgnoresOutsideRequest(t *testing.T) {
+	payload := func(head string, result *AgentResult) string {
+		t.Helper()
+		raw, err := marshalPayload(JobPayload{Repo: "demo/repo", PullRequest: 1, HeadSHA: head, Result: result})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	jobs := []db.Job{
+		{ID: "outside", Agent: "external", Type: "review", State: "queued", ExternallyDriven: true, Payload: payload(approvalOther, nil)},
+		{ID: "review", Agent: "tester", Type: "review", State: "succeeded", Payload: payload(approvalHead, &AgentResult{Decision: "approved", TestsRun: []string{"go test ./internal/db"}})},
+		{ID: "build", Agent: "author", Type: "implement", State: "succeeded", Payload: payload(approvalHead, nil)},
+	}
+	if got := BoardApproval(jobs, "demo/repo", 1, approvalHead, "P2"); got != "review" {
+		t.Fatalf("unrelated outside request displaced tested approval: %q", got)
+	}
+}
+
+func TestBoardApprovalSelectsIndependentWitness(t *testing.T) {
+	tested := []string{"go test ./internal/db"}
+	rows := []approvalRow{
+		{"build", "author", "succeeded", approvalHead, "", "", nil},
+		{"self", "author", "succeeded", approvalHead, "approved", "", tested},
+		{"independent", "reviewer", "succeeded", approvalHead, "approved", "", tested},
+	}
+	for _, decision := range []string{"approved", "changes_requested"} {
+		rows[1].decision = decision
+		jobs := approvalJobs(t, rows)
+		jobs[0].Type = "implement"
+		want := "independent"
+		if decision == "changes_requested" {
+			want = ""
+		}
+		for range 2 {
+			if got := BoardApproval(jobs, "gitmoot/gitmoot", 7, approvalHead, "P2"); got != want {
+				t.Fatalf("author %s: got witness %q, want %q", decision, got, want)
+			}
+			jobs[1], jobs[2] = jobs[2], jobs[1]
+		}
+	}
+}
+
+func TestBoardEvidenceExactRelease(t *testing.T) {
+	ctx, store := context.Background(), openEngineStore(t)
+	const repo, other, wf = "demo/repo", "demo/other", ".github/workflows/ci.yml"
+	at := time.Now().UTC()
+	store.SetBoardPolicy(func(context.Context, string) (db.BoardPolicy, error) {
+		return db.BoardPolicy{Mode: db.BoardModeShadow, Activation: 1, Attempt: "r1", Owner: "lead", LocalRole: "lead",
+			Members: []string{"lead"}, RosterSource: "opt-in", InScope: func(role string) bool { return role == "lead" }}, nil
+	})
+	p, err := store.AuthenticateLocalBoard(ctx, repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	train, base := strings.Repeat("d", 40), strings.Repeat("a", 40)
+	open := db.BoardOpen{OperationID: "open", Project: repo, Attempt: "r1", Revision: train, AssignmentBlock: "trial",
+		Scopes: []string{"api"}, Members: []db.BoardMemberInput{{Role: "lead", Scopes: []string{"api"}}}, ExpiresAt: at.Add(time.Hour)}
+	b, err := store.OpenBoard(ctx, p, open, at)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := be.Target{Project: repo, Attempt: "r1", Epoch: b.Ref.Epoch, Revision: train}
+	blob := map[string]string{wf: strings.Repeat("e", 40)}
+	run := be.TrainRun{Producer: "ci", Repo: repo, Run: 111, Attempt: 1, Workflow: wf, Event: "push", Head: train,
+		Status: "completed", Conclusion: "failure", CompletedAt: at, Checks: []be.TrainCheck{{Name: "test", AppID: 15368, Head: train, Conclusion: "failure"}}}
+	cut := be.Snapshot{Target: target, Position: 1, Complete: true, Train: be.TrainHistory{
+		Source: be.TrainSource{Delivery: "delivery", Roster: "controller", CI: "ci", Git: "git", MainRef: "refs/heads/main", Workflow: wf,
+			Event: "push", AppID: 15368, Required: []string{"test"}},
+		Bindings: []be.TrainBinding{{Producer: "delivery", ID: "binding", Seq: 1, Target: target, Release: "rel", Train: train}},
+		Snapshots: []be.TrainSnapshot{{Producer: "controller", ID: "roster", Schema: 1, Repo: repo, Release: "rel", Seq: 1, Base: base, Train: train,
+			Members: []be.TrainMember{{PR: 7, Head: approvalHead}}, State: "open", Run: 111, Attempt: 1, At: at}},
+		Runs: []be.TrainRun{run}, Main: []be.TrainMain{{Producer: "git", ID: "tip", Seq: 1, Repo: repo, Ref: "refs/heads/main", Tip: base, At: at}},
+		Bases:   []be.TrainBase{{Producer: "git", Repo: repo, Train: train, Main: 1}},
+		Commits: []be.TrainCommit{{Producer: "git", Commit: base, Workflows: blob}, {Producer: "git", Commit: train, Parents: []string{base, approvalHead}, Workflows: blob}},
+	}}
+	store.SetBoardEvidenceReader(func(context.Context, *sql.Tx, be.Target, int64) (be.Snapshot, error) { return cut, nil }, BoardApproval)
+	now := at.Add(15 * time.Minute)
+	check := func(want ...string) {
+		t.Helper()
+		if complete, err := store.ReconcileBoardEvidence(ctx, b.Ref, now); err != nil || !complete {
+			t.Fatalf("snapshot: complete=%v %v", complete, err)
+		}
+		page, err := store.BoardCurrent(ctx, p, db.BoardRead{Ref: b.Ref}, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for _, c := range page.Items {
+			got = append(got, c.Outcome)
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("current: %v, want %v", got, want)
+		}
+	}
+	check("check_failed")
+	retry := run
+	retry.Attempt, retry.Conclusion, retry.CompletedAt = 2, "success", at.Add(time.Minute)
+	retry.Checks = []be.TrainCheck{{Name: "test", AppID: 15368, Head: train, Conclusion: "success"}}
+	cut.Position, cut.Train.Runs = 2, []be.TrainRun{retry, run, retry}
+	pr := github.PullRequest{Number: 7, State: "closed", Merged: true, HeadSHA: approvalHead, MergeSHA: train, MergedAt: at.Format(time.RFC3339)}
+	cut.Pulls = []be.Pull{{Repo: other, PR: pr}}
+	approve := func(project string) {
+		insertIndependentMergeGateReview(t, store, db.Job{ID: "review-" + project, Agent: "reviewer", Type: "review"},
+			JobPayload{Repo: project, PullRequest: 7, HeadSHA: approvalHead, Result: &AgentResult{Decision: "approved", TestsRun: []string{"go test ./internal/db"}}})
+	}
+	approve(other)
+	check("check_passed")
+	approve(repo)
+	check("check_passed", "approved")
+	cut.Position++
+	cut.Pulls = append(cut.Pulls, be.Pull{Repo: repo, PR: pr})
+	check("check_passed", "approved", "merged")
+	check("check_passed", "approved", "merged")
+	page, err := store.BoardChanges(ctx, p, db.BoardRead{Ref: b.Ref}, now)
+	if err != nil || len(page.Items) != 4 || page.Items[1].Replaces != page.Items[0].EventID || page.Items[0].RetiredBy != page.Items[1].Seq {
+		t.Fatalf("history must contain exactly four linked events: %+v %v", page.Items, err)
+	}
+	cut.Position++
+	cut.Train.Snapshots = nil
+	check("check_passed")
+	open.OperationID, open.Revision, open.ExpectedEpoch = "rebase", approvalOther, b.Ref.Epoch
+	b, err = store.OpenBoard(ctx, p, open, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cut.Position++
+	cut.Target.Revision, cut.Target.Epoch = open.Revision, b.Ref.Epoch
+	check() // the old green retry arrived after the rebase
+}

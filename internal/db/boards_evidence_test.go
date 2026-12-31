@@ -1,0 +1,247 @@
+package db
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	be "github.com/gitmoot/gitmoot/internal/boardevidence"
+)
+
+func boardInstallCut(ref BoardRef) be.Snapshot {
+	target := be.Target{Project: ref.Project, Attempt: ref.Attempt, Epoch: ref.Epoch, Revision: boardTestRevision}
+	base := be.InstallReceipt{Producer: "installer", Repo: ref.Project, Component: "web", Destination: "test", ID: "first", Seq: 1,
+		Release: "other", Attempt: "build1", Kind: "installed", Revision: strings.Repeat("b", 40), Tree: strings.Repeat("c", 40),
+		Artifact: "sha256:" + strings.Repeat("d", 64), At: boardTestNow}
+	installed := base
+	installed.ID, installed.Seq, installed.Replaces, installed.Release, installed.Attempt = "second", 2, base.ID, "release", "build2"
+	installed.Revision, installed.Tree, installed.At = target.Revision, strings.Repeat("e", 40), base.At.Add(time.Minute)
+	verified := installed
+	verified.Producer, verified.ID, verified.Seq, verified.Kind = "tester", "proof", 1, "verified"
+	verified.Replaces, verified.Verifies, verified.At = "", installed.ID, installed.At.Add(time.Minute)
+	return be.Snapshot{Target: target, Position: 2, Complete: true, Install: be.InstallHistory{
+		Release:   be.InstallRelease{Target: target, Repo: ref.Project, Release: installed.Release, Tree: installed.Tree, Attempts: []string{installed.Attempt}},
+		Installer: base.Producer, Verifier: verified.Producer, Installations: []be.InstallReceipt{base, installed}, Verifications: []be.InstallReceipt{verified}}}
+}
+
+func TestBoardEvidenceReplayAfterDowntime(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "board.db")
+	f := openBoardFixture(t, path)
+	ref := f.open(0).Ref
+	cut := boardInstallCut(ref)
+	var readErr error
+	var position int64
+	read := func(_ context.Context, _ *sql.Tx, target be.Target, after int64) (be.Snapshot, error) {
+		position = after
+		return cut, readErr
+	}
+	f.s.SetBoardEvidenceReader(read, nil)
+	now := boardTestNow.Add(time.Hour)
+	check := func(wantComplete bool, want ...string) {
+		t.Helper()
+		complete, err := f.s.ReconcileBoardEvidence(ctx, ref, now)
+		if err != nil || complete != wantComplete {
+			t.Fatalf("complete %t, %v; want %t", complete, err, wantComplete)
+		}
+		page, err := f.s.BoardCurrent(ctx, f.as("lead"), BoardRead{Ref: ref}, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for _, c := range page.Items {
+			if c.Basis == BoardBasisVerified {
+				got = append(got, c.Outcome)
+			}
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("position %d current %v want %v", position, got, want)
+		}
+	}
+	check(true, "installed", "verified")
+	if err := f.s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened := openBoardFixture(t, path)
+	reopened.ops = f.ops
+	f = reopened
+	f.s.SetBoardEvidenceReader(read, nil)
+	cut.Position, cut.Complete = 4, false
+	f.maintain(now)
+	if position != 2 || f.text(`SELECT COUNT(*) FROM board_changes WHERE retired_seq=0`) != "0" {
+		t.Fatal("restart lost the cursor or a gap left success current")
+	}
+	cut.Position, cut.Complete = 3, true
+	check(false)
+	cut.Position = 4
+	check(true, "installed", "verified")
+	readErr = errors.New("reader unavailable")
+	check(false)
+	readErr = nil
+	check(true, "installed", "verified")
+	rollback := cut.Install.Installations[0]
+	rollback.Kind, rollback.ID, rollback.Seq, rollback.Attempt = "rolled_back", "rollback", 3, "build3"
+	rollback.Restores, rollback.Replaces, rollback.At = "first", "second", boardTestNow.Add(3*time.Minute)
+	cut.Install.Installations = append(cut.Install.Installations, rollback)
+	check(false) // changed contents at position 4
+	cut.Position++
+	check(true, "rolled_back")
+	check(true, "rolled_back")
+	history, err := f.s.BoardChanges(ctx, f.as("lead"), BoardRead{Ref: ref}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var seen []string
+	for _, c := range history.Items {
+		if c.Basis == BoardBasisVerified {
+			seen = append(seen, c.SourceID)
+			if c.OccurredAt.IsZero() || !c.OccurredAt.Before(c.ObservedAt) || !c.ObservedAt.Equal(now) {
+				t.Fatalf("lost the two clocks: %+v", c)
+			}
+		}
+	}
+	if !slices.Equal(seen, []string{"second", "proof", "rollback"}) {
+		t.Fatalf("duplicated or dropped source events: %v", seen)
+	}
+	newRef := f.open(ref.Epoch).Ref
+	_, err = f.s.ReconcileBoardEvidence(ctx, ref, now)
+	wantBoardErr(t, "delayed old generation", err, ErrBoardStale)
+	ref = newRef
+	check(false)
+	f.policy.Mode = BoardModeOff
+	_, err = f.s.ReconcileBoardEvidence(ctx, ref, now)
+	wantBoardErr(t, "off", err, ErrBoardUnavailable)
+}
+
+func TestBoardEvidenceMaintenanceLoss(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "evidence.db")
+	f := openBoardFixture(t, path)
+	ref := f.open(0).Ref
+	cut := boardInstallCut(ref)
+	f.s.SetBoardEvidenceReader(func(context.Context, *sql.Tx, be.Target, int64) (be.Snapshot, error) {
+		return cut, nil
+	}, nil)
+	now := boardTestNow.Add(time.Hour)
+	f.maintain(now)
+	if f.text(`SELECT COUNT(*) FROM board_changes WHERE basis='verified' AND retired_seq=0`) != "2" {
+		t.Fatal("installation and verification not projected")
+	}
+	if err := f.s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f = openBoardFixture(t, path)
+	f.maintain(now)
+	page, err := f.s.BoardCurrent(context.Background(), f.as("lead"), BoardRead{Ref: ref}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range page.Items {
+		if c.Basis == BoardBasisVerified {
+			t.Fatalf("reader disappeared but %s remained current", c.Outcome)
+		}
+	}
+	if f.text(`SELECT COUNT(*) FROM board_changes WHERE basis='verified'`) != "2" {
+		t.Fatal("reader loss erased history")
+	}
+}
+
+// A full board has no sequence left to withdraw its evidence with. It rolls
+// back, and its owner must find the old success in the history only.
+func TestBoardCapacityRollbackLeavesNoCurrentEvidence(t *testing.T) {
+	ctx := context.Background()
+	now := boardTestNow.Add(time.Hour)
+	for name, reconcile := range map[string]func(*boardFixture, BoardRef){
+		"maintenance": func(f *boardFixture, _ BoardRef) {
+			if got := f.maintain(now); got.RolledBack != 1 {
+				f.t.Fatalf("capacity rollback not reported: %+v", got)
+			}
+			if got := f.maintain(now); got.RolledBack != 0 {
+				f.t.Fatalf("one rollback reported twice: %+v", got)
+			}
+		},
+		"event": func(f *boardFixture, ref BoardRef) {
+			if complete, err := f.s.ReconcileBoardEvidence(ctx, ref, now); err != nil || complete {
+				f.t.Fatalf("reconcile on a full board = %t, %v", complete, err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newBoardFixture(t)
+			ref := f.open(0).Ref
+			question := f.question("ann", "bob", ref)
+			cut := boardInstallCut(ref)
+			f.s.SetBoardEvidenceReader(func(context.Context, *sql.Tx, be.Target, int64) (be.Snapshot, error) {
+				return cut, nil
+			}, nil)
+			if complete, err := f.s.ReconcileBoardEvidence(ctx, ref, now); err != nil || !complete {
+				t.Fatalf("project installation = %t, %v", complete, err)
+			}
+			f.exec(`UPDATE boards SET last_seq=? WHERE epoch=?`, boardMaxChanges, ref.Epoch)
+			cut.Complete = false
+			reconcile(f, ref)
+
+			check := func(when string) {
+				t.Helper()
+				page, err := f.s.BoardCurrent(ctx, f.as("lead"), BoardRead{Ref: ref}, now)
+				if err != nil {
+					t.Fatalf("%s: %v", when, err)
+				}
+				// Unanswered work stays owed; only the evidence is withdrawn.
+				if page.State != BoardStateRolledBack || len(page.Items) != 1 || page.Items[0].EventID != question.EventID {
+					t.Fatalf("%s: state %s with current items %+v, want only the question", when, page.State, page.Items)
+				}
+				history, err := f.s.BoardChanges(ctx, f.as("lead"), BoardRead{Ref: ref}, now)
+				if err != nil {
+					t.Fatalf("%s: %v", when, err)
+				}
+				var outcomes []string
+				for _, c := range history.Items {
+					if c.Basis != BoardBasisVerified {
+						continue
+					}
+					outcomes = append(outcomes, c.Outcome)
+					if c.RetiredBy == 0 {
+						t.Fatalf("%s: the history presents %s as current", when, c.Outcome)
+					}
+				}
+				if !slices.Equal(outcomes, []string{"installed", "verified"}) {
+					t.Fatalf("%s: verified history %v", when, outcomes)
+				}
+			}
+			check("after the rollback")
+			f.open(ref.Epoch)
+			check("after a replacement")
+		})
+	}
+}
+
+func TestBoardEvidenceCorrectionIsAtomic(t *testing.T) {
+	ctx := context.Background()
+	f := newBoardFixture(t)
+	ref := f.open(0).Ref
+	cut := boardInstallCut(ref)
+	var after int64
+	f.s.SetBoardEvidenceReader(func(_ context.Context, _ *sql.Tx, _ be.Target, cursor int64) (be.Snapshot, error) {
+		after = cursor
+		return cut, nil
+	}, nil)
+	f.exec(`CREATE TRIGGER reject_cursor BEFORE UPDATE OF evidence_cursor ON boards BEGIN SELECT RAISE(ABORT,'disk fault'); END`)
+	now := boardTestNow.Add(time.Hour)
+	if ok, err := f.s.ReconcileBoardEvidence(ctx, ref, now); err == nil || ok || f.text(`SELECT COUNT(*) FROM board_changes`) != "0" {
+		t.Fatal("a failed commit exposed a partial installation")
+	}
+	f.exec(`DROP TRIGGER reject_cursor`)
+	if ok, err := f.s.ReconcileBoardEvidence(ctx, ref, now); err != nil || !ok || after != 0 {
+		t.Fatalf("retry skipped rolled-back evidence: %d %v %v", after, ok, err)
+	}
+	cut.Position++
+	cut.Install.Verifications[0].At = now
+	if ok, err := f.s.ReconcileBoardEvidence(ctx, ref, now); err != nil || ok || f.text(`SELECT COUNT(*) FROM board_changes WHERE retired_seq=0`) != "0" {
+		t.Fatalf("mutated receipt retained readiness: %v %v", ok, err)
+	}
+}
