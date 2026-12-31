@@ -501,6 +501,8 @@ func resolveRegisteredRepoRecordWithRunner(ctx context.Context, store *db.Store,
 	return resolved, healed, err
 }
 
+var errEmptyRegisteredCheckout = errors.New("registered checkout is empty")
+
 func resolveRegisteredRepoRecordWithRunnerAndDefaultSource(ctx context.Context, store *db.Store, repo github.Repository, existing db.Repo, runner subprocess.Runner) (db.Repo, bool, bool, error) {
 	checkout := strings.TrimSpace(existing.CheckoutPath)
 	var checkoutErr error
@@ -530,7 +532,7 @@ func resolveRegisteredRepoRecordWithRunnerAndDefaultSource(ctx context.Context, 
 		}
 		checkoutErr = err
 	} else {
-		checkoutErr = errors.New("registered checkout is empty")
+		checkoutErr = errEmptyRegisteredCheckout
 	}
 
 	primary := strings.TrimSpace(existing.PrimaryCheckoutPath)

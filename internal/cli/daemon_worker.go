@@ -3584,6 +3584,14 @@ func (w jobWorker) recordAdvanceRetryOnce(ctx context.Context, jobID, message st
 	return w.Store.AddJobEvent(ctx, db.JobEvent{JobID: jobID, Kind: "advance_retry", Message: message})
 }
 
+func advancePreflightError(err error) string {
+	message := "post-delivery workflow retry preflight failed: " + err.Error()
+	if errors.Is(err, errEmptyRegisteredCheckout) {
+		return workflow.EmptyCheckoutRetryPrefix + message
+	}
+	return message
+}
+
 func (w jobWorker) advanceJob(ctx context.Context, job db.Job) error {
 	payload, err := daemonJobPayload(job)
 	if err != nil {
@@ -3604,7 +3612,7 @@ func (w jobWorker) advanceJob(ctx context.Context, job db.Job) error {
 	}
 	checkout, err := w.checkoutForPostDeliveryAdvance(ctx, job, payload, agent, jobRunner)
 	if err != nil {
-		return w.recordAdvanceRetryOnce(ctx, job.ID, "post-delivery workflow retry preflight failed: "+err.Error())
+		return w.recordAdvanceRetryOnce(ctx, job.ID, advancePreflightError(err))
 	}
 	engine := w.workflowForJob(checkout, jobRunner)
 	if err := engine.AdvanceJob(ctx, job.ID); err != nil {

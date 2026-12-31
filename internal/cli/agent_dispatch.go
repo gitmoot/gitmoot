@@ -1629,6 +1629,14 @@ func prepareLocalReviewTask(ctx context.Context, store *db.Store, repo github.Re
 	}
 	if strings.TrimSpace(request.Branch) != "" {
 		if task, err := store.GetTaskByRepoBranch(ctx, repo.FullName(), request.Branch); err == nil {
+			// A reused branch does not transfer a review record to another PR.
+			// Leave its owner alone and dispatch under the new PR's own pin.
+			if n, pinned := workflow.ReviewRecordPRNumber(task.ID); pinned && task.GoalID == workflow.LocalReviewGoalID && n != int64(request.PullRequest) {
+				if request.TaskID == task.ID {
+					request.TaskID = ""
+				}
+				return preparePinnedReviewTask(ctx, store, repo, request)
+			}
 			if workflow.IsDisposedTaskState(task.State) {
 				// #2277: an operator-created successor carries the work on.
 				task, err = liveReviewTaskSuccessor(ctx, store, task.ID)
@@ -1673,6 +1681,10 @@ func prepareLocalReviewTask(ctx context.Context, store *db.Store, repo github.Re
 			return localAgentDispatchRequest{}, err
 		}
 	}
+	return preparePinnedReviewTask(ctx, store, repo, request)
+}
+
+func preparePinnedReviewTask(ctx context.Context, store *db.Store, repo github.Repository, request localAgentDispatchRequest) (localAgentDispatchRequest, error) {
 	taskID := strings.TrimSpace(request.TaskID)
 	if taskID == "" {
 		taskID = fmt.Sprintf("review-pr-%d-%s", request.PullRequest, shortHash(repo.FullName()))
@@ -1709,10 +1721,20 @@ func prepareLocalReviewTask(ctx context.Context, store *db.Store, repo github.Re
 	// request is still admitted, but the record names one PR that never reopens,
 	// so writing reviewing over it would put it back in the external-merge
 	// reconcile's candidate set for good.
-	updated, err := store.UpsertTaskUnlessStates(ctx, task, []string{
+	preserve := []string{
 		string(workflow.TaskDismissed), string(workflow.TaskSuperseded), string(workflow.TaskStranded),
 		string(workflow.TaskChangesRequested), string(workflow.TaskMerged),
-	})
+	}
+	if _, pinned := workflow.ReviewRecordPRNumber(task.ID); pinned && task.GoalID == workflow.LocalReviewGoalID {
+		record, err := store.GetRepo(ctx, repo.FullName())
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return localAgentDispatchRequest{}, err
+		}
+		if err == nil && record.CheckoutPath == "" && record.PrimaryCheckoutPath == "" {
+			preserve = append(preserve, string(workflow.TaskBlocked))
+		}
+	}
+	updated, err := store.UpsertTaskUnlessStates(ctx, task, preserve)
 	if err != nil {
 		return localAgentDispatchRequest{}, err
 	}
@@ -1721,7 +1743,8 @@ func prepareLocalReviewTask(ctx context.Context, store *db.Store, repo github.Re
 		if loadErr != nil {
 			return localAgentDispatchRequest{}, loadErr
 		}
-		if existing.State != string(workflow.TaskChangesRequested) && existing.State != string(workflow.TaskMerged) {
+		// Dispatch is not evidence that a previous block has been answered.
+		if existing.State != string(workflow.TaskChangesRequested) && existing.State != string(workflow.TaskMerged) && existing.State != string(workflow.TaskBlocked) {
 			return localAgentDispatchRequest{}, disposedReviewTaskError(existing)
 		}
 		task.GoalID = firstNonEmpty(existing.GoalID, task.GoalID)

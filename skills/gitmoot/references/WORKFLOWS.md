@@ -659,6 +659,14 @@ a comment or another table never turns it off.
    closed on purpose leaves its task blocked but silent; retire the task with
    `gitmoot pr dismiss <pr> --reason TEXT`.
 
+   Review-only records are different. Even without a checkout the daemon checks
+   the specific pull requests under review on the repository's normal schedule.
+   A confirmed merge ends the record. Closing without merging retires it; a
+   review request after reopening starts a successor. A newer tested approval
+   on the current head can clear an earlier reviewer block and leave the pull
+   request waiting for a human. It never authorizes a merge. Missing or
+   inaccessible pull requests stay unresolved.
+
 ## A review with no model, on a throwaway home
 
 To check the flow without spending a model, register a `shell` reviewer whose
