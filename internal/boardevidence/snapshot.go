@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/gitmoot/gitmoot/internal/boardid"
@@ -33,9 +34,11 @@ type Pull struct {
 // Facts exposes no PR result without a current authoritative roster. A merge
 // identifies the PR head and the actual resulting commit, never a synthetic
 // test merge. The GitHub response is not a source of installation evidence.
-func (s Snapshot) Facts() ([]Fact, map[int]string) {
+// The last map distinguishes no merge assertion from an inconsistent one
+// (present with a zero Fact), which cannot establish a pre-merge boundary.
+func (s Snapshot) Facts() ([]Fact, map[int]string, map[int]Fact) {
 	if !s.Complete || s.Position < 1 || s.Target.Epoch < 1 {
-		return nil, nil
+		return nil, nil, nil
 	}
 	facts, members := TrainFacts(s.Target, s.Train)
 	facts = append(facts, InstallFacts(s.Target, s.Install)...)
@@ -43,12 +46,12 @@ func (s Snapshot) Facts() ([]Fact, map[int]string) {
 	for _, p := range s.Pulls {
 		pr := p.PR
 		n := int(pr.Number)
-		if p.Repo != s.Target.Project || members[n] == "" {
+		if !strings.EqualFold(p.Repo, s.Target.Project) || members[n] == "" || pr.HeadSHA != members[n] || !pr.Merged {
 			continue
 		}
 		at, err := time.Parse(time.RFC3339Nano, pr.MergedAt)
 		var f Fact
-		if err == nil && !at.IsZero() && pr.Merged && pr.State == "closed" && pr.HeadSHA == members[n] && boardid.ValidRevision(pr.MergeSHA) {
+		if err == nil && !at.IsZero() && pr.State == "closed" && boardid.ValidRevision(pr.MergeSHA) {
 			f = Fact{SourceKind: "merge", SourceID: fmt.Sprintf("pull/%d/merge/%s", n, pr.MergeSHA),
 				SourceVersion: 1, Subject: fmt.Sprintf("pr:%d:%s:merge", n, pr.HeadSHA), Outcome: "merged", OccurredAt: at.UTC()}
 		}
@@ -62,5 +65,5 @@ func (s Snapshot) Facts() ([]Fact, map[int]string) {
 			facts = append(facts, f)
 		}
 	}
-	return facts, members
+	return facts, members, merged
 }

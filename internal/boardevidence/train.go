@@ -427,9 +427,12 @@ func normalTrainRun(r TrainRun) TrainRun {
 	return r
 }
 
-func trainWalk(edges map[string][]string, from string) map[string]bool {
-	seen := map[string]bool{from: true}
-	for todo := []string{from}; len(todo) > 0; {
+func trainWalk(edges map[string][]string, from ...string) map[string]bool {
+	seen := map[string]bool{}
+	for _, commit := range from {
+		seen[commit] = true
+	}
+	for todo := slices.Clone(from); len(todo) > 0; {
 		commit := todo[len(todo)-1]
 		todo = todo[:len(todo)-1]
 		for _, next := range edges[commit] {
@@ -444,41 +447,54 @@ func trainWalk(edges map[string][]string, from string) map[string]bool {
 
 // within reports whether Git proves that commit is in the history of from.
 func (v *trainView) within(commit, from string) bool {
-	if commit == "" || from == "" {
-		return false
-	}
+	return commit != "" && from != "" && v.history(from)[commit]
+}
+
+// history returns from and every commit that Git shows below it.
+func (v *trainView) history(from string) map[string]bool {
 	reached, seen := v.ancestors[from]
 	if !seen {
 		reached = trainWalk(v.parents, from)
 		v.ancestors[from] = reached
 	}
-	return reached[commit]
+	return reached
 }
 
-// without reports whether Git proves that commit is not in the history of from.
-// Every commit there must be known, except below base: commit is not in the
-// history of base, or it does not matter there.
-func (v *trainView) without(commit, from, base string) bool {
-	if commit == "" || from == "" || v.within(commit, from) {
-		return false
-	}
-	for reached := range v.ancestors[from] {
-		if _, known := v.parents[reached]; !known && !v.within(reached, base) {
-			return false
+// gaps returns the commits in the history of from, but not in that of base,
+// whose parents are unknown. Any other commit could be hidden below them.
+func (v *trainView) gaps(from, base string) (unknown []string) {
+	for commit := range v.history(from) {
+		if _, known := v.parents[commit]; !known && !v.within(commit, base) {
+			unknown = append(unknown, commit)
 		}
 	}
-	return true
+	return unknown
+}
+
+// obscured returns the commits that may hold the train without Git showing it,
+// because the parents of a commit in their history are unknown. A gap in the
+// train's own history does not count: it is older than the train.
+func (v *trainView) obscured(train string) map[string]bool {
+	var unknown []string
+	for commit := range v.children {
+		if _, known := v.parents[commit]; !known && !v.within(commit, train) {
+			unknown = append(unknown, commit)
+		}
+	}
+	return trainWalk(v.children, unknown...)
 }
 
 // landing finds the updates that brought the train into main. The last one is
 // current while every later update is known and holds the train: a gap or a
 // contradiction may hide its removal. For the same reason an update is a landing
-// only if Git proves that the one before it did not hold the train.
+// only if Git proves that the one before it did not hold the train. The number
+// of walks through the commits does not depend on the number of updates.
 func (v *trainView) landing(train string) trainLanding {
 	if l, seen := v.landings[train]; seen {
 		return l
 	}
 	holds := trainWalk(v.children, train)
+	var obscured map[string]bool
 	l := trainLanding{current: -1}
 	for i, e := range v.main {
 		follows := i > 0 && v.main[i-1].ok && e.seq == v.main[i-1].seq+1
@@ -486,11 +502,22 @@ func (v *trainView) landing(train string) trainLanding {
 			l.current, l.tested = -1, false
 			continue
 		}
-		// A train is not in its own history, so that need not be known.
-		if prev := v.main[i-1].record.Tip; v.without(train, prev, train) {
-			l.updates = append(l.updates, i)
-			l.current, l.tested = i, v.within(prev, train)
+		prev := v.main[i-1].record.Tip
+		if holds[prev] {
+			continue
 		}
+		// A commit inside the train is older and cannot hold it.
+		inside := v.within(prev, train)
+		if !inside {
+			if obscured == nil {
+				obscured = v.obscured(train)
+			}
+			if _, known := v.parents[prev]; !known || obscured[prev] {
+				continue
+			}
+		}
+		l.updates = append(l.updates, i)
+		l.current, l.tested = i, inside
 	}
 	v.landings[train] = l
 	return l
@@ -703,8 +730,9 @@ func validTrainSnapshot(s TrainSnapshot) bool {
 }
 
 // trainSplitState describes one split by the latest roster of each train.
-// children counts the trains whose known roster carries it; an older roster does
-// not show that they still do. It is broken if the rosters disagree about it.
+// children counts the open, unreplaced trains whose known roster carries it; an
+// older roster does not show that they still do. It is broken if the rosters
+// disagree about it.
 type trainSplitState struct {
 	of       int
 	replaces []string
@@ -766,7 +794,7 @@ func newTrainRoster(v *trainView, release string) *trainRoster {
 		if split.of != s.Split.Of || !slices.Equal(split.replaces, s.Replaces) {
 			split.broken = true
 		}
-		if e.seq >= r.settled {
+		if e.seq >= r.settled && s.State == "open" && !v.replaced[s.Train] {
 			split.children++
 		}
 	}
@@ -835,11 +863,29 @@ func (r *trainRoster) membersHold(v *trainView, s TrainSnapshot) bool {
 			return false
 		}
 	}
+	var gaps []string
+	if len(s.Withdrawn) > 0 {
+		gaps = v.gaps(s.Train, s.Base)
+	}
 	for _, w := range s.Withdrawn {
-		// Git must prove that the train no longer ships what was withdrawn, except
-		// that a newer head may build on it. A train does not ship its base.
-		if _, newer := heads[w.PR]; !newer && !v.without(w.Head, s.Train, s.Base) {
-			return false
+		// Git must prove that the train ships a withdrawn head only if the pull
+		// request is listed again with a head that builds on it. A train does not
+		// ship its base.
+		if v.within(w.Head, s.Base) {
+			continue
+		}
+		relisted := heads[w.PR]
+		if v.within(w.Head, s.Train) {
+			if !v.within(w.Head, relisted) {
+				return false
+			}
+			continue
+		}
+		// What a gap below the relisted head hides, that head builds on.
+		for _, gap := range gaps {
+			if !v.within(gap, relisted) {
+				return false
+			}
 		}
 	}
 	for train, other := range r.latest {

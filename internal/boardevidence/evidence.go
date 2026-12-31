@@ -22,6 +22,7 @@ type Fact struct {
 	SourceVersion        int64
 	Subject, Outcome     string
 	OccurredAt           time.Time
+	ReceiptDigest        string `json:",omitempty"` // immutable payload, independent of current status
 	Historical           bool
 }
 

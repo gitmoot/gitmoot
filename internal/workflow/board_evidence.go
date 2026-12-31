@@ -11,18 +11,24 @@ import (
 // without recorded authorship cannot prove an independent review.
 func BoardApproval(jobs []db.Job, repo string, pr int, head, severity string) string {
 	current := JobPayload{Repo: repo, PullRequest: pr}
-	impl := collectGateImplementerAttribution(jobs, current, nil)
-	if len(impl.agents) == 0 || impl.sawMalformedPayload || impl.sawEmptyAgent {
-		return ""
-	}
-	var reviews []db.Job
+	var implementations, reviews []db.Job
 	implemented := false
 	for _, job := range jobs {
 		p, err := DecodeJobPayload(job)
-		if err != nil || p.Repo != repo || p.PullRequest != pr {
+		if err != nil || !strings.EqualFold(p.Repo, repo) || p.PullRequest != pr {
 			return ""
 		}
+		// The gate correlates literal names. Canonicalize only the private
+		// projection, never the recorded payload or the gate's own inputs.
+		if p.Repo != repo {
+			p.Repo = repo
+			job.Payload, err = marshalPayload(p)
+			if err != nil {
+				return ""
+			}
+		}
 		if job.Type == "implement" {
+			implementations = append(implementations, job)
 			if p.HeadSHA == head && job.State == string(JobSucceeded) && !job.RootKilled {
 				implemented = true
 			}
@@ -43,6 +49,10 @@ func BoardApproval(jobs []db.Job, repo string, pr int, head, severity string) st
 		}
 	}
 	if !implemented {
+		return ""
+	}
+	impl := collectGateImplementerAttribution(implementations, current, nil)
+	if len(impl.agents) == 0 || impl.sawMalformedPayload || impl.sawEmptyAgent {
 		return ""
 	}
 	independent := func(review taskReview) bool {

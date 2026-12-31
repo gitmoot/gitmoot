@@ -112,6 +112,12 @@ func TestBoardInstallFactsFollowTheDestination(t *testing.T) {
 		"restored and verified again": {[]InstallReceipt{new1, other2, restored},
 			[]InstallReceipt{verify(new1), installTestVerification("verified", 2, restored)},
 			[]string{firstOnce, "deploy:web@d1 e3 3 install/installed", verifiedOnce, "verify:web@d1 v2 2 verification/verified"}},
+		"restored through an earlier rollback": {[]InstallReceipt{new1, other2, restored, installTestEvent("installed", 4, "r0"),
+			installTestRollback(5, "e3", "r1")}, nil,
+			[]string{firstOnce, "deploy:web@d1 e3 3 install/installed old", "deploy:web@d1 e5 5 install/installed"}},
+		"restored after a withdrawal": {[]InstallReceipt{new1, other2, installTestEvent("withdrawn", 3, "r0"),
+			installTestRollback(4, "e1", "r1")}, nil,
+			[]string{firstOnce, "deploy:web@d1 e4 4 install/installed"}},
 		"rolled back to an earlier build of the target": {[]InstallReceipt{new1, rebuilt, restored}, []InstallReceipt{verify(restored)},
 			[]string{firstOnce, installedOnce, "deploy:web@d1 e3 3 rollback/rolled_back"}},
 		"rollback content differs from what it restores": {[]InstallReceipt{new1, other2, installTestEdit(restored, func(r *InstallReceipt) {
@@ -223,6 +229,92 @@ func TestBoardInstallFactsVerifierGapAheadOfInstaller(t *testing.T) {
 	}
 }
 
+// A verifier receipt that lacks part of its slot still contradicts the installer
+// log if the event it names is known to be somewhere else.
+func TestBoardInstallFactsVerifierPartialSlot(t *testing.T) {
+	at := func(component, destination string) InstallReceipt {
+		return installTestEdit(installTestEvent("installed", 1, "r1"), func(r *InstallReceipt) {
+			r.ID, r.Component, r.Destination = component+"-"+destination, component, destination
+		})
+	}
+	shared := func(r InstallReceipt) InstallReceipt {
+		return installTestEdit(r, func(r *InstallReceipt) { r.ID = "shared" })
+	}
+	everywhere := []InstallReceipt{at("web", "d1"), at("web", "d2"), at("db", "d1"), at("db", "d2")}
+	for name, tc := range map[string]struct {
+		installations          []InstallReceipt
+		component, destination string
+		verifies               string
+		want                   []string // slots with a current installation
+	}{
+		"event of another component, no destination":       {everywhere, "web", "", "db-d2", []string{"db@d1", "db@d2"}},
+		"event of another component, unusable destination": {everywhere, "web", "d 1", "db-d2", []string{"db@d1", "db@d2"}},
+		"event of another destination, no component":       {everywhere, "", "d1", "db-d2", []string{"db@d2", "web@d2"}},
+
+		// Controls.
+		"event of the same component":   {everywhere, "web", "", "web-d2", []string{"db@d1", "db@d2", "web@d1", "web@d2"}},
+		"event of the same destination": {everywhere, "", "d1", "db-d1", []string{"db@d1", "db@d2", "web@d1", "web@d2"}},
+		"known event, no slot":          {everywhere, "", "", "db-d2", []string{"db@d1", "db@d2", "web@d1", "web@d2"}},
+		"missing event":                 {everywhere, "web", "", "web-d3", nil},
+		"one ID in two slots, one of which matches": {[]InstallReceipt{at("web", "d1"), shared(at("web", "d2")), shared(at("db", "d2"))},
+			"web", "", "shared", []string{"web@d1"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			v := installTestEdit(installTestVerification("verified", 1, at("web", "d1")), func(r *InstallReceipt) {
+				r.Component, r.Destination, r.Verifies = tc.component, tc.destination, tc.verifies
+			})
+			reversed := slices.Clone(tc.installations)
+			slices.Reverse(reversed)
+			for _, installations := range [][]InstallReceipt{tc.installations, reversed} {
+				var got []string
+				for _, f := range InstallFacts(installTestTarget, installTestHistory(installations, []InstallReceipt{v})) {
+					if !f.Historical {
+						got = append(got, strings.TrimPrefix(f.Subject, "deploy:"))
+					}
+				}
+				if !slices.Equal(got, tc.want) {
+					t.Fatalf("current installations: got %q, want %q", got, tc.want)
+				}
+			}
+		})
+	}
+}
+
+// Whoever compares facts must see that a receipt changed under the same event
+// ID, even where the outcome is the same.
+func TestBoardInstallFactsShowChangedReceipts(t *testing.T) {
+	facts := func(edit func(*InstallReceipt)) []Fact {
+		install := installTestEvent("installed", 1, "r1")
+		verification := installTestVerification("verified", 1, install)
+		edit(&install)
+		edit(&verification)
+		return InstallFacts(installTestTarget, installTestHistory([]InstallReceipt{install}, []InstallReceipt{verification}))
+	}
+	original := facts(func(*InstallReceipt) {})
+	for name, tc := range map[string]struct {
+		edit func(*InstallReceipt)
+		same bool
+	}{
+		"another artifact": {func(r *InstallReceipt) { r.Artifact = "sha256:" + strings.Repeat("2", 64) }, false},
+		"another attempt":  {func(r *InstallReceipt) { r.Attempt = "a2" }, false},
+		"same time in another zone": {func(r *InstallReceipt) {
+			r.At = r.At.In(time.FixedZone("demo", 3600))
+		}, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := facts(tc.edit)
+			if !slices.Equal(installTestLines(got), installTestLines(original)) || len(got) != 2 {
+				t.Fatalf("got %+v\nwant the outcomes of %+v", got, original)
+			}
+			for i := range got {
+				if (got[i] == original[i]) != tc.same {
+					t.Errorf("%s: equal facts = %t, want %t", got[i].Subject, !tc.same, tc.same)
+				}
+			}
+		})
+	}
+}
+
 func TestBoardInstallFactsRequireTheExactTuple(t *testing.T) {
 	install := installTestEvent("installed", 1, "r1")
 	verification := installTestVerification("verified", 1, install)
@@ -265,7 +357,12 @@ func TestBoardInstallFactsRequireTheExactTuple(t *testing.T) {
 			h := installTestHistory(nil, nil)
 			tc.edit(&h, &i, &v)
 			h.Installations, h.Verifications = []InstallReceipt{i}, []InstallReceipt{v}
-			if got := InstallFacts(installTestTarget, h); !slices.Equal(got, tc.want) {
+			var got []Fact // without the identity of the receipt's content
+			for _, f := range InstallFacts(installTestTarget, h) {
+				got = append(got, Fact{SourceKind: f.SourceKind, SourceID: f.SourceID, SourceVersion: f.SourceVersion,
+					Subject: f.Subject, Outcome: f.Outcome, OccurredAt: f.OccurredAt, Historical: f.Historical})
+			}
+			if !slices.Equal(got, tc.want) {
 				t.Fatalf("got %+v\nwant %+v", got, tc.want)
 			}
 		})

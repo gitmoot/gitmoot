@@ -22,13 +22,22 @@ var errBoardEvidenceConflict = errors.New("inconsistent evidence")
 var errBoardEvidenceFull = errors.New("evidence capacity exceeded")
 
 func applyBoardFactsTx(ctx context.Context, a *boardAccess, facts []boardevidence.Fact) error {
-	known, err := queryBoardChanges(ctx, a.tx, a.now, `c.epoch=? AND c.basis='verified' ORDER BY c.seq`, a.board.Epoch)
+	known, err := queryBoardChanges(ctx, a.tx, a.now, `c.epoch=? AND (c.basis='verified' OR c.restored_from>0) ORDER BY c.seq`, a.board.Epoch)
 	if err != nil {
 		return err
 	}
 	index := make(map[boardFactKey]BoardChange, len(known))
 	current := map[string]BoardChange{}
+	// Installer and verifier logs have independent ID namespaces.
+	type receiptKey struct {
+		verifier bool
+		id       string
+	}
+	receipts := map[receiptKey]string{}
 	for _, c := range known {
+		if c.receiptDigest != "" {
+			receipts[receiptKey{c.SourceKind == "verification", c.SourceID}] = c.receiptDigest
+		}
 		index[boardFactKey{c.SourceKind, c.SourceID, c.Subject, c.SourceVersion}] = c
 		if c.RetiredBy == 0 {
 			current[c.Subject] = c
@@ -40,6 +49,13 @@ func applyBoardFactsTx(ctx context.Context, a *boardAccess, facts []boardevidenc
 	for _, f := range facts {
 		k := boardFactKey{f.SourceKind, f.SourceID, f.Subject, f.SourceVersion}
 		old, exists := index[k]
+		if f.ReceiptDigest != "" {
+			key := receiptKey{f.SourceKind == "verification", f.SourceID}
+			if prior, ok := receipts[key]; ok && prior != f.ReceiptDigest {
+				return errBoardEvidenceConflict
+			}
+			receipts[key] = f.ReceiptDigest
+		}
 		_, duplicate := wanted[f.Subject]
 		if !boardid.ValidSource(f.SourceID) || !boardid.ValidSource(f.Subject) ||
 			!slices.Contains(boardSourceKinds, f.SourceKind) || !slices.Contains(boardOutcomes, f.Outcome) ||
@@ -90,7 +106,7 @@ func applyBoardFactsTx(ctx context.Context, a *boardAccess, facts []boardevidenc
 		}
 		c := BoardChange{Kind: BoardKindDone, Basis: BoardBasisVerified, Scope: a.board.scopes,
 			SourceKind: f.SourceKind, SourceID: f.SourceID, SourceVersion: f.SourceVersion,
-			Subject: f.Subject, Outcome: f.Outcome, OccurredAt: f.OccurredAt.UTC()}
+			Subject: f.Subject, Outcome: f.Outcome, OccurredAt: f.OccurredAt.UTC(), receiptDigest: f.ReceiptDigest}
 		if f.SourceKind == "review" || f.SourceKind == "check" {
 			c.Kind = BoardKindFinding
 		}
@@ -101,14 +117,13 @@ func applyBoardFactsTx(ctx context.Context, a *boardAccess, facts []boardevidenc
 			c.Replaces = old.EventID
 		}
 		if exists {
-			// A complete resync proves a previously withdrawn occurrence is
-			// current again. Restore its identity, not a second source event.
-			// The observation has a new cursor position, not a new verdict.
-			if _, err := a.tx.ExecContext(ctx, `UPDATE board_changes SET retired_seq=0 WHERE epoch=? AND seq=?`, prior.Epoch, prior.Seq); err != nil {
-				return err
+			// A restoration is a new observation, not a second source event.
+			// Keep the withdrawal and any receipts on the original sequence.
+			c.Basis = BoardBasisObserved
+			c.RestoredFrom = prior.RestoredFrom
+			if c.RestoredFrom == 0 {
+				c.RestoredFrom = prior.Seq
 			}
-			c = BoardChange{Kind: BoardKindSuperseded, Basis: BoardBasisObserved, Scope: prior.Scope,
-				Subject: prior.Subject, DependsOn: []string{prior.EventID}, Replaces: old.EventID}
 		}
 		added, err := appendBoardChangeTx(ctx, a, c)
 		if err != nil {

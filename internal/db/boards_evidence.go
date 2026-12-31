@@ -104,13 +104,14 @@ func (s *Store) reconcileBoardEvidenceTx(ctx context.Context, a *boardAccess) (b
 			cut = candidate
 		}
 	}
-	facts, members := cut.Facts()
+	facts, members, merged := cut.Facts()
 	next := boardEvidenceCursor{Position: cut.Position, Current: cut.Complete}
 	if cut.Complete {
 		data, err := json.Marshal(struct {
 			Facts   []boardevidence.Fact
 			Members map[int]string
-		}{facts, members})
+			Merges  map[int]boardevidence.Fact
+		}{facts, members, merged})
 		if err != nil {
 			return boardEvidenceUnavailable, err
 		}
@@ -130,7 +131,11 @@ func (s *Store) reconcileBoardEvidenceTx(ctx context.Context, a *boardAccess) (b
 	if s.boardApproval != nil && len(members) != 0 {
 		severity := s.blockingSeverityFor(b.Project)
 		for _, pr := range slices.Sorted(maps.Keys(members)) {
-			fact, err := s.boardReviewTx(ctx, a, pr, members[pr], severity)
+			merge, asserted := merged[pr]
+			if asserted && merge.OccurredAt.IsZero() {
+				continue
+			}
+			fact, err := s.boardReviewTx(ctx, a, pr, members[pr], severity, merge.OccurredAt)
 			if err != nil {
 				return boardEvidenceUnavailable, err
 			}
@@ -175,16 +180,25 @@ func (s *Store) reconcileBoardEvidenceTx(ctx context.Context, a *boardAccess) (b
 // verified item is retired by its own, like one that was history on arrival.
 func rollBackBoardEvidenceTx(ctx context.Context, a *boardAccess) error {
 	if _, err := a.tx.ExecContext(ctx, `UPDATE board_changes SET retired_seq=seq
-		WHERE epoch=? AND basis='verified' AND retired_seq=0`, a.board.Epoch); err != nil {
+		WHERE epoch=? AND (basis='verified' OR restored_from>0) AND retired_seq=0`, a.board.Epoch); err != nil {
 		return err
 	}
 	return endBoardTx(ctx, a.tx, a.board.Epoch, BoardStateRolledBack, a.now)
 }
 
-func (s *Store) boardReviewTx(ctx context.Context, a *boardAccess, pr int, head, severity string) (boardevidence.Fact, error) {
+func (s *Store) boardReviewTx(ctx context.Context, a *boardAccess, pr int, head, severity string, mergedAt time.Time) (boardevidence.Fact, error) {
 	repo := a.board.Project
+	// A verdict completed after merge cannot witness approval or supersede
+	// an earlier objection. Use the same terminal event as the citation.
+	before := ""
+	if !mergedAt.IsZero() {
+		before = mergedAt.UTC().Format(time.DateTime + ".999999999")
+	}
 	rows, err := a.tx.QueryContext(ctx, `SELECT `+jobColumns+` FROM jobs
-		WHERE lower(repo)=? AND pull_request=? AND type IN ('review','implement') ORDER BY created_at DESC, id DESC`, repo, pr)
+		WHERE lower(repo)=? AND pull_request=? AND type IN ('review','implement')
+		AND (type!='review' OR state!='succeeded' OR ?='' OR
+			coalesce((SELECT created_at FROM job_events WHERE job_id=jobs.id AND kind='succeeded' ORDER BY id DESC LIMIT 1), '') < ?)
+		ORDER BY created_at DESC, id DESC`, repo, pr, before, before)
 	if err != nil {
 		return boardevidence.Fact{}, err
 	}
@@ -208,7 +222,7 @@ func (s *Store) boardReviewTx(ctx context.Context, a *boardAccess, pr int, head,
 		return boardevidence.Fact{}, err
 	}
 	at, err := time.Parse(time.DateTime, stamp)
-	if err != nil || at.IsZero() {
+	if err != nil || at.IsZero() || !mergedAt.IsZero() && !at.Before(mergedAt) {
 		return boardevidence.Fact{}, nil
 	}
 	return boardevidence.Fact{SourceKind: "review", SourceID: id, SourceVersion: event,

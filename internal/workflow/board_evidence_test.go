@@ -153,7 +153,7 @@ func TestBoardEvidenceExactRelease(t *testing.T) {
 	retry.Attempt, retry.Conclusion, retry.CompletedAt = 2, "success", at.Add(time.Minute)
 	retry.Checks = []be.TrainCheck{{Name: "test", AppID: 15368, Head: train, Conclusion: "success"}}
 	cut.Position, cut.Train.Runs = 2, []be.TrainRun{retry, run, retry}
-	pr := github.PullRequest{Number: 7, State: "closed", Merged: true, HeadSHA: approvalHead, MergeSHA: train, MergedAt: at.Format(time.RFC3339)}
+	pr := github.PullRequest{Number: 7, State: "closed", Merged: true, HeadSHA: approvalHead, MergeSHA: train, MergedAt: at.Add(5 * time.Minute).Format(time.RFC3339)}
 	cut.Pulls = []be.Pull{{Repo: other, PR: pr}}
 	approve := func(project string) {
 		insertIndependentMergeGateReview(t, store, db.Job{ID: "review-" + project, Agent: "reviewer", Type: "review"},
@@ -161,16 +161,44 @@ func TestBoardEvidenceExactRelease(t *testing.T) {
 	}
 	approve(other)
 	check("check_passed")
-	approve(repo)
+	approve("Demo/Repo")
 	check("check_passed", "approved")
 	cut.Position++
-	cut.Pulls = append(cut.Pulls, be.Pull{Repo: repo, PR: pr})
+	pending := github.PullRequest{Number: 7, State: "open", HeadSHA: approvalHead}
+	cut.Pulls = append(cut.Pulls, be.Pull{Repo: repo, PR: pending}, be.Pull{Repo: repo, PR: pr})
 	check("check_passed", "approved", "merged")
 	check("check_passed", "approved", "merged")
 	page, err := store.BoardChanges(ctx, p, db.BoardRead{Ref: b.Ref}, now)
 	if err != nil || len(page.Items) != 4 || page.Items[1].Replaces != page.Items[0].EventID || page.Items[0].RetiredBy != page.Items[1].Seq {
 		t.Fatalf("history must contain exactly four linked events: %+v %v", page.Items, err)
 	}
+	cut.Position++
+	cut.Pulls[1], cut.Pulls[2] = cut.Pulls[2], cut.Pulls[1]
+	check("check_passed", "approved", "merged")
+	cut.Position++
+	// A correction to the merge boundary puts the otherwise valid review
+	// after the merge. A new merge identity avoids rewriting its source.
+	pr.MergeSHA, pr.MergedAt = base, at.Add(-time.Hour).Format(time.RFC3339)
+	cut.Pulls = []be.Pull{{Repo: repo, PR: pr}}
+	check("check_passed", "merged")
+	// The otherwise eligible late verdict must not hide another reviewer's
+	// timely approval, even with mixed casing in the recorded repository.
+	insertIndependentMergeGateReview(t, store, db.Job{ID: "early", Agent: "second-reviewer", Type: "review"},
+		JobPayload{Repo: repo, PullRequest: 7, HeadSHA: approvalHead, Result: &AgentResult{Decision: "approved", TestsRun: []string{"go test ./internal/db"}}})
+	raw, err := sql.Open("sqlite", store.DatabasePath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	if _, err := raw.ExecContext(ctx, `UPDATE job_events SET created_at=? WHERE job_id='early' AND kind='succeeded'`, at.Add(-2*time.Hour).Format(time.DateTime)); err != nil {
+		t.Fatal(err)
+	}
+	check("check_passed", "merged", "approved")
+	cut.Position++
+	conflict := pr
+	conflict.MergeSHA = train
+	cut.Pulls = append(cut.Pulls, be.Pull{Repo: repo, PR: conflict})
+	check("check_passed")
 	cut.Position++
 	cut.Train.Snapshots = nil
 	check("check_passed")

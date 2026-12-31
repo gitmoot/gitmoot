@@ -338,6 +338,61 @@ func TestBoardTrainLandingNeedsProvenExclusion(t *testing.T) {
 	})
 }
 
+// Compare allocated bytes across history sizes without asserting process-wide
+// memory totals in unit tests.
+func BenchmarkBoardTrainLandingHistory(b *testing.B) {
+	for _, tc := range []struct {
+		name string
+		// grow adds the updates and returns how often the train landed.
+		grow func(h *TrainHistory, updates int) int
+	}{
+		{"main builds on one landing", func(h *TrainHistory, updates int) int {
+			tip := trainTestTrain
+			h.Main = append(h.Main, trainTestMain(3, tip))
+			for i := range updates {
+				next := trainTestRev(0x10000 + i)
+				h.Commits = append(h.Commits, trainTestCommit(next, tip))
+				h.Main = append(h.Main, trainTestMain(int64(4+i), next))
+				tip = next
+			}
+			return 1
+		}},
+		{"every second update takes the train out again", func(h *TrainHistory, updates int) int {
+			side := trainTestAhead
+			for i := range updates / 2 {
+				next, landed := trainTestRev(0x10000+i), trainTestRev(0x20000+i)
+				h.Commits = append(h.Commits, trainTestCommit(next, side), trainTestCommit(landed, next, trainTestTrain))
+				h.Main = append(h.Main, trainTestMain(int64(3+2*i), next), trainTestMain(int64(4+2*i), landed))
+				side = next
+			}
+			return updates / 2
+		}},
+	} {
+		for _, updates := range []int{500, 2000} {
+			b.Run(fmt.Sprintf("%s/%d", tc.name, updates), func(b *testing.B) {
+				h := trainTestHistory()
+				want := tc.grow(&h, updates)
+				b.ReportAllocs()
+				for b.Loop() {
+					facts, _ := TrainFacts(trainTestTarget, h)
+					landings, current := 0, 0
+					for _, f := range facts {
+						if f.Outcome == "merged" {
+							landings++
+							if !f.Historical {
+								current++
+							}
+						}
+					}
+					if landings != want || current != 1 || facts[len(facts)-1].Historical {
+						b.Fatalf("%d landings with %d current, want %d with the last one current", landings, current, want)
+					}
+				}
+			})
+		}
+	}
+}
+
 func TestBoardTrainWithdrawalNeedsProvenExclusion(t *testing.T) {
 	passed := []string{"check_passed actions/runs/111/attempts/1 now"}
 	all := []int{1, 2, 3}
@@ -356,6 +411,33 @@ func TestBoardTrainWithdrawalNeedsProvenExclusion(t *testing.T) {
 		{"withdrawn head is known to be inside", merged(trainTestGone, ""), passed, nil},
 		{"missing commit may hold the withdrawn head", merged(trainTestGone, extra), passed, nil},
 		{"history before the base is missing", merged(trainTestBaseRev, trainTestRoot), passed, all},
+	})
+}
+
+func TestBoardTrainWithdrawalTellsInheritedFromShipped(t *testing.T) {
+	passed := []string{"check_passed actions/runs/111/attempts/1 now"}
+	all := []int{1, 2, 3}
+	extra := trainTestRev(0x47)
+	// The head trainTestGone of a pull request was withdrawn. It is a parent of
+	// child, or that child has a parent whose record is missing.
+	withdrawn := func(pr int, child, parent string) func(*TrainHistory) {
+		return func(h *TrainHistory) {
+			h.Snapshots[1].Withdrawn = []TrainWithdrawal{{PR: pr, Head: trainTestGone, At: trainTestAt(2)}}
+			h.Commits = append(h.Commits, trainTestCommit(trainTestGone, trainTestRoot))
+			if child != "" {
+				i := slices.IndexFunc(h.Commits, func(c TrainCommit) bool { return c.Commit == child })
+				h.Commits[i].Parents = append(h.Commits[i].Parents, parent)
+			}
+		}
+	}
+	// Pull request 1 is listed again with trainTestHead1; 4 is not listed.
+	runTrainTestCases(t, []trainTestCase{
+		{"listed again, old head is out", withdrawn(1, "", ""), passed, all},
+		{"listed again on top of the old head", withdrawn(1, trainTestVia, trainTestGone), passed, all},
+		{"listed again, old head merged separately", withdrawn(1, trainTestTrain, trainTestGone), passed, nil},
+		{"listed again, missing commit elsewhere may hold the old head", withdrawn(1, trainTestTrain, extra), passed, nil},
+		{"listed again, missing commit is below the new head", withdrawn(1, trainTestVia, extra), passed, all},
+		{"not listed, only the base holds the head", withdrawn(4, trainTestBaseRev, trainTestGone), passed, all},
 	})
 }
 
@@ -473,6 +555,34 @@ func TestBoardTrainSplitAcrossRosterGap(t *testing.T) {
 		{"missing roster took the other child out", split(left(3)), passed, nil},
 		{"other child confirmed after the gap", split(child(5)), passed, all},
 		{"other child out of the split after the gap", split(left(5)), passed, nil},
+	})
+}
+
+func TestBoardTrainSplitCountsLiveChildren(t *testing.T) {
+	passed := []string{"check_passed actions/runs/111/attempts/1 now"}
+	all := []int{1, 2, 3}
+	child := func(seq int64, train, state string) TrainSnapshot {
+		s := trainTestSnapshot(seq, train, TrainMember{PR: 8, Head: trainTestRev(0x28)})
+		s.Replaces, s.Split, s.Run, s.State = []string{trainTestOld}, &TrainSplit{ID: "s1", Of: 2}, 113, state
+		return s
+	}
+	standalone := trainTestSnapshot(4, trainTestRev(0x34), TrainMember{PR: 8, Head: trainTestRev(0x28)})
+	standalone.Replaces, standalone.Run = []string{trainTestOther}, 114
+	// The other child has number 2 and the train 3, which completes the split.
+	then := func(more ...TrainSnapshot) func(*TrainHistory) {
+		return func(h *TrainHistory) {
+			train := h.Snapshots[1]
+			train.ID, train.Seq, train.Split = "roster-3", 3, &TrainSplit{ID: "s1", Of: 2}
+			h.Snapshots = append([]TrainSnapshot{h.Snapshots[0], child(2, trainTestOther, "open"), train}, more...)
+		}
+	}
+	closed := child(4, trainTestOther, "closed")
+	runTrainTestCases(t, []trainTestCase{
+		{"both children live", then(), passed, all},
+		{"other child closed", then(closed), passed, nil},
+		{"other child closed and opened again", then(closed, child(5, trainTestOther, "open")), passed, all},
+		{"new child takes the place of the closed one", then(closed, child(5, trainTestRev(0x34), "open")), passed, all},
+		{"other child replaced by a standalone train", then(standalone), passed, nil},
 	})
 }
 

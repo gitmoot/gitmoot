@@ -101,7 +101,7 @@ Deduplicate by source namespace, scoped identity, source event ID and version. A
 
 #### What the evidence reader can establish
 
-Upgrading from the first board schema adds an empty checkpoint to each generation. Use the same backup and restart procedure above. Reverting the binary leaves the checkpoint in place. Keep boards off during rollback; an older binary cannot refresh verified facts.
+Upgrading from the first board schema adds a checkpoint for each generation, receipt fingerprints, restoration links and a review lookup index. Use the same backup and restart procedure above. Reverting the binary leaves those additions in place. Keep boards off during rollback; an older binary cannot refresh verified facts.
 
 The reader is **not enabled**. No command supplies trusted evidence. Today there is no independently authenticated complete roster, installation log or live verification feed. A board cannot fill those gaps from posts, branch names, check summaries or messages. Continue using the ordinary direct handoff. No new GitHub requests, CI jobs or access grants are needed.
 
@@ -109,8 +109,10 @@ In an isolated rehearsal, the daemon reads a complete local history for one gene
 
 - **Checks:** match the tested revision, app, workflow, event, run and attempt. Require the workflow from the recorded base, all required checks, no skips and a current base. A newer retry displaces the prior result.
 - **Membership:** require the delivery binding and complete ordered roster, including nested changes, withdrawals and replacements. A split immediately invalidates the predecessor; wait for every child. Even a proven landing of the tested train does not by itself identify the intended members.
-- **Approval and merge:** for a proven member, use the independent tested pre-merge verdict at that exact head. Unknown authorship means unknown independence. Record the forge's actual merge commit and time separately. Neither result proves installation.
+- **Approval and merge:** for a proven member, use the independent tested verdict at that exact head. Unknown authorship means unknown independence. Once a merge is known, the verdict must have completed before it. Record the forge's actual merge commit and time separately. Neither result proves installation.
 - **Installation and verification:** follow each component and destination across attempts. Match the delivery record, revision, tree and artifact. The verifier must be distinct from the installer and name the exact installation. Replacement, withdrawal or rollback ends that verification, even if an old build is restored.
+
+A change to the contents of an existing receipt invalidates the proof. If a complete snapshot restores withdrawn evidence after a gap, it appears again in unread changes at a new position. History keeps the withdrawal and links the new observation to the original source through `restored_from`.
 
 ### Delivery and rollback
 

@@ -2,8 +2,12 @@ package boardevidence
 
 import (
 	"cmp"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
 	"regexp"
 	"slices"
+	"strconv"
 	"time"
 
 	"github.com/gitmoot/gitmoot/internal/boardid"
@@ -60,6 +64,12 @@ type InstallReceipt struct {
 
 type installSlot struct{ component, destination string }
 
+// covers reports whether o agrees with every coordinate that s has. An empty
+// coordinate is unknown and agrees with any.
+func (s installSlot) covers(o installSlot) bool {
+	return (s.component == "" || s.component == o.component) && (s.destination == "" || s.destination == o.destination)
+}
+
 // installChain is the part of a slot's log before its first gap or
 // contradiction. Unless it is complete, the slot's present state is unknown.
 type installChain struct {
@@ -71,8 +81,9 @@ type installChain struct {
 // t, sorted by subject and version. The last installer event at a destination
 // decides its state: only that event, and a verification of exactly that event,
 // can be current. Unusable input leaves the state unknown, with no current fact.
-// So does a verification of an installer event that is not in the log, even if
-// that verification is itself unusable as proof.
+// So does a verification of an installer event that is not in the log, or that
+// the log has in another slot, even if that verification is itself unusable as
+// proof.
 //
 // A rollback counts as rolled_back for the release it removes and as installed
 // for the release it restores, which then needs a new verification. If both are
@@ -91,7 +102,8 @@ func InstallFacts(t Target, h InstallHistory) []Fact {
 	}
 	var facts []Fact
 	for slot, chain := range installations {
-		chain.complete = chain.complete && !behind[slot] && !behind[installSlot{}]
+		chain.complete = chain.complete && !behind[slot] && !behind[installSlot{component: slot.component}] &&
+			!behind[installSlot{destination: slot.destination}] && !behind[installSlot{}]
 		facts = append(facts, installSlotFacts(h.Release, slot, chain, verifications[slot])...)
 	}
 	slices.SortFunc(facts, func(a, b Fact) int {
@@ -138,13 +150,19 @@ func installChains(repo, producer string, receipts []InstallReceipt, kinds ...st
 }
 
 // installsBehind returns the slots whose installer log lacks an event that the
-// verifier names. It reads every receipt of the verifier, not only the usable
-// chains: a gap or contradiction there voids the proof, not the reference. The
-// zero slot stands for a missing event whose slot is unknown, so it concerns all.
+// verifier names there. It reads every receipt of the verifier, not only the
+// usable chains: a gap or contradiction there voids the proof, not the
+// reference. A returned slot without a component or destination concerns every
+// slot it covers. An event missing from the whole log concerns all slots if the
+// verifier does not fully say where it belongs.
 func installsBehind(h InstallHistory) map[installSlot]bool {
-	slots := make(map[string]installSlot, len(h.Installations))
+	// A contradictory log can have one ID in several slots.
+	slots := make(map[string][]installSlot, len(h.Installations))
 	for _, r := range h.Installations {
-		slots[r.ID] = installSlot{r.Component, r.Destination}
+		slot := installSlot{r.Component, r.Destination}
+		if at := slots[r.ID]; !slices.Contains(at, slot) {
+			slots[r.ID] = append(at, slot)
+		}
 	}
 	behind := map[installSlot]bool{}
 	for _, v := range h.Verifications {
@@ -152,12 +170,16 @@ func installsBehind(h InstallHistory) map[installSlot]bool {
 			continue
 		}
 		slot := installSlot{v.Component, v.Destination}
+		if !identifier.MatchString(slot.component) {
+			slot.component = ""
+		}
+		if !identifier.MatchString(slot.destination) {
+			slot.destination = ""
+		}
 		at, known := slots[v.Verifies]
-		if !identifier.MatchString(v.Component) || !identifier.MatchString(v.Destination) {
-			if !known {
-				behind[installSlot{}] = true
-			}
-		} else if !known || at != slot {
+		if !known && (slot.component == "" || slot.destination == "") {
+			behind[installSlot{}] = true
+		} else if !slices.ContainsFunc(at, slot.covers) {
 			behind[slot] = true
 		}
 	}
@@ -172,25 +194,25 @@ func validInstallReceipt(r InstallReceipt) bool {
 			(r.Restores != "") == (r.Kind == "rolled_back") && (r.Verifies != "") == (r.Kind == "verified"))
 }
 
-// installOrigins returns, for each event, the installed receipt whose content
-// is in place after it, or a zero receipt after a withdrawal. It cuts the chain
-// before a rollback that does not match what it restores.
-func installOrigins(chain *installChain) []InstallReceipt {
-	restorable := map[string]InstallReceipt{}
-	origins := make([]InstallReceipt, 0, len(chain.events))
+// installOrigins returns, for each event, the index of the installed receipt
+// whose content is in place after it, or -1 after a withdrawal. It cuts the
+// chain before a rollback that does not match what it restores.
+func installOrigins(chain *installChain) []int {
+	restorable := map[string]int{}
+	origins := make([]int, 0, len(chain.events))
 	for i, r := range chain.events {
-		origin := r
+		origin := i
 		switch r.Kind {
 		case "rolled_back":
 			var ok bool
 			origin, ok = restorable[r.Restores]
-			if !ok || r.Restores == r.Replaces || !sameInstalled(r, origin) {
+			if !ok || r.Restores == r.Replaces || !sameInstalled(r, chain.events[origin]) {
 				chain.events, chain.complete = chain.events[:i], false
 				return origins
 			}
 		case "withdrawn":
 			delete(restorable, r.Replaces)
-			origins = append(origins, InstallReceipt{})
+			origins = append(origins, -1)
 			continue
 		}
 		restorable[r.ID] = origin
@@ -211,9 +233,9 @@ func installSlotFacts(release InstallRelease, slot installSlot, installs, verifi
 	for i, r := range installs.events {
 		kind, outcome := "install", "installed"
 		switch {
-		case r.Kind == "rolled_back" && release.owns(origins[i-1]):
+		case r.Kind == "rolled_back" && release.owns(installs.events, origins[i-1]):
 			kind, outcome = "rollback", "rolled_back"
-		case release.owns(origins[i]):
+		case release.owns(installs.events, origins[i]):
 			installed[i] = true
 		default:
 			continue
@@ -238,9 +260,14 @@ func installSlotFacts(release InstallRelease, slot installSlot, installs, verifi
 	return facts
 }
 
-func (r InstallRelease) owns(origin InstallReceipt) bool {
-	return origin.Release == r.Release && origin.Revision == r.Target.Revision && origin.Tree == r.Tree &&
-		slices.Contains(r.Attempts, origin.Attempt)
+// owns reports whether the event at index origin, from installOrigins, installed r.
+func (r InstallRelease) owns(events []InstallReceipt, origin int) bool {
+	if origin < 0 {
+		return false
+	}
+	e := &events[origin]
+	return e.Release == r.Release && e.Revision == r.Target.Revision && e.Tree == r.Tree &&
+		slices.Contains(r.Attempts, e.Attempt)
 }
 
 func sameInstalled(a, b InstallReceipt) bool {
@@ -249,5 +276,18 @@ func sameInstalled(a, b InstallReceipt) bool {
 
 func installFact(r InstallReceipt, kind, subject, outcome string, current bool) Fact {
 	return Fact{SourceKind: kind, SourceID: r.ID, SourceVersion: r.Seq, Subject: subject, Outcome: outcome,
-		OccurredAt: r.At, Historical: !current}
+		OccurredAt: r.At, Historical: !current, ReceiptDigest: installDigest(r)}
+}
+
+// installDigest identifies every field of a receipt, so that other content
+// under the same event ID is not the same fact. Digests are stored: changing
+// the encoding makes every known receipt look changed. installChains has
+// already converted r.At to UTC.
+func installDigest(r InstallReceipt) string {
+	sum := sha256.Sum256(fmt.Appendf(nil, "%+q", []string{
+		r.Producer, r.ID, strconv.FormatInt(r.Seq, 10), r.Kind, r.Repo, r.Component, r.Destination,
+		r.Release, r.Attempt, r.Revision, r.Tree, r.Artifact, r.Replaces, r.Restores, r.Verifies,
+		r.At.Format(time.RFC3339Nano),
+	}))
+	return hex.EncodeToString(sum[:])
 }

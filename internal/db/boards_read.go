@@ -130,6 +130,13 @@ func (s *Store) readBoard(ctx context.Context, p BoardPrincipal, in BoardRead, s
 			last = page.Items[in.Limit-1].Seq
 		}
 		page.Cursor = boardCursor(board.BoardRef, a.role, stream, last)
+		if stream == boardStreamChanges {
+			for i := range page.Items {
+				if page.Items[i].RestoredFrom != 0 {
+					page.Items[i].Basis = BoardBasisObserved
+				}
+			}
+		}
 		if state != BoardStateOpen {
 			for i := range page.Items {
 				page.Items[i].Holder = ""

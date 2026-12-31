@@ -118,6 +118,75 @@ func TestBoardEvidenceReplayAfterDowntime(t *testing.T) {
 	wantBoardErr(t, "off", err, ErrBoardUnavailable)
 }
 
+func TestBoardEvidenceRestorationResumesUnread(t *testing.T) {
+	ctx := context.Background()
+	f := openBoardFixture(t, filepath.Join(t.TempDir(), "evidence.db"))
+	ref := f.open(0).Ref
+	cut := boardInstallCut(ref)
+	f.s.SetBoardEvidenceReader(func(context.Context, *sql.Tx, be.Target, int64) (be.Snapshot, error) {
+		return cut, nil
+	}, nil)
+	now := boardTestNow.Add(time.Hour)
+	lead := f.as("lead")
+	if err := f.s.SubscribeBoard(ctx, lead, BoardSubscribe{OperationID: f.op(), Ref: ref, Subscribed: true}, now); err != nil {
+		t.Fatal(err)
+	}
+	read := func(cursor string, complete bool, want int) BoardPage {
+		t.Helper()
+		cut.Complete = complete
+		ok, err := f.s.ReconcileBoardEvidence(ctx, ref, now)
+		if err != nil || ok != complete {
+			t.Fatalf("reconcile complete=%t: %v, %v", complete, ok, err)
+		}
+		page, err := f.s.BoardChanges(ctx, lead, BoardRead{Ref: ref, Cursor: cursor, Unread: true}, now)
+		if err != nil || len(page.Items) != want {
+			t.Fatalf("unread got %v, %v; want %d", page.Items, err, want)
+		}
+		return page
+	}
+	initial := read("", true, 2)
+	cursor := initial.Cursor
+	for range 2 {
+		cut.Position++
+		gap := read(cursor, false, 0)
+		restored := read(gap.Cursor, true, 2)
+		for i, item := range restored.Items {
+			if item.SourceID != initial.Items[i].SourceID || item.Basis != BoardBasisVerified || item.Seq <= initial.Items[i].Seq {
+				t.Fatalf("restored wrong proof: %+v", item)
+			}
+		}
+		cursor = read(restored.Cursor, true, 0).Cursor
+	}
+	if f.text(`SELECT COUNT(*) FROM board_changes WHERE basis='verified' AND retired_seq>seq`) != "2" {
+		t.Fatal("original source withdrawals lost or duplicated")
+	}
+}
+
+func TestBoardEvidenceRejectsChangedArtifact(t *testing.T) {
+	for _, advance := range []int64{0, 1} {
+		ctx := context.Background()
+		f := openBoardFixture(t, filepath.Join(t.TempDir(), "evidence.db"))
+		ref := f.open(0).Ref
+		cut := boardInstallCut(ref)
+		f.s.SetBoardEvidenceReader(func(context.Context, *sql.Tx, be.Target, int64) (be.Snapshot, error) {
+			return cut, nil
+		}, nil)
+		now := boardTestNow.Add(time.Hour)
+		if ok, err := f.s.ReconcileBoardEvidence(ctx, ref, now); err != nil || !ok {
+			t.Fatalf("initial cut: %v %v", ok, err)
+		}
+		cut.Position += advance
+		changed := "sha256:" + strings.Repeat("a", 64)
+		cut.Install.Installations[1].Artifact, cut.Install.Verifications[0].Artifact = changed, changed
+		if ok, err := f.s.ReconcileBoardEvidence(ctx, ref, now); err != nil || ok {
+			t.Errorf("advance %d: changed receipt accepted: %v %v", advance, ok, err)
+		}
+		if page, err := f.s.BoardCurrent(ctx, f.as("lead"), BoardRead{Ref: ref}, now); err != nil || len(page.Items) != 0 {
+			t.Errorf("advance %d: conflicting proof retained: %v %v", advance, page.Items, err)
+		}
+	}
+}
+
 func TestBoardEvidenceMaintenanceLoss(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "evidence.db")
 	f := openBoardFixture(t, path)

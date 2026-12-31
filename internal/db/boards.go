@@ -251,6 +251,9 @@ type BoardChange struct {
 	ExpiresAt     time.Time `json:"expires_at,omitzero"`
 	// RetiredBy is the sequence that ended this item; 0 while it is current.
 	RetiredBy int64 `json:"retired_by,omitempty"`
+	// RestoredFrom links a fresh observation to the original verified source.
+	RestoredFrom  int64 `json:"restored_from,omitempty"`
+	receiptDigest string
 	// Holder is who holds a current claim. A current claim without a holder was
 	// abandoned or has expired: it is unowned, not done.
 	Holder string `json:"holder,omitempty"`

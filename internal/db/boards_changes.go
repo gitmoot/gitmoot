@@ -18,7 +18,8 @@ const boardChangeColumns = `b.project, b.attempt, b.epoch, b.revision, b.state, 
 	c.seq, c.kind, c.basis, c.scope, c.actor, c.responsible, c.recipient, c.unblocker, c.next_action,
 	c.claim_id, c.claim_action, c.claim_mode, c.claim_from, c.successor, c.depends_on,
 	c.source_kind, c.source_id, c.source_version, c.subject, c.outcome, c.replaces,
-	c.occurred_at, c.observed_at, c.expires_at, c.retired_seq, c.fallback_kind, c.fallback_id`
+	c.occurred_at, c.observed_at, c.expires_at, c.retired_seq, c.fallback_kind, c.fallback_id,
+	c.receipt_digest, c.restored_from`
 
 // queryBoardChanges selects changes as c, joined with their board as b.
 func queryBoardChanges(ctx context.Context, tx *sql.Tx, now time.Time, where string, args ...any) ([]BoardChange, error) {
@@ -46,10 +47,16 @@ func scanBoardChange(row agentScanner, now time.Time) (BoardChange, error) {
 		&c.Seq, &c.Kind, &c.Basis, &scope, &c.Actor, &c.Responsible, &c.Recipient, &c.Unblocker, &c.NextAction,
 		&c.ClaimID, &c.ClaimAction, &c.ClaimMode, &c.ClaimFrom, &c.Successor, &dependsOn,
 		&c.SourceKind, &c.SourceID, &c.SourceVersion, &c.Subject, &c.Outcome, &c.Replaces,
-		&occurred, &observed, &expires, &c.RetiredBy, &c.FallbackKind, &c.FallbackID); err != nil {
+		&occurred, &observed, &expires, &c.RetiredBy, &c.FallbackKind, &c.FallbackID,
+		&c.receiptDigest, &c.RestoredFrom); err != nil {
 		return c, err
 	}
 	c.EventID = boardEventID(c.Epoch, c.Seq)
+	if c.RestoredFrom != 0 {
+		// In the current view the observation carries the original proof.
+		// Only the trusted projector can set this link.
+		c.Basis = BoardBasisVerified
+	}
 	err := errors.Join(json.Unmarshal([]byte(scope), &c.Scope), json.Unmarshal([]byte(dependsOn), &c.DependsOn))
 	var boardExpiresAt time.Time
 	for _, field := range []struct {
@@ -148,12 +155,13 @@ func appendBoardChangeTx(ctx context.Context, a *boardAccess, c BoardChange) (Bo
 	}
 	_, err = a.tx.ExecContext(ctx, `INSERT INTO board_changes(epoch, seq, kind, basis, scope, actor, responsible, recipient,
 		unblocker, next_action, claim_id, claim_action, claim_mode, claim_from, successor, depends_on, source_kind, source_id,
-		source_version, subject, outcome, replaces, occurred_at, observed_at, expires_at, retired_seq)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		source_version, subject, outcome, replaces, occurred_at, observed_at, expires_at, retired_seq, receipt_digest, restored_from)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		c.Epoch, c.Seq, c.Kind, c.Basis, string(scope), c.Actor, c.Responsible, c.Recipient,
 		c.Unblocker, c.NextAction, c.ClaimID, c.ClaimAction, c.ClaimMode, c.ClaimFrom, c.Successor, string(dependsOn),
 		c.SourceKind, c.SourceID, c.SourceVersion, c.Subject, c.Outcome, c.Replaces,
-		formatWorkspaceTime(c.OccurredAt), formatWorkspaceTime(c.ObservedAt), formatWorkspaceTime(c.ExpiresAt), c.RetiredBy)
+		formatWorkspaceTime(c.OccurredAt), formatWorkspaceTime(c.ObservedAt), formatWorkspaceTime(c.ExpiresAt), c.RetiredBy,
+		c.receiptDigest, c.RestoredFrom)
 	return c, err
 }
 
