@@ -219,7 +219,11 @@ func fillBoardReceiptsTx(ctx context.Context, tx *sql.Tx, epoch int64, items []B
 		return nil
 	}
 	rows, err := tx.QueryContext(ctx, `SELECT seq, role, stage, at FROM board_receipts
-		WHERE epoch = ? AND seq BETWEEN ? AND ? ORDER BY seq, at, role, stage`, epoch, items[0].Seq, items[len(items)-1].Seq)
+		WHERE epoch = ?1 AND seq BETWEEN ?2 AND ?3
+		UNION ALL SELECT json_extract(result,'$.sequence'), actor, 'queued', json_extract(result,'$.queued_at')
+		FROM board_operations WHERE epoch=?1 AND operation_id GLOB ?4
+			AND json_extract(result,'$.sequence') BETWEEN ?2 AND ?3 ORDER BY seq, at, role, stage`,
+		epoch, items[0].Seq, items[len(items)-1].Seq, boardAttachmentPrefix+"*")
 	if err != nil {
 		return err
 	}

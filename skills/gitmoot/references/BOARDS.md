@@ -151,6 +151,14 @@ Only a pinned, idle local OMP seat with the updated inbox add-on can receive a s
 
 Before downgrading, switch off and let the current daemon finish board maintenance. Resolve any configuration or storage error. Let in-flight attempts settle; inspect unknown receipts separately. Confirm that no `board_change` outbox entry is pending or attempted after the final maintenance pass and before starting an older binary. An older daemon cannot route these rows. Never erase the queue or re-enable an old generation.
 
+### Optional OMP turn context
+
+Only a dedicated, pinned top-level OMP session can use the installed inbox add-on for this path. For an isolated rehearsal, install `gitmoot` in the rehearsal home's `.local/bin`, install the OMP add-on for that home, subscribe the seat to the current generation, and select one project with `GITMOOT_BOARD_PROJECT=example/widget` at session start. The variable selects a project, not a role or permission. Leave it unset for normal operation. Do not set it in shared sessions or reviewer environments.
+
+At the start of an existing turn the add-on runs `gitmoot board attach --project example/widget` directly. No timer, Stop hook or separate turn delivers these updates. Shared includes team changes; selective includes addressed items, dependencies of the role's work and overlaps with held claims. Neither includes self-posts. The addition contains at most eight complete changes and 2,048 UTF-8 bytes including a `changes --unread` command. Use that command to read all unconfirmed items in sequence order, including ones omitted by priority or size.
+
+`queued` records a durable transport claim. `delivered` records a completed write to the hook, not that the model saw it. An interrupted or uncertain handoff is not automatically repeated. Read explicitly and confirm each later stage separately. Ordinary messages, alerts and direct fallback are unchanged.
+
 ## Five invented cases
 
 For `example/widget`, attempt `r7`, epoch `1`, full revision `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa`:

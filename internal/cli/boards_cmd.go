@@ -50,6 +50,8 @@ func runBoard(args []string, stdout, stderr io.Writer) int {
 		return runBoardCurrent(args[1:], stdout, stderr)
 	case "changes":
 		return runBoardChanges(args[1:], stdout, stderr)
+	case "attach":
+		return runBoardAttach(args[1:], stdout, stderr)
 	case "confirm":
 		return runBoardConfirm(args[1:], stdout, stderr)
 	case "wait", "waits", "cancel":
@@ -77,6 +79,7 @@ func printBoardUsage(w io.Writer) {
 	fmt.Fprintln(w, "  gitmoot board post [flags]")
 	fmt.Fprintln(w, "  gitmoot board current [flags]")
 	fmt.Fprintln(w, "  gitmoot board changes [flags]")
+	fmt.Fprintln(w, "  gitmoot board attach [flags]")
 	fmt.Fprintln(w, "  gitmoot board confirm [flags]")
 	fmt.Fprintln(w, "  gitmoot board subscribe [flags]")
 	fmt.Fprintln(w, "  gitmoot board wait [flags]")
@@ -774,6 +777,31 @@ func runBoardCurrent(args []string, stdout, stderr io.Writer) int {
 		return reportBoardError(stdout, stderr, *jsonOutput, err)
 	}
 	return writeBoardPage(stdout, stderr, *jsonOutput, "current", page)
+}
+
+// runBoardAttach is a synchronous local turn hook, not a notification route.
+// No implicit home creation, role override or network fallback.
+func runBoardAttach(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("board attach", flag.ContinueOnError)
+	project := fs.String("project", "", "subscribed project (owner/repo)")
+	home := fs.String("home", "", "home directory to use instead of the current user's home")
+	if code, ok := parseBoardFlags(fs, "gitmoot board attach --project OWNER/REPO [--home DIR]",
+		"Claim one bounded unread addition for an existing local turn. It starts no turn and marks nothing seen.", args, stdout, stderr); !ok {
+		return code
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), turnHookClaimBudget)
+	defer cancel()
+	err := withBoardWriteStore(*home, func(s *db.Store) error {
+		p, err := s.AuthenticateLocalBoard(ctx, *project)
+		if err != nil {
+			return err
+		}
+		return s.AttachBoardTurn(ctx, p, stdout, boardNow)
+	})
+	if err != nil {
+		return reportBoardError(stdout, stderr, false, db.ErrBoardUnavailable)
+	}
+	return 0
 }
 
 func runBoardChanges(args []string, stdout, stderr io.Writer) int {

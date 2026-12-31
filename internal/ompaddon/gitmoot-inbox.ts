@@ -17,6 +17,7 @@
 // directory in byte order of their file names and runs `input` hooks in that
 // order, so this hook sees an operator submission before slower hooks from
 // other user extensions.
+import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import net from "node:net";
@@ -508,6 +509,23 @@ export default function gitmootInbox(pi: Api) {
 	pi.on("input", () => {
 		submissionAt = Date.now();
 		captureEditor();
+	});
+	// Optional context for a turn already starting. Never use sendMessage:
+	// an aside after a turn ends can start a second turn. The project is
+	// only a selector; the installed CLI proves its direct parent and scope.
+	pi.on("before_agent_start", async (_event, next) => {
+		const project = process.env.GITMOOT_BOARD_PROJECT;
+		if (!project || !/^[a-z0-9_.-]{1,100}\/[a-z0-9_.-]{1,100}$/.test(project) ||
+			!ctx || !next.hasUI || next.agent?.kind === "sub" || next.sessionManager.getSessionId() !== target().sessionId) return;
+		const pinned = target();
+		const home = path.resolve(REGISTRY_DIR, "../../..");
+		const content = await new Promise<string>(resolve => {
+			execFile(path.join(home, ".local/bin/gitmoot"), ["board", "attach", "--home", home, "--project", project],
+				{ timeout: 6000, maxBuffer: 2048, encoding: "utf8" },
+				(err, output) => resolve(err ? "" : output));
+		});
+		if (!content || !ctx || generation !== pinned.generation || target().sessionId !== pinned.sessionId) return;
+		return { message: { customType: "gitmoot-board", content, display: true } };
 	});
 	pi.on("agent_start", () => {
 		turnRequestedAt = 0;
