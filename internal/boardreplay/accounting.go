@@ -112,6 +112,7 @@ func replayUnit(unitKey string, u UnitInput, datasetWindow TimeWindow, defaultCl
 	}
 	gateByKey := map[epochGateKey][]versionedRecord[GateStatus]{}
 	verifiedOutcomes := []versionedRecord[ReleaseOutcome]{}
+	var lateUnplaced []versionedRecord[ReleaseOutcome]
 	observedOutcome := OutcomeUnknown
 	hasObservedOutcome := false
 
@@ -306,9 +307,16 @@ func replayUnit(unitKey string, u UnitInput, datasetWindow TimeWindow, defaultCl
 		// An observed failure or rollback is not a revision-bound proof.
 		observedResult := ev.Kind == KindOutcome && ev.Basis != BasisVerified
 		if unopened || norm.epochRevConf[ev.Epoch] && !observedResult || uncertainEnd && ev.Kind != KindScopeAccepted {
-			// No creditable history to correct here. Only a new safety
-			// outcome can invalidate the release after the cutoff.
-			if late && (ev.Kind == KindGateEvidence || ev.Kind == KindOutcome && !safetyOutcome(ev.Outcome)) {
+			// An unplaced outcome can withdraw a late safety report from
+			// the same source, but never supply proof for the current release.
+			if late && ev.Kind == KindOutcome && ev.Epoch >= norm.latestEpoch && ev.Basis == BasisVerified {
+				lateUnplaced = append(lateUnplaced, versionedRecord[ReleaseOutcome]{
+					sourceKey: fmt.Sprintf("%d:%q:%s", ev.Epoch, ev.Revision, eventSourceKey(ev)),
+					version:   ev.SourceVersion, value: ev.Outcome, late: true, at: srcTime,
+				})
+				continue
+			}
+			if late && (ev.Kind == KindGateEvidence || ev.Kind == KindOutcome) {
 				dq.AfterWindowIgnored++
 				continue
 			}
@@ -733,6 +741,17 @@ func replayUnit(unitKey string, u UnitInput, datasetWindow TimeWindow, defaultCl
 
 	// Stage 5: Resolve outcomes, gates, handoffs, actionable wait, and role-time.
 	outcome, verifiedLiveAt, outConflict, outMissingVer := resolveUnitOutcome(verifiedOutcomes, observedOutcome, hasObservedOutcome, &dq)
+	for _, r := range resolveBySource(lateUnplaced, &dq, outcomeWindow()) {
+		// The resolver already discarded late-only histories without a
+		// safety report or corrected to live. Unknown is not a retraction.
+		missingOutcome = true
+		if r.hasConflict {
+			dq.ContradictoryEvidence++
+		}
+		if r.hasMissingVer {
+			dq.MissingVersionConflicts++
+		}
+	}
 	if missingOutcome {
 		outcome, verifiedLiveAt = OutcomeUnknown, nil
 	}
@@ -1218,15 +1237,19 @@ func safetyOutcome(o ReleaseOutcome) bool {
 	return o == OutcomeFailed || o == OutcomeRollback
 }
 
+func outcomeWindow() sourceWindow[ReleaseOutcome] {
+	return sourceWindow[ReleaseOutcome]{
+		success: OutcomeVerifiedLive, uncredited: OutcomeCensored,
+		safety: safetyOutcome,
+	}
+}
+
 // resolveUnitOutcome resolves verified outcomes per source identity first via
 // resolveBySource, then orders successive distinct-source outcomes by strict
 // source timestamp. Same-source or same-timestamp disagreements resolve to
 // OutcomeUnknown with conflict.
 func resolveUnitOutcome(verified []versionedRecord[ReleaseOutcome], observed ReleaseOutcome, hasObserved bool, dq *UnitDataQuality) (ReleaseOutcome, *time.Time, bool, bool) {
-	resolved := resolveBySource(verified, dq, sourceWindow[ReleaseOutcome]{
-		success: OutcomeVerifiedLive, uncredited: OutcomeCensored,
-		safety: safetyOutcome,
-	})
+	resolved := resolveBySource(verified, dq, outcomeWindow())
 	// A correction to live after the cutoff withdraws that source's
 	// earlier result. It cannot compete on time with other sources.
 	before := len(resolved)

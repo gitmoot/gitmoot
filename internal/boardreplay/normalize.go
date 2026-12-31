@@ -757,7 +757,8 @@ func resolveSingleSource[T comparable](recs []versionedRecord[T]) sourceResoluti
 
 func eventSourceKey(ev Event) string {
 	if ev.SourceID != "" {
-		return ev.SourceNamespace + "|" + ev.SourceID
+		// A separator in either field must not join unrelated histories.
+		return fmt.Sprintf("src|%q|%q", ev.SourceNamespace, ev.SourceID)
 	}
 	if ev.EventID != "" {
 		return "ev|" + ev.EventID
@@ -830,7 +831,7 @@ func stableEventDedupKey(ev Event) string {
 		}
 	}
 	if ev.SourceID != "" {
-		return fmt.Sprintf("src|%s|%s|%s|%d|%s|%s|%s|%s",
+		return fmt.Sprintf("src|%q|%q|%q|%d|%s|%s|%q|%s",
 			ev.SourceNamespace, ev.Project, ev.Attempt, ev.Epoch, string(ev.Kind), sub, ev.SourceID, ver)
 	}
 	return fmt.Sprintf("ev|%s|%s|%d|%s|%s|%s|%s",
