@@ -243,10 +243,14 @@ func (s *Store) CloseBoard(ctx context.Context, p BoardPrincipal, in BoardClose,
 // boardUnresolvedKinds are the current items somebody still has to act on.
 const boardUnresolvedKinds = `('claim', 'question', 'blocked', 'ready')`
 
-// owedBoardItems selects what keeps an ended generation from being purged; its
-// arguments are owedBoardArgs.
-const owedBoardItems = `c.epoch = ? AND c.retired_seq = 0 AND c.kind IN ` + boardUnresolvedKinds +
+// boardItemOwed is true for a change c that keeps its ended generation from
+// being purged. It takes the time twice, for boardActionable.
+const boardItemOwed = `c.retired_seq = 0 AND c.kind IN ` + boardUnresolvedKinds +
 	` AND c.fallback_id = '' AND ` + boardActionable
+
+// owedBoardItems selects those of one generation; its arguments are
+// owedBoardArgs.
+const owedBoardItems = `c.epoch = ? AND ` + boardItemOwed
 
 func owedBoardArgs(epoch int64, now time.Time) []any {
 	stamp := formatWorkspaceTime(now)
@@ -295,8 +299,7 @@ func (s *Store) UnresolvedBoard(ctx context.Context, r BoardReconciler, ref Boar
 		if ref.Epoch == 0 {
 			stamp := formatWorkspaceTime(a.now)
 			err := a.tx.QueryRowContext(ctx, `SELECT b.epoch FROM boards b WHERE b.project = ? AND b.attempt = ? AND b.state != 'open'
-				ORDER BY EXISTS(SELECT 1 FROM board_changes c WHERE c.epoch = b.epoch AND c.retired_seq = 0
-					AND c.kind IN `+boardUnresolvedKinds+` AND c.fallback_id = '' AND `+boardActionable+`) DESC, b.epoch LIMIT 1`,
+				ORDER BY EXISTS(SELECT 1 FROM board_changes c WHERE c.epoch = b.epoch AND `+boardItemOwed+`) DESC, b.epoch LIMIT 1`,
 				ref.Project, ref.Attempt, stamp, stamp).Scan(&ref.Epoch)
 			if err != nil && !errors.Is(err, sql.ErrNoRows) {
 				return err
@@ -322,9 +325,11 @@ func (s *Store) UnresolvedBoard(ctx context.Context, r BoardReconciler, ref Boar
 
 // BoardFallback names the record that carries an unresolved item from now on: a
 // message, directive, note, awaited_fact or job in this store. It must be what
-// SourceKind says, still count, and belong to the board's project. A message or
-// directive that records no project must be between roster roles instead, and
-// addressed to the owner or to the role that owes the item.
+// SourceKind says, still count, and belong to the board's project; a message or
+// directive that records no project must be between roster roles instead. What
+// reaches one role only, so a message, directive or awaited_fact, must reach the
+// role that owes the item or the owner. An unowned claim is owed by nobody: the
+// owner may also give it to a roster role in a message or directive.
 type BoardFallback struct {
 	EventID    string `json:"event_id"`
 	SourceKind string `json:"source_kind"`
@@ -401,8 +406,24 @@ func reconcileBoardItemTx(ctx context.Context, a *boardAccess, epoch int64, fall
 	return err
 }
 
+// boardItemOwedBy is the role an unresolved item waits for, empty for a claim
+// that was abandoned.
+func boardItemOwedBy(item BoardChange) string {
+	switch item.Kind {
+	case BoardKindClaim:
+		return item.Responsible
+	case BoardKindBlocked:
+		return item.Unblocker
+	}
+	return item.Recipient
+}
+
 // boardFallbackCarriesTx checks a fallback against its own record.
 func boardFallbackCarriesTx(ctx context.Context, a *boardAccess, item BoardChange, fallback BoardFallback) (bool, error) {
+	owes := boardItemOwedBy(item)
+	mayCarry := func(role string) bool {
+		return slices.Contains(a.policy.Members, role) && (role == owes || role == a.policy.Owner)
+	}
 	if fallback.SourceKind == "job" {
 		var ok bool
 		err := a.tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM jobs WHERE id = ? AND lower(repo) = ?
@@ -417,17 +438,27 @@ func boardFallbackCarriesTx(ctx context.Context, a *boardAccess, item BoardChang
 		return false, fmt.Errorf("%w: fallback ID", ErrBoardInvalid)
 	}
 	if fallback.SourceKind == "awaited_fact" {
-		var waiter, kind, key string
-		err := a.tx.QueryRowContext(ctx, `SELECT lower(waiter_role), subject_kind, subject_key FROM awaited_facts
-			WHERE id = ? AND state IN ('waiting', 'satisfied')`, id).Scan(&waiter, &kind, &key)
+		fact := AwaitedFact{ID: id}
+		err := a.tx.QueryRowContext(ctx, `SELECT waiter_role, subject_kind, subject_key, state, created_at FROM awaited_facts
+			WHERE id = ? AND (state = 'satisfied' OR (state = 'waiting' AND NOT (`+awaitedFactDue+`)))`,
+			id, a.now.Format(time.RFC3339Nano)).
+			Scan(&fact.WaiterRole, &fact.SubjectKind, &fact.SubjectKey, &fact.State, &fact.CreatedAt)
 		if errors.Is(err, sql.ErrNoRows) {
 			return false, nil
 		}
-		if err != nil || kind != AwaitedFactSubjectReviewVerdict || !slices.Contains(a.policy.Members, waiter) {
+		if err != nil || fact.SubjectKind != AwaitedFactSubjectReviewVerdict || !mayCarry(strings.ToLower(fact.WaiterRole)) {
 			return false, err
 		}
-		repo, _, _, err := parseReviewVerdictSubjectKey(key)
-		return err == nil && strings.EqualFold(repo, item.Project), nil
+		repo, _, _, err := parseReviewVerdictSubjectKey(fact.SubjectKey)
+		if err != nil || !strings.EqualFold(repo, item.Project) {
+			return false, nil
+		}
+		if fact.State == AwaitedFactStateSatisfied {
+			return true, nil
+		}
+		// A wait the pull request has moved past will end without telling anybody.
+		reason, err := awaitedFactSupersededTx(ctx, a.tx, fact)
+		return err == nil && reason == "", err
 	}
 
 	// A directive is an inbox message of that kind, and both are journal notes.
@@ -436,8 +467,7 @@ func boardFallbackCarriesTx(ctx context.Context, a *boardAccess, item BoardChang
 	var control, cancelled, campaignFits bool
 	err = a.tx.QueryRowContext(ctx, `SELECT lower(n.repo), COALESCE(m.kind, ''), lower(COALESCE(m.sender, '')),
 			lower(COALESCE(m.recipient, '')), substr(n.body, 1, 5) = '[org:',
-			EXISTS(SELECT 1 FROM workflow_notes r WHERE r.workflow_id = n.workflow_id AND r.id > n.id
-				AND substr(r.body, 1, length('[org:directive-cancel id=' || n.id || ' ')) = '[org:directive-cancel id=' || n.id || ' '),
+			`+directiveMarkerExists("n.id", "cancel")+`,
 			COALESCE((SELECT MAX(named.repo = ?) FROM (
 				SELECT lower(repo) AS repo FROM workflow_notes WHERE workflow_id = n.workflow_id AND workflow_id != '' AND repo != ''
 				UNION ALL SELECT lower(repo) FROM jobs WHERE workflow_id = n.workflow_id AND workflow_id != '' AND repo != '') named), 1)
@@ -461,18 +491,14 @@ func boardFallbackCarriesTx(ctx context.Context, a *boardAccess, item BoardChang
 			return false, nil
 		}
 	}
+	assigned := owes == "" && sender == a.policy.Owner && slices.Contains(a.policy.Members, recipient)
+	if !assigned && !mayCarry(recipient) {
+		return false, nil
+	}
 	if repo != "" {
 		return repo == item.Project, nil
 	}
-	owes := item.Recipient
-	switch item.Kind {
-	case BoardKindClaim:
-		owes = item.Responsible
-	case BoardKindBlocked:
-		owes = item.Unblocker
-	}
-	return campaignFits && slices.Contains(a.policy.Members, sender) && slices.Contains(a.policy.Members, recipient) &&
-		(owes == "" || recipient == owes || recipient == a.policy.Owner), nil
+	return campaignFits && slices.Contains(a.policy.Members, sender), nil
 }
 
 // BoardRevoke ends one membership.
@@ -518,8 +544,8 @@ func (s *Store) SubscribeBoard(ctx context.Context, p BoardPrincipal, in BoardSu
 
 // RevokeBoardMember ends a membership for the rest of the generation: by the
 // owner for anyone else, or by a member for itself. The role loses access at
-// once, its unsent board wakes are retired and its claims are abandoned, not
-// handed to anybody.
+// once, its unsent board wakes are retired, claim offers made to it are
+// withdrawn and its claims are abandoned, not handed to anybody.
 func (s *Store) RevokeBoardMember(ctx context.Context, p BoardPrincipal, in BoardRevoke, now time.Time) (BoardRevoked, error) {
 	err := normalizeBoardOperation(&in.Ref, in.OperationID)
 	if err == nil {
@@ -552,6 +578,9 @@ func (s *Store) RevokeBoardMember(ctx context.Context, p BoardPrincipal, in Boar
 				return out, 0, fmt.Errorf("%w: not a current member", ErrBoardConflict)
 			}
 			if err := retireBoardWakesTx(ctx, a.tx, in.Ref.Epoch, 0, in.Role, "board membership revoked", a.now); err != nil {
+				return out, 0, err
+			}
+			if err := withdrawBoardOffersTx(ctx, a, in.Role); err != nil {
 				return out, 0, err
 			}
 			claims, err := currentBoardClaimsTx(ctx, a.tx, in.Ref.Epoch, a.now)

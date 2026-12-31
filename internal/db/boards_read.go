@@ -17,17 +17,16 @@ const (
 	BoardStageActed        = "acted"
 
 	// Streams filter differently, so a cursor counts only in its own.
-	boardStreamCurrent    = "current"
-	boardStreamUnresolved = "unresolved"
-	boardStreamChanges    = "changes"
-	boardStreamUnread     = "unread"
+	boardStreamCurrent = "current"
+	boardStreamChanges = "changes"
+	boardStreamUnread  = "unread"
 )
 
 // BoardRead asks for one page.
 type BoardRead struct {
-	// Ref with Epoch 0 is the newest generation. Only the owner may read an
-	// ended or replaced one, and of one it was not a member of, only the current
-	// unresolved items: it has to reconcile those.
+	// Ref with Epoch 0 is the newest generation. Only members read a board, and
+	// an ended or replaced one only the owner. An owner who was not a member of
+	// it gets what is left to reconcile from UnresolvedBoard, nothing here.
 	Ref BoardRef
 	// Cursor is the Cursor of the previous page; empty starts at the beginning.
 	// It is valid only with the same Unread.
@@ -36,7 +35,7 @@ type BoardRead struct {
 	Limit int
 	// Unread, for BoardChanges, keeps only current items that somebody else
 	// posted and the caller has not confirmed as seen or later. It needs a
-	// subscription.
+	// subscription and ends with the board, also for the owner.
 	Unread bool
 }
 
@@ -91,15 +90,17 @@ func (s *Store) readBoard(ctx context.Context, p BoardPrincipal, in BoardRead, s
 	}
 	var page BoardPage
 	err := s.withBoard(ctx, p, in.Ref, false, now, func(a *boardAccess) error {
-		board, state, member, err := readableBoardTx(ctx, a, in.Ref)
+		board, member, state, err := readableBoardTx(ctx, a, in.Ref)
 		if err != nil {
 			return err
 		}
-		if !member {
-			if state == BoardStateOpen || stream != boardStreamCurrent {
-				return ErrBoardUnavailable
+		if stream == boardStreamUnread {
+			if state != BoardStateOpen {
+				return ErrBoardClosed
 			}
-			stream = boardStreamUnresolved
+			if !member.subscribed {
+				return fmt.Errorf("%w: unread needs a subscription", ErrBoardInvalid)
+			}
 		}
 		after, err := parseBoardCursor(in.Cursor, board.BoardRef, a.role, stream, board.lastSeq)
 		if err != nil {
@@ -111,13 +112,7 @@ func (s *Store) readBoard(ctx context.Context, p BoardPrincipal, in BoardRead, s
 			where += ` AND c.retired_seq = 0 AND ` + boardActionable
 			args = append(args, stamp, stamp)
 		}
-		if stream == boardStreamUnresolved {
-			where += ` AND c.kind IN ` + boardUnresolvedKinds
-		}
 		if stream == boardStreamUnread {
-			if a.member == nil || !a.member.subscribed || board.Epoch != a.board.Epoch {
-				return fmt.Errorf("%w: unread needs a subscription", ErrBoardInvalid)
-			}
 			where += ` AND c.actor != ? AND NOT EXISTS(SELECT 1 FROM board_receipts r
 				WHERE r.epoch = c.epoch AND r.seq = c.seq AND r.role = ? AND r.stage != 'delivered')`
 			args = append(args, a.role, a.role)
@@ -151,33 +146,36 @@ func (s *Store) readBoard(ctx context.Context, p BoardPrincipal, in BoardRead, s
 	return page, nil
 }
 
-// readableBoardTx picks the generation the caller may read, with its state now
-// and whether the caller is a member of that very generation.
-func readableBoardTx(ctx context.Context, a *boardAccess, ref BoardRef) (boardRow, string, bool, error) {
+// readableBoardTx picks the generation the caller may read, with the caller's
+// membership of that very generation, never nil, and its state now.
+func readableBoardTx(ctx context.Context, a *boardAccess, ref BoardRef) (boardRow, *boardMember, string, error) {
 	if a.board == nil {
-		return boardRow{}, "", false, ErrBoardUnavailable
+		return boardRow{}, nil, "", ErrBoardUnavailable
 	}
 	board, member := *a.board, a.member
 	if ref.Epoch != 0 && ref.Epoch != board.Epoch {
 		if !a.isOwner() {
-			return boardRow{}, "", false, ErrBoardStale
+			return boardRow{}, nil, "", ErrBoardStale
 		}
 		var err error
 		if board, err = scanBoard(a.tx.QueryRowContext(ctx, `SELECT `+boardColumns+` FROM boards
 			WHERE epoch = ? AND project = ? AND attempt = ?`, ref.Epoch, ref.Project, ref.Attempt)); errors.Is(err, sql.ErrNoRows) {
-			return boardRow{}, "", false, ErrBoardStale
+			return boardRow{}, nil, "", ErrBoardStale
 		} else if err != nil {
-			return boardRow{}, "", false, err
+			return boardRow{}, nil, "", err
 		}
 		if member, err = boardMemberTx(ctx, a.tx, board.Epoch, a.role); err != nil {
-			return boardRow{}, "", false, err
+			return boardRow{}, nil, "", err
 		}
+	}
+	if member == nil {
+		return boardRow{}, nil, "", ErrBoardUnavailable
 	}
 	state := board.effectiveState(a.policy, a.now)
 	if state != BoardStateOpen && !a.isOwner() {
-		return boardRow{}, "", false, ErrBoardClosed
+		return boardRow{}, nil, "", ErrBoardClosed
 	}
-	return board, state, member != nil, nil
+	return board, member, state, nil
 }
 
 func listBoardMembersTx(ctx context.Context, tx *sql.Tx, epoch int64) ([]BoardMemberInput, error) {
@@ -290,12 +288,9 @@ func (s *Store) ExportBoard(ctx context.Context, p BoardPrincipal, ref BoardRef,
 		if !a.isOwner() || !a.policy.AllowExport {
 			return ErrBoardUnavailable
 		}
-		board, state, member, err := readableBoardTx(ctx, a, ref)
+		board, _, state, err := readableBoardTx(ctx, a, ref)
 		if err != nil {
 			return err
-		}
-		if !member {
-			return ErrBoardUnavailable
 		}
 		if state != BoardStateClosed {
 			return ErrBoardUnavailable

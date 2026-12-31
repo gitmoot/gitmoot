@@ -562,8 +562,16 @@ func listWakeOutboxObligations(
 // subject is wake_outbox, SELECT or UPDATE alike.
 var wakeOutboxDestinationEvidenceExists = wakeOutboxDirectiveMarkerExists("ack", "delivered")
 
-// wakeOutboxDirectiveMarkerExists is true when the directive's own workflow
-// holds a `[org:directive-<kind> id=<source_id> ` note for any of kinds.
+// wakeOutboxDirectiveMarkerExists is directiveMarkerExists for the directive a
+// wake_outbox row is about.
+func wakeOutboxDirectiveMarkerExists(kinds ...string) string {
+	return directiveMarkerExists("wake_outbox.source_id", kinds...)
+}
+
+// directiveMarkerExists is true when the directive's own workflow holds a
+// `[org:directive-<kind> id=<id> ` note for any of kinds. id is the SQL
+// expression of the directive's note ID in the enclosing statement, qualified
+// by a table name other than d and r.
 //
 // It is shaped for idx_workflow_notes_directive_markers (#2470): the partial
 // predicate selects only marker notes, and the indexed 64-character prefix is
@@ -573,34 +581,34 @@ var wakeOutboxDestinationEvidenceExists = wakeOutboxDirectiveMarkerExists("ack",
 //
 // The range is exact only while the marker prefix fits in the indexed 64
 // characters: a longer prefix would compare greater than every indexed value
-// and the range would drop true matches. source_id is free text, so a prefix
+// and the range would drop true matches. An outbox source_id is free text, so a prefix
 // longer than 64 skips the range and runs the original exact test alone.
 // Note ids keep real prefixes at 48 characters or less, so the fallback scan
 // is reachable only through malformed rows.
-func wakeOutboxDirectiveMarkerExists(kinds ...string) string {
+func directiveMarkerExists(id string, kinds ...string) string {
 	terms := make([]string, 0, len(kinds))
 	for _, kind := range kinds {
-		prefix := `'[org:directive-` + kind + ` id=' || wake_outbox.source_id || ' '`
+		prefix := `'[org:directive-` + kind + ` id=' || ` + id + ` || ' '`
 		// The marker prefix ends with a space; '!' is the next byte, so every
 		// body that starts with the prefix sorts in [prefix, upper).
-		upper := `'[org:directive-` + kind + ` id=' || wake_outbox.source_id || '!'`
+		upper := `'[org:directive-` + kind + ` id=' || ` + id + ` || '!'`
 		exact := `substr(r.body, 1, length(` + prefix + `)) = ` + prefix
-		indexed := wakeOutboxDirectiveNoteScan(`substr(r.body, 1, 64) >= ` + prefix +
-			` AND substr(r.body, 1, 64) < ` + upper + ` AND ` + exact)
+		indexed := directiveNoteScan(id, `substr(r.body, 1, 64) >= `+prefix+
+			` AND substr(r.body, 1, 64) < `+upper+` AND `+exact)
 		terms = append(terms, `(length(`+prefix+`) <= 64 AND `+indexed+`)`,
-			`(length(`+prefix+`) > 64 AND `+wakeOutboxDirectiveNoteScan(exact)+`)`)
+			`(length(`+prefix+`) > 64 AND `+directiveNoteScan(id, exact)+`)`)
 	}
 	return `(` + strings.Join(terms, "\n\t\t\tOR ") + `)`
 }
 
-// wakeOutboxDirectiveNoteScan is EXISTS over the marker notes in the
-// directive's own workflow that satisfy match.
-func wakeOutboxDirectiveNoteScan(match string) string {
+// directiveNoteScan is EXISTS over the marker notes in the workflow of
+// directive id that satisfy match.
+func directiveNoteScan(id, match string) string {
 	return `EXISTS (
 				SELECT 1
 				FROM workflow_notes d
 				JOIN workflow_notes r ON r.workflow_id = d.workflow_id
-				WHERE d.id = CAST(wake_outbox.source_id AS INTEGER)
+				WHERE d.id = CAST(` + id + ` AS INTEGER)
 					AND substr(r.body, 1, ` + directiveMarkerIndexTerm + `
 					AND ` + match + `
 			)`

@@ -8,6 +8,8 @@ import (
 	"strings"
 	"time"
 	"unicode"
+
+	"github.com/gitmoot/gitmoot/internal/orgrole"
 )
 
 // DefaultNotificationStaleAfter is how long a notification may stay pending
@@ -453,7 +455,7 @@ func parseOrgContent(content []byte) (OrgConfig, error) {
 					return OrgConfig{}, fmt.Errorf("parse [org].held_wake_watcher: %w", err)
 				}
 				v = strings.ToLower(strings.TrimSpace(v))
-				if v != "" && !validOrgRoleName(v) {
+				if v != "" && !orgrole.Valid(v) {
 					return OrgConfig{}, fmt.Errorf("org held_wake_watcher %q is not a role name", v)
 				}
 				cfg.heldWakeWatcher = v
@@ -707,7 +709,7 @@ func ValidateOrg(cfg OrgConfig) error {
 	roots := 0
 	for _, name := range names {
 		role := cfg.roles[name]
-		if !validOrgRoleName(name) {
+		if !orgrole.Valid(name) {
 			return fmt.Errorf("org role %q: invalid name", name)
 		}
 		if role.Name != "" && role.Name != name {
@@ -776,18 +778,6 @@ func ValidateOrg(cfg OrgConfig) error {
 		}
 	}
 	return nil
-}
-
-func validOrgRoleName(name string) bool {
-	if name == "" {
-		return false
-	}
-	for _, r := range name {
-		if !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '-') {
-			return false
-		}
-	}
-	return true
 }
 
 func normalizeOrgScope(scope string) (string, error) {

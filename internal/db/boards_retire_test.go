@@ -214,9 +214,9 @@ func TestBoardOwnerOutsideTheBoardMustEndItFirst(t *testing.T) {
 	if _, err := f.s.CloseBoard(ctx, f.as("ann"), BoardClose{OperationID: f.op(), Ref: opened.Ref}, boardTestNow); err != nil {
 		t.Fatal(err)
 	}
-	page, err := f.s.BoardCurrent(ctx, f.as("ann"), BoardRead{Ref: opened.Ref}, boardTestNow)
-	if err != nil || len(page.Items) != 1 || page.Items[0].EventID != ask.EventID {
-		t.Fatalf("ended board = %+v, %v, want the open question", page.Items, err)
+	owed, err := f.s.UnresolvedBoard(ctx, f.reconciler("ann"), opened.Ref, boardTestNow)
+	if err != nil || len(owed.Items) != 1 || owed.Items[0].EventID != ask.EventID {
+		t.Fatalf("ended board = %+v, %v, want the open question", owed.Items, err)
 	}
 }
 

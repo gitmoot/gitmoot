@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gitmoot/gitmoot/internal/orgrole"
 	"github.com/gitmoot/gitmoot/internal/reviewseverity"
 )
 
@@ -511,7 +512,7 @@ func ReviewerIdentity(agent, actingOrgRole string) (string, bool) {
 	if name := strings.TrimSpace(agent); name != "" {
 		return name, false
 	}
-	role := strings.ToLower(strings.TrimSpace(actingOrgRole))
+	role := orgrole.Normalize(actingOrgRole)
 	return role, role != ""
 }
 
@@ -1146,12 +1147,17 @@ ORDER BY created_at ASC, id ASC`, waiterRole, waiterRole, state, state)
 	return facts, rows.Err()
 }
 
+// awaitedFactDue is true for a wait whose deadline has passed at the time it
+// takes. It is NULL for a malformed deadline, so neither it nor its negation
+// selects that row.
+const awaitedFactDue = `julianday(deadline) <= julianday(?)`
+
 func (s *Store) ListDueAwaitedFacts(ctx context.Context, now time.Time) ([]AwaitedFact, error) {
 	rows, err := s.db.QueryContext(ctx, `
 SELECT id, waiter_role, subject_kind, subject_key, deadline, state,
 	resolution_detail, satisfied_at, expired_at, created_at, updated_at
 FROM awaited_facts
-WHERE state = 'waiting' AND julianday(deadline) <= julianday(?)
+WHERE state = 'waiting' AND `+awaitedFactDue+`
 ORDER BY deadline ASC, id ASC`, now.UTC().Format(time.RFC3339Nano))
 	if err != nil {
 		return nil, err

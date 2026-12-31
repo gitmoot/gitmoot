@@ -746,9 +746,9 @@ func TestBoardNewOwnerSeesOnlyUnresolvedOldWork(t *testing.T) {
 	f.policy.Owner, f.policy.AllowExport = "ann", true
 	f.open(first.Ref.Epoch)
 
-	page, err := f.s.BoardCurrent(ctx, f.as("ann"), BoardRead{Ref: first.Ref}, boardTestNow)
-	if err != nil || len(page.Items) != 1 || page.Items[0].EventID != open.EventID {
-		t.Fatalf("old generation = %+v, %v, want only the open question", page.Items, err)
+	owed, err := f.s.UnresolvedBoard(ctx, f.reconciler("ann"), first.Ref, boardTestNow)
+	if err != nil || len(owed.Items) != 1 || owed.Items[0].EventID != open.EventID {
+		t.Fatalf("old generation = %+v, %v, want only the open question", owed.Items, err)
 	}
 	_, err = f.s.BoardChanges(ctx, f.as("ann"), BoardRead{Ref: first.Ref}, boardTestNow)
 	wantBoardErr(t, "old history", err, ErrBoardUnavailable)

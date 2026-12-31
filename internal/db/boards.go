@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/gitmoot/gitmoot/internal/boardid"
+	"github.com/gitmoot/gitmoot/internal/orgrole"
 )
 
 // Release boards (#3464) are scoped views for one release team, off by
@@ -339,14 +340,17 @@ func (s *Store) loadBoardPolicy(ctx context.Context, project string, reconcile b
 	for _, list := range []*[]string{&p.Members, &p.InScope, &p.Reviewers} {
 		roles := make([]string, 0, len(*list))
 		for _, role := range *list {
-			if role = strings.ToLower(strings.TrimSpace(role)); role != "" {
+			if role = orgrole.Normalize(role); role != "" {
+				if !orgrole.Valid(role) {
+					return BoardPolicy{}, errors.New("invalid board role")
+				}
 				roles = append(roles, role)
 			}
 		}
 		*list = roles
 	}
-	p.Owner = strings.ToLower(strings.TrimSpace(p.Owner))
-	p.LocalRole = strings.ToLower(strings.TrimSpace(p.LocalRole))
+	p.Owner = orgrole.Normalize(p.Owner)
+	p.LocalRole = orgrole.Normalize(p.LocalRole)
 	switch {
 	case p.Mode != BoardModeOff && p.Mode != BoardModeShadow && p.Mode != BoardModeShared && p.Mode != BoardModeSelective:
 		return BoardPolicy{}, errors.New("board mode is not off, shadow, shared or selective")
@@ -664,8 +668,8 @@ func normalizeBoardIDs(what string, ids []string) ([]string, error) {
 }
 
 func normalizeBoardRole(role *string) error {
-	*role = strings.ToLower(strings.TrimSpace(*role))
-	if *role != "" && !boardid.Valid(*role) {
+	*role = orgrole.Normalize(*role)
+	if *role != "" && !orgrole.Valid(*role) {
 		return fmt.Errorf("%w: role", ErrBoardInvalid)
 	}
 	return nil

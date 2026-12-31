@@ -161,22 +161,22 @@ func retireBoardChangeTx(ctx context.Context, a *boardAccess, seq, by int64) err
 	return retireBoardWakesTx(ctx, a.tx, a.board.Epoch, seq, "", "board item is no longer current", a.now)
 }
 
-// requireBoardPeerTx checks a role somebody wants to address.
-func requireBoardPeerTx(ctx context.Context, a *boardAccess, role string) error {
+// requireBoardPeerTx returns the membership of a role somebody wants to address.
+func requireBoardPeerTx(ctx context.Context, a *boardAccess, role string) (*boardMember, error) {
 	member, err := boardMemberTx(ctx, a.tx, a.board.Epoch, role)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	ok := member != nil
 	if ok {
 		if ok, err = boardRoleEligibleTx(ctx, a.tx, a.policy, a.board.BoardRef, "", role, a.now); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	if !ok {
-		return fmt.Errorf("%w: %s is not an eligible member", ErrBoardInvalid, role)
+		return nil, fmt.Errorf("%w: %s is not an eligible member", ErrBoardInvalid, role)
 	}
-	return nil
+	return member, nil
 }
 
 // requireBoardExpiry checks an optional expiry against the board's own.
@@ -317,12 +317,17 @@ func postBoardChangeTx(ctx context.Context, a *boardAccess, in BoardPost) (Board
 	if !boardSubset(in.Scope, a.board.scopes) {
 		return BoardChange{}, fmt.Errorf("%w: scope is not on this board", ErrBoardInvalid)
 	}
+	var recipient *boardMember
 	for _, role := range []string{in.Responsible, in.Recipient, in.Unblocker} {
 		if role == "" {
 			continue
 		}
-		if err := requireBoardPeerTx(ctx, a, role); err != nil {
+		member, err := requireBoardPeerTx(ctx, a, role)
+		if err != nil {
 			return BoardChange{}, err
+		}
+		if role == in.Recipient {
+			recipient = member
 		}
 	}
 	for _, id := range in.DependsOn {
@@ -358,6 +363,10 @@ func postBoardChangeTx(ctx context.Context, a *boardAccess, in BoardPost) (Board
 		}
 		if in.Recipient == a.role || !slices.Equal(in.Scope, claim.Scope) {
 			return BoardChange{}, fmt.Errorf("%w: an offer names another role and the claim's exact scope", ErrBoardInvalid)
+		}
+		// An offer its recipient could not accept must not replace one that works.
+		if !boardSubset(claim.Scope, recipient.scopes) {
+			return BoardChange{}, fmt.Errorf("%w: the claim is outside the recipient's assigned scopes", ErrBoardInvalid)
 		}
 		offers, err := boardClaimOffersTx(ctx, a, in.ClaimID)
 		if err != nil {
@@ -582,6 +591,29 @@ func boardClaimTx(ctx context.Context, a *boardAccess, claimID string) (BoardCha
 func boardClaimOffersTx(ctx context.Context, a *boardAccess, claimID string) ([]BoardChange, error) {
 	return queryBoardChanges(ctx, a.tx, a.now, `c.epoch = ? AND c.retired_seq = 0 AND c.kind = 'ready' AND c.claim_id = ?`,
 		a.board.Epoch, claimID)
+}
+
+// withdrawBoardOffersTx ends the claim offers that role could still accept. Each
+// gets its own superseded entry, so a reader that follows the history learns of
+// it. Like ending a claim it needs no room: an offer ends only once.
+func withdrawBoardOffersTx(ctx context.Context, a *boardAccess, role string) error {
+	stamp := formatWorkspaceTime(a.now)
+	offers, err := queryBoardChanges(ctx, a.tx, a.now, `c.epoch = ? AND c.retired_seq = 0 AND c.kind = 'ready'
+		AND c.claim_id != '' AND c.recipient = ? AND `+boardActionable+` ORDER BY c.seq`, a.board.Epoch, role, stamp, stamp)
+	if err != nil {
+		return err
+	}
+	for _, offer := range offers {
+		ended, err := appendBoardChangeTx(ctx, a, BoardChange{Kind: BoardKindSuperseded, Basis: BoardBasisObserved,
+			Scope: offer.Scope, Actor: a.role, Replaces: offer.EventID})
+		if err != nil {
+			return err
+		}
+		if err := retireBoardChangeTx(ctx, a, offer.Seq, ended.Seq); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // endBoardClaimTx records release, abandon or transfer as the claim's new state

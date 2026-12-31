@@ -14,6 +14,7 @@ import (
 	"github.com/gitmoot/gitmoot/internal/db"
 	"github.com/gitmoot/gitmoot/internal/evidence"
 	"github.com/gitmoot/gitmoot/internal/execbackend"
+	"github.com/gitmoot/gitmoot/internal/orgrole"
 	"github.com/gitmoot/gitmoot/internal/prompts"
 	"github.com/gitmoot/gitmoot/internal/runtime"
 )
@@ -934,7 +935,7 @@ type OrgEnforcement struct {
 // NormalizeActingOrgRole is the canonical persisted representation of an
 // operator-selected org role.
 func NormalizeActingOrgRole(role string) string {
-	return strings.ToLower(strings.TrimSpace(role))
+	return orgrole.Normalize(role)
 }
 
 // OrgScopeDecision is the single org permission decision ladder. Callers that

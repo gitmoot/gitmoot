@@ -160,4 +160,20 @@ start_ticks = %d
 	if err != nil || got.Purged != 1 || got.Expired != 0 {
 		t.Fatalf("disabled board was not retired: %+v, %v", got, err)
 	}
+
+	// Org roles do not have the 64-byte limit of opaque board IDs. A role
+	// accepted by the registry and seat pin must also be able to enroll.
+	longRole := strings.Repeat("x", 65)
+	write(strings.ReplaceAll(strings.Replace(valid, "activation = 1", "activation = 2", 1), "lead", longRole))
+	p, err = store.AuthenticateLocalBoard(ctx, project)
+	if err != nil || p.Role() != longRole {
+		t.Fatalf("long org role: %q, %v", p.Role(), err)
+	}
+	open.Members[0].Role = longRole
+	open.OperationID = "open-again"
+	now = now.Add(32 * 24 * time.Hour)
+	open.ExpiresAt = now.Add(time.Hour)
+	if _, err := store.OpenBoard(ctx, p, open, now); err != nil {
+		t.Fatalf("enroll authorized org role: %v", err)
+	}
 }

@@ -8,6 +8,7 @@ import (
 
 	"github.com/BurntSushi/toml"
 	"github.com/gitmoot/gitmoot/internal/boardid"
+	"github.com/gitmoot/gitmoot/internal/orgrole"
 )
 
 // BoardConfig authorizes one attempt, not a repository-wide audience. A seat
@@ -119,7 +120,7 @@ func parseBoards(content []byte) map[string]BoardConfig {
 		}
 		seen := make(map[string]bool, len(b.Members))
 		for _, name := range b.Members {
-			if !validOrgRoleName(name) || seen[name] {
+			if !orgrole.Valid(name) || seen[name] {
 				return nil
 			}
 			seen[name] = true
@@ -128,13 +129,13 @@ func parseBoards(content []byte) map[string]BoardConfig {
 			}
 		}
 		for _, name := range b.Reviewers {
-			if !validOrgRoleName(name) {
+			if !orgrole.Valid(name) {
 				return nil
 			}
 		}
 		pins := make(map[BoardSeatPin]bool, len(b.Seats))
 		for name, pin := range b.Seats {
-			if !validOrgRoleName(name) || pin.PID <= 1 || pin.Start == 0 || pin.BootID == "" || pins[pin] {
+			if !orgrole.Valid(name) || pin.PID <= 1 || pin.Start == 0 || pin.BootID == "" || pins[pin] {
 				return nil
 			}
 			pins[pin] = true
