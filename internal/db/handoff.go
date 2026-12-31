@@ -217,7 +217,7 @@ func (s *Store) DirectiveHandoffs(ctx context.Context, items []OrgDirectiveOblig
 
 // QueueHandoffFollowup serializes with replies, replacements and other
 // sweepers. A busy seat keeps at most one pending reminder for this thread.
-func (s *Store) QueueHandoffFollowup(ctx context.Context, h HandoffClock, now time.Time, maxNudges int) (bool, error) {
+func (s *Store) QueueHandoffFollowup(ctx context.Context, h HandoffClock, now time.Time, maxNudges int, senderNotice string) (bool, error) {
 	if h.Blocked || h.Refused || maxNudges <= 0 {
 		return false, nil
 	}
@@ -263,6 +263,13 @@ func (s *Store) QueueHandoffFollowup(ctx context.Context, h HandoffClock, now ti
 		if h.AcceptedAt == "" {
 			result, err = tx.ExecContext(ctx, `UPDATE workflow_notes SET directive_last_nudged_at=?, directive_nudge_count=directive_nudge_count+1 WHERE id=? AND directive_nudge_count<?`, stamp, h.ID, maxNudges)
 		} else {
+			// The first reminder can also be the last. Commit the sender's
+			// notice before exhaustion, atomically with the recipient's ping.
+			if senderNotice != "" {
+				if _, err := sendOrgDirectiveOverdueNoticeTx(ctx, tx, h.ID, h.Sender, senderNotice, now); err != nil {
+					return false, err
+				}
+			}
 			result, err = tx.ExecContext(ctx, `UPDATE workflow_notes SET directive_last_nudged_at=?, directive_done_nudge_count=directive_done_nudge_count+1,
 			directive_exhausted_at=CASE WHEN directive_done_nudge_count+1>=? THEN ? ELSE '' END WHERE id=? AND directive_done_nudge_count<?`, stamp, maxNudges, stamp, h.ID, maxNudges)
 		}

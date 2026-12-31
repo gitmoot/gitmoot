@@ -143,11 +143,40 @@ func TestHandoffDirectiveNeedsItsRecipient(t *testing.T) {
 	if _, _, err := s.InsertReplacingOrgDirective(ctx, db.WorkflowNote{Author: "sender", Body: workflow.FormatOrgDirectiveNote("sender", "worker", "", "revised"), AddressedTarget: "worker", AddressedWakeKind: db.WakeOutboxKindDirective}, []int64{root.ID}, func(id, by int64) string { return workflow.FormatOrgDirectiveReplacedNote(id, "sender", by) }); err != nil {
 		t.Fatal(err)
 	}
-	if sent, err := s.QueueHandoffFollowup(ctx, h, now.Add(9*time.Hour), 3); err != nil || sent {
+	if sent, err := s.QueueHandoffFollowup(ctx, h, now.Add(9*time.Hour), 3, "stale notice"); err != nil || sent {
 		t.Fatalf("superseded follow-up: %v %v", sent, err)
 	}
 	sweepDirectives(t, s, sink, cfg, now.Add(10*time.Hour))
 	handoffMail(t, s, root.ID, 2)
+}
+
+func TestHandoffSenderNotifiedWhenFirstReminderExhaustsBudget(t *testing.T) {
+	ctx := t.Context()
+	home := t.TempDir()
+	cfg := writeDirectiveTTLConfig(t, home, "supervisor", 10*time.Minute, time.Hour, 1)
+	s := openDirectiveTTLStore(t, home)
+	defer s.Close()
+	root, _, err := s.InsertReplacingOrgDirective(ctx, db.WorkflowNote{
+		Author: "sender", Body: workflow.FormatOrgDirectiveNote("sender", "worker", "", "finish fixture"),
+		AddressedTarget: "worker", AddressedWakeKind: db.WakeOutboxKindDirective,
+	}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.UpdateHandoff(ctx, root.ID, "worker", "accept", "", time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	sink := &recordingSink{}
+	now := time.Now().UTC()
+	sweepDirectives(t, s, sink, cfg, now.Add(61*time.Minute))
+	sweepDirectives(t, s, sink, cfg, now.Add(3*time.Hour))
+	handoffMail(t, s, root.ID, 1)
+	if mail := directiveSystemMail(t, s, "sender"); len(mail) != 1 || !strings.Contains(mail[0].Body, fmt.Sprintf("Your directive %d to worker is overdue", root.ID)) {
+		t.Fatalf("sender should hear once at exhaustion: %+v", mail)
+	}
+	if item := readDirectiveTTLObligation(t, s, root.ID); item.ExhaustedAt == "" || item.SenderNotifiedAt == "" {
+		t.Fatalf("missing exhaustion or sender notice: %+v", item)
+	}
 }
 
 func TestHandoffFollowupSerializesWithProgress(t *testing.T) {
@@ -174,7 +203,7 @@ func TestHandoffFollowupSerializesWithProgress(t *testing.T) {
 		var wg sync.WaitGroup
 		for _, s := range []*db.Store{first, second} {
 			wg.Go(func() {
-				if _, err := s.QueueHandoffFollowup(ctx, h, at, 3); err != nil {
+				if _, err := s.QueueHandoffFollowup(ctx, h, at, 3, ""); err != nil {
 					t.Error(err)
 				}
 			})
@@ -196,7 +225,7 @@ func TestHandoffFollowupSerializesWithProgress(t *testing.T) {
 		if _, err := second.UpdateHandoff(ctx, root.ID, by, action, text, time.Time{}); err != nil {
 			t.Fatal(err)
 		}
-		if sent, err := first.QueueHandoffFollowup(ctx, h, at.Add(2*time.Hour), 3); err != nil || sent {
+		if sent, err := first.QueueHandoffFollowup(ctx, h, at.Add(2*time.Hour), 3, ""); err != nil || sent {
 			t.Fatalf("stale %s: %v %v", action, sent, err)
 		}
 		handoffMail(t, first, root.ID, 1)

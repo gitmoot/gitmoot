@@ -632,7 +632,7 @@ func evaluateOrgDirectiveTTLs(ctx context.Context, store *db.Store, sink events.
 		item.AckedAt = h.AcceptedAt
 		item.NudgeCount = max(item.NudgeCount, h.Pings)
 		item.DoneNudgeCount = max(item.DoneNudgeCount, h.ProgressPings)
-		if h.Blocked || h.Refused || item.ExhaustedAt != "" || h.Until != "" && now.Before(parseTranscriptStoreTime(h.Until)) {
+		if h.Blocked || h.Refused || item.ExhaustedAt != "" || h.Until != "" && !now.After(parseTranscriptStoreTime(h.Until)) {
 			// A declared wait must not hold up unrelated actionable work.
 			item.DoneTTLOverrideSeconds = 0
 			item.NudgeCount = orgConfig.DirectiveMaxNudges()
@@ -647,7 +647,7 @@ func evaluateOrgDirectiveTTLs(ctx context.Context, store *db.Store, sink events.
 			continue
 		}
 		if _, _, due := handoffDue(h, orgConfig, -1, now); due {
-			if _, err := store.QueueHandoffFollowup(ctx, h, now, orgConfig.DirectiveMaxNudges()); err != nil {
+			if _, err := store.QueueHandoffFollowup(ctx, h, now, orgConfig.DirectiveMaxNudges(), ""); err != nil {
 				writeLine(stdout, "peer handoff %d follow-up failed: %v", h.ID, err)
 			}
 		}
@@ -685,15 +685,16 @@ func evaluateOrgDirectiveTTLs(ctx context.Context, store *db.Store, sink events.
 			if count >= orgConfig.DirectiveMaxNudges() {
 				continue
 			}
-			sent, err := store.QueueHandoffFollowup(ctx, h, now, orgConfig.DirectiveMaxNudges())
+			var notice string
+			if phase == "completion" {
+				notice = directiveSenderNotice(orgConfig, item, from, to, anchor, ttl, workingSeats)
+			}
+			sent, err := store.QueueHandoffFollowup(ctx, h, now, orgConfig.DirectiveMaxNudges(), notice)
 			if err != nil {
 				writeLine(stdout, "directive %d follow-up failed: %v", item.ID, err)
 			}
 			if !sent {
 				continue
-			}
-			if phase == "completion" {
-				notifyDirectiveSenderOverdue(ctx, store, orgConfig, item, from, to, anchor, ttl, workingSeats, stdout, now)
 			}
 			if count+1 >= orgConfig.DirectiveMaxNudges() {
 				events.EmitEvent(ctx, sink, buildDirectiveEscalationEvent(item, orgConfig, from, to, phase, count+1, now))
@@ -821,21 +822,25 @@ func notifyDirectiveSenderOverdue(
 	stdout io.Writer,
 	now time.Time,
 ) {
-	role, ok := orgConfig.Role(sender)
-	if item.SenderNotifiedAt != "" || !ok || strings.TrimSpace(role.Parent) == "" || strings.EqualFold(role.Name, target) {
+	body := directiveSenderNotice(orgConfig, item, sender, target, receivedAt, ttl, working)
+	if body == "" {
 		return
 	}
-	_, targetWorking := working[strings.ToLower(strings.TrimSpace(target))]
-	sent, err := store.SendOrgDirectiveOverdueNotice(ctx, item.ID, role.Name,
-		directiveSenderOverdueNoticeBody(item.ID, role.Name, target, receivedAt, ttl, targetWorking), now)
+	sent, err := store.SendOrgDirectiveOverdueNotice(ctx, item.ID, sender, body, now)
 	if err != nil {
 		writeLine(stdout, "message directive %d sender overdue notice failed: %v", item.ID, err)
 	} else if sent {
-		writeLine(stdout, "message directive %d first overdue: told its sender %s", item.ID, role.Name)
+		writeLine(stdout, "message directive %d first overdue: told its sender %s", item.ID, sender)
 	}
 }
 
-func directiveSenderOverdueNoticeBody(id int64, sender, target string, receivedAt time.Time, ttl time.Duration, targetWorking bool) string {
+func directiveSenderNotice(cfg config.OrgConfig, item db.OrgDirectiveObligation, sender, target string, receivedAt time.Time, ttl time.Duration, working map[string]struct{}) string {
+	role, ok := cfg.Role(sender)
+	if item.SenderNotifiedAt != "" || !ok || strings.TrimSpace(role.Parent) == "" || strings.EqualFold(role.Name, target) {
+		return ""
+	}
+	_, targetWorking := working[strings.ToLower(strings.TrimSpace(target))]
+	id := item.ID
 	state := ""
 	if targetWorking {
 		state = fmt.Sprintf(" %s is working right now, on this or something else.", target)

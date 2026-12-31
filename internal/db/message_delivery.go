@@ -132,8 +132,19 @@ func (s *Store) sendOrgDirectiveOverdueNoticeOnce(ctx context.Context, id int64,
 		return false, err
 	}
 	defer tx.Rollback()
+	sent, err := sendOrgDirectiveOverdueNoticeTx(ctx, tx, id, sender, body, now)
+	if err != nil || !sent {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func sendOrgDirectiveOverdueNoticeTx(ctx context.Context, tx *sql.Tx, id int64, sender, body string, now time.Time) (bool, error) {
 	result, err := tx.ExecContext(ctx, `
-UPDATE workflow_notes SET directive_sender_notified_at = ?
+ UPDATE workflow_notes SET directive_sender_notified_at = ?
 WHERE id = ?
 	AND directive_sender_notified_at = ''
 	AND TRIM(directive_exhausted_at) = ''
@@ -153,9 +164,6 @@ WHERE id = ?
 		return false, err
 	}
 	if err := insertSystemMessageTx(ctx, tx, sender, body); err != nil {
-		return false, err
-	}
-	if err := tx.Commit(); err != nil {
 		return false, err
 	}
 	return true, nil
