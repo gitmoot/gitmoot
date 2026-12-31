@@ -126,14 +126,12 @@ func replayUnit(unitKey string, u UnitInput, datasetWindow TimeWindow, defaultCl
 	activeClaimsByEpoch := map[int]map[string]activeClaim{}
 
 	type trackedWake struct {
-		key              string
-		cause            string
-		class            WakeClassification
-		finalState       string
-		isTurnAttachment bool
-		deliveryBytes    *int64
-		deliveryLatMs    *int64
-		observerEnabled  *bool
+		cause           string
+		class           WakeClassification
+		finalState      string
+		deliveryBytes   *int64
+		deliveryLatMs   *int64
+		observerEnabled *bool
 	}
 	relayKeys := map[string]struct{}{}
 	wakeKeys := map[string]struct{}{}
@@ -271,14 +269,12 @@ func replayUnit(unitKey string, u UnitInput, datasetWindow TimeWindow, defaultCl
 					continue
 				}
 				w = &trackedWake{
-					key:              wKey,
-					cause:            ev.WakeCause,
-					class:            ev.WakeClass,
-					finalState:       ev.DeliveryState,
-					isTurnAttachment: ev.WakeCause == "turn_attachment",
-					deliveryBytes:    ev.DeliveryBytes,
-					deliveryLatMs:    ev.DeliveryLatencyMs,
-					observerEnabled:  ev.ObserverEnabled,
+					cause:           ev.WakeCause,
+					class:           ev.WakeClass,
+					finalState:      ev.DeliveryState,
+					deliveryBytes:   ev.DeliveryBytes,
+					deliveryLatMs:   ev.DeliveryLatencyMs,
+					observerEnabled: ev.ObserverEnabled,
 				}
 				if wKey != "" {
 					wakeByKey[wKey] = w
@@ -738,7 +734,7 @@ func replayUnit(unitKey string, u UnitInput, datasetWindow TimeWindow, defaultCl
 			continue
 		}
 		hasDeliveryCost := w.deliveryBytes != nil || w.deliveryLatMs != nil || w.observerEnabled != nil
-		if w.isTurnAttachment {
+		if w.cause == "turn_attachment" {
 			// Turn attachments ride an existing turn: never count as a submitted
 			// wake, while still accounting their delivery bytes/latency and
 			// observer overhead as coordination cost.

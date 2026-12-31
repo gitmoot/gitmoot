@@ -594,6 +594,128 @@ func TestObserverDisjointPartitionsImmutableFreezeAndNegativePaths(t *testing.T)
 		}
 	}
 
+	// R3 Findings #2 & #3:
+	// (a) Crash-leftover temp files (.tmp-*.json complete copy AND empty .tmp-*.partial)
+	//     must NEVER inflate 2 units into a 3-unit cohort, must NEVER fail publish/purge
+	//     with EOF, and must be removed under the scope lock.
+	// (b) Canonical digest-named file whose internal AttemptDigest mismatches filename fails closed.
+	// (c) Context cancellation interrupts lockScope wait, and holds added while a purge
+	//     waits for the scope lock are resolved AFTER acquiring the lock so the record is kept.
+	remStore, err := OpenFrozenStore(t.TempDir(), h.project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.policy.AllowExport = true
+	h.policy.Mode = db.BoardModeShared
+	h.policy.Owner = "lead-owner"
+	var remOwner db.BoardPrincipal
+	var rec0Digest string
+	for i, att := range []string{"rem-0", "rem-1"} {
+		remOwner, _ = h.openAndCloseAttempt(att, now, now.Add(10*time.Minute))
+		u := syntheticClosedUnit(att, boardreplay.ArmA, "normal", now, false, 150, 15, 500)
+		rcpt, err := remStore.FreezeClosedUnit(ctx, h.store, remOwner, u, u.Window, "sanctioned_metadata_v1", retainUntil, now.Add(10*time.Minute))
+		if err != nil {
+			t.Fatalf("freeze %s: %v", att, err)
+		}
+		if i == 0 {
+			rec0Digest = rcpt.AttemptDigest
+		}
+	}
+	unitDir := filepath.Join(remStore.ScopeRoot(), unitsSubdir)
+	rec0Bytes, err := os.ReadFile(filepath.Join(unitDir, rec0Digest+".json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Plant complete .tmp-123.json copy + empty truncated .tmp-9.partial + root temp remnant.
+	if err := os.WriteFile(filepath.Join(unitDir, ".tmp-123.json"), rec0Bytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(unitDir, ".tmp-9.partial"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(remStore.ScopeRoot(), ".tmp-state.partial"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	remFeed, err := remStore.PublishObserverBatch(ctx, h.store, remOwner, 3, now.Add(11*time.Minute))
+	if err != nil || !remFeed.Suppressed || remFeed.SuppressionReason != "small_cohort" {
+		t.Fatalf("2 real units + leftover .tmp copy must stay suppressed (small_cohort), got %+v, err=%v", remFeed, err)
+	}
+	for _, gone := range []string{
+		filepath.Join(unitDir, ".tmp-123.json"),
+		filepath.Join(unitDir, ".tmp-9.partial"),
+		filepath.Join(remStore.ScopeRoot(), ".tmp-state.partial"),
+	} {
+		if _, err := os.Stat(gone); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected stale temp file %s to be cleaned under lock, stat err=%v", gone, err)
+		}
+	}
+	// Mismatched canonical digest filename must fail closed.
+	bogusName := filepath.Join(unitDir, strings.Repeat("0", 64)+".json")
+	if err := os.WriteFile(bogusName, rec0Bytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := remStore.PublishObserverBatch(ctx, h.store, remOwner, 3, now.Add(11*time.Minute)); err == nil {
+		t.Fatal("mismatched canonical filename vs AttemptDigest must fail closed")
+	}
+	if err := os.Remove(bogusName); err != nil {
+		t.Fatal(err)
+	}
+
+	// Lock wait + context cancellation + hold added while waiting for lock!
+	holder, err := OpenFrozenStore(filepath.Dir(remStore.ScopeRoot()), h.project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unlockHeld, err := holder.lockScope(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cancelCtx, cancel := context.WithTimeout(ctx, 40*time.Millisecond)
+	defer cancel()
+	if _, err := remStore.PurgeAnalysis(cancelCtx, h.store); !errors.Is(err, context.DeadlineExceeded) {
+		unlockHeld()
+		t.Fatalf("PurgeAnalysis waiting on scope lock must honor ctx cancellation, got %v", err)
+	}
+	// Now start PurgeAnalysis waiting on the lock, add Preserve=[rem-0, rem-1] BEFORE
+	// releasing the lock, then release: PurgeAnalysis must resolve holds AFTER acquiring lock!
+	purgeDone := make(chan struct {
+		res PurgeResult
+		err error
+	}, 1)
+	go func() {
+		r, e := remStore.PurgeAnalysis(ctx, h.store)
+		purgeDone <- struct {
+			res PurgeResult
+			err error
+		}{r, e}
+	}()
+	time.Sleep(25 * time.Millisecond)
+	h.mu.Lock()
+	h.policy.Preserve = []string{"rem-0", "rem-1"}
+	h.mu.Unlock()
+	unlockHeld()
+	gotPurge := <-purgeDone
+	if gotPurge.err != nil || gotPurge.res.UnitsRemoved != 0 || gotPurge.res.SkippedPreserved != 2 {
+		t.Fatalf("hold added while waiting for scope lock must protect records, got %+v, err=%v", gotPurge.res, gotPurge.err)
+	}
+	// Re-plant crash leftovers, lift holds, verify PurgeAnalysis cleans both real records AND temp remnants.
+	if err := os.WriteFile(filepath.Join(unitDir, ".tmp-777.json"), rec0Bytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(unitDir, ".tmp-888.partial"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h.mu.Lock()
+	h.policy.Preserve = nil
+	h.mu.Unlock()
+	cleanRes, err := remStore.PurgeAnalysis(ctx, h.store)
+	if err != nil || cleanRes.UnitsRemoved != 2 || cleanRes.SkippedPreserved != 0 {
+		t.Fatalf("PurgeAnalysis with temp leftovers = %+v, err=%v; want removed=2 skipped=0", cleanRes, err)
+	}
+	if entries, err := os.ReadDir(unitDir); err != nil || len(entries) != 0 {
+		t.Fatalf("expected units/ completely empty after PurgeAnalysis (including .tmp remnants), got %v, err=%v", entries, err)
+	}
+
 	// Verify AllowExport=false, non-owner, reviewer, and off mode deny ReadFeed.
 	h.policy.AllowExport = false
 	if _, err := obs.ReadFeed(ctx, owner, now.Add(15*time.Minute)); !errors.Is(err, db.ErrBoardUnavailable) {
@@ -641,10 +763,13 @@ func TestBoardObserverHasNoNetworkExecOrInferenceImports(t *testing.T) {
 		"github.com/gitmoot/gitmoot/internal/db":          true,
 	}
 	allowedSyscall := map[string]bool{
-		"Flock":   true,
-		"LOCK_EX": true,
-		"LOCK_UN": true,
-		"EINTR":   true,
+		"Flock":       true,
+		"LOCK_EX":     true,
+		"LOCK_NB":     true,
+		"LOCK_UN":     true,
+		"EINTR":       true,
+		"EWOULDBLOCK": true,
+		"EAGAIN":      true,
 	}
 	matches, err := filepath.Glob("*.go")
 	if err != nil {

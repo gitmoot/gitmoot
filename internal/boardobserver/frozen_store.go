@@ -57,7 +57,7 @@ const (
 // closed-board freeze authority against live board policy (satisfied by *db.Store).
 type ExportAuthorizer interface {
 	AuthorizeBoardExport(ctx context.Context, p db.BoardPrincipal, project string, now time.Time) error
-	AuthorizeBoardFreeze(ctx context.Context, p db.BoardPrincipal, ref db.BoardRef, now time.Time) (db.BoardFreezeAuth, error)
+	AuthorizeBoardFreeze(ctx context.Context, p db.BoardPrincipal, ref db.BoardRef, now time.Time) (string, error)
 }
 
 // HoldResolver reads active preservation holds for a project from live policy
@@ -176,14 +176,14 @@ func (s *FrozenStore) FreezeClosedUnit(
 	if err != nil || unitProject != s.project {
 		return FrozenReceipt{}, db.ErrBoardUnavailable
 	}
-	freezeAuth, err := auth.AuthorizeBoardFreeze(ctx, principal, db.BoardRef{
+	freezeOwner, err := auth.AuthorizeBoardFreeze(ctx, principal, db.BoardRef{
 		Project: s.project,
 		Attempt: unit.Attempt,
 	}, now)
 	if err != nil {
 		return FrozenReceipt{}, db.ErrBoardUnavailable
 	}
-	if strings.ToLower(strings.TrimSpace(unit.Owner)) != freezeAuth.Owner {
+	if strings.ToLower(strings.TrimSpace(unit.Owner)) != freezeOwner {
 		return FrozenReceipt{}, db.ErrBoardUnavailable
 	}
 	if unit.MetadataExpired {
@@ -221,9 +221,9 @@ func (s *FrozenStore) FreezeClosedUnit(
 	contentDigest := hex.EncodeToString(contentSum[:])
 
 	wantScope := computeScopeDigest(s.project)
-	wantOwner := computeOwnerDigest(s.project, freezeAuth.Owner)
+	wantOwner := computeOwnerDigest(s.project, freezeOwner)
 
-	unlock, err := s.lockScope()
+	unlock, err := s.lockScope(ctx)
 	if err != nil {
 		return FrozenReceipt{}, err
 	}
@@ -259,17 +259,7 @@ func (s *FrozenStore) FreezeClosedUnit(
 	if err := s.ensureDirsLocked(); err != nil {
 		return FrozenReceipt{}, err
 	}
-	if err := writePrivateJSONExclusive(unitPath, rec); err != nil {
-		if errors.Is(err, os.ErrExist) {
-			receipt, found, checkErr := checkExistingFrozenRecord(unitPath, wantScope, wantOwner, attemptDigest, contentDigest, retainUntil)
-			if checkErr != nil {
-				return FrozenReceipt{}, checkErr
-			}
-			if found {
-				return receipt, nil
-			}
-			return FrozenReceipt{}, fmt.Errorf("%w: frozen unit already exists and is immutable", db.ErrBoardConflict)
-		}
+	if err := writePrivateJSONAtomic(unitPath, rec); err != nil {
 		return FrozenReceipt{}, err
 	}
 	return FrozenReceipt{
@@ -310,20 +300,24 @@ func (s *FrozenStore) PurgeExpired(ctx context.Context, holds HoldResolver, now 
 	if holds == nil {
 		return PurgeResult{}, db.ErrBoardUnavailable
 	}
-	heldDigests, err := s.resolveHeldDigests(ctx, holds)
-	if err != nil {
-		return PurgeResult{}, err
-	}
 	if _, err := os.Stat(s.root); errors.Is(err, os.ErrNotExist) {
+		if _, err := s.resolveHeldDigests(ctx, holds); err != nil {
+			return PurgeResult{}, err
+		}
 		return PurgeResult{}, nil
 	}
 	now = now.UTC()
 
-	unlock, err := s.lockScope()
+	unlock, err := s.lockScope(ctx)
 	if err != nil {
 		return PurgeResult{}, err
 	}
 	defer unlock()
+
+	heldDigests, err := s.resolveHeldDigests(ctx, holds)
+	if err != nil {
+		return PurgeResult{}, err
+	}
 
 	records, err := s.loadRecordsLocked()
 	if err != nil {
@@ -368,19 +362,23 @@ func (s *FrozenStore) PurgeAnalysis(ctx context.Context, holds HoldResolver) (Pu
 	if holds == nil {
 		return PurgeResult{}, db.ErrBoardUnavailable
 	}
-	heldDigests, err := s.resolveHeldDigests(ctx, holds)
-	if err != nil {
-		return PurgeResult{}, err
-	}
 	if _, err := os.Stat(s.root); errors.Is(err, os.ErrNotExist) {
+		if _, err := s.resolveHeldDigests(ctx, holds); err != nil {
+			return PurgeResult{}, err
+		}
 		return PurgeResult{}, nil
 	}
 
-	unlock, err := s.lockScope()
+	unlock, err := s.lockScope(ctx)
 	if err != nil {
 		return PurgeResult{}, err
 	}
 	defer unlock()
+
+	heldDigests, err := s.resolveHeldDigests(ctx, holds)
+	if err != nil {
+		return PurgeResult{}, err
+	}
 
 	records, err := s.loadRecordsLocked()
 	if err != nil {
@@ -438,9 +436,12 @@ func (s *FrozenStore) ensureDirsLocked() error {
 }
 
 // lockScope acquires an exclusive advisory flock on the project scope directory
-// so concurrent FrozenStore instances and separate processes serialize freeze,
-// publish, and purge operations without lost updates or write-once races.
-func (s *FrozenStore) lockScope() (func(), error) {
+// while honoring ctx cancellation so concurrent FrozenStore instances and
+// separate processes serialize freeze, publish, and purge operations cleanly.
+func (s *FrozenStore) lockScope(ctx context.Context) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if err := os.MkdirAll(s.root, 0o700); err != nil {
 		return nil, err
 	}
@@ -453,12 +454,24 @@ func (s *FrozenStore) lockScope() (func(), error) {
 		return nil, fmt.Errorf("open observer scope lock: %w", err)
 	}
 	for {
-		err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX)
-		if !errors.Is(err, syscall.EINTR) {
+		err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if err == nil {
 			break
 		}
-	}
-	if err != nil {
+		if errors.Is(err, syscall.EINTR) {
+			continue
+		}
+		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
+			timer := time.NewTimer(5 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				_ = f.Close()
+				return nil, ctx.Err()
+			case <-timer.C:
+			}
+			continue
+		}
 		_ = f.Close()
 		return nil, fmt.Errorf("lock observer scope: %w", err)
 	}
@@ -468,8 +481,45 @@ func (s *FrozenStore) lockScope() (func(), error) {
 	}, nil
 }
 
+func cleanupStaleTempFilesLocked(dir string) error {
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasPrefix(e.Name(), ".tmp-") {
+			if err := os.Remove(filepath.Join(dir, e.Name())); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func isCanonicalUnitFilename(name string) bool {
+	if len(name) != 64+len(".json") || !strings.HasSuffix(name, ".json") {
+		return false
+	}
+	for i := range 64 {
+		c := name[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *FrozenStore) loadRecordsLocked() ([]FrozenRecord, error) {
+	if err := cleanupStaleTempFilesLocked(s.root); err != nil {
+		return nil, err
+	}
 	unitDir := filepath.Join(s.root, unitsSubdir)
+	if err := cleanupStaleTempFilesLocked(unitDir); err != nil {
+		return nil, err
+	}
 	entries, err := os.ReadDir(unitDir)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
@@ -479,7 +529,7 @@ func (s *FrozenStore) loadRecordsLocked() ([]FrozenRecord, error) {
 	}
 	names := make([]string, 0, len(entries))
 	for _, e := range entries {
-		if !e.IsDir() && strings.HasSuffix(e.Name(), ".json") {
+		if !e.IsDir() && isCanonicalUnitFilename(e.Name()) {
 			names = append(names, e.Name())
 		}
 	}
@@ -491,7 +541,8 @@ func (s *FrozenStore) loadRecordsLocked() ([]FrozenRecord, error) {
 			return nil, err
 		}
 		if rec.ContractVersion != boardreplay.ContractVersion || rec.AttemptDigest == "" ||
-			rec.ContentDigest == "" || rec.ScopeDigest == "" || rec.OwnerDigest == "" {
+			rec.ContentDigest == "" || rec.ScopeDigest == "" || rec.OwnerDigest == "" ||
+			rec.AttemptDigest+".json" != name {
 			return nil, errors.New("invalid frozen measurement record")
 		}
 		records = append(records, rec)
@@ -569,7 +620,7 @@ func writePrivateTempJSON(dir string, v any) (string, error) {
 		return "", err
 	}
 	data = append(data, '\n')
-	tmp, err := os.CreateTemp(dir, ".tmp-*.json")
+	tmp, err := os.CreateTemp(dir, ".tmp-*.partial")
 	if err != nil {
 		return "", err
 	}
@@ -606,16 +657,4 @@ func writePrivateJSONAtomic(path string, v any) error {
 		return err
 	}
 	return nil
-}
-
-// writePrivateJSONExclusive atomically creates path only if it does not yet
-// exist (via hard-link from a private 0600 temp file), enforcing write-once
-// immutability at the filesystem level even across independent processes.
-func writePrivateJSONExclusive(path string, v any) error {
-	tmpName, err := writePrivateTempJSON(filepath.Dir(path), v)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = os.Remove(tmpName) }()
-	return os.Link(tmpName, path)
 }

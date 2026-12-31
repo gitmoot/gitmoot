@@ -344,21 +344,16 @@ func (s *Store) AuthorizeBoardExport(ctx context.Context, p BoardPrincipal, proj
 	})
 }
 
-// BoardFreezeAuth confirms that a closed board may be frozen by its owner.
-type BoardFreezeAuth struct {
-	Ref   BoardRef
-	Owner string
-}
-
 // AuthorizeBoardFreeze verifies that p is currently the authenticated,
 // non-reviewing release owner of ref.Project with AllowExport enabled, AND that
-// ref names a closed board whose recorded owner matches p.Role(). Open, absent,
-// or foreign-owned boards fail closed with ErrBoardUnavailable.
-func (s *Store) AuthorizeBoardFreeze(ctx context.Context, p BoardPrincipal, ref BoardRef, now time.Time) (BoardFreezeAuth, error) {
+// ref names a closed board whose recorded owner matches p.Role(). It returns
+// the verified board owner role, or ErrBoardUnavailable on open, absent, or
+// foreign-owned boards.
+func (s *Store) AuthorizeBoardFreeze(ctx context.Context, p BoardPrincipal, ref BoardRef, now time.Time) (string, error) {
 	if err := ref.normalize(); err != nil {
-		return BoardFreezeAuth{}, ErrBoardUnavailable
+		return "", ErrBoardUnavailable
 	}
-	var out BoardFreezeAuth
+	var owner string
 	err := s.withBoard(ctx, p, ref, false, now, func(a *boardAccess) error {
 		if !a.isOwner() || !a.policy.AllowExport {
 			return ErrBoardUnavailable
@@ -370,16 +365,13 @@ func (s *Store) AuthorizeBoardFreeze(ctx context.Context, p BoardPrincipal, ref 
 		if state != BoardStateClosed || board.owner != a.role {
 			return ErrBoardUnavailable
 		}
-		out = BoardFreezeAuth{
-			Ref:   board.BoardRef,
-			Owner: board.owner,
-		}
+		owner = board.owner
 		return nil
 	})
 	if err != nil {
-		return BoardFreezeAuth{}, err
+		return "", err
 	}
-	return out, nil
+	return owner, nil
 }
 
 // BoardPreservedAttempts returns the project's preservation-held attempt IDs

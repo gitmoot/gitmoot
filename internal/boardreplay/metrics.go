@@ -65,25 +65,6 @@ type ObserverWakeAggregate struct {
 	ByCause          map[string]int             `json:"by_cause,omitempty"`
 }
 
-// CellObserverOverhead compares observer-disabled vs observer-enabled delivery
-// bytes and latency STRICTLY WITHIN a single live (arm, stratum, activity_band)
-// cell (never mixing shadow with live or pooling across arms/strata). For each
-// delivery dimension independently, both observer-off and observer-on complete
-// counts must be >= minCohortSize and any remainder against the cell's complete
-// delivery total must be 0 or >= minCohortSize before stats or deltas emit.
-type CellObserverOverhead struct {
-	Suppressed         bool                  `json:"suppressed"`
-	SuppressionReason  string                `json:"suppression_reason,omitempty"`
-	Inconclusive       bool                  `json:"inconclusive"`
-	InconclusiveReason string                `json:"inconclusive_reason,omitempty"`
-	ObserverOffBytes   *ObserverDistribution `json:"observer_off_bytes,omitempty"`
-	ObserverOnBytes    *ObserverDistribution `json:"observer_on_bytes,omitempty"`
-	ObserverOffLatency *ObserverDistribution `json:"observer_off_latency_ms,omitempty"`
-	ObserverOnLatency  *ObserverDistribution `json:"observer_on_latency_ms,omitempty"`
-	BytesDeltaMean     *float64              `json:"bytes_delta_mean"`
-	LatencyMsDeltaMean *float64              `json:"latency_ms_delta_mean"`
-}
-
 func (m UnitMeasurement) hasMissingCost() bool {
 	_, ok := unitTotalTokens(m)
 	return !ok
@@ -252,105 +233,6 @@ func toObserverDist(d *DistributionSummary, minCohortSize int) *ObserverDistribu
 func summarizeObserverDist(values []float64, eligible, minCohortSize int) ObserverDistribution {
 	full := summarizeDist(values, eligible, minCohortSize)
 	return *toObserverDist(&full, minCohortSize)
-}
-
-// buildCellObserverOverhead computes observer off vs on delivery overhead
-// strictly within one (arm, stratum, activity_band) cell.
-func buildCellObserverOverhead(arm Arm, members []UnitMeasurement, minCohortSize int) *CellObserverOverhead {
-	if arm == ArmShadow || arm == ArmUnknown {
-		return &CellObserverOverhead{
-			Inconclusive:       true,
-			InconclusiveReason: "observer_overhead_live_arms_only",
-		}
-	}
-	var offBytes, onBytes, offLat, onLat []float64
-	offUnits := 0
-	onUnits := 0
-	mixedOrUnlabeled := 0
-	totalCompleteBytes := 0
-	totalCompleteLat := 0
-	for _, m := range members {
-		if _, ok := completeTokenMetric(m.Measures.DeliveryBytes); ok {
-			totalCompleteBytes++
-		}
-		if _, ok := completeFloatMetric(m.Measures.DeliveryLatencyMs); ok {
-			totalCompleteLat++
-		}
-		offB, hasOffB := completeTokenMetric(m.Measures.DeliveryBytesObserverOff)
-		onB, hasOnB := completeTokenMetric(m.Measures.DeliveryBytesObserverOn)
-		offL, hasOffL := completeFloatMetric(m.Measures.DeliveryLatencyMsObserverOff)
-		onL, hasOnL := completeFloatMetric(m.Measures.DeliveryLatencyMsObserverOn)
-		hasOff := hasOffB || hasOffL
-		hasOn := hasOnB || hasOnL
-		switch {
-		case hasOff && !hasOn:
-			offUnits++
-			if hasOffB {
-				offBytes = append(offBytes, offB)
-			}
-			if hasOffL {
-				offLat = append(offLat, offL)
-			}
-		case hasOn && !hasOff:
-			onUnits++
-			if hasOnB {
-				onBytes = append(onBytes, onB)
-			}
-			if hasOnL {
-				onLat = append(onLat, onL)
-			}
-		default:
-			mixedOrUnlabeled++
-		}
-	}
-	if offUnits == 0 && onUnits == 0 {
-		return &CellObserverOverhead{
-			Inconclusive:       true,
-			InconclusiveReason: "missing_observer_split",
-		}
-	}
-	if offUnits < minCohortSize || onUnits < minCohortSize || (mixedOrUnlabeled > 0 && mixedOrUnlabeled < minCohortSize) {
-		return &CellObserverOverhead{
-			Suppressed:         true,
-			SuppressionReason:  "small_observer_split",
-			Inconclusive:       true,
-			InconclusiveReason: "insufficient_within_cell_observer_samples",
-		}
-	}
-	bytesRem := totalCompleteBytes - len(offBytes) - len(onBytes)
-	latRem := totalCompleteLat - len(offLat) - len(onLat)
-	bytesSafe := len(offBytes) >= minCohortSize && len(onBytes) >= minCohortSize && bytesRem >= 0 && (bytesRem == 0 || bytesRem >= minCohortSize)
-	latSafe := len(offLat) >= minCohortSize && len(onLat) >= minCohortSize && latRem >= 0 && (latRem == 0 || latRem >= minCohortSize)
-	if !bytesSafe && !latSafe {
-		return &CellObserverOverhead{
-			Suppressed:         true,
-			SuppressionReason:  "small_observer_split",
-			Inconclusive:       true,
-			InconclusiveReason: "insufficient_within_cell_observer_samples",
-		}
-	}
-	res := &CellObserverOverhead{}
-	if bytesSafe {
-		offBDist := summarizeObserverDist(offBytes, offUnits, minCohortSize)
-		onBDist := summarizeObserverDist(onBytes, onUnits, minCohortSize)
-		res.ObserverOffBytes = &offBDist
-		res.ObserverOnBytes = &onBDist
-		if offBDist.Mean != nil && onBDist.Mean != nil {
-			delta := *onBDist.Mean - *offBDist.Mean
-			res.BytesDeltaMean = &delta
-		}
-	}
-	if latSafe {
-		offLDist := summarizeObserverDist(offLat, offUnits, minCohortSize)
-		onLDist := summarizeObserverDist(onLat, onUnits, minCohortSize)
-		res.ObserverOffLatency = &offLDist
-		res.ObserverOnLatency = &onLDist
-		if offLDist.Mean != nil && onLDist.Mean != nil {
-			delta := *onLDist.Mean - *offLDist.Mean
-			res.LatencyMsDeltaMean = &delta
-		}
-	}
-	return res
 }
 
 func countClassificationSources(units []UnitMeasurement) map[string]int {

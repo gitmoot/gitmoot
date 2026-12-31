@@ -1,15 +1,14 @@
 package boardreplay
 
 import (
-	"maps"
 	"sort"
 )
 
 // ObserverCell is one cell of the SINGLE fixed nonoverlapping partition
 // (arm, stratum, activity_band) emitted in an ObserverFeed. Every published
 // unit appears in at most one cell of one published batch, with strictly
-// disjoint metrics (no redundant token marginals, no cross-band comparisons,
-// and no invertible small-n quartiles).
+// disjoint metrics (no redundant token marginals, no observer on/off sub-splits,
+// no cross-band comparisons, and no invertible small-n quartiles).
 type ObserverCell struct {
 	Arm                      Arm                    `json:"arm"`
 	Stratum                  Stratum                `json:"stratum"`
@@ -23,7 +22,6 @@ type ObserverCell struct {
 	RoleTime                 *RoleTimeAggregate     `json:"role_time,omitempty"`
 	Wakes                    *ObserverWakeAggregate `json:"wakes,omitempty"`
 	Costs                    *ObserverCostAggregate `json:"costs,omitempty"`
-	ObserverOverhead         *CellObserverOverhead  `json:"observer_overhead,omitempty"`
 	ClassificationProvenance map[string]int         `json:"classification_provenance,omitempty"`
 }
 
@@ -192,7 +190,7 @@ func buildObserverCell(k cellKey, members []UnitMeasurement, minCohortSize int) 
 		Stratum:                  members[0].Stratum.normalized(),
 		ActivityBand:             k.band,
 		UnitCount:                len(members),
-		OutcomeCounts:            maps.Clone(base.OutcomeCounts),
+		OutcomeCounts:            base.OutcomeCounts,
 		ReleaseTimeSec:           toObserverDist(base.ReleaseTimeSec, minCohortSize),
 		ActionableWait:           toObserverDist(base.ActionableWait, minCohortSize),
 		Relays:                   toObserverDist(base.Relays, minCohortSize),
@@ -200,7 +198,6 @@ func buildObserverCell(k cellKey, members []UnitMeasurement, minCohortSize int) 
 		RoleTime:                 &rt,
 		Wakes:                    &wakes,
 		Costs:                    &costs,
-		ObserverOverhead:         buildCellObserverOverhead(k.arm, members, minCohortSize),
 		ClassificationProvenance: countClassificationSources(members),
 	}
 }

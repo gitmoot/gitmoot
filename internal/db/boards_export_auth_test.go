@@ -48,9 +48,9 @@ func TestAuthorizeBoardExportEnforcesOptInOwnerAndIsolation(t *testing.T) {
 	if _, err := f.s.CloseBoard(ctx, lead, BoardClose{Ref: ref, OperationID: f.op()}, boardTestNow); err != nil {
 		t.Fatal(err)
 	}
-	auth, err := f.s.AuthorizeBoardFreeze(ctx, lead, ref, boardTestNow)
-	if err != nil || auth.Owner != "lead" {
-		t.Fatalf("AuthorizeBoardFreeze on closed board: %+v, %v", auth, err)
+	owner, err := f.s.AuthorizeBoardFreeze(ctx, lead, ref, boardTestNow)
+	if err != nil || owner != "lead" {
+		t.Fatalf("AuthorizeBoardFreeze on closed board: %q, %v", owner, err)
 	}
 	// BoardPreservedAttempts works while off (positive activation) and fails closed on unreadable policy.
 	f.policy.Mode = BoardModeOff

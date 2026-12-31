@@ -165,23 +165,27 @@ func TestBuildObserverBatchParityWakeReceiptsAndWithinCellOverhead(t *testing.T)
 	for _, cell := range batch.Feed.Cells {
 		byArm[cell.Arm] = cell
 	}
-	// Arm B has 6 units (>= 2*minCohortSize=6): Median and IQR MAY emit, and
-	// within-cell observer overhead delta is exact (+150B, +18ms).
+	// Verify Arm B has 6 units (>= 2*minCohortSize=6): Median and IQR emit cleanly,
+	// while offline Replay preserves observer on/off delivery totals on UnitMeasurement
+	// and exported ObserverFeed omits observer_overhead completely (R3 #1).
 	cellB := byArm[ArmB]
 	if cellB.ReleaseTimeSec.Median == nil || cellB.ReleaseTimeSec.IQR == nil {
 		t.Fatalf("at n=6 (>=2*min), Median and IQR should emit, got %+v", cellB.ReleaseTimeSec)
 	}
-	if cellB.ObserverOverhead == nil || cellB.ObserverOverhead.Suppressed || cellB.ObserverOverhead.Inconclusive ||
-		cellB.ObserverOverhead.BytesDeltaMean == nil || math.Abs(*cellB.ObserverOverhead.BytesDeltaMean-150) > 1e-6 ||
-		cellB.ObserverOverhead.LatencyMsDeltaMean == nil || math.Abs(*cellB.ObserverOverhead.LatencyMsDeltaMean-18) > 1e-6 {
-		t.Fatalf("expected exact within-cell observer overhead delta (+150B, +18ms) in Arm B, got %+v", cellB.ObserverOverhead)
+	offSeen, onSeen := 0, 0
+	for _, m := range report.UnitMeasurements {
+		if m.Arm != ArmB {
+			continue
+		}
+		if m.Measures.DeliveryBytesObserverOff.ObservedCount > 0 {
+			offSeen++
+		}
+		if m.Measures.DeliveryBytesObserverOn.ObservedCount > 0 {
+			onSeen++
+		}
 	}
-	// Arm C (only observer-on) and ArmShadow (shadow mode) must NOT emit live overhead deltas.
-	if cellC := byArm[ArmC]; cellC.ObserverOverhead == nil || cellC.ObserverOverhead.BytesDeltaMean != nil || !cellC.ObserverOverhead.Inconclusive {
-		t.Fatalf("Arm C without within-cell off samples must be inconclusive/nil delta, got %+v", cellC.ObserverOverhead)
-	}
-	if cellS := byArm[ArmShadow]; cellS.ObserverOverhead == nil || cellS.ObserverOverhead.BytesDeltaMean != nil || !cellS.ObserverOverhead.Inconclusive {
-		t.Fatalf("ArmShadow must never compute live observer overhead delta, got %+v", cellS.ObserverOverhead)
+	if offSeen != 3 || onSeen != 3 {
+		t.Fatalf("offline Replay must preserve observer on/off delivery splits on UnitMeasurement, got off=%d on=%d", offSeen, onSeen)
 	}
 
 	// Finding #6 (R2): Wake receipt field-by-field merge + suppressed-first receipt.
@@ -298,21 +302,36 @@ func TestObserverFeedNonInvertibleSuppressionAndCoverageNegativePaths(t *testing
 		}
 	}
 
-	// Finding #5b: Within a single 4-unit cell (3 observer-off + 1 observer-on),
-	// observer overhead MUST suppress BOTH off and on so subtraction cannot isolate the 1 on unit!
-	var units4 []UnitInput
+	// R3 Finding #1 (mixed-label observer-on/off subtraction probe):
+	// 3 observer-off + 3 observer-on units in one B/normal cell where 1 off unit
+	// also has an extra delivered wake (73919 bytes, 4321 ms) with NO ObserverEnabled flag.
+	// Exported ObserverFeed MUST NOT emit any observer_overhead / on-off sub-split
+	// that could be subtracted from cell delivery totals to recover that single wake!
+	var mixedLabelUnits []UnitInput
 	for i := range 3 {
-		units4 = append(units4, makeSyntheticMetricsUnit(fmt.Sprintf("off-%d", i), fmt.Sprintf("att-off-%d", i), ArmB, stSingle, "normal", base, false, 200, 20, true))
+		u := makeSyntheticMetricsUnit(fmt.Sprintf("ml-off-%d", i), fmt.Sprintf("att-ml-off-%d", i), ArmB, stSingle, "normal", base, false, 200, 20, true)
+		if i == 0 {
+			u.Events = append(u.Events, Event{
+				Project: "example/widget", Attempt: u.Attempt, Epoch: 1, Revision: strings.Repeat("a", 40), Sequence: 25, EventID: "e-unlabeled",
+				Kind: KindWake, Basis: BasisObserved, Actor: "role_owner", WakeID: "w-unlabeled", WakeCause: "direct_relay",
+				WakeClass: WakeActionable, DeliveryState: "delivered",
+				DeliveryBytes: int64Ptr(73919), DeliveryLatencyMs: int64Ptr(4321), // ObserverEnabled deliberately nil
+				OccurredAt: tPtr(base.Add(7 * time.Minute)), ObservedAt: tPtr(base.Add(7 * time.Minute)),
+			})
+		}
+		mixedLabelUnits = append(mixedLabelUnits, u)
+		mixedLabelUnits = append(mixedLabelUnits, makeSyntheticMetricsUnit(fmt.Sprintf("ml-on-%d", i), fmt.Sprintf("att-ml-on-%d", i), ArmB, stSingle, "normal", base, true, 300, 35, true))
 	}
-	units4 = append(units4, makeSyntheticMetricsUnit("on-single", "att-on-1", ArmB, stSingle, "normal", base, true, 9000, 900, true))
-	rep4, err := Replay(Dataset{ContractVersion: ContractVersion, Units: units4})
+	mlRep, err := Replay(Dataset{ContractVersion: ContractVersion, Units: mixedLabelUnits})
 	if err != nil {
 		t.Fatal(err)
 	}
-	feed4 := BuildObserverBatch(rep4.UnitMeasurements, DefaultMinCohortSize).Feed
-	ov4 := feed4.Cells[0].ObserverOverhead
-	if ov4 == nil || !ov4.Suppressed || ov4.ObserverOffBytes != nil || ov4.ObserverOnBytes != nil || ov4.BytesDeltaMean != nil {
-		t.Fatalf("3-off + 1-on split must suppress BOTH off and on to prevent subtraction, got %+v", ov4)
+	mlFeed := BuildObserverBatch(mlRep.UnitMeasurements, DefaultMinCohortSize).Feed
+	mlJSON, _ := json.Marshal(mlFeed)
+	for _, forbidden := range []string{`"observer_overhead"`, `"observer_off_bytes"`, `"observer_on_bytes"`, `"bytes_delta_mean"`, `"latency_ms_delta_mean"`, "73919", "4321"} {
+		if strings.Contains(string(mlJSON), forbidden) {
+			t.Fatalf("mixed-label ObserverFeed leaked forbidden observer split or wake value %s:\n%s", forbidden, mlJSON)
+		}
 	}
 
 	// Finding #7 (R1): Partial cost totals (unit has 2 cost events, second missing input_tokens and runner_seconds)
@@ -363,52 +382,5 @@ func TestObserverFeedNonInvertibleSuppressionAndCoverageNegativePaths(t *testing
 		nbRT.Queued.ObservedCount != 0 || nbRT.Queued.TotalSeconds != nil ||
 		nbRT.ActionableIdle.ObservedCount != 0 || nbRT.ActionableIdle.TotalSeconds != nil {
 		t.Fatalf("unknown higher-priority blocked state must mark exclusive executing/queued/idle missing (nil), got %+v", nbRT)
-	}
-
-	// Per-metric within-cell observer subtraction check: 3 off with bytes+lat,
-	// 3 on with lat + only 1 on with bytes -> bytes overhead suppressed, lat emitted.
-	var partialSplitUnits []UnitInput
-	for i := range 3 {
-		partialSplitUnits = append(partialSplitUnits, makeSyntheticMetricsUnit(fmt.Sprintf("ps-off-%d", i), fmt.Sprintf("att-ps-off-%d", i), ArmC, stSingle, "normal", base, false, 200, 20, true))
-	}
-	for i := range 3 {
-		u := makeSyntheticMetricsUnit(fmt.Sprintf("ps-on-%d", i), fmt.Sprintf("att-ps-on-%d", i), ArmC, stSingle, "normal", base, true, 260, 35, true)
-		if i > 0 {
-			for j := range u.Events {
-				if u.Events[j].Kind == KindWake {
-					u.Events[j].DeliveryBytes = nil
-				}
-			}
-		}
-		partialSplitUnits = append(partialSplitUnits, u)
-	}
-	psRep, err := Replay(Dataset{ContractVersion: ContractVersion, Units: partialSplitUnits})
-	if err != nil {
-		t.Fatal(err)
-	}
-	psFeed := BuildObserverBatch(psRep.UnitMeasurements, DefaultMinCohortSize).Feed
-	psOH := psFeed.Cells[0].ObserverOverhead
-	if psOH == nil || psOH.ObserverOffBytes != nil || psOH.ObserverOnBytes != nil || psOH.BytesDeltaMean != nil {
-		t.Fatalf("partial observer-on bytes (n=1) must suppress both off/on bytes distributions, got %+v", psOH)
-	}
-	if psOH.LatencyMsDeltaMean == nil || *psOH.LatencyMsDeltaMean <= 0 {
-		t.Fatalf("complete 3v3 latency split should still emit latency delta, got %+v", psOH)
-	}
-
-	// Finding #9 (R1): Even when ArmShadow has 3 observer-off AND 3 observer-on
-	// units in the same cell, observer overhead MUST stay inconclusive/nil.
-	var shadowSplit []UnitInput
-	for i := range 3 {
-		shadowSplit = append(shadowSplit, makeSyntheticMetricsUnit(fmt.Sprintf("sh-off-%d", i), fmt.Sprintf("att-sh-off-%d", i), ArmShadow, stSingle, "burst", base, false, 100, 10, true))
-		shadowSplit = append(shadowSplit, makeSyntheticMetricsUnit(fmt.Sprintf("sh-on-%d", i), fmt.Sprintf("att-sh-on-%d", i), ArmShadow, stSingle, "burst", base, true, 700, 67, true))
-	}
-	shRep, err := Replay(Dataset{ContractVersion: ContractVersion, Units: shadowSplit})
-	if err != nil {
-		t.Fatal(err)
-	}
-	shFeed := BuildObserverBatch(shRep.UnitMeasurements, DefaultMinCohortSize).Feed
-	shOH := shFeed.Cells[0].ObserverOverhead
-	if shOH == nil || !shOH.Inconclusive || shOH.InconclusiveReason != "observer_overhead_live_arms_only" || shOH.BytesDeltaMean != nil || shOH.LatencyMsDeltaMean != nil {
-		t.Fatalf("ArmShadow 3v3 cell must remain inconclusive with nil overhead deltas, got %+v", shOH)
 	}
 }

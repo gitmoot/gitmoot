@@ -27,6 +27,10 @@ import (
 //     boardreplay.BuildObserverBatch so only cells meeting minCohortSize emit.
 //   - Published attempt digests and the sealed feed are written together in ONE
 //     atomic observer_state.json rename so a failed write never burns a batch.
+//   - Latest-only retention: observer_state.json retains only the latest sealed
+//     batch. Observers must collect each published batch via ReadFeed before
+//     the next PublishObserverBatch overwrites it, because previously published
+//     attempts cannot be republished.
 func (s *FrozenStore) PublishObserverBatch(
 	ctx context.Context,
 	auth ExportAuthorizer,
@@ -45,7 +49,7 @@ func (s *FrozenStore) PublishObserverBatch(
 		minCohortSize = boardreplay.DefaultMinCohortSize
 	}
 
-	unlock, err := s.lockScope()
+	unlock, err := s.lockScope(ctx)
 	if err != nil {
 		return boardreplay.ObserverFeed{}, err
 	}
@@ -150,7 +154,9 @@ func NewReadOnlyObserver(store *FrozenStore, auth ExportAuthorizer) (*ReadOnlyOb
 
 // ReadFeed re-authorizes the caller on every read via BoardPolicy.AllowExport
 // and direct authenticated owner identity, then decodes and returns the latest
-// sealed aggregate ObserverFeed without modifying any state.
+// sealed aggregate ObserverFeed without modifying any state. Only the latest
+// published batch is retained; observers must read each batch before the next
+// PublishObserverBatch replaces it.
 func (o *ReadOnlyObserver) ReadFeed(ctx context.Context, principal db.BoardPrincipal, now time.Time) (boardreplay.ObserverFeed, error) {
 	if o == nil || o.auth == nil {
 		return boardreplay.ObserverFeed{}, db.ErrBoardUnavailable
