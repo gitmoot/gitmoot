@@ -18,26 +18,27 @@ import (
 // owner/trusted pinned full revisions, explicitly targeted supersession rules,
 // and window bounds.
 type normalizedUnit struct {
-	owner         string
-	rosterSet     map[string]struct{}
-	eligibleRoles []string
-	events        []Event
-	dq            UnitDataQuality
-	latestEpoch   int
-	openEpochs    map[int]bool
-	epochNums     []int
-	epochSrcStart map[int]*time.Time
-	epochRevision map[int]string
-	epochRevConf  map[int]bool
-	supRules      []supersessionRule
-	allSupRules   []supersessionRule
-	lagTotalSec   float64
-	lagObserved   int
-	lagEligible   int
-	cutoff        *time.Time
-	windowStart   time.Time
-	windowEnd     time.Time
-	hasWindow     bool
+	owner          string
+	rosterSet      map[string]struct{}
+	eligibleRoles  []string
+	events         []Event
+	dq             UnitDataQuality
+	latestEpoch    int
+	openEpochs     map[int]bool
+	lateCostEpochs map[int]time.Time
+	epochNums      []int
+	epochSrcStart  map[int]*time.Time
+	epochRevision  map[int]string
+	epochRevConf   map[int]bool
+	supRules       []supersessionRule
+	allSupRules    []supersessionRule
+	lagTotalSec    float64
+	lagObserved    int
+	lagEligible    int
+	cutoff         *time.Time
+	windowStart    time.Time
+	windowEnd      time.Time
+	hasWindow      bool
 }
 
 // Derived bounds can time work, but only an explicit end excludes evidence.
@@ -106,6 +107,7 @@ func ingestAndNormalize(u UnitInput, datasetWindow TimeWindow) normalizedUnit {
 	// out-of-scope, reviewer, and unauthorized actors. Accept the unit's
 	// non-reviewer Owner as an authorized actor even if omitted from Roster.
 	authorized := make([]Event, 0, len(u.Events))
+	var lateReplacements []Event
 	var lastOccurred *time.Time
 	wantProj := strings.TrimSpace(u.Project)
 	wantAtt := strings.TrimSpace(u.Attempt)
@@ -137,6 +139,11 @@ func ingestAndNormalize(u UnitInput, datasetWindow TimeWindow) normalizedUnit {
 			}
 		}
 		if afterCutoff(ev.OccurredAt, cutoff) {
+			// A replacement outside the measured window cannot move a
+			// boundary or authorize work. Keep it only for cost corrections.
+			if ev.Kind == KindEpochReplaced {
+				lateReplacements = append(lateReplacements, ev)
+			}
 			// A correction can arrive after the work window. Resolve the
 			// whole source history before deciding which version counted.
 			if ev.Kind != KindSuperseded && ev.Kind != KindCost &&
@@ -215,6 +222,22 @@ func ingestAndNormalize(u UnitInput, datasetWindow TimeWindow) normalizedUnit {
 		return owner != "" && ev.Actor == owner
 	}
 
+	var lateCostEpochs map[int]time.Time
+	for _, ev := range lateReplacements {
+		if !isEpochAuthority(ev) {
+			continue
+		}
+		if sup, _ := matchSupersession(ev, candidateSup, owner, nil); sup {
+			continue
+		}
+		if lateCostEpochs == nil {
+			lateCostEpochs = make(map[int]time.Time)
+		}
+		if start, ok := lateCostEpochs[ev.Epoch]; !ok || ev.OccurredAt.Before(start) {
+			lateCostEpochs[ev.Epoch] = *ev.OccurredAt
+		}
+	}
+
 	openEpochs := map[int]bool{1: true}
 	epochSrcStart := map[int]*time.Time{}
 	latestEpoch := 1
@@ -259,7 +282,7 @@ func ingestAndNormalize(u UnitInput, datasetWindow TimeWindow) normalizedUnit {
 		}
 		if openEpochs[ev.Epoch] {
 			openEventCount++
-		} else {
+		} else if !costAfterReplacement(lateCostEpochs, ev) {
 			dq.UnauthorizedIgnored++
 		}
 		retained = append(retained, ev)
@@ -332,26 +355,27 @@ func ingestAndNormalize(u UnitInput, datasetWindow TimeWindow) normalizedUnit {
 	winStart, winEnd, hasWin := resolveUnitWindow(u.Window.Start, datasetWindow.Start, cutoff, minTime, maxTime)
 
 	norm := normalizedUnit{
-		owner:         owner,
-		rosterSet:     rosterSet,
-		eligibleRoles: eligibleRoles,
-		events:        retained,
-		dq:            dq,
-		latestEpoch:   latestEpoch,
-		openEpochs:    openEpochs,
-		epochNums:     epochNums,
-		epochSrcStart: epochSrcStart,
-		epochRevision: map[int]string{},
-		epochRevConf:  map[int]bool{},
-		supRules:      supRules,
-		allSupRules:   candidateSup,
-		lagTotalSec:   lagTotalSec,
-		lagObserved:   lagObserved,
-		lagEligible:   lagEligible,
-		cutoff:        cutoff,
-		windowStart:   winStart,
-		windowEnd:     winEnd,
-		hasWindow:     hasWin,
+		owner:          owner,
+		rosterSet:      rosterSet,
+		eligibleRoles:  eligibleRoles,
+		events:         retained,
+		dq:             dq,
+		latestEpoch:    latestEpoch,
+		openEpochs:     openEpochs,
+		lateCostEpochs: lateCostEpochs,
+		epochNums:      epochNums,
+		epochSrcStart:  epochSrcStart,
+		epochRevision:  map[int]string{},
+		epochRevConf:   map[int]bool{},
+		supRules:       supRules,
+		allSupRules:    candidateSup,
+		lagTotalSec:    lagTotalSec,
+		lagObserved:    lagObserved,
+		lagEligible:    lagEligible,
+		cutoff:         cutoff,
+		windowStart:    winStart,
+		windowEnd:      winEnd,
+		hasWindow:      hasWin,
 	}
 
 	// Stage 2d: Strict owner/trusted full-revision pinning per open epoch.
@@ -399,6 +423,11 @@ func ingestAndNormalize(u UnitInput, datasetWindow TimeWindow) normalizedUnit {
 	}
 
 	return norm
+}
+
+func costAfterReplacement(starts map[int]time.Time, ev Event) bool {
+	start, ok := starts[ev.Epoch]
+	return ok && ev.Kind == KindCost && ev.OccurredAt != nil && !ev.OccurredAt.Before(start)
 }
 
 func normalizeEventInput(raw Event) Event {

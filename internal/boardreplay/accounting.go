@@ -234,7 +234,7 @@ func replayUnit(unitKey string, u UnitInput, datasetWindow TimeWindow, defaultCl
 				value:     makeCostPayload(ev),
 				late:      late,
 				at:        srcTime,
-				unopened:  unopened,
+				unopened:  unopened && !costAfterReplacement(norm.lateCostEpochs, ev),
 			})
 			continue
 
