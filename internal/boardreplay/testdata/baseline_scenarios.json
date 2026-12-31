@@ -341,7 +341,7 @@
           "revision": "cccccccccccccccccccccccccccccccccccccccc",
           "sequence": 1, "event_id": "r9-c9-a", "kind": "gate_evidence",
           "basis": "verified", "trusted_evidence_adapter": true,
-          "source_namespace": "ci", "source_id": "c9-nover-1",
+          "source_namespace": "ci", "source_id": "c9",
           "gate_id": "c9", "gate_status": "failed",
           "occurred_at": "2026-12-30T10:05:00Z", "observed_at": "2026-12-30T10:05:00Z"
         },
@@ -350,7 +350,7 @@
           "revision": "cccccccccccccccccccccccccccccccccccccccc",
           "sequence": 2, "event_id": "r9-c9-b", "kind": "gate_evidence",
           "basis": "verified", "trusted_evidence_adapter": true,
-          "source_namespace": "ci", "source_id": "c9-nover-2",
+          "source_namespace": "ci", "source_id": "c9",
           "gate_id": "c9", "gate_status": "passed",
           "occurred_at": "2026-12-30T10:06:00Z", "observed_at": "2026-12-30T10:06:00Z"
         },

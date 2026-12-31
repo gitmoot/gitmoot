@@ -1,0 +1,795 @@
+package boardreplay
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"math"
+	"slices"
+	"sort"
+	"strings"
+	"time"
+)
+
+// normalizedUnit holds the Stage 1 + Stage 2 output for one release unit:
+// authorized, UTC-normalized, enum-normalized, total-ordered, payload-deduped
+// events together with authoritative epochs, dual-clock epoch boundaries,
+// pinned revisions, scoped supersession rules, and window bounds.
+type normalizedUnit struct {
+	owner           string
+	rosterSet       map[string]struct{}
+	eligibleRoles   []string
+	events          []Event
+	dq              UnitDataQuality
+	latestEpoch     int
+	openEpochs      map[int]bool
+	epochNums       []int
+	epochOrderStart map[int]time.Time
+	epochSrcStart   map[int]*time.Time
+	epochRevision   map[int]string
+	epochRevConf    map[int]bool
+	supRules        []supersessionRule
+	lagTotalSec     float64
+	lagObserved     int
+	lagEligible     int
+	windowStart     time.Time
+	windowEnd       time.Time
+	hasWindow       bool
+}
+
+type supersessionRule struct {
+	target    string
+	epoch     int
+	namespace string
+	version   *int64
+	actor     string
+	sourceEv  Event
+	trusted   bool
+}
+
+// ingestAndNormalize runs Stage 1 (ingest, UTC + enum normalization, scope/
+// reviewer/roster filtering, total-order sort, payload-aware dedup) and Stage 2
+// (scoped supersession, owner/trusted epoch discovery, dual-clock boundaries,
+// strict per-epoch revision pinning).
+func ingestAndNormalize(u UnitInput, datasetWindow TimeWindow) normalizedUnit {
+	owner := strings.TrimSpace(u.Owner)
+	reviewerSet := map[string]struct{}{}
+	for _, r := range u.Reviewers {
+		if s := strings.TrimSpace(r); s != "" {
+			reviewerSet[s] = struct{}{}
+		}
+	}
+	rosterSet := map[string]struct{}{}
+	eligibleRoles := make([]string, 0, len(u.Roster))
+	for _, r := range u.Roster {
+		s := strings.TrimSpace(r)
+		if s == "" {
+			continue
+		}
+		if _, isRev := reviewerSet[s]; isRev {
+			continue
+		}
+		if _, exists := rosterSet[s]; !exists {
+			rosterSet[s] = struct{}{}
+			eligibleRoles = append(eligibleRoles, s)
+		}
+	}
+	slices.Sort(eligibleRoles)
+
+	dq := UnitDataQuality{
+		RawEventsInput:    len(u.Events),
+		MembershipUnknown: strings.TrimSpace(u.RosterSource) == "" || len(eligibleRoles) == 0,
+	}
+
+	// Stage 1a: Normalize timestamps to UTC and enums ONCE on ingest, filter
+	// out-of-scope, reviewer, and unauthorized non-roster events.
+	authorized := make([]Event, 0, len(u.Events))
+	var lastOccurred *time.Time
+	wantProj := strings.TrimSpace(u.Project)
+	wantAtt := strings.TrimSpace(u.Attempt)
+
+	for _, rawEv := range u.Events {
+		ev := normalizeEventInput(rawEv)
+
+		if ev.Project != wantProj || ev.Attempt != wantAtt {
+			dq.UnauthorizedIgnored++
+			continue
+		}
+		if isReviewerRole(reviewerSet, ev.Actor) ||
+			isReviewerRole(reviewerSet, ev.Responsible) ||
+			isReviewerRole(reviewerSet, ev.Recipient) ||
+			isReviewerRole(reviewerSet, ev.AcceptedSuccessor) {
+			dq.ReviewerEventsIsolated++
+			continue
+		}
+		if ev.Actor != "" && !ev.TrustedEvidenceAdapter {
+			if _, ok := rosterSet[ev.Actor]; !ok {
+				dq.UnauthorizedIgnored++
+				continue
+			}
+		}
+		if ev.MembershipComplete != nil && !*ev.MembershipComplete {
+			dq.MembershipUnknown = true
+		}
+		if ev.OccurredAt != nil {
+			if lastOccurred != nil && ev.OccurredAt.Before(*lastOccurred) {
+				dq.OutOfOrderEvents++
+			}
+			cp := *ev.OccurredAt
+			lastOccurred = &cp
+		}
+		authorized = append(authorized, ev)
+	}
+
+	// Stage 1b: Total-order deterministic sort (respecting Sequence commit order
+	// on equal timestamps) BEFORE deduplication.
+	sort.Slice(authorized, func(i, j int) bool {
+		return compareEvents(authorized[i], authorized[j]) < 0
+	})
+
+	// Stage 1c: Payload-aware deduplication over UTC-normalized semantic payloads.
+	deduped := make([]Event, 0, len(authorized))
+	seenFingerprints := map[string]map[string]struct{}{}
+	for _, ev := range authorized {
+		key := stableEventDedupKey(ev)
+		fp := eventSemanticFingerprint(ev)
+		fps, exists := seenFingerprints[key]
+		if !exists {
+			seenFingerprints[key] = map[string]struct{}{fp: {}}
+			deduped = append(deduped, ev)
+			continue
+		}
+		if _, dup := fps[fp]; dup {
+			dq.DuplicateEventsDropped++
+			continue
+		}
+		fps[fp] = struct{}{}
+		dq.ContradictoryEvidence++
+		deduped = append(deduped, ev)
+	}
+
+	// Stage 2a: Demote untrusted verified claims and collect candidate
+	// supersession rules.
+	candidateSup := make([]supersessionRule, 0)
+	for i := range deduped {
+		ev := &deduped[i]
+		if ev.Basis == BasisVerified && !ev.TrustedEvidenceAdapter {
+			ev.Basis = BasisObserved
+			dq.UntrustedVerifiedDemote++
+		}
+		if ev.Kind == KindSuperseded && ev.Replaces != "" {
+			candidateSup = append(candidateSup, supersessionRule{
+				target:    ev.Replaces,
+				epoch:     ev.Epoch,
+				namespace: ev.SourceNamespace,
+				version:   ev.SourceVersion,
+				actor:     ev.Actor,
+				sourceEv:  *ev,
+				trusted:   ev.TrustedEvidenceAdapter,
+			})
+		}
+	}
+
+	// Stage 2b: Authoritative epoch discovery — ONLY owner or trusted adapter
+	// may open epoch > 1 via non-superseded epoch_replaced.
+	openEpochs := map[int]bool{1: true}
+	epochOrderStart := map[int]time.Time{}
+	epochSrcStart := map[int]*time.Time{}
+	latestEpoch := 1
+
+	isEpochReplAuthorized := func(ev Event) bool {
+		if ev.TrustedEvidenceAdapter {
+			return true
+		}
+		return owner != "" && ev.Actor == owner
+	}
+
+	// Validate epoch_replaced events in epoch order; reject unauthorized ones.
+	filtered := make([]Event, 0, len(deduped))
+	for _, ev := range deduped {
+		if ev.Kind != KindEpochReplaced {
+			continue
+		}
+		if sup, _ := matchSupersession(ev, candidateSup, owner); sup {
+			continue
+		}
+		if ev.Epoch > 1 && !isEpochReplAuthorized(ev) {
+			dq.UnauthorizedIgnored++
+			continue
+		}
+		openEpochs[ev.Epoch] = true
+		if ev.Epoch > latestEpoch {
+			latestEpoch = ev.Epoch
+		}
+		if ord := eventOrderTime(ev); ord != nil {
+			if prev, ok := epochOrderStart[ev.Epoch]; !ok || ord.Before(prev) {
+				epochOrderStart[ev.Epoch] = *ord
+			}
+		}
+		if src := eventSourceTime(ev); src != nil {
+			if prev := epochSrcStart[ev.Epoch]; prev == nil || src.Before(*prev) {
+				cp := *src
+				epochSrcStart[ev.Epoch] = &cp
+			}
+		}
+	}
+
+	// Filter out events referencing unopened epochs or unauthorized epoch_replaced.
+	for _, ev := range deduped {
+		if ev.Kind == KindEpochReplaced && ev.Epoch > 1 && !isEpochReplAuthorized(ev) {
+			continue
+		}
+		if !openEpochs[ev.Epoch] {
+			dq.UnauthorizedIgnored++
+			continue
+		}
+		filtered = append(filtered, ev)
+	}
+	dq.DeduplicatedEvents = len(filtered)
+
+	// Retain only supersession rules from open epochs.
+	supRules := make([]supersessionRule, 0, len(candidateSup))
+	for _, rule := range candidateSup {
+		if openEpochs[rule.epoch] {
+			supRules = append(supRules, rule)
+		}
+	}
+
+	// Stage 2c: Observation lag, missing-timestamp counts, and time window bounds.
+	var (
+		lagTotalSec float64
+		lagObserved int
+		lagEligible int
+		minTime     *time.Time
+		maxTime     *time.Time
+	)
+	recordTimeBound := func(ts *time.Time) {
+		if ts == nil {
+			return
+		}
+		if minTime == nil || ts.Before(*minTime) {
+			cp := *ts
+			minTime = &cp
+		}
+		if maxTime == nil || ts.After(*maxTime) {
+			cp := *ts
+			maxTime = &cp
+		}
+	}
+	for _, ev := range filtered {
+		if ev.OccurredAt == nil {
+			dq.MissingTimestampEvents++
+		}
+		lagEligible++
+		if ev.OccurredAt != nil && ev.ObservedAt != nil {
+			lag := ev.ObservedAt.Sub(*ev.OccurredAt).Seconds()
+			if lag >= 0 {
+				lagTotalSec += lag
+				lagObserved++
+				if lag > 0 {
+					dq.DelayedEvents++
+				}
+			} else {
+				dq.ContradictoryEvidence++
+			}
+		}
+		recordTimeBound(ev.OccurredAt)
+		recordTimeBound(ev.ObservedAt)
+		recordTimeBound(ev.EndedAt)
+	}
+
+	// Stage 2d: Per-epoch pinned revision discovery from non-superseded events.
+	authEpochRevs := map[int]map[string]struct{}{}
+	otherEpochRevs := map[int]map[string]struct{}{}
+	evidenceEpochRevs := map[int]map[string]struct{}{}
+	for _, ev := range filtered {
+		if sup, _ := matchSupersession(ev, supRules, owner); sup {
+			continue
+		}
+		if ev.Revision == "" {
+			continue
+		}
+		switch ev.Kind {
+		case KindScopeAccepted, KindEpochReplaced:
+			if authEpochRevs[ev.Epoch] == nil {
+				authEpochRevs[ev.Epoch] = map[string]struct{}{}
+			}
+			authEpochRevs[ev.Epoch][ev.Revision] = struct{}{}
+		case KindGateEvidence, KindOutcome:
+			if evidenceEpochRevs[ev.Epoch] == nil {
+				evidenceEpochRevs[ev.Epoch] = map[string]struct{}{}
+			}
+			evidenceEpochRevs[ev.Epoch][ev.Revision] = struct{}{}
+		case KindSuperseded:
+		default:
+			if otherEpochRevs[ev.Epoch] == nil {
+				otherEpochRevs[ev.Epoch] = map[string]struct{}{}
+			}
+			otherEpochRevs[ev.Epoch][ev.Revision] = struct{}{}
+		}
+	}
+
+	epochRevision := map[int]string{}
+	epochRevConf := map[int]bool{}
+	for ep := range openEpochs {
+		revs := authEpochRevs[ep]
+		if len(revs) == 0 {
+			revs = otherEpochRevs[ep]
+		}
+		if len(revs) == 0 {
+			revs = evidenceEpochRevs[ep]
+		}
+		if len(revs) == 1 {
+			for r := range revs {
+				epochRevision[ep] = r
+			}
+		} else if len(revs) > 1 {
+			epochRevConf[ep] = true
+			dq.ContradictoryEvidence++
+			dq.RevisionMismatches++
+		}
+	}
+
+	epochNums := make([]int, 0, len(openEpochs))
+	for ep := range openEpochs {
+		epochNums = append(epochNums, ep)
+	}
+	slices.Sort(epochNums)
+
+	winStart, winEnd, hasWin := resolveUnitWindow(u.Window, datasetWindow, minTime, maxTime)
+
+	return normalizedUnit{
+		owner:           owner,
+		rosterSet:       rosterSet,
+		eligibleRoles:   eligibleRoles,
+		events:          filtered,
+		dq:              dq,
+		latestEpoch:     latestEpoch,
+		openEpochs:      openEpochs,
+		epochNums:       epochNums,
+		epochOrderStart: epochOrderStart,
+		epochSrcStart:   epochSrcStart,
+		epochRevision:   epochRevision,
+		epochRevConf:    epochRevConf,
+		supRules:        supRules,
+		lagTotalSec:     lagTotalSec,
+		lagObserved:     lagObserved,
+		lagEligible:     lagEligible,
+		windowStart:     winStart,
+		windowEnd:       winEnd,
+		hasWindow:       hasWin,
+	}
+}
+
+func normalizeEventInput(raw Event) Event {
+	ev := raw
+	ev.Project = strings.TrimSpace(ev.Project)
+	ev.Attempt = strings.TrimSpace(ev.Attempt)
+	ev.Revision = strings.ToLower(strings.TrimSpace(ev.Revision))
+	ev.EventID = strings.TrimSpace(ev.EventID)
+	ev.Actor = strings.TrimSpace(ev.Actor)
+	ev.Responsible = strings.TrimSpace(ev.Responsible)
+	ev.Recipient = strings.TrimSpace(ev.Recipient)
+	ev.Unblocker = strings.TrimSpace(ev.Unblocker)
+	ev.NextAction = strings.TrimSpace(ev.NextAction)
+	ev.SourceNamespace = strings.TrimSpace(ev.SourceNamespace)
+	ev.SourceKind = strings.TrimSpace(ev.SourceKind)
+	ev.SourceID = strings.TrimSpace(ev.SourceID)
+	ev.Replaces = strings.TrimSpace(ev.Replaces)
+	ev.ClaimID = strings.TrimSpace(ev.ClaimID)
+	ev.AcceptedSuccessor = strings.TrimSpace(ev.AcceptedSuccessor)
+	ev.GateID = strings.TrimSpace(ev.GateID)
+	ev.HandoffID = strings.TrimSpace(ev.HandoffID)
+	ev.LinkedHandoffID = strings.TrimSpace(ev.LinkedHandoffID)
+	ev.WakeID = strings.TrimSpace(ev.WakeID)
+	ev.BlockerID = strings.TrimSpace(ev.BlockerID)
+	ev.DeliveryState = strings.ToLower(strings.TrimSpace(ev.DeliveryState))
+
+	ev.Scope = normalizeScopes(ev.Scope)
+	ev.DependencyIDs = normalizeScopes(ev.DependencyIDs)
+	ev.OccurredAt = toUTCPtr(ev.OccurredAt)
+	ev.ObservedAt = toUTCPtr(ev.ObservedAt)
+	ev.EndedAt = toUTCPtr(ev.EndedAt)
+	ev.ExpiresAt = toUTCPtr(ev.ExpiresAt)
+
+	if ev.Epoch <= 0 {
+		ev.Epoch = 1
+	}
+	if ev.Kind == KindGateEvidence {
+		ev.GateStatus = normalizeGateStatus(ev.GateStatus)
+	}
+	if ev.Kind == KindOutcome {
+		ev.Outcome = normalizeReleaseOutcome(ev.Outcome)
+	}
+	if ev.Kind == KindWake {
+		ev.WakeCause = normalizeWakeCause(ev.WakeCause)
+		ev.WakeClass = normalizeWakeClass(ev.WakeClass)
+	}
+	return ev
+}
+
+// matchSupersession checks whether ev is withdrawn by any scoped supersession
+// rule. EventID matches within the same epoch; SourceID matches only within the
+// same epoch and namespace (when set) and only versions <= the rule's version
+// (or strictly earlier in total order when unversioned). Trusted verified records
+// require a trusted supersession rule.
+func matchSupersession(ev Event, rules []supersessionRule, owner string) (superseded bool, unauthorizedAttempt bool) {
+	if ev.Kind == KindSuperseded || len(rules) == 0 {
+		return false, false
+	}
+	needsTrusted := ev.Basis == BasisVerified && ev.TrustedEvidenceAdapter
+	needsOwnerOrTrusted := ev.Kind == KindEpochReplaced
+	for _, r := range rules {
+		if r.epoch != ev.Epoch {
+			continue
+		}
+		matched := false
+		if ev.EventID != "" && r.target == ev.EventID {
+			matched = true
+		} else if ev.SourceID != "" && r.target == ev.SourceID {
+			if r.namespace != "" && ev.SourceNamespace != "" && r.namespace != ev.SourceNamespace {
+				continue
+			}
+			if r.version != nil {
+				if ev.SourceVersion != nil {
+					matched = *ev.SourceVersion <= *r.version
+				} else {
+					matched = compareEvents(ev, r.sourceEv) < 0
+				}
+			} else {
+				matched = compareEvents(ev, r.sourceEv) < 0
+			}
+		}
+		if !matched {
+			continue
+		}
+		if needsTrusted && !r.trusted {
+			unauthorizedAttempt = true
+			continue
+		}
+		if needsOwnerOrTrusted && !r.trusted && (owner == "" || r.actor != owner) {
+			unauthorizedAttempt = true
+			continue
+		}
+		return true, false
+	}
+	return false, unauthorizedAttempt
+}
+
+func (n *normalizedUnit) isLateStaleEpoch(ev Event) bool {
+	if ev.Epoch >= n.latestEpoch {
+		return false
+	}
+	obs := ev.ObservedAt
+	if obs == nil {
+		obs = ev.OccurredAt
+	}
+	if obs == nil {
+		return true
+	}
+	for _, nextEp := range n.epochNums {
+		if nextEp > ev.Epoch {
+			if start, ok := n.epochOrderStart[nextEp]; ok && !obs.Before(start) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// epochSourceEndFor returns the strict source-clock end boundary for ep.
+// If a later epoch replaced ep without an occurred_at timestamp, ok is false so
+// callers never fabricate measured durations from observed_at.
+func (n *normalizedUnit) epochSourceEndFor(ep int) (time.Time, bool) {
+	for _, nextEp := range n.epochNums {
+		if nextEp > ep {
+			src := n.epochSrcStart[nextEp]
+			if src == nil {
+				return time.Time{}, false
+			}
+			if n.hasWindow && n.windowEnd.Before(*src) {
+				return n.windowEnd, true
+			}
+			return *src, true
+		}
+	}
+	if !n.hasWindow {
+		return time.Time{}, false
+	}
+	return n.windowEnd, true
+}
+
+// revisionMatchesEpoch enforces strict revision binding. When requireRevision is
+// true (verified gates and verified outcomes), BOTH the epoch's pinned revision
+// and ev.Revision must be non-empty and identical.
+func (n *normalizedUnit) revisionMatchesEpoch(ev Event, requireRevision bool) bool {
+	if n.epochRevConf[ev.Epoch] {
+		return false
+	}
+	pinned := n.epochRevision[ev.Epoch]
+	if requireRevision {
+		return pinned != "" && ev.Revision != "" && ev.Revision == pinned
+	}
+	if pinned == "" || ev.Revision == "" {
+		return true
+	}
+	return ev.Revision == pinned
+}
+
+// Stage 3: Unified generic per-source version resolver used across gates,
+// outcomes, and costs so version precedence and conflict semantics stay
+// identical across all streams.
+
+type versionedRecord[T comparable] struct {
+	sourceKey string
+	version   *int64
+	value     T
+	at        *time.Time
+}
+
+type sourceResolution[T comparable] struct {
+	value         T
+	earliestAt    *time.Time
+	latestAt      *time.Time
+	hasConflict   bool
+	hasMissingVer bool
+}
+
+func resolveSingleSource[T comparable](recs []versionedRecord[T]) sourceResolution[T] {
+	var zero T
+	if len(recs) == 0 {
+		return sourceResolution[T]{value: zero}
+	}
+	var (
+		hasNilVer    bool
+		hasVersioned bool
+		maxVer       int64 = math.MinInt64
+		allValues          = map[T]struct{}{}
+	)
+	for _, r := range recs {
+		allValues[r.value] = struct{}{}
+		if r.version == nil {
+			hasNilVer = true
+			continue
+		}
+		hasVersioned = true
+		if *r.version > maxVer {
+			maxVer = *r.version
+		}
+	}
+
+	if hasNilVer && len(allValues) > 1 {
+		return sourceResolution[T]{
+			value:         zero,
+			hasConflict:   true,
+			hasMissingVer: true,
+		}
+	}
+
+	candidates := recs
+	if hasVersioned {
+		candidates = make([]versionedRecord[T], 0, len(recs))
+		for _, r := range recs {
+			if r.version != nil && *r.version == maxVer {
+				candidates = append(candidates, r)
+			}
+		}
+	}
+
+	topValues := map[T]struct{}{}
+	var earliest, latest *time.Time
+	for _, r := range candidates {
+		topValues[r.value] = struct{}{}
+		if r.at != nil {
+			if earliest == nil || r.at.Before(*earliest) {
+				cp := *r.at
+				earliest = &cp
+			}
+			if latest == nil || r.at.After(*latest) {
+				cp := *r.at
+				latest = &cp
+			}
+		}
+	}
+	if len(topValues) != 1 {
+		return sourceResolution[T]{
+			value:       zero,
+			hasConflict: true,
+		}
+	}
+	for v := range topValues {
+		return sourceResolution[T]{
+			value:      v,
+			earliestAt: earliest,
+			latestAt:   latest,
+		}
+	}
+	return sourceResolution[T]{value: zero}
+}
+
+func eventSourceKey(ev Event) string {
+	if ev.SourceID != "" {
+		return ev.SourceNamespace + "|" + ev.SourceID
+	}
+	if ev.EventID != "" {
+		return "ev|" + ev.EventID
+	}
+	return fmt.Sprintf("anon|%s|%d", ev.Kind, ev.Sequence)
+}
+
+// eventSourceTime returns strictly the source clock (occurred_at) for measured
+// durations. Missing source time stays nil (unknown).
+func eventSourceTime(ev Event) *time.Time {
+	if ev.OccurredAt != nil {
+		t := ev.OccurredAt.UTC()
+		return &t
+	}
+	return nil
+}
+
+// eventOrderTime returns occurred_at if present, else observed_at, strictly
+// for deterministic sorting and stale-epoch arrival checks (never measured durations).
+func eventOrderTime(ev Event) *time.Time {
+	if ev.OccurredAt != nil {
+		t := ev.OccurredAt.UTC()
+		return &t
+	}
+	if ev.ObservedAt != nil {
+		t := ev.ObservedAt.UTC()
+		return &t
+	}
+	return nil
+}
+
+func resolveUnitWindow(unitWin, dsWin TimeWindow, minTime, maxTime *time.Time) (time.Time, time.Time, bool) {
+	var start, end *time.Time
+	switch {
+	case unitWin.Start != nil:
+		start = toUTCPtr(unitWin.Start)
+	case dsWin.Start != nil:
+		start = toUTCPtr(dsWin.Start)
+	case minTime != nil:
+		start = toUTCPtr(minTime)
+	}
+	switch {
+	case unitWin.End != nil:
+		end = toUTCPtr(unitWin.End)
+	case dsWin.End != nil:
+		end = toUTCPtr(dsWin.End)
+	case maxTime != nil:
+		end = toUTCPtr(maxTime)
+	}
+	if start == nil || end == nil || !start.Before(*end) {
+		return time.Time{}, time.Time{}, false
+	}
+	return *start, *end, true
+}
+
+func isReviewerRole(reviewers map[string]struct{}, role string) bool {
+	if len(reviewers) == 0 {
+		return false
+	}
+	_, ok := reviewers[strings.TrimSpace(role)]
+	return ok
+}
+
+func stableEventDedupKey(ev Event) string {
+	ver := "nil"
+	if ev.SourceVersion != nil {
+		ver = fmt.Sprintf("%d", *ev.SourceVersion)
+	}
+	sub := ""
+	switch ev.Kind {
+	case KindClaim:
+		sub = string(ev.ClaimAction)
+	case KindBlocked:
+		if ev.BlockerResolved {
+			sub = "resolved"
+		} else {
+			sub = "open"
+		}
+	}
+	if ev.SourceID != "" {
+		return fmt.Sprintf("src|%s|%s|%s|%d|%s|%s|%s|%s",
+			ev.SourceNamespace, ev.Project, ev.Attempt, ev.Epoch, string(ev.Kind), sub, ev.SourceID, ver)
+	}
+	return fmt.Sprintf("ev|%s|%s|%d|%s|%s|%s|%s",
+		ev.Project, ev.Attempt, ev.Epoch, string(ev.Kind), sub, ev.EventID, ver)
+}
+
+// eventSemanticFingerprint hashes the UTC-normalized event semantic payload
+// (excluding arrival-only ObservedAt, Sequence, and EventID when SourceID is set).
+func eventSemanticFingerprint(ev Event) string {
+	cp := ev
+	cp.ObservedAt = nil
+	cp.Sequence = 0
+	if cp.SourceID != "" {
+		cp.EventID = ""
+	}
+	cp.OccurredAt = toUTCPtr(cp.OccurredAt)
+	cp.EndedAt = toUTCPtr(cp.EndedAt)
+	cp.ExpiresAt = toUTCPtr(cp.ExpiresAt)
+	raw, _ := json.Marshal(cp)
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
+}
+
+func compareTimePtr(a, b *time.Time) int {
+	switch {
+	case a == nil && b == nil:
+		return 0
+	case a == nil:
+		return 1
+	case b == nil:
+		return -1
+	case a.Before(*b):
+		return -1
+	case a.After(*b):
+		return 1
+	default:
+		return 0
+	}
+}
+
+func compareInt64Ptr(a, b *int64) int {
+	switch {
+	case a == nil && b == nil:
+		return 0
+	case a == nil:
+		return -1
+	case b == nil:
+		return 1
+	case *a < *b:
+		return -1
+	case *a > *b:
+		return 1
+	default:
+		return 0
+	}
+}
+
+// compareEvents defines a strict total order. Same-time transitions respect
+// Sequence commit order when both records carry a positive sequence number.
+func compareEvents(a, b Event) int {
+	if c := compareTimePtr(eventOrderTime(a), eventOrderTime(b)); c != 0 {
+		return c
+	}
+	if a.Epoch != b.Epoch {
+		if a.Epoch < b.Epoch {
+			return -1
+		}
+		return 1
+	}
+	if a.Sequence > 0 && b.Sequence > 0 && a.Sequence != b.Sequence {
+		if a.Sequence < b.Sequence {
+			return -1
+		}
+		return 1
+	}
+	if c := strings.Compare(a.SourceNamespace, b.SourceNamespace); c != 0 {
+		return c
+	}
+	if c := strings.Compare(a.SourceID, b.SourceID); c != 0 {
+		return c
+	}
+	if c := compareInt64Ptr(a.SourceVersion, b.SourceVersion); c != 0 {
+		return c
+	}
+	if c := strings.Compare(string(a.Kind), string(b.Kind)); c != 0 {
+		return c
+	}
+	if c := strings.Compare(a.EventID, b.EventID); c != 0 {
+		return c
+	}
+	if a.Sequence != b.Sequence {
+		if a.Sequence < b.Sequence {
+			return -1
+		}
+		return 1
+	}
+	if c := compareTimePtr(a.ObservedAt, b.ObservedAt); c != 0 {
+		return c
+	}
+	return strings.Compare(eventSemanticFingerprint(a), eventSemanticFingerprint(b))
+}

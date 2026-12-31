@@ -3,12 +3,23 @@
 //
 // It performs no live-system reads or writes, sends no notifications, and
 // starts no model turns (enforced structurally by a strict stdlib import
-// allowlist). All replay outputs represent offline simulated baselines only
-// and never equate simulated time savings with observed live savings.
+// allowlist across all non-test files). All replay outputs represent offline
+// simulated baselines only and never equate simulated time savings with
+// observed live savings.
 //
-// Sanitized per-unit measurements strip raw event, role, project, and attempt
-// identifiers and map categorical fields onto explicit allowlisted enums so
-// totals can be retained independently after raw metadata expires (#3476).
+// Pipeline architecture:
+//  1. Ingest & normalize (UTC timestamps, allowlisted enums, scope/reviewer/roster
+//     auth, total-order sort with Sequence commit order, payload-aware dedup).
+//  2. Authoritative epochs & revisions (owner/trusted epoch replacement only,
+//     separate ordering vs source epoch boundaries, strict revision binding,
+//     epoch/version-scoped supersession).
+//  3. Unified per-source version resolver across gates, outcomes, and costs.
+//  4. Separated historical work/cost/wake/relay/blocker/claim accounting vs
+//     readiness/gate/outcome/handoff evaluation, with explicit per-measure
+//     coverage (missing != 0 across all measures).
+//  5. Final allowlist & cohort-size suppression layer enforced uniformly on
+//     unit measurements, cohort summaries, distribution stats, and arm
+//     comparisons.
 package boardreplay
 
 import (
@@ -22,8 +33,8 @@ import (
 const ContractVersion = "1"
 
 // DefaultMinCohortSize is the minimum unit count required before a cohort's
-// aggregate summary is emitted unsuppressed (suppressing small/identifying
-// groups per BOARDS.md).
+// aggregate summary, distribution statistics, or arm comparison stratum is
+// emitted unsuppressed (suppressing small/identifying groups per BOARDS.md).
 const DefaultMinCohortSize = 3
 
 // Arm identifies the experiment mode / arm from BOARDS.md.
@@ -193,29 +204,41 @@ type Exclusion struct {
 	Stage  string `json:"stage,omitempty"`
 }
 
+// SourceCoverage declares explicit source-stream coverage per measure for a
+// unit so genuine observed zeros are distinguished from uncaptured streams.
+// When a field is nil and metadata is not expired, that stream is considered
+// observed only when at least one non-superseded event from that stream exists.
+type SourceCoverage struct {
+	Relays   *bool `json:"relays,omitempty"`
+	Wakes    *bool `json:"wakes,omitempty"`
+	Claims   *bool `json:"claims,omitempty"`
+	RoleTime *bool `json:"role_time,omitempty"`
+}
+
 // UnitInput holds the sanctioned metadata for one independent release batch.
 // All role and attempt identifiers must be anonymized/pseudonymized; no raw
 // message bodies, documents, credentials, or private logs are permitted.
 type UnitInput struct {
-	UnitID               string     `json:"unit_id"`
-	Project              string     `json:"project"`
-	Attempt              string     `json:"attempt"`
-	Owner                string     `json:"owner"`
-	Roster               []string   `json:"roster"`
-	RosterSource         string     `json:"roster_source"`
-	Reviewers            []string   `json:"reviewers,omitempty"`
-	Arm                  Arm        `json:"arm"`
-	Stratum              Stratum    `json:"stratum"`
-	ClassificationSource string     `json:"classification_source,omitempty"`
-	Window               TimeWindow `json:"window"`
-	RequiredGates        []string   `json:"required_gates,omitempty"`
-	RequiredHandoffs     []string   `json:"required_handoffs,omitempty"`
-	QueueDepthAtEnroll   *int       `json:"queue_depth_at_enroll,omitempty"`
-	ConcurrencyAtEnroll  *int       `json:"concurrency_at_enroll,omitempty"`
-	WorkloadMode         string     `json:"workload_mode,omitempty"`
-	Exclusion            *Exclusion `json:"exclusion,omitempty"`
-	MetadataExpired      bool       `json:"metadata_expired,omitempty"`
-	Events               []Event    `json:"events"`
+	UnitID               string          `json:"unit_id"`
+	Project              string          `json:"project"`
+	Attempt              string          `json:"attempt"`
+	Owner                string          `json:"owner"`
+	Roster               []string        `json:"roster"`
+	RosterSource         string          `json:"roster_source"`
+	Reviewers            []string        `json:"reviewers,omitempty"`
+	Arm                  Arm             `json:"arm"`
+	Stratum              Stratum         `json:"stratum"`
+	ClassificationSource string          `json:"classification_source,omitempty"`
+	Window               TimeWindow      `json:"window"`
+	RequiredGates        []string        `json:"required_gates,omitempty"`
+	RequiredHandoffs     []string        `json:"required_handoffs,omitempty"`
+	QueueDepthAtEnroll   *int            `json:"queue_depth_at_enroll,omitempty"`
+	ConcurrencyAtEnroll  *int            `json:"concurrency_at_enroll,omitempty"`
+	WorkloadMode         string          `json:"workload_mode,omitempty"`
+	Exclusion            *Exclusion      `json:"exclusion,omitempty"`
+	MetadataExpired      bool            `json:"metadata_expired,omitempty"`
+	Coverage             *SourceCoverage `json:"coverage,omitempty"`
+	Events               []Event         `json:"events"`
 }
 
 // Event is one typed, allowlisted metadata record for offline replay.
@@ -369,19 +392,24 @@ type TokenCostMetric struct {
 }
 
 // SanitizedMeasures holds every frozen comparison measure from BOARDS.md for one unit.
+// Measures that depend on source coverage or source clocks use OptionalDuration /
+// OptionalInt so missing evidence is never reported as zero.
 type SanitizedMeasures struct {
 	// Release time: accepted scope -> verified live using source (occurred_at)
 	// timestamps only. Unknown/nil for failed, rollback, censored, or missing timestamps.
 	ReleaseTimeSeconds OptionalDuration `json:"release_time_seconds"`
 
-	// Separate union totals across roles (in seconds).
-	ExecutionUnionSeconds float64 `json:"execution_union_seconds"`
-	QueueUnionSeconds     float64 `json:"queue_union_seconds"`
-	BlockedUnionSeconds   float64 `json:"blocked_union_seconds"`
+	// Separate union totals across roles (in seconds; unknown when role-time
+	// coverage or required source boundaries are missing).
+	ExecutionUnionSeconds OptionalDuration `json:"execution_union_seconds"`
+	QueueUnionSeconds     OptionalDuration `json:"queue_union_seconds"`
+	BlockedUnionSeconds   OptionalDuration `json:"blocked_union_seconds"`
 
 	// Exclusive role-time accounting summed across eligible roles, obeying
 	// blocked > executing > queued > actionable_idle > waiting_on_condition > finished > unknown.
-	ExclusiveRoleSeconds map[RoleTimeState]float64 `json:"exclusive_role_seconds"`
+	// ActionableIdleSeconds is optional so missing role-time coverage is not reported as 0.
+	ActionableIdleSeconds OptionalDuration          `json:"actionable_idle_seconds"`
+	ExclusiveRoleSeconds  map[RoleTimeState]float64 `json:"exclusive_role_seconds"`
 
 	// Actionable wait: verified prerequisites + eligible owner -> first linked
 	// work, minus subsequent prerequisite blocks and mandatory holds.
@@ -390,10 +418,9 @@ type SanitizedMeasures struct {
 	SourceToObservationLagSec    OptionalDuration     `json:"source_to_observation_lag_seconds"`
 	SourceToObservationLagEvents CountWithDenominator `json:"source_to_observation_lag_events"`
 
-	// Relays (nil when unit lacks event coverage), exclusive duplicate starts,
-	// and advisory overlaps (#3476).
+	// Coverage-aware counts (nil when stream lacks coverage; missing != 0).
 	CoordinatorRelays        OptionalInt `json:"coordinator_relays"`
-	DuplicateExclusiveStarts int         `json:"duplicate_exclusive_starts"`
+	DuplicateExclusiveStarts OptionalInt `json:"duplicate_exclusive_starts"`
 	AdvisoryClaimOverlaps    int         `json:"advisory_claim_overlaps"`
 	ClaimsReserved           int         `json:"claims_reserved"`
 	ClaimsReleased           int         `json:"claims_released"`
@@ -401,14 +428,14 @@ type SanitizedMeasures struct {
 	ClaimsTransferred        int         `json:"claims_transferred"`
 	ClaimsExpiredUnowned     int         `json:"claims_expired_unowned"`
 
-	// Wakes and safety denominators.
-	WakesTotal      int                        `json:"wakes_total"`
+	// Wakes (coverage-aware OptionalInt) and safety denominators.
+	WakesTotal      OptionalInt                `json:"wakes_total"`
 	WakesByCause    map[string]int             `json:"wakes_by_cause"`
 	WakesByClass    map[WakeClassification]int `json:"wakes_by_classification"`
 	RequiredGates   SafetyOutcome              `json:"required_gates"`
 	RequiredHandoff SafetyOutcome              `json:"required_handoffs"`
 
-	// Disjoint cost metrics (nil Total when unobserved; missing != 0).
+	// Disjoint cost metrics (nil Total when unobserved or conflicting; missing != 0).
 	InputTokens                  TokenCostMetric `json:"input_tokens"`
 	OutputTokens                 TokenCostMetric `json:"output_tokens"`
 	CacheTokens                  TokenCostMetric `json:"cache_tokens"`
@@ -443,6 +470,8 @@ type UnitDataQuality struct {
 }
 
 // DistributionSummary reports observed/eligible counts, mean, median, and IQR.
+// Summary statistics are nil when ObservedCount < MinCohortSize to avoid
+// publishing small/identifying values.
 type DistributionSummary struct {
 	ObservedCount int      `json:"observed_count"`
 	EligibleCount int      `json:"eligible_count"`
@@ -480,6 +509,7 @@ type CohortSummary struct {
 
 // MetricComparison compares an intervention arm (B or C) against baseline A
 // using pooled enrollment-share stratum weights and explicit coverage counts.
+// Strata or observed samples below MinCohortSize are suppressed (means/deltas nil).
 type MetricComparison struct {
 	Metric            string   `json:"metric"`
 	BaselineObserved  int      `json:"baseline_observed"`
@@ -500,6 +530,7 @@ type ArmComparison struct {
 	TreatmentArm        Arm                `json:"treatment_arm"`
 	SharedStrata        []string           `json:"shared_strata"`
 	ExcludedStrata      []string           `json:"excluded_strata,omitempty"`
+	SuppressedStrata    []string           `json:"suppressed_strata,omitempty"`
 	Inconclusive        bool               `json:"inconclusive"`
 	InconclusiveReasons []string           `json:"inconclusive_reasons,omitempty"`
 	Metrics             []MetricComparison `json:"metrics"`
@@ -557,7 +588,17 @@ func scopesIntersect(a, b []string) bool {
 	return false
 }
 
-// Allowlisted enum normalizers so free text never passes through into sanitized outputs.
+// Allowlisted enum normalizers applied ONCE on ingest so free text never passes
+// through into sanitized outputs.
+
+func normalizeArm(a Arm) Arm {
+	switch a {
+	case ArmA, ArmB, ArmC:
+		return a
+	default:
+		return ArmUnknown
+	}
+}
 
 func normalizeGateStatus(s GateStatus) GateStatus {
 	switch s {
@@ -565,6 +606,24 @@ func normalizeGateStatus(s GateStatus) GateStatus {
 		return s
 	default:
 		return GateUnknown
+	}
+}
+
+func normalizeReleaseOutcome(o ReleaseOutcome) ReleaseOutcome {
+	switch o {
+	case OutcomeVerifiedLive, OutcomeFailed, OutcomeRollback, OutcomeCensored:
+		return o
+	default:
+		return OutcomeUnknown
+	}
+}
+
+func normalizeWakeClass(c WakeClassification) WakeClassification {
+	switch c {
+	case WakeActionable, WakeRedundant, WakeIncorrect:
+		return c
+	default:
+		return WakeUnknown
 	}
 }
 
@@ -619,4 +678,12 @@ func normalizeExclusionStage(s string) string {
 	default:
 		return "unknown"
 	}
+}
+
+func toUTCPtr(t *time.Time) *time.Time {
+	if t == nil {
+		return nil
+	}
+	u := t.UTC()
+	return &u
 }

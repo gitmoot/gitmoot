@@ -220,8 +220,9 @@ func TestRegressionF2SupersessionAppliesAcrossAllEventKinds(t *testing.T) {
 	if strField(t, u, "outcome") != "unknown" || boolField(t, rel, "known") {
 		t.Fatalf("superseded verified_live must become unknown with known=false, got outcome=%v rel=%v", u["outcome"], rel)
 	}
-	if inTok["total"] != nil || numField(t, measures, "wakes_total") != 0 {
-		t.Fatalf("superseded cost/wake must be withdrawn, got inTok=%v wakes=%v", inTok, measures["wakes_total"])
+	wakes := mapField(t, measures, "wakes_total")
+	if inTok["total"] != nil || boolField(t, wakes, "known") {
+		t.Fatalf("superseded cost/wake must be withdrawn, got inTok=%v wakes=%v", inTok, wakes)
 	}
 	if numField(t, dq, "unauthorized_events_ignored") != 1 {
 		t.Fatalf("untrusted supersession of trusted gate should increment unauthorized_events_ignored, got %v", dq)
@@ -363,8 +364,9 @@ func TestRegressionF5LateOldEpochCostsAndWakesCounted(t *testing.T) {
 	if numField(t, inTok, "total") != 9100 || numField(t, inTok, "eligible_count") != 2 {
 		t.Fatalf("late epoch-1 cost must be counted: input_tokens=%v", inTok)
 	}
-	if numField(t, measures, "wakes_total") != 1 {
-		t.Fatalf("late epoch-1 wake must be counted: wakes_total=%v", measures["wakes_total"])
+	wakes := mapField(t, measures, "wakes_total")
+	if !boolField(t, wakes, "known") || numField(t, wakes, "value") != 1 {
+		t.Fatalf("late epoch-1 wake must be counted: wakes_total=%v", wakes)
 	}
 }
 
@@ -441,8 +443,9 @@ func TestRegressionF6CoverageGapsAndAbsentRelaysInconclusive(t *testing.T) {
 		t.Fatalf("metadata_expired zero-event unit must make coordinator_relays inconclusive, got %v", relComp)
 	}
 
-	// Probe 3: Partial coverage (Arm B has 1 complete cost unit + 1 partial-cost
-	// unit) and unstarted eligible handoff must mark both metrics inconclusive.
+	// Probe 3: Partial coverage on an unsuppressed (>=3 per arm) stratum
+	// (Arm B has 2 complete cost units + 1 partial-cost unit, and 1 unstarted
+	// eligible handoff) must mark both metrics inconclusive with observed/eligible counts.
 	probe3 := `{
 		"contract_version": "1",
 		"units": [
@@ -452,9 +455,31 @@ func TestRegressionF6CoverageGapsAndAbsentRelaysInconclusive(t *testing.T) {
 				"arm": "A", "stratum": {"change_size": "single", "queue_state": "empty"},
 				"window": {"start": "2026-12-30T10:00:00Z", "end": "2026-12-30T11:00:00Z"},
 				"events": [
-					{"project":"example/widget","attempt":"a1","epoch":1,"revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","event_id":"rd-a","kind":"ready","basis":"observed","actor":"role_build","responsible":"role_test","scope":["api"],"handoff_id":"h1","occurred_at":"2026-12-30T10:05:00Z","observed_at":"2026-12-30T10:05:00Z"},
-					{"project":"example/widget","attempt":"a1","epoch":1,"revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","event_id":"ex-a","kind":"execution","basis":"observed","actor":"role_test","scope":["api"],"linked_handoff_id":"h1","occurred_at":"2026-12-30T10:15:00Z","observed_at":"2026-12-30T10:15:00Z","ended_at":"2026-12-30T10:25:00Z"},
-					{"project":"example/widget","attempt":"a1","epoch":1,"revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","event_id":"c-a","kind":"cost","basis":"observed","actor":"role_owner","input_tokens":1000,"output_tokens":500,"cache_tokens":500,"occurred_at":"2026-12-30T10:10:00Z","observed_at":"2026-12-30T10:10:00Z"}
+					{"project":"example/widget","attempt":"a1","epoch":1,"revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","event_id":"rd-a1","kind":"ready","basis":"observed","actor":"role_build","responsible":"role_test","scope":["api"],"handoff_id":"h1","occurred_at":"2026-12-30T10:05:00Z","observed_at":"2026-12-30T10:05:00Z"},
+					{"project":"example/widget","attempt":"a1","epoch":1,"revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","event_id":"ex-a1","kind":"execution","basis":"observed","actor":"role_test","scope":["api"],"linked_handoff_id":"h1","occurred_at":"2026-12-30T10:15:00Z","observed_at":"2026-12-30T10:15:00Z","ended_at":"2026-12-30T10:25:00Z"},
+					{"project":"example/widget","attempt":"a1","epoch":1,"revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","event_id":"c-a1","kind":"cost","basis":"observed","actor":"role_owner","input_tokens":1000,"output_tokens":500,"cache_tokens":500,"occurred_at":"2026-12-30T10:10:00Z","observed_at":"2026-12-30T10:10:00Z"}
+				]
+			},
+			{
+				"unit_id": "a2", "project": "example/widget", "attempt": "a2",
+				"owner": "role_owner", "roster": ["role_owner", "role_build", "role_test"], "roster_source": "opt_in_registry_v1",
+				"arm": "A", "stratum": {"change_size": "single", "queue_state": "empty"},
+				"window": {"start": "2026-12-30T10:00:00Z", "end": "2026-12-30T11:00:00Z"},
+				"events": [
+					{"project":"example/widget","attempt":"a2","epoch":1,"revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","event_id":"rd-a2","kind":"ready","basis":"observed","actor":"role_build","responsible":"role_test","scope":["api"],"handoff_id":"h1","occurred_at":"2026-12-30T10:05:00Z","observed_at":"2026-12-30T10:05:00Z"},
+					{"project":"example/widget","attempt":"a2","epoch":1,"revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","event_id":"ex-a2","kind":"execution","basis":"observed","actor":"role_test","scope":["api"],"linked_handoff_id":"h1","occurred_at":"2026-12-30T10:15:00Z","observed_at":"2026-12-30T10:15:00Z","ended_at":"2026-12-30T10:25:00Z"},
+					{"project":"example/widget","attempt":"a2","epoch":1,"revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","event_id":"c-a2","kind":"cost","basis":"observed","actor":"role_owner","input_tokens":1000,"output_tokens":500,"cache_tokens":500,"occurred_at":"2026-12-30T10:10:00Z","observed_at":"2026-12-30T10:10:00Z"}
+				]
+			},
+			{
+				"unit_id": "a3", "project": "example/widget", "attempt": "a3",
+				"owner": "role_owner", "roster": ["role_owner", "role_build", "role_test"], "roster_source": "opt_in_registry_v1",
+				"arm": "A", "stratum": {"change_size": "single", "queue_state": "empty"},
+				"window": {"start": "2026-12-30T10:00:00Z", "end": "2026-12-30T11:00:00Z"},
+				"events": [
+					{"project":"example/widget","attempt":"a3","epoch":1,"revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","event_id":"rd-a3","kind":"ready","basis":"observed","actor":"role_build","responsible":"role_test","scope":["api"],"handoff_id":"h1","occurred_at":"2026-12-30T10:05:00Z","observed_at":"2026-12-30T10:05:00Z"},
+					{"project":"example/widget","attempt":"a3","epoch":1,"revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","event_id":"ex-a3","kind":"execution","basis":"observed","actor":"role_test","scope":["api"],"linked_handoff_id":"h1","occurred_at":"2026-12-30T10:15:00Z","observed_at":"2026-12-30T10:15:00Z","ended_at":"2026-12-30T10:25:00Z"},
+					{"project":"example/widget","attempt":"a3","epoch":1,"revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","event_id":"c-a3","kind":"cost","basis":"observed","actor":"role_owner","input_tokens":1000,"output_tokens":500,"cache_tokens":500,"occurred_at":"2026-12-30T10:10:00Z","observed_at":"2026-12-30T10:10:00Z"}
 				]
 			},
 			{
@@ -475,18 +500,31 @@ func TestRegressionF6CoverageGapsAndAbsentRelaysInconclusive(t *testing.T) {
 				"arm": "B", "stratum": {"change_size": "single", "queue_state": "empty"},
 				"window": {"start": "2026-12-30T10:00:00Z", "end": "2026-12-30T11:00:00Z"},
 				"events": [
-					{"project":"example/widget","attempt":"b2","epoch":1,"revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","event_id":"c-b2","kind":"cost","basis":"observed","actor":"role_owner","input_tokens":500,"cache_tokens":250,"occurred_at":"2026-12-30T10:10:00Z","observed_at":"2026-12-30T10:10:00Z"}
+					{"project":"example/widget","attempt":"b2","epoch":1,"revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","event_id":"rd-b2a","kind":"ready","basis":"observed","actor":"role_build","responsible":"role_test","scope":["api"],"handoff_id":"h1","occurred_at":"2026-12-30T10:05:00Z","observed_at":"2026-12-30T10:05:00Z"},
+					{"project":"example/widget","attempt":"b2","epoch":1,"revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","event_id":"ex-b2a","kind":"execution","basis":"observed","actor":"role_test","scope":["api"],"linked_handoff_id":"h1","occurred_at":"2026-12-30T10:10:00Z","observed_at":"2026-12-30T10:10:00Z","ended_at":"2026-12-30T10:20:00Z"},
+					{"project":"example/widget","attempt":"b2","epoch":1,"revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","event_id":"c-b2","kind":"cost","basis":"observed","actor":"role_owner","input_tokens":500,"output_tokens":250,"cache_tokens":250,"occurred_at":"2026-12-30T10:10:00Z","observed_at":"2026-12-30T10:10:00Z"}
+				]
+			},
+			{
+				"unit_id": "b3", "project": "example/widget", "attempt": "b3",
+				"owner": "role_owner", "roster": ["role_owner", "role_build", "role_test"], "roster_source": "opt_in_registry_v1",
+				"arm": "B", "stratum": {"change_size": "single", "queue_state": "empty"},
+				"window": {"start": "2026-12-30T10:00:00Z", "end": "2026-12-30T11:00:00Z"},
+				"events": [
+					{"project":"example/widget","attempt":"b3","epoch":1,"revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","event_id":"rd-b3a","kind":"ready","basis":"observed","actor":"role_build","responsible":"role_test","scope":["api"],"handoff_id":"h1","occurred_at":"2026-12-30T10:05:00Z","observed_at":"2026-12-30T10:05:00Z"},
+					{"project":"example/widget","attempt":"b3","epoch":1,"revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","event_id":"ex-b3a","kind":"execution","basis":"observed","actor":"role_test","scope":["api"],"linked_handoff_id":"h1","occurred_at":"2026-12-30T10:10:00Z","observed_at":"2026-12-30T10:10:00Z","ended_at":"2026-12-30T10:20:00Z"},
+					{"project":"example/widget","attempt":"b3","epoch":1,"revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","event_id":"c-b3","kind":"cost","basis":"observed","actor":"role_owner","input_tokens":500,"cache_tokens":250,"occurred_at":"2026-12-30T10:10:00Z","observed_at":"2026-12-30T10:10:00Z"}
 				]
 			}
 		]
 	}`
 	rep3, _ := replayToMap(t, probe3)
 	tokComp3 := findMetricComp(t, rep3, "B", "total_tokens")
-	if !boolField(t, tokComp3, "inconclusive") || numField(t, tokComp3, "treatment_observed") != 1 || numField(t, tokComp3, "treatment_eligible") != 2 {
-		t.Fatalf("partial cost coverage (1/2) must mark total_tokens inconclusive with observed/eligible counts, got %v", tokComp3)
+	if !boolField(t, tokComp3, "inconclusive") || numField(t, tokComp3, "treatment_observed") != 2 || numField(t, tokComp3, "treatment_eligible") != 3 {
+		t.Fatalf("partial cost coverage (2/3) must mark total_tokens inconclusive with observed/eligible counts, got %v", tokComp3)
 	}
 	waitComp3 := findMetricComp(t, rep3, "B", "actionable_wait_seconds")
-	if !boolField(t, waitComp3, "inconclusive") {
+	if !boolField(t, waitComp3, "inconclusive") || numField(t, waitComp3, "treatment_observed") != 2 || numField(t, waitComp3, "treatment_eligible") != 3 {
 		t.Fatalf("unstarted eligible handoff must mark actionable_wait_seconds inconclusive, got %v", waitComp3)
 	}
 }
@@ -591,8 +629,9 @@ func TestRegressionF9BlockerPairingRepeatedOpenAndUnblockerResolution(t *testing
 	rep, _ := replayToMap(t, payload)
 	u := sliceField(t, rep, "unit_measurements")[0].(map[string]any)
 	measures := mapField(t, u, "measures")
-	if math.Abs(numField(t, measures, "blocked_union_seconds")-900) > 1e-6 {
-		t.Fatalf("blocked_union_seconds = %v, want 900 (min 5..20)", measures["blocked_union_seconds"])
+	blk := mapField(t, measures, "blocked_union_seconds")
+	if !boolField(t, blk, "known") || math.Abs(numField(t, blk, "seconds")-900) > 1e-6 {
+		t.Fatalf("blocked_union_seconds = %v, want known 900 (min 5..20)", blk)
 	}
 }
 
@@ -713,8 +752,9 @@ func TestRegressionF12RetryFlagCannotBypassExclusiveClaimForDifferentRole(t *tes
 	rep, _ := replayToMap(t, payload)
 	u := sliceField(t, rep, "unit_measurements")[0].(map[string]any)
 	measures := mapField(t, u, "measures")
-	if numField(t, measures, "duplicate_exclusive_starts") != 1 {
-		t.Fatalf("different-role is_retry must count as 1 duplicate exclusive start, got %v", measures["duplicate_exclusive_starts"])
+	dupEx := mapField(t, measures, "duplicate_exclusive_starts")
+	if !boolField(t, dupEx, "known") || numField(t, dupEx, "value") != 1 {
+		t.Fatalf("different-role is_retry must count as 1 duplicate exclusive start, got %v", dupEx)
 	}
 }
 

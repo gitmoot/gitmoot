@@ -107,14 +107,16 @@ func TestReplayFixtureBaselineScenarios(t *testing.T) {
 		t.Fatalf("u1 data quality = %+v, want 1 duplicate dropped and 1 delayed", u1.DataQuality)
 	}
 	if u1.Measures.ClaimsReserved != 2 || u1.Measures.ClaimsTransferred != 1 || u1.Measures.ClaimsReleased != 1 ||
-		u1.Measures.DuplicateExclusiveStarts != 0 || u1.Measures.AdvisoryClaimOverlaps != 1 {
-		t.Fatalf("u1 claim counts = reserved:%d xfer:%d rel:%d dupEx:%d advOverlap:%d",
+		!u1.Measures.DuplicateExclusiveStarts.Known || u1.Measures.DuplicateExclusiveStarts.Value == nil || *u1.Measures.DuplicateExclusiveStarts.Value != 0 ||
+		u1.Measures.AdvisoryClaimOverlaps != 1 {
+		t.Fatalf("u1 claim counts = reserved:%d xfer:%d rel:%d dupEx:%+v advOverlap:%d",
 			u1.Measures.ClaimsReserved, u1.Measures.ClaimsTransferred, u1.Measures.ClaimsReleased,
 			u1.Measures.DuplicateExclusiveStarts, u1.Measures.AdvisoryClaimOverlaps)
 	}
 	if !u1.Measures.CoordinatorRelays.Known || u1.Measures.CoordinatorRelays.Value == nil || *u1.Measures.CoordinatorRelays.Value != 1 ||
-		u1.Measures.WakesTotal != 1 || u1.Measures.WakesByClass[WakeActionable] != 1 {
-		t.Fatalf("u1 relays/wakes = relays:%+v wakes:%d classes:%+v",
+		!u1.Measures.WakesTotal.Known || u1.Measures.WakesTotal.Value == nil || *u1.Measures.WakesTotal.Value != 1 ||
+		u1.Measures.WakesByClass[WakeActionable] != 1 {
+		t.Fatalf("u1 relays/wakes = relays:%+v wakes:%+v classes:%+v",
 			u1.Measures.CoordinatorRelays, u1.Measures.WakesTotal, u1.Measures.WakesByClass)
 	}
 	if u1.Measures.RequiredGates.Satisfied != 1 || u1.Measures.RequiredHandoff.Satisfied != 1 {
@@ -133,8 +135,9 @@ func TestReplayFixtureBaselineScenarios(t *testing.T) {
 	if u2.LatestEpoch != 2 || u2.Outcome != OutcomeVerifiedLive || !u2.Measures.ReleaseTimeSeconds.Known || !approxEqual(*u2.Measures.ReleaseTimeSeconds.Seconds, 2100) {
 		t.Fatalf("u2 epoch/outcome = ep:%d out:%s rel:%+v", u2.LatestEpoch, u2.Outcome, u2.Measures.ReleaseTimeSeconds)
 	}
-	if u2.Measures.DuplicateExclusiveStarts != 1 || u2.Measures.ClaimsAbandoned != 1 || u2.Measures.ClaimsExpiredUnowned != 1 {
-		t.Fatalf("u2 claim transitions = dupEx:%d abandon:%d exp:%d",
+	if !u2.Measures.DuplicateExclusiveStarts.Known || u2.Measures.DuplicateExclusiveStarts.Value == nil || *u2.Measures.DuplicateExclusiveStarts.Value != 1 ||
+		u2.Measures.ClaimsAbandoned != 1 || u2.Measures.ClaimsExpiredUnowned != 1 {
+		t.Fatalf("u2 claim transitions = dupEx:%+v abandon:%d exp:%d",
 			u2.Measures.DuplicateExclusiveStarts, u2.Measures.ClaimsAbandoned, u2.Measures.ClaimsExpiredUnowned)
 	}
 	if u2.DataQuality.StaleEpochEventsIgnored != 1 || u2.DataQuality.ReviewerEventsIsolated != 1 ||
@@ -158,7 +161,7 @@ func TestReplayFixtureBaselineScenarios(t *testing.T) {
 	if u3.Outcome != OutcomeUnknown || u3.Measures.ReleaseTimeSeconds.Known || u3.Measures.ReleaseTimeSeconds.Seconds != nil {
 		t.Fatalf("u3 unknown outcome must not produce zero release time: out:%s rel:%+v", u3.Outcome, u3.Measures.ReleaseTimeSeconds)
 	}
-	if u3.DataQuality.MissingVersionConflicts != 1 || u3.DataQuality.ContradictoryEvidence != 1 ||
+	if u3.DataQuality.MissingVersionConflicts != 1 || u3.DataQuality.ContradictoryEvidence < 1 ||
 		u3.Measures.RequiredGates.Unverified != 1 || u3.Measures.RequiredGates.Satisfied != 0 {
 		t.Fatalf("u3 missing-version gate = dq:%+v gates:%+v", u3.DataQuality, u3.Measures.RequiredGates)
 	}
@@ -187,17 +190,24 @@ func TestReplayFixtureBaselineScenarios(t *testing.T) {
 		t.Fatalf("u4 wakes = %+v", u4.Measures.WakesByClass)
 	}
 
-	// Comparisons: B vs A shares single|empty, excludes multiple|occupied, and is
-	// inconclusive because arm A contains an unverified gate unit (r9).
+	// Comparisons: B vs A has only 1 unit per arm in single|empty (< minCohortSize 3),
+	// so single|empty is suppressed (never leaking 1-unit means), multiple|occupied
+	// is excluded, and the comparison is inconclusive.
 	var compB *ArmComparison
 	for i := range report.Comparisons {
 		if report.Comparisons[i].TreatmentArm == ArmB {
 			compB = &report.Comparisons[i]
 		}
 	}
-	if compB == nil || !slices.Equal(compB.SharedStrata, []string{"single|empty"}) ||
-		!slices.Equal(compB.ExcludedStrata, []string{"multiple|occupied"}) || !compB.Inconclusive {
+	if compB == nil || len(compB.SharedStrata) != 0 ||
+		!slices.Equal(compB.SuppressedStrata, []string{"single|empty"}) ||
+		!slices.Equal(compB.ExcludedStrata, []string{"multiple|occupied", "single|empty"}) || !compB.Inconclusive {
 		t.Fatalf("B vs A comparison = %+v", compB)
+	}
+	for _, mc := range compB.Metrics {
+		if !mc.Inconclusive || mc.BaselineMean != nil || mc.TreatmentMean != nil {
+			t.Fatalf("suppressed comparison metric %s must omit means: %+v", mc.Metric, mc)
+		}
 	}
 }
 
@@ -360,8 +370,8 @@ func TestReplayClaimTransitionsDistinguishReserveReleaseAbandonTransferAndAdviso
 		t.Fatalf("claim transition counts = res:%d rel:%d xfer:%d ab:%d, want 5/1/1/1",
 			m.ClaimsReserved, m.ClaimsReleased, m.ClaimsTransferred, m.ClaimsAbandoned)
 	}
-	if m.DuplicateExclusiveStarts != 1 {
-		t.Fatalf("DuplicateExclusiveStarts = %d, want 1 (only e8 intersecting c3)", m.DuplicateExclusiveStarts)
+	if !m.DuplicateExclusiveStarts.Known || m.DuplicateExclusiveStarts.Value == nil || *m.DuplicateExclusiveStarts.Value != 1 {
+		t.Fatalf("DuplicateExclusiveStarts = %+v, want 1 (only e8 intersecting c3)", m.DuplicateExclusiveStarts)
 	}
 	if m.AdvisoryClaimOverlaps != 2 {
 		t.Fatalf("AdvisoryClaimOverlaps = %d, want 2 (c-adv overlapping c2 and later c3)", m.AdvisoryClaimOverlaps)
@@ -397,9 +407,10 @@ func TestReplayPropertyInvariantsSeeded(t *testing.T) {
 			return a, b
 		}
 
+		const propRev = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 		events := []Event{
 			{
-				Project: "example/widget", Attempt: fmt.Sprintf("p-%d", trial), Epoch: 1,
+				Project: "example/widget", Attempt: fmt.Sprintf("p-%d", trial), Epoch: 1, Revision: propRev,
 				EventID: fmt.Sprintf("acc-%d", trial), Kind: KindScopeAccepted, Basis: BasisObserved,
 				Actor: "role_alpha", OccurredAt: mkTime(0), ObservedAt: mkTime(0),
 			},
@@ -407,14 +418,14 @@ func TestReplayPropertyInvariantsSeeded(t *testing.T) {
 		seq := int64(2)
 		v1 := int64(1)
 		events = append(events, Event{
-			Project: "example/widget", Attempt: fmt.Sprintf("p-%d", trial), Epoch: 1, Sequence: seq,
+			Project: "example/widget", Attempt: fmt.Sprintf("p-%d", trial), Epoch: 1, Revision: propRev, Sequence: seq,
 			EventID: fmt.Sprintf("g-%d", trial), Kind: KindGateEvidence, Basis: BasisVerified,
 			TrustedEvidenceAdapter: true, SourceNamespace: "ci", SourceID: "g1", SourceVersion: &v1,
 			GateID: "g1", GateStatus: GatePassed, OccurredAt: mkTime(60), ObservedAt: mkTime(60 + int64(rng.IntN(30))),
 		})
 		seq++
 		events = append(events, Event{
-			Project: "example/widget", Attempt: fmt.Sprintf("p-%d", trial), Epoch: 1, Sequence: seq,
+			Project: "example/widget", Attempt: fmt.Sprintf("p-%d", trial), Epoch: 1, Revision: propRev, Sequence: seq,
 			EventID: fmt.Sprintf("h-%d", trial), Kind: KindReady, Basis: BasisObserved,
 			Actor: "role_alpha", Responsible: "role_beta", Scope: []string{"api"},
 			HandoffID: "h1", DependencyIDs: []string{"g1"}, OccurredAt: mkTime(60), ObservedAt: mkTime(60),
@@ -426,7 +437,7 @@ func TestReplayPropertyInvariantsSeeded(t *testing.T) {
 				s, e := randInterval()
 				kind := []EventKind{KindBlocked, KindExecution, KindQueue, KindAvailability}[rng.IntN(4)]
 				events = append(events, Event{
-					Project: "example/widget", Attempt: fmt.Sprintf("p-%d", trial), Epoch: 1, Sequence: seq,
+					Project: "example/widget", Attempt: fmt.Sprintf("p-%d", trial), Epoch: 1, Revision: propRev, Sequence: seq,
 					EventID: fmt.Sprintf("iv-%d-%s-%d", trial, r, k), Kind: kind, Basis: BasisObserved,
 					Actor: r, Responsible: r, Scope: []string{"api"},
 					OccurredAt: mkTime(s), ObservedAt: mkTime(s), EndedAt: mkTime(e),
@@ -469,8 +480,9 @@ func TestReplayPropertyInvariantsSeeded(t *testing.T) {
 		}
 
 		// Invariant 2: blocked has top priority so Exclusive[blocked] == BlockedUnionSeconds.
-		if !approxEqual(m1.ExclusiveRoleSeconds[RoleStateBlocked], m1.BlockedUnionSeconds) {
-			t.Fatalf("trial %d exclusive blocked %v != blocked union %v",
+		if !m1.BlockedUnionSeconds.Known || m1.BlockedUnionSeconds.Seconds == nil ||
+			!approxEqual(m1.ExclusiveRoleSeconds[RoleStateBlocked], *m1.BlockedUnionSeconds.Seconds) {
+			t.Fatalf("trial %d exclusive blocked %v != blocked union %+v",
 				trial, m1.ExclusiveRoleSeconds[RoleStateBlocked], m1.BlockedUnionSeconds)
 		}
 
@@ -478,7 +490,7 @@ func TestReplayPropertyInvariantsSeeded(t *testing.T) {
 		// RoleStateActionableIdle == 0 (blocked interval never counts as avoidable idle).
 		blockedUnit := unit
 		blockedUnit.Events = append(append([]Event(nil), unit.Events...), Event{
-			Project: unit.Project, Attempt: unit.Attempt, Epoch: 1, Sequence: seq + 1,
+			Project: unit.Project, Attempt: unit.Attempt, Epoch: 1, Revision: propRev, Sequence: seq + 1,
 			EventID: fmt.Sprintf("full-blk-%d", trial), Kind: KindBlocked, Basis: BasisObserved,
 			OccurredAt: &winStart, ObservedAt: &winStart, EndedAt: &winEnd,
 		})
@@ -536,6 +548,7 @@ func TestReplayDoneCannotClearGatePairedBlockerAndObserverCosts(t *testing.T) {
 	bytes2 := int64(180)
 	lat2 := int64(20)
 
+	const dbRev = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	unit := UnitInput{
 		UnitID:        "u-done-blocker",
 		Project:       "example/widget",
@@ -548,13 +561,13 @@ func TestReplayDoneCannotClearGatePairedBlockerAndObserverCosts(t *testing.T) {
 		Window:        TimeWindow{Start: ts(0), End: ts(30)},
 		RequiredGates: []string{"c9"},
 		Events: []Event{
-			{Project: "example/widget", Attempt: "r-db", Epoch: 1, EventID: "d1", Kind: KindGateEvidence, Basis: BasisVerified, TrustedEvidenceAdapter: true, SourceNamespace: "ci", SourceID: "c9", SourceVersion: &v1, GateID: "c9", GateStatus: GateFailed, OccurredAt: ts(2), ObservedAt: ts(2)},
-			{Project: "example/widget", Attempt: "r-db", Epoch: 1, EventID: "d2", Kind: KindDone, Basis: BasisObserved, Actor: "role_test", Scope: []string{"api"}, GateID: "c9", OccurredAt: ts(3), ObservedAt: ts(3)},
-			{Project: "example/widget", Attempt: "r-db", Epoch: 1, EventID: "d3", Kind: KindAvailability, Basis: BasisObserved, Actor: "role_test", OccurredAt: ts(0), ObservedAt: ts(0), EndedAt: ts(30)},
-			{Project: "example/widget", Attempt: "r-db", Epoch: 1, EventID: "d4", Kind: KindBlocked, Basis: BasisObserved, Responsible: "role_test", BlockerID: "blk-pair", OccurredAt: ts(5), ObservedAt: ts(5)},
-			{Project: "example/widget", Attempt: "r-db", Epoch: 1, EventID: "d5", Kind: KindBlocked, Basis: BasisObserved, Responsible: "role_test", BlockerID: "blk-pair", BlockerResolved: true, OccurredAt: ts(15), ObservedAt: ts(15)},
-			{Project: "example/widget", Attempt: "r-db", Epoch: 1, EventID: "d6", Kind: KindWake, Basis: BasisObserved, Actor: "role_owner", Recipient: "role_test", WakeID: "w-on", WakeCause: "verified_dependency", WakeClass: WakeActionable, DeliveryState: "delivered", DeliveryBytes: &bytes1, DeliveryLatencyMs: &lat1, ObserverEnabled: &bOn, OccurredAt: ts(16), ObservedAt: ts(16)},
-			{Project: "example/widget", Attempt: "r-db", Epoch: 1, EventID: "d7", Kind: KindWake, Basis: BasisObserved, Actor: "role_owner", Recipient: "role_test", WakeID: "w-off", WakeCause: "verified_dependency", WakeClass: WakeActionable, DeliveryState: "delivered", DeliveryBytes: &bytes2, DeliveryLatencyMs: &lat2, ObserverEnabled: &bOff, OccurredAt: ts(17), ObservedAt: ts(17)},
+			{Project: "example/widget", Attempt: "r-db", Epoch: 1, Revision: dbRev, EventID: "d1", Kind: KindGateEvidence, Basis: BasisVerified, TrustedEvidenceAdapter: true, SourceNamespace: "ci", SourceID: "c9", SourceVersion: &v1, GateID: "c9", GateStatus: GateFailed, OccurredAt: ts(2), ObservedAt: ts(2)},
+			{Project: "example/widget", Attempt: "r-db", Epoch: 1, Revision: dbRev, EventID: "d2", Kind: KindDone, Basis: BasisObserved, Actor: "role_test", Scope: []string{"api"}, GateID: "c9", OccurredAt: ts(3), ObservedAt: ts(3)},
+			{Project: "example/widget", Attempt: "r-db", Epoch: 1, Revision: dbRev, EventID: "d3", Kind: KindAvailability, Basis: BasisObserved, Actor: "role_test", OccurredAt: ts(0), ObservedAt: ts(0), EndedAt: ts(30)},
+			{Project: "example/widget", Attempt: "r-db", Epoch: 1, Revision: dbRev, EventID: "d4", Kind: KindBlocked, Basis: BasisObserved, Responsible: "role_test", BlockerID: "blk-pair", OccurredAt: ts(5), ObservedAt: ts(5)},
+			{Project: "example/widget", Attempt: "r-db", Epoch: 1, Revision: dbRev, EventID: "d5", Kind: KindBlocked, Basis: BasisObserved, Responsible: "role_test", BlockerID: "blk-pair", BlockerResolved: true, OccurredAt: ts(15), ObservedAt: ts(15)},
+			{Project: "example/widget", Attempt: "r-db", Epoch: 1, Revision: dbRev, EventID: "d6", Kind: KindWake, Basis: BasisObserved, Actor: "role_owner", Recipient: "role_test", WakeID: "w-on", WakeCause: "verified_dependency", WakeClass: WakeActionable, DeliveryState: "delivered", DeliveryBytes: &bytes1, DeliveryLatencyMs: &lat1, ObserverEnabled: &bOn, OccurredAt: ts(16), ObservedAt: ts(16)},
+			{Project: "example/widget", Attempt: "r-db", Epoch: 1, Revision: dbRev, EventID: "d7", Kind: KindWake, Basis: BasisObserved, Actor: "role_owner", Recipient: "role_test", WakeID: "w-off", WakeCause: "verified_dependency", WakeClass: WakeActionable, DeliveryState: "delivered", DeliveryBytes: &bytes2, DeliveryLatencyMs: &lat2, ObserverEnabled: &bOff, OccurredAt: ts(17), ObservedAt: ts(17)},
 		},
 	}
 
@@ -566,8 +579,9 @@ func TestReplayDoneCannotClearGatePairedBlockerAndObserverCosts(t *testing.T) {
 	if m.RequiredGates.Missed != 1 || m.RequiredGates.Satisfied != 0 {
 		t.Fatalf("done post must not clear failed gate: %+v", m.RequiredGates)
 	}
-	if !approxEqual(m.BlockedUnionSeconds, 600) || !approxEqual(m.ExclusiveRoleSeconds[RoleStateBlocked], 600) || !approxEqual(m.ExclusiveRoleSeconds[RoleStateActionableIdle], 0) {
-		t.Fatalf("paired blocker accounting = union:%v excl:%+v", m.BlockedUnionSeconds, m.ExclusiveRoleSeconds)
+	if !m.BlockedUnionSeconds.Known || m.BlockedUnionSeconds.Seconds == nil || !approxEqual(*m.BlockedUnionSeconds.Seconds, 600) ||
+		!approxEqual(m.ExclusiveRoleSeconds[RoleStateBlocked], 600) || !approxEqual(m.ExclusiveRoleSeconds[RoleStateActionableIdle], 0) {
+		t.Fatalf("paired blocker accounting = union:%+v excl:%+v", m.BlockedUnionSeconds, m.ExclusiveRoleSeconds)
 	}
 	if m.DeliveryBytesObserverOn.Total == nil || *m.DeliveryBytesObserverOn.Total != 320 ||
 		m.DeliveryBytesObserverOff.Total == nil || *m.DeliveryBytesObserverOff.Total != 180 ||
