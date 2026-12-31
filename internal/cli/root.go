@@ -34,6 +34,7 @@ var rootCommands = []command{
 	{name: "config", summary: "show local Gitmoot config paths", run: runConfig},
 	{name: "org", summary: "org registry, attribution, and brief/chart/status (RFC #1042)", run: runOrg},
 	{name: "message", summary: "send, read and reply to durable fleet messages", run: runMessage},
+	{name: "board", summary: "coordinate scoped release claims, blockers and direct handoffs", run: runBoard},
 	{name: "hub", summary: "manage machines allowed to call the hub API from other machines", run: runHub},
 	{name: "client", summary: "deliver this machine's hub mail to its local omp agent", run: runClient},
 	{name: "key", summary: "manage keycard registry metadata", run: runKey},

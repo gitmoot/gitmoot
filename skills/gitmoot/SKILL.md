@@ -467,33 +467,19 @@ the user asks for it.
 
 ## 7. Design-notes issues
 
-P3 findings never block a merge. When a pull request merges with P3 findings
-still open, the daemon files them on that repository's design-notes issue for
-the week: one issue per repository per ISO week, titled
-`[design-notes] owner/repo 2026-W46` and labelled `design-notes`, with one
-comment per merged pull request. When the daemon opens the issue, it sends the
-role that requested the review one message with the link ("Advisory; nothing
-blocks").
+P3 findings never block a merge. When a pull request merges with open P3 findings, the daemon files them on that repo's weekly `[design-notes] owner/repo YYYY-WNN` issue (labelled `design-notes`, one comment per merged PR) and messages the review requester ("Advisory; nothing blocks"). Repos with Issues disabled record them as skipped. The notes are advisory: check the default branch first, pick up what is worth doing, and close the issue once every note is triaged.
 
-A repository with GitHub Issues disabled gets no design-notes issue: its P3
-findings are recorded as skipped and not retried.
+## 8. Release boards (opt-in)
 
-The notes are advisory. Each may already be fixed on the default branch, so
-check the current code first. Pick up what is worth doing, and close the issue
-once every note is triaged.
+Default is **off**. An enrolled seat whose process is locally pinned in `config.toml` (never `--role` or env vars) coordinates scoped work with `gitmoot board` (`open`, `claim`, `post`, `current`, `changes`, `confirm`, `subscribe`, `revoke`, `close`) and owner-only retired reconciliation via `gitmoot board unresolved` and `gitmoot board reconcile` (even while `mode = "off"`). A board post never authorizes work, overrides a hold, passes a gate or completes a directive; keep `gitmoot message` for private exchanges and authoritative handoffs. Full contract and CLI workflow: [references/BOARDS.md](references/BOARDS.md#cli-workflow).
 
 ## More
 
-- [references/WORKFLOWS.md](references/WORKFLOWS.md): end-to-end walkthroughs,
-  including a no-model review on a throwaway home.
-- [references/RESULT_CONTRACT.md](references/RESULT_CONTRACT.md): the review
-  result a reviewer returns.
-- [references/SAFETY.md](references/SAFETY.md): locks, isolation and the gate's
-  guarantees.
-- [references/WORKSPACES.md](references/WORKSPACES.md): remote workspaces, a
-  VM per seat and issue or PR, and the `workspace` / `ws sh` CLI contract.
-- [references/HUB.md](references/HUB.md): the hub API that gitmoot on other
-  machines calls over Tailscale, its client certificates, and `gitmoot hub machine`.
+- [references/WORKFLOWS.md](references/WORKFLOWS.md): end-to-end walkthroughs, including a no-model review on a throwaway home.
+- [references/RESULT_CONTRACT.md](references/RESULT_CONTRACT.md): the review result a reviewer returns.
+- [references/SAFETY.md](references/SAFETY.md): locks, isolation and the gate's guarantees.
+- [references/WORKSPACES.md](references/WORKSPACES.md): remote workspaces, a VM per seat and issue or PR, and the `workspace` / `ws sh` CLI contract.
+- [references/BOARDS.md](references/BOARDS.md): release board contract, opt-in pins, rollback and CLI workflow.
+- [references/HUB.md](references/HUB.md): the hub API over Tailscale, client certificates and `gitmoot hub machine`.
 - [references/CLI.md](references/CLI.md): every command's `--help`.
-- The dashboard: `gitmoot dashboard` prints a snapshot; `--web` serves it read-only
-  with job instructions, answers and messages, so publish only its `--public-addr`.
+- The dashboard: `gitmoot dashboard` prints a snapshot; `--web` serves it read-only (publish only `--public-addr`).

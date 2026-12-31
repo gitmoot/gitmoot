@@ -12,6 +12,22 @@ disagrees, trust its live `--help`.
 
 - [gitmoot](#gitmoot)
 - [gitmoot ask](#gitmoot-ask)
+- [gitmoot board](#gitmoot-board)
+- [gitmoot board changes](#gitmoot-board-changes)
+- [gitmoot board claim](#gitmoot-board-claim)
+- [gitmoot board claim abandon](#gitmoot-board-claim-abandon)
+- [gitmoot board claim release](#gitmoot-board-claim-release)
+- [gitmoot board claim reserve](#gitmoot-board-claim-reserve)
+- [gitmoot board claim transfer](#gitmoot-board-claim-transfer)
+- [gitmoot board close](#gitmoot-board-close)
+- [gitmoot board confirm](#gitmoot-board-confirm)
+- [gitmoot board current](#gitmoot-board-current)
+- [gitmoot board open](#gitmoot-board-open)
+- [gitmoot board post](#gitmoot-board-post)
+- [gitmoot board reconcile](#gitmoot-board-reconcile)
+- [gitmoot board revoke](#gitmoot-board-revoke)
+- [gitmoot board subscribe](#gitmoot-board-subscribe)
+- [gitmoot board unresolved](#gitmoot-board-unresolved)
 - [gitmoot campaign](#gitmoot-campaign)
 - [gitmoot campaign list](#gitmoot-campaign-list)
 - [gitmoot campaign register](#gitmoot-campaign-register)
@@ -178,6 +194,7 @@ Commands:
   config     show local Gitmoot config paths
   org        org registry, attribution, and brief/chart/status (RFC #1042)
   message    send, read and reply to durable fleet messages
+  board      coordinate scoped release claims, blockers and direct handoffs
   hub        manage machines allowed to call the hub API from other machines
   client     deliver this machine's hub mail to its local omp agent
   key        manage keycard registry metadata
@@ -215,6 +232,442 @@ Usage:
     override runtime's default model (the reviewer's configured default model is never applied to another runtime).
     Effort rule: --effort with --runtime is interpreted for the OVERRIDE runtime; without --effort the run uses the
     override runtime's default effort (the reviewer's configured default effort is never applied to another runtime).
+```
+
+## gitmoot board
+
+```text
+Usage:
+  gitmoot board open [flags]
+  gitmoot board close [flags]
+  gitmoot board claim reserve|release|abandon|transfer [flags]
+  gitmoot board post [flags]
+  gitmoot board current [flags]
+  gitmoot board changes [flags]
+  gitmoot board confirm [flags]
+  gitmoot board subscribe [flags]
+  gitmoot board revoke [flags]
+  gitmoot board unresolved [flags]
+  gitmoot board reconcile [flags]
+
+Release boards expose scoped work claims, blockers, questions and direct handoffs.
+Default is off. A board post never authorizes another agent, overrides a hold, passes
+a merge gate or completes a directive. Keep ordinary messages (gitmoot message) for
+private conversations and authoritative handoffs.
+
+Caller identity is authenticated from the locally pinned process and current org scope;
+role flags and environment variables are never trusted.
+
+Retired generations remain inspectable and reconcilable only by the configured release
+owner through "unresolved" and "reconcile", including while mode is explicitly off.
+```
+
+## gitmoot board changes
+
+```text
+Usage:
+  gitmoot board changes --project owner/repo --attempt id [flags]
+
+Read ordered board history since a cursor, or unread items with --unread (read-only; confirms no receipts).
+
+Flags:
+  -attempt string
+    	opaque release attempt ID
+  -cursor string
+    	opaque continuation cursor from a previous page or current view
+  -epoch int
+    	board epoch (0 reads the newest generation)
+  -home string
+    	home directory to use instead of the current user's home
+  -json
+    	print structured JSON output
+  -limit int
+    	page size (1 to 200) (default 50)
+  -project string
+    	canonical owner/repo project
+  -unread
+    	list only current items from others not yet confirmed seen (requires subscription)
+```
+
+## gitmoot board claim
+
+```text
+Usage:
+  gitmoot board claim reserve [flags]
+  gitmoot board claim release [flags]
+  gitmoot board claim abandon [flags]
+  gitmoot board claim transfer [flags]
+
+Manage scoped work reservations on an open release board.
+Exclusive claims reject overlapping exclusive claims atomically; advisory claims
+report overlaps without excluding. Transfers require an active offer from the holder.
+```
+
+## gitmoot board claim abandon
+
+```text
+Usage:
+  gitmoot board claim abandon --project owner/repo --attempt id --epoch n --claim-id id [flags]
+
+Abandon a held claim so it stays visibly unowned rather than done.
+
+Flags:
+  -attempt string
+    	opaque release attempt ID
+  -claim-id string
+    	claim ID to abandon
+  -epoch int
+    	open board epoch
+  -home string
+    	home directory to use instead of the current user's home
+  -json
+    	print structured JSON output
+  -op string
+    	stable caller operation ID for idempotent retries
+  -project string
+    	canonical owner/repo project
+```
+
+## gitmoot board claim release
+
+```text
+Usage:
+  gitmoot board claim release --project owner/repo --attempt id --epoch n --claim-id id [flags]
+
+Release a claim you hold (or an unowned claim if you are the release owner).
+
+Flags:
+  -attempt string
+    	opaque release attempt ID
+  -claim-id string
+    	claim ID to release
+  -epoch int
+    	open board epoch
+  -home string
+    	home directory to use instead of the current user's home
+  -json
+    	print structured JSON output
+  -op string
+    	stable caller operation ID for idempotent retries
+  -project string
+    	canonical owner/repo project
+```
+
+## gitmoot board claim reserve
+
+```text
+Usage:
+  gitmoot board claim reserve --project owner/repo --attempt id --epoch n --scope id [--mode exclusive|advisory] [flags]
+
+Atomically reserve one or more assigned scopes on an open release board.
+
+Flags:
+  -attempt string
+    	opaque release attempt ID
+  -epoch int
+    	open board epoch
+  -expires string
+    	optional RFC3339 UTC claim expiry timestamp
+  -home string
+    	home directory to use instead of the current user's home
+  -json
+    	print structured JSON output
+  -mode string
+    	claim mode: exclusive or advisory (default "exclusive")
+  -op string
+    	stable caller operation ID for idempotent retries
+  -project string
+    	canonical owner/repo project
+  -scope id
+    	id scope ID to claim (repeatable or comma-separated)
+  -ttl duration
+    	optional claim duration until expiry
+```
+
+## gitmoot board claim transfer
+
+```text
+Usage:
+  gitmoot board claim transfer --project owner/repo --attempt id --epoch n --claim-id id [flags]
+
+Accept an active claim transfer offer addressed to your role.
+
+Flags:
+  -attempt string
+    	opaque release attempt ID
+  -claim-id string
+    	claim ID to transfer
+  -epoch int
+    	open board epoch
+  -home string
+    	home directory to use instead of the current user's home
+  -json
+    	print structured JSON output
+  -op string
+    	stable caller operation ID for idempotent retries
+  -project string
+    	canonical owner/repo project
+```
+
+## gitmoot board close
+
+```text
+Usage:
+  gitmoot board close --project owner/repo --attempt id --epoch n [flags]
+
+Close an open release board and list unresolved items still owed (release owner only).
+
+Flags:
+  -attempt string
+    	opaque release attempt ID
+  -epoch int
+    	board epoch to close
+  -home string
+    	home directory to use instead of the current user's home
+  -json
+    	print structured JSON output
+  -op string
+    	stable caller operation ID for idempotent retries
+  -project string
+    	canonical owner/repo project
+```
+
+## gitmoot board confirm
+
+```text
+Usage:
+  gitmoot board confirm --project owner/repo --attempt id --epoch n --stage seen --event b1-1 [flags]
+
+Record your own receipt stage for named board events. A receipt settles no wait or directive.
+
+Flags:
+  -attempt string
+    	opaque release attempt ID
+  -epoch int
+    	open board epoch
+  -event event_id
+    	event_id event ID to confirm (repeatable or comma-separated)
+  -home string
+    	home directory to use instead of the current user's home
+  -json
+    	print structured JSON output
+  -project string
+    	canonical owner/repo project
+  -stage string
+    	receipt stage: delivered|seen|acknowledged|acted
+```
+
+## gitmoot board current
+
+```text
+Usage:
+  gitmoot board current --project owner/repo --attempt id [flags]
+
+Read the current actionable items of a release board (read-only; confirms no receipts).
+
+Flags:
+  -attempt string
+    	opaque release attempt ID
+  -cursor string
+    	opaque continuation cursor from a previous page
+  -epoch int
+    	board epoch (0 reads the newest generation)
+  -home string
+    	home directory to use instead of the current user's home
+  -json
+    	print structured JSON output
+  -limit int
+    	page size (1 to 200) (default 50)
+  -project string
+    	canonical owner/repo project
+```
+
+## gitmoot board open
+
+```text
+Usage:
+  gitmoot board open --project owner/repo --attempt id --revision sha --assignment-block id --scope id --member role=scope --ttl 1h [flags]
+
+Open a release board or replace the attempt's current generation (release owner only).
+
+Flags:
+  -assignment-block string
+    	opaque recorded assignment block ID
+  -attempt string
+    	opaque release attempt ID
+  -expected-epoch int
+    	expected current epoch (0 for first generation; current epoch to replace)
+  -expires string
+    	RFC3339 UTC expiry timestamp (mutually exclusive with --ttl)
+  -home string
+    	home directory to use instead of the current user's home
+  -json
+    	print structured JSON output
+  -member role=scope1,scope2
+    	role=scope1,scope2 enrolled member and assigned scopes (repeatable)
+  -op string
+    	stable caller operation ID for idempotent retries
+  -project string
+    	canonical owner/repo project
+  -revision string
+    	full 40- or 64-hex lowercase revision SHA
+  -scope id
+    	id allowed board scope ID (repeatable or comma-separated)
+  -ttl duration
+    	duration until expiry, up to 30d (mutually exclusive with --expires)
+```
+
+## gitmoot board post
+
+```text
+Usage:
+  gitmoot board post --project owner/repo --attempt id --epoch n --kind kind [flags]
+
+Post a typed change (finding, warning, question, blocked, ready, done, superseded). Free text and basis=verified are refused.
+
+Flags:
+  -attempt string
+    	opaque release attempt ID
+  -basis string
+    	evidence basis: observed or hypothesis (verified is reserved for trusted evidence) (default "observed")
+  -claim-id string
+    	claim ID to offer (requires --kind ready --next-action accept_transfer)
+  -depends-on event_id
+    	event_id dependency event ID (repeatable or comma-separated)
+  -epoch int
+    	open board epoch
+  -expires string
+    	optional RFC3339 UTC item expiry timestamp
+  -home string
+    	home directory to use instead of the current user's home
+  -json
+    	print structured JSON output
+  -kind string
+    	change kind: finding|warning|question|blocked|ready|done|superseded
+  -next-action string
+    	next action: answer|fix|install|merge|retry|roll_back|unblock|verify|accept_transfer
+  -occurred-at string
+    	optional RFC3339 UTC source occurrence timestamp
+  -op string
+    	stable caller operation ID for idempotent retries
+  -project string
+    	canonical owner/repo project
+  -recipient string
+    	addressed recipient role (required for question and ready)
+  -replaces string
+    	current event ID retired by this post (required for superseded; answers a question)
+  -responsible string
+    	optional responsible role
+  -scope id
+    	id impacted scope ID (repeatable or comma-separated; omit for superseded)
+  -source-id string
+    	scoped source identifier paired with --source-kind
+  -source-kind string
+    	source kind: awaited_fact|check|directive|install|issue|job|merge|message|note|pull_request|review|rollback|verification
+  -subject string
+    	optional scoped subject identifier
+  -ttl duration
+    	optional item duration until expiry
+  -unblocker string
+    	role that can unblock (required for blocked)
+```
+
+## gitmoot board reconcile
+
+```text
+Usage:
+  gitmoot board reconcile --project owner/repo --attempt id --epoch n --fallback b1-1=directive:1 [flags]
+
+Link unresolved items of a retired generation to direct fallback records (release owner only; works while mode is explicitly off if the roster stays complete).
+
+Flags:
+  -attempt string
+    	opaque release attempt ID
+  -epoch int
+    	retired board epoch
+  -fallback event_id=source_kind:source_id
+    	event_id=source_kind:source_id direct fallback record (repeatable)
+  -home string
+    	home directory to use instead of the current user's home
+  -json
+    	print structured JSON output
+  -op string
+    	stable caller operation ID for idempotent retries
+  -project string
+    	canonical owner/repo project
+```
+
+## gitmoot board revoke
+
+```text
+Usage:
+  gitmoot board revoke --project owner/repo --attempt id --epoch n --member role [flags]
+
+Revoke one member for the rest of the generation, withdrawing offers to it and abandoning its claims.
+
+Flags:
+  -attempt string
+    	opaque release attempt ID
+  -epoch int
+    	open board epoch
+  -home string
+    	home directory to use instead of the current user's home
+  -json
+    	print structured JSON output
+  -member string
+    	member role to revoke (owner may revoke any non-owner; a member may revoke itself)
+  -op string
+    	stable caller operation ID for idempotent retries
+  -project string
+    	canonical owner/repo project
+```
+
+## gitmoot board subscribe
+
+```text
+Usage:
+  gitmoot board subscribe --project owner/repo --attempt id --epoch n --on|--off [flags]
+
+Enable or disable your own unread feed on an open generation.
+
+Flags:
+  -attempt string
+    	opaque release attempt ID
+  -epoch int
+    	open board epoch
+  -home string
+    	home directory to use instead of the current user's home
+  -json
+    	print structured JSON output
+  -off
+    	disable your unread feed on this generation
+  -on
+    	enable your unread feed on this generation
+  -op string
+    	stable caller operation ID for idempotent retries
+  -project string
+    	canonical owner/repo project
+```
+
+## gitmoot board unresolved
+
+```text
+Usage:
+  gitmoot board unresolved --project owner/repo --attempt id [flags]
+
+List unresolved items of a retired generation (release owner only; works while mode is explicitly off if the roster stays complete).
+
+Flags:
+  -attempt string
+    	opaque release attempt ID
+  -epoch int
+    	retired board epoch (0 selects the oldest retired generation with owed items)
+  -home string
+    	home directory to use instead of the current user's home
+  -json
+    	print structured JSON output
+  -project string
+    	canonical owner/repo project
 ```
 
 ## gitmoot campaign
