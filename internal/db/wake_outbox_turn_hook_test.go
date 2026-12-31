@@ -2,6 +2,7 @@ package db
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -147,5 +148,133 @@ func TestHasPendingInboxWakeOutboxTracksUnclaimedMail(t *testing.T) {
 	}
 	if waiting, err := store.HasPendingInboxWakeOutbox(ctx); err != nil || waiting {
 		t.Fatalf("waiting after claim = %v, %v", waiting, err)
+	}
+}
+
+func TestClaimWakeOutboxForTurnHookValidatesHandoffFreshness(t *testing.T) {
+	store := openWorkflowTestStore(t)
+	ctx := context.Background()
+	now := time.Date(2026, 10, 4, 12, 0, 0, 0, time.UTC)
+
+	ordinaryNote := insertTurnHookTestNote(t, store, "deimos", "ordinary mail")
+	liveRoot, err := store.CreateHandoff(ctx, Message{Sender: "jarvis", Recipient: "deimos", Body: "live handoff"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	clocks, err := store.PeerHandoffs(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var liveClock HandoffClock
+	for _, c := range clocks {
+		if c.ID == liveRoot.ID {
+			liveClock = c
+			break
+		}
+	}
+	if liveClock.ID == 0 {
+		t.Fatalf("live handoff clock not found for %d", liveRoot.ID)
+	}
+	if ok, err := store.QueueHandoffFollowup(ctx, liveClock, now, 2, ""); err != nil || !ok {
+		t.Fatalf("QueueHandoffFollowup live = %v, %v", ok, err)
+	}
+
+	// Queue a directive handoff reminder for deimos and park the directive so
+	// the reminder is stale while its wake_outbox row is still pending.
+	dir, _, err := store.InsertReplacingOrgDirective(ctx, WorkflowNote{
+		WorkflowID:        "org/directives",
+		Author:            "owner",
+		Body:              "[org:directive to=deimos from=owner] parked task",
+		AddressedTarget:   "deimos",
+		AddressedWakeKind: WakeOutboxKindDirective,
+	}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dirClocks, err := store.DirectiveHandoffs(ctx, []OrgDirectiveObligation{{WorkflowNote: WorkflowNote{ID: dir.ID}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := store.QueueHandoffFollowup(ctx, dirClocks[dir.ID], now, 2, ""); err != nil || !ok {
+		t.Fatalf("QueueHandoffFollowup stale = %v, %v", ok, err)
+	}
+	if parked, err := store.ParkMalformedOrgDirective(ctx, dir.ID, now); err != nil || !parked {
+		t.Fatalf("ParkMalformedOrgDirective = %v, %v", parked, err)
+	}
+
+	// Another role's stale directive reminder must remain untouched.
+	otherDir, _, err := store.InsertReplacingOrgDirective(ctx, WorkflowNote{
+		WorkflowID:        "org/directives",
+		Author:            "owner",
+		Body:              "[org:directive to=jarvis from=owner] jarvis parked task",
+		AddressedTarget:   "jarvis",
+		AddressedWakeKind: WakeOutboxKindDirective,
+	}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherClocks, err := store.DirectiveHandoffs(ctx, []OrgDirectiveObligation{{WorkflowNote: WorkflowNote{ID: otherDir.ID}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := store.QueueHandoffFollowup(ctx, otherClocks[otherDir.ID], now, 2, ""); err != nil || !ok {
+		t.Fatalf("QueueHandoffFollowup other = %v, %v", ok, err)
+	}
+	if parked, err := store.ParkMalformedOrgDirective(ctx, otherDir.ID, now); err != nil || !parked {
+		t.Fatalf("ParkMalformedOrgDirective other = %v, %v", parked, err)
+	}
+
+	deimosProj, err := store.ListWakeOutboxObligationsForRole(ctx, "deimos", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ordinaryID, liveReminderID, staleReminderID int64
+	for _, row := range deimosProj.Pending {
+		switch {
+		case row.MessageID == ordinaryNote:
+			ordinaryID = row.ID
+		case row.MessageKind == "handoff_request" && row.MessageThreadID == liveRoot.ID:
+			liveReminderID = row.ID
+		case row.MessageKind == "handoff_request" && row.MessageThreadID == dir.ID:
+			staleReminderID = row.ID
+		}
+	}
+	if ordinaryID == 0 || liveReminderID == 0 || staleReminderID == 0 {
+		t.Fatalf("missing pending rows: ordinary=%d live=%d stale=%d", ordinaryID, liveReminderID, staleReminderID)
+	}
+	jarvisProj, err := store.ListWakeOutboxObligationsForRole(ctx, "jarvis", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var otherStaleID int64
+	for _, row := range jarvisProj.Pending {
+		if row.MessageKind == "handoff_request" && row.MessageThreadID == otherDir.ID {
+			otherStaleID = row.ID
+		}
+	}
+	if otherStaleID == 0 {
+		t.Fatalf("missing jarvis stale reminder row")
+	}
+
+	claimed, err := store.ClaimWakeOutboxForTurnHook(ctx, "deimos", []int64{ordinaryID, liveReminderID, staleReminderID, otherStaleID}, "turn-hook:claude:UserPromptSubmit", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fmt.Sprint(claimed) != fmt.Sprint([]int64{ordinaryID, liveReminderID}) {
+		t.Fatalf("claimed = %v, want [%d %d]", claimed, ordinaryID, liveReminderID)
+	}
+	allRows, err := store.ListWakeOutbox(ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	byID := map[int64]WakeOutboxEntry{}
+	for _, entry := range allRows {
+		byID[entry.ID] = entry
+	}
+	if entry := byID[staleReminderID]; entry.State != WakeOutboxStateSuperseded || entry.LastError != "assignment changed before follow-up" {
+		t.Fatalf("stale reminder = %+v, want superseded", entry)
+	}
+	if entry := byID[otherStaleID]; entry.State != WakeOutboxStatePending {
+		t.Fatalf("other role stale reminder was modified: %+v", entry)
 	}
 }

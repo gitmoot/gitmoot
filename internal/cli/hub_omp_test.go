@@ -311,3 +311,71 @@ func TestRebindKeepsRecentNotificationsPending(t *testing.T) {
 		t.Fatalf("with threshold 0: %q", got)
 	}
 }
+
+func TestHubOMPHandoffReminderIdleBusyBlindAndStale(t *testing.T) {
+	home := messageTestHome(t)
+	ordinary := sendTestMessage(t, home, "gm-omp-nag", "deimos", "Ordinary mail.")
+	_, liveReminder := queueTestHandoffReminder(t, home, "jarvis", "deimos", "Own the release.")
+	client, base := hubWorkClient(t, home, "deimos")
+
+	// Blind claim ({}) preserves ordinary flow and leaves the handoff reminder pending.
+	claimed := hubOMPClaim(t, client, base)
+	if len(claimed) != 1 || claimed[0].MessageID != ordinary {
+		t.Fatalf("blind claim = %+v, want only ordinary message %d", claimed, ordinary)
+	}
+	if got := turnHookWakeReceipts(t, home, "deimos")[fmt.Sprint(liveReminder)]; !strings.HasPrefix(got, "pending|") {
+		t.Fatalf("after blind claim: %q, want pending", got)
+	}
+
+	// Strict legacy JSON body rejects unknown "idle" field; idleness is signalled
+	// via query parameter only.
+	status, body := hubCall(t, client, http.MethodPost, base+"/v1/notifications/omp/claim", "", `{"idle":true}`)
+	if status != http.StatusBadRequest {
+		t.Fatalf("body idle field: status=%d body=%s, want 400", status, body)
+	}
+	if got := turnHookWakeReceipts(t, home, "deimos")[fmt.Sprint(liveReminder)]; !strings.HasPrefix(got, "pending|") {
+		t.Fatalf("after rejected body idle claim: %q, want pending", got)
+	}
+
+	// Explicit busy query values also skip the handoff reminder.
+	var resp hubOMPClaimResponse
+	for _, query := range []string{"?idle=0", "?idle=false"} {
+		status, body = hubCall(t, client, http.MethodPost, base+"/v1/notifications/omp/claim"+query, "", `{}`)
+		if status != http.StatusOK || json.Unmarshal([]byte(body), &resp) != nil || len(resp.Claimed) != 0 {
+			t.Fatalf("busy claim (%s): status=%d body=%s", query, status, body)
+		}
+	}
+
+	// Verified idle query (?idle=1) delivers the live reminder with IdleOnly set.
+	status, body = hubCall(t, client, http.MethodPost, base+"/v1/notifications/omp/claim?idle=1", "", `{}`)
+	if status != http.StatusOK || json.Unmarshal([]byte(body), &resp) != nil {
+		t.Fatalf("idle claim: status=%d body=%s", status, body)
+	}
+	if len(resp.Claimed) != 1 || resp.Claimed[0].MessageID != liveReminder || !resp.Claimed[0].IdleOnly {
+		t.Fatalf("idle claim = %+v, want reminder %d with IdleOnly=true", resp.Claimed, liveReminder)
+	}
+
+	// Busy deferral from the add-on returns the reminder to pending; next idle claim delivers it.
+	if status, body = hubCall(t, client, http.MethodPost, base+"/v1/notifications/omp/finish", "",
+		fmt.Sprintf(`{"id":%d,"attempt":%q,"outcome":"deferred","reason":"busy (not_idle)"}`, resp.Claimed[0].ID, resp.Claimed[0].Attempt)); status != http.StatusOK {
+		t.Fatalf("busy defer: status=%d body=%s", status, body)
+	}
+	status, body = hubCall(t, client, http.MethodPost, base+"/v1/notifications/omp/claim?idle=1", "", `{}`)
+	if status != http.StatusOK || json.Unmarshal([]byte(body), &resp) != nil || len(resp.Claimed) != 1 || resp.Claimed[0].MessageID != liveReminder {
+		t.Fatalf("reclaim after busy defer: status=%d body=%s", status, body)
+	}
+	if status, body = hubCall(t, client, http.MethodPost, base+"/v1/notifications/omp/finish", "",
+		fmt.Sprintf(`{"id":%d,"attempt":%q,"outcome":"delivered"}`, resp.Claimed[0].ID, resp.Claimed[0].Attempt)); status != http.StatusOK {
+		t.Fatalf("deliver: status=%d body=%s", status, body)
+	}
+
+	// A stale reminder (parked directive) is rejected and superseded on idle claim.
+	_, staleReminder := queueTestStaleDirectiveReminder(t, home, "deimos", "Parked directive.")
+	status, body = hubCall(t, client, http.MethodPost, base+"/v1/notifications/omp/claim?idle=1", "", `{}`)
+	if status != http.StatusOK || json.Unmarshal([]byte(body), &resp) != nil || len(resp.Claimed) != 0 {
+		t.Fatalf("stale idle claim: status=%d body=%s, want empty claimed", status, body)
+	}
+	if got := turnHookWakeReceipts(t, home, "deimos")[fmt.Sprint(staleReminder)]; got != "superseded|assignment changed before follow-up" {
+		t.Fatalf("stale reminder state = %q, want superseded", got)
+	}
+}

@@ -62,6 +62,7 @@ disagrees, trust its live `--help`.
 - [gitmoot message](#gitmoot-message)
 - [gitmoot message directive](#gitmoot-message-directive)
 - [gitmoot message escalate](#gitmoot-message-escalate)
+- [gitmoot message handoff](#gitmoot-message-handoff)
 - [gitmoot message inbox](#gitmoot-message-inbox)
 - [gitmoot message pending](#gitmoot-message-pending)
 - [gitmoot message reply](#gitmoot-message-reply)
@@ -1145,6 +1146,7 @@ Usage:
   gitmoot message resolve ID [--answer TEXT | --note ID] [--role ROLE] [--json] [--home DIR]
   gitmoot message pending --claim --hook UserPromptSubmit|PostToolUse|Stop --runtime claude|codex
   gitmoot message directive send|ack|done|cancel --help
+  gitmoot message handoff send|accept|refused|done|cancel|update|wait|blocked --help
 
 Messages are durable ordinary conversation between registered fleet roles.
 No campaign, run, subscription or acknowledgment is required. Flags follow positional arguments.
@@ -1168,7 +1170,7 @@ Usage:
   gitmoot message directive ack ID [--role ROLE] [--json] [--home DIR]
   gitmoot message directive cancel ID [--role ROLE] [--json] [--home DIR]
   gitmoot message directive done ID [--role ROLE] [--json] [--home DIR]
-Acknowledgment records receipt and is open to the target or an ancestor.
+Ack records receipt only. The target accepts ownership with gitmoot message handoff accept ID.
 `done` records COMPLETION and ends the obligation, including its TTL nudges;
 it is restricted to the TARGET SUBTREE -- the addressed role or one below it.
 Ancestors cannot complete (a sender is always an ancestor, so that would be
@@ -1197,6 +1199,29 @@ as one wake; --urgent wakes the recipient at once. Mail from the recipient's par
 --fyi marks mail that needs no answer, such as status or thanks: it is in the inbox at once but starts
 no turn. The recipient gets it with its next turn, after [org] fyi_max_wait (default 2h) at the latest.
 Escalations track decisions; directives retain issuer and recipient authority checks.
+```
+
+## gitmoot message handoff
+
+```text
+Usage:
+  gitmoot message handoff send ROLE "TEXT" [--campaign LABEL] [--role ROLE] [--json] [--home DIR]
+  gitmoot message handoff accept ID [--role ROLE] [--json] [--home DIR]
+  gitmoot message handoff refused ID "REASON" [--role ROLE] [--json] [--home DIR]
+  gitmoot message handoff done ID [--role ROLE] [--json] [--home DIR]
+  gitmoot message handoff cancel ID [--role ROLE] [--json] [--home DIR]
+  gitmoot message handoff update ID "TEXT" [--until RFC3339] [--role ROLE] [--json] [--home DIR]
+  gitmoot message handoff wait ID "TEXT" --until RFC3339 [--role ROLE] [--json] [--home DIR]
+  gitmoot message handoff blocked ID "TEXT" [--until RFC3339] [--role ROLE] [--json] [--home DIR]
+
+Handoffs record explicit tracked peer handoffs and status updates.
+Ordinary `message send` and `message reply` remain untracked conversation.
+`done` and `cancel` apply to peer handoffs only. `accept` takes ownership. Other responses
+apply to both. `blocked` or `refused` is not acceptance. `wait` requires `--until RFC3339`.
+Only the recipient may accept, update, wait, block or complete; only the sender may cancel.
+Flags follow positional arguments. -h, -help or --help anywhere prints usage and saves nothing.
+Text that is a single flag-like word, such as --help or -x, is refused.
+Recipient responses (`accept`, `refused`, `done`, `update`, `wait`, `blocked`) route through the hub on a client home; `send` and `cancel` run on the local home only.
 ```
 
 ## gitmoot message inbox

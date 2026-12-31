@@ -15,6 +15,7 @@ import (
 	"github.com/gitmoot/gitmoot/internal/config"
 	"github.com/gitmoot/gitmoot/internal/db"
 	"github.com/gitmoot/gitmoot/internal/events"
+	"github.com/gitmoot/gitmoot/internal/org"
 	"github.com/gitmoot/gitmoot/internal/workflow"
 )
 
@@ -237,6 +238,19 @@ func (s *eventRuleSink) evaluateRules(ctx context.Context, event events.Event, r
 			addressedWakeHandled[wakeRole] = true
 		}
 		notice := eventRuleNotification(rule, event)
+		if event.Cause == "handoff_followup" {
+			// A claim may have raced a response or a new turn. Re-read
+			// membership and activity without the drain's snapshot cache.
+			status, err := messageRecipientReadiness(s.home)(withOrgSnapshotMemo(ctx, nil), wakeRole)
+			if err != nil || status.reason != "" || status.state != org.StateIdle || status.hostBusy || pane.Hibernated {
+				return s.store.DeferAttemptedWakeOutbox(ctx, event.WakeOutboxIDs, "waiting for idle handoff recipient", time.Now().UTC())
+			}
+			current, err := s.store.CheckHandoffBatch(ctx, event.WakeOutboxIDs, wakeRole)
+			if err != nil || !current {
+				return err
+			}
+			notice.IdleOnly = true
+		}
 		// Give each runtime admission its own bounded transport budget. This
 		// never waits for a busy turn to settle or types into the composer.
 		callCtx, cancel := context.WithTimeout(ctx, eventRuleWakeTimeout)

@@ -473,25 +473,21 @@ func TestWakeOutboxSupersededMigrationPreservesRowsAndScopesTerminalMarkers(t *t
 			t.Fatalf("applyMigration(%d): %v", version+1, err)
 		}
 	}
-	addDirective := func(workflowID string) WorkflowNote {
-		note, err := preMigration.InsertWorkflowNote(ctx, WorkflowNote{
-			WorkflowID: workflowID,
-			Author:     "owner",
-			Body:       "[org:directive to=worker from=owner wf=" + workflowID + "]\nact",
-		})
-		if err != nil {
+	// Seed only columns present at this point in the migration history.
+	addNote := func(workflowID, author, body string) WorkflowNote {
+		t.Helper()
+		var note WorkflowNote
+		if err := raw.QueryRowContext(ctx, `INSERT INTO workflow_notes(workflow_id, author, body)
+			VALUES (?, ?, ?) RETURNING id`, workflowID, author, body).Scan(&note.ID); err != nil {
 			t.Fatal(err)
 		}
 		return note
 	}
+	addDirective := func(workflowID string) WorkflowNote {
+		return addNote(workflowID, "owner", "[org:directive to=worker from=owner wf="+workflowID+"]\nact")
+	}
 	addReceipt := func(workflowID, kind string, directiveID int64) {
-		if _, err := preMigration.InsertWorkflowNote(ctx, WorkflowNote{
-			WorkflowID: workflowID,
-			Author:     "worker",
-			Body:       fmt.Sprintf("[org:directive-%s id=%d by=worker]", kind, directiveID),
-		}); err != nil {
-			t.Fatal(err)
-		}
+		addNote(workflowID, "worker", fmt.Sprintf("[org:directive-%s id=%d by=worker]", kind, directiveID))
 	}
 
 	terminalPending := addDirective("migration/main")

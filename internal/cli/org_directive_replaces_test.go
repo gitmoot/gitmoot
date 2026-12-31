@@ -63,7 +63,7 @@ func TestReplacedDirectiveIsNoLongerNudged(t *testing.T) {
 		t.Fatalf("send did not name the directive that is still open: %q", hint)
 	}
 	for _, id := range []int64{replaced, stalled} {
-		runDirectiveCLI(t, home, "worker", 0, "ack", strconv.FormatInt(id, 10))
+		handoffCLI(t, home, "worker", "accept", strconv.FormatInt(id, 10))
 	}
 	// The newer one is in another campaign than the one it replaces.
 	newer, hint := runDirectiveCLI(t, home, "sender", 0, "send", "--to", "worker", "--campaign", "release/three",

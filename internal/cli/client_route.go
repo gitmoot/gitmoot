@@ -135,6 +135,23 @@ func runMessageViaHub(home, flagRole string, request messageRequest, jsonOutput 
 	})
 }
 
+func runMessageHandoffViaHub(home, flagRole, action string, id int64, text string, until time.Time, jsonOutput bool, stdout, stderr io.Writer) (bool, int) {
+	return withHubClient(home, flagRole, "message handoff "+action, stderr, func(ctx context.Context, client *hubclient.Client, role string) error {
+		body := map[string]any{"action": action}
+		if text != "" {
+			body["text"] = text
+		}
+		if !until.IsZero() {
+			body["until"] = until.UTC().Format(time.RFC3339Nano)
+		}
+		var remote messageJSON
+		if err := client.Do(ctx, http.MethodPost, fmt.Sprintf("/v1/messages/%d/handoff", id), role, body, &remote); err != nil {
+			return err
+		}
+		return printMessageHandoffResult(stdout, action, fromMessageJSON(remote), jsonOutput)
+	})
+}
+
 // fromMessageJSON restores the db.Message the hub encoded with newMessageJSON.
 func fromMessageJSON(remote messageJSON) db.Message {
 	message := remote.Message

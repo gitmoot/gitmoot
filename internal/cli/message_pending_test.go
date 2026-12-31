@@ -294,3 +294,145 @@ func TestMessagePendingBoundsOneInjectionAndKeepsTheRestPending(t *testing.T) {
 		t.Fatalf("already-shown mail repeated:\n%s", text)
 	}
 }
+
+func queueTestHandoffReminder(t *testing.T, home, from, to, body string) (rootID, reminderID int64) {
+	t.Helper()
+	ctx := context.Background()
+	store, err := db.Open(config.PathsForHome(home).Database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	root, err := store.CreateHandoff(ctx, db.Message{Sender: from, Recipient: to, Body: body})
+	if err != nil {
+		t.Fatal(err)
+	}
+	initial := wakeOutboxIDForMessage(t, home, to, root.ID)
+	if _, err := store.ClaimWakeOutboxForTurnHook(ctx, to, []int64{initial}, "turn-hook:claude:UserPromptSubmit", time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+	clocks, err := store.PeerHandoffs(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var clock db.HandoffClock
+	for _, c := range clocks {
+		if c.ID == root.ID {
+			clock = c
+			break
+		}
+	}
+	if clock.ID == 0 {
+		t.Fatalf("handoff clock not found for %d", root.ID)
+	}
+	if ok, err := store.QueueHandoffFollowup(ctx, clock, time.Now().UTC(), 2, ""); err != nil || !ok {
+		t.Fatalf("QueueHandoffFollowup = %v, %v", ok, err)
+	}
+	thread, err := store.ListMessageThread(ctx, root.ID, to, 0, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, msg := range thread {
+		if msg.Kind == "handoff_request" || msg.Kind == "handoff_check" {
+			return root.ID, msg.ID
+		}
+	}
+	t.Fatalf("no handoff reminder queued for %d", root.ID)
+	return 0, 0
+}
+
+func queueTestStaleDirectiveReminder(t *testing.T, home, to, body string) (directiveID, reminderID int64) {
+	t.Helper()
+	ctx := context.Background()
+	code, out, diag := runCLI(t, "message", "directive", "send", "--role", "owner", "--home", home, "--json", "--to", to, body)
+	var sent messageTestResult
+	if code != 0 || json.Unmarshal([]byte(out), &sent) != nil || sent.ID == 0 {
+		t.Fatalf("directive send: code=%d out=%q diag=%q", code, out, diag)
+	}
+	store, err := db.Open(config.PathsForHome(home).Database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	initial := wakeOutboxIDForMessage(t, home, to, sent.ID)
+	if _, err := store.ClaimWakeOutboxForTurnHook(ctx, to, []int64{initial}, "turn-hook:claude:UserPromptSubmit", time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+	clocks, err := store.DirectiveHandoffs(ctx, []db.OrgDirectiveObligation{{WorkflowNote: db.WorkflowNote{ID: sent.ID}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	clock, ok := clocks[sent.ID]
+	if !ok {
+		t.Fatalf("directive handoff clock not found for %d", sent.ID)
+	}
+	now := time.Now().UTC()
+	if queued, err := store.QueueHandoffFollowup(ctx, clock, now, 2, ""); err != nil || !queued {
+		t.Fatalf("QueueHandoffFollowup = %v, %v", queued, err)
+	}
+	if parked, err := store.ParkMalformedOrgDirective(ctx, sent.ID, now); err != nil || !parked {
+		t.Fatalf("ParkMalformedOrgDirective = %v, %v", parked, err)
+	}
+	thread, err := store.ListMessageThread(ctx, sent.ID, to, 0, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, msg := range thread {
+		if msg.Kind == "handoff_request" || msg.Kind == "handoff_check" {
+			return sent.ID, msg.ID
+		}
+	}
+	t.Fatalf("no directive handoff reminder queued for %d", sent.ID)
+	return 0, 0
+}
+
+func TestMessagePendingHandoffReminderIdleVsBusyAndStale(t *testing.T) {
+	home := messageTestHome(t)
+	_, firstReminder := queueTestHandoffReminder(t, home, "jarvis", "deimos", "Take over the build.")
+
+	// Active PostToolUse must never claim a handoff reminder, even past the
+	// mid-turn coalescing window.
+	originalNow := turnHookNow
+	future := time.Now().UTC().Add(5 * time.Minute)
+	turnHookNow = func() time.Time { return future }
+	t.Cleanup(func() { turnHookNow = originalNow })
+	stdout, _ := runTurnHook(t, home, "deimos", "claude", "PostToolUse",
+		`{"session_id":"s1","hook_event_name":"PostToolUse","tool_name":"Bash"}`)
+	if stdout != "" {
+		t.Fatalf("PostToolUse claimed handoff reminder: %q", stdout)
+	}
+	if got := turnHookWakeReceipts(t, home, "deimos")[fmt.Sprint(firstReminder)]; !strings.HasPrefix(got, "pending|") {
+		t.Fatalf("after PostToolUse: %q, want pending", got)
+	}
+
+	// UserPromptSubmit is an idle boundary and claims the live reminder.
+	stdout, _ = runTurnHook(t, home, "deimos", "claude", "UserPromptSubmit",
+		`{"session_id":"s1","hook_event_name":"UserPromptSubmit","prompt":"next"}`)
+	output := decodeTurnHookOutput(t, stdout)
+	if output.HookSpecificOutput == nil || !strings.Contains(output.HookSpecificOutput.AdditionalContext, fmt.Sprintf("message %d [handoff_request]", firstReminder)) {
+		t.Fatalf("UserPromptSubmit output = %s", stdout)
+	}
+	if got := turnHookWakeReceipts(t, home, "deimos")[fmt.Sprint(firstReminder)]; got != "delivered|turn-hook:claude:UserPromptSubmit" {
+		t.Fatalf("receipt = %q", got)
+	}
+
+	// Stop (not already continuing) is also an idle boundary.
+	_, secondReminder := queueTestHandoffReminder(t, home, "jarvis", "deimos", "Follow up on deploy.")
+	stdout, _ = runTurnHook(t, home, "deimos", "codex", "Stop",
+		`{"session_id":"s2","hook_event_name":"Stop","stop_hook_active":false}`)
+	output = decodeTurnHookOutput(t, stdout)
+	if output.Decision != "block" || !strings.Contains(output.Reason, fmt.Sprintf("message %d [handoff_request]", secondReminder)) {
+		t.Fatalf("codex Stop output = %s", stdout)
+	}
+
+	// A stale reminder (parked directive) is rejected and superseded at claim time.
+	_, staleReminder := queueTestStaleDirectiveReminder(t, home, "deimos", "Parked work.")
+	stdout, _ = runTurnHook(t, home, "deimos", "claude", "UserPromptSubmit",
+		`{"session_id":"s3","hook_event_name":"UserPromptSubmit","prompt":"check"}`)
+	if stdout != "" {
+		t.Fatalf("stale handoff reminder was delivered: %q", stdout)
+	}
+	if got := turnHookWakeReceipts(t, home, "deimos")[fmt.Sprint(staleReminder)]; got != "superseded|assignment changed before follow-up" {
+		t.Fatalf("stale reminder state = %q, want superseded", got)
+	}
+}

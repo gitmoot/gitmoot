@@ -91,6 +91,7 @@ func (r ompRegistration) target() ompTarget {
 }
 
 type ompDeliverRequest struct {
+	IdleOnly           bool      `json:"idleOnly,omitempty"`
 	V                  int       `json:"v"`
 	ID                 string    `json:"id"`
 	Method             string    `json:"method"`
@@ -317,7 +318,7 @@ func ompRequestID() (string, error) {
 // deliverOMPNotification sends one pinned deliver request.
 func deliverOMPNotification(ctx context.Context, registration ompRegistration, notice Notification) (delivered bool, uncertain bool, err error) {
 	return sendOMPRequest(ctx, registration, ompDeliverRequest{
-		Method: "deliver", Content: notice.Prompt,
+		Method: "deliver", Content: notice.Prompt, IdleOnly: notice.IdleOnly,
 		MessageIDs: notice.MessageIDs, PendingDirectiveID: notice.PendingDirectiveID,
 	}, nil)
 }

@@ -1168,3 +1168,133 @@ WHERE source_kind = ? AND source_id = ? AND target_role = 'worker'`,
 		t.Fatalf("receipt after unlock inserted=%v err=%v", inserted, err)
 	}
 }
+
+func TestInsertOrgDirectiveReceiptSeparatesAncestorAckFromDeliveryAndAcceptance(t *testing.T) {
+	store := openWorkflowTestStore(t)
+	ctx := context.Background()
+
+	newDirective := func(wf string) WorkflowNote {
+		t.Helper()
+		d, err := store.InsertWorkflowNote(ctx, WorkflowNote{
+			WorkflowID:        wf,
+			Author:            "owner",
+			Body:              fmt.Sprintf("[org:directive to=worker from=owner wf=%s] execute", wf),
+			AddressedTarget:   "worker",
+			AddressedWakeKind: WakeOutboxKindDirective,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return d
+	}
+
+	wakeState := func(id int64) string {
+		t.Helper()
+		var state string
+		if err := store.db.QueryRowContext(ctx, `
+SELECT state FROM wake_outbox
+WHERE source_kind = ? AND source_id = ? AND target_role = 'worker'`,
+			WakeOutboxSourceWorkflowNote, strconv.FormatInt(id, 10),
+		).Scan(&state); err != nil {
+			t.Fatal(err)
+		}
+		return state
+	}
+
+	// 1. Ancestor ack does not supersede delivery wake, does not block delivered,
+	// does not clear unacknowledged list, and does not block recipient acceptance.
+	d1 := newDirective("release/sep-1")
+	inserted, err := store.InsertOrgDirectiveReceipt(ctx, WorkflowNote{
+		WorkflowID: d1.WorkflowID, Author: "owner",
+		Body: fmt.Sprintf("[org:directive-ack id=%d by=owner]", d1.ID),
+	}, d1.ID, "ack")
+	if err != nil || !inserted {
+		t.Fatalf("ancestor ack = (%v, %v), want (true, nil)", inserted, err)
+	}
+	if got := wakeState(d1.ID); got != WakeOutboxStatePending {
+		t.Fatalf("wake state after ancestor ack = %q, want %q", got, WakeOutboxStatePending)
+	}
+	// Repeat ancestor ack is idempotent.
+	inserted, err = store.InsertOrgDirectiveReceipt(ctx, WorkflowNote{
+		WorkflowID: d1.WorkflowID, Author: "owner",
+		Body: fmt.Sprintf("[org:directive-ack id=%d by=owner]", d1.ID),
+	}, d1.ID, "ack")
+	if err != nil || inserted {
+		t.Fatalf("repeat ancestor ack = (%v, %v), want (false, nil)", inserted, err)
+	}
+	// Unacknowledged list still contains d1 after ancestor ack alone.
+	unacked, err := store.ListUnacknowledgedOrgDirectives(ctx, "worker")
+	if err != nil || len(unacked) != 1 || unacked[0].ID != d1.ID {
+		t.Fatalf("unacked after ancestor ack = %+v, err=%v; want [%d]", unacked, err, d1.ID)
+	}
+	// Transport delivery succeeds after ancestor ack and is idempotent.
+	inserted, err = store.InsertOrgDirectiveReceipt(ctx, WorkflowNote{
+		WorkflowID: d1.WorkflowID, Author: "worker",
+		Body: fmt.Sprintf("[org:directive-delivered id=%d to=worker]", d1.ID),
+	}, d1.ID, "delivered")
+	if err != nil || !inserted {
+		t.Fatalf("delivered after ancestor ack = (%v, %v), want (true, nil)", inserted, err)
+	}
+	inserted, err = store.InsertOrgDirectiveReceipt(ctx, WorkflowNote{
+		WorkflowID: d1.WorkflowID, Author: "worker",
+		Body: fmt.Sprintf("[org:directive-delivered id=%d to=worker]", d1.ID),
+	}, d1.ID, "delivered")
+	if err != nil || inserted {
+		t.Fatalf("repeat delivered = (%v, %v), want (false, nil)", inserted, err)
+	}
+	// Recipient acknowledgment succeeds after ancestor ack + delivered, supersedes wake,
+	// and is idempotent on repeat.
+	inserted, err = store.InsertOrgDirectiveReceipt(ctx, WorkflowNote{
+		WorkflowID: d1.WorkflowID, Author: "worker",
+		Body: fmt.Sprintf("[org:directive-ack id=%d by=worker]", d1.ID),
+	}, d1.ID, "ack")
+	if err != nil || !inserted {
+		t.Fatalf("recipient ack after ancestor ack = (%v, %v), want (true, nil)", inserted, err)
+	}
+	if got := wakeState(d1.ID); got != WakeOutboxStateSuperseded {
+		t.Fatalf("wake state after recipient ack = %q, want %q", got, WakeOutboxStateSuperseded)
+	}
+	inserted, err = store.InsertOrgDirectiveReceipt(ctx, WorkflowNote{
+		WorkflowID: d1.WorkflowID, Author: "worker",
+		Body: fmt.Sprintf("[org:directive-ack id=%d by=worker]", d1.ID),
+	}, d1.ID, "ack")
+	if err != nil || inserted {
+		t.Fatalf("repeat recipient ack = (%v, %v), want (false, nil)", inserted, err)
+	}
+
+	// 2. Terminal-safe: ancestor ack + cancel blocks later recipient ack and delivered.
+	d2 := newDirective("release/sep-2")
+	if _, err := store.InsertOrgDirectiveReceipt(ctx, WorkflowNote{
+		WorkflowID: d2.WorkflowID, Author: "owner",
+		Body: fmt.Sprintf("[org:directive-ack id=%d by=owner]", d2.ID),
+	}, d2.ID, "ack"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.InsertOrgDirectiveReceipt(ctx, WorkflowNote{
+		WorkflowID: d2.WorkflowID, Author: "owner",
+		Body: fmt.Sprintf("[org:directive-cancel id=%d by=owner]", d2.ID),
+	}, d2.ID, "cancel"); err != nil {
+		t.Fatal(err)
+	}
+	inserted, err = store.InsertOrgDirectiveReceipt(ctx, WorkflowNote{
+		WorkflowID: d2.WorkflowID, Author: "worker",
+		Body: fmt.Sprintf("[org:directive-ack id=%d by=worker]", d2.ID),
+	}, d2.ID, "ack")
+	if err != nil || inserted {
+		t.Fatalf("recipient ack after cancel = (%v, %v), want (false, nil)", inserted, err)
+	}
+	inserted, err = store.InsertOrgDirectiveReceipt(ctx, WorkflowNote{
+		WorkflowID: d2.WorkflowID, Author: "worker",
+		Body: fmt.Sprintf("[org:directive-delivered id=%d to=worker]", d2.ID),
+	}, d2.ID, "delivered")
+	if err != nil || inserted {
+		t.Fatalf("delivered after cancel = (%v, %v), want (false, nil)", inserted, err)
+	}
+	if _, err := store.FindOrgDirectiveRecipientAck(ctx, d2.WorkflowID, d2.ID); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("FindOrgDirectiveRecipientAck after ancestor ack + cancel err = %v, want sql.ErrNoRows", err)
+	}
+	standingKind, _, err := store.FindOrgDirectiveReceipt(ctx, d2.WorkflowID, d2.ID, []string{"done", "cancel"})
+	if err != nil || standingKind != "cancel" {
+		t.Fatalf("FindOrgDirectiveReceipt(done,cancel) = (%q, %v), want cancel", standingKind, err)
+	}
+}

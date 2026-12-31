@@ -587,6 +587,45 @@ func evaluateAwaitedFactTTLs(ctx context.Context, store *db.Store, orgConfig con
 	return nil
 }
 
+// Only an explicit recipient decision starts the progress clock. Receipts
+// from before the upgrade must not generate retroactive acceptance demands.
+func directiveThreadPaused(item db.OrgDirectiveObligation, h db.HandoffClock) bool {
+	return item.ExhaustedAt != "" || item.LegacyReceipt && h.AcceptedAt == ""
+}
+
+func handoffHeld(h db.HandoffClock, now time.Time) bool {
+	return h.Blocked || h.Refused || h.Until != "" && !now.After(parseTranscriptStoreTime(h.Until))
+}
+
+func handoffDue(h db.HandoffClock, cfg config.OrgConfig, override int64, now time.Time) (time.Time, time.Duration, bool) {
+	if handoffHeld(h, now) {
+		return time.Time{}, 0, false
+	}
+	base, ttl, count := h.CreatedAt, cfg.DirectiveAckTTL(), h.Pings
+	if h.AcceptedAt != "" {
+		base, ttl, count = h.AcceptedAt, cfg.DirectiveDoneTTL(), h.ProgressPings
+		if override >= 0 {
+			ttl = time.Duration(override) * time.Second
+		}
+	}
+	if h.UpdatedAt != "" {
+		base = h.UpdatedAt
+	}
+	anchor := parseTranscriptStoreTime(base)
+	return anchor, ttl, count < cfg.DirectiveMaxNudges() && reminderDue(anchor, ttl, h.LastPing, now)
+}
+
+func reminderDue(anchor time.Time, ttl time.Duration, lastText string, now time.Time) bool {
+	if anchor.IsZero() || ttl <= 0 || now.Sub(anchor) <= ttl {
+		return false
+	}
+	if strings.TrimSpace(lastText) == "" {
+		return true
+	}
+	last := parseTranscriptStoreTime(lastText)
+	return !last.IsZero() && now.Sub(last) > ttl
+}
+
 func evaluateOrgDirectiveTTLs(ctx context.Context, store *db.Store, sink events.Sink, orgConfig config.OrgConfig, stdout io.Writer, now time.Time, deps directiveTTLDependencies) error {
 	if store == nil || sink == nil {
 		return nil
@@ -597,7 +636,27 @@ func evaluateOrgDirectiveTTLs(ctx context.Context, store *db.Store, sink events.
 		return err
 	}
 	workingSeats := directiveWorkingSeats(ctx, store, deps, stdout, now)
-	oldestOpenPerTarget := directiveOldestOpenPerTarget(items, orgConfig)
+	// Only structured, addressed threads have a recipient inbox. Retain the
+	// journal-only ladder for older notes without a conversation.
+	threads, err := store.DirectiveHandoffs(ctx, items)
+	if err != nil {
+		return err
+	}
+	peers, err := store.PeerHandoffs(ctx)
+	if err != nil {
+		return err
+	}
+	for _, h := range peers {
+		if _, ok := orgConfig.Role(h.Recipient); !ok || h.Recipient == orgChartRootRole {
+			continue
+		}
+		if _, _, due := handoffDue(h, orgConfig, -1, now); due {
+			if _, err := store.QueueHandoffFollowup(ctx, h, now, orgConfig.DirectiveMaxNudges(), ""); err != nil {
+				writeLine(stdout, "peer handoff %d follow-up failed: %v", h.ID, err)
+			}
+		}
+	}
+	oldestOpenPerTarget := directiveOldestOpenPerTarget(items, orgConfig, threads, now)
 	for _, item := range items {
 		from, to, _, _, ok := workflow.ParseOrgDirectiveNote(item.Body)
 		if !ok {
@@ -606,6 +665,60 @@ func evaluateOrgDirectiveTTLs(ctx context.Context, store *db.Store, sink events.
 				writeLine(stdout, "message directive %d malformed marker park failed: %v", item.ID, parkErr)
 			} else if parked {
 				writeLine(stdout, "message directive %d parked: malformed directive marker", item.ID)
+			}
+			continue
+		}
+		if h, tracked := threads[item.ID]; tracked {
+			if h.Sender != from || h.Recipient != to || directiveThreadPaused(item, h) {
+				continue
+			}
+			if _, ok := orgConfig.Role(to); !ok {
+				continue
+			}
+			anchor, ttl, due := handoffDue(h, orgConfig, item.DoneTTLOverrideSeconds, now)
+			if !due {
+				continue
+			}
+			count, phase := item.NudgeCount, "acceptance"
+			if h.AcceptedAt != "" {
+				if older := oldestOpenPerTarget[directiveQueueKey(to, item.WorkflowID)]; older != 0 && older != item.ID {
+					continue
+				}
+				count, phase = item.DoneNudgeCount, "completion"
+			}
+			if count >= orgConfig.DirectiveMaxNudges() {
+				continue
+			}
+			if h.Outstanding {
+				// Waiting for an idle seat cannot hold its campaign forever. The
+				// reminder remains deliverable, but escalation starts no extra turn
+				// at the recipient. An agreed wait does not spend the deferral budget.
+				if until := parseTranscriptStoreTime(h.Until); until.After(anchor) {
+					anchor = until
+				}
+				if now.After(anchor.Add(ttl * time.Duration(orgConfig.DirectiveMaxNudges()+1))) {
+					ended, err := store.ExhaustDeferredDirective(ctx, h, now)
+					if err != nil {
+						writeLine(stdout, "directive %d deferral escalation failed: %v", item.ID, err)
+					} else if ended {
+						events.EmitEvent(ctx, sink, buildDirectiveEscalationEvent(item, orgConfig, from, to, phase, 0, now))
+					}
+				}
+				continue
+			}
+			var notice string
+			if phase == "completion" {
+				notice = directiveSenderNotice(orgConfig, item, from, to, anchor, ttl, workingSeats)
+			}
+			sent, err := store.QueueHandoffFollowup(ctx, h, now, orgConfig.DirectiveMaxNudges(), notice)
+			if err != nil {
+				writeLine(stdout, "directive %d follow-up failed: %v", item.ID, err)
+			}
+			if !sent {
+				continue
+			}
+			if count+1 >= orgConfig.DirectiveMaxNudges() {
+				events.EmitEvent(ctx, sink, buildDirectiveEscalationEvent(item, orgConfig, from, to, phase, count+1, now))
 			}
 			continue
 		}
@@ -730,21 +843,25 @@ func notifyDirectiveSenderOverdue(
 	stdout io.Writer,
 	now time.Time,
 ) {
-	role, ok := orgConfig.Role(sender)
-	if item.SenderNotifiedAt != "" || !ok || strings.TrimSpace(role.Parent) == "" || strings.EqualFold(role.Name, target) {
+	body := directiveSenderNotice(orgConfig, item, sender, target, receivedAt, ttl, working)
+	if body == "" {
 		return
 	}
-	_, targetWorking := working[strings.ToLower(strings.TrimSpace(target))]
-	sent, err := store.SendOrgDirectiveOverdueNotice(ctx, item.ID, role.Name,
-		directiveSenderOverdueNoticeBody(item.ID, role.Name, target, receivedAt, ttl, targetWorking), now)
+	sent, err := store.SendOrgDirectiveOverdueNotice(ctx, item.ID, sender, body, now)
 	if err != nil {
 		writeLine(stdout, "message directive %d sender overdue notice failed: %v", item.ID, err)
 	} else if sent {
-		writeLine(stdout, "message directive %d first overdue: told its sender %s", item.ID, role.Name)
+		writeLine(stdout, "message directive %d first overdue: told its sender %s", item.ID, sender)
 	}
 }
 
-func directiveSenderOverdueNoticeBody(id int64, sender, target string, receivedAt time.Time, ttl time.Duration, targetWorking bool) string {
+func directiveSenderNotice(cfg config.OrgConfig, item db.OrgDirectiveObligation, sender, target string, receivedAt time.Time, ttl time.Duration, working map[string]struct{}) string {
+	role, ok := cfg.Role(sender)
+	if item.SenderNotifiedAt != "" || !ok || strings.TrimSpace(role.Parent) == "" || strings.EqualFold(role.Name, target) {
+		return ""
+	}
+	_, targetWorking := working[strings.ToLower(strings.TrimSpace(target))]
+	id := item.ID
 	state := ""
 	if targetWorking {
 		state = fmt.Sprintf(" %s is working right now, on this or something else.", target)
@@ -905,7 +1022,7 @@ func buildDirectiveWorkingEscalationEvent(
 //
 // Malformed rows are skipped rather than treated as the oldest: a row nobody can
 // parse must not silently suppress every later obligation to the same seat.
-func directiveOldestOpenPerTarget(items []db.OrgDirectiveObligation, orgConfig config.OrgConfig) map[string]int64 {
+func directiveOldestOpenPerTarget(items []db.OrgDirectiveObligation, orgConfig config.OrgConfig, threads map[int64]db.HandoffClock, now time.Time) map[string]int64 {
 	type candidate struct {
 		id      int64
 		created time.Time
@@ -923,6 +1040,12 @@ func directiveOldestOpenPerTarget(items []db.OrgDirectiveObligation, orgConfig c
 			continue
 		}
 		key := directiveQueueKey(to, item.WorkflowID)
+		if h, tracked := threads[item.ID]; tracked {
+			if handoffHeld(h, now) || directiveThreadPaused(item, h) {
+				continue
+			}
+			item.AckedAt = h.AcceptedAt
+		}
 		if !directiveCanStillEscalate(item, orgConfig) {
 			continue
 		}
@@ -1012,16 +1135,7 @@ func directiveTTLDue(item db.OrgDirectiveObligation, orgConfig config.OrgConfig,
 		}
 		phase = "completion"
 	}
-	if anchor.IsZero() || ttl <= 0 || now.Sub(anchor) <= ttl {
-		return anchor, ttl, phase, unacked, false
-	}
-	if lastText := strings.TrimSpace(item.LastNudgedAt); lastText != "" {
-		last := parseTranscriptStoreTime(lastText)
-		if last.IsZero() || now.Sub(last) <= ttl {
-			return anchor, ttl, phase, unacked, false
-		}
-	}
-	return anchor, ttl, phase, unacked, true
+	return anchor, ttl, phase, unacked, reminderDue(anchor, ttl, item.LastNudgedAt, now)
 }
 
 func buildDirectiveNudgeEvent(item db.OrgDirectiveObligation, target, phase string, anchor time.Time, ttl time.Duration, nudgeCount int, now time.Time) events.Event {
@@ -1040,8 +1154,13 @@ func buildDirectiveEscalationEvent(item db.OrgDirectiveObligation, orgConfig con
 	unmet := "unacknowledged"
 	if phase == "completion" {
 		unmet = "incomplete"
+	} else if phase == "acceptance" {
+		unmet = "unaccepted"
 	}
 	detail := fmt.Sprintf("directive %s to %s remains %s after %d nudges; nudge ladder exhausted", id, target, unmet, nudgeCount)
+	if nudgeCount == 0 {
+		detail = fmt.Sprintf("directive %s to %s remains %s; reminder still awaiting delivery past its deferral budget", id, target, unmet)
+	}
 	ev := events.NewEvent(events.EventJobNeedsAttention, "org-directive:"+id, db.WakeOutboxSourceWorkflowNote+":"+id, item.Repo, "overdue", detail, now, workflow.RedactCommentText)
 	ev.Cause = "escalation"
 	if role, ok := orgConfig.Role(sender); ok {

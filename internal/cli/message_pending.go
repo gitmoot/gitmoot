@@ -272,7 +272,8 @@ func claimTurnHookRows(ctx context.Context, store *db.Store, role string, reques
 	if request.event == turnHookStop {
 		policy.fyi = fyiWait
 	}
-	candidates, more, err := eligibleInboxRows(ctx, store, role, request.event == turnHookPostToolUse, policy, now, stderr)
+	working := request.event == turnHookPostToolUse
+	candidates, more, err := eligibleInboxRows(ctx, store, role, working, !working, policy, now, stderr)
 	if err != nil || len(candidates) == 0 {
 		return nil, false, err
 	}
@@ -315,8 +316,9 @@ type inboxCandidate struct {
 // routing policy would deliver now, at most turnHookMaxItems, and whether more
 // are waiting. Rows that are not mail, are muted, or have no route stay with
 // the daemon. working holds a group back until its coalescing window passes,
+// allowHandoffs admits handoff follow-up reminders only at idle boundaries,
 // and routine holds a group of routine mail until its window passes (#3239).
-func eligibleInboxRows(ctx context.Context, store *db.Store, role string, working bool, routine routineWakePolicy, now time.Time, stderr io.Writer) ([]inboxCandidate, bool, error) {
+func eligibleInboxRows(ctx context.Context, store *db.Store, role string, working, allowHandoffs bool, routine routineWakePolicy, now time.Time, stderr io.Writer) ([]inboxCandidate, bool, error) {
 	obligations, err := store.ListWakeOutboxObligationsForRole(ctx, role, now)
 	if err != nil || len(obligations.Pending) == 0 {
 		return nil, false, err
@@ -329,9 +331,9 @@ func eligibleInboxRows(ctx context.Context, store *db.Store, role string, workin
 	routed := make([]inboxCandidate, 0, len(obligations.Pending))
 	groups := make(map[string][]db.WakeOutboxObligation)
 	for _, row := range obligations.Pending {
-		if row.MessageID == 0 {
-			// Only mail the agent can open is shown; anything else stays with
-			// the daemon exactly as it was.
+		if row.MessageID == 0 || (!allowHandoffs && handoffReminder(row)) {
+			// Follow-ups are delivered only at idle boundaries and revalidated
+			// against the assignment state at claim time.
 			continue
 		}
 		event, err := wakeOutboxEvent([]db.WakeOutboxObligation{row}, now)

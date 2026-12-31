@@ -100,6 +100,7 @@ with 403 naming the group.
 | `GET /v1/messages/{id}?thread=1&before=ID&limit=N` | `message show ID --thread` |
 | `POST /v1/messages` `{"to", "body", "campaign"?, "urgent"?, "fyi"?}` | `message send TO BODY [--campaign ID] [--urgent\|--fyi]` |
 | `POST /v1/messages/{id}/reply` `{"body", "urgent"?, "fyi"?}` | `message reply ID BODY [--urgent\|--fyi]` |
+| `POST /v1/messages/{id}/handoff` `{"action", "text"?, "until"?}` | `message handoff accept\|refused\|done\|update\|wait\|blocked ID ...` (recipient responses only; `done` is peer-only; `send` and `cancel` stay local-only) |
 | `GET /v1/org/brief` | `org brief --role <caller's role>` (presence noted as `org brief (hub: MACHINE)`) |
 | `GET /v1/org/chart` | `org chart`; returns `{"roles", "warnings"}` |
 | `GET /v1/tasks?ref=REF&repo=OWNER/REPO` | `pr show REF [--repo]` |
@@ -160,11 +161,13 @@ agent = "mac-studio"       # optional: the local omp agent `client deliver` noti
 
 On a client home:
 
-- `message send|reply|inbox|show`, `org brief|chart`, `pr show`, `review level`,
-  `review request`, `review status --repo`, `campaign show` and `note add|show`
-  call the hub and print what they print locally. The acting
+- `message send|reply|inbox|show`, `message handoff accept|refused|done|update|wait|blocked`,
+  `org brief|chart`, `pr show`, `review level`, `review request`, `review status --repo`,
+  `campaign show` and `note add|show` call the hub and print what they print locally. The acting
   role is `--role`, then `GITMOOT_ORG_ROLE`, then `[client] role`; with none,
-  the hub uses the machine's only role.
+  the hub uses the machine's only role. Recipient handoff responses use the
+  existing `messages` allow group (no access changes needed); `message handoff send`
+  and `cancel` remain local-only and refuse on a client home without local writes.
 - `review request` refuses the flags the hub does not take, naming them.
 - `message pending --claim --hook ...` (the Claude Code and Codex turn hook)
   claims the seat's mail through the hub, so a remote seat gets the same
@@ -237,3 +240,10 @@ A claim is all or nothing for its batch and returns an `attempt` per row;
 finish changes the row only while that attempt is still current and the row
 is the caller role's, so a late or replayed outcome cannot reopen a newer
 attempt.
+
+Upgrade client binaries first, then the hub; no `[hub] allow` or machine access
+changes are needed (recipient handoff responses use the existing `messages`
+permission). A verified idle client sends `?idle=1` on
+`POST /v1/notifications/omp/claim` while keeping the legacy JSON request body
+for older hubs; blind and busy clients omit `?idle=1` and cannot claim handoff
+follow-ups.
