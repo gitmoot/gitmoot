@@ -136,8 +136,8 @@ func TestReplayFixtureBaselineScenarios(t *testing.T) {
 		t.Fatalf("u2 epoch/outcome = ep:%d out:%s rel:%+v", u2.LatestEpoch, u2.Outcome, u2.Measures.ReleaseTimeSeconds)
 	}
 	if !u2.Measures.DuplicateExclusiveStarts.Known || u2.Measures.DuplicateExclusiveStarts.Value == nil || *u2.Measures.DuplicateExclusiveStarts.Value != 1 ||
-		u2.Measures.ClaimsAbandoned != 1 || u2.Measures.ClaimsExpiredUnowned != 1 {
-		t.Fatalf("u2 claim transitions = dupEx:%+v abandon:%d exp:%d",
+		u2.Measures.ClaimsAbandoned != 1 || !u2.Measures.ClaimsExpiredUnowned.Known || u2.Measures.ClaimsExpiredUnowned.Value == nil || *u2.Measures.ClaimsExpiredUnowned.Value != 1 {
+		t.Fatalf("u2 claim transitions = dupEx:%+v abandon:%d exp:%+v",
 			u2.Measures.DuplicateExclusiveStarts, u2.Measures.ClaimsAbandoned, u2.Measures.ClaimsExpiredUnowned)
 	}
 	if u2.DataQuality.StaleEpochEventsIgnored != 1 || u2.DataQuality.ReviewerEventsIsolated != 1 ||

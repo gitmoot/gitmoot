@@ -14,32 +14,29 @@ import (
 
 // normalizedUnit holds the Stage 1 + Stage 2 output for one release unit:
 // authorized, UTC-normalized, enum-normalized, total-ordered, payload-deduped
-// events together with authoritative epochs, dual-clock epoch boundaries,
+// events together with authoritative epochs, source-clock epoch boundaries,
 // owner/trusted pinned full revisions, explicitly targeted supersession rules,
 // and window bounds.
 type normalizedUnit struct {
-	owner                   string
-	rosterSet               map[string]struct{}
-	eligibleRoles           []string
-	events                  []Event
-	dq                      UnitDataQuality
-	latestEpoch             int
-	openEpochs              map[int]bool
-	epochNums               []int
-	epochOrderStart         map[int]time.Time
-	epochSrcStart           map[int]*time.Time
-	epochRevision           map[int]string
-	epochRevConf            map[int]bool
-	supRules                []supersessionRule
-	unopenedSupRules        []supersessionRule
-	unopenedEpochCostEvents []Event
-	unopenedEpochWakeEvents []Event
-	lagTotalSec             float64
-	lagObserved             int
-	lagEligible             int
-	windowStart             time.Time
-	windowEnd               time.Time
-	hasWindow               bool
+	owner         string
+	rosterSet     map[string]struct{}
+	eligibleRoles []string
+	events        []Event
+	dq            UnitDataQuality
+	latestEpoch   int
+	openEpochs    map[int]bool
+	epochNums     []int
+	epochSrcStart map[int]*time.Time
+	epochRevision map[int]string
+	epochRevConf  map[int]bool
+	supRules      []supersessionRule
+	allSupRules   []supersessionRule
+	lagTotalSec   float64
+	lagObserved   int
+	lagEligible   int
+	windowStart   time.Time
+	windowEnd     time.Time
+	hasWindow     bool
 }
 
 // supersessionRule carries explicit target selectors (Replaces, ReplacesNamespace,
@@ -123,9 +120,8 @@ func ingestAndNormalize(u UnitInput, datasetWindow TimeWindow) normalizedUnit {
 		}
 		if ev.Actor != "" && !ev.TrustedEvidenceAdapter {
 			_, inRoster := rosterSet[ev.Actor]
-			isOwnerAuthEvent := owner != "" && ev.Actor == owner &&
-				(ev.Kind == KindScopeAccepted || ev.Kind == KindEpochReplaced || ev.Kind == KindSuperseded)
-			if !inRoster && !isOwnerAuthEvent {
+			isOwner := owner != "" && ev.Actor == owner
+			if !inRoster && !isOwner {
 				dq.UnauthorizedIgnored++
 				continue
 			}
@@ -202,7 +198,6 @@ func ingestAndNormalize(u UnitInput, datasetWindow TimeWindow) normalizedUnit {
 	}
 
 	openEpochs := map[int]bool{1: true}
-	epochOrderStart := map[int]time.Time{}
 	epochSrcStart := map[int]*time.Time{}
 	latestEpoch := 1
 
@@ -222,11 +217,6 @@ func ingestAndNormalize(u UnitInput, datasetWindow TimeWindow) normalizedUnit {
 			latestEpoch = ev.Epoch
 		}
 		if ev.Epoch > 1 {
-			if ord := eventOrderTime(ev); ord != nil {
-				if prev, ok := epochOrderStart[ev.Epoch]; !ok || ord.Before(prev) {
-					epochOrderStart[ev.Epoch] = *ord
-				}
-			}
 			if src := eventSourceTime(ev); src != nil {
 				if prev := epochSrcStart[ev.Epoch]; prev == nil || src.Before(*prev) {
 					cp := *src
@@ -236,12 +226,11 @@ func ingestAndNormalize(u UnitInput, datasetWindow TimeWindow) normalizedUnit {
 		}
 	}
 
-	// Filter out unauthorized openers and events referencing unopened epochs.
-	// Retain unopened-epoch KindCost and KindWake events separately so their
-	// missingness flows through the shared resolvers rather than disappearing.
-	filtered := make([]Event, 0, len(deduped))
-	unopenedEpochCostEvents := make([]Event, 0)
-	unopenedEpochWakeEvents := make([]Event, 0)
+	// Filter out unauthorized openers; keep all remaining events (including
+	// unopened-epoch events, which Stage 4 inspects in one unified pass so
+	// per-measure unknowns, wakes, and costs stay consistent without double-counting).
+	retained := make([]Event, 0, len(deduped))
+	openEventCount := 0
 	for _, ev := range deduped {
 		if ev.Kind == KindEpochReplaced && !isEpochAuthority(ev) {
 			continue
@@ -250,32 +239,26 @@ func ingestAndNormalize(u UnitInput, datasetWindow TimeWindow) normalizedUnit {
 			dq.UnauthorizedIgnored++
 			continue
 		}
-		if !openEpochs[ev.Epoch] {
+		if openEpochs[ev.Epoch] {
+			openEventCount++
+		} else {
 			dq.UnauthorizedIgnored++
-			switch ev.Kind {
-			case KindCost:
-				unopenedEpochCostEvents = append(unopenedEpochCostEvents, ev)
-			case KindWake:
-				unopenedEpochWakeEvents = append(unopenedEpochWakeEvents, ev)
-			}
-			continue
 		}
-		filtered = append(filtered, ev)
+		retained = append(retained, ev)
 	}
-	dq.DeduplicatedEvents = len(filtered)
+	dq.DeduplicatedEvents = openEventCount
 
-	// Partition supersession rules into open-epoch and unopened-epoch sets.
+	// Open-epoch supersession rules (tracked for UnmatchedSupersessions) and
+	// all rules (so unopened-epoch costs/wakes also honor same-epoch withdrawals).
 	supRules := make([]supersessionRule, 0, len(candidateSup))
-	unopenedSupRules := make([]supersessionRule, 0)
 	for _, rule := range candidateSup {
 		if openEpochs[rule.epoch] {
 			supRules = append(supRules, rule)
-		} else {
-			unopenedSupRules = append(unopenedSupRules, rule)
 		}
 	}
 
-	// Stage 2c: Observation lag, missing-timestamp counts, and time window bounds.
+	// Stage 2c: Observation lag, missing-timestamp counts, and time window bounds
+	// over open-epoch events.
 	var (
 		lagTotalSec float64
 		lagObserved int
@@ -296,7 +279,10 @@ func ingestAndNormalize(u UnitInput, datasetWindow TimeWindow) normalizedUnit {
 			maxTime = &cp
 		}
 	}
-	for _, ev := range filtered {
+	for _, ev := range retained {
+		if !openEpochs[ev.Epoch] {
+			continue
+		}
 		if ev.OccurredAt == nil {
 			dq.MissingTimestampEvents++
 		}
@@ -318,47 +304,6 @@ func ingestAndNormalize(u UnitInput, datasetWindow TimeWindow) normalizedUnit {
 		recordTimeBound(ev.EndedAt)
 	}
 
-	// Stage 2d: Strict owner/trusted full-revision pinning per open epoch.
-	// ONLY non-superseded KindScopeAccepted / KindEpochReplaced from the Owner
-	// or a trusted evidence adapter with a valid full commit SHA (40 or 64 hex
-	// chars) may pin an epoch's revision. Participant posts and gate/outcome
-	// evidence NEVER pin an epoch revision.
-	authEpochRevs := map[int]map[string]struct{}{}
-	for _, ev := range filtered {
-		if ev.Kind != KindScopeAccepted && ev.Kind != KindEpochReplaced {
-			continue
-		}
-		if sup, _ := matchSupersession(ev, supRules, owner, nil); sup {
-			continue
-		}
-		if ev.Revision == "" {
-			continue
-		}
-		if !isValidFullRevision(ev.Revision) {
-			dq.RevisionMismatches++
-			continue
-		}
-		if authEpochRevs[ev.Epoch] == nil {
-			authEpochRevs[ev.Epoch] = map[string]struct{}{}
-		}
-		authEpochRevs[ev.Epoch][ev.Revision] = struct{}{}
-	}
-
-	epochRevision := map[int]string{}
-	epochRevConf := map[int]bool{}
-	for ep := range openEpochs {
-		revs := authEpochRevs[ep]
-		if len(revs) == 1 {
-			for r := range revs {
-				epochRevision[ep] = r
-			}
-		} else if len(revs) > 1 {
-			epochRevConf[ep] = true
-			dq.ContradictoryEvidence++
-			dq.RevisionMismatches++
-		}
-	}
-
 	epochNums := make([]int, 0, len(openEpochs))
 	for ep := range openEpochs {
 		epochNums = append(epochNums, ep)
@@ -367,30 +312,73 @@ func ingestAndNormalize(u UnitInput, datasetWindow TimeWindow) normalizedUnit {
 
 	winStart, winEnd, hasWin := resolveUnitWindow(u.Window, datasetWindow, minTime, maxTime)
 
-	return normalizedUnit{
-		owner:                   owner,
-		rosterSet:               rosterSet,
-		eligibleRoles:           eligibleRoles,
-		events:                  filtered,
-		dq:                      dq,
-		latestEpoch:             latestEpoch,
-		openEpochs:              openEpochs,
-		epochNums:               epochNums,
-		epochOrderStart:         epochOrderStart,
-		epochSrcStart:           epochSrcStart,
-		epochRevision:           epochRevision,
-		epochRevConf:            epochRevConf,
-		supRules:                supRules,
-		unopenedSupRules:        unopenedSupRules,
-		unopenedEpochCostEvents: unopenedEpochCostEvents,
-		unopenedEpochWakeEvents: unopenedEpochWakeEvents,
-		lagTotalSec:             lagTotalSec,
-		lagObserved:             lagObserved,
-		lagEligible:             lagEligible,
-		windowStart:             winStart,
-		windowEnd:               winEnd,
-		hasWindow:               hasWin,
+	norm := normalizedUnit{
+		owner:         owner,
+		rosterSet:     rosterSet,
+		eligibleRoles: eligibleRoles,
+		events:        retained,
+		dq:            dq,
+		latestEpoch:   latestEpoch,
+		openEpochs:    openEpochs,
+		epochNums:     epochNums,
+		epochSrcStart: epochSrcStart,
+		epochRevision: map[int]string{},
+		epochRevConf:  map[int]bool{},
+		supRules:      supRules,
+		allSupRules:   candidateSup,
+		lagTotalSec:   lagTotalSec,
+		lagObserved:   lagObserved,
+		lagEligible:   lagEligible,
+		windowStart:   winStart,
+		windowEnd:     winEnd,
+		hasWindow:     hasWin,
 	}
+
+	// Stage 2d: Strict owner/trusted full-revision pinning per open epoch.
+	// ONLY non-superseded, non-stale (before epoch source end) KindScopeAccepted
+	// / KindEpochReplaced from the Owner or a trusted evidence adapter with a
+	// valid full commit SHA (40 or 64 hex chars) may pin an epoch's revision.
+	authEpochRevs := map[int]map[string]struct{}{}
+	for _, ev := range retained {
+		if !openEpochs[ev.Epoch] {
+			continue
+		}
+		if ev.Kind != KindScopeAccepted && ev.Kind != KindEpochReplaced {
+			continue
+		}
+		if sup, _ := matchSupersession(ev, supRules, owner, nil); sup {
+			continue
+		}
+		if norm.afterEpochEnd(ev) {
+			continue
+		}
+		if ev.Revision == "" {
+			continue
+		}
+		if !isValidFullRevision(ev.Revision) {
+			norm.dq.RevisionMismatches++
+			continue
+		}
+		if authEpochRevs[ev.Epoch] == nil {
+			authEpochRevs[ev.Epoch] = map[string]struct{}{}
+		}
+		authEpochRevs[ev.Epoch][ev.Revision] = struct{}{}
+	}
+
+	for ep := range openEpochs {
+		revs := authEpochRevs[ep]
+		if len(revs) == 1 {
+			for r := range revs {
+				norm.epochRevision[ep] = r
+			}
+		} else if len(revs) > 1 {
+			norm.epochRevConf[ep] = true
+			norm.dq.ContradictoryEvidence++
+			norm.dq.RevisionMismatches++
+		}
+	}
+
+	return norm
 }
 
 func normalizeEventInput(raw Event) Event {
@@ -496,25 +484,18 @@ func matchSupersession(ev Event, rules []supersessionRule, owner string, matched
 	return false, unauthorizedAttempt
 }
 
-func (n *normalizedUnit) isLateStaleEpoch(ev Event) bool {
+// afterEpochEnd reports whether ev belongs to a replaced epoch and has a source
+// timestamp at or after that epoch's strict source-clock end boundary.
+func (n *normalizedUnit) afterEpochEnd(ev Event) bool {
 	if ev.Epoch >= n.latestEpoch {
 		return false
 	}
-	obs := ev.ObservedAt
-	if obs == nil {
-		obs = ev.OccurredAt
+	src := eventSourceTime(ev)
+	if src == nil {
+		return false
 	}
-	if obs == nil {
-		return true
-	}
-	for _, nextEp := range n.epochNums {
-		if nextEp > ev.Epoch {
-			if start, ok := n.epochOrderStart[nextEp]; ok && !obs.Before(start) {
-				return true
-			}
-		}
-	}
-	return false
+	epEnd, epKnown := n.epochSourceEndFor(ev.Epoch)
+	return epKnown && !src.Before(epEnd)
 }
 
 // epochSourceEndFor returns the strict source-clock end boundary for ep.
@@ -564,16 +545,18 @@ type versionedRecord[T comparable] struct {
 	version   *int64
 	value     T
 	at        *time.Time
+	unopened  bool
 }
 
 type sourceResolution[T comparable] struct {
-	sourceKey     string
-	value         T
-	earliestAt    *time.Time
-	latestAt      *time.Time
-	hasConflict   bool
-	hasMissingVer bool
-	records       []versionedRecord[T]
+	sourceKey             string
+	value                 T
+	earliestAt            *time.Time
+	latestAt              *time.Time
+	hasConflict           bool
+	hasMissingVer         bool
+	allCandidatesUnopened bool
+	records               []versionedRecord[T]
 }
 
 // resolveBySource groups records by sourceKey, sorts source keys canonically,
@@ -645,7 +628,11 @@ func resolveSingleSource[T comparable](recs []versionedRecord[T]) sourceResoluti
 
 	topValues := map[T]struct{}{}
 	var earliest, latest *time.Time
+	allUnopened := len(candidates) > 0
 	for _, r := range candidates {
+		if !r.unopened {
+			allUnopened = false
+		}
 		topValues[r.value] = struct{}{}
 		if r.at != nil {
 			if earliest == nil || r.at.Before(*earliest) {
@@ -660,15 +647,17 @@ func resolveSingleSource[T comparable](recs []versionedRecord[T]) sourceResoluti
 	}
 	if len(topValues) != 1 {
 		return sourceResolution[T]{
-			value:       zero,
-			hasConflict: true,
+			value:                 zero,
+			hasConflict:           true,
+			allCandidatesUnopened: allUnopened,
 		}
 	}
 	for v := range topValues {
 		return sourceResolution[T]{
-			value:      v,
-			earliestAt: earliest,
-			latestAt:   latest,
+			value:                 v,
+			earliestAt:            earliest,
+			latestAt:              latest,
+			allCandidatesUnopened: allUnopened,
 		}
 	}
 	return sourceResolution[T]{value: zero}

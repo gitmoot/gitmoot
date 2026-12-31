@@ -245,7 +245,7 @@
           "basis": "verified", "trusted_evidence_adapter": true,
           "source_namespace": "ci", "source_id": "c9", "source_version": 1,
           "gate_id": "c9", "gate_status": "passed",
-          "occurred_at": "2026-12-30T10:09:00Z", "observed_at": "2026-12-30T10:12:00Z"
+          "occurred_at": "2026-12-30T10:11:00Z", "observed_at": "2026-12-30T10:12:00Z"
         },
         {
           "project": "example/widget", "attempt": "r8", "epoch": 2,

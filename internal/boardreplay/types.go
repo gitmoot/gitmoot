@@ -434,7 +434,7 @@ type SanitizedMeasures struct {
 	ClaimsReleased           int         `json:"claims_released"`
 	ClaimsAbandoned          int         `json:"claims_abandoned"`
 	ClaimsTransferred        int         `json:"claims_transferred"`
-	ClaimsExpiredUnowned     int         `json:"claims_expired_unowned"`
+	ClaimsExpiredUnowned     OptionalInt `json:"claims_expired_unowned"`
 
 	// Wakes (coverage-aware OptionalInt) and safety denominators.
 	WakesTotal      OptionalInt                `json:"wakes_total"`
