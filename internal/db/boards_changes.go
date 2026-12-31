@@ -368,7 +368,7 @@ func postBoardChangeTx(ctx context.Context, a *boardAccess, in BoardPost) (Board
 		if err != nil {
 			return BoardChange{}, err
 		}
-		if replaced.Kind == BoardKindClaim || replaced.Basis == BoardBasisVerified {
+		if replaced.Kind == BoardKindClaim || replaced.Basis == BoardBasisVerified || replaced.RestoredFrom != 0 {
 			return BoardChange{}, fmt.Errorf("%w: a claim or verified evidence cannot be replaced by a post", ErrBoardInvalid)
 		}
 		if !a.isOwner() && !slices.Contains([]string{replaced.Actor, replaced.Responsible, replaced.Recipient, replaced.Unblocker}, a.role) {

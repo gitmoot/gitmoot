@@ -56,10 +56,17 @@ func BoardApproval(jobs []db.Job, repo string, pr int, head, severity string, ve
 	for _, v := range verdicts {
 		proof[v.JobID] = v
 	}
+	// Job times can tie within a second and change after the verdict, so only
+	// two terminal events prove an order. Without one, or an explicit round
+	// order, both reviews stay active: no objection or request is hidden.
+	recordedAfter := func(later, earlier db.Job) bool {
+		before := proof[earlier.ID].Event
+		return before != 0 && proof[later.ID].Event > before
+	}
 	active := make([]taskReview, 0, len(reviews))
 	for _, review := range reviews {
 		if !slices.ContainsFunc(reviews, func(later taskReview) bool {
-			return boardVerdictReplaces(later, review, head, proof)
+			return !proof[later.job.ID].Uncertain && reviewReplacesAtHead(later, review, head, recordedAfter)
 		}) {
 			active = append(active, review)
 		}
@@ -81,28 +88,4 @@ func BoardApproval(jobs []db.Job, repo string, pr int, head, severity string, ve
 		return ""
 	}
 	return approval.JobID
-}
-
-// boardVerdictReplaces is the merge gate's supersession rule with proven order
-// in place of job times. Those can tie within a second and change after the
-// verdict. Without an explicit round order or two terminal events, both
-// reviews stay active, so an objection or unfinished request is never hidden.
-func boardVerdictReplaces(later, earlier taskReview, head string, proof map[string]db.BoardVerdict) bool {
-	reviewer := effectiveReviewerIdentityName(later.job, later.payload)
-	if reviewer == "" || reviewer != effectiveReviewerIdentityName(earlier.job, earlier.payload) ||
-		reviewPartOf(later.payload) != reviewPartOf(earlier.payload) ||
-		proof[later.job.ID].Uncertain || !reviewRowCanRetireAnObjection(later.job, later.payload, head) ||
-		!isReviewReplacementDecision(later.payload.Result.Decision) {
-		return false
-	}
-	before := proof[earlier.job.ID].Event
-	recordedAfter := before != 0 && proof[later.job.ID].Event > before
-	laterRound, earlierRound := strings.TrimSpace(later.payload.ReviewRound), strings.TrimSpace(earlier.payload.ReviewRound)
-	switch {
-	case laterRound == earlierRound:
-		return recordedAfter
-	case laterRound == "" || earlierRound == "":
-		return recordedAfter && isSettledNonVerdictReview(earlier.job, earlier.payload)
-	}
-	return reviewRoundAfter(laterRound, earlierRound)
 }

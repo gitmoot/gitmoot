@@ -754,6 +754,7 @@ func validTrainSnapshot(s TrainSnapshot) bool {
 // roster may have replaced; an older roster does not show that they still do. It
 // is broken if the rosters disagree about it, except those of trains that have
 // ended or are known to be closed: a train closed before a gap may be open again.
+// It is also broken if a train that does not count may be one more open child.
 type trainSplitState struct {
 	of       int
 	replaces []string
@@ -766,8 +767,12 @@ type trainRoster struct {
 	latest map[string]trainEntry[TrainSnapshot]
 	// ended holds the trains that an undisputed roster replaces and that no later
 	// one shows open again.
-	ended  map[string]bool
-	splits map[string]*trainSplitState
+	ended map[string]bool
+	// disputed holds the usable versions of contradictory rosters that may still
+	// be true, as no later undisputed roster names or replaces their train. They
+	// only withhold proof.
+	disputed []TrainSnapshot
+	splits   map[string]*trainSplitState
 	// settled is the first number after the last gap or contradiction. An older
 	// snapshot may have been replaced by what is missing.
 	settled  int64
@@ -800,37 +805,62 @@ func newTrainRoster(v *trainView, release string) *trainRoster {
 		}
 		r.settled = stream[i].seq
 	}
+	contradicted := map[int64]bool{}
+	// decided is the last undisputed number that names or replaces a train.
+	decided := map[string]int64{}
 	for _, e := range stream {
 		if !e.ok {
+			contradicted[e.seq] = true
 			continue
 		}
 		r.latest[e.record.Train] = e
+		decided[e.record.Train] = e.seq
 		if e.record.State == "open" {
 			delete(r.ended, e.record.Train)
 		}
 		for _, train := range e.record.Replaces {
 			r.ended[train] = true
+			decided[train] = e.seq
 		}
 	}
+	r.disputed = slices.DeleteFunc(records, func(s TrainSnapshot) bool {
+		return !contradicted[s.Seq] || s.Seq < decided[s.Train] || !validTrainSnapshot(s)
+	})
 	for _, e := range r.latest {
 		s := e.record
 		settled := e.seq >= r.settled
 		if s.Split == nil || r.ended[s.Train] || settled && s.State != "open" {
 			continue
 		}
-		split := r.splits[s.Split.ID]
-		if split == nil {
-			split = &trainSplitState{of: s.Split.Of, replaces: s.Replaces}
-			r.splits[s.Split.ID] = split
+		r.addToSplit(s, settled && !v.replaced[s.Train])
+	}
+	for _, s := range r.disputed {
+		// A version that closes its train is harmless if nothing is missing or
+		// disputed after it.
+		if s.Split == nil || s.State != "open" && s.Seq == r.settled-1 {
+			continue
 		}
-		if split.of != s.Split.Of || !slices.Equal(split.replaces, s.Replaces) {
-			split.broken = true
-		}
-		if settled && !v.replaced[s.Train] {
-			split.children++
-		}
+		r.addToSplit(s, false)
 	}
 	return r
+}
+
+// addToSplit adds what a roster says about its split. child reports that its
+// train is known to be a live child, not only possibly one.
+func (r *trainRoster) addToSplit(s TrainSnapshot, child bool) {
+	split := r.splits[s.Split.ID]
+	if split == nil {
+		split = &trainSplitState{of: s.Split.Of, replaces: s.Replaces}
+		r.splits[s.Split.ID] = split
+	}
+	if split.of != s.Split.Of || !slices.Equal(split.replaces, s.Replaces) {
+		split.broken = true
+	}
+	if child {
+		split.children++
+	} else if s.State == "open" {
+		split.broken = true
+	}
 }
 
 // known returns the last snapshot of a train if nothing is missing after it.
@@ -884,8 +914,9 @@ func (r *trainRoster) active(v *trainView, train string, above map[string]bool) 
 	return r.active(v, s.After, above)
 }
 
-// membersHold compares a roster with Git and with the other open trains. The
-// train brought in a member only if Git proves that its base did not hold it.
+// membersHold compares a roster with Git and with the other trains that are or
+// may be open. The train brought in a member only if Git proves that its base
+// did not hold it.
 func (r *trainRoster) membersHold(v *trainView, s TrainSnapshot) bool {
 	heads := map[int]string{}
 	for _, m := range s.Members {
@@ -929,15 +960,16 @@ func (r *trainRoster) membersHold(v *trainView, s TrainSnapshot) bool {
 			return false
 		}
 	}
+	overlaps := func(other TrainSnapshot) bool {
+		return other.Train != s.Train && other.State == "open" && slices.ContainsFunc(other.Members, func(m TrainMember) bool {
+			_, both := heads[m.PR]
+			return both
+		})
+	}
 	for train, other := range r.latest {
-		if train == s.Train || r.ended[train] || other.record.State != "open" {
-			continue
-		}
-		for _, m := range other.record.Members {
-			if _, both := heads[m.PR]; both {
-				return false
-			}
+		if !r.ended[train] && overlaps(other.record) {
+			return false
 		}
 	}
-	return true
+	return !slices.ContainsFunc(r.disputed, overlaps)
 }

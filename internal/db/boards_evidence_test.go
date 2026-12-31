@@ -154,6 +154,11 @@ func TestBoardEvidenceRestorationResumesUnread(t *testing.T) {
 			if item.SourceID != initial.Items[i].SourceID || item.Basis != BoardBasisVerified || item.Seq <= initial.Items[i].Seq {
 				t.Fatalf("restored wrong proof: %+v", item)
 			}
+			_, err := f.s.PostBoardChange(ctx, lead, BoardPost{Ref: ref, OperationID: f.op(),
+				Kind: BoardKindSuperseded, Basis: BoardBasisObserved, Replaces: item.EventID}, now)
+			if !errors.Is(err, ErrBoardInvalid) {
+				t.Fatalf("owner superseding restored %s: %v", item.SourceID, err)
+			}
 		}
 		cursor = read(restored.Cursor, true, 0).Cursor
 	}

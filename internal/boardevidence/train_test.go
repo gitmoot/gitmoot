@@ -774,6 +774,155 @@ func TestBoardTrainDisputedReplacementDoesNotExclude(t *testing.T) {
 	})
 }
 
+func TestBoardTrainDisputedRosterMayHideSplitChild(t *testing.T) {
+	passed := []string{"check_passed actions/runs/111/attempts/1 now"}
+	all := []int{1, 2, 3}
+	child := func(seq int64, train string, pr, of int, state string) TrainSnapshot {
+		s := trainTestSnapshot(seq, train, TrainMember{PR: pr, Head: trainTestRev(0x20 + pr)})
+		s.Replaces, s.Split, s.Run, s.State = []string{trainTestOld}, &TrainSplit{ID: "s1", Of: of}, 105+int64(pr), state
+		return s
+	}
+	third := func(seq int64, of int, state string) TrainSnapshot { return child(seq, trainTestOther, 8, of, state) }
+	unrelated := func(seq int64, replaces ...string) TrainSnapshot {
+		s := trainTestSnapshot(seq, trainTestRev(0x35), TrainMember{PR: 10, Head: trainTestRev(0x2a)})
+		s.Replaces, s.Run = replaces, 115
+		return s
+	}
+	standalone := third(7, 2, "open")
+	standalone.Split = nil
+	// The train, number 5, and a sibling, number 6, name a split of two. The
+	// given rosters take the other numbers; two with one number are a dispute.
+	split := func(others ...TrainSnapshot) func(*TrainHistory) {
+		return func(h *TrainHistory) {
+			train := h.Snapshots[1]
+			train.ID, train.Seq, train.Split = "roster-5", 5, &TrainSplit{ID: "s1", Of: 2}
+			h.Snapshots = append([]TrainSnapshot{h.Snapshots[0], train, child(6, trainTestRev(0x34), 9, 2, "open")}, others...)
+		}
+	}
+	runTrainTestCases(t, []trainTestCase{
+		{"no dispute", split(unrelated(2), unrelated(3), unrelated(4)), passed, all},
+		{"one version is a child that disagrees", split(unrelated(2), unrelated(3), unrelated(4), third(4, 3, "open")), passed, nil},
+		{"one version is a child too many", split(unrelated(2), unrelated(3), unrelated(4), third(4, 2, "open")), passed, nil},
+		{"both versions are a child too many", split(unrelated(2), unrelated(3), third(4, 2, "open"), third(4, 3, "open")), passed, nil},
+		{"one version is a closed child", split(unrelated(2), unrelated(3), unrelated(4), third(4, 3, "closed")), passed, all},
+		{"one version is a child closed before a gap", split(unrelated(2), unrelated(3), third(3, 3, "closed")), passed, nil},
+		{"one version opens a replaced child again", split(third(2, 3, "open"), unrelated(3, trainTestOther),
+			unrelated(4), third(4, 3, "open")), passed, nil},
+		{"one version opens a closed child again", split(third(2, 3, "open"), third(3, 3, "closed"),
+			unrelated(4), third(4, 3, "open")), passed, nil},
+		{"one version closes a child", split(third(2, 2, "open"), unrelated(3), unrelated(4), third(4, 2, "closed")), passed, nil},
+		{"one version replaces a child", split(third(2, 2, "open"), unrelated(3), unrelated(4), unrelated(4, trainTestOther)), passed, nil},
+		{"disputed child is closed later", split(unrelated(2), unrelated(3), unrelated(4), third(4, 3, "open"), third(7, 3, "closed")), passed, all},
+		{"disputed child is replaced later", split(unrelated(2), unrelated(3), unrelated(4), third(4, 3, "open"), unrelated(7, trainTestOther)), passed, all},
+		{"disputed child is outside the split later", split(unrelated(2), unrelated(3), unrelated(4), third(4, 3, "open"), standalone), passed, all},
+		{"disputed child is confirmed later", split(unrelated(2), unrelated(3), unrelated(4), third(4, 3, "open"), third(7, 3, "open")), passed, nil},
+	})
+}
+
+func TestBoardTrainDisputedRosterMayHideOverlap(t *testing.T) {
+	passed := []string{"check_passed actions/runs/111/attempts/1 now"}
+	all := []int{1, 2, 3}
+	// The other train holds pull request 2, as the train does.
+	other := func(seq int64, state string) TrainSnapshot {
+		s := trainTestSnapshot(seq, trainTestOther, TrainMember{PR: 2, Head: trainTestHead2})
+		s.State, s.Run = state, 113
+		return s
+	}
+	unrelated := func(seq int64, replaces ...string) TrainSnapshot {
+		s := trainTestSnapshot(seq, trainTestRev(0x35), TrainMember{PR: 10, Head: trainTestRev(0x2a)})
+		s.Replaces, s.Run = replaces, 115
+		return s
+	}
+	without := other(6, "open")
+	without.Members = []TrainMember{{PR: 8, Head: trainTestRev(0x28)}}
+	// The train has number 5; two given rosters with one number are a dispute.
+	history := func(others ...TrainSnapshot) func(*TrainHistory) {
+		return func(h *TrainHistory) {
+			h.Snapshots[1].ID, h.Snapshots[1].Seq = "roster-5", 5
+			h.Snapshots = append(h.Snapshots, others...)
+		}
+	}
+	runTrainTestCases(t, []trainTestCase{
+		{"one version holds the same pull request", history(unrelated(2), unrelated(3), unrelated(4), other(4, "open")), passed, nil},
+		{"one version holds it in a closed train", history(unrelated(2), unrelated(3), unrelated(4), other(4, "closed")), passed, all},
+		{"one version opens the replaced train again", history(other(2, "open"), unrelated(3, trainTestOther),
+			unrelated(4), other(4, "open")), passed, nil},
+		{"other train is closed later", history(unrelated(2), unrelated(3), unrelated(4), other(4, "open"), other(6, "closed")), passed, all},
+		{"other train is replaced later", history(unrelated(2), unrelated(3), unrelated(4), other(4, "open"), unrelated(6, trainTestOther)), passed, all},
+		{"other train no longer holds it later", history(unrelated(2), unrelated(3), unrelated(4), other(4, "open"), without), passed, all},
+	})
+}
+
+// Whatever a disputed history proves must hold however the authority resolves it.
+func TestBoardTrainDisputeProvesOnlyWhatEveryVersionProves(t *testing.T) {
+	rng := rand.New(rand.NewPCG(3511, 3))
+	spare, sibling := trainTestRev(0x36), trainTestRev(0x34)
+	version := func(seq int64) TrainSnapshot {
+		train, rival := trainTestOther, spare
+		if rng.IntN(2) == 0 {
+			train, rival = rival, train
+		}
+		member := TrainMember{PR: 8, Head: trainTestRev(0x28)}
+		if rng.IntN(4) == 0 {
+			member = TrainMember{PR: 2, Head: trainTestHead2}
+		}
+		s := trainTestSnapshot(seq, train, member)
+		s.Replaces, s.Run = []string{trainTestOld}, 113
+		if of := rng.IntN(3) + 1; of > 1 {
+			s.Split = &TrainSplit{ID: "s1", Of: of}
+		}
+		if rng.IntN(3) == 0 {
+			s.Replaces = append(s.Replaces, rival)
+		}
+		if rng.IntN(2) == 0 {
+			s.State = "closed"
+		}
+		return s
+	}
+	published := 0
+	for n := range 400 {
+		h := trainTestHistory()
+		train := h.Snapshots[1]
+		train.ID, train.Seq, train.Split = "roster-5", 5, &TrainSplit{ID: "s1", Of: 2}
+		second := trainTestSnapshot(6, sibling, TrainMember{PR: 9, Head: trainTestRev(0x29)})
+		second.Replaces, second.Split, second.Run = []string{trainTestOld}, &TrainSplit{ID: "s1", Of: 2}, 114
+
+		disputed := []TrainSnapshot{h.Snapshots[0], train, second}
+		resolutions := [][]TrainSnapshot{slices.Clone(disputed)}
+		for seq := int64(2); seq < 5; seq++ {
+			versions := []TrainSnapshot{version(seq)}
+			if rng.IntN(2) == 0 {
+				versions = append(versions, version(seq))
+			}
+			disputed = append(disputed, versions...)
+			var next [][]TrainSnapshot
+			for _, resolution := range resolutions {
+				for _, s := range versions {
+					next = append(next, append(slices.Clone(resolution), s))
+				}
+			}
+			resolutions = next
+		}
+		rng.Shuffle(len(disputed), func(i, j int) { disputed[i], disputed[j] = disputed[j], disputed[i] })
+
+		h.Snapshots = disputed
+		_, members := TrainFacts(trainTestTarget, h)
+		if members == nil || len(resolutions) == 1 {
+			continue
+		}
+		published++
+		for _, resolution := range resolutions {
+			h.Snapshots = resolution
+			if _, resolved := TrainFacts(trainTestTarget, h); !reflect.DeepEqual(resolved, members) {
+				t.Fatalf("case %d: dispute proves %v, but one resolution proves %v:\n%+v", n, members, resolved, resolution)
+			}
+		}
+	}
+	if published == 0 {
+		t.Fatal("no disputed history proved a membership")
+	}
+}
+
 func TestBoardTrainReplacementStaysInItsRelease(t *testing.T) {
 	const passed, passedOld = "check_passed actions/runs/111/attempts/1 now", "check_passed actions/runs/111/attempts/1 old"
 	all := []int{1, 2, 3}
