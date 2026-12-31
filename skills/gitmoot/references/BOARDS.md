@@ -1,6 +1,6 @@
 # Release board contract, version 1
 
-Design for [#3464](https://github.com/gitmoot/gitmoot/issues/3464), not a list of installed commands. A board answers **who can act on this release now, and on what evidence?** It is a scoped view, not a second task system, chat room or approval path. Default: **off**. A missing board must never stop a release or make it easier to pass a gate.
+Design for [#3464](https://github.com/gitmoot/gitmoot/issues/3464); see [CLI workflow](#cli-workflow) below for the installed commands. A board answers **who can act on this release now, and on what evidence?** It is a scoped view, not a second task system, chat room or approval path. Default: **off**. A missing board must never stop a release or make it easier to pass a gate.
 
 ## What still decides
 
@@ -165,10 +165,10 @@ gitmoot board open --project example/widget --attempt r7 --expected-epoch 1 --re
 ```sh
 gitmoot board claim reserve --project example/widget --attempt r7 --epoch 1 --scope api --mode exclusive --ttl 1h --op claim-api-1
 gitmoot board claim reserve --project example/widget --attempt r7 --epoch 1 --scope docs --mode advisory --op claim-docs-1
-gitmoot board post --project example/widget --attempt r7 --epoch 1 --kind ready --basis observed --scope api --recipient test --next-action accept_transfer --claim-id c1 --op offer-c1
-gitmoot board claim transfer --project example/widget --attempt r7 --epoch 1 --claim-id c1 --op accept-c1
-gitmoot board claim abandon --project example/widget --attempt r7 --epoch 1 --claim-id c1 --op abandon-c1
-gitmoot board claim release --project example/widget --attempt r7 --epoch 1 --claim-id c1 --op release-c1
+gitmoot board post --project example/widget --attempt r7 --epoch 1 --kind ready --basis observed --scope api --recipient test --next-action accept_transfer --claim-id c1-1 --op offer-c1-1
+gitmoot board claim transfer --project example/widget --attempt r7 --epoch 1 --claim-id c1-1 --op accept-c1-1
+gitmoot board claim abandon --project example/widget --attempt r7 --epoch 1 --claim-id c1-1 --op abandon-c1-1
+gitmoot board claim release --project example/widget --attempt r7 --epoch 1 --claim-id c1-1 --op release-c1-1
 ```
 
 3. **Post findings, warnings, questions, blockers, readiness, completion and supersession.** Only `observed` and `hypothesis` are accepted for `--basis` (`verified` is reserved for trusted evidence). Address a question or replace a current item with `--replaces <event_id>`.

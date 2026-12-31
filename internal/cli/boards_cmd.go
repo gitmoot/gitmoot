@@ -214,27 +214,27 @@ func resolveBoardOpID(raw string) (string, error) {
 	return raw, nil
 }
 
-func parseBoardDeadline(now time.Time, expiresStr string, ttl time.Duration, ttlSet, required bool) (time.Time, error) {
+func parseBoardDeadline(expiresStr string, ttl time.Duration, ttlSet, required bool) (time.Time, time.Duration, error) {
 	if expiresStr != "" && ttlSet {
-		return time.Time{}, fmt.Errorf("%w: use either --expires or --ttl, not both", db.ErrBoardInvalid)
+		return time.Time{}, 0, fmt.Errorf("%w: use either --expires or --ttl, not both", db.ErrBoardInvalid)
 	}
 	if ttlSet && ttl <= 0 {
-		return time.Time{}, fmt.Errorf("%w: --ttl must be positive", db.ErrBoardInvalid)
+		return time.Time{}, 0, fmt.Errorf("%w: --ttl must be positive", db.ErrBoardInvalid)
 	}
 	if ttlSet {
-		return now.UTC().Add(ttl), nil
+		return time.Time{}, ttl, nil
 	}
 	if expiresStr != "" {
 		parsed, err := time.Parse(time.RFC3339Nano, expiresStr)
 		if err != nil {
-			return time.Time{}, fmt.Errorf("%w: invalid --expires timestamp (use RFC3339 UTC)", db.ErrBoardInvalid)
+			return time.Time{}, 0, fmt.Errorf("%w: invalid --expires timestamp (use RFC3339 UTC)", db.ErrBoardInvalid)
 		}
-		return parsed.UTC(), nil
+		return parsed.UTC(), 0, nil
 	}
 	if required {
-		return time.Time{}, fmt.Errorf("%w: --expires or --ttl is required", db.ErrBoardInvalid)
+		return time.Time{}, 0, fmt.Errorf("%w: --expires or --ttl is required", db.ErrBoardInvalid)
 	}
-	return time.Time{}, nil
+	return time.Time{}, 0, nil
 }
 
 func boardFlagWasSet(fs *flag.FlagSet, name string) bool {
@@ -258,29 +258,15 @@ func parseBoardOptionalTime(raw, flagName string) (time.Time, error) {
 	return parsed.UTC(), nil
 }
 
-func checkBoardLocalFile(path string, mustExist bool) error {
-	info, err := os.Lstat(path)
-	if err != nil {
-		if !mustExist && errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		return db.ErrBoardUnavailable
-	}
-	if !info.Mode().IsRegular() || info.Mode().Perm()&0o022 != 0 {
-		return db.ErrBoardUnavailable
-	}
-	return nil
-}
-
 func withBoardReadOnlyStore(home string, fn func(*db.Store) error) error {
 	paths, err := pathsFromFlag(home)
 	if err != nil {
 		return err
 	}
-	if err := checkBoardLocalFile(paths.ConfigFile, true); err != nil {
+	if err := verifyBoardLocalFile(paths.ConfigFile); err != nil {
 		return err
 	}
-	if err := checkBoardLocalFile(paths.Database, true); err != nil {
+	if err := verifyBoardLocalFile(paths.Database); err != nil {
 		return err
 	}
 	store, err := openOrgDatabaseReadOnly(paths)
@@ -299,11 +285,15 @@ func withBoardWriteStore(home string, fn func(*db.Store) error) error {
 	if err != nil {
 		return err
 	}
-	if err := checkBoardLocalFile(paths.ConfigFile, true); err != nil {
+	if err := verifyBoardLocalFile(paths.ConfigFile); err != nil {
 		return err
 	}
-	if err := checkBoardLocalFile(paths.Database, false); err != nil {
-		return err
+	if _, err := os.Lstat(paths.Database); err == nil {
+		if err := verifyBoardLocalFile(paths.Database); err != nil {
+			return err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return db.ErrBoardUnavailable
 	}
 	return withStoreAndPaths(home, func(_ config.Paths, store *db.Store) error {
 		return fn(store)
@@ -391,7 +381,7 @@ func runBoardOpen(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return reportBoardError(stdout, stderr, *jsonOutput, err)
 	}
-	expiresAt, err := parseBoardDeadline(now, *expires, *ttl, boardFlagWasSet(fs, "ttl"), true)
+	expiresAt, resolvedTTL, err := parseBoardDeadline(*expires, *ttl, boardFlagWasSet(fs, "ttl"), true)
 	if err != nil {
 		return reportBoardError(stdout, stderr, *jsonOutput, err)
 	}
@@ -413,6 +403,7 @@ func runBoardOpen(args []string, stdout, stderr io.Writer) int {
 			Scopes:          scopes.values,
 			Members:         members.members,
 			ExpiresAt:       expiresAt,
+			TTL:             resolvedTTL,
 		}, now)
 		return err
 	})
@@ -542,7 +533,7 @@ func runBoardClaimReserve(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return reportBoardError(stdout, stderr, *jsonOutput, err)
 	}
-	expiresAt, err := parseBoardDeadline(now, *expires, *ttl, boardFlagWasSet(fs, "ttl"), false)
+	expiresAt, resolvedTTL, err := parseBoardDeadline(*expires, *ttl, boardFlagWasSet(fs, "ttl"), false)
 	if err != nil {
 		return reportBoardError(stdout, stderr, *jsonOutput, err)
 	}
@@ -561,6 +552,7 @@ func runBoardClaimReserve(args []string, stdout, stderr io.Writer) int {
 			Scopes:      scopes.values,
 			Mode:        *mode,
 			ExpiresAt:   expiresAt,
+			TTL:         resolvedTTL,
 		}, now)
 		return err
 	})
@@ -682,9 +674,6 @@ func runBoardPost(args []string, stdout, stderr io.Writer) int {
 	if *epoch <= 0 {
 		return reportBoardError(stdout, stderr, *jsonOutput, fmt.Errorf("%w: --epoch must be positive", db.ErrBoardInvalid))
 	}
-	if *basis != db.BoardBasisObserved && *basis != db.BoardBasisHypothesis {
-		return reportBoardError(stdout, stderr, *jsonOutput, fmt.Errorf("%w: basis must be observed or hypothesis", db.ErrBoardInvalid))
-	}
 	op, err := resolveBoardOpID(*opID)
 	if err != nil {
 		return reportBoardError(stdout, stderr, *jsonOutput, err)
@@ -693,7 +682,7 @@ func runBoardPost(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return reportBoardError(stdout, stderr, *jsonOutput, err)
 	}
-	expiresAt, err := parseBoardDeadline(now, *expires, *ttl, boardFlagWasSet(fs, "ttl"), false)
+	expiresAt, resolvedTTL, err := parseBoardDeadline(*expires, *ttl, boardFlagWasSet(fs, "ttl"), false)
 	if err != nil {
 		return reportBoardError(stdout, stderr, *jsonOutput, err)
 	}
@@ -723,6 +712,7 @@ func runBoardPost(args []string, stdout, stderr io.Writer) int {
 			Replaces:    *replaces,
 			OccurredAt:  occurred,
 			ExpiresAt:   expiresAt,
+			TTL:         resolvedTTL,
 		}, now)
 		return err
 	})
@@ -893,25 +883,29 @@ func runBoardConfirm(args []string, stdout, stderr io.Writer) int {
 		return reportBoardError(stdout, stderr, *jsonOutput, fmt.Errorf("%w: --epoch must be positive", db.ErrBoardInvalid))
 	}
 	ref := db.BoardRef{Project: *project, Attempt: *attempt, Epoch: *epoch}
+	var out boardConfirmOutput
 	err := withBoardWriteStore(*home, func(store *db.Store) error {
 		ctx := context.Background()
 		p, err := store.AuthenticateLocalBoard(ctx, *project)
 		if err != nil {
 			return err
 		}
-		return store.ConfirmBoardChanges(ctx, p, db.BoardConfirm{
+		if err := store.ConfirmBoardChanges(ctx, p, db.BoardConfirm{
 			Ref:      ref,
 			EventIDs: events.values,
 			Stage:    *stage,
-		}, now)
+		}, now); err != nil {
+			return err
+		}
+		out = boardConfirmOutput{
+			Ref:      db.BoardRef{Project: p.Project(), Attempt: *attempt, Epoch: *epoch},
+			Stage:    *stage,
+			EventIDs: events.values,
+		}
+		return nil
 	})
 	if err != nil {
 		return reportBoardError(stdout, stderr, *jsonOutput, err)
-	}
-	out := boardConfirmOutput{
-		Ref:      db.BoardRef{Project: strings.ToLower(strings.TrimSpace(*project)), Attempt: *attempt, Epoch: *epoch},
-		Stage:    *stage,
-		EventIDs: events.values,
 	}
 	if *jsonOutput {
 		if err := writeJSON(stdout, out); err != nil {
@@ -963,24 +957,28 @@ func runBoardSubscribe(args []string, stdout, stderr io.Writer) int {
 		return reportBoardError(stdout, stderr, *jsonOutput, err)
 	}
 	ref := db.BoardRef{Project: *project, Attempt: *attempt, Epoch: *epoch}
+	var out boardSubscribeOutput
 	err = withBoardWriteStore(*home, func(store *db.Store) error {
 		ctx := context.Background()
 		p, err := store.AuthenticateLocalBoard(ctx, *project)
 		if err != nil {
 			return err
 		}
-		return store.SubscribeBoard(ctx, p, db.BoardSubscribe{
+		if err := store.SubscribeBoard(ctx, p, db.BoardSubscribe{
 			OperationID: op,
 			Ref:         ref,
 			Subscribed:  *on,
-		}, now)
+		}, now); err != nil {
+			return err
+		}
+		out = boardSubscribeOutput{
+			Ref:        db.BoardRef{Project: p.Project(), Attempt: *attempt, Epoch: *epoch},
+			Subscribed: *on,
+		}
+		return nil
 	})
 	if err != nil {
 		return reportBoardError(stdout, stderr, *jsonOutput, err)
-	}
-	out := boardSubscribeOutput{
-		Ref:        db.BoardRef{Project: strings.ToLower(strings.TrimSpace(*project)), Attempt: *attempt, Epoch: *epoch},
-		Subscribed: *on,
 	}
 	if *jsonOutput {
 		if err := writeJSON(stdout, out); err != nil {
@@ -1047,8 +1045,8 @@ func runBoardRevoke(args []string, stdout, stderr io.Writer) int {
 		return reportBoardError(stdout, stderr, *jsonOutput, err)
 	}
 	out := boardRevokeOutput{
-		Ref:       db.BoardRef{Project: strings.ToLower(strings.TrimSpace(*project)), Attempt: *attempt, Epoch: *epoch},
-		Member:    strings.ToLower(strings.TrimSpace(*member)),
+		Ref:       revoked.Ref,
+		Member:    revoked.Role,
 		Abandoned: revoked.Abandoned,
 	}
 	if *jsonOutput {
@@ -1178,7 +1176,7 @@ func runBoardReconcile(args []string, stdout, stderr io.Writer) int {
 		return reportBoardError(stdout, stderr, *jsonOutput, err)
 	}
 	out := boardReconcileOutput{
-		Ref:       db.BoardRef{Project: strings.ToLower(strings.TrimSpace(*project)), Attempt: *attempt, Epoch: *epoch},
+		Ref:       reconciled.Ref,
 		Remaining: reconciled.Remaining,
 		Fallbacks: fallbacks.fallbacks,
 	}

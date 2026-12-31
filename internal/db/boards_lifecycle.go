@@ -33,8 +33,11 @@ type BoardOpen struct {
 	// Scopes are all component or task IDs the board may mention.
 	Scopes  []string
 	Members []BoardMemberInput
-	// ExpiresAt is at most BoardRetention away.
+	// ExpiresAt or TTL sets the board deadline (at most BoardRetention away).
+	// Supply one, not both; TTL is resolved inside the first committed execution
+	// so idempotent operation retries keep the original expiry.
 	ExpiresAt time.Time
+	TTL       time.Duration
 }
 
 // BoardOpened is a new generation and the generation it replaced.
@@ -57,6 +60,9 @@ func (s *Store) OpenBoard(ctx context.Context, p BoardPrincipal, in BoardOpen, n
 		return BoardOpened{}, err
 	}
 	in.Project, in.ExpiresAt = ref.Project, in.ExpiresAt.UTC()
+	if (!in.ExpiresAt.IsZero() && in.TTL != 0) || in.TTL < 0 || in.TTL > BoardRetention {
+		return BoardOpened{}, fmt.Errorf("%w: use either expiry timestamp or positive ttl within %s", ErrBoardInvalid, BoardRetention)
+	}
 	if !boardRevisionPattern.MatchString(in.Revision) || !boardid.Valid(in.AssignmentBlock) {
 		return BoardOpened{}, fmt.Errorf("%w: revision or assignment block", ErrBoardInvalid)
 	}
@@ -111,7 +117,11 @@ func openBoardTx(ctx context.Context, a *boardAccess, ref BoardRef, in BoardOpen
 	if ref.Epoch != out.ReplacedEpoch {
 		return out, 0, ErrBoardStale
 	}
-	if !in.ExpiresAt.After(a.now) || in.ExpiresAt.After(a.now.Add(BoardRetention)) {
+	expiresAt := in.ExpiresAt
+	if in.TTL > 0 {
+		expiresAt = a.now.Add(in.TTL)
+	}
+	if !expiresAt.After(a.now) || expiresAt.After(a.now.Add(BoardRetention)) {
 		return out, 0, fmt.Errorf("%w: a board must expire within %s", ErrBoardInvalid, BoardRetention)
 	}
 	owner := false
@@ -150,7 +160,7 @@ func openBoardTx(ctx context.Context, a *boardAccess, ref BoardRef, in BoardOpen
 	result, err := a.tx.ExecContext(ctx, `INSERT INTO boards(project, attempt, revision, owner_role, roster_source,
 		assignment_block, mode, activation, scopes, opened_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		ref.Project, ref.Attempt, in.Revision, a.role, a.policy.RosterSource, in.AssignmentBlock, a.policy.Mode,
-		a.policy.Activation, string(scopes), formatWorkspaceTime(a.now), formatWorkspaceTime(in.ExpiresAt))
+		a.policy.Activation, string(scopes), formatWorkspaceTime(a.now), formatWorkspaceTime(expiresAt))
 	if err != nil {
 		return out, 0, err
 	}
@@ -346,7 +356,8 @@ type BoardReconcile struct {
 // BoardReconciled counts the unresolved items that still have no fallback. The
 // board is kept beyond BoardRetention until it is 0.
 type BoardReconciled struct {
-	Remaining int `json:"remaining"`
+	Ref       BoardRef `json:"ref"`
+	Remaining int      `json:"remaining"`
 }
 
 // ReconcileBoard links unresolved items of a retired generation to the direct
@@ -372,7 +383,7 @@ func (s *Store) ReconcileBoard(ctx context.Context, r BoardReconciler, in BoardR
 				}
 			}
 			remaining, err := countOwedBoardItemsTx(ctx, a.tx, in.Ref.Epoch, a.now)
-			return BoardReconciled{Remaining: remaining}, in.Ref.Epoch, err
+			return BoardReconciled{Ref: in.Ref, Remaining: remaining}, in.Ref.Epoch, err
 		})
 		return err
 	})
@@ -523,6 +534,8 @@ type BoardRevoke struct {
 
 // BoardRevoked lists the revoked role's claims, now visibly unowned.
 type BoardRevoked struct {
+	Ref       BoardRef      `json:"ref"`
+	Role      string        `json:"role"`
 	Abandoned []BoardChange `json:"abandoned,omitempty"`
 }
 
@@ -573,7 +586,7 @@ func (s *Store) RevokeBoardMember(ctx context.Context, p BoardPrincipal, in Boar
 			return ErrBoardUnavailable
 		}
 		out, err = boardOperation(ctx, a, in.Ref, "revoke", in.OperationID, in, func() (BoardRevoked, int64, error) {
-			var out BoardRevoked
+			out := BoardRevoked{Ref: in.Ref, Role: in.Role}
 			if err := a.requireOpen(in.Ref); err != nil {
 				return out, 0, err
 			}

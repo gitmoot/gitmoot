@@ -482,4 +482,4 @@ Default is **off**. An enrolled seat whose process is locally pinned in `config.
 - [references/BOARDS.md](references/BOARDS.md): release board contract, opt-in pins, rollback and CLI workflow.
 - [references/HUB.md](references/HUB.md): the hub API over Tailscale, client certificates and `gitmoot hub machine`.
 - [references/CLI.md](references/CLI.md): every command's `--help`.
-- The dashboard: `gitmoot dashboard` prints a snapshot; `--web` serves it read-only (publish only `--public-addr`).
+- The dashboard: `gitmoot dashboard` prints a snapshot; `--web` serves it read-only with job instructions, answers and messages, so publish only its `--public-addr`.

@@ -215,7 +215,10 @@ type BoardPost struct {
 	// about.
 	Replaces   string
 	OccurredAt time.Time
-	ExpiresAt  time.Time
+	// ExpiresAt or TTL sets an optional item deadline within the board's own.
+	// TTL is resolved inside the first committed execution so retries keep it.
+	ExpiresAt time.Time
+	TTL       time.Duration
 }
 
 func (in *BoardPost) normalize() error {
@@ -238,6 +241,8 @@ func (in *BoardPost) normalize() error {
 	hasSource := in.SourceKind != "" || in.SourceID != ""
 	invalid := ""
 	switch {
+	case (!in.ExpiresAt.IsZero() && in.TTL != 0) || in.TTL < 0 || in.TTL > BoardRetention:
+		invalid = "use either expiry timestamp or positive ttl within board retention"
 	case in.Basis != BoardBasisObserved && in.Basis != BoardBasisHypothesis:
 		invalid = "basis must be observed or hypothesis"
 	case hasSource && (!slices.Contains(boardSourceKinds, in.SourceKind) || !boardSourcePattern.MatchString(in.SourceID)):
@@ -315,7 +320,11 @@ func postBoardChangeTx(ctx context.Context, a *boardAccess, in BoardPost) (Board
 	if err := a.requireRoom(); err != nil {
 		return BoardChange{}, err
 	}
-	if err := a.requireBoardExpiry(in.ExpiresAt); err != nil {
+	expiresAt := in.ExpiresAt
+	if in.TTL > 0 {
+		expiresAt = a.now.Add(in.TTL)
+	}
+	if err := a.requireBoardExpiry(expiresAt); err != nil {
 		return BoardChange{}, err
 	}
 	if !boardSubset(in.Scope, a.board.scopes) {
@@ -383,7 +392,7 @@ func postBoardChangeTx(ctx context.Context, a *boardAccess, in BoardPost) (Board
 	change, err := appendBoardChangeTx(ctx, a, BoardChange{Kind: in.Kind, Basis: in.Basis, Scope: in.Scope, Actor: a.role,
 		Responsible: in.Responsible, Recipient: in.Recipient, Unblocker: in.Unblocker, NextAction: in.NextAction,
 		ClaimID: in.ClaimID, DependsOn: in.DependsOn, SourceKind: in.SourceKind, SourceID: in.SourceID, Subject: in.Subject,
-		Replaces: in.Replaces, OccurredAt: in.OccurredAt, ExpiresAt: in.ExpiresAt})
+		Replaces: in.Replaces, OccurredAt: in.OccurredAt, ExpiresAt: expiresAt})
 	if err != nil {
 		return BoardChange{}, err
 	}
@@ -402,10 +411,12 @@ type BoardClaim struct {
 	// Action is reserve, release, abandon or transfer. A transfer is called by
 	// the successor and accepts the holder's offer.
 	Action string
-	// Scopes, Mode and ExpiresAt are for reserve only, ClaimID for the others.
+	// Scopes, Mode, ExpiresAt and TTL are for reserve only, ClaimID for the others.
+	// TTL is resolved inside the first committed execution so retries keep it.
 	Scopes    []string
 	Mode      string
 	ExpiresAt time.Time
+	TTL       time.Duration
 	ClaimID   string
 }
 
@@ -448,8 +459,11 @@ func (s *Store) ClaimBoardWork(ctx context.Context, p BoardPrincipal, in BoardCl
 		if len(in.Scopes) == 0 || in.ClaimID != "" || (in.Mode != BoardClaimExclusive && in.Mode != BoardClaimAdvisory) {
 			return BoardClaimed{}, fmt.Errorf("%w: reserve needs scopes and mode exclusive or advisory", ErrBoardInvalid)
 		}
+		if (!in.ExpiresAt.IsZero() && in.TTL != 0) || in.TTL < 0 || in.TTL > BoardRetention {
+			return BoardClaimed{}, fmt.Errorf("%w: use either expiry timestamp or positive ttl within %s", ErrBoardInvalid, BoardRetention)
+		}
 	case BoardClaimRelease, BoardClaimAbandon, BoardClaimTransfer:
-		if in.ClaimID == "" || len(in.Scopes) != 0 || in.Mode != "" || !in.ExpiresAt.IsZero() {
+		if in.ClaimID == "" || len(in.Scopes) != 0 || in.Mode != "" || !in.ExpiresAt.IsZero() || in.TTL != 0 {
 			return BoardClaimed{}, fmt.Errorf("%w: %s takes only a claim ID", ErrBoardInvalid, in.Action)
 		}
 	default:
@@ -523,7 +537,11 @@ func reserveBoardWorkTx(ctx context.Context, a *boardAccess, in BoardClaim) (Boa
 	if err := a.requireRoom(); err != nil {
 		return out, err
 	}
-	if err := a.requireBoardExpiry(in.ExpiresAt); err != nil {
+	expiresAt := in.ExpiresAt
+	if in.TTL > 0 {
+		expiresAt = a.now.Add(in.TTL)
+	}
+	if err := a.requireBoardExpiry(expiresAt); err != nil {
 		return out, err
 	}
 	if !boardSubset(in.Scopes, a.member.scopes) {
@@ -552,7 +570,7 @@ func reserveBoardWorkTx(ctx context.Context, a *boardAccess, in BoardClaim) (Boa
 		return BoardClaimed{}, &BoardClaimConflict{Claims: exclusive}
 	}
 	out.Claim, err = appendBoardChangeTx(ctx, a, BoardChange{Kind: BoardKindClaim, Basis: BoardBasisObserved, Scope: in.Scopes,
-		Actor: a.role, Responsible: a.role, ClaimAction: BoardClaimReserve, ClaimMode: in.Mode, ExpiresAt: in.ExpiresAt})
+		Actor: a.role, Responsible: a.role, ClaimAction: BoardClaimReserve, ClaimMode: in.Mode, ExpiresAt: expiresAt})
 	if err != nil {
 		return BoardClaimed{}, err
 	}

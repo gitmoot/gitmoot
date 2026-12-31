@@ -1128,27 +1128,41 @@ func TestBoardCLIAccessControlAndForbiddenSurfaces(t *testing.T) {
 		t.Fatalf("reviewer must be denied, got %d: %s", code, revDenied)
 	}
 
-	// Symlinked database in an alias home must be denied for both read and write.
-	aliasHome := t.TempDir()
-	aliasPaths := config.PathsForHome(aliasHome)
-	if err := config.Initialize(aliasPaths); err != nil {
-		t.Fatal(err)
-	}
-	writeBoardCLIConfig(t, aliasPaths, boardCLIConfig(
-		db.BoardModeShared, 1, attempt, "owner",
-		[]string{"owner"}, nil,
-		map[string]config.BoardSeatPin{"owner": {BootID: db.BootID(), PID: pid, Start: start}},
-	))
-	if err := os.Symlink(paths.Database, aliasPaths.Database); err != nil {
-		t.Fatal(err)
-	}
-	for _, cmd := range [][]string{
-		{"board", "current", "--home", aliasHome, "--project", project, "--attempt", attempt, "--json"},
-		{"board", "post", "--home", aliasHome, "--project", project, "--attempt", attempt, "--epoch", epoch, "--kind", "done", "--basis", "observed", "--scope", "api", "--json"},
-	} {
-		code, out, _ := runBoardCLI(cmd...)
-		if code != 1 || !strings.Contains(out, `"code": "unavailable"`) {
-			t.Fatalf("symlinked database %v must fail unavailable, got %d: %s", cmd, code, out)
+	// Symlinked and hard-linked databases in alias homes must be denied for both read and write.
+	for _, kind := range []string{"symlink", "hardlink"} {
+		aliasHome := t.TempDir()
+		aliasPaths := config.PathsForHome(aliasHome)
+		if err := config.Initialize(aliasPaths); err != nil {
+			t.Fatal(err)
+		}
+		writeBoardCLIConfig(t, aliasPaths, boardCLIConfig(
+			db.BoardModeShared, 1, attempt, "owner",
+			[]string{"owner"}, nil,
+			map[string]config.BoardSeatPin{"owner": {BootID: db.BootID(), PID: pid, Start: start}},
+		))
+		if kind == "symlink" {
+			if err := os.Symlink(paths.Database, aliasPaths.Database); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			if err := os.Link(paths.Database, aliasPaths.Database); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, cmd := range [][]string{
+			{"board", "current", "--home", aliasHome, "--project", project, "--attempt", attempt, "--json"},
+			{"board", "post", "--home", aliasHome, "--project", project, "--attempt", attempt, "--epoch", epoch, "--kind", "done", "--basis", "observed", "--scope", "api", "--json"},
+		} {
+			code, out, _ := runBoardCLI(cmd...)
+			if code != 1 || !strings.Contains(out, `"code": "unavailable"`) {
+				t.Fatalf("%s database %v must fail unavailable, got %d: %s", kind, cmd, code, out)
+			}
+		}
+		if kind == "hardlink" {
+			// Remove the extra link so Nlink on paths.Database returns to 1 for any later cleanup.
+			if err := os.Remove(aliasPaths.Database); err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
 }
@@ -1253,5 +1267,170 @@ func TestBoardCLIExpiredClaimAndFlagValidation(t *testing.T) {
 		if code != tc.wantCode {
 			t.Errorf("%s: got exit %d, want %d (stdout=%s stderr=%s)", tc.name, code, tc.wantCode, out, stderr)
 		}
+	}
+}
+
+func TestBoardCLITTLReplayWithAdvancingClock(t *testing.T) {
+	home, paths, pid, start := setupBoardCLIHome(t)
+	startTime := time.Date(2026, 9, 2, 12, 0, 0, 0, time.UTC)
+	clock := setBoardClock(t, startTime)
+	const (
+		project = "example/widget"
+		attempt = "r14"
+	)
+	rev := strings.Repeat("f", 40)
+	writeBoardCLIConfig(t, paths, boardCLIConfig(
+		db.BoardModeShared, 1, attempt, "owner",
+		[]string{"owner", "build"}, nil,
+		map[string]config.BoardSeatPin{
+			"owner": {BootID: db.BootID(), PID: pid, Start: start},
+		},
+	))
+
+	// 1. board open with --ttl 4h + --op replays identically after clock advances, keeping original expiry.
+	openArgs := []string{
+		"board", "open", "--home", home, "--project", "Example/Widget", "--attempt", attempt,
+		"--revision", rev, "--assignment-block", "blk-14", "--scope", "api",
+		"--member", "owner=api", "--member", "build=api",
+		"--ttl", "4h", "--op", "open-ttl-1", "--json",
+	}
+	code, open1Out, open1Err := runBoardCLI(openArgs...)
+	if code != 0 {
+		t.Fatalf("open 1 failed (%d): %s %s", code, open1Out, open1Err)
+	}
+	var open1 db.BoardOpened
+	if err := json.Unmarshal([]byte(open1Out), &open1); err != nil {
+		t.Fatal(err)
+	}
+
+	*clock = startTime.Add(25 * time.Minute)
+	code, open2Out, open2Err := runBoardCLI(openArgs...)
+	if code != 0 {
+		t.Fatalf("open retry with advancing clock failed (%d): %s %s", code, open2Out, open2Err)
+	}
+	var open2 db.BoardOpened
+	if err := json.Unmarshal([]byte(open2Out), &open2); err != nil {
+		t.Fatal(err)
+	}
+	if open2.Ref != open1.Ref {
+		t.Fatalf("open retry diverged: first=%+v retry=%+v", open1, open2)
+	}
+	// Board expiry must still be startTime + 4h (NOT startTime + 25m + 4h).
+	code, curOut, _ := runBoardCLI("board", "current", "--home", home, "--project", project, "--attempt", attempt, "--json")
+	if code != 0 {
+		t.Fatalf("current failed (%d)", code)
+	}
+	var page db.BoardPage
+	if err := json.Unmarshal([]byte(curOut), &page); err != nil {
+		t.Fatal(err)
+	}
+	if !page.ExpiresAt.Equal(startTime.Add(4 * time.Hour)) {
+		t.Fatalf("open retry changed board expiry: got %s, want %s", page.ExpiresAt, startTime.Add(4*time.Hour))
+	}
+	// Changed --ttl with same --op must conflict.
+	code, openConflict, _ := runBoardCLI(
+		"board", "open", "--home", home, "--project", project, "--attempt", attempt,
+		"--revision", rev, "--assignment-block", "blk-14", "--scope", "api",
+		"--member", "owner=api", "--member", "build=api",
+		"--ttl", "3h", "--op", "open-ttl-1", "--json",
+	)
+	if code != 1 || !strings.Contains(openConflict, `"code": "conflict"`) {
+		t.Fatalf("changed open ttl with reused op must conflict, got %d: %s", code, openConflict)
+	}
+
+	epoch := fmt.Sprintf("%d", open1.Ref.Epoch)
+
+	// 2. board claim reserve with --ttl 1h + --op replays identically after clock advances, keeping original expiry.
+	claimStart := *clock
+	claimArgs := []string{
+		"board", "claim", "reserve", "--home", home, "--project", project, "--attempt", attempt,
+		"--epoch", epoch, "--scope", "api", "--mode", "exclusive",
+		"--ttl", "1h", "--op", "claim-ttl-1", "--json",
+	}
+	code, claim1Out, claim1Err := runBoardCLI(claimArgs...)
+	if code != 0 {
+		t.Fatalf("claim 1 failed (%d): %s %s", code, claim1Out, claim1Err)
+	}
+	var claim1 db.BoardClaimed
+	if err := json.Unmarshal([]byte(claim1Out), &claim1); err != nil {
+		t.Fatal(err)
+	}
+	*clock = claimStart.Add(15 * time.Minute)
+	code, claim2Out, claim2Err := runBoardCLI(claimArgs...)
+	if code != 0 {
+		t.Fatalf("claim retry with advancing clock failed (%d): %s %s", code, claim2Out, claim2Err)
+	}
+	var claim2 db.BoardClaimed
+	if err := json.Unmarshal([]byte(claim2Out), &claim2); err != nil {
+		t.Fatal(err)
+	}
+	if claim2.Claim.ClaimID != claim1.Claim.ClaimID || !claim2.Claim.ExpiresAt.Equal(claimStart.Add(time.Hour)) {
+		t.Fatalf("claim retry diverged: first=%+v retry=%+v", claim1.Claim, claim2.Claim)
+	}
+	// Changed --ttl with same --op must conflict.
+	code, claimConflict, _ := runBoardCLI(
+		"board", "claim", "reserve", "--home", home, "--project", project, "--attempt", attempt,
+		"--epoch", epoch, "--scope", "api", "--mode", "exclusive",
+		"--ttl", "2h", "--op", "claim-ttl-1", "--json",
+	)
+	if code != 1 || !strings.Contains(claimConflict, `"code": "conflict"`) {
+		t.Fatalf("changed claim ttl with reused op must conflict, got %d: %s", code, claimConflict)
+	}
+
+	// 3. board post with --ttl 1h + --op replays identically after clock advances, keeping original expiry.
+	postStart := *clock
+	postArgs := []string{
+		"board", "post", "--home", home, "--project", project, "--attempt", attempt,
+		"--epoch", epoch, "--kind", "ready", "--basis", "observed", "--scope", "api",
+		"--recipient", "build", "--next-action", "verify",
+		"--ttl", "1h", "--op", "post-ttl-1", "--json",
+	}
+	code, post1Out, post1Err := runBoardCLI(postArgs...)
+	if code != 0 {
+		t.Fatalf("post 1 failed (%d): %s %s", code, post1Out, post1Err)
+	}
+	var post1 db.BoardChange
+	if err := json.Unmarshal([]byte(post1Out), &post1); err != nil {
+		t.Fatal(err)
+	}
+	*clock = postStart.Add(10 * time.Minute)
+	code, post2Out, post2Err := runBoardCLI(postArgs...)
+	if code != 0 {
+		t.Fatalf("post retry with advancing clock failed (%d): %s %s", code, post2Out, post2Err)
+	}
+	var post2 db.BoardChange
+	if err := json.Unmarshal([]byte(post2Out), &post2); err != nil {
+		t.Fatal(err)
+	}
+	if post2.EventID != post1.EventID || !post2.ExpiresAt.Equal(postStart.Add(time.Hour)) {
+		t.Fatalf("post retry diverged: first=%+v retry=%+v", post1, post2)
+	}
+	// Switching --ttl to --expires with same --op must conflict.
+	code, postConflict, _ := runBoardCLI(
+		"board", "post", "--home", home, "--project", project, "--attempt", attempt,
+		"--epoch", epoch, "--kind", "ready", "--basis", "observed", "--scope", "api",
+		"--recipient", "build", "--next-action", "verify",
+		"--expires", postStart.Add(time.Hour).Format(time.RFC3339), "--op", "post-ttl-1", "--json",
+	)
+	if code != 1 || !strings.Contains(postConflict, `"code": "conflict"`) {
+		t.Fatalf("changed post deadline mode with reused op must conflict, got %d: %s", code, postConflict)
+	}
+
+	// Verify store-normalized project and role flow through subscribe, confirm, and revoke outputs.
+	code, subOut, subErr := runBoardCLI("board", "subscribe", "--home", home, "--project", "Example/Widget", "--attempt", attempt, "--epoch", epoch, "--on", "--op", "sub-norm", "--json")
+	if code != 0 {
+		t.Fatalf("subscribe mixed-case project failed (%d): %s %s", code, subOut, subErr)
+	}
+	var subResult boardSubscribeOutput
+	if err := json.Unmarshal([]byte(subOut), &subResult); err != nil || subResult.Ref.Project != project {
+		t.Fatalf("subscribe output not normalized by store: %+v (%v)", subResult, err)
+	}
+	code, revOut, revErr := runBoardCLI("board", "revoke", "--home", home, "--project", "Example/Widget", "--attempt", attempt, "--epoch", epoch, "--member", "Build", "--op", "rev-norm", "--json")
+	if code != 0 {
+		t.Fatalf("revoke mixed-case inputs failed (%d): %s %s", code, revOut, revErr)
+	}
+	var revResult boardRevokeOutput
+	if err := json.Unmarshal([]byte(revOut), &revResult); err != nil || revResult.Ref.Project != project || revResult.Member != "build" {
+		t.Fatalf("revoke output not normalized by store: %+v (%v)", revResult, err)
 	}
 }
