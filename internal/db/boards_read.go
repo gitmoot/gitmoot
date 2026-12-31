@@ -6,7 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
+
+	"github.com/gitmoot/gitmoot/internal/boardid"
 )
 
 const (
@@ -326,6 +329,69 @@ func (s *Store) ExportBoard(ctx context.Context, p BoardPrincipal, ref BoardRef,
 		return BoardExport{}, err
 	}
 	return out, nil
+}
+
+// AuthorizeBoardExport verifies that p is currently the authenticated,
+// non-reviewing release owner of project under a valid active policy with
+// AllowExport enabled. It performs a read-only check and returns
+// ErrBoardUnavailable on any denial without revealing policy or board state.
+func (s *Store) AuthorizeBoardExport(ctx context.Context, p BoardPrincipal, project string, now time.Time) error {
+	ref := BoardRef{Project: project, Attempt: p.attempt}
+	if err := ref.normalize(); err != nil {
+		return ErrBoardUnavailable
+	}
+	return s.withBoard(ctx, p, ref, false, now, func(a *boardAccess) error {
+		if !a.isOwner() || !a.policy.AllowExport {
+			return ErrBoardUnavailable
+		}
+		return nil
+	})
+}
+
+// AuthorizeBoardFreeze verifies that p is currently the authenticated,
+// non-reviewing release owner of ref.Project with AllowExport enabled, AND that
+// ref names a closed board whose recorded owner matches p.Role(). It returns
+// the verified board owner role, or ErrBoardUnavailable on open, absent, or
+// foreign-owned boards.
+func (s *Store) AuthorizeBoardFreeze(ctx context.Context, p BoardPrincipal, ref BoardRef, now time.Time) (string, error) {
+	if err := ref.normalize(); err != nil {
+		return "", ErrBoardUnavailable
+	}
+	var owner string
+	err := s.withBoard(ctx, p, ref, false, now, func(a *boardAccess) error {
+		if !a.isOwner() || !a.policy.AllowExport {
+			return ErrBoardUnavailable
+		}
+		board, _, state, err := readableBoardTx(ctx, a, ref)
+		if err != nil {
+			return err
+		}
+		if state != BoardStateClosed || board.owner != a.role {
+			return ErrBoardUnavailable
+		}
+		owner = board.owner
+		return nil
+	})
+	if err != nil {
+		return "", err
+	}
+	return owner, nil
+}
+
+// BoardPreservedAttempts returns the project's preservation-held attempt IDs
+// from a readable policy (including an explicit off policy with positive
+// activation, matching MaintainBoards). An unreadable or unconfigured policy
+// returns ErrBoardUnavailable so callers fail closed and erase nothing.
+func (s *Store) BoardPreservedAttempts(ctx context.Context, project string) ([]string, error) {
+	project = strings.ToLower(strings.TrimSpace(project))
+	if !boardid.ValidProject(project) {
+		return nil, ErrBoardUnavailable
+	}
+	policy, err := s.resolveBoardPolicy(ctx, project)
+	if err != nil || policy.Activation <= 0 {
+		return nil, ErrBoardUnavailable
+	}
+	return slices.Clone(policy.Preserve), nil
 }
 
 // BoardDelivery is one item about to be handed to one role.

@@ -42,6 +42,7 @@ type Arm string
 
 const (
 	ArmA       Arm = "A"       // Current direct coordination (off)
+	ArmShadow  Arm = "shadow"  // Zero-send shadow evaluation (never mixed with live arms)
 	ArmB       Arm = "B"       // Bounded shared updates during normal work
 	ArmC       Arm = "C"       // Selective updates plus verified dependency wakes
 	ArmUnknown Arm = "unknown" // Missing/unassigned arm
@@ -603,7 +604,7 @@ func scopesIntersect(a, b []string) bool {
 
 func normalizeArm(a Arm) Arm {
 	switch a {
-	case ArmA, ArmB, ArmC:
+	case ArmA, ArmShadow, ArmB, ArmC:
 		return a
 	default:
 		return ArmUnknown
@@ -639,7 +640,7 @@ func normalizeWakeClass(c WakeClassification) WakeClassification {
 
 func normalizeWakeCause(s string) string {
 	switch strings.ToLower(strings.TrimSpace(s)) {
-	case "direct_relay", "verified_dependency", "blocker_cleared", "escalation", "manual", "unknown":
+	case "direct_relay", "verified_dependency", "blocker_cleared", "turn_attachment", "shadow_candidate", "escalation", "manual", "unknown":
 		return strings.ToLower(strings.TrimSpace(s))
 	case "":
 		return "unknown"
@@ -650,12 +651,23 @@ func normalizeWakeCause(s string) string {
 
 func normalizeWorkloadMode(s string) string {
 	switch strings.ToLower(strings.TrimSpace(s)) {
-	case "throughput", "steady", "quiet", "maintenance", "unknown":
+	case "empty", "normal", "burst", "throughput", "steady", "quiet", "maintenance", "unknown":
 		return strings.ToLower(strings.TrimSpace(s))
 	case "":
 		return ""
 	default:
 		return "other"
+	}
+}
+
+// normalizeActivityBand maps WorkloadMode to the BOARDS.md observer-overhead
+// activity band without guessing from unrelated workload labels.
+func normalizeActivityBand(workloadMode string) string {
+	switch strings.ToLower(strings.TrimSpace(workloadMode)) {
+	case "empty", "normal", "burst":
+		return strings.ToLower(strings.TrimSpace(workloadMode))
+	default:
+		return "unknown"
 	}
 }
 
