@@ -167,7 +167,7 @@ func TestCheckoutlessReviewTerminalAndAlerts(t *testing.T) {
 }
 
 func TestCheckoutlessReviewSupersedingApproval(t *testing.T) {
-	for _, tc := range []string{"tested", "delayed cleanup", "prior block", "later job", "stale", "objection", "manual block", "older approval", "draft", "other purpose", "untested", "reblocked"} {
+	for _, tc := range []string{"tested", "delayed cleanup", "padded summary", "different reason", "prior block", "later job", "stale", "objection", "manual block", "older approval", "draft", "other purpose", "untested", "reblocked"} {
 		t.Run(tc, func(t *testing.T) {
 			ctx := t.Context()
 			s, p, f, r := lifecyclePoller(t)
@@ -176,7 +176,13 @@ func TestCheckoutlessReviewSupersedingApproval(t *testing.T) {
 			if tc == "manual block" {
 				kind = "merge_gate_blocked"
 			}
-			if err := s.AddTaskEvent(ctx, db.TaskEvent{TaskID: task.ID, FromState: "reviewing", ToState: "blocked", Kind: kind, Reason: "review outcome"}); err != nil {
+			reason := "review outcome"
+			if tc == "padded summary" {
+				reason = " review outcome \n"
+			} else if tc == "different reason" {
+				reason = "access denied"
+			}
+			if err := s.AddTaskEvent(ctx, db.TaskEvent{TaskID: task.ID, FromState: "reviewing", ToState: "blocked", Kind: kind, Reason: reason}); err != nil {
 				t.Fatal(err)
 			}
 			old := strings.Repeat("a", 40)
@@ -198,6 +204,11 @@ func TestCheckoutlessReviewSupersedingApproval(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer raw.Close()
+			if tc == "padded summary" {
+				if _, err := raw.ExecContext(ctx, `UPDATE jobs SET payload=json_set(payload,'$.result.summary',?) WHERE id='first'`, reason); err != nil {
+					t.Fatal(err)
+				}
+			}
 			for _, q := range []string{`UPDATE task_events SET created_at='2025-01-01 00:00:00'`, `UPDATE job_events SET created_at='2025-01-01 00:00:00' WHERE job_id='first'`, `UPDATE jobs SET created_at='2024-12-31 23:59:00' WHERE id='first'`} {
 				if _, err := raw.ExecContext(ctx, q); err != nil {
 					t.Fatal(err)
@@ -227,7 +238,7 @@ func TestCheckoutlessReviewSupersedingApproval(t *testing.T) {
 			}
 			pollLifecycle(t, p)
 			want := workflow.TaskBlocked
-			if tc == "tested" || tc == "delayed cleanup" {
+			if tc == "tested" || tc == "delayed cleanup" || tc == "padded summary" {
 				want = workflow.TaskAwaitingHumanMerge
 			}
 			requireLifecycleState(t, s, task, want)
@@ -244,7 +255,9 @@ func TestCheckoutlessReviewRetrySettlement(t *testing.T) {
 		{"clean merge", "MERGED", false, workflow.TaskMerged},
 		{"clean close", "CLOSED", false, workflow.TaskDismissed},
 		{"recorded", "MERGED", true, workflow.TaskMerged},
-		{"legacy", "CLOSED", true, workflow.TaskDismissed},
+		{"worker refresh", "CLOSED", true, workflow.TaskDismissed},
+		{"reset retry", "MERGED", false, workflow.TaskMerged},
+		{"unsettled retry", "MERGED", false, workflow.TaskChangesRequested},
 		{"missing ledger", "MERGED", true, workflow.TaskChangesRequested},
 		{"wrong ledger", "CLOSED", true, workflow.TaskChangesRequested},
 		{"other retry", "MERGED", false, workflow.TaskChangesRequested},
@@ -259,6 +272,16 @@ func TestCheckoutlessReviewRetrySettlement(t *testing.T) {
 			a, err := s.GetAgent(ctx, "reviewer")
 			if err != nil {
 				t.Fatal(err)
+			}
+			if tc.name == "reset retry" || tc.name == "unsettled retry" {
+				for _, kind := range []string{"advance_started", "advance_retry", "retry_queued"} {
+					if kind == "retry_queued" && tc.name == "unsettled retry" {
+						break
+					}
+					if err := s.AddJobEvent(ctx, db.JobEvent{JobID: "review", Kind: kind, Message: "database is locked"}); err != nil {
+						t.Fatal(err)
+					}
+				}
 			}
 			findings := "[]"
 			if tc.findings {
@@ -289,7 +312,7 @@ func TestCheckoutlessReviewRetrySettlement(t *testing.T) {
 			pollLifecycle(t, p)
 			requireLifecycleState(t, s, task, workflow.TaskChangesRequested)
 			if q := map[string]string{
-				"legacy":         `UPDATE job_events SET message='post-delivery workflow retry preflight failed: registered checkout  for owner/repo is unusable and no distinct primary checkout is available: registered checkout is empty' WHERE kind='advance_retry'`,
+				"worker refresh": `UPDATE job_events SET message='old preflight diagnostic' WHERE kind='advance_retry'`,
 				"missing ledger": `DELETE FROM job_events WHERE kind='findings_ledger_done'`,
 				"wrong ledger":   `UPDATE job_events SET message='previous result' WHERE kind='findings_ledger_done'`,
 				"other retry":    `UPDATE job_events SET message='pending repository operation' WHERE kind='advance_retry'`,
@@ -305,6 +328,11 @@ func TestCheckoutlessReviewRetrySettlement(t *testing.T) {
 				}
 				if count, err := res.RowsAffected(); err != nil || count != 1 {
 					t.Fatalf("fault injection: %d %v", count, err)
+				}
+			}
+			if tc.name == "worker refresh" {
+				if err := worker.advanceJob(ctx, j); err != nil {
+					t.Fatal(err)
 				}
 			}
 			r["p7"] = lifecyclePR(7, tc.terminal)

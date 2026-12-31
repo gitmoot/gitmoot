@@ -22,7 +22,7 @@ func ReviewSettlementEvents() []string {
 
 // CheckoutlessReviewSettlement consumes a fresh forge observation, not the
 // branch mirror. It cannot run a merge gate or authorize an automatic merge.
-func CheckoutlessReviewSettlement(task db.Task, pr github.PullRequest, obs db.ReviewObservation, emptyCheckoutRetry string) (db.ReviewSettlement, error) {
+func CheckoutlessReviewSettlement(task db.Task, pr github.PullRequest, obs db.ReviewObservation) (db.ReviewSettlement, error) {
 	var hold db.ReviewSettlement
 	var decision db.ReviewSettlement
 	var approval HeadApproval
@@ -72,7 +72,7 @@ func CheckoutlessReviewSettlement(task db.Task, pr github.PullRequest, obs db.Re
 			// Once the PR is terminal, a completed top-level review cannot
 			// advance a merge gate again. Never consume a pending delivery,
 			// delegation, ledger write, or any other retry on this evidence.
-			if pr.State == "open" || !ordinary || job.State != string(JobSucceeded) || effectiveReviewDecision(p.Result, obs.BlockingSeverity) != "approved" || !checkoutOnlyRetry(events, p, emptyCheckoutRetry) {
+			if pr.State == "open" || !ordinary || job.State != string(JobSucceeded) || effectiveReviewDecision(p.Result, obs.BlockingSeverity) != "approved" || !checkoutOnlyRetry(events, p) {
 				return hold, nil
 			}
 			decision.ObsoleteRetries = append(decision.ObsoleteRetries, job.ID)
@@ -92,7 +92,7 @@ func CheckoutlessReviewSettlement(task db.Task, pr github.PullRequest, obs db.Re
 				created, createErr := time.Parse(time.DateTime, job.CreatedAt)
 				advanced, advanceErr := time.Parse(time.DateTime, e.CreatedAt)
 				if createErr == nil && advanceErr == nil && !created.After(blockedAt) && !advanced.Before(blockedAt) &&
-					p.Result.Decision == "blocked" && strings.TrimSpace(p.Result.Summary) == block.Reason && (job.State == string(JobCancelled) || job.State == string(JobBlocked)) {
+					p.Result.Decision == "blocked" && p.Result.Summary == block.Reason && (job.State == string(JobCancelled) || job.State == string(JobBlocked)) {
 					reviewBlock = true
 				}
 			case "advance_completed", "advance_retried":
@@ -117,11 +117,11 @@ func CheckoutlessReviewSettlement(task db.Task, pr github.PullRequest, obs db.Re
 	return decision, nil
 }
 
-func checkoutOnlyRetry(events []db.JobEvent, p JobPayload, legacyMessage string) bool {
+func checkoutOnlyRetry(events []db.JobEvent, p JobPayload) bool {
 	// The ledger writer skips empty findings and reuses an existing pass
 	// for identical findings at the same head, including across job retries.
 	ledgerComplete := len(p.Result.Findings) == 0
-	var retry, started bool
+	var retry, started, otherCause bool
 	for _, e := range events {
 		if e.Kind == ledgerDoneEventKind && !ledgerComplete {
 			ledgerComplete = e.Message == ledgerPassKey(strings.TrimSpace(p.HeadSHA), p.Result.Findings)
@@ -132,20 +132,22 @@ func checkoutOnlyRetry(events []db.JobEvent, p JobPayload, legacyMessage string)
 			continue
 		}
 		if !pending {
-			started, retry = false, false
+			// A terminal marker or requeue ends the previous run's debt.
+			started, retry, otherCause = false, false, false
 			continue
 		}
 		switch e.Kind {
 		case "advance_started":
 			started, retry = true, false
 		case "advance_retry":
-			if !strings.HasPrefix(e.Message, EmptyCheckoutRetryPrefix) && e.Message != legacyMessage {
-				return false
+			// The worker refreshes old diagnostics on the next retry.
+			if !strings.HasPrefix(e.Message, EmptyCheckoutRetryPrefix) {
+				otherCause = true
 			}
 			retry = true
 		default:
-			return false
+			otherCause = true
 		}
 	}
-	return started && retry && ledgerComplete
+	return started && retry && !otherCause && ledgerComplete
 }

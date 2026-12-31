@@ -71,8 +71,6 @@ func (p registeredRepoPoller) pollCheckoutlessReviews(ctx context.Context, repo 
 		return err
 	}
 	evidenceKinds := workflow.ReviewSettlementEvents()
-	legacyRetry := "post-delivery workflow retry preflight failed: registered checkout  for " + name +
-		" is unusable and no distinct primary checkout is available: registered checkout is empty"
 	var firstErr error
 	for _, n := range numbers {
 		pr := pulls[n]
@@ -89,7 +87,7 @@ func (p registeredRepoPoller) pollCheckoutlessReviews(ctx context.Context, repo 
 				continue
 			}
 			err := p.Store.SettleCheckoutlessReview(ctx, row, int(n), evidenceKinds, func(obs db.ReviewObservation) (db.ReviewSettlement, error) {
-				return workflow.CheckoutlessReviewSettlement(t, pr, obs, legacyRetry)
+				return workflow.CheckoutlessReviewSettlement(t, pr, obs)
 			})
 			if err != nil && firstErr == nil {
 				firstErr = err
