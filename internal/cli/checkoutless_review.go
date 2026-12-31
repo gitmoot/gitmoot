@@ -70,6 +70,9 @@ func (p registeredRepoPoller) pollCheckoutlessReviews(ctx context.Context, repo 
 	if err != nil {
 		return err
 	}
+	evidenceKinds := workflow.ReviewSettlementEvents()
+	legacyRetry := "post-delivery workflow retry preflight failed: registered checkout  for " + name +
+		" is unusable and no distinct primary checkout is available: registered checkout is empty"
 	var firstErr error
 	for _, n := range numbers {
 		pr := pulls[n]
@@ -85,8 +88,8 @@ func (p registeredRepoPoller) pollCheckoutlessReviews(ctx context.Context, repo 
 			if pr.State == "open" && (pr.Draft || pr.DraftUnknown || t.State != string(workflow.TaskBlocked)) {
 				continue
 			}
-			err := p.Store.SettleCheckoutlessReview(ctx, row, int(n), func(obs db.ReviewObservation) (db.ReviewSettlement, error) {
-				return workflow.CheckoutlessReviewSettlement(t, pr, obs, emptyCheckoutRetry(name))
+			err := p.Store.SettleCheckoutlessReview(ctx, row, int(n), evidenceKinds, func(obs db.ReviewObservation) (db.ReviewSettlement, error) {
+				return workflow.CheckoutlessReviewSettlement(t, pr, obs, legacyRetry)
 			})
 			if err != nil && firstErr == nil {
 				firstErr = err
@@ -94,10 +97,4 @@ func (p registeredRepoPoller) pollCheckoutlessReviews(ctx context.Context, repo 
 		}
 	}
 	return firstErr
-}
-
-// Keep the legacy preflight diagnostic stable: it is also the witness for a
-// retry owed solely because no checkout was ever registered.
-func emptyCheckoutRetry(repo string) string {
-	return advancePreflightError(unusableRegisteredCheckout("", repo, errEmptyRegisteredCheckout))
 }

@@ -9,6 +9,17 @@ import (
 	"github.com/gitmoot/gitmoot/internal/github"
 )
 
+// EmptyCheckoutRetryPrefix identifies the retry cause independently of the
+// diagnostic that follows it. A refreshed retry replaces both together.
+const EmptyCheckoutRetryPrefix = "[empty_registered_checkout] "
+
+// ReviewSettlementEvents supplements the store's retry markers with the
+// evidence required for cancellation, supersession and ledger completion.
+func ReviewSettlementEvents() []string {
+	return []string{ledgerDoneEventKind, string(JobCancelled), "cancel_settled", JobEventSupersededStaleHead,
+		JobEventSupersedeFinalizePending, JobEventSupersedeFinalizeCompleted}
+}
+
 // CheckoutlessReviewSettlement consumes a fresh forge observation, not the
 // branch mirror. It cannot run a merge gate or authorize an automatic merge.
 func CheckoutlessReviewSettlement(task db.Task, pr github.PullRequest, obs db.ReviewObservation, emptyCheckoutRetry string) (db.ReviewSettlement, error) {
@@ -61,7 +72,7 @@ func CheckoutlessReviewSettlement(task db.Task, pr github.PullRequest, obs db.Re
 			// Once the PR is terminal, a completed top-level review cannot
 			// advance a merge gate again. Never consume a pending delivery,
 			// delegation, ledger write, or any other retry on this evidence.
-			if pr.State == "open" || !ordinary || job.State != string(JobSucceeded) || effectiveReviewDecision(p.Result, obs.BlockingSeverity) != "approved" || !checkoutOnlyRetry(events, emptyCheckoutRetry) {
+			if pr.State == "open" || !ordinary || job.State != string(JobSucceeded) || effectiveReviewDecision(p.Result, obs.BlockingSeverity) != "approved" || !checkoutOnlyRetry(events, p, emptyCheckoutRetry) {
 				return hold, nil
 			}
 			decision.ObsoleteRetries = append(decision.ObsoleteRetries, job.ID)
@@ -75,7 +86,13 @@ func CheckoutlessReviewSettlement(task db.Task, pr github.PullRequest, obs db.Re
 			e := events[i]
 			switch e.Kind {
 			case "advance_blocked":
-				if e.CreatedAt == block.CreatedAt && p.Result.Decision == "blocked" && strings.TrimSpace(p.Result.Summary) == block.Reason && (job.State == string(JobCancelled) || job.State == string(JobBlocked)) {
+				// Worker cleanup happens between the task and job commits.
+				// The job must already exist when the task blocks, and its
+				// advancement must not predate that block.
+				created, createErr := time.Parse(time.DateTime, job.CreatedAt)
+				advanced, advanceErr := time.Parse(time.DateTime, e.CreatedAt)
+				if createErr == nil && advanceErr == nil && !created.After(blockedAt) && !advanced.Before(blockedAt) &&
+					p.Result.Decision == "blocked" && strings.TrimSpace(p.Result.Summary) == block.Reason && (job.State == string(JobCancelled) || job.State == string(JobBlocked)) {
 					reviewBlock = true
 				}
 			case "advance_completed", "advance_retried":
@@ -100,25 +117,35 @@ func CheckoutlessReviewSettlement(task db.Task, pr github.PullRequest, obs db.Re
 	return decision, nil
 }
 
-func checkoutOnlyRetry(events []db.JobEvent, message string) bool {
-	var started, recorded, retry int64
+func checkoutOnlyRetry(events []db.JobEvent, p JobPayload, legacyMessage string) bool {
+	// The ledger writer skips empty findings and reuses an existing pass
+	// for identical findings at the same head, including across job retries.
+	ledgerComplete := len(p.Result.Findings) == 0
+	var retry, started bool
 	for _, e := range events {
+		if e.Kind == ledgerDoneEventKind && !ledgerComplete {
+			ledgerComplete = e.Message == ledgerPassKey(strings.TrimSpace(p.HeadSHA), p.Result.Findings)
+			continue
+		}
+		pending, marker := advancementMarker(e.Kind)
+		if !marker {
+			continue
+		}
+		if !pending {
+			started, retry = false, false
+			continue
+		}
 		switch e.Kind {
 		case "advance_started":
-			started = e.ID
-		case "findings_ledger_done":
-			recorded = e.ID
+			started, retry = true, false
 		case "advance_retry":
-			if e.Message == message {
-				retry = e.ID
-			} else {
+			if !strings.HasPrefix(e.Message, EmptyCheckoutRetryPrefix) && e.Message != legacyMessage {
 				return false
 			}
-		case "retry_queued", "advance_completed", "advance_retried", "advance_blocked", "advance_retry_skipped", ReviewLoopDetectedEventKind:
-			started, recorded, retry = 0, 0, 0
-		case JobEventSupersedeFinalizePending:
+			retry = true
+		default:
 			return false
 		}
 	}
-	return started > 0 && recorded > started && retry > recorded
+	return started && retry && ledgerComplete
 }

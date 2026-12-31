@@ -183,19 +183,22 @@ func jobKeepsTaskLive(job db.Job, events []db.JobEvent) bool {
 // still re-drive it, but the coordinator's task would already have been treated as
 // dead while the parent was still waiting.
 func advancementPending(events []db.JobEvent) bool {
-	pending := false
-	seen := false
-	for _, event := range events {
-		switch event.Kind {
-		case "advance_started", "advance_retry", JobEventSupersedeFinalizePending:
-			pending = true
-			seen = true
-		case "advance_completed", "advance_retried", "advance_blocked", "advance_retry_skipped", "retry_queued", JobEventSupersedeFinalizeCompleted, ReviewLoopDetectedEventKind:
-			pending = false
-			seen = true
+	for i := len(events) - 1; i >= 0; i-- {
+		if pending, marker := advancementMarker(events[i].Kind); marker {
+			return pending
 		}
 	}
-	return seen && pending
+	return false
+}
+
+func advancementMarker(kind string) (pending, marker bool) {
+	switch kind {
+	case "advance_started", "advance_retry", JobEventSupersedeFinalizePending:
+		return true, true
+	case "advance_completed", "advance_retried", "advance_blocked", "advance_retry_skipped", "retry_queued", JobEventSupersedeFinalizeCompleted, ReviewLoopDetectedEventKind:
+		return false, true
+	}
+	return false, false
 }
 
 func cancellationFromRunningUnsettled(events []db.JobEvent) bool {

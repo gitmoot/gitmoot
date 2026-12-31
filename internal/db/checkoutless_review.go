@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 )
 
@@ -57,7 +58,7 @@ type ReviewSettlement struct {
 
 // SettleCheckoutlessReview changes only the review record and its audit trail.
 // Neither a PR mirror, a merge claim nor post-merge effects belong to this path.
-func (s *Store) SettleCheckoutlessReview(ctx context.Context, c CheckoutlessReview, number int, decide func(ReviewObservation) (ReviewSettlement, error)) error {
+func (s *Store) SettleCheckoutlessReview(ctx context.Context, c CheckoutlessReview, number int, evidenceKinds []string, decide func(ReviewObservation) (ReviewSettlement, error)) error {
 	t := c.Task
 	severity := s.blockingSeverityFor(t.RepoFullName)
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -94,8 +95,14 @@ func (s *Store) SettleCheckoutlessReview(ctx context.Context, c CheckoutlessRevi
 	if err != nil {
 		return err
 	}
+	extra, err := json.Marshal(evidenceKinds)
+	if err != nil {
+		return err
+	}
+	kinds := string(extra)
 	for _, j := range obs.Jobs {
-		rows, err := tx.QueryContext(ctx, `SELECT id,kind,CASE WHEN kind IN ('advance_retry','cancelled','superseded_stale_head') THEN message ELSE '' END,created_at FROM job_events WHERE job_id=? AND (kind IN `+advanceRetryMarkerKinds+` OR kind IN ('findings_ledger_done','cancelled','cancel_settled','superseded_stale_head','supersede_finalize_pending','supersede_finalize_completed')) ORDER BY id`, j.ID)
+		rows, err := tx.QueryContext(ctx, `SELECT id,kind,message,created_at FROM job_events
+			WHERE job_id=? AND (kind IN `+advanceRetryMarkerKinds+` OR kind IN (SELECT value FROM json_each(?))) ORDER BY id`, j.ID, kinds)
 		if err != nil {
 			return err
 		}

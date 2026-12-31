@@ -3585,7 +3585,11 @@ func (w jobWorker) recordAdvanceRetryOnce(ctx context.Context, jobID, message st
 }
 
 func advancePreflightError(err error) string {
-	return "post-delivery workflow retry preflight failed: " + err.Error()
+	message := "post-delivery workflow retry preflight failed: " + err.Error()
+	if errors.Is(err, errEmptyRegisteredCheckout) {
+		return workflow.EmptyCheckoutRetryPrefix + message
+	}
+	return message
 }
 
 func (w jobWorker) advanceJob(ctx context.Context, job db.Job) error {

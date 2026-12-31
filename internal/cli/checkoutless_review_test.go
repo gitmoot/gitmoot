@@ -167,7 +167,7 @@ func TestCheckoutlessReviewTerminalAndAlerts(t *testing.T) {
 }
 
 func TestCheckoutlessReviewSupersedingApproval(t *testing.T) {
-	for _, tc := range []string{"tested", "stale", "objection", "manual block", "older approval", "draft", "other purpose", "untested", "reblocked"} {
+	for _, tc := range []string{"tested", "delayed cleanup", "prior block", "later job", "stale", "objection", "manual block", "older approval", "draft", "other purpose", "untested", "reblocked"} {
 		t.Run(tc, func(t *testing.T) {
 			ctx := t.Context()
 			s, p, f, r := lifecyclePoller(t)
@@ -203,7 +203,14 @@ func TestCheckoutlessReviewSupersedingApproval(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if q := map[string]string{"older approval": `UPDATE jobs SET created_at='2024-12-31 23:59:59' WHERE id='later'`, "other purpose": `UPDATE jobs SET payload=json_set(payload,'$.review_purpose','audit') WHERE id='later'`, "untested": `UPDATE jobs SET payload=json_remove(payload,'$.result.tests_run') WHERE id='later'`}[tc]; q != "" {
+			if q := map[string]string{
+				"delayed cleanup": `UPDATE job_events SET created_at='2025-01-01 00:00:02' WHERE job_id='first'`,
+				"prior block":     `UPDATE job_events SET created_at='2024-12-31 23:59:59' WHERE job_id='first'`,
+				"later job":       `UPDATE jobs SET created_at='2025-01-01 00:00:01' WHERE id='first'`,
+				"older approval":  `UPDATE jobs SET created_at='2024-12-31 23:59:59' WHERE id='later'`,
+				"other purpose":   `UPDATE jobs SET payload=json_set(payload,'$.review_purpose','audit') WHERE id='later'`,
+				"untested":        `UPDATE jobs SET payload=json_remove(payload,'$.result.tests_run') WHERE id='later'`,
+			}[tc]; q != "" {
 				if _, err := raw.ExecContext(ctx, q); err != nil {
 					t.Fatal(err)
 				}
@@ -220,7 +227,7 @@ func TestCheckoutlessReviewSupersedingApproval(t *testing.T) {
 			}
 			pollLifecycle(t, p)
 			want := workflow.TaskBlocked
-			if tc == "tested" {
+			if tc == "tested" || tc == "delayed cleanup" {
 				want = workflow.TaskAwaitingHumanMerge
 			}
 			requireLifecycleState(t, s, task, want)
@@ -229,30 +236,88 @@ func TestCheckoutlessReviewSupersedingApproval(t *testing.T) {
 }
 
 func TestCheckoutlessReviewRetrySettlement(t *testing.T) {
-	ctx := t.Context()
-	s, p, _, r := lifecyclePoller(t)
-	seedDaemonWorkerAgent(t, s, "reviewer", runtime.ShellRuntime, "unused", []string{"review"}, "owner/repo")
-	task := lifecycleTask(t, s, 7, workflow.TaskChangesRequested, false)
-	j := lifecycleJob(t, s, task, "reviewer", "succeeded", checkoutlessHead, "approved", "advance_started", "findings_ledger_done")
-	worker := defaultJobWorker(s, io.Discard)
-	if err := worker.advanceJob(ctx, j); err != nil {
-		t.Fatal(err)
-	}
-	if pending, err := worker.jobNeedsAdvanceRetry(ctx, j.ID); err != nil || !pending {
-		t.Fatalf("missing checkout retry: %t %v", pending, err)
-	}
-	r["p7"] = lifecyclePR(7, "OPEN")
-	pollLifecycle(t, p)
-	requireLifecycleState(t, s, task, workflow.TaskChangesRequested)
-	r["p7"] = lifecyclePR(7, "MERGED")
-	pollLifecycle(t, p)
-	requireLifecycleState(t, s, task, workflow.TaskMerged)
-	if pending, err := s.JobIDsWithPendingAdvanceRetry(ctx); err != nil || len(pending) != 0 {
-		t.Fatalf("still retrying after merge: %v %v", pending, err)
-	}
-	got, err := s.GetJob(ctx, j.ID)
-	if err != nil || got.State != "succeeded" || got.Payload != j.Payload {
-		t.Fatalf("review verdict changed: %s %v", got.State, err)
+	for _, tc := range []struct {
+		name, terminal string
+		findings       bool
+		want           workflow.TaskState
+	}{
+		{"clean merge", "MERGED", false, workflow.TaskMerged},
+		{"clean close", "CLOSED", false, workflow.TaskDismissed},
+		{"recorded", "MERGED", true, workflow.TaskMerged},
+		{"legacy", "CLOSED", true, workflow.TaskDismissed},
+		{"missing ledger", "MERGED", true, workflow.TaskChangesRequested},
+		{"wrong ledger", "CLOSED", true, workflow.TaskChangesRequested},
+		{"other retry", "MERGED", false, workflow.TaskChangesRequested},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			s, p, _, r := lifecyclePoller(t)
+			seedDaemonWorkerAgent(t, s, "reviewer", runtime.ShellRuntime, "unused", []string{"review"}, "owner/repo")
+			task := lifecycleTask(t, s, 7, workflow.TaskChangesRequested, true)
+			enqueueDaemonWorkerJob(t, s, workflow.JobRequest{ID: "review", Agent: "reviewer", Action: "review", Repo: task.RepoFullName,
+				Branch: task.Branch, TaskID: task.ID, GoalID: task.GoalID, PullRequest: 7, HeadSHA: checkoutlessHead})
+			a, err := s.GetAgent(ctx, "reviewer")
+			if err != nil {
+				t.Fatal(err)
+			}
+			findings := "[]"
+			if tc.findings {
+				findings = `[{"severity":"P3","title":"missing example","detail":"show the command","file":"example.go","line":2}]`
+			}
+			adapter := &cliWorkerFakeAdapter{output: `{"gitmoot_result":{"decision":"approved","summary":"tested","findings":` + findings + `,"changes_made":[],"tests_run":["go test ./internal/db"],"needs":[]}}`}
+			engine := workflow.Engine{Store: s, MergeGate: &cliWorkerFakeMergeGate{}}
+			_, advanceErr := engine.RunJob(ctx, "review", runtimeAgent(a), adapter)
+			var advance workflow.AdvanceError
+			if !errors.As(advanceErr, &advance) || !strings.Contains(advanceErr.Error(), "review approval held") {
+				t.Fatalf("expected unobserved head hold, got %v", advanceErr)
+			}
+			j, err := s.GetJob(ctx, "review")
+			if err != nil || j.State != "succeeded" {
+				t.Fatalf("delivery: %s %v", j.State, err)
+			}
+			worker := defaultJobWorker(s, io.Discard)
+			if err := worker.handleRunJobError(ctx, j.ID, observedJobLifecycle(j), advanceErr); err != nil {
+				t.Fatal(err)
+			}
+			if err := worker.advanceJob(ctx, j); err != nil {
+				t.Fatal(err)
+			}
+			if pending, err := worker.jobNeedsAdvanceRetry(ctx, j.ID); err != nil || !pending {
+				t.Fatalf("missing checkout retry: %t %v", pending, err)
+			}
+			r["p7"] = lifecyclePR(7, "OPEN")
+			pollLifecycle(t, p)
+			requireLifecycleState(t, s, task, workflow.TaskChangesRequested)
+			if q := map[string]string{
+				"legacy":         `UPDATE job_events SET message='post-delivery workflow retry preflight failed: registered checkout  for owner/repo is unusable and no distinct primary checkout is available: registered checkout is empty' WHERE kind='advance_retry'`,
+				"missing ledger": `DELETE FROM job_events WHERE kind='findings_ledger_done'`,
+				"wrong ledger":   `UPDATE job_events SET message='previous result' WHERE kind='findings_ledger_done'`,
+				"other retry":    `UPDATE job_events SET message='pending repository operation' WHERE kind='advance_retry'`,
+			}[tc.name]; q != "" {
+				raw, err := sql.Open("sqlite", s.DatabasePath())
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer raw.Close()
+				res, err := raw.ExecContext(ctx, q)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if count, err := res.RowsAffected(); err != nil || count != 1 {
+					t.Fatalf("fault injection: %d %v", count, err)
+				}
+			}
+			r["p7"] = lifecyclePR(7, tc.terminal)
+			pollLifecycle(t, p)
+			requireLifecycleState(t, s, task, tc.want)
+			if pending, err := s.JobIDsWithPendingAdvanceRetry(ctx); err != nil || slices.Contains(pending, j.ID) != (tc.want == workflow.TaskChangesRequested) {
+				t.Fatalf("retry settlement: %v %v", pending, err)
+			}
+			got, err := s.GetJob(ctx, j.ID)
+			if err != nil || got.State != "succeeded" || got.Payload != j.Payload {
+				t.Fatalf("review verdict changed: %s %v", got.State, err)
+			}
+		})
 	}
 }
 
