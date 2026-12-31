@@ -327,15 +327,27 @@ func TestHubOMPHandoffReminderIdleBusyBlindAndStale(t *testing.T) {
 		t.Fatalf("after blind claim: %q, want pending", got)
 	}
 
-	// Explicit busy claim (idle=false) also skips the handoff reminder.
-	status, body := hubCall(t, client, http.MethodPost, base+"/v1/notifications/omp/claim", "", `{"idle":false}`)
-	var resp hubOMPClaimResponse
-	if status != http.StatusOK || json.Unmarshal([]byte(body), &resp) != nil || len(resp.Claimed) != 0 {
-		t.Fatalf("busy claim: status=%d body=%s", status, body)
+	// Strict legacy JSON body rejects unknown "idle" field; idleness is signalled
+	// via query parameter only.
+	status, body := hubCall(t, client, http.MethodPost, base+"/v1/notifications/omp/claim", "", `{"idle":true}`)
+	if status != http.StatusBadRequest {
+		t.Fatalf("body idle field: status=%d body=%s, want 400", status, body)
+	}
+	if got := turnHookWakeReceipts(t, home, "deimos")[fmt.Sprint(liveReminder)]; !strings.HasPrefix(got, "pending|") {
+		t.Fatalf("after rejected body idle claim: %q, want pending", got)
 	}
 
-	// Idle claim (idle=true) delivers the live reminder with IdleOnly set.
-	status, body = hubCall(t, client, http.MethodPost, base+"/v1/notifications/omp/claim", "", `{"idle":true}`)
+	// Explicit busy query values also skip the handoff reminder.
+	var resp hubOMPClaimResponse
+	for _, query := range []string{"?idle=0", "?idle=false"} {
+		status, body = hubCall(t, client, http.MethodPost, base+"/v1/notifications/omp/claim"+query, "", `{}`)
+		if status != http.StatusOK || json.Unmarshal([]byte(body), &resp) != nil || len(resp.Claimed) != 0 {
+			t.Fatalf("busy claim (%s): status=%d body=%s", query, status, body)
+		}
+	}
+
+	// Verified idle query (?idle=1) delivers the live reminder with IdleOnly set.
+	status, body = hubCall(t, client, http.MethodPost, base+"/v1/notifications/omp/claim?idle=1", "", `{}`)
 	if status != http.StatusOK || json.Unmarshal([]byte(body), &resp) != nil {
 		t.Fatalf("idle claim: status=%d body=%s", status, body)
 	}
@@ -348,7 +360,7 @@ func TestHubOMPHandoffReminderIdleBusyBlindAndStale(t *testing.T) {
 		fmt.Sprintf(`{"id":%d,"attempt":%q,"outcome":"deferred","reason":"busy (not_idle)"}`, resp.Claimed[0].ID, resp.Claimed[0].Attempt)); status != http.StatusOK {
 		t.Fatalf("busy defer: status=%d body=%s", status, body)
 	}
-	status, body = hubCall(t, client, http.MethodPost, base+"/v1/notifications/omp/claim", "", `{"idle":true}`)
+	status, body = hubCall(t, client, http.MethodPost, base+"/v1/notifications/omp/claim?idle=1", "", `{}`)
 	if status != http.StatusOK || json.Unmarshal([]byte(body), &resp) != nil || len(resp.Claimed) != 1 || resp.Claimed[0].MessageID != liveReminder {
 		t.Fatalf("reclaim after busy defer: status=%d body=%s", status, body)
 	}
@@ -359,7 +371,7 @@ func TestHubOMPHandoffReminderIdleBusyBlindAndStale(t *testing.T) {
 
 	// A stale reminder (parked directive) is rejected and superseded on idle claim.
 	_, staleReminder := queueTestStaleDirectiveReminder(t, home, "deimos", "Parked directive.")
-	status, body = hubCall(t, client, http.MethodPost, base+"/v1/notifications/omp/claim", "", `{"idle":true}`)
+	status, body = hubCall(t, client, http.MethodPost, base+"/v1/notifications/omp/claim?idle=1", "", `{}`)
 	if status != http.StatusOK || json.Unmarshal([]byte(body), &resp) != nil || len(resp.Claimed) != 0 {
 		t.Fatalf("stale idle claim: status=%d body=%s, want empty claimed", status, body)
 	}

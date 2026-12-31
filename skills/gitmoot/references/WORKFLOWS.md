@@ -866,9 +866,9 @@ is not itself a directive.
 
 For an authorized assignment addressed to you, take ownership with `gitmoot
 message handoff accept ID` and start if pending. `message directive ack ID`
-only records receipt, even when sent by the target. After upgrade, older
-acknowledged or delivered assignments without explicit acceptance show as
-pending, but do not trigger retroactive acceptance demands. Explicitly accept
+only records receipt, even when sent by the target. Assignments acknowledged
+or delivered by an older Gitmoot, including during rollback, show as pending
+without explicit acceptance but do not trigger retroactive demands. Explicitly accept
 ongoing work to start progress tracking. If accepted, continue only
 the unfinished part; do not acknowledge again or dispatch a duplicate.
 Delivery and acknowledgment are not progress. Reply with evidence such as
@@ -946,8 +946,11 @@ gitmoot message handoff cancel <id>
 - Authority is enforced by the store without sender bypass: only the recipient
   can `accept`, `update`, `wait`, `blocked` or `done`; only the sender can
   `cancel`. Explicit peer responses are routed to the original sender.
-- `message handoff` is local-only and refuses hub client homes without writing
-  locally.
+- On a hub client, recipient responses go to the hub under the authenticated
+  role. Peer `send` and `cancel` still run on the hub machine. Upgrade clients
+  before the hub so recipients can respond when the hub starts issuing reminders.
+  An older hub can still send ordinary notifications but cannot record handoff
+  responses. A failed remote response is never saved as a local acceptance.
 
 ### One mail to many seats
 

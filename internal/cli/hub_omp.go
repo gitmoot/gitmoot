@@ -22,15 +22,6 @@ import (
 // omp-client:<machine>.
 const hubOMPReceiptPrefix = "omp-client:"
 
-// hubOMPClaimRequest is the JSON body of POST /v1/notifications/omp/claim.
-// Idle is true only when the remote client verified its local omp agent is
-// idle; busy or older blind clients omit it and do not receive handoff
-// follow-up reminders.
-type hubOMPClaimRequest struct {
-	MaxAgeSeconds int64 `json:"max_age_seconds"`
-	Idle          bool  `json:"idle,omitempty"`
-}
-
 // hubOMPClaimed is one claimed row as the client receives it. Attempt names
 // this delivery attempt; finish must echo it, so an outcome from an older
 // attempt can never change a newer one.
@@ -104,7 +95,7 @@ func hubOMPClaimBatches(candidates []inboxCandidate, routine routineWakePolicy) 
 // add-on socket, so the client on that machine does what the daemon does for
 // a local omp seat: claim, notify the add-on, report the outcome.
 //
-//	POST /v1/notifications/omp/claim                      pending -> attempted
+//	POST /v1/notifications/omp/claim[?idle=1]             pending -> attempted
 //	POST /v1/notifications/omp/finish {"id","attempt","outcome","reason"}
 //
 // The claim is one transaction for the whole batch: either every selected
@@ -121,16 +112,22 @@ func registerHubOMPEndpoints(handle func(string, hubHandler), store *db.Store) {
 	handle("POST /v1/notifications/omp/claim", func(ctx context.Context, caller hub.Caller, org config.OrgConfig, r *http.Request) (int, any, error) {
 		// max_age_seconds > 0 retires mail that has waited longer than that
 		// instead of delivering it as new work (#2725); a client that sends
-		// none (0) gets every waiting notification, as before. idle=true opts
-		// into handoff follow-up reminders only when the remote omp agent is
-		// idle; busy or older blind clients leave idle=false.
-		var input hubOMPClaimRequest
+		// none (0) gets every waiting notification, as before. ?idle=1 (or
+		// ?idle=true) opts into handoff follow-up reminders only when the
+		// remote omp agent is verified idle; busy or older blind clients omit
+		// it, and keeping the JSON body unchanged preserves compatibility with
+		// older hubs that reject unknown body fields.
+		var input struct {
+			MaxAgeSeconds int64 `json:"max_age_seconds"`
+		}
 		if err := decodeHubBody(r, &input); err != nil {
 			return http.StatusBadRequest, nil, err
 		}
 		if input.MaxAgeSeconds < 0 {
 			return http.StatusBadRequest, nil, errors.New("max_age_seconds must not be negative")
 		}
+		idleParam := strings.TrimSpace(r.URL.Query().Get("idle"))
+		idle := idleParam == "1" || strings.EqualFold(idleParam, "true")
 		now := turnHookNow()
 		// Attribution first: claimed rows leave pending and cannot be put back.
 		if err := store.RecordHubMailClaim(ctx, caller.Machine.ID, caller.Role, now.UTC()); err != nil {
@@ -140,7 +137,7 @@ func registerHubOMPEndpoints(handle func(string, hubHandler), store *db.Store) {
 		// A remote omp seat's claim is its wake, so routine mail to a
 		// coordinator waits here exactly as the daemon holds it (#3239).
 		routine := newRoutineWakePolicy(org, caller.Role)
-		candidates, more, err := eligibleInboxRows(ctx, store, caller.Role, false, input.Idle, routine, now, &warnings)
+		candidates, more, err := eligibleInboxRows(ctx, store, caller.Role, false, idle, routine, now, &warnings)
 		if err != nil {
 			return http.StatusInternalServerError, nil, fmt.Errorf("list pending notifications: %w", err)
 		}

@@ -5,8 +5,12 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
+	"net/http"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,6 +19,9 @@ import (
 
 	"github.com/gitmoot/gitmoot/internal/cockpit"
 	"github.com/gitmoot/gitmoot/internal/config"
+	"github.com/gitmoot/gitmoot/internal/db/dbtest"
+	"github.com/gitmoot/gitmoot/internal/hub"
+	"github.com/gitmoot/gitmoot/internal/org"
 )
 
 // clientTestHome registers machine NAME for role on the hub home and returns a
@@ -103,20 +110,16 @@ func TestClientHomeRefusesLocalOnlyCommands(t *testing.T) {
 }
 
 type fakeClientNotifier struct {
-	found     bool
-	idle      bool
-	delivered bool
-	deferred  string
-	prompts   []string
-	notices   []cockpit.Notification
-}
-
-func (f *fakeClientNotifier) AgentIdle(context.Context, string) bool {
-	return f.idle
+	found      bool
+	hibernated bool
+	delivered  bool
+	deferred   string
+	prompts    []string
+	notices    []cockpit.Notification
 }
 
 func (f *fakeClientNotifier) ResolveNotificationTarget(context.Context, string) (cockpit.NotificationTarget, bool) {
-	return cockpit.NotificationTarget{Kind: "omp"}, f.found
+	return cockpit.NotificationTarget{Kind: "omp", Hibernated: f.hibernated}, f.found
 }
 
 func (f *fakeClientNotifier) AgentNotify(_ context.Context, _ cockpit.NotificationTarget, notice cockpit.Notification) (bool, bool, error) {
@@ -132,6 +135,7 @@ func (f *fakeClientNotifier) AgentNotify(_ context.Context, _ cockpit.Notificati
 // outcome the add-on gave: refused goes back to pending, admitted is
 // delivered with this machine's receipt.
 func TestClientDeliverOnceReportsTheAddOnsOutcome(t *testing.T) {
+	withOrgProvider(t, nil)
 	hubHome := messageTestHome(t)
 	first := sendTestMessage(t, hubHome, "gm-omp-nag", "deimos", "Check the release.")
 	clientHome, _ := clientTestHome(t, hubHome, "mac", "deimos", "mac-studio")
@@ -253,6 +257,7 @@ func TestClientWhoamiReportsCertificateRoleAndAllow(t *testing.T) {
 // to the agent; a recent one is delivered; with --max-age 0 every waiting one
 // is delivered (#2725: the Mac Studio's loop restarted after 16h down).
 func TestClientDeliverRetiresMailOlderThanMaxAge(t *testing.T) {
+	withOrgProvider(t, nil)
 	hubHome := messageTestHome(t)
 	old := sendTestMessage(t, hubHome, "gm-omp-nag", "deimos", "Two days old: run the cleanup.")
 	recent := sendTestMessage(t, hubHome, "jarvis", "deimos", "Five minutes old: please look.")
@@ -323,6 +328,7 @@ func backdateWake(t *testing.T, home, role string, message int64, age time.Durat
 }
 
 func TestClientDeliverOnceHandoffIdleVsBusy(t *testing.T) {
+	t.Setenv("GITMOOT_ORG_ROLE", "")
 	hubHome := messageTestHome(t)
 	_, reminder := queueTestHandoffReminder(t, hubHome, "jarvis", "deimos", "Check remote build.")
 	clientHome, _ := clientTestHome(t, hubHome, "mac", "deimos", "mac-studio")
@@ -333,25 +339,181 @@ func TestClientDeliverOnceHandoffIdleVsBusy(t *testing.T) {
 	defer client.Close()
 	var out bytes.Buffer
 
-	busy := &fakeClientNotifier{found: true, idle: false, delivered: true}
-	if err := clientDeliverOnce(context.Background(), client, busy, cfg, defaultClientMaxAge, &out); err != nil {
-		t.Fatal(err)
-	}
-	if len(busy.prompts) != 0 {
-		t.Fatalf("busy client delivered handoff reminder: %+v", busy.prompts)
-	}
-	if got := turnHookWakeReceipts(t, hubHome, "deimos")[fmt.Sprint(reminder)]; !strings.HasPrefix(got, "pending|") {
-		t.Fatalf("after busy pass: %q, want pending", got)
+	originalProvider := newOrgProvider
+	t.Cleanup(func() { newOrgProvider = originalProvider })
+	var probedRoles []config.OrgRole
+	setProvider := func(provider org.Provider) {
+		probedRoles = nil
+		newOrgProvider = func(roles []config.OrgRole) org.Provider {
+			probedRoles = append([]config.OrgRole(nil), roles...)
+			return provider
+		}
 	}
 
-	idle := &fakeClientNotifier{found: true, idle: true, delivered: true}
+	// Missing target fails closed before probing provider.
+	setProvider(orgFixtureProvider{snapshot: org.Snapshot{States: map[string]org.RoleLiveState{"client": {State: org.StateIdle}}}})
+	missing := &fakeClientNotifier{found: false, delivered: true}
+	if err := clientDeliverOnce(context.Background(), client, missing, cfg, defaultClientMaxAge, &out); err != nil {
+		t.Fatal(err)
+	}
+	if len(probedRoles) != 0 || len(missing.prompts) != 0 {
+		t.Fatalf("missing target probed=%+v prompts=%+v, want none", probedRoles, missing.prompts)
+	}
+	if got := turnHookWakeReceipts(t, hubHome, "deimos")[fmt.Sprint(reminder)]; !strings.HasPrefix(got, "pending|") {
+		t.Fatalf("after missing-target pass: %q, want pending", got)
+	}
+
+	// Hibernated target fails closed before probing provider.
+	setProvider(orgFixtureProvider{snapshot: org.Snapshot{States: map[string]org.RoleLiveState{"client": {State: org.StateIdle}}}})
+	hibernated := &fakeClientNotifier{found: true, hibernated: true, delivered: true}
+	if err := clientDeliverOnce(context.Background(), client, hibernated, cfg, defaultClientMaxAge, &out); err != nil {
+		t.Fatal(err)
+	}
+	if len(probedRoles) != 0 || len(hibernated.prompts) != 0 {
+		t.Fatalf("hibernated target probed=%+v prompts=%+v, want none", probedRoles, hibernated.prompts)
+	}
+	if got := turnHookWakeReceipts(t, hubHome, "deimos")[fmt.Sprint(reminder)]; !strings.HasPrefix(got, "pending|") {
+		t.Fatalf("after hibernated pass: %q, want pending", got)
+	}
+
+	// Provider error, unknown state and busy state all fail closed.
+	for _, tc := range []struct {
+		name     string
+		provider org.Provider
+	}{
+		{name: "error", provider: orgFixtureProvider{err: errors.New("herdr unavailable")}},
+		{name: "unknown", provider: orgFixtureProvider{snapshot: org.Snapshot{States: map[string]org.RoleLiveState{"client": {State: org.StateUnknown}}}}},
+		{name: "busy", provider: orgFixtureProvider{snapshot: org.Snapshot{States: map[string]org.RoleLiveState{"client": {State: org.StateWorking}}}}},
+	} {
+		setProvider(tc.provider)
+		notifier := &fakeClientNotifier{found: true, delivered: true}
+		if err := clientDeliverOnce(context.Background(), client, notifier, cfg, defaultClientMaxAge, &out); err != nil {
+			t.Fatalf("%s pass: %v", tc.name, err)
+		}
+		if len(probedRoles) != 1 || probedRoles[0].Name != "client" || probedRoles[0].Pane != "agent:mac-studio" {
+			t.Fatalf("%s pass probed roles = %+v", tc.name, probedRoles)
+		}
+		if len(notifier.prompts) != 0 {
+			t.Fatalf("%s client delivered handoff reminder: %+v", tc.name, notifier.prompts)
+		}
+		if got := turnHookWakeReceipts(t, hubHome, "deimos")[fmt.Sprint(reminder)]; !strings.HasPrefix(got, "pending|") {
+			t.Fatalf("after %s pass: %q, want pending", tc.name, got)
+		}
+	}
+
+	// Verified idle probes the real org provider and delivers the reminder.
+	setProvider(orgFixtureProvider{snapshot: org.Snapshot{States: map[string]org.RoleLiveState{"client": {State: org.StateIdle}}}})
+	idle := &fakeClientNotifier{found: true, delivered: true}
 	if err := clientDeliverOnce(context.Background(), client, idle, cfg, defaultClientMaxAge, &out); err != nil {
 		t.Fatal(err)
+	}
+	if len(probedRoles) != 1 || probedRoles[0].Name != "client" || probedRoles[0].Pane != "agent:mac-studio" {
+		t.Fatalf("idle pass probed roles = %+v", probedRoles)
 	}
 	if len(idle.notices) != 1 || !idle.notices[0].IdleOnly || !strings.Contains(idle.notices[0].Prompt, fmt.Sprintf("gitmoot message show %d", reminder)) {
 		t.Fatalf("idle client notices = %+v, want 1 IdleOnly notice for %d", idle.notices, reminder)
 	}
 	if got := turnHookWakeReceipts(t, hubHome, "deimos")[fmt.Sprint(reminder)]; got != "delivered|omp-client:mac" {
 		t.Fatalf("after idle delivery: %q", got)
+	}
+}
+
+// An upgraded client whose local omp agent is verified idle still receives
+// ordinary mail from an older hub whose claim endpoint rejects unknown JSON
+// body fields and ignores query parameters.
+func TestClientDeliverOnceIdleClientWorksWithLegacyStrictHub(t *testing.T) {
+	t.Setenv("GITMOOT_ORG_ROLE", "")
+	hubHome := messageTestHome(t)
+	ordinary := sendTestMessage(t, hubHome, "gm-omp-nag", "deimos", "Ordinary mail from legacy hub.")
+	_, reminder := queueTestHandoffReminder(t, hubHome, "jarvis", "deimos", "Handoff reminder.")
+
+	certs := filepath.Join(t.TempDir(), "certs")
+	if code, _, diag := hubCLI(t, hubHome, "machine", "add", "mac", "--role", "deimos", "--out", certs); code != 0 {
+		t.Fatalf("machine add exit=%d: %s", code, diag)
+	}
+
+	paths := config.PathsForHome(hubHome)
+	authority, err := hub.LoadOrCreateAuthority(hub.Dir(paths.Home))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := dbtest.Open(t, paths.Database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	api := hubAPI(hubHome, paths, store)
+	var seenQuery string
+	legacyStrict := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/v1/notifications/omp/claim" {
+			raw, readErr := io.ReadAll(r.Body)
+			if readErr != nil {
+				hub.WriteError(w, http.StatusBadRequest, readErr.Error())
+				return
+			}
+			var body struct {
+				MaxAgeSeconds int64 `json:"max_age_seconds"`
+			}
+			dec := json.NewDecoder(bytes.NewReader(raw))
+			dec.DisallowUnknownFields()
+			if decErr := dec.Decode(&body); decErr != nil {
+				hub.WriteError(w, http.StatusBadRequest, fmt.Sprintf("request body: %v", decErr))
+				return
+			}
+			seenQuery = r.URL.RawQuery
+			r2 := r.Clone(r.Context())
+			r2.URL.RawQuery = ""
+			r2.Body = io.NopCloser(bytes.NewReader(raw))
+			api.ServeHTTP(w, r2)
+			return
+		}
+		api.ServeHTTP(w, r)
+	})
+	handler := hub.Authenticate(store.ActiveHubMachineByFingerprint, time.Now,
+		[]netip.Prefix{netip.MustParsePrefix("127.0.0.0/8")},
+		hubAllow(config.HubConfig{Allow: config.HubGroups}, legacyStrict))
+	server, err := hub.Serve(listener, authority, []string{"127.0.0.1"}, handler)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(server.Close)
+
+	clientHome := t.TempDir()
+	clientPaths := config.PathsForHome(clientHome)
+	if err := os.MkdirAll(filepath.Dir(clientPaths.ConfigFile), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cfgBody := fmt.Sprintf("[client]\nhub = %q\ncerts = %q\nname = %q\nagent = %q\n", "https://"+server.Addr().String(), certs, "mac", "mac-studio")
+	if err := os.WriteFile(clientPaths.ConfigFile, []byte(cfgBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	client, cfg, ok, err := hubClientFor(clientHome)
+	if err != nil || !ok {
+		t.Fatalf("hub client: ok=%t %v", ok, err)
+	}
+	defer client.Close()
+
+	withOrgProvider(t, orgFixtureProvider{snapshot: org.Snapshot{States: map[string]org.RoleLiveState{"client": {State: org.StateIdle}}}})
+	var out bytes.Buffer
+	notifier := &fakeClientNotifier{found: true, delivered: true}
+	if err := clientDeliverOnce(context.Background(), client, notifier, cfg, defaultClientMaxAge, &out); err != nil {
+		t.Fatalf("idle client against legacy strict hub: %v", err)
+	}
+	if seenQuery != "idle=1" {
+		t.Fatalf("claim query = %q, want idle=1", seenQuery)
+	}
+	if len(notifier.prompts) != 1 || !strings.Contains(notifier.prompts[0], fmt.Sprintf("gitmoot message show %d", ordinary)) {
+		t.Fatalf("prompts = %+v, want only ordinary message %d", notifier.prompts, ordinary)
+	}
+	receipts := turnHookWakeReceipts(t, hubHome, "deimos")
+	if got := receipts[fmt.Sprint(ordinary)]; got != "delivered|omp-client:mac" {
+		t.Fatalf("ordinary mail receipt = %q, want delivered|omp-client:mac", got)
+	}
+	if got := receipts[fmt.Sprint(reminder)]; !strings.HasPrefix(got, "pending|") {
+		t.Fatalf("handoff reminder receipt = %q, want pending on legacy hub", got)
 	}
 }

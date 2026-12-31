@@ -346,6 +346,7 @@ func runHubMachineRevoke(args []string, stdout, stderr io.Writer) int {
 //	GET  /v1/messages/{id}?thread=1&before&limit show
 //	POST /v1/messages {"to","body","campaign"}   send
 //	POST /v1/messages/{id}/reply {"body"}        reply
+//	POST /v1/messages/{id}/handoff {"action",...} handoff response
 //
 // and the work endpoints in hub_work.go. home is the --home value the CLI
 // commands take; paths is its resolved form.
@@ -460,6 +461,7 @@ func hubAPI(home string, paths config.Paths, store *db.Store) http.Handler {
 		}
 		return http.StatusCreated, newMessageJSON(message), nil
 	})
+	registerHubHandoffEndpoints(handle, store)
 	registerHubWorkEndpoints(handle, home, store)
 	registerHubSeatEndpoints(handle, home, paths, store)
 	registerHubOMPEndpoints(handle, store)

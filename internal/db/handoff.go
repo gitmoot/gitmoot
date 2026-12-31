@@ -19,9 +19,24 @@ func (s *Store) CreateHandoff(ctx context.Context, input Message) (Message, erro
 	return s.createMessage(ctx, input, nil, "handoff")
 }
 
+var ErrHandoffRole = errors.New("only the recipient can accept, update or finish; only the sender can cancel")
+
+// UpdateHubHandoff commits a recipient response and its machine attribution
+// together. A replay returning an existing receipt is not a second write.
+func (s *Store) UpdateHubHandoff(ctx context.Context, machineID, id int64, by, action, text string, until time.Time) (Message, error) {
+	if machineID <= 0 || action == "cancel" {
+		return Message{}, errors.New("hub handoffs require a machine and a recipient action")
+	}
+	return s.updateHandoff(ctx, id, by, action, text, until, machineID)
+}
+
 // UpdateHandoff records recipient decisions and progress on either type of assignment.
 // Only the directive verbs can finish or cancel a directive.
 func (s *Store) UpdateHandoff(ctx context.Context, id int64, by, action, text string, until time.Time) (Message, error) {
+	return s.updateHandoff(ctx, id, by, action, text, until, 0)
+}
+
+func (s *Store) updateHandoff(ctx context.Context, id int64, by, action, text string, until time.Time, machineID int64) (Message, error) {
 	text = strings.TrimSpace(text)
 	if id <= 0 || by == "" || by == MessageSystemSender || len(text) > 16000 {
 		return Message{}, errors.New("invalid handoff update")
@@ -39,7 +54,7 @@ func (s *Store) UpdateHandoff(ctx context.Context, id int64, by, action, text st
 		return Message{}, err
 	}
 	if by != root.Recipient && action != "cancel" || action == "cancel" && by != root.Sender {
-		return Message{}, errors.New("only the recipient can accept, update or finish; only the sender can cancel")
+		return Message{}, ErrHandoffRole
 	}
 	recipient := root.Sender
 	if action == "cancel" {
@@ -90,6 +105,11 @@ func (s *Store) UpdateHandoff(ctx context.Context, id int64, by, action, text st
 	noteID, err := insertHandoffReply(ctx, tx, root.WorkflowID, msg, recipient)
 	if err != nil {
 		return Message{}, err
+	}
+	if machineID != 0 {
+		if err := insertHubWrite(ctx, tx, machineID, by, "message.handoff."+action, fmt.Sprintf("message:%d", noteID), time.Now().UTC()); err != nil {
+			return Message{}, fmt.Errorf("record hub write: %w", err)
+		}
 	}
 	// Only a deferred *acceptance* escalation is superseded by a late
 	// acceptance. Never restart an exhausted completion ladder.

@@ -816,8 +816,8 @@ func insertWorkflowNoteTx(ctx context.Context, tx *sql.Tx, note WorkflowNote) (i
 		doneTTLSeconds = note.DirectiveDoneTTLSeconds
 	}
 	res, err := tx.ExecContext(ctx, `
-INSERT INTO workflow_notes(workflow_id, author, body, repo, directive_done_ttl_seconds)
-VALUES (?, ?, ?, ?, ?)`, note.WorkflowID, note.Author, note.Body, note.Repo, doneTTLSeconds)
+INSERT INTO workflow_notes(workflow_id, author, body, repo, directive_done_ttl_seconds, explicit_handoff_protocol)
+VALUES (?, ?, ?, ?, ?, 1)`, note.WorkflowID, note.Author, note.Body, note.Repo, doneTTLSeconds)
 	if err != nil {
 		return 0, fmt.Errorf("insert workflow note: %w", err)
 	}
@@ -1373,12 +1373,14 @@ const directiveMarkerIndexTerm = `length('[org:directive-')) = '[org:directive-'
 // reads alongside the open set. It was a correlated MIN() per candidate row,
 // which is why the LIST half measured 21.16s against the COUNT half's 16.96s.
 // Its arms carry the markers index's partial predicate for the same reason.
+// A single receipt from the old protocol (even during rollback) preserves
+// the legacy exemption until the recipient explicitly takes ownership.
 const directiveAckMarkersCTE = `acks AS MATERIALIZED (
-	SELECT wid, target, MIN(created_at) AS acked_at FROM (
+	SELECT wid, target, MIN(created_at) AS acked_at, MIN(explicit_handoff_protocol) AS protocol FROM (
 		SELECT a.workflow_id AS wid,
 			substr(a.body, length('[org:directive-ack id=') + 1,
 				instr(substr(a.body, length('[org:directive-ack id=') + 1), ' ') - 1) AS target,
-			a.created_at
+			a.created_at, a.explicit_handoff_protocol
 		FROM workflow_notes a
 		WHERE substr(a.body, 1, ` + directiveMarkerIndexTerm + `
 			AND substr(a.body, 1, length('[org:directive-ack id=')) = '[org:directive-ack id='
@@ -1387,7 +1389,7 @@ const directiveAckMarkersCTE = `acks AS MATERIALIZED (
 		SELECT a.workflow_id,
 			substr(a.body, length('[org:directive-delivered id=') + 1,
 				instr(substr(a.body, length('[org:directive-delivered id=') + 1), ' ') - 1),
-			a.created_at
+			a.created_at, a.explicit_handoff_protocol
 		FROM workflow_notes a
 		WHERE substr(a.body, 1, ` + directiveMarkerIndexTerm + `
 			AND substr(a.body, 1, length('[org:directive-delivered id=')) = '[org:directive-delivered id='
@@ -1427,7 +1429,7 @@ SELECT d.id, d.workflow_id, d.author, d.body, d.repo, d.created_at,
 	d.directive_nudge_count, d.directive_last_nudged_at, d.directive_done_ttl_seconds,
 	d.directive_done_nudge_count, d.directive_exhausted_at, d.directive_sender_notified_at,
 	COALESCE(a.acked_at, ''),
-	COALESCE(unixepoch(a.acked_at) < (SELECT unixepoch(applied_at) FROM schema_migrations WHERE version=206), 0)
+	COALESCE(a.protocol = 0, 0)
 FROM workflow_notes d
 LEFT JOIN acks a ON a.wid = d.workflow_id AND a.target = CAST(d.id AS TEXT)
 WHERE substr(d.body, 1, length('[org:directive ')) = '[org:directive '

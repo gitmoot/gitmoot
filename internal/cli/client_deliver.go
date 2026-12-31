@@ -27,10 +27,6 @@ type clientNotifier interface {
 	AgentNotify(ctx context.Context, target cockpit.NotificationTarget, notice cockpit.Notification) (delivered bool, uncertain bool, err error)
 }
 
-type clientIdleChecker interface {
-	AgentIdle(ctx context.Context, binding string) bool
-}
-
 const (
 	clientDeliverNotifyTimeout    = 15 * time.Second
 	clientDeliverIdleProbeTimeout = 5 * time.Second
@@ -134,9 +130,6 @@ func clientAgentIdle(ctx context.Context, notifier clientNotifier, role, agent s
 		return false
 	}
 	binding := "agent:" + agent
-	if checker, ok := notifier.(clientIdleChecker); ok {
-		return checker.AgentIdle(ctx, binding)
-	}
 	target, found := notifier.ResolveNotificationTarget(ctx, binding)
 	if !found || target.Hibernated {
 		return false
@@ -168,8 +161,12 @@ func clientDeliverOnce(ctx context.Context, client *hubclient.Client, notifier c
 		Claimed []hubOMPClaimed `json:"claimed"`
 		Retired int64           `json:"retired"`
 	}
-	if err := client.Do(ctx, http.MethodPost, "/v1/notifications/omp/claim", role,
-		hubOMPClaimRequest{MaxAgeSeconds: int64(maxAge / time.Second), Idle: idle}, &claim); err != nil {
+	claimPath := "/v1/notifications/omp/claim"
+	if idle {
+		claimPath += "?idle=1"
+	}
+	if err := client.Do(ctx, http.MethodPost, claimPath, role,
+		map[string]int64{"max_age_seconds": int64(maxAge / time.Second)}, &claim); err != nil {
 		return err
 	}
 	if claim.Retired > 0 {

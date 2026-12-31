@@ -425,10 +425,10 @@ func TestHandoffNoRetroactiveAcceptanceDemands(t *testing.T) {
 		if kind == "delivered" {
 			body = workflow.FormatOrgDirectiveDeliveredNote(d.ID, "worker")
 		}
-		if ok, err := s.InsertOrgDirectiveReceipt(ctx, db.WorkflowNote{Author: "worker", Body: body}, d.ID, kind); err != nil || !ok {
-			t.Fatalf("%s: %v %v", kind, ok, err)
-		}
-		if err := s.ExecForTest(ctx, `UPDATE workflow_notes SET created_at='2024-01-02 00:00:00' WHERE id=? OR body=?`, d.ID, body); err != nil {
+		// During rollback the previous binary still uses its original column
+		// list. A receipt then is newer than the upgrade, but still legacy.
+		if err := s.ExecForTest(ctx, `INSERT INTO workflow_notes(workflow_id, author, body, repo, directive_done_ttl_seconds)
+			VALUES (?, 'worker', ?, '', -1)`, d.WorkflowID, body); err != nil {
 			t.Fatal(err)
 		}
 		sweepDirectives(t, s, sink, cfg, now.Add(24*time.Hour))

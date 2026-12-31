@@ -1197,14 +1197,14 @@ Usage:
   gitmoot message handoff wait ID "TEXT" --until RFC3339 [--role ROLE] [--json] [--home DIR]
   gitmoot message handoff blocked ID "TEXT" [--until RFC3339] [--role ROLE] [--json] [--home DIR]
 
-Handoffs record explicit tracked peer handoffs and status updates on a local home.
+Handoffs record explicit tracked peer handoffs and status updates.
 Ordinary `message send` and `message reply` remain untracked conversation.
 `done` and `cancel` apply to peer handoffs only. `accept` takes ownership. Other responses
 apply to both. `blocked` or `refused` is not acceptance. `wait` requires `--until RFC3339`.
 Only the recipient may accept, update, wait, block or complete; only the sender may cancel.
 Flags follow positional arguments. -h, -help or --help anywhere prints usage and saves nothing.
 Text that is a single flag-like word, such as --help or -x, is refused.
-This command runs on the local home only; hub client homes are refused without local writes.
+Recipient responses (`accept`, `refused`, `done`, `update`, `wait`, `blocked`) route through the hub on a client home; `send` and `cancel` run on the local home only.
 ```
 
 ## gitmoot message inbox

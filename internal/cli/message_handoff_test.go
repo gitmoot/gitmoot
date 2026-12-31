@@ -183,20 +183,30 @@ role = "worker-a"
 		t.Fatal(err)
 	}
 
-	commands := [][]string{
+	localOnly := [][]string{
 		{"message", "handoff", "send", "worker-b", "handoff text", "--role", "worker-a", "--home", home},
-		{"message", "handoff", "accept", "1", "--role", "worker-b", "--home", home},
-		{"message", "handoff", "done", "1", "--role", "worker-b", "--home", home},
 		{"message", "handoff", "cancel", "1", "--role", "worker-a", "--home", home},
-		{"message", "handoff", "update", "1", "working", "--role", "worker-b", "--home", home},
-		{"message", "handoff", "wait", "1", "waiting", "--until", "2027-01-02T15:04:05Z", "--role", "worker-b", "--home", home},
-		{"message", "handoff", "blocked", "1", "blocked", "--role", "worker-b", "--home", home},
 	}
-	for _, cmd := range commands {
+	for _, cmd := range localOnly {
 		var out, diag bytes.Buffer
 		code := Run(cmd, &out, &diag)
 		if code != 1 || !strings.Contains(diag.String(), errHubClientHome.Error()) {
 			t.Fatalf("%v: exit=%d stderr=%q, want 1 with hub client refusal", cmd, code, diag.String())
+		}
+	}
+	routed := [][]string{
+		{"message", "handoff", "accept", "1", "--role", "worker-b", "--home", home},
+		{"message", "handoff", "refused", "1", "outside scope", "--role", "worker-b", "--home", home},
+		{"message", "handoff", "done", "1", "--role", "worker-b", "--home", home},
+		{"message", "handoff", "update", "1", "working", "--role", "worker-b", "--home", home},
+		{"message", "handoff", "wait", "1", "waiting", "--until", "2027-01-02T15:04:05Z", "--role", "worker-b", "--home", home},
+		{"message", "handoff", "blocked", "1", "blocked", "--role", "worker-b", "--home", home},
+	}
+	for _, cmd := range routed {
+		var out, diag bytes.Buffer
+		code := Run(cmd, &out, &diag)
+		if code != 1 || !strings.Contains(diag.String(), "hub client:") {
+			t.Fatalf("%v: exit=%d stderr=%q, want 1 from hub client routing", cmd, code, diag.String())
 		}
 	}
 	for _, forbidden := range []string{paths.Database, paths.Logs, paths.Workspaces, paths.Evals, paths.ArtifactBlobs} {

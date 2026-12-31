@@ -3872,6 +3872,11 @@ CREATE INDEX idx_jobs_board_reviews ON jobs(lower(repo), pull_request, created_a
 	`
 CREATE INDEX idx_messages_handoff_roots ON messages(id) WHERE kind='handoff' AND historical=0;
 	`,
+	// #3516: old binaries omit this column, including during a rollback.
+	// Their existing and future receipts must not start acceptance reminders.
+	`
+ALTER TABLE workflow_notes ADD COLUMN explicit_handoff_protocol INTEGER NOT NULL DEFAULT 0;
+	`,
 }
 
 // idxWakeOutboxOpenTerm2913 is the WHERE of the partial idx_wake_outbox_open
