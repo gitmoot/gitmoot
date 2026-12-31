@@ -17,6 +17,7 @@ import (
 	"github.com/gitmoot/gitmoot/internal/db"
 	"github.com/gitmoot/gitmoot/internal/db/dbtest"
 	"github.com/gitmoot/gitmoot/internal/events"
+	"github.com/gitmoot/gitmoot/internal/org"
 	"github.com/gitmoot/gitmoot/internal/workflow"
 )
 
@@ -350,6 +351,156 @@ pane="w1:p4"
 	}
 	if len(unowned) != 1 || !strings.Contains(unowned[0], "deimos, jarvis") || !strings.Contains(unowned[0], "acme/docus") {
 		t.Fatalf("unowned records = %q, want exactly one naming the tied roles and repo", unowned)
+	}
+}
+
+func TestTiedRepoNotificationRecipient(t *testing.T) {
+	const registry = `
+[org.roles."owner"]
+scope=["*"]
+[org.roles."app"]
+parent="owner"
+scope=["acme/widget","acme/widget-plus"]
+pane="w1:p1"
+merge_rule="self"
+[org.roles."sender"]
+parent="owner"
+scope=["acme/widget","acme/widget-plus"]
+merge_rule="none"
+[org.roles."other"]
+parent="owner"
+scope=["acme/other"]
+pane="w1:p2"
+[org.roles."audit"]
+parent="owner"
+scope=["oversight/*"]
+pane="w1:p3"
+`
+	const mapping = `
+[org.notification_recipients]
+"Acme/Widget" = "app"
+`
+	const repo = "acme/widget"
+	for _, tc := range []struct {
+		name, table, repo, cause, target, recorded, archive, want string
+		multiple, wrongRepo, noJob                                bool
+	}{
+		{name: "blocked job", table: mapping, want: "app,audit"},
+		{name: "poll merge guard", table: mapping, cause: "merge_guard", noJob: true, want: "app,audit"},
+		{name: "merge guard recorded", table: mapping, cause: "merge_guard", recorded: "other", want: "audit,other"},
+		{name: "merge guard other job", table: mapping, cause: "merge_guard", wrongRepo: true, want: "audit"},
+		{name: "missing job", table: mapping, noJob: true, want: "audit"},
+		{name: "enterprise owner alongside", table: mapping + `"alice_acme/tool" = "other"`, want: "app,audit"},
+		{name: "stalled", table: mapping, cause: prStallCause, want: "app,audit"},
+		{name: "checkout", table: mapping, cause: repoCheckoutMissingCause, want: "app,audit"},
+		{name: "verdict", table: mapping, cause: events.EventCauseReviewVerdict, want: "app,audit"},
+		{name: "requester retained by engine", table: mapping, cause: events.EventCauseReviewVerdict, recorded: "other", want: "audit"},
+		{name: "explicit", table: mapping, target: "other", want: "audit,other"},
+		{name: "multiple targets", table: mapping, multiple: true, want: "audit,other"},
+		{name: "recorded", table: mapping, recorded: "other", want: "audit,other"},
+		{name: "other job", table: mapping, wrongRepo: true, want: "audit"},
+		{name: "other review", table: mapping, cause: events.EventCauseReviewVerdict, wrongRepo: true, want: "audit"},
+		{name: "no table", want: "audit"},
+		{name: "different tie", table: mapping, repo: "acme/widget-plus", want: "audit"},
+		{name: "outside tie", table: strings.Replace(mapping, `"app"`, `"other"`, 1), want: "audit"},
+		{name: "unknown", table: strings.Replace(mapping, `"app"`, `"absent"`, 1), want: "audit"},
+		{name: "invalid wildcard", table: strings.Replace(mapping, "Widget", "*", 1), want: "audit"},
+		{name: "duplicate", table: mapping + `"acme/widget" = "sender"`, want: "audit"},
+		{name: "archived choice", table: mapping, archive: "app", want: "audit,sender"},
+		{name: "unique ignores stale choice", table: strings.Replace(mapping, `"app"`, `"sender"`, 1), archive: "sender", want: "app,audit"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			home := t.TempDir()
+			paths := config.PathsForHome(home)
+			store, err := dbtest.Open(t, paths.Database)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.Close()
+			if err := os.WriteFile(paths.ConfigFile, []byte(registry+tc.table), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := config.LoadOrg(paths)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.archive != "" {
+				if err := store.UpsertOrgRoleArchived(ctx, db.OrgRoleArchived{
+					Role: tc.archive, ArchivedAt: "2026-08-31T00:00:00Z",
+					ArchivedBy: "herdr-app", ObservedAt: "2026-08-31T00:00:00Z",
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			event := events.Event{Type: events.EventJobBlocked, Repo: firstNonEmpty(tc.repo, repo), JobID: "notice",
+				Cause: tc.cause, WakeTargetRole: tc.target, Detail: "needs attention"}
+			if tc.multiple {
+				event.WakeTargetRoles = []string{"other", "audit"}
+			}
+			switch tc.cause {
+			case repoCheckoutMissingCause:
+				event.Type = events.EventJobNeedsAttention
+			case events.EventCauseReviewVerdict:
+				event.Type, event.PullRequest, event.ReviewDecision = events.EventJobFinished, 7, "changes_requested"
+			}
+			if tc.noJob {
+				event.JobID = "task-7"
+			} else {
+				jobRepo := event.Repo
+				if tc.wrongRepo {
+					jobRepo = "acme/other"
+				}
+				if err := store.CreateJob(ctx, db.Job{ID: event.JobID, Agent: "reviewer", Type: "review", State: string(workflow.JobSucceeded),
+					Payload: mustJobPayload(t, workflow.JobPayload{Repo: jobRepo, PullRequest: event.PullRequest, ActingOrgRole: tc.recorded}),
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, role := range []string{"app", "other", "audit"} {
+				scope := db.EventRuleScopeAddressed
+				if role == "audit" {
+					scope = db.EventRuleScopeObserver
+				}
+				if err := store.AddEventRule(ctx, db.EventRule{ID: role, OnKind: classifyEventRuleKinds(event)[0], WakeRole: role, Scope: scope, Enabled: true}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			(&eventRuleSink{store: store, home: home}).Emit(ctx, event)
+			if got := strings.Join(pendingWakeTargetRoles(t, store), ","); got != tc.want {
+				t.Fatalf("durable recipients = %q, want %q", got, tc.want)
+			}
+			if tc.name == "blocked job" {
+				msg, err := sendMessage(ctx, store, cfg, "sender", "app", "explicit notice", "", messageMarks{urgent: true}, nil)
+				if err != nil || msg.Sender != "sender" || msg.Recipient != "app" {
+					t.Fatalf("explicit sender route changed: %q → %q, err=%v", msg.Sender, msg.Recipient, err)
+				}
+				options := orgSeatRoleOptions{ActingRole: "sender", Scope: []string{repo}, ScopeSet: true, MergeRule: "none"}
+				if _, _, err := orgSeatDesiredRole(cfg, org.Snapshot{}, "child", "", "", options); err != nil {
+					t.Fatalf("sender lost its existing scope: %v", err)
+				}
+				options.MergeRule = "self"
+				if _, _, err := orgSeatDesiredRole(cfg, org.Snapshot{}, "child", "", "", options); err == nil {
+					t.Fatal("sender gained merge delegation")
+				}
+				options.MergeRule, options.Scope = "none", []string{"acme/other"}
+				if _, _, err := orgSeatDesiredRole(cfg, org.Snapshot{}, "child", "", "", options); err == nil {
+					t.Fatal("sender gained cross-repository delegation")
+				}
+				if got := unownedReposWarning(ctx, store, cfg, time.Now()); !strings.Contains(got, "acme/widget (tied: app, sender; notices: app)") {
+					t.Fatalf("status lost the distinction between authority and notification: %s", got)
+				}
+			}
+			if tc.archive == "" {
+				roster := loadOrgRoster(ctx, store, cfg)
+				if _, owned := repoOrgOwner(roster, cfg, repo); owned || prDismissAllowed(ctx, store, cfg, true, "app", "", repo) {
+					t.Fatal("notification preference granted ownership or dismissal")
+				}
+				if prDismissAllowed(ctx, store, cfg, true, "sender", "", repo) || !prDismissAllowed(ctx, store, cfg, true, "app", "app", repo) {
+					t.Fatal("sender gained dismissal or attributed owner lost it")
+				}
+			}
+		})
 	}
 }
 

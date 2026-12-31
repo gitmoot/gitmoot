@@ -20,21 +20,23 @@ const (
 // unownedRepo is a repo with recent jobs and no single org owner. Tied names
 // the roles that match it equally; empty Tied means no role matches at all.
 type unownedRepo struct {
-	Repo string
-	Tied []string
+	Repo      string
+	Tied      []string
+	Recipient string
 }
 
 func (r unownedRepo) String() string {
 	if len(r.Tied) > 1 {
+		if r.Recipient != "" {
+			return fmt.Sprintf("%s (tied: %s; notices: %s)", r.Repo, strings.Join(r.Tied, ", "), r.Recipient)
+		}
 		return fmt.Sprintf("%s (tied: %s)", r.Repo, strings.Join(r.Tied, ", "))
 	}
 	return r.Repo + " (no role)"
 }
 
 // findUnownedRepos lists repos with jobs since the cutoff that resolve to no
-// single owner. It uses the same resolver as blocked and verdict routing, so a
-// repo listed here is exactly one whose role-less notices reach no owner
-// (#2363). Listing a repo never assigns it.
+// single owner. A notice destination is shown separately from ownership.
 func findUnownedRepos(ctx context.Context, store *db.Store, cfg config.OrgConfig, since time.Time) ([]unownedRepo, error) {
 	repos, err := store.ListJobReposSince(ctx, since)
 	if err != nil {
@@ -45,7 +47,7 @@ func findUnownedRepos(ctx context.Context, store *db.Store, cfg config.OrgConfig
 	for _, repo := range repos {
 		resolution := resolveRepoOrgOwner(roster, cfg, repo)
 		if resolution.Owner == "" {
-			unowned = append(unowned, unownedRepo{Repo: repo, Tied: resolution.Tied})
+			unowned = append(unowned, unownedRepo{Repo: repo, Tied: resolution.Tied, Recipient: repoNoticeRecipient(cfg, repo, resolution)})
 		}
 	}
 	return unowned, nil
@@ -58,6 +60,8 @@ func formatUnownedRepos(unowned []unownedRepo) string {
 	}
 	return strings.Join(parts, ", ")
 }
+
+const unownedRepoAdvice = "Add unclaimed repos to the owning seat's scope. For ties, [org.notification_recipients] can route unnamed notices without changing ownership."
 
 // unownedReposWarning is the org status line for unowned repos, or "" when
 // every recently active repo has a single owner.
@@ -72,8 +76,8 @@ func unownedReposWarning(ctx context.Context, store *db.Store, cfg config.OrgCon
 	if len(unowned) == 0 {
 		return ""
 	}
-	return fmt.Sprintf("%d repo(s) with jobs in the last 7d have no single org owner, so their role-less notices reach observers only: %s. Add each repo to its owning seat's scope.",
-		len(unowned), formatUnownedRepos(unowned))
+	return fmt.Sprintf("%d repo(s) with jobs in the last 7d have no single org owner; unnamed notices reach observers only unless a recipient is shown: %s. %s",
+		len(unowned), formatUnownedRepos(unowned), unownedRepoAdvice)
 }
 
 // orgUnownedReposDoctorCheck reports repos with recent jobs and no single org
@@ -103,7 +107,7 @@ func orgUnownedReposDoctorCheck(paths config.Paths) (doctor.Check, bool) {
 	if len(unowned) > 0 {
 		return doctor.Check{
 			Name:   orgUnownedReposDoctorCheckName,
-			Detail: "repos with recent jobs and no single org owner: " + formatUnownedRepos(unowned) + "; add each to its owning seat's scope",
+			Detail: "repos with recent jobs and no single org owner: " + formatUnownedRepos(unowned) + ". " + unownedRepoAdvice,
 		}, true
 	}
 	return doctor.Check{Name: orgUnownedReposDoctorCheckName, OK: true, Detail: "every repo with jobs in the last 7d has a single org owner"}, true

@@ -65,6 +65,8 @@ type OrgConfig struct {
 	directiveDoneTTLSet    bool
 	directiveMaxNudges     int
 	notificationStaleAfter time.Duration
+	notificationRecipients map[string]string
+	notificationError      error
 	heldWakeWatcher        string
 	wakeCoalesceWindow     time.Duration
 	wakeCoalesceWindowSet  bool
@@ -75,6 +77,45 @@ type OrgConfig struct {
 }
 
 func (c OrgConfig) Enabled() bool { return len(c.roles) > 0 }
+
+// NotificationRecipient is an opt-in preference, not an owner or a grant.
+// The caller must intersect it with the current tied claimants.
+func (c OrgConfig) NotificationRecipient(repo string) string {
+	if c.notificationError != nil {
+		return ""
+	}
+	return c.notificationRecipients[strings.ToLower(strings.TrimSpace(repo))]
+}
+
+// NotificationRepositories lists declarations for org validate. Bad routing
+// data disables the table, not the registry used by permission checks.
+func (c OrgConfig) NotificationRepositories() ([]string, error) {
+	if c.notificationError != nil {
+		return nil, c.notificationError
+	}
+	var repos []string
+	for repo := range c.notificationRecipients {
+		repos = append(repos, repo)
+	}
+	sort.Strings(repos)
+	return repos, nil
+}
+
+func (c *OrgConfig) addNotificationRecipient(line string) error {
+	key, value, ok := strings.Cut(line, "=")
+	raw, keyErr := parseOrgTOMLString(key)
+	repo, scopeErr := normalizeOrgScope(raw)
+	role, valueErr := parseOrgTOMLString(value)
+	role = strings.ToLower(role)
+	if !ok || keyErr != nil || valueErr != nil || scopeErr != nil || strings.Contains(repo, "*") || !orgrole.Valid(role) {
+		return fmt.Errorf(`[org.notification_recipients]: invalid key or role for %q; expected "owner/repo" = "role"`, strings.TrimSpace(key))
+	}
+	if _, exists := c.notificationRecipients[repo]; exists {
+		return fmt.Errorf("[org.notification_recipients]: duplicate repository %q", repo)
+	}
+	c.notificationRecipients[repo] = role
+	return nil
+}
 
 func (c OrgConfig) Enforce() string {
 	if c.enforce == "" {
@@ -299,6 +340,7 @@ func parseOrgContent(content []byte) (OrgConfig, error) {
 	cfg := OrgConfig{roles: map[string]OrgRole{}}
 	roleFields := map[string]map[string]bool{}
 	seenOrgSection := false
+	inNotifications := false
 	seenEnforce := false
 	seenRecycleAfter := false
 	seenRecycleEnforce := false
@@ -321,6 +363,7 @@ func parseOrgContent(content []byte) (OrgConfig, error) {
 			// Match the other narrowly-scoped config loaders: a typo in an
 			// unrelated section must not make an absent org policy fail closed.
 			inOrg, current = false, ""
+			inNotifications = false
 			// Fail closed ONLY for a genuinely org-shaped header — "org" as a
 			// complete token (end, a "." path separator, or a stray-space typo
 			// of [org.roles...]) — so a typo in the registry cannot silently
@@ -334,6 +377,16 @@ func parseOrgContent(content []byte) (OrgConfig, error) {
 			continue
 		}
 		if header, isHeader := sectionHeader(line); isHeader {
+			inNotifications = header == "org.notification_recipients"
+			if inNotifications {
+				inOrg, current = false, ""
+				if cfg.notificationRecipients != nil {
+					cfg.notificationError = fmt.Errorf("duplicate [org.notification_recipients] section")
+				} else {
+					cfg.notificationRecipients = make(map[string]string)
+				}
+				continue
+			}
 			name, role, ok, err := parseOrgSection(header)
 			if err != nil {
 				return OrgConfig{}, err
@@ -351,6 +404,12 @@ func parseOrgContent(content []byte) (OrgConfig, error) {
 				}
 				cfg.roles[current] = OrgRole{Name: current}
 				roleFields[current] = map[string]bool{}
+			}
+			continue
+		}
+		if inNotifications {
+			if cfg.notificationError == nil {
+				cfg.notificationError = cfg.addNotificationRecipient(line)
 			}
 			continue
 		}
