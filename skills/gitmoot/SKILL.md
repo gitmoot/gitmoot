@@ -315,7 +315,10 @@ suggested next command:
 - `no_ci_on_head`: no check ran 30 min after the head commit (conflict, draft);
 - `required_check_missing`: others ran, but a required check never reported;
 - `ci_red`: a required check has failed for 6 h. A label listed in
-  `[pr_stalled] ci_red_skip_labels` exempts a pull request;
+  `[pr_stalled] ci_red_skip_labels` exempts a pull request. On a complete
+  check list, a cancelled job no longer counts after the same check passes
+  or fails in a newer run or attempt of the same app, workflow and event.
+  A skip does not clear a cancellation;
 - `waiting_for_merge_train`: ready, and red only on checks listed in
   `[pr_stalled] merge_train_checks = ["owner/repo: check"]`, which the train
   turns green. In the digest only, no alert to the seat;

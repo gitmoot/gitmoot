@@ -581,6 +581,47 @@ func TestPRHoldWithoutRepoColumnIsHonoured(t *testing.T) {
 	}
 }
 
+func TestPRStalledSupersededCancellation(t *testing.T) {
+	const fast = `{"__typename":"CheckRun","name":"fast","status":"COMPLETED","conclusion":"SUCCESS","checkSuite":{"app":{"id":"app"},"workflowRun":{"workflow":{"id":"test"},"event":"pull_request","runNumber":12,"runAttempt":1}}}`
+	const train = `{"__typename":"CheckRun","name":"all-checks","status":"COMPLETED","conclusion":"FAILURE"}`
+	cancelled := strings.NewReplacer("SUCCESS", "CANCELLED", `"runNumber":12`, `"runNumber":10`).Replace(fast)
+	policy := config.DefaultPRStalledPolicy()
+	policy.MergeTrainChecks = []config.PRStalledTrainCheck{{Scope: "owner/repo", Check: "all-checks"}}
+	for _, tc := range []struct {
+		name, first, second, want string
+	}{
+		{"later fast passed", cancelled, fast, prStallWaitingForTrain},
+		{"reverse rollup", fast, cancelled, prStallWaitingForTrain},
+		{"later attempt passed", cancelled, strings.NewReplacer(`"runNumber":12`, `"runNumber":10`, `"runAttempt":1`, `"runAttempt":2`).Replace(fast), prStallWaitingForTrain},
+		{"same run", cancelled, strings.Replace(fast, `"runNumber":12`, `"runNumber":10`, 1), prStallCIRed},
+		{"latest cancelled", cancelled, strings.Replace(fast, `"runNumber":12`, `"runNumber":9`, 1), prStallCIRed},
+		{"other workflow", cancelled, strings.Replace(fast, `"test"`, `"lint"`, 1), prStallCIRed},
+		{"other app", cancelled, strings.Replace(fast, `"id":"app"`, `"id":"other"`, 1), prStallCIRed},
+		{"other event", cancelled, strings.Replace(fast, "pull_request", "push", 1), prStallCIRed},
+		{"unknown workflow", cancelled, strings.Replace(fast, `"test"`, `""`, 1), prStallCIRed},
+		{"skipped", cancelled, strings.Replace(fast, "SUCCESS", "SKIPPED", 1), prStallCIRed},
+		{"actual failure", strings.Replace(cancelled, "CANCELLED", "FAILURE", 1), fast, prStallCIRed},
+		{"failed replacement", cancelled, strings.Replace(fast, "SUCCESS", "FAILURE", 1), prStallCIRed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			at := stallNow.Add(-12 * time.Hour).Format(time.RFC3339)
+			body := `{"data":{"repository":{"pullRequests":{"totalCount":1,"nodes":[{"number":7,"headRefOid":"a",
+"commits":{"nodes":[{"commit":{"oid":"a","committedDate":"` + at + `","statusCheckRollup":{"contexts":{"totalCount":3,
+"nodes":[` + tc.first + `,` + train + `,` + tc.second + `]}}}}]}}]}}}}`
+			client := github.NewClientWithRunner(t.TempDir(), fixedResultRunner{result: subprocess.Result{Stdout: body}})
+			facts, err := client.OpenPullRequestFacts(context.Background(), github.Repository{Owner: "owner", Name: "repo"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			f := prStallFacts{Repo: "owner/repo", PR: facts.PullRequests[0], Level: reviewlevel.LevelBackground}
+			stall, ok := classifyStalledPR(f, policy, stallNow)
+			if !ok || stall.State != tc.want || tc.want == prStallCIRed && !strings.Contains(stall.Cause, "fast") {
+				t.Fatalf("got %+v (stalled=%v), want %s", stall, ok, tc.want)
+			}
+		})
+	}
+}
+
 // TestPRStalledNullRulesetsLeaveRequiredUnknown covers #2679 review round 2
 // P2: `rules: null` means the rulesets were not read, so a check outside the
 // classic set may still be required and its failure is ci_red.
