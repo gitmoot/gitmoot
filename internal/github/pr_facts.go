@@ -49,7 +49,10 @@ const openPullRequestFactsQuery = `query($owner: String!, $name: String!) {
           file(path: ".github/workflows") { object { ... on Tree { entries { name } } } }
           statusCheckRollup { state contexts(first: 100) { totalCount nodes {
             __typename
-            ... on CheckRun { name status conclusion startedAt completedAt }
+            ... on CheckRun {
+              name status conclusion startedAt completedAt
+              checkSuite { app { id } workflowRun { workflow { id } event runNumber runAttempt } }
+            }
             ... on StatusContext { context state createdAt }
           } } }
         } } }
@@ -162,6 +165,46 @@ type graphQLCheckContext struct {
 	Context     string `json:"context"`
 	State       string `json:"state"`
 	CreatedAt   string `json:"createdAt"`
+	CheckSuite  struct {
+		App         struct{ ID string }
+		WorkflowRun struct {
+			Workflow   struct{ ID string }
+			Event      string
+			RunNumber  int
+			RunAttempt int
+		}
+	}
+}
+
+// A rollup can include both a cancelled workflow and its replacement, in
+// either order. Only discard a cancellation with a known successor. Keep
+// actual failures, even if a different job has the same display name.
+// Unlike ListCheckRunsForRef's REST response, this rollup identifies the
+// workflow and event, so stalled alerts need not infer a retry from start time.
+func (item *graphQLCheckContext) supersededCancellation(checks []graphQLCheckContext) bool {
+	if item.Typename != "CheckRun" || item.Conclusion != "CANCELLED" {
+		return false
+	}
+	run := item.CheckSuite.WorkflowRun
+	if item.Name == "" || item.CheckSuite.App.ID == "" || run.Workflow.ID == "" ||
+		run.Event == "" || run.RunNumber <= 0 || run.RunAttempt <= 0 {
+		return false
+	}
+	for i := range checks {
+		next := &checks[i]
+		if next.Typename != "CheckRun" || next.Name != item.Name || next.CheckSuite.App != item.CheckSuite.App ||
+			next.Status != "COMPLETED" || (next.Conclusion != "SUCCESS" && next.Conclusion != "FAILURE") {
+			continue
+		}
+		later := next.CheckSuite.WorkflowRun
+		if later.Workflow != run.Workflow || later.Event != run.Event || later.RunAttempt <= 0 {
+			continue
+		}
+		if later.RunNumber > run.RunNumber || later.RunNumber == run.RunNumber && later.RunAttempt > run.RunAttempt {
+			return true
+		}
+	}
+	return false
 }
 
 type graphQLContextName struct {
@@ -359,8 +402,12 @@ func decodeOpenPullRequestFacts(body []byte) (OpenPullRequestFacts, error) {
 			}
 			if rollup := commit.StatusCheckRollup; rollup != nil && isHead {
 				facts.ChecksTruncated = rollup.Contexts.TotalCount > len(rollup.Contexts.Nodes)
-				for _, item := range rollup.Contexts.Nodes {
-					facts.Checks = append(facts.Checks, item.checkFact())
+				checks := rollup.Contexts.Nodes
+				for i := range checks {
+					if !facts.ChecksTruncated && checks[i].supersededCancellation(checks) {
+						continue
+					}
+					facts.Checks = append(facts.Checks, checks[i].checkFact())
 				}
 			}
 		}
