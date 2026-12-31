@@ -91,7 +91,6 @@ func (r ompRegistration) target() ompTarget {
 }
 
 type ompDeliverRequest struct {
-	IdleOnly           bool      `json:"idleOnly,omitempty"`
 	V                  int       `json:"v"`
 	ID                 string    `json:"id"`
 	Method             string    `json:"method"`
@@ -317,8 +316,14 @@ func ompRequestID() (string, error) {
 
 // deliverOMPNotification sends one pinned deliver request.
 func deliverOMPNotification(ctx context.Context, registration ompRegistration, notice Notification) (delivered bool, uncertain bool, err error) {
+	method := "deliver"
+	if notice.IdleOnly {
+		// Old sessions ignore unknown fields on deliver, but defer unknown
+		// methods. Never let a reminder join a turn during a rolling upgrade.
+		method = "deliver_idle"
+	}
 	return sendOMPRequest(ctx, registration, ompDeliverRequest{
-		Method: "deliver", Content: notice.Prompt, IdleOnly: notice.IdleOnly,
+		Method: method, Content: notice.Prompt,
 		MessageIDs: notice.MessageIDs, PendingDirectiveID: notice.PendingDirectiveID,
 	}, nil)
 }
@@ -375,7 +380,7 @@ func sendOMPRequest(ctx context.Context, registration ompRegistration, request o
 		return false, true, fmt.Errorf("notification receipt v=%d id=%q does not answer request %s", reply.V, reply.ID, id)
 	}
 	switch {
-	case reply.Status == "accepted" && (reply.Mode == "idle" || reply.Mode == "working" && request.Method != ompWakeIdleMethod):
+	case reply.Status == "accepted" && (reply.Mode == "idle" || reply.Mode == "working" && request.Method == "deliver"):
 		return true, false, nil
 	case reply.Status == "deferred" && reply.Reason != "":
 		return false, false, &NotificationDeferred{Reason: ompDeferralReason(reply)}

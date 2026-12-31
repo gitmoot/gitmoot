@@ -247,3 +247,6 @@ permission). A verified idle client sends `?idle=1` on
 `POST /v1/notifications/omp/claim` while keeping the legacy JSON request body
 for older hubs; blind and busy clients omit `?idle=1` and cannot claim handoff
 follow-ups.
+Install the matching OMP add-on and restart each session when safe. Until
+then, older sessions can still receive ordinary mail but defer handoff
+reminders as `invalid`. Gitmoot never retries them as ordinary mail.
