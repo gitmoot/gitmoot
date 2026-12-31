@@ -13,6 +13,7 @@ disagrees, trust its live `--help`.
 - [gitmoot](#gitmoot)
 - [gitmoot ask](#gitmoot-ask)
 - [gitmoot board](#gitmoot-board)
+- [gitmoot board attach](#gitmoot-board-attach)
 - [gitmoot board cancel](#gitmoot-board-cancel)
 - [gitmoot board changes](#gitmoot-board-changes)
 - [gitmoot board claim](#gitmoot-board-claim)
@@ -247,6 +248,7 @@ Usage:
   gitmoot board post [flags]
   gitmoot board current [flags]
   gitmoot board changes [flags]
+  gitmoot board attach [flags]
   gitmoot board confirm [flags]
   gitmoot board subscribe [flags]
   gitmoot board wait [flags]
@@ -266,6 +268,21 @@ role flags and environment variables are never trusted.
 
 Retired generations remain inspectable and reconcilable only by the configured release
 owner through "unresolved" and "reconcile", including while mode is explicitly off.
+```
+
+## gitmoot board attach
+
+```text
+Usage:
+  gitmoot board attach --project OWNER/REPO [--home DIR]
+
+Claim one bounded unread addition for an existing local turn. It starts no turn and marks nothing seen.
+
+Flags:
+  -home string
+    	home directory to use instead of the current user's home
+  -project string
+    	subscribed project (owner/repo)
 ```
 
 ## gitmoot board cancel

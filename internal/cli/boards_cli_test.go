@@ -535,6 +535,46 @@ func TestBoardCLIRaceDisjointAdvisoryAndTransfer(t *testing.T) {
 	}
 }
 
+func TestBoardCLIAttachOnlyPinnedSubscriber(t *testing.T) {
+	home, paths, pid, start := setupBoardCLIHome(t)
+	seat := startBoardSeatParent(t)
+	const project = "example/widget"
+	writeBoardCLIConfig(t, paths, boardCLIConfig(db.BoardModeSelective, 1, "r9", "owner", []string{"owner", "build"}, nil, map[string]config.BoardSeatPin{
+		"owner": {BootID: db.BootID(), PID: pid, Start: start}, "build": seat.pin(),
+	}))
+	code, out, detail := runBoardCLI("board", "open", "--home", home, "--project", project, "--attempt", "r9", "--revision", strings.Repeat("a", 40), "--assignment-block", "triple-9", "--scope", "api", "--member", "owner=api", "--member", "build=api", "--ttl", "2h", "--op", "open", "--json")
+	var opened db.BoardOpened
+	if code != 0 || json.Unmarshal([]byte(out), &opened) != nil {
+		t.Fatalf("open %s %s", out, detail)
+	}
+	epoch := fmt.Sprint(opened.Ref.Epoch)
+	code, _, detail = runBoardCLI("board", "post", "--home", home, "--project", project, "--attempt", "r9", "--epoch", epoch, "--kind", "question", "--basis", "observed", "--scope", "api", "--recipient", "build", "--next-action", "answer", "--source-kind", "check", "--source-id", "check-nine", "--op", "ask")
+	if code != 0 {
+		t.Fatal(detail)
+	}
+	args := []string{"board", "attach", "--home", home, "--project", project}
+	denied := func(nested bool) {
+		t.Helper()
+		got := seat.run(t, nested, args...)
+		if got.Code == 0 || got.Stdout != "" || !strings.Contains(got.Stderr, "board unavailable") {
+			t.Fatalf("unbound or unsubscribed: %+v", got)
+		}
+	}
+	denied(false)
+	sub := seat.run(t, false, "board", "subscribe", "--home", home, "--project", project, "--attempt", "r9", "--epoch", epoch, "--on", "--op", "join")
+	if sub.Code != 0 {
+		t.Fatalf("subscribe %+v", sub)
+	}
+	denied(true)
+	got := seat.run(t, false, args...)
+	if got.Code != 0 || !strings.Contains(got.Stdout, "check:check-nine ") || !strings.Contains(got.Stdout, "--unread --cursor ") {
+		t.Fatalf("missing attachment: %+v", got)
+	}
+	if retry := seat.run(t, false, args...); retry.Code != 0 || retry.Stdout != "" {
+		t.Fatalf("replayed: %+v", retry)
+	}
+}
+
 func TestBoardCLIHandoffRetryQuestionsBlockersAndReceipts(t *testing.T) {
 	home, paths, pid, start := setupBoardCLIHome(t)
 	buildSeat := startBoardSeatParent(t)
