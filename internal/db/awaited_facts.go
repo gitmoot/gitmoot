@@ -1191,8 +1191,8 @@ func (s *Store) ExpireAwaitedFact(ctx context.Context, id int64, escalationRole 
 		return false, err
 	}
 	defer tx.Rollback()
-	fact := AwaitedFact{ID: id}
-	if err := tx.QueryRowContext(ctx, `SELECT waiter_role, subject_kind, subject_key, created_at FROM awaited_facts WHERE id = ?`, id).Scan(&fact.WaiterRole, &fact.SubjectKind, &fact.SubjectKey, &fact.CreatedAt); err != nil {
+	fact, err := scanAwaitedFactSubject(tx.QueryRowContext(ctx, awaitedFactSubjectQuery, id))
+	if err != nil {
 		return false, err
 	}
 	reason, err := awaitedFactSupersededTx(ctx, tx, fact)
@@ -1291,6 +1291,22 @@ WHERE id = ? AND state = 'waiting'`, "withdrawn by "+role+": "+reason, stamp, id
 	return s.GetAwaitedFact(ctx, id)
 }
 
+// Expiry and direct handoff must judge the same wait against the same
+// mirror recency boundary, even when the caller filters out due waits.
+type awaitedFactSubject struct {
+	ID                                  int64
+	WaiterRole, SubjectKind, SubjectKey string
+	CreatedAt, State                    string
+}
+
+const awaitedFactSubjectQuery = `SELECT id, waiter_role, subject_kind, subject_key, created_at, state FROM awaited_facts WHERE id = ?`
+
+func scanAwaitedFactSubject(row *sql.Row) (awaitedFactSubject, error) {
+	var f awaitedFactSubject
+	err := row.Scan(&f.ID, &f.WaiterRole, &f.SubjectKind, &f.SubjectKey, &f.CreatedAt, &f.State)
+	return f, err
+}
+
 // awaitedFactSupersededTx names why a review wait no longer asks a live
 // question, or returns "" when it still does. Nothing else retires a wait
 // whose head was replaced: a blocked review leaves it waiting, and the
@@ -1305,7 +1321,7 @@ WHERE id = ? AND state = 'waiting'`, "withdrawn by "+role+": "+reason, stamp, id
 // wait asks about a merged PR by definition, so the mirror never retires it.
 // Heads compare by prefix because `org await review` accepts an abbreviated
 // SHA, and an abbreviation of the same commit is not a move.
-func awaitedFactSupersededTx(ctx context.Context, tx *sql.Tx, fact AwaitedFact) (string, error) {
+func awaitedFactSupersededTx(ctx context.Context, tx *sql.Tx, fact awaitedFactSubject) (string, error) {
 	if fact.SubjectKind != AwaitedFactSubjectReviewVerdict {
 		return "", nil
 	}

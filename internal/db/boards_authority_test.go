@@ -74,6 +74,63 @@ func TestBoardWaitFallbackNeedsItsRoleAndALiveDeadline(t *testing.T) {
 	}
 }
 
+func TestBoardDirectObligationsSurviveOptOut(t *testing.T) {
+	f := newBoardFixture(t)
+	ref := f.open(0).Ref
+	ask := f.question("ann", "bob", ref)
+	if _, err := f.s.CloseBoard(t.Context(), f.as("lead"), BoardClose{OperationID: f.op(), Ref: ref}, boardTestNow); err != nil {
+		t.Fatal(err)
+	}
+	f.policy.Members = []string{"lead", "ann"}
+	const body = "[org:directive to=bob from=lead ts=1] please answer"
+	for i, repo := range []string{"", "example/other", boardTestProject} {
+		id := i + 1
+		f.exec(`INSERT INTO workflow_notes(id, workflow_id, repo, body) VALUES (?, '', ?, ?)`, id, repo, body)
+		f.exec(`INSERT INTO messages(id, thread_id, sender, recipient, body, kind, source_id) VALUES (?, ?, 'lead', 'bob', ?, 'directive', ?)`,
+			id, id, body, fmt.Sprint(id))
+		out, err := f.reconcileOne(ref, ask.EventID, "directive", id)
+		if repo != boardTestProject {
+			wantBoardErr(t, "no matching project after opt-out", err, ErrBoardInvalid)
+		} else if err != nil || out.Remaining != 0 {
+			t.Fatalf("direct assignment after opt-out: %+v, %v", out, err)
+		}
+	}
+	f.exec(`INSERT INTO awaited_facts(id, waiter_role, subject_kind, subject_key, deadline, state)
+		VALUES (1, 'bob', 'review_verdict', ?, '2026-03-02', 'waiting')`, boardTestProject+"#5@"+boardTestRevision)
+	if out, err := f.reconcileOne(ref, ask.EventID, "awaited_fact", 1); err != nil || out.Remaining != 0 {
+		t.Fatalf("direct wait after opt-out: %+v, %v", out, err)
+	}
+}
+
+func TestBoardClaimFallbackUsesHolderAtRetirement(t *testing.T) {
+	ctx := t.Context()
+	for _, delta := range []time.Duration{-time.Second, 0, time.Second} {
+		t.Run(delta.String(), func(t *testing.T) {
+			f := newBoardFixture(t)
+			ref := f.open(0).Ref
+			end := boardTestNow.Add(time.Hour)
+			held, err := f.s.ClaimBoardWork(ctx, f.as("ann"), BoardClaim{OperationID: f.op(), Ref: ref,
+				Action: BoardClaimReserve, Mode: BoardClaimExclusive, Scopes: []string{"api"}, ExpiresAt: end.Add(delta)}, boardTestNow)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := f.s.CloseBoard(ctx, f.as("lead"), BoardClose{OperationID: f.op(), Ref: ref}, end); err != nil {
+				t.Fatal(err)
+			}
+			f.exec(`INSERT INTO workflow_notes(id, workflow_id, body) VALUES (1, '', 'take api')`)
+			f.exec(`INSERT INTO messages(id, thread_id, sender, recipient, body, kind, source_id)
+				VALUES (1, 1, 'lead', 'bob', 'take api', 'message', '1')`)
+			out, err := f.s.ReconcileBoard(ctx, f.reconciler("lead"), BoardReconcile{OperationID: f.op(), Ref: ref,
+				Fallbacks: []BoardFallback{{EventID: held.Claim.EventID, SourceKind: "message", SourceID: "1"}}}, end.Add(time.Hour))
+			if delta > 0 {
+				wantBoardErr(t, "still held at close", err, ErrBoardInvalid)
+			} else if err != nil || out.Remaining != 0 {
+				t.Fatalf("assign expired claim: %+v, %v", out, err)
+			}
+		})
+	}
+}
+
 func TestBoardMailFallbackMustReachWhoOwesTheItem(t *testing.T) {
 	ctx := context.Background()
 	f := newBoardFixture(t)

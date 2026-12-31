@@ -362,11 +362,12 @@ func (s *Store) ReconcileBoard(ctx context.Context, r BoardReconciler, in BoardR
 	var out BoardReconciled
 	err = s.withBoardReconciler(ctx, r, in.Ref, true, now, func(a *boardAccess) error {
 		out, err = boardOperation(ctx, a, in.Ref, "reconcile", in.OperationID, in, func() (BoardReconciled, int64, error) {
-			if _, err := retiredBoardTx(ctx, a, in.Ref); err != nil {
+			board, err := retiredBoardTx(ctx, a, in.Ref)
+			if err != nil {
 				return BoardReconciled{}, 0, err
 			}
 			for _, fallback := range in.Fallbacks {
-				if err := reconcileBoardItemTx(ctx, a, in.Ref.Epoch, fallback); err != nil {
+				if err := reconcileBoardItemTx(ctx, a, &board, fallback); err != nil {
 					return BoardReconciled{}, 0, err
 				}
 			}
@@ -381,7 +382,8 @@ func (s *Store) ReconcileBoard(ctx context.Context, r BoardReconciler, in BoardR
 	return out, nil
 }
 
-func reconcileBoardItemTx(ctx context.Context, a *boardAccess, epoch int64, fallback BoardFallback) error {
+func reconcileBoardItemTx(ctx context.Context, a *boardAccess, board *boardRow, fallback BoardFallback) error {
+	epoch := board.Epoch
 	seq, ok := parseBoardEventID(epoch, fallback.EventID)
 	if !ok {
 		return fmt.Errorf("%w: event ID", ErrBoardInvalid)
@@ -395,7 +397,8 @@ func reconcileBoardItemTx(ctx context.Context, a *boardAccess, epoch int64, fall
 	if len(items) == 0 {
 		return fmt.Errorf("%w: %s is not an unresolved item", ErrBoardConflict, fallback.EventID)
 	}
-	if ok, err = boardFallbackCarriesTx(ctx, a, items[0], fallback); err != nil {
+	owes := boardItemOwedBy(items[0], board.endedAt)
+	if ok, err = boardFallbackCarriesTx(ctx, a, board.Project, owes, fallback); err != nil {
 		return err
 	}
 	if !ok {
@@ -406,11 +409,14 @@ func reconcileBoardItemTx(ctx context.Context, a *boardAccess, epoch int64, fall
 	return err
 }
 
-// boardItemOwedBy is the role an unresolved item waits for, empty for a claim
-// that was abandoned.
-func boardItemOwedBy(item BoardChange) string {
+// Freeze responsibility at retirement. A delay in reconciling must not
+// turn a claim held at close into an unowned assignment.
+func boardItemOwedBy(item BoardChange, endedAt time.Time) string {
 	switch item.Kind {
 	case BoardKindClaim:
+		if !item.ExpiresAt.IsZero() && !endedAt.Before(item.ExpiresAt) {
+			return ""
+		}
 		return item.Responsible
 	case BoardKindBlocked:
 		return item.Unblocker
@@ -419,15 +425,15 @@ func boardItemOwedBy(item BoardChange) string {
 }
 
 // boardFallbackCarriesTx checks a fallback against its own record.
-func boardFallbackCarriesTx(ctx context.Context, a *boardAccess, item BoardChange, fallback BoardFallback) (bool, error) {
-	owes := boardItemOwedBy(item)
+func boardFallbackCarriesTx(ctx context.Context, a *boardAccess, project, owes string, fallback BoardFallback) (bool, error) {
+	// Leaving the optional board does not cancel a direct obligation.
 	mayCarry := func(role string) bool {
-		return slices.Contains(a.policy.Members, role) && (role == owes || role == a.policy.Owner)
+		return role == a.policy.Owner || (owes != "" && role == owes)
 	}
 	if fallback.SourceKind == "job" {
 		var ok bool
 		err := a.tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM jobs WHERE id = ? AND lower(repo) = ?
-			AND state IN ('queued', 'running', 'blocked', 'succeeded'))`, fallback.SourceID, item.Project).Scan(&ok)
+			AND state IN ('queued', 'running', 'blocked', 'succeeded'))`, fallback.SourceID, project).Scan(&ok)
 		return ok, err
 	}
 	if !slices.Contains([]string{"message", "directive", "note", "awaited_fact"}, fallback.SourceKind) {
@@ -438,11 +444,9 @@ func boardFallbackCarriesTx(ctx context.Context, a *boardAccess, item BoardChang
 		return false, fmt.Errorf("%w: fallback ID", ErrBoardInvalid)
 	}
 	if fallback.SourceKind == "awaited_fact" {
-		fact := AwaitedFact{ID: id}
-		err := a.tx.QueryRowContext(ctx, `SELECT waiter_role, subject_kind, subject_key, state, created_at FROM awaited_facts
-			WHERE id = ? AND (state = 'satisfied' OR (state = 'waiting' AND NOT (`+awaitedFactDue+`)))`,
-			id, a.now.Format(time.RFC3339Nano)).
-			Scan(&fact.WaiterRole, &fact.SubjectKind, &fact.SubjectKey, &fact.State, &fact.CreatedAt)
+		fact, err := scanAwaitedFactSubject(a.tx.QueryRowContext(ctx, awaitedFactSubjectQuery+`
+			AND (state = 'satisfied' OR (state = 'waiting' AND NOT (`+awaitedFactDue+`)))`,
+			id, a.now.Format(time.RFC3339Nano)))
 		if errors.Is(err, sql.ErrNoRows) {
 			return false, nil
 		}
@@ -450,7 +454,7 @@ func boardFallbackCarriesTx(ctx context.Context, a *boardAccess, item BoardChang
 			return false, err
 		}
 		repo, _, _, err := parseReviewVerdictSubjectKey(fact.SubjectKey)
-		if err != nil || !strings.EqualFold(repo, item.Project) {
+		if err != nil || !strings.EqualFold(repo, project) {
 			return false, nil
 		}
 		if fact.State == AwaitedFactStateSatisfied {
@@ -471,7 +475,7 @@ func boardFallbackCarriesTx(ctx context.Context, a *boardAccess, item BoardChang
 			COALESCE((SELECT MAX(named.repo = ?) FROM (
 				SELECT lower(repo) AS repo FROM workflow_notes WHERE workflow_id = n.workflow_id AND workflow_id != '' AND repo != ''
 				UNION ALL SELECT lower(repo) FROM jobs WHERE workflow_id = n.workflow_id AND workflow_id != '' AND repo != '') named), 1)
-		FROM workflow_notes n LEFT JOIN messages m ON m.id = n.id WHERE n.id = ?`, item.Project, id).
+		FROM workflow_notes n LEFT JOIN messages m ON m.id = n.id WHERE n.id = ?`, project, id).
 		Scan(&repo, &kind, &sender, &recipient, &control, &cancelled, &campaignFits)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
@@ -481,7 +485,7 @@ func boardFallbackCarriesTx(ctx context.Context, a *boardAccess, item BoardChang
 	}
 	switch fallback.SourceKind {
 	case "note":
-		return repo == item.Project && !control && (kind == "" || kind == "notification"), nil
+		return repo == project && !control && (kind == "" || kind == "notification"), nil
 	case "message":
 		if kind != "message" && kind != "escalation" {
 			return false, nil
@@ -496,9 +500,9 @@ func boardFallbackCarriesTx(ctx context.Context, a *boardAccess, item BoardChang
 		return false, nil
 	}
 	if repo != "" {
-		return repo == item.Project, nil
+		return repo == project, nil
 	}
-	return campaignFits && slices.Contains(a.policy.Members, sender), nil
+	return campaignFits && slices.Contains(a.policy.Members, sender) && slices.Contains(a.policy.Members, recipient), nil
 }
 
 // BoardRevoke ends one membership.
