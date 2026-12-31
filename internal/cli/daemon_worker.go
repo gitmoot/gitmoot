@@ -188,6 +188,7 @@ func (w jobWorker) replyWakeDelivery(ctx context.Context) (replyWakeDelivery, er
 		sink:      resolveDaemonEventSinkWithRules(w.Store, w.workflowHome(), rules),
 		rules:     rules,
 		ready:     messageRecipientReadiness(w.workflowHome()),
+		board:     w.deliverBoardWakes,
 		loadOrg:   messageOrgLoader(w.workflowHome()),
 		ownerGram: w.OwnerGram,
 		massMail:  w.massMail,

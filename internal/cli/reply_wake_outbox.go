@@ -36,6 +36,7 @@ type replyWakeDelivery struct {
 	sink  events.Sink
 	rules []db.EventRule
 	ready func(context.Context, string) (messageRecipientStatus, error)
+	board func(context.Context, []db.WakeOutboxObligation, replyWakeDelivery) error
 	// loadOrg reads the org registry; a deferral notice goes only to a sender
 	// that is a registered role (#2574). Nil sends no notice.
 	loadOrg func() (config.OrgConfig, error)
@@ -116,6 +117,10 @@ func isReviewResultWake(row db.WakeOutboxObligation) bool {
 
 func wakeOutboxGroupKey(entry db.WakeOutboxObligation) (string, error) {
 	key := strings.ToLower(strings.TrimSpace(entry.TargetRole)) + "\x00" + entry.CoalesceKey
+	if entry.SourceKind == db.WakeOutboxSourceBoard {
+		epoch, _, _ := strings.Cut(entry.SourceID, ":")
+		return key + "\x00board:" + epoch, nil
+	}
 	if entry.SourceKind == db.WakeOutboxSourceWorkflowNote &&
 		strings.HasPrefix(strings.ToLower(entry.CoalesceKey), db.WakeOutboxDirectiveCoalescePrefix) {
 		key += "\x00" + entry.SourceID + "\x00" + entry.DirectivePhase
@@ -250,9 +255,11 @@ func groupWakeOutboxObligations(pending []db.WakeOutboxObligation) (map[string][
 		}
 		groups[key] = append(groups[key], entry)
 	}
-	var untried, tried []string
+	var untried, tried, boards []string
 	for key, items := range groups {
-		if slices.ContainsFunc(items, wakeOutboxRowUntried) {
+		if items[0].SourceKind == db.WakeOutboxSourceBoard {
+			boards = append(boards, key)
+		} else if slices.ContainsFunc(items, wakeOutboxRowUntried) {
 			untried = append(untried, key)
 		} else {
 			tried = append(tried, key)
@@ -260,7 +267,8 @@ func groupWakeOutboxObligations(pending []db.WakeOutboxObligation) (map[string][
 	}
 	sort.Strings(untried)
 	sort.Strings(tried)
-	return groups, append(untried, tried...), nil
+	sort.Strings(boards)
+	return groups, append(append(untried, tried...), boards...), nil
 }
 
 // drainReplyWakeOutboxWithHealth is a store-global daemon operation. It
@@ -422,6 +430,18 @@ func (p *replyWakeDrainPass) currentDelivery(ctx context.Context) (replyWakeDeli
 // drainGroup delivers, holds or defers one group's pending rows, in batches.
 // joining delivers without a hold: the recipient was woken already.
 func (p *replyWakeDrainPass) drainGroup(ctx context.Context, items []db.WakeOutboxObligation, joining bool, now time.Time) error {
+	if items[0].SourceKind == db.WakeOutboxSourceBoard {
+		// Never render these as mail or pass them to observer rules. Both
+		// the full and fresh drains must use the same local-only admission.
+		p.delivery = nil
+		delivery, err := p.resolveDelivery(ctx)
+		if err != nil || delivery.board == nil {
+			return err
+		}
+		p.mutated = true
+		defer p.snapshots.forget()
+		return delivery.board(ctx, items, delivery)
+	}
 	groupClaimed := false
 	for start := 0; start < len(items); {
 		startedAt, err := time.Parse(time.RFC3339Nano, items[0].CreatedAt)
@@ -1106,6 +1126,11 @@ func classifyWakeOutboxObligations(
 		recipientStates = make(map[string]messageRecipientStatus)
 	}
 	for _, obligation := range obligations.Pending {
+		if obligation.SourceKind == db.WakeOutboxSourceBoard {
+			// Optional board work has its own pending reason and expiry.
+			health.held++
+			continue
+		}
 		route, event, err := classifyPendingWakeRoute(delivery.rules, obligation, attemptedBefore)
 		if err != nil {
 			return replyWakeOutboxHealth{}, err
@@ -1248,6 +1273,9 @@ const (
 )
 
 func classifyPendingWakeRoute(rules []db.EventRule, obligation db.WakeOutboxObligation, now time.Time) (pendingWakeRoute, events.Event, error) {
+	if obligation.SourceKind == db.WakeOutboxSourceBoard {
+		return pendingWakeDeliverable, events.Event{}, nil
+	}
 	event, err := wakeOutboxEvent([]db.WakeOutboxObligation{obligation}, now)
 	if err != nil {
 		return 0, events.Event{}, fmt.Errorf("classify wake outbox row %d: %w", obligation.ID, err)
@@ -1363,6 +1391,7 @@ var wakeOutboxSourceKinds = []wakeOutboxSourceKind{
 	{sourceKind: db.WakeOutboxSourceBlocked, wakeKind: db.WakeOutboxKindBlocked},
 	{sourceKind: db.WakeOutboxSourceEscalation, wakeKind: db.WakeOutboxKindEscalation},
 	{sourceKind: db.WakeOutboxSourceAwaitedFact, wakeKind: db.WakeOutboxKindFact},
+	{sourceKind: db.WakeOutboxSourceBoard, wakeKind: db.WakeOutboxKindBoard},
 	{sourceKind: db.WakeOutboxSourceEvent, wakeKind: db.WakeOutboxKindEvent},
 }
 

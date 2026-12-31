@@ -1120,6 +1120,8 @@ FROM awaited_facts WHERE id = ?`, id).Scan(
 	return fact, err
 }
 
+// ListAwaitedFacts leaves out board waits: only BoardWaits shows them, to those
+// the board admits.
 func (s *Store) ListAwaitedFacts(ctx context.Context, waiterRole, state string) ([]AwaitedFact, error) {
 	waiterRole = strings.ToLower(strings.TrimSpace(waiterRole))
 	state = strings.ToLower(strings.TrimSpace(state))
@@ -1130,8 +1132,8 @@ func (s *Store) ListAwaitedFacts(ctx context.Context, waiterRole, state string) 
 SELECT id, waiter_role, subject_kind, subject_key, deadline, state,
 	resolution_detail, satisfied_at, expired_at, created_at, updated_at
 FROM awaited_facts
-WHERE (? = '' OR waiter_role = ?) AND (? = '' OR state = ?)
-ORDER BY created_at ASC, id ASC`, waiterRole, waiterRole, state, state)
+WHERE (? = '' OR waiter_role = ?) AND (? = '' OR state = ?) AND subject_kind != ?
+ORDER BY created_at ASC, id ASC`, waiterRole, waiterRole, state, state, awaitedFactSubjectBoard)
 	if err != nil {
 		return nil, err
 	}
@@ -1256,7 +1258,9 @@ func (s *Store) WithdrawAwaitedFact(ctx context.Context, id int64, role, reason 
 	}
 	defer tx.Rollback()
 	var waiter, state string
-	if err := tx.QueryRowContext(ctx, `SELECT waiter_role, state FROM awaited_facts WHERE id = ?`, id).Scan(&waiter, &state); err != nil {
+	// A board wait is cancelled on its board, with CancelBoardWait.
+	if err := tx.QueryRowContext(ctx, `SELECT waiter_role, state FROM awaited_facts WHERE id = ? AND subject_kind != ?`,
+		id, awaitedFactSubjectBoard).Scan(&waiter, &state); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return AwaitedFact{}, fmt.Errorf("%w: awaited fact %d does not exist", ErrAwaitedFactNotWithdrawable, id)
 		}

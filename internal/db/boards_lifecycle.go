@@ -189,6 +189,9 @@ func endBoardTx(ctx context.Context, tx *sql.Tx, epoch int64, state string, now 
 		state, formatWorkspaceTime(now), epoch); err != nil {
 		return err
 	}
+	if err := supersedeBoardWaitsTx(ctx, tx, epoch, "board "+state, now); err != nil {
+		return err
+	}
 	return retireBoardWakesTx(ctx, tx, epoch, 0, "", "board "+state, now)
 }
 
@@ -603,6 +606,11 @@ func (s *Store) RevokeBoardMember(ctx context.Context, p BoardPrincipal, in Boar
 			} else if n == 0 {
 				return out, 0, fmt.Errorf("%w: not a current member", ErrBoardConflict)
 			}
+			// First, while a cleared wait whose wake is still queued can be told
+			// from one that was handed out.
+			if err := reconcileBoardWaitsTx(ctx, a); err != nil {
+				return out, 0, err
+			}
 			if err := retireBoardWakesTx(ctx, a.tx, in.Ref.Epoch, 0, in.Role, "board membership revoked", a.now); err != nil {
 				return out, 0, err
 			}
@@ -695,6 +703,8 @@ func (s *Store) MaintainBoards(ctx context.Context, now time.Time) (BoardMainten
 				}
 				if disposition == boardEvidenceRolledBack {
 					out.RolledBack++
+				} else if err := reconcileBoardWaitsTx(ctx, a); err != nil {
+					return BoardMaintenance{}, err
 				}
 				continue
 			case BoardStateExpired:
@@ -706,6 +716,10 @@ func (s *Store) MaintainBoards(ctx context.Context, now time.Time) (BoardMainten
 				return BoardMaintenance{}, err
 			}
 			continue
+		}
+		// A wake that was claimed when its board ended may have been returned.
+		if err := retireBoardWakesTx(ctx, tx, board.Epoch, 0, "", "board "+board.state, now); err != nil {
+			return BoardMaintenance{}, err
 		}
 		if now.Before(board.endedAt.Add(BoardRetention)) || r.policy.Activation <= 0 ||
 			slices.Contains(r.policy.Preserve, board.Attempt) {
@@ -757,6 +771,10 @@ func purgeBoardTx(ctx context.Context, tx *sql.Tx, epoch int64, now time.Time) (
 			UNION SELECT w.id, w.state, w.coalesced_into FROM wake_outbox w JOIN wakes ON w.id = wakes.coalesced_into)
 		SELECT EXISTS(SELECT 1 FROM wakes WHERE state IN ('pending', 'attempted', 'delivery_unknown'))`,
 		WakeOutboxSourceBoard, fmt.Sprintf("%d:*", epoch)).Scan(&uncertain); err != nil || uncertain {
+		return false, err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM awaited_facts WHERE subject_kind = ? AND subject_key GLOB ?`,
+		awaitedFactSubjectBoard, fmt.Sprintf("%d:*", epoch)); err != nil {
 		return false, err
 	}
 	for _, table := range []string{"board_receipts", "board_operations", "board_changes", "board_members", "boards"} {

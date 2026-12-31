@@ -347,36 +347,36 @@ func (s *Store) AuthorizeBoardDelivery(ctx context.Context, in BoardDelivery, no
 		return err
 	}
 	return s.withBoardTx(ctx, in.Ref, false, now, func(a *boardAccess) error {
-		if a.board == nil || a.policy.Mode == BoardModeShadow || (in.Wake && a.policy.Mode != BoardModeSelective) ||
-			a.policy.IsBound == nil || !a.policy.IsBound(in.Role) {
-			return ErrBoardUnavailable
-		}
-		member, err := boardMemberTx(ctx, a.tx, a.board.Epoch, in.Role)
-		if err != nil {
-			return err
-		}
-		if member == nil {
-			return ErrBoardUnavailable
-		}
-		if ok, err := boardRoleEligibleTx(ctx, a.tx, a.policy, in.Ref, "", in.Role, a.now); err != nil {
-			return err
-		} else if !ok {
-			return ErrBoardUnavailable
-		}
-		if err := a.requireOpen(in.Ref); err != nil {
-			return err
-		}
-		item, err := currentBoardChangeTx(ctx, a, in.EventID)
-		if err != nil {
-			return err
-		}
-		if item.Actor == in.Role || (!item.ExpiresAt.IsZero() && !a.now.Before(item.ExpiresAt)) {
-			return fmt.Errorf("%w: the item is the role's own or has expired", ErrBoardConflict)
-		}
-		addressed := slices.Contains([]string{item.Responsible, item.Recipient, item.Unblocker}, in.Role)
-		if !addressed && (in.Wake || !member.subscribed) {
-			return fmt.Errorf("%w: the item does not address the role", ErrBoardConflict)
-		}
-		return nil
+		_, err := authorizeBoardDeliveryTx(ctx, a, in)
+		return err
 	})
+}
+
+func authorizeBoardDeliveryTx(ctx context.Context, a *boardAccess, in BoardDelivery) (BoardChange, error) {
+	if a.board == nil || a.policy.Mode == BoardModeShadow || (in.Wake && a.policy.Mode != BoardModeSelective) ||
+		a.policy.IsBound == nil || !a.policy.IsBound(in.Role) {
+		return BoardChange{}, ErrBoardUnavailable
+	}
+	member, err := boardPeerTx(ctx, a, in.Role)
+	if err != nil {
+		return BoardChange{}, err
+	}
+	if member == nil {
+		return BoardChange{}, ErrBoardUnavailable
+	}
+	if err := a.requireOpen(in.Ref); err != nil {
+		return BoardChange{}, err
+	}
+	item, err := currentBoardChangeTx(ctx, a, in.EventID)
+	if err != nil {
+		return BoardChange{}, err
+	}
+	if item.Actor == in.Role || (!item.ExpiresAt.IsZero() && !a.now.Before(item.ExpiresAt)) {
+		return BoardChange{}, fmt.Errorf("%w: the item is the role's own or has expired", ErrBoardConflict)
+	}
+	addressed := slices.Contains([]string{item.Responsible, item.Recipient, item.Unblocker}, in.Role)
+	if !addressed && (in.Wake || !member.subscribed) {
+		return BoardChange{}, fmt.Errorf("%w: the item does not address the role", ErrBoardConflict)
+	}
+	return item, requireBoardWaitClearTx(ctx, a, item)
 }

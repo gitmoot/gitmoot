@@ -52,6 +52,8 @@ func runBoard(args []string, stdout, stderr io.Writer) int {
 		return runBoardChanges(args[1:], stdout, stderr)
 	case "confirm":
 		return runBoardConfirm(args[1:], stdout, stderr)
+	case "wait", "waits", "cancel":
+		return runBoardWait(args[0], args[1:], stdout, stderr)
 	case "subscribe":
 		return runBoardSubscribe(args[1:], stdout, stderr)
 	case "revoke":
@@ -77,6 +79,9 @@ func printBoardUsage(w io.Writer) {
 	fmt.Fprintln(w, "  gitmoot board changes [flags]")
 	fmt.Fprintln(w, "  gitmoot board confirm [flags]")
 	fmt.Fprintln(w, "  gitmoot board subscribe [flags]")
+	fmt.Fprintln(w, "  gitmoot board wait [flags]")
+	fmt.Fprintln(w, "  gitmoot board waits [flags]")
+	fmt.Fprintln(w, "  gitmoot board cancel [flags]")
 	fmt.Fprintln(w, "  gitmoot board revoke [flags]")
 	fmt.Fprintln(w, "  gitmoot board unresolved [flags]")
 	fmt.Fprintln(w, "  gitmoot board reconcile [flags]")

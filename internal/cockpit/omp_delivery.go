@@ -314,29 +314,40 @@ func ompRequestID() (string, error) {
 	return hex.EncodeToString(raw[:]), nil
 }
 
-// deliverOMPNotification sends one pinned deliver request. Nothing written
-// means the obligation is deferred; once any byte is written, only a valid
-// receipt settles it and everything else is unknown.
+// deliverOMPNotification sends one pinned deliver request.
 func deliverOMPNotification(ctx context.Context, registration ompRegistration, notice Notification) (delivered bool, uncertain bool, err error) {
+	return sendOMPRequest(ctx, registration, ompDeliverRequest{
+		Method: "deliver", Content: notice.Prompt,
+		MessageIDs: notice.MessageIDs, PendingDirectiveID: notice.PendingDirectiveID,
+	}, nil)
+}
+
+// sendOMPRequest pins request to registration and sends it once. Nothing
+// written means the obligation is deferred; once any byte is written, only a
+// valid receipt settles it and everything else is unknown. beforeWrite, when
+// set, runs on the open connection and stops the write by returning an error.
+func sendOMPRequest(ctx context.Context, registration ompRegistration, request ompDeliverRequest, beforeWrite func(net.Conn) error) (delivered bool, uncertain bool, err error) {
 	id, err := ompRequestID()
 	if err != nil {
 		return false, false, &NotificationDeferred{Reason: "notification request id: " + err.Error()}
 	}
-	request, err := json.Marshal(ompDeliverRequest{
-		V: ompProtocolVersion, ID: id, Method: "deliver",
-		Target: registration.target(), Content: notice.Prompt,
-		MessageIDs: notice.MessageIDs, PendingDirectiveID: notice.PendingDirectiveID,
-	})
+	request.V, request.ID, request.Target = ompProtocolVersion, id, registration.target()
+	line, err := json.Marshal(request)
 	if err != nil {
 		return false, false, &NotificationDeferred{Reason: "encode notification: " + err.Error()}
 	}
-	request = append(request, '\n')
+	line = append(line, '\n')
 	dialer := net.Dialer{Timeout: ompConnectTimeout}
 	conn, err := dialer.DialContext(ctx, "unix", registration.Endpoint)
 	if err != nil {
 		return false, false, &NotificationDeferred{Reason: "runtime notification endpoint unreachable: " + err.Error()}
 	}
 	defer conn.Close()
+	if beforeWrite != nil {
+		if err := beforeWrite(conn); err != nil {
+			return false, false, err
+		}
+	}
 	deadline := time.Now().Add(ompReplyTimeout)
 	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
 		deadline = ctxDeadline
@@ -344,14 +355,14 @@ func deliverOMPNotification(ctx context.Context, registration ompRegistration, n
 	if err := conn.SetDeadline(deadline); err != nil {
 		return false, false, &NotificationDeferred{Reason: "runtime notification endpoint: " + err.Error()}
 	}
-	written, err := conn.Write(request)
+	written, err := conn.Write(line)
 	if err != nil {
 		if written == 0 {
 			return false, false, &NotificationDeferred{Reason: "runtime notification endpoint refused the request: " + err.Error()}
 		}
 		return false, true, fmt.Errorf("notification request %s partially written: %w", id, err)
 	}
-	line, err := bufio.NewReader(io.LimitReader(conn, ompReplyLimit)).ReadBytes('\n')
+	line, err = bufio.NewReader(io.LimitReader(conn, ompReplyLimit)).ReadBytes('\n')
 	if err != nil && !(errors.Is(err, io.EOF) && len(bytes.TrimSpace(line)) > 0) {
 		return false, true, fmt.Errorf("notification receipt %s missing: %w", id, err)
 	}
@@ -363,7 +374,7 @@ func deliverOMPNotification(ctx context.Context, registration ompRegistration, n
 		return false, true, fmt.Errorf("notification receipt v=%d id=%q does not answer request %s", reply.V, reply.ID, id)
 	}
 	switch {
-	case reply.Status == "accepted" && (reply.Mode == "idle" || reply.Mode == "working"):
+	case reply.Status == "accepted" && (reply.Mode == "idle" || reply.Mode == "working" && request.Method != ompWakeIdleMethod):
 		return true, false, nil
 	case reply.Status == "deferred" && reply.Reason != "":
 		return false, false, &NotificationDeferred{Reason: ompDeferralReason(reply)}
@@ -433,6 +444,19 @@ func (c herdrClient) paneForegroundPIDs(ctx context.Context, paneID string) ([]i
 	return pids, nil
 }
 
+// paneOMPRegistration returns the registration of the OMP session running in
+// the pane's foreground.
+func (c herdrClient) paneOMPRegistration(ctx context.Context, registryDir, paneID string) (ompRegistration, error) {
+	if paneID == "" || registryDir == "" {
+		return ompRegistration{}, capabilityUnavailable("")
+	}
+	pids, err := c.paneForegroundPIDs(ctx, paneID)
+	if err != nil {
+		return ompRegistration{}, &NotificationDeferred{Reason: "recipient process unavailable: " + err.Error()}
+	}
+	return findOMPRegistration(ctx, registryDir, pids)
+}
+
 // agentNotify delivers to the notification endpoint of the process running in
 // the recipient's pane (OMP inbox add-on or registered Antigravity `agy`
 // language server). A hibernated target triggers a bounded (herdrCallTimeout,
@@ -454,14 +478,7 @@ func (c herdrClient) agentNotify(ctx context.Context, ompRegistryDir, agyRegistr
 	case "agy":
 		return c.agentNotifyAgy(ctx, agyRegistryDir, target, notice, agyNotifyDeps{})
 	default:
-		if target.PaneID == "" || ompRegistryDir == "" {
-			return false, false, capabilityUnavailable("")
-		}
-		pids, err := c.paneForegroundPIDs(ctx, target.PaneID)
-		if err != nil {
-			return false, false, &NotificationDeferred{Reason: "recipient process unavailable: " + err.Error()}
-		}
-		registration, err := findOMPRegistration(ctx, ompRegistryDir, pids)
+		registration, err := c.paneOMPRegistration(ctx, ompRegistryDir, target.PaneID)
 		if err != nil {
 			return false, false, err
 		}

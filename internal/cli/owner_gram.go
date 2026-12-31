@@ -69,7 +69,7 @@ type ownerGramStore interface {
 }
 
 func isOwnerWake(row db.WakeOutboxObligation) bool {
-	return strings.EqualFold(strings.TrimSpace(row.TargetRole), orgChartRootRole)
+	return row.SourceKind != db.WakeOutboxSourceBoard && strings.EqualFold(strings.TrimSpace(row.TargetRole), orgChartRootRole)
 }
 
 // deliverOwnerGram sends every due owner row (up to ownerGramMaxItems) as one

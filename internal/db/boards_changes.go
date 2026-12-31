@@ -180,18 +180,21 @@ func retireBoardChangeTx(ctx context.Context, a *boardAccess, seq, by int64) err
 
 // requireBoardPeerTx returns the membership of a role somebody wants to address.
 func requireBoardPeerTx(ctx context.Context, a *boardAccess, role string) (*boardMember, error) {
+	member, err := boardPeerTx(ctx, a, role)
+	if err == nil && member == nil {
+		err = fmt.Errorf("%w: %s is not an eligible member", ErrBoardInvalid, role)
+	}
+	return member, err
+}
+
+// boardPeerTx returns nil for a role that is not an eligible member.
+func boardPeerTx(ctx context.Context, a *boardAccess, role string) (*boardMember, error) {
 	member, err := boardMemberTx(ctx, a.tx, a.board.Epoch, role)
-	if err != nil {
+	if err != nil || member == nil {
 		return nil, err
 	}
-	ok := member != nil
-	if ok {
-		if ok, err = boardRoleEligibleTx(ctx, a.tx, a.policy, a.board.BoardRef, "", role, a.now); err != nil {
-			return nil, err
-		}
-	}
-	if !ok {
-		return nil, fmt.Errorf("%w: %s is not an eligible member", ErrBoardInvalid, role)
+	if ok, err := boardRoleEligibleTx(ctx, a.tx, a.policy, a.board.BoardRef, "", role, a.now); err != nil || !ok {
+		return nil, err
 	}
 	return member, nil
 }
@@ -373,6 +376,9 @@ func postBoardChangeTx(ctx context.Context, a *boardAccess, in BoardPost) (Board
 		}
 		if !a.isOwner() && !slices.Contains([]string{replaced.Actor, replaced.Responsible, replaced.Recipient, replaced.Unblocker}, a.role) {
 			return BoardChange{}, fmt.Errorf("%w: only a role named by the item or the owner may replace it", ErrBoardConflict)
+		}
+		if err := requireNoBoardWaitTx(ctx, a, replaced); err != nil {
+			return BoardChange{}, err
 		}
 		if in.Kind == BoardKindSuperseded {
 			in.Scope = replaced.Scope
