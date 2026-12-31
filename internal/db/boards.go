@@ -119,9 +119,9 @@ type BoardPolicy struct {
 	// Members is the opt-in roster, and RosterSource says where it is recorded.
 	Members      []string
 	RosterSource string
-	// InScope lists the roles whose current org scope covers the project. A
-	// role outside it is denied, so an empty list denies everyone.
-	InScope []string
+	// InScope checks the current org assignment independently of opt-in.
+	// A missing lookup denies everyone.
+	InScope func(role string) bool
 	// Reviewers are roles that review this project; they are always denied.
 	Reviewers []string
 	// LocalRole is the role proven for the calling process, never one the caller
@@ -337,7 +337,7 @@ func (s *Store) loadBoardPolicy(ctx context.Context, project string, reconcile b
 	if p.Mode == BoardModeOff && !reconcile {
 		return BoardPolicy{Mode: BoardModeOff, Activation: p.Activation, Preserve: p.Preserve}, nil
 	}
-	for _, list := range []*[]string{&p.Members, &p.InScope, &p.Reviewers} {
+	for _, list := range []*[]string{&p.Members, &p.Reviewers} {
 		roles := make([]string, 0, len(*list))
 		for _, role := range *list {
 			if role = orgrole.Normalize(role); role != "" {
@@ -552,6 +552,23 @@ func boardMemberTx(ctx context.Context, tx *sql.Tx, epoch int64, role string) (*
 	return &m, json.Unmarshal([]byte(scopes), &m.scopes)
 }
 
+// A direct obligation does not require board membership, but it does need
+// an active org role assigned to this project. The bound agent is also
+// needed for the separate reviewer exclusion on board access.
+func boardOrgRoleTx(ctx context.Context, tx *sql.Tx, policy BoardPolicy, role string) (bool, string, error) {
+	if policy.InScope == nil || !policy.InScope(role) {
+		return false, "", nil
+	}
+	var archived bool
+	var bound string
+	err := tx.QueryRowContext(ctx, `SELECT
+		EXISTS(SELECT 1 FROM org_role_archived WHERE lower(role) = ?)
+		OR EXISTS(SELECT 1 FROM org_archive_pending WHERE lower(role) = ?),
+		COALESCE((SELECT agent_name FROM org_seat_agent_identity WHERE lower(role) = ?), '')`,
+		role, role, role).Scan(&archived, &bound)
+	return err == nil && !archived, bound, err
+}
+
 // boardRoleEligibleTx reports whether role may take part in the attempt now: on
 // the roster, in org scope, not archived and not reviewing the attempt. A role
 // reviews the attempt when it, or the agent its seat is bound to, has a review
@@ -561,17 +578,11 @@ func boardMemberTx(ctx context.Context, tx *sql.Tx, epoch int64, role string) (*
 // one. Beside an agent that field names the requester, who may well be the
 // release owner. revision is a revision about to be opened.
 func boardRoleEligibleTx(ctx context.Context, tx *sql.Tx, policy BoardPolicy, ref BoardRef, revision, role string, now time.Time) (bool, error) {
-	if !slices.Contains(policy.Members, role) || !slices.Contains(policy.InScope, role) || slices.Contains(policy.Reviewers, role) {
+	if !slices.Contains(policy.Members, role) || slices.Contains(policy.Reviewers, role) {
 		return false, nil
 	}
-	var archived bool
-	var bound string
-	err := tx.QueryRowContext(ctx, `SELECT
-		EXISTS(SELECT 1 FROM org_role_archived WHERE lower(role) = ?)
-		OR EXISTS(SELECT 1 FROM org_archive_pending WHERE lower(role) = ?),
-		COALESCE((SELECT agent_name FROM org_seat_agent_identity WHERE lower(role) = ?), '')`,
-		role, role, role).Scan(&archived, &bound)
-	if err != nil || archived {
+	active, bound, err := boardOrgRoleTx(ctx, tx, policy, role)
+	if err != nil || !active {
 		return false, err
 	}
 	rows, err := tx.QueryContext(ctx, `SELECT agent,

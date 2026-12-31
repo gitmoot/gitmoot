@@ -52,10 +52,12 @@ start_ticks = 77
 	write(policy)
 	for range 2 {
 		b, err := LoadBoard(paths, project)
-		if err != nil || b.Mode != "shadow" || b.AllowExport || !slices.Equal(b.InScope, []string{"lead"}) || b.Seats["lead"].PID != 32 || !slices.Equal(b.Reviewers, []string{"review"}) {
+		if err != nil || b.Mode != "shadow" || b.AllowExport || !slices.Equal(b.Members, []string{"lead", "build", "unknown"}) ||
+			!b.InScope("lead") || !b.InScope("owner") ||
+			b.InScope("build") || b.InScope("unknown") || b.Seats["lead"].PID != 32 || !slices.Equal(b.Reviewers, []string{"review"}) {
 			t.Fatalf("eligible roles or isolation changed: %+v, %v", b, err)
 		}
-		b.InScope[0] = "unknown"
+		b.Members[0] = "unknown"
 		b.Reviewers[0] = "lead"
 		delete(b.Seats, "lead")
 	}
@@ -66,7 +68,7 @@ start_ticks = 77
 		t.Fatalf("unconfigured project inherited opt-in: %+v, %v", b, err)
 	}
 	write(strings.Replace(policy, `"shadow"`, `"off"`, 1))
-	if b, err := LoadBoard(paths, project); err != nil || b.Mode != "off" || !slices.Equal(b.InScope, []string{"lead"}) || b.Seats[b.Owner].PID != 32 {
+	if b, err := LoadBoard(paths, project); err != nil || b.Mode != "off" || !b.InScope("lead") || b.InScope("build") || b.Seats[b.Owner].PID != 32 {
 		t.Fatalf("stop lost the pinned owner's reconciliation scope: %+v, %v", b, err)
 	}
 	for _, invalid := range []string{

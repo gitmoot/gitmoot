@@ -42,7 +42,8 @@ func openBoardFixture(t *testing.T, path string) *boardFixture {
 	t.Cleanup(func() { _ = store.Close() })
 	f := &boardFixture{t: t, s: store, policy: BoardPolicy{
 		Mode: BoardModeSelective, Activation: 1, Attempt: "r1", Owner: "lead",
-		Members: []string{"lead", "ann", "bob"}, InScope: []string{"lead", "ann", "bob"}, RosterSource: "config",
+		Members: []string{"lead", "ann", "bob"}, RosterSource: "config",
+		InScope: func(role string) bool { return role == "lead" || role == "ann" || role == "bob" },
 		IsBound: func(string) bool { return true },
 	}}
 	store.SetBoardPolicy(func(_ context.Context, project string) (BoardPolicy, error) {

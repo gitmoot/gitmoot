@@ -58,12 +58,18 @@ func scanBoardChange(row agentScanner, now time.Time) (BoardChange, error) {
 			*field.into, err = parseWorkspaceTime(field.text)
 		}
 	}
-	held := c.ClaimAction == BoardClaimReserve || c.ClaimAction == BoardClaimTransfer
-	if held && c.RetiredBy == 0 && state == BoardStateOpen && now.Before(boardExpiresAt) &&
-		(c.ExpiresAt.IsZero() || now.Before(c.ExpiresAt)) {
-		c.Holder = c.Responsible
+	if c.RetiredBy == 0 && state == BoardStateOpen && now.Before(boardExpiresAt) {
+		c.Holder = c.claimHolderAt(now)
 	}
 	return c, err
+}
+
+func (c *BoardChange) claimHolderAt(at time.Time) string {
+	if (c.ClaimAction == BoardClaimReserve || c.ClaimAction == BoardClaimTransfer) &&
+		(c.ExpiresAt.IsZero() || at.Before(c.ExpiresAt)) {
+		return c.Responsible
+	}
+	return ""
 }
 
 func boardEventID(epoch, seq int64) string { return fmt.Sprintf("b%d-%d", epoch, seq) }
@@ -126,9 +132,7 @@ func appendBoardChangeTx(ctx context.Context, a *boardAccess, c BoardChange) (Bo
 	if c.ClaimAction == BoardClaimReserve {
 		c.ClaimID = fmt.Sprintf("c%d-%d", c.Epoch, c.Seq)
 	}
-	if c.ClaimAction == BoardClaimReserve || c.ClaimAction == BoardClaimTransfer {
-		c.Holder = c.Responsible
-	}
+	c.Holder = c.claimHolderAt(a.now)
 	if c.ClaimAction == BoardClaimRelease || c.Kind == BoardKindSuperseded {
 		c.RetiredBy = c.Seq // history only: it leaves nothing to act on
 	}

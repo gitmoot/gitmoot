@@ -24,7 +24,7 @@ type BoardConfig struct {
 	AllowExport  bool                    `toml:"allow_export"`
 	Preserve     []string                `toml:"preserve"`
 	Seats        map[string]BoardSeatPin `toml:"seats"`
-	InScope      []string                `toml:"-"`
+	InScope      func(string) bool       `toml:"-"`
 }
 
 // BoardSeatPin identifies one operator-verified local process incarnation.
@@ -57,7 +57,6 @@ func LoadBoard(paths Paths, project string) (BoardConfig, error) {
 	b.Members = slices.Clone(b.Members)
 	b.Reviewers = slices.Clone(b.Reviewers)
 	b.Preserve = slices.Clone(b.Preserve)
-	b.InScope = slices.Clone(b.InScope)
 	b.Seats = maps.Clone(b.Seats)
 	return b, nil
 }
@@ -124,9 +123,12 @@ func parseBoards(content []byte) map[string]BoardConfig {
 				return nil
 			}
 			seen[name] = true
-			if role, ok := org.Role(name); ok && ScopeMatches(role.Scope, project) {
-				b.InScope = append(b.InScope, name)
-			}
+		}
+		// Direct handoffs outlive board opt-in. Look up one role in this
+		// policy snapshot without exposing the org roster to the board.
+		b.InScope = func(name string) bool {
+			role, ok := org.Role(name)
+			return ok && ScopeMatches(role.Scope, project)
 		}
 		for _, name := range b.Reviewers {
 			if !orgrole.Valid(name) {

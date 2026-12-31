@@ -414,10 +414,7 @@ func reconcileBoardItemTx(ctx context.Context, a *boardAccess, board *boardRow, 
 func boardItemOwedBy(item BoardChange, endedAt time.Time) string {
 	switch item.Kind {
 	case BoardKindClaim:
-		if !item.ExpiresAt.IsZero() && !endedAt.Before(item.ExpiresAt) {
-			return ""
-		}
-		return item.Responsible
+		return item.claimHolderAt(endedAt)
 	case BoardKindBlocked:
 		return item.Unblocker
 	}
@@ -427,8 +424,16 @@ func boardItemOwedBy(item BoardChange, endedAt time.Time) string {
 // boardFallbackCarriesTx checks a fallback against its own record.
 func boardFallbackCarriesTx(ctx context.Context, a *boardAccess, project, owes string, fallback BoardFallback) (bool, error) {
 	// Leaving the optional board does not cancel a direct obligation.
-	mayCarry := func(role string) bool {
-		return role == a.policy.Owner || (owes != "" && role == owes)
+	// Losing the org assignment does: the owner must take it over.
+	mayCarry := func(role string, assigned bool) (bool, error) {
+		if role == a.policy.Owner {
+			return true, nil // already checked by withBoardReconciler
+		}
+		if !assigned && (owes == "" || role != owes) {
+			return false, nil
+		}
+		active, _, err := boardOrgRoleTx(ctx, a.tx, a.policy, role)
+		return active, err
 	}
 	if fallback.SourceKind == "job" {
 		var ok bool
@@ -450,12 +455,15 @@ func boardFallbackCarriesTx(ctx context.Context, a *boardAccess, project, owes s
 		if errors.Is(err, sql.ErrNoRows) {
 			return false, nil
 		}
-		if err != nil || fact.SubjectKind != AwaitedFactSubjectReviewVerdict || !mayCarry(strings.ToLower(fact.WaiterRole)) {
+		if err != nil || fact.SubjectKind != AwaitedFactSubjectReviewVerdict {
 			return false, err
 		}
 		repo, _, _, err := parseReviewVerdictSubjectKey(fact.SubjectKey)
 		if err != nil || !strings.EqualFold(repo, project) {
 			return false, nil
+		}
+		if ok, err := mayCarry(strings.ToLower(fact.WaiterRole), false); err != nil || !ok {
+			return false, err
 		}
 		if fact.State == AwaitedFactStateSatisfied {
 			return true, nil
@@ -495,14 +503,15 @@ func boardFallbackCarriesTx(ctx context.Context, a *boardAccess, project, owes s
 			return false, nil
 		}
 	}
-	assigned := owes == "" && sender == a.policy.Owner && slices.Contains(a.policy.Members, recipient)
-	if !assigned && !mayCarry(recipient) {
+	onRoster := slices.Contains(a.policy.Members, recipient)
+	if repo == "" {
+		if !campaignFits || !onRoster || !slices.Contains(a.policy.Members, sender) {
+			return false, nil
+		}
+	} else if repo != project {
 		return false, nil
 	}
-	if repo != "" {
-		return repo == project, nil
-	}
-	return campaignFits && slices.Contains(a.policy.Members, sender) && slices.Contains(a.policy.Members, recipient), nil
+	return mayCarry(recipient, owes == "" && sender == a.policy.Owner && onRoster)
 }
 
 // BoardRevoke ends one membership.

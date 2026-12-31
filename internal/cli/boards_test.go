@@ -3,6 +3,7 @@
 package cli
 
 import (
+	"database/sql"
 	"errors"
 	"fmt"
 	"io"
@@ -17,8 +18,8 @@ import (
 	"github.com/gitmoot/gitmoot/internal/db/dbtest"
 )
 
-func TestBoardLocalSeatReauthorization(t *testing.T) {
-	ctx := t.Context()
+func openBoardSeat(t *testing.T) (config.Paths, *db.Store, int, uint64) {
+	t.Helper()
 	paths := config.PathsForHome(t.TempDir())
 	if err := config.Initialize(paths); err != nil {
 		t.Fatal(err)
@@ -34,7 +35,111 @@ func TestBoardLocalSeatReauthorization(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer store.Close()
+	t.Cleanup(func() { _ = store.Close() })
+	pid := os.Getppid()
+	start, err := agyaddon.ProcessStartTime(pid)
+	if err != nil || db.BootID() == "" || pid <= 1 {
+		t.Fatalf("need a live test runner: %v", err)
+	}
+	return paths, store, pid, start
+}
+
+func TestBoardFallbackRequiresCurrentOrgRecipient(t *testing.T) {
+	ctx := t.Context()
+	paths, store, pid, start := openBoardSeat(t)
+	const project = "example/widget"
+	write := func(scope string, enrolled bool) {
+		t.Helper()
+		member, role := "", ""
+		if scope != "" {
+			role = fmt.Sprintf("[org.roles.\"build\"]\nparent=\"owner\"\nscope=[%q]\n", scope)
+		}
+		if enrolled {
+			member = `, "build"`
+		}
+		body := fmt.Sprintf(`[org.roles."owner"]
+scope=["*"]
+%s[boards."example/widget"]
+mode="shadow"
+activation=1
+attempt="r1"
+owner="owner"
+roster_source="consent"
+members=["owner"%s]
+[boards."example/widget".seats.owner]
+boot_id=%q
+pid=%d
+start_ticks=%d
+`, role, member, db.BootID(), pid, start)
+		if err := os.WriteFile(paths.ConfigFile, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(project, true)
+	owner, err := store.AuthenticateLocalBoard(ctx, project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 9, 2, 12, 0, 0, 0, time.UTC)
+	scopes := []string{"api"}
+	b, err := store.OpenBoard(ctx, owner, db.BoardOpen{
+		OperationID: "open", Project: project, Attempt: "r1", AssignmentBlock: "triple-1",
+		Revision: strings.Repeat("a", 40), ExpiresAt: now.Add(time.Hour), Scopes: scopes,
+		Members: []db.BoardMemberInput{{Role: "owner", Scopes: scopes}, {Role: "build", Scopes: scopes}},
+	}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ask, err := store.PostBoardChange(ctx, owner, db.BoardPost{OperationID: "ask", Ref: b.Ref, Kind: db.BoardKindQuestion,
+		Basis: db.BoardBasisObserved, Scope: scopes, Recipient: "build", NextAction: "answer"}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CloseBoard(ctx, owner, db.BoardClose{OperationID: "close", Ref: b.Ref}, now); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := sql.Open("sqlite", paths.Database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	const body = "[org:directive to=build from=owner ts=1] please answer"
+	if _, err := raw.Exec(`INSERT INTO workflow_notes(id, workflow_id, repo, body) VALUES (1, '', ?, ?)`, project, body); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec(`INSERT INTO messages(id, thread_id, sender, recipient, body, kind, source_id)
+		VALUES (1, 1, 'owner', 'build', ?, 'directive', '1')`, body); err != nil {
+		t.Fatal(err)
+	}
+	r, err := store.AuthenticateBoardReconciler(ctx, project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := db.BoardReconcile{OperationID: "resolve", Ref: b.Ref, Fallbacks: []db.BoardFallback{
+		{EventID: ask.EventID, SourceKind: "directive", SourceID: "1"},
+	}}
+	for _, scope := range []string{"", "example/other", project} {
+		write(scope, false)
+		if scope == project {
+			if err := store.UpsertOrgRoleArchived(ctx, db.OrgRoleArchived{Role: "build"}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := store.ReconcileBoard(ctx, r, in, now); !errors.Is(err, db.ErrBoardInvalid) {
+			t.Fatalf("unreachable recipient (scope %q) cleared work: %v", scope, err)
+		}
+	}
+	if _, err := store.DeleteOrgRoleArchived(ctx, "build"); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := store.ReconcileBoard(ctx, r, in, now); err != nil || out.Remaining != 0 {
+		t.Fatalf("active project recipient outside board: %+v, %v", out, err)
+	}
+}
+
+func TestBoardLocalSeatReauthorization(t *testing.T) {
+	ctx := t.Context()
+	paths, store, pid, start := openBoardSeat(t)
 	const project = "example/widget"
 	t.Setenv("GITMOOT_ORG_ROLE", "lead")
 	t.Setenv("HERDR_PANE_ID", "w1:p2")
@@ -45,11 +150,6 @@ func TestBoardLocalSeatReauthorization(t *testing.T) {
 		}
 	}
 	denied(store)
-	pid := os.Getppid()
-	start, err := agyaddon.ProcessStartTime(pid)
-	if err != nil || db.BootID() == "" || pid <= 1 {
-		t.Fatalf("need a live test runner: %v", err)
-	}
 	const policy = `[org.roles."owner"]
 scope = ["*"]
 [org.roles."lead"]
