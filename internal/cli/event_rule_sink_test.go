@@ -383,9 +383,14 @@ pane="w1:p3"
 	const repo = "acme/widget"
 	for _, tc := range []struct {
 		name, table, repo, cause, target, recorded, archive, want string
-		multiple, wrongRepo                                       bool
+		multiple, wrongRepo, noJob                                bool
 	}{
 		{name: "blocked job", table: mapping, want: "app,audit"},
+		{name: "poll merge guard", table: mapping, cause: "merge_guard", noJob: true, want: "app,audit"},
+		{name: "merge guard recorded", table: mapping, cause: "merge_guard", recorded: "other", want: "audit,other"},
+		{name: "merge guard other job", table: mapping, cause: "merge_guard", wrongRepo: true, want: "audit"},
+		{name: "missing job", table: mapping, noJob: true, want: "audit"},
+		{name: "enterprise owner alongside", table: mapping + `"alice_acme/tool" = "other"`, want: "app,audit"},
 		{name: "stalled", table: mapping, cause: prStallCause, want: "app,audit"},
 		{name: "checkout", table: mapping, cause: repoCheckoutMissingCause, want: "app,audit"},
 		{name: "verdict", table: mapping, cause: events.EventCauseReviewVerdict, want: "app,audit"},
@@ -439,14 +444,18 @@ pane="w1:p3"
 			case events.EventCauseReviewVerdict:
 				event.Type, event.PullRequest, event.ReviewDecision = events.EventJobFinished, 7, "changes_requested"
 			}
-			jobRepo := event.Repo
-			if tc.wrongRepo {
-				jobRepo = "acme/other"
-			}
-			if err := store.CreateJob(ctx, db.Job{ID: event.JobID, Agent: "reviewer", Type: "review", State: string(workflow.JobSucceeded),
-				Payload: mustJobPayload(t, workflow.JobPayload{Repo: jobRepo, PullRequest: event.PullRequest, ActingOrgRole: tc.recorded}),
-			}); err != nil {
-				t.Fatal(err)
+			if tc.noJob {
+				event.JobID = "task-7"
+			} else {
+				jobRepo := event.Repo
+				if tc.wrongRepo {
+					jobRepo = "acme/other"
+				}
+				if err := store.CreateJob(ctx, db.Job{ID: event.JobID, Agent: "reviewer", Type: "review", State: string(workflow.JobSucceeded),
+					Payload: mustJobPayload(t, workflow.JobPayload{Repo: jobRepo, PullRequest: event.PullRequest, ActingOrgRole: tc.recorded}),
+				}); err != nil {
+					t.Fatal(err)
+				}
 			}
 			for _, role := range []string{"app", "other", "audit"} {
 				scope := db.EventRuleScopeAddressed

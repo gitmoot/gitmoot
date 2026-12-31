@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -363,10 +364,11 @@ func (s *eventRuleSink) addressBlockedEvent(ctx context.Context, event events.Ev
 	if event.Cause == "blocked_since" || event.Cause == prStallCause {
 		persistedRole = targetRole
 	} else if s.store != nil && strings.TrimSpace(event.JobID) != "" {
-		// A failed lookup or inconsistent job is not evidence that a
-		// notification-only override can receive this job's details.
-		verifiedSource = false
-		if job, err := s.store.GetJob(ctx, event.JobID); err == nil {
+		// Poll-driven merge guards carry a task ID when there is no driving
+		// job. Only that producer can use a missing row as a jobless alert.
+		job, err := s.store.GetJob(ctx, event.JobID)
+		verifiedSource = event.Cause == "merge_guard" && errors.Is(err, sql.ErrNoRows)
+		if err == nil {
 			if payload, err := daemonJobPayload(job); err == nil {
 				persistedRole = workflow.NormalizeActingOrgRole(payload.ActingOrgRole)
 				verifiedSource = strings.EqualFold(payload.Repo, event.Repo)
@@ -407,15 +409,12 @@ func (s *eventRuleSink) addressBlockedEvent(ctx context.Context, event events.Ev
 // addressMissingCheckoutEvent gives the alert about a vanished checkout to the
 // repository's org owner. It belongs to no job, so nobody else could be meant.
 func (s *eventRuleSink) addressMissingCheckoutEvent(ctx context.Context, event events.Event) events.Event {
-	if event.Cause != repoCheckoutMissingCause || s.store == nil || event.WakeTargetRole != "" {
+	if event.Cause != repoCheckoutMissingCause || s.store == nil || event.WakeTargetRole != "" || len(event.WakeTargetRoles) > 0 {
 		return event
 	}
 	if cfg, ok := s.loadOrgConfig(); ok {
 		resolution := resolveRepoOrgOwner(loadOrgRoster(ctx, s.store, cfg), cfg, event.Repo)
-		event.WakeTargetRole = resolution.Owner
-		if len(event.WakeTargetRoles) == 0 {
-			event.WakeTargetRole = repoNoticeRecipient(cfg, event.Repo, resolution)
-		}
+		event.WakeTargetRole = repoNoticeRecipient(cfg, event.Repo, resolution)
 	}
 	return event
 }
@@ -491,14 +490,13 @@ func (s *eventRuleSink) recordUnownedBlockedEvent(ctx context.Context, event eve
 		return
 	}
 	if _, err := s.store.GetJob(ctx, jobID); err != nil {
-		// Blocked-since digests can carry a task id rather than a job id; there is
-		// no job history to annotate then.
+		// Task-scoped alerts have no job history to annotate.
 		return
 	}
 	repo := strings.TrimSpace(event.Repo)
 	message := fmt.Sprintf("no org role scopes %s; blocked notice reached observers only. Add the repo to its owning seat's scope.", repo)
 	if len(resolution.Tied) > 1 {
-		message = fmt.Sprintf("no single org owner for %s: roles %s tie on scope and chart depth; blocked notice reached observers only. Give one seat an explicit scope for the repo.",
+		message = fmt.Sprintf("no single org owner for %s: roles %s tie on scope and chart depth; blocked notice reached observers only. Check [org.notification_recipients] for this repo.",
 			repo, strings.Join(resolution.Tied, ", "))
 	}
 	if err := s.store.AddJobEventIfAbsent(ctx, db.JobEvent{JobID: jobID, Kind: blockedEventUnownedKind, Message: message}); err != nil {

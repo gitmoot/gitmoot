@@ -61,6 +61,8 @@ func formatUnownedRepos(unowned []unownedRepo) string {
 	return strings.Join(parts, ", ")
 }
 
+const unownedRepoAdvice = "Add unclaimed repos to the owning seat's scope. For ties, [org.notification_recipients] can route unnamed notices without changing ownership."
+
 // unownedReposWarning is the org status line for unowned repos, or "" when
 // every recently active repo has a single owner.
 func unownedReposWarning(ctx context.Context, store *db.Store, cfg config.OrgConfig, now time.Time) string {
@@ -74,8 +76,8 @@ func unownedReposWarning(ctx context.Context, store *db.Store, cfg config.OrgCon
 	if len(unowned) == 0 {
 		return ""
 	}
-	return fmt.Sprintf("%d repo(s) with jobs in the last 7d have no single org owner; unnamed notices reach observers only unless a recipient is shown: %s.",
-		len(unowned), formatUnownedRepos(unowned))
+	return fmt.Sprintf("%d repo(s) with jobs in the last 7d have no single org owner; unnamed notices reach observers only unless a recipient is shown: %s. %s",
+		len(unowned), formatUnownedRepos(unowned), unownedRepoAdvice)
 }
 
 // orgUnownedReposDoctorCheck reports repos with recent jobs and no single org
@@ -105,7 +107,7 @@ func orgUnownedReposDoctorCheck(paths config.Paths) (doctor.Check, bool) {
 	if len(unowned) > 0 {
 		return doctor.Check{
 			Name:   orgUnownedReposDoctorCheckName,
-			Detail: "repos with recent jobs and no single org owner: " + formatUnownedRepos(unowned),
+			Detail: "repos with recent jobs and no single org owner: " + formatUnownedRepos(unowned) + ". " + unownedRepoAdvice,
 		}, true
 	}
 	return doctor.Check{Name: orgUnownedReposDoctorCheckName, OK: true, Detail: "every repo with jobs in the last 7d has a single org owner"}, true

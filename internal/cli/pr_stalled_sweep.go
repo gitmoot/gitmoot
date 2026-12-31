@@ -215,7 +215,7 @@ func sweepStalledPullRequests(ctx context.Context, store *db.Store, sink events.
 			continue
 		}
 		if row.OwnerSource == "unowned" {
-			writeLine(stdout, "pr_stalled %s#%d is %s with no owning seat: no recorded requester, implement run or PR owner, and no single repo owner; observers only", repo, row.PullRequest, row.State)
+			writeLine(stdout, "pr_stalled %s#%d is %s with no owning seat: no recorded requester, implement run or PR owner, and no single repo owner", repo, row.PullRequest, row.State)
 		}
 		events.EmitEvent(ctx, sink, buildPRStalledEvent(row, count, now))
 	}

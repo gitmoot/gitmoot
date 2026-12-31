@@ -3,7 +3,6 @@ package config
 import (
 	"fmt"
 	"os"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -102,15 +101,14 @@ func (c OrgConfig) NotificationRepositories() ([]string, error) {
 	return repos, nil
 }
 
-var notificationRepo = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*/[a-z0-9._-]+$`)
-
 func (c *OrgConfig) addNotificationRecipient(line string) error {
 	key, value, ok := strings.Cut(line, "=")
-	repo, keyErr := parseOrgTOMLString(key)
+	raw, keyErr := parseOrgTOMLString(key)
+	repo, scopeErr := normalizeOrgScope(raw)
 	role, valueErr := parseOrgTOMLString(value)
-	repo, role = strings.ToLower(repo), strings.ToLower(role)
-	if !ok || keyErr != nil || valueErr != nil || !notificationRepo.MatchString(repo) || !orgrole.Valid(role) {
-		return fmt.Errorf(`[org.notification_recipients]: expected "owner/repo" = "role"`)
+	role = strings.ToLower(role)
+	if !ok || keyErr != nil || valueErr != nil || scopeErr != nil || strings.Contains(repo, "*") || !orgrole.Valid(role) {
+		return fmt.Errorf(`[org.notification_recipients]: invalid key or role for %q; expected "owner/repo" = "role"`, strings.TrimSpace(key))
 	}
 	if _, exists := c.notificationRecipients[repo]; exists {
 		return fmt.Errorf("[org.notification_recipients]: duplicate repository %q", repo)
