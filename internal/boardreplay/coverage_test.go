@@ -266,6 +266,42 @@ func TestReplayExplicitCutoff(t *testing.T) {
 	}
 }
 
+func TestReplayLateUnplacedCorrection(t *testing.T) {
+	f := replayInputs(t)
+	v1, v2 := int64(1), int64(2)
+	failure := f.live
+	failure.Epoch, failure.Revision, failure.SourceID = 2, f.b, "install"
+	failure.Outcome, failure.SourceVersion, failure.OccurredAt = OutcomeFailed, &v1, f.at(70)
+	correction := failure
+	correction.Outcome, correction.SourceVersion, correction.OccurredAt = OutcomeVerifiedLive, &v2, f.at(75)
+	for _, history := range [][]Event{{failure, correction}, {correction, failure}, {failure, failure, correction}} {
+		got := f.run(append([]Event{f.accept, f.live}, history...)...)
+		d := got.Measures.ReleaseTimeSeconds
+		if got.Outcome != OutcomeVerifiedLive || !d.Known || *d.Seconds != 1740 {
+			t.Fatalf("corrected late report displaced timely proof: %+v", got)
+		}
+	}
+	if got := f.run(f.accept, failure, correction); got.Outcome == OutcomeVerifiedLive || got.Measures.ReleaseTimeSeconds.Known {
+		t.Fatalf("late correction supplied a success: %+v", got)
+	}
+	for name, change := range map[string]func(*Event){
+		"different source":   func(e *Event) { e.SourceID = "elsewhere" },
+		"different epoch":    func(e *Event) { e.Epoch++ },
+		"different revision": func(e *Event) { e.Revision = f.live.Revision },
+		"conflict":           func(e *Event) { e.SourceVersion = &v1 },
+		"missing version":    func(e *Event) { e.SourceVersion = nil },
+		"still unsafe":       func(e *Event) { e.Outcome = OutcomeRollback },
+		"untrusted":          func(e *Event) { e.TrustedEvidenceAdapter = false },
+	} {
+		c := correction
+		change(&c)
+		got := f.run(f.accept, f.live, failure, c)
+		if got.Outcome != OutcomeUnknown || got.Measures.ReleaseTimeSeconds.Known {
+			t.Errorf("%s cleared an unresolved safety report: %+v", name, got)
+		}
+	}
+}
+
 func TestReplayEvidenceGaps(t *testing.T) {
 	f := replayInputs(t)
 	at, run, b, accept, live := f.at, f.run, f.b, f.accept, f.live
