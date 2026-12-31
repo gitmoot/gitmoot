@@ -31,7 +31,9 @@ type normalizedUnit struct {
 	epochRevision           map[int]string
 	epochRevConf            map[int]bool
 	supRules                []supersessionRule
+	unopenedSupRules        []supersessionRule
 	unopenedEpochCostEvents []Event
+	unopenedEpochWakeEvents []Event
 	lagTotalSec             float64
 	lagObserved             int
 	lagEligible             int
@@ -121,8 +123,9 @@ func ingestAndNormalize(u UnitInput, datasetWindow TimeWindow) normalizedUnit {
 		}
 		if ev.Actor != "" && !ev.TrustedEvidenceAdapter {
 			_, inRoster := rosterSet[ev.Actor]
-			isOwner := owner != "" && ev.Actor == owner
-			if !inRoster && !isOwner {
+			isOwnerAuthEvent := owner != "" && ev.Actor == owner &&
+				(ev.Kind == KindScopeAccepted || ev.Kind == KindEpochReplaced || ev.Kind == KindSuperseded)
+			if !inRoster && !isOwnerAuthEvent {
 				dq.UnauthorizedIgnored++
 				continue
 			}
@@ -207,7 +210,7 @@ func ingestAndNormalize(u UnitInput, datasetWindow TimeWindow) normalizedUnit {
 		if ev.Kind != KindEpochReplaced {
 			continue
 		}
-		if sup, _, _ := matchSupersession(ev, candidateSup, owner); sup {
+		if sup, _ := matchSupersession(ev, candidateSup, owner, nil); sup {
 			continue
 		}
 		if !isEpochAuthority(ev) {
@@ -234,10 +237,11 @@ func ingestAndNormalize(u UnitInput, datasetWindow TimeWindow) normalizedUnit {
 	}
 
 	// Filter out unauthorized openers and events referencing unopened epochs.
-	// Retain unopened-epoch KindCost events separately so their missingness is
-	// explicitly accounted for rather than silently dropped.
+	// Retain unopened-epoch KindCost and KindWake events separately so their
+	// missingness flows through the shared resolvers rather than disappearing.
 	filtered := make([]Event, 0, len(deduped))
 	unopenedEpochCostEvents := make([]Event, 0)
+	unopenedEpochWakeEvents := make([]Event, 0)
 	for _, ev := range deduped {
 		if ev.Kind == KindEpochReplaced && !isEpochAuthority(ev) {
 			continue
@@ -248,8 +252,11 @@ func ingestAndNormalize(u UnitInput, datasetWindow TimeWindow) normalizedUnit {
 		}
 		if !openEpochs[ev.Epoch] {
 			dq.UnauthorizedIgnored++
-			if ev.Kind == KindCost {
+			switch ev.Kind {
+			case KindCost:
 				unopenedEpochCostEvents = append(unopenedEpochCostEvents, ev)
+			case KindWake:
+				unopenedEpochWakeEvents = append(unopenedEpochWakeEvents, ev)
 			}
 			continue
 		}
@@ -257,11 +264,14 @@ func ingestAndNormalize(u UnitInput, datasetWindow TimeWindow) normalizedUnit {
 	}
 	dq.DeduplicatedEvents = len(filtered)
 
-	// Retain only supersession rules from open epochs.
+	// Partition supersession rules into open-epoch and unopened-epoch sets.
 	supRules := make([]supersessionRule, 0, len(candidateSup))
+	unopenedSupRules := make([]supersessionRule, 0)
 	for _, rule := range candidateSup {
 		if openEpochs[rule.epoch] {
 			supRules = append(supRules, rule)
+		} else {
+			unopenedSupRules = append(unopenedSupRules, rule)
 		}
 	}
 
@@ -318,7 +328,7 @@ func ingestAndNormalize(u UnitInput, datasetWindow TimeWindow) normalizedUnit {
 		if ev.Kind != KindScopeAccepted && ev.Kind != KindEpochReplaced {
 			continue
 		}
-		if sup, _, _ := matchSupersession(ev, supRules, owner); sup {
+		if sup, _ := matchSupersession(ev, supRules, owner, nil); sup {
 			continue
 		}
 		if ev.Revision == "" {
@@ -371,7 +381,9 @@ func ingestAndNormalize(u UnitInput, datasetWindow TimeWindow) normalizedUnit {
 		epochRevision:           epochRevision,
 		epochRevConf:            epochRevConf,
 		supRules:                supRules,
+		unopenedSupRules:        unopenedSupRules,
 		unopenedEpochCostEvents: unopenedEpochCostEvents,
+		unopenedEpochWakeEvents: unopenedEpochWakeEvents,
 		lagTotalSec:             lagTotalSec,
 		lagObserved:             lagObserved,
 		lagEligible:             lagEligible,
@@ -430,13 +442,14 @@ func normalizeEventInput(raw Event) Event {
 }
 
 // matchSupersession checks whether ev is withdrawn by any explicitly targeted
-// supersession rule. Returns (superseded, unauthorizedAttempt, matchedRuleIdx).
-// EventID matches within the same epoch; SourceID matches within the same epoch
-// using only explicit targetNamespace/targetVersion (if supplied) or strict
-// total order (compareEvents(ev, rule.sourceEv) < 0) when unversioned.
-func matchSupersession(ev Event, rules []supersessionRule, owner string) (superseded bool, unauthorizedAttempt bool, matchedIdx int) {
+// supersession rule. When matchedRules is non-nil, EVERY authorized matching
+// rule is marked matched so repeated valid withdrawals are never miscounted as
+// unmatched. EventID matches within the same epoch; SourceID matches within the
+// same epoch using only explicit targetNamespace/targetVersion (if supplied) or
+// strict total order (compareEvents(ev, rule.sourceEv) < 0) when unversioned.
+func matchSupersession(ev Event, rules []supersessionRule, owner string, matchedRules []bool) (superseded bool, unauthorizedAttempt bool) {
 	if ev.Kind == KindSuperseded || len(rules) == 0 {
-		return false, false, -1
+		return false, false
 	}
 	needsTrusted := ev.Basis == BasisVerified && ev.TrustedEvidenceAdapter
 	needsOwnerOrTrusted := ev.Kind == KindEpochReplaced || ev.Kind == KindScopeAccepted
@@ -472,9 +485,15 @@ func matchSupersession(ev Event, rules []supersessionRule, owner string) (supers
 			unauthorizedAttempt = true
 			continue
 		}
-		return true, false, idx
+		superseded = true
+		if idx < len(matchedRules) {
+			matchedRules[idx] = true
+		}
 	}
-	return false, unauthorizedAttempt, -1
+	if superseded {
+		return true, false
+	}
+	return false, unauthorizedAttempt
 }
 
 func (n *normalizedUnit) isLateStaleEpoch(ev Event) bool {
