@@ -311,7 +311,7 @@ func replayUnit(unitKey string, u UnitInput, datasetWindow TimeWindow, defaultCl
 			// the same source, but never supply proof for the current release.
 			if late && ev.Kind == KindOutcome && ev.Epoch >= norm.latestEpoch && ev.Basis == BasisVerified {
 				lateUnplaced = append(lateUnplaced, versionedRecord[ReleaseOutcome]{
-					sourceKey: fmt.Sprintf("%d:%q:%q:%q:%q", ev.Epoch, ev.Revision, ev.SourceNamespace, ev.SourceID, eventSourceKey(ev)),
+					sourceKey: fmt.Sprintf("%d:%q:%s", ev.Epoch, ev.Revision, eventSourceKey(ev)),
 					version:   ev.SourceVersion, value: ev.Outcome, late: true, at: srcTime,
 				})
 				continue
@@ -742,9 +742,9 @@ func replayUnit(unitKey string, u UnitInput, datasetWindow TimeWindow, defaultCl
 	// Stage 5: Resolve outcomes, gates, handoffs, actionable wait, and role-time.
 	outcome, verifiedLiveAt, outConflict, outMissingVer := resolveUnitOutcome(verifiedOutcomes, observedOutcome, hasObservedOutcome, &dq)
 	for _, r := range resolveBySource(lateUnplaced, &dq, outcomeWindow()) {
-		if r.hasConflict || safetyOutcome(r.value) {
-			missingOutcome = true
-		}
+		// The resolver already discarded late-only histories without a
+		// safety report or corrected to live. Unknown is not a retraction.
+		missingOutcome = true
 		if r.hasConflict {
 			dq.ContradictoryEvidence++
 		}

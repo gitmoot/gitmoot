@@ -291,6 +291,9 @@ func TestReplayLateUnplacedCorrection(t *testing.T) {
 		"conflict":           func(e *Event) { e.SourceVersion = &v1 },
 		"missing version":    func(e *Event) { e.SourceVersion = nil },
 		"still unsafe":       func(e *Event) { e.Outcome = OutcomeRollback },
+		"unknown":            func(e *Event) { e.Outcome = OutcomeUnknown },
+		"censored":           func(e *Event) { e.Outcome = OutcomeCensored },
+		"unrecognized":       func(e *Event) { e.Outcome = "unrecognized" },
 		"untrusted":          func(e *Event) { e.TrustedEvidenceAdapter = false },
 	} {
 		c := correction
@@ -299,6 +302,20 @@ func TestReplayLateUnplacedCorrection(t *testing.T) {
 		if got.Outcome != OutcomeUnknown || got.Measures.ReleaseTimeSeconds.Known {
 			t.Errorf("%s cleared an unresolved safety report: %+v", name, got)
 		}
+	}
+}
+
+func TestReplayDistinctOutcomeSources(t *testing.T) {
+	f := replayInputs(t)
+	v1, v2 := int64(1), int64(2)
+	failure, correction := f.live, f.live
+	failure.SourceNamespace, failure.SourceID = "team|a", "install"
+	failure.Outcome, failure.SourceVersion, failure.OccurredAt = OutcomeFailed, &v1, f.at(70)
+	correction.SourceNamespace, correction.SourceID = "team", "a|install"
+	correction.SourceVersion, correction.OccurredAt = &v2, f.at(75)
+	got := f.run(f.accept, f.live, failure, correction)
+	if got.Outcome != OutcomeFailed || got.Measures.ReleaseTimeSeconds.Known {
+		t.Fatalf("another namespace retracted the late failure: %+v", got)
 	}
 }
 
