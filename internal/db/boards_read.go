@@ -111,6 +111,10 @@ func (s *Store) readBoard(ctx context.Context, p BoardPrincipal, in BoardRead, s
 			stamp := formatWorkspaceTime(a.now)
 			where += ` AND c.retired_seq = 0 AND ` + boardActionable
 			args = append(args, stamp, stamp)
+			if state != BoardStateOpen {
+				// Ended generations retain direct obligations, not readiness.
+				where += ` AND c.basis != 'verified' AND c.restored_from = 0`
+			}
 		}
 		if stream == boardStreamUnread {
 			where += ` AND c.actor != ? AND NOT EXISTS(SELECT 1 FROM board_receipts r

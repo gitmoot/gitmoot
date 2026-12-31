@@ -83,6 +83,14 @@ func (c *BoardChange) claimHolderAt(at time.Time) string {
 
 func boardEventID(epoch, seq int64) string { return fmt.Sprintf("b%d-%d", epoch, seq) }
 
+// RestoredEventID names the original verified source of a restoration.
+func (c BoardChange) RestoredEventID() string {
+	if c.RestoredFrom == 0 {
+		return ""
+	}
+	return boardEventID(c.Epoch, c.RestoredFrom)
+}
+
 func parseBoardEventID(epoch int64, id string) (int64, bool) {
 	text, ok := strings.CutPrefix(id, fmt.Sprintf("b%d-", epoch))
 	seq, err := strconv.ParseInt(text, 10, 64)

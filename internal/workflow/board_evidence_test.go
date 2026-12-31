@@ -31,7 +31,7 @@ func TestBoardApprovalRequiresIndependentWholeHead(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			j := db.Job{ID: "verdict", Agent: "tester", Type: "review", State: "succeeded"}
-			i := JobPayload{Repo: "demo/repo", PullRequest: 1, HeadSHA: approvalHead}
+			i := JobPayload{Repo: "demo/repo", PullRequest: 1, HeadSHA: approvalHead, Result: &AgentResult{Decision: "implemented"}}
 			r := i
 			r.Result = &AgentResult{Decision: "approved", TestsRun: []string{"go test ./internal/db"}}
 			if tc.edit != nil {
@@ -53,6 +53,21 @@ func TestBoardApprovalRequiresIndependentWholeHead(t *testing.T) {
 	}
 }
 
+// A job that skipped the work also succeeds. It names no author of the head,
+// so nothing shows that the reviewer is independent of one.
+func TestBoardApprovalRequiresImplementedOutcome(t *testing.T) {
+	for decision, want := range map[string]string{"implemented": "verdict", "skipped": "", "": ""} {
+		jobs := approvalJobs(t, []approvalRow{
+			{"build", "author", "succeeded", approvalHead, decision, "", nil},
+			{"verdict", "reviewer", "succeeded", approvalHead, "approved", "", []string{"go test ./internal/db"}},
+		})
+		jobs[0].Type = "implement"
+		if got := BoardApproval(jobs, "gitmoot/gitmoot", 7, approvalHead, "P2"); got != want {
+			t.Errorf("implementation %q: got witness %q, want %q", decision, got, want)
+		}
+	}
+}
+
 func TestBoardApprovalIgnoresOutsideRequest(t *testing.T) {
 	payload := func(head string, result *AgentResult) string {
 		t.Helper()
@@ -65,7 +80,7 @@ func TestBoardApprovalIgnoresOutsideRequest(t *testing.T) {
 	jobs := []db.Job{
 		{ID: "outside", Agent: "external", Type: "review", State: "queued", ExternallyDriven: true, Payload: payload(approvalOther, nil)},
 		{ID: "review", Agent: "tester", Type: "review", State: "succeeded", Payload: payload(approvalHead, &AgentResult{Decision: "approved", TestsRun: []string{"go test ./internal/db"}})},
-		{ID: "build", Agent: "author", Type: "implement", State: "succeeded", Payload: payload(approvalHead, nil)},
+		{ID: "build", Agent: "author", Type: "implement", State: "succeeded", Payload: payload(approvalHead, &AgentResult{Decision: "implemented"})},
 	}
 	if got := BoardApproval(jobs, "demo/repo", 1, approvalHead, "P2"); got != "review" {
 		t.Fatalf("unrelated outside request displaced tested approval: %q", got)
@@ -75,7 +90,7 @@ func TestBoardApprovalIgnoresOutsideRequest(t *testing.T) {
 func TestBoardApprovalSelectsIndependentWitness(t *testing.T) {
 	tested := []string{"go test ./internal/db"}
 	rows := []approvalRow{
-		{"build", "author", "succeeded", approvalHead, "", "", nil},
+		{"build", "author", "succeeded", approvalHead, "implemented", "", nil},
 		{"self", "author", "succeeded", approvalHead, "approved", "", tested},
 		{"independent", "reviewer", "succeeded", approvalHead, "approved", "", tested},
 	}
@@ -190,7 +205,11 @@ func TestBoardEvidenceExactRelease(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer raw.Close()
-	if _, err := raw.ExecContext(ctx, `UPDATE job_events SET created_at=? WHERE job_id='early' AND kind='succeeded'`, at.Add(-2*time.Hour).Format(time.DateTime)); err != nil {
+	early := at.Add(-2 * time.Hour).Format(time.DateTime)
+	if _, err := raw.ExecContext(ctx, `UPDATE jobs SET created_at=? WHERE id='early'`, early); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.ExecContext(ctx, `UPDATE job_events SET created_at=? WHERE job_id='early' AND kind='succeeded'`, early); err != nil {
 		t.Fatal(err)
 	}
 	check("check_passed", "merged", "approved")
@@ -199,6 +218,18 @@ func TestBoardEvidenceExactRelease(t *testing.T) {
 	conflict.MergeSHA = train
 	cut.Pulls = append(cut.Pulls, be.Pull{Repo: repo, PR: conflict})
 	check("check_passed")
+	cut.Position++
+	conflict = pr
+	conflict.HeadSHA = approvalOther
+	cut.Pulls = []be.Pull{{Repo: repo, PR: pr}, {Repo: other, PR: conflict}}
+	// Restoring both in one cut records the merge before the review it bounds.
+	check("check_passed", "merged", "approved")
+	cut.Pulls[1].Repo = "Demo/Repo"
+	for range 2 {
+		cut.Position++
+		check("check_passed")
+		slices.Reverse(cut.Pulls)
+	}
 	cut.Position++
 	cut.Train.Snapshots = nil
 	check("check_passed")

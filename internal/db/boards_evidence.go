@@ -78,6 +78,49 @@ type boardEvidenceCursor struct {
 	Digest   string
 	Conflict bool
 	Current  bool
+	Receipts map[string]string `json:",omitempty"`
+}
+
+// A complete cut includes both logs from their first receipt, not just
+// events matching this release. Pin their identities before projection.
+// Never replace a fingerprint or forget one across gaps or contradictions.
+func (c *boardEvidenceCursor) observeReceipts(project string, h boardevidence.InstallHistory) error {
+	remaining := len(c.Receipts)
+	seen := make(map[string]bool)
+	conflict := false
+	for _, log := range []struct {
+		prefix, producer string
+		events           []boardevidence.InstallReceipt
+	}{{"i:", h.Installer, h.Installations}, {"v:", h.Verifier, h.Verifications}} {
+		for _, r := range log.events {
+			if r.Repo != project || r.Producer != log.producer || !boardid.ValidSource(r.ID) {
+				continue
+			}
+			key := log.prefix + r.ID
+			digest := r.Digest()
+			if old, ok := c.Receipts[key]; ok {
+				if !seen[key] {
+					remaining--
+				}
+				if old != digest {
+					conflict = true
+				}
+			} else {
+				if len(c.Receipts) >= boardMaxChanges {
+					return errBoardEvidenceFull
+				}
+				if c.Receipts == nil {
+					c.Receipts = make(map[string]string)
+				}
+				c.Receipts[key] = digest
+			}
+			seen[key] = true
+		}
+	}
+	if conflict || remaining != 0 {
+		return errBoardEvidenceConflict
+	}
+	return nil
 }
 
 // Reviews are read anew from SQLite even when the external cut did not move.
@@ -104,8 +147,16 @@ func (s *Store) reconcileBoardEvidenceTx(ctx context.Context, a *boardAccess) (b
 			cut = candidate
 		}
 	}
+	next := boardEvidenceCursor{Position: cut.Position, Current: cut.Complete, Receipts: prior.Receipts}
+	oldCount := len(prior.Receipts)
+	var err error
+	if cut.Complete {
+		err = next.observeReceipts(b.Project, cut.Install)
+		if err != nil {
+			cut.Complete, next.Current, next.Conflict = false, false, true
+		}
+	}
 	facts, members, merged := cut.Facts()
-	next := boardEvidenceCursor{Position: cut.Position, Current: cut.Complete}
 	if cut.Complete {
 		data, err := json.Marshal(struct {
 			Facts   []boardevidence.Fact
@@ -121,7 +172,7 @@ func (s *Store) reconcileBoardEvidenceTx(ctx context.Context, a *boardAccess) (b
 	// Only a newer full snapshot can resolve that conflict. A simple gap
 	// can be filled by the complete cut at the observed high-water mark.
 	if next.Position == prior.Position {
-		if prior.Conflict || next.Current && prior.Digest != "" && prior.Digest != next.Digest {
+		if prior.Conflict || next.Current && prior.Digest != "" && (prior.Digest != next.Digest || oldCount != len(next.Receipts)) {
 			next.Conflict, next.Current, facts, members = true, false, nil, nil
 		}
 		if !next.Current {
@@ -144,7 +195,9 @@ func (s *Store) reconcileBoardEvidenceTx(ctx context.Context, a *boardAccess) (b
 			}
 		}
 	}
-	err := applyBoardFactsTx(ctx, a, facts)
+	if err == nil {
+		err = applyBoardFactsTx(ctx, a, facts)
+	}
 	if errors.Is(err, errBoardEvidenceConflict) {
 		next.Conflict, next.Current = true, false
 		err = applyBoardFactsTx(ctx, a, nil)
@@ -157,7 +210,8 @@ func (s *Store) reconcileBoardEvidenceTx(ctx context.Context, a *boardAccess) (b
 	if err != nil {
 		return boardEvidenceUnavailable, err
 	}
-	if next != prior {
+	if next.Position != prior.Position || next.Current != prior.Current || next.Conflict != prior.Conflict ||
+		next.Digest != prior.Digest || oldCount != len(next.Receipts) {
 		data, err := json.Marshal(next)
 		if err != nil {
 			return boardEvidenceUnavailable, err
@@ -188,17 +242,9 @@ func rollBackBoardEvidenceTx(ctx context.Context, a *boardAccess) error {
 
 func (s *Store) boardReviewTx(ctx context.Context, a *boardAccess, pr int, head, severity string, mergedAt time.Time) (boardevidence.Fact, error) {
 	repo := a.board.Project
-	// A verdict completed after merge cannot witness approval or supersede
-	// an earlier objection. Use the same terminal event as the citation.
-	before := ""
-	if !mergedAt.IsZero() {
-		before = mergedAt.UTC().Format(time.DateTime + ".999999999")
-	}
 	rows, err := a.tx.QueryContext(ctx, `SELECT `+jobColumns+` FROM jobs
 		WHERE lower(repo)=? AND pull_request=? AND type IN ('review','implement')
-		AND (type!='review' OR state!='succeeded' OR ?='' OR
-			coalesce((SELECT created_at FROM job_events WHERE job_id=jobs.id AND kind='succeeded' ORDER BY id DESC LIMIT 1), '') < ?)
-		ORDER BY created_at DESC, id DESC`, repo, pr, before, before)
+		ORDER BY created_at DESC, id DESC`, repo, pr)
 	if err != nil {
 		return boardevidence.Fact{}, err
 	}
@@ -206,25 +252,80 @@ func (s *Store) boardReviewTx(ctx context.Context, a *boardAccess, pr int, head,
 	if err != nil {
 		return boardevidence.Fact{}, err
 	}
-	id := s.boardApproval(jobs, repo, pr, head, severity)
-	if !boardid.ValidSource(id) {
-		return boardevidence.Fact{}, nil
-	}
 	// Terminal transition and verdict are written together. updated_at can
 	// change later, so absence of this event means unknown source time.
-	var event int64
-	var stamp string
-	err = a.tx.QueryRowContext(ctx, `SELECT id, created_at FROM job_events WHERE job_id=? AND kind='succeeded' ORDER BY id DESC LIMIT 1`, id).Scan(&event, &stamp)
-	if errors.Is(err, sql.ErrNoRows) {
-		return boardevidence.Fact{}, nil
+	type completion struct {
+		event int64
+		at    time.Time
 	}
+	completed := make(map[string]completion, len(jobs))
+	// CROSS JOIN keeps the indexed job lookup outermost.
+	rows, err = a.tx.QueryContext(ctx, `SELECT e.job_id, e.id, e.created_at
+		FROM jobs j CROSS JOIN job_events e ON e.job_id=j.id AND e.kind='succeeded'
+		WHERE lower(j.repo)=? AND j.pull_request=? AND j.type IN ('review','implement')`, repo, pr)
 	if err != nil {
 		return boardevidence.Fact{}, err
 	}
-	at, err := time.Parse(time.DateTime, stamp)
-	if err != nil || at.IsZero() || !mergedAt.IsZero() && !at.Before(mergedAt) {
+	defer rows.Close()
+	for rows.Next() {
+		var id, stamp string
+		var event int64
+		if err := rows.Scan(&id, &event, &stamp); err != nil {
+			return boardevidence.Fact{}, err
+		}
+		if event > completed[id].event {
+			at, _ := time.Parse(time.DateTime, stamp) // zero is undated
+			completed[id] = completion{event, at}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return boardevidence.Fact{}, err
+	}
+
+	// Stored times name a whole second, so one in the second of the merge
+	// proves neither order.
+	mergeSecond := mergedAt.Truncate(time.Second)
+	afterMerge := func(at time.Time) bool {
+		return !mergedAt.IsZero() && !at.Before(mergeSecond.Add(time.Second))
+	}
+	proven := jobs[:0]
+	var uncertain []Job
+	for _, job := range jobs {
+		// Authorship recorded later still counts against independence.
+		if job.Type != "review" {
+			proven = append(proven, job)
+			continue
+		}
+		created, _ := time.Parse(time.DateTime, job.CreatedAt)
+		if job.State != "succeeded" {
+			if !afterMerge(created) {
+				proven = append(proven, job)
+			}
+			continue
+		}
+		done := completed[job.ID].at
+		switch {
+		case afterMerge(done) || done.IsZero() && afterMerge(created):
+			// It cannot have stood at the merge.
+		case done.IsZero() || done.Before(created) || !mergedAt.IsZero() && !done.Before(mergeSecond):
+			uncertain = append(uncertain, job)
+		default:
+			proven = append(proven, job)
+		}
+	}
+	id := s.boardApproval(proven, repo, pr, head, severity)
+	done := completed[id]
+	if !boardid.ValidSource(id) || done.at.IsZero() {
 		return boardevidence.Fact{}, nil
 	}
-	return boardevidence.Fact{SourceKind: "review", SourceID: id, SourceVersion: event,
-		Subject: fmt.Sprintf("pr:%d:%s:review:%s", pr, head, DefaultReviewPurpose), Outcome: "approved", OccurredAt: at}, nil
+	// A verdict of uncertain time is never cited and never clears an
+	// objection, but its own objection leaves the approval unknown. Add each
+	// one alone, so that one cannot clear another.
+	for _, job := range uncertain {
+		if s.boardApproval(append(proven, job), repo, pr, head, severity) == "" {
+			return boardevidence.Fact{}, nil
+		}
+	}
+	return boardevidence.Fact{SourceKind: "review", SourceID: id, SourceVersion: done.event,
+		Subject: fmt.Sprintf("pr:%d:%s:review:%s", pr, head, DefaultReviewPurpose), Outcome: "approved", OccurredAt: done.at}, nil
 }

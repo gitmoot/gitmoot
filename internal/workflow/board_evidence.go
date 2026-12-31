@@ -18,6 +18,20 @@ func BoardApproval(jobs []db.Job, repo string, pr int, head, severity string) st
 		if err != nil || !strings.EqualFold(p.Repo, repo) || p.PullRequest != pr {
 			return ""
 		}
+		implementation := job.Type == "implement"
+		if !implementation {
+			// An outside request is neither a daemon verdict nor a veto.
+			if job.ExternallyDriven || p.PostMergeReview ||
+				db.ReviewRequestPurpose(p.ReviewPurpose, false, "") != db.DefaultReviewPurpose {
+				continue
+			}
+			if strings.TrimSpace(p.HeadSHA) == "" {
+				return ""
+			}
+			if p.HeadSHA != head {
+				continue
+			}
+		}
 		// The gate correlates literal names. Canonicalize only the private
 		// projection, never the recorded payload or the gate's own inputs.
 		if p.Repo != repo {
@@ -27,25 +41,15 @@ func BoardApproval(jobs []db.Job, repo string, pr int, head, severity string) st
 				return ""
 			}
 		}
-		if job.Type == "implement" {
-			implementations = append(implementations, job)
-			if p.HeadSHA == head && job.State == string(JobSucceeded) && !job.RootKilled {
-				implemented = true
-			}
-			continue
-		}
-		if p.PostMergeReview || db.ReviewRequestPurpose(p.ReviewPurpose, false, "") != db.DefaultReviewPurpose {
-			continue
-		}
-		// An outside request is neither a daemon verdict nor a veto.
-		if job.ExternallyDriven {
-			continue
-		}
-		if strings.TrimSpace(p.HeadSHA) == "" {
-			return ""
-		}
-		if p.HeadSHA == head {
+		if !implementation {
 			reviews = append(reviews, job)
+			continue
+		}
+		implementations = append(implementations, job)
+		// A skipped implementation also succeeds, but wrote nothing.
+		if p.HeadSHA == head && job.State == string(JobSucceeded) && !job.RootKilled &&
+			p.Result != nil && p.Result.Decision == "implemented" {
+			implemented = true
 		}
 	}
 	if !implemented {

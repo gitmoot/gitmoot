@@ -1260,6 +1260,9 @@ func formatBoardChangeLine(c db.BoardChange, includeRevision bool) string {
 	if c.Replaces != "" {
 		parts = append(parts, "replaces="+boardSafeToken(c.Replaces))
 	}
+	if original := c.RestoredEventID(); original != "" {
+		parts = append(parts, "restored_from="+original)
+	}
 	if !c.OccurredAt.IsZero() {
 		parts = append(parts, "occurred="+formatBoardTime(c.OccurredAt))
 	}

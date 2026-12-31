@@ -135,7 +135,8 @@ type TrainBase struct {
 // TrainCommit is a Git commit. The reader supplies those between a train, its
 // base and main; ancestry that they do not show is unknown, neither assumed nor
 // ruled out. Empty Parents therefore says that the commit is a root; one with
-// unknown parents must be left out. Workflows maps a workflow path to its blob
+// unknown parents must be left out. The history of a base must reach back far
+// enough to show that it does not hold a member. Workflows maps a path to its blob
 // and is needed for trains and their bases.
 type TrainCommit struct {
 	Producer, Commit string
@@ -162,8 +163,9 @@ func TrainFacts(t Target, h TrainHistory) (facts []Fact, members map[int]string)
 	if t.Epoch < 1 || !boardid.ValidProject(t.Project) || !boardid.Valid(t.Attempt) || !boardid.ValidRevision(t.Revision) {
 		return nil, nil
 	}
-	v := newTrainView(t.Project, h)
-	r := newTrainRoster(v, trainRelease(t, h))
+	release := trainRelease(t, h)
+	v := newTrainView(t.Project, release, h)
+	r := newTrainRoster(v, release)
 
 	facts = v.checkFacts(t.Revision, r.verdict(v, t.Revision))
 	facts = append(facts, v.landingFacts(t.Revision)...)
@@ -259,7 +261,10 @@ type trainView struct {
 	bases     map[string]string
 	runs      map[int64]trainRunHistory
 	snapshots []TrainSnapshot
-	replaced  map[string]bool
+	// replaced holds the trains that a roster of the bound release replaces. A
+	// roster without a label may belong to it. Without a bound release every
+	// roster counts, as any of them may be the one that ended the train.
+	replaced map[string]bool
 	// named holds, per train and run, the last attempt that any roster named.
 	// That the attempt exists stays known when the roster no longer holds.
 	named     map[string]map[int64]int64
@@ -286,7 +291,7 @@ type trainVerdict struct {
 	run, attempt int64
 }
 
-func newTrainView(project string, h TrainHistory) *trainView {
+func newTrainView(project, release string, h TrainHistory) *trainView {
 	v := &trainView{source: h.Source, ancestors: map[string]map[string]bool{}, landings: map[string]trainLanding{}}
 	v.readCommits(h.Commits)
 	v.readMain(project, h.Main, h.Bases)
@@ -300,8 +305,10 @@ func newTrainView(project string, h TrainHistory) *trainView {
 		s = normalTrainSnapshot(s)
 		v.snapshots = append(v.snapshots, s)
 		if validTrainSnapshot(s) {
-			for _, train := range s.Replaces {
-				v.replaced[train] = true
+			if release == "" || s.Release == "" || s.Release == release {
+				for _, train := range s.Replaces {
+					v.replaced[train] = true
+				}
 			}
 			if v.named[s.Train] == nil {
 				v.named[s.Train] = map[int64]int64{}
@@ -469,6 +476,17 @@ func (v *trainView) gaps(from, base string) (unknown []string) {
 		}
 	}
 	return unknown
+}
+
+// mayHide reports whether commit could be hidden below one of the gaps. It
+// cannot be below a gap that it builds on itself. The walk is not kept, so that
+// memory does not grow with the number of commits asked about.
+func (v *trainView) mayHide(gaps []string, commit string) bool {
+	if len(gaps) == 0 {
+		return false
+	}
+	older := trainWalk(v.parents, commit)
+	return slices.ContainsFunc(gaps, func(gap string) bool { return !older[gap] })
 }
 
 // obscured returns the commits that may hold the train without Git showing it,
@@ -732,7 +750,8 @@ func validTrainSnapshot(s TrainSnapshot) bool {
 // trainSplitState describes one split by the latest roster of each train.
 // children counts the open, unreplaced trains whose known roster carries it; an
 // older roster does not show that they still do. It is broken if the rosters
-// disagree about it.
+// disagree about it, except those of trains that are known to be replaced or
+// closed: a train closed before a gap may be open again.
 type trainSplitState struct {
 	of       int
 	replaces []string
@@ -783,7 +802,8 @@ func newTrainRoster(v *trainView, release string) *trainRoster {
 	}
 	for _, e := range r.latest {
 		s := e.record
-		if s.Split == nil {
+		settled := e.seq >= r.settled
+		if s.Split == nil || v.replaced[s.Train] || settled && s.State != "open" {
 			continue
 		}
 		split := r.splits[s.Split.ID]
@@ -794,7 +814,7 @@ func newTrainRoster(v *trainView, release string) *trainRoster {
 		if split.of != s.Split.Of || !slices.Equal(split.replaces, s.Replaces) {
 			split.broken = true
 		}
-		if e.seq >= r.settled && s.State == "open" && !v.replaced[s.Train] {
+		if settled {
 			split.children++
 		}
 	}
@@ -852,14 +872,19 @@ func (r *trainRoster) active(v *trainView, train string, above map[string]bool) 
 	return r.active(v, s.After, above)
 }
 
-// membersHold compares a roster with Git and with the other open trains.
+// membersHold compares a roster with Git and with the other open trains. The
+// train brought in a member only if Git proves that its base did not hold it.
 func (r *trainRoster) membersHold(v *trainView, s TrainSnapshot) bool {
 	heads := map[int]string{}
 	for _, m := range s.Members {
 		heads[m.PR] = m.Head
 	}
+	baseGaps := v.gaps(s.Base, "")
 	for _, m := range s.Members {
 		if !v.within(m.Head, s.Train) || m.Via != 0 && !v.within(m.Head, heads[m.Via]) {
+			return false
+		}
+		if v.within(m.Head, s.Base) || v.mayHide(baseGaps, m.Head) {
 			return false
 		}
 	}
@@ -882,10 +907,14 @@ func (r *trainRoster) membersHold(v *trainView, s TrainSnapshot) bool {
 			continue
 		}
 		// What a gap below the relisted head hides, that head builds on.
+		var elsewhere []string
 		for _, gap := range gaps {
 			if !v.within(gap, relisted) {
-				return false
+				elsewhere = append(elsewhere, gap)
 			}
+		}
+		if v.mayHide(elsewhere, w.Head) {
+			return false
 		}
 	}
 	for train, other := range r.latest {

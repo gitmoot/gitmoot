@@ -162,6 +162,102 @@ func TestBoardEvidenceRestorationResumesUnread(t *testing.T) {
 	}
 }
 
+func TestBoardEvidenceRetiredRestoration(t *testing.T) {
+	ctx := context.Background()
+	f := newBoardFixture(t)
+	ref := f.open(0).Ref
+	question := f.question("ann", "bob", ref)
+	cut := boardInstallCut(ref)
+	f.s.SetBoardEvidenceReader(func(context.Context, *sql.Tx, be.Target, int64) (be.Snapshot, error) {
+		return cut, nil
+	}, nil)
+	now := boardTestNow.Add(time.Hour)
+	lead := f.as("lead")
+	for _, complete := range []bool{true, false, true} {
+		cut.Position++
+		cut.Complete = complete
+		if ok, err := f.s.ReconcileBoardEvidence(ctx, ref, now); err != nil || ok != complete {
+			t.Fatalf("cut %d: %t %v", cut.Position, ok, err)
+		}
+	}
+	in := f.openInput(ref.Epoch)
+	in.Revision = strings.Repeat("b", 40)
+	if _, err := f.s.OpenBoard(ctx, lead, in, now); err != nil {
+		t.Fatal(err)
+	}
+	old, err := f.s.BoardCurrent(ctx, lead, BoardRead{Ref: ref, Limit: 1}, now)
+	if err != nil || old.More || len(old.Items) != 1 || old.Items[0].EventID != question.EventID {
+		t.Fatalf("expected only the direct question, got %+v %v", old, err)
+	}
+	history, err := f.s.BoardChanges(ctx, lead, BoardRead{Ref: ref}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var links []int64
+	for _, item := range history.Items {
+		if item.RestoredFrom != 0 && item.Basis == BoardBasisObserved {
+			links = append(links, item.RestoredFrom)
+		}
+	}
+	if !slices.Equal(links, []int64{2, 3}) {
+		t.Fatalf("lost original proof links: %v", links)
+	}
+}
+
+func TestBoardEvidenceUnprojectedReceipts(t *testing.T) {
+	for _, stream := range []string{"installer", "verifier"} {
+		t.Run(stream, func(t *testing.T) {
+			ctx := context.Background()
+			f := newBoardFixture(t)
+			ref := f.open(0).Ref
+			cut := boardInstallCut(ref)
+			// Producer logs may share an ID.
+			cut.Install.Verifications[0].ID = "second"
+			receipt := &cut.Install.Verifications[0]
+			if stream == "installer" {
+				receipt = &cut.Install.Installations[1]
+			}
+			original := *receipt
+			if stream == "installer" {
+				receipt.Release = "other"
+			} else {
+				receipt.Artifact = "sha256:" + strings.Repeat("f", 64)
+			}
+			unmatched := *receipt
+			f.s.SetBoardEvidenceReader(func(context.Context, *sql.Tx, be.Target, int64) (be.Snapshot, error) {
+				return cut, nil
+			}, nil)
+			now := boardTestNow.Add(time.Hour)
+			check := func(want bool) {
+				t.Helper()
+				cut.Position++
+				if ok, err := f.s.ReconcileBoardEvidence(ctx, ref, now); err != nil || ok != want {
+					t.Fatalf("cut %d: %v %v, want %v", cut.Position, ok, err, want)
+				}
+			}
+			check(true)
+			cut.Complete = false
+			check(false)
+			cut.Complete = true
+			*receipt = original
+			check(false)
+			if page, err := f.s.BoardCurrent(ctx, f.as("lead"), BoardRead{Ref: ref}, now); err != nil || len(page.Items) != 0 {
+				t.Fatalf("rewritten receipt proved readiness: %+v %v", page.Items, err)
+			}
+			*receipt = unmatched
+			if stream == "verifier" {
+				original.Seq, original.Replaces, original.ID = 2, unmatched.ID, "corrected"
+				cut.Install.Verifications = append(cut.Install.Verifications, original)
+				check(true)
+				page, err := f.s.BoardCurrent(ctx, f.as("lead"), BoardRead{Ref: ref}, now)
+				if err != nil || len(page.Items) != 2 || page.Items[1].SourceID != "corrected" {
+					t.Fatalf("new receipt did not establish verification: %+v %v", page.Items, err)
+				}
+			}
+		})
+	}
+}
+
 func TestBoardEvidenceRejectsChangedArtifact(t *testing.T) {
 	for _, advance := range []int64{0, 1} {
 		ctx := context.Background()

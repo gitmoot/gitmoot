@@ -46,12 +46,14 @@ func (s Snapshot) Facts() ([]Fact, map[int]string, map[int]Fact) {
 	for _, p := range s.Pulls {
 		pr := p.PR
 		n := int(pr.Number)
-		if !strings.EqualFold(p.Repo, s.Target.Project) || members[n] == "" || pr.HeadSHA != members[n] || !pr.Merged {
+		if !strings.EqualFold(p.Repo, s.Target.Project) || members[n] == "" || !pr.Merged {
 			continue
 		}
 		at, err := time.Parse(time.RFC3339Nano, pr.MergedAt)
 		var f Fact
-		if err == nil && !at.IsZero() && pr.State == "closed" && boardid.ValidRevision(pr.MergeSHA) {
+		// Another merged head contradicts the roster even if a second
+		// observation matches it. Neither can establish a cutoff.
+		if pr.HeadSHA == members[n] && err == nil && !at.IsZero() && pr.State == "closed" && boardid.ValidRevision(pr.MergeSHA) {
 			f = Fact{SourceKind: "merge", SourceID: fmt.Sprintf("pull/%d/merge/%s", n, pr.MergeSHA),
 				SourceVersion: 1, Subject: fmt.Sprintf("pr:%d:%s:merge", n, pr.HeadSHA), Outcome: "merged", OccurredAt: at.UTC()}
 		}

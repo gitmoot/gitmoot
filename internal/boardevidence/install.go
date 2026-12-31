@@ -96,7 +96,7 @@ func InstallFacts(t Target, h InstallHistory) []Fact {
 	installations := installChains(h.Release.Repo, h.Installer, h.Installations, "installed", "rolled_back", "withdrawn")
 	var verifications map[installSlot]installChain
 	var behind map[installSlot]bool
-	if identifier.MatchString(h.Verifier) && h.Verifier != h.Installer {
+	if len(h.Verifications) != 0 && identifier.MatchString(h.Verifier) && h.Verifier != h.Installer {
 		behind = installsBehind(h)
 		verifications = installChains(h.Release.Repo, h.Verifier, h.Verifications, "verified", "withdrawn")
 	}
@@ -156,12 +156,18 @@ func installChains(repo, producer string, receipts []InstallReceipt, kinds ...st
 // slot it covers. An event missing from the whole log concerns all slots if the
 // verifier does not fully say where it belongs.
 func installsBehind(h InstallHistory) map[installSlot]bool {
-	// A contradictory log can have one ID in several slots.
-	slots := make(map[string][]installSlot, len(h.Installations))
+	// Only a contradictory log needs more than one slot for an ID.
+	slots := make(map[string]installSlot, len(h.Installations))
+	var extra map[string][]installSlot
 	for _, r := range h.Installations {
 		slot := installSlot{r.Component, r.Destination}
-		if at := slots[r.ID]; !slices.Contains(at, slot) {
-			slots[r.ID] = append(at, slot)
+		if first, ok := slots[r.ID]; !ok {
+			slots[r.ID] = slot
+		} else if first != slot && !slices.Contains(extra[r.ID], slot) {
+			if extra == nil {
+				extra = make(map[string][]installSlot)
+			}
+			extra[r.ID] = append(extra[r.ID], slot)
 		}
 	}
 	behind := map[installSlot]bool{}
@@ -179,7 +185,7 @@ func installsBehind(h InstallHistory) map[installSlot]bool {
 		at, known := slots[v.Verifies]
 		if !known && (slot.component == "" || slot.destination == "") {
 			behind[installSlot{}] = true
-		} else if !slices.ContainsFunc(at, slot.covers) {
+		} else if !known || !slot.covers(at) && !slices.ContainsFunc(extra[v.Verifies], slot.covers) {
 			behind[slot] = true
 		}
 	}
@@ -276,18 +282,16 @@ func sameInstalled(a, b InstallReceipt) bool {
 
 func installFact(r InstallReceipt, kind, subject, outcome string, current bool) Fact {
 	return Fact{SourceKind: kind, SourceID: r.ID, SourceVersion: r.Seq, Subject: subject, Outcome: outcome,
-		OccurredAt: r.At, Historical: !current, ReceiptDigest: installDigest(r)}
+		OccurredAt: r.At, Historical: !current, ReceiptDigest: r.Digest()}
 }
 
-// installDigest identifies every field of a receipt, so that other content
-// under the same event ID is not the same fact. Digests are stored: changing
-// the encoding makes every known receipt look changed. installChains has
-// already converted r.At to UTC.
-func installDigest(r InstallReceipt) string {
+// Digest identifies the immutable receipt, even before it proves a fact.
+// Digests are stored: changing the encoding invalidates known receipts.
+func (r InstallReceipt) Digest() string {
 	sum := sha256.Sum256(fmt.Appendf(nil, "%+q", []string{
 		r.Producer, r.ID, strconv.FormatInt(r.Seq, 10), r.Kind, r.Repo, r.Component, r.Destination,
 		r.Release, r.Attempt, r.Revision, r.Tree, r.Artifact, r.Replaces, r.Restores, r.Verifies,
-		r.At.Format(time.RFC3339Nano),
+		r.At.UTC().Format(time.RFC3339Nano),
 	}))
 	return hex.EncodeToString(sum[:])
 }
