@@ -12,18 +12,27 @@ import (
 	"github.com/gitmoot/gitmoot/internal/db"
 )
 
+// verifyBoardLocalFile enforces the local board trust boundary: a single-linked,
+// operator-owned regular file that is not writable by group or others.
+func verifyBoardLocalFile(path string) error {
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o022 != 0 {
+		return db.ErrBoardUnavailable
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || stat.Nlink != 1 || int(stat.Uid) != os.Geteuid() {
+		return db.ErrBoardUnavailable
+	}
+	return nil
+}
+
 // Only bind the policy beside this database. Never let a second home with a
 // linked database supply an alternate roster (including a bogus empty hold list).
 func bindBoardPolicy(paths config.Paths, store *db.Store) {
 	store.SetBoardPolicy(func(_ context.Context, project string) (db.BoardPolicy, error) {
 		for _, path := range [...]string{paths.Database, paths.ConfigFile} {
-			info, err := os.Lstat(path)
-			if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o022 != 0 {
-				return db.BoardPolicy{}, db.ErrBoardUnavailable
-			}
-			stat, ok := info.Sys().(*syscall.Stat_t)
-			if !ok || stat.Nlink != 1 || int(stat.Uid) != os.Geteuid() {
-				return db.BoardPolicy{}, db.ErrBoardUnavailable
+			if err := verifyBoardLocalFile(path); err != nil {
+				return db.BoardPolicy{}, err
 			}
 		}
 		b, err := config.LoadBoard(paths, project)

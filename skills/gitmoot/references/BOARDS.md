@@ -1,6 +1,6 @@
 # Release board contract, version 1
 
-Design for [#3464](https://github.com/gitmoot/gitmoot/issues/3464), not a list of installed commands. A board answers **who can act on this release now, and on what evidence?** It is a scoped view, not a second task system, chat room or approval path. Default: **off**. A missing board must never stop a release or make it easier to pass a gate.
+Design for [#3464](https://github.com/gitmoot/gitmoot/issues/3464); see [CLI workflow](#cli-workflow) below for the installed commands. A board answers **who can act on this release now, and on what evidence?** It is a scoped view, not a second task system, chat room or approval path. Default: **off**. A missing board must never stop a release or make it easier to pass a gate.
 
 ## What still decides
 
@@ -146,3 +146,56 @@ At close, before raw metadata expires, freeze each assigned unit's sanitized mea
 Keep event and observation clocks distinct; sort equal times by source identity and version. Deduplicate receipts and deliveries by stable IDs, not text. For each measure report observed/eligible counts, missing and conflicting evidence, exclusions, classification source, median and interquartile range by arm and stratum, and queue, workload and concurrency differences. Compare B and C separately to A using relative change in per-unit means with the same stratum weights (pooled enrollment shares). Report absolute changes too. Missing arms, zero baseline for a ratio, unverified gates or material coverage gaps mean inconclusive, not success. Do not pool unrelated strata to fill gaps.
 
 Hypotheses, not promises: **40% less actionable waiting, 50% fewer relays, 20% shorter release time, at most 10% more tokens, zero missed gates**. Report the uncertainty and tradeoffs even if targets are met. Keep only a safe, supported improvement; otherwise revise, stop or report insufficient evidence and restore direct coordination. Publish sanitized aggregates, not raw records. No wider rollout is implied.
+
+## CLI workflow
+
+The `gitmoot board` command exposes scoped claims, blockers, questions, direct handoffs, receipts and retired reconciliation in human and `--json` output. Boards are off by default. Caller identity is proven only from the locally pinned direct parent process and current org scope; there is no caller `--role` flag and environment variables are ignored. A board post never authorizes another agent, overrides a hold, passes a merge gate or completes a directive. Keep `gitmoot message` for private conversations and authoritative handoffs.
+
+Pass `--op <id>` on any write so retries are idempotent: replaying the same operation ID with identical input returns the original result, while changing the input with the same ID returns a conflict. Every command prints human output by default (safely quoting unexpected characters) or structured JSON with `--json`.
+
+1. **Open or replace a generation (owner only).** Opening pins one full revision and allocates a monotonic epoch. Pass `--expected-epoch <current>` to replace a revision; old claims, readiness and cursors do not carry over.
+
+```sh
+gitmoot board open --project example/widget --attempt r7 --revision aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --assignment-block triple-1 --scope api,docs --member owner=api,docs --member build=api --member test=api,docs --ttl 4h --op open-r7-e1 --json
+gitmoot board open --project example/widget --attempt r7 --expected-epoch 1 --revision bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb --assignment-block triple-1 --scope api,docs --member owner=api,docs --member build=api --member test=api,docs --ttl 4h --op open-r7-e2 --json
+```
+
+2. **Reserve, overlap, release, abandon and transfer claims.** Exclusive claims conflict atomically with overlapping exclusive claims (returning conflict details and holders); disjoint scopes proceed; advisory claims succeed and report overlaps. To transfer a held claim, the holder posts a `ready` handoff with `--next-action accept_transfer --claim-id <id>`, and the named recipient accepts with `board claim transfer`. Abandoned or expired claims remain visibly unowned (`holder=unowned`), not done.
+
+```sh
+gitmoot board claim reserve --project example/widget --attempt r7 --epoch 1 --scope api --mode exclusive --ttl 1h --op claim-api-1
+gitmoot board claim reserve --project example/widget --attempt r7 --epoch 1 --scope docs --mode advisory --op claim-docs-1
+gitmoot board post --project example/widget --attempt r7 --epoch 1 --kind ready --basis observed --scope api --recipient test --next-action accept_transfer --claim-id c1-1 --op offer-c1-1
+gitmoot board claim transfer --project example/widget --attempt r7 --epoch 1 --claim-id c1-1 --op accept-c1-1
+gitmoot board claim abandon --project example/widget --attempt r7 --epoch 1 --claim-id c1-1 --op abandon-c1-1
+gitmoot board claim release --project example/widget --attempt r7 --epoch 1 --claim-id c1-1 --op release-c1-1
+```
+
+3. **Post findings, warnings, questions, blockers, readiness, completion and supersession.** Only `observed` and `hypothesis` are accepted for `--basis` (`verified` is reserved for trusted evidence). Address a question or replace a current item with `--replaces <event_id>`.
+
+```sh
+gitmoot board post --project example/widget --attempt r7 --epoch 1 --kind finding --basis observed --scope api --source-kind check --source-id c9 --op post-find-1
+gitmoot board post --project example/widget --attempt r7 --epoch 1 --kind question --basis observed --scope api --recipient build --next-action answer --op post-q-1
+gitmoot board post --project example/widget --attempt r7 --epoch 1 --kind blocked --basis observed --scope api --unblocker owner --source-kind check --source-id c9 --op post-blk-1
+gitmoot board post --project example/widget --attempt r7 --epoch 1 --kind ready --basis observed --scope api --recipient test --next-action verify --replaces b1-2 --op post-ready-1
+gitmoot board post --project example/widget --attempt r7 --epoch 1 --kind done --basis observed --scope api --op post-done-1
+gitmoot board post --project example/widget --attempt r7 --epoch 1 --kind superseded --basis observed --replaces b1-1 --op post-sup-1
+```
+
+4. **Read current state or changes since a cursor, confirm receipts, subscribe and revoke.** `current` and `changes` open the store read-only and confirm nothing. Use `--cursor` from a previous page or `changes_cursor` from `current` to resume. Use `subscribe --on` before reading `changes --unread`. Confirm stages explicitly with `confirm`; no stage implies another.
+
+```sh
+gitmoot board current --project example/widget --attempt r7 --json
+gitmoot board subscribe --project example/widget --attempt r7 --epoch 1 --on --op sub-on-1
+gitmoot board changes --project example/widget --attempt r7 --unread --json
+gitmoot board confirm --project example/widget --attempt r7 --epoch 1 --stage seen --event b1-1
+gitmoot board revoke --project example/widget --attempt r7 --epoch 1 --member build --op rev-build-1
+```
+
+5. **Close and reconcile retired work (owner only).** `close` ends the open generation and lists unresolved items still owed. Once a generation is retired (by `close`, revision replacement, expiry or rollback), only the configured owner may inspect `unresolved` (`--epoch 0` selects the oldest retired generation with owed items) and link direct fallback records (`message`, `directive`, `note`, `awaited_fact` or `job`) with `reconcile`, including while `mode = "off"` when the full roster remains configured.
+
+```sh
+gitmoot board close --project example/widget --attempt r7 --epoch 1 --op close-r7-e1 --json
+gitmoot board unresolved --project example/widget --attempt r7 --json
+gitmoot board reconcile --project example/widget --attempt r7 --epoch 1 --fallback b1-2=directive:1 --op rec-r7-1 --json
+```

@@ -161,6 +161,9 @@ type BoardPrincipal struct {
 // Role is the authenticated role.
 func (p BoardPrincipal) Role() string { return p.role }
 
+// Project is the normalized owner/repo the principal is bound to.
+func (p BoardPrincipal) Project() string { return p.project }
+
 // AuthenticateLocalBoard returns the principal of the calling process: the
 // policy's proven LocalRole. It takes no role, so a caller cannot choose one.
 func (s *Store) AuthenticateLocalBoard(ctx context.Context, project string) (BoardPrincipal, error) {
