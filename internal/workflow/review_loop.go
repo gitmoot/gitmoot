@@ -156,7 +156,7 @@ func findRepeatedReviewers(ctx context.Context, store *db.Store, repo string, pu
 			// That made a role's own verdict unmatchable by a requester named for
 			// that same role (#1950 F2, #2008). The verdict carries the role RAW and
 			// the fold stays in one place.
-			name, _ := ReviewerIdentity(verdict.Agent, verdict.ActingOrgRole)
+			name, _ := db.ReviewerIdentity(verdict.Agent, verdict.ActingOrgRole)
 			agent := strings.ToLower(name)
 			if agent == "" {
 				continue
@@ -195,7 +195,7 @@ func findRepeatedReviewers(ctx context.Context, store *db.Store, repo string, pu
 		}
 		// Reported as the RESOLVED identity for the same reason it is indexed as
 		// one: a match whose author renders empty names nobody.
-		evidenceAgent, _ := ReviewerIdentity(evidence.Agent, evidence.ActingOrgRole)
+		evidenceAgent, _ := db.ReviewerIdentity(evidence.Agent, evidence.ActingOrgRole)
 		match := ReviewLoopMatch{
 			JobID:       evidence.JobID,
 			Agent:       evidenceAgent,

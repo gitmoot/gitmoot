@@ -773,8 +773,8 @@ func requestReviewJob(ctx context.Context, store *db.Store, opts reviewRequestOp
 		return reviewRequestOutput{}, err
 	}
 	if opts.supersede != "" {
-		newIdentity, _ := workflow.ReviewerIdentity(reviewer.Name, opts.role)
-		oldIdentity, _ := workflow.ReviewerIdentity(supersededJob.Agent, supersededPayloadRole(supersededJob))
+		newIdentity, _ := db.ReviewerIdentity(reviewer.Name, opts.role)
+		oldIdentity, _ := db.ReviewerIdentity(supersededJob.Agent, supersededPayloadRole(supersededJob))
 		if newIdentity == "" || newIdentity != oldIdentity {
 			abandonClaim()
 			return reviewRequestOutput{}, fmt.Errorf("review request --supersede: reviewer identity %q differs from the superseded review's %q; the merge gate would never let it replace that verdict", newIdentity, oldIdentity)

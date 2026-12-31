@@ -74,13 +74,23 @@ func parseBoardEventID(epoch int64, id string) (int64, bool) {
 	return seq, ok && err == nil && seq > 0 && id == boardEventID(epoch, seq)
 }
 
+// boardActionable drops claim offers nobody can accept any more, because the
+// offer or its claim has expired or has no holder. They stay in the history,
+// and the claim itself stays visible as unowned. It takes the time twice.
+const boardActionable = `(c.kind != 'ready' OR c.claim_id = '' OR (c.expires_at = '' OR c.expires_at > ?)
+	AND EXISTS(SELECT 1 FROM board_changes held WHERE held.epoch = c.epoch AND held.claim_id = c.claim_id
+		AND held.kind = 'claim' AND held.retired_seq = 0 AND held.claim_action IN ('reserve', 'transfer')
+		AND (held.expires_at = '' OR held.expires_at > ?)))`
+
 // currentBoardChangeTx returns one item that is still current.
 func currentBoardChangeTx(ctx context.Context, a *boardAccess, eventID string) (BoardChange, error) {
 	seq, ok := parseBoardEventID(a.board.Epoch, eventID)
 	if !ok {
 		return BoardChange{}, fmt.Errorf("%w: event ID", ErrBoardInvalid)
 	}
-	found, err := queryBoardChanges(ctx, a.tx, a.now, `c.epoch = ? AND c.seq = ? AND c.retired_seq = 0`, a.board.Epoch, seq)
+	stamp := formatWorkspaceTime(a.now)
+	found, err := queryBoardChanges(ctx, a.tx, a.now, `c.epoch = ? AND c.seq = ? AND c.retired_seq = 0 AND `+boardActionable,
+		a.board.Epoch, seq, stamp, stamp)
 	if err != nil {
 		return BoardChange{}, err
 	}
@@ -511,12 +521,12 @@ func reserveBoardWorkTx(ctx context.Context, a *boardAccess, in BoardClaim) (Boa
 		return out, err
 	}
 	var exclusive []BoardChange
-	var unowned []int64
+	var unowned []BoardChange
 	for _, claim := range claims {
 		switch {
 		case claim.Holder == "":
 			if boardSubset(claim.Scope, in.Scopes) {
-				unowned = append(unowned, claim.Seq)
+				unowned = append(unowned, claim)
 			}
 		case boardOverlaps(claim.Scope, in.Scopes):
 			out.Overlaps = append(out.Overlaps, claim)
@@ -533,12 +543,27 @@ func reserveBoardWorkTx(ctx context.Context, a *boardAccess, in BoardClaim) (Boa
 	if err != nil {
 		return BoardClaimed{}, err
 	}
-	for _, seq := range unowned {
-		if err := retireBoardChangeTx(ctx, a, seq, out.Claim.Seq); err != nil {
+	for _, claim := range unowned {
+		if err := retireBoardClaimTx(ctx, a, claim, out.Claim.Seq); err != nil {
 			return BoardClaimed{}, err
 		}
 	}
 	return out, nil
+}
+
+// retireBoardClaimTx retires a claim's state together with its offers, which
+// mean nothing without it.
+func retireBoardClaimTx(ctx context.Context, a *boardAccess, claim BoardChange, by int64) error {
+	retire, err := boardClaimOffersTx(ctx, a, claim.ClaimID)
+	if err != nil {
+		return err
+	}
+	for _, old := range append(retire, claim) {
+		if err := retireBoardChangeTx(ctx, a, old.Seq, by); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // boardClaimTx returns the current state of a claim.
@@ -567,19 +592,11 @@ func endBoardClaimTx(ctx context.Context, a *boardAccess, claim BoardChange, act
 	if action == BoardClaimTransfer {
 		next.Responsible, next.Successor, next.ClaimFrom, next.ExpiresAt = successor, successor, claim.Holder, claim.ExpiresAt
 	}
-	retire, err := boardClaimOffersTx(ctx, a, claim.ClaimID)
+	next, err := appendBoardChangeTx(ctx, a, next)
 	if err != nil {
 		return BoardChange{}, err
 	}
-	if next, err = appendBoardChangeTx(ctx, a, next); err != nil {
-		return BoardChange{}, err
-	}
-	for _, old := range append(retire, claim) {
-		if err := retireBoardChangeTx(ctx, a, old.Seq, next.Seq); err != nil {
-			return BoardChange{}, err
-		}
-	}
-	return next, nil
+	return next, retireBoardClaimTx(ctx, a, claim, next.Seq)
 }
 
 // BoardEvidence is an occurrence that an authoritative record in this store

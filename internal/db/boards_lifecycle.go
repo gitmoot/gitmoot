@@ -10,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/gitmoot/gitmoot/internal/boardid"
 )
 
 // BoardMemberInput enrolls one role and the scopes it was assigned.
@@ -35,12 +37,14 @@ type BoardOpen struct {
 	ExpiresAt time.Time
 }
 
-// BoardOpened is a new generation, with the generation it replaced and the work
-// that one left unresolved.
+// BoardOpened is a new generation and the generation it replaced.
 type BoardOpened struct {
-	Ref           BoardRef      `json:"ref"`
-	ReplacedEpoch int64         `json:"replaced_epoch,omitempty"`
-	Unresolved    []BoardChange `json:"unresolved,omitempty"`
+	Ref           BoardRef `json:"ref"`
+	ReplacedEpoch int64    `json:"replaced_epoch,omitempty"`
+	// ReplacedUnresolved is how many items the replaced generation still owed at
+	// that moment. Only a number, as this result outlives that generation; read
+	// the items with UnresolvedBoard.
+	ReplacedUnresolved int `json:"replaced_unresolved,omitempty"`
 }
 
 // OpenBoard opens the attempt's board under a new epoch. Only the configured
@@ -53,7 +57,7 @@ func (s *Store) OpenBoard(ctx context.Context, p BoardPrincipal, in BoardOpen, n
 		return BoardOpened{}, err
 	}
 	in.Project, in.ExpiresAt = ref.Project, in.ExpiresAt.UTC()
-	if !boardRevisionPattern.MatchString(in.Revision) || !boardIDPattern.MatchString(in.AssignmentBlock) {
+	if !boardRevisionPattern.MatchString(in.Revision) || !boardid.Valid(in.AssignmentBlock) {
 		return BoardOpened{}, fmt.Errorf("%w: revision or assignment block", ErrBoardInvalid)
 	}
 	var err error
@@ -91,11 +95,6 @@ func (s *Store) OpenBoard(ctx context.Context, p BoardPrincipal, in BoardOpen, n
 		out, err = boardOperation(ctx, a, ref, "open", in.OperationID, in, func() (BoardOpened, int64, error) {
 			return openBoardTx(ctx, a, ref, in)
 		})
-		if err != nil || out.ReplacedEpoch == 0 {
-			return err
-		}
-		// Read, not stored: the old generation's metadata must not outlive it.
-		out.Unresolved, err = unresolvedBoardChangesTx(ctx, a.tx, BoardRef{ref.Project, ref.Attempt, out.ReplacedEpoch}, a.now)
 		return err
 	})
 	if err != nil {
@@ -135,6 +134,12 @@ func openBoardTx(ctx context.Context, a *boardAccess, ref BoardRef, in BoardOpen
 			state = BoardStateSuperseded
 		}
 		if err := endBoardTx(ctx, a.tx, a.board.Epoch, state, a.now); err != nil {
+			return out, 0, err
+		}
+	}
+	if a.board != nil {
+		var err error
+		if out.ReplacedUnresolved, err = countOwedBoardItemsTx(ctx, a.tx, a.board.Epoch, a.now); err != nil {
 			return out, 0, err
 		}
 	}
@@ -224,7 +229,7 @@ func (s *Store) CloseBoard(ctx context.Context, p BoardPrincipal, in BoardClose,
 			if err := endBoardTx(ctx, a.tx, in.Ref.Epoch, BoardStateClosed, a.now); err != nil {
 				return BoardClosed{}, 0, err
 			}
-			unresolved, err := unresolvedBoardChangesTx(ctx, a.tx, in.Ref, a.now)
+			unresolved, err := queryBoardChanges(ctx, a.tx, a.now, owedBoardItems+` ORDER BY c.seq`, owedBoardArgs(in.Ref.Epoch, a.now)...)
 			return BoardClosed{Ref: in.Ref, State: BoardStateClosed, Unresolved: unresolved}, in.Ref.Epoch, err
 		})
 		return err
@@ -238,13 +243,88 @@ func (s *Store) CloseBoard(ctx context.Context, p BoardPrincipal, in BoardClose,
 // boardUnresolvedKinds are the current items somebody still has to act on.
 const boardUnresolvedKinds = `('claim', 'question', 'blocked', 'ready')`
 
-func unresolvedBoardChangesTx(ctx context.Context, tx *sql.Tx, ref BoardRef, now time.Time) ([]BoardChange, error) {
-	return queryBoardChanges(ctx, tx, now, `c.epoch = ? AND b.project = ? AND b.attempt = ?
-		AND c.retired_seq = 0 AND c.kind IN `+boardUnresolvedKinds+` ORDER BY c.seq`, ref.Epoch, ref.Project, ref.Attempt)
+// owedBoardItems selects what keeps an ended generation from being purged; its
+// arguments are owedBoardArgs.
+const owedBoardItems = `c.epoch = ? AND c.retired_seq = 0 AND c.kind IN ` + boardUnresolvedKinds +
+	` AND c.fallback_id = '' AND ` + boardActionable
+
+func owedBoardArgs(epoch int64, now time.Time) []any {
+	stamp := formatWorkspaceTime(now)
+	return []any{epoch, stamp, stamp}
+}
+
+func countOwedBoardItemsTx(ctx context.Context, tx *sql.Tx, epoch int64, now time.Time) (int, error) {
+	var n int
+	err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM board_changes c WHERE `+owedBoardItems, owedBoardArgs(epoch, now)...).Scan(&n)
+	return n, err
+}
+
+// retiredBoardTx returns a generation whose end is recorded. That a switch or
+// clock has ended it is not enough: until CloseBoard, OpenBoard or MaintainBoards
+// records it, its unsent wakes are still pending.
+func retiredBoardTx(ctx context.Context, a *boardAccess, ref BoardRef) (boardRow, error) {
+	board, err := scanBoard(a.tx.QueryRowContext(ctx, `SELECT `+boardColumns+` FROM boards
+		WHERE epoch = ? AND project = ? AND attempt = ?`, ref.Epoch, ref.Project, ref.Attempt))
+	if errors.Is(err, sql.ErrNoRows) {
+		return board, ErrBoardStale
+	}
+	if err == nil && board.state == BoardStateOpen {
+		err = fmt.Errorf("%w: the board has not been retired yet", ErrBoardConflict)
+	}
+	return board, err
+}
+
+// BoardUnresolved is what a retired generation still owes.
+type BoardUnresolved struct {
+	Ref   BoardRef `json:"ref"`
+	State string   `json:"state"`
+	// Items are the first 200 without a fallback, in sequence order. Reconcile
+	// them and read again for the rest.
+	Items     []BoardChange `json:"items"`
+	Remaining int           `json:"remaining"`
+}
+
+// UnresolvedBoard returns the items of a retired generation that still need a
+// fallback. Epoch 0 is the attempt's oldest retired generation that has any.
+func (s *Store) UnresolvedBoard(ctx context.Context, r BoardReconciler, ref BoardRef, now time.Time) (BoardUnresolved, error) {
+	if err := ref.normalize(); err != nil {
+		return BoardUnresolved{}, err
+	}
+	var out BoardUnresolved
+	err := s.withBoardReconciler(ctx, r, ref, false, now, func(a *boardAccess) error {
+		if ref.Epoch == 0 {
+			stamp := formatWorkspaceTime(a.now)
+			err := a.tx.QueryRowContext(ctx, `SELECT b.epoch FROM boards b WHERE b.project = ? AND b.attempt = ? AND b.state != 'open'
+				ORDER BY EXISTS(SELECT 1 FROM board_changes c WHERE c.epoch = b.epoch AND c.retired_seq = 0
+					AND c.kind IN `+boardUnresolvedKinds+` AND c.fallback_id = '' AND `+boardActionable+`) DESC, b.epoch LIMIT 1`,
+				ref.Project, ref.Attempt, stamp, stamp).Scan(&ref.Epoch)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+		}
+		board, err := retiredBoardTx(ctx, a, ref)
+		if err != nil {
+			return err
+		}
+		out.Ref, out.State = board.BoardRef, board.state
+		if out.Remaining, err = countOwedBoardItemsTx(ctx, a.tx, board.Epoch, a.now); err != nil {
+			return err
+		}
+		out.Items, err = queryBoardChanges(ctx, a.tx, a.now, owedBoardItems+` ORDER BY c.seq LIMIT ?`,
+			append(owedBoardArgs(board.Epoch, a.now), boardMaxPage)...)
+		return err
+	})
+	if err != nil {
+		return BoardUnresolved{}, err
+	}
+	return out, nil
 }
 
 // BoardFallback names the record that carries an unresolved item from now on: a
-// message, directive, note, awaited_fact or job in this store.
+// message, directive, note, awaited_fact or job in this store. It must be what
+// SourceKind says, still count, and belong to the board's project. A message or
+// directive that records no project must be between roster roles instead, and
+// addressed to the owner or to the role that owes the item.
 type BoardFallback struct {
 	EventID    string `json:"event_id"`
 	SourceKind string `json:"source_kind"`
@@ -264,9 +344,9 @@ type BoardReconciled struct {
 	Remaining int `json:"remaining"`
 }
 
-// ReconcileBoard links unresolved items of an ended generation to the direct
+// ReconcileBoard links unresolved items of a retired generation to the direct
 // records that carry them. It writes only the link, never those records.
-func (s *Store) ReconcileBoard(ctx context.Context, p BoardPrincipal, in BoardReconcile, now time.Time) (BoardReconciled, error) {
+func (s *Store) ReconcileBoard(ctx context.Context, r BoardReconciler, in BoardReconcile, now time.Time) (BoardReconciled, error) {
 	err := normalizeBoardOperation(&in.Ref, in.OperationID)
 	if err != nil {
 		return BoardReconciled{}, err
@@ -275,32 +355,18 @@ func (s *Store) ReconcileBoard(ctx context.Context, p BoardPrincipal, in BoardRe
 		return BoardReconciled{}, fmt.Errorf("%w: between 1 and %d fallbacks", ErrBoardInvalid, boardMaxPage)
 	}
 	var out BoardReconciled
-	err = s.withBoard(ctx, p, in.Ref, true, now, func(a *boardAccess) error {
-		if !a.isOwner() || a.board == nil {
-			return ErrBoardUnavailable
-		}
+	err = s.withBoardReconciler(ctx, r, in.Ref, true, now, func(a *boardAccess) error {
 		out, err = boardOperation(ctx, a, in.Ref, "reconcile", in.OperationID, in, func() (BoardReconciled, int64, error) {
-			var none BoardReconciled
-			board, err := scanBoard(a.tx.QueryRowContext(ctx, `SELECT `+boardColumns+` FROM boards
-				WHERE epoch = ? AND project = ? AND attempt = ?`, in.Ref.Epoch, in.Ref.Project, in.Ref.Attempt))
-			if errors.Is(err, sql.ErrNoRows) {
-				return none, 0, ErrBoardStale
-			}
-			if err != nil {
-				return none, 0, err
-			}
-			if board.effectiveState(a.policy, a.now) == BoardStateOpen {
-				return none, 0, fmt.Errorf("%w: the board is still open", ErrBoardConflict)
+			if _, err := retiredBoardTx(ctx, a, in.Ref); err != nil {
+				return BoardReconciled{}, 0, err
 			}
 			for _, fallback := range in.Fallbacks {
-				if err := reconcileBoardItemTx(ctx, a.tx, in.Ref.Epoch, fallback); err != nil {
-					return none, 0, err
+				if err := reconcileBoardItemTx(ctx, a, in.Ref.Epoch, fallback); err != nil {
+					return BoardReconciled{}, 0, err
 				}
 			}
-			var out BoardReconciled
-			err = a.tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM board_changes WHERE epoch = ? AND retired_seq = 0
-				AND kind IN `+boardUnresolvedKinds+` AND fallback_id = ''`, in.Ref.Epoch).Scan(&out.Remaining)
-			return out, in.Ref.Epoch, err
+			remaining, err := countOwedBoardItemsTx(ctx, a.tx, in.Ref.Epoch, a.now)
+			return BoardReconciled{Remaining: remaining}, in.Ref.Epoch, err
 		})
 		return err
 	})
@@ -310,40 +376,103 @@ func (s *Store) ReconcileBoard(ctx context.Context, p BoardPrincipal, in BoardRe
 	return out, nil
 }
 
-func reconcileBoardItemTx(ctx context.Context, tx *sql.Tx, epoch int64, fallback BoardFallback) error {
-	var lookup string
-	switch fallback.SourceKind {
-	case "message":
-		lookup = `SELECT 1 FROM messages WHERE id = ?`
-	case "directive", "note":
-		lookup = `SELECT 1 FROM workflow_notes WHERE id = ?`
-	case "awaited_fact":
-		lookup = `SELECT 1 FROM awaited_facts WHERE id = ?`
-	case "job":
-		lookup = `SELECT 1 FROM jobs WHERE id = ?`
-	default:
-		return fmt.Errorf("%w: a fallback is a message, directive, note, awaited_fact or job", ErrBoardInvalid)
-	}
-	var found int
-	if err := tx.QueryRowContext(ctx, lookup, fallback.SourceID).Scan(&found); errors.Is(err, sql.ErrNoRows) {
-		return fmt.Errorf("%w: fallback %s %s does not exist", ErrBoardInvalid, fallback.SourceKind, fallback.SourceID)
-	} else if err != nil {
-		return err
-	}
+func reconcileBoardItemTx(ctx context.Context, a *boardAccess, epoch int64, fallback BoardFallback) error {
 	seq, ok := parseBoardEventID(epoch, fallback.EventID)
 	if !ok {
 		return fmt.Errorf("%w: event ID", ErrBoardInvalid)
 	}
-	result, err := tx.ExecContext(ctx, `UPDATE board_changes SET fallback_kind = ?, fallback_id = ?
-		WHERE epoch = ? AND seq = ? AND retired_seq = 0 AND kind IN `+boardUnresolvedKinds,
-		fallback.SourceKind, fallback.SourceID, epoch, seq)
+	// An offer that expired since the caller read it is still accepted here.
+	items, err := queryBoardChanges(ctx, a.tx, a.now, `c.epoch = ? AND c.seq = ? AND c.retired_seq = 0
+		AND c.kind IN `+boardUnresolvedKinds, epoch, seq)
 	if err != nil {
 		return err
 	}
-	if n, err := result.RowsAffected(); err != nil || n == 1 {
+	if len(items) == 0 {
+		return fmt.Errorf("%w: %s is not an unresolved item", ErrBoardConflict, fallback.EventID)
+	}
+	if ok, err = boardFallbackCarriesTx(ctx, a, items[0], fallback); err != nil {
 		return err
 	}
-	return fmt.Errorf("%w: %s is not an unresolved item", ErrBoardConflict, fallback.EventID)
+	if !ok {
+		return fmt.Errorf("%w: the fallback for %s is not a live %s of this project or audience", ErrBoardInvalid, fallback.EventID, fallback.SourceKind)
+	}
+	_, err = a.tx.ExecContext(ctx, `UPDATE board_changes SET fallback_kind = ?, fallback_id = ? WHERE epoch = ? AND seq = ?`,
+		fallback.SourceKind, fallback.SourceID, epoch, seq)
+	return err
+}
+
+// boardFallbackCarriesTx checks a fallback against its own record.
+func boardFallbackCarriesTx(ctx context.Context, a *boardAccess, item BoardChange, fallback BoardFallback) (bool, error) {
+	if fallback.SourceKind == "job" {
+		var ok bool
+		err := a.tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM jobs WHERE id = ? AND lower(repo) = ?
+			AND state IN ('queued', 'running', 'blocked', 'succeeded'))`, fallback.SourceID, item.Project).Scan(&ok)
+		return ok, err
+	}
+	if !slices.Contains([]string{"message", "directive", "note", "awaited_fact"}, fallback.SourceKind) {
+		return false, fmt.Errorf("%w: a fallback is a message, directive, note, awaited_fact or job", ErrBoardInvalid)
+	}
+	id, err := strconv.ParseInt(fallback.SourceID, 10, 64)
+	if err != nil || strconv.FormatInt(id, 10) != fallback.SourceID {
+		return false, fmt.Errorf("%w: fallback ID", ErrBoardInvalid)
+	}
+	if fallback.SourceKind == "awaited_fact" {
+		var waiter, kind, key string
+		err := a.tx.QueryRowContext(ctx, `SELECT lower(waiter_role), subject_kind, subject_key FROM awaited_facts
+			WHERE id = ? AND state IN ('waiting', 'satisfied')`, id).Scan(&waiter, &kind, &key)
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		if err != nil || kind != AwaitedFactSubjectReviewVerdict || !slices.Contains(a.policy.Members, waiter) {
+			return false, err
+		}
+		repo, _, _, err := parseReviewVerdictSubjectKey(key)
+		return err == nil && strings.EqualFold(repo, item.Project), nil
+	}
+
+	// A directive is an inbox message of that kind, and both are journal notes.
+	// Only the note may record a project; its campaign may name some too.
+	var repo, kind, sender, recipient string
+	var control, cancelled, campaignFits bool
+	err = a.tx.QueryRowContext(ctx, `SELECT lower(n.repo), COALESCE(m.kind, ''), lower(COALESCE(m.sender, '')),
+			lower(COALESCE(m.recipient, '')), substr(n.body, 1, 5) = '[org:',
+			EXISTS(SELECT 1 FROM workflow_notes r WHERE r.workflow_id = n.workflow_id AND r.id > n.id
+				AND substr(r.body, 1, length('[org:directive-cancel id=' || n.id || ' ')) = '[org:directive-cancel id=' || n.id || ' '),
+			COALESCE((SELECT MAX(named.repo = ?) FROM (
+				SELECT lower(repo) AS repo FROM workflow_notes WHERE workflow_id = n.workflow_id AND workflow_id != '' AND repo != ''
+				UNION ALL SELECT lower(repo) FROM jobs WHERE workflow_id = n.workflow_id AND workflow_id != '' AND repo != '') named), 1)
+		FROM workflow_notes n LEFT JOIN messages m ON m.id = n.id WHERE n.id = ?`, item.Project, id).
+		Scan(&repo, &kind, &sender, &recipient, &control, &cancelled, &campaignFits)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	switch fallback.SourceKind {
+	case "note":
+		return repo == item.Project && !control && (kind == "" || kind == "notification"), nil
+	case "message":
+		if kind != "message" && kind != "escalation" {
+			return false, nil
+		}
+	case "directive":
+		if kind != "directive" || cancelled {
+			return false, nil
+		}
+	}
+	if repo != "" {
+		return repo == item.Project, nil
+	}
+	owes := item.Recipient
+	switch item.Kind {
+	case BoardKindClaim:
+		owes = item.Responsible
+	case BoardKindBlocked:
+		owes = item.Unblocker
+	}
+	return campaignFits && slices.Contains(a.policy.Members, sender) && slices.Contains(a.policy.Members, recipient) &&
+		(owes == "" || recipient == owes || recipient == a.policy.Owner), nil
 }
 
 // BoardRevoke ends one membership.
@@ -401,7 +530,7 @@ func (s *Store) RevokeBoardMember(ctx context.Context, p BoardPrincipal, in Boar
 	}
 	var out BoardRevoked
 	err = s.withBoard(ctx, p, in.Ref, true, now, func(a *boardAccess) error {
-		if a.board == nil || (!a.isOwner() && in.Role != a.role) {
+		if a.board == nil || a.member == nil || (!a.isOwner() && in.Role != a.role) {
 			return ErrBoardUnavailable
 		}
 		out, err = boardOperation(ctx, a, in.Ref, "revoke", in.OperationID, in, func() (BoardRevoked, int64, error) {
@@ -453,7 +582,8 @@ func (s *Store) RevokeBoardMember(ctx context.Context, p BoardPrincipal, in Boar
 type BoardMaintenance struct {
 	RolledBack, Expired, Purged int
 	// Unreconciled boards are past BoardRetention but kept, because an
-	// unresolved item has no fallback or a board wake is still in flight.
+	// unresolved item has no fallback, or a board wake is still in flight or has
+	// an unknown outcome that nobody has settled with `gitmoot org wake`.
 	Unreconciled []BoardRef
 }
 
@@ -518,7 +648,7 @@ func (s *Store) MaintainBoards(ctx context.Context, now time.Time) (BoardMainten
 			slices.Contains(r.policy.Preserve, board.Attempt) {
 			continue
 		}
-		purged, err := purgeBoardTx(ctx, tx, board.Epoch)
+		purged, err := purgeBoardTx(ctx, tx, board.Epoch, now)
 		if err != nil {
 			return BoardMaintenance{}, err
 		}
@@ -552,14 +682,18 @@ func listBoardsTx(ctx context.Context, tx *sql.Tx) ([]boardRow, error) {
 }
 
 // purgeBoardTx deletes an ended generation unless something in it is still
-// owed. The epoch itself stays used: see the boards table.
-func purgeBoardTx(ctx context.Context, tx *sql.Tx, epoch int64) (bool, error) {
-	var owed bool
-	if err := tx.QueryRowContext(ctx, `SELECT
-		EXISTS(SELECT 1 FROM board_changes WHERE epoch = ? AND retired_seq = 0
-			AND kind IN `+boardUnresolvedKinds+` AND fallback_id = '')
-		OR EXISTS(SELECT 1 FROM wake_outbox WHERE state IN ('pending', 'attempted') AND source_kind = ? AND source_id GLOB ?)`,
-		epoch, WakeOutboxSourceBoard, fmt.Sprintf("%d:*", epoch)).Scan(&owed); err != nil || owed {
+// owed. A wake that was coalesced into another has that one's outcome. The epoch
+// itself stays used: see the boards table.
+func purgeBoardTx(ctx context.Context, tx *sql.Tx, epoch int64, now time.Time) (bool, error) {
+	if owed, err := countOwedBoardItemsTx(ctx, tx, epoch, now); err != nil || owed > 0 {
+		return false, err
+	}
+	var uncertain bool
+	if err := tx.QueryRowContext(ctx, `WITH RECURSIVE wakes(id, state, coalesced_into) AS (
+			SELECT id, state, coalesced_into FROM wake_outbox WHERE source_kind = ? AND source_id GLOB ?
+			UNION SELECT w.id, w.state, w.coalesced_into FROM wake_outbox w JOIN wakes ON w.id = wakes.coalesced_into)
+		SELECT EXISTS(SELECT 1 FROM wakes WHERE state IN ('pending', 'attempted', 'delivery_unknown'))`,
+		WakeOutboxSourceBoard, fmt.Sprintf("%d:*", epoch)).Scan(&uncertain); err != nil || uncertain {
 		return false, err
 	}
 	for _, table := range []string{"board_receipts", "board_operations", "board_changes", "board_members", "boards"} {

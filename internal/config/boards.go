@@ -3,11 +3,11 @@ package config
 import (
 	"errors"
 	"maps"
-	"regexp"
 	"slices"
 	"strings"
 
 	"github.com/BurntSushi/toml"
+	"github.com/gitmoot/gitmoot/internal/boardid"
 )
 
 // BoardConfig authorizes one attempt, not a repository-wide audience. A seat
@@ -34,9 +34,8 @@ type BoardSeatPin struct {
 }
 
 var (
-	boardMemo       contentMemo[map[string]BoardConfig]
-	boardIdentifier = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$`)
-	errBoardConfig  = errors.New("invalid release board configuration")
+	boardMemo      contentMemo[map[string]BoardConfig]
+	errBoardConfig = errors.New("invalid release board configuration")
 )
 
 // LoadBoard reads the opt-in and the current org scopes from the same bytes.
@@ -100,18 +99,22 @@ func parseBoards(content []byte) map[string]BoardConfig {
 			return nil
 		}
 		for _, id := range b.Preserve {
-			if !boardIdentifier.MatchString(id) {
+			if !boardid.Valid(id) {
 				return nil
 			}
 		}
 		switch b.Mode {
 		case "off":
-			continue
+			// A full, disabled roster can still prove the owner for retirement.
+			// A minimal stop switch never grants that authority.
+			if b.Owner == "" || b.Attempt == "" || b.RosterSource == "" || len(b.Members) == 0 || b.Activation <= 0 {
+				continue
+			}
 		case "shadow", "shared", "selective":
 		default:
 			return nil
 		}
-		if b.Activation <= 0 || !boardIdentifier.MatchString(b.Attempt) || !boardIdentifier.MatchString(b.RosterSource) || !slices.Contains(b.Members, b.Owner) {
+		if b.Activation <= 0 || !boardid.Valid(b.Attempt) || !boardid.Valid(b.RosterSource) || !slices.Contains(b.Members, b.Owner) {
 			return nil
 		}
 		seen := make(map[string]bool, len(b.Members))

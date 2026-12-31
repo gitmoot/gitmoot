@@ -13,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/gitmoot/gitmoot/internal/boardid"
 )
 
 // Release boards (#3464) are scoped views for one release team, off by
@@ -93,7 +95,6 @@ var (
 	boardOutcomes    = []string{"check_passed", "check_failed", "approved", "merged", "installed", "verified", "rolled_back"}
 
 	boardProjectPattern  = regexp.MustCompile(`^[a-z0-9_.-]{1,100}/[a-z0-9_.-]{1,100}$`)
-	boardIDPattern       = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$`)
 	boardSourcePattern   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:/#@-]{0,199}$`)
 	boardRevisionPattern = regexp.MustCompile(`^([0-9a-f]{40}|[0-9a-f]{64})$`)
 )
@@ -103,6 +104,8 @@ var (
 type BoardPolicy struct {
 	// Mode is off, shadow, shared or selective. Only an explicit off lets
 	// maintenance end open boards; an empty or unknown mode just denies access.
+	// An off policy that is otherwise complete, with LocalRole, still lets the
+	// owner reconcile retired boards (AuthenticateBoardReconciler), nothing else.
 	Mode string
 	// Activation is positive and rises whenever boards are switched on again. A
 	// board belongs to the activation and mode it was opened under and is dead
@@ -172,6 +175,26 @@ func (s *Store) AuthenticateLocalBoard(ctx context.Context, project string) (Boa
 	return p, nil
 }
 
+// BoardReconciler is the release owner, authenticated only to reconcile retired
+// boards. It works while boards are explicitly off too, and it is a type of its
+// own so that no ordinary operation accepts it.
+type BoardReconciler struct{ principal BoardPrincipal }
+
+// AuthenticateBoardReconciler returns the reconciler of the calling process if
+// the policy, off or not, is complete and proves the owner as its LocalRole.
+func (s *Store) AuthenticateBoardReconciler(ctx context.Context, project string) (BoardReconciler, error) {
+	project = strings.ToLower(strings.TrimSpace(project))
+	policy, err := s.boardReconcilerPolicy(ctx, project)
+	if err != nil {
+		return BoardReconciler{}, err
+	}
+	p := BoardPrincipal{project: project, attempt: policy.Attempt, activation: policy.Activation, role: policy.LocalRole}
+	if !p.matches(policy, project) || p.role != policy.Owner {
+		return BoardReconciler{}, ErrBoardUnavailable
+	}
+	return BoardReconciler{p}, nil
+}
+
 // matches reports whether the policy still proves the principal.
 func (p BoardPrincipal) matches(policy BoardPolicy, project string) bool {
 	return p.role != "" && p.role == policy.LocalRole && p.project == project &&
@@ -189,7 +212,7 @@ type BoardRef struct {
 
 func (r *BoardRef) normalize() error {
 	r.Project = strings.ToLower(strings.TrimSpace(r.Project))
-	if !boardProjectPattern.MatchString(r.Project) || !boardIDPattern.MatchString(r.Attempt) || r.Epoch < 0 {
+	if !boardProjectPattern.MatchString(r.Project) || !boardid.Valid(r.Attempt) || r.Epoch < 0 {
 		return fmt.Errorf("%w: project, attempt or epoch", ErrBoardInvalid)
 	}
 	return nil
@@ -297,6 +320,12 @@ func (b boardRow) effectiveState(policy BoardPolicy, now time.Time) string {
 // missing, incomplete or contradictory is an error, which is not the same as
 // off: it denies access but ends no board.
 func (s *Store) resolveBoardPolicy(ctx context.Context, project string) (BoardPolicy, error) {
+	return s.loadBoardPolicy(ctx, project, false)
+}
+
+// loadBoardPolicy is resolveBoardPolicy, which strips an off policy of its
+// roster. With reconcile an off policy must be as complete as any other.
+func (s *Store) loadBoardPolicy(ctx context.Context, project string, reconcile bool) (BoardPolicy, error) {
 	if s.boardPolicy == nil {
 		return BoardPolicy{}, errors.New("no board policy is configured")
 	}
@@ -304,7 +333,7 @@ func (s *Store) resolveBoardPolicy(ctx context.Context, project string) (BoardPo
 	if err != nil {
 		return BoardPolicy{}, err
 	}
-	if p.Mode == BoardModeOff {
+	if p.Mode == BoardModeOff && !reconcile {
 		return BoardPolicy{Mode: BoardModeOff, Activation: p.Activation, Preserve: p.Preserve}, nil
 	}
 	for _, list := range []*[]string{&p.Members, &p.InScope, &p.Reviewers} {
@@ -319,13 +348,13 @@ func (s *Store) resolveBoardPolicy(ctx context.Context, project string) (BoardPo
 	p.Owner = strings.ToLower(strings.TrimSpace(p.Owner))
 	p.LocalRole = strings.ToLower(strings.TrimSpace(p.LocalRole))
 	switch {
-	case p.Mode != BoardModeShadow && p.Mode != BoardModeShared && p.Mode != BoardModeSelective:
+	case p.Mode != BoardModeOff && p.Mode != BoardModeShadow && p.Mode != BoardModeShared && p.Mode != BoardModeSelective:
 		return BoardPolicy{}, errors.New("board mode is not off, shadow, shared or selective")
 	case p.Activation <= 0:
 		return BoardPolicy{}, errors.New("board activation is not positive")
-	case !boardIDPattern.MatchString(p.Attempt):
+	case !boardid.Valid(p.Attempt):
 		return BoardPolicy{}, errors.New("board attempt is missing or malformed")
-	case !boardIDPattern.MatchString(p.RosterSource):
+	case !boardid.Valid(p.RosterSource):
 		return BoardPolicy{}, errors.New("board roster source is missing or malformed")
 	case p.Owner == "" || !slices.Contains(p.Members, p.Owner):
 		return BoardPolicy{}, errors.New("board owner is not in the roster")
@@ -338,6 +367,16 @@ func (s *Store) resolveBoardPolicy(ctx context.Context, project string) (BoardPo
 func (s *Store) currentBoardPolicy(ctx context.Context, project string) (BoardPolicy, error) {
 	policy, err := s.resolveBoardPolicy(ctx, project)
 	if err != nil || policy.Mode == BoardModeOff {
+		return BoardPolicy{}, ErrBoardUnavailable
+	}
+	return policy, nil
+}
+
+// boardReconcilerPolicy is currentBoardPolicy for reconciliation, which an
+// explicit off does not stop.
+func (s *Store) boardReconcilerPolicy(ctx context.Context, project string) (BoardPolicy, error) {
+	policy, err := s.loadBoardPolicy(ctx, project, true)
+	if err != nil {
 		return BoardPolicy{}, ErrBoardUnavailable
 	}
 	return policy, nil
@@ -378,9 +417,13 @@ func (a *boardAccess) requireOpen(ref BoardRef) error {
 // proves no caller: only withBoard and the daemon's own operations use it. The
 // switch is read once before the transaction, so a disabled board costs no
 // lock, and again inside it.
-func (s *Store) withBoardTx(ctx context.Context, ref BoardRef, write bool, now time.Time, fn func(*boardAccess) error) (err error) {
+func (s *Store) withBoardTx(ctx context.Context, ref BoardRef, write bool, now time.Time, fn func(*boardAccess) error) error {
+	return s.withBoardPolicyTx(ctx, s.currentBoardPolicy, ref, write, now, fn)
+}
+
+func (s *Store) withBoardPolicyTx(ctx context.Context, resolve BoardPolicyResolver, ref BoardRef, write bool, now time.Time, fn func(*boardAccess) error) (err error) {
 	defer func() { err = maskBoardError(err) }()
-	if _, err := s.currentBoardPolicy(ctx, ref.Project); err != nil {
+	if _, err := resolve(ctx, ref.Project); err != nil {
 		return err
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -394,7 +437,7 @@ func (s *Store) withBoardTx(ctx context.Context, ref BoardRef, write bool, now t
 		}
 	}
 	a := &boardAccess{tx: tx, now: now.UTC()}
-	if a.policy, err = s.currentBoardPolicy(ctx, ref.Project); err != nil {
+	if a.policy, err = resolve(ctx, ref.Project); err != nil {
 		return err
 	}
 	if ref.Attempt != a.policy.Attempt {
@@ -435,26 +478,47 @@ func maskBoardError(err error) error {
 // role's access to the attempt before fn sees anything.
 func (s *Store) withBoard(ctx context.Context, p BoardPrincipal, ref BoardRef, write bool, now time.Time, fn func(*boardAccess) error) error {
 	return s.withBoardTx(ctx, ref, write, now, func(a *boardAccess) error {
-		if !p.matches(a.policy, ref.Project) {
-			return ErrBoardUnavailable
-		}
-		a.role = p.role
-		var err error
-		if a.board != nil {
-			if a.member, err = boardMemberTx(ctx, a.tx, a.board.Epoch, a.role); err != nil {
-				return err
-			}
-		}
-		if a.member == nil && !a.isOwner() {
-			return ErrBoardUnavailable
-		}
-		if ok, err := boardRoleEligibleTx(ctx, a.tx, a.policy, ref, "", a.role, a.now); err != nil {
+		if err := a.enter(ctx, p, ref); err != nil {
 			return err
-		} else if !ok {
+		}
+		return fn(a)
+	})
+}
+
+// withBoardReconciler is withBoard for the owner's reconciliation, also while
+// boards are off. fn must touch only what retiredBoardTx returns.
+func (s *Store) withBoardReconciler(ctx context.Context, r BoardReconciler, ref BoardRef, write bool, now time.Time, fn func(*boardAccess) error) error {
+	return s.withBoardPolicyTx(ctx, s.boardReconcilerPolicy, ref, write, now, func(a *boardAccess) error {
+		if err := a.enter(ctx, r.principal, ref); err != nil {
+			return err
+		}
+		if !a.isOwner() || a.board == nil {
 			return ErrBoardUnavailable
 		}
 		return fn(a)
 	})
+}
+
+func (a *boardAccess) enter(ctx context.Context, p BoardPrincipal, ref BoardRef) error {
+	if !p.matches(a.policy, ref.Project) {
+		return ErrBoardUnavailable
+	}
+	a.role = p.role
+	var err error
+	if a.board != nil {
+		if a.member, err = boardMemberTx(ctx, a.tx, a.board.Epoch, a.role); err != nil {
+			return err
+		}
+	}
+	if a.member == nil && !a.isOwner() {
+		return ErrBoardUnavailable
+	}
+	if ok, err := boardRoleEligibleTx(ctx, a.tx, a.policy, ref, "", a.role, a.now); err != nil {
+		return err
+	} else if !ok {
+		return ErrBoardUnavailable
+	}
+	return nil
 }
 
 // lockBoardsTx takes the write lock before anything is read: a transaction
@@ -489,32 +553,48 @@ func boardMemberTx(ctx context.Context, tx *sql.Tx, epoch int64, role string) (*
 // reviews the attempt when it, or the agent its seat is bound to, has a review
 // job of the project that is active, began after the attempt was first opened,
 // or is on one of its revisions. Who reviews is the rule of
-// workflow.ReviewerIdentity: the job's agent, and acting_org_role only without
+// ReviewerIdentity: the job's agent, and acting_org_role only without
 // one. Beside an agent that field names the requester, who may well be the
 // release owner. revision is a revision about to be opened.
 func boardRoleEligibleTx(ctx context.Context, tx *sql.Tx, policy BoardPolicy, ref BoardRef, revision, role string, now time.Time) (bool, error) {
 	if !slices.Contains(policy.Members, role) || !slices.Contains(policy.InScope, role) || slices.Contains(policy.Reviewers, role) {
 		return false, nil
 	}
-	var denied bool
+	var archived bool
+	var bound string
 	err := tx.QueryRowContext(ctx, `SELECT
 		EXISTS(SELECT 1 FROM org_role_archived WHERE lower(role) = ?)
-		OR EXISTS(SELECT 1 FROM org_archive_pending WHERE lower(role) = ?)
-		OR EXISTS(SELECT 1 FROM jobs
-			WHERE type = 'review' AND lower(repo) = ?
-			AND lower(trim(CASE WHEN trim(agent) != '' THEN agent
-				WHEN json_valid(payload) THEN COALESCE(json_extract(payload, '$.acting_org_role'), '')
-				ELSE '' END))
-				IN (SELECT ? UNION SELECT lower(agent_name) FROM org_seat_agent_identity WHERE lower(role) = ? AND agent_name != '')
-			AND (state IN ('queued', 'running', 'blocked')
-				OR COALESCE(datetime(created_at) >= datetime(COALESCE(
-					(SELECT MIN(opened_at) FROM boards WHERE project = ? AND attempt = ?), ?)), 1)
-				OR CASE WHEN json_valid(payload) THEN lower(COALESCE(json_extract(payload, '$.head_sha'), '')) ELSE '' END
-					IN (SELECT revision FROM boards WHERE project = ? AND attempt = ? UNION SELECT ? WHERE ? != '')))`,
-		role, role, ref.Project, role, role,
-		ref.Project, ref.Attempt, formatWorkspaceTime(now),
-		ref.Project, ref.Attempt, revision, revision).Scan(&denied)
-	return err == nil && !denied, err
+		OR EXISTS(SELECT 1 FROM org_archive_pending WHERE lower(role) = ?),
+		COALESCE((SELECT agent_name FROM org_seat_agent_identity WHERE lower(role) = ?), '')`,
+		role, role, role).Scan(&archived, &bound)
+	if err != nil || archived {
+		return false, err
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT agent,
+		CASE WHEN json_valid(payload) THEN COALESCE(json_extract(payload, '$.acting_org_role'), '') ELSE '' END
+		FROM jobs WHERE type = 'review' AND lower(repo) = ?
+		AND (state IN ('queued', 'running', 'blocked')
+			OR COALESCE(datetime(created_at) >= datetime(COALESCE(
+				(SELECT MIN(opened_at) FROM boards WHERE project = ? AND attempt = ?), ?)), 1)
+			OR CASE WHEN json_valid(payload) THEN lower(COALESCE(json_extract(payload, '$.head_sha'), '')) ELSE '' END
+				IN (SELECT revision FROM boards WHERE project = ? AND attempt = ? UNION SELECT ? WHERE ? != ''))`,
+		ref.Project, ref.Project, ref.Attempt, formatWorkspaceTime(now),
+		ref.Project, ref.Attempt, revision, revision)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var agent, actingRole string
+		if err := rows.Scan(&agent, &actingRole); err != nil {
+			return false, err
+		}
+		reviewer, _ := ReviewerIdentity(agent, actingRole)
+		if strings.EqualFold(reviewer, role) || (bound != "" && strings.EqualFold(reviewer, bound)) {
+			return false, nil
+		}
+	}
+	return true, rows.Err()
 }
 
 // boardOperation runs a write once per (project, attempt, actor, operation ID).
@@ -563,7 +643,7 @@ func boardOperation[T any](ctx context.Context, a *boardAccess, ref BoardRef, na
 }
 
 func normalizeBoardOperation(ref *BoardRef, operationID string) error {
-	if !boardIDPattern.MatchString(operationID) {
+	if !boardid.Valid(operationID) {
 		return fmt.Errorf("%w: operation ID", ErrBoardInvalid)
 	}
 	return ref.normalize()
@@ -576,7 +656,7 @@ func normalizeBoardIDs(what string, ids []string) ([]string, error) {
 		return nil, fmt.Errorf("%w: more than %d %s", ErrBoardInvalid, boardMaxItems, what)
 	}
 	for _, id := range ids {
-		if !boardIDPattern.MatchString(id) {
+		if !boardid.Valid(id) {
 			return nil, fmt.Errorf("%w: %s", ErrBoardInvalid, what)
 		}
 	}
@@ -585,7 +665,7 @@ func normalizeBoardIDs(what string, ids []string) ([]string, error) {
 
 func normalizeBoardRole(role *string) error {
 	*role = strings.ToLower(strings.TrimSpace(*role))
-	if *role != "" && !boardIDPattern.MatchString(*role) {
+	if *role != "" && !boardid.Valid(*role) {
 		return fmt.Errorf("%w: role", ErrBoardInvalid)
 	}
 	return nil

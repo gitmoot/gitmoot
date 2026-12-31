@@ -105,7 +105,8 @@ start_ticks = %d
 		}
 	}
 	write(valid)
-	if _, err := store.OpenBoard(ctx, p, open, now); err != nil {
+	opened, err := store.OpenBoard(ctx, p, open, now)
+	if err != nil {
 		t.Fatal(err)
 	}
 	reader, err := openOrgDatabaseReadOnly(paths)
@@ -137,6 +138,22 @@ start_ticks = %d
 	denied(reader)
 	var last time.Time
 	runBoardMaintenance(ctx, store, now.Add(time.Minute), &last, io.Discard)
+	owner, err := reader.AuthenticateBoardReconciler(ctx, project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	retired, err := reader.UnresolvedBoard(ctx, owner, opened.Ref, last)
+	if err != nil || retired.State != db.BoardStateRolledBack || retired.Remaining != 0 {
+		t.Fatalf("retired owner lookup: %+v, %v", retired, err)
+	}
+	write(strings.Replace(valid, "shadow", "off", 1) + "invalid = [")
+	if _, err := reader.UnresolvedBoard(ctx, owner, opened.Ref, last); !errors.Is(err, db.ErrBoardUnavailable) {
+		t.Fatalf("reconciliation through broken policy: %v", err)
+	}
+	write("[boards.\"example/widget\"]\nmode = \"off\"\nactivation = 1\n")
+	if _, err := reader.AuthenticateBoardReconciler(ctx, project); !errors.Is(err, db.ErrBoardUnavailable) {
+		t.Fatalf("minimal stop switch authorized reconciliation: %v", err)
+	}
 	// If the sweep missed the off transition this board will instead expire.
 	write(valid)
 	got, err := store.MaintainBoards(ctx, now.Add(31*24*time.Hour))

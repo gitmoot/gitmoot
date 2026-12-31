@@ -35,7 +35,7 @@ func bindBoardPolicy(paths config.Paths, store *db.Store) {
 			Owner: b.Owner, Members: b.Members, RosterSource: b.RosterSource, InScope: b.InScope,
 			Reviewers: b.Reviewers, AllowExport: b.AllowExport,
 		}
-		if b.Mode != db.BoardModeOff && len(b.Seats) != 0 {
+		if len(b.Seats) != 0 && len(b.InScope) != 0 {
 			p.IsBound = func(role string) bool {
 				pin, ok := b.Seats[role]
 				if !ok || pin.BootID != db.BootID() {

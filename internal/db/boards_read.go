@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"strconv"
 	"time"
 )
 
@@ -17,8 +16,11 @@ const (
 	BoardStageAcknowledged = "acknowledged"
 	BoardStageActed        = "acted"
 
-	boardStreamCurrent = "current"
-	boardStreamChanges = "changes"
+	// Streams filter differently, so a cursor counts only in its own.
+	boardStreamCurrent    = "current"
+	boardStreamUnresolved = "unresolved"
+	boardStreamChanges    = "changes"
+	boardStreamUnread     = "unread"
 )
 
 // BoardRead asks for one page.
@@ -28,6 +30,7 @@ type BoardRead struct {
 	// unresolved items: it has to reconcile those.
 	Ref BoardRef
 	// Cursor is the Cursor of the previous page; empty starts at the beginning.
+	// It is valid only with the same Unread.
 	Cursor string
 	// Limit is 1 to 200; 0 is 50.
 	Limit int
@@ -55,7 +58,7 @@ type BoardPage struct {
 	Cursor string `json:"cursor"`
 	More   bool   `json:"more"`
 	// ChangesCursor continues BoardChanges with what happens after this page
-	// was read. Keep the one of the first page of a current view.
+	// was read, without Unread. Keep the one of the first page of a current view.
 	ChangesCursor string `json:"changes_cursor"`
 }
 
@@ -64,15 +67,19 @@ func (s *Store) BoardCurrent(ctx context.Context, p BoardPrincipal, in BoardRead
 	if in.Unread {
 		return BoardPage{}, fmt.Errorf("%w: unread is a filter of the change history", ErrBoardInvalid)
 	}
-	return s.readBoard(ctx, p, in, boardStreamCurrent, `c.epoch = ? AND c.seq > ? AND c.retired_seq = 0`, now)
+	return s.readBoard(ctx, p, in, boardStreamCurrent, now)
 }
 
 // BoardChanges returns the ordered history.
 func (s *Store) BoardChanges(ctx context.Context, p BoardPrincipal, in BoardRead, now time.Time) (BoardPage, error) {
-	return s.readBoard(ctx, p, in, boardStreamChanges, `c.epoch = ? AND c.seq > ?`, now)
+	stream := boardStreamChanges
+	if in.Unread {
+		stream = boardStreamUnread
+	}
+	return s.readBoard(ctx, p, in, stream, now)
 }
 
-func (s *Store) readBoard(ctx context.Context, p BoardPrincipal, in BoardRead, stream, where string, now time.Time) (BoardPage, error) {
+func (s *Store) readBoard(ctx context.Context, p BoardPrincipal, in BoardRead, stream string, now time.Time) (BoardPage, error) {
 	if err := in.Ref.normalize(); err != nil {
 		return BoardPage{}, err
 	}
@@ -89,21 +96,29 @@ func (s *Store) readBoard(ctx context.Context, p BoardPrincipal, in BoardRead, s
 			return err
 		}
 		if !member {
-			if stream != boardStreamCurrent {
+			if state == BoardStateOpen || stream != boardStreamCurrent {
 				return ErrBoardUnavailable
 			}
-			where += ` AND c.kind IN ` + boardUnresolvedKinds
+			stream = boardStreamUnresolved
 		}
 		after, err := parseBoardCursor(in.Cursor, board.BoardRef, a.role, stream, board.lastSeq)
 		if err != nil {
 			return err
 		}
-		args := []any{board.Epoch, after}
-		if in.Unread {
+		where, args := `c.epoch = ? AND c.seq > ?`, []any{board.Epoch, after}
+		if stream != boardStreamChanges {
+			stamp := formatWorkspaceTime(a.now)
+			where += ` AND c.retired_seq = 0 AND ` + boardActionable
+			args = append(args, stamp, stamp)
+		}
+		if stream == boardStreamUnresolved {
+			where += ` AND c.kind IN ` + boardUnresolvedKinds
+		}
+		if stream == boardStreamUnread {
 			if a.member == nil || !a.member.subscribed || board.Epoch != a.board.Epoch {
 				return fmt.Errorf("%w: unread needs a subscription", ErrBoardInvalid)
 			}
-			where += ` AND c.retired_seq = 0 AND c.actor != ? AND NOT EXISTS(SELECT 1 FROM board_receipts r
+			where += ` AND c.actor != ? AND NOT EXISTS(SELECT 1 FROM board_receipts r
 				WHERE r.epoch = c.epoch AND r.seq = c.seq AND r.role = ? AND r.stage != 'delivered')`
 			args = append(args, a.role, a.role)
 		}
@@ -258,18 +273,14 @@ func (s *Store) ConfirmBoardChanges(ctx context.Context, p BoardPrincipal, in Bo
 	})
 }
 
-// BoardExport is a generation without identities. Every role, scope, claim,
-// source and subject is replaced by a name that is consistent within this
-// export only, and times are kept relative to the opening, as offsets from the
-// Unix epoch.
+// BoardExport is a closed team's contribution total, never an event stream.
+// Suppress small groups and do not publish live deltas that can be differenced.
 type BoardExport struct {
-	Mode    string        `json:"mode"`
-	State   string        `json:"state"`
-	Changes []BoardChange `json:"changes"`
+	Suppressed    bool `json:"suppressed"`
+	Contributions int  `json:"contributions,omitempty"`
 }
 
-// ExportBoard returns the generation's history for analysis: for the owner, and
-// only while the policy approves it.
+// ExportBoard exposes no per-role, per-event or per-kind breakdown.
 func (s *Store) ExportBoard(ctx context.Context, p BoardPrincipal, ref BoardRef, now time.Time) (BoardExport, error) {
 	if err := ref.normalize(); err != nil {
 		return BoardExport{}, err
@@ -286,64 +297,24 @@ func (s *Store) ExportBoard(ctx context.Context, p BoardPrincipal, ref BoardRef,
 		if !member {
 			return ErrBoardUnavailable
 		}
-		changes, err := queryBoardChanges(ctx, a.tx, a.now, `c.epoch = ? ORDER BY c.seq`, board.Epoch)
-		if err != nil {
+		if state != BoardStateClosed {
+			return ErrBoardUnavailable
+		}
+		var actors, contributions int
+		if err := a.tx.QueryRowContext(ctx, `SELECT COUNT(DISTINCT actor), COUNT(*)
+			FROM board_changes WHERE epoch = ? AND actor != ''`, board.Epoch).Scan(&actors, &contributions); err != nil {
 			return err
 		}
-		pseudonymizeBoardChanges(changes, board)
-		out = BoardExport{Mode: board.mode, State: state, Changes: changes}
+		out.Suppressed = actors < 3
+		if !out.Suppressed {
+			out.Contributions = contributions
+		}
 		return nil
 	})
 	if err != nil {
 		return BoardExport{}, err
 	}
 	return out, nil
-}
-
-func pseudonymizeBoardChanges(changes []BoardChange, board boardRow) {
-	names := map[string]map[string]string{}
-	rename := func(kind string, value *string) {
-		if *value == "" {
-			return
-		}
-		if names[kind] == nil {
-			names[kind] = map[string]string{}
-		}
-		name, ok := names[kind][*value]
-		if !ok {
-			name = kind + "-" + strconv.Itoa(len(names[kind])+1)
-			names[kind][*value] = name
-		}
-		*value = name
-	}
-	event := func(id *string) {
-		if seq, ok := parseBoardEventID(board.Epoch, *id); ok {
-			*id = "event-" + strconv.FormatInt(seq, 10)
-		}
-	}
-	for i := range changes {
-		c := &changes[i]
-		c.BoardRef, c.Revision, c.FallbackID = BoardRef{}, "", ""
-		for _, role := range []*string{&c.Actor, &c.Responsible, &c.Recipient, &c.Unblocker, &c.ClaimFrom, &c.Successor, &c.Holder} {
-			rename("role", role)
-		}
-		for j := range c.Scope {
-			rename("scope", &c.Scope[j])
-		}
-		for j := range c.DependsOn {
-			event(&c.DependsOn[j])
-		}
-		event(&c.EventID)
-		event(&c.Replaces)
-		rename("claim", &c.ClaimID)
-		rename("source", &c.SourceID)
-		rename("subject", &c.Subject)
-		for _, at := range []*time.Time{&c.OccurredAt, &c.ObservedAt, &c.ExpiresAt} {
-			if !at.IsZero() {
-				*at = time.Unix(0, 0).UTC().Add(at.Sub(board.openedAt))
-			}
-		}
-	}
 }
 
 // BoardDelivery is one item about to be handed to one role.

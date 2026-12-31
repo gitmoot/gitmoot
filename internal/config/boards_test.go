@@ -65,6 +65,10 @@ start_ticks = 77
 	if b, err := LoadBoard(paths, "example/else"); err != nil || b.Mode != "off" || b.Activation != 0 {
 		t.Fatalf("unconfigured project inherited opt-in: %+v, %v", b, err)
 	}
+	write(strings.Replace(policy, `"shadow"`, `"off"`, 1))
+	if b, err := LoadBoard(paths, project); err != nil || b.Mode != "off" || !slices.Equal(b.InScope, []string{"lead"}) || b.Seats[b.Owner].PID != 32 {
+		t.Fatalf("stop lost the pinned owner's reconciliation scope: %+v, %v", b, err)
+	}
 	for _, invalid := range []string{
 		strings.ReplaceAll(policy, project, "example/*"),
 		strings.ReplaceAll(policy, "mode =", "Mode ="),

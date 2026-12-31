@@ -221,7 +221,8 @@ func TestBoardDeniesReviewersAndArchivedRoles(t *testing.T) {
 		"review since opening":   {job, []any{"ann", "review", "succeeded", `{}`, after}, true},
 		"review of the revision": {job, []any{"ann", "review", "succeeded", onRevision, before}, true},
 		"review by seat agent":   {job, []any{"ann-agent", "review", "running", `{}`, before}, true},
-		// workflow.ReviewerIdentity: the role is the reviewer only without an agent.
+		// ReviewerIdentity: the role is the reviewer only without an agent.
+		"whitespace agent":      {job, []any{"\t", "review", "running", `{"acting_org_role":" Ann "}`, before}, true},
 		"review by role alone":  {job, []any{"", "review", "running", `{"acting_org_role":"Ann"}`, before}, true},
 		"review she requested":  {job, []any{"other", "review", "running", `{"acting_org_role":"ann"}`, after}, false},
 		"old unrelated review":  {job, []any{"ann", "review", "succeeded", `{}`, before}, false},
@@ -257,19 +258,32 @@ func TestBoardExportNeedsApprovalAndHidesIdentities(t *testing.T) {
 	f.policy.AllowExport = true
 	_, err = f.s.ExportBoard(ctx, f.as("ann"), ref, boardTestNow)
 	wantBoardErr(t, "export by a member", err, ErrBoardUnavailable)
-	out, err := f.s.ExportBoard(ctx, f.as("lead"), ref, boardTestNow)
-	if err != nil || len(out.Changes) != 2 {
-		t.Fatalf("export = %+v, %v", out, err)
+	_, err = f.s.ExportBoard(ctx, f.as("lead"), ref, boardTestNow)
+	wantBoardErr(t, "live export", err, ErrBoardUnavailable)
+	if _, err := f.s.CloseBoard(ctx, f.as("lead"), BoardClose{Ref: ref, OperationID: f.op()}, boardTestNow); err != nil {
+		t.Fatal(err)
 	}
-	if out.Changes[0].Actor != out.Changes[1].Actor || out.Changes[0].Actor == out.Changes[0].Recipient {
-		t.Fatalf("pseudonyms are not consistent: %+v", out.Changes)
-	}
-	text := fmt.Sprintf("%+v", out)
-	for _, secret := range []string{"ann", "bob", "api", boardTestProject, boardTestRevision, "2026"} {
-		if strings.Contains(text, secret) {
-			t.Fatalf("export contains %q: %s", secret, text)
+	checkExport := func(want string) {
+		t.Helper()
+		out, err := f.s.ExportBoard(ctx, f.as("lead"), ref, boardTestNow)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := json.Marshal(out)
+		if err != nil || string(data) != want {
+			t.Fatalf("unexpected disclosure: %s, %v; want %s", data, err, want)
 		}
 	}
+	checkExport(`{"suppressed":true}`)
+	ref = f.open(ref.Epoch).Ref
+	f.question("ann", "bob", ref)
+	f.question("lead", "bob", ref)
+	f.question("bob", "ann", ref)
+	f.question("bob", "lead", ref)
+	if _, err := f.s.CloseBoard(ctx, f.as("lead"), BoardClose{Ref: ref, OperationID: f.op()}, boardTestNow); err != nil {
+		t.Fatal(err)
+	}
+	checkExport(`{"suppressed":false,"contributions":4}`)
 	f.policy.Reviewers = []string{"lead"}
 	_, err = f.s.ExportBoard(ctx, f.as("lead"), ref, boardTestNow)
 	wantBoardErr(t, "export by a reviewing owner", err, ErrBoardUnavailable)
@@ -688,7 +702,7 @@ func TestBoardReplacementStartsFresh(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if second.ReplacedEpoch != first.Ref.Epoch || second.Ref.Epoch <= first.Ref.Epoch || len(second.Unresolved) != 1 {
+	if second.ReplacedEpoch != first.Ref.Epoch || second.Ref.Epoch <= first.Ref.Epoch || second.ReplacedUnresolved != 1 {
 		t.Fatalf("replacement = %+v, want a higher epoch and the open question", second)
 	}
 	page, err := f.s.BoardCurrent(ctx, f.as("ann"), BoardRead{Ref: second.Ref}, boardTestNow)
@@ -1066,16 +1080,16 @@ func TestBoardReconcileReleasesRetention(t *testing.T) {
 	ref := f.open(0).Ref
 	ask := f.question("ann", "bob", ref)
 	in := BoardReconcile{OperationID: f.op(), Ref: ref, Fallbacks: []BoardFallback{{EventID: ask.EventID, SourceKind: "note", SourceID: "7"}}}
-	_, err := f.s.ReconcileBoard(ctx, f.as("lead"), in, boardTestNow)
+	_, err := f.s.ReconcileBoard(ctx, f.reconciler("lead"), in, boardTestNow)
 	wantBoardErr(t, "reconciling an open board", err, ErrBoardConflict)
 	closed, err := f.s.CloseBoard(ctx, f.as("lead"), BoardClose{OperationID: f.op(), Ref: ref}, boardTestNow)
 	if err != nil || len(closed.Unresolved) != 1 || closed.Unresolved[0].EventID != ask.EventID {
 		t.Fatalf("close = %+v, %v, want the open question reported", closed, err)
 	}
-	_, err = f.s.ReconcileBoard(ctx, f.as("lead"), in, boardTestNow)
+	_, err = f.s.ReconcileBoard(ctx, f.reconciler("lead"), in, boardTestNow)
 	wantBoardErr(t, "a fallback that does not exist", err, ErrBoardInvalid)
-	f.exec(`INSERT INTO workflow_notes(id, workflow_id, body) VALUES (7, 'w', 'direct follow-up')`)
-	out, err := f.s.ReconcileBoard(ctx, f.as("lead"), in, boardTestNow)
+	f.exec(`INSERT INTO workflow_notes(id, workflow_id, body, repo) VALUES (7, 'w', 'direct follow-up', ?)`, boardTestProject)
+	out, err := f.s.ReconcileBoard(ctx, f.reconciler("lead"), in, boardTestNow)
 	if err != nil || out.Remaining != 0 {
 		t.Fatalf("reconcile = %+v, %v", out, err)
 	}

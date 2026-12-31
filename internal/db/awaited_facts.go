@@ -504,6 +504,17 @@ func (f *reviewVerdictFinding) UnmarshalJSON(raw []byte) error {
 	return nil
 }
 
+// ReviewerIdentity resolves the two stored fields for both review routing and
+// board exclusion. Only a review without an agent is attributed to its role;
+// otherwise the role can be the requester. The bool marks a role attribution.
+func ReviewerIdentity(agent, actingOrgRole string) (string, bool) {
+	if name := strings.TrimSpace(agent); name != "" {
+		return name, false
+	}
+	role := strings.ToLower(strings.TrimSpace(actingOrgRole))
+	return role, role != ""
+}
+
 type reviewVerdictPayload struct {
 	Repo        string `json:"repo"`
 	PullRequest int    `json:"pull_request"`
@@ -514,7 +525,7 @@ type reviewVerdictPayload struct {
 	EffectiveRuntime string `json:"effective_runtime"`
 	// ActingOrgRole is read so a session review authored by a role rather than an
 	// agent survives to the caller, which resolves the two into one identity
-	// (#2008). Folding stays in workflow.ReviewerIdentity, not here.
+	// via ReviewerIdentity (#2008).
 	ActingOrgRole string `json:"acting_org_role"`
 	// Only the mark matters. Older summaries contain obsolete retry advice.
 	ReviewPolicyRefusal *struct{} `json:"review_policy_refusal"`
@@ -584,10 +595,8 @@ type SucceededReviewVerdict struct {
 	// resolving a runtime family fall back to the agent registry default.
 	EffectiveRuntime string
 	// ActingOrgRole is the role an externally driven session review recorded IN
-	// PLACE OF an agent. It is carried RAW and deliberately not folded here:
-	// workflow depends on db and never the reverse, so the Agent-first rule lives
-	// in workflow.ReviewerIdentity and this layer must not keep a second copy of
-	// it (#2008). A caller reading Agent alone silently drops such a row.
+	// PLACE OF an agent. Pass both raw fields to ReviewerIdentity: reading
+	// Agent alone silently drops such a row (#2008).
 	ActingOrgRole string
 	// ExternallyDriven is carried RAW for the same reason and with a sharper one:
 	// HEADLESS DOES NOT IMPLY SESSION. Measured on this box, 211 review rows have
