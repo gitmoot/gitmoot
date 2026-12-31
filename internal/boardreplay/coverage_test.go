@@ -210,6 +210,42 @@ func TestReplayLateSourceVersions(t *testing.T) {
 	}
 }
 
+func TestReplayLateReplacementCost(t *testing.T) {
+	f := replayInputs(t)
+	a, b, v1, v2 := int64(100), int64(500), int64(1), int64(2)
+	cost := Event{Kind: KindCost, Epoch: 1, SourceID: "compute", SourceVersion: &v1, InputTokens: &a, OccurredAt: f.at(10)}
+	update := cost
+	update.Epoch, update.SourceVersion, update.InputTokens, update.OccurredAt = 2, &v2, &b, f.at(70)
+	open := f.replace
+	open.EventID, open.OccurredAt, open.ObservedAt = "replacement", f.at(65), f.at(66)
+	for _, trusted := range []bool{false, true} {
+		opener := open
+		if trusted {
+			opener.Actor, opener.TrustedEvidenceAdapter = "adapter", true
+		}
+		got := f.run(update, f.accept, opener, f.gate, cost, f.live, opener)
+		m := got.Measures
+		if m.InputTokens.Total == nil || *m.InputTokens.Total != b || m.InputTokens.EligibleCount != 1 || m.InputTokens.MissingCount != 0 ||
+			got.LatestEpoch != 1 || got.Outcome != OutcomeVerifiedLive || !m.ReleaseTimeSeconds.Known || *m.ReleaseTimeSeconds.Seconds != 1740 ||
+			m.RequiredGates.Satisfied != 1 || m.SourceToObservationLagEvents.Denominator != 4 || got.DataQuality.UnauthorizedIgnored != 0 {
+			t.Fatalf("cost correction moved release evidence or lost the update: %+v", got)
+		}
+	}
+	unauthorized, later := open, open
+	unauthorized.Actor = "worker"
+	later.OccurredAt = f.at(75)
+	withdraw := Event{Kind: KindSuperseded, Epoch: 2, Actor: "lead", Replaces: open.EventID, OccurredAt: f.at(80)}
+	for _, events := range [][]Event{{cost, update}, {cost, update, unauthorized}, {cost, update, later}, {cost, update, open, withdraw}} {
+		if m := f.run(events...).Measures.InputTokens; m.Total != nil || m.MissingCount != 1 {
+			t.Errorf("unconfirmed correction earned credit: %+v", m)
+		}
+	}
+	update.SourceID = "new-source"
+	if m := f.run(cost, update, open).Measures.InputTokens; m.Total == nil || *m.Total != a || m.EligibleCount != 1 {
+		t.Errorf("new late source added cost: %+v", m)
+	}
+}
+
 func TestReplayExplicitCutoff(t *testing.T) {
 	f := replayInputs(t)
 	newer, gate, live := f.replace, f.gate, f.live
