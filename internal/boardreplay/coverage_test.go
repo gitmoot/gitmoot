@@ -8,15 +8,14 @@ import (
 	"time"
 )
 
-func TestReplayEvidenceGaps(t *testing.T) {
-	testReplayEvidence(t, false)
+type replayFixture struct {
+	at                                              func(int) *time.Time
+	run                                             func(...Event) UnitMeasurement
+	b                                               string
+	accept, ready, work, replace, live, gate, claim Event
 }
 
-func TestReplayObservationBoundaries(t *testing.T) {
-	testReplayEvidence(t, true)
-}
-
-func testReplayEvidence(t *testing.T, boundaries bool) {
+func replayInputs(t *testing.T) replayFixture {
 	at := func(m int) *time.Time {
 		tm := time.Date(2026, 12, 30, 10, m, 0, 0, time.UTC)
 		return &tm
@@ -53,65 +52,115 @@ func testReplayEvidence(t *testing.T, boundaries bool) {
 	live := Event{Kind: KindOutcome, Epoch: 1, Revision: a, Basis: BasisVerified, TrustedEvidenceAdapter: true, Outcome: OutcomeVerifiedLive, OccurredAt: at(30)}
 	gate := Event{Kind: KindGateEvidence, Epoch: 1, Revision: a, Basis: BasisVerified, TrustedEvidenceAdapter: true, GateID: "ci", GateStatus: GatePassed, OccurredAt: at(5)}
 	claim := Event{Kind: KindClaim, ClaimID: "mine", ClaimAction: ClaimReserve, Scope: []string{"api"}, Actor: "worker", Epoch: 1, OccurredAt: at(3)}
-	if boundaries {
-		t.Run("future gap preserves completed dependency", func(t *testing.T) {
-			ready.DependencyIDs = []string{"ci"}
-			bad := gate
-			bad.Epoch, bad.Revision, bad.GateStatus = 2, b, GateFailed
-			second, later := ready, work
-			second.HandoffID, second.DependencyIDs, second.OccurredAt = "next", nil, at(25)
-			later.LinkedHandoffID, later.OccurredAt, later.EndedAt = "next", at(30), at(31)
-			avail := Event{Kind: KindAvailability, Actor: "worker", Epoch: 1, OccurredAt: at(0), EndedAt: at(60)}
-			m := run(accept, gate, ready, work, second, later, avail, bad).Measures
-			if m.RequiredGates.Unverified != 1 || m.ActionableWaitHandoffs.Count != 2 ||
-				!m.ActionableWaitSeconds.Known || *m.ActionableWaitSeconds.Seconds != 1200 ||
-				!m.ActionableIdleSeconds.Known || *m.ActionableIdleSeconds.Seconds != 1200 {
-				t.Fatalf("later evidence changed historical handoffs: %+v", m)
+	return replayFixture{at, run, b, accept, ready, work, replace, live, gate, claim}
+}
+
+func TestReplayObservationBoundaries(t *testing.T) {
+	f := replayInputs(t)
+	at, run, b, accept, live := f.at, f.run, f.b, f.accept, f.live
+	t.Run("future gap preserves completed dependency", func(t *testing.T) {
+		ready, work, gate := f.ready, f.work, f.gate
+		ready.DependencyIDs = []string{"ci"}
+		bad := gate
+		bad.Epoch, bad.Revision, bad.GateStatus = 2, b, GateFailed
+		second, later := ready, work
+		second.HandoffID, second.DependencyIDs, second.OccurredAt = "next", nil, at(25)
+		later.LinkedHandoffID, later.OccurredAt, later.EndedAt = "next", at(30), at(31)
+		avail := Event{Kind: KindAvailability, Actor: "worker", Epoch: 1, OccurredAt: at(0), EndedAt: at(60)}
+		m := run(accept, gate, ready, work, second, later, avail, bad).Measures
+		if m.RequiredGates.Unverified != 1 || m.ActionableWaitHandoffs.Count != 2 ||
+			!m.ActionableWaitSeconds.Known || *m.ActionableWaitSeconds.Seconds != 1200 ||
+			!m.ActionableIdleSeconds.Known || *m.ActionableIdleSeconds.Seconds != 1200 {
+			t.Fatalf("later evidence changed historical handoffs: %+v", m)
+		}
+	})
+	t.Run("missing replacement cannot order acceptance", func(t *testing.T) {
+		replace := f.replace
+		old, newer, end := accept, accept, live
+		old.OccurredAt = at(15)
+		newer.Epoch, newer.Revision, newer.ObservedAt = 2, b, at(10)
+		end.Epoch, end.Revision = 2, b
+		for _, stamp := range []*time.Time{nil, at(10)} {
+			newer.OccurredAt = stamp
+			if run(old, newer, live).Measures.ReleaseTimeSeconds.Known {
+				t.Errorf("unopened acceptance at %v silently ignored", stamp)
 			}
-		})
-		t.Run("missing replacement cannot order acceptance", func(t *testing.T) {
-			old, newer, end := accept, accept, live
-			old.OccurredAt = at(15)
-			newer.Epoch, newer.Revision, newer.ObservedAt = 2, b, at(10)
-			end.Epoch, end.Revision = 2, b
-			for _, stamp := range []*time.Time{nil, at(10)} {
-				newer.OccurredAt = stamp
-				if run(old, newer, live).Measures.ReleaseTimeSeconds.Known {
-					t.Errorf("unopened acceptance at %v silently ignored", stamp)
-				}
+		}
+		if run(old, replace, end).Measures.ReleaseTimeSeconds.Known {
+			t.Error("old acceptance has no proven source boundary")
+		}
+		replace.OccurredAt, newer.OccurredAt = at(10), nil
+		if got := run(accept, replace, newer, end).Measures.ReleaseTimeSeconds; !got.Known || *got.Seconds != 1740 {
+			t.Fatalf("timed replacement proves original acceptance first: %+v", got)
+		}
+	})
+	t.Run("future work is outside the cut not stale", func(t *testing.T) {
+		late, future := f.work, f.replace
+		late.OccurredAt, late.EndedAt = at(70), at(72)
+		future.OccurredAt, future.ObservedAt = at(80), at(80)
+		relay := Event{Kind: KindHandoffRelay, Epoch: 1, Actor: "lead", LinkedHandoffID: "take", Recipient: "worker", OccurredAt: at(70)}
+		reserve := f.claim
+		reserve.OccurredAt = at(70)
+		for _, more := range [][]Event{nil, {future}} {
+			u := run(append([]Event{accept, f.ready, late, relay, reserve}, more...)...)
+			if u.Measures.ActionableWaitSeconds.Known || u.Measures.CoordinatorRelays.Known ||
+				u.Measures.ClaimsReserved.Known || u.DataQuality.StaleEpochEventsIgnored != 0 {
+				t.Fatalf("work beyond observation cutoff counted: %+v", u)
 			}
-			if run(old, replace, end).Measures.ReleaseTimeSeconds.Known {
-				t.Error("old acceptance has no proven source boundary")
-			}
-			replace.OccurredAt, newer.OccurredAt = at(10), nil
-			if got := run(accept, replace, newer, end).Measures.ReleaseTimeSeconds; !got.Known || *got.Seconds != 1740 {
-				t.Fatalf("timed replacement proves original acceptance first: %+v", got)
-			}
-		})
-		t.Run("future work is outside the cut not stale", func(t *testing.T) {
-			late, future := work, replace
-			late.OccurredAt, late.EndedAt = at(70), at(72)
-			future.OccurredAt, future.ObservedAt = at(80), at(80)
-			relay := Event{Kind: KindHandoffRelay, Epoch: 1, Actor: "lead", LinkedHandoffID: "take", Recipient: "worker", OccurredAt: at(70)}
-			reserve := claim
-			reserve.OccurredAt = at(70)
-			for _, more := range [][]Event{nil, {future}} {
-				u := run(append([]Event{accept, ready, late, relay, reserve}, more...)...)
-				if u.Measures.ActionableWaitSeconds.Known || u.Measures.CoordinatorRelays.Known ||
-					u.Measures.ClaimsReserved.Known || u.DataQuality.StaleEpochEventsIgnored != 0 {
-					t.Fatalf("work beyond observation cutoff counted: %+v", u)
-				}
-			}
-		})
-		t.Run("unauthorized counted once", func(t *testing.T) {
-			bad := Event{Kind: KindBlocked, Epoch: 2, Actor: "lead", OccurredAt: at(10)}
-			optional := Event{Kind: KindHold, Epoch: 1, Actor: "lead", OccurredAt: at(5)}
-			if got := run(bad, optional).DataQuality.UnauthorizedIgnored; got != 1 {
-				t.Fatalf("one unauthorized event, got %d", got)
-			}
-		})
-		return
+		}
+	})
+	t.Run("unauthorized counted once", func(t *testing.T) {
+		bad := Event{Kind: KindBlocked, Epoch: 2, Actor: "lead", OccurredAt: at(10)}
+		optional := Event{Kind: KindHold, Epoch: 1, Actor: "lead", OccurredAt: at(5)}
+		if got := run(bad, optional).DataQuality.UnauthorizedIgnored; got != 1 {
+			t.Fatalf("one unauthorized event, got %d", got)
+		}
+	})
+}
+
+func TestReplayLateSafetyCorrections(t *testing.T) {
+	f := replayInputs(t)
+	live := f.live
+	v1, v2 := int64(1), int64(2)
+	live.SourceID, live.EventID, live.SourceVersion = "outcome", "installed", &v1
+	withdraw := Event{Kind: KindSuperseded, Epoch: 1, TrustedEvidenceAdapter: true, Replaces: live.EventID, OccurredAt: f.at(70)}
+	correction := live
+	correction.EventID, correction.SourceVersion, correction.Outcome, correction.OccurredAt = "correction", &v2, OutcomeFailed, f.at(70)
+	rollback := correction
+	rollback.SourceID, rollback.Outcome = "other", OutcomeRollback
+	for _, tc := range []struct {
+		change Event
+		want   ReleaseOutcome
+	}{{withdraw, OutcomeUnknown}, {correction, OutcomeFailed}, {rollback, OutcomeRollback}} {
+		u := f.run(tc.change, f.accept, live)
+		if u.Outcome != tc.want || u.Measures.ReleaseTimeSeconds.Known {
+			t.Errorf("late %s/%s left %s, want %s without a duration", tc.change.Kind, tc.change.Outcome, u.Outcome, tc.want)
+		}
 	}
+	late := live
+	late.OccurredAt = f.at(70)
+	u := f.run(f.accept, late)
+	data, err := json.Marshal(u.DataQuality)
+	var quality struct {
+		Skipped int `json:"after_window_ignored"`
+	}
+	if err != nil || json.Unmarshal(data, &quality) != nil || u.Outcome == OutcomeVerifiedLive || quality.Skipped != 1 {
+		t.Errorf("out-of-window success: %+v", u)
+	}
+	other := f.accept
+	other.Revision = f.b
+	for _, outcome := range []ReleaseOutcome{OutcomeFailed, OutcomeRollback} {
+		report := Event{Kind: KindOutcome, Epoch: 1, Actor: "lead", Outcome: outcome, OccurredAt: f.at(30)}
+		if got := f.run(f.accept, other, report).Outcome; got != outcome {
+			t.Errorf("observed %s under conflicting pins became %s", outcome, got)
+		}
+	}
+}
+
+func TestReplayEvidenceGaps(t *testing.T) {
+	f := replayInputs(t)
+	at, run, b, accept, live := f.at, f.run, f.b, f.accept, f.live
+	ready, work, replace, gate, claim := f.ready, f.work, f.replace, f.gate, f.claim
 	t.Run("unknown replacement must not time a wait", func(t *testing.T) {
 		u := run(accept, ready, replace, work)
 		if u.Measures.ActionableWaitSeconds.Known || u.Measures.ExecutionUnionSeconds.Known {

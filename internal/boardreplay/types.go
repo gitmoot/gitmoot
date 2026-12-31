@@ -465,6 +465,7 @@ type UnitDataQuality struct {
 	OutOfOrderEvents        int  `json:"out_of_order_events"`
 	DelayedEvents           int  `json:"delayed_events"`
 	StaleEpochEventsIgnored int  `json:"stale_epoch_events_ignored"`
+	AfterWindowIgnored      int  `json:"after_window_ignored"`
 	RevisionMismatches      int  `json:"revision_mismatches"`
 	SupersededEvents        int  `json:"superseded_events"`
 	UnmatchedSupersessions  int  `json:"unmatched_supersessions"`

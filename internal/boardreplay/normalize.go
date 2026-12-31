@@ -108,6 +108,7 @@ func ingestAndNormalize(u UnitInput, datasetWindow TimeWindow) normalizedUnit {
 		cutoff = datasetWindow.End
 	}
 
+	hasLate := false
 	for _, rawEv := range u.Events {
 		ev := normalizeEventInput(rawEv)
 
@@ -130,12 +131,9 @@ func ingestAndNormalize(u UnitInput, datasetWindow TimeWindow) normalizedUnit {
 				continue
 			}
 		}
-		// Freeze all streams at the same source cutoff, before deduplication,
-		// withdrawals and epoch discovery. Late observation is not late work.
 		if cutoff != nil && ev.OccurredAt != nil && ev.OccurredAt.After(*cutoff) {
-			continue
-		}
-		if ev.MembershipComplete != nil && !*ev.MembershipComplete {
+			hasLate = true
+		} else if ev.MembershipComplete != nil && !*ev.MembershipComplete {
 			dq.MembershipUnknown = true
 		}
 		if ev.OccurredAt != nil {
@@ -172,6 +170,10 @@ func ingestAndNormalize(u UnitInput, datasetWindow TimeWindow) normalizedUnit {
 		fps[fp] = struct{}{}
 		dq.ContradictoryEvidence++
 		deduped = append(deduped, ev)
+	}
+
+	if hasLate {
+		deduped = windowEvents(deduped, *cutoff, &dq)
 	}
 
 	// Stage 2a: Demote untrusted verified claims and collect candidate
@@ -319,7 +321,7 @@ func ingestAndNormalize(u UnitInput, datasetWindow TimeWindow) normalizedUnit {
 	}
 	slices.Sort(epochNums)
 
-	winStart, winEnd, hasWin := resolveUnitWindow(u.Window, datasetWindow, minTime, maxTime)
+	winStart, winEnd, hasWin := resolveUnitWindow(u.Window.Start, datasetWindow.Start, cutoff, minTime, maxTime)
 
 	norm := normalizedUnit{
 		owner:         owner,
@@ -388,6 +390,57 @@ func ingestAndNormalize(u UnitInput, datasetWindow TimeWindow) normalizedUnit {
 	}
 
 	return norm
+}
+
+// windowEvents freezes work at the source cutoff, not at arrival. Later
+// withdrawals and corrections still invalidate earlier evidence. A subsequent
+// trusted failure or rollback is a safety outcome, never extra work in the
+// sample. No later success can turn a censored release into an in-window win.
+func windowEvents(events []Event, end time.Time, dq *UnitDataQuality) []Event {
+	type source struct {
+		kind      EventKind
+		epoch     int
+		key, gate string
+	}
+	key := func(e Event) source {
+		s := source{kind: e.Kind, key: eventSourceKey(e)}
+		if e.Kind != KindCost {
+			s.epoch = e.Epoch
+			if e.Kind == KindGateEvidence {
+				s.gate = defaultString(e.GateID, e.SourceID)
+			}
+		}
+		return s
+	}
+	late := func(e Event) bool { return e.OccurredAt != nil && e.OccurredAt.After(end) }
+	known := make(map[source]bool)
+	for _, e := range events {
+		if !late(e) && (e.Kind == KindCost || (e.Kind == KindGateEvidence || e.Kind == KindOutcome) &&
+			e.Basis == BasisVerified && e.TrustedEvidenceAdapter) {
+			known[key(e)] = true
+		}
+	}
+	out := events[:0]
+	for _, e := range events {
+		if late(e) && e.Kind != KindSuperseded {
+			trusted := e.Basis == BasisVerified && e.TrustedEvidenceAdapter
+			switch {
+			case trusted && e.Kind == KindOutcome && (e.Outcome == OutcomeFailed || e.Outcome == OutcomeRollback):
+			case (trusted || e.Kind == KindCost) && known[key(e)]:
+				if e.Kind == KindOutcome && e.Outcome == OutcomeVerifiedLive {
+					e.Outcome = OutcomeCensored
+				}
+				if e.Kind == KindGateEvidence && e.GateStatus == GatePassed {
+					e.GateStatus = GateUnknown
+				}
+			default:
+				dq.AfterWindowIgnored++
+				continue
+			}
+		}
+		out = append(out, e)
+	}
+	return out
 }
 
 func normalizeEventInput(raw Event) Event {
@@ -524,9 +577,6 @@ func (n *normalizedUnit) epochSourceEndFor(ep int) (time.Time, bool) {
 			src := n.epochSrcStart[nextEp]
 			if src == nil {
 				return time.Time{}, false
-			}
-			if n.hasWindow && n.windowEnd.Before(*src) {
-				return n.windowEnd, true
 			}
 			return *src, true
 		}
@@ -711,28 +761,20 @@ func eventOrderTime(ev Event) *time.Time {
 	return nil
 }
 
-func resolveUnitWindow(unitWin, dsWin TimeWindow, minTime, maxTime *time.Time) (time.Time, time.Time, bool) {
-	var start, end *time.Time
-	switch {
-	case unitWin.Start != nil:
-		start = toUTCPtr(unitWin.Start)
-	case dsWin.Start != nil:
-		start = toUTCPtr(dsWin.Start)
-	case minTime != nil:
-		start = toUTCPtr(minTime)
+func resolveUnitWindow(start, datasetStart, end, minTime, maxTime *time.Time) (time.Time, time.Time, bool) {
+	if start == nil {
+		start = datasetStart
 	}
-	switch {
-	case unitWin.End != nil:
-		end = toUTCPtr(unitWin.End)
-	case dsWin.End != nil:
-		end = toUTCPtr(dsWin.End)
-	case maxTime != nil:
-		end = toUTCPtr(maxTime)
+	if start == nil {
+		start = minTime
+	}
+	if end == nil {
+		end = maxTime
 	}
 	if start == nil || end == nil || !start.Before(*end) {
 		return time.Time{}, time.Time{}, false
 	}
-	return *start, *end, true
+	return start.UTC(), end.UTC(), true
 }
 
 func isReviewerRole(reviewers map[string]struct{}, role string) bool {

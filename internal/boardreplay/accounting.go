@@ -301,7 +301,9 @@ func replayUnit(unitKey string, u UnitInput, datasetWindow TimeWindow, defaultCl
 			_, known := norm.epochSourceEndFor(ev.Epoch)
 			uncertainEnd = !known
 		}
-		if unopened || norm.epochRevConf[ev.Epoch] || uncertainEnd && ev.Kind != KindScopeAccepted {
+		// An observed failure or rollback is not a revision-bound proof.
+		observedResult := ev.Kind == KindOutcome && ev.Basis != BasisVerified
+		if unopened || norm.epochRevConf[ev.Epoch] && !observedResult || uncertainEnd && ev.Kind != KindScopeAccepted {
 			switch ev.Kind {
 			case KindHandoffRelay:
 				relayMissing = true
