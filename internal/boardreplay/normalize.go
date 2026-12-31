@@ -34,9 +34,15 @@ type normalizedUnit struct {
 	lagTotalSec   float64
 	lagObserved   int
 	lagEligible   int
+	cutoff        *time.Time
 	windowStart   time.Time
 	windowEnd     time.Time
 	hasWindow     bool
+}
+
+// Derived bounds can time work, but only an explicit end excludes evidence.
+func afterCutoff(at, cutoff *time.Time) bool {
+	return cutoff != nil && at != nil && at.After(*cutoff)
 }
 
 // supersessionRule carries explicit target selectors (Replaces, ReplacesNamespace,
@@ -56,7 +62,7 @@ type supersessionRule struct {
 // ingestAndNormalize runs Stage 1 (ingest, UTC + enum normalization, scope/
 // reviewer/roster+owner filtering, strict transitive total-order sort,
 // payload-aware dedup) and Stage 2 (explicitly targeted supersession,
-// owner/trusted epoch discovery, dual-clock boundaries, owner/trusted full
+// owner/trusted epoch discovery, source-clock boundaries, owner/trusted full
 // revision pinning).
 func ingestAndNormalize(u UnitInput, datasetWindow TimeWindow) normalizedUnit {
 	owner := strings.TrimSpace(u.Owner)
@@ -103,6 +109,10 @@ func ingestAndNormalize(u UnitInput, datasetWindow TimeWindow) normalizedUnit {
 	var lastOccurred *time.Time
 	wantProj := strings.TrimSpace(u.Project)
 	wantAtt := strings.TrimSpace(u.Attempt)
+	cutoff := u.Window.End
+	if cutoff == nil {
+		cutoff = datasetWindow.End
+	}
 
 	for _, rawEv := range u.Events {
 		ev := normalizeEventInput(rawEv)
@@ -126,7 +136,15 @@ func ingestAndNormalize(u UnitInput, datasetWindow TimeWindow) normalizedUnit {
 				continue
 			}
 		}
-		if ev.MembershipComplete != nil && !*ev.MembershipComplete {
+		if afterCutoff(ev.OccurredAt, cutoff) {
+			// A correction can arrive after the work window. Resolve the
+			// whole source history before deciding which version counted.
+			if ev.Kind != KindSuperseded && ev.Kind != KindCost &&
+				!((ev.Kind == KindGateEvidence || ev.Kind == KindOutcome) && ev.TrustedEvidenceAdapter && ev.Basis == BasisVerified) {
+				dq.AfterWindowIgnored++
+				continue
+			}
+		} else if ev.MembershipComplete != nil && !*ev.MembershipComplete {
 			dq.MembershipUnknown = true
 		}
 		if ev.OccurredAt != nil {
@@ -280,7 +298,8 @@ func ingestAndNormalize(u UnitInput, datasetWindow TimeWindow) normalizedUnit {
 		}
 	}
 	for _, ev := range retained {
-		if !openEpochs[ev.Epoch] {
+		// Corrections can revise results without expanding the lag sample.
+		if !openEpochs[ev.Epoch] || afterCutoff(ev.OccurredAt, cutoff) {
 			continue
 		}
 		if ev.OccurredAt == nil {
@@ -310,7 +329,7 @@ func ingestAndNormalize(u UnitInput, datasetWindow TimeWindow) normalizedUnit {
 	}
 	slices.Sort(epochNums)
 
-	winStart, winEnd, hasWin := resolveUnitWindow(u.Window, datasetWindow, minTime, maxTime)
+	winStart, winEnd, hasWin := resolveUnitWindow(u.Window.Start, datasetWindow.Start, cutoff, minTime, maxTime)
 
 	norm := normalizedUnit{
 		owner:         owner,
@@ -329,6 +348,7 @@ func ingestAndNormalize(u UnitInput, datasetWindow TimeWindow) normalizedUnit {
 		lagTotalSec:   lagTotalSec,
 		lagObserved:   lagObserved,
 		lagEligible:   lagEligible,
+		cutoff:        cutoff,
 		windowStart:   winStart,
 		windowEnd:     winEnd,
 		hasWindow:     hasWin,
@@ -494,8 +514,16 @@ func (n *normalizedUnit) afterEpochEnd(ev Event) bool {
 	if src == nil {
 		return false
 	}
-	epEnd, epKnown := n.epochSourceEndFor(ev.Epoch)
-	return epKnown && !src.Before(epEnd)
+	// A later timed replacement proves staleness even when the immediate
+	// successor has no source time. It does not prove a duration boundary.
+	for _, ep := range n.epochNums {
+		if ep > ev.Epoch {
+			if at := n.epochSrcStart[ep]; at != nil && !src.Before(*at) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // epochSourceEndFor returns the strict source-clock end boundary for ep.
@@ -507,9 +535,6 @@ func (n *normalizedUnit) epochSourceEndFor(ep int) (time.Time, bool) {
 			src := n.epochSrcStart[nextEp]
 			if src == nil {
 				return time.Time{}, false
-			}
-			if n.hasWindow && n.windowEnd.Before(*src) {
-				return n.windowEnd, true
 			}
 			return *src, true
 		}
@@ -524,9 +549,6 @@ func (n *normalizedUnit) epochSourceEndFor(ep int) (time.Time, bool) {
 // true (verified gates and verified outcomes), BOTH the owner/trusted pinned
 // full revision for the epoch and ev.Revision must be non-empty and identical.
 func (n *normalizedUnit) revisionMatchesEpoch(ev Event, requireRevision bool) bool {
-	if n.epochRevConf[ev.Epoch] {
-		return false
-	}
 	pinned := n.epochRevision[ev.Epoch]
 	if requireRevision {
 		return pinned != "" && isValidFullRevision(ev.Revision) && ev.Revision == pinned
@@ -546,6 +568,7 @@ type versionedRecord[T comparable] struct {
 	value     T
 	at        *time.Time
 	unopened  bool
+	late      bool
 }
 
 type sourceResolution[T comparable] struct {
@@ -556,12 +579,18 @@ type sourceResolution[T comparable] struct {
 	hasConflict           bool
 	hasMissingVer         bool
 	allCandidatesUnopened bool
+	uncreditedSuccess     bool
 	records               []versionedRecord[T]
 }
 
-// resolveBySource groups records by sourceKey, sorts source keys canonically,
-// and resolves each source independently via resolveSingleSource.
-func resolveBySource[T comparable](recs []versionedRecord[T]) []sourceResolution[T] {
+// sourceWindow separates credit earned by the cutoff from corrections to
+// existing records. Only a safety failure can introduce a new source later.
+type sourceWindow[T comparable] struct {
+	success, uncredited T
+	safety              func(T) bool
+}
+
+func resolveBySource[T comparable](recs []versionedRecord[T], dq *UnitDataQuality, window sourceWindow[T]) []sourceResolution[T] {
 	if len(recs) == 0 {
 		return nil
 	}
@@ -577,9 +606,43 @@ func resolveBySource[T comparable](recs []versionedRecord[T]) []sourceResolution
 
 	out := make([]sourceResolution[T], 0, len(keys))
 	for _, k := range keys {
-		res := resolveSingleSource(grouped[k])
+		history := grouped[k]
+		// Partition this private group in place. Resolution depends on
+		// version, not arrival order, and does not mutate the input events.
+		n := 0
+		safety := false
+		for i, r := range history {
+			if !r.late {
+				history[n], history[i] = history[i], history[n]
+				n++
+			} else if window.safety != nil && window.safety(r.value) {
+				safety = true
+			}
+		}
+		if n == 0 && !safety {
+			dq.AfterWindowIgnored += len(history)
+			continue
+		}
+		res := resolveSingleSource(history)
+		if n < len(history) && !res.hasConflict && window.success != window.uncredited && res.value == window.success {
+			// A late positive correction can undo a failure but cannot
+			// supply a new success time. Repeated success retains its
+			// original in-window time, including against newer sources.
+			if n == 0 {
+				dq.AfterWindowIgnored += len(history)
+				continue
+			}
+			early := resolveSingleSource(history[:n])
+			if !early.hasConflict && early.value == window.success {
+				res = early
+				dq.AfterWindowIgnored += len(history) - n
+			} else {
+				res.value = window.uncredited
+				res.uncreditedSuccess = true
+			}
+		}
 		res.sourceKey = k
-		res.records = grouped[k]
+		res.records = history
 		out = append(out, res)
 	}
 	return out
@@ -684,7 +747,7 @@ func eventSourceTime(ev Event) *time.Time {
 }
 
 // eventOrderTime returns occurred_at if present, else observed_at, strictly
-// for deterministic sorting and stale-epoch arrival checks (never measured durations).
+// for deterministic ordering (never staleness or measured durations).
 func eventOrderTime(ev Event) *time.Time {
 	if ev.OccurredAt != nil {
 		t := ev.OccurredAt.UTC()
@@ -697,28 +760,20 @@ func eventOrderTime(ev Event) *time.Time {
 	return nil
 }
 
-func resolveUnitWindow(unitWin, dsWin TimeWindow, minTime, maxTime *time.Time) (time.Time, time.Time, bool) {
-	var start, end *time.Time
-	switch {
-	case unitWin.Start != nil:
-		start = toUTCPtr(unitWin.Start)
-	case dsWin.Start != nil:
-		start = toUTCPtr(dsWin.Start)
-	case minTime != nil:
-		start = toUTCPtr(minTime)
+func resolveUnitWindow(start, datasetStart, end, minTime, maxTime *time.Time) (time.Time, time.Time, bool) {
+	if start == nil {
+		start = datasetStart
 	}
-	switch {
-	case unitWin.End != nil:
-		end = toUTCPtr(unitWin.End)
-	case dsWin.End != nil:
-		end = toUTCPtr(dsWin.End)
-	case maxTime != nil:
-		end = toUTCPtr(maxTime)
+	if start == nil {
+		start = minTime
+	}
+	if end == nil {
+		end = maxTime
 	}
 	if start == nil || end == nil || !start.Before(*end) {
 		return time.Time{}, time.Time{}, false
 	}
-	return *start, *end, true
+	return start.UTC(), end.UTC(), true
 }
 
 func isReviewerRole(reviewers map[string]struct{}, role string) bool {

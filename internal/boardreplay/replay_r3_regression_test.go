@@ -238,7 +238,8 @@ func TestRegressionR3ReusedClaimIDCannotTakeOverExclusiveClaim(t *testing.T) {
 	u := r3Slice(t, rep, "unit_measurements")[0].(map[string]any)
 	measures := r3Map(t, u, "measures")
 	dup, known := r3OptNum(t, measures, "duplicate_exclusive_starts")
-	if !known || dup != 1 || r3Num(t, measures, "claims_released") != 0 {
+	released, covered := r3OptNum(t, measures, "claims_released")
+	if !known || dup != 1 || !covered || released != 0 {
 		t.Fatalf("reused claim_id takeover must record 1 duplicate and reject non-holder release: dup=%v known=%v rel=%v",
 			dup, known, measures["claims_released"])
 	}

@@ -210,7 +210,8 @@ func TestRegressionR4MixedSequenceOrderIsTransitiveAcrossAllPermutations(t *test
 			firstBytes = raw
 			m := r4Map(t, r4Slice(t, rep, "unit_measurements")[0].(map[string]any), "measures")
 			dup, known := r4Opt(t, m, "duplicate_exclusive_starts")
-			if !known || dup != 0 || r4Num(t, m, "claims_released") != 1 {
+			released, covered := r4Opt(t, m, "claims_released")
+			if !known || dup != 0 || !covered || released != 1 {
 				t.Fatalf("expected 0 duplicates and 1 release, got dup=%v rel=%v", dup, m["claims_released"])
 			}
 			continue

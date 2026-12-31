@@ -36,6 +36,11 @@ func findUnitByOrder(t *testing.T, report Report, unitKey string) UnitMeasuremen
 	return UnitMeasurement{}
 }
 
+func claimCount(got any, want int) bool {
+	count, ok := got.(OptionalInt)
+	return ok && count.Known && count.Value != nil && *count.Value == want
+}
+
 func approxEqual(a, b float64) bool {
 	return math.Abs(a-b) < 1e-6
 }
@@ -106,10 +111,10 @@ func TestReplayFixtureBaselineScenarios(t *testing.T) {
 	if u1.DataQuality.DuplicateEventsDropped != 1 || u1.DataQuality.DelayedEvents != 1 {
 		t.Fatalf("u1 data quality = %+v, want 1 duplicate dropped and 1 delayed", u1.DataQuality)
 	}
-	if u1.Measures.ClaimsReserved != 2 || u1.Measures.ClaimsTransferred != 1 || u1.Measures.ClaimsReleased != 1 ||
+	if !claimCount(u1.Measures.ClaimsReserved, 2) || !claimCount(u1.Measures.ClaimsTransferred, 1) || !claimCount(u1.Measures.ClaimsReleased, 1) ||
 		!u1.Measures.DuplicateExclusiveStarts.Known || u1.Measures.DuplicateExclusiveStarts.Value == nil || *u1.Measures.DuplicateExclusiveStarts.Value != 0 ||
-		u1.Measures.AdvisoryClaimOverlaps != 1 {
-		t.Fatalf("u1 claim counts = reserved:%d xfer:%d rel:%d dupEx:%+v advOverlap:%d",
+		!claimCount(u1.Measures.AdvisoryClaimOverlaps, 1) {
+		t.Fatalf("u1 claim counts = reserved:%+v xfer:%+v rel:%+v dupEx:%+v advOverlap:%+v",
 			u1.Measures.ClaimsReserved, u1.Measures.ClaimsTransferred, u1.Measures.ClaimsReleased,
 			u1.Measures.DuplicateExclusiveStarts, u1.Measures.AdvisoryClaimOverlaps)
 	}
@@ -136,8 +141,8 @@ func TestReplayFixtureBaselineScenarios(t *testing.T) {
 		t.Fatalf("u2 epoch/outcome = ep:%d out:%s rel:%+v", u2.LatestEpoch, u2.Outcome, u2.Measures.ReleaseTimeSeconds)
 	}
 	if !u2.Measures.DuplicateExclusiveStarts.Known || u2.Measures.DuplicateExclusiveStarts.Value == nil || *u2.Measures.DuplicateExclusiveStarts.Value != 1 ||
-		u2.Measures.ClaimsAbandoned != 1 || !u2.Measures.ClaimsExpiredUnowned.Known || u2.Measures.ClaimsExpiredUnowned.Value == nil || *u2.Measures.ClaimsExpiredUnowned.Value != 1 {
-		t.Fatalf("u2 claim transitions = dupEx:%+v abandon:%d exp:%+v",
+		!claimCount(u2.Measures.ClaimsAbandoned, 1) || !u2.Measures.ClaimsExpiredUnowned.Known || u2.Measures.ClaimsExpiredUnowned.Value == nil || *u2.Measures.ClaimsExpiredUnowned.Value != 1 {
+		t.Fatalf("u2 claim transitions = dupEx:%+v abandon:%+v exp:%+v",
 			u2.Measures.DuplicateExclusiveStarts, u2.Measures.ClaimsAbandoned, u2.Measures.ClaimsExpiredUnowned)
 	}
 	if u2.DataQuality.StaleEpochEventsIgnored != 1 || u2.DataQuality.ReviewerEventsIsolated != 1 ||
@@ -366,15 +371,15 @@ func TestReplayClaimTransitionsDistinguishReserveReleaseAbandonTransferAndAdviso
 		t.Fatalf("Replay() error = %v", err)
 	}
 	m := report.UnitMeasurements[0].Measures
-	if m.ClaimsReserved != 5 || m.ClaimsReleased != 1 || m.ClaimsTransferred != 1 || m.ClaimsAbandoned != 1 {
-		t.Fatalf("claim transition counts = res:%d rel:%d xfer:%d ab:%d, want 5/1/1/1",
+	if !claimCount(m.ClaimsReserved, 5) || !claimCount(m.ClaimsReleased, 1) || !claimCount(m.ClaimsTransferred, 1) || !claimCount(m.ClaimsAbandoned, 1) {
+		t.Fatalf("claim transition counts = res:%+v rel:%+v xfer:%+v ab:%+v, want 5/1/1/1",
 			m.ClaimsReserved, m.ClaimsReleased, m.ClaimsTransferred, m.ClaimsAbandoned)
 	}
 	if !m.DuplicateExclusiveStarts.Known || m.DuplicateExclusiveStarts.Value == nil || *m.DuplicateExclusiveStarts.Value != 1 {
 		t.Fatalf("DuplicateExclusiveStarts = %+v, want 1 (only e8 intersecting c3)", m.DuplicateExclusiveStarts)
 	}
-	if m.AdvisoryClaimOverlaps != 2 {
-		t.Fatalf("AdvisoryClaimOverlaps = %d, want 2 (c-adv overlapping c2 and later c3)", m.AdvisoryClaimOverlaps)
+	if !claimCount(m.AdvisoryClaimOverlaps, 2) {
+		t.Fatalf("AdvisoryClaimOverlaps = %+v, want 2 (c-adv overlapping c2 and later c3)", m.AdvisoryClaimOverlaps)
 	}
 }
 
