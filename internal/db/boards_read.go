@@ -344,12 +344,10 @@ func (s *Store) AuthorizeBoardExport(ctx context.Context, p BoardPrincipal, proj
 	})
 }
 
-// BoardFreezeAuth confirms that a closed board may be frozen by its owner and
-// reports whether the attempt is currently under a preservation hold.
+// BoardFreezeAuth confirms that a closed board may be frozen by its owner.
 type BoardFreezeAuth struct {
-	Ref       BoardRef
-	Owner     string
-	Preserved bool
+	Ref   BoardRef
+	Owner string
 }
 
 // AuthorizeBoardFreeze verifies that p is currently the authenticated,
@@ -373,9 +371,8 @@ func (s *Store) AuthorizeBoardFreeze(ctx context.Context, p BoardPrincipal, ref 
 			return ErrBoardUnavailable
 		}
 		out = BoardFreezeAuth{
-			Ref:       board.BoardRef,
-			Owner:     board.owner,
-			Preserved: slices.Contains(a.policy.Preserve, board.Attempt),
+			Ref:   board.BoardRef,
+			Owner: board.owner,
 		}
 		return nil
 	})

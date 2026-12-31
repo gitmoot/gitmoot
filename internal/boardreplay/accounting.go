@@ -131,7 +131,6 @@ func replayUnit(unitKey string, u UnitInput, datasetWindow TimeWindow, defaultCl
 		class            WakeClassification
 		finalState       string
 		isTurnAttachment bool
-		hasDeliveryCost  bool
 		deliveryBytes    *int64
 		deliveryLatMs    *int64
 		observerEnabled  *bool
@@ -253,8 +252,9 @@ func replayUnit(unitKey string, u UnitInput, datasetWindow TimeWindow, defaultCl
 			continue
 
 		case KindWake:
+			isSuppressed := ev.DeliveryState == "suppressed" || ev.DeliveryState == "unsent"
 			if unopened {
-				if ev.DeliveryState == "suppressed" || ev.DeliveryState == "unsent" {
+				if isSuppressed {
 					continue
 				}
 				unopenedWakes = append(unopenedWakes, ev)
@@ -267,18 +267,18 @@ func replayUnit(unitKey string, u UnitInput, datasetWindow TimeWindow, defaultCl
 				w = wakeByKey[wKey]
 			}
 			if w == nil {
+				if isSuppressed {
+					continue
+				}
 				w = &trackedWake{
 					key:              wKey,
 					cause:            ev.WakeCause,
 					class:            ev.WakeClass,
 					finalState:       ev.DeliveryState,
 					isTurnAttachment: ev.WakeCause == "turn_attachment",
-				}
-				if ev.DeliveryBytes != nil || ev.DeliveryLatencyMs != nil || ev.ObserverEnabled != nil {
-					w.hasDeliveryCost = true
-					w.deliveryBytes = ev.DeliveryBytes
-					w.deliveryLatMs = ev.DeliveryLatencyMs
-					w.observerEnabled = ev.ObserverEnabled
+					deliveryBytes:    ev.DeliveryBytes,
+					deliveryLatMs:    ev.DeliveryLatencyMs,
+					observerEnabled:  ev.ObserverEnabled,
 				}
 				if wKey != "" {
 					wakeByKey[wKey] = w
@@ -287,16 +287,21 @@ func replayUnit(unitKey string, u UnitInput, datasetWindow TimeWindow, defaultCl
 				wakeOrder = append(wakeOrder, w)
 			} else {
 				// Subsequent receipts for the same WakeID advance its final
-				// delivery state (e.g., queued -> uncertain) without double-counting
-				// the wake or its delivery bytes/latency.
+				// delivery state (e.g., queued -> uncertain) and merge missing
+				// delivery-cost fields independently without double-counting.
 				if ev.DeliveryState != "" {
 					w.finalState = ev.DeliveryState
 				}
-				if !w.hasDeliveryCost && (ev.DeliveryBytes != nil || ev.DeliveryLatencyMs != nil || ev.ObserverEnabled != nil) {
-					w.hasDeliveryCost = true
-					w.deliveryBytes = ev.DeliveryBytes
-					w.deliveryLatMs = ev.DeliveryLatencyMs
-					w.observerEnabled = ev.ObserverEnabled
+				if !isSuppressed {
+					if w.deliveryBytes == nil && ev.DeliveryBytes != nil {
+						w.deliveryBytes = ev.DeliveryBytes
+					}
+					if w.deliveryLatMs == nil && ev.DeliveryLatencyMs != nil {
+						w.deliveryLatMs = ev.DeliveryLatencyMs
+					}
+					if w.observerEnabled == nil && ev.ObserverEnabled != nil {
+						w.observerEnabled = ev.ObserverEnabled
+					}
 				}
 			}
 			continue
@@ -732,11 +737,12 @@ func replayUnit(unitKey string, u UnitInput, datasetWindow TimeWindow, defaultCl
 		if w.finalState == "suppressed" || w.finalState == "unsent" {
 			continue
 		}
+		hasDeliveryCost := w.deliveryBytes != nil || w.deliveryLatMs != nil || w.observerEnabled != nil
 		if w.isTurnAttachment {
 			// Turn attachments ride an existing turn: never count as a submitted
 			// wake, while still accounting their delivery bytes/latency and
 			// observer overhead as coordination cost.
-			if w.hasDeliveryCost {
+			if hasDeliveryCost {
 				addDeliveryCost(&measures, w.deliveryBytes, w.deliveryLatMs, w.observerEnabled)
 			}
 			continue
@@ -748,7 +754,7 @@ func replayUnit(unitKey string, u UnitInput, datasetWindow TimeWindow, defaultCl
 			cls = WakeUnknown
 		}
 		measures.WakesByClass[cls]++
-		if w.hasDeliveryCost {
+		if hasDeliveryCost {
 			addDeliveryCost(&measures, w.deliveryBytes, w.deliveryLatMs, w.observerEnabled)
 		}
 	}

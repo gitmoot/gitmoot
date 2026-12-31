@@ -5,47 +5,21 @@ import (
 	"sort"
 )
 
-// ObserverCostAggregate exposes only non-invertible ObserverDistribution
-// summaries for disjoint coordination cost metrics.
-type ObserverCostAggregate struct {
-	InputTokens       ObserverDistribution `json:"input_tokens"`
-	OutputTokens      ObserverDistribution `json:"output_tokens"`
-	CacheTokens       ObserverDistribution `json:"cache_tokens"`
-	RunnerSeconds     ObserverDistribution `json:"runner_seconds"`
-	OperatorMinutes   ObserverDistribution `json:"operator_minutes"`
-	DeliveryBytes     ObserverDistribution `json:"delivery_bytes"`
-	DeliveryLatencyMs ObserverDistribution `json:"delivery_latency_ms"`
-}
-
-// ObserverWakeAggregate exposes non-invertible wake distribution, cause, and
-// actionability totals for one published observer cell.
-type ObserverWakeAggregate struct {
-	ObservedUnits    int                        `json:"observed_units"`
-	EligibleUnits    int                        `json:"eligible_units"`
-	MissingUnits     int                        `json:"missing_units"`
-	Total            ObserverDistribution       `json:"total"`
-	ByClassification map[WakeClassification]int `json:"by_classification,omitempty"`
-	ByCause          map[string]int             `json:"by_cause,omitempty"`
-}
-
 // ObserverCell is one cell of the SINGLE fixed nonoverlapping partition
 // (arm, stratum, activity_band) emitted in an ObserverFeed. Every published
-// unit appears in at most one cell of one published batch, eliminating
-// cross-table subtraction and multi-feed differencing.
+// unit appears in at most one cell of one published batch, with strictly
+// disjoint metrics (no redundant token marginals, no cross-band comparisons,
+// and no invertible small-n quartiles).
 type ObserverCell struct {
 	Arm                      Arm                    `json:"arm"`
 	Stratum                  Stratum                `json:"stratum"`
 	ActivityBand             string                 `json:"activity_band"`
-	UnitCount                int                    `json:"unit_count,omitempty"`
-	Suppressed               bool                   `json:"suppressed"`
-	SuppressionReason        string                 `json:"suppression_reason,omitempty"`
+	UnitCount                int                    `json:"unit_count"`
 	OutcomeCounts            map[ReleaseOutcome]int `json:"outcome_counts,omitempty"`
 	ReleaseTimeSec           *ObserverDistribution  `json:"release_time_seconds,omitempty"`
 	ActionableWait           *ObserverDistribution  `json:"actionable_wait_seconds,omitempty"`
-	ActionableIdle           *ObserverDistribution  `json:"actionable_idle_seconds,omitempty"`
 	Relays                   *ObserverDistribution  `json:"coordinator_relays,omitempty"`
 	Duplicates               *ObserverDistribution  `json:"duplicate_exclusive_starts,omitempty"`
-	TotalTokens              *ObserverDistribution  `json:"total_tokens,omitempty"`
 	RoleTime                 *RoleTimeAggregate     `json:"role_time,omitempty"`
 	Wakes                    *ObserverWakeAggregate `json:"wakes,omitempty"`
 	Costs                    *ObserverCostAggregate `json:"costs,omitempty"`
@@ -54,11 +28,10 @@ type ObserverCell struct {
 }
 
 // ObserverCoverage reports aggregate denominators, missingness, and provenance
-// over ONLY the unsuppressed published cells of an ObserverFeed (never exposing
-// raw IDs, per-unit keys, or counts that allow subtracting hidden cells).
+// over ONLY the emitted cells of an ObserverFeed (never exposing raw IDs,
+// per-unit keys, or counts of unpublished small cells).
 type ObserverCoverage struct {
 	PublishedUnits           int            `json:"published_units"`
-	SuppressedCells          int            `json:"suppressed_cells"`
 	UnitsWithUnknownOutcome  int            `json:"units_with_unknown_outcome"`
 	UnitsWithMissingCost     int            `json:"units_with_missing_cost"`
 	UnitsWithConflicts       int            `json:"units_with_conflicts"`
@@ -67,11 +40,11 @@ type ObserverCoverage struct {
 	ClassificationProvenance map[string]int `json:"classification_provenance,omitempty"`
 }
 
-// ObserverFeed is the strictly read-only, scoped, aggregate-only export for an
-// optional observer (#3472). Unlike Report, it structurally excludes per-unit
-// measurements, excluded-unit lists, role IDs, raw event IDs, raw project or
-// attempt IDs, raw timestamps, invertible small-n quartiles, message bodies,
-// prompts, credentials, and review content.
+// ObserverFeed is the strictly read-only, scoped, minimal aggregate-only export
+// for an optional observer (#3472). Richer offline cohort comparisons remain in
+// Replay's Report; ObserverFeed exports only fixed nonoverlapping per-cell
+// summaries with zero cross-band pooling, zero redundant token marginals, zero
+// per-unit measurements, and zero raw identifiers.
 type ObserverFeed struct {
 	ContractVersion   string            `json:"contract_version"`
 	BatchID           string            `json:"batch_id,omitempty"`
@@ -79,14 +52,16 @@ type ObserverFeed struct {
 	Suppressed        bool              `json:"suppressed"`
 	SuppressionReason string            `json:"suppression_reason,omitempty"`
 	Cells             []ObserverCell    `json:"cells,omitempty"`
-	Comparisons       []ArmComparison   `json:"comparisons,omitempty"`
 	Coverage          *ObserverCoverage `json:"coverage,omitempty"`
 }
 
-// PartitionKey returns the canonical nonoverlapping partition key
-// (arm, stratum, activity_band) of one sanitized UnitMeasurement.
-func PartitionKey(u UnitMeasurement) string {
-	return string(normalizeArm(u.Arm)) + "|" + u.Stratum.Key() + "|" + normalizeActivityBand(u.WorkloadMode)
+// ObserverBatchResult holds one minimal fixed-partition ObserverFeed together
+// with the exact input slice indices of units published into its emitted cells.
+// Callers persist PublishedIndices atomically with Feed so every unit is
+// emitted in at most one disjoint batch ever.
+type ObserverBatchResult struct {
+	Feed             ObserverFeed
+	PublishedIndices []int
 }
 
 type cellKey struct {
@@ -95,47 +70,47 @@ type cellKey struct {
 	band    string
 }
 
-// BuildObserverFeed builds a privacy-safe, non-invertible ObserverFeed over
-// ONE fixed nonoverlapping partition (arm, stratum, activity_band).
-//
-// Cells with fewer than minCohortSize units are suppressed using fresh empty
-// structs. Complementary suppression ensures hidden cells never form a small
-// pool recoverable from totals, Coverage sums ONLY unsuppressed published
-// cells, and arm comparisons (B vs A, C vs A; shadow excluded) run strictly on
-// unsuppressed live cells.
-func BuildObserverFeed(units []UnitMeasurement, minCohortSize int) ObserverFeed {
+// BuildObserverBatch is the single authoritative partition and aggregation
+// function for observer exports. It groups units once by the fixed partition
+// (arm, stratum, activity_band) and emits ONLY cells with at least
+// minCohortSize units. Smaller cells remain unpublished (neither emitted nor
+// counted in Coverage), eliminating complementary suppression, cross-band
+// pooling, and duplicate partition definitions.
+func BuildObserverBatch(units []UnitMeasurement, minCohortSize int) ObserverBatchResult {
 	if minCohortSize < DefaultMinCohortSize {
 		minCohortSize = DefaultMinCohortSize
 	}
 	if len(units) == 0 {
-		return ObserverFeed{
-			ContractVersion:   ContractVersion,
-			MinCohortSize:     minCohortSize,
-			Suppressed:        true,
-			SuppressionReason: "no_eligible_units",
-		}
-	}
-	if len(units) < minCohortSize {
-		return ObserverFeed{
-			ContractVersion:   ContractVersion,
-			MinCohortSize:     minCohortSize,
-			Suppressed:        true,
-			SuppressionReason: "small_cohort",
+		return ObserverBatchResult{
+			Feed: ObserverFeed{
+				ContractVersion:   ContractVersion,
+				MinCohortSize:     minCohortSize,
+				Suppressed:        true,
+				SuppressionReason: "no_eligible_units",
+			},
 		}
 	}
 
-	grouped := map[cellKey][]UnitMeasurement{}
+	type groupedCell struct {
+		members []UnitMeasurement
+		indices []int
+	}
+	grouped := map[cellKey]*groupedCell{}
 	var keys []cellKey
-	for _, u := range units {
+	for i, u := range units {
 		k := cellKey{
 			arm:     normalizeArm(u.Arm),
 			stratum: u.Stratum.Key(),
 			band:    normalizeActivityBand(u.WorkloadMode),
 		}
-		if _, ok := grouped[k]; !ok {
+		g, ok := grouped[k]
+		if !ok {
+			g = &groupedCell{}
+			grouped[k] = g
 			keys = append(keys, k)
 		}
-		grouped[k] = append(grouped[k], u)
+		g.members = append(g.members, u)
+		g.indices = append(g.indices, i)
 	}
 	sort.Slice(keys, func(i, j int) bool {
 		if keys[i].arm != keys[j].arm {
@@ -147,102 +122,62 @@ func BuildObserverFeed(units []UnitMeasurement, minCohortSize int) ObserverFeed 
 		return keys[i].band < keys[j].band
 	})
 
-	cells := make([]ObserverCell, 0, len(keys))
-	origCounts := make([]int, 0, len(keys))
+	var cells []ObserverCell
+	var publishedUnits []UnitMeasurement
+	var publishedIndices []int
 	for _, k := range keys {
-		members := grouped[k]
-		origCounts = append(origCounts, len(members))
-		if len(members) < minCohortSize {
-			cells = append(cells, ObserverCell{
-				Arm:               k.arm,
-				Stratum:           members[0].Stratum.normalized(),
-				ActivityBand:      k.band,
+		g := grouped[k]
+		if len(g.members) < minCohortSize {
+			continue
+		}
+		cells = append(cells, buildObserverCell(k, g.members, minCohortSize))
+		publishedUnits = append(publishedUnits, g.members...)
+		publishedIndices = append(publishedIndices, g.indices...)
+	}
+
+	if len(cells) == 0 {
+		return ObserverBatchResult{
+			Feed: ObserverFeed{
+				ContractVersion:   ContractVersion,
+				MinCohortSize:     minCohortSize,
 				Suppressed:        true,
 				SuppressionReason: "small_cohort",
-			})
-			continue
-		}
-		cells = append(cells, buildObserverCell(k, members, minCohortSize))
-	}
-
-	// Complementary suppression across cells (per-arm and feed-wide) using fresh
-	// suppressed cell structs so no field can leak by omission.
-	byArm := map[Arm][]int{}
-	for i := range cells {
-		byArm[cells[i].Arm] = append(byArm[cells[i].Arm], i)
-	}
-	suppressCell := func(i int) {
-		cells[i] = ObserverCell{
-			Arm:               cells[i].Arm,
-			Stratum:           cells[i].Stratum,
-			ActivityBand:      cells[i].ActivityBand,
-			Suppressed:        true,
-			SuppressionReason: "complementary_suppression",
-		}
-	}
-	for _, idxs := range byArm {
-		enforceComplementaryPool(idxs, func(i int) bool { return cells[i].Suppressed }, func(i int) int { return origCounts[i] }, suppressCell, minCohortSize)
-	}
-	all := make([]int, len(cells))
-	for i := range cells {
-		all[i] = i
-	}
-	enforceComplementaryPool(all, func(i int) bool { return cells[i].Suppressed }, func(i int) int { return origCounts[i] }, suppressCell, minCohortSize)
-
-	// Collect ONLY unsuppressed published units for Coverage and Comparisons so
-	// neither Coverage totals nor ArmComparisons can reveal suppressed cells.
-	var publishedUnits []UnitMeasurement
-	suppressedCells := 0
-	for i, c := range cells {
-		if c.Suppressed {
-			suppressedCells++
-			continue
-		}
-		publishedUnits = append(publishedUnits, grouped[keys[i]]...)
-	}
-
-	if len(publishedUnits) == 0 {
-		return ObserverFeed{
-			ContractVersion:   ContractVersion,
-			MinCohortSize:     minCohortSize,
-			Suppressed:        true,
-			SuppressionReason: "small_cohort",
+			},
 		}
 	}
 
+	sort.Ints(publishedIndices)
 	cov := ObserverCoverage{
 		PublishedUnits:           len(publishedUnits),
-		SuppressedCells:          suppressedCells,
 		ClassificationProvenance: countClassificationSources(publishedUnits),
 	}
 	for _, m := range publishedUnits {
 		if m.Outcome == OutcomeUnknown {
 			cov.UnitsWithUnknownOutcome++
 		}
-		if _, ok := unitTotalTokens(m); !ok {
+		if m.hasMissingCost() {
 			cov.UnitsWithMissingCost++
 		}
-		if m.DataQuality.ContradictoryEvidence > 0 || m.DataQuality.MissingVersionConflicts > 0 || m.DataQuality.RevisionMismatches > 0 {
+		if m.hasConflicts() {
 			cov.UnitsWithConflicts++
 		}
-		if m.Measures.RequiredGates.Unverified > 0 {
+		if m.hasUnverifiedGates() {
 			cov.UnitsWithUnverifiedGates++
 		}
-		if m.DataQuality.MembershipUnknown {
+		if m.hasUnknownMembership() {
 			cov.UnitsWithUnknownMember++
 		}
 	}
 
-	return ObserverFeed{
-		ContractVersion: ContractVersion,
-		MinCohortSize:   minCohortSize,
-		Suppressed:      false,
-		Cells:           cells,
-		Comparisons: []ArmComparison{
-			compareArms(publishedUnits, ArmA, ArmB, minCohortSize),
-			compareArms(publishedUnits, ArmA, ArmC, minCohortSize),
+	return ObserverBatchResult{
+		Feed: ObserverFeed{
+			ContractVersion: ContractVersion,
+			MinCohortSize:   minCohortSize,
+			Suppressed:      false,
+			Cells:           cells,
+			Coverage:        &cov,
 		},
-		Coverage: &cov,
+		PublishedIndices: publishedIndices,
 	}
 }
 
@@ -250,26 +185,8 @@ func buildObserverCell(k cellKey, members []UnitMeasurement, minCohortSize int) 
 	baseCohorts, _ := buildCohorts(members, minCohortSize)
 	base := baseCohorts[0]
 	rt := aggregateRoleTime(members, minCohortSize)
-	wakes := aggregateWakes(members, minCohortSize)
-	costs := aggregateCosts(members, minCohortSize)
-
-	obsWakes := ObserverWakeAggregate{
-		ObservedUnits:    wakes.ObservedUnits,
-		EligibleUnits:    wakes.EligibleUnits,
-		MissingUnits:     wakes.MissingUnits,
-		Total:            *toObserverDist(&wakes.Total, minCohortSize),
-		ByClassification: maps.Clone(wakes.ByClassification),
-		ByCause:          maps.Clone(wakes.ByCause),
-	}
-	obsCosts := ObserverCostAggregate{
-		InputTokens:       *toObserverDist(&costs.InputTokens, minCohortSize),
-		OutputTokens:      *toObserverDist(&costs.OutputTokens, minCohortSize),
-		CacheTokens:       *toObserverDist(&costs.CacheTokens, minCohortSize),
-		RunnerSeconds:     *toObserverDist(&costs.RunnerSeconds, minCohortSize),
-		OperatorMinutes:   *toObserverDist(&costs.OperatorMinutes, minCohortSize),
-		DeliveryBytes:     *toObserverDist(&costs.DeliveryBytes, minCohortSize),
-		DeliveryLatencyMs: *toObserverDist(&costs.DeliveryLatencyMs, minCohortSize),
-	}
+	wakes := aggregateObserverWakes(members, minCohortSize)
+	costs := aggregateObserverCosts(members, minCohortSize)
 	return ObserverCell{
 		Arm:                      k.arm,
 		Stratum:                  members[0].Stratum.normalized(),
@@ -278,13 +195,11 @@ func buildObserverCell(k cellKey, members []UnitMeasurement, minCohortSize int) 
 		OutcomeCounts:            maps.Clone(base.OutcomeCounts),
 		ReleaseTimeSec:           toObserverDist(base.ReleaseTimeSec, minCohortSize),
 		ActionableWait:           toObserverDist(base.ActionableWait, minCohortSize),
-		ActionableIdle:           toObserverDist(base.ActionableIdle, minCohortSize),
 		Relays:                   toObserverDist(base.Relays, minCohortSize),
 		Duplicates:               toObserverDist(base.Duplicates, minCohortSize),
-		TotalTokens:              toObserverDist(base.TotalTokens, minCohortSize),
 		RoleTime:                 &rt,
-		Wakes:                    &obsWakes,
-		Costs:                    &obsCosts,
+		Wakes:                    &wakes,
+		Costs:                    &costs,
 		ObserverOverhead:         buildCellObserverOverhead(k.arm, members, minCohortSize),
 		ClassificationProvenance: countClassificationSources(members),
 	}

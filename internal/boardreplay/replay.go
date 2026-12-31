@@ -120,16 +120,16 @@ func Replay(ds Dataset) (Report, error) {
 		if m.Outcome == OutcomeUnknown {
 			report.BaselineCoverage.UnitsWithUnknownOut++
 		}
-		if _, ok := unitTotalTokens(m); !ok {
+		if m.hasMissingCost() {
 			report.BaselineCoverage.UnitsWithMissingCost++
 		}
-		if m.DataQuality.ContradictoryEvidence > 0 || m.DataQuality.MissingVersionConflicts > 0 || m.DataQuality.RevisionMismatches > 0 {
+		if m.hasConflicts() {
 			report.BaselineCoverage.UnitsWithConflicts++
 		}
-		if m.Measures.RequiredGates.Unverified > 0 {
+		if m.hasUnverifiedGates() {
 			report.BaselineCoverage.UnitsWithUnverGates++
 		}
-		if m.DataQuality.MembershipUnknown {
+		if m.hasUnknownMembership() {
 			report.BaselineCoverage.UnitsWithUnknownMem++
 		}
 		if u.MetadataExpired {
@@ -356,13 +356,13 @@ func compareArms(units []UnitMeasurement, baseline, treatment Arm, minCohortSize
 		default:
 			continue
 		}
-		if u.Measures.RequiredGates.Unverified > 0 {
+		if u.hasUnverifiedGates() {
 			unverifiedGates++
 		}
-		if u.DataQuality.MembershipUnknown {
+		if u.hasUnknownMembership() {
 			unknownMembership++
 		}
-		if u.DataQuality.ContradictoryEvidence > 0 || u.DataQuality.MissingVersionConflicts > 0 || u.DataQuality.RevisionMismatches > 0 {
+		if u.hasConflicts() {
 			conflictUnits++
 		}
 	}

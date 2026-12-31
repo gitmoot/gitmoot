@@ -1,20 +1,23 @@
 // Package boardobserver implements offline close-time frozen sanitized
-// measurement storage (#3476) and a strictly read-only, scoped, aggregate-only
-// observer export boundary (#3472).
+// measurement storage (#3476) and a strictly read-only, scoped, minimal
+// aggregate-only observer export boundary (#3472).
 //
 // Design guarantees:
 //   - Frozen records live outside SQLite so raw release-board metadata keeps
 //     its strict 30-day retention and expiry without ever being extended.
-//   - Each release attempt is frozen at most once (immutable write-once keyed by
-//     opaque attempt digest, tied to a closed board and its authenticated owner)
-//     and stores zero raw event IDs, zero role identifiers, zero raw project or
-//     attempt names, and zero message bodies, prompts, credentials, or reviews.
+//   - Each release attempt is frozen at most once (cross-instance/cross-process
+//     locked, exclusive atomic link keyed by opaque attempt digest, tied to a
+//     closed board and its authenticated owner) with zero raw event IDs, zero
+//     role identifiers, zero raw project or attempt names, and zero message
+//     bodies, prompts, credentials, or reviews on disk.
 //   - Observer exports publish strictly disjoint, nonoverlapping batches over
-//     one fixed cohort partition (arm, stratum, activity_band): every attempt is
-//     published into at most one cell of one batch ever, preventing pairwise and
-//     multi-feed differencing across arms, epochs, and expiry.
-//   - Preservation holds (BoardPolicy.Preserve) are honored on purge, and
-//     unreadable policies fail closed without erasing records.
+//     one fixed cohort partition (arm, stratum, activity_band): published
+//     attempt digests and the sealed batch are written together in one atomic
+//     state file so a failed write never burns a batch and every attempt is
+//     emitted in at most one batch ever.
+//   - Purges honor live BoardPolicy.Preserve holds (failing closed on
+//     unreadable policy), and PurgeExpired clears the sealed feed only once
+//     the feed's own RetainUntil deadline has elapsed.
 //   - The ReadOnlyObserver consumer has zero write, purge, routing, wake,
 //     training, labeling, or inference paths.
 package boardobserver
@@ -33,7 +36,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
-	"sync"
+	"syscall"
 	"time"
 
 	"github.com/gitmoot/gitmoot/internal/boardreplay"
@@ -45,9 +48,9 @@ const (
 	// may be retained for cohort analysis before through-analysis purge.
 	MaxAnalysisRetention = 365 * 24 * time.Hour
 
-	unitsSubdir         = "units"
-	publishedLedgerFile = "published_attempts.json"
-	latestFeedFile      = "latest_feed.json"
+	unitsSubdir       = "units"
+	observerStateFile = "observer_state.json"
+	scopeLockFile     = ".lock"
 )
 
 // ExportAuthorizer verifies direct authenticated owner export opt-in and
@@ -74,7 +77,6 @@ type FrozenRecord struct {
 	OwnerDigest     string                      `json:"owner_digest"`
 	AttemptDigest   string                      `json:"attempt_digest"`
 	ContentDigest   string                      `json:"content_digest"`
-	Preserved       bool                        `json:"preserved,omitempty"`
 	FrozenDate      string                      `json:"frozen_date"`
 	RetainUntil     time.Time                   `json:"retain_until"`
 	Measurement     boardreplay.UnitMeasurement `json:"measurement"`
@@ -95,19 +97,27 @@ type PurgeResult struct {
 	FeedCleared      bool `json:"feed_cleared"`
 }
 
-// publishedLedger tracks every AttemptDigest ever published into an observer
-// batch. It holds only one-way opaque hashes (zero raw IDs, zero measurements)
-// and persists across PurgeAnalysis so previously published attempts can never
-// be re-frozen and re-published in a second overlapping batch.
-type publishedLedger struct {
-	ContractVersion string   `json:"contract_version"`
-	Attempts        []string `json:"attempts"`
+type sealedFeed struct {
+	ContractVersion string                   `json:"contract_version"`
+	ScopeDigest     string                   `json:"scope_digest"`
+	OwnerDigest     string                   `json:"owner_digest"`
+	RetainUntil     time.Time                `json:"retain_until"`
+	Feed            boardreplay.ObserverFeed `json:"feed"`
+}
+
+// observerState stores the opaque published-attempt digest ledger and the
+// latest sealed feed in ONE atomic file so a failed publish write can never
+// mark attempts published without publishing their feed.
+type observerState struct {
+	ContractVersion   string      `json:"contract_version"`
+	PublishedAttempts []string    `json:"published_attempts,omitempty"`
+	LatestFeed        *sealedFeed `json:"latest_feed,omitempty"`
 }
 
 // FrozenStore manages offline, project-scoped, immutable close-time frozen
 // measurements and disjoint sealed observer batches on local disk (0700/0600).
+// All mutations serialize across instances and processes via a scope flock.
 type FrozenStore struct {
-	mu      sync.Mutex
 	root    string
 	project string
 }
@@ -137,10 +147,10 @@ func (s *FrozenStore) ScopeRoot() string { return s.root }
 
 // FreezeClosedUnit verifies that the release attempt's board is closed and
 // owned by principal under an active AllowExport policy, replays its sanctioned
-// metadata via boardreplay.Replay, and writes an immutable sanitized record
-// keyed strictly by (project, attempt).
+// metadata via boardreplay.Replay, and atomically writes an immutable sanitized
+// record keyed strictly by (project, attempt).
 //
-// Write-once semantics:
+// Write-once semantics hold across concurrent instances and processes:
 //   - Re-freezing the exact same content and RetainUntil is idempotent.
 //   - Re-freezing an existing attempt with changed measurements, epoch, or
 //     RetainUntil fails with db.ErrBoardConflict.
@@ -213,34 +223,26 @@ func (s *FrozenStore) FreezeClosedUnit(
 	wantScope := computeScopeDigest(s.project)
 	wantOwner := computeOwnerDigest(s.project, freezeAuth.Owner)
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	unlock, err := s.lockScope()
+	if err != nil {
+		return FrozenReceipt{}, err
+	}
+	defer unlock()
 
 	unitPath := filepath.Join(s.root, unitsSubdir, attemptDigest+".json")
-	var existing FrozenRecord
-	if err := readPrivateJSONStrict(unitPath, &existing); err == nil {
-		if existing.ScopeDigest != wantScope || existing.OwnerDigest != wantOwner {
-			return FrozenReceipt{}, db.ErrBoardUnavailable
-		}
-		if existing.ContentDigest == contentDigest && existing.RetainUntil.Equal(retainUntil) {
-			return FrozenReceipt{
-				AttemptDigest: attemptDigest,
-				ContentDigest: contentDigest,
-				RetainUntil:   existing.RetainUntil,
-			}, nil
-		}
-		return FrozenReceipt{}, fmt.Errorf("%w: frozen unit already exists and is immutable", db.ErrBoardConflict)
-	} else if !errors.Is(err, os.ErrNotExist) {
+	if receipt, found, err := checkExistingFrozenRecord(unitPath, wantScope, wantOwner, attemptDigest, contentDigest, retainUntil); err != nil {
 		return FrozenReceipt{}, err
+	} else if found {
+		return receipt, nil
 	}
 
 	// Refuse re-freezing an attempt that was already published in a prior batch
 	// (even if its restricted payload was later cleared by PurgeAnalysis).
-	ledger, err := s.loadPublishedLedgerLocked()
+	state, err := s.loadObserverStateLocked()
 	if err != nil {
 		return FrozenReceipt{}, err
 	}
-	if slices.Contains(ledger.Attempts, attemptDigest) {
+	if slices.Contains(state.PublishedAttempts, attemptDigest) {
 		return FrozenReceipt{}, fmt.Errorf("%w: attempt was already published in a prior batch", db.ErrBoardConflict)
 	}
 
@@ -250,7 +252,6 @@ func (s *FrozenStore) FreezeClosedUnit(
 		OwnerDigest:     wantOwner,
 		AttemptDigest:   attemptDigest,
 		ContentDigest:   contentDigest,
-		Preserved:       freezeAuth.Preserved,
 		FrozenDate:      now.Format("2006-01-02"),
 		RetainUntil:     retainUntil,
 		Measurement:     m,
@@ -258,7 +259,17 @@ func (s *FrozenStore) FreezeClosedUnit(
 	if err := s.ensureDirsLocked(); err != nil {
 		return FrozenReceipt{}, err
 	}
-	if err := writePrivateJSONAtomic(unitPath, rec); err != nil {
+	if err := writePrivateJSONExclusive(unitPath, rec); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			receipt, found, checkErr := checkExistingFrozenRecord(unitPath, wantScope, wantOwner, attemptDigest, contentDigest, retainUntil)
+			if checkErr != nil {
+				return FrozenReceipt{}, checkErr
+			}
+			if found {
+				return receipt, nil
+			}
+			return FrozenReceipt{}, fmt.Errorf("%w: frozen unit already exists and is immutable", db.ErrBoardConflict)
+		}
 		return FrozenReceipt{}, err
 	}
 	return FrozenReceipt{
@@ -268,9 +279,33 @@ func (s *FrozenStore) FreezeClosedUnit(
 	}, nil
 }
 
+func checkExistingFrozenRecord(unitPath, wantScope, wantOwner, attemptDigest, contentDigest string, retainUntil time.Time) (FrozenReceipt, bool, error) {
+	var existing FrozenRecord
+	err := readPrivateJSONStrict(unitPath, &existing)
+	if errors.Is(err, os.ErrNotExist) {
+		return FrozenReceipt{}, false, nil
+	}
+	if err != nil {
+		return FrozenReceipt{}, false, err
+	}
+	if existing.ScopeDigest != wantScope || existing.OwnerDigest != wantOwner {
+		return FrozenReceipt{}, false, db.ErrBoardUnavailable
+	}
+	if existing.ContentDigest == contentDigest && existing.RetainUntil.Equal(retainUntil) {
+		return FrozenReceipt{
+			AttemptDigest: attemptDigest,
+			ContentDigest: contentDigest,
+			RetainUntil:   existing.RetainUntil,
+		}, true, nil
+	}
+	return FrozenReceipt{}, false, fmt.Errorf("%w: frozen unit already exists and is immutable", db.ErrBoardConflict)
+}
+
 // PurgeExpired removes frozen measurements whose analysis retention deadline
 // has passed (now >= RetainUntil), honoring live BoardPolicy.Preserve holds.
 // Fails closed without deleting anything when policy holds cannot be read.
+// The latest sealed feed is cleared ONLY when its own RetainUntil deadline has
+// elapsed, never when an unrelated unit expires.
 func (s *FrozenStore) PurgeExpired(ctx context.Context, holds HoldResolver, now time.Time) (PurgeResult, error) {
 	if holds == nil {
 		return PurgeResult{}, db.ErrBoardUnavailable
@@ -279,10 +314,16 @@ func (s *FrozenStore) PurgeExpired(ctx context.Context, holds HoldResolver, now 
 	if err != nil {
 		return PurgeResult{}, err
 	}
+	if _, err := os.Stat(s.root); errors.Is(err, os.ErrNotExist) {
+		return PurgeResult{}, nil
+	}
 	now = now.UTC()
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	unlock, err := s.lockScope()
+	if err != nil {
+		return PurgeResult{}, err
+	}
+	defer unlock()
 
 	records, err := s.loadRecordsLocked()
 	if err != nil {
@@ -293,7 +334,7 @@ func (s *FrozenStore) PurgeExpired(ctx context.Context, holds HoldResolver, now 
 		if now.Before(rec.RetainUntil) {
 			continue
 		}
-		if rec.Preserved || heldDigests[rec.AttemptDigest] {
+		if heldDigests[rec.AttemptDigest] {
 			res.SkippedPreserved++
 			continue
 		}
@@ -303,29 +344,26 @@ func (s *FrozenStore) PurgeExpired(ctx context.Context, holds HoldResolver, now 
 		}
 		res.UnitsRemoved++
 	}
-	feedPath := filepath.Join(s.root, latestFeedFile)
-	clearFeed := res.UnitsRemoved > 0
-	if !clearFeed {
-		var sealed sealedFeed
-		if err := readPrivateJSONStrict(feedPath, &sealed); err == nil && (sealed.RetainUntil.IsZero() || !now.Before(sealed.RetainUntil)) {
-			clearFeed = true
-		}
+
+	state, err := s.loadObserverStateLocked()
+	if err != nil {
+		return res, err
 	}
-	if clearFeed {
-		if err := os.Remove(feedPath); err == nil {
-			res.FeedCleared = true
-		} else if !errors.Is(err, os.ErrNotExist) {
+	if state.LatestFeed != nil && (state.LatestFeed.RetainUntil.IsZero() || !now.Before(state.LatestFeed.RetainUntil)) {
+		state.LatestFeed = nil
+		if err := writePrivateJSONAtomic(filepath.Join(s.root, observerStateFile), state); err != nil {
 			return res, err
 		}
+		res.FeedCleared = true
 	}
 	return res, nil
 }
 
-// PurgeAnalysis removes restricted frozen unit records and the cached observer
-// feed once analysis finishes (#3476), honoring preservation holds. The opaque
-// published_attempts digest ledger (zero raw IDs, zero measurements) is
-// retained so previously published attempts can never be re-published in a
-// second overlapping batch.
+// PurgeAnalysis removes restricted frozen unit records and clears the latest
+// sealed feed once analysis finishes (#3476), honoring live BoardPolicy.Preserve
+// holds. The opaque published_attempts digest ledger (zero raw IDs, zero
+// measurements) is preserved in observer_state.json so previously published
+// attempts can never be re-frozen and re-published in an overlapping batch.
 func (s *FrozenStore) PurgeAnalysis(ctx context.Context, holds HoldResolver) (PurgeResult, error) {
 	if holds == nil {
 		return PurgeResult{}, db.ErrBoardUnavailable
@@ -334,9 +372,15 @@ func (s *FrozenStore) PurgeAnalysis(ctx context.Context, holds HoldResolver) (Pu
 	if err != nil {
 		return PurgeResult{}, err
 	}
+	if _, err := os.Stat(s.root); errors.Is(err, os.ErrNotExist) {
+		return PurgeResult{}, nil
+	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	unlock, err := s.lockScope()
+	if err != nil {
+		return PurgeResult{}, err
+	}
+	defer unlock()
 
 	records, err := s.loadRecordsLocked()
 	if err != nil {
@@ -344,7 +388,7 @@ func (s *FrozenStore) PurgeAnalysis(ctx context.Context, holds HoldResolver) (Pu
 	}
 	var res PurgeResult
 	for _, rec := range records {
-		if rec.Preserved || heldDigests[rec.AttemptDigest] {
+		if heldDigests[rec.AttemptDigest] {
 			res.SkippedPreserved++
 			continue
 		}
@@ -354,31 +398,19 @@ func (s *FrozenStore) PurgeAnalysis(ctx context.Context, holds HoldResolver) (Pu
 		}
 		res.UnitsRemoved++
 	}
-	if err := os.Remove(filepath.Join(s.root, latestFeedFile)); err == nil {
-		res.FeedCleared = true
-	} else if !errors.Is(err, os.ErrNotExist) {
+
+	state, err := s.loadObserverStateLocked()
+	if err != nil {
 		return res, err
 	}
-	return res, nil
-}
-
-// ActiveRecordCount returns the number of non-expired frozen records currently
-// stored (for test/audit inspection; never exposed to unapproved observers).
-func (s *FrozenStore) ActiveRecordCount(now time.Time) (int, error) {
-	now = now.UTC()
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	records, err := s.loadRecordsLocked()
-	if err != nil {
-		return 0, err
-	}
-	n := 0
-	for _, rec := range records {
-		if now.Before(rec.RetainUntil) {
-			n++
+	if state.LatestFeed != nil {
+		state.LatestFeed = nil
+		if err := writePrivateJSONAtomic(filepath.Join(s.root, observerStateFile), state); err != nil {
+			return res, err
 		}
+		res.FeedCleared = true
 	}
-	return n, nil
+	return res, nil
 }
 
 func (s *FrozenStore) resolveHeldDigests(ctx context.Context, holds HoldResolver) (map[string]bool, error) {
@@ -403,6 +435,37 @@ func (s *FrozenStore) ensureDirsLocked() error {
 		}
 	}
 	return nil
+}
+
+// lockScope acquires an exclusive advisory flock on the project scope directory
+// so concurrent FrozenStore instances and separate processes serialize freeze,
+// publish, and purge operations without lost updates or write-once races.
+func (s *FrozenStore) lockScope() (func(), error) {
+	if err := os.MkdirAll(s.root, 0o700); err != nil {
+		return nil, err
+	}
+	if err := os.Chmod(s.root, 0o700); err != nil {
+		return nil, err
+	}
+	lockPath := filepath.Join(s.root, scopeLockFile)
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("open observer scope lock: %w", err)
+	}
+	for {
+		err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX)
+		if !errors.Is(err, syscall.EINTR) {
+			break
+		}
+	}
+	if err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("lock observer scope: %w", err)
+	}
+	return func() {
+		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		_ = f.Close()
+	}, nil
 }
 
 func (s *FrozenStore) loadRecordsLocked() ([]FrozenRecord, error) {
@@ -436,20 +499,20 @@ func (s *FrozenStore) loadRecordsLocked() ([]FrozenRecord, error) {
 	return records, nil
 }
 
-func (s *FrozenStore) loadPublishedLedgerLocked() (publishedLedger, error) {
-	path := filepath.Join(s.root, publishedLedgerFile)
-	var ledger publishedLedger
-	err := readPrivateJSONStrict(path, &ledger)
+func (s *FrozenStore) loadObserverStateLocked() (observerState, error) {
+	path := filepath.Join(s.root, observerStateFile)
+	var state observerState
+	err := readPrivateJSONStrict(path, &state)
 	if errors.Is(err, os.ErrNotExist) {
-		return publishedLedger{ContractVersion: boardreplay.ContractVersion}, nil
+		return observerState{ContractVersion: boardreplay.ContractVersion}, nil
 	}
 	if err != nil {
-		return publishedLedger{}, err
+		return observerState{}, err
 	}
-	if ledger.ContractVersion != boardreplay.ContractVersion {
-		return publishedLedger{}, errors.New("unsupported observer published ledger version")
+	if state.ContractVersion != boardreplay.ContractVersion {
+		return observerState{}, errors.New("unsupported observer state version")
 	}
-	return ledger, nil
+	return state, nil
 }
 
 func computeScopeDigest(project string) string {
@@ -500,42 +563,59 @@ func readPrivateJSONStrict(path string, dst any) error {
 	return nil
 }
 
-func writePrivateJSONAtomic(path string, v any) error {
+func writePrivateTempJSON(dir string, v any) (string, error) {
 	data, err := json.MarshalIndent(v, "", "  ")
 	if err != nil {
-		return err
+		return "", err
 	}
 	data = append(data, '\n')
-	dir := filepath.Dir(path)
 	tmp, err := os.CreateTemp(dir, ".tmp-*.json")
 	if err != nil {
-		return err
+		return "", err
 	}
 	tmpName := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpName)
-		}
-	}()
 	if err := tmp.Chmod(0o600); err != nil {
 		_ = tmp.Close()
-		return err
+		_ = os.Remove(tmpName)
+		return "", err
 	}
 	if _, err := tmp.Write(data); err != nil {
 		_ = tmp.Close()
-		return err
+		_ = os.Remove(tmpName)
+		return "", err
 	}
 	if err := tmp.Sync(); err != nil {
 		_ = tmp.Close()
-		return err
+		_ = os.Remove(tmpName)
+		return "", err
 	}
 	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return "", err
+	}
+	return tmpName, nil
+}
+
+func writePrivateJSONAtomic(path string, v any) error {
+	tmpName, err := writePrivateTempJSON(filepath.Dir(path), v)
+	if err != nil {
 		return err
 	}
 	if err := os.Rename(tmpName, path); err != nil {
+		_ = os.Remove(tmpName)
 		return err
 	}
-	cleanup = false
 	return nil
+}
+
+// writePrivateJSONExclusive atomically creates path only if it does not yet
+// exist (via hard-link from a private 0600 temp file), enforcing write-once
+// immutability at the filesystem level even across independent processes.
+func writePrivateJSONExclusive(path string, v any) error {
+	tmpName, err := writePrivateTempJSON(filepath.Dir(path), v)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.Remove(tmpName) }()
+	return os.Link(tmpName, path)
 }

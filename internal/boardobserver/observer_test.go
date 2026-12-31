@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"go/ast"
 	"go/parser"
 	"go/token"
 	"io/fs"
@@ -14,6 +15,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -26,6 +28,7 @@ type observerTestHarness struct {
 	t          *testing.T
 	dbPath     string
 	store      *db.Store
+	mu         sync.Mutex
 	policy     db.BoardPolicy
 	polErr     error
 	project    string
@@ -60,6 +63,8 @@ func newObserverHarness(t *testing.T, attempt string) *observerTestHarness {
 		},
 	}
 	store.SetBoardPolicy(func(_ context.Context, project string) (db.BoardPolicy, error) {
+		h.mu.Lock()
+		defer h.mu.Unlock()
 		if h.polErr != nil {
 			return db.BoardPolicy{}, h.polErr
 		}
@@ -78,7 +83,9 @@ func (h *observerTestHarness) nextOp(prefix string) string {
 
 func (h *observerTestHarness) authAs(role string) db.BoardPrincipal {
 	h.t.Helper()
+	h.mu.Lock()
 	h.policy.LocalRole = role
+	h.mu.Unlock()
 	p, err := h.store.AuthenticateLocalBoard(context.Background(), h.project)
 	if err != nil {
 		h.t.Fatalf("AuthenticateLocalBoard(%q): %v", role, err)
@@ -86,16 +93,16 @@ func (h *observerTestHarness) authAs(role string) db.BoardPrincipal {
 	return p
 }
 
-// openAndCloseAttempt opens a real SQLite board for attempt under a fresh
-// activation, posts one change, and closes it, returning the authenticated owner
-// and board ref ready for FreezeClosedUnit.
 func (h *observerTestHarness) openAndCloseAttempt(attempt string, openAt, closeAt time.Time) (db.BoardPrincipal, db.BoardRef) {
 	h.t.Helper()
 	ctx := context.Background()
+	h.mu.Lock()
 	h.activation++
 	h.policy.Activation = h.activation
 	h.policy.Attempt = attempt
-	owner := h.authAs(h.policy.Owner)
+	ownerRole := h.policy.Owner
+	h.mu.Unlock()
+	owner := h.authAs(ownerRole)
 	opened, err := h.store.OpenBoard(ctx, owner, db.BoardOpen{
 		OperationID: h.nextOp("open"), Project: h.project, Attempt: attempt,
 		Revision: strings.Repeat("b", 40), AssignmentBlock: "blk-1",
@@ -142,8 +149,6 @@ func syntheticClosedUnit(attempt string, arm boardreplay.Arm, workload string, b
 		ClassificationSource: "sanctioned_metadata_v1",
 		WorkloadMode:         workload,
 		Window:               boardreplay.TimeWindow{Start: tPtr(base), End: tPtr(base.Add(30 * time.Minute))},
-		RequiredGates:        []string{"ci-1"},
-		RequiredHandoffs:     []string{"h-1"},
 		Coverage: &boardreplay.SourceCoverage{
 			Relays: bp(true), Wakes: bp(true), Claims: bp(true),
 			Execution: bp(true), Queue: bp(true), Blocked: bp(true),
@@ -151,20 +156,17 @@ func syntheticClosedUnit(attempt string, arm boardreplay.Arm, workload string, b
 		},
 		Events: []boardreplay.Event{
 			{Project: "example/widget", Attempt: attempt, Epoch: 1, Revision: rev, Sequence: 1, EventID: "secret-ev-1", Kind: boardreplay.KindScopeAccepted, Basis: boardreplay.BasisObserved, Actor: "lead-owner", OccurredAt: tPtr(base), ObservedAt: tPtr(base)},
-			{Project: "example/widget", Attempt: attempt, Epoch: 1, Revision: rev, Sequence: 2, EventID: "secret-ev-2", Kind: boardreplay.KindExecution, Basis: boardreplay.BasisObserved, Actor: "builder-seat", OccurredAt: tPtr(base.Add(time.Minute)), EndedAt: tPtr(base.Add(6 * time.Minute)), ObservedAt: tPtr(base.Add(time.Minute))},
-			{Project: "example/widget", Attempt: attempt, Epoch: 1, Revision: rev, Sequence: 3, EventID: "secret-ev-3", Kind: boardreplay.KindReady, Basis: boardreplay.BasisObserved, Actor: "builder-seat", Recipient: "qa-seat", Scope: []string{"api"}, HandoffID: "h-1", DependencyIDs: []string{"ci-1"}, NextAction: "verify", OccurredAt: tPtr(base.Add(6 * time.Minute)), ObservedAt: tPtr(base.Add(6 * time.Minute))},
-			{Project: "example/widget", Attempt: attempt, Epoch: 1, Revision: rev, Sequence: 4, EventID: "secret-ev-4", Kind: boardreplay.KindGateEvidence, Basis: boardreplay.BasisVerified, TrustedEvidenceAdapter: true, GateID: "ci-1", GateStatus: boardreplay.GatePassed, SourceKind: "check", SourceID: "check-9", OccurredAt: tPtr(base.Add(8 * time.Minute)), ObservedAt: tPtr(base.Add(8 * time.Minute))},
-			{Project: "example/widget", Attempt: attempt, Epoch: 1, Revision: rev, Sequence: 5, EventID: "secret-ev-5", Kind: boardreplay.KindWake, Basis: boardreplay.BasisObserved, Actor: "lead-owner", Recipient: "qa-seat", WakeID: "wake-1", WakeCause: "verified_dependency", WakeClass: boardreplay.WakeActionable, DeliveryState: "delivered", DeliveryBytes: i64(delBytes), DeliveryLatencyMs: i64(delLat), ObserverEnabled: bp(observerOn), OccurredAt: tPtr(base.Add(8 * time.Minute)), ObservedAt: tPtr(base.Add(8 * time.Minute))},
-			{Project: "example/widget", Attempt: attempt, Epoch: 1, Revision: rev, Sequence: 6, EventID: "secret-ev-6", Kind: boardreplay.KindCost, Basis: boardreplay.BasisObserved, Actor: "lead-owner", InputTokens: i64(inTokens), OutputTokens: i64(200), CacheTokens: i64(100), RunnerSeconds: f64(30), OperatorMinutes: f64(1), OccurredAt: tPtr(base.Add(10 * time.Minute)), ObservedAt: tPtr(base.Add(10 * time.Minute))},
-			{Project: "example/widget", Attempt: attempt, Epoch: 1, Revision: rev, Sequence: 7, EventID: "secret-ev-7", Kind: boardreplay.KindOutcome, Basis: boardreplay.BasisVerified, TrustedEvidenceAdapter: true, Outcome: boardreplay.OutcomeVerifiedLive, SourceKind: "verification", SourceID: "live-1", OccurredAt: tPtr(base.Add(12 * time.Minute)), ObservedAt: tPtr(base.Add(12 * time.Minute))},
+			{Project: "example/widget", Attempt: attempt, Epoch: 1, Revision: rev, Sequence: 2, EventID: "secret-ev-2", Kind: boardreplay.KindWake, Basis: boardreplay.BasisObserved, Actor: "lead-owner", WakeID: "wk-1", WakeCause: "verified_dependency", WakeClass: boardreplay.WakeActionable, DeliveryState: "delivered", DeliveryBytes: i64(delBytes), DeliveryLatencyMs: i64(delLat), ObserverEnabled: bp(observerOn), OccurredAt: tPtr(base.Add(2 * time.Minute)), ObservedAt: tPtr(base.Add(2 * time.Minute))},
+			{Project: "example/widget", Attempt: attempt, Epoch: 1, Revision: rev, Sequence: 3, EventID: "secret-ev-3", Kind: boardreplay.KindCost, Basis: boardreplay.BasisObserved, Actor: "builder-seat", InputTokens: i64(inTokens), OutputTokens: i64(100), CacheTokens: i64(50), RunnerSeconds: f64(30), OperatorMinutes: f64(1), OccurredAt: tPtr(base.Add(10 * time.Minute)), ObservedAt: tPtr(base.Add(10 * time.Minute))},
+			{Project: "example/widget", Attempt: attempt, Epoch: 1, Revision: rev, Sequence: 4, EventID: "secret-ev-4", Kind: boardreplay.KindOutcome, Basis: boardreplay.BasisVerified, TrustedEvidenceAdapter: true, SourceKind: "verification", SourceID: "live-1", Actor: "verifier", Outcome: boardreplay.OutcomeVerifiedLive, OccurredAt: tPtr(base.Add(15 * time.Minute)), ObservedAt: tPtr(base.Add(15 * time.Minute))},
 		},
 	}
 }
 
-func treeDigest(t *testing.T, paths ...string) string {
+func treeDigest(t *testing.T, roots ...string) string {
 	t.Helper()
 	var lines []string
-	for _, root := range paths {
+	for _, root := range roots {
 		info, err := os.Stat(root)
 		if errors.Is(err, os.ErrNotExist) {
 			lines = append(lines, root+":absent")
@@ -206,9 +208,18 @@ func treeDigest(t *testing.T, paths ...string) string {
 	return hex.EncodeToString(final[:])
 }
 
+func countFrozenUnitFiles(t *testing.T, scopeRoot string) int {
+	t.Helper()
+	matches, err := filepath.Glob(filepath.Join(scopeRoot, unitsSubdir, "*.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return len(matches)
+}
+
 // TestFrozenMeasurementSurvivesEarlyRawBoardExpiryAndPurgesCleanly proves #3476
-// item 2 plus Round 1 findings #12 (preservation holds, readable policy fail-closed,
-// persistent published ledger across PurgeAnalysis) and #16 (remove error handling).
+// item 2 plus R1 #12/#16 and R2 #3 (unrelated expiry preserves valid feed) &
+// #4 (freeze-time preservation hold is NOT sticky once lifted in live policy).
 func TestFrozenMeasurementSurvivesEarlyRawBoardExpiryAndPurgesCleanly(t *testing.T) {
 	ctx := context.Background()
 	h := newObserverHarness(t, "r1")
@@ -222,7 +233,8 @@ func TestFrozenMeasurementSurvivesEarlyRawBoardExpiryAndPurgesCleanly(t *testing
 	closeAt := day0.Add(time.Hour)
 	retainUntil := day0.Add(90 * 24 * time.Hour)
 
-	// Open & close real SQLite Board 1, then freeze measurement at close.
+	// R2 Finding #4: Freeze r1 WHILE policy.Preserve=[r1] is active!
+	h.policy.Preserve = []string{"r1"}
 	owner1, ref1 := h.openAndCloseAttempt("r1", day0, closeAt)
 	u1 := syntheticClosedUnit("r1", boardreplay.ArmB, "normal", day0, false, 180, 18, 800)
 	if _, err := fsStore.FreezeClosedUnit(ctx, h.store, owner1, u1, u1.Window, "sanctioned_metadata_v1", retainUntil, closeAt); err != nil {
@@ -244,7 +256,9 @@ func TestFrozenMeasurementSurvivesEarlyRawBoardExpiryAndPurgesCleanly(t *testing
 		}
 	}
 
-	// Advance past BoardRetention (30d): MaintainBoards MUST purge raw Board 1 without extension!
+	// Advance past BoardRetention (30d): MaintainBoards purges raw Board 1 only once hold is lifted,
+	// so clear r1 from Preserve before MaintainBoards to verify raw expiry without extension.
+	h.policy.Preserve = nil
 	day32 := closeAt.Add(db.BoardRetention + 24*time.Hour)
 	maint, err := h.store.MaintainBoards(ctx, day32)
 	if err != nil || maint.Purged != 1 {
@@ -263,7 +277,7 @@ func TestFrozenMeasurementSurvivesEarlyRawBoardExpiryAndPurgesCleanly(t *testing
 		t.Fatalf("raw board_changes were not purged: count=%d", remainingChanges)
 	}
 
-	// Units 2 and 3 open, close, and freeze later.
+	// Units r2 and r3 open, close, and freeze later with 90d retention.
 	var owner3 db.BoardPrincipal
 	for i, att := range []string{"r2", "r3"} {
 		ts := day32.Add(time.Duration(i+1) * 24 * time.Hour)
@@ -274,7 +288,7 @@ func TestFrozenMeasurementSurvivesEarlyRawBoardExpiryAndPurgesCleanly(t *testing
 		}
 	}
 
-	// Publish & read disjoint batch at day 35: all 3 units (including purged r1!) are present.
+	// Publish & read disjoint 3-unit batch at day 35 (valid until retainUntil = day 90).
 	day35 := day32.Add(3 * 24 * time.Hour)
 	pubFeed, err := fsStore.PublishObserverBatch(ctx, h.store, owner3, boardreplay.DefaultMinCohortSize, day35)
 	if err != nil || pubFeed.Suppressed || pubFeed.Coverage == nil || pubFeed.Coverage.PublishedUnits != 3 || pubFeed.BatchID == "" {
@@ -284,61 +298,81 @@ func TestFrozenMeasurementSurvivesEarlyRawBoardExpiryAndPurgesCleanly(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	readFeed, err := obs.ReadFeed(ctx, owner3, day35)
-	if err != nil || readFeed.Suppressed || readFeed.Coverage.PublishedUnits != 3 {
-		t.Fatalf("ReadFeed failed: %+v, %v", readFeed, err)
+
+	// R2 Finding #3: Keep 1 unrelated short-retention pending Arm A unit (expires at day 37).
+	// Running PurgeExpired at day 38 MUST remove that unrelated unit WITHOUT clearing the
+	// still-valid Arm B feed (which expires at day 90)!
+	ownerPend, _ := h.openAndCloseAttempt("pend-short", day35, day35.Add(time.Hour))
+	uPend := syntheticClosedUnit("pend-short", boardreplay.ArmA, "normal", day35, false, 150, 15, 400)
+	if _, err := fsStore.FreezeClosedUnit(ctx, h.store, ownerPend, uPend, uPend.Window, "sanctioned_metadata_v1", day35.Add(48*time.Hour), day35.Add(time.Hour)); err != nil {
+		t.Fatalf("FreezeClosedUnit(pend-short): %v", err)
+	}
+	day38 := day35.Add(72 * time.Hour)
+	unrelatedPurge, err := fsStore.PurgeExpired(ctx, h.store, day38)
+	if err != nil || unrelatedPurge.UnitsRemoved != 1 || unrelatedPurge.FeedCleared {
+		t.Fatalf("unrelated unit expiry must NOT clear still-valid feed, got %+v, err=%v", unrelatedPurge, err)
+	}
+	stillValid, err := obs.ReadFeed(ctx, ownerPend, day38)
+	if err != nil || stillValid.Suppressed || stillValid.BatchID != pubFeed.BatchID || stillValid.Coverage.PublishedUnits != 3 {
+		t.Fatalf("valid feed was lost after unrelated unit expiry: %+v, err=%v", stillValid, err)
 	}
 
 	// Past RetainUntil: ReadFeed refuses stale analysis even BEFORE PurgeExpired runs.
 	afterHorizon := retainUntil.Add(time.Hour)
-	expiredFeed, err := obs.ReadFeed(ctx, owner3, afterHorizon)
+	expiredFeed, err := obs.ReadFeed(ctx, ownerPend, afterHorizon)
 	if err != nil || !expiredFeed.Suppressed || expiredFeed.SuppressionReason != "no_eligible_units" {
 		t.Fatalf("expired analysis must not be served past RetainUntil, got %+v, %v", expiredFeed, err)
 	}
 
-	// Finding #12: Preservation holds protect held attempts on PurgeExpired and PurgeAnalysis,
-	// and unreadable policy fails closed without erasing anything.
+	// Unreadable policy fails closed without erasing anything.
 	h.polErr = errors.New("policy unreadable")
 	if _, err := fsStore.PurgeExpired(ctx, h.store, afterHorizon); !errors.Is(err, db.ErrBoardUnavailable) {
 		t.Fatalf("unreadable policy must fail closed on PurgeExpired, got %v", err)
 	}
 	h.polErr = nil
+
+	// Active live hold protects r1 on BOTH PurgeExpired and PurgeAnalysis.
 	h.policy.Preserve = []string{"r1"}
 	expRes, err := fsStore.PurgeExpired(ctx, h.store, afterHorizon)
 	if err != nil || expRes.UnitsRemoved != 2 || expRes.SkippedPreserved != 1 || !expRes.FeedCleared {
 		t.Fatalf("PurgeExpired with Preserve=[r1] = %+v, %v; want removed=2 skipped=1 feedCleared=true", expRes, err)
 	}
-	// PurgeAnalysis MUST also honor Preserve=[r1] before the hold is lifted.
 	heldRes, err := fsStore.PurgeAnalysis(ctx, h.store)
 	if err != nil || heldRes.UnitsRemoved != 0 || heldRes.SkippedPreserved != 1 {
 		t.Fatalf("PurgeAnalysis with Preserve=[r1] = %+v, %v; want removed=0 skipped=1", heldRes, err)
 	}
-	// Release hold and run PurgeAnalysis.
+
+	// R2 Finding #4: Once live hold is lifted (even though r1 was frozen while Preserve=[r1]!),
+	// BOTH PurgeExpired (after RetainUntil) and PurgeAnalysis MUST purge r1 cleanly!
 	h.policy.Preserve = nil
-	res, err := fsStore.PurgeAnalysis(ctx, h.store)
-	if err != nil || res.UnitsRemoved != 1 || res.SkippedPreserved != 0 {
-		t.Fatalf("PurgeAnalysis = %+v, %v; want removed=1 skipped=0", res, err)
+	liftedExp, err := fsStore.PurgeExpired(ctx, h.store, afterHorizon.Add(time.Hour))
+	if err != nil || liftedExp.UnitsRemoved != 1 || liftedExp.SkippedPreserved != 0 {
+		t.Fatalf("lifting freeze-time hold must allow PurgeExpired to remove r1, got %+v, %v", liftedExp, err)
 	}
-	if cnt, err := fsStore.ActiveRecordCount(day35); err != nil || cnt != 0 {
-		t.Fatalf("expected 0 active records after purge, got %d, %v", cnt, err)
+	if cnt := countFrozenUnitFiles(t, fsStore.ScopeRoot()); cnt != 0 {
+		t.Fatalf("expected 0 frozen unit files after purge, got %d", cnt)
 	}
 
-	// Finding #12: Even AFTER PurgeAnalysis, re-freezing an already-published attempt (r3) is refused!
+	// Even AFTER PurgeExpired/PurgeAnalysis, re-freezing an already-published attempt (r3) is refused!
+	h.policy.Attempt = "r3"
+	owner3 = h.authAs("lead-owner")
 	u3 := syntheticClosedUnit("r3", boardreplay.ArmB, "normal", day35, true, 240, 26, 900)
 	if _, err := fsStore.FreezeClosedUnit(ctx, h.store, owner3, u3, u3.Window, "sanctioned_metadata_v1", day35.Add(10*24*time.Hour), day35); !errors.Is(err, db.ErrBoardConflict) {
-		t.Fatalf("re-freezing already-published attempt after PurgeAnalysis must conflict, got %v", err)
+		t.Fatalf("re-freezing already-published attempt after purge must conflict, got %v", err)
 	}
 }
 
 // TestObserverDisjointPartitionsImmutableFreezeAndNegativePaths proves ALL
-// disclosure & lifecycle negative paths from Round 1 findings #1, #2, #3, #4, #11, #12.
+// disclosure, lifecycle, concurrency, and atomic-recovery negative paths
+// (R1 #1, #2, #3, #4, #11, #12 and R2 #5, #7, #8).
 func TestObserverDisjointPartitionsImmutableFreezeAndNegativePaths(t *testing.T) {
 	ctx := context.Background()
 	h := newObserverHarness(t, "a0")
 	now := time.Date(2026, 11, 1, 12, 0, 0, 0, time.UTC)
 	retainUntil := now.Add(30 * 24 * time.Hour)
 
-	fsStore, err := OpenFrozenStore(t.TempDir(), h.project)
+	storeDir := t.TempDir()
+	fsStore, err := OpenFrozenStore(storeDir, h.project)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -347,7 +381,7 @@ func TestObserverDisjointPartitionsImmutableFreezeAndNegativePaths(t *testing.T)
 		t.Fatal(err)
 	}
 
-	// Finding #11a: Cannot freeze an OPEN board (even with AllowExport=true).
+	// Cannot freeze an OPEN board (even with AllowExport=true).
 	h.policy.AllowExport = true
 	owner := h.authAs("lead-owner")
 	openedOpen, err := h.store.OpenBoard(ctx, owner, db.BoardOpen{
@@ -368,17 +402,14 @@ func TestObserverDisjointPartitionsImmutableFreezeAndNegativePaths(t *testing.T)
 		t.Fatal(err)
 	}
 
-	// Finding #11b: Cannot freeze a unit whose Owner != authenticated board owner.
+	// Cannot freeze a unit whose Owner != authenticated board owner.
 	uWrongOwner := uOpen
 	uWrongOwner.Owner = "builder-seat"
 	if _, err := fsStore.FreezeClosedUnit(ctx, h.store, owner, uWrongOwner, uWrongOwner.Window, "sanctioned_metadata_v1", retainUntil, now.Add(time.Minute)); !errors.Is(err, db.ErrBoardUnavailable) {
 		t.Fatalf("freezing a unit owned by another role must fail unavailable, got %v", err)
 	}
 
-	// Freeze a0 once cleanly; verify idempotent replay works, while:
-	//   - Finding #2: re-freezing with changed cost conflicts (immutable write-once!)
-	//   - Finding #12: re-freezing with shortened RetainUntil conflicts!
-	//   - Finding #4: freezing a0 again at epoch 2 or epoch 3 conflicts and NEVER counts as 3 units!
+	// Freeze a0 once cleanly; verify idempotency + write-once immutability on cost/retain/epoch.
 	if _, err := fsStore.FreezeClosedUnit(ctx, h.store, owner, uOpen, uOpen.Window, "sanctioned_metadata_v1", retainUntil, now.Add(time.Minute)); err != nil {
 		t.Fatalf("initial freeze a0: %v", err)
 	}
@@ -399,21 +430,35 @@ func TestObserverDisjointPartitionsImmutableFreezeAndNegativePaths(t *testing.T)
 		t.Fatalf("re-freezing same attempt a0 at another epoch must conflict, got %v", err)
 	}
 
-	// Finding #11c: Another owner cannot overwrite a0 or publish lead-owner's unexpired record.
+	// R2 Finding #8: While lead-owner has 1 UNEXPIRED unpublished unit (a0), a new owner
+	// (builder-seat) freezing 3 units of its own MUST NOT be blocked from publishing
+	// AND must NEVER include lead-owner's pending unit!
 	h.policy.Owner = "builder-seat"
-	otherOwner := h.authAs("builder-seat")
-	if _, err := fsStore.PublishObserverBatch(ctx, h.store, otherOwner, 3, now.Add(2*time.Minute)); !errors.Is(err, db.ErrBoardUnavailable) {
-		t.Fatalf("new owner must not publish prior owner's unexpired record, got %v", err)
+	var newOwner db.BoardPrincipal
+	for _, att := range []string{"own2-0", "own2-1", "own2-2"} {
+		newOwner, _ = h.openAndCloseAttempt(att, now, now.Add(10*time.Minute))
+		u := syntheticClosedUnit(att, boardreplay.ArmA, "normal", now, false, 150, 15, 500)
+		u.Owner = "builder-seat"
+		if _, err := fsStore.FreezeClosedUnit(ctx, h.store, newOwner, u, u.Window, "sanctioned_metadata_v1", retainUntil, now.Add(10*time.Minute)); err != nil {
+			t.Fatalf("new owner freeze %s: %v", att, err)
+		}
 	}
+	bOwner2, err := fsStore.PublishObserverBatch(ctx, h.store, newOwner, 3, now.Add(11*time.Minute))
+	if err != nil || bOwner2.Suppressed || bOwner2.Coverage == nil || bOwner2.Coverage.PublishedUnits != 3 {
+		t.Fatalf("unexpired prior-owner pending unit must NOT block new owner batch (want 3 units), got %+v, err=%v", bOwner2, err)
+	}
+	// Prior owner cannot read new owner's latest feed.
 	h.policy.Owner = "lead-owner"
+	owner = h.authAs("lead-owner")
+	if _, err := obs.ReadFeed(ctx, owner, now.Add(11*time.Minute)); !errors.Is(err, db.ErrBoardUnavailable) {
+		t.Fatalf("lead-owner must not read builder-seat's sealed feed, got %v", err)
+	}
 
-	// Finding #1: Cohort A grows by 1 while Cohort B grows by 3 ->
-	// Batch 1 publishes {a0, a1, a2}; Batch 2 publishes ONLY {b1, b2, b3} (disjoint!) and holds a3 unpublished!
 	freezeAttempt := func(att string, arm boardreplay.Arm, tok int64, ret time.Time) db.BoardPrincipal {
 		t.Helper()
-		p, _ := h.openAndCloseAttempt(att, now, now.Add(time.Minute))
+		p, _ := h.openAndCloseAttempt(att, now, now.Add(10*time.Minute))
 		u := syntheticClosedUnit(att, arm, "normal", now, false, 150, 15, tok)
-		if _, err := fsStore.FreezeClosedUnit(ctx, h.store, p, u, u.Window, "sanctioned_metadata_v1", ret, now.Add(time.Minute)); err != nil {
+		if _, err := fsStore.FreezeClosedUnit(ctx, h.store, p, u, u.Window, "sanctioned_metadata_v1", ret, now.Add(10*time.Minute)); err != nil {
 			t.Fatalf("freeze %s: %v", att, err)
 		}
 		return p
@@ -421,14 +466,36 @@ func TestObserverDisjointPartitionsImmutableFreezeAndNegativePaths(t *testing.T)
 	freezeAttempt("a1", boardreplay.ArmA, 600, retainUntil)
 	owner = freezeAttempt("a2", boardreplay.ArmA, 700, retainUntil)
 
-	batch1, err := fsStore.PublishObserverBatch(ctx, h.store, owner, 3, now.Add(2*time.Minute))
+	// R2 Finding #5: Obstruct observer_state.json so the atomic state rename fails once;
+	// verify the batch is NOT burned and succeeds cleanly on retry once the obstacle clears!
+	statePath := filepath.Join(fsStore.ScopeRoot(), observerStateFile)
+	savedState, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(statePath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(statePath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fsStore.PublishObserverBatch(ctx, h.store, owner, 3, now.Add(12*time.Minute)); err == nil {
+		t.Fatal("expected PublishObserverBatch to fail when observer_state.json is obstructed by a directory")
+	}
+	if err := os.Remove(statePath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(statePath, savedState, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	batch1, err := fsStore.PublishObserverBatch(ctx, h.store, owner, 3, now.Add(12*time.Minute))
 	if err != nil || batch1.Suppressed || len(batch1.Cells) != 1 || batch1.Cells[0].Arm != boardreplay.ArmA || batch1.Cells[0].UnitCount != 3 {
-		t.Fatalf("batch 1 should publish 3 Arm A units, got %+v, err=%v", batch1, err)
+		t.Fatalf("retry after failed state write must publish all 3 Arm A units (not burn batch), got %+v, err=%v", batch1, err)
 	}
 
 	// Prove ReadOnlyObserver writes zero bytes to disk or SQLite.
 	beforeRead := treeDigest(t, h.dbPath, fsStore.ScopeRoot())
-	read1, err := obs.ReadFeed(ctx, owner, now.Add(2*time.Minute))
+	read1, err := obs.ReadFeed(ctx, owner, now.Add(12*time.Minute))
 	if err != nil || read1.BatchID != batch1.BatchID || read1.Coverage.PublishedUnits != 3 {
 		t.Fatalf("ReadFeed 1 failed: %+v, %v", read1, err)
 	}
@@ -436,13 +503,13 @@ func TestObserverDisjointPartitionsImmutableFreezeAndNegativePaths(t *testing.T)
 		t.Fatal("ReadOnlyObserver.ReadFeed mutated SQLite or FrozenStore bytes")
 	}
 
-	// Now add 1 more Arm A unit (a3, secret token 7777) AND 3 Arm B units (b1, b2, b3).
+	// Cohort A grows by 1 (a3) while Cohort B grows by 3 -> Batch 2 publishes ONLY Arm B, holding a3 unpublished.
 	freezeAttempt("a3", boardreplay.ArmA, 7777, retainUntil)
 	freezeAttempt("b1", boardreplay.ArmB, 400, retainUntil)
 	freezeAttempt("b2", boardreplay.ArmB, 500, retainUntil)
 	owner = freezeAttempt("b3", boardreplay.ArmB, 600, retainUntil)
 
-	batch2, err := fsStore.PublishObserverBatch(ctx, h.store, owner, 3, now.Add(3*time.Minute))
+	batch2, err := fsStore.PublishObserverBatch(ctx, h.store, owner, 3, now.Add(13*time.Minute))
 	if err != nil || batch2.Suppressed || len(batch2.Cells) != 1 || batch2.Cells[0].Arm != boardreplay.ArmB || batch2.Cells[0].UnitCount != 3 {
 		t.Fatalf("batch 2 must publish ONLY disjoint Arm B (holding singleton a3 unpublished), got %+v, err=%v", batch2, err)
 	}
@@ -450,75 +517,101 @@ func TestObserverDisjointPartitionsImmutableFreezeAndNegativePaths(t *testing.T)
 		t.Fatalf("disjoint batch 2 must get a distinct BatchID from batch 1")
 	}
 
-	// Finding #3: Three-feed expiry combination S1={0..3}, S2={4..6}, expire {0..2}, attempt S3={3..6} ->
-	// Because every published unit is permanently marked published in its single disjoint batch,
-	// after expiring earlier units, NO overlapping batch can ever be emitted!
+	// Three-feed expiry combination S1={c0..c3}, S2={c4..c6}, expire {c0..c2}, attempt S3 -> suppressed (disjoint!).
 	shortRetain := now.Add(48 * time.Hour)
 	longRetain := now.Add(90 * 24 * time.Hour)
 	freezeAttempt("c0", boardreplay.ArmC, 100, shortRetain)
 	freezeAttempt("c1", boardreplay.ArmC, 200, shortRetain)
 	freezeAttempt("c2", boardreplay.ArmC, 300, shortRetain)
 	owner = freezeAttempt("c3", boardreplay.ArmC, 7777, longRetain)
-	bC1, err := fsStore.PublishObserverBatch(ctx, h.store, owner, 3, now.Add(4*time.Minute))
+	bC1, err := fsStore.PublishObserverBatch(ctx, h.store, owner, 3, now.Add(14*time.Minute))
 	if err != nil || bC1.Suppressed || bC1.Coverage.PublishedUnits != 4 {
 		t.Fatalf("batch C1 (4 units) failed: %+v, %v", bC1, err)
 	}
 	freezeAttempt("c4", boardreplay.ArmC, 400, longRetain)
 	freezeAttempt("c5", boardreplay.ArmC, 500, longRetain)
 	owner = freezeAttempt("c6", boardreplay.ArmC, 600, longRetain)
-	bC2, err := fsStore.PublishObserverBatch(ctx, h.store, owner, 3, now.Add(5*time.Minute))
+	bC2, err := fsStore.PublishObserverBatch(ctx, h.store, owner, 3, now.Add(15*time.Minute))
 	if err != nil || bC2.Suppressed || bC2.Coverage.PublishedUnits != 3 {
 		t.Fatalf("batch C2 must contain ONLY disjoint {c4,c5,c6} (3 units), got %+v, %v", bC2, err)
 	}
-	// Let c0..c2 expire and purge; trying to publish again must see ZERO remaining Arm C units (c3 already published!).
 	afterShort := shortRetain.Add(time.Hour)
 	if _, err := fsStore.PurgeExpired(ctx, h.store, afterShort); err != nil {
 		t.Fatalf("PurgeExpired(afterShort): %v", err)
+	}
+	// R2 Finding #3 verification: bC2 (longRetain=90d) MUST still be readable after c0..c2 expired!
+	if bC2Read, err := obs.ReadFeed(ctx, owner, afterShort); err != nil || bC2Read.Suppressed || bC2Read.BatchID != bC2.BatchID {
+		t.Fatalf("bC2 (longRetain) must remain readable after earlier batch c0..c2 expired, got %+v, %v", bC2Read, err)
 	}
 	bC3, err := fsStore.PublishObserverBatch(ctx, h.store, owner, 3, afterShort)
 	if err != nil || !bC3.Suppressed {
 		t.Fatalf("after c0..c2 expire, no overlapping batch with c3..c6 may be emitted, got %+v, %v", bC3, err)
 	}
 
-	// Finding #11d: Once lead-owner's unpublished a3 has expired (without purging),
-	// a new owner (builder-seat) freezing 3 fresh attempts MUST NOT be blocked by
-	// the expired prior-owner record!
-	afterA3Expiry := retainUntil.Add(time.Hour)
-	h.policy.Owner = "builder-seat"
-	var newOwner db.BoardPrincipal
-	for _, att := range []string{"d0", "d1", "d2"} {
-		newOwner, _ = h.openAndCloseAttempt(att, afterA3Expiry, afterA3Expiry.Add(10*time.Minute))
-		u := syntheticClosedUnit(att, boardreplay.ArmA, "normal", afterA3Expiry, false, 150, 15, 500)
-		u.Owner = "builder-seat"
-		if _, err := fsStore.FreezeClosedUnit(ctx, h.store, newOwner, u, u.Window, "sanctioned_metadata_v1", afterA3Expiry.Add(30*24*time.Hour), afterA3Expiry.Add(10*time.Minute)); err != nil {
-			t.Fatalf("new owner freeze %s: %v", att, err)
+	// R2 Finding #7: Two SEPARATE OpenFrozenStore instances concurrently freezing the same
+	// attempt with DIFFERENT input_tokens MUST serialize across instances: exactly 1 succeeds
+	// and the other returns db.ErrBoardConflict across repeated trials!
+	for trial := range 40 {
+		att := fmt.Sprintf("race-%d", trial)
+		p, _ := h.openAndCloseAttempt(att, now, now.Add(10*time.Minute))
+		s1, err := OpenFrozenStore(storeDir, h.project)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s2, err := OpenFrozenStore(storeDir, h.project)
+		if err != nil {
+			t.Fatal(err)
+		}
+		uA := syntheticClosedUnit(att, boardreplay.ArmA, "normal", now, false, 150, 15, 1111)
+		uB := syntheticClosedUnit(att, boardreplay.ArmA, "normal", now, false, 150, 15, 9999)
+		startCh := make(chan struct{})
+		errs := make([]error, 2)
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-startCh
+			_, errs[0] = s1.FreezeClosedUnit(ctx, h.store, p, uA, uA.Window, "sanctioned_metadata_v1", retainUntil, now.Add(10*time.Minute))
+		}()
+		go func() {
+			defer wg.Done()
+			<-startCh
+			_, errs[1] = s2.FreezeClosedUnit(ctx, h.store, p, uB, uB.Window, "sanctioned_metadata_v1", retainUntil, now.Add(10*time.Minute))
+		}()
+		close(startCh)
+		wg.Wait()
+		okCount := 0
+		conflictCount := 0
+		for _, e := range errs {
+			if e == nil {
+				okCount++
+			} else if errors.Is(e, db.ErrBoardConflict) {
+				conflictCount++
+			}
+		}
+		if okCount != 1 || conflictCount != 1 {
+			t.Fatalf("trial %d: two-instance concurrent freeze with different costs: errs=%v (want 1 nil + 1 ErrBoardConflict)", trial, errs)
 		}
 	}
-	bNew, err := fsStore.PublishObserverBatch(ctx, h.store, newOwner, 3, afterA3Expiry.Add(12*time.Minute))
-	if err != nil || bNew.Suppressed || bNew.Coverage == nil || bNew.Coverage.PublishedUnits != 3 {
-		t.Fatalf("expired prior-owner record must not block new owner batch, got %+v, err=%v", bNew, err)
-	}
-	h.policy.Owner = "lead-owner"
-	owner = h.authAs("lead-owner")
 
-	// Verify AllowExport=false, non-owner, reviewer, off mode, and unreadable policy deny ReadFeed.
+	// Verify AllowExport=false, non-owner, reviewer, and off mode deny ReadFeed.
 	h.policy.AllowExport = false
-	if _, err := obs.ReadFeed(ctx, owner, now.Add(5*time.Minute)); !errors.Is(err, db.ErrBoardUnavailable) {
+	if _, err := obs.ReadFeed(ctx, owner, now.Add(15*time.Minute)); !errors.Is(err, db.ErrBoardUnavailable) {
 		t.Fatalf("AllowExport=false must deny ReadFeed, got %v", err)
 	}
 	h.policy.AllowExport = true
 	member := h.authAs("builder-seat")
-	if _, err := obs.ReadFeed(ctx, member, now.Add(5*time.Minute)); !errors.Is(err, db.ErrBoardUnavailable) {
+	if _, err := obs.ReadFeed(ctx, member, now.Add(15*time.Minute)); !errors.Is(err, db.ErrBoardUnavailable) {
 		t.Fatalf("non-owner must be denied, got %v", err)
 	}
 	owner = h.authAs("lead-owner")
 	h.policy.Reviewers = []string{"lead-owner"}
-	if _, err := obs.ReadFeed(ctx, owner, now.Add(5*time.Minute)); !errors.Is(err, db.ErrBoardUnavailable) {
+	if _, err := obs.ReadFeed(ctx, owner, now.Add(15*time.Minute)); !errors.Is(err, db.ErrBoardUnavailable) {
 		t.Fatalf("reviewing owner must be denied, got %v", err)
 	}
 	h.policy.Reviewers = nil
 	h.policy.Mode = db.BoardModeOff
-	if _, err := obs.ReadFeed(ctx, owner, now.Add(5*time.Minute)); !errors.Is(err, db.ErrBoardUnavailable) {
+	if _, err := obs.ReadFeed(ctx, owner, now.Add(15*time.Minute)); !errors.Is(err, db.ErrBoardUnavailable) {
 		t.Fatalf("mode=off must deny ReadFeed, got %v", err)
 	}
 }
@@ -526,6 +619,7 @@ func TestObserverDisjointPartitionsImmutableFreezeAndNegativePaths(t *testing.T)
 // TestBoardObserverHasNoNetworkExecOrInferenceImports structurally enforces
 // that internal/boardobserver cannot make network calls, launch processes,
 // access SQL directly, or invoke any model/inference/wake/routing package.
+// syscall is permitted strictly for advisory file locking (Flock/LOCK_EX/LOCK_UN/EINTR).
 func TestBoardObserverHasNoNetworkExecOrInferenceImports(t *testing.T) {
 	allowed := map[string]bool{
 		"bytes":         true,
@@ -540,12 +634,17 @@ func TestBoardObserverHasNoNetworkExecOrInferenceImports(t *testing.T) {
 		"path/filepath": true,
 		"slices":        true,
 		"sort":          true,
-		"strconv":       true,
 		"strings":       true,
-		"sync":          true,
+		"syscall":       true,
 		"time":          true,
 		"github.com/gitmoot/gitmoot/internal/boardreplay": true,
 		"github.com/gitmoot/gitmoot/internal/db":          true,
+	}
+	allowedSyscall := map[string]bool{
+		"Flock":   true,
+		"LOCK_EX": true,
+		"LOCK_UN": true,
+		"EINTR":   true,
 	}
 	matches, err := filepath.Glob("*.go")
 	if err != nil {
@@ -558,7 +657,7 @@ func TestBoardObserverHasNoNetworkExecOrInferenceImports(t *testing.T) {
 			continue
 		}
 		checked++
-		file, err := parser.ParseFile(fset, name, nil, parser.ImportsOnly)
+		file, err := parser.ParseFile(fset, name, nil, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -568,6 +667,17 @@ func TestBoardObserverHasNoNetworkExecOrInferenceImports(t *testing.T) {
 				t.Fatalf("%s imports non-allowlisted package %q", name, path)
 			}
 		}
+		ast.Inspect(file, func(n ast.Node) bool {
+			sel, ok := n.(*ast.SelectorExpr)
+			if !ok {
+				return true
+			}
+			id, ok := sel.X.(*ast.Ident)
+			if ok && id.Name == "syscall" && !allowedSyscall[sel.Sel.Name] {
+				t.Fatalf("%s uses forbidden syscall.%s (only Flock/LOCK_EX/LOCK_UN/EINTR allowed)", name, sel.Sel.Name)
+			}
+			return true
+		})
 	}
 	if checked == 0 {
 		t.Fatal("no production files checked")

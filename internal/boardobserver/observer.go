@@ -16,27 +16,17 @@ import (
 	"github.com/gitmoot/gitmoot/internal/db"
 )
 
-type sealedFeed struct {
-	ContractVersion string                   `json:"contract_version"`
-	ScopeDigest     string                   `json:"scope_digest"`
-	OwnerDigest     string                   `json:"owner_digest"`
-	RetainUntil     time.Time                `json:"retain_until"`
-	Feed            boardreplay.ObserverFeed `json:"feed"`
-}
-
 // PublishObserverBatch seals ONE strictly disjoint, nonoverlapping cohort batch
 // from active, unpublished frozen measurements owned by principal.
 //
 // Each attempt may be published into at most one cell of one batch ever:
-//   - Expired records are skipped before owner verification.
-//   - Unpublished active records are partitioned by the fixed partition key
-//     (arm, stratum, activity_band).
-//   - Only cells with at least minCohortSize unpublished units are emitted;
-//     smaller cells remain unpublished in the pending pool without leaking any
-//     counts into the emitted batch.
-//   - Every emitted attempt is recorded in the persistent opaque
-//     published_attempts ledger so no overlap or multi-feed differencing can
-//     occur across arms, epochs, or expiry.
+//   - Expired records and foreign-owner records are skipped (never published
+//     by another owner and never blocking a new owner's batches), while
+//     mismatched project scope digests fail closed.
+//   - Partitioning and minCohortSize cell selection are performed once by
+//     boardreplay.BuildObserverBatch so only cells meeting minCohortSize emit.
+//   - Published attempt digests and the sealed feed are written together in ONE
+//     atomic observer_state.json rename so a failed write never burns a batch.
 func (s *FrozenStore) PublishObserverBatch(
 	ctx context.Context,
 	auth ExportAuthorizer,
@@ -55,108 +45,82 @@ func (s *FrozenStore) PublishObserverBatch(
 		minCohortSize = boardreplay.DefaultMinCohortSize
 	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	unlock, err := s.lockScope()
+	if err != nil {
+		return boardreplay.ObserverFeed{}, err
+	}
+	defer unlock()
 
 	records, err := s.loadRecordsLocked()
 	if err != nil {
 		return boardreplay.ObserverFeed{}, err
 	}
-	ledger, err := s.loadPublishedLedgerLocked()
+	state, err := s.loadObserverStateLocked()
 	if err != nil {
 		return boardreplay.ObserverFeed{}, err
 	}
-	published := make(map[string]bool, len(ledger.Attempts))
-	for _, d := range ledger.Attempts {
+	published := make(map[string]bool, len(state.PublishedAttempts))
+	for _, d := range state.PublishedAttempts {
 		published[d] = true
 	}
 
 	wantScope := computeScopeDigest(s.project)
 	wantOwner := computeOwnerDigest(s.project, principal.Role())
 
-	byCell := map[string][]FrozenRecord{}
-	var cellKeys []string
-	unpublishedCount := 0
+	var pendingRecords []FrozenRecord
+	var pendingMeasurements []boardreplay.UnitMeasurement
 	for _, rec := range records {
-		// Skip expired records before checking owner so expired prior-owner
-		// records never block a subsequent owner.
 		if !now.Before(rec.RetainUntil) {
 			continue
 		}
 		if published[rec.AttemptDigest] {
 			continue
 		}
-		if rec.ScopeDigest != wantScope || rec.OwnerDigest != wantOwner {
+		if rec.ScopeDigest != wantScope {
 			return boardreplay.ObserverFeed{}, db.ErrBoardUnavailable
 		}
-		unpublishedCount++
-		k := boardreplay.PartitionKey(rec.Measurement)
-		if _, ok := byCell[k]; !ok {
-			cellKeys = append(cellKeys, k)
-		}
-		byCell[k] = append(byCell[k], rec)
-	}
-	if unpublishedCount == 0 {
-		return boardreplay.ObserverFeed{
-			ContractVersion:   boardreplay.ContractVersion,
-			MinCohortSize:     minCohortSize,
-			Suppressed:        true,
-			SuppressionReason: "no_eligible_units",
-		}, nil
-	}
-
-	sort.Strings(cellKeys)
-	var qualifyingDigests []string
-	var qualifyingMeasurements []boardreplay.UnitMeasurement
-	var minRetainUntil time.Time
-	for _, k := range cellKeys {
-		cellRecs := byCell[k]
-		if len(cellRecs) < minCohortSize {
+		if rec.OwnerDigest != wantOwner {
 			continue
 		}
-		for _, rec := range cellRecs {
-			qualifyingDigests = append(qualifyingDigests, rec.AttemptDigest)
-			qualifyingMeasurements = append(qualifyingMeasurements, rec.Measurement)
-			if minRetainUntil.IsZero() || rec.RetainUntil.Before(minRetainUntil) {
-				minRetainUntil = rec.RetainUntil
-			}
-		}
-	}
-	if len(qualifyingMeasurements) == 0 {
-		return boardreplay.ObserverFeed{
-			ContractVersion:   boardreplay.ContractVersion,
-			MinCohortSize:     minCohortSize,
-			Suppressed:        true,
-			SuppressionReason: "small_cohort",
-		}, nil
+		pendingRecords = append(pendingRecords, rec)
+		pendingMeasurements = append(pendingMeasurements, rec.Measurement)
 	}
 
+	batch := boardreplay.BuildObserverBatch(pendingMeasurements, minCohortSize)
+	if batch.Feed.Suppressed || len(batch.PublishedIndices) == 0 {
+		return batch.Feed, nil
+	}
+
+	qualifyingDigests := make([]string, 0, len(batch.PublishedIndices))
+	var minRetainUntil time.Time
+	for _, idx := range batch.PublishedIndices {
+		rec := pendingRecords[idx]
+		qualifyingDigests = append(qualifyingDigests, rec.AttemptDigest)
+		if minRetainUntil.IsZero() || rec.RetainUntil.Before(minRetainUntil) {
+			minRetainUntil = rec.RetainUntil
+		}
+	}
 	sort.Strings(qualifyingDigests)
 	batchHash := sha256.Sum256([]byte(strings.Join(qualifyingDigests, "\x00")))
 
-	feed := boardreplay.BuildObserverFeed(qualifyingMeasurements, minCohortSize)
-	if feed.Suppressed {
-		return feed, nil
-	}
+	feed := batch.Feed
 	feed.BatchID = "batch-" + hex.EncodeToString(batchHash[:6])
 
-	ledger.Attempts = append(ledger.Attempts, qualifyingDigests...)
-	sort.Strings(ledger.Attempts)
-	ledger.Attempts = slices.Compact(ledger.Attempts)
-
-	if err := s.ensureDirsLocked(); err != nil {
-		return boardreplay.ObserverFeed{}, err
-	}
-	if err := writePrivateJSONAtomic(filepath.Join(s.root, publishedLedgerFile), ledger); err != nil {
-		return boardreplay.ObserverFeed{}, err
-	}
-	if err := writePrivateJSONAtomic(filepath.Join(s.root, latestFeedFile), sealedFeed{
+	state.PublishedAttempts = append(state.PublishedAttempts, qualifyingDigests...)
+	sort.Strings(state.PublishedAttempts)
+	state.PublishedAttempts = slices.Compact(state.PublishedAttempts)
+	state.LatestFeed = &sealedFeed{
 		ContractVersion: boardreplay.ContractVersion,
 		ScopeDigest:     wantScope,
 		OwnerDigest:     wantOwner,
 		RetainUntil:     minRetainUntil,
 		Feed:            feed,
-	}); err != nil {
+	}
+
+	if err := s.ensureDirsLocked(); err != nil {
+		return boardreplay.ObserverFeed{}, err
+	}
+	if err := writePrivateJSONAtomic(filepath.Join(s.root, observerStateFile), state); err != nil {
 		return boardreplay.ObserverFeed{}, err
 	}
 	return feed, nil
@@ -195,8 +159,8 @@ func (o *ReadOnlyObserver) ReadFeed(ctx context.Context, principal db.BoardPrinc
 	if err := o.auth.AuthorizeBoardExport(ctx, principal, o.project, now); err != nil {
 		return boardreplay.ObserverFeed{}, db.ErrBoardUnavailable
 	}
-	var sealed sealedFeed
-	err := readPrivateJSONStrict(filepath.Join(o.root, latestFeedFile), &sealed)
+	var state observerState
+	err := readPrivateJSONStrict(filepath.Join(o.root, observerStateFile), &state)
 	if errors.Is(err, os.ErrNotExist) {
 		return boardreplay.ObserverFeed{
 			ContractVersion:   boardreplay.ContractVersion,
@@ -208,6 +172,18 @@ func (o *ReadOnlyObserver) ReadFeed(ctx context.Context, principal db.BoardPrinc
 	if err != nil {
 		return boardreplay.ObserverFeed{}, db.ErrBoardUnavailable
 	}
+	if state.ContractVersion != boardreplay.ContractVersion {
+		return boardreplay.ObserverFeed{}, db.ErrBoardUnavailable
+	}
+	if state.LatestFeed == nil {
+		return boardreplay.ObserverFeed{
+			ContractVersion:   boardreplay.ContractVersion,
+			MinCohortSize:     boardreplay.DefaultMinCohortSize,
+			Suppressed:        true,
+			SuppressionReason: "no_eligible_units",
+		}, nil
+	}
+	sealed := state.LatestFeed
 	if sealed.ContractVersion != boardreplay.ContractVersion || sealed.Feed.ContractVersion != boardreplay.ContractVersion {
 		return boardreplay.ObserverFeed{}, db.ErrBoardUnavailable
 	}
