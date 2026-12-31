@@ -15,11 +15,17 @@ type replayFixture struct {
 	accept, ready, work, replace, live, gate, claim Event
 }
 
+func replayMinute(m int) *time.Time {
+	tm := time.Date(2026, 12, 30, 10, m, 0, 0, time.UTC)
+	return &tm
+}
+
 func replayInputs(t *testing.T) replayFixture {
-	at := func(m int) *time.Time {
-		tm := time.Date(2026, 12, 30, 10, m, 0, 0, time.UTC)
-		return &tm
-	}
+	return replayWindow(t, TimeWindow{Start: replayMinute(0), End: replayMinute(60)})
+}
+
+func replayWindow(t *testing.T, bounds TimeWindow) replayFixture {
+	at := replayMinute
 	a, b := strings.Repeat("a", 40), strings.Repeat("b", 40)
 	run := func(events ...Event) UnitMeasurement {
 		t.Helper()
@@ -38,7 +44,7 @@ func replayInputs(t *testing.T) replayFixture {
 		}
 		u := UnitInput{Project: "example/widget", Attempt: "trial", UnitID: "unit", Owner: "lead", Roster: []string{"worker"},
 			RosterSource: "opt-in", Arm: ArmB, Stratum: Stratum{ChangeSize: ChangeSizeSingle, QueueState: QueueEmpty},
-			RequiredGates: []string{"ci"}, Window: TimeWindow{Start: at(0), End: at(60)}, Events: events}
+			RequiredGates: []string{"ci"}, Window: bounds, Events: events}
 		r, err := Replay(Dataset{ContractVersion: "1", Units: []UnitInput{u}})
 		if err != nil || len(r.UnitMeasurements) != 1 {
 			t.Fatalf("replay: %v, %v", r, err)
@@ -201,6 +207,62 @@ func TestReplayLateSourceVersions(t *testing.T) {
 	update.SourceVersion, update.InputTokens, update.OccurredAt = &v2, &b, f.at(70)
 	if got := f.run(update, cost).Measures.InputTokens.Total; got == nil || *got != b {
 		t.Errorf("late cost correction not applied: %v", got)
+	}
+}
+
+func TestReplayExplicitCutoff(t *testing.T) {
+	f := replayInputs(t)
+	newer, gate, live := f.replace, f.gate, f.live
+	newer.OccurredAt, newer.ObservedAt = f.at(65), f.at(65)
+	gate.Epoch, gate.Revision, gate.OccurredAt = 2, f.b, f.at(70)
+	live.Epoch, live.Revision, live.OccurredAt = 2, f.b, f.at(80)
+	u := f.run(f.accept, f.gate, f.live, newer, gate, live)
+	if u.Outcome != OutcomeVerifiedLive || u.Measures.RequiredGates.Satisfied != 1 || u.DataQuality.AfterWindowIgnored != 3 {
+		t.Errorf("future epoch erased current proof: %+v", u)
+	}
+	live.Outcome = OutcomeRollback
+	if got := f.run(f.accept, f.live, live); got.Outcome != OutcomeUnknown || got.Measures.ReleaseTimeSeconds.Known {
+		t.Errorf("unplaced rollback lost: %+v", got)
+	}
+
+	n := int64(100)
+	cost := Event{Kind: KindCost, Epoch: 1, SourceID: "compute", InputTokens: &n, OccurredAt: f.at(10)}
+	unplaced := cost
+	unplaced.Epoch, unplaced.SourceID, unplaced.OccurredAt = 2, "other", f.at(40)
+	open := replayWindow(t, TimeWindow{Start: f.at(0)})
+	u = open.run(f.accept, cost, f.live, unplaced)
+	if got := u.Measures.InputTokens; got.EligibleCount != 2 || got.MissingCount != 1 || u.DataQuality.AfterWindowIgnored != 0 {
+		t.Errorf("derived end dropped missing cost: %+v", u)
+	}
+
+	endOnly := replayWindow(t, TimeWindow{End: f.at(60)})
+	cost.OccurredAt = f.at(70)
+	if got := endOnly.run(cost); got.Measures.InputTokens.Total != nil || got.DataQuality.AfterWindowIgnored != 1 {
+		t.Errorf("late cost counted without a start: %+v", got)
+	}
+	accept, gate, live := f.accept, f.gate, f.live
+	accept.OccurredAt, gate.OccurredAt, live.OccurredAt = nil, f.at(70), f.at(80)
+	u = endOnly.run(accept, gate, live)
+	if u.Outcome == OutcomeVerifiedLive || u.Measures.RequiredGates.Satisfied != 0 || u.DataQuality.AfterWindowIgnored != 2 {
+		t.Errorf("late success credited without a start: %+v", u)
+	}
+	live.ObservedAt = f.at(90)
+	u = f.run(f.accept, f.live, live)
+	lag := u.Measures.SourceToObservationLagEvents
+	if lag.Count != 2 || lag.Denominator != 2 || u.DataQuality.DelayedEvents != 0 || u.DataQuality.AfterWindowIgnored != 1 {
+		t.Errorf("late update altered lag: %+v", u)
+	}
+
+	v1, v2 := int64(1), int64(2)
+	other := f.live
+	other.SourceID, other.SourceVersion, other.OccurredAt = "other", &v1, f.at(20)
+	live.SourceID, live.SourceVersion = other.SourceID, &v2
+	for _, prior := range []ReleaseOutcome{OutcomeUnknown, OutcomeFailed} {
+		other.Outcome = prior
+		u = f.run(f.accept, other, f.live, live)
+		if u.Outcome != OutcomeVerifiedLive || !u.Measures.ReleaseTimeSeconds.Known || *u.Measures.ReleaseTimeSeconds.Seconds != 1740 {
+			t.Errorf("late correction of %s displaced independent timely proof: %+v", prior, u)
+		}
 	}
 }
 

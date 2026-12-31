@@ -223,7 +223,7 @@ func replayUnit(unitKey string, u UnitInput, datasetWindow TimeWindow, defaultCl
 		}
 
 		srcTime := eventSourceTime(ev)
-		late := norm.hasWindow && srcTime != nil && srcTime.After(norm.windowEnd)
+		late := afterCutoff(srcTime, norm.cutoff)
 
 		// --- 4A: Unit-wide cost and wake accounting (single pass, all epochs) ---
 		switch ev.Kind {
@@ -306,6 +306,12 @@ func replayUnit(unitKey string, u UnitInput, datasetWindow TimeWindow, defaultCl
 		// An observed failure or rollback is not a revision-bound proof.
 		observedResult := ev.Kind == KindOutcome && ev.Basis != BasisVerified
 		if unopened || norm.epochRevConf[ev.Epoch] && !observedResult || uncertainEnd && ev.Kind != KindScopeAccepted {
+			// No creditable history to correct here. Only a new safety
+			// outcome can invalidate the release after the cutoff.
+			if late && (ev.Kind == KindGateEvidence || ev.Kind == KindOutcome && !safetyOutcome(ev.Outcome)) {
+				dq.AfterWindowIgnored++
+				continue
+			}
 			switch ev.Kind {
 			case KindHandoffRelay:
 				relayMissing = true
@@ -1208,6 +1214,10 @@ func resolveUnitGate(recs []versionedRecord[GateStatus], dq *UnitDataQuality) ga
 	return gateResolution{status: GateUnknown}
 }
 
+func safetyOutcome(o ReleaseOutcome) bool {
+	return o == OutcomeFailed || o == OutcomeRollback
+}
+
 // resolveUnitOutcome resolves verified outcomes per source identity first via
 // resolveBySource, then orders successive distinct-source outcomes by strict
 // source timestamp. Same-source or same-timestamp disagreements resolve to
@@ -1215,9 +1225,18 @@ func resolveUnitGate(recs []versionedRecord[GateStatus], dq *UnitDataQuality) ga
 func resolveUnitOutcome(verified []versionedRecord[ReleaseOutcome], observed ReleaseOutcome, hasObserved bool, dq *UnitDataQuality) (ReleaseOutcome, *time.Time, bool, bool) {
 	resolved := resolveBySource(verified, dq, sourceWindow[ReleaseOutcome]{
 		success: OutcomeVerifiedLive, uncredited: OutcomeCensored,
-		safety: func(o ReleaseOutcome) bool { return o == OutcomeFailed || o == OutcomeRollback },
+		safety: safetyOutcome,
+	})
+	// A correction to live after the cutoff withdraws that source's
+	// earlier result. It cannot compete on time with other sources.
+	before := len(resolved)
+	resolved = slices.DeleteFunc(resolved, func(r sourceResolution[ReleaseOutcome]) bool {
+		return r.uncreditedSuccess
 	})
 	if len(resolved) == 0 {
+		if before != 0 {
+			return OutcomeCensored, nil, false, false
+		}
 		if hasObserved {
 			return observed, nil, false, false
 		}

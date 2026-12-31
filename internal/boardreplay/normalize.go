@@ -34,9 +34,15 @@ type normalizedUnit struct {
 	lagTotalSec   float64
 	lagObserved   int
 	lagEligible   int
+	cutoff        *time.Time
 	windowStart   time.Time
 	windowEnd     time.Time
 	hasWindow     bool
+}
+
+// Derived bounds can time work, but only an explicit end excludes evidence.
+func afterCutoff(at, cutoff *time.Time) bool {
+	return cutoff != nil && at != nil && at.After(*cutoff)
 }
 
 // supersessionRule carries explicit target selectors (Replaces, ReplacesNamespace,
@@ -130,7 +136,7 @@ func ingestAndNormalize(u UnitInput, datasetWindow TimeWindow) normalizedUnit {
 				continue
 			}
 		}
-		if cutoff != nil && ev.OccurredAt != nil && ev.OccurredAt.After(*cutoff) {
+		if afterCutoff(ev.OccurredAt, cutoff) {
 			// A correction can arrive after the work window. Resolve the
 			// whole source history before deciding which version counted.
 			if ev.Kind != KindSuperseded && ev.Kind != KindCost &&
@@ -292,7 +298,8 @@ func ingestAndNormalize(u UnitInput, datasetWindow TimeWindow) normalizedUnit {
 		}
 	}
 	for _, ev := range retained {
-		if !openEpochs[ev.Epoch] {
+		// Corrections can revise results without expanding the lag sample.
+		if !openEpochs[ev.Epoch] || afterCutoff(ev.OccurredAt, cutoff) {
 			continue
 		}
 		if ev.OccurredAt == nil {
@@ -341,6 +348,7 @@ func ingestAndNormalize(u UnitInput, datasetWindow TimeWindow) normalizedUnit {
 		lagTotalSec:   lagTotalSec,
 		lagObserved:   lagObserved,
 		lagEligible:   lagEligible,
+		cutoff:        cutoff,
 		windowStart:   winStart,
 		windowEnd:     winEnd,
 		hasWindow:     hasWin,
@@ -571,6 +579,7 @@ type sourceResolution[T comparable] struct {
 	hasConflict           bool
 	hasMissingVer         bool
 	allCandidatesUnopened bool
+	uncreditedSuccess     bool
 	records               []versionedRecord[T]
 }
 
@@ -629,6 +638,7 @@ func resolveBySource[T comparable](recs []versionedRecord[T], dq *UnitDataQualit
 				dq.AfterWindowIgnored += len(history) - n
 			} else {
 				res.value = window.uncredited
+				res.uncreditedSuccess = true
 			}
 		}
 		res.sourceKey = k
