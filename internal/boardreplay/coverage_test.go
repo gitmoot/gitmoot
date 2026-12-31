@@ -157,6 +157,53 @@ func TestReplayLateSafetyCorrections(t *testing.T) {
 	}
 }
 
+func TestReplayLateSourceVersions(t *testing.T) {
+	f := replayInputs(t)
+	v1, v2 := int64(1), int64(2)
+	for _, versioned := range []bool{false, true} {
+		first, second := f.live, f.live
+		first.SourceID, second.SourceID, second.OccurredAt = "out", "out", f.at(70)
+		gate, repeat := f.gate, f.gate
+		gate.SourceID, repeat.SourceID, repeat.OccurredAt = "job", "job", f.at(70)
+		if versioned {
+			first.SourceVersion, second.SourceVersion = &v1, &v2
+			gate.SourceVersion, repeat.SourceVersion = &v1, &v2
+		}
+		ready := f.ready
+		ready.DependencyIDs = []string{"ci"}
+		u := f.run(f.accept, second, first, ready, repeat, gate, f.work)
+		m := u.Measures
+		if u.Outcome != OutcomeVerifiedLive || !m.ReleaseTimeSeconds.Known || *m.ReleaseTimeSeconds.Seconds != 1740 ||
+			m.RequiredGates.Satisfied != 1 || !m.ActionableWaitSeconds.Known || *m.ActionableWaitSeconds.Seconds != 900 {
+			t.Errorf("repeated success changed in-window proof (versioned=%t): %+v", versioned, u)
+		}
+		if versioned {
+			first.Outcome, gate.GateStatus = OutcomeFailed, GateFailed
+			u = f.run(f.accept, first, second, gate, repeat)
+			if u.Outcome != OutcomeCensored || u.Measures.ReleaseTimeSeconds.Known || u.Measures.RequiredGates.Unverified != 1 {
+				t.Errorf("late positive correction credited as timely: %+v", u)
+			}
+		}
+	}
+	bad, corrected := f.live, f.live
+	bad.SourceID, bad.SourceVersion, bad.Outcome, bad.OccurredAt = "other", &v1, OutcomeFailed, f.at(70)
+	corrected.SourceID, corrected.SourceVersion, corrected.OccurredAt = "other", &v2, f.at(75)
+	for _, outcome := range []ReleaseOutcome{OutcomeVerifiedLive, OutcomeUnknown} {
+		corrected.Outcome = outcome
+		u := f.run(corrected, f.live, f.accept, bad)
+		if u.Outcome != outcome || u.Measures.ReleaseTimeSeconds.Known != (outcome == OutcomeVerifiedLive) {
+			t.Errorf("corrected late failure: want %s, got %+v", outcome, u)
+		}
+	}
+	a, b := int64(100), int64(500)
+	cost := Event{Kind: KindCost, Epoch: 1, SourceID: "compute", SourceVersion: &v1, InputTokens: &a, OccurredAt: f.at(10)}
+	update := cost
+	update.SourceVersion, update.InputTokens, update.OccurredAt = &v2, &b, f.at(70)
+	if got := f.run(update, cost).Measures.InputTokens.Total; got == nil || *got != b {
+		t.Errorf("late cost correction not applied: %v", got)
+	}
+}
+
 func TestReplayEvidenceGaps(t *testing.T) {
 	f := replayInputs(t)
 	at, run, b, accept, live := f.at, f.run, f.b, f.accept, f.live

@@ -108,7 +108,6 @@ func ingestAndNormalize(u UnitInput, datasetWindow TimeWindow) normalizedUnit {
 		cutoff = datasetWindow.End
 	}
 
-	hasLate := false
 	for _, rawEv := range u.Events {
 		ev := normalizeEventInput(rawEv)
 
@@ -132,7 +131,13 @@ func ingestAndNormalize(u UnitInput, datasetWindow TimeWindow) normalizedUnit {
 			}
 		}
 		if cutoff != nil && ev.OccurredAt != nil && ev.OccurredAt.After(*cutoff) {
-			hasLate = true
+			// A correction can arrive after the work window. Resolve the
+			// whole source history before deciding which version counted.
+			if ev.Kind != KindSuperseded && ev.Kind != KindCost &&
+				!((ev.Kind == KindGateEvidence || ev.Kind == KindOutcome) && ev.TrustedEvidenceAdapter && ev.Basis == BasisVerified) {
+				dq.AfterWindowIgnored++
+				continue
+			}
 		} else if ev.MembershipComplete != nil && !*ev.MembershipComplete {
 			dq.MembershipUnknown = true
 		}
@@ -170,10 +175,6 @@ func ingestAndNormalize(u UnitInput, datasetWindow TimeWindow) normalizedUnit {
 		fps[fp] = struct{}{}
 		dq.ContradictoryEvidence++
 		deduped = append(deduped, ev)
-	}
-
-	if hasLate {
-		deduped = windowEvents(deduped, *cutoff, &dq)
 	}
 
 	// Stage 2a: Demote untrusted verified claims and collect candidate
@@ -392,57 +393,6 @@ func ingestAndNormalize(u UnitInput, datasetWindow TimeWindow) normalizedUnit {
 	return norm
 }
 
-// windowEvents freezes work at the source cutoff, not at arrival. Later
-// withdrawals and corrections still invalidate earlier evidence. A subsequent
-// trusted failure or rollback is a safety outcome, never extra work in the
-// sample. No later success can turn a censored release into an in-window win.
-func windowEvents(events []Event, end time.Time, dq *UnitDataQuality) []Event {
-	type source struct {
-		kind      EventKind
-		epoch     int
-		key, gate string
-	}
-	key := func(e Event) source {
-		s := source{kind: e.Kind, key: eventSourceKey(e)}
-		if e.Kind != KindCost {
-			s.epoch = e.Epoch
-			if e.Kind == KindGateEvidence {
-				s.gate = defaultString(e.GateID, e.SourceID)
-			}
-		}
-		return s
-	}
-	late := func(e Event) bool { return e.OccurredAt != nil && e.OccurredAt.After(end) }
-	known := make(map[source]bool)
-	for _, e := range events {
-		if !late(e) && (e.Kind == KindCost || (e.Kind == KindGateEvidence || e.Kind == KindOutcome) &&
-			e.Basis == BasisVerified && e.TrustedEvidenceAdapter) {
-			known[key(e)] = true
-		}
-	}
-	out := events[:0]
-	for _, e := range events {
-		if late(e) && e.Kind != KindSuperseded {
-			trusted := e.Basis == BasisVerified && e.TrustedEvidenceAdapter
-			switch {
-			case trusted && e.Kind == KindOutcome && (e.Outcome == OutcomeFailed || e.Outcome == OutcomeRollback):
-			case (trusted || e.Kind == KindCost) && known[key(e)]:
-				if e.Kind == KindOutcome && e.Outcome == OutcomeVerifiedLive {
-					e.Outcome = OutcomeCensored
-				}
-				if e.Kind == KindGateEvidence && e.GateStatus == GatePassed {
-					e.GateStatus = GateUnknown
-				}
-			default:
-				dq.AfterWindowIgnored++
-				continue
-			}
-		}
-		out = append(out, e)
-	}
-	return out
-}
-
 func normalizeEventInput(raw Event) Event {
 	ev := raw
 	ev.Project = strings.TrimSpace(ev.Project)
@@ -610,6 +560,7 @@ type versionedRecord[T comparable] struct {
 	value     T
 	at        *time.Time
 	unopened  bool
+	late      bool
 }
 
 type sourceResolution[T comparable] struct {
@@ -623,9 +574,14 @@ type sourceResolution[T comparable] struct {
 	records               []versionedRecord[T]
 }
 
-// resolveBySource groups records by sourceKey, sorts source keys canonically,
-// and resolves each source independently via resolveSingleSource.
-func resolveBySource[T comparable](recs []versionedRecord[T]) []sourceResolution[T] {
+// sourceWindow separates credit earned by the cutoff from corrections to
+// existing records. Only a safety failure can introduce a new source later.
+type sourceWindow[T comparable] struct {
+	success, uncredited T
+	safety              func(T) bool
+}
+
+func resolveBySource[T comparable](recs []versionedRecord[T], dq *UnitDataQuality, window sourceWindow[T]) []sourceResolution[T] {
 	if len(recs) == 0 {
 		return nil
 	}
@@ -641,9 +597,42 @@ func resolveBySource[T comparable](recs []versionedRecord[T]) []sourceResolution
 
 	out := make([]sourceResolution[T], 0, len(keys))
 	for _, k := range keys {
-		res := resolveSingleSource(grouped[k])
+		history := grouped[k]
+		// Partition this private group in place. Resolution depends on
+		// version, not arrival order, and does not mutate the input events.
+		n := 0
+		safety := false
+		for i, r := range history {
+			if !r.late {
+				history[n], history[i] = history[i], history[n]
+				n++
+			} else if window.safety != nil && window.safety(r.value) {
+				safety = true
+			}
+		}
+		if n == 0 && !safety {
+			dq.AfterWindowIgnored += len(history)
+			continue
+		}
+		res := resolveSingleSource(history)
+		if n < len(history) && !res.hasConflict && window.success != window.uncredited && res.value == window.success {
+			// A late positive correction can undo a failure but cannot
+			// supply a new success time. Repeated success retains its
+			// original in-window time, including against newer sources.
+			if n == 0 {
+				dq.AfterWindowIgnored += len(history)
+				continue
+			}
+			early := resolveSingleSource(history[:n])
+			if !early.hasConflict && early.value == window.success {
+				res = early
+				dq.AfterWindowIgnored += len(history) - n
+			} else {
+				res.value = window.uncredited
+			}
+		}
 		res.sourceKey = k
-		res.records = grouped[k]
+		res.records = history
 		out = append(out, res)
 	}
 	return out

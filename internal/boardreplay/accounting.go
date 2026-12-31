@@ -223,6 +223,7 @@ func replayUnit(unitKey string, u UnitInput, datasetWindow TimeWindow, defaultCl
 		}
 
 		srcTime := eventSourceTime(ev)
+		late := norm.hasWindow && srcTime != nil && srcTime.After(norm.windowEnd)
 
 		// --- 4A: Unit-wide cost and wake accounting (single pass, all epochs) ---
 		switch ev.Kind {
@@ -231,6 +232,7 @@ func replayUnit(unitKey string, u UnitInput, datasetWindow TimeWindow, defaultCl
 				sourceKey: eventSourceKey(ev),
 				version:   ev.SourceVersion,
 				value:     makeCostPayload(ev),
+				late:      late,
 				at:        srcTime,
 				unopened:  unopened,
 			})
@@ -583,6 +585,7 @@ func replayUnit(unitKey string, u UnitInput, datasetWindow TimeWindow, defaultCl
 				sourceKey: eventSourceKey(ev),
 				version:   ev.SourceVersion,
 				value:     ev.GateStatus,
+				late:      late,
 				at:        srcTime,
 			})
 
@@ -623,6 +626,7 @@ func replayUnit(unitKey string, u UnitInput, datasetWindow TimeWindow, defaultCl
 					sourceKey: eventSourceKey(ev),
 					version:   ev.SourceVersion,
 					value:     ev.Outcome,
+					late:      late,
 					at:        srcTime,
 				})
 			} else {
@@ -649,7 +653,7 @@ func replayUnit(unitKey string, u UnitInput, datasetWindow TimeWindow, defaultCl
 
 	// Stage 4D: Resolve all cost records (opened and unopened) in ONE pass via
 	// resolveBySource so cross-epoch updates to one source never double-count.
-	for _, res := range resolveBySource(costRecs) {
+	for _, res := range resolveBySource(costRecs, &dq, sourceWindow[costPayload]{}) {
 		if res.hasMissingVer {
 			dq.MissingVersionConflicts++
 		}
@@ -722,7 +726,7 @@ func replayUnit(unitKey string, u UnitInput, datasetWindow TimeWindow, defaultCl
 	}
 
 	// Stage 5: Resolve outcomes, gates, handoffs, actionable wait, and role-time.
-	outcome, verifiedLiveAt, outConflict, outMissingVer := resolveUnitOutcome(verifiedOutcomes, observedOutcome, hasObservedOutcome)
+	outcome, verifiedLiveAt, outConflict, outMissingVer := resolveUnitOutcome(verifiedOutcomes, observedOutcome, hasObservedOutcome, &dq)
 	if missingOutcome {
 		outcome, verifiedLiveAt = OutcomeUnknown, nil
 	}
@@ -735,7 +739,7 @@ func replayUnit(unitKey string, u UnitInput, datasetWindow TimeWindow, defaultCl
 
 	resolvedGates := map[epochGateKey]gateResolution{}
 	for key, recs := range gateByKey {
-		res := resolveUnitGate(recs)
+		res := resolveUnitGate(recs, &dq)
 		if res.hasMissingVer {
 			dq.MissingVersionConflicts++
 		}
@@ -1144,11 +1148,11 @@ func historicalInterval(ev Event, epochEnd time.Time, epochEndKnown bool) (iv in
 
 // resolveUnitGate resolves each source identity independently via
 // resolveBySource, then requires all sources reporting on the gate to agree.
-func resolveUnitGate(recs []versionedRecord[GateStatus]) gateResolution {
-	if len(recs) == 0 {
+func resolveUnitGate(recs []versionedRecord[GateStatus], dq *UnitDataQuality) gateResolution {
+	resolved := resolveBySource(recs, dq, sourceWindow[GateStatus]{success: GatePassed, uncredited: GateUnknown})
+	if len(resolved) == 0 {
 		return gateResolution{status: GateUnknown}
 	}
-	resolved := resolveBySource(recs)
 
 	statuses := map[GateStatus]struct{}{}
 	var (
@@ -1208,15 +1212,18 @@ func resolveUnitGate(recs []versionedRecord[GateStatus]) gateResolution {
 // resolveBySource, then orders successive distinct-source outcomes by strict
 // source timestamp. Same-source or same-timestamp disagreements resolve to
 // OutcomeUnknown with conflict.
-func resolveUnitOutcome(verified []versionedRecord[ReleaseOutcome], observed ReleaseOutcome, hasObserved bool) (ReleaseOutcome, *time.Time, bool, bool) {
-	if len(verified) == 0 {
+func resolveUnitOutcome(verified []versionedRecord[ReleaseOutcome], observed ReleaseOutcome, hasObserved bool, dq *UnitDataQuality) (ReleaseOutcome, *time.Time, bool, bool) {
+	resolved := resolveBySource(verified, dq, sourceWindow[ReleaseOutcome]{
+		success: OutcomeVerifiedLive, uncredited: OutcomeCensored,
+		safety: func(o ReleaseOutcome) bool { return o == OutcomeFailed || o == OutcomeRollback },
+	})
+	if len(resolved) == 0 {
 		if hasObserved {
 			return observed, nil, false, false
 		}
 		return OutcomeUnknown, nil, false, false
 	}
 
-	resolved := resolveBySource(verified)
 	distinct := map[ReleaseOutcome]struct{}{}
 	for _, sr := range resolved {
 		if sr.hasConflict {
