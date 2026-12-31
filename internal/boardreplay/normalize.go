@@ -494,8 +494,16 @@ func (n *normalizedUnit) afterEpochEnd(ev Event) bool {
 	if src == nil {
 		return false
 	}
-	epEnd, epKnown := n.epochSourceEndFor(ev.Epoch)
-	return epKnown && !src.Before(epEnd)
+	// A later timed replacement proves staleness even when the immediate
+	// successor has no source time. It does not prove a duration boundary.
+	for _, ep := range n.epochNums {
+		if ep > ev.Epoch {
+			if at := n.epochSrcStart[ep]; at != nil && !src.Before(*at) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // epochSourceEndFor returns the strict source-clock end boundary for ep.

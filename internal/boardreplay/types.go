@@ -429,11 +429,11 @@ type SanitizedMeasures struct {
 	// Coverage-aware counts (nil when stream lacks coverage; missing != 0).
 	CoordinatorRelays        OptionalInt `json:"coordinator_relays"`
 	DuplicateExclusiveStarts OptionalInt `json:"duplicate_exclusive_starts"`
-	AdvisoryClaimOverlaps    int         `json:"advisory_claim_overlaps"`
-	ClaimsReserved           int         `json:"claims_reserved"`
-	ClaimsReleased           int         `json:"claims_released"`
-	ClaimsAbandoned          int         `json:"claims_abandoned"`
-	ClaimsTransferred        int         `json:"claims_transferred"`
+	AdvisoryClaimOverlaps    OptionalInt `json:"advisory_claim_overlaps"`
+	ClaimsReserved           OptionalInt `json:"claims_reserved"`
+	ClaimsReleased           OptionalInt `json:"claims_released"`
+	ClaimsAbandoned          OptionalInt `json:"claims_abandoned"`
+	ClaimsTransferred        OptionalInt `json:"claims_transferred"`
 	ClaimsExpiredUnowned     OptionalInt `json:"claims_expired_unowned"`
 
 	// Wakes (coverage-aware OptionalInt) and safety denominators.

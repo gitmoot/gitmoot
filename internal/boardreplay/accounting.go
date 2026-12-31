@@ -131,6 +131,7 @@ func replayUnit(unitKey string, u UnitInput, datasetWindow TimeWindow, defaultCl
 	wakeCount := 0
 	dupExclusiveCount := 0
 	expiredClaimsCount := 0
+	var reserved, released, abandoned, transferred, overlaps int
 
 	// Per-measure stream coverage observation flags (set ONLY after attribution
 	// to an eligible role; one stream never vouches for an unrelated measure).
@@ -145,7 +146,10 @@ func replayUnit(unitKey string, u UnitInput, datasetWindow TimeWindow, defaultCl
 	hasBlockedStream := false
 	availCoveredRoles := map[string]bool{}
 
-	// Per-measure unopened-epoch missingness flags (propagated in one place).
+	// An unplaced event (missing opener, conflicting pin or uncertain
+	// replacement boundary) invalidates only the measures it could change.
+	missingOutcome := false
+	missingGates := map[string]bool{}
 	unopenedRelayMissing := false
 	unopenedWakeMissing := false
 	unopenedClaimMissing := false
@@ -260,8 +264,42 @@ func replayUnit(unitKey string, u UnitInput, datasetWindow TimeWindow, defaultCl
 			continue
 		}
 
-		// Record per-measure missingness for non-cost/non-wake events in unopened epochs.
-		if unopened {
+		// Withdrawals have already taken effect in normalization. They are
+		// neither stale work nor another occurrence of the withdrawn event.
+		if ev.Kind == KindSuperseded {
+			continue
+		}
+		if !unopened && norm.afterEpochEnd(ev) {
+			dq.StaleEpochEventsIgnored++
+			continue
+		}
+
+		// Resolve eligibility before deciding whether a gap matters. An
+		// off-roster owner can account for costs and resolve a blocker, but
+		// their own execution, queue or availability is never role time.
+		role := defaultString(ev.Actor, ev.Responsible)
+		if ev.Kind == KindQueue || ev.Kind == KindHold || ev.Kind == KindBlocked {
+			role = defaultString(ev.Responsible, ev.Actor)
+		}
+		_, eligible := norm.rosterSet[role]
+		switch ev.Kind {
+		case KindExecution, KindQueue, KindAvailability:
+			if !eligible {
+				continue
+			}
+		case KindHold, KindBlocked:
+			if role != "" && !eligible && !(ev.Kind == KindBlocked && ev.BlockerResolved && ev.BlockerID != "") {
+				dq.UnauthorizedIgnored++
+				continue
+			}
+		}
+
+		uncertainEnd := false
+		if !unopened && ev.Epoch < norm.latestEpoch {
+			_, known := norm.epochSourceEndFor(ev.Epoch)
+			uncertainEnd = !known
+		}
+		if unopened || norm.epochRevConf[ev.Epoch] || uncertainEnd && ev.Kind != KindScopeAccepted {
 			switch ev.Kind {
 			case KindHandoffRelay:
 				unopenedRelayMissing = true
@@ -281,13 +319,19 @@ func replayUnit(unitKey string, u UnitInput, datasetWindow TimeWindow, defaultCl
 				unopenedAvailMissing = true
 			case KindReady:
 				unopenedReadyMissing = true
+			case KindOutcome:
+				if ev.Epoch >= norm.latestEpoch && ev.Basis == BasisVerified {
+					missingOutcome = true
+				}
+			case KindGateEvidence:
+				if ev.Epoch >= norm.latestEpoch && ev.Basis == BasisVerified {
+					missingGates[defaultString(ev.GateID, ev.SourceID)] = true
+				}
+			case KindScopeAccepted:
+				if minUntimedAcceptEpoch == 0 || ev.Epoch < minUntimedAcceptEpoch {
+					minUntimedAcceptEpoch = ev.Epoch
+				}
 			}
-			continue
-		}
-
-		// --- Single source-clock epoch-end filter for all epoch-scoped kinds ---
-		if norm.afterEpochEnd(ev) {
-			dq.StaleEpochEventsIgnored++
 			continue
 		}
 
@@ -326,12 +370,12 @@ func replayUnit(unitKey string, u UnitInput, datasetWindow TimeWindow, defaultCl
 			}
 			switch ev.ClaimAction {
 			case ClaimReserve:
-				measures.ClaimsReserved++
+				reserved++
 				if existing, exists := claims[claimID]; exists && existing.holder != actor {
 					if mode == ClaimExclusive || existing.mode == ClaimExclusive {
 						dupExclusiveCount++
 					} else {
-						measures.AdvisoryClaimOverlaps++
+						overlaps++
 					}
 					continue
 				}
@@ -363,7 +407,7 @@ func replayUnit(unitKey string, u UnitInput, datasetWindow TimeWindow, defaultCl
 						delete(claims, oldID)
 					}
 					if hasAdvisoryOverlap {
-						measures.AdvisoryClaimOverlaps++
+						overlaps++
 					}
 					claims[claimID] = activeClaim{
 						holder:    actor,
@@ -374,18 +418,18 @@ func replayUnit(unitKey string, u UnitInput, datasetWindow TimeWindow, defaultCl
 				}
 			case ClaimRelease:
 				if cur, ok := claims[claimID]; ok && (cur.holder == "" || cur.holder == actor) {
-					measures.ClaimsReleased++
+					released++
 					delete(claims, claimID)
 				}
 			case ClaimAbandon:
 				if cur, ok := claims[claimID]; ok && (cur.holder == "" || cur.holder == actor) {
-					measures.ClaimsAbandoned++
+					abandoned++
 					delete(claims, claimID)
 				}
 			case ClaimTransfer:
 				if _, eligible := norm.rosterSet[ev.AcceptedSuccessor]; eligible {
 					if cur, ok := claims[claimID]; ok && (cur.holder == "" || cur.holder == actor) {
-						measures.ClaimsTransferred++
+						transferred++
 						cur.holder = ev.AcceptedSuccessor
 						if ev.ExpiresAt != nil {
 							cur.expiresAt = ev.ExpiresAt
@@ -416,19 +460,14 @@ func replayUnit(unitKey string, u UnitInput, datasetWindow TimeWindow, defaultCl
 				dq.RevisionMismatches++
 				continue
 			}
-			role := defaultString(ev.Actor, ev.Responsible)
-			if role != "" {
-				if _, eligible := norm.rosterSet[role]; eligible {
-					hasExecStream = true
-					execEvents = append(execEvents, ev)
-					epEnd, epKnown := norm.epochSourceEndFor(ev.Epoch)
-					iv, ok, missingBoundary := historicalInterval(ev, epEnd, epKnown)
-					if missingBoundary {
-						execTimingUnknown = true
-					} else if ok {
-						executingByRole[role] = append(executingByRole[role], iv)
-					}
-				}
+			hasExecStream = true
+			execEvents = append(execEvents, ev)
+			epEnd, epKnown := norm.epochSourceEndFor(ev.Epoch)
+			iv, ok, missingBoundary := historicalInterval(ev, epEnd, epKnown)
+			if missingBoundary {
+				execTimingUnknown = true
+			} else if ok {
+				executingByRole[role] = append(executingByRole[role], iv)
 			}
 
 		case KindQueue:
@@ -436,33 +475,23 @@ func replayUnit(unitKey string, u UnitInput, datasetWindow TimeWindow, defaultCl
 				dq.RevisionMismatches++
 				continue
 			}
-			role := defaultString(ev.Responsible, ev.Actor)
-			if role != "" {
-				if _, eligible := norm.rosterSet[role]; eligible {
-					hasQueueStream = true
-					epEnd, epKnown := norm.epochSourceEndFor(ev.Epoch)
-					iv, ok, missingBoundary := historicalInterval(ev, epEnd, epKnown)
-					if missingBoundary {
-						queueTimingUnknown = true
-					} else if ok {
-						queuedByRole[role] = append(queuedByRole[role], iv)
-					}
-				}
+			hasQueueStream = true
+			epEnd, epKnown := norm.epochSourceEndFor(ev.Epoch)
+			iv, ok, missingBoundary := historicalInterval(ev, epEnd, epKnown)
+			if missingBoundary {
+				queueTimingUnknown = true
+			} else if ok {
+				queuedByRole[role] = append(queuedByRole[role], iv)
 			}
 
 		case KindAvailability:
-			role := defaultString(ev.Actor, ev.Responsible)
-			if role != "" {
-				if _, eligible := norm.rosterSet[role]; eligible {
-					availCoveredRoles[role] = true
-					epEnd, epKnown := norm.epochSourceEndFor(ev.Epoch)
-					iv, ok, missingBoundary := historicalInterval(ev, epEnd, epKnown)
-					if missingBoundary {
-						availabilityTimingUnknown = true
-					} else if ok {
-						availableByRole[role] = append(availableByRole[role], iv)
-					}
-				}
+			availCoveredRoles[role] = true
+			epEnd, epKnown := norm.epochSourceEndFor(ev.Epoch)
+			iv, ok, missingBoundary := historicalInterval(ev, epEnd, epKnown)
+			if missingBoundary {
+				availabilityTimingUnknown = true
+			} else if ok {
+				availableByRole[role] = append(availableByRole[role], iv)
 			}
 
 		case KindHold:
@@ -472,13 +501,6 @@ func replayUnit(unitKey string, u UnitInput, datasetWindow TimeWindow, defaultCl
 			}
 			if !ev.IsMandatoryHold {
 				continue
-			}
-			role := defaultString(ev.Responsible, ev.Actor)
-			if role != "" {
-				if _, eligible := norm.rosterSet[role]; !eligible {
-					dq.UnauthorizedIgnored++
-					continue
-				}
 			}
 			hasBlockedStream = true
 			epEnd, epKnown := norm.epochSourceEndFor(ev.Epoch)
@@ -513,9 +535,6 @@ func replayUnit(unitKey string, u UnitInput, datasetWindow TimeWindow, defaultCl
 					continue
 				}
 				endAt := *srcTime
-				if epEnd, epKnown := norm.epochSourceEndFor(ev.Epoch); epKnown && ev.Epoch < norm.latestEpoch && endAt.After(epEnd) {
-					endAt = epEnd
-				}
 				for _, r := range targets {
 					start := group.roles[r]
 					delete(group.roles, r)
@@ -529,13 +548,6 @@ func replayUnit(unitKey string, u UnitInput, datasetWindow TimeWindow, defaultCl
 				continue
 			}
 
-			role := defaultString(ev.Responsible, ev.Actor)
-			if role != "" {
-				if _, eligible := norm.rosterSet[role]; !eligible {
-					dq.UnauthorizedIgnored++
-					continue
-				}
-			}
 			hasBlockedStream = true
 			if ev.EndedAt == nil && ev.BlockerID != "" {
 				if srcTime == nil {
@@ -714,6 +726,9 @@ func replayUnit(unitKey string, u UnitInput, datasetWindow TimeWindow, defaultCl
 
 	// Stage 5: Resolve outcomes, gates, handoffs, actionable wait, and role-time.
 	outcome, verifiedLiveAt, outConflict, outMissingVer := resolveUnitOutcome(verifiedOutcomes, observedOutcome, hasObservedOutcome)
+	if missingOutcome {
+		outcome, verifiedLiveAt = OutcomeUnknown, nil
+	}
 	if outConflict {
 		dq.ContradictoryEvidence++
 	}
@@ -730,7 +745,9 @@ func replayUnit(unitKey string, u UnitInput, datasetWindow TimeWindow, defaultCl
 		if res.hasConflict {
 			dq.ContradictoryEvidence++
 		}
-		resolvedGates[key] = res
+		if key.epoch != norm.latestEpoch || !missingGates[key.gateID] {
+			resolvedGates[key] = res
+		}
 	}
 
 	measures.RequiredGates.RequiredTotal = len(u.RequiredGates)
@@ -927,15 +944,23 @@ func replayUnit(unitKey string, u UnitInput, datasetWindow TimeWindow, defaultCl
 	}
 	if streamCovered(covClaims, u.MetadataExpired, hasClaimStream) && !claimTimingUnknown && !unopenedClaimMissing {
 		measures.DuplicateExclusiveStarts = OptionalInt{Value: intPtr(dupExclusiveCount), Known: true}
+		measures.ClaimsReserved = OptionalInt{Value: intPtr(reserved), Known: true}
+		measures.ClaimsReleased = OptionalInt{Value: intPtr(released), Known: true}
+		measures.ClaimsTransferred = OptionalInt{Value: intPtr(transferred), Known: true}
+		measures.ClaimsAbandoned = OptionalInt{Value: intPtr(abandoned), Known: true}
+		measures.AdvisoryClaimOverlaps = OptionalInt{Value: intPtr(overlaps), Known: true}
 	}
 	if streamCovered(covClaims, u.MetadataExpired, hasClaimStream) && !claimTimingUnknown && !claimExpiryUnknown && !unopenedClaimMissing {
 		measures.ClaimsExpiredUnowned = OptionalInt{Value: intPtr(expiredClaimsCount), Known: true}
 	}
 
-	// Release time uses strictly the earliest valid source acceptance across
-	// accepted epochs, remaining unknown if an untimed acceptance occurred in an
-	// epoch <= the earliest timed acceptance's epoch.
-	acceptedTimeUnknown := acceptedAt == nil || (minUntimedAcceptEpoch > 0 && minUntimedAcceptEpoch <= acceptedAtEpoch)
+	// Only a known replacement after the timed acceptance can establish
+	// that an untimed acceptance in another epoch could not be earlier.
+	acceptedTimeUnknown := acceptedAt == nil
+	if acceptedAt != nil && minUntimedAcceptEpoch > 0 {
+		end, known := norm.epochSourceEndFor(acceptedAtEpoch)
+		acceptedTimeUnknown = minUntimedAcceptEpoch <= acceptedAtEpoch || !known || !acceptedAt.Before(end)
+	}
 	if outcome == OutcomeVerifiedLive && !acceptedTimeUnknown && verifiedLiveAt != nil && !verifiedLiveAt.Before(*acceptedAt) {
 		sec := verifiedLiveAt.Sub(*acceptedAt).Seconds()
 		measures.ReleaseTimeSeconds = OptionalDuration{Seconds: floatPtr(sec), Known: true}
