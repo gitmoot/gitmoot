@@ -860,6 +860,15 @@ func (p registeredRepoPoller) pollRepo(ctx context.Context, repoRecord db.Repo, 
 	lastPollAt := now.Format(time.RFC3339)
 	if strings.TrimSpace(repoRecord.CheckoutPath) == "" {
 		message := "registered repo has no checkout path"
+		if repoRecord.Enabled && repoRecord.PrimaryCheckoutPath == "" && !p.DryRun && !p.RecoveryOnly {
+			err := runDaemonPollWithTimeout(ctx, daemonPollTimeout, func(ctx context.Context) error {
+				return p.pollCheckoutlessReviews(ctx, repo)
+			})
+			if err != nil {
+				// Don't put raw forge output in the registry or daemon log.
+				message += "; review reconciliation incomplete"
+			}
+		}
 		writeLine(p.Stdout, "%s: %s", repoRecord.FullName(), message)
 		return registeredRepoPollResult{LastError: message}, store.UpdateRepoPollResult(ctx, repoRecord.FullName(), lastPollAt, message)
 	}

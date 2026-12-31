@@ -501,6 +501,12 @@ func resolveRegisteredRepoRecordWithRunner(ctx context.Context, store *db.Store,
 	return resolved, healed, err
 }
 
+var errEmptyRegisteredCheckout = errors.New("registered checkout is empty")
+
+func unusableRegisteredCheckout(checkout, repo string, cause error) error {
+	return fmt.Errorf("registered checkout %s for %s is unusable and no distinct primary checkout is available: %w", checkout, repo, cause)
+}
+
 func resolveRegisteredRepoRecordWithRunnerAndDefaultSource(ctx context.Context, store *db.Store, repo github.Repository, existing db.Repo, runner subprocess.Runner) (db.Repo, bool, bool, error) {
 	checkout := strings.TrimSpace(existing.CheckoutPath)
 	var checkoutErr error
@@ -530,12 +536,12 @@ func resolveRegisteredRepoRecordWithRunnerAndDefaultSource(ctx context.Context, 
 		}
 		checkoutErr = err
 	} else {
-		checkoutErr = errors.New("registered checkout is empty")
+		checkoutErr = errEmptyRegisteredCheckout
 	}
 
 	primary := strings.TrimSpace(existing.PrimaryCheckoutPath)
 	if primary == "" || sameCheckoutPath(primary, checkout) {
-		return db.Repo{}, false, false, fmt.Errorf("registered checkout %s for %s is unusable and no distinct primary checkout is available: %w", checkout, repo.FullName(), checkoutErr)
+		return db.Repo{}, false, false, unusableRegisteredCheckout(checkout, repo.FullName(), checkoutErr)
 	}
 	resolved, fromRemote, err := repoRecordForCheckout(ctx, repo, jobGitClient(primary, runner))
 	if err != nil {
