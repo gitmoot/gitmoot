@@ -94,7 +94,10 @@ const directiveSweepCeiling = 200
 
 type OrgDirectiveObligation struct {
 	WorkflowNote
-	AckedAt                string
+	AckedAt string
+	// Delivery markers can be journal-only. Use the same receipt projection
+	// as the pre-206 sweep to avoid reopening that cohort on upgrade.
+	LegacyReceipt          bool
 	NudgeCount             int
 	LastNudgedAt           string
 	DoneTTLOverrideSeconds int64
@@ -550,6 +553,23 @@ UPDATE workflow_notes SET workflow_id = workflow_id WHERE id = ?`, directiveID)
 	return true, nil
 }
 
+// orgDirectiveAckMarkerPrefix is the shared prefix for directive ack markers in
+// internal/db (internal/workflow imports internal/db, so db keeps its own single
+// source of truth matching workflow.FormatOrgDirectiveAckNote).
+const orgDirectiveAckMarkerPrefix = "[org:directive-ack id="
+
+func orgDirectiveReceiptPrefix(kind string, directiveID int64) string {
+	return fmt.Sprintf("[org:directive-%s id=%d ", kind, directiveID)
+}
+
+func orgDirectiveAckMarker(directiveID int64, by string) string {
+	return fmt.Sprintf("%s%d by=%s]", orgDirectiveAckMarkerPrefix, directiveID, by)
+}
+
+func orgDirectiveAckMarkerSQLExpr(idExpr, byExpr string) string {
+	return `'` + orgDirectiveAckMarkerPrefix + `' || ` + idExpr + ` || ' by=' || ` + byExpr + ` || ']'`
+}
+
 func orgDirectiveTargetRole(body string) string {
 	kind, attrs, _ := inboxNoteHeader(body)
 	if kind != "directive" {
@@ -562,7 +582,7 @@ func isExactOrgDirectiveRecipientAck(body, author string, directiveID int64, tar
 	if targetRole == "" || author == "" || author != targetRole {
 		return false
 	}
-	return body == fmt.Sprintf("[org:directive-ack id=%d by=%s]", directiveID, targetRole)
+	return body == orgDirectiveAckMarker(directiveID, targetRole)
 }
 
 func orgDirectiveRecipientAckExistsTx(
@@ -575,7 +595,7 @@ func orgDirectiveRecipientAckExistsTx(
 	if targetRole == "" {
 		return false, nil
 	}
-	exactBody := fmt.Sprintf("[org:directive-ack id=%d by=%s]", directiveID, targetRole)
+	exactBody := orgDirectiveAckMarker(directiveID, targetRole)
 	var exists bool
 	err := tx.QueryRowContext(ctx, `
 SELECT EXISTS(
@@ -592,7 +612,7 @@ func orgDirectiveReceiptExistsTx(
 	directiveID int64,
 	kind string,
 ) (bool, error) {
-	prefix := fmt.Sprintf("[org:directive-%s id=%d ", kind, directiveID)
+	prefix := orgDirectiveReceiptPrefix(kind, directiveID)
 	var exists bool
 	err := tx.QueryRowContext(ctx, `
 SELECT EXISTS(
@@ -602,50 +622,48 @@ SELECT EXISTS(
 	return exists, err
 }
 
+// FindOrgDirectiveRecipientAck returns the workflow_notes row ID of the
+// directive's recipient acknowledgment receipt (author equals the directive's
+// addressed target and exact ack marker body), or sql.ErrNoRows if none exists.
+func (s *Store) FindOrgDirectiveRecipientAck(
+	ctx context.Context,
+	workflowID string,
+	directiveID int64,
+) (int64, error) {
+	var directiveBody string
+	err := s.db.QueryRowContext(ctx, `
+SELECT body FROM workflow_notes
+WHERE id = ? AND workflow_id = ?`, directiveID, workflowID).Scan(&directiveBody)
+	if err != nil {
+		return 0, err
+	}
+	targetRole := orgDirectiveTargetRole(directiveBody)
+	if targetRole == "" {
+		return 0, sql.ErrNoRows
+	}
+	exactBody := orgDirectiveAckMarker(directiveID, targetRole)
+	var id int64
+	err = s.db.QueryRowContext(ctx, `
+SELECT id FROM workflow_notes
+WHERE workflow_id = ? AND lower(trim(author)) = ? AND body = ?
+ORDER BY id ASC
+LIMIT 1`, workflowID, targetRole, exactBody).Scan(&id)
+	if err != nil {
+		return 0, err
+	}
+	return id, nil
+}
+
 // FindOrgDirectiveReceipt returns the first recorded receipt matching any of
 // kinds in order, along with its workflow_notes row ID, or sql.ErrNoRows.
-// The synthetic kind "recipient-ack" matches only a recipient receipt
-// (author equals the directive's addressed target and exact ack marker body).
 func (s *Store) FindOrgDirectiveReceipt(
 	ctx context.Context,
 	workflowID string,
 	directiveID int64,
 	kinds []string,
 ) (kind string, noteID int64, err error) {
-	var targetRole string
-	targetLoaded := false
 	for _, candidate := range kinds {
-		if candidate == "recipient-ack" {
-			if !targetLoaded {
-				var directiveBody string
-				err := s.db.QueryRowContext(ctx, `
-SELECT body FROM workflow_notes
-WHERE id = ? AND workflow_id = ?`, directiveID, workflowID).Scan(&directiveBody)
-				if err != nil && !errors.Is(err, sql.ErrNoRows) {
-					return "", 0, err
-				}
-				targetRole = orgDirectiveTargetRole(directiveBody)
-				targetLoaded = true
-			}
-			if targetRole == "" {
-				continue
-			}
-			exactBody := fmt.Sprintf("[org:directive-ack id=%d by=%s]", directiveID, targetRole)
-			var id int64
-			err := s.db.QueryRowContext(ctx, `
-SELECT id FROM workflow_notes
-WHERE workflow_id = ? AND lower(trim(author)) = ? AND body = ?
-ORDER BY id ASC
-LIMIT 1`, workflowID, targetRole, exactBody).Scan(&id)
-			if err == nil {
-				return "recipient-ack", id, nil
-			}
-			if !errors.Is(err, sql.ErrNoRows) {
-				return "", 0, err
-			}
-			continue
-		}
-		prefix := fmt.Sprintf("[org:directive-%s id=%d ", candidate, directiveID)
+		prefix := orgDirectiveReceiptPrefix(candidate, directiveID)
 		var id int64
 		err := s.db.QueryRowContext(ctx, `
 SELECT id FROM workflow_notes
@@ -1252,7 +1270,7 @@ WHERE substr(d.body, 1, length('[org:directive ')) = '[org:directive '
 				AND instr(substr(d.body, length('[org:directive to=') + 1), ' ') > 1
 				AND lower(trim(r.author)) = lower(substr(d.body, length('[org:directive to=') + 1,
 					instr(substr(d.body, length('[org:directive to=') + 1), ' ') - 1))
-				AND r.body = '[org:directive-ack id=' || d.id || ' by=' || lower(trim(r.author)) || ']'
+				AND r.body = `+orgDirectiveAckMarkerSQLExpr("d.id", "lower(trim(r.author))")+`
 			)
 			OR substr(r.body, 1, length('[org:directive-delivered id=' || d.id || ' ')) = '[org:directive-delivered id=' || d.id || ' '
 			OR substr(r.body, 1, length('[org:directive-cancel id=' || d.id || ' ')) = '[org:directive-cancel id=' || d.id || ' '
@@ -1408,7 +1426,8 @@ WITH ` + directiveTerminalMarkersCTE + `,
 SELECT d.id, d.workflow_id, d.author, d.body, d.repo, d.created_at,
 	d.directive_nudge_count, d.directive_last_nudged_at, d.directive_done_ttl_seconds,
 	d.directive_done_nudge_count, d.directive_exhausted_at, d.directive_sender_notified_at,
-	COALESCE(a.acked_at, '')
+	COALESCE(a.acked_at, ''),
+	COALESCE(unixepoch(a.acked_at) < (SELECT unixepoch(applied_at) FROM schema_migrations WHERE version=206), 0)
 FROM workflow_notes d
 LEFT JOIN acks a ON a.wid = d.workflow_id AND a.target = CAST(d.id AS TEXT)
 WHERE substr(d.body, 1, length('[org:directive ')) = '[org:directive '
@@ -1458,7 +1477,7 @@ func (s *Store) ListOpenOrgDirectiveObligations(ctx context.Context, limit int) 
 			&item.ID, &item.WorkflowID, &item.Author, &item.Body, &item.Repo,
 			&item.CreatedAt, &item.NudgeCount,
 			&item.LastNudgedAt, &item.DoneTTLOverrideSeconds,
-			&item.DoneNudgeCount, &item.ExhaustedAt, &item.SenderNotifiedAt, &item.AckedAt,
+			&item.DoneNudgeCount, &item.ExhaustedAt, &item.SenderNotifiedAt, &item.AckedAt, &item.LegacyReceipt,
 		); err != nil {
 			return nil, err
 		}

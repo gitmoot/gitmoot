@@ -91,6 +91,14 @@ func (s *Store) UpdateHandoff(ctx context.Context, id int64, by, action, text st
 	if err != nil {
 		return Message{}, err
 	}
+	// Only a deferred *acceptance* escalation is superseded by a late
+	// acceptance. Never restart an exhausted completion ladder.
+	if action == "accept" && root.Kind == "directive" {
+		if _, err := tx.ExecContext(ctx, `UPDATE workflow_notes SET directive_exhausted_at='' WHERE id=? AND directive_exhausted_at!='' AND EXISTS
+		(SELECT 1 FROM messages WHERE thread_id=? AND kind='handoff_request' AND sender='@system')`, id, id); err != nil {
+			return Message{}, err
+		}
+	}
 	if action == "accept" || action == "cancel" || action == "done" || action == "blocked" || action == "refused" {
 		if _, err := tx.ExecContext(ctx, `UPDATE wake_outbox SET state='superseded',last_error='handoff response recorded before notification',
 			finished_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
@@ -120,7 +128,7 @@ type HandoffClock struct {
 	ID, LastID                                     int64
 	Kind, Sender, Recipient, WorkflowID, CreatedAt string
 	AcceptedAt, UpdatedAt, Until, LastPing         string
-	Blocked, Refused                               bool
+	Blocked, Refused, Outstanding                  bool
 	Pings, ProgressPings                           int
 }
 
@@ -128,7 +136,9 @@ type HandoffClock struct {
 // Read only typed state and dates, not the content of progress reports.
 const handoffClockSQL = `SELECT root.id,root.kind,root.sender,root.recipient,n.workflow_id,n.created_at,
 	m.id,m.kind,m.sender,m.recipient,r.created_at,
-	CASE WHEN m.kind IN ('handoff_wait','handoff_update','handoff_blocked','handoff_request','handoff_check') THEN m.source_payload ELSE '' END
+	CASE WHEN m.kind IN ('handoff_wait','handoff_update','handoff_blocked','handoff_request','handoff_check') THEN m.source_payload ELSE '' END,
+	CASE WHEN m.kind IN ('handoff_request','handoff_check') THEN EXISTS(SELECT 1 FROM wake_outbox w
+	 WHERE w.source_kind=m.source_kind AND w.source_id=m.source_id AND w.target_role=m.recipient AND w.state IN ('pending','attempted')) ELSE 0 END
 	FROM messages root JOIN workflow_notes n ON n.id=root.id JOIN messages m ON m.thread_id=root.id JOIN workflow_notes r ON r.id=m.id
 	WHERE root.thread_id=root.id AND root.historical=0 AND root.sender!='@system' AND root.recipient!='@system' AND root.sender!=root.recipient AND `
 
@@ -146,7 +156,8 @@ func handoffClocks(ctx context.Context, q interface {
 	for rows.Next() {
 		var base HandoffClock
 		var kind, sender, recipient, at, payload string
-		if err := rows.Scan(&base.ID, &base.Kind, &base.Sender, &base.Recipient, &base.WorkflowID, &base.CreatedAt, &base.LastID, &kind, &sender, &recipient, &at, &payload); err != nil {
+		var pending bool
+		if err := rows.Scan(&base.ID, &base.Kind, &base.Sender, &base.Recipient, &base.WorkflowID, &base.CreatedAt, &base.LastID, &kind, &sender, &recipient, &at, &payload, &pending); err != nil {
 			return nil, err
 		}
 		if h.ID != base.ID {
@@ -156,6 +167,7 @@ func handoffClocks(ctx context.Context, q interface {
 			h, closed = base, false
 		}
 		h.LastID = base.LastID
+		h.Outstanding = h.Outstanding || pending
 		switch {
 		case kind == "handoff_done" || kind == "handoff_cancel":
 			closed = true
@@ -215,17 +227,9 @@ func (s *Store) DirectiveHandoffs(ctx context.Context, items []OrgDirectiveOblig
 	return out, nil
 }
 
-// QueueHandoffFollowup serializes with replies, replacements and other
-// sweepers. A busy seat keeps at most one pending reminder for this thread.
-func (s *Store) QueueHandoffFollowup(ctx context.Context, h HandoffClock, now time.Time, maxNudges int, senderNotice string) (bool, error) {
-	if h.Blocked || h.Refused || maxNudges <= 0 {
-		return false, nil
-	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return false, err
-	}
-	defer tx.Rollback()
+// A reminder or an escalation must still match the whole clock after
+// acquiring the writer lock, including any pending delivery and late reply.
+func lockCurrentHandoff(ctx context.Context, tx *sql.Tx, h HandoffClock) (bool, error) {
 	if err := lockHandoff(ctx, tx, h.ID); err != nil {
 		return false, err
 	}
@@ -243,9 +247,41 @@ func (s *Store) QueueHandoffFollowup(ctx context.Context, h HandoffClock, now ti
 			}
 		}
 	}
-	var outstanding bool
-	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM messages m JOIN wake_outbox w ON w.source_kind=m.source_kind AND w.source_id=m.source_id AND w.target_role=m.recipient
-	 WHERE m.thread_id=? AND m.kind IN ('handoff_request','handoff_check') AND w.state IN ('pending','attempted'))`, h.ID).Scan(&outstanding); err != nil || outstanding {
+	return true, nil
+}
+
+// ExhaustDeferredDirective ends a phase once without claiming that the
+// recipient saw any reminder. Keep its one pending delivery for a safe turn.
+func (s *Store) ExhaustDeferredDirective(ctx context.Context, h HandoffClock, now time.Time) (bool, error) {
+	if h.Kind != "directive" || !h.Outstanding || h.Refused || h.Blocked {
+		return false, nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	if current, err := lockCurrentHandoff(ctx, tx, h); err != nil || !current {
+		return false, err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE workflow_notes SET directive_exhausted_at=? WHERE id=?`, now.UTC().Format(time.RFC3339Nano), h.ID); err != nil {
+		return false, err
+	}
+	return true, tx.Commit()
+}
+
+// QueueHandoffFollowup serializes with replies, replacements and other
+// sweepers. A busy seat keeps at most one pending reminder for this thread.
+func (s *Store) QueueHandoffFollowup(ctx context.Context, h HandoffClock, now time.Time, maxNudges int, senderNotice string) (bool, error) {
+	if h.Blocked || h.Refused || h.Outstanding || maxNudges <= 0 {
+		return false, nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	if current, err := lockCurrentHandoff(ctx, tx, h); err != nil || !current {
 		return false, err
 	}
 	kind, body := "handoff_check", fmt.Sprintf("Any progress, blocker or agreed wait on %s %d? Update the original thread with gitmoot message handoff update %d TEXT.", h.Kind, h.ID, h.ID)
@@ -299,16 +335,11 @@ func retireHandoffPingTx(ctx context.Context, tx *sql.Tx, m Message) error {
 	return err
 }
 
-// CheckHandoffBatch runs after claim and binding resolution, immediately before
-// runtime admission. Discard changed threads and return unaffected ones to the
-// queue rather than send a stale coalesced preview or lose another reminder.
-func (s *Store) CheckHandoffBatch(ctx context.Context, ids []int64, role string) (bool, error) {
-	var stale, keep []int64
-	for _, id := range ids {
-		var live bool
-		err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM wake_outbox w JOIN messages p ON p.id=CAST(w.source_id AS INTEGER)
+// liveHandoffReminderSQL is shared by local, turn-hook and hub claims.
+// The caller binds the outbox row w and its role and delivery state.
+const liveHandoffReminderSQL = `EXISTS(SELECT 1 FROM messages p
 		 JOIN messages root ON root.id=p.thread_id JOIN workflow_notes n ON n.id=root.id
-		 WHERE w.id=? AND w.state='attempted' AND w.target_role=? AND w.source_kind='workflow_note'
+		 WHERE p.id=CAST(w.source_id AS INTEGER) AND w.source_kind='workflow_note'
 		 AND p.recipient=w.target_role AND p.sender='@system' AND p.kind IN ('handoff_check','handoff_request')
 		 AND root.recipient=p.recipient AND root.kind IN ('directive','handoff') AND root.historical=0
 		 AND n.directive_parked_at='' AND NOT EXISTS (SELECT 1 FROM org_role_archived WHERE role=root.recipient)
@@ -317,7 +348,16 @@ func (s *Store) CheckHandoffBatch(ctx context.Context, ids []int64, role string)
 		 AND (a.sender=root.recipient OR a.kind IN ('directive_receipt','handoff_cancel','handoff_request','handoff_check'))
 		 AND NOT (a.kind='directive_receipt' AND a.body LIKE '[org:directive-ack %'))
 		 AND (root.kind!='directive' OR NOT EXISTS (SELECT 1 FROM workflow_notes r WHERE r.workflow_id=n.workflow_id AND
-		 (r.body LIKE '[org:directive-done id='||root.id||' %' OR r.body LIKE '[org:directive-cancel id='||root.id||' %'))))`, id, role).Scan(&live)
+		 (r.body LIKE '[org:directive-done id='||root.id||' %' OR r.body LIKE '[org:directive-cancel id='||root.id||' %'))))`
+
+// CheckHandoffBatch runs after claim and binding resolution, immediately before
+// runtime admission. Discard changed threads and return unaffected ones to the
+// queue rather than send a stale coalesced preview or lose another reminder.
+func (s *Store) CheckHandoffBatch(ctx context.Context, ids []int64, role string) (bool, error) {
+	var stale, keep []int64
+	for _, id := range ids {
+		var live bool
+		err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM wake_outbox w WHERE w.id=? AND w.state='attempted' AND w.target_role=? AND `+liveHandoffReminderSQL+`)`, id, role).Scan(&live)
 		if err != nil {
 			return false, err
 		}

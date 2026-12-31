@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/gitmoot/gitmoot/internal/db"
+	"github.com/gitmoot/gitmoot/internal/events"
 	"github.com/gitmoot/gitmoot/internal/org"
 	"github.com/gitmoot/gitmoot/internal/workflow"
 )
@@ -354,6 +355,94 @@ func TestHandoffRefusalAndBlockAreNotAcceptance(t *testing.T) {
 			if response == "refused" && err == nil || response == "blocked" && (err != nil || a.Lifecycle != "accepted") {
 				t.Fatalf("%s after %s: %+v %v", kind, response, a, err)
 			}
+		}
+	}
+}
+
+func TestHandoffDeferredEscalationReleasesCampaign(t *testing.T) {
+	for _, accepted := range []bool{false, true} {
+		t.Run(fmt.Sprintf("accepted=%t", accepted), func(t *testing.T) {
+			ctx := t.Context()
+			home := t.TempDir()
+			cfg := writeDirectiveTTLConfig(t, home, "supervisor", time.Hour, time.Hour, 2)
+			s := openDirectiveTTLStore(t, home)
+			defer s.Close()
+			send := func(accept bool) int64 {
+				root, _, err := s.InsertReplacingOrgDirective(ctx, db.WorkflowNote{Author: "sender", Body: workflow.FormatOrgDirectiveNote("sender", "worker", "", "check"), AddressedTarget: "worker", AddressedWakeKind: db.WakeOutboxKindDirective}, nil, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if accept {
+					if _, err := s.UpdateHandoff(ctx, root.ID, "worker", "accept", "", time.Time{}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				return root.ID
+			}
+			first, second := send(accepted), send(true)
+			sink := &recordingSink{}
+			now := time.Now().UTC()
+			sweepDirectives(t, s, sink, cfg, now.Add(61*time.Minute))
+			sweepDirectives(t, s, sink, cfg, now.Add(130*time.Minute))
+			handoffMail(t, s, first, 1)
+			handoffMail(t, s, second, 0)
+			if len(sink.byType(events.EventJobNeedsAttention)) != 0 {
+				t.Fatal("premature escalation")
+			}
+			for range 2 {
+				sweepDirectives(t, s, sink, cfg, now.Add(181*time.Minute))
+			}
+			if got := sink.byType(events.EventJobNeedsAttention); len(got) != 1 || got[0].WakeTargetRole != "supervisor" {
+				t.Fatalf("want one escalation to supervisor: %+v", got)
+			}
+			handoffMail(t, s, first, 1)
+			handoffMail(t, s, second, 1)
+			if !accepted {
+				if _, err := s.UpdateHandoff(ctx, first, "worker", "accept", "", time.Time{}); err != nil {
+					t.Fatal(err)
+				}
+				sweepDirectives(t, s, sink, cfg, now.Add(182*time.Minute))
+				handoffMail(t, s, first, 2)
+			}
+		})
+	}
+}
+
+func TestHandoffNoRetroactiveAcceptanceDemands(t *testing.T) {
+	ctx := t.Context()
+	home := t.TempDir()
+	cfg := writeDirectiveTTLConfig(t, home, "supervisor", time.Minute, time.Hour, 2)
+	s := openDirectiveTTLStore(t, home)
+	defer s.Close()
+	sink := &recordingSink{}
+	now := time.Now().UTC()
+	for _, kind := range []string{"ack", "delivered"} {
+		d, _, err := s.InsertReplacingOrgDirective(ctx, db.WorkflowNote{Author: "sender", Body: workflow.FormatOrgDirectiveNote("sender", "worker", "", "old"), AddressedTarget: "worker", AddressedWakeKind: db.WakeOutboxKindDirective}, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body := workflow.FormatOrgDirectiveAckNote(d.ID, "worker")
+		if kind == "delivered" {
+			body = workflow.FormatOrgDirectiveDeliveredNote(d.ID, "worker")
+		}
+		if ok, err := s.InsertOrgDirectiveReceipt(ctx, db.WorkflowNote{Author: "worker", Body: body}, d.ID, kind); err != nil || !ok {
+			t.Fatalf("%s: %v %v", kind, ok, err)
+		}
+		if err := s.ExecForTest(ctx, `UPDATE workflow_notes SET created_at='2024-01-02 00:00:00' WHERE id=? OR body=?`, d.ID, body); err != nil {
+			t.Fatal(err)
+		}
+		sweepDirectives(t, s, sink, cfg, now.Add(24*time.Hour))
+		handoffMail(t, s, d.ID, 0)
+		if m, err := s.GetMessage(ctx, d.ID, "worker"); err != nil || m.Lifecycle == "accepted" {
+			t.Fatalf("implied ownership: %+v %v", m, err)
+		}
+		if _, err := s.UpdateHandoff(ctx, d.ID, "worker", "accept", "", time.Time{}); err != nil {
+			t.Fatal(err)
+		}
+		sweepDirectives(t, s, sink, cfg, now.Add(2*time.Hour))
+		handoffMail(t, s, d.ID, 1)
+		if _, err := s.InsertOrgDirectiveReceipt(ctx, db.WorkflowNote{Author: "worker", Body: workflow.FormatOrgDirectiveDoneNote(d.ID, "worker")}, d.ID, "done"); err != nil {
+			t.Fatal(err)
 		}
 	}
 }

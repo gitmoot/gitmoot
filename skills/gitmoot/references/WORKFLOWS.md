@@ -866,7 +866,10 @@ is not itself a directive.
 
 For an authorized assignment addressed to you, take ownership with `gitmoot
 message handoff accept ID` and start if pending. `message directive ack ID`
-only records receipt, even when sent by the target. If accepted, continue only
+only records receipt, even when sent by the target. After upgrade, older
+acknowledged or delivered assignments without explicit acceptance show as
+pending, but do not trigger retroactive acceptance demands. Explicitly accept
+ongoing work to start progress tracking. If accepted, continue only
 the unfinished part; do not acknowledge again or dispatch a duplicate.
 Delivery and acknowledgment are not progress. Reply with evidence such as
 a pull request or a check result. If you cannot act, tell the sender promptly
@@ -892,14 +895,17 @@ When progress is overdue:
    target is working. A sender at the top of the org, without a parent role,
    gets none.
 2. The target gets a follow-up in the original thread and inbox, never a new
-   assignment. Notifications batch together and wait for an idle local runtime;
-   a response before delivery retires the reminder. Check `gitmoot message inbox` and `gitmoot message
+   assignment. Notifications batch together and wait for an idle runtime or
+   the next eligible turn boundary on hook-only clients. A response before
+   delivery retires the reminder. Check `gitmoot message inbox` and `gitmoot message
    show ID --thread`. Both acceptance and progress reminders are bounded
    separately by `[org].directive_max_nudges`, at most one per interval.
-3. After the last reminder, the sender's parent is told. The directive stays open.
+3. After the last reminder, the sender's parent is told. If a reminder
+   cannot be delivered, it stays queued without interrupting the recipient.
+   After `directive_max_nudges + 1` intervals without progress, the parent is
+   told once and later assignments can proceed. The directive stays open.
 
 With `directive_max_nudges = 1` all three come together.
-
 A receipt proves delivery, not progress, and the notice does not show that
 nothing was done. Look for evidence or a blocker first (`gitmoot message show
 ID`, the branch, the pull request, replies), then ask the target. Finished work

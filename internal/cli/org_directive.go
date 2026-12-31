@@ -332,6 +332,7 @@ func runOrgDirectiveReceipt(kind string, args []string, stdout, stderr io.Writer
 	var inserted bool
 	var standingKind string
 	var standingNoteID int64
+	var standingRecipientAck bool
 	if err := withStore(*home, func(store *db.Store) error {
 		ctx := context.Background()
 		target, err := store.GetWorkflowNote(ctx, directiveID)
@@ -393,16 +394,29 @@ func runOrgDirectiveReceipt(kind string, args []string, stdout, stderr io.Writer
 		}
 		if !inserted {
 			// The own kind first: repeating a receipt is not an error, even
-			// when a later one of another kind stands beside it. For recipient
-			// ack, look up the recipient receipt ("recipient-ack") rather than
-			// any ancestor/supervisor ack so a cancelled directive is reported
-			// as cancelled rather than masked by an ancestor receipt (#3516).
+			// when a later one of another kind stands beside it. For ack,
+			// check for an explicit recipient receipt first; for recipient
+			// ack, do not fall back to a generic ancestor/supervisor ack so a
+			// cancelled directive is reported as cancelled rather than masked
+			// by an ancestor receipt (#3516).
+			if kind == "ack" {
+				id, err := store.FindOrgDirectiveRecipientAck(ctx, target.WorkflowID, directiveID)
+				if err == nil {
+					standingKind = "ack"
+					standingNoteID = id
+					standingRecipientAck = true
+					return nil
+				}
+				if !errors.Is(err, sql.ErrNoRows) {
+					return fmt.Errorf("find the receipt that stands: %w", err)
+				}
+			}
 			var lookupKinds []string
 			switch {
 			case kind == "ack" && by == to:
-				lookupKinds = []string{"recipient-ack", "done", "cancel"}
+				lookupKinds = []string{"done", "cancel"}
 			case kind == "ack":
-				lookupKinds = []string{"recipient-ack", "ack", "done", "cancel"}
+				lookupKinds = []string{"ack", "done", "cancel"}
 			default:
 				lookupKinds = []string{kind, "done", "cancel"}
 			}
@@ -418,7 +432,7 @@ func runOrgDirectiveReceipt(kind string, args []string, stdout, stderr io.Writer
 	}
 	// A done directive needs no ack anymore, so a late ack is not an error.
 	lateAck := kind == "ack" && standingKind == "done"
-	alreadyRecorded := standingKind == kind || (kind == "ack" && standingKind == "recipient-ack")
+	alreadyRecorded := standingKind == kind
 	if !inserted && !alreadyRecorded && !lateAck {
 		fmt.Fprintf(stderr, "message directive %s: directive %d already has a %s receipt (entry %d); no %s receipt recorded\n", kind, directiveID, standingKind, standingNoteID, kind)
 		return 1
@@ -428,7 +442,7 @@ func runOrgDirectiveReceipt(kind string, args []string, stdout, stderr io.Writer
 	}
 	if !inserted {
 		switch {
-		case kind == "ack" && standingKind == "recipient-ack":
+		case kind == "ack" && standingRecipientAck:
 			fmt.Fprintf(stdout, "directive %d already has a recipient ack receipt (entry %d); no new ack receipt recorded\n", directiveID, standingNoteID)
 		case kind == "ack" && standingKind == "ack":
 			fmt.Fprintf(stdout, "directive %d already has a supervisor ack receipt (entry %d); no new ack receipt recorded\n", directiveID, standingNoteID)

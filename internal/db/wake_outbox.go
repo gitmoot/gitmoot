@@ -595,7 +595,7 @@ func directiveMarkerExists(id string, kinds ...string) string {
 		exact := `substr(r.body, 1, length(` + prefix + `)) = ` + prefix
 		if kind == "ack" {
 			// A supervisor's receipt proves nothing about the destination.
-			exact += ` AND r.author=wake_outbox.target_role AND r.body=` + prefix + ` || 'by=' || wake_outbox.target_role || ']'`
+			exact += ` AND r.author=wake_outbox.target_role AND r.body=` + orgDirectiveAckMarkerSQLExpr(id, "wake_outbox.target_role")
 		}
 		indexed := directiveNoteScan(id, `substr(r.body, 1, 64) >= `+prefix+
 			` AND substr(r.body, 1, 64) < `+upper+` AND `+exact)

@@ -9,12 +9,14 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/gitmoot/gitmoot/internal/cockpit"
 	"github.com/gitmoot/gitmoot/internal/config"
 	"github.com/gitmoot/gitmoot/internal/hubclient"
+	"github.com/gitmoot/gitmoot/internal/org"
 )
 
 // clientNotifier is the part of the cockpit the omp delivery loop uses.
@@ -25,8 +27,13 @@ type clientNotifier interface {
 	AgentNotify(ctx context.Context, target cockpit.NotificationTarget, notice cockpit.Notification) (delivered bool, uncertain bool, err error)
 }
 
+type clientIdleChecker interface {
+	AgentIdle(ctx context.Context, binding string) bool
+}
+
 const (
-	clientDeliverNotifyTimeout = 15 * time.Second
+	clientDeliverNotifyTimeout    = 15 * time.Second
+	clientDeliverIdleProbeTimeout = 5 * time.Second
 	// clientDeliverMaxInterval keeps a delivery loop asking often enough that
 	// the hub does not report the machine as silent (hubMailStallAfter).
 	clientDeliverMaxInterval = hubMailStallAfter / 3
@@ -119,16 +126,50 @@ func printClientUsage(w io.Writer) {
 // pushing a day-old backlog into its agent as new work (#2725).
 const defaultClientMaxAge = 24 * time.Hour
 
+// clientAgentIdle reports whether the local omp agent is verified idle and not
+// hibernated. Any probe error, missing target or non-idle state fails closed
+// (false), so handoff reminders are claimed only at verified idle boundaries.
+func clientAgentIdle(ctx context.Context, notifier clientNotifier, role, agent string) bool {
+	if strings.TrimSpace(agent) == "" {
+		return false
+	}
+	binding := "agent:" + agent
+	if checker, ok := notifier.(clientIdleChecker); ok {
+		return checker.AgentIdle(ctx, binding)
+	}
+	target, found := notifier.ResolveNotificationTarget(ctx, binding)
+	if !found || target.Hibernated {
+		return false
+	}
+	probeRole := strings.TrimSpace(role)
+	if probeRole == "" {
+		probeRole = "client"
+	}
+	provider := newOrgProvider([]config.OrgRole{{Name: probeRole, Pane: binding}})
+	if provider == nil {
+		return false
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, clientDeliverIdleProbeTimeout)
+	defer cancel()
+	snapshot, err := provider.Snapshot(probeCtx)
+	if err != nil {
+		return false
+	}
+	state, ok := snapshot.States[probeRole]
+	return ok && state.State == org.StateIdle
+}
+
 // clientDeliverOnce claims the role's pending mail and reports each outcome.
 // Mail that waited longer than maxAge is retired on the hub instead.
 func clientDeliverOnce(ctx context.Context, client *hubclient.Client, notifier clientNotifier, cfg config.ClientConfig, maxAge time.Duration, stdout io.Writer) error {
 	role := hubClientRole(cfg, "")
+	idle := clientAgentIdle(ctx, notifier, role, cfg.Agent)
 	var claim struct {
 		Claimed []hubOMPClaimed `json:"claimed"`
 		Retired int64           `json:"retired"`
 	}
 	if err := client.Do(ctx, http.MethodPost, "/v1/notifications/omp/claim", role,
-		map[string]int64{"max_age_seconds": int64(maxAge / time.Second)}, &claim); err != nil {
+		hubOMPClaimRequest{MaxAgeSeconds: int64(maxAge / time.Second), Idle: idle}, &claim); err != nil {
 		return err
 	}
 	if claim.Retired > 0 {
@@ -156,6 +197,12 @@ func clientDeliverOnce(ctx context.Context, client *hubclient.Client, notifier c
 	}
 	var firstErr error
 	for _, item := range claim.Claimed {
+		if item.Notification.IdleOnly && target.Hibernated {
+			if err := finish(item, "deferred", "busy (hibernated)"); err != nil && firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
 		// On a hibernated target, AgentNotify runs a bounded (5 s) pane wake
 		// before deferring; clientDeliverNotifyTimeout covers that wait.
 		notifyCtx, cancel := context.WithTimeout(ctx, clientDeliverNotifyTimeout)

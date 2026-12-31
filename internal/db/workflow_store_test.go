@@ -1290,8 +1290,11 @@ WHERE source_kind = ? AND source_id = ? AND target_role = 'worker'`,
 	if err != nil || inserted {
 		t.Fatalf("delivered after cancel = (%v, %v), want (false, nil)", inserted, err)
 	}
-	standingKind, _, err := store.FindOrgDirectiveReceipt(ctx, d2.WorkflowID, d2.ID, []string{"recipient-ack", "done", "cancel"})
+	if _, err := store.FindOrgDirectiveRecipientAck(ctx, d2.WorkflowID, d2.ID); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("FindOrgDirectiveRecipientAck after ancestor ack + cancel err = %v, want sql.ErrNoRows", err)
+	}
+	standingKind, _, err := store.FindOrgDirectiveReceipt(ctx, d2.WorkflowID, d2.ID, []string{"done", "cancel"})
 	if err != nil || standingKind != "cancel" {
-		t.Fatalf("FindOrgDirectiveReceipt(recipient-ack,done,cancel) = (%q, %v), want cancel", standingKind, err)
+		t.Fatalf("FindOrgDirectiveReceipt(done,cancel) = (%q, %v), want cancel", standingKind, err)
 	}
 }

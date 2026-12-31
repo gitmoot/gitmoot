@@ -22,6 +22,15 @@ import (
 // omp-client:<machine>.
 const hubOMPReceiptPrefix = "omp-client:"
 
+// hubOMPClaimRequest is the JSON body of POST /v1/notifications/omp/claim.
+// Idle is true only when the remote client verified its local omp agent is
+// idle; busy or older blind clients omit it and do not receive handoff
+// follow-up reminders.
+type hubOMPClaimRequest struct {
+	MaxAgeSeconds int64 `json:"max_age_seconds"`
+	Idle          bool  `json:"idle,omitempty"`
+}
+
 // hubOMPClaimed is one claimed row as the client receives it. Attempt names
 // this delivery attempt; finish must echo it, so an outcome from an older
 // attempt can never change a newer one.
@@ -112,10 +121,10 @@ func registerHubOMPEndpoints(handle func(string, hubHandler), store *db.Store) {
 	handle("POST /v1/notifications/omp/claim", func(ctx context.Context, caller hub.Caller, org config.OrgConfig, r *http.Request) (int, any, error) {
 		// max_age_seconds > 0 retires mail that has waited longer than that
 		// instead of delivering it as new work (#2725); a client that sends
-		// none (0) gets every waiting notification, as before.
-		var input struct {
-			MaxAgeSeconds int64 `json:"max_age_seconds"`
-		}
+		// none (0) gets every waiting notification, as before. idle=true opts
+		// into handoff follow-up reminders only when the remote omp agent is
+		// idle; busy or older blind clients leave idle=false.
+		var input hubOMPClaimRequest
 		if err := decodeHubBody(r, &input); err != nil {
 			return http.StatusBadRequest, nil, err
 		}
@@ -131,7 +140,7 @@ func registerHubOMPEndpoints(handle func(string, hubHandler), store *db.Store) {
 		// A remote omp seat's claim is its wake, so routine mail to a
 		// coordinator waits here exactly as the daemon holds it (#3239).
 		routine := newRoutineWakePolicy(org, caller.Role)
-		candidates, more, err := eligibleInboxRows(ctx, store, caller.Role, false, routine, now, &warnings)
+		candidates, more, err := eligibleInboxRows(ctx, store, caller.Role, false, input.Idle, routine, now, &warnings)
 		if err != nil {
 			return http.StatusInternalServerError, nil, fmt.Errorf("list pending notifications: %w", err)
 		}
@@ -166,8 +175,12 @@ func registerHubOMPEndpoints(handle func(string, hubHandler), store *db.Store) {
 				}
 			}
 			inboxWakeDetail(members, &event)
+			notice := eventRuleNotification(batch[0].rule, event)
+			if event.Cause == "handoff_followup" {
+				notice.IdleOnly = true
+			}
 			claimed[index] = hubOMPClaimed{ID: members[0].ID, Attempt: attempt, MessageID: members[0].MessageID,
-				Notification: eventRuleNotification(batch[0].rule, event)}
+				Notification: notice}
 			rows[index] = members[0]
 		}
 		// All or nothing: a row taken meanwhile by the daemon or another
@@ -179,8 +192,28 @@ func registerHubOMPEndpoints(handle func(string, hubHandler), store *db.Store) {
 		if !won {
 			return http.StatusOK, map[string]any{"claimed": []hubOMPClaimed{}, "retired": retired, "more": true, "warnings": hubWarnings(warnings)}, nil
 		}
-		inFlight.put(rows)
-		return http.StatusOK, map[string]any{"claimed": claimed, "retired": retired, "more": more, "warnings": hubWarnings(warnings)}, nil
+		// Revalidate claimed handoff reminder batches after claim so a response,
+		// park, close or archive racing the claim never reaches the remote seat.
+		liveClaimed := claimed[:0]
+		liveRows := rows[:0]
+		for index, batch := range batches {
+			if handoffReminder(batch[0].row) {
+				current, err := store.CheckHandoffBatch(ctx, ids[index], caller.Role)
+				if err != nil {
+					return http.StatusInternalServerError, nil, fmt.Errorf("revalidate handoff notification %d: %w", ids[index][0], err)
+				}
+				if !current {
+					if len(ids[index]) > 1 {
+						more = true
+					}
+					continue
+				}
+			}
+			liveClaimed = append(liveClaimed, claimed[index])
+			liveRows = append(liveRows, rows[index])
+		}
+		inFlight.put(liveRows)
+		return http.StatusOK, map[string]any{"claimed": liveClaimed, "retired": retired, "more": more, "warnings": hubWarnings(warnings)}, nil
 	})
 	handle("POST /v1/notifications/omp/finish", func(ctx context.Context, caller hub.Caller, _ config.OrgConfig, r *http.Request) (int, any, error) {
 		var input struct {

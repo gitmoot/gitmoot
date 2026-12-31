@@ -104,9 +104,15 @@ func TestClientHomeRefusesLocalOnlyCommands(t *testing.T) {
 
 type fakeClientNotifier struct {
 	found     bool
+	idle      bool
 	delivered bool
 	deferred  string
 	prompts   []string
+	notices   []cockpit.Notification
+}
+
+func (f *fakeClientNotifier) AgentIdle(context.Context, string) bool {
+	return f.idle
 }
 
 func (f *fakeClientNotifier) ResolveNotificationTarget(context.Context, string) (cockpit.NotificationTarget, bool) {
@@ -115,6 +121,7 @@ func (f *fakeClientNotifier) ResolveNotificationTarget(context.Context, string) 
 
 func (f *fakeClientNotifier) AgentNotify(_ context.Context, _ cockpit.NotificationTarget, notice cockpit.Notification) (bool, bool, error) {
 	f.prompts = append(f.prompts, notice.Prompt)
+	f.notices = append(f.notices, notice)
 	if f.deferred != "" {
 		return false, false, &cockpit.NotificationDeferred{Reason: f.deferred}
 	}
@@ -312,5 +319,39 @@ func backdateWake(t *testing.T, home, role string, message int64, age time.Durat
 	}
 	if changed, _ := result.RowsAffected(); changed != 1 {
 		t.Fatalf("backdate message %d: %d rows", message, changed)
+	}
+}
+
+func TestClientDeliverOnceHandoffIdleVsBusy(t *testing.T) {
+	hubHome := messageTestHome(t)
+	_, reminder := queueTestHandoffReminder(t, hubHome, "jarvis", "deimos", "Check remote build.")
+	clientHome, _ := clientTestHome(t, hubHome, "mac", "deimos", "mac-studio")
+	client, cfg, ok, err := hubClientFor(clientHome)
+	if err != nil || !ok {
+		t.Fatalf("hub client: ok=%t %v", ok, err)
+	}
+	defer client.Close()
+	var out bytes.Buffer
+
+	busy := &fakeClientNotifier{found: true, idle: false, delivered: true}
+	if err := clientDeliverOnce(context.Background(), client, busy, cfg, defaultClientMaxAge, &out); err != nil {
+		t.Fatal(err)
+	}
+	if len(busy.prompts) != 0 {
+		t.Fatalf("busy client delivered handoff reminder: %+v", busy.prompts)
+	}
+	if got := turnHookWakeReceipts(t, hubHome, "deimos")[fmt.Sprint(reminder)]; !strings.HasPrefix(got, "pending|") {
+		t.Fatalf("after busy pass: %q, want pending", got)
+	}
+
+	idle := &fakeClientNotifier{found: true, idle: true, delivered: true}
+	if err := clientDeliverOnce(context.Background(), client, idle, cfg, defaultClientMaxAge, &out); err != nil {
+		t.Fatal(err)
+	}
+	if len(idle.notices) != 1 || !idle.notices[0].IdleOnly || !strings.Contains(idle.notices[0].Prompt, fmt.Sprintf("gitmoot message show %d", reminder)) {
+		t.Fatalf("idle client notices = %+v, want 1 IdleOnly notice for %d", idle.notices, reminder)
+	}
+	if got := turnHookWakeReceipts(t, hubHome, "deimos")[fmt.Sprint(reminder)]; got != "delivered|omp-client:mac" {
+		t.Fatalf("after idle delivery: %q", got)
 	}
 }

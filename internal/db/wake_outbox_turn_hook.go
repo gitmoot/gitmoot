@@ -14,6 +14,17 @@ import (
 // last_error, the detail column every delivered row already carries.
 const WakeOutboxTurnHookReceiptPrefix = "turn-hook:"
 
+// turnHookHandoffReminderSQL identifies a wake_outbox row (aliased as w) that
+// carries a handoff follow-up reminder. Those rows must pass
+// liveHandoffReminderSQL at claim time so stale reminders are superseded rather
+// than delivered.
+const turnHookHandoffReminderSQL = `w.source_kind = 'workflow_note' AND EXISTS (
+	SELECT 1 FROM messages p
+	WHERE p.id = CAST(w.source_id AS INTEGER)
+		AND p.recipient = w.target_role
+		AND p.kind IN ('handoff_check', 'handoff_request')
+)`
+
 // HasPendingInboxWakeOutbox reports whether any role has a pending inbox
 // notification, including one re-pended after a deferred attempt. Turn hooks run on every tool call, so this one indexed read lets
 // them skip resolving the acting role when there is nothing to deliver.
@@ -60,9 +71,10 @@ func (s *Store) ClaimWakeOutboxForTurnHook(ctx context.Context, role string, ids
 		args = append(args, id)
 	}
 	rows, err := tx.QueryContext(ctx, `
-UPDATE wake_outbox
+UPDATE wake_outbox AS w
 SET state = 'delivered', coalesced_into = NULL, last_error = ?, finished_at = ?, updated_at = ?
-WHERE state = ? AND target_role = ? AND id IN (`+placeholders+`)
+WHERE w.state = ? AND w.target_role = ? AND w.id IN (`+placeholders+`)
+	AND (NOT (`+turnHookHandoffReminderSQL+`) OR (`+liveHandoffReminderSQL+`))
 RETURNING id`, args...)
 	if err != nil {
 		return nil, err
@@ -81,6 +93,18 @@ RETURNING id`, args...)
 		return nil, err
 	}
 	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	staleArgs := make([]any, 0, len(ids)+5)
+	staleArgs = append(staleArgs, "assignment changed before follow-up", stamp, stamp, WakeOutboxStatePending, role)
+	for _, id := range ids {
+		staleArgs = append(staleArgs, id)
+	}
+	if _, err := tx.ExecContext(ctx, `
+UPDATE wake_outbox AS w
+SET state = 'superseded', coalesced_into = NULL, last_error = ?, finished_at = ?, updated_at = ?
+WHERE w.state = ? AND w.target_role = ? AND w.id IN (`+placeholders+`)
+	AND (`+turnHookHandoffReminderSQL+`) AND NOT (`+liveHandoffReminderSQL+`)`, staleArgs...); err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(); err != nil {

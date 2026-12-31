@@ -1077,7 +1077,7 @@ func TestOrgDirectiveAncestorAckDoesNotBlockDeliveryOrRecipientAcceptance(t *tes
 	}
 
 	// Repeat recipient ack reports the standing recipient receipt, not the ancestor's.
-	_, acceptNoteID, err := store.FindOrgDirectiveReceipt(ctx, "release/ancestor-then-accept", d1, []string{"recipient-ack"})
+	acceptNoteID, err := store.FindOrgDirectiveRecipientAck(ctx, "release/ancestor-then-accept", d1)
 	if err != nil {
 		t.Fatal(err)
 	}

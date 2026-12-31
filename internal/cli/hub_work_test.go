@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gitmoot/gitmoot/internal/github"
 )
@@ -115,5 +116,44 @@ func TestHubNotificationClaimDeliversOwnMailOnceLikeTheLocalHook(t *testing.T) {
 	}
 	if status, _ := hubCall(t, client, http.MethodPost, base+"/v1/notifications/claim", "", `{"runtime":"bash","event":"Stop"}`); status != http.StatusBadRequest {
 		t.Fatalf("unsupported runtime: %d", status)
+	}
+}
+
+func TestHubNotificationClaimHandoffIdleVsBusyAndStale(t *testing.T) {
+	home := messageTestHome(t)
+	_, liveReminder := queueTestHandoffReminder(t, home, "jarvis", "deimos", "Handle the migration.")
+	client, base := hubWorkClient(t, home, "deimos")
+
+	// Active PostToolUse over the hub must not claim handoff reminders even past
+	// the coalescing window.
+	originalNow := turnHookNow
+	future := time.Now().UTC().Add(5 * time.Minute)
+	turnHookNow = func() time.Time { return future }
+	t.Cleanup(func() { turnHookNow = originalNow })
+	status, body := hubCall(t, client, http.MethodPost, base+"/v1/notifications/claim", "", `{"runtime":"claude","event":"PostToolUse"}`)
+	if status != http.StatusOK || !strings.Contains(body, `"hook_output": null`) {
+		t.Fatalf("PostToolUse hub claim = %d %s", status, body)
+	}
+	if got := turnHookWakeReceipts(t, home, "deimos")[fmt.Sprint(liveReminder)]; !strings.HasPrefix(got, "pending|") {
+		t.Fatalf("after PostToolUse: %q, want pending", got)
+	}
+
+	// Idle UserPromptSubmit over the hub claims and delivers the live reminder.
+	status, body = hubCall(t, client, http.MethodPost, base+"/v1/notifications/claim", "", `{"runtime":"claude","event":"UserPromptSubmit"}`)
+	if status != http.StatusOK || !strings.Contains(body, fmt.Sprintf("message %d [handoff_request]", liveReminder)) {
+		t.Fatalf("UserPromptSubmit hub claim = %d %s", status, body)
+	}
+	if got := turnHookWakeReceipts(t, home, "deimos")[fmt.Sprint(liveReminder)]; got != "delivered|turn-hook:claude:UserPromptSubmit" {
+		t.Fatalf("receipt = %q", got)
+	}
+
+	// A stale directive reminder is rejected and superseded on Stop over the hub.
+	_, staleReminder := queueTestStaleDirectiveReminder(t, home, "deimos", "Parked remote directive.")
+	status, body = hubCall(t, client, http.MethodPost, base+"/v1/notifications/claim", "", `{"runtime":"codex","event":"Stop"}`)
+	if status != http.StatusOK || !strings.Contains(body, `"hook_output": null`) {
+		t.Fatalf("stale Stop hub claim = %d %s", status, body)
+	}
+	if got := turnHookWakeReceipts(t, home, "deimos")[fmt.Sprint(staleReminder)]; got != "superseded|assignment changed before follow-up" {
+		t.Fatalf("stale reminder state = %q, want superseded", got)
 	}
 }
