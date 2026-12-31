@@ -35,9 +35,9 @@ type Store struct {
 	// boardPolicy resolves a project's release board policy (#3467). nil keeps
 	// boards off. See SetBoardPolicy.
 	boardPolicy BoardPolicyResolver
-	// boardEvidence proves evidence for boards. nil rejects all of it. See
-	// SetBoardEvidenceVerifier.
-	boardEvidence BoardEvidenceVerifier
+	// Only the daemon may bind an authenticated, local release history.
+	boardEvidence BoardEvidenceReader
+	boardApproval BoardApproval
 	// worktreeRefScans counts full ListJobWorktreeRefs reads (#2691); see
 	// WorktreeRefScansForTest.
 	worktreeRefScans atomic.Int64

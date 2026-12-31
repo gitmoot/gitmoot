@@ -63,7 +63,7 @@ func (s *Store) OpenBoard(ctx context.Context, p BoardPrincipal, in BoardOpen, n
 	if (!in.ExpiresAt.IsZero() && in.TTL != 0) || in.TTL < 0 || in.TTL > BoardRetention {
 		return BoardOpened{}, fmt.Errorf("%w: use either expiry timestamp or positive ttl within %s", ErrBoardInvalid, BoardRetention)
 	}
-	if !boardRevisionPattern.MatchString(in.Revision) || !boardid.Valid(in.AssignmentBlock) {
+	if !boardid.ValidRevision(in.Revision) || !boardid.Valid(in.AssignmentBlock) {
 		return BoardOpened{}, fmt.Errorf("%w: revision or assignment block", ErrBoardInvalid)
 	}
 	var err error
@@ -688,6 +688,14 @@ func (s *Store) MaintainBoards(ctx context.Context, now time.Time) (BoardMainten
 			state := board.effectiveState(r.policy, now)
 			switch state {
 			case BoardStateOpen:
+				a := &boardAccess{tx: tx, board: &board, policy: r.policy, now: now.UTC()}
+				disposition, err := s.reconcileBoardEvidenceTx(ctx, a)
+				if err != nil {
+					return BoardMaintenance{}, err
+				}
+				if disposition == boardEvidenceRolledBack {
+					out.RolledBack++
+				}
 				continue
 			case BoardStateExpired:
 				out.Expired++

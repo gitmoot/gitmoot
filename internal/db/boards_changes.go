@@ -10,13 +10,16 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/gitmoot/gitmoot/internal/boardid"
 )
 
 const boardChangeColumns = `b.project, b.attempt, b.epoch, b.revision, b.state, b.expires_at,
 	c.seq, c.kind, c.basis, c.scope, c.actor, c.responsible, c.recipient, c.unblocker, c.next_action,
 	c.claim_id, c.claim_action, c.claim_mode, c.claim_from, c.successor, c.depends_on,
 	c.source_kind, c.source_id, c.source_version, c.subject, c.outcome, c.replaces,
-	c.occurred_at, c.observed_at, c.expires_at, c.retired_seq, c.fallback_kind, c.fallback_id`
+	c.occurred_at, c.observed_at, c.expires_at, c.retired_seq, c.fallback_kind, c.fallback_id,
+	c.receipt_digest, c.restored_from`
 
 // queryBoardChanges selects changes as c, joined with their board as b.
 func queryBoardChanges(ctx context.Context, tx *sql.Tx, now time.Time, where string, args ...any) ([]BoardChange, error) {
@@ -44,7 +47,8 @@ func scanBoardChange(row agentScanner, now time.Time) (BoardChange, error) {
 		&c.Seq, &c.Kind, &c.Basis, &scope, &c.Actor, &c.Responsible, &c.Recipient, &c.Unblocker, &c.NextAction,
 		&c.ClaimID, &c.ClaimAction, &c.ClaimMode, &c.ClaimFrom, &c.Successor, &dependsOn,
 		&c.SourceKind, &c.SourceID, &c.SourceVersion, &c.Subject, &c.Outcome, &c.Replaces,
-		&occurred, &observed, &expires, &c.RetiredBy, &c.FallbackKind, &c.FallbackID); err != nil {
+		&occurred, &observed, &expires, &c.RetiredBy, &c.FallbackKind, &c.FallbackID,
+		&c.receiptDigest, &c.RestoredFrom); err != nil {
 		return c, err
 	}
 	c.EventID = boardEventID(c.Epoch, c.Seq)
@@ -73,6 +77,14 @@ func (c *BoardChange) claimHolderAt(at time.Time) string {
 }
 
 func boardEventID(epoch, seq int64) string { return fmt.Sprintf("b%d-%d", epoch, seq) }
+
+// RestoredEventID names the original verified source of a restoration.
+func (c BoardChange) RestoredEventID() string {
+	if c.RestoredFrom == 0 {
+		return ""
+	}
+	return boardEventID(c.Epoch, c.RestoredFrom)
+}
 
 func parseBoardEventID(epoch int64, id string) (int64, bool) {
 	text, ok := strings.CutPrefix(id, fmt.Sprintf("b%d-", epoch))
@@ -146,12 +158,13 @@ func appendBoardChangeTx(ctx context.Context, a *boardAccess, c BoardChange) (Bo
 	}
 	_, err = a.tx.ExecContext(ctx, `INSERT INTO board_changes(epoch, seq, kind, basis, scope, actor, responsible, recipient,
 		unblocker, next_action, claim_id, claim_action, claim_mode, claim_from, successor, depends_on, source_kind, source_id,
-		source_version, subject, outcome, replaces, occurred_at, observed_at, expires_at, retired_seq)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		source_version, subject, outcome, replaces, occurred_at, observed_at, expires_at, retired_seq, receipt_digest, restored_from)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		c.Epoch, c.Seq, c.Kind, c.Basis, string(scope), c.Actor, c.Responsible, c.Recipient,
 		c.Unblocker, c.NextAction, c.ClaimID, c.ClaimAction, c.ClaimMode, c.ClaimFrom, c.Successor, string(dependsOn),
 		c.SourceKind, c.SourceID, c.SourceVersion, c.Subject, c.Outcome, c.Replaces,
-		formatWorkspaceTime(c.OccurredAt), formatWorkspaceTime(c.ObservedAt), formatWorkspaceTime(c.ExpiresAt), c.RetiredBy)
+		formatWorkspaceTime(c.OccurredAt), formatWorkspaceTime(c.ObservedAt), formatWorkspaceTime(c.ExpiresAt), c.RetiredBy,
+		c.receiptDigest, c.RestoredFrom)
 	return c, err
 }
 
@@ -196,7 +209,7 @@ type BoardPost struct {
 	OperationID string
 	Ref         BoardRef
 	Kind        string
-	// Basis is observed or hypothesis. Verified comes from RecordBoardEvidence.
+	// Basis is observed or hypothesis. Only evidence reconciliation verifies.
 	Basis string
 	// Scope is taken from the replaced item for kind superseded.
 	Scope       []string
@@ -245,9 +258,9 @@ func (in *BoardPost) normalize() error {
 		invalid = "use either expiry timestamp or positive ttl within board retention"
 	case in.Basis != BoardBasisObserved && in.Basis != BoardBasisHypothesis:
 		invalid = "basis must be observed or hypothesis"
-	case hasSource && (!slices.Contains(boardSourceKinds, in.SourceKind) || !boardSourcePattern.MatchString(in.SourceID)):
+	case hasSource && (!slices.Contains(boardSourceKinds, in.SourceKind) || !boardid.ValidSource(in.SourceID)):
 		invalid = "source"
-	case in.Subject != "" && !boardSourcePattern.MatchString(in.Subject):
+	case in.Subject != "" && !boardid.ValidSource(in.Subject):
 		invalid = "subject"
 	case !slices.Contains(boardNextActions, in.NextAction):
 		invalid = "next action"
@@ -651,128 +664,4 @@ func endBoardClaimTx(ctx context.Context, a *boardAccess, claim BoardChange, act
 		return BoardChange{}, err
 	}
 	return next, retireBoardClaimTx(ctx, a, claim, next.Seq)
-}
-
-// BoardEvidence is an occurrence that an authoritative record in this store
-// proves.
-type BoardEvidence struct {
-	Ref BoardRef
-	// Revision must be the board's: evidence for another revision never counts.
-	Revision   string
-	SourceKind string
-	SourceID   string
-	// SourceVersion orders records of one source about one subject; 0 when the
-	// source has no order.
-	SourceVersion int64
-	// Subject is what the outcome is about: a check, artifact or destination.
-	Subject    string
-	Outcome    string
-	Scope      []string
-	OccurredAt time.Time
-}
-
-// BoardEvidenceVerifier returns nil only if the record named by the evidence
-// exists and proves every field of it. It reads through tx, the store's only
-// connection, and must not use the Store.
-type BoardEvidenceVerifier func(ctx context.Context, tx *sql.Tx, evidence BoardEvidence) error
-
-// SetBoardEvidenceVerifier installs the verifier. Without one no evidence is
-// accepted.
-func (s *Store) SetBoardEvidenceVerifier(verify BoardEvidenceVerifier) { s.boardEvidence = verify }
-
-// RecordBoardEvidence records verified evidence. It is the only source of basis
-// verified and is for the daemon, not for a role: the verifier decides, not the
-// caller, and it decides every time, so evidence that was withdrawn since is not
-// answered from memory. The same evidence again returns the original item; with
-// another scope or time it is a conflict, as a correction needs its own version.
-// A newer version retires older ones, a late older version is kept as history
-// only, and contradicting outcomes that cannot be ordered both stay current:
-// unknown.
-func (s *Store) RecordBoardEvidence(ctx context.Context, in BoardEvidence, now time.Time) (BoardChange, error) {
-	err := in.Ref.normalize()
-	if err != nil {
-		return BoardChange{}, err
-	}
-	if in.Scope, err = normalizeBoardIDs("scopes", in.Scope); err != nil {
-		return BoardChange{}, err
-	}
-	if !slices.Contains(boardSourceKinds, in.SourceKind) || !boardSourcePattern.MatchString(in.SourceID) || in.SourceVersion < 0 ||
-		!boardSourcePattern.MatchString(in.Subject) || !slices.Contains(boardOutcomes, in.Outcome) || in.OccurredAt.IsZero() {
-		return BoardChange{}, fmt.Errorf("%w: evidence", ErrBoardInvalid)
-	}
-	if s.boardEvidence == nil {
-		return BoardChange{}, ErrBoardUnavailable
-	}
-	var out BoardChange
-	err = s.withBoardTx(ctx, in.Ref, true, now, func(a *boardAccess) error {
-		if a.board == nil {
-			return ErrBoardUnavailable
-		}
-		if err := a.requireOpen(in.Ref); err != nil {
-			return err
-		}
-		if in.Revision != a.board.revision || !boardSubset(in.Scope, a.board.scopes) {
-			return fmt.Errorf("%w: evidence is for another revision or scope", ErrBoardInvalid)
-		}
-		// The verifier's reason may quote the record, so it stays with the verifier.
-		if s.boardEvidence(ctx, a.tx, in) != nil {
-			return fmt.Errorf("%w: evidence was not proven", ErrBoardInvalid)
-		}
-		out, err = recordBoardEvidenceTx(ctx, a, in)
-		return err
-	})
-	if err != nil {
-		return BoardChange{}, err
-	}
-	return out, nil
-}
-
-func recordBoardEvidenceTx(ctx context.Context, a *boardAccess, in BoardEvidence) (BoardChange, error) {
-	known, err := queryBoardChanges(ctx, a.tx, a.now, `c.epoch = ? AND c.basis = 'verified'
-		AND c.source_kind = ? AND c.source_id = ? AND c.subject = ? ORDER BY c.seq`,
-		a.board.Epoch, in.SourceKind, in.SourceID, in.Subject)
-	if err != nil {
-		return BoardChange{}, err
-	}
-	var older []BoardChange
-	var newer int64
-	for _, item := range known {
-		switch {
-		case item.SourceVersion == in.SourceVersion:
-			if item.Outcome != in.Outcome {
-				continue
-			}
-			if !slices.Equal(item.Scope, in.Scope) || !item.OccurredAt.Equal(in.OccurredAt) {
-				return BoardChange{}, fmt.Errorf("%w: this evidence is recorded with another scope or time", ErrBoardConflict)
-			}
-			return item, nil
-		case item.RetiredBy != 0 || item.SourceVersion == 0 || in.SourceVersion == 0:
-		case item.SourceVersion < in.SourceVersion:
-			older = append(older, item)
-		default:
-			newer = item.Seq
-		}
-	}
-	if err := a.requireRoom(); err != nil {
-		return BoardChange{}, err
-	}
-	change := BoardChange{Kind: BoardKindDone, Basis: BoardBasisVerified, Scope: in.Scope, SourceKind: in.SourceKind,
-		SourceID: in.SourceID, SourceVersion: in.SourceVersion, Subject: in.Subject, Outcome: in.Outcome,
-		OccurredAt: in.OccurredAt.UTC(), RetiredBy: newer}
-	switch in.Outcome {
-	case "check_passed", "check_failed", "approved":
-		change.Kind = BoardKindFinding
-	}
-	if len(older) > 0 {
-		change.Replaces = older[len(older)-1].EventID
-	}
-	if change, err = appendBoardChangeTx(ctx, a, change); err != nil {
-		return BoardChange{}, err
-	}
-	for _, item := range older {
-		if err := retireBoardChangeTx(ctx, a, item.Seq, change.Seq); err != nil {
-			return BoardChange{}, err
-		}
-	}
-	return change, nil
 }

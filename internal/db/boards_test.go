@@ -2,7 +2,6 @@ package db
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,7 +9,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -925,62 +923,8 @@ func TestBoardEvidenceComesOnlyFromTheVerifier(t *testing.T) {
 	_, err := f.s.PostBoardChange(ctx, f.as("ann"), post, boardTestNow)
 	wantBoardErr(t, "a member asserting verified", err, ErrBoardInvalid)
 
-	evidence := func(version int64, outcome string) BoardEvidence {
-		return BoardEvidence{Ref: ref, Revision: boardTestRevision, SourceKind: "check", SourceID: "run-7", SourceVersion: version,
-			Subject: "unit", Outcome: outcome, Scope: []string{"api"}, OccurredAt: boardTestNow}
-	}
-	_, err = f.s.RecordBoardEvidence(ctx, evidence(1, "check_passed"), boardTestNow)
-	wantBoardErr(t, "without a verifier", err, ErrBoardUnavailable)
-	proven := false
-	f.s.SetBoardEvidenceVerifier(func(ctx context.Context, tx *sql.Tx, e BoardEvidence) error {
-		if !proven {
-			return errors.New("no such run")
-		}
-		return nil
-	})
-	_, err = f.s.RecordBoardEvidence(ctx, evidence(1, "check_passed"), boardTestNow)
-	wantBoardErr(t, "unproven", err, ErrBoardInvalid)
-	proven = true
-	other := evidence(1, "check_passed")
-	other.Revision = strings.Repeat("b", 40)
-	_, err = f.s.RecordBoardEvidence(ctx, other, boardTestNow)
-	wantBoardErr(t, "another revision", err, ErrBoardInvalid)
-
-	current := func() string {
-		return f.text(`SELECT COALESCE(group_concat(source_version || outcome), '') FROM
-			(SELECT * FROM board_changes WHERE basis = 'verified' AND retired_seq = 0 ORDER BY seq)`)
-	}
-	record := func(version int64, outcome string) BoardChange {
-		change, err := f.s.RecordBoardEvidence(ctx, evidence(version, outcome), boardTestNow)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return change
-	}
-	first := record(2, "check_failed")
-	if again := record(2, "check_failed"); again.EventID != first.EventID {
-		t.Fatalf("repeated evidence got %s, want %s", again.EventID, first.EventID)
-	}
-	changed := evidence(2, "check_failed")
-	changed.Scope = []string{"api", "ui"}
-	_, err = f.s.RecordBoardEvidence(ctx, changed, boardTestNow)
-	wantBoardErr(t, "same version with another scope", err, ErrBoardConflict)
-	proven = false
-	withdrawn, err := f.s.RecordBoardEvidence(ctx, evidence(2, "check_failed"), boardTestNow)
-	wantBoardErr(t, "repeated evidence that was withdrawn", err, ErrBoardInvalid)
-	if withdrawn.EventID != "" || strings.Contains(err.Error(), "no such run") {
-		t.Fatalf("the refusal returns %+v and says %q, want neither the record nor the verifier's reason", withdrawn, err)
-	}
-	proven = true
-	record(3, "check_passed")
-	record(1, "check_failed") // arrives late
-	if got := current(); got != "3check_passed" {
-		t.Fatalf("current evidence = %s, want the newest version only", got)
-	}
-	record(3, "check_failed")
-	if got := current(); got != "3check_passed,3check_failed" {
-		t.Fatalf("current evidence = %s, want both contradicting outcomes", got)
-	}
+	_, err = f.s.ReconcileBoardEvidence(ctx, ref, boardTestNow)
+	wantBoardErr(t, "without a reader", err, ErrBoardUnavailable)
 }
 
 func TestBoardMaintenanceDecidesWhatMayGo(t *testing.T) {

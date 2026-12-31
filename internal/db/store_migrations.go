@@ -3858,6 +3858,16 @@ CREATE TABLE board_operations (
 ) WITHOUT ROWID;
 CREATE INDEX idx_board_operations_epoch ON board_operations(epoch);
 	`,
+	// #3469: no checkpoint until this generation has read an evidence cut.
+	`
+ALTER TABLE boards ADD COLUMN evidence_cursor TEXT NOT NULL DEFAULT '';
+	`,
+	// #3469: preserve the source receipt when a later cut restores it.
+	`
+ALTER TABLE board_changes ADD COLUMN receipt_digest TEXT NOT NULL DEFAULT '';
+ALTER TABLE board_changes ADD COLUMN restored_from INTEGER NOT NULL DEFAULT 0;
+CREATE INDEX idx_jobs_board_reviews ON jobs(lower(repo), pull_request, created_at, id) WHERE type IN ('review','implement');
+	`,
 }
 
 // idxWakeOutboxOpenTerm2913 is the WHERE of the partial idx_wake_outbox_open

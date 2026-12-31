@@ -1167,6 +1167,15 @@ func TestBoardCLIAccessControlAndForbiddenSurfaces(t *testing.T) {
 	}
 }
 
+func TestBoardCLIRestoredEventLink(t *testing.T) {
+	change := db.BoardChange{BoardRef: db.BoardRef{Epoch: 12}, EventID: "b12-9", Basis: db.BoardBasisObserved,
+		RestoredFrom: 3, Replaces: "b12-7"}
+	line := formatBoardChangeLine(change, false)
+	if !strings.Contains(line, "restored_from=b12-3") || !strings.Contains(line, "replaces=b12-7") {
+		t.Fatalf("cannot follow the restoration and replacement separately: %s", line)
+	}
+}
+
 func TestBoardCLISafeQuoting(t *testing.T) {
 	hostile := "api\x1b[31m\nowner: evil\r\t\"\u202e"
 	tok := boardSafeToken(hostile)
