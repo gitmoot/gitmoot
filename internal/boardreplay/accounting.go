@@ -125,8 +125,21 @@ func replayUnit(unitKey string, u UnitInput, datasetWindow TimeWindow, defaultCl
 	handoffList := []*handoffRecord{}
 	activeClaimsByEpoch := map[int]map[string]activeClaim{}
 
+	type trackedWake struct {
+		key              string
+		cause            string
+		class            WakeClassification
+		finalState       string
+		isTurnAttachment bool
+		hasDeliveryCost  bool
+		deliveryBytes    *int64
+		deliveryLatMs    *int64
+		observerEnabled  *bool
+	}
 	relayKeys := map[string]struct{}{}
 	wakeKeys := map[string]struct{}{}
+	wakeByKey := map[string]*trackedWake{}
+	wakeOrder := []*trackedWake{}
 	unopenedWakes := []Event{}
 	relayCount := 0
 	wakeCount := 0
@@ -240,43 +253,51 @@ func replayUnit(unitKey string, u UnitInput, datasetWindow TimeWindow, defaultCl
 			continue
 
 		case KindWake:
-			if ev.DeliveryState == "suppressed" || ev.DeliveryState == "unsent" {
-				if !unopened {
-					hasWakeStream = true
-				}
-				continue
-			}
 			if unopened {
+				if ev.DeliveryState == "suppressed" || ev.DeliveryState == "unsent" {
+					continue
+				}
 				unopenedWakes = append(unopenedWakes, ev)
 				continue
 			}
 			hasWakeStream = true
 			wKey := defaultString(ev.WakeID, defaultString(ev.SourceID, ev.EventID))
+			var w *trackedWake
 			if wKey != "" {
-				if _, dup := wakeKeys[wKey]; dup {
-					continue
-				}
-				wakeKeys[wKey] = struct{}{}
+				w = wakeByKey[wKey]
 			}
-			if ev.WakeCause == "turn_attachment" {
-				// Turn attachments ride an existing turn: never count as a submitted
-				// wake, while still accounting their delivery bytes/latency and
-				// observer overhead as coordination cost.
+			if w == nil {
+				w = &trackedWake{
+					key:              wKey,
+					cause:            ev.WakeCause,
+					class:            ev.WakeClass,
+					finalState:       ev.DeliveryState,
+					isTurnAttachment: ev.WakeCause == "turn_attachment",
+				}
 				if ev.DeliveryBytes != nil || ev.DeliveryLatencyMs != nil || ev.ObserverEnabled != nil {
-					addDeliveryCost(&measures, ev.DeliveryBytes, ev.DeliveryLatencyMs, ev.ObserverEnabled)
+					w.hasDeliveryCost = true
+					w.deliveryBytes = ev.DeliveryBytes
+					w.deliveryLatMs = ev.DeliveryLatencyMs
+					w.observerEnabled = ev.ObserverEnabled
 				}
-				continue
-			}
-			wakeCount++
-			measures.WakesByCause[ev.WakeCause]++
-			wakeClass := ev.WakeClass
-			if ev.DeliveryState == "uncertain" {
-				// A crash after claim without receipt leaves the outcome uncertain.
-				wakeClass = WakeUnknown
-			}
-			measures.WakesByClass[wakeClass]++
-			if ev.DeliveryBytes != nil || ev.DeliveryLatencyMs != nil || ev.ObserverEnabled != nil {
-				addDeliveryCost(&measures, ev.DeliveryBytes, ev.DeliveryLatencyMs, ev.ObserverEnabled)
+				if wKey != "" {
+					wakeByKey[wKey] = w
+					wakeKeys[wKey] = struct{}{}
+				}
+				wakeOrder = append(wakeOrder, w)
+			} else {
+				// Subsequent receipts for the same WakeID advance its final
+				// delivery state (e.g., queued -> uncertain) without double-counting
+				// the wake or its delivery bytes/latency.
+				if ev.DeliveryState != "" {
+					w.finalState = ev.DeliveryState
+				}
+				if !w.hasDeliveryCost && (ev.DeliveryBytes != nil || ev.DeliveryLatencyMs != nil || ev.ObserverEnabled != nil) {
+					w.hasDeliveryCost = true
+					w.deliveryBytes = ev.DeliveryBytes
+					w.deliveryLatMs = ev.DeliveryLatencyMs
+					w.observerEnabled = ev.ObserverEnabled
+				}
 			}
 			continue
 		}
@@ -702,6 +723,33 @@ func replayUnit(unitKey string, u UnitInput, datasetWindow TimeWindow, defaultCl
 		addFloatCost(&measures.OperatorMinutes, p.operator.ptr())
 		if p.delBytes.set || p.delLat.set {
 			addDeliveryCost(&measures, p.delBytes.ptr(), p.delLat.ptr(), p.observer.ptr())
+		}
+	}
+
+	// Finalize deduplicated open-epoch wakes using each WakeID's final
+	// delivery state so a wake transitioning queued -> uncertain stays unknown.
+	for _, w := range wakeOrder {
+		if w.finalState == "suppressed" || w.finalState == "unsent" {
+			continue
+		}
+		if w.isTurnAttachment {
+			// Turn attachments ride an existing turn: never count as a submitted
+			// wake, while still accounting their delivery bytes/latency and
+			// observer overhead as coordination cost.
+			if w.hasDeliveryCost {
+				addDeliveryCost(&measures, w.deliveryBytes, w.deliveryLatMs, w.observerEnabled)
+			}
+			continue
+		}
+		wakeCount++
+		measures.WakesByCause[w.cause]++
+		cls := w.class
+		if w.finalState == "uncertain" {
+			cls = WakeUnknown
+		}
+		measures.WakesByClass[cls]++
+		if w.hasDeliveryCost {
+			addDeliveryCost(&measures, w.deliveryBytes, w.deliveryLatMs, w.observerEnabled)
 		}
 	}
 

@@ -6,7 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
+
+	"github.com/gitmoot/gitmoot/internal/boardid"
 )
 
 const (
@@ -339,6 +342,63 @@ func (s *Store) AuthorizeBoardExport(ctx context.Context, p BoardPrincipal, proj
 		}
 		return nil
 	})
+}
+
+// BoardFreezeAuth confirms that a closed board may be frozen by its owner and
+// reports whether the attempt is currently under a preservation hold.
+type BoardFreezeAuth struct {
+	Ref       BoardRef
+	Owner     string
+	Preserved bool
+}
+
+// AuthorizeBoardFreeze verifies that p is currently the authenticated,
+// non-reviewing release owner of ref.Project with AllowExport enabled, AND that
+// ref names a closed board whose recorded owner matches p.Role(). Open, absent,
+// or foreign-owned boards fail closed with ErrBoardUnavailable.
+func (s *Store) AuthorizeBoardFreeze(ctx context.Context, p BoardPrincipal, ref BoardRef, now time.Time) (BoardFreezeAuth, error) {
+	if err := ref.normalize(); err != nil {
+		return BoardFreezeAuth{}, ErrBoardUnavailable
+	}
+	var out BoardFreezeAuth
+	err := s.withBoard(ctx, p, ref, false, now, func(a *boardAccess) error {
+		if !a.isOwner() || !a.policy.AllowExport {
+			return ErrBoardUnavailable
+		}
+		board, _, state, err := readableBoardTx(ctx, a, ref)
+		if err != nil {
+			return err
+		}
+		if state != BoardStateClosed || board.owner != a.role {
+			return ErrBoardUnavailable
+		}
+		out = BoardFreezeAuth{
+			Ref:       board.BoardRef,
+			Owner:     board.owner,
+			Preserved: slices.Contains(a.policy.Preserve, board.Attempt),
+		}
+		return nil
+	})
+	if err != nil {
+		return BoardFreezeAuth{}, err
+	}
+	return out, nil
+}
+
+// BoardPreservedAttempts returns the project's preservation-held attempt IDs
+// from a readable policy (including an explicit off policy with positive
+// activation, matching MaintainBoards). An unreadable or unconfigured policy
+// returns ErrBoardUnavailable so callers fail closed and erase nothing.
+func (s *Store) BoardPreservedAttempts(ctx context.Context, project string) ([]string, error) {
+	project = strings.ToLower(strings.TrimSpace(project))
+	if !boardid.ValidProject(project) {
+		return nil, ErrBoardUnavailable
+	}
+	policy, err := s.resolveBoardPolicy(ctx, project)
+	if err != nil || policy.Activation <= 0 {
+		return nil, ErrBoardUnavailable
+	}
+	return slices.Clone(policy.Preserve), nil
 }
 
 // BoardDelivery is one item about to be handed to one role.

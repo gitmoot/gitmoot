@@ -2,13 +2,21 @@
 // measurement storage (#3476) and a strictly read-only, scoped, aggregate-only
 // observer export boundary (#3472).
 //
-// Frozen records live outside SQLite so raw release-board metadata keeps its
-// strict 30-day retention and expiry without ever being extended. Records store
-// zero raw event IDs, zero role identifiers, zero raw project or attempt IDs,
-// and zero message bodies, prompts, credentials, or review content.
-//
-// The observer consumer interface is read-only and performs no writes, no
-// routing, no wakes, no training/labeling, and no additional inference.
+// Design guarantees:
+//   - Frozen records live outside SQLite so raw release-board metadata keeps
+//     its strict 30-day retention and expiry without ever being extended.
+//   - Each release attempt is frozen at most once (immutable write-once keyed by
+//     opaque attempt digest, tied to a closed board and its authenticated owner)
+//     and stores zero raw event IDs, zero role identifiers, zero raw project or
+//     attempt names, and zero message bodies, prompts, credentials, or reviews.
+//   - Observer exports publish strictly disjoint, nonoverlapping batches over
+//     one fixed cohort partition (arm, stratum, activity_band): every attempt is
+//     published into at most one cell of one batch ever, preventing pairwise and
+//     multi-feed differencing across arms, epochs, and expiry.
+//   - Preservation holds (BoardPolicy.Preserve) are honored on purge, and
+//     unreadable policies fail closed without erasing records.
+//   - The ReadOnlyObserver consumer has zero write, purge, routing, wake,
+//     training, labeling, or inference paths.
 package boardobserver
 
 import (
@@ -24,7 +32,6 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -38,26 +45,36 @@ const (
 	// may be retained for cohort analysis before through-analysis purge.
 	MaxAnalysisRetention = 365 * 24 * time.Hour
 
-	unitsSubdir      = "units"
-	releasesFileName = "releases.json"
-	latestFeedFile   = "latest_feed.json"
+	unitsSubdir         = "units"
+	publishedLedgerFile = "published_attempts.json"
+	latestFeedFile      = "latest_feed.json"
 )
 
-// ExportAuthorizer verifies direct authenticated owner export opt-in against
-// live board policy (satisfied by *db.Store).
+// ExportAuthorizer verifies direct authenticated owner export opt-in and
+// closed-board freeze authority against live board policy (satisfied by *db.Store).
 type ExportAuthorizer interface {
 	AuthorizeBoardExport(ctx context.Context, p db.BoardPrincipal, project string, now time.Time) error
+	AuthorizeBoardFreeze(ctx context.Context, p db.BoardPrincipal, ref db.BoardRef, now time.Time) (db.BoardFreezeAuth, error)
 }
 
-// FrozenRecord is one restricted, sanitized close-time measurement record
-// stored independently of raw board metadata (#3476). It binds opaque scope
-// and owner digests (zero raw event IDs, zero role identifiers, and zero raw
-// project or attempt names).
+// HoldResolver reads active preservation holds for a project from live policy
+// (satisfied by *db.Store). Unreadable or unconfigured policies return an error
+// so purges fail closed and erase nothing.
+type HoldResolver interface {
+	BoardPreservedAttempts(ctx context.Context, project string) ([]string, error)
+}
+
+// FrozenRecord is one restricted, immutable close-time measurement record
+// stored independently of raw board metadata (#3476). It is keyed strictly by
+// AttemptDigest (one record per release attempt regardless of epoch replacements)
+// and binds opaque scope and owner digests with zero raw IDs on disk.
 type FrozenRecord struct {
 	ContractVersion string                      `json:"contract_version"`
 	ScopeDigest     string                      `json:"scope_digest"`
 	OwnerDigest     string                      `json:"owner_digest"`
-	RecordDigest    string                      `json:"record_digest"`
+	AttemptDigest   string                      `json:"attempt_digest"`
+	ContentDigest   string                      `json:"content_digest"`
+	Preserved       bool                        `json:"preserved,omitempty"`
 	FrozenDate      string                      `json:"frozen_date"`
 	RetainUntil     time.Time                   `json:"retain_until"`
 	Measurement     boardreplay.UnitMeasurement `json:"measurement"`
@@ -66,24 +83,29 @@ type FrozenRecord struct {
 // FrozenReceipt acknowledges one frozen sanitized record without exposing raw
 // identifiers.
 type FrozenReceipt struct {
-	RecordDigest string    `json:"record_digest"`
-	RetainUntil  time.Time `json:"retain_until"`
+	AttemptDigest string    `json:"attempt_digest"`
+	ContentDigest string    `json:"content_digest"`
+	RetainUntil   time.Time `json:"retain_until"`
 }
 
-// PurgeResult summarizes what an explicit purge removed from frozen storage.
+// PurgeResult summarizes what an explicit purge removed or preserved.
 type PurgeResult struct {
-	UnitsRemoved    int  `json:"units_removed"`
-	ReleasesCleared bool `json:"releases_cleared"`
-	FeedCleared     bool `json:"feed_cleared"`
+	UnitsRemoved     int  `json:"units_removed"`
+	SkippedPreserved int  `json:"skipped_preserved"`
+	FeedCleared      bool `json:"feed_cleared"`
 }
 
-type releaseLedger struct {
-	ContractVersion string     `json:"contract_version"`
-	Snapshots       [][]string `json:"snapshots"`
+// publishedLedger tracks every AttemptDigest ever published into an observer
+// batch. It holds only one-way opaque hashes (zero raw IDs, zero measurements)
+// and persists across PurgeAnalysis so previously published attempts can never
+// be re-frozen and re-published in a second overlapping batch.
+type publishedLedger struct {
+	ContractVersion string   `json:"contract_version"`
+	Attempts        []string `json:"attempts"`
 }
 
-// FrozenStore manages offline, project-scoped, close-time frozen measurements
-// and sealed aggregate snapshots on local disk (0700 dirs, 0600 files).
+// FrozenStore manages offline, project-scoped, immutable close-time frozen
+// measurements and disjoint sealed observer batches on local disk (0700/0600).
 type FrozenStore struct {
 	mu      sync.Mutex
 	root    string
@@ -113,12 +135,19 @@ func OpenFrozenStore(dir, project string) (*FrozenStore, error) {
 // ScopeRoot returns the project-scoped directory holding frozen artifacts.
 func (s *FrozenStore) ScopeRoot() string { return s.root }
 
-// FreezeClosedUnit replays one closed unit's sanctioned metadata via
-// boardreplay.Replay before raw board expiry and persists ONLY the sanitized
-// measurement, denominators, missingness, and coverage. Raw retention in SQLite
-// is never extended.
+// FreezeClosedUnit verifies that the release attempt's board is closed and
+// owned by principal under an active AllowExport policy, replays its sanctioned
+// metadata via boardreplay.Replay, and writes an immutable sanitized record
+// keyed strictly by (project, attempt).
 //
-// Requires an authenticated, opt-in release owner (BoardPolicy.AllowExport).
+// Write-once semantics:
+//   - Re-freezing the exact same content and RetainUntil is idempotent.
+//   - Re-freezing an existing attempt with changed measurements, epoch, or
+//     RetainUntil fails with db.ErrBoardConflict.
+//   - Re-freezing an attempt owned by a different owner fails with
+//     db.ErrBoardUnavailable.
+//   - Re-freezing an attempt already published in a prior batch fails with
+//     db.ErrBoardConflict.
 func (s *FrozenStore) FreezeClosedUnit(
 	ctx context.Context,
 	auth ExportAuthorizer,
@@ -133,11 +162,18 @@ func (s *FrozenStore) FreezeClosedUnit(
 		return FrozenReceipt{}, db.ErrBoardUnavailable
 	}
 	now = now.UTC()
-	if err := auth.AuthorizeBoardExport(ctx, principal, s.project, now); err != nil {
-		return FrozenReceipt{}, db.ErrBoardUnavailable
-	}
 	unitProject, err := normalizeCanonicalProject(unit.Project)
 	if err != nil || unitProject != s.project {
+		return FrozenReceipt{}, db.ErrBoardUnavailable
+	}
+	freezeAuth, err := auth.AuthorizeBoardFreeze(ctx, principal, db.BoardRef{
+		Project: s.project,
+		Attempt: unit.Attempt,
+	}, now)
+	if err != nil {
+		return FrozenReceipt{}, db.ErrBoardUnavailable
+	}
+	if strings.ToLower(strings.TrimSpace(unit.Owner)) != freezeAuth.Owner {
 		return FrozenReceipt{}, db.ErrBoardUnavailable
 	}
 	if unit.MetadataExpired {
@@ -164,86 +200,159 @@ func (s *FrozenStore) FreezeClosedUnit(
 		return FrozenReceipt{}, fmt.Errorf("%w: expected 1 sanitized unit measurement, got %d", db.ErrBoardInvalid, len(report.UnitMeasurements))
 	}
 	m := report.UnitMeasurements[0]
-	digest := computeFrozenDigest(s.project, unit.Attempt, m.LatestEpoch)
-	m.UnitKey = "f-" + digest[:12]
+	attemptDigest := computeAttemptDigest(s.project, unit.Attempt)
+	m.UnitKey = "f-" + attemptDigest[:12]
+
+	contentBytes, err := json.Marshal(m)
+	if err != nil {
+		return FrozenReceipt{}, err
+	}
+	contentSum := sha256.Sum256(contentBytes)
+	contentDigest := hex.EncodeToString(contentSum[:])
+
+	wantScope := computeScopeDigest(s.project)
+	wantOwner := computeOwnerDigest(s.project, freezeAuth.Owner)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	unitPath := filepath.Join(s.root, unitsSubdir, attemptDigest+".json")
+	var existing FrozenRecord
+	if err := readPrivateJSONStrict(unitPath, &existing); err == nil {
+		if existing.ScopeDigest != wantScope || existing.OwnerDigest != wantOwner {
+			return FrozenReceipt{}, db.ErrBoardUnavailable
+		}
+		if existing.ContentDigest == contentDigest && existing.RetainUntil.Equal(retainUntil) {
+			return FrozenReceipt{
+				AttemptDigest: attemptDigest,
+				ContentDigest: contentDigest,
+				RetainUntil:   existing.RetainUntil,
+			}, nil
+		}
+		return FrozenReceipt{}, fmt.Errorf("%w: frozen unit already exists and is immutable", db.ErrBoardConflict)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return FrozenReceipt{}, err
+	}
+
+	// Refuse re-freezing an attempt that was already published in a prior batch
+	// (even if its restricted payload was later cleared by PurgeAnalysis).
+	ledger, err := s.loadPublishedLedgerLocked()
+	if err != nil {
+		return FrozenReceipt{}, err
+	}
+	if slices.Contains(ledger.Attempts, attemptDigest) {
+		return FrozenReceipt{}, fmt.Errorf("%w: attempt was already published in a prior batch", db.ErrBoardConflict)
+	}
 
 	rec := FrozenRecord{
 		ContractVersion: boardreplay.ContractVersion,
-		ScopeDigest:     computeScopeDigest(s.project),
-		OwnerDigest:     computeOwnerDigest(s.project, principal.Role()),
-		RecordDigest:    digest,
+		ScopeDigest:     wantScope,
+		OwnerDigest:     wantOwner,
+		AttemptDigest:   attemptDigest,
+		ContentDigest:   contentDigest,
+		Preserved:       freezeAuth.Preserved,
 		FrozenDate:      now.Format("2006-01-02"),
 		RetainUntil:     retainUntil,
 		Measurement:     m,
 	}
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if err := s.ensureDirsLocked(); err != nil {
 		return FrozenReceipt{}, err
 	}
-	unitPath := filepath.Join(s.root, unitsSubdir, digest+".json")
 	if err := writePrivateJSONAtomic(unitPath, rec); err != nil {
 		return FrozenReceipt{}, err
 	}
 	return FrozenReceipt{
-		RecordDigest: digest,
-		RetainUntil:  retainUntil,
+		AttemptDigest: attemptDigest,
+		ContentDigest: contentDigest,
+		RetainUntil:   retainUntil,
 	}, nil
 }
 
-// PurgeExpired removes any frozen measurement whose analysis retention deadline
-// has passed (now >= RetainUntil). If any record is purged, the cached latest
-// observer feed is cleared so expired units are never served stale.
-func (s *FrozenStore) PurgeExpired(now time.Time) (int, error) {
+// PurgeExpired removes frozen measurements whose analysis retention deadline
+// has passed (now >= RetainUntil), honoring live BoardPolicy.Preserve holds.
+// Fails closed without deleting anything when policy holds cannot be read.
+func (s *FrozenStore) PurgeExpired(ctx context.Context, holds HoldResolver, now time.Time) (PurgeResult, error) {
+	if holds == nil {
+		return PurgeResult{}, db.ErrBoardUnavailable
+	}
+	heldDigests, err := s.resolveHeldDigests(ctx, holds)
+	if err != nil {
+		return PurgeResult{}, err
+	}
 	now = now.UTC()
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	records, err := s.loadRecordsLocked()
 	if err != nil {
-		return 0, err
+		return PurgeResult{}, err
 	}
-	removed := 0
-	for _, rec := range records {
-		if !now.Before(rec.RetainUntil) {
-			path := filepath.Join(s.root, unitsSubdir, rec.RecordDigest+".json")
-			if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-				return removed, err
-			}
-			removed++
-		}
-	}
-	if removed > 0 {
-		_ = os.Remove(filepath.Join(s.root, latestFeedFile))
-	}
-	return removed, nil
-}
-
-// PurgeAnalysis removes all restricted frozen unit records, release ledgers,
-// and cached observer feeds for this project once analysis finishes (#3476).
-func (s *FrozenStore) PurgeAnalysis() (PurgeResult, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	var res PurgeResult
-	entries, err := os.ReadDir(filepath.Join(s.root, unitsSubdir))
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return res, err
-	}
-	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
+	for _, rec := range records {
+		if now.Before(rec.RetainUntil) {
 			continue
 		}
-		if err := os.Remove(filepath.Join(s.root, unitsSubdir, entry.Name())); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if rec.Preserved || heldDigests[rec.AttemptDigest] {
+			res.SkippedPreserved++
+			continue
+		}
+		path := filepath.Join(s.root, unitsSubdir, rec.AttemptDigest+".json")
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return res, err
 		}
 		res.UnitsRemoved++
 	}
-	if err := os.Remove(filepath.Join(s.root, releasesFileName)); err == nil {
-		res.ReleasesCleared = true
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return res, err
+	feedPath := filepath.Join(s.root, latestFeedFile)
+	clearFeed := res.UnitsRemoved > 0
+	if !clearFeed {
+		var sealed sealedFeed
+		if err := readPrivateJSONStrict(feedPath, &sealed); err == nil && (sealed.RetainUntil.IsZero() || !now.Before(sealed.RetainUntil)) {
+			clearFeed = true
+		}
+	}
+	if clearFeed {
+		if err := os.Remove(feedPath); err == nil {
+			res.FeedCleared = true
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return res, err
+		}
+	}
+	return res, nil
+}
+
+// PurgeAnalysis removes restricted frozen unit records and the cached observer
+// feed once analysis finishes (#3476), honoring preservation holds. The opaque
+// published_attempts digest ledger (zero raw IDs, zero measurements) is
+// retained so previously published attempts can never be re-published in a
+// second overlapping batch.
+func (s *FrozenStore) PurgeAnalysis(ctx context.Context, holds HoldResolver) (PurgeResult, error) {
+	if holds == nil {
+		return PurgeResult{}, db.ErrBoardUnavailable
+	}
+	heldDigests, err := s.resolveHeldDigests(ctx, holds)
+	if err != nil {
+		return PurgeResult{}, err
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	records, err := s.loadRecordsLocked()
+	if err != nil {
+		return PurgeResult{}, err
+	}
+	var res PurgeResult
+	for _, rec := range records {
+		if rec.Preserved || heldDigests[rec.AttemptDigest] {
+			res.SkippedPreserved++
+			continue
+		}
+		path := filepath.Join(s.root, unitsSubdir, rec.AttemptDigest+".json")
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return res, err
+		}
+		res.UnitsRemoved++
 	}
 	if err := os.Remove(filepath.Join(s.root, latestFeedFile)); err == nil {
 		res.FeedCleared = true
@@ -270,6 +379,18 @@ func (s *FrozenStore) ActiveRecordCount(now time.Time) (int, error) {
 		}
 	}
 	return n, nil
+}
+
+func (s *FrozenStore) resolveHeldDigests(ctx context.Context, holds HoldResolver) (map[string]bool, error) {
+	attempts, err := holds.BoardPreservedAttempts(ctx, s.project)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]bool, len(attempts))
+	for _, att := range attempts {
+		out[computeAttemptDigest(s.project, att)] = true
+	}
+	return out, nil
 }
 
 func (s *FrozenStore) ensureDirsLocked() error {
@@ -306,7 +427,8 @@ func (s *FrozenStore) loadRecordsLocked() ([]FrozenRecord, error) {
 		if err := readPrivateJSONStrict(filepath.Join(unitDir, name), &rec); err != nil {
 			return nil, err
 		}
-		if rec.ContractVersion != boardreplay.ContractVersion || rec.RecordDigest == "" || rec.ScopeDigest == "" || rec.OwnerDigest == "" {
+		if rec.ContractVersion != boardreplay.ContractVersion || rec.AttemptDigest == "" ||
+			rec.ContentDigest == "" || rec.ScopeDigest == "" || rec.OwnerDigest == "" {
 			return nil, errors.New("invalid frozen measurement record")
 		}
 		records = append(records, rec)
@@ -314,18 +436,18 @@ func (s *FrozenStore) loadRecordsLocked() ([]FrozenRecord, error) {
 	return records, nil
 }
 
-func (s *FrozenStore) loadLedgerLocked() (releaseLedger, error) {
-	path := filepath.Join(s.root, releasesFileName)
-	var ledger releaseLedger
+func (s *FrozenStore) loadPublishedLedgerLocked() (publishedLedger, error) {
+	path := filepath.Join(s.root, publishedLedgerFile)
+	var ledger publishedLedger
 	err := readPrivateJSONStrict(path, &ledger)
 	if errors.Is(err, os.ErrNotExist) {
-		return releaseLedger{ContractVersion: boardreplay.ContractVersion}, nil
+		return publishedLedger{ContractVersion: boardreplay.ContractVersion}, nil
 	}
 	if err != nil {
-		return releaseLedger{}, err
+		return publishedLedger{}, err
 	}
 	if ledger.ContractVersion != boardreplay.ContractVersion {
-		return releaseLedger{}, errors.New("unsupported observer release ledger version")
+		return publishedLedger{}, errors.New("unsupported observer published ledger version")
 	}
 	return ledger, nil
 }
@@ -340,8 +462,8 @@ func computeOwnerDigest(project, ownerRole string) string {
 	return hex.EncodeToString(h[:])
 }
 
-func computeFrozenDigest(project, attempt string, latestEpoch int) string {
-	h := sha256.Sum256([]byte(project + "\x00" + strings.TrimSpace(attempt) + "\x00" + strconv.Itoa(latestEpoch)))
+func computeAttemptDigest(project, attempt string) string {
+	h := sha256.Sum256([]byte("attempt\x00" + project + "\x00" + strings.TrimSpace(attempt)))
 	return hex.EncodeToString(h[:])
 }
 
@@ -416,8 +538,4 @@ func writePrivateJSONAtomic(path string, v any) error {
 	}
 	cleanup = false
 	return nil
-}
-
-func equalStringSlices(a, b []string) bool {
-	return slices.Equal(a, b)
 }

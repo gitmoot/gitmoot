@@ -659,6 +659,7 @@ func TestBoardReplayProductionCodeHasNoLiveSideEffectImports(t *testing.T) {
 		"errors":        true,
 		"fmt":           true,
 		"io":            true,
+		"maps":          true,
 		"math":          true,
 		"slices":        true,
 		"sort":          true,

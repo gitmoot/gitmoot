@@ -1,25 +1,31 @@
 package boardreplay
 
 import (
-	"slices"
 	"sort"
 )
 
-// RoleTimeAggregate aggregates exclusive role-time totals across a cohort,
-// keeping working (executing), waiting on a named condition, blocked, queued,
-// finished, actionable idle, and unknown strictly separate. Inactivity without
-// positive availability + actionable work stays in unknown, never idle or working.
+// RoleTimeStateMetric tracks one exclusive role-time state across a cohort
+// using its matching stream-coverage Known flag so uncovered states remain nil
+// (missing != 0).
+type RoleTimeStateMetric struct {
+	ObservedCount int      `json:"observed_count"`
+	EligibleCount int      `json:"eligible_count"`
+	MissingCount  int      `json:"missing_count"`
+	TotalSeconds  *float64 `json:"total_seconds"`
+}
+
+// RoleTimeAggregate aggregates exclusive role-time totals per state across a
+// cohort, keeping working (executing), waiting on a named condition, blocked,
+// queued, finished, actionable idle, and unknown strictly separate with
+// per-state coverage denominators.
 type RoleTimeAggregate struct {
-	ObservedUnits        int      `json:"observed_units"`
-	EligibleUnits        int      `json:"eligible_units"`
-	MissingUnits         int      `json:"missing_units"`
-	BlockedSeconds       *float64 `json:"blocked_seconds"`
-	ExecutingSeconds     *float64 `json:"executing_seconds"`
-	QueuedSeconds        *float64 `json:"queued_seconds"`
-	ActionableIdleSec    *float64 `json:"actionable_idle_seconds"`
-	WaitingOnCondSeconds *float64 `json:"waiting_on_condition_seconds"`
-	FinishedSeconds      *float64 `json:"finished_seconds"`
-	UnknownSeconds       *float64 `json:"unknown_seconds"`
+	Blocked            RoleTimeStateMetric `json:"blocked"`
+	Executing          RoleTimeStateMetric `json:"executing"`
+	Queued             RoleTimeStateMetric `json:"queued"`
+	ActionableIdle     RoleTimeStateMetric `json:"actionable_idle"`
+	WaitingOnCondition RoleTimeStateMetric `json:"waiting_on_condition"`
+	Finished           RoleTimeStateMetric `json:"finished"`
+	Unknown            RoleTimeStateMetric `json:"unknown"`
 }
 
 // WakeAggregate summarizes cohort wake volume, cause, and actionability with
@@ -33,8 +39,9 @@ type WakeAggregate struct {
 	ByCause          map[string]int             `json:"by_cause,omitempty"`
 }
 
-// CostAggregate summarizes disjoint coordination cost dimensions across a cohort.
-// Every metric keeps nil stats when observed count < MinCohortSize or unobserved.
+// CostAggregate summarizes disjoint coordination cost dimensions across a
+// cohort. Only units with complete observations (MissingCount == 0) count as
+// observed; partial or missing cost records remain counted as missing.
 type CostAggregate struct {
 	InputTokens       DistributionSummary `json:"input_tokens"`
 	OutputTokens      DistributionSummary `json:"output_tokens"`
@@ -45,26 +52,42 @@ type CostAggregate struct {
 	DeliveryLatencyMs DistributionSummary `json:"delivery_latency_ms"`
 }
 
-// ActivityOverheadBand reports aggregate delivery bytes and latency with the
-// optional observer disabled vs enabled within one activity band (empty, normal,
-// burst, or unknown). Delta means are nil unless both off and on have at least
-// MinCohortSize observed samples.
-type ActivityOverheadBand struct {
-	ActivityBand       string               `json:"activity_band"`
-	UnitCount          int                  `json:"unit_count,omitempty"`
-	Suppressed         bool                 `json:"suppressed"`
-	SuppressionReason  string               `json:"suppression_reason,omitempty"`
-	ObserverOffBytes   *DistributionSummary `json:"observer_off_bytes,omitempty"`
-	ObserverOnBytes    *DistributionSummary `json:"observer_on_bytes,omitempty"`
-	ObserverOffLatency *DistributionSummary `json:"observer_off_latency_ms,omitempty"`
-	ObserverOnLatency  *DistributionSummary `json:"observer_on_latency_ms,omitempty"`
-	BytesDeltaMean     *float64             `json:"bytes_delta_mean"`
-	LatencyMsDeltaMean *float64             `json:"latency_ms_delta_mean"`
+// ObserverDistribution is a non-invertible aggregate distribution for external
+// observer export. At minCohortSize <= ObservedCount < 2*minCohortSize (e.g.
+// n = 3..5), only Mean is emitted so small cohorts cannot be algebraically
+// inverted via quartiles/median. Median and IQR width are emitted only once
+// ObservedCount >= 2*minCohortSize; individual Q1 and Q3 are never emitted.
+type ObserverDistribution struct {
+	ObservedCount int      `json:"observed_count"`
+	EligibleCount int      `json:"eligible_count"`
+	MissingCount  int      `json:"missing_count"`
+	Mean          *float64 `json:"mean"`
+	Median        *float64 `json:"median,omitempty"`
+	IQR           *float64 `json:"iqr,omitempty"`
 }
 
-// CohortMetrics extends CohortSummary with aggregated role-time states, wake
-// causes/classifications, disjoint cost metrics, and classification provenance
-// while enforcing MinCohortSize suppression.
+// CellObserverOverhead compares observer-disabled vs observer-enabled delivery
+// bytes and latency STRICTLY WITHIN a single live (arm, stratum, activity_band)
+// cell (never mixing shadow with live or pooling across arms/strata). Both
+// observer-off and observer-on groups must have >= minCohortSize complete
+// observations (and any unlabeled remainder must be 0 or >= minCohortSize)
+// before stats or deltas are emitted.
+type CellObserverOverhead struct {
+	Suppressed         bool                  `json:"suppressed"`
+	SuppressionReason  string                `json:"suppression_reason,omitempty"`
+	Inconclusive       bool                  `json:"inconclusive"`
+	InconclusiveReason string                `json:"inconclusive_reason,omitempty"`
+	ObserverOffBytes   *ObserverDistribution `json:"observer_off_bytes,omitempty"`
+	ObserverOnBytes    *ObserverDistribution `json:"observer_on_bytes,omitempty"`
+	ObserverOffLatency *ObserverDistribution `json:"observer_off_latency_ms,omitempty"`
+	ObserverOnLatency  *ObserverDistribution `json:"observer_on_latency_ms,omitempty"`
+	BytesDeltaMean     *float64              `json:"bytes_delta_mean"`
+	LatencyMsDeltaMean *float64              `json:"latency_ms_delta_mean"`
+}
+
+// CohortMetrics extends CohortSummary with aggregated per-state role-time,
+// wake causes/classifications, complete-only disjoint cost metrics, and
+// classification provenance while enforcing MinCohortSize suppression.
 type CohortMetrics struct {
 	CohortSummary
 	SuppressionReason        string             `json:"suppression_reason,omitempty"`
@@ -75,31 +98,32 @@ type CohortMetrics struct {
 }
 
 // MetricsSummary is the deterministic, cohort-level aggregation derived from
-// sanitized UnitMeasurement records (either directly from Replay or from closed
-// frozen measurement records that outlive raw board expiry).
+// sanitized UnitMeasurement records (offline analysis summary, preserving exact
+// baseline parity with Replay on Cohorts and Comparisons).
 type MetricsSummary struct {
-	ContractVersion          string                 `json:"contract_version"`
-	MinCohortSize            int                    `json:"min_cohort_size"`
-	Cohorts                  []CohortMetrics        `json:"cohorts"`
-	Comparisons              []ArmComparison        `json:"comparisons"`
-	ObserverOverhead         []ActivityOverheadBand `json:"observer_overhead"`
-	ClassificationProvenance map[string]int         `json:"classification_provenance"`
-	SuppressedCohorts        int                    `json:"suppressed_cohorts"`
+	ContractVersion          string          `json:"contract_version"`
+	MinCohortSize            int             `json:"min_cohort_size"`
+	Cohorts                  []CohortMetrics `json:"cohorts"`
+	Comparisons              []ArmComparison `json:"comparisons"`
+	ClassificationProvenance map[string]int  `json:"classification_provenance"`
+	SuppressedCohorts        int             `json:"suppressed_cohorts"`
 }
 
-// AggregateMetrics computes cohort-level metrics, arm comparisons (B vs A and
-// C vs A only, never mixing shadow with live arms), and observer on/off overhead
-// from sanitized UnitMeasurement records with identical baseline parity to Replay.
+type cohortKey struct {
+	arm     Arm
+	stratum string
+}
+
+// AggregateMetrics computes cohort-level metrics and arm comparisons (B vs A
+// and C vs A only, never mixing shadow with live arms) from sanitized
+// UnitMeasurement records with baseline parity to Replay. Any cohort hidden by
+// small-cohort or complementary suppression is excluded from arm comparisons.
 func AggregateMetrics(units []UnitMeasurement, minCohortSize int) MetricsSummary {
 	if minCohortSize < DefaultMinCohortSize {
 		minCohortSize = DefaultMinCohortSize
 	}
 	baseCohorts, _ := buildCohorts(units, minCohortSize)
 
-	type cohortKey struct {
-		arm     Arm
-		stratum string
-	}
 	grouped := map[cohortKey][]UnitMeasurement{}
 	for _, u := range units {
 		k := cohortKey{arm: normalizeArm(u.Arm), stratum: u.Stratum.Key()}
@@ -110,76 +134,100 @@ func AggregateMetrics(units []UnitMeasurement, minCohortSize int) MetricsSummary
 	for _, base := range baseCohorts {
 		k := cohortKey{arm: base.Arm, stratum: base.Stratum.Key()}
 		members := grouped[k]
-		cm := CohortMetrics{CohortSummary: base}
 		if base.Suppressed {
-			cm.SuppressionReason = "small_cohort"
-			cohorts = append(cohorts, cm)
+			cohorts = append(cohorts, suppressedCohortMetrics(base.Arm, base.Stratum, base.UnitCount, "small_cohort"))
 			continue
 		}
 		rt := aggregateRoleTime(members, minCohortSize)
 		wakes := aggregateWakes(members, minCohortSize)
 		costs := aggregateCosts(members, minCohortSize)
-		cm.RoleTime = &rt
-		cm.Wakes = &wakes
-		cm.Costs = &costs
-		cm.ClassificationProvenance = countClassificationSources(members)
-		cohorts = append(cohorts, cm)
+		cohorts = append(cohorts, CohortMetrics{
+			CohortSummary:            base,
+			RoleTime:                 &rt,
+			Wakes:                    &wakes,
+			Costs:                    &costs,
+			ClassificationProvenance: countClassificationSources(members),
+		})
 	}
 
-	// Complementary suppression: ensure that whenever any cohort is suppressed,
-	// the combined pool of hidden units across suppressed cohorts is at least
-	// minCohortSize (both within each arm and across the whole feed) so
-	// arithmetic subtraction against totals can never isolate < minCohortSize units.
 	applyComplementaryCohortSuppression(cohorts, minCohortSize)
 
+	suppressedKeys := map[cohortKey]bool{}
 	suppressedCount := 0
 	for _, c := range cohorts {
 		if c.Suppressed {
 			suppressedCount++
+			suppressedKeys[cohortKey{arm: c.Arm, stratum: c.Stratum.Key()}] = true
 		}
 	}
 
-	overhead := buildObserverOverhead(units, minCohortSize)
-	applyComplementaryOverheadSuppression(overhead, minCohortSize)
+	// Exclude any unit whose cohort was hidden by small-cohort or complementary
+	// suppression so arm comparisons never republish hidden cohorts.
+	visibleUnits := make([]UnitMeasurement, 0, len(units))
+	for _, u := range units {
+		k := cohortKey{arm: normalizeArm(u.Arm), stratum: u.Stratum.Key()}
+		if !suppressedKeys[k] {
+			visibleUnits = append(visibleUnits, u)
+		}
+	}
 
 	return MetricsSummary{
 		ContractVersion:          ContractVersion,
 		MinCohortSize:            minCohortSize,
 		Cohorts:                  cohorts,
-		Comparisons:              []ArmComparison{compareArms(units, ArmA, ArmB, minCohortSize), compareArms(units, ArmA, ArmC, minCohortSize)},
-		ObserverOverhead:         overhead,
+		Comparisons:              []ArmComparison{compareArms(visibleUnits, ArmA, ArmB, minCohortSize), compareArms(visibleUnits, ArmA, ArmC, minCohortSize)},
 		ClassificationProvenance: countClassificationSources(units),
 		SuppressedCohorts:        suppressedCount,
 	}
 }
 
+func suppressedCohortMetrics(arm Arm, stratum Stratum, origCount int, reason string) CohortMetrics {
+	if reason == "" {
+		reason = "small_cohort"
+	}
+	return CohortMetrics{
+		CohortSummary: CohortSummary{
+			Arm:        arm,
+			Stratum:    stratum,
+			UnitCount:  origCount,
+			Suppressed: true,
+		},
+		SuppressionReason: reason,
+	}
+}
+
 func aggregateRoleTime(members []UnitMeasurement, minCohortSize int) RoleTimeAggregate {
-	rt := RoleTimeAggregate{EligibleUnits: len(members)}
-	var blocked, executing, queued, idle, waiting, finished, unknown float64
-	for _, m := range members {
-		if len(m.Measures.ExclusiveRoleSeconds) == 0 && !m.Measures.ActionableIdleSeconds.Known {
-			rt.MissingUnits++
-			continue
+	stateMetric := func(state RoleTimeState, isKnown func(UnitMeasurement) bool) RoleTimeStateMetric {
+		out := RoleTimeStateMetric{EligibleCount: len(members)}
+		var sum float64
+		for _, m := range members {
+			if !isKnown(m) {
+				out.MissingCount++
+				continue
+			}
+			out.ObservedCount++
+			sum += m.Measures.ExclusiveRoleSeconds[state]
 		}
-		rt.ObservedUnits++
-		blocked += m.Measures.ExclusiveRoleSeconds[RoleStateBlocked]
-		executing += m.Measures.ExclusiveRoleSeconds[RoleStateExecuting]
-		queued += m.Measures.ExclusiveRoleSeconds[RoleStateQueued]
-		idle += m.Measures.ExclusiveRoleSeconds[RoleStateActionableIdle]
-		waiting += m.Measures.ExclusiveRoleSeconds[RoleStateWaitingOnCondition]
-		finished += m.Measures.ExclusiveRoleSeconds[RoleStateFinished]
-		unknown += m.Measures.ExclusiveRoleSeconds[RoleStateUnknown]
+		if out.ObservedCount >= minCohortSize {
+			out.TotalSeconds = floatPtr(sum)
+		}
+		return out
 	}
-	if rt.ObservedUnits >= minCohortSize {
-		rt.BlockedSeconds = floatPtr(blocked)
-		rt.ExecutingSeconds = floatPtr(executing)
-		rt.QueuedSeconds = floatPtr(queued)
-		rt.ActionableIdleSec = floatPtr(idle)
-		rt.WaitingOnCondSeconds = floatPtr(waiting)
-		rt.FinishedSeconds = floatPtr(finished)
-		rt.UnknownSeconds = floatPtr(unknown)
+	allCoreKnown := func(m UnitMeasurement) bool {
+		return m.Measures.BlockedUnionSeconds.Known &&
+			m.Measures.ExecutionUnionSeconds.Known &&
+			m.Measures.QueueUnionSeconds.Known &&
+			m.Measures.ActionableIdleSeconds.Known
 	}
-	return rt
+	return RoleTimeAggregate{
+		Blocked:            stateMetric(RoleStateBlocked, func(m UnitMeasurement) bool { return m.Measures.BlockedUnionSeconds.Known }),
+		Executing:          stateMetric(RoleStateExecuting, func(m UnitMeasurement) bool { return m.Measures.ExecutionUnionSeconds.Known }),
+		Queued:             stateMetric(RoleStateQueued, func(m UnitMeasurement) bool { return m.Measures.QueueUnionSeconds.Known }),
+		ActionableIdle:     stateMetric(RoleStateActionableIdle, func(m UnitMeasurement) bool { return m.Measures.ActionableIdleSeconds.Known }),
+		WaitingOnCondition: stateMetric(RoleStateWaitingOnCondition, allCoreKnown),
+		Finished:           stateMetric(RoleStateFinished, allCoreKnown),
+		Unknown:            stateMetric(RoleStateUnknown, allCoreKnown),
+	}
 }
 
 func aggregateWakes(members []UnitMeasurement, minCohortSize int) WakeAggregate {
@@ -218,30 +266,44 @@ func aggregateWakes(members []UnitMeasurement, minCohortSize int) WakeAggregate 
 	return wa
 }
 
+func completeTokenMetric(m TokenCostMetric) (float64, bool) {
+	if m.Total == nil || m.MissingCount > 0 || m.ObservedCount == 0 {
+		return 0, false
+	}
+	return float64(*m.Total), true
+}
+
+func completeFloatMetric(m CostMetric) (float64, bool) {
+	if m.Total == nil || m.MissingCount > 0 || m.ObservedCount == 0 {
+		return 0, false
+	}
+	return *m.Total, true
+}
+
 func aggregateCosts(members []UnitMeasurement, minCohortSize int) CostAggregate {
 	n := len(members)
 	var inTok, outTok, cacheTok, runnerSec, opMin, delBytes, delLat []float64
 	for _, m := range members {
-		if m.Measures.InputTokens.Total != nil {
-			inTok = append(inTok, float64(*m.Measures.InputTokens.Total))
+		if v, ok := completeTokenMetric(m.Measures.InputTokens); ok {
+			inTok = append(inTok, v)
 		}
-		if m.Measures.OutputTokens.Total != nil {
-			outTok = append(outTok, float64(*m.Measures.OutputTokens.Total))
+		if v, ok := completeTokenMetric(m.Measures.OutputTokens); ok {
+			outTok = append(outTok, v)
 		}
-		if m.Measures.CacheTokens.Total != nil {
-			cacheTok = append(cacheTok, float64(*m.Measures.CacheTokens.Total))
+		if v, ok := completeTokenMetric(m.Measures.CacheTokens); ok {
+			cacheTok = append(cacheTok, v)
 		}
-		if m.Measures.RunnerSeconds.Total != nil {
-			runnerSec = append(runnerSec, *m.Measures.RunnerSeconds.Total)
+		if v, ok := completeFloatMetric(m.Measures.RunnerSeconds); ok {
+			runnerSec = append(runnerSec, v)
 		}
-		if m.Measures.OperatorMinutes.Total != nil {
-			opMin = append(opMin, *m.Measures.OperatorMinutes.Total)
+		if v, ok := completeFloatMetric(m.Measures.OperatorMinutes); ok {
+			opMin = append(opMin, v)
 		}
-		if m.Measures.DeliveryBytes.Total != nil {
-			delBytes = append(delBytes, float64(*m.Measures.DeliveryBytes.Total))
+		if v, ok := completeTokenMetric(m.Measures.DeliveryBytes); ok {
+			delBytes = append(delBytes, v)
 		}
-		if m.Measures.DeliveryLatencyMs.Total != nil {
-			delLat = append(delLat, *m.Measures.DeliveryLatencyMs.Total)
+		if v, ok := completeFloatMetric(m.Measures.DeliveryLatencyMs); ok {
+			delLat = append(delLat, v)
 		}
 	}
 	return CostAggregate{
@@ -255,72 +317,143 @@ func aggregateCosts(members []UnitMeasurement, minCohortSize int) CostAggregate 
 	}
 }
 
-func buildObserverOverhead(units []UnitMeasurement, minCohortSize int) []ActivityOverheadBand {
-	byBand := map[string][]UnitMeasurement{}
-	var bands []string
-	for _, u := range units {
-		b := normalizeActivityBand(u.WorkloadMode)
-		if _, ok := byBand[b]; !ok {
-			bands = append(bands, b)
-		}
-		byBand[b] = append(byBand[b], u)
+func summarizeObserverDist(values []float64, eligible, minCohortSize int) ObserverDistribution {
+	full := summarizeDist(values, eligible, minCohortSize)
+	out := ObserverDistribution{
+		ObservedCount: full.ObservedCount,
+		EligibleCount: full.EligibleCount,
+		MissingCount:  full.MissingCount,
+		Mean:          full.Mean,
 	}
-	bandOrder := map[string]int{"empty": 0, "normal": 1, "burst": 2, "unknown": 3}
-	sort.Slice(bands, func(i, j int) bool {
-		if bandOrder[bands[i]] != bandOrder[bands[j]] {
-			return bandOrder[bands[i]] < bandOrder[bands[j]]
-		}
-		return bands[i] < bands[j]
-	})
-
-	out := make([]ActivityOverheadBand, 0, len(bands))
-	for _, b := range bands {
-		members := byBand[b]
-		row := ActivityOverheadBand{
-			ActivityBand: b,
-			UnitCount:    len(members),
-		}
-		if len(members) < minCohortSize {
-			row.Suppressed = true
-			row.SuppressionReason = "small_cohort"
-			out = append(out, row)
-			continue
-		}
-		var offBytes, onBytes, offLat, onLat []float64
-		for _, m := range members {
-			if m.Measures.DeliveryBytesObserverOff.Total != nil {
-				offBytes = append(offBytes, float64(*m.Measures.DeliveryBytesObserverOff.Total))
-			}
-			if m.Measures.DeliveryBytesObserverOn.Total != nil {
-				onBytes = append(onBytes, float64(*m.Measures.DeliveryBytesObserverOn.Total))
-			}
-			if m.Measures.DeliveryLatencyMsObserverOff.Total != nil {
-				offLat = append(offLat, *m.Measures.DeliveryLatencyMsObserverOff.Total)
-			}
-			if m.Measures.DeliveryLatencyMsObserverOn.Total != nil {
-				onLat = append(onLat, *m.Measures.DeliveryLatencyMsObserverOn.Total)
-			}
-		}
-		n := len(members)
-		offBDist := summarizeDist(offBytes, n, minCohortSize)
-		onBDist := summarizeDist(onBytes, n, minCohortSize)
-		offLDist := summarizeDist(offLat, n, minCohortSize)
-		onLDist := summarizeDist(onLat, n, minCohortSize)
-		row.ObserverOffBytes = &offBDist
-		row.ObserverOnBytes = &onBDist
-		row.ObserverOffLatency = &offLDist
-		row.ObserverOnLatency = &onLDist
-		if offBDist.Mean != nil && onBDist.Mean != nil {
-			delta := *onBDist.Mean - *offBDist.Mean
-			row.BytesDeltaMean = &delta
-		}
-		if offLDist.Mean != nil && onLDist.Mean != nil {
-			delta := *onLDist.Mean - *offLDist.Mean
-			row.LatencyMsDeltaMean = &delta
-		}
-		out = append(out, row)
+	// Median and IQR width are published only once ObservedCount >= 2*minCohortSize
+	// so small cohorts (e.g. n = 3..5) cannot be inverted to individual values.
+	if full.ObservedCount >= 2*minCohortSize {
+		out.Median = full.Median
+		out.IQR = full.IQR
 	}
 	return out
+}
+
+func toObserverDist(d *DistributionSummary, minCohortSize int) *ObserverDistribution {
+	if d == nil {
+		return nil
+	}
+	out := ObserverDistribution{
+		ObservedCount: d.ObservedCount,
+		EligibleCount: d.EligibleCount,
+		MissingCount:  d.MissingCount,
+		Mean:          d.Mean,
+	}
+	if d.ObservedCount >= 2*minCohortSize {
+		out.Median = d.Median
+		out.IQR = d.IQR
+	}
+	return &out
+}
+
+// buildCellObserverOverhead computes observer off vs on delivery overhead
+// strictly within one (arm, stratum, activity_band) cell.
+//
+// Shadow mode is excluded (never mixed with live samples). For each delivery
+// dimension (bytes and latency independently), both off and on complete sample
+// counts must be >= minCohortSize AND any remainder against the cell's complete
+// delivery total must be 0 or >= minCohortSize so neither cross-arm confounding
+// nor within-cell subtraction can isolate < minCohortSize units.
+func buildCellObserverOverhead(arm Arm, members []UnitMeasurement, minCohortSize int) *CellObserverOverhead {
+	if arm == ArmShadow || arm == ArmUnknown {
+		return &CellObserverOverhead{
+			Inconclusive:       true,
+			InconclusiveReason: "observer_overhead_live_arms_only",
+		}
+	}
+	var offBytes, onBytes, offLat, onLat []float64
+	offUnits := 0
+	onUnits := 0
+	mixedOrUnlabeled := 0
+	totalCompleteBytes := 0
+	totalCompleteLat := 0
+	for _, m := range members {
+		if _, ok := completeTokenMetric(m.Measures.DeliveryBytes); ok {
+			totalCompleteBytes++
+		}
+		if _, ok := completeFloatMetric(m.Measures.DeliveryLatencyMs); ok {
+			totalCompleteLat++
+		}
+		offB, hasOffB := completeTokenMetric(m.Measures.DeliveryBytesObserverOff)
+		onB, hasOnB := completeTokenMetric(m.Measures.DeliveryBytesObserverOn)
+		offL, hasOffL := completeFloatMetric(m.Measures.DeliveryLatencyMsObserverOff)
+		onL, hasOnL := completeFloatMetric(m.Measures.DeliveryLatencyMsObserverOn)
+		hasOff := hasOffB || hasOffL
+		hasOn := hasOnB || hasOnL
+		switch {
+		case hasOff && !hasOn:
+			offUnits++
+			if hasOffB {
+				offBytes = append(offBytes, offB)
+			}
+			if hasOffL {
+				offLat = append(offLat, offL)
+			}
+		case hasOn && !hasOff:
+			onUnits++
+			if hasOnB {
+				onBytes = append(onBytes, onB)
+			}
+			if hasOnL {
+				onLat = append(onLat, onL)
+			}
+		default:
+			mixedOrUnlabeled++
+		}
+	}
+	if offUnits == 0 && onUnits == 0 {
+		return &CellObserverOverhead{
+			Inconclusive:       true,
+			InconclusiveReason: "missing_observer_split",
+		}
+	}
+	if offUnits < minCohortSize || onUnits < minCohortSize || (mixedOrUnlabeled > 0 && mixedOrUnlabeled < minCohortSize) {
+		return &CellObserverOverhead{
+			Suppressed:         true,
+			SuppressionReason:  "small_observer_split",
+			Inconclusive:       true,
+			InconclusiveReason: "insufficient_within_cell_observer_samples",
+		}
+	}
+	bytesRem := totalCompleteBytes - len(offBytes) - len(onBytes)
+	latRem := totalCompleteLat - len(offLat) - len(onLat)
+	bytesSafe := len(offBytes) >= minCohortSize && len(onBytes) >= minCohortSize && bytesRem >= 0 && (bytesRem == 0 || bytesRem >= minCohortSize)
+	latSafe := len(offLat) >= minCohortSize && len(onLat) >= minCohortSize && latRem >= 0 && (latRem == 0 || latRem >= minCohortSize)
+	if !bytesSafe && !latSafe {
+		return &CellObserverOverhead{
+			Suppressed:         true,
+			SuppressionReason:  "small_observer_split",
+			Inconclusive:       true,
+			InconclusiveReason: "insufficient_within_cell_observer_samples",
+		}
+	}
+	res := &CellObserverOverhead{}
+	if bytesSafe {
+		offBDist := summarizeObserverDist(offBytes, offUnits, minCohortSize)
+		onBDist := summarizeObserverDist(onBytes, onUnits, minCohortSize)
+		res.ObserverOffBytes = &offBDist
+		res.ObserverOnBytes = &onBDist
+		if offBDist.Mean != nil && onBDist.Mean != nil {
+			delta := *onBDist.Mean - *offBDist.Mean
+			res.BytesDeltaMean = &delta
+		}
+	}
+	if latSafe {
+		offLDist := summarizeObserverDist(offLat, offUnits, minCohortSize)
+		onLDist := summarizeObserverDist(onLat, onUnits, minCohortSize)
+		res.ObserverOffLatency = &offLDist
+		res.ObserverOnLatency = &onLDist
+		if offLDist.Mean != nil && onLDist.Mean != nil {
+			delta := *onLDist.Mean - *offLDist.Mean
+			res.LatencyMsDeltaMean = &delta
+		}
+	}
+	return res
 }
 
 func countClassificationSources(units []UnitMeasurement) map[string]int {
@@ -337,33 +470,26 @@ func applyComplementaryCohortSuppression(cohorts []CohortMetrics, minCohortSize 
 	for i := range cohorts {
 		origCounts[i] = cohorts[i].UnitCount
 	}
-	// First enforce per-arm complementary suppression (within each arm, if any
-	// stratum is suppressed and total hidden units in that arm < minCohortSize,
-	// suppress the smallest unsuppressed sibling(s) until hidden >= minCohortSize).
 	byArm := map[Arm][]int{}
 	for i := range cohorts {
 		byArm[cohorts[i].Arm] = append(byArm[cohorts[i].Arm], i)
 	}
 	for _, idxs := range byArm {
 		enforceComplementaryPool(idxs, func(i int) bool { return cohorts[i].Suppressed }, func(i int) int { return origCounts[i] }, func(i int) {
-			cohorts[i].Suppressed = true
-			cohorts[i].SuppressionReason = "complementary_suppression"
+			cohorts[i] = suppressedCohortMetrics(cohorts[i].Arm, cohorts[i].Stratum, 0, "complementary_suppression")
 		}, minCohortSize)
 	}
-	// Then enforce feed-wide complementary suppression so subtracting all
-	// unsuppressed cohorts from EligibleUnits can never isolate < minCohortSize units.
 	all := make([]int, len(cohorts))
 	for i := range cohorts {
 		all[i] = i
 	}
 	enforceComplementaryPool(all, func(i int) bool { return cohorts[i].Suppressed }, func(i int) int { return origCounts[i] }, func(i int) {
-		cohorts[i].Suppressed = true
-		cohorts[i].SuppressionReason = "complementary_suppression"
+		cohorts[i] = suppressedCohortMetrics(cohorts[i].Arm, cohorts[i].Stratum, 0, "complementary_suppression")
 	}, minCohortSize)
 
 	for i := range cohorts {
 		if cohorts[i].Suppressed {
-			clearCohortMetrics(&cohorts[i], cohorts[i].SuppressionReason)
+			cohorts[i] = suppressedCohortMetrics(cohorts[i].Arm, cohorts[i].Stratum, 0, cohorts[i].SuppressionReason)
 		}
 	}
 }
@@ -401,69 +527,4 @@ func enforceComplementaryPool(idxs []int, isSuppressed func(int) bool, countOf f
 		hiddenCells++
 		suppress(idx)
 	}
-}
-
-func clearCohortMetrics(c *CohortMetrics, reason string) {
-	if reason == "" {
-		reason = "small_cohort"
-	}
-	c.Suppressed = true
-	c.SuppressionReason = reason
-	c.UnitCount = 0
-	c.OutcomeCounts = nil
-	c.ReleaseTimeSec = nil
-	c.ActionableWait = nil
-	c.ActionableIdle = nil
-	c.Relays = nil
-	c.Duplicates = nil
-	c.WakesTotal = nil
-	c.TotalTokens = nil
-	c.GatesMissed = nil
-	c.GatesUnverify = nil
-	c.GatesRequired = nil
-	c.HandoffMissed = nil
-	c.HandoffUnver = nil
-	c.HandoffReq = nil
-	c.RoleTime = nil
-	c.Wakes = nil
-	c.Costs = nil
-	c.ClassificationProvenance = nil
-}
-
-func applyComplementaryOverheadSuppression(bands []ActivityOverheadBand, minCohortSize int) {
-	origCounts := make([]int, len(bands))
-	for i := range bands {
-		origCounts[i] = bands[i].UnitCount
-	}
-	all := make([]int, len(bands))
-	for i := range bands {
-		all[i] = i
-	}
-	enforceComplementaryPool(all, func(i int) bool { return bands[i].Suppressed }, func(i int) int { return origCounts[i] }, func(i int) {
-		bands[i] = ActivityOverheadBand{
-			ActivityBand:      bands[i].ActivityBand,
-			Suppressed:        true,
-			SuppressionReason: "complementary_suppression",
-		}
-	}, minCohortSize)
-	for i := range bands {
-		if bands[i].Suppressed {
-			bands[i].UnitCount = 0
-		}
-	}
-}
-
-func cloneStringIntMap(in map[string]int) map[string]int {
-	if in == nil {
-		return nil
-	}
-	out := make(map[string]int, len(in))
-	for k, v := range in {
-		out[k] = v
-	}
-	return out
-}
-
-func cloneStrings(in []string) []string {
-	return slices.Clone(in)
 }
