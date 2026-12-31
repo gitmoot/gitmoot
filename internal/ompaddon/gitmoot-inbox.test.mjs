@@ -82,6 +82,7 @@ test("directive verification comes only from the pinned delivery, never the prev
 	assert.doesNotMatch(header, /99|does not change your current task/);
 	idle = false;
 	await deliver(undefined, batch, "busy", "deliver", true);
+	await deliver(undefined, batch, "busy", "deliver_idle");
 	const working = await deliver(undefined, batch);
 	assert.deepEqual(working.options, { deliverAs: "aside", triggerTurn: false });
 	assert.equal(working.note.content, ordinary.content);
@@ -89,7 +90,13 @@ test("directive verification comes only from the pinned delivery, never the prev
 	await deliver(undefined, batch, "busy", "deliver", true);
 	hooks.get("agent_start")();
 	hooks.get("agent_end")();
-	const followup = await deliver(undefined, batch, undefined, "deliver", true);
+	hasDraft = true;
+	await deliver(undefined, batch, "draft", "deliver_idle");
+	hasDraft = false;
+	queued = true;
+	await deliver(undefined, batch, "busy", "deliver_idle");
+	queued = false;
+	const followup = await deliver(undefined, batch, undefined, "deliver_idle");
 	assert.equal(followup.note.content, ordinary.content);
 	assert.deepEqual(followup.options, { deliverAs: "aside", triggerTurn: true });
 	assert.deepEqual(ordinary.details.messageIds, batch);

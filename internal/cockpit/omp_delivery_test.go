@@ -229,6 +229,38 @@ func ompTestTarget() NotificationTarget {
 	return NotificationTarget{Selector: "agent:owner", PaneID: testPane, Kind: "omp"}
 }
 
+func TestOMPNotifyIdleOnly(t *testing.T) {
+	for _, tc := range []struct {
+		name, receipt        string
+		delivered, uncertain bool
+	}{
+		{"old session", `"status":"deferred","reason":"invalid"`, false, false},
+		{"idle", `"status":"accepted","mode":"idle"`, true, false},
+		{"unexpected working receipt", `"status":"accepted","mode":"working"`, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := newOMPRegistry(t)
+			addon := startFakeOMPAddon(t, dir, "rt", testPID, func(id string) string {
+				return `{"v":1,"id":"` + id + `",` + tc.receipt + `}`
+			})
+			notice := Notification{Prompt: "check progress", IdleOnly: true, MessageIDs: []string{"42"}}
+			delivered, uncertain, err := paneProcesses(t, testPane, testPID).agentNotify(context.Background(), dir, "", ompTestTarget(), notice)
+			var deferred *NotificationDeferred
+			if delivered != tc.delivered || uncertain != tc.uncertain || (err == nil) != delivered ||
+				errors.As(err, &deferred) != (!delivered && !uncertain) {
+				t.Fatalf("delivered=%v uncertain=%v err=%v", delivered, uncertain, err)
+			}
+			// A legacy session treats every deliver as ordinary mail. No
+			// fallback to that method, even after an explicit refusal.
+			_, requests := addon.seen()
+			if len(requests) != 1 || requests[0]["method"] != "deliver_idle" || requests[0]["content"] != notice.Prompt ||
+				fmt.Sprint(requests[0]["messageIds"]) != "[42]" {
+				t.Fatalf("unsafe or incomplete reminder: %v", requests)
+			}
+		})
+	}
+}
+
 func TestOMPNotifyReceiptDecidesOutcome(t *testing.T) {
 	for _, tc := range []struct {
 		name                 string

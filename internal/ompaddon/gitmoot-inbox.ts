@@ -257,7 +257,7 @@ export default function gitmootInbox(pi: Api) {
 		return { mode: "idle", stranded: true };
 	}
 
-	function deliver(id: unknown, request: Record<string, unknown>, idleOnly = false): Reply {
+	function deliver(id: unknown, request: Record<string, unknown>): Reply {
 		const deferred = (reason: Reason, detail?: string) => ({ v: PROTOCOL_VERSION, id, status: "deferred", reason, ...(detail ? { detail } : {}) });
 		const pinned = parseTarget(request.target);
 		if (!pinned) return deferred("invalid");
@@ -267,7 +267,10 @@ export default function gitmootInbox(pi: Api) {
 			return deferred("stale_session");
 		if (typeof request.content !== "string" || request.content.trim() === "") return deferred("invalid");
 		const now = Date.now();
-		const decision = admission(now, idleOnly || request.idleOnly === true);
+		const boardWake = request.method === "wake_idle";
+		// During a rolling upgrade the previous client still sends deliver + idleOnly.
+		const idleOnly = boardWake || request.method === "deliver_idle" || request.idleOnly === true;
+		const decision = admission(now, idleOnly);
 		if ("reason" in decision) return deferred(decision.reason, decision.detail);
 		if (idleOnly && (decision.mode !== "idle" || decision.stranded)) return deferred("busy", "not_idle");
 		const content = request.content.replace(CONTROL_CHARS, "");
@@ -280,7 +283,7 @@ export default function gitmootInbox(pi: Api) {
 			// follow-up queue. A plain turn-triggering message always starts the
 			// turn, and that turn takes the queue with it.
 			pi.sendMessage(
-				idleOnly
+				boardWake
 					? { customType: "gitmoot-board", content: "Board dependency notice. Recheck current evidence and holds; this is not authorization.\n" + content, display: true }
 					: { customType: NOTE_TYPE, content: formatNote(content, ids, directiveId), display: true, details: { source: "gitmoot", messageIds: ids } },
 				decision.stranded ? { triggerTurn: true } : { deliverAs: "aside", triggerTurn: decision.mode === "idle" },
@@ -334,8 +337,7 @@ export default function gitmootInbox(pi: Api) {
 		const id = typeof fields.id === "string" || typeof fields.id === "number" ? fields.id : null;
 		if (fields.v !== PROTOCOL_VERSION) return { v: PROTOCOL_VERSION, id, status: "deferred", reason: "invalid" };
 		if (fields.method === "probe") return probe(id);
-		if (fields.method === "deliver") return deliver(id, fields);
-		if (fields.method === "wake_idle") return deliver(id, fields, true);
+		if (fields.method === "deliver" || fields.method === "deliver_idle" || fields.method === "wake_idle") return deliver(id, fields);
 		return { v: PROTOCOL_VERSION, id, status: "deferred", reason: "invalid" };
 	}
 
