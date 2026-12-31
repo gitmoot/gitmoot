@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -330,6 +331,18 @@ func eventRuleMatchesAddressee(rule db.EventRule, event events.Event) bool {
 	return false
 }
 
+// repoNoticeRecipient is only for unnamed notices. Never fold this preference
+// into ownership: dismissal and merge escalation use the same owner resolver.
+func repoNoticeRecipient(cfg config.OrgConfig, repo string, resolution repoOwnerResolution) string {
+	if resolution.Owner != "" || len(resolution.Tied) < 2 {
+		return resolution.Owner
+	}
+	if role := cfg.NotificationRecipient(repo); role != "" && slices.Contains(resolution.Tied, role) {
+		return role
+	}
+	return ""
+}
+
 // addressBlockedEvent enriches every blocked event at the event-sink source
 // boundary before durable routing. Persisted job attribution
 // remains strongest only while that role belongs to the current live roster;
@@ -346,12 +359,17 @@ func (s *eventRuleSink) addressBlockedEvent(ctx context.Context, event events.Ev
 	}
 	targetRole := workflow.NormalizeActingOrgRole(event.WakeTargetRole)
 	persistedRole := ""
+	verifiedSource := true
 	if event.Cause == "blocked_since" || event.Cause == prStallCause {
 		persistedRole = targetRole
 	} else if s.store != nil && strings.TrimSpace(event.JobID) != "" {
+		// A failed lookup or inconsistent job is not evidence that a
+		// notification-only override can receive this job's details.
+		verifiedSource = false
 		if job, err := s.store.GetJob(ctx, event.JobID); err == nil {
 			if payload, err := daemonJobPayload(job); err == nil {
 				persistedRole = workflow.NormalizeActingOrgRole(payload.ActingOrgRole)
+				verifiedSource = strings.EqualFold(payload.Repo, event.Repo)
 			}
 		}
 	}
@@ -375,6 +393,9 @@ func (s *eventRuleSink) addressBlockedEvent(ctx context.Context, event events.Ev
 		}
 		resolution := resolveAttributedOrgOwner(roster, cfg, attributed, event.Repo)
 		targetRole = resolution.Owner
+		if verifiedSource && persistedRole == "" && len(event.WakeTargetRoles) == 0 {
+			targetRole = repoNoticeRecipient(cfg, event.Repo, resolution.repoOwnerResolution)
+		}
 		if targetRole == "" {
 			s.recordUnownedBlockedEvent(ctx, event, resolution.repoOwnerResolution)
 		}
@@ -390,7 +411,11 @@ func (s *eventRuleSink) addressMissingCheckoutEvent(ctx context.Context, event e
 		return event
 	}
 	if cfg, ok := s.loadOrgConfig(); ok {
-		event.WakeTargetRole = resolveRepoOrgOwner(loadOrgRoster(ctx, s.store, cfg), cfg, event.Repo).Owner
+		resolution := resolveRepoOrgOwner(loadOrgRoster(ctx, s.store, cfg), cfg, event.Repo)
+		event.WakeTargetRole = resolution.Owner
+		if len(event.WakeTargetRoles) == 0 {
+			event.WakeTargetRole = repoNoticeRecipient(cfg, event.Repo, resolution)
+		}
 	}
 	return event
 }
@@ -440,12 +465,16 @@ func (s *eventRuleSink) addressUnownedVerdictEvent(ctx context.Context, event ev
 	if !ok {
 		return event
 	}
-	owner := resolveRepoOrgOwner(loadOrgRoster(ctx, s.store, cfg), cfg, event.Repo).Owner
-	if owner == "" {
+	resolution := resolveRepoOrgOwner(loadOrgRoster(ctx, s.store, cfg), cfg, event.Repo)
+	recipient := resolution.Owner
+	if strings.EqualFold(payload.Repo, event.Repo) {
+		recipient = repoNoticeRecipient(cfg, event.Repo, resolution)
+	}
+	if recipient == "" {
 		return event
 	}
-	event.WakeTargetRole = owner
-	event.WakeTargetRoles = []string{owner}
+	event.WakeTargetRole = recipient
+	event.WakeTargetRoles = []string{recipient}
 	return event
 }
 

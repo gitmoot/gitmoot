@@ -759,6 +759,24 @@ gitmoot run show <run-id> --home $H
   walkthrough.
 - Clean up with `rm -rf /tmp/gm-demo`.
 
+## Choose who gets notices when repository ownership is tied
+
+Without a single owner, an unnamed blocked alert, missing-checkout notice or
+review verdict goes only to observers. To also notify one of the tied roles,
+name the exact repository and recipient in `config.toml`:
+
+```toml
+[org.notification_recipients]
+"acme/widget" = "maintainer"
+```
+
+`gitmoot org validate` shows the selection and flags a role that is no longer
+among the live, equally ranked claimants. An inactive choice never overrides
+a unique owner. Wildcards and duplicate repositories are invalid and disable
+the notification table. Explicit recipients, subscriptions, observers and
+permissions do not change. Remove the entry to restore the default for new
+notices. Already saved notices keep their recipients.
+
 ## Hand off with messages
 
 Direct handoffs work without a board. The [release board contract](BOARDS.md)

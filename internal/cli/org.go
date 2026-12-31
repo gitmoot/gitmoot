@@ -1075,6 +1075,18 @@ func runOrgValidateReality(ctx context.Context, paths config.Paths, cfg config.O
 		roles: len(roster.Members()), livePanes: len(snapshot.Panes), enabledRoutes: enabledRoutes,
 	}
 	var issues []string
+	repos, err := cfg.NotificationRepositories()
+	if err != nil {
+		issues = append(issues, err.Error())
+	}
+	for _, repo := range repos {
+		resolution := resolveRepoOrgOwner(roster, cfg, repo)
+		if len(resolution.Tied) < 2 || repoNoticeRecipient(cfg, repo, resolution) == "" {
+			issues = append(issues, fmt.Sprintf("notification recipient %s is not a tied claimant for %s", cfg.NotificationRecipient(repo), repo))
+			continue
+		}
+		fmt.Fprintf(stdout, "notification recipient %s: %s (ownership tied)\n", repo, cfg.NotificationRecipient(repo))
+	}
 	for _, role := range roster.Members() {
 		name := strings.ToLower(strings.TrimSpace(role.Name))
 		if humanOwnerRole(role) {
