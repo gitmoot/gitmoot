@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -1010,5 +1011,126 @@ func TestOrgDirectiveSendDoneTTLFlag(t *testing.T) {
 		if code := runMessage([]string{"directive", "send", "--home", home, "--to", "worker", "--done-ttl", bad, "body"}, &stdout, &stderr); code != 2 {
 			t.Fatalf("send --done-ttl %q exit=%d, want 2; stderr=%q", bad, code, stderr.String())
 		}
+	}
+}
+
+func TestOrgDirectiveAncestorAckDoesNotBlockDeliveryOrRecipientAcceptance(t *testing.T) {
+	home := directiveTestHome(t)
+	t.Setenv("GITMOOT_ORG_ROLE", "owner")
+
+	send := func(wf string) int64 {
+		t.Helper()
+		var stdout, stderr bytes.Buffer
+		if code := runMessage([]string{"directive", "send", "--home", home, "--to", "worker", "--campaign", wf, "execute work"}, &stdout, &stderr); code != 0 {
+			t.Fatalf("send(%s) code=%d stderr=%q", wf, code, stderr.String())
+		}
+		id, err := strconv.ParseInt(strings.Fields(stdout.String())[2], 10, 64)
+		if err != nil {
+			t.Fatalf("parse directive id from %q: %v", stdout.String(), err)
+		}
+		return id
+	}
+
+	// 1. Ancestor ack records supervisor receipt only, leaves wake pending,
+	// and allows the recipient to accept afterwards.
+	d1 := send("release/ancestor-then-accept")
+	var stdout, stderr bytes.Buffer
+	if code := runMessage([]string{"directive", "ack", fmt.Sprint(d1), "--home", home, "--role", "owner"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("ancestor ack code=%d out=%q err=%q", code, stdout.String(), stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "supervisor receipt only") || strings.Contains(stdout.String(), "accepted directive") {
+		t.Fatalf("ancestor ack stdout=%q, want supervisor receipt wording without acceptance", stdout.String())
+	}
+
+	store, err := dbtest.Open(t, config.PathsForHome(home).Database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = store.Close() }()
+	ctx := context.Background()
+
+	wakes, err := store.ListWakeOutbox(ctx, db.WakeOutboxStatePending)
+	if err != nil || !slices.ContainsFunc(wakes, func(w db.WakeOutboxEntry) bool { return w.TargetRole == "worker" && w.SourceID == fmt.Sprint(d1) }) {
+		t.Fatalf("worker wakes after ancestor ack = %+v, err=%v; want 1 pending wake", wakes, err)
+	}
+	open, err := store.ListOpenOrgDirectiveObligations(ctx, 10)
+	if err != nil || len(open) != 1 || open[0].AckedAt == "" {
+		t.Fatalf("open obligations after ancestor ack = %+v, err=%v; want AckedAt set", open, err)
+	}
+
+	// An explicit recipient receipt still does not accept ownership.
+	stdout.Reset()
+	stderr.Reset()
+	if code := runMessage([]string{"directive", "ack", fmt.Sprint(d1), "--home", home, "--role", "worker"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("recipient ack code=%d out=%q err=%q", code, stdout.String(), stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "receipt only") {
+		t.Fatalf("recipient ack stdout=%q, want receipt only", stdout.String())
+	}
+	m, err := store.GetMessage(ctx, d1, "worker")
+	if err != nil || m.Lifecycle != "pending" {
+		t.Fatalf("generic ack changed ownership: %+v %v", m, err)
+	}
+	wakes, err = store.ListWakeOutbox(ctx, db.WakeOutboxStateSuperseded)
+	if err != nil || len(wakes) != 1 || wakes[0].State != db.WakeOutboxStateSuperseded {
+		t.Fatalf("worker wakes after recipient ack = %+v, err=%v; want superseded", wakes, err)
+	}
+
+	// Repeat recipient ack reports the standing recipient receipt, not the ancestor's.
+	_, acceptNoteID, err := store.FindOrgDirectiveReceipt(ctx, "release/ancestor-then-accept", d1, []string{"recipient-ack"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := runMessage([]string{"directive", "ack", fmt.Sprint(d1), "--home", home, "--role", "worker"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("repeat recipient ack code=%d out=%q err=%q", code, stdout.String(), stderr.String())
+	}
+	if !strings.Contains(stdout.String(), fmt.Sprintf("recipient ack receipt (entry %d)", acceptNoteID)) {
+		t.Fatalf("repeat recipient ack stdout=%q, want standing recipient receipt entry %d", stdout.String(), acceptNoteID)
+	}
+
+	// 2. Ancestor ack followed by cancel: recipient ack must fail reporting cancel,
+	// not exit 0 on the standing ancestor ack.
+	d2 := send("release/ancestor-then-cancel")
+	stdout.Reset()
+	stderr.Reset()
+	if code := runMessage([]string{"directive", "ack", fmt.Sprint(d2), "--home", home, "--role", "owner"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("d2 ancestor ack code=%d err=%q", code, stderr.String())
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := runMessage([]string{"directive", "cancel", fmt.Sprint(d2), "--home", home, "--role", "owner"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("d2 cancel code=%d err=%q", code, stderr.String())
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := runMessage([]string{"directive", "ack", fmt.Sprint(d2), "--home", home, "--role", "worker"}, &stdout, &stderr); code != 1 {
+		t.Fatalf("recipient ack after ancestor ack + cancel code=%d, want 1; out=%q err=%q", code, stdout.String(), stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "cancel receipt") {
+		t.Fatalf("recipient ack after cancel stderr=%q, want standing cancel receipt", stderr.String())
+	}
+
+	// 3. Ancestor ack followed by done: recipient ack exits 0 reporting done,
+	// not the ancestor's ack.
+	d3 := send("release/ancestor-then-done")
+	stdout.Reset()
+	stderr.Reset()
+	if code := runMessage([]string{"directive", "ack", fmt.Sprint(d3), "--home", home, "--role", "owner"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("d3 ancestor ack code=%d err=%q", code, stderr.String())
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := runMessage([]string{"directive", "done", fmt.Sprint(d3), "--home", home, "--role", "worker"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("d3 done code=%d err=%q", code, stderr.String())
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := runMessage([]string{"directive", "ack", fmt.Sprint(d3), "--home", home, "--role", "worker"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("recipient ack after ancestor ack + done code=%d, want 0; out=%q err=%q", code, stdout.String(), stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "done receipt") {
+		t.Fatalf("recipient ack after done stdout=%q, want standing done receipt", stdout.String())
 	}
 }

@@ -587,6 +587,26 @@ func evaluateAwaitedFactTTLs(ctx context.Context, store *db.Store, orgConfig con
 	return nil
 }
 
+func handoffDue(h db.HandoffClock, cfg config.OrgConfig, override int64, now time.Time) (time.Time, time.Duration, bool) {
+	if h.Blocked || h.Refused {
+		return time.Time{}, 0, false
+	}
+	item := db.OrgDirectiveObligation{AckedAt: h.AcceptedAt, NudgeCount: h.Pings, DoneNudgeCount: h.ProgressPings, DoneTTLOverrideSeconds: override, LastNudgedAt: h.LastPing}
+	item.CreatedAt = h.CreatedAt
+	if h.UpdatedAt != "" {
+		if h.AcceptedAt == "" {
+			item.CreatedAt = h.UpdatedAt
+		} else {
+			item.AckedAt = h.UpdatedAt
+		}
+	}
+	anchor, ttl, _, _, due := directiveTTLDue(item, cfg, now)
+	if until := parseTranscriptStoreTime(h.Until); !until.IsZero() && !now.After(until) {
+		due = false
+	}
+	return anchor, ttl, due
+}
+
 func evaluateOrgDirectiveTTLs(ctx context.Context, store *db.Store, sink events.Sink, orgConfig config.OrgConfig, stdout io.Writer, now time.Time, deps directiveTTLDependencies) error {
 	if store == nil || sink == nil {
 		return nil
@@ -597,6 +617,41 @@ func evaluateOrgDirectiveTTLs(ctx context.Context, store *db.Store, sink events.
 		return err
 	}
 	workingSeats := directiveWorkingSeats(ctx, store, deps, stdout, now)
+	// Only structured, addressed threads have a recipient inbox. Retain the
+	// journal-only ladder for older notes without a conversation.
+	threads, err := store.DirectiveHandoffs(ctx, items)
+	if err != nil {
+		return err
+	}
+	for i := range items {
+		item := &items[i]
+		h, ok := threads[item.ID]
+		if !ok {
+			continue
+		}
+		item.AckedAt = h.AcceptedAt
+		item.NudgeCount = max(item.NudgeCount, h.Pings)
+		item.DoneNudgeCount = max(item.DoneNudgeCount, h.ProgressPings)
+		if h.Blocked || h.Refused || item.ExhaustedAt != "" || h.Until != "" && now.Before(parseTranscriptStoreTime(h.Until)) {
+			// A declared wait must not hold up unrelated actionable work.
+			item.DoneTTLOverrideSeconds = 0
+			item.NudgeCount = orgConfig.DirectiveMaxNudges()
+		}
+	}
+	peers, err := store.PeerHandoffs(ctx)
+	if err != nil {
+		return err
+	}
+	for _, h := range peers {
+		if _, ok := orgConfig.Role(h.Recipient); !ok || h.Recipient == orgChartRootRole {
+			continue
+		}
+		if _, _, due := handoffDue(h, orgConfig, -1, now); due {
+			if _, err := store.QueueHandoffFollowup(ctx, h, now, orgConfig.DirectiveMaxNudges()); err != nil {
+				writeLine(stdout, "peer handoff %d follow-up failed: %v", h.ID, err)
+			}
+		}
+	}
 	oldestOpenPerTarget := directiveOldestOpenPerTarget(items, orgConfig)
 	for _, item := range items {
 		from, to, _, _, ok := workflow.ParseOrgDirectiveNote(item.Body)
@@ -606,6 +661,42 @@ func evaluateOrgDirectiveTTLs(ctx context.Context, store *db.Store, sink events.
 				writeLine(stdout, "message directive %d malformed marker park failed: %v", item.ID, parkErr)
 			} else if parked {
 				writeLine(stdout, "message directive %d parked: malformed directive marker", item.ID)
+			}
+			continue
+		}
+		if h, tracked := threads[item.ID]; tracked {
+			if h.Sender != from || h.Recipient != to || item.ExhaustedAt != "" {
+				continue
+			}
+			if _, ok := orgConfig.Role(to); !ok {
+				continue
+			}
+			anchor, ttl, due := handoffDue(h, orgConfig, item.DoneTTLOverrideSeconds, now)
+			if !due {
+				continue
+			}
+			count, phase := item.NudgeCount, "acknowledgment"
+			if h.AcceptedAt != "" {
+				if older := oldestOpenPerTarget[directiveQueueKey(to, item.WorkflowID)]; older != 0 && older != item.ID {
+					continue
+				}
+				count, phase = item.DoneNudgeCount, "completion"
+			}
+			if count >= orgConfig.DirectiveMaxNudges() {
+				continue
+			}
+			sent, err := store.QueueHandoffFollowup(ctx, h, now, orgConfig.DirectiveMaxNudges())
+			if err != nil {
+				writeLine(stdout, "directive %d follow-up failed: %v", item.ID, err)
+			}
+			if !sent {
+				continue
+			}
+			if phase == "completion" {
+				notifyDirectiveSenderOverdue(ctx, store, orgConfig, item, from, to, anchor, ttl, workingSeats, stdout, now)
+			}
+			if count+1 >= orgConfig.DirectiveMaxNudges() {
+				events.EmitEvent(ctx, sink, buildDirectiveEscalationEvent(item, orgConfig, from, to, phase, count+1, now))
 			}
 			continue
 		}

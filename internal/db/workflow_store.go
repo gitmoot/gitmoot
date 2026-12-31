@@ -455,10 +455,10 @@ UPDATE workflow_notes SET workflow_id = workflow_id WHERE id = ?`, directiveID)
 	if affected != 1 {
 		return false, fmt.Errorf("directive %d not found", directiveID)
 	}
-	var workflowID string
+	var workflowID, directiveBody string
 	if err := tx.QueryRowContext(ctx,
-		`SELECT workflow_id FROM workflow_notes WHERE id = ?`, directiveID,
-	).Scan(&workflowID); err != nil {
+		`SELECT workflow_id, body FROM workflow_notes WHERE id = ?`, directiveID,
+	).Scan(&workflowID, &directiveBody); err != nil {
 		return false, err
 	}
 	workflowID = strings.TrimSpace(workflowID)
@@ -469,27 +469,63 @@ UPDATE workflow_notes SET workflow_id = workflow_id WHERE id = ?`, directiveID)
 		)
 	}
 
-	recordedKinds := []string{kind}
-	switch kind {
-	case "ack":
-		recordedKinds = []string{"ack", "done", "cancel"}
-	case "delivered":
-		// A delivered marker adds nothing once ANY receipt exists, and it must
-		// be at-most-once per directive because a nag revives the same stable
-		// wake row and would otherwise append one marker per delivery (#1980).
-		recordedKinds = []string{"delivered", "ack", "done", "cancel"}
-	default:
-		// Completion and cancellation are both terminal. The first terminal
-		// marker wins; a delayed prompt cannot append the opposite marker.
-		recordedKinds = []string{"done", "cancel"}
-	}
-	for _, recordedKind := range recordedKinds {
-		exists, err := orgDirectiveReceiptExistsTx(ctx, tx, workflowID, directiveID, recordedKind)
+	targetRole := orgDirectiveTargetRole(directiveBody)
+	author := strings.ToLower(strings.TrimSpace(note.Author))
+	isRecipientAck := kind == "ack" && isExactOrgDirectiveRecipientAck(note.Body, author, directiveID, targetRole)
+
+	// Completion and cancellation are terminal and block every receipt kind.
+	for _, terminalKind := range []string{"done", "cancel"} {
+		exists, err := orgDirectiveReceiptExistsTx(ctx, tx, workflowID, directiveID, terminalKind)
 		if err != nil {
 			return false, err
 		}
 		if exists {
 			return false, nil
+		}
+	}
+
+	switch kind {
+	case "ack":
+		if isRecipientAck {
+			// Recipient receipt is idempotent on its own trusted marker and
+			// is never blocked by an earlier ancestor/supervisor ack (#3516).
+			exists, err := orgDirectiveRecipientAckExistsTx(ctx, tx, workflowID, directiveID, targetRole)
+			if err != nil {
+				return false, err
+			}
+			if exists {
+				return false, nil
+			}
+		} else {
+			// Legacy supervisor/ancestor ack is idempotent once any ack exists
+			// (an earlier supervisor ack or a recipient receipt).
+			exists, err := orgDirectiveReceiptExistsTx(ctx, tx, workflowID, directiveID, "ack")
+			if err != nil {
+				return false, err
+			}
+			if exists {
+				return false, nil
+			}
+		}
+	case "delivered":
+		// A delivered marker is at-most-once per directive (#1980) and adds
+		// nothing once the actual recipient has acknowledged. An ancestor/supervisor
+		// ack records legacy receipt only and never prevents original delivery (#3516).
+		exists, err := orgDirectiveReceiptExistsTx(ctx, tx, workflowID, directiveID, "delivered")
+		if err != nil {
+			return false, err
+		}
+		if exists {
+			return false, nil
+		}
+		if targetRole != "" {
+			accepted, err := orgDirectiveRecipientAckExistsTx(ctx, tx, workflowID, directiveID, targetRole)
+			if err != nil {
+				return false, err
+			}
+			if accepted {
+				return false, nil
+			}
 		}
 	}
 
@@ -503,13 +539,50 @@ UPDATE workflow_notes SET workflow_id = workflow_id WHERE id = ?`, directiveID)
 	}
 	// A delivered marker is written WHILE its own wake is being delivered, so
 	// there is no pending row to retire and the supersede reason would be a
-	// falsehood ("recorded before wake delivery").
-	if kind != "delivered" {
+	// falsehood ("recorded before wake delivery"). An ancestor/supervisor ack
+	// records legacy receipt only and must not retire the recipient's pending
+	// delivery wake (#3516).
+	if kind == "done" || kind == "cancel" || isRecipientAck {
 		if err := supersedeDirectiveWakeOutboxTx(ctx, tx, directiveID, kind); err != nil {
 			return false, err
 		}
 	}
 	return true, nil
+}
+
+func orgDirectiveTargetRole(body string) string {
+	kind, attrs, _ := inboxNoteHeader(body)
+	if kind != "directive" {
+		return ""
+	}
+	return strings.ToLower(strings.TrimSpace(attrs["to"]))
+}
+
+func isExactOrgDirectiveRecipientAck(body, author string, directiveID int64, targetRole string) bool {
+	if targetRole == "" || author == "" || author != targetRole {
+		return false
+	}
+	return body == fmt.Sprintf("[org:directive-ack id=%d by=%s]", directiveID, targetRole)
+}
+
+func orgDirectiveRecipientAckExistsTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	workflowID string,
+	directiveID int64,
+	targetRole string,
+) (bool, error) {
+	if targetRole == "" {
+		return false, nil
+	}
+	exactBody := fmt.Sprintf("[org:directive-ack id=%d by=%s]", directiveID, targetRole)
+	var exists bool
+	err := tx.QueryRowContext(ctx, `
+SELECT EXISTS(
+	SELECT 1 FROM workflow_notes
+	WHERE workflow_id = ? AND lower(trim(author)) = ? AND body = ?
+)`, workflowID, targetRole, exactBody).Scan(&exists)
+	return exists, err
 }
 
 func orgDirectiveReceiptExistsTx(
@@ -531,13 +604,47 @@ SELECT EXISTS(
 
 // FindOrgDirectiveReceipt returns the first recorded receipt matching any of
 // kinds in order, along with its workflow_notes row ID, or sql.ErrNoRows.
+// The synthetic kind "recipient-ack" matches only a recipient receipt
+// (author equals the directive's addressed target and exact ack marker body).
 func (s *Store) FindOrgDirectiveReceipt(
 	ctx context.Context,
 	workflowID string,
 	directiveID int64,
 	kinds []string,
 ) (kind string, noteID int64, err error) {
+	var targetRole string
+	targetLoaded := false
 	for _, candidate := range kinds {
+		if candidate == "recipient-ack" {
+			if !targetLoaded {
+				var directiveBody string
+				err := s.db.QueryRowContext(ctx, `
+SELECT body FROM workflow_notes
+WHERE id = ? AND workflow_id = ?`, directiveID, workflowID).Scan(&directiveBody)
+				if err != nil && !errors.Is(err, sql.ErrNoRows) {
+					return "", 0, err
+				}
+				targetRole = orgDirectiveTargetRole(directiveBody)
+				targetLoaded = true
+			}
+			if targetRole == "" {
+				continue
+			}
+			exactBody := fmt.Sprintf("[org:directive-ack id=%d by=%s]", directiveID, targetRole)
+			var id int64
+			err := s.db.QueryRowContext(ctx, `
+SELECT id FROM workflow_notes
+WHERE workflow_id = ? AND lower(trim(author)) = ? AND body = ?
+ORDER BY id ASC
+LIMIT 1`, workflowID, targetRole, exactBody).Scan(&id)
+			if err == nil {
+				return "recipient-ack", id, nil
+			}
+			if !errors.Is(err, sql.ErrNoRows) {
+				return "", 0, err
+			}
+			continue
+		}
 		prefix := fmt.Sprintf("[org:directive-%s id=%d ", candidate, directiveID)
 		var id int64
 		err := s.db.QueryRowContext(ctx, `
@@ -1136,10 +1243,17 @@ func (s *Store) ListUnacknowledgedOrgDirectives(ctx context.Context, targetRole 
 FROM workflow_notes d
 WHERE substr(d.body, 1, length('[org:directive ')) = '[org:directive '
 	AND (? = '' OR substr(d.body, 1, length('[org:directive to=' || ? || ' ')) = '[org:directive to=' || ? || ' ')
+	AND NOT EXISTS (SELECT 1 FROM messages a WHERE a.thread_id=d.id AND a.kind IN ('handoff_accept','handoff_blocked','handoff_refused'))
 	AND NOT EXISTS (
 		SELECT 1 FROM workflow_notes r
 		WHERE r.workflow_id = d.workflow_id AND (
-			substr(r.body, 1, length('[org:directive-ack id=' || d.id || ' ')) = '[org:directive-ack id=' || d.id || ' '
+			(
+				substr(d.body, 1, length('[org:directive to=')) = '[org:directive to='
+				AND instr(substr(d.body, length('[org:directive to=') + 1), ' ') > 1
+				AND lower(trim(r.author)) = lower(substr(d.body, length('[org:directive to=') + 1,
+					instr(substr(d.body, length('[org:directive to=') + 1), ' ') - 1))
+				AND r.body = '[org:directive-ack id=' || d.id || ' by=' || lower(trim(r.author)) || ']'
+			)
 			OR substr(r.body, 1, length('[org:directive-delivered id=' || d.id || ' ')) = '[org:directive-delivered id=' || d.id || ' '
 			OR substr(r.body, 1, length('[org:directive-cancel id=' || d.id || ' ')) = '[org:directive-cancel id=' || d.id || ' '
 			OR substr(r.body, 1, length('[org:directive-done id=' || d.id || ' ')) = '[org:directive-done id=' || d.id || ' '

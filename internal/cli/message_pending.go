@@ -329,8 +329,8 @@ func eligibleInboxRows(ctx context.Context, store *db.Store, role string, workin
 	routed := make([]inboxCandidate, 0, len(obligations.Pending))
 	groups := make(map[string][]db.WakeOutboxObligation)
 	for _, row := range obligations.Pending {
-		if row.MessageID == 0 {
-			// Only mail the agent can open is shown; anything else stays with
+		if row.MessageID == 0 || handoffReminder(row) {
+			// Follow-ups need idle and assignment rechecks; they stay with
 			// the daemon exactly as it was.
 			continue
 		}

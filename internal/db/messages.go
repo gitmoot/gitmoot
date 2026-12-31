@@ -48,6 +48,14 @@ type Message struct {
 	NoTurnObserved bool `json:"no_turn_observed,omitempty"`
 }
 
+// Only typed decisions from the recipient change ownership. An acknowledgment
+// (including a target ack) proves receipt, never acceptance.
+const handoffDecisionSQL = `COALESCE((SELECT CASE a.kind WHEN 'handoff_accept' THEN 'accepted'
+ WHEN 'handoff_refused' THEN 'refused' ELSE 'blocked' END FROM messages a
+ WHERE a.thread_id=root.id AND a.sender=root.recipient AND a.recipient=root.sender
+ AND a.kind IN ('handoff_accept','handoff_refused','handoff_blocked')
+ ORDER BY a.kind='handoff_accept' DESC,a.id DESC LIMIT 1),'pending')`
+
 const messageSelect = `SELECT m.id,m.thread_id,COALESCE(m.reply_to,0),m.sender,m.recipient,m.body,
  n.workflow_id,n.created_at,
  CASE WHEN w.id IS NULL THEN CASE WHEN m.recipient='@system' THEN 'not_required' ELSE 'not_notified' END
@@ -65,8 +73,11 @@ const messageSelect = `SELECT m.id,m.thread_id,COALESCE(m.reply_to,0),m.sender,m
  WHEN EXISTS(SELECT 1 FROM messages receipt JOIN workflow_notes r ON r.id=receipt.id WHERE receipt.thread_id=root.id AND receipt.kind='directive_receipt' AND r.body LIKE '[org:directive-done id='||root.id||' %') THEN 'completed'
  WHEN EXISTS(SELECT 1 FROM messages receipt JOIN workflow_notes r ON r.id=receipt.id WHERE receipt.thread_id=root.id AND receipt.kind='directive_receipt' AND r.body LIKE '[org:directive-cancel id='||root.id||' %') THEN 'cancelled'
  WHEN EXISTS(SELECT 1 FROM workflow_notes d WHERE d.id=root.id AND TRIM(d.directive_parked_at) <> '') THEN 'parked'
- WHEN EXISTS(SELECT 1 FROM messages receipt JOIN workflow_notes r ON r.id=receipt.id WHERE receipt.thread_id=root.id AND receipt.kind='directive_receipt' AND r.body LIKE '[org:directive-ack id='||root.id||' %') THEN 'accepted'
- ELSE 'pending' END
+ ELSE ` + handoffDecisionSQL + ` END
+ WHEN 'handoff' THEN CASE
+ WHEN EXISTS(SELECT 1 FROM messages a WHERE a.thread_id=root.id AND a.kind='handoff_done' AND a.sender=root.recipient) THEN 'completed'
+ WHEN EXISTS(SELECT 1 FROM messages a WHERE a.thread_id=root.id AND a.kind='handoff_cancel' AND a.sender=root.sender) THEN 'cancelled'
+ ELSE ` + handoffDecisionSQL + ` END
  WHEN 'escalation' THEN CASE WHEN EXISTS(SELECT 1 FROM messages receipt JOIN workflow_notes r ON r.id=receipt.id WHERE receipt.thread_id=root.id AND receipt.kind='escalation_receipt' AND r.body LIKE '[org:escalate-resolved id='||root.id||' %') THEN 'resolved' ELSE 'open' END
  ELSE '' END, m.source_payload, m.urgent, m.fyi,
  CASE WHEN COALESCE(w.no_turn_notice_at, '') != '' THEN 1 ELSE 0 END
@@ -113,7 +124,7 @@ func scanMessage(row interface{ Scan(...any) error }) (Message, error) {
 // existing notification obligation together. Role authorization is the CLI's
 // responsibility; participant routing is derived here rather than caller text.
 func (s *Store) CreateMessage(ctx context.Context, input Message) (Message, error) {
-	return s.createMessage(ctx, input, nil)
+	return s.createMessage(ctx, input, nil, "message")
 }
 
 // CreateHubMessage is CreateMessage for a write that arrived through the hub
@@ -124,10 +135,10 @@ func (s *Store) CreateHubMessage(ctx context.Context, input Message, origin HubW
 	if origin.MachineID <= 0 || strings.TrimSpace(origin.Action) == "" {
 		return Message{}, errors.New("hub message requires its machine and action")
 	}
-	return s.createMessage(ctx, input, &origin)
+	return s.createMessage(ctx, input, &origin, "message")
 }
 
-func (s *Store) createMessage(ctx context.Context, input Message, origin *HubWriteOrigin) (Message, error) {
+func (s *Store) createMessage(ctx context.Context, input Message, origin *HubWriteOrigin, kind string) (Message, error) {
 	input.Sender = strings.TrimSpace(input.Sender)
 	input.Recipient = strings.TrimSpace(input.Recipient)
 	if input.Sender == "" || strings.TrimSpace(input.Body) == "" || len(input.Body) > 16000 {
@@ -179,7 +190,7 @@ func (s *Store) createMessage(ctx context.Context, input Message, origin *HubWri
 	if input.Recipient == "" || input.Recipient == input.Sender {
 		return Message{}, fmt.Errorf("message requires a distinct recipient")
 	}
-	input.Kind = "message"
+	input.Kind = kind
 	input.SourceKind = WakeOutboxSourceWorkflowNote
 	input.SourceID = ""
 	input.SourcePayload = ""

@@ -107,6 +107,7 @@ func (c *Cockpit) Available(ctx context.Context) bool {
 // ID to check in the inbox. Pending means unfinished, not necessarily unacknowledged.
 // The hint is not proof of current state or authority.
 type Notification struct {
+	IdleOnly           bool     `json:"idle_only,omitempty"`
 	Prompt             string   `json:"prompt"`
 	MessageIDs         []string `json:"message_ids,omitempty"`
 	PendingDirectiveID int64    `json:"pending_directive_id,string,omitempty"`

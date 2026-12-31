@@ -47,7 +47,7 @@ func printOrgDirectiveUsage(w io.Writer) {
 	fmt.Fprintln(w, "  gitmoot message directive ack ID [--role ROLE] [--json] [--home DIR]")
 	fmt.Fprintln(w, "  gitmoot message directive cancel ID [--role ROLE] [--json] [--home DIR]")
 	fmt.Fprintln(w, "  gitmoot message directive done ID [--role ROLE] [--json] [--home DIR]")
-	fmt.Fprintln(w, "Acknowledgment records receipt and is open to the target or an ancestor.")
+	fmt.Fprintln(w, "Ack records receipt only. The target accepts ownership with gitmoot message handoff accept ID.")
 	fmt.Fprintln(w, "`done` records COMPLETION and ends the obligation, including its TTL nudges;")
 	fmt.Fprintln(w, "it is restricted to the TARGET SUBTREE -- the addressed role or one below it.")
 	fmt.Fprintln(w, "Ancestors cannot complete (a sender is always an ancestor, so that would be")
@@ -328,6 +328,7 @@ func runOrgDirectiveReceipt(kind string, args []string, stdout, stderr io.Writer
 	}
 	var workflowID string
 	var issuer string
+	var recipient string
 	var inserted bool
 	var standingKind string
 	var standingNoteID int64
@@ -345,6 +346,7 @@ func runOrgDirectiveReceipt(kind string, args []string, stdout, stderr io.Writer
 			return fmt.Errorf("note %d is not an message directive", directiveID)
 		}
 		issuer = from
+		recipient = to
 		if _, ok := cfg.Role(by); !ok {
 			return fmt.Errorf("unknown org role %q", by)
 		}
@@ -391,8 +393,20 @@ func runOrgDirectiveReceipt(kind string, args []string, stdout, stderr io.Writer
 		}
 		if !inserted {
 			// The own kind first: repeating a receipt is not an error, even
-			// when a later one of another kind stands beside it.
-			standingKind, standingNoteID, err = store.FindOrgDirectiveReceipt(ctx, target.WorkflowID, directiveID, []string{kind, "done", "cancel"})
+			// when a later one of another kind stands beside it. For recipient
+			// ack, look up the recipient receipt ("recipient-ack") rather than
+			// any ancestor/supervisor ack so a cancelled directive is reported
+			// as cancelled rather than masked by an ancestor receipt (#3516).
+			var lookupKinds []string
+			switch {
+			case kind == "ack" && by == to:
+				lookupKinds = []string{"recipient-ack", "done", "cancel"}
+			case kind == "ack":
+				lookupKinds = []string{"recipient-ack", "ack", "done", "cancel"}
+			default:
+				lookupKinds = []string{kind, "done", "cancel"}
+			}
+			standingKind, standingNoteID, err = store.FindOrgDirectiveReceipt(ctx, target.WorkflowID, directiveID, lookupKinds)
 			if err != nil {
 				return fmt.Errorf("find the receipt that stands: %w", err)
 			}
@@ -404,7 +418,8 @@ func runOrgDirectiveReceipt(kind string, args []string, stdout, stderr io.Writer
 	}
 	// A done directive needs no ack anymore, so a late ack is not an error.
 	lateAck := kind == "ack" && standingKind == "done"
-	if !inserted && standingKind != kind && !lateAck {
+	alreadyRecorded := standingKind == kind || (kind == "ack" && standingKind == "recipient-ack")
+	if !inserted && !alreadyRecorded && !lateAck {
 		fmt.Fprintf(stderr, "message directive %s: directive %d already has a %s receipt (entry %d); no %s receipt recorded\n", kind, directiveID, standingKind, standingNoteID, kind)
 		return 1
 	}
@@ -412,7 +427,22 @@ func runOrgDirectiveReceipt(kind string, args []string, stdout, stderr io.Writer
 		return writeMessageResult(*home, directiveID, issuer, stdout, stderr)
 	}
 	if !inserted {
-		fmt.Fprintf(stdout, "directive %d already has a %s receipt (entry %d); no new %s receipt recorded\n", directiveID, standingKind, standingNoteID, kind)
+		switch {
+		case kind == "ack" && standingKind == "recipient-ack":
+			fmt.Fprintf(stdout, "directive %d already has a recipient ack receipt (entry %d); no new ack receipt recorded\n", directiveID, standingNoteID)
+		case kind == "ack" && standingKind == "ack":
+			fmt.Fprintf(stdout, "directive %d already has a supervisor ack receipt (entry %d); no new ack receipt recorded\n", directiveID, standingNoteID)
+		default:
+			fmt.Fprintf(stdout, "directive %d already has a %s receipt (entry %d); no new %s receipt recorded\n", directiveID, standingKind, standingNoteID, kind)
+		}
+		return 0
+	}
+	if kind == "ack" {
+		if by == recipient {
+			fmt.Fprintf(stdout, "acked directive %d in campaign %s (receipt only; use gitmoot message handoff accept %d to take ownership)\n", directiveID, workflowID, directiveID)
+		} else {
+			fmt.Fprintf(stdout, "acked directive %d in campaign %s (supervisor receipt only; awaiting acceptance from %s)\n", directiveID, workflowID, recipient)
+		}
 		return 0
 	}
 	fmt.Fprintf(stdout, "%s directive %d in campaign %s\n", orgDirectiveReceiptPastTense(kind), directiveID, workflowID)

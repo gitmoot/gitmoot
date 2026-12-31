@@ -28,6 +28,7 @@ var messageUsage = []struct{ action, line string }{
 	{"resolve", `gitmoot message resolve ID [--answer TEXT | --note ID] [--role ROLE] [--json] [--home DIR]`},
 	{"pending", `gitmoot message pending --claim --hook UserPromptSubmit|PostToolUse|Stop --runtime claude|codex`},
 	{"directive", `gitmoot message directive send|ack|done|cancel --help`},
+	{"handoff", `gitmoot message handoff send|accept|refused|done|cancel|update|wait|blocked --help`},
 }
 
 const messageUsageNotes = `Messages are durable ordinary conversation between registered fleet roles.
@@ -168,6 +169,8 @@ func runMessage(args []string, stdout, stderr io.Writer) int {
 		return runOrgEscalateResolve(args[1:], stdout, stderr)
 	case "directive":
 		return runOrgDirective(args[1:], stdout, stderr)
+	case "handoff":
+		return runMessageHandoff(args[1:], stdout, stderr)
 	case "pending":
 		return runMessagePending(args[1:], stdout, stderr)
 	}
@@ -404,6 +407,14 @@ func replyMessage(ctx context.Context, store *db.Store, cfg config.OrgConfig, ro
 	parent, err := store.GetMessage(ctx, id, role)
 	if err != nil {
 		return db.Message{}, errors.New("message not found or not visible to this role")
+	}
+	if parent.Kind == "handoff_request" || parent.Kind == "handoff_check" {
+		// A system reminder is not the other participant.
+		id = parent.ThreadID
+		parent, err = store.GetMessage(ctx, id, role)
+		if err != nil {
+			return db.Message{}, err
+		}
 	}
 	recipient := parent.Sender
 	if recipient == role {

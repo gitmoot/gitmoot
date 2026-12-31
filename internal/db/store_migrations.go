@@ -3868,6 +3868,10 @@ ALTER TABLE board_changes ADD COLUMN receipt_digest TEXT NOT NULL DEFAULT '';
 ALTER TABLE board_changes ADD COLUMN restored_from INTEGER NOT NULL DEFAULT 0;
 CREATE INDEX idx_jobs_board_reviews ON jobs(lower(repo), pull_request, created_at, id) WHERE type IN ('review','implement');
 	`,
+	// #3516: an explicit peer handoff is never inferred from ordinary mail.
+	`
+CREATE INDEX idx_messages_handoff_roots ON messages(id) WHERE kind='handoff' AND historical=0;
+	`,
 }
 
 // idxWakeOutboxOpenTerm2913 is the WHERE of the partial idx_wake_outbox_open

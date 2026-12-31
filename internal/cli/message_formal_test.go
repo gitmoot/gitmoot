@@ -94,6 +94,10 @@ func TestMessageFormalThreadsWithoutWorkflow(t *testing.T) {
 		t.Fatal("peer accepted another branch's directive")
 	}
 	must("worker", "directive", "ack", did)
+	if root := must("owner", "show", did); root.Lifecycle != "pending" {
+		t.Fatalf("receipt claimed ownership: %+v", root)
+	}
+	must("worker", "handoff", "accept", did)
 	if root := must("owner", "show", did); root.Lifecycle != "accepted" {
 		t.Fatalf("acceptance missing: %+v", root)
 	}

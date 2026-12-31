@@ -115,8 +115,15 @@ func isReviewResultWake(row db.WakeOutboxObligation) bool {
 	return payload.SubjectKind == db.AwaitedFactSubjectReviewVerdict
 }
 
+func handoffReminder(row db.WakeOutboxObligation) bool {
+	return row.MessageKind == "handoff_check" || row.MessageKind == "handoff_request"
+}
+
 func wakeOutboxGroupKey(entry db.WakeOutboxObligation) (string, error) {
 	key := strings.ToLower(strings.TrimSpace(entry.TargetRole)) + "\x00" + entry.CoalesceKey
+	if handoffReminder(entry) {
+		key += "\x00handoff"
+	}
 	if entry.SourceKind == db.WakeOutboxSourceBoard {
 		epoch, _, _ := strings.Cut(entry.SourceID, ":")
 		return key + "\x00board:" + epoch, nil
@@ -497,6 +504,11 @@ func (p *replyWakeDrainPass) drainGroup(ctx context.Context, items []db.WakeOutb
 					p.recheckReady[recipient] = delivery.ready
 				}
 			}
+		}
+		if handoffReminder(batch[0]) && status.reason == "" && (status.state != org.StateIdle || status.hostBusy) {
+			// No timeout releases a reminder into an ongoing turn. Do not
+			// cache this reason across the recipient's other groups.
+			break
 		}
 		recipientHold := p.hold
 		if status.state == org.StateIdle || groupClaimed || joining || status.reason != "" {
@@ -1168,6 +1180,10 @@ func classifyWakeOutboxObligations(
 						}
 						recipientStates[recipient] = status
 					}
+					if handoffReminder(obligation) && status.reason == "" && (status.state != org.StateIdle || status.hostBusy) {
+						health.held++
+						continue
+					}
 					if status.state == org.StateIdle || status.reason != "" {
 						rowHold = 0
 					}
@@ -1512,6 +1528,9 @@ func wakeOutboxEvent(batch []db.WakeOutboxObligation, now time.Time) (events.Eve
 			workflow.RedactCommentText,
 		)
 		event.Cause = "addressed_note"
+		if handoffReminder(oldest) {
+			event.Cause = "handoff_followup"
+		}
 	case db.WakeOutboxSourceBlocked:
 		if err := json.Unmarshal([]byte(oldest.SourceID), &event); err != nil {
 			return events.Event{}, fmt.Errorf("decode blocked wake outbox event for row %d: %w", oldest.ID, err)
