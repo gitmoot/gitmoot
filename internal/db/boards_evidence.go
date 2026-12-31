@@ -22,8 +22,21 @@ import (
 // includes every intervening source event, not only the latest green result.
 type BoardEvidenceReader func(ctx context.Context, tx *sql.Tx, target boardevidence.Target, position int64) (boardevidence.Snapshot, error)
 
-// BoardApproval selects a proven independent approval from the store's jobs.
-type BoardApproval func(jobs []Job, repo string, pr int, head, severity string) string
+// BoardVerdict is what the event log proves about when one review ended.
+type BoardVerdict struct {
+	JobID string
+	// Event is the review's terminal event. IDs follow commit order, unlike
+	// job times. Zero is unfinished or unknown, so in no proven order.
+	Event int64
+	// Uncertain marks a verdict without a proven time. It can still object,
+	// but is never cited and never replaces another review.
+	Uncertain bool
+}
+
+// BoardApproval selects a proven independent approval from the store's jobs,
+// or returns empty. Each review job is in the state it had at the boundary the
+// caller reads for. A review without a verdict entry has no proven order.
+type BoardApproval func(jobs []Job, repo string, pr int, head, severity string, verdicts ...BoardVerdict) string
 
 // SetBoardEvidenceReader is for daemon construction, never a participant.
 // Without independently authenticated producers leave the reader unset.
@@ -86,7 +99,9 @@ type boardEvidenceCursor struct {
 // Never replace a fingerprint or forget one across gaps or contradictions.
 func (c *boardEvidenceCursor) observeReceipts(project string, h boardevidence.InstallHistory) error {
 	remaining := len(c.Receipts)
-	seen := make(map[string]bool)
+	// Stage identities until all copies in this cut agree. An empty digest
+	// marks a dispute; no later copy in the same cut can resolve it.
+	seen := make(map[string]string)
 	conflict := false
 	for _, log := range []struct {
 		prefix, producer string
@@ -98,24 +113,32 @@ func (c *boardEvidenceCursor) observeReceipts(project string, h boardevidence.In
 			}
 			key := log.prefix + r.ID
 			digest := r.Digest()
-			if old, ok := c.Receipts[key]; ok {
-				if !seen[key] {
-					remaining--
+			if first, ok := seen[key]; ok {
+				if first != digest {
+					conflict = true
+					seen[key] = ""
 				}
+				continue
+			}
+			if old, ok := c.Receipts[key]; ok {
+				remaining--
 				if old != digest {
 					conflict = true
 				}
-			} else {
-				if len(c.Receipts) >= boardMaxChanges {
-					return errBoardEvidenceFull
-				}
-				if c.Receipts == nil {
-					c.Receipts = make(map[string]string)
-				}
-				c.Receipts[key] = digest
+			} else if len(seen)+remaining >= boardMaxChanges {
+				return errBoardEvidenceFull
 			}
-			seen[key] = true
+			seen[key] = digest
 		}
+	}
+	for key, digest := range seen {
+		if digest == "" || c.Receipts[key] != "" {
+			continue
+		}
+		if c.Receipts == nil {
+			c.Receipts = make(map[string]string)
+		}
+		c.Receipts[key] = digest
 	}
 	if conflict || remaining != 0 {
 		return errBoardEvidenceConflict
@@ -240,6 +263,9 @@ func rollBackBoardEvidenceTx(ctx context.Context, a *boardAccess) error {
 	return endBoardTx(ctx, a.tx, a.board.Epoch, BoardStateRolledBack, a.now)
 }
 
+// boardReviewTx reads the reviews of one member as they stood at its merge, or
+// as they stand now when no merge is known. What happened to a request after
+// the merge must not change what was outstanding at it.
 func (s *Store) boardReviewTx(ctx context.Context, a *boardAccess, pr int, head, severity string, mergedAt time.Time) (boardevidence.Fact, error) {
 	repo := a.board.Project
 	rows, err := a.tx.QueryContext(ctx, `SELECT `+jobColumns+` FROM jobs
@@ -252,16 +278,25 @@ func (s *Store) boardReviewTx(ctx context.Context, a *boardAccess, pr int, head,
 	if err != nil {
 		return boardevidence.Fact{}, err
 	}
-	// Terminal transition and verdict are written together. updated_at can
-	// change later, so absence of this event means unknown source time.
-	type completion struct {
+	// Stored times name a whole second, so one in the second of the merge does
+	// not prove that it came first.
+	merged, mergeSecond := !mergedAt.IsZero(), mergedAt.Truncate(time.Second)
+	// A transition and its event are written together. updated_at can change
+	// later, so absence of the event means unknown source time.
+	type transition struct {
+		state string
 		event int64
 		at    time.Time
 	}
-	completed := make(map[string]completion, len(jobs))
+	standing := make(map[string]transition, len(jobs)) // the last before the merge
+	moved := make(map[string]bool)                     // again at or after it
 	// CROSS JOIN keeps the indexed job lookup outermost.
-	rows, err = a.tx.QueryContext(ctx, `SELECT e.job_id, e.id, e.created_at
-		FROM jobs j CROSS JOIN job_events e ON e.job_id=j.id AND e.kind='succeeded'
+	rows, err = a.tx.QueryContext(ctx, `SELECT e.job_id, e.id, e.created_at,
+			CASE e.kind WHEN 'retry_queued' THEN 'queued'
+				WHEN 'superseded_stale_head' THEN 'cancelled' WHEN 'superseded_pr_closed' THEN 'cancelled'
+				ELSE e.kind END
+		FROM jobs j CROSS JOIN job_events e ON e.job_id=j.id AND e.kind IN ('queued','running','succeeded',
+			'failed','blocked','cancelled','retry_queued','superseded_stale_head','superseded_pr_closed')
 		WHERE lower(j.repo)=? AND j.pull_request=? AND j.type IN ('review','implement')`, repo, pr)
 	if err != nil {
 		return boardevidence.Fact{}, err
@@ -269,62 +304,56 @@ func (s *Store) boardReviewTx(ctx context.Context, a *boardAccess, pr int, head,
 	defer rows.Close()
 	for rows.Next() {
 		var id, stamp string
-		var event int64
-		if err := rows.Scan(&id, &event, &stamp); err != nil {
+		var next transition
+		if err := rows.Scan(&id, &next.event, &stamp, &next.state); err != nil {
 			return boardevidence.Fact{}, err
 		}
-		if event > completed[id].event {
-			at, _ := time.Parse(time.DateTime, stamp) // zero is undated
-			completed[id] = completion{event, at}
+		next.at, _ = time.Parse(time.DateTime, stamp) // zero is undated
+		if merged && !next.at.Before(mergeSecond) {
+			moved[id] = true
+		} else if next.event > standing[id].event {
+			standing[id] = next
 		}
 	}
 	if err := rows.Err(); err != nil {
 		return boardevidence.Fact{}, err
 	}
 
-	// Stored times name a whole second, so one in the second of the merge
-	// proves neither order.
-	mergeSecond := mergedAt.Truncate(time.Second)
-	afterMerge := func(at time.Time) bool {
-		return !mergedAt.IsZero() && !at.Before(mergeSecond.Add(time.Second))
-	}
-	proven := jobs[:0]
-	var uncertain []Job
+	atMerge := jobs[:0]
+	verdicts := make([]BoardVerdict, 0, len(jobs))
 	for _, job := range jobs {
 		// Authorship recorded later still counts against independence.
 		if job.Type != "review" {
-			proven = append(proven, job)
+			atMerge = append(atMerge, job)
 			continue
 		}
 		created, _ := time.Parse(time.DateTime, job.CreatedAt)
-		if job.State != "succeeded" {
-			if !afterMerge(created) {
-				proven = append(proven, job)
-			}
-			continue
+		last, known := standing[job.ID]
+		if merged && !known && !created.Before(mergeSecond.Add(time.Second)) {
+			continue // requested after the merge
 		}
-		done := completed[job.ID].at
 		switch {
-		case afterMerge(done) || done.IsZero() && afterMerge(created):
-			// It cannot have stood at the merge.
-		case done.IsZero() || done.Before(created) || !mergedAt.IsZero() && !done.Before(mergeSecond):
-			uncertain = append(uncertain, job)
-		default:
-			proven = append(proven, job)
+		case moved[job.ID] && known:
+			job.State = last.state
+		case moved[job.ID], merged && job.State == "cancelled" && last.state != "cancelled":
+			// It ended after the merge or at an unknown time, so nothing
+			// proves that it was no longer outstanding.
+			job.State = "queued"
 		}
+		verdict := BoardVerdict{JobID: job.ID}
+		if job.State != last.state {
+			last = transition{}
+		}
+		if job.State != "queued" && job.State != "running" {
+			verdict.Event = last.event
+		}
+		verdict.Uncertain = job.State == "succeeded" && (last.at.IsZero() || last.at.Before(created))
+		atMerge, verdicts = append(atMerge, job), append(verdicts, verdict)
 	}
-	id := s.boardApproval(proven, repo, pr, head, severity)
-	done := completed[id]
+	id := s.boardApproval(atMerge, repo, pr, head, severity, verdicts...)
+	done := standing[id]
 	if !boardid.ValidSource(id) || done.at.IsZero() {
 		return boardevidence.Fact{}, nil
-	}
-	// A verdict of uncertain time is never cited and never clears an
-	// objection, but its own objection leaves the approval unknown. Add each
-	// one alone, so that one cannot clear another.
-	for _, job := range uncertain {
-		if s.boardApproval(append(proven, job), repo, pr, head, severity) == "" {
-			return boardevidence.Fact{}, nil
-		}
 	}
 	return boardevidence.Fact{SourceKind: "review", SourceID: id, SourceVersion: done.event,
 		Subject: fmt.Sprintf("pr:%d:%s:review:%s", pr, head, DefaultReviewPurpose), Outcome: "approved", OccurredAt: done.at}, nil

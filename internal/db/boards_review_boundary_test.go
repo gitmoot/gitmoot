@@ -28,7 +28,10 @@ type boundaryReview struct {
 	id, agent, round, decision string
 	state                      string // empty is succeeded
 	created, done              time.Duration
-	undated                    bool // no succeeded event
+	undated                    bool          // no succeeded event
+	kind                       string        // of the last event; empty is state
+	prior                      string        // state before that event, if any
+	priorAt                    time.Duration // when it entered it
 }
 
 type boundaryCase struct {
@@ -79,8 +82,15 @@ func checkBoundary(t *testing.T, cases []boundaryCase) {
 				if err != nil {
 					t.Fatal(err)
 				}
+				if r.kind == "" {
+					r.kind = r.state
+				}
+				events := []db.JobEvent{{Kind: r.kind, Message: "synthetic"}}
+				if r.prior != "" {
+					events = []db.JobEvent{{Kind: r.prior, Message: "synthetic"}, events[0]}
+				}
 				if err := store.CreateJobWithEvent(ctx, db.Job{ID: r.id, Agent: r.agent, Type: kind, State: r.state, Payload: string(encoded)},
-					db.JobEvent{Kind: r.state, Message: "synthetic"}); err != nil {
+					events[0], events[1:]...); err != nil {
 					t.Fatal(err)
 				}
 				exec(`UPDATE jobs SET created_at=?, updated_at=? WHERE id=?`, stamp(r.created), stamp(max(r.created, r.done)), r.id)
@@ -88,6 +98,9 @@ func checkBoundary(t *testing.T, cases []boundaryCase) {
 					exec(`DELETE FROM job_events WHERE job_id=? AND kind='succeeded'`, r.id)
 				} else {
 					exec(`UPDATE job_events SET created_at=? WHERE job_id=?`, stamp(r.done), r.id)
+				}
+				if r.prior != "" {
+					exec(`UPDATE job_events SET created_at=? WHERE job_id=? AND kind=?`, stamp(r.priorAt), r.id, r.prior)
 				}
 			}
 			insert("implement", boundaryReview{id: "build", agent: "author", decision: "implemented", created: -2 * time.Hour, done: -time.Hour})
@@ -196,6 +209,42 @@ func TestBoardReviewMergeSecondIsAmbiguous(t *testing.T) {
 		{name: "withdrawal", fraction: half, reviews: []boundaryReview{objection, withdrawal, independent}},
 		{name: "objection", reviews: []boundaryReview{atMerge(objection), independent}},
 		{name: "completed before it was requested", reviews: []boundaryReview{reversed}},
+	})
+}
+
+// A request that was outstanding at the merge stays so, whatever became of it
+// afterwards. Otherwise a later event would create a pre-merge approval.
+func TestBoardReviewOutstandingAtMergeStaysOutstanding(t *testing.T) {
+	independent := boundaryReview{id: "independent", agent: "reviewer", decision: "approved", created: -10 * time.Minute, done: -5 * time.Minute}
+	with := func(r boundaryReview) []boundaryReview {
+		r.id, r.agent, r.created = "request", "strict", -20*time.Minute
+		return []boundaryReview{independent, r}
+	}
+	checkBoundary(t, []boundaryCase{
+		{name: "still queued", reviews: with(boundaryReview{state: "queued", done: -20 * time.Minute})},
+		{name: "approved after", reviews: with(boundaryReview{decision: "approved", done: time.Minute, prior: "queued", priorAt: -20 * time.Minute})},
+		{name: "approved in the merge second", reviews: with(boundaryReview{decision: "approved", prior: "running", priorAt: -time.Minute})},
+		{name: "objected after", reviews: with(boundaryReview{decision: "changes_requested", done: time.Minute})},
+		{name: "cancelled after", reviews: with(boundaryReview{state: "cancelled", done: time.Minute, prior: "running", priorAt: -time.Minute})},
+		{name: "swept after", reviews: with(boundaryReview{state: "cancelled", kind: "superseded_pr_closed", done: time.Minute, prior: "queued", priorAt: -20 * time.Minute})},
+		{name: "swept before", reviews: with(boundaryReview{state: "cancelled", kind: "superseded_stale_head", done: -time.Minute}), want: "independent"},
+		{name: "retried after a cancellation", reviews: with(boundaryReview{state: "queued", kind: "retry_queued", done: time.Minute, prior: "cancelled", priorAt: -time.Minute}), want: "independent"},
+		{name: "retried before the merge", reviews: with(boundaryReview{state: "cancelled", done: time.Minute, prior: "retry_queued", priorAt: -time.Minute})},
+	})
+}
+
+// Verdicts without a round are ordered by their terminal events. The listed
+// order is the event order; all verdicts share one recorded second.
+func TestBoardReviewRoundlessVerdictsFollowEventOrder(t *testing.T) {
+	const done = -5 * time.Minute
+	first, second := -20*time.Minute, -10*time.Minute
+	verdict := func(id, decision string, created time.Duration) boundaryReview {
+		return boundaryReview{id: id, agent: "strict", decision: decision, created: created, done: done}
+	}
+	checkBoundary(t, []boundaryCase{
+		{name: "objection last", reviews: []boundaryReview{verdict("approval", "approved", second), verdict("objection", "changes_requested", first)}},
+		{name: "approval last", reviews: []boundaryReview{verdict("objection", "changes_requested", second), verdict("approval", "approved", first)}, want: "approval"},
+		{name: "still open", open: true, reviews: []boundaryReview{verdict("approval", "approved", second), verdict("objection", "changes_requested", first)}},
 	})
 }
 

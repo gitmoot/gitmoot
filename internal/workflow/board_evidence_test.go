@@ -68,6 +68,22 @@ func TestBoardApprovalRequiresImplementedOutcome(t *testing.T) {
 	}
 }
 
+// Skipping the work does not make an agent an author of the head that another
+// agent implemented. Any other outcome may have written part of it.
+func TestBoardApprovalSkippedImplementerIsIndependent(t *testing.T) {
+	for decision, want := range map[string]string{"skipped": "verdict", "implemented": "", "failed": "", "": ""} {
+		jobs := approvalJobs(t, []approvalRow{
+			{"build", "author", "succeeded", approvalHead, "implemented", "", nil},
+			{"other", "reviewer", "succeeded", approvalHead, decision, "", nil},
+			{"verdict", "reviewer", "succeeded", approvalHead, "approved", "", []string{"go test ./internal/db"}},
+		})
+		jobs[0].Type, jobs[1].Type = "implement", "implement"
+		if got := BoardApproval(jobs, "gitmoot/gitmoot", 7, approvalHead, "P2"); got != want {
+			t.Errorf("reviewer's own implementation %q: got witness %q, want %q", decision, got, want)
+		}
+	}
+}
+
 func TestBoardApprovalIgnoresOutsideRequest(t *testing.T) {
 	payload := func(head string, result *AgentResult) string {
 		t.Helper()

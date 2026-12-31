@@ -721,6 +721,59 @@ func TestBoardTrainDepartedChildDoesNotVetoSplit(t *testing.T) {
 	})
 }
 
+func TestBoardTrainDisputedReplacementDoesNotExclude(t *testing.T) {
+	passed := []string{"check_passed actions/runs/111/attempts/1 now"}
+	all := []int{1, 2, 3}
+	child := func(seq int64, train string, pr, of int) TrainSnapshot {
+		s := trainTestSnapshot(seq, train, TrainMember{PR: pr, Head: trainTestRev(0x20 + pr)})
+		s.Replaces, s.Split, s.Run = []string{trainTestOld}, &TrainSplit{ID: "s1", Of: of}, 105+int64(pr)
+		return s
+	}
+	unrelated := func(seq int64, replaces ...string) TrainSnapshot {
+		s := trainTestSnapshot(seq, trainTestRev(0x35), TrainMember{PR: 10, Head: trainTestRev(0x2a)})
+		s.Replaces, s.Run = replaces, 115
+		return s
+	}
+	// An earlier child, number 2, names a split of three. The given rosters
+	// follow. Then the train, number 5, and a sibling name a split of two.
+	split := func(between ...TrainSnapshot) func(*TrainHistory) {
+		return func(h *TrainHistory) {
+			train := h.Snapshots[1]
+			train.ID, train.Seq, train.Split = "roster-5", 5, &TrainSplit{ID: "s1", Of: 2}
+			h.Snapshots = append([]TrainSnapshot{h.Snapshots[0], child(2, trainTestOther, 8, 3)}, between...)
+			h.Snapshots = append(h.Snapshots, train, child(6, trainTestRev(0x34), 9, 2))
+		}
+	}
+	// Here the earlier train holds pull request 2, as the train does.
+	overlap := func(between ...TrainSnapshot) func(*TrainHistory) {
+		return func(h *TrainHistory) {
+			train := h.Snapshots[1]
+			train.ID, train.Seq = "roster-5", 5
+			other := trainTestSnapshot(2, trainTestOther, TrainMember{PR: 2, Head: trainTestHead2})
+			h.Snapshots = append([]TrainSnapshot{h.Snapshots[0], other}, between...)
+			h.Snapshots = append(h.Snapshots, train)
+		}
+	}
+	replaces, keeps := unrelated(3, trainTestOther), unrelated(3)
+	sameID := unrelated(4, trainTestOther)
+	sameID.ID = replaces.ID
+	closed := child(4, trainTestOther, 8, 3)
+	closed.State = "closed"
+	runTrainTestCases(t, []trainTestCase{
+		{"replacement is undisputed", split(replaces, unrelated(4)), passed, all},
+		{"undisputed replacement before a gap", split(replaces), passed, all},
+		{"nothing replaces the child", split(keeps, unrelated(4)), passed, nil},
+		{"replacing version comes first", split(replaces, keeps, unrelated(4)), passed, nil},
+		{"replacing version comes last", split(keeps, replaces, unrelated(4)), passed, nil},
+		{"replacing roster shares its ID with another", split(replaces, sameID), passed, nil},
+		{"undisputed roster confirms the replacement", split(replaces, keeps, unrelated(4, trainTestOther)), passed, all},
+		{"replaced child is open again later", split(replaces, child(4, trainTestOther, 8, 3)), passed, nil},
+		{"replaced child is closed later", split(replaces, closed), passed, all},
+		{"replaced train held the same pull request", overlap(replaces, unrelated(4)), passed, all},
+		{"disputed replacement of a train with the same pull request", overlap(replaces, keeps, unrelated(4)), passed, nil},
+	})
+}
+
 func TestBoardTrainReplacementStaysInItsRelease(t *testing.T) {
 	const passed, passedOld = "check_passed actions/runs/111/attempts/1 now", "check_passed actions/runs/111/attempts/1 old"
 	all := []int{1, 2, 3}

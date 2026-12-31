@@ -204,6 +204,50 @@ func TestBoardEvidenceRetiredRestoration(t *testing.T) {
 	}
 }
 
+func TestBoardEvidenceReceiptConflictPermutation(t *testing.T) {
+	for _, order := range []string{"original first", "rewrite first"} {
+		t.Run(order, func(t *testing.T) {
+			ctx := context.Background()
+			f := newBoardFixture(t)
+			ref := f.open(0).Ref
+			cut := boardInstallCut(ref)
+			f.s.SetBoardEvidenceReader(func(context.Context, *sql.Tx, be.Target, int64) (be.Snapshot, error) {
+				return cut, nil
+			}, nil)
+			now := boardTestNow.Add(time.Hour)
+			base, original := cut.Install.Installations[0], cut.Install.Installations[1]
+			rewrite := original
+			rewrite.Artifact = "sha256:" + strings.Repeat("f", 64)
+			check := func(want bool, events ...be.InstallReceipt) {
+				t.Helper()
+				cut.Position++
+				cut.Install.Installations = events
+				if ok, err := f.s.ReconcileBoardEvidence(ctx, ref, now); err != nil || ok != want {
+					t.Fatalf("cut %d: %v %v, want %v", cut.Position, ok, err, want)
+				}
+			}
+			disputed := []be.InstallReceipt{base, original, rewrite, rewrite}
+			if order == "rewrite first" {
+				slices.Reverse(disputed[1:])
+			}
+			check(false, disputed...)
+			// Even a rejected cut establishes the undisputed receipt.
+			changed := base
+			changed.Artifact = rewrite.Artifact
+			check(false, changed, original)
+			check(true, base, original)
+			// Once established, an identity survives later disputes.
+			check(false, disputed...)
+			check(false, base, rewrite)
+			check(true, base, original)
+			page, err := f.s.BoardCurrent(ctx, f.as("lead"), BoardRead{Ref: ref}, now)
+			if err != nil || len(page.Items) != 2 || page.Items[1].SourceID != "proof" {
+				t.Fatalf("authoritative cut did not restore proof: %+v %v", page.Items, err)
+			}
+		})
+	}
+}
+
 func TestBoardEvidenceUnprojectedReceipts(t *testing.T) {
 	for _, stream := range []string{"installer", "verifier"} {
 		t.Run(stream, func(t *testing.T) {

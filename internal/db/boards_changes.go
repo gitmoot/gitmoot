@@ -52,11 +52,6 @@ func scanBoardChange(row agentScanner, now time.Time) (BoardChange, error) {
 		return c, err
 	}
 	c.EventID = boardEventID(c.Epoch, c.Seq)
-	if c.RestoredFrom != 0 {
-		// In the current view the observation carries the original proof.
-		// Only the trusted projector can set this link.
-		c.Basis = BoardBasisVerified
-	}
 	err := errors.Join(json.Unmarshal([]byte(scope), &c.Scope), json.Unmarshal([]byte(dependsOn), &c.DependsOn))
 	var boardExpiresAt time.Time
 	for _, field := range []struct {

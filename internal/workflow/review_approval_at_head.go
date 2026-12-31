@@ -41,22 +41,23 @@ type HeadApproval struct {
 // Reviewer independence is not judged here: an in-session change has no
 // implement job to attribute, so that check stays with whoever merges.
 func ReviewApprovalAtHead(jobs []db.Job, repo string, pullRequest int, headSHA, blockingSeverity string) (HeadApproval, error) {
-	return reviewApprovalAtHead(jobs, repo, pullRequest, headSHA, blockingSeverity, nil)
-}
-
-// eligible can narrow which tested approval is cited, never which objections
-// or unfinished reviews count. The merge gate uses every tested approval.
-func reviewApprovalAtHead(jobs []db.Job, repo string, pullRequest int, headSHA, blockingSeverity string, eligible func(taskReview) bool) (HeadApproval, error) {
 	headSHA = strings.TrimSpace(headSHA)
 	selection, err := selectReviewsAtHead(jobs, JobPayload{Repo: repo, PullRequest: pullRequest}, headSHA)
 	if err != nil {
 		return HeadApproval{}, err
 	}
+	return approvalAmongActive(selection.active, headSHA, blockingSeverity, nil), nil
+}
+
+// approvalAmongActive judges the reviews at headSHA that no later verdict
+// replaced. eligible can narrow which tested approval is cited, never which
+// objections or unfinished reviews count; nil admits every tested approval.
+func approvalAmongActive(active []taskReview, headSHA, blockingSeverity string, eligible func(taskReview) bool) HeadApproval {
 	var approval *taskReview
 	approvalFolded := false
 	untested, untestedWhy := "", ""
-	for i := range selection.active {
-		review := &selection.active[i]
+	for i := range active {
+		review := &active[i]
 		switch JobState(review.job.State) {
 		case JobCancelled:
 			continue
@@ -67,14 +68,14 @@ func reviewApprovalAtHead(jobs []db.Job, repo string, pullRequest int, headSHA, 
 				// #3253: distinct from an availability failure.
 				state = "a " + ReviewPolicyRefusalLabel
 			}
-			return HeadApproval{JobID: review.job.ID, Reason: fmt.Sprintf("review %s at %s is %s", review.job.ID, shortHead(headSHA), state)}, nil
+			return HeadApproval{JobID: review.job.ID, Reason: fmt.Sprintf("review %s at %s is %s", review.job.ID, shortHead(headSHA), state)}
 		}
 		decision := effectiveReviewDecision(review.payload.Result, blockingSeverity)
 		if decision != "approved" {
 			if decision == "" {
 				decision = "no decision"
 			}
-			return HeadApproval{JobID: review.job.ID, Reason: fmt.Sprintf("review %s at %s: %s", review.job.ID, shortHead(headSHA), decision)}, nil
+			return HeadApproval{JobID: review.job.ID, Reason: fmt.Sprintf("review %s at %s: %s", review.job.ID, shortHead(headSHA), decision)}
 		}
 		if reviewPartOf(review.payload) != "" {
 			continue
@@ -95,10 +96,10 @@ func reviewApprovalAtHead(jobs []db.Job, repo string, pullRequest int, headSHA, 
 		}
 	}
 	if approval != nil {
-		return HeadApproval{Approved: true, JobID: approval.job.ID, Folded: approvalFolded, ModelFallbacks: approval.payload.ReviewRefusalFallbacks}, nil
+		return HeadApproval{Approved: true, JobID: approval.job.ID, Folded: approvalFolded, ModelFallbacks: approval.payload.ReviewRefusalFallbacks}
 	}
 	if untested != "" {
-		return HeadApproval{JobID: untested, Reason: fmt.Sprintf("approval %s at %s ran no tests (%s)", untested, shortHead(headSHA), untestedWhy)}, nil
+		return HeadApproval{JobID: untested, Reason: fmt.Sprintf("approval %s at %s ran no tests (%s)", untested, shortHead(headSHA), untestedWhy)}
 	}
-	return HeadApproval{Reason: fmt.Sprintf("no approved whole-head review at %s", shortHead(headSHA))}, nil
+	return HeadApproval{Reason: fmt.Sprintf("no approved whole-head review at %s", shortHead(headSHA))}
 }

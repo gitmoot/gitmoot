@@ -263,7 +263,9 @@ type trainView struct {
 	snapshots []TrainSnapshot
 	// replaced holds the trains that a roster of the bound release replaces. A
 	// roster without a label may belong to it. Without a bound release every
-	// roster counts, as any of them may be the one that ended the train.
+	// roster counts, as any of them may be the one that ended the train. A
+	// disputed roster counts too, so this only withholds proof for a train; that
+	// it no longer matters to others takes trainRoster.ended.
 	replaced map[string]bool
 	// named holds, per train and run, the last attempt that any roster named.
 	// That the attempt exists stays known when the roster no longer holds.
@@ -748,10 +750,10 @@ func validTrainSnapshot(s TrainSnapshot) bool {
 }
 
 // trainSplitState describes one split by the latest roster of each train.
-// children counts the open, unreplaced trains whose known roster carries it; an
-// older roster does not show that they still do. It is broken if the rosters
-// disagree about it, except those of trains that are known to be replaced or
-// closed: a train closed before a gap may be open again.
+// children counts the open trains whose known roster carries it and that no
+// roster may have replaced; an older roster does not show that they still do. It
+// is broken if the rosters disagree about it, except those of trains that have
+// ended or are known to be closed: a train closed before a gap may be open again.
 type trainSplitState struct {
 	of       int
 	replaces []string
@@ -762,6 +764,9 @@ type trainSplitState struct {
 // trainRoster is the snapshot stream of one release.
 type trainRoster struct {
 	latest map[string]trainEntry[TrainSnapshot]
+	// ended holds the trains that an undisputed roster replaces and that no later
+	// one shows open again.
+	ended  map[string]bool
 	splits map[string]*trainSplitState
 	// settled is the first number after the last gap or contradiction. An older
 	// snapshot may have been replaced by what is missing.
@@ -770,8 +775,8 @@ type trainRoster struct {
 }
 
 func newTrainRoster(v *trainView, release string) *trainRoster {
-	r := &trainRoster{latest: map[string]trainEntry[TrainSnapshot]{}, splits: map[string]*trainSplitState{},
-		settled: math.MaxInt64, verdicts: map[string]trainVerdict{}}
+	r := &trainRoster{latest: map[string]trainEntry[TrainSnapshot]{}, ended: map[string]bool{},
+		splits: map[string]*trainSplitState{}, settled: math.MaxInt64, verdicts: map[string]trainVerdict{}}
 	if release == "" {
 		return r
 	}
@@ -796,14 +801,21 @@ func newTrainRoster(v *trainView, release string) *trainRoster {
 		r.settled = stream[i].seq
 	}
 	for _, e := range stream {
-		if e.ok {
-			r.latest[e.record.Train] = e
+		if !e.ok {
+			continue
+		}
+		r.latest[e.record.Train] = e
+		if e.record.State == "open" {
+			delete(r.ended, e.record.Train)
+		}
+		for _, train := range e.record.Replaces {
+			r.ended[train] = true
 		}
 	}
 	for _, e := range r.latest {
 		s := e.record
 		settled := e.seq >= r.settled
-		if s.Split == nil || v.replaced[s.Train] || settled && s.State != "open" {
+		if s.Split == nil || r.ended[s.Train] || settled && s.State != "open" {
 			continue
 		}
 		split := r.splits[s.Split.ID]
@@ -814,7 +826,7 @@ func newTrainRoster(v *trainView, release string) *trainRoster {
 		if split.of != s.Split.Of || !slices.Equal(split.replaces, s.Replaces) {
 			split.broken = true
 		}
-		if settled {
+		if settled && !v.replaced[s.Train] {
 			split.children++
 		}
 	}
@@ -918,7 +930,7 @@ func (r *trainRoster) membersHold(v *trainView, s TrainSnapshot) bool {
 		}
 	}
 	for train, other := range r.latest {
-		if train == s.Train || v.replaced[train] || other.record.State != "open" {
+		if train == s.Train || r.ended[train] || other.record.State != "open" {
 			continue
 		}
 		for _, m := range other.record.Members {
