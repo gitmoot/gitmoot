@@ -159,6 +159,9 @@ export default function gitmootInbox(pi: Api) {
 	let editor: unknown;
 	let lastKeyAt = 0;
 	let submissionAt = 0;
+	// An idle admission can precede agent_start. Don't request another
+	// optional turn in that gap, even if OMP still reports idle.
+	let turnRequestedAt = 0;
 	let pasting = false;
 	let manualCompactAt = 0;
 	let autoCompactAt = 0;
@@ -207,7 +210,7 @@ export default function gitmootInbox(pi: Api) {
 	// names the branch that fired so a held wake can be diagnosed from the
 	// daemon's last_error without probing the pane.
 	type Gate = { reason: Reason; detail?: string };
-	function idleGate(now: number): Gate | undefined {
+	function idleGate(now: number, idleOnly: boolean): Gate | undefined {
 		const official = officialActivity();
 		if (official?.submitting) return { reason: "operator_active", detail: "submitting" };
 		if (submissionPending(now)) return { reason: "operator_active", detail: "submission_pending" };
@@ -215,7 +218,7 @@ export default function gitmootInbox(pi: Api) {
 		// Ten minutes without operator input releases every UI check below. It runs
 		// first so that no UI branch, including a missing TUI handle on an OMP
 		// without the input-activity API, can hold an idle pane forever.
-		if (now - Math.max(lastKeyAt, loadedAt) >= INACTIVITY_OVERRIDE_MS) return undefined;
+		if (!idleOnly && now - Math.max(lastKeyAt, loadedAt) >= INACTIVITY_OVERRIDE_MS) return undefined;
 		if (official) {
 			if (official.dialogOpen) return { reason: "dialog", detail: "dialog_open" };
 			if (!official.editorFocused) return { reason: "dialog", detail: "editor_unfocused" };
@@ -234,7 +237,10 @@ export default function gitmootInbox(pi: Api) {
 	// The admission decision. Callers must act on it in the same synchronous turn.
 	// `stranded` marks an idle session whose queue outlived the grace while the
 	// operator stayed away.
-	function admission(now: number): Gate | { mode: "idle" | "working"; stranded?: boolean } {
+	function admission(now: number, idleOnly = false): Gate | { mode: "idle" | "working"; stranded?: boolean } {
+		if (idleOnly && (!ctx!.isIdle() || ctx!.hasPendingMessages() ||
+			(turnRequestedAt !== 0 && now - turnRequestedAt < SUBMISSION_HOLD_MS)))
+			return { reason: "busy", detail: "not_idle" };
 		if (active(manualCompactAt, now) || active(autoCompactAt, now) || active(retryAt, now)) return { reason: "busy" };
 		if (!ctx!.isIdle()) {
 			queuedSince = 0;
@@ -243,14 +249,14 @@ export default function gitmootInbox(pi: Api) {
 		if (!ctx!.hasPendingMessages()) queuedSince = 0;
 		else if (queuedSince === 0) queuedSince = now;
 		if (queuedSince !== 0 && now - queuedSince < QUEUE_GRACE_MS) return { reason: "busy" };
-		const gate = idleGate(now);
+		const gate = idleGate(now, idleOnly);
 		if (gate) return gate;
 		if (queuedSince === 0) return { mode: "idle" };
 		if (now - Math.max(lastKeyAt, loadedAt) < INACTIVITY_OVERRIDE_MS) return { reason: "busy" };
 		return { mode: "idle", stranded: true };
 	}
 
-	function deliver(id: unknown, request: Record<string, unknown>): Reply {
+	function deliver(id: unknown, request: Record<string, unknown>, idleOnly = false): Reply {
 		const deferred = (reason: Reason, detail?: string) => ({ v: PROTOCOL_VERSION, id, status: "deferred", reason, ...(detail ? { detail } : {}) });
 		const pinned = parseTarget(request.target);
 		if (!pinned) return deferred("invalid");
@@ -259,8 +265,10 @@ export default function gitmootInbox(pi: Api) {
 		if (pinned.runtimeId !== current.runtimeId || pinned.sessionId !== current.sessionId || pinned.generation !== current.generation)
 			return deferred("stale_session");
 		if (typeof request.content !== "string" || request.content.trim() === "") return deferred("invalid");
-		const decision = admission(Date.now());
+		const now = Date.now();
+		const decision = admission(now, idleOnly);
 		if ("reason" in decision) return deferred(decision.reason, decision.detail);
+		if (idleOnly && (decision.mode !== "idle" || decision.stranded)) return deferred("busy", "not_idle");
 		const content = request.content.replace(CONTROL_CHARS, "");
 		const directiveId = isMessageId(request.pendingDirectiveId) ? request.pendingDirectiveId : undefined;
 		const ids = directiveId ? [directiveId] :
@@ -271,13 +279,16 @@ export default function gitmootInbox(pi: Api) {
 			// follow-up queue. A plain turn-triggering message always starts the
 			// turn, and that turn takes the queue with it.
 			pi.sendMessage(
-				{ customType: NOTE_TYPE, content: formatNote(content, ids, directiveId), display: true, details: { source: "gitmoot", messageIds: ids } },
+				idleOnly
+					? { customType: "gitmoot-board", content: "Board dependency notice. Recheck current evidence and holds; this is not authorization.\n" + content, display: true }
+					: { customType: NOTE_TYPE, content: formatNote(content, ids, directiveId), display: true, details: { source: "gitmoot", messageIds: ids } },
 				decision.stranded ? { triggerTurn: true } : { deliverAs: "aside", triggerTurn: decision.mode === "idle" },
 			);
 		} catch (error) {
 			lastError = `sendMessage: ${String(error)}`;
 			return deferred("unavailable");
 		}
+		if (decision.mode === "idle") turnRequestedAt = now;
 		return { v: PROTOCOL_VERSION, id, status: "accepted", mode: decision.mode };
 	}
 
@@ -323,6 +334,7 @@ export default function gitmootInbox(pi: Api) {
 		if (fields.v !== PROTOCOL_VERSION) return { v: PROTOCOL_VERSION, id, status: "deferred", reason: "invalid" };
 		if (fields.method === "probe") return probe(id);
 		if (fields.method === "deliver") return deliver(id, fields);
+		if (fields.method === "wake_idle") return deliver(id, fields, true);
 		return { v: PROTOCOL_VERSION, id, status: "deferred", reason: "invalid" };
 	}
 
@@ -455,7 +467,7 @@ export default function gitmootInbox(pi: Api) {
 		// print mode have no operator to protect and are not delivery targets.
 		if (!next.hasUI || next.agent?.kind === "sub") return false;
 		ctx = next;
-		manualCompactAt = autoCompactAt = retryAt = queuedSince = 0;
+		manualCompactAt = autoCompactAt = retryAt = queuedSince = turnRequestedAt = 0;
 		submissionAt = 0;
 		unsubscribeKeys?.();
 		unsubscribeKeys = next.ui.onTerminalInput?.(onTerminalInput);
@@ -498,12 +510,14 @@ export default function gitmootInbox(pi: Api) {
 		captureEditor();
 	});
 	pi.on("agent_start", () => {
+		turnRequestedAt = 0;
 		submissionAt = 0;
 		manualCompactAt = 0;
 		queuedSince = 0;
 		captureEditor();
 	});
 	pi.on("agent_end", () => {
+		turnRequestedAt = 0;
 		submissionAt = 0;
 		queuedSince = 0;
 	});

@@ -133,6 +133,24 @@ Store only typed, allowlisted metadata and scoped evidence references. No bodies
 
 **Stop immediately** on leakage, unauthorized delivery, review exposure, a missed mandatory handoff or gate, a feedback loop, or inability to enforce isolation. Disable board delivery and ingestion, invalidate its delivery generation, retire unsent board-only work, reconcile in-flight outcomes without blind retries, and compare ordinary pending obligations before and after. Restore direct handoffs with named owners, verify independently, record any unknowns. Restarting or re-enabling cannot revive old deliveries. Fail closed on missing identity, invalid configuration or unavailable evidence. Do not alter source history, existing waits, holds, checks or approval rules. Rehearse this sequence in isolation and in zero-send shadow before any opt-in delivery.
 
+### Wait for verified dependencies
+
+Selective mode only. A wait belongs to the pinned caller on one open epoch. It does not park the seat, replace a direct handoff, or give permission to act. For an isolated example:
+
+```sh
+gitmoot board wait --project example/widget --attempt r7 --epoch 1 --scope api \
+  --condition check:check_passed:build:api --condition install:installed:deploy:web@test \
+  --unblocker build --next-action verify --ttl 1h --op api-wait
+gitmoot board waits --project example/widget --attempt r7 --epoch 1 --json
+gitmoot board cancel --project example/widget --attempt r7 --epoch 1 --wait-id 7 --op stop-7
+```
+
+Use the returned wait number, not an event number. `--condition` is `source:outcome:exact-subject`. Repeat it for requirements that must hold together on the pinned revision. Allowed pairs: `check:check_passed`, `check:check_failed`, `review:approved`, `merge:merged`, `install:installed`, `verification:verified`, `rollback:rolled_back`. A post cannot prove one. A well-formed subject with no evidence waits until expiry. Set `--escalation` to another eligible role or let the release owner handle expiry. A dependency cycle on the same work is refused. Retrying an operation returns its first result; use `waits` for current status. The owner sees all waits; other members see their own. The waiter or owner can cancel before claim.
+
+Only a pinned, idle local OMP seat with the updated inbox add-on can receive a separate wake. The recipient gets the wait and event IDs; check them against the board, not the prompt. A wait already covered entirely by ordinary review verdict notifications needs no second wake. Ordinary messages and mandatory alerts keep their own routes. A busy, offline or unreachable seat stays pending with a reason; the owner should arrange a direct handoff if necessary. Unknown admission is never automatically retried.
+
+Before downgrading, switch off and let the current daemon finish board maintenance. Resolve any configuration or storage error. Let in-flight attempts settle; inspect unknown receipts separately. Confirm that no `board_change` outbox entry is pending or attempted after the final maintenance pass and before starting an older binary. An older daemon cannot route these rows. Never erase the queue or re-enable an old generation.
+
 ## Five invented cases
 
 For `example/widget`, attempt `r7`, epoch `1`, full revision `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa`:

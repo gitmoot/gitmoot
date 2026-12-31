@@ -65,7 +65,10 @@ func (s *Store) ReconcileBoardEvidence(ctx context.Context, ref BoardRef, now ti
 		}
 		var err error
 		disposition, err = s.reconcileBoardEvidenceTx(ctx, a)
-		return err
+		if err != nil || disposition == boardEvidenceRolledBack {
+			return err
+		}
+		return reconcileBoardWaitsTx(ctx, a)
 	})
 	return disposition == boardEvidenceCurrent && err == nil, err
 }

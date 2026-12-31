@@ -31,6 +31,9 @@ const (
 	// WakeOutboxSourceBoard is the wake_outbox source_kind of a board wake; its
 	// source_id is "<epoch>:<sequence>".
 	WakeOutboxSourceBoard = "board_change"
+	// WakeOutboxKindBoard is the first part of a board wake's coalesce key, so
+	// that it never shares a batch with ordinary mail.
+	WakeOutboxKindBoard = "board"
 
 	BoardModeOff       = "off"
 	BoardModeShadow    = "shadow"

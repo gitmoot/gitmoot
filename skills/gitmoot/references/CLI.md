@@ -13,6 +13,7 @@ disagrees, trust its live `--help`.
 - [gitmoot](#gitmoot)
 - [gitmoot ask](#gitmoot-ask)
 - [gitmoot board](#gitmoot-board)
+- [gitmoot board cancel](#gitmoot-board-cancel)
 - [gitmoot board changes](#gitmoot-board-changes)
 - [gitmoot board claim](#gitmoot-board-claim)
 - [gitmoot board claim abandon](#gitmoot-board-claim-abandon)
@@ -28,6 +29,8 @@ disagrees, trust its live `--help`.
 - [gitmoot board revoke](#gitmoot-board-revoke)
 - [gitmoot board subscribe](#gitmoot-board-subscribe)
 - [gitmoot board unresolved](#gitmoot-board-unresolved)
+- [gitmoot board wait](#gitmoot-board-wait)
+- [gitmoot board waits](#gitmoot-board-waits)
 - [gitmoot campaign](#gitmoot-campaign)
 - [gitmoot campaign list](#gitmoot-campaign-list)
 - [gitmoot campaign register](#gitmoot-campaign-register)
@@ -246,6 +249,9 @@ Usage:
   gitmoot board changes [flags]
   gitmoot board confirm [flags]
   gitmoot board subscribe [flags]
+  gitmoot board wait [flags]
+  gitmoot board waits [flags]
+  gitmoot board cancel [flags]
   gitmoot board revoke [flags]
   gitmoot board unresolved [flags]
   gitmoot board reconcile [flags]
@@ -260,6 +266,31 @@ role flags and environment variables are never trusted.
 
 Retired generations remain inspectable and reconcilable only by the configured release
 owner through "unresolved" and "reconcile", including while mode is explicitly off.
+```
+
+## gitmoot board cancel
+
+```text
+Usage:
+  gitmoot board cancel --project owner/repo --attempt id --epoch n --wait-id n [flags]
+
+Cancel an unclaimed wait you own or manage as release owner.
+
+Flags:
+  -attempt string
+    	opaque release attempt ID
+  -epoch int
+    	open board epoch
+  -home string
+    	home directory to use instead of the current user's home
+  -json
+    	print structured JSON output
+  -op string
+    	stable caller operation ID for idempotent retries
+  -project string
+    	canonical owner/repo project
+  -wait-id int
+    	wait number from board waits
 ```
 
 ## gitmoot board changes
@@ -662,6 +693,64 @@ Flags:
     	opaque release attempt ID
   -epoch int
     	retired board epoch (0 selects the oldest retired generation with owed items)
+  -home string
+    	home directory to use instead of the current user's home
+  -json
+    	print structured JSON output
+  -project string
+    	canonical owner/repo project
+```
+
+## gitmoot board wait
+
+```text
+Usage:
+  gitmoot board wait --project owner/repo --attempt id --epoch n --condition kind:outcome:subject --scope id --next-action action --unblocker role (--ttl duration | --expires timestamp) [flags]
+
+Wait for all exact conditions on this revision. Selective mode only. Other work continues.
+
+Flags:
+  -attempt string
+    	opaque release attempt ID
+  -condition value
+    	required verified outcome, e.g. check:check_passed:build:api (repeatable)
+  -epoch int
+    	open board epoch
+  -escalation string
+    	role to notify on expiry (default: release owner)
+  -expires string
+    	deadline (RFC3339)
+  -home string
+    	home directory to use instead of the current user's home
+  -json
+    	print structured JSON output
+  -next-action string
+    	action to take when all conditions clear
+  -op string
+    	stable caller operation ID for idempotent retries
+  -project string
+    	canonical owner/repo project
+  -scope value
+    	work scopes (repeatable)
+  -ttl duration
+    	duration until expiry
+  -unblocker string
+    	role expected to clear the dependency
+```
+
+## gitmoot board waits
+
+```text
+Usage:
+  gitmoot board waits --project owner/repo --attempt id --epoch n [flags]
+
+List your waits and delivery outcomes. The release owner sees all waits.
+
+Flags:
+  -attempt string
+    	opaque release attempt ID
+  -epoch int
+    	open board epoch
   -home string
     	home directory to use instead of the current user's home
   -json
