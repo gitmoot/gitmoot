@@ -207,12 +207,18 @@ type Exclusion struct {
 // SourceCoverage declares explicit source-stream coverage per measure for a
 // unit so genuine observed zeros are distinguished from uncaptured streams.
 // When a field is nil and metadata is not expired, that stream is considered
-// observed only when at least one non-superseded event from that stream exists.
+// observed only when at least one non-superseded event from that specific
+// stream exists (RoleTime acts as a fallback default for the four role-time
+// sub-streams only when explicitly set).
 type SourceCoverage struct {
-	Relays   *bool `json:"relays,omitempty"`
-	Wakes    *bool `json:"wakes,omitempty"`
-	Claims   *bool `json:"claims,omitempty"`
-	RoleTime *bool `json:"role_time,omitempty"`
+	Relays       *bool `json:"relays,omitempty"`
+	Wakes        *bool `json:"wakes,omitempty"`
+	Claims       *bool `json:"claims,omitempty"`
+	Execution    *bool `json:"execution,omitempty"`
+	Queue        *bool `json:"queue,omitempty"`
+	Blocked      *bool `json:"blocked,omitempty"`
+	Availability *bool `json:"availability,omitempty"`
+	RoleTime     *bool `json:"role_time,omitempty"`
 }
 
 // UnitInput holds the sanctioned metadata for one independent release batch.
@@ -245,30 +251,32 @@ type UnitInput struct {
 // OccurredAt (source/event clock) and ObservedAt (observation clock) stay
 // strictly separate; nil means unknown.
 type Event struct {
-	Project         string        `json:"project"`
-	Attempt         string        `json:"attempt"`
-	Epoch           int           `json:"epoch"`
-	Revision        string        `json:"revision"`
-	Sequence        int64         `json:"sequence"`
-	EventID         string        `json:"event_id"`
-	Kind            EventKind     `json:"kind"`
-	Basis           EvidenceBasis `json:"basis"`
-	Scope           []string      `json:"scope,omitempty"`
-	Actor           string        `json:"actor,omitempty"`
-	Responsible     string        `json:"responsible,omitempty"`
-	Recipient       string        `json:"recipient,omitempty"`
-	Unblocker       string        `json:"unblocker,omitempty"`
-	NextAction      string        `json:"next_action,omitempty"`
-	DependencyIDs   []string      `json:"dependency_ids,omitempty"`
-	SourceNamespace string        `json:"source_namespace,omitempty"`
-	SourceKind      string        `json:"source_kind,omitempty"`
-	SourceID        string        `json:"source_id,omitempty"`
-	SourceVersion   *int64        `json:"source_version,omitempty"`
-	Replaces        string        `json:"replaces,omitempty"`
-	OccurredAt      *time.Time    `json:"occurred_at,omitempty"`
-	ObservedAt      *time.Time    `json:"observed_at,omitempty"`
-	EndedAt         *time.Time    `json:"ended_at,omitempty"`
-	ExpiresAt       *time.Time    `json:"expires_at,omitempty"`
+	Project           string        `json:"project"`
+	Attempt           string        `json:"attempt"`
+	Epoch             int           `json:"epoch"`
+	Revision          string        `json:"revision"`
+	Sequence          int64         `json:"sequence"`
+	EventID           string        `json:"event_id"`
+	Kind              EventKind     `json:"kind"`
+	Basis             EvidenceBasis `json:"basis"`
+	Scope             []string      `json:"scope,omitempty"`
+	Actor             string        `json:"actor,omitempty"`
+	Responsible       string        `json:"responsible,omitempty"`
+	Recipient         string        `json:"recipient,omitempty"`
+	Unblocker         string        `json:"unblocker,omitempty"`
+	NextAction        string        `json:"next_action,omitempty"`
+	DependencyIDs     []string      `json:"dependency_ids,omitempty"`
+	SourceNamespace   string        `json:"source_namespace,omitempty"`
+	SourceKind        string        `json:"source_kind,omitempty"`
+	SourceID          string        `json:"source_id,omitempty"`
+	SourceVersion     *int64        `json:"source_version,omitempty"`
+	Replaces          string        `json:"replaces,omitempty"`
+	ReplacesNamespace string        `json:"replaces_namespace,omitempty"`
+	ReplacesVersion   *int64        `json:"replaces_version,omitempty"`
+	OccurredAt        *time.Time    `json:"occurred_at,omitempty"`
+	ObservedAt        *time.Time    `json:"observed_at,omitempty"`
+	EndedAt           *time.Time    `json:"ended_at,omitempty"`
+	ExpiresAt         *time.Time    `json:"expires_at,omitempty"`
 
 	// Claim transition metadata (#3476), kept distinct from NextAction.
 	ClaimAction       ClaimAction `json:"claim_action,omitempty"`
@@ -459,6 +467,7 @@ type UnitDataQuality struct {
 	StaleEpochEventsIgnored int  `json:"stale_epoch_events_ignored"`
 	RevisionMismatches      int  `json:"revision_mismatches"`
 	SupersededEvents        int  `json:"superseded_events"`
+	UnmatchedSupersessions  int  `json:"unmatched_supersessions"`
 	UnauthorizedIgnored     int  `json:"unauthorized_events_ignored"`
 	ReviewerEventsIsolated  int  `json:"reviewer_events_isolated"`
 	UntrustedVerifiedDemote int  `json:"untrusted_verified_demoted"`
@@ -678,6 +687,19 @@ func normalizeExclusionStage(s string) string {
 	default:
 		return "unknown"
 	}
+}
+
+func isValidFullRevision(rev string) bool {
+	if len(rev) != 40 && len(rev) != 64 {
+		return false
+	}
+	for i := 0; i < len(rev); i++ {
+		c := rev[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
 }
 
 func toUTCPtr(t *time.Time) *time.Time {

@@ -446,6 +446,7 @@ func TestReplayPropertyInvariantsSeeded(t *testing.T) {
 			}
 		}
 
+		covTrue := true
 		unit := UnitInput{
 			UnitID:        fmt.Sprintf("prop-%d", trial),
 			Project:       "example/widget",
@@ -457,6 +458,7 @@ func TestReplayPropertyInvariantsSeeded(t *testing.T) {
 			Stratum:       Stratum{ChangeSize: ChangeSizeSingle, QueueState: QueueEmpty},
 			Window:        TimeWindow{Start: &winStart, End: &winEnd},
 			RequiredGates: []string{"g1"},
+			Coverage:      &SourceCoverage{RoleTime: &covTrue},
 			Events:        events,
 		}
 
@@ -561,6 +563,7 @@ func TestReplayDoneCannotClearGatePairedBlockerAndObserverCosts(t *testing.T) {
 		Window:        TimeWindow{Start: ts(0), End: ts(30)},
 		RequiredGates: []string{"c9"},
 		Events: []Event{
+			{Project: "example/widget", Attempt: "r-db", Epoch: 1, Revision: dbRev, EventID: "d0", Kind: KindScopeAccepted, Basis: BasisObserved, Actor: "role_owner", OccurredAt: ts(0), ObservedAt: ts(0)},
 			{Project: "example/widget", Attempt: "r-db", Epoch: 1, Revision: dbRev, EventID: "d1", Kind: KindGateEvidence, Basis: BasisVerified, TrustedEvidenceAdapter: true, SourceNamespace: "ci", SourceID: "c9", SourceVersion: &v1, GateID: "c9", GateStatus: GateFailed, OccurredAt: ts(2), ObservedAt: ts(2)},
 			{Project: "example/widget", Attempt: "r-db", Epoch: 1, Revision: dbRev, EventID: "d2", Kind: KindDone, Basis: BasisObserved, Actor: "role_test", Scope: []string{"api"}, GateID: "c9", OccurredAt: ts(3), ObservedAt: ts(3)},
 			{Project: "example/widget", Attempt: "r-db", Epoch: 1, Revision: dbRev, EventID: "d3", Kind: KindAvailability, Basis: BasisObserved, Actor: "role_test", OccurredAt: ts(0), ObservedAt: ts(0), EndedAt: ts(30)},

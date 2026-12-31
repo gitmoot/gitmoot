@@ -133,7 +133,10 @@ func TestRegressionF1SameIdentityConflictAndTotalOrder(t *testing.T) {
 				"stratum": {"change_size": "single", "queue_state": "empty"},
 				"window": {"start": "2026-12-30T10:00:00Z", "end": "2026-12-30T11:00:00Z"},
 				"required_gates": ["c9"],
-				"events": [` + eventsJSON + `]
+				"events": [
+					{"project":"example/widget","attempt":"a1","epoch":1,"revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","event_id":"acc-f1","kind":"scope_accepted","basis":"observed","actor":"role_owner","occurred_at":"2026-12-30T10:00:00Z","observed_at":"2026-12-30T10:00:00Z"},
+					` + eventsJSON + `
+				]
 			}]
 		}`
 	}
@@ -315,6 +318,7 @@ func TestRegressionF4UnrecognizedGateStatusFailsClosedOnHandoffs(t *testing.T) {
 				"required_gates": ["c9"],
 				"required_handoffs": ["h1"],
 				"events": [
+					{"project":"example/widget","attempt":"a4","epoch":1,"revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","event_id":"acc4","kind":"scope_accepted","basis":"observed","actor":"role_owner","occurred_at":"2026-12-30T10:00:00Z","observed_at":"2026-12-30T10:00:00Z"},
 					{"project":"example/widget","attempt":"a4","epoch":1,"revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","event_id":"g1","kind":"gate_evidence","basis":"verified","trusted_evidence_adapter":true,"source_namespace":"ci","source_id":"c9","source_version":1,"gate_id":"c9","gate_status":"` + badStatus + `","occurred_at":"2026-12-30T10:05:00Z","observed_at":"2026-12-30T10:05:00Z"},
 					{"project":"example/widget","attempt":"a4","epoch":1,"revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","event_id":"r1","kind":"ready","basis":"observed","actor":"role_build","responsible":"role_test","scope":["api"],"handoff_id":"h1","dependency_ids":["c9"],"occurred_at":"2026-12-30T10:05:00Z","observed_at":"2026-12-30T10:05:00Z"},
 					{"project":"example/widget","attempt":"a4","epoch":1,"revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","event_id":"ex1","kind":"execution","basis":"observed","actor":"role_test","scope":["api"],"linked_handoff_id":"h1","occurred_at":"2026-12-30T10:15:00Z","observed_at":"2026-12-30T10:15:00Z","ended_at":"2026-12-30T10:25:00Z"}

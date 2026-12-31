@@ -393,8 +393,9 @@ func TestRegressionR3SupersessionBySourceIDScopedToEpochAndPriorVersions(t *test
 			"arm":"A","stratum":{"change_size":"single","queue_state":"empty"},"required_gates":["c9"],
 			"window":{"start":"2026-12-30T10:00:00Z","end":"2026-12-30T11:00:00Z"},
 			"events":[
+				{"project":"example/widget","attempt":"a1","epoch":1,"revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","event_id":"acc","kind":"scope_accepted","basis":"observed","actor":"role_owner","occurred_at":"2026-12-30T10:00:00Z","observed_at":"2026-12-30T10:00:00Z"},
 				{"project":"example/widget","attempt":"a1","epoch":1,"revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","event_id":"g1","kind":"gate_evidence","basis":"verified","trusted_evidence_adapter":true,"source_namespace":"ci","source_id":"c9","source_version":1,"gate_id":"c9","gate_status":"failed","occurred_at":"2026-12-30T10:05:00Z","observed_at":"2026-12-30T10:05:00Z"},
-				{"project":"example/widget","attempt":"a1","epoch":1,"revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","event_id":"s1","kind":"superseded","basis":"verified","trusted_evidence_adapter":true,"source_namespace":"ci","replaces":"c9","occurred_at":"2026-12-30T10:06:00Z","observed_at":"2026-12-30T10:06:00Z"},
+				{"project":"example/widget","attempt":"a1","epoch":1,"revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","event_id":"s1","kind":"superseded","basis":"verified","trusted_evidence_adapter":true,"replaces":"c9","occurred_at":"2026-12-30T10:06:00Z","observed_at":"2026-12-30T10:06:00Z"},
 				{"project":"example/widget","attempt":"a1","epoch":1,"revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","event_id":"g2","kind":"gate_evidence","basis":"verified","trusted_evidence_adapter":true,"source_namespace":"ci","source_id":"c9","source_version":2,"gate_id":"c9","gate_status":"passed","occurred_at":"2026-12-30T10:07:00Z","observed_at":"2026-12-30T10:07:00Z"}
 			]
 		}]
@@ -468,6 +469,7 @@ func TestRegressionR3MissingSourceTimeHandoffsAndBlockerResolutionAreUnknown(t *
 			"arm":"A","stratum":{"change_size":"single","queue_state":"empty"},
 			"window":{"start":"2026-12-30T10:00:00Z","end":"2026-12-30T11:00:00Z"},
 			"events":[
+				{"project":"example/widget","attempt":"a1","epoch":1,"revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","event_id":"acc","kind":"scope_accepted","basis":"observed","actor":"role_owner","occurred_at":"2026-12-30T10:00:00Z","observed_at":"2026-12-30T10:00:00Z"},
 				{"project":"example/widget","attempt":"a1","epoch":1,"revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","event_id":"r1","kind":"ready","basis":"observed","actor":"role_build","responsible":"role_test","scope":["api"],"handoff_id":"h1","occurred_at":"2026-12-30T10:05:00Z","observed_at":"2026-12-30T10:05:00Z"},
 				{"project":"example/widget","attempt":"a1","epoch":1,"revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","event_id":"x1","kind":"execution","basis":"observed","actor":"role_test","scope":["api"],"linked_handoff_id":"h1","occurred_at":"2026-12-30T10:06:00Z","observed_at":"2026-12-30T10:06:00Z","ended_at":"2026-12-30T10:10:00Z"},
 				{"project":"example/widget","attempt":"a1","epoch":1,"revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","event_id":"g2","kind":"gate_evidence","basis":"verified","trusted_evidence_adapter":true,"source_namespace":"ci","source_id":"c9","source_version":1,"gate_id":"c9","gate_status":"passed","observed_at":"2026-12-30T10:05:00Z"},
@@ -556,6 +558,7 @@ func TestRegressionR3GateVersionsScopedPerSourceIdentity(t *testing.T) {
 			"required_gates":["c9"],
 			"window":{"start":"2026-12-30T10:00:00Z","end":"2026-12-30T11:00:00Z"},
 			"events":[
+				{"project":"example/widget","attempt":"a1","epoch":1,"revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","event_id":"acc","kind":"scope_accepted","basis":"observed","actor":"role_owner","occurred_at":"2026-12-30T10:00:00Z","observed_at":"2026-12-30T10:00:00Z"},
 				{"project":"example/widget","attempt":"a1","epoch":1,"revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","event_id":"g-unit","kind":"gate_evidence","basis":"verified","trusted_evidence_adapter":true,"source_namespace":"ci","source_id":"unit","source_version":5,"gate_id":"c9","gate_status":"passed","occurred_at":"2026-12-30T10:05:00Z","observed_at":"2026-12-30T10:05:00Z"},
 				{"project":"example/widget","attempt":"a1","epoch":1,"revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","event_id":"g-lint","kind":"gate_evidence","basis":"verified","trusted_evidence_adapter":true,"source_namespace":"ci","source_id":"lint","source_version":1,"gate_id":"c9","gate_status":"failed","occurred_at":"2026-12-30T10:05:00Z","observed_at":"2026-12-30T10:05:00Z"}
 			]
@@ -608,6 +611,7 @@ func TestRegressionR3OnlyOwnerOrTrustedAdapterCanOpenNewEpoch(t *testing.T) {
 			"required_gates":["c9"],
 			"window":{"start":"2026-12-30T10:00:00Z","end":"2026-12-30T11:00:00Z"},
 			"events":[
+				{"project":"example/widget","attempt":"a1","epoch":1,"revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","event_id":"acc","kind":"scope_accepted","basis":"observed","actor":"role_owner","occurred_at":"2026-12-30T10:00:00Z","observed_at":"2026-12-30T10:00:00Z"},
 				{"project":"example/widget","attempt":"a1","epoch":1,"revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","event_id":"g1","kind":"gate_evidence","basis":"verified","trusted_evidence_adapter":true,"source_namespace":"ci","source_id":"c9","source_version":1,"gate_id":"c9","gate_status":"passed","occurred_at":"2026-12-30T10:05:00Z","observed_at":"2026-12-30T10:05:00Z"},
 				{"project":"example/widget","attempt":"a1","epoch":2,"revision":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","event_id":"bad-ep2","kind":"epoch_replaced","basis":"observed","actor":"role_build","occurred_at":"2026-12-30T10:06:00Z","observed_at":"2026-12-30T10:06:00Z"},
 				{"project":"example/widget","attempt":"a1","epoch":9,"revision":"cccccccccccccccccccccccccccccccccccccccc","event_id":"bad-find9","kind":"finding","basis":"observed","actor":"role_build","occurred_at":"2026-12-30T10:07:00Z","observed_at":"2026-12-30T10:07:00Z"}

@@ -339,6 +339,13 @@
         {
           "project": "example/widget", "attempt": "r9", "epoch": 1,
           "revision": "cccccccccccccccccccccccccccccccccccccccc",
+          "sequence": 0, "event_id": "r9-accept", "kind": "scope_accepted",
+          "basis": "observed", "actor": "role_owner",
+          "occurred_at": "2026-12-30T10:00:00Z", "observed_at": "2026-12-30T10:00:00Z"
+        },
+        {
+          "project": "example/widget", "attempt": "r9", "epoch": 1,
+          "revision": "cccccccccccccccccccccccccccccccccccccccc",
           "sequence": 1, "event_id": "r9-c9-a", "kind": "gate_evidence",
           "basis": "verified", "trusted_evidence_adapter": true,
           "source_namespace": "ci", "source_id": "c9",
