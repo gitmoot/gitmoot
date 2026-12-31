@@ -324,6 +324,23 @@ func (s *Store) ExportBoard(ctx context.Context, p BoardPrincipal, ref BoardRef,
 	return out, nil
 }
 
+// AuthorizeBoardExport verifies that p is currently the authenticated,
+// non-reviewing release owner of project under a valid active policy with
+// AllowExport enabled. It performs a read-only check and returns
+// ErrBoardUnavailable on any denial without revealing policy or board state.
+func (s *Store) AuthorizeBoardExport(ctx context.Context, p BoardPrincipal, project string, now time.Time) error {
+	ref := BoardRef{Project: project, Attempt: p.attempt}
+	if err := ref.normalize(); err != nil {
+		return ErrBoardUnavailable
+	}
+	return s.withBoard(ctx, p, ref, false, now, func(a *boardAccess) error {
+		if !a.isOwner() || !a.policy.AllowExport {
+			return ErrBoardUnavailable
+		}
+		return nil
+	})
+}
+
 // BoardDelivery is one item about to be handed to one role.
 type BoardDelivery struct {
 	Ref     BoardRef

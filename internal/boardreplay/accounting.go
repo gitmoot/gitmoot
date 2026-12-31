@@ -258,10 +258,24 @@ func replayUnit(unitKey string, u UnitInput, datasetWindow TimeWindow, defaultCl
 				}
 				wakeKeys[wKey] = struct{}{}
 			}
+			if ev.WakeCause == "turn_attachment" {
+				// Turn attachments ride an existing turn: never count as a submitted
+				// wake, while still accounting their delivery bytes/latency and
+				// observer overhead as coordination cost.
+				if ev.DeliveryBytes != nil || ev.DeliveryLatencyMs != nil || ev.ObserverEnabled != nil {
+					addDeliveryCost(&measures, ev.DeliveryBytes, ev.DeliveryLatencyMs, ev.ObserverEnabled)
+				}
+				continue
+			}
 			wakeCount++
 			measures.WakesByCause[ev.WakeCause]++
-			measures.WakesByClass[ev.WakeClass]++
-			if ev.DeliveryBytes != nil || ev.DeliveryLatencyMs != nil {
+			wakeClass := ev.WakeClass
+			if ev.DeliveryState == "uncertain" {
+				// A crash after claim without receipt leaves the outcome uncertain.
+				wakeClass = WakeUnknown
+			}
+			measures.WakesByClass[wakeClass]++
+			if ev.DeliveryBytes != nil || ev.DeliveryLatencyMs != nil || ev.ObserverEnabled != nil {
 				addDeliveryCost(&measures, ev.DeliveryBytes, ev.DeliveryLatencyMs, ev.ObserverEnabled)
 			}
 			continue
@@ -701,8 +715,10 @@ func replayUnit(unitKey string, u UnitInput, datasetWindow TimeWindow, defaultCl
 			}
 			wakeKeys[wKey] = struct{}{}
 		}
-		unopenedWakeMissing = true
-		if ev.DeliveryBytes != nil || ev.DeliveryLatencyMs != nil {
+		if ev.WakeCause != "turn_attachment" {
+			unopenedWakeMissing = true
+		}
+		if ev.DeliveryBytes != nil || ev.DeliveryLatencyMs != nil || ev.ObserverEnabled != nil {
 			addDeliveryCost(&measures, nil, nil, ev.ObserverEnabled)
 		}
 	}
