@@ -179,6 +179,8 @@ type graphQLCheckContext struct {
 // A rollup can include both a cancelled workflow and its replacement, in
 // either order. Only discard a cancellation with a known successor. Keep
 // actual failures, even if a different job has the same display name.
+// Unlike ListCheckRunsForRef's REST response, this rollup identifies the
+// workflow and event, so stalled alerts need not infer a retry from start time.
 func (item *graphQLCheckContext) supersededCancellation(checks []graphQLCheckContext) bool {
 	if item.Typename != "CheckRun" || item.Conclusion != "CANCELLED" {
 		return false

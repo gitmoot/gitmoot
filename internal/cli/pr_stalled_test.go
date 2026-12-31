@@ -587,6 +587,30 @@ func TestPRStalledSupersededCancellation(t *testing.T) {
 	cancelled := strings.NewReplacer("SUCCESS", "CANCELLED", `"runNumber":12`, `"runNumber":10`).Replace(fast)
 	policy := config.DefaultPRStalledPolicy()
 	policy.MergeTrainChecks = []config.PRStalledTrainCheck{{Scope: "owner/repo", Check: "all-checks"}}
+	classify := func(t *testing.T, first, second, total string) prStall {
+		t.Helper()
+		at := stallNow.Add(-12 * time.Hour).Format(time.RFC3339)
+		body := `{"data":{"repository":{"pullRequests":{"totalCount":1,"nodes":[{"number":7,"headRefOid":"a",
+"commits":{"nodes":[{"commit":{"oid":"a","committedDate":"` + at + `","statusCheckRollup":{"contexts":{"totalCount":` + total + `,
+"nodes":[` + first + `,` + train + `,` + second + `]}}}}]}}]}}}}`
+		client := github.NewClientWithRunner(t.TempDir(), fixedResultRunner{result: subprocess.Result{Stdout: body}})
+		facts, err := client.OpenPullRequestFacts(context.Background(), github.Repository{Owner: "owner", Name: "repo"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		f := prStallFacts{Repo: "owner/repo", PR: facts.PullRequests[0], Level: reviewlevel.LevelBackground}
+		stall, ok := classifyStalledPR(f, policy, stallNow)
+		if !ok {
+			t.Fatal("expected a stalled pull request")
+		}
+		return stall
+	}
+	t.Run("truncated rollup", func(t *testing.T) {
+		stall := classify(t, cancelled, fast, "200")
+		if stall.State != prStallCIRed || !strings.Contains(stall.Cause, "fast") || !strings.Contains(stall.Cause, "checks truncated") {
+			t.Fatalf("lost cancellation from incomplete rollup: %+v", stall)
+		}
+	})
 	for _, tc := range []struct {
 		name, first, second, want string
 	}{
@@ -604,19 +628,9 @@ func TestPRStalledSupersededCancellation(t *testing.T) {
 		{"failed replacement", cancelled, strings.Replace(fast, "SUCCESS", "FAILURE", 1), prStallCIRed},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			at := stallNow.Add(-12 * time.Hour).Format(time.RFC3339)
-			body := `{"data":{"repository":{"pullRequests":{"totalCount":1,"nodes":[{"number":7,"headRefOid":"a",
-"commits":{"nodes":[{"commit":{"oid":"a","committedDate":"` + at + `","statusCheckRollup":{"contexts":{"totalCount":3,
-"nodes":[` + tc.first + `,` + train + `,` + tc.second + `]}}}}]}}]}}}}`
-			client := github.NewClientWithRunner(t.TempDir(), fixedResultRunner{result: subprocess.Result{Stdout: body}})
-			facts, err := client.OpenPullRequestFacts(context.Background(), github.Repository{Owner: "owner", Name: "repo"})
-			if err != nil {
-				t.Fatal(err)
-			}
-			f := prStallFacts{Repo: "owner/repo", PR: facts.PullRequests[0], Level: reviewlevel.LevelBackground}
-			stall, ok := classifyStalledPR(f, policy, stallNow)
-			if !ok || stall.State != tc.want || tc.want == prStallCIRed && !strings.Contains(stall.Cause, "fast") {
-				t.Fatalf("got %+v (stalled=%v), want %s", stall, ok, tc.want)
+			stall := classify(t, tc.first, tc.second, "3")
+			if stall.State != tc.want || tc.want == prStallCIRed && !strings.Contains(stall.Cause, "fast") {
+				t.Fatalf("got %+v, want %s", stall, tc.want)
 			}
 		})
 	}
