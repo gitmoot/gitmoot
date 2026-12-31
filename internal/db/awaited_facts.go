@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gitmoot/gitmoot/internal/orgrole"
 	"github.com/gitmoot/gitmoot/internal/reviewseverity"
 )
 
@@ -504,6 +505,17 @@ func (f *reviewVerdictFinding) UnmarshalJSON(raw []byte) error {
 	return nil
 }
 
+// ReviewerIdentity resolves the two stored fields for both review routing and
+// board exclusion. Only a review without an agent is attributed to its role;
+// otherwise the role can be the requester. The bool marks a role attribution.
+func ReviewerIdentity(agent, actingOrgRole string) (string, bool) {
+	if name := strings.TrimSpace(agent); name != "" {
+		return name, false
+	}
+	role := orgrole.Normalize(actingOrgRole)
+	return role, role != ""
+}
+
 type reviewVerdictPayload struct {
 	Repo        string `json:"repo"`
 	PullRequest int    `json:"pull_request"`
@@ -514,7 +526,7 @@ type reviewVerdictPayload struct {
 	EffectiveRuntime string `json:"effective_runtime"`
 	// ActingOrgRole is read so a session review authored by a role rather than an
 	// agent survives to the caller, which resolves the two into one identity
-	// (#2008). Folding stays in workflow.ReviewerIdentity, not here.
+	// via ReviewerIdentity (#2008).
 	ActingOrgRole string `json:"acting_org_role"`
 	// Only the mark matters. Older summaries contain obsolete retry advice.
 	ReviewPolicyRefusal *struct{} `json:"review_policy_refusal"`
@@ -584,10 +596,8 @@ type SucceededReviewVerdict struct {
 	// resolving a runtime family fall back to the agent registry default.
 	EffectiveRuntime string
 	// ActingOrgRole is the role an externally driven session review recorded IN
-	// PLACE OF an agent. It is carried RAW and deliberately not folded here:
-	// workflow depends on db and never the reverse, so the Agent-first rule lives
-	// in workflow.ReviewerIdentity and this layer must not keep a second copy of
-	// it (#2008). A caller reading Agent alone silently drops such a row.
+	// PLACE OF an agent. Pass both raw fields to ReviewerIdentity: reading
+	// Agent alone silently drops such a row (#2008).
 	ActingOrgRole string
 	// ExternallyDriven is carried RAW for the same reason and with a sharper one:
 	// HEADLESS DOES NOT IMPLY SESSION. Measured on this box, 211 review rows have
@@ -1137,12 +1147,17 @@ ORDER BY created_at ASC, id ASC`, waiterRole, waiterRole, state, state)
 	return facts, rows.Err()
 }
 
+// awaitedFactDue is true for a wait whose deadline has passed at the time it
+// takes. It is NULL for a malformed deadline, so neither it nor its negation
+// selects that row.
+const awaitedFactDue = `julianday(deadline) <= julianday(?)`
+
 func (s *Store) ListDueAwaitedFacts(ctx context.Context, now time.Time) ([]AwaitedFact, error) {
 	rows, err := s.db.QueryContext(ctx, `
 SELECT id, waiter_role, subject_kind, subject_key, deadline, state,
 	resolution_detail, satisfied_at, expired_at, created_at, updated_at
 FROM awaited_facts
-WHERE state = 'waiting' AND julianday(deadline) <= julianday(?)
+WHERE state = 'waiting' AND `+awaitedFactDue+`
 ORDER BY deadline ASC, id ASC`, now.UTC().Format(time.RFC3339Nano))
 	if err != nil {
 		return nil, err
@@ -1176,8 +1191,8 @@ func (s *Store) ExpireAwaitedFact(ctx context.Context, id int64, escalationRole 
 		return false, err
 	}
 	defer tx.Rollback()
-	fact := AwaitedFact{ID: id}
-	if err := tx.QueryRowContext(ctx, `SELECT waiter_role, subject_kind, subject_key, created_at FROM awaited_facts WHERE id = ?`, id).Scan(&fact.WaiterRole, &fact.SubjectKind, &fact.SubjectKey, &fact.CreatedAt); err != nil {
+	fact, err := scanAwaitedFactSubject(tx.QueryRowContext(ctx, awaitedFactSubjectQuery, id))
+	if err != nil {
 		return false, err
 	}
 	reason, err := awaitedFactSupersededTx(ctx, tx, fact)
@@ -1276,6 +1291,22 @@ WHERE id = ? AND state = 'waiting'`, "withdrawn by "+role+": "+reason, stamp, id
 	return s.GetAwaitedFact(ctx, id)
 }
 
+// Expiry and direct handoff must judge the same wait against the same
+// mirror recency boundary, even when the caller filters out due waits.
+type awaitedFactSubject struct {
+	ID                                  int64
+	WaiterRole, SubjectKind, SubjectKey string
+	CreatedAt, State                    string
+}
+
+const awaitedFactSubjectQuery = `SELECT id, waiter_role, subject_kind, subject_key, created_at, state FROM awaited_facts WHERE id = ?`
+
+func scanAwaitedFactSubject(row *sql.Row) (awaitedFactSubject, error) {
+	var f awaitedFactSubject
+	err := row.Scan(&f.ID, &f.WaiterRole, &f.SubjectKind, &f.SubjectKey, &f.CreatedAt, &f.State)
+	return f, err
+}
+
 // awaitedFactSupersededTx names why a review wait no longer asks a live
 // question, or returns "" when it still does. Nothing else retires a wait
 // whose head was replaced: a blocked review leaves it waiting, and the
@@ -1290,7 +1321,7 @@ WHERE id = ? AND state = 'waiting'`, "withdrawn by "+role+": "+reason, stamp, id
 // wait asks about a merged PR by definition, so the mirror never retires it.
 // Heads compare by prefix because `org await review` accepts an abbreviated
 // SHA, and an abbreviation of the same commit is not a move.
-func awaitedFactSupersededTx(ctx context.Context, tx *sql.Tx, fact AwaitedFact) (string, error) {
+func awaitedFactSupersededTx(ctx context.Context, tx *sql.Tx, fact awaitedFactSubject) (string, error) {
 	if fact.SubjectKind != AwaitedFactSubjectReviewVerdict {
 		return "", nil
 	}

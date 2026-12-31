@@ -199,7 +199,11 @@ func openOrgDatabase(paths config.Paths) (*db.Store, error) {
 	if err := ensureLocalOrgHome(paths); err != nil {
 		return nil, err
 	}
-	return db.Open(paths.Database)
+	store, err := db.Open(paths.Database)
+	if err == nil {
+		bindBoardPolicy(paths, store)
+	}
+	return store, err
 }
 
 // openOrgDatabaseReadOnly opens the org database read-only without creating it
@@ -215,5 +219,9 @@ func openOrgDatabaseReadOnly(paths config.Paths) (*db.Store, error) {
 		}
 		return nil, err
 	}
-	return db.OpenReadOnly(paths.Database)
+	store, err := db.OpenReadOnly(paths.Database)
+	if err == nil {
+		bindBoardPolicy(paths, store)
+	}
+	return store, err
 }

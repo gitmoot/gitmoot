@@ -32,6 +32,12 @@ type Store struct {
 	// that never resolves review facts, and every test store) fails closed to
 	// block-all, under which the effective decision equals the raw one.
 	reviewBlockingSeverity func(repo string) string
+	// boardPolicy resolves a project's release board policy (#3467). nil keeps
+	// boards off. See SetBoardPolicy.
+	boardPolicy BoardPolicyResolver
+	// boardEvidence proves evidence for boards. nil rejects all of it. See
+	// SetBoardEvidenceVerifier.
+	boardEvidence BoardEvidenceVerifier
 	// worktreeRefScans counts full ListJobWorktreeRefs reads (#2691); see
 	// WorktreeRefScansForTest.
 	worktreeRefScans atomic.Int64

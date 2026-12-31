@@ -3764,6 +3764,100 @@ ALTER TABLE org_seat_agent_identity ADD COLUMN alerted_at TEXT NOT NULL DEFAULT 
 	`
 ALTER TABLE workflow_notes ADD COLUMN directive_sender_notified_at TEXT NOT NULL DEFAULT '';
 	`,
+	// #3467: release boards, off by default. The migration only adds empty
+	// tables, so an older binary runs on the migrated store unchanged. boards
+	// holds one row per generation; its epoch is AUTOINCREMENT so that no epoch
+	// is ever reused, also after old boards are purged. board_changes is both
+	// the ordered history and, through the partial index on retired_seq = 0, the
+	// current view.
+	`
+CREATE TABLE boards (
+	epoch INTEGER PRIMARY KEY AUTOINCREMENT,
+	project TEXT NOT NULL CHECK(project != ''),
+	attempt TEXT NOT NULL CHECK(attempt != ''),
+	revision TEXT NOT NULL CHECK(revision != ''),
+	owner_role TEXT NOT NULL CHECK(owner_role != ''),
+	roster_source TEXT NOT NULL,
+	assignment_block TEXT NOT NULL,
+	mode TEXT NOT NULL CHECK(mode IN ('shadow', 'shared', 'selective')),
+	activation INTEGER NOT NULL CHECK(activation > 0),
+	scopes TEXT NOT NULL,
+	state TEXT NOT NULL DEFAULT 'open'
+		CHECK(state IN ('open', 'closed', 'superseded', 'expired', 'rolled_back')),
+	last_seq INTEGER NOT NULL DEFAULT 0,
+	opened_at TEXT NOT NULL,
+	expires_at TEXT NOT NULL,
+	ended_at TEXT NOT NULL DEFAULT '',
+	CHECK((state = 'open') = (ended_at = ''))
+);
+CREATE INDEX idx_boards_attempt ON boards(project, attempt, epoch);
+CREATE UNIQUE INDEX idx_boards_one_open ON boards(project, attempt) WHERE state = 'open';
+CREATE TABLE board_members (
+	epoch INTEGER NOT NULL REFERENCES boards(epoch),
+	role TEXT NOT NULL CHECK(role != ''),
+	scopes TEXT NOT NULL,
+	subscribed INTEGER NOT NULL DEFAULT 0 CHECK(subscribed IN (0, 1)),
+	revoked_at TEXT NOT NULL DEFAULT '',
+	PRIMARY KEY(epoch, role)
+) WITHOUT ROWID;
+CREATE TABLE board_changes (
+	epoch INTEGER NOT NULL REFERENCES boards(epoch),
+	seq INTEGER NOT NULL CHECK(seq > 0),
+	kind TEXT NOT NULL
+		CHECK(kind IN ('claim', 'finding', 'warning', 'question', 'blocked', 'ready', 'done', 'superseded')),
+	basis TEXT NOT NULL CHECK(basis IN ('observed', 'hypothesis', 'verified')),
+	scope TEXT NOT NULL,
+	actor TEXT NOT NULL,
+	responsible TEXT NOT NULL,
+	recipient TEXT NOT NULL,
+	unblocker TEXT NOT NULL,
+	next_action TEXT NOT NULL,
+	claim_id TEXT NOT NULL,
+	claim_action TEXT NOT NULL CHECK(claim_action IN ('', 'reserve', 'release', 'abandon', 'transfer')),
+	claim_mode TEXT NOT NULL CHECK(claim_mode IN ('', 'exclusive', 'advisory')),
+	claim_from TEXT NOT NULL,
+	successor TEXT NOT NULL,
+	depends_on TEXT NOT NULL,
+	source_kind TEXT NOT NULL,
+	source_id TEXT NOT NULL,
+	source_version INTEGER NOT NULL,
+	subject TEXT NOT NULL,
+	outcome TEXT NOT NULL,
+	replaces TEXT NOT NULL,
+	occurred_at TEXT NOT NULL,
+	observed_at TEXT NOT NULL,
+	expires_at TEXT NOT NULL,
+	retired_seq INTEGER NOT NULL DEFAULT 0,
+	fallback_kind TEXT NOT NULL DEFAULT '',
+	fallback_id TEXT NOT NULL DEFAULT '',
+	PRIMARY KEY(epoch, seq),
+	CHECK((kind = 'claim') = (claim_action != '' AND claim_mode != '')),
+	CHECK((claim_action = 'transfer') = (successor != ''))
+) WITHOUT ROWID;
+CREATE INDEX idx_board_changes_current ON board_changes(epoch, seq) WHERE retired_seq = 0;
+CREATE UNIQUE INDEX idx_board_changes_evidence
+	ON board_changes(epoch, source_kind, source_id, source_version, subject, outcome)
+	WHERE basis = 'verified';
+CREATE TABLE board_receipts (
+	epoch INTEGER NOT NULL REFERENCES boards(epoch),
+	seq INTEGER NOT NULL,
+	role TEXT NOT NULL CHECK(role != ''),
+	stage TEXT NOT NULL CHECK(stage IN ('delivered', 'seen', 'acknowledged', 'acted')),
+	at TEXT NOT NULL,
+	PRIMARY KEY(epoch, seq, role, stage)
+) WITHOUT ROWID;
+CREATE TABLE board_operations (
+	project TEXT NOT NULL,
+	attempt TEXT NOT NULL,
+	actor TEXT NOT NULL,
+	operation_id TEXT NOT NULL,
+	epoch INTEGER NOT NULL REFERENCES boards(epoch),
+	input_hash TEXT NOT NULL,
+	result TEXT NOT NULL,
+	PRIMARY KEY(project, attempt, actor, operation_id)
+) WITHOUT ROWID;
+CREATE INDEX idx_board_operations_epoch ON board_operations(epoch);
+	`,
 }
 
 // idxWakeOutboxOpenTerm2913 is the WHERE of the partial idx_wake_outbox_open

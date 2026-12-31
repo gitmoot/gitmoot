@@ -22,7 +22,7 @@ func reviewDecisionAgent(job db.Job, payload JobPayload) string {
 	// An externally driven session review persists ActingOrgRole IN PLACE OF an
 	// agent, so bare job.Agent returned "" and every caller's non-empty check then
 	// dropped the row from the legs, scopes and approvals it belonged in.
-	name, _ := ReviewerIdentity(job.Agent, payload.ActingOrgRole)
+	name, _ := db.ReviewerIdentity(job.Agent, payload.ActingOrgRole)
 	return name
 }
 
