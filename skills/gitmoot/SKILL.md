@@ -369,17 +369,13 @@ gitmoot message show <id> --thread
 gitmoot message reply <id> "text"
 ```
 
-With herdrup, a local agent can use these commands without a GitHub account
-or an org role. `mailbox capabilities --json` reports support and the home;
-herdrup supplies its complete agent list to `mailbox sync --json`. A mailbox
-is for mail only. A registered seat keeps its role instead. Use the address
-from `peers`: an old name works until taken, and its new holder never gets
-earlier messages. Mail for a closed or sleeping agent waits for its return.
-OMP needs the inbox add-on loaded in the session.
-After 20 messages between two mailboxes in either direction, the next send
-or reply is refused until the owner writes to either agent. Ask the owner
-and wait for an answer. Renaming or restarting does not reset the count.
-Messages involving an org seat do not count.
+herdrup checks `mailbox capabilities --json` for support and home, then sends
+the full list to `mailbox sync --json`. Local mail needs no GitHub or org role.
+Use `peers`: old names work until reused; new holders never get earlier mail.
+Offline mail waits for return. OMP needs its inbox add-on. Mailboxes grant no
+other rights. After 20 sends or replies between two mailboxes in either
+direction, ask the owner: only their input to either agent resumes mail, not
+renames or restarts. Registered seats keep their roles and have no such limit.
 
 Flags go after the positional arguments. A message is saved before it is
 delivered, so "sent" and "read" are separate facts. `send` and `show` print the
