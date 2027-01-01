@@ -2848,6 +2848,57 @@ func TestOrgEventRuleRepoAliasUsesMatchFilter(t *testing.T) {
 	}
 }
 
+func TestOrgValidatePRStallRecipient(t *testing.T) {
+	home := t.TempDir()
+	paths := config.PathsForHome(home)
+	store, err := dbtest.Open(t, paths.Database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, role := range []string{"team", "helper"} {
+		if err := store.AddEventRule(context.Background(), db.EventRule{ID: role, OnKind: "blocked", WakeRole: role, Enabled: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	withOrgProvider(t, orgFixtureProvider{snapshot: org.Snapshot{
+		PaneBindings: map[string]org.PaneBinding{"team": {PaneID: "w1:p1"}, "helper": {PaneID: "w1:p2"}},
+		Panes:        []org.LivePane{{PaneID: "w1:p1", Label: "team"}, {PaneID: "w1:p2", Label: "helper"}},
+	}})
+	for _, tc := range []struct {
+		scope string
+		code  int
+		want  string
+	}{
+		{"acme/widget", 0, "PR stall recipient acme/widget: team (unattributed only; repo owner: helper)"},
+		{"acme/*", 1, "PR stall recipient team for acme/widget requires a live seat with exact scope"},
+	} {
+		registry := fmt.Sprintf(`
+[org.roles."owner"]
+scope=["*"]
+[org.roles."team"]
+parent="owner"
+scope=[%q]
+pane="w1:p1"
+[org.roles."helper"]
+parent="team"
+scope=["acme/widget"]
+pane="w1:p2"
+[org.pr_stall_recipients]
+"acme/widget"="team"
+`, tc.scope)
+		if err := os.WriteFile(paths.ConfigFile, []byte(registry), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var out bytes.Buffer
+		if code := runOrg([]string{"validate", "--home", home}, &out, &out); code != tc.code || !strings.Contains(out.String(), tc.want) {
+			t.Fatalf("scope %s: exit %d, output %s", tc.scope, code, out.String())
+		}
+	}
+}
+
 // #2507 (deimos-forge customer workspaces): the org root "owner" with no pane
 // is the human owner, reached by owner Gram, so validate must not fail on it
 // for having no pane or wake route. Given a pane, it is validated as a seat.

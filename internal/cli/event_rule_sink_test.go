@@ -504,6 +504,112 @@ pane="w1:p3"
 	}
 }
 
+func TestUnattributedPRStallRecipient(t *testing.T) {
+	const registry = `
+[org.roles."owner"]
+scope=["*"]
+[org.roles."app"]
+parent="owner"
+scope=["acme/widget","acme/other","acme/tie"]
+merge_rule="none"
+[org.roles."team"]
+parent="owner"
+scope=["acme/*","acme/tie"]
+[org.roles."helper"]
+parent="team"
+scope=["acme/widget","acme/other"]
+merge_rule="self"
+[org.roles."audit"]
+parent="owner"
+scope=["audit/*"]
+[org.notification_recipients]
+"acme/tie" = "team"
+`
+	const mapping = `
+[org.pr_stall_recipients]
+"Acme/Widget" = "app"
+"acme/tie" = "app"
+`
+	for _, tc := range []struct {
+		name, table, repo, target, cause, want string
+		multiple, archived                     bool
+	}{
+		{name: "unassigned", table: mapping, want: "app,audit"},
+		{name: "default", want: "audit,helper"},
+		{name: "recorded", table: mapping, target: "helper", want: "audit,helper"},
+		{name: "departed", table: mapping, target: "gone", want: "audit,owner"},
+		{name: "mixed", table: mapping, target: "team", multiple: true, want: "audit,helper,team"},
+		{name: "list only", table: mapping, multiple: true, want: "audit,helper"},
+		{name: "other cause", table: mapping, cause: "blocked_since", want: "audit,helper"},
+		{name: "other repo", table: mapping, repo: "acme/other", want: "audit,helper"},
+		{name: "tie policy", table: mapping, repo: "acme/tie", want: "audit,team"},
+		{name: "archived", table: mapping, archived: true, want: "audit,helper"},
+		{name: "unknown", table: strings.Replace(mapping, `"app"`, `"gone"`, 1), want: "audit,helper"},
+		{name: "wildcard scope", table: strings.Replace(mapping, `"app"`, `"team"`, 1), want: "audit,helper"},
+		{name: "duplicate", table: mapping + `"acme/widget" = "helper"`, want: "audit,helper"},
+		{name: "bad key", table: mapping + `"acme/*" = "app"`, want: "audit,helper"},
+		{name: "invalid table preserves ties", table: mapping + mapping, repo: "acme/tie", want: "audit,team"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			home := t.TempDir()
+			paths := config.PathsForHome(home)
+			store, err := dbtest.Open(t, paths.Database)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.Close()
+			if err := os.WriteFile(paths.ConfigFile, []byte(registry+tc.table), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if tc.archived {
+				if err := store.UpsertOrgRoleArchived(ctx, db.OrgRoleArchived{
+					Role: "app", ArchivedAt: "2026-08-31T00:00:00Z",
+					ArchivedBy: "herdr-app", ObservedAt: "2026-08-31T00:00:00Z",
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, role := range []string{"app", "helper", "team", "owner", "audit"} {
+				scope := db.EventRuleScopeAddressed
+				if role == "audit" {
+					scope = db.EventRuleScopeObserver
+				}
+				if err := store.AddEventRule(ctx, db.EventRule{ID: role, OnKind: "blocked", WakeRole: role, Scope: scope, Enabled: true}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			event := buildPRStalledEvent(prStalledRow{
+				Repo: firstNonEmpty(tc.repo, "acme/widget"), PullRequest: 7, State: prStallDraftStale,
+				Since: time.Now().Add(-time.Hour), attributed: tc.target,
+			}, 1, time.Now())
+			if tc.multiple {
+				event.WakeTargetRoles = []string{"helper", "audit"}
+			}
+			if tc.cause != "" {
+				event.Cause = tc.cause
+			}
+			(&eventRuleSink{store: store, home: home}).Emit(ctx, event)
+			if got := strings.Join(pendingWakeTargetRoles(t, store), ","); got != tc.want {
+				t.Fatalf("durable recipients = %q, want %q", got, tc.want)
+			}
+			if tc.name == "unassigned" {
+				env := newPRStalledEnv(ctx, store, paths.Home, nil)
+				if owner, source, _ := env.resolveOwner("", event.Repo); owner != "helper" || source != ownerSourceRepoOwner {
+					t.Fatalf("digest owner = %q (%s)", owner, source)
+				}
+				if prDismissAllowed(ctx, store, env.org, true, "app", "", event.Repo) || !prDismissAllowed(ctx, store, env.org, true, "helper", "", event.Repo) {
+					t.Fatal("reminder changed dismissal authority")
+				}
+				options := orgSeatRoleOptions{ActingRole: "app", Scope: []string{event.Repo}, ScopeSet: true, MergeRule: "self"}
+				if _, _, err := orgSeatDesiredRole(env.org, org.Snapshot{}, "child", "", "", options); err == nil {
+					t.Fatal("reminder granted merge delegation")
+				}
+			}
+		})
+	}
+}
+
 func mustListWakeOutbox(t *testing.T, store *db.Store) []db.WakeOutboxEntry {
 	t.Helper()
 	rows, err := store.ListWakeOutbox(context.Background(), "")

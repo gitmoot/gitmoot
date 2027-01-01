@@ -344,6 +344,20 @@ func repoNoticeRecipient(cfg config.OrgConfig, repo string, resolution repoOwner
 	return ""
 }
 
+// prStallNoticeRecipient is a delivery choice, never the owner used for
+// digests or permissions. A tie keeps the ordinary tied-claimant policy.
+func prStallNoticeRecipient(roster orgRoster, cfg config.OrgConfig, repo string, resolution repoOwnerResolution) string {
+	name := cfg.PRStallRecipient(repo)
+	if name == "" || resolution.Owner == "" {
+		return ""
+	}
+	role, ok := cfg.Role(name)
+	if !ok || humanOwnerRole(role) || !slices.Contains(role.Scope, strings.ToLower(strings.TrimSpace(repo))) || !orgRosterHasMember(roster, name) {
+		return ""
+	}
+	return name
+}
+
 // addressBlockedEvent enriches every blocked event at the event-sink source
 // boundary before durable routing. Persisted job attribution
 // remains strongest only while that role belongs to the current live roster;
@@ -396,7 +410,12 @@ func (s *eventRuleSink) addressBlockedEvent(ctx context.Context, event events.Ev
 		resolution := resolveAttributedOrgOwner(roster, cfg, attributed, event.Repo)
 		targetRole = resolution.Owner
 		if verifiedSource && persistedRole == "" && len(event.WakeTargetRoles) == 0 {
-			targetRole = repoNoticeRecipient(cfg, event.Repo, resolution.repoOwnerResolution)
+			if event.Cause == prStallCause {
+				targetRole = prStallNoticeRecipient(roster, cfg, event.Repo, resolution.repoOwnerResolution)
+			}
+			if targetRole == "" {
+				targetRole = repoNoticeRecipient(cfg, event.Repo, resolution.repoOwnerResolution)
+			}
 		}
 		if targetRole == "" {
 			s.recordUnownedBlockedEvent(ctx, event, resolution.repoOwnerResolution)
