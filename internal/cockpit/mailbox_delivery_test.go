@@ -17,7 +17,7 @@ import (
 var idleTestAgent = IdleAgent{Pane: testPane, Kind: "omp", ID: "term_1", Session: "3"}
 
 func TestDeliverIdleOMPChecksTheAgent(t *testing.T) {
-	const same = `"pane_id":"w1:p1","terminal_id":"term_1","mailbox_session":"3"`
+	const same = `"pane_id":"w1:p1","mailbox":{"id":"term_1","session":"3"}`
 	for _, tc := range []struct {
 		name, agent, receipt string
 		claimErr             error
@@ -29,8 +29,8 @@ func TestDeliverIdleOMPChecksTheAgent(t *testing.T) {
 		{name: "busy", agent: same, receipt: `"status":"deferred","reason":"busy"`, claimed: true, requests: 1},
 		{name: "no receipt", agent: same, claimed: true, requests: 1, uncertain: true},
 		{name: "claim lost", agent: same, claimErr: errors.New("gone"), claimed: true},
-		{name: "other agent", agent: `"pane_id":"w1:p1","terminal_id":"term_10","mailbox_session":"3"`},
-		{name: "other session", agent: `"pane_id":"w1:p1","terminal_id":"term_1","mailbox_session":"31"`},
+		{name: "other agent", agent: `"pane_id":"w1:p1","mailbox":{"id":"term_10","session":"3"}`},
+		{name: "other session", agent: `"pane_id":"w1:p1","mailbox":{"id":"term_1","session":"31"}`},
 		{name: "session not reported", agent: `"pane_id":"w1:p1","terminal_id":"term_1"`},
 		{name: "asleep", agent: same + `,"hibernated":true`},
 	} {

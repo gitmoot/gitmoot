@@ -86,7 +86,7 @@ func TestMailboxNoticeClaim(t *testing.T) {
 				t.Fatalf("second claim = %v, %v", again, err)
 			}
 			got, err := store.GetMessage(ctx, message.ID, to.Key)
-			if err != nil || got.Status != db.MailboxNoticeUnknown {
+			if err != nil || got.Status != "uncertain" {
 				t.Fatalf("status in flight = %q, %v", got.Status, err)
 			}
 		})

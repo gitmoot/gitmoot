@@ -75,9 +75,11 @@ func (c herdrClient) verifyIdleAgent(ctx context.Context, want IdleAgent) error 
 		Result struct {
 			Agent struct {
 				PaneID     string `json:"pane_id"`
-				ID         string `json:"terminal_id"`
-				Session    string `json:"mailbox_session"`
 				Hibernated bool   `json:"hibernated"`
+				Mailbox    struct {
+					ID      string `json:"id"`
+					Session string `json:"session"`
+				} `json:"mailbox"`
 			} `json:"agent"`
 		} `json:"result"`
 	}
@@ -86,9 +88,9 @@ func (c herdrClient) verifyIdleAgent(ctx context.Context, want IdleAgent) error 
 	}
 	got := reply.Result.Agent
 	switch {
-	case got.Session == "":
+	case got.Mailbox.ID == "" || got.Mailbox.Session == "":
 		return capabilityUnavailable("this herdr does not report the agent's session")
-	case got.PaneID != want.Pane || got.ID != want.ID || got.Session != want.Session:
+	case got.PaneID != want.Pane || got.Mailbox.ID != want.ID || got.Mailbox.Session != want.Session:
 		return &NotificationDeferred{Reason: "another agent or session is in the pane"}
 	case got.Hibernated:
 		return &NotificationDeferred{Reason: "asleep"}

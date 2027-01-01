@@ -91,8 +91,8 @@ func TestMailboxDeliveryOutcomes(t *testing.T) {
 		name, reply, status string
 		calls               int // after a second look, long after the first
 	}{
-		{"delivered", `{"delivered":true}`, db.MailboxNoticeDelivered, 1},
-		{"unconfirmed is never repeated", `{"delivered":null,"reason":"unconfirmed"}`, db.MailboxNoticeUnknown, 1},
+		{"delivered", `{"delivered":true}`, "submitted", 1},
+		{"unconfirmed is never repeated", `{"delivered":null,"reason":"unconfirmed"}`, "uncertain", 1},
 		{"refused is final", `{"delivered":false,"retry":false,"reason":"other_agent"}`, db.MailboxNoticeFailed, 1},
 		{"busy is tried again", `{"delivered":false,"retry":true,"reason":"working"}`, db.MailboxNoticeQueued, 2},
 	} {
@@ -137,13 +137,13 @@ func TestMailboxDeliverySlowAgent(t *testing.T) {
 	go func() { f.run(ctx); close(done) }()
 
 	deadline := time.Now().Add(20 * time.Second)
-	for f.status(t, quick) != db.MailboxNoticeDelivered || f.calls(t) < 2 {
+	for f.status(t, quick) != "submitted" || f.calls(t) < 2 {
 		if time.Now().After(deadline) {
 			t.Fatal("the quick agent waited for the slow one")
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	if got := f.status(t, slow); got != db.MailboxNoticeUnknown {
+	if got := f.status(t, slow); got != "uncertain" {
 		t.Fatalf("status in flight = %q", got)
 	}
 	cancel()
@@ -153,7 +153,7 @@ func TestMailboxDeliverySlowAgent(t *testing.T) {
 	case <-time.After(20 * time.Second):
 		t.Fatal("run did not end")
 	}
-	if got, calls := f.status(t, slow), f.calls(t); got != db.MailboxNoticeDelivered || calls != 2 {
+	if got, calls := f.status(t, slow), f.calls(t); got != "submitted" || calls != 2 {
 		t.Fatalf("after shutdown: status %q, %d deliveries; want delivered, 2", got, calls)
 	}
 }
