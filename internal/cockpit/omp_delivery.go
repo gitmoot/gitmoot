@@ -98,6 +98,7 @@ type ompDeliverRequest struct {
 	Content            string    `json:"content"`
 	MessageIDs         []string  `json:"messageIds,omitempty"`
 	PendingDirectiveID int64     `json:"pendingDirectiveId,string,omitempty"`
+	MailboxReadyAtMS   int64     `json:"mailboxReadyAtMs,omitempty"`
 }
 
 type ompDeliverReply struct {

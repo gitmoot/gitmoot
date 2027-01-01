@@ -81,6 +81,7 @@ interface Context {
 	sessionManager: { getSessionId(): string };
 	isIdle(): boolean;
 	hasPendingMessages(): boolean;
+	getPendingToolApprovals?: () => unknown[];
 }
 interface Api {
 	on(event: string, handler: (event: unknown, ctx: Context) => unknown): void;
@@ -211,7 +212,7 @@ export default function gitmootInbox(pi: Api) {
 	// names the branch that fired so a held wake can be diagnosed from the
 	// daemon's last_error without probing the pane.
 	type Gate = { reason: Reason; detail?: string };
-	function idleGate(now: number, idleOnly: boolean): Gate | undefined {
+	function idleGate(now: number, idleOnly: boolean, mailboxReady: boolean): Gate | undefined {
 		const official = officialActivity();
 		if (official?.submitting) return { reason: "operator_active", detail: "submitting" };
 		if (submissionPending(now)) return { reason: "operator_active", detail: "submission_pending" };
@@ -226,9 +227,16 @@ export default function gitmootInbox(pi: Api) {
 			return official.hasDraft ? { reason: "draft" } : undefined;
 		}
 		const ui = uiState();
-		// Without the TUI handle nothing proves the prompt is free: fail closed
-		// until the inactivity override above releases it.
-		if (!ui.tuiAvailable) return { reason: "dialog", detail: "no_tui_handle" };
+		if (!ui.tuiAvailable) {
+			// Stock OMP's widget host lacks focus/overlay methods. Only a
+			// fresh Herdr observation of this mailbox's normal prompt can
+			// substitute for focus. Draft and turn checks stay synchronous.
+			if (!mailboxReady || ctx!.ui.getInputActivity || !ctx!.ui.onTerminalInput ||
+				!ctx!.getPendingToolApprovals || ctx!.getPendingToolApprovals().length !== 0)
+				return { reason: "dialog", detail: "no_tui_handle" };
+			if (pasting || ctx!.ui.getEditorText() !== "") return { reason: "draft" };
+			return undefined;
+		}
 		if (ui.overlay) return { reason: "dialog", detail: "overlay" };
 		if (!ui.editorFocused) return { reason: "dialog", detail: "editor_unfocused" };
 		if (ctx!.ui.getEditorText() !== "") return { reason: "draft" };
@@ -238,7 +246,7 @@ export default function gitmootInbox(pi: Api) {
 	// The admission decision. Callers must act on it in the same synchronous turn.
 	// `stranded` marks an idle session whose queue outlived the grace while the
 	// operator stayed away.
-	function admission(now: number, idleOnly = false): Gate | { mode: "idle" | "working"; stranded?: boolean } {
+	function admission(now: number, idleOnly = false, mailboxReady = false): Gate | { mode: "idle" | "working"; stranded?: boolean } {
 		if (idleOnly && (!ctx!.isIdle() || ctx!.hasPendingMessages() ||
 			(turnRequestedAt !== 0 && now - turnRequestedAt < SUBMISSION_HOLD_MS)))
 			return { reason: "busy", detail: "not_idle" };
@@ -250,7 +258,7 @@ export default function gitmootInbox(pi: Api) {
 		if (!ctx!.hasPendingMessages()) queuedSince = 0;
 		else if (queuedSince === 0) queuedSince = now;
 		if (queuedSince !== 0 && now - queuedSince < QUEUE_GRACE_MS) return { reason: "busy" };
-		const gate = idleGate(now, idleOnly);
+		const gate = idleGate(now, idleOnly, mailboxReady);
 		if (gate) return gate;
 		if (queuedSince === 0) return { mode: "idle" };
 		if (now - Math.max(lastKeyAt, loadedAt) < INACTIVITY_OVERRIDE_MS) return { reason: "busy" };
@@ -270,7 +278,10 @@ export default function gitmootInbox(pi: Api) {
 		const boardWake = request.method === "wake_idle";
 		// During a rolling upgrade the previous client still sends deliver + idleOnly.
 		const idleOnly = boardWake || request.method === "deliver_idle" || request.idleOnly === true;
-		const decision = admission(now, idleOnly);
+		const observed = request.mailboxReadyAtMs;
+		const mailboxReady = request.method === "deliver_idle" && typeof observed === "number" &&
+			Number.isSafeInteger(observed) && observed <= now && now - observed <= 2_000;
+		const decision = admission(now, idleOnly, mailboxReady);
 		if ("reason" in decision) return deferred(decision.reason, decision.detail);
 		if (idleOnly && (decision.mode !== "idle" || decision.stranded)) return deferred("busy", "not_idle");
 		const content = request.content.replace(CONTROL_CHARS, "");

@@ -36,11 +36,22 @@ func (c *Cockpit) DeliverIdle(ctx context.Context, agent IdleAgent, notice Notif
 		return false, false, &NotificationDeferred{Reason: "recipient has no pane, agent id or session"}
 	}
 	notice.IdleOnly = true
+	var readyAtMS int64
 	guard := func(ctx context.Context) error {
-		if err := c.client.verifyIdleAgent(ctx, agent); err != nil {
+		// Start the clock before the server read. Time spent in the lookup,
+		// claim or transport must not extend the two-second focus observation.
+		start := time.Now()
+		ready, err := c.client.verifyIdleAgent(ctx, agent)
+		if err != nil {
 			return err
 		}
-		return claim(ctx)
+		if err := claim(ctx); err != nil {
+			return err
+		}
+		if ready && time.Since(start) <= 2*time.Second {
+			readyAtMS = start.UnixMilli()
+		}
+		return nil
 	}
 	switch strings.ToLower(agent.Kind) {
 	case "omp":
@@ -51,7 +62,10 @@ func (c *Cockpit) DeliverIdle(ctx context.Context, agent IdleAgent, notice Notif
 		if err := guard(ctx); err != nil {
 			return false, false, err
 		}
-		return deliverOMPNotification(ctx, registration, notice)
+		return sendOMPRequest(ctx, registration, ompDeliverRequest{
+			Method: "deliver_idle", Content: notice.Prompt, MessageIDs: notice.MessageIDs,
+			MailboxReadyAtMS: readyAtMS,
+		}, nil)
 	case "agy":
 		return c.client.deliverIdleAgy(ctx, c.agyRuntimeDir, agent.Pane, notice, guard, agyNotifyDeps{})
 	default:
@@ -64,12 +78,12 @@ func (c *Cockpit) DeliverIdle(ctx context.Context, agent IdleAgent, notice Notif
 
 // verifyIdleAgent asks the mailbox's own server who is in the pane now. Every
 // value must be there and equal as a whole.
-func (c herdrClient) verifyIdleAgent(ctx context.Context, want IdleAgent) error {
+func (c herdrClient) verifyIdleAgent(ctx context.Context, want IdleAgent) (bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, herdrCallTimeout)
 	defer cancel()
 	out, err := c.run(ctx, "agent", "get", want.Pane)
 	if err != nil {
-		return &NotificationDeferred{Reason: "recipient identity unavailable: " + err.Error()}
+		return false, &NotificationDeferred{Reason: "recipient identity unavailable: " + err.Error()}
 	}
 	var reply struct {
 		Result struct {
@@ -79,23 +93,24 @@ func (c herdrClient) verifyIdleAgent(ctx context.Context, want IdleAgent) error 
 				Mailbox    struct {
 					ID      string `json:"id"`
 					Session string `json:"session"`
+					Ready   bool   `json:"ready"`
 				} `json:"mailbox"`
 			} `json:"agent"`
 		} `json:"result"`
 	}
 	if err := json.Unmarshal([]byte(out), &reply); err != nil {
-		return &NotificationDeferred{Reason: "recipient identity unreadable"}
+		return false, &NotificationDeferred{Reason: "recipient identity unreadable"}
 	}
 	got := reply.Result.Agent
 	switch {
 	case got.Mailbox.ID == "" || got.Mailbox.Session == "":
-		return capabilityUnavailable("this herdr does not report the agent's session")
+		return false, capabilityUnavailable("this herdr does not report the agent's session")
 	case got.PaneID != want.Pane || got.Mailbox.ID != want.ID || got.Mailbox.Session != want.Session:
-		return &NotificationDeferred{Reason: "another agent or session is in the pane"}
+		return false, &NotificationDeferred{Reason: "another agent or session is in the pane"}
 	case got.Hibernated:
-		return &NotificationDeferred{Reason: "asleep"}
+		return false, &NotificationDeferred{Reason: "asleep"}
 	}
-	return nil
+	return got.Mailbox.Ready, nil
 }
 
 func (c herdrClient) deliverIdleAgy(ctx context.Context, registryDir, pane string, notice Notification, guard func(context.Context) error, deps agyNotifyDeps) (delivered bool, uncertain bool, err error) {

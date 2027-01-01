@@ -93,9 +93,18 @@ func (r *liveRun) check(ctx context.Context, ompBinary string) []LiveStep {
 	if err := waitFor(ctx, 20*time.Second, func() (bool, error) { return idleAdmission(reg.Endpoint) }); err != nil {
 		return fail("idle-delivery", "session never became ready for an idle delivery: %v", err)
 	}
+	// This isolated PTY is at a known clean prompt. On stock OMP also
+	// prove stale focus evidence cannot admit mail, even after inactivity.
+	if state, _ := reply["state"].(map[string]any); state["activitySource"] == "fallback" && state["tuiAvailable"] == false {
+		stale, err := call(reg.Endpoint, map[string]any{"v": 1, "id": "stale-focus", "method": "deliver_idle", "target": target,
+			"mailboxReadyAtMs": time.Now().Add(-3 * time.Second).UnixMilli(), "content": "must wait"})
+		if err != nil || stale["status"] != "deferred" || stale["reason"] != "dialog" {
+			return fail("idle-delivery", "stale prompt evidence: %s (%v)", compactJSON(stale), err)
+		}
+	}
 	token := "gitmoot-live-check-" + randomHex(6)
 	reply, err = call(reg.Endpoint, map[string]any{"v": 1, "id": "deliver", "method": "deliver_idle", "target": target,
-		"content": "Gitmoot plugin doctor live check " + token + "; nothing to do."})
+		"mailboxReadyAtMs": time.Now().UnixMilli(), "content": "Gitmoot plugin doctor live check " + token + "; nothing to do."})
 	if err != nil {
 		return fail("idle-delivery", "%v", err)
 	}
@@ -129,11 +138,12 @@ func (r *liveRun) check(ctx context.Context, ompBinary string) []LiveStep {
 			return false, err
 		}
 		state, _ := reply["state"].(map[string]any)
-		return state != nil && state["msSinceKey"] != nil, nil
+		return state["draft"] == true && state["msSinceKey"] != nil, nil
 	}); err != nil {
 		return fail("deferral", "the add-on did not see the typed key: %v", err)
 	}
-	reply, err = call(reg.Endpoint, map[string]any{"v": 1, "id": "typing", "method": "deliver", "target": target, "content": "must wait"})
+	reply, err = call(reg.Endpoint, map[string]any{"v": 1, "id": "typing", "method": "deliver_idle", "target": target,
+		"mailboxReadyAtMs": time.Now().UnixMilli(), "content": "must wait"})
 	if err != nil {
 		return fail("deferral", "%v", err)
 	}
@@ -236,8 +246,12 @@ func (r *liveRun) checkStuckQueue(ctx context.Context, endpoint string, target m
 		return "", err
 	}
 	sinceKey, _ := state["msSinceKey"].(float64)
-	if reply["status"] != "deferred" || (reply["reason"] != "busy" && reply["reason"] != "operator_active") {
-		return "", fmt.Errorf("expected deferred/busy or operator_active %vms after a key with the queue past its grace, got %s", sinceKey, compactJSON(reply))
+	// After the recent-key window, stock OMP still cannot prove focus for
+	// ordinary delivery until the inactivity override takes effect.
+	noFocus := state["activitySource"] == "fallback" && state["tuiAvailable"] == false &&
+		reply["reason"] == "dialog" && reply["detail"] == "no_tui_handle"
+	if reply["status"] != "deferred" || (reply["reason"] != "busy" && reply["reason"] != "operator_active" && !noFocus) {
+		return "", fmt.Errorf("expected a queue, activity or missing focus deferral %vms after a key with the queue past its grace, got %s", sinceKey, compactJSON(reply))
 	}
 	keyDeferral := reply["reason"]
 
@@ -257,6 +271,14 @@ func (r *liveRun) checkStuckQueue(ctx context.Context, endpoint string, target m
 	}
 	queuedFor := state["pendingMessagesForMs"]
 	keyAge := state["msSinceKey"]
+
+	// The inactivity override is for ordinary delivery only. Even fresh
+	// mailbox readiness must not allow a queued turn to be interrupted.
+	reply, err = call(endpoint, map[string]any{"v": 1, "id": "queued-mailbox", "method": "deliver_idle", "target": target,
+		"mailboxReadyAtMs": time.Now().UnixMilli(), "content": "must wait"})
+	if err != nil || reply["status"] != "deferred" || reply["reason"] != "busy" {
+		return "", fmt.Errorf("expected deferred/busy with a pending turn, got %s (%v)", compactJSON(reply), err)
+	}
 
 	token := "gitmoot-live-check-late-" + randomHex(6)
 	reply, err = call(endpoint, map[string]any{"v": 1, "id": "queued-late", "method": "deliver", "target": target,

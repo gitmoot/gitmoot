@@ -26,6 +26,7 @@ func TestDeliverIdleOMPChecksTheAgent(t *testing.T) {
 		delivered, uncertain bool
 	}{
 		{name: "same agent", agent: same, receipt: `"status":"accepted","mode":"idle"`, claimed: true, requests: 1, delivered: true},
+		{name: "verified prompt", agent: `"pane_id":"w1:p1","mailbox":{"id":"term_1","session":"3","ready":true}`, receipt: `"status":"accepted","mode":"idle"`, claimed: true, requests: 1, delivered: true},
 		{name: "busy", agent: same, receipt: `"status":"deferred","reason":"busy"`, claimed: true, requests: 1},
 		{name: "no receipt", agent: same, claimed: true, requests: 1, uncertain: true},
 		{name: "claim lost", agent: same, claimErr: errors.New("gone"), claimed: true},
@@ -55,6 +56,9 @@ func TestDeliverIdleOMPChecksTheAgent(t *testing.T) {
 			_, requests := addon.seen()
 			if delivered != tc.delivered || uncertain != tc.uncertain || (err == nil) != tc.delivered || claimed != tc.claimed || len(requests) != tc.requests {
 				t.Fatalf("delivered=%v uncertain=%v err=%v claimed=%v requests=%v", delivered, uncertain, err, claimed, requests)
+			}
+			if len(requests) == 1 && (requests[0]["mailboxReadyAtMs"] != nil) != (tc.name == "verified prompt") {
+				t.Fatalf("unexpected prompt observation: %v", requests[0])
 			}
 			if len(requests) == 1 && requests[0]["method"] != "deliver_idle" {
 				t.Fatalf("method = %v; a busy agent could take it into its turn", requests[0]["method"])
