@@ -89,7 +89,14 @@ on a provider whose sandboxes have a fixed lifetime, to 5 minutes before the
 provider would kill the sandbox. A review stopped there records no verdict.
 Its prompt therefore ends with a time budget: the time it is stopped and the
 minutes left, recomputed for each repair turn, with the instruction to keep
-its checks inside that budget.
+its checks inside that budget. Run checks in the foreground with timeouts.
+If a browser or server is needed, run it under a foreground supervisor that
+stops and reaps its children on success, failure and cancellation.
+
+When a remote review times out and Gitmoot reads back unfinished output,
+the `job_timeout` event reports `exit_observed` (the command recorded an
+exit) and `capture_complete` (the sandbox marked the copy complete).
+`null` means unknown. Neither signal makes a timed-out review a verdict.
 
 A review the daemon routes itself (one enqueued without a backend or provider
 of its own by a producer other than the dispatch commands, such as the pull

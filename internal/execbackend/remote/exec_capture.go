@@ -159,8 +159,28 @@ for f in out err; do gzip -c <"$1/$f" >"$1/$f.gz" && wc -c <"$1/$f.gz" && sha256
 
 // capturePartialScript compresses what the copy of stdout holds so far and
 // prints the size and SHA-256 of the result. The command may still be writing.
-const capturePartialScript = `set -- ` + captureDir + `; ` + captureHelperPATH + `
-gzip -c <"$1/out" >"$1/partial.gz" && wc -c <"$1/partial.gz" && sha256sum <"$1/partial.gz"`
+// For reviews, also sample the existing markers. Read complete first: exit
+// precedes completion, and the wrapper can still be advancing. Never send
+// the status value or any guest-supplied marker text back to the caller.
+const capturePartialScript = `set -- ` + captureDir + ` "${2-}"; ` + captureHelperPATH + `
+gzip -c <"$1/out" >"$1/partial.gz" && wc -c <"$1/partial.gz" && sha256sum <"$1/partial.gz" || exit 1
+if [ "$2" = review ]; then
+    complete=unknown
+    if [ ! -L "$1/complete" ] && [ -x "$1" ]; then
+        if [ ! -e "$1/complete" ]; then complete=false
+        elif [ -f "$1/complete" ] && [ -r "$1/complete" ] && [ ! -s "$1/complete" ]; then complete=true
+        fi
+    fi
+    observed=unknown
+    if [ ! -L "$1/status" ] && [ -f "$1/status" ] &&
+       size=$(wc -c <"$1/status") && [ "$size" = 4 ] && IFS= read -r status <"$1/status"; then
+        case "$status" in
+            999) observed=false ;;
+            "  "[0-9]|" "[1-9][0-9]|1[0-9][0-9]|2[0-4][0-9]|25[0-5]) observed=true ;;
+        esac
+    fi
+    printf '%s %s\n' "$observed" "$complete"
+fi`
 
 // captureSliceScript prints $4 bytes of the compressed stream $2, starting at
 // its byte $3 (the first is 1).
@@ -341,13 +361,59 @@ func (s *capturedStream) replay() (stdout, stderr string, err error) {
 	return text(), errOut.String(), nil
 }
 
+// ReviewCapture is diagnostic only. A missing observation is distinct from
+// a negative one. Neither marker proves that a review produced a verdict.
+type ReviewCapture struct {
+	ExitObserved    *bool `json:"exit_observed"`
+	CaptureComplete *bool `json:"capture_complete"`
+}
+
+type reviewCaptureKey struct{}
+
+// WithReviewCapture opts a remote review into observations on the existing
+// deadline read-back. A failed read reports unknown, not a running command.
+func WithReviewCapture(ctx context.Context, record func(*ReviewCapture)) context.Context {
+	return context.WithValue(ctx, reviewCaptureKey{}, record)
+}
+
+func captureFlag(s string) *bool {
+	switch s {
+	case "true":
+		return new(true)
+	case "false":
+		return new(false)
+	}
+	return nil
+}
+
 // partial reads the whole lines the sandbox's copy of stdout holds although the
 // command never ended, passes them to the live reader, and returns those the
 // caller's stdout retention keeps.
 func (s *capturedStream) partial() (string, error) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(s.ctx), capturePartialTimeout)
 	defer cancel()
-	summary, err := s.readRequest(ctx, -1, capturePartialScript)
+	record, _ := s.ctx.Value(reviewCaptureKey{}).(func(*ReviewCapture))
+	var args []string
+	if record != nil {
+		args = []string{"review"}
+	}
+	summary, err := s.readRequest(ctx, -1, capturePartialScript, args...)
+	if record != nil {
+		observation := &ReviewCapture{}
+		if err == nil {
+			// The first two lines are the original size and digest. A bad
+			// diagnostic line must not invalidate an otherwise usable copy.
+			_, rest, _ := strings.Cut(summary, "\n")
+			if _, flags, ok := strings.Cut(rest, "\n"); ok {
+				summary = summary[:len(summary)-len(flags)]
+				if pair := strings.Fields(flags); len(pair) == 2 && !(pair[0] == "false" && pair[1] == "true") {
+					observation.ExitObserved = captureFlag(pair[0])
+					observation.CaptureComplete = captureFlag(pair[1])
+				}
+			}
+		}
+		record(observation)
+	}
 	if err != nil {
 		return "", err
 	}

@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -20,6 +21,7 @@ import (
 	"github.com/gitmoot/gitmoot/internal/db"
 	"github.com/gitmoot/gitmoot/internal/events"
 	"github.com/gitmoot/gitmoot/internal/execbackend"
+	remoteexec "github.com/gitmoot/gitmoot/internal/execbackend/remote"
 	"github.com/gitmoot/gitmoot/internal/github"
 	"github.com/gitmoot/gitmoot/internal/runtime"
 	"github.com/gitmoot/gitmoot/internal/sandbox"
@@ -1376,9 +1378,6 @@ func (w jobWorker) run(ctx context.Context, job db.Job) (returnErr error) {
 			brief = staticReviewBrief(evidence)
 		}
 		adapter = reviewCIBriefAdapter{inner: adapter, brief: brief}
-		if execBackend == execbackend.Remote {
-			adapter = reviewDeadlineBriefAdapter{inner: adapter}
-		}
 	}
 	engine := w.workflowForJob(checkout, jobRunner)
 	// Wire the PRE-TERMINAL operational-blocker deferrer (#532 slice E) on the LIVE
@@ -1395,6 +1394,11 @@ func (w jobWorker) run(ctx context.Context, job db.Job) (returnErr error) {
 	var cancel context.CancelFunc
 	runCtx, cancel = context.WithDeadline(runCtx, w.runDeadline(ctx, job.ID, jobTimeout, sandboxRunDeadline))
 	defer cancel()
+	var capture atomic.Pointer[remoteexec.ReviewCapture]
+	if job.Type == "review" && !noExecution && execBackend == execbackend.Remote {
+		adapter = reviewDeadlineBriefAdapter{inner: adapter}
+		runCtx = remoteexec.WithReviewCapture(runCtx, capture.Store)
+	}
 	runDeadline, hasRunDeadline := runCtx.Deadline()
 	stopKillPending := func() {}
 	if hasRunDeadline {
@@ -1447,7 +1451,8 @@ func (w jobWorker) run(ctx context.Context, job db.Job) (returnErr error) {
 				Source:   timeoutResolution.Source,
 				Agent:    agent.Name,
 
-				SandboxEnd: runDeadline.Equal(sandboxRunDeadline),
+				SandboxEnd:    runDeadline.Equal(sandboxRunDeadline),
+				ReviewCapture: capture.Load(),
 			}
 			err = evidence.wrap(err)
 			markErr = w.handleRunJobError(ctx, job.ID, observedJobLifecycle(job), context.DeadlineExceeded, evidence)
