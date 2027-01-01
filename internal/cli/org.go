@@ -1087,6 +1087,19 @@ func runOrgValidateReality(ctx context.Context, paths config.Paths, cfg config.O
 		}
 		fmt.Fprintf(stdout, "notification recipient %s: %s (ownership tied)\n", repo, cfg.NotificationRecipient(repo))
 	}
+	repos, err = cfg.PRStallRepositories()
+	if err != nil {
+		issues = append(issues, err.Error())
+	}
+	for _, repo := range repos {
+		resolution := resolveRepoOrgOwner(roster, cfg, repo)
+		recipient := prStallNoticeRecipient(roster, cfg, repo, resolution)
+		if recipient == "" {
+			issues = append(issues, fmt.Sprintf("PR stall recipient %s for %s requires a live seat with exact scope and a single repo owner", cfg.PRStallRecipient(repo), repo))
+			continue
+		}
+		fmt.Fprintf(stdout, "PR stall recipient %s: %s (unattributed only; repo owner: %s)\n", repo, recipient, resolution.Owner)
+	}
 	for _, role := range roster.Members() {
 		name := strings.ToLower(strings.TrimSpace(role.Name))
 		if humanOwnerRole(role) {

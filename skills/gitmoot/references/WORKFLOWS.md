@@ -784,6 +784,25 @@ the notification table. Explicit recipients, subscriptions, observers and
 permissions do not change. Remove the entry to restore the default for new
 notices. Already saved notices keep their recipients.
 
+## Route unassigned pull request reminders
+
+When a repository has a single owner but another seat handles stalled pull
+requests, select that seat for reminders with no recorded attribution or
+explicit recipients:
+
+```toml
+[org.pr_stall_recipients]
+"acme/widget" = "maintainer"
+```
+
+The seat must be live and list that exact repository in its scope. Run
+`gitmoot org validate` to see the recipient alongside the repository owner.
+An invalid table, an ineligible seat or a tie leaves ordinary routing in
+place. A recorded seat that has left still follows the coordinator rule.
+`gitmoot pr stalled` and coordinator digests still use the owner. Observers,
+other alerts and permissions do not change. Remove the entry to restore
+ordinary delivery for future reminders.
+
 ## Hand off with messages
 
 Direct handoffs work without a board. The [release board contract](BOARDS.md)
