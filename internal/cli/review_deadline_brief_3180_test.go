@@ -43,6 +43,9 @@ func TestReviewDeadlineBriefTellsTheReviewerItsBudget(t *testing.T) {
 	if got := inner.prompts[0]; !strings.HasPrefix(got, "review this\n\nTime budget: ") || !strings.Contains(got, "about 39 minutes") && !strings.Contains(got, "about 40 minutes") {
 		t.Fatalf("prompt with a run deadline = %q, want the time budget appended", got)
 	}
+	if got := inner.prompts[0]; !strings.Contains(got, "foreground") || !strings.Contains(got, "reap") || !strings.Contains(got, "cancellation") {
+		t.Fatalf("remote prompt omits foreground supervision or cleanup on cancellation: %q", got)
+	}
 	if got := inner.prompts[1]; got != "no deadline" {
 		t.Fatalf("prompt without a deadline = %q, want it unchanged", got)
 	}

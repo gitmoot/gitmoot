@@ -324,6 +324,84 @@ func TestCaptureCopyHoldsEachRowWhileTheCommandRuns3314(t *testing.T) {
 	}
 }
 
+// The same partial read must distinguish an open command from a child
+// holding its pipe, without finishing the wrapper or consuming the late row.
+func TestReviewCaptureAtDeadline3536(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("TMPDIR", tmp)
+	dir := filepath.Join(tmp, "gitmoot-exec-PHASE")
+	check := func(want string) {
+		t.Helper()
+		out, err := exec.Command(captureShell, "-c", capturePartialScript, "gitmoot-replay", "PHASE", "review").Output()
+		lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+		if err != nil || len(lines) != 3 || lines[2] != want {
+			t.Fatalf("partial summary %q, %v; want phase %q", out, err, want)
+		}
+	}
+	// Release the main command and the inherited writer separately.
+	request := captureExecRequest(e2b.StartRequest{Name: "sh", Args: []string{"-c", `
+exec 8<&0
+echo early
+read -r _
+(read -r _ <&8; echo late) &
+exit 7`}}, "PHASE", nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, request.Name, request.Args...)
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	input, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = input.Close()
+		if cmd.ProcessState == nil {
+			_ = cmd.Wait()
+		}
+	}()
+	waitFor := func(status string) {
+		t.Helper()
+		for {
+			data, _ := os.ReadFile(filepath.Join(dir, "status"))
+			if string(data) == status && exists(filepath.Join(dir, "out")) {
+				return
+			}
+			select {
+			case <-ctx.Done():
+				t.Fatalf("status %q, want %q", data, status)
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+	}
+	waitFor("999\n")
+	check("false false")
+	if _, err := io.WriteString(input, "release\n"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor("  7\n")
+	check("true false")
+	_ = input.Close()
+	var exit *exec.ExitError
+	if err := cmd.Wait(); !errors.As(err, &exit) || exit.ExitCode() != 7 || out.String() != "early\nlate\n" {
+		t.Fatalf("wrapper returned output %q, %v; want both rows and exit 7", out.String(), err)
+	}
+	check("true true")
+	for name, data := range map[string]string{"status": "256\n", "complete": "bad"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check("unknown unknown")
+	if err := os.Remove(filepath.Join(dir, "status")); err != nil {
+		t.Fatal(err)
+	}
+	check("unknown unknown")
+}
+
 // A provider that delivers output only at exit leaves nothing at the deadline:
 // the result and the live reader are answered from the unfinished copy, whole
 // lines only (#3314). A cancelled command is not read.

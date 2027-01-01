@@ -116,6 +116,7 @@ type jobTimeoutEvidence struct {
 	// SandboxEnd says that the sandbox's fixed lifetime set the deadline, so
 	// raising job_timeout would not have helped.
 	SandboxEnd bool
+	*remoteexec.ReviewCapture
 }
 
 // wrap names what set the deadline a run died at.
@@ -264,6 +265,7 @@ func (w jobWorker) finalizeTimedOutJob(ctx context.Context, job db.Job, payload 
 		JobTimeoutSource string `json:"job_timeout_source,omitempty"`
 		StderrTail       string `json:"stderr_tail,omitempty"`
 		DeliveryError    string `json:"delivery_error,omitempty"`
+		*remoteexec.ReviewCapture
 	}{
 		Deadline:         deadline.Format(time.RFC3339Nano),
 		Elapsed:          elapsed.String(),
@@ -271,6 +273,7 @@ func (w jobWorker) finalizeTimedOutJob(ctx context.Context, job db.Job, payload 
 		JobTimeoutSource: strings.TrimSpace(evidence.Source),
 		StderrTail:       stderrTail,
 		DeliveryError:    deliveryError,
+		ReviewCapture:    evidence.ReviewCapture,
 	})
 	reason := fmt.Sprintf("job %s exceeded its run deadline: %v", job.ID, cause)
 	if evidence.Timeout > 0 {

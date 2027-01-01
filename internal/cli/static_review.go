@@ -228,6 +228,6 @@ func reviewDeadlineBrief(deadline, now time.Time) string {
 	if left < 0 {
 		left = 0
 	}
-	return fmt.Sprintf("Time budget: this review runs in a remote sandbox and is stopped at %s (about %d minutes from now). A review still running then records no verdict at all. Choose checks that finish well inside this budget: prefer the focused tests that cover the changed code over full suites, fuzzing or extra worktrees, give long commands their own timeouts, and return your gitmoot_result with time to spare. If a check cannot finish in time, say so in the verdict instead of waiting for it.",
+	return fmt.Sprintf("Time budget: this review runs in a remote sandbox and is stopped at %s (about %d minutes from now). A review still running then records no verdict at all. Keep all required checks focused. Run commands in the foreground with timeouts inside this budget; do not launch detached jobs. If a check needs a browser or server, use one foreground supervisor that stops and reaps its own children on success, failure and cancellation. Return your gitmoot_result with time to spare; report any unfinished check instead of waiting past the deadline.",
 		deadline.UTC().Format("15:04 UTC"), int(left/time.Minute))
 }
