@@ -30,9 +30,11 @@ const (
 // Gitmoot home's runtime notification registries (config.Paths.OMPRuntimeDir
 // and config.Paths.AgyRuntimeDir); an empty dir disables delivery for that kind.
 // GitmootBin is the binary an unregistered agy seat is prompted to register
-// with; empty means "gitmoot".
+// with; empty means "gitmoot". Socket is the API socket of the one herdr server
+// every call goes to; empty inherits the process environment.
 type Options struct {
 	HerdrBin      string
+	Socket        string
 	OMPRuntimeDir string
 	AgyRuntimeDir string
 	GitmootBin    string
@@ -62,10 +64,15 @@ func New(opts Options) *Cockpit {
 	if opts.GitmootBin == "" {
 		opts.GitmootBin = "gitmoot"
 	}
+	var env []string
+	if opts.Socket != "" {
+		env = []string{"HERDR_SOCKET_PATH=" + opts.Socket}
+	}
 	return &Cockpit{
 		client: herdrClient{
-			run:        newExecRunner(opts.HerdrBin),
+			run:        newExecRunner(opts.HerdrBin, env...),
 			bin:        opts.HerdrBin,
+			env:        env,
 			lookPath:   exec.LookPath,
 			gitmootBin: opts.GitmootBin,
 			agyPrompts: processAgyPrompts,

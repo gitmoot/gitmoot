@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"fmt"
 	"strconv"
 	"strings"
@@ -10,7 +11,7 @@ import (
 	"github.com/gitmoot/gitmoot/internal/workflow"
 )
 
-func inboxWakeDetail(batch []db.WakeOutboxObligation, event *events.Event) {
+func inboxWakeDetail(ctx context.Context, store any, batch []db.WakeOutboxObligation, event *events.Event) {
 	// Use the recipient's inbox rows, not outbox IDs or preview text. Even
 	// when only the latest fact is shown, all claimed mail stays retrievable.
 	var ids []string
@@ -44,7 +45,7 @@ func inboxWakeDetail(batch []db.WakeOutboxObligation, event *events.Event) {
 			}
 		}
 		preview := truncateForWake(terminalSafeWorkflowText(workflow.RedactCommentText(entry.MessageBody)), 180)
-		fmt.Fprintf(&detail, "message %d [%s] thread %d from %s; gitmoot message show %d: %s. ", entry.MessageID, wakeMessageKind(entry), entry.MessageThreadID, entry.MessageSender, entry.MessageID, preview)
+		fmt.Fprintf(&detail, "message %d [%s] thread %d from %s; gitmoot message show %d: %s. ", entry.MessageID, wakeMessageKind(entry), entry.MessageThreadID, messageSenderName(ctx, store, entry.MessageSender), entry.MessageID, preview)
 		shown++
 		if detail.Len() > 1400 && shown < len(ids) {
 			fmt.Fprintf(&detail, "%d more not previewed; their IDs are listed above.", len(ids)-shown)

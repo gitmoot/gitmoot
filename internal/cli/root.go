@@ -34,6 +34,7 @@ var rootCommands = []command{
 	{name: "config", summary: "show local Gitmoot config paths", run: runConfig},
 	{name: "org", summary: "org registry, attribution, and brief/chart/status (RFC #1042)", run: runOrg},
 	{name: "message", summary: "send, read and reply to durable fleet messages", run: runMessage},
+	{name: "mailbox", summary: "discover local agent mail support and sync Herdr agents", run: runMailbox},
 	{name: "board", summary: "coordinate scoped release claims, blockers and direct handoffs", run: runBoard},
 	{name: "hub", summary: "manage machines allowed to call the hub API from other machines", run: runHub},
 	{name: "client", summary: "deliver this machine's hub mail to its local omp agent", run: runClient},
@@ -74,6 +75,10 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	}
 	for _, cmd := range rootCommands {
 		if cmd.name == name {
+			if err := checkMailboxCommand(args); err != nil {
+				fmt.Fprintln(stderr, err)
+				return 1
+			}
 			return cmd.run(args[1:], stdout, stderr)
 		}
 	}

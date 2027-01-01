@@ -69,7 +69,8 @@ inline (`echo '...'`). Reviewers still registered on a removed runtime are
 refused; register them again with `--runtime omp`.
 
 `gitmoot plugin install omp` installs the omp add-on that delivers messages
-to omp sessions, and `gitmoot plugin install agy` installs the Antigravity CLI
+to omp sessions. Run it again to update; it refuses to replace a different
+extension or a locally edited copy. `gitmoot plugin install agy` installs the Antigravity CLI
 (`agy`) plugin (Linux only) that tracks active conversations alongside
 automatic `agy` session registration. An unregistered interactive `agy` seat
 started with `--conversation` is told to run the hidden `plugin agy-register`
@@ -361,11 +362,20 @@ when the record is already final, and records your role and the reason as a
 ## 4. Messages
 
 ```sh
-gitmoot message send <role> "text"
+gitmoot message peers
+gitmoot message send <address> "text"
 gitmoot message inbox
 gitmoot message show <id> --thread
 gitmoot message reply <id> "text"
 ```
+
+With herdrup, a local agent can use these commands without a GitHub account
+or an org role. `mailbox capabilities --json` reports support and the home;
+herdrup supplies its complete agent list to `mailbox sync --json`. A mailbox
+is for mail only. A registered seat keeps its role instead. Use the address
+from `peers`: an old name works until taken, and its new holder never gets
+earlier messages. Mail for a closed or sleeping agent waits for its return.
+OMP needs the inbox add-on loaded in the session.
 
 Flags go after the positional arguments. A message is saved before it is
 delivered, so "sent" and "read" are separate facts. `send` and `show` print the

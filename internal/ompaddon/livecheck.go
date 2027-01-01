@@ -94,7 +94,7 @@ func (r *liveRun) check(ctx context.Context, ompBinary string) []LiveStep {
 		return fail("idle-delivery", "session never became ready for an idle delivery: %v", err)
 	}
 	token := "gitmoot-live-check-" + randomHex(6)
-	reply, err = call(reg.Endpoint, map[string]any{"v": 1, "id": "deliver", "method": "deliver", "target": target,
+	reply, err = call(reg.Endpoint, map[string]any{"v": 1, "id": "deliver", "method": "deliver_idle", "target": target,
 		"content": "Gitmoot plugin doctor live check " + token + "; nothing to do."})
 	if err != nil {
 		return fail("idle-delivery", "%v", err)
@@ -311,8 +311,9 @@ func (r *liveRun) start(ctx context.Context, ompBinary string) (registration, er
 		return registration{}, err
 	}
 
+	// --no-tools disables extension loading, including the inbox under test.
 	cmd := exec.Command(ompBinary, "-e", modelPath, "--model", "gitmoot-livecheck/mock",
-		"--no-tools", "--no-lsp", "--no-title", "--no-rules", "--no-skills")
+		"--tools=read", "--no-lsp", "--no-title", "--no-rules", "--no-skills")
 	cmd.Dir = workDir
 	cmd.Env = append(liveEnv(os.Environ()),
 		AgentDirEnv+"="+agentDir,

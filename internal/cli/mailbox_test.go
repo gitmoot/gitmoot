@@ -1,0 +1,134 @@
+package cli
+
+import (
+	"bytes"
+	"encoding/json"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/gitmoot/gitmoot/internal/config"
+)
+
+func mailboxProtocol(t *testing.T, home, input string, success bool) []byte {
+	t.Helper()
+	file, err := os.CreateTemp(t.TempDir(), "snapshot")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	if _, err := io.WriteString(file, input); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := file.Seek(0, 0); err != nil {
+		t.Fatal(err)
+	}
+	old := os.Stdin
+	os.Stdin = file
+	defer func() { os.Stdin = old }()
+	var out, diag bytes.Buffer
+	code := Run([]string{"mailbox", "sync", "--home", home, "--json"}, &out, &diag)
+	if (code == 0) != success {
+		t.Fatalf("sync exit=%d: %s %s", code, out.String(), diag.String())
+	}
+	return out.Bytes()
+}
+
+func TestMailboxSyncAuthority(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HERDR_PANE_ID", "")
+	t.Setenv("HERDR_SOCKET_PATH", "/tmp/throwaway")
+	t.Setenv("GITMOOT_ORG_ROLE", "")
+	var out, diag bytes.Buffer
+	if Run([]string{"mailbox", "capabilities", "--json", "--home", home}, &out, &diag) != 0 {
+		t.Fatal(diag.String())
+	}
+	var cap struct {
+		Mailbox       int
+		Version, Home string
+	}
+	if json.Unmarshal(out.Bytes(), &cap) != nil || cap.Mailbox != 1 || cap.Home != config.PathsForHome(home).Home || cap.Version == "" {
+		t.Fatal(out.String())
+	}
+	if _, err := os.Stat(cap.Home); !os.IsNotExist(err) {
+		t.Fatalf("probe initialized home: %v", err)
+	}
+	const input = `{"v":1,"host":"h","socket":"/tmp/throwaway","agents":[{"id":"a","session":"s","name":"artist","kind":"omp","pane":"w1:p2","state":"live"}]}`
+	got := mailboxProtocol(t, home, input, true)
+	if !bytes.Equal(got, mailboxProtocol(t, home, input, true)) {
+		t.Fatal("replay changed response")
+	}
+	for _, bad := range []string{input + input, strings.Replace(input, `"live"`, `"dead"`, 1), `{"v":1,"host":"h","socket":"/tmp/throwaway"}`, strings.Replace(input, `"s"`, `"a/b"`, 1)} {
+		mailboxProtocol(t, home, bad, false)
+	}
+	t.Setenv("HERDR_PANE_ID", "w1:p2")
+	for _, args := range [][]string{{"message", "directive", "send", "--to", "seat", "do it"}, {"review", "request", "--org-role", "owner"}, {"pr", "merge"}, {"org", "init"}, {"mailbox", "sync", "--json"}} {
+		diag.Reset()
+		if Run(append(args, "--home", home), io.Discard, &diag) == 0 || !strings.Contains(diag.String(), "mail-only") {
+			t.Errorf("%v: %s", args, diag.String())
+		}
+	}
+	if _, err := os.Stat(config.PathsForHome(home).ConfigFile); !os.IsNotExist(err) {
+		t.Fatalf("unexpected org config: %v", err)
+	}
+}
+
+func TestMailboxPendingSharesDeliveryClaim(t *testing.T) {
+	home := t.TempDir()
+	seedEmptyStore(t, home)
+	mailboxTestSync(t, home, mailboxTestAgent("a", "writer"), mailboxTestAgent("b", "reader"))
+	inMailboxPane(t, "a")
+	messageOK(t, home, "send", "reader", "A note for the next turn.")
+	inMailboxPane(t, "b")
+	previous := turnHookInput
+	defer func() { turnHookInput = previous }()
+	for i := range 2 {
+		turnHookInput = strings.NewReader(`{}`)
+		got := messageOK(t, home, "pending", "--claim", "--hook", "UserPromptSubmit", "--runtime", "codex")
+		if i == 0 && !strings.Contains(got, "A note for the next turn.") || i == 1 && got != "" {
+			t.Fatalf("hook %d: %s", i, got)
+		}
+	}
+}
+
+func TestMailboxSyncRegisteredSeat(t *testing.T) {
+	home := handoffTestConfigHome(t)
+	t.Setenv("HERDR_PANE_ID", "")
+	t.Setenv("HERDR_SOCKET_PATH", "/tmp/throwaway")
+	configFile := config.PathsForHome(home).ConfigFile
+	original := []byte("[org.roles.\"owner\"]\nscope=[\"*\"]\npane=\"agent:registered\"\n")
+	if err := os.WriteFile(configFile, original, 0600); err != nil {
+		t.Fatal(err)
+	}
+	bin := t.TempDir()
+	t.Setenv("PATH", bin)
+	if err := os.WriteFile(filepath.Join(bin, "herdr"), []byte(`#!/bin/sh
+[ "$HERDR_SOCKET_PATH" = /tmp/throwaway-two ] && [ "$*" = 'agent list' ] || exit 1
+echo '{"result":{"agents":[{"name":"registered","pane_id":"w1:p1","agent":"omp"}]}}'
+`), 0700); err != nil {
+		t.Fatal(err)
+	}
+	const input = `{"v":1,"host":"h","socket":"/tmp/throwaway-two","agents":[{"id":"a","session":"s","name":"other","kind":"omp","pane":"w1:p1","state":"live"},{"id":"b","session":"s","name":"owner","kind":"omp","pane":"w1:p2","state":"live"}]}`
+	var result struct {
+		Mailboxes []struct {
+			ID, Address string
+			Seat        bool
+		}
+	}
+	got := mailboxProtocol(t, home, input, true)
+	if json.Unmarshal(got, &result) != nil || len(result.Mailboxes) != 2 || !result.Mailboxes[0].Seat || result.Mailboxes[0].Address != "owner" || result.Mailboxes[1].Seat || result.Mailboxes[1].Address != "owner-2" {
+		t.Fatalf("seat resolution: %s", got)
+	}
+	mailboxProtocol(t, home, strings.Replace(input, "throwaway-two", "throwaway-three", 1), false)
+	if data, err := os.ReadFile(configFile); err != nil || !bytes.Equal(data, original) {
+		t.Fatalf("config changed: %v", err)
+	}
+	t.Setenv("HERDR_PANE_ID", "w1:p2")
+	t.Setenv("HERDR_SOCKET_PATH", "/tmp/throwaway-two")
+	var diag bytes.Buffer
+	if Run([]string{"review", "request", "--org-role", "owner", "--home=" + home}, io.Discard, &diag) == 0 || !strings.Contains(diag.String(), "mail-only") {
+		t.Fatalf("failed sync lost the binding: %s", diag.String())
+	}
+}

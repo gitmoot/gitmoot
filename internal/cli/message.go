@@ -20,10 +20,11 @@ import (
 // messageUsage lists each message subcommand's usage line in display order, so
 // the full usage and a single subcommand's usage never drift apart.
 var messageUsage = []struct{ action, line string }{
-	{"send", `gitmoot message send ROLE "TEXT" [--urgent|--fyi] [--campaign LABEL] [--role ROLE] [--json] [--home DIR]`},
+	{"send", `gitmoot message send ROLE|ADDRESS "TEXT" [--urgent|--fyi] [--campaign LABEL] [--role ROLE] [--json] [--home DIR]`},
 	{"inbox", `gitmoot message inbox [--before ID] [--limit 20] [--role ROLE] [--json] [--home DIR]`},
 	{"show", `gitmoot message show ID [--thread] [--before ID] [--limit 20] [--role ROLE] [--json] [--home DIR]`},
 	{"reply", `gitmoot message reply ID "TEXT" [--urgent|--fyi] [--role ROLE] [--json] [--home DIR]`},
+	{"peers", `gitmoot message peers [--role ROLE] [--json] [--home DIR]`},
 	{"escalate", `gitmoot message escalate [--campaign LABEL] [--to ROLE] [--repo OWNER/REPO] [--role ROLE] [--json] [--home DIR] "QUESTION"`},
 	{"resolve", `gitmoot message resolve ID [--answer TEXT | --note ID] [--role ROLE] [--json] [--home DIR]`},
 	{"pending", `gitmoot message pending --claim --hook UserPromptSubmit|PostToolUse|Stop --runtime claude|codex`},
@@ -31,12 +32,16 @@ var messageUsage = []struct{ action, line string }{
 	{"handoff", `gitmoot message handoff send|accept|refused|done|cancel|update|wait|blocked --help`},
 }
 
-const messageUsageNotes = `Messages are durable ordinary conversation between registered fleet roles.
+const messageUsageNotes = `Messages are durable ordinary conversation between registered fleet roles and local agent mailboxes.
 No campaign, run, subscription or acknowledgment is required. Flags follow positional arguments.
 -h, -help or --help anywhere prints usage and saves nothing.
 Message text that is a single flag-like word, such as --help or -x, is refused.
 Sender defaults to GITMOOT_ORG_ROLE, then the current registered Herdr pane.
 --role is an operator attribution override, not an authentication credential.
+In the pane of an agent with a mailbox, the sender is always that mailbox: --role and GITMOOT_ORG_ROLE
+are refused there. A mailbox can send, reply, show, and list its inbox and peers, and nothing else.
+"message peers" lists who you can write to. Mail to a closed or sleeping agent waits until it is back.
+Mail to or from a mailbox has no --campaign, and --fyi does not delay mail to a mailbox.
 Saved mail, notification submission, reading and task completion are separate facts.
 A coordinator's routine mail waits up to [org] wake_coalesce_window (default 10m) and arrives
 as one wake; --urgent wakes the recipient at once. Mail from the recipient's parent chain never waits.
@@ -173,6 +178,8 @@ func runMessage(args []string, stdout, stderr io.Writer) int {
 		return runMessageHandoff(args[1:], stdout, stderr)
 	case "pending":
 		return runMessagePending(args[1:], stdout, stderr)
+	case "peers":
+		return runMessagePeers(args[1:], stdout, stderr)
 	}
 	switch action {
 	case "send", "reply":
@@ -267,31 +274,32 @@ func runMessage(args []string, stdout, stderr io.Writer) int {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), orgSeatExternalTimeout)
 		defer cancel()
-		role, err := messageActingRole(ctx, cfg, *roleFlag)
+		caller, err := resolveMessageCaller(ctx, store, cfg, *roleFlag)
 		if err != nil {
 			return err
 		}
-		if action == "show" && thread {
-			messages, err := store.ListMessageThread(ctx, id, role, before, limit)
+		if action == "inbox" || thread {
+			var messages []db.Message
+			if thread {
+				messages, err = store.ListMessageThread(ctx, id, caller.id, before, limit)
+			} else {
+				messages, err = store.ListMessages(ctx, caller.id, before, limit)
+			}
 			if err != nil {
 				return err
 			}
-			return printMessageList(stdout, request, messages, *jsonOutput)
-		}
-		if action == "inbox" {
-			messages, err := store.ListMessages(ctx, role, before, limit)
-			if err != nil {
+			if err := showMailboxNames(ctx, store, messages); err != nil {
 				return err
 			}
 			return printMessageList(stdout, request, messages, *jsonOutput)
 		}
 		var message db.Message
 		if action == "show" {
-			message, err = store.GetMessage(ctx, id, role)
+			message, err = store.GetMessage(ctx, id, caller.id)
 		} else if action == "reply" {
-			message, err = replyMessage(ctx, store, cfg, role, id, args[2], marks, nil)
+			message, err = replyLocalMessage(ctx, store, cfg, caller, id, args[2], marks)
 		} else {
-			message, err = sendMessage(ctx, store, cfg, role, args[1], args[2], workflowID, marks, nil)
+			message, err = sendLocalMessage(ctx, store, cfg, caller, args[1], args[2], workflowID, marks)
 		}
 		if errors.Is(err, sql.ErrNoRows) {
 			return errors.New("message not found or not visible to this role")
@@ -299,7 +307,12 @@ func runMessage(args []string, stdout, stderr io.Writer) int {
 		if err != nil {
 			return err
 		}
-		return printMessageResult(stdout, action, message, *jsonOutput)
+		err = printLocalMessageResult(ctx, stdout, store, caller, action, message, *jsonOutput)
+		if err != nil && action != "show" {
+			// Without this the sender would take the message for lost and send it again.
+			return fmt.Errorf("message %d is saved, but its result cannot be shown: %w", message.ID, err)
+		}
+		return err
 	})
 	if err != nil {
 		fmt.Fprintln(stderr, "message:", err)
@@ -390,10 +403,11 @@ func printMessageResult(stdout io.Writer, action string, message db.Message, jso
 	return nil
 }
 
-// sendMessage saves a message from role to recipient. The CLI and the hub API
-// both send through it, so a remote send is checked exactly like a local one.
-// origin is nil for a local send; a hub send passes its machine, and the
-// attribution commits with the message.
+// sendMessage saves a message from one org role to another. The hub API sends
+// through it, and local sends between seats do too, so a remote send is checked
+// exactly like a local one. It never reaches a mailbox: those are local. origin
+// is nil for a local send; a hub send passes its machine, and the attribution
+// commits with the message.
 func sendMessage(ctx context.Context, store *db.Store, cfg config.OrgConfig, role, recipient, body, workflowID string, marks messageMarks, origin *db.HubWriteOrigin) (db.Message, error) {
 	recipient = strings.ToLower(strings.TrimSpace(recipient))
 	if _, ok := cfg.Role(recipient); !ok {
@@ -402,29 +416,43 @@ func sendMessage(ctx context.Context, store *db.Store, cfg config.OrgConfig, rol
 	return createMessage(ctx, store, cfg, recipient, db.Message{Sender: role, Recipient: recipient, Body: body, WorkflowID: workflowID}, marks, origin)
 }
 
-// replyMessage answers message id, visible to role, in its thread.
+// replyMessage answers message id, visible to role, in its thread. The hub API
+// replies through it, so the other side must be an org role.
 func replyMessage(ctx context.Context, store *db.Store, cfg config.OrgConfig, role string, id int64, body string, marks messageMarks, origin *db.HubWriteOrigin) (db.Message, error) {
-	parent, err := store.GetMessage(ctx, id, role)
+	recipient, input, err := prepareReply(ctx, store, cfg, role, id, body)
 	if err != nil {
-		return db.Message{}, errors.New("message not found or not visible to this role")
+		return db.Message{}, err
+	}
+	if db.IsMailboxKey(recipient) {
+		return db.Message{}, errors.New("this conversation is with a local agent mailbox; answer it on that machine")
+	}
+	return createMessage(ctx, store, cfg, recipient, input, marks, origin)
+}
+
+// prepareReply finds the other participant of message id, visible to sender,
+// and the reply to save.
+func prepareReply(ctx context.Context, store *db.Store, cfg config.OrgConfig, sender string, id int64, body string) (string, db.Message, error) {
+	parent, err := store.GetMessage(ctx, id, sender)
+	if err != nil {
+		return "", db.Message{}, errors.New("message not found or not visible to this role")
 	}
 	if parent.Kind == "handoff_request" || parent.Kind == "handoff_check" {
 		// A system reminder is not the other participant.
 		id = parent.ThreadID
-		parent, err = store.GetMessage(ctx, id, role)
+		parent, err = store.GetMessage(ctx, id, sender)
 		if err != nil {
-			return db.Message{}, err
+			return "", db.Message{}, err
 		}
 	}
 	recipient := parent.Sender
-	if recipient == role {
+	if recipient == sender {
 		recipient = parent.Recipient
 	}
-	if _, ok := cfg.Role(recipient); !ok && recipient != db.MessageSystemSender {
-		return db.Message{}, fmt.Errorf("recipient role %q is retired", recipient)
+	if _, ok := cfg.Role(recipient); !ok && recipient != db.MessageSystemSender && !db.IsMailboxKey(recipient) {
+		return "", db.Message{}, fmt.Errorf("recipient role %q is retired", recipient)
 	}
 	// The store derives the recipient and campaign from the parent.
-	return createMessage(ctx, store, cfg, recipient, db.Message{Sender: role, Body: body, ReplyTo: id}, marks, origin)
+	return recipient, db.Message{Sender: sender, Body: body, ReplyTo: id}, nil
 }
 
 func createMessage(ctx context.Context, store *db.Store, cfg config.OrgConfig, recipient string, input db.Message, marks messageMarks, origin *db.HubWriteOrigin) (db.Message, error) {

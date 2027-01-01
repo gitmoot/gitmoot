@@ -26,13 +26,14 @@ type runner func(ctx context.Context, args ...string) (output string, err error)
 // to the child process so the spike's reachability gating (a background/daemon
 // context reaching the single herdr server) holds; an unset value defaults to
 // herdr's own socket. Only stdout is returned so a stray herdr stderr line can
-// never corrupt a success-path JSON parse.
-func newExecRunner(bin string) runner {
+// never corrupt a success-path JSON parse. env entries override the inherited
+// environment.
+func newExecRunner(bin string, env ...string) runner {
 	return func(ctx context.Context, args ...string) (string, error) {
 		cmd := exec.CommandContext(ctx, bin, args...)
 		// Inherit the daemon environment (incl. HERDR_SOCKET_PATH when set) so
 		// herdr resolves the same socket the reachability check used.
-		cmd.Env = os.Environ()
+		cmd.Env = append(os.Environ(), env...)
 		out, err := cmd.Output()
 		if err != nil {
 			var exitErr *exec.ExitError
@@ -52,6 +53,8 @@ func newExecRunner(bin string) runner {
 type herdrClient struct {
 	run runner
 	bin string
+	// env overrides the inherited environment of calls made without run.
+	env []string
 	// lookPath resolves the herdr binary on PATH; injectable so tests can drive
 	// availability deterministically without a real herdr install.
 	lookPath func(string) (string, error)

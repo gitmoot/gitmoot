@@ -66,7 +66,7 @@ func (c herdrClient) agentNotifyAgy(ctx context.Context, registryDir string, tar
 		}
 		return false, false, err
 	}
-	return deliverAgyNotification(ctx, reg, convFromPin, notice, deps)
+	return deliverAgyNotification(ctx, reg, convFromPin, notice, nil, deps)
 }
 
 // findAgyRegistration locates the single trusted registration in dir belonging
@@ -209,7 +209,9 @@ func applyNewerConvPin(dir string, reg agyaddon.Registration) (agyaddon.Registra
 // pre-flights ConversationService/GetConversation (because `agy agentapi
 // send-message` silently exits 0 on nonexistent conversation IDs), then
 // delivers via `agy agentapi send-message` with credentials strictly in env.
-func deliverAgyNotification(ctx context.Context, reg agyaddon.Registration, convFromPin bool, notice Notification, deps agyNotifyDeps) (delivered bool, uncertain bool, err error) {
+// With claim set it delivers only to an idle conversation: claim runs first and
+// stops the send by returning an error, the idle check follows right before it.
+func deliverAgyNotification(ctx context.Context, reg agyaddon.Registration, convFromPin bool, notice Notification, claim func(context.Context) error, deps agyNotifyDeps) (delivered bool, uncertain bool, err error) {
 	if strings.TrimSpace(notice.Prompt) == "" {
 		return false, false, &NotificationDeferred{Reason: "invalid"}
 	}
@@ -228,7 +230,12 @@ func deliverAgyNotification(ctx context.Context, reg agyaddon.Registration, conv
 			return false, false, &NotificationDeferred{Reason: "stale_session"}
 		}
 	}
-	if err := probeAgyConversation(ctx, deps.httpClient, reg.LSAddress, reg.CSRFToken, reg.ConversationID); err != nil {
+	if claim != nil {
+		if err := claim(ctx); err != nil {
+			return false, false, err
+		}
+	}
+	if err := probeAgyConversation(ctx, deps.httpClient, reg.LSAddress, reg.CSRFToken, reg.ConversationID, claim != nil); err != nil {
 		return false, false, err
 	}
 	sendFn := deps.sendMessage
@@ -276,10 +283,11 @@ func deliverAgyNotification(ctx context.Context, reg agyaddon.Registration, conv
 }
 
 // probeAgyConversation verifies that conversationID exists on the target LS and
-// is in a deliverable runState (`RUN_STATE_IDLE` or `RUN_STATE_RUNNING`).
+// is in a deliverable runState (`RUN_STATE_IDLE`, or `RUN_STATE_RUNNING` unless
+// idleOnly).
 // Redirects are strictly disabled so x-antigravity-csrf-token can never be
 // forwarded to another destination. Every failure is pre-write (*NotificationDeferred).
-func probeAgyConversation(ctx context.Context, baseClient *http.Client, lsAddress, csrfToken, conversationID string) error {
+func probeAgyConversation(ctx context.Context, baseClient *http.Client, lsAddress, csrfToken, conversationID string, idleOnly bool) error {
 	var client http.Client
 	if baseClient != nil {
 		client = *baseClient
@@ -338,7 +346,12 @@ func probeAgyConversation(ctx context.Context, baseClient *http.Client, lsAddres
 		return &NotificationDeferred{Reason: "stale_session"}
 	}
 	switch conv.State.RunState {
-	case "RUN_STATE_IDLE", "RUN_STATE_RUNNING":
+	case "RUN_STATE_IDLE":
+		return nil
+	case "RUN_STATE_RUNNING":
+		if idleOnly {
+			return &NotificationDeferred{Reason: "busy"}
+		}
 		return nil
 	case "RUN_STATE_CANCELLING":
 		return &NotificationDeferred{Reason: "busy"}

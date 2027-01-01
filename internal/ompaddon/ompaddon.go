@@ -113,8 +113,7 @@ func Render(registryDir string) ([]byte, error) {
 }
 
 // Install writes the add-on into extensionsDir for registryDir. It leaves an
-// identical file untouched and otherwise replaces the file atomically, so a
-// starting OMP never loads a partial file. It reports whether it wrote.
+// identical file untouched and replaces only unmodified Gitmoot versions.
 func Install(extensionsDir, registryDir string) (string, bool, error) {
 	want, err := Render(registryDir)
 	if err != nil {
@@ -134,6 +133,9 @@ func Install(extensionsDir, registryDir string) (string, bool, error) {
 			}
 			return path, false, nil
 		}
+		if !unmodifiedAddon(have) {
+			return path, false, fmt.Errorf("%s contains local changes or another extension; move it before installing", path)
+		}
 	case err == nil:
 		return path, false, fmt.Errorf("%s exists and is not a regular file", path)
 	case !errors.Is(err, fs.ErrNotExist):
@@ -142,7 +144,7 @@ func Install(extensionsDir, registryDir string) (string, bool, error) {
 	if err := os.MkdirAll(extensionsDir, 0o755); err != nil {
 		return path, false, err
 	}
-	if err := writeFileAtomic(path, want, 0o644); err != nil {
+	if err := writeFileAtomic(path, want, 0o644, info == nil); err != nil {
 		return path, false, err
 	}
 	return path, true, nil
@@ -193,7 +195,23 @@ func headerString(pattern *regexp.Regexp, content []byte) string {
 	return value
 }
 
-func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+// Undo Render's substitutions to verify the embedded source fingerprint.
+// A header alone is not proof: local edits usually leave both headers intact.
+func unmodifiedAddon(have []byte) bool {
+	version := headerString(headerVersion, have)
+	dir := headerString(headerRegistryDir, have)
+	if len(version) != 12 || !filepath.IsAbs(dir) {
+		return false
+	}
+	quotedVersion, _ := json.Marshal(version)
+	quotedDir, _ := json.Marshal(dir)
+	raw := bytes.ReplaceAll(have, quotedDir, []byte(registryDirPlaceholder))
+	raw = bytes.ReplaceAll(raw, quotedVersion, []byte(versionPlaceholder))
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:6]) == version
+}
+
+func writeFileAtomic(path string, data []byte, perm os.FileMode, create bool) error {
 	tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".tmp-*")
 	if err != nil {
 		return fmt.Errorf("create temp file: %w", err)
@@ -215,6 +233,11 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 	}
 	if err := tmp.Close(); err != nil {
 		return fmt.Errorf("close temp file: %w", err)
+	}
+	if create {
+		// Publish only if the destination is still absent. The deferred
+		// cleanup removes our temporary link, not the installed file.
+		return os.Link(tmpPath, path)
 	}
 	if err := os.Rename(tmpPath, path); err != nil {
 		return fmt.Errorf("rename temp file: %w", err)

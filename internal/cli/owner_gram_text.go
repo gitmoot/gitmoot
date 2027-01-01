@@ -89,7 +89,7 @@ func ownerAlertFor(ctx context.Context, lookup ownerAlertLookup, row db.WakeOutb
 	}
 	if row.MessageID != 0 {
 		if sender := strings.TrimSpace(row.MessageSender); sender != "" && sender != db.MessageSystemSender {
-			alert.who = sender
+			alert.who = messageSenderName(ctx, lookup, sender)
 		}
 		alert.original = row.MessageBody
 	}

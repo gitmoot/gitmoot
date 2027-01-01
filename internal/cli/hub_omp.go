@@ -171,7 +171,7 @@ func registerHubOMPEndpoints(handle func(string, hubHandler), store *db.Store) {
 					return http.StatusInternalServerError, nil, fmt.Errorf("build notification %d: %w", members[0].ID, err)
 				}
 			}
-			inboxWakeDetail(members, &event)
+			inboxWakeDetail(ctx, store, members, &event)
 			notice := eventRuleNotification(batch[0].rule, event)
 			if event.Cause == "handoff_followup" {
 				notice.IdleOnly = true
