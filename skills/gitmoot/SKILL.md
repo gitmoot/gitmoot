@@ -376,6 +376,10 @@ is for mail only. A registered seat keeps its role instead. Use the address
 from `peers`: an old name works until taken, and its new holder never gets
 earlier messages. Mail for a closed or sleeping agent waits for its return.
 OMP needs the inbox add-on loaded in the session.
+After 20 messages between two mailboxes in either direction, the next send
+or reply is refused until the owner writes to either agent. Ask the owner
+and wait for an answer. Renaming or restarting does not reset the count.
+Messages involving an org seat do not count.
 
 Flags go after the positional arguments. A message is saved before it is
 delivered, so "sent" and "read" are separate facts. `send` and `show` print the
