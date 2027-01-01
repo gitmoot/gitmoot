@@ -104,7 +104,7 @@ type MailboxResult struct {
 	Waiting int    `json:"waiting"`
 }
 
-// SyncMailboxes applies one complete host snapshot. Reserve unchanged live
+// SyncMailboxes applies one complete server snapshot. Reserve unchanged live
 // addresses first. A closed agent keeps its address until it is reclaimed;
 // changing that address never changes the recipient of an existing message.
 func (s *Store) SyncMailboxes(ctx context.Context, host, socket string, agents []Mailbox, seats map[string]string, reserved []string) ([]MailboxResult, error) {
@@ -123,8 +123,12 @@ func (s *Store) SyncMailboxes(ctx context.Context, host, socket string, agents [
 	next := slices.Clone(old)
 	byID := make(map[string]int, len(agents))
 	for i, m := range old {
+		// Host + ID follows a terminal to a new socket. The snapshot only
+		// replaces bindings on its own socket, including any previous host.
 		if m.Host == host {
 			byID[m.ID] = i
+		}
+		if m.Socket == socket {
 			next[i].State = "closed"
 		}
 	}
@@ -132,6 +136,9 @@ func (s *Store) SyncMailboxes(ctx context.Context, host, socket string, agents [
 	for i, a := range agents {
 		out[i].ID = a.ID
 		if seat := seats[a.Pane]; seat != "" {
+			if j, ok := byID[a.ID]; ok {
+				next[j].State = "closed"
+			}
 			out[i].Address = seat
 			out[i].Seat = true
 			continue

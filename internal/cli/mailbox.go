@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strings"
 	"unicode"
 
@@ -100,7 +101,7 @@ func (s mailboxSnapshot) mailboxes() ([]db.Mailbox, error) {
 			}
 			panes[a.Pane] = true
 		}
-		agents[i] = db.Mailbox{ID: a.ID, Session: a.Session, Name: a.Name, Kind: a.Kind, Pane: a.Pane, State: a.State, OwnerMS: a.OwnerMS}
+		agents[i] = db.Mailbox{ID: a.ID, Session: a.Session, Name: a.Name, Kind: strings.ToLower(a.Kind), Pane: a.Pane, State: a.State, OwnerMS: a.OwnerMS}
 	}
 	return agents, nil
 }
@@ -155,21 +156,14 @@ func syncMailbox(ctx context.Context, paths config.Paths, in io.Reader, out io.W
 
 // Some commands permit an unassigned local operator. A known mailbox is
 // deliberately not that operator, even if it supplies an explicit role.
-func checkMailboxCommand(args []string) error {
+func (cmd command) checkMailboxCommand(args []string) error {
 	socket, pane := os.Getenv("HERDR_SOCKET_PATH"), os.Getenv("HERDR_PANE_ID")
-	if socket == "" || pane == "" || args[0] == "version" {
+	if socket == "" || pane == "" {
 		return nil
 	}
-	if len(args) > 1 {
-		if args[0] == "mailbox" && args[1] == "capabilities" {
-			return nil
-		}
-		if args[0] == "message" {
-			switch args[1] {
-			case "send", "reply", "inbox", "show", "peers", "pending":
-				return nil
-			}
-		}
+	if cmd.mailboxActions != nil && (len(cmd.mailboxActions) == 0 || len(args) == 0 ||
+		args[0] == "-h" || args[0] == "--help" || slices.Contains(cmd.mailboxActions, args[0])) {
+		return nil
 	}
 	var home string
 	for i, arg := range args {

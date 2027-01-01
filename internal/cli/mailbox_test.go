@@ -64,6 +64,11 @@ func TestMailboxSyncAuthority(t *testing.T) {
 		mailboxProtocol(t, home, bad, false)
 	}
 	t.Setenv("HERDR_PANE_ID", "w1:p2")
+	t.Setenv("HOME", home)
+	out.Reset()
+	if Run([]string{"message", "--help"}, &out, &diag) != 0 || !strings.Contains(out.String(), "message send") {
+		t.Fatalf("mailbox help: %s %s", out.String(), diag.String())
+	}
 	for _, args := range [][]string{{"message", "directive", "send", "--to", "seat", "do it"}, {"review", "request", "--org-role", "owner"}, {"pr", "merge"}, {"org", "init"}, {"mailbox", "sync", "--json"}} {
 		diag.Reset()
 		if Run(append(args, "--home", home), io.Discard, &diag) == 0 || !strings.Contains(diag.String(), "mail-only") {
@@ -72,6 +77,22 @@ func TestMailboxSyncAuthority(t *testing.T) {
 	}
 	if _, err := os.Stat(config.PathsForHome(home).ConfigFile); !os.IsNotExist(err) {
 		t.Fatalf("unexpected org config: %v", err)
+	}
+}
+
+func TestMailboxDiagnosticWithUnreadableDatabase(t *testing.T) {
+	home := t.TempDir()
+	inMailboxPane(t, "unknown")
+	paths := config.PathsForHome(home)
+	if err := os.MkdirAll(paths.Home, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(paths.Database, []byte("not a database"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var out, diag bytes.Buffer
+	if Run([]string{"config", "path", "--home", home}, &out, &diag) != 0 || !strings.Contains(out.String(), paths.ConfigFile) {
+		t.Fatalf("config path: %s %s", out.String(), diag.String())
 	}
 }
 

@@ -84,7 +84,7 @@ func TestDeliverIdleAgyLeavesARunningTurnAlone(t *testing.T) {
 			}}
 			delivered, uncertain, err := deliverAgyNotification(context.Background(), agyaddon.Registration{
 				LSAddress: strings.TrimPrefix(srv.URL, "http://"), CSRFToken: "token", ConversationID: "conversation",
-			}, false, Notification{Prompt: "hello"}, func(context.Context) error { return nil }, deps)
+			}, false, Notification{Prompt: "hello", IdleOnly: true}, func(context.Context) error { return nil }, deps)
 			if sent != tc.sent || delivered != tc.sent || uncertain || (err == nil) != tc.sent {
 				t.Fatalf("sent=%v delivered=%v uncertain=%v err=%v", sent, delivered, uncertain, err)
 			}

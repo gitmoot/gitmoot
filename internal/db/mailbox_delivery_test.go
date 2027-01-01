@@ -18,6 +18,41 @@ func syncTestMailboxes(t *testing.T, store *db.Store, agents ...db.Mailbox) {
 	}
 }
 
+func TestMailboxServerSnapshots(t *testing.T) {
+	ctx := context.Background()
+	store, err := dbtest.Open(t, filepath.Join(t.TempDir(), "gitmoot.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	sync := func(host, socket, id string) db.Mailbox {
+		t.Helper()
+		agent := db.Mailbox{ID: id, Session: "1", Name: id, Kind: "omp", Pane: "p1", State: "live"}
+		if _, err := store.SyncMailboxes(ctx, host, socket, []db.Mailbox{agent}, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		m, err := store.MailboxByPane(ctx, socket, "p1")
+		if err != nil || m.ID != id || m.Host != host {
+			t.Fatalf("wrong binding on %s: %+v %v", socket, m, err)
+		}
+		return m
+	}
+	first := sync("host", "/one", "alice")
+	second := sync("host", "/two", "bob")
+	if m, err := store.MailboxByPane(ctx, "/one", "p1"); err != nil || m.Key != first.Key {
+		t.Fatalf("another server closed alice: %+v %v", m, err)
+	}
+	if moved := sync("host", "/three", "alice"); moved.Key != first.Key {
+		t.Fatal("moving servers lost alice's mailbox")
+	}
+	if replaced := sync("other", "/two", "bob"); replaced.Key == second.Key {
+		t.Fatal("another host inherited bob's mailbox")
+	}
+	if old, err := store.MailboxByKey(ctx, second.Key); err != nil || old.State != "closed" {
+		t.Fatalf("stale live binding: %+v %v", old, err)
+	}
+}
+
 func TestMailboxNoticeClaim(t *testing.T) {
 	ctx := context.Background()
 	designer := db.Mailbox{ID: "term_1", Session: "1", Name: "designer", Kind: "claude", Pane: "w1:p1", State: "live"}

@@ -202,15 +202,16 @@ func (s *Store) sendSeatWakeStallNoticeOnce(ctx context.Context, wakeIDs []int64
 	stamp := now.UTC().Format(time.RFC3339Nano)
 	var stamped []int64
 	for _, id := range wakeIDs {
-		// A role sender is a non-empty sender other than the system and the
-		// recipient itself, matching the drain's seatWakeHasRoleSender.
+		// Match seatWakeHasRoleSender: a mailbox, unlike a role, cannot
+		// receive a sender deferral notice.
 		result, err := tx.ExecContext(ctx, `
 UPDATE wake_outbox SET deferral_notice_at = ?
 WHERE id = ? AND state = 'pending' AND deferral_notice_at = ''
 	AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.source_kind = wake_outbox.source_kind
 		AND m.source_id = wake_outbox.source_id AND m.recipient = wake_outbox.target_role
-		AND trim(m.sender) != '' AND m.sender != ? AND lower(trim(m.sender)) != lower(wake_outbox.target_role))`,
-			stamp, id, MessageSystemSender)
+		AND trim(m.sender) != '' AND m.sender != ? AND trim(m.sender) NOT GLOB ?
+		AND lower(trim(m.sender)) != lower(wake_outbox.target_role))`,
+			stamp, id, MessageSystemSender, mailboxPrefix+"*")
 		if err != nil {
 			return false, err
 		}

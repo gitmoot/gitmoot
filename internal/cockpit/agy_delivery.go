@@ -209,8 +209,8 @@ func applyNewerConvPin(dir string, reg agyaddon.Registration) (agyaddon.Registra
 // pre-flights ConversationService/GetConversation (because `agy agentapi
 // send-message` silently exits 0 on nonexistent conversation IDs), then
 // delivers via `agy agentapi send-message` with credentials strictly in env.
-// With claim set it delivers only to an idle conversation: claim runs first and
-// stops the send by returning an error, the idle check follows right before it.
+// Claim, when provided, runs before the final conversation check. IdleOnly
+// applies even when the caller does not need to claim an inbox message.
 func deliverAgyNotification(ctx context.Context, reg agyaddon.Registration, convFromPin bool, notice Notification, claim func(context.Context) error, deps agyNotifyDeps) (delivered bool, uncertain bool, err error) {
 	if strings.TrimSpace(notice.Prompt) == "" {
 		return false, false, &NotificationDeferred{Reason: "invalid"}
@@ -235,7 +235,7 @@ func deliverAgyNotification(ctx context.Context, reg agyaddon.Registration, conv
 			return false, false, err
 		}
 	}
-	if err := probeAgyConversation(ctx, deps.httpClient, reg.LSAddress, reg.CSRFToken, reg.ConversationID, claim != nil); err != nil {
+	if err := probeAgyConversation(ctx, deps.httpClient, reg.LSAddress, reg.CSRFToken, reg.ConversationID, notice.IdleOnly); err != nil {
 		return false, false, err
 	}
 	sendFn := deps.sendMessage

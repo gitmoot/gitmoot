@@ -217,6 +217,23 @@ func TestSeatWakeStallNoticeTellsTheParentOnce(t *testing.T) {
 
 // #3009: who is never told about a stalled seat wake. A message wake tells its
 // sender instead (#2574); a seat that became deliverable is simply woken.
+func TestSeatWakeStallMailboxSender(t *testing.T) {
+	f := newDeferralNoticeFixture(t, "agent:worker")
+	mailboxTestSync(t, f.home, mailboxTestAgent("a", "writer"))
+	inMailboxPane(t, "a")
+	sent := mailboxTestMessage(t, messageOK(t, f.home, "send", "worker", "Please check this.", "--json"))
+	message := db.Message{ID: sent.ID, Recipient: "worker"}
+	createdAt := f.wakeRow(message).createdAt
+	f.tick(createdAt.Add(16 * time.Minute))
+	f.tick(createdAt.Add(17 * time.Minute))
+	if row := f.wakeRow(message); row.state != db.WakeOutboxStatePending || row.lastError != deferralNoticeOfflineReason {
+		t.Fatalf("message wake row = %+v, want pending offline", row)
+	}
+	if notices := f.stallNotices(); len(notices) != 1 || notices[0].Recipient != "owner" {
+		t.Fatalf("stall notices = %+v, want one to the parent", notices)
+	}
+}
+
 func TestSeatWakeStallNoticeSkips(t *testing.T) {
 	t.Run("message wake", func(t *testing.T) {
 		f := newDeferralNoticeFixture(t, "agent:worker")

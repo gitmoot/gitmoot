@@ -153,6 +153,11 @@ func TestPluginAgyRelativeHomeWorksEndToEnd(t *testing.T) {
 
 func TestPluginAgyRegisterAndHookCommands(t *testing.T) {
 	home := t.TempDir()
+	t.Setenv("HOME", home)
+	agent := mailboxTestAgent("a", "writer")
+	agent.Kind = "agy"
+	mailboxTestSync(t, home, agent)
+	inMailboxPane(t, "a")
 	registryDir := filepath.Join(home, ".gitmoot", "run", "agy")
 
 	origFind := agyFindAncestor
