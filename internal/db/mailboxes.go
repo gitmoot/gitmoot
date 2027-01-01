@@ -102,6 +102,7 @@ type MailboxResult struct {
 	Address string `json:"address"`
 	Seat    bool   `json:"seat"`
 	Waiting int    `json:"waiting"`
+	Inbox   string `json:"inbox,omitempty"`
 }
 
 // SyncMailboxes applies one complete server snapshot. Reserve unchanged live

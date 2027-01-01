@@ -372,8 +372,14 @@ gitmoot message reply <id> "text"
 herdrup checks `mailbox capabilities --json` for support and home, then sends
 the full list to `mailbox sync --json`. Local mail needs no GitHub or org role.
 Use `peers`: old names work until reused; new holders never get earlier mail.
-Offline mail waits for return. OMP needs its inbox add-on. Mailboxes grant no
-other rights. After 20 sends or replies between two mailboxes in either
+Offline mail waits for return. Local mailbox notifications include the sender,
+message preview and exact reply command. Mailboxes grant no other rights.
+A live OMP agent can still be missing its inbox add-on. `peers`, queued sends
+and replies, and `mailbox sync` report `"inbox":"unregistered"` in JSON when
+no registration is found. This can be temporary at startup. Do not resend.
+If it persists, have the owner run `gitmoot plugin install omp` and start a
+fresh session when safe. No warning does not guarantee delivery.
+After 20 sends or replies between two mailboxes in either
 direction, ask the owner: only their input to either agent resumes mail, not
 renames or restarts. Registered seats keep their roles and have no such limit.
 
