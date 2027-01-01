@@ -203,6 +203,11 @@ func (s *Store) createMessage(ctx context.Context, input Message, origin *HubWri
 		if err := validateMailboxMessage(ctx, tx, input); err != nil {
 			return Message{}, err
 		}
+		if IsMailboxKey(input.Sender) && IsMailboxKey(input.Recipient) {
+			if err := countMailboxMessage(ctx, tx, input.Sender, input.Recipient); err != nil {
+				return Message{}, err
+			}
+		}
 	}
 	input.Kind = kind
 	input.SourceKind = WakeOutboxSourceWorkflowNote

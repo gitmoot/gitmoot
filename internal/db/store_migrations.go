@@ -3898,6 +3898,18 @@ CREATE TABLE mailbox_notifications (
 );
 CREATE INDEX idx_mailbox_pending ON mailbox_notifications(message_id) WHERE state='queued';
 	`,
+	// #3543: one budget per unordered pair, independent of addresses and sessions.
+	`
+CREATE TABLE mailbox_pairs (
+ first_id INTEGER NOT NULL REFERENCES mailboxes(id),
+ second_id INTEGER NOT NULL REFERENCES mailboxes(id),
+ first_owner_ms INTEGER NOT NULL,
+ second_owner_ms INTEGER NOT NULL,
+ sent INTEGER NOT NULL CHECK(sent BETWEEN 1 AND 20),
+ PRIMARY KEY(first_id,second_id),
+ CHECK(first_id < second_id)
+) WITHOUT ROWID;
+	`,
 }
 
 // idxWakeOutboxOpenTerm2913 is the WHERE of the partial idx_wake_outbox_open
