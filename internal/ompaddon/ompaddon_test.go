@@ -2,6 +2,8 @@ package ompaddon
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -155,8 +157,10 @@ func TestInspectDetectsOlderAddonAndInstallReplacesIt(t *testing.T) {
 		t.Fatal(err)
 	}
 	// An add-on from an earlier Gitmoot: same home, different code and version.
-	older := bytes.ReplaceAll(want, []byte(Version), []byte("0123456789ab"))
-	older = bytes.Replace(older, []byte("const RECENT_KEY_MS = 3_000;"), []byte("const RECENT_KEY_MS = 1_000;"), 1)
+	olderSource := append(bytes.Clone(source), []byte("\n// Previous version\n")...)
+	digest := sha256.Sum256(olderSource)
+	olderVersion := hex.EncodeToString(digest[:6])
+	older := bytes.ReplaceAll(append(bytes.Clone(want), []byte("\n// Previous version\n")...), []byte(Version), []byte(olderVersion))
 	path := filepath.Join(extensions, FileName)
 	if err := os.WriteFile(path, older, 0o644); err != nil {
 		t.Fatal(err)
@@ -166,7 +170,7 @@ func TestInspectDetectsOlderAddonAndInstallReplacesIt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if inspection.Status != StatusOutdated || inspection.Version != "0123456789ab" || inspection.ExpectedVersion != Version {
+	if inspection.Status != StatusOutdated || inspection.Version != olderVersion || inspection.ExpectedVersion != Version {
 		t.Fatalf("inspection of older add-on = %+v", inspection)
 	}
 
@@ -180,6 +184,15 @@ func TestInspectDetectsOlderAddonAndInstallReplacesIt(t *testing.T) {
 		t.Fatalf("hand-edited add-on status = %s, want outdated", inspection.Status)
 	}
 
+	if _, changed, err := Install(extensions, registry); err == nil || changed {
+		t.Fatalf("install over local edit = changed %v, err %v", changed, err)
+	}
+	if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, edited) {
+		t.Fatalf("lost local edit: %v", err)
+	}
+	if err := os.WriteFile(path, older, 0o644); err != nil {
+		t.Fatal(err)
+	}
 	if _, changed, err := Install(extensions, registry); err != nil || !changed {
 		t.Fatalf("install over older add-on = changed %v, err %v", changed, err)
 	}

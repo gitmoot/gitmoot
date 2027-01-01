@@ -3,6 +3,7 @@ package cli
 import (
 	"cmp"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -224,6 +225,20 @@ func claimTurnHookNotifications(request turnHookRequest, input turnHookStdin, in
 	err = withStoreAndPaths(request.home, func(paths config.Paths, store *db.Store) error {
 		claimCtx, cancel := context.WithDeadline(context.Background(), start.Add(turnHookClaimBudget))
 		defer cancel()
+		socket, pane := os.Getenv("HERDR_SOCKET_PATH"), os.Getenv("HERDR_PANE_ID")
+		if socket != "" && pane != "" {
+			box, err := store.MailboxByPane(claimCtx, socket, pane)
+			if err == nil {
+				if request.role != "" || os.Getenv("GITMOOT_ORG_ROLE") != "" || box.Kind != request.runtime {
+					return nil
+				}
+				output, err = claimMailboxTurn(claimCtx, store, box, request)
+				return err
+			}
+			if !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+		}
 		if waiting, err := store.HasPendingInboxWakeOutbox(claimCtx); err != nil || !waiting {
 			return err
 		}
@@ -241,6 +256,26 @@ func claimTurnHookNotifications(request turnHookRequest, input turnHookStdin, in
 	return output, err
 }
 
+// A runtime hook and idle delivery race for the same durable claim. Even
+// if writing the hook response fails, never replay a possibly seen batch.
+func claimMailboxTurn(ctx context.Context, store *db.Store, box db.Mailbox, request turnHookRequest) (*turnHookOutput, error) {
+	notices, err := store.QueuedMailboxNotices(ctx, box.Key, turnHookMaxItems)
+	if err != nil || len(notices) == 0 {
+		return nil, err
+	}
+	ids := make([]int64, len(notices))
+	for i, notice := range notices {
+		ids[i] = notice.MessageID
+	}
+	if ok, err := store.ClaimMailboxNotices(ctx, box, ids); err != nil || !ok {
+		return nil, err
+	}
+	if err := store.SettleMailboxNotices(ctx, ids, db.MailboxNoticeDelivered, ""); err != nil {
+		return nil, err
+	}
+	return turnHookOutputFor(request, mailboxNoticeText(box.Kind, notices)), nil
+}
+
 // claimTurnHookForRole claims role's deliverable pending mail, records the
 // directive receipts and renders the hook output, or returns nil when there
 // is nothing to deliver. The local hook and the hub's claim endpoint (#2710)
@@ -255,6 +290,10 @@ func claimTurnHookForRole(claimCtx context.Context, start time.Time, store *db.S
 	receiptCtx, cancelReceipts := context.WithDeadline(context.Background(), start.Add(turnHookReceiptBudget))
 	defer cancelReceipts()
 	recordTurnHookDirectiveReceipts(receiptCtx, store, role, claimed, stderr)
+	// The rows are only printed from here on.
+	for i := range claimed {
+		claimed[i].MessageSender = messageSenderName(receiptCtx, store, claimed[i].MessageSender)
+	}
 	return turnHookOutputFor(request, renderTurnHookContext(request.event, role, claimed, more)), nil
 }
 

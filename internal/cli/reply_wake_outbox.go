@@ -546,7 +546,7 @@ func (p *replyWakeDrainPass) drainGroup(ctx context.Context, items []db.WakeOutb
 			start = end
 			continue
 		}
-		inboxWakeDetail(batch, &event)
+		inboxWakeDetail(ctx, p.store, batch, &event)
 		survivor := 0
 		if batch[0].SourceKind == db.WakeOutboxSourceAwaitedFact {
 			survivor = len(batch) - 1

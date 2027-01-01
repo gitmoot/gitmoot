@@ -59,11 +59,15 @@ disagrees, trust its live `--help`.
 - [gitmoot key](#gitmoot-key)
 - [gitmoot key list](#gitmoot-key-list)
 - [gitmoot key path](#gitmoot-key-path)
+- [gitmoot mailbox](#gitmoot-mailbox)
+- [gitmoot mailbox capabilities](#gitmoot-mailbox-capabilities)
+- [gitmoot mailbox sync](#gitmoot-mailbox-sync)
 - [gitmoot message](#gitmoot-message)
 - [gitmoot message directive](#gitmoot-message-directive)
 - [gitmoot message escalate](#gitmoot-message-escalate)
 - [gitmoot message handoff](#gitmoot-message-handoff)
 - [gitmoot message inbox](#gitmoot-message-inbox)
+- [gitmoot message peers](#gitmoot-message-peers)
 - [gitmoot message pending](#gitmoot-message-pending)
 - [gitmoot message reply](#gitmoot-message-reply)
 - [gitmoot message resolve](#gitmoot-message-resolve)
@@ -199,6 +203,7 @@ Commands:
   config     show local Gitmoot config paths
   org        org registry, attribution, and brief/chart/status (RFC #1042)
   message    send, read and reply to durable fleet messages
+  mailbox    discover local agent mail support and sync Herdr agents
   board      coordinate scoped release claims, blockers and direct handoffs
   hub        manage machines allowed to call the hub API from other machines
   client     deliver this machine's hub mail to its local omp agent
@@ -1134,26 +1139,62 @@ Usage of key path:
     	print JSON
 ```
 
+## gitmoot mailbox
+
+```text
+Usage:
+  gitmoot mailbox capabilities --json [--home DIR]
+  gitmoot mailbox sync --json [--home DIR]
+
+Sync reads the complete version 1 agent list for one Herdr server from stdin.
+Missing agents go offline. Their messages are kept.
+```
+
+## gitmoot mailbox capabilities
+
+```text
+Usage of mailbox capabilities:
+  -home string
+    	home directory to use instead of the current user's home
+  -json
+    	use the versioned JSON protocol
+```
+
+## gitmoot mailbox sync
+
+```text
+Usage of mailbox sync:
+  -home string
+    	home directory to use instead of the current user's home
+  -json
+    	use the versioned JSON protocol
+```
+
 ## gitmoot message
 
 ```text
 Usage:
-  gitmoot message send ROLE "TEXT" [--urgent|--fyi] [--campaign LABEL] [--role ROLE] [--json] [--home DIR]
+  gitmoot message send ROLE|ADDRESS "TEXT" [--urgent|--fyi] [--campaign LABEL] [--role ROLE] [--json] [--home DIR]
   gitmoot message inbox [--before ID] [--limit 20] [--role ROLE] [--json] [--home DIR]
   gitmoot message show ID [--thread] [--before ID] [--limit 20] [--role ROLE] [--json] [--home DIR]
   gitmoot message reply ID "TEXT" [--urgent|--fyi] [--role ROLE] [--json] [--home DIR]
+  gitmoot message peers [--role ROLE] [--json] [--home DIR]
   gitmoot message escalate [--campaign LABEL] [--to ROLE] [--repo OWNER/REPO] [--role ROLE] [--json] [--home DIR] "QUESTION"
   gitmoot message resolve ID [--answer TEXT | --note ID] [--role ROLE] [--json] [--home DIR]
   gitmoot message pending --claim --hook UserPromptSubmit|PostToolUse|Stop --runtime claude|codex
   gitmoot message directive send|ack|done|cancel --help
   gitmoot message handoff send|accept|refused|done|cancel|update|wait|blocked --help
 
-Messages are durable ordinary conversation between registered fleet roles.
+Messages are durable ordinary conversation between registered fleet roles and local agent mailboxes.
 No campaign, run, subscription or acknowledgment is required. Flags follow positional arguments.
 -h, -help or --help anywhere prints usage and saves nothing.
 Message text that is a single flag-like word, such as --help or -x, is refused.
 Sender defaults to GITMOOT_ORG_ROLE, then the current registered Herdr pane.
 --role is an operator attribution override, not an authentication credential.
+In the pane of an agent with a mailbox, the sender is always that mailbox: --role and GITMOOT_ORG_ROLE
+are refused there. A mailbox can send, reply, show, and list its inbox and peers, and nothing else.
+"message peers" lists who you can write to. Mail to a closed or sleeping agent waits until it is back.
+Mail to or from a mailbox has no --campaign, and --fyi does not delay mail to a mailbox.
 Saved mail, notification submission, reading and task completion are separate facts.
 A coordinator's routine mail waits up to [org] wake_coalesce_window (default 10m) and arrives
 as one wake; --urgent wakes the recipient at once. Mail from the recipient's parent chain never waits.
@@ -1187,12 +1228,16 @@ single flag-like word, such as -x, is refused; put -- before it to send it anywa
 Usage:
   gitmoot message escalate [--campaign LABEL] [--to ROLE] [--repo OWNER/REPO] [--role ROLE] [--json] [--home DIR] "QUESTION"
 
-Messages are durable ordinary conversation between registered fleet roles.
+Messages are durable ordinary conversation between registered fleet roles and local agent mailboxes.
 No campaign, run, subscription or acknowledgment is required. Flags follow positional arguments.
 -h, -help or --help anywhere prints usage and saves nothing.
 Message text that is a single flag-like word, such as --help or -x, is refused.
 Sender defaults to GITMOOT_ORG_ROLE, then the current registered Herdr pane.
 --role is an operator attribution override, not an authentication credential.
+In the pane of an agent with a mailbox, the sender is always that mailbox: --role and GITMOOT_ORG_ROLE
+are refused there. A mailbox can send, reply, show, and list its inbox and peers, and nothing else.
+"message peers" lists who you can write to. Mail to a closed or sleeping agent waits until it is back.
+Mail to or from a mailbox has no --campaign, and --fyi does not delay mail to a mailbox.
 Saved mail, notification submission, reading and task completion are separate facts.
 A coordinator's routine mail waits up to [org] wake_coalesce_window (default 10m) and arrives
 as one wake; --urgent wakes the recipient at once. Mail from the recipient's parent chain never waits.
@@ -1230,12 +1275,40 @@ Recipient responses (`accept`, `refused`, `done`, `update`, `wait`, `blocked`) r
 Usage:
   gitmoot message inbox [--before ID] [--limit 20] [--role ROLE] [--json] [--home DIR]
 
-Messages are durable ordinary conversation between registered fleet roles.
+Messages are durable ordinary conversation between registered fleet roles and local agent mailboxes.
 No campaign, run, subscription or acknowledgment is required. Flags follow positional arguments.
 -h, -help or --help anywhere prints usage and saves nothing.
 Message text that is a single flag-like word, such as --help or -x, is refused.
 Sender defaults to GITMOOT_ORG_ROLE, then the current registered Herdr pane.
 --role is an operator attribution override, not an authentication credential.
+In the pane of an agent with a mailbox, the sender is always that mailbox: --role and GITMOOT_ORG_ROLE
+are refused there. A mailbox can send, reply, show, and list its inbox and peers, and nothing else.
+"message peers" lists who you can write to. Mail to a closed or sleeping agent waits until it is back.
+Mail to or from a mailbox has no --campaign, and --fyi does not delay mail to a mailbox.
+Saved mail, notification submission, reading and task completion are separate facts.
+A coordinator's routine mail waits up to [org] wake_coalesce_window (default 10m) and arrives
+as one wake; --urgent wakes the recipient at once. Mail from the recipient's parent chain never waits.
+--fyi marks mail that needs no answer, such as status or thanks: it is in the inbox at once but starts
+no turn. The recipient gets it with its next turn, after [org] fyi_max_wait (default 2h) at the latest.
+Escalations track decisions; directives retain issuer and recipient authority checks.
+```
+
+## gitmoot message peers
+
+```text
+Usage:
+  gitmoot message peers [--role ROLE] [--json] [--home DIR]
+
+Messages are durable ordinary conversation between registered fleet roles and local agent mailboxes.
+No campaign, run, subscription or acknowledgment is required. Flags follow positional arguments.
+-h, -help or --help anywhere prints usage and saves nothing.
+Message text that is a single flag-like word, such as --help or -x, is refused.
+Sender defaults to GITMOOT_ORG_ROLE, then the current registered Herdr pane.
+--role is an operator attribution override, not an authentication credential.
+In the pane of an agent with a mailbox, the sender is always that mailbox: --role and GITMOOT_ORG_ROLE
+are refused there. A mailbox can send, reply, show, and list its inbox and peers, and nothing else.
+"message peers" lists who you can write to. Mail to a closed or sleeping agent waits until it is back.
+Mail to or from a mailbox has no --campaign, and --fyi does not delay mail to a mailbox.
 Saved mail, notification submission, reading and task completion are separate facts.
 A coordinator's routine mail waits up to [org] wake_coalesce_window (default 10m) and arrives
 as one wake; --urgent wakes the recipient at once. Mail from the recipient's parent chain never waits.
@@ -1262,12 +1335,16 @@ reported on stderr only.
 Usage:
   gitmoot message reply ID "TEXT" [--urgent|--fyi] [--role ROLE] [--json] [--home DIR]
 
-Messages are durable ordinary conversation between registered fleet roles.
+Messages are durable ordinary conversation between registered fleet roles and local agent mailboxes.
 No campaign, run, subscription or acknowledgment is required. Flags follow positional arguments.
 -h, -help or --help anywhere prints usage and saves nothing.
 Message text that is a single flag-like word, such as --help or -x, is refused.
 Sender defaults to GITMOOT_ORG_ROLE, then the current registered Herdr pane.
 --role is an operator attribution override, not an authentication credential.
+In the pane of an agent with a mailbox, the sender is always that mailbox: --role and GITMOOT_ORG_ROLE
+are refused there. A mailbox can send, reply, show, and list its inbox and peers, and nothing else.
+"message peers" lists who you can write to. Mail to a closed or sleeping agent waits until it is back.
+Mail to or from a mailbox has no --campaign, and --fyi does not delay mail to a mailbox.
 Saved mail, notification submission, reading and task completion are separate facts.
 A coordinator's routine mail waits up to [org] wake_coalesce_window (default 10m) and arrives
 as one wake; --urgent wakes the recipient at once. Mail from the recipient's parent chain never waits.
@@ -1282,12 +1359,16 @@ Escalations track decisions; directives retain issuer and recipient authority ch
 Usage:
   gitmoot message resolve ID [--answer TEXT | --note ID] [--role ROLE] [--json] [--home DIR]
 
-Messages are durable ordinary conversation between registered fleet roles.
+Messages are durable ordinary conversation between registered fleet roles and local agent mailboxes.
 No campaign, run, subscription or acknowledgment is required. Flags follow positional arguments.
 -h, -help or --help anywhere prints usage and saves nothing.
 Message text that is a single flag-like word, such as --help or -x, is refused.
 Sender defaults to GITMOOT_ORG_ROLE, then the current registered Herdr pane.
 --role is an operator attribution override, not an authentication credential.
+In the pane of an agent with a mailbox, the sender is always that mailbox: --role and GITMOOT_ORG_ROLE
+are refused there. A mailbox can send, reply, show, and list its inbox and peers, and nothing else.
+"message peers" lists who you can write to. Mail to a closed or sleeping agent waits until it is back.
+Mail to or from a mailbox has no --campaign, and --fyi does not delay mail to a mailbox.
 Saved mail, notification submission, reading and task completion are separate facts.
 A coordinator's routine mail waits up to [org] wake_coalesce_window (default 10m) and arrives
 as one wake; --urgent wakes the recipient at once. Mail from the recipient's parent chain never waits.
@@ -1300,14 +1381,18 @@ Escalations track decisions; directives retain issuer and recipient authority ch
 
 ```text
 Usage:
-  gitmoot message send ROLE "TEXT" [--urgent|--fyi] [--campaign LABEL] [--role ROLE] [--json] [--home DIR]
+  gitmoot message send ROLE|ADDRESS "TEXT" [--urgent|--fyi] [--campaign LABEL] [--role ROLE] [--json] [--home DIR]
 
-Messages are durable ordinary conversation between registered fleet roles.
+Messages are durable ordinary conversation between registered fleet roles and local agent mailboxes.
 No campaign, run, subscription or acknowledgment is required. Flags follow positional arguments.
 -h, -help or --help anywhere prints usage and saves nothing.
 Message text that is a single flag-like word, such as --help or -x, is refused.
 Sender defaults to GITMOOT_ORG_ROLE, then the current registered Herdr pane.
 --role is an operator attribution override, not an authentication credential.
+In the pane of an agent with a mailbox, the sender is always that mailbox: --role and GITMOOT_ORG_ROLE
+are refused there. A mailbox can send, reply, show, and list its inbox and peers, and nothing else.
+"message peers" lists who you can write to. Mail to a closed or sleeping agent waits until it is back.
+Mail to or from a mailbox has no --campaign, and --fyi does not delay mail to a mailbox.
 Saved mail, notification submission, reading and task completion are separate facts.
 A coordinator's routine mail waits up to [org] wake_coalesce_window (default 10m) and arrives
 as one wake; --urgent wakes the recipient at once. Mail from the recipient's parent chain never waits.
@@ -1322,12 +1407,16 @@ Escalations track decisions; directives retain issuer and recipient authority ch
 Usage:
   gitmoot message show ID [--thread] [--before ID] [--limit 20] [--role ROLE] [--json] [--home DIR]
 
-Messages are durable ordinary conversation between registered fleet roles.
+Messages are durable ordinary conversation between registered fleet roles and local agent mailboxes.
 No campaign, run, subscription or acknowledgment is required. Flags follow positional arguments.
 -h, -help or --help anywhere prints usage and saves nothing.
 Message text that is a single flag-like word, such as --help or -x, is refused.
 Sender defaults to GITMOOT_ORG_ROLE, then the current registered Herdr pane.
 --role is an operator attribution override, not an authentication credential.
+In the pane of an agent with a mailbox, the sender is always that mailbox: --role and GITMOOT_ORG_ROLE
+are refused there. A mailbox can send, reply, show, and list its inbox and peers, and nothing else.
+"message peers" lists who you can write to. Mail to a closed or sleeping agent waits until it is back.
+Mail to or from a mailbox has no --campaign, and --fyi does not delay mail to a mailbox.
 Saved mail, notification submission, reading and task completion are separate facts.
 A coordinator's routine mail waits up to [org] wake_coalesce_window (default 10m) and arrives
 as one wake; --urgent wakes the recipient at once. Mail from the recipient's parent chain never waits.

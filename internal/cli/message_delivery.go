@@ -279,8 +279,8 @@ func noticeStalledSeatWakes(
 // seatWakeHeld reports whether a pending, not-yet-noticed row with no role
 // sender is held in a momentary state, and how long it has waited. Only a
 // wake nobody else hears about counts: one with no inbox message, or whose
-// message is a system notification (awaited facts, events) or the seat
-// writing to itself. The caller filters role senders and stamped rows.
+// message is from a mailbox, the system (awaited facts, events) or the
+// seat itself. The caller filters role senders and stamped rows.
 func seatWakeHeld(row db.WakeOutboxObligation, reason string, now time.Time) (time.Duration, bool) {
 	if !isSeatWakeStallReason(reason) {
 		return 0, false
@@ -300,7 +300,7 @@ func seatWakeHeld(row db.WakeOutboxObligation, reason string, now time.Time) (ti
 func seatWakeHasRoleSender(row db.WakeOutboxObligation) bool {
 	sender := strings.TrimSpace(row.MessageSender)
 	return row.MessageID > 0 && sender != "" && sender != db.MessageSystemSender &&
-		!strings.EqualFold(sender, strings.TrimSpace(row.TargetRole))
+		!db.IsMailboxKey(sender) && !strings.EqualFold(sender, strings.TrimSpace(row.TargetRole))
 }
 
 func seatWakeStallNoticeBody(seat string, ids []int64, wait time.Duration, reason string) string {

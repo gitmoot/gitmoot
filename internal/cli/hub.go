@@ -391,6 +391,9 @@ func hubAPI(home string, paths config.Paths, store *db.Store) http.Handler {
 		if err != nil {
 			return http.StatusInternalServerError, nil, errors.New("inbox unavailable")
 		}
+		if err := showMailboxNames(ctx, store, messages); err != nil {
+			return http.StatusInternalServerError, nil, errors.New("inbox unavailable")
+		}
 		return http.StatusOK, newMessagesJSON(messages), nil
 	})
 	handle("GET /v1/messages/{id}", func(ctx context.Context, caller hub.Caller, _ config.OrgConfig, r *http.Request) (int, any, error) {
@@ -407,6 +410,9 @@ func hubAPI(home string, paths config.Paths, store *db.Store) http.Handler {
 			if err != nil {
 				return http.StatusInternalServerError, nil, errors.New("thread unavailable")
 			}
+			if err := showMailboxNames(ctx, store, messages); err != nil {
+				return http.StatusInternalServerError, nil, errors.New("thread unavailable")
+			}
 			return http.StatusOK, newMessagesJSON(messages), nil
 		}
 		message, err := store.GetMessage(ctx, id, caller.Role)
@@ -416,7 +422,11 @@ func hubAPI(home string, paths config.Paths, store *db.Store) http.Handler {
 		if err != nil {
 			return http.StatusInternalServerError, nil, errors.New("message unavailable")
 		}
-		return http.StatusOK, newMessageJSON(message), nil
+		shown := []db.Message{message}
+		if err := showMailboxNames(ctx, store, shown); err != nil {
+			return http.StatusInternalServerError, nil, errors.New("message unavailable")
+		}
+		return http.StatusOK, newMessageJSON(shown[0]), nil
 	})
 	handle("POST /v1/messages", func(ctx context.Context, caller hub.Caller, org config.OrgConfig, r *http.Request) (int, any, error) {
 		var input struct {

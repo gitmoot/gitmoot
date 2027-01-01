@@ -832,6 +832,10 @@ VALUES (?, ?, ?, ?, ?, 1)`, note.WorkflowID, note.Author, note.Body, note.Repo, 
 			return 0, err
 		}
 	}
+	if IsMailboxKey(note.AddressedTarget) {
+		_, err := tx.ExecContext(ctx, `INSERT INTO mailbox_notifications(message_id) VALUES (?)`, noteID)
+		return noteID, err
+	}
 	if note.AddressedTarget != "" {
 		wakeKind := note.AddressedWakeKind
 		if strings.TrimSpace(wakeKind) == "" {

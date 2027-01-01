@@ -46,6 +46,10 @@ type Message struct {
 	// turn started afterwards (read from wake_outbox.no_turn_notice_at, never
 	// a live probe).
 	NoTurnObserved bool `json:"no_turn_observed,omitempty"`
+	// Local send inputs only. Recheck mutable pane and address bindings in
+	// the same transaction that writes the immutable participants.
+	Mailbox        *Mailbox `json:"-"`
+	MailboxAddress string   `json:"-"`
 }
 
 // Only typed decisions from the recipient change ownership. An acknowledgment
@@ -58,11 +62,12 @@ const handoffDecisionSQL = `COALESCE((SELECT CASE a.kind WHEN 'handoff_accept' T
 
 const messageSelect = `SELECT m.id,m.thread_id,COALESCE(m.reply_to,0),m.sender,m.recipient,m.body,
  n.workflow_id,n.created_at,
- CASE WHEN w.id IS NULL THEN CASE WHEN m.recipient='@system' THEN 'not_required' ELSE 'not_notified' END
+ CASE WHEN mb.state IS NOT NULL THEN mb.state
+ WHEN w.id IS NULL THEN CASE WHEN m.recipient='@system' THEN 'not_required' ELSE 'not_notified' END
  WHEN effective.id IS NULL OR (effective.state='superseded' AND effective.last_error LIKE 'coalesced into wake outbox row %')
  THEN 'delivery_unknown' ELSE effective.state END,
  m.kind,m.source_kind,m.source_id,m.historical,
- CASE WHEN w.id IS NULL THEN ''
+ CASE WHEN mb.state IS NOT NULL THEN mb.detail WHEN w.id IS NULL THEN ''
  WHEN effective.id IS NULL OR (effective.state='superseded' AND effective.last_error LIKE 'coalesced into wake outbox row %')
  THEN 'coalesced notification has an invalid or missing survivor; delivery uncertain'
  WHEN w.state='superseded' AND w.coalesced_into IS NOT NULL
@@ -83,6 +88,7 @@ const messageSelect = `SELECT m.id,m.thread_id,COALESCE(m.reply_to,0),m.sender,m
  CASE WHEN COALESCE(w.no_turn_notice_at, '') != '' THEN 1 ELSE 0 END
  FROM messages m JOIN messages root ON root.id=m.thread_id
  JOIN workflow_notes n ON n.id=m.id
+ LEFT JOIN mailbox_notifications mb ON mb.message_id=m.id
  LEFT JOIN wake_outbox w ON w.source_kind=m.source_kind AND w.source_id=m.source_id AND w.target_role=m.recipient
  LEFT JOIN wake_outbox effective ON effective.id = (
  WITH RECURSIVE batch(id, state, coalesced_into) AS (
@@ -189,6 +195,14 @@ func (s *Store) createMessage(ctx context.Context, input Message, origin *HubWri
 	}
 	if input.Recipient == "" || input.Recipient == input.Sender {
 		return Message{}, fmt.Errorf("message requires a distinct recipient")
+	}
+	if IsMailboxKey(input.Sender) || IsMailboxKey(input.Recipient) {
+		if origin != nil || kind != "message" || input.WorkflowID != "" {
+			return Message{}, errors.New("mailboxes support ordinary local messages only")
+		}
+		if err := validateMailboxMessage(ctx, tx, input); err != nil {
+			return Message{}, err
+		}
 	}
 	input.Kind = kind
 	input.SourceKind = WakeOutboxSourceWorkflowNote

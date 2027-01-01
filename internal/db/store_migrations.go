@@ -3877,6 +3877,27 @@ CREATE INDEX idx_messages_handoff_roots ON messages(id) WHERE kind='handoff' AND
 	`
 ALTER TABLE workflow_notes ADD COLUMN explicit_handoff_protocol INTEGER NOT NULL DEFAULT 0;
 	`,
+	// #3542: durable local identities; names and pane bindings can both move.
+	`
+CREATE TABLE mailboxes (
+ id INTEGER PRIMARY KEY,
+ host TEXT NOT NULL, socket TEXT NOT NULL, agent_id TEXT NOT NULL,
+ session TEXT NOT NULL, name TEXT NOT NULL, address TEXT NOT NULL COLLATE NOCASE UNIQUE,
+ kind TEXT NOT NULL, pane TEXT NOT NULL, state TEXT NOT NULL,
+ owner_ms INTEGER NOT NULL,
+ UNIQUE(host, agent_id)
+);
+CREATE UNIQUE INDEX idx_mailbox_live_pane ON mailboxes(socket, pane) WHERE state='live';
+CREATE TABLE mailbox_aliases (
+ address TEXT PRIMARY KEY COLLATE NOCASE,
+ mailbox_id INTEGER NOT NULL REFERENCES mailboxes(id)
+);
+CREATE TABLE mailbox_notifications (
+ message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+ state TEXT NOT NULL DEFAULT 'queued', detail TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX idx_mailbox_pending ON mailbox_notifications(message_id) WHERE state='queued';
+	`,
 }
 
 // idxWakeOutboxOpenTerm2913 is the WHERE of the partial idx_wake_outbox_open

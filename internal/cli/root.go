@@ -25,15 +25,19 @@ type command struct {
 	summary     string
 	description string
 	run         func(args []string, stdout, stderr io.Writer) int
+	// Allowed in a mailbox pane without a database lookup. A nil slice
+	// requires operator authority; an empty one allows the whole command.
+	mailboxActions []string
 }
 
 var rootCommands = []command{
 	{name: "init", summary: "initialize local Gitmoot state", run: runInit},
-	{name: "doctor", summary: "check local Gitmoot prerequisites", run: runDoctor},
-	{name: "version", summary: "show Gitmoot version and build metadata", run: runVersion},
-	{name: "config", summary: "show local Gitmoot config paths", run: runConfig},
+	{name: "doctor", summary: "check local Gitmoot prerequisites", run: runDoctor, mailboxActions: []string{}},
+	{name: "version", summary: "show Gitmoot version and build metadata", run: runVersion, mailboxActions: []string{}},
+	{name: "config", summary: "show local Gitmoot config paths", run: runConfig, mailboxActions: []string{"path"}},
 	{name: "org", summary: "org registry, attribution, and brief/chart/status (RFC #1042)", run: runOrg},
-	{name: "message", summary: "send, read and reply to durable fleet messages", run: runMessage},
+	{name: "message", summary: "send, read and reply to durable fleet messages", run: runMessage, mailboxActions: []string{"send", "reply", "inbox", "show", "peers", "pending"}},
+	{name: "mailbox", summary: "discover local agent mail support and sync Herdr agents", run: runMailbox, mailboxActions: []string{"capabilities"}},
 	{name: "board", summary: "coordinate scoped release claims, blockers and direct handoffs", run: runBoard},
 	{name: "hub", summary: "manage machines allowed to call the hub API from other machines", run: runHub},
 	{name: "client", summary: "deliver this machine's hub mail to its local omp agent", run: runClient},
@@ -47,7 +51,7 @@ var rootCommands = []command{
 	{name: "review", summary: "request a routed independent review and follow its verdict", run: runReview},
 	{name: "runtime", summary: "inspect runtime metadata (models, capabilities, usage)", run: runRuntime},
 	{name: "sandbox", summary: "probe kernel-enforced runtime sandbox support", run: runSandbox},
-	{name: "plugin", summary: "build and inspect Gitmoot agent plugins", run: runPlugin},
+	{name: "plugin", summary: "build and inspect Gitmoot agent plugins", run: runPlugin, mailboxActions: []string{"path", "doctor", "hook-context", "agy-hook", "agy-register"}},
 	{name: "status", summary: "show local reviewer, pr and run counts", run: runStatus},
 	{name: "pr", summary: "inspect pull requests and their review state", run: runTask},
 	{name: "run", summary: "inspect and recover runs (reviews, asks, implementation records)", run: runJob},
@@ -74,6 +78,10 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	}
 	for _, cmd := range rootCommands {
 		if cmd.name == name {
+			if err := cmd.checkMailboxCommand(args[1:]); err != nil {
+				fmt.Fprintln(stderr, err)
+				return 1
+			}
 			return cmd.run(args[1:], stdout, stderr)
 		}
 	}

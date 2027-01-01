@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"io"
+	"sync"
 	"time"
 
 	"github.com/gitmoot/gitmoot/internal/db"
@@ -74,12 +75,13 @@ func startReplyWakeDrainLoop(ctx context.Context, store *db.Store, worker jobWor
 }
 
 // start runs full passes every interval and fresh checks every
-// l.fresh.interval on one goroutine, so they never overlap.
+// l.fresh.interval on one goroutine, so they never overlap. Mailbox delivery
+// runs beside it on its own goroutines; stop waits for both.
 func (l *replyWakeDrainLoop) start(ctx context.Context, interval time.Duration) (stop func()) {
 	loopCtx, cancel := context.WithCancel(ctx)
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
+	var loops sync.WaitGroup
+	loops.Go(func() { newMailboxDelivery(l.store, l.worker.ConfigHome, l.stdout).run(loopCtx) })
+	loops.Go(func() {
 		l.tick(loopCtx, time.Time{})
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
@@ -95,6 +97,11 @@ func (l *replyWakeDrainLoop) start(ctx context.Context, interval time.Duration) 
 				l.freshTick(loopCtx)
 			}
 		}
+	})
+	done := make(chan struct{})
+	go func() {
+		loops.Wait()
+		close(done)
 	}()
 	return func() {
 		cancel()
