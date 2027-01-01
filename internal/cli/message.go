@@ -307,7 +307,7 @@ func runMessage(args []string, stdout, stderr io.Writer) int {
 		if err != nil {
 			return err
 		}
-		err = printLocalMessageResult(ctx, stdout, store, caller, action, message, *jsonOutput)
+		err = printLocalMessageResult(ctx, stdout, paths, store, caller, action, message, *jsonOutput)
 		if err != nil && action != "show" {
 			// Without this the sender would take the message for lost and send it again.
 			return fmt.Errorf("message %d is saved, but its result cannot be shown: %w", message.ID, err)

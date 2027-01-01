@@ -32,7 +32,8 @@ type WaitingMailbox struct {
 type MailboxNotice struct {
 	MessageID int64
 	// From is the address the recipient can answer, never a mailbox key.
-	From string
+	From        string
+	FromMailbox bool
 	// Preview is the start of the body; Cut says that the body is longer.
 	Preview string
 	Cut     bool
@@ -66,7 +67,7 @@ WHERE b.state='live' ORDER BY q.newest`)
 // QueuedMailboxNotices returns the oldest queued messages of one mailbox.
 func (s *Store) QueuedMailboxNotices(ctx context.Context, key string, limit int) ([]MailboxNotice, error) {
 	rows, err := s.db.QueryContext(ctx, `
-SELECT m.id,COALESCE(b.address,m.sender),substr(m.body,1,?),length(m.body)>?,n.detail
+SELECT m.id,COALESCE(b.address,m.sender),b.id IS NOT NULL,substr(m.body,1,?),length(m.body)>?,n.detail
 FROM mailbox_notifications n CROSS JOIN messages m ON m.id=n.message_id
 LEFT JOIN mailboxes b ON m.sender LIKE '@mailbox:%' AND b.id=CAST(substr(m.sender,length('@mailbox:')+1) AS INTEGER)
 WHERE n.state='queued' AND m.recipient=? ORDER BY n.message_id LIMIT ?`, MailboxNoticePreview, MailboxNoticePreview, key, limit)
@@ -77,8 +78,13 @@ WHERE n.state='queued' AND m.recipient=? ORDER BY n.message_id LIMIT ?`, Mailbox
 	var notices []MailboxNotice
 	for rows.Next() {
 		var n MailboxNotice
-		if err := rows.Scan(&n.MessageID, &n.From, &n.Preview, &n.Cut, &n.Detail); err != nil {
+		if err := rows.Scan(&n.MessageID, &n.From, &n.FromMailbox, &n.Preview, &n.Cut, &n.Detail); err != nil {
 			return nil, err
+		}
+		// Seat and local mail have different instructions. Keep delivery in
+		// order without ever giving a seat message the local wrapper.
+		if len(notices) > 0 && n.FromMailbox != notices[0].FromMailbox {
+			break
 		}
 		notices = append(notices, n)
 	}

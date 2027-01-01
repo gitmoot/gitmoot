@@ -78,12 +78,14 @@ type ompTarget struct {
 
 // ompRegistration is the file the add-on writes under the OMP runtime dir.
 type ompRegistration struct {
-	Version    int     `json:"version"`
-	RuntimeID  string  `json:"runtimeId"`
-	SessionID  string  `json:"sessionId"`
-	Generation *uint64 `json:"generation"`
-	PID        int     `json:"pid"`
-	Endpoint   string  `json:"endpoint"`
+	Version     int     `json:"version"`
+	RuntimeID   string  `json:"runtimeId"`
+	SessionID   string  `json:"sessionId"`
+	Generation  *uint64 `json:"generation"`
+	PID         int     `json:"pid"`
+	Endpoint    string  `json:"endpoint"`
+	HerdrPane   string  `json:"herdrPaneId"`
+	HerdrSocket string  `json:"herdrSocket"`
 }
 
 func (r ompRegistration) target() ompTarget {
@@ -99,6 +101,7 @@ type ompDeliverRequest struct {
 	MessageIDs         []string  `json:"messageIds,omitempty"`
 	PendingDirectiveID int64     `json:"pendingDirectiveId,string,omitempty"`
 	MailboxReadyAtMS   int64     `json:"mailboxReadyAtMs,omitempty"`
+	LocalMail          bool      `json:"localMail,omitempty"`
 }
 
 type ompDeliverReply struct {
@@ -169,20 +172,55 @@ func privateEntry(info fs.FileInfo, want fs.FileMode) error {
 	return nil
 }
 
+// OMPInboxPanes provides a registration hint only. Sync may be called by
+// Herdr itself, so never call back into it or dial an agent here. Delivery
+// still checks the foreground PID, mailbox identity and pinned session.
+func OMPInboxPanes(dir string) func(socket, pane string) bool {
+	type binding struct{ socket, pane string }
+	active := make(map[binding]bool)
+	entries, _ := ompRegistryEntries(dir)
+	for _, entry := range entries {
+		r, info, err := readOMPRegistration(filepath.Join(dir, entry.Name()))
+		if err != nil || r.HerdrPane == "" || r.PID <= 0 || privateEntry(info, 0) != nil ||
+			validateOMPRegistration(dir, r) != nil || errors.Is(syscall.Kill(r.PID, 0), syscall.ESRCH) {
+			continue
+		}
+		active[binding{r.HerdrSocket, r.HerdrPane}] = true
+	}
+	return func(socket, pane string) bool {
+		// Older add-ons recorded only the pane.
+		return active[binding{socket, pane}] || active[binding{"", pane}]
+	}
+}
+
+func ompRegistryEntries(dir string) ([]os.DirEntry, error) {
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return nil, capabilityUnavailable("no OMP inbox add-on registry: " + err.Error())
+	}
+	if err := privateEntry(info, fs.ModeDir); err != nil {
+		return nil, capabilityUnavailable(fmt.Sprintf("registry %s %v", dir, err))
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, capabilityUnavailable("read registry: " + err.Error())
+	}
+	files := entries[:0]
+	for _, entry := range entries {
+		if name := entry.Name(); strings.HasSuffix(name, ompRegistrationSuffix) && !strings.HasPrefix(name, ".") {
+			files = append(files, entry)
+		}
+	}
+	return files, nil
+}
+
 // findOMPRegistration returns the one registration whose pid is a foreground
 // process of the recipient's pane. Every failure is a pre-write deferral.
 func findOMPRegistration(ctx context.Context, dir string, pids []int) (ompRegistration, error) {
 	dir = filepath.Clean(dir)
-	info, err := os.Lstat(dir)
+	entries, err := ompRegistryEntries(dir)
 	if err != nil {
-		return ompRegistration{}, capabilityUnavailable("no OMP inbox add-on registry: " + err.Error())
-	}
-	if err := privateEntry(info, fs.ModeDir); err != nil {
-		return ompRegistration{}, capabilityUnavailable(fmt.Sprintf("registry %s %v", dir, err))
-	}
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return ompRegistration{}, capabilityUnavailable("read registry: " + err.Error())
+		return ompRegistration{}, err
 	}
 	foreground := make(map[int]bool, len(pids))
 	for _, pid := range pids {
@@ -191,11 +229,7 @@ func findOMPRegistration(ctx context.Context, dir string, pids []int) (ompRegist
 	var matches []ompRegistration
 	var refusals []string
 	for _, entry := range entries {
-		name := entry.Name()
-		if !strings.HasSuffix(name, ompRegistrationSuffix) || strings.HasPrefix(name, ".") {
-			continue
-		}
-		path := filepath.Join(dir, name)
+		path := filepath.Join(dir, entry.Name())
 		registration, info, err := readOMPRegistration(path)
 		if err != nil || !foreground[registration.PID] {
 			// Unreadable or foreign registrations belong to other runtimes.

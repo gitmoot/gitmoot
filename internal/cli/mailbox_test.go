@@ -3,7 +3,9 @@ package cli
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -77,6 +79,88 @@ func TestMailboxSyncAuthority(t *testing.T) {
 	}
 	if _, err := os.Stat(config.PathsForHome(home).ConfigFile); !os.IsNotExist(err) {
 		t.Fatalf("unexpected org config: %v", err)
+	}
+}
+
+func TestMailboxOMPRegistrationFollowsReceiver(t *testing.T) {
+	// Leave room for the registry under the Unix socket path limit.
+	home, err := os.MkdirTemp("/tmp", "gm-inbox-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(home) })
+	t.Setenv("GITMOOT_ORG_ROLE", "")
+	t.Setenv("HERDR_PANE_ID", "")
+	t.Setenv("HERDR_SOCKET_PATH", mailboxTestSocket)
+	const input = `{"v":1,"host":"h","socket":"/run/test/herdr.sock","agents":[
+		{"id":"a","session":"1","name":"anna","kind":"omp","pane":"pane-a","state":"live"},
+		{"id":"b","session":"1","name":"bert","kind":"omp","pane":"pane-b","state":"live"},
+		{"id":"c","session":"1","name":"chris","kind":"omp","pane":"pane-c","state":"asleep"}]}`
+	check := func(inbox string, waiting int) {
+		t.Helper()
+		t.Setenv("HERDR_PANE_ID", "")
+		got := mailboxProtocol(t, home, input, true)
+		var result struct {
+			Mailboxes []struct {
+				Inbox   string
+				Waiting int
+			}
+		}
+		if err := json.Unmarshal(got, &result); err != nil || len(result.Mailboxes) != 3 ||
+			result.Mailboxes[0].Inbox != "unregistered" || result.Mailboxes[1].Inbox != inbox ||
+			result.Mailboxes[1].Waiting != waiting || result.Mailboxes[2].Inbox != "" {
+			t.Fatalf("sync: %s (%v)", got, err)
+		}
+		inMailboxPane(t, "a")
+		peers := messageOK(t, home, "peers")
+		if strings.Contains(peers, "bert  omp  live  OMP inbox add-on not registered") != (inbox != "") {
+			t.Fatalf("peers: %s", peers)
+		}
+	}
+	check("unregistered", 0)
+	out := messageOK(t, home, "send", "bert", "Which colour?")
+	if !strings.Contains(out, "notification=queued") || !strings.Contains(out, "OMP inbox add-on is not registered") {
+		t.Fatalf("send: %s", out)
+	}
+	check("unregistered", 1)
+	dir := config.PathsForHome(home).OMPRuntimeDir()
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	endpoint := filepath.Join(dir, "b.sock")
+	listener, err := net.Listen("unix", endpoint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	if err := os.Chmod(endpoint, 0600); err != nil {
+		t.Fatal(err)
+	}
+	register := func(socket string) {
+		t.Helper()
+		data, err := json.Marshal(map[string]any{
+			"version": 1, "pid": os.Getpid(), "endpoint": endpoint, "generation": 1,
+			"runtimeId": "bert", "sessionId": "s", "herdrPaneId": "pane-b", "herdrSocket": socket,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "b.json"), data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	register("/another/socket")
+	check("unregistered", 1)
+	register(mailboxTestSocket)
+	check("", 1)
+	inMailboxPane(t, "b")
+	inbox := mailboxTestInbox(t, home)
+	if len(inbox) != 1 || inbox[0].Body != "Which colour?" {
+		t.Fatalf("waiting mail changed: %+v", inbox)
+	}
+	reply := mailboxTestMessage(t, messageOK(t, home, "reply", fmt.Sprint(inbox[0].ID), "Yellow.", "--json"))
+	if reply.RecipientState != "live" || !strings.Contains(reply.Notice, "anna is live but its OMP inbox add-on is not registered") {
+		t.Fatalf("reply: %+v", reply)
 	}
 }
 

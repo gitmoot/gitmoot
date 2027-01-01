@@ -64,7 +64,7 @@ func (c *Cockpit) DeliverIdle(ctx context.Context, agent IdleAgent, notice Notif
 		}
 		return sendOMPRequest(ctx, registration, ompDeliverRequest{
 			Method: "deliver_idle", Content: notice.Prompt, MessageIDs: notice.MessageIDs,
-			MailboxReadyAtMS: readyAtMS,
+			MailboxReadyAtMS: readyAtMS, LocalMail: notice.LocalMail,
 		}, nil)
 	case "agy":
 		return c.client.deliverIdleAgy(ctx, c.agyRuntimeDir, agent.Pane, notice, guard, agyNotifyDeps{})

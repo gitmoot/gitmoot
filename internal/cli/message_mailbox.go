@@ -140,16 +140,17 @@ func messageSenderName(ctx context.Context, store any, sender string) string {
 	return "an agent"
 }
 
-// printLocalMessageResult prints one message and, to its sender, that the
-// recipient's agent is not running.
-func printLocalMessageResult(ctx context.Context, stdout io.Writer, store *db.Store, caller messageCaller, action string, message db.Message, jsonOutput bool) error {
-	state := ""
+// printLocalMessageResult tells the sender why a saved message may have to wait.
+func printLocalMessageResult(ctx context.Context, stdout io.Writer, paths config.Paths, store *db.Store, caller messageCaller, action string, message db.Message, jsonOutput bool) error {
+	state, inbox := "", ""
 	if db.IsMailboxKey(message.Recipient) && message.Sender == caller.id && message.Status == "queued" {
 		box, err := store.MailboxByKey(ctx, message.Recipient)
 		if err != nil {
 			return fmt.Errorf("read the recipient's mailbox: %w", err)
 		}
-		if box.State != "live" {
+		check := mailboxInbox{paths: paths}
+		inbox = check.status(box.Socket, box.Pane, box.Kind, box.State)
+		if box.State != "live" || inbox != "" {
 			state = box.State
 		}
 	}
@@ -162,12 +163,16 @@ func printLocalMessageResult(ctx context.Context, stdout io.Writer, store *db.St
 		return printMessageResult(stdout, action, message, jsonOutput)
 	}
 	notice := fmt.Sprintf("%s is %s; the message waits until it is back", message.Recipient, state)
+	if inbox != "" {
+		notice = fmt.Sprintf("%s is live but its OMP inbox add-on is not registered. The message is saved; do not resend. If this persists, ask the owner to install or update the add-on with `gitmoot plugin install omp` and start a fresh session when safe.", message.Recipient)
+	}
 	if jsonOutput {
 		return writeJSON(stdout, struct {
 			messageJSON
 			RecipientState string `json:"recipient_state"`
+			Inbox          string `json:"inbox,omitempty"`
 			Notice         string `json:"notice"`
-		}{newMessageJSON(message), state, notice})
+		}{newMessageJSON(message), state, inbox, notice})
 	}
 	if err := printMessageResult(stdout, action, message, false); err != nil {
 		return err
@@ -181,6 +186,7 @@ type messagePeer struct {
 	Address string `json:"address"`
 	Kind    string `json:"kind"`
 	State   string `json:"state"`
+	Inbox   string `json:"inbox,omitempty"`
 }
 
 func runMessagePeers(args []string, stdout, stderr io.Writer) int {
@@ -211,7 +217,7 @@ func runMessagePeers(args []string, stdout, stderr io.Writer) int {
 		if err != nil {
 			return err
 		}
-		peers, err := listMessagePeers(ctx, store, cfg, caller)
+		peers, err := listMessagePeers(ctx, paths, store, cfg, caller)
 		if err != nil {
 			return err
 		}
@@ -222,7 +228,11 @@ func runMessagePeers(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintln(stdout, "No peers.")
 		}
 		for _, peer := range peers {
-			fmt.Fprintf(stdout, "%s  %s  %s\n", terminalSafeWorkflowText(peer.Address), terminalSafeWorkflowText(peer.Kind), peer.State)
+			state := peer.State
+			if peer.Inbox != "" {
+				state += "  OMP inbox add-on not registered"
+			}
+			fmt.Fprintf(stdout, "%s  %s  %s\n", terminalSafeWorkflowText(peer.Address), terminalSafeWorkflowText(peer.Kind), state)
 		}
 		return nil
 	})
@@ -235,15 +245,19 @@ func runMessagePeers(args []string, stdout, stderr io.Writer) int {
 
 // listMessagePeers lists every mailbox and seat except the caller. A seat whose
 // state cannot be read is still an address, so it is listed as unknown.
-func listMessagePeers(ctx context.Context, store *db.Store, cfg config.OrgConfig, caller messageCaller) ([]messagePeer, error) {
+func listMessagePeers(ctx context.Context, paths config.Paths, store *db.Store, cfg config.OrgConfig, caller messageCaller) ([]messagePeer, error) {
 	boxes, err := store.ListMailboxes(ctx)
 	if err != nil {
 		return nil, err
 	}
 	peers := make([]messagePeer, 0, len(boxes))
+	inbox := mailboxInbox{paths: paths}
 	for _, box := range boxes {
 		if box.Key != caller.id {
-			peers = append(peers, messagePeer{Address: box.Address, Kind: box.Kind, State: box.State})
+			peers = append(peers, messagePeer{
+				Address: box.Address, Kind: box.Kind, State: box.State,
+				Inbox: inbox.status(box.Socket, box.Pane, box.Kind, box.State),
+			})
 		}
 	}
 	if !cfg.Enabled() {

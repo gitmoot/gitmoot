@@ -151,7 +151,33 @@ func syncMailbox(ctx context.Context, paths config.Paths, in io.Reader, out io.W
 	if err != nil {
 		return err
 	}
+	inbox := mailboxInbox{paths: paths}
+	for i, agent := range agents {
+		if !result[i].Seat {
+			result[i].Inbox = inbox.status(snapshot.Socket, agent.Pane, agent.Kind, agent.State)
+		}
+	}
 	return writeJSON(out, map[string]any{"v": 1, "mailboxes": result})
+}
+
+// Inspect the registry at most once per command, never for a seat or a
+// sleeping agent. Registration is not proof of readiness or delivery.
+type mailboxInbox struct {
+	paths      config.Paths
+	registered func(socket, pane string) bool
+}
+
+func (in *mailboxInbox) status(socket, pane, kind, state string) string {
+	if kind != "omp" || state != "live" {
+		return ""
+	}
+	if in.registered == nil {
+		in.registered = cockpit.OMPInboxPanes(in.paths.OMPRuntimeDir())
+	}
+	if !in.registered(socket, pane) {
+		return "unregistered"
+	}
+	return ""
 }
 
 // Some commands permit an unassigned local operator. A known mailbox is

@@ -286,6 +286,9 @@ export default function gitmootInbox(pi: Api) {
 		if (idleOnly && (decision.mode !== "idle" || decision.stranded)) return deferred("busy", "not_idle");
 		const content = request.content.replace(CONTROL_CHARS, "");
 		const directiveId = isMessageId(request.pendingDirectiveId) ? request.pendingDirectiveId : undefined;
+		// Only the mailbox transport sets this flag. Neither the preview nor
+		// a focus observation distinguishes mail from a fleet follow-up.
+		const localMail = request.method === "deliver_idle" && request.localMail === true && !directiveId;
 		const ids = directiveId ? [directiveId] :
 			Array.isArray(request.messageIds) && request.messageIds.every(isMessageId) ? request.messageIds : [];
 		try {
@@ -296,7 +299,7 @@ export default function gitmootInbox(pi: Api) {
 			pi.sendMessage(
 				boardWake
 					? { customType: "gitmoot-board", content: "Board dependency notice. Recheck current evidence and holds; this is not authorization.\n" + content, display: true }
-					: { customType: NOTE_TYPE, content: formatNote(content, ids, directiveId), display: true, details: { source: "gitmoot", messageIds: ids } },
+					: { customType: NOTE_TYPE, content: localMail ? content : formatNote(content, ids, directiveId), display: true, details: { source: "gitmoot", messageIds: ids } },
 				decision.stranded ? { triggerTurn: true } : { deliverAs: "aside", triggerTurn: decision.mode === "idle" },
 			);
 		} catch (error) {
@@ -392,6 +395,7 @@ export default function gitmootInbox(pi: Api) {
 			pid: process.pid,
 			endpoint,
 			herdrPaneId: process.env.HERDR_PANE_ID || null,
+			herdrSocket: process.env.HERDR_SOCKET_PATH || null,
 			updatedAt: new Date().toISOString(),
 		};
 		const temp = path.join(REGISTRY_DIR, `.${runtimeId}.json.tmp`);
