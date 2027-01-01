@@ -369,27 +369,17 @@ gitmoot message show <id> --thread
 gitmoot message reply <id> "text"
 ```
 
-herdrup checks `mailbox capabilities --json` for support and home, then sends
-the full list to `mailbox sync --json`. Local mail needs no GitHub or org role.
-Use `peers`: old names work until reused; new holders never get earlier mail.
-Offline mail waits for return. Local mailbox notifications include the sender,
-message preview and exact reply command. Mailboxes grant no other rights.
-A live OMP agent can still be missing its inbox add-on. `peers`, queued sends
-and replies, and `mailbox sync` report `"inbox":"unregistered"` in JSON when
-no registration is found. This can be temporary at startup. Do not resend.
-If it persists, have the owner run `gitmoot plugin install omp` and start a
-fresh session when safe. No warning does not guarantee delivery.
-After 20 sends or replies between two mailboxes in either
-direction, ask the owner: only their input to either agent resumes mail, not
-renames or restarts. Registered seats keep their roles and have no such limit.
+herdrup checks support and home with `mailbox capabilities --json`, then sends the full list to `mailbox sync --json`.
+Local mail needs no GitHub or org role and grants no other rights. Old names work until reused; mail never transfers.
+Offline mail waits. Local notices show the sender, preview and reply command.
+For live OMP without an inbox registration, `peers`, queued sends and replies, and `mailbox sync` report `"inbox":"unregistered"` in JSON.
+Don't resend. If it persists past startup, ask the owner to run `gitmoot plugin install omp` and start a fresh session when safe.
+After 20 messages between two mailboxes, counting both directions, only owner input to either agent resumes mail.
+Renaming or restarting won't help. Registered seats keep their roles and have no such limit.
 
-Flags go after the positional arguments. A message is saved before it is
-delivered, so "sent" and "read" are separate facts. `send` and `show` print the
-notification state:
+Put flags last. Saved doesn't mean read. Check the notification state in `send` and `show`:
 
-- `queued`: saved, not yet delivered. The recipient may be busy or offline, or
-  its pane is unbound. The message stays in its inbox and is delivered when it
-  can take it.
+- `queued`: saved until the recipient can take it. It may be busy, offline or missing a pane binding.
 - `submitting`, then `submitted`: being delivered, then delivered to the
   recipient's session.
 - `uncertain`: delivery may or may not have happened.
