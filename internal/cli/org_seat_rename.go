@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gitmoot/gitmoot/internal/cockpit"
 	"github.com/gitmoot/gitmoot/internal/config"
 	"github.com/gitmoot/gitmoot/internal/db"
 	"github.com/gitmoot/gitmoot/internal/org"
@@ -40,7 +41,7 @@ func followRenamedOrgSeats(ctx context.Context, store *db.Store, configFile stri
 		}
 		resolved := snapshot.PaneBindings[role.Name]
 		if resolved.PaneID != "" && !resolved.Ambiguous {
-			if name, ok := strings.CutPrefix(binding, "agent:"); ok && strings.TrimSpace(name) != "" {
+			if name, ok := localAgentBindingName(binding); ok {
 				known, found, err := store.GetOrgSeatAgentIdentity(ctx, role.Name)
 				if err != nil {
 					writeLine(stdout, "org seat %s identity read failed: %v", role.Name, err)
@@ -81,16 +82,28 @@ func followRenamedOrgSeats(ctx context.Context, store *db.Store, configFile stri
 			writeLine(stdout, "org seat %s identity read failed: %v", role.Name, err)
 			continue
 		}
-		if found && known.AgentName == name {
-			if renamed, ok := renamedSeatAgent(snapshot.Agents, known); ok {
-				followSeatRename(ctx, store, configFile, role, name, renamed, known, stdout, now)
-				continue
+		_, _, remote := cockpit.RemoteBinding(binding)
+		// Prefer a canonical name for legacy labels. If the machine list
+		// itself is missing, an exact ID binding still matches its history.
+		identity := name
+		if remote && resolved.AgentName != "" {
+			identity = resolved.AgentName
+		}
+		matches := found && known.AgentName == identity
+		if matches {
+			// The rename candidates are local only. Never transfer a remote
+			// seat to a local agent, even on a pane/session collision.
+			if !remote {
+				if renamed, ok := renamedSeatAgent(snapshot.Agents, known); ok {
+					followSeatRename(ctx, store, configFile, role, name, renamed, known, stdout, now)
+					continue
+				}
 			}
 			if restartingInPlace(agents, known, now) {
 				continue
 			}
 		}
-		alertUnreachableSeat(ctx, store, roles, role, name, known, found && known.AgentName == name, agents, stdout, now)
+		alertUnreachableSeat(ctx, store, roles, role, name, known, matches, agents, stdout, now)
 	}
 }
 

@@ -229,19 +229,39 @@ func RemoteBinding(binding string) (machine, name string, ok bool) {
 	return machine, name, true
 }
 
-// remoteAgentForBinding resolves an "agent:<machine>/<name>" binding to the one
-// live remote agent Herdr lists for that saved machine under that name. The
-// machine reference must name exactly one saved machine, by id or by label;
-// anything ambiguous, archived or missing does not resolve.
-func remoteAgentForBinding(agents []registeredAgent, machines []SavedMachine, binding string) (*registeredAgent, bool) {
+// remoteAgentName resolves the saved machine independently of agent presence.
+// A label must round-trip to an unambiguous ID before we can persist it.
+func remoteAgentName(machines []SavedMachine, binding string) (string, string, bool) {
 	ref, name, ok := RemoteBinding(binding)
 	if !ok {
-		return nil, false
+		return "", "", false
 	}
-	machineID, ok := ResolveSavedMachineID(machines, ref)
+	id, ok := ResolveSavedMachineID(machines, ref)
+	if !ok {
+		return "", "", false
+	}
+	if ref != id {
+		if strings.Contains(id, "/") || strings.TrimSpace(id) != id {
+			return "", "", false
+		}
+		if _, unique := ResolveSavedMachineID(machines, id); !unique {
+			return "", "", false
+		}
+	}
+	return id, id + "/" + name, true
+}
+
+// remoteAgentForBinding resolves exactly one unarchived agent of the saved
+// machine. A missing agent never resolves, even when its machine is known.
+func remoteAgentForBinding(agents []registeredAgent, machines []SavedMachine, binding string) (*registeredAgent, bool) {
+	machineID, name, ok := remoteAgentName(machines, binding)
 	if !ok {
 		return nil, false
 	}
+	return remoteAgentByName(agents, machineID, name)
+}
+
+func remoteAgentByName(agents []registeredAgent, machineID, name string) (*registeredAgent, bool) {
 	var resolved *registeredAgent
 	for i := range agents {
 		agent := &agents[i]
@@ -250,7 +270,7 @@ func remoteAgentForBinding(agents []registeredAgent, machines []SavedMachine, bi
 			continue
 		}
 		// Herdr lists a remote agent as "<machine id>/<name>".
-		if strings.TrimPrefix(agent.Name, machineID+"/") != name || agent.Name == name {
+		if agent.Name != name {
 			continue
 		}
 		if resolved != nil {

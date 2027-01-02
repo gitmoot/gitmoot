@@ -80,6 +80,8 @@ type PaneBinding struct {
 	Ambiguous bool
 	// AgentName, Session, and SessionLocalFile identify the registered agent
 	// an "agent:NAME" binding resolved to (#2502); empty for other bindings.
+	// For a missing remote agent, AgentName can still be the canonical
+	// name derived from the saved machine. Only PaneID proves resolution.
 	// SessionLocalFile is true only when the provider observed Session as a
 	// local file rather than a federated or opaque reference (#2785); the
 	// provider interprets its own session kinds and exposes only that answer.
