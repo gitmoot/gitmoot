@@ -186,6 +186,11 @@ esac
 		if err != nil || len(messages) != wantAlerts {
 			t.Errorf("at %v: got %d owner messages, want %d: %v", offset, len(messages), wantAlerts, err)
 		}
+		for _, msg := range messages {
+			if !strings.Contains(msg.Body, "it last ran in pane peer/w1:p1") {
+				t.Errorf("at %v: missing last known pane: %s", offset, msg.Body)
+			}
+		}
 	}
 	// A legacy label does not lose restart grace when the federated list
 	// briefly omits the agent, but a lasting outage must still page the parent.
@@ -218,6 +223,13 @@ esac
 	if err != nil || snapshot.PaneBindings["worker"].PaneID != "peer/w1:p1" {
 		t.Fatalf("label reuse lost original peer: %q, %+v, %v", role.Pane, snapshot.PaneBindings["worker"], err)
 	}
+
+	// Once pinned, the same history survives a missing machine list too.
+	tick(3*time.Minute, 1)
+	t.Setenv("SAVED_MACHINES", `[]`)
+	t.Setenv("AGENT_LIST", `{"result":{"agents":[]}}`)
+	tick(4*time.Minute, 1)
+	tick(5*time.Minute, 2)
 }
 
 // #2555 review: literal pane-id and exact-label bindings remain supported, so a

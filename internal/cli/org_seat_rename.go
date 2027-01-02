@@ -83,11 +83,13 @@ func followRenamedOrgSeats(ctx context.Context, store *db.Store, configFile stri
 			continue
 		}
 		_, _, remote := cockpit.RemoteBinding(binding)
+		// Prefer a canonical name for legacy labels. If the machine list
+		// itself is missing, an exact ID binding still matches its history.
 		identity := name
-		if remote {
+		if remote && resolved.AgentName != "" {
 			identity = resolved.AgentName
 		}
-		matches := found && identity != "" && known.AgentName == identity
+		matches := found && known.AgentName == identity
 		if matches {
 			// The rename candidates are local only. Never transfer a remote
 			// seat to a local agent, even on a pane/session collision.
