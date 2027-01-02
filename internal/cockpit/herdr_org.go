@@ -314,11 +314,17 @@ func (p *herdrOrgProvider) remoteRole(
 	bindings map[string]org.PaneBinding,
 	sessions map[string]org.SessionActivity,
 ) {
-	agent, ok := remoteAgentForBinding(agents, machines, binding)
-	if !ok {
+	machineID, name, known := remoteAgentName(machines, binding)
+	var agent *registeredAgent
+	if known {
+		agent, _ = remoteAgentByName(agents, machineID, name)
+	}
+	if agent == nil {
 		detail := fmt.Sprintf("no agent on a federated Herdr machine bound as %q", binding)
 		states[role] = org.RoleLiveState{State: org.StateUnknown, Detail: detail}
-		bindings[role] = org.PaneBinding{Detail: detail}
+		// Existing label bindings need the same identity as the last good
+		// snapshot for restart grace, but no pane or session is proven.
+		bindings[role] = org.PaneBinding{Detail: detail, AgentName: name}
 		return
 	}
 	if agent.Reachability != "reachable" {

@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gitmoot/gitmoot/internal/cockpit"
 	"github.com/gitmoot/gitmoot/internal/config"
 	"github.com/gitmoot/gitmoot/internal/db"
 	"github.com/gitmoot/gitmoot/internal/db/dbtest"
@@ -141,6 +142,81 @@ func TestOrgSeatFollowsRenamedAgentBySameSession(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestOrgSeatRemoteLabelSurvivesHandover(t *testing.T) {
+	ctx := context.Background()
+	home, store, paths := orgSeatStoreWithBinding(t, "agent:studio/worker")
+	bin := t.TempDir()
+	writeExecutableGitHelper(t, bin, "herdr", `#!/bin/sh
+case "$1 $2" in
+  "machine list") echo "$SAVED_MACHINES" ;;
+  "agent list") echo "$AGENT_LIST" ;;
+  "api snapshot") echo '{"result":{"snapshot":{"version":"1","panes":[]}}}' ;;
+  *) exit 1 ;;
+esac
+`)
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("SAVED_MACHINES", `[{"id":"peer","label":"studio"}]`)
+	const live = `{"result":{"agents":[{"machine_id":"peer","name":"peer/worker","pane_id":"peer/w1:p1","agent_session":{"value":"s1"},"reachability":"reachable","agent_status":"idle"}]}}`
+	t.Setenv("AGENT_LIST", live)
+	worker := func() config.OrgRole {
+		t.Helper()
+		cfg, err := config.LoadOrg(paths)
+		if err != nil {
+			t.Fatal(err)
+		}
+		role, ok := cfg.Role("worker")
+		if !ok {
+			t.Fatal("lost worker")
+		}
+		return role
+	}
+	at := time.Date(2027, 1, 2, 0, 0, 0, 0, time.UTC)
+	tick := func(offset time.Duration, wantAlerts int) {
+		t.Helper()
+		role := worker()
+		snapshot, err := cockpit.NewHerdrOrgProvider([]config.OrgRole{role}).Snapshot(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		followRenamedOrgSeats(ctx, store, paths.ConfigFile, []config.OrgRole{role}, snapshot, io.Discard, at.Add(offset))
+		messages, err := store.ListMessages(ctx, "owner", 0, 20)
+		if err != nil || len(messages) != wantAlerts {
+			t.Errorf("at %v: got %d owner messages, want %d: %v", offset, len(messages), wantAlerts, err)
+		}
+	}
+	// A legacy label does not lose restart grace when the federated list
+	// briefly omits the agent, but a lasting outage must still page the parent.
+	tick(0, 0)
+	t.Setenv("AGENT_LIST", `{"result":{"agents":[]}}`)
+	tick(time.Minute, 0)
+	tick(2*time.Minute, 1)
+	if got := worker().Pane; got != "agent:studio/worker" {
+		t.Fatalf("snapshot rewrote legacy binding to %q", got)
+	}
+
+	t.Setenv("AGENT_LIST", live)
+	bind := func(want int) {
+		t.Helper()
+		var out, diag strings.Builder
+		if code := runOrg([]string{"seat", "bind", "--home", home, "--name", "worker", "--agent", "studio/worker"}, &out, &diag); code != want {
+			t.Fatalf("bind exit %d: %s %s", code, out.String(), diag.String())
+		}
+	}
+	t.Setenv("SAVED_MACHINES", `[{"id":"peer","label":"studio"},{"id":"other","label":"peer"}]`)
+	bind(1)
+	if got := worker().Pane; got != "agent:studio/worker" {
+		t.Fatalf("ambiguous canonical ID changed binding to %q", got)
+	}
+	t.Setenv("SAVED_MACHINES", `[{"id":"peer","label":"studio"}]`)
+	bind(0)
+	t.Setenv("SAVED_MACHINES", `[{"id":"peer","label":"renamed"},{"id":"other","label":"studio"}]`)
+	role := worker()
+	snapshot, err := cockpit.NewHerdrOrgProvider([]config.OrgRole{role}).Snapshot(ctx)
+	if err != nil || snapshot.PaneBindings["worker"].PaneID != "peer/w1:p1" {
+		t.Fatalf("label reuse lost original peer: %q, %+v, %v", role.Pane, snapshot.PaneBindings["worker"], err)
 	}
 }
 

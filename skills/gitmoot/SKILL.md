@@ -432,7 +432,8 @@ gitmoot org await list
   through Herdr federation:
   `gitmoot org seat bind --name <role> --agent <machine>/<agent>`, where
   `<machine>` is the saved Herdr machine's label or id (`herdr machine list`).
-  It is stored as `pane = "agent:<machine>/<agent>"`. `org chart` and
+  Gitmoot saves `pane = "agent:<machine-id>/<agent>"` so a later label
+  change cannot redirect the seat. Existing label bindings still work. `org chart` and
   `org validate` show that agent's live state. Messages to the role stay
   `queued` with the reason "recipient is on another machine; delivery waits for
   that machine's gitmoot client": gitmoot never types into a remote pane. They

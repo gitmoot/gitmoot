@@ -49,11 +49,13 @@ func runOrgSeatBind(args []string, stdout, stderr io.Writer) int {
 	binding := "agent:" + strings.TrimSpace(*agent)
 	ctx, cancel := context.WithTimeout(context.Background(), orgSeatExternalTimeout)
 	defer cancel()
-	pane, ok := cockpit.New(cockpit.Options{HerdrBin: "herdr"}).ResolvePaneByLabel(ctx, binding)
+	target, ok := cockpit.New(cockpit.Options{HerdrBin: "herdr"}).ResolveNotificationTarget(ctx, binding)
 	if !ok {
 		fmt.Fprintln(stderr, "org seat bind: agent is absent, archived or ambiguous (a remote agent needs MACHINE/NAME); binding unchanged")
 		return 1
 	}
+	// Pin the verified registry name, not a machine label that can be reused.
+	binding = "agent:" + target.Selector
 	desired := role
 	desired.Pane = binding
 	// Captured before the config write: mail that arrives once the binding
@@ -64,7 +66,7 @@ func runOrgSeatBind(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	where := "current pane"
-	if _, _, remote := cockpit.RemoteBinding(binding); remote {
+	if target.Machine != "" {
 		where = "remote pane; messages wait for that machine's gitmoot client"
 	}
 	retired, kept, err := retireBacklogOnBind(paths, role.Name, binding, boundAt, *retireOlderThan)
@@ -72,7 +74,7 @@ func runOrgSeatBind(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "org seat bind: bound role %s to %s, but retiring its older notifications failed: %v; run the bind again before delivery starts\n", role.Name, binding, err)
 		return 1
 	}
-	fmt.Fprintf(stdout, "bound role %s to %s (%s %s); routes unchanged\n", role.Name, binding, where, pane)
+	fmt.Fprintf(stdout, "bound role %s to %s (%s %s); routes unchanged\n", role.Name, binding, where, target.PaneID)
 	fmt.Fprintf(stdout, "notifications: %d retired (waiting longer than %s; the messages stay in gitmoot message inbox --role %s), %d kept pending for delivery\n",
 		retired, *retireOlderThan, role.Name, kept)
 	return 0
