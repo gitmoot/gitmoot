@@ -172,11 +172,87 @@ func TestHandoffSenderNotifiedWhenFirstReminderExhaustsBudget(t *testing.T) {
 	sweepDirectives(t, s, sink, cfg, now.Add(61*time.Minute))
 	sweepDirectives(t, s, sink, cfg, now.Add(3*time.Hour))
 	handoffMail(t, s, root.ID, 1)
+	if got := sink.byType(events.EventJobNeedsAttention); len(got) != 1 || !strings.Contains(got[0].Detail, "no earlier progress checks; final check just queued") {
+		t.Fatalf("first reminder is not an unanswered check: %+v", got)
+	}
 	if mail := directiveSystemMail(t, s, "sender"); len(mail) != 1 || !strings.Contains(mail[0].Body, fmt.Sprintf("Your directive %d to worker is overdue", root.ID)) {
 		t.Fatalf("sender should hear once at exhaustion: %+v", mail)
 	}
 	if item := readDirectiveTTLObligation(t, s, root.ID); item.ExhaustedAt == "" || item.SenderNotifiedAt == "" {
 		t.Fatalf("missing exhaustion or sender notice: %+v", item)
+	}
+}
+
+func TestHandoffEscalationCountsEarlierReplies(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		replies int
+	}{
+		{"silent", 0},
+		{"multiple updates to one check", 1},
+		{"responding but incomplete", 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			home := t.TempDir()
+			s := openDirectiveTTLStore(t, home)
+			defer s.Close()
+			cfg := writeDirectiveTTLConfig(t, home, "supervisor", time.Minute, time.Hour, 3)
+			root, _, err := s.InsertReplacingOrgDirective(ctx, db.WorkflowNote{
+				Author: "sender", Body: workflow.FormatOrgDirectiveNote("sender", "worker", "", "finish fixture"),
+				AddressedTarget: "worker", AddressedWakeKind: db.WakeOutboxKindDirective,
+			}, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.UpdateHandoff(ctx, root.ID, "worker", "accept", "", time.Time{}); err != nil {
+				t.Fatal(err)
+			}
+			sink := &recordingSink{}
+			start := time.Now().UTC()
+			for i := 1; i <= 2; i++ {
+				now := start.Add(time.Duration(i) * 61 * time.Minute)
+				sweepDirectives(t, s, sink, cfg, now)
+				handoffMail(t, s, root.ID, i)
+				rows, err := s.ListWakeOutboxObligationsForRole(ctx, "worker", now)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, row := range rows.Pending {
+					if row.MessageKind != "handoff_check" {
+						continue
+					}
+					if ok, err := s.ClaimWakeOutbox(ctx, row.ID, nil, now); err != nil || !ok {
+						t.Fatalf("claim check: %t %v", ok, err)
+					}
+					if err := s.FinishWakeOutbox(ctx, []int64{row.ID}, db.WakeOutboxStateDelivered, "", now); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if i <= tc.replies {
+					if i == 1 {
+						for range 2 {
+							if _, err := s.UpdateHandoff(ctx, root.ID, "worker", "update", "in progress", time.Time{}); err != nil {
+								t.Fatal(err)
+							}
+						}
+					} else if _, err := s.CreateMessage(ctx, db.Message{Sender: "worker", ReplyTo: root.ID, Body: "still working"}); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			if got := sink.byType(events.EventJobNeedsAttention); len(got) != 0 {
+				t.Fatalf("early escalation: %+v", got)
+			}
+			sweepDirectives(t, s, sink, cfg, start.Add(183*time.Minute))
+			sweepDirectives(t, s, sink, cfg, start.Add(5*time.Hour))
+			handoffMail(t, s, root.ID, 3)
+			got := sink.byType(events.EventJobNeedsAttention)
+			want := fmt.Sprintf("incomplete; recipient replied after %d of 2 earlier progress checks; final check just queued", tc.replies)
+			if len(got) != 1 || got[0].WakeTargetRole != "supervisor" || !strings.Contains(got[0].Detail, want) {
+				t.Fatalf("want one supervisor escalation with %q, got %+v", want, got)
+			}
+		})
 	}
 }
 

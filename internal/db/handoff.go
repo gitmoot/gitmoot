@@ -150,6 +150,9 @@ type HandoffClock struct {
 	AcceptedAt, UpdatedAt, Until, LastPing         string
 	Blocked, Refused, Outstanding                  bool
 	Pings, ProgressPings                           int
+	// AnsweredChecks counts progress checks followed by a recipient reply
+	// before the next check. It says nothing about delivery or completion.
+	AnsweredChecks int
 }
 
 // The root selection is indexed for both the peer sweep and single directives.
@@ -172,7 +175,7 @@ func handoffClocks(ctx context.Context, q interface {
 	defer rows.Close()
 	var clocks []HandoffClock
 	var h HandoffClock
-	var closed bool
+	var closed, awaitingReply bool
 	for rows.Next() {
 		var base HandoffClock
 		var kind, sender, recipient, at, payload string
@@ -184,7 +187,7 @@ func handoffClocks(ctx context.Context, q interface {
 			if h.ID != 0 && !closed {
 				clocks = append(clocks, h)
 			}
-			h, closed = base, false
+			h, closed, awaitingReply = base, false, false
 		}
 		h.LastID = base.LastID
 		h.Outstanding = h.Outstanding || pending
@@ -197,6 +200,7 @@ func handoffClocks(ctx context.Context, q interface {
 		case kind == "handoff_check" && sender == MessageSystemSender:
 			h.ProgressPings++
 			h.LastPing = payload
+			awaitingReply = true
 		case sender != h.Recipient || recipient != h.Sender:
 			continue
 		case kind == "handoff_refused":
@@ -206,10 +210,15 @@ func handoffClocks(ctx context.Context, q interface {
 				h.AcceptedAt = at
 				h.LastPing, h.Until, h.UpdatedAt, h.Blocked = "", "", "", false
 			}
-		case kind == "handoff_wait" || kind == "handoff_blocked" || kind == "handoff_update":
-			h.UpdatedAt, h.Until, h.Blocked = at, payload, kind == "handoff_blocked" && payload == ""
-		case kind == "message":
+		case kind == "handoff_wait" || kind == "handoff_blocked" || kind == "handoff_update" || kind == "message":
+			if awaitingReply {
+				h.AnsweredChecks++
+				awaitingReply = false
+			}
 			h.UpdatedAt = at
+			if kind != "message" {
+				h.Until, h.Blocked = payload, kind == "handoff_blocked" && payload == ""
+			}
 		}
 	}
 	if h.ID != 0 && !closed {
