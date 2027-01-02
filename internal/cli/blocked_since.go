@@ -701,7 +701,7 @@ func evaluateOrgDirectiveTTLs(ctx context.Context, store *db.Store, sink events.
 					if err != nil {
 						writeLine(stdout, "directive %d deferral escalation failed: %v", item.ID, err)
 					} else if ended {
-						events.EmitEvent(ctx, sink, buildDirectiveEscalationEvent(item, orgConfig, from, to, phase, 0, now))
+						events.EmitEvent(ctx, sink, buildDirectiveEscalationEvent(item, orgConfig, from, to, phase, 0, nil, now))
 					}
 				}
 				continue
@@ -718,7 +718,7 @@ func evaluateOrgDirectiveTTLs(ctx context.Context, store *db.Store, sink events.
 				continue
 			}
 			if count+1 >= orgConfig.DirectiveMaxNudges() {
-				events.EmitEvent(ctx, sink, buildDirectiveEscalationEvent(item, orgConfig, from, to, phase, count+1, now))
+				events.EmitEvent(ctx, sink, buildDirectiveEscalationEvent(item, orgConfig, from, to, phase, count+1, &h, now))
 			}
 			continue
 		}
@@ -808,7 +808,7 @@ func evaluateOrgDirectiveTTLs(ctx context.Context, store *db.Store, sink events.
 		// the cap, then a stamped exhausted state. The acked phase previously had
 		// neither, so an acknowledged directive with a done TTL re-nudged forever.
 		if newCount >= orgConfig.DirectiveMaxNudges() {
-			events.EmitEvent(ctx, sink, buildDirectiveEscalationEvent(item, orgConfig, from, to, phase, newCount, now))
+			events.EmitEvent(ctx, sink, buildDirectiveEscalationEvent(item, orgConfig, from, to, phase, newCount, nil, now))
 			// #1352 B2: the stamp is COMPLETION-ONLY. Stamping it for the
 			// acknowledgment phase terminated BOTH phases, so a directive that
 			// exhausted its ack ladder and was then acknowledged LATE could never
@@ -1147,7 +1147,7 @@ func buildDirectiveNudgeEvent(item db.OrgDirectiveObligation, target, phase stri
 	return ev
 }
 
-func buildDirectiveEscalationEvent(item db.OrgDirectiveObligation, orgConfig config.OrgConfig, sender, target, phase string, nudgeCount int, now time.Time) events.Event {
+func buildDirectiveEscalationEvent(item db.OrgDirectiveObligation, orgConfig config.OrgConfig, sender, target, phase string, nudgeCount int, prior *db.HandoffClock, now time.Time) events.Event {
 	id := fmt.Sprint(item.ID)
 	// #1352: both phases escalate now, so the detail must say WHICH obligation
 	// went unmet — "unacknowledged" would be wrong for a completion escalation.
@@ -1157,9 +1157,20 @@ func buildDirectiveEscalationEvent(item db.OrgDirectiveObligation, orgConfig con
 	} else if phase == "acceptance" {
 		unmet = "unaccepted"
 	}
-	detail := fmt.Sprintf("directive %s to %s remains %s after %d nudges; nudge ladder exhausted", id, target, unmet, nudgeCount)
-	if nudgeCount == 0 {
+	var detail string
+	switch {
+	case nudgeCount == 0:
 		detail = fmt.Sprintf("directive %s to %s remains %s; reminder still awaiting delivery past its deferral budget", id, target, unmet)
+	case prior != nil && phase == "completion":
+		// The check that exhausted the budget was just queued. The locked
+		// thread snapshot covers only the checks before it.
+		history := "no earlier progress checks"
+		if prior.ProgressPings > 0 {
+			history = fmt.Sprintf("recipient replied after %d of %d earlier progress checks", prior.AnsweredChecks, prior.ProgressPings)
+		}
+		detail = fmt.Sprintf("directive %s to %s remains incomplete; %s; final check just queued. Check the thread for newer replies.", id, target, history)
+	default:
+		detail = fmt.Sprintf("directive %s to %s remains %s after %d nudges; nudge ladder exhausted", id, target, unmet, nudgeCount)
 	}
 	ev := events.NewEvent(events.EventJobNeedsAttention, "org-directive:"+id, db.WakeOutboxSourceWorkflowNote+":"+id, item.Repo, "overdue", detail, now, workflow.RedactCommentText)
 	ev.Cause = "escalation"

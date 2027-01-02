@@ -944,8 +944,12 @@ When progress is overdue:
    delivery retires the reminder. Check `gitmoot message inbox` and `gitmoot message
    show ID --thread`. Both acceptance and progress reminders are bounded
    separately by `[org].directive_max_nudges`, at most one per interval.
-3. After the last reminder, the sender's parent is told. If a reminder
-   cannot be delivered, it stays queued without interrupting the recipient.
+3. The sender's parent is told when the last reminder is **queued**, not
+   after a missed reply. The alert counts earlier progress checks followed
+   by a recipient reply before the next check. Several replies in one interval
+   count once. Replies move the next deadline but do not reset the reminder
+   limit. Check the thread for newer replies before acting.
+   If a reminder cannot be delivered, it stays queued without interrupting the recipient.
    After `directive_max_nudges + 1` intervals without progress, the parent is
    told once and later assignments can proceed. The directive stays open.
 
